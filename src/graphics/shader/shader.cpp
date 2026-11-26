@@ -320,7 +320,13 @@ bool ShaderHashAtNoFault(uint64_t addr, uint64_t& hash) {
 	if (bytes > 1024 * 1024) return false;
 	using LibKernel::Memory::ReadFaults, LibKernel::Memory::TryReadBackingToHost;
 	const auto read = [](uint64_t address, void* out, uint64_t size) {
+#if !defined(_WIN32)
+		// (KYTY_WEAVE_WORKER_READS: a weave worker's without the reader slot.)
+		return !ReadFaults(address, size) && LibKernel::Memory::TryReadBackingWorker(address, out, size) &&
+		       !ReadFaults(address, size);
+#else
 		return !ReadFaults(address, size) && TryReadBackingToHost(address, out, size) && !ReadFaults(address, size);
+#endif
 	};
 	uint64_t declared = 0;
 	if (!ReadDeclaredShaderHash(addr, read, declared)) return false;

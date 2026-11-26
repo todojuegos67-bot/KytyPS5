@@ -473,6 +473,41 @@ void CommandProcessor::WeaveRelease(Weave::Parcel& parcel) {
 	parcel.commands.reset();
 }
 
+#if !defined(_WIN32)
+namespace {
+
+// A weave worker's reads on Linux: two live switches its walk reads once a make (WeaveWalk). Unset, each is on. Only
+// the weave's workers read them, so they are the weave's default and a launch without the weave is unchanged; 0 turns
+// each off. KYTY_WEAVE_TABLE_READS (weave_table_reads): each register table read once, through the backing view,
+// instead of a pread of /proc/self/mem and a second read. KYTY_WEAVE_WORKER_READS (weave_worker_reads): the worker's
+// backing reads without the reader slot (Memory::TryReadBackingWorker).
+constexpr int64_t WeaveReadsDefault = 1;
+std::atomic<int64_t>& WeaveTableReads() {
+	static auto& value = LiveSwitch::Find("weave_table_reads", WeaveReadsDefault);
+	return value;
+}
+std::atomic<int64_t>& WeaveWorkerReads() {
+	static auto& value = LiveSwitch::Find("weave_worker_reads", WeaveReadsDefault);
+	return value;
+}
+
+// The weave's start line for them (WeaveStart): each value, and which is the weave's default (its variable unset and
+// no live `set` to another value before the start).
+void WeaveReadsLine() {
+	const auto shown = [](const char* variable, const std::atomic<int64_t>& value) {
+		const char*   env = std::getenv(variable);
+		const int64_t now = value.load(std::memory_order_relaxed);
+		return std::string(variable) + "=" + std::to_string(now) +
+		       ((env == nullptr || *env == '\0') && now == WeaveReadsDefault ? " (the weave's default)" : "");
+	};
+	std::printf("Weave: %s, %s; =0 turns each off\n", shown("KYTY_WEAVE_TABLE_READS", WeaveTableReads()).c_str(),
+	            shown("KYTY_WEAVE_WORKER_READS", WeaveWorkerReads()).c_str());
+	std::fflush(stdout);
+}
+
+} // namespace
+#endif
+
 // On worker `worker`'s processor: parcel `parcel`'s packets from its first draw to its end, from the registers the
 // reader noted there, read from the reader's copy and known to the executor by their guest addresses. The walk stops at
 // its next draw once the GPU thread has dropped the parcel (the GPU thread makes the rest), and spoils the parcel at a
@@ -484,6 +519,18 @@ void CommandProcessor::WeaveWalk(uint32_t worker, Weave::Parcel& parcel) {
 	const auto        identity = [&](const uint32_t* read) { return parcel.guest + (read - copy); };
 	const auto        first    = static_cast<uint32_t>(parcel.first - parcel.guest);
 	const auto        end      = static_cast<uint32_t>(parcel.end - parcel.guest);
+#if !defined(_WIN32)
+	// KYTY_WEAVE_TABLE_READS (Linux, WeaveTableReads): each register table read once, through the backing view as
+	// GuardTable's Linux branch reads it, into the handler's keyed copy (t_indirect_table_copy), which GuardTable
+	// takes: no pread of /proc/self/mem for the observer (Common::GuardedCopy) and no second read in GuardTable. Read
+	// once a make. (No key is left from an earlier walk: a pooled command copy may hold another table's packet at the
+	// same address, and a handler that returns before GuardTable leaves its key.)
+	const bool table_reads       = WeaveTableReads().load(std::memory_order_relaxed) != 0;
+	t_indirect_table_copy.packet = nullptr;
+	// KYTY_WEAVE_WORKER_READS (Linux, WeaveWorkerReads): this worker's backing reads without the reader slot while the
+	// make runs (Memory::TryReadBackingWorker), the switch read here once a make, before any read of it.
+	Libs::LibKernel::Memory::t_weave_worker_reads = WeaveWorkerReads().load(std::memory_order_relaxed) != 0;
+#endif
 	WeaveRestore(parcel.start);
 	// (Its registers were replaced: nothing the observer holds is known, and its first draw is not clean.)
 	DrawStateObserver::Invalidate();
@@ -579,6 +626,40 @@ void CommandProcessor::WeaveWalk(uint32_t worker, Weave::Parcel& parcel) {
 		// off the GPU thread, where the GPU thread applies the rest. The parcel is spoiled there.)
 		uint64_t   bytes = 0;
 		const auto table = WeaveTable(opcode, packet, length, bytes);
+#if !defined(_WIN32)
+		if (bytes != 0 && table_reads) {
+			// (KYTY_WEAVE_TABLE_READS: the same refusals, a watched page and an entry past its bank. Read as GuardTable
+			// reads it: a guarded page's backing; else the backing view (spec_backing_reads 1, the default), the
+			// guarded copy only where that can't serve the read. The table's range is the parcel's, as its draws' reads
+			// are, so the turn's mapping and write-ring tests cover it.)
+			static auto& backing_reads = LiveSwitch::Find("spec_backing_reads", 1);
+			auto&        early         = t_indirect_table_copy;
+			early.words.resize(bytes / 4u);
+			uint32_t* const into    = early.words.data();
+			const void*     backing = table != 0 ? WriteGuard::GuardedBacking(table, bytes) : nullptr;
+			const auto      pairs   = static_cast<uint32_t>(bytes / 8u);
+			const uint32_t  bank    = opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT ? 0u
+			                          : opcode == Pm4::IT_SET_SH_REG_INDIRECT    ? 1u
+			                                                                     : 2u;
+			bool ok = table != 0 && !GetGpuResources().HasReadWatchers(table, bytes);
+			if (ok && backing != nullptr) {
+				std::memcpy(into, backing, bytes);
+			} else if (ok) {
+				const auto* guest = reinterpret_cast<const void*>(table);
+				ok = (backing_reads.load(std::memory_order_relaxed) != 0 &&
+				      Libs::LibKernel::Memory::TryReadBackingWorker(table, into, bytes)) ||
+				     Common::GuardedCopy(into, guest, bytes) == 0;
+			}
+			if (!ok || RegisterTableFirstPastBank(into, pairs, bank) != pairs) {
+				executor.WeaveSpoil();
+				break;
+			}
+			executor.WeaveNoteRead(table, bytes);
+			early.packet = packet, early.table = table, early.pairs = pairs, early.shared = true;
+			const std::span<const uint32_t> read {early.words};
+			DrawStateObserver::ObservePacket(opcode, packet, length, false, &read);
+		} else
+#endif
 		if (bytes != 0) {
 			thread_local std::vector<uint32_t> words;
 			words.resize(bytes / 4u);

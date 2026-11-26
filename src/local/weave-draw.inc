@@ -365,7 +365,11 @@ bool RenderExecutor::WeaveScratch::ReadBacking(uint64_t address, void* out, uint
 	auto&      result = *WeaveParcel().result;
 	const auto piece  = [&](uint64_t at, uint64_t bytes, uint8_t* to) {
         NoteRange(result, at, bytes);
+#if !defined(_WIN32)
+        return Libs::LibKernel::Memory::TryReadBackingWorker(at, to, bytes); // (KYTY_WEAVE_WORKER_READS)
+#else
         return Libs::LibKernel::Memory::TryReadBackingToHost(at, to, bytes);
+#endif
 	};
 	if (bool ok = true; CopiesThrough(address, size, out, ok, piece)) return ok;
 	return piece(address, size, static_cast<uint8_t*>(out));
@@ -424,7 +428,7 @@ bool RenderExecutor::WeaveScratch::Reader::ReadBytes(uint64_t address, uint64_t 
 		}
 		static auto& backing_reads = LiveSwitch::Find("spec_backing_reads", 1);
 		if (backing_reads.load(std::memory_order_relaxed) != 0 &&
-		    Libs::LibKernel::Memory::TryReadBackingToHost(address, out, bytes))
+		    Libs::LibKernel::Memory::TryReadBackingWorker(address, out, bytes)) // (KYTY_WEAVE_WORKER_READS)
 			return true;
 #endif
 		if (Common::GuardedCopy(out, reinterpret_cast<const void*>(address), bytes) == 0) return true;

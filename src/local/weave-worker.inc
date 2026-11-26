@@ -679,6 +679,12 @@ uint32_t RenderExecutor::WeaveMadeCount() const noexcept {
 	return static_cast<uint32_t>(t_weave_worker->result->made.size());
 }
 
+#if !defined(_WIN32)
+void RenderExecutor::WeaveNoteRead(uint64_t address, uint64_t bytes) {
+	WeaveHere().NoteRange(*t_weave_worker->result, address, bytes);
+}
+#endif
+
 void RenderExecutor::WeaveParcelEnd() {
 	auto& w = *t_weave_worker;
 	auto& r = *w.result;

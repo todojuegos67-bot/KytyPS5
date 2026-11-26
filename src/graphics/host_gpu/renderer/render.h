@@ -737,6 +737,11 @@ private:
 	void                            WeaveSpoil() noexcept;
 	[[nodiscard]] uint32_t          WeaveMadeCount() const noexcept; // (the register log takes one entry each)
 	void                            WeaveParcelEnd();
+#if !defined(_WIN32)
+	// (Linux, KYTY_WEAVE_TABLE_READS: a register table the walk read itself, noted among the pages the parcel read, so
+	// the turn's mapping and write-ring tests cover it as they cover the draws' reads.)
+	void WeaveNoteRead(uint64_t address, uint64_t bytes);
+#endif
 	// What the table path's worker instantiation asks of its worker (weave-worker.inc). The parcel being made: its
 	// result takes the draw's notes, and result->made.back() is the draw's own record (WeaveDraw made it). Why the draw
 	// is declined. Bytes of the parcel's slab for a block or a copy ({null, 0}: no room). The parcel's serial, its ring

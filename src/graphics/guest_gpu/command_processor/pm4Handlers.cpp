@@ -176,7 +176,8 @@ void ReportOtherData(uint32_t cmd_id, uint32_t offset) {
 					if (Spec::Current() != nullptr) Spec::Refuse("GPU-written guest memory");
 					return false;
 				}
-				read = Libs::LibKernel::Memory::TryReadBackingToHost(address, words, uint64_t {pairs} * 8u);
+				// (KYTY_WEAVE_WORKER_READS: a weave worker's without the reader slot.)
+				read = Libs::LibKernel::Memory::TryReadBackingWorker(address, words, uint64_t {pairs} * 8u);
 			}
 #endif
 			if (!read && Common::GuardedCopy(words, table, uint64_t {pairs} * 8u) != 0) {

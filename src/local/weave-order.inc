@@ -271,6 +271,9 @@ bool CommandProcessor::WeaveStart() {
 	}
 	order.started = true;
 	order.failed  = false;
+#if !defined(_WIN32)
+	WeaveReadsLine();
+#endif
 	return true;
 }
 
