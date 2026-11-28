@@ -1,6 +1,6 @@
 #ifndef EMULATOR_SRC_LOCAL_BLOQUES_ESP_H_
 #define EMULATOR_SRC_LOCAL_BLOQUES_ESP_H_
-// (bloques-esp) KYTY_BLOQUES_ESP (apagado por defecto; 1 encendido; 2 A/B cada 5 s bajo KYTY_TECHO=1).
+// (bloques-esp) KYTY_BLOQUES_ESP (ENCENDIDO por defecto; 0 apaga; 2 A/B cada 5 s bajo KYTY_TECHO=1).
 // TableBlocks, V# de solo lectura "special" (formateados, o recortados por el mapeo): su entrada held caia entera cada
 // vez que se movia table.special_generation, que sube con CUALQUIER imagen nueva (StartEpoch) o con un cambio de mapeo:
 // "resolver por: special" 534-776/fot (log 20261128-212628-274), cada uno una copia al anillo o un ObtainBuffer.
@@ -19,7 +19,7 @@ namespace BloquesEsp {
 [[nodiscard]] inline int Mode() {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_BLOQUES_ESP");
-		int         m = v != nullptr ? std::atoi(v) : 0;
+		int         m = v != nullptr ? std::atoi(v) : 1; // encendido por defecto: B-A -0.80/-0.72/-0.68 ms (log 20261128-214004-485), sin fallos; =0 apaga
 		if (m != 1 && m != 2) m = 0;
 		if (m == 2 && !Techo::On()) {
 			std::printf("[bloques-esp] KYTY_BLOQUES_ESP=2 sin KYTY_TECHO=1: queda en 1\n");
