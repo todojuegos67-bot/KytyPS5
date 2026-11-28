@@ -2131,12 +2131,6 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		const auto& plan    = program.table_plan;
 		auto&       block   = table.blocks[st];
 		auto&       entries = table.entries[st];
-		// (bloques-pf, KYTY_BLOQUES_PF) las entradas held de los V# de solo lectura pedidas a memoria ya, antes de la
-		// pasada de los escritos: su lectura (~28k/fot, una linea de 64 B dispersa en 4 MiB) deja de esperar a la RAM.
-		if (BloquesPf::Active())
-			for (size_t i = 0; i < plan.buffers.size(); ++i)
-				if (const auto& r = program.info.buffers[i]; !(r.written || r.atomic) && entries[i].second != nullptr)
-					BloquesPf::Prefetch(entries[i].second);
 		// The buffers it writes first: a range it also reads through another V# is GPU-written by then, as the
 		// normal path's second lookup (RebindBuffers) sees it (not a copy of the guest's bytes in the ring).
 		for (size_t n = 0; n < 2 * plan.buffers.size(); ++n) {
@@ -2186,13 +2180,19 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					const bool own_plain = Role() == 0 && Spec::Current() == nullptr && !formatted &&
 					                       kyty_local_table_written_memo.load(std::memory_order_relaxed) != 0 &&
 					                       !LaneSync::g_on; // (KYTY_ASYNC_COMPUTE: every write through ObtainBuffer)
+					// (bloques-fmt, KYTY_BLOQUES_FMT) la memo tambien para los formateados (trad1 sigue solo sin formato).
+					const bool memo_ok   = Role() == 0 && Spec::Current() == nullptr &&
+					                       (!formatted || BloquesFmt::Active()) &&
+					                       kyty_local_table_written_memo.load(std::memory_order_relaxed) != 0 &&
+					                       !LaneSync::g_on;
 					const auto tick      = m_context.GetCommandScheduler().CurrentTick();
-					if (proof.memo && own_plain && proof.tick == tick &&
+					if (proof.memo && memo_ok && proof.tick == tick &&
 					    proof.registration == buffer_cache.RegistrationEpoch() &&
 					    proof.obtain_epoch == buffer_cache.WrittenObtainEpoch() &&
 					    cpu_epoch(address, size) == proof.cpu_epoch &&
 					    buffer_cache.GetBufferIfLive(proof.owner) == proof.owner_buffer) {
 						device = proof.device;
+						if (formatted) textures.InvalidateMemoryFromGPU(address, size, "storage-buffer"); // (bloques-fmt)
 						LiveCounters::Add(LiveCounters::TableWrittenMemo);
 						if (Trad1::Mode() != 0) ++Trad1::g.old_memo; // (trad1)
 						// KYTY_TABLE_WRITTEN_VERIFY=1: the lookup as well, its result against the memo's.
@@ -2331,7 +2331,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								}
 							}
 							// (The epochs after ObtainBuffer: its uploads and GPU marks are what the next use must find.)
-							if (const auto epoch = buffer_cache.CpuModificationEpoch(address, size); own_plain && epoch != 0) {
+							if (const auto epoch = buffer_cache.CpuModificationEpoch(address, size); memo_ok && epoch != 0) {
 								proof.memo         = true;
 								proof.device       = device;
 								proof.owner        = id;
