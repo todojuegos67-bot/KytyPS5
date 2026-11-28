@@ -330,6 +330,7 @@ struct RenderExecutor::TableXpr {
 	std::array<RingWindow, RingWindows> censo_windows {};
 	uint32_t                            censo_next = 0;
 	uint32_t                          special_generation = 1; // moves with the image starts and the mappings
+	uint32_t                          special_mapping_generation = 1; // (bloques-esp) the generation of the last mapping move
 	// Addresses no image starts at, each with the TextureCache::StartEpoch it was proven at (only an address gaining
 	// its first image moves that epoch): TableBlocks asks the texture cache (a lock and a map lookup) again only then.
 	static constexpr size_t                           NoImageStartEntries = 1024;
@@ -2051,8 +2052,10 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	};
 	if (table.resolved_start != start_epoch || table.resolved_mapping != table.mapping_epoch) {
 		table.resolved_start   = start_epoch;
+		const bool mapping_moved = table.resolved_mapping != table.mapping_epoch;
 		table.resolved_mapping = table.mapping_epoch;
 		++table.special_generation;
+		if (mapping_moved) table.special_mapping_generation = table.special_generation; // (bloques-esp)
 	}
 	// A tracker region's epoch, read once here (the buffers mostly share one: the line is another core's).
 	std::array<std::pair<uint64_t, uint64_t>, 4> region_epochs;
@@ -2366,6 +2369,14 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			if (block_stats) ++LiveCensus::g_table_blocks[2];
 			auto& held    = *entries[i].second;
 			bool  current = held.words == words4 && (held.special == 0 || held.special == table.special_generation);
+			// (bloques-esp) only image starts moved since it was resolved (no mapping move): it holds unless an image
+			// starts at its address now.
+			if (!current && held.words == words4 && held.special != 0 &&
+			    held.special >= table.special_mapping_generation && BloquesEsp::Active() &&
+			    (!formatted || !image_starts(held.address))) {
+				held.special = table.special_generation;
+				current      = true;
+			}
 			// (bloques-sub, solo TECHO) por que se resuelve; y el tiempo de este V# de solo lectura.
 			const bool sub_on   = Techo::On();
 			auto       sub_why  = held.words != words4 ? BloquesSub::NWhyWords : BloquesSub::NWhySpecial;
