@@ -36,6 +36,16 @@ struct Probe {
 	uint64_t seq = 0, ids = 0, clr = 0, arg[kArgs] {}, rel[kArgs] {};
 	uint64_t base[kArgs] {};
 	bool     based = false;
+	// (tej-cose B2) Posicion del trabajo no-draw respecto a los draws: nd = llamadas no-draw (barrera/copia/Begin/End/
+	// Exec/dispatch); lead = las de antes del primer vkCmdDraw; at_last = nd al grabar el ultimo vkCmdDraw. Dentro (entre
+	// draws) = at_last - lead; cola (despues del ultimo draw) = nd - at_last. Primera llamada de antes del primer draw y
+	// primera de despues de algun draw (con los draws que llevaba): el detalle del motivo.
+	uint32_t nd = 0, lead = 0, at_last = 0, lead_id = 0, post_id = 0, post_draws = 0;
+	[[nodiscard]] uint32_t Inner() const noexcept { return at_last > lead ? at_last - lead : 0; }
+	[[nodiscard]] uint32_t Tail() const noexcept { return nd > at_last ? nd - at_last : 0; }
+	// El render la hace EN ORDEN si se reproduce la lista: nada antes del primer draw ni entre draws (la cola, despues del
+	// ultimo draw del paquete, la graba el render por su camino despues de la lista: mismo orden).
+	[[nodiscard]] bool InOrderOk() const noexcept { return draws == 0 ? nd == 0 : lead == 0 && Inner() == 0; }
 	// Valido como secundario DENTRO del rendering que hereda: solo draws (y ClearAttachments).
 	[[nodiscard]] bool SecondaryOk() const noexcept {
 		return copies == 0 && barriers == 0 && begins == 0 && ends == 0 && execs == 0 && dispatches == 0;
@@ -43,6 +53,8 @@ struct Probe {
 };
 
 inline thread_local bool  t_on = false;
+// (tej-cose B2) Hubo trabajo no-draw (vkCmd no-draw, hueco, dispatch, marca) desde el ultimo draw PM4 del trabajador.
+inline thread_local bool  t_nd_event = false;
 inline thread_local Probe t_probe;
 inline std::atomic<bool>  g_installed {false}; // (la sonda solo existe con KYTY_LOCAL_VULKAN_RECORDING: Install)
 
@@ -59,6 +71,15 @@ inline std::atomic<bool>  g_installed {false}; // (la sonda solo existe con KYTY
 [[gnu::noinline]] inline void Call(uint32_t id, uint32_t cls, std::initializer_list<uint64_t> scalars) noexcept {
 	auto& p = t_probe;
 	++p.calls;
+	if (cls == CDraw) {
+		if (p.draws == 0) p.lead = p.nd;
+		p.at_last = p.nd;
+	} else if (cls != CStamp) {
+		++p.nd;
+		t_nd_event = true; // (tej-cose B2: el trabajador corta el paquete en el draw siguiente)
+		if (p.draws == 0 && p.lead_id == 0) p.lead_id = id;
+		if (p.draws != 0 && p.post_id == 0) p.post_id = id, p.post_draws = p.draws;
+	}
 	switch (cls) {
 		case CDraw: ++p.draws; break;
 		case CCopy: ++p.copies; break;
@@ -98,6 +119,20 @@ inline std::atomic<bool>  g_installed {false}; // (la sonda solo existe con KYTY
 		p.arg[k] = Mix(p.arg[k], a[k]);
 		p.rel[k] = Mix(p.rel[k], static_cast<uint32_t>(a[k] - p.base[k]));
 	}
+}
+
+// (tej-cose B2) Nombre de una llamada no-draw por su Id (detalle de VERIFICA).
+[[nodiscard]] inline const char* NdName(uint32_t id) noexcept {
+	static constexpr const char* names[] = {
+	    "vkCmdPipelineBarrier", "vkCmdPipelineBarrier2", "vkCmdBeginRendering", "vkCmdEndRendering", "vkCmdBeginRenderPass",
+	    "vkCmdBeginRenderPass2", "vkCmdEndRenderPass", "vkCmdEndRenderPass2", "vkCmdCopyBuffer", "vkCmdCopyBuffer2",
+	    "vkCmdCopyImage", "vkCmdCopyImage2", "vkCmdCopyBufferToImage", "vkCmdCopyBufferToImage2", "vkCmdCopyImageToBuffer",
+	    "vkCmdCopyImageToBuffer2", "vkCmdFillBuffer", "vkCmdUpdateBuffer", "vkCmdClearColorImage",
+	    "vkCmdClearDepthStencilImage", "vkCmdBlitImage", "vkCmdBlitImage2", "vkCmdResolveImage", "vkCmdResolveImage2",
+	    "vkCmdDispatch", "vkCmdDispatchIndirect", "vkCmdDispatchBase", "vkCmdExecuteCommands"};
+	for (const char* n: names)
+		if (Id(n) == id) return n;
+	return id == 0 ? "-" : "otra";
 }
 
 inline void Start() noexcept {

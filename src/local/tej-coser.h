@@ -46,6 +46,13 @@ namespace TejCoser {
 // apuntado), 4 el render grabo barreras/copias/Begin/End dentro, 5 abandonado (sin veredicto). Solo el hilo de render.
 inline bool g_vwant = false;
 inline int  g_vres  = 0;
+// (tej-cose B2) Detalle del veredicto 4: que vkCmd no-draw grabo el render y donde.
+inline char g_vdetail[192] = "";
+inline void Detail(char* out, size_t n, const Probe& r) {
+	std::snprintf(out, n, "antes del primer draw %u (primero %s), entre draws %u (primero %s tras %u de %u draws), cola %u",
+	              r.lead, NdName(r.lead_id), r.Inner(), r.Inner() != 0 ? NdName(r.post_id) : "-",
+	              r.Inner() != 0 ? r.post_draws : 0u, r.draws, r.Tail());
+}
 // (tej-cose) Retencion: el render publica por serial de la cola 0 el tick de su command buffer abierto al acabar la DCB
 // (0: no cosio nada de ella); el trabajador no devuelve los anillos/objetos de esa traduccion hasta verlo.
 struct HoldE {
@@ -77,6 +84,11 @@ struct PkInfo {
 	std::vector<std::shared_ptr<const void>> own;
 	bool                                     cap_on = false, cap_bad = false;
 	bool                                     sampled = true; // (A4) paquete muestreado (1 de cada Div())
+	// (tej-cose B2) Paquete CORTADO en el trabajo no-draw: el trabajador vio trabajo no-draw (o un hueco) durante o
+	// despues de su ultimo draw PM4; se queda con los `keep` draws de antes (lista truncada en el marcador de ese draw,
+	// sonda tomada al empezarlo, end_key = su clave). k_* = huecos/dispatches dentro de lo que se queda (deben ser 0).
+	uint32_t                                 keep = 0, k_holes = 0, k_other = 0, k_disp = 0;
+	bool                                     cut  = false;
 };
 // (A4) KYTY_TEJ_REPRO_MUESTREO (4 por defecto): solo 1 de cada N paquetes se captura, se sigue y se compara (el coste
 // del seguidor/sonda/comparacion en el render baja a 1/N); las cifras por fotograma se escalan x N al imprimir.
@@ -349,7 +361,10 @@ inline void Finish(bool dcb_end) {
 	const bool  eq  = rp.hash == l.w.hash;
 	if (g_vwant) { // (tej-cose) veredicto de la verificacion
 		g_vwant = false;
-		g_vres  = !rp.SecondaryOk() ? 4 : g_rverdict == 0 ? 1 : g_rverdict == 1 ? 3 : 2;
+		// (tej-cose B2) Solo el trabajo no-draw ANTES del primer draw o ENTRE draws es diferencia: el de la cola (despues
+		// del ultimo draw del paquete, PM4 que no son draws) el render lo graba por su camino despues de la lista cosida.
+		g_vres  = !rp.InOrderOk() ? 4 : g_rverdict == 0 ? 1 : g_rverdict == 1 ? 3 : 2;
+		if (g_vres == 4) Detail(g_vdetail, sizeof(g_vdetail), rp);
 	}
 	Add(KPk);
 	Add(KDraws, l.draws);

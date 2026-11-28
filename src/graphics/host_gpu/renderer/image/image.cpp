@@ -13,6 +13,7 @@
 #include "kernel/memory.h"
 #include "live-trace.h"
 #include "speculation-state.h"
+#include "tej-pre.h" // (tej-cose B2: estado de antes del draw del trabajador)
 #include "p7-compat.h" // (p7, KYTY_P7: C2, C7)
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "vulkan-recording.h" // (p7b, C2: RecordedWrites)
@@ -506,6 +507,7 @@ Spec::ImageEntry* Image::SpeculativeEntry() {
 	} else {
 		entry = &spec->overlay[found->second];
 	}
+	if (TejPre::t_log != nullptr) TejPre::Note(this, entry->state, entry->subresources, entry->group, inserted); // (tej-cose B2)
 	if (!entry->used) {
 		entry->used               = true;
 		entry->found              = entry->state;

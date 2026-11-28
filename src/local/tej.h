@@ -55,6 +55,7 @@
 #include "local/tej-lag.h"
 #include "local/tej-linea.h"
 #include "local/tej-coser.h" // (tej-coser: KYTY_TEJ=3 etapa 1, solo mide)
+#include "local/tej-pre.h"   // (tej-cose B2)
 
 
 namespace Tej {
@@ -176,7 +177,7 @@ inline void ClaimEff() {
 }
 inline uint64_t g_eff_ticks = 0; // (tej-lag: TSC de EffectsLog::Add en el registro de tej; solo el hilo dueno)
 
-inline constexpr uint32_t PacketDraws = 64, MaxPackets = 16, Slots = 16, MaxAhead = 12, MaxQueued = 24, MaxWorkers = 6;
+inline constexpr uint32_t PacketDraws = 64, MaxPackets = 32, Slots = 16, MaxAhead = 12, MaxQueued = 24, MaxWorkers = 6;
 
 enum C : uint32_t {
 	// hilo de render
@@ -459,10 +460,12 @@ public:
 	void Hole(const uint32_t* packet, const char* reason);
 	bool Assume(uint64_t addr);
 	void HookMark() {
+		TejCoser::t_nd_event = true; // (tej-cose B2)
 		if (m_slot != nullptr && m_open >= 0) ++m_slot->pk[m_open].holes_other;
 	}
 	void Dispatch() {
 		++m_calls;
+		TejCoser::t_nd_event = true; // (tej-cose B2)
 		if (m_slot != nullptr && m_open >= 0) ++m_slot->pk[m_open].dispatches;
 	}
 	void Close(const Libs::Graphics::Spec::State* st);
@@ -525,7 +528,18 @@ private:
 	// (tej-cose) traducciones retenidas: (pending, serial)
 	std::vector<std::pair<uint64_t, uint64_t>> m_held;
 	uint64_t                                   m_cur_serial = 0;
+	// (tej-cose B2) Al empezar el ultimo draw PM4 del paquete abierto: posicion de su marcador en la lista, sonda, run
+	// indirecto abierto y huecos/dispatches de antes; estado de imagen de antes de ese draw (tej-pre.h).
+	size_t                   m_draw_pos = 0;
+	TejCoser::Probe          m_probe_last;
+	bool                     m_run_last = false;
+	uint32_t                 m_pre_holes = 0, m_pre_other = 0, m_pre_disp = 0;
+	size_t                   m_pre_wr = ~size_t {0}, m_pre_cur = ~size_t {0}, m_pre_bda = ~size_t {0}, m_pre_inv = ~size_t {0};
+	std::vector<TejPre::E>   m_pre_log;
+	void                     Cut(Packet& p);
 };
+// (tej-cose B2) Draws minimos que se quedan para publicar un paquete cortado (si no, se reabre en el draw siguiente).
+inline constexpr uint32_t KeepMin = 16;
 inline thread_local Worker* t_worker = nullptr;
 
 class Shadow {
@@ -1026,6 +1040,7 @@ inline void Worker::Translate(Item& item) {
 	m_open     = -1;
 	m_ord      = 0;
 	m_last_key = ~uint64_t {0};
+	TejCoser::t_nd_event = false, m_pre_log.clear(); // (tej-cose B2)
 	m_calls    = 0;
 	m_assumed  = false;
 	m_job_holes.clear();
@@ -1139,6 +1154,40 @@ inline void CoseLists(Packet& p, const Libs::Graphics::Spec::State& st) {
 		if (idx < st.overlay.size()) add(st.overlay[idx].image);
 }
 
+// (tej-cose B2) Al cerrar: si hubo trabajo no-draw (o un hueco) desde que empezo el ultimo draw PM4, el paquete se queda
+// con los draws de antes (sin ese draw): lista truncada en su marcador, sonda de cuando empezo, end_key = su clave, y
+// el estado de imagen de antes de el (las entradas creadas desde entonces fuera: no las usa lo que se queda).
+inline void Worker::Cut(Packet& p) {
+	auto& c   = p.coser;
+	c.keep    = p.draws, c.cut = false;
+	c.k_holes = p.holes, c.k_other = p.holes_other, c.k_disp = p.dispatches;
+	if (!TejCoser::Wanted4() || !TejCoser::t_nd_event || p.draws == 0) return;
+	c.cut     = true;
+	c.keep    = p.draws - 1;
+	c.k_holes = m_pre_holes, c.k_other = m_pre_other, c.k_disp = m_pre_disp;
+	c.end_key = m_last_key;
+	p.run_open = m_run_last;
+	if (c.probed) c.probe = m_probe_last;
+	if (c.cap_on && m_draw_pos <= c.cap.size()) c.cap.resize(m_draw_pos);
+	else c.cap_on = false;
+	// Lo escrito/actual/BDA/invalidado por el draw cortado y la cola no es de lo que se queda (listas que solo crecen
+	// desde fi_*: se quedan las entradas de antes de ese draw). Sin la cuenta de antes, como estaban (mas estricto).
+	const auto keep_n = [](auto& v, size_t from, size_t pre) {
+		if (pre != ~size_t {0} && pre >= from && pre - from < v.size()) v.resize(pre - from);
+	};
+	keep_n(p.wr, p.fi_wr, m_pre_wr);
+	keep_n(p.cur, p.fi_cur, m_pre_cur);
+	if (m_pre_bda != ~size_t {0} && m_pre_bda >= p.fi_bda) p.n_bda = std::min<uint32_t>(p.n_bda, static_cast<uint32_t>(m_pre_bda - p.fi_bda));
+	if (m_pre_inv != ~size_t {0} && m_pre_inv >= p.fi_inv) p.n_inv = std::min<uint32_t>(p.n_inv, static_cast<uint32_t>(m_pre_inv - p.fi_inv));
+	for (const auto& e: m_pre_log)
+		for (size_t i = 0; i < p.ist.size(); ++i) {
+			if (p.ist[i].image != e.image) continue;
+			if (e.inserted) p.ist.erase(p.ist.begin() + static_cast<std::ptrdiff_t>(i));
+			else p.ist[i].state = e.state, p.ist[i].sub = e.sub, p.ist[i].group = e.group;
+			break;
+		}
+}
+
 inline void Worker::Close(const Libs::Graphics::Spec::State* st) {
 	if (m_slot == nullptr || m_open < 0) return;
 	TejCoser::WorkerClose(m_slot->pk[m_open].coser); // (tej-coser: fin de la sonda del paquete)
@@ -1227,6 +1276,7 @@ inline void Worker::Close(const Libs::Graphics::Spec::State* st) {
 			p.rbx.clear(), p.rbxr.clear(), p.rbx_ok = false;
 		}
 		Compact(p);
+		Cut(p); // (tej-cose B2)
 	}
 	m_slot->pk[m_open].publish_tsc = __rdtsc();
 	m_slot->count.store(static_cast<uint32_t>(m_open) + 1, std::memory_order_release);
@@ -1235,14 +1285,35 @@ inline void Worker::Close(const Libs::Graphics::Spec::State* st) {
 
 inline void Worker::WorkerDraw(const CommandProcessor& cp, RenderContext& r, uint64_t key) {
 	if (m_slot == nullptr || key == m_last_key) return;
-	m_last_key     = key;
 	const auto ord = m_ord++;
-	if (ord % PacketDraws == 0) {
-		if (m_slot != nullptr && m_open >= 0) m_slot->pk[m_open].coser.end_key = key; // (tej-coser)
-		if (m_slot != nullptr && m_open >= 0) m_slot->pk[m_open].run_open = cp.DrawRunSkip() != 0; // (tej-cose)
-		Close();
-		const uint32_t j = ord / PacketDraws;
+	// (tej-cose B2) KYTY_TEJ=4: el paquete se corta en el draw siguiente a cualquier trabajo no-draw del trabajador
+	// (vkCmd no-draw, hueco, dispatch, marca), ademas de cada 64 draws; si lo que se quedaria es corto, se reabre aqui.
+	bool     open = false, reopen = false;
+	uint32_t j    = 0;
+	if (TejCoser::Wanted4()) {
+		const bool ev = TejCoser::t_nd_event;
+		if (m_open >= 0) {
+			const auto& op = m_slot->pk[m_open];
+			if (ev && op.draws < KeepMin + 1) open = reopen = true, j = static_cast<uint32_t>(m_open);
+			else if (ev || op.draws >= PacketDraws) open = true, j = static_cast<uint32_t>(m_open) + 1;
+		} else if (ord == 0) {
+			open = true;
+		}
+	} else if (ord % PacketDraws == 0) {
+		open = true, j = ord / PacketDraws;
+	}
+	if (open) {
+		if (reopen) {
+			(void)TejCoser::Stop(); // (sin publicar: WorkerOpen lo vuelve a empezar en este draw)
+		} else {
+			if (m_slot != nullptr && m_open >= 0) m_slot->pk[m_open].coser.end_key = key; // (tej-coser)
+			if (m_slot != nullptr && m_open >= 0) m_slot->pk[m_open].run_open = cp.DrawRunSkip() != 0; // (tej-cose)
+			Close();
+		}
+		m_last_key = key;
 		if (j >= MaxPackets) {
+			m_open = -1;
+			TejCoser::t_nd_event = false, m_pre_log.clear();
 			Add(WOver);
 			return;
 		}
@@ -1285,7 +1356,24 @@ inline void Worker::WorkerDraw(const CommandProcessor& cp, RenderContext& r, uin
 		m_snap_open = m_snaps.size() > 64 ? m_snaps.size() - 64 : 0;
 		TejCoser::WorkerOpen(p.coser); // (tej-coser: herencia de rendering + sonda desde aqui)
 	}
-	if (m_open >= 0) ++m_slot->pk[m_open].draws;
+	m_last_key = key;
+	if (m_open >= 0) {
+		auto& p = m_slot->pk[m_open];
+		if (TejCoser::Wanted4()) { // (tej-cose B2) lo de antes de este draw, por si el paquete se corta antes de el
+			m_draw_pos   = p.coser.cap.size();
+			m_probe_last = TejCoser::t_probe;
+			m_run_last   = cp.DrawRunSkip() != 0;
+			m_pre_holes = p.holes, m_pre_other = p.holes_other, m_pre_disp = p.dispatches;
+			m_pre_log.clear();
+			TejPre::t_log = &m_pre_log;
+			if (const auto* st = Libs::Graphics::Spec::t_state; st != nullptr)
+				m_pre_wr = st->written.size(), m_pre_cur = st->current.size(), m_pre_bda = st->bda.size(),
+				m_pre_inv = st->invalidated.size();
+			else m_pre_wr = m_pre_cur = m_pre_bda = m_pre_inv = ~size_t {0};
+		}
+		++p.draws;
+	}
+	TejCoser::t_nd_event = false;
 }
 
 inline bool Worker::Assume(uint64_t addr) {
@@ -1299,6 +1387,7 @@ inline bool Worker::Assume(uint64_t addr) {
 
 inline void Worker::Hole(const uint32_t* packet, const char* reason) {
 	const bool draw = packet != nullptr && IsDrawHeader(*packet);
+	TejCoser::t_nd_event = true; // (tej-cose B2: el paquete se corta antes de este draw / de este trabajo)
 	if (draw && m_open >= 0 && m_slot != nullptr) ++m_slot->pk[m_open].holes;
 	if (!draw && m_open >= 0 && m_slot != nullptr) ++m_slot->pk[m_open].holes_other; // (tej-cose)
 	if (draw) TejRepro::MarkHole(); // (A4: la sombra sabe que ese draw del render no tiene pareja por hueco)

@@ -1,6 +1,9 @@
 #pragma once
 // (tej-cose) KYTY_TEJ=4, FASE 2 PASO B: el render COSE de verdad los paquetes de 64 draws del trabajador.
 // Lo incluye tej.h DENTRO de namespace Tej, despues de RealWhy (usa Packet, Slot, EffAcc, g_eff, RealWhy).
+// (B2) El trabajador corta el paquete en el draw siguiente a cualquier trabajo no-draw suyo (vkCmd no-draw, hueco,
+// dispatch, marca) y se queda con los draws de antes (>= KeepMin); la cola no-draw la graba el render por su camino
+// despues de la lista (mismo orden). VERIFICA y la ventana solo cuentan trabajo antes del primer draw o entre draws.
 // En el primer draw de un paquete publicado (GpuDraw) que pasa TODO:
 //  - embudo F1d (registros de draws + rangos/epocas), sin huecos de draw ni de otro tipo, sin dispatches, lista completa
 //    (sin @hueco ni llamada no capturable), sonda del trabajador sin barreras/copias/dispatch/Begin/EndRendering dentro,
@@ -34,17 +37,19 @@ using Libs::Graphics::RenderContext;
 enum M : uint32_t {
 	// motivos de no coser (por paquete candidato, en orden)
 	MFunnel, MHoles, MHolesOther, MDisp, MNoList, MCap, MCapBad, MProbe, MNoRendering, MRun, MReal, MWrite, MBda, MInv,
-	MImgList, MImgState, MCompat, MReplayBad, MSet, MVerify, MBefore, MCount,
+	MImgList, MImgState, MCompat, MReplayBad, MSet, MVerify, MBefore, MShort, MCount,
 	// contadores
 	CCand = MCount, CPk, CDraws, CReplayTicks, CBeforeTicks, CCheckTicks, CVer, CVerOk, CVerDiff, CVerPush, CVerRender,
-	CVerAbandon, CWinWork, CStateEnd, CStateEndOk, CEnsure, CN
+	CVerAbandon, CWinWork, CStateEnd, CStateEndOk, CEnsure,
+	// (tej-cose B2) paquetes cortados (candidatos y cosidos), draws que dejaron fuera; estado de imagen por campo
+	CCut, CCutPk, CCutDraws, CCutLost, CImgSerial, CImgLayout, CImgAccess, CImgStage, CImgGuest, CImgSub, CN
 };
 inline constexpr const char* MName[MCount] = {
     "embudo F1d", "huecos de draw", "huecos no-draw", "dispatches", "sin listas", "sin captura", "llamada no capturable",
     "sonda (barrera/copia/dispatch/Begin/End dentro)", "trabajador fuera de rendering", "run indirecto en el borde",
     "F2p (efectos del render)", "rangos escritos", "BDA", "invalidaciones", "imagen sin overlay", "estado de imagen distinto",
     "rendering del render distinto", "lista mal formada", "set no anotado", "verificacion (se traduce)",
-    "subida rompio el rendering"};
+    "subida rompio el rendering", "corto (menos de KeepMin draws)"};
 inline uint64_t g_c[CN] {}; // (solo el hilo de render)
 inline void     Add(uint32_t k, uint64_t v = 1) { g_c[k] += v; }
 inline uint64_t g_why[Tej::RN] {}; // motivos F2p (RealWhy)
@@ -55,6 +60,8 @@ inline std::atomic<bool> g_off {false};
 inline bool g_nat_open = false;
 inline bool              g_sewn_dcb = false;
 
+[[nodiscard]] inline uint32_t KeepMinR() { return Tej::KeepMin; }
+
 [[nodiscard]] inline bool Enabled() {
 	if (!TejCoser::Wanted4() || g_off.load(std::memory_order_relaxed)) return false;
 	return Tej::Mode() == 1 || Tej::g_ab_on.load(std::memory_order_relaxed);
@@ -62,8 +69,9 @@ inline bool              g_sewn_dcb = false;
 
 // Ventana del paquete cosido (solo el hilo de render).
 struct Win {
-	bool     on = false;
-	uint64_t end_key = 0, work0 = 0;
+	bool     on = false, at_end = false;
+	uint64_t end_key = 0, work0 = 0, work_end = 0;
+	char     why[192] = "";
 	uint32_t left = 0;
 	const Tej::Slot* slot = nullptr;
 	uint32_t next = 0; // indice del paquete siguiente en la ranura
@@ -99,7 +107,11 @@ inline void Verdict() {
 	if (v == 1) Add(CVerOk);
 	else if (v == 3) Add(CVerPush);
 	else if (v == 5) Add(CVerAbandon);
-	else if (v == 4) Add(CVerRender), Kill("el render grabo barreras/copias/rendering dentro del paquete");
+	else if (v == 4) {
+		char m[320];
+		std::snprintf(m, sizeof(m), "el render grabo trabajo no-draw dentro del paquete: %s", TejCoser::g_vdetail);
+		Add(CVerRender), Kill(m);
+	}
 	else Add(CVerDiff), Kill("en draws/args/pipeline/sets/VB-IB/estado dinamico (comparacion alineada por contenido)");
 	const uint64_t n = g_c[CVerOk] + g_c[CVerPush] + g_c[CVerDiff] + g_c[CVerRender];
 	if (n >= 8 && g_c[CVerPush] * 4 > n) Kill("solo en push, en mas del 25 % de las verificaciones");
@@ -110,8 +122,18 @@ inline void CloseWin(const CommandProcessor* cp, uint64_t key) {
 	if (!w.on) return;
 	w.on = false;
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
-	if (LocalVulkanRecording::RecordedWork() != w.work0)
-		Add(CWinWork), Kill("el render grabo trabajo Vulkan dentro de la ventana cosida (orden)");
+	// (tej-cose B2) Solo el trabajo grabado ENTRE los draws saltados (hasta el ultimo): el de despues (cola, PM4 que no
+	// son draws tras el ultimo draw del paquete) va despues de la lista, en el mismo orden que por el camino normal.
+	if (!w.at_end) {
+		const TejCoser::Probe pr = TejCoser::Stop();
+		w.work_end               = LocalVulkanRecording::RecordedWork();
+		if (pr.nd != 0) TejCoser::Detail(w.why, sizeof(w.why), pr);
+	}
+	if (w.work_end != w.work0) {
+		char m[320];
+		std::snprintf(m, sizeof(m), "el render grabo trabajo Vulkan entre los draws de la ventana cosida (orden): %s", w.why);
+		Add(CWinWork), Kill(m);
+	}
 #endif
 	if (g_r != nullptr) Forget(*g_r);
 	// El estado del render al acabar = el que el trabajador tenia al empezar el paquete siguiente (diagnostico).
@@ -133,12 +155,23 @@ inline void Tick(const CommandProcessor& cp, uint64_t key) {
 [[nodiscard]] inline bool Skip(uint64_t key) {
 	auto& w = g_win;
 	if (!w.on || key >= w.end_key || w.left == 0) return false;
-	--w.left;
+	if (--w.left == 0) { // (tej-cose B2) ultimo draw del paquete: lo grabado hasta aqui estaria fuera de orden
+		w.at_end = true;
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+		const TejCoser::Probe pr = TejCoser::Stop();
+		w.work_end               = LocalVulkanRecording::RecordedWork();
+		if (pr.nd != 0) TejCoser::Detail(w.why, sizeof(w.why), pr);
+#endif
+	}
 	return true;
 }
 
 [[nodiscard]] inline bool SameImg(const Libs::Graphics::VulkanImageState& a, const Libs::Graphics::VulkanImageState& b) {
 	return a.layout == b.layout && a.access_mask == b.access_mask && a.pl_stage == b.pl_stage && a.guest == b.guest;
+}
+
+inline void ImgWhy(const Libs::Graphics::VulkanImageState& r, const Libs::Graphics::VulkanImageState& w) {
+	Add(r.layout != w.layout ? CImgLayout : r.access_mask != w.access_mask ? CImgAccess : r.pl_stage != w.pl_stage ? CImgStage : CImgGuest);
 }
 
 // En el punto de cose (render). true = cosido: la ventana queda abierta y los draws del paquete se saltan.
@@ -154,10 +187,15 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	} timer {t0};
 	Add(CCand);
 	const auto& c = p.coser;
+	(void)no_holes, (void)sewn;
+	// (tej-cose B2) Lo que se queda: los `keep` draws de antes del trabajo no-draw (paquete cortado) o todos.
+	const uint32_t keep = c.keep;
+	if (c.cut) Add(CCut), Add(CCutLost, p.draws - keep);
 	if (!f1d) return Add(MFunnel), false;
-	if (!no_holes || sewn != p.draws) return Add(MHoles), false;
-	if (p.holes_other != 0) return Add(MHolesOther), false;
-	if (p.dispatches != 0) return Add(MDisp), false;
+	if (keep < KeepMinR()) return Add(MShort), false;
+	if (c.k_holes != 0) return Add(MHoles), false;
+	if (c.k_other != 0) return Add(MHolesOther), false;
+	if (c.k_disp != 0) return Add(MDisp), false;
 	if (g_nat_open) return Add(MHolesOther), false;
 	if (!p.lists) return Add(MNoList), false;
 	if (!c.cap_on || c.cap.empty()) return Add(MCap), false;
@@ -184,13 +222,17 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	if (p.n_inv != 0) return Add(MInv), false;
 	if (!p.ist_ok) return Add(MImgList), false;
 	for (const auto& i: p.ist) {
-		if (i.image == nullptr || i.image->serial != i.serial) return Add(MImgState), false;
+		if (i.image == nullptr || i.image->serial != i.serial) return Add(MImgState), Add(CImgSerial), false;
 		const Libs::Graphics::Image::StateLock lock(*i.image);
 		const auto&                            b = i.image->backing;
-		if (!SameImg(b.state, i.state) || b.subresource_states.size() != i.sub.size() || i.image->transit_group != i.group)
-			return Add(MImgState), false;
+		// (tej-cose B2) El grupo de transito ya no se exige: es el numero de la llamada a CommitBindings que la puso (por
+		// hilo) y solo se compara con el grupo ACTUAL (deduplicar dentro de una misma llamada, Image::GetBarriers); el de
+		// una llamada pasada nunca es el de una futura, asi que no cambia ninguna barrera despues del paquete.
+		if (!SameImg(b.state, i.state)) return Add(MImgState), ImgWhy(b.state, i.state), false;
+		if (b.subresource_states.size() != i.sub.size()) return Add(MImgState), Add(CImgSub), false;
 		for (size_t k = 0; k < i.sub.size(); ++k)
-			if (!SameImg(b.subresource_states[k], i.sub[k])) return Add(MImgState), false;
+			if (!SameImg(b.subresource_states[k], i.sub[k]))
+				return Add(MImgState), ImgWhy(b.subresource_states[k], i.sub[k]), false;
 	}
 	auto& sch = r.GetCommandScheduler();
 	if (Libs::Graphics::CommandScheduler::ThreadRecorder() != nullptr || !sch.Active() || sch.Current().IsInvalid())
@@ -226,7 +268,7 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 		if (TejCoser::g_live.on) TejCoser::Finish(false);
 		Verdict();
 		TejCoser::g_vwant = true;
-		TejCoser::RenderOpen(c, p.draws, true, true, r);
+		TejCoser::RenderOpen(c, keep, true, true, r);
 		if (!TejCoser::g_live.on) TejCoser::g_vwant = false;
 		else Add(CVer);
 		return Add(MVerify), false;
@@ -266,13 +308,17 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	for (const auto id: p.tbuf) bc.TouchSpeculated(id);
 	auto& w  = g_win;
 	w.on     = true;
+	w.at_end = false, w.work_end = 0, w.why[0] = 0;
 	w.end_key = c.end_key;
-	w.left   = p.draws;
+	w.left   = keep;
 	w.slot   = &s;
 	w.next   = pk_index + 1;
 	w.work0  = LocalVulkanRecording::RecordedWork();
+	if (TejCoser::g_live.on) TejCoser::Finish(false);
+	TejCoser::Start(); // (tej-cose B2: detalle de lo que el render grabe entre los draws saltados)
 	g_sewn_dcb = true;
-	Add(CPk), Add(CDraws, p.draws);
+	Add(CPk), Add(CDraws, keep);
+	if (c.cut) Add(CCutPk), Add(CCutDraws, keep);
 	return true;
 #endif
 }
@@ -308,6 +354,11 @@ inline void Print(double frames, double ns_per_tick, bool b_side, double delta) 
 	            static_cast<double>(v[CCheckTicks]) * ns_per_tick / 1e6 / f);
 	for (uint32_t i = 0; i < MCount; ++i)
 		if (v[i] != 0) std::printf(" %s %.1f,", MName[i], pc(v[i]));
+	// (tej-cose B2) paquetes cortados en el trabajo no-draw y estado de imagen distinto por campo
+	std::printf(" | CORTADOS (B2): candidatos %.1f/fot (dejan fuera %.1f draws/fot), cosidos %.1f pk/fot = %.0f draws/fot |"
+	            " imagen distinta por (/fot): serial %.1f, layout %.1f, acceso %.1f, etapas %.1f, guest %.1f, subrecursos %.1f",
+	            v[CCut] / f, v[CCutLost] / f, v[CCutPk] / f, v[CCutDraws] / f, v[CImgSerial] / f, v[CImgLayout] / f,
+	            v[CImgAccess] / f, v[CImgStage] / f, v[CImgGuest] / f, v[CImgSub] / f);
 	std::printf(" | F2p por motivo (/fot):");
 	for (uint32_t i = 1; i < Tej::RN; ++i)
 		if (why[i] != 0) std::printf(" %s %.1f,", Tej::RNames[i], why[i] / f);
