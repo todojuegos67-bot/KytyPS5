@@ -771,9 +771,11 @@ static void VulkanInitSubgroupSizeControl(vk::PhysicalDevice physical_device,
 	                               : Translate::TranslatorFeatures & ~Translate::TranslatorFeatureNativeFloatMinMax) &
 	                          PixelInterlockFeatureMask(graphics);
 	if (device_properties.vendorID != 0x10deu) {
-		Translate::SetTranslatorDeviceFeatures(features & ~Translate::TranslatorFeatureCooperativeHalves,
-		                                       (amd ? Translate::TranslatorFeatureTableSlotsAtUse : 0u) |
-		                                           Translate::TranslatorFeatureSaturateNanZero);
+		// (amd-negro, 28/11) saturate NaN->0 APAGADO por defecto hasta que un usuario de AMD lo pruebe (no probado);
+		// KYTY_SATURATE_NAN0=1 lo enciende.
+		Translate::SetTranslatorDeviceFeatures(
+		    features & ~Translate::TranslatorFeatureCooperativeHalves & ~Translate::TranslatorFeatureSaturateNanZero,
+		    (amd ? Translate::TranslatorFeatureTableSlotsAtUse : 0u));
 		std::printf("Cooperative halves: off on this GPU (tested on NVIDIA GPUs; KYTY_LANE_LOCAL_COOP=1 forces them)%s\n",
 		            amd ? "; table mode slots loaded at use, float min/max native" : "");
 	} else {
