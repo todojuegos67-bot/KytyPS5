@@ -28,6 +28,8 @@ enum Cell : uint32_t {
 	NWritten, NWrittenObtain, NRead, NReprove, NResolve, NResolveRing, NResolveObtain, NBlocks,
 	NWhyWords, NWhySpecial, NWhyRegistration, NWhyReproveFail, NWhyRingCopy,
 	NResets, NEvictedLive,
+	// (obtain de escritos) por que no hubo atajo, y sus ciclos muestreados
+	NObFormatted, NObRole, NObSpec, NObLane, NObMemoOff, NObTrad1Miss, YObFormatted, YObPlain,
 	NCells
 };
 inline void Count(Cell c, uint64_t v = 1) { Reent::Add<Tag, NCells>(c, v); }
@@ -86,6 +88,10 @@ inline void Window(double busy_ms, double fps, double frames, bool keep, double 
 	            pf(NWhyWords), pf(NWhySpecial), pf(NWhyRegistration), pf(NWhyReproveFail), pf(NWhyRingCopy),
 	            pf(NResets), pf(NEvictedLive));
 	if (m == 2) std::printf(" | ventanas A %.0f B %.0f | delta interpolado B-A %+.3f ms/fot", cnt[0], cnt[1], delta);
+	std::printf(" | obtain escritos por: formateado %.0f (%.3f ms) rol %.0f especulacion %.0f lane %.0f memo-apagada %.0f "
+	            "fallo-trad1 %.0f (sin formato %.3f ms)",
+	            pf(NObFormatted), ms(YObFormatted), pf(NObRole), pf(NObSpec), pf(NObLane), pf(NObMemoOff),
+	            pf(NObTrad1Miss), ms(YObPlain));
 	std::printf("\n");
 	std::fflush(stdout);
 }

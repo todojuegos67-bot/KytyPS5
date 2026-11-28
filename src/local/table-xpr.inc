@@ -2294,7 +2294,16 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							const bool     sample = trad1 != 0 && (trad1 == 1 || verify) && Trad1::SampleFull();
 							const uint64_t start  = sample ? __rdtsc() : 0;
 							if (block_stats) ++LiveCensus::g_table_blocks[1];
-							if (Techo::On()) BloquesSub::Count(BloquesSub::NWrittenObtain);
+							if (Techo::On()) {
+								BloquesSub::Count(BloquesSub::NWrittenObtain);
+								BloquesSub::Count(formatted                      ? BloquesSub::NObFormatted
+								                  : Role() != 0                  ? BloquesSub::NObRole
+								                  : Spec::Current() != nullptr   ? BloquesSub::NObSpec
+								                  : LaneSync::g_on               ? BloquesSub::NObLane
+								                  : !own_plain                   ? BloquesSub::NObMemoOff
+								                                                 : BloquesSub::NObTrad1Miss);
+							}
+							BloquesSub::Timer sub_ob(formatted ? BloquesSub::YObFormatted : BloquesSub::YObPlain);
 							proof.memo                 = false;
 							const auto [owner, offset] = buffer_cache.ObtainBuffer(address, size, true, formatted);
 							region_epochs.fill({UINT64_MAX, 0}); // (its uploads may have moved them)
