@@ -302,8 +302,6 @@ struct RenderExecutor::TableXpr {
 	static constexpr uint64_t RingCopyMark = uint64_t {1} << 63u;
 	static constexpr size_t           ResolvedEntries = 65536;
 	std::unique_ptr<ResolvedBuffer[]> resolved = std::make_unique<ResolvedBuffer[]>(ResolvedEntries);
-	// (bloques-par, KYTY_BLOQUES_PAR) V# leidos resueltos por ObtainBuffer, por paridad de fotograma y palabras.
-	std::unique_ptr<ResolvedBuffer[]> par_memo;
 	// A copy in the table upload ring of a small range the guest wrote (TableBlocks reads such a range from a copy,
 	// none held: the guest writes its pages unseen), direct-mapped by the range: the main executor's uses share it
 	// while no point the guest could learn that GPU work ran at passed (PageManager::ObservationEpoch: until then the
@@ -361,7 +359,7 @@ struct RenderExecutor::TableXpr {
 		const Buffer*           owner_buffer = nullptr;
 		uint64_t                tick = 0, registration = 0, obtain_epoch = 0, cpu_epoch = 0;
 	};
-	static constexpr size_t                WrittenEntries = BloquesSub::BigEntries; // (bloques-sub: 1024 usadas si apagado)
+	static constexpr size_t                WrittenEntries = 1024;
 	std::array<WrittenRange, WrittenEntries> written;
 	// (trad1b, KYTY_TRAD1; local/trad1.h) A written range's last full ObtainBuffer (the main executor, no speculation,
 	// unformatted), keyed by the range itself (its clamped address and size: what ObtainBuffer is asked), not by the
@@ -2133,6 +2131,12 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		const auto& plan    = program.table_plan;
 		auto&       block   = table.blocks[st];
 		auto&       entries = table.entries[st];
+		// (bloques-pf, KYTY_BLOQUES_PF) las entradas held de los V# de solo lectura pedidas a memoria ya, antes de la
+		// pasada de los escritos: su lectura (~28k/fot, una linea de 64 B dispersa en 4 MiB) deja de esperar a la RAM.
+		if (BloquesPf::Active())
+			for (size_t i = 0; i < plan.buffers.size(); ++i)
+				if (const auto& r = program.info.buffers[i]; !(r.written || r.atomic) && entries[i].second != nullptr)
+					BloquesPf::Prefetch(entries[i].second);
 		// The buffers it writes first: a range it also reads through another V# is GPU-written by then, as the
 		// normal path's second lookup (RebindBuffers) sees it (not a copy of the guest's bytes in the ring).
 		for (size_t n = 0; n < 2 * plan.buffers.size(); ++n) {
@@ -2159,7 +2163,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				if (block_stats) ++LiveCensus::g_table_blocks[0];
 				BloquesSub::Timer sub_timer(BloquesSub::YWritten); // (bloques-sub)
 				if (Techo::On()) BloquesSub::Count(BloquesSub::NWritten);
-				auto& proof = table.written[XXH3_64bits(words4.data(), sizeof(words4)) & BloquesSub::WrittenMask()];
+				auto& proof = table.written[XXH3_64bits(words4.data(), sizeof(words4)) & (TableXpr::WrittenEntries - 1)];
 				if (proof.special != table.special_generation || proof.words != words4) {
 					if (Techo::On()) {
 						BloquesSub::Count(BloquesSub::NResets);
@@ -2353,25 +2357,6 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			if (block_stats) ++LiveCensus::g_table_blocks[2];
 			auto& held    = *entries[i].second;
 			bool  current = held.words == words4 && (held.special == 0 || held.special == table.special_generation);
-			// (bloques-par) N reutiliza lo de N-2 (doble bufer del juego); despues, la validacion de siempre.
-			const bool par_on = Role() == 0 && Spec::Current() == nullptr && BloquesPar::Active();
-			const size_t par_slot =
-			    par_on ? (LiveControl::g_flips.load(std::memory_order_relaxed) & 1u) * BloquesPar::Entries +
-			                 (XXH3_64bits(words4.data(), sizeof(words4)) & (BloquesPar::Entries - 1))
-			           : 0;
-			bool par_taken = false;
-			if (!current && par_on) {
-				if (!table.par_memo) table.par_memo = std::make_unique<TableXpr::ResolvedBuffer[]>(2 * BloquesPar::Entries);
-				const auto& m = table.par_memo[par_slot];
-				BloquesPar::Count(BloquesPar::CLook);
-				if (m.words == words4 && m.size != 0 && (m.registration & TableXpr::RingCopyMark) == 0 &&
-				    (m.special == 0 || m.special == table.special_generation)) {
-					held      = m;
-					current   = true;
-					par_taken = true;
-					BloquesPar::Count(BloquesPar::CHit);
-				}
-			}
 			// (bloques-sub, solo TECHO) por que se resuelve; y el tiempo de este V# de solo lectura.
 			const bool sub_on   = Techo::On();
 			auto       sub_why  = held.words != words4 ? BloquesSub::NWhyWords : BloquesSub::NWhySpecial;
@@ -2617,12 +2602,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					fresh.registration = buffer_cache.RegistrationEpoch(); // (after ObtainBuffer's own registrations)
 				}
 				held = fresh;
-				if (par_on && fresh.size != 0 && (fresh.registration & TableXpr::RingCopyMark) == 0) {
-					if (!table.par_memo) table.par_memo = std::make_unique<TableXpr::ResolvedBuffer[]>(2 * BloquesPar::Entries);
-					table.par_memo[par_slot] = fresh;
-					BloquesPar::Count(BloquesPar::CStore);
-				}
-			} else if (par_taken) BloquesPar::Count(BloquesPar::CValid);
+			}
 			// (A speculation's: the buffer of the range its device address is in.)
 			if (auto* spec = Spec::Current(); spec != nullptr && held.size != 0) spec->NoteBufferRange(held.address, held.size);
 			const auto [word, stride]      = word_of(words4);

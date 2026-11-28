@@ -13,7 +13,7 @@
 #include "local/buffercache-par.h" // (buffercache-par)
 #include "local/bloques-rapido.h"
 #include "local/bloques-chk.h"
-#include "local/bloques-par.h"
+#include "local/bloques-pf.h"
 #include "local/bloques-sub.h"
 #include "local/trad1-prueba.h"
 #include "local/regs-rapido.h"
@@ -233,7 +233,7 @@ inline void Report(int64_t flip_ns, int64_t idle_ns_total) {
 		PostNativo::Window(busy, n * 1e3 / wall_ms, n, keep);     // (postnativo, contador del postproceso)
 		BloquesRapido::Window(busy, n * 1e3 / wall_ms, n, keep);  // (bloques-rapido)
 		BloquesChk::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc * 1e6); // (bloques-chk, KYTY_BLOQUES_CHK)
-		BloquesPar::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-par, KYTY_BLOQUES_PAR)
+		BloquesPf::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-pf, KYTY_BLOQUES_PF)
 		BloquesSub::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc * 1e6); // (bloques-sub, KYTY_BLOQUES_SUB)
 		ProtLoteAb::Window(busy, n * 1e3 / wall_ms, n, keep);     // (prot-lote-ab, KYTY_PROT_LOTE)
 		Trad1Prueba::Window(busy, n, keep);                      // (trad1-prueba, KYTY_TRAD1_PRUEBA)

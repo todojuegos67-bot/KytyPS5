@@ -4,11 +4,7 @@
 // 1) Medida (solo KYTY_TECHO=1, 1 de cada 8 V# con rdtsc, escalado x8): ms/fot por subpaso: V# escritos (memo /
 //    atajo trad1 / ObtainBuffer), V# leidos tomados del held, reprueba, resolucion (copia al anillo / ObtainBuffer) y
 //    la copia final del bloque al anillo; y por que se resuelve (palabras nuevas, special, registro, reprueba fallida).
-// 2) Mejora KYTY_BLOQUES_SUB (apagado por defecto; 1 encendido; 2 A/B cada 5 s bajo KYTY_TECHO=1): la memo de V#
-//    escritos (TableXpr::written) era directa de 1024 entradas para ~5100 V# escritos/fot: "pruebas_V#_rehechas
-//    palabras=1548/fot" ([trad1]); una colision tira una prueba viva del mismo tick y el V# vuelve al atajo trad1 o a
-//    ObtainBuffer (2.2 us). Encendido usa 4096 entradas (mismas comprobaciones por uso: solo cambia donde vive).
-//    Contador "expulsadas vivas": colisiones que tiraron una memo valida del mismo tick (lo que la mejora recupera).
+// 2) (La memo de escritos de 4096 entradas se retiro: expulsadas vivas 18-20/fot, log 20261128-205626-998.)
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -23,33 +19,6 @@
 #include "local/techo.h"
 
 namespace BloquesSub {
-
-inline constexpr uint32_t BigEntries   = 4096;
-inline constexpr uint32_t SmallEntries = 1024;
-
-[[nodiscard]] inline int Mode() {
-	static const int mode = [] {
-		const char* v = std::getenv("KYTY_BLOQUES_SUB");
-		int         m = v != nullptr ? std::atoi(v) : 0;
-		if (m != 1 && m != 2) m = 0;
-		if (m == 2 && !Techo::On()) {
-			std::printf("[bloques-sub] KYTY_BLOQUES_SUB=2 sin KYTY_TECHO=1: queda en 1\n");
-			m = 1;
-		}
-		if (m != 0) {
-			std::printf("[bloques-sub] KYTY_BLOQUES_SUB=%d (%s): memo de V# escritos de %u entradas (antes %u)\n", m,
-			            m == 1 ? "encendido" : "A/B cada 5 s, B = encendido", BigEntries, SmallEntries);
-			std::fflush(stdout);
-		}
-		return m;
-	}();
-	return mode;
-}
-inline std::atomic<bool> g_ab_on {false};
-[[nodiscard]] inline uint32_t WrittenMask() {
-	const int m = Mode();
-	return (m == 1 || (m == 2 && g_ab_on.load(std::memory_order_relaxed))) ? BigEntries - 1 : SmallEntries - 1;
-}
 
 struct Tag;
 enum Cell : uint32_t {
@@ -83,10 +52,10 @@ struct Timer {
 // Ventana de 5 s de [techo] (como BloquesChk::Window).
 inline void Window(double busy_ms, double fps, double frames, bool keep, double ns_per_cycle) {
 	if (!Techo::On() || frames <= 0) return;
-	const int m = Mode();
+	const int m = 0;
 	uint64_t  c[NCells];
 	Reent::Take<Tag, NCells>(c);
-	const bool was   = g_ab_on.load(std::memory_order_relaxed);
+	const bool was   = false;
 	double     delta = 0, cnt[2] {};
 	if (m == 2) {
 		struct W {
@@ -119,7 +88,6 @@ inline void Window(double busy_ms, double fps, double frames, bool keep, double 
 	if (m == 2) std::printf(" | ventanas A %.0f B %.0f | delta interpolado B-A %+.3f ms/fot", cnt[0], cnt[1], delta);
 	std::printf("\n");
 	std::fflush(stdout);
-	if (m == 2) g_ab_on.store(!was, std::memory_order_relaxed);
 }
 
 } // namespace BloquesSub
