@@ -2401,6 +2401,12 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				}
 				current = false;
 				sub_why = BloquesSub::NWhyRingCopy;
+				if (sub_on)
+					BloquesSub::Count(!(Role() == 0 && Spec::Current() == nullptr) ? BloquesSub::NRcOwn
+					                  : held.registration != (TableXpr::RingCopyMark | PageManager::ObservationEpoch())
+					                      ? BloquesSub::NRcObservation
+					                  : cpu_epoch(held.address, held.size) != held.cpu_epoch ? BloquesSub::NRcCpu
+					                                                                         : BloquesSub::NRcGpu);
 			}
 			// (A speculation's guest memory writes wait for its commit: such a range is resolved, ObtainBuffer decides.)
 			if (const auto* spec = Spec::Current();

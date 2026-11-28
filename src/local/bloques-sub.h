@@ -30,6 +30,8 @@ enum Cell : uint32_t {
 	NResets, NEvictedLive,
 	// (obtain de escritos) por que no hubo atajo, y sus ciclos muestreados
 	NObFormatted, NObRole, NObSpec, NObLane, NObMemoOff, NObTrad1Miss, YObFormatted, YObPlain,
+	// (copia del anillo held que no vale) por que: rol/especulacion, epoca de observacion, epoca CPU, pagina GPU
+	NRcOwn, NRcObservation, NRcCpu, NRcGpu,
 	NCells
 };
 inline void Count(Cell c, uint64_t v = 1) { Reent::Add<Tag, NCells>(c, v); }
@@ -92,6 +94,8 @@ inline void Window(double busy_ms, double fps, double frames, bool keep, double 
 	            "fallo-trad1 %.0f (sin formato %.3f ms)",
 	            pf(NObFormatted), ms(YObFormatted), pf(NObRole), pf(NObSpec), pf(NObLane), pf(NObMemoOff),
 	            pf(NObTrad1Miss), ms(YObPlain));
+	std::printf(" | copia-anillo por: rol %.0f observacion %.0f cpu %.0f gpu %.0f", pf(NRcOwn), pf(NRcObservation),
+	            pf(NRcCpu), pf(NRcGpu));
 	std::printf("\n");
 	std::fflush(stdout);
 }
