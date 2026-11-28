@@ -181,7 +181,7 @@ inline void ClaimEff() {
 }
 inline uint64_t g_eff_ticks = 0; // (tej-lag: TSC de EffectsLog::Add en el registro de tej; solo el hilo dueno)
 
-inline constexpr uint32_t PacketDraws = 64, MaxPackets = 32, Slots = 16, MaxAhead = 12, MaxQueued = 24, MaxWorkers = 6;
+inline constexpr uint32_t PacketDraws = 64, MaxPackets = 128, Slots = 16, MaxAhead = 12, MaxQueued = 24, MaxWorkers = 6;
 
 enum C : uint32_t {
 	// hilo de render
@@ -556,7 +556,10 @@ private:
 	void                     Cut(Packet& p);
 };
 // (tej-cose B2) Draws minimos que se quedan para publicar un paquete cortado (si no, se reabre en el draw siguiente).
-inline constexpr uint32_t KeepMin = 16;
+// (tej-techo) 16 -> 4: comprobar cuesta 4.13 us/paquete (banco tej-cheque) y coser ahorra ~1.27 us/draw (traducir
+// DRAW_INDEX_INDIRECT 3.39 ms / 2524 = 1.34 us menos reproducir 0.073 us): rentable desde 3.3 draws. Con 16 casi
+// ningun tramo entre trabajo no-draw llegaba (1.8 candidatos/fot de ~1061 draws/fot con ~450 eventos no-draw/fot).
+inline constexpr uint32_t KeepMin = 4;
 inline thread_local Worker* t_worker = nullptr;
 
 class Shadow {

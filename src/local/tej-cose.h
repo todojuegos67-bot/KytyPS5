@@ -47,7 +47,9 @@ enum M : uint32_t {
 	// (tej-cheque) desglose de comprobar (ticks) y cuantos van al recorrido completo
 	CTkScan, CTkEp, CTkFull, CTkImg, CTkCompat, CTkBuf, CScanN, CEpN, CEpFall, CEpLost, CBufFall, CPreNone,
 	// (tej-corte) verificaciones con trabajo dentro SOLO de ganchos solo-render (aprendido, no apaga); F1d por componente
-	CVerHook, CF1Gfx, CF1Cs, CF1Buf, CF1Img, CF1Map, CN
+	CVerHook, CF1Gfx, CF1Cs, CF1Buf, CF1Img, CF1Map,
+	// (tej-techo) candidatos por draws que se quedan: 1-3, 4-7, 8-15, 16-31, >= 32
+	CKb0, CKb1, CKb2, CKb3, CKb4, CN
 };
 inline constexpr const char* MName[MCount] = {
     "embudo F1d", "huecos de draw", "huecos no-draw", "dispatches", "sin listas", "sin captura", "llamada no capturable",
@@ -205,6 +207,7 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	// (tej-cose B2) Lo que se queda: los `keep` draws de antes del trabajo no-draw (paquete cortado) o todos.
 	const uint32_t keep = c.keep;
 	if (c.cut) Add(CCut), Add(CCutLost, p.draws - keep);
+	Add(keep < 4 ? CKb0 : keep < 8 ? CKb1 : keep < 16 ? CKb2 : keep < 32 ? CKb3 : CKb4);
 	if (!f1d) {
 		// (tej-corte) por componente (el primero que falla): 1 registros de draws, 2 CS, 4 buffers, 8 imagenes, 16 mapeos
 		Add(f1d_fail & 1u ? CF1Gfx : f1d_fail & 2u ? CF1Cs : f1d_fail & 4u ? CF1Buf : f1d_fail & 8u ? CF1Img : CF1Map);
@@ -427,6 +430,8 @@ inline void Print(double frames, double ns_per_tick, bool b_side, double delta) 
 		            static_cast<double>(v[CTkCompat]) * us, std::max(0.0, tot - prt) * us, v[CBufFall] / f,
 		            static_cast<double>(v[CTkBuf]) * us, v[CPreNone] / f);
 	}
+	std::printf(" | candidatos por draws que se quedan (/fot): 1-3 %.1f, 4-7 %.1f, 8-15 %.1f, 16-31 %.1f, >=32 %.1f",
+	            v[CKb0] / f, v[CKb1] / f, v[CKb2] / f, v[CKb3] / f, v[CKb4] / f);
 	std::printf(" | F1d falla por (/fot): registros %.1f, CS %.1f, buffers %.1f, imagenes %.1f, mapeos %.1f | ganchos solo-render:"
 	            " renderings aprendidos %u (lleno %llu), verificaciones con solo gancho dentro %.0f",
 	            v[CF1Gfx] / f, v[CF1Cs] / f, v[CF1Buf] / f, v[CF1Img] / f, v[CF1Map] / f, TejGancho::g_n,
