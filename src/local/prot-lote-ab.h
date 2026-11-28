@@ -20,7 +20,9 @@ namespace ProtLoteAb {
 [[nodiscard]] inline int Mode() {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_PROT_LOTE");
-		int         m = v != nullptr ? std::atoi(v) : 0;
+		// (28/11) ENCENDIDO POR DEFECTO: medido en el PC del usuario (log 20261128-190757, build f27db48): delta B-A
+		// -0.22..-0.35 ms/fot en 6 ventanas, sin errores ni crash. =0 lo apaga.
+		int         m = v != nullptr ? std::atoi(v) : 1;
 		if (m != 1 && m != 2) m = 0;
 		if (m == 2 && !Techo::On()) m = 1;
 		std::printf("[prot-lote] KYTY_PROT_LOTE=%d: %s\n", m,
