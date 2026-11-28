@@ -1,6 +1,6 @@
 #ifndef EMULATOR_SRC_LOCAL_BLOQUES_FMT_H_
 #define EMULATOR_SRC_LOCAL_BLOQUES_FMT_H_
-// (bloques-fmt) KYTY_BLOQUES_FMT (apagado por defecto; 1 encendido; 2 A/B cada 5 s bajo KYTY_TECHO=1).
+// (bloques-fmt) KYTY_BLOQUES_FMT (ENCENDIDO por defecto; 0 apaga; 2 A/B cada 5 s bajo KYTY_TECHO=1).
 // TableBlocks, V# escritos FORMATEADOS (texel): 1074/fot iban siempre a ObtainBuffer (0.380 ms, log 20261128-210613-959,
 // [bloques-sub] "obtain escritos por: formateado"), porque la memo del mismo envio (TableXpr::written) solo servia a los
 // sin formato. Encendido la usan tambien, con la misma validacion (mismo tick, epoca de registro, WrittenObtainEpoch,
@@ -18,7 +18,7 @@ namespace BloquesFmt {
 [[nodiscard]] inline int Mode() {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_BLOQUES_FMT");
-		int         m = v != nullptr ? std::atoi(v) : 0;
+		int         m = v != nullptr ? std::atoi(v) : 1; // encendido por defecto: B-A -0.55/-0.51 ms (log 20261128-212628-274), sin fallos; =0 apaga
 		if (m != 1 && m != 2) m = 0;
 		if (m == 2 && !Techo::On()) {
 			std::printf("[bloques-fmt] KYTY_BLOQUES_FMT=2 sin KYTY_TECHO=1: queda en 1\n");
