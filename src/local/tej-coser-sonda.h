@@ -46,6 +46,13 @@ struct Probe {
 	const char* lead_who = nullptr;
 	const char* post_who = nullptr;
 	uint32_t    ndo = 0, ndo_at_last = 0;
+	// (tej-end) Pila (direcciones del exe como en el .map: 0x140000000 + rva) de la primera no-draw entre draws sin gancho
+	// (solo el hilo de render, t_stack) y si el BeginRendering siguiente a un End entre draws volvio al MISMO rendering
+	// (-1 no hubo, 0 otro, 1 el mismo: End/Begin sin trabajo = cierre espureo del render).
+	static constexpr uint32_t kStack = 6;
+	uint64_t    post_stack[kStack] {};
+	uint32_t    post_n     = 0;
+	int         begin_same = -1;
 	[[nodiscard]] uint32_t Inner() const noexcept { return at_last > lead ? at_last - lead : 0; }
 	[[nodiscard]] uint32_t Tail() const noexcept { return nd > at_last ? nd - at_last : 0; }
 	// El render la hace EN ORDEN si se reproduce la lista: nada antes del primer draw ni entre draws (la cola, despues del
@@ -63,6 +70,29 @@ inline thread_local bool  t_on = false;
 inline thread_local const char* t_who      = nullptr;
 inline thread_local bool        t_who_port = false;
 inline thread_local uint32_t    t_ends     = 0;
+// (tej-end) solo el hilo de render captura pilas; clave del ultimo rendering cerrado y si el Begin en curso lo repite
+inline thread_local bool        t_stack      = false;
+inline thread_local uint64_t    t_end_key    = 0;
+inline thread_local bool        t_begin_same = false;
+#if defined(_WIN32)
+extern "C" __declspec(dllimport) unsigned short __stdcall RtlCaptureStackBackTrace(unsigned long, unsigned long, void**, unsigned long*);
+extern "C" char __ImageBase;
+#endif
+[[gnu::noinline]] inline uint32_t CaptureStack(uint64_t* out, uint32_t n) noexcept {
+#if defined(_WIN32)
+	void*          f[8] {};
+	const uint32_t c    = RtlCaptureStackBackTrace(2, n < 8 ? n : 8, f, nullptr);
+	const auto     base = reinterpret_cast<uint64_t>(&__ImageBase);
+	for (uint32_t i = 0; i < c; ++i) {
+		const auto a = reinterpret_cast<uint64_t>(f[i]);
+		out[i]       = a >= base && a < base + 0x8000000 ? a - base + 0x140000000ull : a;
+	}
+	return c;
+#else
+	(void)out, (void)n;
+	return 0;
+#endif
+}
 // (tej-cose B2) Hubo trabajo no-draw (vkCmd no-draw, hueco, dispatch, marca) desde el ultimo draw PM4 del trabajador.
 inline thread_local bool  t_nd_event = false;
 inline thread_local Probe t_probe;
@@ -89,7 +119,11 @@ inline std::atomic<bool>  g_installed {false}; // (la sonda solo existe con KYTY
 		if (!t_who_port && cls != CBegin) ++p.ndo;
 		t_nd_event = true; // (tej-cose B2: el trabajador corta el paquete en el draw siguiente)
 		if (p.draws == 0 && p.lead_id == 0) p.lead_id = id, p.lead_who = t_who;
-		if (p.draws != 0 && p.post_id == 0) p.post_id = id, p.post_draws = p.draws, p.post_who = t_who;
+		if (p.draws != 0 && p.post_id == 0) {
+			p.post_id = id, p.post_draws = p.draws, p.post_who = t_who;
+			if (t_who == nullptr && t_stack) p.post_n = CaptureStack(p.post_stack, Probe::kStack);
+		}
+		if (cls == CBegin && p.draws != 0 && p.post_id != 0 && p.begin_same < 0) p.begin_same = t_begin_same ? 1 : 0;
 	}
 	switch (cls) {
 		case CDraw: ++p.draws; break;

@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "local/tej-coser-sonda.h" // (tej-corte)
+#include "local/tej-gancho.h"      // (tej-end: clave del rendering)
 #include "common/common.h"
 #include "common/profiler.h"
 #include "common/threads.h"
@@ -280,6 +281,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	rendering.pColorAttachments    = colors.data();
 	rendering.pDepthAttachment     = depth_stencil.has_depth ? &depth : nullptr;
 	rendering.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
+	TejCoser::t_begin_same = TejGancho::Key(state) == TejCoser::t_end_key; // (tej-end)
 	Handle().beginRendering(rendering);
 	LiveCounters::Add(LiveCounters::RenderPasses);
 	m_render_state = state;
@@ -290,6 +292,7 @@ void CommandBuffer::EndRendering() const {
 	if (!m_rendering) {
 		return;
 	}
+	TejCoser::t_end_key = TejGancho::Key(m_render_state); // (tej-end)
 	Handle().endRendering();
 	++TejCoser::t_ends; // (tej-corte: TejGancho::Who ve si un gancho cerro el rendering)
 	m_rendering    = false;

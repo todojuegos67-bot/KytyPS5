@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -47,7 +48,7 @@ namespace TejCoser {
 inline bool g_vwant = false;
 inline int  g_vres  = 0;
 // (tej-cose B2) Detalle del veredicto 4: que vkCmd no-draw grabo el render y donde.
-inline char g_vdetail[256] = "";
+inline char g_vdetail[400] = "";
 // (tej-corte) El trabajo dentro del veredicto 4 era SOLO de ganchos solo-render del port (su rendering queda aprendido:
 // TejGancho, Try ya no lo cose): no apaga.
 inline bool g_vport_only = false;
@@ -59,6 +60,13 @@ inline void Detail(char* out, size_t n, const Probe& r) {
 	              r.lead, NdName(r.lead_id), r.lead != 0 ? who(r.lead_who) : "-", r.Inner(),
 	              r.Inner() != 0 ? NdName(r.post_id) : "-", r.Inner() != 0 ? who(r.post_who) : "-",
 	              r.Inner() != 0 ? r.post_draws : 0u, r.draws, r.Tail(), r.ndo_at_last);
+	// (tej-end) pila de la primera sin gancho y a donde volvio el Begin siguiente
+	size_t at = std::strlen(out);
+	if (r.Inner() != 0 && at + 40 < n)
+		at += static_cast<size_t>(std::snprintf(out + at, n - at, " | Begin siguiente: %s | pila",
+		                                        r.begin_same < 0 ? "ninguno" : r.begin_same ? "MISMO rendering" : "otro rendering"));
+	for (uint32_t i = 0; i < r.post_n && at + 20 < n; ++i)
+		at += static_cast<size_t>(std::snprintf(out + at, n - at, " 0x%llx", static_cast<unsigned long long>(r.post_stack[i])));
 }
 // (tej-cose) Retencion: el render publica por serial de la cola 0 el tick de su command buffer abierto al acabar la DCB
 // (0: no cosio nada de ella); el trabajador no devuelve los anillos/objetos de esa traduccion hasta verlo.
@@ -413,6 +421,7 @@ inline void RenderTick(uint64_t key) {
 }
 // En el punto de cose (el render alcanza el primer draw del paquete publicado).
 inline void RenderOpen(const PkInfo& p, uint32_t draws, bool f1d, bool no_holes, Libs::Graphics::RenderContext& r) {
+	t_stack = true; // (tej-end: este es el hilo de render)
 	if (g_live.on) Finish(false), Add(KAbandon);
 	if (!On()) return;
 	if (Wanted4() && !g_vwant) return; // (tej-cose: en 4 solo se mide el paquete que se verifica)
