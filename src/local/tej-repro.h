@@ -279,6 +279,10 @@ inline thread_local std::vector<uint64_t>*                   t_cap = nullptr; //
 inline thread_local std::vector<std::shared_ptr<const void>>* t_own = nullptr; // retencion de duenos de paquetes
 inline thread_local bool                                     t_rec = false;   // t_acc || t_cap (un solo TLS en cada vkCmd)
 inline thread_local bool                                     t_bad = false;   // llamada no capturable en el paquete
+// (tej-cose) pre-pasada del render por el dispatcher de descarte: los sets que liga la lista (vkCmdBindDescriptorSets) y
+// si liga sets de otra forma (Sets2 / buffers de descriptores: no se cose).
+inline thread_local std::vector<uint64_t>* t_sets = nullptr;
+inline thread_local bool                   t_sets_unknown = false;
 
 [[nodiscard]] inline bool t_cap_on() noexcept { return t_cap != nullptr; }
 inline void Sync() { t_rec = t_acc != nullptr || t_cap != nullptr; }
@@ -410,6 +414,14 @@ struct Rec {
 	void Done() {
 		if (out != nullptr) (*out)[hdr + 1] = out->size() - hdr - 2;
 		if (bad) t_bad = true;
+		if (t_sets != nullptr && mode == MSets) { // (tej-cose)
+			if (id == Id("vkCmdBindDescriptorSets") && na >= 1) {
+				const auto* h = static_cast<const uint64_t*>(ap[0]);
+				for (size_t i = 0; h != nullptr && i < ab[0] / 8; ++i) t_sets->push_back(h[i]);
+			} else {
+				t_sets_unknown = true;
+			}
+		}
 		if (t_acc == nullptr) return;
 		++t_done;
 		auto&    a   = *t_acc;

@@ -1236,12 +1236,19 @@ void Speculation::Finish(std::unique_ptr<Result> result, size_t first) {
 	if (!r.recorder->own_thread) ResolvePending(owner, pending, tick);
 	std::lock_guard lock(m_mutex);
 	// (A speculation thread's: released when it begins its next translation.)
-	if (r.recorder->own_thread) owner.resolved.emplace_back(pending, tick);
+	// (tej-cose, KYTY_TEJ=4: la sombra retiene sus anillos hasta el tick del render que reprodujo sus draws)
+	if (r.recorder->own_thread && (Spec::t_hold_hook == nullptr || !Spec::t_hold_hook(pending)))
+		owner.resolved.emplace_back(pending, tick);
 	// (Its pending writes are made or dropped: what was translated after it reads through its command buffer's record
 	// while that is not done, else memory.)
 	Unlink(&r.state, RecordOf(r.serial, r.chunk));
 	r.retired = ++m_clock;
 	owner.free.push_back(std::move(result));
+}
+
+void Speculation::ShadowRelease(uint64_t pending, uint64_t tick) {
+	std::lock_guard lock(m_mutex);
+	m_translators[0]->resolved.emplace_back(pending, tick);
 }
 
 void Speculation::ResolvePending(Translator& translator, uint64_t pending, uint64_t tick) {

@@ -43,6 +43,11 @@ void ReplayInline(ReplayPacket replay, std::span<const Segment> segments);
 void TejAllow(ReplayPacket replay, bool needs_owner = false);
 const vk::detail::DispatchLoaderDynamic& TejStubDispatch();
 bool TejReplay(const uint64_t* words, size_t count, VkCommandBuffer_T* cb, const vk::detail::DispatchLoaderDynamic& d);
+// (tej-cose, KYTY_TEJ=4 paso B) The same capture recorded for real into the render thread's command buffer `cb`: calls
+// through the recording dispatcher (VULKAN_HPP_DEFAULT_DISPATCHER, in order with the render's own), packets enqueued as
+// packets with `owner` kept until they replay (ReplayInline if the queue refuses). The capture must have been checked
+// first by TejReplay with TejStubDispatch (same parser): false here = an entry it could not record (some may have been).
+bool TejReplayReal(const uint64_t* words, size_t count, VkCommandBuffer_T* cb, std::shared_ptr<const void> owner);
 // A packet's replay that records commands the recording does not see (a library's own: DLSS through Streamline)
 // ends the reuse of bound pipelines and dynamic state the draws' replays keep, as a direct call does.
 void InvalidateReplayState();

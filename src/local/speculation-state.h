@@ -650,6 +650,9 @@ inline thread_local EffectsLog* t_effects = nullptr;
 inline thread_local void (*t_hole_hook)(const uint32_t* packet, const char* reason) = nullptr;
 // (tej F1d) Speculation::Shadow, antes de Finish, con el estado de la traduccion aun vivo: cierra el ultimo paquete.
 inline thread_local void (*t_shadow_end_hook)(const State* state) = nullptr;
+// (tej-cose, KYTY_TEJ=4) Finish de una traduccion de la sombra: true = el hook se queda (pending) y lo devuelve cuando el
+// render publique el tick del command buffer donde coso sus paquetes (Speculation::ShadowRelease); false = como siempre.
+inline thread_local bool (*t_hold_hook)(uint64_t pending) = nullptr;
 
 // The speculation threads' packets (KYTY_SPECULATE=4): each thread's number while it translates one (its slot:
 // t_packet_slot), 0 between translations. A buffer or image the thread that commits releases (unregistered: no later

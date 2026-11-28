@@ -1,0 +1,326 @@
+#pragma once
+// (tej-cose) KYTY_TEJ=4, FASE 2 PASO B: el render COSE de verdad los paquetes de 64 draws del trabajador.
+// Lo incluye tej.h DENTRO de namespace Tej, despues de RealWhy (usa Packet, Slot, EffAcc, g_eff, RealWhy).
+// En el primer draw de un paquete publicado (GpuDraw) que pasa TODO:
+//  - embudo F1d (registros de draws + rangos/epocas), sin huecos de draw ni de otro tipo, sin dispatches, lista completa
+//    (sin @hueco ni llamada no capturable), sonda del trabajador sin barreras/copias/dispatch/Begin/EndRendering dentro,
+//    sin run de draws indirectos que cruce el borde;
+//  - F2p (RealWhy: metadatos, lecturas limpias por valor, sets retirados, cadenas, esperas) contra TODOS los efectos del
+//    render desde que el trabajador empezo la DCB (no 1/32 como la medida);
+//  - nada de lo que Before haria salvo subir lo actual: sin rangos escritos, BDA, invalidaciones;
+//  - cada imagen que usa, en el render con el mismo estado de barrera que el trabajador vio; el render dentro de un
+//    rendering compatible con el del trabajador (RenderingWith); todos los sets ligados anotados por la traduccion;
+// el render: sube lo actual (EnsureBufferContents de p.cur y de lo escrito en CPU desde entonces sobre sus buffers, como
+// Before), REPRODUCE la lista del trabajador en su command buffer real (TejReplayReal: mismo orden que su grabacion),
+// toca en el LRU sus imagenes y buffers (After), invalida su estado grabado (InvalidateGraphicsState, native XPR,
+// observador) y SALTA los PM4 de draw del paquete (graphicsRun: el cursor avanza sin traducir; el resto de PM4 - estado,
+// etiquetas - por su camino normal). Al acabar la ventana comprueba que el render no grabo trabajo dentro (orden).
+// Los anillos/objetos del trabajador viven hasta el tick del command buffer del render (TejCoser::HoldPublish).
+// VERIFICACION: 1 de cada 16 paquetes que se coserian NO se cose: el render lo traduce por su camino normal y se compara
+// con la lista del trabajador (sombra alineada por ID, por contenido; tej-coser). Una diferencia que no sea solo de push
+// apagara el cose el resto de la partida ('[tej] VERIFICA: ... cose apagado'); solo push (bloque de anillo sin contenido
+// apuntado) se cuenta, y si pasa del 25 % de las verificaciones (>= 8) tambien apaga.
+#include "graphics/host_gpu/renderer/image/image.h"
+#include "local/draw-state-observer.h"
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+#include "local/vulkan-recording.h"
+#endif
+
+namespace TejCose {
+
+using Libs::Graphics::CommandProcessor;
+using Libs::Graphics::RenderContext;
+
+enum M : uint32_t {
+	// motivos de no coser (por paquete candidato, en orden)
+	MFunnel, MHoles, MHolesOther, MDisp, MNoList, MCap, MCapBad, MProbe, MNoRendering, MRun, MReal, MWrite, MBda, MInv,
+	MImgList, MImgState, MCompat, MReplayBad, MSet, MVerify, MBefore, MCount,
+	// contadores
+	CCand = MCount, CPk, CDraws, CReplayTicks, CBeforeTicks, CCheckTicks, CVer, CVerOk, CVerDiff, CVerPush, CVerRender,
+	CVerAbandon, CWinWork, CStateEnd, CStateEndOk, CEnsure, CN
+};
+inline constexpr const char* MName[MCount] = {
+    "embudo F1d", "huecos de draw", "huecos no-draw", "dispatches", "sin listas", "sin captura", "llamada no capturable",
+    "sonda (barrera/copia/dispatch/Begin/End dentro)", "trabajador fuera de rendering", "run indirecto en el borde",
+    "F2p (efectos del render)", "rangos escritos", "BDA", "invalidaciones", "imagen sin overlay", "estado de imagen distinto",
+    "rendering del render distinto", "lista mal formada", "set no anotado", "verificacion (se traduce)",
+    "subida rompio el rendering"};
+inline uint64_t g_c[CN] {}; // (solo el hilo de render)
+inline void     Add(uint32_t k, uint64_t v = 1) { g_c[k] += v; }
+inline uint64_t g_why[Tej::RN] {}; // motivos F2p (RealWhy)
+
+inline std::atomic<bool> g_off {false};
+// El render esta dentro de un cubo de la cascada de sombras nativa (marcas NATV, ds-nativo-sombras): sus draws los
+// resuelve el ejecutor nativo, el trabajador no lo sabe: no se cose.
+inline bool g_nat_open = false;
+inline bool              g_sewn_dcb = false;
+
+[[nodiscard]] inline bool Enabled() {
+	if (!TejCoser::Wanted4() || g_off.load(std::memory_order_relaxed)) return false;
+	return Tej::Mode() == 1 || Tej::g_ab_on.load(std::memory_order_relaxed);
+}
+
+// Ventana del paquete cosido (solo el hilo de render).
+struct Win {
+	bool     on = false;
+	uint64_t end_key = 0, work0 = 0;
+	uint32_t left = 0;
+	const Tej::Slot* slot = nullptr;
+	uint32_t next = 0; // indice del paquete siguiente en la ranura
+};
+inline Win g_win;
+inline RenderContext* g_r = nullptr;
+
+// Efectos del render desde que el trabajador empezo la DCB (todo, no muestreado).
+struct Eff {
+	Tej::EffAcc all;
+	uint64_t    from = ~uint64_t {0}, serial = 0;
+	bool        lost = false;
+};
+inline Eff g_e;
+
+inline void Kill(const char* what) {
+	if (g_off.exchange(true, std::memory_order_relaxed)) return;
+	std::printf("[tej] VERIFICA: diferencia %s: cose apagado el resto de la partida\n", what);
+	std::fflush(stdout);
+}
+
+inline void Forget(RenderContext& r) {
+	auto& sch = r.GetCommandScheduler();
+	if (Libs::Graphics::CommandScheduler::ThreadRecorder() == nullptr && sch.Active() && !sch.Current().IsInvalid())
+		sch.Current().InvalidateGraphicsState();
+	r.GetRenderExecutor().NativeXprForgetState();
+	Libs::Graphics::DrawStateObserver::Invalidate();
+}
+
+inline void Verdict() {
+	const int v = std::exchange(TejCoser::g_vres, 0);
+	if (v == 0) return;
+	if (v == 1) Add(CVerOk);
+	else if (v == 3) Add(CVerPush);
+	else if (v == 5) Add(CVerAbandon);
+	else if (v == 4) Add(CVerRender), Kill("el render grabo barreras/copias/rendering dentro del paquete");
+	else Add(CVerDiff), Kill("en draws/args/pipeline/sets/VB-IB/estado dinamico (comparacion alineada por contenido)");
+	const uint64_t n = g_c[CVerOk] + g_c[CVerPush] + g_c[CVerDiff] + g_c[CVerRender];
+	if (n >= 8 && g_c[CVerPush] * 4 > n) Kill("solo en push, en mas del 25 % de las verificaciones");
+}
+
+inline void CloseWin(const CommandProcessor* cp, uint64_t key) {
+	auto& w = g_win;
+	if (!w.on) return;
+	w.on = false;
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+	if (LocalVulkanRecording::RecordedWork() != w.work0)
+		Add(CWinWork), Kill("el render grabo trabajo Vulkan dentro de la ventana cosida (orden)");
+#endif
+	if (g_r != nullptr) Forget(*g_r);
+	// El estado del render al acabar = el que el trabajador tenia al empezar el paquete siguiente (diagnostico).
+	if (cp != nullptr && w.slot != nullptr && w.next < w.slot->count.load(std::memory_order_acquire)) {
+		const auto& n = w.slot->pk[w.next];
+		if (n.key == key && n.cp) {
+			Add(CStateEnd);
+			if (cp->SameGraphicsState(*n.cp)) Add(CStateEndOk);
+		}
+	}
+}
+
+// Primero en cada GpuDraw del render.
+inline void Tick(const CommandProcessor& cp, uint64_t key) {
+	if (g_win.on && (key >= g_win.end_key || g_win.left == 0)) CloseWin(&cp, key);
+	if (TejCoser::g_vres != 0) Verdict();
+}
+// Despues de GpuDraw: true = este draw PM4 es del paquete cosido (graphicsRun lo salta).
+[[nodiscard]] inline bool Skip(uint64_t key) {
+	auto& w = g_win;
+	if (!w.on || key >= w.end_key || w.left == 0) return false;
+	--w.left;
+	return true;
+}
+
+[[nodiscard]] inline bool SameImg(const Libs::Graphics::VulkanImageState& a, const Libs::Graphics::VulkanImageState& b) {
+	return a.layout == b.layout && a.access_mask == b.access_mask && a.pl_stage == b.pl_stage && a.guest == b.guest;
+}
+
+// En el punto de cose (render). true = cosido: la ventana queda abierta y los draws del paquete se saltan.
+inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, const CommandProcessor& cp, RenderContext& r,
+                bool f1d, bool no_holes, uint32_t sewn) {
+	g_r = &r;
+	if (g_win.on) CloseWin(&cp, p.key);
+	if (!Enabled()) return false;
+	const uint64_t t0 = __rdtsc();
+	struct T {
+		uint64_t t;
+		~T() { Add(CCheckTicks, __rdtsc() - t); }
+	} timer {t0};
+	Add(CCand);
+	const auto& c = p.coser;
+	if (!f1d) return Add(MFunnel), false;
+	if (!no_holes || sewn != p.draws) return Add(MHoles), false;
+	if (p.holes_other != 0) return Add(MHolesOther), false;
+	if (p.dispatches != 0) return Add(MDisp), false;
+	if (g_nat_open) return Add(MHolesOther), false;
+	if (!p.lists) return Add(MNoList), false;
+	if (!c.cap_on || c.cap.empty()) return Add(MCap), false;
+	if (c.cap_bad) return Add(MCapBad), false;
+	if (!c.probed || !c.probe.SecondaryOk() || c.probe.draws == 0) return Add(MProbe), false;
+	if (!c.rs_on) return Add(MNoRendering), false;
+	if (p.run_open || cp.DrawRunSkip() != 0) return Add(MRun), false;
+	// F2p contra todos los efectos del render desde que el trabajador empezo la DCB
+	{
+		auto&          e    = g_e;
+		const uint64_t from = s.eff_from.load(std::memory_order_relaxed);
+		const uint64_t ser  = s.serial.load(std::memory_order_relaxed);
+		if (e.from != from || e.serial != ser) {
+			e.from = from, e.serial = ser;
+			e.lost = !Tej::t_eff_owner || from < Tej::g_eff.base || from <= Tej::g_ec.gap_end;
+			e.all.Reset(from);
+		}
+		if (Tej::t_eff_owner) e.all.TakeTo(Tej::g_eff, ~uint64_t {0});
+		const uint32_t why = Tej::RealWhy(p, r, e.all, e.lost);
+		if (why != 0) return Add(MReal), ++g_why[why < Tej::RN ? why : 0], false;
+	}
+	if (!p.wr.empty()) return Add(MWrite), false;
+	if (p.n_bda != 0 || p.bda_all) return Add(MBda), false;
+	if (p.n_inv != 0) return Add(MInv), false;
+	if (!p.ist_ok) return Add(MImgList), false;
+	for (const auto& i: p.ist) {
+		if (i.image == nullptr || i.image->serial != i.serial) return Add(MImgState), false;
+		const Libs::Graphics::Image::StateLock lock(*i.image);
+		const auto&                            b = i.image->backing;
+		if (!SameImg(b.state, i.state) || b.subresource_states.size() != i.sub.size() || i.image->transit_group != i.group)
+			return Add(MImgState), false;
+		for (size_t k = 0; k < i.sub.size(); ++k)
+			if (!SameImg(b.subresource_states[k], i.sub[k])) return Add(MImgState), false;
+	}
+	auto& sch = r.GetCommandScheduler();
+	if (Libs::Graphics::CommandScheduler::ThreadRecorder() != nullptr || !sch.Active() || sch.Current().IsInvalid())
+		return Add(MCompat), false;
+	auto& cb = sch.Current();
+	if (!cb.IsRendering() || !cb.RenderingWith(c.rs)) return Add(MCompat), false;
+#ifndef KYTY_LOCAL_VULKAN_RECORDING
+	return Add(MReplayBad), false;
+#else
+	// Pre-pasada por el dispatcher de descarte: lista bien formada y sets ligados (todos anotados por la traduccion).
+	{
+		static thread_local std::vector<uint64_t> sets;
+		sets.clear();
+		const uint64_t key0 = TejRepro::t_key;
+		const uint32_t sub0 = TejRepro::t_sub;
+		auto* const    acc0 = TejRepro::t_acc;
+		auto* const    hol0 = TejRepro::t_holes;
+		const bool     bad0 = TejRepro::t_bad;
+		TejRepro::t_acc = nullptr, TejRepro::t_holes = nullptr, TejRepro::Sync();
+		TejRepro::t_sets = &sets, TejRepro::t_sets_unknown = false;
+		const bool ok = LocalVulkanRecording::TejReplay(c.cap.data(), c.cap.size(), nullptr, LocalVulkanRecording::TejStubDispatch());
+		const bool unknown = TejRepro::t_sets_unknown;
+		TejRepro::t_sets = nullptr, TejRepro::t_bad = bad0;
+		TejRepro::t_key = key0, TejRepro::t_sub = sub0, TejRepro::t_acc = acc0, TejRepro::t_holes = hol0, TejRepro::Sync();
+		if (!ok) return Add(MReplayBad), false;
+		if (unknown) return Add(MSet), false;
+		for (const auto h: sets)
+			if (h != 0 && std::find(p.sets.begin(), p.sets.end(), h) == p.sets.end()) return Add(MSet), false;
+	}
+	// Verificacion: 1 de cada 16 que se coserian se traduce por el camino normal y se compara.
+	static uint32_t vk = 0;
+	if ((vk++ & 15u) == 15u) {
+		if (TejCoser::g_live.on) TejCoser::Finish(false);
+		Verdict();
+		TejCoser::g_vwant = true;
+		TejCoser::RenderOpen(c, p.draws, true, true, r);
+		if (!TejCoser::g_live.on) TejCoser::g_vwant = false;
+		else Add(CVer);
+		return Add(MVerify), false;
+	}
+	// Before: lo que la traduccion encontro sucio de CPU y lo que el render escribio en la CPU desde entonces sobre sus
+	// buffers, hecho actual (como Speculation::Before). Si eso cerro el rendering, no se cose (el render traduce).
+	{
+		const uint64_t b0 = __rdtsc();
+		auto&          bc = r.GetBufferCache();
+		for (const auto& [b, e]: p.cur)
+			if (e > b) bc.EnsureBufferContents(b, e - b), Add(CEnsure);
+		if (!g_e.all.hw.Empty())
+			for (const auto& [b, e]: p.bufs)
+				if (e > b)
+					g_e.all.hw.ForEachIntersection(b, e - b, [&](Libs::Graphics::RangeSet::Range w) {
+						bc.EnsureBufferContents(w.address, w.size), Add(CEnsure);
+					});
+		Add(CBeforeTicks, __rdtsc() - b0);
+		if (sch.Current().IsInvalid() || !sch.Current().IsRendering() || !sch.Current().RenderingWith(c.rs))
+			return Add(MBefore), false;
+	}
+	auto&          cur = sch.Current();
+	const uint64_t r0  = __rdtsc();
+	auto           own = std::make_shared<const std::vector<std::shared_ptr<const void>>>(c.own);
+	const bool     ok  = LocalVulkanRecording::TejReplayReal(c.cap.data(), c.cap.size(),
+	                                                         static_cast<VkCommandBuffer>(cur.Handle()), std::move(own));
+	Add(CReplayTicks, __rdtsc() - r0);
+	Forget(r);
+	if (!ok) {
+		Kill("la lista del trabajador fallo al grabarla en el buffer real (la pre-pasada la acepto)");
+		return Add(MReplayBad), false; // (ya grabado en parte: el render traduce el resto; se apaga)
+	}
+	// After: LRU de lo usado.
+	auto& tc = r.GetTextureCache();
+	for (const auto& [im, serial]: p.tim) tc.TouchSpeculated(*im, serial);
+	auto& bc = r.GetBufferCache();
+	for (const auto id: p.tbuf) bc.TouchSpeculated(id);
+	auto& w  = g_win;
+	w.on     = true;
+	w.end_key = c.end_key;
+	w.left   = p.draws;
+	w.slot   = &s;
+	w.next   = pk_index + 1;
+	w.work0  = LocalVulkanRecording::RecordedWork();
+	g_sewn_dcb = true;
+	Add(CPk), Add(CDraws, p.draws);
+	return true;
+#endif
+}
+
+// Fin de una DCB de la cola 0 en el render: cierra la ventana y publica el tick de retencion.
+inline void DcbEnd(uint64_t serial, RenderContext* r) {
+	if (!TejCoser::Wanted4()) return;
+	CloseWin(nullptr, 0);
+	if (TejCoser::g_vres != 0) Verdict();
+	uint64_t tick = 0;
+	if (g_sewn_dcb && r != nullptr) tick = r->GetCommandScheduler().CurrentTick();
+	g_sewn_dcb = false;
+	TejCoser::HoldPublish(serial, tick);
+}
+
+inline void Print(double frames, double ns_per_tick, bool b_side, double delta) {
+	if (!TejCoser::Wanted4() || frames <= 0) return;
+	uint64_t v[CN];
+	for (uint32_t i = 0; i < CN; ++i) v[i] = std::exchange(g_c[i], 0);
+	uint64_t why[Tej::RN];
+	for (uint32_t i = 0; i < Tej::RN; ++i) why[i] = std::exchange(g_why[i], 0);
+	const double f    = frames;
+	const double cand = static_cast<double>(v[CCand]);
+	const auto   pc   = [&](uint64_t x) { return cand > 0 ? 100.0 * static_cast<double>(x) / cand : 0.0; };
+	const double rep_ms = static_cast<double>(v[CReplayTicks]) * ns_per_tick / 1e6 / f;
+	const double rep_us = v[CDraws] ? static_cast<double>(v[CReplayTicks]) * ns_per_tick / 1e3 / static_cast<double>(v[CDraws]) : 0.0;
+	std::printf("[tej] F2 COSE (paso B, %s%s) | COSIDOS %.1f pk/fot = %.0f draws/fot (%.1f %% de %.1f candidatos/fot) | delta"
+	            " interpolado B-A %+.3f ms/fot | coste en el render: reproducir %.3f ms/fot (%.3f us/draw), subir lo actual %.3f"
+	            " ms/fot (%.1f subidas/fot), comprobar %.3f ms/fot | no cosidos (%% de candidatos):",
+	            g_off.load(std::memory_order_relaxed) ? "APAGADO por VERIFICA" : b_side ? "ventana B: cose" : "ventana A: no cose",
+	            Tej::Mode() == 1 ? ", siempre" : "", v[CPk] / f, v[CDraws] / f, pc(v[CPk]), cand / f, delta, rep_ms, rep_us,
+	            static_cast<double>(v[CBeforeTicks]) * ns_per_tick / 1e6 / f, v[CEnsure] / f,
+	            static_cast<double>(v[CCheckTicks]) * ns_per_tick / 1e6 / f);
+	for (uint32_t i = 0; i < MCount; ++i)
+		if (v[i] != 0) std::printf(" %s %.1f,", MName[i], pc(v[i]));
+	std::printf(" | F2p por motivo (/fot):");
+	for (uint32_t i = 1; i < Tej::RN; ++i)
+		if (why[i] != 0) std::printf(" %s %.1f,", Tej::RNames[i], why[i] / f);
+	std::printf(" | VERIFICACIONES %.0f (iguales %.0f, solo push %.0f, distintas %.0f, render con trabajo dentro %.0f,"
+	            " abandonadas %.0f) | ventana con trabajo del render %.0f | estado al acabar igual al del trabajador %.0f/%.0f |"
+	            " retencion: ticks %.0f, esperas %.0f (%.2f ms), sin tick a tiempo %.0f\n",
+	            static_cast<double>(v[CVer]), static_cast<double>(v[CVerOk]), static_cast<double>(v[CVerPush]),
+	            static_cast<double>(v[CVerDiff]), static_cast<double>(v[CVerRender]), static_cast<double>(v[CVerAbandon]),
+	            static_cast<double>(v[CWinWork]), static_cast<double>(v[CStateEndOk]), static_cast<double>(v[CStateEnd]),
+	            static_cast<double>(TejCoser::g_hold_ticks.exchange(0, std::memory_order_relaxed)),
+	            static_cast<double>(TejCoser::g_hold_waits.exchange(0, std::memory_order_relaxed)),
+	            static_cast<double>(TejCoser::g_hold_wait_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+	            static_cast<double>(TejCoser::g_hold_timeouts.exchange(0, std::memory_order_relaxed)));
+}
+
+} // namespace TejCose

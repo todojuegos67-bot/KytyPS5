@@ -585,6 +585,45 @@ bool TejReplay(const uint64_t* words, size_t count, VkCommandBuffer cb, const vk
     }
     return true;
 }
+bool TejReplayReal(const uint64_t* words, size_t count, VkCommandBuffer cb, std::shared_ptr<const void> owner) {
+    const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+    const uint64_t* p = words;
+    const uint64_t* const e = words + count;
+    while (p != e) {
+        if (e - p < 2) return false;
+        const auto id = static_cast<uint32_t>(p[0]);
+        const uint64_t n = p[1];
+        const uint64_t* body = p + 2;
+        if (static_cast<uint64_t>(e - body) < n) return false;
+        const uint64_t* const be = body + n;
+        if (id == TejRepro::kDrawKey || id == TejRepro::kHoleKey) {
+            if (n != 1) return false;
+        } else if (id == TejRepro::kPacket) {
+            if (n < 2 || body[1] > 8) return false;
+            const auto replay = reinterpret_cast<ReplayPacket>(static_cast<uintptr_t>(body[0]));
+            if (!TejAllowed(replay)) return false;
+            std::array<Segment, 8> segs {};
+            const auto nseg = static_cast<size_t>(body[1]);
+            const uint64_t* q = body + 2;
+            for (size_t i = 0; i < nseg; ++i) {
+                if (q >= be) return false;
+                const uint64_t bytes = *q++;
+                if (static_cast<uint64_t>(be - q) < (bytes + 7) / 8) return false;
+                segs[i] = {bytes ? static_cast<const void*>(q) : nullptr, static_cast<size_t>(bytes)};
+                q += (bytes + 7) / 8;
+            }
+            if (q != be) return false;
+            if (!EnqueuePacket(replay, {segs.data(), nseg}, owner)) ReplayInline(replay, {segs.data(), nseg});
+        } else if (id == TejCoser::Id("vkCmdPushDescriptorSetKHR") || id == TejCoser::Id("vkCmdPushDescriptorSet")) {
+            if (!TejReplayPush(id, body, be, cb, d)) return false;
+        } else {
+            const uint64_t* q = body;
+            if (!TejReplayCall(id, q, be, cb, d) || q != be) return false;
+        }
+        p = be;
+    }
+    return true;
+}
 bool EnqueuePacket(ReplayPacket replay, std::span<const Segment> segments,
                    std::shared_ptr<const void> owner) {
     if (!PacketsEnabled() || !replay || segments.size() > 8) return false;

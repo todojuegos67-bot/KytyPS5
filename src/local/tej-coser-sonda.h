@@ -109,14 +109,18 @@ inline void Start() noexcept {
 	return t_probe;
 }
 
-// KYTY_TEJ=3 (lo lee tambien vulkanWindow.cpp para maintenance7, antes que tej.h).
-[[nodiscard]] inline bool Wanted() noexcept {
-	static const bool w = [] {
+// KYTY_TEJ=3 (lo lee tambien vulkanWindow.cpp para maintenance7, antes que tej.h). (tej-cose) KYTY_TEJ=4 = PASO B: coser
+// de verdad (tej-cose.h); usa la misma captura que 3.
+[[nodiscard]] inline int WantedMode() noexcept {
+	static const int w = [] {
 		const char* v = std::getenv("KYTY_TEJ");
-		return v != nullptr && std::atoi(v) == 3;
+		const int   m = v != nullptr ? std::atoi(v) : 0;
+		return m == 3 || m == 4 ? m : 0;
 	}();
 	return w;
 }
+[[nodiscard]] inline bool Wanted() noexcept { return WantedMode() != 0; }
+[[nodiscard]] inline bool Wanted4() noexcept { return WantedMode() == 4; }
 // maintenance7 (renderingContentsInline: draws propios y secundarios en el mismo rendering) activado en el dispositivo.
 inline std::atomic<bool> g_m7 {false};
 

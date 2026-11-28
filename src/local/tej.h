@@ -75,6 +75,11 @@ using Libs::Graphics::Speculation;
 			                                                                  : "NO disponible (sin VK_KHR_maintenance7): KYTY_TEJ=2");
 			m = 2;
 		}
+		if (m == 4) { // (tej-cose) PASO B: sombra siempre; con KYTY_TECHO=1 A/B cada 5 s cose (B) / sombra sin coser (A)
+			std::printf("[tej] KYTY_TEJ=4: F2 PASO B, el render COSE los paquetes del trabajador que pasan el embudo%s\n",
+			            Techo::On() ? " (A/B cada 5 s: B cose, A solo sombra)" : " (siempre)");
+			m = 2;
+		}
 		if (m != 1 && m != 2) m = 0;
 		if (m == 2 && !Techo::On()) {
 			std::printf("[tej] KYTY_TEJ=2 sin KYTY_TECHO=1: modo 1 (sombra siempre, sin linea)\n");
@@ -150,7 +155,9 @@ inline void             MemCheck() {
 }
 [[nodiscard]] inline bool Active() {
 	const int m = Mode();
-	return (m == 1 || (m == 2 && g_ab_on.load(std::memory_order_relaxed))) && g_mem_lvl.load(std::memory_order_relaxed) < 2;
+	// (tej-cose) en KYTY_TEJ=4 la sombra va en A y en B (A/B = coser o no)
+	return (m == 1 || (m == 2 && (TejCoser::Wanted4() || g_ab_on.load(std::memory_order_relaxed)))) &&
+	       g_mem_lvl.load(std::memory_order_relaxed) < 2;
 }
 
 // (tej F2p) Registro de efectos del render (escrituras GPU, escrituras de CPU que ven los barridos, sets retirados) con
@@ -325,6 +332,21 @@ struct Packet {
 	std::vector<std::pair<uint64_t, uint32_t>> rv;
 	std::vector<uint8_t>                       rvb;
 	std::unique_ptr<CommandProcessor> cp;
+	// (tej-cose, PASO B) huecos que no son draws dentro del paquete; un run de draws indirectos que sigue en el paquete
+	// siguiente; imagenes/buffers tocados (LRU) y el estado de barrera de cada imagen tal como lo vio el trabajador.
+	uint32_t                                                      holes_other = 0;
+	bool                                                          run_open    = false;
+	size_t                                                        fi_tbuf     = 0;
+	std::vector<std::pair<Libs::Graphics::Image*, uint64_t>>      tim;
+	std::vector<Common::SlotId>                                   tbuf;
+	struct ImgSt {
+		Libs::Graphics::Image*                        image = nullptr;
+		uint64_t                                      serial = 0, group = 0;
+		Libs::Graphics::VulkanImageState              state;
+		std::vector<Libs::Graphics::VulkanImageState> sub;
+	};
+	std::vector<ImgSt> ist;
+	bool               ist_ok = false;
 };
 struct Slot {
 	std::atomic<uint64_t> serial {0};
@@ -436,11 +458,21 @@ public:
 	void WorkerDraw(const CommandProcessor& cp, RenderContext& r, uint64_t key);
 	void Hole(const uint32_t* packet, const char* reason);
 	bool Assume(uint64_t addr);
+	void HookMark() {
+		if (m_slot != nullptr && m_open >= 0) ++m_slot->pk[m_open].holes_other;
+	}
 	void Dispatch() {
 		++m_calls;
 		if (m_slot != nullptr && m_open >= 0) ++m_slot->pk[m_open].dispatches;
 	}
 	void Close(const Libs::Graphics::Spec::State* st);
+	// (tej-cose) retencion: lo que la traduccion de `serial` fenceo con `pending` espera al tick que publique el render
+	bool Hold(uint64_t pending) {
+		if (!TejCoser::Wanted4() || m_cur_serial == 0) return false;
+		m_held.emplace_back(pending, m_cur_serial);
+		return true;
+	}
+	void ReleaseHeld();
 	// (tej-cosibles) una lectura limpia de la traduccion con sus bytes (Spec::t_clean_value_hook)
 	void Snap(uint64_t address, uint64_t bytes, const void* data) {
 		if (m_slot == nullptr) return;
@@ -490,6 +522,9 @@ private:
 	const Libs::Graphics::Spec::State*         m_acc_st   = nullptr;
 	size_t                                     m_acc_from = 0;
 	bool                                       m_acc_ok   = true;
+	// (tej-cose) traducciones retenidas: (pending, serial)
+	std::vector<std::pair<uint64_t, uint64_t>> m_held;
+	uint64_t                                   m_cur_serial = 0;
 };
 inline thread_local Worker* t_worker = nullptr;
 
@@ -924,6 +959,9 @@ inline void Worker::Run() {
 	Libs::Graphics::Spec::t_clean_value_hook = [](uint64_t address, uint64_t bytes, const void* data) {
 		if (t_worker != nullptr && t_side == 2) t_worker->Snap(address, bytes, data); // (tej-cosibles)
 	};
+	Libs::Graphics::Spec::t_hold_hook = [](uint64_t pending) { // (tej-cose: retencion de anillos hasta el tick del render)
+		return t_worker != nullptr && t_side == 2 && t_worker->Hold(pending);
+	};
 	t_side   = 2;
 	t_worker = this;
 	while (auto item = m_owner.Take(m_index)) {
@@ -932,6 +970,37 @@ inline void Worker::Run() {
 	}
 	t_side   = 0;
 	t_worker = nullptr;
+}
+
+// (tej-cose) Devuelve a su traductor lo retenido cuyo serial ya tiene tick del render (Translate lo aplica en este hilo,
+// el de los anillos). Con mas de HoldMax retenidas espera (como mucho 50 ms) a que el render acabe la mas vieja: el
+// trabajador no puede adelantarse mas de eso; si no llega, sigue (sin devolver: el anillo se llena y la traduccion se
+// rechaza sola, RecorderRefusal 'Wait': nunca un cuelgue ni un anillo reutilizado bajo la GPU).
+inline void Worker::ReleaseHeld() {
+	constexpr size_t HoldMax = 8;
+	if (m_held.empty()) return;
+	const auto t0 = Now();
+	for (uint32_t spin = 0;; ++spin) {
+		size_t k = 0;
+		for (const auto& h: m_held) {
+			uint64_t tick = 0;
+			if (TejCoser::HoldTick(h.second, tick)) {
+				m_spec.ShadowRelease(h.first, tick);
+				if (tick != 0) TejCoser::g_hold_ticks.fetch_add(1, std::memory_order_relaxed);
+			} else {
+				m_held[k++] = h;
+			}
+		}
+		m_held.resize(k);
+		if (m_held.size() <= HoldMax) break;
+		if (spin == 0) TejCoser::g_hold_waits.fetch_add(1, std::memory_order_relaxed);
+		if (spin >= 200) {
+			TejCoser::g_hold_timeouts.fetch_add(1, std::memory_order_relaxed);
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::microseconds(250));
+	}
+	TejCoser::g_hold_wait_ns.fetch_add(Now() - t0, std::memory_order_relaxed);
 }
 
 inline void Worker::Translate(Item& item) {
@@ -971,10 +1040,13 @@ inline void Worker::Translate(Item& item) {
 	const uint64_t c0  = LocalPlatform::CurrentThreadCycles();
 	const auto     t0  = Now();
 	const bool     render_in0 = g_render_in.load(std::memory_order_relaxed);
+	ReleaseHeld(); // (tej-cose)
+	m_cur_serial          = item.serial;
 	TejLag::t_translating = true; // (tej-sinmutex: aqui una RecorderRefusal 'sin mutex' es hueco)
 	const auto     out = m_spec.Shadow(*item.start, std::span<const uint32_t>(item.cmds.data(), item.cmds.size()), *m_end,
 	                                   item.has_chain ? item.chain.get() : nullptr); // (tej-cosibles)
 	TejLag::t_translating = false;
+	m_cur_serial          = 0;
 	const auto     t1  = Now();
 	// (tej-enq) solape con el render: render dentro de una DCB al empezar y al acabar la traduccion (estimacion)
 	if (render_in0 && g_render_in.load(std::memory_order_relaxed)) Add(WOverlapNs, t1 - t0);
@@ -1035,6 +1107,36 @@ inline void Compact(Packet& p) {
 	Merge(p.rx, 0);
 	p.ri.assign(p.imgs.begin(), p.imgs.end()); // (tej-cos)
 	Merge(p.ri, 0);
+}
+
+// (tej-cose, PASO B) Lo que el render necesita para coser el paquete sin traducirlo: imagenes y buffers tocados (el render
+// los toca en el LRU como After) y el estado de barrera de cada imagen que el paquete usa tal como lo veia el trabajador
+// (su overlay: sin barreras dentro del paquete, el mismo durante todo el); el render exige ese mismo estado en las suyas.
+// ist_ok falso: alguna imagen sin entrada en el overlay (no se cose).
+inline void CoseLists(Packet& p, const Libs::Graphics::Spec::State& st) {
+	p.tim.clear(), p.tbuf.clear(), p.ist.clear();
+	p.ist_ok = true;
+	for (size_t i = std::min(p.fi_img, st.touched_images.size()); i < st.touched_images.size(); ++i)
+		if (st.touched_images[i].first != nullptr) p.tim.push_back(st.touched_images[i]);
+	for (size_t i = std::min(p.fi_tbuf, st.touched_buffers.size()); i < st.touched_buffers.size(); ++i)
+		p.tbuf.push_back(st.touched_buffers[i]);
+	const auto add = [&](Libs::Graphics::Image* im) {
+		if (im == nullptr) return;
+		for (const auto& e: p.ist)
+			if (e.image == im) return;
+		const auto it = st.overlay_index.find(im);
+		if (it == st.overlay_index.end() || it->second >= st.overlay.size()) {
+			p.ist_ok = false;
+			return;
+		}
+		const auto& o = st.overlay[it->second];
+		p.ist.push_back({o.image, o.serial, o.group, o.state, o.subresources});
+	};
+	for (const auto& [im, serial]: p.tim) add(im);
+	for (size_t k = std::min(p.seg_open, st.closed.size()); k < st.closed.size(); ++k)
+		for (const auto& use: st.closed[k].images) add(use.image);
+	for (const auto idx: st.used)
+		if (idx < st.overlay.size()) add(st.overlay[idx].image);
 }
 
 inline void Worker::Close(const Libs::Graphics::Spec::State* st) {
@@ -1113,12 +1215,14 @@ inline void Worker::Close(const Libs::Graphics::Spec::State* st) {
 				p.rbx.clear(), p.rbxr.clear();
 			}
 			p.ep_buf0 = m_slot->ep_buf0.load(std::memory_order_relaxed);
+			if (TejCoser::Wanted4()) CoseLists(p, *st); // (tej-cose)
 			const size_t seg_close = st->closed.size();
 			p.metas.clear();
 			for (const auto& fact: st->meta_facts)
 				if (!fact.cleared && fact.first <= seg_close && fact.last >= p.seg_open) p.metas.emplace_back(fact.address, fact.slice);
 		} else {
 			p.wr.clear(), p.cur.clear(), p.copies.clear(), p.sets.clear(), p.chains.clear(), p.waits.clear(), p.metas.clear();
+			p.tim.clear(), p.tbuf.clear(), p.ist.clear(), p.ist_ok = false; // (tej-cose)
 			p.n_bda = p.n_inv = p.n_img = 0;
 			p.rbx.clear(), p.rbxr.clear(), p.rbx_ok = false;
 		}
@@ -1135,6 +1239,7 @@ inline void Worker::WorkerDraw(const CommandProcessor& cp, RenderContext& r, uin
 	const auto ord = m_ord++;
 	if (ord % PacketDraws == 0) {
 		if (m_slot != nullptr && m_open >= 0) m_slot->pk[m_open].coser.end_key = key; // (tej-coser)
+		if (m_slot != nullptr && m_open >= 0) m_slot->pk[m_open].run_open = cp.DrawRunSkip() != 0; // (tej-cose)
 		Close();
 		const uint32_t j = ord / PacketDraws;
 		if (j >= MaxPackets) {
@@ -1153,6 +1258,7 @@ inline void Worker::WorkerDraw(const CommandProcessor& cp, RenderContext& r, uin
 		p.assumed = m_assumed;
 		p.dispatches = 0;
 		p.lists      = false;
+		p.holes_other = 0, p.run_open = false; // (tej-cose)
 		if (const auto* st = Libs::Graphics::Spec::t_state; st != nullptr) {
 			// (Note no repite un rango que ya esta entre los 8 ultimos del segmento abierto: desde ahi)
 			const auto sealed = st->Sealed();
@@ -1170,6 +1276,7 @@ inline void Worker::WorkerDraw(const CommandProcessor& cp, RenderContext& r, uin
 			p.fi_chain = st->chain_reads.size();
 			p.fi_wait  = st->waits.size();
 			p.seg_open = st->closed.size();
+			p.fi_tbuf  = back8(st->touched_buffers.size(), sealed.touched_buffers); // (tej-cose)
 		} else {
 			p.fi_buf = p.fi_read = p.fi_img = ~size_t {0};
 		}
@@ -1193,6 +1300,7 @@ inline bool Worker::Assume(uint64_t addr) {
 inline void Worker::Hole(const uint32_t* packet, const char* reason) {
 	const bool draw = packet != nullptr && IsDrawHeader(*packet);
 	if (draw && m_open >= 0 && m_slot != nullptr) ++m_slot->pk[m_open].holes;
+	if (!draw && m_open >= 0 && m_slot != nullptr) ++m_slot->pk[m_open].holes_other; // (tej-cose)
 	if (draw) TejRepro::MarkHole(); // (A4: la sombra sabe que ese draw del render no tiene pareja por hueco)
 	Add(draw ? WHolesDraw : WHolesOther);
 	if (draw) ++m_job_holes[reason != nullptr ? reason : "?"];
@@ -1672,11 +1780,16 @@ inline void Real(const Packet& p, RenderContext& r, uint32_t sewn, Slot& s) {
 	Add(GBfImg, p.n_img);
 }
 
+} // namespace Tej
+#include "local/tej-cose.h" // (tej-cose, KYTY_TEJ=4 paso B: usa lo de arriba)
+namespace Tej {
+
 // Hilo de render: primer draw de cada paquete; epocas primero (baratas), registros solo si coinciden.
 inline void GpuDraw(const CommandProcessor& cp, RenderContext& r, uint64_t key) {
 	auto& c = g_gpu;
 	++c.draws;
 	TejCoser::RenderTick(key); // (tej-coser)
+	if (TejCoser::Wanted4()) TejCose::Tick(cp, key); // (tej-cose)
 	Slot* const s = c.slot;
 	if (s == nullptr) return;
 	// (tej-lag3) slot.count es la linea que el trabajador escribe al publicar (en el otro CCD): antes se leia en CADA draw
@@ -1812,7 +1925,9 @@ inline void GpuDraw(const CommandProcessor& cp, RenderContext& r, uint64_t key) 
 			if (!i0 && rb) Add(ri ? GPkRgImg : GPkRgFailImg);
 			if (!m0 && rb && ri) Add(rm ? GPkRgMap : GPkRgFailMap);
 		}
-		TejCoser::RenderOpen(p.coser, p.draws, gfx && csok && rb && ri && rm, p.holes == 0 && sewn != 0, r); // (tej-coser)
+		if (TejCoser::Wanted4()) // (tej-cose: paso B)
+			(void)TejCose::Try(p, c.next - 1, *s, cp, r, gfx && csok && rb && ri && rm, p.holes == 0 && sewn != 0, sewn);
+		else TejCoser::RenderOpen(p.coser, p.draws, gfx && csok && rb && ri && rm, p.holes == 0 && sewn != 0, r); // (tej-coser)
 		Add(GCosSewn, sewn);
 		if (gfx && !csok) {
 			Add(GCosCsBad, sewn);
@@ -1851,6 +1966,11 @@ inline void GpuDraw(const CommandProcessor& cp, RenderContext& r, uint64_t key) 
 	c.prev_tsc = now;
 }
 
+// (tej-cose) trabajador: marca de gancho del port dentro del paquete abierto (cuenta como hueco no-draw: no se cose)
+inline void OnHookMark() {
+	if (t_side == 2 && t_worker != nullptr) t_worker->HookMark();
+}
+
 inline void OnDispatch() {
 	if (t_side == 1) {
 		const HookTimer tm(HDispatch);
@@ -1883,9 +2003,14 @@ inline void     OnRenderFlip() {
 	g_last_flip_serial = serial;
 }
 
-inline void OnDraw(const CommandProcessor& cp, RenderContext& r, uint64_t key) {
-	if (t_side == 1) GpuDraw(cp, r, key), TejRepro::t_key = key, TejRepro::t_sub = 0; // (A4: ID de los vkCmdDraw que siguen)
-	else if (t_side == 2 && t_worker != nullptr) t_worker->WorkerDraw(cp, r, key), TejRepro::MarkDraw(key);
+// true (tej-cose, solo el render): el draw es de un paquete cosido, graphicsRun lo salta sin traducirlo.
+[[nodiscard]] inline bool OnDraw(const CommandProcessor& cp, RenderContext& r, uint64_t key) {
+	if (t_side == 1) {
+		GpuDraw(cp, r, key), TejRepro::t_key = key, TejRepro::t_sub = 0; // (A4: ID de los vkCmdDraw que siguen)
+		return TejCoser::Wanted4() && TejCose::Skip(key);
+	}
+	if (t_side == 2 && t_worker != nullptr) t_worker->WorkerDraw(cp, r, key), TejRepro::MarkDraw(key);
+	return false;
 }
 
 // Hilo de render: un envio de la cola 0 acabado.
@@ -1893,6 +2018,7 @@ inline void GpuDone(uint64_t serial, const CommandProcessor& cp) {
 	if (Mode() == 0) return;
 	g_render_in.store(false, std::memory_order_relaxed);
 	TejCoser::RenderDcbEnd(); // (tej-coser)
+	TejCose::DcbEnd(serial, TejCose::g_r); // (tej-cose: cierra la ventana y publica el tick de retencion)
 	const uint64_t t_in = __rdtsc();
 	const uint64_t now = Now();
 	const auto&    rec = g_rec[serial % RecN];
@@ -1973,8 +2099,8 @@ inline void Window(double busy_ms, double fps, double frames, bool keep) {
 				freno = true;
 				g_ab_on.store(false, std::memory_order_relaxed);
 				std::printf("[tej] FRENO: 2 ventanas B seguidas peores que A (B %.2f ms %.1f fps / A %.2f ms %.1f fps; limite +4 ms o"
-				            " 70 %% fps): sombra apagada el resto de la partida\n",
-				            busy_ms, fps, a_busy, a_fps);
+				            " 70 %% fps): %s el resto de la partida\n",
+				            busy_ms, fps, a_busy, a_fps, TejCoser::Wanted4() ? "cose apagado (queda la sombra)" : "sombra apagada");
 				std::fflush(stdout);
 				return;
 			}
@@ -2018,6 +2144,7 @@ inline void Window(double busy_ms, double fps, double frames, bool keep) {
 	const double    ns_per_tick =
         last_tsc != 0 && tsc > last_tsc ? std::chrono::duration<double, std::nano>(t - last_t).count() / static_cast<double>(tsc - last_tsc) : 0.25;
 	last_tsc = tsc, last_t = t;
+	TejCose::Print(frames, ns_per_tick, m != 2 || was, delta); // (tej-cose)
 	const double f       = frames;
 	const double draws   = static_cast<double>(v[GDraws]);
 	const auto   pct     = [&](uint64_t x) { return draws > 0 ? 100.0 * static_cast<double>(x) / draws : 0.0; };
@@ -2042,7 +2169,9 @@ inline void Window(double busy_ms, double fps, double frames, bool keep) {
 	            " lector: DCB %.1f/fot, autocontenidas %.1f, pasada de estado %.1f us/DCB (falla %.1f), estado del render %.1f"
 	            " (publicados %.1f), sin estado %.1f, render ya paso %.1f, sin nucleo libre %.1f, otro tipo %.1f, cola llena %.1f,"
 	            " espera adelanto %.2f ms/fot; copia %.0f KiB/fot; reafinidad %.1f/fot | CPU libre %.2f nucleos",
-	            m == 2 ? (was ? "B (sombra)" : "A (apagada)") : "sombra", busy_ms, fps, sh != nullptr ? sh->N() : 0u, v[GDcbs] / f,
+	            m == 2 ? (TejCoser::Wanted4() ? (was ? "B (cose)" : "A (sombra sin coser)") : was ? "B (sombra)" : "A (apagada)")
+	                   : "sombra",
+	            busy_ms, fps, sh != nullptr ? sh->N() : 0u, v[GDcbs] / f,
 	            v[GDcbSlot] / f, draws / f, pct(v[GDrawsOnTime]), pct(v[GDrawsOk]), v[GDrawsOk] / f, pct(v[GDrawsRegsOk]),
 	            seen_pk > 0 ? 100.0 * on_time / seen_pk : 0.0, on_time / f, v[GPkLate] / f, v[GPkSkip] / f, v[GTailLate] / f,
 	            v[GPkRegs] / f, v[GPkEpBuf] / f, v[GPkEpImg] / f, v[GPkEpMap] / f, val_ns, val_per_sewn, w_us, wt_us, ghz,

@@ -71,6 +71,9 @@ public:
 	// (tej F1d) SameState sin lo que solo leen los dispatches (registros CS, base de argumentos de dispatch indirecto):
 	// el punto de cose de un paquete de draws; y lo de los dispatches aparte (paquete con dispatches).
 	[[nodiscard]] bool SameGraphicsState(const CommandProcessor& other) const;
+	// (tej-cose) Draws still to pass over in a run of indirect draws translated as one (0: none).
+	[[nodiscard]] uint32_t DrawRunSkip() const noexcept { return m_draw_run_skip; }
+	void                   ClearDrawRunSkip() noexcept { m_draw_run_skip = 0; }
 	[[nodiscard]] bool SameComputeState(const CommandProcessor& other) const;
 	// A state pass (KYTY_SPECULATE=4): Process runs only the packets that change this processor's state (registers,
 	// index and indirect bases, instances, counters, predication, context pushes), translating and executing nothing:

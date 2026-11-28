@@ -38,7 +38,32 @@
 
 namespace TejCoser {
 
-[[nodiscard]] inline bool On() noexcept { return Wanted() && g_m7.load(std::memory_order_relaxed); }
+// (tej-cose) KYTY_TEJ=4 no necesita maintenance7: reproduce en linea en el buffer primario del render.
+[[nodiscard]] inline bool On() noexcept { return Wanted() && (Wanted4() || g_m7.load(std::memory_order_relaxed)); }
+
+// (tej-cose, PASO B) Verificacion: el render pide (g_vwant) que la medida del paquete abierto deje su veredicto en g_vres
+// al acabar: 1 igual, 2 distinto (estado/args/draws/lista), 3 distinto SOLO en push (bloques del anillo sin contenido
+// apuntado), 4 el render grabo barreras/copias/Begin/End dentro, 5 abandonado (sin veredicto). Solo el hilo de render.
+inline bool g_vwant = false;
+inline int  g_vres  = 0;
+// (tej-cose) Retencion: el render publica por serial de la cola 0 el tick de su command buffer abierto al acabar la DCB
+// (0: no cosio nada de ella); el trabajador no devuelve los anillos/objetos de esa traduccion hasta verlo.
+struct HoldE {
+	std::atomic<uint64_t> serial {0}, tick {0};
+};
+inline HoldE                 g_hold[256];
+inline std::atomic<uint64_t> g_hold_waits {0}, g_hold_wait_ns {0}, g_hold_timeouts {0}, g_hold_ticks {0};
+inline void                  HoldPublish(uint64_t serial, uint64_t tick) noexcept {
+	auto& e = g_hold[serial % 256];
+	e.tick.store(tick, std::memory_order_relaxed);
+	e.serial.store(serial, std::memory_order_release);
+}
+[[nodiscard]] inline bool HoldTick(uint64_t serial, uint64_t& tick) noexcept {
+	const auto& e = g_hold[serial % 256];
+	if (e.serial.load(std::memory_order_acquire) != serial) return false;
+	tick = e.tick.load(std::memory_order_relaxed);
+	return e.serial.load(std::memory_order_acquire) == serial;
+}
 
 // Lo que el trabajador deja en cada paquete (lo escribe antes de publicar: Slot::count con release).
 struct PkInfo {
@@ -70,7 +95,7 @@ inline void WorkerOpen(PkInfo& p) {
 	if (TejRepro::t_cap != nullptr) TejRepro::t_cap = nullptr, TejRepro::t_own = nullptr, TejRepro::Sync();
 	if (!On()) return;
 	static thread_local uint32_t seq = 0;
-	p.sampled          = (seq++ % Div()) == 0;
+	p.sampled          = Wanted4() || (seq++ % Div()) == 0; // (tej-cose: en 4 se captura todo paquete)
 	TejRepro::t_note   = true; // (A4) los bloques subidos en paquetes no muestreados se reutilizan en los muestreados
 	if (!p.sampled) return;
 	auto* rec = Libs::Graphics::CommandScheduler::ThreadRecorder();
@@ -147,7 +172,8 @@ inline std::vector<uint64_t>          g_holes;
 inline uint64_t                       g_calls0 = 0; // (A4) TejRepro::t_done al empezar la ventana del render
 
 // (A4) Compara por ID (clave PM4, sub), no por posicion. Devuelve si todas las parejas son iguales sin handles.
-inline void AlignCompare(bool funnel) {
+// (tej-cose) Veredicto: 0 todo igual por contenido y sin extras, 1 solo push distinto, 2 otra diferencia.
+inline int AlignCompare(bool funnel) {
 	using TejRepro::DrawRec;
 	auto&      r  = g_rdl;
 	auto&      w  = g_sdl;
@@ -163,6 +189,7 @@ inline void AlignCompare(bool funnel) {
 		return std::binary_search(r.begin(), r.end(), DrawRec {k, 0}, [](const DrawRec& a, const DrawRec& b) { return a.key < b.key; });
 	};
 	uint64_t pairs = 0, ok = 0, xr = 0, xr_hole = 0, xw = 0;
+	bool     other_diff = false, push_diff = false; // (tej-cose)
 	size_t   i = 0, j = 0;
 	while (i < r.size() || j < w.size()) {
 		if (j == w.size() || (i < r.size() && lt(r[i], w[j]))) { // draw del render sin pareja
@@ -184,10 +211,13 @@ inline void AlignCompare(bool funnel) {
 		const auto& b = w[j++];
 		++pairs;
 		bool eq = a.v == b.v, eqn = a.vn == b.vn;
-		if (!eqn) Add(AArgNh);
+		if (!eqn) Add(AArgNh), other_diff = true;
 		for (uint32_t c = 0; c < TejRepro::kState; ++c) {
 			if (a.x[c] != b.x[c]) eq = false;
-			if (a.xn[c] != b.xn[c]) eqn = false, Add(static_cast<K>(ANh0 + c));
+			if (a.xn[c] != b.xn[c]) {
+				eqn = false, Add(static_cast<K>(ANh0 + c));
+				(c == TejRepro::CPush ? push_diff : other_diff) = true;
+			}
 		}
 		if (a.xn[TejRepro::CPush] != b.xn[TejRepro::CPush])
 			for (uint32_t q = 0; q < TejRepro::kPushQ; ++q)
@@ -204,9 +234,13 @@ inline void AlignCompare(bool funnel) {
 		Add(AKOkNh), Add(AKOkNhDraws, pairs);
 		if (funnel) Add(AKOkNhF), Add(AKOkNhFDraws, pairs);
 	}
+	if (xr != 0 || xw != 0 || pairs == 0 || other_diff) return 2;
+	return push_diff ? 1 : 0;
 }
 
+inline int g_rverdict = 2; // (tej-cose) veredicto de la ultima ReproFinish (como AlignCompare; 2 si no llego)
 inline void ReproFinish(Live& l, bool dcb_end) {
+	g_rverdict = 2;
 	if (!l.r_on) return;
 	l.r_on = false;
 	const auto& r  = g_track;
@@ -249,7 +283,8 @@ inline void ReproFinish(Live& l, bool dcb_end) {
 	if (eqn && funnel) Add(ROkNh), Add(ROkNhDraws, r.draws);
 	Add(CCalls, TejRepro::t_done - g_calls0);
 	const uint64_t c0 = __rdtsc();
-	AlignCompare(funnel); // (A4)
+	const int      av = AlignCompare(funnel); // (A4)
+	g_rverdict        = l.r_bad || r.overflow || sh.overflow ? 2 : av; // (tej-cose)
 	Add(CFinTicks, __rdtsc() - c0);
 }
 // Al abrir: la lista del trabajador se reproduce YA, por el dispatcher de descarte, sobre una copia del estado del render
@@ -312,6 +347,10 @@ inline void Finish(bool dcb_end) {
 	if (Div() > 1 && !dcb_end) ReproDcbEnd(); // (A4) muestreo: el seguidor se apaga hasta el siguiente paquete muestreado
 	const Probe rp  = Stop();
 	const bool  eq  = rp.hash == l.w.hash;
+	if (g_vwant) { // (tej-cose) veredicto de la verificacion
+		g_vwant = false;
+		g_vres  = !rp.SecondaryOk() ? 4 : g_rverdict == 0 ? 1 : g_rverdict == 1 ? 3 : 2;
+	}
 	Add(KPk);
 	Add(KDraws, l.draws);
 	if (dcb_end) Add(KDcbEnd);
@@ -354,6 +393,7 @@ inline void RenderTick(uint64_t key) {
 inline void RenderOpen(const PkInfo& p, uint32_t draws, bool f1d, bool no_holes, Libs::Graphics::RenderContext& r) {
 	if (g_live.on) Finish(false), Add(KAbandon);
 	if (!On()) return;
+	if (Wanted4() && !g_vwant) return; // (tej-cose: en 4 solo se mide el paquete que se verifica)
 	g_opened = true;
 	if (!p.sampled) {
 		// (tej-lagmedida) el render solo apunta subidas en los paquetes muestreados (antes en toda la ventana B: 0.312
@@ -394,7 +434,10 @@ inline void RenderDcbEnd() {
 	g_opened = false;
 	if (g_live.on) {
 		if (g_live.end_key == ~uint64_t {0}) Finish(true);
-		else g_live.r_on = false, (void)Stop(), g_live.on = false, Add(KAbandon);
+		else {
+			g_live.r_on = false, (void)Stop(), g_live.on = false, Add(KAbandon);
+			if (g_vwant) g_vwant = false, g_vres = 5; // (tej-cose)
+		}
 	}
 	ReproDcbEnd(); // (tej-repro)
 }

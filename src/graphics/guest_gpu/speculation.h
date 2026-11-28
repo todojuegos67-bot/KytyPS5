@@ -70,6 +70,9 @@ public:
 		uint64_t    translate_ns = 0; // (tej F1b) Translate alone (the rest: Finish)
 	};
 	void      ShadowThreadInit(); // (on the thread that calls Shadow, once)
+	// (tej-cose, KYTY_TEJ=4) What a Shadow translation fenced with `pending` (held by Spec::t_hold_hook) gets `tick`
+	// (0: nothing used it): applied on the Shadow thread before its next translation.
+	void      ShadowRelease(uint64_t pending, uint64_t tick);
 	// (tej-cosibles) `chain`: pending guest memory writes before it (the state passes of the command buffers before, not
 	// processed yet): read from there as from a previous speculation's (chain reads, checked by value). Null: none.
 	ShadowOut Shadow(const CommandProcessor& start, std::span<const uint32_t> commands, CommandProcessor& end,

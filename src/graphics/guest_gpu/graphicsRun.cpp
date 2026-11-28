@@ -2486,11 +2486,41 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		// (tej, KYTY_TEJ F1) Un draw: la sombra corta paquetes de 64 y guarda la foto; el hilo de render compara con ella.
 		// Clave = posicion en la DCB raiz << 32 | en el bufer actual (la misma en la copia de la sombra).
 		if (Tej::t_side != 0 && !m_state_only && (Tej::t_side == 2 || spec == nullptr) && (packet_header >> 30u) == 3u) {
-			if (const auto cls = Pm4ClassOf(opcode); cls == LiveCensus::Pm4Draw)
-				Tej::OnDraw(*this, m_renderer,
-				            uint64_t {execution.m_buffer_stack[0].offset_dw} << 32u | cursor.offset_dw);
-			else if (cls == LiveCensus::Pm4Dispatch)
+			if (const auto cls = Pm4ClassOf(opcode); cls == LiveCensus::Pm4Draw) {
+				// (tej-cose, KYTY_TEJ=4 paso B) un draw de un paquete que el render ya coso (reprodujo la lista del trabajador
+				// en su buffer): no se traduce. Lo que el draw cambia del procesador fuera de la traduccion, igual que aqui
+				// abajo: el SGPR de instancia inicial y el fin de un run de draws indirectos.
+				const bool sewn = Tej::OnDraw(*this, m_renderer,
+				                              uint64_t {execution.m_buffer_stack[0].offset_dw} << 32u | cursor.offset_dw);
+				if (sewn && KYTY_PM4_LEN(packet_header) != 0 && KYTY_PM4_LEN(packet_header) <= remaining_dw) {
+					switch (opcode) {
+						case Pm4::IT_DRAW_INDIRECT:
+						case Pm4::IT_DRAW_INDEX_INDIRECT:
+						case Pm4::IT_DRAW_INDIRECT_MULTI:
+						case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI:
+							if (KYTY_PM4_LEN(packet_header) > 3) m_sh_ctx.SetStartInstanceUserSgpr(GsUserSgprAt(packet[3] & 0xffffu));
+							break;
+						case Pm4::IT_DRAW_INDEX_2:
+						case Pm4::IT_DRAW_INDEX_AUTO:
+						case Pm4::IT_DRAW_INDEX_OFFSET_2:
+						case Pm4::IT_DISPATCH_DRAW_PREAMBLE: m_sh_ctx.SetStartInstanceUserSgpr(-1); break;
+						default: break;
+					}
+					m_draw_run_skip = 0;
+					cursor.offset_dw += KYTY_PM4_LEN(packet_header);
+					execution.m_made_progress = true;
+					continue;
+				}
+			} else if (cls == LiveCensus::Pm4Dispatch) {
 				Tej::OnDispatch(); // (tej F1c: llamadas = draws + dispatches, para el coste por llamada)
+			} else if (Tej::t_side == 2 &&
+			           (packet_header == Port2::Header || packet_header == DsCensoEscena::MarkHeader ||
+			            packet_header == DsNativoSombras::MarkHeader || packet_header == DsNativoPase::Header ||
+			            packet_header == DsLinearCopyHook::Header)) {
+				// (tej-cose) una marca de gancho del port que el render trata por su cuenta (cascada nativa, salto de estado,
+				// pase nativo, copia lineal) y el trabajador no: el paquete que la contiene no se cose.
+				Tej::OnHookMark();
+			}
 		}
 
 		// (render1 F2, KYTY_RENDER1=2) A packet that is not state (nor a draw, decided when paired) ends the native batch
@@ -2763,6 +2793,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				}
 				cubo_t0 = 0;
 				m_renderer.GetRenderExecutor().DsNatMark(CurrentBuffer(), packet[3], packet[4]);
+				TejCose::g_nat_open = begin; // (tej-cose: dentro de un cubo nativo el render no dibuja como el trabajador)
 				if (begin && DsSombrasAb::Seconds() != 0) cubo_t0 = DsSombrasAb::NowNs();
 			}
 			m_draw_run_skip = 0;
