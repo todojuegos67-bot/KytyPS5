@@ -81,7 +81,11 @@ inline void                  CountBad(const char* name) {
 // cerrojo: clave guardada como clave^hash; una lectura rota no casa y cuenta como distinta (nunca igual por error).
 [[nodiscard]] inline bool t_cap_on() noexcept;
 struct Content {
-	static constexpr uint32_t kN = 1u << 14; // (A3b) 256 KiB, cabe en L2: ~2 fotogramas de subidas de ambos hilos
+	// (tej-push) 2^14 -> 2^18 (4 MiB, en la L3): 74-167 mil subidas/fot (x2 claves) pisaban la tabla de 16384 antes de que
+	// el render verificara: push 'sin contenido apuntado' (dw4-5/8-9/12-13/16-17) en > 25 % de las verificaciones (log
+	// 20261128-214004) y VERIFICA apagaba. Con la tabla que llega, el contenido se compara (igual o distinto de verdad).
+	static constexpr uint32_t kBits = 18;
+	static constexpr uint32_t kN = 1u << kBits;
 	struct E {
 		std::atomic<uint64_t> kx {0}, h {0};
 	};
@@ -104,14 +108,14 @@ inline void BdaRange(uint64_t a, uint64_t size) noexcept {
 	if (a + size > g_bda_hi.load(std::memory_order_relaxed)) g_bda_hi.store(a + size, std::memory_order_relaxed);
 }
 inline void ContentPut(uint64_t key, uint64_t hash) noexcept {
-	auto& s = g_content.e[ContentSlot(key) >> 50];
+	auto& s = g_content.e[ContentSlot(key) >> (64 - Content::kBits)];
 	s.kx.store(0, std::memory_order_relaxed);
 	s.h.store(hash, std::memory_order_relaxed);
 	s.kx.store(key ^ hash, std::memory_order_release);
 }
 [[nodiscard]] inline bool ContentGet(uint64_t key, uint64_t& hash) noexcept {
 	if (key == 0) return false;
-	auto&          s  = g_content.e[ContentSlot(key) >> 50];
+	auto&          s  = g_content.e[ContentSlot(key) >> (64 - Content::kBits)];
 	const uint64_t kx = s.kx.load(std::memory_order_acquire);
 	const uint64_t h  = s.h.load(std::memory_order_relaxed);
 	if (kx == 0 || (kx ^ h) != key || s.kx.load(std::memory_order_relaxed) != kx) return false;
