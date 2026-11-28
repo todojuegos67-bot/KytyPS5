@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "slow-log.h"
+#include "local/niebla2.h" // (KYTY_NIEBLA_FIX2: [niebla2], solo mide)
 #include "local/niebla-fix.h" // (KYTY_NIEBLA_FIX: sin AF forzado en volumenes / imagenes de la GPU)
 #include "local/bda-repite.h" // (bda-repite, KYTY_TECHO: solo mide)
 #include "local/ds-nativo-sombras.h" // (F5 pase 2, =2: quien lee la imagen de profundidad de las cascadas)
@@ -1848,6 +1849,14 @@ void RenderExecutor::PrepareBindingsInto(const ShaderStageRuntime& runtime,
 	prepared.images.reserve(program.info.images.size());
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
+		if (Kyty::Niebla2::Mode() != 0 && binding.desc.info.IsVolume()) { // ([niebla2]: the fog's froxel volumes)
+			const auto& gi    = binding.desc.info;
+			auto*       image = binding.image_id ? m_context.GetTextureCache().TryGetImage(binding.image_id) : nullptr;
+			const auto  he    = image != nullptr ? image->info.extent : vk::Extent3D {0, 0, 0};
+			Kyty::Niebla2::NoteVolume(gi.extent.width, gi.extent.height, gi.extent.depth, he.width, he.height, he.depth,
+			                          static_cast<uint32_t>(gi.guest_format),
+			                          binding.desc.type == TextureCache::BindingType::Storage);
+		}
 		BindImage(binding.image_id, binding.desc.type == TextureCache::BindingType::Storage);
 		prepared.images.push_back(std::move(binding));
 	}

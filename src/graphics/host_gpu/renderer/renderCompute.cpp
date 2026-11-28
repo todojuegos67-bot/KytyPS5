@@ -1,3 +1,4 @@
+#include "local/niebla2.h" // (KYTY_NIEBLA_FIX2: [niebla2], solo mide)
 #include "local/censo-pm4.h" // (r0: the [techo] pm4 executor rows)
 #include "local/skip-shader.h"
 #include "local/vgeo-nativo.h" // (w11, KYTY_NATIVO_VGEO)
@@ -1217,6 +1218,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	phase.emplace(LiveCensus::DispatchPhase, census_shader, 0);
 	std::string unevaluated;
 	const auto  shader_generation = ShaderMapGeneration(); // (before the program reads the code)
+	Kyty::Niebla2::NoteDispatch(thread_group_x, thread_group_y, thread_group_z, cs_regs.cs_regs.num_thread_x,
+	                            cs_regs.cs_regs.num_thread_y, cs_regs.cs_regs.num_thread_z); // ([niebla2])
 	const auto  compute_program   = m_context.GetPipelineCache().GetComputeProgram(
 	    cs_regs, sh_regs, input_info, &unevaluated);
 	if (!compute_program && !unevaluated.empty()) {
