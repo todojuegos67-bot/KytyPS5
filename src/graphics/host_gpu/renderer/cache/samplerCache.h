@@ -25,7 +25,10 @@ public:
 	KYTY_CLASS_NO_COPY(SamplerCache);
 
 	// lod_bias: the KYTY_TEXTURE_LOD_BIAS variant (descriptors.cpp decides it per image + sampler pair).
-	vk::Sampler GetSampler(const ShaderSamplerResource& r, bool lod_bias = false);
+	// no_force_af: KYTY_NIEBLA_FIX, the sampler is paired with a 3D/volume or GPU-written image: no forced AF.
+	vk::Sampler GetSampler(const ShaderSamplerResource& r, bool lod_bias = false, bool no_force_af = false);
+	// KYTY_FORCE_AF's ratio (0 when off); process-constant.
+	static float ForcedAf();
 
 	// KYTY_TEXTURE_LOD_BIAS (auto|float), 0 when off; process-constant.
 	static float TextureLodBias();

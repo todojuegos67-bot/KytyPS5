@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "slow-log.h"
+#include "local/niebla-fix.h" // (KYTY_NIEBLA_FIX: sin AF forzado en volumenes / imagenes de la GPU)
 #include "local/bda-repite.h" // (bda-repite, KYTY_TECHO: solo mide)
 #include "local/ds-nativo-sombras.h" // (F5 pase 2, =2: quien lee la imagen de profundidad de las cascadas)
 
@@ -1663,7 +1664,8 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 static vk::Sampler NativeSampler(RenderContext&                       context,
                                  const ShaderRecompiler::IR::CompiledShaderInfo& program,
                                  uint32_t index,
-                                 const ShaderRecompiler::IR::DescriptorValue& value, bool lod_bias = false) {
+                                 const ShaderRecompiler::IR::DescriptorValue& value, bool lod_bias = false,
+                                 bool no_force_af = false) {
 	auto descriptor = DecodeNativeDescriptor<ShaderSamplerResource>(value);
 	if (!program.info.samplers[index].depth_compare) {
 		descriptor.fields[0] &= ~(0x7u << 12u);
@@ -1671,7 +1673,31 @@ static vk::Sampler NativeSampler(RenderContext&                       context,
 	if (program.info.samplers[index].force_point_filtering) {
 		descriptor.SetPointFiltering();
 	}
-	return context.GetSamplerCache().GetSampler(descriptor, lod_bias);
+	return context.GetSamplerCache().GetSampler(descriptor, lod_bias, no_force_af);
+}
+
+// KYTY_NIEBLA_FIX (local/niebla-fix.h): no forced AF on a sampler paired with a 3D/volume, cube, 1D, many-layer or
+// storage image, or one the GPU wrote (render target, compute output: the fog's froxel volumes).
+static bool NoForcedAfForSampler(TextureCache& cache, const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                 const PreparedBindings& prepared, uint32_t index) {
+	if (Kyty::NieblaFix::Mode() == 0 || SamplerCache::ForcedAf() <= 0.0f) return false;
+	for (const auto& pair: program.info.sampled_pairs) {
+		if (pair.sampler != index || pair.image >= prepared.images.size()) continue;
+		const auto& binding = prepared.images[pair.image];
+		const auto& info    = binding.desc.info;
+		const auto& res     = program.info.images[pair.image];
+		if (info.IsVolume() || res.cube || info.type == Prospero::ImageType::kCube ||
+		    info.type == Prospero::ImageType::kColor1D || info.type == Prospero::ImageType::kColor1DArray ||
+		    info.resources.layers > 6 || binding.desc.type == TextureCache::BindingType::Storage)
+			return true;
+		auto* image = binding.image_id ? cache.TryGetImage(binding.image_id) : nullptr;
+		if (image != nullptr && (image->binding.is_target || image->binding.shader_write)) return true;
+		if (info.tile_mode == Prospero::TileMode::kRenderTarget || info.tile_mode == Prospero::TileMode::kDepth ||
+		    cache.IsRegionGpuModified(info.data.address, info.data.size) ||
+		    cache.HasGpuWrittenImageOverlap(info.data.address, info.data.size))
+			return true;
+	}
+	return false;
 }
 
 // KYTY_TEXTURE_LOD_BIAS: decided per bound IMAGE + sampler pair (the sampler cache never sees the image). A sampler
@@ -1829,7 +1855,8 @@ void RenderExecutor::PrepareBindingsInto(const ShaderStageRuntime& runtime,
 	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
 		prepared.samplers.push_back(NativeSampler(m_context, program, i, snapshot.samplers[i],
 		                                          LodBiasForSampler(m_context.GetTextureCache(), program, prepared, i,
-		                                                            snapshot.samplers[i])));
+		                                                            snapshot.samplers[i]),
+		                                          NoForcedAfForSampler(m_context.GetTextureCache(), program, prepared, i)));
 	}
 	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
 	for (const auto reg: program.bindings.user_data_registers) {

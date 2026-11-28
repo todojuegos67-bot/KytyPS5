@@ -76,10 +76,21 @@ bool SamplerCache::IsSceneSampler(const ShaderSamplerResource& r) {
 	return max_lod >= 1.0f && max_lod > min_lod;
 }
 
-vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool lod_bias) {
+float SamplerCache::ForcedAf() {
+	static const float force_af = []() {
+		const char* e = std::getenv("KYTY_FORCE_AF");
+		float v = (e != nullptr ? static_cast<float>(std::atof(e)) : 0.0f);
+		return (v >= 2.0f ? (v > 16.0f ? 16.0f : v) : 0.0f);
+	}();
+	return force_af;
+}
+
+vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool lod_bias, bool no_force_af) {
 	// The bias flag only splits the key when a bias is on and the legacy mode (sampler-level) is off.
 	lod_bias = lod_bias && TextureLodBias() != 0.0f && !LodBiasLegacyAll();
-	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3], lod_bias ? 1u : 0u};
+	no_force_af = no_force_af && ForcedAf() > 0.0f;
+	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3],
+	                      (lod_bias ? 1u : 0u) | (no_force_af ? 2u : 0u)};
 	// Samplers live as long as the cache: a thread's recent lookups need neither the lock nor
 	// the map.
 	struct Recent {
@@ -235,12 +246,25 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool lod_bi
 	// keep the guest's settings: forcing AF on them broke Demon's Souls' ground mist (white puffs along walls).
 	// The image (3D/volume or not) is not known here - samplers are cached by descriptor alone.
 	{
-		static const float force_af = []() {
-			const char* e = std::getenv("KYTY_FORCE_AF");
-			float v = (e != nullptr ? static_cast<float>(std::atof(e)) : 0.0f);
-			return (v >= 2.0f ? (v > 16.0f ? 16.0f : v) : 0.0f);
-		}();
-		if (force_af > 0.0f) {
+		const float force_af = ForcedAf();
+		if (no_force_af) {
+			// KYTY_NIEBLA_FIX: a volume / GPU-written image's sampler keeps the guest's filter (the PS5's).
+			static uint32_t kept = 0; // (under m_mutex)
+			if (++kept <= 32 || (kept & (kept - 1)) == 0) {
+				std::printf("[niebla] sampler %u sin AF forzado (imagen 3D/escrita por la GPU): clamp x%u y%u z%u -> "
+				            "vk %d/%d/%d, filtro min %u mag %u mip %u, aniso guest x%.0f, lod %.2f-%.2f bias %.2f, borde %u, "
+				            "unorm %u (KYTY_NIEBLA_FIX=0: como antes)\n",
+				            kept, static_cast<unsigned>(r.ClampX()), static_cast<unsigned>(r.ClampY()),
+				            static_cast<unsigned>(r.ClampZ()), static_cast<int>(sampler_info.addressModeU),
+				            static_cast<int>(sampler_info.addressModeV), static_cast<int>(sampler_info.addressModeW),
+				            static_cast<unsigned>(min_filter), static_cast<unsigned>(mag_filter),
+				            static_cast<unsigned>(mip_filter), static_cast<double>(sampler_info.maxAnisotropy),
+				            static_cast<double>(min_lod), static_cast<double>(max_lod),
+				            static_cast<double>(sampler_info.mipLodBias), static_cast<unsigned>(r.BorderColorType()),
+				            r.ForceUnormCoords() ? 1u : 0u);
+				std::fflush(stdout);
+			}
+		} else if (force_af > 0.0f) {
 			// counters under m_mutex: 0 applied, 1 min/mag not linear, 2 mip not linear, 3 depth compare,
 			// 4 unnormalized, 5 no mips (MaxLod < 1 or <= MinLod), 6 guest aniso already >= forced,
 			// 7 KYTY_FORCE_AF_STRICT=1 and the guest asks for no aniso
