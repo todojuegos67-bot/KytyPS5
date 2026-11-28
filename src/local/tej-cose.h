@@ -449,6 +449,8 @@ inline void Print(double frames, double ns_per_tick, bool b_side, double delta) 
 	            " renderings aprendidos %u (lleno %llu), verificaciones con solo gancho dentro %.0f",
 	            v[CF1Gfx] / f, v[CF1Cs] / f, v[CF1Buf] / f, v[CF1Img] / f, v[CF1Map] / f, TejGancho::g_n,
 	            static_cast<unsigned long long>(TejGancho::g_full), static_cast<double>(v[CVerHook]));
+	std::printf(" | verificaciones con solo End+Begin al mismo rendering dentro (sin trabajo, no apagan) %llu en total",
+	            static_cast<unsigned long long>(TejCoser::g_vpairs));
 	std::printf(" | F2p por motivo (/fot):");
 	for (uint32_t i = 1; i < Tej::RN; ++i)
 		if (why[i] != 0) std::printf(" %s %.1f,", Tej::RNames[i], why[i] / f);

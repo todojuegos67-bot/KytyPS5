@@ -1,6 +1,22 @@
 #include "common/assert.h"
 #include "local/tej-coser-sonda.h" // (tej-corte)
 #include "local/tej-gancho.h"      // (tej-end: clave del rendering)
+namespace TejMismo { // (tej-mismo, KYTY_TEJ=4) ultimo rendering cerrado por este hilo
+inline thread_local Libs::Graphics::RenderState t_end_state {};
+inline thread_local bool                              t_end_valid = false;
+[[nodiscard]] inline bool SameNoClear(Libs::Graphics::RenderState a, const Libs::Graphics::RenderState& b) {
+	for (uint32_t i = 0; i < b.num_color_attachments && i < b.color_attachments.size(); ++i)
+		if (b.color_attachments[i].is_clear) return false;
+	if (b.depth_stencil_attachment.depth_clear || b.depth_stencil_attachment.stencil_clear) return false;
+	for (auto& c: a.color_attachments) c.is_clear = false, c.clear_value = {};
+	a.depth_stencil_attachment.depth_clear = a.depth_stencil_attachment.stencil_clear = false;
+	a.depth_stencil_attachment.clear_value = {};
+	auto bb = b;
+	for (auto& c: bb.color_attachments) c.clear_value = {};
+	bb.depth_stencil_attachment.clear_value = {};
+	return a == bb;
+}
+} // namespace TejMismo
 #include "common/common.h"
 #include "common/profiler.h"
 #include "common/threads.h"
@@ -281,7 +297,9 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	rendering.pColorAttachments    = colors.data();
 	rendering.pDepthAttachment     = depth_stencil.has_depth ? &depth : nullptr;
 	rendering.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
-	TejCoser::t_begin_same = TejGancho::Key(state) == TejCoser::t_end_key; // (tej-end)
+	// (tej-end/tej-mismo) el Begin vuelve EXACTAMENTE al rendering recien cerrado (mismas vistas, layouts, tamano, capas)
+	// y sin limpiar nada (todo eLoad): un End+Begin asi no cambia lo que dibujan los draws de despues.
+	TejCoser::t_begin_same = TejMismo::t_end_valid && TejMismo::SameNoClear(TejMismo::t_end_state, state);
 	Handle().beginRendering(rendering);
 	LiveCounters::Add(LiveCounters::RenderPasses);
 	m_render_state = state;
@@ -293,6 +311,7 @@ void CommandBuffer::EndRendering() const {
 		return;
 	}
 	TejCoser::t_end_key = TejGancho::Key(m_render_state); // (tej-end)
+	TejMismo::t_end_state = m_render_state, TejMismo::t_end_valid = true; // (tej-mismo)
 	Handle().endRendering();
 	++TejCoser::t_ends; // (tej-corte: TejGancho::Who ve si un gancho cerro el rendering)
 	m_rendering    = false;

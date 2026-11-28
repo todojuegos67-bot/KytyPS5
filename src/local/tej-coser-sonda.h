@@ -53,6 +53,8 @@ struct Probe {
 	uint64_t    post_stack[kStack] {};
 	uint32_t    post_n     = 0;
 	int         begin_same = -1;
+	// (tej-mismo) no-draw de ganchos solo-render; Ends sin gancho que un Begin al MISMO rendering (sin clear) deshizo
+	uint32_t    nd_port = 0, ends_open = 0, ndo_same = 0;
 	[[nodiscard]] uint32_t Inner() const noexcept { return at_last > lead ? at_last - lead : 0; }
 	[[nodiscard]] uint32_t Tail() const noexcept { return nd > at_last ? nd - at_last : 0; }
 	// El render la hace EN ORDEN si se reproduce la lista: nada antes del primer draw ni entre draws (la cola, despues del
@@ -116,7 +118,11 @@ inline std::atomic<bool>  g_installed {false}; // (la sonda solo existe con KYTY
 		p.at_last = p.nd, p.ndo_at_last = p.ndo;
 	} else if (cls != CStamp) {
 		++p.nd;
+		if (t_who_port) ++p.nd_port;
 		if (!t_who_port && cls != CBegin) ++p.ndo;
+		if (!t_who_port && cls == CEnd) ++p.ends_open;
+		else if (cls == CBegin && p.ends_open != 0 && t_begin_same && !t_who_port) --p.ends_open, --p.ndo, ++p.ndo_same;
+		else if (cls != CBegin) p.ends_open = 0; // (trabajo entre End y Begin: ya no es un par vacio)
 		t_nd_event = true; // (tej-cose B2: el trabajador corta el paquete en el draw siguiente)
 		if (p.draws == 0 && p.lead_id == 0) p.lead_id = id, p.lead_who = t_who;
 		if (p.draws != 0 && p.post_id == 0) {

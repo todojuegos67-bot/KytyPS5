@@ -52,6 +52,7 @@ inline char g_vdetail[400] = "";
 // (tej-corte) El trabajo dentro del veredicto 4 era SOLO de ganchos solo-render del port (su rendering queda aprendido:
 // TejGancho, Try ya no lo cose): no apaga.
 inline bool g_vport_only = false;
+inline uint64_t g_vpairs = 0; // (tej-mismo) verificaciones con solo pares End+Begin vacios dentro (no apagan)
 inline void Detail(char* out, size_t n, const Probe& r) {
 	const auto who = [](const char* w) { return w != nullptr ? w : "traduccion normal"; };
 	std::snprintf(out, n,
@@ -378,7 +379,11 @@ inline void Finish(bool dcb_end) {
 		g_vwant = false;
 		// (tej-cose B2) Solo el trabajo no-draw ANTES del primer draw o ENTRE draws es diferencia: el de la cola (despues
 		// del ultimo draw del paquete, PM4 que no son draws) el render lo graba por su camino despues de la lista cosida.
-		g_vres  = !rp.InOrderOk() ? 4 : g_rverdict == 0 ? 1 : g_rverdict == 1 ? 3 : 2;
+		// (tej-mismo) dentro SOLO pares End+Begin al mismo rendering sin clear (ni ganchos ni otro trabajo): sin trabajo;
+		// el veredicto es el de la comparacion de draws, como si no hubiera nada dentro.
+		const bool solo_pares = !rp.InOrderOk() && rp.ndo_at_last == 0 && rp.nd_port == 0 && rp.ndo_same != 0;
+		if (solo_pares) ++g_vpairs;
+		g_vres  = !rp.InOrderOk() && !solo_pares ? 4 : g_rverdict == 0 ? 1 : g_rverdict == 1 ? 3 : 2;
 		if (g_vres == 4) Detail(g_vdetail, sizeof(g_vdetail), rp), g_vport_only = rp.ndo_at_last == 0;
 	}
 	Add(KPk);
