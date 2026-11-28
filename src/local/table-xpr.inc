@@ -1712,6 +1712,7 @@ namespace BloquesJuntos {
 struct State {
 	std::atomic<uint64_t> copies {0}, inside {0}, bytes {0}, inside_bytes {0}, total_cycles {0}, copy_cycles {0};
 	std::atomic<uint64_t> taken {0}, windows {0}, window_bytes {0}, checked {0}, mismatches {0};
+	std::atomic<uint64_t> c_dirty {0}, c_epochs {0}, c_juntos {0}, c_censo {0}; // (desglose de las comprobaciones, ciclos)
 	std::atomic<int64_t>  since_ns {0};
 	std::atomic<uint64_t> since_tsc {0};
 };
@@ -1739,6 +1740,11 @@ inline void MaybeReport() {
 	const auto  total = take(g.total_cycles), copy = take(g.copy_cycles);
 	const auto  taken = take(g.taken), windows = take(g.windows), wbytes = take(g.window_bytes), checked = take(g.checked);
 	const double n     = static_cast<double>(std::max<uint64_t>(1, copies));
+	const auto  cd = take(g.c_dirty), ce = take(g.c_epochs), cj = take(g.c_juntos), cc = take(g.c_censo);
+	std::printf("[censo-bloques] desglose por copia (ns): CPU-sucio/GPU-escrito %.0f | tick+observacion+epoca CPU %.0f | "
+	            "ventanas juntos (sin copiar) %.0f | censo propio %.0f | resto (contadores, especulacion, f0, entrada) %.0f\n",
+	            cd * nspc / n, ce * nspc / n, cj * nspc / n, cc * nspc / n,
+	            (static_cast<double>(total - std::min(total, copy)) - cd - ce - cj - cc) * nspc / n);
 	std::printf("[censo-bloques] 5 s: copias %llu (%.1f MB) | dentro de ventana previa %.1f%% (%.1f%% bytes) | por copia: "
 	            "total %.0f ns = comprobaciones %.0f + Map/lectura/Commit %.0f | juntos: ventanas %llu (%.1f MB) tomadas %llu "
 	            "comprobadas %llu diferencias %llu\n",
@@ -2397,8 +2403,12 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						return v != nullptr && std::atoi(v) != 0;
 					}();
 					const uint64_t censo_start = censo ? __rdtsc() : 0;
-					const bool  cpu_written = buffer_cache.IsRegionCpuDirty(address, size) &&
-					                         !buffer_cache.IsRegionGpuModified(address, size);
+					// (bloques-chk, KYTY_BLOQUES_CHK) la respuesta por pagina memorizada mientras sus epocas no se muevan.
+					const bool chk_own = spec == nullptr && Role() == 0 && BloquesChk::Active();
+					const bool  cpu_written = BloquesChk::CpuWritten(
+					    buffer_cache, address, size, chk_own, chk_own ? PageManager::ObservationEpoch() : 0,
+					    chk_own ? m_context.GetCommandScheduler().CurrentTick() : 0);
+					const uint64_t censo_t1 = censo ? __rdtsc() : 0;
 					if (cpu_written && size <= BufferCache::CACHING_PAGESIZE &&
 					    (spec == nullptr || !spec->JournalIntersects(address, size))) {
 						// As ObtainBuffer: a small range the guest wrote is read from a copy in the ring (nothing held: the
@@ -2410,6 +2420,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						const auto observation = PageManager::ObservationEpoch();
 						const auto tick        = m_context.GetCommandScheduler().CurrentTick();
 						const auto cpu         = buffer_cache.CpuModificationEpoch(address, size); // (before the copy)
+						const uint64_t censo_t2 = censo ? __rdtsc() : 0;
 						vk::DeviceAddress device = 0;
 						// (bloques juntos) =1 windows, =2 windows checked against a plain copy; (censo bloques) =1.
 						static const int juntos = [] {
@@ -2419,6 +2430,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						uint64_t censo_copy = 0;
 						bool     censo_copied = false;
 						vk::DeviceAddress window_device = 0;
+						const uint64_t    censo_t3      = censo ? __rdtsc() : 0;
 						if (juntos != 0 && shared != nullptr && cpu != 0) {
 							for (const auto& w: table.ring_windows)
 								if (w.device != 0 && w.tick == tick && w.observation == observation && address >= w.base &&
@@ -2428,6 +2440,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 									break;
 								}
 						}
+						const uint64_t censo_t3b = censo ? __rdtsc() : 0;
 						if (shared != nullptr && cpu != 0 && shared->address == address && shared->size == size &&
 						    shared->observation == observation && shared->tick == tick && shared->cpu_epoch == cpu) {
 							device = shared->device;
@@ -2503,6 +2516,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						if (censo && censo_copied) {
 							// (censo bloques) Inside the 4 KiB page, or the next, of an earlier copy of this submission and
 							// observation epoch whose tracker epoch held?
+							const uint64_t censo_t4 = __rdtsc();
 							bool inside = false;
 							for (const auto& w: table.censo_windows)
 								if (w.size != 0 && w.tick == tick && w.observation == observation && address >= w.base &&
@@ -2516,6 +2530,10 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							table.censo_windows[table.censo_next++ % TableXpr::RingWindows] = {
 							    .base = base, .size = end - base, .observation = observation, .tick = tick,
 							    .cpu_epoch = buffer_cache.CpuModificationEpoch(base, end - base)};
+							BloquesJuntos::g.c_censo.fetch_add(__rdtsc() - censo_t4, std::memory_order_relaxed);
+							BloquesJuntos::g.c_dirty.fetch_add(censo_t1 - censo_start, std::memory_order_relaxed);
+							BloquesJuntos::g.c_epochs.fetch_add(censo_t2 - censo_t1, std::memory_order_relaxed);
+							BloquesJuntos::g.c_juntos.fetch_add(censo_t3b - censo_t3, std::memory_order_relaxed);
 							BloquesJuntos::NoteCenso(inside, size, __rdtsc() - censo_start, censo_copy);
 						}
 						// (The V#'s later uses take it from its held entry.)

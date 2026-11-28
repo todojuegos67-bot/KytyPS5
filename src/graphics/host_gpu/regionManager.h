@@ -10,6 +10,7 @@
 #include "raiz-wb-guard.h" // (crash-ba2b1f: KYTY_RAIZ_WB_GUARD)
 #include "loader/demonsSoulsWriteAudit.h"
 #include "local/prot-menos.h" // (PROT-MENOS) KYTY_PROT_MENOS: hot pages
+#include "local/bloques-chk-epoch.h" // (bloques-chk)
 #include "local/nativo-cubierto.h" // (CPUHEAP-SIN-VIGILAR) KYTY_CPUHEAP_SIN_VIGILAR
 
 #include <algorithm>
@@ -212,8 +213,12 @@ public:
 			if (ProtMenos::On()) NoteCpuWrite(start, end);
 		}
 		auto& bits = GetBits<source>();
+		[[maybe_unused]] bool gpu_new = false;
+		if constexpr (source == DirtySource::Gpu && enable) gpu_new = !bits.AllInRange(start, end); // (bloques-chk)
 		if constexpr (enable) {
 			bits.SetRange(start, end);
+			// (bloques-chk) Paginas nuevas GPU-escritas, despues de marcarlas: las memos de "CPU-sucio y no GPU" caen.
+			if (gpu_new) BloquesChk::g_gpu_set_epoch.fetch_add(1, std::memory_order_acq_rel);
 		} else {
 			bits.UnsetRange(start, end);
 		}
