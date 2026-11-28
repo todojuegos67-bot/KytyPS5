@@ -48,10 +48,14 @@ namespace TejCoser {
 inline bool g_vwant = false;
 inline int  g_vres  = 0;
 // (tej-cose B2) Detalle del veredicto 4: que vkCmd no-draw grabo el render y donde.
-inline char g_vdetail[400] = "";
+inline char g_vdetail[900] = "";
 // (tej-corte) El trabajo dentro del veredicto 4 era SOLO de ganchos solo-render del port (su rendering queda aprendido:
 // TejGancho, Try ya no lo cose): no apaga.
 inline bool g_vport_only = false;
+[[nodiscard]] inline const char* NdShort(uint32_t id) noexcept {
+	const char* n = NdName(id);
+	return std::strncmp(n, "vkCmd", 5) == 0 ? n + 5 : n;
+}
 inline uint64_t g_vpairs = 0; // (tej-mismo) verificaciones con solo pares End+Begin vacios dentro (no apagan)
 inline void Detail(char* out, size_t n, const Probe& r) {
 	const auto who = [](const char* w) { return w != nullptr ? w : "traduccion normal"; };
@@ -66,6 +70,11 @@ inline void Detail(char* out, size_t n, const Probe& r) {
 	if (r.Inner() != 0 && at + 40 < n)
 		at += static_cast<size_t>(std::snprintf(out + at, n - at, " | Begin siguiente: %s | pila",
 		                                        r.begin_same < 0 ? "ninguno" : r.begin_same ? "MISMO rendering" : "otro rendering"));
+	// (tej-ids) que vkCmd son las de despues de algun draw, de quien y tras cuantos draws
+	if (r.ids_n != 0 && at + 20 < n) at += static_cast<size_t>(std::snprintf(out + at, n - at, " | no-draw:"));
+	for (uint32_t i = 0; i < r.ids_n && at + 48 < n; ++i)
+		at += static_cast<size_t>(std::snprintf(out + at, n - at, " %s(%s,%u)", NdShort(r.ids_id[i]),
+		                                        r.ids_who[i] != nullptr ? r.ids_who[i] : "trad", r.ids_draws[i]));
 	for (uint32_t i = 0; i < r.post_n && at + 20 < n; ++i)
 		at += static_cast<size_t>(std::snprintf(out + at, n - at, " 0x%llx", static_cast<unsigned long long>(r.post_stack[i])));
 }

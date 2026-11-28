@@ -60,6 +60,10 @@ struct Who {
 			key   = Key(cb.CurrentRenderState());
 		}
 	}
+	// (tej-ids) solo etiqueta (sin aprender): para caminos del emulador sin command buffer a mano
+	explicit Who(const char* what) noexcept : prev(TejCoser::t_who), prev_port(TejCoser::t_who_port) {
+		TejCoser::t_who = what, TejCoser::t_who_port = false;
+	}
 	~Who() {
 		TejCoser::t_who = prev, TejCoser::t_who_port = prev_port;
 		if (armed && TejCoser::t_ends != ends0) Learn(key);

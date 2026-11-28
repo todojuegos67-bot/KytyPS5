@@ -81,7 +81,7 @@ inline bool              g_sewn_dcb = false;
 struct Win {
 	bool     on = false, at_end = false;
 	uint64_t end_key = 0, work0 = 0, work_end = 0;
-	char     why[400] = "";
+	char     why[900] = "";
 	uint32_t left = 0;
 	const Tej::Slot* slot = nullptr;
 	uint32_t next = 0; // indice del paquete siguiente en la ranura
@@ -125,7 +125,7 @@ inline void Verdict() {
 		static uint32_t shown = 0;
 		if (shown++ < 4) std::printf("[tej] VERIFICA: trabajo de gancho solo-render dentro (aprendido, sigue): %s\n", TejCoser::g_vdetail);
 	} else if (v == 4) {
-		char m[560];
+		char m[1100];
 		std::snprintf(m, sizeof(m), "el render grabo trabajo no-draw dentro del paquete: %s", TejCoser::g_vdetail);
 		Add(CVerRender), Kill(m);
 	}
@@ -147,7 +147,7 @@ inline void CloseWin(const CommandProcessor* cp, uint64_t key) {
 		if (pr.nd != 0) TejCoser::Detail(w.why, sizeof(w.why), pr);
 	}
 	if (w.work_end != w.work0) {
-		char m[560];
+		char m[1100];
 		std::snprintf(m, sizeof(m), "el render grabo trabajo Vulkan entre los draws de la ventana cosida (orden): %s", w.why);
 		Add(CWinWork), Kill(m);
 	}

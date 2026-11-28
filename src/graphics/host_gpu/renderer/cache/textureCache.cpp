@@ -1,3 +1,4 @@
+#include "local/tej-gancho.h" // (tej-ids)
 #include "local/techo-faltas.h" // (faltas2, KYTY_FALTAS_TEX)
 #include <atomic>
 #include <memory>
@@ -3383,6 +3384,7 @@ bool TextureCache::RefillUpload(Image& image) {
 }
 
 void TextureCache::InitializeImage(ImageId id) {
+	const TejGancho::Who tej_who("textura: InitializeImage (subida/clear/refill)"); // (tej-ids)
 	using Clock = std::chrono::steady_clock;
 	LiveCounters::ScopedUs timed(LiveCounters::ImageInitUs);
 	auto&             image = m_slot_images[id];

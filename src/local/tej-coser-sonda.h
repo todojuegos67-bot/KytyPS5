@@ -55,6 +55,10 @@ struct Probe {
 	int         begin_same = -1;
 	// (tej-mismo) no-draw de ganchos solo-render; Ends sin gancho que un Begin al MISMO rendering (sin clear) deshizo
 	uint32_t    nd_port = 0, ends_open = 0, ndo_same = 0;
+	// (tej-ids) las primeras no-draw despues de algun draw: id del vkCmd, gancho que la envolvio y draws que llevaba
+	static constexpr uint32_t kIds = 10;
+	uint32_t    ids_n = 0, ids_id[kIds] {}, ids_draws[kIds] {};
+	const char* ids_who[kIds] {};
 	[[nodiscard]] uint32_t Inner() const noexcept { return at_last > lead ? at_last - lead : 0; }
 	[[nodiscard]] uint32_t Tail() const noexcept { return nd > at_last ? nd - at_last : 0; }
 	// El render la hace EN ORDEN si se reproduce la lista: nada antes del primer draw ni entre draws (la cola, despues del
@@ -119,6 +123,7 @@ inline std::atomic<bool>  g_installed {false}; // (la sonda solo existe con KYTY
 	} else if (cls != CStamp) {
 		++p.nd;
 		if (t_who_port) ++p.nd_port;
+		if (p.draws != 0 && p.ids_n < Probe::kIds) p.ids_id[p.ids_n] = id, p.ids_who[p.ids_n] = t_who, p.ids_draws[p.ids_n++] = p.draws;
 		if (!t_who_port && cls != CBegin) ++p.ndo;
 		if (!t_who_port && cls == CEnd) ++p.ends_open;
 		else if (cls == CBegin && p.ends_open != 0 && t_begin_same && !t_who_port) --p.ends_open, --p.ndo, ++p.ndo_same;
