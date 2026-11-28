@@ -359,7 +359,7 @@ struct RenderExecutor::TableXpr {
 		const Buffer*           owner_buffer = nullptr;
 		uint64_t                tick = 0, registration = 0, obtain_epoch = 0, cpu_epoch = 0;
 	};
-	static constexpr size_t                WrittenEntries = 1024;
+	static constexpr size_t                WrittenEntries = BloquesSub::BigEntries; // (bloques-sub: 1024 usadas si apagado)
 	std::array<WrittenRange, WrittenEntries> written;
 	// (trad1b, KYTY_TRAD1; local/trad1.h) A written range's last full ObtainBuffer (the main executor, no speculation,
 	// unformatted), keyed by the range itself (its clamped address and size: what ObtainBuffer is asked), not by the
@@ -2155,8 +2155,16 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				    words4[2] != 0)
 					*writes = true;
 				if (block_stats) ++LiveCensus::g_table_blocks[0];
-				auto& proof = table.written[XXH3_64bits(words4.data(), sizeof(words4)) & (TableXpr::WrittenEntries - 1)];
+				BloquesSub::Timer sub_timer(BloquesSub::YWritten); // (bloques-sub)
+				if (Techo::On()) BloquesSub::Count(BloquesSub::NWritten);
+				auto& proof = table.written[XXH3_64bits(words4.data(), sizeof(words4)) & BloquesSub::WrittenMask()];
 				if (proof.special != table.special_generation || proof.words != words4) {
+					if (Techo::On()) {
+						BloquesSub::Count(BloquesSub::NResets);
+						if (proof.words != words4 && proof.memo &&
+						    proof.tick == m_context.GetCommandScheduler().CurrentTick())
+							BloquesSub::Count(BloquesSub::NEvictedLive);
+					}
 					if (Trad1::Mode() != 0) ++(proof.words != words4 ? Trad1::g.reset_words : Trad1::g.reset_special); // (trad1b)
 					const auto [clamped_address, clamped_size] = range_of(words4);
 					proof = {.words = words4, .special = table.special_generation, .address = clamped_address, .size = clamped_size};
@@ -2280,6 +2288,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							const bool     sample = trad1 != 0 && (trad1 == 1 || verify) && Trad1::SampleFull();
 							const uint64_t start  = sample ? __rdtsc() : 0;
 							if (block_stats) ++LiveCensus::g_table_blocks[1];
+							if (Techo::On()) BloquesSub::Count(BloquesSub::NWrittenObtain);
 							proof.memo                 = false;
 							const auto [owner, offset] = buffer_cache.ObtainBuffer(address, size, true, formatted);
 							region_epochs.fill({UINT64_MAX, 0}); // (its uploads may have moved them)
@@ -2342,6 +2351,11 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			if (block_stats) ++LiveCensus::g_table_blocks[2];
 			auto& held    = *entries[i].second;
 			bool  current = held.words == words4 && (held.special == 0 || held.special == table.special_generation);
+			// (bloques-sub, solo TECHO) por que se resuelve; y el tiempo de este V# de solo lectura.
+			const bool sub_on   = Techo::On();
+			auto       sub_why  = held.words != words4 ? BloquesSub::NWhyWords : BloquesSub::NWhySpecial;
+			BloquesSub::Timer sub_timer(BloquesSub::YRead);
+			if (sub_on) BloquesSub::Count(BloquesSub::NRead);
 			if (current && (held.registration & TableXpr::RingCopyMark) != 0) {
 				// Its ring copy (RingCopy's terms: the same observation epoch, the regions' epoch unchanged, no page
 				// GPU-written).
@@ -2360,6 +2374,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					continue;
 				}
 				current = false;
+				sub_why = BloquesSub::NWhyRingCopy;
 			}
 			// (A speculation's guest memory writes wait for its commit: such a range is resolved, ObtainBuffer decides.)
 			if (const auto* spec = Spec::Current();
@@ -2371,13 +2386,17 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				     current && region <= last; ++region)
 					current = buffer_cache.RegionRegistrationEpoch(region * TRACKER_REGION_SIZE) <= held.registration;
 				if (current) held.registration = buffer_cache.RegistrationEpoch();
+				else sub_why = BloquesSub::NWhyRegistration;
 			}
 			if (current && held.size != 0) {
 				// Another page of its tracker regions was written: the range itself may still be clean.
 				if (const auto epoch = cpu_epoch(held.address, held.size); epoch == 0 || epoch != held.cpu_epoch) {
 					LiveCensus::Scope reprove(LiveCensus::DrawPhase, 0x7ab1e, 6);
 					if (block_stats) ++LiveCensus::g_table_blocks[4];
+					BloquesSub::Timer sub_reprove(BloquesSub::YReprove);
+					if (sub_on) BloquesSub::Count(BloquesSub::NReprove);
 					current = range_clean(held.address, held.size);
+					if (!current) sub_why = BloquesSub::NWhyReproveFail;
 					G1::NoteReprove(current); // (g1 NP1)
 					if (current) held.cpu_epoch = epoch;
 				}
@@ -2385,6 +2404,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			if (!current) {
 				LiveCensus::Scope resolve(LiveCensus::DrawPhase, 0x7ab1e, 5);
 				if (block_stats) ++LiveCensus::g_table_blocks[3];
+				if (sub_on) BloquesSub::Count(BloquesSub::NResolve), BloquesSub::Count(sub_why);
+				BloquesSub::Timer sub_resolve(BloquesSub::YResolveRing); // (todo el resolver)
 				// (Kept only once resolved: a refusal leaves nothing a later use could take.)
 				held = {};
 				TableXpr::ResolvedBuffer fresh {.words = words4, .device = null_device};
@@ -2547,6 +2568,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							        .cpu_epoch    = cpu,
 							        .registration = TableXpr::RingCopyMark | observation};
 						if (device != 0) {
+							if (sub_on) BloquesSub::Count(BloquesSub::NResolveRing);
 							const auto [word, stride]      = word_of(words4);
 							block[plan.BufferDword(i)]     = static_cast<uint32_t>(device);
 							block[plan.BufferDword(i) + 1] = static_cast<uint32_t>(device >> 32u);
@@ -2556,6 +2578,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							continue;
 						}
 					}
+					if (sub_on) BloquesSub::Count(BloquesSub::NResolveObtain);
+					BloquesSub::Timer sub_obtain(BloquesSub::YResolveObtain);
 					if (cpu_written) buffer_cache.EnsureBufferContents(address, size);
 					const auto [owner, offset] = buffer_cache.ObtainBuffer(address, size, false, formatted);
 					region_epochs.fill({UINT64_MAX, 0});
@@ -2586,8 +2610,11 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			for (size_t i = 0; i < plan.buffers.size(); ++i)
 				TableWatchNote(entries[i].first,
 				               block[plan.BufferDword(i)] | uint64_t {block[plan.BufferDword(i) + 1]} << 32u);
-		if (plan.BlockDwords() != 0) // (a stage with neither slots nor buffers reads no block)
+		if (plan.BlockDwords() != 0) { // (a stage with neither slots nor buffers reads no block)
+			BloquesSub::Timer sub_copy(BloquesSub::YBlockCopy); // (bloques-sub)
+			if (Techo::On()) BloquesSub::Count(BloquesSub::NBlocks);
 			blocks[st] = upload.BufferDeviceAddress() + upload.Copy(block.data(), block.size() * sizeof(uint32_t), 16);
+		}
 	}
 	return true;
 }
