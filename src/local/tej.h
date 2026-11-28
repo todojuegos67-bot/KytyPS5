@@ -545,6 +545,14 @@ private:
 	uint32_t                 m_pre_holes = 0, m_pre_other = 0, m_pre_disp = 0;
 	size_t                   m_pre_wr = ~size_t {0}, m_pre_cur = ~size_t {0}, m_pre_bda = ~size_t {0}, m_pre_inv = ~size_t {0};
 	std::vector<TejPre::E>   m_pre_log;
+	// (tej-corte) tamanos de las listas de lectura al empezar ese draw: si el paquete se corta, F1d (rangos de buffers,
+	// lecturas, imagenes, segmentos) y las listas del cose solo miran lo de los draws que se quedan, no lo de la cola.
+	size_t                   m_pre_buf = ~size_t {0}, m_pre_read = ~size_t {0}, m_pre_img = ~size_t {0},
+	                         m_pre_tbuf = ~size_t {0}, m_pre_closed = ~size_t {0};
+	bool                     m_cutting = false;
+	[[nodiscard]] size_t     PreEnd(size_t pre, size_t size) const noexcept {
+		return m_cutting && pre != ~size_t {0} ? std::min(pre, size) : size;
+	}
 	void                     Cut(Packet& p);
 };
 // (tej-cose B2) Draws minimos que se quedan para publicar un paquete cortado (si no, se reabre en el draw siguiente).
@@ -1137,12 +1145,16 @@ inline void Compact(Packet& p) {
 // los toca en el LRU como After) y el estado de barrera de cada imagen que el paquete usa tal como lo veia el trabajador
 // (su overlay: sin barreras dentro del paquete, el mismo durante todo el); el render exige ese mismo estado en las suyas.
 // ist_ok falso: alguna imagen sin entrada en el overlay (no se cose).
-inline void CoseLists(Packet& p, const Libs::Graphics::Spec::State& st) {
+inline void CoseLists(Packet& p, const Libs::Graphics::Spec::State& st, size_t e_img = ~size_t {0}, size_t e_tbuf = ~size_t {0},
+                      size_t e_seg = ~size_t {0}, bool use_open = true) {
+	e_img  = std::min(e_img, st.touched_images.size());
+	e_tbuf = std::min(e_tbuf, st.touched_buffers.size());
+	e_seg  = std::min(e_seg, st.closed.size());
 	p.tim.clear(), p.tbuf.clear(), p.ist.clear();
 	p.ist_ok = true;
-	for (size_t i = std::min(p.fi_img, st.touched_images.size()); i < st.touched_images.size(); ++i)
+	for (size_t i = std::min(p.fi_img, st.touched_images.size()); i < e_img; ++i)
 		if (st.touched_images[i].first != nullptr) p.tim.push_back(st.touched_images[i]);
-	for (size_t i = std::min(p.fi_tbuf, st.touched_buffers.size()); i < st.touched_buffers.size(); ++i)
+	for (size_t i = std::min(p.fi_tbuf, st.touched_buffers.size()); i < e_tbuf; ++i)
 		p.tbuf.push_back(st.touched_buffers[i]);
 	const auto add = [&](Libs::Graphics::Image* im) {
 		if (im == nullptr) return;
@@ -1157,10 +1169,11 @@ inline void CoseLists(Packet& p, const Libs::Graphics::Spec::State& st) {
 		p.ist.push_back({o.image, o.serial, o.group, o.state, o.subresources});
 	};
 	for (const auto& [im, serial]: p.tim) add(im);
-	for (size_t k = std::min(p.seg_open, st.closed.size()); k < st.closed.size(); ++k)
+	for (size_t k = std::min(p.seg_open, st.closed.size()); k < e_seg; ++k)
 		for (const auto& use: st.closed[k].images) add(use.image);
-	for (const auto idx: st.used)
-		if (idx < st.overlay.size()) add(st.overlay[idx].image);
+	if (use_open)
+		for (const auto idx: st.used)
+			if (idx < st.overlay.size()) add(st.overlay[idx].image);
 }
 
 // (tej-cheque) En el TRABAJADOR, al cerrar (despues de Cut): pre-pasada de la lista (antes en el render, ~la mitad del
@@ -1253,10 +1266,17 @@ inline void Worker::Close(const Libs::Graphics::Spec::State* st) {
 		auto& p = m_slot->pk[m_open];
 		p.bufs.clear(), p.reads.clear(), p.imgs.clear();
 		p.lists = st != nullptr && p.fi_buf != ~size_t {0};
+		m_cutting = TejCoser::Wanted4() && TejCoser::t_nd_event && p.draws != 0; // (tej-corte: como Cut)
 		if (p.lists) {
-			for (size_t i = std::min(p.fi_buf, st->buffer_ranges.size()); i < st->buffer_ranges.size(); ++i)
+			const size_t e_buf = PreEnd(m_pre_buf, st->buffer_ranges.size()), e_read = PreEnd(m_pre_read, st->clean_reads.size()),
+			             e_img = PreEnd(m_pre_img, st->touched_images.size()), e_seg = PreEnd(m_pre_closed, st->closed.size());
+			// (tej-corte) el segmento abierto al empezar el draw cortado: si ya se cerro, es closed[m_pre_closed] (entra
+			// entero, mas estricto) y 'used' es de uno posterior (fuera)
+			const size_t e_seg1 = m_cutting && e_seg < st->closed.size() ? e_seg + 1 : e_seg;
+			const bool   use_open = e_seg1 == st->closed.size();
+			for (size_t i = std::min(p.fi_buf, st->buffer_ranges.size()); i < e_buf; ++i)
 				p.bufs.emplace_back(st->buffer_ranges[i].begin, st->buffer_ranges[i].end);
-			for (size_t i = std::min(p.fi_read, st->clean_reads.size()); i < st->clean_reads.size(); ++i)
+			for (size_t i = std::min(p.fi_read, st->clean_reads.size()); i < e_read; ++i)
 				p.reads.emplace_back(st->clean_reads[i].begin, st->clean_reads[i].end);
 			// (tej-cosibles) sus bytes (si alguno no cupo, ninguno: el render no valida por valor)
 			p.rv.clear(), p.rvb.clear();
@@ -1267,7 +1287,7 @@ inline void Worker::Close(const Libs::Graphics::Spec::State* st) {
 					p.rvb.insert(p.rvb.end(), m_snap_bytes.begin() + x.at, m_snap_bytes.begin() + x.at + x.size);
 				}
 			if (m_snap_over) Add(GCosSnapOver);
-			for (size_t i = std::min(p.fi_img, st->touched_images.size()); i < st->touched_images.size(); ++i) {
+			for (size_t i = std::min(p.fi_img, st->touched_images.size()); i < e_img; ++i) {
 				const auto* im = st->touched_images[i].first;
 				if (im != nullptr) p.imgs.emplace_back(im->info.data.address, im->info.data.address + im->info.data.size);
 			}
@@ -1294,10 +1314,11 @@ inline void Worker::Close(const Libs::Graphics::Spec::State* st) {
 			}
 			p.n_img += static_cast<uint32_t>(st->used.size()); // (las del segmento abierto)
 			// (tej-cos) las imagenes que usan los segmentos del paquete (Changed: StillResolved) y las del abierto
-			for (size_t k = std::min(p.seg_open, st->closed.size()); k < st->closed.size(); ++k)
+			for (size_t k = std::min(p.seg_open, st->closed.size()); k < e_seg1; ++k)
 				for (const auto& use: st->closed[k].images)
 					if (use.image != nullptr)
 						p.imgs.emplace_back(use.image->info.data.address, use.image->info.data.address + use.image->info.data.size);
+			if (use_open)
 			for (const auto idx: st->used)
 				if (idx < st->overlay.size() && st->overlay[idx].image != nullptr) {
 					const auto* im = st->overlay[idx].image;
@@ -1307,9 +1328,9 @@ inline void Worker::Close(const Libs::Graphics::Spec::State* st) {
 			if (m_acc_st == nullptr) m_acc_st = st;
 			if (m_acc_st != st || m_acc_from > st->buffer_ranges.size()) m_acc_ok = false;
 			if (m_acc_ok) {
-				for (size_t i = m_acc_from; i < st->buffer_ranges.size(); ++i)
+				for (size_t i = m_acc_from; i < e_buf; ++i)
 					m_acc_bufs.emplace_back(st->buffer_ranges[i].begin, st->buffer_ranges[i].end);
-				m_acc_from = st->buffer_ranges.size();
+				m_acc_from = std::max(m_acc_from, e_buf); // (tej-corte: la cola la anade el paquete siguiente)
 				Merge(m_acc_bufs, 0);
 			}
 			p.rbx_ok = m_acc_ok;
@@ -1321,7 +1342,8 @@ inline void Worker::Close(const Libs::Graphics::Spec::State* st) {
 				p.rbx.clear(), p.rbxr.clear();
 			}
 			p.ep_buf0 = m_slot->ep_buf0.load(std::memory_order_relaxed);
-			if (TejCoser::Wanted4()) CoseLists(p, *st); // (tej-cose)
+			if (TejCoser::Wanted4()) // (tej-cose; tej-corte: solo lo de los draws que se quedan)
+				CoseLists(p, *st, e_img, PreEnd(m_pre_tbuf, st->touched_buffers.size()), e_seg1, use_open);
 			const size_t seg_close = st->closed.size();
 			p.metas.clear();
 			for (const auto& fact: st->meta_facts)
@@ -1426,8 +1448,11 @@ inline void Worker::WorkerDraw(const CommandProcessor& cp, RenderContext& r, uin
 			TejPre::t_log = &m_pre_log;
 			if (const auto* st = Libs::Graphics::Spec::t_state; st != nullptr)
 				m_pre_wr = st->written.size(), m_pre_cur = st->current.size(), m_pre_bda = st->bda.size(),
-				m_pre_inv = st->invalidated.size();
-			else m_pre_wr = m_pre_cur = m_pre_bda = m_pre_inv = ~size_t {0};
+				m_pre_inv = st->invalidated.size(), m_pre_buf = st->buffer_ranges.size(), m_pre_read = st->clean_reads.size(),
+				m_pre_img = st->touched_images.size(), m_pre_tbuf = st->touched_buffers.size(), m_pre_closed = st->closed.size();
+			else
+				m_pre_wr = m_pre_cur = m_pre_bda = m_pre_inv = m_pre_buf = m_pre_read = m_pre_img = m_pre_tbuf = m_pre_closed =
+				    ~size_t {0};
 		}
 		++p.draws;
 	}
@@ -2073,7 +2098,9 @@ inline void GpuDraw(const CommandProcessor& cp, RenderContext& r, uint64_t key) 
 			if (!m0 && rb && ri) Add(rm ? GPkRgMap : GPkRgFailMap);
 		}
 		if (TejCoser::Wanted4()) // (tej-cose: paso B)
-			(void)TejCose::Try(p, c.next - 1, *s, cp, r, gfx && csok && rb && ri && rm, p.holes == 0 && sewn != 0, sewn);
+			(void)TejCose::Try(p, c.next - 1, *s, cp, r,
+			                   (gfx ? 0u : 1u) | (csok ? 0u : 2u) | (rb ? 0u : 4u) | (ri ? 0u : 8u) | (rm ? 0u : 16u),
+			                   p.holes == 0 && sewn != 0, sewn);
 		else TejCoser::RenderOpen(p.coser, p.draws, gfx && csok && rb && ri && rm, p.holes == 0 && sewn != 0, r); // (tej-coser)
 		Add(GCosSewn, sewn);
 		if (gfx && !csok) {

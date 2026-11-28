@@ -25,6 +25,7 @@
 // apuntado) se cuenta, y si pasa del 25 % de las verificaciones (>= 8) tambien apaga.
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "local/draw-state-observer.h"
+#include "local/tej-gancho.h" // (tej-corte)
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "local/vulkan-recording.h"
 #endif
@@ -37,21 +38,24 @@ using Libs::Graphics::RenderContext;
 enum M : uint32_t {
 	// motivos de no coser (por paquete candidato, en orden)
 	MFunnel, MHoles, MHolesOther, MDisp, MNoList, MCap, MCapBad, MProbe, MNoRendering, MRun, MReal, MWrite, MBda, MInv,
-	MImgList, MImgState, MCompat, MReplayBad, MSet, MVerify, MBefore, MShort, MCount,
+	MImgList, MImgState, MCompat, MReplayBad, MSet, MVerify, MBefore, MShort, MHook, MCount,
 	// contadores
 	CCand = MCount, CPk, CDraws, CReplayTicks, CBeforeTicks, CCheckTicks, CVer, CVerOk, CVerDiff, CVerPush, CVerRender,
 	CVerAbandon, CWinWork, CStateEnd, CStateEndOk, CEnsure,
 	// (tej-cose B2) paquetes cortados (candidatos y cosidos), draws que dejaron fuera; estado de imagen por campo
 	CCut, CCutPk, CCutDraws, CCutLost, CImgSerial, CImgLayout, CImgAccess, CImgStage, CImgGuest, CImgSub,
 	// (tej-cheque) desglose de comprobar (ticks) y cuantos van al recorrido completo
-	CTkScan, CTkEp, CTkFull, CTkImg, CTkCompat, CTkBuf, CScanN, CEpN, CEpFall, CEpLost, CBufFall, CPreNone, CN
+	CTkScan, CTkEp, CTkFull, CTkImg, CTkCompat, CTkBuf, CScanN, CEpN, CEpFall, CEpLost, CBufFall, CPreNone,
+	// (tej-corte) verificaciones con trabajo dentro SOLO de ganchos solo-render (aprendido, no apaga); F1d por componente
+	CVerHook, CF1Gfx, CF1Cs, CF1Buf, CF1Img, CF1Map, CN
 };
 inline constexpr const char* MName[MCount] = {
     "embudo F1d", "huecos de draw", "huecos no-draw", "dispatches", "sin listas", "sin captura", "llamada no capturable",
     "sonda (barrera/copia/dispatch/Begin/End dentro)", "trabajador fuera de rendering", "run indirecto en el borde",
     "F2p (efectos del render)", "rangos escritos", "BDA", "invalidaciones", "imagen sin overlay", "estado de imagen distinto",
     "rendering del render distinto", "lista mal formada", "set no anotado", "verificacion (se traduce)",
-    "subida rompio el rendering", "corto (menos de KeepMin draws)"};
+    "subida rompio el rendering", "corto (menos de KeepMin draws)",
+    "rendering con gancho solo-render del port (aprendido)"};
 inline uint64_t g_c[CN] {}; // (solo el hilo de render)
 inline void     Add(uint32_t k, uint64_t v = 1) { g_c[k] += v; }
 inline uint64_t g_why[Tej::RN] {}; // motivos F2p (RealWhy)
@@ -73,7 +77,7 @@ inline bool              g_sewn_dcb = false;
 struct Win {
 	bool     on = false, at_end = false;
 	uint64_t end_key = 0, work0 = 0, work_end = 0;
-	char     why[192] = "";
+	char     why[256] = "";
 	uint32_t left = 0;
 	const Tej::Slot* slot = nullptr;
 	uint32_t next = 0; // indice del paquete siguiente en la ranura
@@ -110,8 +114,14 @@ inline void Verdict() {
 	if (v == 1) Add(CVerOk);
 	else if (v == 3) Add(CVerPush);
 	else if (v == 5) Add(CVerAbandon);
-	else if (v == 4) {
-		char m[320];
+	else if (v == 4 && TejCoser::g_vport_only) {
+		// (tej-corte) Solo ganchos solo-render del port dentro: su rendering ya esta aprendido (TejGancho::Who), Try no
+		// lo cosera mas. El detalle va una vez (diagnostico).
+		Add(CVerHook);
+		static uint32_t shown = 0;
+		if (shown++ < 4) std::printf("[tej] VERIFICA: trabajo de gancho solo-render dentro (aprendido, sigue): %s\n", TejCoser::g_vdetail);
+	} else if (v == 4) {
+		char m[400];
 		std::snprintf(m, sizeof(m), "el render grabo trabajo no-draw dentro del paquete: %s", TejCoser::g_vdetail);
 		Add(CVerRender), Kill(m);
 	}
@@ -133,7 +143,7 @@ inline void CloseWin(const CommandProcessor* cp, uint64_t key) {
 		if (pr.nd != 0) TejCoser::Detail(w.why, sizeof(w.why), pr);
 	}
 	if (w.work_end != w.work0) {
-		char m[320];
+		char m[400];
 		std::snprintf(m, sizeof(m), "el render grabo trabajo Vulkan entre los draws de la ventana cosida (orden): %s", w.why);
 		Add(CWinWork), Kill(m);
 	}
@@ -179,7 +189,8 @@ inline void ImgWhy(const Libs::Graphics::VulkanImageState& r, const Libs::Graphi
 
 // En el punto de cose (render). true = cosido: la ventana queda abierta y los draws del paquete se saltan.
 inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, const CommandProcessor& cp, RenderContext& r,
-                bool f1d, bool no_holes, uint32_t sewn) {
+                uint32_t f1d_fail, bool no_holes, uint32_t sewn) {
+	const bool f1d = f1d_fail == 0;
 	g_r = &r;
 	if (g_win.on) CloseWin(&cp, p.key);
 	if (!Enabled()) return false;
@@ -194,7 +205,11 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	// (tej-cose B2) Lo que se queda: los `keep` draws de antes del trabajo no-draw (paquete cortado) o todos.
 	const uint32_t keep = c.keep;
 	if (c.cut) Add(CCut), Add(CCutLost, p.draws - keep);
-	if (!f1d) return Add(MFunnel), false;
+	if (!f1d) {
+		// (tej-corte) por componente (el primero que falla): 1 registros de draws, 2 CS, 4 buffers, 8 imagenes, 16 mapeos
+		Add(f1d_fail & 1u ? CF1Gfx : f1d_fail & 2u ? CF1Cs : f1d_fail & 4u ? CF1Buf : f1d_fail & 8u ? CF1Img : CF1Map);
+		return Add(MFunnel), false;
+	}
 	if (keep < KeepMinR()) return Add(MShort), false;
 	if (c.k_holes != 0) return Add(MHoles), false;
 	if (c.k_other != 0) return Add(MHolesOther), false;
@@ -286,6 +301,9 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	const bool rw = cb.IsRendering() && cb.RenderingWith(c.rs);
 	Add(CTkCompat, __rdtsc() - tc0);
 	if (!rw) return Add(MCompat), false;
+	// (tej-corte) un gancho solo-render cerro antes este rendering entre draws: al coser no correria.
+	if (TejGancho::Full() || TejGancho::Has(TejGancho::Key(cb.CurrentRenderState())))
+		return ++TejGancho::g_refused, Add(MHook), false;
 #ifndef KYTY_LOCAL_VULKAN_RECORDING
 	return Add(MReplayBad), false;
 #else
@@ -409,6 +427,10 @@ inline void Print(double frames, double ns_per_tick, bool b_side, double delta) 
 		            static_cast<double>(v[CTkCompat]) * us, std::max(0.0, tot - prt) * us, v[CBufFall] / f,
 		            static_cast<double>(v[CTkBuf]) * us, v[CPreNone] / f);
 	}
+	std::printf(" | F1d falla por (/fot): registros %.1f, CS %.1f, buffers %.1f, imagenes %.1f, mapeos %.1f | ganchos solo-render:"
+	            " renderings aprendidos %u (lleno %llu), verificaciones con solo gancho dentro %.0f",
+	            v[CF1Gfx] / f, v[CF1Cs] / f, v[CF1Buf] / f, v[CF1Img] / f, v[CF1Map] / f, TejGancho::g_n,
+	            static_cast<unsigned long long>(TejGancho::g_full), static_cast<double>(v[CVerHook]));
 	std::printf(" | F2p por motivo (/fot):");
 	for (uint32_t i = 1; i < Tej::RN; ++i)
 		if (why[i] != 0) std::printf(" %s %.1f,", Tej::RNames[i], why[i] / f);

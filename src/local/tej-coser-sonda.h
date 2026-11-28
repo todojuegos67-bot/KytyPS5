@@ -41,6 +41,11 @@ struct Probe {
 	// draws) = at_last - lead; cola (despues del ultimo draw) = nd - at_last. Primera llamada de antes del primer draw y
 	// primera de despues de algun draw (con los draws que llevaba): el detalle del motivo.
 	uint32_t nd = 0, lead = 0, at_last = 0, lead_id = 0, post_id = 0, post_draws = 0;
+	// (tej-corte) Quien grabo la primera de antes/despues (gancho que la envolvio: t_who; null = traduccion normal) y
+	// cuantas no-draw (sin BeginRendering: siempre consecuencia de un End) NO eran de un gancho solo-render del port.
+	const char* lead_who = nullptr;
+	const char* post_who = nullptr;
+	uint32_t    ndo = 0, ndo_at_last = 0;
 	[[nodiscard]] uint32_t Inner() const noexcept { return at_last > lead ? at_last - lead : 0; }
 	[[nodiscard]] uint32_t Tail() const noexcept { return nd > at_last ? nd - at_last : 0; }
 	// El render la hace EN ORDEN si se reproduce la lista: nada antes del primer draw ni entre draws (la cola, despues del
@@ -53,6 +58,11 @@ struct Probe {
 };
 
 inline thread_local bool  t_on = false;
+// (tej-corte) Gancho del emulador/port que esta grabando ahora (TejGancho::Who); t_who_port: es un gancho que SOLO hace
+// el hilo de render (el trabajador no lo replica). t_ends: EndRendering reales de este hilo (CommandBuffer::EndRendering).
+inline thread_local const char* t_who      = nullptr;
+inline thread_local bool        t_who_port = false;
+inline thread_local uint32_t    t_ends     = 0;
 // (tej-cose B2) Hubo trabajo no-draw (vkCmd no-draw, hueco, dispatch, marca) desde el ultimo draw PM4 del trabajador.
 inline thread_local bool  t_nd_event = false;
 inline thread_local Probe t_probe;
@@ -73,12 +83,13 @@ inline std::atomic<bool>  g_installed {false}; // (la sonda solo existe con KYTY
 	++p.calls;
 	if (cls == CDraw) {
 		if (p.draws == 0) p.lead = p.nd;
-		p.at_last = p.nd;
+		p.at_last = p.nd, p.ndo_at_last = p.ndo;
 	} else if (cls != CStamp) {
 		++p.nd;
+		if (!t_who_port && cls != CBegin) ++p.ndo;
 		t_nd_event = true; // (tej-cose B2: el trabajador corta el paquete en el draw siguiente)
-		if (p.draws == 0 && p.lead_id == 0) p.lead_id = id;
-		if (p.draws != 0 && p.post_id == 0) p.post_id = id, p.post_draws = p.draws;
+		if (p.draws == 0 && p.lead_id == 0) p.lead_id = id, p.lead_who = t_who;
+		if (p.draws != 0 && p.post_id == 0) p.post_id = id, p.post_draws = p.draws, p.post_who = t_who;
 	}
 	switch (cls) {
 		case CDraw: ++p.draws; break;

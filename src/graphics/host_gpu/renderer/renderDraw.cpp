@@ -1,4 +1,5 @@
 #include "local/tej-coser-sonda.h" // (tej-coser)
+#include "local/tej-gancho.h" // (tej-corte: ganchos solo-render etiquetados y aprendidos)
 #include "local/tej-gen.h" // (tej-huecos: table-xpr.inc / native-xpr.inc)
 #include "local/indirect-tabla.h" // (indirect-tabla: table-xpr.inc)
 #include "local/bda-repite.h" // (bda-repite, KYTY_TECHO: solo mide; table-xpr.inc)
@@ -1937,7 +1938,10 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (flip_slot >= 0) record_draw = false;
 	// Upscaling (KYTY_UPSCALE): the game's 3D image upscaled before the composite's descriptors are written.
 	if (flip_slot >= 0 && bindings.pixel.has_value())
+	{
+		const TejGancho::Who who("port: FrameGen UpscaleComposite", buffer, true);
 		FrameGen::UpscaleComposite(buffer, rendering, std::span<TextureBinding> {bindings.pixel->images});
+	}
 	auto vk_buffer = buffer.Handle();
 	if (set_bind_debug) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x100u);
@@ -2012,6 +2016,7 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 	};
 	if (flip_slot >= 0) {
+		const TejGancho::Who who("port: FrameGen BeforeFlipDraw (HUD-less)", buffer, true);
 		FrameGen::BeforeFlipDraw(buffer, rendering, state.color_info[flip_slot].image_id, static_cast<uint32_t>(flip_slot),
 		                         std::span<const TextureBinding> {bindings.pixel->images}, emit_draw);
 	}
@@ -2040,6 +2045,7 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		sd.indirect    = emit.gpu_args != 0 || !emit.direct_run.empty();
 		sd.instances   = draw.instance_count;
 		sd.index_count = draw.index_count;
+		const TejGancho::Who who("port: FrameGen BeforeSceneDraw (RT particulas)", buffer, true);
 		FrameGen::BeforeSceneDraw(buffer, m_context.GetTextureCache(), rendering, rendering.color_attachments[0].image_layout, sd);
 	}
 	// (des-particles-native) KYTY_FG_PARTICLE_NATIVE: a particle-translucent draw's simulated particles for frame
@@ -2111,12 +2117,16 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 						if (prog.info.instance_offset_sgpr == 10) nd.base_instance = emit.first_instance;
 						else if (sgpr(10, s10)) nd.base_instance = s10;
 					}
+					const TejGancho::Who who("port: FrameGen ParticleNativeCapture", buffer, true);
 					FrameGen::ParticleNativeCapture(buffer, rendering, nd);
 				}
 			}
 		}
 	}
-	m_context.GetCommandScheduler().BeginRendering(rendering);
+	{
+		const TejGancho::Who who("draw: BeginRendering del draw (cambio de RT/estado)", buffer, false);
+		m_context.GetCommandScheduler().BeginRendering(rendering);
+	}
 	if (!record_draw) {
 		if (set_auto_debug) {
 			SetDrawDebugPhase(buffer, submit_id, draw, 0x500u);
@@ -2143,7 +2153,10 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 #endif
 	// Frame generation's HUD-less image, when the composite above did not give it: the flip image after its first draw.
-	if (FrameGen::Capturing()) FrameGen::AfterDraw(buffer);
+	if (FrameGen::Capturing()) {
+		const TejGancho::Who who("port: FrameGen AfterDraw (copia HUD-less)", buffer, true);
+		FrameGen::AfterDraw(buffer);
+	}
 
 	if (set_auto_debug) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x600u);
@@ -2157,6 +2170,7 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		shader_write_stages |= vk::PipelineStageFlagBits::eFragmentShader;
 	}
 	if (shader_write_stages) {
+		const TejGancho::Who who("draw: barrera de escrituras de shader", buffer, false);
 		m_context.GetCommandScheduler().EndRendering();
 		ShaderWriteBarrier(vk_buffer, shader_write_stages);
 	}
@@ -2167,6 +2181,7 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 	// After the draw is recorded: storing may clean buffer owners (copies) and so
 	// may end rendering or restart the scheduler.
+	const TejGancho::Who who_store("port: NativeXprVerify/TableStore/NativeXprStore (tras el draw)", buffer, true);
 	if (m_native_xpr_verify.record != nullptr)
 		NativeXprVerify(buffer, state, rendering, std::span {descriptor_stages.data(), descriptor_stage_count}, emit);
 	// (A table draw of vertices too: TableStore stores what a table try asked for.)

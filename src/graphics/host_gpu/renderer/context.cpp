@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "local/tej-coser-sonda.h" // (tej-corte)
 #include "common/common.h"
 #include "common/profiler.h"
 #include "common/threads.h"
@@ -290,6 +291,7 @@ void CommandBuffer::EndRendering() const {
 		return;
 	}
 	Handle().endRendering();
+	++TejCoser::t_ends; // (tej-corte: TejGancho::Who ve si un gancho cerro el rendering)
 	m_rendering    = false;
 	m_render_state = {};
 }

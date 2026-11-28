@@ -47,11 +47,18 @@ namespace TejCoser {
 inline bool g_vwant = false;
 inline int  g_vres  = 0;
 // (tej-cose B2) Detalle del veredicto 4: que vkCmd no-draw grabo el render y donde.
-inline char g_vdetail[192] = "";
+inline char g_vdetail[256] = "";
+// (tej-corte) El trabajo dentro del veredicto 4 era SOLO de ganchos solo-render del port (su rendering queda aprendido:
+// TejGancho, Try ya no lo cose): no apaga.
+inline bool g_vport_only = false;
 inline void Detail(char* out, size_t n, const Probe& r) {
-	std::snprintf(out, n, "antes del primer draw %u (primero %s), entre draws %u (primero %s tras %u de %u draws), cola %u",
-	              r.lead, NdName(r.lead_id), r.Inner(), r.Inner() != 0 ? NdName(r.post_id) : "-",
-	              r.Inner() != 0 ? r.post_draws : 0u, r.draws, r.Tail());
+	const auto who = [](const char* w) { return w != nullptr ? w : "traduccion normal"; };
+	std::snprintf(out, n,
+	              "antes del primer draw %u (primero %s por %s), entre draws %u (primero %s por %s tras %u de %u draws), cola %u"
+	              " | no-draw que no son de ganchos solo-render %u",
+	              r.lead, NdName(r.lead_id), r.lead != 0 ? who(r.lead_who) : "-", r.Inner(),
+	              r.Inner() != 0 ? NdName(r.post_id) : "-", r.Inner() != 0 ? who(r.post_who) : "-",
+	              r.Inner() != 0 ? r.post_draws : 0u, r.draws, r.Tail(), r.ndo_at_last);
 }
 // (tej-cose) Retencion: el render publica por serial de la cola 0 el tick de su command buffer abierto al acabar la DCB
 // (0: no cosio nada de ella); el trabajador no devuelve los anillos/objetos de esa traduccion hasta verlo.
@@ -364,7 +371,7 @@ inline void Finish(bool dcb_end) {
 		// (tej-cose B2) Solo el trabajo no-draw ANTES del primer draw o ENTRE draws es diferencia: el de la cola (despues
 		// del ultimo draw del paquete, PM4 que no son draws) el render lo graba por su camino despues de la lista cosida.
 		g_vres  = !rp.InOrderOk() ? 4 : g_rverdict == 0 ? 1 : g_rverdict == 1 ? 3 : 2;
-		if (g_vres == 4) Detail(g_vdetail, sizeof(g_vdetail), rp);
+		if (g_vres == 4) Detail(g_vdetail, sizeof(g_vdetail), rp), g_vport_only = rp.ndo_at_last == 0;
 	}
 	Add(KPk);
 	Add(KDraws, l.draws);
