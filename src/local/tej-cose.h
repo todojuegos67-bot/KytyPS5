@@ -42,7 +42,9 @@ enum M : uint32_t {
 	CCand = MCount, CPk, CDraws, CReplayTicks, CBeforeTicks, CCheckTicks, CVer, CVerOk, CVerDiff, CVerPush, CVerRender,
 	CVerAbandon, CWinWork, CStateEnd, CStateEndOk, CEnsure,
 	// (tej-cose B2) paquetes cortados (candidatos y cosidos), draws que dejaron fuera; estado de imagen por campo
-	CCut, CCutPk, CCutDraws, CCutLost, CImgSerial, CImgLayout, CImgAccess, CImgStage, CImgGuest, CImgSub, CN
+	CCut, CCutPk, CCutDraws, CCutLost, CImgSerial, CImgLayout, CImgAccess, CImgStage, CImgGuest, CImgSub,
+	// (tej-cheque) desglose de comprobar (ticks) y cuantos van al recorrido completo
+	CTkScan, CTkEp, CTkFull, CTkImg, CTkCompat, CTkBuf, CScanN, CEpN, CEpFall, CEpLost, CBufFall, CPreNone, CN
 };
 inline constexpr const char* MName[MCount] = {
     "embudo F1d", "huecos de draw", "huecos no-draw", "dispatches", "sin listas", "sin captura", "llamada no capturable",
@@ -86,6 +88,7 @@ struct Eff {
 	bool        lost = false;
 };
 inline Eff g_e;
+inline TejEpoca::State g_ep; // (tej-cheque: tablas de epocas, solo el render)
 
 inline void Kill(const char* what) {
 	if (g_off.exchange(true, std::memory_order_relaxed)) return;
@@ -203,24 +206,64 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	if (!c.probed || !c.probe.SecondaryOk() || c.probe.draws == 0) return Add(MProbe), false;
 	if (!c.rs_on) return Add(MNoRendering), false;
 	if (p.run_open || cp.DrawRunSkip() != 0) return Add(MRun), false;
-	// F2p contra todos los efectos del render desde que el trabajador empezo la DCB
-	{
-		auto&          e    = g_e;
-		const uint64_t from = s.eff_from.load(std::memory_order_relaxed);
-		const uint64_t ser  = s.serial.load(std::memory_order_relaxed);
+	// (tej-cheque) F2p por EPOCAS: el render apunta sus efectos nuevos en las tablas de cubos (una vez cada uno, no por
+	// paquete) y contrasta los cubos que el trabajador preparo. Solo si algun cubo cambio desde el inicio de la DCB del
+	// trabajador: recorrido completo de siempre (efectos acumulados + RealWhy). Sin tocar: RealWhy sin efectos (metadatos,
+	// cadenas, esperas: lo que no depende del registro).
+	const uint64_t from = s.eff_from.load(std::memory_order_relaxed);
+	const uint64_t ser  = s.serial.load(std::memory_order_relaxed);
+	const auto     full = [&]() -> Tej::EffAcc& {
+		auto& e = g_e;
 		if (e.from != from || e.serial != ser) {
 			e.from = from, e.serial = ser;
 			e.lost = !Tej::t_eff_owner || from < Tej::g_eff.base || from <= Tej::g_ec.gap_end;
 			e.all.Reset(from);
 		}
 		if (Tej::t_eff_owner) e.all.TakeTo(Tej::g_eff, ~uint64_t {0});
-		const uint32_t why = Tej::RealWhy(p, r, e.all, e.lost);
+		return e.all;
+	};
+	bool buf_hit = true;
+	{
+		const bool lost = !Tej::t_eff_owner || from < Tej::g_eff.base || from <= Tej::g_ec.gap_end;
+		if (lost) return Add(MReal), ++g_why[1], false;
+		uint64_t ts = __rdtsc();
+		auto&    st = g_ep;
+		{
+			const auto& log = Tej::g_eff;
+			const uint64_t end = log.End();
+			st.Prepare(log.base, end);
+			using K = Libs::Graphics::Spec::EffectsLog::Kind;
+			for (; st.scan < end; ++st.scan) {
+				const auto& x = log.entries[st.scan - log.base];
+				st.Feed(st.scan, x.kind == K::GpuWrite ? 0 : x.kind == K::HostWrite ? 1 : 2, x.address, x.size);
+				Add(CScanN);
+			}
+		}
+		uint64_t t1 = __rdtsc();
+		Add(CTkScan, t1 - ts);
+		const auto ck = p.epg.ok ? st.Check(p.epg, from) : TejEpoca::State::R {true, true, true, true, true};
+		Add(CEpN);
+		buf_hit = ck.hit_b;
+		const bool hit = ck.lost || ck.hit_h || ck.hit_g || ck.hit_s;
+		uint32_t   why = 0;
+		if (!hit) {
+			static const Tej::EffAcc none {};
+			why = Tej::RealWhy(p, r, none, false);
+			Add(CTkEp, __rdtsc() - t1);
+		} else {
+			Add(CEpFall);
+			if (ck.lost) Add(CEpLost);
+			why = Tej::RealWhy(p, r, full(), g_e.lost);
+			Add(CTkFull, __rdtsc() - t1);
+		}
 		if (why != 0) return Add(MReal), ++g_why[why < Tej::RN ? why : 0], false;
 	}
+	(void)buf_hit;
 	if (!p.wr.empty()) return Add(MWrite), false;
 	if (p.n_bda != 0 || p.bda_all) return Add(MBda), false;
 	if (p.n_inv != 0) return Add(MInv), false;
 	if (!p.ist_ok) return Add(MImgList), false;
+	const uint64_t ti = __rdtsc();
 	for (const auto& i: p.ist) {
 		if (i.image == nullptr || i.image->serial != i.serial) return Add(MImgState), Add(CImgSerial), false;
 		const Libs::Graphics::Image::StateLock lock(*i.image);
@@ -234,34 +277,22 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 			if (!SameImg(b.subresource_states[k], i.sub[k]))
 				return Add(MImgState), ImgWhy(b.subresource_states[k], i.sub[k]), false;
 	}
+	const uint64_t tc0 = __rdtsc();
+	Add(CTkImg, tc0 - ti);
 	auto& sch = r.GetCommandScheduler();
 	if (Libs::Graphics::CommandScheduler::ThreadRecorder() != nullptr || !sch.Active() || sch.Current().IsInvalid())
 		return Add(MCompat), false;
 	auto& cb = sch.Current();
-	if (!cb.IsRendering() || !cb.RenderingWith(c.rs)) return Add(MCompat), false;
+	const bool rw = cb.IsRendering() && cb.RenderingWith(c.rs);
+	Add(CTkCompat, __rdtsc() - tc0);
+	if (!rw) return Add(MCompat), false;
 #ifndef KYTY_LOCAL_VULKAN_RECORDING
 	return Add(MReplayBad), false;
 #else
-	// Pre-pasada por el dispatcher de descarte: lista bien formada y sets ligados (todos anotados por la traduccion).
-	{
-		static thread_local std::vector<uint64_t> sets;
-		sets.clear();
-		const uint64_t key0 = TejRepro::t_key;
-		const uint32_t sub0 = TejRepro::t_sub;
-		auto* const    acc0 = TejRepro::t_acc;
-		auto* const    hol0 = TejRepro::t_holes;
-		const bool     bad0 = TejRepro::t_bad;
-		TejRepro::t_acc = nullptr, TejRepro::t_holes = nullptr, TejRepro::Sync();
-		TejRepro::t_sets = &sets, TejRepro::t_sets_unknown = false;
-		const bool ok = LocalVulkanRecording::TejReplay(c.cap.data(), c.cap.size(), nullptr, LocalVulkanRecording::TejStubDispatch());
-		const bool unknown = TejRepro::t_sets_unknown;
-		TejRepro::t_sets = nullptr, TejRepro::t_bad = bad0;
-		TejRepro::t_key = key0, TejRepro::t_sub = sub0, TejRepro::t_acc = acc0, TejRepro::t_holes = hol0, TejRepro::Sync();
-		if (!ok) return Add(MReplayBad), false;
-		if (unknown) return Add(MSet), false;
-		for (const auto h: sets)
-			if (h != 0 && std::find(p.sets.begin(), p.sets.end(), h) == p.sets.end()) return Add(MSet), false;
-	}
+	// (tej-cheque) Pre-pasada (lista bien formada, sets ligados todos anotados): la hizo el TRABAJADOR al cerrar.
+	if (p.pre == 0) return Add(CPreNone), Add(MReplayBad), false;
+	if (p.pre == 2) return Add(MReplayBad), false;
+	if (p.pre != 1) return Add(MSet), false;
 	// Verificacion: 1 de cada 16 que se coserian se traduce por el camino normal y se compara.
 	static uint32_t vk = 0;
 	if ((vk++ & 15u) == 15u) {
@@ -280,12 +311,16 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 		auto&          bc = r.GetBufferCache();
 		for (const auto& [b, e]: p.cur)
 			if (e > b) bc.EnsureBufferContents(b, e - b), Add(CEnsure);
-		if (!g_e.all.hw.Empty())
+		// (tej-cheque) solo si algun cubo de sus buffers tiene escritura CPU del render desde 'from' (si no, vacio)
+		if (buf_hit) Add(CBufFall);
+		const uint64_t tb0 = __rdtsc();
+		if (buf_hit && !full().hw.Empty())
 			for (const auto& [b, e]: p.bufs)
 				if (e > b)
 					g_e.all.hw.ForEachIntersection(b, e - b, [&](Libs::Graphics::RangeSet::Range w) {
 						bc.EnsureBufferContents(w.address, w.size), Add(CEnsure);
 					});
+		Add(CTkBuf, __rdtsc() - tb0);
 		Add(CBeforeTicks, __rdtsc() - b0);
 		if (sch.Current().IsInvalid() || !sch.Current().IsRendering() || !sch.Current().RenderingWith(c.rs))
 			return Add(MBefore), false;
@@ -359,6 +394,21 @@ inline void Print(double frames, double ns_per_tick, bool b_side, double delta) 
 	            " imagen distinta por (/fot): serial %.1f, layout %.1f, acceso %.1f, etapas %.1f, guest %.1f, subrecursos %.1f",
 	            v[CCut] / f, v[CCutLost] / f, v[CCutPk] / f, v[CCutDraws] / f, v[CImgSerial] / f, v[CImgLayout] / f,
 	            v[CImgAccess] / f, v[CImgStage] / f, v[CImgGuest] / f, v[CImgSub] / f);
+	// (tej-cheque) coste de comprobar por paquete candidato, desglosado (us/paquete); 'resto' = embudo, listas, sets,
+	// verificacion, apertura de ventana (sin reproducir ni subir, que van aparte)
+	{
+		const double us  = cand > 0 ? ns_per_tick / 1e3 / cand : 0.0;
+		const double tot = static_cast<double>(v[CCheckTicks] - std::min(v[CCheckTicks], v[CReplayTicks] + v[CBeforeTicks]));
+		const double prt = static_cast<double>(v[CTkScan] + v[CTkEp] + v[CTkFull] + v[CTkImg] + v[CTkCompat]);
+		const double ep  = v[CEpN] ? 100.0 * static_cast<double>(v[CEpFall]) / static_cast<double>(v[CEpN]) : 0.0;
+		std::printf(" | COMPROBAR (tej-cheque) %.2f us/paquete (objetivo <= 5): apuntar efectos %.2f (%.0f efectos/fot), epocas"
+		            " %.2f, recorrido completo %.2f (%.1f %% de %.1f contrastes/fot, perdidos %.1f/fot), imagenes %.2f, rendering"
+		            " %.2f, resto %.2f; subida con efectos CPU encima %.1f/fot (%.2f us/paquete); pre-pasada sin hacer %.1f/fot",
+		            tot * us, static_cast<double>(v[CTkScan]) * us, v[CScanN] / f, static_cast<double>(v[CTkEp]) * us,
+		            static_cast<double>(v[CTkFull]) * us, ep, v[CEpN] / f, v[CEpLost] / f, static_cast<double>(v[CTkImg]) * us,
+		            static_cast<double>(v[CTkCompat]) * us, std::max(0.0, tot - prt) * us, v[CBufFall] / f,
+		            static_cast<double>(v[CTkBuf]) * us, v[CPreNone] / f);
+	}
 	std::printf(" | F2p por motivo (/fot):");
 	for (uint32_t i = 1; i < Tej::RN; ++i)
 		if (why[i] != 0) std::printf(" %s %.1f,", Tej::RNames[i], why[i] / f);

@@ -56,6 +56,10 @@
 #include "local/tej-linea.h"
 #include "local/tej-coser.h" // (tej-coser: KYTY_TEJ=3 etapa 1, solo mide)
 #include "local/tej-pre.h"   // (tej-cose B2)
+#include "local/tej-epoca.h" // (tej-cheque: F2p por epocas en el render)
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+#include "local/vulkan-recording.h"
+#endif
 
 
 namespace Tej {
@@ -348,6 +352,11 @@ struct Packet {
 	};
 	std::vector<ImgSt> ist;
 	bool               ist_ok = false;
+	// (tej-cheque) lo que el TRABAJADOR precalcula para que el render solo contraste: cubos de epocas (tej-epoca.h) y la
+	// pre-pasada de la lista por el dispatcher de descarte (1 bien y todos los sets anotados, 2 mal formada, 3 set no
+	// anotado o ligado de otra forma; 0 sin hacer).
+	TejEpoca::Pk epg;
+	uint8_t      pre = 0;
 };
 struct Slot {
 	std::atomic<uint64_t> serial {0};
@@ -1154,6 +1163,54 @@ inline void CoseLists(Packet& p, const Libs::Graphics::Spec::State& st) {
 		if (idx < st.overlay.size()) add(st.overlay[idx].image);
 }
 
+// (tej-cheque) En el TRABAJADOR, al cerrar (despues de Cut): pre-pasada de la lista (antes en el render, ~la mitad del
+// coste de comprobar) y listas de cubos de epocas de sus rangos y sets. Todo depende solo del paquete (lista y sets).
+inline void ChequePrep(Packet& p) {
+	auto& g = p.epg;
+	g.Clear();
+	p.pre = 0;
+	const auto& c = p.coser;
+	if (!p.lists || !c.cap_on || c.cap.empty() || c.cap_bad) return;
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+	{
+		static thread_local std::vector<uint64_t> sets;
+		sets.clear();
+		const uint64_t key0 = TejRepro::t_key;
+		const uint32_t sub0 = TejRepro::t_sub;
+		auto* const    acc0 = TejRepro::t_acc;
+		auto* const    hol0 = TejRepro::t_holes;
+		auto* const    cap0 = TejRepro::t_cap;
+		auto* const    own0 = TejRepro::t_own;
+		const bool     bad0 = TejRepro::t_bad;
+		TejRepro::t_acc = nullptr, TejRepro::t_holes = nullptr, TejRepro::t_cap = nullptr, TejRepro::t_own = nullptr;
+		TejRepro::Sync();
+		TejRepro::t_sets = &sets, TejRepro::t_sets_unknown = false;
+		const bool ok      = LocalVulkanRecording::TejReplay(c.cap.data(), c.cap.size(), nullptr, LocalVulkanRecording::TejStubDispatch());
+		const bool unknown = TejRepro::t_sets_unknown;
+		TejRepro::t_sets = nullptr, TejRepro::t_bad = bad0, TejRepro::t_cap = cap0, TejRepro::t_own = own0;
+		TejRepro::t_key = key0, TejRepro::t_sub = sub0, TejRepro::t_acc = acc0, TejRepro::t_holes = hol0, TejRepro::Sync();
+		p.pre = !ok ? 2 : unknown ? 3 : 1;
+		if (p.pre == 1)
+			for (const auto h: sets)
+				if (h != 0 && std::find(p.sets.begin(), p.sets.end(), h) == p.sets.end()) {
+					p.pre = 3;
+					break;
+				}
+	}
+#endif
+	for (const auto& [b, e]: p.imgs) g.lh.Add(b, e);
+	for (const auto& [b, e]: p.reads) g.lh.Add(b, e), g.lg.Add(b, e);
+	for (const auto& [b, e]: p.copies) g.lg.Add(b, e);
+	for (const auto& [b, e]: p.bufs) g.lb.Add(b, e);
+	g.lh.Finish(), g.lg.Finish(), g.lb.Finish();
+	for (const auto s: p.sets) g.sets.push_back(static_cast<uint16_t>(TejEpoca::H(s, TejEpoca::SetBits)));
+	std::sort(g.sets.begin(), g.sets.end());
+	g.sets.erase(std::unique(g.sets.begin(), g.sets.end()), g.sets.end());
+	g.sset.assign(p.sets.begin(), p.sets.end());
+	std::sort(g.sset.begin(), g.sset.end());
+	g.ok = true;
+}
+
 // (tej-cose B2) Al cerrar: si hubo trabajo no-draw (o un hueco) desde que empezo el ultimo draw PM4, el paquete se queda
 // con los draws de antes (sin ese draw): lista truncada en su marcador, sonda de cuando empezo, end_key = su clave, y
 // el estado de imagen de antes de el (las entradas creadas desde entonces fuera: no las usa lo que se queda).
@@ -1277,6 +1334,7 @@ inline void Worker::Close(const Libs::Graphics::Spec::State* st) {
 		}
 		Compact(p);
 		Cut(p); // (tej-cose B2)
+		if (TejCoser::Wanted4()) ChequePrep(p); // (tej-cheque)
 	}
 	m_slot->pk[m_open].publish_tsc = __rdtsc();
 	m_slot->count.store(static_cast<uint32_t>(m_open) + 1, std::memory_order_release);
