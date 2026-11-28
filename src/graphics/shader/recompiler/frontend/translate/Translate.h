@@ -88,8 +88,14 @@ constexpr uint32_t TranslatorFeatureLaneLocalWide = 128u;
 // the device has the pixel interlock and storage reads without a format (TranslatorDeviceFeatures: AMD's Windows driver
 // has no interlock). In TranslatorFeatures, but a store made without it keeps it off until KYTY_PIXEL_INTERLOCK=1.
 constexpr uint32_t TranslatorFeaturePixelInterlock = 512u;
+// (amd-negro) The clamp output modifier / saturate (FPSaturate32) as GLSL NClamp(x, 0, 1): a NaN gives 0, as the guest
+// GPU's clamp with DX10_CLAMP does. FClamp leaves NaN undefined: NVIDIA's compiler gives 0, AMD's may keep the NaN, which
+// then spreads through the lighting into black pixels (a character's face black at the character selection on AMD only).
+// Required on non-NVIDIA GPUs (a store made without it compiles those pipelines at first use); KYTY_SATURATE_NAN0=0/1.
+constexpr uint32_t TranslatorFeatureSaturateNanZero = 1024u;
 constexpr uint32_t TranslatorFeatures = TranslatorFeatureCooperativeHalves | TranslatorFeatureTableSlotsAtUse |
-                                        TranslatorFeatureNativeFloatMinMax | TranslatorFeaturePixelInterlock;
+                                        TranslatorFeatureNativeFloatMinMax | TranslatorFeaturePixelInterlock |
+                                        TranslatorFeatureSaturateNanZero;
 // Those the translation uses (default: all; the emulator sets those its static store was made with before it translates
 // anything). KYTY_LANE_LOCAL_COOP=0/1 overrides the cooperative halves either way, KYTY_TABLE_SLOTS_AT_USE=0/1 the
 // table slots' loads, KYTY_NATIVE_FLOAT_MIN_MAX=0/1 the float min/max, KYTY_PIXEL_INTERLOCK=0/1 the pixel interlock

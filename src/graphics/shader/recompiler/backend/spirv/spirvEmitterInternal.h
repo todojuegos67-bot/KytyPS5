@@ -318,6 +318,7 @@ enum : uint32_t {
 	GlslUMin            = 38,
 	GlslFMax            = 40,
 	GlslFClamp          = 43,
+	GlslNClamp          = 81,
 	GlslSClamp          = 45,
 	GlslLdexp           = 53,
 	GlslFma             = 50,

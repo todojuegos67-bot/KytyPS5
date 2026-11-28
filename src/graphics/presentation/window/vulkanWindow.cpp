@@ -51,6 +51,7 @@
 #include "local/anti-lag.h"
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
 #include "local/p7-compat.h" // (p7, KYTY_P7)
+#include "local/amd-negro.h"
 #include "local/hwrt-scene.h"
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "vulkan-recording.h"
@@ -770,12 +771,17 @@ static void VulkanInitSubgroupSizeControl(vk::PhysicalDevice physical_device,
 	                          PixelInterlockFeatureMask(graphics);
 	if (device_properties.vendorID != 0x10deu) {
 		Translate::SetTranslatorDeviceFeatures(features & ~Translate::TranslatorFeatureCooperativeHalves,
-		                                       amd ? Translate::TranslatorFeatureTableSlotsAtUse : 0u);
+		                                       (amd ? Translate::TranslatorFeatureTableSlotsAtUse : 0u) |
+		                                           Translate::TranslatorFeatureSaturateNanZero);
 		std::printf("Cooperative halves: off on this GPU (tested on NVIDIA GPUs; KYTY_LANE_LOCAL_COOP=1 forces them)%s\n",
 		            amd ? "; table mode slots loaded at use, float min/max native" : "");
 	} else {
-		Translate::SetTranslatorDeviceFeatures(features);
+		// (amd-negro) NVIDIA: saturate as before (FClamp, whose NaN already gives 0 there); KYTY_SATURATE_NAN0=1 forces it.
+		Translate::SetTranslatorDeviceFeatures(features & ~Translate::TranslatorFeatureSaturateNanZero);
 	}
+	AmdNegroStartLog(device_properties.vendorID, device_properties.deviceID, device_properties.driverVersion,
+	                 device_properties.deviceName.data(), properties12.driverName.data(), properties12.driverInfo.data(),
+	                 (Translate::TranslatorFeatureSet() & Translate::TranslatorFeatureSaturateNanZero) != 0);
 	std::fflush(stdout);
 
 	// (p7, local/p7-compat.h) The vendor, driver and subgroup properties in the log, and the decision per cause (C3/C4:

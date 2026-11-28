@@ -48,6 +48,7 @@ uint32_t TranslatorFeatureSet() {
 	static const int min_max      = forced("KYTY_NATIVE_FLOAT_MIN_MAX");
 	static const int lane_wide    = forced("KYTY_LANE_LOCAL_WIDE");
 	static const int interlock    = forced("KYTY_PIXEL_INTERLOCK");
+	static const int sat_nan0     = forced("KYTY_SATURATE_NAN0");
 	const auto       stored       = g_translator_features.load(std::memory_order_relaxed);
 	const auto       device       = g_device_features.load(std::memory_order_relaxed);
 	auto             features     = (stored & device) | g_device_required.load(std::memory_order_relaxed);
@@ -58,6 +59,7 @@ uint32_t TranslatorFeatureSet() {
 	apply(slots_at_use, TranslatorFeatureTableSlotsAtUse);
 	apply(min_max, TranslatorFeatureNativeFloatMinMax);
 	apply(lane_wide, TranslatorFeatureLaneLocalWide);
+	apply(sat_nan0, TranslatorFeatureSaturateNanZero);
 	// (Forced on only where the device has it: a pipeline of it fails elsewhere.)
 	apply(interlock, TranslatorFeaturePixelInterlock & device);
 	return features;
