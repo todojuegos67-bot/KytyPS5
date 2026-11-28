@@ -277,6 +277,9 @@ struct Acc {
 inline thread_local Acc*                                     t_acc = nullptr; // seguidor de estado (render y sombra)
 inline thread_local std::vector<uint64_t>*                   t_cap = nullptr; // captura (trabajador)
 inline thread_local std::vector<std::shared_ptr<const void>>* t_own = nullptr; // retencion de duenos de paquetes
+// (tej-vb, KYTY_TEJ=4) Origen de cada StreamBuffer::Copy del TRABAJADOR (VB/IB subidos, bloques que apunta el push):
+// rangos [origen, origen+tamano) que el paquete leyo al traducir; van a sus lecturas (F2p: escrito por GPU/CPU desde).
+inline thread_local std::vector<std::pair<uint64_t, uint64_t>>* t_srcs = nullptr;
 inline thread_local bool                                     t_rec = false;   // t_acc || t_cap (un solo TLS en cada vkCmd)
 inline thread_local bool                                     t_bad = false;   // llamada no capturable en el paquete
 // (tej-cose) pre-pasada del render por el dispatcher de descarte: los sets que liga la lista (vkCmdBindDescriptorSets) y

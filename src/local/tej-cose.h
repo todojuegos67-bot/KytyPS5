@@ -49,7 +49,9 @@ enum M : uint32_t {
 	// (tej-corte) verificaciones con trabajo dentro SOLO de ganchos solo-render (aprendido, no apaga); F1d por componente
 	CVerHook, CF1Gfx, CF1Cs, CF1Buf, CF1Img, CF1Map,
 	// (tej-techo) candidatos por draws que se quedan: 1-3, 4-7, 8-15, 16-31, >= 32
-	CKb0, CKb1, CKb2, CKb3, CKb4, CN
+	CKb0, CKb1, CKb2, CKb3, CKb4,
+	// (tej-vb) candidatos tambien con el cose apagado (antes de Enabled) y su F1d; por que la epoca cae al recorrido completo
+	CAll, CAllF1d, CAllKeep, CFallH, CFallG, CFallS, CN
 };
 inline constexpr const char* MName[MCount] = {
     "embudo F1d", "huecos de draw", "huecos no-draw", "dispatches", "sin listas", "sin captura", "llamada no capturable",
@@ -195,6 +197,10 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	const bool f1d = f1d_fail == 0;
 	g_r = &r;
 	if (g_win.on) CloseWin(&cp, p.key);
+	// (tej-vb) la medida vale tambien tras apagar VERIFICA (o en la ventana A): candidatos, F1d y tamano
+	Add(CAll);
+	if (f1d) Add(CAllF1d);
+	if (f1d && p.coser.keep >= KeepMinR()) Add(CAllKeep);
 	if (!Enabled()) return false;
 	const uint64_t t0 = __rdtsc();
 	struct T {
@@ -271,6 +277,9 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 		} else {
 			Add(CEpFall);
 			if (ck.lost) Add(CEpLost);
+			else if (ck.hit_g) Add(CFallG);
+			else if (ck.hit_h) Add(CFallH);
+			else Add(CFallS);
 			why = Tej::RealWhy(p, r, full(), g_e.lost);
 			Add(CTkFull, __rdtsc() - t1);
 		}
@@ -432,6 +441,10 @@ inline void Print(double frames, double ns_per_tick, bool b_side, double delta) 
 	}
 	std::printf(" | candidatos por draws que se quedan (/fot): 1-3 %.1f, 4-7 %.1f, 8-15 %.1f, 16-31 %.1f, >=32 %.1f",
 	            v[CKb0] / f, v[CKb1] / f, v[CKb2] / f, v[CKb3] / f, v[CKb4] / f);
+	std::printf(" | TODOS los candidatos (tambien apagado/ventana A) %.1f/fot: pasan F1d %.1f, y >= KeepMin %.1f | recorrido"
+	            " completo por (/fot): escritura GPU en un cubo %.1f, escritura CPU en un cubo %.1f, set retirado %.1f, registro"
+	            " perdido %.1f",
+	            v[CAll] / f, v[CAllF1d] / f, v[CAllKeep] / f, v[CFallG] / f, v[CFallH] / f, v[CFallS] / f, v[CEpLost] / f);
 	std::printf(" | F1d falla por (/fot): registros %.1f, CS %.1f, buffers %.1f, imagenes %.1f, mapeos %.1f | ganchos solo-render:"
 	            " renderings aprendidos %u (lleno %llu), verificaciones con solo gancho dentro %.0f",
 	            v[CF1Gfx] / f, v[CF1Cs] / f, v[CF1Buf] / f, v[CF1Img] / f, v[CF1Map] / f, TejGancho::g_n,

@@ -186,7 +186,7 @@ inline constexpr uint32_t PacketDraws = 64, MaxPackets = 128, Slots = 16, MaxAhe
 enum C : uint32_t {
 	// hilo de render
 	GDraws, GDcbs, GDcbSlot, GPkOk, GDrawsOk, GHolesOk, GPkRegs, GDrawsRegsOk, GPkEpBuf, GPkEpImg, GPkEpMap, GPkLate,
-	GPkSkip, GTailLate, GValTicks, GValN, GPublish,
+	GPkSkip, GTailLate, GValTicks, GValN, GPublish, GVbSrc,
 	GDrawsOnTime, // draws de paquetes publicados antes de que el render llegara (traducidos a tiempo)
 	GCalls, GPkAllHoles, GPkAssumed, GDrawsOkAssumed, GDrawsOnTimeAssumed, GRegDiffNames, GPkRegsSampled, GRgRaw,
 	// (F1d) registros solo de draws; epocas por rangos de lo que el paquete leyo
@@ -528,6 +528,9 @@ private:
 	std::vector<SnapE>   m_snaps;
 	std::vector<uint8_t> m_snap_bytes;
 	size_t               m_snap_open = 0;
+	// (tej-vb) origenes de las subidas de la DCB (TejRepro::t_srcs), desde el paquete abierto y antes del ultimo draw
+	std::vector<std::pair<uint64_t, uint64_t>> m_srcs;
+	size_t               m_src_open = 0, m_pre_src = ~size_t {0};
 	bool                 m_snap_over = false;
 	// (tej-cos) rangos de buffers de la DCB acumulados (fusionados) hasta el ultimo cierre; de que estado y hasta donde
 	std::vector<std::pair<uint64_t, uint64_t>> m_acc_bufs;
@@ -1066,6 +1069,8 @@ inline void Worker::Translate(Item& item) {
 	m_job_holes.clear();
 	m_job_waits.clear();
 	m_snaps.clear(), m_snap_bytes.clear(), m_snap_open = 0, m_snap_over = false; // (tej-cosibles)
+	m_srcs.clear(), m_src_open = 0, m_pre_src = ~size_t {0}; // (tej-vb)
+	TejRepro::t_srcs = TejCoser::Wanted4() ? &m_srcs : nullptr;
 	if (Var() == 1) { // (tej-var sin traducir: la DCB llega y se descarta; el render no ve paquetes)
 		slot.done.store(true, std::memory_order_release);
 		m_slot = nullptr;
@@ -1290,6 +1295,11 @@ inline void Worker::Close(const Libs::Graphics::Spec::State* st) {
 					p.rvb.insert(p.rvb.end(), m_snap_bytes.begin() + x.at, m_snap_bytes.begin() + x.at + x.size);
 				}
 			if (m_snap_over) Add(GCosSnapOver);
+			// (tej-vb) lo subido por el paquete (VB/IB, bloques del push) es lectura: si el render (GPU) lo escribio desde
+			// que el trabajador empezo la DCB, o la CPU lo cambio (sin bytes guardados: cuenta como distinto), no se cose.
+			// Antes VERIFICA lo veia como contenido distinto (push dw4-5 y VB/IB, 100 %) y apagaba.
+			for (size_t i = std::min(m_src_open, m_srcs.size()), e = PreEnd(m_pre_src, m_srcs.size()); i < e; ++i)
+				p.reads.push_back(m_srcs[i]), Add(GVbSrc);
 			for (size_t i = std::min(p.fi_img, st->touched_images.size()); i < e_img; ++i) {
 				const auto* im = st->touched_images[i].first;
 				if (im != nullptr) p.imgs.emplace_back(im->info.data.address, im->info.data.address + im->info.data.size);
@@ -1437,6 +1447,7 @@ inline void Worker::WorkerDraw(const CommandProcessor& cp, RenderContext& r, uin
 		m_open    = static_cast<int>(j);
 		// (tej-cosibles) los bytes desde 64 lecturas antes (las 8 ultimas de Note que el paquete hereda, de sobra)
 		m_snap_open = m_snaps.size() > 64 ? m_snaps.size() - 64 : 0;
+		m_src_open  = m_srcs.size(); // (tej-vb)
 		TejCoser::WorkerOpen(p.coser); // (tej-coser: herencia de rendering + sonda desde aqui)
 	}
 	m_last_key = key;
@@ -1444,6 +1455,7 @@ inline void Worker::WorkerDraw(const CommandProcessor& cp, RenderContext& r, uin
 		auto& p = m_slot->pk[m_open];
 		if (TejCoser::Wanted4()) { // (tej-cose B2) lo de antes de este draw, por si el paquete se corta antes de el
 			m_draw_pos   = p.coser.cap.size();
+			m_pre_src    = m_srcs.size(); // (tej-vb)
 			m_probe_last = TejCoser::t_probe;
 			m_run_last   = cp.DrawRunSkip() != 0;
 			m_pre_holes = p.holes, m_pre_other = p.holes_other, m_pre_disp = p.dispatches;
