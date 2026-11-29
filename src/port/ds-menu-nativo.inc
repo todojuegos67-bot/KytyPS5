@@ -11,7 +11,14 @@
 // When the game's menu is open [Ghidra]: UIManager* = q[eboot+0x329b050] (the argument of every UIManager call, e.g.
 // FUN_00debde0 -> PrintSceneState FUN_00de5030); bool UIManager::HasOpenMenus() const = FUN_00de2750 returns the byte at
 // +0x848 (read under the lock at +0x838). Read here with NativeGuardedRead every 250 ms; null / unreadable = closed.
-// While it is open a hint is drawn at the bottom; F3 or L3 opens the panel (the game gets no input while it is shown).
+// (menu-nativo2) The scene on top [Ghidra, PrintSceneState FUN_00de5030, "Active Menu Stack Scenes (Top First)"]: the
+// active menu stack is the vector [mgr+0x1260, mgr+0x1268) of 0x18-byte entries, top = the last; entry+0 points to the
+// scene, whose name is the C string at scene+4 (printed "%s (Priority: %d)" from a copy of its first 0x14 bytes). The
+// names are UI data (.cgpr), not eboot strings (only the front end's FE_MainMenu_Settings / FE_NewProfileSettings are):
+// the pause menu's Options scene is taken as the top scene whose name has "setting" / "option" (any case), or exactly
+// KYTY_MENU_NATIVO_ESCENA. Every change of the top scene is logged, to confirm the name with one play.
+// With that scene on top our section is drawn beside the game's list WITHOUT taking input (the game's menu keeps the pad);
+// L3 / F3 gives it the focus (then the game gets no input), Circle / Esc gives the focus back to the game's list.
 //
 // Game settings changed live [Ghidra, registrations FUN_00944dc0 / 0095c140 / 00920080 / 0094c570:
 // FUN_00450a20(convar, name, *(0x26d22f0) + off)]: the render-config object q[eboot+0x26d22f0] (as rtx1-convars.h, whose
@@ -26,6 +33,7 @@ namespace MenuNativo {
 constexpr uint64_t kEboot        = 0x900000000ull;
 constexpr uint64_t kUiManagerPtr = kEboot + 0x329b050ull; // [G] the UIManager singleton
 constexpr uint32_t kHasOpenMenus = 0x848;                 // [G] FUN_00de2750
+constexpr uint32_t kStackBegin   = 0x1260, kStackEnd = 0x1268, kStackEntry = 0x18, kSceneName = 4; // [G] FUN_00de5030
 
 bool Enabled() {
 	static const bool on = [] {
@@ -41,14 +49,49 @@ bool Enabled() {
 }
 
 std::atomic<bool> g_game_menu {false}; // UIManager::HasOpenMenus
-std::atomic<bool> g_shown {false};     // the panel
+std::atomic<bool> g_shown {false};     // the panel has the focus
+std::atomic<bool> g_options {false};   // (menu-nativo2) the game's Options scene is on top of its menu stack
+std::string       g_top_name;          // (Tick's thread only)
 std::mutex        g_in_mutex;
 std::deque<int>   g_in; // 1 up, 2 down, 3 left, 4 right, 5 accept, 6 close
 int               g_row = 0;
 std::string       g_note;
 
 bool Shown() { return Enabled() && g_shown.load(std::memory_order_relaxed); }
-bool Visible() { return Enabled() && (g_shown.load(std::memory_order_relaxed) || g_game_menu.load(std::memory_order_relaxed)); }
+bool Visible() { return Enabled() && (g_shown.load(std::memory_order_relaxed) || g_options.load(std::memory_order_relaxed)); }
+
+bool IsOptionsName(const std::string& name) {
+	static const std::string forced = [] {
+		const char* v = std::getenv("KYTY_MENU_NATIVO_ESCENA");
+		return std::string(v != nullptr ? v : "");
+	}();
+	if (!forced.empty()) return name == forced;
+	std::string l = name;
+	for (auto& c: l) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	return l.find("setting") != std::string::npos || l.find("option") != std::string::npos;
+}
+
+// The top scene's name ("" when the stack is empty or unreadable), and the stack depth.
+std::string TopScene(uint64_t mgr, int* depth, uint64_t* scene_out) {
+	*depth = 0, *scene_out = 0;
+	uint64_t b = 0, e = 0, scene = 0;
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(&b, reinterpret_cast<const void*>(mgr + kStackBegin), 8) ||
+	    !Libs::LibKernel::Memory::NativeGuardedRead(&e, reinterpret_cast<const void*>(mgr + kStackEnd), 8) || e <= b ||
+	    (e - b) % kStackEntry != 0 || (e - b) / kStackEntry > 64)
+		return {};
+	*depth = static_cast<int>((e - b) / kStackEntry);
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(&scene, reinterpret_cast<const void*>(e - kStackEntry), 8) || scene < 0x10000) return {};
+	*scene_out = scene;
+	char raw[64] {};
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(raw, reinterpret_cast<const void*>(scene + kSceneName), sizeof(raw) - 1)) return {};
+	std::string name;
+	for (char c: raw) {
+		if (c == '\0') break;
+		if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) > 0x7e) return "?";
+		name += c;
+	}
+	return name;
+}
 
 void Show(bool on) {
 	if (g_shown.exchange(on) == on) return;
@@ -147,6 +190,20 @@ void Tick() {
 	const bool ok = Libs::LibKernel::Memory::NativeGuardedRead(&mgr, reinterpret_cast<const void*>(kUiManagerPtr), 8) && mgr >= 0x10000 &&
 	                Libs::LibKernel::Memory::NativeGuardedRead(&open, reinterpret_cast<const void*>(mgr + kHasOpenMenus), 1);
 	const bool menu = ok && open == 1;
+	int        depth = 0;
+	uint64_t   scene = 0;
+	const std::string top = ok ? TopScene(mgr, &depth, &scene) : std::string();
+	if (top != g_top_name) {
+		g_top_name = top;
+		std::printf("[menu-nativo] escena superior del menu: '%s' (escena 0x%llx, pila %d)%s\n", top.c_str(),
+		            static_cast<unsigned long long>(scene), depth, IsOptionsName(top) ? " = Opciones: seccion del port" : "");
+		std::fflush(stdout);
+	}
+	const bool options = menu && !top.empty() && IsOptionsName(top);
+	if (g_options.exchange(options) != options) {
+		if (!options) Show(false); // (the game left Options: the focus goes back with it)
+		Bump();
+	}
 	if (g_game_menu.exchange(menu) != menu) {
 		std::printf("[menu-nativo] menu del juego %s (UIManager 0x%llx +0x848 = %u)\n", menu ? "abierto" : "cerrado",
 		            static_cast<unsigned long long>(mgr), static_cast<unsigned>(open));
@@ -169,8 +226,8 @@ bool OnEvent(const SDL_Event& e) {
 	if (e.type == SDL_KEYDOWN) {
 		const auto k = e.key.keysym.sym;
 		if (k == SDLK_F3) {
-			if (e.key.repeat == 0 && (shown || g_game_menu.load())) Show(!shown);
-			return shown || g_game_menu.load();
+			if (e.key.repeat == 0 && (shown || g_options.load())) Show(!shown);
+			return shown || g_options.load();
 		}
 		if (!shown) return false;
 		if (k == SDLK_F1 || k == SDLK_F2) { // F1 / F2: the port's full menu instead
@@ -191,7 +248,7 @@ bool OnEvent(const SDL_Event& e) {
 		return true;
 	}
 	if (e.type == SDL_CONTROLLERBUTTONDOWN) {
-		if (e.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSTICK && (shown || g_game_menu.load())) {
+		if (e.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSTICK && (shown || g_options.load())) {
 			Show(!shown);
 			return true;
 		}
@@ -361,26 +418,13 @@ void Change(const Row& r, int dir) {
 }
 
 // ---- Drawing (present thread) ----
-void DrawHint(float W, float H, float unit) {
-	ImDrawList* dl   = ImGui::GetForegroundDrawList();
-	ImFont*     f    = Cinzel();
-	const float size = 22.0f * unit;
-	const char* t    = I18n::T("F3 / L3  ·  Opciones del port");
-	const ImVec2 ts  = f->CalcTextSizeA(size, FLT_MAX, 0.0f, t);
-	const ImVec2 at {W - ts.x - 48 * unit, H - ts.y - 40 * unit};
-	dl->AddRectFilled({at.x - 18 * unit, at.y - 8 * unit}, {at.x + ts.x + 18 * unit, at.y + ts.y + 8 * unit}, IM_COL32(0, 0, 0, 150), 4 * unit);
-	dl->AddText(f, size, at, ImGui::GetColorU32(kGold), t);
-}
-
 void Draw(float W, float H) {
 	const float unit = std::max(std::min(W / 1920.0f, H / 1080.0f), 0.5f);
-	if (!g_shown.load()) {
-		if (g_game_menu.load()) DrawHint(W, H, unit);
-		return;
-	}
+	const bool focus = g_shown.load();
+	if (!focus && !g_options.load()) return;
 	std::vector<Row> rows = BuildRows(g_edit);
 	if (rows.empty()) return;
-	{
+	if (focus) {
 		std::deque<int> in;
 		{
 			std::scoped_lock lock(g_in_mutex);
@@ -403,12 +447,12 @@ void Draw(float W, float H) {
 	}
 	ImGui::GetIO().MouseDrawCursor = false;
 	ImDrawList* dl = ImGui::GetForegroundDrawList();
-	// The remake's menu plate: the picture darkened, a black band with brass rules, Cinzel captions.
-	dl->AddRectFilled({0, 0}, {W, H}, IM_COL32(0, 0, 0, 120));
-	const float pw = std::min(1100.0f * unit, W - 64), row_h = 54.0f * unit;
+	// (menu-nativo2) A section of the game's Options screen, on its right (the game's list stays on the left): the remake's
+	// plate (black band, brass rules, Cinzel captions); dimmed while the game's list has the focus.
+	const float pw = std::min(760.0f * unit, W * 0.42f), row_h = 46.0f * unit;
 	const float ph = 150.0f * unit + row_h * static_cast<float>(rows.size()) + 90.0f * unit;
-	const ImVec2 p0 {(W - pw) * 0.5f, std::max(24.0f, (H - ph) * 0.5f)}, p1 {p0.x + pw, p0.y + ph};
-	dl->AddRectFilled(p0, p1, IM_COL32(6, 6, 7, 228));
+	const ImVec2 p0 {W - pw - 60.0f * unit, std::max(24.0f, (H - ph) * 0.5f)}, p1 {p0.x + pw, p0.y + ph};
+	dl->AddRectFilled(p0, p1, focus ? IM_COL32(6, 6, 7, 232) : IM_COL32(6, 6, 7, 170));
 	const ImU32 brass = ImGui::GetColorU32(kGold), brass0 = ImGui::GetColorU32(ImVec4 {0.87f, 0.77f, 0.55f, 0.0f});
 	const auto  rule  = [&](float y) {
         dl->AddRectFilledMultiColor({p0.x, y}, {p0.x + pw * 0.5f, y + std::max(1.0f, unit)}, brass0, brass, brass, brass0);
@@ -417,31 +461,32 @@ void Draw(float W, float H) {
 	ImFont* title = Cinzel();
 	ImFont* body  = Body();
 	const char* tt  = I18n::T("OPCIONES DEL PORT");
-	const float tsz = 40.0f * unit;
+	const float tsz = 34.0f * unit;
 	const ImVec2 ts = title->CalcTextSizeA(tsz, FLT_MAX, 0.0f, tt);
 	dl->AddText(title, tsz, {p0.x + (pw - ts.x) * 0.5f, p0.y + 34 * unit}, brass, tt);
 	rule(p0.y + 100 * unit);
 	float y = p0.y + 124 * unit;
 	for (size_t i = 0; i < rows.size(); i++) {
 		const Row& r   = rows[i];
-		const bool sel = static_cast<int>(i) == g_row;
+		const bool sel = focus && static_cast<int>(i) == g_row;
 		if (sel) {
 			dl->AddRectFilledMultiColor({p0.x + 30 * unit, y}, {p1.x - 30 * unit, y + row_h - 6 * unit}, IM_COL32(120, 100, 60, 0),
 			                            IM_COL32(120, 100, 60, 90), IM_COL32(120, 100, 60, 90), IM_COL32(120, 100, 60, 0));
 		}
-		const ImU32 col = sel ? IM_COL32(240, 228, 200, 255) : IM_COL32(190, 180, 160, 255);
-		dl->AddText(title, 26.0f * unit, {p0.x + 70 * unit, y + 10 * unit}, col, r.label.c_str());
+		const ImU32 col = sel ? IM_COL32(240, 228, 200, 255) : focus ? IM_COL32(190, 180, 160, 255) : IM_COL32(150, 142, 126, 220);
+		dl->AddText(title, 22.0f * unit, {p0.x + 40 * unit, y + 10 * unit}, col, r.label.c_str());
 		const std::string v  = r.opts.empty() ? std::string() : std::string(sel ? "<  " : "") + r.opts[static_cast<size_t>(r.cur)].label + (sel ? "  >" : "");
-		const ImVec2      vs = body->CalcTextSizeA(24.0f * unit, FLT_MAX, 0.0f, v.c_str());
-		dl->AddText(body, 24.0f * unit, {p1.x - 70 * unit - vs.x, y + 12 * unit}, sel ? brass : col, v.c_str());
+		const ImVec2      vs = body->CalcTextSizeA(21.0f * unit, FLT_MAX, 0.0f, v.c_str());
+		dl->AddText(body, 21.0f * unit, {p1.x - 40 * unit - vs.x, y + 11 * unit}, sel ? brass : col, v.c_str());
 		y += row_h;
 	}
 	rule(y + 8 * unit);
-	const std::string& tip = g_note.empty() ? rows[static_cast<size_t>(g_row)].tip : g_note;
-	dl->AddText(body, 20.0f * unit, {p0.x + 70 * unit, y + 24 * unit}, IM_COL32(170, 160, 140, 255), tip.c_str());
-	const char* keys = I18n::T("Arriba / Abajo: elegir   ·   Izquierda / Derecha: cambiar   ·   Círculo / Esc: volver");
-	dl->AddText(body, 18.0f * unit, {p0.x + 70 * unit, y + 54 * unit}, IM_COL32(130, 122, 105, 255), keys);
-	Bump(); // (the overlay is redrawn while the panel is up)
+	const std::string tip = !focus ? std::string() : g_note.empty() ? rows[static_cast<size_t>(g_row)].tip : g_note;
+	if (!tip.empty()) dl->AddText(body, 18.0f * unit, {p0.x + 40 * unit, y + 24 * unit}, IM_COL32(170, 160, 140, 255), tip.c_str());
+	const char* keys = focus ? I18n::T("Arriba / Abajo: elegir  ·  Izq. / Der.: cambiar  ·  Círculo / Esc: volver a las opciones del juego")
+	                         : I18n::T("L3 / F3: ajustar las opciones del port");
+	dl->AddText(body, 18.0f * unit, {p0.x + 40 * unit, y + 54 * unit}, focus ? IM_COL32(130, 122, 105, 255) : brass, keys);
+	if (focus) Bump(); // (the overlay is redrawn while the panel has the focus)
 }
 
 } // namespace MenuNativo
