@@ -510,6 +510,11 @@ bool GpuResourceManager::HandleFault(PageFaultAccess access, uint64_t fault_vadd
 		} normal_path;
 		SyncStats::g_fault_address = fault_vaddr;
 		const uint64_t rd0 = Techo::On() ? __rdtsc() : 0;
+		if (rd0 != 0) { // (lect-sitio, KYTY_TECHO: measurement only) GPU-written: the 8 bytes read, the page
+			TechoFaltas::t_lect_fine  = m_buffer_cache.IsRegionGpuModified(fault_vaddr & ~uint64_t {7}, 8) ? 1 : 0;
+			TechoFaltas::t_lect_page  = m_buffer_cache.IsRegionGpuModified(fault_vaddr & ~(TRACKER_PAGE_SIZE - 1), TRACKER_PAGE_SIZE) ? 1 : 0;
+			TechoFaltas::t_lect_turn0 = TechoFaltas::g_sync_turn.load(std::memory_order_relaxed);
+		}
 		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
 		if (rd0 != 0) TechoFaltas::g_lect_cyc.fetch_add(__rdtsc() - rd0, std::memory_order_relaxed);
 	}
