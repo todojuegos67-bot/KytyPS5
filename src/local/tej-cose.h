@@ -23,6 +23,11 @@
 // con la lista del trabajador (sombra alineada por ID, por contenido; tej-coser). Una diferencia que no sea solo de push
 // apagara el cose el resto de la partida ('[tej] VERIFICA: ... cose apagado'); solo push (bloque de anillo sin contenido
 // apuntado) se cuenta, y si pasa del 25 % de las verificaciones (>= 8) tambien apaga.
+#include <string>
+#include <unordered_map>
+#include <algorithm>
+#include <vector>
+#include <cstdio>
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "local/draw-state-observer.h"
 #include "local/tej-gancho.h" // (tej-corte)
@@ -193,6 +198,35 @@ inline void ImgWhy(const Libs::Graphics::VulkanImageState& r, const Libs::Graphi
 }
 
 // En el punto de cose (render). true = cosido: la ventana queda abierta y los draws del paquete se saltan.
+// (tej-f1d, solo KYTY_TECHO=1, hilo de render) Que registros fallan en F1d (DiffState render/trabajador por nombre, cada
+// fallo) y por que son cortos los candidatos (< KeepMin): draws del paquete, si se corto y la primera no-draw que lo corto.
+struct F1dDiag {
+	std::unordered_map<std::string, uint64_t> regs;
+	uint64_t                                  fails = 0, names = 0;
+	uint64_t                                  short_n = 0, short_cut = 0, short_draws[5] {};
+	std::unordered_map<std::string, uint64_t> cut_by;
+};
+inline F1dDiag g_f1d;
+inline void F1dPrint(double f) {
+	if (!TejGancho::TechoOn()) return;
+	auto& d = g_f1d;
+	const auto top = [](const std::unordered_map<std::string, uint64_t>& m, double f) {
+		std::vector<std::pair<uint64_t, std::string>> v;
+		for (const auto& [k, n]: m) v.emplace_back(n, k);
+		std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+		for (size_t i = 0; i < v.size() && i < 10; ++i) std::printf(" [%s] %.2f", v[i].second.c_str(), v[i].first / f);
+	};
+	std::printf("[tej-f1d] fallos por registros %.1f/fot (%.1f nombres/fallo), top /fot:", d.fails / f,
+	            d.fails != 0 ? static_cast<double>(d.names) / d.fails : 0.0);
+	top(d.regs, f);
+	std::printf(" | cortos %.1f/fot: cortados %.1f, draws del paquete 1 %.1f 2 %.1f 3 %.1f 4+ %.1f (0 %.1f), cortados por:", d.short_n / f,
+	            d.short_cut / f, d.short_draws[1] / f, d.short_draws[2] / f, d.short_draws[3] / f, d.short_draws[4] / f,
+	            d.short_draws[0] / f);
+	top(d.cut_by, f);
+	std::printf("\n");
+	d = {};
+}
+
 inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, const CommandProcessor& cp, RenderContext& r,
                 uint32_t f1d_fail, bool no_holes, uint32_t sewn) {
 	const bool f1d = f1d_fail == 0;
@@ -215,6 +249,14 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	const uint32_t keep = c.keep;
 	if (c.cut) Add(CCut), Add(CCutLost, p.draws - keep);
 	Add(keep < 4 ? CKb0 : keep < 8 ? CKb1 : keep < 16 ? CKb2 : keep < 32 ? CKb3 : CKb4);
+	if (!f1d && (f1d_fail & 1u) && TejGancho::TechoOn()) { // (tej-f1d)
+		++g_f1d.fails;
+		cp.DiffState(*p.cp, [](const char* name) { ++g_f1d.regs[name], ++g_f1d.names; });
+	}
+	if (f1d && keep < KeepMinR() && TejGancho::TechoOn()) { // (tej-f1d)
+		++g_f1d.short_n, ++g_f1d.short_draws[p.draws < 4 ? p.draws : 4];
+		if (c.cut) ++g_f1d.short_cut, ++g_f1d.cut_by[c.probed ? TejCoser::NdName(c.probe.post_id) : "sin sonda"];
+	}
 	if (!f1d) {
 		// (tej-corte) por componente (el primero que falla): 1 registros de draws, 2 CS, 4 buffers, 8 imagenes, 16 mapeos
 		Add(f1d_fail & 1u ? CF1Gfx : f1d_fail & 2u ? CF1Cs : f1d_fail & 4u ? CF1Buf : f1d_fail & 8u ? CF1Img : CF1Map);
@@ -477,6 +519,7 @@ inline void Print(double frames, double ns_per_tick, bool b_side, double delta) 
 	            static_cast<double>(TejCoser::g_hold_timeouts.exchange(0, std::memory_order_relaxed)));
 	TejGancho::PosPrint(f); // (tej-gancho-pos, solo KYTY_TECHO)
 	TejBarrera::Print(); // (tej-barrera2)
+	F1dPrint(f); // (tej-f1d)
 	if (TejGancho::TechoOn())
 		std::printf("[tej-barrera] End+barrera+Begin del mismo rendering por la traduccion normal: %llu en total (renderings aprendidos, ya no se cosen)\n",
 		            static_cast<unsigned long long>(TejCoser::g_bar_seen.load(std::memory_order_relaxed)));
