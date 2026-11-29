@@ -85,8 +85,8 @@ void Install(Program* program) {
 	// Log 20261129-214451-775 (8 CPUs, KYTY_BACKOFF_AB=2, 75 windows of 5 s, A 50 / B 200 us): render -2.7..-3.9 ms/frame,
 	// frames over 17 ms -1.8..-2.9 points, over 25 ms -1.1..-1.4 points. The game's 13 BPE JobWorkerThread (FUN_00833830,
 	// mask 0x1fff) poll for work in FUN_0083b640 at each TSC read (eboot+0x83b707): fewer wake-ups leave the CPUs to the
-	// render. 17+ CPUs: 50 as before (not measured yet). KYTY_SPIN_BACKOFF_US=<n> still wins.
-	if (const char* set = std::getenv("KYTY_SPIN_BACKOFF_US"); (set == nullptr || *set == '\0') && LocalPlatform::AllCpus() <= 16) {
+	// render. 17+ CPUs too since 11-29 (backoff-ab2). KYTY_SPIN_BACKOFF_US=<n> still wins.
+	if (const char* set = std::getenv("KYTY_SPIN_BACKOFF_US"); (set == nullptr || *set == '\0')) { // (backoff-ab2: every CPU; log 20261129-221411-193, 32 threads: -2.0..-2.1 ms/frame, >17 ms -11.8..-12.6 points, >25 ms -1.2)
 		kyty_local_spin_backoff_us.store(200, std::memory_order_relaxed);
 		std::printf("[backoff-ab] %u CPUs: espera de los JobWorker del juego 200 us por defecto (KYTY_SPIN_BACKOFF_US lo cambia)\n",
 		            LocalPlatform::AllCpus());
