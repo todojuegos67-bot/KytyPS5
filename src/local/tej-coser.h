@@ -265,7 +265,7 @@ inline int AlignCompare(bool funnel) {
 					if (shown < 4 && g_vwant) {
 						++shown;
 						const auto src = [](uint64_t addr, uint64_t& s, uint64_t& z, uint64_t& h) {
-							const auto& x = TejRepro::g_csrc.e[TejRepro::ContentSlot(addr) >> (64 - TejRepro::Content::kBits)];
+							const auto& x = TejRepro::Csrc().e[TejRepro::ContentSlot(addr) >> (64 - TejRepro::Content::kBits)];
 							const bool  ok = x.key.load(std::memory_order_relaxed) == addr;
 							s = ok ? x.src.load(std::memory_order_relaxed) : 0, z = ok ? x.sz.load(std::memory_order_relaxed) : 0;
 							h = ok ? x.h.load(std::memory_order_relaxed) : 0;

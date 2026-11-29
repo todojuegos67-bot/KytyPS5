@@ -99,7 +99,11 @@ struct ContentSrc {
 	};
 	E e[Content::kN];
 };
-inline ContentSrc g_csrc;
+// (tej-lnk) en el heap al primer uso (solo con KYTY_TEJ, que es quien apunta): nada de 8 MiB en la imagen del exe
+[[nodiscard]] inline ContentSrc& Csrc() {
+	static ContentSrc* const p = new ContentSrc();
+	return *p;
+}
 inline std::atomic<uint64_t>  g_content_n {0}, g_content_big {0};
 // (A3b) solo se apunta lo que pasa por StreamBuffer::Copy, hasheando el ORIGEN en memoria del host (cacheable); nunca se
 // leen los bytes ya escritos en el anillo mapeado (memoria de GPU combinada en escritura: leerla costaba ~90 ms/fot en B).
@@ -177,7 +181,7 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 	h |= 1;
 	if (bda != 0) {
 		BdaRange(bda + offset, size), ContentPut(bda + offset, h);
-		auto& x = g_csrc.e[ContentSlot(bda + offset) >> (64 - Content::kBits)];
+		auto& x = Csrc().e[ContentSlot(bda + offset) >> (64 - Content::kBits)];
 		x.key.store(bda + offset, std::memory_order_relaxed), x.src.store(reinterpret_cast<uint64_t>(data), std::memory_order_relaxed);
 		x.sz.store(size | (uint64_t {t_cap_on() ? 1u : 0u} << 63), std::memory_order_relaxed), x.h.store(h, std::memory_order_relaxed);
 	}
