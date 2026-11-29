@@ -1578,8 +1578,14 @@ struct PipelineCache::ProgramCache {
 	// 120+ s instead of 20 s to load 1-1 (start-up to the game 264-300 s; with 4: 107 s), and with a 16-thread warmup
 	// showed the intro after 74-100 s instead of 24 s (2 threads); half the CPUs at most (a 32-CPU desktop keeps 16).
 	// (ds-pc-port47) Every logical CPU of the PC (was CPUs - 12, at most half: 16 of 32).
+	// (intel-hibrido) Below 24 CPUs an eighth (min 2), as measured above on a 16-CPU laptop at 1-1: render 24.2-25.2 ms/frame
+	// beside 4 prefetch threads, 21.6 beside 2, 19.4 without (and 8 threads: 1-1 loading 264-300 s vs 107 s with 4). 24+ CPUs (the 9950X3D's 32): every CPU, as
+	// before. KYTY_SPARE_SMALL=0: every CPU on any CPU.
 	static uint32_t SpareThreads() {
-		return std::clamp(LocalPlatform::AllCpus(), 1u, 64u);
+		const uint32_t cpus = std::clamp(LocalPlatform::AllCpus(), 1u, 64u);
+		const char*    sw   = std::getenv("KYTY_SPARE_SMALL");
+		if (cpus >= 24 || (sw != nullptr && sw[0] == '0')) return cpus;
+		return std::max(2u, cpus / 8u);
 	}
 
 	// A recorded record's place in the prefetch's order: the oldest and the newest alternately (0, n-1, 1, n-2, ...).

@@ -1159,9 +1159,29 @@ void ApplyGameCpus() {
 	std::fflush(stdout);
 }
 
+// (intel-hibrido) Hybrid Intel (12th-14th gen, Core Ultra: one L3, no KYTY_GAME_CPUS): the shader workers' preferred CPUs
+// are the E-cores (a soft CPU set: they still spill onto the P-cores when the E-cores are busy), so the ~8-20 translators
+// leave the P-cores to the render, recording and game threads. No E-cores (every Ryzen, non-hybrid Intel): every CPU, as
+// before. KYTY_WORKERS_ECORE=0: every CPU.
+static std::vector<ULONG> ShaderWorkerCpuSets() {
+	const char* sw = std::getenv("KYTY_WORKERS_ECORE");
+	if (sw == nullptr || sw[0] != '0') {
+		DWORD_PTR process = 0, system = 0;
+		const uint64_t perf = PerformanceCpuMask();
+		if (perf != 0 && GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != 0) {
+			const uint64_t eff = static_cast<uint64_t>(process) & ~perf;
+			if (eff != 0 && (static_cast<uint64_t>(process) & perf) != 0) {
+				auto ids = CpuSetIds(eff);
+				if (!ids.empty()) return ids;
+			}
+		}
+	}
+	return CpuSetIds(0);
+}
+
 void MakeShaderWorkerThread() {
 	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-	static const std::vector<ULONG> all = CpuSetIds(0);
+	static const std::vector<ULONG> all = ShaderWorkerCpuSets();
 	if (!all.empty()) (void)SetThreadSelectedCpuSets(GetCurrentThread(), all.data(), static_cast<ULONG>(all.size()));
 	DWORD_PTR process = 0, system = 0;
 	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != 0) (void)SetThreadAffinityMask(GetCurrentThread(), process);
