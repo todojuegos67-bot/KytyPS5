@@ -55,6 +55,7 @@ struct Probe {
 	int         begin_same = -1;
 	// (tej-mismo) no-draw de ganchos solo-render; Ends sin gancho que un Begin al MISMO rendering (sin clear) deshizo
 	uint32_t    nd_port = 0, ends_open = 0, ndo_same = 0;
+	uint32_t    trips = 0, trips_at_last = 0; // (tej-barrera) End+barrera+Begin mismo rendering sin gancho (2 ndo cada uno)
 	// (tej-ids) las primeras no-draw despues de algun draw: id del vkCmd, gancho que la envolvio y draws que llevaba
 	static constexpr uint32_t kIds = 10;
 	uint32_t    ids_n = 0, ids_id[kIds] {}, ids_draws[kIds] {};
@@ -80,6 +81,13 @@ inline thread_local uint32_t    t_ends     = 0;
 inline thread_local bool        t_stack      = false;
 inline thread_local uint64_t    t_end_key    = 0;
 inline thread_local bool        t_begin_same = false;
+// (tej-barrera) End -> barrera -> Begin del MISMO rendering por la traduccion normal (no gancho) en el hilo de render (log
+// 20261129-193355-498: tras 8 de 28 draws; VERIFICA apagaba): el rendering se aprende como los de gancho (TejGancho) y
+// TejCose::Try deja de coser paquetes que empiecen en el (al coser, esa barrera no se grabaria). Pendientes hasta Try.
+inline thread_local uint32_t t_eb = 0; // 0 nada, 1 End sin gancho, 2 End + barrera
+inline thread_local uint64_t t_bar_keys[8] {};
+inline thread_local uint32_t t_bar_n = 0;
+inline std::atomic<uint64_t> g_bar_seen {0};
 #if defined(_WIN32)
 extern "C" __declspec(dllimport) unsigned short __stdcall RtlCaptureStackBackTrace(unsigned long, unsigned long, void**, unsigned long*);
 extern "C" char __ImageBase;
@@ -119,9 +127,21 @@ inline std::atomic<bool>  g_installed {false}; // (la sonda solo existe con KYTY
 	++p.calls;
 	if (cls == CDraw) {
 		if (p.draws == 0) p.lead = p.nd;
-		p.at_last = p.nd, p.ndo_at_last = p.ndo;
+		p.at_last = p.nd, p.ndo_at_last = p.ndo, p.trips_at_last = p.trips;
 	} else if (cls != CStamp) {
 		++p.nd;
+		if (t_stack && !t_who_port) { // (tej-barrera, solo el hilo de render)
+			if (cls == CEnd) t_eb = 1;
+			else if (cls == CBarrier && t_eb != 0) t_eb = 2;
+			else {
+				if (cls == CBegin && t_eb == 2 && t_begin_same && t_end_key != 0) {
+					if (t_bar_n < 8) t_bar_keys[t_bar_n++] = t_end_key;
+					++p.trips;
+					g_bar_seen.fetch_add(1, std::memory_order_relaxed);
+				}
+				t_eb = 0;
+			}
+		}
 		if (t_who_port) ++p.nd_port;
 		if (p.draws != 0 && p.ids_n < Probe::kIds) p.ids_id[p.ids_n] = id, p.ids_who[p.ids_n] = t_who, p.ids_draws[p.ids_n++] = p.draws;
 		if (!t_who_port && cls != CBegin) ++p.ndo;

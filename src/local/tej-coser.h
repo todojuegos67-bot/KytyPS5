@@ -418,7 +418,7 @@ inline void Finish(bool dcb_end) {
 		const bool solo_pares = !rp.InOrderOk() && rp.ndo_at_last == 0 && rp.nd_port == 0 && rp.ndo_same != 0;
 		if (solo_pares) ++g_vpairs;
 		g_vres  = !rp.InOrderOk() && !solo_pares ? 4 : g_rverdict == 0 ? 1 : g_rverdict == 1 ? 3 : 2;
-		if (g_vres == 4) Detail(g_vdetail, sizeof(g_vdetail), rp), g_vport_only = rp.ndo_at_last == 0;
+		if (g_vres == 4) Detail(g_vdetail, sizeof(g_vdetail), rp), g_vport_only = rp.ndo_at_last == 2 * rp.trips_at_last; // (tej-barrera: o solo End+barrera+Begin aprendidos)
 	}
 	Add(KPk);
 	Add(KDraws, l.draws);

@@ -314,6 +314,8 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	Add(CTkCompat, __rdtsc() - tc0);
 	if (!rw) return Add(MCompat), false;
 	// (tej-corte) un gancho solo-render cerro antes este rendering entre draws: al coser no correria.
+	for (uint32_t k = 0; k < TejCoser::t_bar_n; ++k) TejGancho::Learn(TejCoser::t_bar_keys[k]); // (tej-barrera)
+	TejCoser::t_bar_n = 0;
 	if (TejGancho::Full() || TejGancho::Has(TejGancho::Key(cb.CurrentRenderState())))
 		return ++TejGancho::g_refused, TejGancho::PosArm(p.coser.end_key, p.draws), Add(MHook), false;
 #ifndef KYTY_LOCAL_VULKAN_RECORDING
@@ -465,6 +467,9 @@ inline void Print(double frames, double ns_per_tick, bool b_side, double delta) 
 	            static_cast<double>(TejCoser::g_hold_wait_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
 	            static_cast<double>(TejCoser::g_hold_timeouts.exchange(0, std::memory_order_relaxed)));
 	TejGancho::PosPrint(f); // (tej-gancho-pos, solo KYTY_TECHO)
+	if (TejGancho::TechoOn())
+		std::printf("[tej-barrera] End+barrera+Begin del mismo rendering por la traduccion normal: %llu en total (renderings aprendidos, ya no se cosen)\n",
+		            static_cast<unsigned long long>(TejCoser::g_bar_seen.load(std::memory_order_relaxed)));
 }
 
 } // namespace TejCose
