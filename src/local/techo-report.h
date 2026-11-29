@@ -17,7 +17,7 @@
 #include "local/bloques-esp.h"
 #include "local/bloques-dedup.h"
 #include "local/bloques-esp2.h"
-#include "local/flip-suelta.h"
+#include "local/flip-espera.h"
 #include "local/bloques-sub.h"
 #include "local/trad1-prueba.h"
 #include "local/regs-rapido.h"
@@ -241,7 +241,7 @@ inline void Report(int64_t flip_ns, int64_t idle_ns_total) {
 		BloquesEsp::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-esp, KYTY_BLOQUES_ESP)
 		BloquesDedup::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-dedup, KYTY_BLOQUES_DEDUP)
 		BloquesEsp2::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-esp2, KYTY_BLOQUES_ESP2)
-		FlipSuelta::Window(wall_ms / n, n * 1e3 / wall_ms, n, keep); // (flip-suelta: A/B sobre el fotograma)
+		FlipEspera::Window(n); // (flip-espera: medida)
 		BloquesSub::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc * 1e6); // (bloques-sub, KYTY_BLOQUES_SUB)
 		ProtLoteAb::Window(busy, n * 1e3 / wall_ms, n, keep);     // (prot-lote-ab, KYTY_PROT_LOTE)
 		Trad1Prueba::Window(busy, n, keep);                      // (trad1-prueba, KYTY_TRAD1_PRUEBA)

@@ -1,3 +1,4 @@
+#include "local/flip-espera.h" // (flip-espera, KYTY_TECHO)
 #include "local/tej-lag.h" // (tej-sinmutex)
 #include "local/techo-faltas.h" // (sync1, KYTY_TECHO)
 #include "local/skip-shader.h"
@@ -4643,10 +4644,13 @@ bool CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 }
 
 void CommandProcessor::WaitFlipDone(uint32_t video_out_handle, uint32_t display_buffer_index) {
+	FlipEspera::Clock clock; // (flip-espera, solo TECHO)
 	BufferFlush();
+	const uint64_t flush_us = clock.on ? clock.Lap() : 0;
 
 	m_renderer.GetVideoOut().WaitFlipDone(static_cast<int>(video_out_handle),
 	                                      static_cast<int>(display_buffer_index));
+	if (clock.on) FlipEspera::Note(flush_us, clock.Lap());
 }
 
 // (parpadeo7) KYTY_PARPADEO7=1 (local/parpadeo7.h): a label written with 1 as data. When it is an XPR culling label of a
