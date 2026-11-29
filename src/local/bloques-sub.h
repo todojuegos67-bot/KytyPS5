@@ -37,9 +37,23 @@ enum Cell : uint32_t {
 	NGather,
 	// (emision de dispatches de tabla) binds del mismo pipeline / set que el anterior en el mismo command buffer
 	NDispBinds, NDispSamePipe, NDispSameSet,
+	// (eval-repite) evaluaciones con el mismo programa y los mismos datos de usuario que una anterior del fotograma / la ultima
+	NEvRepFrame, NEvRepLast,
 	NCells
 };
 inline void Count(Cell c, uint64_t v = 1) { Reent::Add<Tag, NCells>(c, v); }
+// (eval-repite, solo TECHO) clave = par + datos de usuario de cada etapa; tabla directa de 4096 por hilo con el fotograma.
+inline void NoteEvalKey(uint64_t key, uint64_t frame) {
+	struct E {
+		uint64_t key = 0, frame = ~0ull;
+	};
+	thread_local E      t[4096];
+	thread_local uint64_t last = 0;
+	auto&                 e    = t[(key * 0x9e3779b97f4a7c15ull) >> 52];
+	if (e.key == key && e.frame == frame) Count(NEvRepFrame);
+	if (key == last) Count(NEvRepLast);
+	e = {key, frame}, last = key;
+}
 
 // Muestreo: 1 de cada 8 usos (por hilo), solo con KYTY_TECHO=1.
 [[nodiscard]] inline bool Sample(Cell c) {
@@ -134,6 +148,7 @@ inline void Window(double busy_ms, double fps, double frames, bool keep, double 
 	            pf(NDispSamePipe), pf(NDispSameSet));
 	std::printf(" | copia-anillo por: rol %.0f observacion %.0f cpu %.0f gpu %.0f", pf(NRcOwn), pf(NRcObservation),
 	            pf(NRcCpu), pf(NRcGpu));
+	std::printf(" | evaluar repetida (mismo par y datos de usuario): en el fotograma %.0f, la anterior %.0f", pf(NEvRepFrame), pf(NEvRepLast));
 	std::printf("\n");
 	std::fflush(stdout);
 }

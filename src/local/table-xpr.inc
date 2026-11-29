@@ -1336,6 +1336,11 @@ void GpuReadProbePrint() {
 
 bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
 	BloquesSub::CountedTimer sub_ev(BloquesSub::YEvTotal, BloquesSub::NEvTotal); // (bloques-sub, solo TECHO)
+	if (Techo::On()) { // (eval-repite) cuantas evaluaciones repiten par y datos de usuario (techo de una memo por draw)
+		uint64_t k = reinterpret_cast<uint64_t>(&pair);
+		for (const auto& u: user_data) k = XXH3_64bits_withSeed(u.data(), u.size() * sizeof(uint32_t), k);
+		BloquesSub::NoteEvalKey(k | 1, m_context.FrameNumber());
+	}
 	auto&      table     = OwnTable();
 	const auto stages    = pair.programs[1] != nullptr ? 2u : 1u;
 	auto&      resources = m_context.GetGpuResources();
