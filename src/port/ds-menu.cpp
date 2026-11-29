@@ -5194,6 +5194,38 @@ void LauncherControls(Settings& s) {
 	BoxEnd();
 }
 
+// (calidad-general) La calidad general: una lista (Extremo .. Muy bajo; Rendimiento = el modo rendimiento de PS5, por
+// defecto) que pone todos los ajustes graficos del port y el reescalado; y "Equipo modesto" (4 GB / 4 nucleos 8 hilos):
+// Muy bajo, 30 FPS con frame generation x2 fija (como el Modo Souls ligero) y presupuesto de VRAM de 4 GB.
+void LauncherCalidad(Settings& s) {
+	BoxBegin("Calidad general");
+	ImGui::BeginDisabled(s.equipo_modesto);
+	std::string level = s.calidad;
+	if (LChoice("Calidad", kCalidades, kCalidadCount, level,
+	            "Pone de una vez texturas, distancia, sombras, detalle, reflejos, IBL, teselado, filtrado, efectos y la resolución 3D "
+	            "(con tu reescalador). Cine y Rendimiento son los modos de la PS5; cada nivel de abajo gasta menos que el de arriba."))
+		ApplyQualityPreset(&s, level);
+	ImGui::EndDisabled();
+	{
+		const float y  = RowY();
+		bool        on = s.equipo_modesto;
+		if (LCheck(y, "Equipo modesto (gráfica de 4 GB, CPU de 4 núcleos / 8 hilos)", on,
+		           "Calidad Muy bajo, el juego a 30 FPS con frame generation x2 siempre puesta (no se puede quitar con este modo), "
+		           "esperas para CPUs de 4 núcleos y la memoria de vídeo limitada a 4 GB.")) {
+			s.equipo_modesto = on;
+			if (on) {
+				ApplyQualityPreset(&s, "muy-bajo");
+				s.souls_mode = "ligero"; // (FixedFg: AMD x2 at 30, the frame generation rows locked)
+			} else {
+				s.souls_mode = "ninguno";
+				ApplyQualityPreset(&s, "rendimiento");
+			}
+		}
+		RowEnd(y);
+	}
+	BoxEnd();
+}
+
 // (ds-pc-port9) Modos Souls (Launcher-souls.ps1's group): one at most; choosing one applies its preset (ApplyPreset:
 // the graphics, the upscaler and every ray tracing row to No); unticking it goes back to Maximo.
 void LauncherSoulsModes(Settings& s) {
@@ -6992,6 +7024,7 @@ void DrawLauncher(float width, float height) {
 				if (limit != 0 && limit < 48 && !PagefileConfigured()) SetBigPagefile();
 			}
 		}
+		LauncherCalidad(s); // (calidad-general)
 		LauncherSoulsModes(s);
 		LauncherImage(s);
 		LauncherFrameGen(s);

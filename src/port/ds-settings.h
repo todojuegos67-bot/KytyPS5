@@ -156,6 +156,11 @@ struct Settings {
 	// (sim-equipo, 11-29) Pruebas: "real" o los hilos de CPU (8/12/16 -> KYTY_SIM_CPUS), GB de RAM (8/16 ->
 	// KYTY_SIMULATE_RAM_MB, lastre de RAM bloqueada) (la VRAM: simular_vram_8gb / simular_vram_6gb).
 	std::string sim_cpu = "real", sim_ram = "real";
+	// (calidad-general) calidad_general: extremo, ultra, cine, rendimiento (default), optimizado, bajo, muy-bajo: the
+	// launcher's general quality list (ApplyQualityPreset). equipo_modesto: graphics of 4 GB and CPUs of 4 cores / 8
+	// threads (the 4-core waits, a 4 GB video memory budget, Muy bajo, 30 fps with frame generation x2 fixed).
+	std::string calidad = "rendimiento";
+	bool        equipo_modesto = false;
 	[[nodiscard]] bool SimActive() const { return sim_cpu != "real" || sim_ram != "real" || simulate_vram6; }
 	bool        all_ccds = false;
 	bool        shader_turbo = true; // (ds-pc-port37) carga_shaders_maxima: the in-game shader prefetch and warmup on every CPU thread
@@ -337,6 +342,11 @@ bool NeedsRestart(const Settings& launched, const Settings& now);
 
 // The launcher's presets (Set-PresetLight / Max / Ultra / Extreme and Souls equilibrado) on the graphics settings.
 void ApplyPreset(Settings* settings, const std::string& preset); // ligero, maximo, equilibrado, ultra, extremo, low
+// (calidad-general) The general quality list: every graphics field the port has (the game's own settings it writes
+// on the convar line / live, and the emulator's), and the 3D's size through the upscaler the user has. Logged.
+extern const Choice kCalidades[];
+extern const int    kCalidadCount;
+void ApplyQualityPreset(Settings* settings, const std::string& level);
 // (10-26) Choosing any Souls mode: every ray tracing row to No.
 void RtAllOff(Settings* settings);
 // Souls ligero / equilibrado / PC low profile: frame generation fixed at AMD x2, the game at 30 / 45 / 30.

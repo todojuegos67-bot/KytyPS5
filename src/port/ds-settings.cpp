@@ -306,6 +306,8 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	boo("simular_vram_8gb", s->simulate_vram8);
 	// (sim-equipo) The test module; the old switch counts as VRAM 8 GB. Bad values: "real".
 	str("sim_cpu", s->sim_cpu);
+	str("calidad_general", s->calidad);
+	boo("equipo_modesto", s->equipo_modesto);
 	str("sim_ram", s->sim_ram);
 	if (s->sim_cpu != "8" && s->sim_cpu != "12" && s->sim_cpu != "16") s->sim_cpu = "real";
 	if (s->sim_ram != "8" && s->sim_ram != "16") s->sim_ram = "real";
@@ -552,6 +554,8 @@ std::string SettingsText(const Settings& s) {
 	  << "simular_vram_8gb=" << b(s.simulate_vram8) << "\n"
 	  << "; MODO DE PRUEBA: simular un PC pequeno. real = tu PC; sim_cpu 8/12/16 hilos, sim_ram 8/16 GB; grafica de 6 GB (como simular_vram_8gb)\n"
 	  << "sim_cpu=" << s.sim_cpu << "\n"
+	  << "calidad_general=" << s.calidad << "\n"
+	  << "equipo_modesto=" << b(s.equipo_modesto) << "\n"
 	  << "sim_ram=" << s.sim_ram << "\n"
 	  << "simular_vram_6gb=" << b(s.simulate_vram6) << "\n"
 	  << "; Ryzen con dos CCD: 0 = el juego en el CCD con más cache L3 (más rápido); 1 = todos los núcleos\n"
@@ -959,6 +963,19 @@ uint32_t RandoSalaKey(int seed, int difficulty, bool cross) {
 LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const PcInfo& pc) {
 	Settings retired = s_in;
 	RetireOldRt(&retired); // (rtq2) a preset applied in this session may have set an old RT option
+	// (calidad-general) KYTY_PRESET=<extremo..muy-bajo|modesto>: the measurement mode (each preset in the same place,
+	// standing still): this launch with that preset, settings.ini untouched.
+	if (const char* preset = std::getenv("KYTY_PRESET"); preset != nullptr && *preset != '\0') {
+		if (std::strcmp(preset, "modesto") == 0) retired.equipo_modesto = true;
+		else ApplyQualityPreset(&retired, preset);
+		std::printf("[calidad] KYTY_PRESET=%s: modo de medida (settings.ini sin cambios)\n", preset);
+	}
+	// (calidad-general) Equipo modesto (4 GB, 4 cores / 8 threads): Muy bajo, 30 fps with frame generation x2 fixed
+	// (Modo Souls ligero's: FixedFg, AMD x2 on every GPU), the 4-core waits forced and a 4 GB video memory budget.
+	if (retired.equipo_modesto) {
+		retired.souls_mode = "ligero";
+		ApplyQualityPreset(&retired, "muy-bajo");
+	}
 	const Settings& s = retired;
 	LaunchPlan plan;
 	Env        env;
@@ -1770,6 +1787,11 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		if (s.extra.find(std::string(key) + "=") == std::string::npos) env.Set(key, value);
 	};
 	env.Set("KYTY_SIMULATE_VRAM_MB", s.simulate_vram8 ? "8192" : s.simulate_vram6 ? "6144" : ""); // (as the release; sim-vram6: 6144)
+	if (s.equipo_modesto) { // (calidad-general) the 4-core waits (pocas-cpus.h) and a 4 GB budget for the caches
+		sim_set("KYTY_ESPERA_DORMIR", "1");
+		sim_set("KYTY_VRAM_BUDGET_MB", "3584");
+		std::printf("[calidad] equipo modesto: Muy bajo, 30 fps + frame generation x2 fija, esperas de 4 nucleos, VRAM 3584 MiB\n");
+	}
 	sim_set("KYTY_SIM_CPUS", s.sim_cpu == "real" ? "" : s.sim_cpu);
 	sim_set("KYTY_SIMULATE_RAM_MB", s.sim_ram == "8" ? "8192" : s.sim_ram == "16" ? "16384" : "");
 	env.Set("KYTY_UNLOCK_30", "0");
@@ -1869,6 +1891,88 @@ void RtAllOff(Settings* s) {
 	s->path_tracing = "0"; // (pt1)
 	s->refl_stable = s->shadow_rtx = s->ao_rtx = "0"; // (rtx1)
 	s->lens_flare = false;
+}
+
+// (calidad-general) Each level below the one above it in what costs GPU / CPU. The values are the port's own levels,
+// which write the game's convars of the render-config object q[eboot+0x26d22f0] (registrations FUN_009260b0 /
+// FUN_00431500 / FUN_00450a20 / FUN_00958700; read every frame: Distancia +0xc54 FUN_00a11940, Teselado +0x994
+// FUN_00a2a8a0, SSR +0x798..+0x7a7 FUN_00933d80, AA +0xab0..+0xac8 TemporalAA FUN_009e8800, sun shadow splits by
+// CascadedShadows 0xa11220, IBL: the four kRTT_SpecularIBL targets of FUN_00917c30) and the emulator's (textures,
+// filtering, LOD bias). Rendimiento and Cine are the PS5's own modes: Rendimiento = display mode 3 (the 3D at
+// 2560x1440 for a 3840x2160 output, ratio 1.5; detail "alto" = the performance config's IBL HalfX and tessellation
+// 8 / 0.04 / 12 / 3), Cine = display mode 4 (the 3D at the output's size; "muy-alto" = the cinematic config's IBL Full,
+// tessellation 18 / 0.02 / 15 / 3, 2 cascades to 250 m) (FUN_0090a600's mode tables; ds-settings.cpp's detail table).
+const Choice kCalidades[] = {{"extremo", "Extremo"}, {"ultra", "Ultra"}, {"cine", "Cine (modo cinematográfico de PS5)"},
+                             {"rendimiento", "Rendimiento (modo rendimiento de PS5)"}, {"optimizado", "Optimizado"},
+                             {"bajo", "Bajo"}, {"muy-bajo", "Muy bajo"}};
+const int    kCalidadCount = 7;
+
+void ApplyQualityPreset(Settings* s, const std::string& level) {
+	struct Q {
+		const char* id;
+		const char* tex;   // texture_reduce
+		const char* dist;  // quality (r_forceViewportHeightForPixelSizeCalc)
+		const char* sha;   // shadows (sun distance, ambient / spot / contact)
+		const char* det;   // detail (cascades, splits, contact, SSR at Ultra)
+		const char* refl;  // reflections (SSR iterations / ray / cutoff)
+		const char* fade;  // object fade
+		const char* aa;    // TAA sharpening
+		const char* ibl;   // IBL resolution
+		const char* tess;  // tessellation
+		bool        af16;
+		const char* texsharp;
+		double      ratio; // the upscaler's (3D = output / ratio)
+		bool        effects;
+	};
+	static const Q q[] = {
+	    {"extremo", "0", "standard", "maximo", "ultra", "ultra", "ultra", "ultra", "completa", "extremo", true, "2", 1.0, true},
+	    {"ultra", "0", "standard", "maximo", "ultra", "ultra", "ultra", "alto", "completa", "ultra", true, "1", 1.0, true},
+	    {"cine", "0", "standard", "maximo", "muy-alto", "alto", "alto", "normal", "completa", "alto", false, "0", 1.0, true},
+	    {"rendimiento", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "mitad", "medio", false, "0", 1.5, true},
+	    {"optimizado", "1", "high", "alto", "normal", "normal", "normal", "normal", "mitad", "optimizado", false, "0", 1.72, true},
+	    {"bajo", "o", "low", "medio", "optimizado", "optimizado", "optimizado", "normal", "mitad", "bajo", false, "0", 2.0, true},
+	    {"muy-bajo", "2", "lowest", "bajo", "bajo", "bajo", "bajo", "normal", "mitad", "bajo", false, "0", 3.0, false},
+	};
+	const Q* p = nullptr;
+	for (const auto& x: q)
+		if (level == x.id) p = &x;
+	if (p == nullptr) return;
+	s->calidad           = p->id;
+	s->texture_reduce    = p->tex;
+	s->quality           = p->dist;
+	s->shadows           = p->sha;
+	s->detail            = p->det;
+	s->reflections       = p->refl;
+	s->object_fade       = p->fade;
+	s->aa_sharp          = p->aa;
+	s->ibl               = p->ibl;
+	s->tess              = p->tess;
+	s->af16              = p->af16;
+	s->texture_sharpness = p->texsharp;
+	s->bloom = s->vignette = s->eye_adapt = true;
+	s->motion_blur = s->dof = p->effects;
+	s->game_settings = "gs_spot=1"; // (as every preset: the game's settings at their defaults, torch shadows off)
+	// The 3D's size: the upscaler the user has (its family), the preset of the nearest ratio; no upscaler: FSR 3.1
+	// (every GPU) below Cine, the game's own at Cine and above.
+	std::string family = s->res.substr(0, s->res.find('-'));
+	if (family != "dlss" && family != "xess" && family != "fsr" && family != "fsr4") family = p->ratio > 1.0 ? "fsr" : "";
+	if (family.empty()) {
+		s->res = "nativo";
+	} else {
+		double best = 1e9;
+		for (int i = 0; i < kResModeCount; i++) {
+			if (std::strcmp(kResModes[i].upscaler, family.c_str()) != 0 || std::strstr(kResModes[i].id, "dinamico") != nullptr ||
+			    std::strstr(kResModes[i].id, "900") != nullptr)
+				continue;
+			const double d = std::fabs(kResModes[i].value - p->ratio);
+			if (d < best) best = d, s->res = kResModes[i].id;
+		}
+	}
+	std::printf("[calidad] %s: texturas %s, distancia %s, sombras %s, detalle %s, reflejos %s, desvanecimiento %s, AA %s, IBL %s, "
+	            "teselado %s, filtrado x16 %s, texturas nitidas %s, reescalado %s (3D = salida / %.2f), efectos %s\n",
+	            p->id, p->tex, p->dist, p->sha, p->det, p->refl, p->fade, p->aa, p->ibl, p->tess, p->af16 ? "si" : "no", p->texsharp,
+	            s->res.c_str(), p->ratio, p->effects ? "todos" : "sin desenfoque ni profundidad de campo");
+	std::fflush(stdout);
 }
 
 void ApplyPreset(Settings* s, const std::string& preset) {
