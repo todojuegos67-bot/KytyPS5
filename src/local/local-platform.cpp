@@ -1,7 +1,9 @@
 #include "local-platform.h"
 #include "guest-lazy-commit.h"
+#include "sim-cpus.h" // (sim-cpus)
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -1138,6 +1140,13 @@ static std::vector<ULONG> CpuSetIds(uint64_t mask) {
 }
 
 uint32_t AllCpus() {
+	if (const int sim = SimCpus::N(); sim != 0) { // (sim-cpus: the simulated CPU's, as many as the mask holds)
+		DWORD_PTR process = 0, system = 0;
+		if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != 0) {
+			const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(system), sim);
+			if (m != 0) return static_cast<uint32_t>(std::popcount(m));
+		}
+	}
 	const DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
 	return n != 0 ? static_cast<uint32_t>(n) : std::max(1u, std::thread::hardware_concurrency());
 }
@@ -1147,6 +1156,15 @@ void ApplyGameCpus() {
 	if (list == nullptr || *list == '\0') return;
 	DWORD_PTR process = 0, system = 0;
 	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) == 0) return;
+	if (const int sim = SimCpus::N(); sim != 0) { // (sim-cpus: never wider than the simulated CPU)
+		if (const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(system), sim); m != 0) {
+			system = static_cast<DWORD_PTR>(m);
+			(void)SetProcessAffinityMask(GetCurrentProcess(), system);
+			std::printf("[sim-cpus] KYTY_SIM_CPUS=%d: proceso en la mascara 0x%llx (%u nucleos fisicos)\n", sim,
+			            static_cast<unsigned long long>(m), PhysicalCoresInAffinity());
+			std::fflush(stdout);
+		}
+	}
 	const uint64_t game = CpuListMask(list) & system;
 	if (game == 0) return;
 	const auto ids = CpuSetIds(game);
@@ -2081,13 +2099,18 @@ CommitUse SystemCommit() {
 	return {static_cast<uint64_t>(info.CommitTotal) * info.PageSize, static_cast<uint64_t>(info.CommitLimit) * info.PageSize};
 }
 
+static std::atomic<uint64_t> g_ram_ballast_bytes {0}; // (sim-ram2)
 MemoryUse ProcessMemory() {
 	PROCESS_MEMORY_COUNTERS_EX counters {};
 	counters.cb = sizeof(counters);
 	if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
 	                            sizeof(counters)) == 0)
 		return {};
-	return {counters.PrivateUsage, counters.WorkingSetSize};
+	// (sim-ram2) Log 20261129-212220-660: 16 GB simulated on 64 GB, 48640 MiB of ballast counted as the game's
+	// (private 50646, working set 50307 MiB) -> "RAM simulada agotada" at start. The ballast is left out here.
+	const uint64_t ballast = g_ram_ballast_bytes.load(std::memory_order_relaxed);
+	const uint64_t priv    = counters.PrivateUsage, ws = counters.WorkingSetSize;
+	return {priv - std::min<uint64_t>(priv, ballast), ws - std::min<uint64_t>(ws, ballast)};
 }
 
 // Tagged commit (local-platform.h MemoryTag): totals per tag, and the live C++ new blocks of 1 MiB or more (in
@@ -2114,6 +2137,22 @@ inline size_t Hash(uint64_t address) {
 
 static std::atomic<uint64_t> g_simulation_ballast {0};
 void SetSimulationBallast(uint64_t bytes) { g_simulation_ballast = bytes; }
+void SetRamBallast(uint64_t bytes) { g_ram_ballast_bytes = bytes; }
+uint64_t RamBallastBytes() { return g_ram_ballast_bytes.load(std::memory_order_relaxed); }
+static std::atomic<uint64_t> g_ram_ballast_blocks[1024] {}; // (sim-ram3: at most 256 GiB in 256 MiB blocks)
+static std::atomic<uint32_t> g_ram_ballast_block_count {0};
+void RegisterRamBallastBlock(uint64_t base) {
+	const uint32_t i = g_ram_ballast_block_count.load(std::memory_order_relaxed);
+	if (i >= 1024) return;
+	g_ram_ballast_blocks[i].store(base, std::memory_order_relaxed);
+	g_ram_ballast_block_count.store(i + 1, std::memory_order_release);
+}
+bool IsRamBallast(uint64_t allocation_base) {
+	const uint32_t n = g_ram_ballast_block_count.load(std::memory_order_acquire);
+	for (uint32_t i = 0; i < n; i++)
+		if (g_ram_ballast_blocks[i].load(std::memory_order_relaxed) == allocation_base) return true;
+	return false;
+}
 uint64_t SimulationBallast() { return g_simulation_ballast.load(); }
 
 bool MemoryTagsEnabled() {
@@ -3483,6 +3522,10 @@ bool TrimWorkingSetTo(uint64_t, uint64_t) { return false; }
 void ResidentSettle(uint64_t, uint32_t, int64_t) {}
 void StartMemoryBreakdown() {}
 void SetSimulationBallast(uint64_t) {}
+void SetRamBallast(uint64_t) {}
+uint64_t RamBallastBytes() { return 0; }
+void RegisterRamBallastBlock(uint64_t) {}
+bool IsRamBallast(uint64_t) { return false; }
 uint64_t SimulationBallast() { return 0; }
 bool MemoryTagsEnabled() { return false; }
 void MemoryTagAdd(int, int64_t, int64_t) {}

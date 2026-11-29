@@ -29,6 +29,11 @@ struct ResMode {
 extern const ResMode kResModes[];
 extern const int     kResModeCount;
 extern const Choice  kSharpness[];
+// (sim-equipo, 11-29) Pruebas: simular un PC pequeno (sim_cpu / sim_ram de settings.ini).
+extern const Choice  kSimCpu[];
+extern const int     kSimCpuCount;
+extern const Choice  kSimRam[];
+extern const int     kSimRamCount;
 extern const int     kSharpnessCount;
 extern const Choice  kDlssPresets[];
 extern const int     kDlssPresetCount;
@@ -147,6 +152,11 @@ struct Settings {
 	std::string quality = "standard";
 	std::string texture_reduce = "0";
 	bool        simulate_vram8 = false;
+	bool        simulate_vram6 = false; // (sim-vram6) simular_vram_6gb: as simulate_vram8 with KYTY_SIMULATE_VRAM_MB=6144
+	// (sim-equipo, 11-29) Pruebas: "real" o los hilos de CPU (8/12/16 -> KYTY_SIM_CPUS), GB de RAM (8/16 ->
+	// KYTY_SIMULATE_RAM_MB, lastre de RAM bloqueada) (la VRAM: simular_vram_8gb / simular_vram_6gb).
+	std::string sim_cpu = "real", sim_ram = "real";
+	[[nodiscard]] bool SimActive() const { return sim_cpu != "real" || sim_ram != "real" || simulate_vram6; }
 	bool        all_ccds = false;
 	bool        shader_turbo = true; // (ds-pc-port37) carga_shaders_maxima: the in-game shader prefetch and warmup on every CPU thread
 	std::string precompile_threads = "preguntar"; // (ds-pc-port13) todos (every CPU thread), relajado, preguntar (ask first)

@@ -51,6 +51,7 @@
 #include <vector>
 
 #include "stb_image.h"
+#include "local/sim-cpus.h" // (sim-cpus: KYTY_SIM_CPUS)
 #include "local/tiron6-seeds.h" // (tiron6 v2: the compute pipelines' bar on this splash)
 
 namespace fs = std::filesystem;
@@ -1050,6 +1051,7 @@ void StartMetricsWindow(const fs::path& root, const Port::Settings& s, const Por
 	                       L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
 	                       script.wstring() + L"\" -LogDir \"" + (root / L"logs").wstring() + L"\" -Proceso \"Demon's Souls\"";
 	if (s.simulate_vram8) command += L" -VramMB 8192";
+	else if (s.simulate_vram6) command += L" -VramMB 6144"; // (sim-vram6)
 	if (s.simulate_ram16) command += L" -RamGB 16"; // (11-12) the RAM ballast held is left out
 	STARTUPINFOW        si {};
 	PROCESS_INFORMATION pi {};
@@ -1442,6 +1444,14 @@ int main(int argc, char* argv[]) {
 	if (const int helper = Port::Update::HelperMain(0, nullptr); helper >= 0) return helper;
 	// (online5) "Demon's Souls.exe" --servidor: the online server only (TCP 31413 + 31415, UDP 3758; icon by the clock).
 	if (Port::Online::IsServerCommand(argc, argv)) return Port::Online::ServerMain(argc, argv);
+	// (sim-cpus) KYTY_SIM_CPUS=<n>: this process and every child on the first n CPUs, before anything counts them.
+	if (const int sim = SimCpus::N(); sim != 0) {
+		DWORD_PTR own = 0, all = 0;
+		if (GetProcessAffinityMask(GetCurrentProcess(), &own, &all) != 0) {
+			const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(all), sim);
+			if (m != 0) (void)SetProcessAffinityMask(GetCurrentProcess(), static_cast<DWORD_PTR>(m));
+		}
+	}
 	g_exe               = ExePath();
 	const fs::path root = g_exe.parent_path();
 	SetCurrentDirectoryW(root.c_str());
@@ -1591,6 +1601,13 @@ int main(int argc, char* argv[]) {
 	// CPU affinity (run-windows.ps1): every CPU, or the one L3 cache's of a CPU with several (the 3D V-Cache CCD).
 	DWORD_PTR process_mask = 0, system_mask = 0;
 	GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask);
+	if (const int sim = SimCpus::N(); sim != 0) { // (sim-cpus: the simulated CPU is all the game sees)
+		const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(system_mask), sim);
+		if (m != 0) {
+			process_mask = system_mask = static_cast<DWORD_PTR>(m);
+			(void)SetProcessAffinityMask(GetCurrentProcess(), system_mask); // (children inherit it)
+		}
+	}
 	const auto cpu_mask = [&]() {
 		uint64_t m = system_mask;
 		if (!settings.all_ccds)
@@ -1617,7 +1634,7 @@ int main(int argc, char* argv[]) {
 		phase_at = now;
 	};
 	// (ds-pc-port47) Shader preparation on every CPU of the PC, without the game's V-Cache affinity.
-	const int all_cpus = std::max(1, static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
+	const int all_cpus = std::max(1, static_cast<int>(SimCpus::Logical(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)))); // (sim-cpus2)
 	if (IsGame(settings.game)) PrepareShaders(root, settings.game, param, 0, all_cpus);
 	phase_done("preparar shaders (1/3-3/3)");
 	{

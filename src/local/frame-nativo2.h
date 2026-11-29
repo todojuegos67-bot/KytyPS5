@@ -16,6 +16,7 @@
 // por arena. En PS5 la GPU tambien lee esta memoria en vivo: el juego solo reutiliza tras esperar sus etiquetas de fin
 // de GPU. Por eso, con un arena importado, las etiquetas de fin (EOP/RELEASE_MEM a memoria) se escriben al COMPLETAR
 // la GPU de verdad (P7 C5, DeferLabelWrite) y no al traducir: el juego no reescribe antes de que Vulkan lo haya leido.
+#include "local/espera-giro.h" // (espera-giro)
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -172,7 +173,9 @@ inline void CollectFreed(uint64_t parent, uint64_t key) noexcept {
 	const auto rd   = [](uint64_t a) { return *reinterpret_cast<const volatile uint64_t*>(a); };
 	auto*      lock = reinterpret_cast<std::atomic<int64_t>*>(rd(parent + 0x80));
 	if (lock != nullptr) {
-		for (int64_t z = 0; !lock->compare_exchange_weak(z, -1, std::memory_order_acquire); z = 0) _mm_pause();
+		uint32_t v = 0; // (espera-giro)
+		for (int64_t z = 0; !lock->compare_exchange_weak(z, -1, std::memory_order_acquire); z = 0)
+			if (EsperaGiro::On()) EsperaGiro::Paso(v); else _mm_pause();
 	}
 	std::vector<std::pair<uint64_t, uint64_t>> out;
 	const uint64_t used = rd(parent + 0x728);
@@ -628,7 +631,9 @@ inline void Release(const Held& h) noexcept {
 	const auto rd   = [](uint64_t a) { return *reinterpret_cast<const volatile uint64_t*>(a); };
 	auto*      lock = reinterpret_cast<std::atomic<int64_t>*>(rd(h.parent + 0x80));
 	if (lock != nullptr) {
-		for (int64_t z = 0; !lock->compare_exchange_weak(z, -1, std::memory_order_acquire); z = 0) _mm_pause();
+		uint32_t v = 0; // (espera-giro)
+		for (int64_t z = 0; !lock->compare_exchange_weak(z, -1, std::memory_order_acquire); z = 0)
+			if (EsperaGiro::On()) EsperaGiro::Paso(v); else _mm_pause();
 	}
 	bool           found = false;
 	const uint64_t heads = h.parent + 0x518;

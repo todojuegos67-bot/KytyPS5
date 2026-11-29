@@ -60,6 +60,12 @@ const ResMode kResModes[] = {
 };
 const int kResModeCount = static_cast<int>(sizeof(kResModes) / sizeof(kResModes[0]));
 
+// (sim-equipo) The test module's choices (Opciones avanzadas > Simular equipo pequeno).
+const Choice kSimCpu[]  = {{"real", "CPU: la real"}, {"8", "CPU: 8 hilos (4 nucleos)"}, {"12", "CPU: 12 hilos (6 nucleos)"},
+                           {"16", "CPU: 16 hilos (8 nucleos)"}};
+const int    kSimCpuCount  = 4;
+const Choice kSimRam[]  = {{"real", "RAM: la real"}, {"8", "RAM: 8 GB"}, {"16", "RAM: 16 GB"}};
+const int    kSimRamCount  = 3;
 const Choice kSharpness[] = {{"auto", "Nitidez: auto"}, {"0", "Nitidez: 0"}, {"0.25", "Nitidez: 25%"}, {"0.5", "Nitidez: 50%"}, {"0.75", "Nitidez: 75%"}, {"1", "Nitidez: 100%"}};
 const int    kSharpnessCount = 6;
 const Choice kDlssPresets[] = {{"auto", "DLSS auto"}, {"K", "DLSS 4 (K)"}, {"L", "DLSS 4.5 (L)"}, {"M", "DLSS 4.5 (M)"}};
@@ -298,6 +304,15 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("calidad", s->quality);
 	str("reducir_texturas", s->texture_reduce);
 	boo("simular_vram_8gb", s->simulate_vram8);
+	// (sim-equipo) The test module; the old switch counts as VRAM 8 GB. Bad values: "real".
+	str("sim_cpu", s->sim_cpu);
+	str("sim_ram", s->sim_ram);
+	if (s->sim_cpu != "8" && s->sim_cpu != "12" && s->sim_cpu != "16") s->sim_cpu = "real";
+	if (s->sim_ram != "8" && s->sim_ram != "16") s->sim_ram = "real";
+	boo("simular_vram_6gb", s->simulate_vram6); // (sim-vram6)
+	if (s->simulate_vram8) s->simulate_vram6 = false; // (8 GB wins: as the release)
+	// (sim-equipo) Before Cpu5::Get below: the CPU it counts is the simulated one (sim-cpus.h).
+	if (s->sim_cpu != "real") _putenv_s("KYTY_SIM_CPUS", s->sim_cpu.c_str());
 	// (11-14) Option back in the launcher (Simular gráfica de 8 GB, pruebas): the file's value counts.
 	boo("todos_los_ccd", s->all_ccds);
 	boo("carga_shaders_maxima", s->shader_turbo);
@@ -310,6 +325,13 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	num("vibracion_fuerza", s->rumble_gain);
 	num("volumen_general", s->volume);
 	str("extra", s->extra);
+	// (sim-cpus) KYTY_SIM_CPUS in extra=: into the process now, before Cpu5::Get below and ds-main's affinity.
+	if (const std::string key = "KYTY_SIM_CPUS="; s->extra.find(key) != std::string::npos) {
+		const auto at  = s->extra.find(key) + key.size();
+		const auto end = s->extra.find(';', at);
+		const auto val = Trim(s->extra.substr(at, end == std::string::npos ? std::string::npos : end - at));
+		_putenv_s("KYTY_SIM_CPUS", val.c_str());
+	}
 	boo("multijugador", s->multiplayer);
 	str("multijugador_servidor", s->online_server);
 	if (s->online_server.empty()) s->online_server = "127.0.0.1";
@@ -528,6 +550,10 @@ std::string SettingsText(const Settings& s) {
 	  << "; Pruebas: el juego como en un PC de 16 GB de RAM / con una gráfica de 8 GB\n"
 	  << "simular_ram_16gb=" << b(s.simulate_ram16) << "\n"
 	  << "simular_vram_8gb=" << b(s.simulate_vram8) << "\n"
+	  << "; MODO DE PRUEBA: simular un PC pequeno. real = tu PC; sim_cpu 8/12/16 hilos, sim_ram 8/16 GB; grafica de 6 GB (como simular_vram_8gb)\n"
+	  << "sim_cpu=" << s.sim_cpu << "\n"
+	  << "sim_ram=" << s.sim_ram << "\n"
+	  << "simular_vram_6gb=" << b(s.simulate_vram6) << "\n"
 	  << "; Ryzen con dos CCD: 0 = el juego en el CCD con más cache L3 (más rápido); 1 = todos los núcleos\n"
 	  << "todos_los_ccd=" << b(s.all_ccds) << "\n"
 	  << "; Carga de shaders al máximo: la preparacion de shaders del juego con todos los hilos de la CPU (1) o con pocos (0)\n"
@@ -815,6 +841,7 @@ bool LowRam(const Settings& s, const PcInfo& pc) {
 	// (picos3) On by itself on a PC of 20 GB or less: without it a 16 GB PC got no 6 GB kept in RAM (KYTY_RESIDENT_MB) and
 	// Windows paged the game's memory out while playing - 100-450 ms frames reading it back (backing_read).
 	if (pc.ram_gb > 0 && pc.ram_gb <= 20) return true;
+	if (s.sim_ram == "8" || s.sim_ram == "16") return true; // (sim-ram4) the simulated PC gets the launcher's low-RAM profile too (log 20261129-221904: ring 768 MiB, PREFETCH 3072)
 	return s.simulate_ram16 || s.ram16_boost; // (port28) usable on any PC (off by default; Optimizar turns it on at 20 GB or less)
 }
 
@@ -1423,7 +1450,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	env.Set("KYTY_SCENE_WARMUP", "");
 	env.Set("KYTY_STATIC_WARMUP", "");
 	env.Set("KYTY_SHADER_PREFETCH_THREADS", "");
-	env.Set("KYTY_SHADER_WARMUP_THREADS", std::to_string(std::clamp(std::thread::hardware_concurrency(), 1u, 64u))); // (ds-pc-port47: every CPU)
+	env.Set("KYTY_SHADER_WARMUP_THREADS", std::to_string(std::clamp(SimCpus::Logical(std::thread::hardware_concurrency()), 1u, 64u))); // (sim-cpus2) // (ds-pc-port47: every CPU)
 	// (11-13) A hard RAM budget whatever the PC's free RAM: the RAM guard trims the working set (cold pages to the
 	// standby list / page file, in quiet windows, a few hundred MiB a second) and runs the release passes when over it.
 	// KYTY_RESIDENT_MB is a minimum, not a cap: with 64 GB and no pressure nothing held the 15.7 GB working set down.
@@ -1447,7 +1474,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	env.Default("KYTY_GPU_ONLY_OFFLOAD", "0");
 	// (11-13) PCs of 20 GB or less: the image upload ring (host-visible memory the driver charges to commit) 128 MiB
 	// instead of 256, set at creation; per-frame uploads are 6-30 MB. Nothing moved at runtime.
-	if (pc.ram_gb > 0 && pc.ram_gb <= 20) env.Default("KYTY_STAGING_RING_MB", "128");
+	if ((pc.ram_gb > 0 && pc.ram_gb <= 20) || s.sim_ram == "8" || s.sim_ram == "16") env.Default("KYTY_STAGING_RING_MB", "128"); // (sim-ram4: simulated RAM too)
 	// -Ram16 (10-24): "Optimizacion equipos 16 GB RAM" on a PC of 20 GB of RAM or less (or simulated) only.
 	if (low_ram) { // (10-27b) on low-RAM PCs only, whatever the old box says
 		env.Default("KYTY_RESIDENT_MB", "8192"); // (picos5) 8 GB: with 7 the ~200 MB buffer uploads read paged-out guest memory (backing_read 60-120 ms every few s); (picos4) 7 GB, was 6: the game holds ~8 GB while playing; Windows paged the rest out
@@ -1606,7 +1633,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// loaded). Unset: 3072 MiB with 8 GB of video memory or less (or simular_vram_8gb), 4096 MiB above; "0": the
 		// game's 8192; N: N MiB.
 		std::string pool_mb = env.Get("KYTY_DS_TEXTURE_POOL_MB");
-		const int   vram_gb = s.simulate_vram8 ? 8 : static_cast<int>((pc.vram + (512ull << 20)) >> 30);
+		const int   vram_gb = s.simulate_vram8 ? 8 : s.simulate_vram6 ? 6 : static_cast<int>((pc.vram + (512ull << 20)) >> 30);
 		if (false && pool_mb.empty() && vram_gb > 0) pool_mb = vram_gb <= 8 ? "3072" : "4096";
 		// (SPILL2, 11-27) Con KYTY_VRAM_RAM_SPILL=1 en tarjetas de 8 GB o menos: pool del juego 2560 MiB. Ghidra 0xac9d80
 		// (releido 11-27): presupuesto = pool<<20 - fijo (mgr+0x286048), min con lo libre de su monton (0x80d540); si no cabe,
@@ -1736,7 +1763,15 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	    env.Get("KYTY_GAME_CONVARS").find("gameMinDeltaTime") == std::string::npos)
 		env.AppendConvars("gameMinDeltaTime=0.004");
 	// The launcher's own environment.
-	env.Set("KYTY_SIMULATE_VRAM_MB", s.simulate_vram8 ? "8192" : "");
+	// (sim-equipo) The test module: CPU (sim-cpus.h), RAM (ram-guard.cpp HoldRamBallast: real RAM committed, touched
+	// and locked so Windows pages as on a PC of that size) and VRAM (vma.cpp: that card's budget).
+	// (sim-equipo2) A key in extra= wins: these come after extra= is applied and cleared it before.
+	const auto sim_set = [&](const char* key, const std::string& value) {
+		if (s.extra.find(std::string(key) + "=") == std::string::npos) env.Set(key, value);
+	};
+	env.Set("KYTY_SIMULATE_VRAM_MB", s.simulate_vram8 ? "8192" : s.simulate_vram6 ? "6144" : ""); // (as the release; sim-vram6: 6144)
+	sim_set("KYTY_SIM_CPUS", s.sim_cpu == "real" ? "" : s.sim_cpu);
+	sim_set("KYTY_SIMULATE_RAM_MB", s.sim_ram == "8" ? "8192" : s.sim_ram == "16" ? "16384" : "");
 	env.Set("KYTY_UNLOCK_30", "0");
 	env.Set("KYTY_VSYNC_LOCK", "");
 	env.Set("KYTY_FPS_CAP", "");
@@ -1815,7 +1850,7 @@ bool NeedsRestart(const Settings& l, const Settings& n) {
 	       l.kbm != n.kbm || l.kbm_sens != n.kbm_sens || l.kbm_antidz != n.kbm_antidz || l.kbm_map != n.kbm_map ||
 	       l.pad_map != n.pad_map || l.game_settings != n.game_settings || l.kbm_camera != n.kbm_camera || l.kbm_warp != n.kbm_warp || l.ram16_boost != n.ram16_boost || l.perf_pm4_regfile != n.perf_pm4_regfile || l.perf_upload_lanes != n.perf_upload_lanes || l.perf_upload_help != n.perf_upload_help || l.perf_spin_gate != n.perf_spin_gate || l.perf_eager_feedback != n.perf_eager_feedback || l.perf_feedback_batch != n.perf_feedback_batch || l.perf_lane_wide != n.perf_lane_wide || l.profile16 != n.profile16 || l.simulate_ram16 != n.simulate_ram16 ||
 	       l.safe_gpu != n.safe_gpu || l.quality != n.quality || l.texture_reduce != n.texture_reduce ||
-	       l.simulate_vram8 != n.simulate_vram8 || l.all_ccds != n.all_ccds || l.shader_turbo != n.shader_turbo || l.extra != n.extra ||
+	       l.simulate_vram8 != n.simulate_vram8 || l.sim_cpu != n.sim_cpu || l.sim_ram != n.sim_ram || l.simulate_vram6 != n.simulate_vram6 || l.all_ccds != n.all_ccds || l.shader_turbo != n.shader_turbo || l.extra != n.extra ||
 	       l.rt_ss_refl != n.rt_ss_refl || l.path_tracing != n.path_tracing || l.rt_refl_sharp != n.rt_refl_sharp || l.rt_refl_waves != n.rt_refl_waves || l.rt_ssgi != n.rt_ssgi || l.rt_shadows != n.rt_shadows || l.ao != n.ao || l.smoke != n.smoke || l.ibl != n.ibl || l.tess != n.tess ||
 	       l.torch != n.torch || l.lens_flare != n.lens_flare || l.rt_hw_exp != n.rt_hw_exp || l.dlss5 != n.dlss5 ||
 	       l.dlss5_unsigned != n.dlss5_unsigned || l.dlss5_strength != n.dlss5_strength ||
