@@ -45,7 +45,7 @@ int main() {
 		}
 		for (int i = 0; i < NVB; ++i) {
 			uint64_t h = 0;
-			sink += ContentGet(HandleKey(handle, addr[pick[NPUSH + i]]), h) ? h & 1 : 0;
+			sink += ContentGetH(handle, addr[pick[NPUSH + i]], h) ? h & 1 : 0;
 		}
 	}
 	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / FR;

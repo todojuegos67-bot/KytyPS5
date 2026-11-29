@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -165,6 +166,47 @@ KYTY_TEJ_CRC [[nodiscard]] inline uint64_t ContentHash(const uint8_t* d, uint64_
 	}
 	return a ^ (b << 21 | b >> 43) ^ (c << 42 | c >> 22) ^ (n * 0x9e3779b97f4a7c15ull);
 }
+// (tej-cn) anillo (handle) -> su direccion de dispositivo: una subida con BDA se apunta UNA vez (por direccion) y las
+// busquedas de VB/IB por (handle, offset) van a bda + offset. Antes cada subida escribia dos entradas (dos fallos de cache
+// en la tabla de 4 MiB). Pocos anillos (render + trabajadores, tabla/shader/draw): 32 huecos; lleno = como antes.
+struct RingE {
+	std::atomic<uint64_t> handle {0}, bda {0};
+};
+inline RingE g_rings[32];
+[[nodiscard]] inline uint64_t RingFind(uint64_t handle) noexcept {
+	for (auto& r: g_rings) {
+		const uint64_t x = r.handle.load(std::memory_order_acquire);
+		if (x == handle) return r.bda.load(std::memory_order_relaxed);
+		if (x == 0) return 0;
+	}
+	return 0;
+}
+// Registra (handle, bda): sin cerrojo si ya esta; nuevo o con otra direccion (VkBuffer recreado), bajo cerrojo. false si
+// no cabe (entonces se apunta tambien por handle, como antes).
+[[nodiscard]] inline bool RingBda(uint64_t handle, uint64_t bda) noexcept {
+	for (auto& r: g_rings) {
+		const uint64_t x = r.handle.load(std::memory_order_acquire);
+		if (x == handle && r.bda.load(std::memory_order_relaxed) == bda) return true;
+		if (x == 0) break;
+	}
+	static std::mutex m;
+	const std::lock_guard lock(m);
+	for (auto& r: g_rings) {
+		const uint64_t x = r.handle.load(std::memory_order_relaxed);
+		if (x == handle) return r.bda.store(bda, std::memory_order_release), true;
+		if (x == 0) {
+			r.bda.store(bda, std::memory_order_relaxed);
+			r.handle.store(handle, std::memory_order_release);
+			return true;
+		}
+	}
+	return false;
+}
+// VB/IB: (handle, offset) -> contenido.
+[[nodiscard]] inline bool ContentGetH(uint64_t handle, uint64_t offset, uint64_t& hash) noexcept {
+	if (const uint64_t bda = RingFind(handle); bda != 0 && ContentGet(bda + offset, hash)) return true;
+	return ContentGet(HandleKey(handle, offset), hash);
+}
 // Gancho de StreamBuffer::Commit: [data, data+size) recien subido en (handle, offset), direccion bda (0: sin BDA).
 // (tej-dump, solo KYTY_TECHO=1) bytes crudos de los bloques pequenos apuntados (<= 512 B) y que dwords se sustituyeron por
 // contenido, por direccion: VERIFICA 'push distinto' dice que dwords del bloque difieren entre render y trabajador.
@@ -213,16 +255,24 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 		alignas(8) uint8_t tmp[kNest];
 		uint32_t           sub[4] {};
 		if (size <= kNest && size >= 8 && lo < hi) {
-			std::memcpy(tmp, data, size);
-			for (uint64_t i = 0; i + 8 <= size; i += 4) {
-				uint64_t a;
-				std::memcpy(&a, tmp + i, 8);
+			// (tej-cn) filtro por el dword alto (una direccion apuntada lo tiene en [lo>>32, (hi-1)>>32]) leyendo el origen;
+			// el temporal solo se copia en la primera sustitucion. Mismo resultado que comparar cada par entero.
+			const uint32_t hlo = static_cast<uint32_t>(lo >> 32), hspan = static_cast<uint32_t>((hi - 1) >> 32) - hlo;
+			const uint64_t nd  = size / 4;
+			for (uint64_t j = 1; j < nd; ++j) {
+				uint32_t hw;
+				std::memcpy(&hw, data + j * 4, 4);
+				if (hw - hlo > hspan) continue;
+				const uint64_t i = (j - 1) * 4;
+				uint64_t       a;
+				std::memcpy(&a, data + i, 8);
 				if (a < lo || a >= hi || a < 0x10000) continue;
 				uint64_t hx;
 				if (!ContentGet(a, hx)) continue;
+				if (inner == 0) std::memcpy(tmp, data, size);
 				std::memcpy(tmp + i, &hx, 8);
 				sub[(i / 4) >> 5] |= 1u << ((i / 4) & 31), sub[((i / 4) + 1) >> 5] |= 1u << (((i / 4) + 1) & 31);
-				i += 4, ++inner;
+				++j, ++inner; // (el par siguiente empieza despues de este)
 			}
 		}
 		if (bda != 0 && size <= kNest && DumpOn()) { // (tej-dump)
@@ -240,11 +290,13 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 	h |= 1;
 	if (bda != 0) {
 		BdaRange(bda + offset, size), ContentPut(bda + offset, h);
-		auto& x = Csrc().e[ContentSlot(bda + offset) >> (64 - Content::kBits)];
-		x.key.store(bda + offset, std::memory_order_relaxed), x.src.store(reinterpret_cast<uint64_t>(data), std::memory_order_relaxed);
-		x.sz.store(size | (uint64_t {t_cap_on() ? 1u : 0u} << 63), std::memory_order_relaxed), x.h.store(h, std::memory_order_relaxed);
+		if (DumpOn()) { // (tej-cn) origen solo para el diagnostico de VERIFICA (8 MiB de tabla: un fallo de cache mas por subida)
+			auto& x = Csrc().e[ContentSlot(bda + offset) >> (64 - Content::kBits)];
+			x.key.store(bda + offset, std::memory_order_relaxed), x.src.store(reinterpret_cast<uint64_t>(data), std::memory_order_relaxed);
+			x.sz.store(size | (uint64_t {t_cap_on() ? 1u : 0u} << 63), std::memory_order_relaxed), x.h.store(h, std::memory_order_relaxed);
+		}
 	}
-	ContentPut(HandleKey(handle, offset), h);
+	if (bda == 0 || !RingBda(handle, bda)) ContentPut(HandleKey(handle, offset), h); // (tej-cn: con BDA, una sola entrada)
 	g_content_n.fetch_add(1, std::memory_order_relaxed);
 }
 // Push por contenido: cada par de dwords (cualquier alineacion: TableBlockDword puede ser impar) que es una direccion
@@ -253,7 +305,9 @@ inline uint32_t PushByContent(uint32_t* d, size_t dwords) noexcept {
 	const uint64_t t0 = (++t_cost_tick & 15) == 0 ? __rdtsc() : 0;
 	uint32_t       n  = 0;
 	const uint64_t lo = g_bda_lo.load(std::memory_order_relaxed), hi = g_bda_hi.load(std::memory_order_relaxed);
+	const uint32_t hlo = static_cast<uint32_t>(lo >> 32), hspan = lo < hi ? static_cast<uint32_t>((hi - 1) >> 32) - hlo : 0;
 	for (size_t i = 0; i + 1 < dwords; ++i) {
+		if (d[i + 1] - hlo > hspan) continue; // (tej-cn) filtro por el dword alto
 		const uint64_t a = d[i] | (uint64_t {d[i + 1]} << 32);
 		if (a < lo || a >= hi || a < 0x10000) continue;
 		uint64_t h;
@@ -493,7 +547,7 @@ struct Rec {
 			const uint64_t vv = Mix(Mix(Mix(kBasis, o), z), st);
 			// (paso A3) VB en un anillo de subida: el contenido subido en lugar del offset
 			uint64_t ch = 0, vc = vv;
-			if (ContentGet(HandleKey(b, o), ch)) vc = Mix(Mix(Mix(kBasis, ch), z), st), g_vb_subst.fetch_add(1, std::memory_order_relaxed);
+			if (ContentGetH(b, o, ch)) vc = Mix(Mix(Mix(kBasis, ch), z), st), g_vb_subst.fetch_add(1, std::memory_order_relaxed);
 			a.Apply(CVbib, Mix(Mix(kBasis, kVb), first + i), Mix(vv, b), vc);
 		}
 	}
@@ -519,7 +573,7 @@ struct Rec {
 			case MIb: {
 				a.ib = Mix(vh, id), a.ibn = Mix(vn, id);
 				uint64_t ch = 0; // (paso A3) IB en un anillo de subida: (buffer, offset, tipo) -> contenido
-				if (ContentGet(HandleKey(k[0], k[1]), ch))
+				if (ContentGetH(k[0], k[1], ch))
 					a.ibn = Mix(Mix(Mix(kBasis, ch), k[2]), id), g_vb_subst.fetch_add(1, std::memory_order_relaxed);
 				return;
 			}
