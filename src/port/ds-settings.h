@@ -117,6 +117,7 @@ struct Settings {
 	bool        continue_f1 = false; // (ds-pc-port8) continuar_f1: JUGAR after F1 (save and quit) continues by itself where F1 left
 	// [Pantalla]
 	bool        fullscreen = true;
+	bool        launcher_windowed = false; // (lanzador-ventana) lanzador_ventana: F2 in the launcher (the launcher only; the game keeps pantalla_completa)
 	int         width = 2560, height = 1440; // the window's (fullscreen: the desktop's size is used)
 	// (10-27c) resolucion: the full screen's output resolution, "escritorio" (the desktop's) or WxH (the monitor switched
 	// to that mode while the game runs: KYTY_DISPLAY_MODE).

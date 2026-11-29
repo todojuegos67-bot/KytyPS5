@@ -11059,9 +11059,9 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 		win_h = static_cast<int>(win_h * k);
 		flags |= SDL_WINDOW_RESIZABLE;
 	}
-	// (lanzador-recuerda) pantalla_completa=0 (F2 in the launcher, or Modo de pantalla Ventana): the launcher opens as the
+	// (lanzador-ventana) lanzador_ventana=1 (F2 in the launcher): the launcher opens as the
 	// normal window F2 makes (85 % of the usable desktop), the game too (BuildLaunch: no --fullscreen).
-	if (!g_config_mode && !settings->fullscreen) {
+	if (!g_config_mode && settings->launcher_windowed) {
 		win_x = win_y = SDL_WINDOWPOS_CENTERED;
 		win_w = 1600;
 		win_h = 900;
@@ -11210,8 +11210,8 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 			if (!g_config_mode && e.type == SDL_KEYDOWN && e.key.repeat == 0 && e.key.keysym.sym == SDLK_F2 && !g_kbm_capture.load()) {
 				// (lanzador-recuerda) The mode is settings.ini's pantalla_completa (was a static of this loop, forgotten
 				// at the game and at the next start): the game starts in the same mode, saved at once.
-				g_edit.fullscreen    = !g_edit.fullscreen;
-				const bool windowed  = !g_edit.fullscreen;
+				g_edit.launcher_windowed = !g_edit.launcher_windowed; // (lanzador-ventana) the launcher only
+				const bool windowed      = g_edit.launcher_windowed;
 				SaveChanged(/*now=*/true);
 				SDL_Rect desk {}, usable {};
 				const bool has_desk = SDL_GetDisplayBounds(0, &desk) == 0 && desk.w > 0 && desk.h > 0;
