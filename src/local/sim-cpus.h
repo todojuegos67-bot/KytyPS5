@@ -16,6 +16,11 @@ inline int N() {
 	const int   k = v != nullptr ? std::atoi(v) : 0;
 	return k >= 1 && k <= 63 ? k : 0;
 }
+// (sim-cpus2) Los hilos logicos que cuentan los repartos (precompilacion, warmup): los simulados si los hay.
+inline unsigned Logical(unsigned real) {
+	const int n = N();
+	return n != 0 && static_cast<unsigned>(n) < real ? static_cast<unsigned>(n) : real;
+}
 // Pura (banco): las n primeras CPUs de `system`.
 inline uint64_t MaskFrom(uint64_t system, int n) {
 	uint64_t mask = 0;

@@ -1633,7 +1633,7 @@ int main(int argc, char* argv[]) {
 		phase_at = now;
 	};
 	// (ds-pc-port47) Shader preparation on every CPU of the PC, without the game's V-Cache affinity.
-	const int all_cpus = std::max(1, static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
+	const int all_cpus = std::max(1, static_cast<int>(SimCpus::Logical(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)))); // (sim-cpus2)
 	if (IsGame(settings.game)) PrepareShaders(root, settings.game, param, 0, all_cpus);
 	phase_done("preparar shaders (1/3-3/3)");
 	{

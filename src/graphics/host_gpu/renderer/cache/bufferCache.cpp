@@ -6470,19 +6470,10 @@ void BufferCache::BufRamPass(uint64_t tick) {
 		tope = GestorMem::Presupuesto(GestorMem::Vram);
 		uso  = GestorMem::Uso(GestorMem::Vram);
 	}
-	if (tope == 0 && bufmem) { // (BUF-MEM sin vram-tope: el presupuesto del driver del monton de VRAM mas grande)
-		const auto& mem  = m_graphics.physical_device_memory_properties;
-		uint32_t    heap = UINT32_MAX;
-		uint64_t    big  = 0;
-		for (uint32_t h = 0; h < mem.memoryHeapCount; h++)
-			if ((static_cast<VkMemoryHeapFlags>(mem.memoryHeaps[h].flags) & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 &&
-			    mem.memoryHeaps[h].size > big)
-				big = mem.memoryHeaps[h].size, heap = h;
-		if (heap != UINT32_MAX) {
-			VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
-			vmaGetHeapBudgets(m_graphics.allocator, budgets);
-			tope = budgets[heap].budget, uso = budgets[heap].usage;
-		}
+	if (tope == 0 && bufmem) { // (BUF-MEM sin vram-tope: el presupuesto del driver, el de la tarjeta simulada con KYTY_SIMULATE_VRAM_MB
+		// y sin el lastre: QueryLocalVideoMemory, como la linea "Video memory"; sim-vram2: antes el de VMA, de la tarjeta real)
+		uint64_t u = 0, b = 0;
+		if (m_graphics.QueryLocalVideoMemory(&u, &b)) tope = b, uso = u;
 	}
 	if (tope == 0) return;
 	const uint64_t tope_ef = mitad ? tope / 2 : tope; // (W17)

@@ -18,6 +18,7 @@
 
 #include "local/perf-overlay.h"
 #include "local/local-platform.h"
+#include "local/sim-cpus.h" // (sim-cpus2)
 #include "local/ram-guard.h"
 #include "local/port-live.h"
 #include "local/menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
@@ -73,6 +74,7 @@
 #include <sstream> // (lanzador-recuerda) SaveChanged
 #include <mutex>
 #include <string>
+#include <bit>
 #include <chrono>
 #include <thread>
 #include <vector>
@@ -3134,12 +3136,16 @@ void DrawPcTab(float unit) {
 	ImGui::PopFont();
 	const auto& pc  = g_rt.pc;
 	std::string gpu = pc.gpu.empty() ? std::string(I18n::T("no detectada")) : pc.gpu;
-	if (pc.vram > 0) gpu += "  (" + (g_rt.launched.simulate_vram8 ? std::string(I18n::T("8 GB simulados")) : std::to_string((pc.vram + (512ull << 20)) >> 30) + " GB") + ")";
+	if (pc.vram > 0) gpu += "  (" + (g_rt.launched.sim_vram == "8" || g_rt.launched.sim_vram == "6" ? g_rt.launched.sim_vram + " GB " + I18n::T("simulados") : std::to_string((pc.vram + (512ull << 20)) >> 30) + " GB") + ")";
 	if (!pc.nvidia && !pc.gpu.empty()) gpu += std::string("  (") + I18n::T("sin DLSS: solo NVIDIA") + ")";
 	InfoLine("Gráfica", gpu, ink);
 	if (g_rt.launched.SimActive()) // (sim-equipo) the run is a test: say so where the PC is described
 		InfoLine("MODO DE PRUEBA", std::string("CPU ") + g_rt.launched.sim_cpu + " | RAM " + g_rt.launched.sim_ram + " | VRAM " + g_rt.launched.sim_vram, red);
-	InfoLine("Procesador y RAM", (pc.cpu.empty() ? std::string("?") : pc.cpu) + "  |  " + (g_rt.launched.simulate_ram16 ? std::string(I18n::T("16 GB RAM (simulados)")) : std::to_string(pc.ram_gb) + " GB RAM"), ink);
+	// (sim-cpus2) La CPU y la RAM simuladas, si las hay.
+	InfoLine("Procesador y RAM", (pc.cpu.empty() ? std::string("?") : pc.cpu) +
+	                                 (g_rt.launched.sim_cpu != "real" ? "  (" + g_rt.launched.sim_cpu + " " + I18n::T("hilos simulados") + ")" : std::string()) + "  |  " +
+	                                 (g_rt.launched.sim_ram != "real" ? g_rt.launched.sim_ram + " GB RAM (" + I18n::T("simulados") + ")"
+	                                  : g_rt.launched.simulate_ram16 ? std::string(I18n::T("16 GB RAM (simulados)")) : std::to_string(pc.ram_gb) + " GB RAM"), ink);
 	if (!pc.recommended.empty()) {
 		InfoLine("Modo recomendado", I18n::T(pc.recommended.c_str()), pc.unsupported ? red : kGold);
 		InfoLine("Esperado (estimacion)", I18n::T(pc.expected.c_str()), pc.unsupported ? red : ink);
@@ -3305,7 +3311,7 @@ void DrawConfigurator(float unit, bool in_tab = false) {
 	ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 14 * unit);
 	ImGui::BeginChild("##hw", {0, 330 * unit}, ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
 	std::string gpu = pc.gpu.empty() ? std::string(I18n::T("no detectada")) : pc.gpu;
-	if (pc.vram > 0) gpu += "  -  " + (g_rt.launched.simulate_vram8 ? std::string(I18n::T("8 GB de VRAM (simulados)")) : std::to_string((pc.vram + (512ull << 20)) >> 30) + I18n::T(" GB de VRAM"));
+	if (pc.vram > 0) gpu += "  -  " + (g_rt.launched.sim_vram == "8" || g_rt.launched.sim_vram == "6" ? g_rt.launched.sim_vram + I18n::T(" GB de VRAM") + " (" + I18n::T("simulados") + ")" : std::to_string((pc.vram + (512ull << 20)) >> 30) + I18n::T(" GB de VRAM"));
 	InfoLine("Tarjeta gráfica", gpu, ink);
 	std::string cpu = pc.cpu.empty() ? std::string("?") : pc.cpu;
 	if (pc.cpu_cores > 0) cpu += "  -  " + std::to_string(pc.cpu_cores) + I18n::T(" núcleos / ") + std::to_string(pc.cpu_threads) + I18n::T(" hilos");
@@ -7893,10 +7899,11 @@ void Sample(LogState& L,
 		if (nv.clock != nullptr) nv.clock(nv.dev, 0 /* graphics */, &clk);
 		nv.mem(nv.dev, m);
 		// (11-12) Simular grafica de 8 GB: the ballast held to simulate it is not the game's (14.7 / 8 GB before).
-		const uint64_t ballast = g_rt.launched.simulate_vram8 ? LocalPlatform::SimulationBallast() : 0;
+		const bool     sim_v   = g_rt.launched.sim_vram == "8" || g_rt.launched.sim_vram == "6"; // (sim-vram2: 6 GB tambien)
+		const uint64_t ballast = sim_v ? LocalPlatform::SimulationBallast() : 0;
 		const double used = static_cast<double>((m[2] > ballast ? m[2] - ballast : 0) >> 20);
 		// (11-12) Simular grafica de 8 GB: the overlay shows the simulated card's 8 GB.
-		const double total = g_rt.launched.simulate_vram8 ? 8192.0 : static_cast<double>(m[0] >> 20);
+		const double total = g_rt.launched.sim_vram == "8" ? 8192.0 : g_rt.launched.sim_vram == "6" ? 6144.0 : static_cast<double>(m[0] >> 20);
 		rows.push_back({"GPU", Fmt("%3u %%   %u C", u[0], t), kOrange});
 		if (clk > 0) rows.push_back({"GPU reloj", Fmt("%4u MHz", clk), kOrange});
 		rows.push_back({"VRAM", Fmt("%.1f / %.0f GB", used / 1024.0, total / 1024.0), UseColor(used, total)});
@@ -7906,7 +7913,17 @@ void Sample(LogState& L,
 	}
 	{
 		FILETIME fi, fk, fu;
-		if (GetSystemTimes(&fi, &fk, &fu)) {
+		uint64_t sim_idle = 0, sim_mask = 0;
+		if (SimCpus::N() != 0 && LocalPlatform::ProcessCpusIdleTime(&sim_idle, &sim_mask) && sim_mask != 0) {
+			// (sim-cpus2) CPU simulada: el uso de sus CPUs (las de la mascara del proceso), no el de todo el PC.
+			static uint64_t sim_idle0 = 0;
+			static auto     sim_t0    = std::chrono::steady_clock::now();
+			const auto      now       = std::chrono::steady_clock::now();
+			const double    span      = std::chrono::duration<double>(now - sim_t0).count() * 1e7 * std::popcount(sim_mask);
+			const double    busy = sim_idle0 != 0 && span > 0 ? 100.0 * (1.0 - static_cast<double>(sim_idle - sim_idle0) / span) : 0.0;
+			sim_idle0 = sim_idle, sim_t0 = now;
+			rows.push_back({"CPU", Fmt("%3d %% de %d hilos (sim)", static_cast<int>(std::lround(std::clamp(busy, 0.0, 100.0))), SimCpus::N()), kOrange});
+		} else if (GetSystemTimes(&fi, &fk, &fu)) {
 			const auto q = [](FILETIME f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
 			const uint64_t idle = q(fi), total = q(fk) + q(fu);
 			const double   busy = total > total0 ? 100.0 * (1.0 - static_cast<double>(idle - idle0) / static_cast<double>(total - total0)) : 0.0;
