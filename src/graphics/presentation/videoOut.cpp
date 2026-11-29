@@ -1,5 +1,6 @@
 #include <mutex>
 #include "graphics/presentation/videoOut.h"
+#include "local/flip-suelta.h" // (flip-suelta, KYTY_FLIP_SUELTA)
 #include "blackbox.h"
 #include "live-counters.h"
 #include "live-trace.h"
@@ -1589,6 +1590,7 @@ void FlipQueue::Complete(uint64_t request_id) {
 		request->ready_time = std::chrono::steady_clock::now();
 		Graphics::AntiLag::OnFlipReady(request->latency_index); // KYTY_LOWLAT pacing / [lat] stages
 		m_submit_cond_var.Signal();
+		if (FlipSuelta::Active()) m_done_cond_var.SignalAll(); // (flip-suelta: a Wait on this buffer may go now)
 		m_mutex.Unlock();
 		return;
 	}
@@ -1659,12 +1661,31 @@ DisplayedWaitStats g_displayed_wait; // under FlipQueue's m_mutex
 void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
 	Common::LockGuard lock(m_mutex);
 
-	auto has_request = [this, &cfg, index] {
-		auto matches = [&cfg, index](const auto& r) { return r.cfg == &cfg && r.index == index; };
+	// (flip-suelta) without frame generation, a flip whose copy finished (Ready / Presenting) no longer holds the buffer.
+	const bool suelta = FlipSuelta::Active() && !Graphics::Presenter::GeneratesFrames();
+	auto has_request = [this, &cfg, index, suelta] {
+		auto matches = [&cfg, index, suelta](const auto& r) {
+			return r.cfg == &cfg && r.index == index &&
+			       !(suelta && (r.state == RequestState::Ready || r.state == RequestState::Presenting));
+		};
 		return std::any_of(m_requests.begin(), m_requests.end(), matches);
 	};
+	const bool fs_measure = Techo::On();
+	const auto fs_t0      = fs_measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	bool       fs_waited  = false;
 	while (has_request()) {
+		fs_waited = true;
 		m_done_cond_var.Wait(&m_mutex);
+	}
+	if (fs_measure) {
+		FlipSuelta::g_waits.fetch_add(1, std::memory_order_relaxed);
+		if (fs_waited)
+			FlipSuelta::g_wait_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+			                                    std::chrono::steady_clock::now() - fs_t0).count()),
+			                                std::memory_order_relaxed);
+		if (suelta && std::any_of(m_requests.begin(), m_requests.end(),
+		                          [&cfg, index](const auto& r) { return r.cfg == &cfg && r.index == index; }))
+			FlipSuelta::g_released_early.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	const int mode = DisplayedWaitMode();
@@ -1990,6 +2011,16 @@ bool FlipQueue::Flip(uint32_t micros, bool when_ready) {
 	if (m_requests.empty() || m_requests.front().id != r.id ||
 	    m_requests.front().state != RequestState::Presenting) {
 		EXIT("video-out flip queue changed while processing its front request\n");
+	}
+	if (Techo::On()) { // (flip-suelta: request -> GPU ready -> taken off the queue)
+		const auto now = std::chrono::steady_clock::now();
+		const auto& fr = m_requests.front();
+		const auto us  = [](auto d) { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(d).count()); };
+		if (fr.ready_time != std::chrono::steady_clock::time_point {})
+			FlipSuelta::g_ready_us.fetch_add(us(fr.ready_time - fr.submit_time), std::memory_order_relaxed);
+		FlipSuelta::g_pop_us.fetch_add(us(now - fr.submit_time), std::memory_order_relaxed);
+		FlipSuelta::g_pops.fetch_add(1, std::memory_order_relaxed);
+		if (Graphics::Presenter::GeneratesFrames()) FlipSuelta::g_fg_frames.fetch_add(1, std::memory_order_relaxed);
 	}
 	m_requests.pop_front();
 	Graphics::AntiLag::NoteFlipDepth(static_cast<int>(m_requests.size() + m_cpu_requests.size()));
