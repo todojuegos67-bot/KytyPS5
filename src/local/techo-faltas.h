@@ -15,6 +15,7 @@
 #include "local/faltas-reciclado.h"
 #include "local/faltas-emu.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -103,6 +104,9 @@ inline std::atomic<uint64_t> g_sample {0};
 // (pagina): fino=0 con pagina=1 = comparte pagina con datos de la GPU (lo leido es de la CPU). HandleFault lo pone en
 // t_lect_* antes de ReadMemory; el manejador del linker lo anota con el sitio.
 inline thread_local int8_t t_lect_fine = -1, t_lect_page = -1;
+// (turno1) De la espera de turno de SendCommandSync: lo que el hilo de la GPU paso esperando al worker de subidas y al de
+// grabacion (ns, sumado por comando) y la espera mas larga (ciclos), por ventana.
+inline std::atomic<uint64_t> g_turn_upload_ns {0}, g_turn_record_ns {0}, g_turn_max {0};
 inline thread_local uint64_t t_lect_turn0 = 0; // (g_sync_turn al empezar la falta)
 struct LectSitio {
 	std::atomic<uint64_t> site {0}, n {0}, cyc {0}, turn {0}, fine {0}, page_only {0}, last_page {0};
@@ -143,6 +147,18 @@ inline void ReportLectura(double frames, double ms_cyc) noexcept {
 			    static_cast<unsigned long long>(f - last_fine[i]), static_cast<unsigned long long>(po - last_po[i]),
 			    static_cast<unsigned long long>(g_lect[i].last_page.load())));
 		last_n[i] = n, last_cyc[i] = c, last_turn[i] = t, last_fine[i] = f, last_po[i] = po;
+	}
+	{
+		// (turno1) La espera de turno de la ventana por lo que hacia el hilo de la GPU.
+		static uint64_t lt = 0, ln = 0, lu = 0, lr = 0;
+		const uint64_t t = g_sync_turn.load(), n = g_sync_n.load(), u = g_turn_upload_ns.load(), r = g_turn_record_ns.load();
+		const double   turn_ms = static_cast<double>(t - lt) * ms_cyc / frames;
+		const double   up_ms = static_cast<double>(u - lu) / 1e6 / frames, rec_ms = static_cast<double>(r - lr) / 1e6 / frames;
+		std::printf("[turno] 5 s, SendCommandSync %.1f/fot: espera de turno %.2f ms/fot = el hilo de la GPU esperando subidas %.2f + "
+		            "grabacion %.2f + resto (paquetes, envio, present) %.2f; la mas larga %.2f ms\n",
+		            static_cast<double>(n - ln) / frames, turn_ms, up_ms, rec_ms, std::max(0.0, turn_ms - up_ms - rec_ms),
+		            static_cast<double>(g_turn_max.exchange(0)) * ms_cyc);
+		lt = t, ln = n, lu = u, lr = r;
 	}
 	if (!any) return;
 	std::printf("%s\n", line);

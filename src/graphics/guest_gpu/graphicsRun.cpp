@@ -415,8 +415,19 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 	std::atomic<uint32_t> state {0};
 	// (sync1, KYTY_TECHO: measurement only) the caller's wait for its turn vs the command's own run, game threads.
 	const uint64_t sync_t0 = Techo::On() ? __rdtsc() : 0;
-	SendCommand([operation = std::move(command), &state, sync_t0]() mutable {
+	// (turno1, KYTY_TECHO: measurement only) What the GPU thread was in while this command waited for its turn: its
+	// waits for the upload worker and for the recording worker (both block it outside the packet loop, where no command
+	// is served) and the rest (packets, submit, present).
+	const int64_t up0  = sync_t0 != 0 ? LiveCensus::g_upload_wait_ns.load(std::memory_order_relaxed) : 0;
+	const int64_t rec0 = sync_t0 != 0 ? LiveCensus::g_waits_ns[LiveCensus::WaitRecord] : 0;
+	SendCommand([operation = std::move(command), &state, sync_t0, up0, rec0]() mutable {
 		const uint64_t run0 = sync_t0 != 0 ? __rdtsc() : 0;
+		if (sync_t0 != 0) {
+			TechoFaltas::g_turn_upload_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, LiveCensus::g_upload_wait_ns.load(std::memory_order_relaxed) - up0)), std::memory_order_relaxed);
+			TechoFaltas::g_turn_record_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, LiveCensus::g_waits_ns[LiveCensus::WaitRecord] - rec0)), std::memory_order_relaxed);
+			const uint64_t turn = run0 - sync_t0;
+			for (uint64_t m = TechoFaltas::g_turn_max.load(std::memory_order_relaxed); turn > m && !TechoFaltas::g_turn_max.compare_exchange_weak(m, turn);) {}
+		}
 		operation();
 		if (sync_t0 != 0) {
 			const uint64_t run1 = __rdtsc();
