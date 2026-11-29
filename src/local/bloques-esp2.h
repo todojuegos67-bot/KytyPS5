@@ -1,6 +1,6 @@
 #ifndef EMULATOR_SRC_LOCAL_BLOQUES_ESP2_H_
 #define EMULATOR_SRC_LOCAL_BLOQUES_ESP2_H_
-// (bloques-esp2) KYTY_BLOQUES_ESP2 (apagado por defecto; 1 encendido; 2 A/B cada 5 s bajo KYTY_TECHO=1).
+// (bloques-esp2) KYTY_BLOQUES_ESP2 (ENCENDIDO por defecto; 0 apaga; 2 A/B cada 5 s bajo KYTY_TECHO=1).
 // TableBlocks, V# de solo lectura special: bloques-esp solo resellaba si el mapeo no se habia movido; con mapeos que se
 // mueven seguido, "resolver por: special" seguia en 1688/fot (log 20261129-191116-871, 0.678 ms de resolver). special
 // existe por dos cosas: una imagen que empiece en la direccion (formateados) y el recorte del rango por el mapeo
@@ -19,7 +19,7 @@ namespace BloquesEsp2 {
 [[nodiscard]] inline int Mode() {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_BLOQUES_ESP2");
-		int         m = v != nullptr ? std::atoi(v) : 0;
+		int         m = v != nullptr ? std::atoi(v) : 1; // encendido por defecto: B-A -1.084/-1.071 ms, 2807 de 2807 reselladas/fot (log 20261129-192351-802), sin fallos; =0 apaga
 		if (m != 1 && m != 2) m = 0;
 		if (m == 2 && !Techo::On()) {
 			std::printf("[bloques-esp2] KYTY_BLOQUES_ESP2=2 sin KYTY_TECHO=1: queda en 1\n");
