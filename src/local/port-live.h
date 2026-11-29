@@ -32,7 +32,10 @@ inline std::atomic<bool>  menu_open {false};
 // 2..16) and the scene-texture LOD bias mode (< 0: KYTY_TEXTURE_LOD_BIAS; 0 off, 1 auto, 2 extra sharp). Read by
 // renderer/cache/samplerCache.cpp at each sampler lookup; part of its key, so a change makes new samplers at the next binds.
 inline std::atomic<float> force_af {-1.0f};
-inline std::atomic<int>   tex_sharp {-1};  // the options menu is shown: no frame generation, the game gets no input
+inline std::atomic<int>   tex_sharp {-1};
+// (menu-nativo-ui) Texturas from the game's Options (< 0: KYTY_TEXTURE_REDUCE; 0 Maximo, 1 Alto, 2 Medio, 3 Optimizado,
+// 4 Bajo), read by renderer/pipeline/descriptors.cpp's HoldFromBaseLevel at each bind of a large BC texture.
+inline std::atomic<int>   tex_reduce {-1};  // the options menu is shown: no frame generation, the game gets no input
 // The metrics panel's frame generation line (the port sets the name; the engine the multiplier it runs at now).
 inline std::atomic<const char*> fg_label {nullptr}; // null: no line
 inline std::atomic<int>         fg_vendor {0};      // 1 NVIDIA (green), 2 AMD (red)
