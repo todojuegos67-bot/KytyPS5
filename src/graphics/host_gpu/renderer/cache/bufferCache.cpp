@@ -6472,8 +6472,13 @@ void BufferCache::BufRamPass(uint64_t tick) {
 	}
 	if (tope == 0 && bufmem) { // (BUF-MEM sin vram-tope: el presupuesto del driver, el de la tarjeta simulada con KYTY_SIMULATE_VRAM_MB
 		// y sin el lastre: QueryLocalVideoMemory, como la linea "Video memory"; sim-vram2: antes el de VMA, de la tarjeta real)
-		uint64_t u = 0, b = 0;
-		if (m_graphics.QueryLocalVideoMemory(&u, &b)) tope = b, uso = u;
+		// (regresion-1129) La consulta al sistema (DXGI QueryVideoMemoryInfo) en CADA fotograma en el hilo de render
+		// (sim-equipo3); antes era vmaGetHeapBudgets, en memoria. Ahora una vez cada 250 ms, como mucho.
+		static int64_t  q_ms = -1000000; // (antes de cualquier now_ms)
+		static uint64_t q_u = 0, q_b = 0;
+		static bool     q_ok = false;
+		if (now_ms - q_ms >= 250) q_ms = now_ms, q_ok = m_graphics.QueryLocalVideoMemory(&q_u, &q_b);
+		if (q_ok) tope = q_b, uso = q_u;
 	}
 	if (tope == 0) return;
 	const uint64_t tope_ef = mitad ? tope / 2 : tope; // (W17)

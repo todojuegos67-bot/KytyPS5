@@ -3,6 +3,7 @@
 #include "local/ram-dueno.h"
 #include "local/pipe-commit.h" // (pipe-commit)  // (vk-map) owner of each mapped Vulkan memory block in [ram-emu]/[ram-commit]
 #include "local/local-platform.h"
+#include "local/techo.h" // (regresion-1129: pipe-commit solo midiendo)
 
 #include <array>
 #include <atomic>
@@ -328,8 +329,10 @@ bool GraphicContext::CreateAllocator() {
 		functions.vkAllocateMemory = VmaAllocateMemory;
 		functions.vkFreeMemory     = TaggedFreeMemory;
 	}
-	// (pipe-commit) always (one GetProcessMemoryInfo before and after each creation call; KYTY_MEMORY_TAGS was off in the log).
-	if (g_real_gfx == nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines != nullptr &&
+	// (pipe-commit) Solo con KYTY_MEMORY_TAGS=1 o KYTY_TECHO=1 (regresion-1129: dos GetProcessMemoryInfo por cada creacion y
+	// por cada vkDestroyPipeline, este en el hilo de render, en la partida normal; medida, no hace falta para jugar).
+	if ((LocalPlatform::MemoryTagsEnabled() || Techo::On()) &&
+	    g_real_gfx == nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines != nullptr &&
 	    VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines != nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipeline != nullptr) {
 		g_real_gfx          = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
 		g_real_comp         = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;

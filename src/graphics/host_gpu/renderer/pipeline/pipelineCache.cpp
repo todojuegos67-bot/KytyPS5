@@ -3220,8 +3220,11 @@ vk::Pipeline BindPipelineHandle(const PipelineCache::Pipeline& pipeline) {
 // un pipeline por grupo bajaria los ~220 KB-2.2 MiB del driver por cada uno (log 20261129-204457-907: 6500 vivos).
 static void PipeCenso(const auto& pipelines, const GraphicContext& graphics) {
 	static const bool on = [] {
+		// (regresion-1129) apagado por defecto: recorre ~2200 pipelines bajo m_mutex cada 60 s (pico en el hilo que espera
+		// el cerrojo). KYTY_PIPE_CENSO=1 lo enciende (o KYTY_TECHO=1).
 		const char* v = std::getenv("KYTY_PIPE_CENSO");
-		return !(v != nullptr && v[0] == '0');
+		const char* t = std::getenv("KYTY_TECHO");
+		return (v != nullptr && v[0] == '1') || (t != nullptr && t[0] == '1');
 	}();
 	if (!on) return;
 	static auto last = std::chrono::steady_clock::time_point {};
