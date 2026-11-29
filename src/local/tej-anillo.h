@@ -54,7 +54,7 @@ inline void Note(S& ring, uint64_t offset) {
 	const auto handle   = ring.Handle(); // (vk::Buffer; su CType es VkBuffer, como en StreamBuffer::Copy)
 	using C             = typename std::remove_cvref_t<decltype(handle)>::CType;
 	TejRepro::ContentNote(reinterpret_cast<uint64_t>(static_cast<C>(handle)),
-	                      ring.HasDeviceAddress() ? ring.BufferDeviceAddress() : 0, offset, t_tmp.data(), size, kRingMax);
+	                      ring.HasDeviceAddress() ? ring.BufferDeviceAddress() : 0, offset, t_tmp.data(), size, kRingMax, false);
 }
 
 // (tej-nulo) El bufer nulo de los V# vacios es la base del anillo de tabla de CADA hilo: otra direccion en render y

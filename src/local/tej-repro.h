@@ -20,6 +20,7 @@
 #include <x86intrin.h>
 #endif
 #include <nmmintrin.h>
+#include <emmintrin.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -245,7 +246,7 @@ struct BlkDump {
 	static BlkDump* const p = new BlkDump();
 	return *p;
 }
-inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const uint8_t* data, uint64_t size, uint64_t max = kContentMax) noexcept {
+inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const uint8_t* data, uint64_t size, uint64_t max = kContentMax, bool scan = true) noexcept {
 	if (data == nullptr || size == 0) return;
 	struct T { // (A3b) cronometra 1 de cada 16 llamadas (x16): rdtsc cuesta ~10-20 ns, tanto como una subida pequena
 		uint64_t t0 = (++t_cost_tick & 15) == 0 ? __rdtsc() : 0;
@@ -263,17 +264,27 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 	// antes de hashear. Sin direcciones dentro, el hash es el de siempre. Lo no encontrado queda tal cual (distinto).
 	uint64_t h0;
 	{
-		constexpr uint64_t kNest = 512;
+		constexpr uint64_t kNest = 4096; // (tej-nest4k: bloques de mas de 512 B llevaban direcciones sin sustituir)
 		const uint64_t     lo = g_bda_lo.load(std::memory_order_relaxed), hi = g_bda_hi.load(std::memory_order_relaxed);
 		uint32_t           inner = 0;
 		alignas(8) uint8_t tmp[kNest];
-		uint32_t           sub[4] {};
-		if (size <= kNest && size >= 8 && lo < hi) {
+		uint32_t           sub[kNest / 128] {}; // (bit por dword)
+		if (scan && size <= kNest && size >= 8 && lo < hi) { // (scan=false: bytes del juego, sin direcciones de anillo)
 			// (tej-cn) filtro por el dword alto (una direccion apuntada lo tiene en [lo>>32, (hi-1)>>32]) leyendo el origen;
 			// el temporal solo se copia en la primera sustitucion. Mismo resultado que comparar cada par entero.
 			const uint32_t hlo = static_cast<uint32_t>(lo >> 32), hspan = static_cast<uint32_t>((hi - 1) >> 32) - hlo;
 			const uint64_t nd  = size / 4;
+			// (tej-nest4k) de 4 en 4 dwords con SSE2: (hw - hlo) > hspan sin signo, por el truco del bit de signo
+			const __m128i vlo = _mm_set1_epi32(static_cast<int>(hlo)), vsg = _mm_set1_epi32(static_cast<int>(0x80000000u));
+			const __m128i vsp = _mm_set1_epi32(static_cast<int>(hspan ^ 0x80000000u));
 			for (uint64_t j = 1; j < nd; ++j) {
+				if (j + 4 <= nd) {
+					const __m128i v = _mm_xor_si128(_mm_sub_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data + j * 4)), vlo), vsg);
+					if (_mm_movemask_epi8(_mm_cmpgt_epi32(v, vsp)) == 0xffff) { // los 4 fuera
+						j += 3;
+						continue;
+					}
+				}
 				uint32_t hw;
 				std::memcpy(&hw, data + j * 4, 4);
 				if (hw - hlo > hspan) continue;
@@ -289,11 +300,11 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 				++j, ++inner; // (el par siguiente empieza despues de este)
 			}
 		}
-		if (bda != 0 && size <= kNest && DumpOn()) { // (tej-dump)
+		if (bda != 0 && size <= 512 && DumpOn()) { // (tej-dump: la copia guarda hasta 128 dwords)
 			auto& d = Dump().e[ContentSlot(bda + offset) >> (64 - BlkDump::kBits)];
 			d.key.store(0, std::memory_order_relaxed);
 			d.n = static_cast<uint32_t>(size / 4);
-			std::memcpy(d.sub, sub, sizeof(sub));
+			std::memcpy(d.sub, sub, sizeof(d.sub));
 			std::memcpy(d.w, data, size & ~uint64_t {3});
 			d.key.store(bda + offset, std::memory_order_release);
 		}

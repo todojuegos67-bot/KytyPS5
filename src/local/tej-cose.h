@@ -394,6 +394,12 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 		auto&          bc = r.GetBufferCache();
 		for (const auto& [b, e]: p.cur)
 			if (e > b) bc.EnsureBufferContents(b, e - b), Add(CEnsure);
+		// (tej-sucio) Buffers del paquete que la CPU del juego ensucio DESPUES de que el trabajador lo tradujera (no estan en
+		// p.cur ni en las escrituras del render): la traduccion normal los subiria en medio (log 20261129-204230-786:
+		// End+barrera+CopyBuffer+barrera+Begin tras 40 de 57 draws y VERIFICA apagaba). Se suben aqui igual que alli; si
+		// eso cierra el rendering, el paquete no se cose (comprobacion de abajo).
+		for (const auto& [b, e]: p.bufs)
+			if (e > b && bc.IsRegionCpuModified(b, e - b)) bc.EnsureBufferContents(b, e - b), Add(CEnsure);
 		// (tej-cheque) solo si algun cubo de sus buffers tiene escritura CPU del render desde 'from' (si no, vacio)
 		if (buf_hit) Add(CBufFall);
 		const uint64_t tb0 = __rdtsc();
