@@ -2489,7 +2489,19 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					    buffer_cache, address, size, chk_own, chk_own ? PageManager::ObservationEpoch() : 0,
 					    chk_own ? m_context.GetCommandScheduler().CurrentTick() : 0) ||
 					    (TejAnillo::Misma() && size <= BufferCache::CACHING_PAGESIZE && !buffer_cache.IsRegionGpuModified(address, size) &&
-					     !textures.IsRegionGpuModified(address, size)); // (tej-misma: ni una imagen que la GPU escribio encima)
+					     !textures.IsRegionGpuModified(address, size) && // (tej-misma: ni una imagen que la GPU escribio encima)
+					     [&] {
+						     // (tej-misma) trabajador: las imagenes de su overlay (las que sus draws usan/escriben aun sin commit, que
+						     // TextureCache no ve) y las de especulaciones anteriores sin commit (previous): conservador, ninguna
+						     // imagen del overlay sobre el rango y sin especulacion anterior pendiente.
+						     if (spec == nullptr) return true;
+						     if (spec->previous.load(std::memory_order_acquire) != nullptr) return false;
+						     for (const auto& e: spec->overlay)
+							     if (e.image != nullptr && e.image->info.data.address < address + size &&
+							         address < e.image->info.data.address + e.image->info.data.size)
+								     return false;
+						     return true;
+					     }());
 					const uint64_t censo_t1 = censo ? __rdtsc() : 0;
 					if (cpu_written && size <= BufferCache::CACHING_PAGESIZE &&
 					    (spec == nullptr || !spec->JournalIntersects(address, size))) {
