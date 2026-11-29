@@ -522,7 +522,7 @@ struct NRow {
 	int           last         = -1; // the value last seen in S (-1: not yet)
 };
 NRow g_nrows[] = {
-    {"TEXTURAS", "Texturas", "Tamaño de las texturas. Se aplica al reiniciar.", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce},
+    {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco).", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
     {"DISTANCIA", "Distancia", "Distancia de dibujado. Al momento.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
     {"SOMBRAS", "Sombras", "Calidad y alcance de las sombras. Al momento.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
     {"DETALLE", "Detalle", "Detalle del juego. Al momento.", kDetails, kDetailCount, &Settings::detail, nullptr, -1, 'c'},
@@ -678,6 +678,9 @@ void CvApply(bool log_all) {
 void EmuApply(const Settings& s) {
 	PortLive::force_af  = s.af16 ? 16.0f : 0.0f;
 	PortLive::tex_sharp = s.texture_sharpness == "2" ? 2 : s.texture_sharpness == "1" ? 1 : 0;
+	// (Maximo runs as Alto, as BuildLaunch's KYTY_TEXTURE_REDUCE: 0 -> h)
+	const std::string& t = s.texture_reduce;
+	PortLive::tex_reduce = t == "1" ? 2 : t == "o" ? 3 : t == "2" ? 4 : 1;
 }
 
 int NIndex(const NRow& r, const Settings& s) {

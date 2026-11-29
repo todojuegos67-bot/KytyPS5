@@ -36,6 +36,7 @@
 #include "tex-anticipada.h" // (etapa1) KYTY_TEX_ANTICIPADA
 #include "tex-directa.h" // (etapa 2.1) KYTY_TEX_DIRECTA
 #include "tex-nativa.h" // (N1) KYTY_TEX_NATIVA
+#include "local/port-live.h" // (menu-nativo-ui) Texturas live from the game's Options
 #include <unordered_map>
 #endif
 
@@ -626,6 +627,45 @@ static uint32_t TextureReduceMinSize() {
 	return size;
 }
 
+// (menu-nativo-ui) Texturas changed in the game's Options (PortLive::tex_reduce >= 0): the same levels, sizes and
+// Optimizado rule as KYTY_TEXTURE_REDUCE's 0 / h / 1 / o / 2. A texture held already keeps its image (a reduction applies
+// to the images made from then on); a texture wanted with MORE levels than the image held for it gets the new image at
+// most kUpgradesPerWindow times per 16 ms window (each a new image and its upload, as when the game streams in a larger
+// level), the held smaller image serving it meanwhile: no frame makes and uploads every texture of the area at once.
+struct LiveReduce {
+	bool     live = false;
+	uint32_t levels = 0, min_size = 1024;
+	bool     optimized = false;
+};
+static LiveReduce LiveTextureReduce() {
+	const int m = PortLive::tex_reduce.load(std::memory_order_relaxed);
+	if (m < 0) return {};
+	switch (m) {
+		case 0: return {true, 0u, 1024u, false};
+		case 1: return {true, 1u, 2048u, false};
+		case 2: return {true, 1u, 1024u, false};
+		case 3: return {true, 2u, 1024u, true};
+		default: return {true, 2u, 1024u, false};
+	}
+}
+constexpr int kUpgradesPerWindow = 6;
+static bool LiveUpgradeAllowed() {
+	static std::atomic<int64_t> window {0};
+	static std::atomic<int>     used {0};
+	static std::atomic<uint64_t> granted {0}, deferred {0};
+	const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 16;
+	if (window.exchange(now, std::memory_order_relaxed) != now) used.store(0, std::memory_order_relaxed);
+	const bool ok = used.fetch_add(1, std::memory_order_relaxed) < kUpgradesPerWindow;
+	const uint64_t g = ok ? granted.fetch_add(1, std::memory_order_relaxed) + 1 : granted.load(std::memory_order_relaxed);
+	const uint64_t d = ok ? deferred.load(std::memory_order_relaxed) : deferred.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (ok && (g & (g - 1)) == 0) {
+		std::printf("[menu-nativo] Texturas en vivo: %llu texturas con mas niveles hechas (como mucho %d cada 16 ms), %llu esperas\n",
+		            static_cast<unsigned long long>(g), kUpgradesPerWindow, static_cast<unsigned long long>(d));
+		std::fflush(stdout);
+	}
+	return ok;
+}
+
 static void HoldFromBaseLevel(TextureCache& cache, TextureCache::ImageDesc& desc, bool small_video_memory) {
 	const auto  base = desc.view_info.base_level;
 	const auto  last = base + desc.view_info.level_count - 1u;
@@ -638,9 +678,12 @@ static void HoldFromBaseLevel(TextureCache& cache, TextureCache::ImageDesc& desc
 		const char* value = std::getenv("KYTY_TEXTURE_REDUCE");
 		return value != nullptr && value[0] == 'o';
 	}();
-	const auto reduce = optimized && std::max(full.extent.width, full.extent.height) < 2048u ? 1u
-	                                                                                       : TextureReduceLevels(small_video_memory);
-	const auto drop   = reduce != 0 && full.IsBlock() && std::max(full.extent.width, full.extent.height) >= TextureReduceMinSize() &&
+	const LiveReduce lr       = LiveTextureReduce();
+	const bool       opt      = lr.live ? lr.optimized : optimized;
+	const auto       min_size = lr.live ? lr.min_size : TextureReduceMinSize();
+	const auto reduce = opt && std::max(full.extent.width, full.extent.height) < 2048u ? 1u
+	                                                                                  : (lr.live ? lr.levels : TextureReduceLevels(small_video_memory));
+	const auto drop   = reduce != 0 && full.IsBlock() && std::max(full.extent.width, full.extent.height) >= min_size &&
 	                          full.resources.levels > reduce && last >= reduce &&
 	                          !cache.IsRegionGpuModified(full.data.address, full.data.size) &&
 	                          !cache.HasGpuWrittenImageOverlap(full.data.address, full.data.size)
@@ -665,6 +708,29 @@ static void HoldFromBaseLevel(TextureCache& cache, TextureCache::ImageDesc& desc
 		desc.view_info.level_count = std::max(static_cast<uint32_t>(last), fh) - fh + 1u;
 		TexNativa::c_views.fetch_add(1, std::memory_order_relaxed);
 		return;
+	}
+	// (menu-nativo-ui) Texturas raised live: the image wanted (whole, or from first_held) is not held yet but one from a later
+	// level is (made under the earlier setting): it serves the view until the budget lets the new one be made.
+	if (lr.live && base == 0 && full.resources.layers == 1 && full.samples == 1 && full.type == Prospero::ImageType::kColor2D &&
+	    full.IsBlock() && !full.IsVolume() && !full.IsDepth() && !full.HasMetadata() && !full.HasStencil() &&
+	    full.tile_mode != Prospero::TileMode::kLinear && full.tile_mode != Prospero::TileMode::kDepth &&
+	    full.tile_mode != Prospero::TileMode::kRenderTarget) {
+		ImageInfo want {};
+		const bool want_held = first_held == 0 ? cache.HoldsImage(full) : (TextureFromLevel(full, first_held, want) && cache.HoldsImage(want));
+		if (!want_held) {
+			for (uint32_t k = first_held + 1; k <= std::min<uint32_t>(first_held + 2u, last); ++k) {
+				ImageInfo older {};
+				if (TextureFromLevel(full, k, older) && cache.HoldsImage(older)) {
+					if (!LiveUpgradeAllowed()) {
+						desc.info                  = older;
+						desc.view_info.base_level  = 0;
+						desc.view_info.level_count = last - k + 1u;
+						return;
+					}
+					break;
+				}
+			}
+		}
 	}
 	// (An array only for the levels left out: one held from its T#'s later base level is not tried.)
 	if (first_held == 0 || (drop == 0 && (!TexturePrefixEnabled(small_video_memory) || full.resources.layers > 1)) ||
