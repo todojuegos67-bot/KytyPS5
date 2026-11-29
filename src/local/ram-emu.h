@@ -9,6 +9,7 @@
 #include <windows.h>
 #include "ram-dueno.h"
 #include "cmd-mem.h"
+#include "pipe-commit.h"
 #include <psapi.h>
 #include <algorithm>
 #include <chrono>
@@ -202,6 +203,10 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 			u2 += std::snprintf(c2 + u2, sizeof(c2) - u2, "; command pools %lld, command buffers %lld (cola principal %lld)",
 			                    static_cast<long long>(CmdMem::g_pools.load()), static_cast<long long>(CmdMem::g_buffers.load()),
 			                    static_cast<long long>(CmdMem::g_main_buffers.load()));
+		if (PipeCommit::g_on.load() && u2 > 0 && u2 < static_cast<int>(sizeof(c2)) - 120)
+			u2 += std::snprintf(c2 + u2, sizeof(c2) - u2, "; pipelines vivos %lld, creados en %llu llamadas (%.0f ms), commit crecido dentro %.0f MiB",
+			                    static_cast<long long>(PipeCommit::g_live.load()), static_cast<unsigned long long>(PipeCommit::g_calls.load()),
+			                    static_cast<double>(PipeCommit::g_us.load()) / 1000.0, static_cast<double>(PipeCommit::g_grown.load()) / MiB);
 		std::printf("%s\n", c2);
 		std::fflush(stdout);
 	}

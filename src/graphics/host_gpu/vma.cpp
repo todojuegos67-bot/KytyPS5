@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "local/mem-guard.h"
-#include "local/ram-dueno.h"  // (vk-map) owner of each mapped Vulkan memory block in [ram-emu]/[ram-commit]
+#include "local/ram-dueno.h"
+#include "local/pipe-commit.h" // (pipe-commit)  // (vk-map) owner of each mapped Vulkan memory block in [ram-emu]/[ram-commit]
 #include "local/local-platform.h"
 
 #include <array>
@@ -255,6 +256,40 @@ VKAPI_ATTR void VKAPI_CALL TaggedUnmapMemory(VkDevice device, VkDeviceMemory mem
 	if (base != 0) RamDueno::Remove(base);
 }
 
+// (pipe-commit, KYTY_MEMORY_TAGS=1) Live pipelines and the emulator's private commit that grew inside vkCreate*Pipelines
+// (after - before on the calling thread; other threads' growth in the same window included: an upper bound). Data for
+// the ~10 GB of 64 MiB driver blocks that grow with the 2255 pipelines (log 20261129-192351-802); "[ram-commit]".
+PFN_vkCreateGraphicsPipelines g_real_gfx  = nullptr;
+PFN_vkCreateComputePipelines  g_real_comp = nullptr;
+PFN_vkDestroyPipeline         g_real_destroy_pipe = nullptr;
+template <class F>
+VkResult MeasurePipes(uint32_t count, VkPipeline* out, F&& call) {
+	const auto before = LocalPlatform::ProcessMemory().private_bytes;
+	const auto t0     = std::chrono::steady_clock::now();
+	const VkResult r  = call();
+	const auto after  = LocalPlatform::ProcessMemory().private_bytes;
+	PipeCommit::g_calls.fetch_add(1, std::memory_order_relaxed);
+	PipeCommit::g_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
+	                           std::memory_order_relaxed);
+	if (after > before) PipeCommit::g_grown.fetch_add(after - before, std::memory_order_relaxed);
+	if (out != nullptr)
+		for (uint32_t i = 0; i < count; i++)
+			if (out[i] != VK_NULL_HANDLE) PipeCommit::g_live.fetch_add(1, std::memory_order_relaxed);
+	return r;
+}
+VKAPI_ATTR VkResult VKAPI_CALL PipeGfx(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo* i,
+                                       const VkAllocationCallbacks* a, VkPipeline* p) {
+	return MeasurePipes(n, p, [&] { return g_real_gfx(d, c, n, i, a, p); });
+}
+VKAPI_ATTR VkResult VKAPI_CALL PipeComp(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo* i,
+                                        const VkAllocationCallbacks* a, VkPipeline* p) {
+	return MeasurePipes(n, p, [&] { return g_real_comp(d, c, n, i, a, p); });
+}
+VKAPI_ATTR void VKAPI_CALL PipeDestroy(VkDevice d, VkPipeline p, const VkAllocationCallbacks* a) {
+	if (p != VK_NULL_HANDLE) PipeCommit::g_live.fetch_sub(1, std::memory_order_relaxed);
+	g_real_destroy_pipe(d, p, a);
+}
+
 // (VRAM-DRV) VMA's own calls: marked as VMA (its blocks and dedicated allocations).
 VKAPI_ATTR VkResult VKAPI_CALL VmaAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* info,
                                                  const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
@@ -286,6 +321,17 @@ bool GraphicContext::CreateAllocator() {
 	if (g_real_allocate != nullptr) {
 		functions.vkAllocateMemory = VmaAllocateMemory;
 		functions.vkFreeMemory     = TaggedFreeMemory;
+	}
+	// (pipe-commit) only with KYTY_MEMORY_TAGS=1.
+	if (LocalPlatform::MemoryTagsEnabled() && g_real_gfx == nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines != nullptr &&
+	    VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines != nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipeline != nullptr) {
+		g_real_gfx          = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
+		g_real_comp         = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
+		g_real_destroy_pipe = VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipeline;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = PipeGfx;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines  = PipeComp;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipeline         = PipeDestroy;
+		PipeCommit::g_on.store(true);
 	}
 	// (vk-map) always: VMA's maps and the dispatcher's (vk::Device::mapMemory).
 	if (g_real_map == nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkMapMemory != nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkUnmapMemory != nullptr) {
