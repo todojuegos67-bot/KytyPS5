@@ -10,6 +10,7 @@
 #include "time-census.h"
 #include "tej-coser-sonda.h" // (tej-coser: sonda de llamadas por hilo, KYTY_TEJ=3)
 #include "tej-repro.h"       // (tej-repro: captura y reproduccion en sombra, KYTY_TEJ=3)
+#include "tej-barrera.h"      // (tej-barrera2: barreras de imagen del render, KYTY_TEJ=4)
 
 #include <array>
 #include <atomic>

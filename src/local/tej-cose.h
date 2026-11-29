@@ -26,6 +26,7 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "local/draw-state-observer.h"
 #include "local/tej-gancho.h" // (tej-corte)
+#include "local/tej-barrera.h" // (tej-barrera2)
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "local/vulkan-recording.h"
 #endif
@@ -304,6 +305,11 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 			if (!SameImg(b.subresource_states[k], i.sub[k]))
 				return Add(MImgState), ImgWhy(b.subresource_states[k], i.sub[k]), false;
 	}
+	// (tej-barrera2) una imagen que el render transiciono dentro de paquetes por la traduccion normal: no se cose
+	if (TejBarrera::Full()) return TejBarrera::g_refused.fetch_add(1, std::memory_order_relaxed), Add(MImgState), false;
+	for (const auto& i: p.ist)
+		if (TejBarrera::Has(reinterpret_cast<uint64_t>(static_cast<VkImage>(i.image->backing.image))))
+			return TejBarrera::g_refused.fetch_add(1, std::memory_order_relaxed), Add(MImgState), false;
 	const uint64_t tc0 = __rdtsc();
 	Add(CTkImg, tc0 - ti);
 	auto& sch = r.GetCommandScheduler();
@@ -325,11 +331,14 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	if (p.pre == 0) return Add(CPreNone), Add(MReplayBad), false;
 	if (p.pre == 2) return Add(MReplayBad), false;
 	if (p.pre != 1) return Add(MSet), false;
+	TejBarrera::t_ver_imgs.clear(); // (tej-barrera2: el paquete verificado antes ya acabo)
 	// Verificacion: 1 de cada 16 que se coserian se traduce por el camino normal y se compara.
 	static uint32_t vk = 0;
 	if ((vk++ & 15u) == 15u) {
 		if (TejCoser::g_live.on) TejCoser::Finish(false);
 		Verdict();
+		TejBarrera::t_ver_imgs.clear(); // (tej-barrera2) imagenes de p.ist del paquete que se verifica
+		for (const auto& i: p.ist) TejBarrera::t_ver_imgs.push_back(reinterpret_cast<uint64_t>(static_cast<VkImage>(i.image->backing.image)));
 		TejCoser::g_vwant = true;
 		TejCoser::RenderOpen(c, keep, true, true, r);
 		if (!TejCoser::g_live.on) TejCoser::g_vwant = false;
@@ -467,6 +476,7 @@ inline void Print(double frames, double ns_per_tick, bool b_side, double delta) 
 	            static_cast<double>(TejCoser::g_hold_wait_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
 	            static_cast<double>(TejCoser::g_hold_timeouts.exchange(0, std::memory_order_relaxed)));
 	TejGancho::PosPrint(f); // (tej-gancho-pos, solo KYTY_TECHO)
+	TejBarrera::Print(); // (tej-barrera2)
 	if (TejGancho::TechoOn())
 		std::printf("[tej-barrera] End+barrera+Begin del mismo rendering por la traduccion normal: %llu en total (renderings aprendidos, ya no se cosen)\n",
 		            static_cast<unsigned long long>(TejCoser::g_bar_seen.load(std::memory_order_relaxed)));

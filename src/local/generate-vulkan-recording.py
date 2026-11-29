@@ -141,6 +141,11 @@ def generate(registry, header):
             # (vkCmdDraw* de la ruta de paquetes, renderDraw.cpp LocalDrawRecording::Record, da los mismos Id y escalares)
             declarations.append(f'    if (TejCoser::t_on) TejCoser::Call(TejCoser::Id("{base}"), TejCoser::{probe_cls}, '
                                 '{' + ', '.join(f'static_cast<uint64_t>({n})' for n in scalars) + '});')
+            # (tej-barrera2) barreras de imagen del render: VkImage, layouts, acceso y etapas (local/tej-barrera.h)
+            if base == 'vkCmdPipelineBarrier':
+                declarations.append('    if (TejCoser::t_on) TejBarrera::Note1(srcStageMask, dstStageMask, imageMemoryBarrierCount, pImageMemoryBarriers);')
+            elif base == 'vkCmdPipelineBarrier2':
+                declarations.append('    if (TejCoser::t_on) TejBarrera::Note2(pDependencyInfo);')
         # (tej-repro, KYTY_TEJ=3 paso A) Captura de draws y sus binds (trabajador), seguidor de estado (render) y, para
         # cada vkCmd*, un Stub_ que solo hashea (dispatcher de DESCARTE: la reproduccion en sombra nunca llega al driver).
         if name.startswith('vkCmd') and ret == 'void':
