@@ -11,12 +11,10 @@
 namespace SimCpus {
 // 0: apagado.
 inline int N() {
-	static const int n = [] {
-		const char* v = std::getenv("KYTY_SIM_CPUS");
-		const int   k = v != nullptr ? std::atoi(v) : 0;
-		return k >= 1 && k <= 63 ? k : 0;
-	}();
-	return n;
+	// (Read each time: the launcher sets it from settings.ini sim_cpu before the game starts.)
+	const char* v = std::getenv("KYTY_SIM_CPUS");
+	const int   k = v != nullptr ? std::atoi(v) : 0;
+	return k >= 1 && k <= 63 ? k : 0;
 }
 // Pura (banco): las n primeras CPUs de `system`.
 inline uint64_t MaskFrom(uint64_t system, int n) {

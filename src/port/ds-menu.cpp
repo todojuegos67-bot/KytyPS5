@@ -3136,6 +3136,8 @@ void DrawPcTab(float unit) {
 	if (pc.vram > 0) gpu += "  (" + (g_rt.launched.simulate_vram8 ? std::string(I18n::T("8 GB simulados")) : std::to_string((pc.vram + (512ull << 20)) >> 30) + " GB") + ")";
 	if (!pc.nvidia && !pc.gpu.empty()) gpu += std::string("  (") + I18n::T("sin DLSS: solo NVIDIA") + ")";
 	InfoLine("Gráfica", gpu, ink);
+	if (g_rt.launched.SimActive()) // (sim-equipo) the run is a test: say so where the PC is described
+		InfoLine("MODO DE PRUEBA", std::string("CPU ") + g_rt.launched.sim_cpu + " | RAM " + g_rt.launched.sim_ram + " | VRAM " + g_rt.launched.sim_vram, red);
 	InfoLine("Procesador y RAM", (pc.cpu.empty() ? std::string("?") : pc.cpu) + "  |  " + (g_rt.launched.simulate_ram16 ? std::string(I18n::T("16 GB RAM (simulados)")) : std::to_string(pc.ram_gb) + " GB RAM"), ink);
 	if (!pc.recommended.empty()) {
 		InfoLine("Modo recomendado", I18n::T(pc.recommended.c_str()), pc.unsupported ? red : kGold);
@@ -5047,8 +5049,22 @@ void LauncherPerformance(Settings& s) {
 		RowEnd(y);
 	}
 	// (11-14) Pruebas: la gráfica limitada a 8 GB de memoria de vídeo (KYTY_SIMULATE_VRAM_MB=8192).
-	LCheckRow("Simular gráfica de 8 GB (pruebas)", s.simulate_vram8,
-	          "Solo para pruebas: el juego usa como mucho 8 GB de memoria de vídeo, como en una gráfica de 8 GB, aunque la tuya tenga más. Se aplica al iniciar el juego.");
+	{
+		// (sim-equipo, 11-29) Pruebas: simular un PC pequeno (CPU, RAM, VRAM). Se ve en rojo y en el log ([sim]).
+		const float y = RowY() + U(4);
+		ImGui::SetCursorScreenPos({g_lbox.at.x + U(12), y});
+		ImGui::TextColored(s.SimActive() ? ImVec4(1.0f, 0.35f, 0.3f, 1.0f) : kGoldL, "%s",
+		                   I18n::T(s.SimActive() ? "Simular equipo pequeño: MODO DE PRUEBA ACTIVO" : "Simular equipo pequeño (pruebas)"));
+		Tip("Solo para pruebas: el juego se comporta como en un PC más pequeño que el tuyo. CPU: solo usa esos hilos. RAM: se aparta y bloquea el resto de tu memoria para que Windows pagine como en un PC de esa RAM. VRAM: el juego cuenta con una gráfica de esa memoria. Se aplica al iniciar el juego. Déjalo todo en \"la real\" para jugar.");
+		RowEnd(y, 26);
+	}
+	LChoice("CPU simulada", kSimCpu, kSimCpuCount, s.sim_cpu,
+	        "Hilos de CPU que puede usar el juego (los primeros de tu procesador): 8 = 4 núcleos, 12 = 6 núcleos, 16 = 8 núcleos.");
+	LChoice("RAM simulada", kSimRam, kSimRamCount, s.sim_ram,
+	        "RAM total del PC simulado: el resto de tu RAM queda apartada y bloqueada mientras juegas (se libera al cerrar).");
+	LChoice("VRAM simulada", kSimVram, kSimVramCount, s.sim_vram,
+	        "Memoria de vídeo de la gráfica simulada: el juego y sus cachés se ajustan a ese tamaño.");
+	s.simulate_vram8 = s.sim_vram == "8";
 	{
 		// (perfopts-1107) Opciones de rendimiento: upstream KytyPS5's opt-in switches, off = as before.
 		const float y = RowY() + U(4);

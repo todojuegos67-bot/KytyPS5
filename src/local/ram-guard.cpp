@@ -21,6 +21,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -2940,6 +2941,21 @@ void Start() {
 #if defined(_WIN32)
 	static std::once_flag once;
 	std::call_once(once, [] {
+		// (sim-equipo, 11-29) The launcher's test module, said in one line, and the RAM ballast it asks for
+		// (HoldRamBallast was left uncalled since 11-12: KYTY_SIMULATE_RAM_MB only lowered the counted RAM).
+		{
+			const auto env = [](const char* k) { const char* v = std::getenv(k); return v != nullptr && *v != '\0' ? v : "real"; };
+			HoldRamBallast();
+			std::printf("[sim] cpu %s (KYTY_SIM_CPUS) | ram %s MiB (KYTY_SIMULATE_RAM_MB, lastre %llu MiB bloqueado) | vram %s MiB "
+			            "(KYTY_SIMULATE_VRAM_MB)%s\n",
+			            env("KYTY_SIM_CPUS"), env("KYTY_SIMULATE_RAM_MB"),
+			            static_cast<unsigned long long>(g_ram_ballast.load() >> 20u), env("KYTY_SIMULATE_VRAM_MB"),
+			            std::string_view(env("KYTY_SIM_CPUS")) != "real" || std::string_view(env("KYTY_SIMULATE_RAM_MB")) != "real" ||
+			                    std::string_view(env("KYTY_SIMULATE_VRAM_MB")) != "real"
+			                ? "  << MODO DE PRUEBA"
+			                : "");
+			std::fflush(stdout);
+		}
 		if (RamLineEnabled()) std::thread(RamLineThread).detach(); // (ram2; its own switch, with the guard off too)
 		if (RamXEnabled()) std::thread(RamXThread).detach(); // (ramx: KYTY_RAMX=1, read-only)
 		if (const char* v = Env("KYTY_RAM_EMU"); v != nullptr && v[0] == '1') std::thread(RamEmuThread).detach(); // (ram-emu)

@@ -90,7 +90,13 @@ Topologia Detectar() {
 }
 
 const Topologia& Get() {
-	static const Topologia t = Detectar();
+	// (sim-cpus) Again when KYTY_SIM_CPUS changes (the launcher's sim_cpu, set before the game starts).
+	static Topologia t;
+	static int       sim = -1;
+	if (const int now = SimCpus::N(); now != sim) {
+		sim = now;
+		t   = Detectar();
+	}
 	return t;
 }
 

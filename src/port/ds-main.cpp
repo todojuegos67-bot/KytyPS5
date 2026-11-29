@@ -1602,7 +1602,10 @@ int main(int argc, char* argv[]) {
 	GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask);
 	if (const int sim = SimCpus::N(); sim != 0) { // (sim-cpus: the simulated CPU is all the game sees)
 		const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(system_mask), sim);
-		if (m != 0) process_mask = system_mask = static_cast<DWORD_PTR>(m);
+		if (m != 0) {
+			process_mask = system_mask = static_cast<DWORD_PTR>(m);
+			(void)SetProcessAffinityMask(GetCurrentProcess(), system_mask); // (children inherit it)
+		}
 	}
 	const auto cpu_mask = [&]() {
 		uint64_t m = system_mask;
