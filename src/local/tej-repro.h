@@ -92,6 +92,14 @@ struct Content {
 	E e[kN];
 };
 inline Content                g_content;
+// (tej-blk, diag) origen de cada subida apuntada por direccion BDA: puntero de origen (host), tamano, hilo (1 trabajador)
+struct ContentSrc {
+	struct E {
+		std::atomic<uint64_t> key {0}, src {0}, sz {0}, h {0};
+	};
+	E e[Content::kN];
+};
+inline ContentSrc g_csrc;
 inline std::atomic<uint64_t>  g_content_n {0}, g_content_big {0};
 // (A3b) solo se apunta lo que pasa por StreamBuffer::Copy, hasheando el ORIGEN en memoria del host (cacheable); nunca se
 // leen los bytes ya escritos en el anillo mapeado (memoria de GPU combinada en escritura: leerla costaba ~90 ms/fot en B).
@@ -167,7 +175,12 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 	const uint64_t h0 = ContentHash(data, size);
 	uint64_t h = TejCoser::Mix(0x5eedull, h0);
 	h |= 1;
-	if (bda != 0) BdaRange(bda + offset, size), ContentPut(bda + offset, h);
+	if (bda != 0) {
+		BdaRange(bda + offset, size), ContentPut(bda + offset, h);
+		auto& x = g_csrc.e[ContentSlot(bda + offset) >> (64 - Content::kBits)];
+		x.key.store(bda + offset, std::memory_order_relaxed), x.src.store(reinterpret_cast<uint64_t>(data), std::memory_order_relaxed);
+		x.sz.store(size | (uint64_t {t_cap_on() ? 1u : 0u} << 63), std::memory_order_relaxed), x.h.store(h, std::memory_order_relaxed);
+	}
 	ContentPut(HandleKey(handle, offset), h);
 	g_content_n.fetch_add(1, std::memory_order_relaxed);
 }
@@ -198,6 +211,7 @@ struct DrawRec {
 	uint64_t x[kState] {}, xn[kState] {}; // estado vigente por categoria (exacto / sin handles) en ESTE draw
 	uint64_t v = 0, vn = 0;               // argumentos del draw
 	uint64_t pw[kPushQ] {};               // push de graficos (offset 0) por palabra, por contenido
+	uint64_t praw[kPushQ] {};             // (tej-blk) las mismas palabras sin sustituir (direcciones de anillo)
 };
 inline thread_local uint64_t t_key = 0; // clave PM4 del draw en curso (render: OnDraw; sombra: marcador @draw)
 inline thread_local uint32_t t_sub = 0;
@@ -221,6 +235,7 @@ struct Acc {
 	uint64_t hd = kBasis, hdn = kBasis;
 	uint64_t pq[kPushQ] {}; // (diag) secuencia de cada palabra de las push constants de graficos (offset 0) en los draws
 	uint64_t pcur[kPushQ] {};
+	uint64_t praw[kPushQ] {}; // (tej-blk)
 	uint32_t draws = 0;
 	bool     overflow = false;
 	std::vector<DrawRec>* dl = nullptr; // (A4) lista por draw con su ID (render: g_rdl, sombra: g_sdl)
@@ -235,7 +250,7 @@ struct Acc {
 		for (auto& e : slot) e.key = 0;
 		used = 0, overflow = false, ib = ibn = 0;
 		for (uint32_t c = 0; c < kState; ++c) s[c] = sn[c] = 0;
-		for (uint32_t i = 0; i < kPushQ; ++i) pcur[i] = 0;
+		for (uint32_t i = 0; i < kPushQ; ++i) pcur[i] = 0, praw[i] = 0;
 		ResetDraws();
 	}
 	Acc() { ResetDraws(); }
@@ -246,6 +261,7 @@ struct Acc {
 			r = &dl->emplace_back();
 			r->key = t_key, r->sub = t_sub++, r->indexed = indexed ? 1 : 0, r->v = v, r->vn = vn;
 			std::memcpy(r->pw, pcur, sizeof(pcur));
+			std::memcpy(r->praw, praw, sizeof(praw));
 		}
 		for (uint32_t c = 0; c < kState; ++c) {
 			uint64_t x = s[c], xn = sn[c];
@@ -462,6 +478,7 @@ struct Rec {
 				if (k[2] == 0 && na > 0 && ap[0] != nullptr) {
 					const size_t q = ab[0] / 8 < kPushQ ? ab[0] / 8 : kPushQ;
 					std::memcpy(a.pcur, pcb != 0 ? static_cast<const void*>(pc) : ap[0], q * 8);
+					std::memcpy(a.praw, ap[0], q * 8); // (tej-blk)
 				}
 				break;
 			}

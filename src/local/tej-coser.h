@@ -258,7 +258,32 @@ inline int AlignCompare(bool funnel) {
 		}
 		if (a.xn[TejRepro::CPush] != b.xn[TejRepro::CPush])
 			for (uint32_t q = 0; q < TejRepro::kPushQ; ++q)
-				if (a.pw[q] != b.pw[q]) Add(static_cast<K>(APw0 + q));
+				if (a.pw[q] != b.pw[q]) {
+					Add(static_cast<K>(APw0 + q));
+					// (tej-blk) que bloque difiere: direccion de anillo de cada lado, su origen, tamano y hash (4 veces)
+					static uint32_t shown = 0;
+					if (shown < 4 && g_vwant) {
+						++shown;
+						const auto src = [](uint64_t addr, uint64_t& s, uint64_t& z, uint64_t& h) {
+							const auto& x = TejRepro::g_csrc.e[TejRepro::ContentSlot(addr) >> (64 - TejRepro::Content::kBits)];
+							const bool  ok = x.key.load(std::memory_order_relaxed) == addr;
+							s = ok ? x.src.load(std::memory_order_relaxed) : 0, z = ok ? x.sz.load(std::memory_order_relaxed) : 0;
+							h = ok ? x.h.load(std::memory_order_relaxed) : 0;
+						};
+						uint64_t rs, rz, rh, ws, wz, wh;
+						src(a.praw[q], rs, rz, rh), src(b.praw[q], ws, wz, wh);
+						std::printf("[tej] VERIFICA push distinto dw%u-%u (draw %llx.%u): render 0x%llx -> origen 0x%llx %llu B hash %llx%s |"
+						            " trabajador 0x%llx -> origen 0x%llx %llu B hash %llx%s | mismo origen %s, mismo tamano %s\n",
+						            q * 2, q * 2 + 1, static_cast<unsigned long long>(a.key), a.sub,
+						            static_cast<unsigned long long>(a.praw[q]), static_cast<unsigned long long>(rs),
+						            static_cast<unsigned long long>(rz & ~(1ull << 63)), static_cast<unsigned long long>(rh),
+						            rz >> 63 ? " (apuntado por trabajador!)" : "", static_cast<unsigned long long>(b.praw[q]),
+						            static_cast<unsigned long long>(ws), static_cast<unsigned long long>(wz & ~(1ull << 63)),
+						            static_cast<unsigned long long>(wh), wz >> 63 ? "" : " (apuntado por render!)",
+						            rs == ws ? "SI" : "no", (rz << 1) == (wz << 1) ? "si" : "no");
+						std::fflush(stdout);
+					}
+				}
 		if (eq) Add(AEq);
 		if (eqn) Add(AEqNh), ++ok;
 	}
