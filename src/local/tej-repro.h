@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <type_traits>
@@ -165,7 +166,30 @@ KYTY_TEJ_CRC [[nodiscard]] inline uint64_t ContentHash(const uint8_t* d, uint64_
 	return a ^ (b << 21 | b >> 43) ^ (c << 42 | c >> 22) ^ (n * 0x9e3779b97f4a7c15ull);
 }
 // Gancho de StreamBuffer::Commit: [data, data+size) recien subido en (handle, offset), direccion bda (0: sin BDA).
-inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const uint8_t* data, uint64_t size) noexcept {
+// (tej-dump, solo KYTY_TECHO=1) bytes crudos de los bloques pequenos apuntados (<= 512 B) y que dwords se sustituyeron por
+// contenido, por direccion: VERIFICA 'push distinto' dice que dwords del bloque difieren entre render y trabajador.
+struct BlkDump {
+	struct E {
+		std::atomic<uint64_t> key {0};
+		uint32_t              n = 0;
+		uint32_t              sub[4] {}; // bit por dword sustituido (128 dwords)
+		uint32_t              w[128] {};
+	};
+	static constexpr uint32_t kBits = 12;
+	E e[1u << kBits];
+};
+[[nodiscard]] inline bool DumpOn() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_TECHO");
+		return v != nullptr && std::atoi(v) != 0;
+	}();
+	return on;
+}
+[[nodiscard]] inline BlkDump& Dump() {
+	static BlkDump* const p = new BlkDump();
+	return *p;
+}
+inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const uint8_t* data, uint64_t size, uint64_t max = kContentMax) noexcept {
 	if (data == nullptr || size == 0) return;
 	struct T { // (A3b) cronometra 1 de cada 16 llamadas (x16): rdtsc cuesta ~10-20 ns, tanto como una subida pequena
 		uint64_t t0 = (++t_cost_tick & 15) == 0 ? __rdtsc() : 0;
@@ -173,7 +197,7 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 			if (t0 != 0) g_cost_note[t_cap_on() ? 1 : 0].fetch_add((__rdtsc() - t0) * 16, std::memory_order_relaxed);
 		}
 	} timer;
-	if (size > kContentMax) {
+	if (size > max) {
 		g_content_big.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
@@ -187,6 +211,7 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 		const uint64_t     lo = g_bda_lo.load(std::memory_order_relaxed), hi = g_bda_hi.load(std::memory_order_relaxed);
 		uint32_t           inner = 0;
 		alignas(8) uint8_t tmp[kNest];
+		uint32_t           sub[4] {};
 		if (size <= kNest && size >= 8 && lo < hi) {
 			std::memcpy(tmp, data, size);
 			for (uint64_t i = 0; i + 8 <= size; i += 4) {
@@ -196,8 +221,17 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 				uint64_t hx;
 				if (!ContentGet(a, hx)) continue;
 				std::memcpy(tmp + i, &hx, 8);
+				sub[(i / 4) >> 5] |= 1u << ((i / 4) & 31), sub[((i / 4) + 1) >> 5] |= 1u << (((i / 4) + 1) & 31);
 				i += 4, ++inner;
 			}
+		}
+		if (bda != 0 && size <= kNest && DumpOn()) { // (tej-dump)
+			auto& d = Dump().e[ContentSlot(bda + offset) >> (64 - BlkDump::kBits)];
+			d.key.store(0, std::memory_order_relaxed);
+			d.n = static_cast<uint32_t>(size / 4);
+			std::memcpy(d.sub, sub, sizeof(sub));
+			std::memcpy(d.w, data, size & ~uint64_t {3});
+			d.key.store(bda + offset, std::memory_order_release);
 		}
 		h0 = inner != 0 ? ContentHash(tmp, size) ^ 0x6e657374ull : ContentHash(data, size);
 		if (inner != 0) g_nest.fetch_add(inner, std::memory_order_relaxed);

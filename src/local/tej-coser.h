@@ -282,6 +282,29 @@ inline int AlignCompare(bool funnel) {
 						            static_cast<unsigned long long>(wh), wz >> 63 ? "" : " (apuntado por render!)",
 						            rs == ws ? "SI" : "no", (rz << 1) == (wz << 1) ? "si" : "no");
 						std::fflush(stdout);
+						if (TejRepro::DumpOn()) { // (tej-dump) que dwords del bloque difieren
+							const auto get = [](uint64_t x) -> const TejRepro::BlkDump::E* {
+								const auto& d = TejRepro::Dump().e[TejRepro::ContentSlot(x) >> (64 - TejRepro::BlkDump::kBits)];
+								return d.key.load(std::memory_order_acquire) == x ? &d : nullptr;
+							};
+							const auto* dr = get(a.praw[q]);
+							const auto* dw = get(b.praw[q]);
+							if (dr == nullptr || dw == nullptr || dr->n != dw->n)
+								std::printf("[tej] VERIFICA bloque: sin copia (render %s, trabajador %s)\n", dr ? "si" : "no", dw ? "si" : "no");
+							else {
+								std::printf("[tej] VERIFICA bloque %u dwords, distintos (dw: render/trabajador, s = sustituido por contenido):", dr->n);
+								uint32_t k = 0;
+								for (uint32_t z = 0; z < dr->n && k < 12; ++z) {
+									const bool sr = ((dr->sub[z >> 5] >> (z & 31)) & 1u) != 0, sw = ((dw->sub[z >> 5] >> (z & 31)) & 1u) != 0;
+									if (sr && sw) continue; // (los dos sustituidos: cuenta el contenido)
+									if (dr->w[z] == dw->w[z] && sr == sw) continue;
+									++k;
+									std::printf(" %u: 0x%x%s/0x%x%s", z, dr->w[z], sr ? "s" : "", dw->w[z], sw ? "s" : "");
+								}
+								std::printf("\n");
+							}
+							std::fflush(stdout);
+						}
 					}
 				}
 		if (eq) Add(AEq);
