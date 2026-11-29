@@ -78,8 +78,10 @@ const Choice kShadows[] = {{"maximo", "Máximo"}, {"alto", "Alto"}, {"medio", "M
 const int    kShadowCount = 5;
 const Choice kIbl[] = {{"mitad", "Mitad"}, {"completa", "Completa"}};
 const int    kIblCount = 2;
-const Choice kTess[] = {{"bajo", "Bajo"}, {"optimizado", "Optimizado"}, {"medio", "Medio"}, {"alto", "Alto"}, {"ultra", "Ultra"}, {"extremo", "Extremo"}};
-const int    kTessCount = 6;
+// (calidad-general) + the PS4 consoles' own (the game's renderconfig_ps4_neo / ps4_base): PS4 Pro 5 / 0.05 / 9 / 3,
+// PS4 7 / 0.05 / 11 / 3; "medio" is renderconfig_ps5_perf's, "alto" renderconfig_ps5_high's.
+const Choice kTess[] = {{"bajo", "Bajo"}, {"ps4pro", "PS4 Pro"}, {"optimizado", "Optimizado"}, {"ps4", "PS4"}, {"medio", "Medio"}, {"alto", "Alto"}, {"ultra", "Ultra"}, {"extremo", "Extremo"}};
+const int    kTessCount = 8;
 const Choice kDetails[] = {{"ultra", "Ultra"}, {"muy-alto", "Muy alto (cine)"}, {"alto", "Alto (rendimiento de PS5)"}, {"normal", "Normal"}, {"optimizado", "Optimizado"}, {"bajo", "Bajo"}};
 const int    kDetailCount = 6;
 const Choice kReflections[] = {{"ultra", "Ultra"}, {"alto", "Alto (de serie)"}, {"normal", "Normal"}, {"optimizado", "Optimizado"}, {"bajo", "Bajo"}};
@@ -1421,7 +1423,9 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 			    {"medio", "r_tessellationDensity=8.0;r_tessellationSmallestEdgeLength=0.04;r_tessellationFadeOutStart=12.0;r_tessellationFadeOutRange=3.0"},
 			    {"alto", "r_tessellationDensity=18.0;r_tessellationSmallestEdgeLength=0.02;r_tessellationFadeOutStart=15.0;r_tessellationFadeOutRange=3.0"},
 			    {"ultra", "r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.015;r_tessellationFadeOutStart=25.0;r_tessellationFadeOutRange=5.0"},
-			    {"extremo", "r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.01;r_tessellationFadeOutStart=40.0;r_tessellationFadeOutRange=8.0"}};
+			    {"extremo", "r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.01;r_tessellationFadeOutStart=40.0;r_tessellationFadeOutRange=8.0"},
+			    {"ps4pro", "r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.05;r_tessellationFadeOutStart=9.0;r_tessellationFadeOutRange=3.0"},
+			    {"ps4", "r_tessellationDensity=7.0;r_tessellationSmallestEdgeLength=0.05;r_tessellationFadeOutStart=11.0;r_tessellationFadeOutRange=3.0"}};
 			std::string x = std::string("r_iblResolution=") + (ibl == "completa" ? "Full" : "HalfResX");
 			if (auto it = tess_cv.find(tess); it != tess_cv.end()) x += ";" + it->second;
 			// (ds-pc-port37) The "Ajustes del juego" next (the launcher's order: IBL / tessellation, its game settings, the user's).
@@ -1898,7 +1902,10 @@ void RtAllOff(Settings* s) {
 // FUN_00431500 / FUN_00450a20 / FUN_00958700; read every frame: Distancia +0xc54 FUN_00a11940, Teselado +0x994
 // FUN_00a2a8a0, SSR +0x798..+0x7a7 FUN_00933d80, AA +0xab0..+0xac8 TemporalAA FUN_009e8800, sun shadow splits by
 // CascadedShadows 0xa11220, IBL: the four kRTT_SpecularIBL targets of FUN_00917c30) and the emulator's (textures,
-// filtering, LOD bias). Rendimiento and Cine are the PS5's own modes: Rendimiento = display mode 3 (the 3D at
+// filtering, LOD bias). The game's own renderconfigs (app0/misc renderconfig_*.txt) differ only in r_iblResolution,
+// the tessellation and r_Wants4K: ps5_perf HalfResX 8/0.04/12/3 WantsHigh, ps5_high Full 18/0.02/15/3 WantsSuperHigh,
+// ps5_trinity Full 13/0.04/13/3, ps4_base HalfResX 7/0.05/11/3, ps4_neo HalfResX 5/0.05/9/3; all 2 cascades.
+// Rendimiento and Cine are the PS5's own modes: Rendimiento = display mode 3 (the 3D at
 // 2560x1440 for a 3840x2160 output, ratio 1.5; detail "alto" = the performance config's IBL HalfX and tessellation
 // 8 / 0.04 / 12 / 3), Cine = display mode 4 (the 3D at the output's size; "muy-alto" = the cinematic config's IBL Full,
 // tessellation 18 / 0.02 / 15 / 3, 2 cascades to 250 m) (FUN_0090a600's mode tables; ds-settings.cpp's detail table).
@@ -1925,13 +1932,15 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 		bool        effects;
 	};
 	static const Q q[] = {
-	    {"extremo", "0", "standard", "maximo", "ultra", "ultra", "ultra", "ultra", "completa", "extremo", true, "2", 1.0, true},
-	    {"ultra", "0", "standard", "maximo", "ultra", "ultra", "ultra", "alto", "completa", "ultra", true, "1", 1.0, true},
-	    {"cine", "0", "standard", "maximo", "muy-alto", "alto", "alto", "normal", "completa", "alto", false, "0", 1.0, true},
+	    // (Sombras / Detalle: Maximo / Alto in every level, the game's own: their convars - sun distances +0xd8..+0xec,
+	    // cascades +0xa00 - have no confirmed per-frame reader, and every renderconfig of the game keeps 2 cascades.)
+	    {"extremo", "0", "standard", "maximo", "alto", "ultra", "ultra", "ultra", "completa", "extremo", true, "2", 1.0, true},
+	    {"ultra", "0", "standard", "maximo", "alto", "ultra", "ultra", "alto", "completa", "ultra", true, "1", 1.0, true},
+	    {"cine", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "completa", "alto", false, "0", 1.0, true},
 	    {"rendimiento", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "mitad", "medio", false, "0", 1.5, true},
-	    {"optimizado", "1", "high", "alto", "normal", "normal", "normal", "normal", "mitad", "optimizado", false, "0", 1.72, true},
-	    {"bajo", "o", "low", "medio", "optimizado", "optimizado", "optimizado", "normal", "mitad", "bajo", false, "0", 2.0, true},
-	    {"muy-bajo", "2", "lowest", "bajo", "bajo", "bajo", "bajo", "normal", "mitad", "bajo", false, "0", 3.0, false},
+	    {"optimizado", "1", "high", "maximo", "alto", "normal", "normal", "normal", "mitad", "ps4", false, "0", 1.72, true},
+	    {"bajo", "o", "low", "maximo", "alto", "optimizado", "optimizado", "normal", "mitad", "ps4pro", false, "0", 2.0, true},
+	    {"muy-bajo", "2", "lowest", "maximo", "alto", "bajo", "bajo", "normal", "mitad", "bajo", false, "0", 3.0, false},
 	};
 	const Q* p = nullptr;
 	for (const auto& x: q)
