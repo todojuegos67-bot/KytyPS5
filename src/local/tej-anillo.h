@@ -45,4 +45,18 @@ inline void Note(S& ring, uint64_t offset) {
 	                      ring.HasDeviceAddress() ? ring.BufferDeviceAddress() : 0, offset, t_tmp.data(), size);
 }
 
+// (tej-nulo) El bufer nulo de los V# vacios es la base del anillo de tabla de CADA hilo: otra direccion en render y
+// trabajador. Se apunta con un hash fijo "nulo" para que dos bloques con V# vacios casen. Seguro: el bloque lleva junto
+// a la direccion el tamano en dwords (0 en el nulo), asi que un nulo nunca casa con una copia real aunque una copia en
+// el offset 0 del anillo la pise (entonces sale distinto: no se cose).
+inline thread_local uint64_t t_null_seen = 0;
+inline void NoteNull(uint64_t bda) noexcept {
+	if (!Active() || bda == 0) return;
+	constexpr uint64_t kNull = 0x6e756c6c62756631ull | 1;
+	uint64_t h = 0;
+	if (t_null_seen == bda && TejRepro::ContentGet(bda, h) && h == kNull) return;
+	t_null_seen = bda;
+	TejRepro::BdaRange(bda, 16), TejRepro::ContentPut(bda, kNull);
+}
+
 } // namespace TejAnillo

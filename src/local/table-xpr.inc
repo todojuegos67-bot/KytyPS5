@@ -2077,6 +2077,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	// A null buffer's device address: valid memory (the shaders' loads of a buffer are not branched around its bounds:
 	// out of bounds they load its first dword).
 	const vk::DeviceAddress null_device = upload.BufferDeviceAddress();
+	TejAnillo::NoteNull(null_device); // (tej-anillo: el nulo de cada hilo, mismo contenido en todos)
 	// A V#'s buffer word (IR::BufferWord, as IR::BufferDescriptorWord makes it) and stride. (Each format's class
 	// once: the V#s of every draw's buffers asked for it.)
 	static const auto format_classes = [] {
