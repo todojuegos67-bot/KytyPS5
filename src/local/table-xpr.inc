@@ -1335,6 +1335,7 @@ void GpuReadProbePrint() {
 } // namespace
 
 bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
+	BloquesSub::CountedTimer sub_ev(BloquesSub::YEvTotal, BloquesSub::NEvTotal); // (bloques-sub, solo TECHO)
 	auto&      table     = OwnTable();
 	const auto stages    = pair.programs[1] != nullptr ? 2u : 1u;
 	auto&      resources = m_context.GetGpuResources();
@@ -1351,6 +1352,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	// (KYTY_GPUREAD_PROBE) A run read through `reader`, noted when its memory is GPU-written.
 	const auto read_run = [&](uint32_t st, uint32_t index, uint64_t address, uint32_t count, uint32_t first,
 	                          uint32_t* out) {
+		BloquesSub::CountedTimer sub_read(BloquesSub::YEvRead, BloquesSub::NEvRead); // (bloques-sub)
 		TrustedDepth::NoteRun(st, first, count, address); // (trust1: while an XPR depth draw captures its reads)
 		if (!probing) {
 			reader.Read(address, count, out);
@@ -1407,6 +1409,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	// path's evaluation, which fails past it: so does this one.)
 	const auto locate = [&](uint64_t low, uint64_t high, uint32_t offset, int32_t immediate, uint32_t count,
 	                        uint64_t& out, bool bounded = false, uint32_t records = 0) {
+		BloquesSub::CountedTimer sub_locate(BloquesSub::YEvLocate, BloquesSub::NEvLocate); // (bloques-sub)
 		if (bounded) {
 			const auto stride = (static_cast<uint32_t>(high) >> 16u) & 0x3fffu;
 			const auto size   = stride == 0 ? uint64_t {records} : uint64_t {stride} * records;
@@ -1438,6 +1441,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	// A stage from its plan's operands: for user data the flat form cannot index (fewer words than it reads, or more
 	// than 64: one beyond them reads 0 here, the flat form's constant 0 stands for those of 64 and up).
 	const auto by_operands = [&](uint32_t st) {
+		BloquesSub::CountedTimer sub_ops(BloquesSub::YEvOperands, BloquesSub::NEvOperands); // (bloques-sub)
 		const auto& program = *pair.programs[st];
 		const auto& plan    = program.table_plan;
 		auto&       slots   = table.blocks[st];
@@ -1477,6 +1481,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	// one set whatever order the records name them in), their count and words in the set's key, the key mapping (by
 	// key) in the block. False: the normal path takes it (a table not readable, more candidates or keys than room).
 	const auto indirect = [&](uint32_t st) {
+		BloquesSub::CountedTimer sub_ind(BloquesSub::YEvIndirect, BloquesSub::NEvIndirect); // (bloques-sub)
 		const auto& program = *pair.programs[st];
 		auto&       out     = table.indirect[st];
 		out.clear();
@@ -1650,6 +1655,7 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
 // The V#s' words and their resolved entries (TableXpr::entries), as soon as TableEvaluate made the slots they are read
 // from: the entries' lines (a 4 MiB direct-mapped table: TLB misses too) load while the image set is found (TableSet).
 void RenderExecutor::TableGather(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
+	BloquesSub::CountedTimer sub_gather(BloquesSub::YGather, BloquesSub::NGather); // (bloques-sub, solo TECHO)
 	using Kind        = ShaderRecompiler::IR::TablePlan::Operand::Kind;
 	auto&      table  = OwnTable();
 	const auto stages = pair.programs[1] != nullptr ? 2u : 1u;
@@ -4379,6 +4385,9 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	const auto& program  = set->program != nullptr ? *set->program : *pair.programs[0];
 	const auto& bindings = program.bindings;
 	const Envio1::Scope envio1_record(Envio1::Record); // (envio1, KYTY_ENVIO1=1: to the end of the dispatch)
+	BloquesSub::NoteComputeBind(reinterpret_cast<uint64_t>(static_cast<VkCommandBuffer>(vk_buffer)),
+	                            reinterpret_cast<uint64_t>(static_cast<VkPipeline>(BindPipelineHandle(pipeline))),
+	                            reinterpret_cast<uint64_t>(static_cast<VkDescriptorSet>(set->set))); // (bloques-sub, TECHO)
 	vk_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline.pipeline_layout, 0, 1, &set->set, 0, nullptr);
 	if (bindings.UsesPushData()) {
 		ShaderRecompiler::IR::PushData push_data;

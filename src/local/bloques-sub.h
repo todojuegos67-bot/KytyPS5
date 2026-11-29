@@ -32,6 +32,11 @@ enum Cell : uint32_t {
 	NObFormatted, NObRole, NObSpec, NObLane, NObMemoOff, NObTrad1Miss, YObFormatted, YObPlain,
 	// (copia del anillo held que no vale) por que: rol/especulacion, epoca de observacion, epoca CPU, pagina GPU
 	NRcOwn, NRcObservation, NRcCpu, NRcGpu,
+	// (evaluar) TableEvaluate entero y sus partes; TableGather (ciclos 1/8 + llamadas)
+	YEvTotal, YEvRead, YEvLocate, YEvOperands, YEvIndirect, YGather, NEvTotal, NEvRead, NEvLocate, NEvOperands, NEvIndirect,
+	NGather,
+	// (emision de dispatches de tabla) binds del mismo pipeline / set que el anterior en el mismo command buffer
+	NDispBinds, NDispSamePipe, NDispSameSet,
 	NCells
 };
 inline void Count(Cell c, uint64_t v = 1) { Reent::Add<Tag, NCells>(c, v); }
@@ -41,6 +46,34 @@ inline void Count(Cell c, uint64_t v = 1) { Reent::Add<Tag, NCells>(c, v); }
 	if (!Techo::On()) return false;
 	thread_local uint32_t n[NCells] {}; // (por celda: sin aliasing entre temporizadores anidados)
 	return (++n[c] & 7u) == 0;
+}
+// Temporizador que tambien cuenta la llamada (solo TECHO).
+struct CountedTimer {
+	Cell     cell, count;
+	uint64_t start;
+	CountedTimer(Cell c, Cell n): cell(c), count(n), start(0) {
+		if (!Techo::On()) return;
+		Count(n);
+		if (Sample(c)) start = __rdtsc();
+	}
+	~CountedTimer() {
+		if (start != 0) Count(cell, __rdtsc() - start);
+	}
+	CountedTimer(const CountedTimer&)            = delete;
+	CountedTimer& operator=(const CountedTimer&) = delete;
+};
+// Ultimo bind de compute de los dispatches de tabla en este hilo (cota: otros binds del mismo command buffer no se ven).
+struct LastCompute {
+	uint64_t cb = 0, pipe = 0, set = 0;
+};
+inline thread_local LastCompute t_last_compute;
+inline void NoteComputeBind(uint64_t cb, uint64_t pipe, uint64_t set) {
+	if (!Techo::On()) return;
+	Count(NDispBinds);
+	auto& l = t_last_compute;
+	if (l.cb == cb && l.pipe == pipe) Count(NDispSamePipe);
+	if (l.cb == cb && l.set == set) Count(NDispSameSet);
+	l = {cb, pipe, set};
 }
 struct Timer {
 	Cell     cell;
@@ -94,6 +127,11 @@ inline void Window(double busy_ms, double fps, double frames, bool keep, double 
 	            "fallo-trad1 %.0f (sin formato %.3f ms)",
 	            pf(NObFormatted), ms(YObFormatted), pf(NObRole), pf(NObSpec), pf(NObLane), pf(NObMemoOff),
 	            pf(NObTrad1Miss), ms(YObPlain));
+	std::printf(" | evaluar %.3f ms (%.0f) leer %.3f (%.0f) localizar %.3f (%.0f) operandos %.3f (%.0f) indirecto %.3f (%.0f) | "
+	            "reunir %.3f ms (%.0f) | dispatches de tabla: binds %.0f, mismo pipeline %.0f, mismo set %.0f",
+	            ms(YEvTotal), pf(NEvTotal), ms(YEvRead), pf(NEvRead), ms(YEvLocate), pf(NEvLocate), ms(YEvOperands),
+	            pf(NEvOperands), ms(YEvIndirect), pf(NEvIndirect), ms(YGather), pf(NGather), pf(NDispBinds),
+	            pf(NDispSamePipe), pf(NDispSameSet));
 	std::printf(" | copia-anillo por: rol %.0f observacion %.0f cpu %.0f gpu %.0f", pf(NRcOwn), pf(NRcObservation),
 	            pf(NRcCpu), pf(NRcGpu));
 	std::printf("\n");
