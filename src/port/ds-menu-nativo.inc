@@ -1,0 +1,447 @@
+// (menu-nativo) KYTY_MENU_NATIVO=1: the port's options panel shown over the game's OWN pause / options menu, in the look of
+// the game (Cinzel titles, the brass rules and the dark plate of the remake's menus), driven by the pad or the keyboard.
+// Included once by ds-menu.cpp, inside its anonymous namespace, after ApplyLive / NeedsRestartLive / SaveChanged.
+//
+// Why a panel and not new entries in the game's list [Ghidra, eboot 01.007.000]: the game's Options list is data
+// (UIBehaviorSettingsItemConfig objects of its .cgpr UI scripts, parsed by FUN_00fa4a00 with hashed property ids), and
+// each item is bound to a setting the game code knows (CBEUISetting_bool / CIEUISetting_int / CFEUISetting_float). New
+// items would need new UI data in the game's packages (not in the eboot, not shipped with the port) AND new code-side
+// bindings: a patch of the game. The panel reads the game's state, never changes its code.
+//
+// When the game's menu is open [Ghidra]: UIManager* = q[eboot+0x329b050] (the argument of every UIManager call, e.g.
+// FUN_00debde0 -> PrintSceneState FUN_00de5030); bool UIManager::HasOpenMenus() const = FUN_00de2750 returns the byte at
+// +0x848 (read under the lock at +0x838). Read here with NativeGuardedRead every 250 ms; null / unreadable = closed.
+// While it is open a hint is drawn at the bottom; F3 or L3 opens the panel (the game gets no input while it is shown).
+//
+// Game settings changed live [Ghidra, registrations FUN_00944dc0 / 0095c140 / 00920080 / 0094c570:
+// FUN_00450a20(convar, name, *(0x26d22f0) + off)]: the render-config object q[eboot+0x26d22f0] (as rtx1-convars.h, whose
+// Plausible() check is reused), bool slots r_enableSpotShadows +0xf0, r_contactShadowsEnabled +0x91, fog_enable +0x8e0,
+// r_bloomEnable +0xa50, r_vignetteEnable +0xa70. A value chosen here is written again whenever the game puts its own back
+// (an area load), and kept in settings.ini (ajustes_juego, the launcher's "Ajustes del juego") for the next start.
+// Resolution, upscaler, DLSS model and frame generation mode: saved, applied at the next start (the port has no swapchain /
+// render-target rebuild); sharpness, fps cap and the fixed DLSS-G multiplier: live (ApplyLive / PortLive).
+
+namespace MenuNativo {
+
+constexpr uint64_t kEboot        = 0x900000000ull;
+constexpr uint64_t kUiManagerPtr = kEboot + 0x329b050ull; // [G] the UIManager singleton
+constexpr uint32_t kHasOpenMenus = 0x848;                 // [G] FUN_00de2750
+
+bool Enabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MENU_NATIVO");
+		const bool  e = v != nullptr && std::strcmp(v, "1") == 0;
+		if (e) {
+			std::printf("[menu-nativo] activo: panel del port sobre el menu del juego (F3 / L3 con el menu del juego abierto)\n");
+			std::fflush(stdout);
+		}
+		return e;
+	}();
+	return on;
+}
+
+std::atomic<bool> g_game_menu {false}; // UIManager::HasOpenMenus
+std::atomic<bool> g_shown {false};     // the panel
+std::mutex        g_in_mutex;
+std::deque<int>   g_in; // 1 up, 2 down, 3 left, 4 right, 5 accept, 6 close
+int               g_row = 0;
+std::string       g_note;
+
+bool Shown() { return Enabled() && g_shown.load(std::memory_order_relaxed); }
+bool Visible() { return Enabled() && (g_shown.load(std::memory_order_relaxed) || g_game_menu.load(std::memory_order_relaxed)); }
+
+void Show(bool on) {
+	if (g_shown.exchange(on) == on) return;
+	if (!g_open.load()) PortLive::menu_open.store(on, std::memory_order_relaxed); // (F1's SetOpen owns it when F1 is open)
+	{
+		std::scoped_lock lock(g_in_mutex);
+		g_in.clear();
+	}
+	g_note.clear();
+	std::printf("[menu-nativo] panel %s\n", on ? "abierto" : "cerrado");
+	std::fflush(stdout);
+	Bump();
+}
+
+// ---- The game's bool convars (live) ----
+struct GameBool {
+	const char* label;
+	const char* gs_id;   // the ajustes_juego entry
+	uint32_t    off;     // slot in the render-config object
+	int         on_level, off_level; // ajustes_juego levels for Si / No
+	int         want = -1;           // -1: the game's own; 0 / 1: chosen here (written again when the game resets it)
+	int         now  = -1;           // last value read from the game
+};
+GameBool g_bools[] = {
+    {"Niebla volumétrica", "gs_fog", 0x8e0, 2, 1},
+    {"Sombras de antorchas", "gs_spot", 0xf0, 2, 1},
+    {"Sombras de contacto", "gs_contact", 0x91, 0, 1}, // (Si: the game's own distance, level 0)
+    {"Bloom (resplandor)", "gs_bloom", 0xa50, 2, 1},
+    {"Viñeta", "gs_vignette", 0xa70, 2, 1},
+};
+uint64_t g_config = 0;
+bool     g_config_bad_said = false, g_write_fail_said = false;
+uint64_t g_writes = 0;
+
+void InitWants() {
+	static bool done = false;
+	if (done) return;
+	done = true;
+	// What settings.ini chose at launch is what the convar line already applied; only a change made here is enforced.
+	for (auto& b: g_bools) b.want = -1;
+}
+
+bool WriteByte(uint64_t at, uint8_t v) {
+	const bool native = Libs::LibKernel::Memory::NativeMemoryEnabled();
+	const bool ok     = native ? Libs::LibKernel::Memory::NativeOffloadWrite(at, &v, 1) : Libs::LibKernel::Memory::TryWriteCpuBacking(at, &v, 1);
+	if (ok) ++g_writes;
+	else if (!g_write_fail_said) {
+		g_write_fail_said = true;
+		std::printf("[menu-nativo] no se pudo escribir en el objeto de ajustes del juego (0x%llx): se aplica al reiniciar\n",
+		            static_cast<unsigned long long>(at));
+		std::fflush(stdout);
+	}
+	return ok;
+}
+
+void TickConvars() {
+	uint64_t cfg = 0;
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(&cfg, reinterpret_cast<const void*>(Libs::Graphics::FrameGen::Rtx1::Detail::ConfigPointer), 8) ||
+	    cfg < 0x10000) {
+		g_config = 0;
+		return;
+	}
+	static std::array<uint8_t, Libs::Graphics::FrameGen::Rtx1::Detail::BlockBytes> block {};
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(block.data(), reinterpret_cast<const void*>(cfg), block.size()) ||
+	    !Libs::Graphics::FrameGen::Rtx1::Detail::Plausible(block.data()) || block[0xa50] > 1 || block[0xa70] > 1) {
+		if (!g_config_bad_said) {
+			g_config_bad_said = true;
+			std::printf("[menu-nativo] el objeto de ajustes del juego (0x%llx) no parece el esperado: ajustes del juego solo al reiniciar\n",
+			            static_cast<unsigned long long>(cfg));
+			std::fflush(stdout);
+		}
+		g_config = 0;
+		return;
+	}
+	g_config = cfg;
+	for (auto& b: g_bools) {
+		b.now = block[b.off];
+		if (b.want >= 0 && b.now != b.want && WriteByte(cfg + b.off, static_cast<uint8_t>(b.want))) {
+			std::printf("[menu-nativo] %s = %s (+0x%x)\n", b.label, b.want ? "si" : "no", b.off);
+			std::fflush(stdout);
+			b.now = b.want;
+		}
+	}
+}
+
+// Presented(): every 250 ms the game's menu state, every 500 ms the convars (only once the panel has been used).
+void Tick() {
+	if (!Enabled()) return;
+	static auto next = std::chrono::steady_clock::now();
+	static int  n    = 0;
+	const auto  now  = std::chrono::steady_clock::now();
+	if (now < next) return;
+	next = now + std::chrono::milliseconds(250);
+	uint64_t mgr = 0;
+	uint8_t  open = 0;
+	const bool ok = Libs::LibKernel::Memory::NativeGuardedRead(&mgr, reinterpret_cast<const void*>(kUiManagerPtr), 8) && mgr >= 0x10000 &&
+	                Libs::LibKernel::Memory::NativeGuardedRead(&open, reinterpret_cast<const void*>(mgr + kHasOpenMenus), 1);
+	const bool menu = ok && open == 1;
+	if (g_game_menu.exchange(menu) != menu) {
+		std::printf("[menu-nativo] menu del juego %s (UIManager 0x%llx +0x848 = %u)\n", menu ? "abierto" : "cerrado",
+		            static_cast<unsigned long long>(mgr), static_cast<unsigned>(open));
+		std::fflush(stdout);
+		Bump();
+	}
+	InitWants();
+	if ((++n & 1) == 0 || g_shown.load()) TickConvars();
+}
+
+// ---- Input (window thread): only while the game's menu or the panel is up ----
+bool OnEvent(const SDL_Event& e) {
+	if (!Enabled() || g_open.load()) return false;
+	const bool shown = g_shown.load();
+	const auto push  = [](int a) {
+		std::scoped_lock lock(g_in_mutex);
+		g_in.push_back(a);
+		Bump();
+	};
+	if (e.type == SDL_KEYDOWN) {
+		const auto k = e.key.keysym.sym;
+		if (k == SDLK_F3) {
+			if (e.key.repeat == 0 && (shown || g_game_menu.load())) Show(!shown);
+			return shown || g_game_menu.load();
+		}
+		if (!shown) return false;
+		if (k == SDLK_F1 || k == SDLK_F2) { // F1 / F2: the port's full menu instead
+			Show(false);
+			return false;
+		}
+		switch (k) {
+			case SDLK_UP: push(1); break;
+			case SDLK_DOWN: push(2); break;
+			case SDLK_LEFT: push(3); break;
+			case SDLK_RIGHT: push(4); break;
+			case SDLK_RETURN:
+			case SDLK_SPACE: push(5); break;
+			case SDLK_ESCAPE:
+			case SDLK_BACKSPACE: push(6); break;
+			default: break;
+		}
+		return true;
+	}
+	if (e.type == SDL_CONTROLLERBUTTONDOWN) {
+		if (e.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSTICK && (shown || g_game_menu.load())) {
+			Show(!shown);
+			return true;
+		}
+		if (!shown) return false;
+		switch (e.cbutton.button) {
+			case SDL_CONTROLLER_BUTTON_DPAD_UP: push(1); break;
+			case SDL_CONTROLLER_BUTTON_DPAD_DOWN: push(2); break;
+			case SDL_CONTROLLER_BUTTON_DPAD_LEFT: push(3); break;
+			case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: push(4); break;
+			case SDL_CONTROLLER_BUTTON_A: push(5); break;
+			case SDL_CONTROLLER_BUTTON_B: push(6); break;
+			default: break;
+		}
+		return true;
+	}
+	if (!shown) return false;
+	switch (e.type) { // the game gets nothing else while the panel is shown
+		case SDL_KEYUP:
+		case SDL_TEXTINPUT:
+		case SDL_CONTROLLERAXISMOTION:
+		case SDL_MOUSEMOTION:
+		case SDL_MOUSEBUTTONDOWN:
+		case SDL_MOUSEWHEEL: return e.type != SDL_KEYUP;
+		default: return false;
+	}
+}
+
+// ---- The rows (present thread, on g_edit) ----
+struct Opt {
+	std::string id, label;
+};
+struct Row {
+	std::string      label, tip;
+	std::vector<Opt> opts;
+	int              cur  = 0;
+	int              kind = 0; // 0 resolution, 1 upscaler, 2 DLSS model, 3 sharpness, 4 frame generation, 5 multiplier, 6 fps cap, 7+ game bool
+	bool             live = false;
+};
+
+std::vector<Row> BuildRows(const Settings& s) {
+	std::vector<Row> rows;
+	const auto       find = [](const std::vector<Opt>& o, const std::string& id) {
+        for (size_t i = 0; i < o.size(); i++)
+            if (o[i].id == id) return static_cast<int>(i);
+        return 0;
+	};
+	{
+		Row r {I18n::T("Resolución"), I18n::T("Se aplica al reiniciar el juego.")};
+		std::vector<std::string> ids, labels;
+		ResolutionChoices(s, &ids, &labels);
+		for (size_t i = 0; i < ids.size(); i++) r.opts.push_back({ids[i], labels[i]});
+		r.cur  = find(r.opts, s.fullscreen ? s.resolution : std::to_string(s.width) + "x" + std::to_string(s.height));
+		r.kind = 0;
+		rows.push_back(std::move(r));
+	}
+	{
+		Row r {I18n::T("Reescalado"), I18n::T("DLSS, XeSS, FSR 3.1, FSR 4 y su calidad. Se aplica al reiniciar el juego.")};
+		const int out_h = OutputHeight(s, g_rt.pc);
+		for (int i = 0; i < kResModeCount; i++) {
+			if (!g_rt.pc.nvidia && std::strcmp(kResModes[i].upscaler, "dlss") == 0) continue;
+			if (std::strcmp(kResModes[i].upscaler, "fsr4") == 0 && out_h / kResModes[i].value < 359 && s.res != kResModes[i].id) continue;
+			r.opts.push_back({kResModes[i].id, I18n::T(kResModes[i].label)});
+		}
+		r.cur  = find(r.opts, s.res);
+		r.kind = 1;
+		rows.push_back(std::move(r));
+	}
+	if (g_rt.pc.nvidia && s.res.rfind("dlss", 0) == 0) {
+		Row r {I18n::T("Modelo DLSS"), I18n::T("auto, K = DLSS 4, L y M = DLSS 4.5. Se aplica al reiniciar el juego.")};
+		for (int i = 0; i < kDlssPresetCount; i++) r.opts.push_back({kDlssPresets[i].id, I18n::T(kDlssPresets[i].label)});
+		r.cur  = find(r.opts, s.dlss_preset);
+		r.kind = 2;
+		rows.push_back(std::move(r));
+	}
+	{
+		Row r {I18n::T("Nitidez"), I18n::T("Nitidez del reescalado. Al momento (salvo pasar de o a auto).")};
+		for (int i = 0; i < kSharpnessCount; i++) r.opts.push_back({kSharpness[i].id, I18n::T(kSharpness[i].label)});
+		r.cur  = find(r.opts, s.sharpness);
+		r.kind = 3;
+		r.live = true;
+		rows.push_back(std::move(r));
+	}
+	{
+		Row r {I18n::T("Frame generation"), I18n::T("AMD: todas las gráficas. DLSS: NVIDIA RTX 40/50. Se aplica al reiniciar el juego.")};
+		if (FixedFg(s)) r.opts.push_back({s.framegen, I18n::T("Fija (Modo Souls): AMD x2")});
+		else
+			for (const char* id: {"sin-fg", "amd-x2", "amd-x3", "amd-x4", "amd-dinamico", "dlss-x2", "dlss-x3", "dlss-x4", "dlss-dinamico"})
+				if (g_rt.pc.nvidia || std::strncmp(id, "dlss", 4) != 0) r.opts.push_back({id, I18n::T(FrameGenLabel(id))});
+		r.cur  = find(r.opts, s.framegen);
+		r.kind = 4;
+		rows.push_back(std::move(r));
+	}
+	if (const int max_gen = FixedFg(g_rt.launched) ? 0 : FixedDlssGenerated(g_rt.launched.framegen); max_gen > 1 && s.framegen == g_rt.launched.framegen) {
+		Row r {I18n::T("Multiplicador FG"), I18n::T("Frames generados por cada frame real. Al momento.")};
+		for (int g = 1; g <= max_gen; g++) r.opts.push_back({std::to_string(g), "x" + std::to_string(g + 1)});
+		if (g_fg_live == 0) g_fg_live = max_gen;
+		r.cur  = std::clamp(g_fg_live - 1, 0, max_gen - 1);
+		r.kind = 5;
+		r.live = true;
+		rows.push_back(std::move(r));
+	}
+	{
+		Row r {I18n::T("Límite de FPS"), I18n::T("Con G-Sync / FPS desbloqueados. Al momento.")};
+		for (const char* v: {"0", "30", "40", "45", "60", "90", "120", "144"})
+			r.opts.push_back({v, std::strcmp(v, "0") == 0 ? std::string(I18n::T("Auto")) : std::string(v)});
+		r.cur  = find(r.opts, std::to_string(static_cast<int>(s.fps_cap)));
+		r.kind = 6;
+		r.live = true;
+		rows.push_back(std::move(r));
+	}
+	for (size_t i = 0; i < std::size(g_bools); i++) {
+		const auto& b = g_bools[i];
+		Row r {I18n::T(b.label), I18n::T(g_config != 0 ? "Ajuste interno del juego. Al momento." : "Ajuste interno del juego. Se aplica al reiniciar.")};
+		r.opts = {{"0", I18n::T("No")}, {"1", I18n::T("Sí")}};
+		int v  = b.want >= 0 ? b.want : b.now;
+		if (v < 0) { // not read yet: what settings.ini says
+			const int lvl = GameSettingLevel(s, b.gs_id);
+			v             = lvl == b.off_level ? 0 : 1;
+		}
+		r.cur  = v ? 1 : 0;
+		r.kind = 7 + static_cast<int>(i);
+		r.live = g_config != 0;
+		rows.push_back(std::move(r));
+	}
+	return rows;
+}
+
+void Change(const Row& r, int dir) {
+	if (r.opts.empty()) return;
+	const int n   = static_cast<int>(r.opts.size());
+	const int c   = (r.cur + dir + n) % n;
+	const auto& id = r.opts[static_cast<size_t>(c)].id;
+	Settings& s   = g_edit;
+	switch (r.kind) {
+		case 0:
+			if (s.fullscreen) s.resolution = id;
+			else if (int w = 0, h = 0; std::sscanf(id.c_str(), "%dx%d", &w, &h) == 2) s.width = w, s.height = h;
+			break;
+		case 1: s.res = id; break;
+		case 2: s.dlss_preset = id; break;
+		case 3: s.sharpness = id; break;
+		case 4:
+			if (FixedFg(s)) return;
+			s.framegen = id;
+			break;
+		case 5:
+			g_fg_live             = std::atoi(id.c_str());
+			PortLive::fg_generate = g_fg_live;
+			return; // (session only, as F1's slider)
+		case 6: s.fps_cap = static_cast<float>(std::atof(id.c_str())); break;
+		default: {
+			auto& b = g_bools[static_cast<size_t>(r.kind - 7)];
+			b.want  = c;
+			SetGameSettingLevel(&s, b.gs_id, c ? b.on_level : b.off_level);
+			if (g_config != 0 && WriteByte(g_config + b.off, static_cast<uint8_t>(c))) b.now = c;
+			std::printf("[menu-nativo] %s -> %s (%s)\n", b.label, c ? "si" : "no", g_config != 0 ? "en vivo" : "al reiniciar");
+			std::fflush(stdout);
+			break;
+		}
+	}
+	ApplyLive(s);
+	SaveChanged(true);
+	Settings n2      = s;
+	n2.game_settings = g_rt.launched.game_settings; // (the game's switches above are live)
+	g_note           = NeedsRestartLive(g_rt.launched, n2) ? I18n::T("Guardado. Algunos cambios se aplican al reiniciar el juego.")
+	                                                       : I18n::T("Guardado y aplicado.");
+}
+
+// ---- Drawing (present thread) ----
+void DrawHint(float W, float H, float unit) {
+	ImDrawList* dl   = ImGui::GetForegroundDrawList();
+	ImFont*     f    = Cinzel();
+	const float size = 22.0f * unit;
+	const char* t    = I18n::T("F3 / L3  ·  Opciones del port");
+	const ImVec2 ts  = f->CalcTextSizeA(size, FLT_MAX, 0.0f, t);
+	const ImVec2 at {W - ts.x - 48 * unit, H - ts.y - 40 * unit};
+	dl->AddRectFilled({at.x - 18 * unit, at.y - 8 * unit}, {at.x + ts.x + 18 * unit, at.y + ts.y + 8 * unit}, IM_COL32(0, 0, 0, 150), 4 * unit);
+	dl->AddText(f, size, at, ImGui::GetColorU32(kGold), t);
+}
+
+void Draw(float W, float H) {
+	const float unit = std::max(std::min(W / 1920.0f, H / 1080.0f), 0.5f);
+	if (!g_shown.load()) {
+		if (g_game_menu.load()) DrawHint(W, H, unit);
+		return;
+	}
+	std::vector<Row> rows = BuildRows(g_edit);
+	if (rows.empty()) return;
+	{
+		std::deque<int> in;
+		{
+			std::scoped_lock lock(g_in_mutex);
+			in.swap(g_in);
+		}
+		for (int a: in) {
+			const int n = static_cast<int>(rows.size());
+			g_row       = std::clamp(g_row, 0, n - 1);
+			if (a == 1) g_row = (g_row + n - 1) % n;
+			else if (a == 2) g_row = (g_row + 1) % n;
+			else if (a == 3 || a == 4 || a == 5) {
+				Change(rows[static_cast<size_t>(g_row)], a == 3 ? -1 : 1);
+				rows = BuildRows(g_edit);
+			} else if (a == 6) {
+				Show(false);
+				return;
+			}
+		}
+		g_row = std::clamp(g_row, 0, static_cast<int>(rows.size()) - 1);
+	}
+	ImGui::GetIO().MouseDrawCursor = false;
+	ImDrawList* dl = ImGui::GetForegroundDrawList();
+	// The remake's menu plate: the picture darkened, a black band with brass rules, Cinzel captions.
+	dl->AddRectFilled({0, 0}, {W, H}, IM_COL32(0, 0, 0, 120));
+	const float pw = std::min(1100.0f * unit, W - 64), row_h = 54.0f * unit;
+	const float ph = 150.0f * unit + row_h * static_cast<float>(rows.size()) + 90.0f * unit;
+	const ImVec2 p0 {(W - pw) * 0.5f, std::max(24.0f, (H - ph) * 0.5f)}, p1 {p0.x + pw, p0.y + ph};
+	dl->AddRectFilled(p0, p1, IM_COL32(6, 6, 7, 228));
+	const ImU32 brass = ImGui::GetColorU32(kGold), brass0 = ImGui::GetColorU32(ImVec4 {0.87f, 0.77f, 0.55f, 0.0f});
+	const auto  rule  = [&](float y) {
+        dl->AddRectFilledMultiColor({p0.x, y}, {p0.x + pw * 0.5f, y + std::max(1.0f, unit)}, brass0, brass, brass, brass0);
+        dl->AddRectFilledMultiColor({p0.x + pw * 0.5f, y}, {p1.x, y + std::max(1.0f, unit)}, brass, brass0, brass0, brass);
+	};
+	ImFont* title = Cinzel();
+	ImFont* body  = Body();
+	const char* tt  = I18n::T("OPCIONES DEL PORT");
+	const float tsz = 40.0f * unit;
+	const ImVec2 ts = title->CalcTextSizeA(tsz, FLT_MAX, 0.0f, tt);
+	dl->AddText(title, tsz, {p0.x + (pw - ts.x) * 0.5f, p0.y + 34 * unit}, brass, tt);
+	rule(p0.y + 100 * unit);
+	float y = p0.y + 124 * unit;
+	for (size_t i = 0; i < rows.size(); i++) {
+		const Row& r   = rows[i];
+		const bool sel = static_cast<int>(i) == g_row;
+		if (sel) {
+			dl->AddRectFilledMultiColor({p0.x + 30 * unit, y}, {p1.x - 30 * unit, y + row_h - 6 * unit}, IM_COL32(120, 100, 60, 0),
+			                            IM_COL32(120, 100, 60, 90), IM_COL32(120, 100, 60, 90), IM_COL32(120, 100, 60, 0));
+		}
+		const ImU32 col = sel ? IM_COL32(240, 228, 200, 255) : IM_COL32(190, 180, 160, 255);
+		dl->AddText(title, 26.0f * unit, {p0.x + 70 * unit, y + 10 * unit}, col, r.label.c_str());
+		const std::string v  = r.opts.empty() ? std::string() : std::string(sel ? "<  " : "") + r.opts[static_cast<size_t>(r.cur)].label + (sel ? "  >" : "");
+		const ImVec2      vs = body->CalcTextSizeA(24.0f * unit, FLT_MAX, 0.0f, v.c_str());
+		dl->AddText(body, 24.0f * unit, {p1.x - 70 * unit - vs.x, y + 12 * unit}, sel ? brass : col, v.c_str());
+		y += row_h;
+	}
+	rule(y + 8 * unit);
+	const std::string& tip = g_note.empty() ? rows[static_cast<size_t>(g_row)].tip : g_note;
+	dl->AddText(body, 20.0f * unit, {p0.x + 70 * unit, y + 24 * unit}, IM_COL32(170, 160, 140, 255), tip.c_str());
+	const char* keys = I18n::T("Arriba / Abajo: elegir   ·   Izquierda / Derecha: cambiar   ·   Círculo / Esc: volver");
+	dl->AddText(body, 18.0f * unit, {p0.x + 70 * unit, y + 54 * unit}, IM_COL32(130, 122, 105, 255), keys);
+	Bump(); // (the overlay is redrawn while the panel is up)
+}
+
+} // namespace MenuNativo

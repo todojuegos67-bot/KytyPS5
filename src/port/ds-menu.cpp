@@ -20,6 +20,7 @@
 #include "local/local-platform.h"
 #include "local/ram-guard.h"
 #include "local/port-live.h"
+#include "local/rtx1-convars.h" // (menu-nativo) the render-config object of the game (Plausible, ConfigPointer)
 #include "local/cpu-auto.h" // (cpu-auto) Optimizacion de CPU automatica
 #include "kernel/memory.h" // (trucos) the cheats' guest reads / writes
 #include "loader/demonsSoulsInventory.h" // (trucos3) items and spells added on the game thread
@@ -52,6 +53,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <cfloat> // (menu-nativo) FLT_MAX
 #include <cstdarg>
 #include <regex>
 #include <atomic>
@@ -473,6 +475,7 @@ bool PadCaptureFeed(const SDL_Event& e) {
 }
 
 // Window thread, before the game's handling: true when the event is the menu's.
+namespace MenuNativo { bool OnEvent(const SDL_Event& e); } // (menu-nativo) ds-menu-nativo.inc
 bool OnEvent(const SDL_Event& e) {
 	// (ds-pc-port8) While F2's save and quit runs, the game gets no input (it is closing).
 	if (Resume::SaveAndQuitActive()) {
@@ -488,6 +491,7 @@ bool OnEvent(const SDL_Event& e) {
 			default: return false;
 		}
 	}
+	if (MenuNativo::OnEvent(e)) return true; // (menu-nativo) F3 / L3 over the game's menu, and the panel's keys
 	const bool open = g_open.load();
 	{
 		// (online6) The emulator stops SDL's text input at start (window.cpp: no SDL_TEXTINPUT at all): while F2 is open it
@@ -7045,8 +7049,9 @@ void DrawLauncher(float width, float height) {
 	Bump();
 }
 
+namespace MenuNativo { bool Visible(); }
 bool WantsOverlay() {
-	return MetricsPanel::Shown() || g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing() || // (ds-pc-port38: the fade-out)
+	return MenuNativo::Visible() || MetricsPanel::Shown() || g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing() || // (ds-pc-port38: the fade-out)
 	       ChatUi::ToastActive(); // (chat1) a notice on screen
 }
 
@@ -10894,10 +10899,16 @@ void DrawInGameMenu(float width, float height, bool closing = false) {
 	ImGui::PopFont();
 }
 
+#include "port/ds-menu-nativo.inc" // (menu-nativo) KYTY_MENU_NATIVO=1
+
 void DrawInGame(float width, float height) {
 	if (g_open.load()) g_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId); // (ds-pc-port42: the game's own frames, last frame's state)
 	MetricsPanel::Draw(width, height); // (ds-pc-port41) under the menu too
 	ChatUi::DrawToasts(width, height); // (chat1) a message or a friend connecting, top right
+	if (!g_open.load() && !Resume::SaveAndQuitActive() && MenuNativo::Visible()) { // (menu-nativo)
+		MenuNativo::Draw(width, height);
+		return;
+	}
 	if (g_open.load() && !Resume::SaveAndQuitActive()) {
 		DrawInGameMenu(width, height);
 		return;
@@ -10946,6 +10957,7 @@ void Presented() {
 		CloseSplash();
 	}
 	Resume::Presented(); // (ds-pc-port8) JUGAR after F2: the automatic Continue
+	MenuNativo::Tick();  // (menu-nativo) the game's menu state (KYTY_MENU_NATIVO=1; nothing when off)
 	Cheats::Tick();      // (trucos) each presented frame (DrawInGame runs only with the overlay up); work every 0.5 s
 	ChatUi::Start();     // (chat1) once: the chat's worker (messages and friends' notices in the game)
 }
@@ -10973,7 +10985,7 @@ const char* Title() {
 
 // (ds-pc-port43) The menu (not the Metricas panel alone): what may re-present the last frame on an idle vblank.
 bool MenuActive() {
-	return g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing();
+	return g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing() || MenuNativo::Shown();
 }
 const PortLive::Hooks kHooks {WindowCreated, OnEvent, Presented, WantsOverlay, Revision, DrawInGame, Title, MenuActive};
 
