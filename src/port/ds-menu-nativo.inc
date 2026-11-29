@@ -620,7 +620,7 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 	    {"alto", "sunShadowMaxDistance=190;sunShadowLightDistance=1000"},
 	    {"medio", "sunShadowMaxDistance=125;sunShadowLightDistance=1000"},
 	    {"optimizado", "sunShadowMaxDistance=90;sunShadowLightDistance=1000;r_enableAmbientShadowing=false"},
-	    {"bajo", "sunShadowMaxDistance=60;sunShadowLightDistance=1000;r_enableAmbientShadowing=false;r_enableSpotShadows=false"}};
+	    {"bajo", "sunShadowMaxDistance=60;sunShadowLightDistance=1000;r_enableAmbientShadowing=false;r_enableSpotShadows=false;r_contactShadowsEnabled=false"}};
 	if (auto it = shadows.find(s.shadows); it != shadows.end()) add(it->second);
 	else t["r_enableSpotShadows"] = GameSettingLevel(s, "gs_spot") == 1 ? "false" : "true"; // (Ajustes del juego's choice)
 	if (s.shadows != "bajo" && t.count("r_enableSpotShadows") == 0) t["r_enableSpotShadows"] = GameSettingLevel(s, "gs_spot") == 1 ? "false" : "true";
@@ -631,6 +631,20 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 	    {"alto", "r_tessellationDensity=18.0;r_tessellationSmallestEdgeLength=0.02;r_tessellationFadeOutStart=15.0;r_tessellationFadeOutRange=3.0"},
 	    {"ultra", "r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.015;r_tessellationFadeOutStart=25.0;r_tessellationFadeOutRange=5.0"},
 	    {"extremo", "r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.01;r_tessellationFadeOutStart=40.0;r_tessellationFadeOutRange=8.0"}};
+	// [Ghidra] CascadedShadows (0xa11220) renders all 4 cascades every frame (loop 0..3, RenderShadowCascade
+	// FUN_00a13650 -> FUN_00a13e60; r_virtualGeometryNumShadowCascades +0xa00 only gates FUN_00a57af0). What a cascade
+	// draws is what its culling finds inside its split: the splits past the cascade count and past sunShadowMaxDistance
+	// are pinned to that distance, so those cascades cover nothing and draw (almost) nothing, in the game's pass and in
+	// the native one (which replays what the game emits for each cascade, gancho 0xab57d0).
+	{
+		const int   n   = std::clamp(std::atoi(t.count("r_virtualGeometryNumShadowCascades") ? t["r_virtualGeometryNumShadowCascades"].c_str() : "2"), 1, 4);
+		const float far = static_cast<float>(std::atof(t.count("sunShadowMaxDistance") ? t["sunShadowMaxDistance"].c_str() : "250"));
+		for (int k = 0; k < 4; k++) {
+			const std::string key = "sunShadowCascadeDistance" + std::to_string(k);
+			const float       v   = t.count(key) ? static_cast<float>(std::atof(t[key].c_str())) : far;
+			if (k >= n - 1 || v > far) t[key] = std::to_string(k >= n - 1 ? far : v);
+		}
+	}
 	t["r_iblResolution"] = s.ibl == "completa" ? "0" : "1"; // (EIBLResolution: Full 0, HalfX 1)
 	if (auto it = tess.find(s.tess); it != tess.end()) add(it->second);
 	return t;
