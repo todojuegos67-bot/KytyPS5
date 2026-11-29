@@ -7,6 +7,7 @@
 #include "local/techo.h"
 #include "local/techo-faltas.h"
 #include "local/techo-escena.h"
+#include "local/backoff-ab.h" // (backoff-ab)
 #include "local/hilo-prio.h" // (hilo-prio)
 #include "local/vp-render.h"
 #include "local/prot-lote-ab.h" // (prot-lote-ab)
@@ -233,6 +234,7 @@ inline void Report(int64_t flip_ns, int64_t idle_ns_total) {
 		            keep ? "" : " (arranque: fuera de la tabla)");
 		std::fflush(stdout);
 		TechoEscena::Window(busy, n * 1e3 / wall_ms, n, keep);
+		BackoffAb::Window(busy, n * 1e3 / wall_ms, n, wall_ms, keep); // (backoff-ab, KYTY_BACKOFF_AB=2)
 		HiloPrio::Window(busy, n * 1e3 / wall_ms, n, keep); // (hilo-prio, KYTY_HILO_PRIO=2)    // (techo-escena, solo prueba)
 		VpRender::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc); // (vp-render: KYTY_VP_RENDER / KYTY_RENDER_IDEAL)
 		if (Techo::g_tej_window != nullptr) Techo::g_tej_window(busy, n * 1e3 / wall_ms, n, keep); // (tej, KYTY_TEJ F1 sombra)

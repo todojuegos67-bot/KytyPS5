@@ -53,6 +53,7 @@
 #include "r0-ab.h" // (r0, KYTY_R0_AB)
 #include "trusted-depth.h" // (trust1)
 #include "hilo-prio.h" // (hilo-prio)
+#include "backoff-ab.h" // (backoff-ab)
 #include "native/g1-probe.h" // (g1, KYTY_G1_PROBE / KYTY_G1_STATE)
 
 #include <algorithm>
@@ -710,7 +711,7 @@ inline void Flip() {
 			                                   .count()));
 			std::fflush(stdout);
 		}
-		if (last != std::chrono::steady_clock::time_point {}) HiloPrio::NoteFrame(ms); // (hilo-prio: >17/>25 ms por ventana)
+		if (last != std::chrono::steady_clock::time_point {}) HiloPrio::NoteFrame(ms), BackoffAb::NoteFrame(ms); // (hilo-prio, backoff-ab: >17/>25 ms por ventana)
 		// (tiron1, KYTY_TIRON1=1) The frame by cause, from the SLOW Frame line's sources; a [tiron1] line every 5 s.
 		if (Tiron1::On() && last != std::chrono::steady_clock::time_point {}) {
 			Tiron1::FrameCost cost;

@@ -23,6 +23,8 @@ extern "C" {
 	const char* value = std::getenv("KYTY_SPIN_BACKOFF_US");
 	return value != nullptr && value[0] != '\0' ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 50u;
 }()};
+// (backoff-ab) Rounds of the job workers' spin that backed off (the [backoff-ab] line's wake-ups a second).
+[[gnu::used]] volatile std::atomic<uint64_t> kyty_local_spin_backoff_calls {0};
 }
 
 namespace Loader::DemonsSoulsIdle {
@@ -36,6 +38,7 @@ void KYTY_SYSV_ABI WaitForWork() {
 }
 
 void KYTY_SYSV_ABI SpinBackoff() {
+	kyty_local_spin_backoff_calls.fetch_add(1, std::memory_order_relaxed); // (backoff-ab)
 	if (const auto us = kyty_local_spin_backoff_us.load(std::memory_order_relaxed); us != 0)
 		Common::Thread::SleepMicroWithoutSpinning(us);
 }
