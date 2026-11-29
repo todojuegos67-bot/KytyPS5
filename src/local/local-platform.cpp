@@ -2911,10 +2911,20 @@ void ResidentSettle(uint64_t scene_generation, uint32_t frame_kind, int64_t fram
 	// (ram-carga4, idea del usuario 11-27) While the load screen / fog is up (no 3D view for 1 s or more) a hitch is not
 	// seen: the RAM goes back there, in 256 MiB steps 20 ms apart, down to n + 512 MiB (the 8 GB minimum is no longer put
 	// back on a load). In 3D only the 64 MiB steps when RAM is short.
+	// (ram-presion, KYTY_RAM_CARGA_PRESION=1; 0 por defecto = como antes) Los dos recortes sin presion (carga/niebla y
+	// carga terminada) solo con RAM disponible < 2 GiB: con el consumo actual un PC de 16 GB juega con >2 GB libres y
+	// recortar a 5 GB entonces solo trae faltas de pagina. El de "poca RAM libre en 3D" (< 1 GiB) sigue igual.
+	static const bool presion = [] {
+		const char* v = std::getenv("KYTY_RAM_CARGA_PRESION");
+		const bool  on = v != nullptr && v[0] == '1';
+		if (on) std::printf("[ram-carga] KYTY_RAM_CARGA_PRESION=1: recortes de carga solo con < 2048 MiB disponibles\n");
+		return on;
+	}();
+	const bool short_ram = !presion || AvailablePhysicalMemory() < (2048ull << 20u);
 	if (!settled) {
 		if (frame_kind != 1) settled_for = ~0ull; // (a loading screen on the same map, e.g. a death: settled again after it)
 		if (frame_kind == 2 && frame_seconds >= 1) {
-			if (ProcessMemory().working_set > ((low_mb + 512 + 256) << 20u)) glide("carga/niebla (sin vista 3D)", false, 256, 20);
+			if (short_ram && ProcessMemory().working_set > ((low_mb + 512 + 256) << 20u)) glide("carga/niebla (sin vista 3D)", false, 256, 20);
 			return;
 		}
 		if (frame_kind == 1 && AvailablePhysicalMemory() < (1024ull << 20u) &&
@@ -2927,6 +2937,7 @@ void ResidentSettle(uint64_t scene_generation, uint32_t frame_kind, int64_t fram
 			glide("poca RAM libre en 3D", true, 64, 100);
 		return;
 	}
+	if (!short_ram) return; // (ram-presion: carga terminada sin presion: nada; se vuelve a mirar cada segundo)
 	settled_for = generation;
 	t_run.fetch_add(1, std::memory_order_acq_rel); // (a pressure glide hands over: the settled one goes to the goal)
 	t_busy.store(0, std::memory_order_release);
