@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 
 namespace AudioFix {
 
@@ -28,9 +29,14 @@ inline bool Enabled() {
 // outputs up to 203 ms while the loading threads ran (fps max 240-306 ms): the pump thread at normal priority waited
 // behind the shader warmup / loader threads. On a 6-12 thread CPU that is the crackle at the fog scene.
 inline bool PriorityOn() {
+	// (audio-prio2) Solo donde se midio: CPUs de 16 hilos o menos (los logs eran de 6-12). Con mas hilos el bombeo no espera
+	// detras de los hilos de carga y un hilo HIGHEST que despierta en el nucleo del render solo le quita tiempo (regresion
+	// del 29/11 en un 9950X3D de 32 hilos). KYTY_AUDIO_FIX=1 lo fuerza, =0 lo quita.
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_AUDIO_FIX");
-		return !(v != nullptr && v[0] == '0');
+		if (v != nullptr && v[0] == '0') return false;
+		if (v != nullptr && v[0] == '1') return true;
+		return std::thread::hardware_concurrency() != 0 && std::thread::hardware_concurrency() <= 16;
 	}();
 	return on;
 }
