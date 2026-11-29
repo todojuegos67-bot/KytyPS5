@@ -2215,7 +2215,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						// range's last full obtain still standing on ObtainBuffer's write memo terms (registration, the
 						// same live buffer, no GPU-written byte of its regions given back), the write is only noted again
 						// (=1), or the old path checked against it (=2). Looked up by the range, not the V#'s entry.
-						const uint32_t trad1    = own_plain ? Trad1::Mode() : 0u;
+						const uint32_t trad1    = own_plain || (memo_ok && formatted && Trad1Fmt::Active()) ? Trad1::Mode() : 0u; // (trad1-fmt)
 						bool           taken    = false;
 						bool           eligible = false;
 						auto           why      = Trad1::NoProof;
@@ -2255,6 +2255,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								if (buffer_cache.Trad1RenoteWritten(range->owner, range->owner_buffer, address, size,
 								                                    range->registration, range->coverage)) {
 									taken       = true;
+									if (formatted) textures.InvalidateMemoryFromGPU(address, size, "storage-buffer"); // (trad1-fmt)
 									device      = range->device;
 									range->used = ++table.trad1_clock;
 									++Trad1::g.hits;
