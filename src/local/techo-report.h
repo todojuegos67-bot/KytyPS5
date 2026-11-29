@@ -15,6 +15,7 @@
 #include "local/bloques-chk.h"
 #include "local/bloques-fmt.h"
 #include "local/bloques-esp.h"
+#include "local/putin-muertas.h"
 #include "local/trad1-fmt.h"
 #include "local/bloques-sub.h"
 #include "local/trad1-prueba.h"
@@ -237,6 +238,7 @@ inline void Report(int64_t flip_ns, int64_t idle_ns_total) {
 		BloquesChk::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc * 1e6); // (bloques-chk, KYTY_BLOQUES_CHK)
 		BloquesFmt::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-fmt, KYTY_BLOQUES_FMT)
 		BloquesEsp::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-esp, KYTY_BLOQUES_ESP)
+		PutinMuertas::Window(wall_ms / n, n * 1e3 / wall_ms, n, keep, ms_cyc); // (putin-muertas: A/B por fotograma)
 		Trad1Fmt::Window(busy, n * 1e3 / wall_ms, n, keep); // (trad1-fmt, KYTY_TRAD1_FMT)
 		BloquesSub::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc * 1e6); // (bloques-sub, KYTY_BLOQUES_SUB)
 		ProtLoteAb::Window(busy, n * 1e3 / wall_ms, n, keep);     // (prot-lote-ab, KYTY_PROT_LOTE)
