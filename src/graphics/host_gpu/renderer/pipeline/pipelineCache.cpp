@@ -3212,6 +3212,98 @@ vk::Pipeline BindPipelineHandle(const PipelineCache::Pipeline& pipeline) {
 // speculative translation records ahead (KYTY_SPECULATE). The time since a pipeline's last binding is what keeps its
 // handle out of commands still to run: GPU work is never minutes behind. Only pipelines in this cache's maps: a worker's
 // result enters them on this thread, its remake set before (PipelineEvictSettings, KeepsRemake).
+// [pipe-censo] (KYTY_PIPE_CENSO=0 lo apaga; cada 60 s bajo m_mutex en EvictIdlePipelines, solo lee el mapa): los pipelines
+// graficos vivos agrupados por lo que NO es estado fijo (formatos de los adjuntos, VS, PS, entrada de vertices, enlaces
+// nativos) y, dentro de cada grupo, que parte del estado fijo (PipelineStaticParameters) separa cada variante de la
+// primera: mezcla, mascara de escritura, rasterizado (cull/cara/poligono/clip), topologia, profundidad/stencil, muestras.
+// Todo eso es estado dinamico en Vulkan (extended_dynamic_state 1/2/3): si (vivos - grupos)/vivos es grande, compartir
+// un pipeline por grupo bajaria los ~220 KB-2.2 MiB del driver por cada uno (log 20261129-204457-907: 6500 vivos).
+static void PipeCenso(const auto& pipelines, const GraphicContext& graphics) {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PIPE_CENSO");
+		return !(v != nullptr && v[0] == '0');
+	}();
+	if (!on) return;
+	static auto last = std::chrono::steady_clock::time_point {};
+	const auto  now  = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(60)) return;
+	last          = now;
+	const auto t0 = now;
+	enum : uint32_t { Blend = 1, Mask = 2, Raster = 4, Topo = 8, DepthSt = 16, Samples = 32 };
+	struct Group {
+		const PipelineStaticParameters* first = nullptr;
+		uint32_t                        count = 0;
+	};
+	std::unordered_map<std::size_t, Group> groups;
+	groups.reserve(pipelines.size());
+	uint64_t live = 0, by_mask[64] = {}, field[6] = {};
+	for (const auto& [key, pipeline]: pipelines) {
+		if (pipeline == nullptr || !pipeline->pipeline) continue;
+		live++;
+		auto& g = groups[decltype(pipelines.hash_function())::Prefix(key)];
+		g.count++;
+		if (g.first == nullptr) {
+			g.first = &key.static_params;
+			continue;
+		}
+		const auto& a = *g.first;
+		const auto& b = key.static_params;
+		uint32_t    d = 0;
+		const auto  differ = [](const auto& x, const auto& y) { return std::memcmp(&x, &y, sizeof(x)) != 0; };
+		if (differ(a.color_srcblend, b.color_srcblend) || differ(a.color_comb_fcn, b.color_comb_fcn) ||
+		    differ(a.color_destblend, b.color_destblend) || differ(a.alpha_srcblend, b.alpha_srcblend) ||
+		    differ(a.alpha_comb_fcn, b.alpha_comb_fcn) || differ(a.alpha_destblend, b.alpha_destblend) ||
+		    differ(a.separate_alpha_blend, b.separate_alpha_blend) || differ(a.blend_enable, b.blend_enable) ||
+		    differ(a.blend_bypass, b.blend_bypass))
+			d |= Blend;
+		if (differ(a.color_mask, b.color_mask)) d |= Mask;
+		if (a.cull_front != b.cull_front || a.cull_back != b.cull_back || a.face != b.face || a.polygon_mode != b.polygon_mode ||
+		    a.depth_clip_enable != b.depth_clip_enable || a.negative_one_to_one != b.negative_one_to_one ||
+		    a.provoking_vtx_last != b.provoking_vtx_last)
+			d |= Raster;
+		if (a.topology != b.topology || a.primitive_restart_enable != b.primitive_restart_enable) d |= Topo;
+		if (a.depth_bounds_test_enable != b.depth_bounds_test_enable || differ(a.depth_min_bounds, b.depth_min_bounds) ||
+		    differ(a.depth_max_bounds, b.depth_max_bounds) || a.stencil_test_enable != b.stencil_test_enable ||
+		    differ(a.stencil_front, b.stencil_front) || differ(a.stencil_back, b.stencil_back))
+			d |= DepthSt;
+		if (a.samples != b.samples || a.sample_shading_enable != b.sample_shading_enable) d |= Samples;
+		by_mask[d & 63]++;
+		for (int i = 0; i < 6; i++)
+			if ((d >> i) & 1u) field[i]++;
+	}
+	uint64_t biggest = 0, multi = 0;
+	for (const auto& [h, g]: groups) {
+		biggest = std::max<uint64_t>(biggest, g.count);
+		if (g.count > 1) multi++;
+	}
+	const uint64_t extra = live > groups.size() ? live - groups.size() : 0;
+	static int eds3 = -1;
+	if (eds3 < 0) {
+		vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT f3 {};
+		vk::PhysicalDeviceFeatures2                         f2 {};
+		f2.pNext = &f3;
+		graphics.physical_device.getFeatures2(&f2);
+		eds3 = (f3.extendedDynamicState3ColorBlendEnable ? 1 : 0) | (f3.extendedDynamicState3ColorBlendEquation ? 2 : 0) |
+		       (f3.extendedDynamicState3ColorWriteMask ? 4 : 0) | (f3.extendedDynamicState3PolygonMode ? 8 : 0) |
+		       (f3.extendedDynamicState3DepthClipEnable ? 16 : 0) | (f3.extendedDynamicState3RasterizationSamples ? 32 : 0);
+	}
+	std::printf("[pipe-censo] graficos vivos %llu en %zu grupos (formatos+VS+PS+vertices): variantes solo por estado fijo %llu "
+	            "(%.0f %%), grupos con variantes %llu, el mayor %llu | campos distintos de la 1a del grupo: mezcla %llu, mascara %llu, "
+	            "rasterizado %llu, topologia %llu, profundidad/stencil %llu, muestras %llu | solo mezcla %llu, solo mascara %llu, "
+	            "solo mezcla+mascara %llu, solo rasterizado %llu, solo topologia %llu, solo prof/stencil %llu, iguales (otra clave) %llu "
+	            "| EDS3 en el dispositivo 0x%x (1 blendEnable 2 blendEq 4 writeMask 8 polygon 16 depthClip 32 samples) | %.2f ms\n",
+	            static_cast<unsigned long long>(live), groups.size(), static_cast<unsigned long long>(extra),
+	            live != 0 ? 100.0 * static_cast<double>(extra) / static_cast<double>(live) : 0.0, static_cast<unsigned long long>(multi),
+	            static_cast<unsigned long long>(biggest), static_cast<unsigned long long>(field[0]), static_cast<unsigned long long>(field[1]),
+	            static_cast<unsigned long long>(field[2]), static_cast<unsigned long long>(field[3]), static_cast<unsigned long long>(field[4]),
+	            static_cast<unsigned long long>(field[5]), static_cast<unsigned long long>(by_mask[Blend]),
+	            static_cast<unsigned long long>(by_mask[Mask]), static_cast<unsigned long long>(by_mask[Blend | Mask]),
+	            static_cast<unsigned long long>(by_mask[Raster]), static_cast<unsigned long long>(by_mask[Topo]),
+	            static_cast<unsigned long long>(by_mask[DepthSt]), static_cast<unsigned long long>(by_mask[0]), eds3,
+	            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+	std::fflush(stdout);
+}
+
 void PipelineCache::EvictIdlePipelines() {
 	const auto& settings = PipelineEvictSettings();
 	constexpr uint32_t CheckFlips   = 60;
@@ -3220,6 +3312,7 @@ void PipelineCache::EvictIdlePipelines() {
 	const uint32_t     flip         = g_pipeline_flip.fetch_add(1, std::memory_order_relaxed) + 1;
 	const auto         now          = std::chrono::steady_clock::now();
 	m_flip_times[flip % m_flip_times.size()] = now.time_since_epoch().count();
+	if (flip % CheckFlips == 0) PipeCenso(m_graphics_pipelines, m_graphics); // [pipe-censo] (under m_mutex here)
 	if (flip % CheckFlips == 0) { // (RECURSOS-JUSTOS: the [recursos] line's pipelines; under m_mutex here)
 		VramRecursos::g_graphics.store(m_graphics_pipelines.size(), std::memory_order_relaxed);
 		VramRecursos::g_compute.store(m_compute_pipelines.size(), std::memory_order_relaxed);
