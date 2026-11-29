@@ -525,12 +525,22 @@ struct NRow {
 // (menu-nativo-ui) Resolución 3D: the game's own render target rebuild (Loader::DemonsSoulsRenderSize::SetRenderHeightLive).
 const Choice kRes3d[] = {{"720", "720p"}, {"900", "900p"}, {"1080", "1080p"}, {"1260", "1260p"}, {"1440", "1440p"},
                          {"1620", "1620p"}, {"1800", "1800p"}, {"2160", "2160p"}};
+// (menu-nativo-ui) Calidad del reescalado: the upscaler's ratio (the launcher's presets), i.e. the 3D at the display's
+// height over it, through the same live render size change (XeSS remakes its context when the render size changes,
+// xess-sr.cpp; FSR 4 its depth target, fsr4-sr.cpp; DLSS takes the sizes every frame through Streamline).
+const Choice kSrQuality[] = {{"1.0", "Nativa (AA)"}, {"1.3", "Ultra calidad"}, {"1.5", "Calidad"}, {"1.72", "Equilibrado"},
+                             {"2.0", "Rendimiento"}, {"3.0", "Ultra rendimiento"}};
+uint32_t SrDisplayHeight() {
+	const uint32_t d = Loader::DemonsSoulsRenderSize::g_lod_display_height;
+	return d != 0 ? d : 2160u;
+}
 int g_res_measure = 0; // frames left to time after a render size change (NativeTick)
 std::chrono::steady_clock::time_point g_res_last {};
 double g_res_worst = 0.0;
 NRow g_nrows[] = {
     // (menu-nativo-ui) "Aplicar cambios": the changes made in the rows below are applied when this entry is switched.
     {"APLICAR", "Aplicar cambios", "Cambia esta opción para aplicar al momento los ajustes que hayas cambiado abajo.", nullptr, 0},
+    {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS: menos calidad, más FPS. Al aplicar, un fotograma más lento.", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
     {"RES3D", "Resolución 3D", "Altura a la que se dibuja el 3D (el reescalado la sube a tu pantalla). Al aplicar, un fotograma más lento.", kRes3d, 8, nullptr, nullptr, -1, 'r'},
     {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco).", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
     {"DISTANCIA", "Distancia", "Distancia de dibujado. Al momento.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
@@ -714,11 +724,14 @@ void EmuApply(const Settings& s) {
 
 int NIndex(const NRow& r, const Settings& s) {
 	if (r.choices == nullptr) return r.flag != nullptr && (s.*(r.flag)) ? 1 : 0;
-	if (r.str == nullptr) { // (Resolución 3D: the height in effect, the nearest choice)
-		const int now = static_cast<int>(Loader::DemonsSoulsRenderSize::RenderHeightNow());
-		int       best = 0;
+	if (r.str == nullptr) { // (Resolución 3D / Calidad del reescalado: the height in effect, the nearest choice)
+		const int  now   = static_cast<int>(Loader::DemonsSoulsRenderSize::RenderHeightNow());
+		const auto h_of  = [&](int i) {
+            return r.live == 'q' ? static_cast<int>(std::lround(SrDisplayHeight() / std::atof(r.choices[i].id))) : std::atoi(r.choices[i].id);
+		};
+		int best = 0;
 		for (int i = 0; i < r.count; i++)
-			if (std::abs(std::atoi(r.choices[i].id) - now) < std::abs(std::atoi(r.choices[best].id) - now)) best = i;
+			if (std::abs(h_of(i) - now) < std::abs(h_of(best) - now)) best = i;
 		return best;
 	}
 	const std::string& v = s.*(r.str);
@@ -847,8 +860,18 @@ void NativeTick() {
 		const int v = r.pending;
 		r.pending   = -1;
 		if (v == NIndex(r, g_edit)) continue;
-		if (r.live == 'r') { // (Resolución 3D: no settings.ini key; this session)
-			if (Loader::DemonsSoulsRenderSize::SetRenderHeightLive(static_cast<uint32_t>(std::atoi(r.choices[v].id)))) {
+		if (r.live == 'r' || r.live == 'q') { // (Resolución 3D / Calidad del reescalado: no settings.ini key; this session)
+			const uint32_t h = r.live == 'q' ? static_cast<uint32_t>(std::lround(SrDisplayHeight() / std::atof(r.choices[v].id)))
+			                                 : static_cast<uint32_t>(std::atoi(r.choices[v].id));
+			if (r.live == 'q') { // (kept for the next start: the same upscaler's preset of that ratio, as the launcher's)
+				const std::string up = g_edit.res.substr(0, g_edit.res.find('-'));
+				for (int i = 0; i < kResModeCount; i++)
+					if (std::string(kResModes[i].id).rfind(up + "-", 0) == 0 && std::fabs(kResModes[i].value - std::atof(r.choices[v].id)) < 0.01) {
+						g_edit.res  = kResModes[i].id;
+						changed_any = true;
+					}
+			}
+			if (Loader::DemonsSoulsRenderSize::SetRenderHeightLive(h)) {
 				g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
 			}
 			continue;
