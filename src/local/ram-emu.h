@@ -10,6 +10,7 @@
 #include "ram-dueno.h"
 #include "cmd-mem.h"
 #include "pipe-commit.h"
+#include "local-platform.h" // (sim-ram3: IsRamBallast)
 #include <psapi.h>
 #include <algorithm>
 #include <chrono>
@@ -84,6 +85,7 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 					guest_samples.push_back({s, std::min<uint64_t>(uint64_t {1} << 20u, begin + size - s), 0});
 			} else {
 				const uint64_t base = reinterpret_cast<uint64_t>(info.AllocationBase);
+				if (LocalPlatform::IsRamBallast(base)) goto next_region; // (sim-ram3: the test's ballast)
 				auto [it, fresh]    = index.try_emplace(base, static_cast<uint32_t>(allocs.size()));
 				if (fresh) {
 					Alloc a;
@@ -109,6 +111,7 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 					host_samples.push_back({s, std::min<uint64_t>(0x10000, begin + size - s), it->second});
 			}
 		}
+	next_region: // (sim-ram3)
 		const uint64_t next = begin + size;
 		if (next <= at) break;
 		at = next;

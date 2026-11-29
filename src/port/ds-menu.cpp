@@ -7923,11 +7923,17 @@ void Sample(LogState& L,
 			PROCESS_MEMORY_COUNTERS pmc {};
 			const double ws = GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)) != 0 ? static_cast<double>(pmc.WorkingSetSize) / gb : 0.0;
 			// (11-12) A 16 GB PC never shows more than 16 GB in use (the rest goes to its page file): capped.
-			const double used = g_rt.launched.simulate_ram16 ? std::min(ws + 4.0, 16.0) : static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / gb;
-			// (11-12) Simular 16 GB RAM: the overlay shows the simulated PC's 16 GB.
-			const double total = g_rt.launched.simulate_ram16 ? 16.0 : static_cast<double>(ms.ullTotalPhys) / gb;
+			// (sim-ram3) RAM simulada (sim_ram 8/16): that PC's total, and in use the game's working set without the
+			// ballast (LocalPlatform::ProcessMemory) + 3 GB for Windows, as the RAM guard counts it.
+			const double sim_gb  = g_rt.launched.sim_ram == "8" ? 8.0 : g_rt.launched.sim_ram == "16" ? 16.0 : g_rt.launched.simulate_ram16 ? 16.0 : 0.0;
+			const double game_ws = static_cast<double>(LocalPlatform::ProcessMemory().working_set) / gb;
+			(void)ws;
+			const double used  = sim_gb > 0 ? std::min(game_ws + 3.0, sim_gb) : static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / gb;
+			const double total = sim_gb > 0 ? sim_gb : static_cast<double>(ms.ullTotalPhys) / gb;
 			rows.push_back({"RAM", Fmt("%.1f / %.0f GB", used, total), UseColor(used, total)});
-			const double climit = static_cast<double>(ms.ullTotalPageFile) / gb, cused = climit - static_cast<double>(ms.ullAvailPageFile) / gb;
+			const double climit = static_cast<double>(ms.ullTotalPageFile) / gb,
+			             cused  = std::max(0.0, climit - static_cast<double>(ms.ullAvailPageFile) / gb -
+			                                       static_cast<double>(LocalPlatform::RamBallastBytes()) / gb); // (sim-ram3)
 			if (climit > 0) rows.push_back({"Commit", Fmt("%.1f / %.0f GB", cused, climit), cused / climit > 0.90 ? kRed : UseColor(cused, climit)});
 		}
 	}

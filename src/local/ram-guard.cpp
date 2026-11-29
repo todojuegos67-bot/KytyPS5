@@ -181,6 +181,7 @@ void HoldRamBallast() {
 		if (p == nullptr) break;
 		for (uint64_t o = 0; o < kChunk; o += 4096) static_cast<volatile char*>(p)[o] = 1;
 		if (VirtualLock(p, kChunk) != 0) locked += kChunk;
+		LocalPlatform::RegisterRamBallastBlock(reinterpret_cast<uint64_t>(p)); // (sim-ram3)
 	}
 	g_ram_ballast = held;
 	LocalPlatform::SetRamBallast(held); // (sim-ram2: not the game's private bytes / working set)
@@ -188,6 +189,33 @@ void HoldRamBallast() {
 	            static_cast<unsigned long long>(want >> 20u), static_cast<unsigned long long>(status.ullTotalPhys >> 20u),
 	            static_cast<unsigned long long>(held >> 20u), static_cast<unsigned long long>(locked >> 20u));
 	std::fflush(stdout);
+}
+} // namespace
+#endif
+
+#if defined(_WIN32)
+namespace {
+// (sim-ram3) Log 20261129-212754-887: with 16 GB simulated the RAM lines still showed the real PC ("disponible 2676 de
+// 65186"; "emulador en RAM 53284 = privado 53079", the 48640 MiB ballast in it). The simulated PC's figures: its RAM, the
+// watcher's simulated available, the system commit and the process's counters without the ballast.
+uint64_t BallastNow() {
+	return LocalPlatform::RamBallastBytes();
+}
+void SimStatus(MEMORYSTATUSEX& status) {
+	const uint64_t ballast = BallastNow();
+	if (ballast == 0) return;
+	const char* text = std::getenv("KYTY_SIMULATE_RAM_MB");
+	const uint64_t sim = text != nullptr ? std::strtoull(text, nullptr, 10) << 20u : 0;
+	if (sim != 0 && sim < status.ullTotalPhys) {
+		status.ullTotalPhys = sim;
+		status.ullAvailPhys = std::min<uint64_t>(sim, AvailablePhysical());
+	}
+	status.ullAvailPageFile = std::min<uint64_t>(status.ullTotalPageFile, status.ullAvailPageFile + ballast);
+}
+void SimCounters(PROCESS_MEMORY_COUNTERS_EX& c) {
+	const uint64_t ballast = BallastNow();
+	c.WorkingSetSize -= std::min<uint64_t>(c.WorkingSetSize, ballast);
+	c.PrivateUsage -= std::min<uint64_t>(c.PrivateUsage, ballast);
 }
 } // namespace
 #endif
@@ -1065,8 +1093,8 @@ void RamLineReadProcesses(std::vector<uint8_t>* buffer, RamLineProcesses* out) {
 			}
 		}
 		if (pid == self) {
-			out->own_ws          = ws;
-			out->own_private     = private_ws;
+			out->own_ws          = ws - std::min<uint64_t>(ws, LocalPlatform::RamBallastBytes()); // (sim-ram3)
+			out->own_private     = private_ws - std::min<uint64_t>(private_ws, LocalPlatform::RamBallastBytes());
 			out->own_hard_faults = hard;
 		} else if (std::strstr(name, "ompression") != nullptr) { // ("Memory Compression" / "MemCompression")
 			out->compression_ws += ws;
@@ -1278,6 +1306,7 @@ void RamEmuThread() {
 		for (uint64_t at = 0x10000; VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) == sizeof(info);) {
 			const uint64_t size = info.RegionSize;
 			const uint64_t base = reinterpret_cast<uint64_t>(info.AllocationBase);
+			if (LocalPlatform::IsRamBallast(base)) { at = reinterpret_cast<uint64_t>(info.BaseAddress) + size; continue; } // (sim-ram3: the test's ballast)
 			if (info.State == MEM_COMMIT && info.Type == MEM_MAPPED) mapped += size;
 			if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE) {
 				if ((info.Protect & PAGE_GUARD) != 0) stacks.insert(base);
@@ -1490,6 +1519,7 @@ void RamLineThread() {
 		MEMORYSTATUSEX status {};
 		status.dwLength = sizeof(status);
 		if (GlobalMemoryStatusEx(&status) == 0) continue;
+		SimStatus(status); // (sim-ram3)
 		PERFORMANCE_INFORMATION perf {};
 		perf.cb = sizeof(perf);
 		const bool     have_perf = GetPerformanceInfo(&perf, sizeof(perf)) != 0;
@@ -2634,6 +2664,7 @@ static void HeapLine(int64_t s, uint64_t scratch_total) {
 	PROCESS_MEMORY_COUNTERS_EX pmc {};
 	pmc.cb = sizeof(pmc);
 	if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)) != 0) {
+		SimCounters(pmc); // (sim-ram3)
 		now.ws   = static_cast<double>(pmc.WorkingSetSize) / MiBd;
 		now.priv = static_cast<double>(pmc.PrivateUsage) / MiBd;
 	}
@@ -2773,10 +2804,12 @@ void Ram16Thread() {
 		MEMORYSTATUSEX status {};
 		status.dwLength = sizeof(status);
 		(void)GlobalMemoryStatusEx(&status);
+		SimStatus(status); // (sim-ram3)
 		PROCESS_MEMORY_COUNTERS_EX counters {};
 		counters.cb = sizeof(counters);
 		const bool have_commit =
 		    K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)) != 0;
+		if (have_commit) SimCounters(counters); // (sim-ram3)
 		RamLineProcesses procs;
 		RamLineReadProcesses(&buffer, &procs);
 		TextureOffload::Ram16View now;

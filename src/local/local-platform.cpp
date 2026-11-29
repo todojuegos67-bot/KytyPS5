@@ -2228,6 +2228,21 @@ inline size_t Hash(uint64_t address) {
 static std::atomic<uint64_t> g_simulation_ballast {0};
 void SetSimulationBallast(uint64_t bytes) { g_simulation_ballast = bytes; }
 void SetRamBallast(uint64_t bytes) { g_ram_ballast_bytes = bytes; }
+uint64_t RamBallastBytes() { return g_ram_ballast_bytes.load(std::memory_order_relaxed); }
+static std::atomic<uint64_t> g_ram_ballast_blocks[1024] {}; // (sim-ram3: at most 256 GiB in 256 MiB blocks)
+static std::atomic<uint32_t> g_ram_ballast_block_count {0};
+void RegisterRamBallastBlock(uint64_t base) {
+	const uint32_t i = g_ram_ballast_block_count.load(std::memory_order_relaxed);
+	if (i >= 1024) return;
+	g_ram_ballast_blocks[i].store(base, std::memory_order_relaxed);
+	g_ram_ballast_block_count.store(i + 1, std::memory_order_release);
+}
+bool IsRamBallast(uint64_t allocation_base) {
+	const uint32_t n = g_ram_ballast_block_count.load(std::memory_order_acquire);
+	for (uint32_t i = 0; i < n; i++)
+		if (g_ram_ballast_blocks[i].load(std::memory_order_relaxed) == allocation_base) return true;
+	return false;
+}
 uint64_t SimulationBallast() { return g_simulation_ballast.load(); }
 
 bool MemoryTagsEnabled() {
@@ -3608,6 +3623,9 @@ void ResidentSettle(uint64_t, uint32_t, int64_t) {}
 void StartMemoryBreakdown() {}
 void SetSimulationBallast(uint64_t) {}
 void SetRamBallast(uint64_t) {}
+uint64_t RamBallastBytes() { return 0; }
+void RegisterRamBallastBlock(uint64_t) {}
+bool IsRamBallast(uint64_t) { return false; }
 uint64_t SimulationBallast() { return 0; }
 bool MemoryTagsEnabled() { return false; }
 void MemoryTagAdd(int, int64_t, int64_t) {}
