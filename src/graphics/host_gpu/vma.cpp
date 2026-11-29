@@ -322,8 +322,8 @@ bool GraphicContext::CreateAllocator() {
 		functions.vkAllocateMemory = VmaAllocateMemory;
 		functions.vkFreeMemory     = TaggedFreeMemory;
 	}
-	// (pipe-commit) only with KYTY_MEMORY_TAGS=1.
-	if (LocalPlatform::MemoryTagsEnabled() && g_real_gfx == nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines != nullptr &&
+	// (pipe-commit) always (one GetProcessMemoryInfo before and after each creation call; KYTY_MEMORY_TAGS was off in the log).
+	if (g_real_gfx == nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines != nullptr &&
 	    VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines != nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipeline != nullptr) {
 		g_real_gfx          = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
 		g_real_comp         = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
