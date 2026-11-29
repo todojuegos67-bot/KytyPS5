@@ -2659,6 +2659,8 @@ int FixedDlssGenerated(const std::string& fg) {
 	return 0;
 }
 
+void VolumeChanged(float v, bool released); // [volumen-general] (vol-fix), below LauncherVolume
+
 void ApplyLive(const Settings& s) {
 	const bool auto_sharp = s.sharpness == "auto" || s.sharpness.empty();
 	PortLive::sharpness   = auto_sharp ? -1.0f : static_cast<float>(std::atof(s.sharpness.c_str()));
@@ -3444,6 +3446,7 @@ void Draw(float width, float height) {
 				Section("Sonido");
 				if (SliderRow("Volumen general", s.volume, 50.0f, 300.0f, "%.0f %%", "Volumen de todo el juego (en vivo). 100 % = sin cambios; hasta 300 % (+9.5 dB) con limitador para que no sature."))
 					live_changed = true;
+				if (ImGui::IsItemDeactivatedAfterEdit()) VolumeChanged(s.volume, true); // (vol-fix) saved at once
 			}
 			for (const int section: groups[t]) {
 			if (groups[t].size() > 1) Section(section_names[section]);
@@ -4687,6 +4690,23 @@ void LauncherImage(Settings& s) {
 	BoxEnd();
 }
 
+// [volumen-general] (vol-fix) The bar applies at once (PortLive::volumen, read by audio.cpp each grain) and is written to
+// settings.ini when released: only volumen_general, read back from the disk first (as sin_trucos), and g_saved/g_edit
+// follow, so no later save of an older copy puts 100 back and the game's KYTY_VOLUMEN_GENERAL sees it.
+void VolumeChanged(float v, bool released) {
+	v                 = std::clamp(v, 50.0f, 300.0f);
+	PortLive::volumen = v / 100.0f;
+	if (!released) return;
+	Settings on_disk;
+	if (!LoadSettings(g_rt.ini_path, &on_disk)) on_disk = g_saved;
+	on_disk.volume = v;
+	g_saved.volume = v;
+	g_edit.volume  = v;
+	const bool ok  = SaveSettings(g_rt.ini_path, on_disk);
+	std::printf("[volumen-general] %.0f %% %s\n", v, ok ? "guardado en settings.ini" : "NO se pudo guardar settings.ini");
+	std::fflush(stdout);
+}
+
 // [volumen-general] Siempre visible en el lanzador, justo debajo de la calidad grafica: barra 50-300 %.
 void LauncherVolume(Settings& s) {
 	BoxBegin("Sonido");
@@ -4696,7 +4716,9 @@ void LauncherVolume(Settings& s) {
 		ImGui::TextUnformatted(I18n::T("Volumen general"));
 		ImGui::SetCursorScreenPos({g_lbox.at.x + U(150), y + U(3)});
 		ImGui::SetNextItemWidth(U(256));
-		ImGui::SliderFloat("##volumen", &s.volume, 50.0f, 300.0f, "%.0f %%");
+		const bool moved = ImGui::SliderFloat("##volumen", &s.volume, 50.0f, 300.0f, "%.0f %%");
+		const bool done  = ImGui::IsItemDeactivatedAfterEdit();
+		if (moved || done) VolumeChanged(s.volume, done);
 		Tip("Volumen de todo el juego. 100 % = sin cambios; hasta 300 % (+9.5 dB) con limitador para que no sature.");
 		RowEnd(y);
 	}
