@@ -261,6 +261,13 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	boo("copia_partidas", s->backup_saves);
 	boo("continuar_f1", s->continue_f1);
 	boo("pantalla_completa", s->fullscreen);
+	// (lanzador-ventana) F2 of the launcher has its own key now; bc96edb0 wrote it into pantalla_completa: a file without
+	// lanzador_ventana and pantalla_completa=0 is that, so the game goes back to full screen (once: the key is then written).
+	if (v.find("lanzador_ventana") == v.end()) {
+		if (!s->fullscreen) s->launcher_windowed = true;
+		s->fullscreen = true;
+	}
+	boo("lanzador_ventana", s->launcher_windowed);
 	num("ancho", s->width);
 	num("alto", s->height);
 	str("resoluci\xC3\xB3n", s->resolution); // (lanzador-recuerda) the key older versions wrote (with the accent: never read back)
@@ -466,6 +473,8 @@ std::string SettingsText(const Settings& s) {
 	  << "iluminacion_ibl=" << s.ibl << "\n"
 	  << "teselado=" << s.tess << "\n"
 	  << "pantalla_completa=" << b(s.fullscreen) << "\n"
+	  << "; Lanzador en ventana (F2 en el lanzador; el juego sigue pantalla_completa)\n"
+	  << "lanzador_ventana=" << b(s.launcher_windowed) << "\n"
 	  << "; Tamaño de la ventana (sin pantalla completa)\n"
 	  << "ancho=" << s.width << "\nalto=" << s.height << "\n"
 	  << "; Resolución en pantalla completa: escritorio (la de Windows) o AnchoxAlto, p. ej. 1920x1080 (el monitor cambia a ella)\n"
