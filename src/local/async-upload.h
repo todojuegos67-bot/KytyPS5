@@ -21,6 +21,7 @@ void NativeWindowRun(const void* guest, uint64_t size, void (*access)(void*), vo
 #include "local-platform.h"
 #include "parallel-pages.h"
 #include "spin-gate.h"
+#include "hilo-prio.h" // (hilo-prio: KYTY_HILO_PRIO)
 #include "spin-tiempo.h" // (spin-tiempo: KYTY_SPIN_TIEMPO)
 
 #include <algorithm>
@@ -262,6 +263,7 @@ private:
 
 	void Run() {
 		LocalPlatform::SetThreadName("Kyty.Upload");
+		HiloPrio::Register(true); // (hilo-prio)
 		t_worker               = true;
 		Raiz::t_upload_thread  = true; // (raiz9: the "[raiz]" line's PROTECT COST, upload threads)
 		// Created by the render thread: do not inherit its dedicated CPU.
