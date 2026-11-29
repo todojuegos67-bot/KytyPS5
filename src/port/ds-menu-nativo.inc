@@ -38,7 +38,7 @@ constexpr uint32_t kStackBegin   = 0x1260, kStackEnd = 0x1268, kStackEntry = 0x1
 bool Enabled() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_MENU_NATIVO");
-		const bool  e = v != nullptr && std::strcmp(v, "1") == 0;
+		const bool  e = v != nullptr && std::strcmp(v, "panel") == 0; // (menu-nativo-ui: =1 is the native entries now)
 		if (e) {
 			std::printf("[menu-nativo] activo: panel del port sobre el menu del juego (F3 / L3 con el menu del juego abierto)\n");
 			std::fflush(stdout);
@@ -121,6 +121,12 @@ GameBool g_bools[] = {
     {"Sombras de contacto", "gs_contact", 0x91, 0, 1}, // (Si: the game's own distance, level 0)
     {"Bloom (resplandor)", "gs_bloom", 0xa50, 2, 1},
     {"Viñeta", "gs_vignette", 0xa70, 2, 1},
+    // (menu-nativo-ui) [Ghidra] read every frame through cfg = [pass+0x68]: r_motionBlurEnable +0xa88 in PrepareMotionBlur
+    // (FUN_009e71c0 / FUN_009e7b80), r_exposureEyeAdaptEnable +0xb00 in FUN_009e5570, r_dofEnable +0xc08 in
+    // FUN_00933d80; bloom +0xa50 in FUN_009ee9f0, vignette +0xa70 in FUN_009e6520 (registrations FUN_00450a20).
+    {"Desenfoque de movimiento", "gs_mblur", 0xa88, 2, 1},
+    {"Adaptación de la vista", "gs_eyeadapt", 0xb00, 2, 1},
+    {"Profundidad de campo", "gs_dof", 0xc08, 2, 1},
 };
 uint64_t g_config = 0;
 bool     g_config_bad_said = false, g_write_fail_said = false;
@@ -154,7 +160,7 @@ void TickConvars() {
 		g_config = 0;
 		return;
 	}
-	static std::array<uint8_t, Libs::Graphics::FrameGen::Rtx1::Detail::BlockBytes> block {};
+	static std::array<uint8_t, 0xc10> block {}; // (Plausible checks the first 0xc00; r_dofEnable is at +0xc08)
 	if (!Libs::LibKernel::Memory::NativeGuardedRead(block.data(), reinterpret_cast<const void*>(cfg), block.size()) ||
 	    !Libs::Graphics::FrameGen::Rtx1::Detail::Plausible(block.data()) || block[0xa50] > 1 || block[0xa70] > 1) {
 		if (!g_config_bad_said) {
@@ -177,8 +183,10 @@ void TickConvars() {
 	}
 }
 
+void NativeTick(); // (menu-nativo-ui, below)
 // Presented(): every 250 ms the game's menu state, every 500 ms the convars (only once the panel has been used).
 void Tick() {
+	NativeTick();
 	if (!Enabled()) return;
 	static auto next = std::chrono::steady_clock::now();
 	static int  n    = 0;
@@ -489,4 +497,192 @@ void Draw(float W, float H) {
 	if (focus) Bump(); // (the overlay is redrawn while the panel has the focus)
 }
 
+// ---- (menu-nativo-ui) KYTY_MENU_NATIVO=1: the rows as NATIVE entries of the game's Options > Display page ----
+// local/menu-nativo-ui.h serves the game a uistartmenu.cgpr with our entries cloned from its own (FilmGrain / VisualMode)
+// and ui.<lang>.ctxt with their texts; here the values the player picks are read from the game's settings object S
+// (q[eboot+0x2f87a20]) and applied: saved to settings.ini, and live where the port already can.
+bool Native() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MENU_NATIVO");
+		return v != nullptr && std::strcmp(v, "1") == 0;
+	}();
+	return on;
+}
+
+struct NRow {
+	const char*   id;
+	const char*   es;      // caption (Spanish; English through I18n)
+	const char*   tip;
+	const Choice* choices; // null: on / off
+	int           count;
+	std::string Settings::*str = nullptr;
+	bool Settings::*flag       = nullptr;
+	int           live_bool    = -1; // g_bools index written live
+	int           last         = -1; // the value last seen in S (-1: not yet)
+};
+NRow g_nrows[] = {
+    {"TEXTURAS", "Texturas", "Tamaño de las texturas. Se aplica al reiniciar.", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce},
+    {"DISTANCIA", "Distancia", "Distancia de dibujado. Se aplica al reiniciar.", kQualities, kQualityCount, &Settings::quality},
+    {"SOMBRAS", "Sombras", "Calidad y alcance de las sombras. Se aplica al reiniciar.", kShadows, kShadowCount, &Settings::shadows},
+    {"DETALLE", "Detalle", "Detalle del juego. Se aplica al reiniciar.", kDetails, kDetailCount, &Settings::detail},
+    {"FILTRADO16", "Filtrado x16", "Filtrado anisotrópico x16. Se aplica al reiniciar.", nullptr, 0, nullptr, &Settings::af16},
+    {"TEXNITIDAS", "Nitidez de texturas", "Texturas nítidas con reescalado. Se aplica al reiniciar.", kTextureSharpness, kTextureSharpnessCount, &Settings::texture_sharpness},
+    {"REFLEJOS", "Reflejos", "Reflejos del propio juego. Se aplica al reiniciar.", kReflections, kReflectionCount, &Settings::reflections},
+    {"DESVANECER", "Desvanecimiento", "Distancia a la que se desvanecen los objetos. Se aplica al reiniciar.", kReflections, kReflectionCount, &Settings::object_fade},
+    {"NITIDEZAA", "Nitidez del AA", "Nitidez del antialiasing del juego. Se aplica al reiniciar.", kAaSharp, kAaSharpCount, &Settings::aa_sharp},
+    {"DESENFOQUE", "Desenfoque de movimiento", "Desenfoque al mover la cámara. Al momento.", nullptr, 0, nullptr, &Settings::motion_blur, 5},
+    {"BLOOM", "Bloom", "Resplandor alrededor de las luces. Al momento.", nullptr, 0, nullptr, &Settings::bloom, 3},
+    {"PROFUNDIDAD", "Profundidad de campo", "Desenfoque de lo lejano en escenas. Al momento.", nullptr, 0, nullptr, &Settings::dof, 7},
+    {"VINETA", "Viñeta", "Bordes oscuros de la imagen. Al momento.", nullptr, 0, nullptr, &Settings::vignette, 4},
+    {"ADAPTACION", "Adaptación de la vista", "La exposición se adapta a la luz. Al momento.", nullptr, 0, nullptr, &Settings::eye_adapt, 6},
+    {"IBL", "Iluminación IBL", "Resolución de la iluminación de entorno. Se aplica al reiniciar.", kIbl, kIblCount, &Settings::ibl},
+    {"TESELADO", "Teselado", "Relieve por teselado. Se aplica al reiniciar.", kTess, kTessCount, &Settings::tess},
+};
+
+int NIndex(const NRow& r, const Settings& s) {
+	if (r.choices == nullptr) return (s.*(r.flag)) ? 1 : 0;
+	const std::string& v = s.*(r.str);
+	for (int i = 0; i < r.count; i++)
+		if (v == r.choices[i].id) return i;
+	return 0;
+}
+
+// InstallMenu: the rows (captions in Spanish and English) before the game reads its UI files.
+void InstallNative() {
+	if (!Native()) return;
+	ResolveQualityAuto(&g_edit, g_rt.pc); // (ibl / tess "" -> by the output, as the menus show them)
+	const std::string              lang = I18n::Language();
+	std::vector<MenuNativoUi::Row> rows;
+	for (const auto& r: g_nrows) {
+		MenuNativoUi::Row x;
+		x.id      = r.id;
+		x.is_bool = r.choices == nullptr;
+		x.def     = NIndex(r, g_edit);
+		I18n::SetLanguage("es");
+		x.es     = I18n::T(r.es);
+		x.tip_es = I18n::T(r.tip);
+		std::vector<std::string> es_opts;
+		for (int i = 0; i < r.count; i++) es_opts.emplace_back(I18n::T(r.choices[i].label));
+		I18n::SetLanguage("en");
+		x.en     = I18n::T(r.es);
+		x.tip_en = I18n::T(r.tip);
+		for (int i = 0; i < r.count; i++) x.opts.emplace_back(es_opts[static_cast<size_t>(i)], I18n::T(r.choices[i].label));
+		rows.push_back(std::move(x));
+	}
+	I18n::SetLanguage(lang);
+	MenuNativoUi::SetRows(std::move(rows));
+	std::printf("[menu-nativo] activo: %zu ajustes del port como entradas nativas en Opciones > Pantalla del juego\n", std::size(g_nrows));
+	std::fflush(stdout);
+}
+
+// Present thread, every 250 ms: the values in the game's settings object S; a change is applied and saved.
+void NativeTick() {
+	if (!Native()) return;
+	static auto next = std::chrono::steady_clock::now();
+	const auto  now  = std::chrono::steady_clock::now();
+	if (now < next) return;
+	next                 = now + std::chrono::milliseconds(250);
+	static bool    said_none = false, dumped = false;
+	const uint64_t s         = MenuNativoUi::Store();
+	if (s == 0) {
+		if (!said_none) {
+			said_none = true;
+			std::printf("[menu-nativo] aun no hay objeto de ajustes del juego (q[eboot+0x2f87a20])\n");
+			std::fflush(stdout);
+		}
+		return;
+	}
+	std::vector<MenuNativoUi::Entry> tb, tf, ti;
+	if (!MenuNativoUi::Table(s, 0x18, &tb) || !MenuNativoUi::Table(s, 0x40, &tf) || !MenuNativoUi::Table(s, 0x90, &ti)) {
+		static bool said = false;
+		if (!said) {
+			said = true;
+			std::printf("[menu-nativo] las tablas del objeto de ajustes 0x%llx no se leen\n", static_cast<unsigned long long>(s));
+			std::fflush(stdout);
+		}
+		return;
+	}
+	const auto find = [](const std::vector<MenuNativoUi::Entry>& t, uint32_t key, uint32_t* v) {
+		for (const auto& e: t)
+			if (e.key == key) {
+				*v = e.value;
+				return true;
+			}
+		return false;
+	};
+	bool        changed_any = false;
+	std::string line;
+	for (auto& r: g_nrows) {
+		MenuNativoUi::Row probe;
+		probe.id               = r.id;
+		probe.is_bool          = r.choices == nullptr;
+		const uint32_t key     = MenuNativoUi::FnvUpper(MenuNativoUi::StoreKey(probe));
+		uint32_t       raw     = 0;
+		int            v       = -1;
+		const char*    where   = "-";
+		if (probe.is_bool && find(tb, key, &raw)) {
+			v     = (raw & 0xff) != 0 ? 1 : 0;
+			where = "bool";
+		} else if (!probe.is_bool && find(ti, key, &raw)) {
+			v     = static_cast<int>(raw);
+			where = "int";
+		} else if (!probe.is_bool && find(tf, key, &raw)) {
+			float f = 0.0f;
+			std::memcpy(&f, &raw, 4);
+			v     = static_cast<int>(f + 0.5f);
+			where = "f";
+		}
+		char b[64];
+		std::snprintf(b, sizeof(b), " %s=%d(%s)", r.id, v, where);
+		line += b;
+		if (v < 0) continue;
+		if (r.choices != nullptr) v = std::clamp(v, 0, r.count - 1);
+		// A change is a value that moves while the game runs (the first value seen is the one the entry was built with,
+		// settings.ini's, or the game's own saved profile's: not applied).
+		if (r.last < 0 || v == r.last) {
+			r.last = v;
+			continue;
+		}
+		r.last = v;
+		if (v == NIndex(r, g_edit)) continue;
+		if (r.choices == nullptr) g_edit.*(r.flag) = v != 0;
+		else g_edit.*(r.str) = r.choices[v].id;
+		if (r.live_bool >= 0) g_bools[static_cast<size_t>(r.live_bool)].want = v;
+		changed_any = true;
+		std::printf("[menu-nativo] %s -> %s (%s)\n", r.id, r.choices == nullptr ? (v != 0 ? "si" : "no") : r.choices[v].id,
+		            r.live_bool >= 0 ? "al momento" : "guardado; al reiniciar");
+		std::fflush(stdout);
+	}
+	for (const auto& b: g_bools) // (a live switch the game resets at an area load is written again)
+		if (b.want >= 0) {
+			TickConvars();
+			break;
+		}
+	if (changed_any) {
+		ApplyLive(g_edit);
+		SaveChanged(true);
+	}
+	static std::string last_line;
+	if (!dumped || line != last_line) { // (validation of the first test: S's tables and our keys)
+		std::printf("[menu-nativo] S 0x%llx: bool %zu, f %zu, int %zu entradas; las del port:%s\n", static_cast<unsigned long long>(s),
+		            tb.size(), tf.size(), ti.size(), line.c_str());
+		if (!dumped) {
+			std::string keys;
+			for (const auto* t: {&tb, &tf, &ti}) {
+				keys += " |";
+				for (const auto& e: *t) {
+					char b[32];
+					std::snprintf(b, sizeof(b), " %08x=%x", e.key, e.value);
+					keys += b;
+				}
+			}
+			std::printf("[menu-nativo] S tablas (bool | f | int):%s\n", keys.c_str());
+		}
+		std::fflush(stdout);
+		dumped    = true;
+		last_line = line;
+	}
+}
+
 } // namespace MenuNativo
+
