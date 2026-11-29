@@ -2189,13 +2189,18 @@ CommitUse SystemCommit() {
 	return {static_cast<uint64_t>(info.CommitTotal) * info.PageSize, static_cast<uint64_t>(info.CommitLimit) * info.PageSize};
 }
 
+static std::atomic<uint64_t> g_ram_ballast_bytes {0}; // (sim-ram2)
 MemoryUse ProcessMemory() {
 	PROCESS_MEMORY_COUNTERS_EX counters {};
 	counters.cb = sizeof(counters);
 	if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
 	                            sizeof(counters)) == 0)
 		return {};
-	return {counters.PrivateUsage, counters.WorkingSetSize};
+	// (sim-ram2) Log 20261129-212220-660: 16 GB simulated on 64 GB, 48640 MiB of ballast counted as the game's
+	// (private 50646, working set 50307 MiB) -> "RAM simulada agotada" at start. The ballast is left out here.
+	const uint64_t ballast = g_ram_ballast_bytes.load(std::memory_order_relaxed);
+	const uint64_t priv    = counters.PrivateUsage, ws = counters.WorkingSetSize;
+	return {priv - std::min<uint64_t>(priv, ballast), ws - std::min<uint64_t>(ws, ballast)};
 }
 
 // Tagged commit (local-platform.h MemoryTag): totals per tag, and the live C++ new blocks of 1 MiB or more (in
@@ -2222,6 +2227,7 @@ inline size_t Hash(uint64_t address) {
 
 static std::atomic<uint64_t> g_simulation_ballast {0};
 void SetSimulationBallast(uint64_t bytes) { g_simulation_ballast = bytes; }
+void SetRamBallast(uint64_t bytes) { g_ram_ballast_bytes = bytes; }
 uint64_t SimulationBallast() { return g_simulation_ballast.load(); }
 
 bool MemoryTagsEnabled() {
@@ -3601,6 +3607,7 @@ bool TrimWorkingSetTo(uint64_t, uint64_t) { return false; }
 void ResidentSettle(uint64_t, uint32_t, int64_t) {}
 void StartMemoryBreakdown() {}
 void SetSimulationBallast(uint64_t) {}
+void SetRamBallast(uint64_t) {}
 uint64_t SimulationBallast() { return 0; }
 bool MemoryTagsEnabled() { return false; }
 void MemoryTagAdd(int, int64_t, int64_t) {}

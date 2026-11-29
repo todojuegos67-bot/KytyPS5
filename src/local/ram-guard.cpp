@@ -183,6 +183,7 @@ void HoldRamBallast() {
 		if (VirtualLock(p, kChunk) != 0) locked += kChunk;
 	}
 	g_ram_ballast = held;
+	LocalPlatform::SetRamBallast(held); // (sim-ram2: not the game's private bytes / working set)
 	std::printf("RAM simulation: %llu MiB PC on %llu MiB: %llu MiB of RAM held (%llu MiB locked)\n",
 	            static_cast<unsigned long long>(want >> 20u), static_cast<unsigned long long>(status.ullTotalPhys >> 20u),
 	            static_cast<unsigned long long>(held >> 20u), static_cast<unsigned long long>(locked >> 20u));
