@@ -2960,7 +2960,7 @@ PipelineCache::CompileWorkers& PipelineCache::Workers() {
 		// Half the CPUs on a CPU of 24 threads or more (a quarter before): Boletaria brought ~850 variants of ~145 ms
 		// in 10 minutes on a 32-thread CPU, 173 native stores a slow frame waiting for them, while the background
 		// threads left most of the CPU idle. KYTY_COMPILE_WORKERS=<n> sets the count.
-		const uint32_t cpus  = std::max(1u, std::thread::hardware_concurrency());
+		const uint32_t cpus  = std::max(1u, LocalPlatform::AllCpus());
 		uint32_t       count = std::max(2u, cpus >= 24 ? cpus / 2u : cpus / 4u);
 		if (const char* value = std::getenv("KYTY_COMPILE_WORKERS"); value != nullptr && *value != '\0')
 			count = static_cast<uint32_t>(std::clamp(std::atoi(value), 1, 64));
@@ -2974,7 +2974,7 @@ PipelineCache::CompileWorkers& PipelineCache::TableWorkers() {
 		// As many as the shader prefetch's (background threads: they take no time the game's threads want).
 		// (hilos-modestos) 8 physical cores or fewer: at most the physical cores - 2 (src/local/hilos-modestos.h).
 		m_table_workers = std::make_unique<CompileWorkers>(
-		    HilosModestos::Hilos(HilosModestos::Pool::Tabla, std::max(2u, std::thread::hardware_concurrency() / 2u),
+		    HilosModestos::Hilos(HilosModestos::Pool::Tabla, std::max(2u, LocalPlatform::AllCpus() / 2u),
 		                         LocalPlatform::PhysicalCoresInAffinity()),
 		    true);
 	}
@@ -2985,7 +2985,7 @@ PipelineCache::CompileWorkers& PipelineCache::OptimizeWorkers() {
 	if (m_optimize_workers == nullptr) {
 		// (hilos-modestos) 8 physical cores or fewer: a quarter of the physical cores (nothing waits for these).
 		m_optimize_workers = std::make_unique<CompileWorkers>(
-		    HilosModestos::Hilos(HilosModestos::Pool::Optimizado, std::max(2u, std::thread::hardware_concurrency() / 4u),
+		    HilosModestos::Hilos(HilosModestos::Pool::Optimizado, std::max(2u, LocalPlatform::AllCpus() / 4u),
 		                         LocalPlatform::PhysicalCoresInAffinity()),
 		    true);
 	}

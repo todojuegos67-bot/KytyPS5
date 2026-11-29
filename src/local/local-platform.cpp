@@ -1,7 +1,9 @@
 #include "local-platform.h"
 #include "guest-lazy-commit.h"
+#include "sim-cpus.h" // (sim-cpus)
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -1151,6 +1153,13 @@ static std::vector<ULONG> CpuSetIds(uint64_t mask) {
 }
 
 uint32_t AllCpus() {
+	if (const int sim = SimCpus::N(); sim != 0) { // (sim-cpus: the simulated CPU's, as many as the mask holds)
+		DWORD_PTR process = 0, system = 0;
+		if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != 0) {
+			const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(system), sim);
+			if (m != 0) return static_cast<uint32_t>(std::popcount(m));
+		}
+	}
 	const DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
 	return n != 0 ? static_cast<uint32_t>(n) : std::max(1u, std::thread::hardware_concurrency());
 }
@@ -1185,6 +1194,15 @@ void ApplyGameCpus() {
 	if (list == nullptr || *list == '\0') return;
 	DWORD_PTR process = 0, system = 0;
 	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) == 0) return;
+	if (const int sim = SimCpus::N(); sim != 0) { // (sim-cpus: never wider than the simulated CPU)
+		if (const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(system), sim); m != 0) {
+			system = static_cast<DWORD_PTR>(m);
+			(void)SetProcessAffinityMask(GetCurrentProcess(), system);
+			std::printf("[sim-cpus] KYTY_SIM_CPUS=%d: proceso en la mascara 0x%llx (%u nucleos fisicos)\n", sim,
+			            static_cast<unsigned long long>(m), PhysicalCoresInAffinity());
+			std::fflush(stdout);
+		}
+	}
 	const uint64_t game = CpuListMask(list) & system;
 	if (game == 0) return;
 	const auto ids = CpuSetIds(game);
