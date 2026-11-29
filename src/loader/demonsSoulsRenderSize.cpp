@@ -7,6 +7,7 @@
 #include "loader/guestCode.h"
 #include "loader/runtimeLinker.h"
 #include "local/local-platform.h"
+#include "kernel/memory.h" // (menu-nativo-ui) SetRenderHeightLive
 
 #include <algorithm>
 #include <cmath>
@@ -435,10 +436,78 @@ static void InstallOutputSize(Program* program) {
 	            width, height);
 }
 
+// (menu-nativo-ui) The addresses SetRenderHeightLive writes: found before InstallRenderSize changes them.
+struct Live {
+	uint64_t constant = 0, widths = 0, heights = 0;
+	int      mode     = 0;
+	bool     found    = false;
+};
+static Live& LiveState() {
+	static Live l;
+	return l;
+}
+static void FindLive(Program* program) {
+	const char* menu = std::getenv("KYTY_MENU_NATIVO");
+	if (menu == nullptr || std::strcmp(menu, "1") != 0) return;
+	const bool trinity = DemonsSoulsSuperResolution::Active();
+	const auto w = trinity ? TrinityWidth : RenderWidth, h = trinity ? TrinityHeight : RenderHeight;
+	auto       constant = FindRenderConstant(*program, trinity ? TrinityCase : ModeCase, w, h);
+	if (!constant && !trinity) constant = FindRenderConstant(*program, ModeCaseDuplicated, w, h);
+	const auto widths  = FindUniqueData(*program, std::span(reinterpret_cast<const uint8_t*>(ModeWidths), sizeof(ModeWidths)));
+	const auto heights = FindUniqueData(*program, std::span(reinterpret_cast<const uint8_t*>(ModeHeights), sizeof(ModeHeights)));
+	auto&      l       = LiveState();
+	if (constant && widths && heights) l = {*constant, *widths, *heights, trinity ? TrinityMode : PerformanceMode, true};
+	std::printf("[menu-nativo] resolucion 3D en vivo: %s\n", l.found ? "disponible" : "no (ajustes de video de otra version)");
+	std::fflush(stdout);
+}
+
+static bool LiveWrite(uint64_t at, const void* data, uint64_t size) {
+	return Libs::LibKernel::Memory::NativeMemoryEnabled() ? Libs::LibKernel::Memory::NativeOffloadWrite(at, data, size)
+	                                                      : Libs::LibKernel::Memory::TryWriteCpuBacking(at, data, size);
+}
+
+uint32_t RenderHeightNow() {
+	if (g_render.height != 0) return g_render.height;
+	return DemonsSoulsSuperResolution::Active() ? TrinityHeight : RenderHeight;
+}
+
+bool SetRenderHeightLive(uint32_t height) {
+	const auto& l = LiveState();
+	if (!l.found) return false;
+	const double aspect = g_wide_aspect != 0.0 ? g_wide_aspect : GameAspect;
+	auto         size   = RenderSizeFor(height, aspect);
+	if (size.height == 0) return false;
+	if (const auto most = MaxRenderHeight(aspect); size.height > most) size = RenderSizeFor(most, aspect);
+	const Size     before = {g_render.width != 0 ? g_render.width : (DemonsSoulsSuperResolution::Active() ? TrinityWidth : RenderWidth),
+	                         RenderHeightNow()};
+	const uint32_t pair[2] {size.width, size.height};
+	bool ok = LiveWrite(l.constant, pair, sizeof(pair)) && LiveWrite(l.widths + l.mode * sizeof(uint32_t), &size.width, 4) &&
+	          LiveWrite(l.heights + l.mode * sizeof(uint32_t), &size.height, 4);
+	// [Ghidra] FUN_009fe5b0 calls FUN_0090a600(q[eboot+0x2f0a988], mode) every frame; it rebuilds when renderer+0x3c
+	// differs from the mode: a mode no table has (0) makes the next frame rebuild at the current mode.
+	uint64_t renderer = 0;
+	if (ok && Libs::LibKernel::Memory::NativeGuardedRead(&renderer, reinterpret_cast<const void*>(0x900000000ull + 0x2f0a988ull), 8) &&
+	    renderer >= 0x10000) {
+		const int32_t stale = 0;
+		ok = LiveWrite(renderer + 0x3c, &stale, sizeof(stale));
+	} else {
+		ok = false;
+	}
+	if (ok) {
+		g_render = size;
+		if (g_lod_render_height != 0) g_lod_render_height = size.height;
+	}
+	std::printf("[menu-nativo] resolucion 3D: %ux%u -> %ux%u %s\n", before.width, before.height, size.width, size.height,
+	            ok ? "(el juego rehace sus render targets en el proximo fotograma)" : "NO aplicada (escritura rechazada)");
+	std::fflush(stdout);
+	return ok;
+}
+
 void Install(Program* program) {
 	if (program == nullptr || !Libs::Graphics::DemonsSouls::IsSupportedGame() ||
 	    program->file_name.filename() != "eboot.bin")
 		return;
+	FindLive(program); // (menu-nativo-ui; nothing without KYTY_MENU_NATIVO=1)
 	InstallRenderSize(program);
 	InstallOutputSize(program);
 	// The start-up summary: what the launcher asked for and what the game, the upscaler and the swapchain make.

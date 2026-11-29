@@ -522,9 +522,16 @@ struct NRow {
 	int           last         = -1; // the value last seen in S (-1: not yet)
 	int           pending      = -1; // a value chosen in the menu, applied at "Aplicar cambios"
 };
+// (menu-nativo-ui) Resolución 3D: the game's own render target rebuild (Loader::DemonsSoulsRenderSize::SetRenderHeightLive).
+const Choice kRes3d[] = {{"720", "720p"}, {"900", "900p"}, {"1080", "1080p"}, {"1260", "1260p"}, {"1440", "1440p"},
+                         {"1620", "1620p"}, {"1800", "1800p"}, {"2160", "2160p"}};
+int g_res_measure = 0; // frames left to time after a render size change (NativeTick)
+std::chrono::steady_clock::time_point g_res_last {};
+double g_res_worst = 0.0;
 NRow g_nrows[] = {
     // (menu-nativo-ui) "Aplicar cambios": the changes made in the rows below are applied when this entry is switched.
     {"APLICAR", "Aplicar cambios", "Cambia esta opción para aplicar al momento los ajustes que hayas cambiado abajo.", nullptr, 0},
+    {"RES3D", "Resolución 3D", "Altura a la que se dibuja el 3D (el reescalado la sube a tu pantalla). Al aplicar, un fotograma más lento.", kRes3d, 8, nullptr, nullptr, -1, 'r'},
     {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco).", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
     {"DISTANCIA", "Distancia", "Distancia de dibujado. Al momento.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
     {"SOMBRAS", "Sombras", "Calidad y alcance de las sombras. Al momento.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
@@ -707,6 +714,13 @@ void EmuApply(const Settings& s) {
 
 int NIndex(const NRow& r, const Settings& s) {
 	if (r.choices == nullptr) return r.flag != nullptr && (s.*(r.flag)) ? 1 : 0;
+	if (r.str == nullptr) { // (Resolución 3D: the height in effect, the nearest choice)
+		const int now = static_cast<int>(Loader::DemonsSoulsRenderSize::RenderHeightNow());
+		int       best = 0;
+		for (int i = 0; i < r.count; i++)
+			if (std::abs(std::atoi(r.choices[i].id) - now) < std::abs(std::atoi(r.choices[best].id) - now)) best = i;
+		return best;
+	}
 	const std::string& v = s.*(r.str);
 	for (int i = 0; i < r.count; i++)
 		if (v == r.choices[i].id) return i;
@@ -744,6 +758,15 @@ void InstallNative() {
 // Present thread, every 250 ms: the values in the game's settings object S; a change is applied and saved.
 void NativeTick() {
 	if (!Native()) return;
+	if (g_res_measure > 0) { // (the frames after a render size change: the slowest one, logged)
+		const auto t = std::chrono::steady_clock::now();
+		g_res_worst  = std::max(g_res_worst, std::chrono::duration<double, std::milli>(t - g_res_last).count());
+		g_res_last   = t;
+		if (--g_res_measure == 0) {
+			std::printf("[menu-nativo] resolucion 3D: fotograma mas lento tras el cambio %.1f ms (8 fotogramas)\n", g_res_worst);
+			std::fflush(stdout);
+		}
+	}
 	static auto next = std::chrono::steady_clock::now();
 	const auto  now  = std::chrono::steady_clock::now();
 	if (now < next) return;
@@ -824,6 +847,12 @@ void NativeTick() {
 		const int v = r.pending;
 		r.pending   = -1;
 		if (v == NIndex(r, g_edit)) continue;
+		if (r.live == 'r') { // (Resolución 3D: no settings.ini key; this session)
+			if (Loader::DemonsSoulsRenderSize::SetRenderHeightLive(static_cast<uint32_t>(std::atoi(r.choices[v].id)))) {
+				g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
+			}
+			continue;
+		}
 		if (r.choices == nullptr) g_edit.*(r.flag) = v != 0;
 		else g_edit.*(r.str) = r.choices[v].id;
 		if (r.live_bool >= 0) g_bools[static_cast<size_t>(r.live_bool)].want = v;
