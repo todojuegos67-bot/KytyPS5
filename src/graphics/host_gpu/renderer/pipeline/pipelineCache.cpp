@@ -72,6 +72,7 @@
 #include <xxhash.h>
 #include "local/tiron6-seeds.h" // (tiron6)
 #include "local/picos-zona.h" // (picos-zona)
+#include "local/hilos-modestos.h" // (hilos-modestos)
 
 extern "C" {
 // 1: find graphics pipelines through a block-hashed index of the full key.
@@ -2971,14 +2972,22 @@ PipelineCache::CompileWorkers& PipelineCache::Workers() {
 PipelineCache::CompileWorkers& PipelineCache::TableWorkers() {
 	if (m_table_workers == nullptr) {
 		// As many as the shader prefetch's (background threads: they take no time the game's threads want).
-		m_table_workers = std::make_unique<CompileWorkers>(std::max(2u, std::thread::hardware_concurrency() / 2u), true);
+		// (hilos-modestos) 8 physical cores or fewer: at most the physical cores - 2 (src/local/hilos-modestos.h).
+		m_table_workers = std::make_unique<CompileWorkers>(
+		    HilosModestos::Hilos(HilosModestos::Pool::Tabla, std::max(2u, std::thread::hardware_concurrency() / 2u),
+		                         LocalPlatform::PhysicalCoresInAffinity()),
+		    true);
 	}
 	return *m_table_workers;
 }
 
 PipelineCache::CompileWorkers& PipelineCache::OptimizeWorkers() {
 	if (m_optimize_workers == nullptr) {
-		m_optimize_workers = std::make_unique<CompileWorkers>(std::max(2u, std::thread::hardware_concurrency() / 4u), true);
+		// (hilos-modestos) 8 physical cores or fewer: a quarter of the physical cores (nothing waits for these).
+		m_optimize_workers = std::make_unique<CompileWorkers>(
+		    HilosModestos::Hilos(HilosModestos::Pool::Optimizado, std::max(2u, std::thread::hardware_concurrency() / 4u),
+		                         LocalPlatform::PhysicalCoresInAffinity()),
+		    true);
 	}
 	return *m_optimize_workers;
 }

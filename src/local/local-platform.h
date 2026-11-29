@@ -103,6 +103,9 @@ void MakeBackgroundThread(const char* avoid_cpus);
 void MakeCriticalThread();
 // (ds-pc-port47) Every logical CPU of the PC (all processor groups).
 uint32_t AllCpus();
+// (hilos-modestos) Physical cores with at least one logical CPU in the process's affinity mask (group 0; Linux: the
+// online CPUs' distinct core ids). 0: unknown.
+uint32_t PhysicalCoresInAffinity();
 // KYTY_GAME_CPUS ("2,3,..."; unset: nothing): the process gets every CPU, its threads the game's CPUs by default (the
 // process's default CPU sets), so that shader workers (MakeShaderWorkerThread) can use all of them. Start-up.
 void ApplyGameCpus();

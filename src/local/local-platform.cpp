@@ -1142,6 +1142,31 @@ uint32_t AllCpus() {
 	return n != 0 ? static_cast<uint32_t>(n) : std::max(1u, std::thread::hardware_concurrency());
 }
 
+uint32_t PhysicalCoresInAffinity() {
+	DWORD_PTR process = 0, system = 0;
+	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) == 0) process = ~static_cast<DWORD_PTR>(0);
+	DWORD len = 0;
+	(void)GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+	if (len == 0) return 0;
+	std::vector<char> buffer(len);
+	if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
+	                                      reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &len))
+		return 0;
+	uint32_t cores = 0;
+	for (DWORD at = 0; at < len;) {
+		const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + at);
+		if (info->Size == 0) break;
+		for (WORD g = 0; g < info->Processor.GroupCount; g++) {
+			if (info->Processor.GroupMask[g].Group == 0 && (info->Processor.GroupMask[g].Mask & process) != 0) {
+				cores++;
+				break;
+			}
+		}
+		at += info->Size;
+	}
+	return cores;
+}
+
 void ApplyGameCpus() {
 	const char* list = std::getenv("KYTY_GAME_CPUS");
 	if (list == nullptr || *list == '\0') return;
@@ -3398,6 +3423,10 @@ void MakeCriticalThread() {}
 
 uint32_t AllCpus() {
 	return std::max(1u, std::thread::hardware_concurrency());
+}
+
+uint32_t PhysicalCoresInAffinity() {
+	return std::max(1u, std::thread::hardware_concurrency() / 2u);
 }
 void ApplyGameCpus() {}
 void MakeShaderWorkerThread() {
