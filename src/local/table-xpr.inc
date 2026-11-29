@@ -2477,13 +2477,19 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					const uint64_t censo_start = censo ? __rdtsc() : 0;
 					// (bloques-chk, KYTY_BLOQUES_CHK) la respuesta por pagina memorizada mientras sus epocas no se muevan.
 					const bool chk_own = spec == nullptr && Role() == 0 && BloquesChk::Active();
+					// (tej-misma) Marca de escritura GPU: ObtainBuffer(is_written) -> SynchronizeBuffer -> MemoryTracker (ChangeState
+					// <Gpu,true> al acabar la subida, en el mismo hilo y antes de volver) en el render; en el trabajador
+					// spec->NoteWritten, que BufferCache::IsRegionGpuModified suma (WrittenIntersects). Los V# escritos se
+					// resuelven antes que los leidos (bucle de arriba), asi que la marca ya esta al decidir aqui. Las imagenes
+					// que la GPU escribio no van por el tracker: TextureCache::IsRegionGpuModified.
 					// (tej-misma, KYTY_TEJ_MISMA=1 con KYTY_TEJ apuntando) render y trabajador toman la MISMA decision: todo rango
 					// pequeno que la GPU no escribio se lee de una copia del anillo (los bytes del juego), este o no sucio de CPU
 					// ahora (cada hilo lo miraba en otro momento: uno copia, el otro usa el buffer real y el bloque no casa).
 					const bool  cpu_written = BloquesChk::CpuWritten(
 					    buffer_cache, address, size, chk_own, chk_own ? PageManager::ObservationEpoch() : 0,
 					    chk_own ? m_context.GetCommandScheduler().CurrentTick() : 0) ||
-					    (TejAnillo::Misma() && size <= BufferCache::CACHING_PAGESIZE && !buffer_cache.IsRegionGpuModified(address, size));
+					    (TejAnillo::Misma() && size <= BufferCache::CACHING_PAGESIZE && !buffer_cache.IsRegionGpuModified(address, size) &&
+					     !textures.IsRegionGpuModified(address, size)); // (tej-misma: ni una imagen que la GPU escribio encima)
 					const uint64_t censo_t1 = censo ? __rdtsc() : 0;
 					if (cpu_written && size <= BufferCache::CACHING_PAGESIZE &&
 					    (spec == nullptr || !spec->JournalIntersects(address, size))) {
