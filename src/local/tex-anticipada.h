@@ -65,6 +65,7 @@ inline bool On() {
 struct Item {
 	uint64_t tex;
 	int64_t  t_us;
+	uint32_t tries = 0; // (tex-ant2) reintentos de una base 0
 };
 inline std::mutex&        QMutex() { static std::mutex m; return m; }
 inline std::vector<Item>& Queue() { static std::vector<Item> q; return q; }
@@ -154,6 +155,41 @@ inline bool ReadTSharp(uint64_t tex, uint32_t out[8]) {
 		g_rt_last_tex.store(tex, std::memory_order_relaxed);
 	}
 	return ok;
+}
+// (tex-ant2, KYTY_TEX_ANT2) Como ReadTSharp para el vaciado: `zero` = la base aun no esta escrita (se reintenta); acepta
+// tambien una base en el resto de la memoria del juego.
+inline bool ReadTSharpAny(uint64_t tex, uint32_t out[8], bool* zero) {
+	*zero = false;
+#if KYTY_TEXANT_HOOKS
+	if (IsBadReadPtr(reinterpret_cast<const void*>(tex + 0xbc), 0x20) != 0) {
+		c_rt_ptr.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+#endif
+	std::memcpy(out, reinterpret_cast<const void*>(tex + 0xbc), 32);
+	const uint64_t base = ((static_cast<uint64_t>(out[1] & 0xffu) << 32u) | out[0]) << 8u;
+	if (base == 0) {
+		*zero = true;
+		c_rt_zero.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	if (base < 0x0200000000ull || base >= kVmEnd) {
+		c_rt_range.fetch_add(1, std::memory_order_relaxed);
+		g_rt_last_base.store(base, std::memory_order_relaxed);
+		g_rt_last_tex.store(tex, std::memory_order_relaxed);
+		return false;
+	}
+	return true;
+}
+// (tex-ant2) Una CTexture de base 0 vuelve a la cola (hasta 64 veces).
+inline bool Requeue(const Item& it) {
+	if (it.tries >= 64 || g_disabled.load(std::memory_order_relaxed)) return false;
+	std::lock_guard<std::mutex> lock(QMutex());
+	auto& q = Queue();
+	if (q.size() >= 65536) return false;
+	q.push_back({it.tex, NowUs(), it.tries + 1});
+	g_pending.store(true, std::memory_order_release);
+	return true;
 }
 
 #if KYTY_TEXANT_HOOKS

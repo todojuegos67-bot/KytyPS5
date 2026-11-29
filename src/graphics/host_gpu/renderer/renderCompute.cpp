@@ -1,3 +1,4 @@
+#include "local/tex-ant2.h" // (tex-ant2, KYTY_TEX_ANT2)
 #include "local/niebla2.h" // (KYTY_NIEBLA_FIX2: [niebla2], solo mide)
 #include "local/censo-pm4.h" // (r0: the [techo] pm4 executor rows)
 #include "local/skip-shader.h"
@@ -1026,6 +1027,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	FrameCapture::Scope frame_capture("Dispatch", true);
 	EXIT_IF(buffer.IsInvalid());
 	m_context.GetCommandScheduler().PopPendingOperations();
+	// (tex-ant2, KYTY_TEX_ANT2) the texture queue before a dispatch too (its own time gates and budget), on the main
+	// executor only: the texture cache is the render thread's.
+	if (TexAnt2::Active() && Role() == 0 && Spec::Current() == nullptr) TexAnticipadaDrain();
 	auto& ctx    = buffer.GetRegisters();
 	auto& sh_ctx = buffer.GetShaders();
 	// (w11, KYTY_NATIVO_VGEO) (w20) Every compute dispatch tries the table way FIRST, before the normal path's prologue

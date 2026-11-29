@@ -1,3 +1,4 @@
+#include "local/tex-ant2.h" // (tex-ant2, KYTY_TEX_ANT2)
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "slow-log.h"
 #include "local/niebla2.h" // (KYTY_NIEBLA_FIX2: [niebla2], solo mide)
@@ -1243,7 +1244,18 @@ void RenderExecutor::TexAnticipadaDrain() {
 	for (; done < ready.size(); done++) {
 		if (TexAnt::NowUs() - start >= budget_us || win_bytes >= cap_bytes) break; // (P3)
 		uint32_t dw[8];
-		if (!TexAnt::ReadTSharp(ready[done].tex, dw)) {
+		if (TexAnt2::Active()) { // (tex-ant2) base 0: otra vuelta; y los rangos del juego
+			bool zero = false;
+			if (!TexAnt::ReadTSharpAny(ready[done].tex, dw, &zero)) {
+				if (zero && TexAnt::Requeue(ready[done])) {
+					TexAnt2::g_tries.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				TexAnt::c_bad.fetch_add(1, std::memory_order_relaxed);
+				continue;
+			}
+			if (ready[done].tries != 0) TexAnt2::g_hits.fetch_add(1, std::memory_order_relaxed);
+		} else if (!TexAnt::ReadTSharp(ready[done].tex, dw)) {
 			TexAnt::c_bad.fetch_add(1, std::memory_order_relaxed);
 			continue;
 		}
