@@ -191,6 +191,14 @@ bool LowMemVram();
 void SetSimulationBallast(uint64_t bytes);
 // The KYTY_SIMULATE_VRAM_MB ballast held (its driver commit shows in the private bytes: the test's, not the game's).
 uint64_t SimulationBallast();
+// (sim-ram2) KYTY_SIMULATE_RAM_MB's RAM ballast (bytes, committed and locked in this process): ProcessMemory leaves it
+// out of the private bytes and the working set (it is the test's, not the game's).
+void SetRamBallast(uint64_t bytes);
+// (sim-ram3) The ballast's bytes, and its 256 MiB blocks (allocation bases) for the walks of the process's memory that
+// list allocations ([ram-emu], [ram-commit]): they leave them out.
+uint64_t RamBallastBytes();
+void     RegisterRamBallastBlock(uint64_t base);
+bool     IsRamBallast(uint64_t allocation_base);
 void MemoryTagAdd(int tag, int64_t requested, int64_t committed);
 uint64_t  PhysicalMemory();
 // KYTY_TRIM_RAM_SECONDS=<n>: every n seconds the process's working set is emptied (Windows: the pages go to the
