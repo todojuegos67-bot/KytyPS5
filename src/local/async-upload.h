@@ -21,7 +21,6 @@ void NativeWindowRun(const void* guest, uint64_t size, void (*access)(void*), vo
 #include "local-platform.h"
 #include "parallel-pages.h"
 #include "spin-gate.h"
-#include "spin-tiempo.h" // (spin-tiempo: KYTY_SPIN_TIEMPO)
 
 #include <algorithm>
 #include <cstdio>
@@ -184,7 +183,7 @@ public:
 				if (!g_serve_hook(true)) _mm_pause();
 			return note();
 		}
-		for (int spin = 0, n = static_cast<int>(SpinTiempo::N(4000)); spin < n; ++spin) {
+		for (int spin = 0; spin < 4000; ++spin) {
 			if (m_done.load(std::memory_order_acquire) >= sequence) return note();
 			_mm_pause();
 		}
@@ -212,9 +211,6 @@ public:
 		// threads starved behind them, frames of 100-500 ms with the render thread idle (1-1, 1% lows 25-45 -> 7-13 fps;
 		// at normal priority the lows as without the help, +4% fps). (The Steam Deck build keeps the render thread's core
 		// for it alone, KYTY_RENDER_CORE: nothing of the game's runs there.)
-		// (hilo-prio, 11-29, DESCARTADO) Kyty.Upload y Kyty.Record en ABOVE_NORMAL, A/B con 8 CPUs simuladas (log
-		// 20261129-213937-383): B render 44.3 y 76.6 ms/fot (13-22 fps) frente a A 22.7-26.3, native draws 62 ms (xpr 0 58
-		// ms), 482 fotogramas >25 ms. Estos workers por encima del juego ahogan a sus hilos: se quedan en NORMAL.
 		std::optional<LocalPlatform::NormalPriority> normal;
 		for (int spin = 0; m_done.load(std::memory_order_acquire) < sequence;) {
 			if (m_process.try_lock()) {
@@ -274,7 +270,7 @@ private:
 		for (;;) {
 			uint64_t       done  = m_done.load(std::memory_order_acquire);
 			uint64_t       head  = m_head.load(std::memory_order_acquire);
-			const uint32_t spins = head == done && SpinGate::Open(true) ? SpinTiempo::N(UploadSpins) : 0;
+			const uint32_t spins = head == done && SpinGate::Open(true) ? UploadSpins : 0;
 			for (uint32_t spin = 0; head == done && spin < spins; ++spin) {
 				_mm_pause();
 				head = m_head.load(std::memory_order_acquire);
@@ -482,7 +478,7 @@ private:
 			}
 			// (A short spin, where the spin gate lets the hand-off workers spin: spin-gate.h.)
 			bool      more  = false;
-			const int spins = SpinGate::Open(false) ? static_cast<int>(SpinTiempo::N(2000)) : 0;
+			const int spins = SpinGate::Open(false) ? 2000 : 0;
 			for (int spin = 0; spin < spins && !more; ++spin) {
 				_mm_pause();
 				more = m_head.load(std::memory_order_acquire) != head;
@@ -542,7 +538,7 @@ private:
 		for (const uint64_t i: m_lane_jobs[0]) CallJob(m_jobs[i % Capacity]);
 		// (The join, after this lane's own jobs: its wait is the split's cost, upload_lane_join_us.)
 		const auto joining = std::chrono::steady_clock::now();
-		for (int spin = 0, n = static_cast<int>(SpinTiempo::N(2000)); spin < n && m_lane_finished.load(std::memory_order_acquire) != generation; ++spin) _mm_pause();
+		for (int spin = 0; spin < 2000 && m_lane_finished.load(std::memory_order_acquire) != generation; ++spin) _mm_pause();
 		if (m_lane_finished.load(std::memory_order_seq_cst) != generation) {
 			LiveCounters::Add(LiveCounters::UploadLaneFutexJoins);
 			m_lane_main_waiting.store(true, std::memory_order_seq_cst);

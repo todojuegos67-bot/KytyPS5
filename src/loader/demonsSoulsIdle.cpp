@@ -8,7 +8,6 @@
 #include "kernel/memory.h"
 #include "loader/guestCode.h"
 #include "loader/runtimeLinker.h"
-#include "local/local-platform.h" // (backoff-ab: AllCpus)
 
 #include <atomic>
 #include <cstdio>
@@ -24,8 +23,6 @@ extern "C" {
 	const char* value = std::getenv("KYTY_SPIN_BACKOFF_US");
 	return value != nullptr && value[0] != '\0' ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 50u;
 }()};
-// (backoff-ab) Rounds of the job workers' spin that backed off (the [backoff-ab] line's wake-ups a second).
-[[gnu::used]] volatile std::atomic<uint64_t> kyty_local_spin_backoff_calls {0};
 }
 
 namespace Loader::DemonsSoulsIdle {
@@ -39,7 +36,6 @@ void KYTY_SYSV_ABI WaitForWork() {
 }
 
 void KYTY_SYSV_ABI SpinBackoff() {
-	kyty_local_spin_backoff_calls.fetch_add(1, std::memory_order_relaxed); // (backoff-ab)
 	if (const auto us = kyty_local_spin_backoff_us.load(std::memory_order_relaxed); us != 0)
 		Common::Thread::SleepMicroWithoutSpinning(us);
 }
@@ -81,16 +77,6 @@ uint64_t FindSpinCall(const Program& program) {
 } // namespace
 
 void Install(Program* program) {
-	// (backoff-ab, 11-29) 16 logical CPUs or fewer (the simulated ones with KYTY_SIM_CPUS): 200 us by default (was 50).
-	// Log 20261129-214451-775 (8 CPUs, KYTY_BACKOFF_AB=2, 75 windows of 5 s, A 50 / B 200 us): render -2.7..-3.9 ms/frame,
-	// frames over 17 ms -1.8..-2.9 points, over 25 ms -1.1..-1.4 points. The game's 13 BPE JobWorkerThread (FUN_00833830,
-	// mask 0x1fff) poll for work in FUN_0083b640 at each TSC read (eboot+0x83b707): fewer wake-ups leave the CPUs to the
-	// render. 17+ CPUs too since 11-29 (backoff-ab2). KYTY_SPIN_BACKOFF_US=<n> still wins.
-	if (const char* set = std::getenv("KYTY_SPIN_BACKOFF_US"); (set == nullptr || *set == '\0')) { // (backoff-ab2: every CPU; log 20261129-221411-193, 32 threads: -2.0..-2.1 ms/frame, >17 ms -11.8..-12.6 points, >25 ms -1.2)
-		kyty_local_spin_backoff_us.store(200, std::memory_order_relaxed);
-		std::printf("[backoff-ab] %u CPUs: espera de los JobWorker del juego 200 us por defecto (KYTY_SPIN_BACKOFF_US lo cambia)\n",
-		            LocalPlatform::AllCpus());
-	}
 #if defined(__x86_64__) || defined(_M_X64)
 	if (cave != 0 || program == nullptr || !Libs::Graphics::DemonsSouls::IsSupportedGame() ||
 	    program->file_name.filename() != "eboot.bin" || program->mapped_size > CaveOffset ||

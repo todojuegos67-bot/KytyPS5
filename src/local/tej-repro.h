@@ -20,14 +20,11 @@
 #include <x86intrin.h>
 #endif
 #include <nmmintrin.h>
-#include <emmintrin.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -95,20 +92,7 @@ struct Content {
 	E e[kN];
 };
 inline Content                g_content;
-// (tej-blk, diag) origen de cada subida apuntada por direccion BDA: puntero de origen (host), tamano, hilo (1 trabajador)
-struct ContentSrc {
-	struct E {
-		std::atomic<uint64_t> key {0}, src {0}, sz {0}, h {0};
-	};
-	E e[Content::kN];
-};
-// (tej-lnk) en el heap al primer uso (solo con KYTY_TEJ, que es quien apunta): nada de 8 MiB en la imagen del exe
-[[nodiscard]] inline ContentSrc& Csrc() {
-	static ContentSrc* const p = new ContentSrc();
-	return *p;
-}
 inline std::atomic<uint64_t>  g_content_n {0}, g_content_big {0};
-inline std::atomic<uint64_t>  g_nest {0}; // (tej-nest) direcciones de subidas dentro de bloques sustituidas por contenido
 // (A3b) solo se apunta lo que pasa por StreamBuffer::Copy, hasheando el ORIGEN en memoria del host (cacheable); nunca se
 // leen los bytes ya escritos en el anillo mapeado (memoria de GPU combinada en escritura: leerla costaba ~90 ms/fot en B).
 constexpr uint64_t            kContentMax = 4 * 1024; // subidas mayores: no se apuntan (distintas por valor)
@@ -167,86 +151,8 @@ KYTY_TEJ_CRC [[nodiscard]] inline uint64_t ContentHash(const uint8_t* d, uint64_
 	}
 	return a ^ (b << 21 | b >> 43) ^ (c << 42 | c >> 22) ^ (n * 0x9e3779b97f4a7c15ull);
 }
-// (tej-cn) anillo (handle) -> su direccion de dispositivo: una subida con BDA se apunta UNA vez (por direccion) y las
-// busquedas de VB/IB por (handle, offset) van a bda + offset. Antes cada subida escribia dos entradas (dos fallos de cache
-// en la tabla de 4 MiB). Pocos anillos (render + trabajadores, tabla/shader/draw): 32 huecos; lleno = como antes.
-struct RingE {
-	std::atomic<uint64_t> handle {0}, bda {0};
-	std::atomic<uint32_t> who {0}; // (diag) 1 render, 2 trabajador (quien lo registro)
-};
-inline RingE g_rings[32];
-[[nodiscard]] inline uint64_t RingFind(uint64_t handle) noexcept {
-	for (auto& r: g_rings) {
-		const uint64_t x = r.handle.load(std::memory_order_acquire);
-		if (x == handle) return r.bda.load(std::memory_order_relaxed);
-		if (x == 0) return 0;
-	}
-	return 0;
-}
-// Registra (handle, bda): sin cerrojo si ya esta; nuevo o con otra direccion (VkBuffer recreado), bajo cerrojo. false si
-// no cabe (entonces se apunta tambien por handle, como antes).
-[[nodiscard]] inline bool RingBda(uint64_t handle, uint64_t bda) noexcept {
-	for (auto& r: g_rings) {
-		const uint64_t x = r.handle.load(std::memory_order_acquire);
-		if (x == handle && r.bda.load(std::memory_order_relaxed) == bda) return true;
-		if (x == 0) break;
-	}
-	static std::mutex m;
-	const std::lock_guard lock(m);
-	for (auto& r: g_rings) {
-		const uint64_t x = r.handle.load(std::memory_order_relaxed);
-		if (x == handle) return r.bda.store(bda, std::memory_order_release), true;
-		if (x == 0) {
-			r.bda.store(bda, std::memory_order_relaxed);
-			r.who.store(t_cap_on() ? 2u : 1u, std::memory_order_relaxed);
-			r.handle.store(handle, std::memory_order_release);
-			return true;
-		}
-	}
-	return false;
-}
-// (diag) a que anillo apuntado pertenece una direccion: el de base mas cercana por debajo a menos de 1 GiB.
-[[nodiscard]] inline const char* RingOf(uint64_t a) noexcept {
-	uint64_t best = ~0ull;
-	uint32_t who  = 0;
-	for (auto& r: g_rings) {
-		if (r.handle.load(std::memory_order_acquire) == 0) break;
-		const uint64_t b = r.bda.load(std::memory_order_relaxed);
-		if (a >= b && a - b < best) best = a - b, who = r.who.load(std::memory_order_relaxed);
-	}
-	if (best >= (1ull << 30)) return "otro (VkBuffer real?)";
-	return who == 2 ? "anillo trabajador" : who == 1 ? "anillo render" : "anillo ?";
-}
-// VB/IB: (handle, offset) -> contenido.
-[[nodiscard]] inline bool ContentGetH(uint64_t handle, uint64_t offset, uint64_t& hash) noexcept {
-	if (const uint64_t bda = RingFind(handle); bda != 0 && ContentGet(bda + offset, hash)) return true;
-	return ContentGet(HandleKey(handle, offset), hash);
-}
 // Gancho de StreamBuffer::Commit: [data, data+size) recien subido en (handle, offset), direccion bda (0: sin BDA).
-// (tej-dump, solo KYTY_TECHO=1) bytes crudos de los bloques pequenos apuntados (<= 512 B) y que dwords se sustituyeron por
-// contenido, por direccion: VERIFICA 'push distinto' dice que dwords del bloque difieren entre render y trabajador.
-struct BlkDump {
-	struct E {
-		std::atomic<uint64_t> key {0};
-		uint32_t              n = 0;
-		uint32_t              sub[4] {}; // bit por dword sustituido (128 dwords)
-		uint32_t              w[128] {};
-	};
-	static constexpr uint32_t kBits = 12;
-	E e[1u << kBits];
-};
-[[nodiscard]] inline bool DumpOn() noexcept {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_TECHO");
-		return v != nullptr && std::atoi(v) != 0;
-	}();
-	return on;
-}
-[[nodiscard]] inline BlkDump& Dump() {
-	static BlkDump* const p = new BlkDump();
-	return *p;
-}
-inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const uint8_t* data, uint64_t size, uint64_t max = kContentMax, bool scan = true) noexcept {
+inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const uint8_t* data, uint64_t size) noexcept {
 	if (data == nullptr || size == 0) return;
 	struct T { // (A3b) cronometra 1 de cada 16 llamadas (x16): rdtsc cuesta ~10-20 ns, tanto como una subida pequena
 		uint64_t t0 = (++t_cost_tick & 15) == 0 ? __rdtsc() : 0;
@@ -254,74 +160,15 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 			if (t0 != 0) g_cost_note[t_cap_on() ? 1 : 0].fetch_add((__rdtsc() - t0) * 16, std::memory_order_relaxed);
 		}
 	} timer;
-	if (size > max) {
+	if (size > kContentMax) {
 		g_content_big.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
-	// (tej-nest) Un bloque que lleva direcciones de OTRAS subidas (tabla de V#/punteros del camino de tabla: 40 B en dw14-15,
-	// log 20261129-185006) cambia de bytes entre render y trabajador aunque lo apuntado sea igual (cada uno su anillo). Como
-	// PushByContent arriba: cada par de dwords que es una direccion apuntada se sustituye por el hash de lo que apunta
-	// antes de hashear. Sin direcciones dentro, el hash es el de siempre. Lo no encontrado queda tal cual (distinto).
-	uint64_t h0;
-	{
-		constexpr uint64_t kNest = 4096; // (tej-nest4k: bloques de mas de 512 B llevaban direcciones sin sustituir)
-		const uint64_t     lo = g_bda_lo.load(std::memory_order_relaxed), hi = g_bda_hi.load(std::memory_order_relaxed);
-		uint32_t           inner = 0;
-		alignas(8) uint8_t tmp[kNest];
-		uint32_t           sub[kNest / 128] {}; // (bit por dword)
-		if (scan && size <= kNest && size >= 8 && lo < hi) { // (scan=false: bytes del juego, sin direcciones de anillo)
-			// (tej-cn) filtro por el dword alto (una direccion apuntada lo tiene en [lo>>32, (hi-1)>>32]) leyendo el origen;
-			// el temporal solo se copia en la primera sustitucion. Mismo resultado que comparar cada par entero.
-			const uint32_t hlo = static_cast<uint32_t>(lo >> 32), hspan = static_cast<uint32_t>((hi - 1) >> 32) - hlo;
-			const uint64_t nd  = size / 4;
-			// (tej-nest4k) de 4 en 4 dwords con SSE2: (hw - hlo) > hspan sin signo, por el truco del bit de signo
-			const __m128i vlo = _mm_set1_epi32(static_cast<int>(hlo)), vsg = _mm_set1_epi32(static_cast<int>(0x80000000u));
-			const __m128i vsp = _mm_set1_epi32(static_cast<int>(hspan ^ 0x80000000u));
-			for (uint64_t j = 1; j < nd; ++j) {
-				if (j + 4 <= nd) {
-					const __m128i v = _mm_xor_si128(_mm_sub_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data + j * 4)), vlo), vsg);
-					if (_mm_movemask_epi8(_mm_cmpgt_epi32(v, vsp)) == 0xffff) { // los 4 fuera
-						j += 3;
-						continue;
-					}
-				}
-				uint32_t hw;
-				std::memcpy(&hw, data + j * 4, 4);
-				if (hw - hlo > hspan) continue;
-				const uint64_t i = (j - 1) * 4;
-				uint64_t       a;
-				std::memcpy(&a, data + i, 8);
-				if (a < lo || a >= hi || a < 0x10000) continue;
-				uint64_t hx;
-				if (!ContentGet(a, hx)) continue;
-				if (inner == 0) std::memcpy(tmp, data, size);
-				std::memcpy(tmp + i, &hx, 8);
-				sub[(i / 4) >> 5] |= 1u << ((i / 4) & 31), sub[((i / 4) + 1) >> 5] |= 1u << (((i / 4) + 1) & 31);
-				++j, ++inner; // (el par siguiente empieza despues de este)
-			}
-		}
-		if (bda != 0 && size <= 512 && DumpOn()) { // (tej-dump: la copia guarda hasta 128 dwords)
-			auto& d = Dump().e[ContentSlot(bda + offset) >> (64 - BlkDump::kBits)];
-			d.key.store(0, std::memory_order_relaxed);
-			d.n = static_cast<uint32_t>(size / 4);
-			std::memcpy(d.sub, sub, sizeof(d.sub));
-			std::memcpy(d.w, data, size & ~uint64_t {3});
-			d.key.store(bda + offset, std::memory_order_release);
-		}
-		h0 = inner != 0 ? ContentHash(tmp, size) ^ 0x6e657374ull : ContentHash(data, size);
-		if (inner != 0) g_nest.fetch_add(inner, std::memory_order_relaxed);
-	}
+	const uint64_t h0 = ContentHash(data, size);
 	uint64_t h = TejCoser::Mix(0x5eedull, h0);
 	h |= 1;
-	if (bda != 0) {
-		BdaRange(bda + offset, size), ContentPut(bda + offset, h);
-		if (DumpOn()) { // (tej-cn) origen solo para el diagnostico de VERIFICA (8 MiB de tabla: un fallo de cache mas por subida)
-			auto& x = Csrc().e[ContentSlot(bda + offset) >> (64 - Content::kBits)];
-			x.key.store(bda + offset, std::memory_order_relaxed), x.src.store(reinterpret_cast<uint64_t>(data), std::memory_order_relaxed);
-			x.sz.store(size | (uint64_t {t_cap_on() ? 1u : 0u} << 63), std::memory_order_relaxed), x.h.store(h, std::memory_order_relaxed);
-		}
-	}
-	if (bda == 0 || !RingBda(handle, bda)) ContentPut(HandleKey(handle, offset), h); // (tej-cn: con BDA, una sola entrada)
+	if (bda != 0) BdaRange(bda + offset, size), ContentPut(bda + offset, h);
+	ContentPut(HandleKey(handle, offset), h);
 	g_content_n.fetch_add(1, std::memory_order_relaxed);
 }
 // Push por contenido: cada par de dwords (cualquier alineacion: TableBlockDword puede ser impar) que es una direccion
@@ -330,9 +177,7 @@ inline uint32_t PushByContent(uint32_t* d, size_t dwords) noexcept {
 	const uint64_t t0 = (++t_cost_tick & 15) == 0 ? __rdtsc() : 0;
 	uint32_t       n  = 0;
 	const uint64_t lo = g_bda_lo.load(std::memory_order_relaxed), hi = g_bda_hi.load(std::memory_order_relaxed);
-	const uint32_t hlo = static_cast<uint32_t>(lo >> 32), hspan = lo < hi ? static_cast<uint32_t>((hi - 1) >> 32) - hlo : 0;
 	for (size_t i = 0; i + 1 < dwords; ++i) {
-		if (d[i + 1] - hlo > hspan) continue; // (tej-cn) filtro por el dword alto
 		const uint64_t a = d[i] | (uint64_t {d[i + 1]} << 32);
 		if (a < lo || a >= hi || a < 0x10000) continue;
 		uint64_t h;
@@ -353,7 +198,6 @@ struct DrawRec {
 	uint64_t x[kState] {}, xn[kState] {}; // estado vigente por categoria (exacto / sin handles) en ESTE draw
 	uint64_t v = 0, vn = 0;               // argumentos del draw
 	uint64_t pw[kPushQ] {};               // push de graficos (offset 0) por palabra, por contenido
-	uint64_t praw[kPushQ] {};             // (tej-blk) las mismas palabras sin sustituir (direcciones de anillo)
 };
 inline thread_local uint64_t t_key = 0; // clave PM4 del draw en curso (render: OnDraw; sombra: marcador @draw)
 inline thread_local uint32_t t_sub = 0;
@@ -377,7 +221,6 @@ struct Acc {
 	uint64_t hd = kBasis, hdn = kBasis;
 	uint64_t pq[kPushQ] {}; // (diag) secuencia de cada palabra de las push constants de graficos (offset 0) en los draws
 	uint64_t pcur[kPushQ] {};
-	uint64_t praw[kPushQ] {}; // (tej-blk)
 	uint32_t draws = 0;
 	bool     overflow = false;
 	std::vector<DrawRec>* dl = nullptr; // (A4) lista por draw con su ID (render: g_rdl, sombra: g_sdl)
@@ -392,7 +235,7 @@ struct Acc {
 		for (auto& e : slot) e.key = 0;
 		used = 0, overflow = false, ib = ibn = 0;
 		for (uint32_t c = 0; c < kState; ++c) s[c] = sn[c] = 0;
-		for (uint32_t i = 0; i < kPushQ; ++i) pcur[i] = 0, praw[i] = 0;
+		for (uint32_t i = 0; i < kPushQ; ++i) pcur[i] = 0;
 		ResetDraws();
 	}
 	Acc() { ResetDraws(); }
@@ -403,7 +246,6 @@ struct Acc {
 			r = &dl->emplace_back();
 			r->key = t_key, r->sub = t_sub++, r->indexed = indexed ? 1 : 0, r->v = v, r->vn = vn;
 			std::memcpy(r->pw, pcur, sizeof(pcur));
-			std::memcpy(r->praw, praw, sizeof(praw));
 		}
 		for (uint32_t c = 0; c < kState; ++c) {
 			uint64_t x = s[c], xn = sn[c];
@@ -572,7 +414,7 @@ struct Rec {
 			const uint64_t vv = Mix(Mix(Mix(kBasis, o), z), st);
 			// (paso A3) VB en un anillo de subida: el contenido subido en lugar del offset
 			uint64_t ch = 0, vc = vv;
-			if (ContentGetH(b, o, ch)) vc = Mix(Mix(Mix(kBasis, ch), z), st), g_vb_subst.fetch_add(1, std::memory_order_relaxed);
+			if (ContentGet(HandleKey(b, o), ch)) vc = Mix(Mix(Mix(kBasis, ch), z), st), g_vb_subst.fetch_add(1, std::memory_order_relaxed);
 			a.Apply(CVbib, Mix(Mix(kBasis, kVb), first + i), Mix(vv, b), vc);
 		}
 	}
@@ -598,7 +440,7 @@ struct Rec {
 			case MIb: {
 				a.ib = Mix(vh, id), a.ibn = Mix(vn, id);
 				uint64_t ch = 0; // (paso A3) IB en un anillo de subida: (buffer, offset, tipo) -> contenido
-				if (ContentGetH(k[0], k[1], ch))
+				if (ContentGet(HandleKey(k[0], k[1]), ch))
 					a.ibn = Mix(Mix(Mix(kBasis, ch), k[2]), id), g_vb_subst.fetch_add(1, std::memory_order_relaxed);
 				return;
 			}
@@ -620,7 +462,6 @@ struct Rec {
 				if (k[2] == 0 && na > 0 && ap[0] != nullptr) {
 					const size_t q = ab[0] / 8 < kPushQ ? ab[0] / 8 : kPushQ;
 					std::memcpy(a.pcur, pcb != 0 ? static_cast<const void*>(pc) : ap[0], q * 8);
-					std::memcpy(a.praw, ap[0], q * 8); // (tej-blk)
 				}
 				break;
 			}

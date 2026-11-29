@@ -8,7 +8,6 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "loader/demonsSoulsRenderSize.h"
-#include "local/port-live.h" // (menu-nativo-ui) Filtrado x16 / Nitidez de texturas live from the game's Options
 
 #include <algorithm>
 #include <cmath>
@@ -21,34 +20,7 @@ namespace Libs::Graphics {
 // are picked for the output's resolution, not the render's. "auto": log2(render height / display height) from what
 // KYTY_UPSCALE_RATIO resolved to (loader/demonsSoulsRenderSize), clamped to [-2, 0]; a number: that bias exactly
 // (e.g. -1 more for DLSS). Process-constant, so the guest-field sampler key stays valid.
-static float TextureLodBiasEnv();
-// (menu-nativo-ui) PortLive::tex_sharp >= 0: the mode chosen in the game's Options (0 off, 1 auto, 2 extra: auto - 1, at
-// least -2; -0.5 without an upscaler), as ds-settings.cpp's BuildLaunch writes KYTY_TEXTURE_LOD_BIAS; else the environment's.
 float SamplerCache::TextureLodBias() {
-	const int mode = PortLive::tex_sharp.load(std::memory_order_relaxed);
-	if (mode < 0) return TextureLodBiasEnv();
-	if (mode == 0) return 0.0f;
-	static const float auto_bias = [] {
-		uint32_t render  = Loader::DemonsSoulsRenderSize::g_lod_render_height;
-		uint32_t display = Loader::DemonsSoulsRenderSize::g_lod_display_height;
-		const char*  r     = std::getenv("KYTY_UPSCALE_RATIO");
-		const double ratio = r != nullptr ? std::strtod(r, nullptr) : 0.0;
-		if ((render == 0 || display == 0) && ratio >= 1.0) {
-			display = 2160;
-			render  = static_cast<uint32_t>(std::lround(display / ratio));
-		}
-		return render != 0 && display != 0 ? std::clamp(static_cast<float>(std::log2(static_cast<double>(render) / display)), -2.0f, 0.0f) : 0.0f;
-	}();
-	if (mode == 1) return auto_bias;
-	static const float extra = [] {
-		const char*  r     = std::getenv("KYTY_UPSCALE_RATIO");
-		const double ratio = r != nullptr ? std::strtod(r, nullptr) : 0.0;
-		return static_cast<float>(std::max(-2.0, ratio > 1.0 ? -std::log2(ratio) - 1.0 : -0.5));
-	}();
-	return extra;
-}
-
-static float TextureLodBiasEnv() {
 	static const float bias = [] {
 		const char* e = std::getenv("KYTY_TEXTURE_LOD_BIAS");
 		if (e == nullptr || *e == 0) return 0.0f;
@@ -104,15 +76,7 @@ bool SamplerCache::IsSceneSampler(const ShaderSamplerResource& r) {
 	return max_lod >= 1.0f && max_lod > min_lod;
 }
 
-static float ForcedAfEnv();
-// (menu-nativo-ui) PortLive::force_af >= 0: the game's Options entry (0 off, else 2..16); else KYTY_FORCE_AF.
 float SamplerCache::ForcedAf() {
-	const float live = PortLive::force_af.load(std::memory_order_relaxed);
-	if (live < 0.0f) return ForcedAfEnv();
-	return live >= 2.0f ? (live > 16.0f ? 16.0f : live) : 0.0f;
-}
-
-static float ForcedAfEnv() {
 	static const float force_af = []() {
 		const char* e = std::getenv("KYTY_FORCE_AF");
 		float v = (e != nullptr ? static_cast<float>(std::atof(e)) : 0.0f);
@@ -125,13 +89,8 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool lod_bi
 	// The bias flag only splits the key when a bias is on and the legacy mode (sampler-level) is off.
 	lod_bias = lod_bias && TextureLodBias() != 0.0f && !LodBiasLegacyAll();
 	no_force_af = no_force_af && ForcedAf() > 0.0f;
-	// (menu-nativo-ui) The forced AF and the LOD bias in effect are part of the key: changed in the game's Options, the next
-	// binds get samplers made with the new values (descriptors are written per draw), the old ones stay valid in the map.
-	const float     key_bias = (lod_bias || LodBiasLegacyAll()) ? TextureLodBias() : 0.0f;
-	const uint32_t  key_af   = static_cast<uint32_t>(ForcedAf());
-	const uint32_t  key_lb   = static_cast<uint32_t>(static_cast<int32_t>(std::lround(key_bias * 64.0f)) & 0xffff);
 	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3],
-	                      (lod_bias ? 1u : 0u) | (no_force_af ? 2u : 0u) | (key_af << 2u) | (key_lb << 16u)};
+	                      (lod_bias ? 1u : 0u) | (no_force_af ? 2u : 0u)};
 	// Samplers live as long as the cache: a thread's recent lookups need neither the lock nor
 	// the map.
 	struct Recent {

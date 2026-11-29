@@ -28,10 +28,7 @@ bool L3Asimetrica();  // CPUAUTO_IMPL
 const std::string& Modelo(); // CPUAUTO_IMPL: cadena de marca (cpuid 0x80000002..4), recortada; "" si no hay
 
 inline Decision Calcular() {
-	// (sim-cpus) Again when KYTY_SIM_CPUS changes (Cpu5::Get follows it).
-	static Decision d;
-	static int      sim = -1;
-	if (const int now = SimCpus::N(); now != sim) sim = now, d = [] {
+	static const Decision d = [] {
 		Decision r;
 		const auto& t = Cpu5::Get();
 		r.avx2        = TieneAvx2();

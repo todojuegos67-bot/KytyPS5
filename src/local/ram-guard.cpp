@@ -21,7 +21,6 @@
 #include <cstring>
 #include <mutex>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -181,41 +180,12 @@ void HoldRamBallast() {
 		if (p == nullptr) break;
 		for (uint64_t o = 0; o < kChunk; o += 4096) static_cast<volatile char*>(p)[o] = 1;
 		if (VirtualLock(p, kChunk) != 0) locked += kChunk;
-		LocalPlatform::RegisterRamBallastBlock(reinterpret_cast<uint64_t>(p)); // (sim-ram3)
 	}
 	g_ram_ballast = held;
-	LocalPlatform::SetRamBallast(held); // (sim-ram2: not the game's private bytes / working set)
 	std::printf("RAM simulation: %llu MiB PC on %llu MiB: %llu MiB of RAM held (%llu MiB locked)\n",
 	            static_cast<unsigned long long>(want >> 20u), static_cast<unsigned long long>(status.ullTotalPhys >> 20u),
 	            static_cast<unsigned long long>(held >> 20u), static_cast<unsigned long long>(locked >> 20u));
 	std::fflush(stdout);
-}
-} // namespace
-#endif
-
-#if defined(_WIN32)
-namespace {
-// (sim-ram3) Log 20261129-212754-887: with 16 GB simulated the RAM lines still showed the real PC ("disponible 2676 de
-// 65186"; "emulador en RAM 53284 = privado 53079", the 48640 MiB ballast in it). The simulated PC's figures: its RAM, the
-// watcher's simulated available, the system commit and the process's counters without the ballast.
-uint64_t BallastNow() {
-	return LocalPlatform::RamBallastBytes();
-}
-void SimStatus(MEMORYSTATUSEX& status) {
-	const uint64_t ballast = BallastNow();
-	if (ballast == 0) return;
-	const char* text = std::getenv("KYTY_SIMULATE_RAM_MB");
-	const uint64_t sim = text != nullptr ? std::strtoull(text, nullptr, 10) << 20u : 0;
-	if (sim != 0 && sim < status.ullTotalPhys) {
-		status.ullTotalPhys = sim;
-		status.ullAvailPhys = std::min<uint64_t>(sim, AvailablePhysical());
-	}
-	status.ullAvailPageFile = std::min<uint64_t>(status.ullTotalPageFile, status.ullAvailPageFile + ballast);
-}
-void SimCounters(PROCESS_MEMORY_COUNTERS_EX& c) {
-	const uint64_t ballast = BallastNow();
-	c.WorkingSetSize -= std::min<uint64_t>(c.WorkingSetSize, ballast);
-	c.PrivateUsage -= std::min<uint64_t>(c.PrivateUsage, ballast);
 }
 } // namespace
 #endif
@@ -496,10 +466,6 @@ void PrintResidency(uint64_t store_committed) {
 	std::vector<ULONG_PTR> buffer(size_t {1} << 16u);
 	HANDLE                 process = GetCurrentProcess();
 	bool ok = false;
-	// (parada-ram-emu) The whole working-set walk at normal priority (the guard's thread is below normal): preempted inside
-	// it, the process's page faults wait (ram-emu.h).
-	const int saved_priority = GetThreadPriority(GetCurrentThread());
-	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 	for (int attempt = 0; attempt < 4; attempt++) {
 		if (K32QueryWorkingSet(process, buffer.data(), static_cast<DWORD>(buffer.size() * sizeof(ULONG_PTR))) != 0) {
 			ok = true;
@@ -509,7 +475,6 @@ void PrintResidency(uint64_t store_committed) {
 		const auto needed = static_cast<size_t>(buffer[0]); // NumberOfEntries
 		buffer.resize(std::max(buffer.size() * 2, needed + needed / 8 + 4096 + 1));
 	}
-	if (saved_priority != THREAD_PRIORITY_ERROR_RETURN) (void)SetThreadPriority(GetCurrentThread(), saved_priority);
 	if (!ok) {
 		std::printf("RAM residency (30 s): K32QueryWorkingSet failed (0x%08x)\n", static_cast<unsigned>(GetLastError()));
 		std::fflush(stdout);
@@ -1098,8 +1063,8 @@ void RamLineReadProcesses(std::vector<uint8_t>* buffer, RamLineProcesses* out) {
 			}
 		}
 		if (pid == self) {
-			out->own_ws          = ws - std::min<uint64_t>(ws, LocalPlatform::RamBallastBytes()); // (sim-ram3)
-			out->own_private     = private_ws - std::min<uint64_t>(private_ws, LocalPlatform::RamBallastBytes());
+			out->own_ws          = ws;
+			out->own_private     = private_ws;
 			out->own_hard_faults = hard;
 		} else if (std::strstr(name, "ompression") != nullptr) { // ("Memory Compression" / "MemCompression")
 			out->compression_ws += ws;
@@ -1271,8 +1236,7 @@ bool RamLineGpuSystem(RamLineGpuCounters* out) {
 // SPIR-V is in a disk file (OpenScratchFile, not private): the other ~5.7 GB has no name in any line yet.
 void RamEmuThread() {
 	SetThreadDescription(GetCurrentThread(), L"Kyty.RamEmu");
-	// (parada-ram-emu) Normal: its VirtualQuery walk and K32QueryWorkingSetEx must not stall the process (ram-emu.h).
-	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
 	std::printf("[ram-emu] ON (KYTY_RAM_EMU=1): una linea cada 10 s con el comprometido privado del proceso por categoria\n");
 	std::fflush(stdout);
 	enum Kind : int { KGame, KHeap, KStack, KExec, KSmall, KMid, KLarge, KCount };
@@ -1312,7 +1276,6 @@ void RamEmuThread() {
 		for (uint64_t at = 0x10000; VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) == sizeof(info);) {
 			const uint64_t size = info.RegionSize;
 			const uint64_t base = reinterpret_cast<uint64_t>(info.AllocationBase);
-			if (LocalPlatform::IsRamBallast(base)) { at = reinterpret_cast<uint64_t>(info.BaseAddress) + size; continue; } // (sim-ram3: the test's ballast)
 			if (info.State == MEM_COMMIT && info.Type == MEM_MAPPED) mapped += size;
 			if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE) {
 				if ((info.Protect & PAGE_GUARD) != 0) stacks.insert(base);
@@ -1525,7 +1488,6 @@ void RamLineThread() {
 		MEMORYSTATUSEX status {};
 		status.dwLength = sizeof(status);
 		if (GlobalMemoryStatusEx(&status) == 0) continue;
-		SimStatus(status); // (sim-ram3)
 		PERFORMANCE_INFORMATION perf {};
 		perf.cb = sizeof(perf);
 		const bool     have_perf = GetPerformanceInfo(&perf, sizeof(perf)) != 0;
@@ -2670,7 +2632,6 @@ static void HeapLine(int64_t s, uint64_t scratch_total) {
 	PROCESS_MEMORY_COUNTERS_EX pmc {};
 	pmc.cb = sizeof(pmc);
 	if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)) != 0) {
-		SimCounters(pmc); // (sim-ram3)
 		now.ws   = static_cast<double>(pmc.WorkingSetSize) / MiBd;
 		now.priv = static_cast<double>(pmc.PrivateUsage) / MiBd;
 	}
@@ -2810,12 +2771,10 @@ void Ram16Thread() {
 		MEMORYSTATUSEX status {};
 		status.dwLength = sizeof(status);
 		(void)GlobalMemoryStatusEx(&status);
-		SimStatus(status); // (sim-ram3)
 		PROCESS_MEMORY_COUNTERS_EX counters {};
 		counters.cb = sizeof(counters);
 		const bool have_commit =
 		    K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)) != 0;
-		if (have_commit) SimCounters(counters); // (sim-ram3)
 		RamLineProcesses procs;
 		RamLineReadProcesses(&buffer, &procs);
 		TextureOffload::Ram16View now;
@@ -2981,21 +2940,6 @@ void Start() {
 #if defined(_WIN32)
 	static std::once_flag once;
 	std::call_once(once, [] {
-		// (sim-equipo, 11-29) The launcher's test module, said in one line, and the RAM ballast it asks for
-		// (HoldRamBallast was left uncalled since 11-12: KYTY_SIMULATE_RAM_MB only lowered the counted RAM).
-		{
-			const auto env = [](const char* k) { const char* v = std::getenv(k); return v != nullptr && *v != '\0' ? v : "real"; };
-			HoldRamBallast();
-			std::printf("[sim] cpu %s (KYTY_SIM_CPUS) | ram %s MiB (KYTY_SIMULATE_RAM_MB, lastre %llu MiB bloqueado) | vram %s MiB "
-			            "(KYTY_SIMULATE_VRAM_MB)%s\n",
-			            env("KYTY_SIM_CPUS"), env("KYTY_SIMULATE_RAM_MB"),
-			            static_cast<unsigned long long>(g_ram_ballast.load() >> 20u), env("KYTY_SIMULATE_VRAM_MB"),
-			            std::string_view(env("KYTY_SIM_CPUS")) != "real" || std::string_view(env("KYTY_SIMULATE_RAM_MB")) != "real" ||
-			                    std::string_view(env("KYTY_SIMULATE_VRAM_MB")) != "real"
-			                ? "  << MODO DE PRUEBA"
-			                : "");
-			std::fflush(stdout);
-		}
 		if (RamLineEnabled()) std::thread(RamLineThread).detach(); // (ram2; its own switch, with the guard off too)
 		if (RamXEnabled()) std::thread(RamXThread).detach(); // (ramx: KYTY_RAMX=1, read-only)
 		if (const char* v = Env("KYTY_RAM_EMU"); v != nullptr && v[0] == '1') std::thread(RamEmuThread).detach(); // (ram-emu)

@@ -16,7 +16,6 @@
 #include "f0-measure.h" // (esperas, KYTY_ESPERAS: the game thread's reads)
 #include "local-platform.h"
 #include "rando-msb.h"
-#include "menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
 #include "scene-tags.h"
 #include "shader-gate.h"
 #include "slow-log.h"
@@ -276,7 +275,6 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 			info.file_size = 0x10000;
 		} else {
 			info.file_size = found_info->size;
-			if (const auto ui = MenuNativoUi::RedirectedSize(real_path)) info.file_size = *ui; // (menu-nativo-ui)
 			// (randomizer, fase 2) Un MSB con enemigos de otros mundos se lee de una copia más grande: su tamaño.
 			if (RandoMsb::CrossOn()) {
 				if (const auto cross = RandoMsb::RedirectedSize(Common::PathToString(real_path))) info.file_size = *cross;
@@ -1781,11 +1779,6 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 // del disco no se toca. Con el randomizer apagado: una comparación de un bool estático por lectura.
 static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offset,
                                uint64_t destination, uint64_t size, uint64_t* bytes_read) {
-	// (menu-nativo-ui) KYTY_MENU_NATIVO=1: the Options page and its texts from the port's copies.
-	if (MenuNativoUi::g_on.load(std::memory_order_relaxed)) {
-		if (const auto ui = MenuNativoUi::RedirectRead(Common::PathFromUtf8(host_path)); !ui.empty())
-			return ReadHostFileToGuestRaw(Common::PathToString(ui), file_offset, destination, size, bytes_read);
-	}
 	// (randomizer, fase 2) Con enemigos de otros mundos el MSB se lee de su copia (ya barajada; local/rando-msb.h).
 	if (RandoMsb::CrossOn()) {
 		if (const auto cross = RandoMsb::RedirectRead(host_path, static_cast<int64_t>(file_offset)); !cross.empty()) {

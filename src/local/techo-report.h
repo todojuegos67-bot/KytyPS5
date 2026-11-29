@@ -7,9 +7,6 @@
 #include "local/techo.h"
 #include "local/techo-faltas.h"
 #include "local/techo-escena.h"
-#include "local/backoff-ab.h" // (backoff-ab)
-#include "local/espera-giro.h" // (espera-giro)
-#include "local/sim-cpus-ab.h" // (sim-cpus-ab)
 #include "local/vp-render.h"
 #include "local/prot-lote-ab.h" // (prot-lote-ab)
 #include "local/postnativo.h"
@@ -18,10 +15,6 @@
 #include "local/bloques-chk.h"
 #include "local/bloques-fmt.h"
 #include "local/bloques-esp.h"
-#include "local/bloques-dedup.h"
-#include "local/bloques-esp2.h"
-#include "local/tex-ant2.h"
-#include "local/flip-espera.h"
 #include "local/bloques-sub.h"
 #include "local/trad1-prueba.h"
 #include "local/regs-rapido.h"
@@ -235,16 +228,7 @@ inline void Report(int64_t flip_ns, int64_t idle_ns_total) {
 		            static_cast<double>(now.waits[3] - last.waits[3]) / 1e6 / n, static_cast<double>(now.waits[4] - last.waits[4]) / 1e6 / n,
 		            keep ? "" : " (arranque: fuera de la tabla)");
 		std::fflush(stdout);
-		TechoEscena::Window(busy, n * 1e3 / wall_ms, n, keep);
-		BackoffAb::Window(busy, n * 1e3 / wall_ms, n, wall_ms, keep); // (backoff-ab, KYTY_BACKOFF_AB=2)
-		{ // (espera-giro) The lock waits that slept (Sleep 1 ms after 512 PAUSE + 64 yields): a spike source to watch.
-			static uint64_t last_d = 0;
-			const uint64_t  d      = EsperaGiro::g_dormidas.load(std::memory_order_relaxed);
-			std::printf("[espera-giro] %.2f esperas dormidas/fot (%llu en la ventana; KYTY_ESPERA_DORMIR=0 las quita)\n",
-			            n > 0 ? static_cast<double>(d - last_d) / n : 0.0, static_cast<unsigned long long>(d - last_d));
-			last_d = d;
-		}
-		SimCpusAb::Window(busy, n * 1e3 / wall_ms, n, keep); // (sim-cpus-ab, KYTY_SIM_CPUS_AB=2)
+		TechoEscena::Window(busy, n * 1e3 / wall_ms, n, keep);    // (techo-escena, solo prueba)
 		VpRender::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc); // (vp-render: KYTY_VP_RENDER / KYTY_RENDER_IDEAL)
 		if (Techo::g_tej_window != nullptr) Techo::g_tej_window(busy, n * 1e3 / wall_ms, n, keep); // (tej, KYTY_TEJ F1 sombra)
 		PostNativo::Window(busy, n * 1e3 / wall_ms, n, keep);     // (postnativo, contador del postproceso)
@@ -252,10 +236,6 @@ inline void Report(int64_t flip_ns, int64_t idle_ns_total) {
 		BloquesChk::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc * 1e6); // (bloques-chk, KYTY_BLOQUES_CHK)
 		BloquesFmt::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-fmt, KYTY_BLOQUES_FMT)
 		BloquesEsp::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-esp, KYTY_BLOQUES_ESP)
-		BloquesDedup::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-dedup, KYTY_BLOQUES_DEDUP)
-		BloquesEsp2::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-esp2, KYTY_BLOQUES_ESP2)
-		TexAnt2::Window(wall_ms / n, n * 1e3 / wall_ms, n, keep); // (tex-ant2: A/B sobre el fotograma)
-		FlipEspera::Window(n); // (flip-espera: medida)
 		BloquesSub::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc * 1e6); // (bloques-sub, KYTY_BLOQUES_SUB)
 		ProtLoteAb::Window(busy, n * 1e3 / wall_ms, n, keep);     // (prot-lote-ab, KYTY_PROT_LOTE)
 		Trad1Prueba::Window(busy, n, keep);                      // (trad1-prueba, KYTY_TRAD1_PRUEBA)

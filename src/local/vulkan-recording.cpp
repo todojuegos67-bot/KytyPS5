@@ -1,7 +1,4 @@
 #include "vulkan-recording.h"
-#include "local/spin-tiempo.h"
-#include "spin-gate.h"
-// (rec-gate: the recording worker's spin under the spin gate)
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "live-census.h"
 #include "live-counters.h"
@@ -12,7 +9,6 @@
 #include "time-census.h"
 #include "tej-coser-sonda.h" // (tej-coser: sonda de llamadas por hilo, KYTY_TEJ=3)
 #include "tej-repro.h"       // (tej-repro: captura y reproduccion en sombra, KYTY_TEJ=3)
-#include "tej-barrera.h"      // (tej-barrera2: barreras de imagen del render, KYTY_TEJ=4)
 
 #include <array>
 #include <atomic>
@@ -276,13 +272,7 @@ private:
                 ParAudit::Idle audit_idle(published.load(std::memory_order_acquire) == current); // (A0b) worker idle
                 for (auto ready = published.load(std::memory_order_acquire); current == ready;
                      ready = published.load(std::memory_order_acquire)) {
-                    // (rec-gate, 11-29) Under the spin gate as spin-gate.h says ("the recording worker measures"),
-                    // which it was not: with KYTY_SPIN_GATE=1 (cpu-auto: 12 threads or fewer) only the upload worker
-                    // stopped spinning and this one kept burning ~1 CPU between hand-offs on 4-6 cores. Gate 0 (the
-                    // default elsewhere): spins as before.
-                    const uint32_t spins = SpinGate::Open(true)
-                                               ? SpinTiempo::N(kyty_local_recording_spin.load(std::memory_order_relaxed))
-                                               : 0; // (spin-tiempo)
+                    const uint32_t spins = kyty_local_recording_spin.load(std::memory_order_relaxed);
                     for (uint32_t spin = 0; spin < spins && ready == current; ++spin) {
                         _mm_pause();
                         ready = published.load(std::memory_order_acquire);

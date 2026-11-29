@@ -1335,12 +1335,6 @@ void GpuReadProbePrint() {
 } // namespace
 
 bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
-	BloquesSub::CountedTimer sub_ev(BloquesSub::YEvTotal, BloquesSub::NEvTotal); // (bloques-sub, solo TECHO)
-	if (Techo::On()) { // (eval-repite) cuantas evaluaciones repiten par y datos de usuario (techo de una memo por draw)
-		uint64_t k = reinterpret_cast<uint64_t>(&pair);
-		for (const auto& u: user_data) k = XXH3_64bits_withSeed(u.data(), u.size() * sizeof(uint32_t), k);
-		BloquesSub::NoteEvalKey(k | 1, m_context.FrameNumber());
-	}
 	auto&      table     = OwnTable();
 	const auto stages    = pair.programs[1] != nullptr ? 2u : 1u;
 	auto&      resources = m_context.GetGpuResources();
@@ -1357,7 +1351,6 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	// (KYTY_GPUREAD_PROBE) A run read through `reader`, noted when its memory is GPU-written.
 	const auto read_run = [&](uint32_t st, uint32_t index, uint64_t address, uint32_t count, uint32_t first,
 	                          uint32_t* out) {
-		BloquesSub::CountedTimer sub_read(BloquesSub::YEvRead, BloquesSub::NEvRead); // (bloques-sub)
 		TrustedDepth::NoteRun(st, first, count, address); // (trust1: while an XPR depth draw captures its reads)
 		if (!probing) {
 			reader.Read(address, count, out);
@@ -1414,7 +1407,6 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	// path's evaluation, which fails past it: so does this one.)
 	const auto locate = [&](uint64_t low, uint64_t high, uint32_t offset, int32_t immediate, uint32_t count,
 	                        uint64_t& out, bool bounded = false, uint32_t records = 0) {
-		BloquesSub::CountedTimer sub_locate(BloquesSub::YEvLocate, BloquesSub::NEvLocate); // (bloques-sub)
 		if (bounded) {
 			const auto stride = (static_cast<uint32_t>(high) >> 16u) & 0x3fffu;
 			const auto size   = stride == 0 ? uint64_t {records} : uint64_t {stride} * records;
@@ -1446,7 +1438,6 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	// A stage from its plan's operands: for user data the flat form cannot index (fewer words than it reads, or more
 	// than 64: one beyond them reads 0 here, the flat form's constant 0 stands for those of 64 and up).
 	const auto by_operands = [&](uint32_t st) {
-		BloquesSub::CountedTimer sub_ops(BloquesSub::YEvOperands, BloquesSub::NEvOperands); // (bloques-sub)
 		const auto& program = *pair.programs[st];
 		const auto& plan    = program.table_plan;
 		auto&       slots   = table.blocks[st];
@@ -1486,7 +1477,6 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	// one set whatever order the records name them in), their count and words in the set's key, the key mapping (by
 	// key) in the block. False: the normal path takes it (a table not readable, more candidates or keys than room).
 	const auto indirect = [&](uint32_t st) {
-		BloquesSub::CountedTimer sub_ind(BloquesSub::YEvIndirect, BloquesSub::NEvIndirect); // (bloques-sub)
 		const auto& program = *pair.programs[st];
 		auto&       out     = table.indirect[st];
 		out.clear();
@@ -1660,7 +1650,6 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
 // The V#s' words and their resolved entries (TableXpr::entries), as soon as TableEvaluate made the slots they are read
 // from: the entries' lines (a 4 MiB direct-mapped table: TLB misses too) load while the image set is found (TableSet).
 void RenderExecutor::TableGather(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
-	BloquesSub::CountedTimer sub_gather(BloquesSub::YGather, BloquesSub::NGather); // (bloques-sub, solo TECHO)
 	using Kind        = ShaderRecompiler::IR::TablePlan::Operand::Kind;
 	auto&      table  = OwnTable();
 	const auto stages = pair.programs[1] != nullptr ? 2u : 1u;
@@ -2088,7 +2077,6 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	// A null buffer's device address: valid memory (the shaders' loads of a buffer are not branched around its bounds:
 	// out of bounds they load its first dword).
 	const vk::DeviceAddress null_device = upload.BufferDeviceAddress();
-	TejAnillo::NoteNull(null_device); // (tej-anillo: el nulo de cada hilo, mismo contenido en todos)
 	// A V#'s buffer word (IR::BufferWord, as IR::BufferDescriptorWord makes it) and stride. (Each format's class
 	// once: the V#s of every draw's buffers asked for it.)
 	static const auto format_classes = [] {
@@ -2388,17 +2376,6 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			    (!formatted || !image_starts(held.address))) {
 				held.special = table.special_generation;
 				current      = true;
-			} else if (!current && held.words == words4 && held.special != 0 && held.size != 0 &&
-			           held.special < table.special_mapping_generation && BloquesEsp2::Active() && Role() == 0 &&
-			           Spec::Current() == nullptr) {
-				// (bloques-esp2) the mapping moved: it holds if the V#'s range comes out the same now.
-				++BloquesEsp2::g_tries;
-				if (const auto [address, size] = range_of(words4);
-				    address == held.address && size == held.size && (!formatted || !image_starts(held.address))) {
-					held.special = table.special_generation;
-					current      = true;
-					++BloquesEsp2::g_hits;
-				}
 			}
 			// (bloques-sub, solo TECHO) por que se resuelve; y el tiempo de este V# de solo lectura.
 			const bool sub_on   = Techo::On();
@@ -2411,8 +2388,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				if (Role() == 0 && Spec::Current() == nullptr &&
 				    held.registration == (TableXpr::RingCopyMark | PageManager::ObservationEpoch()) &&
 				    cpu_epoch(held.address, held.size) == held.cpu_epoch &&
-				    !buffer_cache.IsRegionGpuModified(held.address, held.size) &&
-				    TejAnillo::HeldOk(held.device)) { // (tej-held: con KYTY_TEJ, solo una copia apuntada por contenido)
+				    !buffer_cache.IsRegionGpuModified(held.address, held.size)) {
 					LiveCounters::Add(LiveCounters::TableRingShared);
 					LiveCounters::Add(LiveCounters::TableRingSharedBytes, held.size);
 					const auto [word, stride]      = word_of(words4);
@@ -2482,31 +2458,9 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					const uint64_t censo_start = censo ? __rdtsc() : 0;
 					// (bloques-chk, KYTY_BLOQUES_CHK) la respuesta por pagina memorizada mientras sus epocas no se muevan.
 					const bool chk_own = spec == nullptr && Role() == 0 && BloquesChk::Active();
-					// (tej-misma) Marca de escritura GPU: ObtainBuffer(is_written) -> SynchronizeBuffer -> MemoryTracker (ChangeState
-					// <Gpu,true> al acabar la subida, en el mismo hilo y antes de volver) en el render; en el trabajador
-					// spec->NoteWritten, que BufferCache::IsRegionGpuModified suma (WrittenIntersects). Los V# escritos se
-					// resuelven antes que los leidos (bucle de arriba), asi que la marca ya esta al decidir aqui. Las imagenes
-					// que la GPU escribio no van por el tracker: TextureCache::IsRegionGpuModified.
-					// (tej-misma, KYTY_TEJ_MISMA=1 con KYTY_TEJ apuntando) render y trabajador toman la MISMA decision: todo rango
-					// pequeno que la GPU no escribio se lee de una copia del anillo (los bytes del juego), este o no sucio de CPU
-					// ahora (cada hilo lo miraba en otro momento: uno copia, el otro usa el buffer real y el bloque no casa).
 					const bool  cpu_written = BloquesChk::CpuWritten(
 					    buffer_cache, address, size, chk_own, chk_own ? PageManager::ObservationEpoch() : 0,
-					    chk_own ? m_context.GetCommandScheduler().CurrentTick() : 0) ||
-					    (TejAnillo::Misma() && size <= BufferCache::CACHING_PAGESIZE && !buffer_cache.IsRegionGpuModified(address, size) &&
-					     !textures.IsRegionGpuModified(address, size) && // (tej-misma: ni una imagen que la GPU escribio encima)
-					     [&] {
-						     // (tej-misma) trabajador: las imagenes de su overlay (las que sus draws usan/escriben aun sin commit, que
-						     // TextureCache no ve) y las de especulaciones anteriores sin commit (previous): conservador, ninguna
-						     // imagen del overlay sobre el rango y sin especulacion anterior pendiente.
-						     if (spec == nullptr) return true;
-						     if (spec->previous.load(std::memory_order_acquire) != nullptr) return false;
-						     for (const auto& e: spec->overlay)
-							     if (e.image != nullptr && e.image->info.data.address < address + size &&
-							         address < e.image->info.data.address + e.image->info.data.size)
-								     return false;
-						     return true;
-					     }());
+					    chk_own ? m_context.GetCommandScheduler().CurrentTick() : 0);
 					const uint64_t censo_t1 = censo ? __rdtsc() : 0;
 					if (cpu_written && size <= BufferCache::CACHING_PAGESIZE &&
 					    (spec == nullptr || !spec->JournalIntersects(address, size))) {
@@ -2540,8 +2494,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								}
 						}
 						const uint64_t censo_t3b = censo ? __rdtsc() : 0;
-						// (tej-dedup-nota) con KYTY_TEJ apuntando, la copia de antes pudo hacerse sin apuntar: copia nueva (apuntada)
-						if (shared != nullptr && cpu != 0 && !TejAnillo::Active() && shared->address == address && shared->size == size &&
+						if (shared != nullptr && cpu != 0 && shared->address == address && shared->size == size &&
 						    shared->observation == observation && shared->tick == tick && shared->cpu_epoch == cpu) {
 							device = shared->device;
 							LiveCounters::Add(LiveCounters::TableRingShared);
@@ -2585,12 +2538,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								           .cpu_epoch = cpu, .device = device};
 						} else if (const uint64_t t0 = censo ? __rdtsc() : 0; true)
 						if (auto [mapped, offset] = upload.Map(size, 16, false);
-						           mapped != nullptr &&
-						           TejAnillo::Read([](uint64_t a, void* d, uint64_t n) {
-							           return Libs::LibKernel::Memory::TryReadBackingToHost(a, d, n);
-						           }, address, mapped, size)) { // (tej-anillo: con KYTY_TEJ apuntada como una Copy)
+						           mapped != nullptr && Libs::LibKernel::Memory::TryReadBackingToHost(address, mapped, size)) {
 							upload.Commit();
-							TejAnillo::Note(upload, offset);
 							if (censo) censo_copy = __rdtsc() - t0;
 							censo_copied = true;
 							if (juntos == 2 && window_device != 0) {
@@ -2696,26 +2645,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		if (plan.BlockDwords() != 0) { // (a stage with neither slots nor buffers reads no block)
 			BloquesSub::Timer sub_copy(BloquesSub::YBlockCopy); // (bloques-sub)
 			if (Techo::On()) BloquesSub::Count(BloquesSub::NBlocks);
-			const uint64_t bytes = block.size() * sizeof(uint32_t);
-			if (BloquesDedup::Active() && Role() == 0 && Spec::Current() == nullptr && bytes >= 32 && bytes < UINT32_MAX) {
-				// (bloques-dedup) the same bytes copied in this submission: their ring copy.
-				const uint64_t hash = XXH3_64bits(block.data(), bytes);
-				const uint64_t tick = m_context.GetCommandScheduler().CurrentTick();
-				const uint64_t base = upload.BufferDeviceAddress();
-				auto&          slot = BloquesDedup::g_slots[hash & (BloquesDedup::Slots - 1)];
-				++BloquesDedup::g_tries;
-				if (slot.tick == tick && slot.hash == hash && slot.bytes == bytes && slot.base == base &&
-				    std::memcmp(slot.head, block.data(), sizeof(slot.head)) == 0) {
-					blocks[st] = slot.device;
-					++BloquesDedup::g_hits;
-					TejAnillo::NoteReuse(upload, slot.device - base, block.data(), bytes); // (tej-dedup-nota)
-				} else {
-					blocks[st] = base + upload.Copy(block.data(), bytes, 16);
-					slot       = {.hash = hash, .tick = tick, .base = base, .device = blocks[st], .bytes = static_cast<uint32_t>(bytes)};
-					std::memcpy(slot.head, block.data(), sizeof(slot.head));
-				}
-			} else
-				blocks[st] = upload.BufferDeviceAddress() + upload.Copy(block.data(), bytes, 16);
+			blocks[st] = upload.BufferDeviceAddress() + upload.Copy(block.data(), block.size() * sizeof(uint32_t), 16);
 		}
 	}
 	return true;
@@ -4415,9 +4345,6 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	const auto& program  = set->program != nullptr ? *set->program : *pair.programs[0];
 	const auto& bindings = program.bindings;
 	const Envio1::Scope envio1_record(Envio1::Record); // (envio1, KYTY_ENVIO1=1: to the end of the dispatch)
-	BloquesSub::NoteComputeBind(reinterpret_cast<uint64_t>(static_cast<VkCommandBuffer>(vk_buffer)),
-	                            reinterpret_cast<uint64_t>(static_cast<VkPipeline>(BindPipelineHandle(pipeline))),
-	                            reinterpret_cast<uint64_t>(static_cast<VkDescriptorSet>(set->set))); // (bloques-sub, TECHO)
 	vk_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline.pipeline_layout, 0, 1, &set->set, 0, nullptr);
 	if (bindings.UsesPushData()) {
 		ShaderRecompiler::IR::PushData push_data;

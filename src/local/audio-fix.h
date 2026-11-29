@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <thread>
 
 namespace AudioFix {
 
@@ -20,23 +19,6 @@ inline bool Enabled() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_AUDIO_FIX");
 		return v != nullptr && v[0] == '1';
-	}();
-	return on;
-}
-
-// (audio-prio) The HIGHEST priority of the thread that feeds a main port, ON by default (KYTY_AUDIO_FIX=0 turns it off;
-// =1 also the gentle clears). Logs 20261129-004150-744 / -005904-283 (fix off): underruns 17 and 7 in 5 s, gap between
-// outputs up to 203 ms while the loading threads ran (fps max 240-306 ms): the pump thread at normal priority waited
-// behind the shader warmup / loader threads. On a 6-12 thread CPU that is the crackle at the fog scene.
-inline bool PriorityOn() {
-	// (audio-prio2) Solo donde se midio: CPUs de 16 hilos o menos (los logs eran de 6-12). Con mas hilos el bombeo no espera
-	// detras de los hilos de carga y un hilo HIGHEST que despierta en el nucleo del render solo le quita tiempo (regresion
-	// del 29/11 en un 9950X3D de 32 hilos). KYTY_AUDIO_FIX=1 lo fuerza, =0 lo quita.
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_AUDIO_FIX");
-		if (v != nullptr && v[0] == '0') return false;
-		if (v != nullptr && v[0] == '1') return true;
-		return std::thread::hardware_concurrency() != 0 && std::thread::hardware_concurrency() <= 16;
 	}();
 	return on;
 }
@@ -52,12 +34,12 @@ inline void NoteGap(uint64_t gap_us) {
 
 // Called by the thread that feeds a main port, once per output.
 inline void OnMainOutput(uint64_t now_us) {
-	if (PriorityOn()) {
+	if (Enabled()) {
 		thread_local bool raised = false;
 		if (!raised) {
 			raised = true;
 			LocalPlatform::MakeCriticalThread();
-			std::printf("[audio] hilo de audio en prioridad HIGHEST (KYTY_AUDIO_FIX=0 lo quita)\n");
+			std::printf("[audio] KYTY_AUDIO_FIX=1: hilo de audio en prioridad HIGHEST\n");
 			std::fflush(stdout);
 		}
 	}
@@ -75,7 +57,7 @@ inline void OnMainOutput(uint64_t now_us) {
 	std::printf("[audio] %.1f s: underruns %u, cola reiniciada por tope %u (evitado %u), vaciada sin drenar %u (evitado %u), "
 	            "hueco max entre salidas %.0f ms, fix %s\n",
 	            static_cast<double>(now_us) / 1e6, u, c, ck, d, dk, static_cast<double>(gap) / 1000.0,
-	            Enabled() ? "on" : (PriorityOn() ? "prio" : "off"));
+	            Enabled() ? "on" : "off");
 	std::fflush(stdout);
 }
 

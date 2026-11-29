@@ -52,28 +52,7 @@ void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8) {
 	if (g_lines.load(std::memory_order_relaxed) >= 20 || chr == 0 || hit == 0) return;
 	const int32_t damage = Rd<int32_t>(hit + 0x16c);
 	const bool    nosub  = (r8 & 0xff) != 0;
-	if (damage < 1 && !nosub) {
-		// (inmortal2) A hit whose computed damage (FUN_0032d090: FUN_002fa190 * *(*0x27c4520), then FUN_00204950, the
-		// per-entity damage rates of the event list at 0x27b27a0+0x110) is < 1 never subtracts HP: said once per chr
-		// (enemies only), with the global multiplier, so "golpes sin vida" without a line above can be told apart.
-		uint64_t player = 0;
-		if (const uint64_t p = Rd<uint64_t>(g_base + Params); p != 0) player = Rd<uint64_t>(p + 0x258);
-		if (chr == player) return;
-		float mult = -1.0f;
-		if (const uint64_t m = Rd<uint64_t>(g_base + 0x27c4520); m != 0) mult = Rd<float>(m);
-		{
-			std::scoped_lock lock(g_mutex);
-			for (int i = 0; i < g_seen_count; i++)
-				if (g_seen[i].chr == chr && g_seen[i].key == 0x80000000u) return;
-			if (g_seen_count < 64) g_seen[g_seen_count++] = {chr, 0x80000000u};
-		}
-		if (g_lines.fetch_add(1) >= 20) return;
-		std::printf("[inmortal] golpe con daño 0: chr 0x%llx c%d id %d vida %d/%d daño %d multiplicador global %.3f\n",
-		            static_cast<unsigned long long>(chr), Rd<int32_t>(chr + 0xa0), Rd<int32_t>(chr + 0xac), Rd<int32_t>(chr + 0x710),
-		            Rd<int32_t>(chr + 0x718), damage, mult);
-		std::fflush(stdout);
-		return;
-	}
+	if (damage < 1 && !nosub) return;
 	const uint32_t f7d8 = Rd<uint8_t>(chr + 0x7d8) & 0x40, f57e = Rd<uint32_t>(chr + 0x57e), f582 = Rd<uint16_t>(chr + 0x582) & 0x10;
 	const uint8_t  all  = Rd<uint8_t>(g_base + NoDamage), c120 = Rd<uint8_t>(g_base + Convar120);
 	int            b7 = -1, s170 = -1;

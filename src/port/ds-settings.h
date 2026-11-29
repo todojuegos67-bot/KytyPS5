@@ -29,13 +29,6 @@ struct ResMode {
 extern const ResMode kResModes[];
 extern const int     kResModeCount;
 extern const Choice  kSharpness[];
-// (sim-equipo, 11-29) Pruebas: simular un PC pequeno (sim_cpu / sim_ram / sim_vram de settings.ini).
-extern const Choice  kSimCpu[];
-extern const int     kSimCpuCount;
-extern const Choice  kSimRam[];
-extern const int     kSimRamCount;
-extern const Choice  kSimVram[];
-extern const int     kSimVramCount;
 extern const int     kSharpnessCount;
 extern const Choice  kDlssPresets[];
 extern const int     kDlssPresetCount;
@@ -124,7 +117,6 @@ struct Settings {
 	bool        continue_f1 = false; // (ds-pc-port8) continuar_f1: JUGAR after F1 (save and quit) continues by itself where F1 left
 	// [Pantalla]
 	bool        fullscreen = true;
-	bool        launcher_windowed = false; // (lanzador-ventana) lanzador_ventana: F2 in the launcher (the launcher only; the game keeps pantalla_completa)
 	int         width = 2560, height = 1440; // the window's (fullscreen: the desktop's size is used)
 	// (10-27c) resolucion: the full screen's output resolution, "escritorio" (the desktop's) or WxH (the monitor switched
 	// to that mode while the game runs: KYTY_DISPLAY_MODE).
@@ -153,11 +145,7 @@ struct Settings {
 	bool        safe_gpu = false;   // KYTY_COMPUTE_CHAIN=0
 	std::string quality = "standard";
 	std::string texture_reduce = "0";
-	bool        simulate_vram8 = false; // (sim-equipo) = sim_vram == "8" (kept for the code that reads it)
-	// (sim-equipo, 11-29) Pruebas: "real" o los hilos de CPU (8/12/16 -> KYTY_SIM_CPUS), GB de RAM (8/16 ->
-	// KYTY_SIMULATE_RAM_MB, lastre de RAM bloqueada) y GB de VRAM (8/6 -> KYTY_SIMULATE_VRAM_MB).
-	std::string sim_cpu = "real", sim_ram = "real", sim_vram = "real";
-	[[nodiscard]] bool SimActive() const { return sim_cpu != "real" || sim_ram != "real" || sim_vram != "real"; }
+	bool        simulate_vram8 = false;
 	bool        all_ccds = false;
 	bool        shader_turbo = true; // (ds-pc-port37) carga_shaders_maxima: the in-game shader prefetch and warmup on every CPU thread
 	std::string precompile_threads = "preguntar"; // (ds-pc-port13) todos (every CPU thread), relajado, preguntar (ask first)
@@ -247,7 +235,7 @@ struct Settings {
 	// [Multijugador] (online5) multijugador=1: the online (messages, stains, ghosts, co-op, invasions) through our server
 	bool        multiplayer = false;
 	bool        randomizer = false;    // (rando1) randomizer=1: offline, "Trofeos Randomizer" (KYTY_DS_RANDOMIZER)
-	bool        randomizer_cross = true;  // (rando20) KYTY_DS_RANDOMIZER_CROSS=1; (rando30) encendido por defecto, clave randomizer_mundos
+	bool        randomizer_cross = false; // (rando20) randomizer_otros_mundos=1: KYTY_DS_RANDOMIZER_CROSS=1
 	int         randomizer_difficulty = 2; // (rando27) randomizer_dificultad: 1 facil, 2 intermedio, 3 dificil (KYTY_DS_RANDOMIZER_DIFICULTAD)
 	int         randomizer_seed = 0;   // (rando1) randomizer_semilla: the same seed, the same draw (0: a new one each launch)
 	bool        no_cheats = false; // (stats1) sin_trucos=1: "Deshabilitar trucos y mejoras" (F2: no Trucos / Armas y objetos, every cheat forced off)
@@ -262,8 +250,6 @@ struct Settings {
 
 bool        LoadSettings(const std::string& path, Settings* settings); // false: no file (the defaults stay)
 bool        SaveSettings(const std::string& path, const Settings& settings);
-std::string SettingsText(const Settings& settings);                         // (lanzador-recuerda) what SaveSettings writes
-bool        SaveSettingsText(const std::string& path, const std::string& text); // (written whole, through a .tmp)
 const char* FrameGenLabel(const std::string& id);
 
 using EnvList = std::vector<std::pair<std::string, std::string>>;

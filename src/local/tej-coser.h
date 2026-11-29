@@ -48,14 +48,10 @@ namespace TejCoser {
 inline bool g_vwant = false;
 inline int  g_vres  = 0;
 // (tej-cose B2) Detalle del veredicto 4: que vkCmd no-draw grabo el render y donde.
-inline char g_vdetail[900] = "";
+inline char g_vdetail[400] = "";
 // (tej-corte) El trabajo dentro del veredicto 4 era SOLO de ganchos solo-render del port (su rendering queda aprendido:
 // TejGancho, Try ya no lo cose): no apaga.
 inline bool g_vport_only = false;
-[[nodiscard]] inline const char* NdShort(uint32_t id) noexcept {
-	const char* n = NdName(id);
-	return std::strncmp(n, "vkCmd", 5) == 0 ? n + 5 : n;
-}
 inline uint64_t g_vpairs = 0; // (tej-mismo) verificaciones con solo pares End+Begin vacios dentro (no apagan)
 inline void Detail(char* out, size_t n, const Probe& r) {
 	const auto who = [](const char* w) { return w != nullptr ? w : "traduccion normal"; };
@@ -70,11 +66,6 @@ inline void Detail(char* out, size_t n, const Probe& r) {
 	if (r.Inner() != 0 && at + 40 < n)
 		at += static_cast<size_t>(std::snprintf(out + at, n - at, " | Begin siguiente: %s | pila",
 		                                        r.begin_same < 0 ? "ninguno" : r.begin_same ? "MISMO rendering" : "otro rendering"));
-	// (tej-ids) que vkCmd son las de despues de algun draw, de quien y tras cuantos draws
-	if (r.ids_n != 0 && at + 20 < n) at += static_cast<size_t>(std::snprintf(out + at, n - at, " | no-draw:"));
-	for (uint32_t i = 0; i < r.ids_n && at + 48 < n; ++i)
-		at += static_cast<size_t>(std::snprintf(out + at, n - at, " %s(%s,%u)", NdShort(r.ids_id[i]),
-		                                        r.ids_who[i] != nullptr ? r.ids_who[i] : "trad", r.ids_draws[i]));
 	for (uint32_t i = 0; i < r.post_n && at + 20 < n; ++i)
 		at += static_cast<size_t>(std::snprintf(out + at, n - at, " 0x%llx", static_cast<unsigned long long>(r.post_stack[i])));
 }
@@ -258,60 +249,7 @@ inline int AlignCompare(bool funnel) {
 		}
 		if (a.xn[TejRepro::CPush] != b.xn[TejRepro::CPush])
 			for (uint32_t q = 0; q < TejRepro::kPushQ; ++q)
-				if (a.pw[q] != b.pw[q]) {
-					Add(static_cast<K>(APw0 + q));
-					// (tej-blk) que bloque difiere: direccion de anillo de cada lado, su origen, tamano y hash (4 veces)
-					static uint32_t shown = 0;
-					if (shown < 4 && g_vwant) {
-						++shown;
-						const auto src = [](uint64_t addr, uint64_t& s, uint64_t& z, uint64_t& h) {
-							const auto& x = TejRepro::Csrc().e[TejRepro::ContentSlot(addr) >> (64 - TejRepro::Content::kBits)];
-							const bool  ok = x.key.load(std::memory_order_relaxed) == addr;
-							s = ok ? x.src.load(std::memory_order_relaxed) : 0, z = ok ? x.sz.load(std::memory_order_relaxed) : 0;
-							h = ok ? x.h.load(std::memory_order_relaxed) : 0;
-						};
-						uint64_t rs, rz, rh, ws, wz, wh;
-						src(a.praw[q], rs, rz, rh), src(b.praw[q], ws, wz, wh);
-						std::printf("[tej] VERIFICA push distinto dw%u-%u (draw %llx.%u): render 0x%llx -> origen 0x%llx %llu B hash %llx%s |"
-						            " trabajador 0x%llx -> origen 0x%llx %llu B hash %llx%s | mismo origen %s, mismo tamano %s\n",
-						            q * 2, q * 2 + 1, static_cast<unsigned long long>(a.key), a.sub,
-						            static_cast<unsigned long long>(a.praw[q]), static_cast<unsigned long long>(rs),
-						            static_cast<unsigned long long>(rz & ~(1ull << 63)), static_cast<unsigned long long>(rh),
-						            rz >> 63 ? " (apuntado por trabajador!)" : "", static_cast<unsigned long long>(b.praw[q]),
-						            static_cast<unsigned long long>(ws), static_cast<unsigned long long>(wz & ~(1ull << 63)),
-						            static_cast<unsigned long long>(wh), wz >> 63 ? "" : " (apuntado por render!)",
-						            rs == ws ? "SI" : "no", (rz << 1) == (wz << 1) ? "si" : "no");
-						std::fflush(stdout);
-						if (TejRepro::DumpOn()) { // (tej-dump) que dwords del bloque difieren
-							const auto get = [](uint64_t x) -> const TejRepro::BlkDump::E* {
-								const auto& d = TejRepro::Dump().e[TejRepro::ContentSlot(x) >> (64 - TejRepro::BlkDump::kBits)];
-								return d.key.load(std::memory_order_acquire) == x ? &d : nullptr;
-							};
-							const auto* dr = get(a.praw[q]);
-							const auto* dw = get(b.praw[q]);
-							if (dr == nullptr || dw == nullptr || dr->n != dw->n)
-								std::printf("[tej] VERIFICA bloque: sin copia (render %s, trabajador %s)\n", dr ? "si" : "no", dw ? "si" : "no");
-							else {
-								std::printf("[tej] VERIFICA bloque %u dwords, distintos (dw: render/trabajador, s = sustituido por contenido):", dr->n);
-								uint32_t k = 0;
-								for (uint32_t z = 0; z < dr->n && k < 12; ++z) {
-									const bool sr = ((dr->sub[z >> 5] >> (z & 31)) & 1u) != 0, sw = ((dw->sub[z >> 5] >> (z & 31)) & 1u) != 0;
-									if (sr && sw) continue; // (los dos sustituidos: cuenta el contenido)
-									if (dr->w[z] == dw->w[z] && sr == sw) continue;
-									++k;
-									std::printf(" %u: 0x%x%s/0x%x%s", z, dr->w[z], sr ? "s" : "", dw->w[z], sw ? "s" : "");
-											if (z + 1 < dr->n) { // (tej-misma, diag) el par que empieza aqui como direccion
-												const uint64_t ar = dr->w[z] | uint64_t {dr->w[z + 1]} << 32, aw = dw->w[z] | uint64_t {dw->w[z + 1]} << 32;
-												std::printf(" [render 0x%llx %s | trabajador 0x%llx %s]", static_cast<unsigned long long>(ar),
-												            TejRepro::RingOf(ar), static_cast<unsigned long long>(aw), TejRepro::RingOf(aw));
-											}
-								}
-								std::printf("\n");
-							}
-							std::fflush(stdout);
-						}
-					}
-				}
+				if (a.pw[q] != b.pw[q]) Add(static_cast<K>(APw0 + q));
 		if (eq) Add(AEq);
 		if (eqn) Add(AEqNh), ++ok;
 	}
@@ -446,7 +384,7 @@ inline void Finish(bool dcb_end) {
 		const bool solo_pares = !rp.InOrderOk() && rp.ndo_at_last == 0 && rp.nd_port == 0 && rp.ndo_same != 0;
 		if (solo_pares) ++g_vpairs;
 		g_vres  = !rp.InOrderOk() && !solo_pares ? 4 : g_rverdict == 0 ? 1 : g_rverdict == 1 ? 3 : 2;
-		if (g_vres == 4) Detail(g_vdetail, sizeof(g_vdetail), rp), g_vport_only = rp.ndo_at_last == 2 * rp.trips_at_last; // (tej-barrera: o solo End+barrera+Begin aprendidos)
+		if (g_vres == 4) Detail(g_vdetail, sizeof(g_vdetail), rp), g_vport_only = rp.ndo_at_last == 0;
 	}
 	Add(KPk);
 	Add(KDraws, l.draws);
@@ -659,13 +597,12 @@ inline void Print(double frames) {
 	std::printf("[tej] F2 reproduccion (2) | no capturable por nombre (/fot): %s%s (otros %.1f) | compute fuera del estado de"
 	            " draw %.0f binds/fot | push (%% de paquetes): igual %.1f, valor distinto con contenido apuntado igual %.1f,"
 	            " contenido distinto %.1f [%s] | cuenta de draws distinta: render mas %.1f, menos %.1f, al fin de la DCB %.1f"
-	            " (%% de paquetes) | sustituidas por contenido: direcciones de push %.0f/fot, VB/IB %.0f/fot, dentro de bloques %.0f/fot; subidas"
+	            " (%% de paquetes) | sustituidas por contenido: direcciones de push %.0f/fot, VB/IB %.0f/fot; subidas"
 	            " apuntadas %.0f/fot (>64 KiB sin apuntar %.1f) | ranuras llenas %.1f %%\n",
 	            at ? names : "ninguna", "", other / f, comp / f, 100.0 - rpc(v[RCat2]), rpc(v[RPushHandleOnly]),
 	            rpc(v[RNh2]), qa ? q : "-", rpc(v[RDrawsMore]), rpc(v[RDrawsLess]), rpc(v[RDrawsDcbEnd]),
 	            TejRepro::g_push_subst.exchange(0, std::memory_order_relaxed) / f,
 	            TejRepro::g_vb_subst.exchange(0, std::memory_order_relaxed) / f,
-	            TejRepro::g_nest.exchange(0, std::memory_order_relaxed) / f,
 	            TejRepro::g_content_n.exchange(0, std::memory_order_relaxed) / f,
 	            TejRepro::g_content_big.exchange(0, std::memory_order_relaxed) / f, rpc(v[ROverflow]));
 }

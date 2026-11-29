@@ -1,7 +1,6 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 
-#include "local/espera-giro.h" // (espera-giro)
 #include "common/assert.h"
 #include "live-counters.h"
 #include "graphics/host_gpu/pageManager.h"
@@ -58,7 +57,11 @@ public:
 			// cache at once, and pure spinners starved a descheduled owner (the render thread,
 			// 100+ ms frames with its samples parked inside the critical section).
 			do {
-				EsperaGiro::Paso(spins); // (espera-giro: was 512 PAUSE then YieldCpu forever)
+				if (++spins < 512) {
+					_mm_pause();
+				} else {
+					YieldCpu();
+				}
 			} while (m_lock.test(std::memory_order_relaxed));
 		}
 		m_owner.store(thread, std::memory_order_relaxed);

@@ -23,15 +23,9 @@
 // con la lista del trabajador (sombra alineada por ID, por contenido; tej-coser). Una diferencia que no sea solo de push
 // apagara el cose el resto de la partida ('[tej] VERIFICA: ... cose apagado'); solo push (bloque de anillo sin contenido
 // apuntado) se cuenta, y si pasa del 25 % de las verificaciones (>= 8) tambien apaga.
-#include <string>
-#include <unordered_map>
-#include <algorithm>
-#include <vector>
-#include <cstdio>
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "local/draw-state-observer.h"
 #include "local/tej-gancho.h" // (tej-corte)
-#include "local/tej-barrera.h" // (tej-barrera2)
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "local/vulkan-recording.h"
 #endif
@@ -87,7 +81,7 @@ inline bool              g_sewn_dcb = false;
 struct Win {
 	bool     on = false, at_end = false;
 	uint64_t end_key = 0, work0 = 0, work_end = 0;
-	char     why[900] = "";
+	char     why[400] = "";
 	uint32_t left = 0;
 	const Tej::Slot* slot = nullptr;
 	uint32_t next = 0; // indice del paquete siguiente en la ranura
@@ -131,7 +125,7 @@ inline void Verdict() {
 		static uint32_t shown = 0;
 		if (shown++ < 4) std::printf("[tej] VERIFICA: trabajo de gancho solo-render dentro (aprendido, sigue): %s\n", TejCoser::g_vdetail);
 	} else if (v == 4) {
-		char m[1100];
+		char m[560];
 		std::snprintf(m, sizeof(m), "el render grabo trabajo no-draw dentro del paquete: %s", TejCoser::g_vdetail);
 		Add(CVerRender), Kill(m);
 	}
@@ -153,7 +147,7 @@ inline void CloseWin(const CommandProcessor* cp, uint64_t key) {
 		if (pr.nd != 0) TejCoser::Detail(w.why, sizeof(w.why), pr);
 	}
 	if (w.work_end != w.work0) {
-		char m[1100];
+		char m[560];
 		std::snprintf(m, sizeof(m), "el render grabo trabajo Vulkan entre los draws de la ventana cosida (orden): %s", w.why);
 		Add(CWinWork), Kill(m);
 	}
@@ -198,35 +192,6 @@ inline void ImgWhy(const Libs::Graphics::VulkanImageState& r, const Libs::Graphi
 }
 
 // En el punto de cose (render). true = cosido: la ventana queda abierta y los draws del paquete se saltan.
-// (tej-f1d, solo KYTY_TECHO=1, hilo de render) Que registros fallan en F1d (DiffState render/trabajador por nombre, cada
-// fallo) y por que son cortos los candidatos (< KeepMin): draws del paquete, si se corto y la primera no-draw que lo corto.
-struct F1dDiag {
-	std::unordered_map<std::string, uint64_t> regs;
-	uint64_t                                  fails = 0, names = 0;
-	uint64_t                                  short_n = 0, short_cut = 0, short_draws[5] {};
-	std::unordered_map<std::string, uint64_t> cut_by;
-};
-inline F1dDiag g_f1d;
-inline void F1dPrint(double f) {
-	if (!TejGancho::TechoOn()) return;
-	auto& d = g_f1d;
-	const auto top = [](const std::unordered_map<std::string, uint64_t>& m, double f) {
-		std::vector<std::pair<uint64_t, std::string>> v;
-		for (const auto& [k, n]: m) v.emplace_back(n, k);
-		std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-		for (size_t i = 0; i < v.size() && i < 10; ++i) std::printf(" [%s] %.2f", v[i].second.c_str(), v[i].first / f);
-	};
-	std::printf("[tej-f1d] fallos por registros %.1f/fot (%.1f nombres/fallo), top /fot:", d.fails / f,
-	            d.fails != 0 ? static_cast<double>(d.names) / d.fails : 0.0);
-	top(d.regs, f);
-	std::printf(" | cortos %.1f/fot: cortados %.1f, draws del paquete 1 %.1f 2 %.1f 3 %.1f 4+ %.1f (0 %.1f), cortados por:", d.short_n / f,
-	            d.short_cut / f, d.short_draws[1] / f, d.short_draws[2] / f, d.short_draws[3] / f, d.short_draws[4] / f,
-	            d.short_draws[0] / f);
-	top(d.cut_by, f);
-	std::printf("\n");
-	d = {};
-}
-
 inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, const CommandProcessor& cp, RenderContext& r,
                 uint32_t f1d_fail, bool no_holes, uint32_t sewn) {
 	const bool f1d = f1d_fail == 0;
@@ -249,14 +214,6 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	const uint32_t keep = c.keep;
 	if (c.cut) Add(CCut), Add(CCutLost, p.draws - keep);
 	Add(keep < 4 ? CKb0 : keep < 8 ? CKb1 : keep < 16 ? CKb2 : keep < 32 ? CKb3 : CKb4);
-	if (!f1d && (f1d_fail & 1u) && TejGancho::TechoOn()) { // (tej-f1d)
-		++g_f1d.fails;
-		cp.DiffState(*p.cp, [](const char* name) { ++g_f1d.regs[name], ++g_f1d.names; });
-	}
-	if (f1d && keep < KeepMinR() && TejGancho::TechoOn()) { // (tej-f1d)
-		++g_f1d.short_n, ++g_f1d.short_draws[p.draws < 4 ? p.draws : 4];
-		if (c.cut) ++g_f1d.short_cut, ++g_f1d.cut_by[c.probed ? TejCoser::NdName(c.probe.post_id) : "sin sonda"];
-	}
 	if (!f1d) {
 		// (tej-corte) por componente (el primero que falla): 1 registros de draws, 2 CS, 4 buffers, 8 imagenes, 16 mapeos
 		Add(f1d_fail & 1u ? CF1Gfx : f1d_fail & 2u ? CF1Cs : f1d_fail & 4u ? CF1Buf : f1d_fail & 8u ? CF1Img : CF1Map);
@@ -347,11 +304,6 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 			if (!SameImg(b.subresource_states[k], i.sub[k]))
 				return Add(MImgState), ImgWhy(b.subresource_states[k], i.sub[k]), false;
 	}
-	// (tej-barrera2) una imagen que el render transiciono dentro de paquetes por la traduccion normal: no se cose
-	if (TejBarrera::Full()) return TejBarrera::g_refused.fetch_add(1, std::memory_order_relaxed), Add(MImgState), false;
-	for (const auto& i: p.ist)
-		if (TejBarrera::Has(reinterpret_cast<uint64_t>(static_cast<VkImage>(i.image->backing.image))))
-			return TejBarrera::g_refused.fetch_add(1, std::memory_order_relaxed), Add(MImgState), false;
 	const uint64_t tc0 = __rdtsc();
 	Add(CTkImg, tc0 - ti);
 	auto& sch = r.GetCommandScheduler();
@@ -362,10 +314,8 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	Add(CTkCompat, __rdtsc() - tc0);
 	if (!rw) return Add(MCompat), false;
 	// (tej-corte) un gancho solo-render cerro antes este rendering entre draws: al coser no correria.
-	for (uint32_t k = 0; k < TejCoser::t_bar_n; ++k) TejGancho::Learn(TejCoser::t_bar_keys[k]); // (tej-barrera)
-	TejCoser::t_bar_n = 0;
 	if (TejGancho::Full() || TejGancho::Has(TejGancho::Key(cb.CurrentRenderState())))
-		return ++TejGancho::g_refused, TejGancho::PosArm(p.coser.end_key, p.draws), Add(MHook), false;
+		return ++TejGancho::g_refused, Add(MHook), false;
 #ifndef KYTY_LOCAL_VULKAN_RECORDING
 	return Add(MReplayBad), false;
 #else
@@ -373,14 +323,11 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	if (p.pre == 0) return Add(CPreNone), Add(MReplayBad), false;
 	if (p.pre == 2) return Add(MReplayBad), false;
 	if (p.pre != 1) return Add(MSet), false;
-	TejBarrera::t_ver_imgs.clear(); // (tej-barrera2: el paquete verificado antes ya acabo)
 	// Verificacion: 1 de cada 16 que se coserian se traduce por el camino normal y se compara.
 	static uint32_t vk = 0;
 	if ((vk++ & 15u) == 15u) {
 		if (TejCoser::g_live.on) TejCoser::Finish(false);
 		Verdict();
-		TejBarrera::t_ver_imgs.clear(); // (tej-barrera2) imagenes de p.ist del paquete que se verifica
-		for (const auto& i: p.ist) TejBarrera::t_ver_imgs.push_back(reinterpret_cast<uint64_t>(static_cast<VkImage>(i.image->backing.image)));
 		TejCoser::g_vwant = true;
 		TejCoser::RenderOpen(c, keep, true, true, r);
 		if (!TejCoser::g_live.on) TejCoser::g_vwant = false;
@@ -394,12 +341,6 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 		auto&          bc = r.GetBufferCache();
 		for (const auto& [b, e]: p.cur)
 			if (e > b) bc.EnsureBufferContents(b, e - b), Add(CEnsure);
-		// (tej-sucio) Buffers del paquete que la CPU del juego ensucio DESPUES de que el trabajador lo tradujera (no estan en
-		// p.cur ni en las escrituras del render): la traduccion normal los subiria en medio (log 20261129-204230-786:
-		// End+barrera+CopyBuffer+barrera+Begin tras 40 de 57 draws y VERIFICA apagaba). Se suben aqui igual que alli; si
-		// eso cierra el rendering, el paquete no se cose (comprobacion de abajo).
-		for (const auto& [b, e]: p.bufs)
-			if (e > b && bc.IsRegionCpuModified(b, e - b)) bc.EnsureBufferContents(b, e - b), Add(CEnsure);
 		// (tej-cheque) solo si algun cubo de sus buffers tiene escritura CPU del render desde 'from' (si no, vacio)
 		if (buf_hit) Add(CBufFall);
 		const uint64_t tb0 = __rdtsc();
@@ -523,12 +464,6 @@ inline void Print(double frames, double ns_per_tick, bool b_side, double delta) 
 	            static_cast<double>(TejCoser::g_hold_waits.exchange(0, std::memory_order_relaxed)),
 	            static_cast<double>(TejCoser::g_hold_wait_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
 	            static_cast<double>(TejCoser::g_hold_timeouts.exchange(0, std::memory_order_relaxed)));
-	TejGancho::PosPrint(f); // (tej-gancho-pos, solo KYTY_TECHO)
-	TejBarrera::Print(); // (tej-barrera2)
-	F1dPrint(f); // (tej-f1d)
-	if (TejGancho::TechoOn())
-		std::printf("[tej-barrera] End+barrera+Begin del mismo rendering por la traduccion normal: %llu en total (renderings aprendidos, ya no se cosen)\n",
-		            static_cast<unsigned long long>(TejCoser::g_bar_seen.load(std::memory_order_relaxed)));
 }
 
 } // namespace TejCose

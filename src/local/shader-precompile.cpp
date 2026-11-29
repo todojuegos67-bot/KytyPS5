@@ -65,7 +65,6 @@
 #include "loader/systemContent.h"
 #include "shader-hints.h"
 #include "static-seeds.h"
-#include "sim-cpus.h" // (sim-cpus2)
 
 #include <algorithm>
 #include <cstdio>
@@ -113,7 +112,7 @@ int main(int argc, char* argv[]) {
 	std::filesystem::path              list_programs, dump_dir; // --list-programs, --dump-dir (refl7)
 	std::string                        dump_filter = "iblfullscreen,runtimelightingcompute,ssr,water,brdfmodifiers,"
 	                                                 "wetitem,displaytexture,debug,lightresolve,compositeview,projecteddecal";
-	options.threads = std::max(1u, SimCpus::Logical(std::thread::hardware_concurrency())); // (sim-cpus2)
+	options.threads = std::max(1u, std::thread::hardware_concurrency());
 	for (int i = 1; i < argc; i++) {
 		const std::string_view arg   = argv[i];
 		const char*            value = i + 1 < argc ? argv[i + 1] : nullptr;

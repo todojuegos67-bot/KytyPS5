@@ -101,22 +101,13 @@ void MakeBackgroundThread(const char* avoid_cpus);
 // The calling thread above the normal priority of the game's threads (Windows: THREAD_PRIORITY_HIGHEST; Linux:
 // unchanged): the render thread, which every frame waits for, is not time-sliced against them on its CPUs.
 void MakeCriticalThread();
-// (vk-map) The whole allocation (VirtualQuery AllocationBase, every region of it) that holds `p`; false if none.
-bool AllocationOf(const void* p, uint64_t* base, uint64_t* size);
 // (ds-pc-port47) Every logical CPU of the PC (all processor groups).
 uint32_t AllCpus();
-// (hilos-modestos) Physical cores with at least one logical CPU in the process's affinity mask (group 0; Linux: the
-// online CPUs' distinct core ids). 0: unknown.
-uint32_t PhysicalCoresInAffinity();
 // KYTY_GAME_CPUS ("2,3,..."; unset: nothing): the process gets every CPU, its threads the game's CPUs by default (the
 // process's default CPU sets), so that shader workers (MakeShaderWorkerThread) can use all of them. Start-up.
 void ApplyGameCpus();
-// (sim-cpus-ab) KYTY_SIM_CPUS_AB=2: the process on every CPU (true) or on the simulated CPU's again (false).
-void SimCpusWide(bool wide);
 // A shader worker (precompile, warmup, prefetch, pipeline compiles): below normal priority, on every CPU of the PC.
 void MakeShaderWorkerThread();
-// (intel-hibrido2) The calling critical thread prefers the P-cores (soft CPU set; hybrid CPUs only; KYTY_CRIT_PCORE=0 off).
-bool PreferPerformanceCores(const char* what);
 // (ds-pc-port44) Another thread of the process (ThreadId) at normal priority (`normal`) or below it again: a background
 // worker the render thread waits for (Windows; elsewhere nothing).
 void SetThreadNormalPriority(uint32_t thread_id, bool normal);
@@ -200,14 +191,6 @@ bool LowMemVram();
 void SetSimulationBallast(uint64_t bytes);
 // The KYTY_SIMULATE_VRAM_MB ballast held (its driver commit shows in the private bytes: the test's, not the game's).
 uint64_t SimulationBallast();
-// (sim-ram2) KYTY_SIMULATE_RAM_MB's RAM ballast (bytes, committed and locked in this process): ProcessMemory leaves it
-// out of the private bytes and the working set (it is the test's, not the game's).
-void SetRamBallast(uint64_t bytes);
-// (sim-ram3) The ballast's bytes, and its 256 MiB blocks (allocation bases) for the walks of the process's memory that
-// list allocations ([ram-emu], [ram-commit]): they leave them out.
-uint64_t RamBallastBytes();
-void     RegisterRamBallastBlock(uint64_t base);
-bool     IsRamBallast(uint64_t allocation_base);
 void MemoryTagAdd(int tag, int64_t requested, int64_t committed);
 uint64_t  PhysicalMemory();
 // KYTY_TRIM_RAM_SECONDS=<n>: every n seconds the process's working set is emptied (Windows: the pages go to the

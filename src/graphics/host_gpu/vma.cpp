@@ -1,9 +1,5 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "local/mem-guard.h"
-#include "local/ram-dueno.h"
-#include "local/pipe-commit.h" // (pipe-commit)  // (vk-map) owner of each mapped Vulkan memory block in [ram-emu]/[ram-commit]
-#include "local/local-platform.h"
-#include "local/techo.h" // (regresion-1129: pipe-commit solo midiendo)
 
 #include <array>
 #include <atomic>
@@ -214,89 +210,6 @@ VKAPI_ATTR void VKAPI_CALL TaggedFreeMemory(VkDevice device, VkDeviceMemory memo
 	g_real_free(device, memory, callbacks);
 }
 
-// (vk-map) Every vkMapMemory of the emulator (VMA's and the dispatcher's) puts the CPU allocation that holds the mapping
-// in the ram-dueno registry with its memory type, so "[ram-commit]" tells our mapped Vulkan memory from the driver's own
-// or another library's (DLSS/FSR/Streamline call the driver directly: still "desconocido"). Log 20261129-191317-403:
-// ~10 GB of 64 MiB PAGE_READWRITE|PAGE_WRITECOMBINE blocks out of RAM with no owner. Cost: two VirtualQuery walks a map.
-PFN_vkMapMemory   g_real_map   = nullptr;
-PFN_vkUnmapMemory g_real_unmap = nullptr;
-std::mutex                              g_map_mutex;
-std::unordered_map<uint64_t, uint64_t>* g_mapped = nullptr; // VkDeviceMemory -> CPU allocation base
-
-const char* MapLabel(VkDeviceMemory memory) {
-	int known = 0; // 0 not tagged (tags off), 1 device-local (ReBAR / BAR), 2 system memory
-	{
-		std::lock_guard lock(g_tag_mutex);
-		if (g_tagged != nullptr)
-			if (auto it = g_tagged->find(reinterpret_cast<uint64_t>(memory)); it != g_tagged->end()) known = it->second.local ? 1 : 2;
-	}
-	return known == 1 ? "vk:map VRAM visible (ReBAR)" : known == 2 ? "vk:map RAM del sistema (host-visible)" : "vk:map (tipo sin etiquetar)";
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL TaggedMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
-                                               VkMemoryMapFlags flags, void** data) {
-	const VkResult r = g_real_map(device, memory, offset, size, flags, data);
-	uint64_t       base = 0, bytes = 0;
-	if (r == VK_SUCCESS && data != nullptr && *data != nullptr && LocalPlatform::AllocationOf(*data, &base, &bytes)) {
-		RamDueno::Add(base, bytes, MapLabel(memory));
-		std::lock_guard lock(g_map_mutex);
-		if (g_mapped == nullptr) g_mapped = new std::unordered_map<uint64_t, uint64_t>();
-		(*g_mapped)[reinterpret_cast<uint64_t>(memory)] = base;
-	}
-	return r;
-}
-
-VKAPI_ATTR void VKAPI_CALL TaggedUnmapMemory(VkDevice device, VkDeviceMemory memory) {
-	uint64_t base = 0;
-	{
-		std::lock_guard lock(g_map_mutex);
-		if (g_mapped != nullptr)
-			if (auto it = g_mapped->find(reinterpret_cast<uint64_t>(memory)); it != g_mapped->end()) base = it->second, g_mapped->erase(it);
-	}
-	g_real_unmap(device, memory);
-	if (base != 0) RamDueno::Remove(base);
-}
-
-// (pipe-commit, KYTY_MEMORY_TAGS=1) Live pipelines and the emulator's private commit that grew inside vkCreate*Pipelines
-// (after - before on the calling thread; other threads' growth in the same window included: an upper bound). Data for
-// the ~10 GB of 64 MiB driver blocks that grow with the 2255 pipelines (log 20261129-192351-802); "[ram-commit]".
-PFN_vkCreateGraphicsPipelines g_real_gfx  = nullptr;
-PFN_vkCreateComputePipelines  g_real_comp = nullptr;
-PFN_vkDestroyPipeline         g_real_destroy_pipe = nullptr;
-template <class F>
-VkResult MeasurePipes(uint32_t count, VkPipeline* out, F&& call) {
-	const auto before = LocalPlatform::ProcessMemory().private_bytes;
-	const auto t0     = std::chrono::steady_clock::now();
-	const VkResult r  = call();
-	const auto after  = LocalPlatform::ProcessMemory().private_bytes;
-	PipeCommit::g_calls.fetch_add(1, std::memory_order_relaxed);
-	PipeCommit::g_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
-	                           std::memory_order_relaxed);
-	if (after > before) PipeCommit::g_grown.fetch_add(after - before, std::memory_order_relaxed);
-	if (out != nullptr)
-		for (uint32_t i = 0; i < count; i++)
-			if (out[i] != VK_NULL_HANDLE) PipeCommit::g_live.fetch_add(1, std::memory_order_relaxed);
-	return r;
-}
-VKAPI_ATTR VkResult VKAPI_CALL PipeGfx(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo* i,
-                                       const VkAllocationCallbacks* a, VkPipeline* p) {
-	return MeasurePipes(n, p, [&] { return g_real_gfx(d, c, n, i, a, p); });
-}
-VKAPI_ATTR VkResult VKAPI_CALL PipeComp(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo* i,
-                                        const VkAllocationCallbacks* a, VkPipeline* p) {
-	return MeasurePipes(n, p, [&] { return g_real_comp(d, c, n, i, a, p); });
-}
-VKAPI_ATTR void VKAPI_CALL PipeDestroy(VkDevice d, VkPipeline p, const VkAllocationCallbacks* a) {
-	if (p == VK_NULL_HANDLE) return g_real_destroy_pipe(d, p, a);
-	PipeCommit::g_live.fetch_sub(1, std::memory_order_relaxed);
-	// (pipe-commit) What one destroy gives back (render thread, 0.4-0.8 ms: little of other threads inside).
-	const auto before = LocalPlatform::ProcessMemory().private_bytes;
-	g_real_destroy_pipe(d, p, a);
-	const auto after = LocalPlatform::ProcessMemory().private_bytes;
-	PipeCommit::g_destroyed.fetch_add(1, std::memory_order_relaxed);
-	if (before > after) PipeCommit::g_freed.fetch_add(before - after, std::memory_order_relaxed);
-}
-
 // (VRAM-DRV) VMA's own calls: marked as VMA (its blocks and dedicated allocations).
 VKAPI_ATTR VkResult VKAPI_CALL VmaAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* info,
                                                  const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
@@ -328,30 +241,6 @@ bool GraphicContext::CreateAllocator() {
 	if (g_real_allocate != nullptr) {
 		functions.vkAllocateMemory = VmaAllocateMemory;
 		functions.vkFreeMemory     = TaggedFreeMemory;
-	}
-	// (pipe-commit) Solo con KYTY_MEMORY_TAGS=1 o KYTY_TECHO=1 (regresion-1129: dos GetProcessMemoryInfo por cada creacion y
-	// por cada vkDestroyPipeline, este en el hilo de render, en la partida normal; medida, no hace falta para jugar).
-	if ((LocalPlatform::MemoryTagsEnabled() || Techo::On()) &&
-	    g_real_gfx == nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines != nullptr &&
-	    VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines != nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipeline != nullptr) {
-		g_real_gfx          = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
-		g_real_comp         = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
-		g_real_destroy_pipe = VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipeline;
-		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = PipeGfx;
-		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines  = PipeComp;
-		VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipeline         = PipeDestroy;
-		PipeCommit::g_on.store(true);
-	}
-	// (vk-map) always: VMA's maps and the dispatcher's (vk::Device::mapMemory).
-	if (g_real_map == nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkMapMemory != nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkUnmapMemory != nullptr) {
-		g_real_map                                  = VULKAN_HPP_DEFAULT_DISPATCHER.vkMapMemory;
-		g_real_unmap                                = VULKAN_HPP_DEFAULT_DISPATCHER.vkUnmapMemory;
-		VULKAN_HPP_DEFAULT_DISPATCHER.vkMapMemory   = TaggedMapMemory;
-		VULKAN_HPP_DEFAULT_DISPATCHER.vkUnmapMemory = TaggedUnmapMemory;
-	}
-	if (g_real_map != nullptr) {
-		functions.vkMapMemory   = TaggedMapMemory;
-		functions.vkUnmapMemory = TaggedUnmapMemory;
 	}
 
 	VmaAllocatorCreateInfo info {};
@@ -692,9 +581,9 @@ void GraphicContext::LogVideoMemory(const char* label) const {
 	const uint64_t driver          = video - std::min(video, local + plain_in_video);
 	std::printf("Video memory (%s): %" PRIu64 " MiB in use of %" PRIu64 " MiB (VMA device-local %" PRIu64 " MiB, plain type %" PRIu64
 	            " MiB in video memory, driver %" PRIu64 " MiB); GPU system memory %" PRIu64 " MiB (plain type %" PRIu64
-	            " MiB, host-visible %" PRIu64 " MiB); tarjeta %" PRIu64 " MiB%s\n",
+	            " MiB, host-visible %" PRIu64 " MiB)\n",
 	            label, video >> 20u, budget >> 20u, local >> 20u, plain_in_video >> 20u, driver >> 20u, shared >> 20u,
-	            plain_in_system >> 20u, host >> 20u, VramCardBytes() >> 20u, g_simulated_vram != 0 ? " (SIMULADA)" : "");
+	            plain_in_system >> 20u, host >> 20u);
 	if (std::strcmp(label, "30 s") == 0) {
 		// (VRAM-REAL) Uso real: el del proceso (DXGI, lo que Task Manager da al proceso), lo que son caches/VMA, lo que no
 		// (driver: pipelines, swapchain, memoria interna) y lo que tienen los demas procesos en la misma tarjeta.

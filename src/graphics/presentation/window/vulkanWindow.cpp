@@ -771,14 +771,11 @@ static void VulkanInitSubgroupSizeControl(vk::PhysicalDevice physical_device,
 	                               : Translate::TranslatorFeatures & ~Translate::TranslatorFeatureNativeFloatMinMax) &
 	                          PixelInterlockFeatureMask(graphics);
 	if (device_properties.vendorID != 0x10deu) {
-		// (amd-piel, 29/11) saturate / clamp modifier as NClamp (NaN -> 0, GCN's DX10 clamp, exact for the guest; same
-		// result as FClamp for every non-NaN value) ON by default on AMD (cara negra en RX 9060 XT: FClamp(NaN) is
-		// undefined in SPIR-V and AMD's driver propagates it). Required there, so a store made without it recompiles
-		// those pipelines at first use. Intel stays as before; NVIDIA path below unchanged. KYTY_SATURATE_NAN0=0 turns it off.
-		const uint32_t sat = amd ? Translate::TranslatorFeatureSaturateNanZero : 0u;
+		// (amd-negro, 28/11) saturate NaN->0 APAGADO por defecto hasta que un usuario de AMD lo pruebe (no probado);
+		// KYTY_SATURATE_NAN0=1 lo enciende.
 		Translate::SetTranslatorDeviceFeatures(
-		    (features & ~Translate::TranslatorFeatureCooperativeHalves & ~Translate::TranslatorFeatureSaturateNanZero) | sat,
-		    (amd ? Translate::TranslatorFeatureTableSlotsAtUse : 0u) | sat);
+		    features & ~Translate::TranslatorFeatureCooperativeHalves & ~Translate::TranslatorFeatureSaturateNanZero,
+		    (amd ? Translate::TranslatorFeatureTableSlotsAtUse : 0u));
 		std::printf("Cooperative halves: off on this GPU (tested on NVIDIA GPUs; KYTY_LANE_LOCAL_COOP=1 forces them)%s\n",
 		            amd ? "; table mode slots loaded at use, float min/max native" : "");
 	} else {

@@ -3683,7 +3683,8 @@ private:
 			unsigned spins = 0;
 			for (const auto& slot: m_store.m_host_read_slots) {
 				while (slot.pages.load(std::memory_order_seq_cst) != 0) {
-					EsperaGiro::Paso(spins); // (espera-giro)
+					_mm_pause();
+					if (++spins == 256) { std::this_thread::yield(); spins = 0; }
 				}
 			}
 		}
@@ -3722,7 +3723,8 @@ private:
 			unsigned spins = 0;
 			for (const auto& slot: store.m_host_read_slots) {
 				while (PagesOverlap(slot.pages.load(std::memory_order_seq_cst), pages)) {
-					EsperaGiro::Paso(spins); // (espera-giro)
+					_mm_pause();
+					if (++spins == 256) { std::this_thread::yield(); spins = 0; }
 				}
 			}
 		}

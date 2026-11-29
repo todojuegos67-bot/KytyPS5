@@ -15,7 +15,6 @@
 #include "local/faltas-reciclado.h"
 #include "local/faltas-emu.h"
 
-#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -95,86 +94,6 @@ struct Slot {
 inline Slot                  g_sites[Slots];
 inline std::atomic<uint64_t> g_lost {0};
 inline std::atomic<uint64_t> g_sample {0};
-
-// (lect-sitio, 11-29) KYTY_TECHO: las faltas de LECTURA por sitio (todas: son 1-2/fot), con lo que decide si se podria
-// servir sin descarga. Log 20261129-214451-775 (8 CPUs): eboot+0x98222c (FUN_00982120, lee las convars
-// bink_*Gamma: **(obj+0x60), objetos de FUN_009826f0) 3.5-8.1 ms/fot en 0.3-0.6 faltas, eboot+0xac91ff (FUN_00ac90b0,
-// bits de estado de objetos +0xd0) 1.9-3.7 ms/fot; casi todo "SendCommandSync: espera de turno" (8.25 ms/fot) del
-// hilo de la GPU. Por falta: si los 8 bytes leidos estan entre los que la GPU escribio (fino) y si la pagina lo esta
-// (pagina): fino=0 con pagina=1 = comparte pagina con datos de la GPU (lo leido es de la CPU). HandleFault lo pone en
-// t_lect_* antes de ReadMemory; el manejador del linker lo anota con el sitio.
-inline thread_local int8_t t_lect_fine = -1, t_lect_page = -1;
-// (turno1) De la espera de turno de SendCommandSync: lo que el hilo de la GPU paso esperando al worker de subidas y al de
-// grabacion (ns, sumado por comando) y la espera mas larga (ciclos), por ventana.
-inline std::atomic<uint64_t> g_turn_upload_ns {0}, g_turn_record_ns {0}, g_turn_max {0};
-// (turno2) Durante las esperas de turno, ciclos de los scopes del hilo de la GPU: envios enteros, dispatches, draws, XPR.
-inline std::atomic<uint64_t> g_turn_kind[4] {};
-inline thread_local uint64_t t_lect_turn0 = 0; // (g_sync_turn al empezar la falta)
-struct LectSitio {
-	std::atomic<uint64_t> site {0}, n {0}, cyc {0}, turn {0}, fine {0}, page_only {0}, last_page {0};
-};
-inline LectSitio g_lect[16];
-inline void NoteLectura(uint64_t site, uint64_t vaddr, uint64_t cycles, uint64_t turn_cyc) noexcept {
-	if (site == 0) return;
-	for (auto& s: g_lect) {
-		uint64_t cur = s.site.load(std::memory_order_relaxed);
-		if (cur == 0 && s.site.compare_exchange_strong(cur, site, std::memory_order_relaxed)) cur = site;
-		if (cur != site) continue;
-		s.n.fetch_add(1, std::memory_order_relaxed);
-		s.cyc.fetch_add(cycles, std::memory_order_relaxed);
-		s.turn.fetch_add(turn_cyc, std::memory_order_relaxed);
-		if (t_lect_fine == 1) s.fine.fetch_add(1, std::memory_order_relaxed);
-		if (t_lect_fine == 0 && t_lect_page == 1) s.page_only.fetch_add(1, std::memory_order_relaxed);
-		s.last_page.store(vaddr & ~uint64_t {0xfff}, std::memory_order_relaxed);
-		return;
-	}
-}
-inline void ReportLectura(double frames, double ms_cyc) noexcept {
-	static uint64_t last_n[16] {}, last_cyc[16] {}, last_turn[16] {}, last_fine[16] {}, last_po[16] {};
-	char   line[1600];
-	size_t used = static_cast<size_t>(std::snprintf(line, sizeof(line), "[lect-sitio] 5 s, faltas de lectura por sitio (eboot+off: "
-	                                                 "faltas/fot ms/fot de ellas espera de turno ms/fot | lectura fina GPU / solo pagina GPU, pagina):"));
-	bool any = false;
-	for (int i = 0; i < 16; ++i) {
-		const uint64_t site = g_lect[i].site.load(std::memory_order_relaxed);
-		if (site == 0) break;
-		const uint64_t n = g_lect[i].n.load(), c = g_lect[i].cyc.load(), t = g_lect[i].turn.load(), f = g_lect[i].fine.load(),
-		               po = g_lect[i].page_only.load();
-		if (n == last_n[i]) continue;
-		any = true;
-		if (used < sizeof(line))
-			used += static_cast<size_t>(std::snprintf(line + used, sizeof(line) - used, " %llx: %.2f %.2f %.2f | %llu/%llu, 0x%llx;",
-			    static_cast<unsigned long long>((site - 1) & 0xffffffffffull), static_cast<double>(n - last_n[i]) / frames,
-			    static_cast<double>(c - last_cyc[i]) * ms_cyc / frames, static_cast<double>(t - last_turn[i]) * ms_cyc / frames,
-			    static_cast<unsigned long long>(f - last_fine[i]), static_cast<unsigned long long>(po - last_po[i]),
-			    static_cast<unsigned long long>(g_lect[i].last_page.load())));
-		last_n[i] = n, last_cyc[i] = c, last_turn[i] = t, last_fine[i] = f, last_po[i] = po;
-	}
-	{
-		// (turno1) La espera de turno de la ventana por lo que hacia el hilo de la GPU.
-		static uint64_t lt = 0, ln = 0, lu = 0, lr = 0;
-		const uint64_t t = g_sync_turn.load(), n = g_sync_n.load(), u = g_turn_upload_ns.load(), r = g_turn_record_ns.load();
-		const double   turn_ms = static_cast<double>(t - lt) * ms_cyc / frames;
-		const double   up_ms = static_cast<double>(u - lu) / 1e6 / frames, rec_ms = static_cast<double>(r - lr) / 1e6 / frames;
-		std::printf("[turno] 5 s, SendCommandSync %.1f/fot: espera de turno %.2f ms/fot = el hilo de la GPU esperando subidas %.2f + "
-		            "grabacion %.2f + resto (paquetes, envio, present) %.2f; la mas larga %.2f ms\n",
-		            static_cast<double>(n - ln) / frames, turn_ms, up_ms, rec_ms, std::max(0.0, turn_ms - up_ms - rec_ms),
-		            static_cast<double>(g_turn_max.exchange(0)) * ms_cyc);
-		lt = t, ln = n, lu = u, lr = r;
-		static uint64_t lk[4] {};
-		double          km[4];
-		for (int i = 0; i < 4; ++i) {
-			const uint64_t v = g_turn_kind[i].load();
-			km[i] = static_cast<double>(v - lk[i]) * ms_cyc / frames, lk[i] = v;
-		}
-		std::printf("[turno2] de esa espera, el hilo de la GPU en: envios %.2f ms/fot (dispatches %.2f, draws %.2f, XPR %.2f) y "
-		            "fuera de envios %.2f (present, ocio, otros); suma por comando (varios comandos a la vez cuentan cada uno)\n",
-		            km[0], km[1], km[2], km[3], std::max(0.0, turn_ms - km[0]));
-	}
-	if (!any) return;
-	std::printf("%s\n", line);
-	std::fflush(stdout);
-}
 
 [[nodiscard]] inline bool SampleSite() noexcept {
 	return (g_sample.fetch_add(1, std::memory_order_relaxed) & 3u) == 0;
@@ -407,7 +326,6 @@ inline void Report(double frames, double ms_cyc) noexcept {
 		FaltasReciclado::g_now.store(!was, std::memory_order_relaxed);
 	}
 	ReportUnknown(frames, ms_cyc);
-	ReportLectura(frames, ms_cyc); // (lect-sitio)
 	std::printf(" | perdidos %llu\n", static_cast<unsigned long long>(g_lost.exchange(0, std::memory_order_relaxed)));
 	std::fflush(stdout);
 	FaltasEmu::Report(frames, ms_cyc, hilo_ms[1]); // (faltas-emu: its own line, A/B in the same 5 s window)

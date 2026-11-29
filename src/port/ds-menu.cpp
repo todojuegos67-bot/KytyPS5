@@ -18,11 +18,8 @@
 
 #include "local/perf-overlay.h"
 #include "local/local-platform.h"
-#include "local/sim-cpus.h" // (sim-cpus2)
 #include "local/ram-guard.h"
 #include "local/port-live.h"
-#include "local/menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
-#include "local/rtx1-convars.h" // (menu-nativo) the render-config object of the game (Plausible, ConfigPointer)
 #include "local/cpu-auto.h" // (cpu-auto) Optimizacion de CPU automatica
 #include "kernel/memory.h" // (trucos) the cheats' guest reads / writes
 #include "loader/demonsSoulsInventory.h" // (trucos3) items and spells added on the game thread
@@ -55,7 +52,6 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
-#include <cfloat> // (menu-nativo) FLT_MAX
 #include <cstdarg>
 #include <regex>
 #include <atomic>
@@ -71,10 +67,8 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <set>
-#include <sstream> // (lanzador-recuerda) SaveChanged
 #include <mutex>
 #include <string>
-#include <bit>
 #include <chrono>
 #include <thread>
 #include <vector>
@@ -146,11 +140,7 @@ void ToggleShaderThreads(bool running) {
 		on_disk.precompile_threads = g_edit.precompile_threads;
 		(void)SaveSettings(g_rt.ini_path, on_disk);
 	}
-	// (precomp-modo1) No restart: the running precompile reads the mode at every step (Precompile::AllThreads) and starts
-	// its next shards with it. The old Stop + Start killed the shards in progress, merged twice (minutes each, GBs) and
-	// planned nothing new, in the same mode (ds-pc-port47 had fixed it to all threads); two clicks ran two Stop/Start
-	// threads joining the same worker at once.
-	(void)running;
+	if (running) std::thread([] { Precompile::Stop(); Precompile::Start(); }).detach();
 }
 namespace Shop { // (trucos19) the shop's step navigation (defined below), for the window thread's Circle / Esc
 extern std::atomic<int>  g_level;
@@ -478,7 +468,6 @@ bool PadCaptureFeed(const SDL_Event& e) {
 }
 
 // Window thread, before the game's handling: true when the event is the menu's.
-namespace MenuNativo { bool OnEvent(const SDL_Event& e); } // (menu-nativo) ds-menu-nativo.inc
 bool OnEvent(const SDL_Event& e) {
 	// (ds-pc-port8) While F2's save and quit runs, the game gets no input (it is closing).
 	if (Resume::SaveAndQuitActive()) {
@@ -494,7 +483,6 @@ bool OnEvent(const SDL_Event& e) {
 			default: return false;
 		}
 	}
-	if (MenuNativo::OnEvent(e)) return true; // (menu-nativo) F3 / L3 over the game's menu, and the panel's keys
 	const bool open = g_open.load();
 	{
 		// (online6) The emulator stops SDL's text input at start (window.cpp: no SDL_TEXTINPUT at all): while F2 is open it
@@ -2667,8 +2655,6 @@ int FixedDlssGenerated(const std::string& fg) {
 	return 0;
 }
 
-void VolumeChanged(float v, bool released); // [volumen-general] (vol-fix), below LauncherVolume
-
 void ApplyLive(const Settings& s) {
 	const bool auto_sharp = s.sharpness == "auto" || s.sharpness.empty();
 	PortLive::sharpness   = auto_sharp ? -1.0f : static_cast<float>(std::atof(s.sharpness.c_str()));
@@ -2698,47 +2684,6 @@ bool NeedsRestartLive(const Settings& launched, const Settings& now) {
 	if (launched.kbm && n.kbm) n.kbm_sens = launched.kbm_sens, n.kbm_antidz = launched.kbm_antidz;
 	n.pad_map = launched.pad_map; // (remap-f2) the pad map applies live (HostPadMapSetLive)
 	return NeedsRestart(launched, n);
-}
-
-// (lanzador-recuerda) The launcher's changes written as they are made (before: only at JUGAR, Salir or a few buttons, so
-// a launcher closed another way, or the game's own saves of an older copy, lost them). Only the keys changed since the
-// last save are replaced in the file as it is on disk, so what other paths wrote there (volume, sin_trucos, friends,
-// the in-game menu) is kept. `now`: at once; else at most twice a second, while the user moves through the rows.
-void SaveChanged(bool now) {
-	static auto last = std::chrono::steady_clock::now();
-	const auto  t    = std::chrono::steady_clock::now();
-	if (!now && t - last < std::chrono::milliseconds(500)) return;
-	last = t;
-	const std::string before = SettingsText(g_saved), after = SettingsText(g_edit);
-	if (before == after || g_rt.ini_path.empty()) return;
-	const auto lines = [](const std::string& text) {
-		std::vector<std::string> out;
-		std::istringstream       in(text);
-		for (std::string l; std::getline(in, l);) out.push_back(l);
-		return out;
-	};
-	const auto key_of = [](const std::string& l) -> std::string {
-		if (l.empty() || l[0] == ';' || l[0] == '[') return {};
-		const auto eq = l.find('=');
-		return eq == std::string::npos ? std::string() : l.substr(0, eq);
-	};
-	std::map<std::string, std::string> was, is;
-	for (const auto& l: lines(before)) if (auto k = key_of(l); !k.empty()) was[k] = l;
-	for (const auto& l: lines(after)) if (auto k = key_of(l); !k.empty()) is[k] = l;
-	Settings on_disk;
-	if (!LoadSettings(g_rt.ini_path, &on_disk)) on_disk = g_saved;
-	std::string merged;
-	for (const auto& l: lines(SettingsText(on_disk))) {
-		const std::string k  = key_of(l);
-		const auto        it = k.empty() ? is.end() : is.find(k);
-		merged += (it != is.end() && was[k] != it->second) ? it->second : l;
-		merged += '\n';
-	}
-	if (SaveSettingsText(g_rt.ini_path, merged)) {
-		g_saved = g_edit;
-		std::printf("[port] launcher: settings.ini saved (change)\n");
-		std::fflush(stdout);
-	}
 }
 
 void Save() {
@@ -2984,7 +2929,7 @@ void DrawShaderBlock(float unit) {
 	if (v.running && v.total > 0) {
 		char label[64];
 		std::snprintf(label, sizeof(label), "%d / %d", v.done, v.total);
-		ImGui::ProgressBar(static_cast<float>(v.progress), {-1, 30 * unit}, label);
+		ImGui::ProgressBar(static_cast<float>(v.done) / static_cast<float>(v.total), {-1, 30 * unit}, label);
 	} else if (v.running) {
 		ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), {-1, 30 * unit}, "Preparando...");
 	}
@@ -3136,16 +3081,10 @@ void DrawPcTab(float unit) {
 	ImGui::PopFont();
 	const auto& pc  = g_rt.pc;
 	std::string gpu = pc.gpu.empty() ? std::string(I18n::T("no detectada")) : pc.gpu;
-	if (pc.vram > 0) gpu += "  (" + (g_rt.launched.sim_vram == "8" || g_rt.launched.sim_vram == "6" ? g_rt.launched.sim_vram + " GB " + I18n::T("simulados") : std::to_string((pc.vram + (512ull << 20)) >> 30) + " GB") + ")";
+	if (pc.vram > 0) gpu += "  (" + (g_rt.launched.simulate_vram8 ? std::string(I18n::T("8 GB simulados")) : std::to_string((pc.vram + (512ull << 20)) >> 30) + " GB") + ")";
 	if (!pc.nvidia && !pc.gpu.empty()) gpu += std::string("  (") + I18n::T("sin DLSS: solo NVIDIA") + ")";
 	InfoLine("Gráfica", gpu, ink);
-	if (g_rt.launched.SimActive()) // (sim-equipo) the run is a test: say so where the PC is described
-		InfoLine("MODO DE PRUEBA", std::string("CPU ") + g_rt.launched.sim_cpu + " | RAM " + g_rt.launched.sim_ram + " | VRAM " + g_rt.launched.sim_vram, red);
-	// (sim-cpus2) La CPU y la RAM simuladas, si las hay.
-	InfoLine("Procesador y RAM", (pc.cpu.empty() ? std::string("?") : pc.cpu) +
-	                                 (g_rt.launched.sim_cpu != "real" ? "  (" + g_rt.launched.sim_cpu + " " + I18n::T("hilos simulados") + ")" : std::string()) + "  |  " +
-	                                 (g_rt.launched.sim_ram != "real" ? g_rt.launched.sim_ram + " GB RAM (" + I18n::T("simulados") + ")"
-	                                  : g_rt.launched.simulate_ram16 ? std::string(I18n::T("16 GB RAM (simulados)")) : std::to_string(pc.ram_gb) + " GB RAM"), ink);
+	InfoLine("Procesador y RAM", (pc.cpu.empty() ? std::string("?") : pc.cpu) + "  |  " + (g_rt.launched.simulate_ram16 ? std::string(I18n::T("16 GB RAM (simulados)")) : std::to_string(pc.ram_gb) + " GB RAM"), ink);
 	if (!pc.recommended.empty()) {
 		InfoLine("Modo recomendado", I18n::T(pc.recommended.c_str()), pc.unsupported ? red : kGold);
 		InfoLine("Esperado (estimacion)", I18n::T(pc.expected.c_str()), pc.unsupported ? red : ink);
@@ -3311,7 +3250,7 @@ void DrawConfigurator(float unit, bool in_tab = false) {
 	ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 14 * unit);
 	ImGui::BeginChild("##hw", {0, 330 * unit}, ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
 	std::string gpu = pc.gpu.empty() ? std::string(I18n::T("no detectada")) : pc.gpu;
-	if (pc.vram > 0) gpu += "  -  " + (g_rt.launched.sim_vram == "8" || g_rt.launched.sim_vram == "6" ? g_rt.launched.sim_vram + I18n::T(" GB de VRAM") + " (" + I18n::T("simulados") + ")" : std::to_string((pc.vram + (512ull << 20)) >> 30) + I18n::T(" GB de VRAM"));
+	if (pc.vram > 0) gpu += "  -  " + (g_rt.launched.simulate_vram8 ? std::string(I18n::T("8 GB de VRAM (simulados)")) : std::to_string((pc.vram + (512ull << 20)) >> 30) + I18n::T(" GB de VRAM"));
 	InfoLine("Tarjeta gráfica", gpu, ink);
 	std::string cpu = pc.cpu.empty() ? std::string("?") : pc.cpu;
 	if (pc.cpu_cores > 0) cpu += "  -  " + std::to_string(pc.cpu_cores) + I18n::T(" núcleos / ") + std::to_string(pc.cpu_threads) + I18n::T(" hilos");
@@ -3501,7 +3440,6 @@ void Draw(float width, float height) {
 				Section("Sonido");
 				if (SliderRow("Volumen general", s.volume, 50.0f, 300.0f, "%.0f %%", "Volumen de todo el juego (en vivo). 100 % = sin cambios; hasta 300 % (+9.5 dB) con limitador para que no sature."))
 					live_changed = true;
-				if (ImGui::IsItemDeactivatedAfterEdit()) VolumeChanged(s.volume, true); // (vol-fix) saved at once
 			}
 			for (const int section: groups[t]) {
 			if (groups[t].size() > 1) Section(section_names[section]);
@@ -4745,23 +4683,6 @@ void LauncherImage(Settings& s) {
 	BoxEnd();
 }
 
-// [volumen-general] (vol-fix) The bar applies at once (PortLive::volumen, read by audio.cpp each grain) and is written to
-// settings.ini when released: only volumen_general, read back from the disk first (as sin_trucos), and g_saved/g_edit
-// follow, so no later save of an older copy puts 100 back and the game's KYTY_VOLUMEN_GENERAL sees it.
-void VolumeChanged(float v, bool released) {
-	v                 = std::clamp(v, 50.0f, 300.0f);
-	PortLive::volumen = v / 100.0f;
-	if (!released) return;
-	Settings on_disk;
-	if (!LoadSettings(g_rt.ini_path, &on_disk)) on_disk = g_saved;
-	on_disk.volume = v;
-	g_saved.volume = v;
-	g_edit.volume  = v;
-	const bool ok  = SaveSettings(g_rt.ini_path, on_disk);
-	std::printf("[volumen-general] %.0f %% %s\n", v, ok ? "guardado en settings.ini" : "NO se pudo guardar settings.ini");
-	std::fflush(stdout);
-}
-
 // [volumen-general] Siempre visible en el lanzador, justo debajo de la calidad grafica: barra 50-300 %.
 void LauncherVolume(Settings& s) {
 	BoxBegin("Sonido");
@@ -4771,9 +4692,7 @@ void LauncherVolume(Settings& s) {
 		ImGui::TextUnformatted(I18n::T("Volumen general"));
 		ImGui::SetCursorScreenPos({g_lbox.at.x + U(150), y + U(3)});
 		ImGui::SetNextItemWidth(U(256));
-		const bool moved = ImGui::SliderFloat("##volumen", &s.volume, 50.0f, 300.0f, "%.0f %%");
-		const bool done  = ImGui::IsItemDeactivatedAfterEdit();
-		if (moved || done) VolumeChanged(s.volume, done);
+		ImGui::SliderFloat("##volumen", &s.volume, 50.0f, 300.0f, "%.0f %%");
 		Tip("Volumen de todo el juego. 100 % = sin cambios; hasta 300 % (+9.5 dB) con limitador para que no sature.");
 		RowEnd(y);
 	}
@@ -5056,22 +4975,8 @@ void LauncherPerformance(Settings& s) {
 		RowEnd(y);
 	}
 	// (11-14) Pruebas: la gráfica limitada a 8 GB de memoria de vídeo (KYTY_SIMULATE_VRAM_MB=8192).
-	{
-		// (sim-equipo, 11-29) Pruebas: simular un PC pequeno (CPU, RAM, VRAM). Se ve en rojo y en el log ([sim]).
-		const float y = RowY() + U(4);
-		ImGui::SetCursorScreenPos({g_lbox.at.x + U(12), y});
-		ImGui::TextColored(s.SimActive() ? ImVec4(1.0f, 0.35f, 0.3f, 1.0f) : kGoldL, "%s",
-		                   I18n::T(s.SimActive() ? "Simular equipo pequeño: MODO DE PRUEBA ACTIVO" : "Simular equipo pequeño (pruebas)"));
-		Tip("Solo para pruebas: el juego se comporta como en un PC más pequeño que el tuyo. CPU: solo usa esos hilos. RAM: se aparta y bloquea el resto de tu memoria para que Windows pagine como en un PC de esa RAM. VRAM: el juego cuenta con una gráfica de esa memoria. Se aplica al iniciar el juego. Déjalo todo en \"la real\" para jugar.");
-		RowEnd(y, 26);
-	}
-	LChoice("CPU simulada", kSimCpu, kSimCpuCount, s.sim_cpu,
-	        "Hilos de CPU que puede usar el juego (los primeros de tu procesador): 8 = 4 núcleos, 12 = 6 núcleos, 16 = 8 núcleos.");
-	LChoice("RAM simulada", kSimRam, kSimRamCount, s.sim_ram,
-	        "RAM total del PC simulado: el resto de tu RAM queda apartada y bloqueada mientras juegas (se libera al cerrar).");
-	LChoice("VRAM simulada", kSimVram, kSimVramCount, s.sim_vram,
-	        "Memoria de vídeo de la gráfica simulada: el juego y sus cachés se ajustan a ese tamaño.");
-	s.simulate_vram8 = s.sim_vram == "8";
+	LCheckRow("Simular gráfica de 8 GB (pruebas)", s.simulate_vram8,
+	          "Solo para pruebas: el juego usa como mucho 8 GB de memoria de vídeo, como en una gráfica de 8 GB, aunque la tuya tenga más. Se aplica al iniciar el juego.");
 	{
 		// (perfopts-1107) Opciones de rendimiento: upstream KytyPS5's opt-in switches, off = as before.
 		const float y = RowY() + U(4);
@@ -6868,14 +6773,14 @@ void DrawLauncher(float width, float height) {
 		cy += sh_text_h;
 		if (pv.running) {
 			cy += U(12);
-			const float frac = pv.total > 0 ? static_cast<float>(pv.progress) : -1.0f * static_cast<float>(ImGui::GetTime());
+			const float frac = pv.total > 0 ? static_cast<float>(pv.done) / static_cast<float>(pv.total) : -1.0f * static_cast<float>(ImGui::GetTime());
 			ImGui::SetCursorScreenPos({x0 + sh_pad, cy});
 			ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, U(5));
 			ImGui::ProgressBar(frac, {sh_inner, U(32)}, "");
 			ImGui::PopStyleVar();
 			char label[96] = "";
 			if (pv.total > 0)
-				std::snprintf(label, sizeof(label), I18n::T("%d %%   -   %d / %d partes"), static_cast<int>(pv.progress * 100.0), pv.done, pv.total);
+				std::snprintf(label, sizeof(label), I18n::T("%d %%   -   %d / %d partes"), pv.done * 100 / pv.total, pv.done, pv.total);
 			else std::snprintf(label, sizeof(label), "%s", I18n::T("Preparando..."));
 			ImGui::PushFont(g_font_semi, U(18));
 			const ImVec2 ls = ImGui::CalcTextSize(label);
@@ -7072,9 +6977,8 @@ void DrawLauncher(float width, float height) {
 	Bump();
 }
 
-namespace MenuNativo { bool Visible(); }
 bool WantsOverlay() {
-	return MenuNativo::Visible() || MetricsPanel::Shown() || g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing() || // (ds-pc-port38: the fade-out)
+	return MetricsPanel::Shown() || g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing() || // (ds-pc-port38: the fade-out)
 	       ChatUi::ToastActive(); // (chat1) a notice on screen
 }
 
@@ -7899,11 +7803,10 @@ void Sample(LogState& L,
 		if (nv.clock != nullptr) nv.clock(nv.dev, 0 /* graphics */, &clk);
 		nv.mem(nv.dev, m);
 		// (11-12) Simular grafica de 8 GB: the ballast held to simulate it is not the game's (14.7 / 8 GB before).
-		const bool     sim_v   = g_rt.launched.sim_vram == "8" || g_rt.launched.sim_vram == "6"; // (sim-vram2: 6 GB tambien)
-		const uint64_t ballast = sim_v ? LocalPlatform::SimulationBallast() : 0;
+		const uint64_t ballast = g_rt.launched.simulate_vram8 ? LocalPlatform::SimulationBallast() : 0;
 		const double used = static_cast<double>((m[2] > ballast ? m[2] - ballast : 0) >> 20);
 		// (11-12) Simular grafica de 8 GB: the overlay shows the simulated card's 8 GB.
-		const double total = g_rt.launched.sim_vram == "8" ? 8192.0 : g_rt.launched.sim_vram == "6" ? 6144.0 : static_cast<double>(m[0] >> 20);
+		const double total = g_rt.launched.simulate_vram8 ? 8192.0 : static_cast<double>(m[0] >> 20);
 		rows.push_back({"GPU", Fmt("%3u %%   %u C", u[0], t), kOrange});
 		if (clk > 0) rows.push_back({"GPU reloj", Fmt("%4u MHz", clk), kOrange});
 		rows.push_back({"VRAM", Fmt("%.1f / %.0f GB", used / 1024.0, total / 1024.0), UseColor(used, total)});
@@ -7913,17 +7816,7 @@ void Sample(LogState& L,
 	}
 	{
 		FILETIME fi, fk, fu;
-		uint64_t sim_idle = 0, sim_mask = 0;
-		if (SimCpus::N() != 0 && LocalPlatform::ProcessCpusIdleTime(&sim_idle, &sim_mask) && sim_mask != 0) {
-			// (sim-cpus2) CPU simulada: el uso de sus CPUs (las de la mascara del proceso), no el de todo el PC.
-			static uint64_t sim_idle0 = 0;
-			static auto     sim_t0    = std::chrono::steady_clock::now();
-			const auto      now       = std::chrono::steady_clock::now();
-			const double    span      = std::chrono::duration<double>(now - sim_t0).count() * 1e7 * std::popcount(sim_mask);
-			const double    busy = sim_idle0 != 0 && span > 0 ? 100.0 * (1.0 - static_cast<double>(sim_idle - sim_idle0) / span) : 0.0;
-			sim_idle0 = sim_idle, sim_t0 = now;
-			rows.push_back({"CPU", Fmt("%3d %% de %d hilos (sim)", static_cast<int>(std::lround(std::clamp(busy, 0.0, 100.0))), SimCpus::N()), kOrange});
-		} else if (GetSystemTimes(&fi, &fk, &fu)) {
+		if (GetSystemTimes(&fi, &fk, &fu)) {
 			const auto q = [](FILETIME f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
 			const uint64_t idle = q(fi), total = q(fk) + q(fu);
 			const double   busy = total > total0 ? 100.0 * (1.0 - static_cast<double>(idle - idle0) / static_cast<double>(total - total0)) : 0.0;
@@ -7940,17 +7833,11 @@ void Sample(LogState& L,
 			PROCESS_MEMORY_COUNTERS pmc {};
 			const double ws = GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)) != 0 ? static_cast<double>(pmc.WorkingSetSize) / gb : 0.0;
 			// (11-12) A 16 GB PC never shows more than 16 GB in use (the rest goes to its page file): capped.
-			// (sim-ram3) RAM simulada (sim_ram 8/16): that PC's total, and in use the game's working set without the
-			// ballast (LocalPlatform::ProcessMemory) + 3 GB for Windows, as the RAM guard counts it.
-			const double sim_gb  = g_rt.launched.sim_ram == "8" ? 8.0 : g_rt.launched.sim_ram == "16" ? 16.0 : g_rt.launched.simulate_ram16 ? 16.0 : 0.0;
-			const double game_ws = static_cast<double>(LocalPlatform::ProcessMemory().working_set) / gb;
-			(void)ws;
-			const double used  = sim_gb > 0 ? std::min(game_ws + 3.0, sim_gb) : static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / gb;
-			const double total = sim_gb > 0 ? sim_gb : static_cast<double>(ms.ullTotalPhys) / gb;
+			const double used = g_rt.launched.simulate_ram16 ? std::min(ws + 4.0, 16.0) : static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / gb;
+			// (11-12) Simular 16 GB RAM: the overlay shows the simulated PC's 16 GB.
+			const double total = g_rt.launched.simulate_ram16 ? 16.0 : static_cast<double>(ms.ullTotalPhys) / gb;
 			rows.push_back({"RAM", Fmt("%.1f / %.0f GB", used, total), UseColor(used, total)});
-			const double climit = static_cast<double>(ms.ullTotalPageFile) / gb,
-			             cused  = std::max(0.0, climit - static_cast<double>(ms.ullAvailPageFile) / gb -
-			                                       static_cast<double>(LocalPlatform::RamBallastBytes()) / gb); // (sim-ram3)
+			const double climit = static_cast<double>(ms.ullTotalPageFile) / gb, cused = climit - static_cast<double>(ms.ullAvailPageFile) / gb;
 			if (climit > 0) rows.push_back({"Commit", Fmt("%.1f / %.0f GB", cused, climit), cused / climit > 0.90 ? kRed : UseColor(cused, climit)});
 		}
 	}
@@ -10939,16 +10826,10 @@ void DrawInGameMenu(float width, float height, bool closing = false) {
 	ImGui::PopFont();
 }
 
-#include "port/ds-menu-nativo.inc" // (menu-nativo) KYTY_MENU_NATIVO=1
-
 void DrawInGame(float width, float height) {
 	if (g_open.load()) g_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId); // (ds-pc-port42: the game's own frames, last frame's state)
 	MetricsPanel::Draw(width, height); // (ds-pc-port41) under the menu too
 	ChatUi::DrawToasts(width, height); // (chat1) a message or a friend connecting, top right
-	if (!g_open.load() && !Resume::SaveAndQuitActive() && MenuNativo::Visible()) { // (menu-nativo)
-		MenuNativo::Draw(width, height);
-		return;
-	}
 	if (g_open.load() && !Resume::SaveAndQuitActive()) {
 		DrawInGameMenu(width, height);
 		return;
@@ -10997,7 +10878,6 @@ void Presented() {
 		CloseSplash();
 	}
 	Resume::Presented(); // (ds-pc-port8) JUGAR after F2: the automatic Continue
-	MenuNativo::Tick();  // (menu-nativo) the game's menu state (KYTY_MENU_NATIVO=1; nothing when off)
 	Cheats::Tick();      // (trucos) each presented frame (DrawInGame runs only with the overlay up); work every 0.5 s
 	ChatUi::Start();     // (chat1) once: the chat's worker (messages and friends' notices in the game)
 }
@@ -11025,7 +10905,7 @@ const char* Title() {
 
 // (ds-pc-port43) The menu (not the Metricas panel alone): what may re-present the last frame on an idle vblank.
 bool MenuActive() {
-	return g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing() || MenuNativo::Shown();
+	return g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing();
 }
 const PortLive::Hooks kHooks {WindowCreated, OnEvent, Presented, WantsOverlay, Revision, DrawInGame, Title, MenuActive};
 
@@ -11038,7 +10918,6 @@ void InstallMenu(const Runtime& runtime) {
 	g_saved = runtime.launched;
 	g_edit  = runtime.launched;
 	ApplyLive(runtime.launched);
-	MenuNativo::InstallNative(); // (menu-nativo-ui) KYTY_MENU_NATIVO=1: the port's rows in the game's Options > Display
 	const bool        fixed = FixedFg(runtime.launched);
 	const std::string fg    = fixed ? std::string("amd-x2") : runtime.launched.framegen;
 	if (fg != "sin-fg" && !fg.empty()) {
@@ -11111,19 +10990,6 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 		win_w = static_cast<int>(win_w * k);
 		win_h = static_cast<int>(win_h * k);
 		flags |= SDL_WINDOW_RESIZABLE;
-	}
-	// (lanzador-ventana) lanzador_ventana=1 (F2 in the launcher): the launcher opens as the
-	// normal window F2 makes (85 % of the usable desktop), the game too (BuildLaunch: no --fullscreen).
-	if (!g_config_mode && settings->launcher_windowed) {
-		win_x = win_y = SDL_WINDOWPOS_CENTERED;
-		win_w = 1600;
-		win_h = 900;
-		if (SDL_Rect usable {}; SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 0 && usable.h > 0) {
-			const float k = std::min({1.0f, usable.w * 0.85f / win_w, usable.h * 0.85f / win_h});
-			win_w         = static_cast<int>(win_w * k);
-			win_h         = static_cast<int>(win_h * k);
-		}
-		flags = SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE;
 	}
 	SDL_Window*  window = SDL_CreateWindow("Demon's Souls", win_x, win_y, win_w, win_h, flags);
 	// (des-combo-1109) Direct3D 11 first (SDL2 picks Direct3D 9 by default on Windows: a D3D9 device in a borderless window
@@ -11261,11 +11127,8 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 			// (ds-pc-port52) F2 in the launcher (not the Configurador, not while a key binding waits): full screen borderless
 			// <-> a normal window with a title bar (moved, minimized and resized as any). The game's F2 menu is OnEvent's.
 			if (!g_config_mode && e.type == SDL_KEYDOWN && e.key.repeat == 0 && e.key.keysym.sym == SDLK_F2 && !g_kbm_capture.load()) {
-				// (lanzador-recuerda) The mode is settings.ini's pantalla_completa (was a static of this loop, forgotten
-				// at the game and at the next start): the game starts in the same mode, saved at once.
-				g_edit.launcher_windowed = !g_edit.launcher_windowed; // (lanzador-ventana) the launcher only
-				const bool windowed      = g_edit.launcher_windowed;
-				SaveChanged(/*now=*/true);
+				static bool windowed = false;
+				windowed             = !windowed;
 				SDL_Rect desk {}, usable {};
 				const bool has_desk = SDL_GetDisplayBounds(0, &desk) == 0 && desk.w > 0 && desk.h > 0;
 				if (windowed) {
@@ -11293,7 +11156,6 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 				std::fflush(stdout);
 				continue;
 			}
-			if (e.type == SDL_WINDOWEVENT && !g_config_mode && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) SaveChanged(true);
 			if (g_config_mode && e.type == SDL_KEYDOWN && e.key.repeat == 0) {
 				if (e.key.keysym.sym == SDLK_q || e.key.keysym.sym == SDLK_PAGEUP) Queue({Input::Tab, -1});
 				if (e.key.keysym.sym == SDLK_e || e.key.keysym.sym == SDLK_PAGEDOWN) Queue({Input::Tab, +1});
@@ -11312,7 +11174,6 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 				                                              IM_COL32(0, 0, 0, static_cast<int>(255.0f * (1.0f - Anim::EaseOut(t)))));
 		}
 		ImGui::Render();
-		if (!g_config_mode) SaveChanged(false); // (lanzador-recuerda) every change written as it is made, not only at JUGAR
 		SDL_RenderSetScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
 		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
 		SDL_RenderClear(renderer);

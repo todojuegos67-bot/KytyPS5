@@ -12,7 +12,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-#include "local/sim-cpus.h" // (sim-cpus)
 // La deteccion se compila solo donde se define CPU5_HIBRIDO_IMPL: al final de ds-settings.cpp (windows.h incluido
 // alli el ultimo, sin chocar con el resto del archivo; en Linux solo cuenta hilos).
 
@@ -41,16 +40,6 @@ Topologia Detectar() {
 	Topologia t;
 	t.hilos = static_cast<int>(std::thread::hardware_concurrency());
 #ifdef _WIN32
-	// (sim-cpus) KYTY_SIM_CPUS: only the simulated CPU's cores and threads.
-	KAFFINITY sim_mask = ~KAFFINITY {0};
-	if (const int sim = SimCpus::N(); sim != 0) {
-		DWORD_PTR own = 0, all = 0;
-		if (GetProcessAffinityMask(GetCurrentProcess(), &own, &all) != 0)
-			if (const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(all), sim); m != 0) {
-				sim_mask = static_cast<KAFFINITY>(m);
-				t.hilos  = sim;
-			}
-	}
 	DWORD len = 0;
 	(void)GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
 	if (len > 0) {
@@ -64,9 +53,7 @@ Topologia Detectar() {
 				if (info->Size == 0) break;
 				int th = 0;
 				for (WORD g = 0; g < info->Processor.GroupCount; g++)
-					for (KAFFINITY m = info->Processor.GroupMask[g].Mask & (g == 0 ? sim_mask : ~KAFFINITY {0}); m != 0; m >>= 1)
-						th += static_cast<int>(m & 1);
-				if (th == 0) { at += info->Size; continue; } // (sim-cpus: a core outside the simulated CPU)
+					for (KAFFINITY m = info->Processor.GroupMask[g].Mask; m != 0; m >>= 1) th += static_cast<int>(m & 1);
 				const int cls = info->Processor.EfficiencyClass;
 				cores.push_back({cls, th});
 				hi = cls > hi ? cls : hi;
@@ -90,13 +77,7 @@ Topologia Detectar() {
 }
 
 const Topologia& Get() {
-	// (sim-cpus) Again when KYTY_SIM_CPUS changes (the launcher's sim_cpu, set before the game starts).
-	static Topologia t;
-	static int       sim = -1;
-	if (const int now = SimCpus::N(); now != sim) {
-		sim = now;
-		t   = Detectar();
-	}
+	static const Topologia t = Detectar();
 	return t;
 }
 

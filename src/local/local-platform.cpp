@@ -1,9 +1,7 @@
 #include "local-platform.h"
 #include "guest-lazy-commit.h"
-#include "sim-cpus.h" // (sim-cpus)
 
 #include <algorithm>
-#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -1118,19 +1116,6 @@ void MakeCriticalThread() {
 	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 }
 
-bool AllocationOf(const void* p, uint64_t* base, uint64_t* size) {
-	MEMORY_BASIC_INFORMATION info {};
-	if (p == nullptr || VirtualQuery(p, &info, sizeof(info)) != sizeof(info) || info.AllocationBase == nullptr) return false;
-	const auto first = reinterpret_cast<uint64_t>(info.AllocationBase);
-	uint64_t   at    = first;
-	while (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info)) == sizeof(info) &&
-	       reinterpret_cast<uint64_t>(info.AllocationBase) == first && info.RegionSize != 0)
-		at = reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
-	*base = first;
-	*size = at - first;
-	return at > first;
-}
-
 // (ds-pc-port47) The CPU set ids of the CPUs in `mask` (group 0; 0: every CPU of the PC).
 static std::vector<ULONG> CpuSetIds(uint64_t mask) {
 	std::vector<ULONG> ids;
@@ -1153,40 +1138,8 @@ static std::vector<ULONG> CpuSetIds(uint64_t mask) {
 }
 
 uint32_t AllCpus() {
-	if (const int sim = SimCpus::N(); sim != 0) { // (sim-cpus: the simulated CPU's, as many as the mask holds)
-		DWORD_PTR process = 0, system = 0;
-		if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != 0) {
-			const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(system), sim);
-			if (m != 0) return static_cast<uint32_t>(std::popcount(m));
-		}
-	}
 	const DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
 	return n != 0 ? static_cast<uint32_t>(n) : std::max(1u, std::thread::hardware_concurrency());
-}
-
-uint32_t PhysicalCoresInAffinity() {
-	DWORD_PTR process = 0, system = 0;
-	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) == 0) process = ~static_cast<DWORD_PTR>(0);
-	DWORD len = 0;
-	(void)GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-	if (len == 0) return 0;
-	std::vector<char> buffer(len);
-	if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
-	                                      reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &len))
-		return 0;
-	uint32_t cores = 0;
-	for (DWORD at = 0; at < len;) {
-		const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + at);
-		if (info->Size == 0) break;
-		for (WORD g = 0; g < info->Processor.GroupCount; g++) {
-			if (info->Processor.GroupMask[g].Group == 0 && (info->Processor.GroupMask[g].Mask & process) != 0) {
-				cores++;
-				break;
-			}
-		}
-		at += info->Size;
-	}
-	return cores;
 }
 
 void ApplyGameCpus() {
@@ -1194,15 +1147,6 @@ void ApplyGameCpus() {
 	if (list == nullptr || *list == '\0') return;
 	DWORD_PTR process = 0, system = 0;
 	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) == 0) return;
-	if (const int sim = SimCpus::N(); sim != 0) { // (sim-cpus: never wider than the simulated CPU)
-		if (const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(system), sim); m != 0) {
-			system = static_cast<DWORD_PTR>(m);
-			(void)SetProcessAffinityMask(GetCurrentProcess(), system);
-			std::printf("[sim-cpus] KYTY_SIM_CPUS=%d: proceso en la mascara 0x%llx (%u nucleos fisicos)\n", sim,
-			            static_cast<unsigned long long>(m), PhysicalCoresInAffinity());
-			std::fflush(stdout);
-		}
-	}
 	const uint64_t game = CpuListMask(list) & system;
 	if (game == 0) return;
 	const auto ids = CpuSetIds(game);
@@ -1215,69 +1159,9 @@ void ApplyGameCpus() {
 	std::fflush(stdout);
 }
 
-// (sim-cpus-ab) The process on every CPU (`wide`) or back on the simulated CPU's (KYTY_SIM_CPUS), with the game's
-// default CPU sets (KYTY_GAME_CPUS) cut the same way. The pools keep the size they were made with.
-void SimCpusWide(bool wide) {
-	const int sim = SimCpus::N();
-	if (sim == 0) return;
-	DWORD_PTR process = 0, system = 0;
-	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) == 0) return;
-	const uint64_t mask = wide ? static_cast<uint64_t>(system) : SimCpus::MaskFrom(static_cast<uint64_t>(system), sim);
-	if (mask == 0) return;
-	(void)SetProcessAffinityMask(GetCurrentProcess(), static_cast<DWORD_PTR>(mask));
-	const char*    list = std::getenv("KYTY_GAME_CPUS");
-	const uint64_t game = (list != nullptr && *list != '\0' ? CpuListMask(list) : mask) & mask;
-	const auto     ids  = CpuSetIds(game != 0 ? game : mask);
-	if (!ids.empty()) (void)SetProcessDefaultCpuSets(GetCurrentProcess(), ids.data(), static_cast<ULONG>(ids.size()));
-}
-
-// (intel-hibrido) Hybrid Intel (12th-14th gen, Core Ultra: one L3, no KYTY_GAME_CPUS): the shader workers' preferred CPUs
-// are the E-cores (a soft CPU set: they still spill onto the P-cores when the E-cores are busy), so the ~8-20 translators
-// leave the P-cores to the render, recording and game threads. No E-cores (every Ryzen, non-hybrid Intel): every CPU, as
-// before. KYTY_WORKERS_ECORE=0: every CPU.
-static std::vector<ULONG> ShaderWorkerCpuSets() {
-	const char* sw = std::getenv("KYTY_WORKERS_ECORE");
-	if (sw == nullptr || sw[0] != '0') {
-		DWORD_PTR process = 0, system = 0;
-		const uint64_t perf = PerformanceCpuMask();
-		if (perf != 0 && GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != 0) {
-			const uint64_t eff = static_cast<uint64_t>(process) & ~perf;
-			if (eff != 0 && (static_cast<uint64_t>(process) & perf) != 0) {
-				auto ids = CpuSetIds(eff);
-				if (!ids.empty()) return ids;
-			}
-		}
-	}
-	return CpuSetIds(0);
-}
-
-// (intel-hibrido2) A critical guest thread (the game's MainThread, the thread calling the AGC submit, FUN_01d09fb0;
-// the "RADSS Thread" that calls sceAudioOutOutput, FUN_01e4b9d0) prefers the performance cores: a soft CPU set, only on a
-// hybrid CPU (E-cores in the process's mask). Every Ryzen and non-hybrid Intel: nothing. KYTY_CRIT_PCORE=0: off.
-// Returns true when applied.
-bool PreferPerformanceCores(const char* what) {
-	static const std::vector<ULONG> ids = [] {
-		std::vector<ULONG> r;
-		const char* sw = std::getenv("KYTY_CRIT_PCORE");
-		if (sw != nullptr && sw[0] == '0') return r;
-		DWORD_PTR process = 0, system = 0;
-		const uint64_t perf = PerformanceCpuMask();
-		if (perf == 0 || GetProcessAffinityMask(GetCurrentProcess(), &process, &system) == 0) return r;
-		const uint64_t p = static_cast<uint64_t>(process) & perf;
-		if (p == 0 || (static_cast<uint64_t>(process) & ~perf) == 0) return r; // not hybrid
-		return CpuSetIds(p);
-	}();
-	if (ids.empty()) return false;
-	const bool ok = SetThreadSelectedCpuSets(GetCurrentThread(), ids.data(), static_cast<ULONG>(ids.size())) != 0;
-	std::printf("[intel-hibrido] %s (tid %lu): preferencia nucleos P (%zu CPUs)%s\n", what != nullptr ? what : "?", GetCurrentThreadId(),
-	            ids.size(), ok ? "" : " FALLO");
-	std::fflush(stdout);
-	return ok;
-}
-
 void MakeShaderWorkerThread() {
 	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-	static const std::vector<ULONG> all = ShaderWorkerCpuSets();
+	static const std::vector<ULONG> all = CpuSetIds(0);
 	if (!all.empty()) (void)SetThreadSelectedCpuSets(GetCurrentThread(), all.data(), static_cast<ULONG>(all.size()));
 	DWORD_PTR process = 0, system = 0;
 	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != 0) (void)SetThreadAffinityMask(GetCurrentThread(), process);
@@ -2197,18 +2081,13 @@ CommitUse SystemCommit() {
 	return {static_cast<uint64_t>(info.CommitTotal) * info.PageSize, static_cast<uint64_t>(info.CommitLimit) * info.PageSize};
 }
 
-static std::atomic<uint64_t> g_ram_ballast_bytes {0}; // (sim-ram2)
 MemoryUse ProcessMemory() {
 	PROCESS_MEMORY_COUNTERS_EX counters {};
 	counters.cb = sizeof(counters);
 	if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
 	                            sizeof(counters)) == 0)
 		return {};
-	// (sim-ram2) Log 20261129-212220-660: 16 GB simulated on 64 GB, 48640 MiB of ballast counted as the game's
-	// (private 50646, working set 50307 MiB) -> "RAM simulada agotada" at start. The ballast is left out here.
-	const uint64_t ballast = g_ram_ballast_bytes.load(std::memory_order_relaxed);
-	const uint64_t priv    = counters.PrivateUsage, ws = counters.WorkingSetSize;
-	return {priv - std::min<uint64_t>(priv, ballast), ws - std::min<uint64_t>(ws, ballast)};
+	return {counters.PrivateUsage, counters.WorkingSetSize};
 }
 
 // Tagged commit (local-platform.h MemoryTag): totals per tag, and the live C++ new blocks of 1 MiB or more (in
@@ -2235,22 +2114,6 @@ inline size_t Hash(uint64_t address) {
 
 static std::atomic<uint64_t> g_simulation_ballast {0};
 void SetSimulationBallast(uint64_t bytes) { g_simulation_ballast = bytes; }
-void SetRamBallast(uint64_t bytes) { g_ram_ballast_bytes = bytes; }
-uint64_t RamBallastBytes() { return g_ram_ballast_bytes.load(std::memory_order_relaxed); }
-static std::atomic<uint64_t> g_ram_ballast_blocks[1024] {}; // (sim-ram3: at most 256 GiB in 256 MiB blocks)
-static std::atomic<uint32_t> g_ram_ballast_block_count {0};
-void RegisterRamBallastBlock(uint64_t base) {
-	const uint32_t i = g_ram_ballast_block_count.load(std::memory_order_relaxed);
-	if (i >= 1024) return;
-	g_ram_ballast_blocks[i].store(base, std::memory_order_relaxed);
-	g_ram_ballast_block_count.store(i + 1, std::memory_order_release);
-}
-bool IsRamBallast(uint64_t allocation_base) {
-	const uint32_t n = g_ram_ballast_block_count.load(std::memory_order_acquire);
-	for (uint32_t i = 0; i < n; i++)
-		if (g_ram_ballast_blocks[i].load(std::memory_order_relaxed) == allocation_base) return true;
-	return false;
-}
 uint64_t SimulationBallast() { return g_simulation_ballast.load(); }
 
 bool MemoryTagsEnabled() {
@@ -2911,20 +2774,10 @@ void ResidentSettle(uint64_t scene_generation, uint32_t frame_kind, int64_t fram
 	// (ram-carga4, idea del usuario 11-27) While the load screen / fog is up (no 3D view for 1 s or more) a hitch is not
 	// seen: the RAM goes back there, in 256 MiB steps 20 ms apart, down to n + 512 MiB (the 8 GB minimum is no longer put
 	// back on a load). In 3D only the 64 MiB steps when RAM is short.
-	// (ram-presion, KYTY_RAM_CARGA_PRESION=1; 0 por defecto = como antes) Los dos recortes sin presion (carga/niebla y
-	// carga terminada) solo con RAM disponible < 2 GiB: con el consumo actual un PC de 16 GB juega con >2 GB libres y
-	// recortar a 5 GB entonces solo trae faltas de pagina. El de "poca RAM libre en 3D" (< 1 GiB) sigue igual.
-	static const bool presion = [] {
-		const char* v = std::getenv("KYTY_RAM_CARGA_PRESION");
-		const bool  on = v != nullptr && v[0] == '1';
-		if (on) std::printf("[ram-carga] KYTY_RAM_CARGA_PRESION=1: recortes de carga solo con < 2048 MiB disponibles\n");
-		return on;
-	}();
-	const bool short_ram = !presion || AvailablePhysicalMemory() < (2048ull << 20u);
 	if (!settled) {
 		if (frame_kind != 1) settled_for = ~0ull; // (a loading screen on the same map, e.g. a death: settled again after it)
 		if (frame_kind == 2 && frame_seconds >= 1) {
-			if (short_ram && ProcessMemory().working_set > ((low_mb + 512 + 256) << 20u)) glide("carga/niebla (sin vista 3D)", false, 256, 20);
+			if (ProcessMemory().working_set > ((low_mb + 512 + 256) << 20u)) glide("carga/niebla (sin vista 3D)", false, 256, 20);
 			return;
 		}
 		if (frame_kind == 1 && AvailablePhysicalMemory() < (1024ull << 20u) &&
@@ -2937,7 +2790,6 @@ void ResidentSettle(uint64_t scene_generation, uint32_t frame_kind, int64_t fram
 			glide("poca RAM libre en 3D", true, 64, 100);
 		return;
 	}
-	if (!short_ram) return; // (ram-presion: carga terminada sin presion: nada; se vuelve a mirar cada segundo)
 	settled_for = generation;
 	t_run.fetch_add(1, std::memory_order_acq_rel); // (a pressure glide hands over: the settled one goes to the goal)
 	t_busy.store(0, std::memory_order_release);
@@ -3480,10 +3332,6 @@ bool CurrentThreadStack(uint64_t* low, uint64_t* high) {
 	return found;
 }
 
-bool PreferPerformanceCores(const char*) {
-	return false;
-}
-
 void AvoidCpuList(const char* avoid_cpus) {
 	cpu_set_t set;
 	if (const auto avoid = CpuListMask(avoid_cpus); avoid != 0 && sched_getaffinity(0, sizeof(set), &set) == 0) {
@@ -3499,16 +3347,10 @@ void MakeBackgroundThread(const char* avoid_cpus) {
 }
 
 void MakeCriticalThread() {}
-bool AllocationOf(const void*, uint64_t*, uint64_t*) { return false; }
 
 uint32_t AllCpus() {
 	return std::max(1u, std::thread::hardware_concurrency());
 }
-
-uint32_t PhysicalCoresInAffinity() {
-	return std::max(1u, std::thread::hardware_concurrency() / 2u);
-}
-void SimCpusWide(bool) {}
 void ApplyGameCpus() {}
 void MakeShaderWorkerThread() {
 	MakeBackgroundThread(nullptr);
@@ -3641,10 +3483,6 @@ bool TrimWorkingSetTo(uint64_t, uint64_t) { return false; }
 void ResidentSettle(uint64_t, uint32_t, int64_t) {}
 void StartMemoryBreakdown() {}
 void SetSimulationBallast(uint64_t) {}
-void SetRamBallast(uint64_t) {}
-uint64_t RamBallastBytes() { return 0; }
-void RegisterRamBallastBlock(uint64_t) {}
-bool IsRamBallast(uint64_t) { return false; }
 uint64_t SimulationBallast() { return 0; }
 bool MemoryTagsEnabled() { return false; }
 void MemoryTagAdd(int, int64_t, int64_t) {}

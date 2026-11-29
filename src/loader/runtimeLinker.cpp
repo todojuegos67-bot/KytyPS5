@@ -919,18 +919,6 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 				}
 			}
 			TechoFaltas::Note(info->access_violation_vaddr, cycles, site, sampled);
-			// (lect-sitio) Every read fault (1-2 a frame) with its site, not 1 in 4.
-			if (TechoFaltas::t_via == TechoFaltas::VLectura && g_faulting_linker != nullptr) {
-				uint64_t lsite = 0;
-				if (const auto* p = g_faulting_linker->FindProgramByAddr(info->exception_address); p != nullptr)
-					lsite = info->exception_address - p->base_vaddr + 1u;
-				else if (info->rsp != 0)
-					if (const uint64_t ret = *reinterpret_cast<const uint64_t*>(info->rsp); const auto* q = g_faulting_linker->FindProgramByAddr(ret))
-						lsite = ret - q->base_vaddr + 1u;
-				TechoFaltas::NoteLectura(lsite, info->access_violation_vaddr, cycles,
-				                         TechoFaltas::g_sync_turn.load(std::memory_order_relaxed) - TechoFaltas::t_lect_turn0);
-				TechoFaltas::t_lect_fine = TechoFaltas::t_lect_page = -1;
-			}
 		}
 		if (gpu_fault_handled) {
 			LiveTrace::Event(LiveTrace::FaultDone, access == GpuAccess::Write ? 1 : 0, info->access_violation_vaddr);

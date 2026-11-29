@@ -612,18 +612,6 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, b
 	    BytesPerSample(port->format) * output_channels * port->samples_num;
 
 	// [volumen-general] The launcher's master volume, with a peak limiter (100 %: untouched).
-	{
-		// (vol-log) Each change of the gain applied (and the first one): where it came from and how much the limiter took.
-		static std::atomic<float> logged {-1.0f};
-		const float               g = VolumenGeneral::Gain();
-		if (g != logged.exchange(g)) {
-			const float live = PortLive::volumen.load(std::memory_order_relaxed);
-			const char* env  = std::getenv("KYTY_VOLUMEN_GENERAL");
-			std::printf("[volumen-general] ganancia aplicada %.0f %% (fuente: %s; KYTY_VOLUMEN_GENERAL=%s), limitador a -1 dBFS\n",
-			            g * 100.0f, live > 0.0f ? "en vivo (lanzador/menu)" : "KYTY_VOLUMEN_GENERAL", env != nullptr ? env : "(sin poner)");
-			std::fflush(stdout);
-		}
-	}
 	if (const float master = VolumenGeneral::Gain(); master != 1.0f && output_channels > 0) {
 		if (prepared_data != prepared_buffer.data()) {
 			prepared_buffer.assign(static_cast<const uint8_t*>(prepared_data),

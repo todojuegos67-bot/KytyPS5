@@ -1,4 +1,3 @@
-#include "local/cmd-mem.h" // (cmd-mem) counts for [ram-commit]
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include "common/assert.h"
@@ -76,7 +75,6 @@ CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemap
 	                          vk::CommandPoolCreateFlagBits::eResetCommandBuffer;
 	const auto result       = graphics.device.createCommandPool(&create, nullptr, &m_pool);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || m_pool == nullptr);
-	CmdMem::g_pools.fetch_add(1, std::memory_order_relaxed);
 }
 
 CommandScheduler::CommandPool::~CommandPool() {
@@ -94,8 +92,6 @@ size_t CommandScheduler::CommandPool::Grow() {
 	allocate.commandBufferCount = static_cast<uint32_t>(GrowStep);
 	EXIT_IF(m_graphics.device.allocateCommandBuffers(&allocate, m_buffers.data() + first) !=
 	        vk::Result::eSuccess);
-	CmdMem::g_buffers.fetch_add(static_cast<int64_t>(GrowStep), std::memory_order_relaxed);
-	CmdMem::g_main_buffers.fetch_add(static_cast<int64_t>(GrowStep), std::memory_order_relaxed);
 	return first;
 }
 
@@ -915,7 +911,6 @@ std::unique_ptr<CommandScheduler::Recorder> CommandScheduler::CreateRecorder() {
 	create.queueFamilyIndex = m_graphics.queue_family;
 	create.flags = vk::CommandPoolCreateFlagBits::eTransient | vk::CommandPoolCreateFlagBits::eResetCommandBuffer;
 	EXIT_NOT_IMPLEMENTED(m_graphics.device.createCommandPool(&create, nullptr, &recorder->pool) != vk::Result::eSuccess);
-	CmdMem::g_pools.fetch_add(1, std::memory_order_relaxed);
 	recorder->command = std::unique_ptr<CommandBuffer>(new CommandBuffer(*this));
 	return recorder;
 }
@@ -925,8 +920,6 @@ void CommandScheduler::DestroyRecorder(std::unique_ptr<Recorder> recorder) {
 	for (const auto& [buffer, tick]: recorder->buffers)
 		if (tick != UINT64_MAX && tick != 0) m_master.Wait(tick);
 	m_graphics.device.destroyCommandPool(recorder->pool, nullptr);
-	CmdMem::g_pools.fetch_sub(1, std::memory_order_relaxed);
-	CmdMem::g_buffers.fetch_sub(static_cast<int64_t>(recorder->buffers.size()), std::memory_order_relaxed);
 }
 
 void CommandScheduler::SetThreadRecorder(Recorder* recorder) noexcept {
@@ -964,7 +957,6 @@ void CommandScheduler::BeginRecording(Recorder& recorder, HW::Context& registers
 		vk::CommandBuffer buffer;
 		EXIT_NOT_IMPLEMENTED(m_graphics.device.allocateCommandBuffers(&allocate, &buffer) != vk::Result::eSuccess);
 		recorder.buffers.emplace_back(buffer, 0);
-		CmdMem::g_buffers.fetch_add(1, std::memory_order_relaxed);
 	}
 	recorder.buffers[index].second = UINT64_MAX;
 	recorder.open                  = index;

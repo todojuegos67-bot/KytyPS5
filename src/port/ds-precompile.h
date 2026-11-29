@@ -61,9 +61,6 @@ struct View {
 	long long eta_s       = -1;
 	int       resumed_pct = 0;
 	bool      waiting_mem = false;
-	// (precomp-ui1) The work done, 0..1: a shard split in two (exit 3) counts half each, so the percent never stalls while
-	// the parts counter grows (done / total moved together with every split).
-	double    progress    = 0.0;
 };
 View State();
 

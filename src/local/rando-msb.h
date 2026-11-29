@@ -415,7 +415,7 @@ inline bool CrossWorldsOn() {
 	static const bool on = [] {
 		const char* c = std::getenv("KYTY_DS_RANDOMIZER_CROSS");
 		if (Enabled() && c != nullptr && std::strcmp(c, "1") == 0) {
-			std::printf("[rando] fase 2 antigua (BuildCross3) apagada; los enemigos de otros mundos van por la mezcla (MUNDOS SI)\n");
+			std::printf("[rando] enemigos de otros mundos: pedido pero apagado (por ahora solo Boletaria, mismo mapa)\n");
 			std::fflush(stdout);
 		}
 		return false;

@@ -1,4 +1,3 @@
-#include "local/flip-espera.h" // (flip-espera, KYTY_TECHO)
 #include "local/tej-lag.h" // (tej-sinmutex)
 #include "local/techo-faltas.h" // (sync1, KYTY_TECHO)
 #include "local/skip-shader.h"
@@ -415,27 +414,8 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 	std::atomic<uint32_t> state {0};
 	// (sync1, KYTY_TECHO: measurement only) the caller's wait for its turn vs the command's own run, game threads.
 	const uint64_t sync_t0 = Techo::On() ? __rdtsc() : 0;
-	// (turno1, KYTY_TECHO: measurement only) What the GPU thread was in while this command waited for its turn: its
-	// waits for the upload worker and for the recording worker (both block it outside the packet loop, where no command
-	// is served) and the rest (packets, submit, present).
-	const int64_t up0  = sync_t0 != 0 ? LiveCensus::g_upload_wait_ns.load(std::memory_order_relaxed) : 0;
-	const int64_t rec0 = sync_t0 != 0 ? LiveCensus::g_waits_ns[LiveCensus::WaitRecord] : 0;
-	// (turno2) What the GPU thread's census scopes took meanwhile (cycles; read racily from this thread, measurement only):
-	// whole submissions, and in them dispatches, draws, native XPR draws.
-	using LK = LiveCensus::Kind;
-	const auto kc = [](LK k) { return reinterpret_cast<const volatile uint64_t&>(LiveCensus::g_kind_cycles[k]); };
-	const uint64_t k0[4] = {sync_t0 != 0 ? kc(LK::Submission) : 0, sync_t0 != 0 ? kc(LK::Dispatch) : 0, sync_t0 != 0 ? kc(LK::Draw) : 0,
-	                        sync_t0 != 0 ? kc(LK::NativeXpr) : 0};
-	SendCommand([operation = std::move(command), &state, sync_t0, up0, rec0, k0, kc]() mutable {
+	SendCommand([operation = std::move(command), &state, sync_t0]() mutable {
 		const uint64_t run0 = sync_t0 != 0 ? __rdtsc() : 0;
-		if (sync_t0 != 0) {
-			const LK kinds[4] = {LK::Submission, LK::Dispatch, LK::Draw, LK::NativeXpr};
-			for (int i = 0; i < 4; ++i) TechoFaltas::g_turn_kind[i].fetch_add(kc(kinds[i]) - k0[i], std::memory_order_relaxed);
-			TechoFaltas::g_turn_upload_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, LiveCensus::g_upload_wait_ns.load(std::memory_order_relaxed) - up0)), std::memory_order_relaxed);
-			TechoFaltas::g_turn_record_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, LiveCensus::g_waits_ns[LiveCensus::WaitRecord] - rec0)), std::memory_order_relaxed);
-			const uint64_t turn = run0 - sync_t0;
-			for (uint64_t m = TechoFaltas::g_turn_max.load(std::memory_order_relaxed); turn > m && !TechoFaltas::g_turn_max.compare_exchange_weak(m, turn);) {}
-		}
 		operation();
 		if (sync_t0 != 0) {
 			const uint64_t run1 = __rdtsc();
@@ -4663,13 +4643,10 @@ bool CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 }
 
 void CommandProcessor::WaitFlipDone(uint32_t video_out_handle, uint32_t display_buffer_index) {
-	FlipEspera::Clock clock; // (flip-espera, solo TECHO)
 	BufferFlush();
-	const uint64_t flush_us = clock.on ? clock.Lap() : 0;
 
 	m_renderer.GetVideoOut().WaitFlipDone(static_cast<int>(video_out_handle),
 	                                      static_cast<int>(display_buffer_index));
-	if (clock.on) FlipEspera::Note(flush_us, clock.Lap());
 }
 
 // (parpadeo7) KYTY_PARPADEO7=1 (local/parpadeo7.h): a label written with 1 as data. When it is an XPR culling label of a

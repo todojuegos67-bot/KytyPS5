@@ -232,14 +232,8 @@ inline size_t EnvSize(const char* name, size_t fallback) {
 	const char* value = std::getenv(name);
 	return value != nullptr && *value != 0 ? static_cast<size_t>(std::strtoull(value, nullptr, 10)) : fallback;
 }
-// (hilos-modestos, 11-29) Default 3 (was 1). Logs 20261129 18:33-18:55 (8 sessions, 9950X3D): with ONE session kept
-// the warm made 1257-1606 recipes, as much as the session before happened to bind; after the shortest (1257 recipes,
-// log 185548-622) the render thread made 181 compute pipelines itself while playing, 228 ms (1.26 ms each, up to 17 ms
-// in one frame, compute_pipeline_us of the SLOW Frame lines), against 0-100 after the longer ones. The union of the last
-// 3 keeps what one short session forgets; its cost, measured on those runs: ~0.7 MiB of driver RAM per extra pipeline
-// warmed ((2593-2404) MiB / (948-685) pipelines). KYTY_TIRON6_USADOS_SESIONES=1: as before.
 inline size_t Sessions() {
-	static const size_t n = std::max<size_t>(1, std::min<size_t>(16, EnvSize("KYTY_TIRON6_USADOS_SESIONES", 3)));
+	static const size_t n = std::max<size_t>(1, std::min<size_t>(16, EnvSize("KYTY_TIRON6_USADOS_SESIONES", 1)));
 	return n;
 }
 inline size_t UsedSessionMin() {

@@ -19,7 +19,6 @@
 #include "graphics/presentation/videoOut.h"
 #include "local/f0-measure.h" // (esperas, KYTY_ESPERAS: the game thread's file calls)
 #include "local/rando-msb.h" // (randomizer)
-#include "local/menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1: the port's rows in the game's Options
 #include "local/golpes.h"    // (golpes) KYTY_TECHO=1
 #include "local/soft-release.h"
 #include "local/tiron4-counters.h" // (tiron4)
@@ -636,8 +635,6 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 					open_name = std::move(copy);
 				} else if (auto args = Loader::GameArgs::RedirectRead(file->real_name); !args.empty()) {
 					open_name = std::move(args);
-				} else if (auto ui = MenuNativoUi::RedirectRead(file->real_name); !ui.empty()) { // (menu-nativo-ui)
-					open_name = std::move(ui);
 				} else if (RandoMsb::CrossOn()) { // (randomizer, fase 2: el MSB con enemigos de otros mundos)
 					if (auto cross = RandoMsb::RedirectRead(Common::PathToString(file->real_name), 0); !cross.empty()) {
 						open_name = std::move(cross);
@@ -1151,7 +1148,6 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 		// Debug warp and game console variables: a read gets a copy of another size (KernelOpen).
 		auto redirected = Loader::DemonsSoulsWarp::RedirectedSize(real_file_name);
 		if (!redirected) redirected = Loader::GameArgs::RedirectedSize(real_file_name);
-		if (!redirected) redirected = MenuNativoUi::RedirectedSize(real_file_name); // (menu-nativo-ui)
 		if (!redirected && RandoMsb::CrossOn()) redirected = RandoMsb::RedirectedSize(Common::PathToString(real_file_name));
 		stat.st_size = static_cast<int64_t>(redirected ? *redirected : info->size);
 		stat.st_blksize = 512;

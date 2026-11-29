@@ -65,7 +65,6 @@ inline bool On() {
 struct Item {
 	uint64_t tex;
 	int64_t  t_us;
-	uint32_t tries = 0; // (tex-ant2) reintentos de una base 0
 };
 inline std::mutex&        QMutex() { static std::mutex m; return m; }
 inline std::vector<Item>& Queue() { static std::vector<Item> q; return q; }
@@ -136,52 +135,14 @@ inline void Enqueue(uint64_t tex) {
 }
 
 // Lee el T# (8 dwords) de una CTexture si la memoria es legible y su base cae en VirtualMemo.
-// (tex-ant-log) Por que un T# no es legible: puntero no legible, o base fuera de VirtualMemo (y la ultima base asi).
-inline std::atomic<uint64_t> c_rt_ptr {0}, c_rt_range {0}, c_rt_zero {0}, g_rt_last_base {0}, g_rt_last_tex {0};
 inline bool ReadTSharp(uint64_t tex, uint32_t out[8]) {
 #if KYTY_TEXANT_HOOKS
-	if (IsBadReadPtr(reinterpret_cast<const void*>(tex + 0xbc), 0x20) != 0) {
-		c_rt_ptr.fetch_add(1, std::memory_order_relaxed);
-		g_rt_last_tex.store(tex, std::memory_order_relaxed);
-		return false;
-	}
+	if (IsBadReadPtr(reinterpret_cast<const void*>(tex + 0xbc), 0x20) != 0) return false;
 #endif
 	std::memcpy(out, reinterpret_cast<const void*>(tex + 0xbc), 32);
 	const uint64_t base = ((static_cast<uint64_t>(out[1] & 0xffu) << 32u) | out[0]) << 8u;
-	const bool     ok   = base >= kVmBegin && base < kVmEnd;
-	if (!ok) {
-		(base == 0 ? c_rt_zero : c_rt_range).fetch_add(1, std::memory_order_relaxed);
-		g_rt_last_base.store(base, std::memory_order_relaxed);
-		g_rt_last_tex.store(tex, std::memory_order_relaxed);
-	}
-	return ok;
+	return base >= kVmBegin && base < kVmEnd;
 }
-// (tex-ant2, KYTY_TEX_ANT2) Como ReadTSharp para el vaciado: `zero` = la base aun no esta escrita (se reintenta); acepta
-// tambien una base en el resto de la memoria del juego.
-inline bool ReadTSharpAny(uint64_t tex, uint32_t out[8], bool* zero) {
-	*zero = false;
-#if KYTY_TEXANT_HOOKS
-	if (IsBadReadPtr(reinterpret_cast<const void*>(tex + 0xbc), 0x20) != 0) {
-		c_rt_ptr.fetch_add(1, std::memory_order_relaxed);
-		return false;
-	}
-#endif
-	std::memcpy(out, reinterpret_cast<const void*>(tex + 0xbc), 32);
-	const uint64_t base = ((static_cast<uint64_t>(out[1] & 0xffu) << 32u) | out[0]) << 8u;
-	if (base == 0) {
-		*zero = true;
-		c_rt_zero.fetch_add(1, std::memory_order_relaxed);
-		return false;
-	}
-	if (base < 0x0200000000ull || base >= kVmEnd) {
-		c_rt_range.fetch_add(1, std::memory_order_relaxed);
-		g_rt_last_base.store(base, std::memory_order_relaxed);
-		g_rt_last_tex.store(tex, std::memory_order_relaxed);
-		return false;
-	}
-	return true;
-}
-
 
 #if KYTY_TEXANT_HOOKS
 inline std::vector<uint64_t>& RetStack() {
@@ -445,12 +406,6 @@ inline void MaybeLog() {
 	            static_cast<unsigned long long>(c_calls_chunk.load()), static_cast<unsigned long long>(c_chunk_enq.load()),
 	            static_cast<unsigned long long>(c_skip_same.load()),
 	            static_cast<double>(c_render_us.load()) / 1000.0, g_disabled.load() ? " [desactivada]" : "");
-	std::printf("[anticipada] no legibles por: puntero %llu, base 0 %llu, base fuera de VirtualMemo %llu (ultima base 0x%llx de "
-	            "CTexture 0x%llx; VirtualMemo 0x%llx-0x%llx)\n",
-	            static_cast<unsigned long long>(c_rt_ptr.load()), static_cast<unsigned long long>(c_rt_zero.load()),
-	            static_cast<unsigned long long>(c_rt_range.load()), static_cast<unsigned long long>(g_rt_last_base.load()),
-	            static_cast<unsigned long long>(g_rt_last_tex.load()), static_cast<unsigned long long>(kVmBegin),
-	            static_cast<unsigned long long>(kVmEnd));
 	std::printf("[solo-gpu] texturas marcadas (creadas de antemano y usadas por el draw) %llu; consultas del offload %llu, aceptadas %llu (RAM liberada y re-descargas: linea \"Native texture offload (30 s\")%s\n",
 	            static_cast<unsigned long long>(c_solo_marked.load()), static_cast<unsigned long long>(c_solo_checked.load()),
 	            static_cast<unsigned long long>(c_solo_yes.load()), SoloGpu() ? "" : " [apagado]");

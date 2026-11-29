@@ -1,7 +1,6 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_H_
 
-#include "local/espera-giro.h" // (espera-giro)
 #include "lane-sync.h"
 #include "common/assert.h"
 #include "common/slotVector.h"
@@ -415,7 +414,7 @@ public:
 	// speculative translation's thread reads it under (SpeculativeEntry).
 	struct StateLock {
 		explicit StateLock(const Image& owner) noexcept: image(owner) {
-			for (uint32_t v = 0; image.state_busy.exchange(true, std::memory_order_acquire);) EsperaGiro::Paso(v); // (espera-giro)
+			while (image.state_busy.exchange(true, std::memory_order_acquire)) _mm_pause();
 		}
 		~StateLock() { image.state_busy.store(false, std::memory_order_release); }
 		KYTY_CLASS_NO_COPY(StateLock);

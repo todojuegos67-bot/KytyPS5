@@ -31,8 +31,8 @@ namespace Golpes {
 
 inline bool On() {
 	static const bool on = [] {
-		const char* t = std::getenv("KYTY_GOLPES"); // (golpes3) apagado por defecto (gancho en el codigo del juego); =1 lo enciende
-		return t != nullptr && t[0] == '1';
+		const char* t = std::getenv("KYTY_GOLPES"); // (golpes2) siempre encendido; KYTY_GOLPES=0 lo apaga
+		return !(t != nullptr && t[0] == '0');
 	}();
 	return on;
 }
