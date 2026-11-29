@@ -1,7 +1,7 @@
 #include "vulkan-recording.h"
 #include "local/spin-tiempo.h"
 #include "spin-gate.h"
-#include "hilo-prio.h" // (hilo-prio: KYTY_HILO_PRIO) // (rec-gate: the recording worker's spin under the spin gate)
+// (rec-gate: the recording worker's spin under the spin gate)
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "live-census.h"
 #include "live-counters.h"
@@ -268,7 +268,6 @@ private:
     void Run() {
         executing = this;
         LocalPlatform::SetThreadName("Kyty.Record");
-        HiloPrio::Register(false); // (hilo-prio)
         KeepAffinity();
         uint64_t current = 0;
         for (;;) {

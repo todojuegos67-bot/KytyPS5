@@ -21,7 +21,6 @@ void NativeWindowRun(const void* guest, uint64_t size, void (*access)(void*), vo
 #include "local-platform.h"
 #include "parallel-pages.h"
 #include "spin-gate.h"
-#include "hilo-prio.h" // (hilo-prio: KYTY_HILO_PRIO)
 #include "spin-tiempo.h" // (spin-tiempo: KYTY_SPIN_TIEMPO)
 
 #include <algorithm>
@@ -213,6 +212,9 @@ public:
 		// threads starved behind them, frames of 100-500 ms with the render thread idle (1-1, 1% lows 25-45 -> 7-13 fps;
 		// at normal priority the lows as without the help, +4% fps). (The Steam Deck build keeps the render thread's core
 		// for it alone, KYTY_RENDER_CORE: nothing of the game's runs there.)
+		// (hilo-prio, 11-29, DESCARTADO) Kyty.Upload y Kyty.Record en ABOVE_NORMAL, A/B con 8 CPUs simuladas (log
+		// 20261129-213937-383): B render 44.3 y 76.6 ms/fot (13-22 fps) frente a A 22.7-26.3, native draws 62 ms (xpr 0 58
+		// ms), 482 fotogramas >25 ms. Estos workers por encima del juego ahogan a sus hilos: se quedan en NORMAL.
 		std::optional<LocalPlatform::NormalPriority> normal;
 		for (int spin = 0; m_done.load(std::memory_order_acquire) < sequence;) {
 			if (m_process.try_lock()) {
@@ -263,7 +265,6 @@ private:
 
 	void Run() {
 		LocalPlatform::SetThreadName("Kyty.Upload");
-		HiloPrio::Register(true); // (hilo-prio)
 		t_worker               = true;
 		Raiz::t_upload_thread  = true; // (raiz9: the "[raiz]" line's PROTECT COST, upload threads)
 		// Created by the render thread: do not inherit its dedicated CPU.

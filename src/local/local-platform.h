@@ -118,8 +118,6 @@ bool PreferPerformanceCores(const char* what);
 // (ds-pc-port44) Another thread of the process (ThreadId) at normal priority (`normal`) or below it again: a background
 // worker the render thread waits for (Windows; elsewhere nothing).
 void SetThreadNormalPriority(uint32_t thread_id, bool normal);
-// (hilo-prio) Another thread of the process (ThreadId) at ABOVE_NORMAL (`above`) or NORMAL. Linux: nothing.
-void SetThreadAboveNormal(uint32_t thread_id, bool above);
 
 // The refresh rate in Hz of the display a window is on (its HWND on Windows; 0 when unknown or elsewhere).
 int DisplayRefreshHz(void* window);

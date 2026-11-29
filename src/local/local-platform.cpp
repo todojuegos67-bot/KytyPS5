@@ -1275,14 +1275,6 @@ void SetThreadNormalPriority(uint32_t thread_id, bool normal) {
 	CloseHandle(thread);
 }
 
-void SetThreadAboveNormal(uint32_t thread_id, bool above) {
-	if (thread_id == 0) return;
-	HANDLE thread = OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_SET_INFORMATION, FALSE, thread_id);
-	if (thread == nullptr) return;
-	(void)SetThreadPriority(thread, above ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL);
-	CloseHandle(thread);
-}
-
 namespace {
 // d3dkmthk.h (WDK) structures for the display's vertical blank, taken from gdi32 at run time.
 using KmtHandle = UINT;
@@ -3495,7 +3487,6 @@ void MakeShaderWorkerThread() {
 }
 
 void SetThreadNormalPriority(uint32_t /*thread_id*/, bool /*normal*/) {}
-void SetThreadAboveNormal(uint32_t /*thread_id*/, bool /*above*/) {}
 
 void SleepUntilPrecise(int64_t deadline_ns) {
 	using clock = std::chrono::steady_clock;
