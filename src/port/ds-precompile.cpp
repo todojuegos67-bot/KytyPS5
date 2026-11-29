@@ -378,6 +378,38 @@ void RemoveOldWarmedCache() {
 	std::fflush(stdout);
 }
 
+// (precomp-disco1) Leftovers of earlier runs, ours only: %TEMP%\kyty-precompile-* (before this build: stopped or killed
+// runs never removed theirs), _PipelineCache\precompile-tmp\* (one run at a time: the port's single-instance mutex) and
+// all but the 5 newest logs\*-precompile folders. Returns the bytes freed.
+uint64_t RemoveStalePrecompileFolders(const fs::path& temp) {
+	uint64_t        freed = 0;
+	std::error_code ec;
+	const auto      drop  = [&](const fs::path& dir) {
+		std::error_code e;
+		for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, e); !e && it != fs::recursive_directory_iterator();
+		     it.increment(e))
+			if (std::error_code f; it->is_regular_file(f)) freed += it->file_size(f);
+		fs::remove_all(dir, e);
+	};
+	if (!temp.empty())
+		for (const auto& entry: fs::directory_iterator(temp, ec))
+			if (std::error_code e; entry.is_directory(e) && entry.path().filename().wstring().starts_with(L"kyty-precompile-") &&
+			                       entry.path().filename().wstring() != L"kyty-precompile-as-emulator") {
+				// (One the emulator's precompile-windows.ps1 may be using now: an hour without changes first.)
+				const auto t = fs::last_write_time(entry.path(), e);
+				if (!e && fs::file_time_type::clock::now() - t > std::chrono::hours(1)) drop(entry.path());
+			}
+	for (const auto& entry: fs::directory_iterator(g_setup.root / L"_PipelineCache" / L"precompile-tmp", ec)) drop(entry.path());
+	std::vector<fs::path> logs;
+	for (const auto& entry: fs::directory_iterator(g_setup.root / L"logs", ec))
+		if (std::error_code e; entry.is_directory(e) && entry.path().filename().wstring().ends_with(L"-precompile")) logs.push_back(entry.path());
+	std::sort(logs.begin(), logs.end()); // (named <system_clock stamp>-precompile: same digit count, so by name = by age)
+	for (size_t i = 0; i + 5 < logs.size(); i++) drop(logs[i]);
+	if (freed > 0) std::printf("[port] precompile: leftovers of earlier runs removed (%llu MiB)\n", static_cast<unsigned long long>(freed >> 20u));
+	std::fflush(stdout);
+	return freed;
+}
+
 // The pipelines a seed file's dry run planned as its own (precompile-windows.ps1 Get-PlannedPipelines), 0 without one.
 long long PlannedPipelines(const fs::path& log) {
 	const std::string text = ReadAll(log);
@@ -421,16 +453,24 @@ void Work() {
 	const fs::path& seeds = g_setup.seeds;
 	const std::string& id = g_setup.id;
 	const std::wstring variants = L" --native-variants"; // (ds-pc-port48: the plan and every shard, below)
-	const bool all_cpu    = true; // (ds-pc-port47) every CPU thread of the PC, always (was the "relajado" choice too)
-	const int  logical    = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+	// (precomp-modo1) The mode is read live (the panel's "Hilos" button, Precompile::SetAllThreads): the next shards start
+	// with it, no restart. ds-pc-port47 had fixed it to all threads, so the button changed nothing but restarted the run.
 	// All CPU threads: one process of 3 threads per 3 CPUs (precompile-windows.ps1). Relaxed: the port's own bounds (10-27c,
-	// a 32-thread PC rebooted with 11 processes): one process of 2 threads per 8 CPUs, at most 4; the plan on 4 threads.
-	const int  threads    = all_cpu ? 3 : 2;
-	const int  cpus       = all_cpu ? logical : std::max(1, std::min(g_setup.cpus, 4));
-	int        jobs       = all_cpu ? std::max(1, (logical + threads - 1) / threads) : std::clamp(std::max(1, g_setup.cpus) / 8, 1, 4);
-	std::printf("[port] precompile (as the launcher's): %s, %d processes of %d threads\n", all_cpu ? "all CPU threads" : "relaxed", jobs, threads);
+	// a 32-thread PC rebooted with 11 processes): one process of 2 threads per 8 CPUs, at most 4.
+	const int  logical    = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+	const auto all_cpu_now = [] { return g_all_threads.load(); };
+	const auto threads_of  = [](bool all) { return all ? 3 : 2; };
+	const auto jobs_of     = [logical](bool all) { return all ? std::max(1, (logical + 2) / 3) : std::clamp(logical / 8, 1, 4); };
+	// The plan's threads: the same in both modes (it is short, and the resume key holds it).
+	const int  cpus       = logical;
+	bool       all_cpu    = all_cpu_now();
+	int        jobs       = jobs_of(all_cpu);
+	int        jobs_cut   = 0;  // (precomp-jobs1) processes taken away after failed shards, given back after successes
+	int        ok_streak  = 0;
+	std::printf("[port] precompile (as the launcher's): %s, %d processes of %d threads\n", all_cpu ? "all CPU threads" : "relaxed", jobs,
+	            threads_of(all_cpu));
 	std::fflush(stdout);
-	const auto memory_ok = [all_cpu] {
+	const auto memory_ok = [&all_cpu] {
 		MEMORYSTATUSEX m {};
 		m.dwLength = sizeof(m);
 		if (!GlobalMemoryStatusEx(&m)) return true;
@@ -442,8 +482,12 @@ void Work() {
 	GetTempPathW(MAX_PATH, temp);
 	const auto stamp = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
 	g_logs           = root / L"logs" / fs::u8path(stamp + "-precompile");
-	g_nvidia         = fs::path(temp) / fs::u8path("kyty-precompile-" + stamp);
+	// (precomp-disco1) The shards' own NVIDIA caches in the game's folder, not in %TEMP% (C:): a run that was stopped,
+	// closed or killed (the job ends with the port) left kyty-precompile-<stamp> there with a cache of up to GBs per shard
+	// in progress, one folder more each time, never removed (only a completed run removed its own).
 	std::error_code ec;
+	RemoveStalePrecompileFolders(fs::path(temp));
+	g_nvidia         = root / L"_PipelineCache" / L"precompile-tmp" / fs::u8path(stamp);
 	fs::create_directories(g_logs, ec);
 	ForgetCachesWarmedUnderAnotherName();
 	SetEnvironmentVariableW(L"KYTY_WARM_DRIVER_CACHE_KEY", nullptr);
@@ -638,15 +682,24 @@ void Work() {
 		return is_done({it.file, it.i, 2 * it.n, it.first}, depth + 1) && is_done({it.file, it.i + it.n, 2 * it.n, it.first}, depth + 1);
 	};
 	int total = static_cast<int>(first.size() + second.size()), done = 0;
+	// (precomp-ui1) Each tier's shard counts as 1 / its first count of work; a half (split) as half of that.
+	const int  base_first = static_cast<int>(first.size()), base_second = static_cast<int>(second.size());
+	const auto WeightOf   = [&](const Item& it) {
+		const int base = it.first ? base_first : base_second;
+		return base > 0 ? static_cast<double>(base) / static_cast<double>(it.n) : 1.0;
+	};
+	const double work_total = static_cast<double>(total);
+	double       work_done  = 0.0;
 	for (auto* q: {&first, &second}) {
 		std::deque<Item> left;
 		for (const auto& it: *q)
-			if (is_done(it, 0)) done++;
+			if (is_done(it, 0)) done++, work_done += WeightOf(it);
 			else left.push_back(it);
 		q->swap(left);
 	}
+	const double work_resumed = work_done;
 	const bool resumed   = done > 0;
-	const int  resumed_p = total > 0 ? done * 100 / total : 0;
+	const int  resumed_p = static_cast<int>(work_total > 0.0 ? work_done * 100.0 / work_total : 0.0);
 	std::ofstream done_log(resume_dir / L"done.txt", std::ios::binary | std::ios::app);
 	if (resumed) {
 		std::printf("[port] precompile: %d of %d shards done before: going on at %d %%\n", done, total, resumed_p);
@@ -694,6 +747,13 @@ void Work() {
 			std::scoped_lock lock(g_mutex);
 			g_view.playable = true;
 		}
+		if (const bool now = all_cpu_now(); now != all_cpu) {
+			all_cpu = now;
+			std::printf("[port] precompile: mode -> %s (%d processes of %d threads for the next shards; running ones finish)\n",
+			            all_cpu ? "all CPU threads" : "relaxed", std::max(1, jobs_of(all_cpu) - jobs_cut), threads_of(all_cpu));
+			std::fflush(stdout);
+		}
+		jobs = std::max(1, jobs_of(all_cpu) - jobs_cut);
 		std::deque<Item>* pending = !first.empty() ? &first : tier_merged ? &second : nullptr;
 		bool waiting_memory = false;
 		while (pending != nullptr && !pending->empty() && static_cast<int>(running.size()) < jobs) {
@@ -708,7 +768,7 @@ void Work() {
 			pending->pop_front();
 			const std::string name = "shard" + std::to_string(item.i) + "of" + std::to_string(item.n) + (item.first ? "-recorded" : "-seeds");
 			Child c = Launch(name, L"--seeds " + Quote(item.file) + L" --shard " + std::to_wstring(item.i) + L"/" + std::to_wstring(item.n) +
-			                           L" --threads " + std::to_wstring(threads) + variants + (use_plan ? L" --plan " + Quote(plan) : std::wstring()),
+			                           L" --threads " + std::to_wstring(threads_of(all_cpu)) + variants + (use_plan ? L" --plan " + Quote(plan) : std::wstring()),
 			                 true);
 			if (c.process == nullptr) {
 				kill_all();
@@ -725,12 +785,22 @@ void Work() {
 			Running r = running[k];
 			running.erase(running.begin() + static_cast<std::ptrdiff_t>(k));
 			const int code = Finish(r.c);
+			// (precomp-dicc1) NVIDIA's dictionary from the shard's first pipeline on (precompile-windows.ps1, issue #107): it
+			// comes from the driver's own shader cache (%LOCALAPPDATA%\NVIDIA\GLCache, DXCache), so every half fails the
+			// same: split on and on down to 1/65536, the parts counter grew, the percent stood still and the run took hours.
+			if (code == 3 && ReadAll(g_logs / (r.name + ".out.log")).find("dictionary from here on (after 0 captured") != std::string::npos) {
+				kill_all();
+				(void)run("merge-failed", L"--merge", false);
+				return fail(I18n::T("La caché de shaders del driver de NVIDIA no deja guardar los pipelines. Cierra el juego, borra las carpetas "
+				                    "GLCache y DXCache de %LOCALAPPDATA%\\NVIDIA (el driver las rehace) y vuelve a pulsar Preparar shaders: lo hecho se guarda."));
+			}
 			if (code == 3 && r.item.n < 65536) {
 				// (Too many pipelines for one shard, NVIDIA's dictionary: split in two, as the launcher's.)
 				auto& q = r.item.first ? first : second;
 				q.push_back({r.item.file, r.item.i, 2 * r.item.n, r.item.first});
 				q.push_back({r.item.file, r.item.i + r.item.n, 2 * r.item.n, r.item.first});
 				total++;
+				ok_streak = 0;
 				continue;
 			}
 			if (code != 0) {
@@ -742,7 +812,11 @@ void Work() {
 				            std::max(1, jobs - 1));
 				std::fflush(stdout);
 				if (tries < 4) {
-					jobs = std::max(1, jobs - 1);
+					// (precomp-jobs1) One process fewer for now; given back after 8 shards in a row end well. It was
+					// for good: a few driver hiccups in a 5000-shard run left it on 1 process for hours (1 h -> 5 h).
+					jobs_cut  = std::min(jobs_of(all_cpu) - 1, jobs_cut + 1);
+					jobs      = std::max(1, jobs_of(all_cpu) - jobs_cut);
+					ok_streak = 0;
 					(r.item.first ? first : second).push_front(r.item);
 					continue;
 				}
@@ -751,6 +825,13 @@ void Work() {
 				return fail(std::string(I18n::T("Falló un trozo de la preparación de shaders (")) + r.name + I18n::T("). Lo hecho se guarda. Mira logs\\*-precompile."));
 			}
 			done++;
+			work_done += WeightOf(r.item);
+			if (jobs_cut > 0 && ++ok_streak >= 8) {
+				jobs_cut--;
+				ok_streak = 0;
+				std::printf("[port] precompile: 8 shards in a row ended well: back to %d processes\n", std::max(1, jobs_of(all_cpu) - jobs_cut));
+				std::fflush(stdout);
+			}
 			done_log << done_name(r.item) << "\n";
 			done_log.flush();
 		}
@@ -759,13 +840,16 @@ void Work() {
 			g_view.total       = total;
 			g_view.done        = done;
 			g_view.waiting_mem = waiting_memory;
-			const int pct      = total > 0 ? done * 100 / total : 0;
+			// (precomp-ui1) The percent and the time left from the work done (a split shard's halves weigh half each), not
+			// from done / total, which both grow with every split: the parts went up and the percent stood still.
+			const double frac  = work_total > 0.0 ? std::min(1.0, work_done / work_total) : 0.0;
+			g_view.progress    = frac;
+			const int pct      = static_cast<int>(frac * 100.0);
 			std::string eta    = "calculando el tiempo restante";
 			g_view.eta_s       = -1;
-			if (done - (total > 0 ? resumed_p * total / 100 : 0) > 0) {
-				const int       here  = done - resumed_p * total / 100;
+			if (work_done - work_resumed > 1e-9) {
 				const auto      spent = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - begin).count();
-				const long long left  = spent * (total - done) / here;
+				const long long left  = static_cast<long long>(static_cast<double>(spent) * (work_total - work_done) / (work_done - work_resumed));
 				g_view.eta_s          = left;
 				eta = "quedan unos " + (left >= 3600 ? std::to_string(left / 3600) + " h " + std::to_string(left % 3600 / 60) + " min"
 				                                     : std::to_string(std::max<long long>(1, left / 60)) + " min");
@@ -785,6 +869,7 @@ void Work() {
 	done_log.close();
 	fs::remove_all(resume_dir, ec);
 	fs::remove_all(g_nvidia, ec);
+	fs::remove(g_nvidia.parent_path(), ec); // (precomp-disco1: precompile-tmp, empty now)
 	RememberHints();
 	RememberRecorded(); // (ds-pc-port45: the recorded play this store holds)
 	RememberPlanOptions(); // (ds-pc-port48)
@@ -794,6 +879,7 @@ void Work() {
 	g_view.finished = true;
 	g_view.playable = true;
 	g_view.done     = g_view.total;
+	g_view.progress = 1.0;
 	g_view.text     = "Shaders listos: todos los pipelines del juego estan en la cache de esta grafica.";
 }
 #endif

@@ -140,7 +140,11 @@ void ToggleShaderThreads(bool running) {
 		on_disk.precompile_threads = g_edit.precompile_threads;
 		(void)SaveSettings(g_rt.ini_path, on_disk);
 	}
-	if (running) std::thread([] { Precompile::Stop(); Precompile::Start(); }).detach();
+	// (precomp-modo1) No restart: the running precompile reads the mode at every step (Precompile::AllThreads) and starts
+	// its next shards with it. The old Stop + Start killed the shards in progress, merged twice (minutes each, GBs) and
+	// planned nothing new, in the same mode (ds-pc-port47 had fixed it to all threads); two clicks ran two Stop/Start
+	// threads joining the same worker at once.
+	(void)running;
 }
 namespace Shop { // (trucos19) the shop's step navigation (defined below), for the window thread's Circle / Esc
 extern std::atomic<int>  g_level;
@@ -2929,7 +2933,7 @@ void DrawShaderBlock(float unit) {
 	if (v.running && v.total > 0) {
 		char label[64];
 		std::snprintf(label, sizeof(label), "%d / %d", v.done, v.total);
-		ImGui::ProgressBar(static_cast<float>(v.done) / static_cast<float>(v.total), {-1, 30 * unit}, label);
+		ImGui::ProgressBar(static_cast<float>(v.progress), {-1, 30 * unit}, label);
 	} else if (v.running) {
 		ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), {-1, 30 * unit}, "Preparando...");
 	}
@@ -6773,14 +6777,14 @@ void DrawLauncher(float width, float height) {
 		cy += sh_text_h;
 		if (pv.running) {
 			cy += U(12);
-			const float frac = pv.total > 0 ? static_cast<float>(pv.done) / static_cast<float>(pv.total) : -1.0f * static_cast<float>(ImGui::GetTime());
+			const float frac = pv.total > 0 ? static_cast<float>(pv.progress) : -1.0f * static_cast<float>(ImGui::GetTime());
 			ImGui::SetCursorScreenPos({x0 + sh_pad, cy});
 			ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, U(5));
 			ImGui::ProgressBar(frac, {sh_inner, U(32)}, "");
 			ImGui::PopStyleVar();
 			char label[96] = "";
 			if (pv.total > 0)
-				std::snprintf(label, sizeof(label), I18n::T("%d %%   -   %d / %d partes"), pv.done * 100 / pv.total, pv.done, pv.total);
+				std::snprintf(label, sizeof(label), I18n::T("%d %%   -   %d / %d partes"), static_cast<int>(pv.progress * 100.0), pv.done, pv.total);
 			else std::snprintf(label, sizeof(label), "%s", I18n::T("Preparando..."));
 			ImGui::PushFont(g_font_semi, U(18));
 			const ImVec2 ls = ImGui::CalcTextSize(label);
