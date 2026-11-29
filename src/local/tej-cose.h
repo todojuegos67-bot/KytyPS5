@@ -315,7 +315,7 @@ inline bool Try(const Tej::Packet& p, uint32_t pk_index, const Tej::Slot& s, con
 	if (!rw) return Add(MCompat), false;
 	// (tej-corte) un gancho solo-render cerro antes este rendering entre draws: al coser no correria.
 	if (TejGancho::Full() || TejGancho::Has(TejGancho::Key(cb.CurrentRenderState())))
-		return ++TejGancho::g_refused, Add(MHook), false;
+		return ++TejGancho::g_refused, TejGancho::PosArm(p.coser.end_key, p.draws), Add(MHook), false;
 #ifndef KYTY_LOCAL_VULKAN_RECORDING
 	return Add(MReplayBad), false;
 #else
@@ -464,6 +464,7 @@ inline void Print(double frames, double ns_per_tick, bool b_side, double delta) 
 	            static_cast<double>(TejCoser::g_hold_waits.exchange(0, std::memory_order_relaxed)),
 	            static_cast<double>(TejCoser::g_hold_wait_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
 	            static_cast<double>(TejCoser::g_hold_timeouts.exchange(0, std::memory_order_relaxed)));
+	TejGancho::PosPrint(f); // (tej-gancho-pos, solo KYTY_TECHO)
 }
 
 } // namespace TejCose

@@ -1976,6 +1976,7 @@ inline void GpuDraw(const CommandProcessor& cp, RenderContext& r, uint64_t key) 
 	auto& c = g_gpu;
 	++c.draws;
 	TejCoser::RenderTick(key); // (tej-coser)
+	TejGancho::PosTick(key); // (tej-gancho-pos)
 	if (TejCoser::Wanted4()) TejCose::Tick(cp, key); // (tej-cose)
 	Slot* const s = c.slot;
 	if (s == nullptr) return;
