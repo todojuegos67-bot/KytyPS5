@@ -20,6 +20,7 @@
 #include "local/local-platform.h"
 #include "local/ram-guard.h"
 #include "local/port-live.h"
+#include "local/menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
 #include "local/rtx1-convars.h" // (menu-nativo) the render-config object of the game (Plausible, ConfigPointer)
 #include "local/cpu-auto.h" // (cpu-auto) Optimizacion de CPU automatica
 #include "kernel/memory.h" // (trucos) the cheats' guest reads / writes
@@ -10998,6 +10999,7 @@ void InstallMenu(const Runtime& runtime) {
 	g_saved = runtime.launched;
 	g_edit  = runtime.launched;
 	ApplyLive(runtime.launched);
+	MenuNativo::InstallNative(); // (menu-nativo-ui) KYTY_MENU_NATIVO=1: the port's rows in the game's Options > Display
 	const bool        fixed = FixedFg(runtime.launched);
 	const std::string fg    = fixed ? std::string("amd-x2") : runtime.launched.framegen;
 	if (fg != "sin-fg" && !fg.empty()) {
