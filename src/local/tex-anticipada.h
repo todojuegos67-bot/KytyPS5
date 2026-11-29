@@ -181,16 +181,7 @@ inline bool ReadTSharpAny(uint64_t tex, uint32_t out[8], bool* zero) {
 	}
 	return true;
 }
-// (tex-ant2) Una CTexture de base 0 vuelve a la cola (hasta 64 veces).
-inline bool Requeue(const Item& it) {
-	if (it.tries >= 64 || g_disabled.load(std::memory_order_relaxed)) return false;
-	std::lock_guard<std::mutex> lock(QMutex());
-	auto& q = Queue();
-	if (q.size() >= 65536) return false;
-	q.push_back({it.tex, NowUs(), it.tries + 1});
-	g_pending.store(true, std::memory_order_release);
-	return true;
-}
+
 
 #if KYTY_TEXANT_HOOKS
 inline std::vector<uint64_t>& RetStack() {

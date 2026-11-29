@@ -5,7 +5,7 @@
 // VirtualMemo 496". Ghidra eboot+0x8fe750 (fabrica de CTexture): en la rama que pide la memoria a otro gestor
 // (FUN_00ac4980 + FUN_008fedc0, streaming) lVar12 = 0 y al final escribe this+0xbc = 0>>8: la base llega DESPUES
 // (cuando llega la memoria); en la otra rama la base sale de FUN_007f9f70 (VirtualMemo). Encendido:
-//  - base 0: la CTexture se vuelve a encolar y se reintenta en los siguientes vaciados (hasta 64 veces, ~2 s);
+//  - (base 0: el reencolado se quito; 0 legibles tras 64 vueltas, log 20261129-221033-345: la base no llega a +0xbc)
 //  - base fuera de VirtualMemo pero en la memoria del juego (0x0200000000-0x1400000000: flexible, gpupage...): se acepta
 //    (se resuelve por el mismo camino que un draw, ResolveTextureUncached);
 //  - la cola se vacia tambien antes de cada dispatch (con sus mismas puertas de tiempo y presupuesto), no solo de draws:

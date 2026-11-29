@@ -1247,14 +1247,10 @@ void RenderExecutor::TexAnticipadaDrain() {
 		if (TexAnt2::Active()) { // (tex-ant2) base 0: otra vuelta; y los rangos del juego
 			bool zero = false;
 			if (!TexAnt::ReadTSharpAny(ready[done].tex, dw, &zero)) {
-				if (zero && TexAnt::Requeue(ready[done])) {
-					TexAnt2::g_tries.fetch_add(1, std::memory_order_relaxed);
-					continue;
-				}
+				(void)zero; // (tex-ant2: el reencolado de base 0 no dio ninguna legible en 64 vueltas, log 20261129-221033-345: quitado)
 				TexAnt::c_bad.fetch_add(1, std::memory_order_relaxed);
 				continue;
 			}
-			if (ready[done].tries != 0) TexAnt2::g_hits.fetch_add(1, std::memory_order_relaxed);
 		} else if (!TexAnt::ReadTSharp(ready[done].tex, dw)) {
 			TexAnt::c_bad.fetch_add(1, std::memory_order_relaxed);
 			continue;
