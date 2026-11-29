@@ -2645,7 +2645,25 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		if (plan.BlockDwords() != 0) { // (a stage with neither slots nor buffers reads no block)
 			BloquesSub::Timer sub_copy(BloquesSub::YBlockCopy); // (bloques-sub)
 			if (Techo::On()) BloquesSub::Count(BloquesSub::NBlocks);
-			blocks[st] = upload.BufferDeviceAddress() + upload.Copy(block.data(), block.size() * sizeof(uint32_t), 16);
+			const uint64_t bytes = block.size() * sizeof(uint32_t);
+			if (BloquesDedup::Active() && Role() == 0 && Spec::Current() == nullptr && bytes >= 32 && bytes < UINT32_MAX) {
+				// (bloques-dedup) the same bytes copied in this submission: their ring copy.
+				const uint64_t hash = XXH3_64bits(block.data(), bytes);
+				const uint64_t tick = m_context.GetCommandScheduler().CurrentTick();
+				const uint64_t base = upload.BufferDeviceAddress();
+				auto&          slot = BloquesDedup::g_slots[hash & (BloquesDedup::Slots - 1)];
+				++BloquesDedup::g_tries;
+				if (slot.tick == tick && slot.hash == hash && slot.bytes == bytes && slot.base == base &&
+				    std::memcmp(slot.head, block.data(), sizeof(slot.head)) == 0) {
+					blocks[st] = slot.device;
+					++BloquesDedup::g_hits;
+				} else {
+					blocks[st] = base + upload.Copy(block.data(), bytes, 16);
+					slot       = {.hash = hash, .tick = tick, .base = base, .device = blocks[st], .bytes = static_cast<uint32_t>(bytes)};
+					std::memcpy(slot.head, block.data(), sizeof(slot.head));
+				}
+			} else
+				blocks[st] = upload.BufferDeviceAddress() + upload.Copy(block.data(), bytes, 16);
 		}
 	}
 	return true;
