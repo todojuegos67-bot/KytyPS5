@@ -846,6 +846,7 @@ bool LowRam(const Settings& s, const PcInfo& pc) {
 	// (picos3) On by itself on a PC of 20 GB or less: without it a 16 GB PC got no 6 GB kept in RAM (KYTY_RESIDENT_MB) and
 	// Windows paged the game's memory out while playing - 100-450 ms frames reading it back (backing_read).
 	if (pc.ram_gb > 0 && pc.ram_gb <= 20) return true;
+	if (s.sim_ram == "8" || s.sim_ram == "16") return true; // (sim-ram4) the simulated PC gets the launcher's low-RAM profile too (log 20261129-221904: ring 768 MiB, PREFETCH 3072)
 	return s.simulate_ram16 || s.ram16_boost; // (port28) usable on any PC (off by default; Optimizar turns it on at 20 GB or less)
 }
 
@@ -1478,7 +1479,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	env.Default("KYTY_GPU_ONLY_OFFLOAD", "0");
 	// (11-13) PCs of 20 GB or less: the image upload ring (host-visible memory the driver charges to commit) 128 MiB
 	// instead of 256, set at creation; per-frame uploads are 6-30 MB. Nothing moved at runtime.
-	if (pc.ram_gb > 0 && pc.ram_gb <= 20) env.Default("KYTY_STAGING_RING_MB", "128");
+	if ((pc.ram_gb > 0 && pc.ram_gb <= 20) || s.sim_ram == "8" || s.sim_ram == "16") env.Default("KYTY_STAGING_RING_MB", "128"); // (sim-ram4: simulated RAM too)
 	// -Ram16 (10-24): "Optimizacion equipos 16 GB RAM" on a PC of 20 GB of RAM or less (or simulated) only.
 	if (low_ram) { // (10-27b) on low-RAM PCs only, whatever the old box says
 		env.Default("KYTY_RESIDENT_MB", "8192"); // (picos5) 8 GB: with 7 the ~200 MB buffer uploads read paged-out guest memory (backing_read 60-120 ms every few s); (picos4) 7 GB, was 6: the game holds ~8 GB while playing; Windows paged the rest out
