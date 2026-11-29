@@ -132,15 +132,15 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 	};
 	if (!query(host_samples, true) || !query(guest_samples, false)) return;
 	uint64_t host_ram = 0, host_commit = 0, heap_ram = 0, exec_ram = 0, small_ram = 0, mid_ram = 0, big_ram = 0;
-	uint64_t small_n = 0, mid_n = 0, big_n = 0;
+	uint64_t small_n = 0, mid_n = 0, big_n = 0, small_c = 0, mid_c = 0, big_c = 0, heap_c = 0, exec_c = 0;
 	for (const auto& a: allocs) {
 		host_ram += a.ram;
 		host_commit += a.commit;
-		if (a.heap) heap_ram += a.ram;
-		else if (a.exec) exec_ram += a.ram;
-		else if (a.commit < (uint64_t {1} << 20u)) small_ram += a.ram, small_n++;
-		else if (a.commit < (uint64_t {64} << 20u)) mid_ram += a.ram, mid_n++;
-		else big_ram += a.ram, big_n++;
+		if (a.heap) heap_ram += a.ram, heap_c += a.commit;
+		else if (a.exec) exec_ram += a.ram, exec_c += a.commit;
+		else if (a.commit < (uint64_t {1} << 20u)) small_ram += a.ram, small_n++, small_c += a.commit;
+		else if (a.commit < (uint64_t {64} << 20u)) mid_ram += a.ram, mid_n++, mid_c += a.commit;
+		else big_ram += a.ram, big_n++, big_c += a.commit;
 	}
 	uint64_t vk_video = 0, vk_system = 0, ballast = 0;
 	(void)Libs::Graphics::RamLineVulkan(&vk_video, &vk_system, &ballast);
@@ -174,7 +174,32 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 	last_ram->swap(now);
 	std::printf("%s; %zu+%zu muestras, %.1f ms\n", text, host_samples.size(), guest_samples.size(),
 	            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-	std::fflush(stdout);
+	// (ram-commit) The emulator's commit that is NOT in RAM (what a 16 GB PC with a small page file must still back):
+	// commit by class and the 8 allocations with the most of it, with owner and allocation protection. Data to decide which
+	// reservation to make reserve-only / commit-on-demand (log 20261129-004150-744: EMULADOR 6.2 GB in RAM of 16.3 GB commit).
+	{
+		std::vector<uint32_t> idle(allocs.size());
+		for (uint32_t i = 0; i < idle.size(); i++) idle[i] = i;
+		const auto cold = [&](uint32_t i) { return allocs[i].commit > allocs[i].ram ? allocs[i].commit - allocs[i].ram : 0; };
+		const size_t kc = std::min<size_t>(8, idle.size());
+		std::partial_sort(idle.begin(), idle.begin() + static_cast<std::ptrdiff_t>(kc), idle.end(),
+		                  [&](uint32_t x, uint32_t y) { return cold(x) > cold(y); });
+		char c2[1600];
+		int  u2 = std::snprintf(c2, sizeof(c2),
+		                        "[ram-commit] EMULADOR commit %.0f MiB, fuera de RAM %.0f: monton %.0f, exec %.0f, <1 MiB %.0f, 1-64 MiB %.0f, >=64 MiB %.0f; "
+		                        "mas commit sin RAM (base=sin RAM/commit[dueno] prot):",
+		                        host_commit / MiB, (host_commit > host_ram ? host_commit - host_ram : 0) / MiB, heap_c / MiB, exec_c / MiB,
+		                        small_c / MiB, mid_c / MiB, big_c / MiB);
+		for (size_t i = 0; i < kc && u2 > 0 && u2 < static_cast<int>(sizeof(c2)) - 96; i++) {
+			const Alloc& a     = allocs[idle[i]];
+			const char*  owner = a.heap ? "monton" : a.exec ? "exec" : RamDueno::Find(a.base);
+			u2 += std::snprintf(c2 + u2, sizeof(c2) - u2, " 0x%llx=%.0f/%.0f[%s] 0x%lx", static_cast<unsigned long long>(a.base),
+			                    cold(idle[i]) / MiB, a.commit / MiB, owner != nullptr ? owner : "desconocido (driver?)",
+			                    static_cast<unsigned long>(a.protect));
+		}
+		std::printf("%s\n", c2);
+		std::fflush(stdout);
+	}
 }
 
 inline void Start() {
