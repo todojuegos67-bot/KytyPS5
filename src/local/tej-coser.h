@@ -300,6 +300,11 @@ inline int AlignCompare(bool funnel) {
 									if (dr->w[z] == dw->w[z] && sr == sw) continue;
 									++k;
 									std::printf(" %u: 0x%x%s/0x%x%s", z, dr->w[z], sr ? "s" : "", dw->w[z], sw ? "s" : "");
+											if (z + 1 < dr->n) { // (tej-misma, diag) el par que empieza aqui como direccion
+												const uint64_t ar = dr->w[z] | uint64_t {dr->w[z + 1]} << 32, aw = dw->w[z] | uint64_t {dw->w[z + 1]} << 32;
+												std::printf(" [render 0x%llx %s | trabajador 0x%llx %s]", static_cast<unsigned long long>(ar),
+												            TejRepro::RingOf(ar), static_cast<unsigned long long>(aw), TejRepro::RingOf(aw));
+											}
 								}
 								std::printf("\n");
 							}

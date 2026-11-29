@@ -171,6 +171,7 @@ KYTY_TEJ_CRC [[nodiscard]] inline uint64_t ContentHash(const uint8_t* d, uint64_
 // en la tabla de 4 MiB). Pocos anillos (render + trabajadores, tabla/shader/draw): 32 huecos; lleno = como antes.
 struct RingE {
 	std::atomic<uint64_t> handle {0}, bda {0};
+	std::atomic<uint32_t> who {0}; // (diag) 1 render, 2 trabajador (quien lo registro)
 };
 inline RingE g_rings[32];
 [[nodiscard]] inline uint64_t RingFind(uint64_t handle) noexcept {
@@ -196,11 +197,24 @@ inline RingE g_rings[32];
 		if (x == handle) return r.bda.store(bda, std::memory_order_release), true;
 		if (x == 0) {
 			r.bda.store(bda, std::memory_order_relaxed);
+			r.who.store(t_cap_on() ? 2u : 1u, std::memory_order_relaxed);
 			r.handle.store(handle, std::memory_order_release);
 			return true;
 		}
 	}
 	return false;
+}
+// (diag) a que anillo apuntado pertenece una direccion: el de base mas cercana por debajo a menos de 1 GiB.
+[[nodiscard]] inline const char* RingOf(uint64_t a) noexcept {
+	uint64_t best = ~0ull;
+	uint32_t who  = 0;
+	for (auto& r: g_rings) {
+		if (r.handle.load(std::memory_order_acquire) == 0) break;
+		const uint64_t b = r.bda.load(std::memory_order_relaxed);
+		if (a >= b && a - b < best) best = a - b, who = r.who.load(std::memory_order_relaxed);
+	}
+	if (best >= (1ull << 30)) return "otro (VkBuffer real?)";
+	return who == 2 ? "anillo trabajador" : who == 1 ? "anillo render" : "anillo ?";
 }
 // VB/IB: (handle, offset) -> contenido.
 [[nodiscard]] inline bool ContentGetH(uint64_t handle, uint64_t offset, uint64_t& hash) noexcept {

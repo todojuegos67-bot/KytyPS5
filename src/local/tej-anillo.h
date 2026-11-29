@@ -10,6 +10,7 @@
 #include "local/tej-repro.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 #include <vector>
@@ -23,6 +24,14 @@ inline thread_local std::vector<uint8_t> t_tmp;
 inline thread_local uint64_t             t_size = 0; // bytes leidos al temporal pendientes de apuntar (0: nada)
 
 [[nodiscard]] inline bool Active() noexcept { return TejRepro::t_rec || TejRepro::t_note; }
+// (tej-misma) KYTY_TEJ_MISMA=1: con el apunte activo, la misma regla copiar/buffer real en render y trabajador.
+[[nodiscard]] inline bool Misma() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_TEJ_MISMA");
+		return v != nullptr && std::atoi(v) != 0;
+	}();
+	return on && Active();
+}
 
 // Como read(address, mapped, size); con el apunte activo, pasando por el temporal.
 template <class R>
