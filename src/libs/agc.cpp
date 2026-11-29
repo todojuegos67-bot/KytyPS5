@@ -25,6 +25,7 @@
 #include "libs/libs.h"
 #include "loader/demonsSoulsWriteAudit.h"
 #include "loader/demonsSoulsMemMap.h"
+#include "local/local-platform.h" // (intel-hibrido2) LocalPlatform::PreferPerformanceCores
 #include "local/port1.h" // (port1, KYTY_PORT1)
 #include "local/port2.h" // (port2, KYTY_PORT2)
 #include "local/f0-measure.h" // (f0, KYTY_F0)
