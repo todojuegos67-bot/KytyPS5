@@ -8,6 +8,7 @@
 #include "local/techo-faltas.h"
 #include "local/techo-escena.h"
 #include "local/backoff-ab.h" // (backoff-ab)
+#include "local/sim-cpus-ab.h" // (sim-cpus-ab)
 #include "local/vp-render.h"
 #include "local/prot-lote-ab.h" // (prot-lote-ab)
 #include "local/postnativo.h"
@@ -234,6 +235,7 @@ inline void Report(int64_t flip_ns, int64_t idle_ns_total) {
 		std::fflush(stdout);
 		TechoEscena::Window(busy, n * 1e3 / wall_ms, n, keep);
 		BackoffAb::Window(busy, n * 1e3 / wall_ms, n, wall_ms, keep); // (backoff-ab, KYTY_BACKOFF_AB=2)
+		SimCpusAb::Window(busy, n * 1e3 / wall_ms, n, keep); // (sim-cpus-ab, KYTY_SIM_CPUS_AB=2)
 		VpRender::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc); // (vp-render: KYTY_VP_RENDER / KYTY_RENDER_IDEAL)
 		if (Techo::g_tej_window != nullptr) Techo::g_tej_window(busy, n * 1e3 / wall_ms, n, keep); // (tej, KYTY_TEJ F1 sombra)
 		PostNativo::Window(busy, n * 1e3 / wall_ms, n, keep);     // (postnativo, contador del postproceso)

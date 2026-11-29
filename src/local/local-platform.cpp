@@ -1215,6 +1215,22 @@ void ApplyGameCpus() {
 	std::fflush(stdout);
 }
 
+// (sim-cpus-ab) The process on every CPU (`wide`) or back on the simulated CPU's (KYTY_SIM_CPUS), with the game's
+// default CPU sets (KYTY_GAME_CPUS) cut the same way. The pools keep the size they were made with.
+void SimCpusWide(bool wide) {
+	const int sim = SimCpus::N();
+	if (sim == 0) return;
+	DWORD_PTR process = 0, system = 0;
+	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) == 0) return;
+	const uint64_t mask = wide ? static_cast<uint64_t>(system) : SimCpus::MaskFrom(static_cast<uint64_t>(system), sim);
+	if (mask == 0) return;
+	(void)SetProcessAffinityMask(GetCurrentProcess(), static_cast<DWORD_PTR>(mask));
+	const char*    list = std::getenv("KYTY_GAME_CPUS");
+	const uint64_t game = (list != nullptr && *list != '\0' ? CpuListMask(list) : mask) & mask;
+	const auto     ids  = CpuSetIds(game != 0 ? game : mask);
+	if (!ids.empty()) (void)SetProcessDefaultCpuSets(GetCurrentProcess(), ids.data(), static_cast<ULONG>(ids.size()));
+}
+
 // (intel-hibrido) Hybrid Intel (12th-14th gen, Core Ultra: one L3, no KYTY_GAME_CPUS): the shader workers' preferred CPUs
 // are the E-cores (a soft CPU set: they still spill onto the P-cores when the E-cores are busy), so the ~8-20 translators
 // leave the P-cores to the render, recording and game threads. No E-cores (every Ryzen, non-hybrid Intel): every CPU, as
@@ -3481,6 +3497,7 @@ uint32_t AllCpus() {
 uint32_t PhysicalCoresInAffinity() {
 	return std::max(1u, std::thread::hardware_concurrency() / 2u);
 }
+void SimCpusWide(bool) {}
 void ApplyGameCpus() {}
 void MakeShaderWorkerThread() {
 	MakeBackgroundThread(nullptr);

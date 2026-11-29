@@ -111,6 +111,8 @@ uint32_t PhysicalCoresInAffinity();
 // KYTY_GAME_CPUS ("2,3,..."; unset: nothing): the process gets every CPU, its threads the game's CPUs by default (the
 // process's default CPU sets), so that shader workers (MakeShaderWorkerThread) can use all of them. Start-up.
 void ApplyGameCpus();
+// (sim-cpus-ab) KYTY_SIM_CPUS_AB=2: the process on every CPU (true) or on the simulated CPU's again (false).
+void SimCpusWide(bool wide);
 // A shader worker (precompile, warmup, prefetch, pipeline compiles): below normal priority, on every CPU of the PC.
 void MakeShaderWorkerThread();
 // (intel-hibrido2) The calling critical thread prefers the P-cores (soft CPU set; hybrid CPUs only; KYTY_CRIT_PCORE=0 off).
