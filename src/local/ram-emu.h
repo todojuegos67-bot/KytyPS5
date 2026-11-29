@@ -8,6 +8,7 @@
 // emulator's pages one sample per 64 KiB, the game's one per MiB), on its own lowest-priority thread, read-only.
 #include <windows.h>
 #include "ram-dueno.h"
+#include "cmd-mem.h"
 #include <psapi.h>
 #include <algorithm>
 #include <chrono>
@@ -197,6 +198,10 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 			                    cold(idle[i]) / MiB, a.commit / MiB, owner != nullptr ? owner : "desconocido (driver?)",
 			                    static_cast<unsigned long>(a.protect));
 		}
+		if (u2 > 0 && u2 < static_cast<int>(sizeof(c2)) - 96)
+			u2 += std::snprintf(c2 + u2, sizeof(c2) - u2, "; command pools %lld, command buffers %lld (cola principal %lld)",
+			                    static_cast<long long>(CmdMem::g_pools.load()), static_cast<long long>(CmdMem::g_buffers.load()),
+			                    static_cast<long long>(CmdMem::g_main_buffers.load()));
 		std::printf("%s\n", c2);
 		std::fflush(stdout);
 	}
