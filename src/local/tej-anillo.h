@@ -1,0 +1,48 @@
+#pragma once
+// (tej-anillo, KYTY_TEJ) Copias de rangos del juego al anillo de tabla hechas con Map + TryReadBackingToHost (TableBlocks,
+// rangos pequenos escritos por la CPU: los bloques de constantes por fotograma del juego, CRenderBackend::
+// PerFrameRenderContexts, Ghidra FUN_00903690/FUN_009035e0, doble bufer en +0x8e8 indice +0x918). No pasaban por
+// StreamBuffer::Copy, asi que su direccion de anillo (otra en cada hilo: cada uno su anillo) quedaba sin apuntar en la tabla
+// de contenido y, dentro del bloque de la tabla, sin sustituir por lo apuntado: el bloque (dw8-9/dw12-13 del push) era
+// distinto entre render y trabajador aunque los bytes del juego fueran los mismos, y VERIFICA apagaba el cose.
+// Solo cuando el hilo apunta subidas (t_rec/t_note): se lee a un temporal del host, se copia al anillo y se apunta el hash
+// de ESOS bytes (los mismos que lee la GPU). Sin KYTY_TEJ el camino es el de siempre (lectura directa al anillo).
+#include "local/tej-repro.h"
+
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+#include <vector>
+
+namespace TejAnillo {
+
+inline thread_local std::vector<uint8_t> t_tmp;
+inline thread_local uint64_t             t_size = 0; // bytes leidos al temporal pendientes de apuntar (0: nada)
+
+[[nodiscard]] inline bool Active() noexcept { return TejRepro::t_rec || TejRepro::t_note; }
+
+// Como read(address, mapped, size); con el apunte activo, pasando por el temporal.
+template <class R>
+[[nodiscard]] inline bool Read(R&& read, uint64_t address, void* mapped, uint64_t size) {
+	t_size = 0;
+	if (!Active() || size == 0 || size > TejRepro::kContentMax) return read(address, mapped, size);
+	if (t_tmp.size() < size) t_tmp.resize(size);
+	if (!read(address, static_cast<void*>(t_tmp.data()), size)) return false;
+	std::memcpy(mapped, t_tmp.data(), size);
+	t_size = size;
+	return true;
+}
+
+// Tras el Commit: apunta (anillo, offset) -> hash de lo copiado, como StreamBuffer::Copy.
+template <class S>
+inline void Note(S& ring, uint64_t offset) {
+	if (t_size == 0) return;
+	const uint64_t size = t_size;
+	t_size              = 0;
+	const auto handle   = ring.Handle(); // (vk::Buffer; su CType es VkBuffer, como en StreamBuffer::Copy)
+	using C             = typename std::remove_cvref_t<decltype(handle)>::CType;
+	TejRepro::ContentNote(reinterpret_cast<uint64_t>(static_cast<C>(handle)),
+	                      ring.HasDeviceAddress() ? ring.BufferDeviceAddress() : 0, offset, t_tmp.data(), size);
+}
+
+} // namespace TejAnillo

@@ -2549,8 +2549,12 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								           .cpu_epoch = cpu, .device = device};
 						} else if (const uint64_t t0 = censo ? __rdtsc() : 0; true)
 						if (auto [mapped, offset] = upload.Map(size, 16, false);
-						           mapped != nullptr && Libs::LibKernel::Memory::TryReadBackingToHost(address, mapped, size)) {
+						           mapped != nullptr &&
+						           TejAnillo::Read([](uint64_t a, void* d, uint64_t n) {
+							           return Libs::LibKernel::Memory::TryReadBackingToHost(a, d, n);
+						           }, address, mapped, size)) { // (tej-anillo: con KYTY_TEJ apuntada como una Copy)
 							upload.Commit();
+							TejAnillo::Note(upload, offset);
 							if (censo) censo_copy = __rdtsc() - t0;
 							censo_copied = true;
 							if (juntos == 2 && window_device != 0) {

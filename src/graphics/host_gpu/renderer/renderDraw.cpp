@@ -1,3 +1,4 @@
+#include "local/tej-anillo.h" // (tej-anillo: table-xpr.inc, copias al anillo apuntadas por contenido con KYTY_TEJ)
 #include "local/tej-coser-sonda.h" // (tej-coser)
 #include "local/tej-gancho.h" // (tej-corte: ganchos solo-render etiquetados y aprendidos)
 #include "local/tej-gen.h" // (tej-huecos: table-xpr.inc / native-xpr.inc)
