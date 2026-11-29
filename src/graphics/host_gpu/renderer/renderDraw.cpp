@@ -13,7 +13,6 @@
 #include "local/bloques-sub.h" // (bloques-sub: table-xpr.inc, KYTY_BLOQUES_SUB)
 #include "local/bloques-fmt.h" // (bloques-fmt: table-xpr.inc, KYTY_BLOQUES_FMT)
 #include "local/bloques-esp.h" // (bloques-esp: table-xpr.inc, KYTY_BLOQUES_ESP)
-#include "local/trad1-fmt.h" // (trad1-fmt: table-xpr.inc, KYTY_TRAD1_FMT)
 #include "local/live-control.h" // (trad1b: LiveControl::g_flips, the [trad1] line's frames)
 #include "local/skip-shader.h"
 #include "local/hwrt-scene.h"

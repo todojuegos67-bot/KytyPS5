@@ -1,5 +1,4 @@
 #include "local/faltas-reciclado.h" // (sync3)
-#include "local/putin-muertas.h"    // (putin-muertas, KYTY_PUTIN_MUERTAS)
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "local/envio1.h"
 #include "gpu-residency.h"
@@ -3459,35 +3458,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 					for (uint64_t at = page.address & ~uint64_t {0xfff}; at < page.address + page.size; at += 0x1000)
 						(FaltasReciclado::PageDead(at) ? FaltasReciclado::g_win_dead : FaltasReciclado::g_win_live)
 						    .fetch_add(1, std::memory_order_relaxed);
-			// (putin-muertas) muestreo 1/8 del put-in sin el recorrido de arriba; con el interruptor, las paginas muertas
-			// se dejan al hilo de liberacion (o a una falta sobre ellas): el rango pedido se aplica abajo siempre.
-			thread_local uint32_t pm_n      = 0;
-			const bool            pm_sample = Techo::On() && (++pm_n & 7u) == 0;
-			const uint64_t        pm_t0     = pm_sample ? __rdtsc() : 0;
-			if (PutinMuertas::Active() && FaltasReciclado::Active()) {
-				uint64_t left = 0, applied = 0;
-				for (const auto& page: request->pages) {
-					const uint64_t end = page.address + page.size;
-					uint64_t       run = page.address; // the start of the pending live run
-					for (uint64_t at = page.address & ~uint64_t {0xfff}; at < end; at += 0x1000) {
-						const uint64_t lo = std::max(at, page.address), hi = std::min(at + 0x1000, end);
-						if (lo >= hi) continue;
-						const bool keep = !(vaddr < hi && lo < vaddr + size) && FaltasReciclado::PageDead(at);
-						if (!keep) {
-							++applied;
-							continue;
-						}
-						++left;
-						if (run < lo) PageManager::ApplyDeferredReleases(run, lo - run);
-						run = hi;
-					}
-					if (run < end) PageManager::ApplyDeferredReleases(run, end - run);
-				}
-				if (pm_sample) PutinMuertas::g_left.fetch_add(left), PutinMuertas::g_applied.fetch_add(applied);
-			} else {
-				for (const auto& page: request->pages) PageManager::ApplyDeferredReleases(page.address, page.size);
-			}
-			if (pm_sample) PutinMuertas::g_cyc.fetch_add(__rdtsc() - pm_t0), PutinMuertas::g_n.fetch_add(1);
+			for (const auto& page: request->pages) PageManager::ApplyDeferredReleases(page.address, page.size);
 			if (r0 != 0) FaltasReciclado::g_rb_release.fetch_add(__rdtsc() - r0, std::memory_order_relaxed);
 		}
 		const uint64_t r1 = FaltasReciclado::t_medir ? __rdtsc() : 0; // (sync3)
