@@ -1482,8 +1482,14 @@ bool DlssEvaluate(VkCommandBuffer command, const VulkanImage& color, vk::ImageVi
 	const bool               taa_slot = taa && !composite;
 	const sl::ViewportHandle viewport {taa_slot ? 2u : 1u};
 	static vk::Extent2D      set_render[2] {}, set_output[2] {};
+	static int               fresh[2] {}; // (menu-nativo-ui) frames left with the history reset after a size change
 	const int                slot = taa_slot ? 1 : 0;
 	if (set_render[slot] != render || set_output[slot] != upscale) {
+		// (The 3D's size changed while playing - the game's Options "Resolución 3D" / "Calidad del reescalado": its
+		// history (the previous frames at the old size, their jitter phase) is no image of this one; without a reset
+		// DLSS kept blending it in and the picture shook (the user's test, log 20261130-004523-172). Streamline's
+		// guidance: reset on a resolution change. Two frames, as the game's own camera cut.)
+		fresh[slot] = 2;
 		const double ratio = static_cast<double>(upscale.height) / render.height;
 		sl::DLSSOptions options {};
 		// (NGX refuses DLSS's ultra quality mode, 0xbad00010 "unsupported parameter" on every evaluate: 1.3x renders
@@ -1538,7 +1544,8 @@ bool DlssEvaluate(VkCommandBuffer command, const VulkanImage& color, vk::ImageVi
 		}();
 		constants.jitterOffset = sl::float2(jitter_sign * constants.jitterOffset.x, jitter_sign * constants.jitterOffset.y);
 	}
-	constants.reset        = reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+	constants.reset        = reset || fresh[slot] > 0 ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+	if (fresh[slot] > 0) --fresh[slot];
 	if (!camera.valid) {
 		// (No camera this frame: the vectors as they are, in UV units towards the motion.)
 		static const float mv_sign = [] {

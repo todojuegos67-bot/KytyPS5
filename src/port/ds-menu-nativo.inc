@@ -534,10 +534,19 @@ uint32_t SrDisplayHeight() {
 	const uint32_t d = Loader::DemonsSoulsRenderSize::g_lod_display_height;
 	return d != 0 ? d : 2160u;
 }
+// (menu-nativo-ui) Reescalador: the family (DLSS needs Streamline from the start, each upscaler its own resources made at
+// start: frame-gen.cpp / fsr4-sr.cpp / xess-sr.cpp read KYTY_UPSCALER once): saved in settings.ini, applied at the next start.
+const Choice kUpscalers[] = {{"dlss", "DLSS (al reiniciar)"}, {"fsr4", "FSR 4 (al reiniciar)"}, {"fsr", "FSR 3.1 (al reiniciar)"},
+                             {"xess", "XeSS (al reiniciar)"}, {"nativo", "Sin reescalador (al reiniciar)"}};
+std::string ResFamily(const std::string& res) {
+	const std::string f = res.substr(0, res.find('-'));
+	return f == "dlss" || f == "fsr4" || f == "fsr" || f == "xess" ? f : std::string("nativo");
+}
 int g_res_measure = 0; // frames left to time after a render size change (NativeTick)
 std::chrono::steady_clock::time_point g_res_last {};
 double g_res_worst = 0.0;
 NRow g_nrows[] = {
+    {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador. Se guarda y se aplica al reiniciar el juego.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
     {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS: menos calidad, más FPS. Al cambiarla, un fotograma más lento.", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
     {"RES3D", "Resolución 3D", "Altura a la que se dibuja el 3D (el reescalado la sube a tu pantalla). Al cambiarla, un fotograma más lento.", kRes3d, 8, nullptr, nullptr, -1, 'r'},
     {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco).", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
@@ -722,6 +731,12 @@ void EmuApply(const Settings& s) {
 
 int NIndex(const NRow& r, const Settings& s) {
 	if (r.choices == nullptr) return r.flag != nullptr && (s.*(r.flag)) ? 1 : 0;
+	if (r.live == 'u') { // (Reescalador: the family settings.ini has)
+		const std::string f = ResFamily(s.res);
+		for (int i = 0; i < r.count; i++)
+			if (f == r.choices[i].id) return i;
+		return r.count - 1;
+	}
 	if (r.str == nullptr) { // (Resolución 3D / Calidad del reescalado: the height in effect, the nearest choice)
 		const int  now   = static_cast<int>(Loader::DemonsSoulsRenderSize::RenderHeightNow());
 		const auto h_of  = [&](int i) {
@@ -744,7 +759,10 @@ void InstallNative() {
 	ResolveQualityAuto(&g_edit, g_rt.pc); // (ibl / tess "" -> by the output, as the menus show them)
 	const std::string              lang = I18n::Language();
 	std::vector<MenuNativoUi::Row> rows;
+	const char* upscaler = std::getenv("KYTY_UPSCALER");
+	const bool  sr       = upscaler != nullptr && *upscaler != '\0';
 	for (const auto& r: g_nrows) {
+		if ((r.live == 'r' || r.live == 'q') && !sr) continue; // (no upscaler: Resolución 3D / Calidad not offered)
 		MenuNativoUi::Row x;
 		x.id      = r.id;
 		x.is_bool = false; // (log 20261130-002341-971: on / off entries never reached S; every entry is a choice list now)
@@ -874,6 +892,26 @@ void NativeTick() {
 		const int v = r.pending;
 		r.pending   = -1;
 		if (v == NIndex(r, g_edit)) continue;
+		if (r.live == 'u') { // (Reescalador: the same quality in the new family; the next start)
+			const std::string want = r.choices[v].id;
+			double            ratio = 1.5;
+			for (int i = 0; i < kResModeCount; i++)
+				if (g_edit.res == kResModes[i].id && kResModes[i].upscaler[0] != '\0') ratio = kResModes[i].value;
+			if (want == "nativo") {
+				g_edit.res = "nativo";
+			} else {
+				double best = 1e9;
+				for (int i = 0; i < kResModeCount; i++)
+					if (want == kResModes[i].upscaler && std::strstr(kResModes[i].id, "dinamico") == nullptr) {
+						const double d = std::fabs(kResModes[i].value - ratio);
+						if (d < best) best = d, g_edit.res = kResModes[i].id;
+					}
+			}
+			changed_any = true;
+			std::printf("[menu-nativo] Reescalador: %s (res=%s) guardado; se aplica al reiniciar el juego\n", want.c_str(), g_edit.res.c_str());
+			std::fflush(stdout);
+			continue;
+		}
 		if (r.live == 'r' || r.live == 'q') { // (Resolución 3D / Calidad del reescalado: no settings.ini key; this session)
 			const uint32_t h = r.live == 'q' ? static_cast<uint32_t>(std::lround(SrDisplayHeight() / std::atof(r.choices[v].id)))
 			                                 : static_cast<uint32_t>(std::atoi(r.choices[v].id));
