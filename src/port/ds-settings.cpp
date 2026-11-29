@@ -66,8 +66,6 @@ const Choice kSimCpu[]  = {{"real", "CPU: la real"}, {"8", "CPU: 8 hilos (4 nucl
 const int    kSimCpuCount  = 4;
 const Choice kSimRam[]  = {{"real", "RAM: la real"}, {"8", "RAM: 8 GB"}, {"16", "RAM: 16 GB"}};
 const int    kSimRamCount  = 3;
-const Choice kSimVram[] = {{"real", "VRAM: la real"}, {"8", "VRAM: 8 GB"}, {"6", "VRAM: 6 GB"}};
-const int    kSimVramCount = 3;
 const Choice kSharpness[] = {{"auto", "Nitidez: auto"}, {"0", "Nitidez: 0"}, {"0.25", "Nitidez: 25%"}, {"0.5", "Nitidez: 50%"}, {"0.75", "Nitidez: 75%"}, {"1", "Nitidez: 100%"}};
 const int    kSharpnessCount = 6;
 const Choice kDlssPresets[] = {{"auto", "DLSS auto"}, {"K", "DLSS 4 (K)"}, {"L", "DLSS 4.5 (L)"}, {"M", "DLSS 4.5 (M)"}};
@@ -309,12 +307,10 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	// (sim-equipo) The test module; the old switch counts as VRAM 8 GB. Bad values: "real".
 	str("sim_cpu", s->sim_cpu);
 	str("sim_ram", s->sim_ram);
-	str("sim_vram", s->sim_vram);
-	if (s->simulate_vram8 && v.find("sim_vram") == v.end()) s->sim_vram = "8";
 	if (s->sim_cpu != "8" && s->sim_cpu != "12" && s->sim_cpu != "16") s->sim_cpu = "real";
 	if (s->sim_ram != "8" && s->sim_ram != "16") s->sim_ram = "real";
-	if (s->sim_vram != "8" && s->sim_vram != "6") s->sim_vram = "real";
-	s->simulate_vram8 = s->sim_vram == "8";
+	boo("simular_vram_6gb", s->simulate_vram6); // (sim-vram6)
+	if (s->simulate_vram8) s->simulate_vram6 = false; // (8 GB wins: as the release)
 	// (sim-equipo) Before Cpu5::Get below: the CPU it counts is the simulated one (sim-cpus.h).
 	if (s->sim_cpu != "real") _putenv_s("KYTY_SIM_CPUS", s->sim_cpu.c_str());
 	// (11-14) Option back in the launcher (Simular gráfica de 8 GB, pruebas): the file's value counts.
@@ -554,10 +550,10 @@ std::string SettingsText(const Settings& s) {
 	  << "; Pruebas: el juego como en un PC de 16 GB de RAM / con una gráfica de 8 GB\n"
 	  << "simular_ram_16gb=" << b(s.simulate_ram16) << "\n"
 	  << "simular_vram_8gb=" << b(s.simulate_vram8) << "\n"
-	  << "; MODO DE PRUEBA: simular un PC pequeno. real = tu PC; sim_cpu 8/12/16 hilos, sim_ram 8/16 GB, sim_vram 8/6 GB\n"
+	  << "; MODO DE PRUEBA: simular un PC pequeno. real = tu PC; sim_cpu 8/12/16 hilos, sim_ram 8/16 GB; grafica de 6 GB (como simular_vram_8gb)\n"
 	  << "sim_cpu=" << s.sim_cpu << "\n"
 	  << "sim_ram=" << s.sim_ram << "\n"
-	  << "sim_vram=" << s.sim_vram << "\n"
+	  << "simular_vram_6gb=" << b(s.simulate_vram6) << "\n"
 	  << "; Ryzen con dos CCD: 0 = el juego en el CCD con más cache L3 (más rápido); 1 = todos los núcleos\n"
 	  << "todos_los_ccd=" << b(s.all_ccds) << "\n"
 	  << "; Carga de shaders al máximo: la preparacion de shaders del juego con todos los hilos de la CPU (1) o con pocos (0)\n"
@@ -1637,7 +1633,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// loaded). Unset: 3072 MiB with 8 GB of video memory or less (or simular_vram_8gb), 4096 MiB above; "0": the
 		// game's 8192; N: N MiB.
 		std::string pool_mb = env.Get("KYTY_DS_TEXTURE_POOL_MB");
-		const int   vram_gb = s.sim_vram == "8" ? 8 : s.sim_vram == "6" ? 6 : static_cast<int>((pc.vram + (512ull << 20)) >> 30);
+		const int   vram_gb = s.simulate_vram8 ? 8 : s.simulate_vram6 ? 6 : static_cast<int>((pc.vram + (512ull << 20)) >> 30);
 		if (false && pool_mb.empty() && vram_gb > 0) pool_mb = vram_gb <= 8 ? "3072" : "4096";
 		// (SPILL2, 11-27) Con KYTY_VRAM_RAM_SPILL=1 en tarjetas de 8 GB o menos: pool del juego 2560 MiB. Ghidra 0xac9d80
 		// (releido 11-27): presupuesto = pool<<20 - fijo (mgr+0x286048), min con lo libre de su monton (0x80d540); si no cabe,
@@ -1773,7 +1769,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	const auto sim_set = [&](const char* key, const std::string& value) {
 		if (s.extra.find(std::string(key) + "=") == std::string::npos) env.Set(key, value);
 	};
-	sim_set("KYTY_SIMULATE_VRAM_MB", s.sim_vram == "8" ? "8192" : s.sim_vram == "6" ? "6144" : "");
+	env.Set("KYTY_SIMULATE_VRAM_MB", s.simulate_vram8 ? "8192" : s.simulate_vram6 ? "6144" : ""); // (as the release; sim-vram6: 6144)
 	sim_set("KYTY_SIM_CPUS", s.sim_cpu == "real" ? "" : s.sim_cpu);
 	sim_set("KYTY_SIMULATE_RAM_MB", s.sim_ram == "8" ? "8192" : s.sim_ram == "16" ? "16384" : "");
 	env.Set("KYTY_UNLOCK_30", "0");
@@ -1854,7 +1850,7 @@ bool NeedsRestart(const Settings& l, const Settings& n) {
 	       l.kbm != n.kbm || l.kbm_sens != n.kbm_sens || l.kbm_antidz != n.kbm_antidz || l.kbm_map != n.kbm_map ||
 	       l.pad_map != n.pad_map || l.game_settings != n.game_settings || l.kbm_camera != n.kbm_camera || l.kbm_warp != n.kbm_warp || l.ram16_boost != n.ram16_boost || l.perf_pm4_regfile != n.perf_pm4_regfile || l.perf_upload_lanes != n.perf_upload_lanes || l.perf_upload_help != n.perf_upload_help || l.perf_spin_gate != n.perf_spin_gate || l.perf_eager_feedback != n.perf_eager_feedback || l.perf_feedback_batch != n.perf_feedback_batch || l.perf_lane_wide != n.perf_lane_wide || l.profile16 != n.profile16 || l.simulate_ram16 != n.simulate_ram16 ||
 	       l.safe_gpu != n.safe_gpu || l.quality != n.quality || l.texture_reduce != n.texture_reduce ||
-	       l.simulate_vram8 != n.simulate_vram8 || l.sim_cpu != n.sim_cpu || l.sim_ram != n.sim_ram || l.sim_vram != n.sim_vram || l.all_ccds != n.all_ccds || l.shader_turbo != n.shader_turbo || l.extra != n.extra ||
+	       l.simulate_vram8 != n.simulate_vram8 || l.sim_cpu != n.sim_cpu || l.sim_ram != n.sim_ram || l.simulate_vram6 != n.simulate_vram6 || l.all_ccds != n.all_ccds || l.shader_turbo != n.shader_turbo || l.extra != n.extra ||
 	       l.rt_ss_refl != n.rt_ss_refl || l.path_tracing != n.path_tracing || l.rt_refl_sharp != n.rt_refl_sharp || l.rt_refl_waves != n.rt_refl_waves || l.rt_ssgi != n.rt_ssgi || l.rt_shadows != n.rt_shadows || l.ao != n.ao || l.smoke != n.smoke || l.ibl != n.ibl || l.tess != n.tess ||
 	       l.torch != n.torch || l.lens_flare != n.lens_flare || l.rt_hw_exp != n.rt_hw_exp || l.dlss5 != n.dlss5 ||
 	       l.dlss5_unsigned != n.dlss5_unsigned || l.dlss5_strength != n.dlss5_strength ||

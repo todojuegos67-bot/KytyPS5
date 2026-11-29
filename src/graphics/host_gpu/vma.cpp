@@ -581,9 +581,9 @@ void GraphicContext::LogVideoMemory(const char* label) const {
 	const uint64_t driver          = video - std::min(video, local + plain_in_video);
 	std::printf("Video memory (%s): %" PRIu64 " MiB in use of %" PRIu64 " MiB (VMA device-local %" PRIu64 " MiB, plain type %" PRIu64
 	            " MiB in video memory, driver %" PRIu64 " MiB); GPU system memory %" PRIu64 " MiB (plain type %" PRIu64
-	            " MiB, host-visible %" PRIu64 " MiB); tarjeta %" PRIu64 " MiB%s\n",
+	            " MiB, host-visible %" PRIu64 " MiB)\n",
 	            label, video >> 20u, budget >> 20u, local >> 20u, plain_in_video >> 20u, driver >> 20u, shared >> 20u,
-	            plain_in_system >> 20u, host >> 20u, VramCardBytes() >> 20u, g_simulated_vram != 0 ? " (SIMULADA)" : "");
+	            plain_in_system >> 20u, host >> 20u);
 	if (std::strcmp(label, "30 s") == 0) {
 		// (VRAM-REAL) Uso real: el del proceso (DXGI, lo que Task Manager da al proceso), lo que son caches/VMA, lo que no
 		// (driver: pipelines, swapchain, memoria interna) y lo que tienen los demas procesos en la misma tarjeta.

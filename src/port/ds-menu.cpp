@@ -3137,11 +3137,11 @@ void DrawPcTab(float unit) {
 	ImGui::PopFont();
 	const auto& pc  = g_rt.pc;
 	std::string gpu = pc.gpu.empty() ? std::string(I18n::T("no detectada")) : pc.gpu;
-	if (pc.vram > 0) gpu += "  (" + (g_rt.launched.sim_vram == "8" || g_rt.launched.sim_vram == "6" ? g_rt.launched.sim_vram + " GB " + I18n::T("simulados") : std::to_string((pc.vram + (512ull << 20)) >> 30) + " GB") + ")";
+	if (pc.vram > 0) gpu += "  (" + (g_rt.launched.simulate_vram8 ? std::string(I18n::T("8 GB simulados")) : g_rt.launched.simulate_vram6 ? std::string(I18n::T("6 GB simulados")) : std::to_string((pc.vram + (512ull << 20)) >> 30) + " GB") + ")";
 	if (!pc.nvidia && !pc.gpu.empty()) gpu += std::string("  (") + I18n::T("sin DLSS: solo NVIDIA") + ")";
 	InfoLine("Gráfica", gpu, ink);
 	if (g_rt.launched.SimActive()) // (sim-equipo) the run is a test: say so where the PC is described
-		InfoLine("MODO DE PRUEBA", std::string("CPU ") + g_rt.launched.sim_cpu + " | RAM " + g_rt.launched.sim_ram + " | VRAM " + g_rt.launched.sim_vram, red);
+		InfoLine("MODO DE PRUEBA", std::string("CPU ") + g_rt.launched.sim_cpu + " | RAM " + g_rt.launched.sim_ram + " | VRAM " + (g_rt.launched.simulate_vram6 ? "6" : g_rt.launched.simulate_vram8 ? "8" : "real"), red);
 	// (sim-cpus2) La CPU y la RAM simuladas, si las hay.
 	InfoLine("Procesador y RAM", (pc.cpu.empty() ? std::string("?") : pc.cpu) +
 	                                 (g_rt.launched.sim_cpu != "real" ? "  (" + g_rt.launched.sim_cpu + " " + I18n::T("hilos simulados") + ")" : std::string()) + "  |  " +
@@ -3312,7 +3312,7 @@ void DrawConfigurator(float unit, bool in_tab = false) {
 	ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 14 * unit);
 	ImGui::BeginChild("##hw", {0, 330 * unit}, ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
 	std::string gpu = pc.gpu.empty() ? std::string(I18n::T("no detectada")) : pc.gpu;
-	if (pc.vram > 0) gpu += "  -  " + (g_rt.launched.sim_vram == "8" || g_rt.launched.sim_vram == "6" ? g_rt.launched.sim_vram + I18n::T(" GB de VRAM") + " (" + I18n::T("simulados") + ")" : std::to_string((pc.vram + (512ull << 20)) >> 30) + I18n::T(" GB de VRAM"));
+	if (pc.vram > 0) gpu += "  -  " + (g_rt.launched.simulate_vram8 ? std::string(I18n::T("8 GB de VRAM (simulados)")) : g_rt.launched.simulate_vram6 ? std::string(I18n::T("6 GB de VRAM (simulados)")) : std::to_string((pc.vram + (512ull << 20)) >> 30) + I18n::T(" GB de VRAM"));
 	InfoLine("Tarjeta gráfica", gpu, ink);
 	std::string cpu = pc.cpu.empty() ? std::string("?") : pc.cpu;
 	if (pc.cpu_cores > 0) cpu += "  -  " + std::to_string(pc.cpu_cores) + I18n::T(" núcleos / ") + std::to_string(pc.cpu_threads) + I18n::T(" hilos");
@@ -5070,9 +5070,16 @@ void LauncherPerformance(Settings& s) {
 	        "Hilos de CPU que puede usar el juego (los primeros de tu procesador): 8 = 4 núcleos, 12 = 6 núcleos, 16 = 8 núcleos.");
 	LChoice("RAM simulada", kSimRam, kSimRamCount, s.sim_ram,
 	        "RAM total del PC simulado: el resto de tu RAM queda apartada y bloqueada mientras juegas (se libera al cerrar).");
-	LChoice("VRAM simulada", kSimVram, kSimVramCount, s.sim_vram,
-	        "Memoria de vídeo de la gráfica simulada: el juego y sus cachés se ajustan a ese tamaño.");
-	s.simulate_vram8 = s.sim_vram == "8";
+	// (11-14) Pruebas: la gráfica limitada a 8 GB de memoria de vídeo (KYTY_SIMULATE_VRAM_MB=8192).
+	if (LCheckRow("Simular gráfica de 8 GB (pruebas)", s.simulate_vram8,
+	              "Solo para pruebas: el juego usa como mucho 8 GB de memoria de vídeo, como en una gráfica de 8 GB, aunque la tuya tenga más. Se aplica al iniciar el juego.") &&
+	    s.simulate_vram8)
+		s.simulate_vram6 = false;
+	// (sim-vram6) Lo mismo con 6 GB (KYTY_SIMULATE_VRAM_MB=6144), el mismo camino que la de 8 GB.
+	if (LCheckRow("Simular gráfica de 6 GB (pruebas)", s.simulate_vram6,
+	              "Solo para pruebas: el juego usa como mucho 6 GB de memoria de vídeo, como en una gráfica de 6 GB, aunque la tuya tenga más. Se aplica al iniciar el juego.") &&
+	    s.simulate_vram6)
+		s.simulate_vram8 = false;
 	{
 		// (perfopts-1107) Opciones de rendimiento: upstream KytyPS5's opt-in switches, off = as before.
 		const float y = RowY() + U(4);
@@ -7900,11 +7907,10 @@ void Sample(LogState& L,
 		if (nv.clock != nullptr) nv.clock(nv.dev, 0 /* graphics */, &clk);
 		nv.mem(nv.dev, m);
 		// (11-12) Simular grafica de 8 GB: the ballast held to simulate it is not the game's (14.7 / 8 GB before).
-		const bool     sim_v   = g_rt.launched.sim_vram == "8" || g_rt.launched.sim_vram == "6"; // (sim-vram2: 6 GB tambien)
-		const uint64_t ballast = sim_v ? LocalPlatform::SimulationBallast() : 0;
+		const uint64_t ballast = g_rt.launched.simulate_vram8 || g_rt.launched.simulate_vram6 ? LocalPlatform::SimulationBallast() : 0;
 		const double used = static_cast<double>((m[2] > ballast ? m[2] - ballast : 0) >> 20);
 		// (11-12) Simular grafica de 8 GB: the overlay shows the simulated card's 8 GB.
-		const double total = g_rt.launched.sim_vram == "8" ? 8192.0 : g_rt.launched.sim_vram == "6" ? 6144.0 : static_cast<double>(m[0] >> 20);
+		const double total = g_rt.launched.simulate_vram8 ? 8192.0 : g_rt.launched.simulate_vram6 ? 6144.0 : static_cast<double>(m[0] >> 20);
 		rows.push_back({"GPU", Fmt("%3u %%   %u C", u[0], t), kOrange});
 		if (clk > 0) rows.push_back({"GPU reloj", Fmt("%4u MHz", clk), kOrange});
 		rows.push_back({"VRAM", Fmt("%.1f / %.0f GB", used / 1024.0, total / 1024.0), UseColor(used, total)});
