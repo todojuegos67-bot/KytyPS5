@@ -48,6 +48,7 @@ struct Row {
 	std::string es, en, tip_es, tip_en;                    // the entry's caption and tooltip
 	std::vector<std::pair<std::string, std::string>> opts; // (es, en) for an int row
 	int         def = 0;                                   // the value settings.ini has now (index / 0-1)
+	int         tab = 0;                                   // (menu-tab) 0 AJUSTES, 1 EFECTOS
 };
 
 inline std::mutex        g_mutex;
@@ -468,8 +469,12 @@ struct Cloner {
 // its tail (two 38-byte entries per page: u32, GUID, u32, u32, u8, u32 hash, evaluator none = ffffffff 00): those
 // entries are copied with the new GUID. Tail = LEB128 size, u32 count, entries, u32 0 (FUN_008e4520 / FUN_008defd0).
 constexpr const char* kTabScene = "DisplaySettings", *kTabHeading = "SETTINGS_HEADING_DISPLAY", *kTabTip = "SETTINGS_TOOLTIP_DISPLAY_TAB";
-inline std::string TabHeadingKey() { return Pad("SP_TAB_AJUSTES", std::strlen(kTabHeading)); }
-inline std::string TabTipKey() { return Pad("SP_TAB_TT", std::strlen(kTabTip)); }
+// (two tabs: AJUSTES and EFECTOS, each fitting without scrolling as the game's Audio page; a list scrolled with the Help
+// page's switches drew its values over the tab column, captures 93f79f93 / e7f9154b)
+constexpr int      kTabs = 2;
+inline std::string TabHeadingKey(int t) { return Pad(t == 0 ? "SP_TAB_AJUSTES" : "SP_TAB_EFECTOS", std::strlen(kTabHeading)); }
+inline std::string TabTipKey(int t) { return Pad(t == 0 ? "SP_TAB_TT" : "SP_TAB_TT2", std::strlen(kTabTip)); }
+inline std::string TabScene(int t) { return Pad(t == 0 ? "PortAjustesUI" : "PortEfectosUI", std::strlen(kTabScene)); }
 
 namespace Detail {
 // A subtree copied with new GUIDs (`gmap` collects old -> new for every node and component ref), `strings` replaced;
@@ -579,136 +584,84 @@ inline bool BuildCgpr(const std::vector<uint8_t>& in, std::vector<uint8_t>* out,
 	}
 	const Node tb = *fg, ti = *vm, tpage = *page, tbtn = *btn; // (copies: the tree grows below)
 	Cloner     cl {f};
-	// 1. our rows (from the Display page's own FilmGrain / VisualMode)
-	std::vector<Node> added;
-	for (const auto& r: rows) {
-		Node n;
-		if (!cl.Clone(r.is_bool ? tb : ti, r, n)) {
-			*why = "no se pudo clonar " + r.id;
-			return false;
-		}
-		added.push_back(std::move(n));
-	}
-	// 2. the tab: button + page, one GUID map (the button names the page's Scene by its GUID)
-	const std::vector<std::pair<Bytes, Bytes>> strings = {{Str(kTabScene), Str(Pad("PortAjustesUI", std::strlen(kTabScene)))},
-	                                                      {Str(kTabHeading), Str(TabHeadingKey())},
-	                                                      {Str(kTabTip), Str(TabTipKey())}};
-	std::vector<std::pair<Bytes, Bytes>> gmap;
-	std::map<uint32_t, uint32_t>         cmap;
-	const std::string                    bn = "PortButton", pn = "SettingsPageBG";
-	CollectGuids(cl, tbtn, gmap);
-	const size_t page_first = gmap.size();
-	CollectGuids(cl, tpage, gmap);
-	Node nbtn  = CopyTree(f, tbtn, strings, gmap, 0, cmap, Bytes(bn.begin(), bn.end()));
-	Node npage = CopyTree(f, tpage, strings, gmap, page_first, cmap, Bytes(pn.begin(), pn.end()));
-	// (the page's list: our rows instead of the Display entries)
-	Node* nmenu = nullptr;
-	for (auto& k: npage.kids)
-		if (NameIs(k, "MenuContents")) nmenu = &k;
-	if (nmenu == nullptr) {
-		*why = "la copia de la pagina no tiene MenuContents";
-		return false;
-	}
-	nmenu->kids = std::move(added);
-	// (the new list scrolls: the scroll switches of the Help page's list, the one game list that scrolls entries
-	// (CCPLdrUIBehaviorMenuList FUN_00e27e40: 0xc212136f +0xd4, 0x77f68be0 +0xd8 visible height, 0xb5bbe643 +0xdc,
-	// 0x3fc6c5a4 +0x125, 0xc4fe0b47 +0x128 step), WITHOUT its margins and its UpdateElementPosAndSize (on the Display
-	// page those moved the values onto the tab column, user's capture 93f79f93))
-	{
-		Props help;
-		const std::function<void(const Node&, bool)> find_help = [&](const Node& n, bool in_help) {
-			const bool here = in_help || NameIs(n, "HelpMenu");
-			if (here && NameIs(n, "MenuContents") && help.empty())
-				for (const auto& c: n.comps) {
-					if (c.second >= f.comps.size()) continue;
-					const Bytes& b = f.comps[c.second].second;
-					Reader r {b};
-					const uint32_t sub = r.U32();
-					const uint32_t sz  = r.Leb();
-					Props          x;
-					if (!r.bad && sub == Fnv("MenuList") && r.o + sz <= b.size() &&
-					    ParseProps(Bytes(b.begin() + static_cast<std::ptrdiff_t>(r.o), b.begin() + static_cast<std::ptrdiff_t>(r.o + sz)), x))
-						for (const auto& h: x)
-							if (h.first == kScrollProps[2]) help = x;
-				}
-			for (const auto& k: n.kids) find_help(k, here);
-		};
-		for (const auto& n: f.nodes) find_help(n, false);
-		bool done = false;
-		for (auto& c: nmenu->comps) {
-			if (c.second >= f.comps.size() || help.empty()) continue;
-			const Bytes b = f.comps[c.second].second;
-			Reader r {b};
-			const uint32_t sub = r.U32();
-			const uint32_t sz  = r.Leb();
-			Props          pr;
-			if (r.bad || sub != Fnv("MenuList") || r.o + sz > b.size() ||
-			    !ParseProps(Bytes(b.begin() + static_cast<std::ptrdiff_t>(r.o), b.begin() + static_cast<std::ptrdiff_t>(r.o + sz)), pr))
-				continue;
-			for (size_t w = 0; w < 5; w++) // (the first five: not the margins)
-				for (const auto& h: help)
-					if (h.first == kScrollProps[w]) {
-						bool have = false;
-						for (auto& h2: pr)
-							if (h2.first == h.first) have = true, h2.second = h.second;
-						if (!have) pr.push_back(h);
-					}
-			Bytes nb;
-			PutU32(nb, sub);
-			const Bytes body = PropsBytes(pr);
-			PutLeb(nb, static_cast<uint32_t>(body.size()));
-			Put(nb, body);
-			nb.insert(nb.end(), b.begin() + static_cast<std::ptrdiff_t>(r.o + sz), b.end());
-			f.comps.emplace_back(f.comps[c.second].first, std::move(nb));
-			c.second = static_cast<uint32_t>(f.comps.size() - 1);
-			done     = true;
-		}
-		if (!done) {
-			*why = "la lista de AJUSTES no se pudo hacer desplazable";
-			return false;
-		}
-	}
-	// 3. the menu's Scene (and any other component outside the copies) learns the new page
-	std::set<uint32_t> copies; // (the copies, and the originals the copied subtrees use: those belong to the tab itself)
-	for (const auto& [o, nidx]: cmap) copies.insert(nidx), copies.insert(o);
 	int twins = 0;
-	for (uint32_t i = 0; i < f.comps.size(); i++) {
-		if (copies.count(i) != 0) continue;
-		bool names_old = false;
-		for (const auto& [o, nw]: gmap)
-			if (std::search(f.comps[i].second.begin(), f.comps[i].second.end(), o.begin(), o.end()) != f.comps[i].second.end()) names_old = true;
-		if (!names_old) continue;
-		if (!TwinTailEntries(f.comps[i].second, gmap, &twins)) {
-			*why = "una referencia a la pestana Pantalla con otra forma (componente " + std::to_string(i) + ")";
+	size_t guids = 0;
+	for (int tab = 0; tab < kTabs; tab++) {
+		// 1. this tab's rows (from the Display page's own FilmGrain / VisualMode: the same layout components)
+		std::vector<Node> added;
+		for (const auto& r: rows) {
+			if (r.tab != tab) continue;
+			Node n;
+			if (!cl.Clone(r.is_bool ? tb : ti, r, n)) {
+				*why = "no se pudo clonar " + r.id;
+				return false;
+			}
+			added.push_back(std::move(n));
+		}
+		// 2. the tab: button + page, one GUID map (the button names the page's Scene by its GUID)
+		const std::vector<std::pair<Bytes, Bytes>> strings = {{Str(kTabScene), Str(TabScene(tab))},
+		                                                      {Str(kTabHeading), Str(TabHeadingKey(tab))},
+		                                                      {Str(kTabTip), Str(TabTipKey(tab))}};
+		std::vector<std::pair<Bytes, Bytes>> gmap;
+		std::map<uint32_t, uint32_t>         cmap;
+		const std::string                    bn = tab == 0 ? "PortButton" : "PortButton2", pn = "SettingsPageBG";
+		CollectGuids(cl, tbtn, gmap);
+		const size_t page_first = gmap.size();
+		CollectGuids(cl, tpage, gmap);
+		Node nbtn  = CopyTree(f, tbtn, strings, gmap, 0, cmap, Bytes(bn.begin(), bn.end()));
+		Node npage = CopyTree(f, tpage, strings, gmap, page_first, cmap, Bytes(pn.begin(), pn.end()));
+		Node* nmenu = nullptr;
+		for (auto& k: npage.kids)
+			if (NameIs(k, "MenuContents")) nmenu = &k;
+		if (nmenu == nullptr) {
+			*why = "la copia de la pagina no tiene MenuContents";
 			return false;
 		}
+		nmenu->kids = std::move(added); // (its MenuList as the Display page's: no scroll switches)
+		// 3. the menu's Scene learns the new page
+		std::set<uint32_t> copies; // (the copies, and the originals the copied subtrees use)
+		for (const auto& [o, nidx]: cmap) copies.insert(nidx), copies.insert(o);
+		int tw = 0;
+		for (uint32_t i = 0; i < f.comps.size(); i++) {
+			if (copies.count(i) != 0) continue;
+			bool names_old = false;
+			for (const auto& [o, nw]: gmap)
+				if (std::search(f.comps[i].second.begin(), f.comps[i].second.end(), o.begin(), o.end()) != f.comps[i].second.end()) names_old = true;
+			if (!names_old) continue;
+			if (!TwinTailEntries(f.comps[i].second, gmap, &tw)) {
+				*why = "una referencia a la pestana Pantalla con otra forma (componente " + std::to_string(i) + ")";
+				return false;
+			}
+		}
+		if (tw == 0) {
+			*why = "ninguna escena enlaza la pagina nueva";
+			return false;
+		}
+		twins += tw;
+		guids += gmap.size();
+		// 4. into the tree: the button before Salir (ExitGameButton), the page after the last page
+		Node* tabs  = Parent(f.nodes, Find(f.nodes, "DisplayButton"));
+		Node* pages = Parent(f.nodes, Parent(f.nodes, Parent(f.nodes, Find(f.nodes, "FilmGrain"))));
+		if (tabs == nullptr || pages == nullptr) {
+			*why = "no estan SettingsButtonTabs / SettingsPages";
+			return false;
+		}
+		auto at = tabs->kids.end();
+		for (auto it = tabs->kids.begin(); it != tabs->kids.end(); ++it)
+			if (NameIs(*it, "ExitGameButton")) at = it;
+		tabs->kids.insert(at, std::move(nbtn));
+		size_t last_page = 0;
+		for (size_t i = 0; i < pages->kids.size(); i++)
+			if (NameIs(pages->kids[i], "SettingsPageBG")) last_page = i + 1;
+		pages->kids.insert(pages->kids.begin() + static_cast<std::ptrdiff_t>(last_page), std::move(npage));
 	}
-	if (twins == 0) {
-		*why = "ninguna escena enlaza la pagina nueva";
-		return false;
-	}
-	// 4. into the tree: the button before "salir" (ExitGameButton), the page after the last page
-	Node* tabs  = Parent(f.nodes, Find(f.nodes, "DisplayButton"));
-	Node* pages = Parent(f.nodes, Find(f.nodes, "FilmGrain") != nullptr ? Parent(f.nodes, Parent(f.nodes, Find(f.nodes, "FilmGrain"))) : nullptr);
-	if (tabs == nullptr || pages == nullptr) {
-		*why = "no estan SettingsButtonTabs / SettingsPages";
-		return false;
-	}
-	auto at = tabs->kids.end();
-	for (auto it = tabs->kids.begin(); it != tabs->kids.end(); ++it)
-		if (NameIs(*it, "ExitGameButton")) at = it;
-	tabs->kids.insert(at, std::move(nbtn));
-	size_t last_page = 0;
-	for (size_t i = 0; i < pages->kids.size(); i++)
-		if (NameIs(pages->kids[i], "SettingsPageBG")) last_page = i + 1;
-	pages->kids.insert(pages->kids.begin() + static_cast<std::ptrdiff_t>(last_page), std::move(npage));
 	*out = Write(f);
 	File check;
 	if (!Parse(*out, check)) {
 		*why = "el resultado no se vuelve a leer";
 		return false;
 	}
-	std::printf("[menu-nativo] pestana AJUSTES: %zu entradas, %d enlaces de escena, %zu GUIDs nuevos\n", rows.size(), twins, gmap.size());
+	std::printf("[menu-nativo] pestanas AJUSTES y EFECTOS: %zu entradas, %d enlaces de escena, %zu GUIDs nuevos\n", rows.size(), twins, guids);
 	return true;
 }
 
@@ -726,8 +679,10 @@ inline std::vector<uint8_t> BuildCtxt(std::vector<uint8_t> in, bool spanish) {
 		std::snprintf(h, sizeof(h), "%08X", FnvUpper(key));
 		add += key + ":" + h + "=" + text + "\n";
 	};
-	line(TabHeadingKey(), spanish ? "AJUSTES" : "PC SETTINGS");
-	line(TabTipKey(), spanish ? "Ajustes gráficos del port: se aplican al momento con \"Aplicar cambios\"." : "The port's graphics settings, applied live with \"Apply\".");
+	line(TabHeadingKey(0), spanish ? "AJUSTES" : "PC SETTINGS");
+	line(TabTipKey(0), spanish ? "Ajustes gráficos del port: se aplican al momento con \"Aplicar cambios\"." : "The port's graphics settings, applied live with \"Apply\".");
+	line(TabHeadingKey(1), spanish ? "EFECTOS" : "PC EFFECTS");
+	line(TabTipKey(1), spanish ? "Filtrado, nitidez y efectos del port: se aplican al momento con \"Aplicar cambios\"." : "The port's filtering, sharpness and effects, applied live with \"Apply\".");
 	for (const auto& r: rows) {
 		line(EntryKey(r), spanish ? r.es : r.en);
 		line(TipKey(r), spanish ? r.tip_es : r.tip_en);

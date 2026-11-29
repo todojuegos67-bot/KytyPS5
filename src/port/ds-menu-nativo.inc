@@ -538,10 +538,8 @@ int g_res_measure = 0; // frames left to time after a render size change (Native
 std::chrono::steady_clock::time_point g_res_last {};
 double g_res_worst = 0.0;
 NRow g_nrows[] = {
-    // (menu-nativo-ui) "Aplicar cambios": the changes made in the rows below are applied when this entry is switched.
-    {"APLICAR", "Aplicar cambios", "Cambia esta opción para aplicar al momento los ajustes que hayas cambiado abajo.", nullptr, 0},
-    {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS: menos calidad, más FPS. Al aplicar, un fotograma más lento.", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
-    {"RES3D", "Resolución 3D", "Altura a la que se dibuja el 3D (el reescalado la sube a tu pantalla). Al aplicar, un fotograma más lento.", kRes3d, 8, nullptr, nullptr, -1, 'r'},
+    {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS: menos calidad, más FPS. Al cambiarla, un fotograma más lento.", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
+    {"RES3D", "Resolución 3D", "Altura a la que se dibuja el 3D (el reescalado la sube a tu pantalla). Al cambiarla, un fotograma más lento.", kRes3d, 8, nullptr, nullptr, -1, 'r'},
     {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco).", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
     {"SOMBRAS", "Sombras", "Calidad y alcance de las sombras. Al momento.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
     {"DISTANCIA", "Distancia", "Distancia de dibujado. Al momento.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
@@ -749,7 +747,7 @@ void InstallNative() {
 	for (const auto& r: g_nrows) {
 		MenuNativoUi::Row x;
 		x.id      = r.id;
-		x.is_bool = r.choices == nullptr;
+		x.is_bool = false; // (log 20261130-002341-971: on / off entries never reached S; every entry is a choice list now)
 		x.def     = NIndex(r, g_edit);
 		I18n::SetLanguage("es");
 		x.es     = I18n::T(r.es);
@@ -760,11 +758,25 @@ void InstallNative() {
 		x.en     = I18n::T(r.es);
 		x.tip_en = I18n::T(r.tip);
 		for (int i = 0; i < r.count; i++) x.opts.emplace_back(es_opts[static_cast<size_t>(i)], I18n::T(r.choices[i].label));
+		if (r.choices == nullptr) x.opts = {{"No", "Off"}, {"Sí", "On"}};
+		// (menu-tab) AJUSTES: up to Desvanecimiento; EFECTOS: filtering, sharpness and the effects; "Aplicar cambios" in both.
+		static const char* const kEffects[] = {"FILTRADO16", "TEXNITIDAS", "NITIDEZAA", "DESENFOQUE", "BLOOM", "PROFUNDIDAD", "VINETA", "ADAPTACION"};
+		for (const char* e: kEffects)
+			if (std::strcmp(r.id, e) == 0) x.tab = 1;
+		if (std::strcmp(r.id, "APLICAR") == 0) {
+			MenuNativoUi::Row twin = x;
+			twin.tab               = 1;
+			rows.push_back(x);
+			rows.push_back(std::move(twin));
+			continue;
+		}
 		rows.push_back(std::move(x));
 	}
+	// (EFECTOS after AJUSTES in the list given to the file builder; each tab takes its own, in this order)
+	std::stable_sort(rows.begin(), rows.end(), [](const MenuNativoUi::Row& a, const MenuNativoUi::Row& b) { return a.tab < b.tab; });
 	I18n::SetLanguage(lang);
 	MenuNativoUi::SetRows(std::move(rows));
-	std::printf("[menu-nativo] activo: %zu ajustes del port en la pestana AJUSTES de Opciones del juego\n", std::size(g_nrows));
+	std::printf("[menu-nativo] activo: %zu ajustes del port en las pestanas AJUSTES y EFECTOS de Opciones del juego\n", std::size(g_nrows));
 	std::fflush(stdout);
 }
 
@@ -812,12 +824,14 @@ void NativeTick() {
 			}
 		return false;
 	};
-	bool        changed_any = false, apply_now = false;
+	// (log 20261130-002341-971: "Aplicar cambios" never reached S, so nothing applied) Every change is applied as soon
+	// as its value moves in S, as the game's own entries are.
+	bool        changed_any = false, apply_now = true;
 	std::string line;
 	for (auto& r: g_nrows) {
 		MenuNativoUi::Row probe;
 		probe.id               = r.id;
-		probe.is_bool          = r.choices == nullptr;
+		probe.is_bool          = false;
 		const uint32_t key     = MenuNativoUi::FnvUpper(MenuNativoUi::StoreKey(probe));
 		uint32_t       raw     = 0;
 		int            v       = -1;
@@ -851,7 +865,7 @@ void NativeTick() {
 			continue;
 		}
 		r.pending = v;
-		std::printf("[menu-nativo] %s: %s elegido (se aplica con \"Aplicar cambios\")\n", r.id,
+		std::printf("[menu-nativo] %s: %s elegido\n", r.id,
 		            r.choices == nullptr ? (v != 0 ? "si" : "no") : r.choices[v].id);
 		std::fflush(stdout);
 	}
