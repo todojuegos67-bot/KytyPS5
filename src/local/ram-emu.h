@@ -34,8 +34,15 @@ namespace RamEmu {
 
 inline bool On() {
 	static const bool on = [] {
+		// (parada-ram-emu, 11-29) OFF by default (=1 on). Logs 20261129-214451-775 and 203947-818 (8 CPUs simulated): the
+		// game stopped 4.6-6.9 s eight times (SLOW Frame 5112 / 6926 / 5930 / 5428 / 6874 / 5179 / 5726 / 4634 ms: the
+		// render waiting for the upload worker, the game's submit thread's faults at 1.3-1.7 ms each) and every stop ended
+		// just before this line printed (55-65 log lines). This walk (VirtualQuery over the whole address space and
+		// K32QueryWorkingSetEx of ~250000 samples) ran at THREAD_PRIORITY_LOWEST: on CPUs the game keeps busy it was
+		// preempted inside the memory manager, every VirtualProtect / page fault of the process waited behind it, and only
+		// Windows' starvation boost (~4 s) let it finish. A diagnostic: off; on, at normal priority (below).
 		const char* v = std::getenv("KYTY_RAM_EMU");
-		return v == nullptr || v[0] != '0';
+		return v != nullptr && v[0] == '1';
 	}();
 	return on;
 }
@@ -224,7 +231,8 @@ inline void Start() {
 	started = true;
 	std::thread([] {
 		SetThreadDescription(GetCurrentThread(), L"Kyty.RamEmu");
-		(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+		// (parada-ram-emu) Normal, not lowest: it must not be preempted for seconds inside the memory manager.
+		(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 		std::unordered_map<uint64_t, uint64_t> last;
 		for (;;) {
 			std::this_thread::sleep_for(std::chrono::seconds(5));

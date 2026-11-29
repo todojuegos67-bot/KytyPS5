@@ -496,6 +496,10 @@ void PrintResidency(uint64_t store_committed) {
 	std::vector<ULONG_PTR> buffer(size_t {1} << 16u);
 	HANDLE                 process = GetCurrentProcess();
 	bool ok = false;
+	// (parada-ram-emu) The whole working-set walk at normal priority (the guard's thread is below normal): preempted inside
+	// it, the process's page faults wait (ram-emu.h).
+	const int saved_priority = GetThreadPriority(GetCurrentThread());
+	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 	for (int attempt = 0; attempt < 4; attempt++) {
 		if (K32QueryWorkingSet(process, buffer.data(), static_cast<DWORD>(buffer.size() * sizeof(ULONG_PTR))) != 0) {
 			ok = true;
@@ -505,6 +509,7 @@ void PrintResidency(uint64_t store_committed) {
 		const auto needed = static_cast<size_t>(buffer[0]); // NumberOfEntries
 		buffer.resize(std::max(buffer.size() * 2, needed + needed / 8 + 4096 + 1));
 	}
+	if (saved_priority != THREAD_PRIORITY_ERROR_RETURN) (void)SetThreadPriority(GetCurrentThread(), saved_priority);
 	if (!ok) {
 		std::printf("RAM residency (30 s): K32QueryWorkingSet failed (0x%08x)\n", static_cast<unsigned>(GetLastError()));
 		std::fflush(stdout);
@@ -1266,7 +1271,8 @@ bool RamLineGpuSystem(RamLineGpuCounters* out) {
 // SPIR-V is in a disk file (OpenScratchFile, not private): the other ~5.7 GB has no name in any line yet.
 void RamEmuThread() {
 	SetThreadDescription(GetCurrentThread(), L"Kyty.RamEmu");
-	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+	// (parada-ram-emu) Normal: its VirtualQuery walk and K32QueryWorkingSetEx must not stall the process (ram-emu.h).
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 	std::printf("[ram-emu] ON (KYTY_RAM_EMU=1): una linea cada 10 s con el comprometido privado del proceso por categoria\n");
 	std::fflush(stdout);
 	enum Kind : int { KGame, KHeap, KStack, KExec, KSmall, KMid, KLarge, KCount };
