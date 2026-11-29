@@ -737,7 +737,7 @@ void NativeTick() {
 		return;
 	}
 	std::vector<MenuNativoUi::Entry> tb, tf, ti;
-	if (!MenuNativoUi::Table(s, 0x18, &tb) || !MenuNativoUi::Table(s, 0x40, &tf) || !MenuNativoUi::Table(s, 0x90, &ti)) {
+	if (!MenuNativoUi::Table(s, 0x18, &tb) || !MenuNativoUi::Table(s, 0x40, &ti) || !MenuNativoUi::Table(s, 0x90, &tf)) {
 		static bool said = false;
 		if (!said) {
 			said = true;
@@ -823,7 +823,7 @@ void NativeTick() {
 					keys += b;
 				}
 			}
-			std::printf("[menu-nativo] S tablas (bool | f | int):%s\n", keys.c_str());
+			std::printf("[menu-nativo] S tablas (bool +0x18 | float +0x90 | int +0x40):%s\n", keys.c_str());
 		}
 		std::fflush(stdout);
 		dumped    = true;
