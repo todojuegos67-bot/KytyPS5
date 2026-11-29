@@ -1,3 +1,4 @@
+#include "local/espera-giro.h" // (espera-giro)
 #include "graphics/host_gpu/pageManager.h"
 #include "slow-log.h"
 #include "raiz.h" // (raiz1: KYTY_RAIZ)
@@ -309,7 +310,9 @@ void SpinLockTake(std::atomic_flag& lock, LockTag* tag = nullptr) noexcept {
 		uint32_t        spins = 0;
 		do {
 			do {
-				if (++spins < 512) {
+				if (EsperaGiro::On()) { // (espera-giro: 16 CPUs or fewer)
+					EsperaGiro::Paso(spins);
+				} else if (++spins < 512) {
 					_mm_pause();
 				} else {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS

@@ -172,7 +172,8 @@ struct Image::Share {
 	std::vector<Image*> members; // bajo busy
 	uint64_t            bytes = 0;
 	void Lock() noexcept {
-		while (busy.exchange(true, std::memory_order_acquire)) _mm_pause();
+		for (uint32_t v = 0; busy.exchange(true, std::memory_order_acquire);) // (espera-giro)
+			if (EsperaGiro::On()) EsperaGiro::Paso(v); else _mm_pause();
 	}
 	void Unlock() noexcept { busy.store(false, std::memory_order_release); }
 };
@@ -187,7 +188,8 @@ struct Image::MemAlias {
 	VmaAllocation       allocation = nullptr;
 	VmaAllocator        allocator  = nullptr;
 	void Lock() noexcept {
-		while (busy.exchange(true, std::memory_order_acquire)) _mm_pause();
+		for (uint32_t v = 0; busy.exchange(true, std::memory_order_acquire);) // (espera-giro)
+			if (EsperaGiro::On()) EsperaGiro::Paso(v); else _mm_pause();
 	}
 	void Unlock() noexcept { busy.store(false, std::memory_order_release); }
 };

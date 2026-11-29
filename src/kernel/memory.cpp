@@ -1,3 +1,4 @@
+#include "local/espera-giro.h" // (espera-giro)
 #include "kernel/memory.h"
 #include "local-platform.h"
 #include "live-census.h"
