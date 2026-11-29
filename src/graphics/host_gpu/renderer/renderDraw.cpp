@@ -14,6 +14,7 @@
 #include "local/bloques-fmt.h" // (bloques-fmt: table-xpr.inc, KYTY_BLOQUES_FMT)
 #include "local/bloques-esp.h" // (bloques-esp: table-xpr.inc, KYTY_BLOQUES_ESP)
 #include "local/bloques-dedup.h" // (bloques-dedup: table-xpr.inc, KYTY_BLOQUES_DEDUP)
+#include "local/bloques-esp2.h" // (bloques-esp2: table-xpr.inc, KYTY_BLOQUES_ESP2)
 #include "local/live-control.h" // (trad1b: LiveControl::g_flips, the [trad1] line's frames)
 #include "local/skip-shader.h"
 #include "local/hwrt-scene.h"

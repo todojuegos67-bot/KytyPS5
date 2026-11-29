@@ -2376,6 +2376,17 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			    (!formatted || !image_starts(held.address))) {
 				held.special = table.special_generation;
 				current      = true;
+			} else if (!current && held.words == words4 && held.special != 0 && held.size != 0 &&
+			           held.special < table.special_mapping_generation && BloquesEsp2::Active() && Role() == 0 &&
+			           Spec::Current() == nullptr) {
+				// (bloques-esp2) the mapping moved: it holds if the V#'s range comes out the same now.
+				++BloquesEsp2::g_tries;
+				if (const auto [address, size] = range_of(words4);
+				    address == held.address && size == held.size && (!formatted || !image_starts(held.address))) {
+					held.special = table.special_generation;
+					current      = true;
+					++BloquesEsp2::g_hits;
+				}
 			}
 			// (bloques-sub, solo TECHO) por que se resuelve; y el tiempo de este V# de solo lectura.
 			const bool sub_on   = Techo::On();
