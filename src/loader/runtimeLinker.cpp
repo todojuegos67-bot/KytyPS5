@@ -1,3 +1,4 @@
+#include "local/falta-paleta.h" // (falta-paleta, KYTY_TECHO)
 #include "loader/runtimeLinker.h"
 #include "local/raiz-wb-guard.h" // (crash-ba2b1f: PrintGuestPageState)
 #include "local/mem-guard.h"
@@ -892,7 +893,12 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		const bool     faltas_on = Techo::On() && !LiveCensus::g_render;
 		const uint64_t faltas_t0 = faltas_on ? __rdtsc() : 0;
 		if (faltas_on) TechoFaltas::SetVia(TechoFaltas::VNoMapeada);
+		// (falta-paleta, solo TECHO) la falta es del sitio 0xf7488f del eboot (paleta de huesos)?
+		if (faltas_on && access == GpuAccess::Write && g_faulting_linker != nullptr)
+			if (const auto* p = g_faulting_linker->FindProgramByAddr(info->exception_address); p != nullptr)
+				FaltaPaleta::t_on = info->exception_address - p->base_vaddr == FaltaPaleta::Site;
 		const bool gpu_fault_handled = Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr);
+		FaltaPaleta::t_on = false;
 		if (faltas_on && gpu_fault_handled) {
 			const uint64_t cycles  = __rdtsc() - faltas_t0;
 			const bool     sampled = TechoFaltas::SampleSite();

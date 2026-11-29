@@ -1,3 +1,4 @@
+#include "local/falta-paleta.h" // (falta-paleta, KYTY_TECHO)
 #include "local/faltas-reciclado.h" // (faltas3, KYTY_FALTAS_RECICLADO)
 #include "local/envio3.h"
 #include "local/techo-faltas.h" // (techo-faltas, KYTY_TECHO: the handler's path)
@@ -460,6 +461,9 @@ bool GpuResourceManager::HandleFault(PageFaultAccess access, uint64_t fault_vadd
 		// frame allocator has handed out again since: dead, dropped without the readback (local/faltas-reciclado.h).
 		const uint64_t page = fault_vaddr & ~(TRACKER_PAGE_SIZE - 1);
 		FaltasReciclado::t_medir = tramos; // (sync2: the buffers part's split, KYTY_TECHO)
+		if (FaltaPaleta::t_on) // (falta-paleta, solo TECHO)
+			FaltaPaleta::Note(page, m_buffer_cache.IsRegionGpuModified(fault_vaddr & ~uint64_t {7}, 8),
+			                  m_buffer_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE));
 		if (FaltasReciclado::Active() && !in_remap && FaltasReciclado::PageDead(page) && m_buffer_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
 			if (FaltasReciclado::VerifyThis()) {
 				thread_local uint8_t before[TRACKER_PAGE_SIZE], after[TRACKER_PAGE_SIZE];
