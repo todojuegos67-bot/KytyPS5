@@ -520,8 +520,11 @@ struct NRow {
 	int           live_bool    = -1; // g_bools index written live
 	char          live         = 0;  // (menu-nativo-ui) 'c': render-config convars (CvApply), 'e': the emulator (EmuApply)
 	int           last         = -1; // the value last seen in S (-1: not yet)
+	int           pending      = -1; // a value chosen in the menu, applied at "Aplicar cambios"
 };
 NRow g_nrows[] = {
+    // (menu-nativo-ui) "Aplicar cambios": the changes made in the rows below are applied when this entry is switched.
+    {"APLICAR", "Aplicar cambios", "Cambia esta opción para aplicar al momento los ajustes que hayas cambiado abajo.", nullptr, 0},
     {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco).", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
     {"DISTANCIA", "Distancia", "Distancia de dibujado. Al momento.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
     {"SOMBRAS", "Sombras", "Calidad y alcance de las sombras. Al momento.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
@@ -684,7 +687,7 @@ void EmuApply(const Settings& s) {
 }
 
 int NIndex(const NRow& r, const Settings& s) {
-	if (r.choices == nullptr) return (s.*(r.flag)) ? 1 : 0;
+	if (r.choices == nullptr) return r.flag != nullptr && (s.*(r.flag)) ? 1 : 0;
 	const std::string& v = s.*(r.str);
 	for (int i = 0; i < r.count; i++)
 		if (v == r.choices[i].id) return i;
@@ -754,7 +757,7 @@ void NativeTick() {
 			}
 		return false;
 	};
-	bool        changed_any = false;
+	bool        changed_any = false, apply_now = false;
 	std::string line;
 	for (auto& r: g_nrows) {
 		MenuNativoUi::Row probe;
@@ -788,6 +791,19 @@ void NativeTick() {
 			continue;
 		}
 		r.last = v;
+		if (r.flag == nullptr && r.choices == nullptr) { // "Aplicar cambios"
+			apply_now = true;
+			continue;
+		}
+		r.pending = v;
+		std::printf("[menu-nativo] %s: %s elegido (se aplica con \"Aplicar cambios\")\n", r.id,
+		            r.choices == nullptr ? (v != 0 ? "si" : "no") : r.choices[v].id);
+		std::fflush(stdout);
+	}
+	for (auto& r: g_nrows) {
+		if (!apply_now || r.pending < 0) continue;
+		const int v = r.pending;
+		r.pending   = -1;
 		if (v == NIndex(r, g_edit)) continue;
 		if (r.choices == nullptr) g_edit.*(r.flag) = v != 0;
 		else g_edit.*(r.str) = r.choices[v].id;

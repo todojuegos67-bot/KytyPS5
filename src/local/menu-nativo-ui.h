@@ -306,6 +306,11 @@ inline Bytes I32(int32_t v) {
 inline Bytes       ConstInt(int v) { return Typed("Const_int", {{Fnv("Value"), I32(v)}}); }
 constexpr uint32_t kName = 0xeb93826d, kSettingProp = 0xc1277787, kSettingSub = 0x709828bc, kOptions = 0xbe5e3fad;
 constexpr uint32_t kLocA = 0x9ea8be9e, kLocB = 0xc7771387, kInts = 0x3b8e9522;
+constexpr uint32_t kWriteStore = 0x024d7ca4;
+// [Ghidra] CCPLdrUIBehaviorMenuList::ApplyProperties (FUN_00e27e40): the properties only the Help page's list (74 entries,
+// it scrolls) has: 0xc212136f -> +0xd4, 0x77f68be0 -> +0xd8 (visible height), 0xb5bbe643 -> +0xdc, 0x3fc6c5a4 -> +0x125,
+// 0xc4fe0b47 -> +0x128 (scroll step, used by FUN_00e2a8d0 for the offset at +0x3c0), 0xe7576a04 / 0xeee8549d (margins).
+constexpr uint32_t kScrollProps[] = {0xc212136f, 0x77f68be0, 0xb5bbe643, 0x3fc6c5a4, 0xc4fe0b47, 0xe7576a04, 0xeee8549d};
 inline Bytes       UiKey(const std::string& k) { return Typed("UIKey_int", {{kName, Str(k)}}); }
 
 // The IntegerDataSource body: the template's single entry with our key, default, range and options.
@@ -386,7 +391,19 @@ struct Cloner {
                 const Bytes tail(b.begin() + static_cast<std::ptrdiff_t>(at + sz), b.end());
                 Bytes       nb;
                 bool        edited = false;
-                if (!row.is_bool && sub == Fnv("IntegerDataSource")) {
+                if (sub == Fnv("SettingsItemConfig")) {
+                    // [Ghidra] property 0x024d7ca4 -> config +0xc0 (FUN_00fa4a00): FUN_00fa5e60 then writes each change into
+                    // the game's settings object S at once (FUN_000562a0), so the port sees it while the page is open.
+                    Props pr;
+                    if (ParseProps(body, pr)) {
+                        bool has = false;
+                        for (auto& [h, x]: pr)
+                            if (h == kWriteStore) has = true, x = Bytes {1};
+                        if (!has) pr.emplace_back(kWriteStore, Bytes {1});
+                        nb     = PropsBytes(pr);
+                        edited = true;
+                    }
+                } else if (!row.is_bool && sub == Fnv("IntegerDataSource")) {
                     if (IntDataSource(body, row, nb)) edited = true;
                     else ok = false;
                 } else if (row.is_bool && sub == Fnv("BooleanDataSource")) {
@@ -475,6 +492,70 @@ inline bool BuildCgpr(const std::vector<uint8_t>& in, std::vector<uint8_t>* out,
 	}
 	menu = Parent(f.nodes, Find(f.nodes, "FilmGrain"));
 	for (auto& n: added) menu->kids.push_back(std::move(n));
+	// The Display page's list scrolls as the Help page's does: its scroll properties copied into a copy of the Display
+	// list's MenuList, and the Help list's UpdateElementPosAndSize component referenced too.
+	{
+		// (the Help page's list: HelpMenu/.../MenuContents, the one with the scroll properties, and its UpdateElementPosAndSize)
+		Props    help;
+		uint32_t pos_size = UINT32_MAX;
+		const std::function<void(const Node&, bool)> find_help = [&](const Node& n, bool in_help) {
+			const bool here = in_help || NameIs(n, "HelpMenu");
+			if (here && NameIs(n, "MenuContents") && help.empty()) {
+				Props    pr;
+				uint32_t pos = UINT32_MAX;
+				for (const auto& c: n.comps) {
+					if (c.second >= f.comps.size()) continue;
+					const Bytes& b = f.comps[c.second].second;
+					Reader r {b};
+					const uint32_t sub = r.U32();
+					const uint32_t sz  = r.Leb();
+					if (r.bad || r.o + sz > b.size()) continue;
+					if (sub == Fnv("UpdateElementPosAndSize")) pos = c.second;
+					Props x;
+					if (sub == Fnv("MenuList") &&
+					    ParseProps(Bytes(b.begin() + static_cast<std::ptrdiff_t>(r.o), b.begin() + static_cast<std::ptrdiff_t>(r.o + sz)), x))
+						for (const auto& h: x)
+							if (h.first == kScrollProps[2]) pr = x;
+				}
+				if (!pr.empty()) help = pr, pos_size = pos;
+			}
+			for (const auto& k: n.kids) find_help(k, here);
+		};
+		for (const auto& n: f.nodes) find_help(n, false);
+		bool scrolled = false;
+		for (auto& [g, idx]: menu->comps) {
+			if (idx >= f.comps.size()) continue;
+			const Bytes b = f.comps[idx].second;
+			Reader r {b};
+			const uint32_t sub = r.U32(); const uint32_t sz = r.Leb();
+			if (r.bad || sub != Fnv("MenuList") || r.o + sz > b.size() || help.empty()) continue;
+			Props pr;
+			if (!ParseProps(Bytes(b.begin() + static_cast<std::ptrdiff_t>(r.o), b.begin() + static_cast<std::ptrdiff_t>(r.o + sz)), pr)) continue;
+			for (uint32_t want: kScrollProps)
+				for (const auto& [h, x]: help)
+					if (h == want) {
+						bool have = false;
+						for (auto& [h2, x2]: pr)
+							if (h2 == want) have = true, x2 = x;
+						if (!have) pr.emplace_back(want, x);
+					}
+			const Bytes tail(b.begin() + static_cast<std::ptrdiff_t>(r.o + sz), b.end());
+			Bytes nb;
+			PutU32(nb, sub);
+			const Bytes body = PropsBytes(pr);
+			PutLeb(nb, static_cast<uint32_t>(body.size()));
+			Put(nb, body);
+			Put(nb, tail);
+			f.comps.emplace_back(f.comps[idx].first, std::move(nb));
+			idx      = static_cast<uint32_t>(f.comps.size() - 1);
+			scrolled = true;
+		}
+		if (scrolled && pos_size != UINT32_MAX) menu->comps.emplace_back(cl.Guid(menu->guid), pos_size);
+		if (!scrolled) {
+			*why = "la lista de Pantalla no se pudo hacer desplazable";
+			return false;
+		}
+	}
 	*out = Write(f);
 	File check; // (the result must parse again)
 	if (!Parse(*out, check)) {
