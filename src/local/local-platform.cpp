@@ -1160,8 +1160,8 @@ void ApplyGameCpus() {
 		if (const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(system), sim); m != 0) {
 			system = static_cast<DWORD_PTR>(m);
 			(void)SetProcessAffinityMask(GetCurrentProcess(), system);
-			std::printf("[sim-cpus] KYTY_SIM_CPUS=%d: proceso en la mascara 0x%llx (%u nucleos fisicos)\n", sim,
-			            static_cast<unsigned long long>(m), PhysicalCoresInAffinity());
+			std::printf("[sim-cpus] KYTY_SIM_CPUS=%d: proceso en la mascara 0x%llx\n", sim,
+			            static_cast<unsigned long long>(m));
 			std::fflush(stdout);
 		}
 	}
