@@ -543,21 +543,21 @@ NRow g_nrows[] = {
     {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS: menos calidad, más FPS. Al aplicar, un fotograma más lento.", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
     {"RES3D", "Resolución 3D", "Altura a la que se dibuja el 3D (el reescalado la sube a tu pantalla). Al aplicar, un fotograma más lento.", kRes3d, 8, nullptr, nullptr, -1, 'r'},
     {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco).", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
-    {"DISTANCIA", "Distancia", "Distancia de dibujado. Al momento.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
     {"SOMBRAS", "Sombras", "Calidad y alcance de las sombras. Al momento.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
+    {"DISTANCIA", "Distancia", "Distancia de dibujado. Al momento.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
     {"DETALLE", "Detalle", "Detalle del juego. Al momento.", kDetails, kDetailCount, &Settings::detail, nullptr, -1, 'c'},
+    {"REFLEJOS", "Reflejos", "Reflejos del propio juego. Al momento.", kReflections, kReflectionCount, &Settings::reflections, nullptr, -1, 'c'},
+    {"IBL", "Iluminación IBL", "Resolución de la iluminación de entorno. Al momento.", kIbl, kIblCount, &Settings::ibl, nullptr, -1, 'c'},
+    {"TESELADO", "Teselado", "Relieve por teselado. Al momento.", kTess, kTessCount, &Settings::tess, nullptr, -1, 'c'},
+    {"DESVANECER", "Desvanecimiento", "Distancia a la que se desvanecen los objetos. Al momento.", kReflections, kReflectionCount, &Settings::object_fade, nullptr, -1, 'c'},
     {"FILTRADO16", "Filtrado x16", "Filtrado anisotrópico x16. Al momento.", nullptr, 0, nullptr, &Settings::af16, -1, 'e'},
     {"TEXNITIDAS", "Nitidez de texturas", "Texturas nítidas con reescalado. Al momento.", kTextureSharpness, kTextureSharpnessCount, &Settings::texture_sharpness, nullptr, -1, 'e'},
-    {"REFLEJOS", "Reflejos", "Reflejos del propio juego. Al momento.", kReflections, kReflectionCount, &Settings::reflections, nullptr, -1, 'c'},
-    {"DESVANECER", "Desvanecimiento", "Distancia a la que se desvanecen los objetos. Al momento.", kReflections, kReflectionCount, &Settings::object_fade, nullptr, -1, 'c'},
     {"NITIDEZAA", "Nitidez del AA", "Nitidez del antialiasing del juego. Al momento.", kAaSharp, kAaSharpCount, &Settings::aa_sharp, nullptr, -1, 'c'},
     {"DESENFOQUE", "Desenfoque de movimiento", "Desenfoque al mover la cámara. Al momento.", nullptr, 0, nullptr, &Settings::motion_blur, 5},
     {"BLOOM", "Bloom", "Resplandor alrededor de las luces. Al momento.", nullptr, 0, nullptr, &Settings::bloom, 3},
     {"PROFUNDIDAD", "Profundidad de campo", "Desenfoque de lo lejano en escenas. Al momento.", nullptr, 0, nullptr, &Settings::dof, 7},
     {"VINETA", "Viñeta", "Bordes oscuros de la imagen. Al momento.", nullptr, 0, nullptr, &Settings::vignette, 4},
     {"ADAPTACION", "Adaptación de la vista", "La exposición se adapta a la luz. Al momento.", nullptr, 0, nullptr, &Settings::eye_adapt, 6},
-    {"IBL", "Iluminación IBL", "Resolución de la iluminación de entorno. Al momento.", kIbl, kIblCount, &Settings::ibl, nullptr, -1, 'c'},
-    {"TESELADO", "Teselado", "Relieve por teselado. Al momento.", kTess, kTessCount, &Settings::tess, nullptr, -1, 'c'},
 };
 
 // ---- (menu-nativo-ui) The game's own render settings behind Sombras, Detalle, Reflejos, Desvanecimiento, Nitidez del AA,
@@ -764,7 +764,7 @@ void InstallNative() {
 	}
 	I18n::SetLanguage(lang);
 	MenuNativoUi::SetRows(std::move(rows));
-	std::printf("[menu-nativo] activo: %zu ajustes del port como entradas nativas en Opciones > Pantalla del juego\n", std::size(g_nrows));
+	std::printf("[menu-nativo] activo: %zu ajustes del port en la pestana AJUSTES de Opciones del juego\n", std::size(g_nrows));
 	std::fflush(stdout);
 }
 
