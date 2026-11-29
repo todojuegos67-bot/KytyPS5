@@ -250,6 +250,8 @@ struct Settings {
 
 bool        LoadSettings(const std::string& path, Settings* settings); // false: no file (the defaults stay)
 bool        SaveSettings(const std::string& path, const Settings& settings);
+std::string SettingsText(const Settings& settings);                         // (lanzador-recuerda) what SaveSettings writes
+bool        SaveSettingsText(const std::string& path, const std::string& text); // (written whole, through a .tmp)
 const char* FrameGenLabel(const std::string& id);
 
 using EnvList = std::vector<std::pair<std::string, std::string>>;

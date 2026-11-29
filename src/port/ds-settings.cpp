@@ -263,6 +263,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	boo("pantalla_completa", s->fullscreen);
 	num("ancho", s->width);
 	num("alto", s->height);
+	str("resoluci\xC3\xB3n", s->resolution); // (lanzador-recuerda) the key older versions wrote (with the accent: never read back)
 	str("resolucion", s->resolution);
 	str("iluminacion_ibl", s->ibl);
 	if (s->ibl != "mitad" && s->ibl != "completa") s->ibl.clear();
@@ -365,7 +366,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("ajustes_juego", s->game_settings);
 	str("rt_antorchas", s->rt_lamps);
 	num("raton_velocidad_camara_forzada", s->kbm_camera); // (step5: a new key; the old raton_velocidad_camara=10 forced the pad too)
-	s->kbm_camera = std::clamp(s->kbm_camera, 5, 15);
+	if (s->kbm_camera != 0) s->kbm_camera = std::clamp(s->kbm_camera, 5, 15); // (lanzador-recuerda) 0 = the game's own: kept
 	boo("raton_camara_instantanea", s->kbm_warp);
 	boo("raton_calibrar", s->kbm_calibrate);
 	boo("configurado", s->configured);
@@ -439,7 +440,8 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	return true;
 }
 
-bool SaveSettings(const std::string& path, const Settings& s) {
+// (lanzador-recuerda) The file's text (SaveSettings writes it; the launcher compares it to save each change at once).
+std::string SettingsText(const Settings& s) {
 	std::ostringstream o;
 	const auto         b = [](bool x) { return x ? "1" : "0"; };
 	o << "; Demon's Souls PC - ajustes. Se cambian en el lanzador (se abre al ejecutar Demon's Souls.exe). En el juego F2 abre el menu.\n"
@@ -456,6 +458,8 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	  << "idioma_interfaz=" << s.menu_language << "\n"
 	  << "; Copia de seguridad de _SaveData en _SaveData-copias antes de jugar\n"
 	  << "copia_partidas=" << b(s.backup_saves) << "\n"
+	  << "; JUGAR tras F1 (guardar y salir) continua solo donde lo dejaste\n"
+	  << "continuar_f1=" << b(s.continue_f1) << "\n"
 	  << "\n"
 	  << "[Pantalla]\n"
 	  << "; Iluminación IBL: mitad, completa; Teselado: bajo, medio, alto, ultra, extremo (vacio: según la salida, 4K completa + alto, si no mitad + medio)\n"
@@ -465,7 +469,7 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	  << "; Tamaño de la ventana (sin pantalla completa)\n"
 	  << "ancho=" << s.width << "\nalto=" << s.height << "\n"
 	  << "; Resolución en pantalla completa: escritorio (la de Windows) o AnchoxAlto, p. ej. 1920x1080 (el monitor cambia a ella)\n"
-	  << "resolución=" << s.resolution << "\n"
+	  << "resolucion=" << s.resolution << "\n"
 	  << "; HDR10: solo si \"Usar HDR\" esta activado en la configuración de pantalla de Windows\n"
 	  << "hdr=" << b(s.hdr) << "\n"
 	  << "vsync=" << b(s.vsync) << "\n"
@@ -675,16 +679,22 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	  << "[Avanzado]\n"
 	  << "; Interruptores del emulador: KYTY_X=1;KYTY_Y=2 (KYTY_X= lo quita). Solo para pruebas.\n"
 	  << "extra=" << s.extra << "\n";
+	return o.str();
+}
+
+bool SaveSettingsText(const std::string& path, const std::string& text) {
 	const std::string tmp = path + ".tmp";
 	{
 		std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
 		if (!out) return false;
-		out << o.str();
+		out << text;
 		if (!out) return false;
 	}
 	std::remove(path.c_str());
 	return std::rename(tmp.c_str(), path.c_str()) == 0;
 }
+
+bool SaveSettings(const std::string& path, const Settings& s) { return SaveSettingsText(path, SettingsText(s)); }
 
 
 // (ds-pc-port37) Launcher-souls.ps1's $gameSettings, as it is (names, levels, convars and tips).
