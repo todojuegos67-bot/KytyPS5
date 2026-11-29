@@ -1,4 +1,3 @@
-#include "local/cmd-trim.h" // (cmd-trim)
 #include "graphics/guest_gpu/speculation.h"
 #include "local/buffercache-par.h" // (buffercache-par, KYTY_BC_PAR)
 
@@ -719,20 +718,6 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 			translator.free.erase(reusable);
 		}
 		resolved.swap(translator.resolved);
-	}
-	// (cmd-trim) The reused result's pool: its driver memory released, at most every 5 s, when all its buffers are free.
-	if (result && CmdTrim::On()) {
-		auto&          rec  = *result->recorder;
-		const uint64_t now  = CmdTrim::NowMs();
-		const bool     same = rec.own_thread == !GuestGpu::IsGpuThread();
-		if (now - rec.trimmed_ms >= CmdTrim::EveryMs) {
-			if (same && scheduler.TrimRecorder(rec, !rec.own_thread)) {
-				rec.trimmed_ms = now;
-				CmdTrim::g_trims.fetch_add(1, std::memory_order_relaxed);
-			} else {
-				CmdTrim::g_skipped.fetch_add(1, std::memory_order_relaxed);
-			}
-		}
 	}
 	// (What the commits released of its rings, released on the thread that uses them.)
 	for (const auto& [pending, tick]: resolved) ResolvePending(translator, pending, tick);

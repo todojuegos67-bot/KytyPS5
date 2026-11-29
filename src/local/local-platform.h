@@ -101,6 +101,8 @@ void MakeBackgroundThread(const char* avoid_cpus);
 // The calling thread above the normal priority of the game's threads (Windows: THREAD_PRIORITY_HIGHEST; Linux:
 // unchanged): the render thread, which every frame waits for, is not time-sliced against them on its CPUs.
 void MakeCriticalThread();
+// (vk-map) The whole allocation (VirtualQuery AllocationBase, every region of it) that holds `p`; false if none.
+bool AllocationOf(const void* p, uint64_t* base, uint64_t* size);
 // (ds-pc-port47) Every logical CPU of the PC (all processor groups).
 uint32_t AllCpus();
 // (hilos-modestos) Physical cores with at least one logical CPU in the process's affinity mask (group 0; Linux: the

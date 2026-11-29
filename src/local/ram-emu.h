@@ -9,7 +9,6 @@
 #include <windows.h>
 #include "ram-dueno.h"
 #include "cmd-mem.h"
-#include "cmd-trim.h"
 #include <psapi.h>
 #include <algorithm>
 #include <chrono>
@@ -200,11 +199,9 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 			                    static_cast<unsigned long>(a.protect));
 		}
 		if (u2 > 0 && u2 < static_cast<int>(sizeof(c2)) - 96)
-			u2 += std::snprintf(c2 + u2, sizeof(c2) - u2, "; command pools %lld, command buffers %lld (cola principal %lld); cmd-trim modo %d ventana %s: pools liberados %llu, no libres %llu",
+			u2 += std::snprintf(c2 + u2, sizeof(c2) - u2, "; command pools %lld, command buffers %lld (cola principal %lld)",
 			                    static_cast<long long>(CmdMem::g_pools.load()), static_cast<long long>(CmdMem::g_buffers.load()),
-			                    static_cast<long long>(CmdMem::g_main_buffers.load()), CmdTrim::Mode(),
-			                    CmdTrim::Mode() == 2 ? (CmdTrim::WindowB() ? "B" : "A") : "-",
-			                    static_cast<unsigned long long>(CmdTrim::g_trims.load()), static_cast<unsigned long long>(CmdTrim::g_skipped.load()));
+			                    static_cast<long long>(CmdMem::g_main_buffers.load()));
 		std::printf("%s\n", c2);
 		std::fflush(stdout);
 	}

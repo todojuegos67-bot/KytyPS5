@@ -929,21 +929,6 @@ void CommandScheduler::DestroyRecorder(std::unique_ptr<Recorder> recorder) {
 	CmdMem::g_buffers.fetch_sub(static_cast<int64_t>(recorder->buffers.size()), std::memory_order_relaxed);
 }
 
-bool CommandScheduler::TrimRecorder(Recorder& recorder, bool drain_stream) {
-	if (recorder.open != SIZE_MAX || !recorder.recorded.empty() || recorder.pool == nullptr) return false;
-	for (const auto& [buffer, tick]: recorder.buffers)
-		if (tick == UINT64_MAX || (tick != 0 && !m_master.IsFree(tick))) return false;
-#ifdef KYTY_LOCAL_VULKAN_RECORDING
-	if (drain_stream) LocalVulkanRecording::Drain(); // (this thread's deferred replays / discard resets into them)
-#else
-	(void)drain_stream;
-#endif
-	if (m_graphics.device.resetCommandPool(recorder.pool, vk::CommandPoolResetFlagBits::eReleaseResources) != vk::Result::eSuccess)
-		return false;
-	for (auto& entry: recorder.buffers) entry.second = 0;
-	return true;
-}
-
 void CommandScheduler::SetThreadRecorder(Recorder* recorder) noexcept {
 	t_recorder = recorder;
 }

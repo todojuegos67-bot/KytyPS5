@@ -1116,6 +1116,19 @@ void MakeCriticalThread() {
 	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 }
 
+bool AllocationOf(const void* p, uint64_t* base, uint64_t* size) {
+	MEMORY_BASIC_INFORMATION info {};
+	if (p == nullptr || VirtualQuery(p, &info, sizeof(info)) != sizeof(info) || info.AllocationBase == nullptr) return false;
+	const auto first = reinterpret_cast<uint64_t>(info.AllocationBase);
+	uint64_t   at    = first;
+	while (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info)) == sizeof(info) &&
+	       reinterpret_cast<uint64_t>(info.AllocationBase) == first && info.RegionSize != 0)
+		at = reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
+	*base = first;
+	*size = at - first;
+	return at > first;
+}
+
 // (ds-pc-port47) The CPU set ids of the CPUs in `mask` (group 0; 0: every CPU of the PC).
 static std::vector<ULONG> CpuSetIds(uint64_t mask) {
 	std::vector<ULONG> ids;
@@ -3420,6 +3433,7 @@ void MakeBackgroundThread(const char* avoid_cpus) {
 }
 
 void MakeCriticalThread() {}
+bool AllocationOf(const void*, uint64_t*, uint64_t*) { return false; }
 
 uint32_t AllCpus() {
 	return std::max(1u, std::thread::hardware_concurrency());

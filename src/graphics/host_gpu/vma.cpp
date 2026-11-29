@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "local/mem-guard.h"
+#include "local/ram-dueno.h"  // (vk-map) owner of each mapped Vulkan memory block in [ram-emu]/[ram-commit]
+#include "local/local-platform.h"
 
 #include <array>
 #include <atomic>
@@ -210,6 +212,49 @@ VKAPI_ATTR void VKAPI_CALL TaggedFreeMemory(VkDevice device, VkDeviceMemory memo
 	g_real_free(device, memory, callbacks);
 }
 
+// (vk-map) Every vkMapMemory of the emulator (VMA's and the dispatcher's) puts the CPU allocation that holds the mapping
+// in the ram-dueno registry with its memory type, so "[ram-commit]" tells our mapped Vulkan memory from the driver's own
+// or another library's (DLSS/FSR/Streamline call the driver directly: still "desconocido"). Log 20261129-191317-403:
+// ~10 GB of 64 MiB PAGE_READWRITE|PAGE_WRITECOMBINE blocks out of RAM with no owner. Cost: two VirtualQuery walks a map.
+PFN_vkMapMemory   g_real_map   = nullptr;
+PFN_vkUnmapMemory g_real_unmap = nullptr;
+std::mutex                              g_map_mutex;
+std::unordered_map<uint64_t, uint64_t>* g_mapped = nullptr; // VkDeviceMemory -> CPU allocation base
+
+const char* MapLabel(VkDeviceMemory memory) {
+	int known = 0; // 0 not tagged (tags off), 1 device-local (ReBAR / BAR), 2 system memory
+	{
+		std::lock_guard lock(g_tag_mutex);
+		if (g_tagged != nullptr)
+			if (auto it = g_tagged->find(reinterpret_cast<uint64_t>(memory)); it != g_tagged->end()) known = it->second.local ? 1 : 2;
+	}
+	return known == 1 ? "vk:map VRAM visible (ReBAR)" : known == 2 ? "vk:map RAM del sistema (host-visible)" : "vk:map (tipo sin etiquetar)";
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL TaggedMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
+                                               VkMemoryMapFlags flags, void** data) {
+	const VkResult r = g_real_map(device, memory, offset, size, flags, data);
+	uint64_t       base = 0, bytes = 0;
+	if (r == VK_SUCCESS && data != nullptr && *data != nullptr && LocalPlatform::AllocationOf(*data, &base, &bytes)) {
+		RamDueno::Add(base, bytes, MapLabel(memory));
+		std::lock_guard lock(g_map_mutex);
+		if (g_mapped == nullptr) g_mapped = new std::unordered_map<uint64_t, uint64_t>();
+		(*g_mapped)[reinterpret_cast<uint64_t>(memory)] = base;
+	}
+	return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL TaggedUnmapMemory(VkDevice device, VkDeviceMemory memory) {
+	uint64_t base = 0;
+	{
+		std::lock_guard lock(g_map_mutex);
+		if (g_mapped != nullptr)
+			if (auto it = g_mapped->find(reinterpret_cast<uint64_t>(memory)); it != g_mapped->end()) base = it->second, g_mapped->erase(it);
+	}
+	g_real_unmap(device, memory);
+	if (base != 0) RamDueno::Remove(base);
+}
+
 // (VRAM-DRV) VMA's own calls: marked as VMA (its blocks and dedicated allocations).
 VKAPI_ATTR VkResult VKAPI_CALL VmaAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* info,
                                                  const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
@@ -241,6 +286,17 @@ bool GraphicContext::CreateAllocator() {
 	if (g_real_allocate != nullptr) {
 		functions.vkAllocateMemory = VmaAllocateMemory;
 		functions.vkFreeMemory     = TaggedFreeMemory;
+	}
+	// (vk-map) always: VMA's maps and the dispatcher's (vk::Device::mapMemory).
+	if (g_real_map == nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkMapMemory != nullptr && VULKAN_HPP_DEFAULT_DISPATCHER.vkUnmapMemory != nullptr) {
+		g_real_map                                  = VULKAN_HPP_DEFAULT_DISPATCHER.vkMapMemory;
+		g_real_unmap                                = VULKAN_HPP_DEFAULT_DISPATCHER.vkUnmapMemory;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkMapMemory   = TaggedMapMemory;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkUnmapMemory = TaggedUnmapMemory;
+	}
+	if (g_real_map != nullptr) {
+		functions.vkMapMemory   = TaggedMapMemory;
+		functions.vkUnmapMemory = TaggedUnmapMemory;
 	}
 
 	VmaAllocatorCreateInfo info {};
