@@ -22,6 +22,9 @@ namespace RenderDesglose {
 enum Cell : uint32_t {
 	NDraws, NBegin, NDynamic, NPipe, NSet, NPush, NPushSame, NIndex, NDrawCalls,
 	YBegin, YDynamic, YBinds, YDraw,
+	// (decodificar) TableEvaluate entero, sus lecturas de palabras (read_run) y localizar (locate), TableGather: ciclos y
+	// llamadas, ambos muestreados 1/8 (las llamadas = muestras x 8: sin contar cada llamada).
+	YEval, YRead, YLocate, YGather, NEval, NRead, NLocate, NGather,
 	NCells
 };
 inline std::atomic<uint64_t> g[NCells] {};
@@ -59,6 +62,25 @@ struct Clock {
 	Clock& operator=(const Clock&) = delete;
 };
 
+// Como Clock, con las llamadas estimadas (x8 en cada muestra): nada por llamada salvo un contador del hilo.
+struct SampledCall {
+	Cell     cell, count;
+	uint64_t t0 = 0;
+	SampledCall(Cell c, Cell n): cell(c), count(n) {
+		if (!Techo::On()) return;
+		thread_local uint32_t k[NCells] {};
+		if ((++k[c] & 7u) == 0) {
+			Add(n, 8);
+			t0 = __rdtsc();
+		}
+	}
+	~SampledCall() {
+		if (t0 != 0) Add(cell, __rdtsc() - t0);
+	}
+	SampledCall(const SampledCall&)            = delete;
+	SampledCall& operator=(const SampledCall&) = delete;
+};
+
 inline void Window(double frames, double ns_per_cycle) {
 	if (!Techo::On() || frames <= 0) return;
 	static uint64_t last[NCells] {};
@@ -71,6 +93,9 @@ inline void Window(double frames, double ns_per_cycle) {
 	            "indices %.0f | draw %.0f llamadas (%.3f ms)\n",
 	            pf(NDraws), pf(NBegin), ms(YBegin), pf(NDynamic), ms(YDynamic), ms(YBinds), pf(NPipe), pf(NSet), pf(NPush),
 	            pf(NPushSame), pf(NIndex), pf(NDrawCalls), ms(YDraw));
+	std::printf("[render-desglose] decodificar por fotograma: evaluar %.3f ms (%.0f llamadas) de ello leer palabras %.3f ms "
+	            "(%.0f) y localizar %.3f ms (%.0f) | reunir %.3f ms (%.0f)\n",
+	            ms(YEval), pf(NEval), ms(YRead), pf(NRead), ms(YLocate), pf(NLocate), ms(YGather), pf(NGather));
 	std::fflush(stdout);
 	for (uint32_t i = 0; i < NCells; ++i) last[i] = v[i];
 }

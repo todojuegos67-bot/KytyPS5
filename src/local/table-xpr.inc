@@ -1335,6 +1335,7 @@ void GpuReadProbePrint() {
 } // namespace
 
 bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
+	RenderDesglose::SampledCall rd_eval(RenderDesglose::YEval, RenderDesglose::NEval); // (render-desglose, solo TECHO)
 	auto&      table     = OwnTable();
 	const auto stages    = pair.programs[1] != nullptr ? 2u : 1u;
 	auto&      resources = m_context.GetGpuResources();
@@ -1351,6 +1352,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	// (KYTY_GPUREAD_PROBE) A run read through `reader`, noted when its memory is GPU-written.
 	const auto read_run = [&](uint32_t st, uint32_t index, uint64_t address, uint32_t count, uint32_t first,
 	                          uint32_t* out) {
+		RenderDesglose::SampledCall rd_read(RenderDesglose::YRead, RenderDesglose::NRead); // (render-desglose)
 		TrustedDepth::NoteRun(st, first, count, address); // (trust1: while an XPR depth draw captures its reads)
 		if (!probing) {
 			reader.Read(address, count, out);
@@ -1407,6 +1409,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	// path's evaluation, which fails past it: so does this one.)
 	const auto locate = [&](uint64_t low, uint64_t high, uint32_t offset, int32_t immediate, uint32_t count,
 	                        uint64_t& out, bool bounded = false, uint32_t records = 0) {
+		RenderDesglose::SampledCall rd_locate(RenderDesglose::YLocate, RenderDesglose::NLocate); // (render-desglose)
 		if (bounded) {
 			const auto stride = (static_cast<uint32_t>(high) >> 16u) & 0x3fffu;
 			const auto size   = stride == 0 ? uint64_t {records} : uint64_t {stride} * records;
@@ -1650,6 +1653,7 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
 // The V#s' words and their resolved entries (TableXpr::entries), as soon as TableEvaluate made the slots they are read
 // from: the entries' lines (a 4 MiB direct-mapped table: TLB misses too) load while the image set is found (TableSet).
 void RenderExecutor::TableGather(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
+	RenderDesglose::SampledCall rd_gather(RenderDesglose::YGather, RenderDesglose::NGather); // (render-desglose, solo TECHO)
 	using Kind        = ShaderRecompiler::IR::TablePlan::Operand::Kind;
 	auto&      table  = OwnTable();
 	const auto stages = pair.programs[1] != nullptr ? 2u : 1u;
