@@ -105,6 +105,7 @@ struct ContentSrc {
 	return *p;
 }
 inline std::atomic<uint64_t>  g_content_n {0}, g_content_big {0};
+inline std::atomic<uint64_t>  g_nest {0}; // (tej-nest) direcciones de subidas dentro de bloques sustituidas por contenido
 // (A3b) solo se apunta lo que pasa por StreamBuffer::Copy, hasheando el ORIGEN en memoria del host (cacheable); nunca se
 // leen los bytes ya escritos en el anillo mapeado (memoria de GPU combinada en escritura: leerla costaba ~90 ms/fot en B).
 constexpr uint64_t            kContentMax = 4 * 1024; // subidas mayores: no se apuntan (distintas por valor)
@@ -176,7 +177,31 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 		g_content_big.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
-	const uint64_t h0 = ContentHash(data, size);
+	// (tej-nest) Un bloque que lleva direcciones de OTRAS subidas (tabla de V#/punteros del camino de tabla: 40 B en dw14-15,
+	// log 20261129-185006) cambia de bytes entre render y trabajador aunque lo apuntado sea igual (cada uno su anillo). Como
+	// PushByContent arriba: cada par de dwords que es una direccion apuntada se sustituye por el hash de lo que apunta
+	// antes de hashear. Sin direcciones dentro, el hash es el de siempre. Lo no encontrado queda tal cual (distinto).
+	uint64_t h0;
+	{
+		constexpr uint64_t kNest = 512;
+		const uint64_t     lo = g_bda_lo.load(std::memory_order_relaxed), hi = g_bda_hi.load(std::memory_order_relaxed);
+		uint32_t           inner = 0;
+		alignas(8) uint8_t tmp[kNest];
+		if (size <= kNest && size >= 8 && lo < hi) {
+			std::memcpy(tmp, data, size);
+			for (uint64_t i = 0; i + 8 <= size; i += 4) {
+				uint64_t a;
+				std::memcpy(&a, tmp + i, 8);
+				if (a < lo || a >= hi || a < 0x10000) continue;
+				uint64_t hx;
+				if (!ContentGet(a, hx)) continue;
+				std::memcpy(tmp + i, &hx, 8);
+				i += 4, ++inner;
+			}
+		}
+		h0 = inner != 0 ? ContentHash(tmp, size) ^ 0x6e657374ull : ContentHash(data, size);
+		if (inner != 0) g_nest.fetch_add(inner, std::memory_order_relaxed);
+	}
 	uint64_t h = TejCoser::Mix(0x5eedull, h0);
 	h |= 1;
 	if (bda != 0) {

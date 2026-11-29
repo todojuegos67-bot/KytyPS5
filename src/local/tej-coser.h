@@ -631,12 +631,13 @@ inline void Print(double frames) {
 	std::printf("[tej] F2 reproduccion (2) | no capturable por nombre (/fot): %s%s (otros %.1f) | compute fuera del estado de"
 	            " draw %.0f binds/fot | push (%% de paquetes): igual %.1f, valor distinto con contenido apuntado igual %.1f,"
 	            " contenido distinto %.1f [%s] | cuenta de draws distinta: render mas %.1f, menos %.1f, al fin de la DCB %.1f"
-	            " (%% de paquetes) | sustituidas por contenido: direcciones de push %.0f/fot, VB/IB %.0f/fot; subidas"
+	            " (%% de paquetes) | sustituidas por contenido: direcciones de push %.0f/fot, VB/IB %.0f/fot, dentro de bloques %.0f/fot; subidas"
 	            " apuntadas %.0f/fot (>64 KiB sin apuntar %.1f) | ranuras llenas %.1f %%\n",
 	            at ? names : "ninguna", "", other / f, comp / f, 100.0 - rpc(v[RCat2]), rpc(v[RPushHandleOnly]),
 	            rpc(v[RNh2]), qa ? q : "-", rpc(v[RDrawsMore]), rpc(v[RDrawsLess]), rpc(v[RDrawsDcbEnd]),
 	            TejRepro::g_push_subst.exchange(0, std::memory_order_relaxed) / f,
 	            TejRepro::g_vb_subst.exchange(0, std::memory_order_relaxed) / f,
+	            TejRepro::g_nest.exchange(0, std::memory_order_relaxed) / f,
 	            TejRepro::g_content_n.exchange(0, std::memory_order_relaxed) / f,
 	            TejRepro::g_content_big.exchange(0, std::memory_order_relaxed) / f, rpc(v[ROverflow]));
 }
