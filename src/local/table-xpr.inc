@@ -2406,7 +2406,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				if (Role() == 0 && Spec::Current() == nullptr &&
 				    held.registration == (TableXpr::RingCopyMark | PageManager::ObservationEpoch()) &&
 				    cpu_epoch(held.address, held.size) == held.cpu_epoch &&
-				    !buffer_cache.IsRegionGpuModified(held.address, held.size)) {
+				    !buffer_cache.IsRegionGpuModified(held.address, held.size) &&
+				    TejAnillo::HeldOk(held.device)) { // (tej-held: con KYTY_TEJ, solo una copia apuntada por contenido)
 					LiveCounters::Add(LiveCounters::TableRingShared);
 					LiveCounters::Add(LiveCounters::TableRingSharedBytes, held.size);
 					const auto [word, stride]      = word_of(words4);

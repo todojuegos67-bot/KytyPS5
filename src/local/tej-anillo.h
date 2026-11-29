@@ -77,4 +77,14 @@ inline void NoteReuse(S& ring, uint64_t offset, const void* data, uint64_t size)
 	                      static_cast<const uint8_t*>(data), size);
 }
 
+// (tej-held) El render reusa la copia de anillo de un V# (su entrada held) de draws anteriores; si se hizo sin apuntar,
+// su direccion no esta en la tabla y el bloque no casa con el del trabajador (log 20261129-201439-907: 0x3_0f5741c0 del
+// anillo del render sin sustituir frente a la copia apuntada del trabajador). Con el apunte activo, una copia sin entrada
+// no se reusa: se copia otra vez (apuntada). Sin KYTY_TEJ, siempre true.
+[[nodiscard]] inline bool HeldOk(uint64_t device) noexcept {
+	if (!Active()) return true;
+	uint64_t h = 0;
+	return TejRepro::ContentGet(device, h);
+}
+
 } // namespace TejAnillo
