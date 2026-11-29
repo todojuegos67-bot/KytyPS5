@@ -236,7 +236,7 @@ struct Settings {
 	// [Multijugador] (online5) multijugador=1: the online (messages, stains, ghosts, co-op, invasions) through our server
 	bool        multiplayer = false;
 	bool        randomizer = false;    // (rando1) randomizer=1: offline, "Trofeos Randomizer" (KYTY_DS_RANDOMIZER)
-	bool        randomizer_cross = false; // (rando20) randomizer_otros_mundos=1: KYTY_DS_RANDOMIZER_CROSS=1
+	bool        randomizer_cross = true;  // (rando20) KYTY_DS_RANDOMIZER_CROSS=1; (rando30) encendido por defecto, clave randomizer_mundos
 	int         randomizer_difficulty = 2; // (rando27) randomizer_dificultad: 1 facil, 2 intermedio, 3 dificil (KYTY_DS_RANDOMIZER_DIFICULTAD)
 	int         randomizer_seed = 0;   // (rando1) randomizer_semilla: the same seed, the same draw (0: a new one each launch)
 	bool        no_cheats = false; // (stats1) sin_trucos=1: "Deshabilitar trucos y mejoras" (F2: no Trucos / Armas y objetos, every cheat forced off)

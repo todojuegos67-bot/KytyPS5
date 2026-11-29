@@ -319,7 +319,10 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	boo("chat_traducir", s->chat_translate); // (chat-tr)
 	boo("sin_trucos", s->no_cheats); // (stats1)
 	boo("randomizer", s->randomizer); // (rando1)
-	boo("randomizer_otros_mundos", s->randomizer_cross); // (rando20) enemigos de otros mundos (KYTY_DS_RANDOMIZER_CROSS)
+	// (rando30) Clave nueva "randomizer_mundos" (por defecto 1): la vieja "randomizer_otros_mundos" se guardaba siempre con 0
+	// (valor por defecto antiguo) y dejaba MUNDOS en NO para siempre: solo se mezclaban los tipos del propio mapa (en Latria,
+	// Valle, Santuario, Mina 1-2 tipos por mapa: casi sin cambio) y nunca salian enemigos de otros mundos. Se ignora.
+	boo("randomizer_mundos", s->randomizer_cross); // (rando20) enemigos de otros mundos (KYTY_DS_RANDOMIZER_CROSS)
 	num("randomizer_semilla", s->randomizer_seed);
 	num("randomizer_dificultad", s->randomizer_difficulty); // (rando27)
 	if (s->randomizer_difficulty < 1 || s->randomizer_difficulty > 3) s->randomizer_difficulty = 2;
@@ -682,7 +685,8 @@ std::string SettingsText(const Settings& s) {
 	  << "; Randomizer: 1 partida sin conexión con los Trofeos Randomizer (y los trucos apagados); semilla 0 = una nueva cada vez\n"
 	  << "randomizer=" << b(s.randomizer) << "\n"
 	  << "randomizer_semilla=" << s.randomizer_seed << "\n"
-	  << "randomizer_otros_mundos=" << b(s.randomizer_cross) << "\n"
+	  << "; Enemigos de todos los mundos en todos los mundos (1 por defecto)\n"
+	  << "randomizer_mundos=" << b(s.randomizer_cross) << "\n"
 	  << "; Dificultad del randomizer: 1 fácil (menos copias), 2 intermedio (todas), 3 difícil (todas + Vanguard en el primer patio)\n"
 	  << "randomizer_dificultad=" << s.randomizer_difficulty << "\n\n"
 	  << "[Avanzado]\n"
