@@ -1335,6 +1335,7 @@ void GpuReadProbePrint() {
 } // namespace
 
 bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
+	RenderDesglose::SampledCall rd_eval(RenderDesglose::YEval, RenderDesglose::NEval); // (render-desglose, solo TECHO)
 	auto&      table     = OwnTable();
 	const auto stages    = pair.programs[1] != nullptr ? 2u : 1u;
 	auto&      resources = m_context.GetGpuResources();
@@ -1351,6 +1352,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	// (KYTY_GPUREAD_PROBE) A run read through `reader`, noted when its memory is GPU-written.
 	const auto read_run = [&](uint32_t st, uint32_t index, uint64_t address, uint32_t count, uint32_t first,
 	                          uint32_t* out) {
+		RenderDesglose::SampledCall rd_read(RenderDesglose::YRead, RenderDesglose::NRead); // (render-desglose)
 		TrustedDepth::NoteRun(st, first, count, address); // (trust1: while an XPR depth draw captures its reads)
 		if (!probing) {
 			reader.Read(address, count, out);
@@ -1407,6 +1409,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	// path's evaluation, which fails past it: so does this one.)
 	const auto locate = [&](uint64_t low, uint64_t high, uint32_t offset, int32_t immediate, uint32_t count,
 	                        uint64_t& out, bool bounded = false, uint32_t records = 0) {
+		RenderDesglose::SampledCall rd_locate(RenderDesglose::YLocate, RenderDesglose::NLocate); // (render-desglose)
 		if (bounded) {
 			const auto stride = (static_cast<uint32_t>(high) >> 16u) & 0x3fffu;
 			const auto size   = stride == 0 ? uint64_t {records} : uint64_t {stride} * records;
@@ -1650,6 +1653,7 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
 // The V#s' words and their resolved entries (TableXpr::entries), as soon as TableEvaluate made the slots they are read
 // from: the entries' lines (a 4 MiB direct-mapped table: TLB misses too) load while the image set is found (TableSet).
 void RenderExecutor::TableGather(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
+	RenderDesglose::SampledCall rd_gather(RenderDesglose::YGather, RenderDesglose::NGather); // (render-desglose, solo TECHO)
 	using Kind        = ShaderRecompiler::IR::TablePlan::Operand::Kind;
 	auto&      table  = OwnTable();
 	const auto stages = pair.programs[1] != nullptr ? 2u : 1u;
@@ -3443,12 +3447,21 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			set->transit_state       = &draw_state;
 		}
 	}
-	m_context.GetCommandScheduler().BeginRendering(draw_state.rendering);
+	const bool rd_on = Techo::On(); // (render-desglose, solo TECHO)
+	if (rd_on) RenderDesglose::Add(RenderDesglose::NDraws), RenderDesglose::Add(RenderDesglose::NBegin);
+	{
+		RenderDesglose::Clock rd_clock(RenderDesglose::YBegin, rd_on);
+		m_context.GetCommandScheduler().BeginRendering(draw_state.rendering);
+	}
 	if (same_command && emit.state != &draw_state && emit.state != nullptr &&
 	    emit.state->dynamic_hash == draw_state.dynamic_hash &&
 	    std::memcmp(&emit.state->dynamic, &draw_state.dynamic, sizeof(draw_state.dynamic)) == 0)
 		emit.state = &draw_state;
-	if (!same_command || emit.state != &draw_state) NativeXprEmitDynamic(cache, vk_buffer, draw_state, same_command);
+	if (!same_command || emit.state != &draw_state) {
+		if (rd_on) RenderDesglose::Add(RenderDesglose::NDynamic);
+		RenderDesglose::Clock rd_clock(RenderDesglose::YDynamic, rd_on);
+		NativeXprEmitDynamic(cache, vk_buffer, draw_state, same_command);
+	}
 	// KYTY_HWRT (local/hwrt-scene.h): a G-buffer state's draws take its capturing pipeline (same layout), on this
 	// render thread only; the first record of each draw call goes in push constant dword HwScene::CursorDword.
 	bool hwrt_capture = false;
@@ -3544,6 +3557,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	}
 	const auto& pipeline = hwrt_capture ? *variant.hwrt_pipeline : *variant.pipeline;
 	const PipelineCache::Pipeline* bound_pipeline = &pipeline;
+	std::optional<RenderDesglose::Clock> rd_binds;
+	rd_binds.emplace(RenderDesglose::YBinds, rd_on);
+	if (rd_on && (!same_command || emit.pipeline != &pipeline)) RenderDesglose::Add(RenderDesglose::NPipe);
+	if (rd_on && (!same_command || emit.pipeline != &pipeline || table.last_set != set)) RenderDesglose::Add(RenderDesglose::NSet);
 	if (!same_command || emit.pipeline != &pipeline)
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, BindPipelineHandle(pipeline));
 	if (!same_command || emit.pipeline != &pipeline || table.last_set != set)
@@ -3567,10 +3584,16 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		push_data.dwords[bindings.push_data_start_dword + bindings.TableBlockDword()]     = static_cast<uint32_t>(blocks[st]);
 		push_data.dwords[bindings.push_data_start_dword + bindings.TableBlockDword() + 1] = static_cast<uint32_t>(blocks[st] >> 32u);
 	}
-	if (push_dwords != 0)
+	if (push_dwords != 0) {
+		if (rd_on)
+			RenderDesglose::NotePush(reinterpret_cast<uint64_t>(static_cast<VkCommandBuffer>(vk_buffer)),
+			                         reinterpret_cast<uint64_t>(static_cast<VkPipelineLayout>(pipeline.pipeline_layout)),
+			                         push_data.dwords.data(), push_dwords * sizeof(uint32_t));
 		vk_buffer.pushConstants(pipeline.pipeline_layout,
 		                        vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0,
 		                        push_dwords * sizeof(uint32_t), push_data.dwords.data());
+	}
+	if (rd_on && (rebind_index || !same_index)) RenderDesglose::Add(RenderDesglose::NIndex);
 	if (rebind_index) {
 		vk_buffer.bindIndexBuffer(emit.index_handle, emit.index_offset, index_type);
 	} else if (!same_index) {
@@ -3581,6 +3604,9 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		vk_buffer.pushConstants(pipeline.pipeline_layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
 		                        HwScene::CursorDword * sizeof(uint32_t), sizeof(uint32_t), &cursor);
 	};
+	rd_binds.reset();
+	RenderDesglose::Clock rd_draw(RenderDesglose::YDraw, rd_on);
+	if (rd_on) RenderDesglose::Add(RenderDesglose::NDrawCalls, (direct != nullptr ? 1u : 0u) + groups);
 	if (hwrt_capture && direct != nullptr) push_cursor(hwrt_direct_cursor);
 	if (direct != nullptr) {
 		// This draw's offsets, as the normal path's ResolveVertexOffset/ResolveInstanceOffset give them: the index

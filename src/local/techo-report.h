@@ -33,6 +33,7 @@
 #include <array>
 
 #include "local/bda-repite.h" // (bda-repite)
+#include "local/render-desglose.h" // (render-desglose)
 
 namespace Techo {
 
@@ -234,6 +235,7 @@ inline void Report(int64_t flip_ns, int64_t idle_ns_total) {
 		PostNativo::Window(busy, n * 1e3 / wall_ms, n, keep);     // (postnativo, contador del postproceso)
 		BloquesRapido::Window(busy, n * 1e3 / wall_ms, n, keep);  // (bloques-rapido)
 		BloquesChk::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc * 1e6); // (bloques-chk, KYTY_BLOQUES_CHK)
+		RenderDesglose::Window(n, ms_cyc * 1e6); // (render-desglose: medida, solo TECHO)
 		BloquesFmt::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-fmt, KYTY_BLOQUES_FMT)
 		BloquesEsp::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-esp, KYTY_BLOQUES_ESP)
 		BloquesSub::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc * 1e6); // (bloques-sub, KYTY_BLOQUES_SUB)
