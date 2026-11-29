@@ -2,6 +2,7 @@
 #include "port/ds-precompile.h"
 #include "port/ds-i18n.h"
 #include "port/ds-settings.h"
+#include "local/sim-cpus.h" // (sim-cpus2)
 
 #include <algorithm>
 #include <atomic>
@@ -457,7 +458,7 @@ void Work() {
 	// with it, no restart. ds-pc-port47 had fixed it to all threads, so the button changed nothing but restarted the run.
 	// All CPU threads: one process of 3 threads per 3 CPUs (precompile-windows.ps1). Relaxed: the port's own bounds (10-27c,
 	// a 32-thread PC rebooted with 11 processes): one process of 2 threads per 8 CPUs, at most 4.
-	const int  logical    = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+	const int  logical    = std::max(1, static_cast<int>(SimCpus::Logical(std::thread::hardware_concurrency()))); // (sim-cpus2)
 	const auto all_cpu_now = [] { return g_all_threads.load(); };
 	const auto threads_of  = [](bool all) { return all ? 3 : 2; };
 	const auto jobs_of     = [logical](bool all) { return all ? std::max(1, (logical + 2) / 3) : std::clamp(logical / 8, 1, 4); };
