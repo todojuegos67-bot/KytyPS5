@@ -1,3 +1,4 @@
+#include "local/pocas-cpus.h" // (pocas-cpus)
 #include "libs/trophy.h"
 #include "emulator.h"
 
@@ -211,6 +212,7 @@ void Run(const RunOptions& options) {
 	ClearDebugTextureFolder();
 
 	PrintSystemInfo();
+	PocasCpus::ApplyDefaults(); // (pocas-cpus: 16 CPUs or fewer, before anything reads those switches)
 	LocalPlatform::ApplyGameCpus(); // (ds-pc-port47: before any worker thread starts)
 	LocalPlatform::AutoVcacheRenderCpus(); // (ds-perf-1031: before any worker thread starts)
 

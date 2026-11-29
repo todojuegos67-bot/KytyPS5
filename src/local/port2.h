@@ -38,6 +38,7 @@
 //    (DISCREPANCIA by field) and the PM4's is kept (the image is always the PM4's).
 // Off: one static load in AllocateDW, in the packet loop at a NOP of this length, and at the flip.
 
+#include "local/espera-giro.h" // (espera-giro)
 #include "graphics/guest_gpu/pm4.h"
 
 #include <atomic>
@@ -317,7 +318,8 @@ inline std::atomic<uint64_t> g_nonce {1};
 struct PendingLock {
 	Pending& p;
 	explicit PendingLock(Pending& pending): p(pending) {
-		while (p.busy.test_and_set(std::memory_order_acquire)) _mm_pause();
+		for (uint32_t v = 0; p.busy.test_and_set(std::memory_order_acquire);) // (espera-giro)
+			if (EsperaGiro::On()) EsperaGiro::Paso(v); else _mm_pause();
 	}
 	~PendingLock() { p.busy.clear(std::memory_order_release); }
 	PendingLock(const PendingLock&)            = delete;
