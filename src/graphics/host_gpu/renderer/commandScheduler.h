@@ -118,7 +118,11 @@ public:
 		bool own_thread = false;
 		// What its translation fences (CurrentTick): PendingTick and up, one value per translation in flight.
 		uint64_t pending_tick = PendingTick;
+		uint64_t trimmed_ms   = 0; // (cmd-trim) last vkResetCommandPool(RELEASE_RESOURCES) of its pool
 	};
+	// (cmd-trim, local/cmd-trim.h) Releases the driver memory of a recorder's pool when every buffer of it is free;
+	// false (nothing done) otherwise. On the thread that owns the recorder, nothing recording.
+	bool TrimRecorder(Recorder& recorder, bool drain_stream);
 	[[nodiscard]] std::unique_ptr<Recorder> CreateRecorder();
 	void                                    DestroyRecorder(std::unique_ptr<Recorder> recorder);
 	static void                             SetThreadRecorder(Recorder* recorder) noexcept;
