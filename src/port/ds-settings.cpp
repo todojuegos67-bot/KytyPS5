@@ -329,6 +329,14 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	num("vibracion_fuerza", s->rumble_gain);
 	num("volumen_general", s->volume);
 	str("extra", s->extra);
+	// (sim-equipo2) KYTY_SIM_CPUS in extra= (log 20261129-201909-502: "[sim] cpu real", [cpu5] 32 hilos): into the
+	// process now, before Cpu5::Get below and before ds-main sets the affinity; extra= wins over sim_cpu.
+	if (const std::string key = "KYTY_SIM_CPUS="; s->extra.find(key) != std::string::npos) {
+		const auto at  = s->extra.find(key) + key.size();
+		const auto end = s->extra.find(';', at);
+		const auto val = Trim(s->extra.substr(at, end == std::string::npos ? std::string::npos : end - at));
+		_putenv_s("KYTY_SIM_CPUS", val.c_str());
+	}
 	boo("multijugador", s->multiplayer);
 	str("multijugador_servidor", s->online_server);
 	if (s->online_server.empty()) s->online_server = "127.0.0.1";
@@ -1761,9 +1769,13 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// The launcher's own environment.
 	// (sim-equipo) The test module: CPU (sim-cpus.h), RAM (ram-guard.cpp HoldRamBallast: real RAM committed, touched
 	// and locked so Windows pages as on a PC of that size) and VRAM (vma.cpp: that card's budget).
-	env.Set("KYTY_SIMULATE_VRAM_MB", s.sim_vram == "8" ? "8192" : s.sim_vram == "6" ? "6144" : "");
-	env.Set("KYTY_SIM_CPUS", s.sim_cpu == "real" ? "" : s.sim_cpu);
-	env.Set("KYTY_SIMULATE_RAM_MB", s.sim_ram == "8" ? "8192" : s.sim_ram == "16" ? "16384" : "");
+	// (sim-equipo2) A key in extra= wins: these come after extra= is applied and cleared it before.
+	const auto sim_set = [&](const char* key, const std::string& value) {
+		if (s.extra.find(std::string(key) + "=") == std::string::npos) env.Set(key, value);
+	};
+	sim_set("KYTY_SIMULATE_VRAM_MB", s.sim_vram == "8" ? "8192" : s.sim_vram == "6" ? "6144" : "");
+	sim_set("KYTY_SIM_CPUS", s.sim_cpu == "real" ? "" : s.sim_cpu);
+	sim_set("KYTY_SIMULATE_RAM_MB", s.sim_ram == "8" ? "8192" : s.sim_ram == "16" ? "16384" : "");
 	env.Set("KYTY_UNLOCK_30", "0");
 	env.Set("KYTY_VSYNC_LOCK", "");
 	env.Set("KYTY_FPS_CAP", "");
