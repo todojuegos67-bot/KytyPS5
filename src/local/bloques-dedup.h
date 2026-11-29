@@ -1,6 +1,6 @@
 #ifndef EMULATOR_SRC_LOCAL_BLOQUES_DEDUP_H_
 #define EMULATOR_SRC_LOCAL_BLOQUES_DEDUP_H_
-// (bloques-dedup) KYTY_BLOQUES_DEDUP (apagado por defecto; 1 encendido; 2 A/B cada 5 s bajo KYTY_TECHO=1).
+// (bloques-dedup) KYTY_BLOQUES_DEDUP (ENCENDIDO por defecto; 0 apaga; 2 A/B cada 5 s bajo KYTY_TECHO=1).
 // TableBlocks: cada etapa copiaba su bloque (V# resueltos + slots) al anillo de subida: 6-7k copias/fot, 0.35-0.39 ms
 // ([bloques-sub] copia bloque, log 20261128-214004-485). Encendido, un bloque identico (XXH3 64 de sus bytes + tamano
 // + sus primeros 8 dwords guardados aqui, sin leer el anillo write-combined) a uno ya copiado EN EL MISMO ENVIO (tick:
@@ -18,7 +18,7 @@ namespace BloquesDedup {
 [[nodiscard]] inline int Mode() {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_BLOQUES_DEDUP");
-		int         m = v != nullptr ? std::atoi(v) : 0;
+		int         m = v != nullptr ? std::atoi(v) : 1; // encendido por defecto: B-A -0.414/-0.377 ms, 1623 de 5804 bloques compartidos/fot (log 20261129-191116-871), sin fallos; =0 apaga
 		if (m != 1 && m != 2) m = 0;
 		if (m == 2 && !Techo::On()) {
 			std::printf("[bloques-dedup] KYTY_BLOQUES_DEDUP=2 sin KYTY_TECHO=1: queda en 1\n");
