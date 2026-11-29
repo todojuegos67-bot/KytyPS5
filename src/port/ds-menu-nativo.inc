@@ -518,26 +518,167 @@ struct NRow {
 	std::string Settings::*str = nullptr;
 	bool Settings::*flag       = nullptr;
 	int           live_bool    = -1; // g_bools index written live
+	char          live         = 0;  // (menu-nativo-ui) 'c': render-config convars (CvApply), 'e': the emulator (EmuApply)
 	int           last         = -1; // the value last seen in S (-1: not yet)
 };
 NRow g_nrows[] = {
     {"TEXTURAS", "Texturas", "Tamaño de las texturas. Se aplica al reiniciar.", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce},
-    {"DISTANCIA", "Distancia", "Distancia de dibujado. Se aplica al reiniciar.", kQualities, kQualityCount, &Settings::quality},
-    {"SOMBRAS", "Sombras", "Calidad y alcance de las sombras. Se aplica al reiniciar.", kShadows, kShadowCount, &Settings::shadows},
-    {"DETALLE", "Detalle", "Detalle del juego. Se aplica al reiniciar.", kDetails, kDetailCount, &Settings::detail},
-    {"FILTRADO16", "Filtrado x16", "Filtrado anisotrópico x16. Se aplica al reiniciar.", nullptr, 0, nullptr, &Settings::af16},
-    {"TEXNITIDAS", "Nitidez de texturas", "Texturas nítidas con reescalado. Se aplica al reiniciar.", kTextureSharpness, kTextureSharpnessCount, &Settings::texture_sharpness},
-    {"REFLEJOS", "Reflejos", "Reflejos del propio juego. Se aplica al reiniciar.", kReflections, kReflectionCount, &Settings::reflections},
-    {"DESVANECER", "Desvanecimiento", "Distancia a la que se desvanecen los objetos. Se aplica al reiniciar.", kReflections, kReflectionCount, &Settings::object_fade},
-    {"NITIDEZAA", "Nitidez del AA", "Nitidez del antialiasing del juego. Se aplica al reiniciar.", kAaSharp, kAaSharpCount, &Settings::aa_sharp},
+    {"DISTANCIA", "Distancia", "Distancia de dibujado. Al momento.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
+    {"SOMBRAS", "Sombras", "Calidad y alcance de las sombras. Al momento.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
+    {"DETALLE", "Detalle", "Detalle del juego. Al momento.", kDetails, kDetailCount, &Settings::detail, nullptr, -1, 'c'},
+    {"FILTRADO16", "Filtrado x16", "Filtrado anisotrópico x16. Al momento.", nullptr, 0, nullptr, &Settings::af16, -1, 'e'},
+    {"TEXNITIDAS", "Nitidez de texturas", "Texturas nítidas con reescalado. Al momento.", kTextureSharpness, kTextureSharpnessCount, &Settings::texture_sharpness, nullptr, -1, 'e'},
+    {"REFLEJOS", "Reflejos", "Reflejos del propio juego. Al momento.", kReflections, kReflectionCount, &Settings::reflections, nullptr, -1, 'c'},
+    {"DESVANECER", "Desvanecimiento", "Distancia a la que se desvanecen los objetos. Al momento.", kReflections, kReflectionCount, &Settings::object_fade, nullptr, -1, 'c'},
+    {"NITIDEZAA", "Nitidez del AA", "Nitidez del antialiasing del juego. Al momento.", kAaSharp, kAaSharpCount, &Settings::aa_sharp, nullptr, -1, 'c'},
     {"DESENFOQUE", "Desenfoque de movimiento", "Desenfoque al mover la cámara. Al momento.", nullptr, 0, nullptr, &Settings::motion_blur, 5},
     {"BLOOM", "Bloom", "Resplandor alrededor de las luces. Al momento.", nullptr, 0, nullptr, &Settings::bloom, 3},
     {"PROFUNDIDAD", "Profundidad de campo", "Desenfoque de lo lejano en escenas. Al momento.", nullptr, 0, nullptr, &Settings::dof, 7},
     {"VINETA", "Viñeta", "Bordes oscuros de la imagen. Al momento.", nullptr, 0, nullptr, &Settings::vignette, 4},
     {"ADAPTACION", "Adaptación de la vista", "La exposición se adapta a la luz. Al momento.", nullptr, 0, nullptr, &Settings::eye_adapt, 6},
-    {"IBL", "Iluminación IBL", "Resolución de la iluminación de entorno. Se aplica al reiniciar.", kIbl, kIblCount, &Settings::ibl},
-    {"TESELADO", "Teselado", "Relieve por teselado. Se aplica al reiniciar.", kTess, kTessCount, &Settings::tess},
+    {"IBL", "Iluminación IBL", "Resolución de la iluminación de entorno. Al momento.", kIbl, kIblCount, &Settings::ibl, nullptr, -1, 'c'},
+    {"TESELADO", "Teselado", "Relieve por teselado. Al momento.", kTess, kTessCount, &Settings::tess, nullptr, -1, 'c'},
 };
+
+// ---- (menu-nativo-ui) The game's own render settings behind Sombras, Detalle, Reflejos, Desvanecimiento, Nitidez del AA,
+// Distancia, Iluminación IBL and Teselado, written live in the render-config object q[eboot+0x26d22f0] with the values
+// ds-settings.cpp's BuildLaunch puts on the convar line (same order: reflections / fade / AA, then Detalle, then Sombras,
+// then IBL / tessellation). Slots [Ghidra: registrations FUN_009260b0 (float), FUN_00431500 (int), FUN_00450a20 (bool),
+// FUN_00958700 (enum; EIBLResolution table FUN_00950960: Full 0, HalfX 1, HalfY 2, HalfXY 3), in FUN_00944dc0 /
+// FUN_0095c140 / FUN_00920080 / FUN_0094c570 / FUN_00973c70; readers through cfg = [pass+0x68], e.g.
+// r_forceViewportHeightForPixelSizeCalc in FUN_00a11940, r_tessellationFadeOutStart in FUN_00a2a8a0].
+// Nothing is written until one of these rows changes in the game's menu; then the whole set is kept (written again
+// when the game puts its own values back at an area load).
+struct Cv {
+	const char* name;
+	uint16_t    off;
+	char        type; // f float, i int, b bool
+};
+constexpr Cv kCvs[] = {
+    {"r_virtualGeometryNumShadowCascades", 0xa00, 'i'}, {"sunShadowMaxDistance", 0xd8, 'f'},
+    {"sunShadowCascadeDistance0", 0xdc, 'f'},           {"sunShadowCascadeDistance1", 0xe0, 'f'},
+    {"sunShadowCascadeDistance2", 0xe4, 'f'},           {"sunShadowCascadeDistance3", 0xe8, 'f'},
+    {"sunShadowLightDistance", 0xec, 'f'},              {"r_contactShadowsEnabled", 0x91, 'b'},
+    {"r_fadeOutInstanceOverDistance", 0xc6c, 'f'},      {"r_ssrEnableOverrides", 0x798, 'b'},
+    {"r_ssrMaxIterations", 0x79c, 'i'},                 {"r_ssrCutoffDistance", 0x7a0, 'f'},
+    {"r_ssrMaxRayLength", 0x7a4, 'f'},                  {"r_iblResolution", 0x76c, 'i'},
+    {"r_tessellationDensity", 0x988, 'f'},              {"r_tessellationSmallestEdgeLength", 0x990, 'f'},
+    {"r_tessellationFadeOutStart", 0x994, 'f'},         {"r_tessellationFadeOutRange", 0x998, 'f'},
+    {"r_enableAmbientShadowing", 0x10c, 'b'},           {"r_enableSpotShadows", 0xf0, 'b'},
+    {"r_forceViewportHeightForPixelSizeCalc", 0xc54, 'i'}, {"r_aaSharpenStrengthStatic", 0xab0, 'f'},
+    {"r_aaSharpenStrengthMotion", 0xab4, 'f'},          {"r_aaHistorySharpeningStrength", 0xac8, 'f'},
+};
+constexpr uint32_t kCvBlock = 0xc80; // (r_fadeOutInstanceOverDistance +0xc6c is the last)
+
+std::map<std::string, std::string> CvTargets(const Settings& s) {
+	std::map<std::string, std::string> t;
+	const auto add = [&](const std::string& line) { // "a=1;b=2"
+		size_t at = 0;
+		while (at < line.size()) {
+			const size_t end = std::min(line.find(';', at), line.size());
+			const auto   kv  = line.substr(at, end - at);
+			if (const auto eq = kv.find('='); eq != std::string::npos) t[kv.substr(0, eq)] = kv.substr(eq + 1);
+			at = end + 1;
+		}
+	};
+	// The game's own values ("de serie" levels; the factory ones in ds-settings.cpp's kGameSettings notes).
+	add("r_ssrEnableOverrides=false;r_fadeOutInstanceOverDistance=15;r_aaSharpenStrengthStatic=2.5;r_aaSharpenStrengthMotion=2.5;"
+	    "r_aaHistorySharpeningStrength=0.8;r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=250;sunShadowCascadeDistance0=40;"
+	    "sunShadowCascadeDistance1=250;r_contactShadowsEnabled=true;r_enableAmbientShadowing=true;r_forceViewportHeightForPixelSizeCalc=-1");
+	static const std::map<std::string, std::string> quality = {{"high", "r_forceViewportHeightForPixelSizeCalc=1080"},
+	                                                           {"low", "r_forceViewportHeightForPixelSizeCalc=720"},
+	                                                           {"optimizado", "r_forceViewportHeightForPixelSizeCalc=600"},
+	                                                           {"lowest", "r_forceViewportHeightForPixelSizeCalc=480"}};
+	if (auto it = quality.find(s.quality); it != quality.end()) add(it->second);
+	static const std::map<std::string, std::string> extra = {
+	    {"refl_ultra", "r_ssrEnableOverrides=true;r_ssrMaxIterations=192;r_ssrMaxRayLength=1400;r_ssrCutoffDistance=1500"},
+	    {"refl_normal", "r_ssrEnableOverrides=true;r_ssrMaxIterations=64;r_ssrMaxRayLength=600;r_ssrCutoffDistance=500"},
+	    {"refl_optimizado", "r_ssrEnableOverrides=true;r_ssrMaxIterations=48;r_ssrMaxRayLength=450;r_ssrCutoffDistance=375"},
+	    {"refl_bajo", "r_ssrEnableOverrides=true;r_ssrMaxIterations=32;r_ssrMaxRayLength=300;r_ssrCutoffDistance=250"},
+	    {"fade_ultra", "r_fadeOutInstanceOverDistance=35"}, {"fade_normal", "r_fadeOutInstanceOverDistance=10"},
+	    {"fade_optimizado", "r_fadeOutInstanceOverDistance=8"}, {"fade_bajo", "r_fadeOutInstanceOverDistance=6"},
+	    {"aa_ultra", "r_aaSharpenStrengthStatic=5;r_aaSharpenStrengthMotion=5;r_aaHistorySharpeningStrength=1.0"},
+	    {"aa_alto", "r_aaSharpenStrengthStatic=3.5;r_aaSharpenStrengthMotion=3.5;r_aaHistorySharpeningStrength=0.9"},
+	    {"aa_optimizado", "r_aaSharpenStrengthStatic=1.6;r_aaSharpenStrengthMotion=1.6;r_aaHistorySharpeningStrength=0.6"},
+	    {"aa_bajo", "r_aaSharpenStrengthStatic=1.2;r_aaSharpenStrengthMotion=1.2;r_aaHistorySharpeningStrength=0.5"},
+	    {"aa_no", "r_aaSharpenStrengthStatic=0;r_aaSharpenStrengthMotion=0;r_aaHistorySharpeningStrength=0"}};
+	for (const std::string& k: {"refl_" + s.reflections, "fade_" + s.object_fade, "aa_" + s.aa_sharp})
+		if (auto it = extra.find(k); it != extra.end()) add(it->second);
+	static const std::map<std::string, std::string> details = {
+	    {"ultra", "r_virtualGeometryNumShadowCascades=4;sunShadowMaxDistance=1000;sunShadowCascadeDistance0=65;sunShadowCascadeDistance1=142;"
+	              "sunShadowCascadeDistance2=300;sunShadowCascadeDistance3=1000;sunShadowLightDistance=1000;r_contactShadowsEnabled=true;"
+	              "r_fadeOutInstanceOverDistance=60;r_ssrEnableOverrides=true;r_ssrMaxIterations=256;r_ssrMaxRayLength=1600;r_ssrCutoffDistance=5000"},
+	    {"muy-alto", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=250;sunShadowCascadeDistance0=40;sunShadowCascadeDistance1=250"},
+	    {"normal", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=180;sunShadowCascadeDistance0=30;sunShadowCascadeDistance1=180"},
+	    {"optimizado", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=150;sunShadowCascadeDistance0=28;sunShadowCascadeDistance1=150"},
+	    {"bajo", "r_virtualGeometryNumShadowCascades=1;sunShadowMaxDistance=125;sunShadowCascadeDistance0=125"}};
+	if (auto it = details.find(s.detail); it != details.end()) add(it->second);
+	static const std::map<std::string, std::string> shadows = {
+	    {"alto", "sunShadowMaxDistance=190;sunShadowLightDistance=1000"},
+	    {"medio", "sunShadowMaxDistance=125;sunShadowLightDistance=1000"},
+	    {"optimizado", "sunShadowMaxDistance=90;sunShadowLightDistance=1000;r_enableAmbientShadowing=false"},
+	    {"bajo", "sunShadowMaxDistance=60;sunShadowLightDistance=1000;r_enableAmbientShadowing=false;r_enableSpotShadows=false"}};
+	if (auto it = shadows.find(s.shadows); it != shadows.end()) add(it->second);
+	else t["r_enableSpotShadows"] = GameSettingLevel(s, "gs_spot") == 1 ? "false" : "true"; // (Ajustes del juego's choice)
+	if (s.shadows != "bajo" && t.count("r_enableSpotShadows") == 0) t["r_enableSpotShadows"] = GameSettingLevel(s, "gs_spot") == 1 ? "false" : "true";
+	static const std::map<std::string, std::string> tess = {
+	    {"bajo", "r_tessellationDensity=4.0;r_tessellationSmallestEdgeLength=0.08;r_tessellationFadeOutStart=6.0;r_tessellationFadeOutRange=2.0"},
+	    {"optimizado", "r_tessellationDensity=6.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=9.0;r_tessellationFadeOutRange=2.5"},
+	    {"medio", "r_tessellationDensity=8.0;r_tessellationSmallestEdgeLength=0.04;r_tessellationFadeOutStart=12.0;r_tessellationFadeOutRange=3.0"},
+	    {"alto", "r_tessellationDensity=18.0;r_tessellationSmallestEdgeLength=0.02;r_tessellationFadeOutStart=15.0;r_tessellationFadeOutRange=3.0"},
+	    {"ultra", "r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.015;r_tessellationFadeOutStart=25.0;r_tessellationFadeOutRange=5.0"},
+	    {"extremo", "r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.01;r_tessellationFadeOutStart=40.0;r_tessellationFadeOutRange=8.0"}};
+	t["r_iblResolution"] = s.ibl == "completa" ? "0" : "1"; // (EIBLResolution: Full 0, HalfX 1)
+	if (auto it = tess.find(s.tess); it != tess.end()) add(it->second);
+	return t;
+}
+
+bool g_cv_active = false; // a convar row changed in the game's menu this session
+
+// Present thread (NativeTick, every 250 ms once active): every slot to its target; the game's reset is overwritten.
+void CvApply(bool log_all) {
+	if (!g_cv_active) return;
+	uint64_t cfg = 0;
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(&cfg, reinterpret_cast<const void*>(Libs::Graphics::FrameGen::Rtx1::Detail::ConfigPointer), 8) ||
+	    cfg < 0x10000)
+		return;
+	static std::array<uint8_t, kCvBlock> block {};
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(block.data(), reinterpret_cast<const void*>(cfg), block.size()) ||
+	    !Libs::Graphics::FrameGen::Rtx1::Detail::Plausible(block.data()))
+		return;
+	const auto t = CvTargets(g_edit);
+	std::string changed;
+	for (const auto& c: kCvs) {
+		const auto it = t.find(c.name);
+		if (it == t.end()) continue;
+		uint8_t  bytes[4] {};
+		uint32_t n = 4;
+		if (c.type == 'b') {
+			bytes[0] = it->second == "true" || it->second == "1" ? 1 : 0;
+			n        = 1;
+		} else if (c.type == 'i') {
+			const int32_t v = std::atoi(it->second.c_str());
+			std::memcpy(bytes, &v, 4);
+		} else {
+			const float v = static_cast<float>(std::atof(it->second.c_str()));
+			std::memcpy(bytes, &v, 4);
+		}
+		if (std::memcmp(block.data() + c.off, bytes, n) == 0) continue;
+		if (WriteByte(cfg + c.off, bytes[0]) && (n == 1 || (WriteByte(cfg + c.off + 1, bytes[1]) && WriteByte(cfg + c.off + 2, bytes[2]) &&
+		                                                    WriteByte(cfg + c.off + 3, bytes[3]))))
+			changed += std::string(" ") + c.name + "=" + it->second;
+	}
+	if (!changed.empty() || log_all) {
+		std::printf("[menu-nativo] ajustes del juego en vivo (q[eboot+0x26d22f0]):%s\n", changed.empty() ? " sin cambios" : changed.c_str());
+		std::fflush(stdout);
+	}
+}
+
+// The emulator's rows (Filtrado x16, Nitidez de texturas): live through PortLive (renderer/cache/samplerCache.cpp).
+void EmuApply(const Settings& s) {
+	PortLive::force_af  = s.af16 ? 16.0f : 0.0f;
+	PortLive::tex_sharp = s.texture_sharpness == "2" ? 2 : s.texture_sharpness == "1" ? 1 : 0;
+}
 
 int NIndex(const NRow& r, const Settings& s) {
 	if (r.choices == nullptr) return (s.*(r.flag)) ? 1 : 0;
@@ -648,11 +789,14 @@ void NativeTick() {
 		if (r.choices == nullptr) g_edit.*(r.flag) = v != 0;
 		else g_edit.*(r.str) = r.choices[v].id;
 		if (r.live_bool >= 0) g_bools[static_cast<size_t>(r.live_bool)].want = v;
+		if (r.live == 'c') g_cv_active = true;
+		if (r.live == 'e') EmuApply(g_edit);
 		changed_any = true;
 		std::printf("[menu-nativo] %s -> %s (%s)\n", r.id, r.choices == nullptr ? (v != 0 ? "si" : "no") : r.choices[v].id,
-		            r.live_bool >= 0 ? "al momento" : "guardado; al reiniciar");
+		            r.live_bool >= 0 || r.live != 0 ? "al momento" : "guardado; al reiniciar");
 		std::fflush(stdout);
 	}
+	CvApply(changed_any);
 	for (const auto& b: g_bools) // (a live switch the game resets at an area load is written again)
 		if (b.want >= 0) {
 			TickConvars();
