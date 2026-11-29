@@ -458,8 +458,8 @@ void Draw(float W, float H) {
         dl->AddRectFilledMultiColor({p0.x, y}, {p0.x + pw * 0.5f, y + std::max(1.0f, unit)}, brass0, brass, brass, brass0);
         dl->AddRectFilledMultiColor({p0.x + pw * 0.5f, y}, {p1.x, y + std::max(1.0f, unit)}, brass, brass0, brass0, brass);
 	};
-	ImFont* title = Cinzel();
-	ImFont* body  = Body();
+	ImFont* title = PadMap::Cinzel();
+	ImFont* body  = PadMap::Body();
 	const char* tt  = I18n::T("OPCIONES DEL PORT");
 	const float tsz = 34.0f * unit;
 	const ImVec2 ts = title->CalcTextSizeA(tsz, FLT_MAX, 0.0f, tt);
