@@ -2512,7 +2512,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								}
 						}
 						const uint64_t censo_t3b = censo ? __rdtsc() : 0;
-						if (shared != nullptr && cpu != 0 && shared->address == address && shared->size == size &&
+						// (tej-dedup-nota) con KYTY_TEJ apuntando, la copia de antes pudo hacerse sin apuntar: copia nueva (apuntada)
+						if (shared != nullptr && cpu != 0 && !TejAnillo::Active() && shared->address == address && shared->size == size &&
 						    shared->observation == observation && shared->tick == tick && shared->cpu_epoch == cpu) {
 							device = shared->device;
 							LiveCounters::Add(LiveCounters::TableRingShared);
@@ -2679,6 +2680,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				    std::memcmp(slot.head, block.data(), sizeof(slot.head)) == 0) {
 					blocks[st] = slot.device;
 					++BloquesDedup::g_hits;
+					TejAnillo::NoteReuse(upload, slot.device - base, block.data(), bytes); // (tej-dedup-nota)
 				} else {
 					blocks[st] = base + upload.Copy(block.data(), bytes, 16);
 					slot       = {.hash = hash, .tick = tick, .base = base, .device = blocks[st], .bytes = static_cast<uint32_t>(bytes)};

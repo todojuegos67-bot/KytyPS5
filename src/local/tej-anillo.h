@@ -59,4 +59,19 @@ inline void NoteNull(uint64_t bda) noexcept {
 	TejRepro::BdaRange(bda, 16), TejRepro::ContentPut(bda, kNull);
 }
 
+// (tej-dedup-nota) bloques-dedup reusa la copia de un bloque identico del mismo envio; si se hizo sin apuntar (t_note
+// apagado entonces), su direccion no estaba en la tabla y el push del render (TableBlockDword, a menudo en dword impar:
+// dw11-12) no casaba con el del trabajador. Con el apunte activo se apunta con los bytes del bloque (los mismos: dedup
+// exige hash, tamano y cabecera iguales). Si ya estaba apuntada, nada.
+template <class S>
+inline void NoteReuse(S& ring, uint64_t offset, const void* data, uint64_t size) {
+	if (!Active() || size == 0 || !ring.HasDeviceAddress()) return;
+	uint64_t h = 0;
+	if (TejRepro::ContentGet(ring.BufferDeviceAddress() + offset, h)) return;
+	const auto handle = ring.Handle();
+	using C           = typename std::remove_cvref_t<decltype(handle)>::CType;
+	TejRepro::ContentNote(reinterpret_cast<uint64_t>(static_cast<C>(handle)), ring.BufferDeviceAddress(), offset,
+	                      static_cast<const uint8_t*>(data), size);
+}
+
 } // namespace TejAnillo
