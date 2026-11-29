@@ -23,6 +23,18 @@ inline bool Enabled() {
 	return on;
 }
 
+// (audio-prio) The HIGHEST priority of the thread that feeds a main port, ON by default (KYTY_AUDIO_FIX=0 turns it off;
+// =1 also the gentle clears). Logs 20261129-004150-744 / -005904-283 (fix off): underruns 17 and 7 in 5 s, gap between
+// outputs up to 203 ms while the loading threads ran (fps max 240-306 ms): the pump thread at normal priority waited
+// behind the shader warmup / loader threads. On a 6-12 thread CPU that is the crackle at the fog scene.
+inline bool PriorityOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_AUDIO_FIX");
+		return !(v != nullptr && v[0] == '0');
+	}();
+	return on;
+}
+
 inline std::atomic<uint32_t> g_underruns {0}, g_cap_clears {0}, g_drain_clears {0}, g_cap_kept {0}, g_drain_kept {0};
 inline std::atomic<uint64_t> g_max_gap_us {0};
 
@@ -34,12 +46,12 @@ inline void NoteGap(uint64_t gap_us) {
 
 // Called by the thread that feeds a main port, once per output.
 inline void OnMainOutput(uint64_t now_us) {
-	if (Enabled()) {
+	if (PriorityOn()) {
 		thread_local bool raised = false;
 		if (!raised) {
 			raised = true;
 			LocalPlatform::MakeCriticalThread();
-			std::printf("[audio] KYTY_AUDIO_FIX=1: hilo de audio en prioridad HIGHEST\n");
+			std::printf("[audio] hilo de audio en prioridad HIGHEST (KYTY_AUDIO_FIX=0 lo quita)\n");
 			std::fflush(stdout);
 		}
 	}
@@ -57,7 +69,7 @@ inline void OnMainOutput(uint64_t now_us) {
 	std::printf("[audio] %.1f s: underruns %u, cola reiniciada por tope %u (evitado %u), vaciada sin drenar %u (evitado %u), "
 	            "hueco max entre salidas %.0f ms, fix %s\n",
 	            static_cast<double>(now_us) / 1e6, u, c, ck, d, dk, static_cast<double>(gap) / 1000.0,
-	            Enabled() ? "on" : "off");
+	            Enabled() ? "on" : (PriorityOn() ? "prio" : "off"));
 	std::fflush(stdout);
 }
 
