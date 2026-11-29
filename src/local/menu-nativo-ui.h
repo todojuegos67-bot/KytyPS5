@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -632,10 +633,21 @@ inline std::filesystem::path RedirectRead(const std::filesystem::path& real) {
 		std::error_code ec;
 		const auto      dir = std::filesystem::temp_directory_path(ec) / "kyty-menu-nativo";
 		std::filesystem::create_directories(dir, ec);
-		out_path = dir / base;
+		// (A name of this run's own: the copy of an earlier game still open, or a read-only one, cannot stop this one.
+		// Log 20261129-233749-270: "uistartmenu.cgpr: SIN cambios" with no reason, the .ctxt written: the old copy locked.)
+		static const std::string run = std::to_string(static_cast<unsigned long long>(
+		    std::chrono::steady_clock::now().time_since_epoch().count() & 0xffffffffffull));
+		static bool cleaned = false; // (the copies of earlier runs: removed when they can be; a locked one stays)
+		if (!cleaned) {
+			cleaned = true;
+			for (const auto& e: std::filesystem::directory_iterator(dir, ec))
+				if (e.path().filename().string().rfind(run + "-", 0) != 0) std::filesystem::remove(e.path(), ec);
+		}
+		out_path = dir / (run + "-" + base);
 		std::ofstream o(out_path, std::ios::binary | std::ios::trunc);
 		o.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
 		ok = o.good();
+		if (!ok) why = "no se pudo escribir la copia en " + Detail::Lower(std::string(out_path.generic_u8string().begin(), out_path.generic_u8string().end()));
 	}
 	std::printf("[menu-nativo] %s: %s (%zu -> %zu bytes)%s%s\n", base.c_str(), ok ? "con las opciones del port" : "SIN cambios", in.size(),
 	            ok ? out.size() : in.size(), why.empty() ? "" : ": ", why.c_str());
