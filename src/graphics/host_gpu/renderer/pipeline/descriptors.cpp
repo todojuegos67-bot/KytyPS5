@@ -649,6 +649,26 @@ static LiveReduce LiveTextureReduce() {
 	}
 }
 constexpr int kUpgradesPerWindow = 6;
+// (menu-nativo-ui) Texturas lowered live: a texture whose WHOLE image is held gets its reduced image (smaller: its kept
+// levels are the first bytes of the same memory) at most kDowngradesPerWindow times per 16 ms window; the whole image,
+// then unused, is deleted by the texture cache's own rule (an overlapping image unused for NumFramesBeforeRemoval = 32
+// guest frames is removed at the next lookup over it, textureCache.cpp), so the video memory comes down gradually.
+constexpr int kDowngradesPerWindow = 6;
+static bool LiveDowngradeAllowed() {
+	static std::atomic<int64_t>  window {0};
+	static std::atomic<int>      used {0};
+	static std::atomic<uint64_t> done {0};
+	const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 16;
+	if (window.exchange(now, std::memory_order_relaxed) != now) used.store(0, std::memory_order_relaxed);
+	if (used.fetch_add(1, std::memory_order_relaxed) >= kDowngradesPerWindow) return false;
+	const uint64_t d = done.fetch_add(1, std::memory_order_relaxed) + 1;
+	if ((d & (d - 1)) == 0) {
+		std::printf("[menu-nativo] Texturas en vivo: %llu texturas pasadas a su imagen reducida (como mucho %d cada 16 ms)\n",
+		            static_cast<unsigned long long>(d), kDowngradesPerWindow);
+		std::fflush(stdout);
+	}
+	return true;
+}
 static bool LiveUpgradeAllowed() {
 	static std::atomic<int64_t> window {0};
 	static std::atomic<int>     used {0};
@@ -732,16 +752,25 @@ static void HoldFromBaseLevel(TextureCache& cache, TextureCache::ImageDesc& desc
 			}
 		}
 	}
+	// (menu-nativo-ui) Texturas lowered live: the whole image held is left for the reduced one, within the budget.
+	bool       holds_full = cache.HoldsImage(full);
+	bool       downgrade  = false;
+	if (holds_full && lr.live && drop > 0 && base == 0 && full.resources.layers == 1) {
+		ImageInfo reduced {}; // (already made: no budget spent again at each bind)
+		const bool reduced_held = TextureFromLevel(full, first_held, reduced) && cache.HoldsImage(reduced);
+		downgrade               = reduced_held || LiveDowngradeAllowed();
+	}
+	if (downgrade) holds_full = false;
 	// (An array only for the levels left out: one held from its T#'s later base level is not tried.)
 	if (first_held == 0 || (drop == 0 && (!TexturePrefixEnabled(small_video_memory) || full.resources.layers > 1)) ||
 	    full.resources.layers == 0 || full.samples != 1 || full.type != Prospero::ImageType::kColor2D ||
 	    full.IsVolume() || full.IsDepth() || full.HasMetadata() || full.HasStencil() ||
 	    full.tile_mode == Prospero::TileMode::kLinear || full.tile_mode == Prospero::TileMode::kDepth ||
-	    full.tile_mode == Prospero::TileMode::kRenderTarget || cache.HoldsImage(full)) {
+	    full.tile_mode == Prospero::TileMode::kRenderTarget || holds_full) {
 		return;
 	}
 	ImageInfo from {};
-	for (uint32_t first = std::max(drop, 1u); first < first_held; ++first) {
+	for (uint32_t first = std::max(drop, 1u); !downgrade && first < first_held; ++first) {
 		if (TextureFromLevel(full, first, from) && cache.HoldsImage(from)) {
 			desc.info                  = from;
 			desc.view_info.base_level  = first_held - first;
