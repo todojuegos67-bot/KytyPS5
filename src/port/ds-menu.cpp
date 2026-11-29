@@ -67,6 +67,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <sstream> // (lanzador-recuerda) SaveChanged
 #include <mutex>
 #include <string>
 #include <chrono>
@@ -2690,6 +2691,47 @@ bool NeedsRestartLive(const Settings& launched, const Settings& now) {
 	if (launched.kbm && n.kbm) n.kbm_sens = launched.kbm_sens, n.kbm_antidz = launched.kbm_antidz;
 	n.pad_map = launched.pad_map; // (remap-f2) the pad map applies live (HostPadMapSetLive)
 	return NeedsRestart(launched, n);
+}
+
+// (lanzador-recuerda) The launcher's changes written as they are made (before: only at JUGAR, Salir or a few buttons, so
+// a launcher closed another way, or the game's own saves of an older copy, lost them). Only the keys changed since the
+// last save are replaced in the file as it is on disk, so what other paths wrote there (volume, sin_trucos, friends,
+// the in-game menu) is kept. `now`: at once; else at most twice a second, while the user moves through the rows.
+void SaveChanged(bool now) {
+	static auto last = std::chrono::steady_clock::now();
+	const auto  t    = std::chrono::steady_clock::now();
+	if (!now && t - last < std::chrono::milliseconds(500)) return;
+	last = t;
+	const std::string before = SettingsText(g_saved), after = SettingsText(g_edit);
+	if (before == after || g_rt.ini_path.empty()) return;
+	const auto lines = [](const std::string& text) {
+		std::vector<std::string> out;
+		std::istringstream       in(text);
+		for (std::string l; std::getline(in, l);) out.push_back(l);
+		return out;
+	};
+	const auto key_of = [](const std::string& l) -> std::string {
+		if (l.empty() || l[0] == ';' || l[0] == '[') return {};
+		const auto eq = l.find('=');
+		return eq == std::string::npos ? std::string() : l.substr(0, eq);
+	};
+	std::map<std::string, std::string> was, is;
+	for (const auto& l: lines(before)) if (auto k = key_of(l); !k.empty()) was[k] = l;
+	for (const auto& l: lines(after)) if (auto k = key_of(l); !k.empty()) is[k] = l;
+	Settings on_disk;
+	if (!LoadSettings(g_rt.ini_path, &on_disk)) on_disk = g_saved;
+	std::string merged;
+	for (const auto& l: lines(SettingsText(on_disk))) {
+		const std::string k  = key_of(l);
+		const auto        it = k.empty() ? is.end() : is.find(k);
+		merged += (it != is.end() && was[k] != it->second) ? it->second : l;
+		merged += '\n';
+	}
+	if (SaveSettingsText(g_rt.ini_path, merged)) {
+		g_saved = g_edit;
+		std::printf("[port] launcher: settings.ini saved (change)\n");
+		std::fflush(stdout);
+	}
 }
 
 void Save() {
@@ -11017,6 +11059,19 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 		win_h = static_cast<int>(win_h * k);
 		flags |= SDL_WINDOW_RESIZABLE;
 	}
+	// (lanzador-recuerda) pantalla_completa=0 (F2 in the launcher, or Modo de pantalla Ventana): the launcher opens as the
+	// normal window F2 makes (85 % of the usable desktop), the game too (BuildLaunch: no --fullscreen).
+	if (!g_config_mode && !settings->fullscreen) {
+		win_x = win_y = SDL_WINDOWPOS_CENTERED;
+		win_w = 1600;
+		win_h = 900;
+		if (SDL_Rect usable {}; SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 0 && usable.h > 0) {
+			const float k = std::min({1.0f, usable.w * 0.85f / win_w, usable.h * 0.85f / win_h});
+			win_w         = static_cast<int>(win_w * k);
+			win_h         = static_cast<int>(win_h * k);
+		}
+		flags = SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE;
+	}
 	SDL_Window*  window = SDL_CreateWindow("Demon's Souls", win_x, win_y, win_w, win_h, flags);
 	// (des-combo-1109) Direct3D 11 first (SDL2 picks Direct3D 9 by default on Windows: a D3D9 device in a borderless window
 	// over the whole desktop, with the NVIDIA overlay/recording hooked in, showed frames without the illustration); the
@@ -11153,8 +11208,11 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 			// (ds-pc-port52) F2 in the launcher (not the Configurador, not while a key binding waits): full screen borderless
 			// <-> a normal window with a title bar (moved, minimized and resized as any). The game's F2 menu is OnEvent's.
 			if (!g_config_mode && e.type == SDL_KEYDOWN && e.key.repeat == 0 && e.key.keysym.sym == SDLK_F2 && !g_kbm_capture.load()) {
-				static bool windowed = false;
-				windowed             = !windowed;
+				// (lanzador-recuerda) The mode is settings.ini's pantalla_completa (was a static of this loop, forgotten
+				// at the game and at the next start): the game starts in the same mode, saved at once.
+				g_edit.fullscreen    = !g_edit.fullscreen;
+				const bool windowed  = !g_edit.fullscreen;
+				SaveChanged(/*now=*/true);
 				SDL_Rect desk {}, usable {};
 				const bool has_desk = SDL_GetDisplayBounds(0, &desk) == 0 && desk.w > 0 && desk.h > 0;
 				if (windowed) {
@@ -11182,6 +11240,7 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 				std::fflush(stdout);
 				continue;
 			}
+			if (e.type == SDL_WINDOWEVENT && !g_config_mode && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) SaveChanged(true);
 			if (g_config_mode && e.type == SDL_KEYDOWN && e.key.repeat == 0) {
 				if (e.key.keysym.sym == SDLK_q || e.key.keysym.sym == SDLK_PAGEUP) Queue({Input::Tab, -1});
 				if (e.key.keysym.sym == SDLK_e || e.key.keysym.sym == SDLK_PAGEDOWN) Queue({Input::Tab, +1});
@@ -11200,6 +11259,7 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 				                                              IM_COL32(0, 0, 0, static_cast<int>(255.0f * (1.0f - Anim::EaseOut(t)))));
 		}
 		ImGui::Render();
+		if (!g_config_mode) SaveChanged(false); // (lanzador-recuerda) every change written as it is made, not only at JUGAR
 		SDL_RenderSetScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
 		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
 		SDL_RenderClear(renderer);
