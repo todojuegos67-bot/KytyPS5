@@ -420,9 +420,17 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 	// is served) and the rest (packets, submit, present).
 	const int64_t up0  = sync_t0 != 0 ? LiveCensus::g_upload_wait_ns.load(std::memory_order_relaxed) : 0;
 	const int64_t rec0 = sync_t0 != 0 ? LiveCensus::g_waits_ns[LiveCensus::WaitRecord] : 0;
-	SendCommand([operation = std::move(command), &state, sync_t0, up0, rec0]() mutable {
+	// (turno2) What the GPU thread's census scopes took meanwhile (cycles; read racily from this thread, measurement only):
+	// whole submissions, and in them dispatches, draws, native XPR draws.
+	using LK = LiveCensus::Kind;
+	const auto kc = [](LK k) { return reinterpret_cast<const volatile uint64_t&>(LiveCensus::g_kind_cycles[k]); };
+	const uint64_t k0[4] = {sync_t0 != 0 ? kc(LK::Submission) : 0, sync_t0 != 0 ? kc(LK::Dispatch) : 0, sync_t0 != 0 ? kc(LK::Draw) : 0,
+	                        sync_t0 != 0 ? kc(LK::NativeXpr) : 0};
+	SendCommand([operation = std::move(command), &state, sync_t0, up0, rec0, k0, kc]() mutable {
 		const uint64_t run0 = sync_t0 != 0 ? __rdtsc() : 0;
 		if (sync_t0 != 0) {
+			const LK kinds[4] = {LK::Submission, LK::Dispatch, LK::Draw, LK::NativeXpr};
+			for (int i = 0; i < 4; ++i) TechoFaltas::g_turn_kind[i].fetch_add(kc(kinds[i]) - k0[i], std::memory_order_relaxed);
 			TechoFaltas::g_turn_upload_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, LiveCensus::g_upload_wait_ns.load(std::memory_order_relaxed) - up0)), std::memory_order_relaxed);
 			TechoFaltas::g_turn_record_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, LiveCensus::g_waits_ns[LiveCensus::WaitRecord] - rec0)), std::memory_order_relaxed);
 			const uint64_t turn = run0 - sync_t0;

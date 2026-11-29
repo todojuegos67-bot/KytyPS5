@@ -8,6 +8,7 @@
 #include "local/techo-faltas.h"
 #include "local/techo-escena.h"
 #include "local/backoff-ab.h" // (backoff-ab)
+#include "local/espera-giro.h" // (espera-giro)
 #include "local/sim-cpus-ab.h" // (sim-cpus-ab)
 #include "local/vp-render.h"
 #include "local/prot-lote-ab.h" // (prot-lote-ab)
@@ -236,6 +237,13 @@ inline void Report(int64_t flip_ns, int64_t idle_ns_total) {
 		std::fflush(stdout);
 		TechoEscena::Window(busy, n * 1e3 / wall_ms, n, keep);
 		BackoffAb::Window(busy, n * 1e3 / wall_ms, n, wall_ms, keep); // (backoff-ab, KYTY_BACKOFF_AB=2)
+		{ // (espera-giro) The lock waits that slept (Sleep 1 ms after 512 PAUSE + 64 yields): a spike source to watch.
+			static uint64_t last_d = 0;
+			const uint64_t  d      = EsperaGiro::g_dormidas.load(std::memory_order_relaxed);
+			std::printf("[espera-giro] %.2f esperas dormidas/fot (%llu en la ventana; KYTY_ESPERA_DORMIR=0 las quita)\n",
+			            n > 0 ? static_cast<double>(d - last_d) / n : 0.0, static_cast<unsigned long long>(d - last_d));
+			last_d = d;
+		}
 		SimCpusAb::Window(busy, n * 1e3 / wall_ms, n, keep); // (sim-cpus-ab, KYTY_SIM_CPUS_AB=2)
 		VpRender::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc); // (vp-render: KYTY_VP_RENDER / KYTY_RENDER_IDEAL)
 		if (Techo::g_tej_window != nullptr) Techo::g_tej_window(busy, n * 1e3 / wall_ms, n, keep); // (tej, KYTY_TEJ F1 sombra)

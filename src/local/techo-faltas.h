@@ -107,6 +107,8 @@ inline thread_local int8_t t_lect_fine = -1, t_lect_page = -1;
 // (turno1) De la espera de turno de SendCommandSync: lo que el hilo de la GPU paso esperando al worker de subidas y al de
 // grabacion (ns, sumado por comando) y la espera mas larga (ciclos), por ventana.
 inline std::atomic<uint64_t> g_turn_upload_ns {0}, g_turn_record_ns {0}, g_turn_max {0};
+// (turno2) Durante las esperas de turno, ciclos de los scopes del hilo de la GPU: envios enteros, dispatches, draws, XPR.
+inline std::atomic<uint64_t> g_turn_kind[4] {};
 inline thread_local uint64_t t_lect_turn0 = 0; // (g_sync_turn al empezar la falta)
 struct LectSitio {
 	std::atomic<uint64_t> site {0}, n {0}, cyc {0}, turn {0}, fine {0}, page_only {0}, last_page {0};
@@ -159,6 +161,15 @@ inline void ReportLectura(double frames, double ms_cyc) noexcept {
 		            static_cast<double>(n - ln) / frames, turn_ms, up_ms, rec_ms, std::max(0.0, turn_ms - up_ms - rec_ms),
 		            static_cast<double>(g_turn_max.exchange(0)) * ms_cyc);
 		lt = t, ln = n, lu = u, lr = r;
+		static uint64_t lk[4] {};
+		double          km[4];
+		for (int i = 0; i < 4; ++i) {
+			const uint64_t v = g_turn_kind[i].load();
+			km[i] = static_cast<double>(v - lk[i]) * ms_cyc / frames, lk[i] = v;
+		}
+		std::printf("[turno2] de esa espera, el hilo de la GPU en: envios %.2f ms/fot (dispatches %.2f, draws %.2f, XPR %.2f) y "
+		            "fuera de envios %.2f (present, ocio, otros); suma por comando (varios comandos a la vez cuentan cada uno)\n",
+		            km[0], km[1], km[2], km[3], std::max(0.0, turn_ms - km[0]));
 	}
 	if (!any) return;
 	std::printf("%s\n", line);
