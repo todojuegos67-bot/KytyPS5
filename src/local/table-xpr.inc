@@ -3443,12 +3443,21 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			set->transit_state       = &draw_state;
 		}
 	}
-	m_context.GetCommandScheduler().BeginRendering(draw_state.rendering);
+	const bool rd_on = Techo::On(); // (render-desglose, solo TECHO)
+	if (rd_on) RenderDesglose::Add(RenderDesglose::NDraws), RenderDesglose::Add(RenderDesglose::NBegin);
+	{
+		RenderDesglose::Clock rd_clock(RenderDesglose::YBegin, rd_on);
+		m_context.GetCommandScheduler().BeginRendering(draw_state.rendering);
+	}
 	if (same_command && emit.state != &draw_state && emit.state != nullptr &&
 	    emit.state->dynamic_hash == draw_state.dynamic_hash &&
 	    std::memcmp(&emit.state->dynamic, &draw_state.dynamic, sizeof(draw_state.dynamic)) == 0)
 		emit.state = &draw_state;
-	if (!same_command || emit.state != &draw_state) NativeXprEmitDynamic(cache, vk_buffer, draw_state, same_command);
+	if (!same_command || emit.state != &draw_state) {
+		if (rd_on) RenderDesglose::Add(RenderDesglose::NDynamic);
+		RenderDesglose::Clock rd_clock(RenderDesglose::YDynamic, rd_on);
+		NativeXprEmitDynamic(cache, vk_buffer, draw_state, same_command);
+	}
 	// KYTY_HWRT (local/hwrt-scene.h): a G-buffer state's draws take its capturing pipeline (same layout), on this
 	// render thread only; the first record of each draw call goes in push constant dword HwScene::CursorDword.
 	bool hwrt_capture = false;
@@ -3544,6 +3553,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	}
 	const auto& pipeline = hwrt_capture ? *variant.hwrt_pipeline : *variant.pipeline;
 	const PipelineCache::Pipeline* bound_pipeline = &pipeline;
+	std::optional<RenderDesglose::Clock> rd_binds;
+	rd_binds.emplace(RenderDesglose::YBinds, rd_on);
+	if (rd_on && (!same_command || emit.pipeline != &pipeline)) RenderDesglose::Add(RenderDesglose::NPipe);
+	if (rd_on && (!same_command || emit.pipeline != &pipeline || table.last_set != set)) RenderDesglose::Add(RenderDesglose::NSet);
 	if (!same_command || emit.pipeline != &pipeline)
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, BindPipelineHandle(pipeline));
 	if (!same_command || emit.pipeline != &pipeline || table.last_set != set)
@@ -3567,10 +3580,16 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		push_data.dwords[bindings.push_data_start_dword + bindings.TableBlockDword()]     = static_cast<uint32_t>(blocks[st]);
 		push_data.dwords[bindings.push_data_start_dword + bindings.TableBlockDword() + 1] = static_cast<uint32_t>(blocks[st] >> 32u);
 	}
-	if (push_dwords != 0)
+	if (push_dwords != 0) {
+		if (rd_on)
+			RenderDesglose::NotePush(reinterpret_cast<uint64_t>(static_cast<VkCommandBuffer>(vk_buffer)),
+			                         reinterpret_cast<uint64_t>(static_cast<VkPipelineLayout>(pipeline.pipeline_layout)),
+			                         push_data.dwords.data(), push_dwords * sizeof(uint32_t));
 		vk_buffer.pushConstants(pipeline.pipeline_layout,
 		                        vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0,
 		                        push_dwords * sizeof(uint32_t), push_data.dwords.data());
+	}
+	if (rd_on && (rebind_index || !same_index)) RenderDesglose::Add(RenderDesglose::NIndex);
 	if (rebind_index) {
 		vk_buffer.bindIndexBuffer(emit.index_handle, emit.index_offset, index_type);
 	} else if (!same_index) {
@@ -3581,6 +3600,9 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		vk_buffer.pushConstants(pipeline.pipeline_layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
 		                        HwScene::CursorDword * sizeof(uint32_t), sizeof(uint32_t), &cursor);
 	};
+	rd_binds.reset();
+	RenderDesglose::Clock rd_draw(RenderDesglose::YDraw, rd_on);
+	if (rd_on) RenderDesglose::Add(RenderDesglose::NDrawCalls, (direct != nullptr ? 1u : 0u) + groups);
 	if (hwrt_capture && direct != nullptr) push_cursor(hwrt_direct_cursor);
 	if (direct != nullptr) {
 		// This draw's offsets, as the normal path's ResolveVertexOffset/ResolveInstanceOffset give them: the index
