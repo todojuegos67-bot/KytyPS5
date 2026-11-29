@@ -271,7 +271,13 @@ New-Item -ItemType Directory -Force $logs | Out-Null
 $begin = Get-Date
 
 # Each process gets an empty NVIDIA disk cache of its own (nothing trained yet), removed when it is done.
-$nvidiaCaches = Join-Path ([IO.Path]::GetTempPath()) "kyty-precompile-$stamp"
+# (precomp-disco1) In this folder, not in %TEMP% (C:): a closed window left kyty-precompile-<stamp> there, GBs each time.
+# Leftovers of earlier runs (here, and the old ones in %TEMP% untouched for an hour) are removed first.
+Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'kyty-precompile-*' -ErrorAction SilentlyContinue |
+	Where-Object { $_.LastWriteTime -lt (Get-Date).AddHours(-1) } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath "$PSScriptRoot\_PipelineCache\precompile-tmp" -Directory -ErrorAction SilentlyContinue |
+	Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+$nvidiaCaches = Join-Path "$PSScriptRoot\_PipelineCache\precompile-tmp" "$stamp"
 # Windows 11 guesses the quality of service of a process without a window of its own from its priority and its
 # console's visibility, and may run low ones on the efficiency cores only: an i7-12700's 4 E-cores at 100% and its 16
 # P-core threads idle (#63). Each shard is tagged HighQoS (power throttling of its execution speed off), which comes
