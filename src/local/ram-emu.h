@@ -204,10 +204,12 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 			                    static_cast<long long>(CmdMem::g_pools.load()), static_cast<long long>(CmdMem::g_buffers.load()),
 			                    static_cast<long long>(CmdMem::g_main_buffers.load()));
 		std::printf("%s\n", c2);
-		std::printf("[pipe-commit] %s: pipelines vivos %lld, creados en %llu llamadas (%.0f ms), commit crecido dentro %.0f MiB\n",
+		std::printf("[pipe-commit] %s: pipelines vivos %lld, creados en %llu llamadas (%.0f ms), commit crecido dentro %.0f MiB; destruidos %llu, commit devuelto al destruirlos %.0f MiB (%.2f MiB por pipeline)\n",
 		            PipeCommit::g_on.load() ? "envoltorio puesto" : "envoltorio NO puesto", static_cast<long long>(PipeCommit::g_live.load()),
 		            static_cast<unsigned long long>(PipeCommit::g_calls.load()), static_cast<double>(PipeCommit::g_us.load()) / 1000.0,
-		            static_cast<double>(PipeCommit::g_grown.load()) / MiB);
+		            static_cast<double>(PipeCommit::g_grown.load()) / MiB, static_cast<unsigned long long>(PipeCommit::g_destroyed.load()),
+		            static_cast<double>(PipeCommit::g_freed.load()) / MiB,
+		            PipeCommit::g_destroyed.load() != 0 ? static_cast<double>(PipeCommit::g_freed.load()) / MiB / static_cast<double>(PipeCommit::g_destroyed.load()) : 0.0);
 		std::fflush(stdout);
 	}
 }

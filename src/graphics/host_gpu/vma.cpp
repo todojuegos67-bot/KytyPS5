@@ -286,8 +286,14 @@ VKAPI_ATTR VkResult VKAPI_CALL PipeComp(VkDevice d, VkPipelineCache c, uint32_t 
 	return MeasurePipes(n, p, [&] { return g_real_comp(d, c, n, i, a, p); });
 }
 VKAPI_ATTR void VKAPI_CALL PipeDestroy(VkDevice d, VkPipeline p, const VkAllocationCallbacks* a) {
-	if (p != VK_NULL_HANDLE) PipeCommit::g_live.fetch_sub(1, std::memory_order_relaxed);
+	if (p == VK_NULL_HANDLE) return g_real_destroy_pipe(d, p, a);
+	PipeCommit::g_live.fetch_sub(1, std::memory_order_relaxed);
+	// (pipe-commit) What one destroy gives back (render thread, 0.4-0.8 ms: little of other threads inside).
+	const auto before = LocalPlatform::ProcessMemory().private_bytes;
 	g_real_destroy_pipe(d, p, a);
+	const auto after = LocalPlatform::ProcessMemory().private_bytes;
+	PipeCommit::g_destroyed.fetch_add(1, std::memory_order_relaxed);
+	if (before > after) PipeCommit::g_freed.fetch_add(before - after, std::memory_order_relaxed);
 }
 
 // (VRAM-DRV) VMA's own calls: marked as VMA (its blocks and dedicated allocations).

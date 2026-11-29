@@ -6,5 +6,5 @@
 namespace PipeCommit {
 inline std::atomic<bool>     g_on {false};
 inline std::atomic<int64_t>  g_live {0};
-inline std::atomic<uint64_t> g_calls {0}, g_us {0}, g_grown {0};
+inline std::atomic<uint64_t> g_calls {0}, g_us {0}, g_grown {0}, g_destroyed {0}, g_freed {0};
 } // namespace PipeCommit
