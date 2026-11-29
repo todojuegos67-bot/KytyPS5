@@ -655,11 +655,11 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 	// the native one (which replays what the game emits for each cascade, gancho 0xab57d0).
 	{
 		const int   n   = std::clamp(std::atoi(t.count("r_virtualGeometryNumShadowCascades") ? t["r_virtualGeometryNumShadowCascades"].c_str() : "2"), 1, 4);
-		const float far = static_cast<float>(std::atof(t.count("sunShadowMaxDistance") ? t["sunShadowMaxDistance"].c_str() : "250"));
+		const float max_d = static_cast<float>(std::atof(t.count("sunShadowMaxDistance") ? t["sunShadowMaxDistance"].c_str() : "250"));
 		for (int k = 0; k < 4; k++) {
 			const std::string key = "sunShadowCascadeDistance" + std::to_string(k);
-			const float       v   = t.count(key) ? static_cast<float>(std::atof(t[key].c_str())) : far;
-			if (k >= n - 1 || v > far) t[key] = std::to_string(k >= n - 1 ? far : v);
+			const float       v   = t.count(key) ? static_cast<float>(std::atof(t[key].c_str())) : max_d;
+			if (k >= n - 1 || v > max_d) t[key] = std::to_string(k >= n - 1 ? max_d : v);
 		}
 	}
 	t["r_iblResolution"] = s.ibl == "completa" ? "0" : "1"; // (EIBLResolution: Full 0, HalfX 1)
