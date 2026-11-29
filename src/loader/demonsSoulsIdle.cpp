@@ -8,6 +8,7 @@
 #include "kernel/memory.h"
 #include "loader/guestCode.h"
 #include "loader/runtimeLinker.h"
+#include "local/local-platform.h" // (backoff-ab: AllCpus)
 
 #include <atomic>
 #include <cstdio>
@@ -80,6 +81,16 @@ uint64_t FindSpinCall(const Program& program) {
 } // namespace
 
 void Install(Program* program) {
+	// (backoff-ab, 11-29) 16 logical CPUs or fewer (the simulated ones with KYTY_SIM_CPUS): 200 us by default (was 50).
+	// Log 20261129-214451-775 (8 CPUs, KYTY_BACKOFF_AB=2, 75 windows of 5 s, A 50 / B 200 us): render -2.7..-3.9 ms/frame,
+	// frames over 17 ms -1.8..-2.9 points, over 25 ms -1.1..-1.4 points. The game's 13 BPE JobWorkerThread (FUN_00833830,
+	// mask 0x1fff) poll for work in FUN_0083b640 at each TSC read (eboot+0x83b707): fewer wake-ups leave the CPUs to the
+	// render. 17+ CPUs: 50 as before (not measured yet). KYTY_SPIN_BACKOFF_US=<n> still wins.
+	if (const char* set = std::getenv("KYTY_SPIN_BACKOFF_US"); (set == nullptr || *set == '\0') && LocalPlatform::AllCpus() <= 16) {
+		kyty_local_spin_backoff_us.store(200, std::memory_order_relaxed);
+		std::printf("[backoff-ab] %u CPUs: espera de los JobWorker del juego 200 us por defecto (KYTY_SPIN_BACKOFF_US lo cambia)\n",
+		            LocalPlatform::AllCpus());
+	}
 #if defined(__x86_64__) || defined(_M_X64)
 	if (cave != 0 || program == nullptr || !Libs::Graphics::DemonsSouls::IsSupportedGame() ||
 	    program->file_name.filename() != "eboot.bin" || program->mapped_size > CaveOffset ||

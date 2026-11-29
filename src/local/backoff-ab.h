@@ -8,7 +8,8 @@
 // demonsSoulsIdle.cpp: duerme kyty_local_spin_backoff_us, 50 por defecto) hasta bloquearse tras DAT_02ee6538*2 de ocio.
 // Con 8 CPUs (KYTY_SIM_CPUS=8, log 20261129-203947-818: 0.8-2.7 de 8 CPUs libres, render 1.6-2.6x mas lento por parte
 // y 6.5 migraciones/fot) 13 workers despertando cada ~50 us compiten con el render y su hermano SMT.
-//   A = el valor de siempre (KYTY_SPIN_BACKOFF_US, 50); B = KYTY_BACKOFF_B_US (por defecto 200).
+//   A = el valor en uso (KYTY_SPIN_BACKOFF_US; 50, o 200 por defecto con 16 CPUs o menos desde 11-29); B =
+//   KYTY_BACKOFF_B_US (por defecto 200 frente a 50, 400 frente a 200).
 // Linea [backoff-ab]: render ocupado, % >17 / >25 ms, despertares de los workers por segundo y delta B-A interpolado.
 // Regla: si B sube los >25 ms se descarta aunque baje la media.
 #include <atomic>
@@ -42,8 +43,11 @@ namespace BackoffAb {
 [[nodiscard]] inline uint32_t B() {
 	static const uint32_t b = [] {
 		const char* v = std::getenv("KYTY_BACKOFF_B_US");
-		const long  n = v != nullptr ? std::strtol(v, nullptr, 10) : 200;
-		return static_cast<uint32_t>(n >= 0 && n <= 5000 ? n : 200);
+		// (Default: 200 against A = 50 on 17+ CPUs; 400 against A = 200, the default on 16 CPUs or fewer.)
+		const long a = static_cast<long>(kyty_local_spin_backoff_us.load(std::memory_order_relaxed));
+		const long d = a >= 200 ? 2 * a : 200;
+		const long n = v != nullptr ? std::strtol(v, nullptr, 10) : d;
+		return static_cast<uint32_t>(n >= 0 && n <= 5000 ? n : d);
 	}();
 	return b;
 }
