@@ -684,6 +684,11 @@ void EmuApply(const Settings& s) {
 	// (Maximo runs as Alto, as BuildLaunch's KYTY_TEXTURE_REDUCE: 0 -> h)
 	const std::string& t = s.texture_reduce;
 	PortLive::tex_reduce = t == "1" ? 2 : t == "o" ? 3 : t == "2" ? 4 : 1;
+	std::printf("[menu-nativo] emulador en vivo: filtrado anisotropico %s (PortLive::force_af=%.0f), nitidez de texturas %d "
+	            "(PortLive::tex_sharp), texturas %s (PortLive::tex_reduce=%d: niveles quitados de las grandes BC; nativas: vista)\n",
+	            s.af16 ? "x16" : "del juego", static_cast<double>(PortLive::force_af.load()), PortLive::tex_sharp.load(), t.c_str(),
+	            PortLive::tex_reduce.load());
+	std::fflush(stdout);
 }
 
 int NIndex(const NRow& r, const Settings& s) {
