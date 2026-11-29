@@ -1,4 +1,5 @@
 #include "vulkan-recording.h"
+#include "local/spin-tiempo.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "live-census.h"
 #include "live-counters.h"
@@ -272,7 +273,7 @@ private:
                 ParAudit::Idle audit_idle(published.load(std::memory_order_acquire) == current); // (A0b) worker idle
                 for (auto ready = published.load(std::memory_order_acquire); current == ready;
                      ready = published.load(std::memory_order_acquire)) {
-                    const uint32_t spins = kyty_local_recording_spin.load(std::memory_order_relaxed);
+                    const uint32_t spins = SpinTiempo::N(kyty_local_recording_spin.load(std::memory_order_relaxed)); // (spin-tiempo)
                     for (uint32_t spin = 0; spin < spins && ready == current; ++spin) {
                         _mm_pause();
                         ready = published.load(std::memory_order_acquire);

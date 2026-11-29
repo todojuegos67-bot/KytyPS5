@@ -159,6 +159,7 @@ struct RegisterDefaultsStorage {
 #include "libs/agcRegisterDefaults.inc"
 
 #include <fmt/format.h>
+#include "local/local-platform.h"
 
 static constexpr uint32_t GRAPHICS_REGISTER_DEFAULTS_MAX_VERSION      = 13;
 static constexpr uint32_t GRAPHICS_REGISTER_DEFAULTS_FALLBACK_VERSION = 13;
@@ -4251,6 +4252,10 @@ static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
 
 int KYTY_SYSV_ABI AgcDriverSubmitDcb(const Packet* packet) {
 	PRINT_NAME();
+	{ // (intel-hibrido2) The game's GPU submit thread (eboot FUN_01d09fb0 calls this): P-cores preferred, once per thread.
+		static thread_local bool crit = (LocalPlatform::PreferPerformanceCores("hilo que envia DCB"), true);
+		(void)crit;
+	}
 
 	EXIT_NOT_IMPLEMENTED(packet == nullptr);
 
@@ -4270,6 +4275,10 @@ int KYTY_SYSV_ABI AgcDriverSubmitDcb(const Packet* packet) {
 
 int KYTY_SYSV_ABI AgcDriverSubmitMultiDcbs(uint32_t* const* dcb_gpu_addrs,
                                            const uint32_t* dcb_sizes_in_dwords, uint32_t count) {
+	{ // (intel-hibrido2) The game's GPU submit thread (eboot FUN_01d09fb0 calls this): P-cores preferred, once per thread.
+		static thread_local bool crit = (LocalPlatform::PreferPerformanceCores("hilo que envia DCB"), true);
+		(void)crit;
+	}
 	PRINT_NAME();
 
 	AgcTrace("\t count = %" PRIu32 "\n", count);

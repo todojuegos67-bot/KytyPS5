@@ -1179,6 +1179,30 @@ static std::vector<ULONG> ShaderWorkerCpuSets() {
 	return CpuSetIds(0);
 }
 
+// (intel-hibrido2) A critical guest thread (the game's MainThread, the thread calling the AGC submit, FUN_01d09fb0;
+// the "RADSS Thread" that calls sceAudioOutOutput, FUN_01e4b9d0) prefers the performance cores: a soft CPU set, only on a
+// hybrid CPU (E-cores in the process's mask). Every Ryzen and non-hybrid Intel: nothing. KYTY_CRIT_PCORE=0: off.
+// Returns true when applied.
+bool PreferPerformanceCores(const char* what) {
+	static const std::vector<ULONG> ids = [] {
+		std::vector<ULONG> r;
+		const char* sw = std::getenv("KYTY_CRIT_PCORE");
+		if (sw != nullptr && sw[0] == '0') return r;
+		DWORD_PTR process = 0, system = 0;
+		const uint64_t perf = PerformanceCpuMask();
+		if (perf == 0 || GetProcessAffinityMask(GetCurrentProcess(), &process, &system) == 0) return r;
+		const uint64_t p = static_cast<uint64_t>(process) & perf;
+		if (p == 0 || (static_cast<uint64_t>(process) & ~perf) == 0) return r; // not hybrid
+		return CpuSetIds(p);
+	}();
+	if (ids.empty()) return false;
+	const bool ok = SetThreadSelectedCpuSets(GetCurrentThread(), ids.data(), static_cast<ULONG>(ids.size())) != 0;
+	std::printf("[intel-hibrido] %s (tid %lu): preferencia nucleos P (%zu CPUs)%s\n", what != nullptr ? what : "?", GetCurrentThreadId(),
+	            ids.size(), ok ? "" : " FALLO");
+	std::fflush(stdout);
+	return ok;
+}
+
 void MakeShaderWorkerThread() {
 	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 	static const std::vector<ULONG> all = ShaderWorkerCpuSets();
@@ -3350,6 +3374,10 @@ bool CurrentThreadStack(uint64_t* low, uint64_t* high) {
 		pthread_attr_destroy(&attr);
 	}
 	return found;
+}
+
+bool PreferPerformanceCores(const char*) {
+	return false;
 }
 
 void AvoidCpuList(const char* avoid_cpus) {

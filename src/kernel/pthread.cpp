@@ -1,4 +1,5 @@
 #include "kernel/pthread.h"
+#include "local/local-platform.h"
 #include "local/f0-measure.h" // (cpu1: the game thread's waits)
 #include "time-census.h"
 
@@ -1317,6 +1318,7 @@ void PthreadInitSelfForMainThread() {
 	UpdateCurrentThreadStackAttr(&g_pthread_self->attr);
 	g_pthread_self->p               = pthread_self();
 	g_pthread_self->name            = "MainThread";
+	(void)LocalPlatform::PreferPerformanceCores("MainThread"); // (intel-hibrido2)
 	g_pthread_self->guest.thread_id = ++g_pthread_thread_id;
 	g_pthread_self->unique_id       = Common::Thread::GetThreadIdUnique();
 	g_pthread_self->free            = false;
@@ -3719,6 +3721,9 @@ static void* RunThread(void* arg) {
 	os_thread_id = GetHostThreadId();
 #endif
 	thread->host_thread_id = os_thread_id;
+	// (intel-hibrido2) The game's audio mixer thread (eboot FUN_01e4b3e0 creates "RADSS Thread", entry FUN_01e4b9d0 calls
+	// sceAudioOutOutput): P-cores preferred on a hybrid CPU.
+	if (thread->name == "RADSS Thread") (void)LocalPlatform::PreferPerformanceCores("RADSS Thread (audio)");
 	if (GuestThreadLog())
 		std::printf("GUEST-THREAD start %s (tid %" PRIu64 "): cpumask 0x%llx priority %d policy %d stack 0x%llx+0x%llx %s\n",
 		            thread->name.c_str(), os_thread_id, static_cast<unsigned long long>(thread->attr->affinity),

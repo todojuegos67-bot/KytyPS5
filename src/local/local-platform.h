@@ -108,6 +108,8 @@ uint32_t AllCpus();
 void ApplyGameCpus();
 // A shader worker (precompile, warmup, prefetch, pipeline compiles): below normal priority, on every CPU of the PC.
 void MakeShaderWorkerThread();
+// (intel-hibrido2) The calling critical thread prefers the P-cores (soft CPU set; hybrid CPUs only; KYTY_CRIT_PCORE=0 off).
+bool PreferPerformanceCores(const char* what);
 // (ds-pc-port44) Another thread of the process (ThreadId) at normal priority (`normal`) or below it again: a background
 // worker the render thread waits for (Windows; elsewhere nothing).
 void SetThreadNormalPriority(uint32_t thread_id, bool normal);
