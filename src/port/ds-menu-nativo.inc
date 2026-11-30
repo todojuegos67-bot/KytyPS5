@@ -578,6 +578,7 @@ std::string FgLaunched() { // (lo que BuildLaunch lanzo de verdad)
 	return l.framegen.empty() ? std::string("sin-fg") : l.framegen;
 }
 bool FgFija() { return FixedFg(g_rt.launched) || g_rt.launched.equipo_modesto; }
+const Choice kAplicar[] = {{"0", "Pulsa para aplicar"}, {"1", "Aplicar"}}; // (reescalado-vivo 7) cualquier cambio = aplicar
 int g_res_measure = 0; // frames left to time after a render size change (NativeTick)
 std::chrono::steady_clock::time_point g_res_last {};
 double g_res_worst = 0.0;
@@ -603,6 +604,7 @@ NRow g_nrows[] = {
     {"PROFUNDIDAD", "Profundidad de campo", "Desenfoque de lo lejano en escenas. Al momento.", nullptr, 0, nullptr, &Settings::dof, 7},
     {"VINETA", "Viñeta", "Bordes oscuros de la imagen. Al momento.", nullptr, 0, nullptr, &Settings::vignette, 4},
     {"ADAPTACION", "Adaptación de la vista", "La exposición se adapta a la luz. Al momento.", nullptr, 0, nullptr, &Settings::eye_adapt, 6},
+    {"APLICAR", "Aplicar cambios", "Aplica de una vez los cambios de esta pestaña, en el orden del lanzador (primero reescalador y resolución).", kAplicar, 2, nullptr, nullptr, -1, 'a'},
 };
 
 // ---- (menu-nativo-ui) The game's own render settings behind Sombras, Detalle, Reflejos, Desvanecimiento, Nitidez del AA,
@@ -875,6 +877,7 @@ int NIndex(const NRow& r, const Settings& s) {
 			if (f == r.choices[i].id) return i;
 		return r.count - 1;
 	}
+	if (r.live == 'a') return 0; // (Aplicar)
 	if (r.live == 'g') { // (Frame generation: lo que corre ahora)
 		if (r.choices == kFgFija) return 0;
 		if (r.choices == kFgNueva) {
@@ -1007,7 +1010,9 @@ void NativeTick() {
 	};
 	// (log 20261130-002341-971: "Aplicar cambios" never reached S, so nothing applied) Every change is applied as soon
 	// as its value moves in S, as the game's own entries are.
-	bool        changed_any = false, apply_now = true;
+	// (reescalado-vivo 7) Los cambios quedan pendientes hasta "Aplicar" (fila APLICAR): todos juntos, en el orden de
+	// g_nrows (Reescalador, Modelo DLSS, FG, Calidad / Resolucion 3D, luego el resto), como al lanzar.
+	bool        changed_any = false, apply_now = false;
 	std::string line;
 	// (reescalado-vivo 4) S cargando el perfil guardado (decenas de entradas de golpe: 19 -> 142 en el log 040151) no
 	// es un cambio del jugador; uno a uno (+1 por cambio) si.
@@ -1062,13 +1067,21 @@ void NativeTick() {
 			continue;
 		}
 		r.last = v;
-		if (r.flag == nullptr && r.choices == nullptr) { // "Aplicar cambios"
+		if (r.live == 'a') { // "Aplicar": cualquier movimiento de su valor
 			apply_now = true;
 			continue;
 		}
 		r.pending = v;
 		std::printf("[menu-nativo] %s: %s elegido\n", r.id,
 		            r.choices == nullptr ? (v != 0 ? "si" : "no") : r.choices[v].id);
+		std::fflush(stdout);
+	}
+	if (apply_now) {
+		std::string list;
+		for (const auto& r: g_nrows)
+			if (r.pending >= 0 && r.choices != nullptr) list += std::string(" ") + r.id + "=" + r.choices[r.pending].id;
+		std::printf("[menu-nativo] APLICAR:%s%s\n", list.empty() ? " nada pendiente" : list.c_str(),
+		            g_rt.launched.framegen != g_edit.framegen ? " (frame generation nueva: al reiniciar, guardada)" : "");
 		std::fflush(stdout);
 	}
 	for (auto& r: g_nrows) {
