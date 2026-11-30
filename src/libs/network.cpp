@@ -61,6 +61,7 @@ void P2pBind(int s, sockaddr_storage* host_addr);
 void P2pBound(int s, uint64_t native);
 bool P2pSendto(int s, const void* buf, uint64_t len, const sockaddr_storage* to, int64_t* result);
 void P2pRecvfrom(int s, sockaddr_storage* from);
+void P2pSockname(int s, sockaddr_storage* addr);
 void DeliverCallbacks(); // (online5) libNet.cpp: queued push / signaling events, from sceNpCheckCallback
 } // namespace Online
 
@@ -864,6 +865,8 @@ using SocketIoLength                                = size_t;
 struct SocketSlot {
 	bool         used   = false;
 	NativeSocket socket = INVALID_NATIVE_SOCKET;
+	bool         p2p    = false; // (invocar4) SCE_NET_SOCK_DGRAM_P2P / STREAM_P2P: a host UDP / TCP socket
+	uint8_t      vport[2] {};    // (invocar4) the guest's sin_vport (bytes 8..9 of its sockaddr) given at bind
 };
 
 struct NetTimeval {
@@ -1683,12 +1686,32 @@ int KYTY_SYSV_ABI Socket(int family, int type, int protocol) {
 		return -1;
 	}
 
-	NativeSocket socket = ::socket(host_family, type, protocol);
+	// (invocar4) Ghidra: UDPP2PSocket::_Initialize (@0x13ff6e0) opens sceNetSocket("P2P Socket", AF_INET, 6, 0):
+	// SCE_NET_SOCK_DGRAM_P2P (10 = STREAM_P2P). Given as is to the host, socket() failed (no such type), so the game's
+	// SocketManager (@0x13e6640) had no socket, AllocateNetworkResources failed in CreateSessionJob (@0x13b0f20)
+	// before its POST /v1/gameSessions: "error al crear la sesion" when touching a summon sign, nothing on the wire.
+	// On the console a P2P socket is UDP (or TCP) with a virtual port next to the real one: the same here.
+	const bool p2p       = (type == 6 || type == 10);
+	int        host_type = type, host_protocol = protocol;
+	if (type == 6) { host_type = SOCK_DGRAM; host_protocol = IPPROTO_UDP; }
+	if (type == 10) { host_type = SOCK_STREAM; host_protocol = IPPROTO_TCP; }
+
+	NativeSocket socket = ::socket(host_family, host_type, host_protocol);
 	if (socket == INVALID_NATIVE_SOCKET) {
+		if (p2p) {
+			std::printf("[invocar] socket P2P del juego (tipo %d): el sistema no lo pudo abrir\n", type);
+			std::fflush(stdout);
+		}
 		return SetHostSocketError();
 	}
 
 	const int fd = AllocSocketFd(socket);
+	if (fd >= 0 && p2p) {
+		Common::LockGuard lock(g_socket_mutex);
+		g_sockets[static_cast<size_t>(fd)].p2p = true;
+		std::printf("[invocar] socket P2P del juego abierto (tipo %d -> %s), fd %d\n", type, type == 6 ? "UDP" : "TCP", fd);
+		std::fflush(stdout);
+	}
 	if (fd < 0) {
 #if defined(_WIN32)
 		closesocket(socket);
@@ -1722,9 +1745,20 @@ int KYTY_SYSV_ABI Bind(int s, const void* addr, uint32_t addrlen) {
 	if (ConvertGuestSockaddr(addr, addrlen, &host_addr, &host_addrlen) != 0) {
 		return -1;
 	}
+	bool p2p = false;
+	if (addrlen >= 10) { // (invocar4) a P2P socket's virtual port: kept, shown back on what it receives
+		Common::LockGuard lock(g_socket_mutex);
+		auto&             slot = g_sockets[static_cast<size_t>(s)];
+		p2p                    = slot.p2p;
+		if (p2p) std::memcpy(slot.vport, static_cast<const uint8_t*>(addr) + 8, 2);
+	}
 	Online::P2pBind(s, &host_addr); // (online5) the game's P2P socket (port 3658): bridged
 
 	if (::bind(socket, reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen) != 0) {
+		if (p2p) {
+			std::printf("[invocar] bind del socket P2P %d (puerto %u) fallo\n", s, static_cast<unsigned>(ntohs(reinterpret_cast<sockaddr_in*>(&host_addr)->sin_port)));
+			std::fflush(stdout);
+		}
 		return SetHostSocketError();
 	}
 	Online::P2pBound(s, static_cast<uint64_t>(socket));
@@ -1877,8 +1911,15 @@ int KYTY_SYSV_ABI Getsockname(int s, void* addr, uint32_t* addrlen) {
 	if (::getsockname(socket, reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen) != 0) {
 		return SetHostSocketError();
 	}
+	Online::P2pSockname(s, &host_addr); // (invocar4) the bridged P2P socket: its guest port (3658), not the host one
 
-	return ConvertHostSockaddr(&host_addr, host_addrlen, addr, addrlen);
+	const int r = ConvertHostSockaddr(&host_addr, host_addrlen, addr, addrlen);
+	if (r == 0) {
+		Common::LockGuard lock(g_socket_mutex);
+		const auto&       slot = g_sockets[static_cast<size_t>(s)];
+		if (slot.p2p) std::memcpy(static_cast<uint8_t*>(addr) + 8, slot.vport, 2);
+	}
+	return r;
 }
 
 int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32_t* optlen) {
@@ -2068,6 +2109,11 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 		if (result >= 0 &&
 		    ConvertHostSockaddr(&host_addr, host_addrlen, addr, addrlen) != 0) {
 			return -1;
+		}
+		if (result >= 0) { // (invocar4) a P2P socket: the sender's virtual port (the same game: ours)
+			Common::LockGuard lock(g_socket_mutex);
+			const auto&       slot = g_sockets[static_cast<size_t>(s)];
+			if (slot.p2p) std::memcpy(static_cast<uint8_t*>(addr) + 8, slot.vport, 2);
 		}
 	}
 	if (result < 0) {
@@ -4113,6 +4159,11 @@ bool P2pSendto(int s, const void* buf, uint64_t len, const sockaddr_storage* to,
 	g_br_up++;
 	(void)s;
 	return true;
+}
+void P2pSockname(int s, sockaddr_storage* addr) {
+	if (!Enabled() || addr == nullptr || addr->ss_family != AF_INET) return;
+	std::lock_guard lock(g_br_m);
+	if (s == g_p2p_guest_socket) reinterpret_cast<sockaddr_in*>(addr)->sin_port = htons(3658);
 }
 void P2pRecvfrom(int s, sockaddr_storage* from) {
 	if (!Enabled() || from == nullptr || from->ss_family != AF_INET) return;
