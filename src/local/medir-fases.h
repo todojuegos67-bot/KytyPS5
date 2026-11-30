@@ -43,13 +43,16 @@ inline constexpr const char* kNames[Phases] = {"busqueda/entrada", "evaluar", "s
 constexpr uint32_t Sample = 64;
 
 // Lado del modo ALTERNA en curso en el que cae la muestra: 0 APAGADO, 1 ENCENDIDO, 2 sin alterna (lo pone el modulo ALTERNA que se este midiendo).
+// (convar-ab: 3.. = ventana 0.. de KYTY_CONVAR_AB, hasta 8 ventanas)
 inline std::atomic<int> g_bda_side {2};
+constexpr int Sides = 11;
+[[nodiscard]] inline int SideIndex(int side) { return side < 0 || side >= Sides ? 2 : side; }
 
 struct alignas(64) Side {
 	std::atomic<uint64_t> ticks[Kinds][Phases] {};
 	std::atomic<uint64_t> calls[Kinds] {}, frames {0};
 };
-inline Side g_side[3];
+inline Side g_side[Sides];
 
 struct Probe {
 	uint32_t kind = 0, phase = 0;
@@ -75,7 +78,7 @@ public:
 		m_probe.ticks[m_probe.phase] += __rdtsc() - m_probe.last;
 		t_probe    = nullptr;
 		const int side = g_bda_side.load(std::memory_order_relaxed);
-		auto& s    = g_side[side < 0 || side > 2 ? 2 : side];
+		auto& s    = g_side[SideIndex(side)];
 		s.calls[m_probe.kind].fetch_add(1, std::memory_order_relaxed);
 		for (uint32_t p = 0; p < Phases; ++p)
 			if (m_probe.ticks[p] != 0) s.ticks[m_probe.kind][p].fetch_add(m_probe.ticks[p], std::memory_order_relaxed);
@@ -112,7 +115,7 @@ inline void OnFlip() {
 	if (shown < 0) shown = side;
 	const bool change = side != shown;
 	if (!change) {
-		g_side[side < 0 || side > 2 ? 2 : side].frames.fetch_add(1, std::memory_order_relaxed);
+		g_side[SideIndex(side)].frames.fetch_add(1, std::memory_order_relaxed);
 		++flips;
 	}
 	if (!change && !(side == 2 && flips >= 300)) return;
@@ -120,11 +123,14 @@ inline void OnFlip() {
 	const auto     now     = Clock::now();
 	const uint64_t c1      = __rdtsc();
 	const double   ns_tick = c1 > c0 ? std::chrono::duration<double, std::nano>(now - w0).count() / static_cast<double>(c1 - c0) : 0.0;
-	auto&          s       = g_side[shown < 0 || shown > 2 ? 2 : shown];
+	auto&          s       = g_side[SideIndex(shown)];
 	const double   frames  = static_cast<double>(s.frames.exchange(0, std::memory_order_relaxed));
 	const auto     secs    = std::chrono::duration_cast<std::chrono::seconds>(now - t0).count();
-	std::printf("[medir-fases] ALTERNA %s, hasta el segundo %lld, %.0f fot:", shown == 1 ? "ENCENDIDO" : shown == 0 ? "APAGADO" : "-",
-	            static_cast<long long>(secs), frames);
+	if (shown >= 3 && shown < Sides)
+		std::printf("[medir-fases] ventana %d, hasta el segundo %lld, %.0f fot:", shown - 3, static_cast<long long>(secs), frames);
+	else
+		std::printf("[medir-fases] ALTERNA %s, hasta el segundo %lld, %.0f fot:", shown == 1 ? "ENCENDIDO" : shown == 0 ? "APAGADO" : "-",
+		            static_cast<long long>(secs), frames);
 	for (uint32_t k = 0; k < Kinds; ++k) {
 		const double calls = static_cast<double>(s.calls[k].exchange(0, std::memory_order_relaxed));
 		double       sum   = 0;
@@ -147,7 +153,7 @@ inline void OnFlip() {
 	w0    = now;
 	c0    = c1;
 	if (change) {
-		g_side[side < 0 || side > 2 ? 2 : side].frames.fetch_add(1, std::memory_order_relaxed);
+		g_side[SideIndex(side)].frames.fetch_add(1, std::memory_order_relaxed);
 		++flips;
 	}
 }
