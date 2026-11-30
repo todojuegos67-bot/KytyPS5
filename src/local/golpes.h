@@ -297,10 +297,10 @@ __attribute__((sysv_abi, noinline)) inline void Sent(uint64_t, uint64_t, uint64_
 }
 } // namespace Barrido
 
-// (golpes6) Solo Demon's Souls: se instala en la primera apertura de un archivo de su dvdroot (cp11demonssouls).
-inline void InstallOnce(const char* path) {
-	if (!On() && !Barrido::FixOn() && !Barrido::ProvocarOn()) return;
-	if (path == nullptr || std::strstr(path, "cp11demonssouls") == nullptr) return;
+// (golpes7) Se instala desde RuntimeLinker (como [inmortal]), solo con el eboot.bin de Demon's Souls cargado en 0x900000000.
+inline void InstallOnce(uint64_t eboot_base) {
+	if (eboot_base != RandoMsb::kEbootBase) { std::printf("[golpes] off (eboot en 0x%llx, no en 0x900000000)\n", (unsigned long long)eboot_base); std::fflush(stdout); return; }
+	if (!On() && !Barrido::FixOn() && !Barrido::ProvocarOn()) { std::printf("[golpes] FIX apagado (KYTY_GOLPES_FIX=0), PROVOCAR apagado\n"); std::fflush(stdout); return; }
 	static std::once_flag once;
 	std::call_once(once, [] {
 		g_t0.store(NowMs());
@@ -319,6 +319,6 @@ inline void InstallOnce(const char* path) {
 } // namespace Golpes
 #else
 namespace Golpes {
-inline void InstallOnce(const char*) {}
+inline void InstallOnce(uint64_t) {}
 } // namespace Golpes
 #endif
