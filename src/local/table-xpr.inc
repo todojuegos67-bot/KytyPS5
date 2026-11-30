@@ -3532,6 +3532,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		}
 	}
 	const bool rd_on = Techo::On(); // (render-desglose, solo TECHO)
+	MedirFases::Mark(MedirFases::PBegin); // (medir-fases)
 	if (rd_on) RenderDesglose::Add(RenderDesglose::NDraws), RenderDesglose::Add(RenderDesglose::NBegin);
 	{
 		RenderDesglose::Clock rd_clock(RenderDesglose::YBegin, rd_on);
@@ -3643,6 +3644,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	const PipelineCache::Pipeline* bound_pipeline = &pipeline;
 	std::optional<RenderDesglose::Clock> rd_binds;
 	rd_binds.emplace(RenderDesglose::YBinds, rd_on);
+	MedirFases::Mark(MedirFases::PBinds); // (medir-fases)
 	if (rd_on && (!same_command || emit.pipeline != &pipeline)) RenderDesglose::Add(RenderDesglose::NPipe);
 	if (rd_on && (!same_command || emit.pipeline != &pipeline || table.last_set != set)) RenderDesglose::Add(RenderDesglose::NSet);
 	if (!same_command || emit.pipeline != &pipeline)
@@ -3690,6 +3692,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	};
 	rd_binds.reset();
 	RenderDesglose::Clock rd_draw(RenderDesglose::YDraw, rd_on);
+	MedirFases::Mark(MedirFases::PDraw); // (medir-fases)
 	if (rd_on) RenderDesglose::Add(RenderDesglose::NDrawCalls, (direct != nullptr ? 1u : 0u) + groups);
 	if (hwrt_capture && direct != nullptr) push_cursor(hwrt_direct_cursor);
 	if (direct != nullptr) {
@@ -3718,6 +3721,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		vk_buffer.drawIndexedIndirect(arguments[group].first->Handle(), arguments[group].second, group_sizes[group],
 		                              static_cast<uint32_t>(stride));
 	}
+	MedirFases::Mark(MedirFases::PAfter); // (medir-fases)
 	if (render1 && !hwrt_capture)
 		Render1Add(buffer, draw_state, pipeline, set->set, {}, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
 		           {push_data.dwords.data(), push_dwords}, !same_index, !same_index ? indices.first->Handle() : vk::Buffer {},

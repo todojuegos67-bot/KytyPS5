@@ -35,9 +35,11 @@ namespace MedirFases {
 
 enum Kind : uint32_t { KDraw, KDispatch, Kinds };
 // Fases (compartidas; cada clase usa las suyas).
-enum Phase : uint32_t { PEntry, PEval, PSet, PBufs, PBda, PBlocks, PArgs, PEmit, Phases };
+enum Phase : uint32_t { PEntry, PEval, PSet, PBufs, PBda, PBlocks, PArgs, PEmit, PBegin, PBinds, PDraw, PAfter, Phases };
+// (emision: de un draw, "emision" = targets/transitos/en sitio; luego BeginRendering+estado dinamico, binds+push, las
+// llamadas de draw y lo de despues; de un dispatch, todo en "emision")
 inline constexpr const char* kNames[Phases] = {"busqueda/entrada", "evaluar", "set", "buffers", "BDA", "bloques", "args/indices",
-                                               "emision"};
+                                               "emision", "begin+dinamico", "binds+push", "draw", "tras draw"};
 constexpr uint32_t Sample = 64;
 
 // Lado del modo ALTERNA en curso en el que cae la muestra: 0 APAGADO, 1 ENCENDIDO, 2 sin alterna (precarga.h).
