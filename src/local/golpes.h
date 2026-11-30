@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <set>
 #include <tuple>
@@ -135,8 +136,17 @@ namespace Barrido {
 // lista "ya golpeado" [DmgIns+0x670]: un solo fotograma rechazado deja a esa victima sin golpe el resto del ataque.
 // KYTY_GOLPES_FIX=1 (apagado): en el siguiente barrido de esa DmgIns se quita ese id de la lista, asi se vuelve a evaluar
 // (si sigue invencible se rechaza otra vez; si da golpe queda en la lista y no se repite). El nodo quitado no se libera.
+// (golpes6) KYTY_GOLPES_FIX encendido por defecto; =0 lo apaga.
 inline bool FixOn() {
-	static const bool on = [] { const char* t = std::getenv("KYTY_GOLPES_FIX"); return t != nullptr && t[0] == '1'; }();
+	static const bool on = [] { const char* t = std::getenv("KYTY_GOLPES_FIX"); return !(t != nullptr && t[0] == '0'); }();
+	return on;
+}
+// (golpes6) KYTY_GOLPES_PROVOCAR=1: reproduce a proposito el fallo. En el primer contacto de cada ataque (DmgIns) con
+// una victima que aun no esta en sus listas, la entrada de DmgIns_DecideDamage recibe victima = nullptr (rsi en el hueco
+// del stub): la funcion devuelve 0 en su primera comprobacion sin tocar nada mas, y el juego mete a la victima en
+// "ya golpeado" (+0x670) como en un rechazo real. Con KYTY_GOLPES_FIX=0 el arma la atraviesa el resto del ataque.
+inline bool ProvocarOn() {
+	static const bool on = [] { const char* t = std::getenv("KYTY_GOLPES_PROVOCAR"); return t != nullptr && t[0] == '1'; }();
 	return on;
 }
 enum Mot : int { RNoGolpeable, R20000, REstado, R104, RCalculo, RCount };
@@ -148,6 +158,7 @@ inline std::atomic<int>      n_lines {0};
 struct Slot {
 	uint64_t d;
 	int32_t  pend;
+	uint64_t prov; // DmgIns ya provocada (KYTY_GOLPES_PROVOCAR)
 };
 constexpr int kSlots = 512;
 inline Slot   g_slot[kSlots] {};
@@ -156,7 +167,7 @@ struct Cur {
 	uint64_t d, v;
 	int32_t  id, hp, st, x104;
 	uint32_t fl;
-	bool     eval, ok;
+	bool     eval, ok, prov;
 };
 inline thread_local Cur t_cur {};
 
@@ -188,13 +199,13 @@ inline void Finish() {
 		Slot& s = SlotOf(c.d);
 		s.d    = c.d;
 		s.pend = c.id;
-		if (n_lines.fetch_add(1) < 100) {
+		if (On() && n_lines.fetch_add(1) < 100) {
 			const uint64_t t0 = g_t0.load();
 			const uint64_t t  = t0 != 0 ? (NowMs() - t0) / 1000 : 0;
 			std::printf("[golpes] RECHAZADO (y metido en ya-golpeado): DmgIns 0x%llx victima id %d vida %d flags+0x57e 0x%x estado+0xc %d "
-			            "+0x104 %d motivo %s%s, a los %llu min %02llu s\n",
-			            (unsigned long long)c.d, c.id, c.hp, c.fl, c.st, c.x104, kMot[m],
-			            (m == RCalculo && c.hp > 0) ? " <- SOSPECHOSO de atravesar" : "", (unsigned long long)(t / 60),
+			            "+0x104 %d motivo %s%s%s, a los %llu min %02llu s\n",
+			            (unsigned long long)c.d, c.id, c.hp, c.fl, c.st, c.x104, c.prov ? "" : kMot[m],
+			            c.prov ? "PROVOCADO " : "", (!c.prov && m == RCalculo && c.hp > 0) ? " <- SOSPECHOSO de atravesar" : "", (unsigned long long)(t / 60),
 			            (unsigned long long)(t % 60));
 			std::fflush(stdout);
 		}
@@ -211,7 +222,7 @@ inline void Report() {
 	               l1 = n_l1.exchange(0), l2 = n_l2.exchange(0), ev = n_eval.exchange(0), ok = n_ok.exchange(0), fx = n_fix.exchange(0);
 	uint64_t r[RCount];
 	for (int i = 0; i < RCount; i++) r[i] = n_rej[i].exchange(0);
-	if (c == 0) return;
+	if (c == 0 || !On()) return;
 	std::printf("[golpes] 10 s: barridos=%llu candidatos=%llu golpes=%llu | a personaje=%llu ya-golpeado lista1=%llu lista2=%llu | "
 	            "evaluados=%llu aplicados=%llu | rechazados: no-golpeable=%llu 0x20000=%llu estado=%llu 104=%llu calculo=%llu | "
 	            "reintentos FIX=%llu\n",
@@ -251,9 +262,14 @@ __attribute__((sysv_abi, noinline)) inline void HitChr(uint64_t d, uint64_t tgt,
 	if (d == 0 || tgt == 0) return;
 	n_chr.fetch_add(1, std::memory_order_relaxed);
 	const int32_t id = *reinterpret_cast<const int32_t*>(tgt + 8);
+	bool listed = false;
 	if (id != -1) {
-		if (FindNode(d, 0x668, id, nullptr) != 0) n_l1.fetch_add(1, std::memory_order_relaxed);
-		else if (FindNode(d, 0x670, id, nullptr) != 0) n_l2.fetch_add(1, std::memory_order_relaxed);
+		if (FindNode(d, 0x668, id, nullptr) != 0) { n_l1.fetch_add(1, std::memory_order_relaxed); listed = true; }
+		else if (FindNode(d, 0x670, id, nullptr) != 0) { n_l2.fetch_add(1, std::memory_order_relaxed); listed = true; }
+	}
+	if (ProvocarOn() && !listed && id != -1) {
+		Slot& s = SlotOf(d);
+		if (s.prov != d) { s.prov = d; t_cur.prov = true; }
 	}
 	t_cur.d  = d;
 	t_cur.v  = tgt;
@@ -261,9 +277,11 @@ __attribute__((sysv_abi, noinline)) inline void HitChr(uint64_t d, uint64_t tgt,
 }
 
 // FUN_003c3230(atacante rdi, victima rsi, trabajo rdx): estado de la victima antes de decidir.
-__attribute__((sysv_abi, noinline)) inline void Decide(uint64_t, uint64_t v, uint64_t, uint64_t, uint64_t) {
+__attribute__((sysv_abi, noinline)) inline void Decide(uint64_t, uint64_t v, uint64_t, uint64_t, uint64_t hole) {
 	Cur& c = t_cur;
 	if (c.d == 0 || v == 0 || v != c.v) return;
+	// hueco del stub: fxsave 512, luego r11 r10 r9 r8 rdi rsi rdx rcx flags -> rsi en +0x228
+	if (c.prov) *reinterpret_cast<uint64_t*>(hole + 0x228) = 0;
 	n_eval.fetch_add(1, std::memory_order_relaxed);
 	c.eval = true;
 	c.hp   = *reinterpret_cast<const int32_t*>(v + 0x710);
@@ -279,23 +297,28 @@ __attribute__((sysv_abi, noinline)) inline void Sent(uint64_t, uint64_t, uint64_
 }
 } // namespace Barrido
 
-inline void InstallOnce() {
-	if (!On()) return;
+// (golpes6) Solo Demon's Souls: se instala en la primera apertura de un archivo de su dvdroot (cp11demonssouls).
+inline void InstallOnce(const char* path) {
+	if (!On() && !Barrido::FixOn() && !Barrido::ProvocarOn()) return;
+	if (path == nullptr || std::strstr(path, "cp11demonssouls") == nullptr) return;
 	static std::once_flag once;
 	std::call_once(once, [] {
-		g_t0.store(NowMs()); RandoMsb::InstallStub(0x3286c0, reinterpret_cast<uint64_t>(&CheckForExclude), "[golpes] contador BP_CheckForExclude");
+		g_t0.store(NowMs());
+		if (On()) RandoMsb::InstallStub(0x3286c0, reinterpret_cast<uint64_t>(&CheckForExclude), "[golpes] contador BP_CheckForExclude");
 		RandoMsb::InstallStub(0x3c7340, reinterpret_cast<uint64_t>(&Barrido::Cast), "[golpes] barrido DmgIns_CastPrevToCur");
 		RandoMsb::InstallStub(0x3c8a10, reinterpret_cast<uint64_t>(&Barrido::HitChr), "[golpes] DmgIns_HitChr");
 		static const uint8_t p_dec[15] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x20};
 		static const uint8_t p_snd[14] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x8b, 0x06};
 		RandoMsb::InstallStubBytes(0x3c3230, reinterpret_cast<uint64_t>(&Barrido::Decide), "[golpes] decision de dano FUN_003c3230", p_dec, sizeof(p_dec));
 		RandoMsb::InstallStubBytes(0x3ca320, reinterpret_cast<uint64_t>(&Barrido::Sent), "[golpes] envio del golpe FUN_003ca320", p_snd, sizeof(p_snd));
-		if (Barrido::FixOn()) { std::printf("[golpes] FIX activo: el rechazado se reintenta en el siguiente barrido\n"); std::fflush(stdout); } });
+		std::printf("[golpes] FIX %s (KYTY_GOLPES_FIX=0 lo apaga), PROVOCAR %s\n", Barrido::FixOn() ? "activo: el rechazado se reintenta en el siguiente barrido" : "apagado",
+		            Barrido::ProvocarOn() ? "activo: el primer contacto de cada ataque se rechaza a proposito" : "apagado");
+		std::fflush(stdout); });
 }
 
 } // namespace Golpes
 #else
 namespace Golpes {
-inline void InstallOnce() {}
+inline void InstallOnce(const char*) {}
 } // namespace Golpes
 #endif
