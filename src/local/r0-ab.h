@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <vector>
 
+#include "local/ab-interruptores.h" // (render-ab: ventana de KYTY_CONVAR_AB con KYTY_R0_MARCAS_AB=1)
+
 namespace R0Ab {
 
 [[nodiscard]] inline bool Flag(const char* name) {
@@ -42,7 +44,16 @@ namespace R0Ab {
 }
 // Tramo actual del A/B (true = arreglos encendidos). Escrito solo en el flip.
 inline std::atomic_bool g_window_on {true};
-[[nodiscard]] inline bool Marcas() { return MarcasSwitch() && g_window_on.load(std::memory_order_relaxed); }
+// (render-ab) KYTY_R0_MARCAS_AB=1 en una ventana de KYTY_CONVAR_AB lo enciende en esa ventana (sin KYTY_R0_MARCAS).
+[[nodiscard]] inline bool Marcas() {
+	static std::atomic<std::atomic<int>*> slot {nullptr}; // (resuelto cuando KYTY_CONVAR_AB ya se leyo)
+	std::atomic<int>* ab = slot.load(std::memory_order_relaxed);
+	if (ab == nullptr && AbInterruptores::g_ready.load(std::memory_order_acquire)) {
+		ab = AbInterruptores::Slot("KYTY_R0_MARCAS_AB");
+		slot.store(ab, std::memory_order_relaxed);
+	}
+	return (MarcasSwitch() && g_window_on.load(std::memory_order_relaxed)) || (ab != nullptr && ab->load(std::memory_order_relaxed) != 0);
+}
 
 // Contador de lo que hizo el arreglo (paquetes que no vaciaron protecciones) en el tramo.
 inline std::atomic<uint64_t> g_kept {0};

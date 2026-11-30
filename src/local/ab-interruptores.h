@@ -17,6 +17,7 @@ struct Entry {
 inline Entry            g_table[Max];
 inline std::atomic<int> g_count {0};
 inline std::atomic<int> g_zero {0};
+inline std::atomic<bool> g_ready {false}; // KYTY_CONVAR_AB ya leido (antes, Slot aun no sabe los nombres)
 
 // Al leer KYTY_CONVAR_AB (antes del primer flip, un solo hilo).
 inline std::atomic<int>* Register(const char* name, size_t len) {

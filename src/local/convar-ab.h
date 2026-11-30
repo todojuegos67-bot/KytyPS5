@@ -134,6 +134,7 @@ inline int EnvInt(const char* name, int def, int lo, int hi) {
 		}
 		if (std::none_of(s.windows.begin(), s.windows.end(), [](const Window& w) { return w.base; }) && !s.windows.empty())
 			s.windows[0].base = true;
+		AbInterruptores::g_ready.store(true, std::memory_order_release);
 		std::printf("[convar-ab] KYTY_CONVAR_AB: %zu ventanas de %d s en ciclo (las %d primeras de cada una no cuentan); empieza "
 		            "tras %d s seguidos de vista 3D\n",
 		            s.windows.size(), s.seg, s.asiento, s.inicio);
