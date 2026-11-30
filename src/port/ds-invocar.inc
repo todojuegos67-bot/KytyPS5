@@ -5,7 +5,7 @@
 // sign (no stone, no effect) that the server gives only to that host; the host's emulator touches it through the game's
 // own functions (below, GameThreadTick): the game creates the session, invites, and the guest enters with its fog.
 // Included by ds-menu.cpp after ChatUi (uses its Toast, the account in g_saved and the overlay's fonts).
-// Keys: F3 list (only when the game's own menu is not open: then F3 is the native menu panel's), Up/Down choose, Enter
+// Keys: F3 list (always, also over the game's menu: the native panel moved to F4), Up/Down choose, Enter
 // invite, Supr cancel your invitation, Esc/F3 close. Notice: Left/Right + Enter, or S / N (pad: D-pad + A).
 namespace Invocar {
 namespace On = Port::Online;

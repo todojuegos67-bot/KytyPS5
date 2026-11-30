@@ -505,7 +505,7 @@ bool OnEvent(const SDL_Event& e) {
 			default: return false;
 		}
 	}
-	if (MenuNativo::OnEvent(e)) return true; // (menu-nativo) F3 / L3 over the game's menu, and the panel's keys
+	if (MenuNativo::OnEvent(e)) return true; // (menu-nativo) F4 / L3 over the game's menu, and the panel's keys
 	if (!g_open.load() && Invocar::OnEvent(e)) return true; // (invocar1) F3 list / the Sí-No notice (only with KYTY_INVOCAR=1)
 	const bool open = g_open.load();
 	{
