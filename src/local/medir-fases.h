@@ -42,7 +42,7 @@ inline constexpr const char* kNames[Phases] = {"busqueda/entrada", "evaluar", "s
                                                "emision", "begin+dinamico", "binds+push", "draw", "tras draw"};
 constexpr uint32_t Sample = 64;
 
-// Lado del modo ALTERNA en curso en el que cae la muestra: 0 APAGADO, 1 ENCENDIDO, 2 sin alterna (precarga.h).
+// Lado del modo ALTERNA en curso en el que cae la muestra: 0 APAGADO, 1 ENCENDIDO, 2 sin alterna (lo pone el modulo ALTERNA que se este midiendo).
 inline std::atomic<int> g_bda_side {2};
 
 struct alignas(64) Side {

@@ -1,4 +1,3 @@
-#include "local/precarga.h" // (precarga, KYTY_PRECARGA: table-xpr.inc)
 #include "local/medir-fases.h" // (medir-fases, KYTY_MEDIR_FASES: table-xpr.inc)
 #include "local/tej-coser-sonda.h" // (tej-coser)
 #include "local/tej-gancho.h" // (tej-corte: ganchos solo-render etiquetados y aprendidos)

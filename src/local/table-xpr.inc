@@ -198,7 +198,6 @@ struct RenderExecutor::TablePair {
 	std::unique_ptr<std::byte[]>    packed_block;
 	const std::byte*                packed_at    = nullptr; // (the block's first 64-byte line)
 	uint32_t                        packed_bytes = 0;
-	const std::byte*                precarga_at  = nullptr; // (precarga: the packed block last published to its thread)
 	std::vector<TableVariant>                                   variants;
 	uint32_t                                                    variant_hint = 0; // the one TableTry found last
 	uint64_t                                                    store_frame = 0, store_state = 0; // the last request
@@ -1591,39 +1590,6 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 		const auto runs  = std::min<size_t>(pair.runs[stages - 1].size(), table.addresses.size());
 		const auto where = XXH3_64bits_withSeed(table.addresses.data(), runs * sizeof(uint64_t), reinterpret_cast<uintptr_t>(&pair));
 		RenderDesglose::NoteEval(content, where, m_context.FrameNumber());
-	}
-	// (precarga, KYTY_PRECARGA) The pair's packed form, copied once per packed block, for the prefetch thread.
-	if (Precarga::On() && pair.precarga_at != pair.packed_at && Role() == 0 && Spec::Current() == nullptr) {
-		pair.precarga_at = pair.packed_at;
-		if (Precarga::g_hash == nullptr) {
-			Precarga::g_granules.store(resources.ReadGranules(), std::memory_order_relaxed);
-			Precarga::g_resolved.store(reinterpret_cast<const uint8_t*>(table.resolved.get()), std::memory_order_relaxed);
-			Precarga::g_resolved_mask.store(TableXpr::ResolvedEntries - 1, std::memory_order_relaxed);
-			static_assert(sizeof(TableXpr::ResolvedBuffer) == 64);
-			Precarga::g_hash = [](const void* data, size_t size) -> uint64_t { return XXH3_64bits(data, size); };
-		}
-		auto precarga_form = std::make_unique<Precarga::Form>();
-		precarga_form->vs     = pair.vs;
-		precarga_form->ps     = pair.ps;
-		precarga_form->stages = stages;
-		bool precarga_whole = true;
-		for (uint32_t st = 0; st < stages; ++st) {
-			const auto& packed_form = pair.packed[st];
-			if (!packed_form.valid || packed_form.runs.size() != pair.runs[st].size()) {
-				precarga_whole = false;
-				break;
-			}
-			auto& out = precarga_form->st[st];
-			out.runs.reserve(packed_form.runs.size());
-			for (const auto& run: packed_form.runs)
-				out.runs.push_back({.address = {run.address[0], run.address[1], run.address[2]},
-				                    .immediate = run.immediate, .first = run.first, .count = run.count});
-			out.level_ends.assign(packed_form.level_ends.begin(), packed_form.level_ends.end());
-			out.buffer_words.assign(packed_form.buffer_words.begin(), packed_form.buffer_words.end());
-			out.constants.assign(packed_form.constants.begin(), packed_form.constants.end());
-			out.slots = pair.programs[st]->table_plan.BlockDwords();
-		}
-		if (precarga_whole) Precarga::Publish(std::move(precarga_form));
 	}
 	return true;
 }

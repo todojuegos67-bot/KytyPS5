@@ -1,4 +1,3 @@
-#include "local/precarga.h" // (precarga, KYTY_PRECARGA)
 #include "local/tej-lag.h" // (tej-sinmutex)
 #include "local/techo-faltas.h" // (sync1, KYTY_TECHO)
 #include "local/skip-shader.h"
@@ -2438,19 +2437,6 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		pm4_clock.Class(Pm4ClassOf(opcode));
 		pm4_clock.Key(packet_header); // (otros1)
 		CensoPm4::Packet(CensoPm4::KeyOf(packet_header)); // (w18)
-		// (precarga, KYTY_PRECARGA) The render's cursor at each draw / dispatch, for the prefetch thread on its SMT sibling;
-		// the SH registers it asks for. Off: one load.
-		if (Precarga::On() && spec == nullptr && !m_state_only && LiveCensus::g_render) {
-			const auto pclass = Pm4ClassOf(opcode);
-			if ((pclass == LiveCensus::Pm4Draw || pclass == LiveCensus::Pm4Dispatch) && Precarga::Note(packet, remaining_dw)) {
-				const auto& vs = m_sh_ctx.GetVs();
-				const auto& ps = m_sh_ctx.GetPs();
-				const auto& cs = m_sh_ctx.GetCs();
-				static_assert(sizeof(vs.gs_user_sgpr.value) == 32 * sizeof(uint32_t));
-				Precarga::WriteSnapshot(vs.gs_user_sgpr.value, ps.ps_user_sgpr.value, cs.cs_user_sgpr.value, vs.es_regs.data_addr,
-				                        ps.ps_regs.data_addr, cs.cs_regs.data_addr, packet, remaining_dw);
-			}
-		}
 		G1::WalkDecoded(Pm4ClassOf(opcode) == LiveCensus::Pm4Draw); // (g1 NP1, KYTY_G1_PROBE: one relaxed load when off)
 		// (postnativo, KYTY_POSTNATIVO con KYTY_TECHO=1) draws / dispatches / user data del tramo PostProcessing del juego.
 		if (PostNativo::Mode() != 0 && !m_state_only && spec == nullptr) {
