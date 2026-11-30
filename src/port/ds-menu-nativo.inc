@@ -583,6 +583,7 @@ int g_res_measure = 0; // frames left to time after a render size change (Native
 std::chrono::steady_clock::time_point g_res_last {};
 double g_res_worst = 0.0;
 NRow g_nrows[] = {
+    {"APLICAR", "Aplicar cambios", "Aplica de una vez los cambios de esta pestaña, en el orden del lanzador (primero reescalador y resolución).", kAplicar, 2, nullptr, nullptr, -1, 'a'},
     {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
     {"MODELODLSS", "Modelo DLSS", "auto, K = DLSS 4, L y M = DLSS 4.5 (solo con DLSS). Al momento (DLSS se rehace, un fotograma).", kDlssPresets, kDlssPresetCount, &Settings::dlss_preset, nullptr, -1, 'p'},
     {"FRAMEGEN", "Frame generation", "Apagar / encender la generación de fotogramas y su multiplicador. Al momento (la que se lanzó).", kFgOnOff, 2, nullptr, nullptr, -1, 'g'},
@@ -604,7 +605,6 @@ NRow g_nrows[] = {
     {"PROFUNDIDAD", "Profundidad de campo", "Desenfoque de lo lejano en escenas. Al momento.", nullptr, 0, nullptr, &Settings::dof, 7},
     {"VINETA", "Viñeta", "Bordes oscuros de la imagen. Al momento.", nullptr, 0, nullptr, &Settings::vignette, 4},
     {"ADAPTACION", "Adaptación de la vista", "La exposición se adapta a la luz. Al momento.", nullptr, 0, nullptr, &Settings::eye_adapt, 6},
-    {"APLICAR", "Aplicar cambios", "Aplica de una vez los cambios de esta pestaña, en el orden del lanzador (primero reescalador y resolución).", kAplicar, 2, nullptr, nullptr, -1, 'a'},
 };
 
 // ---- (menu-nativo-ui) The game's own render settings behind Sombras, Detalle, Reflejos, Desvanecimiento, Nitidez del AA,
@@ -943,8 +943,8 @@ void InstallNative() {
 		x.tip_en = I18n::T(r.tip);
 		for (int i = 0; i < r.count; i++) x.opts.emplace_back(es_opts[static_cast<size_t>(i)], I18n::T(r.choices[i].label));
 		if (r.choices == nullptr) x.opts = {{"No", "Off"}, {"Sí", "On"}};
-		// (menu-tab) AJUSTES: up to Desvanecimiento; EFECTOS: filtering, sharpness and the effects; "Aplicar cambios" in both.
-		static const char* const kEffects[] = {"FILTRADO16", "TEXNITIDAS", "NITIDEZAA", "DESENFOQUE", "BLOOM", "PROFUNDIDAD", "VINETA", "ADAPTACION"};
+		// (menu-tab, reescalado-vivo 8) Aplicar arriba en las dos (siempre a la vista); AJUSTES 11 filas (reescalado + Texturas..Reflejos), EFECTOS 12 (IBL..Adaptacion); EFECTOS: filtering, sharpness and the effects; "Aplicar cambios" in both.
+		static const char* const kEffects[] = {"IBL", "TESELADO", "DESVANECER", "FILTRADO16", "TEXNITIDAS", "NITIDEZAA", "DESENFOQUE", "BLOOM", "PROFUNDIDAD", "VINETA", "ADAPTACION"};
 		for (const char* e: kEffects)
 			if (std::strcmp(r.id, e) == 0) x.tab = 1;
 		if (std::strcmp(r.id, "APLICAR") == 0) {
