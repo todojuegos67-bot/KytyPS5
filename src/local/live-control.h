@@ -51,6 +51,7 @@
 #include "techo-report.h" // (techo, KYTY_TECHO)
 #include "ds-sombras-ab.h" // (sombras-ab, KYTY_NATIVO_SOMBRAS_AB)
 #include "r0-ab.h" // (r0, KYTY_R0_AB)
+#include "local/nucleo.h" // (nucleo, KYTY_NUCLEO)
 #include "trusted-depth.h" // (trust1)
 #include "native/g1-probe.h" // (g1, KYTY_G1_PROBE / KYTY_G1_STATE)
 
@@ -558,6 +559,7 @@ inline void Flip() {
 	GpuTiempo::Flip(flip_ns, g_render_idle_ns); // (gpu-tiempo, KYTY_TECHO=1; nada si apagado)
 	DsSombrasAb::OnFlip(flip_ns, g_render_idle_ns, LiveCensus::g_waits_ns[LiveCensus::WaitCompile]); // (sombras-ab; nada si apagado)
 	R0Ab::OnFlip(flip_ns, g_render_idle_ns); // (r0, KYTY_R0_AB; nada si apagado)
+	Nucleo::OnFlip(); // (nucleo, KYTY_NUCLEO: el nucleo del render solo para el; una carga si apagado)
 	Copia1::NoteFrame();    // (copia1: the [copia1] line's frames)
 	if (SlowLog::HitchThreshold() > 0.0) {
 		using C = LiveCounters::Id;

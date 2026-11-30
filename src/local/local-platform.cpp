@@ -695,6 +695,45 @@ bool ProcessCpusIdleTime(uint64_t* idle_100ns, uint64_t* cpus) {
 	return mask != 0;
 }
 
+static std::vector<ULONG> CpuSetIds(uint64_t mask); // (below: ds-pc-port47)
+
+// (nucleo) Each CPU's idle time (100 ns units; NtQuerySystemInformation 8, the calling thread's group), CPUs 0..count-1.
+bool CpuIdleTimes(uint64_t* idle_100ns, uint32_t count) {
+	struct ProcessorTimes {
+		LARGE_INTEGER idle, kernel, user, dpc, interrupt;
+		ULONG         interrupts;
+	};
+	using Query             = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
+	static const auto query = reinterpret_cast<Query>(
+	    reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation")));
+	if (query == nullptr || idle_100ns == nullptr) return false;
+	ProcessorTimes times[64];
+	ULONG          returned = 0;
+	if (query(8, times, sizeof(times), &returned) < 0) return false;
+	const size_t have = std::min<size_t>(returned / sizeof(ProcessorTimes), 64);
+	for (uint32_t i = 0; i < count; ++i) idle_100ns[i] = i < have ? static_cast<uint64_t>(times[i].idle.QuadPart) : 0;
+	return have != 0;
+}
+
+// (nucleo) The process's affinity mask (group 0; 0: unknown).
+uint64_t ProcessAffinityCpuMask() {
+	DWORD_PTR process = 0, system = 0;
+	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) == 0) return 0;
+	return static_cast<uint64_t>(process);
+}
+
+// (nucleo) The process's default CPU set (0: none, every CPU) and the calling thread's own CPU set (0: none, it
+// follows the process's default).
+bool SetProcessDefaultCpus(uint64_t mask) {
+	return SetProcessDefaultCpuMask(mask);
+}
+
+bool SetCurrentThreadCpus(uint64_t mask) {
+	if (mask == 0) return SetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0) != 0;
+	const auto ids = CpuSetIds(mask);
+	return !ids.empty() && SetThreadSelectedCpuSets(GetCurrentThread(), ids.data(), static_cast<ULONG>(ids.size())) != 0;
+}
+
 namespace {
 struct KeptFile {
 	HANDLE   handle     = INVALID_HANDLE_VALUE;
@@ -3473,6 +3512,22 @@ bool ProcessCpusIdleTime(uint64_t* idle_100ns, uint64_t* cpus) {
 	(void)cpus;
 	return false;
 #endif
+}
+
+bool CpuIdleTimes(uint64_t* /*idle_100ns*/, uint32_t /*count*/) {
+	return false;
+}
+
+uint64_t ProcessAffinityCpuMask() {
+	return 0;
+}
+
+bool SetProcessDefaultCpus(uint64_t /*mask*/) {
+	return false;
+}
+
+bool SetCurrentThreadCpus(uint64_t /*mask*/) {
+	return false;
 }
 
 uint64_t OpenKeptReadFile(const std::string& /*path*/, uint64_t* /*size*/) {

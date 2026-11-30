@@ -47,6 +47,13 @@ uint64_t CoreMaskOfCpu(uint32_t cpu);
 uint64_t L3MaskOfCpu(uint32_t cpu);
 uint64_t CpuListToMask(const char* list);
 bool     SetCurrentThreadMask(uint64_t mask);
+// (nucleo) Each CPU's idle time in 100 ns units (CPUs 0..count-1; false: unknown); the process's affinity mask (0:
+// unknown); the process's default CPU set as a mask (0: none = every CPU) and the calling thread's own CPU set (0: none,
+// it follows the process's default). Linux: false / 0.
+bool     CpuIdleTimes(uint64_t* idle_100ns, uint32_t count);
+uint64_t ProcessAffinityCpuMask();
+bool     SetProcessDefaultCpus(uint64_t mask);
+bool     SetCurrentThreadCpus(uint64_t mask);
 // (tej F1b) The CPUs of the highest efficiency class (hybrid Intel: the P-cores; others: all); 0: unknown.
 uint64_t PerformanceCpuMask();
 // While it lives, the calling thread at the normal priority if it was above it, then back (AsyncUpload's Help).
