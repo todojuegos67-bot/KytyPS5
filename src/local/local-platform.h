@@ -106,6 +106,8 @@ uint32_t AllCpus();
 // KYTY_GAME_CPUS ("2,3,..."; unset: nothing): the process gets every CPU, its threads the game's CPUs by default (the
 // process's default CPU sets), so that shader workers (MakeShaderWorkerThread) can use all of them. Start-up.
 void ApplyGameCpus();
+// (cpu-vieja) KYTY_SIM_CPU_VIEJA=1: EcoQoS and the duty cycle of the old CPU, and its [cpu-vieja] line. Off: nothing.
+void StartCpuVieja();
 // A shader worker (precompile, warmup, prefetch, pipeline compiles): below normal priority, on every CPU of the PC.
 void MakeShaderWorkerThread();
 // (ds-pc-port44) Another thread of the process (ThreadId) at normal priority (`normal`) or below it again: a background

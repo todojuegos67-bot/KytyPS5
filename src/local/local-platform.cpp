@@ -1143,7 +1143,7 @@ uint32_t AllCpus() {
 	if (const int sim = SimCpus::N(); sim != 0) { // (sim-cpus: the simulated CPU's, as many as the mask holds)
 		DWORD_PTR process = 0, system = 0;
 		if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != 0) {
-			const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(system), sim);
+			const uint64_t m = SimCpus::Mask(static_cast<uint64_t>(system), sim);
 			if (m != 0) return static_cast<uint32_t>(std::popcount(m));
 		}
 	}
@@ -1157,7 +1157,7 @@ void ApplyGameCpus() {
 	DWORD_PTR process = 0, system = 0;
 	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) == 0) return;
 	if (const int sim = SimCpus::N(); sim != 0) { // (sim-cpus: never wider than the simulated CPU)
-		if (const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(system), sim); m != 0) {
+		if (const uint64_t m = SimCpus::Mask(static_cast<uint64_t>(system), sim); m != 0) {
 			system = static_cast<DWORD_PTR>(m);
 			(void)SetProcessAffinityMask(GetCurrentProcess(), system);
 			std::printf("[sim-cpus] KYTY_SIM_CPUS=%d: proceso en la mascara 0x%llx\n", sim,
@@ -1175,6 +1175,201 @@ void ApplyGameCpus() {
 	std::printf("CPU sets: game threads on KYTY_GAME_CPUS=%s (%zu CPUs)%s; shader work on all %u CPUs\n", list, ids.size(),
 	            ok ? "" : " (failed: every CPU)", AllCpus());
 	std::fflush(stdout);
+}
+
+// (cpu-vieja, 11-30) KYTY_SIM_CPU_VIEJA=1: the 4 first physical cores (their 8 SMT threads) of the CCD without 3D V-Cache.
+namespace {
+struct ViejaPick {
+	uint64_t    mask     = 0;
+	uint64_t    l3_bytes = 0; // the chosen CCD's L3 (0: unknown)
+	int         cores    = 0;
+	const char* why      = ""; // how the CCD was chosen
+};
+ViejaPick ViejaCompute(uint64_t system) {
+	ViejaPick pick;
+	DWORD     len = 0;
+	(void)GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
+	if (len == 0) return pick;
+	std::vector<uint8_t> buf(len);
+	auto*                base = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data());
+	if (GetLogicalProcessorInformationEx(RelationAll, base, &len) == 0) return pick;
+	struct Core {
+		uint64_t mask;
+		int      eff;
+	};
+	struct L3 {
+		uint64_t mask;
+		uint64_t bytes;
+	};
+	std::vector<Core> cores;
+	std::vector<L3>   l3s;
+	for (DWORD off = 0; off < len;) {
+		const auto* e = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+		if (e->Size == 0) break;
+		if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount >= 1 && e->Processor.GroupMask[0].Group == 0) {
+			const uint64_t m = static_cast<uint64_t>(e->Processor.GroupMask[0].Mask) & system;
+			if (m != 0) cores.push_back({m, static_cast<int>(e->Processor.EfficiencyClass)});
+		} else if (e->Relationship == RelationCache && e->Cache.Level == 3 && e->Cache.GroupMask.Group == 0) {
+			const uint64_t m = static_cast<uint64_t>(e->Cache.GroupMask.Mask) & system;
+			if (m != 0) l3s.push_back({m, static_cast<uint64_t>(e->Cache.CacheSize)});
+		}
+		off += e->Size;
+	}
+	if (cores.empty()) return pick;
+	uint64_t pool = 0;
+	// 1) Asymmetric L3 (Ryzen X3D): the smallest L3's CCD (the one without V-Cache).
+	if (l3s.size() >= 2) {
+		size_t lo = 0, hi = 0;
+		for (size_t i = 0; i < l3s.size(); i++) {
+			if (l3s[i].bytes < l3s[lo].bytes) lo = i;
+			if (l3s[i].bytes > l3s[hi].bytes) hi = i;
+		}
+		if (l3s[lo].bytes < l3s[hi].bytes) {
+			pool          = l3s[lo].mask;
+			pick.l3_bytes = l3s[lo].bytes;
+			pick.why      = "CCD sin V-Cache (L3 mas pequena)";
+		}
+	}
+	// 2) Hybrid CPU: the lowest EfficiencyClass.
+	if (pool == 0) {
+		int eff_lo = cores[0].eff, eff_hi = cores[0].eff;
+		for (const auto& c: cores) {
+			if (c.eff < eff_lo) eff_lo = c.eff;
+			if (c.eff > eff_hi) eff_hi = c.eff;
+		}
+		if (eff_lo != eff_hi) {
+			for (const auto& c: cores)
+				if (c.eff == eff_lo) pool |= c.mask;
+			pick.why = "EfficiencyClass mas baja";
+		}
+	}
+	// 3) Symmetric: the first 4 cores.
+	if (pool == 0) {
+		pool     = system;
+		pick.why = "CPU simetrica: los 4 primeros nucleos";
+	}
+	std::sort(cores.begin(), cores.end(),
+	          [](const Core& a, const Core& b) { return std::countr_zero(a.mask) < std::countr_zero(b.mask); });
+	for (const auto& c: cores) {
+		if (pick.cores == 4) break;
+		if ((c.mask & pool) == c.mask) {
+			pick.mask |= c.mask;
+			pick.cores++;
+		}
+	}
+	if (pick.cores < 4) { // (the pool had fewer than 4 cores: the first 4 of all)
+		pick       = ViejaPick {};
+		pick.why   = "menos de 4 nucleos en el CCD: los 4 primeros";
+		for (const auto& c: cores) {
+			if (pick.cores == 4) break;
+			pick.mask |= c.mask;
+			pick.cores++;
+		}
+	}
+	if (pick.l3_bytes == 0)
+		for (const auto& l: l3s)
+			if ((l.mask & pick.mask) != 0) {
+				pick.l3_bytes = l.bytes;
+				break;
+			}
+	return pick;
+}
+uint64_t ViejaMaskHook(uint64_t system) {
+	return ViejaCompute(system).mask;
+}
+[[maybe_unused]] const bool g_vieja_hook = [] {
+	SimCpus::g_vieja_mask = &ViejaMaskHook;
+	return true;
+}();
+
+// The duty cycle: every period the process's other threads run pct % of it and are suspended the rest (a slower clock
+// for all of them at once; a short period, so no frame sees a long stop). The thread list is refreshed every 250 ms,
+// never while they are suspended (no lock or allocation is taken then).
+void ViejaDutyThread(int pct, int period_us) {
+	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+	HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+	if (timer == nullptr) timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+	if (timer == nullptr) return;
+	const DWORD                           self = GetCurrentThreadId();
+	const DWORD                           pid  = GetCurrentProcessId();
+	std::vector<std::pair<DWORD, HANDLE>> threads;
+	std::vector<HANDLE>                   stopped;
+	const auto                            wait_us = [&](int us) {
+        LARGE_INTEGER due;
+        due.QuadPart = -static_cast<LONGLONG>(us) * 10;
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) != 0) (void)WaitForSingleObject(timer, INFINITE);
+	};
+	const auto refresh = [&]() {
+		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+		if (snap == INVALID_HANDLE_VALUE) return;
+		std::vector<std::pair<DWORD, HANDLE>> next;
+		THREADENTRY32                         te {};
+		te.dwSize = sizeof(te);
+		for (BOOL ok = Thread32First(snap, &te); ok != 0; ok = Thread32Next(snap, &te)) {
+			if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
+			HANDLE h = nullptr;
+			for (auto& t: threads)
+				if (t.first == te.th32ThreadID) {
+					h        = t.second;
+					t.second = nullptr;
+				}
+			if (h == nullptr) h = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+			if (h != nullptr) next.emplace_back(te.th32ThreadID, h);
+		}
+		CloseHandle(snap);
+		for (auto& t: threads)
+			if (t.second != nullptr) CloseHandle(t.second);
+		threads.swap(next);
+		stopped.reserve(threads.size());
+	};
+	const int run_us  = period_us * pct / 100;
+	const int stop_us = period_us - run_us;
+	auto      last    = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+	for (;;) {
+		if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::milliseconds(250)) {
+			refresh();
+			last = now;
+		}
+		wait_us(run_us);
+		stopped.clear();
+		for (const auto& t: threads)
+			if (SuspendThread(t.second) != static_cast<DWORD>(-1)) stopped.push_back(t.second);
+		wait_us(stop_us);
+		for (HANDLE h: stopped)
+			(void)ResumeThread(h);
+	}
+}
+} // namespace
+
+void StartCpuVieja() {
+	if (!SimCpus::Vieja()) return;
+	DWORD_PTR process = 0, system = 0;
+	(void)GetProcessAffinityMask(GetCurrentProcess(), &process, &system);
+	const ViejaPick pick = ViejaCompute(static_cast<uint64_t>(system));
+	// Frequency, from inside the process (Windows' power settings untouched): EcoQoS asks for the efficient clock.
+	PROCESS_POWER_THROTTLING_STATE eco {};
+	eco.Version          = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+	eco.ControlMask      = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+	eco.StateMask        = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+	const bool eco_ok    = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &eco, sizeof(eco)) != 0;
+	int        pct       = 70;
+	int        period_us = 1000;
+	if (const char* v = std::getenv("KYTY_SIM_CPU_VIEJA_PCT"); v != nullptr && *v != '\0') pct = std::atoi(v);
+	if (const char* v = std::getenv("KYTY_SIM_CPU_VIEJA_PERIODO_US"); v != nullptr && *v != '\0') period_us = std::atoi(v);
+	pct       = std::clamp(pct, 10, 100);
+	period_us = std::clamp(period_us, 500, 20000);
+	char   cpus[200] = {};
+	size_t at        = 0;
+	for (int bit = 0; bit < 64 && at + 4 < sizeof(cpus); bit++)
+		if (((pick.mask >> bit) & 1u) != 0)
+			at += static_cast<size_t>(std::snprintf(cpus + at, sizeof(cpus) - at, at == 0 ? "%d" : ",%d", bit));
+	std::printf("[cpu-vieja] %d nucleos / %d hilos (CPUs %s, mascara 0x%llx; %s) | L3 del CCD %llu MiB | frecuencia: EcoQoS %s"
+	            " + ciclo de trabajo %d %% (periodo %d us)%s\n",
+	            pick.cores, std::popcount(pick.mask), cpus, static_cast<unsigned long long>(pick.mask), pick.why,
+	            static_cast<unsigned long long>(pick.l3_bytes >> 20u), eco_ok ? "puesto" : "fallo", pct, period_us,
+	            pct >= 100 ? " (ciclo apagado: 100 %)" : "");
+	std::fflush(stdout);
+	if (pct < 100) std::thread(ViejaDutyThread, pct, period_us).detach();
 }
 
 void MakeShaderWorkerThread() {
@@ -3391,6 +3586,7 @@ uint32_t AllCpus() {
 	return std::max(1u, std::thread::hardware_concurrency());
 }
 void ApplyGameCpus() {}
+void StartCpuVieja() {}
 void MakeShaderWorkerThread() {
 	MakeBackgroundThread(nullptr);
 }

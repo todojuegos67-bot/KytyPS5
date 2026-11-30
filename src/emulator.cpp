@@ -214,6 +214,7 @@ void Run(const RunOptions& options) {
 	PrintSystemInfo();
 	PocasCpus::ApplyDefaults(); // (pocas-cpus: 16 CPUs or fewer, before anything reads those switches)
 	LocalPlatform::ApplyGameCpus(); // (ds-pc-port47: before any worker thread starts)
+	LocalPlatform::StartCpuVieja(); // (cpu-vieja: KYTY_SIM_CPU_VIEJA=1 only)
 	LocalPlatform::AutoVcacheRenderCpus(); // (ds-perf-1031: before any worker thread starts)
 
 	int ok = atexit(KytyClose);

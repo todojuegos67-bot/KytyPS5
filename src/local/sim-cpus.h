@@ -9,8 +9,18 @@
 #include <cstdlib>
 
 namespace SimCpus {
+// (cpu-vieja, 11-30) KYTY_SIM_CPU_VIEJA=1: CPU vieja de 4 nucleos / 8 hilos. Los 4 primeros nucleos fisicos (sus 8
+// hilos SMT) del CCD SIN 3D V-Cache (el de L3 mas pequena; si no hay CCD asimetrico, los de EfficiencyClass mas baja;
+// si no, los 4 primeros nucleos), y menos frecuencia (EcoQoS + ciclo de trabajo, local-platform.cpp StartCpuVieja).
+inline bool Vieja() {
+	const char* v = std::getenv("KYTY_SIM_CPU_VIEJA");
+	return v != nullptr && v[0] == '1';
+}
+// La mascara de la CPU vieja (la pone local-platform.cpp en Windows; sin ella, las 8 primeras CPUs).
+inline uint64_t (*g_vieja_mask)(uint64_t system) = nullptr;
 // 0: apagado.
 inline int N() {
+	if (Vieja()) return 8; // (cpu-vieja: lo que ve el emulador, la ruta de KYTY_SIM_CPUS=8)
 	// (Read each time: settings.ini extra= puts it in the process before the CPU is counted.)
 	const char* v = std::getenv("KYTY_SIM_CPUS");
 	const int   k = v != nullptr ? std::atoi(v) : 0;
@@ -31,5 +41,11 @@ inline uint64_t MaskFrom(uint64_t system, int n) {
 		}
 	}
 	return mask;
+}
+// Las CPUs simuladas: las de la CPU vieja si esta puesta, si no las n primeras.
+inline uint64_t Mask(uint64_t system, int n) {
+	if (Vieja() && g_vieja_mask != nullptr)
+		if (const uint64_t m = g_vieja_mask(system); m != 0) return m;
+	return MaskFrom(system, n);
 }
 } // namespace SimCpus

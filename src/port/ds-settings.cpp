@@ -328,6 +328,8 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	if (s->simulate_vram8) s->simulate_vram6 = false; // (8 GB wins: as the release)
 	// (sim-equipo) Before Cpu5::Get below: the CPU it counts is the simulated one (sim-cpus.h).
 	if (s->sim_cpu != "real") _putenv_s("KYTY_SIM_CPUS", s->sim_cpu.c_str());
+	boo("sim_cpu_vieja", s->sim_cpu_vieja); // (cpu-vieja: before Cpu5::Get too)
+	if (s->sim_cpu_vieja) _putenv_s("KYTY_SIM_CPU_VIEJA", "1");
 	// (11-14) Option back in the launcher (Simular gráfica de 8 GB, pruebas): the file's value counts.
 	boo("todos_los_ccd", s->all_ccds);
 	boo("carga_shaders_maxima", s->shader_turbo);
@@ -346,6 +348,12 @@ bool LoadSettings(const std::string& path, Settings* s) {
 		const auto end = s->extra.find(';', at);
 		const auto val = Trim(s->extra.substr(at, end == std::string::npos ? std::string::npos : end - at));
 		_putenv_s("KYTY_SIM_CPUS", val.c_str());
+	}
+	if (const std::string key = "KYTY_SIM_CPU_VIEJA="; s->extra.find(key) != std::string::npos) { // (cpu-vieja)
+		const auto at  = s->extra.find(key) + key.size();
+		const auto end = s->extra.find(';', at);
+		const auto val = Trim(s->extra.substr(at, end == std::string::npos ? std::string::npos : end - at));
+		_putenv_s("KYTY_SIM_CPU_VIEJA", val.c_str());
 	}
 	boo("multijugador", s->multiplayer);
 	str("multijugador_servidor", s->online_server);
@@ -567,6 +575,8 @@ std::string SettingsText(const Settings& s) {
 	  << "simular_vram_8gb=" << b(s.simulate_vram8) << "\n"
 	  << "; MODO DE PRUEBA: simular un PC pequeno. real = tu PC; sim_cpu 8/12/16 hilos, sim_ram 8/16 GB; grafica de 6 GB (como simular_vram_8gb)\n"
 	  << "sim_cpu=" << s.sim_cpu << "\n"
+	  << "; Pruebas: CPU vieja de 4 nucleos / 8 hilos (CCD sin V-Cache, EcoQoS + 70 % del tiempo; KYTY_SIM_CPU_VIEJA_PCT)\n"
+	  << "sim_cpu_vieja=" << b(s.sim_cpu_vieja) << "\n"
 	  << "calidad_general=" << s.calidad << "\n"
 	  << "equipo_modesto=" << b(s.equipo_modesto) << "\n"
 	  << "sim_ram=" << s.sim_ram << "\n"
@@ -1811,6 +1821,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		std::printf("[calidad] equipo modesto: Muy bajo, 30 fps + frame generation x2 fija, esperas de 4 nucleos, VRAM 3584 MiB\n");
 	}
 	sim_set("KYTY_SIM_CPUS", s.sim_cpu == "real" ? "" : s.sim_cpu);
+	sim_set("KYTY_SIM_CPU_VIEJA", s.sim_cpu_vieja ? "1" : ""); // (cpu-vieja)
 	sim_set("KYTY_SIMULATE_RAM_MB", s.sim_ram == "8" ? "8192" : s.sim_ram == "16" ? "16384" : "");
 	env.Set("KYTY_UNLOCK_30", "0");
 	env.Set("KYTY_VSYNC_LOCK", "");
@@ -1890,7 +1901,7 @@ bool NeedsRestart(const Settings& l, const Settings& n) {
 	       l.kbm != n.kbm || l.kbm_sens != n.kbm_sens || l.kbm_antidz != n.kbm_antidz || l.kbm_map != n.kbm_map ||
 	       l.pad_map != n.pad_map || l.game_settings != n.game_settings || l.kbm_camera != n.kbm_camera || l.kbm_warp != n.kbm_warp || l.ram16_boost != n.ram16_boost || l.perf_pm4_regfile != n.perf_pm4_regfile || l.perf_upload_lanes != n.perf_upload_lanes || l.perf_upload_help != n.perf_upload_help || l.perf_spin_gate != n.perf_spin_gate || l.perf_eager_feedback != n.perf_eager_feedback || l.perf_feedback_batch != n.perf_feedback_batch || l.perf_lane_wide != n.perf_lane_wide || l.profile16 != n.profile16 || l.simulate_ram16 != n.simulate_ram16 ||
 	       l.safe_gpu != n.safe_gpu || l.quality != n.quality || l.texture_reduce != n.texture_reduce ||
-	       l.simulate_vram8 != n.simulate_vram8 || l.sim_cpu != n.sim_cpu || l.sim_ram != n.sim_ram || l.simulate_vram6 != n.simulate_vram6 || l.all_ccds != n.all_ccds || l.shader_turbo != n.shader_turbo || l.extra != n.extra ||
+	       l.simulate_vram8 != n.simulate_vram8 || l.sim_cpu != n.sim_cpu || l.sim_cpu_vieja != n.sim_cpu_vieja || l.sim_ram != n.sim_ram || l.simulate_vram6 != n.simulate_vram6 || l.all_ccds != n.all_ccds || l.shader_turbo != n.shader_turbo || l.extra != n.extra ||
 	       l.rt_ss_refl != n.rt_ss_refl || l.path_tracing != n.path_tracing || l.rt_refl_sharp != n.rt_refl_sharp || l.rt_refl_waves != n.rt_refl_waves || l.rt_ssgi != n.rt_ssgi || l.rt_shadows != n.rt_shadows || l.ao != n.ao || l.smoke != n.smoke || l.ibl != n.ibl || l.tess != n.tess ||
 	       l.torch != n.torch || l.lens_flare != n.lens_flare || l.rt_hw_exp != n.rt_hw_exp || l.dlss5 != n.dlss5 ||
 	       l.dlss5_unsigned != n.dlss5_unsigned || l.dlss5_strength != n.dlss5_strength ||

@@ -1448,7 +1448,7 @@ int main(int argc, char* argv[]) {
 	if (const int sim = SimCpus::N(); sim != 0) {
 		DWORD_PTR own = 0, all = 0;
 		if (GetProcessAffinityMask(GetCurrentProcess(), &own, &all) != 0) {
-			const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(all), sim);
+			const uint64_t m = SimCpus::Mask(static_cast<uint64_t>(all), sim);
 			if (m != 0) (void)SetProcessAffinityMask(GetCurrentProcess(), static_cast<DWORD_PTR>(m));
 		}
 	}
@@ -1602,7 +1602,7 @@ int main(int argc, char* argv[]) {
 	DWORD_PTR process_mask = 0, system_mask = 0;
 	GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask);
 	if (const int sim = SimCpus::N(); sim != 0) { // (sim-cpus: the simulated CPU is all the game sees)
-		const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(system_mask), sim);
+		const uint64_t m = SimCpus::Mask(static_cast<uint64_t>(system_mask), sim);
 		if (m != 0) {
 			process_mask = system_mask = static_cast<DWORD_PTR>(m);
 			(void)SetProcessAffinityMask(GetCurrentProcess(), system_mask); // (children inherit it)
@@ -1856,7 +1856,7 @@ int main(int argc, char* argv[]) {
 		PROCESS_POWER_THROTTLING_STATE pt {};
 		pt.Version     = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
 		pt.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | 0x4 /* IGNORE_TIMER_RESOLUTION */;
-		pt.StateMask   = 0;
+		pt.StateMask   = SimCpus::Vieja() ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0; // (cpu-vieja: EcoQoS kept on)
 		const BOOL off = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof(pt));
 		SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
 		timeBeginPeriod(1);

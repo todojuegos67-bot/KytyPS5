@@ -46,7 +46,7 @@ Topologia Detectar() {
 	if (const int sim = SimCpus::N(); sim != 0) {
 		DWORD_PTR own = 0, all = 0;
 		if (GetProcessAffinityMask(GetCurrentProcess(), &own, &all) != 0)
-			if (const uint64_t m = SimCpus::MaskFrom(static_cast<uint64_t>(all), sim); m != 0) {
+			if (const uint64_t m = SimCpus::Mask(static_cast<uint64_t>(all), sim); m != 0) {
 				sim_mask = static_cast<KAFFINITY>(m);
 				t.hilos  = sim;
 			}

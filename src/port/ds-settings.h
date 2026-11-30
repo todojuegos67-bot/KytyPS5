@@ -157,12 +157,13 @@ struct Settings {
 	// (sim-equipo, 11-29) Pruebas: "real" o los hilos de CPU (8/12/16 -> KYTY_SIM_CPUS), GB de RAM (8/16 ->
 	// KYTY_SIMULATE_RAM_MB, lastre de RAM bloqueada) (la VRAM: simular_vram_8gb / simular_vram_6gb).
 	std::string sim_cpu = "real", sim_ram = "real";
+	bool        sim_cpu_vieja = false; // (cpu-vieja) sim_cpu_vieja: KYTY_SIM_CPU_VIEJA=1 (4 nucleos / 8 hilos sin V-Cache, mas lenta)
 	// (calidad-general) calidad_general: extremo, ultra, cine, rendimiento (default), optimizado, bajo, muy-bajo: the
 	// launcher's general quality list (ApplyQualityPreset). equipo_modesto: graphics of 4 GB and CPUs of 4 cores / 8
 	// threads (the 4-core waits, a 4 GB video memory budget, Muy bajo, 30 fps with frame generation x2 fixed).
 	std::string calidad = "rendimiento";
 	bool        equipo_modesto = false;
-	[[nodiscard]] bool SimActive() const { return sim_cpu != "real" || sim_ram != "real" || simulate_vram6; }
+	[[nodiscard]] bool SimActive() const { return sim_cpu != "real" || sim_ram != "real" || simulate_vram6 || sim_cpu_vieja; }
 	bool        all_ccds = false;
 	bool        shader_turbo = true; // (ds-pc-port37) carga_shaders_maxima: the in-game shader prefetch and warmup on every CPU thread
 	std::string precompile_threads = "preguntar"; // (ds-pc-port13) todos (every CPU thread), relajado, preguntar (ask first)

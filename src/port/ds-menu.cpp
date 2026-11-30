@@ -3143,7 +3143,7 @@ void DrawPcTab(float unit) {
 	if (!pc.nvidia && !pc.gpu.empty()) gpu += std::string("  (") + I18n::T("sin DLSS: solo NVIDIA") + ")";
 	InfoLine("Gráfica", gpu, ink);
 	if (g_rt.launched.SimActive()) // (sim-equipo) the run is a test: say so where the PC is described
-		InfoLine("MODO DE PRUEBA", std::string("CPU ") + g_rt.launched.sim_cpu + " | RAM " + g_rt.launched.sim_ram + " | VRAM " + (g_rt.launched.simulate_vram6 ? "6" : g_rt.launched.simulate_vram8 ? "8" : "real"), red);
+		InfoLine("MODO DE PRUEBA", std::string("CPU ") + (g_rt.launched.sim_cpu_vieja ? std::string("vieja 4/8") : g_rt.launched.sim_cpu) + " | RAM " + g_rt.launched.sim_ram + " | VRAM " + (g_rt.launched.simulate_vram6 ? "6" : g_rt.launched.simulate_vram8 ? "8" : "real"), red);
 	// (sim-cpus2) La CPU y la RAM simuladas, si las hay.
 	InfoLine("Procesador y RAM", (pc.cpu.empty() ? std::string("?") : pc.cpu) +
 	                                 (g_rt.launched.sim_cpu != "real" ? "  (" + g_rt.launched.sim_cpu + " " + I18n::T("hilos simulados") + ")" : std::string()) + "  |  " +
@@ -5070,6 +5070,9 @@ void LauncherPerformance(Settings& s) {
 	}
 	LChoice("CPU simulada", kSimCpu, kSimCpuCount, s.sim_cpu,
 	        "Hilos de CPU que puede usar el juego (los primeros de tu procesador): 8 = 4 núcleos, 12 = 6 núcleos, 16 = 8 núcleos.");
+	// (cpu-vieja) CPU vieja: 4 nucleos / 8 hilos del CCD sin V-Cache y mas lenta (KYTY_SIM_CPU_VIEJA=1).
+	LCheckRow("CPU vieja (4 núcleos / 8 hilos)", s.sim_cpu_vieja,
+	          "Solo para pruebas: el juego usa 4 núcleos físicos (8 hilos) del CCD sin 3D V-Cache y corre más lento (EcoQoS y el 70 % del tiempo de CPU, ajustable con KYTY_SIM_CPU_VIEJA_PCT en extra=), como una CPU vieja. Manda sobre \"CPU simulada\". Se aplica al iniciar el juego.");
 	LChoice("RAM simulada", kSimRam, kSimRamCount, s.sim_ram,
 	        "RAM total del PC simulado: el resto de tu RAM queda apartada y bloqueada mientras juegas (se libera al cerrar).");
 	// (11-14) Pruebas: la gráfica limitada a 8 GB de memoria de vídeo (KYTY_SIMULATE_VRAM_MB=8192).
