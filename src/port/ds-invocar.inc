@@ -12,6 +12,8 @@ namespace On = Port::Online;
 
 std::mutex                     g_m;
 std::vector<std::string>       g_online;          // in the game now (others)
+std::map<std::string, long long> g_levels;        // (nivel1) their online points
+long long                      g_my_points = -1;  // (nivel1) mine
 std::deque<On::Invitation>     g_inbox;           // invitations waiting for my answer (the first one is shown)
 std::string                    g_sent_id, g_sent_to; // my invitation waiting for an answer
 std::deque<std::array<std::string, 3>> g_ops;     // op, to/id, "1"/"0"
@@ -358,6 +360,8 @@ void Start() {
 				} else {
 					g_error.clear();
 					g_online = st.online;
+					g_levels = st.levels; // (nivel1)
+					if (st.points >= 0) g_my_points = st.points;
 					g_have_list = true;
 					if (invite) {
 						g_sent_id = st.id;
@@ -566,13 +570,20 @@ void Draw(float width, float height) {
 		}
 	}
 	// the list, top left
-	const float w = std::round(520 * unit), row = std::round(40 * unit);
+	const float w = std::round(680 * unit), row = std::round(40 * unit); // (nivel1) 520 -> 680: the points on the right
 	const size_t n = g_online.size();
 	const float  h = pad * 2 + ts + 14 * unit + std::max<size_t>(n, 1) * row + 14 * unit + bs * 2.4f;
 	const ImVec2 p0 {std::round(40 * unit), std::round(96 * unit)}, p1 {p0.x + w, p0.y + h};
 	Card(dl, p0, p1, unit);
 	float y = p0.y + pad;
 	dl->AddText(f, ts, {p0.x + pad, y}, gold, I18n::T("Invocar a un jugador"));
+	if (g_my_points >= 0) { // (nivel1) my level, top right of the card
+		const std::string mine = std::string(I18n::T("Tu nivel: ")) + Nivel::Label(g_my_points);
+		const ImVec2      sz   = f->CalcTextSizeA(bs * 0.85f, FLT_MAX, 0, mine.c_str());
+		const int         m    = Nivel::Medal(g_my_points);
+		dl->AddText(f, bs * 0.85f, {p1.x - pad - sz.x - (m > 0 ? 26 * unit : 0), y + (ts - bs * 0.85f)}, dim, mine.c_str());
+		Nivel::DrawMedal(dl, {p1.x - pad - 9 * unit, y + ts * 0.6f}, 9 * unit, m);
+	}
 	y += ts + 14 * unit;
 	if (!g_have_list) {
 		dl->AddText(f, bs, {p0.x + pad, y}, dim, I18n::T("Conectando con el servidor..."));
@@ -588,6 +599,13 @@ void Draw(float width, float height) {
 		std::string line = g_online[k];
 		if (line == g_sent_to) line += I18n::T("  (esperando respuesta...)");
 		dl->AddText(f, bs, {p0.x + pad + 26 * unit, y}, sel ? gold : ink, line.c_str());
+		if (auto lv = g_levels.find(g_online[k]); lv != g_levels.end()) { // (nivel1) its points and medal, right side
+			const std::string t  = Nivel::Label(lv->second);
+			const ImVec2      sz = f->CalcTextSizeA(bs * 0.85f, FLT_MAX, 0, t.c_str());
+			const int         m  = Nivel::Medal(lv->second);
+			dl->AddText(f, bs * 0.85f, {p1.x - pad - sz.x - (m > 0 ? 26 * unit : 0), y + bs * 0.1f}, dim, t.c_str());
+			Nivel::DrawMedal(dl, {p1.x - pad - 9 * unit, y + bs * 0.55f}, 9 * unit, m);
+		}
 		y += row;
 	}
 	y += 14 * unit;

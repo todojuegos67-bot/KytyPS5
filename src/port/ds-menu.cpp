@@ -31,6 +31,8 @@ namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint3
 #include "loader/demonsSoulsSuperResolution.h" // (reescalado-vivo) Reescalador en vivo
 #include "common/abi.h" // (menu-nativo) KYTY_SYSV_ABI: the game's convar setters
 #include "loader/demonsSoulsInventory.h" // (trucos3) items and spells added on the game thread
+#include "loader/demonsSoulsInmortal.h"  // (nivel1) the kills of this player (PollKills)
+#include "local/rando-trofeos.h"         // (nivel1) the zone bosses' flags (kFlagsPtr)
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window.h" // (pantalla-vivo) WindowRequestSize
 #include "libs/trophy.h"
@@ -10413,6 +10415,7 @@ void FriendsInline(float unit) {
 }
 } // namespace ChatUi
 
+#include "port/ds-nivel.inc"   // (nivel1) the online level: points for the enemies killed online (before ds-invocar: its list shows them)
 #include "port/ds-invocar.inc" // (invocar1) KYTY_INVOCAR=1: F3 summon list and the Sí/No notice
 
 namespace Multiplayer {
@@ -11000,6 +11003,7 @@ void DrawInGame(float width, float height) {
 	MetricsPanel::Draw(width, height); // (ds-pc-port41) under the menu too
 	ChatUi::DrawToasts(width, height); // (chat1) a message or a friend connecting, top right
 	MenuNativo::DrawNotice(width, height); // (menu-aplicar 3) what APLICAR did: the 3D size, the upscaler, the output
+	Nivel::Tick(); // (nivel1) every frame: the kills of this player (online only)
 	if (!g_open.load()) Invocar::Draw(width, height); // (invocar1) KYTY_INVOCAR=1
 	if (!g_open.load() && !Resume::SaveAndQuitActive() && MenuNativo::Visible()) { // (menu-nativo)
 		MenuNativo::Draw(width, height);

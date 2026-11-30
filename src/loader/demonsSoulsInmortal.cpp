@@ -20,6 +20,7 @@
 #include <xbyak/xbyak.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -48,7 +49,41 @@ T Rd(uint64_t a) {
 	return v;
 }
 
-void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8) {
+// (nivel1) The enemies the local player has hit while alive: their HP is checked by PollKills.
+struct Hit {
+	uint64_t chr;
+	int32_t  max_hp, id;
+	uint64_t when_ms;
+};
+std::mutex       g_hits_mutex;
+Hit              g_hits[64] {};
+int              g_hits_count = 0;
+
+uint64_t NowMs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void RememberHit(uint64_t chr, uint64_t attacker) {
+	if (chr == 0 || attacker == 0) return;
+	uint64_t player = 0;
+	if (const uint64_t p = Rd<uint64_t>(g_base + Params); p != 0) player = Rd<uint64_t>(p + 0x258);
+	if (player == 0 || attacker != player || chr == player) return;
+	if (Rd<int32_t>(chr + 0x710) < 1) return; // already dead
+	std::scoped_lock lock(g_hits_mutex);
+	for (int i = 0; i < g_hits_count; i++)
+		if (g_hits[i].chr == chr) {
+			g_hits[i].when_ms = NowMs();
+			return;
+		}
+	if (g_hits_count == 64) { // the oldest goes
+		std::memmove(&g_hits[0], &g_hits[1], sizeof(Hit) * 63);
+		g_hits_count = 63;
+	}
+	g_hits[g_hits_count++] = {chr, Rd<int32_t>(chr + 0x718), Rd<int32_t>(chr + 0xac), NowMs()};
+}
+
+void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t attacker) {
+	RememberHit(chr, attacker); // (nivel1)
 	if (g_lines.load(std::memory_order_relaxed) >= 20 || chr == 0 || hit == 0) return;
 	const int32_t damage = Rd<int32_t>(hit + 0x16c);
 	const bool    nosub  = (r8 & 0xff) != 0;
@@ -106,6 +141,26 @@ void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8) {
 
 } // namespace
 
+int PollKills(Kill* out, int max) {
+	if (g_base == 0 || out == nullptr || max <= 0) return 0;
+	std::scoped_lock lock(g_hits_mutex);
+	const uint64_t now = NowMs();
+	int            n = 0, keep = 0;
+	for (int i = 0; i < g_hits_count; i++) {
+		const Hit& h  = g_hits[i];
+		int32_t    hp = 1;
+		const bool ok = Libs::LibKernel::Memory::NativeGuardedRead(&hp, reinterpret_cast<const void*>(h.chr + 0x710), 4);
+		if (ok && hp < 1) { // dead: ours if our last hit was within 5 s ("counts for whoever kills it")
+			if (now - h.when_ms <= 5000 && n < max) out[n++] = {h.chr, h.max_hp, h.id};
+			continue; // counted once (or not ours)
+		}
+		if (!ok || now - h.when_ms > 60000) continue; // gone, or not hit by us for a minute: forgotten
+		g_hits[keep++] = h;
+	}
+	g_hits_count = keep;
+	return n;
+}
+
 void Install(Program* program) {
 #if defined(__x86_64__) || defined(_M_X64)
 	if (program == nullptr || !Libs::Graphics::DemonsSouls::IsSupportedGame() || program->file_name.filename() != "eboot.bin") return;
@@ -140,7 +195,8 @@ void Install(Program* program) {
 	c.and_(rsp, -16);
 	c.sub(rsp, 512);
 	c.db(save_fp, sizeof(save_fp));
-	c.mov(rsi, rdx); // Observe(chr = rdi, hit = rdx, r8)
+	c.mov(rcx, rsi); // (nivel1) the attacker (FUN_0032cf20's rsi, kept for 0x32d630 by the pops)
+	c.mov(rsi, rdx); // Observe(chr = rdi, hit = rdx, r8, attacker = rcx)
 	c.mov(rdx, r8);
 	c.mov(rax, reinterpret_cast<uint64_t>(&Observe));
 	c.call(rax);

@@ -678,6 +678,9 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 				                          e.Get("si") != nullptr && e.Get("si")->t == J::T::Bool && e.Get("si")->b,
 				                          e.Get("cuenta") ? e.Get("cuenta")->AsStr() : std::string()});
 		if (const J* i = j.Get("id")) state->id = i->AsStr();
+		if (const J* v = j.Get("puntos")) state->points = v->AsInt(); // (nivel1)
+		if (const J* v = j.Get("niveles"); v != nullptr && v->t == J::T::Obj)
+			for (const auto& [n, x]: v->o) state->levels[n] = x.AsInt();
 	}
 	return true;
 }

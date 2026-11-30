@@ -739,6 +739,8 @@ struct Server {
 	void LoadPsn() {
 		LoadChat(); // (11-23) the chat messages not delivered yet survive a server restart too
 		psn.accounts = store.Load("cuentas_ps5.json", J::Obj());
+		niveles      = store.Load("niveles.json", J::Obj()); // (nivel1) the online level's points per account name
+		if (niveles.t != J::T::Obj) niveles = J::Obj();
 		if (psn.accounts.t != J::T::Obj) psn.accounts = J::Obj();
 		for (const auto& [name, a]: psn.accounts.o)
 			if (const J* id = a.Get("accountId")) psn.names[id->AsStr()] = name;
@@ -858,6 +860,7 @@ struct Server {
 	std::map<std::string, std::vector<J>>  inv_resp;      // inviter name -> answers not delivered yet
 	std::map<std::string, double>          inv_seen;      // name -> last "lista" (in the game with F3 on)
 	std::map<std::string, std::array<double, 3>> inv_pos; // (invocar7) host accountId -> where its F3 guests appear
+	J                                      niveles = J::Obj(); // (nivel1) name -> points (niveles.json)
 	std::map<std::string, std::string>     inv_sala;      // (invocar6) name -> randomizer sala ("" without it)
 	// (invocar6) guests at once per host: maxPlayers - 1. Ghidra: SosSignMan summon (@0x3fa0c0) compares the phantoms with
 	// FUN_002f1750 (= *(0x27bf378)+0xb34, the session size) and the game's session asks maxPlayers 6 (POST /v1/gameSessions).
@@ -922,6 +925,15 @@ struct Server {
 				Log("invocar: " + name + " invita a " + to + " (" + got + ")");
 			}
 			out.Set("id", J::Str(got));
+		} else if (op == "puntos") { // (nivel1) "<points>|<enemy>": an enemy this player killed (its emulator, online only)
+			const long long pts = std::atoll(id.c_str());
+			if (pts == 1 || pts == 10 || pts == 20 || pts == 100) {
+				const J*        cur = niveles.Get(name);
+				const long long now_pts = (cur ? cur->AsInt() : 0) + pts;
+				niveles.Set(name, J::Int(now_pts));
+				store.Save("niveles.json", niveles);
+				Log("nivel: " + name + " +" + std::to_string(pts) + " (" + id.substr(id.find('|') == std::string::npos ? id.size() : id.find('|') + 1) + ") = " + std::to_string(now_pts));
+			}
 		} else if (op == "posicion") { // (invocar7) the host's spot "x,y,z" (its emulator, when a guest accepts)
 			std::array<double, 3> v {};
 			if (const J* acc = psn.accounts.Get(name); acc != nullptr && std::sscanf(id.c_str(), "%lf,%lf,%lf", &v[0], &v[1], &v[2]) == 3) {
@@ -968,6 +980,14 @@ struct Server {
 		out.Set("conectados", on);
 		out.Set("invitaciones", mine_in);
 		out.Set("respuestas", answers);
+		{ // (nivel1) the points: mine and those of the players in the list
+			J lv = J::Obj();
+			for (const auto& n: on.a)
+				if (const J* v = niveles.Get(n.AsStr())) lv.Set(n.AsStr(), J::Int(v->AsInt()));
+			out.Set("niveles", lv);
+			const J* mine = niveles.Get(name);
+			out.Set("puntos", J::Int(mine ? mine->AsInt() : 0));
+		}
 		return out;
 	}
 	void Push(const std::string& to,const std::string& service, const std::string& type, const J& data, const std::string& from) {

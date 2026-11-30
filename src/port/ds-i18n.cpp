@@ -880,6 +880,13 @@ const Row kRows[] = {
 	{{"No (N)", "No (N)", "Não (N)", "Non (N)", "No (N)", "Nein (N)"}},
 	{{"Ha aceptado tu invocación", "Has accepted your summon", "Aceitou sua invocação", "A accepté votre invocation", "Ha accettato la tua evocazione", "Hat deine Herbeirufung angenommen"}},
 	{{"Ha rechazado tu invocación", "Has declined your summon", "Recusou sua invocação", "A refusé votre invocation", "Ha rifiutato la tua evocazione", "Hat deine Herbeirufung abgelehnt"}},
+	// (nivel1) the online level
+	{{"Bronce", "Bronze", "Bronze", "Bronze", "Bronzo", "Bronze"}},
+	{{"Plata", "Silver", "Prata", "Argent", "Argento", "Silber"}},
+	{{"Oro", "Gold", "Ouro", "Or", "Oro", "Gold"}},
+	{{"Medalla de honor", "Medal of honour", "Medalha de honra", "M\xC3\xA9" "daille d'honneur", "Medaglia d'onore", "Ehrenmedaille"}},
+	{{"pts", "pts", "pts", "pts", "pt", "Pkt."}},
+	{{"Tu nivel: ", "Your level: ", "Seu n\xC3\xADvel: ", "Votre niveau : ", "Il tuo livello: ", "Dein Level: "}},
 	// (invocar8) F3 summon, phase 2: the guest's countdown, the 90 s notices and the server's answers
 	{{"Entrando en el mundo de ", "Entering the world of ", "Entrando no mundo de ", "Entrée dans le monde de ", "Entrando nel mondo di ", "Betrete die Welt von "}},
 	{{"Esperando al anfitrión...", "Waiting for the host...", "Aguardando o anfitrião...", "En attente de l'hôte...", "In attesa dell'host...", "Warte auf den Gastgeber..."}},

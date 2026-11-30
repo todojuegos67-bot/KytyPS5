@@ -1,6 +1,7 @@
 #pragma once
 // (online4/online5) The online of the Demon's Souls port: our own server inside the port ("Demon's Souls.exe" --servidor: in the
 // background, icon by the clock, optionally started with Windows) and what the F2 > Online page needs. ds-online.cpp.
+#include <map>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,8 @@ struct InvokeState {
 	std::vector<Invitation>   invitations;
 	std::vector<InviteAnswer> answers;
 	std::string               id; // "invitar": the invitation's id
+	long long                 points = -1;                // (nivel1) mine (-1: not given)
+	std::map<std::string, long long> levels;               // (nivel1) name -> points of the players listed
 };
 bool Invoke(const std::string& host_port, const std::string& name, const std::string& password, const std::string& op, const std::string& to,
             const std::string& id, bool yes, InvokeState* state, std::string* error);
