@@ -44,6 +44,18 @@ void SparseFlushPendingBinds(GraphicContext& graphics, CommandScheduler& schedul
 // (NEGRAS) Si el mip `level` de una textura nativa tiene memoria ligada (true si no es nativa). Una subida a un mip sin
 // ligar se pierde (sparse: se lee como cero = textura negra).
 [[nodiscard]] bool SparseLevelBound(const VulkanImage& image, uint32_t level);
+// (TEX-HUECOS, KYTY_TEX_HUECOS=1) Mips (bits), cola o capas de la vista sin memoria ligada (true: falta algo).
+struct SparseHuecosInfo {
+	uint32_t mips_faltan = 0, tail_first = 0, capas = 0, capas_faltan = 0, primera_capa = 0;
+	bool     cola_falta = false, single_tail = false, per_level = false;
+};
+[[nodiscard]] bool SparseHuecos(const VulkanImage& image, uint32_t first_level, uint32_t last_level, uint32_t first_layer,
+                                uint32_t last_layer, SparseHuecosInfo* out);
+// (TEX-HUECOS-FIX, KYTY_TEX_HUECOS_FIX=1) Liga memoria a los mips comprometidos sin ligar de la vista (>= min_level) y a
+// la cola si falta. Devuelve los mips ligados (bits).
+uint32_t SparseRellenarHuecos(GraphicContext& graphics, CommandScheduler& scheduler, VulkanImage& image, uint64_t address,
+                              const uint64_t* offsets, const uint64_t* sizes, uint32_t levels, uint32_t min_level,
+                              uint32_t first_level, uint32_t last_level);
 // (N1) Whether `image` is a native texture (memory per level).
 [[nodiscard]] bool SparseIsPerLevel(const VulkanImage& image);
 

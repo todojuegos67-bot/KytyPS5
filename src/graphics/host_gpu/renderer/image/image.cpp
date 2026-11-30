@@ -1455,6 +1455,18 @@ void Image::NegrasMagentaFill(uint32_t levels) {
 	if (!copies.empty()) Upload(copies, pattern->Handle(), 0, kBytes);
 }
 
+uint32_t Image::SparseRellenar(uint32_t first, uint32_t last) {
+	if (!SparseIsPerLevel(backing) || info.data.Empty()) return 0;
+	const uint32_t levels = std::min<uint32_t>(info.resources.levels, static_cast<uint32_t>(info.mip_layout.size()));
+	uint64_t       offsets[16] {}, sizes[16] {};
+	for (uint32_t level = 0; level < levels && level < 16; level++) {
+		offsets[level] = info.mip_layout[level].offset;
+		sizes[level]   = info.mip_layout[level].size;
+	}
+	return SparseRellenarHuecos(m_graphics, m_scheduler, backing, info.data.address, offsets, sizes, std::min(levels, 16u),
+	                            TexNativa::MinLevel(info.data.address), first, last);
+}
+
 void Image::SparseUpdate(uint64_t begin, uint64_t end, uint64_t gone_begin, uint64_t gone_end) {
 	if (backing.sparse == nullptr || info.data.Empty() || info.resources.layers == 0) return;
 	// (N1, KYTY_TEX_NATIVA) Textura nativa: memoria de video por mip, la de los mips que el juego tiene comprometidos.

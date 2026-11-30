@@ -54,6 +54,7 @@ std::atomic<uint64_t>& H1TexVmBytes() { // (H1, KYTY_H1_TEX_VM) bytes tomados po
 #include "tex-anticipada.h" // (etapa2: KYTY_TEX_SOLO_GPU)
 #include "tex-directa.h" // (etapa 2.1: KYTY_TEX_DIRECTA)
 #include "tex-nativa.h" // (N1-N3: KYTY_TEX_NATIVA)
+#include "tex-huecos.h" // (TEX-HUECOS)
 #include "subida-rep.h" // (SUBIDA-REP: KYTY_SUBIDA_REPARTO)
 #include "vram-drv.h" // (VRAM-DRV: desglose medido y techo propio del recolector)
 #include "vram-juego.h" // (VRAM-JUEGO: KYTY_VRAM_JUEGO, pool de streaming del juego)
@@ -5516,6 +5517,74 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	const auto htile = desc.type == BindingType::Texture && !image.info.data.Empty() && SampleHtileClearOn()
 	                       ? HtileSampleClearLocked(image, desc)
 	                       : HtileSampleClear {};
+	// (TEX-HUECOS) Textura dispersa leida con un mip, la cola o una capa sin memoria ligada: una linea por textura; con
+	// KYTY_TEX_HUECOS_FIX=1 se ligan los mips comprometidos que faltan y la cola, y se marcan sucios (la subida de abajo
+	// los trae de la RAM). Antes del refresco.
+	if (TexHuecos::On() && desc.type == BindingType::Texture && image.IsSparse() && !image.info.data.Empty()) {
+		const uint32_t   first = desc.view_info.base_level;
+		const uint32_t   last  = std::min(first + desc.view_info.level_count, image.info.resources.levels);
+		SparseHuecosInfo h {};
+		if (SparseHuecos(image.backing, first, last, desc.view_info.base_layer,
+		                 desc.view_info.base_layer + desc.view_info.layer_count, &h)) {
+			TexHuecos::c_usos++;
+			const uint32_t min_level = h.per_level ? TexNativa::MinLevel(image.info.data.address) : 0;
+			static std::unordered_set<uint64_t> vistas;
+			if (vistas.size() < 200000 && vistas.insert(image.serial).second) {
+				uint32_t sin_comp = 0; // mips que faltan cuyo rango guest el juego no tiene comprometido
+				thread_local std::vector<std::pair<uint64_t, uint64_t>> parts;
+				for (uint32_t level = 0; level < 32 && level < image.info.mip_layout.size(); level++) {
+					if ((h.mips_faltan & (1u << level)) == 0) continue;
+					const auto& ml = image.info.mip_layout[level];
+					bool        comp = false;
+					if (ml.size != 0) {
+						Libs::LibKernel::Memory::MappedParts(image.info.data.address + ml.offset, ml.size, &parts);
+						for (const auto& part: parts)
+							if (part.second != 0) comp = true;
+					}
+					if (!comp) sin_comp |= 1u << level;
+				}
+				TexHuecos::c_texturas++;
+				(h.per_level ? TexHuecos::c_nativas : TexHuecos::c_capas)++;
+				if (h.cola_falta) TexHuecos::c_cola++;
+				if (sin_comp != 0) TexHuecos::c_sin_comp++;
+				char lista[160] = "-";
+				int  at         = 0;
+				for (uint32_t level = 0; level < 32 && at < 150; level++)
+					if ((h.mips_faltan & (1u << level)) != 0)
+						at += std::snprintf(lista + at, sizeof(lista) - at, "%s%u", at == 0 ? "" : ",", level);
+				std::printf("[tex-huecos] nueva base=0x%llx size=0x%llx fmt=%u vk=%u %ux%u mips=%u capas=%u tipo=%s "
+				            "vista=mips %u+%u capas %u+%u faltan_mips=%s (0x%x) sin_comprometer=0x%x nivel_fijado=%u "
+				            "cola_desde=%u cola_unica=%d cola_falta=%d capas_faltan=%u/%u primera=%u shader=0x%016llx%s\n",
+				            static_cast<unsigned long long>(image.info.data.address),
+				            static_cast<unsigned long long>(image.info.data.size), static_cast<uint32_t>(image.info.guest_format),
+				            static_cast<uint32_t>(image.info.pixel_format), image.info.extent.width, image.info.extent.height,
+				            image.info.resources.levels, image.info.resources.layers, h.per_level ? "nativa" : "array",
+				            first, desc.view_info.level_count, desc.view_info.base_layer, desc.view_info.layer_count, lista,
+				            h.mips_faltan, sin_comp, min_level, h.tail_first, h.single_tail ? 1 : 0, h.cola_falta ? 1 : 0,
+				            h.capas_faltan, h.capas, h.primera_capa, static_cast<unsigned long long>(TexHuecos::t_shader),
+				            TexHuecos::Fix() && h.per_level ? " fix=si" : "");
+				std::fflush(stdout);
+			}
+			if (TexHuecos::Fix() && h.per_level && GuestGpu::IsGpuThread() && CommandScheduler::ThreadRecorder() == nullptr &&
+			    !CommandScheduler::InDeferredOperation()) {
+				const uint32_t hechos = image.SparseRellenar(first, last);
+				if (hechos != 0) {
+					TexHuecos::c_arregladas++;
+					for (uint32_t level = 0; level < 32 && level < image.info.mip_layout.size(); level++) {
+						if ((hechos & (1u << level)) == 0) continue;
+						const auto& ml = image.info.mip_layout[level];
+						if (ml.size == 0) continue;
+						TexHuecos::c_mips_ligados++;
+						const uint64_t lo = image.info.data.address + ml.offset;
+						if (TryInvalidatePartial(image, lo, ml.size, TRACKER_PAGE_SIZE)) continue;
+						image.InvalidateCpuWrite(lo, ml.size);
+						UntrackImage(id, "tex-huecos");
+					}
+				}
+			}
+		}
+		TexHuecos::Resumen();
+	}
 	if (desc.type == BindingType::Storage) {
 		image.MarkGpuModified();
 		GestorTex::Reclasifica(image); // (M7) escrita por la GPU: sin respaldo

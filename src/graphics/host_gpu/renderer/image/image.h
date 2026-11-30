@@ -93,6 +93,8 @@ public:
 	// (ram1b, KYTY_RAM_NATIVE_TEX) A sparse image (backing.sparse): its layers whose guest slices meet [begin, end) bound
 	// while committed, unbound when not; [gone_begin, gone_end) about to be unmapped (GPU thread; nothing for a dense one).
 	void SparseUpdate(uint64_t begin, uint64_t end, uint64_t gone_begin = 0, uint64_t gone_end = 0);
+	// (TEX-HUECOS-FIX) Memoria a los mips comprometidos sin ligar de [first, last) y a la cola; los mips ligados (bits).
+	uint32_t SparseRellenar(uint32_t first, uint32_t last);
 	// (NEGRAS-LOG d) KYTY_TEX_NEGRAS_MAGENTA=1: patron visible en los mips nativos recien ligados.
 	void NegrasMagentaFill(uint32_t levels);
 	[[nodiscard]] bool IsSparse() const noexcept { return backing.sparse != nullptr; }

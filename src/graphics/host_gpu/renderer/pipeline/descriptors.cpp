@@ -36,6 +36,7 @@
 #include "tex-anticipada.h" // (etapa1) KYTY_TEX_ANTICIPADA
 #include "tex-directa.h" // (etapa 2.1) KYTY_TEX_DIRECTA
 #include "tex-nativa.h" // (N1) KYTY_TEX_NATIVA
+#include "tex-huecos.h" // (TEX-HUECOS)
 #include "local/port-live.h" // (menu-nativo-ui) Texturas live from the game's Options
 #include <unordered_map>
 #endif
@@ -2145,6 +2146,7 @@ bool RenderExecutor::AcquireImages(PreparedBindings& prepared) {
 	const auto& program       = *prepared.runtime->program;
 	auto&       images        = prepared.images;
 	auto&       texture_cache = m_context.GetTextureCache();
+	if (TexHuecos::On()) TexHuecos::t_shader = program.shader_hash; // (TEX-HUECOS)
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		auto& binding = images[i];
 		// An earlier acquisition took this image away: RebindImages resolves and acquires again.

@@ -979,6 +979,46 @@ void SparseUpdateLayers(GraphicContext& graphics, CommandScheduler& scheduler, V
 	SubmitBinds(graphics, scheduler, image, image_binds, opaque_binds, start);
 }
 
+// (P5) Los ligados de una textura nativa, a la cola pendiente de `scheduler` (SparseUpdateLevels, SparseRellenarHuecos).
+static void EncolarLigados(GraphicContext& graphics, CommandScheduler& scheduler, VulkanImage& image,
+                           const std::vector<VkSparseImageMemoryBind>& image_binds,
+                           const std::vector<VkSparseMemoryBind>& opaque_binds, std::chrono::steady_clock::time_point start) {
+	auto& s = *image.sparse;
+	// (P5) A la cola pendiente; SparseFlushPendingBinds los envia todos antes de la siguiente entrega de `scheduler`.
+	std::lock_guard pending_lock(g_pending_mutex);
+	if (s.pending_scheduler != nullptr && s.pending_scheduler != &scheduler) {
+		// (otro scheduler: lo pendiente se envia ya, como antes, para no mezclar esperas)
+		auto* other = s.pending_scheduler;
+		std::erase(g_pending, &s);
+		s.pending_scheduler = nullptr;
+		SubmitBinds(graphics, *other, image, s.pending_image, s.pending_opaque, start);
+		s.pending_image.clear();
+		s.pending_opaque.clear();
+	}
+	if (s.pending_scheduler == nullptr) {
+		s.pending_scheduler = &scheduler;
+		g_pending.push_back(&s);
+	}
+	for (const auto& item: image_binds) {
+		// Un mip ya pendiente: gana el ultimo estado (no dos ligados de la misma region en un envio).
+		auto it = std::find_if(s.pending_image.begin(), s.pending_image.end(), [&](const VkSparseImageMemoryBind& b) {
+			return b.subresource.mipLevel == item.subresource.mipLevel;
+		});
+		if (it != s.pending_image.end()) *it = item;
+		else s.pending_image.push_back(item);
+	}
+	s.pending_opaque.insert(s.pending_opaque.end(), opaque_binds.begin(), opaque_binds.end());
+	(void)start;
+	if (HiloOn()) { // (SPARSE-HILO) el hilo los envia ya (el render no espera en SubmitBuffers si llego a tiempo)
+		g_enqueued_seq++;
+		{
+			std::lock_guard h(g_hilo_mutex);
+			g_hilo_urgent = true;
+		}
+		g_hilo_cv.notify_one();
+	}
+}
+
 // (N1, KYTY_TEX_NATIVA) Los mips de una textura nativa cuyo rango [address + offset, + size) el juego tiene comprometido
 // ahora (menos [gone_begin, gone_end), a punto de liberarse) quedan ligados, los demas desligados, para los mips que tocan
 // [begin, end). La cola de mips se liga una vez. La memoria desligada se libera cuando la GPU termino lo grabado antes.
@@ -1091,39 +1131,7 @@ void SparseUpdateLevels(GraphicContext& graphics, CommandScheduler& scheduler, V
 		}
 	}
 	if (image_binds.empty() && opaque_binds.empty()) return;
-	// (P5) A la cola pendiente; SparseFlushPendingBinds los envia todos antes de la siguiente entrega de `scheduler`.
-	std::lock_guard pending_lock(g_pending_mutex);
-	if (s.pending_scheduler != nullptr && s.pending_scheduler != &scheduler) {
-		// (otro scheduler: lo pendiente se envia ya, como antes, para no mezclar esperas)
-		auto* other = s.pending_scheduler;
-		std::erase(g_pending, &s);
-		s.pending_scheduler = nullptr;
-		SubmitBinds(graphics, *other, image, s.pending_image, s.pending_opaque, start);
-		s.pending_image.clear();
-		s.pending_opaque.clear();
-	}
-	if (s.pending_scheduler == nullptr) {
-		s.pending_scheduler = &scheduler;
-		g_pending.push_back(&s);
-	}
-	for (const auto& item: image_binds) {
-		// Un mip ya pendiente: gana el ultimo estado (no dos ligados de la misma region en un envio).
-		auto it = std::find_if(s.pending_image.begin(), s.pending_image.end(), [&](const VkSparseImageMemoryBind& b) {
-			return b.subresource.mipLevel == item.subresource.mipLevel;
-		});
-		if (it != s.pending_image.end()) *it = item;
-		else s.pending_image.push_back(item);
-	}
-	s.pending_opaque.insert(s.pending_opaque.end(), opaque_binds.begin(), opaque_binds.end());
-	(void)start;
-	if (HiloOn()) { // (SPARSE-HILO) el hilo los envia ya (el render no espera en SubmitBuffers si llego a tiempo)
-		g_enqueued_seq++;
-		{
-			std::lock_guard h(g_hilo_mutex);
-			g_hilo_urgent = true;
-		}
-		g_hilo_cv.notify_one();
-	}
+	EncolarLigados(graphics, scheduler, image, image_binds, opaque_binds, start);
 }
 
 namespace {
@@ -1430,6 +1438,105 @@ void SparseFlushPendingBinds(GraphicContext& graphics, CommandScheduler& schedul
 		}
 	}
 	mine.clear();
+}
+
+// (TEX-HUECOS) Que le falta a la vista [first_level, last_level) x [first_layer, last_layer) de una imagen dispersa.
+bool SparseHuecos(const VulkanImage& image, uint32_t first_level, uint32_t last_level, uint32_t first_layer,
+                  uint32_t last_layer, SparseHuecosInfo* out) {
+	*out = {};
+	if (image.sparse == nullptr) return false;
+	const auto& s = *image.sparse;
+	out->tail_first  = s.tail_first_lod;
+	out->single_tail = s.single_tail;
+	out->per_level   = s.per_level;
+	out->capas       = s.layers;
+	if (s.per_level) {
+		for (uint32_t level = first_level; level < last_level && level < s.levels && level < 32; level++) {
+			if (level >= s.tail_first_lod) {
+				if (!s.tail_bound) out->cola_falta = true;
+				continue;
+			}
+			if (level >= s.level_memory.size() || s.level_memory[level] == VK_NULL_HANDLE) out->mips_faltan |= 1u << level;
+		}
+		return out->mips_faltan != 0 || out->cola_falta;
+	}
+	for (uint32_t layer = first_layer; layer < last_layer && layer < s.layers; layer++) {
+		if (layer < s.slot_of_layer.size() && s.slot_of_layer[layer] >= 0) continue;
+		if (out->capas_faltan == 0) out->primera_capa = layer;
+		out->capas_faltan++;
+	}
+	return out->capas_faltan != 0;
+}
+
+// (TEX-HUECOS-FIX) Memoria para los mips de [first_level, last_level) (>= min_level) sin ligar cuyo rango guest el juego
+// tiene comprometido, y para la cola si falta. Del pool, ligado pendiente (SparseFlushPendingBinds lo envia antes de la
+// entrega de este draw). Devuelve los mips ligados aqui (bits; los de la cola si se ligo); sus bytes estan en la RAM
+// (una subida a un mip sin ligar cae a la RAM: NativeUploadHostLocked), el llamador los marca sucios.
+uint32_t SparseRellenarHuecos(GraphicContext& graphics, CommandScheduler& scheduler, VulkanImage& image, uint64_t address,
+                              const uint64_t* offsets, const uint64_t* sizes, uint32_t levels, uint32_t min_level,
+                              uint32_t first_level, uint32_t last_level) {
+	if (image.sparse == nullptr || image.image == nullptr || !image.sparse->per_level) return 0;
+	auto&      s     = *image.sparse;
+	const auto start = std::chrono::steady_clock::now();
+	if (s.moving.load(std::memory_order_relaxed) != 0) s.move_cancel.store(true, std::memory_order_relaxed); // (W14)
+	thread_local std::vector<std::pair<uint64_t, uint64_t>> parts;
+	std::vector<VkSparseImageMemoryBind> image_binds;
+	std::vector<VkSparseMemoryBind>      opaque_binds;
+	uint32_t                             hechos = 0;
+	const uint32_t top = std::min({s.tail_first_lod, levels, static_cast<uint32_t>(s.level_memory.size()), last_level, 32u});
+	for (uint32_t level = std::max(first_level, min_level); level < top; level++) {
+		if (s.level_memory[level] != VK_NULL_HANDLE || sizes[level] == 0) continue;
+		bool committed = false;
+		Libs::LibKernel::Memory::MappedParts(address + offsets[level], sizes[level], &parts);
+		for (const auto& [at, bytes]: parts)
+			if (bytes != 0) committed = true;
+		if (!committed) continue; // (sin comprometer: sin bytes en la RAM que subir)
+		uint32_t         type = s.memory_type;
+		SparsePoolBlock* blk  = nullptr;
+		uint64_t         off  = 0;
+		const auto memory = TakeRange(graphics, s, s.level_bytes[level], &type, &blk, &off);
+		if (memory == VK_NULL_HANDLE) {
+			TexNativa::c_alloc_failed.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		s.level_memory[level] = memory;
+		s.level_type[level]   = type;
+		s.level_block[level]  = blk;
+		s.level_offset[level] = off;
+		s.bound_bytes += s.level_bytes[level];
+		TexNativa::c_bound_bytes.fetch_add(s.level_bytes[level], std::memory_order_relaxed);
+		TexNativa::c_levels_bound.fetch_add(1, std::memory_order_relaxed);
+		VkSparseImageMemoryBind item {};
+		item.subresource  = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0};
+		item.offset       = {0, 0, 0};
+		item.extent       = {std::max(s.extent.width >> level, 1u), std::max(s.extent.height >> level, 1u), 1u};
+		item.memory       = memory;
+		item.memoryOffset = off;
+		image_binds.push_back(item);
+		hechos |= 1u << level;
+	}
+	if (s.tail_first_lod < s.levels && !s.tail_bound && last_level > s.tail_first_lod) {
+		s.tail_memory = TakeRange(graphics, s, s.tail_size, &s.tail_type, &s.tail_block, &s.tail_mem_offset);
+		if (s.tail_memory != VK_NULL_HANDLE) {
+			opaque_binds.push_back({s.tail_offset, s.tail_size, s.tail_memory, s.tail_mem_offset, 0});
+			s.tail_bound = true;
+			s.bound_bytes += s.tail_size;
+			TexNativa::c_bound_bytes.fetch_add(s.tail_size, std::memory_order_relaxed);
+			for (uint32_t level = s.tail_first_lod; level < s.levels && level < 32; level++) hechos |= 1u << level;
+		} else {
+			TexNativa::c_alloc_failed.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	if (image_binds.empty() && opaque_binds.empty()) return 0;
+	if (s.gestor_id != 0) { // (M7)
+		const uint64_t b = s.bound_bytes - std::min(s.bound_bytes, s.ram_bytes);
+		if (b != s.gestor_bytes) {
+			s.gestor_bytes = b;
+			GestorMem::CambiarTamano(s.gestor_id, b);
+		}
+	}
+	EncolarLigados(graphics, scheduler, image, image_binds, opaque_binds, start);
+	return hechos;
 }
 
 bool SparseLevelBound(const VulkanImage& image, uint32_t level) {
