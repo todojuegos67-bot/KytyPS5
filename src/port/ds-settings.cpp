@@ -847,6 +847,26 @@ void ResetGameSettings(Settings* s) {
 // KYTY_GAME_CONVARS_EXTRA) y el menu del juego en vivo (ds-menu-nativo.inc CvTargets), sin copias: el mismo nivel da el
 // mismo valor de cada convar se elija donde se elija. Valores de la release 9912587 (lo nuevo: Distancia Ultra,
 // Sombras Muy bajo, Teselado Apagado / Muy bajo, IBL Baja). Orden: lo de despues gana.
+// (reescalado-vivo 6) The launcher's 3D for an upscaler's ratio (BuildLaunch -> KYTY_UPSCALE_RATIO -> the game's
+// InstallRenderSize: lround(output / ratio)); the game's menu (Calidad del reescalado, Reescalador) asks the same.
+// DLSS takes the 3D between half the output and the output, or exactly a third, at least 360 lines (720 at 4K): else
+// the nearest valid one below.
+double LauncherRatio(const std::string& upscaler, double ratio, int out_h, bool nvidia) {
+	if (upscaler != "dlss" || !nvidia || ratio <= 0 || out_h <= 0) return ratio;
+	const int  least = out_h < 2160 ? 360 : 720;
+	const int  in_h  = static_cast<int>(std::lround(out_h / ratio));
+	const int  half  = (out_h + 1) / 2;
+	const int  third = static_cast<int>(std::lround(out_h / 3.0));
+	const bool ok    = (in_h >= half && in_h <= out_h && in_h >= least) || (in_h == third && in_h >= least);
+	if (ok) return ratio;
+	const int pick = (least <= third) ? third : (least >= half ? least : half);
+	return std::round(out_h / static_cast<double>(pick) * 10000.0) / 10000.0;
+}
+int LauncherRenderHeight(const std::string& upscaler, double ratio, int out_h, bool nvidia) {
+	const double r = LauncherRatio(upscaler, ratio, out_h, nvidia);
+	return r > 0 ? static_cast<int>(std::lround(out_h / r)) : out_h;
+}
+
 std::string LevelConvarsMain(const Settings& s) {
 	std::string out;
 	const auto  add = [&](const std::string& v) {
@@ -1129,17 +1149,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// exactly a third (ultra performance), at least 360 lines (720 at 4K): else the nearest valid one below.
 	const int res_out_h = OutputHeight(s, pc);
 	if (upscaler == "dlss" && pc.nvidia && ratio > 0) {
-		const int  out_h = res_out_h;
-		const int  least = out_h < 2160 ? 360 : 720;
-		const int  in_h  = static_cast<int>(std::lround(out_h / ratio));
-		const int  half  = (out_h + 1) / 2;
-		const int  third = static_cast<int>(std::lround(out_h / 3.0));
-		const bool ok    = (in_h >= half && in_h <= out_h && in_h >= least) || (in_h == third && in_h >= least);
-		if (!ok) {
-			const int pick = (least <= third) ? third : (least >= half ? least : half);
-			ratio          = std::round(out_h / static_cast<double>(pick) * 10000.0) / 10000.0;
-			plan.notes.emplace_back("DLSS: the 3D at " + std::to_string(pick) + " lines (" + std::to_string(in_h) + " is not a DLSS height)");
-		}
+		const double asked = ratio;
+		ratio              = LauncherRatio(upscaler, ratio, res_out_h, true);
+		if (ratio != asked)
+			plan.notes.emplace_back("DLSS: the 3D at " + std::to_string(LauncherRenderHeight(upscaler, asked, res_out_h, true)) + " lines");
 	}
 	if (std::strcmp(res->id, "fsr-900") == 0 && pc.screen_h > 0) ratio = std::max(1.0, std::round(pc.screen_h / 900.0 * 10000.0) / 10000.0);
 

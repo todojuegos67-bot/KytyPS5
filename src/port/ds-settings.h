@@ -321,6 +321,9 @@ std::string GameSettingsConvars(const Settings& settings);
 // (reescalado-vivo 5) La tabla unica de valores por nivel (lanzador y menu del juego): Distancia, Reflejos,
 // Desvanecimiento, Nitidez del AA, Detalle, Sombras; y IBL + Teselado (las que van despues).
 std::string LevelConvarsMain(const Settings& settings);
+// (reescalado-vivo 6) The launcher's 3D for an upscaler's ratio (also the game menu's, live).
+double LauncherRatio(const std::string& upscaler, double ratio, int out_h, bool nvidia);
+int    LauncherRenderHeight(const std::string& upscaler, double ratio, int out_h, bool nvidia);
 std::string LevelConvarsExtra(const Settings& settings, bool cine4k);
 std::string ShadowFilterLevel(const Settings& settings); // "" (0) or "1".."3"
 

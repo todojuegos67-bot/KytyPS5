@@ -1101,11 +1101,11 @@ void NativeTick() {
 			if (kind != 0) Libs::Graphics::FrameGen::SetUpscalerLive(kind);
 			uint32_t   size_note = 0;
 			if (kind == 1 && path_ok) {
-				const uint32_t now_h = Loader::DemonsSoulsRenderSize::RenderHeightNow();
-				const double   ratio_now = now_h != 0 ? static_cast<double>(SrDisplayHeight()) / now_h : 1.0;
 				uint32_t       w = 0, hh = 0;
-				if (Libs::Graphics::FrameGen::DlssLiveRenderSize(std::max(1.0, ratio_now), &w, &hh) && hh != 0 &&
-				    Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, w)) {
+				// (reescalado-vivo 6) The launcher's 3D for that ratio (ds-settings.cpp LauncherRenderHeight), not NGX's table.
+				hh = static_cast<uint32_t>(LauncherRenderHeight("dlss", std::max(1.0, ratio), static_cast<int>(SrDisplayHeight()), true));
+				std::printf("[reescalado-vivo] DLSS como el lanzador: ratio %.2f, salida %u -> 3D %u\n", std::max(1.0, ratio), SrDisplayHeight(), hh);
+				if (hh != 0 && Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, w)) {
 					size_note = hh;
 					g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
 				}
@@ -1185,11 +1185,15 @@ void NativeTick() {
 				std::printf("[reescalado-vivo] RES3D %u: por encima de la salida %u, el reescalador no la toma; 3D a %u (nativa con AA)\n",
 				            hh, SrDisplayHeight(), SrDisplayHeight());
 				hh = SrDisplayHeight();
-				if (DlssSession() && !Libs::Graphics::FrameGen::DlssLiveRenderSize(1.0, &w, &hh)) w = 0, hh = SrDisplayHeight();
+				// (reescalado-vivo 6) DLAA: the output's own height, as the launcher's ratio 1.0.
 			}
-			if (DlssSession() && r.live == 'q' &&
-			    !Libs::Graphics::FrameGen::DlssLiveRenderSize(std::atof(r.choices[v].id), &w, &hh)) {
-				w = 0, hh = h;
+			// (reescalado-vivo 6) Calidad del reescalado: the 3D the launcher gives for that ratio and this upscaler
+			// (LauncherRenderHeight: lround(output / ratio), DLSS's valid heights), the width by the game's aspect.
+			if (r.live == 'q') {
+				const std::string up = ResFamily(g_edit.res);
+				hh = static_cast<uint32_t>(LauncherRenderHeight(up, std::atof(r.choices[v].id), static_cast<int>(SrDisplayHeight()), g_rt.pc.nvidia));
+				std::printf("[reescalado-vivo] SRCALIDAD %s como el lanzador (%s): salida %u -> 3D %u\n", r.choices[v].id, up.c_str(),
+				            SrDisplayHeight(), hh);
 			}
 			const auto t0 = std::chrono::steady_clock::now();
 			const bool ok = Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, w);
