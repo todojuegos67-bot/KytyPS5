@@ -1,3 +1,4 @@
+#include "local/espera-hilos.h" // (espera-hilos)
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "local/mem-guard.h"
 
@@ -407,7 +408,7 @@ bool GraphicContext::CreateAllocator() {
 	g_image_pool_releaser = MemGuard::RegisterReleaser("image reuse pool", [vma = allocator] {
 		uint64_t bytes = 0;
 		{
-			std::scoped_lock lock(g_image_pool_mutex);
+			EsperaHilos::Toma<std::mutex> lock(g_image_pool_mutex, "pool de imagenes (vma.cpp)"); // (espera-hilos)
 			bytes = g_image_pool_bytes;
 		}
 		DestroyImagePool(vma);
@@ -600,7 +601,7 @@ void GraphicContext::LogVideoMemory(const char* label) const {
 		// memory (textures and render targets of the texture cache, effect and upscaler images, stream rings).
 		uint64_t pool_bytes = 0;
 		{
-			std::scoped_lock lock(g_image_pool_mutex);
+			EsperaHilos::Toma<std::mutex> lock(g_image_pool_mutex, "pool de imagenes (vma.cpp)"); // (espera-hilos)
 			pool_bytes = g_image_pool_bytes;
 		}
 		VmaStatistics buffers {};
@@ -891,7 +892,7 @@ std::array<uint32_t, 10> ImagePoolKey(const VulkanImage& image) {
 static void DestroyImagePool(VmaAllocator allocator) {
 	std::vector<PooledImage> taken;
 	{
-		std::scoped_lock lock(g_image_pool_mutex);
+		EsperaHilos::Toma<std::mutex> lock(g_image_pool_mutex, "pool de imagenes (vma.cpp)"); // (espera-hilos)
 		taken.swap(g_image_pool);
 		g_image_pool_bytes = 0;
 	}
@@ -906,7 +907,7 @@ static uint64_t FlushImagePool(uint64_t budget, uint64_t* held_us) {
 	VmaAllocator             allocator = nullptr;
 	{
 		const auto start = std::chrono::steady_clock::now();
-		std::scoped_lock lock(g_image_pool_mutex);
+		EsperaHilos::Toma<std::mutex> lock(g_image_pool_mutex, "pool de imagenes (vma.cpp)"); // (espera-hilos)
 		allocator = g_report_allocator;
 		if (allocator == nullptr) return 0;
 		// (Pooled 5 s ago or more and not reused since: not one of the transient targets the game makes every frame,
@@ -1053,7 +1054,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	    image_info.tiling == vk::ImageTiling::eOptimal &&
 	    image_info.initialLayout == vk::ImageLayout::eUndefined) {
 		const auto key = ImagePoolKey(image_info);
-		std::scoped_lock lock(g_image_pool_mutex);
+		EsperaHilos::Toma<std::mutex> lock(g_image_pool_mutex, "pool de imagenes (vma.cpp)"); // (espera-hilos)
 		for (auto it = g_image_pool.begin(); it != g_image_pool.end(); ++it) {
 			if (it->key != key) {
 				continue;
@@ -1172,7 +1173,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 		vmaGetAllocationInfo(allocator, image.allocation, &allocation_info);
 		std::vector<PooledImage> evicted; // (congelado-2) destroyed after the lock (DestroyImagePool)
 		{
-			std::scoped_lock lock(g_image_pool_mutex);
+			EsperaHilos::Toma<std::mutex> lock(g_image_pool_mutex, "pool de imagenes (vma.cpp)"); // (espera-hilos)
 			g_image_pool.push_back({ImagePoolKey(image), image.image, image.allocation, allocation_info.size});
 			g_image_pool_bytes += allocation_info.size;
 			while (g_image_pool_bytes > g_image_pool_limit && !g_image_pool.empty()) {
@@ -1228,7 +1229,7 @@ static void RecursosReport(const GraphicContext& g) {
 	const uint64_t plain_vid = plain - plain_sys;
 	uint64_t       pool_bytes = 0;
 	{
-		std::scoped_lock lock(g_image_pool_mutex);
+		EsperaHilos::Toma<std::mutex> lock(g_image_pool_mutex, "pool de imagenes (vma.cpp)"); // (espera-hilos)
 		pool_bytes = g_image_pool_bytes;
 	}
 	VmaStatistics buffers {};
@@ -1284,7 +1285,7 @@ void VramDrvReport(const GraphicContext& g) {
 	const uint64_t plain_in_video  = plain - plain_in_system;
 	uint64_t       pool_bytes      = 0;
 	{
-		std::scoped_lock lock(g_image_pool_mutex);
+		EsperaHilos::Toma<std::mutex> lock(g_image_pool_mutex, "pool de imagenes (vma.cpp)"); // (espera-hilos)
 		pool_bytes = g_image_pool_bytes;
 	}
 	VmaStatistics buffers {};

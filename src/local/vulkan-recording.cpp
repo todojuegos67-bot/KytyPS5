@@ -7,6 +7,7 @@
 #include "par-audit.h"  // (A0b) diagnostic only: KYTY_AUDIT off by default
 #include "par-queues.h" // (A0b) ParQueues::t_side: which translating thread encodes (0 DCB, 1 ACB)
 #include "time-census.h"
+#include "espera-hilos.h" // (espera-hilos) the waits for the worker, annotated
 #include "tej-coser-sonda.h" // (tej-coser: sonda de llamadas por hilo, KYTY_TEJ=3)
 #include "tej-repro.h"       // (tej-repro: captura y reproduccion en sombra, KYTY_TEJ=3)
 
@@ -224,6 +225,7 @@ public:
         Publish();
         if (completed.load(std::memory_order_acquire) == sequence) return;
         const RecordWait waiting;
+        const EsperaHilos::Espera espera("vaciar el grabador (Kyty.Record)");
         for (auto done = completed.load(std::memory_order_acquire); done != sequence;
              done = completed.load(std::memory_order_acquire)) completed.wait(done, std::memory_order_acquire);
     }
@@ -242,6 +244,7 @@ private:
         auto done = completed.load(std::memory_order_acquire);
         if (sequence - done < ChunkCount) return;
         const RecordWait waiting;
+        const EsperaHilos::Espera espera("sitio en el grabador (Kyty.Record lleno)");
         for (; sequence - done >= ChunkCount; done = completed.load(std::memory_order_acquire))
             completed.wait(done, std::memory_order_acquire);
     }
@@ -675,6 +678,8 @@ void NoteDeferredSubmitDone() {
 }
 void WaitDeferredSubmits() {
     const auto target = g_deferred_queued.load(std::memory_order_acquire);
+    if (g_deferred_done.load(std::memory_order_acquire) >= target) return;
+    const EsperaHilos::Espera espera("envios diferidos del grabador (Kyty.Record)");
     for (auto done = g_deferred_done.load(std::memory_order_acquire); done < target;
          done = g_deferred_done.load(std::memory_order_acquire)) g_deferred_done.wait(done, std::memory_order_acquire);
 }

@@ -1,3 +1,5 @@
+#include "local/espera-hilos.h" // (espera-hilos)
+#include <optional>
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include "common/assert.h"
@@ -689,7 +691,11 @@ void ReplaySubmit(std::span<const LocalVulkanRecording::Segment> segments,
 	}
 	VkResult result;
 	{
+		std::optional<EsperaHilos::Espera> espera_cola;
+		espera_cola.emplace("cerrojo de la cola grafica (queue_mutex)"); // (espera-hilos)
 		Common::LockGuard       lock(*submit.queue_mutex);
+		espera_cola.reset();
+		const EsperaHilos::Cerrojo cerrojo_cola("queue_mutex"); // (espera-hilos)
 		Blackbox::InFlightScope in_submit(Blackbox::g_submits); // (the black box: a submit that does not return)
 		result = dispatch.vkQueueSubmit(submit.queue, 1, &info, VK_NULL_HANDLE);
 	}
@@ -856,6 +862,12 @@ uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, S
 	}
 	auto& graphics = m_graphics;
 	AsyncUpload::Drain();
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+	// (espera-hilos, 11-30) The direct submit below goes through the recording layer, which drains the worker first: done
+	// here, BEFORE the queue's lock, because the worker's deferred submits (ReplaySubmit) take that lock - a drain under it
+	// (deferred submits still queued when the mode changed) was a deadlock. The same wait as before, not a new one.
+	LocalVulkanRecording::Drain();
+#endif
 
 	vk::Result result;
 	uint64_t   tick;

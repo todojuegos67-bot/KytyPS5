@@ -21,6 +21,7 @@
 // nothing the game or the renderer does changes.
 
 #include "blackbox.h"
+#include "espera-hilos.h" // (espera-hilos) the waits between threads, looked at every second
 #include "live-census.h"
 #include "live-control.h"
 #include "local-platform.h"
@@ -161,6 +162,66 @@ inline std::string Symbol(uint64_t address, std::unordered_map<uint64_t, std::st
 	}
 	known.emplace(address, text);
 	return text;
+}
+
+// (espera-hilos) A thread in a wait between threads for more than 5 s (local/espera-hilos.h): once per episode, into
+// the run's log, every annotated thread (its wait, its locks) and the stacks of those waiting or holding locks.
+inline void RevisarEsperas() {
+	static bool dicho = false;
+	if (!EsperaHilos::On()) return;
+	const int64_t ahora = EsperaHilos::AhoraNs();
+	const int     n     = std::min(EsperaHilos::g_usados.load(std::memory_order_acquire), EsperaHilos::kHilos);
+	int64_t       peor  = 0;
+	for (int i = 0; i < n; i++) {
+		const auto& h = EsperaHilos::g_hilos[i];
+		if (h.espera.load(std::memory_order_acquire) != nullptr) peor = std::max(peor, ahora - h.desde.load(std::memory_order_relaxed));
+	}
+	if (peor < 5'000'000'000LL) {
+		dicho = false;
+		return;
+	}
+	if (dicho) return;
+	dicho = true;
+	std::unordered_map<uint32_t, std::string> nombres;
+	for (auto& [tid, name]: LocalPlatform::ProcessThreads()) nombres[tid] = name;
+	std::string out = "[espera-hilos] un hilo lleva " + std::to_string(peor / 1'000'000) +
+	                  " ms en una espera entre hilos; hilos anotados (espera, desde, cerrojos):\n";
+	std::vector<std::pair<uint32_t, std::string>> implicados;
+	for (int i = 0; i < n; i++) {
+		const auto&    h     = EsperaHilos::g_hilos[i];
+		const char*    e     = h.espera.load(std::memory_order_acquire);
+		const int      c     = std::min(h.n.load(std::memory_order_acquire), EsperaHilos::kCerrojos);
+		const uint32_t tid   = h.tid.load(std::memory_order_acquire);
+		if (e == nullptr && c == 0) continue;
+		const std::string nombre = nombres.count(tid) != 0 && !nombres[tid].empty() ? nombres[tid] : std::string("-");
+		out += "[espera-hilos]   " + std::to_string(tid) + " " + nombre + ": espera " + (e != nullptr ? e : "-");
+		if (e != nullptr) out += " desde hace " + std::to_string((ahora - h.desde.load(std::memory_order_relaxed)) / 1'000'000) + " ms";
+		out += "; cerrojos:";
+		for (int k = 0; k < c; k++)
+			if (const char* l = h.cerrojos[k].load(std::memory_order_acquire); l != nullptr) out += std::string(" ") + l;
+		if (c == 0) out += " -";
+		out += "\n";
+		implicados.emplace_back(tid, nombre);
+	}
+	LocalPlatform::PrepareSampling();
+	std::unordered_map<uint64_t, std::string> known;
+	for (const auto& [tid, nombre]: implicados) {
+		const uint64_t handle = LocalPlatform::OpenThreadForSampling(tid);
+		if (handle == 0) continue;
+		uint64_t words[StackWords] {};
+		const bool ok = LocalPlatform::SampleThread(handle, 0, 0, words, StackWords);
+		LocalPlatform::CloseThreadForSampling(handle);
+		if (!ok) continue;
+		out += "[espera-hilos]   pila " + std::to_string(tid) + " " + nombre + ":";
+		for (const auto word: words) {
+			if (word == 0) break;
+			out += " " + Symbol(word, known);
+		}
+		out += "\n";
+	}
+	std::fputs(out.c_str(), stdout);
+	std::fflush(stdout);
+	StallWrite("\n" + out);
 }
 
 inline void SampleRound(std::vector<Sampled>& threads, int round) {
@@ -467,6 +528,7 @@ inline void WatchLoop(std::string path) {
 		in_stall = stalled;
 
 		// Once a second, on time (a late wake-up - the PC stalled - does not make up the seconds missed).
+		RevisarEsperas(); // (espera-hilos)
 		next += std::chrono::seconds(1);
 		if (const auto wake = std::chrono::steady_clock::now(); next <= wake) next = wake + std::chrono::seconds(1);
 		std::this_thread::sleep_until(next);

@@ -1,3 +1,4 @@
+#include "local/espera-hilos.h" // (espera-hilos)
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include "common/assert.h"
@@ -146,6 +147,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	const auto semaphore = HandleOf(tick);
 
 	Blackbox::InFlightScope fence_wait(Blackbox::g_fence_waits); // (the black box: a wait for the GPU, and since when)
+	const EsperaHilos::Espera espera_hilos("la GPU (timeline; su envio puede estar en el grabador)"); // (espera-hilos)
 	LiveCensus::Scope census(LiveCensus::GpuWait, reinterpret_cast<uint64_t>(__builtin_return_address(0)),
 	                         reinterpret_cast<uint64_t>(__builtin_return_address(1)));
 	LiveCensus::WaitScope waiting(LiveCensus::WaitGpu);

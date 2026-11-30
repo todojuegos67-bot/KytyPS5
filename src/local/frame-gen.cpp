@@ -1,3 +1,4 @@
+#include "local/espera-hilos.h" // (espera-hilos)
 #include "local/port-live.h"
 #include "frame-gen.h"
 #include "kbm-warp.h"
@@ -10509,7 +10510,7 @@ bool Upscale(vk::CommandBuffer command, const UpscaleInputs& inputs_in) {
 		if (TimedPass(name, apply)) RtFlicker::Probe(command, inputs.graphics, pass, before, inputs.color);
 	};
 	// (ds-pc-port41) The passes under the pass cache's mutex: never while the title-screen prewarm makes one of theirs.
-	std::unique_lock passes_lock(LocalPassCache::EnsureMutex());
+	EsperaHilos::Toma<std::recursive_mutex> passes_lock(LocalPassCache::EnsureMutex(), "pases locales (LocalPassCache::EnsureMutex)"); // (espera-hilos)
 	// (ds-rt-stable-1027) removed (particle light, contact shadows, RT GI + AO, water mirrors): probed(RtFlicker::Particles, "HwParticlesApply")
 	probed(RtFlicker::Sun, "CShadowApply", [&] { return CShadowApply(command, inputs); }); // (KYTY_RT_SHADOWS: direct-sun shadows first; inputs.color becomes the composited copy)
 	probed(RtFlicker::Lights, "HwLightsApply", [&] { return HwLightsApply(command, inputs); }); // (KYTY_HWRT_LIGHTS: ray-traced local-light shadows, hw-lights.cpp; nothing when off)

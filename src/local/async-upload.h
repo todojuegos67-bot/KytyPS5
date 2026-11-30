@@ -8,6 +8,7 @@
 // ends a guarded copy) and through the backing view past that: a guest write or protection change never takes it
 // into the guest's fault handler, and unmapping a range waits for the jobs on it before the range can be reused.
 
+#include "local/espera-hilos.h" // (espera-hilos)
 #include "common/guardedCopy.h"
 #include "raiz.h" // (raiz2: KYTY_RAIZ, CopyFrom)
 #include "tiron8.h" // (tiron8: KYTY_TIRON8)
@@ -187,6 +188,7 @@ public:
 			if (m_done.load(std::memory_order_acquire) >= sequence) return note();
 			_mm_pause();
 		}
+		const EsperaHilos::Espera espera_hilos("subidas (Kyty.Upload)"); // (espera-hilos)
 		m_waiters.fetch_add(1, std::memory_order_seq_cst);
 		for (uint64_t done; (done = m_done.load(std::memory_order_seq_cst)) < sequence;)
 			m_done.wait(done, std::memory_order_seq_cst);
