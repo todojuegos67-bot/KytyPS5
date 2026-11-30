@@ -43,9 +43,14 @@ inline constexpr const char* kNames[Phases] = {"busqueda/entrada", "evaluar", "s
 constexpr uint32_t Sample = 64;
 
 // Lado del modo ALTERNA en curso en el que cae la muestra: 0 APAGADO, 1 ENCENDIDO, 2 sin alterna (lo pone el modulo ALTERNA que se este midiendo).
-// (convar-ab: 3.. = ventana 0.. de KYTY_CONVAR_AB, hasta 8 ventanas)
+// (convar-ab: 3.. = ventana 0.. de KYTY_CONVAR_AB, hasta 16 ventanas; Asiento = los primeros segundos de cada ventana,
+// mientras el juego aplica sus convars: no se cuentan ni se imprimen)
 inline std::atomic<int> g_bda_side {2};
-constexpr int Sides = 11;
+constexpr int Sides   = 20;
+constexpr int Asiento = 19;
+// (render-ab) draws / dispatches de tabla muestreados desde el arranque (x Sample = llamadas): convar-ab saca de aqui los
+// draws por fotograma de cada ventana, para ver si la escena cambio (si no esta quieto, la comparacion no vale).
+inline std::atomic<uint64_t> g_calls_total[Kinds] {};
 [[nodiscard]] inline int SideIndex(int side) { return side < 0 || side >= Sides ? 2 : side; }
 
 struct alignas(64) Side {
@@ -80,6 +85,7 @@ public:
 		const int side = g_bda_side.load(std::memory_order_relaxed);
 		auto& s    = g_side[SideIndex(side)];
 		s.calls[m_probe.kind].fetch_add(1, std::memory_order_relaxed);
+		g_calls_total[m_probe.kind].fetch_add(1, std::memory_order_relaxed);
 		for (uint32_t p = 0; p < Phases; ++p)
 			if (m_probe.ticks[p] != 0) s.ticks[m_probe.kind][p].fetch_add(m_probe.ticks[p], std::memory_order_relaxed);
 	}
@@ -119,6 +125,21 @@ inline void OnFlip() {
 		++flips;
 	}
 	if (!change && !(side == 2 && flips >= 300)) return;
+	if (shown == Asiento) { // (render-ab) el asiento de una ventana: se tira
+		auto& a = g_side[Asiento];
+		a.frames.store(0, std::memory_order_relaxed);
+		for (uint32_t k = 0; k < Kinds; ++k) {
+			a.calls[k].store(0, std::memory_order_relaxed);
+			for (uint32_t p = 0; p < Phases; ++p) a.ticks[k][p].store(0, std::memory_order_relaxed);
+		}
+		shown = side;
+		flips = 0;
+		w0    = Clock::now();
+		c0    = __rdtsc();
+		g_side[SideIndex(side)].frames.fetch_add(1, std::memory_order_relaxed);
+		++flips;
+		return;
+	}
 	// La ventana que termina: la del lado `shown`.
 	const auto     now     = Clock::now();
 	const uint64_t c1      = __rdtsc();
@@ -126,7 +147,7 @@ inline void OnFlip() {
 	auto&          s       = g_side[SideIndex(shown)];
 	const double   frames  = static_cast<double>(s.frames.exchange(0, std::memory_order_relaxed));
 	const auto     secs    = std::chrono::duration_cast<std::chrono::seconds>(now - t0).count();
-	if (shown >= 3 && shown < Sides)
+	if (shown >= 3 && shown < Asiento)
 		std::printf("[medir-fases] ventana %d, hasta el segundo %lld, %.0f fot:", shown - 3, static_cast<long long>(secs), frames);
 	else
 		std::printf("[medir-fases] ALTERNA %s, hasta el segundo %lld, %.0f fot:", shown == 1 ? "ENCENDIDO" : shown == 0 ? "APAGADO" : "-",

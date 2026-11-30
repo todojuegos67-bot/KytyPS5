@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+
+#include "local/medir-fases.h" // (render-ab: con KYTY_CONVAR_AB, una linea por ventana)
 #ifdef _MSC_VER
 #include <intrin.h>
 #else
@@ -133,14 +135,40 @@ inline void OnFlip() {
 	static uint64_t          c0     = __rdtsc();
 	static uint32_t          flips  = 0;
 	static uint64_t          prev[Slots][3] {};
-	if (++flips < 300) return;
+	// (render-ab) Con ventanas de KYTY_CONVAR_AB (lado 3..18 / asiento): una linea por ventana al cambiar; el asiento se tira.
+	static int   shown = 2;
+	const int    side  = MedirFases::g_bda_side.load(std::memory_order_relaxed);
+	const bool   ab    = side >= 3 || shown >= 3;
+	int          window = -1; // (la ventana que termina)
+	if (ab) {
+		if (side == shown) {
+			++flips;
+			return;
+		}
+		const int was = shown;
+		shown         = side;
+		if (was == MedirFases::Asiento || was < 3) {
+			for (uint32_t i = 0; i < Slots; ++i) {
+				prev[i][0] = g_acc[i].draws.load(std::memory_order_relaxed);
+				prev[i][1] = g_acc[i].ticks.load(std::memory_order_relaxed);
+				prev[i][2] = g_acc[i].opened.load(std::memory_order_relaxed);
+			}
+			flips = 0;
+			w0    = Clock::now();
+			c0    = __rdtsc();
+			return;
+		}
+		window = was - 3;
+		if (flips == 0) return;
+	} else if (++flips < 300) return;
 	const auto     now = Clock::now();
 	const uint64_t c1  = __rdtsc();
 	const double   ns_tick =
 	    c1 > c0 ? std::chrono::duration<double, std::nano>(now - w0).count() / static_cast<double>(c1 - c0) : 0.0;
 	const double frames = static_cast<double>(flips);
 	char         line[2048];
-	int          at = std::snprintf(line, sizeof(line), "[sombras-cascadas] %u fot:", flips);
+	int          at = ab ? std::snprintf(line, sizeof(line), "[sombras-cascadas] ventana %d, %u fot:", window, flips)
+	                     : std::snprintf(line, sizeof(line), "[sombras-cascadas] %u fot:", flips);
 	double       total_ms = 0, total_draws = 0;
 	for (uint32_t i = 0; i < Slots; ++i) {
 		const uint64_t d = g_acc[i].draws.load(std::memory_order_relaxed), t = g_acc[i].ticks.load(std::memory_order_relaxed),
