@@ -14,6 +14,7 @@
 #include "native-resource-state.h"
 #include "async-upload.h"
 #include "local/tiron7.h" // (tiron7: KYTY_TIRON7)
+#include "local/ab-interruptores.h" // (render-ab: KYTY_FB_PEREZOSO_AB en una ventana de KYTY_CONVAR_AB)
 #include "raiz.h" // (raiz2: KYTY_RAIZ)
 #include "parpadeo7.h" // (parpadeo7: KYTY_PARPADEO7)
 #include "local/juego3.h" // (juego3, KYTY_JUEGO3)
@@ -1182,8 +1183,17 @@ void BufferCache::ScheduleCopyFeedback(uint64_t vaddr, uint64_t size) {
 		std::fflush(stdout);
 		return on;
 	}();
+	// (render-ab, DIAG-4 log 20261130-220636: el preambulo entre paquetes cuesta 0,47 ms/fot en ~50 pasadas, las ordenes
+	// del juego solo 0,03: el resto son estas entregas anticipadas) KYTY_FB_PEREZOSO_AB=1 en una ventana: perezoso en ella.
+	static std::atomic<std::atomic<int>*> fb_ab_slot {nullptr};
+	std::atomic<int>* fb_ab = fb_ab_slot.load(std::memory_order_relaxed);
+	if (fb_ab == nullptr && AbInterruptores::g_ready.load(std::memory_order_acquire)) {
+		fb_ab = AbInterruptores::Slot("KYTY_FB_PEREZOSO_AB");
+		fb_ab_slot.store(fb_ab, std::memory_order_relaxed);
+	}
+	const bool perezoso = fb_perezoso || (fb_ab != nullptr && fb_ab->load(std::memory_order_relaxed) != 0);
 	if (static auto& eager = LiveSwitch::Find("eager_feedback", 0);
-	    eager.load(std::memory_order_relaxed) != 0 || (NativeMemoryOn() && !fb_perezoso)) {
+	    eager.load(std::memory_order_relaxed) != 0 || (NativeMemoryOn() && !perezoso)) {
 		if (m_eager_feedback.size() >= CopyFeedback::SlotCount) m_eager_feedback.pop_front();
 		m_eager_feedback.push_back({selected, vaddr, size, slot.tick});
 	}
