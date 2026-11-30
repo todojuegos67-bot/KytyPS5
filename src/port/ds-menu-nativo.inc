@@ -606,6 +606,7 @@ constexpr Cv kCvs[] = {
     {"r_enableAmbientShadowing", 0x10c, 'b'},           {"r_enableSpotShadows", 0xf0, 'b'},
     {"r_forceViewportHeightForPixelSizeCalc", 0xc54, 'i'}, {"r_aaSharpenStrengthStatic", 0xab0, 'f'},
     {"r_aaSharpenStrengthMotion", 0xab4, 'f'},          {"r_aaHistorySharpeningStrength", 0xac8, 'f'},
+    {"r_tessellationEnable", 0x968, 'b'},               {"r_tessellationDisplacementScale", 0x978, 'f'},
 };
 constexpr uint32_t kCvBlock = 0xc80; // (r_fadeOutInstanceOverDistance +0xc6c is the last)
 
@@ -624,10 +625,13 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 	add("r_ssrEnableOverrides=false;r_fadeOutInstanceOverDistance=15;r_aaSharpenStrengthStatic=2.5;r_aaSharpenStrengthMotion=2.5;"
 	    "r_aaHistorySharpeningStrength=0.8;r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=250;sunShadowCascadeDistance0=40;"
 	    "sunShadowCascadeDistance1=250;r_contactShadowsEnabled=true;r_enableAmbientShadowing=true;r_forceViewportHeightForPixelSizeCalc=-1");
-	static const std::map<std::string, std::string> quality = {{"high", "r_forceViewportHeightForPixelSizeCalc=1080"},
-	                                                           {"low", "r_forceViewportHeightForPixelSizeCalc=720"},
-	                                                           {"optimizado", "r_forceViewportHeightForPixelSizeCalc=600"},
-	                                                           {"lowest", "r_forceViewportHeightForPixelSizeCalc=480"}};
+	// (11-30) [Ghidra FUN_00a11940, every frame] +0xc54 is the height in the LOD pixel-size factor (view+0x14); -1 = the
+	// real 3D height. Values far from it so each level changes the LOD clearly (the old 1080..480 sat next to it).
+	static const std::map<std::string, std::string> quality = {{"standard", "r_forceViewportHeightForPixelSizeCalc=2880"},
+	                                                           {"high", "r_forceViewportHeightForPixelSizeCalc=2160"},
+	                                                           {"low", "r_forceViewportHeightForPixelSizeCalc=-1"},
+	                                                           {"optimizado", "r_forceViewportHeightForPixelSizeCalc=540"},
+	                                                           {"lowest", "r_forceViewportHeightForPixelSizeCalc=360"}};
 	if (auto it = quality.find(s.quality); it != quality.end()) add(it->second);
 	static const std::map<std::string, std::string> extra = {
 	    {"refl_ultra", "r_ssrEnableOverrides=true;r_ssrMaxIterations=192;r_ssrMaxRayLength=1400;r_ssrCutoffDistance=1500"},
@@ -648,6 +652,7 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 	              "sunShadowCascadeDistance2=300;sunShadowCascadeDistance3=1000;sunShadowLightDistance=1000;r_contactShadowsEnabled=true;"
 	              "r_fadeOutInstanceOverDistance=60;r_ssrEnableOverrides=true;r_ssrMaxIterations=256;r_ssrMaxRayLength=1600;r_ssrCutoffDistance=5000"},
 	    {"muy-alto", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=250;sunShadowCascadeDistance0=40;sunShadowCascadeDistance1=250"},
+	    {"alto", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=200;sunShadowCascadeDistance0=35;sunShadowCascadeDistance1=200"},
 	    {"normal", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=180;sunShadowCascadeDistance0=30;sunShadowCascadeDistance1=180"},
 	    {"optimizado", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=150;sunShadowCascadeDistance0=28;sunShadowCascadeDistance1=150"},
 	    {"bajo", "r_virtualGeometryNumShadowCascades=1;sunShadowMaxDistance=125;sunShadowCascadeDistance0=125"}};
@@ -663,12 +668,16 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 	else t["r_enableSpotShadows"] = GameSettingLevel(s, "gs_spot") == 1 ? "false" : "true"; // (Ajustes del juego's choice)
 	if (s.shadows != "bajo" && s.shadows != "muy-bajo" && t.count("r_enableSpotShadows") == 0) t["r_enableSpotShadows"] = GameSettingLevel(s, "gs_spot") == 1 ? "false" : "true";
 	static const std::map<std::string, std::string> tess = {
-	    {"bajo", "r_tessellationDensity=4.0;r_tessellationSmallestEdgeLength=0.08;r_tessellationFadeOutStart=6.0;r_tessellationFadeOutRange=2.0"},
-	    {"optimizado", "r_tessellationDensity=6.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=9.0;r_tessellationFadeOutRange=2.5"},
-	    {"medio", "r_tessellationDensity=8.0;r_tessellationSmallestEdgeLength=0.04;r_tessellationFadeOutStart=12.0;r_tessellationFadeOutRange=3.0"},
-	    {"alto", "r_tessellationDensity=18.0;r_tessellationSmallestEdgeLength=0.02;r_tessellationFadeOutStart=15.0;r_tessellationFadeOutRange=3.0"},
-	    {"ultra", "r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.015;r_tessellationFadeOutStart=25.0;r_tessellationFadeOutRange=5.0"},
-	    {"extremo", "r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.01;r_tessellationFadeOutStart=40.0;r_tessellationFadeOutRange=8.0"}};
+	    {"no", "r_tessellationEnable=false"},
+	    {"muy-bajo", "r_tessellationEnable=true;r_tessellationDensity=3.0;r_tessellationSmallestEdgeLength=0.10;r_tessellationFadeOutStart=5.0;r_tessellationFadeOutRange=2.0;r_tessellationDisplacementScale=0.5"},
+	    {"bajo", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"},
+	    {"medio", "r_tessellationEnable=true;r_tessellationDensity=8.0;r_tessellationSmallestEdgeLength=0.04;r_tessellationFadeOutStart=12.0;r_tessellationFadeOutRange=3.0;r_tessellationDisplacementScale=1.0"},
+	    {"alto", "r_tessellationEnable=true;r_tessellationDensity=18.0;r_tessellationSmallestEdgeLength=0.02;r_tessellationFadeOutStart=15.0;r_tessellationFadeOutRange=3.0;r_tessellationDisplacementScale=1.0"},
+	    {"ultra", "r_tessellationEnable=true;r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.015;r_tessellationFadeOutStart=25.0;r_tessellationFadeOutRange=5.0;r_tessellationDisplacementScale=1.15"},
+	    {"extremo", "r_tessellationEnable=true;r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.01;r_tessellationFadeOutStart=40.0;r_tessellationFadeOutRange=8.0;r_tessellationDisplacementScale=1.3"},
+	    {"ps4pro", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"},
+	    {"ps4", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"},
+	    {"optimizado", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"}};
 	// [Ghidra] CascadedShadows (0xa11220) renders all 4 cascades every frame (loop 0..3, RenderShadowCascade
 	// FUN_00a13650 -> FUN_00a13e60; r_virtualGeometryNumShadowCascades +0xa00 only gates FUN_00a57af0). What a cascade
 	// draws is what its culling finds inside its split: the splits past the cascade count and past sunShadowMaxDistance
@@ -683,7 +692,7 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 			if (k >= n - 1 || v > max_d) t[key] = std::to_string(k >= n - 1 ? max_d : v);
 		}
 	}
-	t["r_iblResolution"] = s.ibl == "completa" ? "0" : "1"; // (EIBLResolution: Full 0, HalfX 1)
+	t["r_iblResolution"] = s.ibl == "completa" ? "0" : s.ibl == "baja" ? "3" : "1"; // (EIBLResolution: Full 0, HalfX 1, HalfXY 3)
 	if (auto it = tess.find(s.tess); it != tess.end()) add(it->second);
 	return t;
 }
@@ -735,6 +744,10 @@ constexpr CvNative kCvNative[] = {
     {"r_aaSharpenStrengthStatic", 0x2f0dab8, 0x2571778, 0xc1b0},
     {"r_aaSharpenStrengthMotion", 0x2f0dbb8, 0x2571778, 0xc1b0},
     {"r_aaHistorySharpeningStrength", 0x2f0e0b8, 0x2571778, 0xc1b0},
+    // (11-30) [Ghidra FUN_0095c140: FUN_00450a20(0x2f2ad28, .., cfg+0x968), FUN_009260b0(0x2f2b888, .., cfg+0x978);
+    // both read every frame by FUN_00a2a8a0 (+0x968 gates the pass, +0x978 -> the displacement constant)]
+    {"r_tessellationEnable", 0x2f2ad28, 0x2580720, 0xbd30},
+    {"r_tessellationDisplacementScale", 0x2f2b888, 0x2571778, 0xc1b0},
 };
 using CvSetter = void(KYTY_SYSV_ABI*)(uint64_t, void*, const void*);
 

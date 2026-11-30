@@ -86,12 +86,12 @@ extern const char* const kShadowsMuyBajo =
     "r_virtualGeometryNumShadowCascades=0;sunShadowMaxDistance=5;sunShadowCascadeDistance0=5;sunShadowCascadeDistance1=5;"
     "sunShadowCascadeDistance2=5;sunShadowCascadeDistance3=5;sunShadowLightDistance=1000;r_enableAmbientShadowing=false;"
     "r_enableSpotShadows=false;r_contactShadowsEnabled=false";
-const Choice kIbl[] = {{"mitad", "Mitad"}, {"completa", "Completa"}};
-const int    kIblCount = 2;
+const Choice kIbl[] = {{"baja", "Baja"}, {"mitad", "Media"}, {"completa", "Alta"}}; // EIBLResolution HalfXY 3, HalfX 1, Full 0
+const int    kIblCount = 3;
 // (calidad-general) + the PS4 consoles' own (the game's renderconfig_ps4_neo / ps4_base): PS4 Pro 5 / 0.05 / 9 / 3,
 // PS4 7 / 0.05 / 11 / 3; "medio" is renderconfig_ps5_perf's, "alto" renderconfig_ps5_high's.
-const Choice kTess[] = {{"bajo", "Bajo"}, {"ps4pro", "PS4 Pro"}, {"optimizado", "Optimizado"}, {"ps4", "PS4"}, {"medio", "Medio"}, {"alto", "Alto"}, {"ultra", "Ultra"}, {"extremo", "Extremo"}};
-const int    kTessCount = 8;
+const Choice kTess[] = {{"no", "Apagado"}, {"muy-bajo", "Muy bajo"}, {"bajo", "Bajo"}, {"medio", "Medio"}, {"alto", "Alto"}, {"ultra", "Ultra"}, {"extremo", "Extremo"}};
+const int    kTessCount = 7; // (11-30) old ps4pro / ps4 / optimizado read as "bajo"
 const Choice kDetails[] = {{"ultra", "Ultra"}, {"muy-alto", "Muy alto (cine)"}, {"alto", "Alto (rendimiento de PS5)"}, {"normal", "Normal"}, {"optimizado", "Optimizado"}, {"bajo", "Bajo"}};
 const int    kDetailCount = 6;
 const Choice kReflections[] = {{"ultra", "Ultra"}, {"alto", "Alto (de serie)"}, {"normal", "Normal"}, {"optimizado", "Optimizado"}, {"bajo", "Bajo"}};
@@ -293,6 +293,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("iluminacion_ibl", s->ibl);
 	if (s->ibl != "mitad" && s->ibl != "completa") s->ibl.clear();
 	str("teselado", s->tess);
+	if (s->tess == "ps4pro" || s->tess == "ps4" || s->tess == "optimizado") s->tess = "bajo"; // (11-30) levels renamed
 	if (s->tess != "bajo" && s->tess != "optimizado" && s->tess != "medio" && s->tess != "alto" && s->tess != "ultra" && s->tess != "extremo") s->tess.clear();
 	if (s->resolution.empty()) s->resolution = "escritorio";
 	boo("hdr", s->hdr);
@@ -1361,10 +1362,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		cine4k = out_h >= 2160;
 	}
 	static const std::map<std::string, std::string> convars = {
-	    {"high", "r_forceViewportHeightForPixelSizeCalc=1080"},
-	    {"low", "r_forceViewportHeightForPixelSizeCalc=720"},
-	    {"optimizado", "r_forceViewportHeightForPixelSizeCalc=600"},
-    {"lowest", "r_forceViewportHeightForPixelSizeCalc=480"}};
+	    {"standard", "r_forceViewportHeightForPixelSizeCalc=2880"}, {"high", "r_forceViewportHeightForPixelSizeCalc=2160"},
+	    {"optimizado", "r_forceViewportHeightForPixelSizeCalc=540"}, {"lowest", "r_forceViewportHeightForPixelSizeCalc=360"}};
+	// (11-30) [Ghidra FUN_00a11940, every frame] +0xc54 replaces the 3D height in the LOD pixel-size factor (view+0x14);
+	// -1 (Medio) = the real 3D height. The old 1080/720/600/480 sat next to the real height (DLSS/FSR ~720-1080): no change.
 	if (auto it = convars.find(quality); it != convars.end() && demons) env.AppendConvars(it->second);
 	if (amd_al) env.Set("KYTY_ANTILAG", "1"); // (run-windows -AntiLag)
 	if (demons) {
@@ -1429,15 +1430,17 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 			const std::string ibl  = !s.ibl.empty() ? s.ibl : cine4k ? "completa" : "mitad";
 			const std::string tess = !s.tess.empty() ? s.tess : cine4k ? "alto" : "medio";
 			static const std::map<std::string, std::string> tess_cv = {
-			    {"bajo", "r_tessellationDensity=4.0;r_tessellationSmallestEdgeLength=0.08;r_tessellationFadeOutStart=6.0;r_tessellationFadeOutRange=2.0"},
-			    {"optimizado", "r_tessellationDensity=6.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=9.0;r_tessellationFadeOutRange=2.5"},
-			    {"medio", "r_tessellationDensity=8.0;r_tessellationSmallestEdgeLength=0.04;r_tessellationFadeOutStart=12.0;r_tessellationFadeOutRange=3.0"},
-			    {"alto", "r_tessellationDensity=18.0;r_tessellationSmallestEdgeLength=0.02;r_tessellationFadeOutStart=15.0;r_tessellationFadeOutRange=3.0"},
-			    {"ultra", "r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.015;r_tessellationFadeOutStart=25.0;r_tessellationFadeOutRange=5.0"},
-			    {"extremo", "r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.01;r_tessellationFadeOutStart=40.0;r_tessellationFadeOutRange=8.0"},
-			    {"ps4pro", "r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.05;r_tessellationFadeOutStart=9.0;r_tessellationFadeOutRange=3.0"},
-			    {"ps4", "r_tessellationDensity=7.0;r_tessellationSmallestEdgeLength=0.05;r_tessellationFadeOutStart=11.0;r_tessellationFadeOutRange=3.0"}};
-			std::string x = std::string("r_iblResolution=") + (ibl == "completa" ? "Full" : "HalfResX");
+			    {"no", "r_tessellationEnable=false"},
+			    {"muy-bajo", "r_tessellationEnable=true;r_tessellationDensity=3.0;r_tessellationSmallestEdgeLength=0.10;r_tessellationFadeOutStart=5.0;r_tessellationFadeOutRange=2.0;r_tessellationDisplacementScale=0.5"},
+			    {"bajo", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"},
+			    {"medio", "r_tessellationEnable=true;r_tessellationDensity=8.0;r_tessellationSmallestEdgeLength=0.04;r_tessellationFadeOutStart=12.0;r_tessellationFadeOutRange=3.0;r_tessellationDisplacementScale=1.0"},
+			    {"alto", "r_tessellationEnable=true;r_tessellationDensity=18.0;r_tessellationSmallestEdgeLength=0.02;r_tessellationFadeOutStart=15.0;r_tessellationFadeOutRange=3.0;r_tessellationDisplacementScale=1.0"},
+			    {"ultra", "r_tessellationEnable=true;r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.015;r_tessellationFadeOutStart=25.0;r_tessellationFadeOutRange=5.0;r_tessellationDisplacementScale=1.15"},
+			    {"extremo", "r_tessellationEnable=true;r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.01;r_tessellationFadeOutStart=40.0;r_tessellationFadeOutRange=8.0;r_tessellationDisplacementScale=1.3"},
+			    {"ps4pro", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"},
+			    {"ps4", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"},
+			    {"optimizado", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"}};
+			std::string x = std::string("r_iblResolution=") + (ibl == "completa" ? "Full" : ibl == "baja" ? "HalfResXAndY" : "HalfResX");
 			if (auto it = tess_cv.find(tess); it != tess_cv.end()) x += ";" + it->second;
 			// (ds-pc-port37) The "Ajustes del juego" next (the launcher's order: IBL / tessellation, its game settings, the user's).
 			if (const std::string g = GameSettingsConvars(s); !g.empty()) x += ";" + g;
@@ -1950,8 +1953,8 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 	    {"ultra", "0", "standard", "maximo", "alto", "ultra", "ultra", "alto", "completa", "ultra", true, "1", 1.0, true},
 	    {"cine", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "completa", "alto", false, "0", 1.0, true},
 	    {"rendimiento", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "mitad", "medio", false, "0", 1.5, true},
-	    {"optimizado", "1", "high", "maximo", "alto", "normal", "normal", "normal", "mitad", "ps4", false, "0", 1.72, true},
-	    {"bajo", "o", "low", "maximo", "alto", "optimizado", "optimizado", "normal", "mitad", "ps4pro", false, "0", 2.0, true},
+	    {"optimizado", "1", "high", "maximo", "alto", "normal", "normal", "normal", "mitad", "bajo", false, "0", 1.72, true},
+	    {"bajo", "o", "low", "maximo", "alto", "optimizado", "optimizado", "normal", "mitad", "bajo", false, "0", 2.0, true},
 	    {"muy-bajo", "2", "lowest", "muy-bajo", "alto", "bajo", "bajo", "normal", "mitad", "bajo", false, "0", 3.0, false},
 	};
 	const Q* p = nullptr;

@@ -3595,8 +3595,8 @@ void Draw(float width, float height) {
 					ChoiceRow("Sombras", true, kShadows, kShadowCount, s.shadows, "Sombras: Medio = las del sol hasta 125 m, Bajo = hasta 60 m y sin sombras de focos ni ambientales, Muy bajo = casi sin sombras (solo las de muy cerca). Más FPS, pero pueden aparecer de golpe.");
 					ChoiceRow("Detalle", true, kDetails, kDetailCount, s.detail, "Detalle del juego: sombras (cascadas y distancia), iluminación de entorno y relieve (teselado). Ultra > Muy alto (modo cine) > Alto (modo rendimiento de PS5) > Normal > Bajo.");
 					ResolveQualityAuto(&s, g_rt.pc);
-					ChoiceRow("Iluminación IBL", true, kIbl, kIblCount, s.ibl, "Resolución de la iluminación de entorno (IBL) del juego: Completa = la del modo cine de PS5, más fina; Mitad = la del modo rendimiento. Con 4K empieza en Completa, con otras salidas en Mitad.");
-					ChoiceRow("Teselado", true, kTess, kTessCount, s.tess, "Relieve por teselado del juego (suelos, muros, piedras): Bajo, Medio, Alto (el del modo cine de PS5), Ultra y Extremo (más relieve y más lejos; cuesta GPU). Con 4K empieza en Alto, con otras salidas en Medio.");
+					ChoiceRow("Iluminación IBL", true, kIbl, kIblCount, s.ibl, "Resolución de la iluminación de entorno (IBL) del juego: Alta = completa (modo cine de PS5), Media = mitad en horizontal (modo rendimiento), Baja = mitad en los dos ejes (un cuarto de píxeles). Con 4K empieza en Alta, con otras salidas en Media.");
+					ChoiceRow("Teselado", true, kTess, kTessCount, s.tess, "Relieve por teselado del juego (suelos, muros, piedras): Apagado (superficies planas), Muy bajo y Bajo (menos relieve y más cerca), Medio (modo rendimiento de PS5), Alto (modo cine), Ultra y Extremo (más relieve, más fino y más lejos; cuesta GPU).");
 					ChoiceRow("Reflejos", true, kReflections, kReflectionCount, s.reflections, "Reflejos del propio juego (agua, charcos, suelos): más pasos y más alcance en Ultra. Cuesta algo de GPU.");
 					CheckRow("Filtrado anisotrópico x16", true, s.af16, "Filtrado anisotrópico x16: suelos y paredes nítidos a lo lejos y en ángulo. Cuesta muy poco.");
 					ChoiceRow("Nitidez de texturas", true, kTextureSharpness, kTextureSharpnessCount, s.texture_sharpness,
@@ -4824,8 +4824,8 @@ void LauncherQuality(Settings& s) {
 		}
 	}
 	ResolveQualityAuto(&s, g_rt.pc);
-	LChoice("Iluminación IBL", kIbl, kIblCount, s.ibl, "Resolución de la iluminación de entorno (IBL) del juego: Completa = la del modo cine de PS5, más fina; Mitad = la del modo rendimiento. Con 4K empieza en Completa, con otras salidas en Mitad.");
-	LChoice("Teselado", kTess, kTessCount, s.tess, "Relieve por teselado del juego (suelos, muros, piedras): Bajo, Medio, Alto (el del modo cine de PS5), Ultra y Extremo (más relieve y más lejos; cuesta GPU). Con 4K empieza en Alto, con otras salidas en Medio.");
+	LChoice("Iluminación IBL", kIbl, kIblCount, s.ibl, "Resolución de la iluminación de entorno (IBL) del juego: Alta = completa (modo cine de PS5), Media = mitad en horizontal (modo rendimiento), Baja = mitad en los dos ejes (un cuarto de píxeles). Con 4K empieza en Alta, con otras salidas en Media.");
+	LChoice("Teselado", kTess, kTessCount, s.tess, "Relieve por teselado del juego (suelos, muros, piedras): Apagado (superficies planas), Muy bajo y Bajo (menos relieve y más cerca), Medio (modo rendimiento de PS5), Alto (modo cine), Ultra y Extremo (más relieve, más fino y más lejos; cuesta GPU).");
 	BoxEnd();
 }
 
