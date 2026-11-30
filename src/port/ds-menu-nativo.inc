@@ -578,33 +578,40 @@ std::string FgLaunched() { // (lo que BuildLaunch lanzo de verdad)
 	return l.framegen.empty() ? std::string("sin-fg") : l.framegen;
 }
 bool FgFija() { return FixedFg(g_rt.launched) || g_rt.launched.equipo_modesto; }
-const Choice kAplicar[] = {{"0", "Pulsa para aplicar"}, {"1", "Aplicar"}}; // (reescalado-vivo 7) cualquier cambio = aplicar
+// (boton-aplicar) [Ghidra] A real "press X" button cannot reach the port without a patch: the Options entries that are
+// pressed (DisplayAdjust, HelpMenu, ColorblindOptions) are Selectables that emit "ItemSelected" and send, through their
+// cgpr event list, a message to SettingsCP11 (FUN_0159d510: ShowDisplayAdjustments -> event 0x2796f29 -> FUN_000b4de0 opens
+// the brightness scene; SaveProfile, Cache / Restore / CommitDisplaySettings) or to a Scene (PushScene / PushAsMessageBox).
+// No message of any UI cgpr reaches SettingsItemConfig or a data source; S (all the port reads) is written only on
+// ItemValue (FUN_00fa5e60) and ItemResetToDefault (FUN_00fa62b0), and the reset of a key that is not the game's own
+// (FUN_00effe10, default branch) reports "unchanged" (no S write). So APLICAR stays a row moved left / right.
+const Choice kAplicar[] = {{"0", "APLICAR"}, {"1", "APLICAR"}}; // (reescalado-vivo 7) cualquier movimiento = aplicar
 int g_res_measure = 0; // frames left to time after a render size change (NativeTick)
 std::chrono::steady_clock::time_point g_res_last {};
 double g_res_worst = 0.0;
 NRow g_nrows[] = {
-    {"APLICAR", "Aplicar cambios", "Aplica de una vez los cambios de esta pestaña, en el orden del lanzador (primero reescalador y resolución).", kAplicar, 2, nullptr, nullptr, -1, 'a'},
-    {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
-    {"MODELODLSS", "Modelo DLSS", "auto, K = DLSS 4, L y M = DLSS 4.5 (solo con DLSS). Al momento (DLSS se rehace, un fotograma).", kDlssPresets, kDlssPresetCount, &Settings::dlss_preset, nullptr, -1, 'p'},
-    {"FRAMEGEN", "Frame generation", "Apagar / encender la generación de fotogramas y su multiplicador. Al momento (la que se lanzó).", kFgOnOff, 2, nullptr, nullptr, -1, 'g'},
-    {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS: menos calidad, más FPS. Al momento (un fotograma más lento).", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
-    {"RES3D", "Resolución 3D", "Altura a la que se dibuja el 3D (el reescalado la sube a tu pantalla). Al momento (un fotograma más lento).", kRes3d, 8, nullptr, nullptr, -1, 'r'},
-    {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco).", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
-    {"SOMBRAS", "Sombras", "Calidad y alcance de las sombras. Al momento.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
-    {"DISTANCIA", "Distancia", "Distancia de dibujado. Al momento.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
-    {"DETALLE", "Detalle", "Detalle del juego. Al momento.", kDetails, kDetailCount, &Settings::detail, nullptr, -1, 'c'},
-    {"REFLEJOS", "Reflejos", "Reflejos del propio juego. Al momento.", kReflections, kReflectionCount, &Settings::reflections, nullptr, -1, 'c'},
-    {"IBL", "Iluminación IBL", "Resolución de la iluminación de entorno. Al momento.", kIbl, kIblCount, &Settings::ibl, nullptr, -1, 'c'},
-    {"TESELADO", "Teselado", "Relieve por teselado. Al momento.", kTess, kTessCount, &Settings::tess, nullptr, -1, 'c'},
-    {"DESVANECER", "Desvanecimiento", "Distancia a la que se desvanecen los objetos. Al momento.", kReflections, kReflectionCount, &Settings::object_fade, nullptr, -1, 'c'},
-    {"FILTRADO16", "Filtrado x16", "Filtrado anisotrópico x16. Al momento.", nullptr, 0, nullptr, &Settings::af16, -1, 'e'},
-    {"TEXNITIDAS", "Nitidez de texturas", "Texturas nítidas con reescalado. Al momento.", kTextureSharpness, kTextureSharpnessCount, &Settings::texture_sharpness, nullptr, -1, 'e'},
-    {"NITIDEZAA", "Nitidez del AA", "Nitidez del antialiasing del juego. Al momento.", kAaSharp, kAaSharpCount, &Settings::aa_sharp, nullptr, -1, 'c'},
-    {"DESENFOQUE", "Desenfoque de movimiento", "Desenfoque al mover la cámara. Al momento.", nullptr, 0, nullptr, &Settings::motion_blur, 5},
-    {"BLOOM", "Bloom", "Resplandor alrededor de las luces. Al momento.", nullptr, 0, nullptr, &Settings::bloom, 3},
-    {"PROFUNDIDAD", "Profundidad de campo", "Desenfoque de lo lejano en escenas. Al momento.", nullptr, 0, nullptr, &Settings::dof, 7},
-    {"VINETA", "Viñeta", "Bordes oscuros de la imagen. Al momento.", nullptr, 0, nullptr, &Settings::vignette, 4},
-    {"ADAPTACION", "Adaptación de la vista", "La exposición se adapta a la luz. Al momento.", nullptr, 0, nullptr, &Settings::eye_adapt, 6},
+    {"APLICAR", "< APLICAR CAMBIOS > (pulsa izquierda/derecha)", "Pulsa izquierda o derecha en esta fila: aplica de una vez los cambios de esta pestaña, en el orden del lanzador. (Este menú del juego no deja hacer un botón de pulsar X: el juego no avisa al port de esa pulsación.)", kAplicar, 2, nullptr, nullptr, -1, 'a'},
+    {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
+    {"MODELODLSS", "Modelo DLSS", "auto, K = DLSS 4, L y M = DLSS 4.5 (solo con DLSS). Al momento. SOLO IMAGEN (GPU): no sube FPS.", kDlssPresets, kDlssPresetCount, &Settings::dlss_preset, nullptr, -1, 'p'},
+    {"FRAMEGEN", "Frame generation", "Apagar / encender la generación de fotogramas y su multiplicador. Al momento (la que se lanzó). Sube los FPS que ves aunque el procesador vaya al límite, no los del juego.", kFgOnOff, 2, nullptr, nullptr, -1, 'g'},
+    {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS. Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
+    {"RES3D", "Resolución 3D", "Altura a la que se dibuja el 3D (el reescalado la sube a tu pantalla). Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kRes3d, 8, nullptr, nullptr, -1, 'r'},
+    {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco). SOLO IMAGEN / memoria de vídeo: no sube FPS.", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
+    {"SOMBRAS", "Sombras", "SUBE FPS (menos pasadas de sombra en el procesador). Al momento: cascadas del sol (Bajo = 1, se van las sombras lejanas; Muy bajo = 0, sin sombras del sol), sombras de focos, de contacto y de ambiente. El alcance en metros: al cargar otra zona o al reiniciar.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
+    {"DISTANCIA", "Distancia", "SUBE FPS si el procesador va justo. Al momento: los modelos lejanos pasan antes a versiones simples (Bajo = como una imagen de 480 líneas: lo lejano pierde detalle a la vista).", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
+    {"DETALLE", "Detalle", "SUBE FPS (cascadas de sombra). Al momento: cascadas, iluminación de entorno y relieve. El alcance de las sombras en metros: al cargar otra zona o al reiniciar.", kDetails, kDetailCount, &Settings::detail, nullptr, -1, 'c'},
+    {"REFLEJOS", "Reflejos", "Reflejos del propio juego. Al momento. SOLO IMAGEN (GPU): no sube FPS si el procesador va al límite.", kReflections, kReflectionCount, &Settings::reflections, nullptr, -1, 'c'},
+    {"IBL", "Iluminación IBL", "Resolución de la iluminación de entorno. Al momento. SOLO IMAGEN (GPU): no sube FPS si el procesador va al límite.", kIbl, kIblCount, &Settings::ibl, nullptr, -1, 'c'},
+    {"TESELADO", "Teselado", "Relieve por teselado de suelos y muros. Al momento. SOLO IMAGEN (GPU): no sube FPS si el procesador va al límite.", kTess, kTessCount, &Settings::tess, nullptr, -1, 'c'},
+    {"DESVANECER", "Desvanecimiento", "Distancia a la que se desvanecen los objetos. Al momento. SUBE FPS: más corta, menos objetos lejanos que dibujar.", kReflections, kReflectionCount, &Settings::object_fade, nullptr, -1, 'c'},
+    {"FILTRADO16", "Filtrado x16", "Filtrado anisotrópico x16. Al momento. SOLO IMAGEN (GPU): no sube FPS.", nullptr, 0, nullptr, &Settings::af16, -1, 'e'},
+    {"TEXNITIDAS", "Nitidez de texturas", "Texturas nítidas con reescalado. Al momento. SOLO IMAGEN (GPU): no sube FPS.", kTextureSharpness, kTextureSharpnessCount, &Settings::texture_sharpness, nullptr, -1, 'e'},
+    {"NITIDEZAA", "Nitidez del AA", "Nitidez del antialiasing del juego. Al momento. SOLO IMAGEN: no cambia los FPS.", kAaSharp, kAaSharpCount, &Settings::aa_sharp, nullptr, -1, 'c'},
+    {"DESENFOQUE", "Desenfoque de movimiento", "Desenfoque al mover la cámara. Al momento. SOLO IMAGEN (GPU): no sube FPS.", nullptr, 0, nullptr, &Settings::motion_blur, 5},
+    {"BLOOM", "Bloom", "Resplandor alrededor de las luces. Al momento. SOLO IMAGEN (GPU): no sube FPS.", nullptr, 0, nullptr, &Settings::bloom, 3},
+    {"PROFUNDIDAD", "Profundidad de campo", "Desenfoque de lo lejano en escenas. Al momento. SOLO IMAGEN (GPU): no sube FPS.", nullptr, 0, nullptr, &Settings::dof, 7},
+    {"VINETA", "Viñeta", "Bordes oscuros de la imagen. Al momento. SOLO IMAGEN (GPU): no sube FPS.", nullptr, 0, nullptr, &Settings::vignette, 4},
+    {"ADAPTACION", "Adaptación de la vista", "La exposición se adapta a la luz. Al momento. SOLO IMAGEN (GPU): no sube FPS.", nullptr, 0, nullptr, &Settings::eye_adapt, 6},
 };
 
 // ---- (menu-nativo-ui) The game's own render settings behind Sombras, Detalle, Reflejos, Desvanecimiento, Nitidez del AA,
@@ -614,6 +621,13 @@ NRow g_nrows[] = {
 // FUN_00958700 (enum; EIBLResolution table FUN_00950960: Full 0, HalfX 1, HalfY 2, HalfXY 3), in FUN_00944dc0 /
 // FUN_0095c140 / FUN_00920080 / FUN_0094c570 / FUN_00973c70; readers through cfg = [pass+0x68], e.g.
 // r_forceViewportHeightForPixelSizeCalc in FUN_00a11940, r_tessellationFadeOutStart in FUN_00a2a8a0].
+// (boton-aplicar) [Ghidra, every read of [pass+0x68]+off in the eboot] Read per render pass, so live: +0xa00 cascades
+// (FUN_00a13e60 at 0xa13fe2 skips the pass whose index >= it; FUN_00a54c10 at 0xa54c41 sets that many cascade cameras),
+// +0xec sunShadowLightDistance (FUN_009e21d0 at 0x9e22e2), +0x91 contact (FUN_009dffe0), +0xf0 spot (0xa0b2e9, 0xa0c1ed,
+// 0xa10e46), +0x10c ambient (0x9cf314, 0x9d15af), +0x76c IBL (0x9d2ba9..), +0xc54 LOD height (FUN_00a11940 at 0xa11aae),
+// +0xc6c fade (FUN_00a1f600 at 0xa1f6c5), +0x968/+0x994/+0x998 tessellation (FUN_00a2a8a0). +0xd8 sunShadowMaxDistance and
+// +0xdc..+0xe8 the cascade distances: no reader through [pass+0x68] nor through q[eboot+0x26d22f0] (553 uses), nor
+// indexed: not proven live, so the menu says "al cargar otra zona o al reiniciar" for the range in metres.
 // Nothing is written until one of these rows changes in the game's menu; then the whole set is kept (written again
 // when the game puts its own values back at an area load).
 struct Cv {

@@ -683,11 +683,13 @@ inline std::vector<uint8_t> BuildCtxt(std::vector<uint8_t> in, bool spanish) {
 		add += key + ":" + h + "=" + text + "\n";
 	};
 	line(TabHeadingKey(0), spanish ? "REESCALADO" : "PC UPSCALING");
-	line(TabTipKey(0), spanish ? "Reescalador, calidad, resolución 3D, modelo DLSS y frame generation: con \"Aplicar cambios\"." : "Upscaler, quality, 3D resolution, DLSS model and frame generation: with \"Apply\".");
+	// (boton-aplicar) The first row of each tab applies: moved left or right (a press of X cannot reach the port, see
+	// kAplicar in port/ds-menu-nativo.inc).
+	line(TabTipKey(0), spanish ? "Reescalador, calidad, resolución 3D, modelo DLSS y frame generation. Se aplican con la primera fila: izquierda o derecha en \"APLICAR CAMBIOS\"." : "Upscaler, quality, 3D resolution, DLSS model and frame generation. Applied with the first row: left or right on \"APPLY CHANGES\".");
 	line(TabHeadingKey(1), spanish ? "AJUSTES" : "PC SETTINGS");
-	line(TabTipKey(1), spanish ? "Ajustes gráficos del port: se aplican al momento con \"Aplicar cambios\"." : "The port's graphics settings, applied live with \"Apply\".");
+	line(TabTipKey(1), spanish ? "Ajustes gráficos del port. Se aplican con la primera fila: izquierda o derecha en \"APLICAR CAMBIOS\"." : "The port's graphics settings. Applied with the first row: left or right on \"APPLY CHANGES\".");
 	line(TabHeadingKey(2), spanish ? "EFECTOS" : "PC EFFECTS");
-	line(TabTipKey(2), spanish ? "Filtrado, nitidez y efectos del port: se aplican al momento con \"Aplicar cambios\"." : "The port's filtering, sharpness and effects, applied live with \"Apply\".");
+	line(TabTipKey(2), spanish ? "Filtrado, nitidez y efectos del port. Se aplican con la primera fila: izquierda o derecha en \"APLICAR CAMBIOS\"." : "The port's filtering, sharpness and effects. Applied with the first row: left or right on \"APPLY CHANGES\".");
 	for (const auto& r: rows) {
 		line(EntryKey(r), spanish ? r.es : r.en);
 		line(TipKey(r), spanish ? r.tip_es : r.tip_en);
