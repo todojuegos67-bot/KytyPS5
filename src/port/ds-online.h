@@ -67,6 +67,11 @@ struct InvokeState {
 	std::string               id; // "invitar": the invitation's id
 	long long                 points = -1;                // (nivel1) mine (-1: not given)
 	std::map<std::string, long long> levels;               // (nivel1) name -> points of the players listed
+	struct Cup {                                           // (ronda1) a round that ended: its winner(s)
+		std::vector<std::string> winners;
+		long long                points = 0;
+	};
+	std::vector<Cup> cups;
 };
 bool Invoke(const std::string& host_port, const std::string& name, const std::string& password, const std::string& op, const std::string& to,
             const std::string& id, bool yes, InvokeState* state, std::string* error);

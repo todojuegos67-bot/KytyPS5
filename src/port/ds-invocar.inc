@@ -14,6 +14,10 @@ std::mutex                     g_m;
 std::vector<std::string>       g_online;          // in the game now (others)
 std::map<std::string, long long> g_levels;        // (nivel1) their online points
 long long                      g_my_points = -1;  // (nivel1) mine
+// (ronda1) The round's cup: when a summon session ends the server names the winner(s); shown 5 s to everyone in it.
+std::deque<Port::Online::InvokeState::Cup> g_cups;
+std::chrono::steady_clock::time_point      g_cup_start {};
+bool                                       g_cup_on = false;
 std::deque<On::Invitation>     g_inbox;           // invitations waiting for my answer (the first one is shown)
 std::string                    g_sent_id, g_sent_to; // my invitation waiting for an answer
 std::deque<std::array<std::string, 3>> g_ops;     // op, to/id, "1"/"0"
@@ -321,7 +325,37 @@ bool Joining() { // (invocar6) the countdown or the "entrando" card after it
 	std::lock_guard lock(g_m);
 	return g_counting || (g_waiting && std::chrono::steady_clock::now() < g_wait_until);
 }
-bool Visible() { return Enabled() && (g_panel.load() || Prompting() || Joining()); }
+bool CupShowing() { // (ronda1)
+	std::lock_guard lock(g_m);
+	return g_cup_on || !g_cups.empty();
+}
+bool Visible() { return Enabled() && (g_panel.load() || Prompting() || Joining() || CupShowing()); }
+
+// (ronda1) The cup: gold, drawn (bowl, handles, stem, base, a star), with a glow behind.
+void DrawCup(ImDrawList* dl, ImVec2 c, float s, float glow) {
+	const ImU32 gold = IM_COL32(236, 190, 80, 255), dark = IM_COL32(150, 105, 30, 255), lite = IM_COL32(255, 236, 170, 255);
+	for (int k = 6; k >= 1; k--) dl->AddCircleFilled(c, s * (0.9f + 0.12f * k), IM_COL32(255, 210, 110, static_cast<int>(14 * glow)), 48);
+	const ImVec2 b0 {c.x - s * 0.55f, c.y - s * 0.75f}, b1 {c.x + s * 0.55f, c.y - s * 0.75f};
+	dl->PathClear(); // the bowl
+	dl->PathLineTo(b0);
+	dl->PathBezierCubicCurveTo({c.x - s * 0.55f, c.y + s * 0.05f}, {c.x - s * 0.25f, c.y + s * 0.25f}, {c.x, c.y + s * 0.25f}, 16);
+	dl->PathBezierCubicCurveTo({c.x + s * 0.25f, c.y + s * 0.25f}, {c.x + s * 0.55f, c.y + s * 0.05f}, b1, 16);
+	dl->PathFillConvex(gold);
+	dl->AddRectFilled({b0.x - s * 0.04f, b0.y - s * 0.06f}, {b1.x + s * 0.04f, b1.y + s * 0.04f}, dark, s * 0.03f); // the rim
+	dl->AddBezierCubic({b0.x, c.y - s * 0.62f}, {c.x - s * 0.95f, c.y - s * 0.62f}, {c.x - s * 0.95f, c.y - s * 0.05f}, {c.x - s * 0.38f, c.y + s * 0.05f}, gold, s * 0.08f, 20);
+	dl->AddBezierCubic({b1.x, c.y - s * 0.62f}, {c.x + s * 0.95f, c.y - s * 0.62f}, {c.x + s * 0.95f, c.y - s * 0.05f}, {c.x + s * 0.38f, c.y + s * 0.05f}, gold, s * 0.08f, 20);
+	dl->AddRectFilled({c.x - s * 0.07f, c.y + s * 0.22f}, {c.x + s * 0.07f, c.y + s * 0.55f}, dark); // the stem
+	dl->AddRectFilled({c.x - s * 0.38f, c.y + s * 0.55f}, {c.x + s * 0.38f, c.y + s * 0.68f}, gold, s * 0.03f); // the base
+	dl->AddRectFilled({c.x - s * 0.48f, c.y + s * 0.68f}, {c.x + s * 0.48f, c.y + s * 0.8f}, dark, s * 0.03f);
+	// a star on the bowl
+	ImVec2 pts[10];
+	for (int i = 0; i < 10; i++) {
+		const float a = -1.5707963f + i * 0.6283185f, r = (i % 2 == 0 ? 0.2f : 0.09f) * s;
+		pts[i] = {c.x + std::cos(a) * r, c.y - s * 0.32f + std::sin(a) * r};
+	}
+	dl->AddConcavePolyFilled(pts, 10, lite);
+	dl->AddLine({c.x - s * 0.4f, c.y - s * 0.6f}, {c.x - s * 0.3f, c.y - s * 0.05f}, IM_COL32(255, 255, 255, static_cast<int>(90 * glow)), s * 0.04f); // the shine
+}
 
 void Queue(const char* op, const std::string& arg, bool yes) { // (g_m held)
 	g_ops.push_back({op, arg, yes ? "1" : "0"});
@@ -361,6 +395,12 @@ void Start() {
 					g_error.clear();
 					g_online = st.online;
 					g_levels = st.levels; // (nivel1)
+					for (const auto& c: st.cups) { // (ronda1)
+						std::string names;
+						for (const auto& n: c.winners) names += (names.empty() ? "" : ", ") + n;
+						std::printf("[ronda] copa: %s%s con %lld puntos\n", c.winners.size() > 1 ? "empate entre " : "gana ", names.c_str(), c.points);
+						g_cups.push_back(c);
+					}
 					if (st.points >= 0) g_my_points = st.points;
 					g_have_list = true;
 					if (invite) {
@@ -496,6 +536,49 @@ void Card(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float unit) {
 }
 
 void Draw(float width, float height) {
+	if (Enabled()) { // (ronda1) the round's cup: ~5 s, scale and glow in, then it goes
+		std::lock_guard lock(g_m);
+		const auto now = std::chrono::steady_clock::now();
+		if (!g_cup_on && !g_cups.empty()) {
+			g_cup_on    = true;
+			g_cup_start = now;
+		}
+		if (g_cup_on) {
+			const float t = std::chrono::duration<float>(now - g_cup_start).count();
+			if (t > 5.5f) {
+				g_cup_on = false;
+				g_cups.pop_front();
+			} else {
+				const auto& cup  = g_cups.front();
+				const float unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
+				const float in   = std::clamp(t / 0.45f, 0.0f, 1.0f), out = std::clamp((5.5f - t) / 0.5f, 0.0f, 1.0f);
+				const float ease = 1.0f - (1.0f - in) * (1.0f - in) * (1.0f - in);
+				const float pop  = ease * (1.0f + 0.12f * std::sin(std::min(t, 0.9f) * 7.0f) * (1.0f - std::min(t / 0.9f, 1.0f)));
+				const float a    = std::min(in, out), glow = (0.6f + 0.4f * std::sin(t * 4.0f)) * a;
+				auto*       dl   = ImGui::GetForegroundDrawList();
+				ImFont*     f    = g_font_semi != nullptr ? g_font_semi : ImGui::GetFont();
+				const ImVec2 c {width * 0.5f, height * 0.36f};
+				const float  s = 120 * unit * pop;
+				dl->AddRectFilled({0, 0}, {width, height}, IM_COL32(0, 0, 0, static_cast<int>(110 * a)));
+				DrawCup(dl, c, s, glow);
+				const auto text = [&](const std::string& str, float size, float y, ImU32 col) {
+					const ImVec2 sz = f->CalcTextSizeA(size, FLT_MAX, 0, str.c_str());
+					dl->AddText(f, size, {c.x - sz.x * 0.5f + 2, y + 2}, IM_COL32(0, 0, 0, static_cast<int>(200 * a)), str.c_str());
+					dl->AddText(f, size, {c.x - sz.x * 0.5f, y}, col, str.c_str());
+				};
+				const int   alpha = static_cast<int>(255 * a);
+				std::string names;
+				for (const auto& n: cup.winners) names += (names.empty() ? "" : ", ") + n;
+				text(I18n::T("COPA GANADOR RONDA"), std::round(46 * unit), c.y + s * 0.95f, IM_COL32(240, 206, 120, alpha));
+				if (cup.winners.size() > 1) text(I18n::T("EMPATE"), std::round(34 * unit), c.y + s * 0.95f + 56 * unit, IM_COL32(232, 226, 214, alpha));
+				text(names, std::round(38 * unit), c.y + s * 0.95f + (cup.winners.size() > 1 ? 100 : 58) * unit, IM_COL32(255, 255, 255, alpha));
+				char pts[64];
+				std::snprintf(pts, sizeof(pts), "%lld %s", cup.points, I18n::T("pts"));
+				text(pts, std::round(28 * unit), c.y + s * 0.95f + (cup.winners.size() > 1 ? 146 : 104) * unit, IM_COL32(200, 194, 180, alpha));
+				Bump();
+			}
+		}
+	}
 	if (Enabled()) { // (invocar7) the 90 s notices, as the chat's toasts
 		std::lock_guard lock(g_m);
 		while (!g_notices.empty()) {

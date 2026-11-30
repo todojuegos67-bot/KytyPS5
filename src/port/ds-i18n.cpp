@@ -880,6 +880,9 @@ const Row kRows[] = {
 	{{"No (N)", "No (N)", "Não (N)", "Non (N)", "No (N)", "Nein (N)"}},
 	{{"Ha aceptado tu invocación", "Has accepted your summon", "Aceitou sua invocação", "A accepté votre invocation", "Ha accettato la tua evocazione", "Hat deine Herbeirufung angenommen"}},
 	{{"Ha rechazado tu invocación", "Has declined your summon", "Recusou sua invocação", "A refusé votre invocation", "Ha rifiutato la tua evocazione", "Hat deine Herbeirufung abgelehnt"}},
+	// (ronda1) the round's cup
+	{{"COPA GANADOR RONDA", "ROUND WINNER CUP", "TA\xC3\x87" "A VENCEDOR DA RODADA", "COUPE DU VAINQUEUR DE LA MANCHE", "COPPA VINCITORE DEL ROUND", "POKAL RUNDENSIEGER"}},
+	{{"EMPATE", "TIE", "EMPATE", "\xC3\x89" "GALIT\xC3\x89", "PAREGGIO", "UNENTSCHIEDEN"}},
 	// (nivel1) the online level
 	{{"Bronce", "Bronze", "Bronze", "Bronze", "Bronzo", "Bronze"}},
 	{{"Plata", "Silver", "Prata", "Argent", "Argento", "Silber"}},

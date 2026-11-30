@@ -679,6 +679,14 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 				                          e.Get("cuenta") ? e.Get("cuenta")->AsStr() : std::string()});
 		if (const J* i = j.Get("id")) state->id = i->AsStr();
 		if (const J* v = j.Get("puntos")) state->points = v->AsInt(); // (nivel1)
+		if (const J* v = j.Get("copas"); v != nullptr && v->t == J::T::Arr) // (ronda1)
+			for (const auto& c: v->a) {
+				InvokeState::Cup cup;
+				if (const J* w = c.Get("ganadores"); w != nullptr && w->t == J::T::Arr)
+					for (const auto& n: w->a) cup.winners.push_back(n.AsStr());
+				if (const J* pt = c.Get("puntos")) cup.points = pt->AsInt();
+				if (!cup.winners.empty()) state->cups.push_back(cup);
+			}
 		if (const J* v = j.Get("niveles"); v != nullptr && v->t == J::T::Obj)
 			for (const auto& [n, x]: v->o) state->levels[n] = x.AsInt();
 	}

@@ -861,6 +861,72 @@ struct Server {
 	std::map<std::string, double>          inv_seen;      // name -> last "lista" (in the game with F3 on)
 	std::map<std::string, std::array<double, 3>> inv_pos; // (invocar7) host accountId -> where its F3 guests appear
 	J                                      niveles = J::Obj(); // (nivel1) name -> points (niveles.json)
+	// (ronda1) A summon session is a round: from the moment it has 2 JOINED players until one of them leaves (DELETE
+	// members/me: back home, death, the host dies or quits), the session is deleted, or a player stops reaching the
+	// server for 60 s (crash, cut). The [nivel] points each one makes meanwhile are the round's; at the end the server
+	// picks the winner(s) (most points; ties: all of them; nobody scored: no cup) and every player of the round gets
+	// the same cup ("copas" in its next /kyty/invocar answer, once).
+	struct Ronda {
+		std::set<std::string>             quien;  // names
+		std::map<std::string, long long>  puntos; // name -> points in this round
+		double                            t = 0;
+	};
+	std::map<std::string, Ronda>             rondas; // session id -> its round
+	std::map<std::string, std::vector<J>>    copas;  // name -> cups not delivered yet
+	void RondaMiembros(const std::string& sid, J& s) {
+		J* pl = Players(s);
+		if (pl == nullptr) return;
+		std::vector<std::string> in;
+		for (const auto& m: pl->a)
+			if (m.Get("joinState")->AsStr() == "JOINED") {
+				const std::string id = m.Get("accountId")->AsStr();
+				in.push_back(psn.names.count(id) ? psn.names[id] : id);
+			}
+		if (in.size() < 2) return;
+		auto& r = rondas[sid];
+		if (r.t == 0) {
+			r.t = Now();
+			Log("[ronda] empieza en la sesion " + sid);
+		}
+		for (const auto& n: in)
+			if (r.quien.insert(n).second) Log("[ronda] " + sid + ": juega " + n);
+	}
+	void RondaFin(const std::string& sid, const std::string& why) {
+		auto it = rondas.find(sid);
+		if (it == rondas.end()) return;
+		const Ronda r = it->second;
+		rondas.erase(it);
+		long long best = 0;
+		for (const auto& [n, v]: r.puntos) best = std::max(best, v);
+		std::string res;
+		if (best <= 0) {
+			Log("[ronda] " + sid + " acaba (" + why + "): nadie ha puntuado, sin copa");
+			return;
+		}
+		J winners = J::Arr();
+		for (const auto& [n, v]: r.puntos)
+			if (v == best) { winners.Push(J::Str(n)); res += (res.empty() ? "" : ", ") + n; }
+		J cup = J::Obj();
+		cup.Set("ganadores", winners);
+		cup.Set("puntos", J::Int(best));
+		J all = J::Obj();
+		for (const auto& n: r.quien) all.Set(n, J::Int(r.puntos.count(n) ? r.puntos.at(n) : 0));
+		cup.Set("todos", all);
+		for (const auto& n: r.quien) copas[n].push_back(cup);
+		Log("[ronda] " + sid + " acaba (" + why + "): gana " + res + " con " + std::to_string(best) + " puntos");
+	}
+	void RondaBarrer() {
+		std::vector<std::pair<std::string, std::string>> end;
+		for (const auto& [sid, r]: rondas) {
+			if (psn.sessions.count(sid) == 0) { end.push_back({sid, "sesion desaparecida"}); continue; }
+			for (const auto& n: r.quien) {
+				const J* acc = psn.accounts.Get(n);
+				auto     seen = acc ? psn.seen.find(acc->Get("accountId")->AsStr()) : psn.seen.end();
+				if (seen == psn.seen.end() || Now() - seen->second > 60) { end.push_back({sid, n + " sin conexion 60 s"}); break; }
+			}
+		}
+		for (const auto& [sid, why]: end) RondaFin(sid, why);
+	}
 	std::map<std::string, std::string>     inv_sala;      // (invocar6) name -> randomizer sala ("" without it)
 	// (invocar6) guests at once per host: maxPlayers - 1. Ghidra: SosSignMan summon (@0x3fa0c0) compares the phantoms with
 	// FUN_002f1750 (= *(0x27bf378)+0xb34, the session size) and the game's session asks maxPlayers 6 (POST /v1/gameSessions).
@@ -931,6 +997,8 @@ struct Server {
 				const J*        cur = niveles.Get(name);
 				const long long now_pts = (cur ? cur->AsInt() : 0) + pts;
 				niveles.Set(name, J::Int(now_pts));
+				for (auto& [rsid, r]: rondas) // (ronda1) the rounds this player is in
+					if (r.quien.count(name) != 0) r.puntos[name] += pts;
 				store.Save("niveles.json", niveles);
 				Log("nivel: " + name + " +" + std::to_string(pts) + " (" + id.substr(id.find('|') == std::string::npos ? id.size() : id.find('|') + 1) + ") = " + std::to_string(now_pts));
 			}
@@ -980,6 +1048,13 @@ struct Server {
 		out.Set("conectados", on);
 		out.Set("invitaciones", mine_in);
 		out.Set("respuestas", answers);
+		RondaBarrer(); // (ronda1) rounds whose session is gone or whose player left the game
+		if (auto c = copas.find(name); c != copas.end()) { // (ronda1) the cups of the rounds I was in, once
+			J arr = J::Arr();
+			for (auto& x: c->second) arr.Push(x);
+			out.Set("copas", arr);
+			copas.erase(c);
+		}
 		{ // (nivel1) the points: mine and those of the players in the list
 			J lv = J::Obj();
 			for (const auto& n: on.a)
@@ -1158,7 +1233,7 @@ struct Server {
 				return J::Obj();
 			}
 			if (sub.empty() && method == "GET") return View(s, query);
-			if (sub.empty() && method == "DELETE") { psn.sessions.erase(it); *status = 200; return J::Obj(); }
+			if (sub.empty() && method == "DELETE") { RondaFin(sid, "sesion cerrada"); psn.sessions.erase(it); *status = 200; return J::Obj(); }
 			if (sub == "/member/players" && method == "POST") {
 				J* pl = Players(s);
 				const J* in = p.Get("players");
@@ -1173,12 +1248,14 @@ struct Server {
 						J a = J::Obj(); a.Set("accountId", J::Str(id)); added.Push(a);
 						Log("sesion " + sid + ": jugador " + id + " " + np.Get("joinState")->AsStr());
 					}
+				RondaMiembros(sid, s); // (ronda1)
 				J out = J::Obj(); out.Set("players", added); return out;
 			}
 			if ((sub == "/members/me" || sub == "/member/players/me") && method == "DELETE") {
 				if (J* pl = Players(s)) {
 					auto& v = pl->a;
 					v.erase(std::remove_if(v.begin(), v.end(), [&](const J& m) { return m.Get("accountId")->AsStr() == me; }), v.end());
+					RondaFin(sid, "se va " + (psn.names.count(me) ? psn.names[me] : me)); // (ronda1) one of them leaves: the round ends
 					if (v.empty()) psn.sessions.erase(it);
 				}
 				*status = 200;
