@@ -470,7 +470,7 @@ bool PadCaptureFeed(const SDL_Event& e) {
 			return true; // (no stick navigation while it waits)
 		}
 		case SDL_KEYDOWN:
-			if (e.key.keysym.sym == SDLK_F2 || e.key.keysym.sym == SDLK_F1) return false; // (F1/F2 close the menu: the capture ends with it)
+			if (e.key.keysym.sym == SDLK_F1) return false; // (F1 closes the menu: the capture ends with it)
 			if (e.key.keysym.sym == SDLK_ESCAPE && e.key.repeat == 0) PadCaptureEnd("\x1b");
 			return true;
 		case SDL_MOUSEBUTTONDOWN:
@@ -521,9 +521,15 @@ bool OnEvent(const SDL_Event& e) {
 				if (e.key.repeat == 0) MetricsPanel::Toggle();
 				return true;
 			}
-			// (11-22) The menu key is F1 or F2 (both open it); their repeats never reach the game, and neither does F1 (consumed).
+			// (teclas-f2) F1: the port's menu; F2: full screen <-> window (Libs::Graphics::WindowToggleFullscreen, as F11);
+			// F3: the online summon list only (ds-invocar.inc). Their repeats never reach the game.
 			if ((e.key.keysym.sym == SDLK_F1 || e.key.keysym.sym == SDLK_F2) && e.key.repeat != 0) return true;
-			if (e.key.keysym.sym == SDLK_F2 || e.key.keysym.sym == SDLK_F1) {
+			if (e.key.keysym.sym == SDLK_F2) {
+				Libs::Graphics::WindowToggleFullscreen();
+				Bump();
+				return true;
+			}
+			if (e.key.keysym.sym == SDLK_F1) {
 				// (port26) F2: the small in-game menu (show the launcher next time; close the game). Nothing is saved or skipped.
 				if (open && g_trophy_page.exchange(false)) { // (port34) the trophy page: back to the menu
 					g_focus_trophy_btn_request = true;
@@ -3362,8 +3368,8 @@ void DrawConfigurator(float unit, bool in_tab = false) {
 		ImGui::PushTextWrapPos(0.0f);
 		for (const auto& line: g_cfg_why) ImGui::BulletText("%s", line.c_str());
 		ImGui::PopTextWrapPos();
-		ImGui::TextColored(kDim, "%s", I18n::T(g_start_mode ? "Guardado. Se aplica al pulsar JUGAR; en el juego puedes cambiarlo con F2."
-		                               : g_config_mode ? "Después puedes cambiar cualquier opción en el juego con F2."
+		ImGui::TextColored(kDim, "%s", I18n::T(g_start_mode ? "Guardado. Se aplica al pulsar JUGAR; en el juego puedes cambiarlo con F1."
+		                               : g_config_mode ? "Después puedes cambiar cualquier opción en el juego con F1."
 		                                              : "Guardado. Lo marcado \"(requiere reinicio)\" se aplica la próxima vez que inicies el juego."));
 	}
 }
@@ -3726,7 +3732,7 @@ void Draw(float width, float height) {
 						// (10-28b) The launcher before the game (settings.ini menu_inicio; --sin-lanzador skips it once).
 						bool show = s.start_menu;
 						if (CheckRow("Mostrar el lanzador al iniciar", false, show,
-						             "Muestra el lanzador (estas opciones, Optimizar según tu equipo y JUGAR) antes del juego. No: el juego arranca directo; las opciones siguen en F2. \"Demon's Souls.exe\" --lanzador lo muestra una vez."))
+						             "Muestra el lanzador (estas opciones, Optimizar según tu equipo y JUGAR) antes del juego. No: el juego arranca directo; las opciones siguen en F1. \"Demon's Souls.exe\" --lanzador lo muestra una vez."))
 							s.start_menu = show;
 					}
 					// (10-28) Mejoras para equipos de 16 GB de RAM: the launcher's 16 GB profile, on PCs of 20 GB or less.
@@ -3865,7 +3871,7 @@ void Draw(float width, float height) {
 			ImGui::PopFont();
 			ImGui::Separator();
 			ImGui::PushTextWrapPos(0.0f);
-			ImGui::TextUnformatted(g_desc_text.empty() && g_start_mode ? I18n::T("Flechas / cruceta: elegir y cambiar el valor.\nA / Intro: abrir la lista y elegir.\nLB / RB o Q / E (o el desplegable Sección): cambiar de sección.\n\nTodo se guarda en settings.ini y se aplica al pulsar JUGAR. Dentro del juego, F2 abre estas mismas opciones.")
+			ImGui::TextUnformatted(g_desc_text.empty() && g_start_mode ? I18n::T("Flechas / cruceta: elegir y cambiar el valor.\nA / Intro: abrir la lista y elegir.\nLB / RB o Q / E (o el desplegable Sección): cambiar de sección.\n\nTodo se guarda en settings.ini y se aplica al pulsar JUGAR. Dentro del juego, F1 abre estas mismas opciones.")
 			                       : g_desc_text.empty() ? I18n::T("Flechas / cruceta: elegir y cambiar el valor.\nA / Intro: abrir la lista y elegir.\nLB / RB o Q / E (o el desplegable Sección): cambiar de sección.\nB / Esc: volver al juego.\n\n(requiere reinicio): se guarda ya y se aplica en el próximo inicio. El resto se aplica al momento.")
 			                                           : g_desc_text.c_str());
 			ImGui::PopTextWrapPos();
@@ -3903,7 +3909,7 @@ void Draw(float width, float height) {
 			}
 		}
 		DrawShaderBlock(unit);
-		ImGui::TextColored(kDim, "%s", g_status.empty() ? I18n::T("Los cambios se aplican al pulsar JUGAR (sin reiniciar). F2 dentro del juego: opciones en vivo.") : I18n::T(g_status.c_str()));
+		ImGui::TextColored(kDim, "%s", g_status.empty() ? I18n::T("Los cambios se aplican al pulsar JUGAR (sin reiniciar). F1 dentro del juego: opciones en vivo.") : I18n::T(g_status.c_str()));
 		const float bw = 300 * unit, bh = 60 * unit;
 		const auto  v  = Precompile::State();
 		if (ImGui::Button(I18n::T(v.running && !v.playable ? "JUGAR (sin esperar)" : "JUGAR"), {bw, bh})) {
@@ -3949,7 +3955,7 @@ void Draw(float width, float height) {
 				Save();
 			}
 			if (ImGui::IsItemHovered())
-				TipText("El juego arrancará directo. Para volver a verlo: F2 > Sistema > Mostrar el lanzador al iniciar, o \"Demon's Souls.exe\" --lanzador.");
+				TipText("El juego arrancará directo. Para volver a verlo: F1 > Sistema > Mostrar el lanzador al iniciar, o \"Demon's Souls.exe\" --lanzador.");
 		}
 	} else {
 	const bool needs = NeedsRestartLive(g_rt.launched, s);
@@ -5199,7 +5205,7 @@ void LauncherControls(Settings& s) {
 		const float y = RowY();
 		ImGui::SetCursorScreenPos({g_lbox.at.x + U(12), y + U(4)});
 		ImGui::PushTextWrapPos(g_lbox.at.x + g_lbox.w - U(12) - ImGui::GetWindowPos().x);
-		ImGui::TextColored(kDimL, "%s", I18n::T("En el juego: F2 guardar y salir (o R3 + OPTIONS).  F7: soltar o capturar el ratón.  F8: métricas.  F11 / Alt+Intro: pantalla completa."));
+		ImGui::TextColored(kDimL, "%s", I18n::T("En el juego: F1 guardar y salir (o R3 + OPTIONS).  F7: soltar o capturar el ratón.  F8: métricas.  F2 / F11 / Alt+Intro: pantalla completa."));
 		ImGui::PopTextWrapPos();
 		ImGui::Dummy({0, U(4)});
 	}
@@ -5370,7 +5376,7 @@ void LauncherAjustes(Settings& s) {
 		}
 	}
 	LCheckRow("Copia de las partidas al arrancar", s.backup_saves, "Copia _SaveData en _SaveData-copias cada vez que pulsas JUGAR.");
-	// (ds-pc-port37) "Continuar donde lo dejé (F2)" removed (the owner asked).
+	// (ds-pc-port37) "Continuar donde lo dejé (F1)" removed (the owner asked).
 	{
 		const float y = RowY();
 		ImGui::SetCursorScreenPos({g_lbox.at.x + U(12), y + U(2)});
@@ -6366,7 +6372,7 @@ void DrawNoCheats(float width, float height) {
 		const bool hov     = ImGui::IsItemHovered();
 		if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 		const float hot = Anim::Hot(ImGui::GetItemID(), hov || ImGui::IsItemFocused() || on);
-		Tip("Oculta y desactiva todos los trucos del men\xC3\xBA F2 (armas, objetos, almas, nivel...). \xC3\x9Atil para jugar limpio online.");
+		Tip("Oculta y desactiva todos los trucos del men\xC3\xBA F1 (armas, objetos, almas, nivel...). \xC3\x9Atil para jugar limpio online.");
 		if (clicked) {
 			// Same save as the old NoCheatsBlock, only toggling instead of reading a checkbox.
 			const bool now = !g_saved.no_cheats;
@@ -6941,12 +6947,12 @@ void DrawLauncher(float width, float height) {
 	if (!when.empty()) {
 		const float wy = RowY();
 		char        line[256];
-		std::snprintf(line, sizeof(line), I18n::T("Partida guardada con F2 el %s: JUGAR continúa allí."), when.c_str());
+		std::snprintf(line, sizeof(line), I18n::T("Partida guardada con F1 el %s: JUGAR continúa allí."), when.c_str());
 		ImGui::SetCursorScreenPos({g_lbox.at.x, wy});
 		ImGui::PushFont(g_font_semi, U(14));
 		ImGui::TextColored(kGoldL, "%s", line);
 		ImGui::PopFont();
-		Tip("En el juego, F2 (o R3 + OPTIONS) guarda y cierra. Con esto marcado, JUGAR pasa solo la pantalla de título y carga la partida en el sitio donde pulsaste F2.");
+		Tip("En el juego, F1 (o R3 + OPTIONS) guarda y cierra. Con esto marcado, JUGAR pasa solo la pantalla de título y carga la partida en el sitio donde pulsaste F1.");
 		RowEnd(wy, 26);
 	}
 	{
@@ -7587,7 +7593,7 @@ bool Draw(float width, float height, float unit) {
 	const float foot_h = 46.0f * u;
 	{
 		const float y    = py0 + ph - foot_h;
-		const char* hint = I18n::T("L1/R1 o Q/E: filtro   \xC2\xB7   Y o Tab: orden   \xC2\xB7   B, Esc o F2: volver");
+		const char* hint = I18n::T("L1/R1 o Q/E: filtro   \xC2\xB7   Y o Tab: orden   \xC2\xB7   B, Esc o F1: volver");
 		const char* vb   = I18n::T("Volver");
 		const float vw   = body->CalcTextSizeA(18.0f * u, FLT_MAX, 0.0f, vb).x + 40.0f * u;
 		const ImVec2 v0 {px0 + pad, y + 6 * u}, v1 {px0 + pad + vw, y + foot_h - 10 * u};
@@ -10938,7 +10944,7 @@ void DrawInGameMenu(float width, float height, bool closing = false) {
 #endif
 	}
 	ImGui::PopStyleVar();
-	ImGui::TextDisabled("%s", I18n::T("F2 o Esc: volver al juego"));
+	ImGui::TextDisabled("%s", I18n::T("F1 o Esc: volver al juego"));
 	if (!closing) KeepFocus::After(0);
 	{
 		// (perfopts-1107) Under the contents: the carved stone panel and the gliding highlight; while opening or closing,
