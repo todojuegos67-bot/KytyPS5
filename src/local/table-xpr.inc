@@ -360,16 +360,7 @@ struct RenderExecutor::TableXpr {
 		const Buffer*           owner_buffer = nullptr;
 		uint64_t                tick = 0, registration = 0, obtain_epoch = 0, cpu_epoch = 0;
 	};
-	// (escritos-grande) KYTY_ESCRITOS_GRANDE=1 (off by default): 8192 entries in use instead of 1024. Log
-	// 20261130-033105-388 (heaviest view, standing): 4364 written V#s a frame over 1024 entries, 517 a frame thrown
-	// out while live in the same tick ("expulsadas vivas") -> each redone through range_of + ObtainBuffer.
-	static constexpr size_t                WrittenEntries = 8192;
-	static inline const size_t             written_mask = [] {
-		const char* v = std::getenv("KYTY_ESCRITOS_GRANDE");
-		const bool  on = v != nullptr && v[0] == '1';
-		std::printf("[escritos-grande] KYTY_ESCRITOS_GRANDE=%d: %d entradas de V#s escritos\n", on ? 1 : 0, on ? 8192 : 1024);
-		return on ? WrittenEntries - 1 : size_t {1023};
-	}();
+	static constexpr size_t                WrittenEntries = 1024;
 	std::array<WrittenRange, WrittenEntries> written;
 	// (trad1b, KYTY_TRAD1; local/trad1.h) A written range's last full ObtainBuffer (the main executor, no speculation,
 	// unformatted), keyed by the range itself (its clamped address and size: what ObtainBuffer is asked), not by the
@@ -2182,7 +2173,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				if (block_stats) ++LiveCensus::g_table_blocks[0];
 				BloquesSub::Timer sub_timer(BloquesSub::YWritten); // (bloques-sub)
 				if (Techo::On()) BloquesSub::Count(BloquesSub::NWritten);
-				auto& proof = table.written[XXH3_64bits(words4.data(), sizeof(words4)) & TableXpr::written_mask];
+				auto& proof = table.written[XXH3_64bits(words4.data(), sizeof(words4)) & (TableXpr::WrittenEntries - 1)];
 				if (proof.special != table.special_generation || proof.words != words4) {
 					if (Techo::On()) {
 						BloquesSub::Count(BloquesSub::NResets);
