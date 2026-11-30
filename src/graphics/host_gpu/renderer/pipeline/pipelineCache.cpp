@@ -5400,6 +5400,28 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	// Reused per thread: every dispatch prepares one (its user data was a new vector each time).
 	thread_local ShaderParams params;
 	PrepareProgramInto(regs, sh, input_info, params);
+	// [cara-amd] Demon's Souls: the face of the character is composed at load and compressed to BC3/BC7 by two table-mode
+	// compute programs (textureCache.cpp, BlockTexelRefusal). Only AMD GPUs drew it black, and FMT-AMD's simulation of every
+	// other AMD-only translation difference on an NVIDIA GPU did not (logs 20261130-030534/030914/041846). What remains is
+	// the native wave64 (64-lane subgroups, RDNA3/4) those two run with there: here they get the 32-lane emulation every
+	// NVIDIA GPU runs them with (its own key: shader.cpp puts host_subgroup_size in it; shaders.cpp then requires 32).
+	// Nothing changes where wave64 is already emulated (NVIDIA, RDNA2). KYTY_CARA_AMD=0: native wave64 as before.
+	if (input_info.host_subgroup_size == 64u && (params.hash == 0x55d35da67c9a387aull || params.hash == 0xb59223a986bb112eull)) {
+		static const bool cara_amd = [] {
+			const char* v = std::getenv("KYTY_CARA_AMD");
+			return v == nullptr || v[0] == '\0' || v[0] != '0';
+		}();
+		static std::atomic<uint32_t> cara_said {0};
+		const uint32_t bit = params.hash == 0x55d35da67c9a387aull ? 1u : 2u;
+		if (cara_amd) input_info.host_subgroup_size = 32u;
+		if ((cara_said.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+			std::printf("[cara-amd] cs=%016llx: %s\n", static_cast<unsigned long long>(params.hash),
+			            cara_amd ? "wave64 emulado en subgrupos de 32 (como NVIDIA), no nativo"
+			                     : "wave64 nativo (KYTY_CARA_AMD=0)");
+			LOGF("[cara-amd] cs=%016llx: %s\n", static_cast<unsigned long long>(params.hash),
+			     cara_amd ? "wave64 emulated on 32-lane subgroups" : "native wave64 (KYTY_CARA_AMD=0)");
+		}
+	}
 	Common::LockGuard lock(m_mutex);
 	// With KYTY_PAINT_LIVE: each compute program's guest address and hash, once (the live groups
 	// name addresses; KYTY_SHADER_DUMP_ONLY takes hashes).
