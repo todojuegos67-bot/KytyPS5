@@ -614,9 +614,11 @@ NRow g_nrows[] = {
     {"FRAMEGEN", "Frame generation", "Apagar / encender la generación de fotogramas y su multiplicador. Al momento (la que se lanzó). Sube los FPS que ves aunque el procesador vaya al límite, no los del juego.", kFgOnOff, 2, nullptr, nullptr, -1, 'g'},
     {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS: fija la resolución 3D sobre tu Resolución de pantalla. Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
     {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco). SOLO IMAGEN / memoria de vídeo: no sube FPS.", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
-    {"SOMBRAS", "Sombras", "SUBE FPS (menos pasadas de sombra en el procesador). Al momento: cascadas del sol (Bajo = 1, se van las sombras lejanas; Muy bajo = 0, sin sombras del sol), sombras de focos, de contacto y de ambiente. El alcance en metros: al cargar otra zona o al reiniciar.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
-    {"DISTANCIA", "Distancia", "SUBE FPS si el procesador va justo. Al momento: los modelos lejanos pasan antes a versiones simples (Bajo = como una imagen de 480 líneas: lo lejano pierde detalle a la vista).", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
-    {"DETALLE", "Detalle", "SUBE FPS (cascadas de sombra). Al momento: cascadas, iluminación de entorno y relieve. El alcance de las sombras en metros: al cargar otra zona o al reiniciar.", kDetails, kDetailCount, &Settings::detail, nullptr, -1, 'c'},
+    {"SOMBRAS", "Sombras cercanas", "Las 2 cascadas cercanas del sol (Máximo = las del juego: hasta 6,5 y 20 m; Bajo: 4 y 12 m, sin sombras de focos ni de ambiente; Muy bajo: casi sin sombras). Al momento. Lo lejano va en Sombras lejanas.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
+    {"SOMBRASLEJ", "Sombras lejanas", "Hasta dónde llegan las sombras del sol (cascadas 2 y 3). De serie: 60 y 250 m. Extremo 160 / 700 m, Ultra 100 / 400, Alto 60 / 250, Medio 45 / 160, Bajo 35 / 100 (más FPS: menos objetos en las cascadas lejanas). Al momento.", kFarLevels, kFarLevelCount, &Settings::shadows_far, nullptr, -1, 'c'},
+    {"DISTANCIA", "Distancia de dibujado cercana", "SUBE FPS si el procesador va justo. Al momento: el detalle de los modelos (LOD); a menos nivel pasan antes a versiones simples (Bajo = como una imagen de 480 líneas). Lo lejano va en Distancia de dibujado lejana.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
+    {"DISTANCIALEJ", "Distancia de dibujado lejana", "Cuánto tardan en desaparecer los objetos lejanos (franja de fundido). De serie: 15 m. Extremo 60, Ultra 35, Alto 15, Medio 10, Bajo 6 (más FPS: menos objetos lejanos). Al momento. Manda sobre Desvanecimiento.", kFarLevels, kFarLevelCount, &Settings::draw_far, nullptr, -1, 'c'},
+    {"DETALLE", "Detalle", "SUBE FPS (cascadas de sombra). Al momento: cascadas, iluminación de entorno y relieve. El alcance de las sombras va en Sombras cercanas y lejanas.", kDetails, kDetailCount, &Settings::detail, nullptr, -1, 'c'},
     {"REFLEJOS", "Reflejos", "Reflejos del propio juego. Al momento. SOLO IMAGEN (GPU): no sube FPS si el procesador va al límite.", kReflections, kReflectionCount, &Settings::reflections, nullptr, -1, 'c'},
     {"IBL", "Iluminación IBL", "Resolución de la iluminación de entorno. Al momento. SOLO IMAGEN (GPU): no sube FPS si el procesador va al límite.", kIbl, kIblCount, &Settings::ibl, nullptr, -1, 'c'},
     {"TESELADO", "Teselado", "Relieve por teselado de suelos y muros. Al momento. SOLO IMAGEN (GPU): no sube FPS si el procesador va al límite.", kTess, kTessCount, &Settings::tess, nullptr, -1, 'c'},
@@ -645,6 +647,9 @@ NRow g_nrows[] = {
 // +0xc6c fade (FUN_00a1f600 at 0xa1f6c5), +0x968/+0x994/+0x998 tessellation (FUN_00a2a8a0). +0xd8 sunShadowMaxDistance and
 // +0xdc..+0xe8 the cascade distances: no reader through [pass+0x68] nor through q[eboot+0x26d22f0] (553 uses), nor
 // indexed: not proven live, so the menu says "al cargar otra zona o al reiniciar" for the range in metres.
+// (sombras-lejanas) They ARE read every frame, through the view: FUN_009e15c0 (from FUN_00ab1acb at 0xab1c80) reads
+// [param_2+0x68]+0xd8 and +0xdc..+0xe8 for the 4 cascade ends (ds-settings.cpp SunCascades); the fixed line below now holds
+// the game's own values (render-config init FUN_00944bc0: 250 / 2.6 / 8 / 24 / 100 / 900).
 // Nothing is written until one of these rows changes in the game's menu; then the whole set is kept (written again
 // when the game puts its own values back at an area load).
 struct Cv {
@@ -745,8 +750,9 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 	// "de serie" levels (ds-settings.cpp kGameSettings notes).
 	std::map<std::string, std::string> fixed;
 	CvAddLine(&fixed, "r_ssrEnableOverrides=false;r_fadeOutInstanceOverDistance=15;r_aaSharpenStrengthStatic=2.5;r_aaSharpenStrengthMotion=2.5;"
-	                  "r_aaHistorySharpeningStrength=0.8;r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=250;sunShadowCascadeDistance0=40;"
-	                  "sunShadowCascadeDistance1=250;r_contactShadowsEnabled=true;r_enableAmbientShadowing=true;r_forceViewportHeightForPixelSizeCalc=-1;"
+	                  "r_aaHistorySharpeningStrength=0.8;r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=250;sunShadowCascadeDistance0=2.6;"
+	                  "sunShadowCascadeDistance1=8;sunShadowCascadeDistance2=24;sunShadowCascadeDistance3=100;sunShadowLightDistance=900;"
+	                  "r_contactShadowsEnabled=true;r_enableAmbientShadowing=true;r_forceViewportHeightForPixelSizeCalc=-1;"
 	                  "r_enableSpotShadows=true;r_tessellationEnable=true;r_tessellationDisplacementScale=1.0");
 	static std::set<std::string> told;
 	if (g_boot_ok) {

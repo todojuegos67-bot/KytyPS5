@@ -86,6 +86,9 @@ extern const char* const kShadowsMuyBajo =
     "r_virtualGeometryNumShadowCascades=0;sunShadowMaxDistance=5;sunShadowCascadeDistance0=5;sunShadowCascadeDistance1=5;"
     "sunShadowCascadeDistance2=5;sunShadowCascadeDistance3=5;sunShadowLightDistance=1000;r_enableAmbientShadowing=false;"
     "r_enableSpotShadows=false;r_contactShadowsEnabled=false";
+// (sombras-lejanas) De serie (empty: nothing written, the game's own) first; then the five levels.
+const Choice kFarLevels[] = {{"", "De serie"}, {"extremo", "Extremo"}, {"ultra", "Ultra"}, {"alto", "Alto"}, {"medio", "Medio"}, {"bajo", "Bajo"}};
+const int    kFarLevelCount = 6;
 const Choice kIbl[] = {{"baja", "Baja"}, {"mitad", "Media"}, {"completa", "Alta"}}; // EIBLResolution HalfXY 3, HalfX 1, Full 0
 const int    kIblCount = 3;
 // (calidad-general) + the PS4 consoles' own (the game's renderconfig_ps4_neo / ps4_base): PS4 Pro 5 / 0.05 / 9 / 3,
@@ -396,7 +399,9 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("sombra_rincones", s->corner_shadow);
 	str("modo_souls", s->souls_mode);
 	boo("optimizacion_8gb", s->gpu8);
-	str("sombras", s->shadows);
+	str("sombras", s->shadows); // (sombras-lejanas) the old key is Sombras cercanas
+	str("sombras_lejanas", s->shadows_far);
+	str("distancia_lejana", s->draw_far);
 	str("detalle", s->detail);
 	str("reflejos", s->reflections);
 	str("distancia_objetos", s->object_fade);
@@ -603,10 +608,14 @@ std::string SettingsText(const Settings& s) {
 	  << "optimizacion_8gb=" << b(s.gpu8) << "\n"
 	  << "; Texturas: 0 (Máximo), h (Alto), 1 (Medio, mitad), 2 (Bajo, un cuarto)\n"
 	  << "reducir_texturas=" << s.texture_reduce << "\n"
-	  << "; Distancia de dibujado: standard (Máximo, el juego tal cual), high (Alto), low (Medio), lowest (Bajo)\n"
+	  << "; Distancia de dibujado cercana (detalle de los modelos, LOD): standard (Máximo, el juego tal cual), high (Alto), low (Medio), lowest (Bajo)\n"
 	  << "calidad=" << s.quality << "\n"
-	  << "; Sombras: máximo (las del juego), alto (sol hasta 190 m), medio (125 m), bajo (60 m, sin focos ni ambientales)\n"
+	  << "; Sombras cercanas (cascadas 0 y 1 del sol): máximo (las del juego, 6,5 / 20 m), alto, medio, optimizado, bajo (sin focos ni ambientales), muy-bajo\n"
 	  << "sombras=" << s.shadows << "\n"
+	  << "; Sombras lejanas (cascadas 2 y 3 del sol): vacio = de serie (60 / 250 m), extremo, ultra, alto, medio, bajo\n"
+	  << "sombras_lejanas=" << s.shadows_far << "\n"
+	  << "; Distancia de dibujado lejana (fundido de los objetos lejanos): vacio = de serie, extremo, ultra, alto, medio, bajo\n"
+	  << "distancia_lejana=" << s.draw_far << "\n"
 	  << "; Detalle del juego: ultra, muy-alto (cine), alto (rendimiento de PS5), normal, bajo (teselado, cascadas, luz)\n"
 	  << "detalle=" << s.detail << "\n"
 	  << "; Reflejos del juego (SSR): ultra, alto (PS5), normal, bajo\n"
@@ -867,6 +876,59 @@ int LauncherRenderHeight(const std::string& upscaler, double ratio, int out_h, b
 	return r > 0 ? static_cast<int>(std::lround(out_h / r)) : out_h;
 }
 
+// (sombras-lejanas) [Ghidra projelf_par1] The sun cascades. CascadedShadows FUN_00a11220 draws 4 cascades every frame
+// (RenderShadowCascade FUN_00a13650 -> FUN_00a13e60 for i = 3, 2, 1, 0: lists 0xab57d0 buckets 0/1/3, XPR FUN_00ab6080
+// passes i and i+4; only the VirtualGeometry pass FUN_00a57af0 is limited to i < r_virtualGeometryNumShadowCascades
+// cfg+0xa00). The ends are computed EVERY FRAME in FUN_009e15c0 (called by the view setup FUN_00ab1acb at 0xab1c80, the
+// one gated by r_enableCascadeShadows cfg+0xcd): with k = 1 (below the expected shadow FOV) and M = sunShadowMaxDistance
+// (cfg+0xd8), end_i = k * M * sunShadowCascadeDistance_i / sunShadowCascadeDistance3 (cfg+0xdc, 0xe0, 0xe4, 0xe8; the last
+// = M), start_{i+1} = end_i - 1 / 2 / 4 m (DAT_024f5e00, DAT_0237e00c); each cascade camera FUN_009e21d0 (x4 from
+// 0x9e213a..0x9e2195) sits sunShadowLightDistance (cfg+0xec) back. So the "distances" are ratios of the 4th, not metres:
+// the game's own (render-config init FUN_00944bc0: 42 / 250 / 2.6 / 8 / 24 / 100 / 900 at cfg+0xd4..0xec) give the
+// cascades 0-6.5, 5.5-20, 18-60 and 56-250 m. The old levels (Max 250, 0 = 40, 1 = 250 with 2 / 3 left at 24 / 100) gave
+// 0-100, 99-625, 623-60 (empty, inverted) and 56-250 m. Everything here is read every frame: it applies at once.
+// Sombras cercanas (Settings::shadows) sets the ends of cascades 0 and 1, Sombras lejanas those of 2 and 3 (and the
+// light distance); written as M = end 3, distance3 = 100 and distance_i = 100 * end_i / end 3 (convar range 0..1000,
+// FUN_009260b0 in FUN_00944dc0). Both at the game's values: no sun distance is written (Detalle's are dropped).
+std::string SunCascades(const Settings& s, const std::string& line) {
+	static const char* const keys[] = {"sunShadowMaxDistance", "sunShadowCascadeDistance0", "sunShadowCascadeDistance1",
+	                                   "sunShadowCascadeDistance2", "sunShadowCascadeDistance3", "sunShadowLightDistance"};
+	std::string out;
+	size_t      at = 0;
+	while (at < line.size()) { // (the line without its sun distances)
+		const size_t end = std::min(line.find(';', at), line.size());
+		const auto   kv  = line.substr(at, end - at);
+		at               = end + 1;
+		bool sun         = false;
+		for (const char* k: keys)
+			if (kv.rfind(std::string(k) + "=", 0) == 0) sun = true;
+		if (!sun && !kv.empty()) out += (out.empty() ? "" : ";") + kv;
+	}
+	struct Near { const char* id; float c0, c1; };
+	static const Near near_levels[] = {{"alto", 6.0f, 18.0f}, {"medio", 5.0f, 15.0f}, {"optimizado", 4.5f, 13.0f}, {"bajo", 4.0f, 12.0f}};
+	struct Far { const char* id; float c2, c3, light; };
+	static const Far far_levels[] = {{"extremo", 160.0f, 700.0f, 1000.0f}, {"ultra", 100.0f, 400.0f, 1000.0f}, {"alto", 60.0f, 250.0f, 0.0f},
+	                                 {"medio", 45.0f, 160.0f, 0.0f},       {"bajo", 35.0f, 100.0f, 0.0f}};
+	float c[4]  = {6.5f, 20.0f, 60.0f, 250.0f}; // (the game's)
+	float light = 0.0f;
+	bool  own   = true;
+	for (const auto& n: near_levels)
+		if (s.shadows == n.id) { c[0] = n.c0; c[1] = n.c1; own = false; }
+	for (const auto& f: far_levels)
+		if (s.shadows_far == f.id) { c[2] = f.c2; c[3] = f.c3; light = f.light; own = false; }
+	if (own) return out;
+	c[2] = std::max(c[2], c[1] * 1.5f);
+	c[3] = std::min(1000.0f, std::max(c[3], c[2] * 1.5f));
+	char b[256];
+	std::snprintf(b, sizeof(b), "sunShadowMaxDistance=%.4g;sunShadowCascadeDistance0=%.4g;sunShadowCascadeDistance1=%.4g;"
+	              "sunShadowCascadeDistance2=%.4g;sunShadowCascadeDistance3=100",
+	              static_cast<double>(c[3]), static_cast<double>(100.0f * c[0] / c[3]), static_cast<double>(100.0f * c[1] / c[3]),
+	              static_cast<double>(100.0f * c[2] / c[3]));
+	out += (out.empty() ? "" : ";") + std::string(b);
+	if (light > 0.0f) out += ";sunShadowLightDistance=" + std::to_string(static_cast<int>(light));
+	return out;
+}
+
 std::string LevelConvarsMain(const Settings& s) {
 	std::string out;
 	const auto  add = [&](const std::string& v) {
@@ -914,13 +976,19 @@ std::string LevelConvarsMain(const Settings& s) {
 		    {"bajo", "r_virtualGeometryNumShadowCascades=1;sunShadowMaxDistance=125;sunShadowCascadeDistance0=125;r_iblResolution=HalfResX;"
 		             "r_tessellationDensity=4.0;r_tessellationSmallestEdgeLength=0.08;r_tessellationFadeOutStart=6.0;r_tessellationFadeOutRange=2.0"}};
 	if (auto it = details.find(s.detail); it != details.end()) add(it->second);
+	// (sombras-lejanas) Sombras = Sombras cercanas: its sun distances go through SunCascades below; here only the rest.
 	static const std::map<std::string, std::string> shadows = {
-		    {"alto", "sunShadowMaxDistance=190;sunShadowLightDistance=1000"},
-		    {"medio", "sunShadowMaxDistance=125;sunShadowLightDistance=1000"},
-		    {"optimizado", "sunShadowMaxDistance=90;sunShadowLightDistance=1000;r_enableAmbientShadowing=false"},
-		    {"bajo", "sunShadowMaxDistance=60;sunShadowLightDistance=1000;r_enableAmbientShadowing=false;r_enableSpotShadows=false"},
+		    {"optimizado", "r_enableAmbientShadowing=false"},
+		    {"bajo", "r_enableAmbientShadowing=false;r_enableSpotShadows=false"},
 		    {"muy-bajo", kShadowsMuyBajo}};
 	if (auto it = shadows.find(s.shadows); it != shadows.end()) add(it->second);
+	if (s.shadows != "muy-bajo") out = SunCascades(s, out);
+	// (sombras-lejanas) Distancia de dibujado lejana: the fade band of distant objects, after Desvanecimiento (it wins).
+	static const std::map<std::string, std::string> draw_far = {
+		    {"extremo", "r_fadeOutInstanceOverDistance=60"}, {"ultra", "r_fadeOutInstanceOverDistance=35"},
+		    {"alto", "r_fadeOutInstanceOverDistance=15"},    {"medio", "r_fadeOutInstanceOverDistance=10"},
+		    {"bajo", "r_fadeOutInstanceOverDistance=6"}};
+	if (auto it = draw_far.find(s.draw_far); it != draw_far.end()) add(it->second);
 	return out;
 }
 
@@ -1945,6 +2013,7 @@ bool NeedsRestart(const Settings& l, const Settings& n) {
 	       l.unlock_fps != n.unlock_fps || l.aspect_fit != n.aspect_fit || l.aspect != n.aspect || l.res != n.res ||
 	       l.dlss_preset != n.dlss_preset || l.framegen != n.framegen || l.souls_mode != n.souls_mode ||
 	       l.antilag_mode != n.antilag_mode || l.antilag_dlssg != n.antilag_dlssg || l.shadows != n.shadows ||
+	       l.shadows_far != n.shadows_far || l.draw_far != n.draw_far ||
 	       l.detail != n.detail || l.reflections != n.reflections || l.object_fade != n.object_fade || l.aa_sharp != n.aa_sharp ||
 	       l.shadow_edges != n.shadow_edges || l.corner_shadow != n.corner_shadow || l.rt_reflections != n.rt_reflections ||
 	       l.rt_sun != n.rt_sun || l.rt_fog != n.rt_fog || LampLevel(l) != LampLevel(n) || l.rt_metal != n.rt_metal ||

@@ -13,6 +13,7 @@
 #include "device-fault.h"
 #endif
 #include "live-trace-gpu.h"
+#include "local/sombras-cascadas.h" // (sombras-lejanas, KYTY_SOMBRAS_CASCADAS=1)
 #include "local-platform.h"
 #include "lane-sync.h"
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
@@ -234,6 +235,7 @@ void CommandScheduler::CompleteDispatch() {
 // translated. Whole, the GPU idled through its translation (3-4.5 ms for the big passes) and ran it after, late into the
 // next frame, where the next frame's culling readbacks waited for it.
 void CommandScheduler::CompleteDraws(uint32_t draws) {
+	SombrasCascadas::OnDraws(draws); // (sombras-lejanas: the draws of the cascade in progress; off: one load)
 	if (t_recorder == nullptr && FlushedDeferred(draws)) return;
 	const auto batch = kyty_local_draw_batch.load(std::memory_order_relaxed);
 	if (t_recorder != nullptr || batch == 0 || (m_recorded_draws += draws) < batch) {

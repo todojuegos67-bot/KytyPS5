@@ -108,6 +108,10 @@ const Row kRows[] = {
 	{{"Texturas (nitidez)", "Textures (sharpness)", "Texturas (nitidez)", "Textures (nettet\xC3\xA9)", "Texture (nitidezza)", "Texturen (Sch\xC3\xA4rfe)"}},
 	{{"Distancia", "Draw distance", "Dist\xC3\xA2ncia", "Distance", "Distanza", "Sichtweite"}},
 	{{"Sombras", "Shadows", "Sombras", "Ombres", "Ombre", "Schatten"}},
+	{{"Sombras cercanas", "Near shadows", "Sombras pr\xC3\xB3ximas", "Ombres proches", "Ombre vicine", "Nahe Schatten"}},
+	{{"Sombras lejanas", "Far shadows", "Sombras distantes", "Ombres lointaines", "Ombre lontane", "Ferne Schatten"}},
+	{{"Distancia de dibujado cercana", "Near draw distance", "Dist\xC3\xA2ncia de desenho pr\xC3\xB3xima", "Distance d'affichage proche", "Distanza visiva vicina", "Nahe Sichtweite"}},
+	{{"Distancia de dibujado lejana", "Far draw distance", "Dist\xC3\xA2ncia de desenho distante", "Distance d'affichage lointaine", "Distanza visiva lontana", "Ferne Sichtweite"}},
 	{{"Detalle", "Detail", "Detalhe", "D\xC3\xA9tail", "Dettaglio", "Detail"}},
 	{{"Reflejos", "Reflections", "Reflexos", "R\xC3\xA9" "flexions", "Riflessi", "Spiegelungen"}},
 	{{"Desvanecido objetos", "Object fade", "Desvanecimento de objetos", "Fondu des objets", "Dissolvenza oggetti", "Objekt-Ausblendung"}},
@@ -421,6 +425,7 @@ const Row kRows[] = {
 	{{"H\xC3\xAD" "brido", "Hybrid", "H\xC3\xAD" "brido", "Hybride", "Ibrido", "Hybrid"}},
 	{{"Media", "Medium", "M\xC3\xA9" "dia", "Moyenne", "Media", "Mittel"}},
 	{{"Extremo", "Extreme", "Extremo", "Extr\xC3\xAAme", "Estremo", "Extrem"}},
+	{{"De serie", "Default", "Padr\xC3\xA3o", "Par d\xC3\xA9" "faut", "Predefinito", "Standard"}},
 	// (ds-pc-port8) The launcher and F2 (save and quit).
 	{{"Resoluci\xC3\xB3n", "Resolution", "Resolu\xC3\xA7\xC3\xA3o", "R\xC3\xA9solution", "Risoluzione", "Aufl\xC3\xB6sung"}},
 	{{"Escritorio", "Desktop", "\xC3\x81rea de trabalho", "Bureau", "Desktop", "Desktop"}},
