@@ -80,6 +80,9 @@ inline void EmitSpinThunk(Xbyak::CodeGenerator& c, const void* backoff) {
 	c.sub(rsp, 520);
 	constexpr uint8_t save_fp[] {0x48, 0x0f, 0xae, 0x04, 0x24}; // FXSAVE64 [rsp]
 	c.db(save_fp, sizeof(save_fp));
+	// (backoff-adapt) First argument: r15, the worker's last activity TSC the game just loaded (mov r15,
+	// [rbx+r14*8+0xe10] before this call, Ghidra FUN_0083b640 +0xbd; WaitForJobs subtracts it from the TSC read).
+	c.mov(rdi, r15);
 	c.mov(rax, reinterpret_cast<uint64_t>(backoff));
 	c.call(rax); // Explicit SysV callback bridges to the platform sleep API.
 	c.fxrstor64(ptr[rsp]);
