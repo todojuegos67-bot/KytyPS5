@@ -534,10 +534,14 @@ uint32_t SrDisplayHeight() {
 	const uint32_t d = Loader::DemonsSoulsRenderSize::g_lod_display_height;
 	return d != 0 ? d : 2160u;
 }
-// (menu-nativo-ui) Reescalador: the family (DLSS needs Streamline from the start, each upscaler its own resources made at
-// start: frame-gen.cpp / fsr4-sr.cpp / xess-sr.cpp read KYTY_UPSCALER once): saved in settings.ini, applied at the next start.
-const Choice kUpscalers[] = {{"dlss", "DLSS (al reiniciar)"}, {"fsr4", "FSR 4 (al reiniciar)"}, {"fsr", "FSR 3.1 (al reiniciar)"},
-                             {"xess", "XeSS (al reiniciar)"}, {"nativo", "Sin reescalador (al reiniciar)"}};
+// (reescalado-vivo) Reescalador: live. Every upscaler is made ready at start (KYTY_UPSCALERS_LIVE, ds-settings.cpp; DLSS's
+// Streamline on NVIDIA) and the game's PS5 Pro path is always installed: the change takes the new upscaler at the next
+// upscale with a history reset (frame-gen.cpp SetUpscalerLive); "Sin reescalador" is the game's own TAA from its next
+// render job (demonsSoulsSuperResolution.cpp SetGameUpscaler). Also saved in settings.ini for the next start.
+const Choice kUpscalers[] = {{"dlss", "DLSS"}, {"fsr4", "FSR 4"}, {"fsr", "FSR 3.1"}, {"xess", "XeSS"}, {"nativo", "Sin reescalador"}};
+int UpscalerKindOf(const std::string& family) {
+	return family == "dlss" ? 1 : family == "xess" ? 2 : family == "fsr" ? 3 : family == "fsr4" ? 4 : 0;
+}
 std::string ResFamily(const std::string& res) {
 	const std::string f = res.substr(0, res.find('-'));
 	return f == "dlss" || f == "fsr4" || f == "fsr" || f == "xess" ? f : std::string("nativo");
@@ -547,17 +551,16 @@ std::string ResFamily(const std::string& res) {
 // that quality's mode at its output (DlssLiveRenderSize), SetRenderHeightLive makes the game rebuild its targets at it,
 // frame-gen.cpp sets DLSS's options once for the new size with a 2-frame history reset. The jitter DLSS gets is the
 // game's NDC offset times the render size of that frame; the texture LOD bias follows g_lod_render_height.
-bool DlssSession() {
-	const char* u = std::getenv("KYTY_UPSCALER");
-	return u != nullptr && std::strcmp(u, "dlss") == 0;
+bool DlssSession() { // (reescalado-vivo) the upscaler in use now (the menu can change it), not the one at start
+	return Libs::Graphics::FrameGen::UpscalerKind() == 1 && Loader::DemonsSoulsSuperResolution::GameUpscalerOn();
 }
 int g_res_measure = 0; // frames left to time after a render size change (NativeTick)
 std::chrono::steady_clock::time_point g_res_last {};
 double g_res_worst = 0.0;
 NRow g_nrows[] = {
-    {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador. Se guarda y se aplica al reiniciar el juego.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
-    {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS: menos calidad, más FPS. Al cambiarla, un fotograma más lento.", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
-    {"RES3D", "Resolución 3D", "Altura a la que se dibuja el 3D (el reescalado la sube a tu pantalla). Al cambiarla, un fotograma más lento.", kRes3d, 8, nullptr, nullptr, -1, 'r'},
+    {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
+    {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS: menos calidad, más FPS. Al momento (un fotograma más lento).", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
+    {"RES3D", "Resolución 3D", "Altura a la que se dibuja el 3D (el reescalado la sube a tu pantalla). Al momento (un fotograma más lento).", kRes3d, 8, nullptr, nullptr, -1, 'r'},
     {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco).", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
     {"SOMBRAS", "Sombras", "Calidad y alcance de las sombras. Al momento.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
     {"DISTANCIA", "Distancia", "Distancia de dibujado. Al momento.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
@@ -1046,7 +1049,35 @@ void NativeTick() {
 					}
 			}
 			changed_any = true;
-			std::printf("[menu-nativo] Reescalador: %s (res=%s) guardado; se aplica al reiniciar el juego\n", want.c_str(), g_edit.res.c_str());
+			// (reescalado-vivo) Live: "Sin reescalador" = the game's TAA from its next render job; an upscaler = the PS5 Pro
+			// path's upscaler on again and that upscaler from the next upscale (history reset). DLSS: the 3D at NGX's
+			// optimal size for the quality in use (another upscaler's size, e.g. 854x480, can be in no DLSS mode's range).
+			const int  kind     = UpscalerKindOf(want);
+			const bool game_on  = kind != 0;
+			const bool path_ok  = Loader::DemonsSoulsSuperResolution::SetGameUpscaler(game_on);
+			if (kind != 0) Libs::Graphics::FrameGen::SetUpscalerLive(kind);
+			uint32_t   size_note = 0;
+			if (kind == 1 && path_ok) {
+				const uint32_t now_h = Loader::DemonsSoulsRenderSize::RenderHeightNow();
+				const double   ratio_now = now_h != 0 ? static_cast<double>(SrDisplayHeight()) / now_h : 1.0;
+				uint32_t       w = 0, hh = 0;
+				if (Libs::Graphics::FrameGen::DlssLiveRenderSize(std::max(1.0, ratio_now), &w, &hh) && hh != 0 &&
+				    Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, w)) {
+					size_note = hh;
+					g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
+				}
+			} else if (kind != 0 && path_ok && Loader::DemonsSoulsRenderSize::RenderHeightNow() > SrDisplayHeight()) {
+				// (a 3D above the output, which the TAA took: no upscaler takes it; the output's own height, with AA)
+				if (Loader::DemonsSoulsRenderSize::SetRenderHeightLive(SrDisplayHeight(), 0)) {
+					size_note = SrDisplayHeight();
+					g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
+				}
+			}
+			std::printf("[reescalado-vivo] REESCALADOR %s: %s%s (guardado tambien para el proximo inicio, res=%s)\n", want.c_str(),
+			            !path_ok ? "NO aplicado: la ruta del reescalador del juego no esta instalada (sin la comparacion de altura)"
+			            : kind == 0 ? "TAA del juego desde su proximo trabajo de render (como sin reescalador en el lanzador)"
+			                        : "ruta PS5 Pro del juego con ese reescalador desde la proxima llamada, historia reiniciada",
+			            size_note != 0 ? (", 3D a " + std::to_string(size_note) + (kind == 1 ? " (tamano optimo de DLSS)" : " (la salida)")).c_str() : "", g_edit.res.c_str());
 			std::fflush(stdout);
 			continue;
 		}
@@ -1066,6 +1097,17 @@ void NativeTick() {
 			// the height asked, its width as the aspect gives (frame-gen.cpp picks the mode whose range takes it).
 			uint32_t       w = 0, hh = h;
 			const uint32_t before_h = Loader::DemonsSoulsRenderSize::RenderHeightNow();
+			// (reescalado-vivo, log 20261130-022427-152) Resolución 3D above the upscaler's output: DLSS takes no input
+			// larger than its output (3200x1800 and 3840x2160 for a 2560x1440 output were refused: stretched), nor do
+			// FSR / XeSS upscale down; with an upscaler on, the 3D at most the output (DLSS: its DLAA size). The game's
+			// TAA (Sin reescalador) takes any height (its copy to the output scales it down).
+			const bool upscaler_on = Loader::DemonsSoulsSuperResolution::GameUpscalerOn();
+			if (r.live == 'r' && upscaler_on && hh > SrDisplayHeight()) {
+				std::printf("[reescalado-vivo] RES3D %u: por encima de la salida %u, el reescalador no la toma; 3D a %u (nativa con AA)\n",
+				            hh, SrDisplayHeight(), SrDisplayHeight());
+				hh = SrDisplayHeight();
+				if (DlssSession() && !Libs::Graphics::FrameGen::DlssLiveRenderSize(1.0, &w, &hh)) w = 0, hh = SrDisplayHeight();
+			}
 			if (DlssSession() && r.live == 'q' &&
 			    !Libs::Graphics::FrameGen::DlssLiveRenderSize(std::atof(r.choices[v].id), &w, &hh)) {
 				w = 0, hh = h;

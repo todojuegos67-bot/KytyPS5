@@ -1345,10 +1345,25 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	env.Default("KYTY_BACKING_ON_DEMAND", "1");
 	if (ratio > 0) env.Set("KYTY_UPSCALE_RATIO", Num(ratio));
 	// (ds-pc-port12, res-1029) Without an upscaler the 3D is the output (native; the game's rows at their height, never above it).
+	// (reescalado-vivo) Demon's Souls: the game's PS5 Pro path installed even with no upscaler (the family this PC has:
+	// DLSS on NVIDIA, FSR 3.1 elsewhere), its TAA from the first frame (KYTY_UPSCALER_INICIO=nativo,
+	// demonsSoulsSuperResolution.cpp), so the game's menu turns any upscaler on and off live. The 3D height is set
+	// always (the PS5 Pro path's own default is 1512, not the output).
+	std::string live_upscaler = upscaler;
 	if (upscaler.empty()) {
 		const bool juego = std::strncmp(res->id, "juego-", 6) == 0 && res->value < res_out_h;
 		const int  rh    = juego ? static_cast<int>(res->value) : res_out_h;
-		if (juego || rh != 1440) env.Set("KYTY_RENDER_HEIGHT", std::to_string(rh)); // (-RenderHeight)
+		if (juego || rh != 1440 || demons) env.Set("KYTY_RENDER_HEIGHT", std::to_string(rh)); // (-RenderHeight)
+		if (demons) {
+			live_upscaler = pc.nvidia ? "dlss" : "fsr";
+			env.Set("KYTY_UPSCALER_INICIO", "nativo");
+		}
+	}
+	if (demons && !upscaler.empty()) env.Set("KYTY_UPSCALER_INICIO", "reescalador");
+	if (demons) {
+		// Every upscaler's runtime ready at start (xess-sr.cpp, fsr3-fg.cpp, fsr4-sr.cpp), Streamline on NVIDIA.
+		env.Set("KYTY_UPSCALERS_LIVE", "1");
+		if (pc.nvidia) env.Set("KYTY_UPSCALER_DLSS_LIVE", "1");
 	}
 	// (ds-pc-port12, Launcher-souls.ps1 of ds-pacefix-1029) The output resolution and the height the upscalers work from.
 	if (demons) {
@@ -1552,7 +1567,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// (11-13) Texture offload off again: graphical glitches in game (its restores read zeros meanwhile).
 		env.Default("KYTY_TEXTURE_OFFLOAD", "0");
 	}
-	if (!upscaler.empty()) env.Set("KYTY_UPSCALER", upscaler);
+	if (!live_upscaler.empty()) env.Set("KYTY_UPSCALER", live_upscaler); // (reescalado-vivo: the family too with none)
 	for (const auto& [k, v]: sets) env.Set(k, v);
 	// Juego original (the launcher's $pureGame): no visual pass the emulator adds; performance, upscaler, DLSS 5, frame
 	// generation and latency the same (11-10: DLSS 5 kept, the user's choice).

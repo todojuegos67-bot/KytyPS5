@@ -19,5 +19,10 @@ void Install(Program* program);
 [[nodiscard]] bool Active();
 // Install patched SuperResolution::IsEnabled's 1080 least height out (render heights below 1080 keep the upscaler).
 [[nodiscard]] bool AnyHeight();
+// (reescalado-vivo) The game's upscaler path on (true) or its TAA (false) from its next render job, live, through the
+// value of the least-height compare AnyHeight patched (SuperResolution::IsEnabled, read for every job): false when
+// that compare was not found.
+bool SetGameUpscaler(bool on);
+[[nodiscard]] bool GameUpscalerOn();
 } // namespace DemonsSoulsSuperResolution
 } // namespace Loader

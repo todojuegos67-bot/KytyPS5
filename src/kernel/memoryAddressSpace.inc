@@ -5858,8 +5858,11 @@ private:
 		// (DLSS super resolution, KYTY_UPSCALER=dlss, makes its device through NGX the same way.)
 		const char* framegen   = std::getenv("KYTY_FRAMEGEN");
 		const char* upscaler   = std::getenv("KYTY_UPSCALER");
+		// (reescalado-vivo) KYTY_UPSCALER_DLSS_LIVE=1: Streamline loaded at start for a live switch to DLSS (frame-gen.cpp).
+		const char* dlss_live  = std::getenv("KYTY_UPSCALER_DLSS_LIVE");
 		const bool  streamline = (framegen != nullptr && std::atoi(framegen) > 0) ||
-		                        (upscaler != nullptr && std::strcmp(upscaler, "dlss") == 0);
+		                        (upscaler != nullptr && std::strcmp(upscaler, "dlss") == 0) ||
+		                        (upscaler != nullptr && *upscaler != '\0' && dlss_live != nullptr && *dlss_live == '1');
 		uint64_t ceiling = 0;
 		if (const char* value = std::getenv("KYTY_RESERVE_CEILING"); value != nullptr && *value != '\0') {
 			ceiling = std::strtoull(value, nullptr, 16);

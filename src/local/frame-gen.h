@@ -277,6 +277,12 @@ struct UpscaleInputs {
 };
 // Streamline offers DLSS super resolution on this device.
 [[nodiscard]] bool UpscalerReady();
+// (reescalado-vivo) The upscaler of the PS5 Pro path in use (1 DLSS, 2 XeSS, 3 FSR 3.1, 4 FSR 4), and the game menu's
+// live change: taken at the next upscale (the render thread), with a history reset; a kind not ready stays refused
+// (logged). UpscalerKindReady: render thread only (it may load the upscaler's runtime).
+[[nodiscard]] int  UpscalerKind();
+[[nodiscard]] bool UpscalerKindReady(int kind);
+void               SetUpscalerLive(int kind);
 // Records DLSS into `command` (outside a render pass; the images in their `layout`s): false when it could not.
 [[nodiscard]] bool Upscale(vk::CommandBuffer command, const UpscaleInputs& inputs);
 // KYTY_SSGI=1|2: screen-space GI on the color before the upscaler (in Upscale).

@@ -1749,6 +1749,7 @@ int main(int argc, char* argv[]) {
 			for (const auto& [key, value]: fg_plan.env) {
 				if (key == "KYTY_FRAMEGEN" && !value.empty() && value != "0") { dlssg = true; why = "DLSS frame generation"; }
 				if (why == nullptr && key == "KYTY_UPSCALER" && value == "dlss") { dlssg = true; why = "DLSS (Streamline)"; }
+				if (why == nullptr && key == "KYTY_UPSCALER_DLSS_LIVE" && value == "1") { dlssg = true; why = "DLSS (Streamline, reescalador en vivo)"; }
 				if (why == nullptr && key == "KYTY_FOVEATED" && value == "1") { dlssg = true; why = "DLSS 5 (NGX)"; }
 			}
 			if (dlssg) {

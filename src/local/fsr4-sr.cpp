@@ -805,6 +805,10 @@ float Sharpness() {
 bool SrPathWanted() {
 	static const bool wanted = [] {
 		const char* value = std::getenv("KYTY_UPSCALER");
+		// (reescalado-vivo) KYTY_UPSCALERS_LIVE=1 with any upscaler at start (ds-settings.cpp): every upscaler's runtime
+		// and device extensions made ready, so the game's menu changes the upscaler live (frame-gen.cpp SetUpscalerLive).
+		const char* live = std::getenv("KYTY_UPSCALERS_LIVE");
+		if (value != nullptr && *value != '\0' && live != nullptr && *live == '1') return true;
 		return value != nullptr && std::string(value) == "fsr4";
 	}();
 	return wanted;

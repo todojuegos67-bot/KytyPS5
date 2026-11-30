@@ -190,7 +190,12 @@ bool     g_ready       = false; // Streamline loaded and the feature available
 bool     g_upscale     = false; // KYTY_UPSCALER=dlss: DLSS super resolution asked for (Streamline loaded for it)
 bool     g_upscale_ready = false; // ... and available on the device
 // KYTY_UPSCALER=xess|fsr: the PS5 Pro path (renderSuperResolution.cpp) upscaled by our XeSS or FSR 3.1 instead of DLSS.
-int      g_sr_kind = 0; // 0 none, 1 DLSS, 2 XeSS, 3 FSR 3.1, 4 FSR 4 (fsr4-sr.h)
+std::atomic<int> g_sr_kind {0}; // 0 none, 1 DLSS, 2 XeSS, 3 FSR 3.1, 4 FSR 4 (fsr4-sr.h); (reescalado-vivo) changed only in Upscale
+// (reescalado-vivo) The upscaler the game's menu asked for (SetUpscalerLive, the menu's thread), taken by Upscale at its
+// next call (the render thread: every read of g_sr_kind in one upscale sees one kind); -1 none asked.
+std::atomic<int> g_sr_kind_next {-1};
+int              g_sr_switch_reset = 0; // upscales left with the history reset after a live change of upscaler
+std::atomic<uint64_t> g_sr_main_output {0}; // (reescalado-vivo) the main consumer's output, width << 32 | height
 Camera   g_camera;              // Kyty.Gpu: the current guest frame
 Sources  g_sources;             // Kyty.Gpu: the current guest frame
 uint64_t g_guest_frame = 0;     // Kyty.Gpu
@@ -1081,7 +1086,11 @@ void Initialize() {
 		const char* upscaler = std::getenv("KYTY_UPSCALER");
 		const std::string kind = upscaler != nullptr ? upscaler : "";
 		g_sr_kind = kind == "dlss" ? 1 : kind == "xess" ? 2 : kind == "fsr" ? 3 : kind == "fsr4" ? 4 : 0;
-		g_upscale = g_sr_kind == 1;
+		// (reescalado-vivo) KYTY_UPSCALER_DLSS_LIVE=1 (the port's launch on an NVIDIA PC, ds-settings.cpp): Streamline and
+		// its DLSS plugin loaded at start whatever upscaler starts, so the game's menu can switch to DLSS live. Nothing is
+		// evaluated until DLSS is the upscaler (no DLSS feature is made before its first slEvaluateFeature).
+		const char* dlss_live = std::getenv("KYTY_UPSCALER_DLSS_LIVE");
+		g_upscale = g_sr_kind == 1 || (g_sr_kind != 0 && dlss_live != nullptr && *dlss_live == '1');
 	}
 	if (g_generate == 0 && !g_dlss_sr && !g_taa_dlss && !g_upscale) {
 		return;
@@ -3656,6 +3665,25 @@ bool UpscalerReady() {
 	if (g_sr_kind == 3) return Fsr3::SrReady();
 	if (g_sr_kind == 4) return Fsr4::Ready();
 	return g_upscale_ready;
+}
+
+// (reescalado-vivo) Whether `kind` (1 DLSS, 2 XeSS, 3 FSR 3.1, 4 FSR 4) can upscale the PS5 Pro path in this session:
+// with KYTY_UPSCALERS_LIVE=1 each one's runtime and device extensions were made ready at start (xess-sr.cpp,
+// fsr3-fg.cpp, fsr4-sr.cpp SrPathWanted; DLSS: Streamline with KYTY_UPSCALER_DLSS_LIVE).
+bool UpscalerKindReady(int kind) {
+	if (kind == 1) return g_upscale_ready;
+	if (kind == 2) return Xess::Ready();
+	if (kind == 3) return Fsr3::SrReady();
+	if (kind == 4) return Fsr4::Ready();
+	return false;
+}
+
+int UpscalerKind() {
+	return g_sr_kind.load(std::memory_order_relaxed);
+}
+
+void SetUpscalerLive(int kind) {
+	g_sr_kind_next.store(kind, std::memory_order_relaxed);
 }
 
 namespace {
@@ -10321,7 +10349,86 @@ void PrewarmLocalPasses(GraphicContext& graphics) {
 	});
 }
 
+// (reescalado-vivo) The PS5 Pro path's consumers. The game calls its upscaler for every render job whose height is 360 or
+// more (SuperResolution::IsEnabled FUN_00a53700 with the port's 360 compare; callers FUN_009e8630 / FUN_009eda80 /
+// FUN_009e4970): the 3D view, and a job a quarter of the 3D's size (log 20261130-022427-152: 640x360 with the 3D at
+// 2560x1440, 800x450 at 3200x1800, 960x540 at 3840x2160; none at 720 or 960 lines, its 180 / 240 below 360) whose
+// output is its own size. One DLSS / FSR / XeSS state for both reset each other's history every frame. The main
+// consumer is the one with the largest output; a call whose output is at most half its height is a secondary job: no
+// upscaler for it (renderSuperResolution.cpp's stretch, here a 1:1 copy, as the game's plain copy below its threshold).
+namespace {
+struct SrConsumers {
+	vk::Extent2D main {};
+	uint32_t     calls_since_main = 0;
+	vk::Extent2D secondary_said {};
+	uint64_t     main_calls = 0, secondary_calls = 0;
+	std::chrono::steady_clock::time_point last_log {};
+};
+SrConsumers g_sr_consumers;
+// true: the main consumer (upscaled); false: a secondary job (stretched / copied).
+bool SrMainConsumer(const UpscaleInputs& inputs) {
+	auto&              c   = g_sr_consumers;
+	const vk::Extent2D out = inputs.output.extent;
+	// (The main output can change, e.g. a new game output size: if no call had the main's size for 240 calls, the
+	// largest one seen from then on is the main.)
+	if (++c.calls_since_main > 240) c.main = {};
+	if (static_cast<uint64_t>(out.width) * out.height >= static_cast<uint64_t>(c.main.width) * c.main.height) {
+		if (c.main != out && c.main.width != 0) {
+			std::printf("[reescalado-vivo] consumidor principal: salida %ux%u (antes %ux%u)\n", out.width, out.height, c.main.width,
+			            c.main.height);
+			std::fflush(stdout);
+		}
+		c.main             = out;
+		c.calls_since_main = 0;
+		g_sr_main_output.store(static_cast<uint64_t>(out.width) << 32 | out.height, std::memory_order_relaxed);
+	}
+	const bool primary = out == c.main || out.height * 2 > c.main.height;
+	if (out == c.main) c.calls_since_main = 0;
+	(primary ? c.main_calls : c.secondary_calls)++;
+	if (!primary && c.secondary_said != out) {
+		c.secondary_said = out;
+		std::printf("[reescalado-vivo] llamada secundaria del juego %ux%u -> %ux%u (trabajo de render de 1/4, no el 3D): sin "
+		            "reescalador, copia 1:1; el reescalador solo para el 3D (salida %ux%u)\n",
+		            inputs.color.extent.width, inputs.color.extent.height, out.width, out.height, c.main.width, c.main.height);
+		std::fflush(stdout);
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (c.secondary_calls != 0 && now - c.last_log > std::chrono::seconds(10)) {
+		static const char* const names[] {"ninguno", "DLSS", "XeSS", "FSR 3.1", "FSR 4"};
+		const int kind = g_sr_kind.load(std::memory_order_relaxed);
+		std::printf("[reescalado-vivo] 10 s: %s, llamadas del juego: 3D (principal, %ux%u) %llu, secundarias (copia) %llu\n",
+		            kind >= 0 && kind <= 4 ? names[kind] : "?", c.main.width, c.main.height,
+		            static_cast<unsigned long long>(c.main_calls), static_cast<unsigned long long>(c.secondary_calls));
+		std::fflush(stdout);
+		c.main_calls = c.secondary_calls = 0;
+		c.last_log = now;
+	}
+	return primary;
+}
+// (reescalado-vivo) The menu's upscaler, taken at the main consumer's call: from this upscale on, with its history
+// reset two upscales (the other upscaler's frames are no history of this one).
+void TakeLiveUpscaler() {
+	const int next = g_sr_kind_next.exchange(-1, std::memory_order_relaxed);
+	if (next < 0 || next == g_sr_kind.load(std::memory_order_relaxed)) return;
+	static const char* const names[] {"ninguno", "DLSS", "XeSS", "FSR 3.1", "FSR 4"};
+	const int before = g_sr_kind.load(std::memory_order_relaxed);
+	if (next < 1 || next > 4 || !UpscalerKindReady(next)) {
+		std::printf("[reescalado-vivo] reescalador %s: NO disponible en este equipo / sesion; sigue %s\n", next >= 0 && next <= 4 ? names[next] : "?",
+		            before >= 0 && before <= 4 ? names[before] : "?");
+		std::fflush(stdout);
+		return;
+	}
+	g_sr_kind.store(next, std::memory_order_relaxed);
+	g_sr_switch_reset = 2;
+	std::printf("[reescalado-vivo] reescalador %s -> %s desde este fotograma, historia reiniciada\n",
+	            before >= 0 && before <= 4 ? names[before] : "?", names[next]);
+	std::fflush(stdout);
+}
+} // namespace
+
 bool Upscale(vk::CommandBuffer command, const UpscaleInputs& inputs_in) {
+	if (!SrMainConsumer(inputs_in)) return false; // (a secondary job: renderSuperResolution.cpp copies it)
+	TakeLiveUpscaler();
 	::Libs::Graphics::FrameGen::Rtx1::Tick(); // (rtx1: KYTY_RTX1_FOG / _AO / _SSR_OFF / _LOG; nothing when all are off)
 	// (The local passes' pipelines: PrewarmLocalPasses, from the first guest flip; here too in case none came first.)
 	if (inputs_in.graphics != nullptr) {
@@ -10330,6 +10437,10 @@ bool Upscale(vk::CommandBuffer command, const UpscaleInputs& inputs_in) {
 		if (++upscales == 3600) std::thread([] { LocalPassCache::Save(); }).detach(); // (what the flip path made later)
 	}
 	UpscaleInputs inputs = inputs_in;
+	if (g_sr_switch_reset > 0) { // (reescalado-vivo) a live change of upscaler: no history from the other one
+		--g_sr_switch_reset;
+		inputs.reset = true;
+	}
 	// (The DLSS-G hudless path sets the context in PrepareInputs; the PS5 Pro path alone needs the renderer's.)
 	if (g_graphics_ctx == nullptr && inputs.graphics != nullptr) g_graphics_ctx = inputs.graphics;
 	RtPartNoteColor(inputs.color_address, inputs.color.extent); // (rtparticles: the scene color the draws are matched to)
@@ -10541,7 +10652,18 @@ void ScaleHudless(GraphicContext& graphics, vk::CommandBuffer command, FrameInpu
 // performance; 1.3 as quality, NGX refuses ultra quality), NGX's optimal render size for it, inside its range.
 bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height) {
 #ifdef KYTY_FRAMEGEN_STREAMLINE
-	const uint64_t output = g_dlss_live_output.load(std::memory_order_relaxed);
+	uint64_t output = g_dlss_live_output.load(std::memory_order_relaxed);
+	// (reescalado-vivo) DLSS not run yet this session (another upscaler or the TAA at start): the output it will make,
+	// the PS5 Pro path's main output (or the display's size, KYTY_DLSS_OUT_DISPLAY, as UpscaleStreamline picks it).
+	if (static_cast<uint32_t>(output) == 0) {
+		const uint64_t primary = g_sr_main_output.load(std::memory_order_relaxed);
+		const uint32_t mw = static_cast<uint32_t>(primary >> 32), mh = static_cast<uint32_t>(primary);
+		if (mh != 0) {
+			const uint32_t dh = DlssDisplayHeight(mh);
+			output = dh != 0 ? (static_cast<uint64_t>((static_cast<uint32_t>(std::lround(static_cast<double>(dh) * mw / mh)) + 1u) & ~1u) << 32 | dh)
+			                 : primary;
+		}
+	}
 	if (!g_upscale_ready || g_api.dlss_get_optimal_settings == nullptr || static_cast<uint32_t>(output) == 0 || ratio < 1.0) return false;
 	sl::DLSSOptions options {};
 	options.mode         = ratio < 1.05   ? sl::DLSSMode::eDLAA

@@ -11,6 +11,16 @@
 #include <cstring>
 #include <string_view>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace Loader::DemonsSoulsSuperResolution {
 namespace {
 
@@ -33,6 +43,11 @@ constexpr uint8_t AnyHeight360Bytes[11] {0x81, 0x78, 0x04, 0x00, 0x00, 0xb4, 0x4
 
 bool g_active     = false;
 bool g_any_height = false;
+// (reescalado-vivo) The high byte of the least-height compare's immediate Install wrote (cmp dword [rax+4], imm32;
+// setae al: an unsigned compare of the height's float bits), and its value (0x43 for 360.0f, 0x44 for 720.0f).
+uint8_t* g_least_high = nullptr;
+uint8_t  g_least_on   = 0;
+bool     g_game_upscaler = true;
 
 } // namespace
 
@@ -42,6 +57,34 @@ bool Active() {
 
 bool AnyHeight() {
 	return g_any_height;
+}
+
+// (reescalado-vivo) Ghidra (01.007.000): SuperResolution::IsEnabled FUN_00a53700 is asked for every render job, every
+// frame (FUN_009e8630: its upscaler FUN_00a52eb0, else the TAA FUN_009e8800; FUN_009eda80: the jitter's scale;
+// FUN_009e4970: its mip bias), so the compare's value Install already patched decides it at the next job. Off: the
+// high byte 0x7f (0x7fb40000 / 0x7f340000, above every finite float's bits: setae false for any height): the game's
+// own TAA and its plain copy to the output, as with no upscaler from the launcher. One byte: a single store.
+bool SetGameUpscaler(bool on) {
+	if (g_least_high == nullptr) return false;
+	const uint8_t value = on ? g_least_on : uint8_t {0x7f};
+	if (*g_least_high != value) {
+#if defined(_WIN32)
+		DWORD old = 0;
+		if (VirtualProtect(g_least_high, 1, PAGE_EXECUTE_READWRITE, &old) == 0) return false;
+		*reinterpret_cast<volatile uint8_t*>(g_least_high) = value;
+		DWORD ignored = 0;
+		(void)VirtualProtect(g_least_high, 1, old, &ignored);
+		(void)FlushInstructionCache(GetCurrentProcess(), g_least_high, 1);
+#else
+		*reinterpret_cast<volatile uint8_t*>(g_least_high) = value;
+#endif
+	}
+	g_game_upscaler = on;
+	return true;
+}
+
+bool GameUpscalerOn() {
+	return g_game_upscaler;
 }
 
 void Install(Program* program) {
@@ -75,6 +118,8 @@ void Install(Program* program) {
 		// (KYTY_OUTPUT_HEIGHT below 2160: 360 for every upscaler, DemonsSoulsRenderSize::LeastRenderHeight.)
 		const bool from360 = DemonsSoulsRenderSize::LeastRenderHeight() == 360;
 		std::memcpy(reinterpret_cast<void*>(*enabled + 15), from360 ? AnyHeight360Bytes : AnyHeightBytes, sizeof(AnyHeightBytes));
+		g_least_high = reinterpret_cast<uint8_t*>(*enabled + 15 + 6);
+		g_least_on   = (from360 ? AnyHeight360Bytes : AnyHeightBytes)[6];
 		if (kind == "fsr4") std::printf("Demon's Souls super resolution: FSR 4 takes a 3D of 360 lines and more (720 for the others)\n");
 		else if (from360) std::printf("Demon's Souls super resolution: a 3D of 360 lines and more (KYTY_OUTPUT_HEIGHT below 2160)\n");
 		g_any_height = true;
@@ -82,6 +127,15 @@ void Install(Program* program) {
 		std::printf("Demon's Souls super resolution: its 1080 least render height check not found; 1080 at least\n");
 	}
 	std::printf("Demon's Souls super resolution: the PS5 Pro path (display mode 5, its upscaler in place of the TAA) is on\n");
+	// (reescalado-vivo) KYTY_UPSCALER_INICIO=nativo (the launcher's "sin reescalador" with every upscaler ready,
+	// ds-settings.cpp): the path stays installed, the game's TAA from the first frame; the menu turns an upscaler on live.
+	if (const char* start = std::getenv("KYTY_UPSCALER_INICIO"); start != nullptr && std::strcmp(start, "nativo") == 0) {
+		const bool off = SetGameUpscaler(false);
+		std::printf("[reescalado-vivo] inicio sin reescalador: %s\n",
+		            off ? "TAA del juego (ruta PS5 Pro instalada; el menu cambia el reescalador en vivo)"
+		                : "no se pudo (sin la comparacion de altura): reescalador del juego");
+	}
+	std::fflush(stdout);
 }
 
 } // namespace Loader::DemonsSoulsSuperResolution
