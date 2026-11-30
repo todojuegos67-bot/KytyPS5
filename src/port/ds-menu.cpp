@@ -8018,7 +8018,7 @@ void Sample(LogState& L,
 		static const std::regex re_ratio(R"(KYTY_UPSCALE_RATIO=([0-9.]+) on a (\d{3,4}) high display: (\d{3,4}))");
 		static const std::regex re_disp(R"(on a (\d{3,4}) high display)");
 		static const std::regex re_preset(R"(DLSS[^\r\n]*?(?:preset|model[o]?)[ =:]+([A-Z])\b)");
-		static const std::regex re_sr(R"((DLSS|XeSS|FSR 3\.1|FSR 4\.\d)[^\r\n]*?(\d{3,4})x(\d{3,4}) -> (\d{3,4})x(\d{3,4}))");
+		static const std::regex re_sr(R"((DLSS|XeSS|FSR 3\.1|FSR 4(?:\.\d)?)[^\r\n]*?(\d{3,4})x(\d{3,4}) -> (\d{3,4})x(\d{3,4}))");
 		static const std::regex re_native(R"(performance mode renders (\d{3,4})x(\d{3,4}))");
 		static const std::regex re_xess(R"(XeSS: libxess\.dll ([0-9.]+) loaded)");
 		if (last(part, re_ratio, mm)) L.ratio = mm[1], L.out_h = std::atoi(mm[2].str().c_str()), L.in_h = std::atoi(mm[3].str().c_str());
@@ -8027,7 +8027,9 @@ void Sample(LogState& L,
 			L.force4k = true;
 			if (L.out_h == 0) L.out_h = 2160;
 		}
-		if (std::regex_search(part, std::regex(R"(DLSS super resolution[^\r\n]*ready)"))) L.dlss_ready = true, L.kind = "DLSS";
+		// (metricas-fsr4) "ready" solo dice que DLSS esta cargado (con NVIDIA se carga siempre, para cambiar en vivo): el
+		// reescalador que trabaja lo dicen las lineas "A x B -> C x D" de abajo.
+		if (std::regex_search(part, std::regex(R"(DLSS super resolution[^\r\n]*ready)"))) L.dlss_ready = true;
 		if (part.find("DLSS 5: on, evaluate OK") != std::string::npos) L.dlss5_on = true; // (11-11)
 		if (std::regex_search(part, mm, re_xess)) {
 			L.xess_ver = mm[1];
@@ -8043,6 +8045,7 @@ void Sample(LogState& L,
 					L.kind = (*it)[1].str() == "FSR 3.1" ? "FSR" : (*it)[1].str();
 					// (des-upstream-1106) "FSR 4.1": AMD's SDK 2.4 runtime really created the context (Fsr3::UpscalerName).
 					if (L.kind.rfind("FSR 4.", 0) == 0) L.fsr_ver = L.kind, L.kind = "FSR";
+					else if (L.kind == "FSR 4") L.fsr_ver.clear(); // (metricas-fsr4) FSR 4 del port (fsr4-sr.cpp): "FSR 4: ..." / "FSR 4 Quality ..."
 					else if (L.kind == "FSR") L.fsr_ver.clear();
 					L.in_h = h;
 					if (L.out_h == 0) L.out_h = std::atoi((*it)[5].str().c_str());
@@ -8147,6 +8150,7 @@ void Sample(LogState& L,
 				if (!L.dlss_ready && L.in_h == 0) model += " ...";
 			} else if (kind == "XeSS") model = L.xess_ver == "2.0.2" ? "XeSS 3.0.2" : !L.xess_ver.empty() ? "XeSS " + L.xess_ver : "XeSS";
 			else if (kind == "FSR") model = L.fsr_ver.empty() ? "FSR 3.1" : L.fsr_ver + " (AMD SDK 2.4)";
+			else if (kind == "FSR 4") model = I18n::T("FSR 4 (IA, modelo v07)");
 		} else if (L.force4k) rk = I18n::T("Nativo"), res = "2160p (4K)";
 		else if (scale_label.find("juego") != std::string::npos) rk = I18n::T("Juego"), res = Fmt("%sp %s %dp", scale_label.substr(0, scale_label.find('p')).c_str(), arrow, out_h), model = I18n::T("reescalado del juego");
 		else if (L.native != 0) rk = I18n::T("Nativo"), res = Fmt("%dp %s %dp", L.native, arrow, out_h);
