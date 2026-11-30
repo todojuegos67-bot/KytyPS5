@@ -184,10 +184,8 @@ void TickConvars() {
 }
 
 void NativeTick(); // (menu-nativo-ui, below)
-void DynTick();    // (calidad-dinamica, below)
 // Presented(): every 250 ms the game's menu state, every 500 ms the convars (only once the panel has been used).
 void Tick() {
-	DynTick();
 	NativeTick();
 	if (!Enabled()) return;
 	static auto next = std::chrono::steady_clock::now();
@@ -746,28 +744,6 @@ struct CvJob {
 };
 std::atomic<bool> g_cv_posted {false}; // a batch waits for the game thread (not posted twice)
 
-// (calidad-dinamica) Steps Calidad dinamica has lowered Distancia and Sombras (each step: both one level of the one
-// table, LevelConvarsMain, down to Optimizado at most). Present thread only (DynTick, CvApply).
-int g_dyn_steps = 0;
-int DynIndex(const Choice* list, int count, const std::string& id) {
-	for (int i = 0; i < count; i++)
-		if (id == list[i].id) return i;
-	return -1;
-}
-// The floor: Optimizado (kQualities 4, kShadows 3), never Muy bajo; a player already below it is left as is.
-constexpr int kDynQualityFloor = 4, kDynShadowFloor = 3;
-int DynMaxSteps(const Settings& s) {
-	const int q = DynIndex(kQualities, kQualityCount, s.quality), h = DynIndex(kShadows, kShadowCount, s.shadows);
-	const int dq = q < 0 ? 0 : kDynQualityFloor - q, dh = h < 0 ? 0 : kDynShadowFloor - h;
-	return std::max(0, std::max(dq, dh));
-}
-void DynLower(Settings* s) {
-	if (g_dyn_steps <= 0) return;
-	const int q = DynIndex(kQualities, kQualityCount, s->quality), h = DynIndex(kShadows, kShadowCount, s->shadows);
-	if (q >= 0 && q < kDynQualityFloor) s->quality = kQualities[std::min(kDynQualityFloor, q + g_dyn_steps)].id;
-	if (h >= 0 && h < kDynShadowFloor) s->shadows = kShadows[std::min(kDynShadowFloor, h + g_dyn_steps)].id;
-}
-
 // Present thread (NativeTick, every 250 ms once active): every slot to its target; the game's reset is set again.
 void CvApply(bool log_all) {
 	if (!g_cv_active || g_cv_posted.load()) return;
@@ -779,9 +755,7 @@ void CvApply(bool log_all) {
 	if (!Libs::LibKernel::Memory::NativeGuardedRead(block.data(), reinterpret_cast<const void*>(cfg), block.size()) ||
 	    !Libs::Graphics::FrameGen::Rtx1::Detail::Plausible(block.data()))
 		return;
-	Settings eff = g_edit; // (calidad-dinamica) the player's levels, less the steps lowered now
-	DynLower(&eff);
-	const auto t = CvTargets(eff);
+	const auto t = CvTargets(g_edit);
 	std::vector<CvJob> jobs;
 	std::string        direct;
 	for (const auto& c: kCvs) {
@@ -880,124 +854,6 @@ void CvApply(bool log_all) {
 	}
 }
 
-
-// (calidad-dinamica) KYTY_CALIDAD_DINAMICA=1 (the launcher's "Calidad dinamica", off by default). Present thread, every
-// 250 ms. The signals are the ones the emulator already keeps for its frame rate panel at no extra cost
-// (PerfOverlay::RecentFrames: the guest's flips, i.e. the REAL frames, not the generated ones, and the render thread's
-// busy part of each). Over the last ~1 s:
-//   - the frame above 16.9 ms (under 59 fps) for 3 s in a row, or the render thread busy above 15.5 ms for 1 s in a row
-//     (the heavy zone seen before the fps drop): one step down;
-//   - the frame under 12.5 ms (80 fps) and the render thread under 12.5 ms for 5 s in a row: one step up, back to the
-//     player's levels at most;
-//   - 10 s at least between two changes; only in the world's 3D view (no menus, loading screens, movies, cinematics,
-//     held cutscenes, pause); never with a frame cap under 60 (KYTY_FLIP_FPS / KYTY_FPS_CAP: 30, 40, 45 modes).
-// A step = Distancia and Sombras one level down together, applied by CvApply (the game's own setters on its thread, in
-// their range): read by the game on its next frame, no render target made again.
-void DynTick() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_CALIDAD_DINAMICA");
-		return v != nullptr && std::strcmp(v, "1") == 0;
-	}();
-	if (!on) return;
-	using Clock = std::chrono::steady_clock;
-	static auto next = Clock::now();
-	const auto  now  = Clock::now();
-	if (now < next) return;
-	next = now + std::chrono::milliseconds(250);
-	const auto secs = [](Clock::duration d) { return std::chrono::duration<double>(d).count(); };
-
-	static bool said_on = false;
-	if (!said_on) {
-		said_on = true;
-		std::printf("[calidad-dinamica] activa: baja con >16.9 ms 3 s (o hilo de render >15.5 ms 1 s), sube con <12.5 ms 5 s; "
-		            "10 s entre cambios; tope Optimizado (Distancia %s, Sombras %s del jugador; %d pasos posibles)\n",
-		            g_edit.quality.c_str(), g_edit.shadows.c_str(), DynMaxSteps(g_edit));
-		std::fflush(stdout);
-	}
-	// A frame cap under 60: its target is not 60, so it does not act.
-	static const int flip_fps = [] {
-		const char* v = std::getenv("KYTY_FLIP_FPS");
-		return v != nullptr ? std::atoi(v) : 0;
-	}();
-	const float cap    = PortLive::fps_cap.load(std::memory_order_relaxed);
-	const bool  capped = (flip_fps > 0 && flip_fps < 59) || (cap > 0.0f && cap < 59.0f);
-	static bool said_cap = false;
-	if (capped) {
-		if (!said_cap) {
-			said_cap = true;
-			std::printf("[calidad-dinamica] tope de FPS por debajo de 60 (KYTY_FLIP_FPS=%d, tope %.0f): no actua\n", flip_fps,
-			            static_cast<double>(cap));
-			std::fflush(stdout);
-		}
-		return;
-	}
-
-	static Clock::time_point bad_since {}, early_since {}, good_since {}, last_change {}, summary_at = now;
-	static int    drops = 0, raises = 0, ticks = 0, lowered_ticks = 0;
-	static bool   changed_once = false;
-	static double sum_ms = 0;
-	const bool playing = Libs::VideoOut::PlayerInputSeen() && Blackbox::g_scene_frame.load(std::memory_order_relaxed) == 1 &&
-	                     !Libs::VideoOut::MoviePlaying() && !Libs::VideoOut::CinematicPlaying() && !Libs::VideoOut::CutsceneHeld() &&
-	                     !Libs::VideoOut::IntroHidden() && !PortLive::menu_open.load(std::memory_order_relaxed) && !g_open.load() &&
-	                     !Blackbox::g_paused.load(std::memory_order_relaxed);
-	double mean_ms = 0, mean_busy = 0;
-	if (playing) {
-		static std::vector<float> fr, busy;
-		PerfOverlay::RecentFrames(240, &fr, &busy);
-		double total = 0, total_busy = 0;
-		int    n     = 0;
-		for (size_t i = fr.size(); i-- > 0 && total < 1000.0;) total += fr[i], total_busy += busy[i], n++;
-		if (n >= 20 && total >= 500.0) mean_ms = total / n, mean_busy = total_busy / n;
-	}
-	if (mean_ms <= 0) { // (not playing, or too few frames: nothing counts, the runs start again)
-		bad_since = early_since = good_since = Clock::time_point {};
-	} else {
-		ticks++, sum_ms += mean_ms;
-		if (g_dyn_steps > 0) lowered_ticks++;
-		const auto run = [&](bool cond, Clock::time_point& since) {
-			if (!cond) since = Clock::time_point {};
-			else if (since == Clock::time_point {}) since = now;
-			return cond ? secs(now - since) : 0.0;
-		};
-		const double bad   = run(mean_ms > 16.9, bad_since);
-		const double early = run(mean_busy > 15.5, early_since);
-		const double good  = run(mean_ms < 12.5 && mean_busy < 12.5, good_since);
-		const bool   spaced = last_change == Clock::time_point {} || secs(now - last_change) >= 10.0;
-		int          step   = 0;
-		const char*  why    = "";
-		if (spaced && g_dyn_steps < DynMaxSteps(g_edit) && (bad >= 3.0 || early >= 1.0)) {
-			step = 1, why = bad >= 3.0 ? "FPS por debajo de 59 durante 3 s" : "hilo de render por encima de 15.5 ms durante 1 s (zona pesada)";
-		} else if (spaced && g_dyn_steps > 0 && good >= 5.0) {
-			step = -1, why = "80 FPS o mas durante 5 s";
-		}
-		if (step != 0) {
-			Settings before = g_edit, after = g_edit;
-			DynLower(&before);
-			g_dyn_steps = std::min(std::max(g_dyn_steps + step, 0), DynMaxSteps(g_edit));
-			DynLower(&after);
-			last_change = now, bad_since = early_since = good_since = Clock::time_point {};
-			(step > 0 ? drops : raises)++;
-			std::printf("[calidad-dinamica] %s (%s): media %.1f ms (%.0f fps reales), hilo de render %.1f ms; Distancia %s -> %s, "
-			            "Sombras %s -> %s (paso %d de %d)\n",
-			            step > 0 ? "baja" : "sube", why, mean_ms, 1000.0 / mean_ms, mean_busy, before.quality.c_str(),
-			            after.quality.c_str(), before.shadows.c_str(), after.shadows.c_str(), g_dyn_steps, DynMaxSteps(g_edit));
-			std::fflush(stdout);
-			g_cv_active = true, g_cv_dirty = true, changed_once = true;
-		}
-	}
-	// (Once it changed something: CvApply keeps the slots on target, as the game's menu does; it posts only differences.)
-	if (g_cv_active && changed_once) CvApply(false);
-	if (secs(now - summary_at) >= 60.0) {
-		if (ticks > 0) {
-			std::printf("[calidad-dinamica] resumen 60 s: media %.1f ms, %d bajadas, %d subidas, bajada el %.0f %% del tiempo, "
-			            "ahora paso %d (Distancia %s, Sombras %s del jugador)\n",
-			            sum_ms / ticks, drops, raises, 100.0 * lowered_ticks / ticks, g_dyn_steps, g_edit.quality.c_str(),
-			            g_edit.shadows.c_str());
-			std::fflush(stdout);
-		}
-		summary_at = now, ticks = lowered_ticks = 0, sum_ms = 0, drops = raises = 0;
-	}
-}
 
 // The emulator's rows (Filtrado x16, Nitidez de texturas): live through PortLive (renderer/cache/samplerCache.cpp).
 void EmuApply(const Settings& s) {

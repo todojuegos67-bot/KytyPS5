@@ -409,7 +409,6 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	boo("resplandor", s->bloom);
 	boo("adaptacion_ojo", s->eye_adapt);
 	boo("filtrado_x16", s->af16);
-	boo("calidad_dinamica", s->calidad_dinamica); // (calidad-dinamica)
 	str("texturas_nitidas", s->texture_sharpness); // (0 / 1 before 10-27: the same values)
 	boo("teclado_raton", s->kbm);
 	num("raton_sensibilidad", s->kbm_sens);
@@ -628,8 +627,6 @@ std::string SettingsText(const Settings& s) {
 	  << "adaptacion_ojo=" << b(s.eye_adapt) << "\n"
 	  << "; Filtrado anisotropico x16 (solo superficies de la escena)\n"
 	  << "filtrado_x16=" << b(s.af16) << "\n"
-	  << "; Calidad dinamica: baja Sombras y Distancia un nivel si los FPS caen de 60 un rato, las devuelve a 80 FPS\n"
-	  << "calidad_dinamica=" << b(s.calidad_dinamica) << "\n"
 	  << "; Texturas: 0 normales, 1 nitidas (con reescalado, el detalle de la resolución final), 2 extra nitidas\n"
 	  << "texturas_nitidas=" << s.texture_sharpness << "\n\n"
 	  << "[RayTracing]\n"
@@ -1283,7 +1280,6 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	if (fixed_fg) sets.emplace_back("KYTY_FLIP_FPS", s.souls_mode == "equilibrado" ? "45" : (s.souls_mode == "ligero-plus" || s.souls_mode == "sin-tirones") ? "40" : "30"); // (11-12) ligero 30x2; (11-14) ligero + 40x2
 	if (unlocked && with_fg) sets.emplace_back("KYTY_FRAMEGEN_BASE", "0");
 	if (s.af16) sets.emplace_back("KYTY_FORCE_AF", "16");
-	if (s.calidad_dinamica) sets.emplace_back("KYTY_CALIDAD_DINAMICA", "1"); // (calidad-dinamica) ds-menu-nativo.inc DynTick
 	if (s.texture_sharpness == "2") {
 		// (10-25) Extra nitidas: log2(render / output) - 1 with an upscaler (NVIDIA's DLSS guide), -0.5 without; at least -2.
 		const double lb = std::max(-2.0, ratio > 1.0 ? -std::log2(ratio) - 1.0 : -0.5);
@@ -1953,7 +1949,7 @@ bool NeedsRestart(const Settings& l, const Settings& n) {
 	       l.shadow_edges != n.shadow_edges || l.corner_shadow != n.corner_shadow || l.rt_reflections != n.rt_reflections ||
 	       l.rt_sun != n.rt_sun || l.rt_fog != n.rt_fog || LampLevel(l) != LampLevel(n) || l.rt_metal != n.rt_metal ||
 	       l.rt_ao != n.rt_ao || l.godrays != n.godrays || l.motes != n.motes || l.refl_stable != n.refl_stable || l.floor_stable != n.floor_stable || l.rt_nuevo != n.rt_nuevo || l.shadow_rtx != n.shadow_rtx || l.ao_rtx != n.ao_rtx || l.pure_game != n.pure_game || l.motion_blur != n.motion_blur || l.dof != n.dof || l.vignette != n.vignette ||
-	       l.bloom != n.bloom || l.eye_adapt != n.eye_adapt || l.af16 != n.af16 || l.calidad_dinamica != n.calidad_dinamica || l.texture_sharpness != n.texture_sharpness ||
+	       l.bloom != n.bloom || l.eye_adapt != n.eye_adapt || l.af16 != n.af16 || l.texture_sharpness != n.texture_sharpness ||
 	       l.kbm != n.kbm || l.kbm_sens != n.kbm_sens || l.kbm_antidz != n.kbm_antidz || l.kbm_map != n.kbm_map ||
 	       l.pad_map != n.pad_map || l.game_settings != n.game_settings || l.kbm_camera != n.kbm_camera || l.kbm_warp != n.kbm_warp || l.ram16_boost != n.ram16_boost || l.perf_pm4_regfile != n.perf_pm4_regfile || l.perf_upload_lanes != n.perf_upload_lanes || l.perf_upload_help != n.perf_upload_help || l.perf_spin_gate != n.perf_spin_gate || l.perf_eager_feedback != n.perf_eager_feedback || l.perf_feedback_batch != n.perf_feedback_batch || l.perf_lane_wide != n.perf_lane_wide || l.profile16 != n.profile16 || l.simulate_ram16 != n.simulate_ram16 ||
 	       l.safe_gpu != n.safe_gpu || l.quality != n.quality || l.texture_reduce != n.texture_reduce ||
