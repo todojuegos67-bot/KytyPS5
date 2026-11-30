@@ -44,6 +44,39 @@ std::deque<std::pair<std::string, std::chrono::steady_clock::time_point>> g_to_s
 std::string           g_join_host;                         // guest: who I accepted (for the countdown text)
 std::chrono::steady_clock::time_point g_count_start {};    // guest: the 5 s countdown after "Sí"
 bool                  g_counting = false, g_waiting = false;
+int                   g_last_beep = 0; // (invocar8) the countdown number already ticked
+
+// (invocar8) The countdown's tick: 90 ms, a soft bell (A5; C6 on the last one), as ChatUi::Chime (PlaySoundW, memory).
+void Beep(bool last) {
+#if defined(_WIN32)
+	static std::vector<uint8_t> wav[2];
+	auto& w = wav[last ? 1 : 0];
+	if (w.empty()) {
+		const int            rate = 44100, n = rate * 18 / 100;
+		const float          f    = last ? 1046.5f : 880.0f;
+		std::vector<int16_t> pcm(n);
+		for (int i = 0; i < n; i++) {
+			const float t = static_cast<float>(i) / rate;
+			const float a = std::min(1.0f, t * 300.0f) * std::exp(-t * 22.0f);
+			pcm[i]        = static_cast<int16_t>(std::clamp(a * (std::sin(6.2831853f * f * t) + 0.2f * std::sin(6.2831853f * f * 3 * t)) * 0.22f, -1.0f, 1.0f) * 32767);
+		}
+		auto put32 = [&](uint32_t v) { for (int k = 0; k < 4; k++) w.push_back(static_cast<uint8_t>(v >> (8 * k))); };
+		auto put16 = [&](uint16_t v) { w.push_back(static_cast<uint8_t>(v)); w.push_back(static_cast<uint8_t>(v >> 8)); };
+		const uint32_t bytes = static_cast<uint32_t>(n * 2);
+		for (char c: std::string("RIFF")) w.push_back(static_cast<uint8_t>(c));
+		put32(36 + bytes);
+		for (char c: std::string("WAVEfmt ")) w.push_back(static_cast<uint8_t>(c));
+		put32(16); put16(1); put16(1); put32(rate); put32(rate * 2); put16(2); put16(16);
+		for (char c: std::string("data")) w.push_back(static_cast<uint8_t>(c));
+		put32(bytes);
+		const auto* b = reinterpret_cast<const uint8_t*>(pcm.data());
+		w.insert(w.end(), b, b + bytes);
+	}
+	PlaySoundW(reinterpret_cast<LPCWSTR>(w.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+#else
+	(void)last;
+#endif
+}
 std::chrono::steady_clock::time_point g_wait_until {};
 
 uint64_t Rd64(uint64_t a) {
@@ -256,7 +289,7 @@ void Start() {
 			{
 				std::lock_guard lock(g_m);
 				if (!ok) {
-					g_error = err;
+					g_error = I18n::T(err.c_str()); // (invocar8) the server's answer in the menu's language
 					if (invite) g_sent_id.clear(), g_sent_to.clear();
 					std::printf("[invocar] %s: %s\n", op[0].c_str(), err.c_str());
 				} else {
@@ -327,6 +360,7 @@ void Answer(bool yes) { // (g_m held)
 		g_join_host   = i.from;
 		g_count_start = std::chrono::steady_clock::now();
 		g_counting    = true;
+		g_last_beep   = 0;
 		g_waiting     = false;
 	}
 }
@@ -451,8 +485,13 @@ void Draw(float width, float height) {
 			Card(dl, p0, p1, unit);
 			dl->AddText(f, ts, {p0.x + pad, p0.y + pad}, gold, title.c_str(), nullptr, w - pad * 2);
 			if (g_counting) {
+				const int    shown = std::clamp(5 - static_cast<int>(secs), 1, 5);
+				if (shown != g_last_beep) { // (invocar8) a short tick on each number (the port's own sound: the game's
+					g_last_beep = shown;     // sounds would need a call into its sound engine)
+					Beep(shown == 1);
+				}
 				char         num[8];
-				std::snprintf(num, sizeof(num), "%d", std::clamp(5 - static_cast<int>(secs), 1, 5));
+				std::snprintf(num, sizeof(num), "%d", shown);
 				const float  big = std::round(110 * unit);
 				const ImVec2 sz  = f->CalcTextSizeA(big, FLT_MAX, 0, num);
 				dl->AddText(f, big, {p0.x + (w - sz.x) * 0.5f, p0.y + pad + ts + 6 * unit}, ink, num);
