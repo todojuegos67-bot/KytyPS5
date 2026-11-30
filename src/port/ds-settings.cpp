@@ -70,8 +70,8 @@ const Choice kSharpness[] = {{"auto", "Nitidez: auto"}, {"0", "Nitidez: 0"}, {"0
 const int    kSharpnessCount = 6;
 const Choice kDlssPresets[] = {{"auto", "DLSS auto"}, {"K", "DLSS 4 (K)"}, {"L", "DLSS 4.5 (L)"}, {"M", "DLSS 4.5 (M)"}};
 const int    kDlssPresetCount = 4;
-const Choice kQualities[] = {{"standard", "Máximo"}, {"high", "Alto"}, {"low", "Medio"}, {"optimizado", "Optimizado"}, {"lowest", "Bajo"}}; // draw distance (LOD)
-const int    kQualityCount = 5;
+const Choice kQualities[] = {{"ultra", "Ultra"}, {"standard", "Máximo"}, {"high", "Alto"}, {"low", "Medio"}, {"optimizado", "Optimizado"}, {"lowest", "Bajo"}}; // draw distance (LOD)
+const int    kQualityCount = 6;
 const Choice kTextureReduce[] = {{"0", "Máximo"}, {"h", "Alto"}, {"1", "Medio"}, {"o", "Optimizado"}, {"2", "Bajo"}};
 const int    kTextureReduceCount = 5;
 const Choice kShadows[] = {{"maximo", "Máximo"}, {"alto", "Alto"}, {"medio", "Medio"}, {"optimizado", "Optimizado"}, {"bajo", "Bajo"}, {"muy-bajo", "Muy bajo"}};
@@ -1388,8 +1388,12 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		cine4k = out_h >= 2160;
 	}
 	static const std::map<std::string, std::string> convars = {
-	    {"standard", "r_forceViewportHeightForPixelSizeCalc=2880"}, {"high", "r_forceViewportHeightForPixelSizeCalc=2160"},
-	    {"optimizado", "r_forceViewportHeightForPixelSizeCalc=540"}, {"lowest", "r_forceViewportHeightForPixelSizeCalc=360"}};
+	    // (reescalado-vivo 4) Como la release 9912587: Maximo ("standard", el de Rendimiento) sin convar = la altura real
+	    // (-1); 2880/2160 de a9037ba7 mantenian los modelos detallados mas lejos (mas draws en el hilo de render). Solo
+	    // Ultra / Extremo ("ultra") suben de la altura real.
+	    {"ultra", "r_forceViewportHeightForPixelSizeCalc=2160"}, {"high", "r_forceViewportHeightForPixelSizeCalc=1080"},
+	    {"low", "r_forceViewportHeightForPixelSizeCalc=720"}, {"optimizado", "r_forceViewportHeightForPixelSizeCalc=600"},
+	    {"lowest", "r_forceViewportHeightForPixelSizeCalc=480"}};
 	// (11-30) [Ghidra FUN_00a11940, every frame] +0xc54 replaces the 3D height in the LOD pixel-size factor (view+0x14);
 	// -1 (Medio) = the real 3D height. The old 1080/720/600/480 sat next to the real height (DLSS/FSR ~720-1080): no change.
 	if (auto it = convars.find(quality); it != convars.end() && demons) env.AppendConvars(it->second);
@@ -1976,8 +1980,8 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 	    // (sombras-muy-bajo) Muy bajo (and Equipo modesto) take Sombras "Muy bajo"; the others keep Maximo.
 	    // (Sombras / Detalle: Maximo / Alto in every level, the game's own: their convars - sun distances +0xd8..+0xec,
 	    // cascades +0xa00 - have no confirmed per-frame reader, and every renderconfig of the game keeps 2 cascades.)
-	    {"extremo", "0", "standard", "maximo", "alto", "ultra", "ultra", "ultra", "completa", "extremo", true, "2", 1.0, true},
-	    {"ultra", "0", "standard", "maximo", "alto", "ultra", "ultra", "alto", "completa", "ultra", true, "1", 1.0, true},
+	    {"extremo", "0", "ultra", "maximo", "alto", "ultra", "ultra", "ultra", "completa", "extremo", true, "2", 1.0, true},
+	    {"ultra", "0", "ultra", "maximo", "alto", "ultra", "ultra", "alto", "completa", "ultra", true, "1", 1.0, true},
 	    {"cine", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "completa", "alto", false, "0", 1.0, true},
 	    {"rendimiento", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "mitad", "medio", false, "0", 1.5, true},
 	    {"optimizado", "h", "high", "maximo", "alto", "normal", "normal", "normal", "mitad", "bajo", false, "0", 1.72, true},

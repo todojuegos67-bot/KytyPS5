@@ -526,6 +526,7 @@ struct NRow {
 	char          live         = 0;  // (menu-nativo-ui) 'c': render-config convars (CvApply), 'e': the emulator (EmuApply)
 	int           last         = -1; // the value last seen in S (-1: not yet)
 	int           pending      = -1; // a value chosen in the menu, applied at "Aplicar cambios"
+	bool          absent       = false; // (reescalado-vivo 4) not in S at a read since S was found
 };
 // (menu-nativo-ui) Resolución 3D: the game's own render target rebuild (Loader::DemonsSoulsRenderSize::SetRenderHeightLive).
 const Choice kRes3d[] = {{"720", "720p"}, {"900", "900p"}, {"1080", "1080p"}, {"1260", "1260p"}, {"1440", "1440p"},
@@ -567,7 +568,9 @@ bool DlssSession() { // (reescalado-vivo) the upscaler in use now (the menu can 
 const Choice kFgFija[]  = {{"fija", "x2 (fija: Equipo modesto)"}};
 const Choice kFgDlss[]  = {{"0", "Apagada"}, {"1", "DLSS x2"}, {"2", "DLSS x3"}, {"3", "DLSS x4"}};
 const Choice kFgOnOff[] = {{"0", "Apagada"}, {"1", "Encendida"}};
-const Choice kFgNueva[] = {{"0", "Apagada"}, {"1", "x2 (al reiniciar)"}};
+// (reescalado-vivo 4) Sin FG lanzada: el tipo y modo para el proximo inicio (framegen= de settings.ini, las claves del lanzador).
+const Choice kFgNueva[] = {{"sin-fg", "Apagada"}, {"amd-x2", "AMD x2 (al reiniciar)"}, {"dlss-x2", "DLSS x2 (al reiniciar)"},
+                           {"dlss-x3", "DLSS x3 (al reiniciar)"}, {"dlss-x4", "DLSS x4 (al reiniciar)"}};
 std::string FgLaunched() { // (lo que BuildLaunch lanzo de verdad)
 	const Settings& l = g_rt.launched;
 	if (FixedFg(l) || l.equipo_modesto) return "amd-x2";
@@ -650,11 +653,14 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 	    "sunShadowCascadeDistance1=250;r_contactShadowsEnabled=true;r_enableAmbientShadowing=true;r_forceViewportHeightForPixelSizeCalc=-1");
 	// (11-30) [Ghidra FUN_00a11940, every frame] +0xc54 is the height in the LOD pixel-size factor (view+0x14); -1 = the
 	// real 3D height. Values far from it so each level changes the LOD clearly (the old 1080..480 sat next to it).
-	static const std::map<std::string, std::string> quality = {{"standard", "r_forceViewportHeightForPixelSizeCalc=2880"},
-	                                                           {"high", "r_forceViewportHeightForPixelSizeCalc=2160"},
-	                                                           {"low", "r_forceViewportHeightForPixelSizeCalc=-1"},
-	                                                           {"optimizado", "r_forceViewportHeightForPixelSizeCalc=540"},
-	                                                           {"lowest", "r_forceViewportHeightForPixelSizeCalc=360"}};
+	// (reescalado-vivo 4) Los mismos valores que el lanzador (ds-settings.cpp BuildLaunch, como la release 9912587):
+	// Maximo = -1 (la altura real, el valor de fabrica de arriba), solo Ultra la sube.
+	static const std::map<std::string, std::string> quality = {{"ultra", "r_forceViewportHeightForPixelSizeCalc=2160"},
+	                                                           {"standard", "r_forceViewportHeightForPixelSizeCalc=-1"},
+	                                                           {"high", "r_forceViewportHeightForPixelSizeCalc=1080"},
+	                                                           {"low", "r_forceViewportHeightForPixelSizeCalc=720"},
+	                                                           {"optimizado", "r_forceViewportHeightForPixelSizeCalc=600"},
+	                                                           {"lowest", "r_forceViewportHeightForPixelSizeCalc=480"}};
 	if (auto it = quality.find(s.quality); it != quality.end()) add(it->second);
 	static const std::map<std::string, std::string> extra = {
 	    {"refl_ultra", "r_ssrEnableOverrides=true;r_ssrMaxIterations=192;r_ssrMaxRayLength=1400;r_ssrCutoffDistance=1500"},
@@ -827,8 +833,38 @@ void CvApply(bool log_all) {
 			const float v = static_cast<float>(std::atof(it->second.c_str()));
 			std::memcpy(j.bytes, &v, 4);
 		}
-		if (std::memcmp(block.data() + c.off, j.bytes, j.size) == 0) continue;
 		const CvNative* n = NativeOf(c.name);
+		// (reescalado-vivo 4) [Ghidra FUN_000b6520 (int) / FUN_0000c1b0 (float), los setters del juego] si obj+0x70 == 1 el
+		// valor se recorta a [obj+0x6c, obj+0x74] (con obj+0x1c bit 0: da la vuelta). Se pide ya dentro del rango, y se
+		// compara con lo recortado: 2880 por encima del maximo se reaplicaba en cada pasada (log 040151: 844 veces).
+		if (n != nullptr && c.type != 'b' && NativeOk(*n, cfg, c.off)) {
+			uint8_t  ranged = 0, flags = 0;
+			uint32_t lo = 0, hi = 0;
+			const auto* o = reinterpret_cast<const uint8_t*>(kEboot + n->obj);
+			if (Libs::LibKernel::Memory::NativeGuardedRead(&ranged, o + 0x70, 1) && ranged == 1 &&
+			    Libs::LibKernel::Memory::NativeGuardedRead(&flags, o + 0x1c, 1) &&
+			    Libs::LibKernel::Memory::NativeGuardedRead(&lo, o + 0x6c, 4) && Libs::LibKernel::Memory::NativeGuardedRead(&hi, o + 0x74, 4)) {
+				bool clipped = false;
+				if (c.type == 'i') {
+					int32_t v = 0, a = 0, b = 0;
+					std::memcpy(&v, j.bytes, 4), std::memcpy(&a, &lo, 4), std::memcpy(&b, &hi, 4);
+					const int32_t w = v < a ? a : v > b ? b : v;
+					clipped = w != v, std::memcpy(j.bytes, &w, 4);
+				} else {
+					float v = 0, a = 0, b = 0;
+					std::memcpy(&v, j.bytes, 4), std::memcpy(&a, &lo, 4), std::memcpy(&b, &hi, 4);
+					const float w = v < a ? a : v > b ? b : v;
+					clipped = w != v, std::memcpy(j.bytes, &w, 4);
+				}
+				static std::set<std::string> told;
+				if (clipped && told.insert(c.name).second) {
+					std::printf("[menu-nativo] %s=%s fuera del rango del juego (obj 0x%x: +0x6c..+0x74%s): se pide dentro del rango\n",
+					            c.name, it->second.c_str(), n->obj, (flags & 1) != 0 ? ", da la vuelta" : "");
+					std::fflush(stdout);
+				}
+			}
+		}
+		if (std::memcmp(block.data() + c.off, j.bytes, j.size) == 0) continue;
 		if (n != nullptr && NativeOk(*n, cfg, c.off)) {
 			j.n = n, j.cfg = cfg, j.off = c.off, j.text = std::string(c.name) + "=" + it->second;
 			jobs.push_back(std::move(j));
@@ -903,7 +939,11 @@ int NIndex(const NRow& r, const Settings& s) {
 	}
 	if (r.live == 'g') { // (Frame generation: lo que corre ahora)
 		if (r.choices == kFgFija) return 0;
-		if (r.choices == kFgNueva) return s.framegen != "sin-fg" && !s.framegen.empty() ? 1 : 0;
+		if (r.choices == kFgNueva) {
+			for (int i = 0; i < r.count; i++)
+				if (s.framegen == r.choices[i].id) return i;
+			return 0;
+		}
 		if (Libs::Graphics::FrameGen::FrameGenUserOff()) return 0;
 		if (r.choices == kFgDlss) return std::clamp(g_fg_live > 0 ? g_fg_live : FixedDlssGenerated(FgLaunched()), 1, r.count - 1);
 		return 1;
@@ -937,10 +977,11 @@ void InstallNative() {
 		const std::string fg = FgLaunched();
 		const int         dl = FixedDlssGenerated(fg);
 		if (FgFija()) r.choices = kFgFija, r.count = 1;
-		else if (fg == "sin-fg") r.choices = kFgNueva, r.count = 2;
+		else if (fg == "sin-fg") r.choices = kFgNueva, r.count = g_rt.pc.nvidia ? 5 : 2;
 		else if (dl > 0) r.choices = kFgDlss, r.count = 1 + std::min(dl, 3);
 		else r.choices = kFgOnOff, r.count = 2;
-		std::printf("[reescalado-vivo] FG en el menu del juego: lanzada %s -> %d opciones%s\n", fg.c_str(), r.count,
+		std::printf("[reescalado-vivo] FG al arrancar: framegen=%s de settings.ini, lanzada %s -> %d opciones en el menu%s\n",
+		            g_rt.launched.framegen.c_str(), fg.c_str(), r.count,
 		            FgFija() ? " (fija por Equipo modesto / Modo Souls: no se puede quitar)" : "");
 		std::fflush(stdout);
 	}
@@ -1030,6 +1071,12 @@ void NativeTick() {
 	// as its value moves in S, as the game's own entries are.
 	bool        changed_any = false, apply_now = true;
 	std::string line;
+	// (reescalado-vivo 4) S cargando el perfil guardado (decenas de entradas de golpe: 19 -> 142 en el log 040151) no
+	// es un cambio del jugador; uno a uno (+1 por cambio) si.
+	static size_t prev_total = 0;
+	const size_t  total      = tb.size() + ti.size() + tf.size();
+	const bool    bulk       = prev_total == 0 || total > prev_total + 4;
+	prev_total               = total;
 	for (auto& r: g_nrows) {
 		MenuNativoUi::Row probe;
 		probe.id               = r.id;
@@ -1053,8 +1100,23 @@ void NativeTick() {
 		char b[64];
 		std::snprintf(b, sizeof(b), " %s=%d(%s)", r.id, v, where);
 		line += b;
-		if (v < 0) continue;
+		if (v < 0) {
+			r.absent = true;
+			continue;
+		}
 		if (r.choices != nullptr) v = std::clamp(v, 0, r.count - 1);
+		// (reescalado-vivo 4) [Ghidra: S = q[eboot+0x2f87a20], tablas +0x18 bool / +0x40 int / +0x90 float] S guarda una
+		// entrada de una lista de Opciones solo cuando el jugador la cambia por primera vez (log 040151: S 142 -> 143 -> 144
+		// entradas int al cambiar FILTRADO16 / NITIDEZAA; SRCALIDAD=4 aparecio sin "elegido"). Antes, el primer valor
+		// visto se tomaba por el de partida y ese primer cambio se perdia en TODAS las filas del port. Ahora: una fila
+		// que no estaba en S y aparece con un valor distinto del que tiene el port es un cambio.
+		if (r.last < 0) {
+			const int had = NIndex(r, g_edit);
+			std::printf("[menu-nativo] fila %s: encontrada en S (%s) con %d%s\n", r.id, where, v,
+			            r.absent && !bulk && v != had ? " -> cambio del jugador" : " (valor de partida)");
+			std::fflush(stdout);
+			if (r.absent && !bulk && v != had) r.last = had;
+		}
 		// A change is a value that moves while the game runs (the first value seen is the one the entry was built with,
 		// settings.ini's, or the game's own saved profile's: not applied).
 		if (r.last < 0 || v == r.last) {
@@ -1139,7 +1201,7 @@ void NativeTick() {
 			if (r.choices == kFgFija) {
 				std::printf("[reescalado-vivo] FRAMEGEN: fija x2 (Equipo modesto / Modo Souls), sin cambios\n");
 			} else if (r.choices == kFgNueva) {
-				g_edit.framegen = id == "0" ? "sin-fg" : (g_rt.pc.nvidia ? "dlss-x2" : "amd-x2");
+				g_edit.framegen = id;
 				changed_any     = true;
 				std::printf("[reescalado-vivo] FRAMEGEN %s: no se lanzo con FG; guardado para el proximo inicio (framegen=%s)\n",
 				            id.c_str(), g_edit.framegen.c_str());
@@ -1150,9 +1212,12 @@ void NativeTick() {
 					g_fg_live             = gen;
 					PortLive::fg_generate = gen;
 				}
-				std::printf("[reescalado-vivo] FRAMEGEN %s: %s (lanzada %s; al momento, sus recursos se quedan)\n", id.c_str(),
+				// (reescalado-vivo 4) Tambien para el proximo inicio, con la clave del lanzador (framegen=).
+				g_edit.framegen = gen == 0 ? std::string("sin-fg") : r.choices == kFgDlss ? "dlss-x" + std::to_string(gen + 1) : FgLaunched();
+				changed_any     = true;
+				std::printf("[reescalado-vivo] FRAMEGEN %s: %s (lanzada %s; al momento, sus recursos se quedan; framegen=%s guardado para el proximo inicio)\n", id.c_str(),
 				            gen == 0 ? "apagada" : r.choices == kFgDlss ? ("DLSS x" + std::to_string(gen + 1)).c_str() : "encendida",
-				            FgLaunched().c_str());
+				            FgLaunched().c_str(), g_edit.framegen.c_str());
 			}
 			std::fflush(stdout);
 			continue;
