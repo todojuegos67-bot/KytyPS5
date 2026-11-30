@@ -3797,10 +3797,41 @@ static bool HttpExchangeTwice(const std::string& method, const std::string& url,
                               std::string* resp_body);
 
 // (rando-online) KYTY_DS_SALA unset: exactly the previous exchange.
+// (invocar2) KYTY_INVOCAR=1: the game's online traffic in the log, whole, to capture a real summon ([invocar] red ...):
+// the session manager (gameSessions, member/players with customData1, sessionMessage) and the game server's SOS
+// commands. Never the account calls (their body has the password) nor the port's own /kyty/ calls.
+static bool InvocarCaptura(const std::string& url) {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_INVOCAR");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (!on || url.find("/cuenta/") != std::string::npos || url.find("/kyty/") != std::string::npos) return false;
+	return url.find("/v1/") != std::string::npos || url.find("/sos") != std::string::npos || url.find("/dsgame/") != std::string::npos;
+}
+static void InvocarLog(const char* what, const std::string& method, const std::string& url, const std::string& text) {
+	std::string one = text.size() > 6000 ? text.substr(0, 6000) + "...(+" + std::to_string(text.size() - 6000) + ")" : text;
+	for (auto& c: one)
+		if (c == '\n' || c == '\r') c = ' ';
+	std::printf("[invocar] red %s %s %s %s\n", what, method.c_str(), url.c_str(), one.c_str());
+	std::fflush(stdout);
+}
+static bool HttpExchangeBase(const std::string& method, const std::string& url, const std::vector<std::pair<std::string, std::string>>& headers,
+                             const std::string& body, int* status, std::string* resp_headers, std::string* resp_body);
 bool HttpExchange(const std::string& method, const std::string& url,
                   const std::vector<std::pair<std::string, std::string>>& headers,
                   const std::string& body, int* status, std::string* resp_headers,
                   std::string* resp_body) {
+	if (!InvocarCaptura(url)) return HttpExchangeBase(method, url, headers, body, status, resp_headers, resp_body);
+	std::string ids;
+	for (const auto& [h, v]: headers)
+		if (h.find("SESSION-IDS") != std::string::npos || h.find("session-ids") != std::string::npos) ids = " ids=" + v;
+	InvocarLog("->", method, url, body + ids);
+	const bool ok = HttpExchangeBase(method, url, headers, body, status, resp_headers, resp_body);
+	InvocarLog(ok ? "<-" : "<- SIN RESPUESTA", method, url, std::to_string(status != nullptr ? *status : 0) + " " + (resp_body != nullptr ? *resp_body : std::string()));
+	return ok;
+}
+static bool HttpExchangeBase(const std::string& method, const std::string& url, const std::vector<std::pair<std::string, std::string>>& headers,
+                             const std::string& body, int* status, std::string* resp_headers, std::string* resp_body) {
 	const uint32_t k = SalaKey();
 	if (k == 0) return HttpExchangeTwice(method, url, headers, body, status, resp_headers, resp_body);
 	const bool ok = HttpExchangeTwice(method, url, headers, SalaOut(url, body, k), status, resp_headers, resp_body);
