@@ -136,9 +136,9 @@ namespace Barrido {
 // lista "ya golpeado" [DmgIns+0x670]: un solo fotograma rechazado deja a esa victima sin golpe el resto del ataque.
 // KYTY_GOLPES_FIX=1 (apagado): en el siguiente barrido de esa DmgIns se quita ese id de la lista, asi se vuelve a evaluar
 // (si sigue invencible se rechaza otra vez; si da golpe queda en la lista y no se repite). El nodo quitado no se libera.
-// (golpes6) KYTY_GOLPES_FIX encendido por defecto; =0 lo apaga.
+// (golpes8) KYTY_GOLPES_FIX APAGADO por defecto (=1 lo enciende): con c3aeab2 el gancho de 0x3ca320 cerraba el juego (eboot+0x3ca33a).
 inline bool FixOn() {
-	static const bool on = [] { const char* t = std::getenv("KYTY_GOLPES_FIX"); return !(t != nullptr && t[0] == '0'); }();
+	static const bool on = [] { const char* t = std::getenv("KYTY_GOLPES_FIX"); return t != nullptr && t[0] == '1'; }();
 	return on;
 }
 // (golpes6) KYTY_GOLPES_PROVOCAR=1: reproduce a proposito el fallo. En el primer contacto de cada ataque (DmgIns) con
