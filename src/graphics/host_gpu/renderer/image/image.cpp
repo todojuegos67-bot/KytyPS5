@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "local/envio1.h"
+#include "local/fmt-amd.h"
 
 #include "common/assert.h"
 #include "common/profiler.h"
@@ -1313,6 +1314,11 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	create.initialLayout = vk::ImageLayout::eUndefined;
 	create.usage         = ImageUsageFlags(graphics, info);
 	create.samples       = vulkan_sample_count(info.samples);
+
+	if (FmtAmd::On()) {
+		FmtAmd::NoteImage(graphics.GetFormatProperties(create.format), create.format, create.usage, create.extent,
+		                  create.mipLevels, info.data.address, static_cast<uint32_t>(info.guest_format));
+	}
 
 	vk::ImageFormatProperties properties {};
 	if (graphics.GetImageFormatProperties(create.format, create.imageType, create.tiling,

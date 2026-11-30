@@ -60,6 +60,21 @@ uint32_t TranslatorFeatureSet() {
 	apply(min_max, TranslatorFeatureNativeFloatMinMax);
 	apply(lane_wide, TranslatorFeatureLaneLocalWide);
 	apply(sat_nan0, TranslatorFeatureSaturateNanZero);
+	// (fmt-amd) KYTY_FMT_AMD_SIM=1: the translation only AMD GPUs get (vulkanWindow.cpp), on any GPU (local/fmt-amd.h).
+	static const bool fmt_amd_sim = [] {
+		const char* value = std::getenv("KYTY_FMT_AMD_SIM");
+		const bool  set   = value != nullptr && value[0] == '1';
+		if (set) {
+			std::printf("[fmt-amd] SIM: traduccion de shaders estilo AMD en esta GPU (slots de tabla en el uso, min/max "
+			            "nativos, saturate NaN->0, sin mitades cooperativas)\n");
+			std::fflush(stdout);
+		}
+		return set;
+	}();
+	if (fmt_amd_sim) {
+		features |= TranslatorFeatureTableSlotsAtUse | TranslatorFeatureNativeFloatMinMax | TranslatorFeatureSaturateNanZero;
+		features &= ~TranslatorFeatureCooperativeHalves;
+	}
 	// (Forced on only where the device has it: a pipeline of it fails elsewhere.)
 	apply(interlock, TranslatorFeaturePixelInterlock & device);
 	return features;

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
+#include "local/fmt-amd.h"
 
 #include "common/assert.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -349,6 +350,11 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		     normalized.level_count, normalized.base_layer, normalized.layer_count,
 		     static_cast<vk::ImageUsageFlags::MaskType>(normalized.usage), image.mip_levels,
 		     image.layers);
+	}
+
+	if (FmtAmd::On()) {
+		FmtAmd::NoteView(m_graphics.GetFormatProperties(normalized.format), image.format, normalized.format,
+		                 view_info.usage, image.usage);
 	}
 
 	for (const auto& cached: views) {
