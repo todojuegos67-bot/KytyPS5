@@ -124,7 +124,7 @@ bool HostSpot(std::string* out) {
 }
 
 // (invocar7) Approved by the user (30/11): only in memory, only with KYTY_INVOCAR=1 online, nothing on disk or in the
-// save. Two of the game's form rules, so that host and guest can be in body or soul form:
+// save. Three of the game's form rules (3: approved 01/12), so that host and guest can be in body or soul form:
 //  1. DSNetworkClient's poll (@0x65fac0): "cmp [rbp-0xd8],0 ; jne" at 0x65fc6f/0x65fc76 skips getSummonSigns when
 //     *(*(0x27e6948)+0x10)+0x94 != 0 (soul form): the jne (75 51) becomes two nops -> a host in soul form gets signs.
 //  2. DsSessionManagerImp::Update (@0x647960): at 0x647f81 "cmp [rax+0x94],0 ; jne +0x1aa" -> when 0 (body form) it
@@ -140,6 +140,11 @@ void FormRules() {
 	static const Change changes[] = {
 	    {0x65fc70, {0xbd, 0x28, 0xff, 0xff, 0xff, 0x00, 0x75, 0x51}, {0xbd, 0x28, 0xff, 0xff, 0xff, 0x00, 0x90, 0x90}, "anfitrion en forma de alma"},
 	    {0x647f88, {0x0f, 0x85, 0xaa, 0x01, 0x00, 0x00, 0x48, 0x8b}, {0xe9, 0xab, 0x01, 0x00, 0x00, 0x90, 0x48, 0x8b}, "invitado en forma humana"},
+	    // 3. (invocar10, approved by the user 01/12) SosSignMan::Update (@0x3f8b30): "cmp [rax+0x94],0 ; sete dl" at
+	    //    0x3f8e95 / 0x3f8e9c: a blue or red sign is put in the world only if the host is in body form (else dropped:
+	    //    log B 20261201-001718, a host in soul form got the sign 8 times and never had it). sete dl (0f 94 c2) ->
+	    //    mov dl,1 ; nop (b2 01 90): the qword at 0x3f8e98 (its first 4 bytes, the cmp's, and the last one stay).
+	    {0x3f8e98, {0x00, 0x00, 0x00, 0x00, 0x0f, 0x94, 0xc2, 0x48}, {0x00, 0x00, 0x00, 0x00, 0xb2, 0x01, 0x90, 0x48}, "senales con el anfitrion en forma de alma"},
 	};
 	for (const auto& c: changes) {
 		auto*   p   = reinterpret_cast<volatile long long*>(kEb + c.at);
