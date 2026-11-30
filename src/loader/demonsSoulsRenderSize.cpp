@@ -544,6 +544,9 @@ uint32_t BootOutputHeight() {
 }
 
 const char* SetOutputSizeLive(uint32_t height) {
+	// (menu-simple, 11-30, el usuario) Apagado: el menu ya no cambia la resolucion de pantalla (se cambia en el lanzador).
+	// KYTY_PANTALLA_VIVO=1 solo para una prueba; sin el no se escribe nada del juego.
+	if (const char* on = std::getenv("KYTY_PANTALLA_VIVO"); on == nullptr || std::strcmp(on, "1") != 0) return "apagado (KYTY_PANTALLA_VIVO)";
 	const auto& l = LiveState();
 	if (l.setter_imm == 0 || !l.found) return "sin los sitios del tamano de salida (otra version del juego o sin la ruta del reescalador)";
 	if (g_wide_output != 0 || g_wide_aspect != 0.0) return "con un aspecto mas ancho que 16:9 la salida del juego es la suya";
