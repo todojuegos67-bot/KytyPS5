@@ -319,6 +319,8 @@ static int KYTY_SYSV_ABI PsmlDispatch(uint64_t handle, const CommandSpan* span, 
 	packet.context       = context->number;
 	packet.output_width  = context->width;
 	packet.output_height = context->height;
+	if (const uint64_t live = Graphics::SuperResolution::g_output_live.load(std::memory_order_relaxed); live != 0) // (pantalla-vivo)
+		packet.output_width = static_cast<uint32_t>(live >> 32u), packet.output_height = static_cast<uint32_t>(live);
 	std::memcpy(packet.parameters, params, sizeof(packet.parameters));
 	for (uint32_t slot = 0; slot < Graphics::SuperResolution::TextureSlots; slot++) {
 		const uint32_t* descriptor = nullptr;
@@ -383,8 +385,10 @@ static int KYTY_SYSV_ABI PsmlGetMipBias(uint64_t handle, float* out_bias, uint32
 	}
 
 	(void)width;
-	*out_bias = height != 0 && context->height != 0
-	                ? static_cast<float>(std::log2(static_cast<double>(height) / static_cast<double>(context->height)) - 0.5)
+	const uint64_t live     = Graphics::SuperResolution::g_output_live.load(std::memory_order_relaxed); // (pantalla-vivo)
+	const uint32_t output_h = live != 0 ? static_cast<uint32_t>(live) : context->height;
+	*out_bias = height != 0 && output_h != 0
+	                ? static_cast<float>(std::log2(static_cast<double>(height) / static_cast<double>(output_h)) - 0.5)
 	                : 0.0f;
 
 	return OK;

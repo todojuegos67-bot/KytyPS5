@@ -1467,6 +1467,27 @@ void WindowRun() {
 	g_window->render_context->GetPipelineCache().Save();
 }
 
+// (pantalla-vivo) The menu's Resolucion de pantalla in a window: the window's client size, on the window's thread (the
+// swapchain then follows the client size, as when the player resizes it). Full screen (desktop or exclusive): false,
+// the swapchain stays the display's and the presenter scales the game's frame to it.
+bool WindowRequestSize(uint32_t width, uint32_t height) {
+	if (g_window == nullptr || g_window->window == nullptr || width == 0 || height == 0) return false;
+	const auto flags = static_cast<uint32_t>(SDL_GetWindowFlags(g_window->window));
+	if ((flags & static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0u || (flags & static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN)) != 0u)
+		return false;
+	g_window->PostToMainThread([width, height] {
+		if (g_window == nullptr || g_window->window == nullptr) return;
+		SDL_RestoreWindow(g_window->window); // (from maximized)
+		SDL_SetWindowSize(g_window->window, static_cast<int>(width), static_cast<int>(height));
+		int w = 0, h = 0;
+		SDL_GetWindowSize(g_window->window, &w, &h);
+		std::printf("[menu-nativo] PANTALLA: ventana a %ux%u (pedido %ux%u; la swapchain sigue al tamano de la ventana)\n",
+		            static_cast<uint32_t>(w), static_cast<uint32_t>(h), width, height);
+		std::fflush(stdout);
+	});
+	return true;
+}
+
 void WindowShutdown() {
 	if (g_window != nullptr) {
 		Controller::EmergencyShutdown();

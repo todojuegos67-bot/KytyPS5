@@ -83,7 +83,7 @@ struct FrameInputs {
 // becomes SDL's Vulkan loader, and so the proxy of instance, device and swapchain calls).
 void Initialize();
 // (reescalado-vivo) The render size DLSS super resolution takes for `ratio` at its current output (NGX optimal settings).
-bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height);
+bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height, uint32_t output_width = 0, uint32_t output_height = 0); // (pantalla-vivo: output_* != 0, for that output)
 // After Initialize: Streamline is loaded (device creation then adds what it relies on but does
 // not add itself, VK_KHR_present_id for its VK_NV_low_latency2).
 [[nodiscard]] bool Requested();

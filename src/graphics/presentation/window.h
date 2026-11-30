@@ -11,6 +11,8 @@ class Presenter;
 [[nodiscard]] Presenter& WindowInit(uint32_t width, uint32_t height);
 void                     WindowRun();
 void                     WindowShutdown();
+// (pantalla-vivo) A window (not full screen): its client size, on the window's thread. False when full screen.
+bool WindowRequestSize(uint32_t width, uint32_t height);
 
 } // namespace Libs::Graphics
 

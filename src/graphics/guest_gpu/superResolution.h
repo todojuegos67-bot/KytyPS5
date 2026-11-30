@@ -1,6 +1,7 @@
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SUPER_RESOLUTION_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SUPER_RESOLUTION_H_
 
+#include <atomic>
 #include <cstdint>
 
 namespace Libs::Graphics::SuperResolution {
@@ -21,6 +22,10 @@ struct Packet {
 	uint32_t textures[TextureSlots][8] {};  // the T#s
 	uint32_t parameters[ParameterBytes / 4] {};
 };
+
+// (pantalla-vivo) The game's frame after the upscaler changed while playing (DemonsSoulsRenderSize::SetOutputSizeLive):
+// width << 32 | height for every context's output (libPsml.cpp), 0 = the size each context was made with.
+inline std::atomic<uint64_t> g_output_live {0};
 
 inline constexpr uint32_t PacketDwords = 1 + static_cast<uint32_t>(sizeof(Packet) / 4); // with the header
 
