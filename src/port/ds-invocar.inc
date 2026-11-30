@@ -34,7 +34,12 @@ int                            g_sel = 0, g_choice = 0; // the list's row; the n
 //         returned in rax (x, y) and rdx (z)).
 //  Both run on the game's matching thread: sceNpCheckCallback (CrossgenMatchingSystem::Update @0x13a4ef0).
 constexpr uint64_t kEb = 0x900000000ull;
+void Queue(const char* op, const std::string& arg, bool yes); // (below)
 std::atomic<bool>     g_place_sign {false};
+std::atomic<bool>     g_need_spot {false};                 // (invocar7) host: send my spot (a guest accepted)
+std::chrono::steady_clock::time_point g_sign_since {};     // (invocar7) guest: when the invisible sign went down
+bool                  g_sign_check = false;
+std::deque<std::pair<std::string, std::string>> g_notices; // (invocar7) who, text: shown by Draw (g_m)
 std::deque<std::pair<std::string, std::chrono::steady_clock::time_point>> g_to_summon; // host: guests' accountIds (g_m)
 std::string           g_join_host;                         // guest: who I accepted (for the countdown text)
 std::chrono::steady_clock::time_point g_count_start {};    // guest: the 5 s countdown after "Sí"
@@ -67,29 +72,82 @@ void PlaceInvisibleSign() { // guest, game thread
 	std::fflush(stdout);
 }
 
-bool TrySummon(const std::string& acc) { // host, game thread: true when done (or impossible)
-	using Find   = uint64_t(KYTY_SYSV_ABI*)(uint64_t, uint64_t);
-	using Touch  = void(KYTY_SYSV_ABI*)(uint64_t, uint64_t);
-	using Clear  = void(KYTY_SYSV_ABI*)(uint64_t);
+// (invocar7) The host's spot for its guests (the server puts their invisible signs there): FUN_00325bb0(chr) returns
+// x, y in rax and z in rdx (Ghidra @0x3fa8e0, the caller reads them so). false: no player now.
+bool HostSpot(std::string* out) {
 	struct Ret {
 		uint64_t xy, z;
 	};
 	using PosFn          = Ret(KYTY_SYSV_ABI*)(uint64_t);
+	const uint64_t world = Rd64(kEb + 0x27cf378);
+	const uint64_t chr   = world != 0 ? Rd64(world + 0x258) : 0;
+	if (chr == 0) return false;
+	const Ret r = reinterpret_cast<PosFn>(kEb + 0x325bb0)(chr);
+	const auto f = [](uint32_t bits) { return std::bit_cast<float>(bits); };
+	char       b[96];
+	std::snprintf(b, sizeof(b), "%.4f,%.4f,%.4f", f(static_cast<uint32_t>(r.xy)), f(static_cast<uint32_t>(r.xy >> 32)), f(static_cast<uint32_t>(r.z)));
+	*out = b;
+	return true;
+}
+
+// (invocar7) Approved by the user (30/11): only in memory, only with KYTY_INVOCAR=1 online, nothing on disk or in the
+// save. Two of the game's form rules, so that host and guest can be in body or soul form:
+//  1. DSNetworkClient's poll (@0x65fac0): "cmp [rbp-0xd8],0 ; jne" at 0x65fc6f/0x65fc76 skips getSummonSigns when
+//     *(*(0x27e6948)+0x10)+0x94 != 0 (soul form): the jne (75 51) becomes two nops -> a host in soul form gets signs.
+//  2. DsSessionManagerImp::Update (@0x647960): at 0x647f81 "cmp [rax+0x94],0 ; jne +0x1aa" -> when 0 (body form) it
+//     leaves the session ("How did we summon a live player as a Blue Phantom!"): the jne (0f 85 aa 01 00 00) becomes
+//     jmp (e9 ab 01 00 00 90) -> a guest in body form stays. One aligned 8-byte exchange each; the bytes are checked
+//     first (not as expected: nothing is written, a log line says so).
+void FormRules() {
+	struct Change {
+		uint64_t    at;      // the aligned qword
+		uint8_t     old[8], now[8];
+		const char* what;
+	};
+	static const Change changes[] = {
+	    {0x65fc70, {0xbd, 0x28, 0xff, 0xff, 0xff, 0x00, 0x75, 0x51}, {0xbd, 0x28, 0xff, 0xff, 0xff, 0x00, 0x90, 0x90}, "anfitrion en forma de alma"},
+	    {0x647f88, {0x0f, 0x85, 0xaa, 0x01, 0x00, 0x00, 0x48, 0x8b}, {0xe9, 0xab, 0x01, 0x00, 0x00, 0x90, 0x48, 0x8b}, "invitado en forma humana"},
+	};
+	for (const auto& c: changes) {
+		auto*   p   = reinterpret_cast<volatile long long*>(kEb + c.at);
+		uint8_t cur[8] {};
+		if (!Libs::LibKernel::Memory::NativeGuardedRead(cur, reinterpret_cast<const void*>(kEb + c.at), 8)) {
+			std::printf("[invocar] forma: no se pudo leer 0x%llx (%s): sin cambio\n", static_cast<unsigned long long>(c.at), c.what);
+			continue;
+		}
+		if (std::memcmp(cur, c.now, 8) == 0) continue; // already
+		if (std::memcmp(cur, c.old, 8) != 0) {
+			std::printf("[invocar] forma: bytes distintos en 0x%llx (%s): sin cambio\n", static_cast<unsigned long long>(c.at), c.what);
+			continue;
+		}
+		DWORD prev = 0;
+		if (VirtualProtect(const_cast<long long*>(p), 8, PAGE_EXECUTE_READWRITE, &prev) == 0) {
+			std::printf("[invocar] forma: VirtualProtect fallo en 0x%llx (%s)\n", static_cast<unsigned long long>(c.at), c.what);
+			continue;
+		}
+		long long o = 0, n = 0;
+		std::memcpy(&o, c.old, 8);
+		std::memcpy(&n, c.now, 8);
+		const bool ok = InterlockedCompareExchange64(p, n, o) == o;
+		VirtualProtect(const_cast<long long*>(p), 8, prev, &prev);
+		FlushInstructionCache(GetCurrentProcess(), const_cast<long long*>(p), 8);
+		std::printf("[invocar] forma: %s %s (0x%llx, solo en memoria)\n", c.what, ok ? "permitido" : "NO cambiado", static_cast<unsigned long long>(c.at));
+	}
+	std::fflush(stdout);
+}
+
+bool TrySummon(const std::string& acc) { // host, game thread: true when done (or impossible)
+	using Find   = uint64_t(KYTY_SYSV_ABI*)(uint64_t, uint64_t);
+	using Touch  = void(KYTY_SYSV_ABI*)(uint64_t, uint64_t);
+	using Clear  = void(KYTY_SYSV_ABI*)(uint64_t);
 	const uint64_t ev    = Rd64(kEb + 0x27b27a0);
 	const uint64_t signs = ev != 0 ? Rd64(ev + 0x28) : 0;
 	if (signs == 0) return false;
 	const uint64_t id   = std::strtoull(acc.c_str(), nullptr, 10);
 	const uint64_t sign = reinterpret_cast<Find>(kEb + 0x3faae0)(signs, id);
 	if (sign == 0) return false; // not here yet: the next getSummonSigns (5-10 s)
-	const uint64_t world = Rd64(kEb + 0x27cf378);
-	const uint64_t chr   = world != 0 ? Rd64(world + 0x258) : 0;
-	if (chr != 0) {
-		const Ret r = reinterpret_cast<PosFn>(kEb + 0x325bb0)(chr);
-		auto*     f = reinterpret_cast<uint32_t*>(sign + 0x18);
-		f[0]        = static_cast<uint32_t>(r.xy);
-		f[1]        = static_cast<uint32_t>(r.xy >> 32);
-		f[2]        = static_cast<uint32_t>(r.z);
-	}
+	// (invocar7) the sign is NOT moved: its position goes into customData1 and the guest compares it with its own
+	// (the server already put both at the host's spot, op "posicion")
 	reinterpret_cast<Touch>(kEb + 0x3fa0c0)(signs, sign);
 	reinterpret_cast<Clear>(kEb + 0x3fbb60)(signs);
 	std::printf("[invocar] invocando a %s (su senal invisible, tocada por el emulador)\n", acc.c_str());
@@ -102,15 +160,47 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 	const auto  now  = std::chrono::steady_clock::now();
 	if (now - last < std::chrono::milliseconds(250)) return;
 	last = now;
-	if (g_place_sign.exchange(false)) PlaceInvisibleSign();
+	static bool rules = false;
+	if (!rules) {
+		rules = true;
+		FormRules();
+	}
+	if (g_place_sign.exchange(false)) {
+		PlaceInvisibleSign();
+		std::lock_guard lock(g_m);
+		g_sign_since = now;
+		g_sign_check = true;
+	}
+	if (g_need_spot.exchange(false)) { // (invocar7) a guest accepted: where it will appear
+		std::string spot;
+		if (HostSpot(&spot)) {
+			std::lock_guard lock(g_m);
+			Queue("posicion", spot, false);
+			std::printf("[invocar] tus invitados apareceran en %s\n", spot.c_str());
+		} else {
+			g_need_spot = true; // no player yet: the next tick
+		}
+	}
 	std::string acc;
 	{
 		std::lock_guard lock(g_m);
 		while (!g_to_summon.empty() && now > g_to_summon.front().second) {
 			std::printf("[invocar] la senal de %s no llego en 90 s: invocacion cancelada\n", g_to_summon.front().first.c_str());
+			g_notices.push_back({g_to_summon.front().first, I18n::T("No ha llegado su señal en 90 s: invocación cancelada")});
 			g_to_summon.pop_front();
 		}
 		if (!g_to_summon.empty()) acc = g_to_summon.front().first;
+		if (g_sign_check && now - g_sign_since > std::chrono::seconds(90)) { // (invocar7) the guest side
+			g_sign_check = false;
+			uint64_t w = reinterpret_cast<uint64_t(KYTY_SYSV_ABI*)()>(kEb + 0x67eb70)();
+			uint64_t lv2 = w != 0 ? Rd64(w + 0x20) : 0;
+			if (w != 0 && (lv2 == 0 || Rd8(w + 0x30) == 0)) lv2 = w + 8;
+			const uint64_t mgr = lv2 != 0 ? Rd64(lv2 + 8) : 0;
+			if (mgr != 0 && Rd8(mgr + 0x11c) == 1) { // its sign is still waiting: nobody summoned it
+				std::printf("[invocar] en 90 s %s no te ha invocado\n", g_join_host.c_str());
+				g_notices.push_back({g_join_host, I18n::T("No ha podido invocarte en 90 s")});
+			}
+		}
 	}
 	if (!acc.empty() && TrySummon(acc)) {
 		std::lock_guard lock(g_m);
@@ -135,7 +225,7 @@ bool Joining() { // (invocar6) the countdown or the "entrando" card after it
 }
 bool Visible() { return Enabled() && (g_panel.load() || Prompting() || Joining()); }
 
-void Queue(const char* op, const std::string& arg, bool yes = false) { // (g_m held)
+void Queue(const char* op, const std::string& arg, bool yes) { // (g_m held)
 	g_ops.push_back({op, arg, yes ? "1" : "0"});
 }
 
@@ -205,6 +295,7 @@ void Start() {
 						if (a.id == g_sent_id) g_sent_id.clear(), g_sent_to.clear();
 						if (a.yes && !a.account.empty()) { // (invocar6) its invisible sign comes; summoned on arrival
 							g_to_summon.emplace_back(a.account, std::chrono::steady_clock::now() + std::chrono::seconds(90));
+							g_need_spot = true; // (invocar7) before its countdown ends (5 s)
 							std::printf("[invocar] esperando la senal invisible de %s para invocarlo\n", a.who.c_str());
 						}
 					}
@@ -273,11 +364,11 @@ bool OnEvent(const SDL_Event& e) {
 			case SDLK_KP_ENTER:
 				if (e.key.repeat == 0 && g_sent_id.empty() && g_sent_to.empty() && g_sel >= 0 && g_sel < n) {
 					g_sent_to = g_online[static_cast<size_t>(g_sel)];
-					Queue("invitar", g_sent_to);
+					Queue("invitar", g_sent_to, false);
 				}
 				break;
 			case SDLK_DELETE:
-				if (!g_sent_id.empty()) Queue("cancelar", g_sent_id);
+				if (!g_sent_id.empty()) Queue("cancelar", g_sent_id, false);
 				break;
 			case SDLK_ESCAPE: g_panel = false; break;
 			default: return false;
@@ -304,6 +395,15 @@ void Card(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float unit) {
 }
 
 void Draw(float width, float height) {
+	if (Enabled()) { // (invocar7) the 90 s notices, as the chat's toasts
+		std::lock_guard lock(g_m);
+		while (!g_notices.empty()) {
+			const auto n = g_notices.front();
+			g_notices.pop_front();
+			std::lock_guard tl(ChatUi::g_cm);
+			ChatUi::Toast(n.first, n.second, false);
+		}
+	}
 	if (!Visible()) return;
 	std::lock_guard lock(g_m);
 	const float unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);

@@ -553,6 +553,13 @@ struct Server {
 			sign.Set("platform", J::Int(p.Get("platform") ? p.Get("platform")->AsInt(1) : 1));
 			double x, y, z;
 			Vec(p.Get("pos"), &x, &y, &z);
+			// (invocar7) an F3 summon: the sign goes where the HOST is (its emulator sent it, op "posicion"). Ghidra: the host
+			// puts the touched sign's {u8 0, f32 x, y, z, i32 type} in the session's customData1 (PATCH, @0x13b8830) and the guest
+			// joins only if it matches ITS OWN sign as the server echoed it here (log B 20261130-222518: the host moved the sign,
+			// customData1 differed, the guest read it in a loop and never joined). Both copies come from this one JSON, so they
+			// match; the phantom appears at the sign, by the host.
+			if (auto ia = inv_activa.find(acc); ia != inv_activa.end() && Now() - ia->second.second < 300)
+				if (auto hp = inv_pos.find(ia->second.first); hp != inv_pos.end()) x = hp->second[0], y = hp->second[1], z = hp->second[2];
 			J pos = J::Obj();
 			pos.Set("x", J::Num(x)); pos.Set("y", J::Num(y)); pos.Set("z", J::Num(z));
 			sign.Set("pos", pos);
@@ -657,16 +664,11 @@ struct Server {
 				}
 			}
 			// (invocar6) an F3 summon's sign for this host: given whatever it asked (SetSummonSigns @0x671580 files it by
-			// its signType), 500 below the guest's spot so it is not seen; the host's emulator moves it to the host and
-			// touches it (ds-invocar.inc).
+			// its signType), at the host's own spot (see addSummonSign); the host's emulator touches it at once (ds-invocar.inc).
 			if (cmd == "getSummonSigns")
 				for (const auto& r: store.senales.a)
 					if (r.Get("para") && r.Get("para")->AsStr() == acc && r.Get("t")->AsNum() > Now() - 120) {
-						J sign = *r.Get("sign");
-						for (auto& kv: sign.o)
-							if (kv.first == "pos")
-								for (auto& c: kv.second.o)
-									if (c.first == "y") c.second = J::Num(c.second.AsNum() - 500);
+						const J& sign = *r.Get("sign"); // (invocar7) exactly as echoed to the guest (customData1 must match)
 						J g = J::Obj();
 						g.Set("signType", J::Int(2));
 						g.Set("ignoredPassword", J::Int(0));
@@ -855,6 +857,7 @@ struct Server {
 	std::map<std::string, Invitacion>      inv;           // id -> pending invitation
 	std::map<std::string, std::vector<J>>  inv_resp;      // inviter name -> answers not delivered yet
 	std::map<std::string, double>          inv_seen;      // name -> last "lista" (in the game with F3 on)
+	std::map<std::string, std::array<double, 3>> inv_pos; // (invocar7) host accountId -> where its F3 guests appear
 	std::map<std::string, std::string>     inv_sala;      // (invocar6) name -> randomizer sala ("" without it)
 	// (invocar6) guests at once per host: maxPlayers - 1. Ghidra: SosSignMan summon (@0x3fa0c0) compares the phantoms with
 	// FUN_002f1750 (= *(0x27bf378)+0xb34, the session size) and the game's session asks maxPlayers 6 (POST /v1/gameSessions).
@@ -919,6 +922,12 @@ struct Server {
 				Log("invocar: " + name + " invita a " + to + " (" + got + ")");
 			}
 			out.Set("id", J::Str(got));
+		} else if (op == "posicion") { // (invocar7) the host's spot "x,y,z" (its emulator, when a guest accepts)
+			std::array<double, 3> v {};
+			if (const J* acc = psn.accounts.Get(name); acc != nullptr && std::sscanf(id.c_str(), "%lf,%lf,%lf", &v[0], &v[1], &v[2]) == 3) {
+				inv_pos[acc->Get("accountId")->AsStr()] = v;
+				Log("invocar: " + name + " invoca en " + id);
+			}
 		} else if (op == "responder" || op == "cancelar") {
 			auto it = inv.find(id);
 			const bool mine = it != inv.end() && (op == "responder" ? it->second.a == name : it->second.de == name);
