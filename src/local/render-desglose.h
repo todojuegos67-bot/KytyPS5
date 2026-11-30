@@ -30,6 +30,9 @@ enum Cell : uint32_t {
 	// direcciones leidas, o ambas, son las mismas que en el fotograma anterior (tabla directa de 64K con etiqueta de
 	// fotograma: una colision solo cuenta de menos). Y el suelo del reloj: ciclos de un par de lecturas TSC vacio.
 	NRepEval, NRepContent, NRepAddr, NRepBoth, YFloor, NFloor,
+	// (en-sitio) Draws de tabla que no reusan en sitio y por que (el primer motivo que falla), y cuantos emiten
+	// targets / transitan el set. Solo contadores, sin reloj.
+	NSitioNo, NSitioCmd, NSitioState, NSitioSet, NSitioEpoch, NSitioOwn, NSitioTargets, NSitioTransit,
 	NCells
 };
 inline std::atomic<uint64_t> g[NCells] {};
@@ -136,6 +139,10 @@ inline void Window(double frames, double ns_per_cycle) {
 	std::printf("[render-desglose] decodificar por fotograma: evaluar %.3f ms (%.0f llamadas) de ello leer palabras %.3f ms "
 	            "(%.0f) y localizar %.3f ms (%.0f) | reunir %.3f ms (%.0f)\n",
 	            ms(YEval), pf(NEval), ms(YRead), pf(NRead), ms(YLocate), pf(NLocate), ms(YGather), pf(NGather));
+	std::printf("[render-desglose] en sitio: no %.0f de %.0f draws (motivo: otro command buffer %.0f, otro estado %.0f, otro set %.0f, "
+	            "imagenes cambiadas %.0f, no propio %.0f) | emiten targets %.0f, transitan set %.0f\n",
+	            pf(NSitioNo), pf(NDraws), pf(NSitioCmd), pf(NSitioState), pf(NSitioSet), pf(NSitioEpoch), pf(NSitioOwn),
+	            pf(NSitioTargets), pf(NSitioTransit));
 	{
 		const double floors = static_cast<double>(v[NFloor] - last[NFloor]);
 		const double floor_ns = floors > 0 ? static_cast<double>(v[YFloor] - last[YFloor]) * ns_per_cycle / floors : 0.0;

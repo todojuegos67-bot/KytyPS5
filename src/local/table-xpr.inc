@@ -3450,6 +3450,17 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			                         target.requested.IsDepth());
 	const bool in_place      = same_command && emit.state == &draw_state && table.last_set == set &&
 	                      table.images_epoch == images_epoch && own;
+	if (!in_place && Techo::On()) { // (render-desglose: en-sitio, solo TECHO)
+		RenderDesglose::Add(RenderDesglose::NSitioNo);
+		RenderDesglose::Add(!same_command                ? RenderDesglose::NSitioCmd
+		                    : emit.state != &draw_state  ? RenderDesglose::NSitioState
+		                    : table.last_set != set      ? RenderDesglose::NSitioSet
+		                    : table.images_epoch != images_epoch ? RenderDesglose::NSitioEpoch
+		                                                         : RenderDesglose::NSitioOwn);
+		if (!own || draw_state.emitted_epoch != images_epoch) RenderDesglose::Add(RenderDesglose::NSitioTargets);
+		if (!own || set->transit_epoch != images_epoch || set->transit_state != &draw_state)
+			RenderDesglose::Add(RenderDesglose::NSitioTransit);
+	}
 	if (!in_place) {
 		// The same for the targets apart, as this draw state's last emission left them, and the set's images, as its
 		// last transit under this state did (the passes alternate materials: another set or state in between).
