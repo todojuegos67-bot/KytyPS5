@@ -349,7 +349,11 @@ struct Server {
 		d.Set("setWanderingGhostInterval", J::Int(30));
 		d.Set("getBloodMessageNum", J::Int(50)); // 50..100
 		d.Set("getReplayListNum", J::Int(50));
-		for (const char* k: {"getBluePhantomNum", "getRedPhantomNum", "getBlackPhantomNum", "getOrangePhantomNum"}) d.Set(k, J::Int(0));
+		// (invocar3) Ghidra @0x661960..0x661a45: each one is min(value, 50) into the table at 0x27256c0 indexed by signType
+		// (0 getBlackPhantomNum = force-join, 1 getRedPhantomNum = red sign / black phantom, 2 getBluePhantomNum = blue sign /
+		// white phantom, 3 getOrangePhantomNum); getSummonSigns (@0x662ca0) sends that table entry as "maxSigns". With 0 (as
+		// before) every query asked for 0 signs and the server answered none: a sign put down was never seen.
+		for (const char* k: {"getBluePhantomNum", "getRedPhantomNum", "getBlackPhantomNum", "getOrangePhantomNum"}) d.Set(k, J::Int(10));
 		d.Set("getSOSQueryInternvalMin", J::Int(30));
 		d.Set("getSOSRefreshInternval", J::Int(30));
 		d.Set("getSOSQueryInternvalMax", J::Int(60));
@@ -597,7 +601,20 @@ struct Server {
 					return r.Get("account")->AsStr() != acc && r.Get("t")->AsNum() > Now() - 120 &&
 					       (!r.Get("block") || static_cast<long long>(static_cast<uint32_t>(r.Get("block")->AsInt())) == blk);
 				};
+				// (invocar3) Ghidra @0x65fac0 (the 3 s poll): type 1 (red signs) is always asked; type 2 (blue signs, co-op)
+				// and type 0 (ignorePassword 1) only while the boss of that area is alive (@0x2078f0: event flag of
+				// 0x24fbdc0[area][sub], e.g. 4096 for 1-1) or with the password setting on (settings +0x308, +0x2f0).
+				// maxSigns is getXxxPhantomNum of getServerState (see State). Answered strictly by type, as PSN would.
 				if (asked != nullptr && asked->t == J::T::Arr) {
+					bool blue = false;
+					for (const auto& q: asked->a) if (q.Get("signType") && q.Get("signType")->AsInt() == 2) blue = true;
+					if (!blue)
+						for (const auto& r: store.senales.a)
+							if (Live(r) && r.Get("type")->AsInt() == 2) {
+								Log("sos: " + acc + " no pide senales azules en el bloque " + std::to_string(blk) +
+								    " (el juego no las busca si el jefe de la zona ya esta muerto, salvo con contrasena activada)");
+								break;
+							}
 					for (const auto& q: asked->a) {
 						const long long type   = q.Get("signType") ? q.Get("signType")->AsInt() : 0;
 						const long long most   = q.Get("maxSigns") ? std::max<long long>(q.Get("maxSigns")->AsInt(), 0) : 8;
@@ -910,6 +927,10 @@ struct Server {
 		pl.Set("platform", J::Str(in.Get("platform") ? in.Get("platform")->AsStr() : "PS5"));
 		pl.Set("onlineId", J::Str(psn.names.count(id) ? psn.names[id] : ""));
 		pl.Set("joinState", J::Str(in.Get("joinState") ? in.Get("joinState")->AsStr() : default_state));
+		// (invocar3) the member polls (@0x13b4f80 "fields=member(players)&joinStateFilter=JOINED", @0x13b93b0
+		// "fields=representative,member(players)") read accountId, onlineId AND joinTimestamp of each player as strings
+		// (strtoull/strtoll): a missing one is the null value of 0x668af0 -> a null string read (crash of the host).
+		pl.Set("joinTimestamp", J::Str(std::to_string(static_cast<long long>(Now() * 1000))));
 		if (const J* cd = in.Get("customData1")) pl.Set("customData1", *cd);
 		if (const J* pc = in.Get("pushContexts")) pl.Set("pushContexts", *pc);
 		pl.Set("t", J::Num(Now()));
@@ -919,10 +940,20 @@ struct Server {
 		for (auto& kv: s.o) if (kv.first == "member") for (auto& m: kv.second.o) if (m.first == "players") return &m.second;
 		return nullptr;
 	}
-	J View(J s) { // a session as the game reads it (any fields asked: all are given)
+	J View(J s, const std::string& query = std::string()) { // a session as the game reads it (any fields asked: all are given)
 		J out = J::Obj();
 		for (const char* k: {"sessionId", "createdTimestamp", "maxPlayers", "customData1", "matchmaking", "representative", "member", "joinDisabled"})
 			if (const J* v = s.Get(k)) out.Set(k, *v);
+		// (invocar3) "joinStateFilter=JOINED" (@0x13b4f80, the host's poll of who is in): only those players, as PSN does.
+		// Before, a RESERVED player (invited by touching a sign, not in yet) was listed as already in.
+		const auto f = query.find("joinStateFilter=");
+		if (f != std::string::npos) {
+			const std::string want = query.substr(f + 16, query.find('&', f) == std::string::npos ? std::string::npos : query.find('&', f) - f - 16);
+			if (J* pl = Players(out)) {
+				auto& v = pl->a;
+				v.erase(std::remove_if(v.begin(), v.end(), [&](const J& m) { return m.Get("joinState")->AsStr() != want; }), v.end());
+			}
+		}
 		return out;
 	}
 	static std::vector<std::string> SplitIds(std::string v) {
@@ -989,7 +1020,7 @@ struct Server {
 		if (path == "/v1/gameSessions" && method == "GET") {
 			J list = J::Arr();
 			for (const auto& id: ids_header())
-				if (auto it = psn.sessions.find(id); it != psn.sessions.end()) list.Push(View(it->second));
+				if (auto it = psn.sessions.find(id); it != psn.sessions.end()) list.Push(View(it->second, query));
 			J out = J::Obj(); out.Set("gameSessions", list); return out;
 		}
 		if (path == "/v1/gameSessions" && method == "POST") {
@@ -1046,7 +1077,7 @@ struct Server {
 				*status = 200;
 				return J::Obj();
 			}
-			if (sub.empty() && method == "GET") return View(s);
+			if (sub.empty() && method == "GET") return View(s, query);
 			if (sub.empty() && method == "DELETE") { psn.sessions.erase(it); *status = 200; return J::Obj(); }
 			if (sub == "/member/players" && method == "POST") {
 				J* pl = Players(s);
