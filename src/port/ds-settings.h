@@ -48,6 +48,7 @@ extern const int     kLanguageCount;
 // (10-23) Calidad grafica (Launcher-souls.ps1's graphics group): the game's own settings (KYTY_GAME_CONVARS).
 extern const Choice  kShadows[];
 extern const int     kShadowCount;
+extern const char* const kShadowsMuyBajo; // (sombras-muy-bajo) the game convars of Sombras "Muy bajo"
 extern const Choice  kIbl[];         // (10-29) Iluminacion IBL: Mitad, Completa
 extern const int     kIblCount;
 extern const Choice  kTess[];        // (10-29) Teselado: Bajo, Medio, Alto, Ultra, Extremo

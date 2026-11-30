@@ -74,8 +74,18 @@ const Choice kQualities[] = {{"standard", "Máximo"}, {"high", "Alto"}, {"low", 
 const int    kQualityCount = 5;
 const Choice kTextureReduce[] = {{"0", "Máximo"}, {"h", "Alto"}, {"1", "Medio"}, {"o", "Optimizado"}, {"2", "Bajo"}};
 const int    kTextureReduceCount = 5;
-const Choice kShadows[] = {{"maximo", "Máximo"}, {"alto", "Alto"}, {"medio", "Medio"}, {"optimizado", "Optimizado"}, {"bajo", "Bajo"}};
-const int    kShadowCount = 5;
+const Choice kShadows[] = {{"maximo", "Máximo"}, {"alto", "Alto"}, {"medio", "Medio"}, {"optimizado", "Optimizado"}, {"bajo", "Bajo"}, {"muy-bajo", "Muy bajo"}};
+const int    kShadowCount = 6;
+// (sombras-muy-bajo) [Ghidra] Sombras "Muy bajo": RenderShadowCascade FUN_00a13e60 calls the VirtualGeometry shadow
+// pass FUN_00a57af0 only while cascade < r_virtualGeometryNumShadowCascades (cfg+0xa00), so 0 drops it in every
+// cascade (FUN_00a54c10 then culls 0+2 views, mask 0b11, no shadow views). The mesh cascades (FUN_00ab57d0) stay on
+// with every split at 5 m: they still clear their map each frame (no stale shadows; r_enableCascadeShadows cfg+0xcd
+// is NOT used: with it off CascadedShadows 0xa11220 and FUN_00ab1acb skip the maps and their matrices, which keep
+// the last frame's). Spot, ambient (+0x10c) and contact (+0x91) shadows off.
+extern const char* const kShadowsMuyBajo =
+    "r_virtualGeometryNumShadowCascades=0;sunShadowMaxDistance=5;sunShadowCascadeDistance0=5;sunShadowCascadeDistance1=5;"
+    "sunShadowCascadeDistance2=5;sunShadowCascadeDistance3=5;sunShadowLightDistance=1000;r_enableAmbientShadowing=false;"
+    "r_enableSpotShadows=false;r_contactShadowsEnabled=false";
 const Choice kIbl[] = {{"mitad", "Mitad"}, {"completa", "Completa"}};
 const int    kIblCount = 2;
 // (calidad-general) + the PS4 consoles' own (the game's renderconfig_ps4_neo / ps4_base): PS4 Pro 5 / 0.05 / 9 / 3,
@@ -1410,7 +1420,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		    {"alto", "sunShadowMaxDistance=190;sunShadowLightDistance=1000"},
 		    {"medio", "sunShadowMaxDistance=125;sunShadowLightDistance=1000"},
 		    {"optimizado", "sunShadowMaxDistance=90;sunShadowLightDistance=1000;r_enableAmbientShadowing=false"},
-		    {"bajo", "sunShadowMaxDistance=60;sunShadowLightDistance=1000;r_enableAmbientShadowing=false;r_enableSpotShadows=false"}};
+		    {"bajo", "sunShadowMaxDistance=60;sunShadowLightDistance=1000;r_enableAmbientShadowing=false;r_enableSpotShadows=false"},
+		    {"muy-bajo", kShadowsMuyBajo}};
 		if (auto it = shadows.find(s.shadows); it != shadows.end()) env.AppendConvars(it->second);
 		{
 			// (10-29) Iluminacion IBL and Teselado: first in KYTY_GAME_CONVARS_EXTRA (applied after KYTY_GAME_CONVARS, so they
@@ -1932,6 +1943,7 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 		bool        effects;
 	};
 	static const Q q[] = {
+	    // (sombras-muy-bajo) Muy bajo (and Equipo modesto) take Sombras "Muy bajo"; the others keep Maximo.
 	    // (Sombras / Detalle: Maximo / Alto in every level, the game's own: their convars - sun distances +0xd8..+0xec,
 	    // cascades +0xa00 - have no confirmed per-frame reader, and every renderconfig of the game keeps 2 cascades.)
 	    {"extremo", "0", "standard", "maximo", "alto", "ultra", "ultra", "ultra", "completa", "extremo", true, "2", 1.0, true},
@@ -1940,7 +1952,7 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 	    {"rendimiento", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "mitad", "medio", false, "0", 1.5, true},
 	    {"optimizado", "1", "high", "maximo", "alto", "normal", "normal", "normal", "mitad", "ps4", false, "0", 1.72, true},
 	    {"bajo", "o", "low", "maximo", "alto", "optimizado", "optimizado", "normal", "mitad", "ps4pro", false, "0", 2.0, true},
-	    {"muy-bajo", "2", "lowest", "maximo", "alto", "bajo", "bajo", "normal", "mitad", "bajo", false, "0", 3.0, false},
+	    {"muy-bajo", "2", "lowest", "muy-bajo", "alto", "bajo", "bajo", "normal", "mitad", "bajo", false, "0", 3.0, false},
 	};
 	const Q* p = nullptr;
 	for (const auto& x: q)

@@ -657,10 +657,11 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 	    {"medio", "sunShadowMaxDistance=125;sunShadowLightDistance=1000"},
 	    {"optimizado", "sunShadowMaxDistance=90;sunShadowLightDistance=1000;r_enableAmbientShadowing=false"},
 	    {"bajo", "r_virtualGeometryNumShadowCascades=1;sunShadowMaxDistance=15;sunShadowCascadeDistance0=15;sunShadowLightDistance=1000;"
-	              "r_enableAmbientShadowing=false;r_enableSpotShadows=false;r_contactShadowsEnabled=false"}};
+	              "r_enableAmbientShadowing=false;r_enableSpotShadows=false;r_contactShadowsEnabled=false"},
+	    {"muy-bajo", kShadowsMuyBajo}}; // (sombras-muy-bajo) ds-settings.cpp
 	if (auto it = shadows.find(s.shadows); it != shadows.end()) add(it->second);
 	else t["r_enableSpotShadows"] = GameSettingLevel(s, "gs_spot") == 1 ? "false" : "true"; // (Ajustes del juego's choice)
-	if (s.shadows != "bajo" && t.count("r_enableSpotShadows") == 0) t["r_enableSpotShadows"] = GameSettingLevel(s, "gs_spot") == 1 ? "false" : "true";
+	if (s.shadows != "bajo" && s.shadows != "muy-bajo" && t.count("r_enableSpotShadows") == 0) t["r_enableSpotShadows"] = GameSettingLevel(s, "gs_spot") == 1 ? "false" : "true";
 	static const std::map<std::string, std::string> tess = {
 	    {"bajo", "r_tessellationDensity=4.0;r_tessellationSmallestEdgeLength=0.08;r_tessellationFadeOutStart=6.0;r_tessellationFadeOutRange=2.0"},
 	    {"optimizado", "r_tessellationDensity=6.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=9.0;r_tessellationFadeOutRange=2.5"},
@@ -674,7 +675,7 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 	// are pinned to that distance, so those cascades cover nothing and draw (almost) nothing, in the game's pass and in
 	// the native one (which replays what the game emits for each cascade, gancho 0xab57d0).
 	{
-		const int   n   = std::clamp(std::atoi(t.count("r_virtualGeometryNumShadowCascades") ? t["r_virtualGeometryNumShadowCascades"].c_str() : "2"), 1, 4);
+		const int   n   = std::clamp(std::atoi(t.count("r_virtualGeometryNumShadowCascades") ? t["r_virtualGeometryNumShadowCascades"].c_str() : "2"), 0, 4); // (0: Muy bajo)
 		const float max_d = static_cast<float>(std::atof(t.count("sunShadowMaxDistance") ? t["sunShadowMaxDistance"].c_str() : "250"));
 		for (int k = 0; k < 4; k++) {
 			const std::string key = "sunShadowCascadeDistance" + std::to_string(k);
