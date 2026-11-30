@@ -3455,6 +3455,25 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	if (!in_place) {
 		// The same for the targets apart, as this draw state's last emission left them, and the set's images, as its
 		// last transit under this state did (the passes alternate materials: another set or state in between).
+		// (sitio, KYTY_SITIO=1, off by default) Another state, the same targets: log 20261130-035932-692 (heaviest view,
+		// standing) 3700-3778 of ~4000 draws a frame not in place only for "another state". When the last table draw's
+		// state in this command buffer (emit.state, live: its dynamic state was just compared) has the very same targets
+		// (image, object, layout, access, subresources, metadata, slice) and emitted them under this images epoch, they
+		// stand in their layouts as after this state's own emission (the same terms the same state's skip relies on); and
+		// a set last transited under that state, at this epoch, is in place for these targets too (TableTransit reads the
+		// draw state only for its targets).
+		const auto* prior = same_command && own && Sitio::On() ? emit.state : nullptr;
+		const bool  same_targets =
+		    prior != nullptr && prior != &draw_state && prior->emitted_epoch == images_epoch &&
+		    std::ranges::equal(prior->targets, draw_state.targets, [](const auto& a, const auto& b) {
+			    return a.id == b.id && a.serial == b.serial && a.layout == b.layout && a.access == b.access &&
+			           a.range == b.range && a.metadata == b.metadata && a.slice == b.slice;
+		    });
+		if (same_targets) {
+			draw_state.emitted_epoch = images_epoch;
+			if (set->transit_state == prior && set->transit_epoch == images_epoch) set->transit_state = &draw_state;
+			Sitio::Count(set->transit_state == &draw_state);
+		}
 		if ((!own || draw_state.emitted_epoch != images_epoch) && !NativeXprEmitTargets(draw_state, vk_buffer))
 			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"), TableResult::Native;
 		// The set's images in their layouts (a DCC image's pending fast clear applied first).
