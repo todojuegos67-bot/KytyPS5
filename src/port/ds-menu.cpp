@@ -5202,7 +5202,7 @@ void LauncherControls(Settings& s) {
 
 // (calidad-general) La calidad general: una lista (Extremo .. Muy bajo; Rendimiento = el modo rendimiento de PS5, por
 // defecto) que pone todos los ajustes graficos del port y el reescalado. ("Equipo modesto" quitado del lanzador.)
-void LauncherCalidad(Settings& s) {
+[[maybe_unused]] void LauncherCalidad(Settings& s) {
 	BoxBegin("Calidad general");
 	std::string level = s.calidad;
 	if (LChoice("Calidad", kCalidades, kCalidadCount, level,
@@ -7010,7 +7010,7 @@ void DrawLauncher(float width, float height) {
 				if (limit != 0 && limit < 48 && !PagefileConfigured()) SetBigPagefile();
 			}
 		}
-		LauncherCalidad(s); // (calidad-general)
+		// LauncherCalidad(s); // (calidad-general) quitado del lanzador: el usuario no la quiere
 		LauncherSoulsModes(s);
 		LauncherImage(s);
 		LauncherFrameGen(s);
