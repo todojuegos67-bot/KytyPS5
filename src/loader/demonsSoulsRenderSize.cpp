@@ -472,6 +472,11 @@ uint32_t RenderHeightNow() {
 	return DemonsSoulsSuperResolution::Active() ? TrinityHeight : RenderHeight;
 }
 
+uint32_t RenderWidthNow() {
+	if (g_render.width != 0) return g_render.width;
+	return DemonsSoulsSuperResolution::Active() ? TrinityWidth : RenderWidth;
+}
+
 bool SetRenderHeightLive(uint32_t height, uint32_t width) {
 	const auto& l = LiveState();
 	if (!l.found) return false;

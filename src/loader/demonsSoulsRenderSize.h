@@ -42,6 +42,7 @@ void Install(Program* program);
 // width != 0: that width exactly (the size an upscaler takes, e.g. DLSS's optimal 853x480), else the aspect's.
 bool     SetRenderHeightLive(uint32_t height, uint32_t width = 0);
 uint32_t RenderHeightNow();
+uint32_t RenderWidthNow(); // (menu-aplicar 3) its width
 // KYTY_DS_FORCE_MODE=cinematic|performance (run-windows.ps1 -ForceMode): the game's graphics mode (its option 0
 // performance, 1 cinematic) as the profile's saved one is read at boot (01.007.000 eboot+0x22cc1, the save's value
 // before the render config index 1 Perf / 2 High is picked from it), and as the default with no save (the system's

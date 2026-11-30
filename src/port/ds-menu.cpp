@@ -7099,9 +7099,10 @@ void DrawLauncher(float width, float height) {
 	Bump();
 }
 
-namespace MenuNativo { bool Visible(); }
+namespace MenuNativo { bool Visible(); bool NoticeActive(); }
 bool WantsOverlay() {
-	return MenuNativo::Visible() || MetricsPanel::Shown() || g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing() || // (ds-pc-port38: the fade-out)
+	return MenuNativo::Visible() || MenuNativo::NoticeActive() || // (menu-aplicar 3) what APLICAR did, on screen
+	       MetricsPanel::Shown() || g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing() || // (ds-pc-port38: the fade-out)
 	       ChatUi::ToastActive(); // (chat1) a notice on screen
 }
 
@@ -10971,6 +10972,7 @@ void DrawInGame(float width, float height) {
 	if (g_open.load()) g_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId); // (ds-pc-port42: the game's own frames, last frame's state)
 	MetricsPanel::Draw(width, height); // (ds-pc-port41) under the menu too
 	ChatUi::DrawToasts(width, height); // (chat1) a message or a friend connecting, top right
+	MenuNativo::DrawNotice(width, height); // (menu-aplicar 3) what APLICAR did: the 3D size, the upscaler, the output
 	if (!g_open.load() && !Resume::SaveAndQuitActive() && MenuNativo::Visible()) { // (menu-nativo)
 		MenuNativo::Draw(width, height);
 		return;
