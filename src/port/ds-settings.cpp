@@ -321,6 +321,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("sim_cpu", s->sim_cpu);
 	str("calidad_general", s->calidad);
 	boo("equipo_modesto", s->equipo_modesto);
+	s->equipo_modesto = false; // ("Equipo modesto" quitado del lanzador: un valor guardado ya no lo enciende)
 	str("sim_ram", s->sim_ram);
 	if (s->sim_cpu != "8" && s->sim_cpu != "12" && s->sim_cpu != "16") s->sim_cpu = "real";
 	if (s->sim_ram != "8" && s->sim_ram != "16") s->sim_ram = "real";
