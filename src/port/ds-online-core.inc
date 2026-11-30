@@ -861,7 +861,7 @@ struct Server {
 	std::map<std::string, std::string>     inv_sala;      // (invocar6) name -> randomizer sala ("" without it)
 	// (invocar6) guests at once per host: maxPlayers - 1. Ghidra: SosSignMan summon (@0x3fa0c0) compares the phantoms with
 	// FUN_002f1750 (= *(0x27bf378)+0xb34, the session size) and the game's session asks maxPlayers 6 (POST /v1/gameSessions).
-	static constexpr int kInvMaxInvitados = 5;
+	static constexpr int kInvMaxInvitados = 2; // (invocar9) blue phantoms: SosSignMan::Update (@0x3f8b30) files a blue sign only while blues + pending < 2
 	std::map<std::string, std::pair<std::string, double>> inv_activa; // (invocar6) guest accountId -> {host accountId, accepted at}
 	static constexpr double kInvEnJuego   = 15.0;          // seconds: "en línea en este momento" (clients poll every 2 s)
 	static constexpr double kInvAbandono  = 120.0;
@@ -910,7 +910,7 @@ struct Server {
 				int n = 0;
 				for (const auto& [g, v]: inv_activa) n += (v.first == ha->Get("accountId")->AsStr() && now - v.second < 300) ? 1 : 0;
 				if (n >= kInvMaxInvitados) {
-					out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ya tienes el maximo de invitados (5)")); *status = 409; return out;
+					out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ya tienes el maximo de invitados (2)")); *status = 409; return out;
 				}
 			}
 			std::string got;

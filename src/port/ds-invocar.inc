@@ -169,15 +169,68 @@ void FormRules() {
 	std::fflush(stdout);
 }
 
+// (invocar9) The host's world signs: SosSignMan::Update (@0x3f8b30) takes the signs of DSNetworkDataBase one by one
+// (FUN_00679280) and files each as a 0xe0-byte copy in the map at signMan+8 (header at +0x10; node: [0] left,
+// [1] parent, [2] right, +0x19 nil, +0x20 key = the entry's first qword, +0x28 the sign; FUN_003fc620). The touch
+// (FUN_0028de90) keys FUN_003faae0 by the sign's +8 ("SOSID", @0x3fb1a0's debug line), not by the accountId, so the
+// sign is found here by walking the map: the accountId at +0 or +8, else the only type-2 sign there. Every 5 s a log
+// line says what the world holds.
+uint64_t FindSign(uint64_t signs, uint64_t id, bool log) {
+	const uint64_t header = Rd64(signs + 0x10);
+	if (header == 0) return 0;
+	const auto  nil = [](uint64_t n) { return n == 0 || Rd8(n + 0x19) != 0; };
+	uint64_t    n = Rd64(header), found = 0, by_type = 0;
+	int         count = 0, type2 = 0;
+	std::string seen;
+	for (int guard = 0; n != 0 && n != header && guard < 64; guard++) {
+		const uint64_t v = Rd64(n + 0x28);
+		if (v != 0) {
+			const uint64_t k0 = Rd64(v), k8 = Rd64(v + 8);
+			const uint8_t  t  = Rd8(v + 0x24);
+			count++;
+			if (seen.size() < 400) seen += " [" + std::to_string(k0) + "/" + std::to_string(k8) + " t" + std::to_string(t) + "]";
+			if (k0 == id || k8 == id) found = v;
+			if (t == 2) {
+				type2++;
+				by_type = v;
+			}
+		}
+		const uint64_t r = Rd64(n + 0x10);
+		if (!nil(r)) {
+			n = r;
+			for (int g = 0; g < 64 && !nil(Rd64(n)); g++) n = Rd64(n);
+		} else {
+			uint64_t p = Rd64(n + 8);
+			for (int g = 0; g < 64 && p != 0 && p != header && n == Rd64(p + 0x10); g++) {
+				n = p;
+				p = Rd64(p + 8);
+			}
+			n = p;
+		}
+	}
+	if (found == 0 && type2 == 1) found = by_type;
+	if (log) {
+		std::printf("[invocar] buscando la senal de %llu: %d senales en el mundo (%d azules)%s -> %s\n", static_cast<unsigned long long>(id), count, type2,
+		            seen.c_str(), found != 0 ? "encontrada" : "no esta");
+		std::fflush(stdout);
+	}
+	return found;
+}
+
 bool TrySummon(const std::string& acc) { // host, game thread: true when done (or impossible)
-	using Find   = uint64_t(KYTY_SYSV_ABI*)(uint64_t, uint64_t);
 	using Touch  = void(KYTY_SYSV_ABI*)(uint64_t, uint64_t);
 	using Clear  = void(KYTY_SYSV_ABI*)(uint64_t);
+	static auto last_log = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+	const auto  t_now    = std::chrono::steady_clock::now();
+	const bool  log      = t_now - last_log > std::chrono::seconds(5);
+	if (log) last_log = t_now;
 	const uint64_t ev    = Rd64(kEb + 0x27b27a0);
 	const uint64_t signs = ev != 0 ? Rd64(ev + 0x28) : 0;
-	if (signs == 0) return false;
-	const uint64_t id   = std::strtoull(acc.c_str(), nullptr, 10);
-	const uint64_t sign = reinterpret_cast<Find>(kEb + 0x3faae0)(signs, id);
+	if (signs == 0) {
+		if (log) std::printf("[invocar] buscando la senal de %s: sin gestor de senales ahora\n", acc.c_str());
+		return false;
+	}
+	const uint64_t sign = FindSign(signs, std::strtoull(acc.c_str(), nullptr, 10), log);
 	if (sign == 0) return false; // not here yet: the next getSummonSigns (5-10 s)
 	// (invocar7) the sign is NOT moved: its position goes into customData1 and the guest compares it with its own
 	// (the server already put both at the host's spot, op "posicion")
@@ -230,8 +283,13 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 			if (w != 0 && (lv2 == 0 || Rd8(w + 0x30) == 0)) lv2 = w + 8;
 			const uint64_t mgr = lv2 != 0 ? Rd64(lv2 + 8) : 0;
 			if (mgr != 0 && Rd8(mgr + 0x11c) == 1) { // its sign is still waiting: nobody summoned it
-				std::printf("[invocar] en 90 s %s no te ha invocado\n", g_join_host.c_str());
+				// (invocar9) taken away as the game does (FUN_00679970: FUN_006639e0 type 4 -> deleteSummonSign, +0x11c
+				// 0); else this player could never host: its own sign stops its getSummonSigns (@0x65fac0)
+				reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t)>(kEb + 0x679970)(lv2);
+				std::printf("[invocar] en 90 s %s no te ha invocado: senal invisible retirada\n", g_join_host.c_str());
 				g_notices.push_back({g_join_host, I18n::T("No ha podido invocarte en 90 s")});
+			} else {
+				std::printf("[invocar] 90 s: tu senal para %s ya no esta (invocado o retirada)\n", g_join_host.c_str());
 			}
 		}
 	}
