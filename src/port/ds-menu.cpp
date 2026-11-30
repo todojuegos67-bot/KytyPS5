@@ -24,6 +24,7 @@
 #include "local/menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
 #include "local/rtx1-convars.h" // (menu-nativo) the render-config object of the game (Plausible, ConfigPointer)
 #include "local/cpu-auto.h" // (cpu-auto) Optimizacion de CPU automatica
+namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height); } // (reescalado-vivo) frame-gen.cpp
 #include "kernel/memory.h" // (trucos) the cheats' guest reads / writes
 #include "loader/demonsSoulsRenderSize.h" // (menu-nativo-ui) Resolución 3D en vivo
 #include "common/abi.h" // (menu-nativo) KYTY_SYSV_ABI: the game's convar setters

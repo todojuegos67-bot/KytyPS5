@@ -542,18 +542,15 @@ std::string ResFamily(const std::string& res) {
 	const std::string f = res.substr(0, res.find('-'));
 	return f == "dlss" || f == "fsr4" || f == "fsr" || f == "xess" ? f : std::string("nativo");
 }
-// DLSS (Streamline) and a live 3D size: log 20261130-010116-240. Each change makes frame-gen.cpp pick a DLSS mode and
-// call slDLSSSetOptions again with a new range (1920x1080 -> mode 3, 2560x1440 -> mode 6), a 29-83 ms frame each, and
-// 856x480 (Ultra rendimiento from 1440, RenderSizeFor's width) fell outside every mode's range: frame-gen.cpp then gave
-// DLSS up for the rest of the session ("upscaler DLSS gave none: stretched", 25200 frames). The given-up is now only for
-// that size, but the game's jitter sequence and its LOD bias are set for the size it started with (the PS5 Pro path's
-// mode table, read once), which this port cannot confirm to follow a live change with DLSS. So with DLSS the size is
-// not changed live: Calidad del reescalado is saved (settings.ini res=) for the next start and Resolución 3D is hidden.
+// DLSS (Streamline) and a live 3D size: log 20261130-010116-240 (856x480 in no DLSS mode's range, 29-83 ms frames).
+// (reescalado-vivo) Now live with DLSS too: Calidad del reescalado asks frame-gen.cpp for NGX's optimal render size of
+// that quality's mode at its output (DlssLiveRenderSize), SetRenderHeightLive makes the game rebuild its targets at it,
+// frame-gen.cpp sets DLSS's options once for the new size with a 2-frame history reset. The jitter DLSS gets is the
+// game's NDC offset times the render size of that frame; the texture LOD bias follows g_lod_render_height.
 bool DlssSession() {
 	const char* u = std::getenv("KYTY_UPSCALER");
 	return u != nullptr && std::strcmp(u, "dlss") == 0;
 }
-const char* const kSrQualityDlssTip = "Cuánto reescala DLSS: menos calidad, más FPS. Con DLSS se guarda y se aplica al reiniciar el juego.";
 int g_res_measure = 0; // frames left to time after a render size change (NativeTick)
 std::chrono::steady_clock::time_point g_res_last {};
 double g_res_worst = 0.0;
@@ -904,7 +901,6 @@ void InstallNative() {
 	const bool  sr       = upscaler != nullptr && *upscaler != '\0';
 	for (const auto& r: g_nrows) {
 		if ((r.live == 'r' || r.live == 'q') && !sr) continue; // (no upscaler: Resolución 3D / Calidad not offered)
-		if (r.live == 'r' && DlssSession()) continue;          // (DLSS: no live size; Calidad del reescalado at the next start)
 		MenuNativoUi::Row x;
 		x.id      = r.id;
 		x.is_bool = false; // (log 20261130-002341-971: on / off entries never reached S; every entry is a choice list now)
@@ -917,12 +913,6 @@ void InstallNative() {
 		I18n::SetLanguage("en");
 		x.en     = I18n::T(r.es);
 		x.tip_en = I18n::T(r.tip);
-		if (r.live == 'q' && DlssSession()) {
-			I18n::SetLanguage("es");
-			x.tip_es = I18n::T(kSrQualityDlssTip);
-			I18n::SetLanguage("en");
-			x.tip_en = I18n::T(kSrQualityDlssTip);
-		}
 		for (int i = 0; i < r.count; i++) x.opts.emplace_back(es_opts[static_cast<size_t>(i)], I18n::T(r.choices[i].label));
 		if (r.choices == nullptr) x.opts = {{"No", "Off"}, {"Sí", "On"}};
 		// (menu-tab) AJUSTES: up to Desvanecimiento; EFECTOS: filtering, sharpness and the effects; "Aplicar cambios" in both.
@@ -1071,12 +1061,23 @@ void NativeTick() {
 						changed_any = true;
 					}
 			}
-			if (DlssSession()) { // (DLSS: the size is not changed live; see DlssSession)
-				std::printf("[menu-nativo] %s: con DLSS se guarda (res=%s) y se aplica al reiniciar el juego\n", r.id, g_edit.res.c_str());
-				std::fflush(stdout);
-				continue;
+			// (reescalado-vivo) DLSS: the size NGX's optimal settings give for that quality's mode at its output (each
+			// mode takes its own range: 856x480 from 1440 was in none), not the aspect's rounding; Resolución 3D with DLSS:
+			// the height asked, its width as the aspect gives (frame-gen.cpp picks the mode whose range takes it).
+			uint32_t       w = 0, hh = h;
+			const uint32_t before_h = Loader::DemonsSoulsRenderSize::RenderHeightNow();
+			if (DlssSession() && r.live == 'q' &&
+			    !Libs::Graphics::FrameGen::DlssLiveRenderSize(std::atof(r.choices[v].id), &w, &hh)) {
+				w = 0, hh = h;
 			}
-			if (Loader::DemonsSoulsRenderSize::SetRenderHeightLive(h)) {
+			const auto t0 = std::chrono::steady_clock::now();
+			const bool ok = Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, w);
+			std::printf("[reescalado-vivo] %s %s: altura %u -> %u%s, %s (%.2f ms; LOD bias sigue a la altura nueva, jitter del "
+			            "juego en NDC por el tamano nuevo)\n",
+			            r.id, r.choices[v].id, before_h, hh, w != 0 ? " (tamano optimo de DLSS)" : "", ok ? "aplicado" : "NO aplicado",
+			            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+			std::fflush(stdout);
+			if (ok) {
 				g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
 			}
 			continue;

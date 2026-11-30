@@ -82,6 +82,8 @@ struct FrameInputs {
 // Process start, before the window: loads Streamline when KYTY_FRAMEGEN or KYTY_UPSCALER=dlss is set (it then
 // becomes SDL's Vulkan loader, and so the proxy of instance, device and swapchain calls).
 void Initialize();
+// (reescalado-vivo) The render size DLSS super resolution takes for `ratio` at its current output (NGX optimal settings).
+bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height);
 // After Initialize: Streamline is loaded (device creation then adds what it relies on but does
 // not add itself, VK_KHR_present_id for its VK_NV_low_latency2).
 [[nodiscard]] bool Requested();

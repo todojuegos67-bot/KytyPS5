@@ -39,7 +39,8 @@ void Install(Program* program);
 // mode (q[eboot+0x2f0a988]+0x3c, compared each frame by FUN_0090a600 with r_Wants4K / r_Wants4K_Game) marked stale, so
 // the next frame's FUN_0090a600 makes every render target again (FUN_0090c430 -> FUN_00917c30) at the new size.
 // False: not available (logged). RenderHeightNow: the 3D's height in effect (0: unknown).
-bool     SetRenderHeightLive(uint32_t height);
+// width != 0: that width exactly (the size an upscaler takes, e.g. DLSS's optimal 853x480), else the aspect's.
+bool     SetRenderHeightLive(uint32_t height, uint32_t width = 0);
 uint32_t RenderHeightNow();
 // KYTY_DS_FORCE_MODE=cinematic|performance (run-windows.ps1 -ForceMode): the game's graphics mode (its option 0
 // performance, 1 cinematic) as the profile's saved one is read at boot (01.007.000 eboot+0x22cc1, the save's value

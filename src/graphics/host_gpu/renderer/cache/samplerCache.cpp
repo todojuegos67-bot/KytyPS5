@@ -11,6 +11,7 @@
 #include "local/port-live.h" // (menu-nativo-ui) Filtrado x16 / Nitidez de texturas live from the game's Options
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
@@ -28,23 +29,24 @@ float SamplerCache::TextureLodBias() {
 	const int mode = PortLive::tex_sharp.load(std::memory_order_relaxed);
 	if (mode < 0) return TextureLodBiasEnv();
 	if (mode == 0) return 0.0f;
-	static const float auto_bias = [] {
-		uint32_t render  = Loader::DemonsSoulsRenderSize::g_lod_render_height;
-		uint32_t display = Loader::DemonsSoulsRenderSize::g_lod_display_height;
-		const char*  r     = std::getenv("KYTY_UPSCALE_RATIO");
-		const double ratio = r != nullptr ? std::strtod(r, nullptr) : 0.0;
-		if ((render == 0 || display == 0) && ratio >= 1.0) {
-			display = 2160;
-			render  = static_cast<uint32_t>(std::lround(display / ratio));
-		}
-		return render != 0 && display != 0 ? std::clamp(static_cast<float>(std::log2(static_cast<double>(render) / display)), -2.0f, 0.0f) : 0.0f;
-	}();
+	// (reescalado-vivo) From the render height in effect (DemonsSoulsRenderSize: SetRenderHeightLive updates it), so a
+	// live Resolución 3D / Calidad del reescalado moves the bias with it; the bias is in the sampler key (new samplers).
+	const uint32_t render  = Loader::DemonsSoulsRenderSize::g_lod_render_height;
+	const uint32_t display = Loader::DemonsSoulsRenderSize::g_lod_display_height;
+	double         ratio   = render != 0 && display != 0 ? static_cast<double>(display) / render : 0.0;
+	if (ratio == 0.0) {
+		const char* r = std::getenv("KYTY_UPSCALE_RATIO");
+		ratio         = r != nullptr ? std::strtod(r, nullptr) : 0.0;
+	}
+	const float auto_bias = ratio >= 1.0 ? std::clamp(static_cast<float>(-std::log2(ratio)), -2.0f, 0.0f) : 0.0f;
+	const float extra     = static_cast<float>(std::max(-2.0, ratio > 1.0 ? -std::log2(ratio) - 1.0 : -0.5));
+	static std::atomic<uint32_t> logged {0};
+	if (logged.exchange(render, std::memory_order_relaxed) != render) {
+		std::printf("[reescalado-vivo] LOD bias de texturas: render %u / pantalla %u -> auto %.3f, extra %.3f (actualizado)\n",
+		            render, display, auto_bias, extra);
+		std::fflush(stdout);
+	}
 	if (mode == 1) return auto_bias;
-	static const float extra = [] {
-		const char*  r     = std::getenv("KYTY_UPSCALE_RATIO");
-		const double ratio = r != nullptr ? std::strtod(r, nullptr) : 0.0;
-		return static_cast<float>(std::max(-2.0, ratio > 1.0 ? -std::log2(ratio) - 1.0 : -0.5));
-	}();
 	return extra;
 }
 

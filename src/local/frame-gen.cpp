@@ -3828,6 +3828,12 @@ bool EnsureDlssMid(GraphicContext& graphics, vk::Extent2D extent, vk::Format for
 	g_dlss_mid.format      = format;
 	return true;
 }
+#ifdef KYTY_FRAMEGEN_STREAMLINE
+// (reescalado-vivo) The output DLSS super resolution last made (its viewport 1: width << 32 | height), for
+// DlssLiveRenderSize (the menu's thread).
+std::atomic<uint64_t> g_dlss_live_output {0};
+#endif
+
 } // namespace
 #endif
 
@@ -3855,8 +3861,11 @@ static bool UpscaleStreamline(vk::CommandBuffer command, const UpscaleInputs& in
 	// (menu-nativo, log 20261130-010116-240) A size no DLSS mode takes is refused for that size only: given_up for it
 	// made a live 856x480 stop DLSS for the rest of the session (stretched), even after the size went back to 2560x1440.
 	static vk::Extent2D refused_render {}, refused_output {};
+	static int          size_fresh = 0; // (reescalado-vivo) frames left with the history reset after a live size change
 	if (refused_render == inputs.color.extent && refused_output == inputs.output.extent) return false;
 	if (options_render != inputs.color.extent || options_output != inputs.output.extent) {
+		const auto   change_start = std::chrono::steady_clock::now();
+		const vk::Extent2D size_before = options_render;
 		const vk::Extent2D render = inputs.color.extent;
 		const vk::Extent2D full   = inputs.output.extent;
 		// The DLSS output tried: the display's height (KYTY_DLSS_OUT_DISPLAY), else the game's output as before.
@@ -3954,7 +3963,22 @@ static bool UpscaleStreamline(vk::CommandBuffer command, const UpscaleInputs& in
 		std::fflush(stdout);
 		options_render = inputs.color.extent;
 		options_output = inputs.output.extent;
+		g_dlss_live_output.store(static_cast<uint64_t>(options_target.width) << 32 | options_target.height, std::memory_order_relaxed);
+		if (size_before.width != 0) {
+			// (reescalado-vivo) A live size change: slDLSSSetOptions once for it (above), the history reset two frames
+			// (the old size's frames are no image of this one; Streamline: reset on a resolution change). The jitter
+			// given is the game's NDC offset times the new render size (inputs.jitter_*), so it is this frame's.
+			size_fresh = 2;
+			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - change_start).count();
+			std::printf("[reescalado-vivo] DLSS %ux%u -> %ux%u (salida %ux%u), modo %u, cambio %.2f ms, historia reiniciada, "
+			            "jitter en pixeles del tamano nuevo %.3f %.3f\n",
+			            size_before.width, size_before.height, render.width, render.height, options_target.width,
+			            options_target.height, static_cast<uint32_t>(options.mode), ms, inputs.jitter_x, inputs.jitter_y);
+			std::fflush(stdout);
+		}
 	}
+	const bool size_reset = size_fresh > 0;
+	if (size_fresh > 0) --size_fresh;
 	static uint32_t frame = 0;
 	++frame;
 	sl::FrameToken* token = nullptr;
@@ -3992,7 +4016,7 @@ static bool UpscaleStreamline(vk::CommandBuffer command, const UpscaleInputs& in
 	constants.depthInverted             = sl::Boolean::eTrue;
 	constants.cameraMotionIncluded      = sl::Boolean::eTrue;
 	constants.motionVectors3D           = sl::Boolean::eFalse;
-	constants.reset                     = inputs.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+	constants.reset                     = inputs.reset || size_reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 	constants.orthographicProjection    = sl::Boolean::eFalse;
 	constants.motionVectorsDilated      = sl::Boolean::eFalse;
 	constants.motionVectorsJittered     = sl::Boolean::eFalse;
@@ -10510,6 +10534,38 @@ void ScaleHudless(GraphicContext& graphics, vk::CommandBuffer command, FrameInpu
 		Transition(command, *image, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eShaderReadOnlyOptimal,
 		           vk::AccessFlagBits2::eShaderRead, vk::PipelineStageFlagBits2::eAllCommands);
 	inputs.has_hudless_display = true;
+}
+
+// (reescalado-vivo) The render size DLSS takes for `ratio` (output height / render height) at the output it last made:
+// the mode by the ratio (as the menu's qualities: 1.0 DLAA, 1.5 quality, 1.72 balanced, 2.0 performance, 3.0 ultra
+// performance; 1.3 as quality, NGX refuses ultra quality), NGX's optimal render size for it, inside its range.
+bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height) {
+#ifdef KYTY_FRAMEGEN_STREAMLINE
+	const uint64_t output = g_dlss_live_output.load(std::memory_order_relaxed);
+	if (!g_upscale_ready || g_api.dlss_get_optimal_settings == nullptr || static_cast<uint32_t>(output) == 0 || ratio < 1.0) return false;
+	sl::DLSSOptions options {};
+	options.mode         = ratio < 1.05   ? sl::DLSSMode::eDLAA
+	                       : ratio < 1.6  ? sl::DLSSMode::eMaxQuality
+	                       : ratio < 1.85 ? sl::DLSSMode::eBalanced
+	                       : ratio < 2.5  ? sl::DLSSMode::eMaxPerformance
+	                                      : sl::DLSSMode::eUltraPerformance;
+	options.outputWidth  = static_cast<uint32_t>(output >> 32);
+	options.outputHeight = static_cast<uint32_t>(output);
+	sl::DLSSOptimalSettings settings {};
+	if (g_api.dlss_get_optimal_settings(options, settings) != sl::Result::eOk || settings.optimalRenderHeight == 0) return false;
+	uint32_t w = settings.optimalRenderWidth, h = settings.optimalRenderHeight;
+	if (settings.renderWidthMax != 0) w = std::clamp(w, settings.renderWidthMin, settings.renderWidthMax);
+	if (settings.renderHeightMax != 0) h = std::clamp(h, settings.renderHeightMin, settings.renderHeightMax);
+	*width = w, *height = h;
+	std::printf("[reescalado-vivo] DLSS optimal settings: salida %ux%u, ratio %.2f, modo %u -> render %ux%u (rango %ux%u-%ux%u)\n",
+	            options.outputWidth, options.outputHeight, ratio, static_cast<uint32_t>(options.mode), w, h, settings.renderWidthMin,
+	            settings.renderHeightMin, settings.renderWidthMax, settings.renderHeightMax);
+	std::fflush(stdout);
+	return true;
+#else
+	(void)ratio, (void)width, (void)height;
+	return false;
+#endif
 }
 
 } // namespace Libs::Graphics::FrameGen

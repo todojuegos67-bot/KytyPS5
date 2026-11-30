@@ -471,13 +471,14 @@ uint32_t RenderHeightNow() {
 	return DemonsSoulsSuperResolution::Active() ? TrinityHeight : RenderHeight;
 }
 
-bool SetRenderHeightLive(uint32_t height) {
+bool SetRenderHeightLive(uint32_t height, uint32_t width) {
 	const auto& l = LiveState();
 	if (!l.found) return false;
 	const double aspect = g_wide_aspect != 0.0 ? g_wide_aspect : GameAspect;
 	auto         size   = RenderSizeFor(height, aspect);
 	if (size.height == 0) return false;
 	if (const auto most = MaxRenderHeight(aspect); size.height > most) size = RenderSizeFor(most, aspect);
+	if (width != 0 && size.height == height && FitsRenderTargets(Size {width, height})) size.width = width;
 	const Size     before = {g_render.width != 0 ? g_render.width : (DemonsSoulsSuperResolution::Active() ? TrinityWidth : RenderWidth),
 	                         RenderHeightNow()};
 	const uint32_t pair[2] {size.width, size.height};
