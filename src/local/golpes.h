@@ -33,10 +33,19 @@
 
 namespace Golpes {
 
+// (golpes11) KYTY_GOLPES=1: medicion completa (linea de 10 s, contadores, BP_CheckForExclude). Sin la variable: solo
+// la CAZA (Caza()), encendida por defecto; KYTY_GOLPES=0 apaga todo.
 inline bool On() {
 	static const bool on = [] {
-		const char* t = std::getenv("KYTY_GOLPES"); // (golpes3) apagado por defecto (gancho en el codigo del juego); =1 lo enciende
+		const char* t = std::getenv("KYTY_GOLPES");
 		return t != nullptr && t[0] == '1';
+	}();
+	return on;
+}
+inline bool Caza() {
+	static const bool on = [] {
+		const char* t = std::getenv("KYTY_GOLPES");
+		return !(t != nullptr && t[0] == '0');
 	}();
 	return on;
 }
@@ -151,23 +160,21 @@ inline bool FixPedido() {
 	static const bool on = [] { const char* t = std::getenv("KYTY_GOLPES_FIX"); return t != nullptr && t[0] == '1'; }();
 	return on;
 }
-// (golpes10) KYTY_GOLPES_PROVOCAR=1: reproduce el sintoma de verdad. Un "contacto" es cada atacante (puntero) contra un
-// personaje victima (id) que no es el mismo; empieza con su primer fotograma de contacto y termina tras 400 ms sin
-// contacto. Durante el contacto TODAS las decisiones de ese par (de cualquier DmgIns del ataque) reciben victima nula:
-// DecideDamage devuelve 0 en su primera comprobacion, sin efectos, y nunca se llega a SendHit, asi que la victima no
-// entra en +0x668 y el arma la atraviesa entera, aunque se solapen varios fotogramas o varias DmgIns.
+// (golpes10) KYTY_GOLPES_PROVOCAR=1: reproduce el sintoma de verdad. TODAS las decisiones de cualquier atacante contra
+// otro personaje reciben victima nula: DecideDamage devuelve 0 en su primera comprobacion, sin efectos, nunca se llega a
+// SendHit, la victima no entra en +0x668 y el arma la atraviesa entera (las del jugador y las de los enemigos).
 inline bool ProvocarOn() {
 	static const bool on = [] { const char* t = std::getenv("KYTY_GOLPES_PROVOCAR"); return t != nullptr && t[0] == '1'; }();
 	return on;
 }
 enum Mot : int { RNoGolpeable, R20000, REstado, R104, RCalculo, RCount };
 inline const char* const kMot[RCount] {"no-golpeable(0x10000)", "0x20000-y-no-muerto", "estado+0xc!=2", "+0x104=-1", "calculo-del-atacante"};
-enum Cnt : int { CUpd, CUpdNueva, CCast, CApply, CHitChr, CL1, CL2, CDec, COk, CRej, CRejChr, CProv, CEpi, CEpiOk, CEpiSin, CEpiProv, CCount };
+enum Cnt : int { CUpd, CUpdNueva, CCast, CApply, CHitChr, CL1, CL2, CDec, COk, CRej, CRejChr, CProv, CCount };
 inline std::atomic<uint64_t> g_c[CCount] {};
 inline std::atomic<uint64_t> g_rej[RCount] {};
 inline std::atomic<uint64_t> last_ms {0};
 inline std::atomic<int>      n_lines {0};
-inline void Inc(int i) { g_c[i].fetch_add(1, std::memory_order_relaxed); }
+inline void Inc(int i) { if (On()) g_c[i].fetch_add(1, std::memory_order_relaxed); } // (golpes11) solo con KYTY_GOLPES=1
 
 inline void Report() {
 	const uint64_t now  = NowMs();
@@ -180,14 +187,12 @@ inline void Report() {
 	if (!On()) return;
 	std::printf("[golpes] 10 s: DmgInsMan_Update=%llu (ruta nueva newCollision en %llu) | vieja CastPrevToCur=%llu | nueva ApplyHits=%llu | "
 	            "HitChr=%llu (ya-golpeado +0x668=%llu, ya-mirado-este-fotograma +0x670=%llu) | DecideDamage=%llu aceptados=%llu rechazados=%llu "
-	            "(a otro personaje %llu: no-golpeable=%llu 0x20000=%llu estado=%llu 104=%llu calculo=%llu) | PROVOCADOS=%llu | "
-	            "contactos atacante->personaje terminados=%llu con-dano=%llu SIN-DANO=%llu (provocados %llu)\n",
+	            "(a otro personaje %llu: no-golpeable=%llu 0x20000=%llu estado=%llu 104=%llu calculo=%llu) | PROVOCADOS=%llu\n",
 	            (unsigned long long)v[CUpd], (unsigned long long)v[CUpdNueva], (unsigned long long)v[CCast], (unsigned long long)v[CApply],
 	            (unsigned long long)v[CHitChr], (unsigned long long)v[CL1], (unsigned long long)v[CL2], (unsigned long long)v[CDec],
 	            (unsigned long long)v[COk], (unsigned long long)v[CRej], (unsigned long long)v[CRejChr], (unsigned long long)r[0],
 	            (unsigned long long)r[1], (unsigned long long)r[2], (unsigned long long)r[3], (unsigned long long)r[4],
-	            (unsigned long long)v[CProv], (unsigned long long)v[CEpi], (unsigned long long)v[CEpiOk], (unsigned long long)v[CEpiSin],
-	            (unsigned long long)v[CEpiProv]);
+	            (unsigned long long)v[CProv]);
 	std::fflush(stdout);
 }
 
@@ -202,82 +207,188 @@ inline bool ListHas(uint64_t d, uint64_t off, int32_t id) {
 	return false;
 }
 
-// (golpes10) Contactos atacante -> personaje: cuantos fotogramas decididos, aceptados y motivos.
-struct Epi {
-	uint64_t atk;
-	int32_t  aid, vid;
-	uint64_t t0, tl;
-	uint32_t dec, ok, prov;
+// (golpes11) CAZA del golpe que atraviesa, en un solo sentido (jugador -> enemigo). Ghidra:
+//   - PlayerIns: FUN_0034efd0 reserva 0xc30 y FUN_0037ffb0 pone la vtable 0x2583030 (EnemyIns: 0x860, FUN_0034ae50).
+//   - Personaje por handle (FUN_002ecaf0 / FUN_0034f680): handle >> 28 == 1, tabla [0x27cf378]: +0x18 punteros, +0x20
+//     cuantos, indice = handle & 0xfffff, y [chr+8] == handle. El dueno de la DmgIns es el handle [DmgIns+0x28].
+//   - En HitChr, antes de DecideDamage (0x3c9309..0x3c935d): si el AtkParam ([DmgIns+0x584]/[+0x580], FUN_006e2880)
+//     tiene +0xbb != 0 y el ataque ya golpeo a algun personaje vivo de +0x668 (o a un objeto, lista +0x20), salta a
+//     0x3c93ee SIN decidir: golpe unico. Aqui sale como "sin decidir".
+// Un "ataque del jugador" es el tiempo en que DmgIns_NC_ApplyHits (0x3c8450) se llama para DmgIns suyas; termina tras
+// 300 ms sin llamadas. Por ataque: pasadas, pasadas con resultados del barrido (+0x4c) y, por personaje tocado (HitChr),
+// contactos, ya-golpeado (+0x668) / ya-mirado (+0x670), sin decidir, decididos, aceptados y motivos. Al terminar:
+//   [golpes] SIN DANO ... por cada personaje tocado sin ningun golpe aceptado;
+//   [golpes] ataques del jugador SIN TOCAR a ningun personaje ... (agrupados) cuando el barrido no dio contacto.
+// Solo observa: no cambia ningun resultado. Tope 300 lineas por partida.
+constexpr uint64_t kPlayerVt = RandoMsb::kEbootBase + 0x2583030;
+inline std::atomic<uint32_t> g_player {0};
+inline uint64_t ChrOf(uint32_t h) {
+	if ((h >> 28) != 1) return 0;
+	const uint64_t tb = *reinterpret_cast<const uint64_t*>(RandoMsb::kEbootBase + 0x27cf378);
+	if (!RandoMsb::GuestPtrOk(tb)) return 0;
+	const uint32_t idx = h & 0xfffff;
+	if (static_cast<int32_t>(idx) >= *reinterpret_cast<const int32_t*>(tb + 0x20)) return 0;
+	const uint64_t arr = *reinterpret_cast<const uint64_t*>(tb + 0x18);
+	if (!RandoMsb::GuestPtrOk(arr)) return 0;
+	const uint64_t c = *reinterpret_cast<const uint64_t*>(arr + static_cast<uint64_t>(idx) * 8);
+	if (!RandoMsb::GuestPtrOk(c) || *reinterpret_cast<const uint32_t*>(c + 8) != h) return 0;
+	return c;
+}
+inline bool IsPlayer(uint32_t h) {
+	if (h != 0 && h == g_player.load(std::memory_order_relaxed)) return true;
+	const uint64_t c = ChrOf(h);
+	if (c == 0 || *reinterpret_cast<const uint64_t*>(c) != kPlayerVt) return false;
+	g_player.store(h, std::memory_order_relaxed);
+	return true;
+}
+struct Tgt {
+	int32_t  id;
+	uint32_t con, l668, l670, dec, ok;
 	uint32_t rej[RCount];
-	int32_t  hp0, hp1;
+	int32_t  hp0, hp1, st;
+	uint32_t fl;
+	uint8_t  b581, b582, dead;
 };
-constexpr int kEpi = 64;
-inline Epi        g_epi[kEpi] {};
-inline std::mutex& EpiMutex() { static std::mutex m; return m; }
+constexpr int kTgt = 8;
+struct PAtk {
+	uint32_t h;
+	uint64_t t0, tl;
+	uint32_t pas, pas_res, res;
+	int32_t  p580, p584;
+	int      nt;
+	Tgt      t[kTgt];
+};
+inline PAtk                g_pa {};
+inline std::atomic<bool>   g_pa_open {false};
+inline std::atomic<int>    g_caza_lines {0};
+inline std::mutex&         PaMutex() { static std::mutex m; return m; }
+// ataques sin contacto, agrupados en una linea
+inline char                g_whiff[512] {};
+inline int                 g_whiff_len = 0, g_whiff_n = 0;
+inline uint64_t            g_whiff_t0  = 0;
 
-inline void EpiClose(Epi& e) { // con EpiMutex
-	Inc(CEpi);
-	if (e.ok != 0) Inc(CEpiOk);
-	else {
-		Inc(CEpiSin);
-		if (e.prov != 0) Inc(CEpiProv);
-		if (On() && n_lines.fetch_add(1) < 300) {
-			const uint64_t g0 = g_t0.load();
-			const uint64_t t  = g0 != 0 ? (e.t0 - g0) / 1000 : 0;
-			std::printf("[golpes] SIN DANO%s: atacante id %d -> victima id %d (vida %d -> %d), %u fotogramas de contacto en %llu ms, "
-			            "aceptados 0, rechazos: no-golpeable=%u 0x20000=%u estado=%u 104=%u calculo=%u provocados=%u, a los %llu min %02llu s\n",
-			            e.prov != 0 ? " (PROVOCADO)" : "", e.aid, e.vid, e.hp0, e.hp1, e.dec, (unsigned long long)(e.tl - e.t0), e.rej[0],
-			            e.rej[1], e.rej[2], e.rej[3], e.rej[4], e.prov, (unsigned long long)(t / 60), (unsigned long long)(t % 60));
-			std::fflush(stdout);
-		}
-	}
-	e = Epi {};
+inline void MinSec(uint64_t ms, unsigned long long* m, unsigned long long* sec) {
+	const uint64_t g0 = g_t0.load();
+	const uint64_t t  = (g0 != 0 && ms >= g0) ? (ms - g0) / 1000 : 0;
+	*m   = t / 60;
+	*sec = t % 60;
 }
-inline void EpiSweep(uint64_t now) {
-	std::lock_guard<std::mutex> lock(EpiMutex());
-	for (auto& e : g_epi)
-		if (e.atk != 0 && now - e.tl > 400) EpiClose(e);
+inline void WhiffFlush() { // con PaMutex
+	if (g_whiff_n == 0) return;
+	if (g_caza_lines.fetch_add(1) < 300) {
+		std::printf("[golpes] ataques del jugador SIN TOCAR a ningun personaje (el barrido no dio contacto con nadie): %d, a los%s\n",
+		            g_whiff_n, g_whiff);
+		std::fflush(stdout);
+	}
+	g_whiff_len = 0;
+	g_whiff_n   = 0;
+	g_whiff[0]  = '\0';
 }
-inline Epi* EpiFind(uint64_t atk, int32_t vid, uint64_t now, bool make) { // con EpiMutex
-	Epi* freep = nullptr;
-	for (auto& e : g_epi) {
-		if (e.atk == atk && e.vid == vid) {
-			if (now - e.tl > 400) { EpiClose(e); freep = &e; break; }
-			return &e;
-		}
-		if (e.atk == 0 && freep == nullptr) freep = &e;
+inline void PaClose(uint64_t now) { // con PaMutex
+	if (!g_pa_open.load(std::memory_order_relaxed)) return;
+	const PAtk& a = g_pa;
+	unsigned long long m = 0, sec = 0;
+	MinSec(a.t0, &m, &sec);
+	bool any_ok = false;
+	for (int i = 0; i < a.nt; i++) any_ok = any_ok || a.t[i].ok != 0;
+	if (a.nt == 0) {
+		if (g_whiff_n == 0) g_whiff_t0 = now;
+		if (g_whiff_len < 440)
+			g_whiff_len += std::snprintf(g_whiff + g_whiff_len, sizeof(g_whiff) - g_whiff_len, " %llu:%02llu(%u res)", m, sec, a.res);
+		g_whiff_n++;
 	}
-	if (!make) return nullptr;
-	if (freep == nullptr) { // lleno: se cierra el mas viejo
-		freep = &g_epi[0];
-		for (auto& e : g_epi) if (e.tl < freep->tl) freep = &e;
-		EpiClose(*freep);
+	for (int i = 0; i < a.nt; i++) {
+		const Tgt& x = a.t[i];
+		if (x.ok != 0 || x.con == 0) continue;
+		if (g_caza_lines.fetch_add(1) >= 300) break;
+		const uint32_t sin = x.con > x.l668 + x.l670 + x.dec ? x.con - x.l668 - x.l670 - x.dec : 0;
+		std::printf("[golpes] SIN DANO a los %llu:%02llu: jugador 0x%x -> victima 0x%x (vida %d -> %d, flags+0x57e 0x%x estado+0xc %d "
+		            "+0x581 0x%x +0x582 0x%x muerto %u): contactos %u = ya-golpeado-antes(+0x668) %u + ya-mirado(+0x670) %u + "
+		            "sin-decidir(golpe-unico) %u + decididos %u (aceptados 0; rechazos no-golpeable=%u 0x20000=%u estado=%u 104=%u calculo=%u) | "
+		            "ataque: param %d/%d, %u pasadas, %u con resultados de barrido (%u resultados), otros personajes golpeados: %s\n",
+		            m, sec, a.h, static_cast<uint32_t>(x.id), x.hp0, x.hp1, x.fl, x.st, x.b581, x.b582, x.dead, x.con, x.l668, x.l670, sin, x.dec,
+		            x.rej[0], x.rej[1], x.rej[2], x.rej[3], x.rej[4], a.p580, a.p584, a.pas, a.pas_res, a.res, any_ok ? "si" : "no");
+		std::fflush(stdout);
 	}
-	return freep;
+	g_pa_open.store(false, std::memory_order_relaxed);
+	if (g_whiff_n >= 12 || (g_whiff_n > 0 && now - g_whiff_t0 > 60000)) WhiffFlush();
+}
+inline void PaOpen(uint32_t h, uint64_t now) { // con PaMutex
+	if (g_pa_open.load(std::memory_order_relaxed) && (g_pa.h != h || now - g_pa.tl > 300)) PaClose(now);
+	if (!g_pa_open.load(std::memory_order_relaxed)) {
+		g_pa    = PAtk {};
+		g_pa.h  = h;
+		g_pa.t0 = now;
+		g_pa.tl = now;
+		g_pa_open.store(true, std::memory_order_relaxed);
+	}
+}
+inline Tgt* PaTgt(int32_t id, bool make) { // con PaMutex
+	for (int i = 0; i < g_pa.nt; i++)
+		if (g_pa.t[i].id == id) return &g_pa.t[i];
+	if (!make || g_pa.nt >= kTgt) return nullptr;
+	Tgt& x = g_pa.t[g_pa.nt++];
+	x      = Tgt {};
+	x.id   = id;
+	return &x;
 }
 
-// Entradas (solo cuentan): DmgInsMan_Update, CastPrevToCur, ApplyHits, HitChr.
+// Entradas: DmgInsMan_Update (cierra el ataque: una carga si no hay ninguno abierto), CastPrevToCur, ApplyHits, HitChr.
 __attribute__((sysv_abi, noinline)) inline void Upd(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+	if (g_pa_open.load(std::memory_order_relaxed) || g_whiff_n != 0) {
+		const uint64_t now = NowMs();
+		std::lock_guard<std::mutex> lock(PaMutex());
+		if (g_pa_open.load(std::memory_order_relaxed) && now - g_pa.tl > 300) PaClose(now);
+		if (g_whiff_n > 0 && now - g_whiff_t0 > 60000) WhiffFlush();
+	}
+	if (!On()) return;
 	Inc(CUpd);
 	const uint64_t p = *reinterpret_cast<const uint64_t*>(RandoMsb::kEbootBase + 0x27de288);
 	if (p >= 0x10000ull && p < 0x0000800000000000ull && *reinterpret_cast<const uint8_t*>(p) != 0) Inc(CUpdNueva);
-	EpiSweep(NowMs());
 	Report();
 }
 __attribute__((sysv_abi, noinline)) inline void Cast(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { Inc(CCast); }
-__attribute__((sysv_abi, noinline)) inline void Apply(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { Inc(CApply); }
+// DmgIns_NC_ApplyHits(dt xmm0, DmgIns rdi)
+__attribute__((sysv_abi, noinline)) inline void Apply(uint64_t d, uint64_t, uint64_t, uint64_t, uint64_t) {
+	Inc(CApply);
+	if (d == 0) return;
+	const uint32_t h = *reinterpret_cast<const uint32_t*>(d + 0x28);
+	if (!IsPlayer(h)) return;
+	const uint64_t now = NowMs();
+	std::lock_guard<std::mutex> lock(PaMutex());
+	PaOpen(h, now);
+	g_pa.tl = now;
+	g_pa.pas++;
+	const int32_t r = *reinterpret_cast<const int32_t*>(d + 0x4c);
+	if (r > 0) { g_pa.pas_res++; g_pa.res += static_cast<uint32_t>(r); }
+	g_pa.p580 = *reinterpret_cast<const int32_t*>(d + 0x580);
+	g_pa.p584 = *reinterpret_cast<const int32_t*>(d + 0x584);
+}
 __attribute__((sysv_abi, noinline)) inline void HitChr(uint64_t d, uint64_t tgt, uint64_t, uint64_t, uint64_t) {
 	Inc(CHitChr);
 	if (d == 0 || tgt == 0) return;
 	const int32_t id = *reinterpret_cast<const int32_t*>(tgt + 8);
 	if (id == -1) return;
-	if (ListHas(d, 0x668, id)) Inc(CL1);
-	else if (ListHas(d, 0x670, id)) Inc(CL2);
+	const bool l1 = ListHas(d, 0x668, id);
+	const bool l2 = !l1 && ListHas(d, 0x670, id);
+	if (l1) Inc(CL1);
+	else if (l2) Inc(CL2);
+	const uint32_t h = *reinterpret_cast<const uint32_t*>(d + 0x28);
+	if ((static_cast<uint32_t>(id) >> 28) != 1 || static_cast<uint32_t>(id) == h || !IsPlayer(h)) return;
+	const uint64_t now = NowMs();
+	std::lock_guard<std::mutex> lock(PaMutex());
+	PaOpen(h, now);
+	g_pa.tl = now;
+	Tgt* x = PaTgt(id, true);
+	if (x == nullptr) return;
+	x->con++;
+	if (l1) x->l668++;
+	else if (l2) x->l670++;
 }
 
-// Codigo de Pre: bit 0 provocar, bit 1 victima ChrIns (otra que el atacante) con atacante 1..4, bits 8..15 motivo
-// (las comprobaciones de DecideDamage, lecturas puras de los mismos campos).
-__attribute__((sysv_abi, noinline)) inline uint64_t Pre(uint64_t atk, uint64_t v, uint64_t, uint64_t vtype, uint64_t atype) {
+// Codigo de Pre: bit 0 provocar, bit 1 victima ChrIns (otra que el atacante) con atacante 1..4, bit 3 atacante jugador,
+// bits 8..15 motivo (las comprobaciones de DecideDamage, lecturas puras de los mismos campos).
+__attribute__((sysv_abi, noinline)) inline uint64_t Pre(uint64_t atk, uint64_t v, uint64_t d, uint64_t vtype, uint64_t atype) {
 	Inc(CDec);
 	uint64_t code = 0;
 	const uint32_t vt = static_cast<uint32_t>(vtype), at = static_cast<uint32_t>(atype);
@@ -297,51 +408,56 @@ __attribute__((sysv_abi, noinline)) inline uint64_t Pre(uint64_t atk, uint64_t v
 		else if (x104 == -1) m = R104;
 		code |= static_cast<uint64_t>(m) << 8;
 		const int32_t  vid = *reinterpret_cast<const int32_t*>(v + 8);
-		const uint64_t now = NowMs();
-		std::lock_guard<std::mutex> lock(EpiMutex());
-		Epi* e = EpiFind(atk, vid, now, true);
-		if (e->atk == 0) {
-			*e     = Epi {};
-			e->atk = atk;
-			e->aid = at == 1 ? *reinterpret_cast<const int32_t*>(atk + 8) : -1;
-			e->vid = vid;
-			e->t0  = now;
-			e->hp0 = *reinterpret_cast<const int32_t*>(v + 0x710);
+		const uint32_t h   = d != 0 ? *reinterpret_cast<const uint32_t*>(d + 0x28) : 0;
+		if (Caza() && h != 0 && IsPlayer(h)) {
+			code |= 8;
+			const uint64_t now = NowMs();
+			std::lock_guard<std::mutex> lock(PaMutex());
+			PaOpen(h, now);
+			g_pa.tl = now;
+			Tgt* x = PaTgt(vid, true);
+			if (x != nullptr) {
+				if (x->dec == 0) x->hp0 = *reinterpret_cast<const int32_t*>(v + 0x710);
+				x->dec++;
+				x->hp1  = *reinterpret_cast<const int32_t*>(v + 0x710);
+				x->fl   = fl;
+				x->st   = st;
+				x->b581 = *reinterpret_cast<const uint8_t*>(v + 0x581);
+				x->b582 = *reinterpret_cast<const uint8_t*>(v + 0x582);
+				x->dead = dead ? 1 : 0;
+			}
 		}
-		e->tl  = now;
-		e->hp1 = *reinterpret_cast<const int32_t*>(v + 0x710);
-		e->dec++;
-		if (ProvocarOn()) {
+		if (ProvocarOn()) { // todas las decisiones contra otro personaje: el arma lo atraviesa mientras dure el contacto
 			code |= 1;
-			e->prov++;
 			Inc(CProv);
 		}
 	}
-	Report();
+	if (On()) Report();
 	return code;
 }
 
-// Devuelve 1 = aceptado (sigue en 0x3c9392), 0 = rechazado como el juego (0x3c93ee). (2 = saltar a 0x3c9494 queda en el
-// trozo pero no se usa: con +0x670 vaciada cada fotograma no hace falta.)
-__attribute__((sysv_abi, noinline)) inline uint64_t Post(uint64_t d, uint64_t result, uint64_t code, uint64_t v, uint64_t atk) {
+// Devuelve 1 = aceptado (sigue en 0x3c9392), 0 = rechazado como el juego (0x3c93ee). Solo observa: devuelve siempre lo
+// que dio DecideDamage. (2 = saltar a 0x3c9494 queda en el trozo pero no se usa.)
+__attribute__((sysv_abi, noinline)) inline uint64_t Post(uint64_t d, uint64_t result, uint64_t code, uint64_t v, uint64_t) {
 	const bool ok = (result & 0xff) != 0;
 	Inc(ok ? COk : CRej);
 	if ((code & 2) == 0) return ok ? 1 : 0; // no es otro personaje: como el juego
 	const int  m   = static_cast<int>((code >> 8) & 0xff) < RCount ? static_cast<int>((code >> 8) & 0xff) : RCalculo;
 	const bool pro = (code & 1) != 0;
-	{
-		std::lock_guard<std::mutex> lock(EpiMutex());
-		Epi* e = EpiFind(atk, *reinterpret_cast<const int32_t*>(v + 8), NowMs(), false);
-		if (e != nullptr) {
-			if (ok) e->ok++;
-			else if (!pro) e->rej[m]++;
+	if ((code & 8) != 0 && d != 0) {
+		std::lock_guard<std::mutex> lock(PaMutex());
+		if (g_pa_open.load(std::memory_order_relaxed) && g_pa.h == *reinterpret_cast<const uint32_t*>(d + 0x28)) {
+			Tgt* x = PaTgt(*reinterpret_cast<const int32_t*>(v + 8), false);
+			if (x != nullptr) {
+				if (ok) x->ok++;
+				else if (!pro) x->rej[m]++;
+			}
 		}
 	}
 	if (!ok) {
 		Inc(CRejChr);
-		if (!pro) g_rej[m].fetch_add(1, std::memory_order_relaxed);
+		if (!pro && On()) g_rej[m].fetch_add(1, std::memory_order_relaxed);
 	}
-	(void)d;
 	return ok ? 1 : 0;
 }
 
@@ -407,23 +523,29 @@ inline bool InstallDecideCall() {
 } // namespace Barrido
 
 // (golpes7) Se instala desde RuntimeLinker (como [inmortal]), solo con el eboot.bin de Demon's Souls cargado en 0x900000000.
-// (golpes10) Sin KYTY_GOLPES ni KYTY_GOLPES_PROVOCAR no se instala nada (el juego tal cual); KYTY_GOLPES_FIX ya no hace nada.
+// (golpes11) Por defecto: la CAZA (solo observa): llamada a DecideDamage 0x3c9382, HitChr 0x3c8a10, ApplyHits 0x3c8450 y
+// DmgInsMan_Update 0x3cd2b0. KYTY_GOLPES=1 anade la medicion completa (10 s, CastPrevToCur, BP_CheckForExclude);
+// KYTY_GOLPES=0 no instala nada. Cada gancho compara antes sus bytes con los de 01.007.000; si no coinciden no se
+// instala y se apunta en el log.
 inline void InstallOnce(uint64_t eboot_base) {
 	if (eboot_base != RandoMsb::kEbootBase) { std::printf("[golpes] off (eboot en 0x%llx, no en 0x900000000)\n", (unsigned long long)eboot_base); std::fflush(stdout); return; }
-	if (!On() && !Barrido::ProvocarOn()) { std::printf("[golpes] apagado (KYTY_GOLPES=1 mide, KYTY_GOLPES_PROVOCAR=1 provoca)\n"); std::fflush(stdout); return; }
+	if (!Caza() && !Barrido::ProvocarOn()) { std::printf("[golpes] apagado (KYTY_GOLPES=0)\n"); std::fflush(stdout); return; }
 	static std::once_flag once;
 	std::call_once(once, [] {
 		g_t0.store(NowMs());
 		if (On()) {
 			RandoMsb::InstallStub(0x3286c0, reinterpret_cast<uint64_t>(&CheckForExclude), "[golpes] contador BP_CheckForExclude");
-			RandoMsb::InstallStub(0x3cd2b0, reinterpret_cast<uint64_t>(&Barrido::Upd), "[golpes] contador DmgInsMan_Update");
 			RandoMsb::InstallStub(0x3c7340, reinterpret_cast<uint64_t>(&Barrido::Cast), "[golpes] contador DmgIns_CastPrevToCur (ruta vieja)");
-			RandoMsb::InstallStub(0x3c8450, reinterpret_cast<uint64_t>(&Barrido::Apply), "[golpes] contador DmgIns_NC_ApplyHits (ruta nueva)");
-			RandoMsb::InstallStub(0x3c8a10, reinterpret_cast<uint64_t>(&Barrido::HitChr), "[golpes] contador DmgIns_HitChr");
 		}
+		const bool u = RandoMsb::InstallStub(0x3cd2b0, reinterpret_cast<uint64_t>(&Barrido::Upd), "[golpes] DmgInsMan_Update");
+		const bool a = RandoMsb::InstallStub(0x3c8450, reinterpret_cast<uint64_t>(&Barrido::Apply), "[golpes] DmgIns_NC_ApplyHits (ruta nueva)");
+		const bool h = RandoMsb::InstallStub(0x3c8a10, reinterpret_cast<uint64_t>(&Barrido::HitChr), "[golpes] DmgIns_HitChr");
 		const bool ok = Barrido::InstallDecideCall();
-		std::printf("[golpes] FIX %s, PROVOCAR %s\n",
-		            !ok ? "no instalado" : Barrido::FixPedido() ? "pedido pero SIN EFECTO (Ghidra: +0x670 se vacia cada fotograma; un rechazo no bloquea el ataque)" : "sin efecto",
+		std::printf("[golpes] CAZA %s (solo observa; KYTY_GOLPES=0 la apaga; lineas SIN DANO / SIN TOCAR del jugador, tope 300)%s, medicion completa %s, "
+		            "FIX %s, PROVOCAR %s\n",
+		            (u && a && h && ok) ? "ENCENDIDA" : "INCOMPLETA (algun gancho no coincide con 01.007.000, ver arriba)",
+		            Caza() ? "" : " [KYTY_GOLPES=0: solo PROVOCAR]", On() ? "encendida (KYTY_GOLPES=1)" : "apagada",
+		            Barrido::FixPedido() ? "pedido pero SIN EFECTO (Ghidra: +0x670 se vacia cada fotograma)" : "sin efecto",
 		            !ok ? "no instalado" : Barrido::ProvocarOn() ? "activo: todo contacto de un atacante con otro personaje se rechaza mientras dure (el arma lo atraviesa)" : "apagado");
 		std::fflush(stdout); });
 }

@@ -1702,7 +1702,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	DemonsSoulsInmortal::Install(m_programs.empty() ? nullptr : m_programs.front()); // (inmortal1) read-only: why a hit takes no HP
 	if (!m_programs.empty() && m_programs.front() != nullptr && Libs::Graphics::DemonsSouls::IsSupportedGame() &&
 	    m_programs.front()->file_name.filename() == "eboot.bin")
-		Golpes::InstallOnce(m_programs.front()->base_vaddr); // (golpes9) golpe que atraviesa: KYTY_GOLPES_FIX=1 (apagado), KYTY_GOLPES_PROVOCAR=1, [golpes] con KYTY_GOLPES=1
+		Golpes::InstallOnce(m_programs.front()->base_vaddr); // (golpes11) caza del golpe que atraviesa ENCENDIDA por defecto (solo observa; KYTY_GOLPES=0 la apaga), KYTY_GOLPES=1 medicion completa, KYTY_GOLPES_PROVOCAR=1
 	if (!m_programs.empty() && m_programs.front() != nullptr && Libs::Graphics::DemonsSouls::IsSupportedGame() &&
 	    m_programs.front()->file_name.filename() == "eboot.bin")
 		MenuAplicar::Install(m_programs.front()->base_vaddr); // (boton-aplicar 2) solo con KYTY_MENU_NATIVO=1
