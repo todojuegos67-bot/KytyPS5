@@ -18,7 +18,7 @@
 // the pause menu's Options scene is taken as the top scene whose name has "setting" / "option" (any case), or exactly
 // KYTY_MENU_NATIVO_ESCENA. Every change of the top scene is logged, to confirm the name with one play.
 // With that scene on top our section is drawn beside the game's list WITHOUT taking input (the game's menu keeps the pad);
-// L3 / F3 gives it the focus (then the game gets no input), Circle / Esc gives the focus back to the game's list.
+// L3 / F4 gives it the focus (then the game gets no input), Circle / Esc gives the focus back to the game's list.
 //
 // Game settings changed live [Ghidra, registrations FUN_00944dc0 / 0095c140 / 00920080 / 0094c570:
 // FUN_00450a20(convar, name, *(0x26d22f0) + off)]: the render-config object q[eboot+0x26d22f0] (as rtx1-convars.h, whose
@@ -40,7 +40,7 @@ bool Enabled() {
 		const char* v = std::getenv("KYTY_MENU_NATIVO");
 		const bool  e = v != nullptr && std::strcmp(v, "panel") == 0; // (menu-nativo-ui: =1 is the native entries now)
 		if (e) {
-			std::printf("[menu-nativo] activo: panel del port sobre el menu del juego (F3 / L3 con el menu del juego abierto)\n");
+			std::printf("[menu-nativo] activo: panel del port sobre el menu del juego (F4 / L3 con el menu del juego abierto)\n");
 			std::fflush(stdout);
 		}
 		return e;
@@ -233,12 +233,12 @@ bool OnEvent(const SDL_Event& e) {
 	};
 	if (e.type == SDL_KEYDOWN) {
 		const auto k = e.key.keysym.sym;
-		if (k == SDLK_F3) {
+		if (k == SDLK_F4) { // (teclas-f2) F4 (was F3, now the online list's); L3 on the pad
 			if (e.key.repeat == 0 && (shown || g_options.load())) Show(!shown);
 			return shown || g_options.load();
 		}
 		if (!shown) return false;
-		if (k == SDLK_F1 || k == SDLK_F2) { // F1 / F2: the port's full menu instead
+		if (k == SDLK_F1) { // F1: the port's full menu instead
 			Show(false);
 			return false;
 		}
@@ -497,7 +497,7 @@ void Draw(float W, float H) {
 	const std::string tip = !focus ? std::string() : g_note.empty() ? rows[static_cast<size_t>(g_row)].tip : g_note;
 	if (!tip.empty()) dl->AddText(body, 18.0f * unit, {p0.x + 40 * unit, y + 24 * unit}, IM_COL32(170, 160, 140, 255), tip.c_str());
 	const char* keys = focus ? I18n::T("Arriba / Abajo: elegir  ·  Izq. / Der.: cambiar  ·  Círculo / Esc: volver a las opciones del juego")
-	                         : I18n::T("L3 / F3: ajustar las opciones del port");
+	                         : I18n::T("L3 / F4: ajustar las opciones del port");
 	dl->AddText(body, 18.0f * unit, {p0.x + 40 * unit, y + 54 * unit}, focus ? IM_COL32(130, 122, 105, 255) : brass, keys);
 	if (focus) Bump(); // (the overlay is redrawn while the panel has the focus)
 }

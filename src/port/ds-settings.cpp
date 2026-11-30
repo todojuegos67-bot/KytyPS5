@@ -2521,7 +2521,7 @@ std::vector<std::string> Optimize(const PcInfo& pc, Settings* s) {
 	std::string  exp = fmt("Esperado: unos %s FPS de media", F1(fps));
 	if (pc.refresh_hz >= 100 && fps < pc.refresh_hz * 0.9) exp += fmt(" (tu monitor va a %d Hz: la frame generation de Gráficos puede llenarlo)", static_cast<int>(pc.refresh_hz));
 	if (base > target) exp += I18n::T(". Tu procesador limita: por debajo de 60 FPS en las zonas pesadas aunque bajes gráficos");
-	why.push_back(exp + I18n::T(". Es una estimación: puedes cambiar cualquier opción en F2."));
+	why.push_back(exp + I18n::T(". Es una estimación: puedes cambiar cualquier opción en F1."));
 	return why;
 }
 

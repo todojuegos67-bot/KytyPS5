@@ -351,7 +351,24 @@ static void ToggleDesktopFullscreen() {
 	    fullscreen ? 0u : static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN_DESKTOP);
 	if (SDL_SetWindowFullscreen(g_window->window, mode) != 0) {
 		LOGF("Toggle fullscreen failed: %s\n", SDL_GetError());
+		return;
 	}
+	if (fullscreen) {
+		// (teclas-f2) Out of full screen the window came back at the size it was created with, the desktop's: it
+		// covered the screen as before ("F11 no hace nada"). A framed window at 2/3 of the desktop, centred, instead.
+		const int       display = std::max(0, SDL_GetWindowDisplayIndex(g_window->window));
+		SDL_DisplayMode desktop {};
+		SDL_GetDesktopDisplayMode(display, &desktop);
+		SDL_SetWindowBordered(g_window->window, SDL_TRUE);
+		SDL_RestoreWindow(g_window->window);
+		if (desktop.w > 0 && desktop.h > 0) {
+			SDL_SetWindowSize(g_window->window, desktop.w * 2 / 3, desktop.h * 2 / 3);
+			SDL_SetWindowPosition(g_window->window, static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(display)),
+			                      static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(display)));
+		}
+	}
+	std::printf("[pantalla] %s\n", fullscreen ? "modo ventana" : "pantalla completa");
+	std::fflush(stdout);
 }
 
 static void GameEventKeyboard(WindowLoopState& game, const EventKeyboard& key) {
@@ -1470,6 +1487,11 @@ void WindowRun() {
 // (pantalla-vivo) The menu's Resolucion de pantalla in a window: the window's client size, on the window's thread (the
 // swapchain then follows the client size, as when the player resizes it). Full screen (desktop or exclusive): false,
 // the swapchain stays the display's and the presenter scales the game's frame to it.
+// (teclas-f2) F2 in the game (the port's menu, window thread): full screen <-> window, as F11 / Alt+Enter.
+void WindowToggleFullscreen() {
+	ToggleDesktopFullscreen();
+}
+
 bool WindowRequestSize(uint32_t width, uint32_t height) {
 	if (g_window == nullptr || g_window->window == nullptr || width == 0 || height == 0) return false;
 	const auto flags = static_cast<uint32_t>(SDL_GetWindowFlags(g_window->window));
