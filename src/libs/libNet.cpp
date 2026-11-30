@@ -30,7 +30,7 @@
 	[&]() {                                                                                        \
 		auto result = func;                                                                        \
 		if (result < 0) {                                                                          \
-			*GetNetErrorAddr() = result;                                                           \
+			*GetNetErrorAddr() = NetErrno(static_cast<int>(result));                               \
 		}                                                                                          \
 		return result;                                                                             \
 	}()
@@ -52,6 +52,15 @@ namespace Net = Network::Net;
 
 KYTY_SYSV_ABI int* GetNetErrorAddr() {
 	return &g_net_errno;
+}
+
+// (invocar5) sceNetErrnoLoc holds the errno NUMBER (SCE_NET_EAGAIN 35, ...); the call returns SCE_NET_ERROR_* =
+// 0x80410100 + that number. Ghidra: UDPP2PSocket's receive (@0x1400980) switches on the errno (4, 0x20, 0x23 = EAGAIN,
+// 0x31..0x41) and any other value is DL_PANIC "recvfrom() invoked with invalid parameters" (int 0x41). Before, the
+// whole error code was stored here.
+static int NetErrno(int result) {
+	const auto u = static_cast<uint32_t>(result);
+	return (u & 0xFFFFFF00u) == 0x80410100u ? static_cast<int>(u & 0xFFu) : result;
 }
 
 static int KYTY_SYSV_ABI NetInit() {
@@ -82,8 +91,36 @@ static int FinishSocketCall(int result) {
 	}
 
 	const int net_error = PosixToNetError(*Posix::GetErrorAddr());
-	*GetNetErrorAddr()  = net_error;
+	*GetNetErrorAddr()  = NetErrno(net_error);
 	return net_error;
+}
+
+// (invocar5) the sceNet send / receive calls: they were not registered (log: "Unresolved import stub called:
+// 304ooNZxWDY" = sceNetRecvfrom), so the stub answered 0 = "a datagram of 0 bytes"; UDPP2PSocket (@0x1400980) took it
+// for a completion from an unknown sender, read channel -1 and fired DL_PANIC (@0x1185380): the host hung right
+// after ActivateSession. The eboot imports sceNetSend / Sendto / Recv / Recvfrom / Getsockopt.
+static int64_t FinishSocketCall64(int64_t result) {
+	if (result >= 0) {
+		return result;
+	}
+	const int net_error = PosixToNetError(*Posix::GetErrorAddr());
+	*GetNetErrorAddr()  = NetErrno(net_error);
+	return net_error;
+}
+int64_t KYTY_SYSV_ABI NetSend(int s, const void* buf, uint64_t len, int flags) {
+	return FinishSocketCall64(Net::Send(s, buf, len, flags));
+}
+int64_t KYTY_SYSV_ABI NetSendto(int s, const void* buf, uint64_t len, int flags, const void* addr, uint32_t addrlen) {
+	return FinishSocketCall64(Net::Sendto(s, buf, len, flags, addr, addrlen));
+}
+int64_t KYTY_SYSV_ABI NetRecv(int s, void* buf, uint64_t len, int flags) {
+	return FinishSocketCall64(Net::Recv(s, buf, len, flags));
+}
+int64_t KYTY_SYSV_ABI NetRecvfrom(int s, void* buf, uint64_t len, int flags, void* addr, uint32_t* addrlen) {
+	return FinishSocketCall64(Net::Recvfrom(s, buf, len, flags, addr, addrlen));
+}
+int KYTY_SYSV_ABI NetGetsockopt(int s, int level, int optname, void* optval, uint32_t* optlen) {
+	return FinishSocketCall(Net::Getsockopt(s, level, optname, optval, optlen));
 }
 
 int KYTY_SYSV_ABI NetSocket(const char* name, int family, int type, int protocol) {
@@ -140,7 +177,7 @@ int KYTY_SYSV_ABI NetInetPton(int af, const char* src, void* dst) {
 const char* KYTY_SYSV_ABI NetInetNtop(int af, const void* src, char* dst, uint32_t size) {
 	const char* result = Net::NetInetNtop(af, src, dst, size);
 	if (result == nullptr) {
-		*GetNetErrorAddr() = PosixToNetError(*Posix::GetErrorAddr());
+		*GetNetErrorAddr() = NetErrno(PosixToNetError(*Posix::GetErrorAddr()));
 	}
 	return result;
 }
@@ -226,6 +263,11 @@ LIB_DEFINE(InitNet_1_Net) {
 	LIB_FUNC("Q4qBuN-c0ZM", LibNet::NetSocket);
 	LIB_FUNC("45ggEzakPJQ", LibNet::NetSocketClose);
 	LIB_FUNC("2mKX2Spso7I", LibNet::NetSetsockopt);
+	LIB_FUNC("beRjXBn-z+o", LibNet::NetSend);     // (invocar5) sceNetSend
+	LIB_FUNC("gvD1greCu0A", LibNet::NetSendto);   // (invocar5) sceNetSendto
+	LIB_FUNC("OXXX4mUk3uk", LibNet::NetRecv);     // (invocar5) sceNetRecv
+	LIB_FUNC("304ooNZxWDY", LibNet::NetRecvfrom); // (invocar5) sceNetRecvfrom
+	LIB_FUNC("xphrZusl78E", LibNet::NetGetsockopt); // (invocar5) sceNetGetsockopt
 	LIB_FUNC("9T2pDF2Ryqg", LibNet::NetHtonl);
 	LIB_FUNC("iWQWrwiSt8A", LibNet::NetHtons);
 	LIB_FUNC("pQGpHYopAIY", LibNet::NetNtohl);

@@ -57,11 +57,12 @@ namespace Libs::Network {
 namespace Online {
 bool Enabled(); // online2/3 (KYTY_ONLINE=1), defined before NpManager
 // (online5) the P2P bridge's hooks in Bind / Sendto / Recvfrom (defined with Online below)
-void P2pBind(int s, sockaddr_storage* host_addr);
+void P2pBind(int s, sockaddr_storage* host_addr, uint16_t vport);
 void P2pBound(int s, uint64_t native);
-bool P2pSendto(int s, const void* buf, uint64_t len, const sockaddr_storage* to, int64_t* result);
+bool P2pSendto(int s, const void* buf, uint64_t len, const sockaddr_storage* to, uint16_t vport, int64_t* result);
 void P2pRecvfrom(int s, sockaddr_storage* from);
 void P2pSockname(int s, sockaddr_storage* addr);
+void P2pClosed(int s);
 void DeliverCallbacks(); // (online5) libNet.cpp: queued push / signaling events, from sceNpCheckCallback
 } // namespace Online
 
@@ -1655,6 +1656,7 @@ int KYTY_SYSV_ABI SocketClose(int s) {
 		return NET_ERROR_EBADF;
 	}
 	RemoveSocketFromEpolls(s);
+	Online::P2pClosed(s); // (invocar5) a bridged P2P socket: forgotten
 
 #if defined(_WIN32)
 	const int result = closesocket(socket);
@@ -1745,14 +1747,18 @@ int KYTY_SYSV_ABI Bind(int s, const void* addr, uint32_t addrlen) {
 	if (ConvertGuestSockaddr(addr, addrlen, &host_addr, &host_addrlen) != 0) {
 		return -1;
 	}
-	bool p2p = false;
+	bool     p2p   = false;
+	uint16_t vport = 0;
 	if (addrlen >= 10) { // (invocar4) a P2P socket's virtual port: kept, shown back on what it receives
 		Common::LockGuard lock(g_socket_mutex);
 		auto&             slot = g_sockets[static_cast<size_t>(s)];
 		p2p                    = slot.p2p;
-		if (p2p) std::memcpy(slot.vport, static_cast<const uint8_t*>(addr) + 8, 2);
+		if (p2p) {
+			std::memcpy(slot.vport, static_cast<const uint8_t*>(addr) + 8, 2);
+			std::memcpy(&vport, slot.vport, 2);
+		}
 	}
-	Online::P2pBind(s, &host_addr); // (online5) the game's P2P socket (port 3658): bridged
+	Online::P2pBind(s, &host_addr, vport); // (online5) the game's P2P socket (port 3658): bridged
 
 	if (::bind(socket, reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen) != 0) {
 		if (p2p) {
@@ -2044,7 +2050,9 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 		if (ConvertGuestSockaddr(addr, addrlen, &host_addr, &host_addrlen) != 0) {
 			return -1;
 		}
-		if (int64_t bridged = 0; Online::P2pSendto(s, buf, host_len, &host_addr, &bridged)) {
+		uint16_t vport = 0; // (invocar5) the destination's virtual port (bytes 8..9 of the guest sockaddr)
+		if (addrlen >= 10) std::memcpy(&vport, static_cast<const uint8_t*>(addr) + 8, 2);
+		if (int64_t bridged = 0; Online::P2pSendto(s, buf, host_len, &host_addr, vport, &bridged)) {
 			return bridged; // (online5) to a peer's virtual address: through the relay; SSDP: dropped
 		}
 		result = ::sendto(socket, static_cast<const char*>(buf), host_len, host_flags,
@@ -4034,8 +4042,15 @@ uint64_t VipAccount(uint32_t vip) {
 // -- the bridge --
 namespace {
 std::mutex                         g_br_m;
-int                                g_p2p_guest_socket = -1;
-uint16_t                           g_p2p_host_port    = 0; // the game's socket, host side (network order)
+// (invocar5) the game opens more than one P2P socket on 3658 (one per virtual port, e.g. fd 128 and 129 in log
+// 20261130-205552): each is bridged; a packet carries its destination vport and goes to the socket bound with it.
+struct P2pSock {
+	uint16_t vport     = 0; // raw (network order), as the guest gave it
+	uint16_t host_port = 0; // network order; 0 until bound
+};
+std::map<int, P2pSock>             g_p2p_socks;            // guest fd -> its bridge
+int                                g_p2p_pending = -1;     // the fd between P2pBind and P2pBound
+uint16_t                           g_p2p_pending_vport = 0;
 online_socket_t                    g_relay            = online_bad_socket;
 sockaddr_in                        g_relay_addr {};
 std::map<uint64_t, online_socket_t> g_helper;              // peer account -> loopback helper socket
@@ -4084,15 +4099,25 @@ void RelayLoop() {
 		uint64_t src = 0;
 		std::memcpy(&src, buf.data() + 4, 8);
 		PeerVip(src);
+		if (n < 14) continue;
+		uint16_t vport = 0; // (invocar5) payload = destination vport (2 bytes) + the game's datagram
+		std::memcpy(&vport, buf.data() + 12, 2);
 		std::lock_guard lock(g_br_m);
-		if (g_p2p_host_port == 0) continue;
+		uint16_t port = 0, any = 0;
+		for (const auto& [fd, ps]: g_p2p_socks) {
+			if (ps.host_port == 0) continue;
+			if (any == 0) any = ps.host_port;
+			if (ps.vport == vport) port = ps.host_port;
+		}
+		if (port == 0) port = any; // (no socket with that vport: the first one)
+		if (port == 0) continue;
 		online_socket_t h = Helper(src);
 		if (h == online_bad_socket) continue;
 		sockaddr_in to {};
 		to.sin_family      = AF_INET;
 		to.sin_addr.S_un.S_addr = htonl(INADDR_LOOPBACK);
-		to.sin_port        = g_p2p_host_port;
-		sendto(h, buf.data() + 12, n - 12, 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+		to.sin_port        = port;
+		sendto(h, buf.data() + 14, n - 14, 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
 		g_br_down++;
 	}
 }
@@ -4118,29 +4143,38 @@ void BridgeStart() {
 }
 } // namespace
 
-void P2pBind(int s, sockaddr_storage* host_addr) {
+void P2pBind(int s, sockaddr_storage* host_addr, uint16_t vport) {
 	if (!Enabled() || host_addr == nullptr || host_addr->ss_family != AF_INET) return;
 	auto* in = reinterpret_cast<sockaddr_in*>(host_addr);
 	if (ntohs(in->sin_port) != 3658) return;
 	in->sin_port = 0; // the host side: any free port (3658 may be another game's, e.g. Bloodborne's)
 	std::lock_guard lock(g_br_m);
-	g_p2p_guest_socket = s;
+	g_p2p_pending       = s;
+	g_p2p_pending_vport = vport;
 }
 void P2pBound(int s, uint64_t native) {
 	if (!Enabled()) return;
 	{
 		std::lock_guard lock(g_br_m);
-		if (s != g_p2p_guest_socket) return;
+		if (s != g_p2p_pending) return;
+		g_p2p_pending = -1;
 		sockaddr_in a {};
 		socklen_t   len = sizeof(a);
 		getsockname(static_cast<online_socket_t>(native), reinterpret_cast<sockaddr*>(&a), &len);
-		g_p2p_host_port = a.sin_port;
-		std::printf("Online: socket P2P del juego (3658) en el puerto local %u\n", ntohs(a.sin_port));
+		g_p2p_socks[s] = {g_p2p_pending_vport, a.sin_port};
+		std::printf("Online: socket P2P del juego (3658, vport %u, fd %d) en el puerto local %u\n", ntohs(g_p2p_pending_vport), s, ntohs(a.sin_port));
 		std::fflush(stdout);
 	}
 	BridgeStart();
 }
-bool P2pSendto(int s, const void* buf, uint64_t len, const sockaddr_storage* to, int64_t* result) {
+void P2pClosed(int s) {
+	std::lock_guard lock(g_br_m);
+	if (g_p2p_socks.erase(s) != 0) {
+		std::printf("[invocar] socket P2P del juego fd %d cerrado\n", s);
+		std::fflush(stdout);
+	}
+}
+bool P2pSendto(int s, const void* buf, uint64_t len, const sockaddr_storage* to, uint16_t vport, int64_t* result) {
 	if (!Enabled() || to == nullptr || to->ss_family != AF_INET) return false;
 	const auto*    in = reinterpret_cast<const sockaddr_in*>(to);
 	const uint32_t ip = ntohl(in->sin_addr.S_un.S_addr);
@@ -4154,27 +4188,36 @@ bool P2pSendto(int s, const void* buf, uint64_t len, const sockaddr_storage* to,
 	if (peer == 0 || g_relay == online_bad_socket) return true;
 	std::string frame("DSR\x02", 4);
 	frame.append(reinterpret_cast<const char*>(&peer), 8);
+	frame.append(reinterpret_cast<const char*>(&vport), 2); // (invocar5) the destination's virtual port
 	frame.append(static_cast<const char*>(buf), static_cast<size_t>(len));
 	sendto(g_relay, frame.data(), static_cast<int>(frame.size()), 0, reinterpret_cast<sockaddr*>(&g_relay_addr), sizeof(g_relay_addr));
-	g_br_up++;
+	if (g_br_up++ == 0) {
+		std::printf("[invocar] primer paquete P2P del juego hacia %llu (vport %u, %llu bytes) por el relay\n", static_cast<unsigned long long>(peer),
+		            ntohs(vport), static_cast<unsigned long long>(len));
+		std::fflush(stdout);
+	}
 	(void)s;
 	return true;
 }
 void P2pSockname(int s, sockaddr_storage* addr) {
 	if (!Enabled() || addr == nullptr || addr->ss_family != AF_INET) return;
 	std::lock_guard lock(g_br_m);
-	if (s == g_p2p_guest_socket) reinterpret_cast<sockaddr_in*>(addr)->sin_port = htons(3658);
+	if (g_p2p_socks.count(s) != 0) reinterpret_cast<sockaddr_in*>(addr)->sin_port = htons(3658);
 }
 void P2pRecvfrom(int s, sockaddr_storage* from) {
 	if (!Enabled() || from == nullptr || from->ss_family != AF_INET) return;
 	auto* in = reinterpret_cast<sockaddr_in*>(from);
 	if (ntohl(in->sin_addr.S_un.S_addr) != INADDR_LOOPBACK) return;
 	std::lock_guard lock(g_br_m);
-	if (s != g_p2p_guest_socket) return;
+	if (g_p2p_socks.count(s) == 0) return;
 	auto it = g_helper_port.find(in->sin_port);
 	if (it == g_helper_port.end()) return;
 	in->sin_addr.S_un.S_addr = htonl(PeerVip(it->second));
 	in->sin_port        = htons(3658);
+	if (g_br_down.load() == 1) {
+		std::printf("[invocar] primer paquete P2P recibido de %llu\n", static_cast<unsigned long long>(it->second));
+		std::fflush(stdout);
+	}
 }
 
 } // namespace Online
