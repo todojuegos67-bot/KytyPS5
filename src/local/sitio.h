@@ -1,6 +1,7 @@
 #pragma once
 // (sitio) KYTY_SITIO=1 (off by default): TableDraw skips NativeXprEmitTargets / TableTransit for a draw whose state is
 // another one than the last table draw's in the same command buffer but whose targets are identical (table-xpr.inc).
+// (sitio-ab) KYTY_SITIO_AB=1 inside a KYTY_CONVAR_AB window: on in that window only.
 // With KYTY_TECHO=1 a line [sitio] every ~5 s: targets skipped and set transits skipped a frame.
 #include <atomic>
 #include <chrono>
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "local/ab-interruptores.h"
 #include "local/techo.h"
 
 namespace Sitio {
@@ -19,7 +21,17 @@ namespace Sitio {
 		std::printf("[sitio] KYTY_SITIO=%d (%s)\n", is ? 1 : 0, is ? "encendido" : "apagado");
 		return is;
 	}();
-	if (!on) return false;
+	if (!on) {
+		// (sitio-ab) KYTY_SITIO_AB=1 en una ventana de KYTY_CONVAR_AB (local/convar-ab.h): encendido solo en esa ventana.
+		static std::atomic<std::atomic<int>*> slot {nullptr};
+		auto* sw = slot.load(std::memory_order_relaxed);
+		if (sw == nullptr) {
+			if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+			sw = AbInterruptores::Slot("KYTY_SITIO_AB");
+			slot.store(sw, std::memory_order_relaxed);
+		}
+		return sw->load(std::memory_order_relaxed) != 0;
+	}
 	// (sitio-alterna) KYTY_SITIO_ALTERNA=1: on 10 s / off 10 s, to compare in the same spot; each switch is logged.
 	static const bool alterna = [] { const char* a = std::getenv("KYTY_SITIO_ALTERNA"); return a != nullptr && a[0] == '1'; }();
 	if (!alterna) return true;

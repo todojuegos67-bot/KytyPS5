@@ -53,6 +53,7 @@
 #include <vector>
 #include <x86intrin.h>
 
+#include "ab-interruptores.h"
 #include "ds-trust-feed.h"
 #include "live-census.h"
 #include "loader/demonsSoulsMemMap.h"
@@ -64,7 +65,7 @@ namespace TrustedDepth {
 // (reuso1) KYTY_REUSO1: 0 off, 1 reuse, 2 verify. The DRAW1 registry (words read again as the proof) for every XPR
 // run, plus the [reuso1] line: hits, misses by reason, which words changed, ms saved (measured per call), frame ms.
 // It gives KYTY_DRAW1's mode when set (KYTY_DS_TRUSTED_DEPTH still wins, as for DRAW1).
-[[nodiscard]] inline int Reuso1Mode() {
+[[nodiscard]] inline int EnvReuso1Mode() {
 	static const int mode = [] {
 		const char* text = std::getenv("KYTY_REUSO1");
 		if (text == nullptr || text[0] == '\0' || text[1] != '\0') return 0;
@@ -80,9 +81,9 @@ namespace TrustedDepth {
 	}();
 	return mode;
 }
-[[nodiscard]] inline int Draw1Mode() {
+[[nodiscard]] inline int EnvDraw1Mode() {
 	static const int mode = [] {
-		if (const int reuso = Reuso1Mode(); reuso != 0) return reuso;
+		if (const int reuso = EnvReuso1Mode(); reuso != 0) return reuso;
 		const char* text = std::getenv("KYTY_DRAW1");
 		if (text == nullptr || text[0] == '\0' || text[1] != '\0') return 0;
 		const int value = text[0] == '1' ? 1 : text[0] == '2' ? 2 : 0;
@@ -96,16 +97,48 @@ namespace TrustedDepth {
 	}();
 	return mode;
 }
+[[nodiscard]] inline int EnvMode() {
+	static const int mode = [] {
+		const char* text = std::getenv("KYTY_DS_TRUSTED_DEPTH");
+		if (text == nullptr || text[0] == '\0' || text[1] != '\0') return EnvDraw1Mode();
+		return text[0] == '1' ? 1 : text[0] == '2' ? 2 : 0;
+	}();
+	return mode;
+}
+// (reuso-ab) KYTY_REUSO_AB, una ventana de KYTY_CONVAR_AB (local/convar-ab.h): =1 el registro de KYTY_REUSO1=1 (palabras
+// leidas otra vez como prueba) para las rachas XPR (DRAW_INDEX_INDIRECT) en esa ventana; =2 tambien los draws directos
+// (DRAW_INDEX_OFFSET_2 de las listas). Fuera de su ventana (o sin KYTY_CONVAR_AB) vale 0: todo como sin el.
+// Con el, 1 de cada 64 aciertos se hace tambien por el camino normal y se compara (DISCREPANCIAS en [reuso1]).
+// Las variables de entorno (KYTY_DS_TRUSTED_DEPTH, KYTY_DRAW1, KYTY_REUSO1) mandan si estan puestas.
+inline uint32_t g_verify_tick = 0; // (render thread)
+[[nodiscard]] inline int ReusoAb() {
+	static std::atomic<std::atomic<int>*> slot {nullptr};
+	auto* s = slot.load(std::memory_order_relaxed);
+	if (s == nullptr) {
+		if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return 0;
+		s = AbInterruptores::Slot("KYTY_REUSO_AB");
+		slot.store(s, std::memory_order_relaxed);
+	}
+	return s->load(std::memory_order_relaxed);
+}
+[[nodiscard]] inline int Reuso1Mode() {
+	if (const int env = EnvReuso1Mode(); env != 0) return env;
+	return ReusoAb() != 0 ? 1 : 0;
+}
+[[nodiscard]] inline int Draw1Mode() {
+	if (const int env = EnvDraw1Mode(); env != 0) return env;
+	return ReusoAb() != 0 ? 1 : 0;
+}
 [[nodiscard]] inline bool ByteProof() {
 	return Draw1Mode() != 0;
 }
 [[nodiscard]] inline int Mode() {
-	static const int mode = [] {
-		const char* text = std::getenv("KYTY_DS_TRUSTED_DEPTH");
-		if (text == nullptr || text[0] == '\0' || text[1] != '\0') return Draw1Mode();
-		return text[0] == '1' ? 1 : text[0] == '2' ? 2 : 0;
-	}();
-	return mode;
+	if (const int env = EnvMode(); env != 0) return env;
+	return ReusoAb() != 0 ? 1 : 0;
+}
+// (reuso-ab) Los draws directos de las listas tambien (KYTY_REUSO_AB=2).
+[[nodiscard]] inline bool ReusoDirect() {
+	return ReusoAb() == 2;
 }
 [[nodiscard]] inline bool StatsOn() {
 	return LiveCensus::g_render && LiveCensus::RenderStatsOn();

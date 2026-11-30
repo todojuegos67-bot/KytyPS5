@@ -2884,9 +2884,12 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	const bool trust_stats = TrustedDepth::StatsOn();
 	const bool trust_bytes = TrustedDepth::ByteProof();
 	const bool depth_only  = draw_state.targets.size() == 1 && draw_state.targets[0].requested.IsDepth();
-	const bool trust_depth = (trust_mode != 0 || trust_stats) && direct == nullptr && !commands.empty() && Role() == 0 &&
+	// (reuso-ab) KYTY_REUSO_AB=2: the render lists' direct draws too (their arguments and indices are made as always).
+	const bool trust_call  = direct == nullptr ? !commands.empty() : trust_mode == 1 && trust_bytes && TrustedDepth::ReusoDirect();
+	const bool trust_depth = (trust_mode != 0 || trust_stats) && trust_call && Role() == 0 &&
 	                         Spec::Current() == nullptr && (depth_only || (trust_mode != 0 && trust_bytes));
 	bool                 trust_pair = false, trust_hit = false, trust_sample = false;
+	bool                 trust_verify = false; // (reuso-ab: a hit made the normal way and compared, 1 in 64)
 	uint64_t             trust_key = 0, trust_mapping = 0, trust_start = 0;
 	TrustedDepth::Entry* trust_entry = nullptr;
 	// (reuso1) KYTY_REUSO1: the preparation's cycles (key, proof or evaluation+gather, set, BDA, blocks) of the draws
@@ -3024,7 +3027,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 				// with no announcement in between (confirmed): a write announced between the read and the generations'
 				// snapshot is caught there.
 				if (valid && entry.confirmed) {
-					if (trust_mode == 1) {
+					if (trust_mode == 1 && TrustedDepth::ReusoAb() != 0 && (++TrustedDepth::g_verify_tick & 63u) == 0) {
+						trust_verify = true; // (reuso-ab) drawn the normal way and compared with the entry below
+						++TrustedDepth::g_counts[TrustedDepth::CWouldHit];
+					} else if (trust_mode == 1) {
 						trust_hit = true;
 						for (uint32_t st = 0; st < stages; ++st) {
 							table.blocks[st].assign(entry.block[st].begin(), entry.block[st].end());
@@ -3224,7 +3230,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			// unconfirmed one is confirmed when nothing does.
 			bool differs = false;
 			if (same_key) {
-				const bool report = entry.confirmed && trust_mode == 2;
+				const bool report = entry.confirmed && (trust_mode == 2 || trust_verify);
 				const auto note   = [&](uint32_t st, char what, uint32_t index, uint32_t trusted, uint32_t fresh) {
 					differs = true;
 					if (report) TrustedDepth::NoteMismatch(shader, st, what, index, trusted, fresh);

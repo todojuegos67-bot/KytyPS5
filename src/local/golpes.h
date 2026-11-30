@@ -45,7 +45,7 @@ inline bool On() {
 inline bool Caza() {
 	static const bool on = [] {
 		const char* t = std::getenv("KYTY_GOLPES");
-		return !(t != nullptr && t[0] == '0');
+		return t != nullptr && t[0] == '1'; // (golpes12) apagada por defecto: solo con KYTY_GOLPES=1
 	}();
 	return on;
 }
