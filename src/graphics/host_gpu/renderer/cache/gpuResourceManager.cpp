@@ -12,7 +12,6 @@
 #include "parpadeo7.h" // (parpadeo7: KYTY_PARPADEO7)
 #include "lane-sync.h"
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
-#include "local/medir-fases.h" // (medir-fases)
 #include "async-upload.h"
 #include "graphics/host_gpu/bdaDirtyRegions.h"
 
@@ -1273,59 +1272,6 @@ bool BdaMemoOn() {
 	}();
 	return on;
 }
-// (bda-memo-alterna) KYTY_BDA_MEMO_ALTERNA=1 (with KYTY_BDA_MEMO=1): the memo on 10 s / off 10 s, and at each switch a
-// line [bda-memo] with the window's calls a second, their cost (TSC ticks a call, read around the whole preparation)
-// and the memo's hits: the same calls, the same spot, with and without it. Off: one static load.
-bool BdaMemoAlterna() {
-	static const bool on = [] {
-		const char* a = std::getenv("KYTY_BDA_MEMO_ALTERNA");
-		return BdaMemoOn() && a != nullptr && a[0] == '1';
-	}();
-	return on;
-}
-struct BdaMemoWindow {
-	std::atomic<uint64_t> calls {0}, ticks {0}, hits {0};
-};
-BdaMemoWindow g_bda_memo_window[2];
-// The phase now (true: memo on); at a switch, the line for the window that ended.
-bool BdaMemoPhase() {
-	if (!BdaMemoAlterna()) return BdaMemoOn();
-	using Clock = std::chrono::steady_clock;
-	static const Clock::time_point t0 = Clock::now();
-	static std::atomic<int>        last {-1};
-	const auto secs  = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - t0).count();
-	const int  phase = ((secs / 10) % 2) == 0 ? 1 : 0;
-	MedirFases::g_bda_side.store(phase, std::memory_order_relaxed); // (medir-fases: its line by the memo's side)
-	if (const int prev = last.exchange(phase, std::memory_order_relaxed); prev != phase && prev >= 0) {
-		auto&          w     = g_bda_memo_window[prev];
-		const uint64_t calls = w.calls.exchange(0), ticks = w.ticks.exchange(0), hits = w.hits.exchange(0);
-		std::printf("[bda-memo] ventana %s (hasta el segundo %lld): %.0f llamadas/s, %.0f ticks TSC por llamada, aciertos de la "
-		            "memo %.1f %%\n",
-		            prev == 1 ? "ENCENDIDO" : "APAGADO", static_cast<long long>(secs), static_cast<double>(calls) / 10.0,
-		            calls != 0 ? static_cast<double>(ticks) / static_cast<double>(calls) : 0.0,
-		            calls != 0 ? 100.0 * static_cast<double>(hits) / static_cast<double>(calls) : 0.0);
-		std::printf("[bda-memo] ALTERNA: %s (segundo %lld)\n", phase == 1 ? "ENCENDIDO" : "APAGADO", static_cast<long long>(secs));
-		std::fflush(stdout);
-	}
-	return phase == 1;
-}
-struct BdaMemoClock {
-	int      side  = -1;
-	uint64_t start = 0;
-	explicit BdaMemoClock(bool memo) {
-		if (!BdaMemoAlterna()) return;
-		side  = memo ? 1 : 0;
-		start = __rdtsc();
-	}
-	~BdaMemoClock() {
-		if (side < 0) return;
-		auto& w = g_bda_memo_window[side];
-		w.calls.fetch_add(1, std::memory_order_relaxed);
-		w.ticks.fetch_add(__rdtsc() - start, std::memory_order_relaxed);
-	}
-	BdaMemoClock(const BdaMemoClock&)            = delete;
-	BdaMemoClock& operator=(const BdaMemoClock&) = delete;
-};
 } // namespace
 
 // (serie1) KYTY_SERIE1=1: the XPR culling recorded on lane 1 (local/serie1.h). Reads through the page table (flat / global
@@ -1369,8 +1315,7 @@ bool GpuResourceManager::PrepareBdaReadRanges(std::span<const GuestRange> ranges
 	// (render3) KYTY_BDA_MEMO: the state the memo stands on, read after the buffers above were made (a buffer made
 	// there moved the registration epoch and marked its regions: the memo misses) and before any work below (a bit set
 	// meanwhile moves the generation: the next call misses).
-	const bool memo = kyty_local_bda_dirty_regions_mode.load(std::memory_order_relaxed) != 0 && BdaMemoPhase();
-	const BdaMemoClock memo_clock(memo); // (bda-memo-alterna: only with KYTY_BDA_MEMO_ALTERNA=1)
+	const bool memo = kyty_local_bda_dirty_regions_mode.load(std::memory_order_relaxed) != 0 && BdaMemoOn();
 	uint64_t   memo_generation = 0, memo_registration = 0, memo_mapping = 0;
 	// (The tracker regions SynchronizeDirtyBdaRegions visits for a range: a run of them, or none.)
 	const auto memo_regions = [](const GuestRange& range, uint64_t& first, uint64_t& last) {
@@ -1401,7 +1346,6 @@ bool GpuResourceManager::PrepareBdaReadRanges(std::span<const GuestRange> ranges
 				// Every region of these ranges had its bit consumed since the state above was read, and none was set
 				// again: the walk below would find no bit (and RefreshBdaRanges no change).
 				LiveCensus::g_bda_memo[0] += 1;
-				if (BdaMemoAlterna()) g_bda_memo_window[1].hits.fetch_add(1, std::memory_order_relaxed);
 				m_fault_process_pending = true;
 				m_bda_used              = true;
 				return true;

@@ -4,8 +4,8 @@
 // Solo 1 de cada 64 llamadas del hilo de render lleva reloj (rdtsc en cada cambio de fase); el resto paga una carga.
 // Fases de un draw: busqueda (par, variante, estado), evaluar (SRT), set, buffers, BDA, bloques, args/indices, emision.
 // De un dispatch: entrada, evaluar, set, BDA, bloques, args, emision.
-// Linea [medir-fases] por ventana: con KYTY_BDA_MEMO_ALTERNA=1, una por ventana de la memo de BDA (ENCENDIDO / APAGADO, al
-// cambiar); sin ella, cada 300 flips. Por fase: ms/fot (muestras x64) y ns por llamada.
+// Linea [medir-fases] por ventana: con un modo ALTERNA (KYTY_PRECARGA_ALTERNA=1), una por ventana (ENCENDIDO / APAGADO, al
+// cambiar); sin el, cada 300 flips. Por fase: ms/fot (muestras x64) y ns por llamada.
 // Apagado: una carga estatica por llamada y por marca.
 #include <atomic>
 #include <chrono>
@@ -40,7 +40,7 @@ inline constexpr const char* kNames[Phases] = {"busqueda/entrada", "evaluar", "s
                                                "emision"};
 constexpr uint32_t Sample = 64;
 
-// Lado de la memo de BDA en el que cae la muestra: 0 APAGADO, 1 ENCENDIDO, 2 sin alterna (gpuResourceManager.cpp).
+// Lado del modo ALTERNA en curso en el que cae la muestra: 0 APAGADO, 1 ENCENDIDO, 2 sin alterna (precarga.h).
 inline std::atomic<int> g_bda_side {2};
 
 struct alignas(64) Side {
@@ -121,7 +121,7 @@ inline void OnFlip() {
 	auto&          s       = g_side[shown < 0 || shown > 2 ? 2 : shown];
 	const double   frames  = static_cast<double>(s.frames.exchange(0, std::memory_order_relaxed));
 	const auto     secs    = std::chrono::duration_cast<std::chrono::seconds>(now - t0).count();
-	std::printf("[medir-fases] memo BDA %s, hasta el segundo %lld, %.0f fot:", shown == 1 ? "ENCENDIDO" : shown == 0 ? "APAGADO" : "-",
+	std::printf("[medir-fases] ALTERNA %s, hasta el segundo %lld, %.0f fot:", shown == 1 ? "ENCENDIDO" : shown == 0 ? "APAGADO" : "-",
 	            static_cast<long long>(secs), frames);
 	for (uint32_t k = 0; k < Kinds; ++k) {
 		const double calls = static_cast<double>(s.calls[k].exchange(0, std::memory_order_relaxed));
