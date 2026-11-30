@@ -884,13 +884,18 @@ std::array<uint32_t, 10> ImagePoolKey(const VulkanImage& image) {
 }
 } // namespace
 
+// (congelado-2, 11-30) The pool's lock is held only to take the images out; VMA is called after it. Log
+// 20261130-095637-842 (blackbox): Kyty.Gpu in GraphicContext::DeleteImage, holding this lock, in vmaDestroyImage ->
+// vkFreeMemory -> the recording's drain, waiting for Kyty.Record; Kyty.Record replaying the upscale (Fsr4::Upscale ->
+// CreateTarget -> GraphicContext::CreateImage) waiting for this lock: deadlock at the start menu.
 static void DestroyImagePool(VmaAllocator allocator) {
-	std::scoped_lock lock(g_image_pool_mutex);
-	for (const auto& pooled: g_image_pool) {
-		vmaDestroyImage(allocator, pooled.image, pooled.allocation);
+	std::vector<PooledImage> taken;
+	{
+		std::scoped_lock lock(g_image_pool_mutex);
+		taken.swap(g_image_pool);
+		g_image_pool_bytes = 0;
 	}
-	g_image_pool.clear();
-	g_image_pool_bytes = 0;
+	for (const auto& pooled: taken) vmaDestroyImage(allocator, pooled.image, pooled.allocation);
 }
 
 // The periodic RAM flush's share (ram-guard.h): up to `budget` bytes of the images pooled 5 s ago or more; the pool's lock is
@@ -1165,15 +1170,18 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	if (kyty_local_image_pool_mode.load(std::memory_order_relaxed) != 0) {
 		VmaAllocationInfo allocation_info {};
 		vmaGetAllocationInfo(allocator, image.allocation, &allocation_info);
-		std::scoped_lock lock(g_image_pool_mutex);
-		g_image_pool.push_back({ImagePoolKey(image), image.image, image.allocation, allocation_info.size});
-		g_image_pool_bytes += allocation_info.size;
-		while (g_image_pool_bytes > g_image_pool_limit && !g_image_pool.empty()) {
-			auto& oldest = g_image_pool.front();
-			vmaDestroyImage(allocator, oldest.image, oldest.allocation);
-			g_image_pool_bytes -= oldest.bytes;
-			g_image_pool.erase(g_image_pool.begin());
+		std::vector<PooledImage> evicted; // (congelado-2) destroyed after the lock (DestroyImagePool)
+		{
+			std::scoped_lock lock(g_image_pool_mutex);
+			g_image_pool.push_back({ImagePoolKey(image), image.image, image.allocation, allocation_info.size});
+			g_image_pool_bytes += allocation_info.size;
+			while (g_image_pool_bytes > g_image_pool_limit && !g_image_pool.empty()) {
+				evicted.push_back(g_image_pool.front());
+				g_image_pool_bytes -= g_image_pool.front().bytes;
+				g_image_pool.erase(g_image_pool.begin());
+			}
 		}
+		for (const auto& oldest: evicted) vmaDestroyImage(allocator, oldest.image, oldest.allocation);
 		image.image      = nullptr;
 		image.allocation = nullptr;
 		return;

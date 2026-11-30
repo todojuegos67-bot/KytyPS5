@@ -68,7 +68,12 @@ def generate(registry, header):
                       # VmaBlockVector::CreateBlock -> vkAllocateMemory -> Drain; Kyty.Record in VmaBlockVector::Allocate).
                       # They touch no command pool, no queued packet can name the new memory, and VMA already
                       # serializes map/bind per VkDeviceMemory.
-                      'vkAllocateMemory', 'vkMapMemory', 'vkMapMemory2', 'vkMapMemory2KHR', 'vkUnmapMemory',
+                      # (congelado-2, log 20261130-095637-842) vkFreeMemory too: VMA destroys the image or buffer
+                      # with the driver's own vkDestroyImage / vkDestroyBuffer (not these thunks, no drain) and then
+                      # frees its memory here, under its locks or the emulator's (the image pool's): a drain there
+                      # waited for the worker while the worker waited for that lock. No packet can name memory whose
+                      # resources are already destroyed.
+                      'vkFreeMemory', 'vkAllocateMemory', 'vkMapMemory', 'vkMapMemory2', 'vkMapMemory2KHR', 'vkUnmapMemory',
                       'vkUnmapMemory2', 'vkUnmapMemory2KHR', 'vkBindImageMemory', 'vkBindImageMemory2',
                       'vkBindImageMemory2KHR', 'vkBindBufferMemory', 'vkBindBufferMemory2', 'vkBindBufferMemory2KHR'}
     # Live `tracem`: a GPU timestamp after each emulator-side work command (LiveTrace::VulkanMark);
