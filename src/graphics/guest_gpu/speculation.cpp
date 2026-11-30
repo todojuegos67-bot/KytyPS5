@@ -1,5 +1,7 @@
 #include "graphics/guest_gpu/speculation.h"
 #include "local/buffercache-par.h" // (buffercache-par, KYTY_BC_PAR)
+#include "local/live-census.h" // (par3-medida)
+#include "local/techo.h"       // (par3-medida)
 
 #include "common/assert.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
@@ -781,6 +783,7 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 	{
 	Spec::t_state = &r.state;
 	CommandScheduler::SetThreadRecorder(r.recorder.get());
+	LiveCensus::g_worker = Techo::On(); // (par3-medida, solo KYTY_TECHO=1)
 	try {
 		processor.BufferInit();
 		for (;;) {
@@ -861,6 +864,7 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 		r.stop   = refusal.what;
 	}
 	CommandScheduler::SetThreadRecorder(nullptr);
+	LiveCensus::g_worker = false; // (par3-medida)
 	Spec::t_state = nullptr;
 	processor.SetStopAt(nullptr);
 	(void)processor.TakeStopReached();

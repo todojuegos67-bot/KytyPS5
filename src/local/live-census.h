@@ -144,6 +144,11 @@ constexpr size_t      TableSize = 32768;
 inline std::atomic_bool g_on {false};
 // Set on the render thread: other threads never touch the table.
 inline thread_local bool g_render = false;
+// (par3-medida, solo KYTY_TECHO=1) Un hilo trabajador de KYTY_SPECULATE=4 traduciendo (speculation.cpp lo pone): sus
+// Scope van a estos contadores (atomicos: varios trabajadores) en vez de a los del hilo de render.
+inline thread_local bool       g_worker = false;
+inline std::atomic<uint64_t>   g_w_kind_cycles[Kinds] {}, g_w_kind_calls[Kinds] {};
+inline std::atomic<uint64_t>   g_w_table_cycles[2][Phases] {};
 // The queue the render thread is running, ORed into every entry's b: 0 inside the
 // graphics queue, QueueAsync inside an async compute queue, QueueNone outside both.
 constexpr uint64_t      QueueAsync = 1ull << 63, QueueNone = 1ull << 62;
@@ -327,6 +332,14 @@ inline int32_t Init() {
 class Scope {
 public:
 	Scope(uint32_t kind, uint64_t a, uint64_t b = 0): m_on(g_render) {
+		if (!m_on && g_worker) { // (par3-medida)
+			m_worker = true;
+			m_kind   = kind;
+			m_a      = a;
+			m_b      = b;
+			m_start  = __rdtsc();
+			return;
+		}
 		if (m_on) {
 			if (Light::Skips(kind)) { // (render5, KYTY_CENSUS_LIGHT)
 				m_on = false;
@@ -343,6 +356,14 @@ public:
 		}
 	}
 	~Scope() {
+		if (m_worker) { // (par3-medida)
+			const uint64_t cycles = __rdtsc() - m_start;
+			g_w_kind_cycles[m_kind].fetch_add(cycles, std::memory_order_relaxed);
+			g_w_kind_calls[m_kind].fetch_add(1, std::memory_order_relaxed);
+			if (m_kind == DrawPhase && (m_a | 1u) == 0x7ab1fu)
+				g_w_table_cycles[m_a & 1u][m_b & (Phases - 1)].fetch_add(cycles, std::memory_order_relaxed);
+			return;
+		}
 		if (m_on) {
 			const uint64_t cycles = __rdtsc() - m_start;
 			g_kind_cycles[m_kind] += cycles;
@@ -370,6 +391,7 @@ public:
 
 private:
 	bool     m_on;
+	bool     m_worker = false; // (par3-medida)
 	bool     m_table = false;
 	bool     m_stats = false;
 	uint32_t m_kind  = 0;

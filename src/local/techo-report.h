@@ -235,6 +235,32 @@ inline void Report(int64_t flip_ns, int64_t idle_ns_total) {
 		PostNativo::Window(busy, n * 1e3 / wall_ms, n, keep);     // (postnativo, contador del postproceso)
 		BloquesRapido::Window(busy, n * 1e3 / wall_ms, n, keep);  // (bloques-rapido)
 		BloquesChk::Window(busy, n * 1e3 / wall_ms, n, keep, ms_cyc * 1e6); // (bloques-chk, KYTY_BLOQUES_CHK)
+		{ // (par3-medida) los trabajadores de KYTY_SPECULATE=4 frente al hilo de render: ms/fot y ns por draw de cada fase de tabla
+			static uint64_t wl_c[2][LC::Phases] {}, wl_x = 0, wl_xc = 0;
+			const uint64_t  wx  = LC::g_w_kind_calls[LC::NativeXpr].load(std::memory_order_relaxed);
+			const uint64_t  wxc = LC::g_w_kind_cycles[LC::NativeXpr].load(std::memory_order_relaxed);
+			if (wx != wl_x) {
+				const double wdraws = static_cast<double>(wx - wl_x) / n;
+				const double mdraws = per(now.calls[LC::NativeXpr], last.calls[LC::NativeXpr]);
+				std::printf("[par3-medida] por fotograma: render %.0f draws xpr %.2f ms | trabajadores %.0f draws xpr %.2f ms | "
+				            "fase: render ms (ns/draw) / trabajadores ms (ns/draw):",
+				            mdraws, cyc(now.kinds[LC::NativeXpr], last.kinds[LC::NativeXpr]), wdraws,
+				            static_cast<double>(wxc - wl_xc) * ms_cyc / n);
+				for (size_t t2 = 0; t2 < 2; ++t2)
+					for (size_t i = 0; i < LC::Phases; ++i) {
+						const uint64_t w   = LC::g_w_table_cycles[t2][i].load(std::memory_order_relaxed);
+						const double   wms = static_cast<double>(w - wl_c[t2][i]) * ms_cyc / n;
+						const double   mms = cyc(now.tab[t2][i], last.tab[t2][i]);
+						wl_c[t2][i]        = w;
+						if (wms < 0.02 && mms < 0.02) continue;
+						std::printf(" %s%zu %.2f (%.0f) / %.2f (%.0f)", t2 == 0 ? "d" : "q", i, mms,
+						            mdraws > 0 ? mms * 1e6 / mdraws : 0.0, wms, wdraws > 0 ? wms * 1e6 / wdraws : 0.0);
+					}
+				std::printf("\n");
+				std::fflush(stdout);
+			}
+			wl_x = wx, wl_xc = wxc;
+		}
 		RenderDesglose::Window(n, ms_cyc * 1e6); // (render-desglose: medida, solo TECHO)
 		BloquesFmt::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-fmt, KYTY_BLOQUES_FMT)
 		BloquesEsp::Window(busy, n * 1e3 / wall_ms, n, keep); // (bloques-esp, KYTY_BLOQUES_ESP)
