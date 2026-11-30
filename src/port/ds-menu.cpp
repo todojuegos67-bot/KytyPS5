@@ -23,6 +23,7 @@
 #include "local/port-live.h"
 #include "local/menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
 #include "local/rtx1-convars.h" // (menu-nativo) the render-config object of the game (Plausible, ConfigPointer)
+#include "local/lod-3d-real.h" // (lod-3d) Distancia por la altura 3D real (CvApply le pasa el nivel)
 #include "local/cpu-auto.h" // (cpu-auto) Optimizacion de CPU automatica
 namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height, uint32_t output_width, uint32_t output_height); int UpscalerKind(); void SetUpscalerLive(int kind); void SetDlssPresetLive(const char* preset); void SetFrameGenUserOff(bool off); bool FrameGenUserOff(); } // (reescalado-vivo) frame-gen.cpp
 #include "kernel/memory.h" // (trucos) the cheats' guest reads / writes

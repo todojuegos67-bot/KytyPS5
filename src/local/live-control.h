@@ -54,6 +54,7 @@
 #include "local/nucleo.h" // (nucleo, KYTY_NUCLEO)
 #include "local/medir-fases.h" // (medir-fases, KYTY_MEDIR_FASES)
 #include "local/convar-ab.h" // (convar-ab, KYTY_CONVAR_AB)
+#include "local/lod-3d-real.h" // (lod-3d, KYTY_LOD_3D_REAL)
 #include "trusted-depth.h" // (trust1)
 #include "native/g1-probe.h" // (g1, KYTY_G1_PROBE / KYTY_G1_STATE)
 
@@ -563,6 +564,7 @@ inline void Flip() {
 	R0Ab::OnFlip(flip_ns, g_render_idle_ns); // (r0, KYTY_R0_AB; nada si apagado)
 	Nucleo::OnFlip(); // (nucleo, KYTY_NUCLEO: el nucleo del render solo para el; una carga si apagado)
 	ConvarAb::OnFlip(g_render_idle_ns); // (convar-ab, KYTY_CONVAR_AB: convars del juego / interruptores por ventanas; una carga si apagado)
+	Lod3dReal::OnFlip(); // (lod-3d, KYTY_LOD_3D_REAL: el LOD por la altura 3D real; cada 0,5 s una lectura)
 	MedirFases::OnFlip(); // (medir-fases, KYTY_MEDIR_FASES: coste real por fase, 1 de cada 64; una carga si apagado)
 	Copia1::NoteFrame();    // (copia1: the [copia1] line's frames)
 	if (SlowLog::HitchThreshold() > 0.0) {

@@ -876,6 +876,10 @@ void CvApply(bool log_all) {
 	for (const auto& c: kCvs) {
 		const auto it = t.find(c.name);
 		if (it == t.end()) continue;
+		if (c.off == 0xc54 && Lod3dReal::On()) { // (lod-3d) el nivel de Distancia lo escala y lo escribe local/lod-3d-real.h
+			Lod3dReal::SetRequested(std::atoi(it->second.c_str()));
+			continue;
+		}
 		CvJob j {};
 		j.size = 4;
 		if (c.type == 'b') {
