@@ -619,8 +619,8 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, b
 		if (g != logged.exchange(g)) {
 			const float live = PortLive::volumen.load(std::memory_order_relaxed);
 			const char* env  = std::getenv("KYTY_VOLUMEN_GENERAL");
-			std::printf("[volumen-general] ganancia aplicada %.0f %% (fuente: %s; KYTY_VOLUMEN_GENERAL=%s), limitador a -1 dBFS\n",
-			            g * 100.0f, live > 0.0f ? "en vivo (lanzador/menu)" : "KYTY_VOLUMEN_GENERAL", env != nullptr ? env : "(sin poner)");
+			std::printf("[volumen-general] ganancia aplicada %.0f %% (barra %.0f %% x refuerzo %.0f %%; fuente: %s; KYTY_VOLUMEN_GENERAL=%s), limitador a -1 dBFS\n",
+			            g * 100.0f, VolumenGeneral::BarGain() * 100.0f, VolumenGeneral::Boost() * 100.0f, live > 0.0f ? "en vivo (lanzador/menu)" : "KYTY_VOLUMEN_GENERAL", env != nullptr ? env : "(sin poner)");
 			std::fflush(stdout);
 		}
 	}

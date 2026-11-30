@@ -18,7 +18,23 @@
 
 namespace VolumenGeneral {
 
-inline float Gain() {
+// (vol-boost) Refuerzo fijo, ENCENDIDO por defecto: x4 (+12 dB) sobre la mezcla del juego, multiplicado por la barra.
+// Por que: la ganancia de la barra (max 300 % = +9.5 dB) parte de una mezcla a -19..-30 dBFS de pico, y el maximo del
+// volumen del juego (sound_masterVolume = 1.0, Ghidra FUN_008c0840; lo aplica su mezclador Scream, el juego no llama a
+// sceAudioOutSetVolume en el puerto principal) sonaba igual de flojo. Con x4 los picos tipicos quedan en -7..-18 dBFS y
+// el limitador (-1 dBFS) + soft clip evitan saturar. Ganancia multiplicativa: el volumen 0 del juego sigue en silencio.
+// KYTY_VOLUMEN_REFUERZO=0 (o 100) lo apaga; otro valor = porcentaje (100-800).
+inline float Boost() {
+	static const float b = [] {
+		const char* v = std::getenv("KYTY_VOLUMEN_REFUERZO");
+		if (v == nullptr || *v == '\0') return 4.0f;
+		const float p = static_cast<float>(std::atof(v));
+		return p <= 0.0f ? 1.0f : std::clamp(p, 100.0f, 800.0f) / 100.0f;
+	}();
+	return b;
+}
+
+inline float BarGain() {
 	static const float env = [] {
 		const char* v = std::getenv("KYTY_VOLUMEN_GENERAL");
 		const float p = (v != nullptr && *v != '\0') ? static_cast<float>(std::atof(v)) : 100.0f;
@@ -26,6 +42,10 @@ inline float Gain() {
 	}();
 	const float live = PortLive::volumen.load(std::memory_order_relaxed);
 	return live > 0.0f ? std::clamp(live, 0.5f, 3.0f) : env;
+}
+
+inline float Gain() {
+	return BarGain() * Boost();
 }
 
 struct Limiter {
