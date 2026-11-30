@@ -1127,11 +1127,16 @@ __attribute__((sysv_abi, noinline)) inline void ProbeModel(uint64_t /*self*/, co
 
 // Stub: guarda registros y estado FP, llama a fn(rdi, rsi, rdx, retorno, hueco de registros) con ABI sysv, restaura
 // (los cambios de fn en el hueco pasan a los registros), ejecuta el prologo movido (12 bytes) y salta a entrada+12.
+// (golpes5) Igual que InstallStub con otro prologo: n >= 12 bytes de instrucciones enteras y sin direcciones relativas.
+inline bool InstallStubBytes(uint64_t rva, uint64_t fn, const char* what, const uint8_t* expect_p, size_t expect_n);
 inline bool InstallStub(uint64_t rva, uint64_t fn, const char* what) {
 	static const uint8_t expect[12] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54};
+	return InstallStubBytes(rva, fn, what, expect, sizeof(expect));
+}
+inline bool InstallStubBytes(uint64_t rva, uint64_t fn, const char* what, const uint8_t* expect_p, size_t expect_n) {
 	const uint64_t       entry = kEbootBase + rva;
 	auto*                at    = reinterpret_cast<uint8_t*>(entry);
-	if (std::memcmp(at, expect, sizeof(expect)) != 0) {
+	if (expect_n < 12 || std::memcmp(at, expect_p, expect_n) != 0) {
 		std::printf("[rando] %s: eboot+0x%llx no es la de 01.007.000; no se instala\n", what, static_cast<unsigned long long>(rva));
 		return false;
 	}
@@ -1153,9 +1158,9 @@ inline bool InstallStub(uint64_t rva, uint64_t fn, const char* what) {
 	bytes({0x48, 0x0f, 0xae, 0x0c, 0x24});                                                 // fxrstor64 [rsp]
 	bytes({0x48, 0x81, 0xc4, 0x00, 0x02, 0x00, 0x00});                                     // add rsp, 512
 	bytes({0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5f, 0x5e, 0x5a, 0x59, 0x9d}); // pops; popfq
-	c.insert(c.end(), expect, expect + sizeof(expect));                                    // el prologo movido
+	c.insert(c.end(), expect_p, expect_p + expect_n);                                    // el prologo movido
 	bytes({0x48, 0xb8});                                                                   // mov rax, entrada+12
-	imm64(entry + sizeof(expect));
+	imm64(entry + expect_n);
 	bytes({0xff, 0xe0});                                                                   // jmp rax
 	std::memcpy(stub, c.data(), c.size());
 	FlushInstructionCache(GetCurrentProcess(), stub, c.size());

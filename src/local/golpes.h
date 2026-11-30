@@ -128,26 +128,78 @@ __attribute__((sysv_abi, noinline)) inline void CheckForExclude(uint64_t chr, ui
 // DmgIns. Sospechoso de atravesar: en ese barrido HitChr se llamo para un personaje que no estaba en las listas y no
 // se registro ningun golpe (+0x728 == 0).
 namespace Barrido {
-inline std::atomic<uint64_t> n_cast {0}, n_cand {0}, n_hit {0}, n_chr {0}, n_l1 {0}, n_l2 {0}, n_sosp {0}, last_ms {0};
+// (golpes5) Ghidra: dentro de DmgIns_HitChr (0x3c8a10), en 0x3c935d se llama a FUN_003c3230(atacante, victima, trabajo),
+// que decide el daño: con victima ChrIns (tipo 1) devuelve 0 si [v+0x57e] & 0x10000 (no golpeable), si & 0x20000 y
+// FUN_00328560(v) == 0, si [v+0xc] != 2 o si [v+0x104] == -1; si no, el calculo del atacante (vtable). Solo si devuelve
+// != 0 se envia el golpe (FUN_003ca320 a la DmgIns raiz). Pero en 0x3c93ee el id de la victima se anade SIEMPRE a la
+// lista "ya golpeado" [DmgIns+0x670]: un solo fotograma rechazado deja a esa victima sin golpe el resto del ataque.
+// KYTY_GOLPES_FIX=1 (apagado): en el siguiente barrido de esa DmgIns se quita ese id de la lista, asi se vuelve a evaluar
+// (si sigue invencible se rechaza otra vez; si da golpe queda en la lista y no se repite). El nodo quitado no se libera.
+inline bool FixOn() {
+	static const bool on = [] { const char* t = std::getenv("KYTY_GOLPES_FIX"); return t != nullptr && t[0] == '1'; }();
+	return on;
+}
+enum Mot : int { RNoGolpeable, R20000, REstado, R104, RCalculo, RCount };
+inline const char* const kMot[RCount] {"no-golpeable(0x10000)", "0x20000(FUN_00328560)", "estado+0xc!=2", "+0x104=-1", "calculo-de-dano"};
+inline std::atomic<uint64_t> n_cast {0}, n_cand {0}, n_hit {0}, n_chr {0}, n_l1 {0}, n_l2 {0}, n_eval {0}, n_ok {0}, n_fix {0},
+    last_ms {0};
+inline std::atomic<uint64_t> n_rej[RCount] {};
 inline std::atomic<int>      n_lines {0};
 struct Slot {
 	uint64_t d;
-	uint32_t chr, rej;
-	int32_t  id;
+	int32_t  pend;
 };
 constexpr int kSlots = 512;
 inline Slot   g_slot[kSlots] {};
 inline Slot&  SlotOf(uint64_t d) { return g_slot[(d >> 4) % kSlots]; }
+struct Cur {
+	uint64_t d, v;
+	int32_t  id, hp, st, x104;
+	uint32_t fl;
+	bool     eval, ok;
+};
+inline thread_local Cur t_cur {};
 
-inline bool InList(uint64_t d, uint64_t off, int32_t id) {
+inline uint64_t FindNode(uint64_t d, uint64_t off, int32_t id, uint64_t* list_out) {
 	const uint64_t l = *reinterpret_cast<const uint64_t*>(d + off);
-	if (l == 0) return false;
+	if (l == 0) return 0;
 	const uint64_t head = *reinterpret_cast<const uint64_t*>(l + 8);
-	if (head == 0) return false;
+	if (head == 0) return 0;
+	if (list_out != nullptr) *list_out = l;
 	uint64_t n = *reinterpret_cast<const uint64_t*>(head);
 	for (int i = 0; n != head && n != 0 && i < 64; i++, n = *reinterpret_cast<const uint64_t*>(n))
-		if (*reinterpret_cast<const int32_t*>(n + 0x10) == id) return true;
-	return false;
+		if (*reinterpret_cast<const int32_t*>(n + 0x10) == id) return n;
+	return 0;
+}
+
+inline int MotOf(const Cur& c) {
+	if ((c.fl & 0x10000) != 0) return RNoGolpeable;
+	if (c.st != 2) return REstado;
+	if ((c.fl & 0x20000) != 0) return R20000;
+	if (c.x104 == -1) return R104;
+	return RCalculo;
+}
+
+inline void Finish() {
+	Cur& c = t_cur;
+	if (c.d != 0 && c.eval && !c.ok) {
+		const int m = MotOf(c);
+		n_rej[m].fetch_add(1, std::memory_order_relaxed);
+		Slot& s = SlotOf(c.d);
+		s.d    = c.d;
+		s.pend = c.id;
+		if (n_lines.fetch_add(1) < 100) {
+			const uint64_t t0 = g_t0.load();
+			const uint64_t t  = t0 != 0 ? (NowMs() - t0) / 1000 : 0;
+			std::printf("[golpes] RECHAZADO (y metido en ya-golpeado): DmgIns 0x%llx victima id %d vida %d flags+0x57e 0x%x estado+0xc %d "
+			            "+0x104 %d motivo %s%s, a los %llu min %02llu s\n",
+			            (unsigned long long)c.d, c.id, c.hp, c.fl, c.st, c.x104, kMot[m],
+			            (m == RCalculo && c.hp > 0) ? " <- SOSPECHOSO de atravesar" : "", (unsigned long long)(t / 60),
+			            (unsigned long long)(t % 60));
+			std::fflush(stdout);
+		}
+	}
+	c = Cur {};
 }
 
 inline void Report() {
@@ -156,52 +208,74 @@ inline void Report() {
 	if (last == 0) { last_ms.compare_exchange_strong(last, now); return; }
 	if (now - last < 10000 || !last_ms.compare_exchange_strong(last, now)) return;
 	const uint64_t c = n_cast.exchange(0), ca = n_cand.exchange(0), h = n_hit.exchange(0), ch = n_chr.exchange(0),
-	               l1 = n_l1.exchange(0), l2 = n_l2.exchange(0), so = n_sosp.exchange(0);
+	               l1 = n_l1.exchange(0), l2 = n_l2.exchange(0), ev = n_eval.exchange(0), ok = n_ok.exchange(0), fx = n_fix.exchange(0);
+	uint64_t r[RCount];
+	for (int i = 0; i < RCount; i++) r[i] = n_rej[i].exchange(0);
 	if (c == 0) return;
-	std::printf("[golpes] 10 s: barridos=%llu candidatos=%llu golpes=%llu | a personaje=%llu descartados ya-golpeado lista1=%llu "
-	            "lista2=%llu | sospechosos de atravesar=%llu\n",
-	            (unsigned long long)c, (unsigned long long)ca, (unsigned long long)h, (unsigned long long)ch,
-	            (unsigned long long)l1, (unsigned long long)l2, (unsigned long long)so);
+	std::printf("[golpes] 10 s: barridos=%llu candidatos=%llu golpes=%llu | a personaje=%llu ya-golpeado lista1=%llu lista2=%llu | "
+	            "evaluados=%llu aplicados=%llu | rechazados: no-golpeable=%llu 0x20000=%llu estado=%llu 104=%llu calculo=%llu | "
+	            "reintentos FIX=%llu\n",
+	            (unsigned long long)c, (unsigned long long)ca, (unsigned long long)h, (unsigned long long)ch, (unsigned long long)l1,
+	            (unsigned long long)l2, (unsigned long long)ev, (unsigned long long)ok, (unsigned long long)r[0],
+	            (unsigned long long)r[1], (unsigned long long)r[2], (unsigned long long)r[3], (unsigned long long)r[4],
+	            (unsigned long long)fx);
 	std::fflush(stdout);
 }
 
 __attribute__((sysv_abi, noinline)) inline void Cast(uint64_t d, uint64_t, uint64_t, uint64_t, uint64_t) {
+	Finish();
 	if (d != 0) {
-		const uint32_t cand = *reinterpret_cast<const uint32_t*>(d + 0x720);
-		const uint32_t hits = *reinterpret_cast<const uint32_t*>(d + 0x728);
 		n_cast.fetch_add(1, std::memory_order_relaxed);
-		n_cand.fetch_add(cand, std::memory_order_relaxed);
-		n_hit.fetch_add(hits, std::memory_order_relaxed);
+		n_cand.fetch_add(*reinterpret_cast<const uint32_t*>(d + 0x720), std::memory_order_relaxed);
+		n_hit.fetch_add(*reinterpret_cast<const uint32_t*>(d + 0x728), std::memory_order_relaxed);
 		Slot& s = SlotOf(d);
-		if (s.d == d && s.chr > s.rej && hits == 0) {
-			n_sosp.fetch_add(1, std::memory_order_relaxed);
-			if (n_lines.fetch_add(1) < 100) {
-				const uint64_t t0 = g_t0.load();
-				const uint64_t t  = t0 != 0 ? (NowMs() - t0) / 1000 : 0;
-				std::printf("[golpes] SOSPECHOSO: DmgIns 0x%llx dueno %d victima id %d: barrido con %u candidatos, %u a personaje "
-				            "(%u ya golpeados) y 0 golpes, a los %llu min %02llu s\n",
-				            (unsigned long long)d, *reinterpret_cast<const int32_t*>(d + 0x28), s.id, cand, s.chr, s.rej,
-				            (unsigned long long)(t / 60), (unsigned long long)(t % 60));
-				std::fflush(stdout);
+		if (s.d == d && s.pend != -1 && s.pend != 0 && FixOn()) {
+			uint64_t       l = 0;
+			const uint64_t n = FindNode(d, 0x670, s.pend, &l);
+			if (n != 0) { // desenlazar: nodo {next, prev, id}; tamano en [lista+0x10]
+				const uint64_t nx = *reinterpret_cast<const uint64_t*>(n);
+				const uint64_t pv = *reinterpret_cast<const uint64_t*>(n + 8);
+				*reinterpret_cast<uint64_t*>(pv)     = nx;
+				*reinterpret_cast<uint64_t*>(nx + 8) = pv;
+				*reinterpret_cast<uint64_t*>(l + 0x10) -= 1;
+				n_fix.fetch_add(1, std::memory_order_relaxed);
 			}
 		}
-		s.d = d; s.chr = 0; s.rej = 0; s.id = -1;
+		if (s.d == d) s.pend = -1;
 	}
 	Report();
 }
 
 __attribute__((sysv_abi, noinline)) inline void HitChr(uint64_t d, uint64_t tgt, uint64_t, uint64_t, uint64_t) {
+	Finish();
 	if (d == 0 || tgt == 0) return;
 	n_chr.fetch_add(1, std::memory_order_relaxed);
 	const int32_t id = *reinterpret_cast<const int32_t*>(tgt + 8);
-	Slot&         s  = SlotOf(d);
-	if (s.d != d) { s.d = d; s.chr = 0; s.rej = 0; }
-	s.chr++;
-	s.id = id;
 	if (id != -1) {
-		if (InList(d, 0x668, id)) { n_l1.fetch_add(1, std::memory_order_relaxed); s.rej++; }
-		else if (InList(d, 0x670, id)) { n_l2.fetch_add(1, std::memory_order_relaxed); s.rej++; }
+		if (FindNode(d, 0x668, id, nullptr) != 0) n_l1.fetch_add(1, std::memory_order_relaxed);
+		else if (FindNode(d, 0x670, id, nullptr) != 0) n_l2.fetch_add(1, std::memory_order_relaxed);
 	}
+	t_cur.d  = d;
+	t_cur.v  = tgt;
+	t_cur.id = id;
+}
+
+// FUN_003c3230(atacante rdi, victima rsi, trabajo rdx): estado de la victima antes de decidir.
+__attribute__((sysv_abi, noinline)) inline void Decide(uint64_t, uint64_t v, uint64_t, uint64_t, uint64_t) {
+	Cur& c = t_cur;
+	if (c.d == 0 || v == 0 || v != c.v) return;
+	n_eval.fetch_add(1, std::memory_order_relaxed);
+	c.eval = true;
+	c.hp   = *reinterpret_cast<const int32_t*>(v + 0x710);
+	c.fl   = *reinterpret_cast<const uint32_t*>(v + 0x57e);
+	c.st   = *reinterpret_cast<const int32_t*>(v + 0xc);
+	c.x104 = *reinterpret_cast<const int32_t*>(v + 0x104);
+}
+
+// FUN_003ca320: envio del golpe aceptado.
+__attribute__((sysv_abi, noinline)) inline void Sent(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+	Cur& c = t_cur;
+	if (c.d != 0 && c.eval && !c.ok) { c.ok = true; n_ok.fetch_add(1, std::memory_order_relaxed); }
 }
 } // namespace Barrido
 
@@ -211,7 +285,12 @@ inline void InstallOnce() {
 	std::call_once(once, [] {
 		g_t0.store(NowMs()); RandoMsb::InstallStub(0x3286c0, reinterpret_cast<uint64_t>(&CheckForExclude), "[golpes] contador BP_CheckForExclude");
 		RandoMsb::InstallStub(0x3c7340, reinterpret_cast<uint64_t>(&Barrido::Cast), "[golpes] barrido DmgIns_CastPrevToCur");
-		RandoMsb::InstallStub(0x3c8a10, reinterpret_cast<uint64_t>(&Barrido::HitChr), "[golpes] DmgIns_HitChr"); });
+		RandoMsb::InstallStub(0x3c8a10, reinterpret_cast<uint64_t>(&Barrido::HitChr), "[golpes] DmgIns_HitChr");
+		static const uint8_t p_dec[15] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x20};
+		static const uint8_t p_snd[14] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x8b, 0x06};
+		RandoMsb::InstallStubBytes(0x3c3230, reinterpret_cast<uint64_t>(&Barrido::Decide), "[golpes] decision de dano FUN_003c3230", p_dec, sizeof(p_dec));
+		RandoMsb::InstallStubBytes(0x3ca320, reinterpret_cast<uint64_t>(&Barrido::Sent), "[golpes] envio del golpe FUN_003ca320", p_snd, sizeof(p_snd));
+		if (Barrido::FixOn()) { std::printf("[golpes] FIX activo: el rechazado se reintenta en el siguiente barrido\n"); std::fflush(stdout); } });
 }
 
 } // namespace Golpes
