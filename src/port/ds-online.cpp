@@ -75,6 +75,11 @@ bool        Chat(const std::string& /*host_port*/, const std::string& /*name*/, 
 	if (error != nullptr) *error = I18n::T("online no incluido en esta compilación");
 	return false;
 }
+bool        Invoke(const std::string& /*host_port*/, const std::string& /*name*/, const std::string& /*password*/, const std::string& /*op*/,
+                   const std::string& /*to*/, const std::string& /*id*/, bool /*yes*/, InvokeState* /*state*/, std::string* error) {
+	if (error != nullptr) *error = I18n::T("online no incluido en esta compilación");
+	return false;
+}
 } // namespace Port::Online
 #else // real online implementation below
 
@@ -628,6 +633,47 @@ bool Chat(const std::string& host_port, const std::string& name, const std::stri
 	if (online)
 		if (const J* c = j.Get("conectados"))
 			for (const auto& e: c->a) online->push_back(e.AsStr());
+	return true;
+}
+
+// (invocar1) The F3 summon list's call (see ds-online.h).
+bool Invoke(const std::string& host_port, const std::string& name, const std::string& password, const std::string& op, const std::string& to,
+            const std::string& id, bool yes, InvokeState* state, std::string* error) {
+	using OnlineCore::J;
+	J body = J::Obj();
+	body.Set("name", J::Str(name));
+	body.Set("password", J::Str(password));
+	body.Set("op", J::Str(op.empty() ? std::string("lista") : op));
+	if (!to.empty()) body.Set("to", J::Str(to));
+	if (!id.empty()) body.Set("id", J::Str(id));
+	if (op == "responder") body.Set("si", J::Bool(yes));
+	int         status = 0;
+	std::string reply;
+	if (!HttpPost(host_port, "/kyty/invocar", OnlineCore::Dump(body), 4000, &status, &reply) || status == 0) {
+		if (error) *error = I18n::T("el servidor no responde");
+		return false;
+	}
+	J j;
+	if (!OnlineCore::Parse(reply, &j) || j.t != J::T::Obj) {
+		if (error) *error = I18n::T(status == 404 ? "el servidor no tiene invocaciones (actualízalo)" : "respuesta del servidor no válida");
+		return false;
+	}
+	if (const J* ok = j.Get("ok"); ok == nullptr || !ok->b) {
+		if (error) *error = j.Get("error") ? j.Get("error")->AsStr() : I18n::T("error del servidor");
+		return false;
+	}
+	if (state != nullptr) {
+		if (const J* c = j.Get("conectados"))
+			for (const auto& e: c->a) state->online.push_back(e.AsStr());
+		if (const J* c = j.Get("invitaciones"))
+			for (const auto& e: c->a)
+				state->invitations.push_back({e.Get("id") ? e.Get("id")->AsStr() : "", e.Get("de") ? e.Get("de")->AsStr() : "", e.Get("t") ? e.Get("t")->AsInt() : 0});
+		if (const J* c = j.Get("respuestas"))
+			for (const auto& e: c->a)
+				state->answers.push_back({e.Get("id") ? e.Get("id")->AsStr() : "", e.Get("a") ? e.Get("a")->AsStr() : "",
+				                          e.Get("si") != nullptr && e.Get("si")->t == J::T::Bool && e.Get("si")->b});
+		if (const J* i = j.Get("id")) state->id = i->AsStr();
+	}
 	return true;
 }
 

@@ -793,7 +793,107 @@ struct Server {
 		out.Set("conectados", on);
 		return out;
 	}
-	void Push(const std::string& to, const std::string& service, const std::string& type, const J& data, const std::string& from) {
+	// (invocar1) POST /kyty/invocar {"name","password","op","to","id","si"}: the F3 summon list (KYTY_INVOCAR=1 on the
+	// clients). Only account names travel: never an IP. In memory only (a server restart drops the pending invitations).
+	//   op "lista"     : this player is in the game now; returns who else is ("conectados"), the invitations waiting
+	//                    for its answer ("invitaciones" [{id, de, t}]) and the answers to its own ("respuestas"
+	//                    [{id, a, si}], delivered once).
+	//   op "invitar"   : to -> a new invitation (one at a time per pair: the same id again if already pending).
+	//   op "responder" : id + si (true/false): the invitee's answer, sent to the inviter's "respuestas".
+	//   op "cancelar"  : id: the inviter withdraws it (the invitee's notice goes away).
+	// An invitation stays until it is answered or cancelled ("no se quita hasta que conteste"); it is dropped only if
+	// the inviter has left the game for more than 2 minutes (nobody to join).
+	struct Invitacion {
+		std::string id, de, a;
+		double      t = 0;
+	};
+	std::map<std::string, Invitacion>      inv;           // id -> pending invitation
+	std::map<std::string, std::vector<J>>  inv_resp;      // inviter name -> answers not delivered yet
+	std::map<std::string, double>          inv_seen;      // name -> last "lista" (in the game with F3 on)
+	static constexpr double kInvEnJuego   = 15.0;          // seconds: "en línea en este momento" (clients poll every 2 s)
+	static constexpr double kInvAbandono  = 120.0;
+	bool CheckAuth(const std::string& name, const std::string& pw) { // the chat's check (PassHash is slow: cached)
+		const J* acc = name.empty() ? nullptr : psn.accounts.Get(name);
+		if (acc == nullptr || pw.empty()) return false;
+		auto it = chat_auth.find(name);
+		if (it != chat_auth.end() && it->second == pw) return true;
+		if (PassHash(acc->Get("salt")->AsStr(), pw) != acc->Get("hash")->AsStr()) return false;
+		chat_auth[name] = pw;
+		return true;
+	}
+	J Invocar(const J& p, int* status) {
+		J                 out  = J::Obj();
+		const std::string name = p.Get("name") ? p.Get("name")->AsStr() : "";
+		const std::string pw   = p.Get("password") ? p.Get("password")->AsStr() : "";
+		if (!CheckAuth(name, pw)) { out.Set("ok", J::Bool(false)); out.Set("error", J::Str("cuenta o contrasena incorrectas")); *status = 401; return out; }
+		const double now = Now();
+		inv_seen[name]   = now;
+		if (const J* acc = psn.accounts.Get(name)) {
+			const std::string id = acc->Get("accountId")->AsStr();
+			psn.names[id] = name;
+			psn.seen[id]  = now;
+		}
+		for (auto it = inv.begin(); it != inv.end();) { // the inviter left long ago: nobody to join
+			auto s = inv_seen.find(it->second.de);
+			if (s == inv_seen.end() || now - s->second > kInvAbandono) it = inv.erase(it);
+			else ++it;
+		}
+		const std::string op = p.Get("op") ? p.Get("op")->AsStr() : "lista";
+		const std::string to = p.Get("to") ? p.Get("to")->AsStr() : "";
+		const std::string id = p.Get("id") ? p.Get("id")->AsStr() : "";
+		if (op == "invitar") {
+			if (to.empty() || to == name || psn.accounts.Get(to) == nullptr) {
+				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador no existe")); *status = 404; return out;
+			}
+			auto s = inv_seen.find(to);
+			if (s == inv_seen.end() || now - s->second > kInvEnJuego) {
+				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador no esta en el juego ahora")); *status = 409; return out;
+			}
+			std::string got;
+			for (const auto& [k, v]: inv)
+				if (v.de == name && v.a == to) got = k;
+			if (got.empty()) {
+				got      = Uuid();
+				inv[got] = {got, name, to, now};
+				Log("invocar: " + name + " invita a " + to + " (" + got + ")");
+			}
+			out.Set("id", J::Str(got));
+		} else if (op == "responder" || op == "cancelar") {
+			auto it = inv.find(id);
+			const bool mine = it != inv.end() && (op == "responder" ? it->second.a == name : it->second.de == name);
+			if (!mine) { out.Set("ok", J::Bool(false)); out.Set("error", J::Str("esa invitacion ya no existe")); *status = 404; return out; }
+			if (op == "responder") {
+				const J* si  = p.Get("si");
+				const bool yes = si != nullptr && si->t == J::T::Bool && si->b;
+				J r = J::Obj();
+				r.Set("id", J::Str(id)); r.Set("a", J::Str(name)); r.Set("si", J::Bool(yes));
+				auto& q = inv_resp[it->second.de];
+				q.push_back(std::move(r));
+				if (q.size() > 20) q.erase(q.begin());
+				Log("invocar: " + name + (yes ? " acepta" : " rechaza") + " la invitacion de " + it->second.de);
+			}
+			inv.erase(it);
+		}
+		J on = J::Arr();
+		for (const auto& [n, t]: inv_seen)
+			if (n != name && now - t < kInvEnJuego) on.Push(J::Str(n));
+		J mine_in = J::Arr();
+		for (const auto& [k, v]: inv)
+			if (v.a == name) {
+				J e = J::Obj();
+				e.Set("id", J::Str(k)); e.Set("de", J::Str(v.de)); e.Set("t", J::Int(static_cast<long long>(v.t)));
+				mine_in.Push(e);
+			}
+		J answers = J::Arr();
+		for (auto& r: inv_resp[name]) answers.Push(r);
+		inv_resp[name].clear();
+		out.Set("ok", J::Bool(true));
+		out.Set("conectados", on);
+		out.Set("invitaciones", mine_in);
+		out.Set("respuestas", answers);
+		return out;
+	}
+	void Push(const std::string& to,const std::string& service, const std::string& type, const J& data, const std::string& from) {
 		J e = J::Obj();
 		e.Set("npServiceName", J::Str(service)); e.Set("dataType", J::Str(type)); e.Set("data", J::Str(Dump(data)));
 		e.Set("from", J::Str(from)); e.Set("fromOnlineId", J::Str(psn.names.count(from) ? psn.names[from] : ""));
@@ -1087,7 +1187,7 @@ inline void ServeClient(Server* srv, sock_t c, std::string client) {
 		int         status = 200;
 		std::string out;
 		const std::string bare = path.substr(0, path.find('?'));
-		if (bare.rfind("/cuenta/", 0) == 0 || bare.rfind("/v1/", 0) == 0 || bare == "/kyty/push" || bare == "/kyty/estado" || bare == "/kyty/miembros" || bare == "/kyty/chat") {
+		if (bare.rfind("/cuenta/", 0) == 0 || bare.rfind("/v1/", 0) == 0 || bare == "/kyty/push" || bare == "/kyty/estado" || bare == "/kyty/miembros" || bare == "/kyty/chat" || bare == "/kyty/invocar") {
 			J p;
 			if (!Parse(body, &p) || p.t != J::T::Obj) p = J::Obj();
 			J    res;
@@ -1111,6 +1211,8 @@ inline void ServeClient(Server* srv, sock_t c, std::string client) {
 					res.Set("events", list);
 				} else if (bare == "/kyty/chat") { // (chat1)
 					res = srv->Chat(p, &status);
+				} else if (bare == "/kyty/invocar") { // (invocar1)
+					res = srv->Invocar(p, &status);
 				} else if (bare == "/kyty/miembros") { // the players of a session, flat (the emulator's session signaling)
 					const auto q = path.find("sesion=");
 					const std::string sid = q == std::string::npos ? "" : path.substr(q + 7, 36);
@@ -1149,7 +1251,7 @@ inline void ServeClient(Server* srv, sock_t c, std::string client) {
 				}
 			}
 			srv->requests++;
-			if (bare != "/kyty/push" && bare != "/kyty/chat") // (chat1: every 2-3 s per player, and its body has the password)
+			if (bare != "/kyty/push" && bare != "/kyty/chat" && bare != "/kyty/invocar") // (chat1, invocar1: every 2-3 s per player, and its body has the password)
 				srv->Log(client + " " + method + " " + path + " -> " + std::to_string(status) + (known ? "" : " (ruta desconocida: respuesta vacia)") + " " + body.substr(0, 400));
 			out = (status == 204) ? std::string() : Dump(res);
 		} else {

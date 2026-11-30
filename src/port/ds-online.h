@@ -47,6 +47,26 @@ struct ChatMessage {
 bool Chat(const std::string& host_port, const std::string& name, const std::string& password, const std::string& to, const std::string& text,
           std::vector<ChatMessage>* inbox, std::vector<std::string>* online, std::string* error);
 
+// (invocar1) KYTY_INVOCAR=1: the F3 summon list. One call to /kyty/invocar (see ds-online-core.inc): op "lista",
+// "invitar" (to), "responder" (id, yes) or "cancelar" (id). Every call also returns who is in the game now, the
+// invitations waiting for this player's answer and the answers to its own. Only account names: never an IP.
+struct Invitation {
+	std::string id, from;
+	long long   t = 0;
+};
+struct InviteAnswer {
+	std::string id, who;
+	bool        yes = false;
+};
+struct InvokeState {
+	std::vector<std::string>  online;
+	std::vector<Invitation>   invitations;
+	std::vector<InviteAnswer> answers;
+	std::string               id; // "invitar": the invitation's id
+};
+bool Invoke(const std::string& host_port, const std::string& name, const std::string& password, const std::string& op, const std::string& to,
+            const std::string& id, bool yes, InvokeState* state, std::string* error);
+
 // (chat-tr) Automatic translation of the chat messages received, to the reader's menu language. Free, no key:
 // Google's public endpoint (translate.googleapis.com, client=gtx) first, MyMemory (api.mymemory.translated.net,
 // ~5000 chars/day per IP) if it fails. One worker thread, 3 s timeouts, a cache per text+language; never blocks.

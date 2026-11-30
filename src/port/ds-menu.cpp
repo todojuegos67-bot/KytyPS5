@@ -483,6 +483,7 @@ bool PadCaptureFeed(const SDL_Event& e) {
 
 // Window thread, before the game's handling: true when the event is the menu's.
 namespace MenuNativo { bool OnEvent(const SDL_Event& e); } // (menu-nativo) ds-menu-nativo.inc
+namespace Invocar { bool OnEvent(const SDL_Event& e); } // (invocar1) ds-invocar.inc, KYTY_INVOCAR=1
 bool OnEvent(const SDL_Event& e) {
 	// (ds-pc-port8) While F2's save and quit runs, the game gets no input (it is closing).
 	if (Resume::SaveAndQuitActive()) {
@@ -499,6 +500,7 @@ bool OnEvent(const SDL_Event& e) {
 		}
 	}
 	if (MenuNativo::OnEvent(e)) return true; // (menu-nativo) F3 / L3 over the game's menu, and the panel's keys
+	if (!g_open.load() && Invocar::OnEvent(e)) return true; // (invocar1) F3 list / the Sí-No notice (only with KYTY_INVOCAR=1)
 	const bool open = g_open.load();
 	{
 		// (online6) The emulator stops SDL's text input at start (window.cpp: no SDL_TEXTINPUT at all): while F2 is open it
@@ -7100,10 +7102,12 @@ void DrawLauncher(float width, float height) {
 }
 
 namespace MenuNativo { bool Visible(); bool NoticeActive(); }
+namespace Invocar { bool Visible(); } // (invocar1)
 bool WantsOverlay() {
 	return MenuNativo::Visible() || MenuNativo::NoticeActive() || // (menu-aplicar 3) what APLICAR did, on screen
 	       MetricsPanel::Shown() || g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing() || // (ds-pc-port38: the fade-out)
-	       ChatUi::ToastActive(); // (chat1) a notice on screen
+	       ChatUi::ToastActive() || // (chat1) a notice on screen
+	       Invocar::Visible();      // (invocar1) the F3 list or the Sí/No notice (KYTY_INVOCAR=1)
 }
 
 // (port34) F2 > Ver trofeos: every trophy of the game, as the PS5's trophy page. Drawn with draw lists in one window of
@@ -10388,6 +10392,8 @@ void FriendsInline(float unit) {
 }
 } // namespace ChatUi
 
+#include "port/ds-invocar.inc" // (invocar1) KYTY_INVOCAR=1: F3 summon list and the Sí/No notice
+
 namespace Multiplayer {
 namespace On = Port::Online;
 std::mutex  g_m;
@@ -10973,6 +10979,7 @@ void DrawInGame(float width, float height) {
 	MetricsPanel::Draw(width, height); // (ds-pc-port41) under the menu too
 	ChatUi::DrawToasts(width, height); // (chat1) a message or a friend connecting, top right
 	MenuNativo::DrawNotice(width, height); // (menu-aplicar 3) what APLICAR did: the 3D size, the upscaler, the output
+	if (!g_open.load()) Invocar::Draw(width, height); // (invocar1) KYTY_INVOCAR=1
 	if (!g_open.load() && !Resume::SaveAndQuitActive() && MenuNativo::Visible()) { // (menu-nativo)
 		MenuNativo::Draw(width, height);
 		return;
@@ -11028,6 +11035,7 @@ void Presented() {
 	MenuNativo::Tick();  // (menu-nativo) the game's menu state (KYTY_MENU_NATIVO=1; nothing when off)
 	Cheats::Tick();      // (trucos) each presented frame (DrawInGame runs only with the overlay up); work every 0.5 s
 	ChatUi::Start();     // (chat1) once: the chat's worker (messages and friends' notices in the game)
+	Invocar::Start();    // (invocar1) once, only with KYTY_INVOCAR=1: the F3 list's worker
 }
 
 void WindowCreated(SDL_Window* window) {
