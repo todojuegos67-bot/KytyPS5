@@ -943,20 +943,26 @@ void InstallNative() {
 		x.tip_en = I18n::T(r.tip);
 		for (int i = 0; i < r.count; i++) x.opts.emplace_back(es_opts[static_cast<size_t>(i)], I18n::T(r.choices[i].label));
 		if (r.choices == nullptr) x.opts = {{"No", "Off"}, {"Sí", "On"}};
-		// (menu-tab, reescalado-vivo 8) Aplicar arriba en las dos (siempre a la vista); AJUSTES 11 filas (reescalado + Texturas..Reflejos), EFECTOS 12 (IBL..Adaptacion); EFECTOS: filtering, sharpness and the effects; "Aplicar cambios" in both.
-		static const char* const kEffects[] = {"IBL", "TESELADO", "DESVANECER", "FILTRADO16", "TEXNITIDAS", "NITIDEZAA", "DESENFOQUE", "BLOOM", "PROFUNDIDAD", "VINETA", "ADAPTACION"};
+		// (menu-tab, reescalado-vivo 9) REESCALADO (0): Reescalador, Modelo DLSS, Frame generation, Calidad, Resolucion 3D;
+		// AJUSTES (1): Texturas .. Desvanecimiento; EFECTOS (2): filtrado, nitidez y efectos. "Aplicar cambios" arriba en las tres.
+		static const char* const kUpscale[] = {"REESCALADOR", "MODELODLSS", "FRAMEGEN", "SRCALIDAD", "RES3D"};
+		static const char* const kEffects[] = {"FILTRADO16", "TEXNITIDAS", "NITIDEZAA", "DESENFOQUE", "BLOOM", "PROFUNDIDAD", "VINETA", "ADAPTACION"};
+		x.tab = 1;
+		for (const char* e: kUpscale)
+			if (std::strcmp(r.id, e) == 0) x.tab = 0;
 		for (const char* e: kEffects)
-			if (std::strcmp(r.id, e) == 0) x.tab = 1;
+			if (std::strcmp(r.id, e) == 0) x.tab = 2;
 		if (std::strcmp(r.id, "APLICAR") == 0) {
-			MenuNativoUi::Row twin = x;
-			twin.tab               = 1;
-			rows.push_back(x);
-			rows.push_back(std::move(twin));
+			for (int t = 0; t < 3; t++) {
+				MenuNativoUi::Row twin = x;
+				twin.tab               = t;
+				rows.push_back(std::move(twin));
+			}
 			continue;
 		}
 		rows.push_back(std::move(x));
 	}
-	// (EFECTOS after AJUSTES in the list given to the file builder; each tab takes its own, in this order)
+	// (by tab in the list given to the file builder; each tab takes its own, in this order)
 	std::stable_sort(rows.begin(), rows.end(), [](const MenuNativoUi::Row& a, const MenuNativoUi::Row& b) { return a.tab < b.tab; });
 	I18n::SetLanguage(lang);
 	MenuNativoUi::SetRows(std::move(rows));

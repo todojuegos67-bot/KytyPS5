@@ -48,7 +48,7 @@ struct Row {
 	std::string es, en, tip_es, tip_en;                    // the entry's caption and tooltip
 	std::vector<std::pair<std::string, std::string>> opts; // (es, en) for an int row
 	int         def = 0;                                   // the value settings.ini has now (index / 0-1)
-	int         tab = 0;                                   // (menu-tab) 0 AJUSTES, 1 EFECTOS
+	int         tab = 1;                                   // (menu-tab) 0 REESCALADO, 1 AJUSTES, 2 EFECTOS
 };
 
 inline std::mutex        g_mutex;
@@ -471,10 +471,13 @@ struct Cloner {
 constexpr const char* kTabScene = "DisplaySettings", *kTabHeading = "SETTINGS_HEADING_DISPLAY", *kTabTip = "SETTINGS_TOOLTIP_DISPLAY_TAB";
 // (two tabs: AJUSTES and EFECTOS, each fitting without scrolling as the game's Audio page; a list scrolled with the Help
 // page's switches drew its values over the tab column, captures 93f79f93 / e7f9154b)
-constexpr int      kTabs = 2;
-inline std::string TabHeadingKey(int t) { return Pad(t == 0 ? "SP_TAB_AJUSTES" : "SP_TAB_EFECTOS", std::strlen(kTabHeading)); }
-inline std::string TabTipKey(int t) { return Pad(t == 0 ? "SP_TAB_TT" : "SP_TAB_TT2", std::strlen(kTabTip)); }
-inline std::string TabScene(int t) { return Pad(t == 0 ? "PortAjustesUI" : "PortEfectosUI", std::strlen(kTabScene)); }
+// (reescalado-vivo 9) Three tabs (log/usuario: 14 rows in AJUSTES did not fit and the game's list does not scroll there;
+// a scrolled list drew over the tab column, above): 0 REESCALADO (6 rows), 1 AJUSTES (9), 2 EFECTOS (9); every one at or
+// under the 9 / 12 rows already seen whole in game (EFECTOS 8 + Aplicar, AJUSTES 11 + Aplicar).
+constexpr int      kTabs = 3;
+inline std::string TabHeadingKey(int t) { return Pad(t == 0 ? "SP_TAB_REESCALA" : t == 1 ? "SP_TAB_AJUSTES" : "SP_TAB_EFECTOS", std::strlen(kTabHeading)); }
+inline std::string TabTipKey(int t) { return Pad(t == 0 ? "SP_TAB_TT3" : t == 1 ? "SP_TAB_TT" : "SP_TAB_TT2", std::strlen(kTabTip)); }
+inline std::string TabScene(int t) { return Pad(t == 0 ? "PortReescalaUI" : t == 1 ? "PortAjustesUI" : "PortEfectosUI", std::strlen(kTabScene)); }
 
 namespace Detail {
 // A subtree copied with new GUIDs (`gmap` collects old -> new for every node and component ref), `strings` replaced;
@@ -604,7 +607,7 @@ inline bool BuildCgpr(const std::vector<uint8_t>& in, std::vector<uint8_t>* out,
 		                                                      {Str(kTabTip), Str(TabTipKey(tab))}};
 		std::vector<std::pair<Bytes, Bytes>> gmap;
 		std::map<uint32_t, uint32_t>         cmap;
-		const std::string                    bn = tab == 0 ? "PortButton" : "PortButton2", pn = "SettingsPageBG";
+		const std::string                    bn = tab == 0 ? "PortButton3" : tab == 1 ? "PortButton" : "PortButton2", pn = "SettingsPageBG";
 		CollectGuids(cl, tbtn, gmap);
 		const size_t page_first = gmap.size();
 		CollectGuids(cl, tpage, gmap);
@@ -661,7 +664,7 @@ inline bool BuildCgpr(const std::vector<uint8_t>& in, std::vector<uint8_t>* out,
 		*why = "el resultado no se vuelve a leer";
 		return false;
 	}
-	std::printf("[menu-nativo] pestanas AJUSTES y EFECTOS: %zu entradas, %d enlaces de escena, %zu GUIDs nuevos\n", rows.size(), twins, guids);
+	std::printf("[menu-nativo] pestanas REESCALADO, AJUSTES y EFECTOS: %zu entradas, %d enlaces de escena, %zu GUIDs nuevos\n", rows.size(), twins, guids);
 	return true;
 }
 
@@ -679,10 +682,12 @@ inline std::vector<uint8_t> BuildCtxt(std::vector<uint8_t> in, bool spanish) {
 		std::snprintf(h, sizeof(h), "%08X", FnvUpper(key));
 		add += key + ":" + h + "=" + text + "\n";
 	};
-	line(TabHeadingKey(0), spanish ? "AJUSTES" : "PC SETTINGS");
-	line(TabTipKey(0), spanish ? "Ajustes gráficos del port: se aplican al momento con \"Aplicar cambios\"." : "The port's graphics settings, applied live with \"Apply\".");
-	line(TabHeadingKey(1), spanish ? "EFECTOS" : "PC EFFECTS");
-	line(TabTipKey(1), spanish ? "Filtrado, nitidez y efectos del port: se aplican al momento con \"Aplicar cambios\"." : "The port's filtering, sharpness and effects, applied live with \"Apply\".");
+	line(TabHeadingKey(0), spanish ? "REESCALADO" : "PC UPSCALING");
+	line(TabTipKey(0), spanish ? "Reescalador, calidad, resolución 3D, modelo DLSS y frame generation: con \"Aplicar cambios\"." : "Upscaler, quality, 3D resolution, DLSS model and frame generation: with \"Apply\".");
+	line(TabHeadingKey(1), spanish ? "AJUSTES" : "PC SETTINGS");
+	line(TabTipKey(1), spanish ? "Ajustes gráficos del port: se aplican al momento con \"Aplicar cambios\"." : "The port's graphics settings, applied live with \"Apply\".");
+	line(TabHeadingKey(2), spanish ? "EFECTOS" : "PC EFFECTS");
+	line(TabTipKey(2), spanish ? "Filtrado, nitidez y efectos del port: se aplican al momento con \"Aplicar cambios\"." : "The port's filtering, sharpness and effects, applied live with \"Apply\".");
 	for (const auto& r: rows) {
 		line(EntryKey(r), spanish ? r.es : r.en);
 		line(TipKey(r), spanish ? r.tip_es : r.tip_en);
