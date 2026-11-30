@@ -5206,8 +5206,8 @@ void LauncherCalidad(Settings& s) {
 	BoxBegin("Calidad general");
 	std::string level = s.calidad;
 	if (LChoice("Calidad", kCalidades, kCalidadCount, level,
-	            "Pone de una vez texturas, distancia, sombras, detalle, reflejos, IBL, teselado, filtrado, efectos y la resolución 3D "
-	            "(con tu reescalador). Cine y Rendimiento son los modos de la PS5; cada nivel de abajo gasta menos que el de arriba."))
+	            "Pone de una vez texturas, distancia, sombras, detalle, reflejos, IBL, teselado, filtrado y efectos "
+	            "(el reescalador, su calidad y la resolución 3D no los toca). Cine y Rendimiento son los modos de la PS5; cada nivel de abajo gasta menos que el de arriba."))
 		ApplyQualityPreset(&s, level);
 	BoxEnd();
 }

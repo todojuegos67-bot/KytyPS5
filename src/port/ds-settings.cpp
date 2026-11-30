@@ -2012,13 +2012,11 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 	    // (sombras-muy-bajo) Muy bajo (and Equipo modesto) take Sombras "Muy bajo"; the others keep Maximo.
 	    // (Sombras / Detalle: Maximo / Alto in every level, the game's own: their convars - sun distances +0xd8..+0xec,
 	    // cascades +0xa00 - have no confirmed per-frame reader, and every renderconfig of the game keeps 2 cascades.)
-	    {"extremo", "0", "ultra", "maximo", "alto", "ultra", "ultra", "ultra", "completa", "extremo", true, "2", 1.0, true},
+	    {"extremo", "0", "ultra", "maximo", "ultra", "ultra", "ultra", "ultra", "completa", "extremo", true, "2", 1.0, true}, // (11-30, el usuario) todo al maximo
 	    {"ultra", "0", "ultra", "maximo", "alto", "ultra", "ultra", "alto", "completa", "ultra", true, "1", 1.0, true},
 	    {"cine", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "completa", "alto", false, "0", 1.0, true},
 	    {"rendimiento", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "mitad", "medio", false, "0", 1.5, true},
-	    {"optimizado", "h", "high", "maximo", "alto", "normal", "normal", "normal", "mitad", "bajo", false, "0", 1.72, true},
-	    // (11-30, el usuario: "Optimizado un pelin mejor") Texturas Medio -> Alto: solo VRAM/subida, ningun draw mas (el
-	    // hilo de render no cambia); Distancia / Sombras / Detalle / escala 1.72 sin tocar. Sigue por debajo de Rendimiento.
+	    {"optimizado", "o", "optimizado", "optimizado", "optimizado", "optimizado", "optimizado", "optimizado", "mitad", "bajo", false, "0", 1.72, true}, // (11-30, el usuario) todo en Optimizado (IBL Media y Teselado Bajo: no tienen nivel Optimizado)
 	    {"bajo", "o", "low", "maximo", "alto", "optimizado", "optimizado", "normal", "mitad", "bajo", false, "0", 2.0, true},
 	    {"muy-bajo", "2", "lowest", "muy-bajo", "alto", "bajo", "bajo", "normal", "mitad", "bajo", false, "0", 3.0, false},
 	};
@@ -2041,26 +2039,12 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 	s->bloom = s->vignette = s->eye_adapt = true;
 	s->motion_blur = s->dof = p->effects;
 	s->game_settings = "gs_spot=1"; // (as every preset: the game's settings at their defaults, torch shadows off)
-	// The 3D's size: the upscaler the user has (its family), the preset of the nearest ratio; no upscaler: FSR 3.1
-	// (every GPU) below Cine, the game's own at Cine and above.
-	std::string family = s->res.substr(0, s->res.find('-'));
-	if (family != "dlss" && family != "xess" && family != "fsr" && family != "fsr4") family = p->ratio > 1.0 ? "fsr" : "";
-	if (family.empty()) {
-		s->res = "nativo";
-	} else {
-		double best = 1e9;
-		for (int i = 0; i < kResModeCount; i++) {
-			if (std::strcmp(kResModes[i].upscaler, family.c_str()) != 0 || std::strstr(kResModes[i].id, "dinamico") != nullptr ||
-			    std::strstr(kResModes[i].id, "900") != nullptr)
-				continue;
-			const double d = std::fabs(kResModes[i].value - p->ratio);
-			if (d < best) best = d, s->res = kResModes[i].id;
-		}
-	}
+	// (11-30, el usuario) La calidad general NO toca el reescalador (DLSS/FSR/XeSS) ni su calidad ni la resolucion 3D:
+	// eso lo elige el jugador libremente.
 	std::printf("[calidad] %s: texturas %s, distancia %s, sombras %s, detalle %s, reflejos %s, desvanecimiento %s, AA %s, IBL %s, "
-	            "teselado %s, filtrado x16 %s, texturas nitidas %s, reescalado %s (3D = salida / %.2f), efectos %s\n",
+	            "teselado %s, filtrado x16 %s, texturas nitidas %s, reescalado %s (sin tocar), efectos %s\n",
 	            p->id, p->tex, p->dist, p->sha, p->det, p->refl, p->fade, p->aa, p->ibl, p->tess, p->af16 ? "si" : "no", p->texsharp,
-	            s->res.c_str(), p->ratio, p->effects ? "todos" : "sin desenfoque ni profundidad de campo");
+	            s->res.c_str(), p->effects ? "todos" : "sin desenfoque ni profundidad de campo");
 	std::fflush(stdout);
 }
 
