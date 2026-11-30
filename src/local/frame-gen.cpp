@@ -1,3 +1,4 @@
+#include "local/espera-hilos.h" // (espera-hilos)
 #include "local/port-live.h"
 #include "frame-gen.h"
 #include "kbm-warp.h"
@@ -10509,7 +10510,7 @@ bool Upscale(vk::CommandBuffer command, const UpscaleInputs& inputs_in) {
 		if (TimedPass(name, apply)) RtFlicker::Probe(command, inputs.graphics, pass, before, inputs.color);
 	};
 	// (ds-pc-port41) The passes under the pass cache's mutex: never while the title-screen prewarm makes one of theirs.
-	std::unique_lock passes_lock(LocalPassCache::EnsureMutex());
+	EsperaHilos::Toma<std::recursive_mutex> passes_lock(LocalPassCache::EnsureMutex(), "pases locales (LocalPassCache::EnsureMutex)"); // (espera-hilos)
 	// (ds-rt-stable-1027) removed (particle light, contact shadows, RT GI + AO, water mirrors): probed(RtFlicker::Particles, "HwParticlesApply")
 	probed(RtFlicker::Sun, "CShadowApply", [&] { return CShadowApply(command, inputs); }); // (KYTY_RT_SHADOWS: direct-sun shadows first; inputs.color becomes the composited copy)
 	probed(RtFlicker::Lights, "HwLightsApply", [&] { return HwLightsApply(command, inputs); }); // (KYTY_HWRT_LIGHTS: ray-traced local-light shadows, hw-lights.cpp; nothing when off)
@@ -10695,9 +10696,10 @@ void ScaleHudless(GraphicContext& graphics, vk::CommandBuffer command, FrameInpu
 // (reescalado-vivo) The render size DLSS takes for `ratio` (output height / render height) at the output it last made:
 // the mode by the ratio (as the menu's qualities: 1.0 DLAA, 1.5 quality, 1.72 balanced, 2.0 performance, 3.0 ultra
 // performance; 1.3 as quality, NGX refuses ultra quality), NGX's optimal render size for it, inside its range.
-bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height) {
+bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height, uint32_t output_width, uint32_t output_height) {
 #ifdef KYTY_FRAMEGEN_STREAMLINE
-	uint64_t output = g_dlss_live_output.load(std::memory_order_relaxed);
+	uint64_t output = output_height != 0 ? static_cast<uint64_t>(output_width) << 32 | output_height // (pantalla-vivo)
+	                                     : g_dlss_live_output.load(std::memory_order_relaxed);
 	// (reescalado-vivo) DLSS not run yet this session (another upscaler or the TAA at start): the output it will make,
 	// the PS5 Pro path's main output (or the display's size, KYTY_DLSS_OUT_DISPLAY, as UpscaleStreamline picks it).
 	if (static_cast<uint32_t>(output) == 0) {
@@ -10730,7 +10732,7 @@ bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height) {
 	std::fflush(stdout);
 	return true;
 #else
-	(void)ratio, (void)width, (void)height;
+	(void)ratio, (void)width, (void)height, (void)output_width, (void)output_height;
 	return false;
 #endif
 }

@@ -1,3 +1,5 @@
+#include "local/espera-hilos.h" // (espera-hilos)
+#include <optional>
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include "common/assert.h"
@@ -13,6 +15,7 @@
 #include "device-fault.h"
 #endif
 #include "live-trace-gpu.h"
+#include "local/sombras-cascadas.h" // (sombras-lejanas, KYTY_SOMBRAS_CASCADAS=1)
 #include "local-platform.h"
 #include "lane-sync.h"
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
@@ -234,6 +237,7 @@ void CommandScheduler::CompleteDispatch() {
 // translated. Whole, the GPU idled through its translation (3-4.5 ms for the big passes) and ran it after, late into the
 // next frame, where the next frame's culling readbacks waited for it.
 void CommandScheduler::CompleteDraws(uint32_t draws) {
+	SombrasCascadas::OnDraws(draws); // (sombras-lejanas: the draws of the cascade in progress; off: one load)
 	if (t_recorder == nullptr && FlushedDeferred(draws)) return;
 	const auto batch = kyty_local_draw_batch.load(std::memory_order_relaxed);
 	if (t_recorder != nullptr || batch == 0 || (m_recorded_draws += draws) < batch) {
@@ -687,7 +691,11 @@ void ReplaySubmit(std::span<const LocalVulkanRecording::Segment> segments,
 	}
 	VkResult result;
 	{
+		std::optional<EsperaHilos::Espera> espera_cola;
+		espera_cola.emplace("cerrojo de la cola grafica (queue_mutex)"); // (espera-hilos)
 		Common::LockGuard       lock(*submit.queue_mutex);
+		espera_cola.reset();
+		const EsperaHilos::Cerrojo cerrojo_cola("queue_mutex"); // (espera-hilos)
 		Blackbox::InFlightScope in_submit(Blackbox::g_submits); // (the black box: a submit that does not return)
 		result = dispatch.vkQueueSubmit(submit.queue, 1, &info, VK_NULL_HANDLE);
 	}
@@ -854,6 +862,12 @@ uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, S
 	}
 	auto& graphics = m_graphics;
 	AsyncUpload::Drain();
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+	// (espera-hilos, 11-30) The direct submit below goes through the recording layer, which drains the worker first: done
+	// here, BEFORE the queue's lock, because the worker's deferred submits (ReplaySubmit) take that lock - a drain under it
+	// (deferred submits still queued when the mode changed) was a deadlock. The same wait as before, not a new one.
+	LocalVulkanRecording::Drain();
+#endif
 
 	vk::Result result;
 	uint64_t   tick;

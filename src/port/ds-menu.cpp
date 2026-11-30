@@ -23,14 +23,16 @@
 #include "local/port-live.h"
 #include "local/menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
 #include "local/rtx1-convars.h" // (menu-nativo) the render-config object of the game (Plausible, ConfigPointer)
+#include "local/lod-3d-real.h" // (lod-3d) Distancia por la altura 3D real (CvApply le pasa el nivel)
 #include "local/cpu-auto.h" // (cpu-auto) Optimizacion de CPU automatica
-namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height); int UpscalerKind(); void SetUpscalerLive(int kind); void SetDlssPresetLive(const char* preset); void SetFrameGenUserOff(bool off); bool FrameGenUserOff(); } // (reescalado-vivo) frame-gen.cpp
+namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height, uint32_t output_width, uint32_t output_height); int UpscalerKind(); void SetUpscalerLive(int kind); void SetDlssPresetLive(const char* preset); void SetFrameGenUserOff(bool off); bool FrameGenUserOff(); } // (reescalado-vivo) frame-gen.cpp
 #include "kernel/memory.h" // (trucos) the cheats' guest reads / writes
 #include "loader/demonsSoulsRenderSize.h" // (menu-nativo-ui) Resolución 3D en vivo
 #include "loader/demonsSoulsSuperResolution.h" // (reescalado-vivo) Reescalador en vivo
 #include "common/abi.h" // (menu-nativo) KYTY_SYSV_ABI: the game's convar setters
 #include "loader/demonsSoulsInventory.h" // (trucos3) items and spells added on the game thread
 #include "graphics/presentation/window/hostInput.h"
+#include "graphics/presentation/window.h" // (pantalla-vivo) WindowRequestSize
 #include "libs/trophy.h"
 
 #if defined(_WIN32)
@@ -3599,9 +3601,11 @@ void Draw(float width, float height) {
 				}
 				case 2: { // Calidad grafica (the launcher's group, in its order)
 					ChoiceRow("Texturas", true, kTextureReduce, kTextureReduceCount, s.texture_reduce, "Tamaño de las texturas: Medio = la mitad, Bajo = un cuarto. Lo que más VRAM ahorra.");
-					ChoiceRow("Distancia", true, kQualities, kQualityCount, s.quality, "Distancia de dibujado: a menos nivel, los objetos lejanos pasan antes a modelos más simples. Más FPS si va justo el procesador.");
-					ChoiceRow("Sombras", true, kShadows, kShadowCount, s.shadows, "Sombras: Medio = las del sol hasta 125 m, Bajo = hasta 60 m y sin sombras de focos ni ambientales, Muy bajo = casi sin sombras (solo las de muy cerca). Más FPS, pero pueden aparecer de golpe.");
-					ChoiceRow("Detalle", true, kDetails, kDetailCount, s.detail, "Detalle del juego: sombras (cascadas y distancia), iluminación de entorno y relieve (teselado). Ultra > Muy alto (modo cine) > Alto (modo rendimiento de PS5) > Normal > Bajo.");
+					ChoiceRow("Distancia de dibujado cercana", true, kQualities, kQualityCount, s.quality, "Distancia de dibujado cercana: el detalle de los modelos (LOD). A menos nivel pasan antes a modelos más simples. Más FPS si va justo el procesador. Lo lejano: Distancia de dibujado lejana.");
+					ChoiceRow("Distancia de dibujado lejana", true, kFarLevels, kFarLevelCount, s.draw_far, "Distancia de dibujado lejana: cuánto tardan en desaparecer los objetos lejanos (franja de fundido). De serie = la del juego (15 m). Extremo 60, Ultra 35, Alto 15, Medio 10, Bajo 6: menos objetos lejanos, más FPS. No cambia el detalle de cerca. Manda sobre Desvanecimiento.");
+					ChoiceRow("Sombras cercanas", true, kShadows, kShadowCount, s.shadows, "Sombras cercanas: las 2 cascadas del sol más cercanas (Máximo = las del juego, hasta 6,5 y 20 m; Bajo = 4 y 12 m y sin sombras de focos ni ambientales; Muy bajo = casi sin sombras). Al momento en el menú del juego. Lo lejano: Sombras lejanas.");
+					ChoiceRow("Sombras lejanas", true, kShadowFarLevels, kShadowFarLevelCount, s.shadows_far, "Sombras lejanas: hasta dónde llegan las sombras del sol (cascadas 2 y 3). De serie = las del juego (60 y 250 m). Extremo 160 / 700 m, Ultra 100 / 400, Alto 60 / 250, Medio 45 / 160, Bajo 35 / 100, Muy bajo 30 / 60: menos objetos en las cascadas lejanas, más FPS. Al momento en el menú del juego.");
+					ChoiceRow("Detalle", true, kDetails, kDetailCount, s.detail, "Detalle del juego: cascadas de sombra de la geometría virtual (el alcance va en Sombras cercanas y lejanas), iluminación de entorno y relieve (teselado). Ultra > Muy alto (modo cine) > Alto (modo rendimiento de PS5) > Normal > Bajo.");
 					ResolveQualityAuto(&s, g_rt.pc);
 					ChoiceRow("Iluminación IBL", true, kIbl, kIblCount, s.ibl, "Resolución de la iluminación de entorno (IBL) del juego: Alta = completa (modo cine de PS5), Media = mitad en horizontal (modo rendimiento), Baja = mitad en los dos ejes (un cuarto de píxeles). Con 4K empieza en Alta, con otras salidas en Media.");
 					ChoiceRow("Teselado", true, kTess, kTessCount, s.tess, "Relieve por teselado del juego (suelos, muros, piedras): Apagado (superficies planas), Muy bajo y Bajo (menos relieve y más cerca), Medio (modo rendimiento de PS5), Alto (modo cine), Ultra y Extremo (más relieve, más fino y más lejos; cuesta GPU).");
@@ -4793,9 +4797,11 @@ void LauncherVolume(Settings& s) {
 void LauncherQuality(Settings& s) {
 	BoxBegin("Calidad gráfica");
 	LChoice("Texturas", kTextureReduce, kTextureReduceCount, s.texture_reduce, "Tamaño de las texturas: Medio = la mitad, Bajo = un cuarto. Lo que más VRAM ahorra.");
-	LChoice("Distancia", kQualities, kQualityCount, s.quality, "Distancia de dibujado: a menos nivel, los objetos lejanos pasan antes a modelos más simples. Más FPS si va justo el procesador.");
-	LChoice("Sombras", kShadows, kShadowCount, s.shadows, "Sombras: Medio = las del sol hasta 125 m, Bajo = hasta 60 m y sin sombras de focos ni ambientales, Muy bajo = casi sin sombras (solo las de muy cerca). Más FPS, pero pueden aparecer de golpe.");
-	LChoice("Detalle", kDetails, kDetailCount, s.detail, "Detalle del juego: sombras (cascadas y distancia), iluminación de entorno y relieve (teselado). Ultra > Muy alto (modo cine) > Alto (modo rendimiento de PS5) > Normal > Bajo.");
+	LChoice("Distancia de dibujado cercana", kQualities, kQualityCount, s.quality, "Distancia de dibujado cercana: el detalle de los modelos (LOD). A menos nivel pasan antes a modelos más simples. Más FPS si va justo el procesador. Lo lejano: Distancia de dibujado lejana.");
+	LChoice("Distancia de dibujado lejana", kFarLevels, kFarLevelCount, s.draw_far, "Distancia de dibujado lejana: cuánto tardan en desaparecer los objetos lejanos (franja de fundido). De serie = la del juego (15 m). Extremo 60, Ultra 35, Alto 15, Medio 10, Bajo 6: menos objetos lejanos, más FPS. No cambia el detalle de cerca. Manda sobre Desvanecimiento.");
+	LChoice("Sombras cercanas", kShadows, kShadowCount, s.shadows, "Sombras cercanas: las 2 cascadas del sol más cercanas (Máximo = las del juego, hasta 6,5 y 20 m; Bajo = 4 y 12 m y sin sombras de focos ni ambientales; Muy bajo = casi sin sombras). Al momento en el menú del juego. Lo lejano: Sombras lejanas.");
+	LChoice("Sombras lejanas", kShadowFarLevels, kShadowFarLevelCount, s.shadows_far, "Sombras lejanas: hasta dónde llegan las sombras del sol (cascadas 2 y 3). De serie = las del juego (60 y 250 m). Extremo 160 / 700 m, Ultra 100 / 400, Alto 60 / 250, Medio 45 / 160, Bajo 35 / 100, Muy bajo 30 / 60: menos objetos en las cascadas lejanas, más FPS. Al momento en el menú del juego.");
+	LChoice("Detalle", kDetails, kDetailCount, s.detail, "Detalle del juego: cascadas de sombra de la geometría virtual (el alcance va en Sombras cercanas y lejanas), iluminación de entorno y relieve (teselado). Ultra > Muy alto (modo cine) > Alto (modo rendimiento de PS5) > Normal > Bajo.");
 	{
 		const float y = RowY();
 		LCheck(y, "Filtrado x16", s.af16, "Filtrado anisotrópico x16: suelos y paredes nítidos a lo lejos y en ángulo. Cuesta muy poco.", 10);
@@ -5208,7 +5214,7 @@ void LauncherControls(Settings& s) {
 
 // (calidad-general) La calidad general: una lista (Extremo .. Muy bajo; Rendimiento = el modo rendimiento de PS5, por
 // defecto) que pone todos los ajustes graficos del port y el reescalado. ("Equipo modesto" quitado del lanzador.)
-void LauncherCalidad(Settings& s) {
+[[maybe_unused]] void LauncherCalidad(Settings& s) {
 	BoxBegin("Calidad general");
 	std::string level = s.calidad;
 	if (LChoice("Calidad", kCalidades, kCalidadCount, level,
@@ -6397,7 +6403,8 @@ void DrawNoCheats(float width, float height) {
 		dl->AddCircleFilled(mc, mr, IM_COL32(12, 16, 26, 255), 32);
 		for (int k = 3; k >= 1; k--) dl->AddCircleFilled(mc, mr * (0.45f + 0.12f * k + 0.05f * pl), Ca(150, 190, 255, 0.05f * k), 32);
 		dl->AddCircle(mc, mr, Ca(222, 196, 140, 0.55f + 0.45f * hot), 32, std::max(1.0f, U(1.4f)));
-		Icons::Draw(dl, Icons::Soul, mc, mr * (1.25f + 0.06f * pl), Ca(190, 215, 255, 0.95f));
+		// (sin-trucos-icono, el usuario) un escudo: jugar limpio (antes el alma, que se confundia con ONLINE)
+		Icons::Draw(dl, Icons::Shield, mc, mr * (1.15f + 0.06f * pl), Ca(190, 215, 255, 0.95f));
 		const float lx = mc.x + mr + Px(16);
 		const char* title = I18n::T("SIN TRUCOS"), *sub = I18n::T(on ? "Activado" : "Desactivado");
 		const float ts = FitTile(cinzel, title, Px(19), U(2.5f), b.x - Px(10) - lx), ss = FitTile(cinzel, sub, Px(14), U(1), b.x - Px(10) - lx);
@@ -7016,7 +7023,7 @@ void DrawLauncher(float width, float height) {
 				if (limit != 0 && limit < 48 && !PagefileConfigured()) SetBigPagefile();
 			}
 		}
-		LauncherCalidad(s); // (calidad-general)
+		// LauncherCalidad(s); // (calidad-general) quitado del lanzador: el usuario no la quiere
 		LauncherSoulsModes(s);
 		LauncherImage(s);
 		LauncherFrameGen(s);
@@ -8020,7 +8027,7 @@ void Sample(LogState& L,
 		static const std::regex re_ratio(R"(KYTY_UPSCALE_RATIO=([0-9.]+) on a (\d{3,4}) high display: (\d{3,4}))");
 		static const std::regex re_disp(R"(on a (\d{3,4}) high display)");
 		static const std::regex re_preset(R"(DLSS[^\r\n]*?(?:preset|model[o]?)[ =:]+([A-Z])\b)");
-		static const std::regex re_sr(R"((DLSS|XeSS|FSR 3\.1|FSR 4\.\d)[^\r\n]*?(\d{3,4})x(\d{3,4}) -> (\d{3,4})x(\d{3,4}))");
+		static const std::regex re_sr(R"((DLSS|XeSS|FSR 3\.1|FSR 4(?:\.\d)?)[^\r\n]*?(\d{3,4})x(\d{3,4}) -> (\d{3,4})x(\d{3,4}))");
 		static const std::regex re_native(R"(performance mode renders (\d{3,4})x(\d{3,4}))");
 		static const std::regex re_xess(R"(XeSS: libxess\.dll ([0-9.]+) loaded)");
 		if (last(part, re_ratio, mm)) L.ratio = mm[1], L.out_h = std::atoi(mm[2].str().c_str()), L.in_h = std::atoi(mm[3].str().c_str());
@@ -8029,7 +8036,9 @@ void Sample(LogState& L,
 			L.force4k = true;
 			if (L.out_h == 0) L.out_h = 2160;
 		}
-		if (std::regex_search(part, std::regex(R"(DLSS super resolution[^\r\n]*ready)"))) L.dlss_ready = true, L.kind = "DLSS";
+		// (metricas-fsr4) "ready" solo dice que DLSS esta cargado (con NVIDIA se carga siempre, para cambiar en vivo): el
+		// reescalador que trabaja lo dicen las lineas "A x B -> C x D" de abajo.
+		if (std::regex_search(part, std::regex(R"(DLSS super resolution[^\r\n]*ready)"))) L.dlss_ready = true;
 		if (part.find("DLSS 5: on, evaluate OK") != std::string::npos) L.dlss5_on = true; // (11-11)
 		if (std::regex_search(part, mm, re_xess)) {
 			L.xess_ver = mm[1];
@@ -8045,6 +8054,7 @@ void Sample(LogState& L,
 					L.kind = (*it)[1].str() == "FSR 3.1" ? "FSR" : (*it)[1].str();
 					// (des-upstream-1106) "FSR 4.1": AMD's SDK 2.4 runtime really created the context (Fsr3::UpscalerName).
 					if (L.kind.rfind("FSR 4.", 0) == 0) L.fsr_ver = L.kind, L.kind = "FSR";
+					else if (L.kind == "FSR 4") L.fsr_ver.clear(); // (metricas-fsr4) FSR 4 del port (fsr4-sr.cpp): "FSR 4: ..." / "FSR 4 Quality ..."
 					else if (L.kind == "FSR") L.fsr_ver.clear();
 					L.in_h = h;
 					if (L.out_h == 0) L.out_h = std::atoi((*it)[5].str().c_str());
@@ -8149,6 +8159,7 @@ void Sample(LogState& L,
 				if (!L.dlss_ready && L.in_h == 0) model += " ...";
 			} else if (kind == "XeSS") model = L.xess_ver == "2.0.2" ? "XeSS 3.0.2" : !L.xess_ver.empty() ? "XeSS " + L.xess_ver : "XeSS";
 			else if (kind == "FSR") model = L.fsr_ver.empty() ? "FSR 3.1" : L.fsr_ver + " (AMD SDK 2.4)";
+			else if (kind == "FSR 4") model = I18n::T("FSR 4 (IA, modelo v07)");
 		} else if (L.force4k) rk = I18n::T("Nativo"), res = "2160p (4K)";
 		else if (scale_label.find("juego") != std::string::npos) rk = I18n::T("Juego"), res = Fmt("%sp %s %dp", scale_label.substr(0, scale_label.find('p')).c_str(), arrow, out_h), model = I18n::T("reescalado del juego");
 		else if (L.native != 0) rk = I18n::T("Nativo"), res = Fmt("%dp %s %dp", L.native, arrow, out_h);

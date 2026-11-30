@@ -27,16 +27,19 @@ inline bool On() {
 	return on;
 }
 
-// Pedido del hilo del menu: (ancho << 32 | alto) del 3D antes y despues; el recolector lo recoge (exchange a 0).
-inline std::atomic<uint64_t> g_viejo {0};
-inline std::atomic<uint64_t> g_nuevo {0};
-inline std::atomic<uint64_t> g_pedido {0}; // generacion: cambia en cada pedido
+// Pedido del hilo del menu: (ancho << 32 | alto) antes y despues; el recolector lo recoge (generacion distinta).
+// (pantalla-vivo, 11-30) Dos canales: 0 = el 3D (Calidad del reescalado), 1 = el fotograma del juego tras el reescalador
+// (Resolucion de pantalla: su salida y lo que el juego procesa a ese tamano). Cada canal con sus tamanos y sus sustitutas.
+constexpr int kCanales = 2;
+inline std::atomic<uint64_t> g_viejo[kCanales] {};
+inline std::atomic<uint64_t> g_nuevo[kCanales] {};
+inline std::atomic<uint64_t> g_pedido[kCanales] {}; // generacion: cambia en cada pedido
 
-inline void Pedir(uint32_t ow, uint32_t oh, uint32_t nw, uint32_t nh) {
-	if (!On() || ow == 0 || oh == 0 || nw == 0 || nh == 0 || (ow == nw && oh == nh)) return;
-	g_viejo.store(static_cast<uint64_t>(ow) << 32u | oh, std::memory_order_relaxed);
-	g_nuevo.store(static_cast<uint64_t>(nw) << 32u | nh, std::memory_order_relaxed);
-	g_pedido.fetch_add(1, std::memory_order_release);
+inline void Pedir(uint32_t ow, uint32_t oh, uint32_t nw, uint32_t nh, int canal = 0) {
+	if (!On() || canal < 0 || canal >= kCanales || ow == 0 || oh == 0 || nw == 0 || nh == 0 || (ow == nw && oh == nh)) return;
+	g_viejo[canal].store(static_cast<uint64_t>(ow) << 32u | oh, std::memory_order_relaxed);
+	g_nuevo[canal].store(static_cast<uint64_t>(nw) << 32u | nh, std::memory_order_relaxed);
+	g_pedido[canal].fetch_add(1, std::memory_order_release);
 }
 
 // k entero (1..16) con w x h = ceil(ow / k) x ceil(oh / k) (+-2 px); 0 si ninguno.

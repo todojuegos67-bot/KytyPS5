@@ -1,5 +1,5 @@
 #pragma once
-// (nucleo) KYTY_NUCLEO=1 (apagado por defecto): el nucleo fisico del hilo de render (sus dos hilos SMT) queda para el
+// (nucleo) KYTY_NUCLEO (encendido por defecto desde nucleo2, =0 lo apaga): el nucleo fisico del hilo de render (sus dos hilos SMT) queda para el
 // solo. Los demas hilos del proceso (los del juego, la grabacion Vulkan, las subidas, ...) siguen el conjunto de CPU por
 // defecto del proceso (SetProcessDefaultCpuSets), que pasa a ser las CPU del juego (KYTY_GAME_CPUS: el CCD con V-Cache)
 // SIN ese nucleo; el render lleva su propio conjunto (todas las CPU del juego: si algo lo expulsa puede irse a otra,
@@ -22,18 +22,30 @@
 
 namespace Nucleo {
 
+// (nucleo2) Encendido por defecto (probado por el usuario 30/11: 17.4 -> 16.9 ms de media y 15 -> 5 fotogramas de mas de
+// 25 ms en el mismo sitio); KYTY_NUCLEO=0 lo apaga. Solo con 12 hilos o mas en las CPU del juego (6 nucleos / 12 hilos):
+// con menos, quitarle un nucleo al resto del juego puede costar mas de lo que gana el render.
 [[nodiscard]] inline bool On() {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_NUCLEO");
-		const bool  is = v != nullptr && v[0] == '1';
+		const bool  is = !(v != nullptr && v[0] == '0');
 		const char* a  = std::getenv("KYTY_NUCLEO_ALTERNA");
 		std::printf("[nucleo] KYTY_NUCLEO=%d (%s)%s\n", is ? 1 : 0,
-		            is ? "encendido: el nucleo del render solo para el" : "apagado",
+		            is ? "encendido por defecto: el nucleo del render solo para el (con 12 hilos o mas)" : "apagado",
 		            is && a != nullptr && a[0] == '1' ? ", KYTY_NUCLEO_ALTERNA=1: 10 s encendido / 10 s apagado" : "");
 		std::fflush(stdout);
 		return is;
 	}();
 	return on;
+}
+// La linea de cada segundo solo cuando se pide (KYTY_NUCLEO=1 a mano o KYTY_NUCLEO_ALTERNA=1).
+[[nodiscard]] inline bool Verbose() {
+	static const bool v = [] {
+		const char* n = std::getenv("KYTY_NUCLEO");
+		const char* a = std::getenv("KYTY_NUCLEO_ALTERNA");
+		return (n != nullptr && n[0] == '1') || (a != nullptr && a[0] == '1');
+	}();
+	return v;
 }
 
 struct State {
@@ -94,11 +106,11 @@ inline void OnFlip() {
 		const char*    list    = std::getenv("KYTY_GAME_CPUS");
 		s.game_list            = list != nullptr && *list != '\0' && (LocalPlatform::CpuListToMask(list) & process) != 0;
 		s.base                 = s.game_list ? LocalPlatform::CpuListToMask(list) & process : process;
-		s.usable = s.core != 0 && (s.base & s.core) == s.core && CountOf(s.base & ~s.core) >= 4;
+		s.usable = s.core != 0 && (s.base & s.core) == s.core && CountOf(s.base) >= 12;
 		std::printf("[nucleo] render en CPU %d, su nucleo 0x%llx, CPU del juego 0x%llx (%s): %s\n", s.render,
 		            static_cast<unsigned long long>(s.core), static_cast<unsigned long long>(s.base),
 		            s.game_list ? "KYTY_GAME_CPUS" : "afinidad del proceso",
-		            s.usable ? "en marcha" : "no se puede (nucleo desconocido o pocas CPU): no hago nada");
+		            s.usable ? "en marcha" : "no se usa (nucleo desconocido o menos de 12 hilos): no hago nada");
 		std::fflush(stdout);
 		(void)LocalPlatform::CpuIdleTimes(s.idle, 64);
 	}
@@ -113,6 +125,7 @@ inline void OnFlip() {
 		want            = ((secs / 10) % 2) == 0;
 	}
 	if (want != s.applied) Apply(s, want);
+	if (!Verbose()) return;
 	++s.flips;
 	if (((s.core >> LocalPlatform::CurrentCpu()) & 1u) != 0) ++s.in_core;
 	// Una vez por segundo: la ocupacion de las CPU (1 - tiempo ocioso / pared).

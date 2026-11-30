@@ -9,6 +9,9 @@
 #include "local/local-platform.h"
 #include "kernel/memory.h" // (menu-nativo-ui) SetRenderHeightLive
 #include "local/res-vivo-gc.h" // (reescalado-vivo 3) los RT del tamano viejo, liberados tras el cambio
+#include "graphics/guest_gpu/superResolution.h" // (pantalla-vivo) el tamano de salida del contexto PSML
+
+#include "common/virtualMemory.h" // (pantalla-vivo) Protect / FlushInstructionCache
 
 #include <algorithm>
 #include <cmath>
@@ -442,6 +445,10 @@ struct Live {
 	uint64_t constant = 0, widths = 0, heights = 0;
 	int      mode     = 0;
 	bool     found    = false;
+	// (pantalla-vivo) The immediates of the game's frame-after-the-upscaler size (InstallOutputSize's places), found
+	// before Install patches them: the setter's (FUN_0090a600, the record every mode change builds), the constructor's
+	// and the size query's (FUN_0090ab90). 0: not found.
+	uint64_t setter_imm = 0, builder_imm = 0, query_imm = 0;
 };
 static Live& LiveState() {
 	static Live l;
@@ -458,7 +465,16 @@ static void FindLive(Program* program) {
 	const auto heights = FindUniqueData(*program, std::span(reinterpret_cast<const uint8_t*>(ModeHeights), sizeof(ModeHeights)));
 	auto&      l       = LiveState();
 	if (constant && widths && heights) l = {*constant, *widths, *heights, trinity ? TrinityMode : PerformanceMode, true};
-	std::printf("[menu-nativo] resolucion 3D en vivo: %s\n", l.found ? "disponible" : "no (ajustes de video de otra version)");
+	if (trinity) { // (pantalla-vivo)
+		const auto setter  = GuestCode::Find(*program, GuestCode::Pattern(SetterFixedPair), 2);
+		const auto builder = GuestCode::Find(*program, GuestCode::Pattern(ConstructorFixedPair), 2);
+		const auto query   = GuestCode::Find(*program, GuestCode::Pattern(QueryFixedPair), 2);
+		if (setter.size() == 1 && builder.size() == 1 && query.size() == 1)
+			l.setter_imm = setter[0] + 6, l.builder_imm = builder[0] + 9, l.query_imm = query[0] + 5;
+	}
+	std::printf("[menu-nativo] resolucion 3D en vivo: %s; resolucion de pantalla en vivo: %s\n", l.found ? "disponible" : "no (ajustes de video de otra version)",
+	            l.setter_imm != 0 ? "disponible (tamano del fotograma del juego en FUN_0090a600 / FUN_0090ab90)"
+	                              : trinity ? "no (sitios de otra version)" : "no (sin la ruta del reescalador del juego)");
 	std::fflush(stdout);
 }
 
@@ -511,6 +527,61 @@ bool SetRenderHeightLive(uint32_t height, uint32_t width) {
 	return ok;
 }
 
+// (pantalla-vivo) Code bytes of the eboot written while the game runs (the immediates InstallOutputSize writes at boot).
+static bool CodeWrite(uint64_t at, const void* data, uint64_t size) {
+	namespace VM = Common::VirtualMemory;
+	VM::Mode old = VM::Mode::ExecuteRead;
+	if (!VM::Protect(at, size, VM::Mode::ExecuteReadWrite, &old)) return false;
+	std::memcpy(reinterpret_cast<void*>(at), data, size);
+	(void)VM::Protect(at, size, old);
+	(void)VM::FlushInstructionCache(at, size);
+	return true;
+}
+
+static uint32_t g_boot_output_height = 0; // (pantalla-vivo) the game's frame height at start (Install)
+uint32_t BootOutputHeight() {
+	return g_boot_output_height != 0 ? g_boot_output_height : OutputHeight;
+}
+
+const char* SetOutputSizeLive(uint32_t height) {
+	// (menu-simple, 11-30, el usuario) Apagado: el menu ya no cambia la resolucion de pantalla (se cambia en el lanzador).
+	// KYTY_PANTALLA_VIVO=1 solo para una prueba; sin el no se escribe nada del juego.
+	if (const char* on = std::getenv("KYTY_PANTALLA_VIVO"); on == nullptr || std::strcmp(on, "1") != 0) return "apagado (KYTY_PANTALLA_VIVO)";
+	const auto& l = LiveState();
+	if (l.setter_imm == 0 || !l.found) return "sin los sitios del tamano de salida (otra version del juego o sin la ruta del reescalador)";
+	if (g_wide_output != 0 || g_wide_aspect != 0.0) return "con un aspecto mas ancho que 16:9 la salida del juego es la suya";
+	const char* off = std::getenv("KYTY_DS_GAME_OUTPUT");
+	if (off != nullptr && std::strcmp(off, "0") == 0) return "KYTY_DS_GAME_OUTPUT=0: la salida del juego es 3840x2160 fija";
+	// [Ghidra] What is made ONCE at start from this size and never again: SuperResolution::InitContext (FUN_00a528c0, its
+	// direct memory sized by the output; only FUN_00a521a0 <- FUN_009e49c0 <- the renderer's constructor FUN_009fecc0),
+	// and the objects FUN_00b93c50's constructor builds from the size query (FUN_00bd0eb0's quarter-size targets,
+	// FUN_00dedb80). Below the size they were made for they still hold it; above it they would be written past: a bigger
+	// frame than the one the game started with waits for the next start.
+	if (height == 0 || height > BootOutputHeight()) return "mayor que la del arranque (lo que el juego hizo una vez al arrancar es de ese tamano)";
+	if (height < 360) return "menor de 360";
+	const uint32_t width = static_cast<uint32_t>(std::lround(height * 16.0 / 9.0 / 2.0)) * 2u;
+	const uint32_t ow = g_game_output_width != 0 ? g_game_output_width : OutputWidth;
+	const uint32_t oh = g_game_output_height != 0 ? g_game_output_height : OutputHeight;
+	if (width == ow && height == oh) return nullptr;
+	// The three mov r64, height << 32 | width (as InstallOutputSize at boot). FUN_0090a600 runs its switch only when the
+	// mode changed (renderer+0x3c), which the caller's SetRenderHeightLive makes stale AFTER this: no thread runs these
+	// bytes while they are written.
+	const uint64_t pair = static_cast<uint64_t>(height) << 32u | width;
+	if (!CodeWrite(l.setter_imm, &pair, sizeof(pair)) || !CodeWrite(l.builder_imm, &pair, sizeof(pair)) ||
+	    !CodeWrite(l.query_imm, &pair, sizeof(pair)))
+		return "no se pudo escribir el codigo del juego (VirtualProtect)";
+	g_game_output_width  = width;
+	g_game_output_height = height;
+	if (g_lod_display_height != 0) g_lod_display_height = height;
+	Libs::Graphics::SuperResolution::g_output_live.store(static_cast<uint64_t>(width) << 32u | height, std::memory_order_relaxed);
+	ResVivoGc::Pedir(ow, oh, width, height, 1);
+	std::printf("[reescalado-vivo] PANTALLA: fotograma del juego tras el reescalador %ux%u -> %ux%u (FUN_0090a600 y FUN_0090ab90; el "
+	            "juego lo rehace con sus render targets en el proximo fotograma; contexto PSML a %ux%u)\n",
+	            ow, oh, width, height, width, height);
+	std::fflush(stdout);
+	return nullptr;
+}
+
 void Install(Program* program) {
 	if (program == nullptr || !Libs::Graphics::DemonsSouls::IsSupportedGame() ||
 	    program->file_name.filename() != "eboot.bin")
@@ -518,6 +589,7 @@ void Install(Program* program) {
 	FindLive(program); // (menu-nativo-ui; nothing without KYTY_MENU_NATIVO=1)
 	InstallRenderSize(program);
 	InstallOutputSize(program);
+	g_boot_output_height = g_game_output_height != 0 ? g_game_output_height : OutputHeight; // (pantalla-vivo)
 	// The start-up summary: what the launcher asked for and what the game, the upscaler and the swapchain make.
 	const bool  trinity = DemonsSoulsSuperResolution::Active();
 	const auto  render  = g_render.height != 0 ? g_render

@@ -553,6 +553,7 @@ static void TablePrefetchNext(Pair*& previous, Pair& pair) {
 RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std::span<const uint64_t> commands,
                                                      uint64_t index_base, uint64_t index_bytes,
                                                      vk::IndexType index_type, const NativeXprDirectDraw* direct) {
+	const MedirFases::Scope medir_fases(MedirFases::KDraw, LiveCensus::g_render); // (medir-fases, KYTY_MEDIR_FASES)
 	auto& table = OwnTable();
 	Tiron1::t_no_native_store = false; // (tiron1: set below only for a pair waiting for its store)
 	// (cine1) A store request whose granted draw never reached TableStore (the draw left ExecutePreparedDraw early,
@@ -867,6 +868,7 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 
 bool RenderExecutor::TableContinue(CommandBuffer& buffer, std::span<const uint64_t> commands, uint64_t index_base,
                                    uint64_t index_bytes, vk::IndexType index_type, const NativeXprDirectDraw* direct) {
+	const MedirFases::Scope medir_fases(MedirFases::KDraw, LiveCensus::g_render); // (medir-fases, KYTY_MEDIR_FASES)
 	if (kyty_local_table_xpr_mode.load(std::memory_order_relaxed) < 2 || !m_table_xpr || !m_native_xpr) return false;
 	if (LiveCensus::Mdraw::Active() && Role() == 0) LiveCensus::Mdraw::t_entry = __rdtsc(); // (mdraw C0: the call's clock)
 	std::shared_lock<CatalogMutex> catalog_read;
@@ -3047,6 +3049,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	std::optional<LiveCensus::Scope> phase;
 	if (!trust_hit) {
 		phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 1);
+		MedirFases::Mark(MedirFases::PEval); // (medir-fases)
 		const bool evaluated          = TableEvaluate(pair, user_data);
 		TrustedDepth::t_capture.on = false;
 		if (!evaluated)
@@ -3072,6 +3075,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		PortR::End(port_r);
 	}
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 2);
+	MedirFases::Mark(MedirFases::PSet); // (medir-fases)
 	auto* set = TableSet(buffer, pair, &variant, &draw_state);
 	if (auto* spec = Spec::Current(); spec != nullptr && set != nullptr)
 		spec->NoteSet(reinterpret_cast<uint64_t>(static_cast<VkDescriptorSet>(set->set)));
@@ -3079,6 +3083,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 3);
+	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
 	// Emission, as NativeXprEmit's: indices and arguments are read by the GPU; lookups may restart the
 	// scheduler, so the command buffer handle is taken after them.
 	auto&              buffer_cache = m_context.GetBufferCache();
@@ -3134,8 +3139,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	// for meanwhile arrive.)
 	{
 		LiveCensus::StatScope stat_bda(0, 12); // (render3, KYTY_RENDER_STATS: the BDA preparation and its uploads)
+		MedirFases::Mark(MedirFases::PBda); // (medir-fases)
 		TablePrepareBda(pair, user_data);
 	}
+	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
 	// The blocks take each buffer's device address as it resolves: a later lookup that registers a buffer (a merge
 	// replaces an earlier one) leaves an earlier address stale, where the normal path binds after all its lookups
 	// (RebindBuffers). Such a draw takes the normal path; the next use finds the buffers registered.
@@ -3143,6 +3150,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	bool       blocks_made  = false;
 	{
 		LiveCensus::StatScope stat_blocks(0, 13); // (render3, KYTY_RENDER_STATS: the blocks)
+		MedirFases::Mark(MedirFases::PBlocks); // (medir-fases)
 		if (trust_hit) {
 			// (trust1, KYTY_DS_TRUSTED_DEPTH=1) The entry's blocks into the ring, as TableBlocks copies its own.
 			auto& upload = buffer_cache.GetTableUploadBuffer();
@@ -3155,6 +3163,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			blocks_made = TableBlocks(pair, user_data, blocks, &writes);
 		}
 	}
+	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
 	if (!blocks_made)
 		return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: blocks"), TableResult::Native;
 	if (reuso_start != 0 && trust_entry != nullptr) TrustedDepth::NotePrep(trust_hit, __rdtsc() - reuso_start);
@@ -3355,6 +3364,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	}
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 9);
+	MedirFases::Mark(MedirFases::PArgs); // (medir-fases)
 	std::array<std::pair<Buffer*, uint64_t>, 64> arguments;
 	std::array<uint32_t, 64>                     group_sizes;
 	uint32_t                                     groups = 0;
@@ -3425,6 +3435,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	if (const auto* spec = Spec::Current(); spec != nullptr && spec->refused != nullptr) return TableResult::Native;
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 4);
+	MedirFases::Mark(MedirFases::PEmit); // (medir-fases)
 	if (mdraw) mdraw_emit = __rdtsc(); // (mdraw C0: the emission from here)
 	if (buffer.IsInvalid()) return Spec::Refuse("table: buffer"), TableResult::Native;
 	const auto vk_buffer    = buffer.Handle();
@@ -3487,6 +3498,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		}
 	}
 	const bool rd_on = Techo::On(); // (render-desglose, solo TECHO)
+	MedirFases::Mark(MedirFases::PBegin); // (medir-fases)
 	if (rd_on) RenderDesglose::Add(RenderDesglose::NDraws), RenderDesglose::Add(RenderDesglose::NBegin);
 	{
 		RenderDesglose::Clock rd_clock(RenderDesglose::YBegin, rd_on);
@@ -3598,6 +3610,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	const PipelineCache::Pipeline* bound_pipeline = &pipeline;
 	std::optional<RenderDesglose::Clock> rd_binds;
 	rd_binds.emplace(RenderDesglose::YBinds, rd_on);
+	MedirFases::Mark(MedirFases::PBinds); // (medir-fases)
 	if (rd_on && (!same_command || emit.pipeline != &pipeline)) RenderDesglose::Add(RenderDesglose::NPipe);
 	if (rd_on && (!same_command || emit.pipeline != &pipeline || table.last_set != set)) RenderDesglose::Add(RenderDesglose::NSet);
 	if (!same_command || emit.pipeline != &pipeline)
@@ -3645,6 +3658,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	};
 	rd_binds.reset();
 	RenderDesglose::Clock rd_draw(RenderDesglose::YDraw, rd_on);
+	MedirFases::Mark(MedirFases::PDraw); // (medir-fases)
 	if (rd_on) RenderDesglose::Add(RenderDesglose::NDrawCalls, (direct != nullptr ? 1u : 0u) + groups);
 	if (hwrt_capture && direct != nullptr) push_cursor(hwrt_direct_cursor);
 	if (direct != nullptr) {
@@ -3673,6 +3687,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		vk_buffer.drawIndexedIndirect(arguments[group].first->Handle(), arguments[group].second, group_sizes[group],
 		                              static_cast<uint32_t>(stride));
 	}
+	MedirFases::Mark(MedirFases::PAfter); // (medir-fases)
 	if (render1 && !hwrt_capture)
 		Render1Add(buffer, draw_state, pipeline, set->set, {}, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
 		           {push_data.dwords.data(), push_dwords}, !same_index, !same_index ? indices.first->Handle() : vk::Buffer {},
@@ -4180,6 +4195,7 @@ void RenderExecutor::TableDispatchSeen(const HW::ComputeShaderInfo& cs, const ch
 
 bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z,
                                    uint64_t indirect_args, bool thread_dimensions) {
+	const MedirFases::Scope medir_fases(MedirFases::KDispatch, LiveCensus::g_render); // (medir-fases, KYTY_MEDIR_FASES)
 	auto* catalog = CatalogTable();
 	m_dispatch_declined = "dispatch: nothing learned";
 	// (Frame generation, DLSS-G or FSR 3, needs the normal path for one dispatch a frame, the TAA pass's, refused
@@ -4332,6 +4348,7 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	                                                          std::span<const uint32_t> {}};
 	std::optional<LiveCensus::Scope> phase;
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1f, 1);
+	MedirFases::Mark(MedirFases::PEval); // (medir-fases)
 	if (kyty_local_table_indirect_mode.load(std::memory_order_relaxed) == 0 &&
 	    (!pair.programs[0]->table_plan.indirect.empty() || pair.programs[0]->table_plan.dynamic_reads))
 		return m_dispatch_declined = "table: indirect off", false;
@@ -4346,25 +4363,31 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	TableGather(pair, user_data);
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1f, 2);
+	MedirFases::Mark(MedirFases::PSet); // (medir-fases)
 	auto* set = TableSet(buffer, pair, nullptr, nullptr);
 	if (set == nullptr) return false;
 	if (auto* spec = Spec::Current()) spec->NoteSet(reinterpret_cast<uint64_t>(static_cast<VkDescriptorSet>(set->set)));
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1f, 3);
+	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
 	std::array<vk::DeviceAddress, 2> blocks {};
 	bool                             storage_writes = false;
 	auto&                            cache          = m_context.GetBufferCache();
 	{
 		LiveCensus::StatScope stat_bda(1, 5); // (render3, KYTY_RENDER_STATS: the BDA preparation and its uploads)
+		MedirFases::Mark(MedirFases::PBda); // (medir-fases)
 		TablePrepareBda(pair, user_data); // (as TableDraw's: before the blocks)
 	}
+	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
 	const auto                       registration   = cache.RegistrationEpoch(); // (as TableDraw's)
 	TableWatchBegin(*pair.programs[0], user_data[0]);
 	bool blocks_made = false;
 	{
 		LiveCensus::StatScope stat_blocks(1, 6); // (render3, KYTY_RENDER_STATS: the blocks)
+		MedirFases::Mark(MedirFases::PBlocks); // (medir-fases)
 		blocks_made = TableBlocks(pair, user_data, blocks, &storage_writes);
 	}
+	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
 	if (!blocks_made) {
 		TableWatchState::g_current.watch = nullptr;
 		return m_dispatch_declined = "table: blocks", false;
@@ -4373,6 +4396,7 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	uint64_t   indirect_offset = 0;
 	if (indirect_args != 0) {
 		LiveCensus::StatScope stat_args(1, 7); // (render3, KYTY_RENDER_STATS: the indirect arguments)
+		MedirFases::Mark(MedirFases::PArgs); // (medir-fases)
 		// As DispatchDirect's: the arguments' owner, made current.
 		cache.EnsureBufferContents(indirect_args, 3u * sizeof(uint32_t));
 		const auto id = cache.FindBuffer(indirect_args, 3u * sizeof(uint32_t));
@@ -4381,12 +4405,14 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 		indirect_buffer = owner.Handle();
 		indirect_offset = owner.Offset(indirect_args);
 	}
+	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
 	if (cache.RegistrationEpoch() != registration)
 		return LiveCounters::Add(LiveCounters::TableRegistered), m_dispatch_declined = "table: buffers registered meanwhile", false;
 	// (A speculation's lookups and preparation refuse without failing: nothing is recorded for a refused dispatch.)
 	if (const auto* spec = Spec::Current(); spec != nullptr && spec->refused != nullptr) return false;
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1f, 4);
+	MedirFases::Mark(MedirFases::PEmit); // (medir-fases)
 	// Emission, as DispatchDirect's.
 	buffer.EndRendering();
 	const bool chain     = DemonsSouls::ComputeChains(pair.programs[0]->shader_hash);

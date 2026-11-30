@@ -1,0 +1,339 @@
+#pragma once
+// (convar-ab) KYTY_CONVAR_AB (apagado por defecto): mide en el MISMO sitio, quieto, que convar del juego (o interruptor del
+// emulador) cuesta el render. Valor: ventanas separadas por '|'; en cada ventana, elementos separados por ',':
+//   nombre:valor      convar del juego ("+nombre valor" a la consola del motor, en el hilo del juego, como gamecmd)
+//   KYTY_NOMBRE=valor interruptor del emulador (local/ab-interruptores.h; 0 en las ventanas que no lo ponen)
+//   base              la ventana es una base (referencia); sin ninguna, la base es la ventana 0
+// (render-ab) Como se mide, para que una prueba sirva aunque el jugador tarde en colocarse:
+// - El ciclo empieza cuando la vista 3D lleva KYTY_CONVAR_AB_INICIO s seguidos en pantalla (30; cargas, menus y videos no
+//   cuentan) y cada ventana dura KYTY_CONVAR_AB_SEG s (10), en ciclo.
+// - Los primeros KYTY_CONVAR_AB_ASIENTO s de cada ventana (2, y hasta que el juego recibio todas sus ordenes) no cuentan.
+// - Por ventana: linea "[convar-ab] ventana W ciclo C": cpu del hilo de render por fotograma (el "cpu" de [fps]), ocupado
+//   (fotograma menos espera de trabajo), su p99 y maximo (los tirones del render, con o sin limite de fps), fotograma
+//   maximo y cuantos pasan de 33 ms, y draws / dispatches de tabla por fotograma (con KYTY_MEDIR_FASES=1): si los draws
+//   de las bases cambian mas de un 5 % la escena se movio y esa comparacion no vale (se marca).
+// - Al cerrar cada ciclo, RESUMEN: cada ventana contra las bases que la rodean (la anterior y la siguiente en el orden),
+//   ciclo a ciclo y de media: lo que gana en ms de cpu y si sube el p99 / maximo del ocupado (regla: ningun tiron nuevo).
+// [medir-fases] y [sombras-cascadas] dan tambien una linea por ventana. Al salir no se restaura nada: el juego vuelve a leer
+// settings.ini en el siguiente arranque. No toca los ajustes del port.
+// Ejemplo: KYTY_CONVAR_AB=base,sunShadowMaxDistance:100|r_forceViewportHeightForPixelSizeCalc:720|base,...
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <iterator>
+#include <string>
+#include <vector>
+#ifdef _MSC_VER
+#include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
+
+#include "loader/demonsSoulsWarp.h"
+#include "local/ab-interruptores.h"
+#include "local/blackbox.h"
+#include "local/local-platform.h"
+#include "local/medir-fases.h"
+
+namespace ConvarAb {
+
+constexpr int Windows = 16; // (lados de medir-fases 3..18)
+constexpr int Cycles  = 32;
+constexpr int Bins    = 256; // ocupado en pasos de 0,25 ms hasta 64 ms
+
+struct Switch {
+	std::atomic<int>* slot  = nullptr;
+	int               value = 0;
+	std::string       name;
+};
+struct Window {
+	std::vector<std::string> cmds;
+	std::vector<Switch>      switches;
+	std::string              text;
+	bool                     base = false;
+};
+struct Rec { // una ventana en un ciclo
+	uint32_t frames = 0, over33 = 0;
+	double   cpu = 0, busy = 0, busy_p99 = 0, busy_max = 0, frame_max = 0, draws = 0, dispatches = 0;
+};
+struct State {
+	std::vector<Window>                   windows;
+	std::vector<std::atomic<int>*>        all_switches;
+	int                                   seg = 10, asiento = 2, inicio = 30;
+	bool                                  started = false;
+	std::chrono::steady_clock::time_point t0 {}, window_start {}, last_flip {};
+	int                                   current = -1, cycle = 0;
+	size_t                                next    = 0; // la siguiente orden de la ventana actual
+	uint32_t                              flips   = 0;
+	bool                                  counting = false;
+	// acumulado de la ventana en curso (solo fotogramas contados)
+	uint32_t frames = 0, over33 = 0;
+	double   cpu = 0, busy = 0, busy_max = 0, frame_max = 0;
+	uint32_t hist[Bins] {};
+	uint64_t calls0[MedirFases::Kinds] {};
+	uint64_t last_cycles = 0;
+	int64_t  last_idle   = 0;
+	Rec      rec[Windows][Cycles] {};
+	bool     have[Windows][Cycles] {};
+	// TSC -> ns (de CurrentThreadCycles, que en Windows cuenta en ticks del TSC)
+	uint64_t                              tsc0 = 0;
+	std::chrono::steady_clock::time_point clk0 {};
+};
+inline State g_state; // (hilo de render solo)
+
+inline int EnvInt(const char* name, int def, int lo, int hi) {
+	const char* v = std::getenv(name);
+	if (v == nullptr || *v == '\0') return def;
+	return std::clamp(std::atoi(v), lo, hi);
+}
+
+[[nodiscard]] inline bool On() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CONVAR_AB");
+		if (v == nullptr || *v == '\0') return false;
+		auto&       s = g_state;
+		std::string text(v);
+		size_t      at = 0;
+		s.seg     = EnvInt("KYTY_CONVAR_AB_SEG", 10, 4, 120);
+		s.asiento = EnvInt("KYTY_CONVAR_AB_ASIENTO", 2, 0, s.seg - 2);
+		s.inicio  = EnvInt("KYTY_CONVAR_AB_INICIO", 30, 0, 600);
+		while (at <= text.size() && static_cast<int>(s.windows.size()) < Windows) {
+			const size_t      end = std::min(text.find('|', at), text.size());
+			Window            w;
+			const std::string window = text.substr(at, end - at);
+			w.text                   = window;
+			for (size_t a = 0; a <= window.size();) {
+				const size_t b    = std::min(window.find(',', a), window.size());
+				std::string  item = window.substr(a, b - a);
+				a                 = b + 1;
+				while (!item.empty() && item.front() == ' ') item.erase(item.begin());
+				while (!item.empty() && item.back() == ' ') item.pop_back();
+				if (item.empty()) continue;
+				if (item == "base") {
+					w.base = true;
+				} else if (const size_t e = item.find('='); item.rfind("KYTY_", 0) == 0 && e != std::string::npos) {
+					Switch sw;
+					sw.slot  = AbInterruptores::Register(item.data(), e);
+					sw.value = std::atoi(item.c_str() + e + 1);
+					sw.name  = item.substr(0, e);
+					if (sw.slot != nullptr) {
+						w.switches.push_back(sw);
+						if (std::find(s.all_switches.begin(), s.all_switches.end(), sw.slot) == s.all_switches.end())
+							s.all_switches.push_back(sw.slot);
+					}
+				} else if (const size_t c = item.find(':'); c != std::string::npos && c > 0) {
+					w.cmds.push_back("+" + item.substr(0, c) + " " + item.substr(c + 1));
+				}
+			}
+			if (!w.cmds.empty() || !w.switches.empty() || w.base) s.windows.push_back(std::move(w));
+			at = end + 1;
+		}
+		if (std::none_of(s.windows.begin(), s.windows.end(), [](const Window& w) { return w.base; }) && !s.windows.empty())
+			s.windows[0].base = true;
+		AbInterruptores::g_ready.store(true, std::memory_order_release);
+		std::printf("[convar-ab] KYTY_CONVAR_AB: %zu ventanas de %d s en ciclo (las %d primeras de cada una no cuentan); empieza "
+		            "tras %d s seguidos de vista 3D\n",
+		            s.windows.size(), s.seg, s.asiento, s.inicio);
+		for (size_t i = 0; i < s.windows.size(); ++i) {
+			std::printf("[convar-ab]  ventana %zu%s:", i, s.windows[i].base ? " (BASE)" : "");
+			for (const auto& c: s.windows[i].cmds) std::printf(" \"%s\"", c.c_str());
+			for (const auto& sw: s.windows[i].switches)
+				std::printf(" %s=%d", sw.name.c_str(), sw.value);
+			std::printf("\n");
+		}
+		std::fflush(stdout);
+		return s.windows.size() >= 2;
+	}();
+	return on;
+}
+
+inline double Percentile(const uint32_t* hist, uint32_t total, double q) {
+	if (total == 0) return 0.0;
+	const auto want = static_cast<uint32_t>(std::ceil(q * total));
+	uint32_t   sum  = 0;
+	for (int i = 0; i < Bins; ++i) {
+		sum += hist[i];
+		if (sum >= want) return (i + 1) * 0.25;
+	}
+	return Bins * 0.25;
+}
+
+// Cierra la ventana en curso: su linea y su registro.
+inline void CloseWindow() {
+	auto& s = g_state;
+	if (!s.counting || s.current < 0 || s.frames == 0) return;
+	const double n = s.frames;
+	Rec          r;
+	r.frames    = s.frames;
+	r.over33    = s.over33;
+	r.cpu       = s.cpu / n;
+	r.busy      = s.busy / n;
+	r.busy_p99  = Percentile(s.hist, s.frames, 0.99);
+	r.busy_max  = s.busy_max;
+	r.frame_max = s.frame_max;
+	r.draws      = static_cast<double>(MedirFases::g_calls_total[MedirFases::KDraw].load(std::memory_order_relaxed) - s.calls0[0]) *
+	               MedirFases::Sample / n;
+	r.dispatches = static_cast<double>(MedirFases::g_calls_total[MedirFases::KDispatch].load(std::memory_order_relaxed) - s.calls0[1]) *
+	               MedirFases::Sample / n;
+	const int c = s.cycle % Cycles;
+	s.rec[s.current][c]  = r;
+	s.have[s.current][c] = true;
+	std::printf("[convar-ab] ventana %d ciclo %d%s: %u fot, cpu %.2f ms/fot, ocupado %.2f ms (p99 %.2f, max %.2f), fotograma max "
+	            "%.1f ms, >33 ms %u; draws %.0f/fot dispatches %.0f/fot\n",
+	            s.current, s.cycle, s.windows[static_cast<size_t>(s.current)].base ? " (BASE)" : "", r.frames, r.cpu, r.busy, r.busy_p99,
+	            r.busy_max, r.frame_max, r.over33, r.draws, r.dispatches);
+	std::fflush(stdout);
+}
+
+// RESUMEN al cerrar un ciclo: cada ventana contra sus bases vecinas (anterior y siguiente en el orden), ciclo a ciclo.
+inline void Summary() {
+	auto&     s  = g_state;
+	const int nw = static_cast<int>(s.windows.size());
+	const int nc = std::min(s.cycle + 1, Cycles);
+	std::printf("[convar-ab] RESUMEN tras %d ciclo(s) (cada ventana frente a sus bases vecinas del mismo ciclo; - = gana)\n", nc);
+	for (int w = 0; w < nw; ++w) {
+		if (s.windows[static_cast<size_t>(w)].base) continue;
+		double sum_d = 0, sum_p99 = 0, sum_max = 0, sum_cpu = 0, sum_ref = 0;
+		int    used = 0, moved = 0;
+		char   per[512];
+		int    at = 0;
+		per[0]    = '\0';
+		for (int c = 0; c < nc; ++c) {
+			if (!s.have[w][c]) continue;
+			// base anterior y siguiente (en el orden del ciclo; la siguiente puede ser del ciclo de despues)
+			const Rec* refs[2] {};
+			for (int k = 1; k < nw && refs[0] == nullptr; ++k) {
+				int wi = w - k, ci = c;
+				if (wi < 0) wi += nw, --ci;
+				if (ci < 0) break;
+				if (s.windows[static_cast<size_t>(wi)].base) refs[0] = s.have[wi][ci] ? &s.rec[wi][ci] : nullptr;
+				if (s.windows[static_cast<size_t>(wi)].base) break;
+			}
+			for (int k = 1; k < nw && refs[1] == nullptr; ++k) {
+				int wi = w + k, ci = c;
+				if (wi >= nw) wi -= nw, ++ci;
+				if (ci >= nc) break;
+				if (s.windows[static_cast<size_t>(wi)].base) refs[1] = s.have[wi][ci] ? &s.rec[wi][ci] : nullptr;
+				if (s.windows[static_cast<size_t>(wi)].base) break;
+			}
+			double ref_cpu = 0, ref_p99 = 0, ref_max = 0, ref_draws = 0;
+			int    nref = 0;
+			for (const Rec* r: refs)
+				if (r != nullptr) ref_cpu += r->cpu, ref_p99 += r->busy_p99, ref_max += r->busy_max, ref_draws += r->draws, ++nref;
+			if (nref == 0) continue;
+			ref_cpu /= nref, ref_p99 /= nref, ref_max /= nref, ref_draws /= nref;
+			// escena movida: las dos bases difieren en draws mas de un 5 %
+			const bool bad = nref == 2 && refs[0]->draws > 0 && std::fabs(refs[0]->draws - refs[1]->draws) > 0.05 * refs[0]->draws;
+			const Rec& r   = s.rec[w][c];
+			if (at < static_cast<int>(sizeof(per)))
+				at += std::snprintf(per + at, sizeof(per) - static_cast<size_t>(at), " %+.2f%s", r.cpu - ref_cpu, bad ? "(movido)" : "");
+			if (bad) {
+				++moved;
+				continue;
+			}
+			sum_d += r.cpu - ref_cpu;
+			sum_p99 += r.busy_p99 - ref_p99;
+			sum_max += r.busy_max - ref_max;
+			sum_cpu += r.cpu;
+			sum_ref += ref_cpu;
+			++used;
+		}
+		if (used == 0) {
+			std::printf("[convar-ab]  ventana %d: sin datos validos (ciclos:%s) | %s\n", w, per, s.windows[static_cast<size_t>(w)].text.c_str());
+			continue;
+		}
+		std::printf("[convar-ab]  ventana %d: cpu %+.2f ms/fot (%.2f frente a %.2f; por ciclo:%s), ocupado p99 %+.2f max %+.2f ms "
+		            "(%d ciclos validos, %d con la escena movida) | %s\n",
+		            w, sum_d / used, sum_cpu / used, sum_ref / used, per, sum_p99 / used, sum_max / used, used, moved,
+		            s.windows[static_cast<size_t>(w)].text.c_str());
+	}
+	std::fflush(stdout);
+}
+
+// Cada flip, hilo de render. `idle_ns`: espera acumulada del hilo de render por trabajo del juego (LiveControl). Apagado: una carga.
+inline void OnFlip(int64_t idle_ns) {
+	if (!On()) return;
+	auto&      s   = g_state;
+	const auto now = std::chrono::steady_clock::now();
+	const bool scene = Blackbox::g_scene_frame.load(std::memory_order_relaxed) == 1 && !Blackbox::g_paused.load(std::memory_order_relaxed);
+	const uint64_t cycles = LocalPlatform::CurrentThreadCycles();
+	if (s.tsc0 == 0) s.tsc0 = __rdtsc(), s.clk0 = now;
+	const double frame_ms = s.last_flip == std::chrono::steady_clock::time_point {}
+	                            ? 0.0
+	                            : std::chrono::duration<double, std::milli>(now - s.last_flip).count();
+	const double idle_ms = s.last_idle != 0 ? static_cast<double>(idle_ns - s.last_idle) / 1e6 : 0.0;
+	const uint64_t tsc   = __rdtsc();
+	const double   ns_tick = tsc > s.tsc0 ? std::chrono::duration<double, std::nano>(now - s.clk0).count() / static_cast<double>(tsc - s.tsc0) : 0.0;
+	const double   cpu_ms  = s.last_cycles != 0 && cycles > s.last_cycles ? static_cast<double>(cycles - s.last_cycles) * ns_tick / 1e6 : 0.0;
+	s.last_flip   = now;
+	s.last_idle   = idle_ns;
+	s.last_cycles = cycles;
+
+	if (!s.started) {
+		const int64_t since = Blackbox::g_scene_frame_since.load(std::memory_order_relaxed);
+		if (!scene || since == 0 || Blackbox::NowNs() - since < static_cast<int64_t>(s.inicio) * 1'000'000'000ll) return;
+		s.started = true;
+		s.t0      = now;
+		std::printf("[convar-ab] empieza el ciclo (%d s seguidos de vista 3D)\n", s.inicio);
+		std::fflush(stdout);
+	}
+	const auto secs   = std::chrono::duration_cast<std::chrono::seconds>(now - s.t0).count();
+	const auto nw     = static_cast<long long>(s.windows.size());
+	const int  want   = static_cast<int>((secs / s.seg) % nw);
+	const int  cycle  = static_cast<int>(secs / s.seg / nw);
+	if (want != s.current) {
+		CloseWindow();
+		if (s.current == static_cast<int>(nw) - 1) Summary();
+		s.current  = want;
+		s.cycle    = cycle;
+		s.next     = 0;
+		s.flips    = 0;
+		s.counting = false;
+		s.window_start = now;
+		const auto& w  = s.windows[static_cast<size_t>(want)];
+		for (auto* slot: s.all_switches) {
+			int v = 0;
+			for (const auto& sw: w.switches)
+				if (sw.slot == slot) v = sw.value;
+			slot->store(v, std::memory_order_relaxed);
+		}
+		MedirFases::g_bda_side.store(MedirFases::Asiento, std::memory_order_relaxed);
+		std::printf("[convar-ab] ventana %d (segundo %lld, ciclo %d)%s\n", want, static_cast<long long>(secs), cycle, w.base ? " BASE" : "");
+		std::fflush(stdout);
+	}
+	const auto& cmds = s.windows[static_cast<size_t>(s.current)].cmds;
+	if (s.next < cmds.size()) {
+		if ((s.flips++ % 3u) == 0) {
+			const bool ok = Loader::DemonsSoulsWarp::QueueCommand(cmds[s.next]);
+			if (!ok) std::printf("[convar-ab]  orden \"%s\" NO se pudo (otra version del juego)\n", cmds[s.next].c_str());
+			++s.next;
+		}
+		return;
+	}
+	if (!s.counting) {
+		if (now - s.window_start < std::chrono::seconds(s.asiento)) return;
+		s.counting = true;
+		s.frames = s.over33 = 0;
+		s.cpu = s.busy = s.busy_max = s.frame_max = 0;
+		std::fill(std::begin(s.hist), std::end(s.hist), 0u);
+		s.calls0[0] = MedirFases::g_calls_total[MedirFases::KDraw].load(std::memory_order_relaxed);
+		s.calls0[1] = MedirFases::g_calls_total[MedirFases::KDispatch].load(std::memory_order_relaxed);
+		MedirFases::g_bda_side.store(3 + s.current, std::memory_order_relaxed);
+		return; // (este fotograma empezo en el asiento)
+	}
+	if (!scene || frame_ms <= 0.0 || frame_ms > 1000.0) return;
+	const double busy = std::max(0.0, frame_ms - idle_ms);
+	++s.frames;
+	s.cpu += cpu_ms;
+	s.busy += busy;
+	s.busy_max  = std::max(s.busy_max, busy);
+	s.frame_max = std::max(s.frame_max, frame_ms);
+	if (frame_ms > 33.4) ++s.over33;
+	++s.hist[std::min(Bins - 1, static_cast<int>(busy / 0.25))];
+}
+
+} // namespace ConvarAb

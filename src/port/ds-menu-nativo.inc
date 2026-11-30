@@ -25,8 +25,8 @@
 // Plausible() check is reused), bool slots r_enableSpotShadows +0xf0, r_contactShadowsEnabled +0x91, fog_enable +0x8e0,
 // r_bloomEnable +0xa50, r_vignetteEnable +0xa70. A value chosen here is written again whenever the game puts its own back
 // (an area load), and kept in settings.ini (ajustes_juego, the launcher's "Ajustes del juego") for the next start.
-// Resolution, upscaler, DLSS model and frame generation mode: saved, applied at the next start (the port has no swapchain /
-// render-target rebuild); sharpness, fps cap and the fixed DLSS-G multiplier: live (ApplyLive / PortLive).
+// Every row chosen is saved in settings.ini at APLICAR (the launcher's keys, "[menu-nativo] guardado en settings.ini:")
+// and the rows come up at the next start with settings.ini's values (S's saved-profile values set to them).
 
 namespace MenuNativo {
 
@@ -528,18 +528,27 @@ struct NRow {
 	int           pending      = -1; // a value chosen in the menu, applied at "Aplicar cambios"
 	bool          absent       = false; // (reescalado-vivo 4) not in S at a read since S was found
 };
-// (menu-nativo-ui) Resolución 3D: the game's own render target rebuild (Loader::DemonsSoulsRenderSize::SetRenderHeightLive).
-const Choice kRes3d[] = {{"720", "720p"}, {"900", "900p"}, {"1080", "1080p"}, {"1260", "1260p"}, {"1440", "1440p"},
-                         {"1620", "1620p"}, {"1800", "1800p"}, {"2160", "2160p"}};
+// (pantalla 1) The player's request: "La Resolución 3D es el reescalado; lo que quiero es la RESOLUCIÓN DE PANTALLA".
+// The 3D comes ONLY from Calidad del reescalado (the launcher's LauncherRenderHeight over the output); the row
+// Resolución 3D and Calidad's "Personalizada" are gone. Resolución de pantalla = the launcher's "Resolución" (settings.ini
+// resolution= / width x height, ResolutionChoices: the monitor's modes), the output the game, the swapchain and the
+// presenter are made at (KYTY_OUTPUT_HEIGHT). Not live: the output size is put into the game's code at start
+// (demonsSoulsRenderSize.cpp InstallOutputSize: SuperResolution::InitContext's 3840x2160 and the video settings' fixed
+// pair, patterns found once) and the window / swapchain is made at it (window.cpp OutputDisplayMode). (menu-simple,
+// 11-30, el usuario) The row is shown LOCKED at the one in use (a single choice) and changed in the launcher; the live
+// output change (DemonsSoulsRenderSize::SetOutputSizeLive) is not used. Its choice is built at InstallNative.
+std::vector<std::string> g_screen_ids, g_screen_labels;
+std::vector<Choice>      g_screen_choices;
+std::string              g_screen_pending; // (the resolution saved for the next start, "" none)
 // (menu-nativo-ui) Calidad del reescalado: the upscaler's ratio (the launcher's presets), i.e. the 3D at the display's
 // height over it, through the same live render size change (XeSS remakes its context when the render size changes,
 // xess-sr.cpp; FSR 4 its depth target, fsr4-sr.cpp; DLSS takes the sizes every frame through Streamline).
-// (menu-aplicar 3) "Personalizada": what the row shows when the 3D was set by hand in Resolución 3D (no preset gives
-// that height); choosing it applies nothing. Calidad is a preset that FIXES the Resolución 3D (its row is set to it).
+// (pantalla 1) Calidad alone sets the 3D (no "Personalizada": a saved index 6 is clamped to the last choice).
 const Choice kSrQuality[] = {{"1.0", "Nativa (AA)"}, {"1.3", "Ultra calidad"}, {"1.5", "Calidad"}, {"1.72", "Equilibrado"},
-                             {"2.0", "Rendimiento"}, {"3.0", "Ultra rendimiento"}, {"pers", "Personalizada"}};
-constexpr int kSrCustom = 6; // (kSrQuality's "pers")
+                             {"2.0", "Rendimiento"}, {"3.0", "Ultra rendimiento"}};
 uint32_t SrDisplayHeight() {
+	// (pantalla-vivo) the game's frame after its upscaler when the launcher set it (and as the menu changed it live)
+	if (const uint32_t g = Loader::DemonsSoulsRenderSize::GameOutputHeight(); g != 0) return g;
 	const uint32_t d = Loader::DemonsSoulsRenderSize::g_lod_display_height;
 	return d != 0 ? d : 2160u;
 }
@@ -572,8 +581,9 @@ const Choice kFgFija[]  = {{"fija", "x2 (fija: Equipo modesto)"}};
 const Choice kFgDlss[]  = {{"0", "Apagada"}, {"1", "DLSS x2"}, {"2", "DLSS x3"}, {"3", "DLSS x4"}};
 const Choice kFgOnOff[] = {{"0", "Apagada"}, {"1", "Encendida"}};
 // (reescalado-vivo 4) Sin FG lanzada: el tipo y modo para el proximo inicio (framegen= de settings.ini, las claves del lanzador).
-const Choice kFgNueva[] = {{"sin-fg", "Apagada"}, {"amd-x2", "AMD x2 (al reiniciar)"}, {"dlss-x2", "DLSS x2 (al reiniciar)"},
-                           {"dlss-x3", "DLSS x3 (al reiniciar)"}, {"dlss-x4", "DLSS x4 (al reiniciar)"}};
+// (menu-simple, 11-30, el usuario) Sin FG lanzada no se puede encender al momento (la swapchain de DLSS-G / el contexto de
+// AMD se crean al arrancar): la fila se ve BLOQUEADA en "Apagada" (una sola opcion); se elige en el lanzador.
+const Choice kFgNueva[] = {{"sin-fg", "Apagada"}};
 std::string FgLaunched() { // (lo que BuildLaunch lanzo de verdad)
 	const Settings& l = g_rt.launched;
 	if (FixedFg(l) || l.equipo_modesto) return "amd-x2";
@@ -597,15 +607,17 @@ std::chrono::steady_clock::time_point g_res_last {};
 double g_res_worst = 0.0;
 NRow g_nrows[] = {
     {"APLICAR", "< APLICAR CAMBIOS > (pulsa izquierda/derecha)", "Pulsa izquierda o derecha en esta fila: aplica de una vez los cambios de esta pestaña, en el orden del lanzador. (Este menú del juego no deja hacer un botón de pulsar X: el juego no avisa al port de esa pulsación.)", kAplicar, 2, nullptr, nullptr, -1, 'a'},
+    {"PANTALLA", "Resolución de pantalla", "Resolución de salida en uso. Se cambia en el lanzador del juego (aquí solo se ve).", nullptr, 0, nullptr, nullptr, -1, 's'},
     {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
     {"MODELODLSS", "Modelo DLSS", "auto, K = DLSS 4, L y M = DLSS 4.5 (solo con DLSS). Al momento. SOLO IMAGEN (GPU): no sube FPS.", kDlssPresets, kDlssPresetCount, &Settings::dlss_preset, nullptr, -1, 'p'},
-    {"FRAMEGEN", "Frame generation", "Apagar / encender la generación de fotogramas y su multiplicador. Al momento (la que se lanzó). Sube los FPS que ves aunque el procesador vaya al límite, no los del juego.", kFgOnOff, 2, nullptr, nullptr, -1, 'g'},
-    {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS. Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kSrQuality, 7, nullptr, nullptr, -1, 'q'},
-    {"RES3D", "Resolución 3D", "Altura a la que se dibuja el 3D (el reescalado la sube a tu pantalla). Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kRes3d, 8, nullptr, nullptr, -1, 'r'},
+    {"FRAMEGEN", "Frame generation", "Apagar / encender la generación de fotogramas y su multiplicador, al momento. Si el juego arrancó sin frame generation, se elige en el lanzador (aquí solo se ve). Sube los FPS que ves aunque el procesador vaya al límite, no los del juego.", kFgOnOff, 2, nullptr, nullptr, -1, 'g'},
+    {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS: fija la resolución 3D sobre tu Resolución de pantalla. Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
     {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco). SOLO IMAGEN / memoria de vídeo: no sube FPS.", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
-    {"SOMBRAS", "Sombras", "SUBE FPS (menos pasadas de sombra en el procesador). Al momento: cascadas del sol (Bajo = 1, se van las sombras lejanas; Muy bajo = 0, sin sombras del sol), sombras de focos, de contacto y de ambiente. El alcance en metros: al cargar otra zona o al reiniciar.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
-    {"DISTANCIA", "Distancia", "SUBE FPS si el procesador va justo. Al momento: los modelos lejanos pasan antes a versiones simples (Bajo = como una imagen de 480 líneas: lo lejano pierde detalle a la vista).", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
-    {"DETALLE", "Detalle", "SUBE FPS (cascadas de sombra). Al momento: cascadas, iluminación de entorno y relieve. El alcance de las sombras en metros: al cargar otra zona o al reiniciar.", kDetails, kDetailCount, &Settings::detail, nullptr, -1, 'c'},
+    {"SOMBRAS", "Sombras cercanas", "Las 2 cascadas cercanas del sol (Máximo = las del juego: hasta 6,5 y 20 m; Bajo: 4 y 12 m, sin sombras de focos ni de ambiente; Muy bajo: casi sin sombras). Al momento. Lo lejano va en Sombras lejanas.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
+    {"SOMBRASLEJ", "Sombras lejanas", "Hasta dónde llegan las sombras del sol (cascadas 2 y 3). De serie: 60 y 250 m. Extremo 160 / 700 m, Ultra 100 / 400, Alto 60 / 250, Medio 45 / 160, Bajo 35 / 100, Muy bajo 30 / 60 (más FPS: menos objetos en las cascadas lejanas). Al momento.", kShadowFarLevels, kShadowFarLevelCount, &Settings::shadows_far, nullptr, -1, 'c'},
+    {"DISTANCIA", "Distancia de dibujado cercana", "SUBE FPS si el procesador va justo. Al momento: el detalle de los modelos (LOD); a menos nivel pasan antes a versiones simples (Bajo = como una imagen de 480 líneas). Lo lejano va en Distancia de dibujado lejana.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
+    {"DISTANCIALEJ", "Distancia de dibujado lejana", "Cuánto tardan en desaparecer los objetos lejanos (franja de fundido). De serie: 15 m. Extremo 60, Ultra 35, Alto 15, Medio 10, Bajo 6 (más FPS: menos objetos lejanos). Al momento. Manda sobre Desvanecimiento.", kFarLevels, kFarLevelCount, &Settings::draw_far, nullptr, -1, 'c'},
+    {"DETALLE", "Detalle", "SUBE FPS (cascadas de sombra). Al momento: cascadas, iluminación de entorno y relieve. El alcance de las sombras va en Sombras cercanas y lejanas.", kDetails, kDetailCount, &Settings::detail, nullptr, -1, 'c'},
     {"REFLEJOS", "Reflejos", "Reflejos del propio juego. Al momento. SOLO IMAGEN (GPU): no sube FPS si el procesador va al límite.", kReflections, kReflectionCount, &Settings::reflections, nullptr, -1, 'c'},
     {"IBL", "Iluminación IBL", "Resolución de la iluminación de entorno. Al momento. SOLO IMAGEN (GPU): no sube FPS si el procesador va al límite.", kIbl, kIblCount, &Settings::ibl, nullptr, -1, 'c'},
     {"TESELADO", "Teselado", "Relieve por teselado de suelos y muros. Al momento. SOLO IMAGEN (GPU): no sube FPS si el procesador va al límite.", kTess, kTessCount, &Settings::tess, nullptr, -1, 'c'},
@@ -634,6 +646,9 @@ NRow g_nrows[] = {
 // +0xc6c fade (FUN_00a1f600 at 0xa1f6c5), +0x968/+0x994/+0x998 tessellation (FUN_00a2a8a0). +0xd8 sunShadowMaxDistance and
 // +0xdc..+0xe8 the cascade distances: no reader through [pass+0x68] nor through q[eboot+0x26d22f0] (553 uses), nor
 // indexed: not proven live, so the menu says "al cargar otra zona o al reiniciar" for the range in metres.
+// (sombras-lejanas) They ARE read every frame, through the view: FUN_009e15c0 (from FUN_00ab1acb at 0xab1c80) reads
+// [param_2+0x68]+0xd8 and +0xdc..+0xe8 for the 4 cascade ends (ds-settings.cpp SunCascades); the fixed line below now holds
+// the game's own values (render-config init FUN_00944bc0: 250 / 2.6 / 8 / 24 / 100 / 900).
 // Nothing is written until one of these rows changes in the game's menu; then the whole set is kept (written again
 // when the game puts its own values back at an area load).
 struct Cv {
@@ -658,30 +673,110 @@ constexpr Cv kCvs[] = {
 };
 constexpr uint32_t kCvBlock = 0xc80; // (r_fadeOutInstanceOverDistance +0xc6c is the last)
 
+// (pantalla 1, "bajo las sombras, las vuelvo a poner arriba, desaparecen y nunca más regresan") Log 20261130-060315-726:
+// Muy bajo wrote cascades 0, sunShadow* 5 (+0xd8..+0xe8), contact / ambient off; Máximo ("las del juego") puts nothing
+// of its own, so only what the old fixed line had came back (cascades 2, 250 / 40 / 250): sunShadowCascadeDistance2 / 3
+// stayed at 5, and that line was not even the game's (the first APLICAR of the session already wrote
+// sunShadowCascadeDistance0=40 / 1=250 and r_forceViewportHeightForPixelSizeCalc=-1 over different values).
+// [Ghidra] Each convar's registration gives its range, not a default: FUN_00431500(0x2f2dfb8, "r_virtualGeometry
+// NumShadowCascades", cfg+0xa00, min 0, max 4) in FUN_0095c140; FUN_009260b0(0x2f1d380..0x2f1d880, "sunShadowMax /
+// CascadeDistance0..3 / LightDistance", cfg+0xd8..+0xec, min 0, max 0x447a0000 = 1000.0) in FUN_00944dc0; the values are
+// the render-config object's (renderconfig_ps5_*.txt sets only cascades=2, IBL and tessellation). The cascades are read
+// every frame (FUN_00a54c10: [pass+0x68]+0xa00, "uVar5 + 2" cascade cameras), so 0 -> 2 is taken at once (inside 0..4).
+// So the game's own values are READ: every slot of kCvs once, at the first read of the render-config object (before the
+// port writes anything; CvApply waits for it). A slot the launch line did not set (CvLayers of the launched settings)
+// holds the game's own value; one it set takes the fixed line below (else the value at start, logged). That base is
+// under EVERY level, so each level writes every convar any level touches: going up or down ends in exactly the state of
+// the levels chosen, whatever the one before.
+std::array<uint8_t, kCvBlock> g_boot {};
+bool                          g_boot_ok = false;
+
+std::string SlotText(const Cv& c, const uint8_t* block) {
+	if (c.type == 'b') return block[c.off] != 0 ? "true" : "false";
+	if (c.type == 'i') {
+		int32_t v = 0;
+		std::memcpy(&v, block + c.off, 4);
+		return std::to_string(v);
+	}
+	float f = 0.0f;
+	std::memcpy(&f, block + c.off, 4);
+	char b[32];
+	std::snprintf(b, sizeof(b), "%.9g", static_cast<double>(f));
+	return b;
+}
+
+void CvAddLine(std::map<std::string, std::string>* t, const std::string& line) { // "a=1;b=2"
+	size_t at = 0;
+	while (at < line.size()) {
+		const size_t end = std::min(line.find(';', at), line.size());
+		const auto   kv  = line.substr(at, end - at);
+		if (const auto eq = kv.find('='); eq != std::string::npos) (*t)[kv.substr(0, eq)] = kv.substr(eq + 1);
+		at = end + 1;
+	}
+}
+
+// What the levels of `s` put (the launcher's own table, ds-settings.cpp LevelConvarsMain / LevelConvarsExtra /
+// GameSettingsConvars, in its order: what comes later wins).
+std::map<std::string, std::string> CvLayers(const Settings& s) {
+	std::map<std::string, std::string> t;
+	CvAddLine(&t, LevelConvarsMain(s));
+	CvAddLine(&t, LevelConvarsExtra(s, SrDisplayHeight() >= 2160));
+	CvAddLine(&t, GameSettingsConvars(s));
+	return t;
+}
+
+// Once, before any write of the port: the render-config object as the game (and the launch line) left it.
+void TakeBootSnapshot() {
+	if (g_boot_ok) return;
+	uint64_t cfg = 0;
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(&cfg, reinterpret_cast<const void*>(Libs::Graphics::FrameGen::Rtx1::Detail::ConfigPointer), 8) ||
+	    cfg < 0x10000 || !Libs::LibKernel::Memory::NativeGuardedRead(g_boot.data(), reinterpret_cast<const void*>(cfg), g_boot.size()) ||
+	    !Libs::Graphics::FrameGen::Rtx1::Detail::Plausible(g_boot.data()))
+		return;
+	g_boot_ok         = true;
+	const auto launch = CvLayers(g_rt.launched);
+	std::string own, set;
+	for (const auto& c: kCvs) (launch.count(c.name) != 0 ? set : own) += std::string(" ") + c.name + "=" + SlotText(c, g_boot.data());
+	std::printf("[menu-nativo] valores del juego leidos al arrancar (objeto 0x%llx, antes de escribir nada): de fabrica:%s | puestos por el "
+	            "lanzador:%s\n",
+	            static_cast<unsigned long long>(cfg), own.empty() ? " -" : own.c_str(), set.empty() ? " -" : set.c_str());
+	std::fflush(stdout);
+}
+
 std::map<std::string, std::string> CvTargets(const Settings& s) {
 	std::map<std::string, std::string> t;
-	const auto add = [&](const std::string& line) { // "a=1;b=2"
-		size_t at = 0;
-		while (at < line.size()) {
-			const size_t end = std::min(line.find(';', at), line.size());
-			const auto   kv  = line.substr(at, end - at);
-			if (const auto eq = kv.find('='); eq != std::string::npos) t[kv.substr(0, eq)] = kv.substr(eq + 1);
-			at = end + 1;
+	// The fixed values for a slot the launch line set (the game's own value is then not readable): the release's
+	// "de serie" levels (ds-settings.cpp kGameSettings notes).
+	std::map<std::string, std::string> fixed;
+	CvAddLine(&fixed, "r_ssrEnableOverrides=false;r_fadeOutInstanceOverDistance=15;r_aaSharpenStrengthStatic=2.5;r_aaSharpenStrengthMotion=2.5;"
+	                  "r_aaHistorySharpeningStrength=0.8;r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=250;sunShadowCascadeDistance0=2.6;"
+	                  "sunShadowCascadeDistance1=8;sunShadowCascadeDistance2=24;sunShadowCascadeDistance3=100;sunShadowLightDistance=900;"
+	                  "r_contactShadowsEnabled=true;r_enableAmbientShadowing=true;r_forceViewportHeightForPixelSizeCalc=-1;"
+	                  "r_enableSpotShadows=true;r_tessellationEnable=true;r_tessellationDisplacementScale=1.0");
+	static std::set<std::string> told;
+	if (g_boot_ok) {
+		const auto launch = CvLayers(g_rt.launched);
+		for (const auto& c: kCvs) {
+			if (launch.count(c.name) == 0) {
+				t[c.name] = SlotText(c, g_boot.data()); // (the game's own)
+			} else if (const auto f = fixed.find(c.name); f != fixed.end()) {
+				t[c.name] = f->second;
+			} else {
+				t[c.name] = SlotText(c, g_boot.data()); // (no value of the game known: the one at start)
+				if (told.insert(c.name).second) {
+					std::printf("[menu-nativo] %s: el lanzador lo puso al arrancar y no hay valor de fabrica conocido; base = el del arranque (%s)\n",
+					            c.name, t[c.name].c_str());
+					std::fflush(stdout);
+				}
+			}
 		}
-	};
-	// The game's own values ("de serie" levels; the factory ones in ds-settings.cpp's kGameSettings notes).
-	add("r_ssrEnableOverrides=false;r_fadeOutInstanceOverDistance=15;r_aaSharpenStrengthStatic=2.5;r_aaSharpenStrengthMotion=2.5;"
-	    "r_aaHistorySharpeningStrength=0.8;r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=250;sunShadowCascadeDistance0=40;"
-	    "sunShadowCascadeDistance1=250;r_contactShadowsEnabled=true;r_enableAmbientShadowing=true;r_forceViewportHeightForPixelSizeCalc=-1");
-	// (reescalado-vivo 5) Lo mismo que el lanzador, de la misma tabla (ds-settings.cpp LevelConvarsMain /
-	// LevelConvarsExtra / GameSettingsConvars, en su orden: lo de despues gana); los valores de fabrica de arriba solo
-	// devuelven lo que un nivel no pone (al pasar en vivo de un nivel que si lo pone a otro que no).
-	add("r_enableSpotShadows=true;r_tessellationEnable=true;r_tessellationDisplacementScale=1.0");
-	add(LevelConvarsMain(s));
-	add(LevelConvarsExtra(s, SrDisplayHeight() >= 2160));
-	add(GameSettingsConvars(s));
-	// (the slot is the enum: EIBLResolution Full 0, HalfResX 1, HalfResY 2, HalfResXAndY 3 [Ghidra FUN_00950960])
-	if (auto it = t.find("r_iblResolution"); it != t.end())
+	} else {
+		t = fixed;
+	}
+	for (const auto& [k, v]: CvLayers(s)) t[k] = v;
+	// (the slot is the enum: EIBLResolution Full 0, HalfResX 1, HalfResY 2, HalfResXAndY 3 [Ghidra FUN_00950960]; a base
+	// read from the slot is already its number)
+	if (auto it = t.find("r_iblResolution"); it != t.end() && !it->second.empty() && (it->second[0] < '0' || it->second[0] > '9'))
 		it->second = it->second == "Full" ? "0" : it->second == "HalfResY" ? "2" : it->second == "HalfResXAndY" ? "3" : "1";
 	return t;
 }
@@ -766,7 +861,7 @@ std::atomic<bool> g_cv_posted {false}; // a batch waits for the game thread (not
 
 // Present thread (NativeTick, every 250 ms once active): every slot to its target; the game's reset is set again.
 void CvApply(bool log_all) {
-	if (!g_cv_active || g_cv_posted.load()) return;
+	if (!g_cv_active || !g_boot_ok || g_cv_posted.load()) return; // (pantalla 1: never before the game's values are read)
 	uint64_t cfg = 0;
 	if (!Libs::LibKernel::Memory::NativeGuardedRead(&cfg, reinterpret_cast<const void*>(Libs::Graphics::FrameGen::Rtx1::Detail::ConfigPointer), 8) ||
 	    cfg < 0x10000)
@@ -781,6 +876,10 @@ void CvApply(bool log_all) {
 	for (const auto& c: kCvs) {
 		const auto it = t.find(c.name);
 		if (it == t.end()) continue;
+		if (c.off == 0xc54 && Lod3dReal::On()) { // (lod-3d) el nivel de Distancia lo escala y lo escribe local/lod-3d-real.h
+			Lod3dReal::SetRequested(std::atoi(it->second.c_str()));
+			continue;
+		}
 		CvJob j {};
 		j.size = 4;
 		if (c.type == 'b') {
@@ -889,18 +988,14 @@ void EmuApply(const Settings& s) {
 	std::fflush(stdout);
 }
 
-// (menu-aplicar 3) The 3D height a choice of Resolución 3D / Calidad del reescalado gives, as the apply below makes it:
-// Calidad = the launcher's height for that ratio and upscaler (LauncherRenderHeight); Resolución 3D = its height, at most
-// the output while an upscaler is on (none takes a larger input). -1: Personalizada (no height of its own).
+// (menu-aplicar 3) The 3D height a choice of Calidad del reescalado gives, as the apply below makes it: the launcher's
+// height for that ratio and upscaler (LauncherRenderHeight) at the output in use.
 int ChoiceHeight(const NRow& r, int i, const Settings& s) {
-	if (i < 0 || i >= r.count) return -1;
-	if (r.live == 'q') {
-		if (i == kSrCustom) return -1;
-		return LauncherRenderHeight(ResFamily(s.res), std::atof(r.choices[i].id), static_cast<int>(SrDisplayHeight()), g_rt.pc.nvidia);
-	}
-	const int h = std::atoi(r.choices[i].id);
-	return Loader::DemonsSoulsSuperResolution::GameUpscalerOn() ? std::min(h, static_cast<int>(SrDisplayHeight())) : h;
+	if (r.live != 'q' || i < 0 || i >= r.count) return -1;
+	return LauncherRenderHeight(ResFamily(s.res), std::atof(r.choices[i].id), static_cast<int>(SrDisplayHeight()), g_rt.pc.nvidia);
 }
+// (pantalla 1) The launcher's value of Resolución de pantalla (ResolutionChoices' ids).
+std::string ScreenValue(const Settings& s) { return s.fullscreen ? s.resolution : std::to_string(s.width) + "x" + std::to_string(s.height); }
 
 int NIndex(const NRow& r, const Settings& s) {
 	if (r.choices == nullptr) return r.flag != nullptr && (s.*(r.flag)) ? 1 : 0;
@@ -922,14 +1017,17 @@ int NIndex(const NRow& r, const Settings& s) {
 		if (r.choices == kFgDlss) return std::clamp(g_fg_live > 0 ? g_fg_live : FixedDlssGenerated(FgLaunched()), 1, r.count - 1);
 		return 1;
 	}
-	if (r.str == nullptr) { // (Resolución 3D / Calidad del reescalado: the height in effect, the nearest choice)
-		// (menu-aplicar 3) Calidad: the preset whose launcher height (ChoiceHeight) is the one in effect, else Personalizada.
-		const int now   = static_cast<int>(Loader::DemonsSoulsRenderSize::RenderHeightNow());
-		const int count = r.live == 'q' ? kSrCustom : r.count;
-		int       best  = 0;
-		for (int i = 0; i < count; i++)
+	if (r.live == 's') { // (pantalla 1) Resolución de pantalla: settings.ini's
+		const std::string v = ScreenValue(s);
+		for (int i = 0; i < r.count; i++)
+			if (v == r.choices[i].id) return i;
+		return 0;
+	}
+	if (r.str == nullptr) { // (Calidad del reescalado: the preset whose launcher height is the one in effect, the nearest)
+		const int now  = static_cast<int>(Loader::DemonsSoulsRenderSize::RenderHeightNow());
+		int       best = 0;
+		for (int i = 0; i < r.count; i++)
 			if (std::abs(ChoiceHeight(r, i, s) - now) < std::abs(ChoiceHeight(r, best, s) - now)) best = i;
-		if (r.live == 'q' && std::abs(ChoiceHeight(r, best, s) - now) > 2) return kSrCustom;
 		return best;
 	}
 	const std::string& v = s.*(r.str);
@@ -946,21 +1044,42 @@ void InstallNative() {
 	std::vector<MenuNativoUi::Row> rows;
 	const char* upscaler = std::getenv("KYTY_UPSCALER");
 	const bool  sr       = upscaler != nullptr && *upscaler != '\0';
+	{ // (pantalla 1) Resolución de pantalla: the launcher's list (ResolutionChoices: Escritorio + the monitor's modes)
+		ResolutionChoices(g_edit, &g_screen_ids, &g_screen_labels);
+		g_screen_choices.clear();
+		for (size_t i = 0; i < g_screen_ids.size(); i++) g_screen_choices.push_back({g_screen_ids[i].c_str(), g_screen_labels[i].c_str()});
+		// (menu-simple, 11-30, el usuario) Bloqueada: se ve la que esta en uso (una sola opcion: el juego no deja moverla) y
+		// se cambia en el lanzador. Nada de cambio en vivo del tamano de salida.
+		const std::string in_use = ScreenValue(g_rt.launched);
+		std::string       label  = in_use;
+		for (size_t i = 0; i < g_screen_ids.size(); i++)
+			if (g_screen_ids[i] == in_use) label = g_screen_labels[i];
+		g_screen_ids    = {in_use}; // (the one choice; the vectors are not touched again, so the c_str stay valid)
+		g_screen_labels = {label};
+		g_screen_choices.assign(1, Choice {g_screen_ids[0].c_str(), g_screen_labels[0].c_str()});
+		for (auto& r: g_nrows)
+			if (r.live == 's') r.choices = g_screen_choices.empty() ? nullptr : g_screen_choices.data(), r.count = g_screen_choices.empty() ? 0 : 1;
+		std::printf("[menu-nativo] Resolucion de pantalla: BLOQUEADA en la que esta en uso (%s; se cambia en el lanzador)\n", in_use.c_str());
+		std::fflush(stdout);
+	}
 	for (auto& r: g_nrows) { // (reescalado-vivo 3) las opciones de Frame generation segun lo lanzado
 		if (r.live != 'g') continue;
 		const std::string fg = FgLaunched();
 		const int         dl = FixedDlssGenerated(fg);
 		if (FgFija()) r.choices = kFgFija, r.count = 1;
-		else if (fg == "sin-fg") r.choices = kFgNueva, r.count = g_rt.pc.nvidia ? 5 : 2;
+		else if (fg == "sin-fg") r.choices = kFgNueva, r.count = 1;
 		else if (dl > 0) r.choices = kFgDlss, r.count = 1 + std::min(dl, 3);
 		else r.choices = kFgOnOff, r.count = 2;
 		std::printf("[reescalado-vivo] FG al arrancar: framegen=%s de settings.ini, lanzada %s -> %d opciones en el menu%s\n",
 		            g_rt.launched.framegen.c_str(), fg.c_str(), r.count,
-		            FgFija() ? " (fija por Equipo modesto / Modo Souls: no se puede quitar)" : "");
+		            FgFija() ? " (fija por Equipo modesto / Modo Souls: no se puede quitar)"
+		            : fg == "sin-fg" ? " (bloqueada: sin FG al arrancar no se enciende al momento; se elige en el lanzador)"
+		                             : " (al momento: encender / apagar y multiplicador hasta el lanzado)");
 		std::fflush(stdout);
 	}
 	for (const auto& r: g_nrows) {
-		if ((r.live == 'r' || r.live == 'q') && !sr) continue; // (no upscaler: Resolución 3D / Calidad not offered)
+		if (r.live == 'q' && !sr) continue;                     // (no upscaler: Calidad not offered)
+		if (r.live == 's' && r.choices == nullptr) continue;     // (no resolution list)
 		if (r.live == 'p' && !g_rt.pc.nvidia) continue;          // (Modelo DLSS: solo NVIDIA)
 		MenuNativoUi::Row x;
 		x.id      = r.id;
@@ -970,15 +1089,17 @@ void InstallNative() {
 		x.es     = I18n::T(r.es);
 		x.tip_es = I18n::T(r.tip);
 		std::vector<std::string> es_opts;
-		for (int i = 0; i < r.count; i++) es_opts.emplace_back(I18n::T(r.choices[i].label));
+		// (pantalla 1) The resolutions' labels are already translated by ResolutionChoices (ResLabel): not looked up again.
+		const auto label = [&](int i) { return r.live == 's' ? r.choices[i].label : I18n::T(r.choices[i].label); };
+		for (int i = 0; i < r.count; i++) es_opts.emplace_back(label(i));
 		I18n::SetLanguage("en");
 		x.en     = I18n::T(r.es);
 		x.tip_en = I18n::T(r.tip);
-		for (int i = 0; i < r.count; i++) x.opts.emplace_back(es_opts[static_cast<size_t>(i)], I18n::T(r.choices[i].label));
+		for (int i = 0; i < r.count; i++) x.opts.emplace_back(es_opts[static_cast<size_t>(i)], label(i));
 		if (r.choices == nullptr) x.opts = {{"No", "Off"}, {"Sí", "On"}};
-		// (menu-tab, reescalado-vivo 9) REESCALADO (0): Reescalador, Modelo DLSS, Frame generation, Calidad, Resolucion 3D;
+		// (menu-tab, reescalado-vivo 9) REESCALADO (0): Resolucion de pantalla, Reescalador, Modelo DLSS, Frame generation, Calidad;
 		// AJUSTES (1): Texturas .. Desvanecimiento; EFECTOS (2): filtrado, nitidez y efectos. "Aplicar cambios" arriba en las tres.
-		static const char* const kUpscale[] = {"REESCALADOR", "MODELODLSS", "FRAMEGEN", "SRCALIDAD", "RES3D"};
+		static const char* const kUpscale[] = {"PANTALLA", "REESCALADOR", "MODELODLSS", "FRAMEGEN", "SRCALIDAD"};
 		static const char* const kEffects[] = {"FILTRADO16", "TEXNITIDAS", "NITIDEZAA", "DESENFOQUE", "BLOOM", "PROFUNDIDAD", "VINETA", "ADAPTACION"};
 		x.tab = 1;
 		for (const char* e: kUpscale)
@@ -1018,7 +1139,7 @@ void Notice(const std::string& title, const std::vector<std::string>& lines) {
 	std::lock_guard lock(g_notice_mutex);
 	g_notice_title = title;
 	g_notice_lines = lines;
-	if (g_notice_lines.size() > 8) g_notice_lines.resize(8);
+	if (g_notice_lines.size() > 12) g_notice_lines.resize(12);
 	g_notice_at = std::chrono::steady_clock::now();
 }
 double NoticeAge() { // (seconds since the notice, or -1 when none is up; g_notice_mutex held)
@@ -1101,30 +1222,27 @@ NRow* RowOf(char live) {
 	return nullptr;
 }
 
-// (menu-aplicar 3) Is choice v of row r what is in use now? Resolución 3D / Calidad: by the 3D height it gives against the
-// one in effect (the nearest choice is not enough: 1080 chosen with 1108 in use is a change); the rest: NIndex.
+// (menu-aplicar 3) Is choice v of row r what is in use now? Calidad: by the 3D height it gives against the one in effect
+// (the nearest choice is not enough: 1080 chosen with 1108 in use is a change); the rest: NIndex.
 bool InUse(const NRow& r, int v) {
-	if (r.live == 'r' || r.live == 'q') {
+	if (r.live == 'q') {
 		const int h = ChoiceHeight(r, v, g_edit);
 		return h > 0 && static_cast<uint32_t>(h) == Loader::DemonsSoulsRenderSize::RenderHeightNow();
 	}
 	return v == NIndex(r, g_edit);
 }
 
-// (menu-aplicar 3) The rows Resolución 3D and Calidad del reescalado set to the 3D in effect (S and r.last, so the write is
-// not taken for the player's change): Resolución 3D the nearest height; Calidad its preset, or Personalizada when the
-// 3D was set by hand (by_hand) or no preset gives it.
-void SyncResRows(bool by_hand) {
-	for (char live: {'r', 'q'}) {
-		NRow* r = RowOf(live);
-		if (r == nullptr) continue; // (absent from S: WriteRowInS says so)
-		const int v  = live == 'q' && by_hand ? kSrCustom : NIndex(*r, g_edit);
-		const bool ok = WriteRowInS(r->id, v);
-		if (ok) r->last = v;
-		std::printf("[menu-nativo] fila %s puesta en %s (lo que hay en uso)%s\n", r->id, r->choices[v].id,
-		            ok ? "" : ": NO escrita (la fila aun no esta en S: el juego la crea al cambiarla por primera vez)");
-		std::fflush(stdout);
-	}
+// (menu-aplicar 3) The row Calidad del reescalado set to the 3D in effect (S and r.last, so the write is not taken for the
+// player's change): the preset whose launcher height is the one in use (after Reescalador moved it, e.g. DLSS's size).
+void SyncQualityRow() {
+	NRow* r = RowOf('q');
+	if (r == nullptr || r->choices == nullptr) return;
+	const int  v  = NIndex(*r, g_edit);
+	const bool ok = WriteRowInS(r->id, v);
+	if (ok) r->last = v;
+	std::printf("[menu-nativo] fila %s puesta en %s (lo que hay en uso)%s\n", r->id, r->choices[v].id,
+	            ok ? "" : ": NO escrita (la fila aun no esta en S: el juego la crea al cambiarla por primera vez)");
+	std::fflush(stdout);
 }
 
 std::string UpscalerName() {
@@ -1167,6 +1285,7 @@ void NativeTick() {
 		}
 		return;
 	}
+	TakeBootSnapshot(); // (pantalla 1) the game's own convar values, once the game runs (S exists), before the port writes any
 	std::vector<MenuNativoUi::Entry> tb, tf, ti;
 	if (!MenuNativoUi::Table(s, 0x18, &tb) || !MenuNativoUi::Table(s, 0x40, &ti) || !MenuNativoUi::Table(s, 0x90, &tf)) {
 		static bool said = false;
@@ -1191,6 +1310,27 @@ void NativeTick() {
 	// g_nrows (Reescalador, Modelo DLSS, FG, Calidad / Resolucion 3D, luego el resto), como al lanzar.
 	bool        changed_any = false, apply_now = false;
 	std::string line;
+	// (pantalla 1, "el reescalado va retrasado siempre") [Ghidra FUN_00fa5e60, SettingsItemConfig's ItemValue] a row's
+	// new value reaches S through S's MessageQueue (FUN_000562a0, bpe::MessageQueue::PushMessage, when config+0xc0 == 1)
+	// - drained by the game later, not at once - or under S+0x5d0's lock (config+0xc1); the X on APLICAR reaches the port
+	// at once (the hook's count). A press read in the same tick as (or before) the last change's arrival in S applied
+	// the value before it. Now the press is read first and applied at the NEXT tick (250 ms later), after S has been
+	// scanned again: what is applied is what the row shows when X was pressed.
+	static bool apply_due = false;
+	{
+		static uint32_t seen = 0;
+		const uint32_t  now_presses = MenuNativoUi::g_apply_presses.load(std::memory_order_relaxed);
+		if (apply_due) {
+			apply_due = false;
+			apply_now = true;
+		}
+		if (now_presses != seen) {
+			seen      = now_presses;
+			apply_due = true;
+			std::printf("[menu-nativo] boton APLICAR pulsado (se aplica en la siguiente lectura de S, con lo que muestran las filas)\n");
+			std::fflush(stdout);
+		}
+	}
 	// (reescalado-vivo 4) S cargando el perfil guardado (decenas de entradas de golpe: 19 -> 142 en el log 040151) no
 	// es un cambio del jugador; uno a uno (+1 por cambio) si.
 	static size_t prev_total = 0;
@@ -1235,7 +1375,18 @@ void NativeTick() {
 			std::printf("[menu-nativo] fila %s: encontrada en S (%s) con %d%s\n", r.id, where, v,
 			            r.absent && !bulk && v != had ? " -> cambio del jugador" : " (valor de partida)");
 			std::fflush(stdout);
-			if (r.absent && !bulk && v != had) r.last = had;
+			if (r.absent && !bulk && v != had) {
+				r.last = had;
+			} else if (v != had && r.live != 'a' && (r.choices != nullptr || r.flag != nullptr)) {
+				// (menu-recuerda, 11-30) The row's value in S is the game's saved profile's (S keeps an Options entry once
+				// it was changed, and the profile keeps it), not what is in use: what settings.ini started the game with
+				// (APLICAR saves every row there). The row is set to that, so the menu comes up with the remembered values.
+				const bool ok = WriteRowInS(r.id, had);
+				std::printf("[menu-nativo] fila %s: en S %d (perfil guardado del juego) -> %d (settings.ini, lo que esta en uso)%s\n", r.id, v, had,
+				            ok ? "" : ": NO escrita");
+				std::fflush(stdout);
+				if (ok) v = had;
+			}
 		}
 		// A change is a value that moves while the game runs (the first value seen is the one the entry was built with,
 		// settings.ini's, or the game's own saved profile's: not applied).
@@ -1244,19 +1395,13 @@ void NativeTick() {
 			continue;
 		}
 		r.last = v;
-		if (r.live == 'a') { // "Aplicar": cualquier movimiento de su valor
-			apply_now = true;
+		if (r.live == 'a') { // "Aplicar": cualquier movimiento de su valor (en la siguiente lectura, como el boton)
+			apply_due = true;
 			continue;
 		}
 		// (menu-aplicar 3) Pending = only what differs from what is in use (log 053402: "APLICAR: SRCALIDAD=1.3" with 1.3
 		// in use, IBL=completa / DESVANECER=ultra back to their value: listed, then skipped without a word).
 		const char* name = r.choices == nullptr ? (v != 0 ? "si" : "no") : r.choices[v].id;
-		if (r.live == 'q' && v == kSrCustom) {
-			r.pending = -1;
-			std::printf("[menu-nativo] %s: %s elegido: no es un ajuste (sale solo al elegir una Resolucion 3D a mano); nada pendiente\n", r.id, name);
-			std::fflush(stdout);
-			continue;
-		}
 		if (InUse(r, v)) {
 			r.pending = -1;
 			std::printf("[menu-nativo] %s: %s elegido = el que ya esta en uso; nada pendiente\n", r.id, name);
@@ -1265,39 +1410,18 @@ void NativeTick() {
 		}
 		r.pending = v;
 		std::printf("[menu-nativo] %s: %s elegido\n", r.id, name);
-		// (menu-aplicar 3) Calidad and Resolución 3D both set the 3D: the last one chosen is the one applied, the other's
-		// pending choice is dropped (never both, contradicting each other: log 053402 "SRCALIDAD=3.0 RES3D=2160" gave
-		// 480 then 1440).
-		if (r.live == 'q' || r.live == 'r') {
-			if (NRow* o = RowOf(r.live == 'q' ? 'r' : 'q'); o != nullptr && o->pending >= 0) {
-				std::printf("[menu-nativo] %s %s pendiente descartada: %s fija la resolucion 3D (la ultima elegida manda)\n", o->id,
-				            o->choices[o->pending].id, r.id);
-				o->pending = -1;
-			}
-		}
 		std::fflush(stdout);
-	}
-	{ // (boton-aplicar 2) X / Enter on the APLICAR button (the hook's count; a press is never lost between two reads)
-		static uint32_t seen = 0;
-		const uint32_t  now_presses = MenuNativoUi::g_apply_presses.load(std::memory_order_relaxed);
-		if (now_presses != seen) {
-			seen      = now_presses;
-			apply_now = true;
-			std::printf("[menu-nativo] boton APLICAR pulsado\n");
-			std::fflush(stdout);
-		}
 	}
 	if (apply_now) {
 		std::string list;
 		for (const auto& r: g_nrows)
 			if (r.pending >= 0 && r.choices != nullptr) list += std::string(" ") + r.id + "=" + r.choices[r.pending].id;
-		std::printf("[menu-nativo] APLICAR:%s%s\n", list.empty() ? " nada pendiente" : list.c_str(),
-		            g_rt.launched.framegen != g_edit.framegen ? " (frame generation nueva: al reiniciar, guardada)" : "");
+		std::printf("[menu-nativo] APLICAR:%s\n", list.empty() ? " nada pendiente" : list.c_str());
 		std::fflush(stdout);
 	}
 	std::vector<std::string> notes; // (menu-aplicar 3) the notice on screen
 	const uint32_t           res_before_w = Loader::DemonsSoulsRenderSize::RenderWidthNow(), res_before_h = Loader::DemonsSoulsRenderSize::RenderHeightNow();
-	bool                     res_changed = false, res_by_hand = false;
+	bool                     res_changed = false;
 	std::string              up_name; // (the upscaler just chosen: UpscalerKind() takes it at the next upscale)
 	for (auto& r: g_nrows) {
 		if (!apply_now || r.pending < 0) continue;
@@ -1305,6 +1429,11 @@ void NativeTick() {
 		r.pending   = -1;
 		if (InUse(r, v)) { // (in use by now, e.g. through another row applied before it)
 			std::printf("[menu-nativo] %s=%s: ya en uso, sin cambio\n", r.id, r.choices == nullptr ? (v != 0 ? "si" : "no") : r.choices[v].id);
+			std::fflush(stdout);
+			continue;
+		}
+		if (r.live == 's') { // (menu-simple, 11-30) Resolución de pantalla: bloqueada (se cambia en el lanzador); nada que aplicar
+			std::printf("[menu-nativo] PANTALLA: bloqueada (se cambia en el lanzador); nada aplicado\n");
 			std::fflush(stdout);
 			continue;
 		}
@@ -1341,6 +1470,9 @@ void NativeTick() {
 				// (reescalado-vivo 6) The launcher's 3D for that ratio (ds-settings.cpp LauncherRenderHeight), not NGX's table.
 				hh = static_cast<uint32_t>(LauncherRenderHeight("dlss", std::max(1.0, ratio), static_cast<int>(SrDisplayHeight()), true));
 				std::printf("[reescalado-vivo] DLSS como el lanzador: ratio %.2f, salida %u -> 3D %u\n", std::max(1.0, ratio), SrDisplayHeight(), hh);
+				// (pantalla 1) NGX's width for that height (856x480 was outside ultra performance's range: no DLSS).
+				if (uint32_t dw = 0, dh = 0; Libs::Graphics::FrameGen::DlssLiveRenderSize(std::max(1.0, ratio), &dw, &dh, Loader::DemonsSoulsRenderSize::GameOutputWidth(),
+				                                                                         Loader::DemonsSoulsRenderSize::GameOutputHeight()) && dh == hh) w = dw;
 				if (hh != 0 && Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, w)) {
 					size_note = hh;
 					g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
@@ -1375,10 +1507,7 @@ void NativeTick() {
 			if (r.choices == kFgFija) {
 				std::printf("[reescalado-vivo] FRAMEGEN: fija x2 (Equipo modesto / Modo Souls), sin cambios\n");
 			} else if (r.choices == kFgNueva) {
-				g_edit.framegen = id;
-				changed_any     = true;
-				std::printf("[reescalado-vivo] FRAMEGEN %s: no se lanzo con FG; guardado para el proximo inicio (framegen=%s)\n",
-				            id.c_str(), g_edit.framegen.c_str());
+				std::printf("[reescalado-vivo] FRAMEGEN: bloqueada (no se lanzo con FG: se elige en el lanzador); nada aplicado\n");
 			} else {
 				const int gen = std::atoi(id.c_str());
 				Libs::Graphics::FrameGen::SetFrameGenUserOff(gen == 0);
@@ -1396,57 +1525,54 @@ void NativeTick() {
 			std::fflush(stdout);
 			continue;
 		}
-		if (r.live == 'r' || r.live == 'q') { // (Resolución 3D / Calidad del reescalado: no settings.ini key; this session)
-			const uint32_t h = r.live == 'q' ? static_cast<uint32_t>(std::lround(SrDisplayHeight() / std::atof(r.choices[v].id)))
-			                                 : static_cast<uint32_t>(std::atoi(r.choices[v].id));
-			if (r.live == 'q') { // (kept for the next start: the same upscaler's preset of that ratio, as the launcher's)
-				const std::string up = g_edit.res.substr(0, g_edit.res.find('-'));
+		if (r.live == 'q') { // (Calidad del reescalado: the 3D, live; and the preset of that ratio for the next start)
+			{ // (kept for the next start: the same upscaler's preset of that ratio, as the launcher's)
+				// (menu-recuerda, 11-30) The nearest ratio of the family: an exact match (+-0.01) lost 1.5 with DLSS (its
+				// Calidad is 1.333), 1.72 with XeSS / FSR 4 (1.7) and 3.0 with XeSS: applied live, never saved.
+				const std::string up   = ResFamily(g_edit.res);
+				const double      want = std::atof(r.choices[v].id);
+				double            best = 1e9;
 				for (int i = 0; i < kResModeCount; i++)
-					if (std::string(kResModes[i].id).rfind(up + "-", 0) == 0 && std::fabs(kResModes[i].value - std::atof(r.choices[v].id)) < 0.01) {
+					if (up != "nativo" && kResModes[i].upscaler[0] != '\0' && up == kResModes[i].upscaler &&
+					    std::strstr(kResModes[i].id, "dinamico") == nullptr && std::strcmp(kResModes[i].id, "fsr-900") != 0 &&
+					    std::fabs(kResModes[i].value - want) < best) {
+						best        = std::fabs(kResModes[i].value - want);
 						g_edit.res  = kResModes[i].id;
 						changed_any = true;
 					}
 			}
-			// (reescalado-vivo) DLSS: the size NGX's optimal settings give for that quality's mode at its output (each
-			// mode takes its own range: 856x480 from 1440 was in none), not the aspect's rounding; Resolución 3D with DLSS:
-			// the height asked, its width as the aspect gives (frame-gen.cpp picks the mode whose range takes it).
-			uint32_t       w = 0, hh = h;
-			const uint32_t before_h = Loader::DemonsSoulsRenderSize::RenderHeightNow();
-			// (reescalado-vivo, log 20261130-022427-152) Resolución 3D above the upscaler's output: DLSS takes no input
-			// larger than its output (3200x1800 and 3840x2160 for a 2560x1440 output were refused: stretched), nor do
-			// FSR / XeSS upscale down; with an upscaler on, the 3D at most the output (DLSS: its DLAA size). The game's
-			// TAA (Sin reescalador) takes any height (its copy to the output scales it down).
-			const bool upscaler_on = Loader::DemonsSoulsSuperResolution::GameUpscalerOn();
-			if (r.live == 'r' && upscaler_on && hh > SrDisplayHeight()) {
-				std::printf("[reescalado-vivo] RES3D %u: por encima de la salida %u, el reescalador no la toma; 3D a %u (nativa con AA)\n",
-				            hh, SrDisplayHeight(), SrDisplayHeight());
-				hh = SrDisplayHeight();
-				// (reescalado-vivo 6) DLAA: the output's own height, as the launcher's ratio 1.0.
-			}
-			// (reescalado-vivo 6) Calidad del reescalado: the 3D the launcher gives for that ratio and this upscaler
-			// (LauncherRenderHeight: lround(output / ratio), DLSS's valid heights), the width by the game's aspect.
-			if (r.live == 'q') {
-				const std::string up = ResFamily(g_edit.res);
-				hh = static_cast<uint32_t>(LauncherRenderHeight(up, std::atof(r.choices[v].id), static_cast<int>(SrDisplayHeight()), g_rt.pc.nvidia));
-				std::printf("[reescalado-vivo] SRCALIDAD %s como el lanzador (%s): salida %u -> 3D %u\n", r.choices[v].id, up.c_str(),
-				            SrDisplayHeight(), hh);
+			// (reescalado-vivo 6) The 3D the launcher gives for that ratio and this upscaler (LauncherRenderHeight:
+			// lround(output / ratio), DLSS's valid heights), the width by the game's aspect.
+			const std::string up       = ResFamily(g_edit.res);
+			const double      ratio    = std::atof(r.choices[v].id);
+			const uint32_t    before_h = Loader::DemonsSoulsRenderSize::RenderHeightNow();
+			uint32_t          w = 0, hh = static_cast<uint32_t>(LauncherRenderHeight(up, ratio, static_cast<int>(SrDisplayHeight()), g_rt.pc.nvidia));
+			std::printf("[reescalado-vivo] SRCALIDAD %s como el lanzador (%s): salida %u -> 3D %u\n", r.choices[v].id, up.c_str(), SrDisplayHeight(), hh);
+			// (pantalla 1, log 20261130-060315-726) Ultra rendimiento with DLSS: 3D 480 of 1440, the game's aspect gave
+			// 856x480, outside NGX's range for ultra performance ("outside what DLSS takes in this mode": the image
+			// stretched without DLSS until the next change - the "delayed" upscaling). With DLSS the width is NGX's
+			// optimal one for that height (DlssLiveRenderSize, frame-gen.cpp) when its height is the launcher's.
+			if (DlssSession()) {
+				uint32_t dw = 0, dh = 0;
+				if (Libs::Graphics::FrameGen::DlssLiveRenderSize(ratio, &dw, &dh, Loader::DemonsSoulsRenderSize::GameOutputWidth(),
+				                                                   Loader::DemonsSoulsRenderSize::GameOutputHeight()) && dh == hh && dw != 0) w = dw;
 			}
 			const auto t0 = std::chrono::steady_clock::now();
 			const bool ok = Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, w);
 			std::printf("[reescalado-vivo] %s %s: altura %u -> %u%s, %s (%.2f ms; LOD bias sigue a la altura nueva, jitter del "
 			            "juego en NDC por el tamano nuevo)\n",
-			            r.id, r.choices[v].id, before_h, hh, w != 0 ? " (tamano optimo de DLSS)" : "", ok ? "aplicado" : "NO aplicado",
-			            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+			            r.id, r.choices[v].id, before_h, hh, w != 0 ? (" (ancho de NGX " + std::to_string(w) + ")").c_str() : "",
+			            ok ? "aplicado" : "NO aplicado", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 			std::fflush(stdout);
 			if (ok) {
 				g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
 				res_changed   = true;
-				res_by_hand   = r.live == 'r';
 			} else {
 				notes.back() += I18n::T(" (NO aplicado)");
 			}
 			continue;
 		}
+		if (r.choices == nullptr && r.flag == nullptr) continue;
 		if (r.choices == nullptr) g_edit.*(r.flag) = v != 0;
 		else g_edit.*(r.str) = r.choices[v].id;
 		if (r.live_bool >= 0) g_bools[static_cast<size_t>(r.live_bool)].want = v;
@@ -1458,16 +1584,33 @@ void NativeTick() {
 		std::fflush(stdout);
 	}
 	if (apply_now) { // (menu-aplicar 3) the rows of the 3D show what is in use; the notice says what was done
-		if (res_changed) {
-			SyncResRows(res_by_hand);
-			const std::string up   = !up_name.empty() ? up_name : UpscalerName();
-			const std::string line = I18n::T("Resolución 3D") + std::string(": ") + SizeText(res_before_w, res_before_h) + " -> " +
-			                         SizeText(Loader::DemonsSoulsRenderSize::RenderWidthNow(), Loader::DemonsSoulsRenderSize::RenderHeightNow()) +
-			                         "  ->  " + up + "  ->  " + OutputText();
-			notes.push_back(line);
-			std::printf("[menu-nativo] en pantalla: %s\n", line.c_str());
-		}
+		if (res_changed) SyncQualityRow();
+		// (pantalla 1) Always first: Pantalla WxH, 3D WxH and the upscaler (in use now; the next start's when the screen
+		// resolution was changed), then what this press changed.
 		if (notes.empty()) notes.push_back(I18n::T("Nada que aplicar: lo elegido ya está en uso."));
+		std::vector<std::string> head;
+		const std::string up = !up_name.empty() ? up_name : UpscalerName();
+		const std::string d3 = SizeText(Loader::DemonsSoulsRenderSize::RenderWidthNow(), Loader::DemonsSoulsRenderSize::RenderHeightNow());
+		head.push_back(I18n::T("Pantalla") + std::string(": ") + OutputText());
+		head.push_back(I18n::T("3D") + std::string(": ") + (res_changed ? SizeText(res_before_w, res_before_h) + " -> " : std::string()) + d3);
+		head.push_back(I18n::T("Reescalador") + std::string(": ") + up);
+		if (!g_screen_pending.empty()) { // (the next start: the launcher's output and its 3D for the Calidad in use)
+			const int out_h = OutputHeight(g_edit, g_rt.pc);
+			int       out_w = 0, hh = 0;
+			if (std::sscanf(g_screen_pending.c_str(), "%dx%d", &out_w, &hh) != 2) out_w = g_rt.pc.screen_w;
+			if (out_w <= 0) out_w = static_cast<int>(std::lround(out_h * 16.0 / 9.0));
+			double ratio = 1.0;
+			for (int i = 0; i < kResModeCount; i++)
+				if (g_edit.res == kResModes[i].id && kResModes[i].upscaler[0] != '\0') ratio = kResModes[i].value;
+			const std::string fam  = ResFamily(g_edit.res);
+			const int         h3d  = fam == "nativo" ? out_h : LauncherRenderHeight(fam, ratio, out_h, g_rt.pc.nvidia);
+			const auto        size = Loader::DemonsSoulsRenderSize::RenderSizeFor(static_cast<uint32_t>(std::max(h3d, 0)));
+			head[0] += "  ->  " + SizeText(static_cast<uint32_t>(out_w), static_cast<uint32_t>(out_h));
+			head[1] += "  ->  " + (size.height != 0 ? SizeText(size.width, size.height) : std::to_string(h3d) + "p");
+			head.push_back(I18n::T("Resolución de pantalla: se aplica al reiniciar"));
+		}
+		for (const auto& l: head) std::printf("[menu-nativo] en pantalla: %s\n", l.c_str());
+		notes.insert(notes.begin(), head.begin(), head.end());
 		Notice(I18n::T("Cambios aplicados"), notes);
 		std::printf("[menu-nativo] aviso en pantalla (%d s): %zu linea(s)\n", static_cast<int>(kNoticeSeconds), notes.size());
 		std::fflush(stdout);
@@ -1480,7 +1623,24 @@ void NativeTick() {
 		}
 	if (changed_any) {
 		ApplyLive(g_edit);
+		// (menu-recuerda, 11-30) What APLICAR writes to settings.ini (the launcher's keys), said in the log.
+		const auto keys = [](const std::string& text) {
+			std::map<std::string, std::string> m;
+			std::istringstream                 in(text);
+			for (std::string l; std::getline(in, l);)
+				if (!l.empty() && l[0] != ';' && l[0] != '[')
+					if (const auto eq = l.find('='); eq != std::string::npos) m[l.substr(0, eq)] = l.substr(eq + 1);
+			return m;
+		};
+		const auto  was = keys(SettingsText(g_saved)), is = keys(SettingsText(g_edit));
+		std::string list;
+		for (const auto& [k, val]: is)
+			if (const auto it = was.find(k); it == was.end() || it->second != val) list += " " + k + "=" + val;
 		SaveChanged(true);
+		const bool saved = SettingsText(g_saved) == SettingsText(g_edit);
+		std::printf("[menu-nativo] guardado en settings.ini:%s%s\n", list.empty() ? " (nada nuevo: ya estaba)" : list.c_str(),
+		            saved ? "" : " -- NO GUARDADO (settings.ini no se pudo escribir)");
+		std::fflush(stdout);
 	}
 	static std::string last_line;
 	if (!dumped || line != last_line) { // (validation of the first test: S's tables and our keys)

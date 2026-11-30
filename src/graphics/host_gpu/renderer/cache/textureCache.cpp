@@ -9244,14 +9244,18 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 		int      nv     = 0;
 		bool     activo = false;
 	};
-	static Estado e;
+	static Estado estados[ResVivoGc::kCanales];
 	const auto    uso = [&]() -> uint64_t { return m_graphics.CanReportMemoryUsage() ? m_graphics.GetDeviceMemoryUsage() : m_total_used_memory; };
-	if (const uint64_t gen = ResVivoGc::g_pedido.load(std::memory_order_acquire); gen != e.gen) {
+	// (pantalla-vivo) canal 0: el 3D; canal 1: el fotograma del juego tras el reescalador (Resolucion de pantalla).
+	for (int canal = 0; canal < ResVivoGc::kCanales; canal++) {
+	Estado& e = estados[canal];
+	const char* que = canal == 0 ? "RT" : "RT de salida";
+	if (const uint64_t gen = ResVivoGc::g_pedido[canal].load(std::memory_order_acquire); gen != e.gen) {
 		// (cambios seguidos antes de acabar: los tamanos viejos de todos, la VRAM de antes del primero)
 		Estado sig;
 		sig.gen   = gen;
 		sig.t     = tick;
-		sig.nuevo = ResVivoGc::g_nuevo.load(std::memory_order_relaxed);
+		sig.nuevo = ResVivoGc::g_nuevo[canal].load(std::memory_order_relaxed);
 		if (e.activo) {
 			sig.t0 = e.t0, sig.antes = e.antes, sig.pico = e.pico, sig.n = e.n, sig.bytes = e.bytes;
 			for (int i = 0; i < e.nv; i++)
@@ -9259,19 +9263,19 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 		} else {
 			sig.t0 = tick, sig.antes = uso(), sig.pico = sig.antes;
 		}
-		if (const uint64_t v = ResVivoGc::g_viejo.load(std::memory_order_relaxed); v != sig.nuevo) {
+		if (const uint64_t v = ResVivoGc::g_viejo[canal].load(std::memory_order_relaxed); v != sig.nuevo) {
 			bool ya = false;
 			for (int i = 0; i < sig.nv; i++) ya = ya || sig.viejos[i] == v;
 			if (!ya && sig.nv < 4) sig.viejos[sig.nv++] = v;
 		}
 		sig.activo = true;
 		e          = sig;
-		return;
+		continue;
 	}
-	if (!e.activo) return;
+	if (!e.activo) continue;
 	e.pico = std::max(e.pico, uso());
 	const uint64_t edad = tick - e.t;
-	if (edad != 10 && edad != 60 && edad != 180) return;
+	if (edad != 10 && edad != 60 && edad != 180) continue;
 	const auto k_viejo = [&](uint32_t w, uint32_t h) -> uint32_t {
 		for (int i = 0; i < e.nv; i++)
 			if (const uint32_t k = ResVivoGc::Divisor(w, h, static_cast<uint32_t>(e.viejos[i] >> 32u), static_cast<uint32_t>(e.viejos[i])); k != 0) return k;
@@ -9295,6 +9299,9 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 			if (const uint32_t k = ResVivoGc::Divisor(w, h, nw, nh); k != 0) nuevas.push_back(uint64_t {static_cast<uint32_t>(im->info.pixel_format)} << 8u | k);
 			return false;
 		}
+		// (congelado-11-30) Solo lo que NINGUNA vez se uso desde el cambio (lo que dice la cabecera de res-vivo-gc.h): antes
+		// bastaba con 9 fotogramas sin uso, y un RT que el juego pinta cada mas fotogramas se borraba en uso.
+		if (usada >= e.t) return false;
 		if (usada + 30 < e.t0) return false; // (no estaba en uso con el tamano viejo)
 		if (k_viejo(w, h) == 0) return false;
 		if (TexNativa::AnyOwned(im->info.data.address, im->info.data.End())) return false;
@@ -9304,15 +9311,15 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 	uint64_t n = 0, bytes = 0, sin_sustituta = 0;
 	for (const auto id: viejas) {
 		auto* im = m_slot_images.try_get(id);
-		if (im == nullptr || !im->registered || m_lru_cache.TickOf(im->lru_id) + 9 >= tick) continue;
+		if (im == nullptr || !im->registered || m_lru_cache.TickOf(im->lru_id) + 9 >= tick || m_lru_cache.TickOf(im->lru_id) >= e.t) continue;
 		const uint32_t k = k_viejo(im->info.extent.width, im->info.extent.height);
 		if (std::find(nuevas.begin(), nuevas.end(), uint64_t {static_cast<uint32_t>(im->info.pixel_format)} << 8u | k) == nuevas.end()) {
 			sin_sustituta++;
 			continue;
 		}
 		if (n < 12) {
-			std::printf("[reescalado-vivo] RT viejo liberado 0x%llx %ux%u f%u %llu MiB (sin usar en los ultimos 9 fotogramas, sustituto %ux%u)\n",
-			            static_cast<unsigned long long>(im->info.data.address), im->info.extent.width, im->info.extent.height,
+			std::printf("[reescalado-vivo] %s viejo liberado 0x%llx %ux%u f%u %llu MiB (sin usar desde el cambio, sustituto %ux%u)\n",
+			            que, static_cast<unsigned long long>(im->info.data.address), im->info.extent.width, im->info.extent.height,
 			            static_cast<uint32_t>(im->info.pixel_format), static_cast<unsigned long long>(im->info.data.size >> 20u),
 			            (nw + k - 1) / k, (nh + k - 1) / k);
 		}
@@ -9325,15 +9332,16 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 	}
 	e.n += n;
 	e.bytes += bytes;
-	std::printf("[reescalado-vivo] VRAM %ux%u (%d tamano(s) viejo(s)) -> %ux%u, fotograma +%llu: liberados %llu RT del tamano viejo (%llu MiB; en total %llu, "
+	std::printf("[reescalado-vivo] VRAM (%s) %ux%u (%d tamano(s) viejo(s)) -> %ux%u, fotograma +%llu: liberados %llu del tamano viejo (%llu MiB; en total %llu, "
 	            "%llu MiB), sin sustituta (se quedan) %llu; VRAM antes %llu MiB, pico %llu, ahora %llu (presupuesto %llu)\n",
-	            ow, oh, e.nv, nw, nh, static_cast<unsigned long long>(edad), static_cast<unsigned long long>(n),
+	            que, ow, oh, e.nv, nw, nh, static_cast<unsigned long long>(edad), static_cast<unsigned long long>(n),
 	            static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(e.n),
 	            static_cast<unsigned long long>(e.bytes >> 20u), static_cast<unsigned long long>(sin_sustituta),
 	            static_cast<unsigned long long>(e.antes >> 20u), static_cast<unsigned long long>(e.pico >> 20u),
 	            static_cast<unsigned long long>(uso() >> 20u), static_cast<unsigned long long>(m_graphics.GetTotalMemoryBudget(false) >> 20u));
 	std::fflush(stdout);
 	if (edad == 180) e.activo = false;
+	}
 }
 
 void TextureCache::RunGarbageCollector() {

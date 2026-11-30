@@ -60,7 +60,22 @@ def generate(registry, header):
                       # it retired at, so no unreplayed packet names it (once a frame).
                       'vkFreeDescriptorSets',
                       # New objects no queued packet can reference.
-                      'vkCreateDescriptorSetLayout', 'vkCreateSampler'}
+                      'vkCreateDescriptorSetLayout', 'vkCreateSampler',
+                      # (congelado-11-30) Memory calls VMA makes while holding its own locks (the block vector's
+                      # m_Mutex in Allocate/CreateBlock/Free, a block's m_MapAndBindMutex in Map/Bind): a drain there
+                      # waited for the worker while the worker, replaying the upscale (SmokeApply's images at the new
+                      # render size), waited for the same VMA lock - deadlock, log 20261130-082148-779 (Kyty.Gpu in
+                      # VmaBlockVector::CreateBlock -> vkAllocateMemory -> Drain; Kyty.Record in VmaBlockVector::Allocate).
+                      # They touch no command pool, no queued packet can name the new memory, and VMA already
+                      # serializes map/bind per VkDeviceMemory.
+                      # (congelado-2, log 20261130-095637-842) vkFreeMemory too: VMA destroys the image or buffer
+                      # with the driver's own vkDestroyImage / vkDestroyBuffer (not these thunks, no drain) and then
+                      # frees its memory here, under its locks or the emulator's (the image pool's): a drain there
+                      # waited for the worker while the worker waited for that lock. No packet can name memory whose
+                      # resources are already destroyed.
+                      'vkFreeMemory', 'vkAllocateMemory', 'vkMapMemory', 'vkMapMemory2', 'vkMapMemory2KHR', 'vkUnmapMemory',
+                      'vkUnmapMemory2', 'vkUnmapMemory2KHR', 'vkBindImageMemory', 'vkBindImageMemory2',
+                      'vkBindImageMemory2KHR', 'vkBindBufferMemory', 'vkBindBufferMemory2', 'vkBindBufferMemory2KHR'}
     # Live `tracem`: a GPU timestamp after each emulator-side work command (LiveTrace::VulkanMark);
     # the ids are the tags tools/local/live-trace.py marks prints by name.
     MARK_IDS = {'vkCmdDispatch': 1, 'vkCmdDispatchIndirect': 2, 'vkCmdDispatchBase': 3,

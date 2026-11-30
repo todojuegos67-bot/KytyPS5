@@ -3,7 +3,6 @@
 #include "local/skip-shader.h"
 #include "local/vgeo-nativo.h" // (w11, KYTY_NATIVO_VGEO)
 #include "local/censo-pm4.h" // (w18, KYTY_CENSO_PM4: [censo-pm4])
-#include "local/r0-ab.h" // (r0, KYTY_R0_MARCAS / KYTY_R0_AB)
 #include "local/envio1.h"
 #include "local/envio2.h"
 #include "local/envio3.h"
@@ -63,6 +62,7 @@
 #include "local/gpu-tiempo.h" // (gpu-tiempo)
 #include "local/perfil.h"       // (KYTY_PERFIL)
 #include "local/ds-censo-escena.h" // (F5 pase 3, KYTY_NATIVO_PASE_ESCENA=2: censo por pase)
+#include "local/sombras-cascadas.h" // (sombras-lejanas, KYTY_SOMBRAS_CASCADAS=1: draws y ms por cascada del sol)
 #include "render1.h" // (render1 F0+F1)
 #include "local/normal-why.h" // (vg1)
 #include "local/techo-escena.h" // (techo-escena, KYTY_TECHO_ESCENA: solo prueba)
@@ -2305,6 +2305,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		execution.m_suspended = true;
 	};
 	LiveCensus::Pm4Clock pm4_clock; // (render3, KYTY_RENDER_STATS: the walk's time by packet class; nothing otherwise)
+	SombrasCascadas::WalkScope sombras_cascadas_scope; // (sombras-lejanas: pauses the cascade's span on the way out)
 	const uint32_t       lane_mode = Render5::Mode(Render5::RegLane); // (render5, KYTY_REG_LANE)
 	// (regs-rapido, KYTY_REGS_RAPIDO) The indirect register blocks join the lane (mode 1 only, and only while no mode that
 	// acts on them between packets is on: par1 unlocked runs, render1=2 batches, port1, path tracing, shadows=2).
@@ -2438,6 +2439,20 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		pm4_clock.Key(packet_header); // (otros1)
 		CensoPm4::Packet(CensoPm4::KeyOf(packet_header)); // (w18)
 		G1::WalkDecoded(Pm4ClassOf(opcode) == LiveCensus::Pm4Draw); // (g1 NP1, KYTY_G1_PROBE: one relaxed load when off)
+		// (sombras-lejanas, KYTY_SOMBRAS_CASCADAS=1: local/sombras-cascadas.h) the depth target of each draw, for the cascade's
+		// span; a dispatch pauses it. Off: one static load.
+		if (SombrasCascadas::On() && spec == nullptr && !m_state_only && GuestGpu::IsGpuThread()) {
+			const auto pclass = Pm4ClassOf(opcode);
+			if (pclass == LiveCensus::Pm4Draw) {
+				const auto& db = m_ctx.GetDepthRenderTarget();
+				const auto& dv = m_ctx.GetDepthDepthView();
+				const auto& sz = m_ctx.GetDepthDepthSizeXY();
+				SombrasCascadas::OnDrawPacket(db.z_write_base_addr, dv.slice_start, static_cast<uint32_t>(sz.x_max) + 1u,
+				                              static_cast<uint32_t>(sz.y_max) + 1u);
+			} else if (pclass == LiveCensus::Pm4Dispatch) {
+				SombrasCascadas::OnDispatchPacket();
+			}
+		}
 		// (postnativo, KYTY_POSTNATIVO con KYTY_TECHO=1) draws / dispatches / user data del tramo PostProcessing del juego.
 		if (PostNativo::Mode() != 0 && !m_state_only && spec == nullptr) {
 			const auto pclass = Pm4ClassOf(opcode);
@@ -2765,7 +2780,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		// translation time between them is the pass's cost ([censo-escena]). Passed over.
 		if (packet_header == DsCensoEscena::MarkHeader && DsCensoEscena::IsMark(packet, remaining_dw)) {
 			CensoPm4::Retag(CensoPm4::KNopHook); // (r0)
-			if (spec == nullptr && !m_state_only && GuestGpu::IsGpuThread()) DsCensoEscena::GpuMark(packet);
+			if (spec == nullptr && !m_state_only && GuestGpu::IsGpuThread()) {
+				DsCensoEscena::GpuMark(packet);
+				if ((packet[3] & 0xFFu) == DsCensoEscena::Begin) // (sombras-lejanas, KYTY_SOMBRAS_CASCADAS)
+					SombrasCascadas::OnBeginMark((packet[3] >> 8u) & 0xFFu, DsCensoEscena::ShadowFirst);
+			}
 			m_draw_run_skip = 0; // (como las marcas NATV)
 			cursor.offset_dw += DsCensoEscena::MarkDwords;
 			execution.m_made_progress = true;
@@ -2927,20 +2946,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 
 		// Only state, draws and dispatches keep the deferred read protections pending: before a label, a memory write,
 		// a wait or anything else the pages GPU work writes are protected (PageManager::DeferReadProtection).
-		// (r0, KYTY_R0_MARCAS; local/r0-ab.h) A NOP R_ZERO filler or a user-data marker of the game (CpOpMarker ids 0, 4,
-		// 0xd: the SGPR type only) writes no memory and waits for nothing: the deferred protections stay pending, as for
-		// state packets. The flip markers (0x777 / 0x778 / 0x781) and everything else as before.
-		bool r0_keeps = false;
-		if (opcode == Pm4::IT_NOP && KYTY_PM4_R(packet_header) == Pm4::R_ZERO) {
-			const bool marker = remaining_dw >= 2 && (packet[1] & 0xffff0000u) == 0x68750000u;
-			const uint32_t id = marker ? packet[1] & 0xfffu : 0u;
-			if (marker) CensoPm4::Retag(CensoPm4::KNopMarker); // (r0: the census apart)
-			if ((!marker || id == 0x0u || id == 0x4u || id == 0xdu) && R0Ab::Marcas()) {
-				r0_keeps = true;
-				R0Ab::g_kept.fetch_add(1, std::memory_order_relaxed);
-			}
-		}
-		if (!r0_keeps && !KeepsDeferredProtection(opcode)) {
+		// (r0) The game's user-data markers ('hu') get their own census bucket (CensoPm4::KNopMarker). (R0 MARCAS, which left
+		// the deferred protections pending at these NOPs, measured no gain: log PC 2 20261130-214202, +0,09 ms; removed.)
+		if (opcode == Pm4::IT_NOP && KYTY_PM4_R(packet_header) == Pm4::R_ZERO && remaining_dw >= 2 &&
+		    (packet[1] & 0xffff0000u) == 0x68750000u)
+			CensoPm4::Retag(CensoPm4::KNopMarker);
+		if (!KeepsDeferredProtection(opcode)) {
 			const uint32_t censo_key = CensoPm4::Current(); // (r0: the flush's time apart, then the packet's again)
 			// (FLUSH-ASYNC, KYTY_FLUSH_ASYNC=1) Packets that write no memory, wait for nothing and signal nothing: the
 			// pending no-access ranges go to a worker (joined before the next flush or protection of this thread).
@@ -5105,6 +5116,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 
 void CommandProcessor::Flip() {
 	if (!m_state_only && DsCensoEscena::Mode() != 0) DsCensoEscena::OnFlip(); // (F5 pase 3: [censo-escena] cada 5 s)
+	if (!m_state_only) SombrasCascadas::OnFlip(); // (sombras-lejanas: [sombras-cascadas] cada 300 flips; off: one load)
 	if (!m_state_only && Spec::Current() == nullptr && Tej::Mode() != 0) Tej::OnRenderFlip(); // (tej F1c: latencia)
 	NativeFlipSync(GetGpuResources(), m_state_only);
 	if (!m_state_only) // (f5, KYTY_NATIVE_RENDER=map; f5b: the per-pass ceiling's windows read the GPU thread's times)

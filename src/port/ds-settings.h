@@ -49,6 +49,12 @@ extern const int     kLanguageCount;
 extern const Choice  kShadows[];
 extern const int     kShadowCount;
 extern const char* const kShadowsMuyBajo; // (sombras-muy-bajo) the game convars of Sombras "Muy bajo"
+// (sombras-lejanas) "Sombras lejanas" / "Distancia de dibujado lejana": De serie ("", nothing written), Extremo, Ultra,
+// Alto, Medio, Bajo. Presets of Calidad general never set them.
+extern const Choice  kFarLevels[];
+extern const Choice  kShadowFarLevels[];
+extern const int     kShadowFarLevelCount;
+extern const int     kFarLevelCount;
 extern const Choice  kIbl[];         // (10-29) Iluminacion IBL: Mitad, Completa
 extern const int     kIblCount;
 extern const Choice  kTess[];        // (10-29) Teselado: Bajo, Medio, Alto, Ultra, Extremo
@@ -173,7 +179,9 @@ struct Settings {
 	// [Graficos] (10-23, the launcher's "Calidad grafica" and "Modos Souls")
 	std::string souls_mode = "ninguno"; // ninguno, ligero (30 x2 AMD), equilibrado (45 x2 AMD), ultra, extremo, low (PC low profile)
 	bool        gpu8 = false;        // Optimizacion tarjetas 8 GB (the menu sets the light preset)
-	std::string shadows = "maximo";  // maximo, alto (190 m), medio (125 m), bajo (60 m)
+	std::string shadows = "maximo";  // Sombras cercanas (clave vieja "sombras"): las 2 cascadas cercanas del sol
+	std::string shadows_far = "";    // (sombras-lejanas) Sombras lejanas: "" de serie, extremo, ultra, alto, medio, bajo
+	std::string draw_far = "";       // (sombras-lejanas) Distancia de dibujado lejana: los mismos niveles
 	std::string detail = "alto";     // ultra, muy-alto, alto (the game's), normal, bajo
 	std::string ibl = "";            // iluminacion_ibl: mitad (HalfResX), completa (Full); empty: by the output (4K completa, else mitad)
 	std::string tess = "";           // teselado: bajo, medio, alto, ultra, extremo; empty: by the output (4K alto, else medio)

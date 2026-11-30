@@ -43,6 +43,12 @@ void Install(Program* program);
 bool     SetRenderHeightLive(uint32_t height, uint32_t width = 0);
 uint32_t RenderHeightNow();
 uint32_t RenderWidthNow(); // (menu-aplicar 3) its width
+// (pantalla-vivo, KYTY_MENU_NATIVO=1) The game's frame after its upscaler (KYTY_OUTPUT_HEIGHT's InstallOutputSize) at
+// `height` (16:9) while playing: the same three immediates rewritten, the PSML context's output and the LOD display
+// height with it; the caller then calls SetRenderHeightLive (which makes the game rebuild its targets). Only up to
+// the height the game started with (BootOutputHeight). nullptr: done; else why not (Spanish, for the log).
+const char* SetOutputSizeLive(uint32_t height);
+uint32_t    BootOutputHeight();
 // KYTY_DS_FORCE_MODE=cinematic|performance (run-windows.ps1 -ForceMode): the game's graphics mode (its option 0
 // performance, 1 cinematic) as the profile's saved one is read at boot (01.007.000 eboot+0x22cc1, the save's value
 // before the render config index 1 Perf / 2 High is picked from it), and as the default with no save (the system's
