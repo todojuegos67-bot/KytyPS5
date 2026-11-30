@@ -1048,6 +1048,13 @@ struct Server {
 		out.Set("conectados", on);
 		out.Set("invitaciones", mine_in);
 		out.Set("respuestas", answers);
+		if (const J* me_acc = psn.accounts.Get(name)) // (invocar11) a guest accepted: where its host stands
+			if (auto ia = inv_activa.find(me_acc->Get("accountId")->AsStr()); ia != inv_activa.end() && Now() - ia->second.second < 300)
+				if (auto hp = inv_pos.find(ia->second.first); hp != inv_pos.end()) {
+					char b[96];
+					std::snprintf(b, sizeof(b), "%.4f,%.4f,%.4f", hp->second[0], hp->second[1], hp->second[2]);
+					out.Set("destino", J::Str(b));
+				}
 		RondaBarrer(); // (ronda1) rounds whose session is gone or whose player left the game
 		if (auto c = copas.find(name); c != copas.end()) { // (ronda1) the cups of the rounds I was in, once
 			J arr = J::Arr();

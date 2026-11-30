@@ -48,6 +48,7 @@ bool                  g_sign_check = false;
 std::deque<std::pair<std::string, std::string>> g_notices; // (invocar7) who, text: shown by Draw (g_m)
 std::deque<std::pair<std::string, std::chrono::steady_clock::time_point>> g_to_summon; // host: guests' accountIds (g_m)
 std::string           g_join_host;                         // guest: who I accepted (for the countdown text)
+std::string           g_dest;                              // (invocar11) guest: the host's spot "x,y,z" (server, "destino"), g_m
 std::chrono::steady_clock::time_point g_count_start {};    // guest: the 5 s countdown after "Sí"
 bool                  g_counting = false, g_waiting = false;
 int                   g_last_beep = 0; // (invocar8) the countdown number already ticked
@@ -104,6 +105,27 @@ void PlaceInvisibleSign() { // guest, game thread
 	}
 	uint64_t lv2 = Rd64(w + 0x20);
 	if (lv2 == 0 || Rd8(w + 0x30) == 0) lv2 = w + 8;
+	// (invocar11) The guest fell into the void when summoned (log A 20261201-005029): a phantom enters the host's world
+	// where its own sign was, the "summon sign load info" that DsEventProxy::SetSosSignPos (FUN_0021afd0, run by the
+	// stone's event) stores in the game data *(0x27bf378): +0xb40 position (FUN_002f1480), +0xb50 rotation
+	// (FUN_002f1530), +0x50 the map (FUN_002f1570). Without the stone it was never set (0,0,0). Now: SetSosSignPos as the
+	// stone does (this player's map, spot and facing), then the spot replaced by the host's (where the server put the
+	// sign and the host stands: solid ground).
+	const bool load_info = reinterpret_cast<bool(KYTY_SYSV_ABI*)()>(kEb + 0x21afd0)();
+	float       dest[3] {};
+	std::string dest_text;
+	{
+		std::lock_guard lock(g_m);
+		dest_text = g_dest;
+	}
+	const bool have_dest = std::sscanf(dest_text.c_str(), "%f,%f,%f", &dest[0], &dest[1], &dest[2]) == 3;
+	const uint64_t gd = Rd64(kEb + 0x27bf378);
+	if (load_info && have_dest && gd != 0) {
+		auto* f = reinterpret_cast<float*>(gd + 0xb40);
+		f[0] = dest[0], f[1] = dest[1], f[2] = dest[2];
+	}
+	std::printf("[invocar] aparicion: SetSosSignPos %s, sitio %s (%s)\n", load_info ? "ok" : "FALLO", have_dest ? "del anfitrion" : "propio",
+	            dest_text.empty() ? "sin destino del servidor" : dest_text.c_str());
 	reinterpret_cast<Place>(kEb + 0x6798f0)(lv2, 2);
 	const uint64_t mgr = Rd64(lv2 + 8);
 	std::printf("[invocar] senal invisible puesta para %s (estado %u): el anfitrion la tocara solo\n", g_join_host.c_str(),
@@ -395,6 +417,7 @@ void Start() {
 					g_error.clear();
 					g_online = st.online;
 					g_levels = st.levels; // (nivel1)
+					if (!st.dest.empty()) g_dest = st.dest; // (invocar11)
 					for (const auto& c: st.cups) { // (ronda1)
 						std::string names;
 						for (const auto& n: c.winners) names += (names.empty() ? "" : ", ") + n;

@@ -72,6 +72,7 @@ struct InvokeState {
 		long long                points = 0;
 	};
 	std::vector<Cup> cups;
+	std::string      dest; // (invocar11) a guest: the spot of the host that summons it ("x,y,z")
 };
 bool Invoke(const std::string& host_port, const std::string& name, const std::string& password, const std::string& op, const std::string& to,
             const std::string& id, bool yes, InvokeState* state, std::string* error);
