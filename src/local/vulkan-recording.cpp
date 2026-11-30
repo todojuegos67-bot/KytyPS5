@@ -4,6 +4,7 @@
 #include "live-counters.h"
 #include "live-trace-gpu.h"
 #include "local-platform.h"
+#include "ccd-ayuda.h" // (ccd-ayuda)
 #include "par-audit.h"  // (A0b) diagnostic only: KYTY_AUDIT off by default
 #include "par-queues.h" // (A0b) ParQueues::t_side: which translating thread encodes (0 DCB, 1 ACB)
 #include "time-census.h"
@@ -265,6 +266,7 @@ private:
         executing = this;
         LocalPlatform::SetThreadName("Kyty.Record");
         KeepAffinity();
+        CcdAyuda::Register("Record"); // (ccd-ayuda, KYTY_CCD_AYUDA: una carga si apagado)
         uint64_t current = 0;
         for (;;) {
             if ((current & 4095u) == 0) KeepAffinity();

@@ -19,6 +19,7 @@ void NativeWindowRun(const void* guest, uint64_t size, void (*access)(void*), vo
 #include "live-census.h"
 #include "live-counters.h"
 #include "local-platform.h"
+#include "ccd-ayuda.h" // (ccd-ayuda)
 #include "parallel-pages.h"
 #include "spin-gate.h"
 
@@ -265,6 +266,7 @@ private:
 		Raiz::t_upload_thread  = true; // (raiz9: the "[raiz]" line's PROTECT COST, upload threads)
 		// Created by the render thread: do not inherit its dedicated CPU.
 		LocalPlatform::PinThreadToCpuList(std::getenv("KYTY_RECORDING_CPUS"));
+		CcdAyuda::Register("Upload"); // (ccd-ayuda, KYTY_CCD_AYUDA: una carga si apagado)
 		// Pause iterations the worker polls for new copies before it sleeps (while its CPUs idle: spin-gate.h).
 		constexpr uint32_t UploadSpins = 20000;
 		for (;;) {
@@ -458,6 +460,7 @@ private:
 		t_worker              = true;
 		Raiz::t_upload_thread = true;
 		LocalPlatform::PinThreadToCpuList(std::getenv("KYTY_RECORDING_CPUS"));
+		CcdAyuda::Register("UploadProt"); // (ccd-ayuda, KYTY_CCD_AYUDA: una carga si apagado)
 		for (;;) {
 			if (m_stop.load(std::memory_order_seq_cst)) return;
 			const uint64_t head = m_head.load(std::memory_order_acquire);
@@ -560,6 +563,7 @@ private:
 		t_worker              = true;
 		Raiz::t_upload_thread = true; // (raiz9)
 		LocalPlatform::PinThreadToCpuList(std::getenv("KYTY_RECORDING_CPUS"));
+		CcdAyuda::Register("Upload2"); // (ccd-ayuda, KYTY_CCD_AYUDA: una carga si apagado)
 		uint32_t seen = 0;
 		for (;;) {
 			uint32_t posted = 0;
