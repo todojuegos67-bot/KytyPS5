@@ -651,78 +651,16 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 	add("r_ssrEnableOverrides=false;r_fadeOutInstanceOverDistance=15;r_aaSharpenStrengthStatic=2.5;r_aaSharpenStrengthMotion=2.5;"
 	    "r_aaHistorySharpeningStrength=0.8;r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=250;sunShadowCascadeDistance0=40;"
 	    "sunShadowCascadeDistance1=250;r_contactShadowsEnabled=true;r_enableAmbientShadowing=true;r_forceViewportHeightForPixelSizeCalc=-1");
-	// (11-30) [Ghidra FUN_00a11940, every frame] +0xc54 is the height in the LOD pixel-size factor (view+0x14); -1 = the
-	// real 3D height. Values far from it so each level changes the LOD clearly (the old 1080..480 sat next to it).
-	// (reescalado-vivo 4) Los mismos valores que el lanzador (ds-settings.cpp BuildLaunch, como la release 9912587):
-	// Maximo = -1 (la altura real, el valor de fabrica de arriba), solo Ultra la sube.
-	static const std::map<std::string, std::string> quality = {{"ultra", "r_forceViewportHeightForPixelSizeCalc=2160"},
-	                                                           {"standard", "r_forceViewportHeightForPixelSizeCalc=-1"},
-	                                                           {"high", "r_forceViewportHeightForPixelSizeCalc=1080"},
-	                                                           {"low", "r_forceViewportHeightForPixelSizeCalc=720"},
-	                                                           {"optimizado", "r_forceViewportHeightForPixelSizeCalc=600"},
-	                                                           {"lowest", "r_forceViewportHeightForPixelSizeCalc=480"}};
-	if (auto it = quality.find(s.quality); it != quality.end()) add(it->second);
-	static const std::map<std::string, std::string> extra = {
-	    {"refl_ultra", "r_ssrEnableOverrides=true;r_ssrMaxIterations=192;r_ssrMaxRayLength=1400;r_ssrCutoffDistance=1500"},
-	    {"refl_normal", "r_ssrEnableOverrides=true;r_ssrMaxIterations=64;r_ssrMaxRayLength=600;r_ssrCutoffDistance=500"},
-	    {"refl_optimizado", "r_ssrEnableOverrides=true;r_ssrMaxIterations=48;r_ssrMaxRayLength=450;r_ssrCutoffDistance=375"},
-	    {"refl_bajo", "r_ssrEnableOverrides=true;r_ssrMaxIterations=32;r_ssrMaxRayLength=300;r_ssrCutoffDistance=250"},
-	    {"fade_ultra", "r_fadeOutInstanceOverDistance=35"}, {"fade_normal", "r_fadeOutInstanceOverDistance=10"},
-	    {"fade_optimizado", "r_fadeOutInstanceOverDistance=8"}, {"fade_bajo", "r_fadeOutInstanceOverDistance=6"},
-	    {"aa_ultra", "r_aaSharpenStrengthStatic=5;r_aaSharpenStrengthMotion=5;r_aaHistorySharpeningStrength=1.0"},
-	    {"aa_alto", "r_aaSharpenStrengthStatic=3.5;r_aaSharpenStrengthMotion=3.5;r_aaHistorySharpeningStrength=0.9"},
-	    {"aa_optimizado", "r_aaSharpenStrengthStatic=1.6;r_aaSharpenStrengthMotion=1.6;r_aaHistorySharpeningStrength=0.6"},
-	    {"aa_bajo", "r_aaSharpenStrengthStatic=1.2;r_aaSharpenStrengthMotion=1.2;r_aaHistorySharpeningStrength=0.5"},
-	    {"aa_no", "r_aaSharpenStrengthStatic=0;r_aaSharpenStrengthMotion=0;r_aaHistorySharpeningStrength=0"}};
-	for (const std::string& k: {"refl_" + s.reflections, "fade_" + s.object_fade, "aa_" + s.aa_sharp})
-		if (auto it = extra.find(k); it != extra.end()) add(it->second);
-	static const std::map<std::string, std::string> details = {
-	    {"ultra", "r_virtualGeometryNumShadowCascades=4;sunShadowMaxDistance=1000;sunShadowCascadeDistance0=65;sunShadowCascadeDistance1=142;"
-	              "sunShadowCascadeDistance2=300;sunShadowCascadeDistance3=1000;sunShadowLightDistance=1000;r_contactShadowsEnabled=true;"
-	              "r_fadeOutInstanceOverDistance=60;r_ssrEnableOverrides=true;r_ssrMaxIterations=256;r_ssrMaxRayLength=1600;r_ssrCutoffDistance=5000"},
-	    {"muy-alto", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=250;sunShadowCascadeDistance0=40;sunShadowCascadeDistance1=250"},
-	    {"alto", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=200;sunShadowCascadeDistance0=35;sunShadowCascadeDistance1=200"},
-	    {"normal", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=180;sunShadowCascadeDistance0=30;sunShadowCascadeDistance1=180"},
-	    {"optimizado", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=150;sunShadowCascadeDistance0=28;sunShadowCascadeDistance1=150"},
-	    {"bajo", "r_virtualGeometryNumShadowCascades=1;sunShadowMaxDistance=125;sunShadowCascadeDistance0=125"}};
-	if (auto it = details.find(s.detail); it != details.end()) add(it->second);
-	static const std::map<std::string, std::string> shadows = {
-	    {"alto", "sunShadowMaxDistance=190;sunShadowLightDistance=1000"},
-	    {"medio", "sunShadowMaxDistance=125;sunShadowLightDistance=1000"},
-	    {"optimizado", "sunShadowMaxDistance=90;sunShadowLightDistance=1000;r_enableAmbientShadowing=false"},
-	    {"bajo", "r_virtualGeometryNumShadowCascades=1;sunShadowMaxDistance=15;sunShadowCascadeDistance0=15;sunShadowLightDistance=1000;"
-	              "r_enableAmbientShadowing=false;r_enableSpotShadows=false;r_contactShadowsEnabled=false"},
-	    {"muy-bajo", kShadowsMuyBajo}}; // (sombras-muy-bajo) ds-settings.cpp
-	if (auto it = shadows.find(s.shadows); it != shadows.end()) add(it->second);
-	else t["r_enableSpotShadows"] = GameSettingLevel(s, "gs_spot") == 1 ? "false" : "true"; // (Ajustes del juego's choice)
-	if (s.shadows != "bajo" && s.shadows != "muy-bajo" && t.count("r_enableSpotShadows") == 0) t["r_enableSpotShadows"] = GameSettingLevel(s, "gs_spot") == 1 ? "false" : "true";
-	static const std::map<std::string, std::string> tess = {
-	    {"no", "r_tessellationEnable=false"},
-	    {"muy-bajo", "r_tessellationEnable=true;r_tessellationDensity=3.0;r_tessellationSmallestEdgeLength=0.10;r_tessellationFadeOutStart=5.0;r_tessellationFadeOutRange=2.0;r_tessellationDisplacementScale=0.5"},
-	    {"bajo", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"},
-	    {"medio", "r_tessellationEnable=true;r_tessellationDensity=8.0;r_tessellationSmallestEdgeLength=0.04;r_tessellationFadeOutStart=12.0;r_tessellationFadeOutRange=3.0;r_tessellationDisplacementScale=1.0"},
-	    {"alto", "r_tessellationEnable=true;r_tessellationDensity=18.0;r_tessellationSmallestEdgeLength=0.02;r_tessellationFadeOutStart=15.0;r_tessellationFadeOutRange=3.0;r_tessellationDisplacementScale=1.0"},
-	    {"ultra", "r_tessellationEnable=true;r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.015;r_tessellationFadeOutStart=25.0;r_tessellationFadeOutRange=5.0;r_tessellationDisplacementScale=1.15"},
-	    {"extremo", "r_tessellationEnable=true;r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.01;r_tessellationFadeOutStart=40.0;r_tessellationFadeOutRange=8.0;r_tessellationDisplacementScale=1.3"},
-	    {"ps4pro", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"},
-	    {"ps4", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"},
-	    {"optimizado", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"}};
-	// [Ghidra] CascadedShadows (0xa11220) renders all 4 cascades every frame (loop 0..3, RenderShadowCascade
-	// FUN_00a13650 -> FUN_00a13e60; r_virtualGeometryNumShadowCascades +0xa00 only gates FUN_00a57af0). What a cascade
-	// draws is what its culling finds inside its split: the splits past the cascade count and past sunShadowMaxDistance
-	// are pinned to that distance, so those cascades cover nothing and draw (almost) nothing, in the game's pass and in
-	// the native one (which replays what the game emits for each cascade, gancho 0xab57d0).
-	{
-		const int   n   = std::clamp(std::atoi(t.count("r_virtualGeometryNumShadowCascades") ? t["r_virtualGeometryNumShadowCascades"].c_str() : "2"), 0, 4); // (0: Muy bajo)
-		const float max_d = static_cast<float>(std::atof(t.count("sunShadowMaxDistance") ? t["sunShadowMaxDistance"].c_str() : "250"));
-		for (int k = 0; k < 4; k++) {
-			const std::string key = "sunShadowCascadeDistance" + std::to_string(k);
-			const float       v   = t.count(key) ? static_cast<float>(std::atof(t[key].c_str())) : max_d;
-			if (k >= n - 1 || v > max_d) t[key] = std::to_string(k >= n - 1 ? max_d : v);
-		}
-	}
-	t["r_iblResolution"] = s.ibl == "completa" ? "0" : s.ibl == "baja" ? "3" : "1"; // (EIBLResolution: Full 0, HalfX 1, HalfXY 3)
-	if (auto it = tess.find(s.tess); it != tess.end()) add(it->second);
+	// (reescalado-vivo 5) Lo mismo que el lanzador, de la misma tabla (ds-settings.cpp LevelConvarsMain /
+	// LevelConvarsExtra / GameSettingsConvars, en su orden: lo de despues gana); los valores de fabrica de arriba solo
+	// devuelven lo que un nivel no pone (al pasar en vivo de un nivel que si lo pone a otro que no).
+	add("r_enableSpotShadows=true;r_tessellationEnable=true;r_tessellationDisplacementScale=1.0");
+	add(LevelConvarsMain(s));
+	add(LevelConvarsExtra(s, SrDisplayHeight() >= 2160));
+	add(GameSettingsConvars(s));
+	// (the slot is the enum: EIBLResolution Full 0, HalfResX 1, HalfResY 2, HalfResXAndY 3 [Ghidra FUN_00950960])
+	if (auto it = t.find("r_iblResolution"); it != t.end())
+		it->second = it->second == "Full" ? "0" : it->second == "HalfResY" ? "2" : it->second == "HalfResXAndY" ? "3" : "1";
 	return t;
 }
 

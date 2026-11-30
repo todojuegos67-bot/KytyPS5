@@ -843,6 +843,87 @@ void ResetGameSettings(Settings* s) {
 	s->game_settings = out;
 }
 
+// (reescalado-vivo 5) LA tabla de valores por nivel: la usan el lanzador (BuildLaunch: KYTY_GAME_CONVARS y
+// KYTY_GAME_CONVARS_EXTRA) y el menu del juego en vivo (ds-menu-nativo.inc CvTargets), sin copias: el mismo nivel da el
+// mismo valor de cada convar se elija donde se elija. Valores de la release 9912587 (lo nuevo: Distancia Ultra,
+// Sombras Muy bajo, Teselado Apagado / Muy bajo, IBL Baja). Orden: lo de despues gana.
+std::string LevelConvarsMain(const Settings& s) {
+	std::string out;
+	const auto  add = [&](const std::string& v) {
+		if (!v.empty()) out += (out.empty() ? "" : ";") + v;
+	};
+	static const std::map<std::string, std::string> quality = {
+	    // (reescalado-vivo 4) Como la release 9912587: Maximo ("standard", el de Rendimiento) sin convar = la altura real
+	    // (-1); 2880/2160 de a9037ba7 mantenian los modelos detallados mas lejos (mas draws en el hilo de render). Solo
+	    // Ultra / Extremo ("ultra") suben de la altura real.
+	    {"ultra", "r_forceViewportHeightForPixelSizeCalc=2160"}, {"high", "r_forceViewportHeightForPixelSizeCalc=1080"},
+	    {"low", "r_forceViewportHeightForPixelSizeCalc=720"}, {"optimizado", "r_forceViewportHeightForPixelSizeCalc=600"},
+	    {"lowest", "r_forceViewportHeightForPixelSizeCalc=480"}};
+	if (auto it = quality.find(s.quality); it != quality.end()) add(it->second);
+	static const std::map<std::string, std::string> extra = {
+		    {"refl_ultra", "r_ssrEnableOverrides=true;r_ssrMaxIterations=192;r_ssrMaxRayLength=1400;r_ssrCutoffDistance=1500"},
+		    {"refl_normal", "r_ssrEnableOverrides=true;r_ssrMaxIterations=64;r_ssrMaxRayLength=600;r_ssrCutoffDistance=500"},
+		    {"refl_optimizado", "r_ssrEnableOverrides=true;r_ssrMaxIterations=48;r_ssrMaxRayLength=450;r_ssrCutoffDistance=375"},
+		    {"refl_bajo", "r_ssrEnableOverrides=true;r_ssrMaxIterations=32;r_ssrMaxRayLength=300;r_ssrCutoffDistance=250"},
+		    {"fade_ultra", "r_fadeOutInstanceOverDistance=35"},
+		    {"fade_normal", "r_fadeOutInstanceOverDistance=10"},
+		    {"fade_optimizado", "r_fadeOutInstanceOverDistance=8"},
+		    {"fade_bajo", "r_fadeOutInstanceOverDistance=6"},
+		    {"aa_ultra", "r_aaSharpenStrengthStatic=5;r_aaSharpenStrengthMotion=5;r_aaHistorySharpeningStrength=1.0"},
+		    {"aa_alto", "r_aaSharpenStrengthStatic=3.5;r_aaSharpenStrengthMotion=3.5;r_aaHistorySharpeningStrength=0.9"},
+		    {"aa_optimizado", "r_aaSharpenStrengthStatic=1.6;r_aaSharpenStrengthMotion=1.6;r_aaHistorySharpeningStrength=0.6"},
+		    {"aa_bajo", "r_aaSharpenStrengthStatic=1.2;r_aaSharpenStrengthMotion=1.2;r_aaHistorySharpeningStrength=0.5"},
+		    {"aa_no", "r_aaSharpenStrengthStatic=0;r_aaSharpenStrengthMotion=0;r_aaHistorySharpeningStrength=0"}};
+	for (const std::string& k: {"refl_" + s.reflections, "fade_" + s.object_fade, "aa_" + s.aa_sharp})
+		if (auto it = extra.find(k); it != extra.end()) add(it->second);
+	static const std::map<std::string, std::string> details = {
+		    {"ultra", "r_virtualGeometryNumShadowCascades=4;sunShadowMaxDistance=1000;sunShadowCascadeDistance0=65;sunShadowCascadeDistance1=142;"
+		              "sunShadowCascadeDistance2=300;sunShadowCascadeDistance3=1000;sunShadowLightDistance=1000;r_contactShadowsEnabled=true;"
+		              "r_fadeOutInstanceOverDistance=60;r_ssrEnableOverrides=true;r_ssrMaxIterations=256;r_ssrMaxRayLength=1600;"
+		              "r_ssrCutoffDistance=5000;r_iblResolution=Full;r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.015;"
+		              "r_tessellationFadeOutStart=25.0;r_tessellationFadeOutRange=5.0"},
+		    {"muy-alto", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=250;sunShadowCascadeDistance0=40;sunShadowCascadeDistance1=250;"
+		                 "r_iblResolution=Full;r_tessellationDensity=18.0;r_tessellationSmallestEdgeLength=0.02;r_tessellationFadeOutStart=15.0;"
+		                 "r_tessellationFadeOutRange=3.0"},
+		    {"normal", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=180;sunShadowCascadeDistance0=30;sunShadowCascadeDistance1=180;"
+		               "r_iblResolution=HalfResX;r_tessellationDensity=6.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=9.0;"
+		               "r_tessellationFadeOutRange=3.0"},
+		    {"optimizado", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=150;sunShadowCascadeDistance0=28;sunShadowCascadeDistance1=150;"
+		                   "r_iblResolution=HalfResX;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.07;r_tessellationFadeOutStart=7.5;"
+		                   "r_tessellationFadeOutRange=2.5"},
+		    {"bajo", "r_virtualGeometryNumShadowCascades=1;sunShadowMaxDistance=125;sunShadowCascadeDistance0=125;r_iblResolution=HalfResX;"
+		             "r_tessellationDensity=4.0;r_tessellationSmallestEdgeLength=0.08;r_tessellationFadeOutStart=6.0;r_tessellationFadeOutRange=2.0"}};
+	if (auto it = details.find(s.detail); it != details.end()) add(it->second);
+	static const std::map<std::string, std::string> shadows = {
+		    {"alto", "sunShadowMaxDistance=190;sunShadowLightDistance=1000"},
+		    {"medio", "sunShadowMaxDistance=125;sunShadowLightDistance=1000"},
+		    {"optimizado", "sunShadowMaxDistance=90;sunShadowLightDistance=1000;r_enableAmbientShadowing=false"},
+		    {"bajo", "sunShadowMaxDistance=60;sunShadowLightDistance=1000;r_enableAmbientShadowing=false;r_enableSpotShadows=false"},
+		    {"muy-bajo", kShadowsMuyBajo}};
+	if (auto it = shadows.find(s.shadows); it != shadows.end()) add(it->second);
+	return out;
+}
+
+std::string LevelConvarsExtra(const Settings& s, bool cine4k) {
+	const std::string ibl  = !s.ibl.empty() ? s.ibl : cine4k ? "completa" : "mitad";
+	const std::string tess = !s.tess.empty() ? s.tess : cine4k ? "alto" : "medio";
+	// (reescalado-vivo 5) Los niveles de la release con sus valores de la release; r_tessellationEnable=true y
+	// r_tessellationDisplacementScale=1.0 en ellos para que al volver en vivo desde Apagado / Muy bajo quede como al
+	// lanzar ([Ghidra FUN_0095c140: 0x2f2ad28 -> cfg+0x968, 0x2f2b888 -> cfg+0x978, rango 0..10]).
+	static const std::map<std::string, std::string> tess_cv = {
+	    {"no", "r_tessellationEnable=false"},
+	    {"muy-bajo", "r_tessellationEnable=true;r_tessellationDensity=3.0;r_tessellationSmallestEdgeLength=0.10;r_tessellationFadeOutStart=5.0;r_tessellationFadeOutRange=2.0;r_tessellationDisplacementScale=0.5"},
+	    {"bajo", "r_tessellationEnable=true;r_tessellationDensity=4.0;r_tessellationSmallestEdgeLength=0.08;r_tessellationFadeOutStart=6.0;r_tessellationFadeOutRange=2.0;r_tessellationDisplacementScale=1.0"},
+	    {"optimizado", "r_tessellationEnable=true;r_tessellationDensity=6.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=9.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=1.0"},
+	    {"medio", "r_tessellationEnable=true;r_tessellationDensity=8.0;r_tessellationSmallestEdgeLength=0.04;r_tessellationFadeOutStart=12.0;r_tessellationFadeOutRange=3.0;r_tessellationDisplacementScale=1.0"},
+	    {"alto", "r_tessellationEnable=true;r_tessellationDensity=18.0;r_tessellationSmallestEdgeLength=0.02;r_tessellationFadeOutStart=15.0;r_tessellationFadeOutRange=3.0;r_tessellationDisplacementScale=1.0"},
+	    {"ultra", "r_tessellationEnable=true;r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.015;r_tessellationFadeOutStart=25.0;r_tessellationFadeOutRange=5.0;r_tessellationDisplacementScale=1.0"},
+	    {"extremo", "r_tessellationEnable=true;r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.01;r_tessellationFadeOutStart=40.0;r_tessellationFadeOutRange=8.0;r_tessellationDisplacementScale=1.0"}};
+	std::string x = std::string("r_iblResolution=") + (ibl == "completa" ? "Full" : ibl == "baja" ? "HalfResXAndY" : "HalfResX");
+	if (auto it = tess_cv.find(tess); it != tess_cv.end()) x += ";" + it->second;
+	return x;
+}
+
 std::string GameSettingsConvars(const Settings& s) {
 	std::string out;
 	for (const auto& g: kGameSettings) {
@@ -1387,37 +1468,14 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		env.Set("KYTY_DS_FORCE_MODE", "performance");
 		cine4k = out_h >= 2160;
 	}
-	static const std::map<std::string, std::string> convars = {
-	    // (reescalado-vivo 4) Como la release 9912587: Maximo ("standard", el de Rendimiento) sin convar = la altura real
-	    // (-1); 2880/2160 de a9037ba7 mantenian los modelos detallados mas lejos (mas draws en el hilo de render). Solo
-	    // Ultra / Extremo ("ultra") suben de la altura real.
-	    {"ultra", "r_forceViewportHeightForPixelSizeCalc=2160"}, {"high", "r_forceViewportHeightForPixelSizeCalc=1080"},
-	    {"low", "r_forceViewportHeightForPixelSizeCalc=720"}, {"optimizado", "r_forceViewportHeightForPixelSizeCalc=600"},
-	    {"lowest", "r_forceViewportHeightForPixelSizeCalc=480"}};
-	// (11-30) [Ghidra FUN_00a11940, every frame] +0xc54 replaces the 3D height in the LOD pixel-size factor (view+0x14);
-	// -1 (Medio) = the real 3D height. The old 1080/720/600/480 sat next to the real height (DLSS/FSR ~720-1080): no change.
-	if (auto it = convars.find(quality); it != convars.end() && demons) env.AppendConvars(it->second);
+	if (demons) { // (reescalado-vivo 5) la tabla unica de niveles (LevelConvarsMain), la misma que el menu del juego
+		if (const std::string m = LevelConvarsMain(s); !m.empty()) env.AppendConvars(m);
+	}
 	if (amd_al) env.Set("KYTY_ANTILAG", "1"); // (run-windows -AntiLag)
 	if (demons) {
 		// run-windows.ps1 $gfxExtra / -PostOff / $detailConvars / -Shadows (10-24: the cascade cuts spread, 75 % log +
 		// 25 % linear from 0.5 m, the last one the maximum: else the far away was drawn black).
 		const bool far = s.detail == "ultra"; // (10-24) the launcher's Ultra = run-windows' "Lejana"
-		static const std::map<std::string, std::string> extra = {
-		    {"refl_ultra", "r_ssrEnableOverrides=true;r_ssrMaxIterations=192;r_ssrMaxRayLength=1400;r_ssrCutoffDistance=1500"},
-		    {"refl_normal", "r_ssrEnableOverrides=true;r_ssrMaxIterations=64;r_ssrMaxRayLength=600;r_ssrCutoffDistance=500"},
-		    {"refl_optimizado", "r_ssrEnableOverrides=true;r_ssrMaxIterations=48;r_ssrMaxRayLength=450;r_ssrCutoffDistance=375"},
-		    {"refl_bajo", "r_ssrEnableOverrides=true;r_ssrMaxIterations=32;r_ssrMaxRayLength=300;r_ssrCutoffDistance=250"},
-		    {"fade_ultra", "r_fadeOutInstanceOverDistance=35"},
-		    {"fade_normal", "r_fadeOutInstanceOverDistance=10"},
-		    {"fade_optimizado", "r_fadeOutInstanceOverDistance=8"},
-		    {"fade_bajo", "r_fadeOutInstanceOverDistance=6"},
-		    {"aa_ultra", "r_aaSharpenStrengthStatic=5;r_aaSharpenStrengthMotion=5;r_aaHistorySharpeningStrength=1.0"},
-		    {"aa_alto", "r_aaSharpenStrengthStatic=3.5;r_aaSharpenStrengthMotion=3.5;r_aaHistorySharpeningStrength=0.9"},
-		    {"aa_optimizado", "r_aaSharpenStrengthStatic=1.6;r_aaSharpenStrengthMotion=1.6;r_aaHistorySharpeningStrength=0.6"},
-		    {"aa_bajo", "r_aaSharpenStrengthStatic=1.2;r_aaSharpenStrengthMotion=1.2;r_aaHistorySharpeningStrength=0.5"},
-		    {"aa_no", "r_aaSharpenStrengthStatic=0;r_aaSharpenStrengthMotion=0;r_aaHistorySharpeningStrength=0"}};
-		for (const std::string& k: {"refl_" + s.reflections, "fade_" + s.object_fade, "aa_" + s.aa_sharp})
-			if (auto it = extra.find(k); it != extra.end()) env.AppendConvars(it->second);
 		std::string post;
 		const auto  off = [&](bool on, const char* convar) {
             if (!on) post += (post.empty() ? "" : ";") + std::string(convar);
@@ -1429,49 +1487,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		off(s.eye_adapt, "r_exposureEyeAdaptEnable=false");
 		if (!post.empty()) env.AppendConvars(post);
 		if (far) env.Default("KYTY_RT_SHADOWS_FADE", "250");
-		static const std::map<std::string, std::string> details = {
-		    {"ultra", "r_virtualGeometryNumShadowCascades=4;sunShadowMaxDistance=1000;sunShadowCascadeDistance0=65;sunShadowCascadeDistance1=142;"
-		              "sunShadowCascadeDistance2=300;sunShadowCascadeDistance3=1000;sunShadowLightDistance=1000;r_contactShadowsEnabled=true;"
-		              "r_fadeOutInstanceOverDistance=60;r_ssrEnableOverrides=true;r_ssrMaxIterations=256;r_ssrMaxRayLength=1600;"
-		              "r_ssrCutoffDistance=5000;r_iblResolution=Full;r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.015;"
-		              "r_tessellationFadeOutStart=25.0;r_tessellationFadeOutRange=5.0"},
-		    {"muy-alto", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=250;sunShadowCascadeDistance0=40;sunShadowCascadeDistance1=250;"
-		                 "r_iblResolution=Full;r_tessellationDensity=18.0;r_tessellationSmallestEdgeLength=0.02;r_tessellationFadeOutStart=15.0;"
-		                 "r_tessellationFadeOutRange=3.0"},
-		    {"normal", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=180;sunShadowCascadeDistance0=30;sunShadowCascadeDistance1=180;"
-		               "r_iblResolution=HalfResX;r_tessellationDensity=6.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=9.0;"
-		               "r_tessellationFadeOutRange=3.0"},
-		    {"optimizado", "r_virtualGeometryNumShadowCascades=2;sunShadowMaxDistance=150;sunShadowCascadeDistance0=28;sunShadowCascadeDistance1=150;"
-		                   "r_iblResolution=HalfResX;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.07;r_tessellationFadeOutStart=7.5;"
-		                   "r_tessellationFadeOutRange=2.5"},
-		    {"bajo", "r_virtualGeometryNumShadowCascades=1;sunShadowMaxDistance=125;sunShadowCascadeDistance0=125;r_iblResolution=HalfResX;"
-		             "r_tessellationDensity=4.0;r_tessellationSmallestEdgeLength=0.08;r_tessellationFadeOutStart=6.0;r_tessellationFadeOutRange=2.0"}};
-		if (auto it = details.find(s.detail); it != details.end()) env.AppendConvars(it->second);
-		static const std::map<std::string, std::string> shadows = {
-		    {"alto", "sunShadowMaxDistance=190;sunShadowLightDistance=1000"},
-		    {"medio", "sunShadowMaxDistance=125;sunShadowLightDistance=1000"},
-		    {"optimizado", "sunShadowMaxDistance=90;sunShadowLightDistance=1000;r_enableAmbientShadowing=false"},
-		    {"bajo", "sunShadowMaxDistance=60;sunShadowLightDistance=1000;r_enableAmbientShadowing=false;r_enableSpotShadows=false"},
-		    {"muy-bajo", kShadowsMuyBajo}};
-		if (auto it = shadows.find(s.shadows); it != shadows.end()) env.AppendConvars(it->second);
 		{
 			// (10-29) Iluminacion IBL and Teselado: first in KYTY_GAME_CONVARS_EXTRA (applied after KYTY_GAME_CONVARS, so they
 			// win over Detalle's own IBL / tessellation values); a user's own extra list after them.
-			const std::string ibl  = !s.ibl.empty() ? s.ibl : cine4k ? "completa" : "mitad";
-			const std::string tess = !s.tess.empty() ? s.tess : cine4k ? "alto" : "medio";
-			static const std::map<std::string, std::string> tess_cv = {
-			    {"no", "r_tessellationEnable=false"},
-			    {"muy-bajo", "r_tessellationEnable=true;r_tessellationDensity=3.0;r_tessellationSmallestEdgeLength=0.10;r_tessellationFadeOutStart=5.0;r_tessellationFadeOutRange=2.0;r_tessellationDisplacementScale=0.5"},
-			    {"bajo", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"},
-			    {"medio", "r_tessellationEnable=true;r_tessellationDensity=8.0;r_tessellationSmallestEdgeLength=0.04;r_tessellationFadeOutStart=12.0;r_tessellationFadeOutRange=3.0;r_tessellationDisplacementScale=1.0"},
-			    {"alto", "r_tessellationEnable=true;r_tessellationDensity=18.0;r_tessellationSmallestEdgeLength=0.02;r_tessellationFadeOutStart=15.0;r_tessellationFadeOutRange=3.0;r_tessellationDisplacementScale=1.0"},
-			    {"ultra", "r_tessellationEnable=true;r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.015;r_tessellationFadeOutStart=25.0;r_tessellationFadeOutRange=5.0;r_tessellationDisplacementScale=1.15"},
-			    {"extremo", "r_tessellationEnable=true;r_tessellationDensity=20.0;r_tessellationSmallestEdgeLength=0.01;r_tessellationFadeOutStart=40.0;r_tessellationFadeOutRange=8.0;r_tessellationDisplacementScale=1.3"},
-			    {"ps4pro", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"},
-			    {"ps4", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"},
-			    {"optimizado", "r_tessellationEnable=true;r_tessellationDensity=5.0;r_tessellationSmallestEdgeLength=0.06;r_tessellationFadeOutStart=8.0;r_tessellationFadeOutRange=2.5;r_tessellationDisplacementScale=0.75"}};
-			std::string x = std::string("r_iblResolution=") + (ibl == "completa" ? "Full" : ibl == "baja" ? "HalfResXAndY" : "HalfResX");
-			if (auto it = tess_cv.find(tess); it != tess_cv.end()) x += ";" + it->second;
+			std::string x = LevelConvarsExtra(s, cine4k); // (reescalado-vivo 5) la tabla unica
 			// (ds-pc-port37) The "Ajustes del juego" next (the launcher's order: IBL / tessellation, its game settings, the user's).
 			if (const std::string g = GameSettingsConvars(s); !g.empty()) x += ";" + g;
 			if (const std::string old = env.Get("KYTY_GAME_CONVARS_EXTRA"); !old.empty()) x += ";" + old;

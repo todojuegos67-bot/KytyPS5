@@ -318,6 +318,10 @@ int  GameSettingLevel(const Settings& settings, const char* id);
 void SetGameSettingLevel(Settings* settings, const char* id, int level);
 void ResetGameSettings(Settings* settings); // "Todo predeterminado": every entry at Predeterminado (explicit 0 where def != 0)
 std::string GameSettingsConvars(const Settings& settings);
+// (reescalado-vivo 5) La tabla unica de valores por nivel (lanzador y menu del juego): Distancia, Reflejos,
+// Desvanecimiento, Nitidez del AA, Detalle, Sombras; y IBL + Teselado (las que van despues).
+std::string LevelConvarsMain(const Settings& settings);
+std::string LevelConvarsExtra(const Settings& settings, bool cine4k);
 std::string ShadowFilterLevel(const Settings& settings); // "" (0) or "1".."3"
 
 // `title_id` from sce_sys/param.json (empty: unknown, the Demon's Souls engine settings still apply: this is its port).
