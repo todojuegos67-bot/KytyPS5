@@ -283,6 +283,12 @@ struct UpscaleInputs {
 [[nodiscard]] int  UpscalerKind();
 [[nodiscard]] bool UpscalerKindReady(int kind);
 void               SetUpscalerLive(int kind);
+// (reescalado-vivo 3) The game menu's "Modelo DLSS" live: "auto" (NVIDIA's per mode), "K" (DLSS 4), "L" / "M" (DLSS 4.5);
+// the next upscale sets DLSS's options again with it (Streamline remakes the NGX feature) and resets the history 2 frames.
+void               SetDlssPresetLive(const char* preset);
+// (reescalado-vivo 3) The game menu's frame generation off / on live (as launched: DLSS-G or FSR 3 FG; their resources kept).
+void               SetFrameGenUserOff(bool off);
+[[nodiscard]] bool FrameGenUserOff();
 // Records DLSS into `command` (outside a render pass; the images in their `layout`s): false when it could not.
 [[nodiscard]] bool Upscale(vk::CommandBuffer command, const UpscaleInputs& inputs);
 // KYTY_SSGI=1|2: screen-space GI on the color before the upscaler (in Upscale).

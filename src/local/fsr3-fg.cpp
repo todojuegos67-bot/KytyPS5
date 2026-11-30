@@ -1412,7 +1412,8 @@ void BeforePresent(GraphicContext& graphics, const FrameGen::FrameInputs* inputs
 		return;
 	}
 
-	const bool generate = usable && g_fg_context != nullptr;
+	// (reescalado-vivo 3) Frame generation apagada desde el menu del juego: el contexto se queda, solo no genera.
+	const bool generate = usable && g_fg_context != nullptr && !FrameGen::FrameGenUserOff();
 	++g_frame_id;
 	ffxConfigureDescFrameGeneration config {};
 	config.header.type             = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;

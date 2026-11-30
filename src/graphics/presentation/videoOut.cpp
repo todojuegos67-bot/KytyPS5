@@ -1871,7 +1871,7 @@ bool FlipQueue::Flip(uint32_t micros, bool when_ready) {
 		// (Smooth 120 held the intro to 40, 10-18). In the world the floors as they were (no new pacing there).
 		// CutsceneHeld too: the intro the title replays after idling reads no files (cached), so CinematicPlaying never
 		// comes on; it ran uncapped at ~110 fps (too fast) with FSR 3 generating, then the GPU hung (log 20261109-013819).
-		fg_off = MoviePlaying() || CutsceneFgOff() || !PlayerInputSeen();
+		fg_off = MoviePlaying() || CutsceneFgOff() || !PlayerInputSeen() || Graphics::FrameGen::FrameGenUserOff(); // (reescalado-vivo 3)
 		// (cutfg) In a cutscene with generation on only SceneFreeFloor's 60 holds the real frames (fixed step a frame).
 		const bool cutscene = CinematicPlaying() || CutsceneHeld();
 		if (scene_free) floor = std::max(floor, SceneFreeFloor());

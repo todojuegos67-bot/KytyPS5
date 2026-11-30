@@ -325,7 +325,7 @@ std::vector<Row> BuildRows(const Settings& s) {
 		rows.push_back(std::move(r));
 	}
 	if (g_rt.pc.nvidia && s.res.rfind("dlss", 0) == 0) {
-		Row r {I18n::T("Modelo DLSS"), I18n::T("auto, K = DLSS 4, L y M = DLSS 4.5. Se aplica al reiniciar el juego.")};
+		Row r {I18n::T("Modelo DLSS"), I18n::T("auto, K = DLSS 4, L y M = DLSS 4.5. Al momento.")};
 		for (int i = 0; i < kDlssPresetCount; i++) r.opts.push_back({kDlssPresets[i].id, I18n::T(kDlssPresets[i].label)});
 		r.cur  = find(r.opts, s.dlss_preset);
 		r.kind = 2;
@@ -396,7 +396,12 @@ void Change(const Row& r, int dir) {
 			else if (int w = 0, h = 0; std::sscanf(id.c_str(), "%dx%d", &w, &h) == 2) s.width = w, s.height = h;
 			break;
 		case 1: s.res = id; break;
-		case 2: s.dlss_preset = id; break;
+		case 2:
+			s.dlss_preset = id;
+			Libs::Graphics::FrameGen::SetDlssPresetLive(id.c_str()); // (reescalado-vivo 3) al momento
+			std::printf("[reescalado-vivo] Modelo DLSS %s (menu del port): al momento\n", id.c_str());
+			std::fflush(stdout);
+			break;
 		case 3: s.sharpness = id; break;
 		case 4:
 			if (FixedFg(s)) return;
@@ -554,11 +559,29 @@ std::string ResFamily(const std::string& res) {
 bool DlssSession() { // (reescalado-vivo) the upscaler in use now (the menu can change it), not the one at start
 	return Libs::Graphics::FrameGen::UpscalerKind() == 1 && Loader::DemonsSoulsSuperResolution::GameUpscalerOn();
 }
+// (reescalado-vivo 3) Frame generation en el menu del juego, como la lanza el lanzador (ds-settings.cpp BuildLaunch): la
+// que se lanzo se apaga / enciende al momento (DLSS-G: modo eOff con sus recursos; FSR 3 FG: frameGenerationEnabled;
+// frame-gen.cpp SetFrameGenUserOff) y su multiplicador DLSS x2..x4 al momento (PortLive::fg_generate, hasta lo lanzado);
+// sin FG lanzada, encenderla queda para el proximo inicio (su swapchain y su contexto se crean al arrancar). Equipo
+// modesto / Modo Souls (FixedFg): x2 fija, la fila sin mas opcion.
+const Choice kFgFija[]  = {{"fija", "x2 (fija: Equipo modesto)"}};
+const Choice kFgDlss[]  = {{"0", "Apagada"}, {"1", "DLSS x2"}, {"2", "DLSS x3"}, {"3", "DLSS x4"}};
+const Choice kFgOnOff[] = {{"0", "Apagada"}, {"1", "Encendida"}};
+const Choice kFgNueva[] = {{"0", "Apagada"}, {"1", "x2 (al reiniciar)"}};
+std::string FgLaunched() { // (lo que BuildLaunch lanzo de verdad)
+	const Settings& l = g_rt.launched;
+	if (FixedFg(l) || l.equipo_modesto) return "amd-x2";
+	if (!g_rt.pc.nvidia && l.framegen.rfind("dlss", 0) == 0) return "sin-fg";
+	return l.framegen.empty() ? std::string("sin-fg") : l.framegen;
+}
+bool FgFija() { return FixedFg(g_rt.launched) || g_rt.launched.equipo_modesto; }
 int g_res_measure = 0; // frames left to time after a render size change (NativeTick)
 std::chrono::steady_clock::time_point g_res_last {};
 double g_res_worst = 0.0;
 NRow g_nrows[] = {
     {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
+    {"MODELODLSS", "Modelo DLSS", "auto, K = DLSS 4, L y M = DLSS 4.5 (solo con DLSS). Al momento (DLSS se rehace, un fotograma).", kDlssPresets, kDlssPresetCount, &Settings::dlss_preset, nullptr, -1, 'p'},
+    {"FRAMEGEN", "Frame generation", "Apagar / encender la generación de fotogramas y su multiplicador. Al momento (la que se lanzó).", kFgOnOff, 2, nullptr, nullptr, -1, 'g'},
     {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS: menos calidad, más FPS. Al momento (un fotograma más lento).", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
     {"RES3D", "Resolución 3D", "Altura a la que se dibuja el 3D (el reescalado la sube a tu pantalla). Al momento (un fotograma más lento).", kRes3d, 8, nullptr, nullptr, -1, 'r'},
     {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco).", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
@@ -878,6 +901,13 @@ int NIndex(const NRow& r, const Settings& s) {
 			if (f == r.choices[i].id) return i;
 		return r.count - 1;
 	}
+	if (r.live == 'g') { // (Frame generation: lo que corre ahora)
+		if (r.choices == kFgFija) return 0;
+		if (r.choices == kFgNueva) return s.framegen != "sin-fg" && !s.framegen.empty() ? 1 : 0;
+		if (Libs::Graphics::FrameGen::FrameGenUserOff()) return 0;
+		if (r.choices == kFgDlss) return std::clamp(g_fg_live > 0 ? g_fg_live : FixedDlssGenerated(FgLaunched()), 1, r.count - 1);
+		return 1;
+	}
 	if (r.str == nullptr) { // (Resolución 3D / Calidad del reescalado: the height in effect, the nearest choice)
 		const int  now   = static_cast<int>(Loader::DemonsSoulsRenderSize::RenderHeightNow());
 		const auto h_of  = [&](int i) {
@@ -902,8 +932,21 @@ void InstallNative() {
 	std::vector<MenuNativoUi::Row> rows;
 	const char* upscaler = std::getenv("KYTY_UPSCALER");
 	const bool  sr       = upscaler != nullptr && *upscaler != '\0';
+	for (auto& r: g_nrows) { // (reescalado-vivo 3) las opciones de Frame generation segun lo lanzado
+		if (r.live != 'g') continue;
+		const std::string fg = FgLaunched();
+		const int         dl = FixedDlssGenerated(fg);
+		if (FgFija()) r.choices = kFgFija, r.count = 1;
+		else if (fg == "sin-fg") r.choices = kFgNueva, r.count = 2;
+		else if (dl > 0) r.choices = kFgDlss, r.count = 1 + std::min(dl, 3);
+		else r.choices = kFgOnOff, r.count = 2;
+		std::printf("[reescalado-vivo] FG en el menu del juego: lanzada %s -> %d opciones%s\n", fg.c_str(), r.count,
+		            FgFija() ? " (fija por Equipo modesto / Modo Souls: no se puede quitar)" : "");
+		std::fflush(stdout);
+	}
 	for (const auto& r: g_nrows) {
 		if ((r.live == 'r' || r.live == 'q') && !sr) continue; // (no upscaler: Resolución 3D / Calidad not offered)
+		if (r.live == 'p' && !g_rt.pc.nvidia) continue;          // (Modelo DLSS: solo NVIDIA)
 		MenuNativoUi::Row x;
 		x.id      = r.id;
 		x.is_bool = false; // (log 20261130-002341-971: on / off entries never reached S; every entry is a choice list now)
@@ -1078,6 +1121,39 @@ void NativeTick() {
 			            : kind == 0 ? "TAA del juego desde su proximo trabajo de render (como sin reescalador en el lanzador)"
 			                        : "ruta PS5 Pro del juego con ese reescalador desde la proxima llamada, historia reiniciada",
 			            size_note != 0 ? (", 3D a " + std::to_string(size_note) + (kind == 1 ? " (tamano optimo de DLSS)" : " (la salida)")).c_str() : "", g_edit.res.c_str());
+			std::fflush(stdout);
+			continue;
+		}
+		if (r.live == 'p') { // (reescalado-vivo 3) Modelo DLSS: al momento con DLSS (frame-gen.cpp rehace sus opciones)
+			g_edit.dlss_preset = r.choices[v].id;
+			Libs::Graphics::FrameGen::SetDlssPresetLive(r.choices[v].id);
+			changed_any = true;
+			std::printf("[reescalado-vivo] MODELODLSS %s: %s (guardado tambien para el proximo inicio)\n", r.choices[v].id,
+			            DlssSession() ? "DLSS rehace sus opciones en la proxima llamada, historia reiniciada"
+			                          : "se usara cuando el reescalador sea DLSS");
+			std::fflush(stdout);
+			continue;
+		}
+		if (r.live == 'g') { // (reescalado-vivo 3) Frame generation
+			const std::string id = r.choices[v].id;
+			if (r.choices == kFgFija) {
+				std::printf("[reescalado-vivo] FRAMEGEN: fija x2 (Equipo modesto / Modo Souls), sin cambios\n");
+			} else if (r.choices == kFgNueva) {
+				g_edit.framegen = id == "0" ? "sin-fg" : (g_rt.pc.nvidia ? "dlss-x2" : "amd-x2");
+				changed_any     = true;
+				std::printf("[reescalado-vivo] FRAMEGEN %s: no se lanzo con FG; guardado para el proximo inicio (framegen=%s)\n",
+				            id.c_str(), g_edit.framegen.c_str());
+			} else {
+				const int gen = std::atoi(id.c_str());
+				Libs::Graphics::FrameGen::SetFrameGenUserOff(gen == 0);
+				if (gen > 0 && r.choices == kFgDlss) {
+					g_fg_live             = gen;
+					PortLive::fg_generate = gen;
+				}
+				std::printf("[reescalado-vivo] FRAMEGEN %s: %s (lanzada %s; al momento, sus recursos se quedan)\n", id.c_str(),
+				            gen == 0 ? "apagada" : r.choices == kFgDlss ? ("DLSS x" + std::to_string(gen + 1)).c_str() : "encendida",
+				            FgLaunched().c_str());
+			}
 			std::fflush(stdout);
 			continue;
 		}

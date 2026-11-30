@@ -194,6 +194,8 @@ std::atomic<int> g_sr_kind {0}; // 0 none, 1 DLSS, 2 XeSS, 3 FSR 3.1, 4 FSR 4 (f
 // (reescalado-vivo) The upscaler the game's menu asked for (SetUpscalerLive, the menu's thread), taken by Upscale at its
 // next call (the render thread: every read of g_sr_kind in one upscale sees one kind); -1 none asked.
 std::atomic<int> g_sr_kind_next {-1};
+std::atomic<uint32_t> g_dlss_preset_gen {0};   // (reescalado-vivo 3) SetDlssPresetLive
+std::atomic<bool>     g_fg_user_off {false};   // (reescalado-vivo 3) SetFrameGenUserOff
 int              g_sr_switch_reset = 0; // upscales left with the history reset after a live change of upscaler
 std::atomic<uint64_t> g_sr_main_output {0}; // (reescalado-vivo) the main consumer's output, width << 32 | height
 Camera   g_camera;              // Kyty.Gpu: the current guest frame
@@ -1493,6 +1495,16 @@ bool DlssEvaluate(VkCommandBuffer command, const VulkanImage& color, vk::ImageVi
 	static vk::Extent2D      set_render[2] {}, set_output[2] {};
 	static int               fresh[2] {}; // (menu-nativo-ui) frames left with the history reset after a size change
 	const int                slot = taa_slot ? 1 : 0;
+	static uint32_t          preset_seen[2] {}; // (reescalado-vivo 3) Modelo DLSS changed live: options set again
+	if (const uint32_t pg = g_dlss_preset_gen.load(std::memory_order_acquire); pg != preset_seen[slot]) {
+		preset_seen[slot] = pg;
+		if (set_render[slot].width != 0) {
+			std::printf("[reescalado-vivo] DLSS modelo %s: opciones de nuevo (Streamline rehace el feature de NGX), historia reiniciada\n",
+			            std::getenv("KYTY_DLSS_PRESET") != nullptr && *std::getenv("KYTY_DLSS_PRESET") != '\0' ? std::getenv("KYTY_DLSS_PRESET") : "auto");
+			std::fflush(stdout);
+			set_render[slot] = {};
+		}
+	}
 	if (set_render[slot] != render || set_output[slot] != upscale) {
 		// (The 3D's size changed while playing - the game's Options "Resolución 3D" / "Calidad del reescalado": its
 		// history (the previous frames at the old size, their jitter phase) is no image of this one; without a reset
@@ -1813,7 +1825,8 @@ void BeforePresent(const FrameInputs* inputs, vk::Extent2D backbuffer, vk::Rect2
 	static uint32_t run_with = 0, run_without = 0;
 	run_with           = usable ? run_with + 1 : 0;
 	run_without        = usable ? 0 : run_without + 1;
-	const bool mode_on = g_mode_set == 1 ? run_without < 30 : run_with >= 10;
+	// (reescalado-vivo 3) && no apagada desde el menu del juego (SetFrameGenUserOff; sus recursos se quedan).
+	const bool mode_on = (g_mode_set == 1 ? run_without < 30 : run_with >= 10) && !FrameGenUserOff();
 	// 10-22: the dynamic Reflex limit is target / m of the current m while DLSS-G is on, none while it is off.
 	if (g_dlssg_dynamic) DynApplyReflexLimit(mode_on ? g_dyn_gen : -1);
 	else if (g_fixed_floor) DynApplyReflexLimit(mode_on ? g_generate : -1); // 10-23: fixed x4 likewise (flip floor 56)
@@ -3686,6 +3699,25 @@ void SetUpscalerLive(int kind) {
 	g_sr_kind_next.store(kind, std::memory_order_relaxed);
 }
 
+// (reescalado-vivo 3) Ver frame-gen.h. The letter goes in KYTY_DLSS_PRESET (read where DLSS's options are set); the
+// generation makes the next upscale set them again.
+void SetDlssPresetLive(const char* preset) {
+	const bool auto_pick = preset == nullptr || *preset == '\0' || std::strcmp(preset, "auto") == 0;
+#ifdef _WIN32
+	_putenv_s("KYTY_DLSS_PRESET", auto_pick ? "" : preset);
+#else
+	if (auto_pick) unsetenv("KYTY_DLSS_PRESET");
+	else setenv("KYTY_DLSS_PRESET", preset, 1);
+#endif
+	g_dlss_preset_gen.fetch_add(1, std::memory_order_release);
+}
+void SetFrameGenUserOff(bool off) {
+	g_fg_user_off.store(off, std::memory_order_relaxed);
+}
+bool FrameGenUserOff() {
+	return g_fg_user_off.load(std::memory_order_relaxed);
+}
+
 namespace {
 // The PS5 Pro path's images as our upscalers take them.
 void AsVulkanImage(const UpscaleImage& in, VulkanImage& out) {
@@ -3891,6 +3923,19 @@ static bool UpscaleStreamline(vk::CommandBuffer command, const UpscaleInputs& in
 	static vk::Extent2D refused_render {}, refused_output {};
 	static int          size_fresh = 0; // (reescalado-vivo) frames left with the history reset after a live size change
 	if (refused_render == inputs.color.extent && refused_output == inputs.output.extent) return false;
+	static uint32_t preset_seen = 0; // (reescalado-vivo 3) Modelo DLSS changed live: options set again, history reset
+	if (const uint32_t pg = g_dlss_preset_gen.load(std::memory_order_acquire); pg != preset_seen) {
+		preset_seen = pg;
+		if (options_render.width != 0) {
+			const char* p = std::getenv("KYTY_DLSS_PRESET");
+			std::printf("[reescalado-vivo] DLSS modelo %s: opciones de nuevo con el tamano %ux%u (Streamline rehace el feature de "
+			            "NGX), historia reiniciada 2 fotogramas\n",
+			            p != nullptr && *p != '\0' ? p : "auto", options_render.width, options_render.height);
+			std::fflush(stdout);
+			options_render = {}, options_output = {};
+			size_fresh     = 2;
+		}
+	}
 	if (options_render != inputs.color.extent || options_output != inputs.output.extent) {
 		const auto   change_start = std::chrono::steady_clock::now();
 		const vk::Extent2D size_before = options_render;

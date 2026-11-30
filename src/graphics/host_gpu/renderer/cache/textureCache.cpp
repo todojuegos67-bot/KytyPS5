@@ -1,4 +1,5 @@
 #include "local/techo-faltas.h" // (faltas2, KYTY_FALTAS_TEX)
+#include "local/res-vivo-gc.h" // (reescalado-vivo 3)
 #include <atomic>
 #include <memory>
 #include <tuple>
@@ -9234,11 +9235,113 @@ void TextureCache::RntVerify() {
 	}); });
 }
 
+// (reescalado-vivo 3) Ver local/res-vivo-gc.h. Con m_lock tomado (RunGarbageCollector).
+void TextureCache::ResVivoPass(uint64_t tick) {
+	if (!ResVivoGc::On()) return;
+	struct Estado {
+		uint64_t gen = 0, t = 0, t0 = 0, nuevo = 0, antes = 0, pico = 0, n = 0, bytes = 0;
+		uint64_t viejos[4] {};
+		int      nv     = 0;
+		bool     activo = false;
+	};
+	static Estado e;
+	const auto    uso = [&]() -> uint64_t { return m_graphics.CanReportMemoryUsage() ? m_graphics.GetDeviceMemoryUsage() : m_total_used_memory; };
+	if (const uint64_t gen = ResVivoGc::g_pedido.load(std::memory_order_acquire); gen != e.gen) {
+		// (cambios seguidos antes de acabar: los tamanos viejos de todos, la VRAM de antes del primero)
+		Estado sig;
+		sig.gen   = gen;
+		sig.t     = tick;
+		sig.nuevo = ResVivoGc::g_nuevo.load(std::memory_order_relaxed);
+		if (e.activo) {
+			sig.t0 = e.t0, sig.antes = e.antes, sig.pico = e.pico, sig.n = e.n, sig.bytes = e.bytes;
+			for (int i = 0; i < e.nv; i++)
+				if (e.viejos[i] != sig.nuevo && sig.nv < 4) sig.viejos[sig.nv++] = e.viejos[i];
+		} else {
+			sig.t0 = tick, sig.antes = uso(), sig.pico = sig.antes;
+		}
+		if (const uint64_t v = ResVivoGc::g_viejo.load(std::memory_order_relaxed); v != sig.nuevo) {
+			bool ya = false;
+			for (int i = 0; i < sig.nv; i++) ya = ya || sig.viejos[i] == v;
+			if (!ya && sig.nv < 4) sig.viejos[sig.nv++] = v;
+		}
+		sig.activo = true;
+		e          = sig;
+		return;
+	}
+	if (!e.activo) return;
+	e.pico = std::max(e.pico, uso());
+	const uint64_t edad = tick - e.t;
+	if (edad != 10 && edad != 60 && edad != 180) return;
+	const auto k_viejo = [&](uint32_t w, uint32_t h) -> uint32_t {
+		for (int i = 0; i < e.nv; i++)
+			if (const uint32_t k = ResVivoGc::Divisor(w, h, static_cast<uint32_t>(e.viejos[i] >> 32u), static_cast<uint32_t>(e.viejos[i])); k != 0) return k;
+		return 0;
+	};
+	const auto ow = static_cast<uint32_t>(e.viejos[0] >> 32u), oh = static_cast<uint32_t>(e.viejos[0]);
+	const auto nw = static_cast<uint32_t>(e.nuevo >> 32u), nh = static_cast<uint32_t>(e.nuevo);
+	// Las sustitutas: (formato, k) de lo usado desde el cambio con el tamano nuevo / k.
+	std::vector<uint64_t> nuevas;
+	std::vector<ImageId>  viejas;
+	m_lru_cache.ForEachItemBelow(UINT64_MAX, [&](ImageId id) {
+		const auto* im = m_slot_images.try_get(id);
+		if (im == nullptr || !im->registered || im->IsSparse() || im->usage.video_out) return false;
+		const auto& u = im->usage;
+		if (!(u.render_target || u.depth_target || im->info.IsDepth())) return false;
+		const uint32_t w = im->info.extent.width, h = im->info.extent.height;
+		if (w == h) return false; // (mapas de sombras)
+		const uint64_t usada = m_lru_cache.TickOf(im->lru_id);
+		// En uso: tocada en los ultimos 9 fotogramas (las tablas tocan lo suyo cada 8, VramDrv::InUseTicks).
+		if (usada + 9 >= tick) {
+			if (const uint32_t k = ResVivoGc::Divisor(w, h, nw, nh); k != 0) nuevas.push_back(uint64_t {static_cast<uint32_t>(im->info.pixel_format)} << 8u | k);
+			return false;
+		}
+		if (usada + 30 < e.t0) return false; // (no estaba en uso con el tamano viejo)
+		if (k_viejo(w, h) == 0) return false;
+		if (TexNativa::AnyOwned(im->info.data.address, im->info.data.End())) return false;
+		viejas.push_back(id);
+		return false;
+	});
+	uint64_t n = 0, bytes = 0, sin_sustituta = 0;
+	for (const auto id: viejas) {
+		auto* im = m_slot_images.try_get(id);
+		if (im == nullptr || !im->registered || m_lru_cache.TickOf(im->lru_id) + 9 >= tick) continue;
+		const uint32_t k = k_viejo(im->info.extent.width, im->info.extent.height);
+		if (std::find(nuevas.begin(), nuevas.end(), uint64_t {static_cast<uint32_t>(im->info.pixel_format)} << 8u | k) == nuevas.end()) {
+			sin_sustituta++;
+			continue;
+		}
+		if (n < 12) {
+			std::printf("[reescalado-vivo] RT viejo liberado 0x%llx %ux%u f%u %llu MiB (sin usar en los ultimos 9 fotogramas, sustituto %ux%u)\n",
+			            static_cast<unsigned long long>(im->info.data.address), im->info.extent.width, im->info.extent.height,
+			            static_cast<uint32_t>(im->info.pixel_format), static_cast<unsigned long long>(im->info.data.size >> 20u),
+			            (nw + k - 1) / k, (nh + k - 1) / k);
+		}
+		n++;
+		bytes += im->info.data.size;
+		VramReparto::Evicted(im->info.data.address, im->info.data.size);
+		if (im->IsGpuModified()) im->ClearGpuModified(); // (contenido del tamano viejo: el juego ya lo rehizo; sin descarga)
+		DeleteImage(id);
+		LiveCounters::Add(LiveCounters::GcImageDeletes);
+	}
+	e.n += n;
+	e.bytes += bytes;
+	std::printf("[reescalado-vivo] VRAM %ux%u (%d tamano(s) viejo(s)) -> %ux%u, fotograma +%llu: liberados %llu RT del tamano viejo (%llu MiB; en total %llu, "
+	            "%llu MiB), sin sustituta (se quedan) %llu; VRAM antes %llu MiB, pico %llu, ahora %llu (presupuesto %llu)\n",
+	            ow, oh, e.nv, nw, nh, static_cast<unsigned long long>(edad), static_cast<unsigned long long>(n),
+	            static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(e.n),
+	            static_cast<unsigned long long>(e.bytes >> 20u), static_cast<unsigned long long>(sin_sustituta),
+	            static_cast<unsigned long long>(e.antes >> 20u), static_cast<unsigned long long>(e.pico >> 20u),
+	            static_cast<unsigned long long>(uso() >> 20u), static_cast<unsigned long long>(m_graphics.GetTotalMemoryBudget(false) >> 20u));
+	std::fflush(stdout);
+	if (edad == 180) e.activo = false;
+}
+
 void TextureCache::RunGarbageCollector() {
 	EraseRetired();
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
 	RamSpillPass(tick); // (VRAM-RAM-SPILL)
+	ResVivoPass(tick);  // (reescalado-vivo 3) los RT del tamano viejo tras un cambio de resolucion en vivo
 	if (tick == 0) { // (POOL8) que pool del juego se aplico (lo pone el lanzador: texturePoolSizeMiBs)
 		const char* pool = std::getenv("KYTY_DS_TEXTURE_POOL_MB");
 		std::printf("[texpool] pool de texturas del juego: %s MiB (texturePoolSizeMiBs; sin poner = 8192 de fabrica)\n",

@@ -8,6 +8,7 @@
 #include "loader/runtimeLinker.h"
 #include "local/local-platform.h"
 #include "kernel/memory.h" // (menu-nativo-ui) SetRenderHeightLive
+#include "local/res-vivo-gc.h" // (reescalado-vivo 3) los RT del tamano viejo, liberados tras el cambio
 
 #include <algorithm>
 #include <cmath>
@@ -497,6 +498,7 @@ bool SetRenderHeightLive(uint32_t height, uint32_t width) {
 	if (ok) {
 		g_render = size;
 		if (g_lod_render_height != 0) g_lod_render_height = size.height;
+		ResVivoGc::Pedir(before.width, before.height, size.width, size.height); // (reescalado-vivo 3)
 	}
 	std::printf("[menu-nativo] resolucion 3D: %ux%u -> %ux%u %s\n", before.width, before.height, size.width, size.height,
 	            ok ? "(el juego rehace sus render targets en el proximo fotograma)" : "NO aplicada (escritura rechazada)");
