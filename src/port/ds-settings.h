@@ -213,6 +213,7 @@ struct Settings {
 	std::string corner_shadow = "0"; // Sombra rincones: 0 Normal, 1 Alta, 2 Maxima (with Oclusion RT only)
 	bool        motion_blur = true, dof = true, vignette = true, bloom = true, eye_adapt = true;
 	bool        af16 = false;        // KYTY_FORCE_AF=16
+	bool        calidad_dinamica = false; // (calidad-dinamica) KYTY_CALIDAD_DINAMICA=1: Sombras y Distancia bajan si los FPS caen de 60 un rato
 	// Texturas (10-25, the launcher's lodbias, default "nitidas"): 0 normales, 1 nitidas (KYTY_TEXTURE_LOD_BIAS=auto),
 	// 2 extra nitidas (log2(ratio) - 1 with an upscaler, -0.5 without; at least -2)
 	std::string texture_sharpness = "1";

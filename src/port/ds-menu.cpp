@@ -17,6 +17,8 @@
 #include "port/ds-online.h" // (online5) Multijugador
 
 #include "local/perf-overlay.h"
+#include "local/blackbox.h"              // (calidad-dinamica) the 3D view or not
+#include "graphics/presentation/videoOut.h" // (calidad-dinamica) movies, cinematics, the world gate
 #include "local/local-platform.h"
 #include "local/sim-cpus.h" // (sim-cpus2)
 #include "local/ram-guard.h"
@@ -4790,6 +4792,8 @@ void LauncherQuality(Settings& s) {
 	LChoice("Distancia", kQualities, kQualityCount, s.quality, "Distancia de dibujado: a menos nivel, los objetos lejanos pasan antes a modelos más simples. Más FPS si va justo el procesador.");
 	LChoice("Sombras", kShadows, kShadowCount, s.shadows, "Sombras: Medio = las del sol hasta 125 m, Bajo = hasta 60 m y sin sombras de focos ni ambientales, Muy bajo = casi sin sombras (solo las de muy cerca). Más FPS, pero pueden aparecer de golpe.");
 	LChoice("Detalle", kDetails, kDetailCount, s.detail, "Detalle del juego: sombras (cascadas y distancia), iluminación de entorno y relieve (teselado). Ultra > Muy alto (modo cine) > Alto (modo rendimiento de PS5) > Normal > Bajo.");
+	LCheckRow("Calidad dinámica (baja sombras y distancia si los FPS caen de 60 un rato)", s.calidad_dinamica,
+	          "Si el juego va un rato por debajo de 60 FPS (o el hilo de render llega al límite), baja Sombras y Distancia un nivel cada vez, hasta Optimizado como mucho. Cuando vuelve a unos 80 FPS, las devuelve a lo que elegiste. No actúa en menús, cargas, vídeos ni cinemáticas.");
 	{
 		const float y = RowY();
 		LCheck(y, "Filtrado x16", s.af16, "Filtrado anisotrópico x16: suelos y paredes nítidos a lo lejos y en ángulo. Cuesta muy poco.", 10);
