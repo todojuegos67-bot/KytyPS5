@@ -25,6 +25,10 @@ enum Cell : uint32_t {
 	// (decodificar) TableEvaluate entero, sus lecturas de palabras (read_run) y localizar (locate), TableGather: ciclos y
 	// llamadas, ambos muestreados 1/8 (las llamadas = muestras x 8: sin contar cada llamada).
 	YEval, YRead, YLocate, YGather, NEval, NRead, NLocate, NGather,
+	// (repite) Evaluaciones (draws+dispatches de tabla) cuyo contenido evaluado (bloques + palabras de imagen), cuyas
+	// direcciones leidas, o ambas, son las mismas que en el fotograma anterior (tabla directa de 64K con etiqueta de
+	// fotograma: una colision solo cuenta de menos). Y el suelo del reloj: ciclos de un par de lecturas TSC vacio.
+	NRepEval, NRepContent, NRepAddr, NRepBoth, YFloor, NFloor,
 	NCells
 };
 inline std::atomic<uint64_t> g[NCells] {};
@@ -81,6 +85,33 @@ struct SampledCall {
 	SampledCall& operator=(const SampledCall&) = delete;
 };
 
+// (repite) Una evaluacion con exito: su hash de contenido y de direcciones, del fotograma `frame`.
+struct RepEntry {
+	uint64_t hash = 0, frame = 0;
+};
+inline RepEntry g_rep[3][65536] {};
+inline bool RepSeen(uint32_t kind, uint64_t hash, uint64_t frame) {
+	auto&      e    = g_rep[kind][hash & 65535u];
+	const bool seen = e.hash == hash && e.frame + 1 == frame;
+	if (e.hash != hash || e.frame != frame) e.hash = hash, e.frame = frame;
+	return seen;
+}
+inline void NoteEval(uint64_t content, uint64_t addresses, uint64_t frame) {
+	Add(NRepEval);
+	const bool c = RepSeen(0, content, frame), a = RepSeen(1, addresses, frame);
+	const bool b = RepSeen(2, content ^ (addresses * 0x9e3779b97f4a7c15ull), frame);
+	if (c) Add(NRepContent);
+	if (a) Add(NRepAddr);
+	if (b) Add(NRepBoth);
+	// El suelo del reloj, una muestra cada 64 evaluaciones (para restar de leer/localizar: cada muestra paga un par).
+	thread_local uint32_t k = 0;
+	if ((++k & 63u) == 0) {
+		const uint64_t t0 = __rdtsc();
+		Add(YFloor, __rdtsc() - t0);
+		Add(NFloor);
+	}
+}
+
 inline void Window(double frames, double ns_per_cycle) {
 	if (!Techo::On() || frames <= 0) return;
 	static uint64_t last[NCells] {};
@@ -96,6 +127,20 @@ inline void Window(double frames, double ns_per_cycle) {
 	std::printf("[render-desglose] decodificar por fotograma: evaluar %.3f ms (%.0f llamadas) de ello leer palabras %.3f ms "
 	            "(%.0f) y localizar %.3f ms (%.0f) | reunir %.3f ms (%.0f)\n",
 	            ms(YEval), pf(NEval), ms(YRead), pf(NRead), ms(YLocate), pf(NLocate), ms(YGather), pf(NGather));
+	{
+		const double floors = static_cast<double>(v[NFloor] - last[NFloor]);
+		const double floor_ns = floors > 0 ? static_cast<double>(v[YFloor] - last[YFloor]) * ns_per_cycle / floors : 0.0;
+		const auto   net = [&](Cell y, Cell n) {
+            const double total = ms(y) - pf(n) * floor_ns / 1e6;
+            return total > 0 ? total : 0.0;
+		};
+		const double evals = pf(NRepEval);
+		const auto   pct   = [&](Cell c) { return evals > 0 ? pf(c) * 100.0 / evals : 0.0; };
+		std::printf("[render-desglose] reloj: par TSC vacio %.1f ns; sin el reloj: evaluar %.3f ms, leer %.3f ms, localizar %.3f ms "
+		            "| repiten del fotograma anterior (de %.0f evaluaciones): contenido %.1f%%, direcciones %.1f%%, ambos %.1f%%\n",
+		            floor_ns, net(YEval, NEval), net(YRead, NRead), net(YLocate, NLocate), evals, pct(NRepContent),
+		            pct(NRepAddr), pct(NRepBoth));
+	}
 	std::fflush(stdout);
 	for (uint32_t i = 0; i < NCells; ++i) last[i] = v[i];
 }
