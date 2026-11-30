@@ -52,6 +52,8 @@ extern const char* const kShadowsMuyBajo; // (sombras-muy-bajo) the game convars
 // (sombras-lejanas) "Sombras lejanas" / "Distancia de dibujado lejana": De serie ("", nothing written), Extremo, Ultra,
 // Alto, Medio, Bajo. Presets of Calidad general never set them.
 extern const Choice  kFarLevels[];
+extern const Choice  kShadowFarLevels[];
+extern const int     kShadowFarLevelCount;
 extern const int     kFarLevelCount;
 extern const Choice  kIbl[];         // (10-29) Iluminacion IBL: Mitad, Completa
 extern const int     kIblCount;

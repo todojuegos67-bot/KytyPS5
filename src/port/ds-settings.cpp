@@ -89,6 +89,9 @@ extern const char* const kShadowsMuyBajo =
 // (sombras-lejanas) De serie (empty: nothing written, the game's own) first; then the five levels.
 const Choice kFarLevels[] = {{"", "De serie"}, {"extremo", "Extremo"}, {"ultra", "Ultra"}, {"alto", "Alto"}, {"medio", "Medio"}, {"bajo", "Bajo"}};
 const int    kFarLevelCount = 6;
+// (sombras-lejanas-muy-bajo) Sombras lejanas tiene ademas Muy bajo (el usuario): 30 / 60 m
+const Choice kShadowFarLevels[] = {{"", "De serie"}, {"extremo", "Extremo"}, {"ultra", "Ultra"}, {"alto", "Alto"}, {"medio", "Medio"}, {"bajo", "Bajo"}, {"muy-bajo", "Muy bajo"}};
+const int    kShadowFarLevelCount = 7;
 const Choice kIbl[] = {{"baja", "Baja"}, {"mitad", "Media"}, {"completa", "Alta"}}; // EIBLResolution HalfXY 3, HalfX 1, Full 0
 const int    kIblCount = 3;
 // (calidad-general) + the PS4 consoles' own (the game's renderconfig_ps4_neo / ps4_base): PS4 Pro 5 / 0.05 / 9 / 3,
@@ -908,7 +911,8 @@ std::string SunCascades(const Settings& s, const std::string& line) {
 	static const Near near_levels[] = {{"alto", 6.0f, 18.0f}, {"medio", 5.0f, 15.0f}, {"optimizado", 4.5f, 13.0f}, {"bajo", 4.0f, 12.0f}};
 	struct Far { const char* id; float c2, c3, light; };
 	static const Far far_levels[] = {{"extremo", 160.0f, 700.0f, 1000.0f}, {"ultra", 100.0f, 400.0f, 1000.0f}, {"alto", 60.0f, 250.0f, 0.0f},
-	                                 {"medio", 45.0f, 160.0f, 0.0f},       {"bajo", 35.0f, 100.0f, 0.0f}};
+	                                 {"medio", 45.0f, 160.0f, 0.0f},       {"bajo", 35.0f, 100.0f, 0.0f},
+	                                 {"muy-bajo", 30.0f, 60.0f, 0.0f}};
 	float c[4]  = {6.5f, 20.0f, 60.0f, 250.0f}; // (the game's)
 	float light = 0.0f;
 	bool  own   = true;
