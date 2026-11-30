@@ -6396,7 +6396,8 @@ void DrawNoCheats(float width, float height) {
 		dl->AddCircleFilled(mc, mr, IM_COL32(12, 16, 26, 255), 32);
 		for (int k = 3; k >= 1; k--) dl->AddCircleFilled(mc, mr * (0.45f + 0.12f * k + 0.05f * pl), Ca(150, 190, 255, 0.05f * k), 32);
 		dl->AddCircle(mc, mr, Ca(222, 196, 140, 0.55f + 0.45f * hot), 32, std::max(1.0f, U(1.4f)));
-		Icons::Draw(dl, Icons::Soul, mc, mr * (1.25f + 0.06f * pl), Ca(190, 215, 255, 0.95f));
+		// (sin-trucos-icono, el usuario) un escudo: jugar limpio (antes el alma, que se confundia con ONLINE)
+		Icons::Draw(dl, Icons::Shield, mc, mr * (1.15f + 0.06f * pl), Ca(190, 215, 255, 0.95f));
 		const float lx = mc.x + mr + Px(16);
 		const char* title = I18n::T("SIN TRUCOS"), *sub = I18n::T(on ? "Activado" : "Desactivado");
 		const float ts = FitTile(cinzel, title, Px(19), U(2.5f), b.x - Px(10) - lx), ss = FitTile(cinzel, sub, Px(14), U(1), b.x - Px(10) - lx);
