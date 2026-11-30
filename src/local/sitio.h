@@ -3,6 +3,7 @@
 // another one than the last table draw's in the same command buffer but whose targets are identical (table-xpr.inc).
 // With KYTY_TECHO=1 a line [sitio] every ~5 s: targets skipped and set transits skipped a frame.
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +19,21 @@ namespace Sitio {
 		std::printf("[sitio] KYTY_SITIO=%d (%s)\n", is ? 1 : 0, is ? "encendido" : "apagado");
 		return is;
 	}();
-	return on;
+	if (!on) return false;
+	// (sitio-alterna) KYTY_SITIO_ALTERNA=1: on 10 s / off 10 s, to compare in the same spot; each switch is logged.
+	static const bool alterna = [] { const char* a = std::getenv("KYTY_SITIO_ALTERNA"); return a != nullptr && a[0] == '1'; }();
+	if (!alterna) return true;
+	using Clock = std::chrono::steady_clock;
+	static const Clock::time_point t0 = Clock::now();
+	const auto                     secs  = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - t0).count();
+	const bool                     phase = ((secs / 10) % 2) == 0;
+	static std::atomic<int>        last {-1};
+	const int                      prev = last.exchange(phase ? 1 : 0, std::memory_order_relaxed);
+	if (prev != (phase ? 1 : 0)) {
+		std::printf("[sitio] ALTERNA: %s (segundo %lld)\n", phase ? "ENCENDIDO" : "APAGADO", static_cast<long long>(secs));
+		std::fflush(stdout);
+	}
+	return phase;
 }
 
 inline std::atomic<uint64_t> g_targets {0}, g_transits {0};
