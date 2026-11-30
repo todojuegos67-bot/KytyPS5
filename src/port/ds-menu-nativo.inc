@@ -585,6 +585,9 @@ bool FgFija() { return FixedFg(g_rt.launched) || g_rt.launched.equipo_modesto; }
 // No message of any UI cgpr reaches SettingsItemConfig or a data source; S (all the port reads) is written only on
 // ItemValue (FUN_00fa5e60) and ItemResetToDefault (FUN_00fa62b0), and the reset of a key that is not the game's own
 // (FUN_00effe10, default branch) reports "unchanged" (no S write). So APLICAR stays a row moved left / right.
+// (boton-aplicar 2) With the game patched (local/menu-aplicar.h, KYTY_MENU_NATIVO=1): APLICAR is a copy of DisplayAdjust
+// whose message is kApplyMsg; the hook at SettingsCP11's handler FUN_0159d510 counts it (g_apply_presses) and NativeTick
+// applies. If the hook is not in, the row above stays.
 const Choice kAplicar[] = {{"0", "APLICAR"}, {"1", "APLICAR"}}; // (reescalado-vivo 7) cualquier movimiento = aplicar
 int g_res_measure = 0; // frames left to time after a render size change (NativeTick)
 std::chrono::steady_clock::time_point g_res_last {};
@@ -967,6 +970,7 @@ void InstallNative() {
 		for (const char* e: kEffects)
 			if (std::strcmp(r.id, e) == 0) x.tab = 2;
 		if (std::strcmp(r.id, "APLICAR") == 0) {
+			x.button = true; // (boton-aplicar 2) a pressed entry if the hook is in (MenuNativoUi::AsButton), else this row
 			for (int t = 0; t < 3; t++) {
 				MenuNativoUi::Row twin = x;
 				twin.tab               = t;
@@ -1095,6 +1099,16 @@ void NativeTick() {
 		std::printf("[menu-nativo] %s: %s elegido\n", r.id,
 		            r.choices == nullptr ? (v != 0 ? "si" : "no") : r.choices[v].id);
 		std::fflush(stdout);
+	}
+	{ // (boton-aplicar 2) X / Enter on the APLICAR button (the hook's count; a press is never lost between two reads)
+		static uint32_t seen = 0;
+		const uint32_t  now_presses = MenuNativoUi::g_apply_presses.load(std::memory_order_relaxed);
+		if (now_presses != seen) {
+			seen      = now_presses;
+			apply_now = true;
+			std::printf("[menu-nativo] boton APLICAR pulsado\n");
+			std::fflush(stdout);
+		}
 	}
 	if (apply_now) {
 		std::string list;

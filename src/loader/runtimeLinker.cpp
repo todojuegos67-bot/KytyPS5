@@ -36,6 +36,7 @@
 #include "loader/demonsSoulsInmortal.h"
 #include "graphics/host_gpu/renderer/demonsSouls.h"
 #include "local/golpes.h" // (golpes7) arreglo del golpe que atraviesa
+#include "local/menu-aplicar.h" // (boton-aplicar 2) KYTY_MENU_NATIVO=1: boton APLICAR (gancho en FUN_0159d510)
 #include "loader/elf.h"
 #include "loader/gamePatch.h"
 #include "loader/jit.h"
@@ -1702,6 +1703,9 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	if (!m_programs.empty() && m_programs.front() != nullptr && Libs::Graphics::DemonsSouls::IsSupportedGame() &&
 	    m_programs.front()->file_name.filename() == "eboot.bin")
 		Golpes::InstallOnce(m_programs.front()->base_vaddr); // (golpes7) arreglo del golpe que atraviesa (KYTY_GOLPES_FIX=0 lo apaga), [golpes] con KYTY_GOLPES=1
+	if (!m_programs.empty() && m_programs.front() != nullptr && Libs::Graphics::DemonsSouls::IsSupportedGame() &&
+	    m_programs.front()->file_name.filename() == "eboot.bin")
+		MenuAplicar::Install(m_programs.front()->base_vaddr); // (boton-aplicar 2) solo con KYTY_MENU_NATIVO=1
 	// (audit1) KYTY_DS_WRITE_AUDIT=1, off by default. Last: DemonsSoulsGpuPages (above) verifies whole functions this
 	// patches the entries of, and every patch above has checked the game's own bytes by now.
 	DemonsSoulsWriteAudit::Install(m_programs.empty() ? nullptr : m_programs.front());

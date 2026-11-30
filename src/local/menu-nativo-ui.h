@@ -49,13 +49,14 @@ struct Row {
 	std::vector<std::pair<std::string, std::string>> opts; // (es, en) for an int row
 	int         def = 0;                                   // the value settings.ini has now (index / 0-1)
 	int         tab = 1;                                   // (menu-tab) 0 REESCALADO, 1 AJUSTES, 2 EFECTOS
+	bool        button = false;                            // (boton-aplicar 2) APLICAR: a pressed entry when the hook is in
 };
 
 inline std::mutex        g_mutex;
 inline std::vector<Row>  g_rows;
 inline std::atomic<bool> g_on {false};
 
-inline uint32_t FnvUpper(std::string_view s) { // FUN_00dd45d0 / FUN_00863ff0
+constexpr uint32_t FnvUpper(std::string_view s) { // FUN_00dd45d0 / FUN_00863ff0
 	uint32_t v = 0x811c9dc5u;
 	for (unsigned char c: s) v = (static_cast<uint32_t>(c >= 'a' && c <= 'z' ? c - 0x20 : c) ^ v) * 0x1000193u;
 	return v;
@@ -65,6 +66,19 @@ inline uint32_t Fnv(std::string_view s) { // class / property names
 	for (unsigned char c: s) v = (c ^ v) * 0x1000193u;
 	return v;
 }
+
+// (boton-aplicar 2) [Ghidra] The Display page's "Ajuste de pantalla" (DisplayAdjust) is a Selectable (class 0x2211bded)
+// whose cgpr event list, on "Selected" (0xb4cc2434), sends ShowDisplayAdjustments (0x22316b6e) to the SettingsCP11
+// component (class 0x1083c5f5) of SettingsPages; its message handler FUN_0159d510 (vtable 0x263c6b0 slot 5) compares
+// the message's hash ([rsi+0x50]) with its five and returns on any other. The APLICAR button is a copy of DisplayAdjust
+// whose entry sends kApplyMsg instead: the game ignores it, local/menu-aplicar.h's hook at the handler's entry counts it.
+constexpr uint32_t kApplyMsg = FnvUpper("PORTAPPLY");
+static_assert(kApplyMsg == 0x4c00a21eu && kApplyMsg != 0x22316b6eu && kApplyMsg != 0x28b68a2du && kApplyMsg != 0xb83f8cb8u &&
+              kApplyMsg != 0x52471954u && kApplyMsg != 0x9a6c9f47u, "the button's message is none of SettingsCP11's own");
+inline std::atomic<bool>     g_apply_hook {false}; // the hook at FUN_0159d510 is in (set before the game reads its UI)
+inline std::atomic<uint32_t> g_apply_presses {0};  // presses of APLICAR seen by the hook
+inline bool                  AsButton(const Row& r) { return r.button && g_apply_hook.load(std::memory_order_relaxed); }
+
 inline std::string Pad(const std::string& s, size_t n) { return s.size() >= n ? s.substr(0, n) : s + std::string(n - s.size(), '_'); }
 
 // The template strings and the lengths our copies keep.
@@ -74,9 +88,13 @@ constexpr const char* kBoolEntry = "UI_PHOTO_MODE_FILTER_FILM_GRAIN";
 constexpr const char* kIntKey    = "Setting_VisualMode";
 constexpr const char* kIntTip    = "SETTINGS_TOOLTIP_DISPLAY_VISUAL_MODE";
 constexpr const char* kIntEntry  = "SETTINGS_ENTRY_VISUAL_MODE";
+constexpr const char* kBtnTip    = "SETTINGS_TOOLTIP_DISPLAY_BRIGHTNESS_ADJ"; // (boton-aplicar 2) DisplayAdjust's
+constexpr const char* kBtnEntry  = "SETTINGS_ENTRY_DISPLAY_ADJUST";
 inline std::string StoreKey(const Row& r) { return Pad("SP_" + r.id, std::strlen(r.is_bool ? kBoolKey : kIntKey)); }
-inline std::string TipKey(const Row& r) { return Pad("SP_T_" + r.id, std::strlen(r.is_bool ? kBoolTip : kIntTip)); }
-inline std::string EntryKey(const Row& r) { return Pad("SP_E_" + r.id, std::strlen(r.is_bool ? kBoolEntry : kIntEntry)); }
+inline std::string TipKeyAs(const Row& r, bool button) { return Pad("SP_T_" + r.id, std::strlen(button ? kBtnTip : r.is_bool ? kBoolTip : kIntTip)); }
+inline std::string EntryKeyAs(const Row& r, bool button) { return Pad("SP_E_" + r.id, std::strlen(button ? kBtnEntry : r.is_bool ? kBoolEntry : kIntEntry)); }
+inline std::string TipKey(const Row& r) { return TipKeyAs(r, AsButton(r)); }
+inline std::string EntryKey(const Row& r) { return EntryKeyAs(r, AsButton(r)); }
 inline std::string OptKey(const Row& r, size_t i) { return "SP_O_" + r.id + "_" + std::to_string(i); }
 
 // The port, before the game starts (KYTY_MENU_NATIVO=1).
@@ -353,7 +371,8 @@ inline bool IntDataSource(const Bytes& body, const Row& row, Bytes& out) {
 
 struct Cloner {
 	File&    f;
-	uint32_t n = 0;
+	uint32_t n           = 0;
+	int      button_msgs = 0; // (boton-aplicar 2) Selectables of APLICAR copies sending kApplyMsg
 	Bytes    Guid(const Bytes& old) { // deterministic, unique per copy
 		Bytes          g    = old;
 		const uint32_t salt = 0x4b595459u ^ (++n * 0x9e3779b9u);
@@ -361,9 +380,11 @@ struct Cloner {
 		return g;
 	}
 	bool Clone(const Node& t, const Row& row, Node& out) {
-		const std::vector<std::pair<Bytes, Bytes>> strings = {{Str(row.is_bool ? kBoolKey : kIntKey), Str(StoreKey(row))},
-		                                                      {Str(row.is_bool ? kBoolTip : kIntTip), Str(TipKey(row))},
-		                                                      {Str(row.is_bool ? kBoolEntry : kIntEntry), Str(EntryKey(row))}};
+		const bool                                 button  = AsButton(row);
+		const std::vector<std::pair<Bytes, Bytes>> strings = button ? std::vector<std::pair<Bytes, Bytes>> {{Str(kBtnTip), Str(TipKey(row))}, {Str(kBtnEntry), Str(EntryKey(row))}}
+		                                                            : std::vector<std::pair<Bytes, Bytes>> {{Str(row.is_bool ? kBoolKey : kIntKey), Str(StoreKey(row))},
+		                                                                                                    {Str(row.is_bool ? kBoolTip : kIntTip), Str(TipKey(row))},
+		                                                                                                    {Str(row.is_bool ? kBoolEntry : kIntEntry), Str(EntryKey(row))}};
 		std::vector<std::pair<Bytes, Bytes>>        guids;
 		const std::function<void(const Node&)>      collect = [&](const Node& x) {
             guids.emplace_back(x.guid, Guid(x.guid));
@@ -394,7 +415,25 @@ struct Cloner {
                 const Bytes tail(b.begin() + static_cast<std::ptrdiff_t>(at + sz), b.end());
                 Bytes       nb;
                 bool        edited = false;
-                if (sub == Fnv("SettingsItemConfig")) {
+                if (button && sub == Fnv("Selectable")) {
+                    // (boton-aplicar 2) its event list's ShowDisplayAdjustments (once, in the tail) -> kApplyMsg
+                    Bytes from, to;
+                    PutU32(from, 0x22316b6eu);
+                    PutU32(to, kApplyMsg);
+                    const auto it = std::search(tail.begin(), tail.end(), from.begin(), from.end());
+                    if (it == tail.end() || std::search(it + 4, tail.end(), from.begin(), from.end()) != tail.end()) {
+                        ok = false;
+                    } else {
+                        Bytes nt = tail;
+                        std::copy(to.begin(), to.end(), nt.begin() + (it - tail.begin()));
+                        b.clear();
+                        PutU32(b, sub);
+                        PutLeb(b, static_cast<uint32_t>(body.size()));
+                        Put(b, body);
+                        Put(b, nt);
+                        button_msgs++;
+                    }
+                } else if (sub == Fnv("SettingsItemConfig")) {
                     // [Ghidra] property 0x024d7ca4 -> config +0xc0 (FUN_00fa4a00): FUN_00fa5e60 then writes each change into
                     // the game's settings object S at once (FUN_000562a0), so the port sees it while the page is open.
                     Props pr;
@@ -585,6 +624,30 @@ inline bool BuildCgpr(const std::vector<uint8_t>& in, std::vector<uint8_t>* out,
 		std::scoped_lock lock(g_mutex);
 		rows = g_rows;
 	}
+	// (boton-aplicar 2) APLICAR as a copy of the page's DisplayAdjust, tried first on a scratch copy of the file: if it
+	// is missing or its event list is not the expected one, APLICAR stays the row moved left / right.
+	Node* da = Find(menu->kids, "DisplayAdjust");
+	Node  tda;
+	if (da != nullptr) tda = *da;
+	if (g_apply_hook.load()) {
+		std::string bad;
+		if (da == nullptr) {
+			bad = "no esta DisplayAdjust en la pagina Pantalla";
+		} else {
+			File   trial = f;
+			Cloner tc {trial};
+			Row    probe;
+			probe.id     = "APLICAR";
+			probe.button = true;
+			Node scratch;
+			if (!tc.Clone(tda, probe, scratch) || tc.button_msgs != 1) bad = "la lista de eventos de DisplayAdjust no es la esperada";
+		}
+		if (!bad.empty()) {
+			g_apply_hook.store(false);
+			std::printf("[menu-nativo] boton APLICAR: %s; queda la fila < APLICAR CAMBIOS >\n", bad.c_str());
+			std::fflush(stdout);
+		}
+	}
 	const Node tb = *fg, ti = *vm, tpage = *page, tbtn = *btn; // (copies: the tree grows below)
 	Cloner     cl {f};
 	int twins = 0;
@@ -595,7 +658,7 @@ inline bool BuildCgpr(const std::vector<uint8_t>& in, std::vector<uint8_t>* out,
 		for (const auto& r: rows) {
 			if (r.tab != tab) continue;
 			Node n;
-			if (!cl.Clone(r.is_bool ? tb : ti, r, n)) {
+			if (!cl.Clone(AsButton(r) ? tda : r.is_bool ? tb : ti, r, n)) {
 				*why = "no se pudo clonar " + r.id;
 				return false;
 			}
@@ -664,7 +727,8 @@ inline bool BuildCgpr(const std::vector<uint8_t>& in, std::vector<uint8_t>* out,
 		*why = "el resultado no se vuelve a leer";
 		return false;
 	}
-	std::printf("[menu-nativo] pestanas REESCALADO, AJUSTES y EFECTOS: %zu entradas, %d enlaces de escena, %zu GUIDs nuevos\n", rows.size(), twins, guids);
+	std::printf("[menu-nativo] pestanas REESCALADO, AJUSTES y EFECTOS: %zu entradas, %d enlaces de escena, %zu GUIDs nuevos, %d botones APLICAR\n", rows.size(), twins, guids,
+	            cl.button_msgs);
 	return true;
 }
 
@@ -685,14 +749,23 @@ inline std::vector<uint8_t> BuildCtxt(std::vector<uint8_t> in, bool spanish) {
 	line(TabHeadingKey(0), spanish ? "REESCALADO" : "PC UPSCALING");
 	// (boton-aplicar) The first row of each tab applies: moved left or right (a press of X cannot reach the port, see
 	// kAplicar in port/ds-menu-nativo.inc).
-	line(TabTipKey(0), spanish ? "Reescalador, calidad, resolución 3D, modelo DLSS y frame generation. Se aplican con la primera fila: izquierda o derecha en \"APLICAR CAMBIOS\"." : "Upscaler, quality, 3D resolution, DLSS model and frame generation. Applied with the first row: left or right on \"APPLY CHANGES\".");
+	const bool btn = g_apply_hook.load(); // (boton-aplicar 2) X / Enter on APLICAR CAMBIOS
+	line(TabTipKey(0), btn ? (spanish ? "Reescalador, calidad, resolución 3D, modelo DLSS y frame generation. Se aplican al pulsar \"APLICAR CAMBIOS\" (X / Enter)." : "Upscaler, quality, 3D resolution, DLSS model and frame generation. Applied when you press \"APPLY CHANGES\" (X / Enter).")
+	                       : (spanish ? "Reescalador, calidad, resolución 3D, modelo DLSS y frame generation. Se aplican con la primera fila: izquierda o derecha en \"APLICAR CAMBIOS\"." : "Upscaler, quality, 3D resolution, DLSS model and frame generation. Applied with the first row: left or right on \"APPLY CHANGES\"."));
 	line(TabHeadingKey(1), spanish ? "AJUSTES" : "PC SETTINGS");
-	line(TabTipKey(1), spanish ? "Ajustes gráficos del port. Se aplican con la primera fila: izquierda o derecha en \"APLICAR CAMBIOS\"." : "The port's graphics settings. Applied with the first row: left or right on \"APPLY CHANGES\".");
+	line(TabTipKey(1), btn ? (spanish ? "Ajustes gráficos del port. Se aplican al pulsar \"APLICAR CAMBIOS\" (X / Enter)." : "The port's graphics settings. Applied when you press \"APPLY CHANGES\" (X / Enter).")
+	                       : (spanish ? "Ajustes gráficos del port. Se aplican con la primera fila: izquierda o derecha en \"APLICAR CAMBIOS\"." : "The port's graphics settings. Applied with the first row: left or right on \"APPLY CHANGES\"."));
 	line(TabHeadingKey(2), spanish ? "EFECTOS" : "PC EFFECTS");
-	line(TabTipKey(2), spanish ? "Filtrado, nitidez y efectos del port. Se aplican con la primera fila: izquierda o derecha en \"APLICAR CAMBIOS\"." : "The port's filtering, sharpness and effects. Applied with the first row: left or right on \"APPLY CHANGES\".");
+	line(TabTipKey(2), btn ? (spanish ? "Filtrado, nitidez y efectos del port. Se aplican al pulsar \"APLICAR CAMBIOS\" (X / Enter)." : "The port's filtering, sharpness and effects. Applied when you press \"APPLY CHANGES\" (X / Enter).")
+	                       : (spanish ? "Filtrado, nitidez y efectos del port. Se aplican con la primera fila: izquierda o derecha en \"APLICAR CAMBIOS\"." : "The port's filtering, sharpness and effects. Applied with the first row: left or right on \"APPLY CHANGES\"."));
+	std::set<std::string> said; // (the three APLICAR twins share their keys)
 	for (const auto& r: rows) {
-		line(EntryKey(r), spanish ? r.es : r.en);
-		line(TipKey(r), spanish ? r.tip_es : r.tip_en);
+		if (r.button && said.insert(r.id).second) { // (boton-aplicar 2) the button's keys (DisplayAdjust's lengths), always
+			line(EntryKeyAs(r, true), spanish ? "APLICAR CAMBIOS" : "APPLY CHANGES");
+			line(TipKeyAs(r, true), spanish ? "Pulsa X / Enter: aplica de una vez los cambios pendientes de las pestañas del port, en el orden del lanzador." : "Press X / Enter: applies every pending change of the port's tabs at once, in the launcher's order.");
+		}
+		line(EntryKeyAs(r, false), spanish ? r.es : r.en);
+		line(TipKeyAs(r, false), spanish ? r.tip_es : r.tip_en);
 		for (size_t i = 0; i < r.opts.size(); i++) line(OptKey(r, i), spanish ? r.opts[i].first : r.opts[i].second);
 	}
 	in.insert(in.end(), add.begin(), add.end());
