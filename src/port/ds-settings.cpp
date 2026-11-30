@@ -1979,7 +1979,9 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 	    {"ultra", "0", "standard", "maximo", "alto", "ultra", "ultra", "alto", "completa", "ultra", true, "1", 1.0, true},
 	    {"cine", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "completa", "alto", false, "0", 1.0, true},
 	    {"rendimiento", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "mitad", "medio", false, "0", 1.5, true},
-	    {"optimizado", "1", "high", "maximo", "alto", "normal", "normal", "normal", "mitad", "bajo", false, "0", 1.72, true},
+	    {"optimizado", "h", "high", "maximo", "alto", "normal", "normal", "normal", "mitad", "bajo", false, "0", 1.72, true},
+	    // (11-30, el usuario: "Optimizado un pelin mejor") Texturas Medio -> Alto: solo VRAM/subida, ningun draw mas (el
+	    // hilo de render no cambia); Distancia / Sombras / Detalle / escala 1.72 sin tocar. Sigue por debajo de Rendimiento.
 	    {"bajo", "o", "low", "maximo", "alto", "optimizado", "optimizado", "normal", "mitad", "bajo", false, "0", 2.0, true},
 	    {"muy-bajo", "2", "lowest", "muy-bajo", "alto", "bajo", "bajo", "normal", "mitad", "bajo", false, "0", 3.0, false},
 	};
