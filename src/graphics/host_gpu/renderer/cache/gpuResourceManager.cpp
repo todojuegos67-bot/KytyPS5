@@ -12,6 +12,7 @@
 #include "parpadeo7.h" // (parpadeo7: KYTY_PARPADEO7)
 #include "lane-sync.h"
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
+#include "local/medir-fases.h" // (medir-fases)
 #include "async-upload.h"
 #include "graphics/host_gpu/bdaDirtyRegions.h"
 
@@ -1294,6 +1295,7 @@ bool BdaMemoPhase() {
 	static std::atomic<int>        last {-1};
 	const auto secs  = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - t0).count();
 	const int  phase = ((secs / 10) % 2) == 0 ? 1 : 0;
+	MedirFases::g_bda_side.store(phase, std::memory_order_relaxed); // (medir-fases: its line by the memo's side)
 	if (const int prev = last.exchange(phase, std::memory_order_relaxed); prev != phase && prev >= 0) {
 		auto&          w     = g_bda_memo_window[prev];
 		const uint64_t calls = w.calls.exchange(0), ticks = w.ticks.exchange(0), hits = w.hits.exchange(0);
