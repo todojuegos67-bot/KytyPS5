@@ -2013,7 +2013,7 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 	    // (Sombras / Detalle: Maximo / Alto in every level, the game's own: their convars - sun distances +0xd8..+0xec,
 	    // cascades +0xa00 - have no confirmed per-frame reader, and every renderconfig of the game keeps 2 cascades.)
 	    {"extremo", "0", "ultra", "maximo", "ultra", "ultra", "ultra", "ultra", "completa", "extremo", true, "2", 1.0, true}, // (11-30, el usuario) todo al maximo
-	    {"ultra", "0", "ultra", "maximo", "alto", "ultra", "ultra", "alto", "completa", "ultra", true, "1", 1.0, true},
+	    {"ultra", "0", "ultra", "maximo", "alto", "alto", "alto", "ultra", "mitad", "alto", true, "1", 1.0, true}, // (11-30, el usuario) Reflejos y Desvanecimiento Alto (de serie), Nitidez del AA Ultra, IBL Media, Teselado Alto, sin desenfoque de movimiento
 	    {"cine", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "completa", "alto", false, "0", 1.0, true},
 	    {"rendimiento", "0", "standard", "maximo", "alto", "alto", "alto", "normal", "mitad", "medio", false, "0", 1.5, true},
 	    {"optimizado", "o", "optimizado", "optimizado", "optimizado", "optimizado", "optimizado", "optimizado", "mitad", "bajo", false, "0", 1.72, true}, // (11-30, el usuario) todo en Optimizado (IBL Media y Teselado Bajo: no tienen nivel Optimizado)
@@ -2038,6 +2038,7 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 	s->texture_sharpness = p->texsharp;
 	s->bloom = s->vignette = s->eye_adapt = true;
 	s->motion_blur = s->dof = p->effects;
+	if (level == "ultra") s->motion_blur = false; // (11-30, el usuario) Ultra: desenfoque de movimiento quitado, profundidad de campo puesta
 	s->game_settings = "gs_spot=1"; // (as every preset: the game's settings at their defaults, torch shadows off)
 	// (11-30, el usuario) La calidad general NO toca el reescalador (DLSS/FSR/XeSS) ni su calidad ni la resolucion 3D:
 	// eso lo elige el jugador libremente.
