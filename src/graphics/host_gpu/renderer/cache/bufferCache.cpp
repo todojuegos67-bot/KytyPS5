@@ -14,7 +14,6 @@
 #include "native-resource-state.h"
 #include "async-upload.h"
 #include "local/tiron7.h" // (tiron7: KYTY_TIRON7)
-#include "local/ab-interruptores.h" // (render-ab: KYTY_FB_PEREZOSO_AB en una ventana de KYTY_CONVAR_AB)
 #include "raiz.h" // (raiz2: KYTY_RAIZ)
 #include "parpadeo7.h" // (parpadeo7: KYTY_PARPADEO7)
 #include "local/juego3.h" // (juego3, KYTY_JUEGO3)
@@ -1169,31 +1168,10 @@ void BufferCache::ScheduleCopyFeedback(uint64_t vaddr, uint64_t size) {
 	if (feedback.Insert(vaddr, selected)) feedback.Count(slot, 1);
 	MoveWrittenObtainEpoch();
 	feedback.cursor = (selected + 1) % CopyFeedback::SlotCount;
-	// (FB-PEREZOSO, 11-25, KYTY_FB_PEREZOSO=1 por defecto, =0 como antes) Log 20261125-111241-732: con las piezas
-	// nativas la escritura anticipada de estas instantaneas abria 4081-4971 ventanas de escritura/s, TODAS en el hilo de
-	// render (0.61-0.65 ms/frame de ventanas + write-release/write-track del hilo GPU 0.43 -> 1.1-1.3 ms/frame), y
-	// [wb-guard] conto 30767 paginas que el juego escribia el mismo mientras: bytes escritos para nada. Base (log
-	// 101543-027): 0 ventanas. Ahora la instantanea solo se entrega cuando el juego LEE el rango (ReadMemory ->
-	// TryGuestReadFromFeedback, ya existente): ni copia doble ni ventana por frame en el hilo de render.
-	static const bool fb_perezoso = [] {
-		const char* v = std::getenv("KYTY_FB_PEREZOSO");
-		const bool  on = v != nullptr && v[0] == '1'; // (11-26 limpieza) apagado por defecto
-		std::printf("[fb-perezoso] %s (KYTY_FB_PEREZOSO=%s): instantaneas de copy feedback entregadas %s\n", on ? "on" : "off",
-		            v != nullptr ? v : "(no puesta)", on ? "solo al leerlas el juego" : "en cuanto la GPU acaba (como antes)");
-		std::fflush(stdout);
-		return on;
-	}();
-	// (render-ab, DIAG-4 log 20261130-220636: el preambulo entre paquetes cuesta 0,47 ms/fot en ~50 pasadas, las ordenes
-	// del juego solo 0,03: el resto son estas entregas anticipadas) KYTY_FB_PEREZOSO_AB=1 en una ventana: perezoso en ella.
-	static std::atomic<std::atomic<int>*> fb_ab_slot {nullptr};
-	std::atomic<int>* fb_ab = fb_ab_slot.load(std::memory_order_relaxed);
-	if (fb_ab == nullptr && AbInterruptores::g_ready.load(std::memory_order_acquire)) {
-		fb_ab = AbInterruptores::Slot("KYTY_FB_PEREZOSO_AB");
-		fb_ab_slot.store(fb_ab, std::memory_order_relaxed);
-	}
-	const bool perezoso = fb_perezoso || (fb_ab != nullptr && fb_ab->load(std::memory_order_relaxed) != 0);
+	// (FB-PEREZOSO quitado: entregar las instantaneas solo al leerlas el juego sube los picos; log PC 2
+	// 20261201-002307, 4 ciclos: +0,22 ms de cpu del render, p99 +0,44, maximo +0,96. La entrega anticipada se queda.)
 	if (static auto& eager = LiveSwitch::Find("eager_feedback", 0);
-	    eager.load(std::memory_order_relaxed) != 0 || (NativeMemoryOn() && !perezoso)) {
+	    eager.load(std::memory_order_relaxed) != 0 || NativeMemoryOn()) {
 		if (m_eager_feedback.size() >= CopyFeedback::SlotCount) m_eager_feedback.pop_front();
 		m_eager_feedback.push_back({selected, vaddr, size, slot.tick});
 	}
