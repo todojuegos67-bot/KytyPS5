@@ -50,7 +50,6 @@
 #include "time-census.h"
 #include "techo-report.h" // (techo, KYTY_TECHO)
 #include "ds-sombras-ab.h" // (sombras-ab, KYTY_NATIVO_SOMBRAS_AB)
-#include "r0-ab.h" // (r0, KYTY_R0_AB)
 #include "local/nucleo.h" // (nucleo, KYTY_NUCLEO)
 #include "local/medir-fases.h" // (medir-fases, KYTY_MEDIR_FASES)
 #include "local/convar-ab.h" // (convar-ab, KYTY_CONVAR_AB)
@@ -561,7 +560,6 @@ inline void Flip() {
 	Techo::Report(flip_ns, g_render_idle_ns); // (techo; nada si apagado)
 	GpuTiempo::Flip(flip_ns, g_render_idle_ns); // (gpu-tiempo, KYTY_TECHO=1; nada si apagado)
 	DsSombrasAb::OnFlip(flip_ns, g_render_idle_ns, LiveCensus::g_waits_ns[LiveCensus::WaitCompile]); // (sombras-ab; nada si apagado)
-	R0Ab::OnFlip(flip_ns, g_render_idle_ns); // (r0, KYTY_R0_AB; nada si apagado)
 	Nucleo::OnFlip(); // (nucleo, KYTY_NUCLEO: el nucleo del render solo para el; una carga si apagado)
 	ConvarAb::OnFlip(g_render_idle_ns); // (convar-ab, KYTY_CONVAR_AB: convars del juego / interruptores por ventanas; una carga si apagado)
 	Lod3dReal::OnFlip(); // (lod-3d, KYTY_LOD_3D_REAL: el LOD por la altura 3D real; cada 0,5 s una lectura)

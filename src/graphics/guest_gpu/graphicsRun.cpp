@@ -3,7 +3,6 @@
 #include "local/skip-shader.h"
 #include "local/vgeo-nativo.h" // (w11, KYTY_NATIVO_VGEO)
 #include "local/censo-pm4.h" // (w18, KYTY_CENSO_PM4: [censo-pm4])
-#include "local/r0-ab.h" // (r0, KYTY_R0_MARCAS / KYTY_R0_AB)
 #include "local/envio1.h"
 #include "local/envio2.h"
 #include "local/envio3.h"
@@ -2947,20 +2946,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 
 		// Only state, draws and dispatches keep the deferred read protections pending: before a label, a memory write,
 		// a wait or anything else the pages GPU work writes are protected (PageManager::DeferReadProtection).
-		// (r0, KYTY_R0_MARCAS; local/r0-ab.h) A NOP R_ZERO filler or a user-data marker of the game (CpOpMarker ids 0, 4,
-		// 0xd: the SGPR type only) writes no memory and waits for nothing: the deferred protections stay pending, as for
-		// state packets. The flip markers (0x777 / 0x778 / 0x781) and everything else as before.
-		bool r0_keeps = false;
-		if (opcode == Pm4::IT_NOP && KYTY_PM4_R(packet_header) == Pm4::R_ZERO) {
-			const bool marker = remaining_dw >= 2 && (packet[1] & 0xffff0000u) == 0x68750000u;
-			const uint32_t id = marker ? packet[1] & 0xfffu : 0u;
-			if (marker) CensoPm4::Retag(CensoPm4::KNopMarker); // (r0: the census apart)
-			if ((!marker || id == 0x0u || id == 0x4u || id == 0xdu) && R0Ab::Marcas()) {
-				r0_keeps = true;
-				R0Ab::g_kept.fetch_add(1, std::memory_order_relaxed);
-			}
-		}
-		if (!r0_keeps && !KeepsDeferredProtection(opcode)) {
+		// (r0) The game's user-data markers ('hu') get their own census bucket (CensoPm4::KNopMarker). (R0 MARCAS, which left
+		// the deferred protections pending at these NOPs, measured no gain: log PC 2 20261130-214202, +0,09 ms; removed.)
+		if (opcode == Pm4::IT_NOP && KYTY_PM4_R(packet_header) == Pm4::R_ZERO && remaining_dw >= 2 &&
+		    (packet[1] & 0xffff0000u) == 0x68750000u)
+			CensoPm4::Retag(CensoPm4::KNopMarker);
+		if (!KeepsDeferredProtection(opcode)) {
 			const uint32_t censo_key = CensoPm4::Current(); // (r0: the flush's time apart, then the packet's again)
 			// (FLUSH-ASYNC, KYTY_FLUSH_ASYNC=1) Packets that write no memory, wait for nothing and signal nothing: the
 			// pending no-access ranges go to a worker (joined before the next flush or protection of this thread).
