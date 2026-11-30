@@ -1510,6 +1510,9 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (11-13) KYTY_GUEST_LAZY_COMMIT=1 (off by default) replaces it with the emulator's lazy commit (each 64 KiB committed
 	// at its first touch, never decommitted or moved).
 	env.Default("KYTY_BACKING_ON_DEMAND", "1");
+	// (menu-nativo-defecto, 30/11 el usuario lo probo) el menu de opciones del juego con los ajustes del port, encendido por
+	// defecto; extra=KYTY_MENU_NATIVO=0 lo apaga.
+	if (demons) env.Default("KYTY_MENU_NATIVO", "1");
 	if (ratio > 0) env.Set("KYTY_UPSCALE_RATIO", Num(ratio));
 	// (ds-pc-port12, res-1029) Without an upscaler the 3D is the output (native; the game's rows at their height, never above it).
 	// (reescalado-vivo) Demon's Souls: the game's PS5 Pro path installed even with no upscaler (the family this PC has:
