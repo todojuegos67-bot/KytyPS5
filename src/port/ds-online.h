@@ -57,6 +57,7 @@ struct Invitation {
 struct InviteAnswer {
 	std::string id, who;
 	bool        yes = false;
+	std::string account; // (invocar6) the guest's accountId when yes: the host's emulator summons its invisible sign
 };
 struct InvokeState {
 	std::vector<std::string>  online;

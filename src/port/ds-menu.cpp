@@ -88,6 +88,10 @@ namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint3
 #include <shellapi.h>
 #endif
 
+namespace Libs::Network::Online {
+void SetGameThreadHook(void (*hook)()); // (invocar6) libs/network.cpp: run on the game's matching thread (sceNpCheckCallback)
+} // namespace Libs::Network::Online
+
 namespace Port {
 
 namespace {

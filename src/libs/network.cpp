@@ -64,6 +64,10 @@ void P2pRecvfrom(int s, sockaddr_storage* from);
 void P2pSockname(int s, sockaddr_storage* addr);
 void P2pClosed(int s);
 void DeliverCallbacks(); // (online5) libNet.cpp: queued push / signaling events, from sceNpCheckCallback
+// (invocar6) the port's work that must run on the game's matching thread (ds-invocar.inc: the F3 summon calls the
+// game's own sign functions there); called after DeliverCallbacks from sceNpCheckCallback.
+inline std::atomic<void (*)()> g_game_thread_hook {nullptr};
+void SetGameThreadHook(void (*hook)());
 } // namespace Online
 
 class Network {
@@ -4199,6 +4203,9 @@ bool P2pSendto(int s, const void* buf, uint64_t len, const sockaddr_storage* to,
 	(void)s;
 	return true;
 }
+void SetGameThreadHook(void (*hook)()) {
+	g_game_thread_hook.store(hook, std::memory_order_release);
+}
 void P2pSockname(int s, sockaddr_storage* addr) {
 	if (!Enabled() || addr == nullptr || addr->ss_family != AF_INET) return;
 	std::lock_guard lock(g_br_m);
@@ -4384,6 +4391,7 @@ int KYTY_SYSV_ABI NpCheckCallback() {
 	PRINT_NAME();
 
 	Online::DeliverCallbacks(); // (online5) on the game's thread (CrossgenMatchingSystem::Update, eboot+0x13a4ef0)
+	if (auto* hook = Online::g_game_thread_hook.load(std::memory_order_acquire)) hook(); // (invocar6) the port's F3 summon
 
 	return OK;
 }

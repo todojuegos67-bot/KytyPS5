@@ -647,6 +647,9 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 	if (!to.empty()) body.Set("to", J::Str(to));
 	if (!id.empty()) body.Set("id", J::Str(id));
 	if (op == "responder") body.Set("si", J::Bool(yes));
+	// (invocar6) the randomizer's sala (KYTY_DS_SALA, "" without it): F3 lists and invites only players with the same
+	// world (same seed / difficulty / worlds), as the randomizer's online already keeps them apart.
+	if (const char* sala = std::getenv("KYTY_DS_SALA"); sala != nullptr) body.Set("sala", J::Str(sala));
 	int         status = 0;
 	std::string reply;
 	if (!HttpPost(host_port, "/kyty/invocar", OnlineCore::Dump(body), 4000, &status, &reply) || status == 0) {
@@ -671,7 +674,8 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 		if (const J* c = j.Get("respuestas"))
 			for (const auto& e: c->a)
 				state->answers.push_back({e.Get("id") ? e.Get("id")->AsStr() : "", e.Get("a") ? e.Get("a")->AsStr() : "",
-				                          e.Get("si") != nullptr && e.Get("si")->t == J::T::Bool && e.Get("si")->b});
+				                          e.Get("si") != nullptr && e.Get("si")->t == J::T::Bool && e.Get("si")->b,
+				                          e.Get("cuenta") ? e.Get("cuenta")->AsStr() : std::string()});
 		if (const J* i = j.Get("id")) state->id = i->AsStr();
 	}
 	return true;

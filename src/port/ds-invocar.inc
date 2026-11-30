@@ -1,9 +1,9 @@
 // (invocar1) KYTY_INVOCAR=1 (off by default): F3 in the game opens the list of the players who are in the game right now
 // (same server as the chat: only account names, never an IP); Enter invites the chosen one. The other player gets a
 // notice "<name> te pide ayuda en su mundo. ¿Aceptas?  Sí / No" that stays until answered. The answer comes back to the
-// inviter as a notice. Phase 1 (this file): the lobby and the invitation, nothing in the game changes yet. Phase 2 (to
-// do, Ghidra): on "Sí" the guest's game joins the host's game session through the game's own invite path (BP_Invite
-// @0x13b8000 -> RESERVED member, FetchSessionInvitesJob @0x13a7b20), with its fog loading screen.
+// inviter as a notice. (invocar6) Phase 2: on "Sí" a 5 s countdown, then the guest's game puts down an INVISIBLE blue
+// sign (no stone, no effect) that the server gives only to that host; the host's emulator touches it through the game's
+// own functions (below, GameThreadTick): the game creates the session, invites, and the guest enters with its fog.
 // Included by ds-menu.cpp after ChatUi (uses its Toast, the account in g_saved and the overlay's fonts).
 // Keys: F3 list (only when the game's own menu is not open: then F3 is the native menu panel's), Up/Down choose, Enter
 // invite, Supr cancel your invitation, Esc/F3 close. Notice: Left/Right + Enter, or S / N (pad: D-pad + A).
@@ -19,6 +19,105 @@ std::string                    g_error;
 std::atomic<bool>              g_panel {false}, g_started {false}, g_have_list {false};
 int                            g_sel = 0, g_choice = 0; // the list's row; the notice's button (0 Sí, 1 No)
 
+// ---- (invocar6) Phase 2: the game itself does the summon, through its own sign path, without any visible sign.
+// Ghidra (eboot 01.007.000, run time +0x900000000):
+//  guest: FUN_0037b9a0 (Blue Eye Stone used) -> FUN_006798f0(wrapper, signType 2) puts the sign down: SosSignMan
+//         FUN_006639d0 stores the type at +0x250 and DSNetworkClient's poll (@0x65d190 -> @0x6632a0) sends
+//         addSummonSign; wrapper = FUN_0067eb70() (singleton 0x282fa40): *(w+0x20) if set and *(u8)(w+0x30), else w+8.
+//         Called here WITHOUT FUN_00208a20 / the "OnEvent_SendSoulSign_White" event / FUN_0064c500: no animation, no
+//         sign effect, no stone used. The server keeps that sign for the inviting host only (getSummonSigns "para").
+//  host:  the touch (FUN_0028de90, the action prompt): signMan = *(*(0x27b27a0)+0x28); FUN_003faae0(signMan, accountId)
+//         finds the sign (key +8 = the accountId of SetSummonSigns @0x671580); FUN_003fa0c0(signMan, sign) starts the
+//         summon (FUN_00643590 creates the session, FUN_003fabf0 queues the invite -> member/players RESERVED);
+//         FUN_003fbb60(signMan) clears the prompt. The sign comes 500 below the guest's spot (unseen); before the touch
+//         it is moved to the host (+0x18/+0x1c/+0x20; the player's position: FUN_00325bb0(*(*(0x27cf378)+0x258)),
+//         returned in rax (x, y) and rdx (z)).
+//  Both run on the game's matching thread: sceNpCheckCallback (CrossgenMatchingSystem::Update @0x13a4ef0).
+constexpr uint64_t kEb = 0x900000000ull;
+std::atomic<bool>     g_place_sign {false};
+std::deque<std::pair<std::string, std::chrono::steady_clock::time_point>> g_to_summon; // host: guests' accountIds (g_m)
+std::string           g_join_host;                         // guest: who I accepted (for the countdown text)
+std::chrono::steady_clock::time_point g_count_start {};    // guest: the 5 s countdown after "Sí"
+bool                  g_counting = false, g_waiting = false;
+std::chrono::steady_clock::time_point g_wait_until {};
+
+uint64_t Rd64(uint64_t a) {
+	uint64_t v = 0;
+	return Libs::LibKernel::Memory::NativeGuardedRead(&v, reinterpret_cast<const void*>(a), 8) ? v : 0;
+}
+uint8_t Rd8(uint64_t a) {
+	uint8_t v = 0;
+	return Libs::LibKernel::Memory::NativeGuardedRead(&v, reinterpret_cast<const void*>(a), 1) ? v : 0;
+}
+
+void PlaceInvisibleSign() { // guest, game thread
+	using GetW  = uint64_t(KYTY_SYSV_ABI*)();
+	using Place = void(KYTY_SYSV_ABI*)(uint64_t, char);
+	const uint64_t w = reinterpret_cast<GetW>(kEb + 0x67eb70)();
+	if (w == 0) {
+		std::printf("[invocar] no se pudo poner la senal invisible (sin SosSignMan)\n");
+		return;
+	}
+	uint64_t lv2 = Rd64(w + 0x20);
+	if (lv2 == 0 || Rd8(w + 0x30) == 0) lv2 = w + 8;
+	reinterpret_cast<Place>(kEb + 0x6798f0)(lv2, 2);
+	const uint64_t mgr = Rd64(lv2 + 8);
+	std::printf("[invocar] senal invisible puesta para %s (estado %u): el anfitrion la tocara solo\n", g_join_host.c_str(),
+	            mgr != 0 ? Rd8(mgr + 0x11c) : 0u);
+	std::fflush(stdout);
+}
+
+bool TrySummon(const std::string& acc) { // host, game thread: true when done (or impossible)
+	using Find   = uint64_t(KYTY_SYSV_ABI*)(uint64_t, uint64_t);
+	using Touch  = void(KYTY_SYSV_ABI*)(uint64_t, uint64_t);
+	using Clear  = void(KYTY_SYSV_ABI*)(uint64_t);
+	struct Ret {
+		uint64_t xy, z;
+	};
+	using PosFn          = Ret(KYTY_SYSV_ABI*)(uint64_t);
+	const uint64_t ev    = Rd64(kEb + 0x27b27a0);
+	const uint64_t signs = ev != 0 ? Rd64(ev + 0x28) : 0;
+	if (signs == 0) return false;
+	const uint64_t id   = std::strtoull(acc.c_str(), nullptr, 10);
+	const uint64_t sign = reinterpret_cast<Find>(kEb + 0x3faae0)(signs, id);
+	if (sign == 0) return false; // not here yet: the next getSummonSigns (5-10 s)
+	const uint64_t world = Rd64(kEb + 0x27cf378);
+	const uint64_t chr   = world != 0 ? Rd64(world + 0x258) : 0;
+	if (chr != 0) {
+		const Ret r = reinterpret_cast<PosFn>(kEb + 0x325bb0)(chr);
+		auto*     f = reinterpret_cast<uint32_t*>(sign + 0x18);
+		f[0]        = static_cast<uint32_t>(r.xy);
+		f[1]        = static_cast<uint32_t>(r.xy >> 32);
+		f[2]        = static_cast<uint32_t>(r.z);
+	}
+	reinterpret_cast<Touch>(kEb + 0x3fa0c0)(signs, sign);
+	reinterpret_cast<Clear>(kEb + 0x3fbb60)(signs);
+	std::printf("[invocar] invocando a %s (su senal invisible, tocada por el emulador)\n", acc.c_str());
+	std::fflush(stdout);
+	return true;
+}
+
+void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's matching thread, every Update
+	static auto last = std::chrono::steady_clock::now();
+	const auto  now  = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::milliseconds(250)) return;
+	last = now;
+	if (g_place_sign.exchange(false)) PlaceInvisibleSign();
+	std::string acc;
+	{
+		std::lock_guard lock(g_m);
+		while (!g_to_summon.empty() && now > g_to_summon.front().second) {
+			std::printf("[invocar] la senal de %s no llego en 90 s: invocacion cancelada\n", g_to_summon.front().first.c_str());
+			g_to_summon.pop_front();
+		}
+		if (!g_to_summon.empty()) acc = g_to_summon.front().first;
+	}
+	if (!acc.empty() && TrySummon(acc)) {
+		std::lock_guard lock(g_m);
+		if (!g_to_summon.empty() && g_to_summon.front().first == acc) g_to_summon.pop_front();
+	}
+}
+
 bool Enabled() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_INVOCAR");
@@ -30,7 +129,11 @@ bool Prompting() {
 	std::lock_guard lock(g_m);
 	return !g_inbox.empty();
 }
-bool Visible() { return Enabled() && (g_panel.load() || Prompting()); }
+bool Joining() { // (invocar6) the countdown or the "entrando" card after it
+	std::lock_guard lock(g_m);
+	return g_counting || (g_waiting && std::chrono::steady_clock::now() < g_wait_until);
+}
+bool Visible() { return Enabled() && (g_panel.load() || Prompting() || Joining()); }
 
 void Queue(const char* op, const std::string& arg, bool yes = false) { // (g_m held)
 	g_ops.push_back({op, arg, yes ? "1" : "0"});
@@ -41,6 +144,7 @@ void Start() {
 	if (!Enabled() || g_started.exchange(true)) return;
 	const std::string name = g_saved.online_name, pass = g_saved.online_password;
 	std::printf("[invocar] activo (KYTY_INVOCAR=1): F3 lista de jugadores en el juego, cuenta %s\n", name.c_str());
+	Libs::Network::Online::SetGameThreadHook(&GameThreadTick); // (invocar6)
 	std::fflush(stdout);
 	std::thread([name, pass] {
 		const std::string host = On::ServerHost() + ":" + std::to_string(On::kDefaultPort);
@@ -99,6 +203,10 @@ void Start() {
 						std::lock_guard tl(ChatUi::g_cm);
 						ChatUi::Toast(a.who, a.yes ? I18n::T("Ha aceptado tu invocación") : I18n::T("Ha rechazado tu invocación"), a.yes);
 						if (a.id == g_sent_id) g_sent_id.clear(), g_sent_to.clear();
+						if (a.yes && !a.account.empty()) { // (invocar6) its invisible sign comes; summoned on arrival
+							g_to_summon.emplace_back(a.account, std::chrono::steady_clock::now() + std::chrono::seconds(90));
+							std::printf("[invocar] esperando la senal invisible de %s para invocarlo\n", a.who.c_str());
+						}
 					}
 					if (st.online.size() != last_count) {
 						last_count = st.online.size();
@@ -124,8 +232,12 @@ void Answer(bool yes) { // (g_m held)
 	Queue("responder", i.id, yes);
 	std::printf("[invocar] respondes %s a %s\n", yes ? "SI" : "NO", i.from.c_str());
 	std::fflush(stdout);
-	std::lock_guard tl(ChatUi::g_cm);
-	if (yes) ChatUi::Toast(i.from, I18n::T("Aceptado. Fase 1: la entrada en su mundo llega en la fase 2."), true);
+	if (yes) { // (invocar6) 5, 4, 3, 2, 1 on screen; then the invisible sign (the game thread), then the host's fog
+		g_join_host   = i.from;
+		g_count_start = std::chrono::steady_clock::now();
+		g_counting    = true;
+		g_waiting     = false;
+	}
 }
 
 // Window thread. true: the event is ours (it does not reach the game).
@@ -219,6 +331,37 @@ void Draw(float width, float height) {
 		}
 		Bump();
 		return;
+	}
+	if (g_counting || g_waiting) { // (invocar6) the guest after "Sí": 5, 4, 3, 2, 1, then the host's fog
+		const auto  now  = std::chrono::steady_clock::now();
+		const float secs = std::chrono::duration<float>(now - g_count_start).count();
+		if (g_counting && secs >= 5.0f) {
+			g_counting   = false;
+			g_waiting    = true;
+			g_wait_until = now + std::chrono::seconds(30);
+			g_place_sign = true; // GameThreadTick puts the invisible sign down
+			std::printf("[invocar] cuenta atras terminada: entrando en el mundo de %s\n", g_join_host.c_str());
+			std::fflush(stdout);
+		}
+		if (g_waiting && now >= g_wait_until) g_waiting = false;
+		if (g_counting || g_waiting) {
+			const float       w = std::round(620 * unit), h = std::round(g_counting ? 230 * unit : 120 * unit);
+			const ImVec2      p0 {std::round((width - w) * 0.5f), std::round(height * 0.30f)}, p1 {p0.x + w, p0.y + h};
+			const std::string title = std::string(I18n::T("Entrando en el mundo de ")) + g_join_host;
+			Card(dl, p0, p1, unit);
+			dl->AddText(f, ts, {p0.x + pad, p0.y + pad}, gold, title.c_str(), nullptr, w - pad * 2);
+			if (g_counting) {
+				char         num[8];
+				std::snprintf(num, sizeof(num), "%d", std::clamp(5 - static_cast<int>(secs), 1, 5));
+				const float  big = std::round(110 * unit);
+				const ImVec2 sz  = f->CalcTextSizeA(big, FLT_MAX, 0, num);
+				dl->AddText(f, big, {p0.x + (w - sz.x) * 0.5f, p0.y + pad + ts + 6 * unit}, ink, num);
+			} else {
+				dl->AddText(f, bs, {p0.x + pad, p0.y + pad + ts + 10 * unit}, dim, I18n::T("Esperando al anfitrión..."));
+			}
+			Bump();
+			if (!g_panel.load()) return;
+		}
 	}
 	// the list, top left
 	const float w = std::round(520 * unit), row = std::round(40 * unit);

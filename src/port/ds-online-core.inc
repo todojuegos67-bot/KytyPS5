@@ -354,9 +354,11 @@ struct Server {
 		// white phantom, 3 getOrangePhantomNum); getSummonSigns (@0x662ca0) sends that table entry as "maxSigns". With 0 (as
 		// before) every query asked for 0 signs and the server answered none: a sign put down was never seen.
 		for (const char* k: {"getBluePhantomNum", "getRedPhantomNum", "getBlackPhantomNum", "getOrangePhantomNum"}) d.Set(k, J::Int(10));
-		d.Set("getSOSQueryInternvalMin", J::Int(30));
+		// (invocar6) 5..10 s (was 30..60): an F3 summon waits for the host's next getSummonSigns (Ghidra @0x661b33: Min
+		// goes to the poll's interval, +0x198 of DSNetworkClient; Max is only clamped).
+		d.Set("getSOSQueryInternvalMin", J::Int(5));
 		d.Set("getSOSRefreshInternval", J::Int(30));
-		d.Set("getSOSQueryInternvalMax", J::Int(60));
+		d.Set("getSOSQueryInternvalMax", J::Int(10));
 		return d;
 	}
 
@@ -563,6 +565,12 @@ struct Server {
 			row.Set("block", J::Int(Block(p)));
 			row.Set("password", J::Str(p.Get("password") ? p.Get("password")->AsStr() : std::string()));
 			row.Set("level", J::Int(p.Get("currentSoulLevel") ? p.Get("currentSoulLevel")->AsInt() : 0));
+			// (invocar6) the invisible sign of an F3 summon (the guest's emulator puts it down after "Si"): only for that
+			// host, whatever its type / password / block / form rules (see getSummonSigns).
+			if (auto ia = inv_activa.find(acc); ia != inv_activa.end() && Now() - ia->second.second < 300) {
+				row.Set("para", J::Str(ia->second.first));
+				Log("invocar: senal invisible de " + acc + " para " + ia->second.first);
+			}
 			store.senales.Push(row);
 			store.Save("senales.json", store.senales);
 			J ns = J::Obj();
@@ -598,7 +606,7 @@ struct Server {
 				const std::string pass  = p.Get("password") ? p.Get("password")->AsStr() : std::string();
 				const J*          asked = p.Get("signIdList");
 				auto Live = [&](const J& r) {
-					return r.Get("account")->AsStr() != acc && r.Get("t")->AsNum() > Now() - 120 &&
+					return r.Get("account")->AsStr() != acc && r.Get("t")->AsNum() > Now() - 120 && !r.Get("para") &&
 					       (!r.Get("block") || static_cast<long long>(static_cast<uint32_t>(r.Get("block")->AsInt())) == blk);
 				};
 				// (invocar3) Ghidra @0x65fac0 (the 3 s poll): type 1 (red signs) is always asked; type 2 (blue signs, co-op)
@@ -648,6 +656,26 @@ struct Server {
 					for (auto& kv: groups) list.Push(kv.second);
 				}
 			}
+			// (invocar6) an F3 summon's sign for this host: given whatever it asked (SetSummonSigns @0x671580 files it by
+			// its signType), 500 below the guest's spot so it is not seen; the host's emulator moves it to the host and
+			// touches it (ds-invocar.inc).
+			if (cmd == "getSummonSigns")
+				for (const auto& r: store.senales.a)
+					if (r.Get("para") && r.Get("para")->AsStr() == acc && r.Get("t")->AsNum() > Now() - 120) {
+						J sign = *r.Get("sign");
+						for (auto& kv: sign.o)
+							if (kv.first == "pos")
+								for (auto& c: kv.second.o)
+									if (c.first == "y") c.second = J::Num(c.second.AsNum() - 500);
+						J g = J::Obj();
+						g.Set("signType", J::Int(2));
+						g.Set("ignoredPassword", J::Int(0));
+						J one = J::Arr();
+						one.Push(sign);
+						g.Set("signList", one);
+						list.Push(g);
+						Log("invocar: senal invisible de " + r.Get("account")->AsStr() + " entregada a " + acc);
+					}
 			J d = J::Obj();
 			d.Set("newSigns", list);
 			return d;
@@ -827,6 +855,11 @@ struct Server {
 	std::map<std::string, Invitacion>      inv;           // id -> pending invitation
 	std::map<std::string, std::vector<J>>  inv_resp;      // inviter name -> answers not delivered yet
 	std::map<std::string, double>          inv_seen;      // name -> last "lista" (in the game with F3 on)
+	std::map<std::string, std::string>     inv_sala;      // (invocar6) name -> randomizer sala ("" without it)
+	// (invocar6) guests at once per host: maxPlayers - 1. Ghidra: SosSignMan summon (@0x3fa0c0) compares the phantoms with
+	// FUN_002f1750 (= *(0x27bf378)+0xb34, the session size) and the game's session asks maxPlayers 6 (POST /v1/gameSessions).
+	static constexpr int kInvMaxInvitados = 5;
+	std::map<std::string, std::pair<std::string, double>> inv_activa; // (invocar6) guest accountId -> {host accountId, accepted at}
 	static constexpr double kInvEnJuego   = 15.0;          // seconds: "en línea en este momento" (clients poll every 2 s)
 	static constexpr double kInvAbandono  = 120.0;
 	bool CheckAuth(const std::string& name, const std::string& pw) { // the chat's check (PassHash is slow: cached)
@@ -845,6 +878,7 @@ struct Server {
 		if (!CheckAuth(name, pw)) { out.Set("ok", J::Bool(false)); out.Set("error", J::Str("cuenta o contrasena incorrectas")); *status = 401; return out; }
 		const double now = Now();
 		inv_seen[name]   = now;
+		inv_sala[name]   = p.Get("sala") ? p.Get("sala")->AsStr() : std::string(); // (invocar6) randomizer world
 		if (const J* acc = psn.accounts.Get(name)) {
 			const std::string id = acc->Get("accountId")->AsStr();
 			psn.names[id] = name;
@@ -866,6 +900,16 @@ struct Server {
 			if (s == inv_seen.end() || now - s->second > kInvEnJuego) {
 				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador no esta en el juego ahora")); *status = 409; return out;
 			}
+			if (inv_sala[to] != inv_sala[name]) {
+				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador tiene otro randomizer (otra sala)")); *status = 409; return out;
+			}
+			if (const J* ha = psn.accounts.Get(name)) {
+				int n = 0;
+				for (const auto& [g, v]: inv_activa) n += (v.first == ha->Get("accountId")->AsStr() && now - v.second < 300) ? 1 : 0;
+				if (n >= kInvMaxInvitados) {
+					out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ya tienes el maximo de invitados (5)")); *status = 409; return out;
+				}
+			}
 			std::string got;
 			for (const auto& [k, v]: inv)
 				if (v.de == name && v.a == to) got = k;
@@ -884,6 +928,13 @@ struct Server {
 				const bool yes = si != nullptr && si->t == J::T::Bool && si->b;
 				J r = J::Obj();
 				r.Set("id", J::Str(id)); r.Set("a", J::Str(name)); r.Set("si", J::Bool(yes));
+				const J* ga = psn.accounts.Get(name);
+				const J* ha = psn.accounts.Get(it->second.de);
+				if (yes && ga != nullptr && ha != nullptr) { // (invocar6) the pair for the invisible sign
+					const std::string g = ga->Get("accountId")->AsStr(), h = ha->Get("accountId")->AsStr();
+					inv_activa[g] = {h, now};
+					r.Set("cuenta", J::Str(g));
+				}
 				auto& q = inv_resp[it->second.de];
 				q.push_back(std::move(r));
 				if (q.size() > 20) q.erase(q.begin());
@@ -893,7 +944,7 @@ struct Server {
 		}
 		J on = J::Arr();
 		for (const auto& [n, t]: inv_seen)
-			if (n != name && now - t < kInvEnJuego) on.Push(J::Str(n));
+			if (n != name && now - t < kInvEnJuego && inv_sala[n] == inv_sala[name]) on.Push(J::Str(n));
 		J mine_in = J::Arr();
 		for (const auto& [k, v]: inv)
 			if (v.a == name) {
