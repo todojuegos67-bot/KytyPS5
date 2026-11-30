@@ -542,6 +542,18 @@ std::string ResFamily(const std::string& res) {
 	const std::string f = res.substr(0, res.find('-'));
 	return f == "dlss" || f == "fsr4" || f == "fsr" || f == "xess" ? f : std::string("nativo");
 }
+// DLSS (Streamline) and a live 3D size: log 20261130-010116-240. Each change makes frame-gen.cpp pick a DLSS mode and
+// call slDLSSSetOptions again with a new range (1920x1080 -> mode 3, 2560x1440 -> mode 6), a 29-83 ms frame each, and
+// 856x480 (Ultra rendimiento from 1440, RenderSizeFor's width) fell outside every mode's range: frame-gen.cpp then gave
+// DLSS up for the rest of the session ("upscaler DLSS gave none: stretched", 25200 frames). The given-up is now only for
+// that size, but the game's jitter sequence and its LOD bias are set for the size it started with (the PS5 Pro path's
+// mode table, read once), which this port cannot confirm to follow a live change with DLSS. So with DLSS the size is
+// not changed live: Calidad del reescalado is saved (settings.ini res=) for the next start and Resolución 3D is hidden.
+bool DlssSession() {
+	const char* u = std::getenv("KYTY_UPSCALER");
+	return u != nullptr && std::strcmp(u, "dlss") == 0;
+}
+const char* const kSrQualityDlssTip = "Cuánto reescala DLSS: menos calidad, más FPS. Con DLSS se guarda y se aplica al reiniciar el juego.";
 int g_res_measure = 0; // frames left to time after a render size change (NativeTick)
 std::chrono::steady_clock::time_point g_res_last {};
 double g_res_worst = 0.0;
@@ -644,7 +656,8 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 	    {"alto", "sunShadowMaxDistance=190;sunShadowLightDistance=1000"},
 	    {"medio", "sunShadowMaxDistance=125;sunShadowLightDistance=1000"},
 	    {"optimizado", "sunShadowMaxDistance=90;sunShadowLightDistance=1000;r_enableAmbientShadowing=false"},
-	    {"bajo", "sunShadowMaxDistance=60;sunShadowLightDistance=1000;r_enableAmbientShadowing=false;r_enableSpotShadows=false;r_contactShadowsEnabled=false"}};
+	    {"bajo", "r_virtualGeometryNumShadowCascades=1;sunShadowMaxDistance=15;sunShadowCascadeDistance0=15;sunShadowLightDistance=1000;"
+	              "r_enableAmbientShadowing=false;r_enableSpotShadows=false;r_contactShadowsEnabled=false"}};
 	if (auto it = shadows.find(s.shadows); it != shadows.end()) add(it->second);
 	else t["r_enableSpotShadows"] = GameSettingLevel(s, "gs_spot") == 1 ? "false" : "true"; // (Ajustes del juego's choice)
 	if (s.shadows != "bajo" && t.count("r_enableSpotShadows") == 0) t["r_enableSpotShadows"] = GameSettingLevel(s, "gs_spot") == 1 ? "false" : "true";
@@ -675,10 +688,82 @@ std::map<std::string, std::string> CvTargets(const Settings& s) {
 }
 
 bool g_cv_active = false; // a convar row changed in the game's menu this session
+bool g_cv_dirty  = false; // a convar row changed since the last CvApply (for its log line)
 
-// Present thread (NativeTick, every 250 ms once active): every slot to its target; the game's reset is overwritten.
+// [Ghidra] The game's own convar setters, as its console / renderconfig_*.txt lines run them. Each convar is a static
+// object registered in FUN_00944dc0 / 0095c140 / 00920080 / 0094c570 / 00973c70 (ctor(obj, name, cfg + off, ...)):
+// bool FUN_00450a20 (vtable 0x2580720), int FUN_00431500 (0x2581d58), float FUN_009260b0 (0x2571778), enum
+// FUN_00958700 (0x25b1848, r_iblResolution). FUN_0000c360 (called by every ctor, args rdi obj, rsi name, rdx cfg+off,
+// disassembly at 0x454a95) stores the value's address at obj+0x60: the convar's value IS the render-config slot.
+// The setters (the vtable's "add" slots FUN_0000bcd0 / 000b64c0 / 0000c150 / 0094ffd0 end in them):
+//   bool  FUN_0000bd30(obj, u8* value, u8* want):    clamp (+0x6a/+0x69/+0x6b), *value = want, then under the lock
+//         +0xe0 every change callback of the list [+0x70, +0x78) (0x40-byte entries) with (owner, obj, value, &want, &old);
+//   int   FUN_000b6520(obj, i32*, i32*), float FUN_0000c1b0(obj, f32*, f32*), enum FUN_009502f0(obj, u32*, u32*): the same
+//         with the range +0x6c..+0x74 (when +0x70 == 1), the lock +0xf0 and the callbacks [+0x80, +0x88).
+// So calling them ON THE GAME THREAD (Loader::DemonsSoulsInventory::Post, its per-frame detour) is exactly what the game
+// does for "+name value": the slot changes and the game's own reactions run. The readers then see the new value on
+// their next frame (cfg = [pass+0x68]: FUN_00a11940, FUN_00a2a8a0, FUN_00933d80, FUN_009e8800, FUN_00a1f600,
+// FUN_009dffe0, FUN_009f4330). Before a call the object is checked (vtable and obj+0x60 == cfg+off); if it is not what
+// Ghidra shows, or the game thread is not running, the slot is written directly as before.
+struct CvNative {
+	const char* name;
+	uint32_t    obj, vtable, setter;
+};
+constexpr CvNative kCvNative[] = {
+    {"r_virtualGeometryNumShadowCascades", 0x2f2dfb8, 0x2581d58, 0xb6520},
+    {"sunShadowMaxDistance", 0x2f1d380, 0x2571778, 0xc1b0},
+    {"sunShadowCascadeDistance0", 0x2f1d480, 0x2571778, 0xc1b0},
+    {"sunShadowCascadeDistance1", 0x2f1d580, 0x2571778, 0xc1b0},
+    {"sunShadowCascadeDistance2", 0x2f1d680, 0x2571778, 0xc1b0},
+    {"sunShadowCascadeDistance3", 0x2f1d780, 0x2571778, 0xc1b0},
+    {"sunShadowLightDistance", 0x2f1d880, 0x2571778, 0xc1b0},
+    {"r_contactShadowsEnabled", 0x2f1c300, 0x2580720, 0xbd30},
+    {"r_fadeOutInstanceOverDistance", 0x2f30200, 0x2571778, 0xc1b0},
+    {"r_ssrEnableOverrides", 0x2f1fd18, 0x2580720, 0xbd30},
+    {"r_ssrMaxIterations", 0x2f20008, 0x2581d58, 0xb6520},
+    {"r_ssrCutoffDistance", 0x2f1ff08, 0x2571778, 0xc1b0},
+    {"r_ssrMaxRayLength", 0x2f1fe08, 0x2571778, 0xc1b0},
+    {"r_iblResolution", 0x2f1f848, 0x25b1848, 0x9502f0},
+    {"r_tessellationDensity", 0x2f2bb88, 0x2571778, 0xc1b0},
+    {"r_tessellationSmallestEdgeLength", 0x2f2bd88, 0x2571778, 0xc1b0},
+    {"r_tessellationFadeOutStart", 0x2f2be88, 0x2571778, 0xc1b0},
+    {"r_tessellationFadeOutRange", 0x2f2bf88, 0x2571778, 0xc1b0},
+    {"r_enableAmbientShadowing", 0x2f1a470, 0x2580720, 0xbd30},
+    {"r_enableSpotShadows", 0x2f1a190, 0x2580720, 0xbd30},
+    {"r_forceViewportHeightForPixelSizeCalc", 0x2f2fa30, 0x2581d58, 0xb6520},
+    {"r_aaSharpenStrengthStatic", 0x2f0dab8, 0x2571778, 0xc1b0},
+    {"r_aaSharpenStrengthMotion", 0x2f0dbb8, 0x2571778, 0xc1b0},
+    {"r_aaHistorySharpeningStrength", 0x2f0e0b8, 0x2571778, 0xc1b0},
+};
+using CvSetter = void(KYTY_SYSV_ABI*)(uint64_t, void*, const void*);
+
+const CvNative* NativeOf(const char* name) {
+	for (const auto& n: kCvNative)
+		if (std::strcmp(n.name, name) == 0) return &n;
+	return nullptr;
+}
+
+// The object as Ghidra shows it: its vtable and its value's address (read with guarded reads; no write).
+bool NativeOk(const CvNative& n, uint64_t cfg, uint16_t off) {
+	uint64_t vt = 0, at = 0;
+	return Libs::LibKernel::Memory::NativeGuardedRead(&vt, reinterpret_cast<const void*>(kEboot + n.obj), 8) &&
+	       Libs::LibKernel::Memory::NativeGuardedRead(&at, reinterpret_cast<const void*>(kEboot + n.obj + 0x60), 8) &&
+	       vt == kEboot + n.vtable && at == cfg + off;
+}
+
+struct CvJob {
+	const CvNative* n;
+	uint64_t        cfg;
+	uint16_t        off;
+	uint8_t         bytes[4];
+	uint32_t        size;
+	std::string     text;
+};
+std::atomic<bool> g_cv_posted {false}; // a batch waits for the game thread (not posted twice)
+
+// Present thread (NativeTick, every 250 ms once active): every slot to its target; the game's reset is set again.
 void CvApply(bool log_all) {
-	if (!g_cv_active) return;
+	if (!g_cv_active || g_cv_posted.load()) return;
 	uint64_t cfg = 0;
 	if (!Libs::LibKernel::Memory::NativeGuardedRead(&cfg, reinterpret_cast<const void*>(Libs::Graphics::FrameGen::Rtx1::Detail::ConfigPointer), 8) ||
 	    cfg < 0x10000)
@@ -688,32 +773,74 @@ void CvApply(bool log_all) {
 	    !Libs::Graphics::FrameGen::Rtx1::Detail::Plausible(block.data()))
 		return;
 	const auto t = CvTargets(g_edit);
-	std::string changed;
+	std::vector<CvJob> jobs;
+	std::string        direct;
 	for (const auto& c: kCvs) {
 		const auto it = t.find(c.name);
 		if (it == t.end()) continue;
-		uint8_t  bytes[4] {};
-		uint32_t n = 4;
+		CvJob j {};
+		j.size = 4;
 		if (c.type == 'b') {
-			bytes[0] = it->second == "true" || it->second == "1" ? 1 : 0;
-			n        = 1;
+			j.bytes[0] = it->second == "true" || it->second == "1" ? 1 : 0;
+			j.size     = 1;
 		} else if (c.type == 'i') {
 			const int32_t v = std::atoi(it->second.c_str());
-			std::memcpy(bytes, &v, 4);
+			std::memcpy(j.bytes, &v, 4);
 		} else {
 			const float v = static_cast<float>(std::atof(it->second.c_str()));
-			std::memcpy(bytes, &v, 4);
+			std::memcpy(j.bytes, &v, 4);
 		}
-		if (std::memcmp(block.data() + c.off, bytes, n) == 0) continue;
-		if (WriteByte(cfg + c.off, bytes[0]) && (n == 1 || (WriteByte(cfg + c.off + 1, bytes[1]) && WriteByte(cfg + c.off + 2, bytes[2]) &&
-		                                                    WriteByte(cfg + c.off + 3, bytes[3]))))
-			changed += std::string(" ") + c.name + "=" + it->second;
+		if (std::memcmp(block.data() + c.off, j.bytes, j.size) == 0) continue;
+		const CvNative* n = NativeOf(c.name);
+		if (n != nullptr && NativeOk(*n, cfg, c.off)) {
+			j.n = n, j.cfg = cfg, j.off = c.off, j.text = std::string(c.name) + "=" + it->second;
+			jobs.push_back(std::move(j));
+			continue;
+		}
+		// (Not the object Ghidra shows: the slot written directly, as before.)
+		bool ok = WriteByte(cfg + c.off, j.bytes[0]);
+		for (uint32_t k = 1; ok && k < j.size; k++) ok = WriteByte(cfg + c.off + k, j.bytes[k]);
+		if (ok) direct += std::string(" ") + c.name + "=" + it->second;
 	}
-	if (!changed.empty() || log_all) {
-		std::printf("[menu-nativo] ajustes del juego en vivo (q[eboot+0x26d22f0]):%s\n", changed.empty() ? " sin cambios" : changed.c_str());
+	if (!direct.empty()) {
+		std::printf("[menu-nativo] ajustes del juego escritos directamente (sin el setter del juego):%s\n", direct.c_str());
 		std::fflush(stdout);
 	}
+	if (jobs.empty()) {
+		if (log_all && direct.empty() && g_cv_dirty) {
+			std::printf("[menu-nativo] ajustes del juego: ya tienen los valores elegidos\n");
+			std::fflush(stdout);
+		}
+		g_cv_dirty = false;
+		return;
+	}
+	g_cv_dirty = false;
+	g_cv_posted = true;
+	auto shared = std::make_shared<std::vector<CvJob>>(std::move(jobs));
+	const bool posted = Loader::DemonsSoulsInventory::Post([shared] {
+		// (Game thread.) The game's own setter of each convar; the slot read back after it.
+		std::string done;
+		for (auto& j: *shared) {
+			reinterpret_cast<CvSetter>(kEboot + j.n->setter)(kEboot + j.n->obj, reinterpret_cast<void*>(j.cfg + j.off), j.bytes);
+			uint8_t now[4] {};
+			std::memcpy(now, reinterpret_cast<const void*>(j.cfg + j.off), j.size);
+			done += " " + j.text + (std::memcmp(now, j.bytes, j.size) == 0 ? "" : " (el juego lo limito)");
+		}
+		std::printf("[menu-nativo] setters del juego en su hilo (como \"+nombre valor\"):%s\n", done.c_str());
+		std::fflush(stdout);
+		g_cv_posted = false;
+	});
+	if (!posted) { // (no game thread right now: tried again on the next tick)
+		g_cv_posted = false;
+		static bool said = false;
+		if (!said) {
+			said = true;
+			std::printf("[menu-nativo] el hilo del juego no corre ahora: los ajustes se aplican en cuanto vuelva\n");
+			std::fflush(stdout);
+		}
+	}
 }
+
 
 // The emulator's rows (Filtrado x16, Nitidez de texturas): live through PortLive (renderer/cache/samplerCache.cpp).
 void EmuApply(const Settings& s) {
@@ -763,6 +890,7 @@ void InstallNative() {
 	const bool  sr       = upscaler != nullptr && *upscaler != '\0';
 	for (const auto& r: g_nrows) {
 		if ((r.live == 'r' || r.live == 'q') && !sr) continue; // (no upscaler: Resolución 3D / Calidad not offered)
+		if (r.live == 'r' && DlssSession()) continue;          // (DLSS: no live size; Calidad del reescalado at the next start)
 		MenuNativoUi::Row x;
 		x.id      = r.id;
 		x.is_bool = false; // (log 20261130-002341-971: on / off entries never reached S; every entry is a choice list now)
@@ -775,6 +903,12 @@ void InstallNative() {
 		I18n::SetLanguage("en");
 		x.en     = I18n::T(r.es);
 		x.tip_en = I18n::T(r.tip);
+		if (r.live == 'q' && DlssSession()) {
+			I18n::SetLanguage("es");
+			x.tip_es = I18n::T(kSrQualityDlssTip);
+			I18n::SetLanguage("en");
+			x.tip_en = I18n::T(kSrQualityDlssTip);
+		}
 		for (int i = 0; i < r.count; i++) x.opts.emplace_back(es_opts[static_cast<size_t>(i)], I18n::T(r.choices[i].label));
 		if (r.choices == nullptr) x.opts = {{"No", "Off"}, {"Sí", "On"}};
 		// (menu-tab) AJUSTES: up to Desvanecimiento; EFECTOS: filtering, sharpness and the effects; "Aplicar cambios" in both.
@@ -923,6 +1057,11 @@ void NativeTick() {
 						changed_any = true;
 					}
 			}
+			if (DlssSession()) { // (DLSS: the size is not changed live; see DlssSession)
+				std::printf("[menu-nativo] %s: con DLSS se guarda (res=%s) y se aplica al reiniciar el juego\n", r.id, g_edit.res.c_str());
+				std::fflush(stdout);
+				continue;
+			}
 			if (Loader::DemonsSoulsRenderSize::SetRenderHeightLive(h)) {
 				g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
 			}
@@ -931,7 +1070,7 @@ void NativeTick() {
 		if (r.choices == nullptr) g_edit.*(r.flag) = v != 0;
 		else g_edit.*(r.str) = r.choices[v].id;
 		if (r.live_bool >= 0) g_bools[static_cast<size_t>(r.live_bool)].want = v;
-		if (r.live == 'c') g_cv_active = true;
+		if (r.live == 'c') g_cv_active = g_cv_dirty = true;
 		if (r.live == 'e') EmuApply(g_edit);
 		changed_any = true;
 		std::printf("[menu-nativo] %s -> %s (%s)\n", r.id, r.choices == nullptr ? (v != 0 ? "si" : "no") : r.choices[v].id,

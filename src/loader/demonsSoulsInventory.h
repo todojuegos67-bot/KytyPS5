@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -54,6 +55,9 @@ int  StatsResult(int* seq);
 // anything already queued is dropped on the game thread.
 void SetLocked(bool locked);
 bool Locked();
+// (menu-nativo) A job run ON THE GAME THREAD at its next frame step (the same detour; nothing new is patched): the
+// in-game options menu calls the game's own convar setters there. False when not Ready or the queue is full.
+bool Post(std::function<void()> job);
 // Hook installed (false: the game's bytes differ or no cave).
 bool Installed();
 } // namespace DemonsSoulsInventory

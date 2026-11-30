@@ -26,6 +26,7 @@
 #include "local/cpu-auto.h" // (cpu-auto) Optimizacion de CPU automatica
 #include "kernel/memory.h" // (trucos) the cheats' guest reads / writes
 #include "loader/demonsSoulsRenderSize.h" // (menu-nativo-ui) Resolución 3D en vivo
+#include "common/abi.h" // (menu-nativo) KYTY_SYSV_ABI: the game's convar setters
 #include "loader/demonsSoulsInventory.h" // (trucos3) items and spells added on the game thread
 #include "graphics/presentation/window/hostInput.h"
 #include "libs/trophy.h"

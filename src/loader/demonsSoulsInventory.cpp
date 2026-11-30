@@ -51,6 +51,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -351,6 +352,19 @@ bool Run(const Req& r) {
 	return slot != -1;
 }
 
+std::mutex                         g_jobs_mutex;
+std::vector<std::function<void()>> g_jobs;
+
+void RunJobs() {
+	std::vector<std::function<void()>> local;
+	{
+		std::unique_lock lock(g_jobs_mutex, std::try_to_lock);
+		if (!lock.owns_lock() || g_jobs.empty()) return;
+		local.swap(g_jobs);
+	}
+	for (auto& j: local) j();
+}
+
 // On the game thread, once a frame (in play).
 void KYTY_SYSV_ABI Drain() {
 	g_seen_ns.store(NowNs(), std::memory_order_relaxed);
@@ -362,6 +376,7 @@ void KYTY_SYSV_ABI Drain() {
 	NoWeight(); // (trucos21)
 	ScanStep();
 	StatsStep(); // (stats1)
+	RunJobs();   // (menu-nativo)
 	Req  local[16];
 	int  n = 0;
 	{
@@ -536,6 +551,14 @@ bool SetSouls(int souls) {
 bool Ready() {
 	return g_installed.load() && g_seen_ns.load(std::memory_order_relaxed) != 0 &&
 	       NowNs() - g_seen_ns.load(std::memory_order_relaxed) < 60000000000LL; // (in play in the last minute; a queued one runs on the next game frame)
+}
+
+bool Post(std::function<void()> job) {
+	if (!Ready() || !job) return false;
+	std::scoped_lock lock(g_jobs_mutex);
+	if (g_jobs.size() >= 64) return false;
+	g_jobs.push_back(std::move(job));
+	return true;
 }
 
 bool Add(Kind kind, int id, int quantity) {

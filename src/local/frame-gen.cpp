@@ -3852,6 +3852,10 @@ static bool UpscaleStreamline(vk::CommandBuffer command, const UpscaleInputs& in
 	static vk::Extent2D options_render {}, options_output {}, options_target {};
 	static bool         mid_failed = false; // (no display-size image could be made: the game's output, as before)
 	static bool         to_mid = false; // DLSS writes g_dlss_mid (the display's size), blitted into the output
+	// (menu-nativo, log 20261130-010116-240) A size no DLSS mode takes is refused for that size only: given_up for it
+	// made a live 856x480 stop DLSS for the rest of the session (stretched), even after the size went back to 2560x1440.
+	static vk::Extent2D refused_render {}, refused_output {};
+	if (refused_render == inputs.color.extent && refused_output == inputs.output.extent) return false;
 	if (options_render != inputs.color.extent || options_output != inputs.output.extent) {
 		const vk::Extent2D render = inputs.color.extent;
 		const vk::Extent2D full   = inputs.output.extent;
@@ -3904,7 +3908,8 @@ static bool UpscaleStreamline(vk::CommandBuffer command, const UpscaleInputs& in
 			}
 		}
 		if (!found) {
-			given_up = true;
+			refused_render = inputs.color.extent, refused_output = inputs.output.extent;
+			options_render = {}, options_output = {}; // (chosen again at the next size)
 			std::printf("DLSS super resolution: the game renders %ux%u, outside what DLSS takes in this mode (its range "
 			            "%ux%u-%ux%u): the game's image is upscaled without it. A DLSS override for this program in the "
 			            "NVIDIA app (Super Resolution mode or scaling ratio) does this; set it back to the default for "
