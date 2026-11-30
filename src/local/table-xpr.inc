@@ -1580,7 +1580,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 		for (; at < form.image_words.size(); ++at) out[at] = get(form.image_words[at]);
 		if (!indirect(st)) return false;
 	}
-	if (Techo::On()) { // (render-desglose: repite, solo TECHO)
+	if (Techo::On() && RenderDesglose::RepiteOn()) { // (render-desglose: repite, KYTY_TECHO=1 + KYTY_REPITE=1)
 		uint64_t content = XXH3_64bits_withSeed(words.data(), words.size() * sizeof(uint32_t), reinterpret_cast<uintptr_t>(&pair));
 		for (uint32_t st = 0; st < stages; ++st)
 			content = XXH3_64bits_withSeed(table.blocks[st].data(), table.blocks[st].size() * sizeof(uint32_t), content);

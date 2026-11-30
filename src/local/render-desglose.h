@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -95,6 +96,14 @@ inline bool RepSeen(uint32_t kind, uint64_t hash, uint64_t frame) {
 	const bool seen = e.hash == hash && e.frame + 1 == frame;
 	if (e.hash != hash || e.frame != frame) e.hash = hash, e.frame = frame;
 	return seen;
+}
+// (repite) Solo con KYTY_REPITE=1 (y KYTY_TECHO=1): sus hashes costaban ~1,1 ms/fotograma dentro de "evaluar".
+[[nodiscard]] inline bool RepiteOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_REPITE");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
 }
 inline void NoteEval(uint64_t content, uint64_t addresses, uint64_t frame) {
 	Add(NRepEval);
