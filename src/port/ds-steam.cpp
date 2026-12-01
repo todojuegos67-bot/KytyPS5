@@ -79,17 +79,18 @@ struct Reader {
 		p             = end + 1;
 		return s;
 	}
-	// A map's entries until its 0x08; `exe` collects the values of keys named exe (any case).
-	void Map(std::vector<std::string>* exes, int depth) {
+	// A map's entries until its 0x08; `exe` collects the values of keys named exe (any case), `app` those named appname.
+	void Map(std::vector<std::string>* exes, int depth, std::vector<std::string>* apps = nullptr) {
 		while (ok && p < d.size()) {
 			const auto type = static_cast<unsigned char>(d[p++]);
 			if (type == 0x08) return;
 			const std::string k = Str();
 			switch (type) {
-				case 0x00: Map(exes, depth + 1); break;
+				case 0x00: Map(exes, depth + 1, apps); break;
 				case 0x01: {
 					const std::string v = Str();
 					if (exes != nullptr && depth == 2 && Lower(k) == "exe") exes->push_back(v);
+					if (apps != nullptr && depth == 2 && Lower(k) == "appname") apps->push_back(v);
 					break;
 				}
 				case 0x02: p += 4; break;
@@ -101,6 +102,54 @@ struct Reader {
 		ok = false;
 	}
 };
+
+// (steam-exe) One top-level entry: where its fields start/end (end = after its 0x08), its AppName and Exe.
+struct Entry {
+	size_t      start = 0, end = 0;
+	std::string app, exe;
+};
+
+// The entry's fields with Exe/StartDir/icon (any case) and appid replaced; the rest as it was.
+std::string UpdateEntry(const std::string& d, const Entry& en, uint32_t appid, const std::string& exe_q, const std::string& dir_q,
+                        const std::string& icon) {
+	std::string o;
+	size_t      p = en.start;
+	while (p < en.end) {
+		const auto type = static_cast<unsigned char>(d[p]);
+		if (type == 0x08) {
+			o += d[p++];
+			continue;
+		}
+		const size_t      kz = d.find('\0', p + 1);
+		const std::string k  = d.substr(p + 1, kz - p - 1);
+		const std::string lk = Lower(k);
+		Reader            rd {d, kz + 1};
+		switch (type) {
+			case 0x00: rd.Map(nullptr, 3); break;
+			case 0x01: (void)rd.Str(); break;
+			case 0x02: rd.p += 4; break;
+			case 0x07: rd.p += 8; break;
+			default: break;
+		}
+		const std::string* v = type != 0x01 ? nullptr : lk == "exe" ? &exe_q : lk == "startdir" ? &dir_q : lk == "icon" ? &icon : nullptr;
+		if (v != nullptr) {
+			o += '\x01';
+			o += k;
+			o += '\0';
+			o += *v;
+			o += '\0';
+		} else if (type == 0x02 && lk == "appid") {
+			o += '\x02';
+			o += k;
+			o += '\0';
+			o.append(reinterpret_cast<const char*>(&appid), 4);
+		} else {
+			o.append(d, p, rd.p - p);
+		}
+		p = rd.p;
+	}
+	return o;
+}
 
 void PutStr(std::string& o, const char* key, const std::string& value) {
 	o += '\x01';
@@ -226,7 +275,8 @@ bool RunAddToSteamScript(const fs::path& exe, std::string* report) {
 		return false;
 	}
 	// Through cmd.exe /c, in a console of its own (the script ends with "pause": its result stays readable).
-	const std::wstring params = L"/c \"\"" + cmd.wstring() + L"\"\"";
+	// (steam-exe) The running exe as its argument: the shortcut points at it, whatever its name.
+	const std::wstring params = L"/c \"\"" + cmd.wstring() + L"\" \"" + exe.wstring() + L"\"\"";
 	SHELLEXECUTEINFOW  info {};
 	info.cbSize       = sizeof(info);
 	info.fMask        = SEE_MASK_NOASYNC;
@@ -292,6 +342,8 @@ bool AddToSteam(const fs::path& exe, std::string* report) {
 		// Its entries (a damaged file is left alone).
 		size_t count = 0;
 		bool   exists = false;
+		Entry  hit;      // (steam-exe) "Demon's Souls" there with another exe: its path updated, not a second one
+		bool   by_name = false;
 		if (data.empty()) {
 			data = std::string("\0shortcuts\0\x08\x08", 13);
 		}
@@ -301,23 +353,53 @@ bool AddToSteam(const fs::path& exe, std::string* report) {
 				failed++;
 				continue;
 			}
-			Reader                   rd {data, 11};
-			std::vector<std::string> exes;
+			Reader rd {data, 11};
 			// (Each entry: 0x00 "<n>" map.)
 			while (rd.ok && rd.p < data.size() && data[rd.p] == '\0') {
 				rd.p++;
 				(void)rd.Str();
-				rd.Map(&exes, 2);
+				Entry                    en;
+				std::vector<std::string> exes, apps;
+				en.start = rd.p;
+				rd.Map(&exes, 2, &apps);
+				en.end = rd.p;
+				if (!exes.empty()) en.exe = exes.front();
+				if (!apps.empty()) en.app = apps.front();
+				if (rd.ok && !exists) {
+					if (Lower(en.exe) == Lower(exe_q)) {
+						exists  = true;
+						by_name = false;
+					} else if (!by_name && Lower(en.app) == Lower(name)) {
+						by_name = true;
+						hit     = en;
+					}
+				}
 				count++;
 			}
 			if (!rd.ok || rd.p != data.size() - 2) {
 				failed++;
 				continue;
 			}
-			for (const auto& e: exes)
-				if (Lower(e) == Lower(exe_q)) exists = true;
 		}
-		if (exists) {
+		if (exists || by_name) {
+			if (!exists) {
+				// (steam-exe) Same shortcut, now pointing at this exe.
+				const std::string upd = UpdateEntry(data, hit, appid, exe_q, dir_q, icon_ok ? Utf8(ico.wstring()) : Utf8(exe.wstring()));
+				data.replace(hit.start, hit.end - hit.start, upd);
+				fs::copy_file(vdf, fs::path(vdf.wstring() + L".bak"), fs::copy_options::overwrite_existing, ec);
+				const fs::path tmp = fs::path(vdf.wstring() + L".tmp");
+				bool           wrote;
+				{
+					std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+					out.write(data.data(), static_cast<std::streamsize>(data.size()));
+					wrote = static_cast<bool>(out);
+				}
+				if (wrote) fs::rename(tmp, vdf, ec);
+				if (!wrote || ec) {
+					failed++;
+					continue;
+				}
+			}
 			present++;
 		} else {
 			std::string e;
@@ -404,7 +486,9 @@ ScriptResult RunAddToSteamPs1(const fs::path& exe, std::string* detail) {
 		return ScriptResult::Failed;
 	}
 	SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-	std::wstring cmdline = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + ps1.wstring() + L"\"";
+	// (steam-exe) -Exe: the running exe (GetModuleFileNameW), whatever its name ("Demon's Souls-menu.exe"...).
+	std::wstring cmdline = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + ps1.wstring() + L"\" -Exe \"" +
+	                       exe.wstring() + L"\"";
 	STARTUPINFOW si {};
 	si.cb         = sizeof(si);
 	si.dwFlags    = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
