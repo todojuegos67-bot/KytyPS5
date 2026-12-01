@@ -150,6 +150,20 @@ void PlaceInvisibleSign() { // guest, game thread
 	}
 	std::printf("[invocar] aparicion: SetSosSignPos %s, sitio %s (%s)\n", load_info ? "ok" : "FALLO", have_dest ? "del anfitrion" : "propio",
 	            dest_text.empty() ? "sin destino del servidor" : dest_text.c_str());
+	{ // (repetir3) a sign of an earlier F3 summon still down (log B 20261201-030321: "propia=1" when the duel's red
+	  // sign went down): taken away first, as the game does (FUN_00679970: deleteSummonSign, +0x11c 0)
+		const uint64_t m = Rd64(lv2 + 8);
+		if (m != 0 && Rd8(m + 0x11c) == 1) {
+			reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t)>(kEb + 0x679970)(lv2);
+			std::printf("[invocar] senal anterior retirada antes de poner la nueva\n");
+		}
+		const uint64_t wz = Rd64(kEb + 0x27cf378), cz = wz ? Rd64(wz + 0x258) : 0; // and a "no signs" zone as above
+		const int      rz = cz ? static_cast<int>(Rd32(cz + 0x674)) : -1;
+		if (m != 0 && rz < -1 && static_cast<int>(Rd32(m + 0x26c)) != -rz) {
+			reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t, int)>(kEb + 0x67ad60)(lv2, -rz);
+			std::printf("[invocar] zona sin senales (%d): la senal F3 se pone con %d\n", rz, -rz);
+		}
+	}
 	{ // (repetir2) the guards of FUN_006798f0 right before it: why a sign may not go down ("estado 0")
 		const uint64_t m = Rd64(lv2 + 8);
 		std::printf("[invocar] antes de poner la senal: on=%u mgr28=%d zona=%d propia=%u\n", Rd8(lv2 + 0x12), m ? static_cast<int>(Rd32(m + 0x28)) : -9,
@@ -341,7 +355,20 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 		if (mgr != 0 && chr != 0 && Rd8(lv2 + 0x12) == 1) {
 			const int region = static_cast<int>(Rd32(chr + 0x674));
 			const int have   = static_cast<int>(Rd32(mgr + 0x26c));
-			if (region != -1 && have != region && Rd8(mgr + 0x11c) == 0 && g_net_state.load() != 6) {
+			// (repetir3) a NEGATIVE zone (log A 20261201-030226: "jugador_zona=-20079" by Phalanx's room) is the game's
+			// "no signs here": FUN_0065fac0 does not ask for signs while it is < 0, so the 3rd summon never saw the
+			// guest's sign. While an F3 summon waits (host: a sign to touch; guest: about to put its own) the manager
+			// gets the same zone as a positive number, so the F3 sign is asked for / put down there too.
+			bool f3_wait = false;
+			{
+				std::lock_guard lock(g_m);
+				f3_wait = !g_to_summon.empty() || g_counting || g_place_sign.load();
+			}
+			if (region < -1 && f3_wait && have != -region && Rd8(mgr + 0x11c) == 0) {
+				reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t, int)>(kEb + 0x67ad60)(lv2, -region);
+				std::printf("[invocar] zona sin senales (%d): para la invocacion F3 se usa %d (FUN_0067ad60)\n", region, -region);
+				std::fflush(stdout);
+			} else if (region >= 0 && have != region && Rd8(mgr + 0x11c) == 0 && g_net_state.load() != 6) {
 				reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t, int)>(kEb + 0x67ad60)(lv2, region);
 				std::printf("[invocar] gestor de senales sin zona (%d): puesta la del jugador %d (FUN_0067ad60), ya puede invocar y ser invocado\n", have, region);
 				std::fflush(stdout);
