@@ -66,6 +66,8 @@ namespace RetardoAb {
 
 inline std::atomic<uint64_t> g_hits_cur {0}, g_hits_last {0}, g_injected_ns {0};
 inline std::atomic<uint64_t> g_game_cur {0}, g_game_last {0};
+// Esperas del hilo de render en la cola de flips (videoOut.cpp): WAIT_FLIP_DONE (FlipQueue::Wait) y hueco de envio.
+inline std::atomic<uint64_t> g_flip_wait_ns {0}, g_slot_wait_ns {0};
 
 inline void Spin(int64_t ns) {
 	if (ns <= 0) return;
@@ -95,7 +97,7 @@ inline void OnGameTick() {
 
 struct Acc {
 	uint64_t frames = 0;
-	double   frame_ms = 0, busy_ms = 0, inj_ms = 0;
+	double   frame_ms = 0, busy_ms = 0, inj_ms = 0, flipw_ms = 0, slotw_ms = 0;
 };
 constexpr int Codes = 64;
 inline Acc g_acc[Codes];
@@ -116,7 +118,8 @@ inline void Report(const char* why) {
 	const Acc& b = g_acc[0];
 	if (b.frames == 0) return;
 	const double bf = b.frame_ms / b.frames, bb = b.busy_ms / b.frames;
-	std::printf("[retardo-ab] %s: BASE %llu fot fotograma %.3f ms ocupado %.3f ms |", why, static_cast<unsigned long long>(b.frames), bf, bb);
+	std::printf("[retardo-ab] %s: BASE %llu fot fotograma %.3f ms ocupado %.3f ms espera WAIT_FLIP_DONE %.3f ms hueco-flip %.3f ms |", why,
+	            static_cast<unsigned long long>(b.frames), bf, bb, b.flipw_ms / b.frames, b.slotw_ms / b.frames);
 	for (int c = 1; c < Codes; ++c) {
 		const Acc& a = g_acc[c];
 		if (a.frames == 0) continue;
@@ -139,6 +142,8 @@ inline void OnFlip(int side, int asiento, int64_t flip_ns, int64_t idle_ns) {
 	const int code = Code();
 	if (code == 50) Spin(BudgetNs());
 	const uint64_t inj = g_injected_ns.exchange(0, std::memory_order_relaxed);
+	const uint64_t fw  = g_flip_wait_ns.exchange(0, std::memory_order_relaxed);
+	const uint64_t sw  = g_slot_wait_ns.exchange(0, std::memory_order_relaxed);
 	const double   frame_ms = last_flip != 0 ? static_cast<double>(flip_ns - last_flip) / 1e6 : 0.0;
 	const double   idle_ms  = last_idle != 0 ? static_cast<double>(idle_ns - last_idle) / 1e6 : 0.0;
 	last_flip = flip_ns;
@@ -152,6 +157,8 @@ inline void OnFlip(int side, int asiento, int64_t flip_ns, int64_t idle_ns) {
 		a.frame_ms += frame_ms;
 		a.busy_ms += frame_ms - idle_ms;
 		a.inj_ms += static_cast<double>(inj) / 1e6;
+		a.flipw_ms += static_cast<double>(fw) / 1e6;
+		a.slotw_ms += static_cast<double>(sw) / 1e6;
 	}
 	if (last_report == 0) last_report = flip_ns;
 	if (flip_ns - last_report >= 30'000'000'000ll) {
