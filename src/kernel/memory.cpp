@@ -1,4 +1,5 @@
 #include "local/espera-giro.h" // (espera-giro)
+#include "local/ab-interruptores.h" // (vigila-gpu)
 #include "kernel/memory.h"
 #include "local-platform.h"
 #include "live-census.h"
@@ -2237,6 +2238,83 @@ int RaizWbGuardMode() noexcept {
 	return mode;
 }
 
+// ---- (vigila-gpu) KYTY_VIGILA_GPU_AB=1 (convar-ab) and KYTY_VIGILA_GPU_MEDIR=1 -------------------------------------
+// The guard's write watch is read only by WriteBackGpuOwned, and only GPU-owned pages' bits count there. GPU_AB: an
+// emulator write over pages none of which is GPU-owned skips its ResetWriteWatch, and a write-back over a range none of
+// which is GPU-owned skips its GetWriteWatch. Safe for crash-ba2b1f: such a page keeps the emulator's bit only until it
+// becomes GPU-owned, and every way it does (MemoryTracker::MarkRegionAsGpuModified, the written upload) calls
+// RaizWbGpuTook after the change, which resets it there - "written since the GPU took it" starts from that reset, as the
+// guard means. The check of the trackers is after the write (a page taken meanwhile: seen GPU-owned, reset as before; taken
+// later: reset by its take). Once a reset was skipped the takes keep resetting even with the switch off again.
+// MEDIR: calls, those over no GPU-owned page, and their time (a line every 10 s; ms/s: divide by the fps for ms/frame).
+namespace {
+std::atomic<bool>     g_vgpu_skipped_once {false};
+std::atomic<uint64_t> g_vgpu_calls[2] {}, g_vgpu_nogpu[2] {}, g_vgpu_ns[2] {}, g_vgpu_nogpu_ns[2] {}, g_vgpu_skips[2] {},
+    g_vgpu_takes {0}, g_vgpu_take_ns {0};
+std::atomic<int64_t>  g_vgpu_last_line {0};
+bool VigilaGpuMedir() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_VIGILA_GPU_MEDIR");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+bool VigilaGpuAb() {
+	static std::atomic<std::atomic<int>*> slot {nullptr};
+	auto* s = slot.load(std::memory_order_relaxed);
+	if (s == nullptr) {
+		if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+		s = AbInterruptores::Slot("KYTY_VIGILA_GPU_AB");
+		slot.store(s, std::memory_order_relaxed);
+	}
+	return s->load(std::memory_order_relaxed) != 0;
+}
+// Some page of the range GPU-owned, or not known (no trackers, untracked page, more than 256 pages): true.
+bool VigilaAnyGpuPage(uint64_t vaddr, uint64_t size) {
+	const auto peek = g_wbg_peek.load(std::memory_order_acquire);
+	if (peek == nullptr || size == 0) return true;
+	const uint64_t first = vaddr & ~uint64_t {0xfff}, end = vaddr + size;
+	if (((end - first + 0xfff) >> 12u) > 256) return true;
+	void* const user = g_wbg_peek_user.load(std::memory_order_relaxed);
+	for (uint64_t page = first; page < end; page += 0x1000) {
+		uint32_t bits = 0;
+		if (!peek(user, page, &bits) || (bits & RaizPeekRegion) == 0 || (bits & RaizPeekGpuDirty) != 0) return true;
+	}
+	return false;
+}
+int64_t VigilaNowNs() {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+void VigilaGpuLine() {
+	const int64_t now  = VigilaNowNs() / 1000000000;
+	int64_t       last = g_vgpu_last_line.load(std::memory_order_relaxed);
+	if (last == 0) {
+		g_vgpu_last_line.compare_exchange_strong(last, now, std::memory_order_relaxed);
+		return;
+	}
+	if (now - last < 10 || !g_vgpu_last_line.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+	const double secs = static_cast<double>(now - last);
+	uint64_t     c[2], n[2], ns[2], nns[2], sk[2];
+	for (int i = 0; i < 2; ++i) {
+		c[i] = g_vgpu_calls[i].exchange(0, std::memory_order_relaxed);
+		n[i] = g_vgpu_nogpu[i].exchange(0, std::memory_order_relaxed);
+		ns[i] = g_vgpu_ns[i].exchange(0, std::memory_order_relaxed);
+		nns[i] = g_vgpu_nogpu_ns[i].exchange(0, std::memory_order_relaxed);
+		sk[i] = g_vgpu_skips[i].exchange(0, std::memory_order_relaxed);
+	}
+	const uint64_t takes = g_vgpu_takes.exchange(0, std::memory_order_relaxed), take_ns = g_vgpu_take_ns.exchange(0, std::memory_order_relaxed);
+	const auto pct = [](uint64_t a, uint64_t b) { return b == 0 ? 0.0 : 100.0 * static_cast<double>(a) / static_cast<double>(b); };
+	const auto ms  = [secs](uint64_t v) { return static_cast<double>(v) / 1e6 / secs; };
+	std::printf("[vigila-gpu] %.0f s, GPU_AB=%d (ms/s: dividir por fps = ms/fot; todos los hilos): reset tras escritura del emulador "
+	            "%.0f/s %.3f ms/s, SIN paginas GPU %.1f%% (%.3f ms/s), saltados %.0f/s | GetWriteWatch de write-back %.0f/s %.3f ms/s, "
+	            "SIN paginas GPU %.1f%% (%.3f ms/s), saltados %.0f/s | resets al pasar a GPU %.0f/s %.3f ms/s\n",
+	            secs, VigilaGpuAb() ? 1 : 0, static_cast<double>(c[0]) / secs, ms(ns[0]), pct(n[0], c[0]), ms(nns[0]),
+	            static_cast<double>(sk[0]) / secs, static_cast<double>(c[1]) / secs, ms(ns[1]), pct(n[1], c[1]), ms(nns[1]),
+	            static_cast<double>(sk[1]) / secs, static_cast<double>(takes) / secs, ms(take_ns));
+	std::fflush(stdout);
+}
+} // namespace
+
 void RaizWbGpuOwned(uint64_t vaddr, uint64_t size) noexcept {
 	if (size == 0 || !RaizWbGuardOn()) return;
 	NativeAnnounceReset(vaddr, size);
@@ -2247,8 +2325,50 @@ void RaizWbGpuOwned(uint64_t vaddr, uint64_t size) noexcept {
 	g_wbg_marked_count.store(static_cast<uint32_t>(g_wbg_marked.size()), std::memory_order_relaxed);
 }
 
+void RaizWbGpuTook(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0 || !g_vgpu_skipped_once.load(std::memory_order_relaxed) || !RaizWbGuardOn()) return;
+	const bool    medir = VigilaGpuMedir();
+	const int64_t t0    = medir ? VigilaNowNs() : 0;
+	NativeAnnounceReset(vaddr, size);
+	if (medir) {
+		g_vgpu_takes.fetch_add(1, std::memory_order_relaxed);
+		g_vgpu_take_ns.fetch_add(static_cast<uint64_t>(VigilaNowNs() - t0), std::memory_order_relaxed);
+	}
+}
+
+
 void RaizWbEmulatorWrote(uint64_t vaddr, uint64_t size) noexcept {
 	if (size == 0 || !RaizWbGuardOn()) return;
+	{ // (vigila-gpu)
+		const bool medir = VigilaGpuMedir(), ab = VigilaGpuAb();
+		if (medir || ab) {
+			std::atomic_thread_fence(std::memory_order_seq_cst); // (the write before the trackers' read)
+			const bool    gpu = VigilaAnyGpuPage(vaddr, size);
+			if (ab && !gpu) {
+				g_vgpu_skipped_once.store(true, std::memory_order_relaxed);
+				g_vgpu_skips[0].fetch_add(1, std::memory_order_relaxed);
+				g_vgpu_calls[0].fetch_add(1, std::memory_order_relaxed);
+				g_vgpu_nogpu[0].fetch_add(1, std::memory_order_relaxed);
+				g_wbg_emulator_calls.fetch_add(1, std::memory_order_relaxed);
+				if (medir) VigilaGpuLine();
+				return;
+			}
+			const int64_t t0 = medir ? VigilaNowNs() : 0;
+			NativeAnnounceReset(vaddr, size);
+			if (medir) {
+				const auto dt = static_cast<uint64_t>(VigilaNowNs() - t0);
+				g_vgpu_calls[0].fetch_add(1, std::memory_order_relaxed);
+				g_vgpu_ns[0].fetch_add(dt, std::memory_order_relaxed);
+				if (!gpu) {
+					g_vgpu_nogpu[0].fetch_add(1, std::memory_order_relaxed);
+					g_vgpu_nogpu_ns[0].fetch_add(dt, std::memory_order_relaxed);
+				}
+				VigilaGpuLine();
+			}
+			g_wbg_emulator_calls.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
 	NativeAnnounceReset(vaddr, size);
 	g_wbg_emulator_calls.fetch_add(1, std::memory_order_relaxed);
 }
@@ -2280,7 +2400,27 @@ void RaizWbGameWritten(uint64_t vaddr, uint64_t size, std::vector<uint64_t>* pag
 	if (size == 0 || !RaizWbGuardOn()) return;
 	constexpr uint64_t Max = 1024;
 	uint64_t           found[Max];
-	const uint64_t     total = NativeAnnounceWritten(vaddr, size, found, Max);
+	// (vigila-gpu) No GPU-owned page in it: WriteBackGpuOwned writes back none of it, its bits count nowhere.
+	const bool         medir = VigilaGpuMedir(), ab = VigilaGpuAb();
+	const bool         gpu   = (medir || ab) ? VigilaAnyGpuPage(vaddr, size) : true;
+	uint64_t           total = 0;
+	if (ab && !gpu) {
+		g_vgpu_skips[1].fetch_add(1, std::memory_order_relaxed);
+		g_vgpu_calls[1].fetch_add(1, std::memory_order_relaxed);
+		g_vgpu_nogpu[1].fetch_add(1, std::memory_order_relaxed);
+	} else {
+		const int64_t t0 = medir ? VigilaNowNs() : 0;
+		total            = NativeAnnounceWritten(vaddr, size, found, Max);
+		if (medir) {
+			const auto dt = static_cast<uint64_t>(VigilaNowNs() - t0);
+			g_vgpu_calls[1].fetch_add(1, std::memory_order_relaxed);
+			g_vgpu_ns[1].fetch_add(dt, std::memory_order_relaxed);
+			if (!gpu) {
+				g_vgpu_nogpu[1].fetch_add(1, std::memory_order_relaxed);
+				g_vgpu_nogpu_ns[1].fetch_add(dt, std::memory_order_relaxed);
+			}
+		}
+	}
 	for (uint64_t i = 0; i < total && i < Max; ++i) pages->push_back(found[i]);
 	if (g_wbg_marked_count.load(std::memory_order_relaxed) != 0) {
 		std::lock_guard lock(g_wbg_mutex);
