@@ -325,3 +325,9 @@ int main(int argc, char* argv[]) {
 	// 3: pipelines' binaries were left out (PipelineBinaryWriter), or the shard stopped at its capture cap: run it as two.
 	std::_Exit(!done ? 1 : left_out != 0 ? 3 : 0);
 }
+
+// (cpu-pequena) Cpu5::Get: live-control.h (CpuPequena::OnFlip, included by graphicsRun.cpp) calls it. In the emulator
+// its body is compiled at the end of src/port/ds-settings.cpp, which is not in this program: compiled here instead,
+// the last (it includes windows.h), as ds-settings.cpp does.
+#define CPU5_HIBRIDO_IMPL
+#include "local/cpu5-hibrido.h"
