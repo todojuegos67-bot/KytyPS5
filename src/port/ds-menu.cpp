@@ -214,6 +214,7 @@ bool                     g_start_swallowed = false; // window thread: OPTIONS we
 std::atomic<bool>        g_popup {false}; // a combo is open (Circle closes it, not the menu)
 bool                     g_start_mode = false; // (10-27b) the start menu (before the game), not F2
 int                      g_start_result = 0;   // 1 Jugar, -1 Salir
+std::string              g_launcher_notice;    // (jugar-motivo) why the previous JUGAR came back with no game (SetLauncherNotice)
 bool                     g_config_mode = false; // (10-28) the Configurador before the game (its own window)
 bool                     g_cfg_open = false;    // (10-28) the Configurador inside F2 (Sistema > Configurador)
 std::vector<std::string> g_cfg_why;             // its "Hemos elegido: ..." lines (empty: not optimized yet)
@@ -7158,6 +7159,25 @@ void DrawLauncher(float width, float height) {
 	}
 	if (UpdateNotice(width, height)) g_show_settings = true;
 
+	// (jugar-motivo) Why the previous JUGAR came back here with no game (ds-main PreviousGameReport): a panel at the
+	// bottom-left, over the art and left of the column, until clicked. The same text is in this run's log.
+	if (!g_launcher_notice.empty()) {
+		ImFont*      nf   = g_font_semi != nullptr ? g_font_semi : ImGui::GetFont();
+		const float  nsize = std::max(12.0f, std::round(U(14)));
+		const float  npad = U(10);
+		const float  nwrap = std::max(U(240), std::min(width * 0.55f, px - U(36)) - 2 * npad);
+		const char*  ntail = I18n::T("(clic para cerrar)");
+		const std::string ntext = g_launcher_notice + "\n" + ntail;
+		const ImVec2 nts  = nf->CalcTextSizeA(nsize, FLT_MAX, nwrap, ntext.c_str());
+		const ImVec2 np0   = {U(12), std::max(U(12), height - U(40) - nts.y - 2 * npad)};
+		const ImVec2 np1   = {np0.x + nts.x + 2 * npad, np0.y + nts.y + 2 * npad};
+		auto*        nfg  = ImGui::GetForegroundDrawList();
+		nfg->AddRectFilled(np0, np1, IM_COL32(40, 10, 10, 235), U(6));
+		nfg->AddRect(np0, np1, IM_COL32(220, 90, 70, 255), U(6), 0, std::max(1.0f, U(2)));
+		nfg->AddText(nf, nsize, {np0.x + npad, np0.y + npad}, IM_COL32(250, 236, 220, 255), ntext.c_str(), nullptr, nwrap);
+		if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && ImGui::IsMouseHoveringRect(np0, np1, false)) g_launcher_notice.clear();
+	}
+
 	g_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
 	if (ctx.ColorStack.Size > colors_before) ImGui::PopStyleColor(ctx.ColorStack.Size - colors_before);
 	if (ctx.StyleVarStack.Size > vars_before) ImGui::PopStyleVar(ctx.StyleVarStack.Size - vars_before);
@@ -11102,6 +11122,7 @@ void Presented() {
 	if (g_first_present) {
 		g_first_present = false;
 		CloseSplash();
+		NoteFirstFrame(); // (jugar-motivo) logs\last-game.txt: this JUGAR reached the game
 	}
 	Resume::Presented(); // (ds-pc-port8) JUGAR after F2: the automatic Continue
 	MenuNativo::Tick();  // (menu-nativo) the game's menu state (KYTY_MENU_NATIVO=1; nothing when off)
@@ -11177,6 +11198,10 @@ void InstallMenu(const Runtime& runtime) {
 	PortLive::status_shaders   = I18n::T("Preparando shaders");
 	PortLive::status_pipelines = I18n::T("Preparando pipelines");
 	PortLive::fg_now_word      = I18n::T("ahora");
+}
+
+void SetLauncherNotice(const std::string& text) {
+	g_launcher_notice = text;
 }
 
 void RequestQuit() {

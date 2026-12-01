@@ -1090,11 +1090,38 @@ fs::path          g_exe;
 
 std::atomic<bool> g_back_to_launcher {false}; // (11-09) the game was started from the launcher (JUGAR)
 
+// (jugar-motivo) logs\last-game.txt: this game's pid, log, whether its first frame was presented and how it ended. The
+// next launcher (the one ReopenLauncher starts, --prev-pid: it also reads the exit code; or any later start, after a
+// crash that reopened nothing) reads it and says, in its window and its log, why a JUGAR came back with no game.
+fs::path                 g_last_game_file;
+std::string              g_game_log;
+std::atomic<bool>        g_game_started {false};
+std::atomic<bool>        g_game_frame {false};
+std::atomic<const char*> g_game_end_how {nullptr};
+
+void WriteLastGame(const char* state) {
+	if (g_last_game_file.empty()) return;
+	const char* how = g_game_end_how.load();
+	if (FILE* f = _wfopen(g_last_game_file.c_str(), L"wb"); f != nullptr) {
+		std::fprintf(f, "pid=%lu\nlog=%s\nstate=%s\nframe=%d\nhow=%s\n", GetCurrentProcessId(), g_game_log.c_str(), state,
+		             g_game_frame.load() ? 1 : 0, how != nullptr ? how : "");
+		std::fclose(f);
+	}
+}
+
+void NoteGameEnd(const char* how) {
+	if (!g_game_started.load()) return;
+	const char* none = nullptr;
+	g_game_end_how.compare_exchange_strong(none, how);
+	WriteLastGame("ended");
+}
+
 // (11-09) The game ended (F1's "Cerrar el juego", the window's X, a normal exit): the launcher opens again in a new
 // process (the emulator cannot go back to the launcher in this one). Not after a restart (that start is its own).
 void ReopenLauncher() {
+	NoteGameEnd("salida normal del proceso"); // (jugar-motivo; a more precise "how" was set by the caller)
 	if (g_restart.load() || !g_back_to_launcher.exchange(false)) return;
-	std::wstring        command = L"\"" + g_exe.wstring() + L"\" --restarted --lanzador";
+	std::wstring        command = L"\"" + g_exe.wstring() + L"\" --restarted --lanzador --prev-pid " + std::to_wstring(GetCurrentProcessId());
 	STARTUPINFOW        si {};
 	PROCESS_INFORMATION pi {};
 	si.cb = sizeof(si);
@@ -1106,6 +1133,7 @@ void ReopenLauncher() {
 }
 
 void RestartIfAsked() {
+	if (g_restart.load()) NoteGameEnd("reinicio pedido (Reiniciar ahora, una actualización o una restauración)"); // (jugar-motivo)
 	if (!g_restart.exchange(false)) return ReopenLauncher();
 	// (ds-pc-port38) After an update or a restore the new version starts at the launcher (--lanzador), never the game by
 	// itself; F1's "Reiniciar ahora" still goes straight back to the game (--restarted alone).
@@ -1419,6 +1447,116 @@ void ReportPreviousWerCrash(const fs::path& logs) {
 	}
 }
 
+// (jugar-motivo) What an exit code means here (DbgExit: 321; the crash reports' TerminateProcess: 3).
+std::string ExitCodeMeaning(DWORD code) {
+	switch (code) {
+		case 0: return "salida normal (0)";
+		case 1: return "el emulador no arrancó (código 1: argumentos o carpeta del juego no válidos)";
+		case 3: return "fallo capturado (código 3: mira logs\\crash-*.txt)";
+		case 321: return "error fatal del emulador (código 321, EXIT: el log dice cuál)";
+		case 0xC0000005: return "violación de acceso (0xC0000005)";
+		case 0xC000001D: return "instrucción no soportada por la CPU (0xC000001D)";
+		case 0xC00000FD: return "desbordamiento de pila (0xC00000FD)";
+		case 0xC0000374: return "corrupción del heap (0xC0000374)";
+		case 0xC0000409: return "fast fail / abort (0xC0000409)";
+		case 0xC0000017:
+		case 0xC000012D: return "sin memoria (0x" + [&] { char b[16]; std::snprintf(b, sizeof(b), "%08lX", code); return std::string(b); }() + ")";
+		default: break;
+	}
+	char b[64];
+	std::snprintf(b, sizeof(b), "código %lu (0x%08lX)", code, code);
+	return b;
+}
+
+// (jugar-motivo) The previous game's logs\last-game.txt: when it ended without its first frame (or with a crash / fatal
+// error in its log, or a non-zero exit code), the reason in a few lines: in this run's log ("[port] previous game:")
+// and returned for the launcher's panel. Read once: the file is marked reported.
+std::string PreviousGameReport(const fs::path& logs, DWORD prev_pid) {
+	const fs::path file = logs / L"last-game.txt";
+	std::map<std::string, std::string> kv;
+	{
+		std::ifstream in(file, std::ios::binary);
+		if (!in) return {};
+		std::string line;
+		while (std::getline(in, line)) {
+			if (!line.empty() && line.back() == '\r') line.pop_back();
+			if (const auto eq = line.find('='); eq != std::string::npos) kv[line.substr(0, eq)] = line.substr(eq + 1);
+		}
+	}
+	if (kv["state"] == "reported") return {};
+	// Read once.
+	{
+		std::ofstream out(file, std::ios::binary | std::ios::trunc);
+		for (const auto& [k, v]: kv) out << k << "=" << (k == "state" ? std::string("reported") : v) << "\n";
+	}
+	const bool frame = kv["frame"] == "1";
+	std::string state = kv["state"]; // start / playing: no end was written (a crash, a kill, a fatal error)
+	// The exit code: the reopened launcher has the game's pid (it has ended or is ending: the mutex wait above).
+	bool  have_code = false;
+	DWORD code      = 0;
+	if (prev_pid != 0 && std::to_string(prev_pid) == kv["pid"]) {
+		if (HANDLE p = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, prev_pid); p != nullptr) {
+			if (WaitForSingleObject(p, 15000) == WAIT_OBJECT_0 && GetExitCodeProcess(p, &code) != 0) have_code = true;
+			CloseHandle(p);
+		}
+	}
+	// The game's log: its fatal / crash lines and its last line.
+	std::string fatal, crash, last;
+	if (const std::string& log = kv["log"]; !log.empty()) {
+		std::ifstream in(fs::path(Wide(log)), std::ios::binary);
+		if (in) {
+			in.seekg(0, std::ios::end);
+			const std::streamoff size = in.tellg();
+			const std::streamoff from = size > (512 << 10) ? size - (512 << 10) : 0;
+			in.seekg(from);
+			std::string text {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+			size_t      at        = 0;
+			bool        want_next = false;
+			while (at < text.size()) {
+				size_t eol = text.find('\n', at);
+				if (eol == std::string::npos) eol = text.size();
+				std::string line = text.substr(at, eol - at);
+				at               = eol + 1;
+				while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+				if (line.empty()) continue;
+				if (line.size() > 300) line = line.substr(0, 300) + "...";
+				if (want_next && line.rfind("---", 0) != 0) {
+					fatal     = line;
+					want_next = false;
+				}
+				if (line.find("--- Fatal Error ---") != std::string::npos || line.find("--- Error ---") != std::string::npos) want_next = true;
+				if (line.find("[port] crash:") != std::string::npos || line.find("[port] previous crash") != std::string::npos) crash = line;
+				if (line.find("vkCreateDevice failed") != std::string::npos && fatal.empty()) fatal = line;
+				last = line;
+			}
+		}
+	}
+	const bool bad_code = have_code && code != 0;
+	if (frame && crash.empty() && fatal.empty() && !bad_code && state == "ended") {
+		std::printf("[port] previous game: played and closed normally (%s)\n", kv["how"].c_str());
+		std::fflush(stdout);
+		return {};
+	}
+	const std::string how = !kv["how"].empty() ? kv["how"] : (state == "ended" ? std::string("?") : std::string("el proceso terminó sin cerrarse (fallo, error fatal o cerrado desde fuera)"));
+	std::printf("[port] previous game: %s; first frame %s; how: %s; exit %s; log %s\n",
+	            frame ? "ended" : "ENDED BEFORE THE GAME (no first frame)", frame ? "yes" : "NO", how.c_str(),
+	            have_code ? ExitCodeMeaning(code).c_str() : "unknown (not reopened by it)", kv["log"].c_str());
+	if (!fatal.empty()) std::printf("[port] previous game: fatal: %s\n", fatal.c_str());
+	if (!crash.empty()) std::printf("[port] previous game: crash: %s\n", crash.c_str());
+	std::printf("[port] previous game: last line: %s\n", last.empty() ? "(log empty or missing)" : last.c_str());
+	std::fflush(stdout);
+	std::string text = frame ? "La partida anterior terminó con un error." : "La partida anterior se cerró antes de llegar al juego.";
+	text += "\nCómo: " + how;
+	if (have_code) text += "\nCódigo de salida: " + ExitCodeMeaning(code);
+	if (!fatal.empty()) text += "\nError: " + fatal;
+	if (!crash.empty()) text += "\nFallo: " + crash;
+	text += "\nÚltima línea: " + (last.empty() ? std::string("(log vacío o no encontrado)") : last);
+	std::string name = kv["log"];
+	if (const auto slash = name.find_last_of("\\/"); slash != std::string::npos) name = name.substr(slash + 1);
+	text += "\nLog: logs\\" + name + "  (mándanos ese archivo y el de esta ventana)";
+	return text;
+}
+
 } // namespace
 
 namespace Port {
@@ -1428,7 +1566,13 @@ void CloseSplash() {
 }
 
 void ReturnToLauncher() {
+	NoteGameEnd("F1 > Cerrar el juego"); // (jugar-motivo)
 	ReopenLauncher();
+}
+
+void NoteFirstFrame() {
+	if (g_game_frame.exchange(true) || !g_game_started.load()) return;
+	WriteLastGame("playing"); // (jugar-motivo) the game reached its first frame
 }
 
 void RequestRestart(bool to_launcher) {
@@ -1465,6 +1609,11 @@ int main(int argc, char* argv[]) {
 	bool fg_relaunch = false;
 	for (int i = 1; i < argc; i++)
 		if (std::string(argv[i]) == "--fg-relaunch") fg_relaunch = true;
+	// (jugar-motivo) --prev-pid <n>: started by ReopenLauncher of the game process n (its exit code is read below).
+	DWORD prev_pid = 0;
+	for (int i = 1; i + 1 < argc; i++)
+		if (std::string(argv[i]) == "--prev-pid") prev_pid = static_cast<DWORD>(std::strtoul(argv[i + 1], nullptr, 10));
+	g_last_game_file = root / L"logs" / L"last-game.txt";
 	const bool restarted = (argc > 1 && std::string(argv[1]) == "--restarted") || fg_relaunch;
 	// (10-28b) The launcher: --sin-lanzador (or --no-launcher) skips it this time, --lanzador shows it this time.
 	bool skip_launcher = false, force_launcher = false;
@@ -1516,6 +1665,7 @@ int main(int argc, char* argv[]) {
 	if (_wfreopen(Wide(log_err).c_str(), L"w", stderr) != nullptr)
 		SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stderr))));
 	SetEnv("KYTY_RUN_LOG", log_out);
+	g_game_log = log_out; // (jugar-motivo)
 	// (ds-pc-port29) Unbuffered: a crash no longer loses the last lines.
 	// (agente2) stdout fully buffered (64 KiB) instead: with _IONBF and a file or pipe (not a console) the C runtime
 	// writes every character with its own _write/WriteFile (its temporary buffering is for consoles only): the GPU
@@ -1725,6 +1875,11 @@ int main(int argc, char* argv[]) {
 			}
 		}
 	}
+	{
+		// (jugar-motivo) Why the previous JUGAR came back with no game: this log and the launcher's panel.
+		const std::string why = PreviousGameReport(root / L"logs", prev_pid);
+		if (start_menu && !why.empty()) Port::SetLauncherNotice(why);
+	}
 	if (start_menu) {
 		const std::string game_before = settings.game;
 		Port::Runtime     menu_rt     = make_runtime(Port::BuildLaunch(settings, param.title_id, pc));
@@ -1900,8 +2055,17 @@ int main(int argc, char* argv[]) {
 	Port::InstallMenu(runtime);
 	// (ds-pc-port8) After F1 (save and quit): the title passed by itself and the character back where F1 left.
 	Port::Resume::Prepare(root, param.title_id, false); // (ds-pc-port37) "continue where F1 left" removed
-	std::atexit(RestartIfAsked);
-	std::at_quick_exit(RestartIfAsked);
+	// (jugar-motivo) The game's start in logs\last-game.txt; each way out says which it was.
+	g_game_started = true;
+	WriteLastGame("start");
+	std::atexit(+[] {
+		NoteGameEnd("exit(): el juego o el emulador terminaron el proceso");
+		RestartIfAsked();
+	});
+	std::at_quick_exit(+[] {
+		NoteGameEnd("quick_exit: la ventana del juego se cerró (SDL_QUIT: X, Alt+F4, Salir del juego o un cierre pedido)");
+		RestartIfAsked();
+	});
 
 	std::vector<std::string> args = {Utf8(g_exe.wstring())};
 	args.insert(args.end(), plan.args.begin(), plan.args.end());
@@ -1909,6 +2073,9 @@ int main(int argc, char* argv[]) {
 	for (auto& a: args) argv2.push_back(a.data());
 	argv2.push_back(nullptr);
 	const int code = KytyEmulatorMain(static_cast<int>(args.size()), argv2.data());
+	std::printf("[port] the emulator returned %d%s\n", code, g_game_frame.load() ? "" : " before the game's first frame");
+	std::fflush(stdout);
+	NoteGameEnd(code == 0 ? "el emulador volvió (código 0)" : "el emulador volvió con error (argumentos no válidos: mira el log)");
 	RestartIfAsked();
 	return code;
 }
