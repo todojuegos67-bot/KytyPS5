@@ -38,6 +38,7 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <zstd.h>
 #include <string>
 #include <unordered_map>
@@ -784,8 +785,13 @@ static double MicrosecondsSince(std::chrono::steady_clock::time_point start) {
 
 // A pipeline the driver refused: the log names its result and the programs. True in a precompile, which leaves it out and
 // goes on (the caller destroys a null one): issue #305, one pipeline an RX Vega 56's driver refused ended its shard, and
-// the retries split the shard 561 ways. The game cannot draw without it and exits.
+// the retries split the shard 561 ways. In play (upstream chenxiao07 cd242926 + 68cf45a4, issue #305) the game makes it
+// again without the driver's optimizations (MadeUnoptimized), then goes on with a graphics pipeline that draws nothing
+// (DrawNothingPipeline) or exits at a compute one; a refused optimized build (PipelineBuild::Optimize, on a worker) keeps
+// the pipeline made before (OptimizedBuildRefused) instead of ending the game.
 static std::atomic<size_t> g_pipelines_refused {0};
+// Refused in play: all, made again without the driver's optimizations, drawing nothing in their place.
+static std::atomic<size_t> g_play_refused {0}, g_play_unoptimized {0}, g_play_draw_nothing {0};
 static bool PipelineRefused(const GraphicContext& graphics, vk::Result result, const char* kind, uint64_t hash,
                             uint64_t pixel_hash) {
 	static std::atomic<uint32_t> reports {0};
@@ -794,13 +800,90 @@ static bool PipelineRefused(const GraphicContext& graphics, vk::Result result, c
 		            static_cast<unsigned long long>(hash), static_cast<unsigned long long>(pixel_hash));
 		std::fflush(stdout);
 	}
-	if (!graphics.precompiling) return false;
+	if (!graphics.precompiling) {
+		g_play_refused.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
 	g_pipelines_refused.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
 
 size_t PipelinesRefused() {
 	return g_pipelines_refused.load(std::memory_order_relaxed);
+}
+
+// (upstream 68cf45a4) A pipeline the driver refused in play, made again without its optimizations
+// (VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT, in no cache): the second try before a graphics pipeline that draws
+// nothing or the end of the game at a compute one. The pipeline stays unoptimized (no optimized build is tried for it).
+template <typename Info, typename Create>
+static vk::Result MadeUnoptimized(PipelineCache::Pipeline& pipeline, Info info, const char* kind, uint64_t hash,
+                                  uint64_t pixel_hash, Create create) {
+	pipeline.pipeline = nullptr;
+	InlineStages inlined;
+	inlined.Apply(info);
+	info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
+	const auto result = create(nullptr, info);
+	const bool made   = result == vk::Result::eSuccess && pipeline.pipeline != nullptr;
+	if (made) {
+		g_play_unoptimized.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		pipeline.pipeline = nullptr;
+	}
+	static std::atomic<uint32_t> reports {0};
+	if (reports.fetch_add(1, std::memory_order_relaxed) < 16) {
+		std::printf("Pipeline refused by the driver: %s without its optimizations (%s %016llx %016llx; refused in play %zu, "
+		            "made unoptimized %zu, drawing nothing %zu)\n",
+		            made ? "made" : ("refused again, " + vk::to_string(result) + ",").c_str(), kind,
+		            static_cast<unsigned long long>(hash), static_cast<unsigned long long>(pixel_hash),
+		            g_play_refused.load(std::memory_order_relaxed), g_play_unoptimized.load(std::memory_order_relaxed),
+		            g_play_draw_nothing.load(std::memory_order_relaxed));
+		std::fflush(stdout);
+	}
+	return made ? vk::Result::eSuccess : result != vk::Result::eSuccess ? result : vk::Result::eErrorUnknown;
+}
+
+// (upstream 68cf45a4) The optimized build of an unoptimized pipeline refused: the pipeline made before stays
+// (PipelineCache::PromoteOptimized replaces it only with a pipeline). Before, this ended the game.
+static void OptimizedBuildRefused() {
+	if (static std::atomic<bool> reported {false}; !reported.exchange(true, std::memory_order_relaxed)) {
+		std::printf("Pipeline refused by the driver: its optimized build; the pipeline made before stays\n");
+		std::fflush(stdout);
+	}
+}
+
+// (upstream cd242926) A graphics pipeline the driver refused to the game, also without its optimizations: the same
+// pipeline with a pixel shader that kills every pixel in place of its own, so that its draws write no colour, depth or
+// stencil and all the rest of the game runs (with the primitives discarded instead, a pipeline counts as made for no
+// attachments: VUID-vkCmdDraw-colorAttachmentCount-06179).
+static vk::Result DrawNothingPipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline, vk::GraphicsPipelineCreateInfo info,
+                                      vk::PipelineShaderStageCreateInfo& fragment_stage) {
+	// (main: OpKill. No early fragment tests: they would write the depth before it.)
+	static const vk::ShaderModule kill = [&] {
+		static const uint32_t code[] = {
+		    0x07230203, 0x00010000, 0x00070000, 0x00000005, 0x00000000, 0x00020011, 0x00000001, 0x0003000e, 0x00000000,
+		    0x00000001, 0x0005000f, 0x00000004, 0x00000001, 0x6e69616d, 0x00000000, 0x00030010, 0x00000001, 0x00000007,
+		    0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00050036, 0x00000002, 0x00000001, 0x00000000,
+		    0x00000003, 0x000200f8, 0x00000004, 0x000100fc, 0x00010038};
+		vk::ShaderModuleCreateInfo create {};
+		create.codeSize = sizeof(code);
+		create.pCode    = code;
+		vk::ShaderModule module;
+		EXIT_IF(graphics.device.createShaderModule(&create, nullptr, &module) != vk::Result::eSuccess);
+		return module;
+	}();
+	fragment_stage        = vk::PipelineShaderStageCreateInfo {};
+	fragment_stage.stage  = vk::ShaderStageFlagBits::eFragment;
+	fragment_stage.module = kill;
+	fragment_stage.pName  = "main";
+	InlineStages inlined;
+	inlined.Apply(info);
+	const auto result = graphics.device.createGraphicsPipelines(nullptr, 1, &info, nullptr, &pipeline.pipeline);
+	if (result == vk::Result::eSuccess) g_play_draw_nothing.fetch_add(1, std::memory_order_relaxed);
+	if (static std::atomic<bool> reported {false}; result == vk::Result::eSuccess && !reported.exchange(true)) {
+		std::printf("Pipeline refused by the driver: the game goes on without its draws\n");
+		std::fflush(stdout);
+	}
+	return result;
 }
 
 // The precompile's pipeline another of its shards holds: none is made (the caller destroys a null one).
@@ -1497,22 +1580,34 @@ void CreatePipelineInternal(
 	                                   static_params, vs_input_info, ps_input_info, native_bindings)
 	        : 0;
 	const auto handle_start = PipelineSourceLog() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	const auto create_graphics = [&](vk::PipelineCache cache, const vk::GraphicsPipelineCreateInfo& info) {
+		return graphics.device.createGraphicsPipelines(cache, 1, &info, nullptr, &pipeline.pipeline);
+	};
 	{
 		Blackbox::InFlightScope creating(Blackbox::g_pipelines); // (the black box: pipelines being made)
-		result = CreatePipelineHandle(graphics, pipeline, pipeline_info, driver_cache, build, identity,
-		                              [&](vk::PipelineCache cache, const vk::GraphicsPipelineCreateInfo& info) {
-			                              return graphics.device.createGraphicsPipelines(cache, 1, &info, nullptr,
-			                                                                            &pipeline.pipeline);
-		                              });
+		result = CreatePipelineHandle(graphics, pipeline, pipeline_info, driver_cache, build, identity, create_graphics);
 	}
 	if (graphics_debug_dump_enabled()) {
 		LOGF("PipelineTrace: vkCreateGraphicsPipelines done result=%s pipeline=%p\n",
 		     vk::to_string(result).c_str(), static_cast<void*>(pipeline.pipeline));
 	}
-	EXIT_NOT_IMPLEMENTED(!ClaimedElsewhere(graphics, result) &&
-	                     (result != vk::Result::eSuccess || pipeline.pipeline == nullptr) &&
-	                     !PipelineRefused(graphics, result, "graphics", vs_input_info.stage.program->shader_hash,
-	                                      ps_active ? ps_input_info->stage.program->shader_hash : 0));
+	// (upstream cd242926 + 68cf45a4, issue #305) Refused in play: an optimized build keeps the pipeline made before; else
+	// made again unoptimized, else a pipeline that draws nothing. Before: the game ended here.
+	if (const uint64_t pixel_hash = ps_active ? ps_input_info->stage.program->shader_hash : 0;
+	    !ClaimedElsewhere(graphics, result) && (result != vk::Result::eSuccess || pipeline.pipeline == nullptr) &&
+	    !PipelineRefused(graphics, result, "graphics", vs_input_info.stage.program->shader_hash, pixel_hash)) {
+		pipeline.pipeline = nullptr;
+		if (build == PipelineBuild::Optimize) {
+			OptimizedBuildRefused();
+		} else if (pipeline.unoptimized || MadeUnoptimized(pipeline, pipeline_info, "graphics",
+		                                                   vs_input_info.stage.program->shader_hash, pixel_hash,
+		                                                   create_graphics) != vk::Result::eSuccess) {
+			// (The fragment stage is the last, when there is one.)
+			if (!ps_active && empty_frag_stage_info.module == nullptr) pipeline_info.stageCount = ++shader_stage_count;
+			result = DrawNothingPipeline(graphics, pipeline, pipeline_info, shader_stages[shader_stage_count - 1]);
+			EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || pipeline.pipeline == nullptr);
+		}
+	}
 	LogPipelineStatistics(
 	    graphics, pipeline_info,
 	    [&](const vk::GraphicsPipelineCreateInfo& create, vk::Pipeline& made) {
@@ -1614,19 +1709,28 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	        ? ComputePipelineIdentity(ModuleSpirvHash(compute_module), input_info, native_bindings)
 	        : 0;
 	const auto handle_start = PipelineSourceLog() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	const auto create_compute = [&](vk::PipelineCache cache, const vk::ComputePipelineCreateInfo& create) {
+		return graphics.device.createComputePipelines(cache, 1, &create, nullptr, &pipeline.pipeline);
+	};
 	const auto result = [&] {
 		Blackbox::InFlightScope creating(Blackbox::g_pipelines); // (the black box: pipelines being made)
-		return CreatePipelineHandle(graphics, pipeline, info, driver_cache, build, identity,
-		                            [&](vk::PipelineCache cache, const vk::ComputePipelineCreateInfo& create) {
-			                            return graphics.device.createComputePipelines(cache, 1, &create, nullptr,
-			                                                                         &pipeline.pipeline);
-		                            });
+		return CreatePipelineHandle(graphics, pipeline, info, driver_cache, build, identity, create_compute);
 	}();
 	LOGF("PipelineTrace: vkCreateComputePipelines done result=%s pipeline=%p\n",
 	     vk::to_string(result).c_str(), static_cast<void*>(pipeline.pipeline));
-	EXIT_NOT_IMPLEMENTED(!ClaimedElsewhere(graphics, result) &&
-	                     (result != vk::Result::eSuccess || pipeline.pipeline == nullptr) &&
-	                     !PipelineRefused(graphics, result, "compute", input_info.stage.program->shader_hash, 0));
+	// (upstream 68cf45a4, issue #305) Refused in play: an optimized build keeps the pipeline made before; else made again
+	// unoptimized; only then the game ends (it cannot go on without it).
+	if (!ClaimedElsewhere(graphics, result) && (result != vk::Result::eSuccess || pipeline.pipeline == nullptr) &&
+	    !PipelineRefused(graphics, result, "compute", input_info.stage.program->shader_hash, 0)) {
+		pipeline.pipeline = nullptr;
+		if (build == PipelineBuild::Optimize) {
+			OptimizedBuildRefused();
+		} else {
+			EXIT_NOT_IMPLEMENTED(pipeline.unoptimized ||
+			                     MadeUnoptimized(pipeline, info, "compute", input_info.stage.program->shader_hash, 0,
+			                                     create_compute) != vk::Result::eSuccess);
+		}
+	}
 	LogPipelineStatistics(
 	    graphics, info,
 	    [&](const vk::ComputePipelineCreateInfo& create, vk::Pipeline& made) {
