@@ -110,6 +110,8 @@ const Row kRows[] = {
 	{{"Sombras", "Shadows", "Sombras", "Ombres", "Ombre", "Schatten"}},
 	{{"Sombras cercanas", "Near shadows", "Sombras pr\xC3\xB3ximas", "Ombres proches", "Ombre vicine", "Nahe Schatten"}},
 	{{"Sombras lejanas", "Far shadows", "Sombras distantes", "Ombres lointaines", "Ombre lontane", "Ferne Schatten"}},
+	{{"Distancia cercana", "Near distance", "Dist\xC3\xA2ncia pr\xC3\xB3xima", "Distance proche", "Distanza vicina", "Nahe Sichtweite"}}, // (solape1) etiqueta corta del lanzador
+	{{"Distancia lejana", "Far distance", "Dist\xC3\xA2ncia distante", "Distance lointaine", "Distanza lontana", "Ferne Sichtweite"}}, // (solape1)
 	{{"Distancia de dibujado cercana", "Near draw distance", "Dist\xC3\xA2ncia de desenho pr\xC3\xB3xima", "Distance d'affichage proche", "Distanza visiva vicina", "Nahe Sichtweite"}},
 	{{"Distancia de dibujado lejana", "Far draw distance", "Dist\xC3\xA2ncia de desenho distante", "Distance d'affichage lointaine", "Distanza visiva lontana", "Ferne Sichtweite"}},
 	{{"Detalle", "Detail", "Detalhe", "D\xC3\xA9tail", "Dettaglio", "Detail"}},
