@@ -2142,6 +2142,15 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	};
 	if (table.gathered != &pair) TableGather(pair, user_data);
 	table.gathered = nullptr; // (taken: a later draw or dispatch gathers its own)
+	// (bloques-nativo, fase 1: solo mide) los V# de solo lectura de esta llamada que caen en los arenas del juego.
+	const bool bn_on = Role() == 0 && Spec::Current() == nullptr && BloquesNativo::On();
+	struct BnEnd {
+		bool on;
+		~BnEnd() {
+			if (on) BloquesNativo::End(LiveControl::g_flips.load(std::memory_order_relaxed));
+		}
+	} bn_end {bn_on};
+	if (bn_on) BloquesNativo::Begin();
 	// (render4, KYTY_RENDER_STATS: what the blocks do with the V#s, LiveCensus::g_table_blocks; the render thread's only.)
 	const bool block_stats = LiveCensus::g_render && LiveCensus::RenderStatsOn();
 	for (uint32_t st = 0; st < stages; ++st) {
@@ -2157,6 +2166,10 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			const auto& resource  = program.info.buffers[i];
 			const bool  formatted = resource.formatted;
 			if ((resource.written || resource.atomic) != (n < plan.buffers.size())) continue;
+			if (bn_on && !(resource.written || resource.atomic)) {
+				const auto [bn_address, bn_size] = range_of(words4);
+				BloquesNativo::Read(bn_address, bn_size);
+			}
 			if (!specialized(resource, words4)) {
 				if (Role() != 0) return Spec::Refuse("table: another format"), false;
 				if (ShaderRecompiler::IR::RuntimeBufferFormat(resource) && i < 32 && ((pair.portable[st] >> i) & 1u) == 0) {

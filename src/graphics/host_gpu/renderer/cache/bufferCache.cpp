@@ -2510,6 +2510,10 @@ void FrameNativo2Report() {
 	st.prot_base  = map;
 }
 } // namespace
+// (bloques-nativo) Para local/bloques-nativo.h: las bases de los arenas DefaultTagg (solo el hilo de render).
+void BloquesNativoDiscover() {
+	FrameNativo2Discover();
+}
 
 // (FRAME-NATIVO2) Render thread: the arenas not imported yet tried (each at most every 2 s), their BDA entries written,
 // the report. Then: the imported buffer holding [vaddr, vaddr + size) for a read, or null.
