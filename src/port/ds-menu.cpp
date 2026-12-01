@@ -79,6 +79,7 @@ namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint3
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <random> // (regalo1) the gifts' pick
 #include <sstream> // (lanzador-recuerda) SaveChanged
 #include <mutex>
 #include <string>
@@ -10419,6 +10420,7 @@ void FriendsInline(float unit) {
 } // namespace ChatUi
 
 #include "port/ds-nivel.inc"   // (nivel1) the online level: points for the enemies killed online (before ds-invocar: its list shows them)
+#include "port/ds-regalos.inc" // (regalo1) online rewards: the cup's 200 souls and the gifts for the points (before ds-invocar: its worker feeds it)
 #include "port/ds-invocar.inc" // (invocar1) KYTY_INVOCAR=1: F3 summon list and the Sí/No notice
 
 namespace Multiplayer {
@@ -11008,6 +11010,7 @@ void DrawInGame(float width, float height) {
 	MenuNativo::DrawNotice(width, height); // (menu-aplicar 3) what APLICAR did: the 3D size, the upscaler, the output
 	Nivel::Tick(); // (nivel1) every frame: the kills of this player (online only)
 	if (!g_open.load()) Invocar::Draw(width, height); // (invocar1) KYTY_INVOCAR=1
+	if (!g_open.load()) Regalo::Draw(width, height);  // (regalo1) a gift / souls notice
 	if (!g_open.load() && !Resume::SaveAndQuitActive() && MenuNativo::Visible()) { // (menu-nativo)
 		MenuNativo::Draw(width, height);
 		return;

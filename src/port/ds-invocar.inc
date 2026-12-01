@@ -403,7 +403,7 @@ bool CupShowing() { // (ronda1)
 	std::lock_guard lock(g_m);
 	return g_cup_on || !g_cups.empty();
 }
-bool Visible() { return Enabled() && (g_panel.load() || Prompting() || Joining() || CupShowing()); }
+bool Visible() { return Enabled() && (g_panel.load() || Prompting() || Joining() || CupShowing() || Regalo::Showing()); }
 
 // (ronda1) The cup: gold, drawn (bowl, handles, stem, base, a star), with a glow behind.
 void DrawCup(ImDrawList* dl, ImVec2 c, float s, float glow) {
@@ -452,6 +452,8 @@ void Start() {
 				if (!g_ops.empty()) {
 					op = g_ops.front();
 					g_ops.pop_front();
+				} else if (std::string arg; Regalo::TakeOp(&arg)) { // (regalo1) a gift given: tell the server
+					op = {"regalo", arg, "0"};
 				}
 			}
 			const bool        invite = op[0] == "invitar";
@@ -475,6 +477,7 @@ void Start() {
 						for (const auto& n: c.winners) names += (names.empty() ? "" : ", ") + n;
 						std::printf("[ronda] copa: %s%s con %lld puntos\n", c.winners.size() > 1 ? "empate entre " : "gana ", names.c_str(), c.points);
 						g_cups.push_back(c);
+						if (std::find(c.winners.begin(), c.winners.end(), name) != c.winners.end()) Regalo::CupWon(); // (regalo1)
 					}
 					if (st.points >= 0) g_my_points = st.points;
 					g_have_list = true;
@@ -524,6 +527,8 @@ void Start() {
 				std::fflush(stdout);
 				more = !g_ops.empty();
 			}
+			if (ok) Regalo::OnState(st, op[0]); // (regalo1) what is owed / confirmed (outside g_m)
+			else Regalo::OnFail(op[0]);
 			Bump();
 			std::this_thread::sleep_for(std::chrono::milliseconds(more ? 100 : 2000));
 		}
@@ -775,45 +780,81 @@ void Card(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float unit) {
 }
 
 void Draw(float width, float height) {
-	if (Enabled()) { // (ronda1) the round's cup: ~5 s, scale and glow in, then it goes
+	if (Enabled()) { // (ronda1, regalo1) the round's cup: 6.5 s; it rises with a glow, light rays turning behind it,
+		              // sparks flying out, a short fanfare (the port's own sound); the winners also read "200 almas"
 		std::lock_guard lock(g_m);
 		const auto now = std::chrono::steady_clock::now();
 		if (!g_cup_on && !g_cups.empty()) {
 			g_cup_on    = true;
 			g_cup_start = now;
+			Regalo::Fanfare();
 		}
 		if (g_cup_on) {
-			const float t = std::chrono::duration<float>(now - g_cup_start).count();
-			if (t > 5.5f) {
+			constexpr float kLen = 6.5f;
+			const float     t    = std::chrono::duration<float>(now - g_cup_start).count();
+			if (t > kLen) {
 				g_cup_on = false;
 				g_cups.pop_front();
 			} else {
 				const auto& cup  = g_cups.front();
+				const bool  won  = std::find(cup.winners.begin(), cup.winners.end(), g_saved.online_name) != cup.winners.end();
 				const float unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
-				const float in   = std::clamp(t / 0.45f, 0.0f, 1.0f), out = std::clamp((5.5f - t) / 0.5f, 0.0f, 1.0f);
+				const float in   = std::clamp(t / 0.45f, 0.0f, 1.0f), out = std::clamp((kLen - t) / 0.6f, 0.0f, 1.0f);
 				const float ease = 1.0f - (1.0f - in) * (1.0f - in) * (1.0f - in);
 				const float pop  = ease * (1.0f + 0.12f * std::sin(std::min(t, 0.9f) * 7.0f) * (1.0f - std::min(t / 0.9f, 1.0f)));
 				const float a    = std::min(in, out), glow = (0.6f + 0.4f * std::sin(t * 4.0f)) * a;
+				const float rise = 1.0f - std::pow(1.0f - std::clamp(t / 0.9f, 0.0f, 1.0f), 3.0f); // the cup rises into place
 				auto*       dl   = ImGui::GetForegroundDrawList();
 				ImFont*     f    = g_font_semi != nullptr ? g_font_semi : ImGui::GetFont();
-				const ImVec2 c {width * 0.5f, height * 0.36f};
+				const ImVec2 c {width * 0.5f, height * (0.46f - 0.11f * rise)};
 				const float  s = 120 * unit * pop;
-				dl->AddRectFilled({0, 0}, {width, height}, IM_COL32(0, 0, 0, static_cast<int>(110 * a)));
+				dl->AddRectFilled({0, 0}, {width, height}, IM_COL32(0, 0, 0, static_cast<int>(120 * a)));
+				// light rays turning slowly behind the cup
+				const int   kRays = 18;
+				const float spin  = t * 0.35f, len = s * 3.4f;
+				for (int i = 0; i < kRays; i++) {
+					const float ang = spin + i * 6.2831853f / kRays, half = (i % 2 == 0 ? 0.075f : 0.045f);
+					const int   ra  = static_cast<int>((i % 2 == 0 ? 70 : 40) * a * (0.75f + 0.25f * std::sin(t * 2.0f + i)));
+					dl->AddTriangleFilled(c, {c.x + std::cos(ang - half) * len, c.y + std::sin(ang - half) * len},
+					                      {c.x + std::cos(ang + half) * len, c.y + std::sin(ang + half) * len}, IM_COL32(255, 214, 120, ra));
+				}
+				for (int k = 6; k >= 1; k--) // a soft halo
+					dl->AddCircleFilled(c, s * (0.45f + 0.22f * k) * (1.0f + 0.04f * glow), IM_COL32(255, 210, 120, static_cast<int>(18 * a * glow)), 48);
+				// sparks: each flies out from the cup, fades, and starts again (fixed pseudo-random paths)
+				for (int i = 0; i < 46; i++) {
+					const uint32_t hsh  = static_cast<uint32_t>(i) * 2654435761u;
+					const float    r0   = static_cast<float>(hsh & 0xffff) / 65535.0f, r1 = static_cast<float>(hsh >> 16) / 65535.0f;
+					const float    per  = 1.4f + r1 * 1.2f, ph = std::fmod(t + r0 * per, per) / per;
+					const float    ang  = r0 * 6.2831853f, dist = s * (0.3f + ph * (1.6f + r1 * 1.4f));
+					const ImVec2   p    {c.x + std::cos(ang) * dist, c.y + std::sin(ang) * dist - ph * ph * s * 0.4f};
+					const float    sz   = unit * (2.0f + 3.5f * r1) * (1.0f - ph * 0.6f);
+					const int      sa   = static_cast<int>(255 * a * (1.0f - ph) * std::min(1.0f, t * 2.0f));
+					dl->AddLine({p.x - sz * 2, p.y}, {p.x + sz * 2, p.y}, IM_COL32(255, 240, 190, sa), std::max(1.0f, sz * 0.5f));
+					dl->AddLine({p.x, p.y - sz * 2}, {p.x, p.y + sz * 2}, IM_COL32(255, 240, 190, sa), std::max(1.0f, sz * 0.5f));
+					dl->AddCircleFilled(p, sz * 0.7f, IM_COL32(255, 226, 150, sa));
+				}
 				DrawCup(dl, c, s, glow);
 				const auto text = [&](const std::string& str, float size, float y, ImU32 col) {
-					const ImVec2 sz = f->CalcTextSizeA(size, FLT_MAX, 0, str.c_str());
-					dl->AddText(f, size, {c.x - sz.x * 0.5f + 2, y + 2}, IM_COL32(0, 0, 0, static_cast<int>(200 * a)), str.c_str());
-					dl->AddText(f, size, {c.x - sz.x * 0.5f, y}, col, str.c_str());
+					const float  wrap = width * 0.8f;
+					const ImVec2 sz   = f->CalcTextSizeA(size, FLT_MAX, wrap, str.c_str());
+					dl->AddText(f, size, {c.x - sz.x * 0.5f + 2, y + 2}, IM_COL32(0, 0, 0, static_cast<int>(200 * a)), str.c_str(), nullptr, wrap);
+					dl->AddText(f, size, {c.x - sz.x * 0.5f, y}, col, str.c_str(), nullptr, wrap);
+					return sz.y;
 				};
 				const int   alpha = static_cast<int>(255 * a);
 				std::string names;
 				for (const auto& n: cup.winners) names += (names.empty() ? "" : ", ") + n;
-				text(I18n::T("COPA GANADOR RONDA"), std::round(46 * unit), c.y + s * 0.95f, IM_COL32(240, 206, 120, alpha));
-				if (cup.winners.size() > 1) text(I18n::T("EMPATE"), std::round(34 * unit), c.y + s * 0.95f + 56 * unit, IM_COL32(232, 226, 214, alpha));
-				text(names, std::round(38 * unit), c.y + s * 0.95f + (cup.winners.size() > 1 ? 100 : 58) * unit, IM_COL32(255, 255, 255, alpha));
+				float y = c.y + s * 0.95f;
+				y += text(I18n::T("COPA GANADOR RONDA"), std::round(46 * unit), y, IM_COL32(240, 206, 120, alpha)) + 8 * unit;
+				if (cup.winners.size() > 1) y += text(I18n::T("EMPATE"), std::round(34 * unit), y, IM_COL32(232, 226, 214, alpha)) + 6 * unit;
+				y += text(names, std::round(38 * unit), y, IM_COL32(255, 255, 255, alpha)) + 6 * unit;
 				char pts[64];
 				std::snprintf(pts, sizeof(pts), "%lld %s", cup.points, I18n::T("pts"));
-				text(pts, std::round(28 * unit), c.y + s * 0.95f + (cup.winners.size() > 1 ? 146 : 104) * unit, IM_COL32(200, 194, 180, alpha));
+				y += text(pts, std::round(28 * unit), y, IM_COL32(200, 194, 180, alpha)) + 12 * unit;
+				if (won) { // (regalo1) the reward, with a little pulse
+					const float pulse = 1.0f + 0.05f * std::sin(t * 6.0f);
+					text(I18n::T("¡Has obtenido 200 almas!"), std::round(34 * unit * pulse), y, IM_COL32(255, 222, 140, alpha));
+				}
 				Bump();
 			}
 		}
