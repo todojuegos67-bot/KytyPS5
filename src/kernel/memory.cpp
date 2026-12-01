@@ -440,6 +440,7 @@ struct Chunk {
 	std::mutex            m;
 	std::atomic<uint64_t> gen {0};
 	std::atomic<uint64_t> bits[8] {};
+	std::atomic<uint64_t> ew[8] {}; // (in the set and written by the emulator since: its write watch reset at the "out")
 };
 constexpr uint64_t                       ChunkShift = 21; // 2 MiB, 512 pages
 std::shared_mutex                        g_map_mutex;
@@ -475,9 +476,25 @@ bool AbOn() {
 	}
 	return s->load(std::memory_order_relaxed) != 0;
 }
-// Tracking (the set kept up to date) runs whenever installed; the guard uses it only with the switch on.
+// The set is kept, and used, only with the switch on. Off: the hooks pass straight through, only counting (g_off_outs,
+// twice around each call) the calls that could make a page writable; a change of that count since the set was last
+// known good empties it before any use (AB=0 -> 1 starts from an empty set; a call that read the switch off just before
+// it went on still empties it).
 bool Active() {
 	return g_ready.load(std::memory_order_relaxed) && !g_broken.load(std::memory_order_relaxed) && AbOn();
+}
+std::atomic<uint64_t> g_off_outs {0}, g_clean_epoch {0}, g_clears {0};
+std::mutex            g_clear_mutex;
+void ClearAll();
+// Before any use of the set: emptied if an "out" went unseen (switch off) since it was last known good.
+void EnsureValid() {
+	const uint64_t now = g_off_outs.load(std::memory_order_acquire);
+	if (now == g_clean_epoch.load(std::memory_order_acquire)) return;
+	std::lock_guard lock(g_clear_mutex);
+	const uint64_t again = g_off_outs.load(std::memory_order_acquire);
+	if (again == g_clean_epoch.load(std::memory_order_acquire)) return;
+	ClearAll();
+	g_clean_epoch.store(again, std::memory_order_release);
 }
 
 Chunk* FindChunk(uint64_t page, bool create) {
@@ -493,6 +510,27 @@ Chunk* FindChunk(uint64_t page, bool create) {
 	if (slot == nullptr) slot = new Chunk;
 	return slot;
 }
+void ClearAll() {
+	g_clears.fetch_add(1, std::memory_order_relaxed);
+	std::shared_lock lock(g_map_mutex);
+	for (auto& [key, c]: g_chunks) {
+		std::lock_guard chunk_lock(c->m);
+		c->gen.fetch_add(1, std::memory_order_acq_rel);
+		for (int i = 0; i < 8; ++i) {
+			c->bits[i].store(0, std::memory_order_release);
+			c->ew[i].store(0, std::memory_order_release);
+		}
+	}
+}
+// The emulator wrote pages of the set (their write watch not reset then): reset at their "out".
+void NoteEmulatorWrote(uint64_t begin, uint64_t end) {
+	for (uint64_t page = begin; page < end; page += 0x1000) {
+		Chunk* c = FindChunk(page, false);
+		if (c == nullptr) continue;
+		const uint64_t i = (page >> 12u) & 511u;
+		c->ew[i >> 6u].fetch_or(uint64_t {1} << (i & 63u), std::memory_order_acq_rel);
+	}
+}
 bool InSet(uint64_t page) {
 	Chunk* c = FindChunk(page, false);
 	if (c == nullptr) return false;
@@ -505,7 +543,8 @@ bool AllInSet(uint64_t begin, uint64_t end) {
 		if (!InSet(page)) return false;
 	return true;
 }
-// "out": the pages of [begin, end) leave the set (generations bumped first); true: some were in it.
+// "out": the pages of [begin, end) leave the set (generations bumped first); true: one that was in it was written by
+// the emulator meanwhile (its write watch holds the emulator's bits: to be reset).
 bool Leave(uint64_t begin, uint64_t end) {
 	bool any = false;
 	for (uint64_t chunk = begin >> ChunkShift; chunk <= ((end - 1) >> ChunkShift); ++chunk) {
@@ -517,10 +556,10 @@ bool Leave(uint64_t begin, uint64_t end) {
 		for (uint64_t page = from; page < to; page += 0x1000) {
 			const uint64_t i    = (page >> 12u) & 511u;
 			const uint64_t mask = uint64_t {1} << (i & 63u);
-			if ((c->bits[i >> 6u].fetch_and(~mask, std::memory_order_acq_rel) & mask) != 0) {
-				any = true;
-				g_out_pages.fetch_add(1, std::memory_order_relaxed);
-			}
+			const bool was_in = (c->bits[i >> 6u].fetch_and(~mask, std::memory_order_acq_rel) & mask) != 0;
+			const bool wrote  = (c->ew[i >> 6u].fetch_and(~mask, std::memory_order_acq_rel) & mask) != 0;
+			if (was_in) g_out_pages.fetch_add(1, std::memory_order_relaxed);
+			if (was_in && wrote) any = true;
 		}
 	}
 	return any;
@@ -558,6 +597,13 @@ Bounds RangeOf(const void* address, SIZE_T size) {
 template <typename F>
 auto Around(const void* address, SIZE_T size, F&& call) {
 	if (!g_ready.load(std::memory_order_relaxed)) return call();
+	if (!Active()) { // (off: counted only)
+		g_off_outs.fetch_add(1, std::memory_order_acq_rel);
+		auto result = call();
+		g_off_outs.fetch_add(1, std::memory_order_acq_rel);
+		return result;
+	}
+	EnsureValid();
 	const Bounds r = RangeOf(address, size);
 	if (r.e > r.b) (void)Leave(r.b, r.e);
 	auto result = call();
@@ -573,6 +619,14 @@ BOOL ProtectCommon(LPVOID address, SIZE_T size, DWORD protect, PDWORD old, F&& r
 	const uint64_t begin = reinterpret_cast<uint64_t>(address) & ~uint64_t {0xfff};
 	const uint64_t end   = (reinterpret_cast<uint64_t>(address) + size + 0xfff) & ~uint64_t {0xfff};
 	if (t_window != 0 && InWindow(begin, end)) return real();
+	if (!Active()) { // (off: straight through; a call that may make pages writable only counted)
+		if (!Writable(protect)) return real();
+		g_off_outs.fetch_add(1, std::memory_order_acq_rel);
+		const BOOL done = real();
+		g_off_outs.fetch_add(1, std::memory_order_acq_rel);
+		return done;
+	}
+	EnsureValid();
 	if (Writable(protect)) {
 		// "out": the pages leave the set, then their write watch (the emulator's writes while they were in it) is reset,
 		// then they become writable.
@@ -596,6 +650,7 @@ BOOL ProtectCommon(LPVOID address, SIZE_T size, DWORD protect, PDWORD old, F&& r
 		}
 	}
 	(void)old;
+	const uint64_t off0 = g_off_outs.load(std::memory_order_acquire);
 	const BOOL done = real();
 	if (!done || !eligible) return done;
 	// After it: no game write can land any more. GPU-owned pages written before must stay out (their bits count).
@@ -604,7 +659,7 @@ BOOL ProtectCommon(LPVOID address, SIZE_T size, DWORD protect, PDWORD old, F&& r
 	bool     any_unknown = false;
 	for (uint64_t page = begin; page < end; page += 0x1000) {
 		bool known = true;
-		if (PeekOwned(page, &known)) owned[n_owned++] = page;
+		if (PeekOwned(page, &known) && !InSet(page)) owned[n_owned++] = page; // (in the set: known clean, no check)
 		if (!known) any_unknown = true;
 	}
 	(void)any_unknown; // (a page no tracker covers: not GPU-owned now; if taken later it is protected from here on)
@@ -630,7 +685,7 @@ BOOL ProtectCommon(LPVOID address, SIZE_T size, DWORD protect, PDWORD old, F&& r
 		if (k == 1 && chunks[1] == chunks[0]) break;
 		Chunk*          c = chunks[k];
 		std::lock_guard lock(c->m);
-		if (c->gen.load(std::memory_order_acquire) != gens[k]) {
+		if (c->gen.load(std::memory_order_acquire) != gens[k] || g_off_outs.load(std::memory_order_acquire) != off0) {
 			g_lost_race.fetch_add(1, std::memory_order_relaxed);
 			continue; // (an "out" started meanwhile: nothing taken in here)
 		}
@@ -763,9 +818,9 @@ void Line() {
 	const auto   r = [s](std::atomic<uint64_t>& v) { return static_cast<double>(v.exchange(0, std::memory_order_relaxed)) / s; };
 	std::printf("[guardian] %.0f s, AB=%d%s: saltados/s: resets %.0f, GetWriteWatch %.0f | entradas: paginas %.0f/s, comprobaciones "
 	            "(syscall) %.0f/s, rechazadas %.0f/s, carreras perdidas %.0f/s | salidas: paginas %.0f/s, resets %.0f/s, "
-	            "reservas/liberaciones %.0f/s | VERIFICA muestras %.0f/s, ESCRITURAS NO VISTAS %llu (total)\n",
+	            "reservas/liberaciones %.0f/s, vaciados %.0f/s | VERIFICA muestras %.0f/s, ESCRITURAS NO VISTAS %llu (total)\n",
 	            s, AbOn() ? 1 : 0, g_broken.load() ? " APAGADO POR VERIFICA" : "", r(g_skip_reset), r(g_skip_check), r(g_in_pages),
-	            r(g_in_checks), r(g_in_refused), r(g_lost_race), r(g_out_pages), r(g_out_resets), r(g_invalidations),
+	            r(g_in_checks), r(g_in_refused), r(g_lost_race), r(g_out_pages), r(g_out_resets), r(g_invalidations), r(g_clears),
 	            r(g_verify_samples), static_cast<unsigned long long>(g_verify_missed.load()));
 	std::fflush(stdout);
 }
@@ -2739,8 +2794,12 @@ void RaizWbEmulatorWrote(uint64_t vaddr, uint64_t size) noexcept {
 	Guardian::InstallOnce();
 	if (Guardian::g_ready.load(std::memory_order_relaxed)) {
 		Guardian::Line();
-		if (!Guardian::Verify() && Guardian::Active() &&
-		    Guardian::AllInSet(vaddr & ~uint64_t {0xfff}, (vaddr + size + 0xfff) & ~uint64_t {0xfff})) {
+		const uint64_t gb = vaddr & ~uint64_t {0xfff}, ge = (vaddr + size + 0xfff) & ~uint64_t {0xfff};
+		if (!Guardian::Verify() && Guardian::Active() && (Guardian::EnsureValid(), Guardian::AllInSet(gb, ge))) {
+			Guardian::NoteEmulatorWrote(gb, ge);
+			if (!Guardian::AllInSet(gb, ge)) { // (an "out" meanwhile, its reset maybe before our mark: reset as before)
+				NativeAnnounceReset(vaddr, size);
+			}
 			Guardian::g_skip_reset.fetch_add(1, std::memory_order_relaxed);
 			g_wbg_emulator_calls.fetch_add(1, std::memory_order_relaxed);
 			return;
@@ -2804,6 +2863,7 @@ void RaizWbGameWritten(uint64_t vaddr, uint64_t size, std::vector<uint64_t>* pag
 	// (guardian) Its GPU-owned pages all protected without a gap since their write watch was clean: none read (only the
 	// pages marked by a put-in, below). VERIFICA: 1 in 8 read anyway; a GPU-owned page found written: the guardian off.
 	if (Guardian::Active()) {
+		Guardian::EnsureValid();
 		const uint64_t first = vaddr & ~uint64_t {0xfff}, end = (vaddr + size + 0xfff) & ~uint64_t {0xfff};
 		if (((end - first) >> 12u) <= 256) {
 			guardian_skip = true;
