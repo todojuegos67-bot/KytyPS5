@@ -1,5 +1,3 @@
-#include "local/retardo-ab.h"
-#include <immintrin.h>
 #include "local/tej-lag.h" // (tej-sinmutex)
 #include "local/techo-faltas.h" // (sync1, KYTY_TECHO)
 #include "local/skip-shader.h"
@@ -1340,24 +1338,7 @@ void GuestGpu::ThreadRun(void* data) {
 				LiveTrace::Event(LiveTrace::RenderIdle, 1, 0);
 				const auto idle = std::chrono::steady_clock::now();
 				LiveControl::NoteRenderIdle(idle.time_since_epoch().count());
-				// (KYTY_ESPERA_GIRO_AB=<us>, ventanas de KYTY_CONVAR_AB) Antes de dormir en la variable de condicion, hasta <us>
-				// mirando la cola (soltando el cerrojo entre miradas): el trabajo del juego que llega en ese rato se empieza sin
-				// la latencia de despertar. Sin trabajo, la espera de siempre (la ultima mirada fue con el cerrojo cogido: no se
-				// pierde ningun aviso). Apagado: igual que antes.
-				bool woke = false;
-				if (const int giro_us = RetardoAb::Switch("KYTY_ESPERA_GIRO_AB"); giro_us > 0) {
-					const auto until = idle + std::chrono::microseconds(std::min(giro_us, 2000));
-					while (std::chrono::steady_clock::now() < until) {
-						gpu->m_queue_mutex.Unlock();
-						for (int i = 0; i < 32; ++i) _mm_pause();
-						gpu->m_queue_mutex.Lock();
-						if (!(gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping)) {
-							woke = true;
-							break;
-						}
-					}
-				}
-				if (!woke) gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 				LiveControl::g_render_idle_ns += (std::chrono::steady_clock::now() - idle).count();
 				LiveTrace::Event(LiveTrace::RenderIdle, 0, 0);
 			}
