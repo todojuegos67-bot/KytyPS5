@@ -1748,7 +1748,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// RAM2 / RAM_NATIVE_TEX, the hitch fixes TIRON1-13...): on by default for everyone, first; settings.ini extra goes
 	// after them and can still change any (KEY=value, KEY= removes it). They were only in that folder's settings.ini.
 	{
-		static const char* kDefaults = "KYTY_FG_PARTICLE_MV=1;KYTY_TEXTURE_OFFLOAD=1;KYTY_GPU_ONLY_OFFLOAD=1;KYTY_OFFLOAD_PAGEOUT=1;KYTY_BIG_WINDOW=1;KYTY_VOLATILE_EXTRA_ALLOCATORS=HeapAllocator,PageAllocator,Bucket;KYTY_FAULT_STATS=0;KYTY_TEXTURE_PROBE=0;KYTY_BUFFER_PROBE=0;KYTY_RESIDENCY_LOG=0;KYTY_RAM_GUARD=1;KYTY_RAM_LINE=1;KYTY_RENDER_STATS=0;KYTY_RAIZ=1;KYTY_DS_FREED_RELEASE=1;KYTY_PM_LOCK_HOLDERS=0;KYTY_REG_LANE=1;KYTY_DRAW_FLAGS=1;KYTY_CENSUS_LIGHT=1;KYTY_RAIZ_SETTLE=1;KYTY_PARPADEO6=1;KYTY_REND1=1;KYTY_RAM16=1;KYTY_RAM17=1;KYTY_CAM1=1;KYTY_RAM_NATIVE_TEX=1;KYTY_PIXEL_INTERLOCK=1;KYTY_RAM2=1;KYTY_TIRON1=1;KYTY_RTREFL_LEJOS=1;KYTY_TIRON6=1;KYTY_TIRON8=1;KYTY_TIRON9=1;KYTY_TIRON10=1;KYTY_TIRON11=1;KYTY_TIRON12=1;KYTY_TIRON13=1;KYTY_RTREFL_MATERIAL=0;KYTY_RTREFL_ONDA=0;KYTY_RAM18_COLD_S=60;KYTY_RAM16_CENSUS_S=0";
+		static const char* kDefaults = "KYTY_FG_PARTICLE_MV=1;KYTY_TEXTURE_OFFLOAD=1;KYTY_GPU_ONLY_OFFLOAD=1;KYTY_OFFLOAD_PAGEOUT=1;KYTY_BIG_WINDOW=1;KYTY_VOLATILE_EXTRA_ALLOCATORS=HeapAllocator,PageAllocator,Bucket;KYTY_FAULT_STATS=0;KYTY_TEXTURE_PROBE=0;KYTY_BUFFER_PROBE=0;KYTY_RESIDENCY_LOG=0;KYTY_RAM_GUARD=1;KYTY_RAM_LINE=1;KYTY_RENDER_STATS=0;KYTY_RAIZ=1;KYTY_DS_FREED_RELEASE=1;KYTY_PM_LOCK_HOLDERS=0;KYTY_REG_LANE=1;KYTY_DRAW_FLAGS=1;KYTY_CENSUS_LIGHT=1;KYTY_RAIZ_SETTLE=1;KYTY_PARPADEO6=1;KYTY_REND1=1;KYTY_RAM16=1;KYTY_RAM17=1;KYTY_CAM1=1;KYTY_RAM_NATIVE_TEX=1;KYTY_RAM2=1;KYTY_TIRON1=1;KYTY_RTREFL_LEJOS=1;KYTY_TIRON6=1;KYTY_TIRON8=1;KYTY_TIRON9=1;KYTY_TIRON10=1;KYTY_TIRON11=1;KYTY_TIRON12=1;KYTY_TIRON13=1;KYTY_RTREFL_MATERIAL=0;KYTY_RTREFL_ONDA=0;KYTY_RAM18_COLD_S=60;KYTY_RAM16_CENSUS_S=0";
 		std::stringstream list(kDefaults);
 		std::string       pair;
 		while (std::getline(list, pair, ';')) {
@@ -1757,6 +1757,12 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 			if (eq == std::string::npos || eq == 0) continue;
 			env.Set(Trim(pair.substr(0, eq)), Trim(pair.substr(eq + 1)));
 		}
+		// (amd-cabeza) KYTY_PIXEL_INTERLOCK=1 was in kDefaults for every GPU: on AMD's Windows driver that is the "forced"
+		// path of PixelInterlockExtension (vulkanWindow.cpp), which skips its AMD exclusion (issue #355, the face as the
+		// missing-texture checker / black; log 20261130-024829-530 on an RX 9060 XT 26.11.2: "Vulkan pixel interlock:
+		// on"). chenxiao's fork leaves it off there. NVIDIA / Intel: =1 as before. AMD: unset (extra= can still set it).
+		if (pc.amd) env.Set("KYTY_PIXEL_INTERLOCK", ""); // "" unsets it (SetEnv), also a value left by a previous start
+		else env.Set("KYTY_PIXEL_INTERLOCK", "1");
 	}
 	// (11-23) PCs of more than 20 GB of RAM (a user: up to 31 GB after 15 min; no limit there, KYTY_RAM_BUDGET_MB=0): the
 	// census of the game's memory in RAM by allocator ("[ram16-censo]", a background thread, ~6 ms a pass) every 60 s,
