@@ -50,6 +50,7 @@
 #include "time-census.h"
 #include "techo-report.h" // (techo, KYTY_TECHO)
 #include "ds-sombras-ab.h" // (sombras-ab, KYTY_NATIVO_SOMBRAS_AB)
+#include "local/cpu-pequena.h"
 #include "local/nucleo.h" // (nucleo, KYTY_NUCLEO)
 #include "local/medir-fases.h" // (medir-fases, KYTY_MEDIR_FASES)
 #include "local/convar-ab.h" // (convar-ab, KYTY_CONVAR_AB)
@@ -561,6 +562,7 @@ inline void Flip() {
 	GpuTiempo::Flip(flip_ns, g_render_idle_ns); // (gpu-tiempo, KYTY_TECHO=1; nada si apagado)
 	DsSombrasAb::OnFlip(flip_ns, g_render_idle_ns, LiveCensus::g_waits_ns[LiveCensus::WaitCompile]); // (sombras-ab; nada si apagado)
 	Nucleo::OnFlip(); // (nucleo, KYTY_NUCLEO: el nucleo del render solo para el; una carga si apagado)
+	CpuPequena::OnFlip(); // (cpu-pequena: [cpu-hilos] cada 5 s; KYTY_CPU_PEQUENA_AB en <=12 hilos)
 	ConvarAb::OnFlip(g_render_idle_ns); // (convar-ab, KYTY_CONVAR_AB: convars del juego / interruptores por ventanas; una carga si apagado)
 	Lod3dReal::OnFlip(); // (lod-3d, KYTY_LOD_3D_REAL: el LOD por la altura 3D real; cada 0,5 s una lectura)
 	RetardoAb::OnFlip(MedirFases::g_bda_side.load(std::memory_order_relaxed), MedirFases::Asiento, flip_ns, g_render_idle_ns); // (retardo-ab, KYTY_RETARDO_AB; una carga si apagado)

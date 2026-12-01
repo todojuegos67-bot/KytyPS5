@@ -117,6 +117,12 @@ void ApplyGameCpus();
 void StartCpuVieja();
 // A shader worker (precompile, warmup, prefetch, pipeline compiles): below normal priority, on every CPU of the PC.
 void MakeShaderWorkerThread();
+// (cpu-pequena) Every shader worker so far (and those made later): on = lowest priority and kept off `avoid_mask` (the
+// render thread's core); off = as MakeShaderWorkerThread left them. Their CPU time in ms (and how many still run).
+void   BackgroundThreadsMode(bool on, uint64_t avoid_mask);
+double BackgroundThreadsCpuMs(int* count);
+double CurrentThreadCpuMs();
+double ProcessCpuMs();
 // (ds-pc-port44) Another thread of the process (ThreadId) at normal priority (`normal`) or below it again: a background
 // worker the render thread waits for (Windows; elsewhere nothing).
 void SetThreadNormalPriority(uint32_t thread_id, bool normal);

@@ -1411,12 +1411,74 @@ void StartCpuVieja() {
 	if (pct < 100) std::thread(ViejaDutyThread, pct, period_us).detach();
 }
 
+namespace {
+// (cpu-pequena) The shader workers' handles, for BackgroundThreadsMode / BackgroundThreadsCpuMs.
+std::mutex          g_bg_mutex;
+std::vector<HANDLE> g_bg_threads;
+bool                g_bg_on    = false;
+uint64_t            g_bg_avoid = 0;
+void ApplyBgMode(HANDLE h, bool on, uint64_t avoid) {
+	(void)SetThreadPriority(h, on ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+	static const std::vector<ULONG> all = CpuSetIds(0);
+	if (on && avoid != 0) {
+		DWORD_PTR process = 0, system = 0;
+		if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != 0 && (process & ~avoid) != 0) {
+			const auto ids = CpuSetIds(process & ~avoid);
+			if (!ids.empty() && SetThreadSelectedCpuSets(h, ids.data(), static_cast<ULONG>(ids.size())) != 0) return;
+		}
+	}
+	if (!all.empty()) (void)SetThreadSelectedCpuSets(h, all.data(), static_cast<ULONG>(all.size()));
+}
+double ThreadCpuMs(HANDLE h) {
+	FILETIME c, e, k, u;
+	if (GetThreadTimes(h, &c, &e, &k, &u) == 0) return 0.0;
+	return static_cast<double>((uint64_t {k.dwHighDateTime} << 32u | k.dwLowDateTime) + (uint64_t {u.dwHighDateTime} << 32u | u.dwLowDateTime)) / 1e4;
+}
+} // namespace
+
 void MakeShaderWorkerThread() {
 	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 	static const std::vector<ULONG> all = CpuSetIds(0);
 	if (!all.empty()) (void)SetThreadSelectedCpuSets(GetCurrentThread(), all.data(), static_cast<ULONG>(all.size()));
 	DWORD_PTR process = 0, system = 0;
 	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != 0) (void)SetThreadAffinityMask(GetCurrentThread(), process);
+	HANDLE self = nullptr;
+	if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self,
+	                    THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION | THREAD_SET_INFORMATION, FALSE, 0) != 0) {
+		std::lock_guard lock(g_bg_mutex);
+		if (g_bg_on) ApplyBgMode(self, true, g_bg_avoid); // (cpu-pequena: a worker started while it is on)
+		g_bg_threads.push_back(self);
+	}
+}
+
+void BackgroundThreadsMode(bool on, uint64_t avoid_mask) {
+	std::lock_guard lock(g_bg_mutex);
+	g_bg_on    = on;
+	g_bg_avoid = avoid_mask;
+	for (HANDLE h: g_bg_threads) ApplyBgMode(h, on, avoid_mask);
+}
+
+double BackgroundThreadsCpuMs(int* count) {
+	std::lock_guard lock(g_bg_mutex);
+	double ms   = 0.0;
+	int    live = 0;
+	for (HANDLE h: g_bg_threads) {
+		DWORD code = 0;
+		ms += ThreadCpuMs(h);
+		if (GetExitCodeThread(h, &code) != 0 && code == STILL_ACTIVE) ++live;
+	}
+	if (count != nullptr) *count = live;
+	return ms;
+}
+
+double CurrentThreadCpuMs() {
+	return ThreadCpuMs(GetCurrentThread());
+}
+
+double ProcessCpuMs() {
+	FILETIME c, e, k, u;
+	if (GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u) == 0) return 0.0;
+	return static_cast<double>((uint64_t {k.dwHighDateTime} << 32u | k.dwLowDateTime) + (uint64_t {u.dwHighDateTime} << 32u | u.dwLowDateTime)) / 1e4;
 }
 
 void SetThreadNormalPriority(uint32_t thread_id, bool normal) {
@@ -3644,6 +3706,17 @@ void ApplyGameCpus() {}
 void StartCpuVieja() {}
 void MakeShaderWorkerThread() {
 	MakeBackgroundThread(nullptr);
+}
+void   BackgroundThreadsMode(bool /*on*/, uint64_t /*avoid_mask*/) {}
+double BackgroundThreadsCpuMs(int* count) {
+	if (count != nullptr) *count = 0;
+	return 0.0;
+}
+double CurrentThreadCpuMs() {
+	return 0.0;
+}
+double ProcessCpuMs() {
+	return 0.0;
 }
 
 void SetThreadNormalPriority(uint32_t /*thread_id*/, bool /*normal*/) {}
