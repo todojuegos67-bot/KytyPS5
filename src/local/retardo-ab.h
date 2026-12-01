@@ -64,6 +64,12 @@ namespace RetardoAb {
 	return slot->load(std::memory_order_relaxed);
 }
 
+// Un interruptor de KYTY_CONVAR_AB por nombre (0 si no hay ventanas o ninguna lo nombra). `name` debe ser un literal.
+[[nodiscard]] inline int Switch(const char* name) {
+	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return 0;
+	return AbInterruptores::Slot(name)->load(std::memory_order_relaxed);
+}
+
 inline std::atomic<uint64_t> g_hits_cur {0}, g_hits_last {0}, g_injected_ns {0};
 inline std::atomic<uint64_t> g_game_cur {0}, g_game_last {0};
 // Esperas del hilo de render en la cola de flips (videoOut.cpp): WAIT_FLIP_DONE (FlipQueue::Wait) y hueco de envio.
