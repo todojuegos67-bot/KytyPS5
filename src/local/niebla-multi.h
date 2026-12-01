@@ -11,8 +11,11 @@
 // written out: host in body or soul form only, never a phantom (ATTR_CLIENT 8, ATTR_WHITE 64). Found: m02 240-242
 // (Boletaria 1-1), 670, 1260; m03 644-646, 1111-1113; m06 121-123, 570-572. The boss fogs use other calls
 // (OnPlayerActionInRegionAttribute, eventboss.lua) and have no _delete_wall: untouched.
-// The edit: <mask> -> "124" padded with spaces to the same length (4 + 8 + 16 + 32 + 64: host or guest, body, soul or
-// white phantom; invaders still not), so the file keeps its size and the BND's offsets stay right.
+// The edit: <mask> -> "116" padded with spaces to the same length, so the file keeps its size and the BND's offsets
+// stay right. (niebla3) The engine's test is an OR of the bits (FUN_002ad010: 1 session, 2 no session, 4 IsHost
+// FUN_006469e0, 8 IsClient FUN_006469d0, 16 body, 32 soul, 64 white phantom FUN_00219120, 128 black phantom): niebla1's
+// 124 had 8 (any client) and so let invaders through too; 116 = 4 + 16 + 32 + 64: the host, body or soul form, or a
+// white (summoned) phantom; black phantoms still not.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -74,7 +77,7 @@ inline std::vector<Edit> Plan(const std::string& data, std::string* events) {
 		for (const char* mask: {"possible_chr_type", "ATTR_HOST + ATTR_LIVE + ATTR_GREY"}) {
 			const size_t m = stmt.find(mask);
 			if (m == std::string::npos) continue;
-			std::string rep = "124";
+			std::string rep = "116";
 			rep.resize(std::strlen(mask), ' ');
 			out.push_back({static_cast<uint64_t>(at + m), rep});
 			if (events->find(" " + n + " ") == std::string::npos) *events += n + " ";

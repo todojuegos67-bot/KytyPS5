@@ -301,6 +301,23 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 		const uint64_t net = Rd64(kEb + 0x282aa30);
 		const int      st  = net != 0 ? static_cast<int>(Rd32(net + 0x74)) : 0;
 		g_net_state        = st;
+		{ // (flags1) The world's event flags, to see whose world state a guest plays with: a bit array at *(0x27bf328)
+		  // (IsCompleteEvent @0x213ab0 -> FUN_002a7550: bit N of byte N >> 3, N < 0x4680). Logged on entering a session
+		  // (host or guest) and every 30 s in it. 0: castle gate lever; 240-242: the 1-1 host-only light fogs; 4096:
+		  // Phalanx dead; 670: the 1-2 host-only light fog (the tunnel past Phalanx's archstone, the dragon's road).
+			static int  last_st   = 0;
+			static auto next_flags = std::chrono::steady_clock::time_point {};
+			const bool  in_session = st == 3 || st == 6;
+			if (in_session && (last_st != st || now >= next_flags)) {
+				next_flags        = now + std::chrono::seconds(30);
+				const uint64_t ef = Rd64(kEb + 0x27bf328);
+				const auto     fl = [ef](int n) { return ef != 0 && n < 0x4680 ? (Rd8(ef + static_cast<uint64_t>(n >> 3)) >> (n & 7)) & 1 : -1; };
+				std::printf("[invocar] flags mundo (%s): 670=%d 4096=%d 0=%d 240=%d 241=%d 242=%d 110=%d\n", st == 6 ? "invitado" : "anfitrion", fl(670),
+				            fl(4096), fl(0), fl(240), fl(241), fl(242), fl(110));
+				std::fflush(stdout);
+			}
+			last_st = st;
+		}
 		// (grupo2) The game's Network > Password: a bpe string at net+0x2e8 (+0 bytes, +8 length), used while the byte
 		// net+0x308 is on (the sign query FUN_0065fac0 @0x65fd7f: "*(net+0x2f0) != 0 & *(net+0x308)", then
 		// r8 = net+0x2e8 -> FUN_00662ca0 writes "password":"p<it>"). Off or empty: the public group.
