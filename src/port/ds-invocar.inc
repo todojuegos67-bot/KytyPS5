@@ -420,6 +420,12 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 					std::fflush(stdout);
 				}
 			} else if (was_in && !in_session) { // the duel's session is over
+				if (!dead_sent) { // (duelo4) left without dying (back home, dismissed, cut): the duel closes, no win
+					std::lock_guard lock(g_m);
+					Queue("duelo_fin", "", false);
+					std::printf("[duelo] sesion del duelo terminada sin morir: se cierra sin victoria\n");
+					std::fflush(stdout);
+				}
 				was_in = false, dead_sent = false;
 				g_in_duel = false;
 			}

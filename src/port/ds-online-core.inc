@@ -877,6 +877,8 @@ struct Server {
 	// "duelo_muerte", its emulator): the other one wins.
 	J                                      duelos = J::Obj();
 	std::map<std::string, std::pair<std::string, double>> inv_duelo; // red accountId -> {host accountId, since}
+	std::map<std::string, double>                         inv_duelo_fin; // (duelo4) red accountId -> when one of the two
+	                                                                     // left the duel's session without dying
 	long long DueloWins(const std::string& n) const {
 		const J* d = duelos.Get(n);
 		return d && d->Get("v") ? d->Get("v")->AsInt() : 0;
@@ -1122,11 +1124,15 @@ struct Server {
 			std::string other;
 			for (auto it2 = inv_duelo.begin(); it2 != inv_duelo.end(); ++it2) {
 				if (now - it2->second.second > 1800) continue; // (a duel longer than 30 min: not this one)
+				// (duelo4) one of them already left: a death within 20 s still counts (the host's death closes the
+				// session, so the red may report leaving before the host reports dying); later, no
+				if (auto f = inv_duelo_fin.find(it2->first); f != inv_duelo_fin.end() && now - f->second > 20) continue;
 				if (it2->first == acc) other = it2->second.first;
 				else if (it2->second.first == acc) other = it2->first;
 				if (!other.empty()) { inv_duelo.erase(it2); break; }
 			}
 			if (!other.empty()) {
+				for (auto f = inv_duelo_fin.begin(); f != inv_duelo_fin.end();) f = inv_duelo.count(f->first) ? std::next(f) : inv_duelo_fin.erase(f);
 				const std::string winner = psn.names.count(other) ? psn.names[other] : other;
 				DueloSuma(winner, "v");
 				DueloSuma(name, "d");
@@ -1139,6 +1145,22 @@ struct Server {
 				copas[name].push_back(cup);
 			} else {
 				Log("[duelo] " + name + " muere sin duelo abierto");
+			}
+		} else if (op == "duelo_fin") { // (duelo4) this player left the duel's session without dying: no win for anybody
+			const J* me = psn.accounts.Get(name);
+			const std::string acc = me ? me->Get("accountId")->AsStr() : "";
+			for (auto d = inv_duelo.begin(); d != inv_duelo.end();) {
+				if (d->first == acc || d->second.first == acc) {
+					if (inv_duelo_fin.count(d->first) == 0) {
+						inv_duelo_fin[d->first] = now;
+						Log("[duelo] " + name + " sale del duelo sin morir: se cierra (sin victoria si nadie muere en 20 s)");
+					} else if (now - inv_duelo_fin[d->first] > 20) {
+						inv_duelo_fin.erase(d->first);
+						d = inv_duelo.erase(d);
+						continue;
+					}
+				}
+				++d;
 			}
 		} else if (op == "posicion") { // (invocar7) the host's spot "x,y,z" (its emulator, when a guest accepts)
 			std::array<double, 3> v {};
@@ -1162,6 +1184,7 @@ struct Server {
 					const std::string host = ga->Get("accountId")->AsStr(), red = ha->Get("accountId")->AsStr(); // goes to the acceptor
 					inv_activa[red] = {host, now};
 					inv_duelo[red]  = {host, now}; // (duelo2)
+					inv_duelo_fin.erase(red);      // (duelo4) a new duel of this red: not closed
 					out.Set("cuenta_invasor", J::Str(red)); // the acceptor's emulator touches it
 					Log("[duelo] " + name + " acepta el duelo de " + it->second.de + ": rojo " + red + " -> mundo de " + host);
 				} else if (yes && ga != nullptr && ha != nullptr) { // (invocar6) the pair for the invisible sign
