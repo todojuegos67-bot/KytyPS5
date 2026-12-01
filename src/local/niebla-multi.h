@@ -108,9 +108,7 @@ inline std::vector<Edit> Plan(const std::string& data, std::string* events) {
 	// length): the walls go as in single play, for everybody.
 	for (size_t at = data.find("function Check_"); at != std::string::npos; at = data.find("function Check_", at + 15)) {
 		const size_t eol = data.find('\n', at);
-		if (eol == std::string::npos || data.compare(eol - 12 < at ? at : eol - 12, 12, "_PT(proxy)\r") != 0 &&
-		                                    data.substr(at, eol - at).find("_PT(proxy)") == std::string::npos)
-			continue;
+		if (eol == std::string::npos || data.substr(at, eol - at).find("_PT(proxy)") == std::string::npos) continue;
 		const std::string cond = "proxy:IsInParty() == false";
 		const size_t      c    = data.find(cond, eol);
 		if (c == std::string::npos || c - eol > 160) continue;
