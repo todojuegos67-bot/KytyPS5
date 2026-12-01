@@ -7,6 +7,7 @@
 // Linea [medir-fases] por ventana: con un modo ALTERNA (KYTY_PRECARGA_ALTERNA=1), una por ventana (ENCENDIDO / APAGADO, al
 // cambiar); sin el, cada 300 flips. Por fase: ms/fot (muestras x64) y ns por llamada.
 // Apagado: una carga estatica por llamada y por marca.
+#include "local/bloque-igual.h"
 #include "local/retardo-ab.h"
 
 #include <atomic>
@@ -172,6 +173,13 @@ inline void OnFlip() {
 			if (ms[p] > 0) std::printf(" %s %.2f", kNames[p], ms[p]);
 	}
 	std::printf("\n");
+	{ // (bloque-igual) bloques de etapa no copiados (iguales al anterior) en esta ventana, por fotograma
+		const double hits = static_cast<double>(BloqueIgual::g_hits.exchange(0, std::memory_order_relaxed));
+		const double cops = static_cast<double>(BloqueIgual::g_copies.exchange(0, std::memory_order_relaxed));
+		if (hits + cops > 0 && frames > 0)
+			std::printf("[bloque-igual] KYTY_BLOQUE_IGUAL_AB: %.0f bloques/fot sin copiar de %.0f (%.1f %%)\n", hits / frames,
+			            (hits + cops) / frames, 100.0 * hits / (hits + cops));
+	}
 	std::fflush(stdout);
 	shown = side;
 	flips = 0;
