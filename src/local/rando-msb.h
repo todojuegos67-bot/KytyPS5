@@ -245,8 +245,10 @@ inline bool EligibleModel(const std::string& m) {
 		if (std::isdigit(static_cast<unsigned char>(m[i])) == 0) return false;
 	// (rando31) + los c40xx normales (c4020/c4021/c4022 esqueletos, c4030), que ya estaban en CrossPool como donantes pero
 	// EligibleModel los descartaba: m03_01 (46 partes, 40 c40xx) quedaba sin ningun hueco y nunca salian como donantes.
-	if (m == "c4020" || m == "c4021" || m == "c4022" || m == "c4030") return true;
-	return m[1] == '2' || m[1] == '3'; // c2xxx / c3xxx: enemigos normales
+	// (rando32) Peticion del usuario: TODOS los enemigos normales de todos los mundos (c2xxx, c3xxx, c4xxx). Fuera solo
+	// NPC (c0000, c1xxx, c7xxx; y cualquiera con dialogo: typedata +0x10 != 0) y jefes / partes de jefe (c5xxx, c6xxx:
+	// Falange c5000 x42, c5070 x46 de m04_01, c6041 x42 de m05_02...), que siguen con su regla (DIFICIL).
+	return m[1] == '2' || m[1] == '3' || m[1] == '4';
 }
 
 // (rando31) Huecos con entity id de evento (el lua del mapa los nombra: despertar de esqueletos, "ya muerto", etc.).
@@ -1503,14 +1505,13 @@ inline bool EnemyParts(const std::vector<Table>& t, std::vector<EnemyPart>* out)
 // Tipos que pueden ir a otros mundos: normales, de tamaño humano o menor, que andan (sin voladores, sin gigantes, sin
 // los que tienen ESD propia ni los fijos al suelo). c3110 (lagarto de cristal) queda fuera: suelta objetos.
 inline const std::vector<std::string>& CrossPool() {
-	// (rando29) + c2075 (Torre de Latria, m04_00/m04_01; 207500_battle.lua), c2101 (esqueleto grande de m05_01,
-	// 210100_battle.lua), c2130 (mujer sombra de m03_02, 213000_logic/battle.lua), c3130 / c3132 (bugbears de m06_01,
-	// 313000 / 313004_battle.lua). Fuera, comprobado en sus scripts: c3050 (gargola, "Gagoiru 305000", vuela y se activa
-	// por region), c3090 ("Ooka 309000", volador de 30 HP), c3040 (ESD propia en m04.chresdbnd), c3110 (suelta objetos).
-	static const std::vector<std::string> pool = {"c2000", "c2010", "c2020", "c2030", "c2070", "c2075", "c2080",
-	                                              "c2100", "c2101", "c2110", "c2130", "c3010", "c3060", "c3070",
-	                                              "c3071", "c3120", "c3130", "c3131", "c3132", "c3133", "c4020",
-	                                              "c4021", "c4022", "c4030"};
+	// (rando32) Todos los tipos de enemigo normal de m02..m06 (censo de los MSB de PPSA01341, 2026-12-01): ninguno se
+	// descarta por volar, ser grande, tener ESD propia o soltar objetos (peticion del usuario). Cada tipo tiene su mundo
+	// de origen (donde hay mas ejemplares); ver Insts / HomeWorld.
+	static const std::vector<std::string> pool = {
+	    "c2000", "c2005", "c2010", "c2020", "c2030", "c2070", "c2075", "c2080", "c2090", "c2100", "c2101", "c2110", "c2120",
+	    "c2130", "c3010", "c3030", "c3040", "c3050", "c3060", "c3070", "c3071", "c3080", "c3090", "c3100", "c3110", "c3120",
+	    "c3130", "c3131", "c3132", "c3133", "c3180", "c4010", "c4020", "c4021", "c4022", "c4030", "c4050"};
 	return pool;
 }
 
@@ -2957,7 +2958,8 @@ inline bool BuildMezcla(const std::string& map, const std::filesystem::path& app
 	// (CrossPool: sin voladores ni gigantes); en el resto de mapas, igual que antes.
 	size_t plain = 0;
 	for (const auto& e: ps) plain += e.eligible ? 1 : 0;
-	const bool scr_ok = ScriptedOn() && plain < 2;
+	const bool scr_ok = ScriptedOn(); // (rando32) siempre: el entity id y el script se quedan en su sitio
+	(void)plain;
 	auto use = [&](const EnemyPart& e) {
 		if (e.eligible) return true;
 		if (!scr_ok || !e.scripted) return false;
@@ -2980,7 +2982,6 @@ inline bool BuildMezcla(const std::string& map, const std::filesystem::path& app
 		if (DemonioOn() && map == "m02_00_00_00" && ps[i].name == DemonioTarget()) continue; // (rando24) hueco del Vanguard
 		if (map == MiniJefeMap() && ps[i].name == MiniJefeSlot()) continue; // (rando27) hueco del mini-jefe tras la Falange
 		const std::string mname = ModelName(models[static_cast<size_t>(ps[i].model)]);
-		if (mname == "c3110") continue; // lagarto de cristal: suelta objetos
 		const int32_t coll = BI32(parts[ps[i].index], ps[i].td + 0x1C);
 		if (coll < 0 || static_cast<size_t>(coll) >= parts.size() || BI32(parts[static_cast<size_t>(coll)], 0x8) != 5) { rj_coll++; continue; }
 		size_t         ti = 0;
@@ -3022,56 +3023,43 @@ inline bool BuildMezcla(const std::string& map, const std::filesystem::path& app
 			if (BI32(m, 0x8) == 2) present.insert(ModelName(m));
 		const std::string        world = Lower(map).substr(0, 3);
 		const auto&              insts = Insts(app0);
-		std::vector<std::string> types;
+		// (rando32) Reparto POR IGUAL entre mundos: cada tipo tiene un mundo de origen (el de mas ejemplares donantes);
+		// de cada uno de los otros mundos se toman hasta |per| tipos (por defecto 3) que no esten ya en este mapa.
+		std::map<std::string, std::map<std::string, size_t>> cnt; // tipo -> mundo -> ejemplares
+		for (const auto& in: insts) cnt[in.model][in.map.substr(0, 3)]++;
+		std::map<std::string, std::vector<std::string>> by_world;
 		for (const auto& m: CrossPool()) {
-			if (present.count(m) != 0) continue;
-			for (const auto& in: insts)
-				if (in.model == m && in.map.substr(0, 3) != world) {
-					types.push_back(m);
-					break;
-				}
+			if (present.count(m) != 0 || cnt.count(m) == 0) continue;
+			std::string home;
+			size_t      best = 0;
+			for (const auto& [w, n]: cnt[m])
+				if (n > best) best = n, home = w;
+			if (home != world) by_world[home].push_back(m);
 		}
-		uint64_t xs = Fnv(map, Fnv("mundos", Fnv(seed)));
-		for (size_t i = types.size(); i > 1; i--) std::swap(types[i - 1], types[static_cast<size_t>(SplitMix(&xs) % i)]);
-		// (rando29) Reparto por mundos: los tipos se toman por turnos de cada mundo de origen (m02..m06, en orden
-		// barajado), asi ningun mundo se queda fuera y el cupo no lo llena el mundo con mas tipos.
-		{
-			std::map<std::string, std::vector<std::string>> by_world;
-			for (const auto& ty: types)
+		uint64_t     xs  = Fnv(map, Fnv("mundos", Fnv(seed)));
+		const size_t per = static_cast<size_t>(EnvInt("KYTY_DS_RANDOMIZER_CROSS_TYPES", 3, 1, 16));
+		for (auto& [w, v]: by_world) {
+			for (size_t i = v.size(); i > 1; i--) std::swap(v[i - 1], v[static_cast<size_t>(SplitMix(&xs) % i)]);
+			size_t got = 0;
+			for (const auto& ty: v) {
+				if (got >= per) break;
+				std::vector<const Inst*> cand;
 				for (const auto& in: insts)
-					if (in.model == ty && in.map.substr(0, 3) != world) {
-						by_world[in.map.substr(0, 3)].push_back(ty);
-						break;
-					}
-			std::vector<std::string> worlds;
-			for (const auto& [w, v]: by_world) worlds.push_back(w);
-			for (size_t i = worlds.size(); i > 1; i--) std::swap(worlds[i - 1], worlds[static_cast<size_t>(SplitMix(&xs) % i)]);
-			types.clear();
-			for (size_t r = 0;; r++) {
-				bool any = false;
-				for (const auto& w: worlds)
-					if (r < by_world[w].size()) types.push_back(by_world[w][r]), any = true;
-				if (!any) break;
+					if (in.model == ty && in.map.substr(0, 3) == w) cand.push_back(&in);
+				for (size_t i = cand.size(); i > 1; i--) std::swap(cand[i - 1], cand[static_cast<size_t>(SplitMix(&xs) % i)]);
+				std::vector<XDonor> ds;
+				for (const Inst* in: cand) {
+					if (ds.size() >= 6) break;
+					const Cg::File* df = DonorFile(app0, in->map);
+					if (df == nullptr) continue;
+					size_t         dtop = 0;
+					const Cg::Rec* dr   = TopByName(*df, in->name, &dtop);
+					if (dr == nullptr || !Cg::RootInfo(*df, *dr).ok) continue;
+					ds.push_back({in, df, dtop});
+				}
+				if (!ds.empty()) xt.emplace_back(ty, std::move(ds)), got++;
+				else std::printf("[random] donante %s (%s) no disponible: sin entidad en su legacy_instances\n", ty.c_str(), w.c_str());
 			}
-		}
-		const size_t want = static_cast<size_t>(EnvInt("KYTY_DS_RANDOMIZER_CROSS_TYPES", 8, 1, 16));
-		for (const auto& ty: types) {
-			if (xt.size() >= want) break;
-			std::vector<const Inst*> cand;
-			for (const auto& in: insts)
-				if (in.model == ty && in.map.substr(0, 3) != world) cand.push_back(&in);
-			for (size_t i = cand.size(); i > 1; i--) std::swap(cand[i - 1], cand[static_cast<size_t>(SplitMix(&xs) % i)]);
-			std::vector<XDonor> ds;
-			for (const Inst* in: cand) {
-				if (ds.size() >= 6) break;
-				const Cg::File* df = DonorFile(app0, in->map);
-				if (df == nullptr) continue;
-				size_t         dtop = 0;
-				const Cg::Rec* dr   = TopByName(*df, in->name, &dtop);
-				if (dr == nullptr || !Cg::RootInfo(*df, *dr).ok) continue;
-				ds.push_back({in, df, dtop});
-			}
-			if (!ds.empty()) xt.emplace_back(ty, std::move(ds));
 		}
 		std::string names;
 		for (const auto& [ty, ds]: xt) names += (names.empty() ? "" : ", ") + ty + " (" + ds[0].in->map.substr(0, 3) + ")";
@@ -3085,20 +3073,18 @@ inline bool BuildMezcla(const std::string& map, const std::filesystem::path& app
 	std::vector<size_t> perm(sl.size());
 	std::vector<XDonor> xpick(sl.size());
 	uint64_t            fs = Fnv(map, Fnv("facil", Fnv(seed))); // (rando27) FACIL: ~30 % de los huecos
-	std::vector<bool>   keep(sl.size(), false), foreign(sl.size(), false);
+	std::vector<bool>   keep(sl.size(), false);
 	std::vector<size_t> active;
 	for (size_t k = 0; k < sl.size(); k++) {
 		if (Dificultad() == 1 && SplitMix(&fs) % 100 >= 30) keep[k] = true;
 		else active.push_back(k);
 	}
-	if (!xt.empty()) {
-		const size_t pct = static_cast<size_t>(EnvInt("KYTY_DS_RANDOMIZER_CROSS_PCT", 65, 0, 100));
-		std::vector<size_t> order = active;
-		for (size_t i = order.size(); i > 1; i--) std::swap(order[i - 1], order[static_cast<size_t>(SplitMix(&rs) % i)]);
-		const size_t nx = (order.size() * pct + 99) / 100;
-		for (size_t i = 0; i < nx && i < order.size(); i++) foreign[order[i]] = true;
-	}
-	std::map<std::string, size_t> used; // veces que sale cada tipo en este mapa
+	// (rando32) Reparto por mundos por igual: cada sitio elige primero el MUNDO (el menos usado hasta ahora en este mapa
+	// entre el propio y los que aportan tipos; empate al azar) y luego el tipo menos usado de ese mundo.
+	const std::string                         own_world = Lower(map).substr(0, 3);
+	std::map<std::string, std::vector<size_t>> xw; // mundo -> indices en xt
+	for (size_t i = 0; i < xt.size(); i++) xw[xt[i].second[0].in->map.substr(0, 3)].push_back(i);
+	std::map<std::string, size_t> used, wused; // veces que sale cada tipo / cada mundo en este mapa
 	auto least = [&](const std::vector<std::string>& c) -> size_t { // indice en c de uno de los menos usados
 		size_t best = SIZE_MAX, n = 0, pick = 0;
 		for (size_t i = 0; i < c.size(); i++) {
@@ -3116,15 +3102,28 @@ inline bool BuildMezcla(const std::string& map, const std::filesystem::path& app
 		std::vector<std::string> own;
 		for (const auto& [m, v]: by_type)
 			if (m != sl[k].model) own.push_back(m);
-		if (own.empty() && xt.empty()) {
+		std::vector<std::string> worlds;
+		if (!own.empty()) worlds.push_back(own_world);
+		for (const auto& [w, v]: xw) worlds.push_back(w);
+		if (worlds.empty()) {
 			perm[k] = k;
 			continue;
 		}
-		if ((foreign[k] || own.empty()) && !xt.empty()) {
+		std::string w;
+		{
+			size_t best = SIZE_MAX, n = 0;
+			for (const auto& c: worlds) {
+				const size_t u = wused[c];
+				if (u < best) best = u, n = 0;
+				if (u == best && SplitMix(&rs) % ++n == 0) w = c;
+			}
+		}
+		wused[w]++;
+		if (w != own_world) {
 			std::vector<std::string> c;
-			for (const auto& [ty, ds]: xt) c.push_back(ty);
-			const size_t i  = least(c);
-			used[c[i]]++;
+			for (size_t xi: xw[w]) c.push_back(xt[xi].first);
+			const size_t i  = xw[w][least(c)];
+			used[xt[i].first]++;
 			const auto& ds = xt[i].second;
 			perm[k]        = sl.size() + i;
 			xpick[k]       = ds[static_cast<size_t>(SplitMix(&rs) % ds.size())];
