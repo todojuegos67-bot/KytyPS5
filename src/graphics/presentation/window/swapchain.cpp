@@ -1961,7 +1961,8 @@ void Presenter::Present(Frame& frame, bool reuse) {
 	}
 	// (upstream 0de15f44, issue #174) A full-screen toggle of the window's own size changes nothing a present or the
 	// surface's extent reports: FSR's frame generation swapchain kept presenting to the window it had (a frozen picture).
-	if (m_impl->recreate_requested.exchange(false, std::memory_order_acq_rel)) {
+	// (Only with the FSR 3 frame generation swapchain, where the freeze was: our own swapchain keeps its behaviour.)
+	if (m_impl->recreate_requested.exchange(false, std::memory_order_acq_rel) && swapchain.IsFsr3()) {
 		std::printf("Presenter: the swapchain made again (the window went in or out of full screen)\n");
 		std::fflush(stdout);
 		m_impl->RecoverSwapchain(Swapchain::Status::Recreate);

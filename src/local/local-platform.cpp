@@ -38,6 +38,7 @@
 #pragma comment(lib, "crypt32.lib")
 #include <atomic>
 #include <cstdio>
+#include <limits>
 #include <fcntl.h>
 #include <io.h>
 #include <string>
@@ -813,7 +814,9 @@ uint32_t g_follow_window = 1024, g_follow_threads = 16;
 // game's own opens are never held back). A player's loads stuck in the fog for good after a world change with 64,481
 // files open, about 2^16 (the drive took no more, it seems), and went through with the read-ahead off. Lowered when an
 // open of the game's fails (CloseFilesOpenedAhead). KYTY_FILE_OPEN_MAX=<n>: another cap.
-std::atomic<size_t> g_kept_open_max {48 * 1024};
+// Adapted: no cap until an open of the game's fails (our read-ahead unchanged otherwise); KYTY_FILE_OPEN_MAX=<n> sets one
+// from the start (upstream's default: 49152).
+std::atomic<size_t> g_kept_open_max {std::numeric_limits<size_t>::max()};
 
 void FollowOpenThread() {
 	SetThreadName("Kyty.FileOpen");
