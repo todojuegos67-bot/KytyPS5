@@ -82,12 +82,12 @@ inline const char* Find(uint64_t address) {
 
 // (ram-diag) KYTY_RAM_DIAG=1: the whole RAM diagnosis ([ram-emu] line, owners, 1-64 MiB by owner, C++ new >= 1 MiB by
 // caller). Off: nothing of it runs (the line, its walk and the new hook cost nothing). KYTY_RAM_EMU=1 still gives the line.
+// (ram-diag fix, log 20261201-091611: no line) Not cached: operator new asked first, during static initialization,
+// before ds-main puts the settings' extra= into the environment, and the cached "off" stuck. Read when asked (only at
+// [ram-emu]'s start).
 inline bool Diag() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_RAM_DIAG");
-		return v != nullptr && v[0] == '1';
-	}();
-	return on;
+	const char* v = std::getenv("KYTY_RAM_DIAG");
+	return v != nullptr && v[0] == '1';
 }
 
 // (ram-diag) C++ new >= 1 MiB (operator new, local-platform.cpp) with its caller: a lock-free ring (one atomic add and
