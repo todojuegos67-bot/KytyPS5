@@ -6702,15 +6702,17 @@ void DrawLauncher(float width, float height) {
 		const float  kh    = std::round(ksize + U(7) * kscale);             // the cap's height (compact)
 		const float  gap   = std::round(U(8) * kscale);                     // cap -> text
 		const float  t     = static_cast<float>(ImGui::GetTime());
-		float        y     = std::floor(margin + ts.y + U(10));
+		float        y     = std::floor(margin + U(8));
 		float        text_w = 0;
 		for (const char* s: krow_text) text_w = std::max(text_w, kf->CalcTextSizeA(tsize, FLT_MAX, 0.0f, s).x);
 		const auto   key_row = [&](const char* key, const char* text, float phase) {
 			const ImVec2 kts = kf->CalcTextSizeA(ksize, FLT_MAX, 0.0f, key);
 			const ImVec2 tts = kf->CalcTextSizeA(tsize, FLT_MAX, 0.0f, text);
 			const float  kw  = std::round(std::max(kh * 1.25f, kf->CalcTextSizeA(ksize, FLT_MAX, 0.0f, "F3").x + U(12)));
-			// (lanzador-der2) right-aligned to the launcher column's left edge; every plate the same width
-			const float  rx  = std::floor(px - U(18));
+			// (lanzador-izq1) top-left corner of the window (sky / tower, off the knight), left-aligned; every plate
+			// the same width
+			const float  kw_max = std::round(std::max(kh * 1.25f, kf->CalcTextSizeA(ksize, FLT_MAX, 0.0f, "F3").x + U(12)));
+			const float  rx  = std::floor(margin + U(10) + kw_max + gap + text_w);
 			const float  tx  = std::floor(rx - text_w);
 			const ImVec2 k0 {std::floor(tx - gap - kw), y}, k1 {k0.x + kw, y + kh};
 			// The backing: a dark plate behind the cap and the text, feathered in three steps.
@@ -6748,7 +6750,7 @@ void DrawLauncher(float width, float height) {
 			key_row("F2", krow_text[1], 1.6f);
 			key_row("F3", krow_text[2], 3.2f); // (teclas3) the F3 summon list
 			// (ranking1, lanzador-der2) The online level's top 5 under the keys, beside the column, the same scale.
-			Nivel::DrawRanking(fg, kf, std::floor(px - U(18)), y + U(6), U(1) * kscale);
+			Nivel::DrawRanking(fg, kf, std::floor(margin + std::round(280 * U(1) * kscale)), y + U(6), U(1) * kscale);
 		}
 	}
 
