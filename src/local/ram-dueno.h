@@ -19,6 +19,10 @@ struct Entry {
 	const char* label;
 };
 
+// (ram-dueno3) Label of a mapped range of video memory (ReBAR): "[ram-emu]" leaves it out of the emulator's RAM.
+inline constexpr const char* RebarLabel = "vram:anillo en VRAM (ReBAR, no es RAM)";
+inline bool IsVram(const char* label) { return label != nullptr && label[0] == 'v' && label[1] == 'r' && label[2] == 'a' && label[3] == 'm' && label[4] == ':'; }
+
 inline Entry* Table() {
 	static Entry t[Slots] {};
 	return t;

@@ -237,11 +237,13 @@ VKAPI_ATTR VkResult VKAPI_CALL TaggedMapMemory(VkDevice device, VkDeviceMemory m
 	if (result == VK_SUCCESS && data != nullptr && *data != nullptr) {
 		std::lock_guard lock(g_tag_mutex);
 		if (g_tagged != nullptr) {
-			if (auto it = g_tagged->find(reinterpret_cast<uint64_t>(memory)); it != g_tagged->end() && !it->second.local &&
-			                                                                   it->second.cat != VramDrv::CatHostImport) {
+			if (auto it = g_tagged->find(reinterpret_cast<uint64_t>(memory)); it != g_tagged->end() && it->second.cat != VramDrv::CatHostImport) {
+				// (ram-dueno3) Device-local and mapped = ReBAR: the CPU's view of video memory, counted by Windows in the
+				// working set but no system RAM (log 20261201-083444: the 768 MiB ring there still showed 768/768).
 				it->second.mapped = reinterpret_cast<uint64_t>(*data);
 				RamDueno::Add(it->second.mapped, static_cast<uint64_t>(it->second.requested),
-				              it->second.label != nullptr ? it->second.label : VkHostLabel(it->second.cat));
+				              it->second.local ? RamDueno::RebarLabel
+				              : it->second.label != nullptr ? it->second.label : VkHostLabel(it->second.cat));
 			}
 		}
 	}
