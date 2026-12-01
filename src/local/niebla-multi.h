@@ -84,6 +84,23 @@ inline std::vector<Edit> Plan(const std::string& data, std::string* events) {
 			break;
 		}
 	}
+	// (niebla6) THE fog the guest saw (log A 20261201-032309, capture at Phalanx's door; never in single play): the
+	// "multi walls" of global_event.lua. On a session start, OnEvent_4034 (4034 "multi wall magic wall, session was
+	// connected") turns on, for every boss ALREADY DEAD in the host's world (BossEvents), the wall 1996 - idx with its
+	// SFX (Lua_MultiWall: SetColiEnable / SetDrawEnable true, ValidSfx): phantoms kept out of the areas past a
+	// defeated boss (m02: 1995 behind Phalanx, 1994, 1993). The guest now follows the host anywhere (the user's rule):
+	// inside Lua_MultiWall those three calls become comments ("pr" -> "--", same length). The bosses' own doors (alive
+	// boss) are other objects and calls: untouched; OnEvent_4035 (session cut) still turns the walls off.
+	for (size_t at = data.find("function Lua_MultiWall("); at != std::string::npos; at = data.find("function Lua_MultiWall(", at + 20)) {
+		const size_t end = data.find("\nend", at);
+		if (end == std::string::npos) continue;
+		for (const char* call: {"proxy:SetColiEnable( id, true );", "proxy:SetDrawEnable( id, true );", "proxy:ValidSfx( MultiSfx );"}) {
+			const size_t c = data.find(call, at);
+			if (c == std::string::npos || c > end) continue;
+			out.push_back({static_cast<uint64_t>(c), std::string("--")});
+		}
+		*events += "MultiWall ";
+	}
 	// (niebla5) The boss walls kept while in a party: after a boss dies the map script removes the fog walls before and
 	// after its room only once the party is gone (OnRegistFunc(N, "Check_N_PT", "OnEvent_N_PT"): Check_N_PT returns
 	// IsInParty() == false; m02_00 4096 Phalanx 1999/1995, m02_01 4224 1998/1994, ...): with a phantom the way on (the
