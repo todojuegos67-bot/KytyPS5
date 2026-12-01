@@ -93,9 +93,16 @@ constexpr uint32_t TranslatorFeaturePixelInterlock = 512u;
 // then spreads through the lighting into black pixels (a character's face black at the character selection on AMD only).
 // Required on non-NVIDIA GPUs (a store made without it compiles those pipelines at first use); KYTY_SATURATE_NAN0=0/1.
 constexpr uint32_t TranslatorFeatureSaturateNanZero = 1024u;
+// (niebla, chenxiao c3c8c0a7 / PR #245) V_MAD/V_MAC/V_MADMK/V_MADAK_F32 as the hardware runs them, the product rounded
+// before the add (FPMad32 as OpFMul + OpFAdd, both NoContraction; only V_FMA_F32 is fused). Fused, the last bits differ
+// where vectors nearly cancel: Demon's Souls' fog particles (0xb943d4cbbb814de7, 0xa392bf632c99d012) picked a wrong
+// colour and the loading screen's fog flashed brown patches for one frame (0 of 88 frames unfused, 11-16 fused). On every
+// GPU; a store made without it keeps it off (no pipeline compiled in play) and is out of date (StaticCacheCurrent): the
+// launcher precompiles again, and the store it makes has it. KYTY_UNFUSED_MAD=0/1 forces either way.
+constexpr uint32_t TranslatorFeatureUnfusedMad = 64u;
 constexpr uint32_t TranslatorFeatures = TranslatorFeatureCooperativeHalves | TranslatorFeatureTableSlotsAtUse |
                                         TranslatorFeatureNativeFloatMinMax | TranslatorFeaturePixelInterlock |
-                                        TranslatorFeatureSaturateNanZero;
+                                        TranslatorFeatureSaturateNanZero | TranslatorFeatureUnfusedMad;
 // Those the translation uses (default: all; the emulator sets those its static store was made with before it translates
 // anything). KYTY_LANE_LOCAL_COOP=0/1 overrides the cooperative halves either way, KYTY_TABLE_SLOTS_AT_USE=0/1 the
 // table slots' loads, KYTY_NATIVE_FLOAT_MIN_MAX=0/1 the float min/max, KYTY_PIXEL_INTERLOCK=0/1 the pixel interlock

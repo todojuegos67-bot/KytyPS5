@@ -144,6 +144,11 @@ bool Translator::FloatTernary(const Decoder::Instruction& inst, IR::ValueOpcode 
 		args[index]        = type == IR::Type::F32 && mix ? IR::Value(ReadMixF32(operand))
 		                                                  : ReadOperand(operand, type);
 	}
+	// (niebla, chenxiao c3c8c0a7) Unfused only with TranslatorFeatureUnfusedMad: IR::Program::unfused_mad, read by the
+	// backend (without it FPMad32 is the GlslFma FPFma32 is: the same SPIR-V as before).
+	if (opcode == IR::ValueOpcode::FPFma32 && inst.opcode != Decoder::Opcode::V_FMA_F32) {
+		opcode = IR::ValueOpcode::FPMad32;
+	}
 	WriteOperand(DestinationOperand(inst), ir.Emit(opcode, {args[0], args[1], args[2]}));
 	return true;
 }
