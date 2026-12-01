@@ -1590,7 +1590,6 @@ void FlipQueue::Complete(uint64_t request_id) {
 		request->ready_time = std::chrono::steady_clock::now();
 		Graphics::AntiLag::OnFlipReady(request->latency_index); // KYTY_LOWLAT pacing / [lat] stages
 		m_submit_cond_var.Signal();
-		if (RetardoAb::Switch("KYTY_FLIPLIBRE_AB") != 0) m_done_cond_var.SignalAll(); // (FLIPLIBRE: WAIT_FLIP_DONE libre ya)
 		m_mutex.Unlock();
 		return;
 	}
@@ -1663,15 +1662,8 @@ DisplayedWaitStats g_displayed_wait; // under FlipQueue's m_mutex
 void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
 	Common::LockGuard lock(m_mutex);
 
-	// (KYTY_FLIPLIBRE_AB, ventanas de KYTY_CONVAR_AB) El buffer queda libre cuando la GPU ya hizo la copia del presentador
-	// (Ready: CompleteFlip corre al terminar el envio en la GPU; el presentador muestra su propia copia), sin esperar a que
-	// el hilo de flips lo saque de la cola tras Submit. Apagado: igual que antes.
-	const bool libre = RetardoAb::Switch("KYTY_FLIPLIBRE_AB") != 0;
-	auto has_request = [this, &cfg, index, libre] {
-		auto matches = [&cfg, index, libre](const auto& r) {
-			return r.cfg == &cfg && r.index == index &&
-			       !(libre && (r.state == RequestState::Ready || r.state == RequestState::Presenting));
-		};
+	auto has_request = [this, &cfg, index] {
+		auto matches = [&cfg, index](const auto& r) { return r.cfg == &cfg && r.index == index; };
 		return std::any_of(m_requests.begin(), m_requests.end(), matches);
 	};
 	while (has_request()) {
