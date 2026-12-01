@@ -921,6 +921,44 @@ void Choose(const std::string& ini, Settings* settings) {
 	SetAllThreads(settings->precompile_threads == "todos");
 }
 
+// (niebla2) The static store stamped without a translation feature this GPU uses (<id>.features: "made attempted"; the
+// game writes <id>.features-device with those of its GPU; 0x40, TranslatorFeatureUnfusedMad, is on every GPU, so it
+// counts before the game has run): out of date, the precompile makes the pipelines it changes. Only with a
+// kyty_shader_precompile.exe that knows the features (its --status prints "translation features"): an older one would
+// precompile without them, the store would stay without, and the precompile would be asked for at every start.
+#if defined(_WIN32)
+static bool TranslationFeaturesMissing(const std::string& status_text) {
+	constexpr uint32_t kEveryDevice = 0x40u; // (Translate.h TranslatorFeatureUnfusedMad)
+	if (StoreFile().empty()) return false;
+	const fs::path dir = g_setup.root / L"_PipelineCache" / L"static";
+	uint32_t made = 0, attempted = 0, device = 0;
+	{
+		std::ifstream stamp(dir / Wide(g_setup.id + ".features"));
+		if (stamp >> made) {
+			if (!(stamp >> attempted)) attempted = made;
+		}
+	}
+	{
+		std::ifstream wanted(dir / Wide(g_setup.id + ".features-device"));
+		if (!(wanted >> device)) device = 0;
+	}
+	const uint32_t missing = (kEveryDevice | device) & ~attempted;
+	if (missing == 0) return false;
+	if (status_text.find("translation features") == std::string::npos) {
+		std::printf("[port] precompile: the static store lacks translation features %#x, but kyty_shader_precompile.exe is "
+		            "older than this exe and would not make them: build it again (build-windows.cmd kyty_shader_precompile)\n",
+		            missing);
+		std::fflush(stdout);
+		return false;
+	}
+	std::printf("[port] precompile: the static store was made without translation features %#x (stamp %#x, this GPU %#x): "
+	            "the pipelines they change are made\n",
+	            missing, attempted, kEveryDevice | device);
+	std::fflush(stdout);
+	return true;
+}
+#endif
+
 bool CacheCurrent() {
 #if defined(_WIN32)
 	if (g_setup.refresh) g_setup.refresh(g_setup);
@@ -942,6 +980,7 @@ bool CacheCurrent() {
 	// (ds-pc-port48) No automatic precompile when recorded play grows (port45's RecordedPlayGrew re-ran it after every
 	// session): the warmup makes the recorded pipelines at start-up; a precompile the user starts takes the recordings in.
 	if (current && PlanOptionsChanged()) current = false; // (ds-pc-port48)
+	if (current && TranslationFeaturesMissing(text)) current = false; // (niebla2)
 	if (current) {
 		RememberHints(); // (for the next update: its hints compared by content)
 		RememberRecorded();

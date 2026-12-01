@@ -4810,6 +4810,22 @@ void PipelineCache::InitializeStaticCache(bool create) {
 			PipelineCacheLog("Translation features {:#x} off: the static pipeline store was made without them (precompile "
 			                 "again to use them)",
 			                 off);
+		// (niebla2) The features this GPU's translation would use, for the launcher (ds-precompile.cpp CacheCurrent): a store
+		// stamped without one is out of date there even when kyty_shader_precompile.exe is older than this exe and
+		// does not know it (its --status said "current": 0x40 stayed off and no precompile was offered).
+		{
+			auto wanted_path = StaticFeaturesPath();
+			wanted_path += "-device";
+			const auto      wanted = Translate::TranslatorDeviceFeatures();
+			std::ifstream   in(wanted_path);
+			uint32_t        saved  = 0;
+			if (!(in >> saved) || saved != wanted) {
+				in.close();
+				std::error_code dir_error;
+				std::filesystem::create_directories(wanted_path.parent_path(), dir_error);
+				std::ofstream(wanted_path, std::ios::trunc) << wanted << '\n';
+			}
+		}
 		// (niebla, chenxiao c3c8c0a7) The loading screen's fog: V_MAD/V_MAC_F32 unfused or not.
 		PipelineCacheLog("[niebla] V_MAD_F32 sin fusionar (niebla de la pantalla de carga): {}",
 		                 (Translate::TranslatorFeatureSet() & Translate::TranslatorFeatureUnfusedMad) != 0

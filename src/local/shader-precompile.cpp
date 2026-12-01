@@ -62,6 +62,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "loader/systemContent.h"
 #include "shader-hints.h"
 #include "static-seeds.h"
@@ -305,6 +306,9 @@ int main(int argc, char* argv[]) {
 	if (status) {
 		// (outdated: this GPU's and driver's, older than the seeds.)
 		const bool built = PipelineCache::StaticCacheCurrent(graphics, {});
+		// (niebla2) This tool's translation features for this GPU: the launcher knows by this line that the tool is as new
+		// as it (an older tool does not know the newer features, and its "current" leaves them off).
+		std::printf("translation features %#x\n", Libs::Graphics::ShaderRecompiler::Frontend::TranslatorDeviceFeatures());
 		std::printf("inputs %s\nstatic cache %s\n",
 		            PipelineCache::StaticInputsCurrent(graphics, options.seeds) ? "current" : "stale",
 		            !built                                                     ? "stale"
