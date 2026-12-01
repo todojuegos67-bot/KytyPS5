@@ -104,6 +104,8 @@ public:
 	// The guest frame number, 0 without a guest GPU (offline tools).
 	[[nodiscard]] uint64_t                  FrameNumber() const;
 	[[nodiscard]] VideoOut::VideoOutDriver& GetVideoOut() const;
+	// (flipserve) Null before InitializeGpu and after ShutdownGpu: a game thread that queued a GPU command wakes a flip wait.
+	[[nodiscard]] VideoOut::VideoOutDriver* VideoOutIfAny() const { return m_video_out; }
 
 	RenderMutex&        GetMutex() { return m_mutex; }
 	CommandScheduler&   GetCommandScheduler() { return m_command_scheduler; }

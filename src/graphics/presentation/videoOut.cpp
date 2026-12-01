@@ -229,7 +229,8 @@ public:
 	void WaitForSubmitSlot();
 	bool Flip(uint32_t micros, bool when_ready = false);
 	void GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out);
-	void Wait(VideoOutConfig& cfg, int index);
+	void Wait(VideoOutConfig& cfg, int index, bool (*pending)() = nullptr, void (*serve)() = nullptr);
+	void InterruptWait();
 
 private:
 	enum class RequestState { Reserved, Recording, Ready, Presenting };
@@ -255,6 +256,8 @@ private:
 	Common::CondVar      m_submit_cond_var;
 	Common::CondVar      m_submit_slot_cond_var;
 	Common::CondVar      m_done_cond_var;
+	// (flipserve) A Wait that runs guest commands is blocked or about to (InterruptWait wakes it).
+	std::atomic<bool>    m_serving_wait {false};
 	std::list<Request>   m_requests;
 	std::list<Request>   m_cpu_requests;
 	std::list<Request>   m_cancelled_requests;
@@ -1666,14 +1669,37 @@ DisplayedWaitStats g_displayed_wait; // under FlipQueue's m_mutex
 // GPU thread runs behind the game), so waiting for one never ended: the GPU thread waited for itself and the game froze
 // (at the Sony intro of Demon's Souls, about 1 boot in 3 on some builds). On the console a CPU flip is no work of the
 // GPU queue that waits.
-void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
+//
+// (flipserve, chenxiao 2face264) `pending` / `serve`: the guest commands queued for the GPU thread meanwhile run here, the
+// lock released. A game thread's unmap, map or readback fault waits for that thread, which sat here for the rest of the
+// frame. (The flag is set before the queue is looked at, and InterruptWait reads it after its command was queued: one of
+// the two sees the other; the queue is looked at again under the lock, which InterruptWait takes to signal.)
+void FlipQueue::Wait(VideoOutConfig& cfg, int index, bool (*pending)(), void (*serve)()) {
 	Common::LockGuard lock(m_mutex);
 
 	auto has_request = [this, &cfg, index] {
 		auto matches = [&cfg, index](const auto& r) { return r.cfg == &cfg && r.index == index; };
 		return std::any_of(m_requests.begin(), m_requests.end(), matches);
 	};
+	// (flipserve) Runs the queued guest commands, the lock released: true when it did (look at the request again).
+	auto served = [this, pending, serve] {
+		if (serve == nullptr) return false;
+		m_serving_wait.store(true, std::memory_order_seq_cst);
+		if (!pending()) return false;
+		m_mutex.Unlock();
+		serve();
+		m_mutex.Lock();
+		return true;
+	};
+	struct ServingOff {
+		std::atomic<bool>& flag;
+		bool               on;
+		~ServingOff() {
+			if (on) flag.store(false, std::memory_order_relaxed);
+		}
+	} serving_off {m_serving_wait, serve != nullptr};
 	while (has_request()) {
+		if (served()) continue;
 		const auto t0 = RetardoAb::On() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		m_done_cond_var.Wait(&m_mutex);
 		if (RetardoAb::On()) RetardoAb::g_flip_wait_ns.fetch_add(static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed); // (retardo-ab: WAIT_FLIP_DONE)
@@ -1713,6 +1739,7 @@ void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
 				timed_out = true;
 				break;
 			}
+			if (served()) continue; // (flipserve)
 			m_done_cond_var.WaitFor(&m_mutex, static_cast<uint32_t>(
 			                                      std::chrono::duration_cast<std::chrono::microseconds>(until - now).count()));
 		}
@@ -1731,6 +1758,13 @@ void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
 		s       = DisplayedWaitStats {.first_logged = s.first_logged};
 		s.start = now;
 	}
+}
+
+// (flipserve) From a thread that queued a guest command: wakes a flip wait that serves them (one load when none does).
+void FlipQueue::InterruptWait() {
+	if (!m_serving_wait.load(std::memory_order_seq_cst)) return;
+	Common::LockGuard lock(m_mutex);
+	m_done_cond_var.SignalAll();
 }
 
 // KYTY_FG_PACING (default on with frame generation, =0 off): below the flip floor (60, or SetDynamicFlipFps) the real
@@ -2392,12 +2426,16 @@ void VideoOutDriver::WaitForSubmitSlot() {
 	m_impl->GetFlipQueue().WaitForSubmitSlot();
 }
 
-void VideoOutDriver::WaitFlipDone(int handle, int index) {
+void VideoOutDriver::WaitFlipDone(int handle, int index, bool (*pending)(), void (*serve)()) {
 	auto* ctx = m_impl->Get(handle);
 	EXIT_IF(ctx == nullptr);
 
 	EXIT_NOT_IMPLEMENTED(!IsValidBufferIndex(index));
-	m_impl->GetFlipQueue().Wait(*ctx, index);
+	m_impl->GetFlipQueue().Wait(*ctx, index, pending, serve);
+}
+
+void VideoOutDriver::InterruptFlipWait() {
+	m_impl->GetFlipQueue().InterruptWait();
 }
 
 KYTY_SYSV_ABI int VideoOutGetFlipStatus(int handle, VideoOutFlipStatus* status) {
