@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -32,8 +33,10 @@ namespace RamEmu {
 
 inline bool On() {
 	static const bool on = [] {
+		// (ram-diag) Off by default (its walk and working-set queries are left out of render measurements);
+		// KYTY_RAM_DIAG=1 (the whole diagnosis) or KYTY_RAM_EMU=1 (the line alone) turn it on.
 		const char* v = std::getenv("KYTY_RAM_EMU");
-		return v == nullptr || v[0] != '0';
+		return RamDueno::Diag() || (v != nullptr && v[0] == '1');
 	}();
 	return on;
 }
@@ -114,7 +117,10 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 		if (next <= at) break;
 		at = next;
 	}
-	std::vector<PSAPI_WORKING_SET_EX_INFORMATION> e(4096);
+	// (ram-diag) 1024 pages a query and 1 ms between queries: the working-set lock the query takes is held a short
+	// moment each time (another thread's page fault or VirtualAlloc never waits behind a long query); the line's cost
+	// spreads over ~0.3 s of this lowest-priority thread instead of one 170 ms burst.
+	std::vector<PSAPI_WORKING_SET_EX_INFORMATION> e(1024);
 	uint64_t                                      guest_ram = 0;
 	const auto query = [&](std::vector<Sample>& samples, bool host) {
 		for (size_t at = 0; at < samples.size(); at += e.size()) {
@@ -129,7 +135,7 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 					if (host) allocs[samples[at + i].slot].ram += samples[at + i].weight;
 					else guest_ram += samples[at + i].weight;
 				}
-			SwitchToThread();
+			Sleep(1);
 		}
 		return true;
 	};
@@ -138,11 +144,38 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 	uint64_t small_n = 0, mid_n = 0, big_n = 0;
 	// (ram-dueno3) Owner of every allocation once; ReBAR views (video memory) out of the emulator's RAM; the 1-64 MiB
 	// class summed by owner.
+	// (ram-diag) Owner names: a registered label, or "new@<module>+0x<rva>" for a C++ new >= 1 MiB (its caller; the
+	// module's offset is the one Ghidra / the .pdb show).
+	static RamDueno::Snapshot snap;
+	snap.Take();
+	std::vector<std::string> owner_names(allocs.size());
 	std::vector<const char*> owners(allocs.size(), nullptr);
 	uint64_t                 rebar_ram = 0;
-	std::unordered_map<const char*, uint64_t> mid_by_owner;
-	for (size_t i = 0; i < allocs.size(); i++)
-		if (!allocs[i].heap && !allocs[i].exec) owners[i] = RamDueno::FindRange(allocs[i].base, allocs[i].commit);
+	std::unordered_map<std::string, uint64_t> mid_by_owner;
+	for (size_t i = 0; i < allocs.size(); i++) {
+		if (allocs[i].heap || allocs[i].exec) continue;
+		const RamDueno::Entry* x = snap.Find(allocs[i].base, allocs[i].commit);
+		if (x == nullptr) continue;
+		if (x->label != nullptr) owner_names[i] = x->label;
+		else {
+			HMODULE module = nullptr;
+			char    path[MAX_PATH] {};
+			if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			                       reinterpret_cast<LPCSTR>(x->caller), &module) != 0 &&
+			    GetModuleFileNameA(module, path, MAX_PATH) != 0) {
+				const char* name = std::strrchr(path, '\\');
+				char        buf[160];
+				std::snprintf(buf, sizeof(buf), "new@%s+0x%llx", name != nullptr ? name + 1 : path,
+				              static_cast<unsigned long long>(x->caller - reinterpret_cast<uint64_t>(module)));
+				owner_names[i] = buf;
+			} else {
+				char buf[64];
+				std::snprintf(buf, sizeof(buf), "new@0x%llx", static_cast<unsigned long long>(x->caller));
+				owner_names[i] = buf;
+			}
+		}
+		owners[i] = owner_names[i].c_str();
+	}
 	for (size_t i = 0; i < allocs.size(); i++) {
 		auto& a = allocs[i];
 		if (RamDueno::IsVram(owners[i])) {
@@ -150,7 +183,7 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 			a.ram = 0;
 			continue;
 		}
-		if (!a.heap && !a.exec && a.commit >= (uint64_t {1} << 20u) && a.commit < (uint64_t {64} << 20u)) mid_by_owner[owners[i]] += a.ram;
+		if (!a.heap && !a.exec && a.commit >= (uint64_t {1} << 20u) && a.commit < (uint64_t {64} << 20u)) mid_by_owner[owners[i] != nullptr ? owners[i] : "desconocido"] += a.ram;
 	}
 	for (const auto& a: allocs) {
 		host_ram += a.ram;
@@ -169,7 +202,7 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 	std::partial_sort(top.begin(), top.begin() + static_cast<std::ptrdiff_t>(k), top.end(),
 	                  [&](uint32_t x, uint32_t y) { return allocs[x].ram > allocs[y].ram; });
 	constexpr double MiB = 1024.0 * 1024.0;
-	char             text[3200];
+	char             text[4096];
 	int              used = std::snprintf(
         text, sizeof(text),
         "[ram-emu] 5 s, MiB en RAM (commit): juego %.0f (%.0f) | EMULADOR %.0f (%.0f) = monton C++ %.0f + codigo JIT/ejecutable %.0f "
@@ -194,9 +227,9 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 	                      rebar_ram / MiB);
 	{
 		std::vector<std::pair<uint64_t, const char*>> mids;
-		for (const auto& [o, r]: mid_by_owner) mids.emplace_back(r, o);
+		for (const auto& [o, r]: mid_by_owner) mids.emplace_back(r, o.c_str());
 		std::sort(mids.begin(), mids.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
-		for (size_t i = 0; i < mids.size() && i < 6 && used > 0 && used < static_cast<int>(sizeof(text)) - 96; i++)
+		for (size_t i = 0; i < mids.size() && i < 12 && used > 0 && used < static_cast<int>(sizeof(text)) - 96; i++)
 			used += std::snprintf(text + used, sizeof(text) - used, " %s %.0f", mids[i].second != nullptr ? mids[i].second : "desconocido",
 			                      mids[i].first / MiB);
 	}
