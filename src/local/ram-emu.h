@@ -206,8 +206,11 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 		if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0) {
 			if (is_guest(begin)) {
 				guest_commit += size;
-				for (uint64_t s = begin; s < begin + size && guest_samples.size() < (size_t {1} << 18u); s += uint64_t {1} << 20u)
-					guest_samples.push_back({s, std::min<uint64_t>(uint64_t {1} << 20u, begin + size - s), 0});
+				// (ram-diag3) One sample per 4 MiB (was 1 MiB) and per 256 KiB on the emulator's side (was 64 KiB): ~4x
+				// fewer working-set queries (log 101710: 249436+22767 samples a line), each one a hold of the
+				// working-set lock the render thread's page faults also take.
+				for (uint64_t s = begin; s < begin + size && guest_samples.size() < (size_t {1} << 16u); s += uint64_t {4} << 20u)
+					guest_samples.push_back({s, std::min<uint64_t>(uint64_t {4} << 20u, begin + size - s), 0});
 			} else {
 				const uint64_t base = reinterpret_cast<uint64_t>(info.AllocationBase);
 				if (LocalPlatform::IsRamBallast(base)) goto next_region; // (sim-ram3: the test's ballast)
@@ -232,8 +235,8 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 				Alloc& a = allocs[it->second];
 				a.commit += size;
 				if ((info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0) a.exec = true;
-				for (uint64_t s = begin; s < begin + size && host_samples.size() < (size_t {1} << 19u); s += 0x10000)
-					host_samples.push_back({s, std::min<uint64_t>(0x10000, begin + size - s), it->second});
+				for (uint64_t s = begin; s < begin + size && host_samples.size() < (size_t {1} << 18u); s += 0x40000)
+					host_samples.push_back({s, std::min<uint64_t>(0x40000, begin + size - s), it->second});
 			}
 		}
 	next_region: // (sim-ram3)
@@ -371,13 +374,14 @@ inline void Start() {
 	static bool started = false;
 	if (started) return;
 	started = true;
-	if (RamDueno::Diag()) {
-		RamGanchos::Install(); // (ram-diag2) before Vulkan and the driver load: their reservations are named from the start
-		std::printf("[ram-emu] KYTY_RAM_DIAG=1: ganchos de HeapAlloc/VirtualAlloc/NtAllocateVirtualMemory %s (%d importaciones; "
-		            "KYTY_RAM_GANCHOS=0 los quita); bloques >=64 MiB sin dueno del emulador detallados en [ram-emu-bloque]\n",
-		            RamGanchos::g_on ? "puestos" : "QUITADOS", RamGanchos::g_patched.load());
-		std::fflush(stdout);
-	}
+	// (ram-diag2/3) Before Vulkan and the driver load (their reservations are named from the start); only with
+	// KYTY_RAM_GANCHOS=1, never with KYTY_RAM_DIAG=1 alone (ram-ganchos.h).
+	RamGanchos::Install();
+	std::printf("[ram-emu] ganchos de HeapAlloc/VirtualAlloc/NtAllocateVirtualMemory: %s (%d importaciones; solo con "
+	            "KYTY_RAM_GANCHOS=1, modo aparte que no sirve para medir el render)%s\n",
+	            RamGanchos::g_on ? "PUESTOS" : "no", RamGanchos::g_patched.load(),
+	            RamDueno::Diag() ? "; bloques >=64 MiB sin dueno del emulador en [ram-emu-bloque]" : "");
+	std::fflush(stdout);
 	std::thread([] {
 		SetThreadDescription(GetCurrentThread(), L"Kyty.RamEmu");
 		(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);

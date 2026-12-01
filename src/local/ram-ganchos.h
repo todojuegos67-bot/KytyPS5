@@ -10,7 +10,10 @@
 // Modules loaded later (the driver at vkCreateInstance) are patched when the loader announces them
 // (LdrRegisterDllNotification, after their imports are bound) and again at every "[ram-emu]" line. A slot is patched only
 // while it still holds the system function (another hook of the emulator in the same slot is left alone).
-// KYTY_RAM_GANCHOS=0 leaves the hooks out (the rest of the diagnosis still runs).
+// (ram-diag3) Only with KYTY_RAM_GANCHOS=1 (a mode of its own, RAM-DUENOS.cmd): KYTY_RAM_DIAG=1 alone leaves them out,
+// so a render measurement with the RAM line never carries them (log 101710: base 14.4 ms against 13.6). The exe's own
+// slots are never patched: the guardian (memory.cpp, KYTY_GUARDIAN) keeps its set of reservations through them and
+// patches only slots that still hold the system function (in log 101710 these hooks, put first, took them from it).
 // Not seen: memory the kernel maps into the process on its own (the GPU driver's system-memory allocations made through
 // D3DKMT); "[ram-emu-bloque]" tells those apart with VirtualQuery and the working-set flags (Locked).
 #include <windows.h>
@@ -95,7 +98,7 @@ inline int     g_target_n = 0;
 inline HMODULE g_system[3] {};
 
 inline void PatchModule(HMODULE module) {
-	if (module == nullptr || module == g_system[0] || module == g_system[1] || module == g_system[2]) return;
+	if (module == nullptr || module == g_system[0] || module == g_system[1] || module == g_system[2] || module == GetModuleHandleW(nullptr)) return;
 	auto* base = reinterpret_cast<uint8_t*>(module);
 	auto* dos  = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
 	if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
@@ -150,7 +153,7 @@ inline void Install() {
 	static bool done = false;
 	if (done) return;
 	done = true;
-	if (const char* v = std::getenv("KYTY_RAM_GANCHOS"); v != nullptr && v[0] == '0') return;
+	if (const char* v = std::getenv("KYTY_RAM_GANCHOS"); v == nullptr || v[0] != '1') return;
 	g_system[0] = GetModuleHandleW(L"ntdll.dll");
 	g_system[1] = GetModuleHandleW(L"kernel32.dll");
 	g_system[2] = GetModuleHandleW(L"KernelBase.dll");
