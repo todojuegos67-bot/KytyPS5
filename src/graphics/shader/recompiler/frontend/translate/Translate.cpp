@@ -49,6 +49,7 @@ uint32_t TranslatorFeatureSet() {
 	static const int lane_wide    = forced("KYTY_LANE_LOCAL_WIDE");
 	static const int interlock    = forced("KYTY_PIXEL_INTERLOCK");
 	static const int sat_nan0     = forced("KYTY_SATURATE_NAN0");
+	static const int unfused_mad  = forced("KYTY_UNFUSED_MAD");
 	const auto       stored       = g_translator_features.load(std::memory_order_relaxed);
 	const auto       device       = g_device_features.load(std::memory_order_relaxed);
 	auto             features     = (stored & device) | g_device_required.load(std::memory_order_relaxed);
@@ -60,6 +61,7 @@ uint32_t TranslatorFeatureSet() {
 	apply(min_max, TranslatorFeatureNativeFloatMinMax);
 	apply(lane_wide, TranslatorFeatureLaneLocalWide);
 	apply(sat_nan0, TranslatorFeatureSaturateNanZero);
+	apply(unfused_mad, TranslatorFeatureUnfusedMad);
 	// (fmt-amd) KYTY_FMT_AMD_SIM=1: the translation only AMD GPUs get (vulkanWindow.cpp), on any GPU (local/fmt-amd.h).
 	static const bool fmt_amd_sim = [] {
 		const char* value = std::getenv("KYTY_FMT_AMD_SIM");

@@ -847,6 +847,8 @@ struct Program: ResourcePlan {
 	bool                          native_float_min_max = false;
 	// Saturate as NClamp, NaN -> 0 (Frontend::TranslatorFeatureSaturateNanZero).
 	bool                          saturate_nan_zero = false;
+	// (niebla, chenxiao c3c8c0a7) V_MAD/V_MAC/V_MADMK/V_MADAK_F32 (FPMad32) unfused (Frontend::TranslatorFeatureUnfusedMad).
+	bool                          unfused_mad = false;
 
 	std::optional<SpirvRequirements> spirv_requirements;
 };

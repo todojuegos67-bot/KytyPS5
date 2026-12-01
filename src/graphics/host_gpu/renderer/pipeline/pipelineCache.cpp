@@ -614,8 +614,11 @@ static constexpr uint32_t SpirvTranslatorVersion = 1;
 
 // Everything the translation of a program depends on besides its inputs (SpirvDiskStore's identity).
 static std::string SpirvDiskIdentity(const std::string& prefetch_identity) {
+	// (niebla) The features the translation uses (the static store's stamp, KYTY_* overrides), not the device's: those
+	// a store made without stays without until its precompile, after which the translations on disk would be the old ones
+	// (fused multiply-adds) and miss the new store's pipelines (compiled in play).
 	std::string id = fmt::format("tr{}|{}|{:08x}|{}", SpirvTranslatorVersion, prefetch_identity,
-	                             ShaderRecompiler::Frontend::TranslatorDeviceFeatures(), ShaderRecompiler::IR::PortableShaders() ? 1 : 0);
+	                             ShaderRecompiler::Frontend::TranslatorFeatureSet(), ShaderRecompiler::IR::PortableShaders() ? 1 : 0);
 	// (The translator's own switches: graphics/shader reads these.)
 	for (const char* name: {"KYTY_LANE_LOCAL", "KYTY_LANE_LOCAL_COOP_RANGE", "KYTY_LANE_LOCAL_COOP_SKIP", "KYTY_LANE_LOCAL_UNIFORM_LOADS",
 	                        "KYTY_PORTABLE_SHADERS", "KYTY_PS_WAVE_OR", "KYTY_SHADOW_FILTER", "KYTY_SHADOW_FILTER_RADIUS",
@@ -4807,6 +4810,13 @@ void PipelineCache::InitializeStaticCache(bool create) {
 			PipelineCacheLog("Translation features {:#x} off: the static pipeline store was made without them (precompile "
 			                 "again to use them)",
 			                 off);
+		// (niebla, chenxiao c3c8c0a7) The loading screen's fog: V_MAD/V_MAC_F32 unfused or not.
+		PipelineCacheLog("[niebla] V_MAD_F32 sin fusionar (niebla de la pantalla de carga): {}",
+		                 (Translate::TranslatorFeatureSet() & Translate::TranslatorFeatureUnfusedMad) != 0
+		                     ? "ACTIVO"
+		                     : std::getenv("KYTY_UNFUSED_MAD") != nullptr
+		                           ? "apagado (KYTY_UNFUSED_MAD=0)"
+		                           : "apagado (cache de shaders anterior: precompila para activarlo)");
 	}
 #endif
 	// KYTY_STATIC_PIPELINE_CACHE=0: without it (first-encounter comparisons).
