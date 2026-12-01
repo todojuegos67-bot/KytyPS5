@@ -35,7 +35,7 @@ inline bool On() {
 	static const bool on = [] {
 		const char* a  = std::getenv("KYTY_ONLINE");
 		const char* b  = std::getenv("KYTY_INVOCAR");
-		const bool  ok = a != nullptr && a[0] == '1' && b != nullptr && b[0] == '1';
+		const bool  ok = a != nullptr && a[0] == '1' && (b == nullptr || b[0] != '0'); // (release1) on by default online
 		// (niebla2) said once, at the first file read: whether the walls will be opened at all
 		std::printf("[niebla] %s (KYTY_ONLINE=%s, KYTY_INVOCAR=%s): scripts de mapa leidos por read/pread y por AMPR\n",
 		            ok ? "activo" : "apagado", a != nullptr ? a : "-", b != nullptr ? b : "-");

@@ -524,8 +524,8 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 
 bool Enabled() {
 	static const bool on = [] {
-		const char* v = std::getenv("KYTY_INVOCAR");
-		return v != nullptr && v[0] == '1';
+		const char* v = std::getenv("KYTY_INVOCAR"); // (release1) on by default online; KYTY_INVOCAR=0 turns it off
+		return v == nullptr || v[0] != '0';
 	}();
 	return on && g_saved.multiplayer && !g_saved.online_name.empty() && !g_saved.online_password.empty();
 }

@@ -3860,7 +3860,7 @@ static bool HttpExchangeTwice(const std::string& method, const std::string& url,
 // commands. Never the account calls (their body has the password) nor the port's own /kyty/ calls.
 static bool InvocarCaptura(const std::string& url) {
 	static const bool on = [] {
-		const char* v = std::getenv("KYTY_INVOCAR");
+		const char* v = std::getenv("KYTY_INVOCAR_LOG"); // (release1) a heavy capture: only on request now
 		return v != nullptr && v[0] == '1';
 	}();
 	if (!on || url.find("/cuenta/") != std::string::npos || url.find("/kyty/") != std::string::npos) return false;

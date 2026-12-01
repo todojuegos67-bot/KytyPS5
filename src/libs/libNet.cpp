@@ -1884,7 +1884,7 @@ void PushLoop() {
 				e.from_online_id = i < names.size() ? names[i] : "";
 				g_events.push_back(e);
 				std::printf("Online: push %s (%s) de %s\n", e.data_type.c_str(), e.service.c_str(), e.from_online_id.c_str());
-				if (const char* inv = std::getenv("KYTY_INVOCAR"); inv != nullptr && inv[0] == '1') // (invocar2) the capture
+				if (const char* inv = std::getenv("KYTY_INVOCAR_LOG"); inv != nullptr && inv[0] == '1') // (invocar2, release1) the capture, on request
 					std::printf("[invocar] red push %s de %s: %s\n", e.data_type.c_str(), e.from_online_id.c_str(), e.data.substr(0, 4000).c_str());
 				std::fflush(stdout);
 			}
