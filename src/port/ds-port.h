@@ -39,6 +39,11 @@ void RequestRestart(bool to_launcher = false);
 void RequestQuit();
 // (11-09) When the game was started from the launcher: opens the launcher again in a new process (the game's end).
 void ReturnToLauncher();
+// (jugar-motivo) The game's first presented frame (ds-menu.cpp Presented): logs\last-game.txt says it reached the game.
+void NoteFirstFrame();
+// (jugar-motivo) Why the previous game ended without reaching the game (exit code, how, the log's fatal / last line):
+// shown in the launcher (a panel at its bottom-left) and kept in the log. Empty: nothing shown.
+void SetLauncherNotice(const std::string& text);
 // (10-27b) The launcher-style start menu, before the game (its own window, the F1 menu's pages full screen over
 // fondo-souls.jpg, with Jugar / Actualizar version / Volver a la version anterior / Salir; the static shader precompile
 // with its progress bar). `settings` gets what was chosen (saved to settings.ini). False: Salir.
