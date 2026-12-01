@@ -159,11 +159,21 @@ struct Snapshot {
 		Lock().clear(std::memory_order_release);
 		ring(KindNew);
 	}
-	// Owner of [base, base + size): the entry with most bytes inside it (the later in the order above wins a tie).
+	// Owner of the allocation at 'base' (its AllocationBase) with 'size' committed: the entry with most bytes inside it
+	// (the later in the order above wins a tie).
+	// (ram-diag3, log 101710) A ring entry names only the allocation it made, not any range it once covered: a
+	// reservation only the allocation with its own base, a heap block or C++ new (>= 1 MiB: its own VirtualAlloc'd
+	// block, the pointer a header past its base) only the allocation that holds its pointer within 64 KiB of the base.
+	// Before, the 64 GiB frame-generation hole ReserveGuestRegions reserves and releases (exe+0x3033ea) named every
+	// later block inside it (1789 MiB of "1-64 MiB" called virtual@exe+0x3033ea).
 	const Entry* Find(uint64_t base, uint64_t size) const {
 		const Entry* best  = nullptr;
 		uint64_t     bytes = 0;
 		for (const auto& x: e) {
+			if (x.label == nullptr) {
+				const bool own = x.kind == KindVirtual ? x.base == base : x.base >= base && x.base < base + 0x10000;
+				if (!own) continue;
+			}
 			const uint64_t b = x.base > base ? x.base : base;
 			const uint64_t f = x.base + x.size < base + size ? x.base + x.size : base + size;
 			if (f > b && f - b >= bytes) bytes = f - b, best = &x;
