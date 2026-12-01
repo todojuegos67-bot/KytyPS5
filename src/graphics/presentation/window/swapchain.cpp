@@ -1,3 +1,6 @@
+#include "local/retardo-ab.h"
+#include <algorithm>
+#include <cstdlib>
 #include "local/port-live.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -107,6 +110,16 @@ public:
 			EXIT("prepared-frame pool was initialized twice\n");
 		}
 		m_format = format;
+		// (KYTY_MARCOS_EXTRA=N, 1..4) N frames more in the prepared-frame pool: the render thread's flip preparation
+		// waited in Acquire for a free one while the presenter still held them (flip->present ~6 ms). With KYTY_CONVAR_AB
+		// they are used only in the windows with KYTY_MARCOS_AB=1. Off: as before.
+		m_base_count = count;
+		m_extra      = MarcosExtra();
+		count += m_extra;
+		if (m_extra != 0) {
+			std::printf("[marcos] KYTY_MARCOS_EXTRA=%u: %u frames preparados (base %u)\n", m_extra, count, m_base_count);
+			std::fflush(stdout);
+		}
 		m_frames.reserve(count);
 		for (uint32_t i = 0; i < count; i++) {
 			auto frame = std::make_unique<Presenter::Frame>();
@@ -137,13 +150,19 @@ public:
 		if (m_frames.empty()) {
 			EXIT("prepared-frame pool was used before swapchain initialization\n");
 		}
-		while (m_free.empty()) {
+		const auto wait_t0 = std::chrono::steady_clock::now();
+		bool       waited  = false;
+		while (m_free.empty() || OverBase()) {
+			waited = true;
 			if (!wait) {
 				m_mutex.Unlock();
 				return nullptr;
 			}
 			m_available.Wait(&m_mutex);
 		}
+		if (waited && RetardoAb::On())
+			RetardoAb::g_pool_wait_ns.fetch_add(static_cast<uint64_t>((std::chrono::steady_clock::now() - wait_t0).count()),
+			                                    std::memory_order_relaxed); // (retardo-ab: espera de frame preparado libre)
 		auto* frame = m_free.front();
 		m_free.pop_front();
 		if (frame->busy) {
@@ -154,6 +173,7 @@ public:
 		}
 		frame->busy         = true;
 		frame->reusing_last = false;
+		++m_in_use;
 		m_mutex.Unlock();
 
 		WaitForFrame(*frame);
@@ -176,6 +196,7 @@ public:
 		m_last_frame        = nullptr;
 		frame->busy         = true;
 		frame->reusing_last = true;
+		++m_in_use;
 		m_mutex.Unlock();
 
 		WaitForFrame(*frame);
@@ -199,6 +220,7 @@ public:
 		}
 		frame->busy         = false;
 		frame->reusing_last = false;
+		if (m_in_use != 0) --m_in_use;
 		if (make_last) {
 			m_last_frame = frame;
 		}
@@ -208,6 +230,17 @@ public:
 
 private:
 	void WaitForFrame(Presenter::Frame& frame) { m_scheduler.Wait(frame.present_tick); }
+	static uint32_t MarcosExtra() {
+		const char* v = std::getenv("KYTY_MARCOS_EXTRA");
+		return v != nullptr ? static_cast<uint32_t>(std::clamp(std::atoi(v), 0, 4)) : 0u;
+	}
+	// (marcos) The extra frames only in KYTY_MARCOS_AB=1 windows when KYTY_CONVAR_AB is on. Under m_mutex.
+	[[nodiscard]] bool OverBase() const {
+		if (m_extra == 0 || m_in_use < m_base_count) return false;
+		static const bool ab = std::getenv("KYTY_CONVAR_AB") != nullptr;
+		return ab && RetardoAb::Switch("KYTY_MARCOS_AB") == 0;
+	}
+	uint32_t m_base_count = 0, m_extra = 0, m_in_use = 0;
 
 	WindowContext&                                 m_window;
 	CommandScheduler&                              m_scheduler;

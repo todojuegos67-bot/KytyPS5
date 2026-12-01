@@ -73,7 +73,7 @@ namespace RetardoAb {
 inline std::atomic<uint64_t> g_hits_cur {0}, g_hits_last {0}, g_injected_ns {0};
 inline std::atomic<uint64_t> g_game_cur {0}, g_game_last {0};
 // Esperas del hilo de render en la cola de flips (videoOut.cpp): WAIT_FLIP_DONE (FlipQueue::Wait) y hueco de envio.
-inline std::atomic<uint64_t> g_flip_wait_ns {0}, g_slot_wait_ns {0};
+inline std::atomic<uint64_t> g_flip_wait_ns {0}, g_slot_wait_ns {0}, g_pool_wait_ns {0}; // (+ frame preparado libre, swapchain.cpp)
 
 inline void Spin(int64_t ns) {
 	if (ns <= 0) return;
@@ -103,10 +103,11 @@ inline void OnGameTick() {
 
 struct Acc {
 	uint64_t frames = 0;
-	double   frame_ms = 0, busy_ms = 0, inj_ms = 0, flipw_ms = 0, slotw_ms = 0;
+	double   frame_ms = 0, busy_ms = 0, inj_ms = 0, flipw_ms = 0, slotw_ms = 0, poolw_ms = 0;
 };
 constexpr int Codes = 64;
 inline Acc g_acc[Codes];
+inline Acc g_win[16]; // (por ventana de KYTY_CONVAR_AB, para los interruptores KYTY_*_AB sin codigo de retardo)
 
 inline const char* CodeName(int c) {
 	static const char* d[] = {"d-busqueda", "d-evaluar", "d-set", "d-buffers", "d-BDA", "d-bloques",
@@ -124,15 +125,22 @@ inline void Report(const char* why) {
 	const Acc& b = g_acc[0];
 	if (b.frames == 0) return;
 	const double bf = b.frame_ms / b.frames, bb = b.busy_ms / b.frames;
-	std::printf("[retardo-ab] %s: BASE %llu fot fotograma %.3f ms ocupado %.3f ms espera WAIT_FLIP_DONE %.3f ms hueco-flip %.3f ms |", why,
-	            static_cast<unsigned long long>(b.frames), bf, bb, b.flipw_ms / b.frames, b.slotw_ms / b.frames);
+	std::printf("[retardo-ab] %s: BASE %llu fot fotograma %.3f ms ocupado %.3f ms espera WAIT_FLIP_DONE %.3f ms hueco-flip %.3f ms frame-preparado %.3f ms |", why,
+	            static_cast<unsigned long long>(b.frames), bf, bb, b.flipw_ms / b.frames, b.slotw_ms / b.frames, b.poolw_ms / b.frames);
 	for (int c = 1; c < Codes; ++c) {
 		const Acc& a = g_acc[c];
 		if (a.frames == 0) continue;
 		const double f = a.frame_ms / a.frames, o = a.busy_ms / a.frames, inj = a.inj_ms / a.frames;
-		std::printf(" %s: %llu fot fot %.3f ocup %.3f metido %.0f us PENDIENTE fot %.2f ocup %.2f |", CodeName(c),
+		std::printf(" %s: %llu fot fot %.3f ocup %.3f metido %.0f us PENDIENTE fot %.2f ocup %.2f frame-preparado %.3f |", CodeName(c),
 		            static_cast<unsigned long long>(a.frames), f, o, inj * 1000.0, inj > 0 ? (f - bf) / inj : 0.0,
-		            inj > 0 ? (o - bb) / inj : 0.0);
+		            inj > 0 ? (o - bb) / inj : 0.0, a.poolw_ms / a.frames);
+	}
+	std::printf(" por ventana:");
+	for (int w = 0; w < 16; ++w) {
+		const Acc& a = g_win[w];
+		if (a.frames == 0) continue;
+		std::printf(" V%d %llu fot fot %.3f ocup %.3f frame-preparado %.3f flip %.3f;", w, static_cast<unsigned long long>(a.frames),
+		            a.frame_ms / a.frames, a.busy_ms / a.frames, a.poolw_ms / a.frames, a.flipw_ms / a.frames);
 	}
 	std::printf("\n");
 	std::fflush(stdout);
@@ -150,6 +158,7 @@ inline void OnFlip(int side, int asiento, int64_t flip_ns, int64_t idle_ns) {
 	const uint64_t inj = g_injected_ns.exchange(0, std::memory_order_relaxed);
 	const uint64_t fw  = g_flip_wait_ns.exchange(0, std::memory_order_relaxed);
 	const uint64_t sw  = g_slot_wait_ns.exchange(0, std::memory_order_relaxed);
+	const uint64_t pw  = g_pool_wait_ns.exchange(0, std::memory_order_relaxed);
 	const double   frame_ms = last_flip != 0 ? static_cast<double>(flip_ns - last_flip) / 1e6 : 0.0;
 	const double   idle_ms  = last_idle != 0 ? static_cast<double>(idle_ns - last_idle) / 1e6 : 0.0;
 	last_flip = flip_ns;
@@ -165,6 +174,15 @@ inline void OnFlip(int side, int asiento, int64_t flip_ns, int64_t idle_ns) {
 		a.inj_ms += static_cast<double>(inj) / 1e6;
 		a.flipw_ms += static_cast<double>(fw) / 1e6;
 		a.slotw_ms += static_cast<double>(sw) / 1e6;
+		a.poolw_ms += static_cast<double>(pw) / 1e6;
+	}
+	if (count && side - 3 < 16) {
+		Acc& w = g_win[side - 3];
+		++w.frames;
+		w.frame_ms += frame_ms;
+		w.busy_ms += frame_ms - idle_ms;
+		w.poolw_ms += static_cast<double>(pw) / 1e6;
+		w.flipw_ms += static_cast<double>(fw) / 1e6;
 	}
 	if (last_report == 0) last_report = flip_ns;
 	if (flip_ns - last_report >= 30'000'000'000ll) {
