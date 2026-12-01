@@ -29,6 +29,9 @@ namespace Libs::LibKernel::Memory {
 void RaizWbGpuOwned(uint64_t vaddr, uint64_t size) noexcept;
 // The emulator wrote [vaddr, vaddr + size): its write-watch bits are not the game's.
 void RaizWbEmulatorWrote(uint64_t vaddr, uint64_t size) noexcept;
+// (vigila-gpu, KYTY_VIGILA_GPU_AB=1) The trackers made [vaddr, vaddr + size) GPU-owned (after the change): its write
+// watch reset there, once an emulator write's reset was skipped (pages not GPU-owned then). Nothing otherwise.
+void RaizWbGpuTook(uint64_t vaddr, uint64_t size) noexcept;
 // A game write found where it should have faulted (`where`: the path that found it); the page is marked.
 void RaizWbNoteGameWrote(uint64_t page, const char* where) noexcept;
 // The pages of [vaddr, vaddr + size) the game wrote since they became GPU-owned (write watch or marks), sorted.
