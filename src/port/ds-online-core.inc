@@ -985,11 +985,17 @@ struct Server {
 		}
 		{ // (duelo2) the duels' top 5 by wins (and defeats)
 			std::vector<std::pair<long long, std::string>> dl;
+			const auto derr = [this](const std::string& n) { const J* d = duelos.Get(n); return d && d->Get("d") ? d->Get("d")->AsInt() : 0; };
 			for (const auto& [n, v]: duelos.o) dl.push_back({v.Get("v") ? v.Get("v")->AsInt() : 0, n});
-			std::sort(dl.begin(), dl.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+			// (duelo5) by wins, then fewer defeats, then name; players with only defeats too
+			std::sort(dl.begin(), dl.end(), [&](const auto& a, const auto& b) {
+				if (a.first != b.first) return a.first > b.first;
+				const long long da = derr(a.second), db = derr(b.second);
+				return da != db ? da < db : a.second < b.second;
+			});
 			J dt = J::Arr();
 			for (size_t i2 = 0; i2 < dl.size() && i2 < 5; i2++) {
-				if (dl[i2].first <= 0) break;
+				if (dl[i2].first <= 0 && derr(dl[i2].second) <= 0) continue;
 				J e = J::Obj();
 				e.Set("puesto", J::Int(static_cast<long long>(i2 + 1)));
 				e.Set("nombre", J::Str(dl[i2].second));

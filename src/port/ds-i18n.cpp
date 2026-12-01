@@ -910,6 +910,7 @@ const Row kRows[] = {
 	{{"vict.", "wins", "vit.", "vict.", "vitt.", "Siege"}}, // (duelo2)
 	{{"derr.", "losses", "derr.", "d\xC3\xA9" "f.", "sconf.", "Niederl."}},
 	{{"victorias", "wins", "vit\xC3\xB3rias", "victoires", "vittorie", "Siege"}},
+	{{"ONLINE", "ONLINE", "ONLINE", "EN LIGNE", "ONLINE", "ONLINE"}}, // (online-plegable1)
 	{{"Duelos", "Duels", "Duelos", "Duels", "Duelli", "Duelle"}},
 	{{"\xC2\xA1VICTORIA EN DUELO!", "DUEL VICTORY!", "VIT\xC3\x93RIA NO DUELO!", "VICTOIRE EN DUEL !", "VITTORIA IN DUELLO!", "DUELLSIEG!"}},
 	{{"HAS PERDIDO", "YOU LOST", "VOC\xC3\x8A PERDEU", "VOUS AVEZ PERDU", "HAI PERSO", "DU HAST VERLOREN"}}, // (perder1)
