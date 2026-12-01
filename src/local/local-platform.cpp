@@ -3955,8 +3955,9 @@ static void* KytyNew(size_t size, void* caller, bool nothrow) {
 	}
 	for (;;) {
 		if (void* memory = std::malloc(size != 0 ? size : 1); memory != nullptr) {
-			// (ram-diag, KYTY_RAM_DIAG=1) A block of 1 MiB or more noted with its caller (lock-free ring, ram-dueno.h).
-			if (size >= (size_t {1} << 20u) && RamDueno::Diag())
+			// (ram-diag) A block of 1 MiB or more noted with its caller, always (lock-free ring, ram-dueno.h: one atomic
+			// add and four stores, only for these rare big blocks), so the ones made at start are named too.
+			if (size >= (size_t {1} << 20u))
 				RamDueno::AddNew(reinterpret_cast<uint64_t>(memory), size, reinterpret_cast<uint64_t>(caller));
 			return memory;
 		}
