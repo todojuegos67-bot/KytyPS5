@@ -54,6 +54,7 @@
 #include "local/buffercache-par.h"
 #include "local/tej-lag.h"
 #include "local/tej-linea.h"
+#include "local/ab-interruptores.h" // (nativo-ab: KYTY_TEJ_AB en ventanas de KYTY_CONVAR_AB)
 #include "local/tej-coser.h" // (tej-coser: KYTY_TEJ=3 etapa 1, solo mide)
 #include "local/tej-pre.h"   // (tej-cose B2)
 #include "local/tej-epoca.h" // (tej-cheque: F2p por epocas en el render)

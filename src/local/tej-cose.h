@@ -74,6 +74,11 @@ inline bool              g_sewn_dcb = false;
 
 [[nodiscard]] inline bool Enabled() {
 	if (!TejCoser::Wanted4() || g_off.load(std::memory_order_relaxed)) return false;
+	// (nativo-ab) Con KYTY_CONVAR_AB que nombra KYTY_TEJ_AB, el cose solo en sus ventanas (KYTY_TEJ_AB=1); las bases
+	// llevan la sombra trabajando igual pero el render traduce todo por su camino: delta = solo lo que quita el cose.
+	static std::atomic<int>* ab = nullptr;
+	if (ab == nullptr && AbInterruptores::g_ready.load(std::memory_order_acquire)) ab = AbInterruptores::Slot("KYTY_TEJ_AB");
+	if (ab != nullptr && ab != &AbInterruptores::g_zero) return ab->load(std::memory_order_relaxed) != 0;
 	return Tej::Mode() == 1 || Tej::g_ab_on.load(std::memory_order_relaxed);
 }
 
