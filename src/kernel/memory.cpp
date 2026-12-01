@@ -1,4 +1,5 @@
 #include "local/espera-giro.h" // (espera-giro)
+#include "local/vigila-ab.h"   // (vigila-ab)
 #include "kernel/memory.h"
 #include "local-platform.h"
 #include "live-census.h"
@@ -376,6 +377,45 @@ static uint32_t g_test_backing_store_unmaps_before_failure = UINT32_MAX;
 // (ram15, KYTY_NATIVE_TEXTURE_OFFLOAD) Called first by every window over guest memory (NativeGuardedAccess in the .inc):
 // the texture offload gives back the dropped bytes a window would read (SetNativeWindowHook).
 static std::atomic<native_window_hook_t> g_native_window_hook {nullptr};
+
+#if defined(_WIN32)
+// (vigila-ab, KYTY_VIGILA_DEDUP_AB=1) WriteBacking's own reset skipped when the windows inside it (same thread, nothing
+// else of the emulator's written in between: the scope is this thread's) already reset all its pages.
+struct VigilaDedupScope {
+	uint64_t begin = 0, end = 0;
+	struct Run {
+		uint64_t begin, end;
+	} runs[8] {};
+	int      count  = 0;
+	bool     active = false;
+	bool     broken = false; // (more runs than kept: not trusted)
+};
+thread_local VigilaDedupScope t_vigila_dedup;
+std::atomic<uint64_t>         g_vigila_dedup_skipped {0}, g_vigila_dedup_done {0};
+// Called by the window path right after its write (memoryAddressSpace.inc), the only reset that follows a write.
+inline void VigilaDedupNote(uint64_t begin, uint64_t end) {
+	auto& s = t_vigila_dedup;
+	if (!s.active || end <= s.begin || begin >= s.end) return;
+	if (s.count >= 8) {
+		s.broken = true;
+		return;
+	}
+	s.runs[s.count] = {begin, end};
+	++s.count;
+}
+// Every page of [s.begin, s.end) reset by a run noted (runs merged in order of address).
+inline bool VigilaDedupCovered() {
+	auto& s = t_vigila_dedup;
+	if (s.broken || s.count == 0) return false;
+	std::sort(s.runs, s.runs + s.count, [](const VigilaDedupScope::Run& a, const VigilaDedupScope::Run& b) { return a.begin < b.begin; });
+	uint64_t at = s.begin;
+	for (int i = 0; i < s.count && at < s.end; ++i) {
+		if (s.runs[i].begin > at) return false;
+		at = std::max(at, s.runs[i].end);
+	}
+	return at >= s.end;
+}
+#endif
 
 #include "memoryAddressSpace.inc"
 
@@ -1554,6 +1594,73 @@ bool NativeOffloadOpen(uint64_t vaddr, uint64_t size, bool write) {
 #endif
 }
 
+#if defined(_WIN32)
+// (vigila-ab, KYTY_VIGILA_ASIG_AB=1) Windows allocations seen by the slow paths below: [AllocationBase, end of a region
+// of it). A write-watch call takes one allocation's pages; a range split by these is one call per allocation instead of a
+// refused call over the whole range plus a VirtualQuery and a call per region (Raiz's protections cut an allocation into
+// many regions). A stale entry only makes its call fail (Windows refuses a range over two allocations, or not committed
+// with MEM_WRITE_WATCH, whole): forgotten, and the caller takes the slow path as before.
+namespace VigilaAsig {
+std::shared_mutex                    g_mutex;
+std::map<uint64_t, uint64_t>         g_spans; // base -> end (known so far)
+std::atomic<uint64_t>                g_hits {0}, g_misses {0}, g_stale {0};
+inline void Learn(const MEMORY_BASIC_INFORMATION& info) {
+	if (info.State != MEM_COMMIT || info.Type != MEM_PRIVATE || info.AllocationBase == nullptr) return;
+	const uint64_t base = reinterpret_cast<uint64_t>(info.AllocationBase);
+	const uint64_t end  = reinterpret_cast<uint64_t>(info.BaseAddress) + static_cast<uint64_t>(info.RegionSize);
+	if (end <= base) return;
+	std::unique_lock lock(g_mutex);
+	if (g_spans.size() >= 65536) g_spans.clear();
+	auto& known = g_spans[base];
+	if (known < end) known = end;
+}
+inline void Forget(uint64_t base) {
+	std::unique_lock lock(g_mutex);
+	g_spans.erase(base);
+	g_stale.fetch_add(1, std::memory_order_relaxed);
+}
+// [begin, end) cut by the known allocations (up to Max pieces: base, from, to); false: a part of it is not known.
+constexpr int Max = 16;
+struct Piece {
+	uint64_t base, from, to;
+};
+inline bool Split(uint64_t begin, uint64_t end, Piece* out, int* count) {
+	*count = 0;
+	std::shared_lock lock(g_mutex);
+	for (uint64_t at = begin; at < end;) {
+		auto it = g_spans.upper_bound(at);
+		if (it == g_spans.begin()) return false;
+		--it;
+		if (it->second <= at || *count >= Max) return false;
+		const uint64_t to = std::min(end, it->second);
+		out[(*count)++]   = {it->first, at, to};
+		at                = to;
+	}
+	return *count != 0;
+}
+// call(from, to) -> bool (done) for each piece; false: not known or a call refused (the caller does it all as before).
+template <typename F>
+bool Each(uint64_t begin, uint64_t end, F&& call) {
+	if (!VigilaAb::Asig()) return false;
+	Piece pieces[Max];
+	int   count = 0;
+	if (!Split(begin, end, pieces, &count)) {
+		g_misses.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	for (int i = 0; i < count; ++i) {
+		if (!call(pieces[i].from, pieces[i].to)) {
+			Forget(pieces[i].base);
+			return false;
+		}
+	}
+	g_hits.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+} // namespace VigilaAsig
+
+#endif
+
 // (anuncio1) KYTY_RAIZ_ANNOUNCE=1 + KYTY_RAIZ_VERIFY=1 (loader/demonsSoulsWriteAudit.cpp): the write watch of the pages
 // no protection watches. No lock of the emulator's: callers hold a tracker region's lock or a cache's. A write-watch call
 // takes one allocation's pages; a range over several is done VirtualQuery region by region (each inside one allocation).
@@ -1564,10 +1671,16 @@ void NativeAnnounceReset(uint64_t vaddr, uint64_t size) {
 	constexpr uint64_t Page  = 0x1000;
 	const uint64_t     begin = vaddr & ~(Page - 1u);
 	const uint64_t     end   = (vaddr + size + Page - 1u) & ~(Page - 1u);
+	if (VigilaAsig::Each(begin, end, [](uint64_t from, uint64_t to) {
+		    return ResetWriteWatch(reinterpret_cast<void*>(from), to - from) == 0;
+	    }))
+		return;
 	if (ResetWriteWatch(reinterpret_cast<void*>(begin), end - begin) == 0) return;
+	const bool learn = VigilaAb::Asig();
 	for (uint64_t at = begin; at < end;) {
 		MEMORY_BASIC_INFORMATION info {};
 		if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info)) != sizeof(info)) break;
+		if (learn) VigilaAsig::Learn(info);
 		const uint64_t stop = std::min(end, reinterpret_cast<uint64_t>(info.BaseAddress) + static_cast<uint64_t>(info.RegionSize));
 		if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && stop > at) (void)ResetWriteWatch(reinterpret_cast<void*>(at), stop - at);
 		at = std::max(stop, at + Page);
@@ -1602,11 +1715,16 @@ uint64_t NativeAnnounceWritten(uint64_t vaddr, uint64_t size, uint64_t* pages, u
 		}
 		return true;
 	};
+	// (vigila-ab, KYTY_VIGILA_ASIG_AB: by the known allocations first; a refused piece: counted again from nothing below.)
+	if (VigilaAsig::Each(begin, end, take)) return total;
+	total = 0;
 	if (take(begin, end)) return total;
 	total = 0;
+	const bool learn = VigilaAb::Asig();
 	for (uint64_t at = begin; at < end;) {
 		MEMORY_BASIC_INFORMATION info {};
 		if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info)) != sizeof(info)) break;
+		if (learn) VigilaAsig::Learn(info);
 		const uint64_t stop = std::min(end, reinterpret_cast<uint64_t>(info.BaseAddress) + static_cast<uint64_t>(info.RegionSize));
 		if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && stop > at) (void)take(at, stop);
 		at = std::max(stop, at + Page);
@@ -2155,10 +2273,34 @@ void WriteBacking(uint64_t vaddr, const void* data, uint64_t size, const char* s
 	struct GuardForget {
 		uint64_t vaddr, size;
 		bool     on;
+		bool dedup;
 		~GuardForget() {
+#if defined(_WIN32)
+			// (vigila-ab, KYTY_VIGILA_DEDUP_AB: the windows inside already reset every page of it: not again.)
+			if (dedup) {
+				const bool covered      = VigilaDedupCovered();
+				t_vigila_dedup.active   = false;
+				if (on && covered) {
+					g_vigila_dedup_skipped.fetch_add(1, std::memory_order_relaxed);
+					return;
+				}
+				g_vigila_dedup_done.fetch_add(1, std::memory_order_relaxed);
+			}
+#endif
 			if (on) RaizWbEmulatorWrote(vaddr, size);
 		}
-	} guard_forget {vaddr, size, RaizWbGuardOn()};
+	} guard_forget {vaddr, size, RaizWbGuardOn(), false};
+#if defined(_WIN32)
+	// (A nested WriteBacking - none today - keeps the outer scope: only the outermost dedups.)
+	if (guard_forget.on && size != 0 && !t_vigila_dedup.active && VigilaAb::Dedup()) {
+		auto& scope  = t_vigila_dedup;
+		scope        = {};
+		scope.begin  = vaddr & ~uint64_t {0xfff};
+		scope.end    = (vaddr + size + 0xfff) & ~uint64_t {0xfff};
+		scope.active = true;
+		guard_forget.dedup = true;
+	}
+#endif
 	if (verify.on) WritebackVerify::Check(vaddr, static_cast<const uint8_t*>(data), size, source);
 	if (TryWriteBacking(vaddr, data, size)) {
 		return;
@@ -2249,6 +2391,25 @@ void RaizWbGpuOwned(uint64_t vaddr, uint64_t size) noexcept {
 
 void RaizWbEmulatorWrote(uint64_t vaddr, uint64_t size) noexcept {
 	if (size == 0 || !RaizWbGuardOn()) return;
+#if defined(_WIN32)
+	// (vigila-ab) A line every 10 s while a switch is on.
+	if (VigilaAb::Asig() || VigilaAb::Dedup()) {
+		static std::atomic<int64_t> last {0};
+		const int64_t now  = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		int64_t       seen = last.load(std::memory_order_relaxed);
+		if (now - seen >= 10 && last.compare_exchange_strong(seen, now, std::memory_order_relaxed)) {
+			std::printf("[vigila-ab] ASIG=%d DEDUP=%d: por asignaciones conocidas %llu llamadas (sin conocer %llu, viejas %llu); "
+			            "write-backs sin reset repetido %llu (con reset %llu)\n",
+			            VigilaAb::Asig() ? 1 : 0, VigilaAb::Dedup() ? 1 : 0,
+			            static_cast<unsigned long long>(VigilaAsig::g_hits.load(std::memory_order_relaxed)),
+			            static_cast<unsigned long long>(VigilaAsig::g_misses.load(std::memory_order_relaxed)),
+			            static_cast<unsigned long long>(VigilaAsig::g_stale.load(std::memory_order_relaxed)),
+			            static_cast<unsigned long long>(g_vigila_dedup_skipped.load(std::memory_order_relaxed)),
+			            static_cast<unsigned long long>(g_vigila_dedup_done.load(std::memory_order_relaxed)));
+			std::fflush(stdout);
+		}
+	}
+#endif
 	NativeAnnounceReset(vaddr, size);
 	g_wbg_emulator_calls.fetch_add(1, std::memory_order_relaxed);
 }

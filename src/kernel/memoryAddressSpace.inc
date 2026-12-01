@@ -1937,7 +1937,11 @@ static void NativeGuardedAccess(const uint8_t* host, uint64_t bytes, Access&& ac
 			if ((opened[i].old & 0xffu) == PAGE_NOACCESS) NativeShadowFill(opened[i].at, opened[i].size);
 	access();
 	// (crash-ba2b1f, KYTY_RAIZ_WB_GUARD) An emulator write: not the game's for the next write-back's check.
-	if (raiz && writes) Libs::LibKernel::Memory::RaizWbEmulatorWrote(vaddr, bytes);
+	if (raiz && writes) {
+		// (vigila-ab, KYTY_VIGILA_DEDUP_AB: a WriteBacking around this window need not reset these pages again.)
+		VigilaDedupNote(vaddr & ~(Page - 1u), (vaddr + bytes + Page - 1u) & ~(Page - 1u));
+		Libs::LibKernel::Memory::RaizWbEmulatorWrote(vaddr, bytes);
+	}
 	const auto done = std::chrono::steady_clock::now();
 	if (opened_now != 0) {
 		g_native_copy_protects.fetch_add(opened_now, std::memory_order_relaxed);
