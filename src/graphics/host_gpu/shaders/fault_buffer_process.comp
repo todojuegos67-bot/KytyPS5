@@ -19,8 +19,13 @@ layout(std430, binding = 1) buffer output_buf32 {
 
 void main() {
     const uint id = gl_GlobalInvocationID.x;
-    uint word = fault_buffer[id];
-    fault_buffer[id] = 0u;
+    // (upstream chenxiao07 98e2fff7) A nonzero word taken and cleared in one step: a bit a shader sets after the read
+    // (another queue, or a submission not ordered before this one) stays set for the next processing instead of being
+    // cleared unreported. Zero words are skipped without an atomic.
+    if (fault_buffer[id] == 0u) {
+        return;
+    }
+    uint word = atomicExchange(fault_buffer[id], 0u);
     const uint base_bit = id * 32u;
     while (word != 0u) {
         const uint store_index = atomicAdd(download_buffer32[0], 1u) + 1u;
