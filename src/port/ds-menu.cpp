@@ -4039,6 +4039,13 @@ bool           g_show_keys      = false;
 std::string    g_steam_text;
 std::mutex     g_steam_mutex;
 std::atomic<bool> g_steam_busy {false};
+// (steam-boton) The launcher's top "Añadir a Steam" button: its result and steam.exe's icon (freed with the launcher).
+std::string       g_steam_top_text;  // an I18n key (translated when drawn)
+std::string       g_steam_top_extra; // then this, as it is (the script's reason, the native copy's report)
+bool              g_steam_top_ok = true;
+std::atomic<bool> g_steam_top_busy {false};
+ImTextureData*    g_steam_icon       = nullptr;
+bool              g_steam_icon_tried = false;
 
 const ImVec4 kInkL {0.93f, 0.90f, 0.83f, 1.0f}; // (launcher1) old parchment (was near white)
 const ImVec4 kDimL {0.86f, 0.84f, 0.80f, 1.0f}; // (ds-pc-port9) secondary text, still high contrast
@@ -6880,6 +6887,7 @@ void DrawLauncher(float width, float height) {
 	}
 	float bottom_h = U(58 + 8 + 40 + 16);
 	bottom_h += U(44); // (11-10) the "skip the intro" row
+	bottom_h += U(44); // (steam-boton) the "Añadir a Steam" row
 	bottom_h += U(44); // (update1) the red "Actualizar versión" row
 	if (g_rt.pick_folder) bottom_h += U(44); // (port26) the game folder row
 	if (shader_row) bottom_h += sh_h + U(14);
@@ -6911,6 +6919,97 @@ void DrawLauncher(float width, float height) {
 			if (!LoadSettings(g_rt.ini_path, &on_disk)) on_disk = g_edit;
 			on_disk.skip_intro = s.skip_intro;
 			g_status = SaveSettings(g_rt.ini_path, on_disk) ? "Guardado en settings.ini" : "No se pudo guardar settings.ini";
+		}
+		RowEnd(y, 44);
+	}
+	{
+		// (steam-boton) "Añadir a Steam" under "skip the intro": Anadir-a-Steam.ps1 run hidden (Steam::RunAddToSteamPs1), its
+		// result beside the button. The icon is steam.exe's own, taken from the user's Steam install (none drawn here); no
+		// Steam: a plain "+".
+		const float y    = RowY();
+		const float bw   = U(206);
+		const float side = std::round(U(20));
+		if (!g_steam_icon_tried) {
+			g_steam_icon_tried = true;
+			std::vector<unsigned char> px;
+			const int                  n = static_cast<int>(side);
+			if (Steam::SteamIconRgba(n, &px)) {
+				g_steam_icon = IM_NEW(ImTextureData)();
+				g_steam_icon->Create(ImTextureFormat_RGBA32, n, n);
+				std::memcpy(g_steam_icon->GetPixels(), px.data(), px.size());
+				g_steam_icon->UseColors = true;
+				ImGui::RegisterUserTexture(g_steam_icon);
+			}
+		}
+		ImGui::BeginDisabled(g_steam_top_busy.load());
+		ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, {0.0f, 0.5f});
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {U(40), U(4)});
+		const bool pressed = LButton("Añadir a Steam", {g_lbox.at.x, y}, {bw, U(36)}, false, g_font_semi, U(15),
+		                             "Añade \"Demon's Souls\" a la biblioteca de Steam (con icono e imágenes) con Anadir-a-Steam.ps1. Si Steam está abierto, lo cierra y lo vuelve a abrir.");
+		ImGui::PopStyleVar(2);
+		ImGui::EndDisabled();
+		{
+			ImDrawList*  dl = ImGui::GetWindowDrawList();
+			const ImVec2 a {std::round(g_lbox.at.x + U(12)), std::round(y + (U(36) - side) * 0.5f)};
+			if (g_steam_icon != nullptr && g_steam_icon->Status == ImTextureStatus_OK && g_steam_icon->GetTexID() != ImTextureID_Invalid) {
+				dl->AddImage(g_steam_icon->GetTexRef(), a, {a.x + side, a.y + side});
+			} else {
+				const ImU32  c = ImGui::GetColorU32(kGoldL);
+				const ImVec2 m {a.x + side * 0.5f, a.y + side * 0.5f};
+				dl->AddLine({m.x - side * 0.35f, m.y}, {m.x + side * 0.35f, m.y}, c, U(2.5f));
+				dl->AddLine({m.x, m.y - side * 0.35f}, {m.x, m.y + side * 0.35f}, c, U(2.5f));
+			}
+		}
+		if (pressed) {
+			g_steam_top_busy = true;
+			{
+				std::scoped_lock lock(g_steam_mutex);
+				g_steam_top_text  = "Añadiendo a Steam...";
+				g_steam_top_extra.clear();
+				g_steam_top_ok    = true;
+			}
+			std::thread([] {
+				std::string       detail, text, extra;
+				bool              ok = true;
+				const auto        r  = Steam::RunAddToSteamPs1(g_rt.exe_path, &detail);
+				switch (r) {
+					case Steam::ScriptResult::Added: text = "Añadido a Steam. Abre (o reinicia) Steam para verlo."; break;
+					case Steam::ScriptResult::AddedRestarted: text = "Añadido a Steam. Steam se ha reiniciado para mostrarlo."; break;
+					case Steam::ScriptResult::AlreadyThere: text = "Ya estaba en Steam (imágenes actualizadas)."; break;
+					case Steam::ScriptResult::NoSteam: text = "Steam no encontrado: instálalo e inicia sesión una vez."; ok = false; break;
+					case Steam::ScriptResult::NoUsers: text = "Steam no tiene usuarios: inicia sesión una vez y prueba otra vez."; ok = false; break;
+					case Steam::ScriptResult::Missing: ok = Steam::AddToSteam(g_rt.exe_path, &extra); break; // (no .ps1: the native copy)
+					default: text = "No se pudo añadir a Steam: "; extra = detail; ok = false; break;
+				}
+				std::scoped_lock lock(g_steam_mutex);
+				g_steam_top_text  = text;
+				g_steam_top_extra = extra;
+				g_steam_top_ok    = ok;
+				g_steam_top_busy = false;
+			}).detach();
+		}
+		std::string text;
+		bool        ok = true;
+		{
+			std::scoped_lock lock(g_steam_mutex);
+			text = g_steam_top_text.empty() ? std::string() : I18n::T(g_steam_top_text.c_str());
+			text += g_steam_top_extra;
+			ok   = g_steam_top_ok;
+		}
+		if (!text.empty()) {
+			// Beside the button, in two lines at most (all of it in the tooltip).
+			const float  tx = g_lbox.at.x + bw + U(10), tw = U(420) - bw - U(10);
+			const char*  t  = text.c_str();
+			ImGui::PushFont(g_font_semi, U(12.5f));
+			const float th = ImGui::CalcTextSize(t, nullptr, false, tw).y;
+			ImGui::SetCursorScreenPos({tx, y + std::max(0.0f, (U(36) - std::min(th, U(34))) * 0.5f)});
+			ImGui::PushClipRect({tx, y}, {tx + tw, y + U(36)}, true);
+			ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + tw);
+			ImGui::TextColored(ok ? kInkL : ImVec4 {1.0f, 0.55f, 0.48f, 1.0f}, "%s", t);
+			ImGui::PopTextWrapPos();
+			ImGui::PopClipRect();
+			ImGui::PopFont();
+			if (th > U(34)) TipText(t);
 		}
 		RowEnd(y, 44);
 	}
@@ -11507,6 +11606,8 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 	Ambience::Shutdown(); // (des-fog-hq) fog and ash freed before the game starts
 	FreeTexture(g_knight);
 	g_knight_tried = false;
+	FreeTexture(g_steam_icon); // (steam-boton)
+	g_steam_icon_tried = false;
 	LauncherTrophy::Shutdown(); // (trofeos-exe) its icon worker stopped, its atlas freed
 	PadMap::Shutdown();         // (remap2) the controller drawings freed
 	// (11-10) g_font_display too: it was left pointing into the destroyed launcher context, and the in-game menu (F2:

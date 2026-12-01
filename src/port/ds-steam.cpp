@@ -6,11 +6,13 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <wincodec.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -387,6 +389,141 @@ bool AddToSteam(const fs::path& exe, std::string* report) {
 	r += " ";
 	r += I18n::T("REINICIA STEAM (ciérralo del todo y ábrelo) para que aparezca \"Demon's Souls\" en la biblioteca.");
 	return true;
+}
+
+ScriptResult RunAddToSteamPs1(const fs::path& exe, std::string* detail) {
+	detail->clear();
+	const fs::path  folder = exe.parent_path();
+	const fs::path  ps1    = folder / L"Anadir-a-Steam.ps1";
+	std::error_code ec;
+	if (!fs::exists(ps1, ec)) return ScriptResult::Missing;
+	SECURITY_ATTRIBUTES sa {sizeof(sa), nullptr, TRUE};
+	HANDLE              rd = nullptr, wr = nullptr;
+	if (!CreatePipe(&rd, &wr, &sa, 0)) {
+		*detail = "CreatePipe " + std::to_string(GetLastError());
+		return ScriptResult::Failed;
+	}
+	SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+	std::wstring cmdline = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + ps1.wstring() + L"\"";
+	STARTUPINFOW si {};
+	si.cb         = sizeof(si);
+	si.dwFlags    = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+	si.wShowWindow = SW_HIDE;
+	si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+	si.hStdOutput = wr;
+	si.hStdError  = wr;
+	PROCESS_INFORMATION pi {};
+	const BOOL started = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, folder.c_str(), &si, &pi);
+	CloseHandle(wr);
+	if (!started) {
+		*detail = "powershell " + std::to_string(GetLastError());
+		CloseHandle(rd);
+		return ScriptResult::Failed;
+	}
+	// Read while it runs (the pipe is not waited on for its end: Steam, reopened by the script, could keep it open).
+	std::string out;
+	auto drain = [&] {
+		DWORD avail = 0;
+		while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+			char  buf[4096];
+			DWORD got = 0;
+			if (!ReadFile(rd, buf, std::min<DWORD>(avail, sizeof(buf)), &got, nullptr) || got == 0) break;
+			out.append(buf, got);
+		}
+	};
+	bool done = false;
+	for (int i = 0; i < 1800 && !done; i++) { // up to 3 min (closing Steam alone may take 30 s)
+		done = WaitForSingleObject(pi.hProcess, 100) == WAIT_OBJECT_0;
+		drain();
+	}
+	DWORD code = 1;
+	if (done) GetExitCodeProcess(pi.hProcess, &code);
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	CloseHandle(rd);
+	std::printf("[port] Anadir-a-Steam.ps1 (exit %lu): %s\n", static_cast<unsigned long>(code), out.c_str());
+	const bool added   = out.find("anadido a Steam") != std::string::npos;
+	const bool already = out.find("ya estaba en Steam") != std::string::npos;
+	const bool closed  = out.find("Cerrando Steam") != std::string::npos;
+	if (added) return closed ? ScriptResult::AddedRestarted : ScriptResult::Added;
+	if (already) return ScriptResult::AlreadyThere;
+	if (out.find("No encuentro Steam") != std::string::npos) return ScriptResult::NoSteam;
+	if (out.find("No hay usuarios de Steam") != std::string::npos) return ScriptResult::NoUsers;
+	// Failed: its last non-empty line says why.
+	std::string last;
+	size_t      at = 0;
+	while (at < out.size()) {
+		size_t nl = out.find('\n', at);
+		if (nl == std::string::npos) nl = out.size();
+		std::string line = out.substr(at, nl - at);
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+		if (!line.empty()) last = line;
+		at = nl + 1;
+	}
+	*detail = done ? last : std::string("timeout");
+	if (detail->size() > 160) *detail = detail->substr(0, 160) + "...";
+	return ScriptResult::Failed;
+}
+
+bool SteamIconRgba(int size, std::vector<unsigned char>* rgba) {
+	rgba->clear();
+	if (size <= 0 || size > 256) return false;
+	fs::path        steam_exe;
+	std::error_code ec;
+	if (const fs::path p = SteamPath(); !p.empty() && fs::exists(p / L"steam.exe", ec)) steam_exe = p / L"steam.exe";
+	if (steam_exe.empty()) {
+		HKEY key = nullptr;
+		if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", 0, KEY_READ, &key) == ERROR_SUCCESS) {
+			wchar_t buffer[MAX_PATH * 2] = {};
+			DWORD   bytes = sizeof(buffer) - sizeof(wchar_t), type = 0;
+			if (RegQueryValueExW(key, L"SteamExe", nullptr, &type, reinterpret_cast<BYTE*>(buffer), &bytes) == ERROR_SUCCESS &&
+			    (type == REG_SZ || type == REG_EXPAND_SZ)) {
+				std::wstring w = buffer;
+				std::replace(w.begin(), w.end(), L'/', L'\\');
+				if (fs::exists(fs::path(w), ec)) steam_exe = w;
+			}
+			RegCloseKey(key);
+		}
+	}
+	if (steam_exe.empty()) return false;
+	HICON icon = nullptr;
+	if (FAILED(SHDefExtractIconW(steam_exe.c_str(), 0, 0, &icon, nullptr, MAKELONG(size, 16))) || icon == nullptr) return false;
+	ICONINFO info {};
+	bool     ok = false;
+	if (GetIconInfo(icon, &info) && info.hbmColor != nullptr) {
+		BITMAP bm {};
+		GetObjectW(info.hbmColor, sizeof(bm), &bm);
+		if (bm.bmWidth == size && bm.bmHeight == size) {
+			BITMAPINFO bi {};
+			bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+			bi.bmiHeader.biWidth       = size;
+			bi.bmiHeader.biHeight      = -size; // top-down
+			bi.bmiHeader.biPlanes      = 1;
+			bi.bmiHeader.biBitCount    = 32;
+			bi.bmiHeader.biCompression = BI_RGB;
+			std::vector<unsigned char> bgra(static_cast<size_t>(size) * size * 4), mask(bgra.size());
+			HDC dc = GetDC(nullptr);
+			ok     = GetDIBits(dc, info.hbmColor, 0, size, bgra.data(), &bi, DIB_RGB_COLORS) == size;
+			bool has_alpha = false;
+			for (size_t i = 3; ok && i < bgra.size(); i += 4) has_alpha |= bgra[i] != 0;
+			// (Old icons without alpha: the AND mask says which pixels are transparent.)
+			const bool use_mask = ok && !has_alpha && info.hbmMask != nullptr && GetDIBits(dc, info.hbmMask, 0, size, mask.data(), &bi, DIB_RGB_COLORS) == size;
+			ReleaseDC(nullptr, dc);
+			if (ok) {
+				rgba->resize(bgra.size());
+				for (size_t i = 0; i < bgra.size(); i += 4) {
+					(*rgba)[i + 0] = bgra[i + 2];
+					(*rgba)[i + 1] = bgra[i + 1];
+					(*rgba)[i + 2] = bgra[i + 0];
+					(*rgba)[i + 3] = has_alpha ? bgra[i + 3] : (use_mask ? (mask[i] != 0 ? 0 : 255) : 255);
+				}
+			}
+		}
+	}
+	if (info.hbmColor != nullptr) DeleteObject(info.hbmColor);
+	if (info.hbmMask != nullptr) DeleteObject(info.hbmMask);
+	DestroyIcon(icon);
+	return ok;
 }
 
 } // namespace Port::Steam
