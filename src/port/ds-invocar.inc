@@ -7,6 +7,8 @@
 // Included by ds-menu.cpp after ChatUi (uses its Toast, the account in g_saved and the overlay's fonts).
 // Keys: F3 list (always, also over the game's menu: the native panel moved to F4), Up/Down choose, Enter
 // invite, Supr cancel your invitation, Esc/F3 close. Notice: Left/Right + Enter, or S / N (pad: D-pad + A).
+// (mando1) Pad: START + X (Cross / A) opens / closes the list; D-pad / left stick choose, X accept, Triangle (Y)
+// withdraw, Circle (B) close.
 namespace Invocar {
 namespace On = Port::Online;
 
@@ -52,6 +54,18 @@ std::string           g_dest;                              // (invocar11) guest:
 std::chrono::steady_clock::time_point g_count_start {};    // guest: the 5 s countdown after "Sí"
 bool                  g_counting = false, g_waiting = false;
 int                   g_last_beep = 0; // (invocar8) the countdown number already ticked
+// (salir1) "Volver a tu mundo" / "Despedir a los invitados" (F3 list, top row). Ghidra (eboot 01.007.000):
+//  the session manager = *(0x282aa30); its state +0x74: 6 = client (IsClient, Lua proxy @0x213bd0 -> FUN_006469d0),
+//  3 = host (IsHost @0x213bb0 -> FUN_006469e0).
+//  guest: FUN_00644e90(net) is the game's own irregular leave (the one DsSessionManagerImp::Send @0x646da0 takes when the
+//         host is lost): it calls the map's Lua "OnIrregularLeaveSession" (FUN_001ffba0) and leaves the room (+0x74 = 7,
+//         FUN_00644a10). The map script then does the white phantom's return as when the host goes:
+//         OnIrregularLeaveSession_1 (SetFlagInitState(2), the "room gone" notice) and 5 s later OnLeave_Limit
+//         (SetSummonedPos, SetDefaultMapUid(-1), WarpNextStageKick: back to its own world, as a phantom).
+//  host:  FUN_006449a0(net) is Lua LeaveSession (proxy @0x21abc0), the "room demolition" of SoloBlockClear after a boss:
+//         the room closes and each guest gets the irregular leave above.
+std::atomic<int>      g_net_state {0};   // the session state +0x74 (game thread)
+std::atomic<bool>     g_leave {false};   // the top row was chosen: GameThreadTick leaves
 
 // (invocar8) The countdown's tick: 90 ms, a soft bell (A5; C6 on the last one), as ChatUi::Chime (PlaySoundW, memory).
 void Beep(bool last) {
@@ -89,6 +103,10 @@ std::chrono::steady_clock::time_point g_wait_until {};
 uint64_t Rd64(uint64_t a) {
 	uint64_t v = 0;
 	return Libs::LibKernel::Memory::NativeGuardedRead(&v, reinterpret_cast<const void*>(a), 8) ? v : 0;
+}
+uint32_t Rd32(uint64_t a) {
+	uint32_t v = 0;
+	return Libs::LibKernel::Memory::NativeGuardedRead(&v, reinterpret_cast<const void*>(a), 4) ? v : 0;
 }
 uint8_t Rd8(uint64_t a) {
 	uint8_t v = 0;
@@ -279,6 +297,24 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 	const auto  now  = std::chrono::steady_clock::now();
 	if (now - last < std::chrono::milliseconds(250)) return;
 	last = now;
+	{ // (salir1)
+		const uint64_t net = Rd64(kEb + 0x282aa30);
+		const int      st  = net != 0 ? static_cast<int>(Rd32(net + 0x74)) : 0;
+		g_net_state        = st;
+		if (g_leave.exchange(false)) {
+			using Leave = void(KYTY_SYSV_ABI*)(uint64_t);
+			if (st == 6) {
+				std::printf("[invocar] volver a tu mundo: salida de la sesion del invitado (FUN_00644e90)\n");
+				reinterpret_cast<Leave>(kEb + 0x644e90)(net);
+			} else if (st == 3) {
+				std::printf("[invocar] despedir a los invitados: el anfitrion cierra la sala (LeaveSession FUN_006449a0)\n");
+				reinterpret_cast<Leave>(kEb + 0x6449a0)(net);
+			} else {
+				std::printf("[invocar] salir: no estas en una sesion (estado %d)\n", st);
+			}
+			std::fflush(stdout);
+		}
+	}
 	static bool rules = false;
 	if (!rules) {
 		rules = true;
@@ -495,9 +531,82 @@ void Answer(bool yes) { // (g_m held)
 	}
 }
 
+// (salir1) The top row of the list: guest "Volver a tu mundo", host "Despedir a los invitados", else none.
+int LeaveRow() {
+	const int st = g_net_state.load();
+	return st == 6 ? 1 : st == 3 ? 2 : 0;
+}
+
+// (mando1) START + X (Cross / A) on the pad opens / closes the list. START is kept back while held: with X it was the
+// combo (the game sees neither); released alone, it is given to the game then (down now, up 100 ms later, so the game's
+// pad read sees the press). Those copies carry kPass in padding1 and go through.
+constexpr Uint8 kPass = 0xA5;
+void GiveStart(SDL_JoystickID which) { // (SDL's timers are not initialised here: a short thread for the release)
+	SDL_Event down {};
+	down.type             = SDL_CONTROLLERBUTTONDOWN;
+	down.cbutton.type     = SDL_CONTROLLERBUTTONDOWN;
+	down.cbutton.which    = which;
+	down.cbutton.button   = SDL_CONTROLLER_BUTTON_START;
+	down.cbutton.state    = SDL_PRESSED;
+	down.cbutton.padding1 = kPass;
+	SDL_PushEvent(&down);
+	std::thread([down] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		SDL_Event up       = down;
+		up.type            = SDL_CONTROLLERBUTTONUP;
+		up.cbutton.type    = SDL_CONTROLLERBUTTONUP;
+		up.cbutton.state   = SDL_RELEASED;
+		SDL_PushEvent(&up);
+	}).detach();
+}
+// Opening the list from the pad: the game is told the left stick is at rest (the list takes the stick while open).
+void StickRest(SDL_JoystickID which) {
+	for (const auto axis: {SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY}) {
+		SDL_Event ev {};
+		ev.type           = SDL_CONTROLLERAXISMOTION;
+		ev.caxis.type     = SDL_CONTROLLERAXISMOTION;
+		ev.caxis.which    = which;
+		ev.caxis.axis     = static_cast<Uint8>(axis);
+		ev.caxis.value    = 0;
+		ev.caxis.padding1 = kPass;
+		SDL_PushEvent(&ev);
+	}
+}
+
+// The list's action keys, keyboard and pad alike (g_m held). dir: -1 up, +1 down; 'e' Enter / X; 'd' Supr; 'c' close.
+void ListKey(int dir, char act) {
+	const int lr   = LeaveRow() != 0 ? 1 : 0;
+	const int n    = static_cast<int>(g_online.size());
+	const int rows = n + lr;
+	if (dir != 0) g_sel = rows > 0 ? (g_sel + rows + dir) % rows : 0;
+	if (act == 'e') {
+		if (lr == 1 && g_sel == 0) {
+			g_leave = true;
+			g_panel = false;
+			std::printf("[invocar] elegido: %s\n", LeaveRow() == 1 ? "volver a tu mundo" : "despedir a los invitados");
+			std::fflush(stdout);
+		} else if (g_sent_id.empty() && g_sent_to.empty() && g_sel - lr >= 0 && g_sel - lr < n) {
+			g_sent_to = g_online[static_cast<size_t>(g_sel - lr)];
+			Queue("invitar", g_sent_to, false);
+		}
+	}
+	if (act == 'd' && !g_sent_id.empty()) Queue("cancelar", g_sent_id, false);
+	if (act == 'c') g_panel = false;
+}
+
+void TogglePanel() {
+	g_panel = !g_panel.load();
+	g_sel   = 0;
+	std::printf("[invocar] lista %s\n", g_panel.load() ? "abierta" : "cerrada");
+	std::fflush(stdout);
+}
+
 // Window thread. true: the event is ours (it does not reach the game).
 bool OnEvent(const SDL_Event& e) {
 	if (!Enabled()) return false;
+	static bool           start_held = false, start_used = false, a_eaten = false;
+	static SDL_JoystickID start_pad  = 0;
+	static int            stick_dir  = 0;
 	std::lock_guard lock(g_m);
 	const bool prompt = !g_inbox.empty();
 	if (e.type == SDL_KEYDOWN) {
@@ -510,40 +619,96 @@ bool OnEvent(const SDL_Event& e) {
 			if (k == SDLK_RETURN || k == SDLK_KP_ENTER) { Answer(g_choice == 0); Bump(); return true; }
 		}
 		if (k == SDLK_F3) {
-			if (e.key.repeat == 0) {
-				g_panel = !g_panel.load();
-				g_sel   = 0;
-				std::printf("[invocar] lista %s\n", g_panel.load() ? "abierta" : "cerrada");
-				std::fflush(stdout);
-			}
+			if (e.key.repeat == 0) TogglePanel();
 			Bump();
 			return true;
 		}
 		if (!g_panel.load() || prompt) return false;
-		const int n = static_cast<int>(g_online.size());
 		switch (k) {
-			case SDLK_UP: g_sel = n > 0 ? (g_sel + n - 1) % n : 0; break;
-			case SDLK_DOWN: g_sel = n > 0 ? (g_sel + 1) % n : 0; break;
+			case SDLK_UP: ListKey(-1, 0); break;
+			case SDLK_DOWN: ListKey(+1, 0); break;
 			case SDLK_RETURN:
 			case SDLK_KP_ENTER:
-				if (e.key.repeat == 0 && g_sent_id.empty() && g_sent_to.empty() && g_sel >= 0 && g_sel < n) {
-					g_sent_to = g_online[static_cast<size_t>(g_sel)];
-					Queue("invitar", g_sent_to, false);
-				}
+				if (e.key.repeat == 0) ListKey(0, 'e');
 				break;
-			case SDLK_DELETE:
-				if (!g_sent_id.empty()) Queue("cancelar", g_sent_id, false);
-				break;
-			case SDLK_ESCAPE: g_panel = false; break;
+			case SDLK_DELETE: ListKey(0, 'd'); break;
+			case SDLK_ESCAPE: ListKey(0, 'c'); break;
 			default: return false;
 		}
 		Bump();
 		return true;
 	}
-	if (e.type == SDL_CONTROLLERBUTTONDOWN && prompt) {
+	if ((e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP) && e.cbutton.padding1 == kPass) return false;
+	if (e.type == SDL_CONTROLLERBUTTONDOWN) {
 		const auto b = e.cbutton.button;
-		if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) { g_choice ^= 1; Bump(); return true; }
-		if (b == SDL_CONTROLLER_BUTTON_A) { Answer(g_choice == 0); Bump(); return true; }
+		if (b == SDL_CONTROLLER_BUTTON_START) {
+			// R3 + OPTIONS is the F1 menu's combo (ds-menu.cpp): left to it
+			SDL_GameController* pad = SDL_GameControllerFromInstanceID(e.cbutton.which);
+			if (pad != nullptr && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSTICK) == 1) return false;
+			start_held = true;
+			start_used = false;
+			start_pad  = e.cbutton.which;
+			return true;
+		}
+		if (b == SDL_CONTROLLER_BUTTON_A && start_held) { // the combo: START + X
+			start_used = true;
+			a_eaten    = true;
+			TogglePanel();
+			if (g_panel.load()) StickRest(e.cbutton.which);
+			Bump();
+			return true;
+		}
+		if (prompt) {
+			if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) { g_choice ^= 1; Bump(); return true; }
+			if (b == SDL_CONTROLLER_BUTTON_A) { a_eaten = true; Answer(g_choice == 0); Bump(); return true; }
+			return false;
+		}
+		if (!g_panel.load()) return false;
+		switch (b) {
+			case SDL_CONTROLLER_BUTTON_DPAD_UP: ListKey(-1, 0); break;
+			case SDL_CONTROLLER_BUTTON_DPAD_DOWN: ListKey(+1, 0); break;
+			case SDL_CONTROLLER_BUTTON_A: a_eaten = true; ListKey(0, 'e'); break;
+			case SDL_CONTROLLER_BUTTON_Y: ListKey(0, 'd'); break; // Triangle / Y: withdraw my invitation
+			case SDL_CONTROLLER_BUTTON_B: ListKey(0, 'c'); break;
+			case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+			case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: break;
+			default: return false;
+		}
+		Bump();
+		return true;
+	}
+	if (e.type == SDL_CONTROLLERBUTTONUP) {
+		const auto b = e.cbutton.button;
+		if (b == SDL_CONTROLLER_BUTTON_START && start_held && e.cbutton.which == start_pad) {
+			start_held = false;
+			if (!start_used) GiveStart(start_pad); // START alone: the game's own menu, as before
+			return true;
+		}
+		if (b == SDL_CONTROLLER_BUTTON_A && a_eaten) {
+			a_eaten = false;
+			return true;
+		}
+		if (g_panel.load() && !prompt) {
+			return b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN || b == SDL_CONTROLLER_BUTTON_B ||
+			       b == SDL_CONTROLLER_BUTTON_Y || b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT;
+		}
+		return false;
+	}
+	if (e.type == SDL_CONTROLLERAXISMOTION && e.caxis.padding1 == kPass) return false;
+	if (e.type == SDL_CONTROLLERAXISMOTION && g_panel.load() && !prompt &&
+	    (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX || e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY)) {
+		// the left stick moves the choice (once per push past half), not the character
+		if (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) {
+			const int d = e.caxis.value < -16000 ? -1 : e.caxis.value > 16000 ? 1 : 0;
+			if (d != 0 && d != stick_dir) {
+				stick_dir = d;
+				ListKey(d, 0);
+				Bump();
+			} else if (d == 0 && std::abs(static_cast<int>(e.caxis.value)) < 8000) {
+				stick_dir = 0;
+			}
+		}
+		return true;
 	}
 	return false;
 }
@@ -677,8 +842,10 @@ void Draw(float width, float height) {
 	}
 	// the list, top left
 	const float w = std::round(680 * unit), row = std::round(40 * unit); // (nivel1) 520 -> 680: the points on the right
-	const size_t n = g_online.size();
-	const float  h = pad * 2 + ts + 14 * unit + std::max<size_t>(n, 1) * row + 14 * unit + bs * 2.4f;
+	const size_t n  = g_online.size();
+	const int    lv = LeaveRow(); // (salir1) 1 guest, 2 host: a top row to leave / end the session
+	const size_t lr = lv != 0 ? 1 : 0;
+	const float  h  = pad * 2 + ts + 14 * unit + (std::max<size_t>(n, 1) + lr) * row + 14 * unit + bs * 3.6f;
 	const ImVec2 p0 {std::round(40 * unit), std::round(96 * unit)}, p1 {p0.x + w, p0.y + h};
 	Card(dl, p0, p1, unit);
 	float y = p0.y + pad;
@@ -691,6 +858,15 @@ void Draw(float width, float height) {
 		Nivel::DrawMedal(dl, {p1.x - pad - 9 * unit, y + ts * 0.6f}, 9 * unit, m);
 	}
 	y += ts + 14 * unit;
+	if (lr != 0) {
+		const bool sel = g_sel == 0;
+		if (sel) dl->AddRectFilled({p0.x + pad * 0.5f, y - 4 * unit}, {p1.x - pad * 0.5f, y + row - 6 * unit}, IM_COL32(120, 98, 58, 150), 6 * unit);
+		const ImVec2 c {p0.x + pad + 8 * unit, y + bs * 0.55f}; // a small door-ish arrow: back home
+		dl->AddTriangleFilled({c.x - 6 * unit, c.y}, {c.x + 2 * unit, c.y - 6 * unit}, {c.x + 2 * unit, c.y + 6 * unit}, IM_COL32(222, 196, 140, 255));
+		dl->AddRectFilled({c.x + 1 * unit, c.y - 2.5f * unit}, {c.x + 8 * unit, c.y + 2.5f * unit}, IM_COL32(222, 196, 140, 255));
+		dl->AddText(f, bs, {p0.x + pad + 26 * unit, y}, sel ? gold : ink, I18n::T(lv == 1 ? "Volver a tu mundo" : "Despedir a los invitados"));
+		y += row;
+	}
 	if (!g_have_list) {
 		dl->AddText(f, bs, {p0.x + pad, y}, dim, I18n::T("Conectando con el servidor..."));
 		y += row;
@@ -699,7 +875,7 @@ void Draw(float width, float height) {
 		y += row;
 	}
 	for (size_t k = 0; k < n; k++) {
-		const bool sel = static_cast<int>(k) == g_sel;
+		const bool sel = static_cast<int>(k + lr) == g_sel;
 		if (sel) dl->AddRectFilled({p0.x + pad * 0.5f, y - 4 * unit}, {p1.x - pad * 0.5f, y + row - 6 * unit}, IM_COL32(120, 98, 58, 150), 6 * unit);
 		dl->AddCircleFilled({p0.x + pad + 8 * unit, y + bs * 0.55f}, 6 * unit, IM_COL32(120, 230, 140, 255));
 		std::string line = g_online[k];
@@ -716,9 +892,10 @@ void Draw(float width, float height) {
 	}
 	y += 14 * unit;
 	const std::string help = !g_error.empty() ? g_error
-	                       : !g_sent_to.empty() ? std::string(I18n::T("Supr: retirar la invitación  -  Esc / F3: cerrar"))
-	                                            : std::string(I18n::T("Arriba / Abajo: elegir  -  Intro: invocar  -  Esc / F3: cerrar"));
+	                       : !g_sent_to.empty() ? std::string(I18n::T("Supr / Triángulo (Y): retirar la invitación  -  Esc / F3 / Círculo (B): cerrar"))
+	                                            : std::string(I18n::T("Arriba / Abajo: elegir  -  Intro / Cruz (A): aceptar  -  Esc / F3 / Círculo (B): cerrar"));
 	dl->AddText(f, bs * 0.9f, {p0.x + pad, y}, g_error.empty() ? dim : IM_COL32(240, 150, 120, 255), help.c_str(), nullptr, w - pad * 2);
+	dl->AddText(f, bs * 0.85f, {p0.x + pad, y + bs * 1.25f}, dim, I18n::T("Mando: START + Cruz (A) abre y cierra esta lista"), nullptr, w - pad * 2);
 	Bump();
 }
 
