@@ -6351,6 +6351,19 @@ void DrawOnline(float width, float height) {
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, Px(10));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {Px(28), Px(24)});
 	ImGui::Begin("##online-panel", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+	{ // (souls-ui) framed as the F2 menu: an inner gold hairline, gold filigree in the four corners, a crest on the top edge
+		auto*        wdl = ImGui::GetWindowDrawList();
+		const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize(), pb {wp.x + ws.x, wp.y + ws.y};
+		const float  tmv = static_cast<float>(ImGui::GetTime()), fs = std::round(Px(110));
+		wdl->PushClipRect({0, 0}, {width, height}, false);
+		wdl->AddRect({wp.x + Px(6), wp.y + Px(6)}, {pb.x - Px(6), pb.y - Px(6)}, DsStyle::C(DsStyle::kGold, 0.35f), Px(6), 0, 1.0f);
+		DsStyle::Filigree(wdl, wp, fs, 1, 1, 0.9f, tmv, U(1));
+		DsStyle::Filigree(wdl, {pb.x, wp.y}, fs, -1, 1, 0.9f, tmv, U(1));
+		DsStyle::Filigree(wdl, {wp.x, pb.y}, fs, 1, -1, 0.9f, tmv, U(1));
+		DsStyle::Filigree(wdl, pb, fs, -1, -1, 0.9f, tmv, U(1));
+		DsStyle::Crest(wdl, {std::round(wp.x + ws.x * 0.5f), wp.y}, std::round(Px(220)), 0.9f, tmv, U(1));
+		wdl->PopClipRect();
+	}
 	ImGui::BeginChild("##online-body", {0, -Px(64)});
 	Multiplayer::Card(U(1));
 	ImGui::EndChild();
@@ -10105,6 +10118,8 @@ bool DrawBig(ImDrawList* dl, int id, ImVec2 c, float r, float alpha) {
 // ---- (chat1) CHAT y AMIGOS: in "Conexión online" (launcher and F2). A worker asks the server (/kyty/chat) every 2.5 s
 // for the messages waiting and who is connected; in the game a notice shows in a corner when a message arrives or a
 // friend connects. Friends: settings.ini multijugador_amigos. Messages live on the server's memory only.
+#include "port/ds-souls-ui.inc" // (souls-ui) the soulslike look of the port's own in-game overlays, and the countdown's bells
+
 namespace ChatUi {
 namespace On = Port::Online;
 struct Line {
@@ -10170,6 +10185,7 @@ void Chime(bool friend_on) {
 		const auto* b = reinterpret_cast<const uint8_t*>(pcm.data());
 		w.insert(w.end(), b, b + bytes);
 	}
+	if (SoulsUi::Bell::Busy()) return; // (souls-ui) the countdown's bells are playing: the notice shows without its chime
 	PlaySoundW(reinterpret_cast<LPCWSTR>(w.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
 #else
 	(void)friend_on;
@@ -10316,8 +10332,10 @@ bool ToastActive() {
 	while (!g_toasts.empty() && g_toasts.front().at + kToastSeconds < now) g_toasts.pop_front();
 	return !g_toasts.empty();
 }
-// (chat2) The notices: a card that slides in from the right (top right), dark stone with a gold edge, a glowing soul
-// (friend) or a speech mark (message), the name in gold and the text below; it eases out after 6 s.
+// (chat2) The notices: a card that slides in from the right (top right), and eases out after 6 s. (souls-ui) Soulslike:
+// the stone panel (SoulsUi::Panel: bone and gold hairlines, corner brackets, the light along its edge once), a dark
+// medallion with a glowing soul (friend / accepted) or a ring (message / refused), the title in Cinzel shaded gold, the
+// text in Palatino.
 void DrawToasts(float width, float height) {
 	std::vector<ToastItem> list;
 	{
@@ -10326,43 +10344,45 @@ void DrawToasts(float width, float height) {
 	}
 	if (list.empty()) return;
 	const float  unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
-	ImFont*      f    = g_font_semi != nullptr ? g_font_semi : ImGui::GetFont();
-	const float  ts   = std::round(25 * unit), bs = std::round(21 * unit), pad = std::round(18 * unit), w = std::round(460 * unit);
-	const float  icon = std::round(64 * unit);
+	const float  ts   = std::round(23 * unit), bs = std::round(21 * unit), pad = std::round(18 * unit), w = std::round(470 * unit);
+	const float  icon = std::round(60 * unit);
 	auto*        dl   = ImGui::GetForegroundDrawList();
 	float        y    = std::round(96 * unit);
 	const double now  = Anim::Now();
+	const float  tm   = static_cast<float>(now);
 	for (const auto& it: list) {
+		ImFont*     tf  = SoulsUi::TitleFor(it.title);
+		ImFont*     bf  = SoulsUi::TextFor(it.body);
 		const float age = static_cast<float>(now - it.at), left = static_cast<float>(kToastSeconds) - age;
-		const float in  = Anim::EaseOutQuint(std::clamp(age / 0.45f, 0.0f, 1.0f));
-		const float out = std::clamp(left / 0.4f, 0.0f, 1.0f);
+		const float in  = Anim::EaseOutQuint(std::clamp(age / 0.5f, 0.0f, 1.0f));
+		const float out = std::clamp(left / 0.45f, 0.0f, 1.0f);
 		const float a   = std::min(in, out * out);
 		const float dx  = (1.0f - in) * std::round(120 * unit) + (1.0f - out) * std::round(40 * unit);
 		const float tw  = w - pad * 3 - icon;
-		const ImVec2 t1 = f->CalcTextSizeA(ts, FLT_MAX, tw, it.title.c_str());
-		const ImVec2 t2 = f->CalcTextSizeA(bs, FLT_MAX, tw, it.body.c_str());
-		const float  h  = std::max(icon, t1.y + std::round(6 * unit) + t2.y) + pad * 2;
+		const ImVec2 t1 = tf->CalcTextSizeA(ts, FLT_MAX, tw, it.title.c_str());
+		const ImVec2 t2 = bf->CalcTextSizeA(bs, FLT_MAX, tw, it.body.c_str());
+		const float  h  = std::max(icon, t1.y + std::round(8 * unit) + t2.y) + pad * 2;
 		const ImVec2 p0 {std::round(width - w - 28 * unit + dx), y}, p1 {p0.x + w, y + h};
-		const float  r  = 12 * unit;
-		for (int k = 3; k >= 1; k--) // soft shadow
-			dl->AddRectFilled({p0.x - k * 3 * unit, p0.y - k * 2 * unit}, {p1.x + k * 3 * unit, p1.y + k * 5 * unit}, IM_COL32(0, 0, 0, static_cast<int>(40 * a)), r + k * 3 * unit);
-		dl->AddRectFilledMultiColor(p0, p1, IM_COL32(30, 28, 34, static_cast<int>(240 * a)), IM_COL32(22, 21, 26, static_cast<int>(240 * a)),
-		                            IM_COL32(14, 14, 18, static_cast<int>(240 * a)), IM_COL32(20, 19, 24, static_cast<int>(240 * a)));
-		dl->AddRect(p0, p1, IM_COL32(222, 196, 140, static_cast<int>(210 * a)), r, 0, std::max(1.0f, 1.6f * unit));
-		dl->AddRect({p0.x + 4 * unit, p0.y + 4 * unit}, {p1.x - 4 * unit, p1.y - 4 * unit}, IM_COL32(222, 196, 140, static_cast<int>(60 * a)), r * 0.7f, 0, 1.0f);
-		// the icon: a breathing glow
-		const ImVec2 c {p0.x + pad + icon * 0.5f, p0.y + h * 0.5f};
-		const float  pl = 0.5f + 0.5f * std::sin(static_cast<float>(now) * 3.0f);
-		const ImVec4 col = it.friend_on ? ImVec4 {0.62f, 0.95f, 0.70f, 1.0f} : ImVec4 {0.72f, 0.82f, 1.0f, 1.0f};
+		SoulsUi::Panel(dl, p0, p1, unit, a, tm, age);
+		// the medallion: a dark disc, a gold rim, a breathing glow of the icon's colour
+		const ImVec2 c {std::round(p0.x + pad + icon * 0.5f), std::round(p0.y + h * 0.5f)};
+		const float  pl  = 0.5f + 0.5f * std::sin(tm * 3.0f);
+		const ImVec4 col = it.friend_on ? ImVec4 {0.62f, 0.95f, 0.70f, 1.0f} : ImVec4 {0.76f, 0.84f, 1.0f, 1.0f};
 		for (int k = 3; k >= 1; k--)
-			dl->AddCircleFilled(c, icon * (0.22f + 0.09f * k + 0.03f * pl), ImGui::GetColorU32(ImVec4 {col.x, col.y, col.z, a * 0.07f * k}), 32);
-		Icons::Draw(dl, it.friend_on ? Icons::Soul : Icons::Ring, c, icon * 0.62f, ImGui::GetColorU32(ImVec4 {col.x, col.y, col.z, a}));
+			dl->AddCircleFilled(c, icon * (0.30f + 0.08f * k + 0.03f * pl), ImGui::GetColorU32(ImVec4 {col.x, col.y, col.z, a * 0.05f * k}), 32);
+		dl->AddCircleFilled(c, icon * 0.46f, DsStyle::C(DsStyle::kInk, a * 0.95f), 32);
+		dl->AddCircle(c, icon * 0.46f, DsStyle::C(DsStyle::kGoldHi, a * 0.85f), 32, std::max(1.0f, 1.4f * unit));
+		dl->AddCircle(c, icon * 0.40f, DsStyle::C(DsStyle::kGold, a * 0.40f), 32, 1.0f);
+		Icons::Draw(dl, it.friend_on ? Icons::Soul : Icons::Ring, c, icon * 0.52f, ImGui::GetColorU32(ImVec4 {col.x, col.y, col.z, a}));
 		// the text
-		const float tx = p0.x + pad * 2 + icon, ty = p0.y + (h - (t1.y + std::round(6 * unit) + t2.y)) * 0.5f;
-		dl->AddText(f, ts, {tx + 1, ty + 1}, IM_COL32(0, 0, 0, static_cast<int>(160 * a)), it.title.c_str(), nullptr, tw);
-		dl->AddText(f, ts, {tx, ty}, IM_COL32(236, 206, 140, static_cast<int>(255 * a)), it.title.c_str(), nullptr, tw);
-		dl->AddText(f, bs, {tx, ty + t1.y + std::round(6 * unit)}, IM_COL32(232, 226, 214, static_cast<int>(235 * a)), it.body.c_str(), nullptr, tw);
-		y = p1.y + std::round(14 * unit);
+		const float tx = std::round(p0.x + pad * 2 + icon), ty = std::round(p0.y + (h - (t1.y + std::round(8 * unit) + t2.y)) * 0.5f);
+		dl->AddText(tf, ts, {tx + 1, ty + 2}, IM_COL32(0, 0, 0, static_cast<int>(190 * a)), it.title.c_str(), nullptr, tw);
+		const int v0 = dl->VtxBuffer.Size;
+		dl->AddText(tf, ts, {tx, ty}, IM_COL32(255, 255, 255, static_cast<int>(255 * a)), it.title.c_str(), nullptr, tw);
+		ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, {tx, ty + ts * 0.15f}, {tx, ty + t1.y}, DsStyle::C(SoulsUi::kGoldLight, 1),
+		                                              DsStyle::C(DsStyle::kGold, 1));
+		SoulsUi::Ink(dl, bf, bs, {tx, ty + t1.y + std::round(8 * unit)}, DsStyle::C(DsStyle::kBone, a * 0.95f), it.body, tw);
+		y = p1.y + std::round(16 * unit);
 	}
 	Bump(); // (the animation)
 }
