@@ -150,6 +150,11 @@ void PlaceInvisibleSign() { // guest, game thread
 	}
 	std::printf("[invocar] aparicion: SetSosSignPos %s, sitio %s (%s)\n", load_info ? "ok" : "FALLO", have_dest ? "del anfitrion" : "propio",
 	            dest_text.empty() ? "sin destino del servidor" : dest_text.c_str());
+	{ // (repetir2) the guards of FUN_006798f0 right before it: why a sign may not go down ("estado 0")
+		const uint64_t m = Rd64(lv2 + 8);
+		std::printf("[invocar] antes de poner la senal: on=%u mgr28=%d zona=%d propia=%u\n", Rd8(lv2 + 0x12), m ? static_cast<int>(Rd32(m + 0x28)) : -9,
+		            m ? static_cast<int>(Rd32(m + 0x26c)) : -9, m ? Rd8(m + 0x11c) : 0u);
+	}
 	const int type = g_sign_type.load();
 	reinterpret_cast<Place>(kEb + 0x6798f0)(lv2, static_cast<char>(type));
 	if (type == 1) std::printf("[duelo] senal roja invisible puesta para %s\n", g_join_host.c_str());
@@ -319,6 +324,20 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 		const uint64_t mgr   = lv2 != 0 ? Rd64(lv2 + 8) : 0;
 		const uint64_t world = Rd64(kEb + 0x27cf378);
 		const uint64_t chr   = world != 0 ? Rd64(world + 0x258) : 0;
+		{ // (repetir2) what the sign path sees, logged when it changes: FUN_006798f0 needs wrapper+0x12 == 1,
+		  // mgr+0x28 != -1 and mgr+0x26c < 1000001; FUN_0065fac0 needs mgr+0x26c >= 0, no own sign (+0x11c) ...
+			static std::string last;
+			char b[200];
+			std::snprintf(b, sizeof(b), "w=%llx lv2=%s on=%u mgr28=%d zona=%d propia=%u jugador_zona=%d sesion=%d",
+			              static_cast<unsigned long long>(w), lv2 == w + 8 ? "w+8" : "w+20", lv2 ? Rd8(lv2 + 0x12) : 0u,
+			              mgr ? static_cast<int>(Rd32(mgr + 0x28)) : -9, mgr ? static_cast<int>(Rd32(mgr + 0x26c)) : -9, mgr ? Rd8(mgr + 0x11c) : 0u,
+			              chr ? static_cast<int>(Rd32(chr + 0x674)) : -9, g_net_state.load());
+			if (last != b) {
+				last = b;
+				std::printf("[invocar] senales: %s\n", b);
+				std::fflush(stdout);
+			}
+		}
 		if (mgr != 0 && chr != 0 && Rd8(lv2 + 0x12) == 1) {
 			const int region = static_cast<int>(Rd32(chr + 0x674));
 			const int have   = static_cast<int>(Rd32(mgr + 0x26c));
