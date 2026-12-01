@@ -2673,24 +2673,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		if (plan.BlockDwords() != 0) { // (a stage with neither slots nor buffers reads no block)
 			BloquesSub::Timer sub_copy(BloquesSub::YBlockCopy); // (bloques-sub)
 			if (Techo::On()) BloquesSub::Count(BloquesSub::NBlocks);
-			// (bloque-igual, KYTY_BLOQUE_IGUAL_AB) el mismo bloque que la copia anterior de este hilo en este command buffer
-			if (BloqueIgual::On()) {
-				auto&          sched   = m_context.GetCommandScheduler();
-				const auto&    current = sched.Current();
-				const uint64_t command = reinterpret_cast<uint64_t>(&current), generation = current.GraphicsGeneration();
-				const uint64_t tick = sched.CurrentTick(), ring = upload.BufferDeviceAddress();
-				const auto     dwords = static_cast<uint32_t>(block.size());
-				if (const uint64_t same = BloqueIgual::Find(st, command, generation, tick, ring, block.data(), dwords); same != 0) {
-					blocks[st] = same;
-				} else {
-					blocks[st] = upload.BufferDeviceAddress() + upload.Copy(block.data(), block.size() * sizeof(uint32_t), 16);
-					// (tick y anillo despues de la copia: si la copia reinicio el command buffer, se apunta el nuevo)
-					BloqueIgual::Note(st, reinterpret_cast<uint64_t>(&sched.Current()), sched.Current().GraphicsGeneration(),
-					                  sched.CurrentTick(), upload.BufferDeviceAddress(), block.data(), dwords, blocks[st]);
-				}
-			} else {
-				blocks[st] = upload.BufferDeviceAddress() + upload.Copy(block.data(), block.size() * sizeof(uint32_t), 16);
-			}
+			blocks[st] = upload.BufferDeviceAddress() + upload.Copy(block.data(), block.size() * sizeof(uint32_t), 16);
 		}
 	}
 	return true;
