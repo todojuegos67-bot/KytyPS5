@@ -74,6 +74,17 @@ struct InvokeState {
 	std::vector<Cup> cups;
 	std::string      dest; // (invocar11) a guest: the spot of the host that summons it ("x,y,z")
 };
+// (ranking1) The online level's ranking for the launcher (POST /kyty/ranking, read only): the top 5 and my place.
+struct RankingEntry {
+	int         place = 0;
+	std::string name;
+	long long   points = 0;
+};
+struct RankingState {
+	std::vector<RankingEntry> top;
+	RankingEntry              me; // place 0: not ranked (no points)
+};
+bool Ranking(const std::string& host_port, const std::string& name, RankingState* out);
 bool Invoke(const std::string& host_port, const std::string& name, const std::string& password, const std::string& op, const std::string& to,
             const std::string& id, bool yes, InvokeState* state, std::string* error);
 

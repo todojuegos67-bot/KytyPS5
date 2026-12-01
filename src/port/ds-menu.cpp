@@ -492,6 +492,7 @@ bool PadCaptureFeed(const SDL_Event& e) {
 // Window thread, before the game's handling: true when the event is the menu's.
 namespace MenuNativo { bool OnEvent(const SDL_Event& e); } // (menu-nativo) ds-menu-nativo.inc
 namespace Invocar { bool OnEvent(const SDL_Event& e); } // (invocar1) ds-invocar.inc, KYTY_INVOCAR=1
+namespace Nivel { void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit); } // (ranking1) ds-nivel.inc
 bool OnEvent(const SDL_Event& e) {
 	// (ds-pc-port8) While F2's save and quit runs, the game gets no input (it is closing).
 	if (Resume::SaveAndQuitActive()) {
@@ -6728,6 +6729,8 @@ void DrawLauncher(float width, float height) {
 		};
 		key_row("F1", I18n::T("Opciones dentro del juego"), 0.0f);
 		key_row("F2", I18n::T("Modo ventana"), 1.6f);
+		// (ranking1) The online level's top 5 under the keys, right-aligned to the column's left edge.
+		Nivel::DrawRanking(fg, kf, std::floor(px - U(18)), y + U(8), U(1));
 	}
 
 	auto& io = ImGui::GetIO();

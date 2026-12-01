@@ -163,4 +163,80 @@ void Tick() {
 	}
 }
 
+// (ranking1) The launcher's ranking: loaded once in the background when the launcher is drawn (the server's
+// /kyty/ranking, read only, no login); the top 5 (place, name, points, medal) and my place if I am not among them;
+// "Sin conexión" if the server does not answer. A dark card under the key hints, the launcher's look.
+std::mutex                   g_rank_m;
+Port::Online::RankingState   g_rank;
+std::atomic<int>             g_rank_state {0}; // 0 not asked, 1 loading, 2 ready, 3 no connection
+
+void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit) {
+	if (fg == nullptr || f == nullptr) return;
+	if (int expected = 0; g_rank_state.compare_exchange_strong(expected, 1)) { // first draw: load it once
+		const std::string name = g_saved.online_name;
+		std::thread([name] {
+			Port::Online::RankingState st;
+			const bool ok = Port::Online::Ranking(Port::Online::ServerHost() + ":" + std::to_string(Port::Online::kDefaultPort), name, &st);
+			{
+				std::lock_guard lock(g_rank_m);
+				g_rank = st;
+			}
+			g_rank_state = ok ? 2 : 3;
+			std::printf("[ranking] %s: %zu en el top%s\n", ok ? "cargado" : "sin conexion", st.top.size(),
+			            ok && st.me.place > 0 ? (", tu puesto " + std::to_string(st.me.place)).c_str() : "");
+			std::fflush(stdout);
+			Bump();
+		}).detach();
+	}
+	const int   state = g_rank_state.load();
+	const float ts = std::max(11.0f, std::round(15 * unit)), bs = std::max(11.0f, std::round(14 * unit));
+	const float w = std::round(300 * unit), row = std::round(bs + 9 * unit), pad = std::round(10 * unit);
+	std::lock_guard lock(g_rank_m);
+	const bool  me_extra = state == 2 && g_rank.me.place > 5;
+	const int   rows     = state == 2 ? std::max<int>(1, static_cast<int>(g_rank.top.size())) + (me_extra ? 1 : 0) : 1;
+	const float h        = pad * 2 + ts + 8 * unit + rows * row + (me_extra ? 6 * unit : 0);
+	const ImVec2 p0 {right_x - w, y}, p1 {right_x, y + h};
+	for (int i = 3; i >= 1; i--) {
+		const float g = static_cast<float>(i) * 3 * unit;
+		fg->AddRectFilled({p0.x - g, p0.y - g}, {p1.x + g, p1.y + g}, IM_COL32(4, 5, 8, 34), 10 * unit + g);
+	}
+	fg->AddRectFilled(p0, p1, IM_COL32(4, 5, 8, 150), 10 * unit);
+	fg->AddRect(p0, p1, IM_COL32(204, 176, 122, 120), 10 * unit, 0, std::max(1.0f, 1.2f * unit));
+	const auto text = [&](float size, ImVec2 at, ImU32 col, const char* t) {
+		fg->AddText(f, size, {at.x + 1, at.y + 1}, IM_COL32(0, 0, 0, 190), t);
+		fg->AddText(f, size, at, col, t);
+	};
+	const ImU32 gold = IM_COL32(236, 206, 140, 255), ink = IM_COL32(236, 226, 204, 235), dim = IM_COL32(170, 164, 150, 220);
+	float       yy   = p0.y + pad;
+	text(ts, {p0.x + pad, yy}, gold, I18n::T("Clasificación online"));
+	yy += ts + 8 * unit;
+	if (state != 2) {
+		text(bs, {p0.x + pad, yy}, dim, state == 3 ? I18n::T("Sin conexión") : I18n::T("Cargando..."));
+		return;
+	}
+	if (g_rank.top.empty()) {
+		text(bs, {p0.x + pad, yy}, dim, I18n::T("Aún nadie tiene puntos."));
+		return;
+	}
+	const auto line = [&](const Port::Online::RankingEntry& e, bool mine) {
+		char a[16], b[48];
+		std::snprintf(a, sizeof(a), "%d.", e.place);
+		std::snprintf(b, sizeof(b), "%lld %s", e.points, I18n::T("pts"));
+		const ImU32 col = mine ? gold : ink;
+		text(bs, {p0.x + pad, yy}, e.place <= 3 ? gold : dim, a);
+		text(bs, {p0.x + pad + 30 * unit, yy}, col, e.name.c_str());
+		const ImVec2 sz = f->CalcTextSizeA(bs, FLT_MAX, 0, b);
+		const int    m  = Medal(e.points);
+		text(bs, {p1.x - pad - sz.x - 24 * unit, yy}, col, b);
+		DrawMedal(fg, {p1.x - pad - 8 * unit, yy + bs * 0.55f}, 7 * unit, m);
+		yy += row;
+	};
+	for (const auto& e: g_rank.top) line(e, e.name == g_rank.me.name && !e.name.empty());
+	if (me_extra) {
+		fg->AddLine({p0.x + pad, yy}, {p1.x - pad, yy}, IM_COL32(204, 176, 122, 60), 1.0f);
+		yy += 6 * unit;
+		line(g_rank.me, true);
+	}
+}
+
 } // namespace Nivel

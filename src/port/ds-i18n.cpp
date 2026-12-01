@@ -880,6 +880,10 @@ const Row kRows[] = {
 	{{"No (N)", "No (N)", "Não (N)", "Non (N)", "No (N)", "Nein (N)"}},
 	{{"Ha aceptado tu invocación", "Has accepted your summon", "Aceitou sua invocação", "A accepté votre invocation", "Ha accettato la tua evocazione", "Hat deine Herbeirufung angenommen"}},
 	{{"Ha rechazado tu invocación", "Has declined your summon", "Recusou sua invocação", "A refusé votre invocation", "Ha rifiutato la tua evocazione", "Hat deine Herbeirufung abgelehnt"}},
+	// (ranking1) the launcher's ranking
+	{{"Clasificaci\xC3\xB3n online", "Online ranking", "Classifica\xC3\xA7\xC3\xA3o online", "Classement en ligne", "Classifica online", "Online-Rangliste"}},
+	{{"Sin conexi\xC3\xB3n", "No connection", "Sem conex\xC3\xA3o", "Pas de connexion", "Nessuna connessione", "Keine Verbindung"}},
+	{{"A\xC3\xBAn nadie tiene puntos.", "Nobody has points yet.", "Ningu\xC3\xA9m tem pontos ainda.", "Personne n'a encore de points.", "Nessuno ha ancora punti.", "Noch hat niemand Punkte."}},
 	// (ronda1) the round's cup
 	{{"COPA GANADOR RONDA", "ROUND WINNER CUP", "TA\xC3\x87" "A VENCEDOR DA RODADA", "COUPE DU VAINQUEUR DE LA MANCHE", "COPPA VINCITORE DEL ROUND", "POKAL RUNDENSIEGER"}},
 	{{"EMPATE", "TIE", "EMPATE", "\xC3\x89" "GALIT\xC3\x89", "PAREGGIO", "UNENTSCHIEDEN"}},

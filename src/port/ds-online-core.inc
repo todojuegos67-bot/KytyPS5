@@ -915,6 +915,37 @@ struct Server {
 		for (const auto& n: r.quien) copas[n].push_back(cup);
 		Log("[ronda] " + sid + " acaba (" + why + "): gana " + res + " con " + std::to_string(best) + " puntos");
 	}
+	// (ranking1) The online level's ranking (niveles.json): the top 5 {puesto, nombre, puntos} and, if "name" is given,
+	// that player's {puesto, puntos} (puesto 0: no points yet). Read only.
+	J Ranking(const J& p) {
+		std::vector<std::pair<long long, std::string>> all;
+		for (const auto& [n, v]: niveles.o) all.push_back({v.AsInt(), n});
+		std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+		J top = J::Arr();
+		for (size_t i = 0; i < all.size() && i < 5; i++) {
+			J e = J::Obj();
+			e.Set("puesto", J::Int(static_cast<long long>(i + 1)));
+			e.Set("nombre", J::Str(all[i].second));
+			e.Set("puntos", J::Int(all[i].first));
+			top.Push(e);
+		}
+		J out = J::Obj();
+		out.Set("ok", J::Bool(true));
+		out.Set("top", top);
+		out.Set("jugadores", J::Int(static_cast<long long>(all.size())));
+		if (const J* nm = p.Get("name"); nm != nullptr && !nm->AsStr().empty()) {
+			J me = J::Obj();
+			me.Set("puesto", J::Int(0));
+			me.Set("puntos", J::Int(0));
+			for (size_t i = 0; i < all.size(); i++)
+				if (all[i].second == nm->AsStr()) {
+					me.Set("puesto", J::Int(static_cast<long long>(i + 1)));
+					me.Set("puntos", J::Int(all[i].first));
+				}
+			out.Set("yo", me);
+		}
+		return out;
+	}
 	void RondaBarrer() {
 		std::vector<std::pair<std::string, std::string>> end;
 		for (const auto& [sid, r]: rondas) {
@@ -1382,7 +1413,7 @@ inline void ServeClient(Server* srv, sock_t c, std::string client) {
 		int         status = 200;
 		std::string out;
 		const std::string bare = path.substr(0, path.find('?'));
-		if (bare.rfind("/cuenta/", 0) == 0 || bare.rfind("/v1/", 0) == 0 || bare == "/kyty/push" || bare == "/kyty/estado" || bare == "/kyty/miembros" || bare == "/kyty/chat" || bare == "/kyty/invocar") {
+		if (bare.rfind("/cuenta/", 0) == 0 || bare.rfind("/v1/", 0) == 0 || bare == "/kyty/push" || bare == "/kyty/estado" || bare == "/kyty/miembros" || bare == "/kyty/chat" || bare == "/kyty/invocar" || bare == "/kyty/ranking") {
 			J p;
 			if (!Parse(body, &p) || p.t != J::T::Obj) p = J::Obj();
 			J    res;
@@ -1406,6 +1437,8 @@ inline void ServeClient(Server* srv, sock_t c, std::string client) {
 					res.Set("events", list);
 				} else if (bare == "/kyty/chat") { // (chat1)
 					res = srv->Chat(p, &status);
+				} else if (bare == "/kyty/ranking") { // (ranking1) read only, no account: the launcher's ranking
+					res = srv->Ranking(p);
 				} else if (bare == "/kyty/invocar") { // (invocar1)
 					res = srv->Invocar(p, &status);
 				} else if (bare == "/kyty/miembros") { // the players of a session, flat (the emulator's session signaling)

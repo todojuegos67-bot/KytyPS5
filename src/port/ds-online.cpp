@@ -638,6 +638,23 @@ bool Chat(const std::string& host_port, const std::string& name, const std::stri
 }
 
 // (invocar1) The F3 summon list's call (see ds-online.h).
+bool Ranking(const std::string& host_port, const std::string& name, RankingState* out) { // (ranking1)
+	using OnlineCore::J;
+	J body = J::Obj();
+	if (!name.empty()) body.Set("name", J::Str(name));
+	int         status = 0;
+	std::string reply;
+	if (!HttpPost(host_port, "/kyty/ranking", OnlineCore::Dump(body), 4000, &status, &reply) || status != 200) return false;
+	J j;
+	if (!OnlineCore::Parse(reply, &j) || j.t != J::T::Obj) return false;
+	if (const J* t = j.Get("top"); t != nullptr && t->t == J::T::Arr)
+		for (const auto& e: t->a)
+			out->top.push_back({static_cast<int>(e.Get("puesto") ? e.Get("puesto")->AsInt() : 0), e.Get("nombre") ? e.Get("nombre")->AsStr() : "",
+			                    e.Get("puntos") ? e.Get("puntos")->AsInt() : 0});
+	if (const J* m = j.Get("yo")) out->me = {static_cast<int>(m->Get("puesto") ? m->Get("puesto")->AsInt() : 0), name, m->Get("puntos") ? m->Get("puntos")->AsInt() : 0};
+	return true;
+}
+
 bool Invoke(const std::string& host_port, const std::string& name, const std::string& password, const std::string& op, const std::string& to,
             const std::string& id, bool yes, InvokeState* state, std::string* error) {
 	using OnlineCore::J;
