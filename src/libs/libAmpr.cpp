@@ -16,6 +16,7 @@
 #include "f0-measure.h" // (esperas, KYTY_ESPERAS: the game thread's reads)
 #include "local-platform.h"
 #include "rando-msb.h"
+#include "niebla-multi.h" // (niebla2) the host-only light fogs: the game reads its scripts through AMPR
 #include "menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
 #include "scene-tags.h"
 #include "shader-gate.h"
@@ -1808,6 +1809,14 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
 			std::memcpy(reinterpret_cast<void*>(destination), copy.data(), static_cast<size_t>(n));
 			LibKernel::Memory::FinishHostOverwrite(destination, n, prepared);
 		}
+	}
+	// (niebla2) The map scripts (script/*.luabnd, *.lua) come through here (AMPR), not through read/pread: niebla1 only
+	// hooked those and never saw one (log 20261201-014138-794: no "[niebla]" line at all). The same in-memory edit.
+	if (result == OK && bytes_read != nullptr && *bytes_read > 0 && NieblaMulti::On() && NieblaMulti::IsScript(host_path)) {
+		const auto n        = *bytes_read;
+		const bool prepared = LibKernel::Memory::PrepareHostOverwrite(destination, n);
+		NieblaMulti::Apply(host_path, static_cast<int64_t>(file_offset), reinterpret_cast<void*>(destination), static_cast<uint32_t>(n));
+		LibKernel::Memory::FinishHostOverwrite(destination, n, prepared);
 	}
 	return result;
 }

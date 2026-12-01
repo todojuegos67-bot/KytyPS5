@@ -26,6 +26,7 @@
 #include "port/ds-i18n.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -72,6 +73,11 @@ bool        CreateAccount(const std::string& /*host*/, const std::string& /*name
 std::string ServerState(const std::string& /*host_port*/) { return {}; }
 bool        Chat(const std::string& /*host_port*/, const std::string& /*name*/, const std::string& /*password*/, const std::string& /*to*/,
                  const std::string& /*text*/, std::vector<ChatMessage>* /*inbox*/, std::vector<std::string>* /*online*/, std::string* error) {
+	if (error != nullptr) *error = I18n::T("online no incluido en esta compilación");
+	return false;
+}
+bool        Invoke(const std::string& /*host_port*/, const std::string& /*name*/, const std::string& /*password*/, const std::string& /*op*/,
+                   const std::string& /*to*/, const std::string& /*id*/, bool /*yes*/, InvokeState* /*state*/, std::string* error) {
 	if (error != nullptr) *error = I18n::T("online no incluido en esta compilación");
 	return false;
 }
@@ -628,6 +634,118 @@ bool Chat(const std::string& host_port, const std::string& name, const std::stri
 	if (online)
 		if (const J* c = j.Get("conectados"))
 			for (const auto& e: c->a) online->push_back(e.AsStr());
+	return true;
+}
+
+// (invocar1) The F3 summon list's call (see ds-online.h).
+bool Ranking(const std::string& host_port, const std::string& name, RankingState* out) { // (ranking1)
+	using OnlineCore::J;
+	J body = J::Obj();
+	if (!name.empty()) body.Set("name", J::Str(name));
+	int         status = 0;
+	std::string reply;
+	if (!HttpPost(host_port, "/kyty/ranking", OnlineCore::Dump(body), 4000, &status, &reply) || status != 200) return false;
+	J j;
+	if (!OnlineCore::Parse(reply, &j) || j.t != J::T::Obj) return false;
+	if (const J* t = j.Get("top"); t != nullptr && t->t == J::T::Arr)
+		for (const auto& e: t->a)
+			out->top.push_back({static_cast<int>(e.Get("puesto") ? e.Get("puesto")->AsInt() : 0), e.Get("nombre") ? e.Get("nombre")->AsStr() : "",
+			                    e.Get("puntos") ? e.Get("puntos")->AsInt() : 0});
+	if (const J* t = j.Get("duelos_top"); t != nullptr && t->t == J::T::Arr) // (duelo2)
+		for (const auto& e: t->a)
+			out->duels.push_back({static_cast<int>(e.Get("puesto") ? e.Get("puesto")->AsInt() : 0), e.Get("nombre") ? e.Get("nombre")->AsStr() : "",
+			                      e.Get("puntos") ? e.Get("puntos")->AsInt() : 0, e.Get("derrotas") ? e.Get("derrotas")->AsInt() : 0});
+	if (const J* m = j.Get("yo")) out->me = {static_cast<int>(m->Get("puesto") ? m->Get("puesto")->AsInt() : 0), name, m->Get("puntos") ? m->Get("puntos")->AsInt() : 0};
+	return true;
+}
+
+// (grupo2) The group password F3 matches with (the game's own Network > Password, read on the game thread by
+// ds-invocar.inc; "todojuegos67" when it is off or empty). Sent as "grupo" with every /kyty/invocar call.
+std::mutex  g_group_m;
+std::string g_group;
+void SetInvokeGroup(const std::string& group) {
+	std::lock_guard lock(g_group_m);
+	g_group = group;
+}
+std::string InvokeGroup() {
+	std::lock_guard lock(g_group_m);
+	return g_group;
+}
+
+bool Invoke(const std::string& host_port, const std::string& name, const std::string& password, const std::string& op, const std::string& to,
+            const std::string& id, bool yes, InvokeState* state, std::string* error) {
+	using OnlineCore::J;
+	J body = J::Obj();
+	body.Set("name", J::Str(name));
+	body.Set("password", J::Str(password));
+	body.Set("op", J::Str(op.empty() ? std::string("lista") : op));
+	if (!to.empty()) body.Set("to", J::Str(to));
+	if (!id.empty()) body.Set("id", J::Str(id));
+	if (op == "responder") body.Set("si", J::Bool(yes));
+	// (invocar6) the randomizer's sala (KYTY_DS_SALA, "" without it): F3 lists and invites only players with the same
+	// world (same seed / difficulty / worlds), as the randomizer's online already keeps them apart.
+	if (const char* sala = std::getenv("KYTY_DS_SALA"); sala != nullptr) body.Set("sala", J::Str(sala));
+	if (const std::string g = InvokeGroup(); !g.empty()) body.Set("grupo", J::Str(g)); // (grupo2)
+	int         status = 0;
+	std::string reply;
+	if (!HttpPost(host_port, "/kyty/invocar", OnlineCore::Dump(body), 4000, &status, &reply) || status == 0) {
+		if (error) *error = I18n::T("el servidor no responde");
+		return false;
+	}
+	J j;
+	if (!OnlineCore::Parse(reply, &j) || j.t != J::T::Obj) {
+		if (error) *error = I18n::T(status == 404 ? "el servidor no tiene invocaciones (actualízalo)" : "respuesta del servidor no válida");
+		return false;
+	}
+	if (const J* ok = j.Get("ok"); ok == nullptr || !ok->b) {
+		if (error) *error = j.Get("error") ? j.Get("error")->AsStr() : I18n::T("error del servidor");
+		static int said = 0; // (release2) what the server answered, for the log (first 5 times)
+		if (said++ < 5) {
+			std::printf("[invocar] respuesta del servidor %s (HTTP %d): %s\n", host_port.c_str(), status, reply.substr(0, 300).c_str());
+			std::fflush(stdout);
+		}
+		return false;
+	}
+	if (state != nullptr) {
+		if (const J* c = j.Get("conectados"))
+			for (const auto& e: c->a) state->online.push_back(e.AsStr());
+		if (const J* c = j.Get("invitaciones"))
+			for (const auto& e: c->a)
+				state->invitations.push_back({e.Get("id") ? e.Get("id")->AsStr() : "", e.Get("de") ? e.Get("de")->AsStr() : "", e.Get("t") ? e.Get("t")->AsInt() : 0,
+				                              e.Get("invasion") != nullptr && e.Get("invasion")->t == J::T::Bool && e.Get("invasion")->b});
+		if (const J* c = j.Get("respuestas"))
+			for (const auto& e: c->a)
+				state->answers.push_back({e.Get("id") ? e.Get("id")->AsStr() : "", e.Get("a") ? e.Get("a")->AsStr() : "",
+				                          e.Get("si") != nullptr && e.Get("si")->t == J::T::Bool && e.Get("si")->b,
+				                          e.Get("cuenta") ? e.Get("cuenta")->AsStr() : std::string(),
+				                          e.Get("invasion") != nullptr && e.Get("invasion")->t == J::T::Bool && e.Get("invasion")->b});
+		if (const J* i = j.Get("id")) state->id = i->AsStr();
+		if (const J* v = j.Get("cuenta_invasor")) state->invader = v->AsStr(); // (duelo1)
+		if (const J* v = j.Get("puntos")) state->points = v->AsInt(); // (nivel1)
+		if (const J* v = j.Get("destino")) state->dest = v->AsStr(); // (invocar11)
+		if (const J* v = j.Get("copas"); v != nullptr && v->t == J::T::Arr) // (ronda1)
+			for (const auto& c: v->a) {
+				InvokeState::Cup cup;
+				if (const J* w = c.Get("ganadores"); w != nullptr && w->t == J::T::Arr)
+					for (const auto& n: w->a) cup.winners.push_back(n.AsStr());
+				if (const J* pt = c.Get("puntos")) cup.points = pt->AsInt();
+				cup.duel = c.Get("duelo") != nullptr && c.Get("duelo")->t == J::T::Bool && c.Get("duelo")->b; // (duelo2)
+				if (const J* all = c.Get("todos"); all != nullptr && all->t == J::T::Obj) { // (perder1)
+					for (const auto& [n, x]: all->o) cup.all.emplace_back(n, x.AsInt());
+					std::stable_sort(cup.all.begin(), cup.all.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+				}
+				if (!cup.winners.empty()) state->cups.push_back(cup);
+			}
+		if (const J* v = j.Get("niveles"); v != nullptr && v->t == J::T::Obj)
+			for (const auto& [n, x]: v->o) state->levels[n] = x.AsInt();
+		if (const J* v = j.Get("duelos"); v != nullptr && v->t == J::T::Obj) // (duelo2)
+			for (const auto& [n, x]: v->o) state->duel_wins[n] = x.AsInt();
+		if (const J* g = j.Get("regalos"); g != nullptr && g->t == J::T::Obj) { // (regalo1)
+			if (const J* n = g->Get("pendientes")) state->gifts_owed = static_cast<int>(n->AsInt());
+			if (const J* d = g->Get("dados"); d != nullptr && d->t == J::T::Arr)
+				for (const auto& k: d->a) state->gifts_given.push_back(k.AsStr());
+		}
+	}
 	return true;
 }
 

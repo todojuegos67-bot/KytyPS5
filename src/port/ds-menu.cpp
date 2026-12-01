@@ -31,6 +31,8 @@ namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint3
 #include "loader/demonsSoulsSuperResolution.h" // (reescalado-vivo) Reescalador en vivo
 #include "common/abi.h" // (menu-nativo) KYTY_SYSV_ABI: the game's convar setters
 #include "loader/demonsSoulsInventory.h" // (trucos3) items and spells added on the game thread
+#include "loader/demonsSoulsInmortal.h"  // (nivel1) the kills of this player (PollKills)
+#include "local/rando-trofeos.h"         // (nivel1) the zone bosses' flags (kFlagsPtr)
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window.h" // (pantalla-vivo) WindowRequestSize
 #include "libs/trophy.h"
@@ -77,6 +79,7 @@ namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint3
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <random> // (regalo1) the gifts' pick
 #include <sstream> // (lanzador-recuerda) SaveChanged
 #include <mutex>
 #include <string>
@@ -89,6 +92,10 @@ namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint3
 #include <windows.h>
 #include <shellapi.h>
 #endif
+
+namespace Libs::Network::Online {
+void SetGameThreadHook(void (*hook)()); // (invocar6) libs/network.cpp: run on the game's matching thread (sceNpCheckCallback)
+} // namespace Libs::Network::Online
 
 namespace Port {
 
@@ -485,6 +492,8 @@ bool PadCaptureFeed(const SDL_Event& e) {
 
 // Window thread, before the game's handling: true when the event is the menu's.
 namespace MenuNativo { bool OnEvent(const SDL_Event& e); } // (menu-nativo) ds-menu-nativo.inc
+namespace Invocar { bool OnEvent(const SDL_Event& e); } // (invocar1) ds-invocar.inc, KYTY_INVOCAR=1
+namespace Nivel { void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit, float hx, float hy); float HeaderWidth(ImFont* f, float unit); } // (ranking1) ds-nivel.inc
 bool OnEvent(const SDL_Event& e) {
 	// (ds-pc-port8) While F2's save and quit runs, the game gets no input (it is closing).
 	if (Resume::SaveAndQuitActive()) {
@@ -500,7 +509,8 @@ bool OnEvent(const SDL_Event& e) {
 			default: return false;
 		}
 	}
-	if (MenuNativo::OnEvent(e)) return true; // (menu-nativo) F3 / L3 over the game's menu, and the panel's keys
+	if (MenuNativo::OnEvent(e)) return true; // (menu-nativo) F4 / L3 over the game's menu, and the panel's keys
+	if (!g_open.load() && Invocar::OnEvent(e)) return true; // (invocar1) F3 list / the Sí-No notice (only with KYTY_INVOCAR=1)
 	const bool open = g_open.load();
 	{
 		// (online6) The emulator stops SDL's text input at start (window.cpp: no SDL_TEXTINPUT at all): while F2 is open it
@@ -6675,36 +6685,58 @@ void DrawLauncher(float width, float height) {
 		// its edges, so it reads over the art. Only the top-right corner: the launcher's column and tiles are at the
 		// bottom, the rows grow to the left for longer languages.
 		ImFont*      kf    = g_font_display != nullptr ? g_font_display : f;
-		const float  ksize = std::max(11.0f, std::round(U(13)));          // the key's letters
-		const float  tsize = std::max(11.0f, std::round(U(14)));          // the text
-		const float  kh    = std::round(ksize + U(9));                     // the cap's height
-		const float  gap   = std::round(U(9));                             // cap -> text
+		// (lanzador-der1) All at the right edge, under the fork line, compact, one width for every plate (the widest
+		// text), and shrunk if it would not fit beside the art: never over the centre.
+		// (lanzador-centro1) Top centre, against the top edge: one compact row F1 · F2 · F3 · > ONLINE (two rows when one
+		// does not fit), only in the middle band (the logo on the left, the "Fork" line and the launcher's column on the
+		// right stay free); shrunk down to 60 % if needed, else hidden. The ONLINE card opens downwards, centred.
+		const char* krow_key[3]  = {"F1", "F2", "F3"};
+		const char* krow_text[3] = {I18n::T("Opciones dentro del juego"), I18n::T("Modo ventana"), I18n::T("o START + Cruz: invocar jugadores (online)")};
+		const float band_l = std::max(width * 0.22f, margin), band_r = std::min(width * 0.78f, px - U(18));
+		const float band   = std::max(0.0f, band_r - band_l);
+		const auto  plate_w = [&](float sc, int i) {
+			const float ks = std::max(10.0f, std::round(U(12) * sc)), ts2 = std::max(10.0f, std::round(U(13) * sc)), kh2 = std::round(ks + U(7) * sc);
+			const float kw = std::round(std::max(kh2 * 1.25f, kf->CalcTextSizeA(ks, FLT_MAX, 0.0f, "F3").x + U(12)));
+			return U(10) + kw + std::round(U(8) * sc) + kf->CalcTextSizeA(ts2, FLT_MAX, 0.0f, krow_text[i]).x + U(6);
+		};
+		const float sep = U(14);
+		float       kscale = 1.0f;
+		bool        two_rows = false;
+		for (;;) {
+			const float online_w = Nivel::HeaderWidth(kf, U(1) * kscale);
+			const float one = plate_w(kscale, 0) + plate_w(kscale, 1) + plate_w(kscale, 2) + online_w + sep * 3;
+			const float r1  = plate_w(kscale, 0) + plate_w(kscale, 1) + sep, r2 = plate_w(kscale, 2) + online_w + sep;
+			if (one <= band) { two_rows = false; break; }
+			if (std::max(r1, r2) <= band) { two_rows = true; break; }
+			kscale -= 0.05f;
+			if (kscale < 0.6f) break;
+		}
+		const bool   keys_fit = kscale >= 0.6f;
+		const float  ksize = std::max(10.0f, std::round(U(12) * kscale));   // the key's letters
+		const float  tsize = std::max(10.0f, std::round(U(13) * kscale));   // the text
+		const float  kh    = std::round(ksize + U(7) * kscale);             // the cap's height (compact)
+		const float  gap   = std::round(U(8) * kscale);                     // cap -> text
 		const float  t     = static_cast<float>(ImGui::GetTime());
-		float        y     = std::floor(margin + U(4));
-		const auto   key_row = [&](const char* key, const char* text, float phase) {
+		const auto   key_row = [&](const char* key, const char* text, float phase, float lx, float y) {
 			const ImVec2 kts = kf->CalcTextSizeA(ksize, FLT_MAX, 0.0f, key);
 			const ImVec2 tts = kf->CalcTextSizeA(tsize, FLT_MAX, 0.0f, text);
-			const float  kw  = std::round(std::max(kh * 1.25f, kts.x + U(14)));
-			// (fixlayout-1127) Right-aligned to the left edge of the launcher's column (px), never over it: the options
-			// panel opens inside that column, and the badges used to sit on its first box.
-			const float  rx  = std::floor(px - U(18));
-			const float  tx  = std::floor(rx - tts.x);
-			const ImVec2 k0 {std::floor(tx - gap - kw), y}, k1 {k0.x + kw, y + kh};
+			const float  kw  = std::round(std::max(kh * 1.25f, kf->CalcTextSizeA(ksize, FLT_MAX, 0.0f, "F3").x + U(12)));
+			const ImVec2 k0 {std::floor(lx + U(10)), y}, k1 {k0.x + kw, y + kh};
+			const float  tx  = std::floor(k1.x + gap);
+			const float  rx  = tx + tts.x;
 			// The backing: a dark plate behind the cap and the text, feathered in three steps.
-			const ImVec2 b0 {k0.x - U(10), y - U(5)}, b1 {rx + U(6), y + kh + U(5)};
+			const ImVec2 b0 {lx, y - U(5)}, b1 {rx + U(6), y + kh + U(5)};
 			for (int i = 3; i >= 1; i--) {
 				const float g = static_cast<float>(i) * U(3);
 				fg->AddRectFilled({b0.x - g, b0.y - g}, {b1.x + g, b1.y + g}, IM_COL32(4, 5, 8, 34), U(10) + g);
 			}
-			fg->AddRectFilled(b0, b1, IM_COL32(4, 5, 8, 120), U(10));
-			// The glow: breathing slowly (about 3 s), a little out of step between the rows.
+			fg->AddRectFilled(b0, b1, IM_COL32(4, 5, 8, 185), U(8));
 			const float pulse = 0.5f + 0.5f * std::sin(t * 2.1f + phase);
 			for (int i = 3; i >= 1; i--) {
 				const float g = static_cast<float>(i) * U(1.6f);
 				fg->AddRect({k0.x - g, k0.y - g}, {k1.x + g, k1.y + g}, IM_COL32(230, 180, 90, static_cast<int>((14.0f + 26.0f * pulse) / i)), U(5) + g, 0,
 				            std::max(1.0f, U(1.6f)));
 			}
-			// The cap: dark plate, a lighter top (the key's bevel), the gold rim and a fine inner line.
 			fg->AddRectFilled(k0, k1, IM_COL32(16, 15, 19, 240), U(5));
 			fg->AddRectFilledMultiColor({k0.x + U(2), k0.y + U(2)}, {k1.x - U(2), k0.y + kh * 0.5f}, IM_COL32(90, 70, 40, 70), IM_COL32(90, 70, 40, 70),
 			                            IM_COL32(90, 70, 40, 0), IM_COL32(90, 70, 40, 0));
@@ -6713,15 +6745,34 @@ void DrawLauncher(float width, float height) {
 			const ImVec2 kat {std::floor(k0.x + (kw - kts.x) * 0.5f), std::floor(k0.y + (kh - kts.y) * 0.5f)};
 			fg->AddText(kf, ksize, {kat.x + 1, kat.y + 1}, IM_COL32(0, 0, 0, 200), key);
 			fg->AddText(kf, ksize, kat, IM_COL32(236, 206, 140, 255), key);
-			// The text, with the fork line's soft shadow.
 			const ImVec2 tat {tx, std::floor(y + (kh - tts.y) * 0.5f)};
-			fg->AddText(kf, tsize, {tat.x + 1, tat.y + 1}, IM_COL32(0, 0, 0, 190), text);
-			fg->AddText(kf, tsize, {tat.x + 1.5f, tat.y + 1.5f}, IM_COL32(0, 0, 0, 90), text);
-			fg->AddText(kf, tsize, tat, IM_COL32(236, 226, 204, 235), text);
-			y += kh + std::round(U(9));
+			fg->AddText(kf, tsize, {tat.x + 1, tat.y + 1}, IM_COL32(0, 0, 0, 230), text);
+			fg->AddText(kf, tsize, {tat.x + 1.5f, tat.y + 1.5f}, IM_COL32(0, 0, 0, 140), text);
+			fg->AddText(kf, tsize, tat, IM_COL32(252, 246, 232, 255), text);
 		};
-		key_row("F1", I18n::T("Opciones dentro del juego"), 0.0f);
-		key_row("F2", I18n::T("Modo ventana"), 1.6f);
+		if (keys_fit) {
+			const float online_w = Nivel::HeaderWidth(kf, U(1) * kscale);
+			const float row_h    = kh + std::round(U(12) * kscale);
+			float       y        = std::floor(U(10));
+			float       hx = 0, hy = 0;
+			if (!two_rows) {
+				float x = std::floor((band_l + band_r - (plate_w(kscale, 0) + plate_w(kscale, 1) + plate_w(kscale, 2) + online_w + sep * 3)) * 0.5f);
+				for (int i = 0; i < 3; i++) key_row(krow_key[i], krow_text[i], 1.6f * i, x, y), x += plate_w(kscale, i) + sep;
+				hx = x, hy = y - U(5);
+				y += row_h;
+			} else {
+				float x = std::floor((band_l + band_r - (plate_w(kscale, 0) + plate_w(kscale, 1) + sep)) * 0.5f);
+				for (int i = 0; i < 2; i++) key_row(krow_key[i], krow_text[i], 1.6f * i, x, y), x += plate_w(kscale, i) + sep;
+				y += row_h;
+				x = std::floor((band_l + band_r - (plate_w(kscale, 2) + online_w + sep)) * 0.5f);
+				key_row(krow_key[2], krow_text[2], 3.2f, x, y);
+				hx = x + plate_w(kscale, 2) + sep, hy = y - U(5);
+				y += row_h;
+			}
+			// (ranking1, lanzador-centro1) the ONLINE header in the row; its card opens under the row, centred
+			const float card_w = std::round(280 * U(1) * kscale);
+			Nivel::DrawRanking(fg, kf, std::floor((band_l + band_r + card_w) * 0.5f), y + U(4), U(1) * kscale, hx, hy);
+		}
 	}
 
 	auto& io = ImGui::GetIO();
@@ -7115,10 +7166,12 @@ void DrawLauncher(float width, float height) {
 }
 
 namespace MenuNativo { bool Visible(); bool NoticeActive(); }
+namespace Invocar { bool Visible(); } // (invocar1)
 bool WantsOverlay() {
 	return MenuNativo::Visible() || MenuNativo::NoticeActive() || // (menu-aplicar 3) what APLICAR did, on screen
 	       MetricsPanel::Shown() || g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing() || // (ds-pc-port38: the fade-out)
-	       ChatUi::ToastActive(); // (chat1) a notice on screen
+	       ChatUi::ToastActive() || // (chat1) a notice on screen
+	       Invocar::Visible();      // (invocar1) the F3 list or the Sí/No notice (KYTY_INVOCAR=1)
 }
 
 // (port34) F2 > Ver trofeos: every trophy of the game, as the PS5's trophy page. Drawn with draw lists in one window of
@@ -10407,6 +10460,10 @@ void FriendsInline(float unit) {
 }
 } // namespace ChatUi
 
+#include "port/ds-nivel.inc"   // (nivel1) the online level: points for the enemies killed online (before ds-invocar: its list shows them)
+#include "port/ds-regalos.inc" // (regalo1) online rewards: the cup's 200 souls and the gifts for the points (before ds-invocar: its worker feeds it)
+#include "port/ds-invocar.inc" // (invocar1) KYTY_INVOCAR=1: F3 summon list and the Sí/No notice
+
 namespace Multiplayer {
 namespace On = Port::Online;
 std::mutex  g_m;
@@ -10992,6 +11049,9 @@ void DrawInGame(float width, float height) {
 	MetricsPanel::Draw(width, height); // (ds-pc-port41) under the menu too
 	ChatUi::DrawToasts(width, height); // (chat1) a message or a friend connecting, top right
 	MenuNativo::DrawNotice(width, height); // (menu-aplicar 3) what APLICAR did: the 3D size, the upscaler, the output
+	Nivel::Tick(); // (nivel1) every frame: the kills of this player (online only)
+	if (!g_open.load()) Invocar::Draw(width, height); // (invocar1) KYTY_INVOCAR=1
+	if (!g_open.load()) Regalo::Draw(width, height);  // (regalo1) a gift / souls notice
 	if (!g_open.load() && !Resume::SaveAndQuitActive() && MenuNativo::Visible()) { // (menu-nativo)
 		MenuNativo::Draw(width, height);
 		return;
@@ -11047,6 +11107,7 @@ void Presented() {
 	MenuNativo::Tick();  // (menu-nativo) the game's menu state (KYTY_MENU_NATIVO=1; nothing when off)
 	Cheats::Tick();      // (trucos) each presented frame (DrawInGame runs only with the overlay up); work every 0.5 s
 	ChatUi::Start();     // (chat1) once: the chat's worker (messages and friends' notices in the game)
+	Invocar::Start();    // (invocar1) once, only with KYTY_INVOCAR=1: the F3 list's worker
 }
 
 void WindowCreated(SDL_Window* window) {

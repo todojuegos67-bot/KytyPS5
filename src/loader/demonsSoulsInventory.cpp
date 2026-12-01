@@ -569,6 +569,72 @@ bool Add(Kind kind, int id, int quantity) {
 	return true;
 }
 
+// (regalo1) see the header: online rewards, game thread only, no cheat lock.
+bool GiveNow(Kind kind, int id, int quantity) {
+	if (g_base == 0 || id < 0 || kind == Kind::Souls) return false;
+	const bool ok = Run({kind, id, quantity < 1 ? 1 : (quantity > 99 ? 99 : quantity)});
+	std::printf("[regalo] AddItem tipo %d id %d x%d: %s\n", static_cast<int>(kind), id, quantity, ok ? "dado" : "rechazado por el juego");
+	return ok;
+}
+
+bool AddSoulsNow(int add, int* before, int* after) {
+	if (g_base == 0) return false;
+	const uint64_t holder = *reinterpret_cast<const uint64_t*>(g_base + PgdHolder);
+	const uint64_t pgd    = holder != 0 ? *reinterpret_cast<const uint64_t*>(holder + 0x10) : 0;
+	if (pgd == 0) return false;
+	auto*         souls = reinterpret_cast<int32_t*>(pgd + 0x80);
+	const int64_t v     = static_cast<int64_t>(*souls) + add;
+	if (before != nullptr) *before = *souls;
+	*souls = static_cast<int32_t>(v < 0 ? 0 : (v > 999999999 ? 999999999 : v));
+	if (after != nullptr) *after = *souls;
+	return true;
+}
+
+bool NameNow(Kind kind, int id, std::string* out) {
+	if (g_base == 0 || out == nullptr || kind == Kind::Souls) return false;
+	return Name(static_cast<int>(kind), id, out);
+}
+
+int HeldNow(Kind kind, int id, bool family) {
+	if (g_base == 0) return -1;
+	const uint64_t holder = *reinterpret_cast<const uint64_t*>(g_base + PgdHolder);
+	const uint64_t pgd    = holder != 0 ? *reinterpret_cast<const uint64_t*>(holder + 0x10) : 0;
+	if (pgd == 0) return -1;
+	if (kind == Kind::Magic) {
+		const uint64_t magic = *reinterpret_cast<const uint64_t*>(pgd + 0x5d0);
+		if (magic == 0) return -1;
+		const int n = std::clamp(*reinterpret_cast<const int32_t*>(magic + 0x10), 0, 0x80);
+		for (int i = 0; i < n; i++)
+			if (*reinterpret_cast<const int32_t*>(magic + 0x18 + 0x10 * i) == id) return 1;
+		return 0;
+	}
+	if (kind == Kind::Souls) return 0;
+	static constexpr uint32_t kType[] = {0x00000000u, 0x10000000u, 0x20000000u, 0x40000000u};
+	const uint32_t type  = kType[static_cast<int>(kind)];
+	const bool     fam   = family && kind == Kind::Weapon;
+	const auto     match = [&](uint32_t t, int v) { return t == type && (fam ? v / 100 == id / 100 : v == id); };
+	int            held  = 0;
+	const uint64_t inv   = pgd + 0x130;
+	const int      n     = std::clamp(*reinterpret_cast<const int32_t*>(inv + 0x128), 0, 0x1000);
+	const uint64_t arr   = *reinterpret_cast<const uint64_t*>(inv + 0x130);
+	for (int i = 0; arr != 0 && i < n; i++) {
+		const uint64_t e = arr + 0x20ull * i;
+		if (*reinterpret_cast<const uint8_t*>(e + 0x14) == 1 && match(*reinterpret_cast<const uint32_t*>(e), *reinterpret_cast<const int32_t*>(e + 4)))
+			held += std::max(1, *reinterpret_cast<const int32_t*>(e + 8));
+	}
+	const uint64_t box = *reinterpret_cast<const uint64_t*>(pgd + 0x5e0);
+	if (box != 0) {
+		const int last = std::min(*reinterpret_cast<const int32_t*>(box + 0xc014), 0x7ff);
+		for (int i = 0; i <= last; i++) {
+			const uint64_t e = box + 0x14 + 0x18ull * i;
+			const uint32_t w = *reinterpret_cast<const uint32_t*>(e);
+			if (w == 0xffffffffu || !match(w & 0xf0000000u, static_cast<int>(w & 0x0fffffffu))) continue;
+			held += std::max(1, static_cast<int>(*reinterpret_cast<const uint8_t*>(e + 8) | (*reinterpret_cast<const uint8_t*>(e + 9) & 3) << 8));
+		}
+	}
+	return held;
+}
+
 int ResultSeq() {
 	return g_seq.load();
 }

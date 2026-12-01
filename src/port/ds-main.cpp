@@ -1483,7 +1483,19 @@ int main(int argc, char* argv[]) {
 	}
 
 	// One game at a time (a restart waits for the one before to end).
-	HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\DemonsSoulsPC");
+	// (invocar2) KYTY_INVOCAR=1: one game per FOLDER (the mutex name carries a hash of the folder), so two installs on the
+	// same PC (each with its settings.ini and its account) can run at once to test the F3 summon. Off: as before.
+	const std::wstring single_name = [&root] {
+		const char* v = std::getenv("KYTY_INVOCAR");
+		if (v == nullptr || v[0] != '1') return std::wstring(L"Local\\DemonsSoulsPC");
+		uint64_t h = 1469598103934665603ull;
+		for (wchar_t c: root.wstring()) h = (h ^ static_cast<uint64_t>(std::towlower(c))) * 1099511628211ull;
+		wchar_t buf[64];
+		std::swprintf(buf, 64, L"Local\\DemonsSoulsPC-%016llx", static_cast<unsigned long long>(h));
+		std::printf("[invocar] varias instancias permitidas: una por carpeta\n");
+		return std::wstring(buf);
+	}();
+	HANDLE single = CreateMutexW(nullptr, TRUE, single_name.c_str());
 	// (A game just closed may still be ending: saving its caches, its precompile stopping. Waited for, up to 30 s, instead
 	// of quitting at once.)
 	if (GetLastError() == ERROR_ALREADY_EXISTS && WaitForSingleObject(single, restarted ? 60000 : 30000) == WAIT_TIMEOUT) {
@@ -1768,7 +1780,7 @@ int main(int argc, char* argv[]) {
 					return 0;
 				}
 				std::printf("[port] DLSS frame generation: CreateProcess failed (%lu): in this process\n", GetLastError());
-				single = CreateMutexW(nullptr, TRUE, L"Local\\DemonsSoulsPC");
+				single = CreateMutexW(nullptr, TRUE, single_name.c_str()); // (invocar2: per folder with KYTY_INVOCAR=1)
 			}
 		}
 		ShowSplash(image);

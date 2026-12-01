@@ -869,6 +869,76 @@ const Row kRows[] = {
 	{{"FPS %.0f  (real %.0f)", "FPS %.0f  (real %.0f)", "FPS %.0f  (reais %.0f)", "FPS %.0f  (réels %.0f)", "FPS %.0f  (reali %.0f)", "FPS %.0f  (echt %.0f)"}},
 	{{"Cargando...", "Loading...", "Carregando...", "Chargement...", "Caricamento...", "Wird geladen..."}},
 	{{"frametime (ms)  40   verde media, naranja picos", "frametime (ms)  40   green mean, orange peaks", "frametime (ms)  40   verde média, laranja picos", "frametime (ms)  40   vert moyenne, orange pics", "frametime (ms)  40   verde media, arancione picchi", "Frametime (ms)  40   grün Mittel, orange Spitzen"}},
+	// (invocar1) F3 summon list (KYTY_INVOCAR=1)
+	{{"Invocar a un jugador", "Summon a player", "Invocar um jogador", "Invoquer un joueur", "Evoca un giocatore", "Spieler herbeirufen"}},
+	{{"Conectando con el servidor...", "Connecting to the server...", "Conectando ao servidor...", "Connexion au serveur...", "Connessione al server...", "Verbinde mit dem Server..."}},
+	{{"No hay nadie más en el juego ahora.", "Nobody else is in the game right now.", "Não há mais ninguém no jogo agora.", "Personne d'autre n'est en jeu en ce moment.", "Non c'è nessun altro in gioco ora.", "Gerade ist niemand sonst im Spiel."}},
+	{{"  (esperando respuesta...)", "  (waiting for an answer...)", "  (aguardando resposta...)", "  (en attente de réponse...)", "  (in attesa di risposta...)", "  (warte auf Antwort...)"}},
+	{{"o START + Cruz: invocar jugadores (online)", "or START + Cross: summon players (online)", "ou START + Xis: invocar jogadores (online)", "ou START + Croix : invoquer des joueurs (en ligne)", "o START + Croce: evoca giocatori (online)", "oder START + Kreuz: Spieler herbeirufen (online)"}}, // (teclas3) launcher key row
+	// (duelo1) the Invasion tab: duels
+	{{"Cooperativo", "Co-op", "Cooperativo", "Coop\xC3\xA9ratif", "Cooperativo", "Koop"}},
+	{{"Invasi\xC3\xB3n", "Invasion", "Invas\xC3\xA3o", "Invasion", "Invasione", "Invasion"}},
+	{{"Intro / Cruz (A): desafiar a duelo · Izquierda / Derecha, L1 / R1: pesta\xC3\xB1" "a", "Enter / Cross (A): challenge to a duel · Left / Right, L1 / R1: tab", "Enter / Xis (A): desafiar para duelo · Esquerda / Direita, L1 / R1: aba", "Entr\xC3\xA9" "e / Croix (A) : d\xC3\xA9" "fier en duel · Gauche / Droite, L1 / R1 : onglet", "Invio / Croce (A): sfida a duello · Sinistra / Destra, L1 / R1: scheda", "Enter / Kreuz (A): zum Duell fordern · Links / Rechts, L1 / R1: Reiter"}},
+	{{"Intro / Cruz (A): invitar · Izquierda / Derecha, L1 / R1: pesta\xC3\xB1" "a", "Enter / Cross (A): invite · Left / Right, L1 / R1: tab", "Enter / Xis (A): convidar · Esquerda / Direita, L1 / R1: aba", "Entr\xC3\xA9" "e / Croix (A) : inviter · Gauche / Droite, L1 / R1 : onglet", "Invio / Croce (A): invita · Sinistra / Destra, L1 / R1: scheda", "Enter / Kreuz (A): einladen · Links / Rechts, L1 / R1: Reiter"}},
+	{{" te desaf\xC3\xAD" "a a un duelo.", " challenges you to a duel.", " desafia voc\xC3\xAA para um duelo.", " vous d\xC3\xA9" "fie en duel.", " ti sfida a duello.", " fordert dich zum Duell."}},
+	{{"Ha aceptado tu duelo", "Has accepted your duel", "Aceitou seu duelo", "A accept\xC3\xA9 votre duel", "Ha accettato il tuo duello", "Hat dein Duell angenommen"}},
+	{{"Ha rechazado tu duelo", "Has declined your duel", "Recusou seu duelo", "A refus\xC3\xA9 votre duel", "Ha rifiutato il tuo duello", "Hat dein Duell abgelehnt"}},
+	// (ayuda1) the F3 list's help: keyboard and pad on lines of their own
+	{{"Mando: cruceta elegir · Cruz (A) aceptar · Círculo (B) No", "Controller: D-pad choose · Cross (A) accept · Circle (B) No", "Controle: direcional escolher · Xis (A) aceitar · Círculo (B) Não", "Manette : croix directionnelle choisir · Croix (A) valider · Rond (B) Non", "Controller: croce direzionale scegli · Croce (A) conferma · Cerchio (B) No", "Controller: Steuerkreuz wählen · Kreuz (A) bestätigen · Kreis (B) Nein"}}, // (mando2) the Si/No notice
+	{{"Teclado: Arriba / Abajo elegir · Intro aceptar · Esc / F3 cerrar", "Keyboard: Up / Down choose · Enter accept · Esc / F3 close", "Teclado: Cima / Baixo escolher · Enter aceitar · Esc / F3 fechar", "Clavier : Haut / Bas choisir · Entrée valider · Échap / F3 fermer", "Tastiera: Su / Giù scegli · Invio conferma · Esc / F3 chiudi", "Tastatur: Hoch / Runter wählen · Enter bestätigen · Esc / F3 schließen"}},
+	{{"Teclado: Supr retirar la invitación · Esc / F3 cerrar", "Keyboard: Del withdraw the invitation · Esc / F3 close", "Teclado: Del retirar o convite · Esc / F3 fechar", "Clavier : Suppr retirer l'invitation · Échap / F3 fermer", "Tastiera: Canc ritira l'invito · Esc / F3 chiudi", "Tastatur: Entf Einladung zurückziehen · Esc / F3 schließen"}},
+	{{"Mando: START + Cruz (A) abrir / cerrar · Cruz (A) aceptar · Círculo (B) cerrar", "Controller: START + Cross (A) open / close · Cross (A) accept · Circle (B) close", "Controle: START + Xis (A) abrir / fechar · Xis (A) aceitar · Círculo (B) fechar", "Manette : START + Croix (A) ouvrir / fermer · Croix (A) valider · Rond (B) fermer", "Controller: START + Croce (A) apri / chiudi · Croce (A) conferma · Cerchio (B) chiudi", "Controller: START + Kreuz (A) öffnen / schließen · Kreuz (A) bestätigen · Kreis (B) schließen"}},
+	{{"Mando: Triángulo (Y) retirar la invitación · Círculo (B) cerrar", "Controller: Triangle (Y) withdraw the invitation · Circle (B) close", "Controle: Triângulo (Y) retirar o convite · Círculo (B) fechar", "Manette : Triangle (Y) retirer l'invitation · Rond (B) fermer", "Controller: Triangolo (Y) ritira l'invito · Cerchio (B) chiudi", "Controller: Dreieck (Y) Einladung zurückziehen · Kreis (B) schließen"}},
+	// (mando1) the pad combo, (salir1) the top row of the list
+	{{"Contrase\xC3\xB1" "a grupal:", "Group password:", "Senha do grupo:", "Mot de passe du groupe :", "Password del gruppo:", "Gruppenpasswort:"}}, // (grupo1)
+	{{"Volver a tu mundo", "Return to your world", "Voltar ao seu mundo", "Retourner dans votre monde", "Torna al tuo mondo", "In deine Welt zurückkehren"}},
+	{{"Despedir a los invitados", "Dismiss the guests", "Dispensar os convidados", "Renvoyer les invités", "Congeda gli ospiti", "Gäste verabschieden"}},
+	{{" te pide ayuda en su mundo.", " asks for your help in their world.", " pede sua ajuda no mundo dele.", " demande votre aide dans son monde.", " chiede il tuo aiuto nel suo mondo.", " bittet dich um Hilfe in seiner Welt."}},
+	{{"¿Aceptas?", "Do you accept?", "Você aceita?", "Acceptez-vous ?", "Accetti?", "Nimmst du an?"}},
+	{{"Sí (S)", "Yes (S)", "Sim (S)", "Oui (S)", "Sì (S)", "Ja (S)"}},
+	{{"No (N)", "No (N)", "Não (N)", "Non (N)", "No (N)", "Nein (N)"}},
+	{{"Ha aceptado tu invocación", "Has accepted your summon", "Aceitou sua invocação", "A accepté votre invocation", "Ha accettato la tua evocazione", "Hat deine Herbeirufung angenommen"}},
+	{{"Ha rechazado tu invocación", "Has declined your summon", "Recusou sua invocação", "A refusé votre invocation", "Ha rifiutato la tua evocazione", "Hat deine Herbeirufung abgelehnt"}},
+	// (ranking1) the launcher's ranking
+	{{"Clasificaci\xC3\xB3n online", "Online ranking", "Classifica\xC3\xA7\xC3\xA3o online", "Classement en ligne", "Classifica online", "Online-Rangliste"}},
+	{{"Sin conexi\xC3\xB3n", "No connection", "Sem conex\xC3\xA3o", "Pas de connexion", "Nessuna connessione", "Keine Verbindung"}},
+	{{"A\xC3\xBAn nadie tiene puntos.", "Nobody has points yet.", "Ningu\xC3\xA9m tem pontos ainda.", "Personne n'a encore de points.", "Nessuno ha ancora punti.", "Noch hat niemand Punkte."}},
+	// (ronda1) the round's cup
+	{{"COPA GANADOR RONDA", "ROUND WINNER CUP", "TA\xC3\x87" "A VENCEDOR DA RODADA", "COUPE DU VAINQUEUR DE LA MANCHE", "COPPA VINCITORE DEL ROUND", "POKAL RUNDENSIEGER"}},
+	{{"\xC2\xA1Has obtenido 200 almas!", "You got 200 souls!", "Voc\xC3\xAA ganhou 200 almas!", "Vous avez obtenu 200 \xC3\xA2mes !", "Hai ottenuto 200 anime!", "Du hast 200 Seelen erhalten!"}}, // (regalo1)
+	{{"Regalo por tus puntos: ", "Gift for your points: ", "Presente pelos seus pontos: ", "Cadeau pour vos points : ", "Regalo per i tuoi punti: ", "Geschenk f\xC3\xBCr deine Punkte: "}}, // (regalo1)
+	{{"vict.", "wins", "vit.", "vict.", "vitt.", "Siege"}}, // (duelo2)
+	{{"derr.", "losses", "derr.", "d\xC3\xA9" "f.", "sconf.", "Niederl."}},
+	{{"victorias", "wins", "vit\xC3\xB3rias", "victoires", "vittorie", "Siege"}},
+	{{"ONLINE", "ONLINE", "ONLINE", "EN LIGNE", "ONLINE", "ONLINE"}}, // (online-plegable1)
+	{{"Duelos", "Duels", "Duelos", "Duels", "Duelli", "Duelle"}},
+	{{"\xC2\xA1VICTORIA EN DUELO!", "DUEL VICTORY!", "VIT\xC3\x93RIA NO DUELO!", "VICTOIRE EN DUEL !", "VITTORIA IN DUELLO!", "DUELLSIEG!"}},
+	{{"HAS PERDIDO", "YOU LOST", "VOC\xC3\x8A PERDEU", "VOUS AVEZ PERDU", "HAI PERSO", "DU HAST VERLOREN"}}, // (perder1)
+	{{"Ganador: ", "Winner: ", "Vencedor: ", "Gagnant : ", "Vincitore: ", "Gewinner: "}},
+	{{"Ganadores: ", "Winners: ", "Vencedores: ", "Gagnants : ", "Vincitori: ", "Gewinner: "}},
+	{{"EMPATE", "TIE", "EMPATE", "\xC3\x89" "GALIT\xC3\x89", "PAREGGIO", "UNENTSCHIEDEN"}},
+	// (nivel1) the online level
+	{{"Bronce", "Bronze", "Bronze", "Bronze", "Bronzo", "Bronze"}},
+	{{"Plata", "Silver", "Prata", "Argent", "Argento", "Silber"}},
+	{{"Oro", "Gold", "Ouro", "Or", "Oro", "Gold"}},
+	{{"Medalla de honor", "Medal of honour", "Medalha de honra", "M\xC3\xA9" "daille d'honneur", "Medaglia d'onore", "Ehrenmedaille"}},
+	{{"pts", "pts", "pts", "pts", "pt", "Pkt."}},
+	{{"Tu nivel: ", "Your level: ", "Seu n\xC3\xADvel: ", "Votre niveau : ", "Il tuo livello: ", "Dein Level: "}},
+	// (invocar8) F3 summon, phase 2: the guest's countdown, the 90 s notices and the server's answers
+	{{"Entrando en el mundo de ", "Entering the world of ", "Entrando no mundo de ", "Entrée dans le monde de ", "Entrando nel mondo di ", "Betrete die Welt von "}},
+	{{"Esperando al anfitrión...", "Waiting for the host...", "Aguardando o anfitrião...", "En attente de l'hôte...", "In attesa dell'host...", "Warte auf den Gastgeber..."}},
+	{{"No ha llegado su señal en 90 s: invocación cancelada", "Their sign did not arrive in 90 s: summon cancelled", "O sinal não chegou em 90 s: invocação cancelada", "Son signe n'est pas arrivé en 90 s : invocation annulée", "Il suo segno non è arrivato in 90 s: evocazione annullata", "Sein Zeichen kam nicht in 90 s an: Beschwörung abgebrochen"}},
+	{{"No ha podido invocarte en 90 s", "Could not summon you in 90 s", "Não conseguiu invocar você em 90 s", "N'a pas pu vous invoquer en 90 s", "Non è riuscito a evocarti in 90 s", "Konnte dich nicht in 90 s herbeirufen"}},
+	{{"ese jugador no existe", "that player does not exist", "esse jogador não existe", "ce joueur n'existe pas", "quel giocatore non esiste", "dieser Spieler existiert nicht"}},
+	{{"ese jugador no esta en el juego ahora", "that player is not in the game now", "esse jogador não está no jogo agora", "ce joueur n'est pas dans le jeu maintenant", "quel giocatore non è in gioco ora", "dieser Spieler ist gerade nicht im Spiel"}},
+	{{"ese jugador usa otra contrasena de grupo", "that player uses another group password", "esse jogador usa outra senha de grupo", "ce joueur utilise un autre mot de passe de groupe", "quel giocatore usa un'altra password di gruppo", "dieser Spieler nutzt ein anderes Gruppenpasswort"}}, // (grupo2)
+	{{"Para jugar solo con un amigo, poned los dos la misma contrase\xC3\xB1" "a en Ajustes > Red.", "To play only with a friend, both of you set the same password in Settings > Network.", "Para jogar s\xC3\xB3 com um amigo, coloquem os dois a mesma senha em Configura\xC3\xA7\xC3\xB5" "es > Rede.", "Pour jouer seulement avec un ami, mettez tous les deux le m\xC3\xAA" "me mot de passe dans Param\xC3\xA8tres > R\xC3\xA9seau.", "Per giocare solo con un amico, mettete entrambi la stessa password in Impostazioni > Rete.", "Um nur mit einem Freund zu spielen, gebt beide dasselbe Passwort in Einstellungen > Netzwerk ein."}}, // (grupo2)
+	{{"ese jugador tiene otro randomizer (otra sala)", "that player has another randomizer (another room)", "esse jogador tem outro randomizer (outra sala)", "ce joueur a un autre randomizer (autre salle)", "quel giocatore ha un altro randomizer (altra stanza)", "dieser Spieler hat einen anderen Randomizer (anderer Raum)"}},
+	{{"ya tienes el maximo de invitados (2)", "you already have the maximum of guests (2)", "você já tem o máximo de convidados (2)", "vous avez déjà le maximum d'invités (2)", "hai già il massimo di ospiti (2)", "du hast schon die maximale Anzahl Gäste (2)"}},
+	{{"esa invitacion ya no existe", "that invitation no longer exists", "esse convite não existe mais", "cette invitation n'existe plus", "quell'invito non esiste più", "diese Einladung existiert nicht mehr"}},
+	{{"cuenta o contrasena incorrectas", "wrong account or password", "conta ou senha incorretas", "compte ou mot de passe incorrect", "account o password errati", "Konto oder Passwort falsch"}},
+	{{"Aceptado. Fase 1: la entrada en su mundo llega en la fase 2.", "Accepted. Phase 1: joining their world comes in phase 2.", "Aceito. Fase 1: a entrada no mundo dele vem na fase 2.", "Accepté. Phase 1 : l'entrée dans son monde arrive en phase 2.", "Accettato. Fase 1: l'ingresso nel suo mondo arriva nella fase 2.", "Angenommen. Phase 1: Der Beitritt zu seiner Welt kommt in Phase 2."}},
+	{{"el servidor no tiene invocaciones (actualízalo)", "the server has no summons (update it)", "o servidor não tem invocações (atualize-o)", "le serveur n'a pas les invocations (mettez-le à jour)", "il server non ha le evocazioni (aggiornalo)", "der Server kennt keine Herbeirufungen (aktualisiere ihn)"}},
 	{{"Tu amigo se ha conectado", "Your friend is online", "Seu amigo se conectou", "Votre ami s'est connecté", "Il tuo amico si è connesso", "Dein Freund ist online"}},
 	{{"Mensaje de ", "Message from ", "Mensagem de ", "Message de ", "Messaggio da ", "Nachricht von "}},
 	{{"Chat: ", "Chat: ", "Chat: ", "Chat : ", "Chat: ", "Chat: "}},

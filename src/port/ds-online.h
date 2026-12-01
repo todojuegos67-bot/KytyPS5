@@ -1,6 +1,7 @@
 #pragma once
 // (online4/online5) The online of the Demon's Souls port: our own server inside the port ("Demon's Souls.exe" --servidor: in the
 // background, icon by the clock, optionally started with Windows) and what the F2 > Online page needs. ds-online.cpp.
+#include <map>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,60 @@ struct ChatMessage {
 };
 bool Chat(const std::string& host_port, const std::string& name, const std::string& password, const std::string& to, const std::string& text,
           std::vector<ChatMessage>* inbox, std::vector<std::string>* online, std::string* error);
+
+// (invocar1) KYTY_INVOCAR=1: the F3 summon list. One call to /kyty/invocar (see ds-online-core.inc): op "lista",
+// "invitar" (to), "responder" (id, yes) or "cancelar" (id). Every call also returns who is in the game now, the
+// invitations waiting for this player's answer and the answers to its own. Only account names: never an IP.
+struct Invitation {
+	std::string id, from;
+	long long   t        = 0;
+	bool        invasion = false; // (duelo1) a duel: the inviter would enter my world as a red phantom
+};
+struct InviteAnswer {
+	std::string id, who;
+	bool        yes = false;
+	std::string account; // (invocar6) the guest's accountId when yes: the host's emulator summons its invisible sign
+	bool        invasion = false; // (duelo1) my duel challenge: on yes I enter their world as a red phantom
+};
+struct InvokeState {
+	std::vector<std::string>  online;
+	std::vector<Invitation>   invitations;
+	std::vector<InviteAnswer> answers;
+	std::string               id; // "invitar": the invitation's id
+	long long                 points = -1;                // (nivel1) mine (-1: not given)
+	std::map<std::string, long long> levels;               // (nivel1) name -> points of the players listed
+	struct Cup {                                           // (ronda1) a round that ended: its winner(s)
+		std::vector<std::string> winners;
+		long long                points = 0;
+		std::vector<std::pair<std::string, long long>> all; // (perder1) everybody of the round, by points (most first)
+		bool                     duel = false;              // (duelo2) a duel's result (points = the winner's wins)
+	};
+	std::vector<Cup> cups;
+	std::string      dest; // (invocar11) a guest: the spot of the host that summons it ("x,y,z")
+	std::map<std::string, long long> duel_wins; // (duelo2) duel wins of the players listed (and mine)
+	std::string      invader;                   // (duelo1) "responder" yes to a duel: the challenger's accountId (its red sign)
+	int              gifts_owed = -1;           // (regalo1) gifts still owed for the online points (-1: not given)
+	std::vector<std::string> gifts_given;       // (regalo1) the unique items already given ("W20200", ...)
+};
+// (ranking1) The online level's ranking for the launcher (POST /kyty/ranking, read only): the top 5 and my place.
+struct RankingEntry {
+	int         place = 0;
+	std::string name;
+	long long   points = 0;
+	long long   defeats = 0; // (duelo2) duels only
+};
+struct RankingState {
+	std::vector<RankingEntry> top;
+	RankingEntry              me; // place 0: not ranked (no points)
+	std::vector<RankingEntry> duels; // (duelo2) top 5 by duel wins
+};
+bool Ranking(const std::string& host_port, const std::string& name, RankingState* out);
+// (grupo2) F3 pairs only players with the same group password: the game's Network > Password, or "todojuegos67".
+constexpr const char* kPublicGroup = "todojuegos67";
+void        SetInvokeGroup(const std::string& group);
+std::string InvokeGroup();
+bool Invoke(const std::string& host_port, const std::string& name, const std::string& password, const std::string& op, const std::string& to,
+            const std::string& id, bool yes, InvokeState* state, std::string* error);
 
 // (chat-tr) Automatic translation of the chat messages received, to the reader's menu language. Free, no key:
 // Google's public endpoint (translate.googleapis.com, client=gtx) first, MyMemory (api.mymemory.translated.net,

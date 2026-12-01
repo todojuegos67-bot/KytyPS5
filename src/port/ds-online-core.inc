@@ -349,10 +349,16 @@ struct Server {
 		d.Set("setWanderingGhostInterval", J::Int(30));
 		d.Set("getBloodMessageNum", J::Int(50)); // 50..100
 		d.Set("getReplayListNum", J::Int(50));
-		for (const char* k: {"getBluePhantomNum", "getRedPhantomNum", "getBlackPhantomNum", "getOrangePhantomNum"}) d.Set(k, J::Int(0));
-		d.Set("getSOSQueryInternvalMin", J::Int(30));
+		// (invocar3) Ghidra @0x661960..0x661a45: each one is min(value, 50) into the table at 0x27256c0 indexed by signType
+		// (0 getBlackPhantomNum = force-join, 1 getRedPhantomNum = red sign / black phantom, 2 getBluePhantomNum = blue sign /
+		// white phantom, 3 getOrangePhantomNum); getSummonSigns (@0x662ca0) sends that table entry as "maxSigns". With 0 (as
+		// before) every query asked for 0 signs and the server answered none: a sign put down was never seen.
+		for (const char* k: {"getBluePhantomNum", "getRedPhantomNum", "getBlackPhantomNum", "getOrangePhantomNum"}) d.Set(k, J::Int(10));
+		// (invocar6) 5..10 s (was 30..60): an F3 summon waits for the host's next getSummonSigns (Ghidra @0x661b33: Min
+		// goes to the poll's interval, +0x198 of DSNetworkClient; Max is only clamped).
+		d.Set("getSOSQueryInternvalMin", J::Int(5));
 		d.Set("getSOSRefreshInternval", J::Int(30));
-		d.Set("getSOSQueryInternvalMax", J::Int(60));
+		d.Set("getSOSQueryInternvalMax", J::Int(10));
 		return d;
 	}
 
@@ -547,6 +553,13 @@ struct Server {
 			sign.Set("platform", J::Int(p.Get("platform") ? p.Get("platform")->AsInt(1) : 1));
 			double x, y, z;
 			Vec(p.Get("pos"), &x, &y, &z);
+			// (invocar7) an F3 summon: the sign goes where the HOST is (its emulator sent it, op "posicion"). Ghidra: the host
+			// puts the touched sign's {u8 0, f32 x, y, z, i32 type} in the session's customData1 (PATCH, @0x13b8830) and the guest
+			// joins only if it matches ITS OWN sign as the server echoed it here (log B 20261130-222518: the host moved the sign,
+			// customData1 differed, the guest read it in a loop and never joined). Both copies come from this one JSON, so they
+			// match; the phantom appears at the sign, by the host.
+			if (auto ia = inv_activa.find(acc); ia != inv_activa.end() && Now() - ia->second.second < 300)
+				if (auto hp = inv_pos.find(ia->second.first); hp != inv_pos.end()) x = hp->second[0], y = hp->second[1], z = hp->second[2];
 			J pos = J::Obj();
 			pos.Set("x", J::Num(x)); pos.Set("y", J::Num(y)); pos.Set("z", J::Num(z));
 			sign.Set("pos", pos);
@@ -559,6 +572,12 @@ struct Server {
 			row.Set("block", J::Int(Block(p)));
 			row.Set("password", J::Str(p.Get("password") ? p.Get("password")->AsStr() : std::string()));
 			row.Set("level", J::Int(p.Get("currentSoulLevel") ? p.Get("currentSoulLevel")->AsInt() : 0));
+			// (invocar6) the invisible sign of an F3 summon (the guest's emulator puts it down after "Si"): only for that
+			// host, whatever its type / password / block / form rules (see getSummonSigns).
+			if (auto ia = inv_activa.find(acc); ia != inv_activa.end() && Now() - ia->second.second < 300) {
+				row.Set("para", J::Str(ia->second.first));
+				Log("invocar: senal invisible de " + acc + " para " + ia->second.first);
+			}
 			store.senales.Push(row);
 			store.Save("senales.json", store.senales);
 			J ns = J::Obj();
@@ -594,10 +613,23 @@ struct Server {
 				const std::string pass  = p.Get("password") ? p.Get("password")->AsStr() : std::string();
 				const J*          asked = p.Get("signIdList");
 				auto Live = [&](const J& r) {
-					return r.Get("account")->AsStr() != acc && r.Get("t")->AsNum() > Now() - 120 &&
+					return r.Get("account")->AsStr() != acc && r.Get("t")->AsNum() > Now() - 120 && !r.Get("para") &&
 					       (!r.Get("block") || static_cast<long long>(static_cast<uint32_t>(r.Get("block")->AsInt())) == blk);
 				};
+				// (invocar3) Ghidra @0x65fac0 (the 3 s poll): type 1 (red signs) is always asked; type 2 (blue signs, co-op)
+				// and type 0 (ignorePassword 1) only while the boss of that area is alive (@0x2078f0: event flag of
+				// 0x24fbdc0[area][sub], e.g. 4096 for 1-1) or with the password setting on (settings +0x308, +0x2f0).
+				// maxSigns is getXxxPhantomNum of getServerState (see State). Answered strictly by type, as PSN would.
 				if (asked != nullptr && asked->t == J::T::Arr) {
+					bool blue = false;
+					for (const auto& q: asked->a) if (q.Get("signType") && q.Get("signType")->AsInt() == 2) blue = true;
+					if (!blue)
+						for (const auto& r: store.senales.a)
+							if (Live(r) && r.Get("type")->AsInt() == 2) {
+								Log("sos: " + acc + " no pide senales azules en el bloque " + std::to_string(blk) +
+								    " (el juego no las busca si el jefe de la zona ya esta muerto, salvo con contrasena activada)");
+								break;
+							}
 					for (const auto& q: asked->a) {
 						const long long type   = q.Get("signType") ? q.Get("signType")->AsInt() : 0;
 						const long long most   = q.Get("maxSigns") ? std::max<long long>(q.Get("maxSigns")->AsInt(), 0) : 8;
@@ -631,6 +663,21 @@ struct Server {
 					for (auto& kv: groups) list.Push(kv.second);
 				}
 			}
+			// (invocar6) an F3 summon's sign for this host: given whatever it asked (SetSummonSigns @0x671580 files it by
+			// its signType), at the host's own spot (see addSummonSign); the host's emulator touches it at once (ds-invocar.inc).
+			if (cmd == "getSummonSigns")
+				for (const auto& r: store.senales.a)
+					if (r.Get("para") && r.Get("para")->AsStr() == acc && r.Get("t")->AsNum() > Now() - 120) {
+						const J& sign = *r.Get("sign"); // (invocar7) exactly as echoed to the guest (customData1 must match)
+						J g = J::Obj();
+						g.Set("signType", J::Int(r.Get("type") ? r.Get("type")->AsInt() : 2)); // (duelo1) red: 1
+						g.Set("ignoredPassword", J::Int(0));
+						J one = J::Arr();
+						one.Push(sign);
+						g.Set("signList", one);
+						list.Push(g);
+						Log("invocar: senal invisible de " + r.Get("account")->AsStr() + " entregada a " + acc);
+					}
 			J d = J::Obj();
 			d.Set("newSigns", list);
 			return d;
@@ -692,6 +739,12 @@ struct Server {
 	void LoadPsn() {
 		LoadChat(); // (11-23) the chat messages not delivered yet survive a server restart too
 		psn.accounts = store.Load("cuentas_ps5.json", J::Obj());
+		niveles      = store.Load("niveles.json", J::Obj()); // (nivel1) the online level's points per account name
+		if (niveles.t != J::T::Obj) niveles = J::Obj();
+		duelos       = store.Load("duelos.json", J::Obj()); // (duelo2) per account: {v: wins, d: defeats}
+		if (duelos.t != J::T::Obj) duelos = J::Obj();
+		regalos      = store.Load("regalos.json", J::Obj()); // (regalo1) per account: {hasta, dados[]}
+		if (regalos.t != J::T::Obj) regalos = J::Obj();
 		if (psn.accounts.t != J::T::Obj) psn.accounts = J::Obj();
 		for (const auto& [name, a]: psn.accounts.o)
 			if (const J* id = a.Get("accountId")) psn.names[id->AsStr()] = name;
@@ -793,7 +846,423 @@ struct Server {
 		out.Set("conectados", on);
 		return out;
 	}
-	void Push(const std::string& to, const std::string& service, const std::string& type, const J& data, const std::string& from) {
+	// (invocar1) POST /kyty/invocar {"name","password","op","to","id","si"}: the F3 summon list (KYTY_INVOCAR=1 on the
+	// clients). Only account names travel: never an IP. In memory only (a server restart drops the pending invitations).
+	//   op "lista"     : this player is in the game now; returns who else is ("conectados"), the invitations waiting
+	//                    for its answer ("invitaciones" [{id, de, t}]) and the answers to its own ("respuestas"
+	//                    [{id, a, si}], delivered once).
+	//   op "invitar"   : to -> a new invitation (one at a time per pair: the same id again if already pending).
+	//   op "responder" : id + si (true/false): the invitee's answer, sent to the inviter's "respuestas".
+	//   op "cancelar"  : id: the inviter withdraws it (the invitee's notice goes away).
+	// An invitation stays until it is answered or cancelled ("no se quita hasta que conteste"); it is dropped only if
+	// the inviter has left the game for more than 2 minutes (nobody to join).
+	struct Invitacion {
+		std::string id, de, a;
+		double      t     = 0;
+		bool        duelo = false; // (duelo1) "Invasion" tab: the inviter enters the acceptor's world as a red phantom
+	};
+	std::map<std::string, Invitacion>      inv;           // id -> pending invitation
+	std::map<std::string, std::vector<J>>  inv_resp;      // inviter name -> answers not delivered yet
+	std::map<std::string, double>          inv_seen;      // name -> last "lista" (in the game with F3 on)
+	std::map<std::string, std::array<double, 3>> inv_pos; // (invocar7) host accountId -> where its F3 guests appear
+	J                                      niveles = J::Obj(); // (nivel1) name -> points (niveles.json)
+	// (regalo1) The gifts for the online points: one each time the account's total crosses a multiple of 50. regalos.json:
+	// name -> {"hasta": the points already rewarded (a multiple of 50; the first time: the total then, so old points give
+	// nothing), "dados": the unique items given ("W20200", "A100300", "R105", "M1000"), never again even if sold or
+	// thrown away}. The player's emulator picks the item (it sees the inventory), gives it on the game thread and then
+	// sends op "regalo" ("<key>|<1 unique / 0 consumable>"): only then the 50 points are counted as rewarded.
+	J                                      regalos = J::Obj();
+	// (duelo2) Duels: name -> {"v": wins, "d": defeats} (duelos.json). A duel is the pair red accountId -> host accountId
+	// made when the challenged accepts (inv_duelo); it ends when one of them reports its own death in it (op
+	// "duelo_muerte", its emulator): the other one wins.
+	J                                      duelos = J::Obj();
+	std::map<std::string, std::pair<std::string, double>> inv_duelo; // red accountId -> {host accountId, since}
+	std::map<std::string, double>                         inv_duelo_fin; // (duelo4) red accountId -> when one of the two
+	                                                                     // left the duel's session without dying
+	long long DueloWins(const std::string& n) const {
+		const J* d = duelos.Get(n);
+		return d && d->Get("v") ? d->Get("v")->AsInt() : 0;
+	}
+	void DueloSuma(const std::string& n, const char* k) {
+		J d = duelos.Get(n) && duelos.Get(n)->t == J::T::Obj ? *duelos.Get(n) : J::Obj();
+		d.Set(k, J::Int((d.Get(k) ? d.Get(k)->AsInt() : 0) + 1));
+		duelos.Set(n, d);
+	}
+	J& RegaloDe(const std::string& name) {
+		const J* cur = regalos.Get(name);
+		if (cur == nullptr || cur->t != J::T::Obj) {
+			const J*  pts = niveles.Get(name);
+			J         r   = J::Obj();
+			r.Set("hasta", J::Int((pts ? pts->AsInt() : 0) / 50 * 50));
+			r.Set("dados", J::Arr());
+			regalos.Set(name, r);
+			store.Save("regalos.json", regalos);
+		}
+		return const_cast<J&>(*regalos.Get(name));
+	}
+	// (ronda1) A summon session is a round: from the moment it has 2 JOINED players until one of them leaves (DELETE
+	// members/me: back home, death, the host dies or quits), the session is deleted, or a player stops reaching the
+	// server for 60 s (crash, cut). The [nivel] points each one makes meanwhile are the round's; at the end the server
+	// picks the winner(s) (most points; ties: all of them; nobody scored: no cup) and every player of the round gets
+	// the same cup ("copas" in its next /kyty/invocar answer, once).
+	struct Ronda {
+		std::set<std::string>             quien;  // names
+		std::map<std::string, long long>  puntos; // name -> points in this round
+		double                            t = 0;
+	};
+	std::map<std::string, Ronda>             rondas; // session id -> its round
+	std::map<std::string, std::vector<J>>    copas;  // name -> cups not delivered yet
+	void RondaMiembros(const std::string& sid, J& s) {
+		J* pl = Players(s);
+		if (pl == nullptr) return;
+		std::vector<std::string> in;
+		for (const auto& m: pl->a)
+			if (m.Get("joinState")->AsStr() == "JOINED") {
+				const std::string id = m.Get("accountId")->AsStr();
+				in.push_back(psn.names.count(id) ? psn.names[id] : id);
+			}
+		if (in.size() < 2) return;
+		auto& r = rondas[sid];
+		if (r.t == 0) {
+			r.t = Now();
+			Log("[ronda] empieza en la sesion " + sid);
+		}
+		for (const auto& n: in)
+			if (r.quien.insert(n).second) Log("[ronda] " + sid + ": juega " + n);
+	}
+	void RondaFin(const std::string& sid, const std::string& why) {
+		auto it = rondas.find(sid);
+		if (it == rondas.end()) return;
+		const Ronda r = it->second;
+		rondas.erase(it);
+		long long best = 0;
+		for (const auto& [n, v]: r.puntos) best = std::max(best, v);
+		std::string res;
+		if (best <= 0) {
+			Log("[ronda] " + sid + " acaba (" + why + "): nadie ha puntuado, sin copa");
+			return;
+		}
+		J winners = J::Arr();
+		for (const auto& [n, v]: r.puntos)
+			if (v == best) { winners.Push(J::Str(n)); res += (res.empty() ? "" : ", ") + n; }
+		J cup = J::Obj();
+		cup.Set("ganadores", winners);
+		cup.Set("puntos", J::Int(best));
+		J all = J::Obj();
+		for (const auto& n: r.quien) all.Set(n, J::Int(r.puntos.count(n) ? r.puntos.at(n) : 0));
+		cup.Set("todos", all);
+		for (const auto& n: r.quien) copas[n].push_back(cup);
+		Log("[ronda] " + sid + " acaba (" + why + "): gana " + res + " con " + std::to_string(best) + " puntos");
+	}
+	// (ranking1) The online level's ranking (niveles.json): the top 5 {puesto, nombre, puntos} and, if "name" is given,
+	// that player's {puesto, puntos} (puesto 0: no points yet). Read only.
+	J Ranking(const J& p) {
+		std::vector<std::pair<long long, std::string>> all;
+		for (const auto& [n, v]: niveles.o) all.push_back({v.AsInt(), n});
+		std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+		J top = J::Arr();
+		for (size_t i = 0; i < all.size() && i < 5; i++) {
+			J e = J::Obj();
+			e.Set("puesto", J::Int(static_cast<long long>(i + 1)));
+			e.Set("nombre", J::Str(all[i].second));
+			e.Set("puntos", J::Int(all[i].first));
+			top.Push(e);
+		}
+		J out = J::Obj();
+		out.Set("ok", J::Bool(true));
+		out.Set("top", top);
+		out.Set("jugadores", J::Int(static_cast<long long>(all.size())));
+		if (const J* nm = p.Get("name"); nm != nullptr && !nm->AsStr().empty()) {
+			J me = J::Obj();
+			me.Set("puesto", J::Int(0));
+			me.Set("puntos", J::Int(0));
+			for (size_t i = 0; i < all.size(); i++)
+				if (all[i].second == nm->AsStr()) {
+					me.Set("puesto", J::Int(static_cast<long long>(i + 1)));
+					me.Set("puntos", J::Int(all[i].first));
+				}
+			out.Set("yo", me);
+		}
+		{ // (duelo2) the duels' top 5 by wins (and defeats)
+			std::vector<std::pair<long long, std::string>> dl;
+			const auto derr = [this](const std::string& n) { const J* d = duelos.Get(n); return d && d->Get("d") ? d->Get("d")->AsInt() : 0; };
+			for (const auto& [n, v]: duelos.o) dl.push_back({v.Get("v") ? v.Get("v")->AsInt() : 0, n});
+			// (duelo5) by wins, then fewer defeats, then name; players with only defeats too
+			std::sort(dl.begin(), dl.end(), [&](const auto& a, const auto& b) {
+				if (a.first != b.first) return a.first > b.first;
+				const long long da = derr(a.second), db = derr(b.second);
+				return da != db ? da < db : a.second < b.second;
+			});
+			J dt = J::Arr();
+			for (size_t i2 = 0; i2 < dl.size() && i2 < 5; i2++) {
+				if (dl[i2].first <= 0 && derr(dl[i2].second) <= 0) continue;
+				J e = J::Obj();
+				e.Set("puesto", J::Int(static_cast<long long>(i2 + 1)));
+				e.Set("nombre", J::Str(dl[i2].second));
+				e.Set("puntos", J::Int(dl[i2].first));
+				const J* dd = duelos.Get(dl[i2].second);
+				e.Set("derrotas", J::Int(dd && dd->Get("d") ? dd->Get("d")->AsInt() : 0));
+				dt.Push(e);
+			}
+			out.Set("duelos_top", dt);
+		}
+		return out;
+	}
+	void RondaBarrer() {
+		std::vector<std::pair<std::string, std::string>> end;
+		for (const auto& [sid, r]: rondas) {
+			if (psn.sessions.count(sid) == 0) { end.push_back({sid, "sesion desaparecida"}); continue; }
+			for (const auto& n: r.quien) {
+				const J* acc = psn.accounts.Get(n);
+				auto     seen = acc ? psn.seen.find(acc->Get("accountId")->AsStr()) : psn.seen.end();
+				if (seen == psn.seen.end() || Now() - seen->second > 60) { end.push_back({sid, n + " sin conexion 60 s"}); break; }
+			}
+		}
+		for (const auto& [sid, why]: end) RondaFin(sid, why);
+	}
+	std::map<std::string, std::string>     inv_sala;      // (invocar6) name -> randomizer sala ("" without it)
+	// (grupo2) name -> group password (the game's Network > Password; "todojuegos67", the public one, when off): F3
+	// lists and invites only players of the same group (and the same sala).
+	std::map<std::string, std::string>     inv_grupo;
+	// (invocar6) guests at once per host: maxPlayers - 1. Ghidra: SosSignMan summon (@0x3fa0c0) compares the phantoms with
+	// FUN_002f1750 (= *(0x27bf378)+0xb34, the session size) and the game's session asks maxPlayers 6 (POST /v1/gameSessions).
+	static constexpr int kInvMaxInvitados = 2; // (invocar9) blue phantoms: SosSignMan::Update (@0x3f8b30) files a blue sign only while blues + pending < 2
+	std::map<std::string, std::pair<std::string, double>> inv_activa; // (invocar6) guest accountId -> {host accountId, accepted at}
+	static constexpr double kInvEnJuego   = 15.0;          // seconds: "en línea en este momento" (clients poll every 2 s)
+	static constexpr double kInvAbandono  = 120.0;
+	bool CheckAuth(const std::string& name, const std::string& pw) { // the chat's check (PassHash is slow: cached)
+		const J* acc = name.empty() ? nullptr : psn.accounts.Get(name);
+		if (acc == nullptr || pw.empty()) return false;
+		auto it = chat_auth.find(name);
+		if (it != chat_auth.end() && it->second == pw) return true;
+		if (PassHash(acc->Get("salt")->AsStr(), pw) != acc->Get("hash")->AsStr()) return false;
+		chat_auth[name] = pw;
+		return true;
+	}
+	J Invocar(const J& p, int* status) {
+		J                 out  = J::Obj();
+		const std::string name = p.Get("name") ? p.Get("name")->AsStr() : "";
+		const std::string pw   = p.Get("password") ? p.Get("password")->AsStr() : "";
+		if (!CheckAuth(name, pw)) { out.Set("ok", J::Bool(false)); out.Set("error", J::Str("cuenta o contrasena incorrectas")); *status = 401; return out; }
+		const double now = Now();
+		inv_seen[name]   = now;
+		inv_sala[name]   = p.Get("sala") ? p.Get("sala")->AsStr() : std::string(); // (invocar6) randomizer world
+		if (const J* g = p.Get("grupo"); g != nullptr && !g->AsStr().empty()) inv_grupo[name] = g->AsStr(); // (grupo2)
+		else if (inv_grupo.count(name) == 0) inv_grupo[name] = "todojuegos67";
+		if (const J* acc = psn.accounts.Get(name)) {
+			const std::string id = acc->Get("accountId")->AsStr();
+			psn.names[id] = name;
+			psn.seen[id]  = now;
+		}
+		for (auto it = inv.begin(); it != inv.end();) { // the inviter left long ago: nobody to join
+			auto s = inv_seen.find(it->second.de);
+			if (s == inv_seen.end() || now - s->second > kInvAbandono) it = inv.erase(it);
+			else ++it;
+		}
+		const std::string op = p.Get("op") ? p.Get("op")->AsStr() : "lista";
+		const std::string to = p.Get("to") ? p.Get("to")->AsStr() : "";
+		const std::string id = p.Get("id") ? p.Get("id")->AsStr() : "";
+		if (op == "invitar") {
+			if (to.empty() || to == name || psn.accounts.Get(to) == nullptr) {
+				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador no existe")); *status = 404; return out;
+			}
+			auto s = inv_seen.find(to);
+			if (s == inv_seen.end() || now - s->second > kInvEnJuego) {
+				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador no esta en el juego ahora")); *status = 409; return out;
+			}
+			if (inv_sala[to] != inv_sala[name]) {
+				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador tiene otro randomizer (otra sala)")); *status = 409; return out;
+			}
+			if (inv_grupo[to] != inv_grupo[name]) { // (grupo2)
+				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador usa otra contrasena de grupo")); *status = 409; return out;
+			}
+			const bool duelo = id == "invasion"; // (duelo1)
+			if (const J* ha = psn.accounts.Get(name); ha != nullptr && !duelo) {
+				int n = 0;
+				for (const auto& [g, v]: inv_activa) n += (v.first == ha->Get("accountId")->AsStr() && now - v.second < 300) ? 1 : 0;
+				if (n >= kInvMaxInvitados) {
+					out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ya tienes el maximo de invitados (2)")); *status = 409; return out;
+				}
+			}
+			std::string got;
+			for (const auto& [k, v]: inv)
+				if (v.de == name && v.a == to && v.duelo == duelo) got = k;
+			if (got.empty()) {
+				got      = Uuid();
+				inv[got] = {got, name, to, now, duelo};
+				Log(std::string(duelo ? "[duelo] " : "invocar: ") + name + (duelo ? " desafia a " : " invita a ") + to + " (" + got + ")");
+			}
+			out.Set("id", J::Str(got));
+		} else if (op == "puntos") { // (nivel1) "<points>|<enemy>": an enemy this player killed (its emulator, online only)
+			const long long pts = std::atoll(id.c_str());
+			if (pts == 1 || pts == 10 || pts == 20 || pts == 100) {
+				const J*        cur = niveles.Get(name);
+				const long long now_pts = (cur ? cur->AsInt() : 0) + pts;
+				niveles.Set(name, J::Int(now_pts));
+				for (auto& [rsid, r]: rondas) // (ronda1) the rounds this player is in
+					if (r.quien.count(name) != 0) r.puntos[name] += pts;
+				store.Save("niveles.json", niveles);
+				Log("nivel: " + name + " +" + std::to_string(pts) + " (" + id.substr(id.find('|') == std::string::npos ? id.size() : id.find('|') + 1) + ") = " + std::to_string(now_pts));
+			}
+		} else if (op == "regalo") { // (regalo1) "<key>|<1/0>": the gift for the next 50 points is in the player's game
+			J&              r       = RegaloDe(name);
+			const J*        pts     = niveles.Get(name);
+			const long long total   = pts ? pts->AsInt() : 0;
+			const long long hasta   = r.Get("hasta") ? r.Get("hasta")->AsInt() : 0;
+			const auto      bar     = id.find('|');
+			const std::string key   = id.substr(0, bar);
+			const bool      unique  = bar != std::string::npos && id.substr(bar + 1) == "1";
+			if (key.empty() || total / 50 * 50 <= hasta) {
+				Log("[regalo] " + name + ": " + id + " sin regalo pendiente (" + std::to_string(total) + " puntos, dados hasta " + std::to_string(hasta) + ")");
+			} else {
+				r.Set("hasta", J::Int(hasta + 50));
+				if (unique) {
+					J dados = r.Get("dados") && r.Get("dados")->t == J::T::Arr ? *r.Get("dados") : J::Arr();
+					dados.Push(J::Str(key));
+					r.Set("dados", dados);
+				}
+				store.Save("regalos.json", regalos);
+				Log("[regalo] " + name + ": " + key + (unique ? " (unico)" : "") + " por los " + std::to_string(hasta + 50) + " puntos");
+			}
+		} else if (op == "duelo_muerte") { // (duelo2) this player died in a duel: the other one wins
+			const J* me = psn.accounts.Get(name);
+			const std::string acc = me ? me->Get("accountId")->AsStr() : "";
+			std::string other;
+			for (auto it2 = inv_duelo.begin(); it2 != inv_duelo.end(); ++it2) {
+				if (now - it2->second.second > 1800) continue; // (a duel longer than 30 min: not this one)
+				// (duelo4) one of them already left: a death within 20 s still counts (the host's death closes the
+				// session, so the red may report leaving before the host reports dying); later, no
+				if (auto f = inv_duelo_fin.find(it2->first); f != inv_duelo_fin.end() && now - f->second > 20) continue;
+				if (it2->first == acc) other = it2->second.first;
+				else if (it2->second.first == acc) other = it2->first;
+				if (!other.empty()) { inv_duelo.erase(it2); break; }
+			}
+			if (!other.empty()) {
+				for (auto f = inv_duelo_fin.begin(); f != inv_duelo_fin.end();) f = inv_duelo.count(f->first) ? std::next(f) : inv_duelo_fin.erase(f);
+				const std::string winner = psn.names.count(other) ? psn.names[other] : other;
+				DueloSuma(winner, "v");
+				DueloSuma(name, "d");
+				store.Save("duelos.json", duelos);
+				Log("[duelo] " + name + " muere: gana " + winner + " (" + std::to_string(DueloWins(winner)) + " victorias)");
+				J cup = J::Obj(); // the result for both, as a round's cup ("duelo": true)
+				J w = J::Arr(); w.Push(J::Str(winner));
+				cup.Set("ganadores", w); cup.Set("puntos", J::Int(DueloWins(winner))); cup.Set("duelo", J::Bool(true));
+				copas[winner].push_back(cup);
+				copas[name].push_back(cup);
+			} else {
+				Log("[duelo] " + name + " muere sin duelo abierto");
+			}
+		} else if (op == "duelo_fin") { // (duelo4) this player left the duel's session without dying: no win for anybody
+			const J* me = psn.accounts.Get(name);
+			const std::string acc = me ? me->Get("accountId")->AsStr() : "";
+			for (auto d = inv_duelo.begin(); d != inv_duelo.end();) {
+				if (d->first == acc || d->second.first == acc) {
+					if (inv_duelo_fin.count(d->first) == 0) {
+						inv_duelo_fin[d->first] = now;
+						Log("[duelo] " + name + " sale del duelo sin morir: se cierra (sin victoria si nadie muere en 20 s)");
+					} else if (now - inv_duelo_fin[d->first] > 20) {
+						inv_duelo_fin.erase(d->first);
+						d = inv_duelo.erase(d);
+						continue;
+					}
+				}
+				++d;
+			}
+		} else if (op == "posicion") { // (invocar7) the host's spot "x,y,z" (its emulator, when a guest accepts)
+			std::array<double, 3> v {};
+			if (const J* acc = psn.accounts.Get(name); acc != nullptr && std::sscanf(id.c_str(), "%lf,%lf,%lf", &v[0], &v[1], &v[2]) == 3) {
+				inv_pos[acc->Get("accountId")->AsStr()] = v;
+				Log("invocar: " + name + " invoca en " + id);
+			}
+		} else if (op == "responder" || op == "cancelar") {
+			auto it = inv.find(id);
+			const bool mine = it != inv.end() && (op == "responder" ? it->second.a == name : it->second.de == name);
+			if (!mine) { out.Set("ok", J::Bool(false)); out.Set("error", J::Str("esa invitacion ya no existe")); *status = 404; return out; }
+			if (op == "responder") {
+				const J* si  = p.Get("si");
+				const bool yes = si != nullptr && si->t == J::T::Bool && si->b;
+				J r = J::Obj();
+				r.Set("id", J::Str(id)); r.Set("a", J::Str(name)); r.Set("si", J::Bool(yes));
+				const J* ga = psn.accounts.Get(name);
+				const J* ha = psn.accounts.Get(it->second.de);
+				if (it->second.duelo) r.Set("invasion", J::Bool(true));
+				if (yes && it->second.duelo && ga != nullptr && ha != nullptr) { // (duelo1) reversed: the challenger's red sign
+					const std::string host = ga->Get("accountId")->AsStr(), red = ha->Get("accountId")->AsStr(); // goes to the acceptor
+					inv_activa[red] = {host, now};
+					inv_duelo[red]  = {host, now}; // (duelo2)
+					inv_duelo_fin.erase(red);      // (duelo4) a new duel of this red: not closed
+					out.Set("cuenta_invasor", J::Str(red)); // the acceptor's emulator touches it
+					Log("[duelo] " + name + " acepta el duelo de " + it->second.de + ": rojo " + red + " -> mundo de " + host);
+				} else if (yes && ga != nullptr && ha != nullptr) { // (invocar6) the pair for the invisible sign
+					const std::string g = ga->Get("accountId")->AsStr(), h = ha->Get("accountId")->AsStr();
+					inv_activa[g] = {h, now};
+					for (auto d = inv_duelo.begin(); d != inv_duelo.end();) // (duelo2) a co-op pair: no duel for them any more
+						d = (d->first == g || d->first == h || d->second.first == g || d->second.first == h) ? inv_duelo.erase(d) : std::next(d);
+					r.Set("cuenta", J::Str(g));
+				}
+				auto& q = inv_resp[it->second.de];
+				q.push_back(std::move(r));
+				if (q.size() > 20) q.erase(q.begin());
+				Log("invocar: " + name + (yes ? " acepta" : " rechaza") + " la invitacion de " + it->second.de);
+			}
+			inv.erase(it);
+		}
+		J on = J::Arr();
+		for (const auto& [n, t]: inv_seen)
+			if (n != name && now - t < kInvEnJuego && inv_sala[n] == inv_sala[name] && inv_grupo[n] == inv_grupo[name]) on.Push(J::Str(n)); // (grupo2)
+		J mine_in = J::Arr();
+		for (const auto& [k, v]: inv)
+			if (v.a == name) {
+				J e = J::Obj();
+				e.Set("id", J::Str(k)); e.Set("de", J::Str(v.de)); e.Set("t", J::Int(static_cast<long long>(v.t)));
+				if (v.duelo) e.Set("invasion", J::Bool(true)); // (duelo1)
+				mine_in.Push(e);
+			}
+		J answers = J::Arr();
+		for (auto& r: inv_resp[name]) answers.Push(r);
+		inv_resp[name].clear();
+		out.Set("ok", J::Bool(true));
+		out.Set("conectados", on);
+		out.Set("invitaciones", mine_in);
+		out.Set("respuestas", answers);
+		if (const J* me_acc = psn.accounts.Get(name)) // (invocar11) a guest accepted: where its host stands
+			if (auto ia = inv_activa.find(me_acc->Get("accountId")->AsStr()); ia != inv_activa.end() && Now() - ia->second.second < 300)
+				if (auto hp = inv_pos.find(ia->second.first); hp != inv_pos.end()) {
+					char b[96];
+					std::snprintf(b, sizeof(b), "%.4f,%.4f,%.4f", hp->second[0], hp->second[1], hp->second[2]);
+					out.Set("destino", J::Str(b));
+				}
+		RondaBarrer(); // (ronda1) rounds whose session is gone or whose player left the game
+		if (auto c = copas.find(name); c != copas.end()) { // (ronda1) the cups of the rounds I was in, once
+			J arr = J::Arr();
+			for (auto& x: c->second) arr.Push(x);
+			out.Set("copas", arr);
+			copas.erase(c);
+		}
+		{ // (nivel1) the points: mine and those of the players in the list
+			J lv = J::Obj();
+			for (const auto& n: on.a)
+				if (const J* v = niveles.Get(n.AsStr())) lv.Set(n.AsStr(), J::Int(v->AsInt()));
+			out.Set("niveles", lv);
+			J dw = J::Obj(); // (duelo2) duel wins
+			for (const auto& n: on.a) dw.Set(n.AsStr(), J::Int(DueloWins(n.AsStr())));
+			dw.Set(name, J::Int(DueloWins(name)));
+			out.Set("duelos", dw);
+			const J* mine = niveles.Get(name);
+			out.Set("puntos", J::Int(mine ? mine->AsInt() : 0));
+		}
+		{ // (regalo1) the gifts still owed and the unique ones already given
+			const J&        r     = RegaloDe(name);
+			const J*        pts   = niveles.Get(name);
+			const long long owed  = ((pts ? pts->AsInt() : 0) / 50 * 50 - (r.Get("hasta") ? r.Get("hasta")->AsInt() : 0)) / 50;
+			J               g     = J::Obj();
+			g.Set("pendientes", J::Int(owed > 0 ? owed : 0));
+			g.Set("dados", r.Get("dados") ? *r.Get("dados") : J::Arr());
+			out.Set("regalos", g);
+		}
+		return out;
+	}
+	void Push(const std::string& to,const std::string& service, const std::string& type, const J& data, const std::string& from) {
 		J e = J::Obj();
 		e.Set("npServiceName", J::Str(service)); e.Set("dataType", J::Str(type)); e.Set("data", J::Str(Dump(data)));
 		e.Set("from", J::Str(from)); e.Set("fromOnlineId", J::Str(psn.names.count(from) ? psn.names[from] : ""));
@@ -810,6 +1279,10 @@ struct Server {
 		pl.Set("platform", J::Str(in.Get("platform") ? in.Get("platform")->AsStr() : "PS5"));
 		pl.Set("onlineId", J::Str(psn.names.count(id) ? psn.names[id] : ""));
 		pl.Set("joinState", J::Str(in.Get("joinState") ? in.Get("joinState")->AsStr() : default_state));
+		// (invocar3) the member polls (@0x13b4f80 "fields=member(players)&joinStateFilter=JOINED", @0x13b93b0
+		// "fields=representative,member(players)") read accountId, onlineId AND joinTimestamp of each player as strings
+		// (strtoull/strtoll): a missing one is the null value of 0x668af0 -> a null string read (crash of the host).
+		pl.Set("joinTimestamp", J::Str(std::to_string(static_cast<long long>(Now() * 1000))));
 		if (const J* cd = in.Get("customData1")) pl.Set("customData1", *cd);
 		if (const J* pc = in.Get("pushContexts")) pl.Set("pushContexts", *pc);
 		pl.Set("t", J::Num(Now()));
@@ -819,10 +1292,20 @@ struct Server {
 		for (auto& kv: s.o) if (kv.first == "member") for (auto& m: kv.second.o) if (m.first == "players") return &m.second;
 		return nullptr;
 	}
-	J View(J s) { // a session as the game reads it (any fields asked: all are given)
+	J View(J s, const std::string& query = std::string()) { // a session as the game reads it (any fields asked: all are given)
 		J out = J::Obj();
 		for (const char* k: {"sessionId", "createdTimestamp", "maxPlayers", "customData1", "matchmaking", "representative", "member", "joinDisabled"})
 			if (const J* v = s.Get(k)) out.Set(k, *v);
+		// (invocar3) "joinStateFilter=JOINED" (@0x13b4f80, the host's poll of who is in): only those players, as PSN does.
+		// Before, a RESERVED player (invited by touching a sign, not in yet) was listed as already in.
+		const auto f = query.find("joinStateFilter=");
+		if (f != std::string::npos) {
+			const std::string want = query.substr(f + 16, query.find('&', f) == std::string::npos ? std::string::npos : query.find('&', f) - f - 16);
+			if (J* pl = Players(out)) {
+				auto& v = pl->a;
+				v.erase(std::remove_if(v.begin(), v.end(), [&](const J& m) { return m.Get("joinState")->AsStr() != want; }), v.end());
+			}
+		}
 		return out;
 	}
 	static std::vector<std::string> SplitIds(std::string v) {
@@ -889,7 +1372,7 @@ struct Server {
 		if (path == "/v1/gameSessions" && method == "GET") {
 			J list = J::Arr();
 			for (const auto& id: ids_header())
-				if (auto it = psn.sessions.find(id); it != psn.sessions.end()) list.Push(View(it->second));
+				if (auto it = psn.sessions.find(id); it != psn.sessions.end()) list.Push(View(it->second, query));
 			J out = J::Obj(); out.Set("gameSessions", list); return out;
 		}
 		if (path == "/v1/gameSessions" && method == "POST") {
@@ -946,8 +1429,8 @@ struct Server {
 				*status = 200;
 				return J::Obj();
 			}
-			if (sub.empty() && method == "GET") return View(s);
-			if (sub.empty() && method == "DELETE") { psn.sessions.erase(it); *status = 200; return J::Obj(); }
+			if (sub.empty() && method == "GET") return View(s, query);
+			if (sub.empty() && method == "DELETE") { RondaFin(sid, "sesion cerrada"); psn.sessions.erase(it); *status = 200; return J::Obj(); }
 			if (sub == "/member/players" && method == "POST") {
 				J* pl = Players(s);
 				const J* in = p.Get("players");
@@ -962,12 +1445,14 @@ struct Server {
 						J a = J::Obj(); a.Set("accountId", J::Str(id)); added.Push(a);
 						Log("sesion " + sid + ": jugador " + id + " " + np.Get("joinState")->AsStr());
 					}
+				RondaMiembros(sid, s); // (ronda1)
 				J out = J::Obj(); out.Set("players", added); return out;
 			}
 			if ((sub == "/members/me" || sub == "/member/players/me") && method == "DELETE") {
 				if (J* pl = Players(s)) {
 					auto& v = pl->a;
 					v.erase(std::remove_if(v.begin(), v.end(), [&](const J& m) { return m.Get("accountId")->AsStr() == me; }), v.end());
+					RondaFin(sid, "se va " + (psn.names.count(me) ? psn.names[me] : me)); // (ronda1) one of them leaves: the round ends
 					if (v.empty()) psn.sessions.erase(it);
 				}
 				*status = 200;
@@ -1087,7 +1572,7 @@ inline void ServeClient(Server* srv, sock_t c, std::string client) {
 		int         status = 200;
 		std::string out;
 		const std::string bare = path.substr(0, path.find('?'));
-		if (bare.rfind("/cuenta/", 0) == 0 || bare.rfind("/v1/", 0) == 0 || bare == "/kyty/push" || bare == "/kyty/estado" || bare == "/kyty/miembros" || bare == "/kyty/chat") {
+		if (bare.rfind("/cuenta/", 0) == 0 || bare.rfind("/v1/", 0) == 0 || bare == "/kyty/push" || bare == "/kyty/estado" || bare == "/kyty/miembros" || bare == "/kyty/chat" || bare == "/kyty/invocar" || bare == "/kyty/ranking") {
 			J p;
 			if (!Parse(body, &p) || p.t != J::T::Obj) p = J::Obj();
 			J    res;
@@ -1111,6 +1596,10 @@ inline void ServeClient(Server* srv, sock_t c, std::string client) {
 					res.Set("events", list);
 				} else if (bare == "/kyty/chat") { // (chat1)
 					res = srv->Chat(p, &status);
+				} else if (bare == "/kyty/ranking") { // (ranking1) read only, no account: the launcher's ranking
+					res = srv->Ranking(p);
+				} else if (bare == "/kyty/invocar") { // (invocar1)
+					res = srv->Invocar(p, &status);
 				} else if (bare == "/kyty/miembros") { // the players of a session, flat (the emulator's session signaling)
 					const auto q = path.find("sesion=");
 					const std::string sid = q == std::string::npos ? "" : path.substr(q + 7, 36);
@@ -1149,7 +1638,7 @@ inline void ServeClient(Server* srv, sock_t c, std::string client) {
 				}
 			}
 			srv->requests++;
-			if (bare != "/kyty/push" && bare != "/kyty/chat") // (chat1: every 2-3 s per player, and its body has the password)
+			if (bare != "/kyty/push" && bare != "/kyty/chat" && bare != "/kyty/invocar") // (chat1, invocar1: every 2-3 s per player, and its body has the password)
 				srv->Log(client + " " + method + " " + path + " -> " + std::to_string(status) + (known ? "" : " (ruta desconocida: respuesta vacia)") + " " + body.substr(0, 400));
 			out = (status == 204) ? std::string() : Dump(res);
 		} else {
