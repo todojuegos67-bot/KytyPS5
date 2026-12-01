@@ -3040,6 +3040,10 @@ inline bool BuildMezcla(const std::string& map, const std::filesystem::path& app
 		const size_t per = static_cast<size_t>(EnvInt("KYTY_DS_RANDOMIZER_CROSS_TYPES", 3, 1, 16));
 		for (auto& [w, v]: by_world) {
 			for (size_t i = v.size(); i > 1; i--) std::swap(v[i - 1], v[static_cast<size_t>(SplitMix(&xs) % i)]);
+			// (rando33) Fijo siempre entre los de su mundo: c4030, el Carcelero de Latria (Mind Flayer; su IA
+			// 403000_battle.lua es GOAL_Tako403000 con paralisis), que el usuario pide en todos los mundos.
+			for (size_t i = 0; i < v.size(); i++)
+				if (v[i] == "c4030") std::rotate(v.begin(), v.begin() + static_cast<ptrdiff_t>(i), v.begin() + static_cast<ptrdiff_t>(i) + 1);
 			size_t got = 0;
 			for (const auto& ty: v) {
 				if (got >= per) break;
