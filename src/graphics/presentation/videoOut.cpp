@@ -1,3 +1,4 @@
+#include "local/retardo-ab.h"
 #include <mutex>
 #include "graphics/presentation/videoOut.h"
 #include "blackbox.h"
@@ -1613,7 +1614,9 @@ void FlipQueue::WaitForSubmitSlot() {
 		if (m_requests.empty()) {
 			EXIT("video-out queue is saturated by CPU flips queued behind the current EOP\n");
 		}
+		const auto t0 = RetardoAb::On() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		m_submit_slot_cond_var.Wait(&m_mutex);
+		if (RetardoAb::On()) RetardoAb::g_slot_wait_ns.fetch_add(static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed); // (retardo-ab)
 	}
 }
 
@@ -1664,7 +1667,9 @@ void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
 		return std::any_of(m_requests.begin(), m_requests.end(), matches);
 	};
 	while (has_request()) {
+		const auto t0 = RetardoAb::On() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		m_done_cond_var.Wait(&m_mutex);
+		if (RetardoAb::On()) RetardoAb::g_flip_wait_ns.fetch_add(static_cast<uint64_t>((std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed); // (retardo-ab: WAIT_FLIP_DONE)
 	}
 
 	const int mode = DisplayedWaitMode();
