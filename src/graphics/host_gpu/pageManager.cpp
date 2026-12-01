@@ -1,4 +1,3 @@
-#include "local/ab-interruptores.h"
 #include "local/espera-giro.h" // (espera-giro)
 #include "graphics/host_gpu/pageManager.h"
 #include "slow-log.h"
@@ -1057,32 +1056,6 @@ struct PageManager::Impl {
 		t_lote_producer = true;
 		const uint32_t site = t_lote_site & 0x1ffu;
 		t_lote_site         = 0;
-		// (KYTY_LOTE_ROBA_AB, ventanas de KYTY_CONVAR_AB) Log 093957: el hilo de render esperaba aqui al hilo aparte ~1200
-		// veces/s, 22,8 ms/s (0,36 ms/fot, WaitOnAddress en el perfil) en los WRITE_DATA, cuando aplicar esos lotes cuesta
-		// 1,3 ms/s: casi todo era despertar al hilo. Encendido: los lotes que el hilo aun no cogio los aplica el hilo de render
-		// aqui mismo (todos son sin-acceso: el orden entre ellos no importa) y solo espera el lote que el hilo ya tiene en la
-		// mano. Lo que el juego ve es igual: al salir de aqui todo esta aplicado, como antes. Apagado: igual que antes.
-		static std::atomic<int>* roba_slot = nullptr;
-		if (t_lote != nullptr && t_lote->done.load(std::memory_order_acquire) < t_lote->issued &&
-		    AbInterruptores::Cached(roba_slot, "KYTY_LOTE_ROBA_AB") != 0) {
-			auto&                                                       f = *t_lote;
-			std::vector<std::pair<uint64_t, std::vector<PendingRange>>> stolen;
-			{
-				std::lock_guard lock(f.mutex);
-				stolen.swap(f.queue);
-			}
-			if (!stolen.empty()) {
-				{
-					const Raiz::OriginScope origin(Raiz::ProtReadFlush);
-					for (const auto& [seq, ranges]: stolen)
-						for (const auto& range: ranges) ProtectHost(range.begin, range.end - range.begin, NO_ACCESS_PROTECTION);
-				}
-				// The worker's batches (all before the stolen ones): finished first, then done jumps past the stolen.
-				LoteWaitSeq(f, stolen.front().first - 1);
-				f.done.store(stolen.back().first, std::memory_order_release);
-				f.done.notify_all();
-			}
-		}
 		if (t_lote != nullptr && t_lote->done.load(std::memory_order_acquire) < t_lote->issued) {
 			auto&      f     = *t_lote;
 			const auto start = std::chrono::steady_clock::now();

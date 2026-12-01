@@ -3,12 +3,12 @@
 // A scope costs one relaxed load while the census is off. The table is written only
 // by the render thread; the live thread reads it after switching the census off.
 
-#include "local/ab-interruptores.h"
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
 #include <cstdio>
 #include <vector>
 #include <x86intrin.h>
@@ -330,6 +330,19 @@ inline int32_t Init() {
 }
 } // namespace Light
 
+// (censo-fuera) The render thread's census only for the measurements that read it.
+[[nodiscard]] inline bool Wanted() {
+	static const bool on = [] {
+		for (const char* name: {"KYTY_RENDER_STATS", "KYTY_TECHO", "KYTY_F5P1_TECHO", "KYTY_CENSUS", "KYTY_AUDIT", "KYTY_OTROS1",
+		                         "KYTY_MDRAW_STATS", "KYTY_F0"}) {
+			const char* v = std::getenv(name);
+			if (v != nullptr && v[0] != '\0' && v[0] != '0') return true;
+		}
+		return false;
+	}();
+	return on;
+}
+
 class Scope {
 public:
 	Scope(uint32_t kind, uint64_t a, uint64_t b = 0): m_on(g_render) {
@@ -341,10 +354,9 @@ public:
 			m_start  = __rdtsc();
 			return;
 		}
-		// (KYTY_CENSO_FUERA_AB, ventanas de KYTY_CONVAR_AB) Sin el censo del hilo de render (solo medida: nada lo usa para
-		// decidir; las esperas de [fps] van por WaitScope, aparte). Apagado: igual que antes.
-		static std::atomic<int>* fuera_slot = nullptr;
-		if (m_on && AbInterruptores::Cached(fuera_slot, "KYTY_CENSO_FUERA_AB") != 0) m_on = false;
+		// (censo-fuera) Log 095530, 6 ciclos: sin el censo del hilo de render -0,06 ms/fot y p99 -0,19 (solo medida: nada
+		// lo usa para decidir; las esperas de [fps] van por WaitScope). Solo con una medida que lo lee.
+		if (m_on && !Wanted()) m_on = false;
 		if (m_on) {
 			if (Light::Skips(kind)) { // (render5, KYTY_CENSUS_LIGHT)
 				m_on = false;
