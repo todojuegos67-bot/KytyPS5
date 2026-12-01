@@ -1156,6 +1156,9 @@ void Draw(float width, float height) {
 			if (!g_panel.load()) return;
 		}
 	}
+	// (copa-lista1) the cup, the gift notices and the countdown keep this overlay "visible" (Visible()): the list itself
+	// only when it was opened (F3 / START + X). Before, the round's cup drew the list as if F3 had been pressed.
+	if (!g_panel.load()) return;
 	// the list, top left
 	const float w = std::round(680 * unit), row = std::round(40 * unit); // (nivel1) 520 -> 680: the points on the right
 	const size_t n  = g_online.size();
