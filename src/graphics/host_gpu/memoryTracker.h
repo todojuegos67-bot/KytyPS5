@@ -2,7 +2,6 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_MEMORYTRACKER_H_
 
 #include "local/faltas-reciclado.h" // (faltas3)
-#include "local/raiz-wb-guard.h"     // (vigila-gpu)
 #include "common/assert.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
@@ -201,7 +200,6 @@ public:
 				                   manager->GetCpuAddr() + offset, bytes);
 				               manager->lock.unlock();
 			               });
-			::Libs::LibKernel::Memory::RaizWbGpuTook(vaddr, size); // (vigila-gpu)
 		}
 		s_upload_owner = previous_upload_owner;
 	}
