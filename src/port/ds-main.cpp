@@ -1694,6 +1694,9 @@ int main(int argc, char* argv[]) {
 		}
 		settings.profile16 = fs::exists(root / L"ram16.txt", ec);
 	}
+	// (online-def) Which online server answers, found in the background from now on (the launch and the account box at
+	// JUGAR take the answer without waiting).
+	if (settings.multiplayer && !Port::CheatsUsed()) Port::Online::PrefetchServer();
 	// (10-27b) The menus' language: settings.ini's idioma_menu, else (a first start) the Windows UI language; the
 	// game's follows it until chosen.
 	// (ds-pc-port9) An empty idioma_interfaz: Windows' UI language (GetUserDefaultUILanguage) at every start, not stored.
@@ -2040,14 +2043,28 @@ int main(int argc, char* argv[]) {
 	} else if (settings.multiplayer) {
 		std::string host = settings.online_server;
 		if (const auto c = host.find(':'); c != std::string::npos) host = host.substr(0, c);
+		std::string server; // (online-def) the server that answers; "" = none: this start plays offline
 		if (host.empty() || host == "127.0.0.1" || host == "localhost") {
 			const bool up = Port::Online::EnsureHost(Port::Online::kDefaultPort);
 			std::printf("[port] multijugador: anfitrion, servidor %s; cuenta %s\n",
 			            up ? "activo (TCP 31413 y 31415 responden; UDP 3758)" : "NO RESPONDE en 31413/31415 (mira servidor.log en %LOCALAPPDATA%\\Demon's Souls PC\\servidor-online)",
 			            settings.online_name.empty() ? "VACIA (F2 > Multijugador: escribe cuenta y contrasena)" : settings.online_name.c_str());
+			server = up ? std::string("127.0.0.1") : Port::Online::ReachableServer(60);
 		} else {
 			std::printf("[port] multijugador: servidor %s, cuenta %s\n", host.c_str(),
 			            settings.online_name.empty() ? "VACIA (F2 > Multijugador: escribe cuenta y contrasena)" : settings.online_name.c_str());
+			server = Port::Online::ReachableServer(60); // (probed in the background since the process started)
+		}
+		// (online-def) Online is on by default now: with no server answering, the game starts offline exactly as with
+		// multijugador=0 (no KYTY_ONLINE: no logins, no 4 s timeouts in the game, no PSN error notices); the randomizer back
+		// to its offline rotation. With one: that server (this PC's own, or the public one).
+		if (server.empty()) {
+			for (const char* k: {"KYTY_ONLINE", "KYTY_ONLINE_SERVER", "KYTY_ONLINE_NAME", "KYTY_ONLINE_PASSWORD", "KYTY_DS_SALA", "KYTY_DS_RANDOMIZER_ROTAR"})
+				SetEnv(k, "");
+			std::printf("[port] multijugador: el servidor no responde: esta partida se juega offline\n");
+		} else {
+			SetEnv("KYTY_ONLINE_SERVER", server + ":" + std::to_string(Port::Online::kDefaultPort));
+			std::printf("[port] multijugador: conectando a %s\n", server.c_str());
 		}
 		std::fflush(stdout);
 	}

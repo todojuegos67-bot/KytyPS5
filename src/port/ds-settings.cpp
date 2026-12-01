@@ -364,7 +364,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	}
 	boo("multijugador", s->multiplayer);
 	str("multijugador_servidor", s->online_server);
-	if (s->online_server.empty()) s->online_server = "127.0.0.1";
+	if (s->online_server.empty()) s->online_server = Port::Online::kPublicServer; // (online-def)
 	str("multijugador_cuenta", s->online_name);
 	str("multijugador_clave", s->online_password);
 	boo("multijugador_cuenta_pendiente", s->online_pending); // (cuenta-auto)
@@ -1707,7 +1707,12 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		std::printf("[port] online: desactivado porque hay trucos activos\n");
 		std::fflush(stdout);
 	} else if (s.multiplayer) { // (rando-online) also with the randomizer: its own "sala" (below), never mixed with others
-		const std::string host = Port::Online::ServerHost(); // (online10) one server for everyone (DuckDNS; 127.0.0.1 on the owner's PC)
+		// (online10) one server for everyone (DuckDNS; 127.0.0.1 on the owner's PC). (online-def) No probe here (BuildLaunch runs
+		// 3-4 times per start, each probe up to ~3 s): the saved address for now; ds-main.cpp puts the server that answers
+		// right before the game starts, or plays offline when none does.
+		std::string host = s.online_server;
+		if (const auto c = host.find(':'); c != std::string::npos) host = host.substr(0, c);
+		if (host != "127.0.0.1" && host != "localhost") host = Port::Online::kPublicServer;
 		env.Set("KYTY_ONLINE", "1");
 		env.Set("KYTY_ONLINE_SERVER", host + ":31415");
 		env.Set("KYTY_ONLINE_NAME", s.online_name);
