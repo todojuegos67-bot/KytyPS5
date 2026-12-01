@@ -170,7 +170,12 @@ std::mutex                   g_rank_m;
 Port::Online::RankingState   g_rank;
 std::atomic<int>             g_rank_state {0}; // 0 not asked, 1 loading, 2 ready, 3 no connection
 
-void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit) {
+// (lanzador-centro1) the ONLINE header's width (the launcher lays its row out with it)
+float HeaderWidth(ImFont* f, float unit) {
+	const float hs = std::max(11.0f, std::round(14 * unit)), hp = std::round(8 * unit);
+	return f->CalcTextSizeA(hs, FLT_MAX, 0, (std::string("v  ") + I18n::T("ONLINE")).c_str()).x + hp * 2;
+}
+void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit, float hx, float hy) {
 	if (fg == nullptr || f == nullptr) return;
 	if (int expected = 0; g_rank_state.compare_exchange_strong(expected, 1)) { // first draw: load it once
 		const std::string name = g_saved.online_name;
@@ -196,7 +201,8 @@ void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit) 
 		const std::string lbl = std::string(open ? "v  " : ">  ") + I18n::T("ONLINE");
 		const ImVec2 ts2 = f->CalcTextSizeA(hs, FLT_MAX, 0, lbl.c_str());
 		const float  wv  = std::round(280 * unit);
-		const ImVec2 h0 {right_x - wv, y}, h1 {right_x - wv + ts2.x + hp * 2, y + ts2.y + hp * 1.4f};
+		const ImVec2 h0 {hx, hy}, h1 {hx + ts2.x + hp * 2, hy + ts2.y + hp * 1.4f};
+		(void)wv;
 		const ImVec2 mp  = ImGui::GetIO().MousePos;
 		const bool   hot = mp.x >= h0.x && mp.x <= h1.x && mp.y >= h0.y && mp.y <= h1.y;
 		if (hot && ImGui::IsMouseClicked(0)) open = !open, Bump();
@@ -205,7 +211,6 @@ void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit) 
 		fg->AddText(f, hs, {h0.x + hp + 1, h0.y + hp * 0.7f + 1}, IM_COL32(0, 0, 0, 220), lbl.c_str());
 		fg->AddText(f, hs, {h0.x + hp, h0.y + hp * 0.7f}, IM_COL32(250, 220, 150, 255), lbl.c_str());
 		if (!open) return;
-		y = h1.y + std::round(6 * unit);
 	}
 	const int   state = g_rank_state.load();
 	// (lanzador-der1) compact and legible: brighter text, bigger rows, a more opaque card, fixed columns

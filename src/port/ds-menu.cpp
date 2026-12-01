@@ -493,7 +493,7 @@ bool PadCaptureFeed(const SDL_Event& e) {
 // Window thread, before the game's handling: true when the event is the menu's.
 namespace MenuNativo { bool OnEvent(const SDL_Event& e); } // (menu-nativo) ds-menu-nativo.inc
 namespace Invocar { bool OnEvent(const SDL_Event& e); } // (invocar1) ds-invocar.inc, KYTY_INVOCAR=1
-namespace Nivel { void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit); } // (ranking1) ds-nivel.inc
+namespace Nivel { void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit, float hx, float hy); float HeaderWidth(ImFont* f, float unit); } // (ranking1) ds-nivel.inc
 bool OnEvent(const SDL_Event& e) {
 	// (ds-pc-port8) While F2's save and quit runs, the game gets no input (it is closing).
 	if (Resume::SaveAndQuitActive()) {
@@ -6687,51 +6687,56 @@ void DrawLauncher(float width, float height) {
 		ImFont*      kf    = g_font_display != nullptr ? g_font_display : f;
 		// (lanzador-der1) All at the right edge, under the fork line, compact, one width for every plate (the widest
 		// text), and shrunk if it would not fit beside the art: never over the centre.
-		const char*  krow_text[3] = {I18n::T("Opciones dentro del juego"), I18n::T("Modo ventana"), I18n::T("o START + Cruz: invocar jugadores (online)")};
-		float        kscale       = 1.0f;
-		{
-			float widest = 0;
-			for (const char* s: krow_text) widest = std::max(widest, kf->CalcTextSizeA(std::round(U(13)), FLT_MAX, 0.0f, s).x);
-			// (lanzador-der2) only in the free gap LEFT of the launcher's column (px: its left edge; the options panel
-			// and the buttons live in it): never over it. Shrunk to fit (down to 60 %); if not even that fits, hidden.
-			const float room = std::max(0.0f, px - U(18) - margin);
-			const float need = std::max(widest + U(13) * 3.0f + U(30), U(300));
-			if (need > room) kscale = room / need;
+		// (lanzador-centro1) Top centre, against the top edge: one compact row F1 · F2 · F3 · > ONLINE (two rows when one
+		// does not fit), only in the middle band (the logo on the left, the "Fork" line and the launcher's column on the
+		// right stay free); shrunk down to 60 % if needed, else hidden. The ONLINE card opens downwards, centred.
+		const char* krow_key[3]  = {"F1", "F2", "F3"};
+		const char* krow_text[3] = {I18n::T("Opciones dentro del juego"), I18n::T("Modo ventana"), I18n::T("o START + Cruz: invocar jugadores (online)")};
+		const float band_l = std::max(width * 0.22f, margin), band_r = std::min(width * 0.78f, px - U(18));
+		const float band   = std::max(0.0f, band_r - band_l);
+		const auto  plate_w = [&](float sc, int i) {
+			const float ks = std::max(10.0f, std::round(U(12) * sc)), ts2 = std::max(10.0f, std::round(U(13) * sc)), kh2 = std::round(ks + U(7) * sc);
+			const float kw = std::round(std::max(kh2 * 1.25f, kf->CalcTextSizeA(ks, FLT_MAX, 0.0f, "F3").x + U(12)));
+			return U(10) + kw + std::round(U(8) * sc) + kf->CalcTextSizeA(ts2, FLT_MAX, 0.0f, krow_text[i]).x + U(6);
+		};
+		const float sep = U(14);
+		float       kscale = 1.0f;
+		bool        two_rows = false;
+		for (;;) {
+			const float online_w = Nivel::HeaderWidth(kf, U(1) * kscale);
+			const float one = plate_w(kscale, 0) + plate_w(kscale, 1) + plate_w(kscale, 2) + online_w + sep * 3;
+			const float r1  = plate_w(kscale, 0) + plate_w(kscale, 1) + sep, r2 = plate_w(kscale, 2) + online_w + sep;
+			if (one <= band) { two_rows = false; break; }
+			if (std::max(r1, r2) <= band) { two_rows = true; break; }
+			kscale -= 0.05f;
+			if (kscale < 0.6f) break;
 		}
-		const bool keys_fit = kscale >= 0.6f;
+		const bool   keys_fit = kscale >= 0.6f;
 		const float  ksize = std::max(10.0f, std::round(U(12) * kscale));   // the key's letters
 		const float  tsize = std::max(10.0f, std::round(U(13) * kscale));   // the text
 		const float  kh    = std::round(ksize + U(7) * kscale);             // the cap's height (compact)
 		const float  gap   = std::round(U(8) * kscale);                     // cap -> text
 		const float  t     = static_cast<float>(ImGui::GetTime());
-		float        y     = std::floor(margin + U(8));
-		float        text_w = 0;
-		for (const char* s: krow_text) text_w = std::max(text_w, kf->CalcTextSizeA(tsize, FLT_MAX, 0.0f, s).x);
-		const auto   key_row = [&](const char* key, const char* text, float phase) {
+		const auto   key_row = [&](const char* key, const char* text, float phase, float lx, float y) {
 			const ImVec2 kts = kf->CalcTextSizeA(ksize, FLT_MAX, 0.0f, key);
 			const ImVec2 tts = kf->CalcTextSizeA(tsize, FLT_MAX, 0.0f, text);
 			const float  kw  = std::round(std::max(kh * 1.25f, kf->CalcTextSizeA(ksize, FLT_MAX, 0.0f, "F3").x + U(12)));
-			// (lanzador-izq1) top-left corner of the window (sky / tower, off the knight), left-aligned; every plate
-			// the same width
-			const float  kw_max = std::round(std::max(kh * 1.25f, kf->CalcTextSizeA(ksize, FLT_MAX, 0.0f, "F3").x + U(12)));
-			const float  rx  = std::floor(margin + U(10) + kw_max + gap + text_w);
-			const float  tx  = std::floor(rx - text_w);
-			const ImVec2 k0 {std::floor(tx - gap - kw), y}, k1 {k0.x + kw, y + kh};
+			const ImVec2 k0 {std::floor(lx + U(10)), y}, k1 {k0.x + kw, y + kh};
+			const float  tx  = std::floor(k1.x + gap);
+			const float  rx  = tx + tts.x;
 			// The backing: a dark plate behind the cap and the text, feathered in three steps.
-			const ImVec2 b0 {k0.x - U(10), y - U(5)}, b1 {rx + U(6), y + kh + U(5)};
+			const ImVec2 b0 {lx, y - U(5)}, b1 {rx + U(6), y + kh + U(5)};
 			for (int i = 3; i >= 1; i--) {
 				const float g = static_cast<float>(i) * U(3);
 				fg->AddRectFilled({b0.x - g, b0.y - g}, {b1.x + g, b1.y + g}, IM_COL32(4, 5, 8, 34), U(10) + g);
 			}
 			fg->AddRectFilled(b0, b1, IM_COL32(4, 5, 8, 185), U(8));
-			// The glow: breathing slowly (about 3 s), a little out of step between the rows.
 			const float pulse = 0.5f + 0.5f * std::sin(t * 2.1f + phase);
 			for (int i = 3; i >= 1; i--) {
 				const float g = static_cast<float>(i) * U(1.6f);
 				fg->AddRect({k0.x - g, k0.y - g}, {k1.x + g, k1.y + g}, IM_COL32(230, 180, 90, static_cast<int>((14.0f + 26.0f * pulse) / i)), U(5) + g, 0,
 				            std::max(1.0f, U(1.6f)));
 			}
-			// The cap: dark plate, a lighter top (the key's bevel), the gold rim and a fine inner line.
 			fg->AddRectFilled(k0, k1, IM_COL32(16, 15, 19, 240), U(5));
 			fg->AddRectFilledMultiColor({k0.x + U(2), k0.y + U(2)}, {k1.x - U(2), k0.y + kh * 0.5f}, IM_COL32(90, 70, 40, 70), IM_COL32(90, 70, 40, 70),
 			                            IM_COL32(90, 70, 40, 0), IM_COL32(90, 70, 40, 0));
@@ -6740,19 +6745,33 @@ void DrawLauncher(float width, float height) {
 			const ImVec2 kat {std::floor(k0.x + (kw - kts.x) * 0.5f), std::floor(k0.y + (kh - kts.y) * 0.5f)};
 			fg->AddText(kf, ksize, {kat.x + 1, kat.y + 1}, IM_COL32(0, 0, 0, 200), key);
 			fg->AddText(kf, ksize, kat, IM_COL32(236, 206, 140, 255), key);
-			// The text, with the fork line's soft shadow.
 			const ImVec2 tat {tx, std::floor(y + (kh - tts.y) * 0.5f)};
 			fg->AddText(kf, tsize, {tat.x + 1, tat.y + 1}, IM_COL32(0, 0, 0, 230), text);
 			fg->AddText(kf, tsize, {tat.x + 1.5f, tat.y + 1.5f}, IM_COL32(0, 0, 0, 140), text);
 			fg->AddText(kf, tsize, tat, IM_COL32(252, 246, 232, 255), text);
-			y += kh + std::round(U(7) * kscale);
 		};
 		if (keys_fit) {
-			key_row("F1", krow_text[0], 0.0f);
-			key_row("F2", krow_text[1], 1.6f);
-			key_row("F3", krow_text[2], 3.2f); // (teclas3) the F3 summon list
-			// (ranking1, lanzador-der2) The online level's top 5 under the keys, beside the column, the same scale.
-			Nivel::DrawRanking(fg, kf, std::floor(margin + std::round(280 * U(1) * kscale)), y + U(6), U(1) * kscale);
+			const float online_w = Nivel::HeaderWidth(kf, U(1) * kscale);
+			const float row_h    = kh + std::round(U(12) * kscale);
+			float       y        = std::floor(U(10));
+			float       hx = 0, hy = 0;
+			if (!two_rows) {
+				float x = std::floor((band_l + band_r - (plate_w(kscale, 0) + plate_w(kscale, 1) + plate_w(kscale, 2) + online_w + sep * 3)) * 0.5f);
+				for (int i = 0; i < 3; i++) key_row(krow_key[i], krow_text[i], 1.6f * i, x, y), x += plate_w(kscale, i) + sep;
+				hx = x, hy = y - U(5);
+				y += row_h;
+			} else {
+				float x = std::floor((band_l + band_r - (plate_w(kscale, 0) + plate_w(kscale, 1) + sep)) * 0.5f);
+				for (int i = 0; i < 2; i++) key_row(krow_key[i], krow_text[i], 1.6f * i, x, y), x += plate_w(kscale, i) + sep;
+				y += row_h;
+				x = std::floor((band_l + band_r - (plate_w(kscale, 2) + online_w + sep)) * 0.5f);
+				key_row(krow_key[2], krow_text[2], 3.2f, x, y);
+				hx = x + plate_w(kscale, 2) + sep, hy = y - U(5);
+				y += row_h;
+			}
+			// (ranking1, lanzador-centro1) the ONLINE header in the row; its card opens under the row, centred
+			const float card_w = std::round(280 * U(1) * kscale);
+			Nivel::DrawRanking(fg, kf, std::floor((band_l + band_r + card_w) * 0.5f), y + U(4), U(1) * kscale, hx, hy);
 		}
 	}
 
