@@ -417,6 +417,8 @@ private:
 };
 
 struct Presenter::Impl {
+	// Presenter::RequestSwapchainRecreate (the window's thread) for the present thread's next frame (upstream 0de15f44).
+	std::atomic<bool> recreate_requested {false};
 	explicit Impl(WindowContext& owner)
 	    : renderer(*owner.render_context), window(owner), swapchain(owner),
 	      present_scheduler(renderer, owner.graphic_ctx), frames(owner, present_scheduler) {
@@ -1954,6 +1956,14 @@ void Presenter::Present(Frame& frame, bool reuse) {
 	if (swapchain.Fsr3SurfaceChanged()) {
 		LOGF("FSR3 FG: the window's size changed: swapchain re-created\n");
 		std::printf("FSR3 FG: the window's size changed (fullscreen or resize): swapchain re-created\n");
+		m_impl->recreate_requested.store(false, std::memory_order_relaxed); // (made again just now)
+		m_impl->RecoverSwapchain(Swapchain::Status::Recreate);
+	}
+	// (upstream 0de15f44, issue #174) A full-screen toggle of the window's own size changes nothing a present or the
+	// surface's extent reports: FSR's frame generation swapchain kept presenting to the window it had (a frozen picture).
+	if (m_impl->recreate_requested.exchange(false, std::memory_order_acq_rel)) {
+		std::printf("Presenter: the swapchain made again (the window went in or out of full screen)\n");
+		std::fflush(stdout);
 		m_impl->RecoverSwapchain(Swapchain::Status::Recreate);
 	}
 	const bool timed      = FrameGen::Enabled();
@@ -2065,6 +2075,10 @@ void Presenter::Present(Frame& frame, bool reuse) {
 	}
 	LOGF("Vulkan presentation retry exhausted; dropping frame\n");
 	m_impl->frames.Release(&frame, reuse);
+}
+
+void Presenter::RequestSwapchainRecreate() noexcept {
+	m_impl->recreate_requested.store(true, std::memory_order_release);
 }
 
 void Presenter::Discard(Frame& frame) {

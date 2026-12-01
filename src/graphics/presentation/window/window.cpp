@@ -41,6 +41,7 @@
 #include "loader/demonsSoulsWarp.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
 #include "blackbox.h"
 #include "debug-snapshot.h"
@@ -353,6 +354,9 @@ static void ToggleDesktopFullscreen() {
 		LOGF("Toggle fullscreen failed: %s\n", SDL_GetError());
 		return;
 	}
+	// (upstream chenxiao07 0de15f44, issue #174) The swapchain made again before the next present: a full screen of the
+	// window's own size changes nothing a present reports, and FSR's frame generation swapchain froze the picture.
+	if (g_window->presenter != nullptr) g_window->presenter->RequestSwapchainRecreate();
 	if (fullscreen) {
 		// (teclas-f2) Out of full screen the window came back at the size it was created with, the desktop's: it
 		// covered the screen as before ("F11 no hace nada"). A framed window at 2/3 of the desktop, centred, instead.
