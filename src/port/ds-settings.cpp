@@ -2120,7 +2120,8 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 	s->texture_sharpness = p->texsharp;
 	s->bloom = s->vignette = s->eye_adapt = true;
 	s->motion_blur = s->dof = p->effects;
-	if (level == "ultra") s->motion_blur = false; // (11-30, el usuario) Ultra: desenfoque de movimiento quitado, profundidad de campo puesta
+	if (level == "extremo") s->vignette = false; // (12-01, el usuario) Extremo: viñeta quitada (profundidad de campo y adaptación de la vista puestas, IBL Alta, Teselado Extremo)
+	if (level == "ultra") s->motion_blur = s->vignette = false; // (11-30 / 12-01, el usuario) Ultra: desenfoque de movimiento y viñeta quitados; bloom, profundidad de campo y adaptación de la vista puestos
 	s->game_settings = "gs_spot=1"; // (as every preset: the game's settings at their defaults, torch shadows off)
 	// (11-30, el usuario) La calidad general NO toca el reescalador (DLSS/FSR/XeSS) ni su calidad ni la resolucion 3D:
 	// eso lo elige el jugador libremente.
