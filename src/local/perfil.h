@@ -12,6 +12,7 @@
 //     [perfil] line in the log.
 // Cost when on: one suspension a millisecond of the render thread (~10-40 us, ~1-3%), the tables ~6 MB.
 #include "local-platform.h"
+#include "local/medir-fases.h"
 
 #include <algorithm>
 #include <atomic>
@@ -322,6 +323,14 @@ inline void Run(uint32_t tid, uint64_t stack_low, uint64_t stack_high) {
 			else Sleep(1);
 		} else {
 			Sleep(1);
+		}
+		// (retardo-ab) Con KYTY_CONVAR_AB, solo el tiempo de las ventanas que cuentan (vista 3D en el sitio fijo, tras el
+		// asiento): menus, cargas y los 30 s de antes no entran en el perfil (la espera de WAIT_FLIP_DONE del 6,7 % del perfil
+		// 091611 era de fuera: en las ventanas media 0,000 ms/fot).
+		static const bool solo_ventanas = std::getenv("KYTY_CONVAR_AB") != nullptr;
+		if (solo_ventanas) {
+			const int side = MedirFases::g_bda_side.load(std::memory_order_relaxed);
+			if (side < 3 || side >= MedirFases::Asiento) continue;
 		}
 		std::memset(words, 0, sizeof(words));
 		const bool ok = LocalPlatform::SampleThread(handle, stack_low, stack_high, words, Frames); // (suspended inside)
