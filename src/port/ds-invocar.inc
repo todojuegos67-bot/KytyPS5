@@ -555,8 +555,9 @@ int LeaveRow() {
 
 // (mando1) START + X (Cross / A) on the pad opens / closes the list. START is kept back while held: with X it was the
 // combo (the game sees neither); released alone, it is given to the game then (down now, up 100 ms later, so the game's
-// pad read sees the press). Those copies carry kPass in padding1 and go through.
-constexpr Uint8 kPass = 0xA5;
+// pad read sees the press). Those copies go through: counted in g_pass_* (mando2: not a mark in the event's padding,
+// which SDL leaves uninitialised in its own pad events, so a real press could look like a copy).
+std::atomic<int> g_pass_start {0}, g_pass_axis {0};
 void GiveStart(SDL_JoystickID which) { // (SDL's timers are not initialised here: a short thread for the release)
 	SDL_Event down {};
 	down.type             = SDL_CONTROLLERBUTTONDOWN;
@@ -564,7 +565,7 @@ void GiveStart(SDL_JoystickID which) { // (SDL's timers are not initialised here
 	down.cbutton.which    = which;
 	down.cbutton.button   = SDL_CONTROLLER_BUTTON_START;
 	down.cbutton.state    = SDL_PRESSED;
-	down.cbutton.padding1 = kPass;
+	g_pass_start += 2;
 	SDL_PushEvent(&down);
 	std::thread([down] {
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -584,7 +585,7 @@ void StickRest(SDL_JoystickID which) {
 		ev.caxis.which    = which;
 		ev.caxis.axis     = static_cast<Uint8>(axis);
 		ev.caxis.value    = 0;
-		ev.caxis.padding1 = kPass;
+		g_pass_axis++;
 		SDL_PushEvent(&ev);
 	}
 }
@@ -654,7 +655,16 @@ bool OnEvent(const SDL_Event& e) {
 		Bump();
 		return true;
 	}
-	if ((e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP) && e.cbutton.padding1 == kPass) return false;
+	// (mando2) the pad. With the list or the Si/No notice on screen none of these buttons reaches the game.
+	const auto start_down = [](SDL_JoystickID which) {
+		SDL_GameController* pad = SDL_GameControllerFromInstanceID(which);
+		return pad != nullptr && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START) == 1;
+	};
+	if ((e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP) && e.cbutton.button == SDL_CONTROLLER_BUTTON_START &&
+	    g_pass_start.load() > 0) { // our own copy of a plain START (GiveStart): the game's
+		g_pass_start--;
+		return false;
+	}
 	if (e.type == SDL_CONTROLLERBUTTONDOWN) {
 		const auto b = e.cbutton.button;
 		if (b == SDL_CONTROLLER_BUTTON_START) {
@@ -666,7 +676,8 @@ bool OnEvent(const SDL_Event& e) {
 			start_pad  = e.cbutton.which;
 			return true;
 		}
-		if (b == SDL_CONTROLLER_BUTTON_A && start_held) { // the combo: START + X
+		// the combo: START held (really held now: a release we never saw cannot leave it on) + X
+		if (b == SDL_CONTROLLER_BUTTON_A && start_held && start_down(e.cbutton.which)) {
 			start_used = true;
 			a_eaten    = true;
 			TogglePanel();
@@ -674,18 +685,37 @@ bool OnEvent(const SDL_Event& e) {
 			Bump();
 			return true;
 		}
-		if (prompt) {
-			if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) { g_choice ^= 1; Bump(); return true; }
-			if (b == SDL_CONTROLLER_BUTTON_A) { a_eaten = true; Answer(g_choice == 0); Bump(); return true; }
-			return false;
+		if (start_held && !start_down(e.cbutton.which)) start_held = false; // (its release went elsewhere)
+		if (prompt) { // the notice: D-pad left / right move, X = the chosen one (Si first), Circle = No
+			switch (b) {
+				case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+				case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: g_choice ^= 1; break;
+				case SDL_CONTROLLER_BUTTON_A: a_eaten = true; Answer(g_choice == 0); break;
+				case SDL_CONTROLLER_BUTTON_B: Answer(false); break;
+				case SDL_CONTROLLER_BUTTON_DPAD_UP:
+				case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+				case SDL_CONTROLLER_BUTTON_X:
+				case SDL_CONTROLLER_BUTTON_Y: break;
+				default: return false;
+			}
+			std::printf("[invocar] mando en el aviso: boton %d\n", static_cast<int>(b));
+			std::fflush(stdout);
+			Bump();
+			return true;
 		}
 		if (!g_panel.load()) return false;
 		switch (b) {
 			case SDL_CONTROLLER_BUTTON_DPAD_UP: ListKey(-1, 0); break;
 			case SDL_CONTROLLER_BUTTON_DPAD_DOWN: ListKey(+1, 0); break;
-			case SDL_CONTROLLER_BUTTON_A: a_eaten = true; ListKey(0, 'e'); break;
+			case SDL_CONTROLLER_BUTTON_A:
+				a_eaten = true;
+				std::printf("[invocar] mando: Cruz en la fila %d\n", g_sel);
+				std::fflush(stdout);
+				ListKey(0, 'e');
+				break;
 			case SDL_CONTROLLER_BUTTON_Y: ListKey(0, 'd'); break; // Triangle / Y: withdraw my invitation
 			case SDL_CONTROLLER_BUTTON_B: ListKey(0, 'c'); break;
+			case SDL_CONTROLLER_BUTTON_X:
 			case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
 			case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: break;
 			default: return false;
@@ -695,7 +725,7 @@ bool OnEvent(const SDL_Event& e) {
 	}
 	if (e.type == SDL_CONTROLLERBUTTONUP) {
 		const auto b = e.cbutton.button;
-		if (b == SDL_CONTROLLER_BUTTON_START && start_held && e.cbutton.which == start_pad) {
+		if (b == SDL_CONTROLLER_BUTTON_START && start_held) {
 			start_held = false;
 			if (!start_used) GiveStart(start_pad); // START alone: the game's own menu, as before
 			return true;
@@ -704,13 +734,18 @@ bool OnEvent(const SDL_Event& e) {
 			a_eaten = false;
 			return true;
 		}
-		if (g_panel.load() && !prompt) {
-			return b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN || b == SDL_CONTROLLER_BUTTON_B ||
-			       b == SDL_CONTROLLER_BUTTON_Y || b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT;
+		if (g_panel.load() || prompt) {
+			return b == SDL_CONTROLLER_BUTTON_A || b == SDL_CONTROLLER_BUTTON_B || b == SDL_CONTROLLER_BUTTON_X || b == SDL_CONTROLLER_BUTTON_Y ||
+			       b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN || b == SDL_CONTROLLER_BUTTON_DPAD_LEFT ||
+			       b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT;
 		}
 		return false;
 	}
-	if (e.type == SDL_CONTROLLERAXISMOTION && e.caxis.padding1 == kPass) return false;
+	if (e.type == SDL_CONTROLLERAXISMOTION && g_pass_axis.load() > 0 && e.caxis.value == 0 &&
+	    (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX || e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY)) {
+		g_pass_axis--; // StickRest's copy: the game's
+		return false;
+	}
 	if (e.type == SDL_CONTROLLERAXISMOTION && g_panel.load() && !prompt &&
 	    (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX || e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY)) {
 		// the left stick moves the choice (once per push past half), not the character
@@ -805,13 +840,16 @@ void Draw(float width, float height) {
 		const float           w = std::round(760 * unit);
 		const float           th = f->CalcTextSizeA(ts, FLT_MAX, w - pad * 2, title.c_str()).y; // (ayuda1) wrapped title
 		const float           qh = f->CalcTextSizeA(bs, FLT_MAX, w - pad * 2, I18n::T("¿Aceptas?")).y;
+		const char*           hint = I18n::T("Mando: cruceta elegir · Cruz (A) aceptar · Círculo (B) No");
+		const float           hh = f->CalcTextSizeA(bs * 0.8f, FLT_MAX, w - pad * 2, hint).y; // (mando2) the pad's keys
 		const float           bw = std::round(220 * unit), bh = std::round(56 * unit);
-		const float           h  = std::round(pad + th + 10 * unit + qh + 24 * unit + bh + pad);
+		const float           h  = std::round(pad + th + 10 * unit + qh + 24 * unit + bh + 14 * unit + hh + pad);
 		const ImVec2          p0 {std::round((width - w) * 0.5f), std::round(height * 0.30f)}, p1 {p0.x + w, p0.y + h};
 		Card(dl, p0, p1, unit);
 		dl->AddText(f, ts, {p0.x + pad, p0.y + pad}, gold, title.c_str(), nullptr, w - pad * 2);
 		dl->AddText(f, bs, {p0.x + pad, p0.y + pad + th + 10 * unit}, ink, I18n::T("¿Aceptas?"), nullptr, w - pad * 2);
-		const float by = p1.y - pad - bh;
+		const float by = p1.y - pad - hh - 14 * unit - bh;
+		dl->AddText(f, bs * 0.8f, {p0.x + pad, p1.y - pad - hh}, dim, hint, nullptr, w - pad * 2);
 		for (int k = 0; k < 2; k++) {
 			const ImVec2 b0 {p0.x + w * 0.5f + (k == 0 ? -bw - 20 * unit : 20 * unit), by}, b1 {b0.x + bw, by + bh};
 			const bool   hot = g_choice == k;
