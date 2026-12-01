@@ -7,6 +7,8 @@
 // Linea [medir-fases] por ventana: con un modo ALTERNA (KYTY_PRECARGA_ALTERNA=1), una por ventana (ENCENDIDO / APAGADO, al
 // cambiar); sin el, cada 300 flips. Por fase: ms/fot (muestras x64) y ns por llamada.
 // Apagado: una carga estatica por llamada y por marca.
+#include "local/retardo-ab.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -77,6 +79,7 @@ public:
 		m_probe.last  = __rdtsc();
 		t_probe       = &m_probe;
 		m_on          = true;
+		RetardoAb::OnPhase(kind, PEntry); // (retardo-ab, KYTY_RETARDO_AB)
 	}
 	~Scope() {
 		if (!m_on) return;
@@ -105,6 +108,7 @@ inline void Mark(uint32_t phase) {
 		p->ticks[p->phase] += now - p->last;
 		p->last  = now;
 		p->phase = phase;
+		RetardoAb::OnPhase(p->kind, phase); // (retardo-ab, KYTY_RETARDO_AB)
 	}
 }
 

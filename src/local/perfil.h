@@ -235,6 +235,36 @@ inline void WriteLocked(bool at_exit) {
 		line += part;
 	}
 	std::printf("%s%s\n", line.c_str(), at_exit ? " (final)" : "");
+	// (retardo-ab) Top 15 por FUNCION (inicio de la funcion por las tablas .pdata del modulo: RtlLookupFunctionEntry, fuera
+	// de la suspension): propio (la hoja) e inclusivo (la funcion aparece en la pila). exe+RVA del inicio: nombre con el .map.
+	auto by_function = [&](const std::vector<Slot>& in) {
+		std::vector<Slot> out;
+		for (const auto& s: in) {
+			DWORD64 image = 0;
+			const auto* fe = RtlLookupFunctionEntry(s.key, &image, nullptr);
+			const uint64_t key = fe != nullptr ? image + fe->BeginAddress : s.key;
+			auto it = std::find_if(out.begin(), out.end(), [&](const Slot& o) { return o.key == key; });
+			if (it == out.end()) out.push_back({key, s.count});
+			else it->count += s.count;
+		}
+		std::sort(out.begin(), out.end(), by);
+		return out;
+	};
+	const auto fself = by_function(self);
+	const auto fincl = by_function(incl);
+	std::string fl = "[perfil] top 15 funciones (propio):";
+	for (size_t i = 0; i < fself.size() && i < 15; ++i) {
+		char part[128];
+		std::snprintf(part, sizeof(part), " %s %.1f%%", Name(fself[i].key).c_str(), 100.0 * fself[i].count / total);
+		fl += part;
+	}
+	fl += " | (inclusivo):";
+	for (size_t i = 0; i < fincl.size() && i < 15; ++i) {
+		char part[128];
+		std::snprintf(part, sizeof(part), " %s %.1f%%", Name(fincl[i].key).c_str(), 100.0 * fincl[i].count / total);
+		fl += part;
+	}
+	std::printf("%s\n", fl.c_str());
 	std::fflush(stdout);
 }
 

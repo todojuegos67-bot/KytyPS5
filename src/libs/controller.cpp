@@ -16,6 +16,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "loader/demonsSoulsWarp.h"
 #include "local/anti-lag.h"
+#include "local/retardo-ab.h"
 
 #include <algorithm>
 #include <array>
@@ -1358,6 +1359,7 @@ int KYTY_SYSV_ABI PadGetControllerInformation(int handle, PadControllerInformati
 
 int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PRINT_NAME();
+	RetardoAb::OnGameTick(); // (retardo-ab: KYTY_RETARDO=60, retardo en el hilo del juego)
 	Loader::DemonsSoulsWarp::RunQueuedCommand(); // (live `gamecmd`: on the game's own thread)
 	Libs::Graphics::AntiLag::OnInput("scePadReadState"); // KYTY_ANTILAG: the frame's INPUT mark
 
