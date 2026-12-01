@@ -1674,8 +1674,16 @@ LIB_VERSION("NpManager", 1, "NpManager", 1, 1);
 
 namespace NpManager = Network::NpManager;
 
+// (lento1) sceNpNotifyPremiumFeature (P6piso307SE): the game tells the system it is using a PS Plus feature (real-time
+// multiplayer) every few seconds of a session (Ghidra: eboot+0x13a4b17, after sceUserServiceGetInitialUser; result < 0
+// only logged). Nothing to do here: OK, without the "Unresolved import stub" line each time.
+static int KYTY_SYSV_ABI NpNotifyPremiumFeature(const void* /*param*/) {
+	return 0;
+}
+
 LIB_DEFINE(InitNet_1_NpManager) {
 	LIB_FUNC("3Zl8BePTh9Y", NpManager::NpCheckCallback);
+	LIB_FUNC("P6piso307SE", NpNotifyPremiumFeature); // (lento1)
 	LIB_FUNC("Ec63y59l9tw", NpManager::NpSetNpTitleId);
 	LIB_FUNC("A2CQ3kgSopQ", NpManager::NpSetContentRestriction);
 	LIB_FUNC("VfRSmPmj8Q8", NpManager::NpRegisterStateCallback);

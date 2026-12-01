@@ -372,6 +372,14 @@ inline void WatchLoop(std::string path) {
 	int64_t       last_cpu_at = 0;
 	bool          in_stall    = false;
 	int           stalls      = 0;
+	// (lento1) A slow spell: under 15 guest flips a second for 8 seconds in a row (the game still running, not
+	// paused): the same record as a STALL (every thread's pc and callers, twice a second apart, with their CPU time
+	// between), once per spell and at most 3 per run. For the "10 fps in a multiplayer session" case (render thread idle,
+	// the game's own threads slow): which guest code they are in, for Ghidra.
+	uint64_t      prev_flips  = 0;
+	int           slow_secs   = 0;
+	bool          in_slow     = false;
+	int           slow_records = 0;
 	const int64_t start       = NowNs();
 	auto          next        = std::chrono::steady_clock::now();
 	for (uint64_t sequence = 0;; ++sequence) {
@@ -526,6 +534,25 @@ inline void WatchLoop(std::string path) {
 			g_box.requests.fetch_add(1, std::memory_order_release);
 		}
 		in_stall = stalled;
+		{ // (lento1)
+			const uint64_t per_second = flips >= prev_flips ? flips - prev_flips : 0;
+			prev_flips                = flips;
+			const bool slow_now       = !paused && !minimized && !quitting && !stalled && flips >= ArmFlips && per_second > 0 && per_second < 15;
+			slow_secs                 = slow_now ? slow_secs + 1 : 0;
+			if (slow_secs >= 8 && !in_slow && slow_records < 3 && !g_box.busy.exchange(true, std::memory_order_acq_rel)) {
+				in_slow = true;
+				++slow_records;
+				++stalls;
+				g_box.stall_number = static_cast<uint32_t>(stalls);
+				std::snprintf(g_box.reason, sizeof(g_box.reason), "SLOW: %llu guest flips/s for %d s (render thread %s)",
+				              static_cast<unsigned long long>(per_second), slow_secs,
+				              LiveControl::g_render_idle_since.load(std::memory_order_relaxed) != 0 ? "idle (no guest work)" : "busy");
+				std::memcpy(g_box.line, line, sizeof(g_box.line));
+				g_box.line[sizeof(g_box.line) - 1] = '\0';
+				g_box.requests.fetch_add(1, std::memory_order_release);
+			}
+			if (slow_secs == 0) in_slow = false;
+		}
 
 		// Once a second, on time (a late wake-up - the PC stalled - does not make up the seconds missed).
 		RevisarEsperas(); // (espera-hilos)
