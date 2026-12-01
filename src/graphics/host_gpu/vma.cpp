@@ -1,3 +1,4 @@
+#include "local/ram-dueno.h" // (ram-dueno2)
 #include "local/espera-hilos.h" // (espera-hilos)
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "local/mem-guard.h"
@@ -142,6 +143,8 @@ struct TaggedMemory {
 	int64_t requested, committed;
 	int     cat;   // (VRAM-DRV) VramDrv::Cat del punto de llamada
 	bool    local; // (VRAM-DRV) tipo device-local
+	const char* label  = nullptr; // (ram-dueno2) RamDueno::t_vk_label at the allocation
+	uint64_t    mapped = 0;       // (ram-dueno2) where it is mapped (registered in RamDueno)
 };
 std::unordered_map<uint64_t, TaggedMemory>* g_tagged = nullptr;
 
@@ -178,7 +181,8 @@ VKAPI_ATTR VkResult VKAPI_CALL TaggedAllocateMemory(VkDevice device, const VkMem
 		const bool local = (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
 		const int  cat   = g_tag_ballast.load() ? VramDrv::CatLastre : VramDrv::t_cat;
 		const TaggedMemory entry {tag, static_cast<int64_t>(info->allocationSize),
-		                          after > before ? static_cast<int64_t>(after - before) : 0, cat, local};
+		                          after > before ? static_cast<int64_t>(after - before) : 0, cat, local,
+		                          RamDueno::t_vk_label, 0};
 		if (!tags) serial.lock(); // el mapa, solo un momento
 		if (g_tagged == nullptr) g_tagged = new std::unordered_map<uint64_t, TaggedMemory>();
 		(*g_tagged)[reinterpret_cast<uint64_t>(*memory)] = entry;
@@ -199,6 +203,7 @@ VKAPI_ATTR void VKAPI_CALL TaggedFreeMemory(VkDevice device, VkDeviceMemory memo
 				if (auto it = g_tagged->find(reinterpret_cast<uint64_t>(memory)); it != g_tagged->end()) {
 					entry = it->second;
 					found = true;
+					if (entry.mapped != 0) RamDueno::Remove(entry.mapped); // (ram-dueno2)
 					g_tagged->erase(it);
 				}
 			}
@@ -209,6 +214,49 @@ VKAPI_ATTR void VKAPI_CALL TaggedFreeMemory(VkDevice device, VkDeviceMemory memo
 		}
 	}
 	g_real_free(device, memory, callbacks);
+}
+
+// (ram-dueno2) A map of memory outside video memory: its range registered with its owner, so the [ram-emu] line
+// names the driver's block that holds it (before: "desconocido (driver?)"). Unmap / free take it out.
+PFN_vkMapMemory   g_real_map   = nullptr;
+PFN_vkUnmapMemory g_real_unmap = nullptr;
+const char*       VkHostLabel(int cat) {
+	switch (cat) {
+		case VramDrv::CatVma: return "vk-host:VMA (sin dueno marcado)";
+		case VramDrv::CatSparseImg: return "vk-host:texturas nativas";
+		case VramDrv::CatSparseBuf: return "vk-host:bufferes sparse";
+		case VramDrv::CatVramStore: return "vk-host:vramStore staging";
+		case VramDrv::CatHostImport: return "vk-host:importada del juego";
+		case VramDrv::CatLastre: return "vk-host:lastre";
+		default: return "vk-host:otro";
+	}
+}
+VKAPI_ATTR VkResult VKAPI_CALL TaggedMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
+                                               VkMemoryMapFlags flags, void** data) {
+	const VkResult result = g_real_map(device, memory, offset, size, flags, data);
+	if (result == VK_SUCCESS && data != nullptr && *data != nullptr) {
+		std::lock_guard lock(g_tag_mutex);
+		if (g_tagged != nullptr) {
+			if (auto it = g_tagged->find(reinterpret_cast<uint64_t>(memory)); it != g_tagged->end() && !it->second.local &&
+			                                                                   it->second.cat != VramDrv::CatHostImport) {
+				it->second.mapped = reinterpret_cast<uint64_t>(*data);
+				RamDueno::Add(it->second.mapped, static_cast<uint64_t>(it->second.requested),
+				              it->second.label != nullptr ? it->second.label : VkHostLabel(it->second.cat));
+			}
+		}
+	}
+	return result;
+}
+VKAPI_ATTR void VKAPI_CALL TaggedUnmapMemory(VkDevice device, VkDeviceMemory memory) {
+	{
+		std::lock_guard lock(g_tag_mutex);
+		if (g_tagged != nullptr)
+			if (auto it = g_tagged->find(reinterpret_cast<uint64_t>(memory)); it != g_tagged->end() && it->second.mapped != 0) {
+				RamDueno::Remove(it->second.mapped);
+				it->second.mapped = 0;
+			}
+	}
+	g_real_unmap(device, memory);
 }
 
 // (VRAM-DRV) VMA's own calls: marked as VMA (its blocks and dedicated allocations).
@@ -227,6 +275,12 @@ void InstallMemoryTags(VkPhysicalDevice physical_device) {
 	g_real_free                 = dispatcher.vkFreeMemory;
 	dispatcher.vkAllocateMemory = TaggedAllocateMemory;
 	dispatcher.vkFreeMemory     = TaggedFreeMemory;
+	if (dispatcher.vkMapMemory != nullptr && dispatcher.vkUnmapMemory != nullptr) { // (ram-dueno2)
+		g_real_map               = dispatcher.vkMapMemory;
+		g_real_unmap             = dispatcher.vkUnmapMemory;
+		dispatcher.vkMapMemory   = TaggedMapMemory;
+		dispatcher.vkUnmapMemory = TaggedUnmapMemory;
+	}
 }
 } // namespace
 
@@ -242,6 +296,10 @@ bool GraphicContext::CreateAllocator() {
 	if (g_real_allocate != nullptr) {
 		functions.vkAllocateMemory = VmaAllocateMemory;
 		functions.vkFreeMemory     = TaggedFreeMemory;
+		if (g_real_map != nullptr) {
+			functions.vkMapMemory   = TaggedMapMemory;
+			functions.vkUnmapMemory = TaggedUnmapMemory;
+		}
 	}
 
 	VmaAllocatorCreateInfo info {};

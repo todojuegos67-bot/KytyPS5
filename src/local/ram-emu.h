@@ -169,7 +169,7 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 		const Alloc&   a    = allocs[top[i]];
 		const auto     prev = last_ram->find(a.base);
 		const long long d   = prev == last_ram->end() ? 0 : (static_cast<long long>(a.ram) - static_cast<long long>(prev->second)) / (1 << 20);
-		const char* owner = a.heap ? "monton" : a.exec ? "exec" : RamDueno::Find(a.base);
+		const char* owner = a.heap ? "monton" : a.exec ? "exec" : RamDueno::FindRange(a.base, a.commit);
 		used += std::snprintf(text + used, sizeof(text) - used, " 0x%llx=%.0f/%.0f[%s]%s%+lld", static_cast<unsigned long long>(a.base),
 		                      a.ram / MiB, a.commit / MiB, owner != nullptr ? owner : "desconocido (driver?)",
 		                      prev == last_ram->end() ? "(nuevo)" : "", d);

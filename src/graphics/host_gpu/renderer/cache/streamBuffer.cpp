@@ -9,11 +9,13 @@
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "vulkan-recording.h"
 #include "local/vram-drv.h" // (VRAM-DRV)
+#include "local/ram-dueno.h" // (ram-dueno2) owner of each host-visible block in [ram-emu]
 #include "local/tej-repro.h"
 #endif
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -322,11 +324,47 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	                         : usage != MemoryUsage::DeviceLocal ? ::VramEmu::kOtro
 	                         : cpu_address != 0                  ? ::VramEmu::kBufJuegoFuera
 	                                                             : ::VramEmu::kBufEmu);
+	// (ram-dueno2) Owner label of the memory VMA allocates for it (the [ram-emu] line names the block with it).
+	const char* ram_label = usage == MemoryUsage::Upload ? (size >= (uint64_t {256} << 20u) ? "emu:anillo subida imagenes (Upload)"
+	                                                                                        : "emu:subida/staging (Upload)")
+	                        : usage == MemoryUsage::Download ? "emu:lectura GPU->CPU (Download)"
+	                        : usage == MemoryUsage::Stream   ? "emu:anillo stream"
+	                        : forced_spill || cpu_address != 0 ? "emu:buffer del juego en RAM-GPU"
+	                                                         : "emu:buffer GPU del emulador";
+	RamDueno::VkLabel ram_dueno(ram_label);
+	// (ANILLO-REBAR, KYTY_ANILLO_REBAR=1; off by default until measured) The image upload ring (Upload, >= 256 MiB, CPU
+	// writes only, sequentially) in video memory the CPU can write (ReBAR: DEVICE_LOCAL|HOST_VISIBLE) instead of system
+	// RAM: the game's bytes go straight to VRAM, without the 768 MiB copy in the process's RAM ([ram-emu] 0x8261000000
+	// 768/768, log 20261201-071405) and the GPU's copy reads VRAM instead of PCIe. Without ReBAR room VMA falls back.
+	static const bool anillo_rebar = [] {
+		const char* v = std::getenv("KYTY_ANILLO_REBAR");
+		const bool  on = v != nullptr && v[0] == '1';
+		std::printf("[anillo-rebar] KYTY_ANILLO_REBAR=%d: anillo de subida de imagenes en %s\n", on ? 1 : 0,
+		            on ? "VRAM escribible por la CPU (ReBAR), fuera de la RAM" : "RAM del sistema (como antes)");
+		std::fflush(stdout);
+		return on;
+	}();
+	const bool rebar_ring = anillo_rebar && usage == MemoryUsage::Upload && size >= (uint64_t {256} << 20u);
+	if (rebar_ring) {
+		allocation_info.usage         = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+		allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+		allocation_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+	}
 	const auto        create        = [&] {
 		return vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
 		                       &allocation_info, &native_buffer, &m_allocation, &allocation_result) == VK_SUCCESS;
 	};
 	bool created = create();
+	if (rebar_ring) {
+		std::printf("[anillo-rebar] anillo %llu MiB: %s\n", static_cast<unsigned long long>(size >> 20u),
+		            created ? "en ReBAR (VRAM)" : "sin sitio en ReBAR, va a RAM como antes");
+		std::fflush(stdout);
+		if (!created) {
+			allocation_info.usage         = AllocationUsage(usage);
+			allocation_info.requiredFlags = 0;
+			created                       = create();
+		}
+	}
 	if (!created && allocation_info.pool != nullptr) {
 		allocation_info.pool = nullptr;
 		created              = create();

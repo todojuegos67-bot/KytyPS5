@@ -73,4 +73,34 @@ inline const char* Find(uint64_t address) {
 	return label;
 }
 
+// (ram-dueno2) Any registered block inside [base, base + size): the driver maps host-visible Vulkan memory at an
+// address inside its own allocation, not always at its base. Prefers the one with most bytes.
+inline const char* FindRange(uint64_t base, uint64_t size) {
+	const char* label = nullptr;
+	uint64_t    best  = 0;
+	while (Lock().test_and_set(std::memory_order_acquire)) {
+	}
+	const Entry* t = Table();
+	for (int i = 0; i < Slots; i++) {
+		if (t[i].base == 0) continue;
+		const uint64_t b = t[i].base > base ? t[i].base : base;
+		const uint64_t e = t[i].base + t[i].size < base + size ? t[i].base + t[i].size : base + size;
+		if (e > b && e - b > best) best = e - b, label = t[i].label;
+	}
+	Lock().clear(std::memory_order_release);
+	return label;
+}
+
+// (ram-dueno2) Owner of the Vulkan memory this thread allocates next (Buffer::Buffer, CreateImage): vma.cpp's
+// vkAllocateMemory hook keeps it with the VkDeviceMemory, and its vkMapMemory hook registers the mapped range of a
+// non-device-local memory with it. Static strings only.
+inline thread_local const char* t_vk_label = nullptr;
+struct VkLabel {
+	const char* prev;
+	explicit VkLabel(const char* l): prev(t_vk_label) { t_vk_label = l; }
+	~VkLabel() { t_vk_label = prev; }
+	VkLabel(const VkLabel&)            = delete;
+	VkLabel& operator=(const VkLabel&) = delete;
+};
+
 } // namespace RamDueno
