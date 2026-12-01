@@ -277,6 +277,95 @@ inline std::string Uuid() {
 	return buf;
 }
 inline double Now() { return static_cast<double>(std::time(nullptr)); }
+// (servlog1) The server's event log for the admin: <exe folder>\logs\servidor-AAAAMMDD.log, one file per local day,
+// appended, every line "AAAA-MM-DD HH:MM:SS mensaje". Events only (login, who is in the game, summons, duels, rounds,
+// gifts, errors), in Spanish; never passwords or tokens, public IPs masked to /24. Ev() only queues (no disk I/O under
+// the server's lock); a writer thread flushes every line it writes, at most 1 s after the event, and every 10 min asks
+// the server (resumen) for "conectados ahora: N (...)".
+struct EvLog {
+	std::mutex                         m;
+	std::condition_variable            cv;
+	std::deque<std::pair<std::time_t, std::string>> q;
+	std::filesystem::path              dir;
+	std::thread                        th;
+	bool                               stop = false;
+	std::function<void()>              tick;    // every ~5 s (the server's sweep: who is in the game, timeouts)
+	std::function<std::string()>       resumen; // every 10 min
+	static void Stamp(std::time_t t, char* day, size_t dn, char* when, size_t wn) {
+		std::tm lt {};
+#if defined(_WIN32)
+		localtime_s(&lt, &t);
+#else
+		localtime_r(&t, &lt);
+#endif
+		std::strftime(day, dn, "%Y%m%d", &lt);
+		std::strftime(when, wn, "%Y-%m-%d %H:%M:%S", &lt);
+	}
+	void Start(const std::filesystem::path& folder) {
+		dir = folder;
+		std::error_code ec;
+		std::filesystem::create_directories(dir, ec);
+		th = std::thread([this] { Run(); });
+	}
+	void Stop() {
+		{ std::lock_guard l(m); stop = true; }
+		cv.notify_all();
+		if (th.joinable()) th.join();
+	}
+	void Ev(const std::string& s) {
+		if (dir.empty()) return;
+		{ std::lock_guard l(m); if (q.size() < 100000) q.emplace_back(std::time(nullptr), s); }
+		cv.notify_one();
+	}
+	void Run() {
+		std::FILE*  f = nullptr;
+		std::string open_day;
+		auto        last_tick = std::chrono::steady_clock::now(), last_sum = last_tick;
+		for (;;) {
+			std::deque<std::pair<std::time_t, std::string>> batch;
+			bool fin;
+			{
+				std::unique_lock l(m);
+				cv.wait_for(l, std::chrono::seconds(1), [&] { return stop || !q.empty(); });
+				batch.swap(q);
+				fin = stop;
+			}
+			const auto now = std::chrono::steady_clock::now();
+			if (!fin && tick && now - last_tick >= std::chrono::seconds(5)) { last_tick = now; tick(); }
+			if (!fin && resumen && now - last_sum >= std::chrono::minutes(10)) { last_sum = now; batch.emplace_back(std::time(nullptr), resumen()); }
+			{ std::lock_guard l(m); while (!q.empty()) { batch.push_back(std::move(q.front())); q.pop_front(); } }
+			for (const auto& [t, s]: batch) {
+				char day[16], when[32];
+				Stamp(t, day, sizeof(day), when, sizeof(when));
+				if (f == nullptr || open_day != day) { // (rotation: a new file each local day)
+					if (f) std::fclose(f);
+					open_day = day;
+					const auto path = dir / ("servidor-" + open_day + ".log");
+#if defined(_WIN32)
+					f = _wfopen(path.wstring().c_str(), L"ab");
+#else
+					f = std::fopen(path.string().c_str(), "ab");
+#endif
+				}
+				if (f) std::fprintf(f, "%s %s\r\n", when, s.c_str());
+			}
+			if (f && !batch.empty()) std::fflush(f);
+			if (fin) break;
+		}
+		if (f) std::fclose(f);
+	}
+};
+inline EvLog g_evlog;
+inline void Ev(const std::string& s) { g_evlog.Ev(s); }
+// (servlog1) "83.45.120.7:51234" -> "83.45.120.x" (privacy: /24 only); anything else (IPv6, names) -> "oculta"
+inline std::string MaskIp(const std::string& client) {
+	std::string ip = client.substr(0, client.rfind(':') == std::string::npos ? client.size() : client.rfind(':'));
+	if (ip.rfind("::ffff:", 0) == 0) ip = ip.substr(7);
+	if (std::count(ip.begin(), ip.end(), '.') != 3) return "oculta";
+	return ip.substr(0, ip.rfind('.')) + ".x (/24)";
+}
+inline std::string GrupoTxt(const std::string& g) { return (g.empty() || g == "todojuegos67") ? "todojuegos67 (publica)" : "privada"; }
+
 inline std::string Upper(std::string s) { for (auto& c: s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c))); return s; }
 
 struct Server {
@@ -288,6 +377,8 @@ struct Server {
 	std::mutex  log_m;
 	std::map<std::string, long long> last_blk; // (11-23) account -> block of its last read (getBloodMessage...); fills a message sent with an invalid block (0xFFFFFFFF)
 	std::atomic<long long> requests {0};
+	std::string cur_client; // (servlog1) the caller of the request being handled (under store.m), for the event log
+	std::set<std::string> ev_en_juego, ev_conectados; // (servlog1) last lists written to the event log
 
 	static long long Block(const J& p) {
 		for (const char* k: {"blockId", "block_id", "blockID"})
@@ -767,13 +858,16 @@ struct Server {
 			psn.accounts.Set(name, a);
 			SavePsn();
 			acc = psn.accounts.Get(name);
+			Ev("cuenta nueva registrada: " + name + ", IP " + MaskIp(cur_client));
 		} else if (acc == nullptr || PassHash(acc->Get("salt")->AsStr(), pw) != acc->Get("hash")->AsStr()) {
+			Ev("inicio de sesion FALLIDO: cuenta " + name + (acc == nullptr ? " (no existe)" : " (contrasena incorrecta)") + ", IP " + MaskIp(cur_client));
 			out.Set("ok", J::Bool(false)); out.Set("error", J::Str("nombre o contrasena incorrectos")); *status = 401; return out;
 		}
 		const std::string id = acc->Get("accountId")->AsStr(), token = Uuid() + Uuid();
 		psn.tokens[token] = id;
 		psn.names[id]     = name;
 		psn.seen[id]      = Now();
+		Ev("inicio de sesion OK: cuenta " + name + ", IP " + MaskIp(cur_client));
 		out.Set("ok", J::Bool(true)); out.Set("accountId", J::Str(id)); out.Set("onlineId", J::Str(name)); out.Set("token", J::Str(token));
 		return out;
 	}
@@ -926,6 +1020,7 @@ struct Server {
 		if (r.t == 0) {
 			r.t = Now();
 			Log("[ronda] empieza en la sesion " + sid);
+			Ev("ronda empieza (sesion " + sid.substr(0, 8) + ")");
 		}
 		for (const auto& n: in)
 			if (r.quien.insert(n).second) Log("[ronda] " + sid + ": juega " + n);
@@ -940,6 +1035,7 @@ struct Server {
 		std::string res;
 		if (best <= 0) {
 			Log("[ronda] " + sid + " acaba (" + why + "): nadie ha puntuado, sin copa");
+			Ev("ronda terminada (" + why + "): nadie ha puntuado, sin copa");
 			return;
 		}
 		J winners = J::Arr();
@@ -953,6 +1049,11 @@ struct Server {
 		cup.Set("todos", all);
 		for (const auto& n: r.quien) copas[n].push_back(cup);
 		Log("[ronda] " + sid + " acaba (" + why + "): gana " + res + " con " + std::to_string(best) + " puntos");
+		{
+			std::string todos;
+			for (const auto& n: r.quien) todos += (todos.empty() ? "" : ", ") + n + " " + std::to_string(r.puntos.count(n) ? r.puntos.at(n) : 0);
+			Ev("ronda terminada (" + why + "): COPA para " + res + " con " + std::to_string(best) + " puntos (+200 almas en su juego); puntos: " + todos);
+		}
 	}
 	// (ranking1) The online level's ranking (niveles.json): the top 5 {puesto, nombre, puntos} and, if "name" is given,
 	// that player's {puesto, puntos} (puesto 0: no points yet). Read only.
@@ -1056,7 +1157,10 @@ struct Server {
 		}
 		for (auto it = inv.begin(); it != inv.end();) { // the inviter left long ago: nobody to join
 			auto s = inv_seen.find(it->second.de);
-			if (s == inv_seen.end() || now - s->second > kInvAbandono) it = inv.erase(it);
+			if (s == inv_seen.end() || now - s->second > kInvAbandono) {
+				Ev(std::string(it->second.duelo ? "duelo: el desafio de " : "invocacion: la invitacion de ") + it->second.de + " a " + it->second.a + " CADUCA (" + it->second.de + " ya no esta)");
+				it = inv.erase(it);
+			}
 			else ++it;
 		}
 		const std::string op = p.Get("op") ? p.Get("op")->AsStr() : "lista";
@@ -1091,6 +1195,7 @@ struct Server {
 				got      = Uuid();
 				inv[got] = {got, name, to, now, duelo};
 				Log(std::string(duelo ? "[duelo] " : "invocar: ") + name + (duelo ? " desafia a " : " invita a ") + to + " (" + got + ")");
+				Ev(duelo ? "duelo: " + name + " desafia a " + to + " (invasion)" : "invocacion: " + name + " invoca a " + to + " (cooperativo)");
 			}
 			out.Set("id", J::Str(got));
 		} else if (op == "puntos") { // (nivel1) "<points>|<enemy>": an enemy this player killed (its emulator, online only)
@@ -1123,6 +1228,7 @@ struct Server {
 				}
 				store.Save("regalos.json", regalos);
 				Log("[regalo] " + name + ": " + key + (unique ? " (unico)" : "") + " por los " + std::to_string(hasta + 50) + " puntos");
+				Ev("regalo: " + name + " recibe " + key + (unique ? " (unico)" : "") + " por llegar a " + std::to_string(hasta + 50) + " puntos");
 			}
 		} else if (op == "duelo_muerte") { // (duelo2) this player died in a duel: the other one wins
 			const J* me = psn.accounts.Get(name);
@@ -1144,6 +1250,7 @@ struct Server {
 				DueloSuma(name, "d");
 				store.Save("duelos.json", duelos);
 				Log("[duelo] " + name + " muere: gana " + winner + " (" + std::to_string(DueloWins(winner)) + " victorias)");
+				Ev("duelo terminado: gana " + winner + ", pierde " + name + " (" + winner + " lleva " + std::to_string(DueloWins(winner)) + " victorias)");
 				J cup = J::Obj(); // the result for both, as a round's cup ("duelo": true)
 				J w = J::Arr(); w.Push(J::Str(winner));
 				cup.Set("ganadores", w); cup.Set("puntos", J::Int(DueloWins(winner))); cup.Set("duelo", J::Bool(true));
@@ -1160,6 +1267,7 @@ struct Server {
 					if (inv_duelo_fin.count(d->first) == 0) {
 						inv_duelo_fin[d->first] = now;
 						Log("[duelo] " + name + " sale del duelo sin morir: se cierra (sin victoria si nadie muere en 20 s)");
+						Ev("duelo: " + name + " sale sin morir (sin ganador si nadie muere en 20 s)");
 					} else if (now - inv_duelo_fin[d->first] > 20) {
 						inv_duelo_fin.erase(d->first);
 						d = inv_duelo.erase(d);
@@ -1204,6 +1312,10 @@ struct Server {
 				q.push_back(std::move(r));
 				if (q.size() > 20) q.erase(q.begin());
 				Log("invocar: " + name + (yes ? " acepta" : " rechaza") + " la invitacion de " + it->second.de);
+				Ev(std::string(it->second.duelo ? "duelo: " : "invocacion: ") + name + (yes ? " ACEPTA" : " RECHAZA") + (it->second.duelo ? " el desafio de " : " la invitacion de ") + it->second.de +
+				   (yes ? (it->second.duelo ? " (" + it->second.de + " invade el mundo de " + name + ")" : " (" + name + " entra en el mundo de " + it->second.de + ")") : std::string()));
+			} else {
+				Ev(std::string(it->second.duelo ? "duelo: " : "invocacion: ") + name + " cancela" + (it->second.duelo ? " el desafio a " : " la invitacion a ") + it->second.a);
 			}
 			inv.erase(it);
 		}
@@ -1398,6 +1510,7 @@ struct Server {
 				psn.sessions[sid] = s;
 				J e = J::Obj(); e.Set("sessionId", J::Str(sid)); list.Push(e);
 				Log("sesion creada " + sid + " por " + me);
+				Ev("sesion de juego creada " + sid.substr(0, 8) + " por " + Nombre(me));
 			}
 			J out = J::Obj(); out.Set("gameSessions", list); return out;
 		}
@@ -1430,7 +1543,7 @@ struct Server {
 				return J::Obj();
 			}
 			if (sub.empty() && method == "GET") return View(s, query);
-			if (sub.empty() && method == "DELETE") { RondaFin(sid, "sesion cerrada"); psn.sessions.erase(it); *status = 200; return J::Obj(); }
+			if (sub.empty() && method == "DELETE") { Ev("fin de sesion de juego " + sid.substr(0, 8) + " (la cierra " + Nombre(me) + ")"); RondaFin(sid, "sesion cerrada"); psn.sessions.erase(it); *status = 200; return J::Obj(); }
 			if (sub == "/member/players" && method == "POST") {
 				J* pl = Players(s);
 				const J* in = p.Get("players");
@@ -1444,6 +1557,7 @@ struct Server {
 						if (!replaced) pl->Push(np);
 						J a = J::Obj(); a.Set("accountId", J::Str(id)); added.Push(a);
 						Log("sesion " + sid + ": jugador " + id + " " + np.Get("joinState")->AsStr());
+						if (!replaced) Ev("entra en el mundo: " + Nombre(id) + " se une a la sesion " + sid.substr(0, 8) + " (" + std::to_string(pl->a.size()) + " jugadores)");
 					}
 				RondaMiembros(sid, s); // (ronda1)
 				J out = J::Obj(); out.Set("players", added); return out;
@@ -1452,6 +1566,7 @@ struct Server {
 				if (J* pl = Players(s)) {
 					auto& v = pl->a;
 					v.erase(std::remove_if(v.begin(), v.end(), [&](const J& m) { return m.Get("accountId")->AsStr() == me; }), v.end());
+					Ev("sale del mundo: " + Nombre(me) + " deja la sesion " + sid.substr(0, 8) + (v.empty() ? " (sesion terminada)" : ""));
 					RondaFin(sid, "se va " + (psn.names.count(me) ? psn.names[me] : me)); // (ronda1) one of them leaves: the round ends
 					if (v.empty()) psn.sessions.erase(it);
 				}
@@ -1476,6 +1591,39 @@ struct Server {
 		return J::Obj();
 	}
 
+	std::string Nombre(const std::string& id) { return psn.names.count(id) ? psn.names[id] : id; }
+	// (servlog1) Every ~5 s from the event log's thread: who is in the game (F3 list polled in the last 15 s) and who
+	// dropped (no request in 90 s: disconnected or session expired). Logs only changes.
+	void EvBarrido() {
+		std::lock_guard   lock(store.m);
+		const double      now = Now();
+		std::set<std::string> en, con;
+		for (const auto& [n, t]: inv_seen) if (now - t < kInvEnJuego) en.insert(n);
+		for (const auto& [id, t]: psn.seen) if (now - t < 90) con.insert(Nombre(id));
+		for (const auto& n: en)
+			if (!ev_en_juego.count(n)) Ev("entra en el juego: " + n + " (grupo " + GrupoTxt(inv_grupo[n]) + (inv_sala[n].empty() ? "" : ", sala randomizer") + ")");
+		for (const auto& n: ev_en_juego)
+			if (!en.count(n)) Ev("sale del juego: " + n + " (sin noticias en 15 s)");
+		if (en != ev_en_juego) {
+			std::string l;
+			for (const auto& n: en) l += (l.empty() ? "" : ", ") + n;
+			Ev("en el juego ahora: " + std::to_string(en.size()) + (en.empty() ? "" : " (" + l + ")"));
+		}
+		for (const auto& n: ev_conectados)
+			if (!con.count(n)) Ev("desconexion / sesion caducada: " + n + " (sin peticiones en 90 s)");
+		ev_en_juego   = std::move(en);
+		ev_conectados = std::move(con);
+	}
+	std::string EvResumen() {
+		std::lock_guard lock(store.m);
+		std::set<std::string> con;
+		for (const auto& [id, t]: psn.seen) if (Now() - t < 90) con.insert(Nombre(id));
+		for (const auto& [n, t]: inv_seen) if (Now() - t < kInvEnJuego) con.insert(n);
+		std::string l;
+		for (const auto& n: con) l += (l.empty() ? "" : ", ") + n;
+		return "resumen: conectados ahora: " + std::to_string(con.size()) + (con.empty() ? "" : " (" + l + ")") + "; sesiones de juego: " + std::to_string(psn.sessions.size()) +
+		       "; peticiones atendidas: " + std::to_string(requests.load());
+	}
 	void Log(const std::string& line) {
 		std::lock_guard lock(log_m);
 		std::ofstream   out(log_path, std::ios::binary | std::ios::app);
@@ -1494,7 +1642,11 @@ struct Server {
 		J    data;
 		try {
 			data = Command(cmd, p, host, &known);
+		} catch (const std::exception& e) {
+			Ev(std::string("ERROR del servidor en ") + (cmd.empty() ? path : cmd) + ": " + e.what());
+			data = J::Obj();
 		} catch (...) {
+			Ev("ERROR del servidor en " + (cmd.empty() ? path : cmd) + " (excepcion desconocida)");
 			data = J::Obj();
 		}
 		char when[32];
@@ -1580,6 +1732,7 @@ inline void ServeClient(Server* srv, sock_t c, std::string client) {
 			{
 				std::unique_lock lock(srv->store.m);
 				if (bare.rfind("/cuenta/", 0) == 0) {
+					srv->cur_client = client;
 					res = srv->Account(bare, p, &status);
 				} else if (bare == "/kyty/push") { // long poll: the push events of the caller (the emulator's thread)
 					const std::string me = srv->AccountOf(headers);
