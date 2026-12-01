@@ -1,0 +1,112 @@
+#pragma once
+// (niebla1) The "light fog / magic walls" (光の霧 / 魔法壁) that only the host may cross, passable by everyone while
+// playing online with the F3 summons (KYTY_ONLINE=1 and KYTY_INVOCAR=1; approved by the user 01/12). Only in memory:
+// the game's script files are edited in the read buffer, never on disk, never in the save.
+//
+// Data (the game's own scripts, cp11demonssouls/dvdroot/script: m02_00_00_00.lua and m01..m06.luabnd, BND3, plain text):
+// each such wall is an event N with
+//   proxy:LuaCall( N , 1 , "OnEvent_N_delete_wall" , once );                      (the removal, synced to every player)
+//   proxy:OnDistanceActionAttribute( N , ... , HELPID_GO_TO_IN , ... , <mask>, everytime );   (the "enter" prompt)
+// and <mask> is `possible_chr_type` (= ATTR_HOST + ATTR_LIVE + ATTR_GREY, event_define.lua: 4 + 16 + 32) or that sum
+// written out: host in body or soul form only, never a phantom (ATTR_CLIENT 8, ATTR_WHITE 64). Found: m02 240-242
+// (Boletaria 1-1), 670, 1260; m03 644-646, 1111-1113; m06 121-123, 570-572. The boss fogs use other calls
+// (OnPlayerActionInRegionAttribute, eventboss.lua) and have no _delete_wall: untouched.
+// The edit: <mask> -> "124" padded with spaces to the same length (4 + 8 + 16 + 32 + 64: host or guest, body, soul or
+// white phantom; invaders still not), so the file keeps its size and the BND's offsets stay right.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace NieblaMulti {
+
+inline bool On() {
+	static const bool on = [] {
+		const char* a = std::getenv("KYTY_ONLINE");
+		const char* b = std::getenv("KYTY_INVOCAR");
+		return a != nullptr && a[0] == '1' && b != nullptr && b[0] == '1';
+	}();
+	return on;
+}
+
+struct Edit {
+	uint64_t    at;
+	std::string bytes;
+};
+
+inline bool IsScript(const std::string& path) {
+	std::string l = path;
+	for (auto& c: l) c = static_cast<char>(c == '\\' ? '/' : (c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
+	if (l.find("/script/") == std::string::npos) return false;
+	return (l.size() > 7 && l.compare(l.size() - 7, 7, ".luabnd") == 0) || (l.size() > 4 && l.compare(l.size() - 4, 4, ".lua") == 0);
+}
+
+// The edits of one file (its whole text, from the disk).
+inline std::vector<Edit> Plan(const std::string& data, std::string* events) {
+	std::vector<Edit> out;
+	const std::string call = "OnDistanceActionAttribute(";
+	for (size_t at = data.find(call); at != std::string::npos; at = data.find(call, at + call.size())) {
+		const size_t end = data.find(';', at);
+		const size_t eol = data.find('\n', at);
+		if (end == std::string::npos || (eol != std::string::npos && eol < end)) continue;
+		const std::string stmt = data.substr(at, end - at);
+		if (stmt.find("HELPID_GO_TO_IN") == std::string::npos) continue;
+		size_t p = call.size();
+		while (p < stmt.size() && stmt[p] == ' ') p++;
+		size_t q = p;
+		while (q < stmt.size() && stmt[q] >= '0' && stmt[q] <= '9') q++;
+		if (q == p) continue;
+		const std::string n = stmt.substr(p, q - p);
+		if (data.find("\"OnEvent_" + n + "_delete_wall\"") == std::string::npos) continue; // not a host-only light fog
+		for (const char* mask: {"possible_chr_type", "ATTR_HOST + ATTR_LIVE + ATTR_GREY"}) {
+			const size_t m = stmt.find(mask);
+			if (m == std::string::npos) continue;
+			std::string rep = "124";
+			rep.resize(std::strlen(mask), ' ');
+			out.push_back({static_cast<uint64_t>(at + m), rep});
+			if (events->find(" " + n + " ") == std::string::npos) *events += n + " ";
+			break;
+		}
+	}
+	return out;
+}
+
+// After a read of `got` bytes at `offset` of `path` into `buf`: the edits that fall in it.
+inline void Apply(const std::string& path, int64_t offset, void* buf, uint32_t got) {
+	if (!On() || got == 0 || offset < 0 || !IsScript(path)) return;
+	static std::mutex                               m;
+	static std::map<std::string, std::vector<Edit>> plans;
+	std::vector<Edit>                               edits;
+	{
+		std::lock_guard lock(m);
+		auto it = plans.find(path);
+		if (it == plans.end()) {
+			std::ifstream f(path, std::ios::binary);
+			std::string   data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+			std::string   events = " ";
+			it = plans.emplace(path, Plan(data, &events)).first;
+			const auto slash = path.find_last_of("/\\");
+			std::printf("[niebla] %s: %zu muros de luz solo-anfitrion pasan a anfitrion e invitados (eventos%s)\n",
+			            (slash == std::string::npos ? path : path.substr(slash + 1)).c_str(), it->second.size(),
+			            it->second.empty() ? " ninguno" : events.c_str());
+			std::fflush(stdout);
+		}
+		edits = it->second;
+	}
+	const uint64_t from = static_cast<uint64_t>(offset), to = from + got;
+	for (const auto& e: edits) {
+		const uint64_t a = std::max(from, e.at), b = std::min(to, e.at + e.bytes.size());
+		if (a >= b) continue;
+		std::memcpy(static_cast<uint8_t*>(buf) + (a - from), e.bytes.data() + (a - e.at), b - a);
+	}
+}
+
+} // namespace NieblaMulti

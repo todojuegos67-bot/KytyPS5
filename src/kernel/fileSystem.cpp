@@ -19,6 +19,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "local/f0-measure.h" // (esperas, KYTY_ESPERAS: the game thread's file calls)
 #include "local/rando-msb.h" // (randomizer)
+#include "local/niebla-multi.h" // (niebla1) the host-only light fogs, passable online with the F3 summons
 #include "local/menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1: the port's rows in the game's Options
 #include "local/golpes.h"    // (golpes) KYTY_TECHO=1
 #include "local/soft-release.h"
@@ -763,6 +764,17 @@ static void RandomizeMsbRead(const std::filesystem::path& name, int64_t offset, 
 	Memory::FinishHostOverwrite(destination, got, true);
 }
 
+// (niebla1) A script file read (local/niebla-multi.h): only online with KYTY_INVOCAR=1, the edits in memory.
+static void NieblaRead(const std::filesystem::path& name, int64_t offset, void* buf, uint32_t got) {
+	if (!NieblaMulti::On() || got == 0) return;
+	const auto text = Common::PathToString(name);
+	if (!NieblaMulti::IsScript(text)) return;
+	const auto destination = reinterpret_cast<uint64_t>(buf);
+	Memory::InvalidateMemoryForWrite(destination, got);
+	NieblaMulti::Apply(text, offset, buf, got);
+	Memory::FinishHostOverwrite(destination, got, true);
+}
+
 // (ram20, KYTY_RAM20=1 with native memory) A file write of a guest buffer: WriteFile reads it in kernel mode, where a
 // page RAM20 (or RAM16/17/18) took - no-access, its bytes on disk - makes the write fail short with no fault (a save or a
 // trophy file cut), and a page whose bytes were reset but not yet watched would be written as zeros. So the buffer goes
@@ -860,6 +872,7 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	}
 
 	RandomizeMsbRead(file->real_name, read_at, buf, bytes_read);
+	NieblaRead(file->real_name, read_at, buf, bytes_read); // (niebla1)
 	if (file->cinematic) Libs::VideoOut::NoteCinematic(nullptr);
 	LogKernelRead("read", file->real_name, nbytes, -1, bytes_read);
 	LOGF("\tRead %u bytes from: %s\n", bytes_read, Common::PathToString(file->real_name).c_str());
@@ -989,6 +1002,7 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 	}
 
 	RandomizeMsbRead(file->real_name, offset, buf, bytes_read);
+	NieblaRead(file->real_name, offset, buf, bytes_read); // (niebla1)
 	if (file->cinematic) Libs::VideoOut::NoteCinematic(nullptr);
 	LogKernelRead("pread", file->real_name, nbytes, offset, bytes_read);
 	LOGF("\tRead %u bytes (pos = %" PRId64 ") from: %s\n", bytes_read, offset,
