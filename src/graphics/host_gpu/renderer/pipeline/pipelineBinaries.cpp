@@ -220,6 +220,10 @@ bool PipelineBinaries::ReadData(const Binary& binary, std::vector<uint8_t>& data
 	       XXH3_64bits(data.data(), data.size()) == binary.hash;
 }
 
+// (amd-played) Why stored binaries were not made again: data unreadable (hash) / the driver refused it (its last result).
+static std::atomic<uint64_t> g_binary_unreadable {0}, g_binary_rejected {0};
+static std::atomic<int32_t>  g_binary_rejected_result {0};
+
 bool PipelineBinaries::CreateBinaries(std::span<const uint32_t> indices, VkPipelineBinaryKHR* out) const {
 	const auto                           count = static_cast<uint32_t>(indices.size());
 	std::vector<std::vector<uint8_t>>    data(count);
@@ -227,7 +231,10 @@ bool PipelineBinaries::CreateBinaries(std::span<const uint32_t> indices, VkPipel
 	std::vector<VkPipelineBinaryDataKHR> datas(count);
 	for (uint32_t i = 0; i < count; i++) {
 		const auto& binary = m_binaries[indices[i]];
-		if (!ReadData(binary, data[i])) return false;
+		if (!ReadData(binary, data[i])) {
+			g_binary_unreadable.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
 		keys[i].keySize = binary.key.size;
 		std::memcpy(keys[i].key, binary.key.bytes.data(), binary.key.size);
 		datas[i] = {data[i].size(), data[i].data()};
@@ -239,10 +246,12 @@ bool PipelineBinaries::CreateBinaries(std::span<const uint32_t> indices, VkPipel
 	created.pipelineBinaryCount = count;
 	created.pPipelineBinaries   = out;
 	std::fill(out, out + count, VK_NULL_HANDLE);
-	if (VULKAN_HPP_DEFAULT_DISPATCHER.vkCreatePipelineBinariesKHR(m_device, &create, nullptr, &created) == VK_SUCCESS &&
-	    created.pipelineBinaryCount == count) {
+	const auto made = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreatePipelineBinariesKHR(m_device, &create, nullptr, &created);
+	if (made == VK_SUCCESS && created.pipelineBinaryCount == count) {
 		return true;
 	}
+	g_binary_rejected.fetch_add(1, std::memory_order_relaxed);
+	g_binary_rejected_result.store(static_cast<int32_t>(made), std::memory_order_relaxed);
 	for (uint32_t i = 0; i < count; i++) {
 		if (out[i] != VK_NULL_HANDLE) VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipelineBinaryKHR(m_device, out[i], nullptr);
 		out[i] = VK_NULL_HANDLE;
@@ -656,6 +665,14 @@ void PlayedPipelines::Report() const {
 	            static_cast<unsigned long long>(held), static_cast<unsigned long long>(held > hits.load() + refused.load() ? held - hits.load() - refused.load() : 0),
 	            static_cast<unsigned long long>(absent), m_held,
 	            m_held >= 100 && absent >= 200 && held == 0 ? " - NINGUNA coincide: la clave del driver cambia entre sesiones" : "");
+	// (amd-played) Held but not made: why (the binaries' data unreadable, or the driver refused it and with what).
+	std::printf("[variantes] binarios jugados reutilizados %llu; binarios no cargables (estaticos+jugados): %llu datos ilegibles, %llu rechazados por el driver "
+	            "(ultimo: %s)\n",
+	            static_cast<unsigned long long>(hits.load()), static_cast<unsigned long long>(g_binary_unreadable.load()),
+	            static_cast<unsigned long long>(g_binary_rejected.load()),
+	            g_binary_rejected.load() != 0
+	                ? vk::to_string(static_cast<vk::Result>(g_binary_rejected_result.load())).c_str()
+	                : "ninguno");
 	std::fflush(stdout);
 }
 
