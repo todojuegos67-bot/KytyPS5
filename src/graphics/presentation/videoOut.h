@@ -79,7 +79,11 @@ public:
 	void CompleteFlip(uint64_t request_id);
 	void SubmitFlipPreparation(uint64_t request_id);
 	void WaitForSubmitSlot();
-	void WaitFlipDone(int handle, int index);
+	// (flipserve) `pending` / `serve` (the GPU thread's WAIT_FLIP_DONE): whether guest commands are queued for that thread,
+	// and running them; the wait runs them while it would block (its lock released). InterruptFlipWait wakes such a wait,
+	// from the thread that queued a command (only while one is blocked: one atomic load otherwise).
+	void WaitFlipDone(int handle, int index, bool (*pending)() = nullptr, void (*serve)() = nullptr);
+	void InterruptFlipWait();
 
 	[[nodiscard]] Impl& State() noexcept;
 

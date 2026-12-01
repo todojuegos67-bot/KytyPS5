@@ -53,6 +53,7 @@
 #include "frame-capture.h"
 #include "hud-anchor.h"
 #include "live-control.h"
+#include "live-switch.h" // (flipserve)
 #include "trusted-depth.h" // (trust1)
 #include "ds-linear-copy-hook.h"
 #include "local/ds-nativo-pase.h" // (F5 pase 1, KYTY_NATIVO_PASE_SSRCLEAR)
@@ -219,25 +220,34 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 	// Finish recording the caller's commands before publishing that handoff.
 	LocalVulkanRecording::Drain();
 #endif
-	Common::LockGuard lock(m_queue_mutex);
-	EXIT_IF(!m_accepting);
-	m_commands.push_back(std::move(command));
-	m_pending_commands.fetch_add(1, std::memory_order_release);
-	// (par1: two threads wait on it; the GPU thread runs the guest commands)
-	if (ParQueues::On()) m_work_available.SignalAll();
-	else m_work_available.Signal();
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		EXIT_IF(!m_accepting);
+		m_commands.push_back(std::move(command));
+		// (flipserve: sequentially consistent, against the flip wait's flag - FlipQueue::Wait / InterruptWait; on x86 the
+		// same lock xadd as release)
+		m_pending_commands.fetch_add(1, std::memory_order_seq_cst);
+		// (par1: two threads wait on it; the GPU thread runs the guest commands)
+		if (ParQueues::On()) m_work_available.SignalAll();
+		else m_work_available.Signal();
+	}
+	// (flipserve) The GPU thread may be waiting for a flip, where it runs the commands queued (CommandProcessor::WaitFlipDone).
+	if (auto* video_out = m_renderer.VideoOutIfAny(); video_out != nullptr) video_out->InterruptFlipWait();
 }
 
 // (parpadeo7) No Drain of the caller's recording (it hands none over) and no run in place on the GPU thread: the
 // command may record and flush, which the packet being translated must not see.
 bool GuestGpu::PostCommand(Common::UniqueFunction<void>&& command) {
 	if (!command) return false;
-	Common::LockGuard lock(m_queue_mutex);
-	if (!m_accepting) return false;
-	m_commands.push_back(std::move(command));
-	m_pending_commands.fetch_add(1, std::memory_order_release);
-	if (ParQueues::On()) m_work_available.SignalAll();
-	else m_work_available.Signal();
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		if (!m_accepting) return false;
+		m_commands.push_back(std::move(command));
+		m_pending_commands.fetch_add(1, std::memory_order_seq_cst); // (flipserve: as SendCommand)
+		if (ParQueues::On()) m_work_available.SignalAll();
+		else m_work_available.Signal();
+	}
+	if (auto* video_out = m_renderer.VideoOutIfAny(); video_out != nullptr) video_out->InterruptFlipWait(); // (flipserve)
 	return true;
 }
 
@@ -397,6 +407,38 @@ void GuestGpu::ProcessCommands() {
 		LiveTrace::Event(LiveTrace::GuestCommand, 1, 0);
 		command();
 		LiveTrace::Event(LiveTrace::GuestCommand, 0, 0);
+	}
+}
+
+// (flipserve) Set while ServePendingCommands runs: a command that would reach a flip wait does not serve again inside.
+static thread_local bool t_flip_serving = false;
+
+// (Sequentially consistent: a flip wait stores its flag and then asks this, SendCommand adds to the count and then reads
+// the flag (FlipQueue::Wait / InterruptWait); one of the two sees the other. An x86 load either way.)
+bool GuestGpu::CommandsPending() noexcept {
+	return g_gpu_thread && !t_flip_serving && ParQueues::t_side != 1 && g_gpu_state != nullptr &&
+	       g_gpu_state->m_pending_commands.load(std::memory_order_seq_cst) != 0;
+}
+
+void GuestGpu::ServePendingCommands() {
+	if (g_gpu_state == nullptr || t_flip_serving) return;
+	t_flip_serving = true;
+	g_gpu_state->ProcessCommands();
+	t_flip_serving = false;
+	// [flip-serve] once at the first, then every 30 s: the flip waits that ran queued commands.
+	static std::atomic<uint64_t> served {0};
+	static std::atomic<int64_t>  last_ns {0};
+	const uint64_t n   = served.fetch_add(1, std::memory_order_relaxed) + 1;
+	const int64_t  now = std::chrono::steady_clock::now().time_since_epoch().count();
+	if (n == 1) {
+		last_ns.store(now, std::memory_order_relaxed);
+		std::printf("[flip-serve] on: the GPU thread runs the queued map/unmap/readback commands while it waits for a flip "
+		            "(KYTY_SERVE_IN_FLIP_WAITS=0 turns it off)\n");
+		std::fflush(stdout);
+	} else if (now - last_ns.load(std::memory_order_relaxed) >= 30'000'000'000LL) {
+		last_ns.store(now, std::memory_order_relaxed);
+		std::printf("[flip-serve] 30 s: %llu flip waits ran queued commands so far\n", static_cast<unsigned long long>(n));
+		std::fflush(stdout);
 	}
 }
 
@@ -4656,8 +4698,14 @@ bool CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 void CommandProcessor::WaitFlipDone(uint32_t video_out_handle, uint32_t display_buffer_index) {
 	BufferFlush();
 
-	m_renderer.GetVideoOut().WaitFlipDone(static_cast<int>(video_out_handle),
-	                                      static_cast<int>(display_buffer_index));
+	// (flipserve, chenxiao 2face264) The guest commands queued meanwhile (a game thread's map, unmap or readback waiting
+	// for this thread) run while it waits for the flip instead of after it: only work already queued and waited for, the
+	// flip itself is not moved. KYTY_SERVE_IN_FLIP_WAITS=0 (or `set serve_in_flip_waits 0`): they wait as before.
+	static auto& serve_in_flip_waits = LiveSwitch::Find("serve_in_flip_waits", 1);
+	const bool   serve = GuestGpu::IsGpuThread() && serve_in_flip_waits.load(std::memory_order_relaxed) != 0;
+	m_renderer.GetVideoOut().WaitFlipDone(static_cast<int>(video_out_handle), static_cast<int>(display_buffer_index),
+	                                      serve ? &GuestGpu::CommandsPending : nullptr,
+	                                      serve ? &GuestGpu::ServePendingCommands : nullptr);
 }
 
 // (parpadeo7) KYTY_PARPADEO7=1 (local/parpadeo7.h): a label written with 1 as data. When it is an XPR culling label of a

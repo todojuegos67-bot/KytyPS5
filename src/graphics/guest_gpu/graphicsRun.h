@@ -46,6 +46,12 @@ public:
 	[[nodiscard]] int GetFrameNum() const;
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
+	// (flipserve, chenxiao 2face264, KYTY_SERVE_IN_FLIP_WAITS=0 off) The GPU thread's WAIT_FLIP_DONE runs the guest
+	// commands queued for it (a game thread's map, unmap or readback waiting in SendCommandSync) instead of letting them
+	// wait for the flip: whether some are queued for this thread (false off the GPU thread, on the ACB thread or inside a
+	// command), and running them (FlipQueue::Wait, its lock released).
+	[[nodiscard]] static bool CommandsPending() noexcept;
+	static void               ServePendingCommands();
 	// (w20) Guest commands queued for the GPU thread (ProcessCommands has work): the PM4 walk's per-packet preamble asks
 	// this first (one relaxed-acquire load) and skips the call when nothing is queued.
 	[[nodiscard]] bool HasPendingCommands() const noexcept { return m_pending_commands.load(std::memory_order_acquire) != 0; }
