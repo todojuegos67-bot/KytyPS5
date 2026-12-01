@@ -53,12 +53,14 @@ bool Chat(const std::string& host_port, const std::string& name, const std::stri
 // invitations waiting for this player's answer and the answers to its own. Only account names: never an IP.
 struct Invitation {
 	std::string id, from;
-	long long   t = 0;
+	long long   t        = 0;
+	bool        invasion = false; // (duelo1) a duel: the inviter would enter my world as a red phantom
 };
 struct InviteAnswer {
 	std::string id, who;
 	bool        yes = false;
 	std::string account; // (invocar6) the guest's accountId when yes: the host's emulator summons its invisible sign
+	bool        invasion = false; // (duelo1) my duel challenge: on yes I enter their world as a red phantom
 };
 struct InvokeState {
 	std::vector<std::string>  online;
@@ -73,6 +75,7 @@ struct InvokeState {
 	};
 	std::vector<Cup> cups;
 	std::string      dest; // (invocar11) a guest: the spot of the host that summons it ("x,y,z")
+	std::string      invader;                   // (duelo1) "responder" yes to a duel: the challenger's accountId (its red sign)
 	int              gifts_owed = -1;           // (regalo1) gifts still owed for the online points (-1: not given)
 	std::vector<std::string> gifts_given;       // (regalo1) the unique items already given ("W20200", ...)
 };

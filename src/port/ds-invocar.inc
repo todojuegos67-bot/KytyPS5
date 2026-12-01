@@ -44,6 +44,12 @@ int                            g_sel = 0, g_choice = 0; // the list's row; the n
 constexpr uint64_t kEb = 0x900000000ull;
 void Queue(const char* op, const std::string& arg, bool yes); // (below)
 std::atomic<bool>     g_place_sign {false};
+// (duelo1) The "Invasion" tab: a duel. The challenger (inviter) enters the acceptor's world as a RED phantom: the same
+// invisible-sign path with signType 1 (Ghidra: FUN_0037b9a0, the eye stones, calls FUN_006798f0(wrapper, type) with
+// 1 for "OnEvent_SendSoulSign_Black" = the red sign; FUN_006798f0 then FUN_00672f50 for type 1), the acceptor's emulator
+// touches it as the host (FUN_003fa0c0). The death of either ends it the game's own way (the red goes home).
+std::atomic<int>      g_mode {0};      // the list's tab: 0 Cooperativo (blue), 1 Invasion (red duel)
+std::atomic<int>      g_sign_type {2}; // the next invisible sign: 2 blue, 1 red
 std::atomic<bool>     g_need_spot {false};                 // (invocar7) host: send my spot (a guest accepted)
 std::chrono::steady_clock::time_point g_sign_since {};     // (invocar7) guest: when the invisible sign went down
 bool                  g_sign_check = false;
@@ -144,7 +150,9 @@ void PlaceInvisibleSign() { // guest, game thread
 	}
 	std::printf("[invocar] aparicion: SetSosSignPos %s, sitio %s (%s)\n", load_info ? "ok" : "FALLO", have_dest ? "del anfitrion" : "propio",
 	            dest_text.empty() ? "sin destino del servidor" : dest_text.c_str());
-	reinterpret_cast<Place>(kEb + 0x6798f0)(lv2, 2);
+	const int type = g_sign_type.load();
+	reinterpret_cast<Place>(kEb + 0x6798f0)(lv2, static_cast<char>(type));
+	if (type == 1) std::printf("[duelo] senal roja invisible puesta para %s\n", g_join_host.c_str());
 	const uint64_t mgr = Rd64(lv2 + 8);
 	std::printf("[invocar] senal invisible puesta para %s (estado %u): el anfitrion la tocara solo\n", g_join_host.c_str(),
 	            mgr != 0 ? Rd8(mgr + 0x11c) : 0u);
@@ -483,7 +491,8 @@ void Start() {
 			const bool        invite = op[0] == "invitar";
 			On::InvokeState   st;
 			std::string       err;
-			const bool        ok = On::Invoke(host, name, pass, op[0], invite ? op[1] : std::string(), invite ? std::string() : op[1], op[2] == "1", &st, &err);
+			const std::string inv_id = invite ? (op[2] == "1" ? std::string("invasion") : std::string()) : op[1]; // (duelo1)
+			const bool        ok = On::Invoke(host, name, pass, op[0], invite ? op[1] : std::string(), inv_id, op[2] == "1", &st, &err);
 			bool              more = false;
 			{
 				std::lock_guard lock(g_m);
@@ -510,13 +519,19 @@ void Start() {
 						std::printf("[invocar] invitacion enviada a %s\n", op[1].c_str());
 					}
 					if (op[0] == "cancelar") g_sent_id.clear(), g_sent_to.clear();
+					if (op[0] == "responder" && !st.invader.empty()) { // (duelo1) I accepted a duel: I am the host of it
+						g_to_summon.emplace_back(st.invader, std::chrono::steady_clock::now() + std::chrono::seconds(90));
+						g_need_spot = true;
+						std::printf("[duelo] esperando la senal roja de %s para traerlo\n", st.invader.c_str());
+					}
 					// the inbox: the server's list (an answered one is gone there too); keep the order of arrival
 					std::deque<On::Invitation> next;
 					for (const auto& i: st.invitations) {
 						bool known = false;
 						for (const auto& o: g_inbox) known = known || o.id == i.id;
 						if (!known) {
-							std::printf("[invocar] %s te pide ayuda (aviso en pantalla hasta que contestes)\n", i.from.c_str());
+							std::printf(i.invasion ? "[duelo] %s te desafia a un duelo (aviso en pantalla hasta que contestes)\n"
+							                       : "[invocar] %s te pide ayuda (aviso en pantalla hasta que contestes)\n", i.from.c_str());
 							std::lock_guard tl(ChatUi::g_cm);
 							ChatUi::Chime(false);
 						}
@@ -531,11 +546,23 @@ void Start() {
 					}
 					g_inbox = std::move(next);
 					for (const auto& a: st.answers) {
-						std::printf("[invocar] %s %s tu invocacion\n", a.who.c_str(), a.yes ? "acepta" : "rechaza");
-						std::lock_guard tl(ChatUi::g_cm);
-						ChatUi::Toast(a.who, a.yes ? I18n::T("Ha aceptado tu invocación") : I18n::T("Ha rechazado tu invocación"), a.yes);
+						std::printf(a.invasion ? "[duelo] %s %s tu duelo\n" : "[invocar] %s %s tu invocacion\n", a.who.c_str(), a.yes ? "acepta" : "rechaza");
+						{
+							std::lock_guard tl(ChatUi::g_cm);
+							ChatUi::Toast(a.who, a.invasion ? (a.yes ? I18n::T("Ha aceptado tu duelo") : I18n::T("Ha rechazado tu duelo"))
+							                                : (a.yes ? I18n::T("Ha aceptado tu invocación") : I18n::T("Ha rechazado tu invocación")), a.yes);
+						}
 						if (a.id == g_sent_id) g_sent_id.clear(), g_sent_to.clear();
-						if (a.yes && !a.account.empty()) { // (invocar6) its invisible sign comes; summoned on arrival
+						if (a.yes && a.invasion) { // (duelo1) I am the red: 5 s, then my red sign for that host
+							g_join_host   = a.who;
+							g_dest.clear();
+							g_sign_type   = 1;
+							g_count_start = std::chrono::steady_clock::now();
+							g_counting    = true;
+							g_last_beep   = 0;
+							g_waiting     = false;
+							std::printf("[duelo] entrando en el mundo de %s como fantasma rojo\n", a.who.c_str());
+						} else if (a.yes && !a.account.empty()) { // (invocar6) its invisible sign comes; summoned on arrival
 							g_to_summon.emplace_back(a.account, std::chrono::steady_clock::now() + std::chrono::seconds(90));
 							g_need_spot = true; // (invocar7) before its countdown ends (5 s)
 							std::printf("[invocar] esperando la senal invisible de %s para invocarlo\n", a.who.c_str());
@@ -567,7 +594,9 @@ void Answer(bool yes) { // (g_m held)
 	Queue("responder", i.id, yes);
 	std::printf("[invocar] respondes %s a %s\n", yes ? "SI" : "NO", i.from.c_str());
 	std::fflush(stdout);
+	if (yes && i.invasion) return; // (duelo1) a duel: the challenger comes to my world (its red sign; the server says whose)
 	if (yes) { // (invocar6) 5, 4, 3, 2, 1 on screen; then the invisible sign (the game thread), then the host's fog
+		g_sign_type   = 2;
 		g_join_host   = i.from;
 		g_dest.clear(); // (destino1) a spot from an earlier summon is not this host's
 		g_count_start = std::chrono::steady_clock::now();
@@ -634,7 +663,7 @@ void ListKey(int dir, char act) {
 			std::fflush(stdout);
 		} else if (g_sent_id.empty() && g_sent_to.empty() && g_sel - lr >= 0 && g_sel - lr < n) {
 			g_sent_to = g_online[static_cast<size_t>(g_sel - lr)];
-			Queue("invitar", g_sent_to, false);
+			Queue("invitar", g_sent_to, g_mode.load() == 1); // (duelo1) the Invasion tab: a duel
 		}
 	}
 	if (act == 'd' && !g_sent_id.empty()) Queue("cancelar", g_sent_id, false);
@@ -679,6 +708,8 @@ bool OnEvent(const SDL_Event& e) {
 				if (e.key.repeat == 0) ListKey(0, 'e');
 				break;
 			case SDLK_DELETE: ListKey(0, 'd'); break;
+			case SDLK_LEFT:
+			case SDLK_RIGHT: g_mode = g_mode.load() ^ 1; break; // (duelo1) the tab
 			case SDLK_ESCAPE: ListKey(0, 'c'); break;
 			default: return false;
 		}
@@ -745,9 +776,11 @@ bool OnEvent(const SDL_Event& e) {
 				break;
 			case SDL_CONTROLLER_BUTTON_Y: ListKey(0, 'd'); break; // Triangle / Y: withdraw my invitation
 			case SDL_CONTROLLER_BUTTON_B: ListKey(0, 'c'); break;
-			case SDL_CONTROLLER_BUTTON_X:
 			case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
-			case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: break;
+			case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+			case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
+			case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: g_mode = g_mode.load() ^ 1; break; // (duelo1) the tab
+			case SDL_CONTROLLER_BUTTON_X: break;
 			default: return false;
 		}
 		Bump();
@@ -767,7 +800,7 @@ bool OnEvent(const SDL_Event& e) {
 		if (g_panel.load() || prompt) {
 			return b == SDL_CONTROLLER_BUTTON_A || b == SDL_CONTROLLER_BUTTON_B || b == SDL_CONTROLLER_BUTTON_X || b == SDL_CONTROLLER_BUTTON_Y ||
 			       b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN || b == SDL_CONTROLLER_BUTTON_DPAD_LEFT ||
-			       b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT;
+			       b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT || (g_panel.load() && (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER || b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER));
 		}
 		return false;
 	}
@@ -902,7 +935,7 @@ void Draw(float width, float height) {
 	const float ts = std::round(30 * unit), bs = std::round(23 * unit), pad = std::round(22 * unit);
 	if (!g_inbox.empty()) { // the notice, centred: stays until answered
 		const On::Invitation& i = g_inbox.front();
-		const std::string     title = i.from + I18n::T(" te pide ayuda en su mundo.");
+		const std::string     title = i.from + (i.invasion ? I18n::T(" te desafía a un duelo.") : I18n::T(" te pide ayuda en su mundo."));
 		const float           w = std::round(760 * unit);
 		const float           th = f->CalcTextSizeA(ts, FLT_MAX, w - pad * 2, title.c_str()).y; // (ayuda1) wrapped title
 		const float           qh = f->CalcTextSizeA(bs, FLT_MAX, w - pad * 2, I18n::T("¿Aceptas?")).y;
@@ -990,12 +1023,15 @@ void Draw(float width, float height) {
 		add_help(I18n::T("Teclado: Supr retirar la invitación · Esc / F3 cerrar"), bs * 0.85f, dim);
 		add_help(I18n::T("Mando: Triángulo (Y) retirar la invitación · Círculo (B) cerrar"), bs * 0.85f, dim);
 	} else {
+		add_help(g_mode.load() == 1 ? I18n::T("Intro / Cruz (A): desafiar a duelo · Izquierda / Derecha, L1 / R1: pestaña")
+		                            : I18n::T("Intro / Cruz (A): invitar · Izquierda / Derecha, L1 / R1: pestaña"), bs * 0.85f, gold);
 		add_help(I18n::T("Teclado: Arriba / Abajo elegir · Intro aceptar · Esc / F3 cerrar"), bs * 0.85f, dim);
 		add_help(I18n::T("Mando: START + Cruz (A) abrir / cerrar · Cruz (A) aceptar · Círculo (B) cerrar"), bs * 0.85f, dim);
 	}
 	float help_h = 0;
 	for (const auto& l: help) help_h += l.height + 6 * unit;
-	const float  h  = pad * 2 + ts + 14 * unit + bs * 0.9f + (std::max<size_t>(n, 1) + lr) * row + 14 * unit + help_h;
+	const float  tab_h = std::round(bs * 1.6f); // (duelo1) the two tabs
+	const float  h  = pad * 2 + ts + 14 * unit + bs * 0.9f + tab_h + (std::max<size_t>(n, 1) + lr) * row + 14 * unit + help_h;
 	const ImVec2 p0 {std::round(40 * unit), std::round(96 * unit)}, p1 {p0.x + w, p0.y + h};
 	Card(dl, p0, p1, unit);
 	float y = p0.y + pad;
@@ -1013,6 +1049,20 @@ void Draw(float width, float height) {
 		Nivel::DrawMedal(dl, {p1.x - pad - 9 * unit, y + ts * 0.6f}, 9 * unit, m);
 	}
 	y += ts + 14 * unit + bs * 0.9f;
+	{ // (duelo1) the tabs: Cooperativo / Invasion (Left / Right, pad L1 / R1 or D-pad)
+		const char* names[2] = {I18n::T("Cooperativo"), I18n::T("Invasión")};
+		float       x        = p0.x + pad;
+		for (int k = 0; k < 2; k++) {
+			const bool   on = g_mode.load() == k;
+			const ImVec2 sz = f->CalcTextSizeA(bs, FLT_MAX, 0, names[k]);
+			const ImVec2 t0 {x, y}, t1 {x + sz.x + 24 * unit, y + tab_h - 6 * unit};
+			dl->AddRectFilled(t0, t1, on ? (k == 1 ? IM_COL32(120, 40, 34, 230) : IM_COL32(48, 70, 120, 230)) : IM_COL32(40, 37, 44, 200), 6 * unit);
+			dl->AddRect(t0, t1, on ? gold : IM_COL32(222, 196, 140, 90), 6 * unit, 0, std::max(1.0f, 1.2f * unit));
+			dl->AddText(f, bs, {x + 12 * unit, y + (tab_h - 6 * unit - sz.y) * 0.5f}, on ? gold : dim, names[k]);
+			x = t1.x + 10 * unit;
+		}
+		y += tab_h;
+	}
 	if (lr != 0) {
 		const bool sel = g_sel == 0;
 		if (sel) dl->AddRectFilled({p0.x + pad * 0.5f, y - 4 * unit}, {p1.x - pad * 0.5f, y + row - 6 * unit}, IM_COL32(120, 98, 58, 150), 6 * unit);

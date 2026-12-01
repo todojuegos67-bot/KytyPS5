@@ -670,7 +670,7 @@ struct Server {
 					if (r.Get("para") && r.Get("para")->AsStr() == acc && r.Get("t")->AsNum() > Now() - 120) {
 						const J& sign = *r.Get("sign"); // (invocar7) exactly as echoed to the guest (customData1 must match)
 						J g = J::Obj();
-						g.Set("signType", J::Int(2));
+						g.Set("signType", J::Int(r.Get("type") ? r.Get("type")->AsInt() : 2)); // (duelo1) red: 1
 						g.Set("ignoredPassword", J::Int(0));
 						J one = J::Arr();
 						one.Push(sign);
@@ -856,7 +856,8 @@ struct Server {
 	// the inviter has left the game for more than 2 minutes (nobody to join).
 	struct Invitacion {
 		std::string id, de, a;
-		double      t = 0;
+		double      t     = 0;
+		bool        duelo = false; // (duelo1) "Invasion" tab: the inviter enters the acceptor's world as a red phantom
 	};
 	std::map<std::string, Invitacion>      inv;           // id -> pending invitation
 	std::map<std::string, std::vector<J>>  inv_resp;      // inviter name -> answers not delivered yet
@@ -1034,7 +1035,8 @@ struct Server {
 			if (inv_grupo[to] != inv_grupo[name]) { // (grupo2)
 				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador usa otra contrasena de grupo")); *status = 409; return out;
 			}
-			if (const J* ha = psn.accounts.Get(name)) {
+			const bool duelo = id == "invasion"; // (duelo1)
+			if (const J* ha = psn.accounts.Get(name); ha != nullptr && !duelo) {
 				int n = 0;
 				for (const auto& [g, v]: inv_activa) n += (v.first == ha->Get("accountId")->AsStr() && now - v.second < 300) ? 1 : 0;
 				if (n >= kInvMaxInvitados) {
@@ -1043,11 +1045,11 @@ struct Server {
 			}
 			std::string got;
 			for (const auto& [k, v]: inv)
-				if (v.de == name && v.a == to) got = k;
+				if (v.de == name && v.a == to && v.duelo == duelo) got = k;
 			if (got.empty()) {
 				got      = Uuid();
-				inv[got] = {got, name, to, now};
-				Log("invocar: " + name + " invita a " + to + " (" + got + ")");
+				inv[got] = {got, name, to, now, duelo};
+				Log(std::string(duelo ? "[duelo] " : "invocar: ") + name + (duelo ? " desafia a " : " invita a ") + to + " (" + got + ")");
 			}
 			out.Set("id", J::Str(got));
 		} else if (op == "puntos") { // (nivel1) "<points>|<enemy>": an enemy this player killed (its emulator, online only)
@@ -1098,7 +1100,13 @@ struct Server {
 				r.Set("id", J::Str(id)); r.Set("a", J::Str(name)); r.Set("si", J::Bool(yes));
 				const J* ga = psn.accounts.Get(name);
 				const J* ha = psn.accounts.Get(it->second.de);
-				if (yes && ga != nullptr && ha != nullptr) { // (invocar6) the pair for the invisible sign
+				if (it->second.duelo) r.Set("invasion", J::Bool(true));
+				if (yes && it->second.duelo && ga != nullptr && ha != nullptr) { // (duelo1) reversed: the challenger's red sign
+					const std::string host = ga->Get("accountId")->AsStr(), red = ha->Get("accountId")->AsStr(); // goes to the acceptor
+					inv_activa[red] = {host, now};
+					out.Set("cuenta_invasor", J::Str(red)); // the acceptor's emulator touches it
+					Log("[duelo] " + name + " acepta el duelo de " + it->second.de + ": rojo " + red + " -> mundo de " + host);
+				} else if (yes && ga != nullptr && ha != nullptr) { // (invocar6) the pair for the invisible sign
 					const std::string g = ga->Get("accountId")->AsStr(), h = ha->Get("accountId")->AsStr();
 					inv_activa[g] = {h, now};
 					r.Set("cuenta", J::Str(g));
@@ -1118,6 +1126,7 @@ struct Server {
 			if (v.a == name) {
 				J e = J::Obj();
 				e.Set("id", J::Str(k)); e.Set("de", J::Str(v.de)); e.Set("t", J::Int(static_cast<long long>(v.t)));
+				if (v.duelo) e.Set("invasion", J::Bool(true)); // (duelo1)
 				mine_in.Push(e);
 			}
 		J answers = J::Arr();

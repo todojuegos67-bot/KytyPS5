@@ -702,13 +702,16 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 			for (const auto& e: c->a) state->online.push_back(e.AsStr());
 		if (const J* c = j.Get("invitaciones"))
 			for (const auto& e: c->a)
-				state->invitations.push_back({e.Get("id") ? e.Get("id")->AsStr() : "", e.Get("de") ? e.Get("de")->AsStr() : "", e.Get("t") ? e.Get("t")->AsInt() : 0});
+				state->invitations.push_back({e.Get("id") ? e.Get("id")->AsStr() : "", e.Get("de") ? e.Get("de")->AsStr() : "", e.Get("t") ? e.Get("t")->AsInt() : 0,
+				                              e.Get("invasion") != nullptr && e.Get("invasion")->t == J::T::Bool && e.Get("invasion")->b});
 		if (const J* c = j.Get("respuestas"))
 			for (const auto& e: c->a)
 				state->answers.push_back({e.Get("id") ? e.Get("id")->AsStr() : "", e.Get("a") ? e.Get("a")->AsStr() : "",
 				                          e.Get("si") != nullptr && e.Get("si")->t == J::T::Bool && e.Get("si")->b,
-				                          e.Get("cuenta") ? e.Get("cuenta")->AsStr() : std::string()});
+				                          e.Get("cuenta") ? e.Get("cuenta")->AsStr() : std::string(),
+				                          e.Get("invasion") != nullptr && e.Get("invasion")->t == J::T::Bool && e.Get("invasion")->b});
 		if (const J* i = j.Get("id")) state->id = i->AsStr();
+		if (const J* v = j.Get("cuenta_invasor")) state->invader = v->AsStr(); // (duelo1)
 		if (const J* v = j.Get("puntos")) state->points = v->AsInt(); // (nivel1)
 		if (const J* v = j.Get("destino")) state->dest = v->AsStr(); // (invocar11)
 		if (const J* v = j.Get("copas"); v != nullptr && v->t == J::T::Arr) // (ronda1)
