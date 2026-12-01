@@ -6683,20 +6683,32 @@ void DrawLauncher(float width, float height) {
 		// its edges, so it reads over the art. Only the top-right corner: the launcher's column and tiles are at the
 		// bottom, the rows grow to the left for longer languages.
 		ImFont*      kf    = g_font_display != nullptr ? g_font_display : f;
-		const float  ksize = std::max(11.0f, std::round(U(13)));          // the key's letters
-		const float  tsize = std::max(11.0f, std::round(U(14)));          // the text
-		const float  kh    = std::round(ksize + U(9));                     // the cap's height
-		const float  gap   = std::round(U(9));                             // cap -> text
+		// (lanzador-der1) All at the right edge, under the fork line, compact, one width for every plate (the widest
+		// text), and shrunk if it would not fit beside the art: never over the centre.
+		const char*  krow_text[3] = {I18n::T("Opciones dentro del juego"), I18n::T("Modo ventana"), I18n::T("o START + Cruz: invocar jugadores (online)")};
+		float        kscale       = 1.0f;
+		{
+			float widest = 0;
+			for (const char* s: krow_text) widest = std::max(widest, kf->CalcTextSizeA(std::round(U(13)), FLT_MAX, 0.0f, s).x);
+			const float room = width * 0.30f; // the right third's free space
+			const float need = widest + U(13) * 3.0f + U(30);
+			if (need > room) kscale = std::max(0.6f, room / need);
+		}
+		const float  ksize = std::max(10.0f, std::round(U(12) * kscale));   // the key's letters
+		const float  tsize = std::max(10.0f, std::round(U(13) * kscale));   // the text
+		const float  kh    = std::round(ksize + U(7) * kscale);             // the cap's height (compact)
+		const float  gap   = std::round(U(8) * kscale);                     // cap -> text
 		const float  t     = static_cast<float>(ImGui::GetTime());
-		float        y     = std::floor(margin + U(4));
+		float        y     = std::floor(margin + ts.y + U(10));
+		float        text_w = 0;
+		for (const char* s: krow_text) text_w = std::max(text_w, kf->CalcTextSizeA(tsize, FLT_MAX, 0.0f, s).x);
 		const auto   key_row = [&](const char* key, const char* text, float phase) {
 			const ImVec2 kts = kf->CalcTextSizeA(ksize, FLT_MAX, 0.0f, key);
 			const ImVec2 tts = kf->CalcTextSizeA(tsize, FLT_MAX, 0.0f, text);
-			const float  kw  = std::round(std::max(kh * 1.25f, kts.x + U(14)));
-			// (fixlayout-1127) Right-aligned to the left edge of the launcher's column (px), never over it: the options
-			// panel opens inside that column, and the badges used to sit on its first box.
-			const float  rx  = std::floor(px - U(18));
-			const float  tx  = std::floor(rx - tts.x);
+			const float  kw  = std::round(std::max(kh * 1.25f, kf->CalcTextSizeA(ksize, FLT_MAX, 0.0f, "F3").x + U(12)));
+			// (lanzador-der1) right edge of the window; every plate the same width: the caps in one column on the left
+			const float  rx  = std::floor(width - margin);
+			const float  tx  = std::floor(rx - text_w);
 			const ImVec2 k0 {std::floor(tx - gap - kw), y}, k1 {k0.x + kw, y + kh};
 			// The backing: a dark plate behind the cap and the text, feathered in three steps.
 			const ImVec2 b0 {k0.x - U(10), y - U(5)}, b1 {rx + U(6), y + kh + U(5)};
@@ -6704,7 +6716,7 @@ void DrawLauncher(float width, float height) {
 				const float g = static_cast<float>(i) * U(3);
 				fg->AddRectFilled({b0.x - g, b0.y - g}, {b1.x + g, b1.y + g}, IM_COL32(4, 5, 8, 34), U(10) + g);
 			}
-			fg->AddRectFilled(b0, b1, IM_COL32(4, 5, 8, 120), U(10));
+			fg->AddRectFilled(b0, b1, IM_COL32(4, 5, 8, 185), U(8));
 			// The glow: breathing slowly (about 3 s), a little out of step between the rows.
 			const float pulse = 0.5f + 0.5f * std::sin(t * 2.1f + phase);
 			for (int i = 3; i >= 1; i--) {
@@ -6723,16 +6735,17 @@ void DrawLauncher(float width, float height) {
 			fg->AddText(kf, ksize, kat, IM_COL32(236, 206, 140, 255), key);
 			// The text, with the fork line's soft shadow.
 			const ImVec2 tat {tx, std::floor(y + (kh - tts.y) * 0.5f)};
-			fg->AddText(kf, tsize, {tat.x + 1, tat.y + 1}, IM_COL32(0, 0, 0, 190), text);
-			fg->AddText(kf, tsize, {tat.x + 1.5f, tat.y + 1.5f}, IM_COL32(0, 0, 0, 90), text);
-			fg->AddText(kf, tsize, tat, IM_COL32(236, 226, 204, 235), text);
-			y += kh + std::round(U(9));
+			fg->AddText(kf, tsize, {tat.x + 1, tat.y + 1}, IM_COL32(0, 0, 0, 230), text);
+			fg->AddText(kf, tsize, {tat.x + 1.5f, tat.y + 1.5f}, IM_COL32(0, 0, 0, 140), text);
+			fg->AddText(kf, tsize, tat, IM_COL32(252, 246, 232, 255), text);
+			y += kh + std::round(U(7) * kscale);
 		};
-		key_row("F1", I18n::T("Opciones dentro del juego"), 0.0f);
-		key_row("F2", I18n::T("Modo ventana"), 1.6f);
-		key_row("F3", I18n::T("o START + Cruz: invocar jugadores (online)"), 3.2f); // (teclas3) the F3 summon list
-		// (ranking1) The online level's top 5 under the keys, right-aligned to the column's left edge.
-		Nivel::DrawRanking(fg, kf, std::floor(px - U(18)), y + U(8), U(1));
+		key_row("F1", krow_text[0], 0.0f);
+		key_row("F2", krow_text[1], 1.6f);
+		key_row("F3", krow_text[2], 3.2f); // (teclas3) the F3 summon list
+		// (ranking1, lanzador-der1) The online level's top 5 under the keys, at the right edge, the same scale.
+		(void)px;
+		Nivel::DrawRanking(fg, kf, std::floor(width - margin), y + U(6), U(1) * kscale);
 	}
 
 	auto& io = ImGui::GetIO();

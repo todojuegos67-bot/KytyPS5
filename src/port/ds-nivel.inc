@@ -189,35 +189,39 @@ void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit) 
 		}).detach();
 	}
 	const int   state = g_rank_state.load();
-	const float ts = std::max(11.0f, std::round(15 * unit)), bs = std::max(11.0f, std::round(14 * unit));
-	const float w = std::round(300 * unit), row = std::round(bs + 9 * unit), pad = std::round(10 * unit);
+	// (lanzador-der1) compact and legible: brighter text, bigger rows, a more opaque card, fixed columns
+	const float ts = std::max(11.0f, std::round(16 * unit)), bs = std::max(11.0f, std::round(15 * unit));
+	const float w = std::round(280 * unit), row = std::round(bs + 7 * unit), pad = std::round(10 * unit);
+	const char* help = I18n::T("Para jugar solo con un amigo, poned los dos la misma contraseña en Ajustes > Red.");
+	const float help_h = f->CalcTextSizeA(bs * 0.82f, FLT_MAX, w - pad * 2, help).y;
 	std::lock_guard lock(g_rank_m);
 	const bool  me_extra = state == 2 && g_rank.me.place > 5;
 	const int   rows     = state == 2 ? std::max<int>(1, static_cast<int>(g_rank.top.size())) + (me_extra ? 1 : 0) : 1;
-	const float pw_h     = 12 * unit + bs + bs * 0.8f * 2.2f; // (grupo1, grupo2) the group password lines under the ranking
+	const float pw_h     = 12 * unit + bs + help_h; // (grupo1, grupo2) the group password lines under the ranking
 	const float h        = pad * 2 + ts + 8 * unit + rows * row + (me_extra ? 6 * unit : 0) + pw_h;
 	const ImVec2 p0 {right_x - w, y}, p1 {right_x, y + h};
 	for (int i = 3; i >= 1; i--) {
 		const float g = static_cast<float>(i) * 3 * unit;
 		fg->AddRectFilled({p0.x - g, p0.y - g}, {p1.x + g, p1.y + g}, IM_COL32(4, 5, 8, 34), 10 * unit + g);
 	}
-	fg->AddRectFilled(p0, p1, IM_COL32(4, 5, 8, 150), 10 * unit);
+	fg->AddRectFilled(p0, p1, IM_COL32(6, 7, 10, 205), 10 * unit);
 	fg->AddRect(p0, p1, IM_COL32(204, 176, 122, 120), 10 * unit, 0, std::max(1.0f, 1.2f * unit));
 	const auto text = [&](float size, ImVec2 at, ImU32 col, const char* t) {
-		fg->AddText(f, size, {at.x + 1, at.y + 1}, IM_COL32(0, 0, 0, 190), t);
+		fg->AddText(f, size, {at.x + 1, at.y + 1}, IM_COL32(0, 0, 0, 235), t);
+		fg->AddText(f, size, {at.x + 1.5f, at.y + 1.5f}, IM_COL32(0, 0, 0, 130), t);
 		fg->AddText(f, size, at, col, t);
 	};
-	const ImU32 gold = IM_COL32(236, 206, 140, 255), ink = IM_COL32(236, 226, 204, 235), dim = IM_COL32(170, 164, 150, 220);
+	const ImU32 gold = IM_COL32(250, 220, 150, 255), ink = IM_COL32(252, 246, 232, 255), dim = IM_COL32(222, 214, 196, 245);
 	{ // (grupo1, grupo2) under the ranking, always (also without a connection): the public group password, and how to play
 	  // only with a friend (both the same password in the game's Settings > Network)
-		const float py = p1.y - pad - (bs + 4 * unit + bs * 0.8f * 2.2f);
+		const float py = p1.y - pad - (bs + 4 * unit + help_h);
 		fg->AddLine({p0.x + pad, py - 4 * unit}, {p1.x - pad, py - 4 * unit}, IM_COL32(204, 176, 122, 60), 1.0f);
 		const char*  lbl = I18n::T("Contraseña grupal:");
 		const ImVec2 ls  = f->CalcTextSizeA(bs, FLT_MAX, 0, lbl);
 		text(bs, {p0.x + pad, py}, dim, lbl);
 		text(bs, {p0.x + pad + ls.x + 6 * unit, py}, gold, "todojuegos67");
-		fg->AddText(f, bs * 0.8f, {p0.x + pad, py + bs + 4 * unit}, dim, I18n::T("Para jugar solo con un amigo, poned los dos la misma contraseña en Ajustes > Red."), nullptr,
-		            p1.x - p0.x - pad * 2);
+		fg->AddText(f, bs * 0.82f, {p0.x + pad + 1, py + bs + 5 * unit}, IM_COL32(0, 0, 0, 220), help, nullptr, w - pad * 2);
+		fg->AddText(f, bs * 0.82f, {p0.x + pad, py + bs + 4 * unit}, dim, help, nullptr, w - pad * 2);
 	}
 	float       yy   = p0.y + pad;
 	text(ts, {p0.x + pad, yy}, gold, I18n::T("Clasificación online"));
