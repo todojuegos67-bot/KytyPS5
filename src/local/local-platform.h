@@ -213,7 +213,19 @@ void SetRamBallast(uint64_t bytes);
 // list allocations ([ram-emu], [ram-commit]): they leave them out.
 uint64_t RamBallastBytes();
 void     RegisterRamBallastBlock(uint64_t base);
+void     UnregisterRamBallastBlock(uint64_t base); // (sim-ram5: the ballast follows the simulated PC, blocks freed)
 bool     IsRamBallast(uint64_t allocation_base);
+// (sim-ram5) KYTY_SIMULATE_RAM_MB as a real N GB PC: the game's working set under a hard maximum (the RAM that PC has
+// for it: sim_total less Windows and the other programs, ram-guard.cpp SimRam). Every working set call of the emulator
+// goes through SetWorkingSetLimits (sizes in the game's terms, without the ballast; flags QUOTA_LIMITS_*): with the
+// simulation off it is SetProcessWorkingSetSizeEx as it was; on, the hard maximum stays (cap + ballast), the ballast is
+// added to the minimum and a hard minimum that PC's Windows could not give is refused (more than its RAM less 4 GiB).
+// The cap grows to the hard minimum in force + 256 MiB (Windows keeps that much of the game in RAM there too).
+bool     SetWorkingSetLimits(uint64_t minimum, uint64_t maximum, uint32_t flags);
+void     SimRamInstall(uint64_t sim_total, uint64_t base_cap); // (once, before anything else sets the working set)
+uint64_t SimRamCap();     // the game's hard working set maximum now (bytes; 0: simulation off)
+uint64_t SimRamHardMin(); // the hard minimum in force (bytes; 0 none)
+bool     SimRamReapply(); // the limits again with the ballast as it is now (the ballast's controller)
 void MemoryTagAdd(int tag, int64_t requested, int64_t committed);
 uint64_t  PhysicalMemory();
 // KYTY_TRIM_RAM_SECONDS=<n>: every n seconds the process's working set is emptied (Windows: the pages go to the
