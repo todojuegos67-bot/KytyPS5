@@ -1870,6 +1870,7 @@ static void NativeGuardedAccess(const uint8_t* host, uint64_t bytes, Access&& ac
 	}
 	const bool raiz = Raiz::On();
 	auto&      c    = Raiz::g_counters;
+	GuardianWindow guardian_window(vaddr, bytes); // (guardian: the window's own opening and restoring)
 	// (raiz5: no probe. raiz2-4 read one byte of each page first - GuardedCopy - to skip the window: 0 reads/s needed
 	// none in every log, every probe was an access violation resumed, thousands a second on the render thread.)
 	const auto       start      = std::chrono::steady_clock::now();

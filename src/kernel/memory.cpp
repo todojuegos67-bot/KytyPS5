@@ -1,4 +1,5 @@
 #include "local/espera-giro.h" // (espera-giro)
+#include "local/ab-interruptores.h" // (guardian)
 #include "kernel/memory.h"
 #include "local-platform.h"
 #include "live-census.h"
@@ -48,6 +49,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -376,6 +378,413 @@ static uint32_t g_test_backing_store_unmaps_before_failure = UINT32_MAX;
 // (ram15, KYTY_NATIVE_TEXTURE_OFFLOAD) Called first by every window over guest memory (NativeGuardedAccess in the .inc):
 // the texture offload gives back the dropped bytes a window would read (SetNativeWindowHook).
 static std::atomic<native_window_hook_t> g_native_window_hook {nullptr};
+
+#if defined(_WIN32)
+// ---- (guardian) KYTY_GUARDIAN_AB=1 (convar-ab), KYTY_GUARDIAN=1 (always), KYTY_GUARDIAN_VERIFICA=1 ------------------
+// KYTY_RAIZ_WB_GUARD reads the write watch of a write-back's GPU-owned pages (a GetWriteWatch each, ~15,800/s) and resets
+// it after every emulator write (~21,500/s): ~0.45 ms/frame (log 20261201-095530-512, [vigila-gpu]), and in that log not
+// one GPU-owned page was writable at a check (EXPUESTAS 0/s) nor written. A page whose OS protection stayed not writable
+// since a moment its write watch was clean (or it was not GPU-owned then) cannot hold a game write: such pages are kept
+// in a set (C, a bit per page in 2 MiB chunks) and the guard neither reads nor resets their write watch.
+//  - in: a VirtualProtect to a not-writable protection outside an emulator window; after it is applied, the GPU-owned
+//    pages of the range must show no write in the write watch (one call, only when some page is GPU-owned).
+//  - out: a VirtualProtect/VirtualProtectEx to a writable protection outside an emulator window (the write watch of the
+//    pages that were in C reset first: what it holds is the emulator's own); VirtualAlloc/VirtualAllocEx/VirtualAlloc2/
+//    MapViewOfFile3/MapViewOfFileEx at an address, VirtualFree/VirtualFreeEx, UnmapViewOfFile/Ex/2 (the range, or the
+//    whole allocation when no size). All through the exe's import slots (every call the emulator makes; the guest
+//    reaches protections only through it). A slot not patched (another hook there, e.g. KYTY_COMMIT_AL_TOCAR): off.
+//  - an emulator window (NativeGuardedAccess) opens and restores its runs itself and resets the write watch after its
+//    write: its protection changes are ignored (the game's writes inside a window were reset away before as well).
+// A chunk's generation makes an "in" lose to any "out" that started meanwhile.
+// VERIFICA: the resets stay as before, an "in" resets the write watch after its check, and 1 in 8 skipped checks reads
+// it anyway: a GPU-owned page found written there is a game write the new path missed: said, and the guardian goes off.
+namespace Guardian {
+using ProtectFn   = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD, PDWORD);
+using ProtectExFn = BOOL(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, PDWORD);
+using AllocFn     = LPVOID(WINAPI*)(LPVOID, SIZE_T, DWORD, DWORD);
+using AllocExFn   = LPVOID(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD);
+using Alloc2Fn    = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+using FreeFn      = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD);
+using FreeExFn    = BOOL(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD);
+using Map3Fn      = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+using MapExFn     = LPVOID(WINAPI*)(HANDLE, DWORD, DWORD, DWORD, SIZE_T, LPVOID);
+using UnmapFn     = BOOL(WINAPI*)(LPCVOID);
+using UnmapExFn   = BOOL(WINAPI*)(PVOID, ULONG);
+using Unmap2Fn    = BOOL(WINAPI*)(HANDLE, PVOID, ULONG);
+ProtectFn   g_protect   = nullptr;
+ProtectExFn g_protect_ex = nullptr;
+AllocFn     g_alloc     = nullptr;
+AllocExFn   g_alloc_ex  = nullptr;
+Alloc2Fn    g_alloc2    = nullptr;
+FreeFn      g_free      = nullptr;
+FreeExFn    g_free_ex   = nullptr;
+Map3Fn      g_map3      = nullptr;
+MapExFn     g_map_ex    = nullptr;
+UnmapFn     g_unmap     = nullptr;
+UnmapExFn   g_unmap_ex  = nullptr;
+Unmap2Fn    g_unmap2    = nullptr;
+
+std::atomic<bool>     g_ready {false}, g_broken {false};
+std::atomic<uint64_t> g_skip_reset {0}, g_skip_check {0}, g_in_pages {0}, g_in_checks {0}, g_in_refused {0}, g_out_pages {0},
+    g_out_resets {0}, g_invalidations {0}, g_verify_samples {0}, g_verify_missed {0}, g_lost_race {0};
+thread_local uint32_t t_window = 0;
+thread_local uint64_t t_window_range[8][2] {}; // (the windows open on this thread, innermost last)
+// A protection change of this thread inside the range of one of its open windows: the window's own.
+bool InWindow(uint64_t begin, uint64_t end) {
+	for (uint32_t i = 0; i < t_window && i < 8; ++i)
+		if (begin >= t_window_range[i][0] && end <= t_window_range[i][1]) return true;
+	return false;
+}
+
+struct Chunk {
+	std::mutex            m;
+	std::atomic<uint64_t> gen {0};
+	std::atomic<uint64_t> bits[8] {};
+};
+constexpr uint64_t                       ChunkShift = 21; // 2 MiB, 512 pages
+std::shared_mutex                        g_map_mutex;
+std::unordered_map<uint64_t, Chunk*>     g_chunks; // (never freed: a few thousand at most)
+
+bool Requested() {
+	static const bool on = [] {
+		const char* a = std::getenv("KYTY_GUARDIAN");
+		const char* b = std::getenv("KYTY_CONVAR_AB");
+		return (a != nullptr && a[0] == '1') || (b != nullptr && std::strstr(b, "KYTY_GUARDIAN_AB") != nullptr);
+	}();
+	return on;
+}
+bool Verify() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_GUARDIAN_VERIFICA");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+bool AbOn() {
+	static const bool always = [] {
+		const char* a = std::getenv("KYTY_GUARDIAN");
+		return a != nullptr && a[0] == '1';
+	}();
+	if (always) return true;
+	static std::atomic<std::atomic<int>*> slot {nullptr};
+	auto* s = slot.load(std::memory_order_relaxed);
+	if (s == nullptr) {
+		if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+		s = AbInterruptores::Slot("KYTY_GUARDIAN_AB");
+		slot.store(s, std::memory_order_relaxed);
+	}
+	return s->load(std::memory_order_relaxed) != 0;
+}
+// Tracking (the set kept up to date) runs whenever installed; the guard uses it only with the switch on.
+bool Active() {
+	return g_ready.load(std::memory_order_relaxed) && !g_broken.load(std::memory_order_relaxed) && AbOn();
+}
+
+Chunk* FindChunk(uint64_t page, bool create) {
+	const uint64_t key = page >> ChunkShift;
+	{
+		std::shared_lock lock(g_map_mutex);
+		auto             it = g_chunks.find(key);
+		if (it != g_chunks.end()) return it->second;
+	}
+	if (!create) return nullptr;
+	std::unique_lock lock(g_map_mutex);
+	auto&            slot = g_chunks[key];
+	if (slot == nullptr) slot = new Chunk;
+	return slot;
+}
+bool InSet(uint64_t page) {
+	Chunk* c = FindChunk(page, false);
+	if (c == nullptr) return false;
+	const uint64_t i = (page >> 12u) & 511u;
+	return (c->bits[i >> 6u].load(std::memory_order_acquire) >> (i & 63u) & 1u) != 0;
+}
+bool AllInSet(uint64_t begin, uint64_t end) {
+	if (end <= begin || ((end - begin) >> 12u) > 256) return false;
+	for (uint64_t page = begin; page < end; page += 0x1000)
+		if (!InSet(page)) return false;
+	return true;
+}
+// "out": the pages of [begin, end) leave the set (generations bumped first); true: some were in it.
+bool Leave(uint64_t begin, uint64_t end) {
+	bool any = false;
+	for (uint64_t chunk = begin >> ChunkShift; chunk <= ((end - 1) >> ChunkShift); ++chunk) {
+		Chunk* c = FindChunk(chunk << ChunkShift, false);
+		if (c == nullptr) continue;
+		std::lock_guard lock(c->m);
+		c->gen.fetch_add(1, std::memory_order_acq_rel);
+		const uint64_t from = std::max(begin, chunk << ChunkShift), to = std::min(end, (chunk + 1) << ChunkShift);
+		for (uint64_t page = from; page < to; page += 0x1000) {
+			const uint64_t i    = (page >> 12u) & 511u;
+			const uint64_t mask = uint64_t {1} << (i & 63u);
+			if ((c->bits[i >> 6u].fetch_and(~mask, std::memory_order_acq_rel) & mask) != 0) {
+				any = true;
+				g_out_pages.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	}
+	return any;
+}
+bool Writable(DWORD protect) {
+	const DWORD p = protect & 0xffu;
+	return p == PAGE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+}
+// The pages a reservation/free/map/unmap at `address` touches: [address, address + size), or the whole allocation when no
+// size is given (a free or an unmap without one). {0, 0}: nothing of ours.
+struct Bounds {
+	uint64_t b = 0, e = 0;
+};
+Bounds RangeOf(const void* address, SIZE_T size) {
+	if (address == nullptr) return {};
+	g_invalidations.fetch_add(1, std::memory_order_relaxed);
+	if (size != 0)
+		return {reinterpret_cast<uint64_t>(address) & ~uint64_t {0xfff}, (reinterpret_cast<uint64_t>(address) + size + 0xfff) & ~uint64_t {0xfff}};
+	MEMORY_BASIC_INFORMATION info {};
+	if (VirtualQuery(address, &info, sizeof(info)) != sizeof(info) || info.AllocationBase == nullptr)
+		return {reinterpret_cast<uint64_t>(address) & ~uint64_t {0xfff}, (reinterpret_cast<uint64_t>(address) & ~uint64_t {0xfff}) + 0x1000};
+	const uint64_t base = reinterpret_cast<uint64_t>(info.AllocationBase);
+	uint64_t       at   = base;
+	for (int n = 0; n < 65536; ++n) {
+		MEMORY_BASIC_INFORMATION r {};
+		if (VirtualQuery(reinterpret_cast<const void*>(at), &r, sizeof(r)) != sizeof(r) ||
+		    reinterpret_cast<uint64_t>(r.AllocationBase) != base)
+			break;
+		at = reinterpret_cast<uint64_t>(r.BaseAddress) + r.RegionSize;
+	}
+	return {base, std::max(at, base + 0x1000)};
+}
+// The real call between two "out"s of its pages: before (an "in" under way loses its generation) and after (an "in"
+// that read the generation in between and set its bits after our call is undone).
+template <typename F>
+auto Around(const void* address, SIZE_T size, F&& call) {
+	if (!g_ready.load(std::memory_order_relaxed)) return call();
+	const Bounds r = RangeOf(address, size);
+	if (r.e > r.b) (void)Leave(r.b, r.e);
+	auto result = call();
+	if (r.e > r.b) (void)Leave(r.b, r.e);
+	return result;
+}
+
+bool PeekOwned(uint64_t page, bool* known); // (memory.cpp, after the guard's peek)
+
+template <typename F>
+BOOL ProtectCommon(LPVOID address, SIZE_T size, DWORD protect, PDWORD old, F&& real) {
+	if (address == nullptr || size == 0 || !g_ready.load(std::memory_order_relaxed)) return real();
+	const uint64_t begin = reinterpret_cast<uint64_t>(address) & ~uint64_t {0xfff};
+	const uint64_t end   = (reinterpret_cast<uint64_t>(address) + size + 0xfff) & ~uint64_t {0xfff};
+	if (t_window != 0 && InWindow(begin, end)) return real();
+	if (Writable(protect)) {
+		// "out": the pages leave the set, then their write watch (the emulator's writes while they were in it) is reset,
+		// then they become writable.
+		if (Leave(begin, end)) {
+			NativeAnnounceReset(begin, end - begin);
+			g_out_resets.fetch_add(1, std::memory_order_relaxed);
+		}
+		const BOOL done = real();
+		(void)Leave(begin, end); // (an "in" that slipped between the first Leave and the call: undone)
+		return done;
+	}
+	// "in" candidates: up to 256 pages (larger: not taken in; they keep the guard's normal path).
+	const bool eligible = ((end - begin) >> 12u) <= 256;
+	uint64_t   gens[2]  = {0, 0};
+	Chunk*     chunks[2] = {nullptr, nullptr};
+	if (eligible) {
+		for (int k = 0; k < 2; ++k) {
+			const uint64_t at = k == 0 ? begin : end - 1;
+			chunks[k]         = FindChunk(at, true);
+			gens[k]           = chunks[k]->gen.load(std::memory_order_acquire);
+		}
+	}
+	(void)old;
+	const BOOL done = real();
+	if (!done || !eligible) return done;
+	// After it: no game write can land any more. GPU-owned pages written before must stay out (their bits count).
+	uint64_t owned[256];
+	size_t   n_owned = 0;
+	bool     any_unknown = false;
+	for (uint64_t page = begin; page < end; page += 0x1000) {
+		bool known = true;
+		if (PeekOwned(page, &known)) owned[n_owned++] = page;
+		if (!known) any_unknown = true;
+	}
+	(void)any_unknown; // (a page no tracker covers: not GPU-owned now; if taken later it is protected from here on)
+	uint64_t written[256];
+	uint64_t n_written = 0;
+	if (n_owned != 0) {
+		g_in_checks.fetch_add(1, std::memory_order_relaxed);
+		n_written = NativeAnnounceWritten(begin, end - begin, written, 256);
+		if (n_written > 256) return done; // (more than read: none taken in)
+	}
+	if (Verify()) NativeAnnounceReset(begin, end - begin);
+	const auto refused = [&](uint64_t page) {
+		if (n_owned == 0) return false;
+		for (uint64_t i = 0; i < n_written; ++i)
+			if ((written[i] & ~uint64_t {0xfff}) == page) {
+				for (size_t j = 0; j < n_owned; ++j)
+					if (owned[j] == page) return true;
+				return false;
+			}
+		return false;
+	};
+	for (int k = 0; k < 2; ++k) {
+		if (k == 1 && chunks[1] == chunks[0]) break;
+		Chunk*          c = chunks[k];
+		std::lock_guard lock(c->m);
+		if (c->gen.load(std::memory_order_acquire) != gens[k]) {
+			g_lost_race.fetch_add(1, std::memory_order_relaxed);
+			continue; // (an "out" started meanwhile: nothing taken in here)
+		}
+		const uint64_t cb = (k == 0 ? begin : end - 1) >> ChunkShift;
+		const uint64_t from = std::max(begin, cb << ChunkShift), to = std::min(end, (cb + 1) << ChunkShift);
+		for (uint64_t page = from; page < to; page += 0x1000) {
+			if (refused(page)) {
+				g_in_refused.fetch_add(1, std::memory_order_relaxed);
+				continue;
+			}
+			const uint64_t i = (page >> 12u) & 511u;
+			c->bits[i >> 6u].fetch_or(uint64_t {1} << (i & 63u), std::memory_order_acq_rel);
+			g_in_pages.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	return done;
+}
+
+BOOL WINAPI HookProtect(LPVOID a, SIZE_T s, DWORD p, PDWORD o) {
+	return ProtectCommon(a, s, p, o, [&] { return g_protect(a, s, p, o); });
+}
+BOOL WINAPI HookProtectEx(HANDLE h, LPVOID a, SIZE_T s, DWORD p, PDWORD o) {
+	if (h != GetCurrentProcess() && GetProcessId(h) != GetCurrentProcessId()) return g_protect_ex(h, a, s, p, o);
+	return ProtectCommon(a, s, p, o, [&] { return g_protect_ex(h, a, s, p, o); });
+}
+LPVOID WINAPI HookAlloc(LPVOID a, SIZE_T s, DWORD t, DWORD p) {
+	return Around(a, s, [&] { return g_alloc(a, s, t, p); });
+}
+LPVOID WINAPI HookAllocEx(HANDLE h, LPVOID a, SIZE_T s, DWORD t, DWORD p) {
+	return Around(a, s, [&] { return g_alloc_ex(h, a, s, t, p); });
+}
+PVOID WINAPI HookAlloc2(HANDLE h, PVOID a, SIZE_T s, ULONG t, ULONG p, MEM_EXTENDED_PARAMETER* x, ULONG n) {
+	return Around(a, s, [&] { return g_alloc2(h, a, s, t, p, x, n); });
+}
+BOOL WINAPI HookFree(LPVOID a, SIZE_T s, DWORD t) {
+	return Around(a, s, [&] { return g_free(a, s, t); });
+}
+BOOL WINAPI HookFreeEx(HANDLE h, LPVOID a, SIZE_T s, DWORD t) {
+	return Around(a, s, [&] { return g_free_ex(h, a, s, t); });
+}
+PVOID WINAPI HookMap3(HANDLE f, HANDLE h, PVOID a, ULONG64 o, SIZE_T s, ULONG t, ULONG p, MEM_EXTENDED_PARAMETER* x, ULONG n) {
+	return Around(a, s, [&] { return g_map3(f, h, a, o, s, t, p, x, n); });
+}
+LPVOID WINAPI HookMapEx(HANDLE f, DWORD acc, DWORD hi, DWORD lo, SIZE_T s, LPVOID a) {
+	return Around(a, s, [&] { return g_map_ex(f, acc, hi, lo, s, a); });
+}
+BOOL WINAPI HookUnmap(LPCVOID a) {
+	return Around(a, 0, [&] { return g_unmap(a); });
+}
+BOOL WINAPI HookUnmapEx(PVOID a, ULONG f) {
+	return Around(a, 0, [&] { return g_unmap_ex(a, f); });
+}
+BOOL WINAPI HookUnmap2(HANDLE h, PVOID a, ULONG f) {
+	return Around(a, 0, [&] { return g_unmap2(h, a, f); });
+}
+
+// The exe's import slots of `name` pointed at `hook` (the real function in *real). Count patched.
+template <typename F>
+int Patch(const char* name, F hook, F* real) {
+	auto* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+	if (base == nullptr) return 0;
+	const void* targets[2] = {nullptr, nullptr};
+	if (HMODULE k = GetModuleHandleW(L"kernel32.dll"); k != nullptr) targets[0] = reinterpret_cast<const void*>(GetProcAddress(k, name));
+	if (HMODULE k = GetModuleHandleW(L"KernelBase.dll"); k != nullptr) targets[1] = reinterpret_cast<const void*>(GetProcAddress(k, name));
+	*real = reinterpret_cast<F>(const_cast<void*>(targets[1] != nullptr ? targets[1] : targets[0]));
+	if (*real == nullptr) return 0;
+	auto*       dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+	auto*       nt  = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+	const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+	if (dir.VirtualAddress == 0) return 0;
+	int patched = 0;
+	for (auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); desc->Name != 0; ++desc) {
+		for (auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + desc->FirstThunk); thunk->u1.Function != 0; ++thunk) {
+			const auto fn = reinterpret_cast<const void*>(thunk->u1.Function);
+			if (fn == nullptr || (fn != targets[0] && fn != targets[1])) continue;
+			DWORD old  = 0;
+			auto  prot = g_protect != nullptr ? g_protect : reinterpret_cast<ProtectFn>(GetProcAddress(GetModuleHandleW(L"KernelBase.dll"), "VirtualProtect"));
+			if (prot == nullptr || prot(&thunk->u1.Function, sizeof(thunk->u1.Function), PAGE_READWRITE, &old) == 0) continue;
+			InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&thunk->u1.Function), static_cast<LONG64>(reinterpret_cast<ULONG_PTR>(hook)));
+			DWORD dummy = 0;
+			prot(&thunk->u1.Function, sizeof(thunk->u1.Function), old, &dummy);
+			++patched;
+		}
+	}
+	return patched;
+}
+
+// Once, the first time the guard runs (KYTY_RAIZ_WB_GUARD on) with the guardian asked for.
+void InstallOnce() {
+	static std::once_flag once;
+	std::call_once(once, [] {
+		if (!Requested()) return;
+		// Every slot first, the protection one last (the set starts being filled once all "out"s are seen).
+		int others = 0;
+		others += Patch("VirtualAlloc", &HookAlloc, &g_alloc);
+		others += Patch("VirtualAllocEx", &HookAllocEx, &g_alloc_ex);
+		others += Patch("VirtualAlloc2", &HookAlloc2, &g_alloc2);
+		others += Patch("VirtualFree", &HookFree, &g_free);
+		others += Patch("VirtualFreeEx", &HookFreeEx, &g_free_ex);
+		others += Patch("MapViewOfFile3", &HookMap3, &g_map3);
+		others += Patch("MapViewOfFileEx", &HookMapEx, &g_map_ex);
+		others += Patch("UnmapViewOfFile", &HookUnmap, &g_unmap);
+		others += Patch("UnmapViewOfFileEx", &HookUnmapEx, &g_unmap_ex);
+		others += Patch("UnmapViewOfFile2", &HookUnmap2, &g_unmap2);
+		const int ex   = Patch("VirtualProtectEx", &HookProtectEx, &g_protect_ex);
+		ProtectFn real = nullptr;
+		const int prot = Patch("VirtualProtect", &HookProtect, &real);
+		if (real != nullptr) g_protect = real;
+		const bool ok = prot != 0 && g_protect != nullptr;
+		g_ready.store(ok, std::memory_order_release);
+		std::printf("[guardian] KYTY_GUARDIAN_AB: %s (VirtualProtect %d ranuras, VirtualProtectEx %d, reservas/liberaciones %d); "
+		            "verificacion %s\n",
+		            ok ? "instalado: el guardian no lee ni resetea el write-watch de paginas protegidas sin hueco desde que estaban limpias"
+		               : "NO instalado (VirtualProtect no parcheado: otro gancho en su ranura?) - guardian como siempre",
+		            prot, ex, others, Verify() ? "ON (KYTY_GUARDIAN_VERIFICA=1)" : "off");
+		std::fflush(stdout);
+	});
+}
+
+void Line() {
+	static std::atomic<int64_t> last {0};
+	const int64_t now  = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	int64_t       seen = last.load(std::memory_order_relaxed);
+	if (seen == 0) {
+		last.compare_exchange_strong(seen, now, std::memory_order_relaxed);
+		return;
+	}
+	if (now - seen < 10 || !last.compare_exchange_strong(seen, now, std::memory_order_relaxed)) return;
+	const double s = static_cast<double>(now - seen);
+	const auto   r = [s](std::atomic<uint64_t>& v) { return static_cast<double>(v.exchange(0, std::memory_order_relaxed)) / s; };
+	std::printf("[guardian] %.0f s, AB=%d%s: saltados/s: resets %.0f, GetWriteWatch %.0f | entradas: paginas %.0f/s, comprobaciones "
+	            "(syscall) %.0f/s, rechazadas %.0f/s, carreras perdidas %.0f/s | salidas: paginas %.0f/s, resets %.0f/s, "
+	            "reservas/liberaciones %.0f/s | VERIFICA muestras %.0f/s, ESCRITURAS NO VISTAS %llu (total)\n",
+	            s, AbOn() ? 1 : 0, g_broken.load() ? " APAGADO POR VERIFICA" : "", r(g_skip_reset), r(g_skip_check), r(g_in_pages),
+	            r(g_in_checks), r(g_in_refused), r(g_lost_race), r(g_out_pages), r(g_out_resets), r(g_invalidations),
+	            r(g_verify_samples), static_cast<unsigned long long>(g_verify_missed.load()));
+	std::fflush(stdout);
+}
+} // namespace Guardian
+
+// (guardian) An emulator window (NativeGuardedAccess): its own protection changes are not the set's business.
+struct GuardianWindow {
+	explicit GuardianWindow(uint64_t vaddr, uint64_t bytes) {
+		const uint32_t i = Guardian::t_window++;
+		if (i < 8) {
+			Guardian::t_window_range[i][0] = vaddr & ~uint64_t {0xfff};
+			Guardian::t_window_range[i][1] = (vaddr + bytes + 0xfff) & ~uint64_t {0xfff};
+		}
+	}
+	~GuardianWindow() { --Guardian::t_window; }
+	GuardianWindow(const GuardianWindow&)            = delete;
+	GuardianWindow& operator=(const GuardianWindow&) = delete;
+};
+#endif
 
 #include "memoryAddressSpace.inc"
 
@@ -2297,6 +2706,20 @@ void VigilaGpuLine() {
 }
 } // namespace
 
+#if defined(_WIN32)
+// (guardian) GPU-owned by the trackers now (no lock); *known false: no tracker covers it (not GPU-owned).
+bool Guardian::PeekOwned(uint64_t page, bool* known) {
+	const auto peek = g_wbg_peek.load(std::memory_order_acquire);
+	uint32_t   bits = 0;
+	if (peek == nullptr || !peek(g_wbg_peek_user.load(std::memory_order_relaxed), page, &bits) || (bits & RaizPeekRegion) == 0) {
+		*known = false;
+		return false;
+	}
+	*known = true;
+	return (bits & RaizPeekGpuDirty) != 0;
+}
+#endif
+
 void RaizWbGpuOwned(uint64_t vaddr, uint64_t size) noexcept {
 	if (size == 0 || !RaizWbGuardOn()) return;
 	NativeAnnounceReset(vaddr, size);
@@ -2311,6 +2734,19 @@ void RaizWbGpuOwned(uint64_t vaddr, uint64_t size) noexcept {
 
 void RaizWbEmulatorWrote(uint64_t vaddr, uint64_t size) noexcept {
 	if (size == 0 || !RaizWbGuardOn()) return;
+#if defined(_WIN32)
+	// (guardian) Every page of it protected without a gap since its write watch was clean: its bits are not read, not reset.
+	Guardian::InstallOnce();
+	if (Guardian::g_ready.load(std::memory_order_relaxed)) {
+		Guardian::Line();
+		if (!Guardian::Verify() && Guardian::Active() &&
+		    Guardian::AllInSet(vaddr & ~uint64_t {0xfff}, (vaddr + size + 0xfff) & ~uint64_t {0xfff})) {
+			Guardian::g_skip_reset.fetch_add(1, std::memory_order_relaxed);
+			g_wbg_emulator_calls.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+#endif
 	{ // (vigila-gpu)
 		const bool medir = VigilaGpuMedir();
 		if (medir) {
@@ -2363,13 +2799,50 @@ void RaizWbGameWritten(uint64_t vaddr, uint64_t size, std::vector<uint64_t>* pag
 	if (size == 0 || !RaizWbGuardOn()) return;
 	constexpr uint64_t Max = 1024;
 	uint64_t           found[Max];
+	bool guardian_skip = false;
+#if defined(_WIN32)
+	// (guardian) Its GPU-owned pages all protected without a gap since their write watch was clean: none read (only the
+	// pages marked by a put-in, below). VERIFICA: 1 in 8 read anyway; a GPU-owned page found written: the guardian off.
+	if (Guardian::Active()) {
+		const uint64_t first = vaddr & ~uint64_t {0xfff}, end = (vaddr + size + 0xfff) & ~uint64_t {0xfff};
+		if (((end - first) >> 12u) <= 256) {
+			guardian_skip = true;
+			for (uint64_t page = first; page < end && guardian_skip; page += 0x1000) {
+				bool known = true;
+				if (Guardian::PeekOwned(page, &known) && !Guardian::InSet(page)) guardian_skip = false;
+			}
+		}
+		if (guardian_skip && Guardian::Verify()) {
+			static std::atomic<uint32_t> sample {0};
+			if ((sample.fetch_add(1, std::memory_order_relaxed) & 7u) == 0) {
+				Guardian::g_verify_samples.fetch_add(1, std::memory_order_relaxed);
+				const uint64_t n = NativeAnnounceWritten(vaddr, size, found, Max);
+				for (uint64_t i = 0; i < n && i < Max; ++i) {
+					bool known = true;
+					const uint64_t page = found[i] & ~uint64_t {0xfff};
+					if (!Guardian::PeekOwned(page, &known) || !Guardian::InSet(page)) continue;
+					if (Guardian::g_verify_missed.fetch_add(1, std::memory_order_relaxed) < 16)
+						std::printf("[guardian] VERIFICA: pagina 0x%llx de la GPU, en el conjunto, ESCRITA segun el write-watch: el camino "
+						            "nuevo no la habria visto -> guardian APAGADO (como siempre desde ahora)\n",
+						            static_cast<unsigned long long>(page));
+					std::fflush(stdout);
+					Guardian::g_broken.store(true, std::memory_order_relaxed);
+					guardian_skip = false;
+				}
+			}
+		}
+	}
+	if (guardian_skip) {
+		Guardian::g_skip_check.fetch_add(1, std::memory_order_relaxed);
+	}
+#endif
 	// (vigila-gpu) No GPU-owned page in it: WriteBackGpuOwned writes back none of it, its bits count nowhere.
 	const bool         medir = VigilaGpuMedir();
 	const bool         gpu   = medir ? VigilaAnyGpuPage(vaddr, size) : true;
 	uint64_t           total = 0;
 	{
 		const int64_t t0 = medir ? VigilaNowNs() : 0;
-		total            = NativeAnnounceWritten(vaddr, size, found, Max);
+		total            = guardian_skip ? 0 : NativeAnnounceWritten(vaddr, size, found, Max);
 		if (medir) {
 			const auto dt = static_cast<uint64_t>(VigilaNowNs() - t0);
 			g_vgpu_calls[1].fetch_add(1, std::memory_order_relaxed);
