@@ -2210,7 +2210,6 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 #endif
 #include "native-xpr.inc"
 #include "local/render-desglose.h" // (render-desglose)
-#include "local/sitio.h"           // (sitio, KYTY_SITIO)
 #include <optional>
 #include "table-xpr.inc"
 #include "render1-native.inc" // (render1 F2, KYTY_RENDER1=2)

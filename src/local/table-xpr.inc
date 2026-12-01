@@ -2884,17 +2884,11 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	const bool trust_stats = TrustedDepth::StatsOn();
 	const bool trust_bytes = TrustedDepth::ByteProof();
 	const bool depth_only  = draw_state.targets.size() == 1 && draw_state.targets[0].requested.IsDepth();
-	// (reuso-ab) KYTY_REUSO_AB=2: the render lists' direct draws too (their arguments and indices are made as always).
-	const bool trust_call  = direct == nullptr ? !commands.empty() : trust_mode == 1 && trust_bytes && TrustedDepth::ReusoDirect();
-	const bool trust_depth = (trust_mode != 0 || trust_stats) && trust_call && Role() == 0 &&
+	const bool trust_depth = (trust_mode != 0 || trust_stats) && direct == nullptr && !commands.empty() && Role() == 0 &&
 	                         Spec::Current() == nullptr && (depth_only || (trust_mode != 0 && trust_bytes));
 	bool                 trust_pair = false, trust_hit = false, trust_sample = false;
-	bool                 trust_verify = false; // (reuso-ab: a hit made the normal way and compared, 1 in 64)
 	uint64_t             trust_key = 0, trust_mapping = 0, trust_start = 0;
 	TrustedDepth::Entry* trust_entry = nullptr;
-	// (reuso1) KYTY_REUSO1: the preparation's cycles (key, proof or evaluation+gather, set, BDA, blocks) of the draws
-	// the registry follows, hit or not: the [reuso1] line's saving per hit is their difference.
-	const uint64_t reuso_start = TrustedDepth::Reuso1Mode() != 0 && trust_depth ? __rdtsc() : 0;
 	// (draw1, KYTY_DRAW1 with KYTY_RENDER_STATS) A render list's direct draw's key, for its repetition (measurement only).
 	if (direct != nullptr && trust_bytes && trust_stats && Role() == 0 && Spec::Current() == nullptr) {
 		const std::array<uint64_t, 3> head {reinterpret_cast<uint64_t>(&pair), variant.state, reinterpret_cast<uint64_t>(&draw_state)};
@@ -2985,10 +2979,6 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 								now.resize(run.count);
 								reader.Read(run.address, run.count, now.data());
 								if (std::memcmp(now.data(), block.data() + run.first, uint64_t {run.count} * 4u) != 0) {
-									// (reuso1) Which words changed, for the next decision (counted only with KYTY_REUSO1).
-									if (TrustedDepth::Reuso1Mode() != 0)
-										TrustedDepth::NoteWordDiff(now.data(), block.data() + run.first, run.count,
-										                           static_cast<uint32_t>(&run - entry.runs.data()));
 									valid = false;
 									break;
 								}
@@ -3027,10 +3017,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 				// with no announcement in between (confirmed): a write announced between the read and the generations'
 				// snapshot is caught there.
 				if (valid && entry.confirmed) {
-					if (trust_mode == 1 && TrustedDepth::ReusoAb() != 0 && (++TrustedDepth::g_verify_tick & 63u) == 0) {
-						trust_verify = true; // (reuso-ab) drawn the normal way and compared with the entry below
-						++TrustedDepth::g_counts[TrustedDepth::CWouldHit];
-					} else if (trust_mode == 1) {
+					if (trust_mode == 1) {
 						trust_hit = true;
 						for (uint32_t st = 0; st < stages; ++st) {
 							table.blocks[st].assign(entry.block[st].begin(), entry.block[st].end());
@@ -3172,7 +3159,6 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
 	if (!blocks_made)
 		return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: blocks"), TableResult::Native;
-	if (reuso_start != 0 && trust_entry != nullptr) TrustedDepth::NotePrep(trust_hit, __rdtsc() - reuso_start);
 	// (trust1) The normal path's result of an XPR depth draw the registry follows (or a sampled one): its reads
 	// classified (KYTY_RENDER_STATS), compared with a confirmed entry (=2) or one to confirm, and stored.
 	if (trust_depth && !trust_hit && (trust_entry != nullptr || trust_sample)) {
@@ -3230,7 +3216,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			// unconfirmed one is confirmed when nothing does.
 			bool differs = false;
 			if (same_key) {
-				const bool report = entry.confirmed && (trust_mode == 2 || trust_verify);
+				const bool report = entry.confirmed && trust_mode == 2;
 				const auto note   = [&](uint32_t st, char what, uint32_t index, uint32_t trusted, uint32_t fresh) {
 					differs = true;
 					if (report) TrustedDepth::NoteMismatch(shader, st, what, index, trusted, fresh);
@@ -3472,25 +3458,6 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	if (!in_place) {
 		// The same for the targets apart, as this draw state's last emission left them, and the set's images, as its
 		// last transit under this state did (the passes alternate materials: another set or state in between).
-		// (sitio, KYTY_SITIO=1, off by default) Another state, the same targets: log 20261130-035932-692 (heaviest view,
-		// standing) 3700-3778 of ~4000 draws a frame not in place only for "another state". When the last table draw's
-		// state in this command buffer (emit.state, live: its dynamic state was just compared) has the very same targets
-		// (image, object, layout, access, subresources, metadata, slice) and emitted them under this images epoch, they
-		// stand in their layouts as after this state's own emission (the same terms the same state's skip relies on); and
-		// a set last transited under that state, at this epoch, is in place for these targets too (TableTransit reads the
-		// draw state only for its targets).
-		const auto* prior = same_command && own && Sitio::On() ? emit.state : nullptr;
-		const bool  same_targets =
-		    prior != nullptr && prior != &draw_state && prior->emitted_epoch == images_epoch &&
-		    std::ranges::equal(prior->targets, draw_state.targets, [](const auto& a, const auto& b) {
-			    return a.id == b.id && a.serial == b.serial && a.layout == b.layout && a.access == b.access &&
-			           a.range == b.range && a.metadata == b.metadata && a.slice == b.slice;
-		    });
-		if (same_targets) {
-			draw_state.emitted_epoch = images_epoch;
-			if (set->transit_state == prior && set->transit_epoch == images_epoch) set->transit_state = &draw_state;
-			Sitio::Count(set->transit_state == &draw_state);
-		}
 		if ((!own || draw_state.emitted_epoch != images_epoch) && !NativeXprEmitTargets(draw_state, vk_buffer))
 			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"), TableResult::Native;
 		// The set's images in their layouts (a DCC image's pending fast clear applied first).
