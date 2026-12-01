@@ -3926,6 +3926,7 @@ size_t ReadableBytes(const void* address, size_t size) noexcept {
 // and the table. The aligned forms are left to the runtime.
 #include <intrin.h>
 #include <new>
+#include "local/ram-dueno.h" // (ram-diag)
 namespace LocalPlatform {
 void* LargeNewAllocate(size_t size, void* caller);
 bool  LargeNewFree(void* memory);
@@ -3953,7 +3954,12 @@ static void* KytyNew(size_t size, void* caller, bool nothrow) {
 		if (void* memory = LocalPlatform::LargeNewAllocate(size, caller); memory != nullptr) return memory;
 	}
 	for (;;) {
-		if (void* memory = std::malloc(size != 0 ? size : 1); memory != nullptr) return memory;
+		if (void* memory = std::malloc(size != 0 ? size : 1); memory != nullptr) {
+			// (ram-diag, KYTY_RAM_DIAG=1) A block of 1 MiB or more noted with its caller (lock-free ring, ram-dueno.h).
+			if (size >= (size_t {1} << 20u) && RamDueno::Diag())
+				RamDueno::AddNew(reinterpret_cast<uint64_t>(memory), size, reinterpret_cast<uint64_t>(caller));
+			return memory;
+		}
 		std::new_handler handler = std::get_new_handler();
 		if (handler == nullptr) {
 			if (nothrow) return nullptr;
