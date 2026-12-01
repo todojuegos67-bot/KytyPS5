@@ -243,7 +243,22 @@ inline bool EligibleModel(const std::string& m) {
 	if (m.size() != 5 || m[0] != 'c') return false;
 	for (int i = 1; i < 5; i++)
 		if (std::isdigit(static_cast<unsigned char>(m[i])) == 0) return false;
+	// (rando31) + los c40xx normales (c4020/c4021/c4022 esqueletos, c4030), que ya estaban en CrossPool como donantes pero
+	// EligibleModel los descartaba: m03_01 (46 partes, 40 c40xx) quedaba sin ningun hueco y nunca salian como donantes.
+	if (m == "c4020" || m == "c4021" || m == "c4022" || m == "c4030") return true;
 	return m[1] == '2' || m[1] == '3'; // c2xxx / c3xxx: enemigos normales
+}
+
+// (rando31) Huecos con entity id de evento (el lua del mapa los nombra: despertar de esqueletos, "ya muerto", etc.).
+// Log 20261201-063924-303: m03_01 0 huecos (46/46 con entity id, 42 en m03_01_00_00.lua). El hueco sigue siendo el
+// mismo (misma parte, mismo entity id): el script actua sobre la copia que se crea alli. KYTY_DS_RANDOMIZER_SCRIPTED=0
+// vuelve a dejarlos originales.
+inline bool ScriptedOn() {
+	static const bool on = [] {
+		const char* c = std::getenv("KYTY_DS_RANDOMIZER_SCRIPTED");
+		return !(c != nullptr && c[0] == '0');
+	}();
+	return on;
 }
 
 struct Enemy {
@@ -1440,6 +1455,7 @@ struct EnemyPart {
 	size_t      td    = 0;
 	int32_t     model = -1;
 	bool        eligible = false;
+	bool        scripted = false; // (rando31) normal con entity id de evento (lo usa el lua del mapa); si no, como eligible
 	std::string name;
 };
 
@@ -1476,8 +1492,9 @@ inline bool EnemyParts(const std::vector<Table>& t, std::vector<EnemyPart>* out)
 			std::memcpy(&v, p.data() + 0x20 + f * 4, 4);
 			finite = finite && std::isfinite(v);
 		}
-		e.eligible = BI32(p, static_cast<size_t>(ent)) == -1 && cited.count(static_cast<int32_t>(i)) == 0 &&
-		             EligibleModel(mname) && finite && BI32(p, e.td + 0x10) == 0;
+		const bool normal = cited.count(static_cast<int32_t>(i)) == 0 && EligibleModel(mname) && finite && BI32(p, e.td + 0x10) == 0;
+		e.eligible = normal && BI32(p, static_cast<size_t>(ent)) == -1;
+		e.scripted = normal && !e.eligible;
 		out->push_back(std::move(e));
 	}
 	return true;
@@ -2285,7 +2302,7 @@ inline const std::vector<Inst>& Insts(const std::filesystem::path& app0) {
 			if (!ReadWhole(f, &d) || !ParseTables(d, &t) || !EnemyParts(t, &ps)) continue;
 			const std::string map = Lower(PathUtf8(f.filename()));
 			for (const auto& e: ps) {
-				if (!e.eligible) continue;
+				if (!e.eligible && !e.scripted) continue; // (rando31) donantes: tambien los de entity id (la copia no lo lleva)
 				const auto&       mb    = t[0].blobs[static_cast<size_t>(e.model)];
 				const std::string model = ModelName(mb);
 				if (pool.count(model) == 0 || BI32(mb, 0x8) != 2) continue;
@@ -2936,37 +2953,52 @@ inline bool BuildMezcla(const std::string& map, const std::filesystem::path& app
 		refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
 		for (uint32_t o: refs) refc[o]++;
 	}
+	// (rando31) Huecos con entity id solo en mapas sin huecos libres (m03_01: 0 de 46) y solo de tipos que andan
+	// (CrossPool: sin voladores ni gigantes); en el resto de mapas, igual que antes.
+	size_t plain = 0;
+	for (const auto& e: ps) plain += e.eligible ? 1 : 0;
+	const bool scr_ok = ScriptedOn() && plain < 2;
+	auto use = [&](const EnemyPart& e) {
+		if (e.eligible) return true;
+		if (!scr_ok || !e.scripted) return false;
+		const std::string mn = ModelName(t[0].blobs[static_cast<size_t>(e.model)]);
+		return std::find(CrossPool().begin(), CrossPool().end(), mn) != CrossPool().end();
+	};
 	std::vector<std::string> enames;
 	for (const auto& e: ps)
-		if (e.eligible) enames.push_back(e.name);
+		if (use(e)) enames.push_back(e.name);
 	const std::set<std::string> cine = CineNames(map, app0, enames);
 	struct Slot {
 		size_t      pi = 0, top = 0;
 		std::string model;
 	};
 	std::vector<Slot> sl;
+	size_t rj_elig = 0, rj_cine = 0, rj_coll = 0, rj_cg = 0, rj_root = 0, rj_shared = 0; // (rando31) motivos de descarte
 	for (size_t i = 0; i < ps.size(); i++) {
-		if (!ps[i].eligible || cine.count(ps[i].name) != 0) continue;
+		if (!use(ps[i])) { rj_elig++; continue; }
+		if (cine.count(ps[i].name) != 0) { rj_cine++; continue; }
 		if (DemonioOn() && map == "m02_00_00_00" && ps[i].name == DemonioTarget()) continue; // (rando24) hueco del Vanguard
 		if (map == MiniJefeMap() && ps[i].name == MiniJefeSlot()) continue; // (rando27) hueco del mini-jefe tras la Falange
 		const std::string mname = ModelName(models[static_cast<size_t>(ps[i].model)]);
 		if (mname == "c3110") continue; // lagarto de cristal: suelta objetos
 		const int32_t coll = BI32(parts[ps[i].index], ps[i].td + 0x1C);
-		if (coll < 0 || static_cast<size_t>(coll) >= parts.size() || BI32(parts[static_cast<size_t>(coll)], 0x8) != 5) continue;
+		if (coll < 0 || static_cast<size_t>(coll) >= parts.size() || BI32(parts[static_cast<size_t>(coll)], 0x8) != 5) { rj_coll++; continue; }
 		size_t         ti = 0;
 		const Cg::Rec* r  = TopByName(tf, ps[i].name, &ti);
-		if (r == nullptr) continue;
+		if (r == nullptr) { rj_cg++; continue; }
 		const Cg::Root ri = Cg::RootInfo(tf, *r);
-		if (!ri.ok || ri.part != ps[i].index) continue;
+		if (!ri.ok || ri.part != ps[i].index) { rj_root++; continue; }
 		std::vector<uint32_t> refs;
 		Cg::CollectRefs(*r, &refs);
 		bool shared = false; // como en fuertes: una matriz compartida con otra entidad no es solo de este enemigo
 		for (uint32_t o: refs) shared = shared || (tf.objs[o].hash == Cg::kTransform && refc[o] != 1);
-		if (shared) continue;
+		if (shared) { rj_shared++; continue; }
 		sl.push_back({i, ti, mname});
 	}
 	if (sl.size() < 2) {
-		std::printf("[rando] mapa %s: mezcla: menos de 2 enemigos, se deja el original\n", map.c_str());
+		std::printf("[rando] mapa %s: mezcla: menos de 2 enemigos, se deja el original (partes %zu; descartes: no elegible %zu, "
+		            "cinematica %zu, sin colision %zu, sin entidad cgpr %zu, raiz distinta %zu, matriz compartida %zu)\n",
+		            map.c_str(), ps.size(), rj_elig, rj_cine, rj_coll, rj_cg, rj_root, rj_shared);
 		return false;
 	}
 	// (rando25) Log 20261127-042910-357: con la permutacion casi todo era soldado <-> soldado (c2000 34, c2010 44 de 102)
