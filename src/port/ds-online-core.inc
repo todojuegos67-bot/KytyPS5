@@ -741,6 +741,8 @@ struct Server {
 		psn.accounts = store.Load("cuentas_ps5.json", J::Obj());
 		niveles      = store.Load("niveles.json", J::Obj()); // (nivel1) the online level's points per account name
 		if (niveles.t != J::T::Obj) niveles = J::Obj();
+		regalos      = store.Load("regalos.json", J::Obj()); // (regalo1) per account: {hasta, dados[]}
+		if (regalos.t != J::T::Obj) regalos = J::Obj();
 		if (psn.accounts.t != J::T::Obj) psn.accounts = J::Obj();
 		for (const auto& [name, a]: psn.accounts.o)
 			if (const J* id = a.Get("accountId")) psn.names[id->AsStr()] = name;
@@ -861,6 +863,24 @@ struct Server {
 	std::map<std::string, double>          inv_seen;      // name -> last "lista" (in the game with F3 on)
 	std::map<std::string, std::array<double, 3>> inv_pos; // (invocar7) host accountId -> where its F3 guests appear
 	J                                      niveles = J::Obj(); // (nivel1) name -> points (niveles.json)
+	// (regalo1) The gifts for the online points: one each time the account's total crosses a multiple of 50. regalos.json:
+	// name -> {"hasta": the points already rewarded (a multiple of 50; the first time: the total then, so old points give
+	// nothing), "dados": the unique items given ("W20200", "A100300", "R105", "M1000"), never again even if sold or
+	// thrown away}. The player's emulator picks the item (it sees the inventory), gives it on the game thread and then
+	// sends op "regalo" ("<key>|<1 unique / 0 consumable>"): only then the 50 points are counted as rewarded.
+	J                                      regalos = J::Obj();
+	J& RegaloDe(const std::string& name) {
+		const J* cur = regalos.Get(name);
+		if (cur == nullptr || cur->t != J::T::Obj) {
+			const J*  pts = niveles.Get(name);
+			J         r   = J::Obj();
+			r.Set("hasta", J::Int((pts ? pts->AsInt() : 0) / 50 * 50));
+			r.Set("dados", J::Arr());
+			regalos.Set(name, r);
+			store.Save("regalos.json", regalos);
+		}
+		return const_cast<J&>(*regalos.Get(name));
+	}
 	// (ronda1) A summon session is a round: from the moment it has 2 JOINED players until one of them leaves (DELETE
 	// members/me: back home, death, the host dies or quits), the session is deleted, or a player stops reaching the
 	// server for 60 s (crash, cut). The [nivel] points each one makes meanwhile are the round's; at the end the server
@@ -1033,6 +1053,26 @@ struct Server {
 				store.Save("niveles.json", niveles);
 				Log("nivel: " + name + " +" + std::to_string(pts) + " (" + id.substr(id.find('|') == std::string::npos ? id.size() : id.find('|') + 1) + ") = " + std::to_string(now_pts));
 			}
+		} else if (op == "regalo") { // (regalo1) "<key>|<1/0>": the gift for the next 50 points is in the player's game
+			J&              r       = RegaloDe(name);
+			const J*        pts     = niveles.Get(name);
+			const long long total   = pts ? pts->AsInt() : 0;
+			const long long hasta   = r.Get("hasta") ? r.Get("hasta")->AsInt() : 0;
+			const auto      bar     = id.find('|');
+			const std::string key   = id.substr(0, bar);
+			const bool      unique  = bar != std::string::npos && id.substr(bar + 1) == "1";
+			if (key.empty() || total / 50 * 50 <= hasta) {
+				Log("[regalo] " + name + ": " + id + " sin regalo pendiente (" + std::to_string(total) + " puntos, dados hasta " + std::to_string(hasta) + ")");
+			} else {
+				r.Set("hasta", J::Int(hasta + 50));
+				if (unique) {
+					J dados = r.Get("dados") && r.Get("dados")->t == J::T::Arr ? *r.Get("dados") : J::Arr();
+					dados.Push(J::Str(key));
+					r.Set("dados", dados);
+				}
+				store.Save("regalos.json", regalos);
+				Log("[regalo] " + name + ": " + key + (unique ? " (unico)" : "") + " por los " + std::to_string(hasta + 50) + " puntos");
+			}
 		} else if (op == "posicion") { // (invocar7) the host's spot "x,y,z" (its emulator, when a guest accepts)
 			std::array<double, 3> v {};
 			if (const J* acc = psn.accounts.Get(name); acc != nullptr && std::sscanf(id.c_str(), "%lf,%lf,%lf", &v[0], &v[1], &v[2]) == 3) {
@@ -1100,6 +1140,15 @@ struct Server {
 			out.Set("niveles", lv);
 			const J* mine = niveles.Get(name);
 			out.Set("puntos", J::Int(mine ? mine->AsInt() : 0));
+		}
+		{ // (regalo1) the gifts still owed and the unique ones already given
+			const J&        r     = RegaloDe(name);
+			const J*        pts   = niveles.Get(name);
+			const long long owed  = ((pts ? pts->AsInt() : 0) / 50 * 50 - (r.Get("hasta") ? r.Get("hasta")->AsInt() : 0)) / 50;
+			J               g     = J::Obj();
+			g.Set("pendientes", J::Int(owed > 0 ? owed : 0));
+			g.Set("dados", r.Get("dados") ? *r.Get("dados") : J::Arr());
+			out.Set("regalos", g);
 		}
 		return out;
 	}

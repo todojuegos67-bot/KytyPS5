@@ -60,5 +60,19 @@ bool Locked();
 bool Post(std::function<void()> job);
 // Hook installed (false: the game's bytes differ or no cave).
 bool Installed();
+// (regalo1) ONLINE rewards (the F3 round's cup, the gifts for the online points): NOT cheats. Called ONLY on the game
+// thread (from a Post job); they ignore the cheat lock (online launches lock the cheats) and never MarkCheatsUsed.
+//   GiveNow: the same AddItem 0x432be0 / LearnMagic path as Add (with the item-burden retry); false when refused.
+//   AddSoulsNow: pgd+0x80 += add (capped at 999999999, as cp11_setSouls); before/after for the log.
+//   HeldNow: how many the player has: the inventory (pgd+0x130: count +0x128, entries *(+0x130), 0x20 each: +0 type,
+//   +4 id, +8 quantity, +0x14 in use), the storage box (*(pgd+0x5e0): entries +0x14 + 0x18*i, i <= *(+0xc014), word0 =
+//   type | id, quantity (+8) | (+9 & 3) << 8; FUN_00463c90) and, for Magic, the learned list (*(pgd+0x5d0): +0x10
+//   count, +0x18 + 0x10*i the ids; FUN_0044c8d0). family: a weapon counts with any of its upgrades (id / 100 equal).
+//   -1: no player data.
+bool GiveNow(Kind kind, int id, int quantity);
+bool AddSoulsNow(int add, int* before, int* after);
+int  HeldNow(Kind kind, int id, bool family);
+// The item's name from the game's own text table (the player's language), game thread; false when it has none.
+bool NameNow(Kind kind, int id, std::string* out);
 } // namespace DemonsSoulsInventory
 } // namespace Loader

@@ -73,6 +73,8 @@ struct InvokeState {
 	};
 	std::vector<Cup> cups;
 	std::string      dest; // (invocar11) a guest: the spot of the host that summons it ("x,y,z")
+	int              gifts_owed = -1;           // (regalo1) gifts still owed for the online points (-1: not given)
+	std::vector<std::string> gifts_given;       // (regalo1) the unique items already given ("W20200", ...)
 };
 // (ranking1) The online level's ranking for the launcher (POST /kyty/ranking, read only): the top 5 and my place.
 struct RankingEntry {
