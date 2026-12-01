@@ -6730,6 +6730,7 @@ void DrawLauncher(float width, float height) {
 		};
 		key_row("F1", I18n::T("Opciones dentro del juego"), 0.0f);
 		key_row("F2", I18n::T("Modo ventana"), 1.6f);
+		key_row("F3", I18n::T("o START + Cruz: invocar jugadores (online)"), 3.2f); // (teclas3) the F3 summon list
 		// (ranking1) The online level's top 5 under the keys, right-aligned to the column's left edge.
 		Nivel::DrawRanking(fg, kf, std::floor(px - U(18)), y + U(8), U(1));
 	}
