@@ -305,6 +305,30 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 	const auto  now  = std::chrono::steady_clock::now();
 	if (now - last < std::chrono::milliseconds(250)) return;
 	last = now;
+	{ // (repetir1) After a session (summoned, died, back home) the player could not summon nor be summoned again
+	  // (logs A 20261201-021821 / B 20261201-022032: B asked getSummonSigns once and never again; its next sign "estado 0").
+	  // Ghidra: the sign query FUN_0065fac0 skips while the sign manager's region *(mgr+0x26c) < 0, and FUN_006798f0 puts no
+	  // sign then either. That region is set only by DsSessionManagerImp::Update (@0x647c53) -> FUN_0067ad60(wrapper,
+	  // *(chr+0x674)) when the player's region CHANGES from the one it cached (net+0x1ec); the wrapper's manager is
+	  // *(w+0x20) (when *(w+0x30)) or w+8, and a manager that became the active one after the session still has the -1 of
+	  // its constructor (@0x66c4a3) while the region did not change. So: when the active manager's region differs from
+	  // the player's, the game's own FUN_0067ad60 sets it (it also clears that manager's own sign state, as the game does).
+		const uint64_t w   = reinterpret_cast<uint64_t(KYTY_SYSV_ABI*)()>(kEb + 0x67eb70)();
+		uint64_t       lv2 = w != 0 ? Rd64(w + 0x20) : 0;
+		if (w != 0 && (lv2 == 0 || Rd8(w + 0x30) == 0)) lv2 = w + 8;
+		const uint64_t mgr   = lv2 != 0 ? Rd64(lv2 + 8) : 0;
+		const uint64_t world = Rd64(kEb + 0x27cf378);
+		const uint64_t chr   = world != 0 ? Rd64(world + 0x258) : 0;
+		if (mgr != 0 && chr != 0 && Rd8(lv2 + 0x12) == 1) {
+			const int region = static_cast<int>(Rd32(chr + 0x674));
+			const int have   = static_cast<int>(Rd32(mgr + 0x26c));
+			if (region != -1 && have != region && Rd8(mgr + 0x11c) == 0 && g_net_state.load() != 6) {
+				reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t, int)>(kEb + 0x67ad60)(lv2, region);
+				std::printf("[invocar] gestor de senales sin zona (%d): puesta la del jugador %d (FUN_0067ad60), ya puede invocar y ser invocado\n", have, region);
+				std::fflush(stdout);
+			}
+		}
+	}
 	{ // (salir1)
 		const uint64_t net = Rd64(kEb + 0x282aa30);
 		const int      st  = net != 0 ? static_cast<int>(Rd32(net + 0x74)) : 0;
