@@ -259,13 +259,17 @@ struct Settings {
 	float       rumble_gain = 4.0f;
 	float       volume = 100.0f; // [volumen-general] volumen_general: 50-300 %, 100 = as the game mixes it
 	// [Multijugador] (online5) multijugador=1: the online (messages, stains, ghosts, co-op, invasions) through our server
-	bool        multiplayer = false;
+	// (online-def) On by default for new players (no settings.ini, as the release zip ships): an explicit multijugador=0
+	// saved in settings.ini still wins. Server down: the game plays offline as before (ds-main.cpp, ReachableServer).
+	bool        multiplayer = true;
 	bool        randomizer = false;    // (rando1) randomizer=1: offline, "Trofeos Randomizer" (KYTY_DS_RANDOMIZER)
 	bool        randomizer_cross = true;  // (rando20) KYTY_DS_RANDOMIZER_CROSS=1; (rando30) encendido por defecto, clave randomizer_mundos
 	int         randomizer_difficulty = 2; // (rando27) randomizer_dificultad: 1 facil, 2 intermedio, 3 dificil (KYTY_DS_RANDOMIZER_DIFICULTAD)
 	int         randomizer_seed = 0;   // (rando1) randomizer_semilla: the same seed, the same draw (0: a new one each launch)
 	bool        no_cheats = false; // (stats1) sin_trucos=1: "Deshabilitar trucos y mejoras" (F2: no Trucos / Armas y objetos, every cheat forced off)
-	std::string online_server = "127.0.0.1"; // the server's address (127.0.0.1: this PC is the host; friends: its public IP)
+	// (online-def) The public server by default: "127.0.0.1" made every new player a host (ds-main.cpp started a server on
+	// his PC and the game joined it, alone). 127.0.0.1 saved in settings.ini (the owner's PC) keeps its own server.
+	std::string online_server = "bloodbornetdj67.duckdns.org"; // = Port::Online::kPublicServer (ds-online.h)
 	std::string online_name;                 // the account (F2 / launcher: "Crear cuenta")
 	std::string online_password;
 	bool        online_pending = false; // (cuenta-auto) multijugador_cuenta_pendiente=1: name + password chosen at JUGAR, not created on the server yet (it did not answer): created in the background

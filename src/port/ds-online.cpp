@@ -52,6 +52,8 @@ namespace Port::Online {
 // (sin-online) Build sin el servidor online: solo cascarones. Sin sockets a la escucha, sin reglas de firewall, sin
 // arranque con Windows, sin WinHTTP. Para una prueba A/B de antivirus: este .exe no contiene el codigo de red.
 std::string ServerHost() { return "127.0.0.1"; }
+std::string ReachableServer(int /*max_age_s*/) { return {}; } // (online-def) sin online: siempre offline
+void        PrefetchServer() {}
 bool        IsServerCommand(int /*argc*/, char* /*argv*/[]) { return false; }
 int         ServerMain(int /*argc*/, char* /*argv*/[]) { return 0; }
 bool        EnsureHost(int /*port*/) { return false; }
@@ -90,9 +92,58 @@ bool        Invoke(const std::string& /*host_port*/, const std::string& /*name*/
 } // namespace Port::Online
 #else // real online implementation below
 
-std::string ServerHost() { // (online10)
-	std::string info;
-	return Probe("127.0.0.1:" + std::to_string(kDefaultPort), &info) ? std::string("127.0.0.1") : std::string(kPublicServer);
+// (online-def) Which server answers: this PC's own (the owner, 127.0.0.1) or the public one; "" when neither does.
+// Both probes at the same time (worst case one Probe timeout, ~3 s, not two in a row), on a worker thread; the answer is
+// kept: callers within max_age_s get it at once, an older one is probed again. PrefetchServer starts that probe in the
+// background (process start, JUGAR) so the launch and the account box do not wait for it.
+namespace {
+std::mutex                            g_res_m;
+std::condition_variable               g_res_cv;
+bool                                  g_res_busy = false, g_res_have = false;
+std::string                           g_res_host;
+std::chrono::steady_clock::time_point g_res_at {};
+void ResolveNow() {
+	std::string local_ok, public_ok;
+	std::thread pub([&public_ok] {
+		if (Probe(std::string(kPublicServer) + ":" + std::to_string(kDefaultPort), nullptr)) public_ok = kPublicServer;
+	});
+	if (Probe("127.0.0.1:" + std::to_string(kDefaultPort), nullptr)) local_ok = "127.0.0.1";
+	pub.join();
+	const std::string host = !local_ok.empty() ? local_ok : public_ok;
+	std::printf("[online] servidor: %s\n", host.empty() ? "no responde (se juega offline)" : host.c_str());
+	std::fflush(stdout);
+	std::lock_guard lock(g_res_m);
+	g_res_host = host;
+	g_res_have = true;
+	g_res_at   = std::chrono::steady_clock::now();
+	g_res_busy = false;
+	g_res_cv.notify_all();
+}
+bool Fresh(int max_age_s) { // (g_res_m held)
+	return g_res_have && std::chrono::steady_clock::now() - g_res_at <= std::chrono::seconds(max_age_s);
+}
+} // namespace
+void PrefetchServer() {
+	{
+		std::lock_guard lock(g_res_m);
+		if (g_res_busy || Fresh(20)) return;
+		g_res_busy = true;
+	}
+	std::thread(ResolveNow).detach();
+}
+std::string ReachableServer(int max_age_s) {
+	std::unique_lock lock(g_res_m);
+	if (Fresh(max_age_s)) return g_res_host;
+	if (!g_res_busy) {
+		g_res_busy = true;
+		std::thread(ResolveNow).detach();
+	}
+	g_res_cv.wait(lock, [] { return !g_res_busy; });
+	return g_res_host;
+}
+std::string ServerHost() { // (online10) this PC's server or the public one (cached, online-def)
+	const std::string host = ReachableServer(30);
+	return host.empty() ? std::string(kPublicServer) : host;
 }
 #include "port/ds-online-core.inc"
 

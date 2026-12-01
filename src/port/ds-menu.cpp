@@ -3941,6 +3941,7 @@ void Draw(float width, float height) {
 					g_status = "Esa carpeta no tiene eboot.bin ni sce_sys: elige la carpeta del juego volcado.";
 				}
 			}
+			if (ok && s.multiplayer) Port::Online::PrefetchServer(); // (online-def) the server's answer ready for the box and the launch
 			if (ok && Multiplayer::NeedAccount()) { // (cuenta-auto) no online account yet: the name first (the box plays)
 				Save();
 				Multiplayer::OpenAccountDialog();
@@ -7147,6 +7148,7 @@ void DrawLauncher(float width, float height) {
 					g_show_settings = true;
 				}
 			}
+			if (ok && s.multiplayer) Port::Online::PrefetchServer(); // (online-def) the server's answer ready for the box and the launch
 			if (ok && Multiplayer::NeedAccount()) { // (cuenta-auto) no online account yet: the name first (the box plays)
 				Save();
 				Multiplayer::OpenAccountDialog();
@@ -10825,9 +10827,11 @@ bool AccountDialog() {
 				}
 				std::thread([name] {
 					const std::string pass = RandomPassword();
-					const std::string host = On::ServerHost(); // (online10) this PC's server or the public one
+					// (online10) this PC's server or the public one. (online-def) None answering (probed in the background
+					// since the start / JUGAR): no 4 s register attempt, the name is kept and created later (pending).
+					const std::string host = On::ReachableServer(60);
 					std::string       err;
-					const auto        r = On::RegisterAccount(host, name, pass, &err);
+					const auto        r = host.empty() ? On::kRegNoAnswer : On::RegisterAccount(host, name, pass, &err);
 					{
 						std::lock_guard lock(Acc::m);
 						Acc::ask_code     = r;

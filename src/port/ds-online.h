@@ -12,8 +12,12 @@ constexpr int kAccountPort = 31413; // TCP: accounts (register / login)
 constexpr int kRelayPort   = 3758;  // UDP: the P2P relay
 // (online10) Everyone uses the same server: the owner's PC through DuckDNS (always its current public IP).
 constexpr const char* kPublicServer = "bloodbornetdj67.duckdns.org";
-// 127.0.0.1 when this PC runs the server (the owner: no router loop), else kPublicServer. Blocking up to ~3 s.
+// 127.0.0.1 when this PC runs the server (the owner: no router loop), else kPublicServer. Blocking up to ~3 s (cached 30 s).
 std::string ServerHost();
+// (online-def) The server that answers: "127.0.0.1" (this PC's), kPublicServer, or "" (none: play offline). Both probed
+// at once (~3 s at worst), the answer kept; one younger than max_age_s comes back at once. PrefetchServer: in the background.
+std::string ReachableServer(int max_age_s);
+void        PrefetchServer();
 
 bool IsServerCommand(int argc, char* argv[]); // --servidor [port]
 int  ServerMain(int argc, char* argv[]);      // the server process (tray icon); returns at "Cerrar el servidor"
