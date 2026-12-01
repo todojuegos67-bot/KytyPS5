@@ -6690,10 +6690,13 @@ void DrawLauncher(float width, float height) {
 		{
 			float widest = 0;
 			for (const char* s: krow_text) widest = std::max(widest, kf->CalcTextSizeA(std::round(U(13)), FLT_MAX, 0.0f, s).x);
-			const float room = width * 0.30f; // the right third's free space
-			const float need = widest + U(13) * 3.0f + U(30);
-			if (need > room) kscale = std::max(0.6f, room / need);
+			// (lanzador-der2) only in the free gap LEFT of the launcher's column (px: its left edge; the options panel
+			// and the buttons live in it): never over it. Shrunk to fit (down to 60 %); if not even that fits, hidden.
+			const float room = std::max(0.0f, px - U(18) - margin);
+			const float need = std::max(widest + U(13) * 3.0f + U(30), U(300));
+			if (need > room) kscale = room / need;
 		}
+		const bool keys_fit = kscale >= 0.6f;
 		const float  ksize = std::max(10.0f, std::round(U(12) * kscale));   // the key's letters
 		const float  tsize = std::max(10.0f, std::round(U(13) * kscale));   // the text
 		const float  kh    = std::round(ksize + U(7) * kscale);             // the cap's height (compact)
@@ -6706,8 +6709,8 @@ void DrawLauncher(float width, float height) {
 			const ImVec2 kts = kf->CalcTextSizeA(ksize, FLT_MAX, 0.0f, key);
 			const ImVec2 tts = kf->CalcTextSizeA(tsize, FLT_MAX, 0.0f, text);
 			const float  kw  = std::round(std::max(kh * 1.25f, kf->CalcTextSizeA(ksize, FLT_MAX, 0.0f, "F3").x + U(12)));
-			// (lanzador-der1) right edge of the window; every plate the same width: the caps in one column on the left
-			const float  rx  = std::floor(width - margin);
+			// (lanzador-der2) right-aligned to the launcher column's left edge; every plate the same width
+			const float  rx  = std::floor(px - U(18));
 			const float  tx  = std::floor(rx - text_w);
 			const ImVec2 k0 {std::floor(tx - gap - kw), y}, k1 {k0.x + kw, y + kh};
 			// The backing: a dark plate behind the cap and the text, feathered in three steps.
@@ -6740,12 +6743,13 @@ void DrawLauncher(float width, float height) {
 			fg->AddText(kf, tsize, tat, IM_COL32(252, 246, 232, 255), text);
 			y += kh + std::round(U(7) * kscale);
 		};
-		key_row("F1", krow_text[0], 0.0f);
-		key_row("F2", krow_text[1], 1.6f);
-		key_row("F3", krow_text[2], 3.2f); // (teclas3) the F3 summon list
-		// (ranking1, lanzador-der1) The online level's top 5 under the keys, at the right edge, the same scale.
-		(void)px;
-		Nivel::DrawRanking(fg, kf, std::floor(width - margin), y + U(6), U(1) * kscale);
+		if (keys_fit) {
+			key_row("F1", krow_text[0], 0.0f);
+			key_row("F2", krow_text[1], 1.6f);
+			key_row("F3", krow_text[2], 3.2f); // (teclas3) the F3 summon list
+			// (ranking1, lanzador-der2) The online level's top 5 under the keys, beside the column, the same scale.
+			Nivel::DrawRanking(fg, kf, std::floor(px - U(18)), y + U(6), U(1) * kscale);
+		}
 	}
 
 	auto& io = ImGui::GetIO();
