@@ -25,8 +25,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -1731,6 +1733,13 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 	Common::File file;
 	if (!file.Open(Common::PathFromUtf8(host_path), Common::File::Mode::Read)) {
 		LOGF("\tAPR read missing host file: %s\n", host_path.c_str());
+		// (upstream dfeac9cb: in the run log too, the first few; a game whose file reads fail waits on its loading screen,
+		// issue #249.)
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+			std::printf("APR: the game's file %s could not be opened\n", host_path.c_str());
+			std::fflush(stdout);
+		}
 		return LibKernel::KERNEL_ERROR_ENOENT;
 	}
 	opening = Clock::now() - start;
