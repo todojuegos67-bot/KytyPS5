@@ -30,9 +30,14 @@ namespace NieblaMulti {
 
 inline bool On() {
 	static const bool on = [] {
-		const char* a = std::getenv("KYTY_ONLINE");
-		const char* b = std::getenv("KYTY_INVOCAR");
-		return a != nullptr && a[0] == '1' && b != nullptr && b[0] == '1';
+		const char* a  = std::getenv("KYTY_ONLINE");
+		const char* b  = std::getenv("KYTY_INVOCAR");
+		const bool  ok = a != nullptr && a[0] == '1' && b != nullptr && b[0] == '1';
+		// (niebla2) said once, at the first file read: whether the walls will be opened at all
+		std::printf("[niebla] %s (KYTY_ONLINE=%s, KYTY_INVOCAR=%s): scripts de mapa leidos por read/pread y por AMPR\n",
+		            ok ? "activo" : "apagado", a != nullptr ? a : "-", b != nullptr ? b : "-");
+		std::fflush(stdout);
+		return ok;
 	}();
 	return on;
 }
@@ -91,11 +96,13 @@ inline void Apply(const std::string& path, int64_t offset, void* buf, uint32_t g
 		if (it == plans.end()) {
 			std::ifstream f(path, std::ios::binary);
 			std::string   data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+			if (data.empty() && offset == 0) data.assign(static_cast<const char*>(buf), got); // (niebla2) not a plain file
+			                                                                                   // (a packed one): the read itself
 			std::string   events = " ";
 			it = plans.emplace(path, Plan(data, &events)).first;
 			const auto slash = path.find_last_of("/\\");
-			std::printf("[niebla] %s: %zu muros de luz solo-anfitrion pasan a anfitrion e invitados (eventos%s)\n",
-			            (slash == std::string::npos ? path : path.substr(slash + 1)).c_str(), it->second.size(),
+			std::printf("[niebla] script %s (%zu bytes): %zu muros de luz solo-anfitrion pasan a anfitrion e invitados (eventos%s)\n",
+			            (slash == std::string::npos ? path : path.substr(slash + 1)).c_str(), data.size(), it->second.size(),
 			            it->second.empty() ? " ninguno" : events.c_str());
 			std::fflush(stdout);
 		}
