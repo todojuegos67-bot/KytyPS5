@@ -332,19 +332,21 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	                        : forced_spill || cpu_address != 0 ? "emu:buffer del juego en RAM-GPU"
 	                                                         : "emu:buffer GPU del emulador";
 	RamDueno::VkLabel ram_dueno(ram_label);
-	// (ANILLO-REBAR, KYTY_ANILLO_REBAR=1; off by default until measured) The image upload ring (Upload, >= 256 MiB, CPU
+	// (ANILLO-REBAR, KYTY_ANILLO_REBAR, on by default; =0 off) The image upload ring (Upload, >= 256 MiB, CPU
 	// writes only, sequentially) in video memory the CPU can write (ReBAR: DEVICE_LOCAL|HOST_VISIBLE) instead of system
 	// RAM: the game's bytes go straight to VRAM, without the 768 MiB copy in the process's RAM ([ram-emu] 0x8261000000
 	// 768/768, log 20261201-071405) and the GPU's copy reads VRAM instead of PCIe. Without ReBAR room VMA falls back.
 	static const bool anillo_rebar = [] {
+		// (ram-dueno3) On by default (log 20261201-083444: ring in ReBAR, process private RAM 11.47 -> 10.76 GB,
+		// frames 15.9 ms, max 21, no spikes); =0 puts it back in RAM. Without ReBAR room it falls back to RAM.
 		const char* v = std::getenv("KYTY_ANILLO_REBAR");
-		const bool  on = v != nullptr && v[0] == '1';
+		const bool  on = v == nullptr || v[0] != '0';
 		std::printf("[anillo-rebar] KYTY_ANILLO_REBAR=%d: anillo de subida de imagenes en %s\n", on ? 1 : 0,
 		            on ? "VRAM escribible por la CPU (ReBAR), fuera de la RAM" : "RAM del sistema (como antes)");
 		std::fflush(stdout);
 		return on;
 	}();
-	const bool rebar_ring = anillo_rebar && usage == MemoryUsage::Upload && size >= (uint64_t {256} << 20u);
+	const bool rebar_ring = anillo_rebar && !graphics.small_video_memory && usage == MemoryUsage::Upload && size >= (uint64_t {256} << 20u);
 	if (rebar_ring) {
 		allocation_info.usage         = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 		allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;

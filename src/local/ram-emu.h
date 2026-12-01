@@ -136,6 +136,22 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 	if (!query(host_samples, true) || !query(guest_samples, false)) return;
 	uint64_t host_ram = 0, host_commit = 0, heap_ram = 0, exec_ram = 0, small_ram = 0, mid_ram = 0, big_ram = 0;
 	uint64_t small_n = 0, mid_n = 0, big_n = 0;
+	// (ram-dueno3) Owner of every allocation once; ReBAR views (video memory) out of the emulator's RAM; the 1-64 MiB
+	// class summed by owner.
+	std::vector<const char*> owners(allocs.size(), nullptr);
+	uint64_t                 rebar_ram = 0;
+	std::unordered_map<const char*, uint64_t> mid_by_owner;
+	for (size_t i = 0; i < allocs.size(); i++)
+		if (!allocs[i].heap && !allocs[i].exec) owners[i] = RamDueno::FindRange(allocs[i].base, allocs[i].commit);
+	for (size_t i = 0; i < allocs.size(); i++) {
+		auto& a = allocs[i];
+		if (RamDueno::IsVram(owners[i])) {
+			rebar_ram += a.ram;
+			a.ram = 0;
+			continue;
+		}
+		if (!a.heap && !a.exec && a.commit >= (uint64_t {1} << 20u) && a.commit < (uint64_t {64} << 20u)) mid_by_owner[owners[i]] += a.ram;
+	}
 	for (const auto& a: allocs) {
 		host_ram += a.ram;
 		host_commit += a.commit;
@@ -153,7 +169,7 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 	std::partial_sort(top.begin(), top.begin() + static_cast<std::ptrdiff_t>(k), top.end(),
 	                  [&](uint32_t x, uint32_t y) { return allocs[x].ram > allocs[y].ram; });
 	constexpr double MiB = 1024.0 * 1024.0;
-	char             text[2400];
+	char             text[3200];
 	int              used = std::snprintf(
         text, sizeof(text),
         "[ram-emu] 5 s, MiB en RAM (commit): juego %.0f (%.0f) | EMULADOR %.0f (%.0f) = monton C++ %.0f + codigo JIT/ejecutable %.0f "
@@ -169,10 +185,20 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 		const Alloc&   a    = allocs[top[i]];
 		const auto     prev = last_ram->find(a.base);
 		const long long d   = prev == last_ram->end() ? 0 : (static_cast<long long>(a.ram) - static_cast<long long>(prev->second)) / (1 << 20);
-		const char* owner = a.heap ? "monton" : a.exec ? "exec" : RamDueno::FindRange(a.base, a.commit);
+		const char* owner = a.heap ? "monton" : a.exec ? "exec" : owners[top[i]];
 		used += std::snprintf(text + used, sizeof(text) - used, " 0x%llx=%.0f/%.0f[%s]%s%+lld", static_cast<unsigned long long>(a.base),
 		                      a.ram / MiB, a.commit / MiB, owner != nullptr ? owner : "desconocido (driver?)",
 		                      prev == last_ram->end() ? "(nuevo)" : "", d);
+	}
+	used += std::snprintf(text + used, sizeof(text) - used, "; ReBAR mapeado (VRAM, no RAM, fuera del total) %.0f; 1-64 MiB por dueno:",
+	                      rebar_ram / MiB);
+	{
+		std::vector<std::pair<uint64_t, const char*>> mids;
+		for (const auto& [o, r]: mid_by_owner) mids.emplace_back(r, o);
+		std::sort(mids.begin(), mids.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+		for (size_t i = 0; i < mids.size() && i < 6 && used > 0 && used < static_cast<int>(sizeof(text)) - 96; i++)
+			used += std::snprintf(text + used, sizeof(text) - used, " %s %.0f", mids[i].second != nullptr ? mids[i].second : "desconocido",
+			                      mids[i].first / MiB);
 	}
 	last_ram->swap(now);
 	std::printf("%s; %zu+%zu muestras, %.1f ms\n", text, host_samples.size(), guest_samples.size(),
