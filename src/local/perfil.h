@@ -146,10 +146,39 @@ inline const Module* FindModule(uint64_t a) {
 	Modules().push_back({base, end, std::move(name)});
 	return &Modules().back();
 }
+// (perfil) The nearest export at or below `a` in a DLL (ntdll, KERNELBASE...: "NtWaitForAlertByThreadId+0x14"), from its
+// export table; empty if none (the exe: use its .map).
+inline std::string ExportOf(const Module& m, uint64_t a) {
+	const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m.base);
+	if (dos->e_magic != IMAGE_DOS_SIGNATURE) return {};
+	const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(m.base + static_cast<uint64_t>(dos->e_lfanew));
+	if (nt->Signature != IMAGE_NT_SIGNATURE) return {};
+	const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+	if (dir.VirtualAddress == 0 || dir.Size == 0) return {};
+	const auto* ex    = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(m.base + dir.VirtualAddress);
+	const auto* funcs = reinterpret_cast<const DWORD*>(m.base + ex->AddressOfFunctions);
+	const auto* names = reinterpret_cast<const DWORD*>(m.base + ex->AddressOfNames);
+	const auto* ords  = reinterpret_cast<const WORD*>(m.base + ex->AddressOfNameOrdinals);
+	const uint64_t rva = a - m.base;
+	uint64_t       best = 0;
+	const char*    name = nullptr;
+	for (DWORD i = 0; i < ex->NumberOfNames; ++i) {
+		const uint64_t f = funcs[ords[i]];
+		if (f <= rva && f > best && (f < dir.VirtualAddress || f >= dir.VirtualAddress + dir.Size)) {
+			best = f;
+			name = reinterpret_cast<const char*>(m.base + names[i]);
+		}
+	}
+	if (name == nullptr || rva - best > 0x10000) return {};
+	char buf[160];
+	std::snprintf(buf, sizeof(buf), "(%s+0x%llx)", name, static_cast<unsigned long long>(rva - best));
+	return buf;
+}
 inline std::string Name(uint64_t a) {
 	char buf[96];
 	if (const Module* m = FindModule(a)) {
 		std::snprintf(buf, sizeof(buf), "%s+0x%llx", m->name.c_str(), static_cast<unsigned long long>(a - m->base));
+		if (m->name != "exe") return buf + ExportOf(*m, a);
 	} else {
 		std::snprintf(buf, sizeof(buf), "?0x%llx", static_cast<unsigned long long>(a));
 	}
