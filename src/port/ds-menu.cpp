@@ -5099,7 +5099,7 @@ void LauncherPerformance(Settings& s) {
 	LCheckRow("CPU vieja (4 núcleos / 8 hilos)", s.sim_cpu_vieja,
 	          "Solo para pruebas: el juego usa 4 núcleos físicos (8 hilos) del CCD sin 3D V-Cache y corre más lento (EcoQoS y el 70 % del tiempo de CPU, ajustable con KYTY_SIM_CPU_VIEJA_PCT en extra=), como una CPU vieja. Manda sobre \"CPU simulada\". Se aplica al iniciar el juego.");
 	LChoice("RAM simulada", kSimRam, kSimRamCount, s.sim_ram,
-	        "RAM total del PC simulado: el resto de tu RAM queda apartada y bloqueada mientras juegas (se libera al cerrar).");
+	        "Simula de verdad un PC con esa RAM: el juego tiene como tope la RAM que le quedaría allí (16 GB: 7,1 GB; 8 GB: 3,5 GB; calibrado con un PC real de 16 GB) y, al pasarse, Windows pagina su memoria al disco como en ese PC. El resto de tu RAM se aparta y bloquea mientras juegas (se libera al cerrar). La VRAM no cambia.");
 	// (11-14) Pruebas: la gráfica limitada a 8 GB de memoria de vídeo (KYTY_SIMULATE_VRAM_MB=8192).
 	if (LCheckRow("Simular gráfica de 8 GB (pruebas)", s.simulate_vram8,
 	              "Solo para pruebas: el juego usa como mucho 8 GB de memoria de vídeo, como en una gráfica de 8 GB, aunque la tuya tenga más. Se aplica al iniciar el juego.") &&

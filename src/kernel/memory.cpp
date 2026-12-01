@@ -8046,9 +8046,8 @@ static void Init() {
 	g_budget       = (mb != nullptr && *mb != 0 ? std::strtoull(mb, nullptr, 10) : 6144ull) << 20u;
 	SIZE_T wmin = 0, wmax = 0;
 	GetProcessWorkingSetSize(GetCurrentProcess(), &wmin, &wmax);
-	const BOOL ok = SetProcessWorkingSetSizeEx(GetCurrentProcess(), wmin + g_budget + (256ull << 20u),
-	                                           std::max<SIZE_T>(wmax, wmin + g_budget + (1024ull << 20u)),
-	                                           QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+	const BOOL ok = LocalPlatform::SetWorkingSetLimits(wmin + g_budget + (256ull << 20u), std::max<SIZE_T>(wmax, wmin + g_budget + (1024ull << 20u)),
+	                                                  QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE) ? TRUE : FALSE; // (sim-ram5)
 	std::printf("Pin watched pages: on, up to %llu MiB locked (working set minimum %s; KYTY_PIN_WATCHED=1 turns it on)\n",
 	            static_cast<unsigned long long>(g_budget >> 20u), ok ? "raised" : "NOT raised");
 	std::fflush(stdout);

@@ -2443,6 +2443,99 @@ void RegisterRamBallastBlock(uint64_t base) {
 	g_ram_ballast_blocks[i].store(base, std::memory_order_relaxed);
 	g_ram_ballast_block_count.store(i + 1, std::memory_order_release);
 }
+void UnregisterRamBallastBlock(uint64_t base) {
+	const uint32_t n = g_ram_ballast_block_count.load(std::memory_order_acquire);
+	for (uint32_t i = 0; i < n; i++) {
+		uint64_t expected = base;
+		if (g_ram_ballast_blocks[i].compare_exchange_strong(expected, 0, std::memory_order_relaxed)) return;
+	}
+}
+
+// (sim-ram5) The simulated PC's working set limits (local-platform.h SetWorkingSetLimits).
+static std::atomic<uint64_t> g_sim_total {0}, g_sim_base_cap {0}, g_sim_hard_min {0};
+static uint64_t              g_sim_game_min = 0;          // the last minimum asked (game's terms), under g_sim_mutex
+static DWORD                 g_sim_min_flag = QUOTA_LIMITS_HARDWS_MIN_DISABLE;
+static std::mutex            g_sim_mutex;
+static std::atomic<uint32_t> g_sim_refusals {0};
+
+uint64_t SimRamCap() {
+	const uint64_t base = g_sim_base_cap.load(std::memory_order_relaxed);
+	if (base == 0) return 0;
+	const uint64_t hard = g_sim_hard_min.load(std::memory_order_relaxed);
+	return hard != 0 ? std::max<uint64_t>(base, hard + (uint64_t {256} << 20u)) : base;
+}
+uint64_t SimRamHardMin() { return g_sim_hard_min.load(std::memory_order_relaxed); }
+
+static BOOL SimApplyLocked(uint64_t game_min, uint64_t game_max, DWORD min_flag) {
+	const uint64_t ballast = g_ram_ballast_bytes.load(std::memory_order_relaxed);
+	if (game_max < (uint64_t {64} << 20u)) game_max = uint64_t {64} << 20u;
+	if (game_min + (uint64_t {16} << 20u) > game_max) game_min = game_max - (uint64_t {16} << 20u);
+	if (game_min < (uint64_t {1} << 20u)) game_min = uint64_t {1} << 20u;
+	// (VirtualLock keeps a little under the minimum: 64 MiB more for the ballast's locked pages.)
+	if (ballast != 0) {
+		game_min += uint64_t {64} << 20u;
+		game_max = std::max(game_max, game_min + (uint64_t {16} << 20u));
+	}
+	return SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(game_min + ballast), static_cast<SIZE_T>(game_max + ballast),
+	                                  QUOTA_LIMITS_HARDWS_MAX_ENABLE | min_flag);
+}
+
+bool SetWorkingSetLimits(uint64_t minimum, uint64_t maximum, uint32_t flags) {
+	if (g_sim_base_cap.load(std::memory_order_acquire) == 0)
+		return SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(minimum), static_cast<SIZE_T>(maximum), flags) != 0;
+	std::lock_guard lock(g_sim_mutex);
+	const bool  hard_min = (flags & QUOTA_LIMITS_HARDWS_MIN_ENABLE) != 0;
+	const DWORD min_flag = hard_min ? QUOTA_LIMITS_HARDWS_MIN_ENABLE
+	                                : ((flags & QUOTA_LIMITS_HARDWS_MIN_DISABLE) != 0 ? QUOTA_LIMITS_HARDWS_MIN_DISABLE : g_sim_min_flag);
+	// The simulated PC's Windows refuses a hard minimum it could not keep (its RAM less 4 GiB for itself): as there.
+	const uint64_t total = g_sim_total.load(std::memory_order_relaxed);
+	if (hard_min && minimum + (uint64_t {4} << 30u) > total) {
+		if (g_sim_refusals.fetch_add(1, std::memory_order_relaxed) < 8) {
+			std::printf("[sim-ram] minimo en RAM de %llu MiB rechazado: un PC de %llu MiB no lo da (como alli)\n",
+			            static_cast<unsigned long long>(minimum >> 20u), static_cast<unsigned long long>(total >> 20u));
+			std::fflush(stdout);
+		}
+		SetLastError(ERROR_NO_SYSTEM_RESOURCES);
+		return false;
+	}
+	const uint64_t old_hard = g_sim_hard_min.load(std::memory_order_relaxed);
+	g_sim_hard_min.store(min_flag == QUOTA_LIMITS_HARDWS_MIN_ENABLE ? minimum : 0, std::memory_order_relaxed);
+	const uint64_t cap = SimRamCap();
+	// The hard maximum always stays: a caller's soft maximum becomes the simulated PC's cap, a hard one (a trim) at most it.
+	const uint64_t game_max = (flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE) != 0 ? std::min(maximum, cap) : cap;
+	const BOOL     ok       = SimApplyLocked(minimum, game_max, min_flag);
+	if (ok != 0) {
+		g_sim_game_min = minimum;
+		g_sim_min_flag = min_flag;
+	} else {
+		g_sim_hard_min.store(old_hard, std::memory_order_relaxed);
+	}
+	return ok != 0;
+}
+
+bool SimRamReapply() {
+	if (g_sim_base_cap.load(std::memory_order_acquire) == 0) return false;
+	std::lock_guard lock(g_sim_mutex);
+	return SimApplyLocked(g_sim_game_min, SimRamCap(), g_sim_min_flag) != 0;
+}
+
+void SimRamInstall(uint64_t sim_total, uint64_t base_cap) {
+	if (sim_total == 0 || base_cap == 0) return;
+	{
+		std::lock_guard lock(g_sim_mutex);
+		SIZE_T wmin = 0, wmax = 0;
+		DWORD  flags = 0;
+		GetProcessWorkingSetSizeEx(GetCurrentProcess(), &wmin, &wmax, &flags);
+		const uint64_t ballast = g_ram_ballast_bytes.load(std::memory_order_relaxed);
+		g_sim_game_min = wmin > ballast ? wmin - ballast : (uint64_t {1} << 20u);
+		g_sim_min_flag = (flags & QUOTA_LIMITS_HARDWS_MIN_ENABLE) != 0 ? QUOTA_LIMITS_HARDWS_MIN_ENABLE : QUOTA_LIMITS_HARDWS_MIN_DISABLE;
+		g_sim_hard_min.store(g_sim_min_flag == QUOTA_LIMITS_HARDWS_MIN_ENABLE ? g_sim_game_min : 0, std::memory_order_relaxed);
+		g_sim_total.store(sim_total, std::memory_order_relaxed);
+		g_sim_base_cap.store(base_cap, std::memory_order_release);
+	}
+	SimRamReapply();
+}
+
 bool IsRamBallast(uint64_t allocation_base) {
 	const uint32_t n = g_ram_ballast_block_count.load(std::memory_order_acquire);
 	for (uint32_t i = 0; i < n; i++)
@@ -3009,8 +3102,7 @@ void KeepResident() {
 			const SIZE_T minimum = static_cast<SIZE_T>(kept << 20u);
 			// (The maximum soft: the process may grow past it; the minimum hard: Windows keeps that much in RAM.)
 			const SIZE_T maximum = minimum + (SIZE_T {512} << 20u);
-			ok = SetProcessWorkingSetSizeEx(GetCurrentProcess(), minimum, maximum,
-			                                QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE) != 0;
+			ok = SetWorkingSetLimits(minimum, maximum, QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE); // (sim-ram5)
 			if (ok) break;
 		}
 		if (ok) g_resident_kept_mb.store(kept, std::memory_order_relaxed);
@@ -3149,10 +3241,8 @@ bool TrimWorkingSetTo(uint64_t target_bytes, uint64_t min_bytes) {
 		}
 		// Hard maximum: Windows trims down to it now, inside the quiet window. Then soft again at once, so that no
 		// page is taken out later while a guest view's protection changes (0x1A, local-platform.h).
-		const BOOL ok = SetProcessWorkingSetSizeEx(GetCurrentProcess(), minimum, maximum,
-		                                           QUOTA_LIMITS_HARDWS_MAX_ENABLE | min_flag);
-		SetProcessWorkingSetSizeEx(GetCurrentProcess(), minimum, maximum + (SIZE_T {512} << 20u),
-		                           QUOTA_LIMITS_HARDWS_MAX_DISABLE | min_flag);
+		const BOOL ok = SetWorkingSetLimits(minimum, maximum, QUOTA_LIMITS_HARDWS_MAX_ENABLE | min_flag) ? TRUE : FALSE; // (sim-ram5)
+		SetWorkingSetLimits(minimum, maximum + (SIZE_T {512} << 20u), QUOTA_LIMITS_HARDWS_MAX_DISABLE | min_flag);
 		g_cap_ok.store(ok != FALSE, std::memory_order_relaxed);
 	};
 	if (auto* runner = g_trim_runner.load(std::memory_order_acquire); runner != nullptr) runner(call);
@@ -3207,9 +3297,8 @@ void StartWorkingSetTrim() {
 					const uint64_t target = ws > floor + (512ull << 20u) ? ws - (512ull << 20u) : floor;
 					g_step_target.store(target, std::memory_order_relaxed);
 					run([] {
-						SetProcessWorkingSetSizeEx(GetCurrentProcess(), 1u << 20u,
-						                           static_cast<SIZE_T>(g_step_target.load(std::memory_order_relaxed)),
-						                           QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
+						SetWorkingSetLimits(1u << 20u, g_step_target.load(std::memory_order_relaxed),
+						                    QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE); // (sim-ram5)
 					});
 					std::this_thread::sleep_for(std::chrono::milliseconds(50));
 					const auto now = ProcessMemory().working_set;
@@ -3218,8 +3307,7 @@ void StartWorkingSetTrim() {
 				}
 				// (Soft again: the game grows back as it needs.)
 				// ((-1, -1) would empty it: the sizes the process started with.)
-				SetProcessWorkingSetSizeEx(GetCurrentProcess(), g_ws_min, g_ws_max,
-				                           QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
+				SetWorkingSetLimits(g_ws_min, g_ws_max, QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE); // (sim-ram5)
 				if (count < 8 || count % 16 == 0) {
 					std::printf("RAM trim: working set %llu -> %llu MiB\n", static_cast<unsigned long long>(before >> 20u),
 					            static_cast<unsigned long long>(ProcessMemory().working_set >> 20u));
@@ -3241,7 +3329,13 @@ uint64_t PhysicalMemory() {
 uint64_t AvailablePhysicalMemory() {
 	MEMORYSTATUSEX status {};
 	status.dwLength = sizeof(status);
-	return GlobalMemoryStatusEx(&status) != 0 ? status.ullAvailPhys : 0;
+	const uint64_t real = GlobalMemoryStatusEx(&status) != 0 ? status.ullAvailPhys : 0;
+	// (sim-ram5) The simulated PC: what is left under the game's cap (its RAM less Windows, the others and the game).
+	if (const uint64_t cap = SimRamCap(); cap != 0) {
+		const uint64_t ws = ProcessMemory().working_set;
+		return std::min(real, cap > ws ? cap - ws : 0);
+	}
+	return real;
 }
 
 void LogAddressSpace(const char* label, uint64_t begin, uint64_t end) {
@@ -3849,7 +3943,13 @@ void SetSimulationBallast(uint64_t) {}
 void SetRamBallast(uint64_t) {}
 uint64_t RamBallastBytes() { return 0; }
 void RegisterRamBallastBlock(uint64_t) {}
+void UnregisterRamBallastBlock(uint64_t) {}
 bool IsRamBallast(uint64_t) { return false; }
+bool SetWorkingSetLimits(uint64_t, uint64_t, uint32_t) { return false; }
+void SimRamInstall(uint64_t, uint64_t) {}
+uint64_t SimRamCap() { return 0; }
+uint64_t SimRamHardMin() { return 0; }
+bool SimRamReapply() { return false; }
 uint64_t SimulationBallast() { return 0; }
 bool MemoryTagsEnabled() { return false; }
 void MemoryTagAdd(int, int64_t, int64_t) {}
