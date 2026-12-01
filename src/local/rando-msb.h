@@ -3185,6 +3185,20 @@ inline bool BuildMezcla(const std::string& map, const std::filesystem::path& app
 	std::printf("[rando] mapa %s: mezcla: %zu sitios con otro enemigo de %zu, %zu de otros mundos (sitios, colision y grupos "
 	            "sin tocar; semilla %s)\n",
 	            map.c_str(), changed, sl.size(), xchanged, seed.c_str());
+	{ // (rando31) resumen por mundo: de que mundos salen los donantes de esta carga y cuantos donantes hay por mundo
+		std::set<std::string> worlds;
+		for (const auto& [ty, ds]: xt)
+			for (const auto& d: ds) worlds.insert(d.in->map.substr(0, 3));
+		std::string wl, tot;
+		for (const auto& w: worlds) wl += (wl.empty() ? "" : ",") + w;
+		if (MundosOn()) {
+			std::map<std::string, size_t> per;
+			for (const auto& in: Insts(app0)) per[in.map.substr(0, 3)]++;
+			for (const auto& [w, n]: per) tot += (tot.empty() ? "" : ", ") + w + "=" + std::to_string(n);
+		}
+		std::printf("[random] mundo %s: %zu sitios cambiados, pool de mundos {%s} (donantes posibles por mundo: %s)\n",
+		            Lower(map).substr(0, 3).c_str(), changed, wl.c_str(), tot.empty() ? "MUNDOS NO" : tot.c_str());
+	}
 	std::fflush(stdout);
 	msb_out->swap(msb2);
 	cgpr_out->swap(cg2);
@@ -3715,9 +3729,12 @@ inline RedirectEntry& EntryFor(const std::string& map, const std::filesystem::pa
 	bool built = false;
 	const bool scope = InScope(map); // (rando28) mundos 1-5
 	CurSeed().clear();
-	if (scope && MezclaOn()) built = BuildMezcla(map, app0, &msb, &cg, &finals);
-	else if (scope && FuertesOn()) built = BuildFuertes(map, app0, &msb, &cg);
+	if (scope && MezclaOn()) {
+		built = BuildMezcla(map, app0, &msb, &cg, &finals);
+		if (!built) std::printf("[random] mundo %s (%s): 0 sitios cambiados (mezcla no aplicada, ver lineas [rando] anteriores)\n", Lower(map).substr(0, 3).c_str(), map.c_str());
+	} else if (scope && FuertesOn()) built = BuildFuertes(map, app0, &msb, &cg);
 	else if (scope && CrossWorldsOn()) built = BuildCross3(map, app0, &msb, &cg);
+	else if (!scope && Enabled()) std::printf("[random] mapa %s fuera de alcance (Nexo/tutorial), original\n", map.c_str());
 	if (built && !DynVisualOn() && !FuertesOn() && Enabled()) ShuffleBytes(map, msb); // barajado de la fase 1 en la copia
 	const bool mezcla = built && MezclaOn();
 	if (DemonioOn() && map == "m02_00_00_00") {
