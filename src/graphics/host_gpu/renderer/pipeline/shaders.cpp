@@ -756,6 +756,10 @@ void ReportStaticStore() {
 static thread_local bool t_static_hit = false;
 // (ds-pc-port41) Why this thread's last pipeline was not made of the static store (its SLOW line names it).
 static thread_local const char* t_store_why = "";
+// (variantes-amd) A runtime variant's SLOW line names its driver key (XXH3 of the key bytes) and what the played store
+// had for it: the same VS/PS with another key in the next session = the driver's key is not stable across sessions
+// (AMD 5600X/RX 9060 XT log 20261130-024829: 2111 played pipelines held, 0 made of them, ~970 compiled every session).
+static thread_local char t_store_why_buf[160];
 
 bool LastPipelineFromStore() {
 	return t_static_hit;
@@ -935,6 +939,14 @@ static vk::Result CreatePipelineHandle(GraphicContext& graphics, PipelineCache::
 				t_store_why = held ? "static store: held, binaries not loadable" : "static store: not among the precompiled (runtime variant)";
 			}
 			if (played != nullptr) {
+				const bool played_held = played->Holds(key);
+				(played_held ? played->held_lookups : played->absent_lookups).fetch_add(1, std::memory_order_relaxed);
+				if (writer == nullptr && store != nullptr) {
+					std::snprintf(t_store_why_buf, sizeof(t_store_why_buf), "%s, key %016llx, played: %s", t_store_why,
+					              static_cast<unsigned long long>(XXH3_64bits(key.bytes.data(), key.size)),
+					              played_held ? "held" : "absent");
+					t_store_why = t_store_why_buf;
+				}
 				if (const auto binaries = played->Load(key); !binaries.binaries.empty()) {
 					if (made_of(binaries) == vk::Result::eSuccess) {
 						played->hits.fetch_add(1, std::memory_order_relaxed);

@@ -648,6 +648,14 @@ void PlayedPipelines::Report() const {
 	            static_cast<unsigned long long>(hits.load()), m_held, static_cast<unsigned long long>(refused.load()),
 	            static_cast<unsigned long long>(m_captured.load()), static_cast<unsigned long long>(m_saved.load()),
 	            static_cast<unsigned long long>(m_save_failures.load()), Capturing() ? "" : " (capture off: dictionary)");
+	// (variantes-amd) Held but not made = binaries not loadable; held 0 of many lookups with pipelines held = keys that
+	// change between sessions (the driver's), not missing pipelines.
+	const uint64_t held = held_lookups.load(), absent = absent_lookups.load();
+	std::printf("[variantes] claves buscadas en lo jugado: %llu encontradas (%llu de ellas no cargables), %llu ausentes, %zu "
+	            "guardadas%s\n",
+	            static_cast<unsigned long long>(held), static_cast<unsigned long long>(held > hits.load() + refused.load() ? held - hits.load() - refused.load() : 0),
+	            static_cast<unsigned long long>(absent), m_held,
+	            m_held >= 100 && absent >= 200 && held == 0 ? " - NINGUNA coincide: la clave del driver cambia entre sesiones" : "");
 	std::fflush(stdout);
 }
 

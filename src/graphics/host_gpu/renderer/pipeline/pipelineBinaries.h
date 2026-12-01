@@ -183,6 +183,13 @@ public:
 	void ReportChanged();
 
 	std::atomic<uint64_t> hits {0}, refused {0};
+	// (variantes-amd) Lookups whose key a played file holds / none does.
+	std::atomic<uint64_t> held_lookups {0}, absent_lookups {0};
+	[[nodiscard]] bool Holds(const PipelineBinaries::Key& key) const {
+		for (const auto& store: m_stores)
+			if (store->Holds(key)) return true;
+		return false;
+	}
 
 private:
 	PlayedPipelines() = default;
