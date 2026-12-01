@@ -1,3 +1,4 @@
+#include "local/cadena.h"
 #include "libs/agc.h"
 
 #include "common/assert.h"
@@ -1578,6 +1579,7 @@ int KYTY_SYSV_ABI AgcSuspendPoint() {
 	PRINT_NAME();
 
 	EXIT_IF(g_renderer == nullptr);
+	Cadena::Suspend(true);        // (cadena 2, KYTY_CADENA)
 	F0Measure::GameSuspend(true); // (f0: the game's frame ends; what follows is its wait for the emulator)
 	Juego3::GameSuspend(true);    // (juego3, KYTY_JUEGO3: the game thread's frame and its time off the CPU)
 	{
@@ -1586,6 +1588,7 @@ int KYTY_SYSV_ABI AgcSuspendPoint() {
 	}
 	Juego3::GameSuspend(false);    // (juego3)
 	F0Measure::GameSuspend(false); // (f0)
+	Cadena::Suspend(false);        // (cadena 2)
 
 	return OK;
 }
