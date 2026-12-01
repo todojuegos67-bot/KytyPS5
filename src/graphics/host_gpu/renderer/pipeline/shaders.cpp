@@ -228,8 +228,7 @@ static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descr
 // capture flag is never a cache hit: compiled); else compiled with its binaries kept.
 template <typename Info, typename Create>
 static vk::Result CapturePipelineBinaries(GraphicContext& graphics, PipelineCache::Pipeline& pipeline, Info info,
-                                          vk::PipelineCache driver_cache, const PipelineBinaries::Key& key,
-                                          Create create) {
+                                          const PipelineBinaries::Key& key, Create create) {
 	auto* writer = graphics.pipeline_binary_writer;
 	if (graphics.static_pipeline_cache != nullptr && graphics.pipeline_cache_control_enabled) {
 		auto lookup = info;
@@ -245,7 +244,9 @@ static vk::Result CapturePipelineBinaries(GraphicContext& graphics, PipelineCach
 	              vk::PipelineCreateFlagBits2KHR::eCaptureDataKHR;
 	flags.pNext       = info.pNext;
 	info.pNext        = &flags;
-	const auto result = create(driver_cache, info);
+	// (amd-played) In no pipeline cache: the capture flag takes none (VUID-vkCreateGraphicsPipelines-pNext-09617; upstream
+	// chenxiao07 bb30c96).
+	const auto result = create(nullptr, info);
 	if (result == vk::Result::eSuccess && !writer->Capture(key, pipeline.pipeline)) {
 		std::printf("Pipeline binaries: the driver gave none for a pipeline\n");
 	}
@@ -957,7 +958,7 @@ static vk::Result CreatePipelineHandle(GraphicContext& graphics, PipelineCache::
 				}
 			}
 			if (writer == nullptr && PipelineKeyLog()) LogPipelineKey("miss", key, original);
-			if (writer != nullptr) return CapturePipelineBinaries(graphics, pipeline, info, driver_cache, key, create);
+			if (writer != nullptr) return CapturePipelineBinaries(graphics, pipeline, info, key, create);
 		} else if (writer == nullptr && store != nullptr) {
 			g_binary_outcomes.Count(g_binary_outcomes.unasked);
 			t_store_why = "static store: no driver key";
@@ -1046,7 +1047,10 @@ static vk::Result CreatePipelineHandle(GraphicContext& graphics, PipelineCache::
 		flags.pNext       = info.pNext;
 		auto kept         = info;
 		kept.pNext        = &flags;
-		const auto result = create(driver_cache, kept);
+		// (amd-played) Created in no pipeline cache, as upstream (chenxiao07 bb30c96): a capture-flag pipeline must be given
+		// none (VUID-vkCreateGraphicsPipelines-pNext-09617): our only difference from upstream on this path; AMD log
+		// 20261130-024829: 2111 held, 0 made of them, ~970 compiled every session ([variantes] line says why).
+		const auto result = create(nullptr, kept);
 		if (result == vk::Result::eSuccess) played->Capture(key, pipeline.pipeline);
 		return result;
 	}
