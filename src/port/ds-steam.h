@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace Port::Steam {
 
@@ -15,6 +16,15 @@ namespace Port::Steam {
 // its own window. False (report says why) when it is not there or does not start: then AddToSteam below.
 bool RunAddToSteamScript(const std::filesystem::path& exe, std::string* report);
 bool AddToSteam(const std::filesystem::path& exe, std::string* report);
+
+// (steam-boton) The launcher's top "Añadir a Steam" button: Anadir-a-Steam.ps1 beside the exe (the same script as
+// Anadir-a-Steam.cmd) run hidden (powershell -NoProfile -ExecutionPolicy Bypass -File), its output read to say what it did.
+enum class ScriptResult { Added, AddedRestarted, AlreadyThere, NoSteam, NoUsers, Missing, Failed };
+// `detail`: the script's last line when it failed (or why it could not start).
+ScriptResult RunAddToSteamPs1(const std::filesystem::path& exe, std::string* detail);
+// steam.exe's own icon, taken from the user's Steam install (HKCU\Software\Valve\Steam SteamPath / SteamExe),
+// size x size straight RGBA. False when Steam is not installed (the button then goes without it).
+bool SteamIconRgba(int size, std::vector<unsigned char>* rgba);
 
 } // namespace Port::Steam
 
