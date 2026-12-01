@@ -84,6 +84,22 @@ inline std::vector<Edit> Plan(const std::string& data, std::string* events) {
 			break;
 		}
 	}
+	// (niebla5) The boss walls kept while in a party: after a boss dies the map script removes the fog walls before and
+	// after its room only once the party is gone (OnRegistFunc(N, "Check_N_PT", "OnEvent_N_PT"): Check_N_PT returns
+	// IsInParty() == false; m02_00 4096 Phalanx 1999/1995, m02_01 4224 1998/1994, ...): with a phantom the way on (the
+	// tunnel past Phalanx's archstone) stays a fog wall with no action. The check becomes "~= nil" (always true, same
+	// length): the walls go as in single play, for everybody.
+	for (size_t at = data.find("function Check_"); at != std::string::npos; at = data.find("function Check_", at + 15)) {
+		const size_t eol = data.find('\n', at);
+		if (eol == std::string::npos || data.compare(eol - 12 < at ? at : eol - 12, 12, "_PT(proxy)\r") != 0 &&
+		                                    data.substr(at, eol - at).find("_PT(proxy)") == std::string::npos)
+			continue;
+		const std::string cond = "proxy:IsInParty() == false";
+		const size_t      c    = data.find(cond, eol);
+		if (c == std::string::npos || c - eol > 160) continue;
+		out.push_back({static_cast<uint64_t>(c + 18), std::string("~= nil  ")});
+		*events += "PT@" + data.substr(at + 15, data.find("_PT", at) - at - 15) + " ";
+	}
 	return out;
 }
 

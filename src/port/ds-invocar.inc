@@ -341,11 +341,13 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 			static auto next_flags = std::chrono::steady_clock::time_point {};
 			const bool  in_session = st == 3 || st == 6;
 			if (in_session && (last_st != st || now >= next_flags)) {
-				next_flags        = now + std::chrono::seconds(30);
+				next_flags        = now + std::chrono::seconds(10);
 				const uint64_t ef = Rd64(kEb + 0x27bf328);
 				const auto     fl = [ef](int n) { return ef != 0 && n < 0x4680 ? (Rd8(ef + static_cast<uint64_t>(n >> 3)) >> (n & 7)) & 1 : -1; };
-				std::printf("[invocar] flags mundo (%s): 670=%d 4096=%d 0=%d 240=%d 241=%d 242=%d 110=%d\n", st == 6 ? "invitado" : "anfitrion", fl(670),
-				            fl(4096), fl(0), fl(240), fl(241), fl(242), fl(110));
+				std::string spot;
+				HostSpot(&spot); // (pos1) where this player stands: to place the fog the user sees against the map
+				std::printf("[invocar] flags mundo (%s): 670=%d 4096=%d 0=%d 240=%d 241=%d 242=%d 110=%d 4224=%d pos=%s\n", st == 6 ? "invitado" : "anfitrion",
+				            fl(670), fl(4096), fl(0), fl(240), fl(241), fl(242), fl(110), fl(4224), spot.c_str());
 				std::fflush(stdout);
 			}
 			last_st = st;
