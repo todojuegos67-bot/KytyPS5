@@ -655,6 +655,19 @@ bool Ranking(const std::string& host_port, const std::string& name, RankingState
 	return true;
 }
 
+// (grupo2) The group password F3 matches with (the game's own Network > Password, read on the game thread by
+// ds-invocar.inc; "todojuegos67" when it is off or empty). Sent as "grupo" with every /kyty/invocar call.
+std::mutex  g_group_m;
+std::string g_group;
+void SetInvokeGroup(const std::string& group) {
+	std::lock_guard lock(g_group_m);
+	g_group = group;
+}
+std::string InvokeGroup() {
+	std::lock_guard lock(g_group_m);
+	return g_group;
+}
+
 bool Invoke(const std::string& host_port, const std::string& name, const std::string& password, const std::string& op, const std::string& to,
             const std::string& id, bool yes, InvokeState* state, std::string* error) {
 	using OnlineCore::J;
@@ -668,6 +681,7 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 	// (invocar6) the randomizer's sala (KYTY_DS_SALA, "" without it): F3 lists and invites only players with the same
 	// world (same seed / difficulty / worlds), as the randomizer's online already keeps them apart.
 	if (const char* sala = std::getenv("KYTY_DS_SALA"); sala != nullptr) body.Set("sala", J::Str(sala));
+	if (const std::string g = InvokeGroup(); !g.empty()) body.Set("grupo", J::Str(g)); // (grupo2)
 	int         status = 0;
 	std::string reply;
 	if (!HttpPost(host_port, "/kyty/invocar", OnlineCore::Dump(body), 4000, &status, &reply) || status == 0) {

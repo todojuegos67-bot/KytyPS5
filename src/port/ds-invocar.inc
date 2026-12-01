@@ -301,6 +301,22 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 		const uint64_t net = Rd64(kEb + 0x282aa30);
 		const int      st  = net != 0 ? static_cast<int>(Rd32(net + 0x74)) : 0;
 		g_net_state        = st;
+		// (grupo2) The game's Network > Password: a bpe string at net+0x2e8 (+0 bytes, +8 length), used while the byte
+		// net+0x308 is on (the sign query FUN_0065fac0 @0x65fd7f: "*(net+0x2f0) != 0 & *(net+0x308)", then
+		// r8 = net+0x2e8 -> FUN_00662ca0 writes "password":"p<it>"). Off or empty: the public group.
+		if (net != 0) {
+			std::string    group = On::kPublicGroup;
+			const uint64_t data = Rd64(net + 0x2e8), len = Rd64(net + 0x2f0);
+			if (Rd8(net + 0x308) != 0 && data != 0 && len > 0 && len <= 64) {
+				char buf[65] {};
+				if (Libs::LibKernel::Memory::NativeGuardedRead(buf, reinterpret_cast<const void*>(data), len)) group.assign(buf, len);
+			}
+			if (group != On::InvokeGroup()) {
+				On::SetInvokeGroup(group);
+				std::printf("[invocar] contrasena de grupo: %s\n", group == On::kPublicGroup ? "todojuegos67 (publica)" : "propia (Ajustes > Red)");
+				std::fflush(stdout);
+			}
+		}
 		if (g_leave.exchange(false)) {
 			using Leave = void(KYTY_SYSV_ABI*)(uint64_t);
 			if (st == 6) {
@@ -845,11 +861,16 @@ void Draw(float width, float height) {
 	const size_t n  = g_online.size();
 	const int    lv = LeaveRow(); // (salir1) 1 guest, 2 host: a top row to leave / end the session
 	const size_t lr = lv != 0 ? 1 : 0;
-	const float  h  = pad * 2 + ts + 14 * unit + (std::max<size_t>(n, 1) + lr) * row + 14 * unit + bs * 3.6f;
+	const float  h  = pad * 2 + ts + 14 * unit + bs * 0.9f + (std::max<size_t>(n, 1) + lr) * row + 14 * unit + bs * 3.6f;
 	const ImVec2 p0 {std::round(40 * unit), std::round(96 * unit)}, p1 {p0.x + w, p0.y + h};
 	Card(dl, p0, p1, unit);
 	float y = p0.y + pad;
 	dl->AddText(f, ts, {p0.x + pad, y}, gold, I18n::T("Invocar a un jugador"));
+	{ // (grupo2) the group password this list is for, under the title
+		const std::string g  = On::InvokeGroup().empty() ? std::string(On::kPublicGroup) : On::InvokeGroup();
+		const std::string pw = std::string(I18n::T("Contraseña grupal:")) + " " + g;
+		dl->AddText(f, bs * 0.8f, {p0.x + pad, y + ts + 2 * unit}, dim, pw.c_str());
+	}
 	if (g_my_points >= 0) { // (nivel1) my level, top right of the card
 		const std::string mine = std::string(I18n::T("Tu nivel: ")) + Nivel::Label(g_my_points);
 		const ImVec2      sz   = f->CalcTextSizeA(bs * 0.85f, FLT_MAX, 0, mine.c_str());
@@ -857,7 +878,7 @@ void Draw(float width, float height) {
 		dl->AddText(f, bs * 0.85f, {p1.x - pad - sz.x - (m > 0 ? 26 * unit : 0), y + (ts - bs * 0.85f)}, dim, mine.c_str());
 		Nivel::DrawMedal(dl, {p1.x - pad - 9 * unit, y + ts * 0.6f}, 9 * unit, m);
 	}
-	y += ts + 14 * unit;
+	y += ts + 14 * unit + bs * 0.9f;
 	if (lr != 0) {
 		const bool sel = g_sel == 0;
 		if (sel) dl->AddRectFilled({p0.x + pad * 0.5f, y - 4 * unit}, {p1.x - pad * 0.5f, y + row - 6 * unit}, IM_COL32(120, 98, 58, 150), 6 * unit);

@@ -979,6 +979,9 @@ struct Server {
 		for (const auto& [sid, why]: end) RondaFin(sid, why);
 	}
 	std::map<std::string, std::string>     inv_sala;      // (invocar6) name -> randomizer sala ("" without it)
+	// (grupo2) name -> group password (the game's Network > Password; "todojuegos67", the public one, when off): F3
+	// lists and invites only players of the same group (and the same sala).
+	std::map<std::string, std::string>     inv_grupo;
 	// (invocar6) guests at once per host: maxPlayers - 1. Ghidra: SosSignMan summon (@0x3fa0c0) compares the phantoms with
 	// FUN_002f1750 (= *(0x27bf378)+0xb34, the session size) and the game's session asks maxPlayers 6 (POST /v1/gameSessions).
 	static constexpr int kInvMaxInvitados = 2; // (invocar9) blue phantoms: SosSignMan::Update (@0x3f8b30) files a blue sign only while blues + pending < 2
@@ -1002,6 +1005,8 @@ struct Server {
 		const double now = Now();
 		inv_seen[name]   = now;
 		inv_sala[name]   = p.Get("sala") ? p.Get("sala")->AsStr() : std::string(); // (invocar6) randomizer world
+		if (const J* g = p.Get("grupo"); g != nullptr && !g->AsStr().empty()) inv_grupo[name] = g->AsStr(); // (grupo2)
+		else if (inv_grupo.count(name) == 0) inv_grupo[name] = "todojuegos67";
 		if (const J* acc = psn.accounts.Get(name)) {
 			const std::string id = acc->Get("accountId")->AsStr();
 			psn.names[id] = name;
@@ -1025,6 +1030,9 @@ struct Server {
 			}
 			if (inv_sala[to] != inv_sala[name]) {
 				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador tiene otro randomizer (otra sala)")); *status = 409; return out;
+			}
+			if (inv_grupo[to] != inv_grupo[name]) { // (grupo2)
+				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador usa otra contrasena de grupo")); *status = 409; return out;
 			}
 			if (const J* ha = psn.accounts.Get(name)) {
 				int n = 0;
@@ -1104,7 +1112,7 @@ struct Server {
 		}
 		J on = J::Arr();
 		for (const auto& [n, t]: inv_seen)
-			if (n != name && now - t < kInvEnJuego && inv_sala[n] == inv_sala[name]) on.Push(J::Str(n));
+			if (n != name && now - t < kInvEnJuego && inv_sala[n] == inv_sala[name] && inv_grupo[n] == inv_grupo[name]) on.Push(J::Str(n)); // (grupo2)
 		J mine_in = J::Arr();
 		for (const auto& [k, v]: inv)
 			if (v.a == name) {

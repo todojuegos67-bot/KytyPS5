@@ -87,6 +87,10 @@ struct RankingState {
 	RankingEntry              me; // place 0: not ranked (no points)
 };
 bool Ranking(const std::string& host_port, const std::string& name, RankingState* out);
+// (grupo2) F3 pairs only players with the same group password: the game's Network > Password, or "todojuegos67".
+constexpr const char* kPublicGroup = "todojuegos67";
+void        SetInvokeGroup(const std::string& group);
+std::string InvokeGroup();
 bool Invoke(const std::string& host_port, const std::string& name, const std::string& password, const std::string& op, const std::string& to,
             const std::string& id, bool yes, InvokeState* state, std::string* error);
 
