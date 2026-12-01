@@ -720,6 +720,10 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 				if (const J* w = c.Get("ganadores"); w != nullptr && w->t == J::T::Arr)
 					for (const auto& n: w->a) cup.winners.push_back(n.AsStr());
 				if (const J* pt = c.Get("puntos")) cup.points = pt->AsInt();
+				if (const J* all = c.Get("todos"); all != nullptr && all->t == J::T::Obj) { // (perder1)
+					for (const auto& [n, x]: all->o) cup.all.emplace_back(n, x.AsInt());
+					std::stable_sort(cup.all.begin(), cup.all.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+				}
 				if (!cup.winners.empty()) state->cups.push_back(cup);
 			}
 		if (const J* v = j.Get("niveles"); v != nullptr && v->t == J::T::Obj)

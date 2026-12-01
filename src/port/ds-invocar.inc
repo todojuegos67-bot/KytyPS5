@@ -871,7 +871,9 @@ void Draw(float width, float height) {
 		if (!g_cup_on && !g_cups.empty()) {
 			g_cup_on    = true;
 			g_cup_start = now;
-			Regalo::Fanfare();
+			const auto& w = g_cups.front().winners;
+			if (std::find(w.begin(), w.end(), g_saved.online_name) != w.end()) Regalo::Fanfare();
+			else Regalo::Lost(); // (perder1)
 		}
 		if (g_cup_on) {
 			constexpr float kLen = 6.5f;
@@ -883,6 +885,50 @@ void Draw(float width, float height) {
 				const auto& cup  = g_cups.front();
 				const bool  won  = std::find(cup.winners.begin(), cup.winners.end(), g_saved.online_name) != cup.winners.end();
 				const float unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
+				if (!won) { // (perder1) the loser: "HAS PERDIDO" and who won, sober (no rays, no sparks), fading in and out
+					const float in = std::clamp(t / 0.6f, 0.0f, 1.0f), out = std::clamp((kLen - t) / 0.6f, 0.0f, 1.0f), a = std::min(in, out);
+					auto*       dl = ImGui::GetForegroundDrawList();
+					ImFont*     f  = g_font_semi != nullptr ? g_font_semi : ImGui::GetFont();
+					dl->AddRectFilled({0, 0}, {width, height}, IM_COL32(0, 0, 0, static_cast<int>(130 * a)));
+					const float cy = height * 0.38f - (1.0f - in) * 30 * unit;
+					dl->AddRectFilled({0, cy - 20 * unit}, {width, cy + 190 * unit + cup.all.size() * 32 * unit}, IM_COL32(40, 8, 8, static_cast<int>(120 * a)));
+					const auto line = [&](const std::string& str, float size, float y, ImU32 col) {
+						const float  wrap = width * 0.8f;
+						const ImVec2 sz   = f->CalcTextSizeA(size, FLT_MAX, wrap, str.c_str());
+						dl->AddText(f, size, {(width - sz.x) * 0.5f + 2, y + 2}, IM_COL32(0, 0, 0, static_cast<int>(220 * a)), str.c_str(), nullptr, wrap);
+						dl->AddText(f, size, {(width - sz.x) * 0.5f, y}, col, str.c_str(), nullptr, wrap);
+						return sz.y;
+					};
+					std::string names;
+					for (const auto& n: cup.winners) names += (names.empty() ? "" : ", ") + n;
+					char pts[64];
+					std::snprintf(pts, sizeof(pts), " (%lld %s)", cup.points, I18n::T("pts"));
+					const int alpha = static_cast<int>(255 * a);
+					float     y     = cy;
+					y += line(I18n::T("HAS PERDIDO"), std::round(64 * unit), y, IM_COL32(220, 70, 60, alpha)) + 12 * unit;
+					y += line(std::string(cup.winners.size() > 1 ? I18n::T("Ganadores: ") : I18n::T("Ganador: ")) + names + pts, std::round(34 * unit), y,
+					          IM_COL32(236, 226, 214, alpha)) + 16 * unit;
+					// the round's table: everybody by points (ties share the place)
+					const float rs = std::round(26 * unit), cw = 420 * unit, x0 = (width - cw) * 0.5f;
+					int         place = 0;
+					long long   prev  = -1;
+					for (size_t k = 0; k < cup.all.size() && k < 6; k++) {
+						const auto& [n, v] = cup.all[k];
+						if (v != prev) place = static_cast<int>(k) + 1, prev = v;
+						const bool me  = n == g_saved.online_name;
+						const ImU32 col = me ? IM_COL32(250, 220, 150, alpha) : IM_COL32(236, 226, 214, alpha);
+						char a1[16], a3[48];
+						std::snprintf(a1, sizeof(a1), "%d.", place);
+						std::snprintf(a3, sizeof(a3), "%lld %s", v, I18n::T("pts"));
+						const ImVec2 s3 = f->CalcTextSizeA(rs, FLT_MAX, 0, a3);
+						dl->AddText(f, rs, {x0, y}, col, a1);
+						dl->AddText(f, rs, {x0 + 50 * unit, y}, col, n.c_str());
+						dl->AddText(f, rs, {x0 + cw - s3.x, y}, col, a3);
+						y += rs + 6 * unit;
+					}
+					Bump();
+					return;
+				}
 				const float in   = std::clamp(t / 0.45f, 0.0f, 1.0f), out = std::clamp((kLen - t) / 0.6f, 0.0f, 1.0f);
 				const float ease = 1.0f - (1.0f - in) * (1.0f - in) * (1.0f - in);
 				const float pop  = ease * (1.0f + 0.12f * std::sin(std::min(t, 0.9f) * 7.0f) * (1.0f - std::min(t / 0.9f, 1.0f)));

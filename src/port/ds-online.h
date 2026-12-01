@@ -72,6 +72,7 @@ struct InvokeState {
 	struct Cup {                                           // (ronda1) a round that ended: its winner(s)
 		std::vector<std::string> winners;
 		long long                points = 0;
+		std::vector<std::pair<std::string, long long>> all; // (perder1) everybody of the round, by points (most first)
 	};
 	std::vector<Cup> cups;
 	std::string      dest; // (invocar11) a guest: the spot of the host that summons it ("x,y,z")

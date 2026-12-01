@@ -84,6 +84,11 @@ void Fanfare() {
 	           {523.3f, 0.42f, 0.80f, 0.10f}, {659.3f, 0.42f, 0.80f, 0.10f}, {784.0f, 0.42f, 0.80f, 0.10f}, {1046.5f, 0.42f, 0.80f, 0.14f}},
 	          &wav);
 }
+// (perder1) A lost round: two low falling notes (E4, C4), soft.
+void Lost() {
+	static std::vector<uint8_t> wav;
+	PlayNotes({{329.6f, 0.0f, 0.22f, 0.12f}, {261.6f, 0.26f, 0.45f, 0.12f}}, &wav);
+}
 // A gift: two bright notes (G5, C6).
 void Jingle() {
 	static std::vector<uint8_t> wav;
