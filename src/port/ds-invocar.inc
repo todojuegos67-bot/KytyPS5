@@ -487,6 +487,7 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 		std::lock_guard lock(g_m);
 		while (!g_to_summon.empty() && now > g_to_summon.front().second) {
 			std::printf("[invocar] la senal de %s no llego en 90 s: invocacion cancelada\n", g_to_summon.front().first.c_str());
+			g_in_duel = false; // (duelo2) a duel that never started: a later co-op death is not a duel's
 			g_notices.push_back({g_to_summon.front().first, I18n::T("No ha llegado su señal en 90 s: invocación cancelada")});
 			g_to_summon.pop_front();
 		}
@@ -502,6 +503,7 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 				// 0); else this player could never host: its own sign stops its getSummonSigns (@0x65fac0)
 				reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t)>(kEb + 0x679970)(lv2);
 				std::printf("[invocar] en 90 s %s no te ha invocado: senal invisible retirada\n", g_join_host.c_str());
+				g_in_duel = false; // (duelo2)
 				g_notices.push_back({g_join_host, I18n::T("No ha podido invocarte en 90 s")});
 			} else {
 				std::printf("[invocar] 90 s: tu senal para %s ya no esta (invocado o retirada)\n", g_join_host.c_str());
@@ -662,7 +664,8 @@ void Start() {
 							g_last_beep   = 0;
 							g_waiting     = false;
 							std::printf("[duelo] entrando en el mundo de %s como fantasma rojo\n", a.who.c_str());
-						} else if (a.yes && !a.account.empty()) { // (invocar6) its invisible sign comes; summoned on arrival
+						} else if (a.yes && !a.account.empty()) {
+							g_in_duel = false; // (duelo2) a co-op summon // (invocar6) its invisible sign comes; summoned on arrival
 							g_to_summon.emplace_back(a.account, std::chrono::steady_clock::now() + std::chrono::seconds(90));
 							g_need_spot = true; // (invocar7) before its countdown ends (5 s)
 							std::printf("[invocar] esperando la senal invisible de %s para invocarlo\n", a.who.c_str());
@@ -697,6 +700,7 @@ void Answer(bool yes) { // (g_m held)
 	if (yes && i.invasion) return; // (duelo1) a duel: the challenger comes to my world (its red sign; the server says whose)
 	if (yes) { // (invocar6) 5, 4, 3, 2, 1 on screen; then the invisible sign (the game thread), then the host's fog
 		g_sign_type   = 2;
+		g_in_duel     = false; // (duelo2) a co-op summon
 		g_join_host   = i.from;
 		g_dest.clear(); // (destino1) a spot from an earlier summon is not this host's
 		g_count_start = std::chrono::steady_clock::now();

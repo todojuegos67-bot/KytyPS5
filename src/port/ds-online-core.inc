@@ -1121,7 +1121,7 @@ struct Server {
 			const std::string acc = me ? me->Get("accountId")->AsStr() : "";
 			std::string other;
 			for (auto it2 = inv_duelo.begin(); it2 != inv_duelo.end(); ++it2) {
-				if (now - it2->second.second > 3600) continue;
+				if (now - it2->second.second > 1800) continue; // (a duel longer than 30 min: not this one)
 				if (it2->first == acc) other = it2->second.first;
 				else if (it2->second.first == acc) other = it2->first;
 				if (!other.empty()) { inv_duelo.erase(it2); break; }
@@ -1167,6 +1167,8 @@ struct Server {
 				} else if (yes && ga != nullptr && ha != nullptr) { // (invocar6) the pair for the invisible sign
 					const std::string g = ga->Get("accountId")->AsStr(), h = ha->Get("accountId")->AsStr();
 					inv_activa[g] = {h, now};
+					for (auto d = inv_duelo.begin(); d != inv_duelo.end();) // (duelo2) a co-op pair: no duel for them any more
+						d = (d->first == g || d->first == h || d->second.first == g || d->second.first == h) ? inv_duelo.erase(d) : std::next(d);
 					r.Set("cuenta", J::Str(g));
 				}
 				auto& q = inv_resp[it->second.de];
