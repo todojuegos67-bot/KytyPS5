@@ -65,6 +65,9 @@ public:
 	static void               SetLatencyIndex(Frame& frame, uint64_t index) noexcept;
 	// KYTY_KBM_WARP: the game-frame pad reads the frame shows (HostInputKbmOnFlip at its flip).
 	static void               SetKbmSeq(Frame& frame, uint64_t seq) noexcept;
+	// The swapchain made again before the next present (the window went in or out of full screen: FSR's frame generation
+	// swapchain reports nothing when the size stays the same, upstream chenxiao07 0de15f44, issue #174). Any thread.
+	void                         RequestSwapchainRecreate() noexcept;
 	void                         Discard(Frame& frame);
 
 private:
