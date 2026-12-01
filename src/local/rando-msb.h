@@ -564,6 +564,7 @@ struct HookSwap {
 	uint8_t     td_init[4] {};
 	uint64_t    owner = 0;     // (rando26) mapa que la puso (Fnv del nombre); 0: sin dueño
 	bool        dead  = false; // (rando26) de una carga anterior del mapa: ya no vale (no se borra: Pending la apunta)
+	char        map[16] {};    // (rando31) mapa del hueco, para el log de runtime
 };
 inline std::mutex& HookMutex() {
 	static std::mutex m;
@@ -1086,6 +1087,17 @@ __attribute__((sysv_abi, noinline)) inline void ProbeModel(uint64_t /*self*/, co
 	}
 	int32_t id = static_cast<int32_t>(static_cast<uint32_t>(chrid));
 	const uint64_t from = ret >= kEbootBase ? ret - kEbootBase : ret;
+	if (const HookSwap* sw = Pending().sw; sw != nullptr && from == 0x366294 && !(
+	                                       (DynVisualOnFwd() || (model == sw->orig_model && (id == sw->orig_npc || id == sw->new_npc))))) {
+		// (rando31) cambio pendiente que no llega a aplicarse: el juego pide otro modelo o desde otro sitio; queda el original
+		static std::atomic<int> nd {0};
+		if (nd.fetch_add(1) < 300) {
+			std::printf("[random] donante %s no disponible, queda %s (%s: pide %s npc %d desde eboot+0x%llx; esperaba %s npc %d)\n",
+			            sw->new_model, sw->orig_model, sw->map[0] != '\0' ? sw->map : "?", model.c_str(), id,
+			            static_cast<unsigned long long>(from), sw->orig_model, sw->orig_npc);
+			std::fflush(stdout);
+		}
+	}
 	if (const HookSwap* sw = Pending().sw; sw != nullptr && from == 0x366294 &&
 	                                       (DynVisualOnFwd() || (model == sw->orig_model && (id == sw->orig_npc || id == sw->new_npc)))) {
 		Pending().sw = nullptr;
@@ -1095,6 +1107,8 @@ __attribute__((sysv_abi, noinline)) inline void ProbeModel(uint64_t /*self*/, co
 		static std::atomic<int> changed {0};
 		std::printf("[rando] gancho: %s -> %s (de la tabla; pedia %s npc %d, ahora npc %d) [%d cambiados]\n", sw->name.c_str(),
 		            sw->new_model, model.c_str(), id, sw->new_npc, changed.fetch_add(1) + 1);
+		std::printf("[random] creado %s en lugar de %s (%s, sitio %s)\n", sw->new_model, sw->orig_model, sw->map[0] != '\0' ? sw->map : "?",
+		            sw->name.c_str());
 		std::fflush(stdout);
 		model = sw->new_model;
 		id    = sw->new_npc;
@@ -3702,6 +3716,7 @@ inline void SetHooks(const std::string& map, int load, const std::vector<SlotFin
 		std::memcpy(h.td_head, f.td_head, sizeof(h.td_head));
 		std::memcpy(h.td_init, f.td_init, sizeof(h.td_init));
 		h.owner = owner;
+		std::snprintf(h.map, sizeof(h.map), "%s", map.c_str());
 		HookSwaps().push_back(h);
 		n++;
 	}
