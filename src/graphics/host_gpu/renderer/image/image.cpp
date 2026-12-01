@@ -36,6 +36,11 @@ extern "C" {
 // 1: drop a repeated-write barrier that repeats an identical transition of the
 // same image inside one transit group.
 volatile std::atomic<uint32_t> kyty_local_image_barrier_dedupe {0};
+// (velas-amd) KYTY_DRAW_READ_AFTER_WRITE (upstream chenxiao07 image.cpp, issue #315): a draw that reads the image it writes
+// (the deferred decals' G-buffer: sampled and storage of one image, the general layout) waits for the last draw's write.
+// Set with the device (vulkanWindow.cpp PixelInterlockExtension): on by default only where the pixel interlock is off on
+// AMD's Windows driver (issue #355, the faces); =1 on any GPU without the interlock; =0 never.
+volatile std::atomic<uint32_t> kyty_local_draw_read_after_write {0};
 }
 
 namespace Libs::Graphics {
@@ -45,6 +50,9 @@ namespace {
 // A group is opened and read by the thread that records the commands (each translating thread its own; ids are
 // unique across them). Zero means no group is open, so nothing can match it and nothing is skipped.
 thread_local uint64_t g_transit_group = 0;
+// (velas-amd) The transition being made is a graphics draw's binding of an image it reads and writes (DrawReadAfterWrite).
+thread_local bool     g_draw_read_after_write = false;
+std::atomic<uint64_t> g_read_after_write_barriers {0};
 std::atomic<uint64_t> g_transit_group_next {1};
 
 std::atomic<uint64_t> g_image_serial_next {1};
@@ -550,6 +558,12 @@ const Image::Barriers& Image::GetBarriers(vk::ImageLayout                      d
 	const bool     guest        = g_transit_group != 0;
 	constexpr auto write_access = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite |
 	                              vk::AccessFlagBits2::eMemoryWrite;
+	// (velas-amd) KYTY_DRAW_READ_AFTER_WRITE: a draw that reads the image it writes keeps the barrier after the last
+	// draw's write. The game puts no barrier between its decals: on the console the pixels of consecutive draws run
+	// nearly in order, on a PC GPU together, and without the pixel interlock a decal reads the G-buffer from before the
+	// last one's write and writes it back over it (its pixels lost in 2x2 blocks: the candles' wax flickers).
+	const bool     raw          = g_draw_read_after_write &&
+	                              kyty_local_draw_read_after_write.load(std::memory_order_relaxed) != 0;
 	// (p7b, C2: local/p7-compat.h) A transition is dropped only where it is redundant: the same layout and access, the
 	// destination stages covered by the last barrier's (StageUncovered otherwise), and a repeated write in one transit
 	// group (the dedupe) only while no writing command was recorded on this thread since this image's last transition,
@@ -561,8 +575,8 @@ const Image::Barriers& Image::GetBarriers(vk::ImageLayout                      d
 		if (state.layout != destination_layout || state.access_mask != destination_access) return false;
 		// The old rule's answer first.
 		const bool repeated_write = static_cast<bool>(state.access_mask & write_access);
-		const bool by_guest       = !repeated_write || (guest && state.guest);
-		const bool by_dedupe      = !by_guest && DedupeTransitGroups() && g_transit_group != 0 && group == g_transit_group;
+		const bool by_guest       = !repeated_write || (guest && state.guest && !raw);
+		const bool by_dedupe      = !by_guest && !raw && DedupeTransitGroups() && g_transit_group != 0 && group == g_transit_group;
 		if (!by_guest && !by_dedupe) return false;
 		const bool     uncovered = !StagesCover(state.pl_stage, destination_stage);
 		const uint64_t now       = by_dedupe ? RecordedWritesNow() : 0;
@@ -631,7 +645,7 @@ const Image::Barriers& Image::GetBarriers(vk::ImageLayout                      d
 
 				const bool repeated_write =
 				    static_cast<bool>(subresource_state.access_mask & write_access) &&
-				    !(guest && subresource_state.guest);
+				    !(guest && subresource_state.guest && !raw);
 				// (p7b, C2: the destination stages covered, as in_place's.)
 				bool uncovered = false;
 				if (subresource_state.layout == destination_layout && subresource_state.access_mask == destination_access &&
@@ -692,7 +706,21 @@ const Image::Barriers& Image::GetBarriers(vk::ImageLayout                      d
 	state = {destination_stage, destination_access, destination_layout, guest};
 	group = g_transit_group;
 	if (entry == nullptr) transit_writes = RecordedWritesNow(); // (p7b, C2)
+	// (velas-amd) Counted; the first ones and then every power of two printed.
+	if (raw && !barriers.empty()) {
+		const auto n = g_read_after_write_barriers.fetch_add(1, std::memory_order_relaxed) + 1;
+		if ((n & (n - 1)) == 0) {
+			std::printf("[velas-amd] decal read-after-write barriers: %llu (KYTY_DRAW_READ_AFTER_WRITE: a draw that "
+			            "reads the image it writes waits for the last draw's write; =0 as before)\n",
+			            static_cast<unsigned long long>(n));
+			std::fflush(stdout);
+		}
+	}
 	return barriers;
+}
+
+void Image::SetDrawReadAfterWrite(bool on) {
+	g_draw_read_after_write = on;
 }
 
 const VulkanImageState& Image::CurrentState() const {
