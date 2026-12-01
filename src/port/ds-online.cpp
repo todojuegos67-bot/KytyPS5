@@ -38,6 +38,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <random>
@@ -326,6 +327,12 @@ int ServerMain(int argc, char* argv[]) {
 	server.store.Open(DataFolder());
 	server.LoadPsn(); // (11-21) the accounts saved before
 	server.log_path = DataFolder() + "\\peticiones.log";
+	// (servlog1) the admin's event log: <exe folder>\logs\servidor-AAAAMMDD.log
+	OnlineCore::g_evlog.tick    = [] { if (g_server) g_server->EvBarrido(); };
+	OnlineCore::g_evlog.resumen = [] { return g_server ? g_server->EvResumen() : std::string(); };
+	OnlineCore::g_evlog.Start(std::filesystem::path(ExeW()).parent_path() / L"logs");
+	OnlineCore::Ev("=== servidor ARRANCA: TCP " + std::to_string(port) + " (juego + WebAPI), TCP " + std::to_string(kAccountPort) + " (cuentas), UDP " +
+	               std::to_string(kRelayPort) + " (relay) ===");
 	g_server        = &server;
 	g_port          = port;
 	std::string         error, error2, error3;
@@ -350,6 +357,8 @@ int ServerMain(int argc, char* argv[]) {
 		ServerLog("NO ARRANCA: TCP " + std::to_string(port) + ": " + (error.empty() ? "bien" : error) + "; TCP " + std::to_string(kAccountPort) +
 		          ": " + (error2.empty() ? "bien" : error2) + "; UDP " + std::to_string(kRelayPort) + ": " + (error3.empty() ? "bien" : error3) +
 		          " (WSA " + std::to_string(WSAGetLastError()) + ")");
+		OnlineCore::Ev("ERROR: el servidor NO ARRANCA: " + error + " " + error2 + " " + error3 + " (puerto ocupado o bloqueado?)");
+		OnlineCore::g_evlog.Stop();
 		return 1;
 	}
 	{ // (online7) each port checked from this same PC, written to servidor.log
@@ -358,6 +367,8 @@ int ServerMain(int argc, char* argv[]) {
 		const bool  acc  = ProbeAccounts("127.0.0.1");
 		ServerLog(std::string("escuchando: TCP ") + std::to_string(port) + (game ? " responde" : " NO RESPONDE (" + info + ")") + ", TCP " +
 		          std::to_string(kAccountPort) + (acc ? " responde" : " NO RESPONDE") + ", UDP " + std::to_string(kRelayPort) + " abierto");
+		OnlineCore::Ev(std::string("servidor escuchando: TCP ") + std::to_string(port) + (game ? " OK" : " NO RESPONDE") + ", TCP " + std::to_string(kAccountPort) +
+		               (acc ? " OK" : " NO RESPONDE") + ", UDP " + std::to_string(kRelayPort) + " abierto");
 	}
 	WNDCLASSW wc {};
 	wc.lpfnWndProc   = TrayProc;
@@ -387,6 +398,9 @@ int ServerMain(int argc, char* argv[]) {
 	relay.join();
 	server.Log("Servidor cerrado");
 	ServerLog("cerrado (" + std::to_string(server.requests.load()) + " peticiones atendidas)");
+	OnlineCore::Ev("=== servidor PARADO (" + std::to_string(server.requests.load()) + " peticiones atendidas) ===");
+	OnlineCore::g_evlog.Stop();
+	g_server = nullptr;
 	if (mutex != nullptr) CloseHandle(mutex);
 	return 0;
 #else
