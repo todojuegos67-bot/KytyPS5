@@ -112,10 +112,24 @@ inline void Apply(const std::string& path, int64_t offset, void* buf, uint32_t g
 		edits = it->second;
 	}
 	const uint64_t from = static_cast<uint64_t>(offset), to = from + got;
+	int            hit  = 0;
 	for (const auto& e: edits) {
 		const uint64_t a = std::max(from, e.at), b = std::min(to, e.at + e.bytes.size());
 		if (a >= b) continue;
 		std::memcpy(static_cast<uint8_t*>(buf) + (a - from), e.bytes.data() + (a - e.at), b - a);
+		hit++;
+	}
+	{ // (niebla4) every read of a script with walls, the first 60: when it is read and how many edits it carried
+		static std::mutex lm;
+		static int        logged = 0;
+		std::lock_guard   lock(lm);
+		if (!edits.empty() && logged < 60) {
+			logged++;
+			const auto slash = path.find_last_of("/\\");
+			std::printf("[niebla] lectura %s @%llu +%u: %d cambios aplicados\n", (slash == std::string::npos ? path : path.substr(slash + 1)).c_str(),
+			            static_cast<unsigned long long>(from), got, hit);
+			std::fflush(stdout);
+		}
 	}
 }
 

@@ -353,7 +353,14 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 		rules = true;
 		FormRules();
 	}
-	if (g_place_sign.exchange(false)) {
+	bool place = g_place_sign.load();
+	if (place) { // (destino1) the host's spot comes from the server a few seconds after "Si" (the host sends it when it
+	             // sees the answer, polling every 2 s; log A 20261201-015034: "sitio propio (sin destino del servidor)"):
+	             // up to 10 s more for it, then the sign goes down anyway (own spot)
+		std::lock_guard lock(g_m);
+		if (g_dest.empty() && now - g_count_start < std::chrono::seconds(15)) place = false;
+	}
+	if (place && g_place_sign.exchange(false)) {
 		PlaceInvisibleSign();
 		std::lock_guard lock(g_m);
 		g_sign_since = now;
@@ -562,6 +569,7 @@ void Answer(bool yes) { // (g_m held)
 	std::fflush(stdout);
 	if (yes) { // (invocar6) 5, 4, 3, 2, 1 on screen; then the invisible sign (the game thread), then the host's fog
 		g_join_host   = i.from;
+		g_dest.clear(); // (destino1) a spot from an earlier summon is not this host's
 		g_count_start = std::chrono::steady_clock::now();
 		g_counting    = true;
 		g_last_beep   = 0;
