@@ -3,6 +3,7 @@
 // A scope costs one relaxed load while the census is off. The table is written only
 // by the render thread; the live thread reads it after switching the census off.
 
+#include "local/ab-interruptores.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -340,6 +341,10 @@ public:
 			m_start  = __rdtsc();
 			return;
 		}
+		// (KYTY_CENSO_FUERA_AB, ventanas de KYTY_CONVAR_AB) Sin el censo del hilo de render (solo medida: nada lo usa para
+		// decidir; las esperas de [fps] van por WaitScope, aparte). Apagado: igual que antes.
+		static std::atomic<int>* fuera_slot = nullptr;
+		if (m_on && AbInterruptores::Cached(fuera_slot, "KYTY_CENSO_FUERA_AB") != 0) m_on = false;
 		if (m_on) {
 			if (Light::Skips(kind)) { // (render5, KYTY_CENSUS_LIGHT)
 				m_on = false;

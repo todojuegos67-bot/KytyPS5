@@ -39,4 +39,13 @@ inline std::atomic<int>* Register(const char* name, size_t len) {
 	return &g_zero;
 }
 
+// Como Slot, guardado en `cache` (un static del sitio que lo usa) una vez leido KYTY_CONVAR_AB: una carga por uso.
+[[nodiscard]] inline int Cached(std::atomic<int>*& cache, const char* name) {
+	if (cache == nullptr) {
+		if (!g_ready.load(std::memory_order_acquire)) return 0;
+		cache = Slot(name);
+	}
+	return cache->load(std::memory_order_relaxed);
+}
+
 } // namespace AbInterruptores
