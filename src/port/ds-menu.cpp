@@ -3316,6 +3316,11 @@ bool ToastActive();
 }
 namespace Multiplayer { // (online5) below
 void SettingsBlock(float unit);
+bool NeedAccount();        // (cuenta-auto) no online account yet: JUGAR asks for the name first
+void OpenAccountDialog();
+bool AccountDialogOpen();
+bool AccountDialog();      // the box; true: account chosen, play now
+void AccountTick();        // every launcher / game frame: the pending account's background creation
 void Card(float unit); // (online11) the launcher's / F2's "Conexión online" section
 }
 void DrawConfigurator(float unit, bool in_tab = false) {
@@ -3936,7 +3941,10 @@ void Draw(float width, float height) {
 					g_status = "Esa carpeta no tiene eboot.bin ni sce_sys: elige la carpeta del juego volcado.";
 				}
 			}
-			if (ok) {
+			if (ok && Multiplayer::NeedAccount()) { // (cuenta-auto) no online account yet: the name first (the box plays)
+				Save();
+				Multiplayer::OpenAccountDialog();
+			} else if (ok) {
 				Save();
 				g_start_result = 1;
 			}
@@ -6834,7 +6842,7 @@ void DrawLauncher(float width, float height) {
 
 	Settings& s = g_edit;
 	// Esc: the open list, then the options, then the launcher (as Salir).
-	if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !g_popup.load()) {
+	if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !g_popup.load() && !Multiplayer::AccountDialogOpen()) { // (cuenta-auto: Esc closes the box)
 		if (LauncherTrophy::IsOpen()) LauncherTrophy::Close(true); // (trofeos-exe) the trophy panel first
 		else if (g_upd.state != UpdateUi::Idle && !g_upd.busy.load()) SetUpd(UpdateUi::Idle, "");
 		else if (g_show_settings) g_show_settings = false;
@@ -7139,7 +7147,10 @@ void DrawLauncher(float width, float height) {
 					g_show_settings = true;
 				}
 			}
-			if (ok) {
+			if (ok && Multiplayer::NeedAccount()) { // (cuenta-auto) no online account yet: the name first (the box plays)
+				Save();
+				Multiplayer::OpenAccountDialog();
+			} else if (ok) {
 				Save();
 				g_start_result = 1;
 			}
@@ -10668,6 +10679,243 @@ void Save(bool on) {
 	}
 	(void)SaveSettings(g_rt.ini_path, on_disk);
 }
+
+// (cuenta-auto) The own online account, asked once at JUGAR. Without an account (multijugador_cuenta or _clave empty)
+// JUGAR opens "Nombre de usuario:" first and does not pass until a valid name is written: the account is registered with
+// that name and a strong random password (settings.ini, as "Crear cuenta" saves them; changeable in the launcher). Taken
+// name: the box asks for another. Server down: the name is kept (multijugador_cuenta_pendiente=1) and the account is
+// created in the background (worker thread, retries 15 s .. 5 min) when the server answers; then the online level
+// (ds-nivel.inc Enabled) and the ranking count it. Same /cuenta/registro as "Crear cuenta": no server change.
+namespace Acc {
+std::mutex        m;
+bool              ask_open = false;
+std::string       ask_msg;
+char              ask_name[17] = "";
+std::atomic<bool> ask_busy {false};
+int               ask_code = 2; // the worker's answer (On::RegResult; 2: none waiting)
+std::string       ask_err, ask_try_name, ask_try_pass;
+std::atomic<bool> bg_started {false}, bg_have {false};
+std::string       bg_name, bg_pass; // created in the background: applied by the frame thread
+std::mutex        disk_m;
+}
+bool ValidName(const std::string& n) {
+	if (n.empty() || n.size() > 16) return false;
+	for (char c: n)
+		if (!(std::isalnum(static_cast<unsigned char>(c)) && static_cast<unsigned char>(c) < 0x80) && c != '_' && c != '-') return false;
+	return true;
+}
+std::string RandomPassword() {
+	static const char k[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+	std::random_device rd; // (Windows: the system's cryptographic generator)
+	std::string        p;
+	for (int i = 0; i < 20; i++) p += k[rd() % (sizeof(k) - 1)];
+	return p;
+}
+// The account into the three copies (disk, g_saved, g_edit) and the fields of the online card.
+void SetAccount(const std::string& name, const std::string& pass, bool pending) {
+	for (Settings* s: {&g_saved, &g_edit}) {
+		s->online_name     = name;
+		s->online_password = pass;
+		s->online_pending  = pending;
+	}
+	if (g_inited) {
+		std::snprintf(g_name, sizeof(g_name), "%s", name.c_str());
+		std::snprintf(g_pass, sizeof(g_pass), "%s", pass.c_str());
+	}
+}
+bool NeedAccount() {
+	return g_edit.online_name.empty() || g_edit.online_password.empty();
+}
+void OpenAccountDialog() {
+	std::lock_guard lock(Acc::m);
+	if (Acc::ask_open) return;
+	Acc::ask_open = true;
+	Acc::ask_msg.clear();
+	std::snprintf(Acc::ask_name, sizeof(Acc::ask_name), "%s", ValidName(g_edit.online_name) ? g_edit.online_name.c_str() : "");
+	std::printf("[cuenta] sin cuenta online: JUGAR pide el nombre de usuario\n");
+	std::fflush(stdout);
+}
+bool AccountDialogOpen() {
+	std::lock_guard lock(Acc::m);
+	return Acc::ask_open;
+}
+int NameFilter(ImGuiInputTextCallbackData* d) { // only what the server accepts (letters, numbers, _ and -)
+	const ImWchar c = d->EventChar;
+	return (c < 0x80 && (std::isalnum(static_cast<int>(c)) || c == '_' || c == '-')) ? 0 : 1;
+}
+bool AccountDialog() {
+	bool play = false;
+	// The worker's answer (taken here, on the launcher's thread).
+	{
+		std::unique_lock lock(Acc::m);
+		if (Acc::ask_code != 2) {
+			const int         code = Acc::ask_code;
+			const std::string name = Acc::ask_try_name, pass = Acc::ask_try_pass, err = Acc::ask_err;
+			Acc::ask_code = 2;
+			lock.unlock();
+			if (code == On::kRegOk || code == On::kRegNoAnswer) {
+				SetAccount(name, pass, code == On::kRegNoAnswer);
+				if (code == On::kRegOk) std::printf("[cuenta] creada automaticamente: %s\n", name.c_str());
+				else std::printf("[cuenta] el servidor no responde: %s guardada, se crea en segundo plano al conectar\n", name.c_str());
+				std::fflush(stdout);
+				lock.lock();
+				Acc::ask_open = false;
+				play          = true;
+			} else {
+				lock.lock();
+				Acc::ask_msg = code == On::kRegTaken ? I18n::T("Ese nombre ya existe, elige otro") : std::string(I18n::T("No se pudo crear la cuenta: ")) + err;
+				std::printf("[cuenta] %s: %s\n", name.c_str(), code == On::kRegTaken ? "ese nombre ya existe" : err.c_str());
+				std::fflush(stdout);
+			}
+		}
+		if (!Acc::ask_open) return play;
+	}
+	const float u = g_unit;
+	if (!ImGui::IsPopupOpen("##cuenta_online")) ImGui::OpenPopup("##cuenta_online");
+	const ImGuiIO& io = ImGui::GetIO();
+	ImGui::SetNextWindowPos({io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
+	ImGui::SetNextWindowSize({std::round(560 * u), 0});
+	ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4 {0.06f, 0.055f, 0.05f, 0.97f});
+	ImGui::PushStyleColor(ImGuiCol_Border, kGold);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {std::round(28 * u), std::round(24 * u)});
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+	if (ImGui::BeginPopupModal("##cuenta_online", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+	                                                       ImGuiWindowFlags_NoSavedSettings)) {
+		const bool busy = Acc::ask_busy.load();
+		ImGui::PushFont(DisplayFont(), std::round(30 * u));
+		ImGui::TextColored(kGold, "%s", I18n::T("Cuenta online"));
+		ImGui::PopFont();
+		ImGui::PushFont(g_font_semi, std::round(17 * u));
+		ImGui::PushTextWrapPos(0.0f);
+		ImGui::TextColored(kDim, "%s", I18n::T("Elige tu nombre para jugar online: con él sumas puntos y sales en la clasificación. La contraseña se crea sola y se guarda en este PC (puedes cambiarla en el lanzador)."));
+		ImGui::PopTextWrapPos();
+		ImGui::Spacing();
+		ImGui::TextColored(kGold, "%s", I18n::T("Nombre de usuario:"));
+		ImGui::SetNextItemWidth(-1.0f);
+		if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+		ImGui::BeginDisabled(busy);
+		const bool enter = ImGui::InputText("##cuenta_nombre", Acc::ask_name, sizeof(Acc::ask_name),
+		                                    ImGuiInputTextFlags_CallbackCharFilter | ImGuiInputTextFlags_EnterReturnsTrue, NameFilter);
+		ImGui::EndDisabled();
+		std::string msg;
+		{
+			std::lock_guard lock(Acc::m);
+			msg = Acc::ask_msg;
+		}
+		if (busy) ImGui::TextColored(kDim, "%s", I18n::T("Creando cuenta..."));
+		else if (!msg.empty()) ImGui::TextColored(kWarn, "%s", msg.c_str());
+		ImGui::Spacing();
+		const ImVec2 bs {std::round(240 * u), std::round(50 * u)};
+		ImGui::BeginDisabled(busy);
+		const bool accept = Anim::Button(I18n::T("Aceptar"), bs, u) || enter;
+		ImGui::SameLine();
+		const bool back = Anim::Button(I18n::T("Volver"), bs, u) || ImGui::IsKeyPressed(ImGuiKey_Escape, false); // back to the launcher (no JUGAR without a name)
+		ImGui::EndDisabled();
+		ImGui::PopFont();
+		if (accept && !busy) {
+			const std::string name = Acc::ask_name;
+			if (!ValidName(name)) {
+				std::lock_guard lock(Acc::m);
+				Acc::ask_msg = I18n::T("Escribe un nombre (1-16 letras, números, _ o -)");
+			} else {
+				Acc::ask_busy = true;
+				{
+					std::lock_guard lock(Acc::m);
+					Acc::ask_msg.clear();
+				}
+				std::thread([name] {
+					const std::string pass = RandomPassword();
+					const std::string host = On::ServerHost(); // (online10) this PC's server or the public one
+					std::string       err;
+					const auto        r = On::RegisterAccount(host, name, pass, &err);
+					{
+						std::lock_guard lock(Acc::m);
+						Acc::ask_code     = r;
+						Acc::ask_err      = err;
+						Acc::ask_try_name = name;
+						Acc::ask_try_pass = pass;
+					}
+					Acc::ask_busy = false;
+					Bump();
+				}).detach();
+			}
+		}
+		if (back && !busy) {
+			{
+				std::lock_guard lock(Acc::m);
+				Acc::ask_open = false;
+			}
+			ImGui::CloseCurrentPopup();
+		}
+		ImGui::EndPopup();
+	}
+	ImGui::PopStyleVar(2);
+	ImGui::PopStyleColor(2);
+	return play;
+}
+// The pending account (server down at JUGAR): registered in the background, never on the frame thread. Taken name (not
+// ours: our password does not log in): a short suffix (-1234) and again. The disk updated here; the frame thread only
+// copies the strings (AccountTick).
+void AccountTick() {
+	if (Acc::bg_have.load(std::memory_order_relaxed)) {
+		std::string name, pass;
+		{
+			std::lock_guard lock(Acc::m);
+			name = Acc::bg_name, pass = Acc::bg_pass;
+			Acc::bg_have = false;
+		}
+		if (g_saved.online_password == pass) SetAccount(name, pass, false); // (unless the player changed it meanwhile)
+	}
+	if (Acc::bg_started.load(std::memory_order_relaxed) || !g_saved.online_pending || g_saved.online_name.empty() || g_saved.online_password.empty()) return;
+	if (Acc::bg_started.exchange(true)) return;
+	std::thread([first = g_saved.online_name, pass = g_saved.online_password] {
+		std::string name = first;
+		std::mt19937 rng(std::random_device {}());
+		for (int wait = 15, taken = 0;;) {
+			const std::string host = On::ServerHost();
+			std::string       err;
+			auto              r = On::RegisterAccount(host, name, pass, &err);
+			if (r == On::kRegTaken && On::CheckAccount(host, name, pass)) r = On::kRegOk; // already ours (an earlier reply lost)
+			if (r == On::kRegOk) {
+				{
+					std::lock_guard disk(Acc::disk_m);
+					Settings on_disk;
+					if (LoadSettings(g_rt.ini_path, &on_disk) && on_disk.online_password == pass) {
+						on_disk.online_name    = name;
+						on_disk.online_pending = false;
+						(void)SaveSettings(g_rt.ini_path, on_disk);
+					}
+				}
+				{
+					std::lock_guard lock(Acc::m);
+					Acc::bg_name = name, Acc::bg_pass = pass;
+				}
+				Acc::bg_have = true;
+				std::printf("[cuenta] creada automaticamente: %s\n", name.c_str());
+				std::fflush(stdout);
+				Bump();
+				return;
+			}
+			if (r == On::kRegTaken && ++taken <= 20) {
+				char sfx[8];
+				std::snprintf(sfx, sizeof(sfx), "-%04u", static_cast<unsigned>(rng() % 10000));
+				name = first.substr(0, 11) + sfx;
+				std::printf("[cuenta] %s ya existe en el servidor: se prueba %s\n", first.c_str(), name.c_str());
+				std::fflush(stdout);
+				continue;
+			}
+			if (r == On::kRegRefused) {
+				std::printf("[cuenta] el servidor rechaza la cuenta %s: %s (cambiala en el lanzador)\n", name.c_str(), err.c_str());
+				std::fflush(stdout);
+				return;
+			}
+			std::printf("[cuenta] servidor sin respuesta: la cuenta %s se reintenta en %d s\n", name.c_str(), wait);
+			std::fflush(stdout);
+			std::this_thread::sleep_for(std::chrono::seconds(wait));
+			wait = std::min(wait * 2, 300);
+		}
+	}).detach();
+}
 // The flat values of a key in the server's /kyty/estado JSON (a tiny reader for our own answer).
 std::vector<std::string> Strings(const std::string& json, const std::string& array_key) {
 	std::vector<std::string> out;
@@ -11248,6 +11496,7 @@ void Presented() {
 	Cheats::Tick();      // (trucos) each presented frame (DrawInGame runs only with the overlay up); work every 0.5 s
 	ChatUi::Start();     // (chat1) once: the chat's worker (messages and friends' notices in the game)
 	Invocar::Start();    // (invocar1) once, only with KYTY_INVOCAR=1: the F3 list's worker
+	Multiplayer::AccountTick(); // (cuenta-auto) the account chosen with the server down: created when it answers
 }
 
 void WindowCreated(SDL_Window* window) {
@@ -11556,6 +11805,11 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 		ImGui::NewFrame();
 		if (g_config_mode) Draw(io.DisplaySize.x, io.DisplaySize.y);
 		else DrawLauncher(io.DisplaySize.x, io.DisplaySize.y);
+		Multiplayer::AccountTick(); // (cuenta-auto) a pending account: created in the background
+		if (Multiplayer::AccountDialog()) { // (cuenta-auto) the name written at JUGAR: saved, then the game
+			Save();
+			g_start_result = 1;
+		}
 		if (!g_config_mode) {
 			// (launcher1) The launcher rises out of black (0.6 s, ease-out cubic): the art, the fog and the column together.
 			const float t = static_cast<float>(static_cast<double>(SDL_GetPerformanceCounter() - fade_t0) / pace_freq / 0.6);

@@ -367,6 +367,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	if (s->online_server.empty()) s->online_server = "127.0.0.1";
 	str("multijugador_cuenta", s->online_name);
 	str("multijugador_clave", s->online_password);
+	boo("multijugador_cuenta_pendiente", s->online_pending); // (cuenta-auto)
 	str("multijugador_amigos", s->online_friends); // (chat1)
 	boo("chat_traducir", s->chat_translate); // (chat-tr)
 	boo("sin_trucos", s->no_cheats); // (stats1)
@@ -742,6 +743,8 @@ std::string SettingsText(const Settings& s) {
 	  << "multijugador_servidor=" << s.online_server << "\n"
 	  << "multijugador_cuenta=" << s.online_name << "\n"
 	  << "multijugador_clave=" << s.online_password << "\n"
+	  << "; 1: la cuenta se eligio al pulsar JUGAR con el servidor caido; se crea sola en segundo plano al conectar\n"
+	  << "multijugador_cuenta_pendiente=" << b(s.online_pending) << "\n"
 	  << "; Amigos del chat (nombres de cuenta separados por comas)\n"
 	  << "multijugador_amigos=" << s.online_friends << "\n"
 	  << "; Traducir chat: 1 los mensajes recibidos se ven en el idioma del menu (Google / MyMemory, gratis)\n"

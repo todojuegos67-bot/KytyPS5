@@ -71,6 +71,11 @@ bool        CreateAccount(const std::string& /*host*/, const std::string& /*name
 	if (error != nullptr) *error = I18n::T("online no incluido en esta compilación");
 	return false;
 }
+RegResult   RegisterAccount(const std::string& /*host*/, const std::string& /*name*/, const std::string& /*password*/, std::string* error) {
+	if (error != nullptr) *error = I18n::T("online no incluido en esta compilación");
+	return kRegRefused;
+}
+bool        CheckAccount(const std::string& /*host*/, const std::string& /*name*/, const std::string& /*password*/) { return false; }
 std::string ServerState(const std::string& /*host_port*/) { return {}; }
 bool        Chat(const std::string& /*host_port*/, const std::string& /*name*/, const std::string& /*password*/, const std::string& /*to*/,
                  const std::string& /*text*/, std::vector<ChatMessage>* /*inbox*/, std::vector<std::string>* /*online*/, std::string* error) {
@@ -606,6 +611,34 @@ bool CreateAccount(const std::string& host, const std::string& name, const std::
 		return false;
 	}
 	return true;
+}
+
+RegResult RegisterAccount(const std::string& host, const std::string& name, const std::string& password, std::string* error) {
+	OnlineCore::J body = OnlineCore::J::Obj();
+	body.Set("name", OnlineCore::J::Str(name));
+	body.Set("password", OnlineCore::J::Str(password));
+	int         status = 0;
+	std::string reply;
+	if (!HttpPost(host + ":" + std::to_string(kAccountPort), "/cuenta/registro", OnlineCore::Dump(body), 4000, &status, &reply) || status == 0) {
+		if (error) *error = std::string(I18n::T("el servidor no responde (")) + host + ":" + std::to_string(kAccountPort) + ")";
+		return kRegNoAnswer;
+	}
+	OnlineCore::J j;
+	if (OnlineCore::Parse(reply, &j) && j.Get("ok") != nullptr && j.Get("ok")->t == OnlineCore::J::T::Bool && j.Get("ok")->b) return kRegOk;
+	if (error) *error = (j.Get("error") ? j.Get("error")->AsStr() : I18n::T("respuesta no válida"));
+	if (status == 409) return kRegTaken;
+	return status >= 500 ? kRegNoAnswer : kRegRefused;
+}
+
+bool CheckAccount(const std::string& host, const std::string& name, const std::string& password) {
+	OnlineCore::J body = OnlineCore::J::Obj();
+	body.Set("name", OnlineCore::J::Str(name));
+	body.Set("password", OnlineCore::J::Str(password));
+	int         status = 0;
+	std::string reply;
+	if (!HttpPost(host + ":" + std::to_string(kAccountPort), "/cuenta/login", OnlineCore::Dump(body), 4000, &status, &reply)) return false;
+	OnlineCore::J j;
+	return OnlineCore::Parse(reply, &j) && j.Get("ok") != nullptr && j.Get("ok")->t == OnlineCore::J::T::Bool && j.Get("ok")->b;
 }
 
 std::string ServerState(const std::string& host_port) {

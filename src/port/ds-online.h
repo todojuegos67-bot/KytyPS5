@@ -37,6 +37,13 @@ std::string ReadCode(const std::string& text); // a DS- code, IP:port, host:port
 std::string DataFolder();
 // (online5) Account on the server (port 31413): register or log in. true: ok; *error: the server's reason.
 bool CreateAccount(const std::string& host, const std::string& name, const std::string& password, std::string* error);
+// (cuenta-auto) The same register (/cuenta/registro, same protocol) with the cases told apart: kRegOk, kRegTaken (409:
+// "ese nombre ya existe"; a login with this password tells if it is already ours), kRegNoAnswer (server down or no
+// reply), kRegRefused (any other refusal, *error the server's reason).
+enum RegResult { kRegOk = 1, kRegTaken = 0, kRegNoAnswer = -1, kRegRefused = -2 };
+RegResult RegisterAccount(const std::string& host, const std::string& name, const std::string& password, std::string* error);
+// (cuenta-auto) POST /cuenta/login: true when name + password are a valid account on the server.
+bool CheckAccount(const std::string& host, const std::string& name, const std::string& password);
 // (online5) The server's state (/kyty/estado) as JSON text ("" if it does not answer).
 std::string ServerState(const std::string& host_port);
 // (chat1) One call to /kyty/chat: sends `text` to `to` (both empty: only reads), returns the messages waiting for this
