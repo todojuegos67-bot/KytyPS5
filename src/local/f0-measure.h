@@ -24,6 +24,7 @@
 //
 // Off: each hook is one test of a static bool.
 
+#include "local/cadena.h"
 #include <cstdint>
 
 namespace Libs::Graphics {
@@ -130,6 +131,8 @@ void WaitNote(int kind, int64_t ns, const void* ret) noexcept;
 class WaitScope {
 public:
 	WaitScope(int kind, const void* ret) noexcept {
+		m_cadena = Cadena::WaitBegin(); // (cadena 2, KYTY_CADENA: una carga si apagado)
+		m_cadena_kind = kind, m_ret = ret;
 		if (!On() && !WaitsOn()) return;
 		if (Depth()++ != 0 || !WaitTimed()) {
 			m_kind = -2;
@@ -138,6 +141,7 @@ public:
 		m_kind = kind, m_ret = ret, m_t0 = WaitNowNs();
 	}
 	~WaitScope() {
+		if (m_cadena != 0) Cadena::WaitEnd(m_cadena, m_cadena_kind, m_ret);
 		if (m_kind == -1) return;
 		--Depth();
 		if (m_kind >= 0) WaitNote(m_kind, WaitNowNs() - m_t0, m_ret);
@@ -151,6 +155,8 @@ private:
 		return depth;
 	}
 	int         m_kind = -1;
+	int         m_cadena_kind = 0;
+	uint64_t    m_cadena      = 0;
 	int64_t     m_t0   = 0;
 	const void* m_ret  = nullptr;
 };

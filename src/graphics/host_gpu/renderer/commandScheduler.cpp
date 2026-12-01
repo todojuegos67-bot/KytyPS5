@@ -173,7 +173,7 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 	      }
 	      uint64_t next = 0;
 	      while (!stop.stop_requested()) {
-		      if (!LiveTrace::g_on.load(std::memory_order_relaxed)) {
+		      if (!LiveTrace::g_on.load(std::memory_order_relaxed) && !Cadena::g_on.load(std::memory_order_relaxed)) { // (cadena: TickDone)
 			      next = 0;
 			      std::this_thread::sleep_for(std::chrono::milliseconds(5));
 			      continue;
