@@ -681,7 +681,6 @@ void SaveIcons(State& s, const std::map<std::string, Bytes>& files) {
 	}
 }
 
-bool SoundWanted();
 bool PopupWanted();
 void SyncFromSave(State& s);
 
@@ -691,8 +690,7 @@ void Load(State& s) {
 	if (!Loader::SystemContentParamSfoGetString("TITLE_ID", &s.title_id) || s.title_id.empty()) s.title_id = "UNKNOWN";
 	s.store = std::filesystem::path("_SaveData") / s.title_id / "trophies.json";
 	const uint32_t lang = Config::GetConsoleLanguage();
-	std::printf("Trophy: init (title %s, sound %s, popups %s)\n", s.title_id.c_str(), SoundWanted() ? "on" : "off",
-	            PopupWanted() ? "on" : "off");
+	std::printf("Trophy: init (title %s, sound off, popups %s)\n", s.title_id.c_str(), PopupWanted() ? "on" : "off");
 	s.words             = LabelFor(Primary(lang));
 	if (!Loader::SystemContentParamSfoGetString("TITLE", &s.title)) s.title.clear();
 
@@ -846,53 +844,8 @@ void Load(State& s) {
 	SyncFromSave(s); // (1109) the trophies the game's save already proves
 }
 
-// The chime: our own, synthesized (two bell-like partials rising a fifth, soft attack, exponential decay).
-// KYTY_TROPHY_SOUND=0 turns it off.
-bool SoundWanted() {
-	const char* v = std::getenv("KYTY_TROPHY_SOUND");
-	return v == nullptr || (v[0] != '0' && Lower(v) != "off" && Lower(v) != "false");
-}
-void PlayChime() {
-	if (!SoundWanted()) return;
-	std::thread([] {
-		static std::mutex        m;
-		static SDL_AudioDeviceID device = 0;
-		std::lock_guard          lock(m);
-		if (device == 0) {
-			if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) return;
-			SDL_AudioSpec want {}, have {};
-			want.freq     = 48000;
-			want.format   = AUDIO_F32SYS;
-			want.channels = 2;
-			want.samples  = 1024;
-			device        = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
-			if (device == 0) return;
-			SDL_PauseAudioDevice(device, 0);
-		}
-		constexpr int    rate = 48000;
-		constexpr double pi   = 3.14159265358979323846;
-		const int        n    = rate * 9 / 10;
-		std::vector<float> buf(size_t(n) * 2);
-		struct Note {
-			double start, freq, amp;
-		};
-		const Note notes[] = {{0.00, 784.0, 0.22}, {0.11, 1174.7, 0.20}, {0.22, 1568.0, 0.13}}; // G5, D6, G6
-		for (int i = 0; i < n; i++) {
-			const double t = double(i) / rate;
-			double       v = 0;
-			for (const auto& nt: notes) {
-				const double u = t - nt.start;
-				if (u < 0) continue;
-				const double env = std::min(1.0, u / 0.006) * std::exp(-u * 5.5);
-				v += nt.amp * env * (std::sin(2 * pi * nt.freq * u) + 0.25 * std::sin(2 * pi * nt.freq * 2.01 * u) +
-				                     0.08 * std::sin(2 * pi * nt.freq * 3.0 * u));
-			}
-			const double fade = i > n - 2400 ? double(n - i) / 2400.0 : 1.0;
-			buf[size_t(i) * 2] = buf[size_t(i) * 2 + 1] = static_cast<float>(v * fade * 0.6);
-		}
-		SDL_QueueAudio(device, buf.data(), static_cast<uint32_t>(buf.size() * sizeof(float)));
-	}).detach();
-}
+// (souls-ui) No sound when a trophy is won (the user's request): the chime (PlayChime, KYTY_TROPHY_SOUND) is gone; the
+// popup alone (systemOverlay.cpp DrawTrophy) shows it.
 
 bool PopupWanted() {
 	const char* v = std::getenv("KYTY_TROPHY_POPUP");
@@ -1487,7 +1440,6 @@ std::shared_ptr<const Toast> CurrentToast(float* seconds) {
 	const auto now = std::chrono::steady_clock::now();
 	if (s.shown_at == std::chrono::steady_clock::time_point {}) {
 		s.shown_at = now;
-		PlayChime();
 	}
 	float t = std::chrono::duration<float>(now - s.shown_at).count();
 	if (t >= s.queue.front()->seconds) {
@@ -1495,7 +1447,6 @@ std::shared_ptr<const Toast> CurrentToast(float* seconds) {
 		s.shown_at = {};
 		if (s.queue.empty()) return nullptr;
 		s.shown_at = now;
-		PlayChime();
 		t = 0.0f;
 	}
 	if (seconds != nullptr) *seconds = t;

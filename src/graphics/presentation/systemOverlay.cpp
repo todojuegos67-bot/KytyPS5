@@ -8,6 +8,7 @@
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "imgui.h"
+#include "imgui_internal.h" // (souls-ui) ShadeVertsLinearColorGradientKeepAlpha: the trophy banner's metal letters
 #include "imgui_impl_vulkan.h"
 #include "libs/controller.h"
 #include "libs/dialog.h"
@@ -758,6 +759,32 @@ struct SystemOverlay::Impl {
 		if (exists(fonts + "consolab.ttf")) {
 			(void)AddFontFile(fonts + "consolab.ttf", ImFontConfig());
 		}
+		// (souls-ui) The soulslike overlays' faces, added here at start (never while playing): Cinzel (OFL,
+		// LICENSES/Cinzel-OFL.txt) from the exe's resources for the titles and banners ("Cinzel": the port's
+		// FindFont("Cinzel") finds it, so its Cinzel() no longer adds one in the middle of a game), and Windows' own
+		// Palatino Linotype Bold (else Georgia Bold) for names and text. Rasterized at each size drawn (ImGui 1.92).
+		if (HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(3), MAKEINTRESOURCEW(10)); res != nullptr) {
+			if (HGLOBAL mem = LoadResource(nullptr, res); mem != nullptr) {
+				void*       data = LockResource(mem);
+				const DWORD size = SizeofResource(nullptr, res);
+				if (data != nullptr && size > 0) {
+					ImFontConfig cfg;
+					cfg.FontDataOwnedByAtlas = false; // (the resource stays mapped for the process' life)
+					cfg.OversampleH = cfg.OversampleV = 1;
+					cfg.PixelSnapH                    = true;
+					cfg.RasterizerMultiply            = 1.08f;
+					std::snprintf(cfg.Name, sizeof(cfg.Name), "%s", "Cinzel");
+					display_font = io.Fonts->AddFontFromMemoryTTF(data, static_cast<int>(size), 32.0f, &cfg);
+				}
+			}
+		}
+		for (const char* face: {"palab.ttf", "georgiab.ttf"}) {
+			if (!exists(fonts + face)) continue;
+			ImFontConfig cfg;
+			cfg.RasterizerMultiply = 1.1f;
+			serif_font             = AddFontFile(fonts + face, cfg);
+			if (serif_font != nullptr) break;
+		}
 		// The dialogs draw the game's own texts (save names and their detail, messages), which are not
 		// ASCII: the system's CJK face where Windows has one, with the ranges those texts use. Plain
 		// "?" for every character is what the default font, which only holds ASCII, drew before.
@@ -1251,66 +1278,220 @@ struct SystemOverlay::Impl {
 		ImGui::PopFont();
 	}
 
-	// The trophy popup, top right as the PS5's: a dark rounded card sliding in from the right with the icon, the
-	// grade (its color) over "Trofeo obtenido" and the trophy's name; it fades out at the end. Draw-list only (no
-	// window, no texture: the icon is its 48x48 cells). Returns the card (x0, y0, x1, y1).
+	// (souls-ui) The trophy, soulslike. First the banner across the screen (above its middle), as the games' "DEMON VANQUISHED":
+	// a dark band fading in (soft at its four edges), TROFEO OBTENIDO in Cinzel capitals in the grade's metal (top light
+	// to deep metal), a soft glow and a brief flash, the letter spacing opening slowly, a gold rule with rhombi growing
+	// from the centre, the trophy's name under it, a faint light sweeping across and a few embers rising; it fades out.
+	// Then the card at the top right (where the PS5's goes): dark stone, a bone hairline and a gold one inside, rhombi in
+	// the corners, the icon in a frame of the grade's metal, a light running once along its top and bottom edges, the
+	// grade and "Trofeo obtenido" in Cinzel, the name and the description in Palatino. All by real time (t: steady
+	// clock), fixed font sizes (nothing re-rasterized while it moves), draw lists only. The save sync's short toasts
+	// (< 4 s): the card alone. Returns the area drawn this frame (x0, y0, x1, y1), for frame generation's static rect.
+	static uint32_t NextCodepoint(const char*& p) {
+		const auto c = static_cast<unsigned char>(*p);
+		const int  n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+		uint32_t   v = n == 1 ? c : n == 2 ? (c & 0x1fu) : n == 3 ? (c & 0x0fu) : (c & 0x07u);
+		for (int i = 1; i < n && p[i] != 0; i++) v = (v << 6u) | (static_cast<unsigned char>(p[i]) & 0x3fu);
+		for (int i = 0; i < n && *p != 0; i++) p++;
+		return v;
+	}
+	static std::string UpperLatin(const std::string& s) { // ASCII and Latin-1 letters (á -> Á)
+		std::string o;
+		for (size_t i = 0; i < s.size(); i++) {
+			const auto c = static_cast<unsigned char>(s[i]);
+			if (c >= 'a' && c <= 'z') o += static_cast<char>(c - 32);
+			else if (c == 0xC3 && i + 1 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0xA0 && static_cast<unsigned char>(s[i + 1]) <= 0xBE &&
+			         static_cast<unsigned char>(s[i + 1]) != 0xB7)
+				o += static_cast<char>(0xC3), o += static_cast<char>(static_cast<unsigned char>(s[++i]) - 0x20);
+			else o += static_cast<char>(c);
+		}
+		return o;
+	}
+	// Text letter by letter with extra spacing (whole pixels); dl == nullptr: only measured.
+	static float Tracked(ImDrawList* dl, ImFont* f, float size, ImVec2 at, ImU32 col, const std::string& t, float tracking) {
+		float x = std::round(at.x);
+		for (const char* p = t.c_str(); *p != 0;) {
+			const char* q = p;
+			(void)NextCodepoint(q);
+			if (dl != nullptr) dl->AddText(f, size, {x, std::round(at.y)}, col, p, q);
+			x += f->CalcTextSizeA(size, FLT_MAX, 0.0f, p, q).x + tracking;
+			p = q;
+		}
+		return x - std::round(at.x) - tracking;
+	}
+	static ImU32 Rgba(const int* c, float a) {
+		return IM_COL32(c[0], c[1], c[2], static_cast<int>(255.0f * std::clamp(a, 0.0f, 1.0f) + 0.5f));
+	}
+	static float Smooth(float e0, float e1, float x) {
+		const float k = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+		return k * k * (3.0f - 2.0f * k);
+	}
+	// A rhombus (filled or outlined).
+	static void Rhomb(ImDrawList* dl, ImVec2 c, float r, ImU32 col, bool filled = true) {
+		const ImVec2 p[4] = {{c.x, c.y - r}, {c.x + r, c.y}, {c.x, c.y + r}, {c.x - r, c.y}};
+		if (filled) dl->AddConvexPolyFilled(p, 4, col);
+		else dl->AddPolyline(p, 4, col, ImDrawFlags_Closed, 1.0f);
+	}
+	// A thin gold rule fading out at both ends, a rhombus in the middle and two small ones beside it.
+	static void Rule(ImDrawList* dl, float x0, float x1, float y, float alpha, float unit) {
+		static const int gold[3] = {170, 146, 98}, hi[3] = {222, 198, 142};
+		if (x1 - x0 < 4.0f) return;
+		y             = std::round(y) + 0.5f;
+		const float c = std::round((x0 + x1) * 0.5f), t = std::max(1.0f, std::round(unit)), g = std::min(18.0f * unit, (x1 - x0) * 0.3f);
+		dl->AddRectFilledMultiColor({x0, y - t * 0.5f}, {c - g, y + t * 0.5f}, Rgba(gold, 0), Rgba(gold, alpha * 0.85f), Rgba(gold, alpha * 0.85f), Rgba(gold, 0));
+		dl->AddRectFilledMultiColor({c + g, y - t * 0.5f}, {x1, y + t * 0.5f}, Rgba(gold, alpha * 0.85f), Rgba(gold, 0), Rgba(gold, 0), Rgba(gold, alpha * 0.85f));
+		Rhomb(dl, {c, y}, 6.0f * unit, Rgba(hi, alpha));
+		Rhomb(dl, {c, y}, 10.0f * unit, Rgba(gold, alpha * 0.7f), false);
+		Rhomb(dl, {c - g + 3.0f * unit, y}, 2.5f * unit, Rgba(gold, alpha));
+		Rhomb(dl, {c + g - 3.0f * unit, y}, 2.5f * unit, Rgba(gold, alpha));
+	}
+
 	ImVec4 DrawTrophy(const Libs::Trophy::Toast& toast, float t, const vk::Rect2D& region, float unit) {
-		// (step5) t is real time (CurrentToast: steady clock), so the motion does not depend on the game's frame rate.
-		// In: 0.45 s ease-out quint slide from the right with a fade and a slight zoom; out: the last 0.45 s, ease-in
-		// cubic slide back with the fade. Positions are sub-pixel (no stepping); the text is snapped to whole pixels.
-		const float t_in = 0.45f, t_out = 0.45f;
-		const float pin  = std::clamp(t / t_in, 0.0f, 1.0f);
-		const float pout = std::clamp((t - (toast.seconds - t_out)) / t_out, 0.0f, 1.0f);
-		const float q    = 1.0f - pin;
-		const float ein  = 1.0f - q * q * q * q * q;
-		const float eout = pout * pout * pout;
+		// The grade's metal: light (top of the letters) and deep (bottom). 1 platinum, 2 gold, 3 silver, 4 bronze.
+		static const int kLight[5][3] = {{236, 226, 206}, {236, 244, 255}, {255, 236, 178}, {244, 246, 250}, {246, 206, 166}};
+		static const int kDeep[5][3]  = {{170, 146, 98}, {150, 172, 204}, {196, 146, 64}, {150, 154, 164}, {158, 94, 52}};
+		static const int kBone[3] = {226, 219, 202}, kBoneDim[3] = {150, 145, 133}, kGold[3] = {170, 146, 98}, kGoldHi[3] = {222, 198, 142};
+		const int        g        = toast.grade >= 1 && toast.grade <= 4 ? toast.grade : 0;
+		// (The names in Japanese, Chinese, Korean: the CJK face; Greek / Cyrillic: Palatino; Latin: Cinzel + Palatino.)
+		bool wide = false, cjk = false;
+		for (const std::string* str: {&toast.name, &toast.label, &toast.detail, &toast.grade_text})
+			for (const char* p = str->c_str(); *p != 0;) {
+				const uint32_t cp = NextCodepoint(p);
+				wide              = wide || (cp >= 0x250 && cp < 0x2000) || cp >= 0x2E80;
+				cjk               = cjk || cp >= 0x2E80;
+			}
+		ImFont* base  = hud_font != nullptr ? hud_font : ImGui::GetFont();
+		ImFont* text  = cjk && dialog_font != nullptr ? dialog_font : serif_font != nullptr ? serif_font : base;
+		ImFont* title = !wide && display_font != nullptr ? display_font : text;
+		auto*   draw  = ImGui::GetForegroundDrawList();
+		const float rx = static_cast<float>(region.offset.x), ry = static_cast<float>(region.offset.y);
+		const float W = static_cast<float>(region.extent.width), H = static_cast<float>(region.extent.height);
+		ImVec4      out {0, 0, 0, 0};
+		const auto  add = [&](float x0, float y0, float x1, float y1) {
+            if (out.z <= out.x) out = {x0, y0, x1, y1};
+            else out = {std::min(out.x, x0), std::min(out.y, y0), std::max(out.z, x1), std::max(out.w, y1)};
+		};
+		const bool  banner    = toast.seconds >= 4.0f;
+		const float kBanner   = 3.3f;
+		const float card_from = banner ? kBanner - 0.45f : 0.0f;
+
+		// ---- The banner.
+		if (banner && t < kBanner) {
+			const float a  = Smooth(0.0f, 0.7f, t) * (1.0f - Smooth(kBanner - 0.9f, kBanner, t));
+			// (Above the middle: the game's own "DEMONIO DERROTADO" / "HAS MUERTO" band, often at the same moment, is at the middle.)
+			const float cx = std::round(rx + W * 0.5f), cy = std::round(ry + H * 0.30f);
+			const std::string label = wide ? toast.label : UpperLatin(toast.label);
+			const float       ts    = std::round(58.0f * unit), ns = std::round(27.0f * unit);
+			const float       open  = 1.0f - std::pow(1.0f - std::clamp(t / kBanner, 0.0f, 1.0f), 2.0f);
+			const float       tr    = std::round(ts * (wide ? 0.02f : 0.10f + 0.07f * open));
+			const float       tw    = Tracked(nullptr, title, ts, {0, 0}, 0, label, tr);
+			const float       bw    = std::min(W, std::max(tw, 520.0f * unit) + 520.0f * unit), bh = std::round(86.0f * unit);
+			const float       bx0 = cx - bw * 0.5f, bx1 = cx + bw * 0.5f, fade = bw * 0.28f;
+			// The band: black, soft at the top and bottom and at both ends.
+			const ImU32 k0 = IM_COL32(0, 0, 0, 0), k1 = IM_COL32(0, 0, 0, static_cast<int>(165 * a));
+			for (int half = 0; half < 2; half++) {
+				const float y0 = half == 0 ? cy - bh : cy, y1 = half == 0 ? cy : cy + bh;
+				const ImU32 top = half == 0 ? k0 : k1, bot = half == 0 ? k1 : k0;
+				draw->AddRectFilledMultiColor({bx0, y0}, {bx0 + fade, y1}, k0, half == 0 ? k0 : k1, half == 0 ? k1 : k0, k0);
+				draw->AddRectFilledMultiColor({bx0 + fade, y0}, {bx1 - fade, y1}, top, top, bot, bot);
+				draw->AddRectFilledMultiColor({bx1 - fade, y0}, {bx1, y1}, half == 0 ? k0 : k1, k0, k0, half == 0 ? k1 : k0);
+			}
+			// A faint light sweeping across the band once.
+			if (const float p = std::clamp((t - 0.35f) / 1.6f, 0.0f, 1.0f); p > 0.0f && p < 1.0f) {
+				const float x = cx - tw * 0.7f + p * tw * 1.4f, sw = 70.0f * unit, sl = sw * 0.6f, k = a * std::sin(p * 3.14159f) * 0.10f;
+				const float y0 = cy - bh * 0.7f, y1 = cy + bh * 0.7f;
+				draw->AddQuadFilled({x - sw, y0}, {x, y0}, {x - sl, y1}, {x - sw - sl, y1}, Rgba(kGoldHi, k * 0.5f));
+				draw->AddQuadFilled({x, y0}, {x + sw, y0}, {x + sw - sl, y1}, {x - sl, y1}, Rgba(kGoldHi, k));
+			}
+			// Embers rising through the band (a fixed cycle per ember: no state).
+			for (int i = 0; i < 26; i++) {
+				const uint32_t hsh = static_cast<uint32_t>(i + 1) * 2654435761u;
+				const float    r0 = static_cast<float>(hsh & 0xffffu) / 65535.0f, r1 = static_cast<float>(hsh >> 16u) / 65535.0f;
+				const float    ph = std::fmod(r1 + t * (0.18f + 0.22f * r0), 1.0f);
+				const float    ex = bx0 + fade * 0.5f + (bw - fade) * r0 + std::sin(t * (0.6f + r1) + static_cast<float>(i)) * 14.0f * unit;
+				const float    ey = cy + bh * (1.0f - ph * 2.2f);
+				const float    k  = a * std::sin(ph * 3.14159f) * (0.55f + 0.45f * std::sin(t * (6.0f + 4.0f * r1) + static_cast<float>(i)));
+				const float    er = (0.9f + 1.4f * r1) * unit;
+				const bool     soul = (i % 3) == 0;
+				const ImU32    hue  = soul ? IM_COL32(196, 216, 255, static_cast<int>(40 * k)) : IM_COL32(255, 172, 92, static_cast<int>(40 * k));
+				draw->AddCircleFilled({ex, ey}, er * 3.2f, hue, 10);
+				draw->AddCircleFilled({ex, ey}, er, soul ? IM_COL32(220, 232, 255, static_cast<int>(230 * k)) : IM_COL32(255, 236, 200, static_cast<int>(230 * k)), 8);
+			}
+			// The title: dark halo, the metal's glow, then the letters shaded light -> deep, a brief flash at the start.
+			const float  tx = std::round(cx - tw * 0.5f), ty = std::round(cy - ts * 0.78f);
+			const float  flash = std::exp(-t * 3.5f) * Smooth(0.0f, 0.25f, t);
+			for (int d = 0; d < 8; d++) {
+				const float an = static_cast<float>(d) * 0.785398f;
+				Tracked(draw, title, ts, {tx + std::cos(an) * 5.0f * unit, ty + std::sin(an) * 5.0f * unit}, Rgba(kDeep[g], a * (0.06f + 0.10f * flash)), label, tr);
+			}
+			Tracked(draw, title, ts, {tx + 2.0f * unit, ty + 3.0f * unit}, IM_COL32(0, 0, 0, static_cast<int>(200 * a)), label, tr);
+			const int v0 = draw->VtxBuffer.Size;
+			Tracked(draw, title, ts, {tx, ty}, IM_COL32(255, 255, 255, static_cast<int>(255 * a)), label, tr);
+			ImGui::ShadeVertsLinearColorGradientKeepAlpha(draw, v0, draw->VtxBuffer.Size, {tx, ty + ts * 0.15f}, {tx, ty + ts * 1.0f}, Rgba(kLight[g], 1.0f),
+			                                              Rgba(kDeep[g], 1.0f));
+			if (flash > 0.02f) Tracked(draw, title, ts, {tx, ty}, IM_COL32(255, 250, 235, static_cast<int>(120 * a * flash)), label, tr);
+			// The rule, growing from the centre, and the trophy's name under it.
+			const float grow = 1.0f - std::pow(1.0f - std::clamp((t - 0.15f) / 0.9f, 0.0f, 1.0f), 3.0f);
+			const float half = (tw * 0.5f + 90.0f * unit) * grow, ly = cy + ts * 0.42f;
+			Rule(draw, cx - half, cx + half, ly, a, unit);
+			const float  wrap = std::min(W * 0.8f, 1100.0f * unit);
+			const ImVec2 nsz  = text->CalcTextSizeA(ns, FLT_MAX, wrap, toast.name.c_str());
+			const float  na   = a * Smooth(0.35f, 0.9f, t);
+			const ImVec2 np {std::round(cx - nsz.x * 0.5f), std::round(ly + 14.0f * unit)};
+			draw->AddText(text, ns, {np.x + 2.0f, np.y + 2.0f}, IM_COL32(0, 0, 0, static_cast<int>(210 * na)), toast.name.c_str(), nullptr, wrap);
+			draw->AddText(text, ns, np, Rgba(kBone, na), toast.name.c_str(), nullptr, wrap);
+			add(bx0, cy - bh * 1.3f, bx1, cy + bh);
+		}
+
+		// ---- The card, top right.
+		const float tc = t - card_from;
+		if (tc < 0.0f) return out;
+		const float span = toast.seconds - card_from;
+		const float pin = std::clamp(tc / 0.5f, 0.0f, 1.0f), pout = std::clamp((tc - (span - 0.5f)) / 0.5f, 0.0f, 1.0f);
+		const float q = 1.0f - pin, ein = 1.0f - q * q * q * q * q, eout = pout * pout * pout;
 		const float alpha = std::min(1.0f, pin * 1.8f) * (1.0f - eout);
-		if (alpha <= 0.0f) return {};
-		auto*       draw = ImGui::GetForegroundDrawList();
-		// (The names in Japanese, Chinese, Korean, Cyrillic...: the CJK face; Latin text: the panels' face.)
-		bool wide = false;
-		for (const unsigned char c: toast.name + toast.label + toast.detail) wide = wide || c >= 0xd0;
-		ImFont*     font = wide && dialog_font != nullptr ? dialog_font : hud_font != nullptr ? hud_font : ImGui::GetFont();
-		// Whole-pixel sizes: ImGui bakes each size, so the glyphs are rasterized at the size drawn (crisp at 1440p).
-		const float big = std::round(23.0f * unit), small = std::round(16.0f * unit);
-		const float icon = std::round(64.0f * unit), pad = std::round(13.0f * unit);
-		const std::string top = toast.grade_text.empty() ? toast.label : toast.grade_text + "  \xc2\xb7  " + toast.label;
-		const float text_w = std::max(font->CalcTextSizeA(big, FLT_MAX, 0.0f, toast.name.c_str()).x,
-		                              font->CalcTextSizeA(small, FLT_MAX, 0.0f, top.c_str()).x + 18.0f * unit);
-		const float detail_w = std::min(font->CalcTextSizeA(small, FLT_MAX, 0.0f, toast.detail.c_str()).x, 520.0f * unit);
-		const float w = std::min(pad * 3.0f + icon + std::max(text_w, detail_w) + 12.0f * unit, static_cast<float>(region.extent.width) * 0.45f);
-		const float h = icon + pad * 2.0f + (toast.detail.empty() ? 0.0f : small + 4.0f * unit);
+		if (alpha <= 0.0f) return out;
+		const float big = std::round(24.0f * unit), small = std::round(15.0f * unit), desc = std::round(17.0f * unit);
+		const float icon = std::round(64.0f * unit), pad = std::round(14.0f * unit);
+		const std::string top = wide ? (toast.grade_text.empty() ? toast.label : toast.grade_text + "  \xc2\xb7  " + toast.label)
+		                             : UpperLatin(toast.grade_text.empty() ? toast.label : toast.grade_text + "  \xc2\xb7  " + toast.label);
+		const float top_tr = wide ? 0.0f : std::round(small * 0.14f);
+		const float text_w = std::max(text->CalcTextSizeA(big, FLT_MAX, 0.0f, toast.name.c_str()).x, Tracked(nullptr, title, small, {0, 0}, 0, top, top_tr));
+		const float detail_w = std::min(text->CalcTextSizeA(desc, FLT_MAX, 0.0f, toast.detail.c_str()).x, 520.0f * unit);
+		const float w = std::min(pad * 3.0f + icon + std::max(text_w, detail_w) + 16.0f * unit, W * 0.45f);
+		const float h = icon + pad * 2.0f + (toast.detail.empty() ? 0.0f : desc + 6.0f * unit);
 		const float margin = 28.0f * unit;
-		const float x1_end = static_cast<float>(region.offset.x) + static_cast<float>(region.extent.width) - margin;
+		const float x1_end = rx + W - margin;
 		const float travel = w + margin + 24.0f * unit;
-		const float zoom   = 0.97f + 0.03f * ein;
-		const float cx     = x1_end - w * 0.5f + (1.0f - ein) * travel * 0.6f + eout * travel;
-		const float cy     = static_cast<float>(region.offset.y) + 20.0f * unit + h * 0.5f;
-		const float x0 = cx - w * 0.5f * zoom, x1 = cx + w * 0.5f * zoom, y0 = cy - h * 0.5f * zoom, y1 = cy + h * 0.5f * zoom;
-		const auto  a     = [&](int v) { return static_cast<int>(static_cast<float>(v) * alpha); };
-		const float round = 12.0f * unit;
-		const int   g     = toast.grade >= 1 && toast.grade <= 4 ? toast.grade : 4;
-		const ImU32 grade = Libs::Trophy::CupColor(g, alpha);
-		const ImU32 grade_soft = Libs::Trophy::CupColor(g, alpha * 0.22f);
-		// A soft shadow (wider, fainter layers) and a faint glow in the grade's colour.
-		for (int k = 6; k >= 1; k--) {
+		const float x1 = std::round(x1_end + (1.0f - ein) * travel * 0.55f + eout * travel), x0 = x1 - std::round(w);
+		const float y0 = std::round(ry + 20.0f * unit), y1 = y0 + std::round(h);
+		const float th = std::max(1.0f, std::round(unit));
+		// A soft shadow, then the stone (semi-transparent ink), the bone hairline and the gold one inside, rhombi.
+		for (int k = 5; k >= 1; k--) {
 			const float e = static_cast<float>(k) * 3.0f * unit;
-			draw->AddRectFilled({x0 - e, y0 - e + 5.0f * unit}, {x1 + e, y1 + e + 5.0f * unit}, IM_COL32(0, 0, 0, a(16)), round + e);
+			draw->AddRectFilled({x0 - e, y0 - e + 5.0f * unit}, {x1 + e, y1 + e + 5.0f * unit}, IM_COL32(0, 0, 0, static_cast<int>(18 * alpha)), e);
 		}
-		for (int k = 3; k >= 1; k--) {
-			const float e = static_cast<float>(k) * 2.0f * unit;
-			draw->AddRect({x0 - e, y0 - e}, {x1 + e, y1 + e}, Libs::Trophy::CupColor(g, alpha * 0.10f / static_cast<float>(k)), round + e, 0, 2.0f * unit);
+		draw->AddRectFilledMultiColor({x0, y0}, {x1, y1}, IM_COL32(24, 26, 33, static_cast<int>(228 * alpha)), IM_COL32(24, 26, 33, static_cast<int>(228 * alpha)),
+		                              IM_COL32(8, 9, 12, static_cast<int>(238 * alpha)), IM_COL32(8, 9, 12, static_cast<int>(238 * alpha)));
+		draw->AddRectFilledMultiColor({x0, y0}, {x1, y0 + h * 0.5f}, Rgba(kDeep[g], alpha * 0.10f), Rgba(kDeep[g], alpha * 0.10f), Rgba(kDeep[g], 0), Rgba(kDeep[g], 0));
+		draw->AddRect({x0, y0}, {x1, y1}, Rgba(kBoneDim, alpha * 0.60f), 0, 0, th);
+		draw->AddRect({x0 + 4 * th, y0 + 4 * th}, {x1 - 4 * th, y1 - 4 * th}, Rgba(kGold, alpha * 0.40f), 0, 0, th);
+		for (int k = 0; k < 4; k++) Rhomb(draw, {k & 1 ? x1 : x0, k & 2 ? y1 : y0}, 5.0f * unit, Rgba(kGoldHi, alpha * 0.95f));
+		// The light running once along the top edge (left -> right) and the bottom one (right -> left).
+		if (const float p = std::clamp((tc - 0.25f) / 1.1f, 0.0f, 1.0f); p > 0.0f && p < 1.0f) {
+			const float k = alpha * std::sin(p * 3.14159f), len = 90.0f * unit;
+			for (int e = 0; e < 2; e++) {
+				const float yy = e == 0 ? y0 : y1, xc = e == 0 ? x0 + (x1 - x0) * p : x1 - (x1 - x0) * p;
+				const float a0 = std::max(x0, xc - len), a1 = std::min(x1, xc + len);
+				draw->AddRectFilledMultiColor({a0, yy - 2.5f * th}, {xc, yy + 2.5f * th}, Rgba(kGoldHi, 0), Rgba(kGoldHi, k * 0.25f), Rgba(kGoldHi, k * 0.25f), Rgba(kGoldHi, 0));
+				draw->AddRectFilledMultiColor({xc, yy - 2.5f * th}, {a1, yy + 2.5f * th}, Rgba(kGoldHi, k * 0.25f), Rgba(kGoldHi, 0), Rgba(kGoldHi, 0), Rgba(kGoldHi, k * 0.25f));
+				draw->AddRectFilledMultiColor({a0, yy - 0.5f * th}, {xc, yy + 0.5f * th}, Rgba(kLight[g], 0), Rgba(kLight[g], k), Rgba(kLight[g], k), Rgba(kLight[g], 0));
+				draw->AddRectFilledMultiColor({xc, yy - 0.5f * th}, {a1, yy + 0.5f * th}, Rgba(kLight[g], k), Rgba(kLight[g], 0), Rgba(kLight[g], 0), Rgba(kLight[g], k));
+			}
 		}
-		// The card: dark stone with a cool top light, a thin tarnished-brass border and the grade's accent bar.
-		draw->AddRectFilled({x0, y0}, {x1, y1}, IM_COL32(20, 21, 25, a(238)), round);
-		draw->AddRectFilledMultiColor({x0 + round * 0.5f, y0 + 1.0f}, {x1 - round * 0.5f, y0 + h * 0.45f}, IM_COL32(120, 130, 150, a(26)),
-		                              IM_COL32(120, 130, 150, a(26)), IM_COL32(120, 130, 150, 0), IM_COL32(120, 130, 150, 0));
-		draw->AddRect({x0, y0}, {x1, y1}, IM_COL32(196, 170, 120, a(110)), round, 0, std::max(1.0f, 1.25f * unit));
-		draw->AddRectFilled({x0 + 1.0f, y0 + round}, {x0 + 1.0f + 4.0f * unit, y1 - round}, grade, 2.0f * unit);
-		// The icon: the trophy's own (48x48 cells from the package), else a cup in the grade's colour; framed in the grade.
-		const float ix = x0 + pad + 4.0f * unit, iy = y0 + pad;
-		const float is = icon * zoom;
-		draw->AddRectFilled({ix - 2.0f * unit, iy - 2.0f * unit}, {ix + is + 2.0f * unit, iy + is + 2.0f * unit}, grade_soft, 9.0f * unit);
+		// The icon: the trophy's own (48x48 cells from the package), else a cup in the grade's colour; a metal frame.
+		const float ix = x0 + pad + 2.0f * unit, iy = y0 + pad, is = icon;
+		draw->AddRectFilled({ix - 4.0f * unit, iy - 4.0f * unit}, {ix + is + 4.0f * unit, iy + is + 4.0f * unit}, IM_COL32(6, 6, 8, static_cast<int>(230 * alpha)));
 		if (!toast.icon.empty() && toast.icon_w > 0 && toast.icon_h > 0 &&
 		    toast.icon.size() >= static_cast<size_t>(toast.icon_w) * static_cast<size_t>(toast.icon_h)) {
 			const float cw = is / static_cast<float>(toast.icon_w), ch = is / static_cast<float>(toast.icon_h);
@@ -1319,33 +1500,32 @@ struct SystemOverlay::Impl {
 					const uint32_t c  = toast.icon[static_cast<size_t>(y) * toast.icon_w + x];
 					const int      ca = static_cast<int>((c >> 24u) & 0xffu);
 					if (ca == 0) continue;
-					const ImU32 col = (c & 0x00ffffffu) | (static_cast<ImU32>(a(ca)) << 24u);
+					const ImU32 col = (c & 0x00ffffffu) | (static_cast<ImU32>(static_cast<float>(ca) * alpha) << 24u);
 					const float px = ix + static_cast<float>(x) * cw, py = iy + static_cast<float>(y) * ch;
 					draw->AddRectFilled({px, py}, {px + cw + 0.35f, py + ch + 0.35f}, col); // (a hair of overlap: no seams)
 				}
 			}
 		} else {
-			draw->AddRectFilled({ix, iy}, {ix + is, iy + is}, IM_COL32(44, 46, 54, a(255)), 8.0f * unit);
-			Libs::Trophy::DrawCup(draw, ix + is * 0.1f, iy + is * 0.08f, is * 0.8f, grade, alpha);
+			draw->AddRectFilled({ix, iy}, {ix + is, iy + is}, IM_COL32(20, 22, 28, static_cast<int>(255 * alpha)));
+			Libs::Trophy::DrawCup(draw, ix + is * 0.1f, iy + is * 0.08f, is * 0.8f, g >= 1 ? Libs::Trophy::CupColor(g, alpha) : Rgba(kGoldHi, alpha), alpha);
 		}
-		draw->AddRect({ix - 1.0f, iy - 1.0f}, {ix + is + 1.0f, iy + is + 1.0f}, Libs::Trophy::CupColor(g, alpha * 0.85f), 4.0f * unit, 0,
-		              std::max(1.0f, 1.5f * unit));
-		// The text, snapped to whole pixels (no blur from fractional glyph quads).
-		const float tx = std::round(ix + is + pad), ty = std::round(iy + 5.0f * unit);
-		float       lx = tx;
-		if (!toast.grade_text.empty()) {
-			draw->AddText(font, small, {lx, ty}, grade, toast.grade_text.c_str());
-			lx += std::round(font->CalcTextSizeA(small, FLT_MAX, 0.0f, toast.grade_text.c_str()).x);
-			draw->AddText(font, small, {lx, ty}, IM_COL32(160, 160, 168, a(255)), "  \xc2\xb7  ");
-			lx += std::round(font->CalcTextSizeA(small, FLT_MAX, 0.0f, "  \xc2\xb7  ").x);
-		}
-		draw->AddText(font, small, {lx, ty}, IM_COL32(176, 170, 156, a(255)), toast.label.c_str());
+		draw->AddRect({ix - 2.0f * unit, iy - 2.0f * unit}, {ix + is + 2.0f * unit, iy + is + 2.0f * unit}, Rgba(kLight[g], alpha * 0.85f), 0, 0, th);
+		draw->AddRect({ix - 5.0f * unit, iy - 5.0f * unit}, {ix + is + 5.0f * unit, iy + is + 5.0f * unit}, Rgba(kDeep[g], alpha * 0.70f), 0, 0, th);
+		Rhomb(draw, {ix + is * 0.5f, iy - 5.0f * unit}, 3.5f * unit, Rgba(kLight[g], alpha));
+		Rhomb(draw, {ix + is * 0.5f, iy + is + 5.0f * unit}, 3.5f * unit, Rgba(kLight[g], alpha));
+		// The text, on whole pixels: the grade and "Trofeo obtenido" in tracked Cinzel, the name, the description.
+		const float  tx = std::round(ix + is + pad + 4.0f * unit), ty = std::round(iy + 3.0f * unit);
 		const ImVec4 clip {x0, y0, x1 - pad, y1};
-		draw->AddText(font, big, {tx, std::round(ty + small + 8.0f * unit)}, IM_COL32(242, 236, 222, a(255)), toast.name.c_str(), nullptr, 0.0f, &clip);
-		if (!toast.detail.empty())
-			draw->AddText(font, small, {tx, std::round(ty + small + big + 14.0f * unit)}, IM_COL32(188, 186, 180, a(255)), toast.detail.c_str(),
-			              nullptr, 0.0f, &clip);
-		return {x0, y0, x1, y1};
+		draw->PushClipRect({clip.x, clip.y}, {clip.z, clip.w}, true);
+		Tracked(draw, title, small, {tx + 1.0f, ty + 1.0f}, IM_COL32(0, 0, 0, static_cast<int>(200 * alpha)), top, top_tr);
+		Tracked(draw, title, small, {tx, ty}, Rgba(kLight[g], alpha), top, top_tr);
+		const float ny = std::round(ty + small + 8.0f * unit);
+		draw->AddText(text, big, {tx + 1.0f, ny + 2.0f}, IM_COL32(0, 0, 0, static_cast<int>(200 * alpha)), toast.name.c_str());
+		draw->AddText(text, big, {tx, ny}, Rgba(kBone, alpha), toast.name.c_str());
+		if (!toast.detail.empty()) draw->AddText(text, desc, {tx, std::round(ny + big + 8.0f * unit)}, Rgba(kBoneDim, alpha * 1.15f), toast.detail.c_str());
+		draw->PopClipRect();
+		add(x0 - 6.0f * unit, y0 - 6.0f * unit, x1 + 6.0f * unit, y1 + 12.0f * unit);
+		return out;
 	}
 
 	// Top right of the game image, below the game's own corner icon: the frame rate (KYTY_FPS_HUD)
@@ -1568,6 +1748,8 @@ struct SystemOverlay::Impl {
 	ImGuiContext*                         imgui_context      = nullptr;
 	ImFont*                               hud_font           = nullptr; // null: the default font
 	ImFont*                               dialog_font        = nullptr; // null: the default font
+	ImFont*                               display_font       = nullptr; // (souls-ui) Cinzel; null: hud_font
+	ImFont*                               serif_font         = nullptr; // (souls-ui) Palatino / Georgia Bold; null: hud_font
 	bool                                  vulkan_initialized = false;
 	bool                                  shift              = false;
 	bool                                  symbol_mode        = false;

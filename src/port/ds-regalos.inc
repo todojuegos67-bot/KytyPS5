@@ -34,66 +34,8 @@ struct Notice {
 };
 std::deque<Notice> g_notices;
 
-// (regalo1) Short sounds of the port's own (no game audio): a list of notes made into a WAV in memory, played as Beep.
-struct Note {
-	float freq, start, dur, amp;
-};
-void PlayNotes(const std::vector<Note>& notes, std::vector<uint8_t>* cache) {
-#if defined(_WIN32)
-	auto& w = *cache;
-	if (w.empty()) {
-		const int rate = 44100;
-		float     end  = 0;
-		for (const auto& n: notes) end = std::max(end, n.start + n.dur);
-		const int          count = static_cast<int>((end + 0.25f) * rate);
-		std::vector<float> mix(static_cast<size_t>(count), 0.0f);
-		for (const auto& n: notes) {
-			const int s0 = static_cast<int>(n.start * rate), len = static_cast<int>((n.dur + 0.25f) * rate);
-			for (int i = 0; i < len && s0 + i < count; i++) {
-				const float t   = static_cast<float>(i) / rate;
-				const float env = std::min(1.0f, t * 200.0f) * (t < n.dur ? 1.0f - 0.35f * t / n.dur : 0.65f * std::exp(-(t - n.dur) * 14.0f));
-				mix[static_cast<size_t>(s0 + i)] += n.amp * env *
-				                                     (std::sin(6.2831853f * n.freq * t) + 0.35f * std::sin(6.2831853f * n.freq * 2 * t) +
-				                                      0.12f * std::sin(6.2831853f * n.freq * 3 * t));
-			}
-		}
-		std::vector<int16_t> pcm(static_cast<size_t>(count));
-		for (int i = 0; i < count; i++) pcm[static_cast<size_t>(i)] = static_cast<int16_t>(std::clamp(mix[static_cast<size_t>(i)], -1.0f, 1.0f) * 32767);
-		auto put32 = [&](uint32_t v) { for (int k = 0; k < 4; k++) w.push_back(static_cast<uint8_t>(v >> (8 * k))); };
-		auto put16 = [&](uint16_t v) { w.push_back(static_cast<uint8_t>(v)); w.push_back(static_cast<uint8_t>(v >> 8)); };
-		const uint32_t bytes = static_cast<uint32_t>(count * 2);
-		for (char c: std::string("RIFF")) w.push_back(static_cast<uint8_t>(c));
-		put32(36 + bytes);
-		for (char c: std::string("WAVEfmt ")) w.push_back(static_cast<uint8_t>(c));
-		put32(16); put16(1); put16(1); put32(rate); put32(rate * 2); put16(2); put16(16);
-		for (char c: std::string("data")) w.push_back(static_cast<uint8_t>(c));
-		put32(bytes);
-		const auto* b = reinterpret_cast<const uint8_t*>(pcm.data());
-		w.insert(w.end(), b, b + bytes);
-	}
-	PlaySoundW(reinterpret_cast<LPCWSTR>(w.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-#else
-	(void)notes;
-	(void)cache;
-#endif
-}
-// The cup's fanfare: C5 E5 G5 rising, then a held C major chord with the C6 on top (about 1.3 s).
-void Fanfare() {
-	static std::vector<uint8_t> wav;
-	PlayNotes({{523.3f, 0.00f, 0.13f, 0.16f}, {659.3f, 0.13f, 0.13f, 0.16f}, {784.0f, 0.26f, 0.13f, 0.16f},
-	           {523.3f, 0.42f, 0.80f, 0.10f}, {659.3f, 0.42f, 0.80f, 0.10f}, {784.0f, 0.42f, 0.80f, 0.10f}, {1046.5f, 0.42f, 0.80f, 0.14f}},
-	          &wav);
-}
-// (perder1) A lost round: two low falling notes (E4, C4), soft.
-void Lost() {
-	static std::vector<uint8_t> wav;
-	PlayNotes({{329.6f, 0.0f, 0.22f, 0.12f}, {261.6f, 0.26f, 0.45f, 0.12f}}, &wav);
-}
-// A gift: two bright notes (G5, C6).
-void Jingle() {
-	static std::vector<uint8_t> wav;
-	PlayNotes({{784.0f, 0.0f, 0.09f, 0.16f}, {1046.5f, 0.10f, 0.22f, 0.16f}}, &wav);
-}
+// (souls-ui) No sound for the rewards (the cup's fanfare, the lost round's notes and the gift's jingle are gone: the
+// user's request; only the summon countdown's bells remain, SoulsUi::Bell).
 
 Inv::Kind KindOf(char k) {
 	switch (k) {
@@ -152,7 +94,6 @@ void Pick(int tier, std::set<std::string> given) {
 	g_sending = false;
 	if (pick->unique) g_given.insert(Key(*pick)); // (until the server's list says it too)
 	g_notices.push_back({std::string(I18n::T("Regalo por tus puntos: ")) + name, pick->kind, std::chrono::steady_clock::now()});
-	Jingle();
 }
 
 void TryNow() { // (g_m held) start what is owed, if the game can take it
@@ -222,42 +163,10 @@ bool Showing() {
 	return !g_notices.empty();
 }
 
-// A small glyph for the item's kind, gold on dark (no game art).
-void Glyph(ImDrawList* dl, ImVec2 c, float r, char kind, ImU32 col) {
-	const float t = std::max(1.0f, r * 0.16f);
-	switch (kind) {
-		case 'W': // a sword
-			dl->AddLine({c.x - r * 0.7f, c.y + r * 0.7f}, {c.x + r * 0.75f, c.y - r * 0.75f}, col, t * 1.3f);
-			dl->AddLine({c.x - r * 0.65f, c.y + r * 0.05f}, {c.x - r * 0.05f, c.y + r * 0.65f}, col, t);
-			break;
-		case 'A': // a helmet
-			dl->PathArcTo(c, r * 0.75f, 3.14159f, 6.28318f);
-			dl->PathStroke(col, 0, t * 1.2f);
-			dl->AddLine({c.x - r * 0.75f, c.y}, {c.x - r * 0.75f, c.y + r * 0.6f}, col, t);
-			dl->AddLine({c.x + r * 0.75f, c.y}, {c.x + r * 0.75f, c.y + r * 0.6f}, col, t);
-			dl->AddLine({c.x - r * 0.4f, c.y + r * 0.1f}, {c.x + r * 0.4f, c.y + r * 0.1f}, col, t);
-			break;
-		case 'R': // a ring with a stone
-			dl->AddCircle({c.x, c.y + r * 0.15f}, r * 0.6f, col, 24, t * 1.2f);
-			dl->AddCircleFilled({c.x, c.y - r * 0.5f}, r * 0.22f, col);
-			break;
-		case 'M': { // a spark
-			ImVec2 p[8];
-			for (int i = 0; i < 8; i++) {
-				const float a = i * 0.785398f, rr = (i % 2 == 0 ? 0.85f : 0.3f) * r;
-				p[i]          = {c.x + std::cos(a) * rr, c.y + std::sin(a) * rr};
-			}
-			dl->AddConcavePolyFilled(p, 8, col);
-			break;
-		}
-		default: // a flask
-			dl->AddCircle({c.x, c.y + r * 0.25f}, r * 0.5f, col, 20, t);
-			dl->AddRect({c.x - r * 0.18f, c.y - r * 0.75f}, {c.x + r * 0.18f, c.y - r * 0.2f}, col, 0, 0, t);
-			break;
-	}
-}
-
-// The notices: a small card at the top centre, 5 s each (one at a time), fading in and out.
+// (souls-ui) The notices: one at a time at the top centre (where they were: under the top edge, clear of the HUD),
+// 5 s each. Soulslike: the stone panel slides down and fades in, the light runs along its edges, an aged-metal medallion
+// with the item's kind (sword, helm, ring, flame for magic, flask) and a candle halo, "REGALO POR TUS PUNTOS" in tracked
+// Cinzel over the item's name in Palatino, a few embers rising from the medallion; it fades out at the end.
 void Draw(float width, float height) {
 	std::lock_guard lock(g_m);
 	if (g_notices.empty()) return;
@@ -270,26 +179,35 @@ void Draw(float width, float height) {
 	}
 	const auto& n    = g_notices.front();
 	const float unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
-	const float a    = std::min(std::clamp(t / 0.3f, 0.0f, 1.0f), std::clamp((5.0f - t) / 0.5f, 0.0f, 1.0f));
+	const float in   = SoulsUi::Ease(t / 0.55f), a = std::min(SoulsUi::Smooth(0.0f, 0.45f, t), SoulsUi::Smooth(5.0f, 4.4f, t));
+	const float tm   = static_cast<float>(Anim::Now());
 	auto*       dl   = ImGui::GetForegroundDrawList();
-	ImFont*     f    = g_font_semi != nullptr ? g_font_semi : ImGui::GetFont();
-	const float fs   = std::round(26 * unit), ic = 22 * unit, pad = 16 * unit;
-	const ImVec2 sz  = f->CalcTextSizeA(fs, FLT_MAX, 0, n.text.c_str());
-	const float  w   = sz.x + ic * 2 + pad * 3, h = std::max(sz.y, ic * 2) + pad * 2;
-	const float  y   = std::round(height * 0.1f - (1.0f - a) * 20 * unit);
+	// "Regalo por tus puntos: <item>": the header and the item apart (any other text: one line).
+	const std::string prefix = I18n::T("Regalo por tus puntos: ");
+	std::string       head, item = n.text;
+	if (n.text.compare(0, prefix.size(), prefix) == 0) {
+		head = prefix.substr(0, prefix.find_last_not_of(" :") + 1);
+		item = n.text.substr(prefix.size());
+	}
+	head              = SoulsUi::Caps(head);
+	ImFont*     hf    = SoulsUi::TitleFor(head);
+	ImFont*     f     = SoulsUi::TextFor(item);
+	const float hs    = std::round(16 * unit), fs = std::round(27 * unit), ic = std::round(30 * unit), pad = std::round(18 * unit);
+	const float htr   = std::round(hs * 0.16f);
+	const float hw    = head.empty() ? 0.0f : SoulsUi::Heading(nullptr, hf, hs, {0, 0}, head, 1, htr);
+	const ImVec2 sz   = f->CalcTextSizeA(fs, FLT_MAX, 0, item.c_str());
+	const float  tw   = std::max(sz.x, hw), th = (head.empty() ? 0.0f : hs + 8 * unit) + sz.y;
+	const float  w    = std::round(tw + ic * 2 + pad * 3.5f), h = std::round(std::max(th, ic * 2) + pad * 2);
+	const float  y    = std::round(height * 0.1f - (1.0f - in) * 24 * unit);
 	const ImVec2 p0 {std::round((width - w) * 0.5f), y}, p1 {p0.x + w, y + h};
-	const int    A   = static_cast<int>(255 * a);
-	dl->AddRectFilled({p0.x + 3 * unit, p0.y + 5 * unit}, {p1.x + 3 * unit, p1.y + 5 * unit}, IM_COL32(0, 0, 0, 60 * A / 255), 12 * unit);
-	dl->AddRectFilledMultiColor(p0, p1, IM_COL32(30, 28, 34, 235 * A / 255), IM_COL32(22, 21, 26, 235 * A / 255), IM_COL32(14, 14, 18, 235 * A / 255),
-	                            IM_COL32(20, 19, 24, 235 * A / 255));
-	dl->AddRect(p0, p1, IM_COL32(222, 196, 140, 210 * A / 255), 10 * unit, 0, std::max(1.0f, 1.6f * unit));
-	const ImVec2 c {p0.x + pad + ic, (p0.y + p1.y) * 0.5f};
-	const float  glow = 0.5f + 0.5f * std::sin(t * 5.0f);
-	dl->AddCircleFilled(c, ic * (1.05f + 0.1f * glow), IM_COL32(240, 206, 120, static_cast<int>(50 * a)));
-	dl->AddCircleFilled(c, ic, IM_COL32(60, 48, 30, A));
-	dl->AddCircle(c, ic, IM_COL32(222, 196, 140, A), 32, std::max(1.0f, 1.4f * unit));
-	Glyph(dl, c, ic * 0.62f, n.kind, IM_COL32(240, 214, 150, A));
-	dl->AddText(f, fs, {c.x + ic + pad, (p0.y + p1.y - sz.y) * 0.5f}, IM_COL32(240, 230, 210, A), n.text.c_str());
+	SoulsUi::Panel(dl, p0, p1, unit, a, tm, t);
+	const ImVec2 c {std::round(p0.x + pad + ic), std::round((p0.y + p1.y) * 0.5f)};
+	SoulsUi::Ash(dl, {c.x - ic * 1.4f, c.y - ic * 3.0f}, {c.x + ic * 1.4f, c.y}, a * (1.0f - SoulsUi::Smooth(2.5f, 4.5f, t)), tm, 10, unit);
+	DsStyle::Medallion(dl, SoulsUi::IconFor(n.kind), c, ic, a, 0.6f + 0.4f * std::exp(-t * 1.5f), tm, 0.0f);
+	const float tx = std::round(c.x + ic + pad), ty = std::round((p0.y + p1.y - th) * 0.5f);
+	if (!head.empty()) SoulsUi::Heading(dl, hf, hs, {tx, ty}, head, a * 0.95f, htr, SoulsUi::kGoldLight, DsStyle::kGold);
+	SoulsUi::Ink(dl, f, fs, {tx, head.empty() ? ty : ty + hs + 8 * unit}, DsStyle::C(DsStyle::kBone, a), item);
+	Bump(); // (the animation)
 }
 
 } // namespace Regalo

@@ -77,37 +77,8 @@ int                   g_last_beep = 0; // (invocar8) the countdown number alread
 std::atomic<int>      g_net_state {0};   // the session state +0x74 (game thread)
 std::atomic<bool>     g_leave {false};   // the top row was chosen: GameThreadTick leaves
 
-// (invocar8) The countdown's tick: 90 ms, a soft bell (A5; C6 on the last one), as ChatUi::Chime (PlaySoundW, memory).
-void Beep(bool last) {
-#if defined(_WIN32)
-	static std::vector<uint8_t> wav[2];
-	auto& w = wav[last ? 1 : 0];
-	if (w.empty()) {
-		const int            rate = 44100, n = rate * 18 / 100;
-		const float          f    = last ? 1046.5f : 880.0f;
-		std::vector<int16_t> pcm(n);
-		for (int i = 0; i < n; i++) {
-			const float t = static_cast<float>(i) / rate;
-			const float a = std::min(1.0f, t * 300.0f) * std::exp(-t * 22.0f);
-			pcm[i]        = static_cast<int16_t>(std::clamp(a * (std::sin(6.2831853f * f * t) + 0.2f * std::sin(6.2831853f * f * 3 * t)) * 0.22f, -1.0f, 1.0f) * 32767);
-		}
-		auto put32 = [&](uint32_t v) { for (int k = 0; k < 4; k++) w.push_back(static_cast<uint8_t>(v >> (8 * k))); };
-		auto put16 = [&](uint16_t v) { w.push_back(static_cast<uint8_t>(v)); w.push_back(static_cast<uint8_t>(v >> 8)); };
-		const uint32_t bytes = static_cast<uint32_t>(n * 2);
-		for (char c: std::string("RIFF")) w.push_back(static_cast<uint8_t>(c));
-		put32(36 + bytes);
-		for (char c: std::string("WAVEfmt ")) w.push_back(static_cast<uint8_t>(c));
-		put32(16); put16(1); put16(1); put32(rate); put32(rate * 2); put16(2); put16(16);
-		for (char c: std::string("data")) w.push_back(static_cast<uint8_t>(c));
-		put32(bytes);
-		const auto* b = reinterpret_cast<const uint8_t*>(pcm.data());
-		w.insert(w.end(), b, b + bytes);
-	}
-	PlaySoundW(reinterpret_cast<LPCWSTR>(w.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-#else
-	(void)last;
-#endif
-}
+// (souls-ui) The countdown's sound: SoulsUi::Bell (deep bells for 5..1 and a stronger one at zero, one WAV made at
+// start), played whole when it begins; the old 90 ms tick per number (Beep) is gone.
 std::chrono::steady_clock::time_point g_wait_until {};
 
 uint64_t Rd64(uint64_t a) {
@@ -579,6 +550,7 @@ void Start() {
 	const std::string name = g_saved.online_name, pass = g_saved.online_password;
 	std::printf("[invocar] activo (KYTY_INVOCAR=1): F3 lista de jugadores en el juego, cuenta %s\n", name.c_str());
 	Libs::Network::Online::SetGameThreadHook(&GameThreadTick); // (invocar6)
+	SoulsUi::Bell::Prepare(); // (souls-ui) the countdown's bells made now, on a worker thread (never at the countdown)
 	std::fflush(stdout);
 	std::thread([name, pass] {
 		const std::string host = On::ServerHost() + ":" + std::to_string(On::kDefaultPort);
@@ -668,6 +640,7 @@ void Start() {
 							g_count_start = std::chrono::steady_clock::now();
 							g_counting    = true;
 							g_last_beep   = 0;
+							SoulsUi::Bell::Play(); // (souls-ui) the countdown's bells, whole
 							g_waiting     = false;
 							std::printf("[duelo] entrando en el mundo de %s como fantasma rojo\n", a.who.c_str());
 						} else if (a.yes && !a.account.empty()) {
@@ -713,6 +686,7 @@ void Answer(bool yes) { // (g_m held)
 		g_counting    = true;
 		g_last_beep   = 0;
 		g_waiting     = false;
+		SoulsUi::Bell::Play(); // (souls-ui) the countdown's bells, whole
 	}
 }
 
@@ -937,27 +911,148 @@ bool OnEvent(const SDL_Event& e) {
 	return false;
 }
 
-// A dark stone card with a gold edge (the chat notices' look), drawn on the foreground list: no ImGui input needed.
-void Card(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float unit) {
-	const float r = 12 * unit;
-	for (int k = 3; k >= 1; k--)
-		dl->AddRectFilled({p0.x - k * 3 * unit, p0.y - k * 2 * unit}, {p1.x + k * 3 * unit, p1.y + k * 5 * unit}, IM_COL32(0, 0, 0, 40), r + k * 3 * unit);
-	dl->AddRectFilledMultiColor(p0, p1, IM_COL32(30, 28, 34, 240), IM_COL32(22, 21, 26, 240), IM_COL32(14, 14, 18, 240), IM_COL32(20, 19, 24, 240));
-	dl->AddRect(p0, p1, IM_COL32(222, 196, 140, 210), r, 0, std::max(1.0f, 1.6f * unit));
-	dl->AddRect({p0.x + 4 * unit, p0.y + 4 * unit}, {p1.x - 4 * unit, p1.y - 4 * unit}, IM_COL32(222, 196, 140, 60), r * 0.7f, 0, 1.0f);
+// (souls-ui) The cards: SoulsUi::Panel (dark semi-transparent stone, bone and gold hairlines, corner brackets and rhombi,
+// a crest on the top edge, the light running along the edges). `since`: seconds since it appeared.
+void Card(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float unit, float since = 99.0f) {
+	SoulsUi::Panel(dl, p0, p1, unit, 1.0f, static_cast<float>(Anim::Now()), since);
 }
 
+// (souls-ui) The round's end, as the games' "VICTORY ACHIEVED" / "YOU DIED" (6.5 s). Won: the screen dims at its edges
+// (a vignette: the HUD stays readable), slow thin rays and a halo behind the gold cup rising into place, the central black
+// band, "¡VICTORIA EN DUELO!" / "COPA GANADOR RONDA" in Cinzel shaded gold with a glow, a short flash and its spacing
+// opening slowly, a rule growing from the centre, the winners and points in Palatino, the reward ("¡Has obtenido 200
+// almas!") in pale soul light, embers and soul motes rising. Lost: the same band in dried blood, "HAS PERDIDO" in deep red
+// Cinzel, who won, and the round's table between rules. All by real time, fixed font sizes.
+void DrawRoundEnd(float width, float height, const Port::Online::InvokeState::Cup& cup, float t, float kLen) {
+	const bool  won  = std::find(cup.winners.begin(), cup.winners.end(), g_saved.online_name) != cup.winners.end();
+	const float unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
+	const float a    = SoulsUi::Smooth(0.0f, 0.6f, t) * (1.0f - SoulsUi::Smooth(kLen - 0.8f, kLen, t));
+	const float tm   = static_cast<float>(Anim::Now());
+	const float open = SoulsUi::Ease(t / kLen);
+	auto*       dl   = ImGui::GetForegroundDrawList();
+	DsStyle::Vignette(dl, {0, 0}, {width, height}, a * 0.55f);
+	std::string names;
+	for (const auto& n: cup.winners) names += (names.empty() ? "" : ", ") + n;
+	const float cx = std::round(width * 0.5f);
+	if (!won) { // (perder1) the loser: sober, no cup, no rays
+		const float       cy    = std::round(height * 0.42f);
+		const std::string title = SoulsUi::Caps(I18n::T("HAS PERDIDO"));
+		ImFont*           tf    = SoulsUi::TitleFor(title);
+		const float       ts    = std::round(66 * unit);
+		SoulsUi::Band(dl, cx, cy, std::min(width, 1500 * unit), std::round(92 * unit), a * 0.80f, {24, 4, 4});
+		SoulsUi::Ash(dl, {cx - 520 * unit, cy - 160 * unit}, {cx + 520 * unit, cy + 60 * unit}, a * 0.6f, tm, 18, unit, true);
+		SoulsUi::BannerTitle(dl, tf, ts, cx, std::round(cy - ts * 0.72f), title, a, t, open, SoulsUi::kBloodHi, SoulsUi::kBlood);
+		float y = cy + ts * 0.42f;
+		char  pts[64];
+		std::snprintf(pts, sizeof(pts), " (%lld %s)", cup.points, cup.duel ? I18n::T("victorias") : I18n::T("pts"));
+		const std::string who = std::string(cup.winners.size() > 1 ? I18n::T("Ganadores: ") : I18n::T("Ganador: ")) + names + pts;
+		ImFont*           f   = SoulsUi::TextFor(who + names);
+		const float       ws  = std::round(30 * unit);
+		const float       wrap = width * 0.8f;
+		const ImVec2      wsz = f->CalcTextSizeA(ws, FLT_MAX, wrap, who.c_str());
+		y += 22 * unit;
+		SoulsUi::Ink(dl, f, ws, {cx - wsz.x * 0.5f, y}, DsStyle::C(DsStyle::kBone, a), who, wrap);
+		y += wsz.y + 18 * unit;
+		// the round's table: everybody by points (ties share the place), between two rules
+		const float rs = std::round(25 * unit), cw = std::round(440 * unit), x0 = cx - cw * 0.5f;
+		const size_t rows = std::min<size_t>(cup.all.size(), 6);
+		if (rows > 0) {
+			DsStyle::DiamondRule(dl, x0 - 30 * unit, x0 + cw + 30 * unit, y, a * 0.8f, unit);
+			y += 16 * unit;
+			dl->AddRectFilledMultiColor({x0 - 24 * unit, y - 6 * unit}, {x0 + cw + 24 * unit, y + rows * (rs + 8 * unit) + 4 * unit}, IM_COL32(0, 0, 0, static_cast<int>(120 * a)),
+			                            IM_COL32(0, 0, 0, static_cast<int>(120 * a)), IM_COL32(0, 0, 0, static_cast<int>(60 * a)), IM_COL32(0, 0, 0, static_cast<int>(60 * a)));
+		}
+		int       place = 0;
+		long long prev  = -1;
+		for (size_t k = 0; k < rows; k++) {
+			const auto& [n, v] = cup.all[k];
+			if (v != prev) place = static_cast<int>(k) + 1, prev = v;
+			const bool  me  = n == g_saved.online_name;
+			const ImU32 col = me ? DsStyle::C(DsStyle::kGoldHi, a) : DsStyle::C(DsStyle::kBone, a * 0.92f);
+			char        a1[16], a3[48];
+			std::snprintf(a1, sizeof(a1), "%d", place);
+			std::snprintf(a3, sizeof(a3), "%lld %s", v, I18n::T("pts"));
+			ImFont*      rf = SoulsUi::TextFor(n);
+			const ImVec2 s3 = rf->CalcTextSizeA(rs, FLT_MAX, 0, a3);
+			SoulsUi::Ink(dl, SoulsUi::Display(), rs, {x0, y}, DsStyle::C(DsStyle::kGold, a), a1);
+			SoulsUi::Ink(dl, rf, rs, {x0 + 50 * unit, y}, col, n);
+			SoulsUi::Ink(dl, rf, rs, {x0 + cw - s3.x, y}, col, a3);
+			y += rs + 8 * unit;
+		}
+		if (rows > 0) DsStyle::DiamondRule(dl, x0 - 30 * unit, x0 + cw + 30 * unit, y + 4 * unit, a * 0.8f, unit);
+		Bump();
+		return;
+	}
+	// Won: the cup rises into place over the band.
+	const float rise = SoulsUi::Ease(t / 1.0f);
+	const float pop  = 0.92f + 0.08f * SoulsUi::Ease(t / 0.6f);
+	const float glow = (0.6f + 0.4f * std::sin(t * 3.0f)) * a;
+	const float cy   = std::round(height * 0.50f);
+	const ImVec2 c {cx, height * (0.36f - 0.05f * rise)};
+	const float  s = 92 * unit * pop;
+	// slow thin rays turning behind the cup
+	const int   kRays = 14;
+	const float spin  = t * 0.18f, len = s * 3.0f;
+	for (int i = 0; i < kRays; i++) {
+		const float ang = spin + i * 6.2831853f / kRays, half = (i % 2 == 0 ? 0.045f : 0.028f);
+		const int   ra  = static_cast<int>((i % 2 == 0 ? 34 : 20) * a * (0.75f + 0.25f * std::sin(t * 1.6f + i)));
+		dl->AddTriangleFilled(c, {c.x + std::cos(ang - half) * len, c.y + std::sin(ang - half) * len},
+		                      {c.x + std::cos(ang + half) * len, c.y + std::sin(ang + half) * len}, IM_COL32(255, 214, 140, ra));
+	}
+	for (int k = 6; k >= 1; k--) // a soft halo
+		dl->AddCircleFilled(c, s * (0.45f + 0.22f * k) * (1.0f + 0.04f * glow), IM_COL32(255, 210, 130, static_cast<int>(14 * a * glow)), 48);
+	SoulsUi::Band(dl, cx, cy + 20 * unit, std::min(width, 1500 * unit), std::round(100 * unit), a * 0.72f);
+	SoulsUi::Ash(dl, {cx - 560 * unit, c.y - s * 1.6f}, {cx + 560 * unit, cy + 120 * unit}, a, tm, 30, unit);
+	DrawCup(dl, c, s, glow);
+	const std::string title = SoulsUi::Caps(cup.duel ? I18n::T("¡VICTORIA EN DUELO!") : I18n::T("COPA GANADOR RONDA"));
+	ImFont*           tf    = SoulsUi::TitleFor(title);
+	const float       ts    = std::round(58 * unit);
+	float             y     = std::round(cy - ts * 0.45f);
+	const float       tw    = SoulsUi::BannerTitle(dl, tf, ts, cx, y, title, a, t, open, SoulsUi::kGoldLight, DsStyle::kGold);
+	y += ts + 6 * unit;
+	const float grow = SoulsUi::Ease((t - 0.15f) / 0.9f);
+	const float half = (tw * 0.5f + 90 * unit) * grow;
+	DsStyle::DiamondRule(dl, cx - half, cx + half, y, a, unit);
+	y += 14 * unit;
+	const auto line = [&](const std::string& str, ImFont* f, float size, ImU32 col) {
+		const float  wrap = width * 0.8f;
+		const ImVec2 sz   = f->CalcTextSizeA(size, FLT_MAX, wrap, str.c_str());
+		SoulsUi::Ink(dl, f, size, {cx - sz.x * 0.5f, y}, col, str, wrap);
+		y += sz.y + 6 * unit;
+	};
+	const float na = a * SoulsUi::Smooth(0.35f, 0.9f, t);
+	if (cup.winners.size() > 1) {
+		const std::string tie = SoulsUi::Caps(I18n::T("EMPATE"));
+		line(tie, SoulsUi::TitleFor(tie), std::round(24 * unit), DsStyle::C(DsStyle::kGoldHi, na));
+	}
+	line(names, SoulsUi::TextFor(names), std::round(34 * unit), DsStyle::C(DsStyle::kBone, na));
+	char pts[64];
+	std::snprintf(pts, sizeof(pts), "%lld %s", cup.points, cup.duel ? I18n::T("victorias") : I18n::T("pts"));
+	line(pts, SoulsUi::Text(), std::round(24 * unit), DsStyle::C(DsStyle::kBoneDim, na));
+	// (regalo1) the reward, in soul light, breathing
+	const float       ra     = a * SoulsUi::Smooth(0.9f, 1.5f, t);
+	const std::string reward = I18n::T("¡Has obtenido 200 almas!");
+	ImFont*           rf     = SoulsUi::TextFor(reward);
+	const float       rs     = std::round(30 * unit);
+	const ImVec2      rsz    = rf->CalcTextSizeA(rs, FLT_MAX, 0, reward.c_str());
+	y += 6 * unit;
+	for (int k = 3; k >= 1; k--)
+		dl->AddEllipseFilled({cx, y + rsz.y * 0.5f}, {rsz.x * 0.5f + 30.0f * unit * k, rsz.y * 0.5f + 6.0f * unit * k},
+		                     DsStyle::C(DsStyle::kSoul, ra * 0.035f * (0.7f + 0.3f * DsStyle::Breath(tm, 2.4f))), 0.0f, 40);
+	SoulsUi::Ink(dl, rf, rs, {cx - rsz.x * 0.5f, y}, DsStyle::C({214, 228, 255}, ra), reward);
+	Bump();
+}
+
+// (souls-ui) A summon list / tab / prompt state that eases (Anim::Hot: real time).
+float Ease01(const char* key, int k, bool on) { return Anim::Hot(ImHashStr(key, 0, static_cast<ImGuiID>(k + 1)), on); }
+
 void Draw(float width, float height) {
-	if (Enabled()) { // (ronda1, regalo1) the round's cup: 6.5 s; it rises with a glow, light rays turning behind it,
-		              // sparks flying out, a short fanfare (the port's own sound); the winners also read "200 almas"
+	if (Enabled()) { // (ronda1, regalo1) the round's cup: 6.5 s (souls-ui: DrawRoundEnd; no sound)
 		std::lock_guard lock(g_m);
 		const auto now = std::chrono::steady_clock::now();
 		if (!g_cup_on && !g_cups.empty()) {
 			g_cup_on    = true;
 			g_cup_start = now;
-			const auto& w = g_cups.front().winners;
-			if (std::find(w.begin(), w.end(), g_saved.online_name) != w.end()) Regalo::Fanfare();
-			else Regalo::Lost(); // (perder1)
 		}
 		if (g_cup_on) {
 			constexpr float kLen = 6.5f;
@@ -966,110 +1061,7 @@ void Draw(float width, float height) {
 				g_cup_on = false;
 				g_cups.pop_front();
 			} else {
-				const auto& cup  = g_cups.front();
-				const bool  won  = std::find(cup.winners.begin(), cup.winners.end(), g_saved.online_name) != cup.winners.end();
-				const float unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
-				if (!won) { // (perder1) the loser: "HAS PERDIDO" and who won, sober (no rays, no sparks), fading in and out
-					const float in = std::clamp(t / 0.6f, 0.0f, 1.0f), out = std::clamp((kLen - t) / 0.6f, 0.0f, 1.0f), a = std::min(in, out);
-					auto*       dl = ImGui::GetForegroundDrawList();
-					ImFont*     f  = g_font_semi != nullptr ? g_font_semi : ImGui::GetFont();
-					dl->AddRectFilled({0, 0}, {width, height}, IM_COL32(0, 0, 0, static_cast<int>(130 * a)));
-					const float cy = height * 0.38f - (1.0f - in) * 30 * unit;
-					dl->AddRectFilled({0, cy - 20 * unit}, {width, cy + 190 * unit + cup.all.size() * 32 * unit}, IM_COL32(40, 8, 8, static_cast<int>(120 * a)));
-					const auto line = [&](const std::string& str, float size, float y, ImU32 col) {
-						const float  wrap = width * 0.8f;
-						const ImVec2 sz   = f->CalcTextSizeA(size, FLT_MAX, wrap, str.c_str());
-						dl->AddText(f, size, {(width - sz.x) * 0.5f + 2, y + 2}, IM_COL32(0, 0, 0, static_cast<int>(220 * a)), str.c_str(), nullptr, wrap);
-						dl->AddText(f, size, {(width - sz.x) * 0.5f, y}, col, str.c_str(), nullptr, wrap);
-						return sz.y;
-					};
-					std::string names;
-					for (const auto& n: cup.winners) names += (names.empty() ? "" : ", ") + n;
-					char pts[64];
-					std::snprintf(pts, sizeof(pts), " (%lld %s)", cup.points, cup.duel ? I18n::T("victorias") : I18n::T("pts"));
-					const int alpha = static_cast<int>(255 * a);
-					float     y     = cy;
-					y += line(I18n::T("HAS PERDIDO"), std::round(64 * unit), y, IM_COL32(220, 70, 60, alpha)) + 12 * unit;
-					y += line(std::string(cup.winners.size() > 1 ? I18n::T("Ganadores: ") : I18n::T("Ganador: ")) + names + pts, std::round(34 * unit), y,
-					          IM_COL32(236, 226, 214, alpha)) + 16 * unit;
-					// the round's table: everybody by points (ties share the place)
-					const float rs = std::round(26 * unit), cw = 420 * unit, x0 = (width - cw) * 0.5f;
-					int         place = 0;
-					long long   prev  = -1;
-					for (size_t k = 0; k < cup.all.size() && k < 6; k++) {
-						const auto& [n, v] = cup.all[k];
-						if (v != prev) place = static_cast<int>(k) + 1, prev = v;
-						const bool me  = n == g_saved.online_name;
-						const ImU32 col = me ? IM_COL32(250, 220, 150, alpha) : IM_COL32(236, 226, 214, alpha);
-						char a1[16], a3[48];
-						std::snprintf(a1, sizeof(a1), "%d.", place);
-						std::snprintf(a3, sizeof(a3), "%lld %s", v, I18n::T("pts"));
-						const ImVec2 s3 = f->CalcTextSizeA(rs, FLT_MAX, 0, a3);
-						dl->AddText(f, rs, {x0, y}, col, a1);
-						dl->AddText(f, rs, {x0 + 50 * unit, y}, col, n.c_str());
-						dl->AddText(f, rs, {x0 + cw - s3.x, y}, col, a3);
-						y += rs + 6 * unit;
-					}
-					Bump();
-					return;
-				}
-				const float in   = std::clamp(t / 0.45f, 0.0f, 1.0f), out = std::clamp((kLen - t) / 0.6f, 0.0f, 1.0f);
-				const float ease = 1.0f - (1.0f - in) * (1.0f - in) * (1.0f - in);
-				const float pop  = ease * (1.0f + 0.12f * std::sin(std::min(t, 0.9f) * 7.0f) * (1.0f - std::min(t / 0.9f, 1.0f)));
-				const float a    = std::min(in, out), glow = (0.6f + 0.4f * std::sin(t * 4.0f)) * a;
-				const float rise = 1.0f - std::pow(1.0f - std::clamp(t / 0.9f, 0.0f, 1.0f), 3.0f); // the cup rises into place
-				auto*       dl   = ImGui::GetForegroundDrawList();
-				ImFont*     f    = g_font_semi != nullptr ? g_font_semi : ImGui::GetFont();
-				const ImVec2 c {width * 0.5f, height * (0.46f - 0.11f * rise)};
-				const float  s = 120 * unit * pop;
-				dl->AddRectFilled({0, 0}, {width, height}, IM_COL32(0, 0, 0, static_cast<int>(120 * a)));
-				// light rays turning slowly behind the cup
-				const int   kRays = 18;
-				const float spin  = t * 0.35f, len = s * 3.4f;
-				for (int i = 0; i < kRays; i++) {
-					const float ang = spin + i * 6.2831853f / kRays, half = (i % 2 == 0 ? 0.075f : 0.045f);
-					const int   ra  = static_cast<int>((i % 2 == 0 ? 70 : 40) * a * (0.75f + 0.25f * std::sin(t * 2.0f + i)));
-					dl->AddTriangleFilled(c, {c.x + std::cos(ang - half) * len, c.y + std::sin(ang - half) * len},
-					                      {c.x + std::cos(ang + half) * len, c.y + std::sin(ang + half) * len}, IM_COL32(255, 214, 120, ra));
-				}
-				for (int k = 6; k >= 1; k--) // a soft halo
-					dl->AddCircleFilled(c, s * (0.45f + 0.22f * k) * (1.0f + 0.04f * glow), IM_COL32(255, 210, 120, static_cast<int>(18 * a * glow)), 48);
-				// sparks: each flies out from the cup, fades, and starts again (fixed pseudo-random paths)
-				for (int i = 0; i < 46; i++) {
-					const uint32_t hsh  = static_cast<uint32_t>(i) * 2654435761u;
-					const float    r0   = static_cast<float>(hsh & 0xffff) / 65535.0f, r1 = static_cast<float>(hsh >> 16) / 65535.0f;
-					const float    per  = 1.4f + r1 * 1.2f, ph = std::fmod(t + r0 * per, per) / per;
-					const float    ang  = r0 * 6.2831853f, dist = s * (0.3f + ph * (1.6f + r1 * 1.4f));
-					const ImVec2   p    {c.x + std::cos(ang) * dist, c.y + std::sin(ang) * dist - ph * ph * s * 0.4f};
-					const float    sz   = unit * (2.0f + 3.5f * r1) * (1.0f - ph * 0.6f);
-					const int      sa   = static_cast<int>(255 * a * (1.0f - ph) * std::min(1.0f, t * 2.0f));
-					dl->AddLine({p.x - sz * 2, p.y}, {p.x + sz * 2, p.y}, IM_COL32(255, 240, 190, sa), std::max(1.0f, sz * 0.5f));
-					dl->AddLine({p.x, p.y - sz * 2}, {p.x, p.y + sz * 2}, IM_COL32(255, 240, 190, sa), std::max(1.0f, sz * 0.5f));
-					dl->AddCircleFilled(p, sz * 0.7f, IM_COL32(255, 226, 150, sa));
-				}
-				DrawCup(dl, c, s, glow);
-				const auto text = [&](const std::string& str, float size, float y, ImU32 col) {
-					const float  wrap = width * 0.8f;
-					const ImVec2 sz   = f->CalcTextSizeA(size, FLT_MAX, wrap, str.c_str());
-					dl->AddText(f, size, {c.x - sz.x * 0.5f + 2, y + 2}, IM_COL32(0, 0, 0, static_cast<int>(200 * a)), str.c_str(), nullptr, wrap);
-					dl->AddText(f, size, {c.x - sz.x * 0.5f, y}, col, str.c_str(), nullptr, wrap);
-					return sz.y;
-				};
-				const int   alpha = static_cast<int>(255 * a);
-				std::string names;
-				for (const auto& n: cup.winners) names += (names.empty() ? "" : ", ") + n;
-				float y = c.y + s * 0.95f;
-				y += text(cup.duel ? I18n::T("¡VICTORIA EN DUELO!") : I18n::T("COPA GANADOR RONDA"), std::round(46 * unit), y, IM_COL32(240, 206, 120, alpha)) + 8 * unit;
-				if (cup.winners.size() > 1) y += text(I18n::T("EMPATE"), std::round(34 * unit), y, IM_COL32(232, 226, 214, alpha)) + 6 * unit;
-				y += text(names, std::round(38 * unit), y, IM_COL32(255, 255, 255, alpha)) + 6 * unit;
-				char pts[64];
-				std::snprintf(pts, sizeof(pts), "%lld %s", cup.points, cup.duel ? I18n::T("victorias") : I18n::T("pts"));
-				y += text(pts, std::round(28 * unit), y, IM_COL32(200, 194, 180, alpha)) + 12 * unit;
-				if (won) { // (regalo1) the reward, with a little pulse
-					const float pulse = 1.0f + 0.05f * std::sin(t * 6.0f);
-					text(I18n::T("¡Has obtenido 200 almas!"), std::round(34 * unit * pulse), y, IM_COL32(255, 222, 140, alpha));
-				}
-				Bump();
+				DrawRoundEnd(width, height, g_cups.front(), t, kLen);
 			}
 		}
 	}
@@ -1082,41 +1074,77 @@ void Draw(float width, float height) {
 			ChatUi::Toast(n.first, n.second, false);
 		}
 	}
-	if (!Visible()) return;
+	// (souls-ui) When the list / the notice appeared (their entrance), by real time.
+	static double      s_list_at = 0.0, s_prompt_at = 0.0;
+	static bool        s_list_was = false;
+	static std::string s_prompt_was;
+	const double       now_s = Anim::Now();
+	const float        tm    = static_cast<float>(now_s);
+	if (!Visible()) {
+		s_list_was = false;
+		s_prompt_was.clear();
+		return;
+	}
 	std::lock_guard lock(g_m);
 	const float unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
-	ImFont*     f    = g_font_semi != nullptr ? g_font_semi : ImGui::GetFont();
+	ImFont*     f    = SoulsUi::Text();
+	ImFont*     cz   = SoulsUi::Display();
 	auto*       dl   = ImGui::GetForegroundDrawList();
-	const ImU32 gold = IM_COL32(236, 206, 140, 255), ink = IM_COL32(232, 226, 214, 235), dim = IM_COL32(170, 164, 150, 220);
-	const float ts = std::round(30 * unit), bs = std::round(23 * unit), pad = std::round(22 * unit);
+	const ImU32 gold = DsStyle::C(DsStyle::kGoldHi, 1), dim = DsStyle::C(DsStyle::kBoneDim, 0.92f);
+	const float ts = std::round(30 * unit), bs = std::round(23 * unit), pad = std::round(24 * unit);
 	if (!g_inbox.empty()) { // the notice, centred: stays until answered
-		const On::Invitation& i = g_inbox.front();
+		const On::Invitation& i     = g_inbox.front();
 		const std::string     title = i.from + (i.invasion ? I18n::T(" te desafía a un duelo.") : I18n::T(" te pide ayuda en su mundo."));
-		const float           w = std::round(760 * unit);
-		const float           th = f->CalcTextSizeA(ts, FLT_MAX, w - pad * 2, title.c_str()).y; // (ayuda1) wrapped title
-		const float           qh = f->CalcTextSizeA(bs, FLT_MAX, w - pad * 2, I18n::T("¿Aceptas?")).y;
-		const char*           hint = I18n::T("Mando: cruceta elegir · Cruz (A) aceptar · Círculo (B) No");
-		const float           hh = f->CalcTextSizeA(bs * 0.8f, FLT_MAX, w - pad * 2, hint).y; // (mando2) the pad's keys
-		const float           bw = std::round(220 * unit), bh = std::round(56 * unit);
-		const float           h  = std::round(pad + th + 10 * unit + qh + 24 * unit + bh + 14 * unit + hh + pad);
+		if (s_prompt_was != i.id + title) s_prompt_was = i.id + title, s_prompt_at = now_s;
+		const float           since = static_cast<float>(now_s - s_prompt_at);
+		ImFont*               tf    = SoulsUi::TextFor(title);
+		const float           w     = std::round(780 * unit);
+		const float           th    = tf->CalcTextSizeA(ts, FLT_MAX, w - pad * 2, title.c_str()).y; // (ayuda1) wrapped title
+		const std::string     ask   = SoulsUi::Caps(I18n::T("¿Aceptas?"));
+		ImFont*               af    = SoulsUi::TitleFor(ask);
+		const float           qs    = std::round(21 * unit), qh = qs;
+		const char*           hint  = I18n::T("Mando: cruceta elegir · Cruz (A) aceptar · Círculo (B) No");
+		const float           hh    = f->CalcTextSizeA(bs * 0.8f, FLT_MAX, w - pad * 2, hint).y; // (mando2) the pad's keys
+		const float           bw = std::round(230 * unit), bh = std::round(56 * unit);
+		const float           h  = std::round(pad + 8 * unit + th + 18 * unit + qh + 26 * unit + bh + 18 * unit + hh + pad);
 		const ImVec2          p0 {std::round((width - w) * 0.5f), std::round(height * 0.30f)}, p1 {p0.x + w, p0.y + h};
-		Card(dl, p0, p1, unit);
-		dl->AddText(f, ts, {p0.x + pad, p0.y + pad}, gold, title.c_str(), nullptr, w - pad * 2);
-		dl->AddText(f, bs, {p0.x + pad, p0.y + pad + th + 10 * unit}, ink, I18n::T("¿Aceptas?"), nullptr, w - pad * 2);
-		const float by = p1.y - pad - hh - 14 * unit - bh;
-		dl->AddText(f, bs * 0.8f, {p0.x + pad, p1.y - pad - hh}, dim, hint, nullptr, w - pad * 2);
-		for (int k = 0; k < 2; k++) {
-			const ImVec2 b0 {p0.x + w * 0.5f + (k == 0 ? -bw - 20 * unit : 20 * unit), by}, b1 {b0.x + bw, by + bh};
-			const bool   hot = g_choice == k;
-			dl->AddRectFilled(b0, b1, hot ? IM_COL32(120, 98, 58, 235) : IM_COL32(40, 37, 44, 235), 8 * unit);
-			dl->AddRect(b0, b1, hot ? gold : IM_COL32(222, 196, 140, 110), 8 * unit, 0, std::max(1.0f, 1.4f * unit));
-			const char*  t  = k == 0 ? I18n::T("Sí (S)") : I18n::T("No (N)");
-			const ImVec2 sz = f->CalcTextSizeA(bs, FLT_MAX, 0, t);
-			dl->AddText(f, bs, {b0.x + (bw - sz.x) * 0.5f, b0.y + (bh - sz.y) * 0.5f}, hot ? gold : ink, t);
+		const int             first = dl->VtxBuffer.Size;
+		const float           a     = SoulsUi::Smooth(0.0f, 0.35f, since);
+		// a red (duel) or pale (help) aura breathing behind the card
+		const DsStyle::Rgb aura = i.invasion ? DsStyle::Rgb {200, 50, 40} : DsStyle::kSoul;
+		for (int k = 4; k >= 1; k--) {
+			const float e = k * 9.0f * unit;
+			dl->AddRectFilled({p0.x - e, p0.y - e}, {p1.x + e, p1.y + e}, DsStyle::C(aura, a * 0.018f * (0.7f + 0.3f * DsStyle::Breath(tm, 1.8f))), e);
 		}
+		SoulsUi::Panel(dl, p0, p1, unit, a, tm, since);
+		float y = p0.y + pad + 8 * unit;
+		SoulsUi::Ink(dl, tf, ts, {p0.x + pad, y}, DsStyle::C(DsStyle::kBone, a), title, w - pad * 2);
+		y += th + 10 * unit;
+		DsStyle::DiamondRule(dl, p0.x + pad * 2, p1.x - pad * 2, y, a * 0.85f, unit);
+		y += 8 * unit;
+		const float aw = SoulsUi::Heading(nullptr, af, qs, {0, 0}, ask, 1, std::round(qs * 0.14f));
+		SoulsUi::Heading(dl, af, qs, {std::round(p0.x + (w - aw) * 0.5f), y}, ask, a, std::round(qs * 0.14f));
+		const float by = p1.y - pad - hh - 18 * unit - bh;
+		SoulsUi::Ink(dl, f, bs * 0.8f, {p0.x + pad, p1.y - pad - hh}, DsStyle::C(DsStyle::kBoneDim, a * 0.9f), hint, w - pad * 2);
+		for (int k = 0; k < 2; k++) {
+			const ImVec2 b0 {std::round(p0.x + w * 0.5f + (k == 0 ? -bw - 22 * unit : 22 * unit)), by}, b1 {b0.x + bw, by + bh};
+			const float  hot = Ease01("invocar-si-no", k, g_choice == k);
+			DsStyle::CandlePlate(dl, b0, b1, hot, hot, a, tm, unit);
+			const std::string t  = SoulsUi::Caps(I18n::T(k == 0 ? "Sí (S)" : "No (N)"));
+			ImFont*           bf = SoulsUi::TitleFor(t);
+			const float       bfs = std::round(22 * unit), btr = std::round(bfs * 0.10f);
+			const float       tw  = SoulsUi::Heading(nullptr, bf, bfs, {0, 0}, t, 1, btr);
+			const ImVec2      at {std::round(b0.x + (bw - tw) * 0.5f), std::round(b0.y + (bh - bfs) * 0.5f)};
+			if (hot > 0.01f) SoulsUi::Heading(dl, bf, bfs, at, t, a, btr, SoulsUi::kGoldLight, DsStyle::kGold);
+			if (hot < 0.99f) DsStyle::TrackedText(dl, bf, bfs, at, DsStyle::C(DsStyle::kBoneDim, a * (1.0f - hot)), t.c_str(), btr);
+		}
+		// the entrance: 96 % -> 100 % and a short rise (the vertices: no new glyph size)
+		const float e = SoulsUi::Ease(since / 0.4f);
+		Anim::ScaleVertices(dl, first, {(p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f}, 0.96f + 0.04f * e, (1.0f - e) * 14.0f * unit);
 		Bump();
 		return;
 	}
+	s_prompt_was.clear();
 	if (g_counting || g_waiting) { // (invocar6) the guest after "Sí": 5, 4, 3, 2, 1, then the host's fog
 		const auto  now  = std::chrono::steady_clock::now();
 		const float secs = std::chrono::duration<float>(now - g_count_start).count();
@@ -1130,27 +1158,66 @@ void Draw(float width, float height) {
 		}
 		if (g_waiting && now >= g_wait_until) g_waiting = false;
 		if (g_counting || g_waiting) {
-			const float       w     = std::round(620 * unit);
+			// (souls-ui) The countdown: the stone card, the host in Palatino, and a ring of gold that empties through each
+			// second around the number in Cinzel (each new number flashes in and settles; the bells: SoulsUi::Bell, the
+			// whole countdown started with it). Then "Esperando al anfitrión..." breathing, a soul turning slowly.
+			const bool        red   = g_sign_type.load() == 1;
+			const float       w     = std::round(640 * unit);
 			const std::string title = std::string(I18n::T("Entrando en el mundo de ")) + g_join_host;
-			const float       th    = f->CalcTextSizeA(ts, FLT_MAX, w - pad * 2, title.c_str()).y; // (ayuda1) wrapped title
+			ImFont*           tf    = SoulsUi::TextFor(title);
+			const float       th    = tf->CalcTextSizeA(ts, FLT_MAX, w - pad * 2, title.c_str()).y; // (ayuda1) wrapped title
 			const float       wh    = f->CalcTextSizeA(bs, FLT_MAX, w - pad * 2, I18n::T("Esperando al anfitrión...")).y;
-			const float       h     = std::round(pad + th + (g_counting ? 6 * unit + 120 * unit : 10 * unit + wh) + pad);
+			const float       ring  = std::round(66 * unit);
+			const float       h     = std::round(pad + 6 * unit + th + 14 * unit + (g_counting ? ring * 2 + 30 * unit : 24 * unit + wh + 12 * unit) + pad);
 			const ImVec2      p0 {std::round((width - w) * 0.5f), std::round(height * 0.30f)}, p1 {p0.x + w, p0.y + h};
-			Card(dl, p0, p1, unit);
-			dl->AddText(f, ts, {p0.x + pad, p0.y + pad}, gold, title.c_str(), nullptr, w - pad * 2);
+			const DsStyle::Rgb hue = red ? DsStyle::Rgb {226, 86, 66} : DsStyle::kSoul;
+			SoulsUi::Panel(dl, p0, p1, unit, 1.0f, tm, secs);
+			float y = p0.y + pad + 6 * unit;
+			SoulsUi::Ink(dl, tf, ts, {p0.x + pad, y}, DsStyle::C(DsStyle::kGoldHi, 1), title, w - pad * 2);
+			y += th + 8 * unit;
+			DsStyle::DiamondRule(dl, p0.x + pad * 2, p1.x - pad * 2, y, 0.85f, unit);
+			y += 6 * unit;
 			if (g_counting) {
 				const int    shown = std::clamp(5 - static_cast<int>(secs), 1, 5);
-				if (shown != g_last_beep) { // (invocar8) a short tick on each number (the port's own sound: the game's
-					g_last_beep = shown;     // sounds would need a call into its sound engine)
-					Beep(shown == 1);
+				const float  frac  = secs - std::floor(secs); // through this second
+				const ImVec2 c {std::round(p0.x + w * 0.5f), std::round(y + 14 * unit + ring)};
+				for (int k = 4; k >= 1; k--) dl->AddCircleFilled(c, ring * (0.55f + 0.16f * k), DsStyle::C(hue, 0.035f * (1.2f - frac)), 48);
+				dl->AddCircleFilled(c, ring * 0.86f, DsStyle::C(DsStyle::kInk, 0.92f), 48);
+				dl->AddCircle(c, ring, DsStyle::C(DsStyle::kGold, 0.30f), 64, std::max(1.0f, 3.0f * unit));
+				const float a0 = -1.5707963f, a1 = a0 + 6.2831853f * (1.0f - frac);
+				dl->PathArcTo(c, ring, a0, a1, 64);
+				dl->PathStroke(DsStyle::C(DsStyle::kGoldHi, 0.18f), 0, 9.0f * unit);
+				dl->PathArcTo(c, ring, a0, a1, 64);
+				dl->PathStroke(DsStyle::C(SoulsUi::kGoldLight, 0.95f), 0, std::max(1.5f, 3.0f * unit));
+				DsStyle::Rhombus(dl, {c.x + std::cos(a1) * ring, c.y + std::sin(a1) * ring}, 5 * unit, DsStyle::C(SoulsUi::kGoldLight, 1));
+				for (int k = 0; k < 5; k++) { // the five seconds as rhombi under the ring (spent ones dark)
+					const float  x  = c.x + (k - 2) * 22 * unit;
+					const bool   on = k < shown;
+					DsStyle::Rhombus(dl, {x, c.y + ring + 20 * unit}, 5 * unit, on ? DsStyle::C(DsStyle::kGoldHi, 0.95f) : DsStyle::C(DsStyle::kBoneDim, 0.25f));
 				}
-				char         num[8];
+				char num[8];
 				std::snprintf(num, sizeof(num), "%d", shown);
-				const float  big = std::round(110 * unit);
-				const ImVec2 sz  = f->CalcTextSizeA(big, FLT_MAX, 0, num);
-				dl->AddText(f, big, {p0.x + (w - sz.x) * 0.5f, p0.y + pad + th + 6 * unit}, ink, num);
+				const float  big   = std::round(84 * unit);
+				const int    first = dl->VtxBuffer.Size;
+				const ImVec2 sz    = cz->CalcTextSizeA(big, FLT_MAX, 0, num);
+				const ImVec2 at {std::round(c.x - sz.x * 0.5f), std::round(c.y - sz.y * 0.52f)};
+				SoulsUi::Heading(dl, cz, big, at, num, 1.0f, 0.0f, SoulsUi::kGoldLight, DsStyle::kGold);
+				const float flash = std::exp(-frac * 6.0f);
+				if (flash > 0.02f) dl->AddText(cz, big, at, IM_COL32(255, 250, 235, static_cast<int>(150 * flash)), num);
+				const float e = SoulsUi::Ease(frac / 0.25f); // each number: in from 118 % to 100 %
+				Anim::ScaleVertices(dl, first, c, 1.18f - 0.18f * e, 0.0f);
+				SoulsUi::Ash(dl, {c.x - ring * 2.0f, c.y - ring * 1.6f}, {c.x + ring * 2.0f, c.y + ring}, 0.8f, tm, 14, unit, red);
 			} else {
-				dl->AddText(f, bs, {p0.x + pad, p0.y + pad + th + 10 * unit}, dim, I18n::T("Esperando al anfitrión..."), nullptr, w - pad * 2);
+				const ImVec2 c {std::round(p0.x + pad + 14 * unit), std::round(y + 24 * unit + wh * 0.5f)};
+				for (int k = 3; k >= 1; k--) dl->AddCircleFilled(c, 12 * unit * (0.6f + 0.3f * k), DsStyle::C(hue, 0.06f * DsStyle::Breath(tm, 2.2f)), 24);
+				DsStyle::Rhombus(dl, c, 6 * unit, DsStyle::C(hue, 0.9f));
+				const float ang = tm * 1.4f;
+				for (int k = 0; k < 3; k++) {
+					const float an = ang + k * 2.0943951f;
+					dl->AddCircleFilled({c.x + std::cos(an) * 13 * unit, c.y + std::sin(an) * 13 * unit}, 2.0f * unit, DsStyle::C(DsStyle::kGoldHi, 0.8f), 8);
+				}
+				SoulsUi::Ink(dl, f, bs, {p0.x + pad + 40 * unit, y + 24 * unit}, DsStyle::C(DsStyle::kBone, 0.55f + 0.4f * DsStyle::Breath(tm, 2.2f)),
+				             I18n::T("Esperando al anfitrión..."), w - pad * 2 - 40 * unit);
 			}
 			Bump();
 			if (!g_panel.load()) return;
@@ -1158,9 +1225,17 @@ void Draw(float width, float height) {
 	}
 	// (copa-lista1) the cup, the gift notices and the countdown keep this overlay "visible" (Visible()): the list itself
 	// only when it was opened (F3 / START + X). Before, the round's cup drew the list as if F3 had been pressed.
-	if (!g_panel.load()) return;
-	// the list, top left
-	const float w = std::round(680 * unit), row = std::round(40 * unit); // (nivel1) 520 -> 680: the points on the right
+	if (!g_panel.load()) {
+		s_list_was = false;
+		return;
+	}
+	if (!s_list_was) s_list_was = true, s_list_at = now_s;
+	const float since = static_cast<float>(now_s - s_list_at);
+	// (souls-ui) The list, top left (where it was): the stone panel sliding in from the left, INVOCAR A UN JUGADOR in
+	// tracked Cinzel shaded gold, the group under it, my level and medal on the right, a rule; the two tabs as plates
+	// (Cooperativo: a pale soul light, Invasión: a red one); rows on candle-lit plates when chosen; each player's state as
+	// a small glowing soul; the help under a rule.
+	const float w = std::round(700 * unit), row = std::round(42 * unit); // (nivel1) 520 -> 680: the points on the right
 	const size_t n  = g_online.size();
 	const int    lv = LeaveRow(); // (salir1) 1 guest, 2 host: a top row to leave / end the session
 	const size_t lr = lv != 0 ? 1 : 0;
@@ -1173,96 +1248,130 @@ void Draw(float width, float height) {
 		float       height;
 	};
 	std::vector<HelpLine> help;
-	const float           help_w = w - pad * 2;
+	const float           help_w   = w - pad * 2;
 	const auto            add_help = [&](const std::string& t, float size, ImU32 col) {
 		help.push_back({t, size, col, f->CalcTextSizeA(size, FLT_MAX, help_w, t.c_str()).y});
 	};
 	if (!g_error.empty()) add_help(g_error, bs * 0.9f, IM_COL32(240, 150, 120, 255));
 	if (!g_sent_to.empty()) {
-		add_help(I18n::T("Teclado: Supr retirar la invitación · Esc / F3 cerrar"), bs * 0.85f, dim);
-		add_help(I18n::T("Mando: Triángulo (Y) retirar la invitación · Círculo (B) cerrar"), bs * 0.85f, dim);
+		add_help(I18n::T("Teclado: Supr retirar la invitación · Esc / F3 cerrar"), bs * 0.8f, dim);
+		add_help(I18n::T("Mando: Triángulo (Y) retirar la invitación · Círculo (B) cerrar"), bs * 0.8f, dim);
 	} else {
 		add_help(g_mode.load() == 1 ? I18n::T("Intro / Cruz (A): desafiar a duelo · Izquierda / Derecha, L1 / R1: pestaña")
-		                            : I18n::T("Intro / Cruz (A): invitar · Izquierda / Derecha, L1 / R1: pestaña"), bs * 0.85f, gold);
-		add_help(I18n::T("Teclado: Arriba / Abajo elegir · Intro aceptar · Esc / F3 cerrar"), bs * 0.85f, dim);
-		add_help(I18n::T("Mando: START + Cruz (A) abrir / cerrar · Cruz (A) aceptar · Círculo (B) cerrar"), bs * 0.85f, dim);
+		                            : I18n::T("Intro / Cruz (A): invitar · Izquierda / Derecha, L1 / R1: pestaña"), bs * 0.82f, gold);
+		add_help(I18n::T("Teclado: Arriba / Abajo elegir · Intro aceptar · Esc / F3 cerrar"), bs * 0.8f, dim);
+		add_help(I18n::T("Mando: START + Cruz (A) abrir / cerrar · Cruz (A) aceptar · Círculo (B) cerrar"), bs * 0.8f, dim);
 	}
 	float help_h = 0;
 	for (const auto& l: help) help_h += l.height + 6 * unit;
-	const float  tab_h = std::round(bs * 1.6f); // (duelo1) the two tabs
-	const float  h  = pad * 2 + ts + 14 * unit + bs * 0.9f + tab_h + (std::max<size_t>(n, 1) + lr) * row + 14 * unit + help_h;
-	const ImVec2 p0 {std::round(40 * unit), std::round(96 * unit)}, p1 {p0.x + w, p0.y + h};
-	Card(dl, p0, p1, unit);
+	const std::string head  = SoulsUi::Caps(I18n::T("Invocar a un jugador"));
+	ImFont*           hf    = SoulsUi::TitleFor(head);
+	const float       hs    = std::round(28 * unit), htr = std::round(hs * 0.10f);
+	const float       tab_h = std::round(bs * 1.75f); // (duelo1) the two tabs
+	const float       h     = pad * 2 + hs + 10 * unit + bs * 0.9f + 22 * unit + tab_h + 8 * unit + (std::max<size_t>(n, 1) + lr) * row + 22 * unit + help_h;
+	const float       ein   = SoulsUi::Ease(since / 0.35f), a = SoulsUi::Smooth(0.0f, 0.25f, since);
+	const ImVec2      p0 {std::round(40 * unit - (1.0f - ein) * 36 * unit), std::round(96 * unit)}, p1 {p0.x + w, p0.y + h};
+	SoulsUi::Panel(dl, p0, p1, unit, a, tm, since);
 	float y = p0.y + pad;
-	dl->AddText(f, ts, {p0.x + pad, y}, gold, I18n::T("Invocar a un jugador"));
+	SoulsUi::Heading(dl, hf, hs, {p0.x + pad, y}, head, a, htr);
 	{ // (grupo2) the group password this list is for, under the title
 		const std::string g  = On::InvokeGroup().empty() ? std::string(On::kPublicGroup) : On::InvokeGroup();
 		const std::string pw = std::string(I18n::T("Contraseña grupal:")) + " " + g;
-		dl->AddText(f, bs * 0.8f, {p0.x + pad, y + ts + 2 * unit}, dim, pw.c_str());
+		SoulsUi::Ink(dl, SoulsUi::TextFor(pw), bs * 0.8f, {p0.x + pad, y + hs + 8 * unit}, DsStyle::C(DsStyle::kBoneDim, a * 0.9f), pw);
 	}
 	if (g_my_points >= 0) { // (nivel1) my level, top right of the card
 		const std::string mine = std::string(I18n::T("Tu nivel: ")) + Nivel::Label(g_my_points);
 		const ImVec2      sz   = f->CalcTextSizeA(bs * 0.85f, FLT_MAX, 0, mine.c_str());
 		const int         m    = Nivel::Medal(g_my_points);
-		dl->AddText(f, bs * 0.85f, {p1.x - pad - sz.x - (m > 0 ? 26 * unit : 0), y + (ts - bs * 0.85f)}, dim, mine.c_str());
-		Nivel::DrawMedal(dl, {p1.x - pad - 9 * unit, y + ts * 0.6f}, 9 * unit, m);
+		SoulsUi::Ink(dl, f, bs * 0.85f, {p1.x - pad - sz.x - (m > 0 ? 26 * unit : 0), y + (hs - bs * 0.85f)}, DsStyle::C(DsStyle::kBoneDim, a), mine);
+		Nivel::DrawMedal(dl, {p1.x - pad - 9 * unit, y + hs * 0.6f}, 9 * unit, m);
 	}
-	y += ts + 14 * unit + bs * 0.9f;
+	y += hs + 10 * unit + bs * 0.9f + 8 * unit;
+	DsStyle::DiamondRule(dl, p0.x + pad, p1.x - pad, y, a * 0.85f, unit);
+	y += 14 * unit;
 	{ // (duelo1) the tabs: Cooperativo / Invasion (Left / Right, pad L1 / R1 or D-pad)
 		const char* names[2] = {I18n::T("Cooperativo"), I18n::T("Invasión")};
 		float       x        = p0.x + pad;
 		for (int k = 0; k < 2; k++) {
-			const bool   on = g_mode.load() == k;
-			const ImVec2 sz = f->CalcTextSizeA(bs, FLT_MAX, 0, names[k]);
-			const ImVec2 t0 {x, y}, t1 {x + sz.x + 24 * unit, y + tab_h - 6 * unit};
-			dl->AddRectFilled(t0, t1, on ? (k == 1 ? IM_COL32(120, 40, 34, 230) : IM_COL32(48, 70, 120, 230)) : IM_COL32(40, 37, 44, 200), 6 * unit);
-			dl->AddRect(t0, t1, on ? gold : IM_COL32(222, 196, 140, 90), 6 * unit, 0, std::max(1.0f, 1.2f * unit));
-			dl->AddText(f, bs, {x + 12 * unit, y + (tab_h - 6 * unit - sz.y) * 0.5f}, on ? gold : dim, names[k]);
-			x = t1.x + 10 * unit;
+			const bool         on  = g_mode.load() == k;
+			const float        hot = Ease01("invocar-tab", k, on);
+			const std::string  nm  = SoulsUi::Caps(names[k]);
+			ImFont*            nf  = SoulsUi::TitleFor(nm);
+			const float        ns  = std::round(19 * unit), ntr = std::round(ns * 0.12f);
+			const float        nw  = SoulsUi::Heading(nullptr, nf, ns, {0, 0}, nm, 1, ntr);
+			const ImVec2       t0 {x, y}, t1 {x + nw + 64 * unit, y + tab_h - 6 * unit};
+			const DsStyle::Rgb hue = k == 1 ? DsStyle::Rgb {214, 70, 54} : DsStyle::kSoul;
+			DsStyle::CandlePlate(dl, t0, t1, 0.0f, hot, a, tm, unit);
+			dl->AddRectFilledMultiColor(t0, t1, DsStyle::C(hue, 0), DsStyle::C(hue, 0), DsStyle::C(hue, a * 0.16f * hot), DsStyle::C(hue, a * 0.16f * hot));
+			const ImVec2 sc {t0.x + 20 * unit, (t0.y + t1.y) * 0.5f};
+			for (int g = 3; g >= 1; g--) dl->AddCircleFilled(sc, 4.5f * unit * (0.7f + 0.45f * g), DsStyle::C(hue, a * (0.04f + 0.06f * hot)), 16);
+			DsStyle::Rhombus(dl, sc, 4.5f * unit, DsStyle::C(hue, a * (0.45f + 0.55f * hot)));
+			const ImVec2 at {t0.x + 36 * unit, std::round((t0.y + t1.y - ns) * 0.5f)};
+			if (hot > 0.01f) SoulsUi::Heading(dl, nf, ns, at, nm, a * hot, ntr);
+			if (hot < 0.99f) DsStyle::TrackedText(dl, nf, ns, at, DsStyle::C(DsStyle::kBoneDim, a * (1.0f - hot)), nm.c_str(), ntr);
+			x = t1.x + 12 * unit;
 		}
-		y += tab_h;
+		y += tab_h + 8 * unit;
 	}
+	const auto plate = [&](int index, bool sel) { // a row's plate: candle-lit when chosen
+		const float hot = Ease01("invocar-fila", index, sel);
+		if (hot > 0.005f) DsStyle::CandlePlate(dl, {p0.x + pad * 0.6f, y - 5 * unit}, {p1.x - pad * 0.6f, y + row - 7 * unit}, hot, hot, a, tm, unit);
+		return hot;
+	};
 	if (lr != 0) {
-		const bool sel = g_sel == 0;
-		if (sel) dl->AddRectFilled({p0.x + pad * 0.5f, y - 4 * unit}, {p1.x - pad * 0.5f, y + row - 6 * unit}, IM_COL32(120, 98, 58, 150), 6 * unit);
-		const ImVec2 c {p0.x + pad + 8 * unit, y + bs * 0.55f}; // a small door-ish arrow: back home
-		dl->AddTriangleFilled({c.x - 6 * unit, c.y}, {c.x + 2 * unit, c.y - 6 * unit}, {c.x + 2 * unit, c.y + 6 * unit}, IM_COL32(222, 196, 140, 255));
-		dl->AddRectFilled({c.x + 1 * unit, c.y - 2.5f * unit}, {c.x + 8 * unit, c.y + 2.5f * unit}, IM_COL32(222, 196, 140, 255));
-		dl->AddText(f, bs, {p0.x + pad + 26 * unit, y}, sel ? gold : ink, I18n::T(lv == 1 ? "Volver a tu mundo" : "Despedir a los invitados"));
+		const bool  sel = g_sel == 0;
+		const float hot = plate(0, sel);
+		const ImVec2 c {p0.x + pad + 8 * unit, y + bs * 0.6f}; // a small door-ish arrow: back home
+		const ImU32 ac = DsStyle::C(DsStyle::kGoldHi, a);
+		dl->AddTriangleFilled({c.x - 6 * unit, c.y}, {c.x + 2 * unit, c.y - 6 * unit}, {c.x + 2 * unit, c.y + 6 * unit}, ac);
+		dl->AddRectFilled({c.x + 1 * unit, c.y - 2.5f * unit}, {c.x + 8 * unit, c.y + 2.5f * unit}, ac);
+		const std::string t = I18n::T(lv == 1 ? "Volver a tu mundo" : "Despedir a los invitados");
+		SoulsUi::Ink(dl, SoulsUi::TextFor(t), bs, {p0.x + pad + 26 * unit, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), t);
 		y += row;
 	}
 	if (!g_have_list) {
-		dl->AddText(f, bs, {p0.x + pad, y}, dim, I18n::T("Conectando con el servidor..."));
+		const ImVec2 c {p0.x + pad + 8 * unit, y + bs * 0.6f};
+		for (int k = 0; k < 3; k++) {
+			const float an = tm * 2.0f + k * 2.0943951f;
+			dl->AddCircleFilled({c.x + std::cos(an) * 7 * unit, c.y + std::sin(an) * 7 * unit}, 2.0f * unit, DsStyle::C(DsStyle::kGoldHi, a * 0.85f), 8);
+		}
+		SoulsUi::Ink(dl, f, bs, {p0.x + pad + 26 * unit, y}, DsStyle::C(DsStyle::kBoneDim, a * (0.6f + 0.35f * DsStyle::Breath(tm, 2.2f))), I18n::T("Conectando con el servidor..."));
 		y += row;
 	} else if (n == 0) {
-		dl->AddText(f, bs, {p0.x + pad, y}, dim, I18n::T("No hay nadie más en el juego ahora."));
+		SoulsUi::Ink(dl, f, bs, {p0.x + pad, y}, DsStyle::C(DsStyle::kBoneDim, a), I18n::T("No hay nadie más en el juego ahora."));
 		y += row;
 	}
 	for (size_t k = 0; k < n; k++) {
-		const bool sel = static_cast<int>(k + lr) == g_sel;
-		if (sel) dl->AddRectFilled({p0.x + pad * 0.5f, y - 4 * unit}, {p1.x - pad * 0.5f, y + row - 6 * unit}, IM_COL32(120, 98, 58, 150), 6 * unit);
-		dl->AddCircleFilled({p0.x + pad + 8 * unit, y + bs * 0.55f}, 6 * unit, IM_COL32(120, 230, 140, 255));
+		const bool  sel = static_cast<int>(k + lr) == g_sel;
+		const float hot = plate(static_cast<int>(k + lr), sel);
+		// the player's state: a small soul, glowing (green: in the game now)
+		const ImVec2 c {p0.x + pad + 8 * unit, y + bs * 0.6f};
+		for (int g = 3; g >= 1; g--) dl->AddCircleFilled(c, 4.0f * unit * (0.8f + 0.5f * g), DsStyle::C({120, 230, 140}, a * 0.06f * (0.7f + 0.3f * DsStyle::Breath(tm, 2.0f, k * 1.3f))), 16);
+		dl->AddCircleFilled(c, 4.5f * unit, DsStyle::C({150, 240, 165}, a), 16);
 		std::string line = g_online[k];
 		if (line == g_sent_to) line += I18n::T("  (esperando respuesta...)");
-		dl->AddText(f, bs, {p0.x + pad + 26 * unit, y}, sel ? gold : ink, line.c_str());
+		SoulsUi::Ink(dl, SoulsUi::TextFor(line), bs, {p0.x + pad + 26 * unit, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), line);
 		if (auto dw = g_duel_wins.find(g_online[k]); dw != g_duel_wins.end() && dw->second > 0) { // (duelo2) its duel wins
 			char vt[48];
 			std::snprintf(vt, sizeof(vt), "%lld %s", dw->second, I18n::T("vict."));
 			const ImVec2 vs = f->CalcTextSizeA(bs * 0.8f, FLT_MAX, 0, vt);
-			dl->AddText(f, bs * 0.8f, {p1.x - pad - 230 * unit - vs.x, y + bs * 0.15f}, IM_COL32(230, 150, 130, 230), vt);
+			SoulsUi::Ink(dl, f, bs * 0.8f, {p1.x - pad - 230 * unit - vs.x, y + bs * 0.15f}, DsStyle::C({230, 150, 130}, a * 0.92f), vt);
 		}
-		if (auto lv = g_levels.find(g_online[k]); lv != g_levels.end()) { // (nivel1) its points and medal, right side
-			const std::string t  = Nivel::Label(lv->second);
+		if (auto lvl = g_levels.find(g_online[k]); lvl != g_levels.end()) { // (nivel1) its points and medal, right side
+			const std::string t  = Nivel::Label(lvl->second);
 			const ImVec2      sz = f->CalcTextSizeA(bs * 0.85f, FLT_MAX, 0, t.c_str());
-			const int         m  = Nivel::Medal(lv->second);
-			dl->AddText(f, bs * 0.85f, {p1.x - pad - sz.x - (m > 0 ? 26 * unit : 0), y + bs * 0.1f}, dim, t.c_str());
+			const int         m  = Nivel::Medal(lvl->second);
+			SoulsUi::Ink(dl, f, bs * 0.85f, {p1.x - pad - sz.x - (m > 0 ? 26 * unit : 0), y + bs * 0.1f}, DsStyle::C(DsStyle::kBoneDim, a), t);
 			Nivel::DrawMedal(dl, {p1.x - pad - 9 * unit, y + bs * 0.55f}, 9 * unit, m);
 		}
 		y += row;
 	}
-	y += 14 * unit;
+	y += 6 * unit;
+	DsStyle::DiamondRule(dl, p0.x + pad, p1.x - pad, y, a * 0.6f, unit);
+	y += 16 * unit;
 	for (const auto& l: help) {
-		dl->AddText(f, l.size, {p0.x + pad, y}, l.col, l.text.c_str(), nullptr, help_w);
+		const ImU32 col = (l.col & ~IM_COL32_A_MASK) | (static_cast<ImU32>(((l.col >> IM_COL32_A_SHIFT) & 0xFF) * a) << IM_COL32_A_SHIFT);
+		SoulsUi::Ink(dl, SoulsUi::TextFor(l.text), l.size, {p0.x + pad, y}, col, l.text, help_w);
 		y += l.height + 6 * unit;
 	}
 	Bump();
