@@ -741,6 +741,8 @@ struct Server {
 		psn.accounts = store.Load("cuentas_ps5.json", J::Obj());
 		niveles      = store.Load("niveles.json", J::Obj()); // (nivel1) the online level's points per account name
 		if (niveles.t != J::T::Obj) niveles = J::Obj();
+		duelos       = store.Load("duelos.json", J::Obj()); // (duelo2) per account: {v: wins, d: defeats}
+		if (duelos.t != J::T::Obj) duelos = J::Obj();
 		regalos      = store.Load("regalos.json", J::Obj()); // (regalo1) per account: {hasta, dados[]}
 		if (regalos.t != J::T::Obj) regalos = J::Obj();
 		if (psn.accounts.t != J::T::Obj) psn.accounts = J::Obj();
@@ -870,6 +872,20 @@ struct Server {
 	// thrown away}. The player's emulator picks the item (it sees the inventory), gives it on the game thread and then
 	// sends op "regalo" ("<key>|<1 unique / 0 consumable>"): only then the 50 points are counted as rewarded.
 	J                                      regalos = J::Obj();
+	// (duelo2) Duels: name -> {"v": wins, "d": defeats} (duelos.json). A duel is the pair red accountId -> host accountId
+	// made when the challenged accepts (inv_duelo); it ends when one of them reports its own death in it (op
+	// "duelo_muerte", its emulator): the other one wins.
+	J                                      duelos = J::Obj();
+	std::map<std::string, std::pair<std::string, double>> inv_duelo; // red accountId -> {host accountId, since}
+	long long DueloWins(const std::string& n) const {
+		const J* d = duelos.Get(n);
+		return d && d->Get("v") ? d->Get("v")->AsInt() : 0;
+	}
+	void DueloSuma(const std::string& n, const char* k) {
+		J d = duelos.Get(n) && duelos.Get(n)->t == J::T::Obj ? *duelos.Get(n) : J::Obj();
+		d.Set(k, J::Int((d.Get(k) ? d.Get(k)->AsInt() : 0) + 1));
+		duelos.Set(n, d);
+	}
 	J& RegaloDe(const std::string& name) {
 		const J* cur = regalos.Get(name);
 		if (cur == nullptr || cur->t != J::T::Obj) {
@@ -964,6 +980,23 @@ struct Server {
 					me.Set("puntos", J::Int(all[i].first));
 				}
 			out.Set("yo", me);
+		}
+		{ // (duelo2) the duels' top 5 by wins (and defeats)
+			std::vector<std::pair<long long, std::string>> dl;
+			for (const auto& [n, v]: duelos.o) dl.push_back({v.Get("v") ? v.Get("v")->AsInt() : 0, n});
+			std::sort(dl.begin(), dl.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+			J dt = J::Arr();
+			for (size_t i2 = 0; i2 < dl.size() && i2 < 5; i2++) {
+				if (dl[i2].first <= 0) break;
+				J e = J::Obj();
+				e.Set("puesto", J::Int(static_cast<long long>(i2 + 1)));
+				e.Set("nombre", J::Str(dl[i2].second));
+				e.Set("puntos", J::Int(dl[i2].first));
+				const J* dd = duelos.Get(dl[i2].second);
+				e.Set("derrotas", J::Int(dd && dd->Get("d") ? dd->Get("d")->AsInt() : 0));
+				dt.Push(e);
+			}
+			out.Set("duelos_top", dt);
 		}
 		return out;
 	}
@@ -1083,6 +1116,30 @@ struct Server {
 				store.Save("regalos.json", regalos);
 				Log("[regalo] " + name + ": " + key + (unique ? " (unico)" : "") + " por los " + std::to_string(hasta + 50) + " puntos");
 			}
+		} else if (op == "duelo_muerte") { // (duelo2) this player died in a duel: the other one wins
+			const J* me = psn.accounts.Get(name);
+			const std::string acc = me ? me->Get("accountId")->AsStr() : "";
+			std::string other;
+			for (auto it2 = inv_duelo.begin(); it2 != inv_duelo.end(); ++it2) {
+				if (now - it2->second.second > 3600) continue;
+				if (it2->first == acc) other = it2->second.first;
+				else if (it2->second.first == acc) other = it2->first;
+				if (!other.empty()) { inv_duelo.erase(it2); break; }
+			}
+			if (!other.empty()) {
+				const std::string winner = psn.names.count(other) ? psn.names[other] : other;
+				DueloSuma(winner, "v");
+				DueloSuma(name, "d");
+				store.Save("duelos.json", duelos);
+				Log("[duelo] " + name + " muere: gana " + winner + " (" + std::to_string(DueloWins(winner)) + " victorias)");
+				J cup = J::Obj(); // the result for both, as a round's cup ("duelo": true)
+				J w = J::Arr(); w.Push(J::Str(winner));
+				cup.Set("ganadores", w); cup.Set("puntos", J::Int(DueloWins(winner))); cup.Set("duelo", J::Bool(true));
+				copas[winner].push_back(cup);
+				copas[name].push_back(cup);
+			} else {
+				Log("[duelo] " + name + " muere sin duelo abierto");
+			}
 		} else if (op == "posicion") { // (invocar7) the host's spot "x,y,z" (its emulator, when a guest accepts)
 			std::array<double, 3> v {};
 			if (const J* acc = psn.accounts.Get(name); acc != nullptr && std::sscanf(id.c_str(), "%lf,%lf,%lf", &v[0], &v[1], &v[2]) == 3) {
@@ -1104,6 +1161,7 @@ struct Server {
 				if (yes && it->second.duelo && ga != nullptr && ha != nullptr) { // (duelo1) reversed: the challenger's red sign
 					const std::string host = ga->Get("accountId")->AsStr(), red = ha->Get("accountId")->AsStr(); // goes to the acceptor
 					inv_activa[red] = {host, now};
+					inv_duelo[red]  = {host, now}; // (duelo2)
 					out.Set("cuenta_invasor", J::Str(red)); // the acceptor's emulator touches it
 					Log("[duelo] " + name + " acepta el duelo de " + it->second.de + ": rojo " + red + " -> mundo de " + host);
 				} else if (yes && ga != nullptr && ha != nullptr) { // (invocar6) the pair for the invisible sign
@@ -1155,6 +1213,10 @@ struct Server {
 			for (const auto& n: on.a)
 				if (const J* v = niveles.Get(n.AsStr())) lv.Set(n.AsStr(), J::Int(v->AsInt()));
 			out.Set("niveles", lv);
+			J dw = J::Obj(); // (duelo2) duel wins
+			for (const auto& n: on.a) dw.Set(n.AsStr(), J::Int(DueloWins(n.AsStr())));
+			dw.Set(name, J::Int(DueloWins(name)));
+			out.Set("duelos", dw);
 			const J* mine = niveles.Get(name);
 			out.Set("puntos", J::Int(mine ? mine->AsInt() : 0));
 		}

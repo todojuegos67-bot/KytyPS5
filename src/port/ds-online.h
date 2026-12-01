@@ -73,9 +73,11 @@ struct InvokeState {
 		std::vector<std::string> winners;
 		long long                points = 0;
 		std::vector<std::pair<std::string, long long>> all; // (perder1) everybody of the round, by points (most first)
+		bool                     duel = false;              // (duelo2) a duel's result (points = the winner's wins)
 	};
 	std::vector<Cup> cups;
 	std::string      dest; // (invocar11) a guest: the spot of the host that summons it ("x,y,z")
+	std::map<std::string, long long> duel_wins; // (duelo2) duel wins of the players listed (and mine)
 	std::string      invader;                   // (duelo1) "responder" yes to a duel: the challenger's accountId (its red sign)
 	int              gifts_owed = -1;           // (regalo1) gifts still owed for the online points (-1: not given)
 	std::vector<std::string> gifts_given;       // (regalo1) the unique items already given ("W20200", ...)
@@ -85,10 +87,12 @@ struct RankingEntry {
 	int         place = 0;
 	std::string name;
 	long long   points = 0;
+	long long   defeats = 0; // (duelo2) duels only
 };
 struct RankingState {
 	std::vector<RankingEntry> top;
 	RankingEntry              me; // place 0: not ranked (no points)
+	std::vector<RankingEntry> duels; // (duelo2) top 5 by duel wins
 };
 bool Ranking(const std::string& host_port, const std::string& name, RankingState* out);
 // (grupo2) F3 pairs only players with the same group password: the game's Network > Password, or "todojuegos67".

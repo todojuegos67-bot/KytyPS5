@@ -50,6 +50,10 @@ std::atomic<bool>     g_place_sign {false};
 // touches it as the host (FUN_003fa0c0). The death of either ends it the game's own way (the red goes home).
 std::atomic<int>      g_mode {0};      // the list's tab: 0 Cooperativo (blue), 1 Invasion (red duel)
 std::atomic<int>      g_sign_type {2}; // the next invisible sign: 2 blue, 1 red
+// (duelo2) In a duel (my red sign went down, or I accepted one as its host): my own death in its session is reported
+// (op "duelo_muerte"); the server gives the win to the other one. HP: chr+0x710 (demonsSoulsInmortal.cpp).
+std::atomic<bool>     g_in_duel {false};
+std::map<std::string, long long> g_duel_wins; // (g_m) duel wins of the players listed and mine
 std::atomic<bool>     g_need_spot {false};                 // (invocar7) host: send my spot (a guest accepted)
 std::chrono::steady_clock::time_point g_sign_since {};     // (invocar7) guest: when the invisible sign went down
 bool                  g_sign_check = false;
@@ -171,7 +175,10 @@ void PlaceInvisibleSign() { // guest, game thread
 	}
 	const int type = g_sign_type.load();
 	reinterpret_cast<Place>(kEb + 0x6798f0)(lv2, static_cast<char>(type));
-	if (type == 1) std::printf("[duelo] senal roja invisible puesta para %s\n", g_join_host.c_str());
+	if (type == 1) {
+		std::printf("[duelo] senal roja invisible puesta para %s\n", g_join_host.c_str());
+		g_in_duel = true;
+	}
 	const uint64_t mgr = Rd64(lv2 + 8);
 	std::printf("[invocar] senal invisible puesta para %s (estado %u): el anfitrion la tocara solo\n", g_join_host.c_str(),
 	            mgr != 0 ? Rd8(mgr + 0x11c) : 0u);
@@ -398,6 +405,25 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 			}
 			last_st = st;
 		}
+		{ // (duelo2) my death in a duel
+			static bool was_in = false, dead_sent = false;
+			const bool  in_session = st == 3 || st == 6;
+			if (g_in_duel.load() && in_session) {
+				was_in = true;
+				const uint64_t wd = Rd64(kEb + 0x27cf378), cd = wd ? Rd64(wd + 0x258) : 0;
+				const int      hp = cd ? static_cast<int>(Rd32(cd + 0x710)) : 1;
+				if (hp < 1 && !dead_sent) {
+					dead_sent = true;
+					std::lock_guard lock(g_m);
+					Queue("duelo_muerte", "", false);
+					std::printf("[duelo] has muerto en el duelo: se avisa al servidor\n");
+					std::fflush(stdout);
+				}
+			} else if (was_in && !in_session) { // the duel's session is over
+				was_in = false, dead_sent = false;
+				g_in_duel = false;
+			}
+		}
 		// (grupo2) The game's Network > Password: a bpe string at net+0x2e8 (+0 bytes, +8 length), used while the byte
 		// net+0x308 is on (the sign query FUN_0065fac0 @0x65fd7f: "*(net+0x2f0) != 0 & *(net+0x308)", then
 		// r8 = net+0x2e8 -> FUN_00662ca0 writes "password":"p<it>"). Off or empty: the public group.
@@ -576,6 +602,7 @@ void Start() {
 					g_error.clear();
 					g_online = st.online;
 					g_levels = st.levels; // (nivel1)
+					g_duel_wins = st.duel_wins; // (duelo2)
 					if (!st.dest.empty()) g_dest = st.dest; // (invocar11)
 					for (const auto& c: st.cups) { // (ronda1)
 						std::string names;
@@ -594,6 +621,7 @@ void Start() {
 					if (op[0] == "responder" && !st.invader.empty()) { // (duelo1) I accepted a duel: I am the host of it
 						g_to_summon.emplace_back(st.invader, std::chrono::steady_clock::now() + std::chrono::seconds(90));
 						g_need_spot = true;
+						g_in_duel   = true; // (duelo2)
 						std::printf("[duelo] esperando la senal roja de %s para traerlo\n", st.invader.c_str());
 					}
 					// the inbox: the server's list (an answered one is gone there too); keep the order of arrival
@@ -948,7 +976,7 @@ void Draw(float width, float height) {
 					std::string names;
 					for (const auto& n: cup.winners) names += (names.empty() ? "" : ", ") + n;
 					char pts[64];
-					std::snprintf(pts, sizeof(pts), " (%lld %s)", cup.points, I18n::T("pts"));
+					std::snprintf(pts, sizeof(pts), " (%lld %s)", cup.points, cup.duel ? I18n::T("victorias") : I18n::T("pts"));
 					const int alpha = static_cast<int>(255 * a);
 					float     y     = cy;
 					y += line(I18n::T("HAS PERDIDO"), std::round(64 * unit), y, IM_COL32(220, 70, 60, alpha)) + 12 * unit;
@@ -1021,11 +1049,11 @@ void Draw(float width, float height) {
 				std::string names;
 				for (const auto& n: cup.winners) names += (names.empty() ? "" : ", ") + n;
 				float y = c.y + s * 0.95f;
-				y += text(I18n::T("COPA GANADOR RONDA"), std::round(46 * unit), y, IM_COL32(240, 206, 120, alpha)) + 8 * unit;
+				y += text(cup.duel ? I18n::T("¡VICTORIA EN DUELO!") : I18n::T("COPA GANADOR RONDA"), std::round(46 * unit), y, IM_COL32(240, 206, 120, alpha)) + 8 * unit;
 				if (cup.winners.size() > 1) y += text(I18n::T("EMPATE"), std::round(34 * unit), y, IM_COL32(232, 226, 214, alpha)) + 6 * unit;
 				y += text(names, std::round(38 * unit), y, IM_COL32(255, 255, 255, alpha)) + 6 * unit;
 				char pts[64];
-				std::snprintf(pts, sizeof(pts), "%lld %s", cup.points, I18n::T("pts"));
+				std::snprintf(pts, sizeof(pts), "%lld %s", cup.points, cup.duel ? I18n::T("victorias") : I18n::T("pts"));
 				y += text(pts, std::round(28 * unit), y, IM_COL32(200, 194, 180, alpha)) + 12 * unit;
 				if (won) { // (regalo1) the reward, with a little pulse
 					const float pulse = 1.0f + 0.05f * std::sin(t * 6.0f);
@@ -1204,6 +1232,12 @@ void Draw(float width, float height) {
 		std::string line = g_online[k];
 		if (line == g_sent_to) line += I18n::T("  (esperando respuesta...)");
 		dl->AddText(f, bs, {p0.x + pad + 26 * unit, y}, sel ? gold : ink, line.c_str());
+		if (auto dw = g_duel_wins.find(g_online[k]); dw != g_duel_wins.end() && dw->second > 0) { // (duelo2) its duel wins
+			char vt[48];
+			std::snprintf(vt, sizeof(vt), "%lld %s", dw->second, I18n::T("vict."));
+			const ImVec2 vs = f->CalcTextSizeA(bs * 0.8f, FLT_MAX, 0, vt);
+			dl->AddText(f, bs * 0.8f, {p1.x - pad - 230 * unit - vs.x, y + bs * 0.15f}, IM_COL32(230, 150, 130, 230), vt);
+		}
 		if (auto lv = g_levels.find(g_online[k]); lv != g_levels.end()) { // (nivel1) its points and medal, right side
 			const std::string t  = Nivel::Label(lv->second);
 			const ImVec2      sz = f->CalcTextSizeA(bs * 0.85f, FLT_MAX, 0, t.c_str());

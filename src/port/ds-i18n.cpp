@@ -907,6 +907,11 @@ const Row kRows[] = {
 	{{"COPA GANADOR RONDA", "ROUND WINNER CUP", "TA\xC3\x87" "A VENCEDOR DA RODADA", "COUPE DU VAINQUEUR DE LA MANCHE", "COPPA VINCITORE DEL ROUND", "POKAL RUNDENSIEGER"}},
 	{{"\xC2\xA1Has obtenido 200 almas!", "You got 200 souls!", "Voc\xC3\xAA ganhou 200 almas!", "Vous avez obtenu 200 \xC3\xA2mes !", "Hai ottenuto 200 anime!", "Du hast 200 Seelen erhalten!"}}, // (regalo1)
 	{{"Regalo por tus puntos: ", "Gift for your points: ", "Presente pelos seus pontos: ", "Cadeau pour vos points : ", "Regalo per i tuoi punti: ", "Geschenk f\xC3\xBCr deine Punkte: "}}, // (regalo1)
+	{{"vict.", "wins", "vit.", "vict.", "vitt.", "Siege"}}, // (duelo2)
+	{{"derr.", "losses", "derr.", "d\xC3\xA9" "f.", "sconf.", "Niederl."}},
+	{{"victorias", "wins", "vit\xC3\xB3rias", "victoires", "vittorie", "Siege"}},
+	{{"Duelos", "Duels", "Duelos", "Duels", "Duelli", "Duelle"}},
+	{{"\xC2\xA1VICTORIA EN DUELO!", "DUEL VICTORY!", "VIT\xC3\x93RIA NO DUELO!", "VICTOIRE EN DUEL !", "VITTORIA IN DUELLO!", "DUELLSIEG!"}},
 	{{"HAS PERDIDO", "YOU LOST", "VOC\xC3\x8A PERDEU", "VOUS AVEZ PERDU", "HAI PERSO", "DU HAST VERLOREN"}}, // (perder1)
 	{{"Ganador: ", "Winner: ", "Vencedor: ", "Gagnant : ", "Vincitore: ", "Gewinner: "}},
 	{{"Ganadores: ", "Winners: ", "Vencedores: ", "Gagnants : ", "Vincitori: ", "Gewinner: "}},

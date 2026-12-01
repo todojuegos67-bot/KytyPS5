@@ -651,6 +651,10 @@ bool Ranking(const std::string& host_port, const std::string& name, RankingState
 		for (const auto& e: t->a)
 			out->top.push_back({static_cast<int>(e.Get("puesto") ? e.Get("puesto")->AsInt() : 0), e.Get("nombre") ? e.Get("nombre")->AsStr() : "",
 			                    e.Get("puntos") ? e.Get("puntos")->AsInt() : 0});
+	if (const J* t = j.Get("duelos_top"); t != nullptr && t->t == J::T::Arr) // (duelo2)
+		for (const auto& e: t->a)
+			out->duels.push_back({static_cast<int>(e.Get("puesto") ? e.Get("puesto")->AsInt() : 0), e.Get("nombre") ? e.Get("nombre")->AsStr() : "",
+			                      e.Get("puntos") ? e.Get("puntos")->AsInt() : 0, e.Get("derrotas") ? e.Get("derrotas")->AsInt() : 0});
 	if (const J* m = j.Get("yo")) out->me = {static_cast<int>(m->Get("puesto") ? m->Get("puesto")->AsInt() : 0), name, m->Get("puntos") ? m->Get("puntos")->AsInt() : 0};
 	return true;
 }
@@ -720,6 +724,7 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 				if (const J* w = c.Get("ganadores"); w != nullptr && w->t == J::T::Arr)
 					for (const auto& n: w->a) cup.winners.push_back(n.AsStr());
 				if (const J* pt = c.Get("puntos")) cup.points = pt->AsInt();
+				cup.duel = c.Get("duelo") != nullptr && c.Get("duelo")->t == J::T::Bool && c.Get("duelo")->b; // (duelo2)
 				if (const J* all = c.Get("todos"); all != nullptr && all->t == J::T::Obj) { // (perder1)
 					for (const auto& [n, x]: all->o) cup.all.emplace_back(n, x.AsInt());
 					std::stable_sort(cup.all.begin(), cup.all.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
@@ -728,6 +733,8 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 			}
 		if (const J* v = j.Get("niveles"); v != nullptr && v->t == J::T::Obj)
 			for (const auto& [n, x]: v->o) state->levels[n] = x.AsInt();
+		if (const J* v = j.Get("duelos"); v != nullptr && v->t == J::T::Obj) // (duelo2)
+			for (const auto& [n, x]: v->o) state->duel_wins[n] = x.AsInt();
 		if (const J* g = j.Get("regalos"); g != nullptr && g->t == J::T::Obj) { // (regalo1)
 			if (const J* n = g->Get("pendientes")) state->gifts_owed = static_cast<int>(n->AsInt());
 			if (const J* d = g->Get("dados"); d != nullptr && d->t == J::T::Arr)
