@@ -27,7 +27,7 @@ namespace VolumenGeneral {
 inline float Boost() {
 	static const float b = [] {
 		const char* v = std::getenv("KYTY_VOLUMEN_REFUERZO");
-		if (v == nullptr || *v == '\0') return 4.0f;
+		if (v == nullptr || *v == '\0') return 2.5f; // (vol-suave) x2.5 (+8 dB): x4 dejaba la barra sin margen (todo al limitador)
 		const float p = static_cast<float>(std::atof(v));
 		return p <= 0.0f ? 1.0f : std::clamp(p, 100.0f, 800.0f) / 100.0f;
 	}();
@@ -49,32 +49,41 @@ inline float Gain() {
 }
 
 struct Limiter {
-	float env = 1.0f; // current gain reduction (1 = none)
+	float env  = 1.0f;  // current gain reduction (1 = none)
+	float last = -1.0f; // (vol-suave) gain of the previous buffer, ramped to the new one (no clicks/jumps)
 };
 
 // Interleaved float frames, in place.
+// (vol-suave) Limitador suave: ataque ~3 ms y release ~250 ms (antes ataque instantaneo por muestra = la ganancia
+// seguia a la onda y distorsionaba), y la ganancia de la barra se rampa a lo largo del bufer.
 inline void Process(Limiter* st, float* s, uint32_t frames, uint32_t channels, uint32_t freq, float gain) {
 	constexpr float CEIL = 0.89125094f; // -1 dBFS
-	const float     rel  = 1.0f - std::exp(-1.0f / (0.1f * static_cast<float>(freq != 0 ? freq : 48000u)));
+	const float     fs   = static_cast<float>(freq != 0 ? freq : 48000u);
+	const float     att  = 1.0f - std::exp(-1.0f / (0.003f * fs));
+	const float     rel  = 1.0f - std::exp(-1.0f / (0.25f * fs));
 	float           g    = st->env;
+	const float     g0   = st->last > 0.0f ? st->last : gain;
+	const float     step = frames > 0 ? (gain - g0) / static_cast<float>(frames) : 0.0f;
 	for (uint32_t f = 0; f < frames; f++) {
-		float* x    = s + static_cast<size_t>(f) * channels;
-		float  peak = 0.0f;
-		for (uint32_t c = 0; c < channels; c++) peak = std::max(peak, std::fabs(x[c] * gain));
+		float*      x    = s + static_cast<size_t>(f) * channels;
+		const float gl   = g0 + step * static_cast<float>(f + 1);
+		float       peak = 0.0f;
+		for (uint32_t c = 0; c < channels; c++) peak = std::max(peak, std::fabs(x[c] * gl));
 		const float target = peak > CEIL ? CEIL / peak : 1.0f;
-		g = target < g ? target : g + (target - g) * rel; // instant attack, ~100 ms release
-		const float k = gain * g;
+		g += (target - g) * (target < g ? att : rel);
+		const float k = gl * g;
 		for (uint32_t c = 0; c < channels; c++) {
 			float y = x[c] * k;
 			const float a = std::fabs(y);
-			if (a > CEIL) { // safety soft clip (only on what the limiter did not catch: NaN-free, never > 1)
+			if (a > CEIL) { // soft clip of the few ms the attack lets through (never > 1)
 				const float over = (a - CEIL) / (1.0f - CEIL);
 				y = std::copysign(CEIL + (1.0f - CEIL) * std::tanh(over), y);
 			}
 			x[c] = y;
 		}
 	}
-	st->env = g;
+	st->env  = g;
+	st->last = gain;
 }
 
 inline void ProcessS16(Limiter* st, int16_t* s, uint32_t frames, uint32_t channels, uint32_t freq, float gain) {

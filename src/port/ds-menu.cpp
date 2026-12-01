@@ -3513,6 +3513,7 @@ void Draw(float width, float height) {
 				Section("Sonido");
 				if (SliderRow("Volumen general", s.volume, 50.0f, 300.0f, "%.0f %%", "Volumen de todo el juego (en vivo). 100 % = sin cambios; hasta 300 % (+9.5 dB) con limitador para que no sature."))
 					live_changed = true;
+				s.volume = std::round(s.volume / 10.0f) * 10.0f; // (vol-suave) escalones de 10 %
 				if (ImGui::IsItemDeactivatedAfterEdit()) VolumeChanged(s.volume, true); // (vol-fix) saved at once
 			}
 			for (const int section: groups[t]) {
@@ -4786,6 +4787,7 @@ void LauncherVolume(Settings& s) {
 		ImGui::SetCursorScreenPos({g_lbox.at.x + U(150), y + U(3)});
 		ImGui::SetNextItemWidth(U(256));
 		const bool moved = ImGui::SliderFloat("##volumen", &s.volume, 50.0f, 300.0f, "%.0f %%");
+		s.volume = std::round(s.volume / 10.0f) * 10.0f; // (vol-suave) escalones de 10 %
 		const bool done  = ImGui::IsItemDeactivatedAfterEdit();
 		if (moved || done) VolumeChanged(s.volume, done);
 		Tip("Volumen de todo el juego. 100 % = sin cambios; hasta 300 % (+9.5 dB) con limitador para que no sature.");
