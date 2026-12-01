@@ -802,12 +802,16 @@ void Draw(float width, float height) {
 	if (!g_inbox.empty()) { // the notice, centred: stays until answered
 		const On::Invitation& i = g_inbox.front();
 		const std::string     title = i.from + I18n::T(" te pide ayuda en su mundo.");
-		const float           w = std::round(760 * unit), h = std::round(220 * unit);
+		const float           w = std::round(760 * unit);
+		const float           th = f->CalcTextSizeA(ts, FLT_MAX, w - pad * 2, title.c_str()).y; // (ayuda1) wrapped title
+		const float           qh = f->CalcTextSizeA(bs, FLT_MAX, w - pad * 2, I18n::T("¿Aceptas?")).y;
+		const float           bw = std::round(220 * unit), bh = std::round(56 * unit);
+		const float           h  = std::round(pad + th + 10 * unit + qh + 24 * unit + bh + pad);
 		const ImVec2          p0 {std::round((width - w) * 0.5f), std::round(height * 0.30f)}, p1 {p0.x + w, p0.y + h};
 		Card(dl, p0, p1, unit);
 		dl->AddText(f, ts, {p0.x + pad, p0.y + pad}, gold, title.c_str(), nullptr, w - pad * 2);
-		dl->AddText(f, bs, {p0.x + pad, p0.y + pad + ts + 10 * unit}, ink, I18n::T("¿Aceptas?"));
-		const float bw = std::round(220 * unit), bh = std::round(56 * unit), by = p1.y - pad - bh;
+		dl->AddText(f, bs, {p0.x + pad, p0.y + pad + th + 10 * unit}, ink, I18n::T("¿Aceptas?"), nullptr, w - pad * 2);
+		const float by = p1.y - pad - bh;
 		for (int k = 0; k < 2; k++) {
 			const ImVec2 b0 {p0.x + w * 0.5f + (k == 0 ? -bw - 20 * unit : 20 * unit), by}, b1 {b0.x + bw, by + bh};
 			const bool   hot = g_choice == k;
@@ -833,9 +837,12 @@ void Draw(float width, float height) {
 		}
 		if (g_waiting && now >= g_wait_until) g_waiting = false;
 		if (g_counting || g_waiting) {
-			const float       w = std::round(620 * unit), h = std::round(g_counting ? 230 * unit : 120 * unit);
-			const ImVec2      p0 {std::round((width - w) * 0.5f), std::round(height * 0.30f)}, p1 {p0.x + w, p0.y + h};
+			const float       w     = std::round(620 * unit);
 			const std::string title = std::string(I18n::T("Entrando en el mundo de ")) + g_join_host;
+			const float       th    = f->CalcTextSizeA(ts, FLT_MAX, w - pad * 2, title.c_str()).y; // (ayuda1) wrapped title
+			const float       wh    = f->CalcTextSizeA(bs, FLT_MAX, w - pad * 2, I18n::T("Esperando al anfitrión...")).y;
+			const float       h     = std::round(pad + th + (g_counting ? 6 * unit + 120 * unit : 10 * unit + wh) + pad);
+			const ImVec2      p0 {std::round((width - w) * 0.5f), std::round(height * 0.30f)}, p1 {p0.x + w, p0.y + h};
 			Card(dl, p0, p1, unit);
 			dl->AddText(f, ts, {p0.x + pad, p0.y + pad}, gold, title.c_str(), nullptr, w - pad * 2);
 			if (g_counting) {
@@ -848,9 +855,9 @@ void Draw(float width, float height) {
 				std::snprintf(num, sizeof(num), "%d", shown);
 				const float  big = std::round(110 * unit);
 				const ImVec2 sz  = f->CalcTextSizeA(big, FLT_MAX, 0, num);
-				dl->AddText(f, big, {p0.x + (w - sz.x) * 0.5f, p0.y + pad + ts + 6 * unit}, ink, num);
+				dl->AddText(f, big, {p0.x + (w - sz.x) * 0.5f, p0.y + pad + th + 6 * unit}, ink, num);
 			} else {
-				dl->AddText(f, bs, {p0.x + pad, p0.y + pad + ts + 10 * unit}, dim, I18n::T("Esperando al anfitrión..."));
+				dl->AddText(f, bs, {p0.x + pad, p0.y + pad + th + 10 * unit}, dim, I18n::T("Esperando al anfitrión..."), nullptr, w - pad * 2);
 			}
 			Bump();
 			if (!g_panel.load()) return;
@@ -861,7 +868,30 @@ void Draw(float width, float height) {
 	const size_t n  = g_online.size();
 	const int    lv = LeaveRow(); // (salir1) 1 guest, 2 host: a top row to leave / end the session
 	const size_t lr = lv != 0 ? 1 : 0;
-	const float  h  = pad * 2 + ts + 14 * unit + bs * 0.9f + (std::max<size_t>(n, 1) + lr) * row + 14 * unit + bs * 3.6f;
+	// (ayuda1) The help under the list: keyboard and pad on lines of their own (and the server's error first), each
+	// measured with its real wrapped height at the card's width, so none is drawn over another in any language.
+	struct HelpLine {
+		std::string text;
+		float       size;
+		ImU32       col;
+		float       height;
+	};
+	std::vector<HelpLine> help;
+	const float           help_w = w - pad * 2;
+	const auto            add_help = [&](const std::string& t, float size, ImU32 col) {
+		help.push_back({t, size, col, f->CalcTextSizeA(size, FLT_MAX, help_w, t.c_str()).y});
+	};
+	if (!g_error.empty()) add_help(g_error, bs * 0.9f, IM_COL32(240, 150, 120, 255));
+	if (!g_sent_to.empty()) {
+		add_help(I18n::T("Teclado: Supr retirar la invitación · Esc / F3 cerrar"), bs * 0.85f, dim);
+		add_help(I18n::T("Mando: Triángulo (Y) retirar la invitación · Círculo (B) cerrar"), bs * 0.85f, dim);
+	} else {
+		add_help(I18n::T("Teclado: Arriba / Abajo elegir · Intro aceptar · Esc / F3 cerrar"), bs * 0.85f, dim);
+		add_help(I18n::T("Mando: START + Cruz (A) abrir / cerrar · Cruz (A) aceptar · Círculo (B) cerrar"), bs * 0.85f, dim);
+	}
+	float help_h = 0;
+	for (const auto& l: help) help_h += l.height + 6 * unit;
+	const float  h  = pad * 2 + ts + 14 * unit + bs * 0.9f + (std::max<size_t>(n, 1) + lr) * row + 14 * unit + help_h;
 	const ImVec2 p0 {std::round(40 * unit), std::round(96 * unit)}, p1 {p0.x + w, p0.y + h};
 	Card(dl, p0, p1, unit);
 	float y = p0.y + pad;
@@ -912,11 +942,10 @@ void Draw(float width, float height) {
 		y += row;
 	}
 	y += 14 * unit;
-	const std::string help = !g_error.empty() ? g_error
-	                       : !g_sent_to.empty() ? std::string(I18n::T("Supr / Triángulo (Y): retirar la invitación  -  Esc / F3 / Círculo (B): cerrar"))
-	                                            : std::string(I18n::T("Arriba / Abajo: elegir  -  Intro / Cruz (A): aceptar  -  Esc / F3 / Círculo (B): cerrar"));
-	dl->AddText(f, bs * 0.9f, {p0.x + pad, y}, g_error.empty() ? dim : IM_COL32(240, 150, 120, 255), help.c_str(), nullptr, w - pad * 2);
-	dl->AddText(f, bs * 0.85f, {p0.x + pad, y + bs * 1.25f}, dim, I18n::T("Mando: START + Cruz (A) abre y cierra esta lista"), nullptr, w - pad * 2);
+	for (const auto& l: help) {
+		dl->AddText(f, l.size, {p0.x + pad, y}, l.col, l.text.c_str(), nullptr, help_w);
+		y += l.height + 6 * unit;
+	}
 	Bump();
 }
 
