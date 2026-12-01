@@ -2376,8 +2376,15 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				const vk::AccessFlags2 storage_access = image.binding.shader_write
 				                                            ? vk::AccessFlagBits2::eShaderWrite
 				                                            : vk::AccessFlags2 {};
+				// (velas-amd) A draw's shader reads the image it writes (the deferred decals' G-buffer): ordered after
+				// the last draw's write with KYTY_DRAW_READ_AFTER_WRITE (Image::GetBarriers). A dispatch is ordered by
+				// the game's own barriers.
+				const bool read_after_write =
+				    image.binding.shader_write && pipeline_bind_point == vk::PipelineBindPoint::eGraphics;
+				if (read_after_write) Image::SetDrawReadAfterWrite(true);
 				image.Transit(vk::ImageLayout::eGeneral,
 				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, vk_buffer);
+				if (read_after_write) Image::SetDrawReadAfterWrite(false);
 			} else if (storage) {
 				image.Transit(vk::ImageLayout::eGeneral,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,

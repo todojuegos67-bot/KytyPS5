@@ -105,6 +105,9 @@ public:
 	                                   std::optional<ImageSubresourceRange> range);
 	void Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
 	             std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer);
+	// (velas-amd, KYTY_DRAW_READ_AFTER_WRITE) The calling thread's next transitions are a graphics draw's binding of an
+	// image it reads and writes: a repeated shader write keeps its barrier (GetBarriers). Set and cleared around them.
+	static void SetDrawReadAfterWrite(bool on);
 	// (p7, KYTY_P7_C7) A new image's contents cleared to 0 before its first use that may read them (Transit).
 	bool ClearUndefined(vk::CommandBuffer command_buffer);
 	// The whole-image barrier state the calling thread's next transition starts from (a speculative translation's

@@ -61,6 +61,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -168,14 +169,16 @@ static void AddTiron7Extension(const std::vector<vk::ExtensionProperties>& avail
 	std::fflush(stdout);
 }
 
+extern "C" volatile std::atomic<uint32_t> kyty_local_draw_read_after_write; // (velas-amd, image.cpp)
+
 // (up1118, upstream 8fd86d4) VK_EXT_fragment_shader_interlock where the GPU has its pixel-ordered interlock and reads
 // storage images without a format (both enabled by VulkanCreateDevice): the deferred decals' read and write of the
 // G-buffer ordered per pixel (TranslatorFeaturePixelInterlock, upstream issues #315 and #341). Not AMD's Windows driver,
 // which has no interlock. The emulator (`emulator`) only where its static pipeline store's translation may use it: none,
 // or one a precompile made with it; a store made before keeps the old translation. KYTY_PIXEL_INTERLOCK=1 enables it
 // whatever the store; =0 neither the extension nor the translation. Returns whether.
-static bool PixelInterlockExtension(vk::PhysicalDevice physical_device, const std::vector<vk::ExtensionProperties>& available,
-                                    std::vector<const char*>& extensions, GraphicContext& graphics, bool emulator) {
+static bool PixelInterlockChoice(vk::PhysicalDevice physical_device, const std::vector<vk::ExtensionProperties>& available,
+                                 std::vector<const char*>& extensions, GraphicContext& graphics, bool emulator) {
 	graphics.fragment_shader_pixel_interlock = false;
 	const char* value  = std::getenv("KYTY_PIXEL_INTERLOCK");
 	const bool  forced = value != nullptr && std::string_view(value) == "1";
@@ -211,6 +214,35 @@ static bool PixelInterlockExtension(vk::PhysicalDevice physical_device, const st
 	graphics.fragment_shader_pixel_interlock = true;
 	std::printf("Vulkan pixel interlock: on (the deferred decals ordered per pixel)\n");
 	return true;
+}
+
+// (velas-amd) PixelInterlockChoice, then the deferred decals' order without the interlock: KYTY_DRAW_READ_AFTER_WRITE
+// (image.cpp) where it is off on AMD's Windows driver (issue #355: the interlock breaks the faces there; without it the
+// decals flicker: the candles' wax, blood, dirt). A barrier between the draws that read the image they write: the order
+// the interlock gave, by the spec, on any driver. =1 on any GPU without the interlock, =0 never (as before).
+static bool PixelInterlockExtension(vk::PhysicalDevice physical_device, const std::vector<vk::ExtensionProperties>& available,
+                                    std::vector<const char*>& extensions, GraphicContext& graphics, bool emulator) {
+	const bool  on    = PixelInterlockChoice(physical_device, available, extensions, graphics, emulator);
+	const char* value = std::getenv("KYTY_DRAW_READ_AFTER_WRITE");
+	bool        amd   = false;
+	{
+		vk::PhysicalDeviceDriverProperties driver {};
+		vk::PhysicalDeviceProperties2      properties {};
+		properties.pNext = &driver;
+		physical_device.getProperties2(&properties);
+		amd = driver.driverID == vk::DriverId::eAmdProprietary;
+	}
+	const bool set   = value != nullptr && value[0] != '\0';
+	const bool wants = set ? value[0] == '1' : amd;
+	const bool raw   = !on && wants;
+	kyty_local_draw_read_after_write.store(raw ? 1u : 0u, std::memory_order_relaxed);
+	std::printf("[velas-amd] decal order without the pixel interlock (KYTY_DRAW_READ_AFTER_WRITE): %s\n",
+	            raw   ? (set ? "on (KYTY_DRAW_READ_AFTER_WRITE=1)" : "on (AMD's Windows driver: a barrier between decals)")
+	            : on  ? "off (the pixel interlock orders them)"
+	            : set ? "off (KYTY_DRAW_READ_AFTER_WRITE=0)"
+	                  : "off (not AMD's Windows driver: KYTY_DRAW_READ_AFTER_WRITE=1 enables it)");
+	std::fflush(stdout);
+	return on;
 }
 
 // The translation features without the pixel interlock where its extension is not enabled (PixelInterlockExtension).
