@@ -699,6 +699,11 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 	}
 	if (const J* ok = j.Get("ok"); ok == nullptr || !ok->b) {
 		if (error) *error = j.Get("error") ? j.Get("error")->AsStr() : I18n::T("error del servidor");
+		static int said = 0; // (release2) what the server answered, for the log (first 5 times)
+		if (said++ < 5) {
+			std::printf("[invocar] respuesta del servidor %s (HTTP %d): %s\n", host_port.c_str(), status, reply.substr(0, 300).c_str());
+			std::fflush(stdout);
+		}
 		return false;
 	}
 	if (state != nullptr) {
