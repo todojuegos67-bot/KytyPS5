@@ -633,6 +633,7 @@ void Start() {
 							                                : (a.yes ? I18n::T("Ha aceptado tu invocación") : I18n::T("Ha rechazado tu invocación")), a.yes);
 						}
 						if (a.id == g_sent_id) g_sent_id.clear(), g_sent_to.clear();
+						if (a.yes) g_panel = false; // (f3-cierra1) accepted: the summon / duel starts with the list closed
 						if (a.yes && a.invasion) { // (duelo1) I am the red: 5 s, then my red sign for that host
 							g_join_host   = a.who;
 							g_dest.clear();
@@ -673,6 +674,7 @@ void Answer(bool yes) { // (g_m held)
 	const On::Invitation i = g_inbox.front();
 	g_inbox.pop_front();
 	g_choice = 0;
+	g_panel  = false; // (f3-cierra1) answering closes the list too: it is not drawn again under the countdown / the cup
 	Queue("responder", i.id, yes);
 	std::printf("[invocar] respondes %s a %s\n", yes ? "SI" : "NO", i.from.c_str());
 	std::fflush(stdout);
@@ -748,6 +750,9 @@ void ListKey(int dir, char act) {
 		} else if (g_sent_id.empty() && g_sent_to.empty() && g_sel - lr >= 0 && g_sel - lr < n) {
 			g_sent_to = g_online[static_cast<size_t>(g_sel - lr)];
 			Queue("invitar", g_sent_to, g_mode.load() == 1); // (duelo1) the Invasion tab: a duel
+			g_panel = false; // (f3-cierra1) the list closes as soon as the invitation goes (F3 again to withdraw it)
+			std::printf("[invocar] lista cerrada: invitacion enviada a %s\n", g_sent_to.c_str());
+			std::fflush(stdout);
 		}
 	}
 	if (act == 'd' && !g_sent_id.empty()) Queue("cancelar", g_sent_id, false);
