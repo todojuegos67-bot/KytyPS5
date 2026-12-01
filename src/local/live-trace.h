@@ -2,6 +2,7 @@
 // Local diagnostic: a timeline of scheduling events (live `trace SECONDS PATH`).
 // Recording costs one relaxed load while tracing is off.
 
+#include "local/cadena.h"
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -109,6 +110,7 @@ inline uint32_t ThreadId() {
 }
 
 inline void Event(uint32_t type, uint64_t a = 0, uint64_t b = 0) {
+	if (Cadena::g_on.load(std::memory_order_relaxed)) Cadena::Note(type, a, ThreadId()); // (cadena, KYTY_CADENA)
 	if (!g_on.load(std::memory_order_relaxed)) return;
 	Record* const records = g_records.load(std::memory_order_acquire);
 	if (records == nullptr) return;
