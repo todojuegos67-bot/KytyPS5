@@ -20,7 +20,13 @@ struct Entry {
 	uint64_t    size;
 	const char* label;
 	uint64_t    caller = 0; // (ram-diag) C++ new >= 1 MiB: the caller's return address (label nullptr)
+	uint64_t    more[3] {};  // (ram-diag2) heap / virtual: the next return addresses up the stack (0 = none)
+	uint8_t     kind = 0;    // (ram-diag2) KindNew / KindHeap / KindVirtual (label nullptr)
 };
+// (ram-diag2) Which ring an unlabeled entry came from: C++ new (operator new), the heap (HeapAlloc / HeapReAlloc /
+// RtlAllocateHeap: malloc, _aligned_malloc, realloc of any module), or a reservation (VirtualAlloc / VirtualAllocEx /
+// VirtualAlloc2 / NtAllocateVirtualMemory of any module). ram-ganchos.h hooks the last two (KYTY_RAM_DIAG=1 only).
+enum : uint8_t { KindNew = 0, KindHeap = 1, KindVirtual = 2, KindCount = 3 };
 
 // (ram-dueno3) Label of a mapped range of video memory (ReBAR): "[ram-emu]" leaves it out of the emulator's RAM.
 inline constexpr const char* RebarLabel = "vram:anillo en VRAM (ReBAR, no es RAM)";
@@ -91,27 +97,36 @@ inline bool Diag() {
 }
 
 // (ram-diag) C++ new >= 1 MiB (operator new, local-platform.cpp) with its caller: a lock-free ring (one atomic add and
-// three stores on the allocating thread, the render thread included; no lock, no search). Deletes are not followed: a
+// a few stores on the allocating thread, the render thread included; no lock, no search). Deletes are not followed: a
 // released block's range holds no allocation any more, so the walk finds nothing there (a reused base is overwritten).
-constexpr int NewSlots = 8192;
+// (ram-diag2) Three rings, one per kind (new / heap / virtual), so the frequent heap blocks never push out the rare
+// reservations; up to four return addresses each (the first one outside the C runtime and the system is the owner).
 struct NewEntry {
-	std::atomic<uint64_t> base {0}, size {0}, caller {0};
+	std::atomic<uint64_t> base {0}, size {0}, caller {0}, more0 {0}, more1 {0}, more2 {0};
 };
-inline NewEntry* NewTable() {
-	static NewEntry t[NewSlots];
-	return t;
+constexpr int NewSlots     = 8192;
+constexpr int VirtualSlots = 4096;
+inline int    RingSlots(int kind) { return kind == KindVirtual ? VirtualSlots : NewSlots; }
+inline NewEntry* Ring(int kind) {
+	static NewEntry n[NewSlots], h[NewSlots], v[VirtualSlots];
+	return kind == KindHeap ? h : kind == KindVirtual ? v : n;
 }
-inline std::atomic<uint32_t>& NewNext() {
-	static std::atomic<uint32_t> n {0};
-	return n;
+// Blocks noted per kind since the start (if more than the ring's slots, the oldest were overwritten).
+inline std::atomic<uint64_t>& RingCount(int kind) {
+	static std::atomic<uint64_t> c[KindCount] {};
+	return c[kind < KindCount ? kind : 0];
 }
-inline void AddNew(uint64_t base, uint64_t size, uint64_t caller) {
-	NewEntry& e = NewTable()[NewNext().fetch_add(1, std::memory_order_relaxed) % NewSlots];
+inline void AddRing(int kind, uint64_t base, uint64_t size, const uint64_t* frames, int frame_n) {
+	NewEntry& e = Ring(kind)[RingCount(kind).fetch_add(1, std::memory_order_relaxed) % static_cast<uint64_t>(RingSlots(kind))];
 	e.base.store(0, std::memory_order_relaxed);
 	e.size.store(size, std::memory_order_relaxed);
-	e.caller.store(caller, std::memory_order_relaxed);
+	e.caller.store(frame_n > 0 ? frames[0] : 0, std::memory_order_relaxed);
+	e.more0.store(frame_n > 1 ? frames[1] : 0, std::memory_order_relaxed);
+	e.more1.store(frame_n > 2 ? frames[2] : 0, std::memory_order_relaxed);
+	e.more2.store(frame_n > 3 ? frames[3] : 0, std::memory_order_relaxed);
 	e.base.store(base, std::memory_order_release);
 }
+inline void AddNew(uint64_t base, uint64_t size, uint64_t caller) { AddRing(KindNew, base, size, &caller, 1); }
 
 // (ram-diag) A copy of both tables, taken once per [ram-emu] line (the spinlock held only for the copy; the searches
 // run on the copy, so an allocating thread never waits for the walk).
@@ -119,19 +134,32 @@ struct Snapshot {
 	std::vector<Entry> e;
 	void               Take() {
 		e.clear();
+		// (ram-diag2) Order = priority on a tie (the later one wins): reservations, heap blocks, the emulator's own
+		// labels, C++ new (a new >= 1 MiB is also a heap block; a labeled VirtualMemory block is also a reservation).
+		const auto ring = [&](int kind) {
+			const NewEntry* n = Ring(kind);
+			for (int i = 0; i < RingSlots(kind); i++) {
+				const uint64_t b = n[i].base.load(std::memory_order_acquire);
+				if (b == 0) continue;
+				Entry x {b, n[i].size.load(std::memory_order_relaxed), nullptr, n[i].caller.load(std::memory_order_relaxed)};
+				x.more[0] = n[i].more0.load(std::memory_order_relaxed);
+				x.more[1] = n[i].more1.load(std::memory_order_relaxed);
+				x.more[2] = n[i].more2.load(std::memory_order_relaxed);
+				x.kind    = static_cast<uint8_t>(kind);
+				e.push_back(x);
+			}
+		};
+		ring(KindVirtual);
+		ring(KindHeap);
 		while (Lock().test_and_set(std::memory_order_acquire)) {
 		}
 		const Entry* t = Table();
 		for (int i = 0; i < Slots; i++)
 			if (t[i].base != 0) e.push_back(t[i]);
 		Lock().clear(std::memory_order_release);
-		const NewEntry* n = NewTable();
-		for (int i = 0; i < NewSlots; i++) {
-			const uint64_t b = n[i].base.load(std::memory_order_acquire);
-			if (b != 0) e.push_back({b, n[i].size.load(std::memory_order_relaxed), nullptr, n[i].caller.load(std::memory_order_relaxed)});
-		}
+		ring(KindNew);
 	}
-	// Owner of [base, base + size): the entry with most bytes inside it (newest C++ new wins a tie); nullptr if none.
+	// Owner of [base, base + size): the entry with most bytes inside it (the later in the order above wins a tie).
 	const Entry* Find(uint64_t base, uint64_t size) const {
 		const Entry* best  = nullptr;
 		uint64_t     bytes = 0;

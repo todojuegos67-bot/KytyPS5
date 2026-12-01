@@ -8,6 +8,7 @@
 // emulator's pages one sample per 64 KiB, the game's one per MiB), on its own lowest-priority thread, read-only.
 #include <windows.h>
 #include "ram-dueno.h"
+#include "ram-ganchos.h" // (ram-diag2: heap / reservation hooks)
 #include "local-platform.h" // (sim-ram3: IsRamBallast)
 #include <psapi.h>
 #include <algorithm>
@@ -46,8 +47,131 @@ struct Sample {
 	uint32_t slot; // index into the allocations
 };
 
+// (ram-diag) "<module>+0x<rva>" of a code address (the offset Ghidra / the .pdb show), or "0x<address>".
+inline std::string Where(uint64_t address) {
+	HMODULE module = nullptr;
+	char    path[MAX_PATH] {};
+	char    buf[192];
+	if (address != 0 &&
+	    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+	                       reinterpret_cast<LPCSTR>(address), &module) != 0 &&
+	    GetModuleFileNameA(module, path, MAX_PATH) != 0) {
+		const char* name = std::strrchr(path, '\\');
+		std::snprintf(buf, sizeof(buf), "%s+0x%llx", name != nullptr ? name + 1 : path,
+		              static_cast<unsigned long long>(address - reinterpret_cast<uint64_t>(module)));
+	} else {
+		std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(address));
+	}
+	return buf;
+}
+inline const char* KindName(uint8_t kind) { return kind == RamDueno::KindHeap ? "heap" : kind == RamDueno::KindVirtual ? "virtual" : "new"; }
+// (ram-diag2) The C runtime and the system are not owners: malloc's caller is.
+inline bool SystemCode(uint64_t address) {
+	HMODULE module = nullptr;
+	char    path[MAX_PATH] {};
+	if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+	                       reinterpret_cast<LPCSTR>(address), &module) == 0 ||
+	    GetModuleFileNameA(module, path, MAX_PATH) == 0)
+		return false;
+	const char* name = std::strrchr(path, '\\');
+	name             = name != nullptr ? name + 1 : path;
+	for (const char* s: {"ntdll.dll", "kernel32.dll", "kernelbase.dll", "ucrtbase.dll", "ucrtbased.dll", "vcruntime140.dll",
+	                     "vcruntime140_1.dll", "msvcp140.dll", "msvcrt.dll"})
+		if (_stricmp(name, s) == 0) return true;
+	return false;
+}
+inline uint64_t OwnerFrame(const RamDueno::Entry& x) {
+	if (x.kind == RamDueno::KindNew) return x.caller;
+	const uint64_t f[4] = {x.caller, x.more[0], x.more[1], x.more[2]};
+	for (uint64_t a: f)
+		if (a != 0 && !SystemCode(a)) return a;
+	return x.caller;
+}
+
+// (ram-diag2) "[ram-emu-bloque]": what Windows says of a big block with no owner of the emulator's (or only a hook's
+// name): the whole reservation, its kind, protections, how its pages sit in RAM (Locked = pinned by a driver: memory
+// of the GPU's kernel driver mapped into the process, which no user-mode call allocated), the file of a mapped view,
+// the modules around it and the stack of the call that reserved it. Printed when new or after it moved by >= 16 MiB.
+inline void Bloque(uint64_t base, uint64_t ram, const char* owner, const RamDueno::Entry* x, std::unordered_map<uint64_t, uint64_t>* shown) {
+	MEMORY_BASIC_INFORMATION info {};
+	if (VirtualQuery(reinterpret_cast<void*>(base), &info, sizeof(info)) != sizeof(info)) return;
+	uint64_t reserve = 0, commit = 0, regions = 0, guard = 0;
+	DWORD    protects = 0, type = info.Type, alloc_protect = info.AllocationProtect;
+	std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages;
+	for (uint64_t at = base; VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) == sizeof(info) &&
+	                         reinterpret_cast<uint64_t>(info.AllocationBase) == base;) {
+		const uint64_t begin = reinterpret_cast<uint64_t>(info.BaseAddress), size = info.RegionSize;
+		reserve += size;
+		regions++;
+		if (info.State == MEM_COMMIT) {
+			commit += size;
+			protects |= info.Protect;
+			if ((info.Protect & PAGE_GUARD) != 0) guard++;
+			else if ((info.Protect & PAGE_NOACCESS) == 0)
+				for (uint64_t s = begin; s < begin + size && pages.size() < 1024; s += uint64_t {1} << 20u) {
+					PSAPI_WORKING_SET_EX_INFORMATION e {};
+					e.VirtualAddress = reinterpret_cast<PVOID>(s);
+					pages.push_back(e);
+				}
+		}
+		if (begin + size <= at) break;
+		at = begin + size;
+	}
+	const auto prev = shown->find(base);
+	if (prev != shown->end() && (commit > prev->second ? commit - prev->second : prev->second - commit) < (uint64_t {16} << 20u)) return;
+	(*shown)[base] = commit;
+	uint64_t valid = 0, locked = 0, shared = 0, large = 0;
+	if (!pages.empty() && K32QueryWorkingSetEx(GetCurrentProcess(), pages.data(), static_cast<DWORD>(pages.size() * sizeof(pages[0]))) != 0)
+		for (const auto& e: pages)
+			if (e.VirtualAttributes.Valid != 0) {
+				valid++;
+				if (e.VirtualAttributes.Locked != 0) locked++;
+				if (e.VirtualAttributes.Shared != 0) shared++;
+				if (e.VirtualAttributes.LargePage != 0) large++;
+			}
+	char file[MAX_PATH] = "-";
+	if (type == MEM_MAPPED && K32GetMappedFileNameA(GetCurrentProcess(), reinterpret_cast<void*>(base), file, MAX_PATH) == 0) std::strcpy(file, "?");
+	// The loaded modules just below and just above (a hint only: a driver's blocks are often reserved near it).
+	std::string below = "-", above = "-";
+	{
+		HMODULE mods[1024];
+		DWORD   need = 0;
+		if (K32EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &need) != 0) {
+			uint64_t lo = 0, hi = UINT64_MAX;
+			HMODULE  lo_m = nullptr, hi_m = nullptr;
+			for (DWORD i = 0; i < need / sizeof(HMODULE) && i < 1024; i++) {
+				const uint64_t m = reinterpret_cast<uint64_t>(mods[i]);
+				if (m < base && m > lo) lo = m, lo_m = mods[i];
+				if (m >= base + reserve && m < hi) hi = m, hi_m = mods[i];
+			}
+			char name[MAX_PATH];
+			if (lo_m != nullptr && K32GetModuleBaseNameA(GetCurrentProcess(), lo_m, name, MAX_PATH) != 0)
+				below = std::string(name) + " a " + std::to_string((base - lo) >> 20u) + " MiB";
+			if (hi_m != nullptr && K32GetModuleBaseNameA(GetCurrentProcess(), hi_m, name, MAX_PATH) != 0)
+				above = std::string(name) + " a " + std::to_string((hi - base - reserve) >> 20u) + " MiB";
+		}
+	}
+	std::string stack = "-";
+	if (x != nullptr && x->label == nullptr) {
+		stack = std::string(KindName(x->kind)) + " " + std::to_string(x->size >> 20u) + " MiB pedido en " + Where(x->caller);
+		for (uint64_t a: x->more)
+			if (a != 0) stack += " < " + Where(a);
+	}
+	const char* kind = type == MEM_PRIVATE ? "PRIVATE" : type == MEM_MAPPED ? "MAPPED" : type == MEM_IMAGE ? "IMAGE" : "?";
+	std::printf("[ram-emu-bloque] 0x%llx [%s]: reserva %llu MiB, commit %llu MiB, RAM %llu MiB, tipo %s, AllocationProtect 0x%lx, "
+	            "Protect (OR) 0x%lx, %llu regiones (%llu guard); paginas muestreadas %zu: en RAM %llu, Locked %llu, Shared %llu, "
+	            "LargePage %llu; archivo %s; modulos cerca: debajo %s, encima %s; llamada: %s\n",
+	            static_cast<unsigned long long>(base), owner != nullptr ? owner : "desconocido", static_cast<unsigned long long>(reserve >> 20u),
+	            static_cast<unsigned long long>(commit >> 20u), static_cast<unsigned long long>(ram >> 20u), kind,
+	            static_cast<unsigned long>(alloc_protect), static_cast<unsigned long>(protects), static_cast<unsigned long long>(regions),
+	            static_cast<unsigned long long>(guard), pages.size(), static_cast<unsigned long long>(valid),
+	            static_cast<unsigned long long>(locked), static_cast<unsigned long long>(shared), static_cast<unsigned long long>(large),
+	            file, below.c_str(), above.c_str(), stack.c_str());
+}
+
 inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 	const auto t0 = std::chrono::steady_clock::now();
+	RamGanchos::PatchAll(); // (ram-diag2) modules loaded since the last line
 	static uint64_t guest[2 * 4096];
 	const size_t    guest_n = Libs::LibKernel::Memory::RamEmuGuestRanges(guest, 4096);
 	if (guest_n == 0) return;
@@ -148,32 +272,18 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 	// module's offset is the one Ghidra / the .pdb show).
 	static RamDueno::Snapshot snap;
 	snap.Take();
-	std::vector<std::string> owner_names(allocs.size());
-	std::vector<const char*> owners(allocs.size(), nullptr);
-	uint64_t                 rebar_ram = 0;
+	std::vector<std::string>             owner_names(allocs.size());
+	std::vector<const char*>             owners(allocs.size(), nullptr);
+	std::vector<const RamDueno::Entry*>  entries(allocs.size(), nullptr);
+	uint64_t                             rebar_ram = 0;
 	std::unordered_map<std::string, uint64_t> mid_by_owner;
 	for (size_t i = 0; i < allocs.size(); i++) {
 		if (allocs[i].heap || allocs[i].exec) continue;
 		const RamDueno::Entry* x = snap.Find(allocs[i].base, allocs[i].commit);
 		if (x == nullptr) continue;
+		entries[i] = x;
 		if (x->label != nullptr) owner_names[i] = x->label;
-		else {
-			HMODULE module = nullptr;
-			char    path[MAX_PATH] {};
-			if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-			                       reinterpret_cast<LPCSTR>(x->caller), &module) != 0 &&
-			    GetModuleFileNameA(module, path, MAX_PATH) != 0) {
-				const char* name = std::strrchr(path, '\\');
-				char        buf[160];
-				std::snprintf(buf, sizeof(buf), "new@%s+0x%llx", name != nullptr ? name + 1 : path,
-				              static_cast<unsigned long long>(x->caller - reinterpret_cast<uint64_t>(module)));
-				owner_names[i] = buf;
-			} else {
-				char buf[64];
-				std::snprintf(buf, sizeof(buf), "new@0x%llx", static_cast<unsigned long long>(x->caller));
-				owner_names[i] = buf;
-			}
-		}
+		else owner_names[i] = std::string(KindName(x->kind)) + "@" + Where(OwnerFrame(*x));
 		owners[i] = owner_names[i].c_str();
 	}
 	for (size_t i = 0; i < allocs.size(); i++) {
@@ -202,7 +312,7 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 	std::partial_sort(top.begin(), top.begin() + static_cast<std::ptrdiff_t>(k), top.end(),
 	                  [&](uint32_t x, uint32_t y) { return allocs[x].ram > allocs[y].ram; });
 	constexpr double MiB = 1024.0 * 1024.0;
-	char             text[4096];
+	char             text[8192];
 	int              used = std::snprintf(
         text, sizeof(text),
         "[ram-emu] 5 s, MiB en RAM (commit): juego %.0f (%.0f) | EMULADOR %.0f (%.0f) = monton C++ %.0f + codigo JIT/ejecutable %.0f "
@@ -234,8 +344,25 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 			                      mids[i].first / MiB);
 	}
 	last_ram->swap(now);
+	// (ram-diag2) Blocks noted by the rings since the start (a count over the ring's slots overwrote the oldest).
+	if (used > 0 && used < static_cast<int>(sizeof(text)) - 160)
+		used += std::snprintf(text + used, sizeof(text) - used, "; anotados >=1 MiB: new %llu, heap %llu, reservas %llu (ganchos en %d importaciones)",
+		                      static_cast<unsigned long long>(RamDueno::RingCount(RamDueno::KindNew).load(std::memory_order_relaxed)),
+		                      static_cast<unsigned long long>(RamDueno::RingCount(RamDueno::KindHeap).load(std::memory_order_relaxed)),
+		                      static_cast<unsigned long long>(RamDueno::RingCount(RamDueno::KindVirtual).load(std::memory_order_relaxed)),
+		                      RamGanchos::g_patched.load(std::memory_order_relaxed));
 	std::printf("%s; %zu+%zu muestras, %.1f ms\n", text, host_samples.size(), guest_samples.size(),
 	            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+	// (ram-diag2) Every block of >= 64 MiB without an emulator label: its "[ram-emu-bloque]" line.
+	if (RamDueno::Diag()) {
+		static std::unordered_map<uint64_t, uint64_t> shown;
+		for (size_t i = 0; i < allocs.size(); i++) {
+			const Alloc& a = allocs[i];
+			if (a.heap || a.exec || a.commit < (uint64_t {64} << 20u)) continue;
+			if (entries[i] != nullptr && entries[i]->label != nullptr) continue;
+			Bloque(a.base, a.ram, owners[i], entries[i], &shown);
+		}
+	}
 	std::fflush(stdout);
 }
 
@@ -244,6 +371,13 @@ inline void Start() {
 	static bool started = false;
 	if (started) return;
 	started = true;
+	if (RamDueno::Diag()) {
+		RamGanchos::Install(); // (ram-diag2) before Vulkan and the driver load: their reservations are named from the start
+		std::printf("[ram-emu] KYTY_RAM_DIAG=1: ganchos de HeapAlloc/VirtualAlloc/NtAllocateVirtualMemory %s (%d importaciones; "
+		            "KYTY_RAM_GANCHOS=0 los quita); bloques >=64 MiB sin dueno del emulador detallados en [ram-emu-bloque]\n",
+		            RamGanchos::g_on ? "puestos" : "QUITADOS", RamGanchos::g_patched.load());
+		std::fflush(stdout);
+	}
 	std::thread([] {
 		SetThreadDescription(GetCurrentThread(), L"Kyty.RamEmu");
 		(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
