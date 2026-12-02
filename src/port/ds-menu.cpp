@@ -13,6 +13,10 @@
 #include "port/ds-i18n.h"
 #include "port/ds-steam.h"
 #include "port/ds-resume.h"
+#include "port/ds-bossrush.h" // (bossrush1) KYTY_BOSSRUSH: the save sandbox
+#include "libs/saveDataInfo.h"  // (bossrush1) BlockForExit / FlushAll / MountedSlots
+#include "loader/demonsSoulsWarp.h" // (bossrush1) QueueCommand / PlayerPlace
+#include "kernel/fileSystem.h" // (bossrush1) OpenSaveWrites
 #include "port/ds-style.h" // (trucos11) the Demon's Souls remake look
 #include "port/ds-online.h" // (online5) Multijugador
 #include "port/ds-voz.h"    // (voz1) chat de voz de la sesion (ds-voz-ui.inc)
@@ -498,6 +502,7 @@ bool PadCaptureFeed(const SDL_Event& e) {
 namespace MenuNativo { bool OnEvent(const SDL_Event& e); } // (menu-nativo) ds-menu-nativo.inc
 namespace Invocar { bool OnEvent(const SDL_Event& e); } // (invocar1) ds-invocar.inc, KYTY_INVOCAR=1
 namespace VozUi { void OnEvent(const SDL_Event& e, bool menu_open); } // (voz1) ds-voz-ui.inc: push to talk (never takes the event)
+namespace BossRush { bool OnEvent(const SDL_Event& e); bool Visible(); bool Active(); bool Enabled(); } // (bossrush1) ds-bossrush.inc, KYTY_BOSSRUSH
 namespace Nivel { void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit, float hx, float hy); float HeaderWidth(ImFont* f, float unit); } // (ranking1) ds-nivel.inc
 bool OnEvent(const SDL_Event& e) {
 	VozUi::OnEvent(e, g_open.load()); // (voz1) first: a key / button release is never missed (nothing is taken)
@@ -516,6 +521,7 @@ bool OnEvent(const SDL_Event& e) {
 		}
 	}
 	if (MenuNativo::OnEvent(e)) return true; // (menu-nativo) F4 / L3 over the game's menu, and the panel's keys
+	if (!g_open.load() && BossRush::OnEvent(e)) return true; // (bossrush1) its panel (F3 offline; B / Square from the F3 list)
 	if (!g_open.load() && Invocar::OnEvent(e)) return true; // (invocar1) F3 list / the Sí-No notice (only with KYTY_INVOCAR=1)
 	const bool open = g_open.load();
 	{
@@ -7318,12 +7324,14 @@ void DrawLauncher(float width, float height) {
 namespace MenuNativo { bool Visible(); bool NoticeActive(); }
 namespace Invocar { bool Visible(); } // (invocar1)
 namespace VozUi { bool Wanted(); } // (voz1) someone speaking: one atomic load
+namespace BossRush { bool Visible(); } // (bossrush1)
 bool WantsOverlay() {
 	return MenuNativo::Visible() || MenuNativo::NoticeActive() || // (menu-aplicar 3) what APLICAR did, on screen
 	       MetricsPanel::Shown() || g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing() || // (ds-pc-port38: the fade-out)
 	       ChatUi::ToastActive() || // (chat1) a notice on screen
 	       Invocar::Visible() ||    // (invocar1) the F3 list or the Sí/No notice (KYTY_INVOCAR=1)
-	       VozUi::Wanted();         // (voz1) who is speaking (only while someone speaks)
+	       VozUi::Wanted() ||      // (voz1) who is speaking (only while someone speaks)
+	       BossRush::Visible();     // (bossrush1) its panel / the leaving card / its notices
 }
 
 // (port34) F2 > Ver trofeos: every trophy of the game, as the PS5's trophy page. Drawn with draw lists in one window of
@@ -10624,6 +10632,7 @@ void FriendsInline(float unit) {
 namespace VozUi { void Cycle(); bool ToggleMute(const std::string& name); void PadTalk(bool down); const char* ModeName(int m); void MicGlyph(ImDrawList* dl, ImVec2 c, float s, ImU32 col); std::string KeyLabel(); } // (voz1)
 #include "port/ds-invocar.inc" // (invocar1) KYTY_INVOCAR=1: F3 summon list and the Sí/No notice
 #include "port/ds-voz-ui.inc"  // (voz1) chat de voz: push to talk, the indicator, the F3 row, settings
+#include "port/ds-bossrush.inc" // (bossrush1) KYTY_BOSSRUSH: Boss Rush (off by default)
 
 namespace Multiplayer {
 namespace On = Port::Online;
@@ -11484,10 +11493,12 @@ void DrawInGame(float width, float height) {
 	MetricsPanel::Draw(width, height); // (ds-pc-port41) under the menu too
 	ChatUi::DrawToasts(width, height); // (chat1) a message or a friend connecting, top right
 	MenuNativo::DrawNotice(width, height); // (menu-aplicar 3) what APLICAR did: the 3D size, the upscaler, the output
-	Nivel::Tick(); // (nivel1) every frame: the kills of this player (online only)
+	if (!BossRush::Active()) Nivel::Tick(); // (nivel1) every frame: the kills of this player (online only); (bossrush1) not in a Boss Rush
+	BossRush::Tick(); // (bossrush1) 4 times a second, only with KYTY_BOSSRUSH
 	if (!g_open.load()) Invocar::Draw(width, height); // (invocar1) KYTY_INVOCAR=1
 	if (!g_open.load()) Regalo::Draw(width, height);  // (regalo1) a gift / souls notice
 	if (!g_open.load()) VozUi::Draw(width, height);   // (voz1) who is speaking (nothing when nobody speaks)
+	if (!g_open.load()) BossRush::Draw(width, height); // (bossrush1)
 	if (!g_open.load() && !Resume::SaveAndQuitActive() && MenuNativo::Visible()) { // (menu-nativo)
 		MenuNativo::Draw(width, height);
 		return;
