@@ -346,6 +346,43 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 			used += std::snprintf(text + used, sizeof(text) - used, " %s %.0f", mids[i].second != nullptr ? mids[i].second : "desconocido",
 			                      mids[i].first / MiB);
 	}
+	// (ram-monton) The C++ heap as Windows counts it. The port's manifest asks for the Segment Heap (ds-port.manifest):
+	// its segments are reserved inside ntdll (no import of any module: no hook names them, no heap signature marks
+	// them), so they fall in "1-64 MiB" as "desconocido" and "monton C++" above is only the heap's own header block
+	// (~10 MiB). HeapSummary of the CRT's heap (malloc / operator new = GetProcessHeap) gives what it has committed and
+	// what is in blocks in use: the owner of that "desconocido" and how much of it is free but still committed (what a
+	// heap pass, KYTY_TRIM=1, could give back). KYTY_RAM_EMU_MONTON=0: not asked.
+	if (used > 0 && used < static_cast<int>(sizeof(text)) - 256) {
+		static const bool monton = [] {
+			const char* v = std::getenv("KYTY_RAM_EMU_MONTON");
+			return v == nullptr || v[0] != '0';
+		}();
+		struct HeapSummaryData {
+			DWORD  cb;
+			SIZE_T allocated, committed, reserved, max_reserve;
+		};
+		using HeapSummaryFn  = BOOL(WINAPI*)(HANDLE, DWORD, HeapSummaryData*);
+		static const auto fn = [] {
+			HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+			return kernel != nullptr ? reinterpret_cast<HeapSummaryFn>(reinterpret_cast<void*>(GetProcAddress(kernel, "HeapSummary")))
+			                         : static_cast<HeapSummaryFn>(nullptr);
+		}();
+		HeapSummaryData s {};
+		s.cb          = sizeof(s);
+		const auto h0 = std::chrono::steady_clock::now();
+		if (monton && fn != nullptr && fn(GetProcessHeap(), 0, &s) != 0) {
+			const double ms      = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
+			const auto   unknown = mid_by_owner.find("desconocido");
+			const double mid_unk = unknown != mid_by_owner.end() ? static_cast<double>(unknown->second) : 0.0;
+			used += std::snprintf(text + used, sizeof(text) - used,
+			                      "; monton C++ segun Windows (HeapSummary, SegmentHeap: sus segmentos son el \"desconocido\" de 1-64 MiB): "
+			                      "comprometido %.0f, en uso %.0f, libre comprometido %.0f, reservado %.0f (frente a 1-64 MiB desconocido en RAM %.0f; %.2f ms)",
+			                      s.committed / MiB, s.allocated / MiB, (s.committed > s.allocated ? s.committed - s.allocated : 0) / MiB,
+			                      s.reserved / MiB, mid_unk / MiB, ms);
+		} else if (monton) {
+			used += std::snprintf(text + used, sizeof(text) - used, "; monton C++ segun Windows: HeapSummary no disponible");
+		}
+	}
 	last_ram->swap(now);
 	// (ram-diag2) Blocks noted by the rings since the start (a count over the ring's slots overwrote the oldest).
 	if (used > 0 && used < static_cast<int>(sizeof(text)) - 160)
