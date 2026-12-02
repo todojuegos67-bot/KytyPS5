@@ -34,6 +34,7 @@
 #include <tlhelp32.h>
 #include <wincrypt.h>
 #include <wintrust.h>
+#include "ram-monton.h" // (ram-monton2)
 #pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "crypt32.lib")
 #include <atomic>
@@ -3192,6 +3193,7 @@ bool TrimWorkingSetTo(uint64_t target_bytes, uint64_t min_bytes);
 // data lost, they fault back from RAM while the standby list keeps them). A new map or a loading screen: the full
 // minimum again. 0 or unset: off.
 void ResidentSettle(uint64_t scene_generation, uint32_t frame_kind, int64_t frame_seconds) {
+	RamMonton::AtSecond(frame_kind, frame_seconds); // (ram-monton2: KYTY_RAM_MONTON, the heap's free part at a loading screen)
 	static const uint64_t low_mb = [] {
 		const char* text = std::getenv("KYTY_RESIDENT_TRAS_CARGA_MB");
 		return text != nullptr ? std::strtoull(text, nullptr, 10) : 0ull;
