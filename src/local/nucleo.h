@@ -57,6 +57,8 @@ struct State {
 	uint32_t flips = 0, in_core = 0;
 };
 inline State g_state; // (hilo de render solo)
+// (prefetch-juego) El nucleo del render (s.core) publicado para otros hilos (0: aun no se sabe o no se usa).
+inline std::atomic<uint64_t> g_core_pub {0};
 
 [[nodiscard]] inline int CountOf(uint64_t m) {
 	int n = 0;
@@ -112,6 +114,7 @@ inline void OnFlip() {
 		            s.game_list ? "KYTY_GAME_CPUS" : "afinidad del proceso",
 		            s.usable ? "en marcha" : "no se usa (nucleo desconocido o menos de 12 hilos): no hago nada");
 		std::fflush(stdout);
+		if (s.usable) g_core_pub.store(s.core, std::memory_order_relaxed);
 		(void)LocalPlatform::CpuIdleTimes(s.idle, 64);
 	}
 	if (!s.usable) return;

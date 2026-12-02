@@ -72,6 +72,7 @@
 #include <xxhash.h>
 #include "local/tiron6-seeds.h" // (tiron6)
 #include "local/picos-zona.h" // (picos-zona)
+#include "local/nucleo.h" // (prefetch-juego: the render thread's core)
 
 extern "C" {
 // 1: find graphics pipelines through a block-hashed index of the full key.
@@ -1204,6 +1205,9 @@ struct PipelineCache::ProgramCache {
 		// The groups of recorded programs (the first ones) and how many workers go on after them (StartPrefetch).
 		size_t   recorded_groups = 0;
 		uint32_t gentle_threads  = 1;
+		uint32_t workers         = 0;     // (prefetch-juego: PrefetchWork threads)
+		bool     from_release    = false; // (prefetch-juego: the release's play orders it: a new install's, kept whole)
+		std::atomic<uint32_t> play_paused {0}; // (prefetch-juego) workers stopped once a world is played
 		// Following play (Follow, Followed): each record of this PC's recorded play's group, in recorded order (read-only
 		// once `ready`), and windows of records after programs the game met, translated before the rest (the newest
 		// window first). Play meets programs in about the order it recorded them: of the 157 programs a 16 GB laptop still
@@ -1565,6 +1569,13 @@ struct PipelineCache::ProgramCache {
 			                 "translate on {} threads ({} after the recorded ones), loaded in {} ms",
 			                 p.groups.size(), p.inputs.records.size(), added, ranked, threads, p.gentle_threads,
 			                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());
+			p.from_release = from_release;
+			p.workers      = threads;
+			if (PlayThreads() != 0)
+				PipelineCacheLog("[prefetch-juego] KYTY_PREFETCH_JUEGO={}: once a world is played, the programs not recorded "
+				                 "here ({} of {}) go on {} of the {} threads, lowest priority, off the render thread's core{}",
+				                 PlayThreads(), p.groups.size() - p.recorded_groups, p.groups.size(), PlayThreads(), threads,
+				                 from_release ? " (not now: the release's play orders it, a new install)" : "");
 			p.ready.store(true, std::memory_order_release);
 			for (uint32_t t = 0; t < threads; ++t) p.threads.emplace_back([this, t] { PrefetchWork(t); });
 			// (KYTY_SHADER_FOLLOW_THREADS: that many helpers, 0 none.)
@@ -1590,11 +1601,56 @@ struct PipelineCache::ProgramCache {
 		return index <= (count - 1) / 2 ? 2 * index : 2 * (count - 1 - index) + 1;
 	}
 
+	// (prefetch-juego) KYTY_PREFETCH_JUEGO: how many prefetch workers go on once the first world is loaded (ShaderGate::passed)
+	// and this PC's recorded programs are all handed out (0: all of them, as before). Default: 1 per 6 CPUs on a PC of 12
+	// CPUs or fewer (simulated ones count: KYTY_SIM_CPUS), 0 above. Why (logs 20261202-052536-635 / -050848-181, 12
+	// simulated CPUs): the prefetch translated 13,168 programs on 12 threads for 20-24 s, "shaders de fondo" 7,400-10,250
+	// ms of CPU a second, the process at 97-98 % of the 12; met in play, the render thread took 33-36 ms of CPU a frame
+	// (15 once the prefetch was done) and 230 frames over 25 ms in 40 s; the game took over 0 of those programs in both
+	// sessions (29 in a long 32-CPU session: places played later). The warmup holds what play needs first (the recorded
+	// play: "0 records left to the shader prefetch"), so the rest can wait: the stopped workers end, the others run at the
+	// lowest priority off the render thread's core. A program play meets meanwhile: translated by the render thread as
+	// without a prefetch (Pending), or waited for (Running, its worker raised) - as before. Not for a new install
+	// (the release's play orders the prefetch: what the game needs next) nor for the recorded groups (all threads).
+	static uint32_t PlayThreads() {
+		static const uint32_t n = [] {
+			if (const char* value = std::getenv("KYTY_PREFETCH_JUEGO"); value != nullptr && *value != '\0')
+				return std::min(static_cast<uint32_t>(std::strtoul(value, nullptr, 10)), 64u);
+			const uint32_t cpus = LocalPlatform::AllCpus();
+			return cpus <= 12 ? std::max(1u, cpus / 6) : 0u;
+		}();
+		return n;
+	}
+	static uint64_t RenderCoreMask() {
+		if (const uint64_t core = Nucleo::g_core_pub.load(std::memory_order_relaxed); core != 0) return core;
+		const int ideal = VpRender::g_ideal_cpu.load(std::memory_order_relaxed);
+		return ideal >= 0 && ideal < 64 ? LocalPlatform::CoreMaskOfCpu(static_cast<uint32_t>(ideal)) : 0;
+	}
+
 	void PrefetchWork(uint32_t worker) {
 		LocalPlatform::SetThreadName("Kyty.Prefetch");
 		LocalPlatform::MakeShaderWorkerThread(); // (ds-pc-port47: every CPU)
-		auto& p = *prefetch;
+		auto&          p    = *prefetch;
+		const uint32_t play = p.from_release ? 0 : PlayThreads();
+		bool           gentle = false; // (prefetch-juego: lowest priority, off the render thread's core)
 		while (!p.stop.load(std::memory_order_relaxed)) {
+			// (prefetch-juego) A world is played and the recorded programs are handed out: `play` workers go on.
+			if (play != 0 && ShaderGate::passed.load(std::memory_order_relaxed) &&
+			    p.next.load(std::memory_order_relaxed) >= p.recorded_groups) {
+				if (worker >= play) {
+					if (p.play_paused.fetch_add(1, std::memory_order_relaxed) == 0)
+						PipelineCacheLog("[prefetch-juego] world played: {} prefetch workers stop, {} go on ({} of {} programs "
+						                 "handed out, {} ms after the prefetch's start)",
+						                 p.workers > play ? p.workers - play : 0, play,
+						                 std::min(p.next.load(std::memory_order_relaxed), p.groups.size()), p.groups.size(),
+						                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - p.started).count());
+					break;
+				}
+				if (!gentle) {
+					gentle = true;
+					LocalPlatform::ShaderWorkerOffCores(RenderCoreMask());
+				}
+			}
 			// The recorded programs after those the game met first.
 			if (auto* group = p.Followed()) {
 				if (RunGroup(p, *group)) p.followed.fetch_add(1, std::memory_order_relaxed);
@@ -1605,6 +1661,7 @@ struct PipelineCache::ProgramCache {
 			const size_t n = p.next.fetch_add(1, std::memory_order_relaxed);
 			if (n >= p.groups.size()) break;
 			(void)RunGroup(p, *p.groups[n]);
+			if (gentle) LocalPlatform::ShaderWorkerOffCores(0); // (a wait of the render's raised it: lowest again, its CPUs kept)
 			if (p.finished.fetch_add(1, std::memory_order_relaxed) + 1 == p.groups.size()) {
 				PipelineCacheLog("Shader prefetch: all {} programs translated, {} MiB of SPIR-V ({} MiB compressed), {} ms "
 				                 "after its start ({} from the disk store)",
