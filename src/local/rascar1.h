@@ -14,7 +14,7 @@
 //    TouchBufferNow. Ahora el sello es el milisegundo del ultimo fotograma (BufferCache::RunGarbageCollector lo apunta,
 //    mismo reloj steady_clock): solo lo leen la retirada (120 s de umbral) y la linea [buf-mem] (bda frio, 30 s). Con
 //    KYTY_BDA_RETIRO=1 sigue el reloj exacto.
-// Valor: =1 encendido, sin poner apagado (hasta medirlo). Dentro de KYTY_CONVAR_AB, "KYTY_TIMELINE_RALO_AB=1" /
+// Valor: encendido por defecto (rascar1-def, medido); =0 apagado. Dentro de KYTY_CONVAR_AB, "KYTY_TIMELINE_RALO_AB=1" /
 // "KYTY_SELLO_BDA_AB=1" en una ventana lo encienden solo ahi (las bases como antes). Una linea [rascar1] al arrancar.
 #include <atomic>
 #include <chrono>
@@ -36,7 +36,9 @@ inline std::atomic<int>*     g_slot[Cuantos] {};
 [[gnu::noinline]] inline int LeerModo(int cual) noexcept {
 	const char* v    = std::getenv(kEnv[cual]);
 	const char* ab   = std::getenv("KYTY_CONVAR_AB");
-	int         modo = v != nullptr && v[0] == '1' ? 1 : 0;
+	// (rascar1-def, 12-02) Encendido por defecto: dos A/B con 12 hilos dieron CPU del render -0,13 y -0,15 ms/fot en los 4
+	// ciclos, picos neutros. =0 lo apaga; dentro de KYTY_CONVAR_AB con su _AB lo deciden las ventanas (para volver a medir).
+	int         modo = 1;
 	if (v != nullptr && v[0] == '0') modo = 0;
 	else if (ab != nullptr && std::strstr(ab, kAb[cual]) != nullptr) modo = 2;
 	// (SELLO_BDA) Con la retirada de BDA-RETIRO encendida el sello decide que se borra: reloj exacto, como antes.
@@ -47,9 +49,9 @@ inline std::atomic<int>*     g_slot[Cuantos] {};
 	int esperado = -1;
 	if (g_modo[cual].compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
 		std::printf("[rascar1] %s: %s\n", kEnv[cual],
-		            modo == 1   ? "encendido"
+		            modo == 1   ? "encendido (por defecto)"
 		            : modo == 2 ? "lo deciden las ventanas de KYTY_CONVAR_AB"
-		                        : "apagado (como antes)");
+		                        : "apagado (=0)");
 		std::fflush(stdout);
 		return modo;
 	}
