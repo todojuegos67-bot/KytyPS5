@@ -689,7 +689,17 @@ struct Counters {
 	uint64_t ud_member[2][32] {};            // members: user data words that differ (only the per-draw words can)
 	uint64_t ud_break[2][32] {};             // groups ended by user data: the words that differed
 	uint64_t skipped = 0, skipped_draws = 0; // C1: calls neither prepared nor emitted, their draws
+	// (rachas, KYTY_MDRAW_STATS) A wide member: same command buffer, pass, pair, variant, draw state and index buffer,
+	// no writes before it, but other user data words (a material pointer...) or another image set: one program + state
+	// translated once, the per-draw data in a buffer (multi-draw with gl_DrawID) would take it. Counted apart from the
+	// strict members above; a wide run = strict and wide members after its first call.
+	uint64_t wide = 0, wide_draws = 0;            // wide members (calls) and their draws
+	uint64_t wide_words[5] {};                    // by user data words that differ: set only (0), 1, 2, 3-4, 5+
+	uint64_t wide_blocks_same = 0;                // wide members whose evaluated blocks equal the call before's
+	uint64_t wide_cycles = 0, wide_emit = 0;      // their TSC cycles: whole call, emission
+	uint64_t wide_runs = 0, wide_hist[Buckets] {}; // wide runs closed, by size (calls)
 };
+inline uint64_t g_wide_calls = 0; // (rachas) the open wide run's calls
 inline Counters g_c;
 inline uint64_t g_group_calls = 0; // the open group's calls
 inline void Close() {
@@ -697,6 +707,12 @@ inline void Close() {
 	++g_c.groups;
 	++g_c.hist[Bucket(g_group_calls)];
 	g_group_calls = 0;
+}
+inline void CloseWide() { // (rachas)
+	if (g_wide_calls == 0) return;
+	++g_c.wide_runs;
+	++g_c.wide_hist[Bucket(g_wide_calls)];
+	g_wide_calls = 0;
 }
 // The last table call (TableDraw), what the next one is compared with.
 struct Last {

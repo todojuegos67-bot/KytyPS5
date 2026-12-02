@@ -21,6 +21,7 @@
 
 #include "local/skip-shader.h"
 #include "local/picos-zona.h" // (picos-zona)
+#include "local/scene-tags.h" // (rachas: the zone in the [mdraw] line)
 #include "common/assert.h"
 #include "frame-capture.h"
 #include "par-audit.h" // (A0b) diagnostic only: KYTY_AUDIT off by default
@@ -476,6 +477,7 @@ inline void MdrawReport(int64_t flip_ns) {
 	const uint64_t thread     = LocalPlatform::CurrentThreadCycles();
 	const uint64_t submission = LiveCensus::g_kind_cycles[LiveCensus::Submission];
 	Md::Close(); // (the open group, counted in this window)
+	Md::CloseWide(); // (rachas)
 	auto&          c    = Md::g_c;
 	const uint32_t skip = Md::SkipMode();
 	if (last_ns != 0 && frames != 0 && tsc > last_tsc) {
@@ -511,6 +513,23 @@ inline void MdrawReport(int64_t flip_ns) {
 		for (uint32_t st = 0; st < 2; ++st)
 			for (uint32_t i = 0; i < 32; ++i)
 				if (c.ud_break[st][i] != 0) std::printf(" %s%u=%.1f", st == 0 ? "vs" : "ps", i, each(c.ud_break[st][i]));
+		// (rachas) Wide runs: the same program, variant, draw state and index buffer, other user data words or image set.
+		// ahorro_amplio_ms = what a multi-draw with the per-draw data in a buffer could drop of them at most: their
+		// emission (targets, begin, dynamic state, binds, push, draw); their evaluation and blocks stay unless the
+		// blocks came out the same (bloques_iguales).
+		{
+			const double us_wide   = c.wide != 0 ? static_cast<double>(c.wide_cycles) * ms_per_tsc * 1e3 / static_cast<double>(c.wide) : 0.0;
+			const double us_wide_e = c.wide != 0 ? static_cast<double>(c.wide_emit) * ms_per_tsc * 1e3 / static_cast<double>(c.wide) : 0.0;
+			std::printf(" | rachas zona %s: amplios %.1f (draws %.1f) us_amplio %.3f emision %.3f palabras set=%.1f 1=%.1f 2=%.1f "
+			            "3-4=%.1f 5+=%.1f bloques_iguales %.1f | rachas %.1f hist",
+			            SceneTags::Name(SceneTags::Current()).c_str(), each(c.wide), each(c.wide_draws), us_wide, us_wide_e,
+			            each(c.wide_words[0]), each(c.wide_words[1]), each(c.wide_words[2]), each(c.wide_words[3]),
+			            each(c.wide_words[4]), each(c.wide_blocks_same), each(c.wide_runs));
+			for (uint32_t i = 0; i < Md::Buckets; ++i) std::printf(" %s=%.1f", Md::BucketNames[i], each(c.wide_hist[i]));
+			std::printf(" | ahorro_estricto_ms %.3f ahorro_amplio_emision_ms %.3f ahorro_amplio_bloques_iguales_ms %.3f",
+			            each(c.members) * us_member / 1e3, each(c.wide) * us_wide_e / 1e3,
+			            each(c.wide_blocks_same) * (us_wide - us_wide_e) / 1e3);
+		}
 		std::printf("\n");
 		std::fflush(stdout);
 		if (skip == 2) Md::g_window_on = !Md::g_window_on; // (the next window the other way)
