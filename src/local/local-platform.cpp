@@ -3399,11 +3399,8 @@ uint64_t AvailablePhysicalMemory() {
 	MEMORYSTATUSEX status {};
 	status.dwLength = sizeof(status);
 	const uint64_t real = GlobalMemoryStatusEx(&status) != 0 ? status.ullAvailPhys : 0;
-	// (sim-ram5) The simulated PC: what is left under the game's cap (its RAM less Windows, the others and the game).
-	if (const uint64_t cap = SimRamCap(); cap != 0) {
-		const uint64_t ws = ProcessMemory().working_set;
-		return std::min(real, cap > ws ? cap - ws : 0);
-	}
+	// (sim-ram6) The simulated PC (fixed ballast, ram-guard.cpp): what this PC has available is what that PC would have.
+	if (const uint64_t sim = g_sim_total.load(std::memory_order_relaxed); sim != 0) return std::min(real, sim);
 	return real;
 }
 

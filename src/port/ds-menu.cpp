@@ -5117,7 +5117,7 @@ void LauncherPerformance(Settings& s) {
 	LCheckRow("CPU vieja (4 núcleos / 8 hilos)", s.sim_cpu_vieja,
 	          "Solo para pruebas: el juego usa 4 núcleos físicos (8 hilos) del CCD sin 3D V-Cache y corre más lento (EcoQoS y el 70 % del tiempo de CPU, ajustable con KYTY_SIM_CPU_VIEJA_PCT en extra=), como una CPU vieja. Manda sobre \"CPU simulada\". Se aplica al iniciar el juego.");
 	LChoice("RAM simulada", kSimRam, kSimRamCount, s.sim_ram,
-	        "Simula de verdad un PC con esa RAM: el juego tiene como tope la RAM que le quedaría allí (16 GB: 7,1 GB; 8 GB: 3,5 GB; calibrado con un PC real de 16 GB) y, al pasarse, Windows pagina su memoria al disco como en ese PC. El resto de tu RAM se aparta y bloquea mientras juegas (se libera al cerrar). La VRAM no cambia.");
+	        "Simula de verdad un PC con esa RAM: el resto de tu RAM se aparta y bloquea mientras juegas (se libera al cerrar), así Windows, tus programas y el juego tienen que caber en 16 GB (u 8 GB) y, si no caben, Windows pagina al disco como en ese PC. La VRAM no cambia.");
 	// (11-14) Pruebas: la gráfica limitada a 8 GB de memoria de vídeo (KYTY_SIMULATE_VRAM_MB=8192).
 	if (LCheckRow("Simular gráfica de 8 GB (pruebas)", s.simulate_vram8,
 	              "Solo para pruebas: el juego usa como mucho 8 GB de memoria de vídeo, como en una gráfica de 8 GB, aunque la tuya tenga más. Se aplica al iniciar el juego.") &&
@@ -8181,12 +8181,12 @@ void Sample(LogState& L,
 			PROCESS_MEMORY_COUNTERS pmc {};
 			const double ws = GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)) != 0 ? static_cast<double>(pmc.WorkingSetSize) / gb : 0.0;
 			// (11-12) A 16 GB PC never shows more than 16 GB in use (the rest goes to its page file): capped.
-			// (sim-ram3) RAM simulada (sim_ram 8/16): that PC's total, and in use the game's working set without the
-			// ballast (LocalPlatform::ProcessMemory) + 3 GB for Windows, as the RAM guard counts it.
+			// (sim-ram6) RAM simulada (sim_ram 8/16): that PC's total, and in use this PC's real use less the ballast
+			// (Windows, every program and the game: the ballast keeps the rest of this PC's RAM out). Before: the game + 3 GB.
 			const double sim_gb  = g_rt.launched.sim_ram == "8" ? 8.0 : g_rt.launched.sim_ram == "16" ? 16.0 : g_rt.launched.simulate_ram16 ? 16.0 : 0.0;
-			const double game_ws = static_cast<double>(LocalPlatform::ProcessMemory().working_set) / gb;
+			const uint64_t in_use = ms.ullTotalPhys - std::min<uint64_t>(ms.ullTotalPhys, ms.ullAvailPhys + LocalPlatform::RamBallastBytes());
 			(void)ws;
-			const double used  = sim_gb > 0 ? std::min(game_ws + 3.0, sim_gb) : static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / gb;
+			const double used  = sim_gb > 0 ? std::min(static_cast<double>(in_use) / gb, sim_gb) : static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / gb;
 			const double total = sim_gb > 0 ? sim_gb : static_cast<double>(ms.ullTotalPhys) / gb;
 			rows.push_back({"RAM", Fmt("%.1f / %.0f GB", used, total), UseColor(used, total)});
 			const double climit = static_cast<double>(ms.ullTotalPageFile) / gb,
