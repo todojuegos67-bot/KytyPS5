@@ -501,7 +501,7 @@ bool PadCaptureFeed(const SDL_Event& e) {
 // Window thread, before the game's handling: true when the event is the menu's.
 namespace MenuNativo { bool OnEvent(const SDL_Event& e); } // (menu-nativo) ds-menu-nativo.inc
 namespace Invocar { bool OnEvent(const SDL_Event& e); } // (invocar1) ds-invocar.inc, KYTY_INVOCAR=1
-namespace VozUi { void OnEvent(const SDL_Event& e, bool menu_open); } // (voz1) ds-voz-ui.inc: push to talk (never takes the event)
+namespace VozUi { void OnEvent(const SDL_Event& e, bool menu_open); } // (voz1) ds-voz-ui.inc: (voz2) V / mic button toggle my microphone (never takes the event)
 namespace BossRush { bool OnEvent(const SDL_Event& e); bool Visible(); bool Active(); bool Enabled(); } // (bossrush1) ds-bossrush.inc, KYTY_BOSSRUSH
 namespace Nivel { void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit, float hx, float hy); float HeaderWidth(ImFont* f, float unit); } // (ranking1) ds-nivel.inc
 bool OnEvent(const SDL_Event& e) {
@@ -7323,14 +7323,14 @@ void DrawLauncher(float width, float height) {
 
 namespace MenuNativo { bool Visible(); bool NoticeActive(); }
 namespace Invocar { bool Visible(); } // (invocar1)
-namespace VozUi { bool Wanted(); } // (voz1) someone speaking: one atomic load
+namespace VozUi { bool Wanted(); } // (voz1) someone speaking, (voz2) or a session with voice (the mic icon): two atomic loads
 namespace BossRush { bool Visible(); } // (bossrush1)
 bool WantsOverlay() {
 	return MenuNativo::Visible() || MenuNativo::NoticeActive() || // (menu-aplicar 3) what APLICAR did, on screen
 	       MetricsPanel::Shown() || g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing() || // (ds-pc-port38: the fade-out)
 	       ChatUi::ToastActive() || // (chat1) a notice on screen
 	       Invocar::Visible() ||    // (invocar1) the F3 list or the Sí/No notice (KYTY_INVOCAR=1)
-	       VozUi::Wanted() ||      // (voz1) who is speaking (only while someone speaks)
+	       VozUi::Wanted() ||      // (voz1) who is speaking; (voz2) the mic icon while there is a session with voice
 	       BossRush::Visible();     // (bossrush1) its panel / the leaving card / its notices
 }
 
@@ -10629,9 +10629,9 @@ void FriendsInline(float unit) {
 
 #include "port/ds-nivel.inc"   // (nivel1) the online level: points for the enemies killed online (before ds-invocar: its list shows them)
 #include "port/ds-regalos.inc" // (regalo1) online rewards: the cup's 200 souls and the gifts for the points (before ds-invocar: its worker feeds it)
-namespace VozUi { void Cycle(); bool ToggleMute(const std::string& name); void PadTalk(bool down); const char* ModeName(int m); void MicGlyph(ImDrawList* dl, ImVec2 c, float s, ImU32 col); std::string KeyLabel(); } // (voz1)
+namespace VozUi { void ToggleMic(); bool ToggleMute(const std::string& name); const char* MicName(bool on); void MicGlyph(ImDrawList* dl, ImVec2 c, float s, ImU32 col); std::string KeyLabel(); } // (voz1) (voz2)
 #include "port/ds-invocar.inc" // (invocar1) KYTY_INVOCAR=1: F3 summon list and the Sí/No notice
-#include "port/ds-voz-ui.inc"  // (voz1) chat de voz: push to talk, the indicator, the F3 row, settings
+#include "port/ds-voz-ui.inc"  // (voz1) chat de voz: (voz2) the microphone's mute, the indicator, the F3 row, settings
 #include "port/ds-bossrush.inc" // (bossrush1) KYTY_BOSSRUSH: Boss Rush (off by default)
 
 namespace Multiplayer {
@@ -11051,12 +11051,12 @@ void SettingsBlock(float unit) {
 	ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::round(760 * unit));
 	ImGui::TextColored(kDim, "%s", I18n::T("Al cerrar el juego se envía a nuestro servidor un resumen de rendimiento (FPS, tirones, CPU, gráfica, RAM y VRAM) para optimizar el port con datos de PCs reales. No se guarda tu nombre, cuenta ni IP."));
 	ImGui::PopTextWrapPos();
-	{ // (voz1) Chat de voz: Apagado / Pulsar para hablar / Micro abierto, and the voices' volume; saved at once
-		const char* modes[3] = {I18n::T("Apagado"), I18n::T("Pulsar para hablar"), I18n::T("Micro abierto")};
-		int         mode     = std::clamp(g_saved.voice_mode, 0, 2);
+	{ // (voz2) Chat de voz: Desactivado / Activado, and the voices' volume; saved at once (my microphone: F3 / V in the game)
+		const char* modes[2] = {I18n::T("Desactivado"), I18n::T("Activado")};
+		int         mode     = g_saved.voice_mode != 0 ? 1 : 0;
 		int         vol      = g_saved.voice_volume;
 		ImGui::SetNextItemWidth(std::round(300 * unit));
-		const bool mode_changed = ImGui::Combo(I18n::T("Chat de voz"), &mode, modes, 3);
+		const bool mode_changed = ImGui::Combo(I18n::T("Chat de voz"), &mode, modes, 2);
 		Anim::Highlight(unit);
 		ImGui::SetNextItemWidth(std::round(300 * unit));
 		const bool vol_changed = ImGui::SliderInt(I18n::T("Volumen de las voces"), &vol, 0, 200, "%d %%");
@@ -11072,7 +11072,7 @@ void SettingsBlock(float unit) {
 		if (mode_changed) Port::Voz::SetMode(mode);
 		if (vol_changed) Port::Voz::SetVolume(vol);
 		ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::round(760 * unit));
-		ImGui::TextColored(kDim, "%s", I18n::T("Habla con los jugadores de tu sesión (cooperativo o duelo). Pulsar para hablar: mantén V (mando: botón del micro o START + Cuadrado). En el juego, F3 lo cambia o lo apaga. El micro solo se abre si hay alguien en tu sesión con la voz activada; el servidor no guarda nada."));
+		ImGui::TextColored(kDim, "%s", I18n::T("Habla con los jugadores de tu sesión (cooperativo o duelo). Micro abierto, silenciado al empezar: actívalo o siléncialo con V (mando: botón del micro o START + Cuadrado) o en F3. Silenciado no se captura nada y sigues oyendo a los demás. El micro solo se abre si hay alguien en tu sesión con la voz activada; el servidor no guarda nada."));
 		ImGui::PopTextWrapPos();
 	}
 	SalaBlock(unit); // (rando-online)
