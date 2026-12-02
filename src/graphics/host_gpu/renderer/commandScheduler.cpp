@@ -21,6 +21,7 @@
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
 #include "local/f0-measure.h" // (f0: KYTY_F0)
 #include "local/gpu-tiempo.h" // (gpu-tiempo: KYTY_TECHO=1)
+#include "local/rascar1.h" // (rascar1: KYTY_TIMELINE_RALO)
 
 #include <algorithm>
 #include <atomic>
@@ -458,7 +459,20 @@ void CommandScheduler::PopPendingOperations() {
 		// already (a system call each on Linux' RADV, issue #80).
 		const auto front = m_pending_front_tick.load(std::memory_order_acquire);
 		if (front > m_driver_tick.load(std::memory_order_acquire)) return;
-		if (!m_master.IsFree(front)) m_master.Refresh();
+		if (!m_master.IsFree(front)) {
+			// (rascar1, KYTY_TIMELINE_RALO) Leido y aun sin terminar: las 15 llamadas siguientes de este hilo no lo leen otra
+			// vez (la operacion se retira como mucho 16 draws/dispatches despues; quien espera a la GPU lee por su cuenta).
+			thread_local uint32_t t_ralo = 0;
+			if (t_ralo != 0) {
+				--t_ralo;
+				return;
+			}
+			m_master.Refresh();
+			if (!m_master.IsFree(front) && Rascar1::Activo(Rascar1::TimelineRalo)) {
+				t_ralo = 15;
+				return;
+			}
+		}
 	} else {
 		m_master.Refresh();
 	}

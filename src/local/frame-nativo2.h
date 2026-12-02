@@ -45,7 +45,12 @@ namespace FrameNativo2 {
 // (v6) COPIA ya no importa ni excluye el arena (g_imported = solo "direccion conocida"): sin proteccion el juego
 // reescribia trozos que la GPU habia escrito sin avisar al tracker (cuelgue S# + glitch, log 20261124-105755-202).
 // KYTY_FRAME_NATIVO2=2: VIVO (v4: lectura en vivo del buffer importado + C5), para comparar.
-[[nodiscard]] inline int Mode() noexcept {
+// (rascar1, 12-02) El modo leido una vez y guardado en un atomico: cada llamada es una carga relajada en linea. Antes, dos
+// estaticos con inicializacion dinamica (dos comprobaciones de guarda con lectura de TLS por llamada, funcion sin poner en
+// linea): perfil 20261202-065711-495, FrameNativo2::Mode 212 muestras propias (0,27 %), llamada por pagina y rango en
+// EnsureBdaReadable y la preparacion BDA. Mismo valor y misma linea al arrancar.
+inline std::atomic<int> g_mode_cache {-1};
+[[gnu::noinline]] inline int ModeInit() noexcept {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_FRAME_NATIVO2");
 		return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : v[0] == '3' ? 3 : v[0] == '4' ? 4 : v[0] == '5' ? 5 : v[0] == '6' ? 6 : 0;
@@ -58,7 +63,12 @@ namespace FrameNativo2 {
 		return true;
 	}();
 	(void)said;
+	g_mode_cache.store(mode, std::memory_order_relaxed);
 	return mode;
+}
+[[nodiscard]] inline int Mode() noexcept {
+	const int mode = g_mode_cache.load(std::memory_order_relaxed);
+	return mode >= 0 ? mode : ModeInit();
 }
 [[nodiscard]] inline bool Wanted() noexcept { return Mode() != 0; }
 [[nodiscard]] inline bool Live() noexcept { return Mode() == 2; }
