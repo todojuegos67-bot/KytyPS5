@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <fstream>
 #include <iterator>
 #include <set>
@@ -214,6 +215,22 @@ fs::path FindReleaseRoot(const fs::path& extracted) {
 	}
 	if (dirs == 1 && fs::is_regular_file(only / P(kExeName), ec)) return only;
 	return {};
+}
+
+std::string ShaderCacheMark(const std::string& notes) {
+	static constexpr std::string_view kMark = "[cache-shaders:";
+	const auto at = notes.find(kMark);
+	if (at == std::string::npos) return {};
+	size_t i = at + kMark.size();
+	while (i < notes.size() && (notes[i] == ' ' || notes[i] == '\t')) i++;
+	std::string id;
+	for (; i < notes.size() && notes[i] != ']'; i++) {
+		const char c = notes[i];
+		if (std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '-' && c != '_' && c != '.') break;
+		id += c;
+	}
+	while (i < notes.size() && (notes[i] == ' ' || notes[i] == '\t')) i++;
+	return i < notes.size() && notes[i] == ']' ? id : std::string();
 }
 
 std::string MergeIni(const std::string& user, const std::string& shipped) {
@@ -702,6 +719,7 @@ bool CheckLatest(Release* release, std::string* error) {
 		release->tag    = tag;
 		release->name   = json.value("name", "");
 		release->published = json.value("published_at", "");
+		release->shader_cache = ShaderCacheMark(json.value("body", nlohmann::json()).is_string() ? json["body"].get<std::string>() : std::string());
 		release->url.clear();
 		int64_t best    = -1;
 		for (const auto& a: json.value("assets", nlohmann::json::array())) {

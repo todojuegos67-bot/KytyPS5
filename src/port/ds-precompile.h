@@ -48,6 +48,16 @@ bool AllThreads();
 void Choose(const std::string& ini, Settings* settings);
 // "--driver-cache-status": the game's driver cache holds every static recipe of this GPU's and driver's inputs.
 bool CacheCurrent();
+// (cache-shaders) This build's shader cache identity (KYTY_SHADER_CACHE_ID, generate_translator_hash.cmake: the
+// translator, the store's formats, the plan's options and the release's hints; "" unknown). A release states its own in
+// its notes as [cache-shaders: <id>] (the CI adds it) and in shader-cache.txt.
+const char* ShaderCacheId();
+// The identity of the build whose precompile made this PC's static store (<store>.shader-cache); "" when unknown (no
+// store, never completed, or made before this).
+std::string InstalledShaderCache();
+// After an update to a release of another (or unknown) shader cache: the next start's CacheCurrent is false until a
+// precompile completes (the shaders panel shows, the precompile completes the store).
+void MarkPrecompileAfterUpdate(const std::filesystem::path& root, const std::string& release_id);
 void Start();
 void Stop(bool save = true); // waits for the worker (the running shards are killed; what finished is kept). save: merged now
                               // (false: the game closing; the finished shards are merged at the next start)

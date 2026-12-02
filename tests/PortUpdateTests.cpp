@@ -126,6 +126,16 @@ void TestMerge() {
 	CHECK(MergeIni(m, kNewIni) == m); // (nothing more the second time)
 }
 
+// (cache-shaders) The release notes' mark.
+void TestShaderCacheMark() {
+	CHECK(ShaderCacheMark("Novedades...\n\n[cache-shaders: 4be8d71ff841]") == "4be8d71ff841");
+	CHECK(ShaderCacheMark("[cache-shaders:abc-1.2_x] y mas") == "abc-1.2_x");
+	CHECK(ShaderCacheMark("sin marca").empty());
+	CHECK(ShaderCacheMark("[cache-shaders: ]").empty());
+	CHECK(ShaderCacheMark("[cache-shaders: abc").empty());
+	CHECK(ShaderCacheMark("[cache-shaders: a b]").empty());
+}
+
 void TestInstall(const fs::path& base) {
 	const fs::path root = base / "port";
 	MakeInstalled(root);
@@ -437,6 +447,7 @@ int main() {
 	const fs::path base = fs::temp_directory_path() / ("ds-update-tests-" + std::to_string(std::rand()));
 	TestExcluded();
 	TestMerge();
+	TestShaderCacheMark();
 	TestInstall(base);
 	TestRollback(base);
 	TestKeepTwoAndRestore(base);

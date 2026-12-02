@@ -281,6 +281,12 @@ jobs:
             Copy-Item metricas.ps1 $out
             Copy-Item resources\settings.ini "$out\settings.ini"
             Copy-Item resources\LEEME-PC.txt "$out\LEEME.txt"
+            # (cache-shaders) The shader cache identity of this build (generate_translator_hash.cmake: KYTY_SHADER_CACHE_ID),
+            # for the launcher of an older install: the release notes get it as [cache-shaders: <id>] (Publish).
+            $cacheId = Get-Item "$build\shader-cache-id.txt" -ErrorAction SilentlyContinue
+            if (-not $cacheId) { $cacheId = Get-ChildItem $build -Recurse -Filter shader-cache-id.txt | Select-Object -First 1 }
+            if (-not $cacheId) { throw 'shader-cache-id.txt not found in the build (generate_translator_hash.cmake)' }
+            Set-Content "$out\shader-cache.txt" -Encoding ASCII -NoNewline -Value ((Get-Content $cacheId.FullName -Raw).Trim())
             Set-Content "$out\_PipelineCache\LEEME.txt" -Encoding ASCII -Value 'Cache de shaders y pipelines de esta grafica: no la borres (se rehace sola tras actualizar el driver).'
             Copy-Item LICENSE $out
             Copy-Item LICENSES\* "$out\LICENSES" -Recurse
@@ -471,12 +477,23 @@ jobs:
           if [[ "$PACKAGE" == DemonsSoulsPC-* ]]; then
             notes="Demon's Souls PC (KytyPS5 ${GITHUB_SHA::8}, Windows x64): descomprime la carpeta \"Demon's Souls PC\" y abre \"Demon's Souls.exe\". La primera vez pide la carpeta del juego volcado (PPSA01341 01.007.000 o 01.005.000). Opciones: el lanzador (se abre al ejecutar el exe) o settings.ini. En el juego F1 (o R3 + OPTIONS) guarda y sale; JUGAR continua donde lo dejaste. Mas en LEEME.txt. Incluye DLSS (Streamline), XeSS y FSR 3 con frame generation x3/x4 (FidelityFX parcheado)."
           elif [ -s notes/docs/RELEASE-NOTES.md ]; then notes="$(printf '%s\n\n%s' "$notes" "$(cat notes/docs/RELEASE-NOTES.md)")"; fi
+          # (cache-shaders) The port's shader cache identity in its notes: the launcher of an older install compares it with
+          # its own before updating (same: no precompile; other or none: it warns and precompiles after the update).
+          cache_mark=""
+          if [ -s "package/${FOLDER:-$PACKAGE}/shader-cache.txt" ]; then cache_mark="[cache-shaders: $(tr -d ' \r\n' < "package/${FOLDER:-$PACKAGE}/shader-cache.txt")]"; fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$tag" "$PACKAGE.zip" --clobber --repo "$GITHUB_REPOSITORY"
+            if [ -n "$cache_mark" ]; then
+              if body="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json body -q .body)" && [[ "$body" != *"[cache-shaders:"* ]]; then
+                gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes "$(printf '%s\n\n%s' "$body" "$cache_mark")" ||
+                  echo "::warning::could not add $cache_mark to the notes of $tag"
+              fi
+            fi
           else
             draft="--draft"  # (10-24) siempre borrador salvo publish=true
             latest="--latest=false"  # (10-24) solo la que autorice el usuario (publish=true) pasa a ser la ultima
             if [ "${{ inputs.publish }}" = "true" ]; then draft=""; latest="--latest"; [ -s "package/$PACKAGE/NOVEDADES.txt" ] && notes="$(cat "package/$PACKAGE/NOVEDADES.txt")"; fi
+            if [ -n "$cache_mark" ]; then notes="$(printf '%s\n\n%s' "$notes" "$cache_mark")"; fi
             gh release create "$tag" "$PACKAGE.zip" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" $draft \
               --title "$PACKAGE" --notes "$notes" $latest 2> gh-err.txt || { echo "::error::gh release create: $(tr '\n' ' ' < gh-err.txt)"; exit 1; }
           fi
