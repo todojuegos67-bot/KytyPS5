@@ -54,7 +54,8 @@ constexpr size_t   kFlagBytes = 0x8d0 + 8 * 400; // FUN_002a7550's area + FUN_00
 
 // The bosses, the game's order. tier: the reward's level (kGifts tiers: 1 rings / catalysts / talismans, 2 weapons,
 // shields and armour, 3 rare weapons and armour, spells, miracles, rare rings, 4 unique rings, rare unique weapons,
-// the Old King's set, pure stones), by the fight's difficulty. world / level: the archstone travel of =2 (0: none).
+// the Old King's set, pure stones), by the fight's difficulty. world / level: the list's world (0: no travel); the travel
+// itself is kArenas (brpos1: the game's archstone warp into the arena, the boss by its event entity).
 struct Boss {
 	const char* name; // I18n key
 	uint32_t    flag;
@@ -105,6 +106,7 @@ int                       g_current = -1; // =2: the one travelled to
 int                       g_won     = 0;  // bosses defeated in this rush
 bool                      g_mismatch = false; // the return's flags differ: offer the copy back
 std::chrono::steady_clock::time_point g_victory_at {};
+std::atomic<int>          g_rush_id {0}; // (brpos1) one per Enter
 // (bossrush-lista) The bosses completed in the Boss Rush (BR::ReadCompleted, read once) and the gold trophy's state
 // (-1 not known yet, 0 not earned, 1 earned; read / given on a worker thread: never the trophy mutex in the overlay).
 std::vector<uint32_t> g_done;
@@ -492,89 +494,234 @@ bool AllantGo() {
 	return here && MapUid() == kNexusUid && xyz[1] < -500.0f;
 }
 
-// ---- Travel (=2, EXPERIMENTAL) ----
-// The game thread: the boss's defeated flag to 0 in the global area (FUN_002a7550's layout), then the level reloaded by
-// the game's own command; once the player is back in the world, the character of the boss's strength nearest to the
-// archstone (max HP >= 2500) is looked for and the player is put 10 m from it, facing it (the warp request). Every
-// step logged. Not verified in the game: the boss's Lua may need more flags than the defeated one (fog, fight start).
+// ---- Travel (=2) ----
+// (brpos1) Each boss is reached with the game's own archstone warp to a player start INSIDE its arena, and found by its
+// event entity, never by its strength. Ghidra (eboot 01.007.000) and the game's own scripts / maps:
+//  - The warp: the Lua proxy WarpNextStage FUN_00216300(proxy, area, block, x, y, init_pos): MAPUID = area << 24 |
+//    block << 16 | x << 8 | y -> FUN_002f0fd0 (WorldMap *(0x27bf378) +0xc), FUN_002ed9b0(init_pos) (+0x90), FUN_002f1110(1)
+//    (+0x8: the stage change the game makes on its next frames), PlayerGameData *(*(0x27e6948)+0x10) +0x94 refreshed.
+//    It is what the archstones run (global_event.lua BP_WarpToSelectedSlot: proxy:WarpNextStage(mArea, mSection, 0, 0,
+//    mEventId) from the table gBPWarpSpots, called in any area). The boss of a sub-area is followed by the archstone of
+//    the next one, and that archstone's player start (MSB part type 4, model c0000, event entity 99x) stands in the boss's
+//    own arena (it is where the stone appears when the boss dies): e.g. m02_00_00_00.msb c0000_0006 (entity 998) at
+//    17.50 30.46 5.90, 9 m from the Phalanx core c5001_0000 (entity 800) at 17.50 30.46 -3.21. Every pair below comes
+//    from the MSBs (dvdroot/map/mapstudio/m0A_0B_00_00.msb) and gBPWarpSpots (same area / section / entity).
+//  - The boss entities: the maps' Lua proxy:OnCharacterDead(<defeated flag>, <entity>, ...) (m0A_0B_00_00.lua): the
+//    entity whose death sets the flag. Maneater: two (807 and 817; 5251 once both are dead, m04_01_00_00.lua).
+//  - cp11_loadLevel W L (the old way) gives the init pos -1: the sub-area's own start (1-1: c0000_0001, 163 m from the
+//    Phalanx), and Boletaria's 4 MSBs are one scene (all its strong characters are loaded at once): the old "strongest
+//    character" was a random one (vida 6102 en 84.3 72.7 140.8 for both Phalanx and Tower Knight).
+//  - The character by event entity: ChrByEntity (FUN_00350930's table, see AllantGo). HP chr+0x710 (0: dead).
+struct Arena {
+	int     area, sect;    // WarpNextStage's area / block (the MSB m0A_0B)
+	int32_t spawn;         // the player start's event entity (init_pos)
+	int32_t ent, ent2;     // the boss's event entities (-1 none)
+	float   sp[3], bp[3];  // the player start and the boss in the MSB
+	const char* msb;
+};
+constexpr Arena kArenas[] = {
+	{2, 0, 998, 800, -1, {17.50f, 30.46f, 5.90f}, {17.50f, 30.46f, -3.21f}, "m02_00_00_00"},        // Falange
+	{2, 1, 997, 801, -1, {17.25f, 48.58f, 455.50f}, {15.57f, 48.16f, 440.00f}, "m02_01_00_00"},     // Caballero de la Torre
+	{2, 2, 996, 802, -1, {-110.75f, 90.24f, 734.50f}, {-114.00f, 90.50f, 731.76f}, "m02_02_00_00"}, // Penetrador
+	{2, 3, 995, 821, -1, {-7.00f, 210.30f, 953.50f}, {-11.00f, 210.30f, 950.00f}, "m02_03_00_00"},  // Falso Rey
+	{6, 0, 998, 810, -1, {176.60f, 0.00f, 108.38f}, {177.00f, 0.00f, 124.00f}, "m06_00_00_00"},     // Araña Acorazada
+	{6, 1, 997, 811, -1, {139.53f, -83.00f, -81.45f}, {138.61f, -83.45f, -74.78f}, "m06_01_00_00"}, // Acechador de Fuego
+	{6, 2, 996, 825, -1, {129.79f, -104.36f, -230.99f}, {130.73f, -161.95f, -275.38f}, "m06_02_00_00"}, // Dios Dragón
+	{4, 1, 998, 806, -1, {252.00f, 68.27f, -91.00f}, {241.32f, -8.33f, -90.71f}, "m04_00_00_00"},   // Ídolo Necio
+	{4, 1, 997, 807, 817, {555.50f, 159.09f, -159.91f}, {505.50f, 158.66f, -160.00f}, "m04_01_00_00"}, // Devorahombres
+	{4, 2, 996, 828, -1, {585.19f, 205.34f, -163.01f}, {580.00f, 205.44f, -160.00f}, "m04_02_00_00"}, // Viejo Monje
+	{3, 1, 997, 804, -1, {-6.20f, 80.05f, -463.92f}, {-7.13f, 80.81f, -461.00f}, "m03_01_00_00"},   // Juez
+	{3, 2, 996, 805, -1, {-5.62f, 5.43f, -435.22f}, {-5.01f, 5.43f, -430.82f}, "m03_02_00_00"},     // Viejo Héroe
+	{3, 3, 995, 822, -1, {-122.51f, -3.86f, -495.53f}, {-120.75f, 140.00f, -689.11f}, "m03_03_00_00"}, // Rey de las Tormentas
+	{5, 0, 998, 808, -1, {16.30f, -1.69f, -45.00f}, {5.98f, -1.23f, -26.47f}, "m05_00_00_00"},      // Monstruo Sanguijuela
+	{5, 1, 997, 809, -1, {96.70f, -28.93f, -462.06f}, {97.44f, -28.60f, -435.93f}, "m05_01_00_00"}, // Coloso Sucio
+	{5, 2, 996, 824, -1, {228.00f, -70.80f, -461.00f}, {230.10f, -69.90f, -459.43f}, "m05_02_00_00"}, // Doncella Astraea
+	{1, 0, 2101, 821, -1, {8.89f, -578.61f, -109.11f}, {10.05f, -588.12f, -265.62f}, "m01_00_00_00"}, // Rey Allant (AllantGo)
+};
+static_assert(sizeof(kArenas) / sizeof(kArenas[0]) == sizeof(kBosses) / sizeof(kBosses[0]), "one arena per boss");
+float Dist3(const float* a, const float* b) {
+	const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+	return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+// The fight being watched (TravelWorker arms it once the boss stands alive in its arena and its flag reads 0).
+std::atomic<int>  g_fight {-1};          // kBosses index, -1 none
+std::atomic<bool> g_fight_seen0 {false}; // Tick read the flag at 0 after arming (the base)
+bool              g_chain = false;       // (g_m) "all in order" chosen: the next boss after a victory
+// The boss's state now: 1 dead (every entity HP 0 or gone), 0 alive, -1 unreadable. *pos: the first entity's place.
+int BossState(int b, float* pos, int32_t* hp_out) {
+	const Arena& a = kArenas[b];
+	int          dead = 0, n = 0;
+	for (const int32_t id: {a.ent, a.ent2}) {
+		if (id < 0) continue;
+		n++;
+		const uint64_t c = ChrByEntity(id);
+		if (c == 0) { dead++; continue; } // (removed by its death event)
+		const int32_t hp = Rd32s(c + 0x710);
+		if (id == a.ent) {
+			if (hp_out != nullptr) *hp_out = hp;
+			const uint64_t ctrl = Rd64(c + 0x38), body = ctrl ? Rd64(ctrl + 0x20) : 0;
+			if (pos != nullptr && body != 0) Gr(body + 0x20, pos, 12);
+		}
+		if (hp == 0) dead++;
+		else if (hp < 0) return -1;
+	}
+	return n > 0 && dead == n ? 1 : 0;
+}
+// The player in the boss's arena: within (start-to-boss + 100 m) of the boss's place in the MSB, in the boss's area.
+bool InArena(int b, float* d_out) {
+	const Arena& a = kArenas[b];
+	float        xyz[3] {}, yaw = 0;
+	if (!Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw) || (MapUid() >> 24u) != static_cast<uint32_t>(a.area)) return false;
+	const float d = Dist3(xyz, a.bp);
+	if (d_out != nullptr) *d_out = d;
+	return d <= Dist3(a.sp, a.bp) + 100.0f;
+}
+// The game's archstone warp (FUN_00216300) on the game thread, with the guards it needs (as AllantGo). false: not run.
+bool GameWarp(int area, int sect, int32_t spawn) {
+	using namespace std::chrono_literals;
+	static constexpr uint8_t kWarpNextStage[12] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x10, 0x4c};
+	auto done = std::make_shared<std::atomic<int>>(0); // (outlives a late job)
+	if (!Inv::Post([done, area, sect, spawn] {
+		    const uint64_t gdm = Rd64(kEb + 0x27e6948), man = Rd64(kEb + 0x27cf378);
+		    uint8_t        code[sizeof(kWarpNextStage)] {};
+		    if (gdm == 0 || Rd64(gdm + 0x10) == 0 || man == 0 || Rd64(man + 0x258) == 0 || !Gr(kEb + 0x216300, code, sizeof(code)) ||
+		        std::memcmp(code, kWarpNextStage, sizeof(code)) != 0) {
+			    *done = -1;
+			    return;
+		    }
+		    using WarpNextStage = uint64_t(KYTY_SYSV_ABI*)(uint64_t proxy, int area, int block, int x, int y, int init_pos);
+		    reinterpret_cast<WarpNextStage>(kEb + 0x216300)(0, area, sect, 0, 0, spawn); // (the proxy argument is not read)
+		    *done = 1;
+	    }))
+		return false;
+	for (int i = 0; i < 50 && done->load() == 0; i++) std::this_thread::sleep_for(100ms);
+	return done->load() == 1;
+}
+// After the warp: the player standing at the arena's start (area right, alive, within 25 m of it, height steady for
+// 1.5 s: on the collision). "" ok, else why.
+std::string WaitArena(int b) {
+	using namespace std::chrono_literals;
+	const Arena& a = kArenas[b];
+	float        last_y = 0, xyz[3] {}, yaw = 0;
+	int          steady = 0;
+	bool         gone   = false;
+	for (int i = 0; i < 90 * 4; i++) { // 90 s
+		std::this_thread::sleep_for(250ms);
+		const uint64_t chr  = PlayerChr();
+		const bool     here = chr != 0 && Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw);
+		if (!here) gone = true;
+		const bool at = here && Rd32s(chr + 0x710) > 0 && (MapUid() >> 24u) == static_cast<uint32_t>(a.area) && Dist3(xyz, a.sp) < 25.0f;
+		steady        = at && std::fabs(xyz[1] - last_y) < 0.25f ? steady + 1 : 0;
+		last_y        = xyz[1];
+		if (steady >= 6) return "";
+		if (i == 60 && !gone && !at) {
+			char s[96];
+			std::snprintf(s, sizeof(s), "el juego no cargó la arena en 15 s (mapa 0x%08x)", MapUid());
+			return s;
+		}
+	}
+	char s[160];
+	std::snprintf(s, sizeof(s), "el jugador no llegó al punto %d de la arena (mapa 0x%08x, jugador en %.1f %.1f %.1f, a %.1f m del punto)", a.spawn,
+	              MapUid(), xyz[0], xyz[1], xyz[2], Dist3(xyz, a.sp));
+	return s;
+}
+void End(const char* why);
+void TravelFail(const Boss& boss, const std::string& why) { // (g_m NOT held) the fog lifts, the reason shown, back home
+	std::printf("[bossrush] %s: NO se pudo llegar al jefe: %s; vuelta a donde estabas\n", boss.name, why.c_str());
+	std::fflush(stdout);
+	g_fight = -1;
+	{
+		std::lock_guard lock(g_m);
+		Say(std::string(I18n::T("No se pudo llegar al jefe: ")) + why);
+	}
+	Notice(std::string(I18n::T("No se pudo llegar al jefe: ")) + why, 'W');
+	End("No se pudo llegar al jefe.");
+}
 void TravelWorker(int b) {
 	using namespace std::chrono_literals;
 	struct Flag {
 		Flag() { g_traveling = true; }
 		~Flag() { g_traveling = false; }
 	} traveling; // (bossrush2) no defeat read while the level loads
-	const Boss& boss = kBosses[b];
-	std::atomic<int> cleared {0};
-	Inv::Post([&cleared, f = boss.flag] {
+	const Boss&  boss = kBosses[b];
+	const Arena& ar   = kArenas[b];
+	g_fight           = -1;
+	// 1. The boss's defeated flag to 0 (game thread), read back until it IS 0 (the base of the victory).
+	auto cleared = std::make_shared<std::atomic<int>>(0);
+	Inv::Post([cleared, f = boss.flag] {
 		const uint64_t bits = Rd64(RandoTrofeos::kFlagsPtr);
-		if (bits < 0x10000) { cleared = -1; return; }
-		auto* p = reinterpret_cast<volatile uint8_t*>(bits + (f >> 3u));
-		*p      = static_cast<uint8_t>(*p & ~(1u << (f & 7u)));
-		cleared = 1;
+		if (bits < 0x10000) { *cleared = -1; return; }
+		auto* p  = reinterpret_cast<volatile uint8_t*>(bits + (f >> 3u));
+		*p       = static_cast<uint8_t>(*p & ~(1u << (f & 7u)));
+		*cleared = 1;
 	});
-	for (int i = 0; i < 50 && cleared.load() == 0; i++) std::this_thread::sleep_for(100ms);
+	int bit = -1;
+	for (int i = 0; i < 50; i++) {
+		std::this_thread::sleep_for(100ms);
+		std::vector<uint8_t> f;
+		bit = cleared->load() == 1 && ReadFlags(&f) ? Bit(f, boss.flag) : -1;
+		if (bit == 0) break;
+	}
 	const bool allant = boss.flag == kAllantFlag; // (bossrush-allant) the Nexus below the stone pillar, see AllantGo
-	char cmd[96];
-	if (allant) std::snprintf(cmd, sizeof(cmd), "WarpNextStage(1,0,0,0,2101) del juego");
-	else std::snprintf(cmd, sizeof(cmd), "+cp11_loadLevel %d %d forceReload=true unlockArchstones=false", boss.world, boss.level);
-	std::printf("[bossrush] viaje (experimental) a %s: bandera %u a 0 (%s), %s\n", boss.name, boss.flag, cleared.load() == 1 ? "hecho" : "FALLO", cmd);
+	std::printf("[bossrush] viaje a %s: bandera %u a 0 (%s, leida de vuelta: %d); destino %s, WarpNextStage(%d,%d,0,0,%d) del juego, punto %.1f %.1f %.1f; jefe entidad %d%s\n",
+	            boss.name, boss.flag, cleared->load() == 1 ? "hecho" : "FALLO", bit, ar.msb, ar.area, ar.sect, ar.spawn, ar.sp[0], ar.sp[1], ar.sp[2], ar.ent,
+	            ar.ent2 >= 0 ? (std::string(" y ") + std::to_string(ar.ent2)).c_str() : "");
 	std::fflush(stdout);
-	if (cleared.load() != 1 || (allant ? !AllantGo() : !Loader::DemonsSoulsWarp::QueueCommand(cmd))) {
-		std::lock_guard lock(g_m);
-		Say(I18n::T("No se pudo viajar a la arena (experimental)."));
-		return;
+	if (bit != 0) return TravelFail(boss, "la bandera del jefe no se pudo poner a 0");
+	// 2. The game's own warp to the arena's start, and the player standing there.
+	if (allant) {
+		if (!AllantGo()) return TravelFail(boss, "el viaje al Nexo de abajo no terminó");
+	} else {
+		if (!GameWarp(ar.area, ar.sect, ar.spawn)) return TravelFail(boss, "el juego no aceptó el viaje (WarpNextStage)");
+		if (const std::string w = WaitArena(b); !w.empty()) return TravelFail(boss, w);
 	}
-	float xyz[3] {}, yaw = 0;
-	if (!allant) WaitLoad(); // the load: the player's place unreadable, then readable again
-	std::this_thread::sleep_for(4s);
-	const uint64_t man = Rd64(kEb + 0x27cf378), me = PlayerChr(), arr = man ? Rd64(man + 0x18) : 0;
-	const int32_t  n   = man ? Rd32s(man + 0x24) : 0;
-	uint64_t       best = 0;
-	int32_t        best_hp = 0;
-	float          bpos[3] {};
-	if (allant) { // (bossrush-allant) the boss by its event entity (821), not by its strength (the Nexus has strong NPCs)
-		const uint64_t c = ChrByEntity(kAllantEntity), ctrl = c ? Rd64(c + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
-		const int32_t  hp = c ? Rd32s(c + 0x710) : 0, mx = c ? Rd32s(c + 0x718) : 0;
-		if (c != 0 && c != me && hp > 0 && body != 0 && Gr(body + 0x20, bpos, 12)) best = c, best_hp = mx;
-		std::printf("[bossrush]   Rey Allant (entidad %d): %s vida %d/%d en %.1f %.1f %.1f\n", kAllantEntity, best ? "encontrado," : "NO encontrado", hp, mx, bpos[0], bpos[1], bpos[2]);
+	// 3. The boss, by its entity, alive (the map's characters may come a little after the player).
+	float   bpos[3] {}, me[3] {}, yaw = 0;
+	int32_t hp = -1;
+	int     st = -1;
+	for (int i = 0; i < 60; i++) {
+		st = BossState(b, bpos, &hp);
+		if (st == 0 && hp > 0) break;
+		std::this_thread::sleep_for(250ms);
 	}
-	for (int32_t i = 0; i < n && i < 4096 && arr != 0 && !allant; i++) {
-		const uint64_t c = Rd64(arr + 8u * static_cast<uint64_t>(i));
-		if (c == 0 || c == me) continue;
-		const int32_t hp = Rd32s(c + 0x710), mx = Rd32s(c + 0x718);
-		const uint64_t ctrl = Rd64(c + 0x38), body = ctrl ? Rd64(ctrl + 0x20) : 0;
-		float          pos[3] {};
-		if (hp <= 0 || mx < 2500 || body == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(pos, reinterpret_cast<const void*>(body + 0x20), 12)) continue;
-		std::printf("[bossrush]   personaje fuerte: vida %d/%d en %.1f %.1f %.1f\n", hp, mx, pos[0], pos[1], pos[2]);
-		if (mx > best_hp) best = c, best_hp = mx, std::memcpy(bpos, pos, sizeof(bpos));
+	Loader::DemonsSoulsWarp::PlayerPlace(me, &yaw);
+	const uint64_t c  = ChrByEntity(ar.ent);
+	const int32_t  mx = c ? Rd32s(c + 0x718) : -1;
+	std::printf("[bossrush] %s: mapa 0x%08x; entidad %d %s, vida %d/%d en %.1f %.1f %.1f; jugador en %.1f %.1f %.1f (a %.1f m del punto %d, a %.1f m del jefe)\n",
+	            boss.name, MapUid(), ar.ent, c ? "encontrada" : "NO encontrada", hp, mx, bpos[0], bpos[1], bpos[2], me[0], me[1], me[2], Dist3(me, ar.sp),
+	            ar.spawn, c ? Dist3(me, bpos) : -1.0f);
+	std::fflush(stdout);
+	if (st != 0 || hp <= 0) return TravelFail(boss, c ? "el jefe ya está muerto en la arena" : "el jefe no está en la arena (entidad " + std::to_string(ar.ent) + ")");
+	if (allant) { // (bossrush-allant) the lower Nexus is long: the player put 10 m from him, facing him (the warp request)
+		float dx = me[0] - bpos[0], dz = me[2] - bpos[2];
+		const float d = std::sqrt(dx * dx + dz * dz);
+		if (d > 0.1f) dx /= d, dz /= d;
+		else dx = 0, dz = 1;
+		const float to[3] = {bpos[0] + dx * 10.0f, bpos[1] + 0.5f, bpos[2] + dz * 10.0f};
+		const float face  = std::atan2(-dx, -dz);
+		Inv::Post([to, face] {
+			const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
+			float          ang[4] {};
+			if (body == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16)) return;
+			ang[1]             = face;
+			const float pos[4] = {to[0], to[1], to[2], 1.0f};
+			auto*       request = reinterpret_cast<uint8_t*>(ctrl);
+			std::memcpy(request + 0x100, pos, sizeof(pos));
+			std::memcpy(request + 0x110, ang, sizeof(ang));
+			std::atomic_signal_fence(std::memory_order_seq_cst);
+			*reinterpret_cast<volatile uint16_t*>(request + 0xfc) = 1;
+		});
+		std::this_thread::sleep_for(1s);
 	}
-	if (best == 0) {
-		std::printf("[bossrush] %s: no hay ningun personaje con vida maxima >= 2500 tras la carga (%d personajes)\n", boss.name, n);
-		std::fflush(stdout);
-		std::lock_guard lock(g_m);
-		Say(I18n::T("El jefe no apareció (experimental). Abandona el Boss Rush para volver."));
-		return;
+	// 4. The flag still 0 after the load (the base), then the fight watched by Tick.
+	{
+		std::vector<uint8_t> f;
+		bit = ReadFlags(&f) ? Bit(f, boss.flag) : -1;
 	}
-	Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw);
-	float dx = xyz[0] - bpos[0], dz = xyz[2] - bpos[2];
-	const float d = std::sqrt(dx * dx + dz * dz);
-	if (d > 0.1f) dx /= d, dz /= d;
-	else dx = 0, dz = 1;
-	const float to[3] = {bpos[0] + dx * 10.0f, bpos[1] + 0.5f, bpos[2] + dz * 10.0f};
-	const float face  = std::atan2(-dx, -dz);
-	Inv::Post([to, face] {
-		const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
-		float          ang[4] {};
-		if (body == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16)) return;
-		ang[1]               = face;
-		const float pos[4]   = {to[0], to[1], to[2], 1.0f};
-		auto*       request  = reinterpret_cast<uint8_t*>(ctrl);
-		std::memcpy(request + 0x100, pos, sizeof(pos));
-		std::memcpy(request + 0x110, ang, sizeof(ang));
-		std::atomic_signal_fence(std::memory_order_seq_cst);
-		*reinterpret_cast<volatile uint16_t*>(request + 0xfc) = 1;
-	});
-	std::printf("[bossrush] %s: jefe (vida max %d) en %.1f %.1f %.1f; jugador puesto a 10 m\n", boss.name, best_hp, bpos[0], bpos[1], bpos[2]);
+	if (bit != 0) return TravelFail(boss, "la bandera del jefe volvió a 1 al cargar (" + std::to_string(bit) + ")");
+	g_fight_seen0 = false;
+	g_fight       = b;
+	std::printf("[bossrush] %s: combate vigilado (victoria = bandera %u de 0 a 1 + entidad %d muerta + jugador en la arena)\n", boss.name, boss.flag, ar.ent);
 	std::fflush(stdout);
 	std::lock_guard lock(g_m);
 	Say(std::string(I18n::T("Lucha contra: ")) + I18n::T(boss.name));
@@ -599,6 +746,9 @@ void Enter(int boss) { // boss: -1 the sandbox only (=1) or all defeated in orde
 	g_queue.clear();
 	g_current = -1;
 	g_won     = 0;
+	g_chain   = boss < 0; // (brpos1) one boss chosen: only that one; the next only with "all in order"
+	g_fight   = -1;
+	g_rush_id++;          // (brpos1) Tick's flag snapshot of an earlier rush is not this one's base
 	Say(I18n::T("Copia de seguridad de tu partida..."));
 	std::thread([boss] {
 		using namespace std::chrono_literals;
@@ -840,6 +990,7 @@ void Return(const char* why) { // =2 only (why: Spanish key)
 		std::lock_guard lock(g_m);
 		g_panel        = false;
 		g_victory_at   = {};
+		g_fight        = -1; // (brpos1) no victory read on the way back
 		g_leave_text   = std::string(I18n::T(why)) + "\n" + I18n::T("Volviendo a donde estabas...");
 		std::printf("[bossrush] vuelta: %s (%d jefe(s) derrotado(s))\n", why, g_won);
 		std::fflush(stdout);
@@ -983,21 +1134,65 @@ void Tick() {
 	if (ptr == prev_ptr && prev.size() == f.size())
 		for (size_t i = 0; i < 0x8d0; i++) changed += std::popcount(static_cast<uint8_t>(prev[i] ^ f[i]));
 	bool completed_now = false; // (bossrush-lista)
-	if (ptr == prev_ptr && prev.size() == f.size() && changed <= 64) { // (a load changes many at once: no kill)
-		for (const auto& b: kBosses) {
-			if (Bit(prev, b.flag) != 0 || Bit(f, b.flag) != 1) continue;
-			std::lock_guard lock(g_m);
-			g_won++;
-			const bool saved = BR::AddDefeated(Root(), b.flag, b.tier);
-			std::printf("[bossrush] JEFE DERROTADO: %s (bandera %u, nivel %d)%s\n", b.name, b.flag, b.tier, saved ? "" : " - NO apuntado en la marca");
-			MarkCompleted(b); // (bossrush-lista) completed in the Boss Rush (the list's green, the trophy below)
-			completed_now = true;
-			Say(std::string(I18n::T("Jefe derrotado: ")) + I18n::T(b.name));
-			Notice(std::string(I18n::T("Jefe derrotado: ")) + I18n::T(b.name) + " · " + I18n::T("1000 almas y un objeto al volver"), 'W');
-			if (Mode() == 2) {
-				if (!g_queue.empty()) TravelNext();
-				else g_victory_at = now;
+	// (brpos1) A victory is ONLY the boss of this fight dying with the player in its arena. The rush of 7db2879 compared
+	// the flags with a snapshot kept from the EARLIER rush (prev is static: at the end of the first rush Phalanx's flag
+	// was 0, cleared for its travel; the second rush's entry, after cp11_gameLoad, had it at 1 again): "JEFE DERROTADO:
+	// Falange" the moment the second rush began, without a fight.
+	const auto victory = [&](const Boss& b) {
+		std::lock_guard lock(g_m);
+		g_won++;
+		const bool saved = BR::AddDefeated(Root(), b.flag, b.tier);
+		std::printf("[bossrush] JEFE DERROTADO: %s (bandera %u, nivel %d)%s\n", b.name, b.flag, b.tier, saved ? "" : " - NO apuntado en la marca");
+		MarkCompleted(b); // (bossrush-lista) completed in the Boss Rush (the list's green, the trophy below)
+		completed_now = true;
+		Say(std::string(I18n::T("Jefe derrotado: ")) + I18n::T(b.name));
+		Notice(std::string(I18n::T("Jefe derrotado: ")) + I18n::T(b.name) + " · " + I18n::T("1000 almas y un objeto al volver"), 'W');
+		if (Mode() == 2) {
+			if (g_chain && !g_queue.empty()) TravelNext();
+			else g_victory_at = now;
+		}
+	};
+	static int rush_seen = -1, told = -1;
+	if (rush_seen != g_rush_id.load()) { // a new rush: no base yet
+		rush_seen = g_rush_id.load();
+		prev.clear();
+		prev_ptr = 0;
+		told     = -1;
+	}
+	if (Mode() == 2) {
+		// =2: the fight armed by TravelWorker (the boss found alive in its arena, its flag read back at 0 after the load).
+		const int  fb   = g_fight.load();
+		if (fb >= 0 && !g_traveling.load()) {
+			const Boss& b   = kBosses[fb];
+			const int   bit = Bit(f, b.flag);
+			if (bit == 0) g_fight_seen0 = true; // the base: 0 seen by Tick itself
+			else if (bit == 1 && g_fight_seen0.load()) {
+				float   bpos[3] {}, d = -1;
+				int32_t hp    = -1;
+				const int  st = BossState(fb, bpos, &hp);
+				const bool in = InArena(fb, &d);
+				if (st == 1 && in) {
+					std::printf("[bossrush] %s: bandera %u de 0 a 1, entidad %d muerta (vida %d), jugador en la arena (a %.1f m del jefe)\n", b.name, b.flag,
+					            kArenas[fb].ent, hp, d);
+					g_fight = -1;
+					told    = -1;
+					victory(b);
+				} else if (told != fb) {
+					told = fb;
+					std::printf("[bossrush] %s: bandera %u a 1 pero %s: NO cuenta como victoria\n", b.name, b.flag,
+					            st != 1 ? "el jefe sigue vivo" : "el jugador no está en la arena");
+				}
 			}
+		}
+	} else if (ptr == prev_ptr && prev.size() == f.size() && changed <= 64) { // =1: a boss alive in the save, where it is
+		for (int i = 0; i < kBossCount; i++) {
+			const Boss& b = kBosses[i];
+			if (Bit(prev, b.flag) != 0 || Bit(f, b.flag) != 1) continue;
+			if (BossState(i, nullptr, nullptr) != 1) { // (the flag alone is not a victory)
+				std::printf("[bossrush] %s: bandera %u a 1 pero el jefe (entidad %d) no está muerto: NO cuenta\n", b.name, b.flag, kArenas[i].ent);
+				continue;
+			}
+			victory(b);
 		}
 	}
 	prev     = std::move(f);
