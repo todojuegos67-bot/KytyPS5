@@ -1422,8 +1422,10 @@ inline std::atomic<int>* g_sin_pila_slot = nullptr;
 [[gnu::noinline]] int SinPilaLeer() {
 	const char* v    = std::getenv("KYTY_SIN_PILA");
 	const char* ab   = std::getenv("KYTY_CONVAR_AB");
-	int         modo = 0; // (apagado hasta medirlo)
-	if (v != nullptr && v[0] == '1') modo = 1;
+	// (12-02) encendido por defecto: A/B 20261202-100439, 7 ciclos validos, render -0,42 ms/fot (negativo en los 7);
+	// =0 lo apaga.
+	int         modo = 1;
+	if (v != nullptr && v[0] == '0') modo = 0;
 	else if (ab != nullptr && std::strstr(ab, "KYTY_SIN_PILA_AB") != nullptr) modo = 2;
 	int esperado = -1;
 	if (g_sin_pila_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
