@@ -584,15 +584,47 @@ constexpr LocalSet kLocal[] = {
 // after the warp to 998 (the map loaded, Initialize run with 4096 = 0), the player is put at the fog door, inside region
 // 2895 (box 5.5 x 1.2 x 1.4 at 17.50 30.10 -42.10, MSB m02_00_00_00), facing the arena (+z, yaw 0: the MSB start 998
 // rotY 175 faces -z): the game's own "go through the fog" prompt, its own walk in, its own start.
+// (brini) EVERY boss the same way: at its fog door, and the game's own "go through the fog" action fired for the player
+// (CrossFog below), so the fight starts as in the game (the walk through the fog, the intro cutscene if its flag is 0,
+// the start region crossed "just in", EnableLogic, the boss bar, the music). Why: each map's Initialize turns the boss's
+// logic off (EnableLogic(<boss>, false)) and only its start event turns it on, and that event is "region JUST entered"
+// (Armor Spider 113: OnRegionJustIn 2887; Tower Knight 585: OnRegionJustIn 2886 + OnChrAnimEnd WALK_LONG, or the
+// cutscene 584 via OnRegionJustIn 2898) or the fog's own walk: the archstone starts 99x are INSIDE those regions, so
+// nothing was ever "just entered" and the boss stood idle with its back turned until hit (build 317e9a6: Tower Knight
+// "ACTIVO a los 74.1 s (se movio 0.0 m...)", Armor Spider 13.5 s, both only after a hit).
+// The doors, from the maps' own scripts (m0A_0B_00_00.lua / m04_00_00_00_eventboss.lua, Initialize_*: under
+// IsCompleteEvent(<defeated flag>) == false, SingleReset(N), OnPlayerActionInRegionAttribute(N, <region>, "OnEvent_N",
+// HELPID_GO_TO_IN, ...); N+1 OnPlayerActionInRegion once someone passed) and their MSBs (dvdroot/map/mapstudio,
+// POINT_PARAM_ST: +0x14 position, +0x40 the shape (box width x / depth z / height y), +0x48 the event entity). The
+// handler turns the player to the point <region> - 4 (TurnCharactor 2891 / 2890 / 2889 / 2888, a cylinder in the
+// arena), then the fog's walk (LuaCallStart 4014: ANIMEID_WALK_LONG, the fog's collision off meanwhile).
+// boss: region (box, its size), the turn point.
 struct FogDoor {
 	int   boss;
 	int   region;
-	float at[3], yaw;
-	float box[3], dims[3]; // the region (bottom centre, width x / depth z / height y), for the log's check
+	float box[3], dims[3]; // the region (bottom centre; width x / depth z / height y)
+	float to[3];           // the handler's turn point (region - 4): the player faces it
 };
 constexpr FogDoor kFog[] = {
-	{0, 2895, {17.50f, 30.30f, -42.30f}, 0.0f, {17.50f, 30.10f, -42.10f}, {5.5f, 1.2f, 1.4f}}, // Falange
+	{0, 2895, {17.50f, 30.10f, -42.10f}, {5.5f, 1.2f, 1.4f}, {17.50f, 30.10f, -35.00f}},        // Falange m02_00, OnEvent_110
+	{1, 2894, {16.00f, 47.98f, 422.25f}, {4.0f, 1.1f, 2.0f}, {16.00f, 47.98f, 427.00f}},        // Caballero de la Torre m02_01, 582
+	{2, 2893, {-125.55f, 89.70f, 702.05f}, {8.9f, 1.8f, 2.0f}, {-110.00f, 90.00f, 742.00f}},    // Penetrador m02_02, 1034
+	{3, 2892, {-10.85f, 207.00f, 1000.34f}, {2.2f, 1.2f, 1.0f}, {-11.00f, 207.30f, 997.00f}},   // Falso Rey m02_03, 1570
+	{4, 2895, {177.00f, -0.50f, 171.00f}, {8.0f, 1.0f, 2.0f}, {177.00f, -0.50f, 167.00f}},      // Araña Acorazada m06_00, 111
+	{5, 2894, {139.08f, -83.50f, -46.93f}, {30.0f, 1.0f, 2.0f}, {139.08f, -83.50f, -50.45f}},   // Acechador de Fuego m06_01, 520
+	{6, 2893, {139.10f, -91.00f, -176.01f}, {9.0f, 2.0f, 2.0f}, {139.39f, -90.44f, -178.75f}},  // Dios Dragón m06_02, 1050
+	{7, 2895, {187.72f, -9.00f, -90.75f}, {6.0f, 1.0f, 2.0f}, {193.00f, -9.00f, -90.75f}},      // Ídolo Necio m04_00, 380
+	{8, 2894, {457.90f, 153.79f, -159.90f}, {2.0f, 3.0f, 3.0f}, {460.41f, 154.04f, -159.88f}},  // Devorahombres m04_01, 523
+	{9, 2893, {571.00f, 205.00f, -160.10f}, {2.0f, 2.0f, 2.0f}, {575.64f, 205.34f, -160.00f}},  // Viejo Monje m04_02, 1031
+	{10, 2894, {-5.57f, 89.90f, -445.41f}, {3.3f, 1.0f, 1.0f}, {-5.22f, 89.99f, -450.56f}},     // Juez m03_01, 594
+	{11, 2893, {-5.00f, 5.20f, -389.00f}, {1.5f, 1.0f, 1.75f}, {-5.00f, 4.30f, -392.20f}},      // Viejo Héroe m03_02, 1190
+	{12, 2892, {-5.29f, 6.50f, -455.46f}, {5.0f, 1.0f, 1.0f}, {-5.12f, 6.75f, -459.60f}},       // Rey de las Tormentas m03_03, 1542
+	{13, 2895, {1.25f, 14.75f, 2.05f}, {3.2f, 1.0f, 2.0f}, {1.78f, 14.93f, -2.19f}},            // Monstruo Sanguijuela m05_00, 160
+	{14, 2894, {98.52f, -22.22f, -397.31f}, {4.5f, 1.0f, 2.2f}, {96.73f, -23.74f, -402.86f}},   // Coloso Sucio m05_01, 533
+	{15, 2893, {124.82f, -53.14f, -475.56f}, {8.0f, 1.5f, 2.0f}, {130.88f, -52.70f, -475.69f}}, // Doncella Astraea m05_02, 1031
+	{16, 2895, {9.15f, -589.00f, -248.60f}, {2.5f, 0.8f, 2.0f}, {9.15f, -588.00f, -251.00f}},   // Rey Allant m01_00, 61
 };
+static_assert(sizeof(kFog) / sizeof(kFog[0]) == sizeof(kBosses) / sizeof(kBosses[0]), "one fog door per boss");
 const FogDoor* FogOf(int b) {
 	for (const auto& d: kFog)
 		if (d.boss == b) return &d;
@@ -638,7 +670,8 @@ bool InArena(int b, float* d_out) {
 	if (!Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw) || (MapUid() >> 24u) != static_cast<uint32_t>(a.area)) return false;
 	const float d = Dist3(xyz, a.bp);
 	if (d_out != nullptr) *d_out = d;
-	return d <= Dist3(a.sp, a.bp) + 100.0f;
+	const FogDoor* f = FogOf(b); // (brini) the fight is entered from its fog door (Astraea's is 106 m from her)
+	return d <= std::max(Dist3(a.sp, a.bp), f != nullptr ? Dist3(f->box, a.bp) : 0.0f) + 100.0f;
 }
 // The game's archstone warp (FUN_00216300) on the game thread, with the guards it needs (as AllantGo). false: not run.
 bool GameWarp(int area, int sect, int32_t spawn) {
@@ -737,17 +770,32 @@ int ApplyLocal(int b) {
 }
 // (brvivo) The player put at the boss's fog door (kFog), the game's warp request (as demonsSoulsWarp.cpp WarpPlayer).
 // true: standing inside the fog's region. Logged.
+// (brini) Every boss: the box's centre, 0.2 m back from the turn point (Falange's 17.50 -42.30 of brvivo, which
+// worked), 0.3 m above its bottom (the body settles on the floor), facing the turn point (yaw = atan2(dx, dz): yaw 0
+// faces +z, Falange's door).
+void FogStand(const FogDoor& d, float at[3], float* yaw) {
+	float dx = d.to[0] - d.box[0], dz = d.to[2] - d.box[2];
+	const float n = std::sqrt(dx * dx + dz * dz);
+	if (n > 0.01f) dx /= n, dz /= n;
+	else dx = 0, dz = 1;
+	at[0] = d.box[0] - dx * 0.2f;
+	at[1] = d.box[1] + 0.3f;
+	at[2] = d.box[2] - dz * 0.2f;
+	*yaw  = std::atan2(dx, dz);
+}
 bool PutAtFog(int b) {
 	using namespace std::chrono_literals;
 	const FogDoor* d = FogOf(b);
 	if (d == nullptr) return true;
 	const FogDoor door = *d;
-	Inv::Post([door] {
+	float         at[3] {}, face = 0;
+	FogStand(door, at, &face);
+	Inv::Post([at0 = at[0], at1 = at[1], at2 = at[2], face] {
 		const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
 		float          ang[4] {};
 		if (body == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16)) return;
-		ang[1]             = door.yaw;
-		const float pos[4] = {door.at[0], door.at[1], door.at[2], 1.0f};
+		ang[1]             = face;
+		const float pos[4] = {at0, at1, at2, 1.0f};
 		auto*       req    = reinterpret_cast<uint8_t*>(ctrl);
 		std::memcpy(req + 0x100, pos, sizeof(pos));
 		std::memcpy(req + 0x110, ang, sizeof(ang));
@@ -756,16 +804,122 @@ bool PutAtFog(int b) {
 	});
 	float xyz[3] {}, yaw = 0;
 	bool  in = false;
-	for (int i = 0; i < 12 && !in; i++) { // 3 s
+	int   steady = 0;
+	float last_y = 0;
+	for (int i = 0; i < 16 && steady < 3; i++) { // 4 s: there, and settled on the floor
 		std::this_thread::sleep_for(250ms);
 		if (!Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw)) continue;
-		in = std::fabs(xyz[0] - door.box[0]) <= door.dims[0] * 0.5f + 0.3f && std::fabs(xyz[2] - door.box[2]) <= door.dims[1] * 0.5f + 0.3f &&
-		     xyz[1] >= door.box[1] - 0.5f && xyz[1] <= door.box[1] + door.dims[2] + 0.5f;
+		const float h = std::hypot(xyz[0] - at[0], xyz[2] - at[2]);
+		in            = h <= 1.0f && xyz[1] >= door.box[1] - 1.0f && xyz[1] <= door.box[1] + door.dims[2] + 1.0f;
+		steady        = in && std::fabs(xyz[1] - last_y) < 0.05f ? steady + 1 : 0;
+		last_y        = xyz[1];
 	}
-	std::printf("[bossrush] %s: puesto en la puerta de niebla (region %d): jugador en %.2f %.2f %.2f giro %.2f, %s\n", kBosses[b].name, door.region, xyz[0],
-	            xyz[1], xyz[2], yaw, in ? "DENTRO de la region: el juego ofrece atravesar la niebla" : "FUERA de la region");
+	std::printf("[bossrush] %s: puesto en la puerta de niebla (region %d, %.1f x %.1f x %.1f en %.2f %.2f %.2f): jugador en %.2f %.2f %.2f giro %.2f (mirando al punto %d: %.2f), %s\n",
+	            kBosses[b].name, door.region, door.dims[0], door.dims[1], door.dims[2], door.box[0], door.box[1], door.box[2], xyz[0], xyz[1], xyz[2], yaw,
+	            door.region - 4, face, in ? "DENTRO de la region" : "FUERA de la region");
 	std::fflush(stdout);
 	return in;
+}
+// (brini) The boss's logic switch: EnableLogic (Lua proxy 0x216bf0 -> FUN_001fa530 -> FUN_00331700(chr, on)) writes bit 0
+// of ChrCtrl (ChrIns +0x38) +0xf0. 1 on, 0 off, -1 unreadable.
+int BossLogic(int b) {
+	const uint64_t c = ChrByEntity(kArenas[b].ent), ctrl = c ? Rd64(c + 0x38) : 0;
+	uint8_t        v = 0;
+	return ctrl != 0 && Gr(ctrl + 0xf0, &v, 1) ? (v & 1) : -1;
+}
+// (brini) The game's own "go through the fog" for the player, natively, on the game thread. Ghidra (eboot 01.007.000):
+//  - OnPlayerActionInRegion(Attribute) (Lua proxy 0x27b3000 / 0x2125a0) does two things: FUN_001f8850 -> FUN_0020dac0
+//    makes the region-action event object (vtable 0x257c700, +0x10 the event id, +0x14 the kind 2, +0x20 10000 the
+//    player, +0x24 the region) in the event manager *(0x27b27a0), and FUN_002abf20(proxy + 0x30, 2, "OnEvent_N", ...)
+//    adds the Lua handler record {kind 2, id N, 10000, region} (+0x18 its name, a std::string: data +0x20, inline when
+//    the capacity +0x38 < 16, length +0x30) to the proxy's list (proxy+0x30: +0x10 the list's head, nodes {next, prev,
+//    record}).
+//  - Each frame the event object's update (vtable +0x10, FUN_0027fd80) checks the player in the region, the attribute
+//    and the prompt (the "cross" action, DsUIObjAction) and then fires it: FUN_0021f120(proxy, 2, N, 10000, region) ->
+//    FUN_002ac180(proxy + 0x30, ...) finds the records equal to {2, N, 10000, region} and calls their Lua function
+//    (OnEvent_N: TurnCharactor to region - 4, the fog's walk, ...). The event object's own "fire" (vtable +0x30,
+//    FUN_00280360) is that same call with proxy = *(*(0x27b27a0) + 8).
+// So: the record looked up in the proxy's list (kind 2, the player, the door's region: the id is whichever the map's
+// script registered, N or N+1) and FUN_0021f120 called with it, as the game does when you press the action button
+// there. false: not registered (nothing fired). Logged: the id, its handler, how many were called.
+struct FogFire {
+	std::atomic<int> done {0};
+	int              id = -1, found = 0, called = -1;
+	char             name[48] {};
+};
+void FogFireJob(const std::shared_ptr<FogFire>& out, int region, bool fire) {
+	static constexpr uint8_t kFire[12] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54};
+	const uint64_t man = Rd64(kEb + 0x27b27a0), proxy = man ? Rd64(man + 8) : 0, head = proxy ? Rd64(proxy + 0x30 + 0x10) : 0;
+	uint8_t        code[sizeof(kFire)] {};
+	if (head == 0 || PlayerChr() == 0 || !Gr(kEb + 0x21f120, code, sizeof(code)) || std::memcmp(code, kFire, sizeof(code)) != 0) {
+		out->done = -1;
+		return;
+	}
+	uint64_t node = Rd64(head);
+	for (int i = 0; node != 0 && node != head && i < 50000; i++, node = Rd64(node)) {
+		const uint64_t r = Rd64(node + 0x10);
+		int32_t        k[4] {};
+		if (r == 0 || !Gr(r, k, sizeof(k)) || k[0] != 2 || k[2] != 10000 || k[3] != region) continue;
+		out->found++;
+		if (out->id >= 0 && k[1] >= out->id) continue;
+		out->id             = k[1];
+		const uint64_t cap  = Rd64(r + 0x38), len = Rd64(r + 0x30), str = cap < 0x10 ? r + 0x20 : Rd64(r + 0x20);
+		std::memset(out->name, 0, sizeof(out->name));
+		if (str != 0) Gr(str, out->name, std::min<uint64_t>(len, sizeof(out->name) - 1));
+	}
+	if (fire && out->id >= 0) {
+		using FireEvent = int32_t(KYTY_SYSV_ABI*)(uint64_t proxy, int32_t kind, int32_t id, int32_t chr, int32_t region);
+		out->called     = reinterpret_cast<FireEvent>(kEb + 0x21f120)(proxy, 2, out->id, 10000, region);
+	}
+	out->done = 1;
+}
+// The fog crossed for the player, and watched until the walk ends (the Boss Rush's fog still over the screen: the
+// travel is still running). true: the game's crossing ran (the player walked in). Logged with its times.
+bool CrossFog(int b) {
+	using namespace std::chrono_literals;
+	const FogDoor* d = FogOf(b);
+	if (d == nullptr) return false;
+	const auto t0  = std::chrono::steady_clock::now();
+	const auto sec = [&] { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() / 1000.0; };
+	// The record may come a little after the player (Old Monk's door is registered by DoorRegist, a LuaCall): 5 s.
+	std::shared_ptr<FogFire> out;
+	for (int i = 0; i < 10; i++) {
+		out = std::make_shared<FogFire>(); // (outlives a late job)
+		const int region = d->region;
+		if (!Inv::Post([out, region] { FogFireJob(out, region, true); })) out->done = -1;
+		for (int k = 0; k < 30 && out->done.load() == 0; k++) std::this_thread::sleep_for(100ms);
+		if (out->done.load() != 1 || out->id >= 0) break;
+		std::this_thread::sleep_for(400ms);
+	}
+	std::printf("[bossrush] %s: atravesar la niebla (accion del juego, region %d): %s; evento %d \"%s\" (%d registrado(s)), FUN_0021f120 llamo %d funcion(es) a los %.1f s; IA del jefe %d\n",
+	            kBosses[b].name, d->region,
+	            out->done.load() != 1 ? "FALLO (juego no listo o bytes distintos)" : out->id < 0 ? "NO registrada por el guion del mapa" : "disparada", out->id,
+	            out->name, out->found, out->called, sec(), BossLogic(b));
+	std::fflush(stdout);
+	if (out->done.load() != 1 || out->id < 0 || out->called <= 0) return false;
+	// The walk: the turn (still), then ANIMEID_WALK_LONG through the fog; over when the player moved and stands still.
+	float p0[3] {}, p[3] {}, yaw = 0, last[3] {};
+	Loader::DemonsSoulsWarp::PlayerPlace(p0, &yaw);
+	std::memcpy(last, p0, sizeof(last));
+	double moved_at = -1, still_since = -1;
+	bool   done     = false;
+	for (int i = 0; i < 150 && !done; i++) { // 15 s
+		std::this_thread::sleep_for(100ms);
+		if (!Loader::DemonsSoulsWarp::PlayerPlace(p, &yaw)) continue;
+		const double t = sec();
+		if (moved_at < 0 && std::hypot(p[0] - p0[0], p[2] - p0[2]) > 0.5f) moved_at = t;
+		const bool still = std::hypot(p[0] - last[0], p[2] - last[2]) < 0.02f;
+		std::memcpy(last, p, sizeof(last));
+		if (!still) still_since = -1;
+		else if (still_since < 0) still_since = t;
+		if (moved_at >= 0 && still_since >= 0 && t - still_since >= 0.6) done = true;
+		if (moved_at < 0 && t > 8.0) break; // no walk in 8 s
+	}
+	std::printf("[bossrush] %s: cruce de la niebla %s: empezo a andar a los %.1f s, quieto a los %.1f s; avanzo %.1f m (jugador en %.1f %.1f %.1f, a %.1f m del jefe en el MSB); IA del jefe %d\n",
+	            kBosses[b].name, done ? "TERMINADO" : moved_at < 0 ? "SIN MOVIMIENTO" : "sin terminar en 15 s", moved_at, still_since, std::hypot(p[0] - p0[0], p[2] - p0[2]), p[0], p[1],
+	            p[2], Dist3(p, kArenas[b].bp), BossLogic(b));
+	std::fflush(stdout);
+	return moved_at >= 0;
 }
 void End(const char* why);
 void TravelFail(const Boss& boss, const std::string& why) { // (g_m NOT held) the fog lifts, the reason shown, back home
@@ -844,8 +998,14 @@ void TravelWorker(int b) {
 	            ar.spawn, c ? Dist3(me, bpos) : -1.0f);
 	std::fflush(stdout);
 	if (st != 0 || hp <= 0) return TravelFail(boss, c ? "el jefe ya está muerto en la arena" : "el jefe no está en la arena (entidad " + std::to_string(ar.ent) + ")");
-	if (!allant && FogOf(b) != nullptr) PutAtFog(b); // (brvivo) the Phalanx: its own fog door (see kFog)
-	if (allant) { // (bossrush-allant) the lower Nexus is long: the player put 10 m from him, facing him (the warp request)
+	// (brini) Every boss: at its fog door, the game's own crossing fired (CrossFog), under the Boss Rush's fog.
+	bool crossed = false;
+	if (FogOf(b) != nullptr) {
+		const bool at = PutAtFog(b);
+		std::this_thread::sleep_for(300ms);
+		crossed = at && CrossFog(b);
+	}
+	if (allant && !crossed) { // (bossrush-allant) the lower Nexus is long: the player put 10 m from him, facing him (the warp request)
 		float dx = me[0] - bpos[0], dz = me[2] - bpos[2];
 		const float d = std::sqrt(dx * dx + dz * dz);
 		if (d > 0.1f) dx /= d, dz /= d;
@@ -877,7 +1037,7 @@ void TravelWorker(int b) {
 	std::printf("[bossrush] %s: combate vigilado (victoria = bandera %u de 0 a 1 + entidad %d muerta + jugador en la arena)\n", boss.name, boss.flag, ar.ent);
 	std::fflush(stdout);
 	std::lock_guard lock(g_m);
-	Say(std::string(I18n::T("Lucha contra: ")) + I18n::T(boss.name) + (FogOf(b) != nullptr ? std::string(" · ") + I18n::T("Atraviesa la niebla para empezar") : std::string()));
+	Say(std::string(I18n::T("Lucha contra: ")) + I18n::T(boss.name) + (!crossed && !allant && FogOf(b) != nullptr ? std::string(" · ") + I18n::T("Atraviesa la niebla para empezar") : std::string()));
 }
 void TravelNext() { // (g_m held)
 	if (g_queue.empty()) return;
@@ -1368,15 +1528,31 @@ void Tick() {
 		// (brvivo) Whether the boss came alive: its first move (> 0.5 m) or its first damage, and the player's own
 		// distance then; "quieto" if neither in 90 s (the fight did not start).
 		static int               act_fight = -1, act_rush = -1;
-		static bool              act_told  = false;
+		static bool              act_told  = false, ai_told = false; // (brini) ai_told: the boss's logic seen on
 		static float             act_p0[3] {};
 		static int32_t           act_hp0   = -1;
 		static Clock::time_point act_t0 {};
 		if (fb >= 0 && !g_traveling.load()) {
 			if (act_fight != fb || act_rush != g_rush_id.load()) {
-				act_fight = fb, act_rush = g_rush_id.load(), act_told = false, act_t0 = now, act_hp0 = -1;
+				act_fight = fb, act_rush = g_rush_id.load(), act_told = false, ai_told = false, act_t0 = now, act_hp0 = -1;
 				BossState(fb, act_p0, &act_hp0);
-			} else if (!act_told) {
+			}
+			// (brini) The boss's own logic (EnableLogic: ChrCtrl +0xf0 bit 0, see BossLogic): on by its start event, without
+			// a hit (vida igual) when the fight began by itself.
+			if (act_fight == fb && !ai_told) {
+				const int  ai   = BossLogic(fb);
+				const auto secs = std::chrono::duration_cast<std::chrono::milliseconds>(now - act_t0).count() / 1000.0;
+				int32_t    hp   = -1;
+				float      p[3] {};
+				BossState(fb, p, &hp);
+				if (ai == 1 || secs >= 90.0) {
+					ai_told = true;
+					std::printf("[bossrush] %s: IA del jefe %s a los %.1f s de vigilar (EnableLogic, ChrCtrl+0xf0 bit 0 = %d), vida %d/%d (%s)\n", kBosses[fb].name,
+					            ai == 1 ? "ENCENDIDA" : "APAGADA", secs, ai, hp, act_hp0, hp >= 0 && act_hp0 > 0 && hp < act_hp0 ? "ya con daño" : "sin daño");
+					std::fflush(stdout);
+				}
+			}
+			if (act_fight == fb && !act_told) {
 				float   p[3] {}, me[3] {}, yaw = 0;
 				int32_t hp    = -1;
 				BossState(fb, p, &hp);
