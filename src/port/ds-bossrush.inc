@@ -530,7 +530,7 @@ constexpr Arena kArenas[] = {
 	{6, 0, 998, 810, -1, {176.60f, 0.00f, 108.38f}, {177.00f, 0.00f, 124.00f}, "m06_00_00_00"},     // Araña Acorazada
 	{6, 1, 997, 811, -1, {139.53f, -83.00f, -81.45f}, {138.61f, -83.45f, -74.78f}, "m06_01_00_00"}, // Acechador de Fuego
 	{6, 2, 996, 825, -1, {129.79f, -104.36f, -230.99f}, {130.73f, -161.95f, -275.38f}, "m06_02_00_00"}, // Dios Dragón
-	{4, 1, 998, 806, -1, {252.00f, 68.27f, -91.00f}, {241.32f, -8.33f, -90.71f}, "m04_00_00_00"},   // Ídolo Necio
+	{4, 0, 998, 806, -1, {252.00f, 68.27f, -91.00f}, {241.32f, -8.33f, -90.71f}, "m04_00_00_00"},   // Ídolo Necio (brsync: block 0, see below)
 	{4, 1, 997, 807, 817, {555.50f, 159.09f, -159.91f}, {505.50f, 158.66f, -160.00f}, "m04_01_00_00"}, // Devorahombres
 	{4, 2, 996, 828, -1, {585.19f, 205.34f, -163.01f}, {580.00f, 205.44f, -160.00f}, "m04_02_00_00"}, // Viejo Monje
 	{3, 1, 997, 804, -1, {-6.20f, 80.05f, -463.92f}, {-7.13f, 80.81f, -461.00f}, "m03_01_00_00"},   // Juez
@@ -542,6 +542,23 @@ constexpr Arena kArenas[] = {
 	{1, 0, 2101, 821, -1, {8.89f, -578.61f, -109.11f}, {10.05f, -588.12f, -265.62f}, "m01_00_00_00"}, // Rey Allant (AllantGo)
 };
 static_assert(sizeof(kArenas) / sizeof(kArenas[0]) == sizeof(kBosses) / sizeof(kBosses[0]), "one arena per boss");
+// (brsync) Every row's area / block is its MSB's m0A_0B: the boss, its fog door (kFog) and its start are in that MSB, so
+// the MAPUID the game reads after the warp (MapUid) is the boss's own section. The Fool's Idol had (4, 1, 998): 998 is
+// the archstone of 4-2 (global_event.lua gBPWarpSpots[11] = {4, 1, 998}), a start that stands in m04_00_00_00.msb
+// (c0000_0001, 252.00 68.27 -91.00, 77 m above the arena: the top of the Idol's area), so the game loaded the right world
+// with the section of 4-2 (log: "mapa 0x04010000"). Ghidra (01.007.000): the warp's level load FUN_00781f50 picks the
+// files from the AREA alone (areas < 8: "map:/m%02d_00_00_00/m%02d_00_00_00.arealoadlist"; one scene per world, the log's
+// "Scene: m04_00_00_00" for the Idol, the Maneater and the Old Monk alike) and the start is found by its event entity
+// (FUN_002ed9b0: WorldMap +0x90; FUN_002ed960 read by FUN_00781f50 / FUN_007823d0), never by the block: (4, 0, 998) is
+// the same load and the same place, with the Idol's section 0x04000000. The arena itself is reached at its fog door
+// (PutAtFog): no player start of m04_00 stands inside it (999 is the 4-1 start, 245 m away).
+constexpr int Digit2(const char* s) { return (s[0] - '0') * 10 + (s[1] - '0'); }
+constexpr bool ArenasMatchMsb() {
+	for (const auto& a: kArenas)
+		if (a.msb[0] != 'm' || Digit2(a.msb + 1) != a.area || Digit2(a.msb + 4) != a.sect) return false;
+	return true;
+}
+static_assert(ArenasMatchMsb(), "kArenas: area / block must be the MSB's m0A_0B");
 // (brvivo) A boss defeated in the save must start its fight as if it never was. The maps' Lua (m0A_0B_00_00.lua /
 // _eventboss.lua, the game's own luabnd) reads, in Initialize_* (run on every load of the map: FUN_002a6890 queues
 // "Initialize_%hS" and "EventBoss_Initialize_%hS"), the boss's defeated flag (global, cleared by TravelWorker) and a
@@ -784,6 +801,13 @@ void FogStand(const FogDoor& d, float at[3], float* yaw) {
 	at[2] = d.box[2] - dz * 0.2f;
 	*yaw  = std::atan2(dx, dz);
 }
+// (brsync) Ghidra (01.007.000): the request is applied by the ChrCtrl's own step on the game thread, every frame it runs:
+// FUN_00385000 ("ChrCtrl::Apply Warp", from the ChrIns update FUN_00384640) and FUN_00385970 (from FUN_003282f0 /
+// FUN_00328b90): +0xfc == 1 -> FUN_000e3ab0(body, +0x100) (the position), the angles from +0x110, +0xfc = 0. The game's
+// own event warp (Warp_forEvent FUN_0038ad10, Lua proxy:Warp) writes the same three fields. So a request that was not
+// applied is either never written (no player / body yet) or overwritten by a later placement of the arrival (the Old
+// Monk's log: the player left exactly on the MSB start 996, 585.19 205.34 -163.01). Hence: written, then watched (+0xfc
+// consumed, the player inside), and asked again until inside: up to 3 attempts in ~6 s, each logged.
 bool PutAtFog(int b) {
 	using namespace std::chrono_literals;
 	const FogDoor* d = FogOf(b);
@@ -791,33 +815,58 @@ bool PutAtFog(int b) {
 	const FogDoor door = *d;
 	float         at[3] {}, face = 0;
 	FogStand(door, at, &face);
-	Inv::Post([at0 = at[0], at1 = at[1], at2 = at[2], face] {
-		const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
-		float          ang[4] {};
-		if (body == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16)) return;
-		ang[1]             = face;
-		const float pos[4] = {at0, at1, at2, 1.0f};
-		auto*       req    = reinterpret_cast<uint8_t*>(ctrl);
-		std::memcpy(req + 0x100, pos, sizeof(pos));
-		std::memcpy(req + 0x110, ang, sizeof(ang));
-		std::atomic_signal_fence(std::memory_order_seq_cst);
-		*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
-	});
 	float xyz[3] {}, yaw = 0;
 	bool  in = false;
-	int   steady = 0;
-	float last_y = 0;
-	for (int i = 0; i < 16 && steady < 3; i++) { // 4 s: there, and settled on the floor
-		std::this_thread::sleep_for(250ms);
-		if (!Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw)) continue;
-		const float h = std::hypot(xyz[0] - at[0], xyz[2] - at[2]);
-		in            = h <= 1.0f && xyz[1] >= door.box[1] - 1.0f && xyz[1] <= door.box[1] + door.dims[2] + 1.0f;
-		steady        = in && std::fabs(xyz[1] - last_y) < 0.05f ? steady + 1 : 0;
-		last_y        = xyz[1];
+	int   attempt = 0;
+	for (attempt = 1; attempt <= 3 && !in; attempt++) {
+		struct Out {
+			std::atomic<int> done {0};
+			uint64_t         ctrl = 0;
+		};
+		auto       out    = std::make_shared<Out>(); // (outlives a late job)
+		const auto t0     = std::chrono::steady_clock::now();
+		const bool posted = Inv::Post([out, at0 = at[0], at1 = at[1], at2 = at[2], face] {
+			const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
+			float          ang[4] {};
+			if (body == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16)) {
+				out->done = -1;
+				return;
+			}
+			ang[1]             = face;
+			const float pos[4] = {at0, at1, at2, 1.0f};
+			auto*       req    = reinterpret_cast<uint8_t*>(ctrl);
+			std::memcpy(req + 0x100, pos, sizeof(pos));
+			std::memcpy(req + 0x110, ang, sizeof(ang));
+			std::atomic_signal_fence(std::memory_order_seq_cst);
+			*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
+			out->ctrl = ctrl;
+			out->done = 1;
+		});
+		for (int i = 0; posted && i < 20 && out->done.load() == 0; i++) std::this_thread::sleep_for(50ms);
+		const auto ms = [&] { return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()); };
+		long long consumed = -1;
+		int       steady   = 0;
+		float     last_y   = 0;
+		for (int i = 0; i < 20 && steady < 3; i++) { // 2 s: applied, there, and settled on the floor
+			std::this_thread::sleep_for(100ms);
+			uint8_t fc = 1;
+			if (consumed < 0 && out->ctrl != 0 && Gr(out->ctrl + 0xfc, &fc, 1) && fc == 0) consumed = ms();
+			if (!Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw)) continue;
+			const float h = std::hypot(xyz[0] - at[0], xyz[2] - at[2]);
+			in            = h <= 1.0f && xyz[1] >= door.box[1] - 1.0f && xyz[1] <= door.box[1] + door.dims[2] + 1.0f;
+			steady        = in && std::fabs(xyz[1] - last_y) < 0.05f ? steady + 1 : 0;
+			last_y        = xyz[1];
+		}
+		std::printf("[bossrush] %s: puesto en la niebla, intento %d: peticion de warp (ChrCtrl +0x100/+0x110/+0xfc) %s, %s; jugador en %.2f %.2f %.2f: %s\n",
+		            kBosses[b].name, attempt,
+		            !posted ? "NO enviada (hilo del juego no listo)" : out->done.load() == 1 ? "escrita" : out->done.load() < 0 ? "NO escrita (sin jugador o cuerpo)" : "NO ejecutada en 1 s",
+		            consumed >= 0 ? ("aplicada por el juego a los " + std::to_string(consumed) + " ms").c_str() : "NO aplicada (+0xfc sigue en 1)", xyz[0], xyz[1], xyz[2],
+		            in ? "DENTRO" : "FUERA (otra colocacion la piso o no se aplico: se pide otra vez)");
+		std::fflush(stdout);
 	}
-	std::printf("[bossrush] %s: puesto en la puerta de niebla (region %d, %.1f x %.1f x %.1f en %.2f %.2f %.2f): jugador en %.2f %.2f %.2f giro %.2f (mirando al punto %d: %.2f), %s\n",
+	std::printf("[bossrush] %s: puesto en la puerta de niebla (region %d, %.1f x %.1f x %.1f en %.2f %.2f %.2f): jugador en %.2f %.2f %.2f giro %.2f (mirando al punto %d: %.2f), %s (%d intento(s))\n",
 	            kBosses[b].name, door.region, door.dims[0], door.dims[1], door.dims[2], door.box[0], door.box[1], door.box[2], xyz[0], xyz[1], xyz[2], yaw,
-	            door.region - 4, face, in ? "DENTRO de la region" : "FUERA de la region");
+	            door.region - 4, face, in ? "DENTRO de la region" : "FUERA de la region", attempt - 1);
 	std::fflush(stdout);
 	return in;
 }
@@ -844,10 +893,27 @@ int BossLogic(int b) {
 // script registered, N or N+1) and FUN_0021f120 called with it, as the game does when you press the action button
 // there. false: not registered (nothing fired). Logged: the id, its handler, how many were called.
 struct FogFire {
-	std::atomic<int> done {0};
-	int              id = -1, found = 0, called = -1;
-	char             name[48] {};
+	std::atomic<int>      done {0};
+	int                   id = -1, found = 0, called = -1;
+	char                  name[48] {};
+	std::vector<uint64_t> walk_before; // (brsync) the player's OnChrAnimEnd(WALK_LONG) records already there before the fire
 };
+// (brsync) The fog's walk, as the maps' scripts make it (m06_00_00_00.lua OnEvent_112_2, the same in every fog handler):
+// LuaCallStart(4014) -> global_event.lua OnEvent_4014 -> Luafunc_PlaySynchroAnimation(ANIMEID_WALK_LONG = 7416,
+// event_define.lua), and in the same Lua call OnChrAnimEnd(N, 10000, ANIMEID_WALK_LONG, "OnEvent_N_3", once). Ghidra
+// (01.007.000): the Lua proxy OnChrAnimEnd (FUN_00213860 -> FUN_00213580) adds (FUN_002abf20) the handler record
+// {+0 kind 0x11, +4 N, +8 the chr 10000, +0xc the anim 7416} at the TAIL of the proxy's list (proxy+0x30: +0x10 its head;
+// nodes {+0 next, +8 prev, +0x10 the record}) and makes the event object (FUN_001f8a60 -> FUN_0020eba0 -> FUN_00277660,
+// vtable 0x257c478). Its update (vtable +0x10, FUN_002776e0), for a character, calls FUN_00334440(chr) each frame: "an
+// event animation is playing" (the ChrCtrl +0x18 animation player's vtable +0x40 on the handles chr+0x128 / +0x130), and
+// fires OnEvent_N_3 (FUN_0021f120(proxy, 0x11, N, 10000, 7416)) on the frame it goes from 1 to 0: that frame is the end
+// of the walk, the game's own. So: the walk's start = the frame its record appears (it is added with the animation's
+// start), its end = the frame FUN_00334440(player) falls to 0 after it, both read on the game thread every frame.
+constexpr int32_t kWalkLong = 7416;
+bool IsWalkRecord(uint64_t r) {
+	int32_t k[4] {};
+	return r != 0 && Gr(r, k, sizeof(k)) && k[0] == 0x11 && k[2] == 10000 && k[3] == kWalkLong;
+}
 void FogFireJob(const std::shared_ptr<FogFire>& out, int region, bool fire) {
 	static constexpr uint8_t kFire[12] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54};
 	const uint64_t man = Rd64(kEb + 0x27b27a0), proxy = man ? Rd64(man + 8) : 0, head = proxy ? Rd64(proxy + 0x30 + 0x10) : 0;
@@ -859,7 +925,8 @@ void FogFireJob(const std::shared_ptr<FogFire>& out, int region, bool fire) {
 	uint64_t node = Rd64(head);
 	for (int i = 0; node != 0 && node != head && i < 50000; i++, node = Rd64(node)) {
 		const uint64_t r = Rd64(node + 0x10);
-		int32_t        k[4] {};
+		if (IsWalkRecord(r)) out->walk_before.push_back(r);
+		int32_t k[4] {};
 		if (r == 0 || !Gr(r, k, sizeof(k)) || k[0] != 2 || k[2] != 10000 || k[3] != region) continue;
 		out->found++;
 		if (out->id >= 0 && k[1] >= out->id) continue;
@@ -873,87 +940,6 @@ void FogFireJob(const std::shared_ptr<FogFire>& out, int region, bool fire) {
 		out->called     = reinterpret_cast<FireEvent>(kEb + 0x21f120)(proxy, 2, out->id, 10000, region);
 	}
 	out->done = 1;
-}
-// (brcuenta) The countdown over the fog crossing: 3 · 2 · 1 · "¡LUCHA!" (Draw / DrawCountdown), its zero on the end of
-// the walk through the fog. The crossing's length is not fixed (the turn to the point region - 4, ANIMEID_WALK_LONG,
-// a cutscene for some): it starts from an estimate (the last crossings measured in this session, 3.0 s at first),
-// and the end is moved live: when the player stops (the walk is over 0.6 s later, CrossFog's own test) and, if the
-// walk is still going at the estimated end, a little further each time. Draw advances the count so that it reaches
-// the zero at the moving end (it speeds up or slows down the numbers left), and snaps to the zero on the real end.
-// Times: Anim::Now() (steady seconds). t0 0: none.
-std::atomic<double> g_cd_t0 {0.0}, g_cd_end {0.0}, g_cd_done {0.0};
-std::atomic<int>    g_cd_boss {-1};
-double              g_cross_est = 3.0; // (the travel's thread only) the crossing's estimated length, s
-// The fog crossed for the player, and watched until the walk ends (the Boss Rush's fog still over the screen: the
-// travel is still running). true: the game's crossing ran (the player walked in). Logged with its times.
-bool CrossFog(int b) {
-	using namespace std::chrono_literals;
-	const FogDoor* d = FogOf(b);
-	if (d == nullptr) return false;
-	const auto t0  = std::chrono::steady_clock::now();
-	const auto sec = [&] { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() / 1000.0; };
-	// The record may come a little after the player (Old Monk's door is registered by DoorRegist, a LuaCall): 5 s.
-	std::shared_ptr<FogFire> out;
-	for (int i = 0; i < 10; i++) {
-		out = std::make_shared<FogFire>(); // (outlives a late job)
-		const int region = d->region;
-		if (!Inv::Post([out, region] { FogFireJob(out, region, true); })) out->done = -1;
-		for (int k = 0; k < 30 && out->done.load() == 0; k++) std::this_thread::sleep_for(100ms);
-		if (out->done.load() != 1 || out->id >= 0) break;
-		std::this_thread::sleep_for(400ms);
-	}
-	std::printf("[bossrush] %s: atravesar la niebla (accion del juego, region %d): %s; evento %d \"%s\" (%d registrado(s)), FUN_0021f120 llamo %d funcion(es) a los %.1f s; IA del jefe %d\n",
-	            kBosses[b].name, d->region,
-	            out->done.load() != 1 ? "FALLO (juego no listo o bytes distintos)" : out->id < 0 ? "NO registrada por el guion del mapa" : "disparada", out->id,
-	            out->name, out->found, out->called, sec(), BossLogic(b));
-	std::fflush(stdout);
-	if (out->done.load() != 1 || out->id < 0 || out->called <= 0) return false;
-	// (brcuenta) the countdown starts with the crossing (its zero at the estimated end, moved below)
-	const double cd_t0 = Anim::Now(), cd_est = g_cross_est;
-	g_cd_done          = 0.0;
-	g_cd_end           = cd_t0 + cd_est;
-	g_cd_boss          = b;
-	g_cd_t0            = cd_t0;
-	// The walk: the turn (still), then ANIMEID_WALK_LONG through the fog; over when the player moved and stands still.
-	float p0[3] {}, p[3] {}, yaw = 0, last[3] {};
-	Loader::DemonsSoulsWarp::PlayerPlace(p0, &yaw);
-	std::memcpy(last, p0, sizeof(last));
-	double moved_at = -1, still_since = -1;
-	bool   done     = false;
-	for (int i = 0; i < 150 && !done; i++) { // 15 s
-		std::this_thread::sleep_for(100ms);
-		if (!Loader::DemonsSoulsWarp::PlayerPlace(p, &yaw)) continue;
-		const double t = sec();
-		if (moved_at < 0 && std::hypot(p[0] - p0[0], p[2] - p0[2]) > 0.5f) moved_at = t;
-		const bool still = std::hypot(p[0] - last[0], p[2] - last[2]) < 0.02f;
-		std::memcpy(last, p, sizeof(last));
-		if (!still) still_since = -1;
-		else if (still_since < 0) still_since = t;
-		if (moved_at >= 0 && still_since >= 0 && t - still_since >= 0.6) done = true;
-		if (moved_at < 0 && t > 8.0) break; // no walk in 8 s
-		// (brcuenta) the zero moved live: stopped -> the end is 0.6 s after it stopped (+ the 0.1 s poll); still walking
-		// at the estimated end -> 0.4 s further
-		const double now_cd = Anim::Now();
-		if (moved_at >= 0 && still_since >= 0) g_cd_end = cd_t0 + still_since + 0.7;
-		else if (now_cd > g_cd_end.load() - 0.15) g_cd_end = now_cd + 0.4;
-	}
-	{ // (brcuenta) the real end: the zero now (Draw snaps to it); the next crossing's estimate learns from this one
-		const double real = Anim::Now() - cd_t0;
-		if (moved_at >= 0) {
-			g_cd_done   = Anim::Now();
-			g_cross_est = std::clamp(0.5 * g_cross_est + 0.5 * real, 1.5, 8.0);
-		} else {
-			g_cd_t0 = 0.0; // no walk: no countdown
-		}
-		std::printf("[bossrush] %s: cuenta atras del cruce: duracion prevista %.2f s, real %.2f s (desfase %+.0f ms; el cero se fija al final real)%s; proxima estimacion %.2f s\n",
-		            kBosses[b].name, cd_est, real, (cd_est - real) * 1000.0, moved_at >= 0 ? "" : " SIN cruce: cuenta quitada", g_cross_est);
-		std::fflush(stdout);
-	}
-	std::printf("[bossrush] %s: cruce de la niebla %s: empezo a andar a los %.1f s, quieto a los %.1f s; avanzo %.1f m (jugador en %.1f %.1f %.1f, a %.1f m del jefe en el MSB); IA del jefe %d\n",
-	            kBosses[b].name, done ? "TERMINADO" : moved_at < 0 ? "SIN MOVIMIENTO" : "sin terminar en 15 s", moved_at, still_since, std::hypot(p[0] - p0[0], p[2] - p0[2]), p[0], p[1],
-	            p[2], Dist3(p, kArenas[b].bp), BossLogic(b));
-	std::fflush(stdout);
-	return moved_at >= 0;
 }
 // (brcam) After the fog (and Allant's 10 m fallback): the player turned to the boss and the camera put BEHIND him,
 // looking at the boss, as the game itself does after a warp. Ghidra (eboot 01.007.000):
@@ -970,11 +956,13 @@ bool CrossFog(int b) {
 //  - CamReset (Lua, FUN_001fad10) and ResetCamAngle (FUN_00209dc0) were read too: the first re-warps the player in
 //    place, the second only zeroes the chr input's stick (+0x50/+0x58): neither sets the camera's angle.
 // So, on the game thread: the player's warp request in place with the yaw to the boss (ChrCtrl +0x100/+0x110/+0xfc, as
-// PutAtFog) if he does not face it, and cd+0x138 = {0 (the game's reset pitch), yaw}, cd+0x12d = 1, cd+0x12c = 1. Read
-// back 0.4 s later (the angles, the camera's look from cd+0x100 to cd+0xd0, whether it stands behind the player); a
-// frame of another camera mode can drop the reset (FUN_00190c80 clears 0x12c every frame): tried up to 3 times, and a
-// 0x12d left set is cleared (a later aim -> follow switch would otherwise take these angles). Lock-on not forced: the
-// game's ForceChangeTarget (FUN_000f2450) only changes an AI's target (its input kind 6), not the player's lock.
+// PutAtFog) if he does not face it, and cd+0x138 = {0 (the game's reset pitch), yaw}, cd+0x12d = 1, cd+0x12c = 1.
+// (brsync) After the fog this is done ON THE FRAME the walk ends (CrossFog's watcher, FaceWrite), the zero itself; then
+// read back 0.4 s later (the angles, the camera's look from cd+0x100 to cd+0xd0, whether it stands behind the player)
+// while the fog already dissolves. A frame of another camera mode can drop the reset (FUN_00190c80 clears 0x12c every
+// frame): tried again up to 2 more times, and a 0x12d left set is cleared (a later aim -> follow switch would otherwise
+// take these angles). Lock-on not forced: the game's ForceChangeTarget (FUN_000f2450) only changes an AI's target (its
+// input kind 6), not the player's lock.
 float WrapPi(float a) {
 	while (a > 3.14159265f) a -= 6.2831853f;
 	while (a < -3.14159265f) a += 6.2831853f;
@@ -984,7 +972,53 @@ uint64_t FollowCam() {
 	const uint64_t tab = Rd64(kEb + 0x27a6a40), mgr = tab >= 0x10000 ? Rd64(tab + 8 + 3 * 8) : 0;
 	return mgr >= 0x10000 ? Rd64(mgr + 0x60) : 0;
 }
-void FaceBoss(int b, const char* when) {
+struct FaceOut {
+	int      done = 0, turned = 0; // done: 1 written, -1 no camera
+	float    pitch0 = 0, yaw0 = 0;
+	uint64_t cd = 0;
+};
+// Game thread: the player turned to `face` (if turn and he does not face it) and the follow camera reset to it.
+void FaceWrite(float face, bool turn, FaceOut* out) {
+	const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
+	float          ang[4] {}, pos[4] {};
+	if (turn && body != 0 && Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16) &&
+	    Libs::LibKernel::Memory::NativeGuardedRead(pos, reinterpret_cast<const void*>(body + 0x20), 16) && std::fabs(WrapPi(face - ang[1])) > 0.10f) {
+		ang[1]    = face;
+		pos[3]    = 1.0f;
+		auto* req = reinterpret_cast<uint8_t*>(ctrl);
+		std::memcpy(req + 0x100, pos, sizeof(pos));
+		std::memcpy(req + 0x110, ang, sizeof(ang));
+		std::atomic_signal_fence(std::memory_order_seq_cst);
+		*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
+		out->turned = 1;
+	}
+	const uint64_t cd = FollowCam();
+	float          a[2] {};
+	if (cd < 0x10000 || !Gr(cd + 0x130, a, sizeof(a))) {
+		out->done = -1;
+		return;
+	}
+	out->cd             = cd;
+	out->pitch0         = a[0];
+	out->yaw0           = a[1];
+	const float want[2] = {0.0f, face};
+	std::memcpy(reinterpret_cast<uint8_t*>(cd + 0x138), want, sizeof(want));
+	std::atomic_signal_fence(std::memory_order_seq_cst);
+	*reinterpret_cast<volatile uint16_t*>(cd + 0x12c) = 0x0101; // (the game's own movw at 0x7963a0)
+	out->done = 1;
+}
+// The yaw from the player to the boss now (false: not readable or on top of him).
+bool FaceAngle(int b, float* face) {
+	float   bpos[3] {}, me[3] {}, pyaw = 0;
+	int32_t hp = -1;
+	if (BossState(b, bpos, &hp) != 0 || !Loader::DemonsSoulsWarp::PlayerPlace(me, &pyaw)) return false;
+	const float dx = bpos[0] - me[0], dz = bpos[2] - me[2];
+	if (std::hypot(dx, dz) < 0.5f) return false;
+	*face = std::atan2(dx, dz);
+	return true;
+}
+// Travel thread. first: the write already made on the game thread (the walk's last frame), or null: made here.
+void FaceBoss(int b, const char* when, const FaceOut* first = nullptr) {
 	using namespace std::chrono_literals;
 	float   bpos[3] {}, me[3] {}, pyaw = 0;
 	int32_t hp = -1;
@@ -996,50 +1030,24 @@ void FaceBoss(int b, const char* when) {
 	const float dx = bpos[0] - me[0], dz = bpos[2] - me[2];
 	if (std::hypot(dx, dz) < 0.5f) return;
 	const float face = std::atan2(dx, dz);
-	struct Out {
-		std::atomic<int> done {0};
-		int              turned = 0;
-		float            pitch0 = 0, yaw0 = 0;
-		uint64_t         cd = 0;
-	};
 	float pyaw1 = pyaw, cp = 0, cy = 0, look = 0;
 	bool  behind = false;
 	int   tries = 0, turned = 0;
 	float cyaw0 = 0, cpitch0 = 0;
 	for (tries = 1; tries <= 3; tries++) {
-		auto out = std::make_shared<Out>(); // (outlives a late job)
-		Inv::Post([out, face, turn = tries == 1] {
-			const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
-			float          ang[4] {}, pos[4] {};
-			if (turn && body != 0 && Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16) &&
-			    Libs::LibKernel::Memory::NativeGuardedRead(pos, reinterpret_cast<const void*>(body + 0x20), 16) && std::fabs(WrapPi(face - ang[1])) > 0.10f) {
-				ang[1]      = face;
-				pos[3]      = 1.0f;
-				auto* req   = reinterpret_cast<uint8_t*>(ctrl);
-				std::memcpy(req + 0x100, pos, sizeof(pos));
-				std::memcpy(req + 0x110, ang, sizeof(ang));
-				std::atomic_signal_fence(std::memory_order_seq_cst);
-				*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
-				out->turned = 1;
-			}
-			const uint64_t cd = FollowCam();
-			float          a[2] {};
-			if (cd < 0x10000 || !Gr(cd + 0x130, a, sizeof(a))) {
-				out->done = -1;
-				return;
-			}
-			out->cd             = cd;
-			out->pitch0         = a[0];
-			out->yaw0           = a[1];
-			const float want[2] = {0.0f, face};
-			std::memcpy(reinterpret_cast<uint8_t*>(cd + 0x138), want, sizeof(want));
-			std::atomic_signal_fence(std::memory_order_seq_cst);
-			*reinterpret_cast<volatile uint16_t*>(cd + 0x12c) = 0x0101; // (the game's own movw at 0x7963a0)
-			out->done = 1;
-		});
-		for (int i = 0; i < 30 && out->done.load() == 0; i++) std::this_thread::sleep_for(100ms);
-		if (tries == 1) cyaw0 = out->yaw0, cpitch0 = out->pitch0, turned = out->turned;
-		if (out->done.load() != 1) {
+		auto out = std::make_shared<std::pair<std::atomic<int>, FaceOut>>(); // (outlives a late job)
+		if (tries == 1 && first != nullptr && first->done == 1) {
+			out->second = *first;
+			out->first  = 1;
+		} else {
+			Inv::Post([out, face, turn = tries == 1] {
+				FaceWrite(face, turn, &out->second);
+				out->first = out->second.done == 1 ? 1 : -1;
+			});
+			for (int i = 0; i < 30 && out->first.load() == 0; i++) std::this_thread::sleep_for(100ms);
+		}
+		if (tries == 1) cyaw0 = out->second.yaw0, cpitch0 = out->second.pitch0, turned = out->second.turned;
+		if (out->first.load() != 1) {
 			std::printf("[bossrush] %s: mirar al jefe (%s): camara del jugador NO encontrada (tabla 0x27a6a40[3]+0x60)\n", kBosses[b].name, when);
 			std::fflush(stdout);
 			return;
@@ -1048,24 +1056,168 @@ void FaceBoss(int b, const char* when) {
 		float a[2] {}, piv[4] {}, cam[4] {};
 		uint8_t pend = 0;
 		Loader::DemonsSoulsWarp::PlayerPlace(me, &pyaw1);
-		if (Gr(out->cd + 0x130, a, sizeof(a)) && Gr(out->cd + 0xd0, piv, sizeof(piv)) && Gr(out->cd + 0x100, cam, sizeof(cam))) {
+		if (Gr(out->second.cd + 0x130, a, sizeof(a)) && Gr(out->second.cd + 0xd0, piv, sizeof(piv)) && Gr(out->second.cd + 0x100, cam, sizeof(cam))) {
 			cp = a[0], cy = a[1];
 			look   = std::atan2(piv[0] - cam[0], piv[2] - cam[2]);
 			behind = (me[0] - cam[0]) * dx + (me[2] - cam[2]) * dz > 0.0f && std::fabs(WrapPi(look - face)) < 0.52f; // 30 deg
 		}
-		Gr(out->cd + 0x12d, &pend, 1);
+		Gr(out->second.cd + 0x12d, &pend, 1);
 		if (behind) break;
 		if (pend == 1) { // (not consumed: a frame of another mode) cleared before a retry / giving up
-			Inv::Post([cd = out->cd] { *reinterpret_cast<volatile uint8_t*>(cd + 0x12d) = 0; });
+			Inv::Post([cd = out->second.cd] { *reinterpret_cast<volatile uint8_t*>(cd + 0x12d) = 0; });
 			std::this_thread::sleep_for(100ms);
 		}
 	}
 	constexpr float kDeg = 57.29578f;
 	std::printf("[bossrush] %s: mirar al jefe (%s): angulo al jefe %.1f; personaje %.1f -> %.1f (%s); camara (FUN_0018c590, cd+0x12c/0x12d/0x138) giro %.1f -> %.1f, "
-	            "inclinacion %.1f -> %.1f, mira hacia %.1f: %s (intento %d)\n",
+	            "inclinacion %.1f -> %.1f, mira hacia %.1f: %s (intento %d%s)\n",
 	            kBosses[b].name, when, face * kDeg, pyaw * kDeg, pyaw1 * kDeg, turned ? "girado" : "ya miraba", cyaw0 * kDeg, cy * kDeg, cpitch0 * kDeg, cp * kDeg,
-	            look * kDeg, behind ? "DETRAS del personaje, mirando al jefe" : "NO quedo detras", std::min(tries, 3));
+	            look * kDeg, behind ? "DETRAS del personaje, mirando al jefe" : "NO quedo detras", std::min(tries, 3),
+	            first != nullptr && first->done == 1 ? "; el 1o en el fotograma del fin del paseo" : "");
 	std::fflush(stdout);
+}
+// (brcuenta) The countdown over the fog crossing: 3 · 2 · 1 · "¡LUCHA!" (Draw / DrawCountdown), its zero on the end of
+// the walk through the fog. (brsync) Its times are the game's own frames (CrossFog's watcher below): the numbers start
+// on the walk's first frame and are spread over the walk's length (the same animation every time: the last one
+// measured in this session, kWalkFirst at first), the "1" held if the walk lasts longer, the zero on the walk's last
+// frame, and on that same frame the player turned to the boss and the camera put behind him (FaceWrite); our fog
+// dissolves from the zero (Draw), not when the travel's thread finishes. Times: Anim::Now() (steady seconds). t0 0: none.
+std::atomic<double> g_cd_t0 {0.0}, g_cd_end {0.0}, g_cd_done {0.0};
+std::atomic<int>    g_cd_boss {-1};
+constexpr double    kWalkFirst = 2.5;        // s: ANIMEID_WALK_LONG before one is measured (old logs: 2.2 s of movement)
+double              g_walk_est = kWalkFirst; // (the travel's thread only) the walk's length, s
+// The watcher: a job on the game thread every frame (it posts itself again) from the fire until the walk's end.
+struct FogWatch {
+	std::atomic<int>      state {0}; // 0 waiting for the walk, 1 walking, 2 ended, 3 given up (15 s), -1 not runnable
+	std::vector<uint64_t> before;    // the walk records there before the fire
+	int                   b = -1;
+	double                fire = 0, start = 0, end = 0, est = kWalkFirst;
+	bool                  by_record = false, by_anim = false, anim_ok = false, seen_playing = false;
+	int32_t               rec_id = -1, rec_anim = -1;
+	float                 p0[3] {}, last[3] {};
+	bool                  have_p0 = false;
+	double                still_since = -1;
+	int                   frames = 0;
+	FaceOut               face;
+	bool                  faced = false;
+};
+void FogWatchStep(const std::shared_ptr<FogWatch>& w) {
+	const double now = Anim::Now();
+	w->frames++;
+	const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
+	float          p[3] {};
+	const bool     here = body != 0 && Gr(body + 0x20, p, sizeof(p));
+	if (here && !w->have_p0) std::memcpy(w->p0, p, sizeof(p)), std::memcpy(w->last, p, sizeof(p)), w->have_p0 = true;
+	using AnimPlaying = bool(KYTY_SYSV_ABI*)(uint64_t chr);
+	const int playing = w->anim_ok && chr != 0 ? (reinterpret_cast<AnimPlaying>(kEb + 0x334440)(chr) ? 1 : 0) : -1;
+	if (w->state.load() == 0) {
+		// the walk's record: among the last nodes of the proxy's list (added at its tail), one not there before the fire
+		const uint64_t man = Rd64(kEb + 0x27b27a0), proxy = man ? Rd64(man + 8) : 0, head = proxy ? Rd64(proxy + 0x30 + 0x10) : 0;
+		uint64_t       node = head ? Rd64(head + 8) : 0;
+		for (int i = 0; node != 0 && node != head && i < 32; i++, node = Rd64(node + 8)) {
+			const uint64_t r = Rd64(node + 0x10);
+			if (!IsWalkRecord(r) || std::find(w->before.begin(), w->before.end(), r) != w->before.end()) continue;
+			int32_t k[4] {};
+			Gr(r, k, sizeof(k));
+			w->rec_id = k[1], w->rec_anim = k[3], w->by_record = true;
+			break;
+		}
+		// (fallback, a door without the record: the player moved 0.15 m from where he stood when the fog was fired)
+		const bool moved = here && w->have_p0 && std::hypot(p[0] - w->p0[0], p[2] - w->p0[2]) > 0.15f;
+		if (w->by_record || moved) {
+			w->start = now;
+			g_cd_boss = w->b;
+			g_cd_done = 0.0;
+			g_cd_end  = now + w->est;
+			g_cd_t0   = now;
+			w->state  = 1;
+		}
+	} else if (w->state.load() == 1) {
+		if (playing == 1) w->seen_playing = true;
+		const bool still = here && std::hypot(p[0] - w->last[0], p[2] - w->last[2]) < 0.01f;
+		if (!still) w->still_since = -1;
+		else if (w->still_since < 0) w->still_since = now;
+		bool over = false;
+		if (w->seen_playing && playing == 0) over = true, w->by_anim = true; // (the game's own OnChrAnimEnd test)
+		else if ((!w->anim_ok || (!w->seen_playing && now - w->start > 1.0)) && w->still_since >= 0 && now - w->still_since >= 0.15 &&
+		         std::hypot(p[0] - w->p0[0], p[2] - w->p0[2]) > 0.5f)
+			over = true; // (fallback: stopped 0.15 s after walking)
+		if (over) {
+			w->end = now;
+			float face = 0;
+			if (FaceAngle(w->b, &face)) FaceWrite(face, true, &w->face), w->faced = true; // (brcam) on the zero's own frame
+			g_cd_done = now; // the zero: "¡LUCHA!", the strong bell and our fog's dissolving start on it (Draw)
+			w->state  = 2;
+		} else if (now > g_cd_end.load() - 0.10) {
+			g_cd_end = now + 0.25; // (still walking at the estimated end: the "1" held)
+		}
+	}
+	if (here) std::memcpy(w->last, p, sizeof(p));
+	if (w->state.load() <= 1 && now - w->fire > 15.0) w->state = 3;
+	if (w->state.load() <= 1 && !Inv::Post([w] { FogWatchStep(w); })) w->state = 3;
+}
+// The fog crossed for the player, and watched until the walk ends (the Boss Rush's fog still over the screen: the
+// travel is still running). true: the game's crossing ran (the player walked in). *face: the turn / camera write made on
+// the walk's last frame. Logged with its times.
+bool CrossFog(int b, FaceOut* face) {
+	using namespace std::chrono_literals;
+	const FogDoor* d = FogOf(b);
+	if (d == nullptr) return false;
+	static constexpr uint8_t kAnimPlaying[16] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x8b, 0x47, 0x38, 0x48, 0x89, 0xfb, 0x48, 0x8b, 0x78};
+	uint8_t                  code[sizeof(kAnimPlaying)] {};
+	const bool               anim_ok = Gr(kEb + 0x334440, code, sizeof(code)) && std::memcmp(code, kAnimPlaying, sizeof(code)) == 0;
+	const auto               t0      = std::chrono::steady_clock::now();
+	const auto sec = [&] { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() / 1000.0; };
+	// The record may come a little after the player (Old Monk's door is registered by DoorRegist, a LuaCall): 5 s.
+	std::shared_ptr<FogFire> out;
+	auto                     w = std::make_shared<FogWatch>();
+	w->b       = b;
+	w->est     = g_walk_est;
+	w->anim_ok = anim_ok;
+	for (int i = 0; i < 10; i++) {
+		out = std::make_shared<FogFire>(); // (outlives a late job)
+		const int region = d->region;
+		// the fire and, in the same game-thread job, the watcher's first step (its frame count starts on the fire's frame)
+		if (!Inv::Post([out, region, w] {
+			    FogFireJob(out, region, true);
+			    if (out->done.load() == 1 && out->id >= 0 && out->called > 0) {
+				    w->before = out->walk_before;
+				    w->fire   = Anim::Now();
+				    FogWatchStep(w);
+			    }
+		    }))
+			out->done = -1;
+		for (int k = 0; k < 30 && out->done.load() == 0; k++) std::this_thread::sleep_for(100ms);
+		if (out->done.load() != 1 || out->id >= 0) break;
+		std::this_thread::sleep_for(400ms);
+	}
+	std::printf("[bossrush] %s: atravesar la niebla (accion del juego, region %d): %s; evento %d \"%s\" (%d registrado(s)), FUN_0021f120 llamo %d funcion(es) a los %.1f s; IA del jefe %d\n",
+	            kBosses[b].name, d->region,
+	            out->done.load() != 1 ? "FALLO (juego no listo o bytes distintos)" : out->id < 0 ? "NO registrada por el guion del mapa" : "disparada", out->id,
+	            out->name, out->found, out->called, sec(), BossLogic(b));
+	std::fflush(stdout);
+	if (out->done.load() != 1 || out->id < 0 || out->called <= 0) return false;
+	for (int i = 0; i < 170 && w->state.load() <= 1; i++) std::this_thread::sleep_for(100ms); // (the watcher gives up at 15 s)
+	const int st = w->state.load();
+	if (st == 2 && w->faced) *face = w->face;
+	if (st != 2) { // no walk seen (no countdown) / no end in 15 s (the zero now)
+		if (st == 3 && w->start > 0.0) g_cd_done = Anim::Now();
+		else g_cd_t0 = 0.0;
+	}
+	const double walk = st == 2 ? w->end - w->start : 0.0;
+	std::printf("[bossrush] %s: paseo por la niebla (fotogramas del juego, %d leidos): inicio a +%.0f ms del disparo (%s), duracion prevista %.0f ms; "
+	            "fin real a +%.0f ms (%s): paseo %.0f ms, desfase previsto-real %+.0f ms; CERO = ese fotograma; mirar al jefe %s; jugador a %.1f m del jefe en el MSB; IA del jefe %d\n",
+	            kBosses[b].name, w->frames, w->start > 0.0 ? (w->start - w->fire) * 1000.0 : -1.0,
+	            w->by_record ? ("registro OnChrAnimEnd " + std::to_string(w->rec_id) + ", animacion " + std::to_string(w->rec_anim)).c_str()
+	                         : w->start > 0.0 ? "por movimiento: sin registro del paseo" : "NO empezo",
+	            w->est * 1000.0, st == 2 ? (w->end - w->fire) * 1000.0 : -1.0,
+	            st == 2 ? (w->by_anim ? "animacion de evento terminada, FUN_00334440 de 1 a 0 (el OnChrAnimEnd del juego)" : "quieto 0.15 s (sin lectura de la animacion)")
+	                    : st == 3 ? "SIN fin en 15 s" : "watcher no ejecutado",
+	            walk * 1000.0, (w->est - walk) * 1000.0, w->faced ? "en ese mismo fotograma" : "NO hecho en el fotograma (se hace ahora)",
+	            [&] { float me[3] {}, y = 0; return Loader::DemonsSoulsWarp::PlayerPlace(me, &y) ? Dist3(me, kArenas[b].bp) : -1.0f; }(), BossLogic(b));
+	std::fflush(stdout);
+	if (st == 2 && w->by_record && w->by_anim) g_walk_est = std::clamp(walk, 1.0, 6.0); // (the same animation: the next one as long)
+	return w->start > 0.0;
 }
 void End(const char* why);
 void TravelFail(const Boss& boss, const std::string& why) { // (g_m NOT held) the fog lifts, the reason shown, back home
@@ -1152,8 +1304,9 @@ void TravelWorker(int b) {
 	if (FogOf(b) != nullptr) {
 		const bool at = PutAtFog(b);
 		std::this_thread::sleep_for(300ms);
-		crossed = at && CrossFog(b);
-		if (crossed) FaceBoss(b, "tras cruzar la niebla"); // (brcam)
+		FaceOut faced;
+		crossed = at && CrossFog(b, &faced);
+		if (crossed) FaceBoss(b, "tras cruzar la niebla", &faced); // (brcam) (brsync) its first write on the walk's last frame
 	}
 	if (allant && !crossed) { // (bossrush-allant) the lower Nexus is long: the player put 10 m from him, facing him (the warp request)
 		float dx = me[0] - bpos[0], dz = me[2] - bpos[2];
@@ -1212,6 +1365,8 @@ void Enter(int boss) { // boss: -1 the sandbox only (=1) or all defeated in orde
 	g_won     = 0;
 	g_chain   = boss < 0; // (brpos1) one boss chosen: only that one; the next only with "all in order"
 	g_fight   = -1;
+	g_cd_t0   = 0.0; // (brsync) no zero of an earlier rush (Draw opens the fog on it)
+	g_cd_done = 0.0;
 	g_rush_id++;          // (brpos1) Tick's flag snapshot of an earlier rush is not this one's base
 	Say(I18n::T("Copia de seguridad de tu partida..."));
 	std::thread([boss] {
@@ -1383,6 +1538,20 @@ void ReturnWorker(std::string why) {
 	            now.map, e.map, d_flags, d_boss, d_flags2, now.souls, e.souls, now.form, e.form, now.items, e.items, same_t ? "iguales" : "DISTINTAS",
 	            same_b ? "igual" : "DISTINTA", e.place && now.place ? dist : -1.0f);
 	std::fflush(stdout);
+	if (d_flags != 0 || d_flags2 != 0) { // (brsync) which ones (bit number = event flag below 0x8d0 * 8; zona: from 0x2b1c)
+		const auto list = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+			std::string out;
+			int         n = 0;
+			for (size_t i = 0; i < std::min(a.size(), b.size()); i++)
+				for (int k = 0; k < 8; k++)
+					if (((a[i] ^ b[i]) >> k) & 1) {
+						if (n++ < 24) out += " " + std::to_string(i * 8 + k) + ":" + std::to_string((a[i] >> k) & 1) + "->" + std::to_string((b[i] >> k) & 1);
+					}
+			return n > 24 ? out + " ..." : out;
+		};
+		std::printf("[bossrush] comprobacion: banderas distintas (bit: entrada->ahora):%s; zona 0x2b1c:%s\n", list(e.flags, now.flags).c_str(), list(e.flags2, now.flags2).c_str());
+		std::fflush(stdout);
+	}
 	if (now.map != e.map) return fail("otro mapa");
 	if (d_boss != 0 || d_flags > 16) return fail("banderas de evento distintas");
 	if (now.souls != e.souls || now.form != e.form) return fail("almas o forma distintas");
@@ -2121,8 +2290,8 @@ bool DrawCountdown(float width, float height, float unit, float tm, double now) 
 	if (done > 0.0) {
 		if (zero_at == 0.0) {
 			zero_at = now;
-			std::printf("[bossrush] cuenta atras: CERO a los %.2f s del inicio (cuenta en %.2f de 1.00 al llegar el final real: desfase del cero %+.0f ms)\n", now - t0, p,
-			            -(1.0 - p) * (done - t0) * 1000.0);
+			std::printf("[bossrush] cuenta atras: CERO dibujado a los %.2f s del inicio del paseo, a %+.0f ms del fin real (cuenta en %.2f de 1.00 al llegar el fin: %+.0f ms de la cuenta)\n",
+			            now - t0, (now - done) * 1000.0, p, -(1.0 - p) * (done - t0) * 1000.0);
 			std::fflush(stdout);
 		}
 		p = 1.0f;
@@ -2197,7 +2366,11 @@ void Draw(float width, float height) {
 	last_p    = p;
 	last_trav = trav;
 	bool       back   = false;
-	const bool target = FogTarget(&back) || (p == Phase::Active && now < hold_until);
+	// (brsync) the zero (the walk's last frame, CrossFog's watcher) opens the fog at once: "¡LUCHA!", the strong bell and
+	// the dissolving start together, with the player already inside and turned (not when the travel's thread ends)
+	const double cd_done   = g_cd_done.load();
+	const bool   zero_open = p == Phase::Active && cd_done > 0.0 && now >= cd_done;
+	const bool   target    = !zero_open && (FogTarget(&back) || (p == Phase::Active && now < hold_until));
 	const float dt    = static_cast<float>(std::clamp(now - fog_last, 0.0, 0.1));
 	fog_last          = now;
 	float a           = g_fog_alpha.load();
@@ -2211,7 +2384,10 @@ void Draw(float width, float height) {
 	}
 	if (target) fog_back = back;
 	std::lock_guard lock(g_m);
-	if (!target && fog_was) { // dissolving: why, if the travel failed (the panel is closed by then)
+	if (!target && fog_was && zero_open) { // (brsync)
+		std::printf("[bossrush] niebla: se disuelve en el CERO, a %+.0f ms del fin real del paseo (fotograma del juego)\n", (now - cd_done) * 1000.0);
+		std::fflush(stdout);
+	} else if (!target && fog_was) { // dissolving: why, if the travel failed (the panel is closed by then)
 		std::printf("[bossrush] niebla: fuera (%s)\n", g_status.c_str());
 		std::fflush(stdout);
 		const std::string fight = I18n::T("Lucha contra: ");
