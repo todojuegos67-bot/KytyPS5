@@ -1108,6 +1108,34 @@ size_t RangesOf(const char* const* labels, size_t label_count, uint64_t* out, si
 	return s.seq.load(std::memory_order_relaxed) == s1 ? n : SIZE_MAX;
 }
 
+size_t AllRanges(uint64_t* begins, uint64_t* ends, size_t max, char (*names)[17], size_t max_names, size_t* names_out) noexcept {
+	if (names_out != nullptr) *names_out = 0;
+	if (!Enabled() || begins == nullptr || ends == nullptr || names == nullptr) return SIZE_MAX;
+	const int cur = g_current.load(std::memory_order_acquire);
+	if (cur < 0) return SIZE_MAX;
+	const auto&    s  = g_snap[cur];
+	const uint32_t s1 = s.seq.load(std::memory_order_acquire);
+	if ((s1 & 1u) != 0) return SIZE_MAX;
+	const uint32_t count = std::min<uint32_t>(s.labels.load(std::memory_order_relaxed), MaxLabels);
+	const uint32_t cnt   = std::min<uint32_t>(s.count.load(std::memory_order_relaxed), MaxRanges);
+	size_t         nn    = 0;
+	for (uint32_t i = 0; i < count && i < max_names; i++, nn++) {
+		const uint64_t words[2] = {s.name[i][0].load(std::memory_order_relaxed), s.name[i][1].load(std::memory_order_relaxed)};
+		std::memcpy(names[i], words, 16);
+		names[i][16] = 0;
+	}
+	size_t n = 0;
+	for (uint32_t i = 0; i < cnt && n < max; i++) {
+		begins[n] = s.begin[i].load(std::memory_order_relaxed);
+		ends[n]   = s.end[i].load(std::memory_order_relaxed);
+		n++;
+	}
+	std::atomic_thread_fence(std::memory_order_acquire);
+	if (s.seq.load(std::memory_order_relaxed) != s1) return SIZE_MAX;
+	if (names_out != nullptr) *names_out = nn;
+	return n;
+}
+
 bool LabelAt(uint64_t address, char* out, size_t out_size) noexcept {
 	if (out == nullptr || out_size == 0) return false;
 	out[0] = 0;

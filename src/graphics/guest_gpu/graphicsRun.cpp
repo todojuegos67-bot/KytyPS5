@@ -92,6 +92,7 @@
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
 #include "local/parpadeo8.h" // (parpadeo8, w21: el tick del ultimo cull para 0xa1f290)
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2 v13: g_guest_consumed)
+#include "local/censo-coh.h"     // (censo-coh: fotogramas traducidos)
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "vulkan-recording.h"
 #endif
@@ -545,6 +546,7 @@ void GuestGpu::Done() {
 		}
 		WaitForIdle();
 		FrameNativo2::g_guest_consumed.fetch_add(1, std::memory_order_acq_rel); // (FRAME-NATIVO2 v13: sin tuberia, todo traducido)
+		if (::CensoCoh::On()) ::CensoCoh::g_frame.fetch_add(1, std::memory_order_relaxed); // (censo-coh)
 	}
 	m_graphics_done = true;
 	m_done_num++;
@@ -1701,6 +1703,7 @@ bool GuestGpu::Process(Submission& submission) {
 		++m_done_num;
 		++m_consumed_frame;
 		FrameNativo2::g_guest_consumed.fetch_add(1, std::memory_order_acq_rel); // (FRAME-NATIVO2 v13: fotograma traducido)
+		if (::CensoCoh::On()) ::CensoCoh::g_frame.fetch_add(1, std::memory_order_relaxed); // (censo-coh)
 		m_idle.SignalAll();
 		if (Serie1::Mode() != 0) ++Serie1::g_c.frames; // (serie1; the GPU thread's, as every Serie1 counter)
 		if (ParQueues::On()) m_work_available.SignalAll(); // (par1: the ACB thread waits for the next frame's)

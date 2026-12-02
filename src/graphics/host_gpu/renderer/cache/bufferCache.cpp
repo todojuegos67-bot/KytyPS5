@@ -1,6 +1,7 @@
 #include "local/faltas-reciclado.h" // (sync3)
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "local/envio1.h"
+#include "local/censo-coh.h" // (censo-coh) KYTY_CENSO_COH: censo de coherencia por asignador del juego
 #include "gpu-residency.h"
 #include "lane-sync.h"
 #include "slow-log.h"
@@ -3938,6 +3939,15 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 // The CPU-dirty pages of a mapped range copied into the buffer (the written ones then GPU-owned).
 void BufferCache::UploadDirtyRanges(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written) {
 	const Envio1::Scope envio1_dirty(Envio1::Dirty); // (envio1)
+	// (censo-coh) Apagado: una carga relajada. Encendido: ns del hilo de render por etiqueta y el tick de esta subida.
+	const bool            censo = ::CensoCoh::On();
+	const CensoCoh::Timer censo_timer(vaddr, censo && GuestGpu::IsGpuThread());
+	uint64_t              censo_tick = 0;
+	if (censo) {
+		censo_tick = m_scheduler.CurrentTick();
+		::CensoCoh::SetKnownTick(m_scheduler.GetMasterSemaphore().KnownGpuTick());
+		::CensoCoh::Add(vaddr, ::CensoCoh::SubidaLlamadas, 1);
+	}
 	// Reused per thread: the memory tracker refuses a nested upload (CheckNotInUploadCallback).
 	thread_local std::vector<vk::BufferCopy> copies;
 	copies.clear();
@@ -3972,6 +3982,7 @@ void BufferCache::UploadDirtyRanges(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
+		    if (censo) ::CensoCoh::Upload(address, bytes, censo_tick); // (censo-coh)
 		    // A run over consecutive mappings (the game maps its heaps a few hundred KiB at a time) in a copy per
 		    // mapping: each has a backing pointer of its own, so the upload worker reads them and takes their write
 		    // protections (UploadCopies); one copy over a boundary had none, and all of the upload's bytes were read and
@@ -4292,6 +4303,8 @@ void BufferCache::EnsureBdaReadable(std::span<const GuestRange> ranges) {
                (FrameNativo2::Nativo() && FrameNativo2::RoAll(page << PageTable::kPageBits, 1) &&
                 FrameNativo2::Find(page << PageTable::kPageBits, 1) >= 0); // (v13: leida por la entrada BDA del arena)
 	};
+	if (::CensoCoh::On())
+		for (const auto& range: ranges) ::CensoCoh::Add(range.address, ::CensoCoh::UsoBda, 1); // (censo-coh)
 	for (const auto& range: ranges) {
 		// (FRAME-NATIVO2 v5, COPIA) A range in an excluded arena: its pages are never protected again, so no write
 		// fault tells the tracker and a buffer already over them would keep old bytes. The range (up to 1 MiB) is taken
@@ -5348,6 +5361,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
 	const FrameNativo2::ObtainTimer fn2_obtain_timer; // (FRAME-NATIVO2 v13, =6: coste por uso; nada con otros modos)
+	if (::CensoCoh::On()) ::CensoCoh::Add(vaddr, ::CensoCoh::UsoVs, 1); // (censo-coh)
 	const Envio1::Scope envio1_obtain(Envio1::BufHit); // (envio1: the read-only rest; its serial parts nested below)
 	if (ArenaDueno::On()) ArenaDueno::OnGpuUse(vaddr, size, is_written); // (ARENA-DUENO: uso de la GPU por instancia duena)
 	// (MALLA-NATIVA, KYTY_MALLA_NATIVA=1) Un rango dentro de un bloque de malla (registrado en 0xaa06a0): su VkBuffer

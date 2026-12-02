@@ -25,6 +25,7 @@
 // out and said. The patches are written before any guest thread runs.
 #include "local/faltas-reciclado.h" // (faltas3)
 #include "local/reserva-barata.h"   // (cpu5) KYTY_RESERVA_BARATA
+#include "local/censo-coh.h"       // (censo-coh) KYTY_CENSO_COH
 #include "loader/demonsSoulsWriteAudit.h"
 
 #include "common/abi.h"
@@ -3391,6 +3392,11 @@ void Thread() {
 				return DemonsSoulsMemMap::RangesOf(l, n, out, max);
 			});
 			PrintFrameNativoLine(totals, now);
+			// (censo-coh, KYTY_CENSO_COH=1) Mapa de etiquetas del juego y la linea [censo-coh].
+			::CensoCoh::Refresh([](uint64_t* b, uint64_t* e, size_t max, char (*names)[17], size_t max_names, size_t* nn) {
+				return DemonsSoulsMemMap::AllRanges(b, e, max, names, max_names, nn);
+			});
+			::CensoCoh::Report(seconds);
 			std::fflush(stdout);
 			before    = totals;
 			last_line = now;

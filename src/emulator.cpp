@@ -1,4 +1,5 @@
 #include "local/pocas-cpus.h" // (pocas-cpus)
+#include "local/censo-coh.h"  // (censo-coh)
 #include "libs/trophy.h"
 #include "emulator.h"
 
@@ -213,6 +214,7 @@ void Run(const RunOptions& options) {
 
 	PrintSystemInfo();
 	PocasCpus::ApplyDefaults(); // (pocas-cpus: 16 CPUs or fewer, before anything reads those switches)
+	CensoCoh::Init();           // (censo-coh: KYTY_CENSO_COH, leido aqui una vez)
 	LocalPlatform::ApplyGameCpus(); // (ds-pc-port47: before any worker thread starts)
 	LocalPlatform::StartCpuVieja(); // (cpu-vieja: KYTY_SIM_CPU_VIEJA=1 only)
 	LocalPlatform::AutoVcacheRenderCpus(); // (ds-perf-1031: before any worker thread starts)

@@ -13,6 +13,7 @@
 #include "local/prot-menos.h" // (PROT-MENOS) KYTY_PROT_MENOS: hot pages
 #include "local/bloques-chk-epoch.h" // (bloques-chk)
 #include "local/nativo-cubierto.h" // (CPUHEAP-SIN-VIGILAR) KYTY_CPUHEAP_SIN_VIGILAR
+#include "local/censo-coh.h"       // (censo-coh) KYTY_CENSO_COH: censo de coherencia por asignador del juego
 
 #include <algorithm>
 #include <atomic>
@@ -218,6 +219,18 @@ public:
 			if (ProtMenos::On()) NoteCpuWrite(start, end);
 		}
 		auto& bits = GetBits<source>();
+		if (::CensoCoh::On()) { // (censo-coh) antes de marcar: CPU-sucias por fallo/invalidacion, GPU escribe / devuelve
+			if constexpr (source == DirtySource::Cpu && enable) ::CensoCoh::CpuDirtyRun(m_cpu_addr, start, end, ::CensoCoh::DirtyFault);
+			if constexpr (source == DirtySource::Gpu) {
+				const RegionBits had(m_gpu_dirty, start, end);
+				if constexpr (enable) {
+					const size_t now_set = had.Count();
+					if (end - start > now_set) ::CensoCoh::GpuRun(m_cpu_addr, start, start + (end - start - now_set), ::CensoCoh::GpuEscribe);
+				} else {
+					::CensoCoh::GpuBits(m_cpu_addr, had, ::CensoCoh::GpuDevuelve);
+				}
+			}
+		}
 		[[maybe_unused]] bool gpu_new = false;
 		if constexpr (source == DirtySource::Gpu && enable) gpu_new = !bits.AllInRange(start, end); // (bloques-chk)
 		if constexpr (enable) {
@@ -259,6 +272,7 @@ public:
 	[[nodiscard]] bool MarkCpuDirtyKeepProtection(uint64_t vaddr, uint64_t size) {
 		const auto [start, end] = GetPageRange(vaddr, size);
 		if (m_gpu_dirty.AnyInRange(start, end)) return false;
+		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyRun(m_cpu_addr, start, end, ::CensoCoh::DirtyOtra); // (censo-coh)
 		m_cpu_dirty.SetRange(start, end);
 		m_cpu_epoch.fetch_add(1, std::memory_order_release);
 		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
@@ -280,6 +294,7 @@ public:
 			return;
 		}
 		if constexpr (source == DirtySource::Gpu && clear) {
+			if (::CensoCoh::On()) ::CensoCoh::GpuBits(m_cpu_addr, mask, ::CensoCoh::GpuDevuelve); // (censo-coh)
 			m_cpu_epoch.fetch_add(1, std::memory_order_release); // (as ChangeState's)
 			NoteVolatileClean();
 			UpdateGpuProtection<false>();
@@ -310,6 +325,7 @@ public:
 		const RegionBits add(clean, start, end);
 		if (add.None()) return 0;
 		const size_t pages = add.Count();
+		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyOtra); // (censo-coh)
 		m_cpu_dirty ^= add; // (disjoint: an OR)
 		m_cpu_epoch.fetch_add(1, std::memory_order_release);
 		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
@@ -353,6 +369,7 @@ public:
 		m_nowatch.Set(start);
 		m_has_nowatch.store(true, std::memory_order_relaxed);
 		if (!m_cpu_dirty.Get(start)) {
+			if (::CensoCoh::On()) ::CensoCoh::CpuDirtyRun(m_cpu_addr, start, start + 1, ::CensoCoh::DirtyFault); // (censo-coh: su fallo)
 			m_cpu_dirty.Set(start);
 			m_cpu_epoch.fetch_add(1, std::memory_order_release);
 			m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
@@ -369,6 +386,7 @@ public:
 		clean &= ~m_cpu_dirty;
 		const RegionBits add(clean, start, end);
 		if (add.None()) return 0;
+		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyAnuncio); // (censo-coh)
 		m_cpu_dirty ^= add; // (disjoint: an OR)
 		m_cpu_epoch.fetch_add(1, std::memory_order_release);
 		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
@@ -400,6 +418,7 @@ public:
 		RegionBits add = mask & ~m_gpu_dirty;
 		add &= ~m_cpu_dirty;
 		if (!add.None()) {
+			if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyOtra); // (censo-coh)
 			m_cpu_dirty ^= add;
 			m_cpu_epoch.fetch_add(1, std::memory_order_release);
 			m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
@@ -461,6 +480,7 @@ public:
 		}
 		const size_t pages = add.Count();
 		ProtMenos::g_recheck_hit.fetch_add(pages, std::memory_order_relaxed);
+		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyOtra); // (censo-coh)
 		m_cpu_dirty ^= add; // (disjoint: an OR)
 		m_cpu_epoch.fetch_add(1, std::memory_order_release);
 		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
@@ -501,6 +521,7 @@ public:
 		RegionBits dirty = add & ~m_gpu_dirty;
 		dirty &= ~m_cpu_dirty;
 		if (!dirty.None()) {
+			if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, dirty, ::CensoCoh::DirtyOtra); // (censo-coh)
 			m_cpu_dirty ^= dirty;
 			m_cpu_epoch.fetch_add(1, std::memory_order_release);
 			m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
@@ -599,6 +620,7 @@ public:
 		size_t pages = 0;
 		if (!add.None()) {
 			pages = add.Count();
+			if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyOtra); // (censo-coh)
 			m_cpu_dirty ^= add; // (disjoint: an OR)
 			m_cpu_epoch.fetch_add(1, std::memory_order_release);
 			m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
@@ -814,6 +836,7 @@ private:
 		RegionBits late;
 		for (const auto [first, last]: still) TakeHotWritten(first, last, still, late);
 		if (late.None()) return 0;
+		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, late, ::CensoCoh::DirtyOtra); // (censo-coh)
 		m_cpu_dirty ^= late; // (disjoint: an OR)
 		m_cpu_epoch.fetch_add(1, std::memory_order_release);
 		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
