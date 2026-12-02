@@ -47,6 +47,12 @@ engine (BPE). Hashes are the emulator's shader hashes; 1.05 recompiled nearly ev
   but hitches (max 48 ms) in 2 of 5 windows; all four together render -3.46, frame -3.31, p99 -1.68, 0 frames > 33 ms ->
   all four default on (KYTY_NUCLEO_MIN default 8). Dead ends (12-02): per-thread memo of no-watch bits (AnyNoWatch)
   -0.03 ms and p99 +0.79; evicting never-bound precreated pipelines freed ~10 MiB (6 of 1344 at 16 GB).
+- Standing-spot hitches (12-02, log 20261202-214457-229, 12 threads): 34-39 ms frames in 3 of ~180 windows, render CPU
+  flat; there a game job thread waits 19-25 ms for the culling-bits readback (0xa1f290 settle, [parpadeo6] max; <9 ms in
+  every other window), the render thread idles and flip->present rises ~17 ms (one frame) for 8-15 frames: the GPU runs
+  a frame late, not the swapchain (present mode IMMEDIATE, presenter queue 1 deep). Next: KYTY_GPU_TIEMPO=1 ([gpu-pico])
+  + KYTY_ESPERAS=25 + NUCLEO A/B (tools/cmd/PICOS-AB.cmd). Per-draw PolicyBeforeUse cache not built: its whole cost is
+  ~3 % of render busy and the AnyNoWatch memo (same idea) measured -0.03 ms, p99 +0.79.
 - Deferred releases after a readback: the waiting game thread applies its window from the end (KYTY_APLICAR_REVES,
   default on 12-02) while the release thread goes from the start: game wait 97 -> 67 us per readback in every window.
 - Guest patches that paid: compute barriers between dispatches omitted +12.7%, memmove fast path +5%, job-worker spin

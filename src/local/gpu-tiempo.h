@@ -36,6 +36,9 @@ namespace GpuTiempo {
 [[nodiscard]] inline bool On() {
 	static const bool on = [] {
 		const char* g = std::getenv("KYTY_GPU_TIEMPO");
+		// (picos-gpu, 12-02) KYTY_GPU_TIEMPO=1 lo enciende solo, sin KYTY_TECHO (sin sus censos): para ver si los picos
+		// del sitio fijo son fotogramas en que la GPU va al limite.
+		if (g != nullptr && g[0] == '1' && g[1] == '\0') return true;
 		return Techo::On() && !(g != nullptr && g[0] == '0' && g[1] == '\0');
 	}();
 	return on;
@@ -72,6 +75,7 @@ struct Slot {
 	std::atomic<uint32_t> next {0};
 	std::atomic<uint32_t> busy {0}; // aun por leer
 	uint64_t              frame = 0;
+	int64_t               open_unix_ms = 0; // (picos-gpu) reloj de pared al abrirse (el flip que lo empieza)
 	Record                rec[Records];
 };
 struct State {
@@ -91,6 +95,8 @@ struct State {
 	std::vector<double> busy_ms;
 	double sum_span = 0, sum_group[Groups] {};
 	uint64_t frames_read = 0;
+	// (picos-gpu) la ventana: fotogramas con GPU ocupada >= 16.7 / >= 20 ms, lineas [gpu-pico] dadas
+	uint64_t over17 = 0, over20 = 0, pico_lines = 0;
 };
 inline State* g_s = nullptr;
 
@@ -281,6 +287,21 @@ inline bool ReadSlot(uint32_t si) {
 		span = static_cast<double>(hi - lo) * g_s->period / 1e6;
 	}
 	g_s->busy_ms.push_back(busy);
+	// (picos-gpu) Un fotograma con la GPU ocupada 20 ms o mas: su linea (hasta 20 por ventana de 5 s), con el reloj de pared
+	// del flip que lo abrio (su "SLOW Frame" sale al acabar: unix_ms ~ este + lo que duro), lo abarcado y los grupos.
+	if (busy >= 16.7) ++g_s->over17;
+	if (busy >= 20.0) {
+		++g_s->over20;
+		if (g_s->pico_lines++ < 20) {
+			std::printf("[gpu-pico] fotograma %llu (abierto en unix_ms=%lld): GPU ocupada %.2f ms, abarcado %.2f ms, buffers %zu |",
+			            static_cast<unsigned long long>(slot.frame), static_cast<long long>(slot.open_unix_ms), busy, span,
+			            spans.size());
+			for (uint32_t k = 0; k < Groups; ++k)
+				if (group_ticks[k] * g_s->period / 1e6 >= 0.05) std::printf(" %s %.2f;", kGroupName[k], group_ticks[k] * g_s->period / 1e6);
+			std::printf("\n");
+			std::fflush(stdout);
+		}
+	}
 	g_s->sum_span += span;
 	for (uint32_t k = 0; k < Groups; ++k) g_s->sum_group[k] += group_ticks[k] * g_s->period / 1e6;
 	++g_s->frames_read;
@@ -312,7 +333,8 @@ inline void Flip(int64_t flip_ns, int64_t idle_ns_total) {
 	const uint64_t f  = s.frame.load(std::memory_order_relaxed) + 1;
 	Slot&          ns = s.slots[f % NSlots];
 	if (ns.busy.load(std::memory_order_acquire) == 0) {
-		ns.frame = f;
+		ns.frame        = f;
+		ns.open_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 		ns.busy.store(1, std::memory_order_release);
 	}
 	s.frame.store(f, std::memory_order_release);
@@ -350,10 +372,12 @@ inline void Flip(int64_t flip_ns, int64_t idle_ns_total) {
 		if (s.sum_group[k] / m >= 0.005)
 			at += std::snprintf(groups + at, sizeof(groups) - at, " %s %.2f;", kGroupName[k], s.sum_group[k] / m);
 	groups[at] = '\0';
-	std::printf("[gpu-tiempo] fot %.2f ms (%.0f fot, %.0f leidos) | GPU ocupada media %.2f p50 %.2f p95 %.2f ms/fot | GPU ociosa "
+	std::printf("[gpu-tiempo] fot %.2f ms (%.0f fot, %.0f leidos) | GPU ocupada media %.2f p50 %.2f p95 %.2f max %.2f ms/fot "
+	            "(>=16.7 ms: %llu, >=20 ms: %llu) | GPU ociosa "
 	            "%.2f ms/fot | abarcado %.2f | render ocupado %.2f -> GPU/render %.2f, holgura GPU %.2f ms | por grupo (ms/fot "
 	            "GPU):%s | sin_hueco %llu sin_registro %llu lleno %llu perdidos %llu tarde %llu | coste %.3f ms/fot\n",
-	            frame, n, m, mean, p50, p95, std::max(0.0, frame - mean), s.sum_span / m, render, render > 0 ? mean / render : 0.0,
+	            frame, n, m, mean, p50, p95, v.back(), (unsigned long long)s.over17, (unsigned long long)s.over20,
+	            std::max(0.0, frame - mean), s.sum_span / m, render, render > 0 ? mean / render : 0.0,
 	            render - mean, groups, (unsigned long long)s.no_slot.exchange(0), (unsigned long long)s.no_rec.exchange(0),
 	            (unsigned long long)s.full.exchange(0), (unsigned long long)s.lost.exchange(0),
 	            (unsigned long long)s.late.exchange(0), static_cast<double>(s.cost_ns.exchange(0)) / 1e6 / n);
@@ -362,6 +386,7 @@ inline void Flip(int64_t flip_ns, int64_t idle_ns_total) {
 	s.sum_span = 0;
 	for (double& g: s.sum_group) g = 0;
 	s.frames_read = 0;
+	s.over17 = s.over20 = s.pico_lines = 0;
 	last_t = flip_ns, last_idle = idle_ns_total, frames = 0;
 }
 
