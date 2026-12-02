@@ -1967,6 +1967,16 @@ inline bool Listen(Server* srv, std::atomic<bool>* stop, std::string* error, int
 //   up:   "DSR\x01" + token              (hello, every few seconds: this endpoint is that account)
 //   up:   "DSR\x02" + u64 dst account + payload
 //   down: "DSR\x02" + u64 src account + payload
+// (voz1) Voice chat between the players of the same game session (the port's own: the game has none; its eboot imports
+// no libSceVoice / libSceAudioIn). A voice endpoint is a socket of its own (not the game's), registered apart:
+//   up:   "DSR\x04" + u32 client ms + token     (voice hello, every 2 s while the voice chat is on)
+//   down: "DSR\x04" + u32 client ms (echo: the RTT) + u8 n + n * (u64 account + u8 len + name)   (who shares a session
+//         with me, JOINED both, and has the voice on: the only ones my voice goes to)
+//   up:   "DSR\x05"                             (voice off: this endpoint is forgotten at once)
+//   up:   "DSR\x03" + frame                     (one 20 ms voice frame; at most 600 bytes, 60 per second)
+//   down: "DSR\x03" + u64 src account + frame   (to each of those players' voice endpoints)
+// The server keeps no audio: a frame is forwarded and forgotten. Old servers ignore 3/4/5 (no answer to the hello: the
+// client knows there is no voice); old clients never register a voice endpoint, so they never get a voice frame.
 inline bool Relay(Server* srv, std::atomic<bool>* stop, std::string* error, int port) {
 #if defined(_WIN32)
 	{ WSADATA wsa {}; WSAStartup(MAKEWORD(2, 2), &wsa); } // (online8) this thread may run before the TCP ones start Winsock
@@ -1984,6 +1994,16 @@ inline bool Relay(Server* srv, std::atomic<bool>* stop, std::string* error, int 
 	std::vector<char> buf(65536 + 16);
 	long long         forwarded = 0, dropped = 0;
 	double            last_log  = Now();
+	struct VoiceEnd { // (voz1)
+		sockaddr_in           addr {};
+		double                seen = 0;     // last hello
+		std::vector<uint64_t> peers;        // the players it talks to (refreshed at each hello)
+		double                bucket_t = 0; // rate limit: 60 frames a second, a burst of 30
+		double                bucket   = 30;
+	};
+	std::map<uint64_t, VoiceEnd> voice;      // account -> its voice endpoint
+	std::map<uint64_t, uint64_t> voice_who;  // endpoint key -> account
+	long long                    voice_fwd = 0, voice_drop = 0;
 	while (!stop->load()) {
 		fd_set rs;
 		FD_ZERO(&rs);
@@ -2005,6 +2025,82 @@ inline bool Relay(Server* srv, std::atomic<bool>* stop, std::string* error, int 
 			srv->psn.seen[it->second] = Now();
 			char ack[4] = {'D', 'S', 'R', 1};
 			sendto(s, ack, 4, 0, reinterpret_cast<sockaddr*>(&from), sizeof(from));
+		} else if (buf[3] == 4 && n > 8) { // (voz1) voice hello: who I may talk to
+			const std::string token(buf.data() + 8, static_cast<size_t>(n - 8));
+			std::string       me;
+			std::vector<std::pair<uint64_t, std::string>> peers;
+			{
+				std::lock_guard lock(srv->store.m);
+				auto it = srv->psn.tokens.find(token);
+				if (it == srv->psn.tokens.end()) continue;
+				me = it->second;
+				for (auto& [sid, ses]: srv->psn.sessions) {
+					J* pl = Server::Players(ses);
+					if (pl == nullptr) continue;
+					bool in = false;
+					for (const auto& m: pl->a) in = in || (m.Get("accountId")->AsStr() == me && m.Get("joinState")->AsStr() == "JOINED");
+					if (!in) continue;
+					for (const auto& m: pl->a) {
+						const std::string id = m.Get("accountId")->AsStr();
+						if (id == me || m.Get("joinState")->AsStr() != "JOINED") continue;
+						const uint64_t a = std::strtoull(id.c_str(), nullptr, 10);
+						bool           have = false;
+						for (const auto& p: peers) have = have || p.first == a;
+						if (!have && a != 0) peers.emplace_back(a, srv->psn.names.count(id) ? srv->psn.names[id] : id);
+					}
+				}
+			}
+			const uint64_t acc = std::strtoull(me.c_str(), nullptr, 10);
+			auto&          v   = voice[acc];
+			if (v.seen != 0 && key(v.addr) != key(from)) voice_who.erase(key(v.addr));
+			v.addr = from;
+			v.seen = Now();
+			voice_who[key(from)] = acc;
+			v.peers.clear();
+			std::string out("DSR\x04", 4);
+			out.append(buf.data() + 4, 4); // the client's clock, back (its RTT)
+			std::string list;
+			uint8_t     count = 0;
+			for (const auto& [a, name]: peers) {
+				auto pv = voice.find(a);
+				if (pv == voice.end() || Now() - pv->second.seen > 6) continue; // its voice is off (or an old client)
+				v.peers.push_back(a);
+				if (count == 255) continue;
+				count++;
+				list.append(reinterpret_cast<const char*>(&a), 8);
+				const std::string nm = name.substr(0, 40);
+				list.push_back(static_cast<char>(nm.size()));
+				list += nm;
+			}
+			out.push_back(static_cast<char>(count));
+			out += list;
+			sendto(s, out.data(), static_cast<int>(out.size()), 0, reinterpret_cast<sockaddr*>(&from), sizeof(from));
+		} else if (buf[3] == 5) { // (voz1) voice off
+			if (auto w = voice_who.find(key(from)); w != voice_who.end()) {
+				voice.erase(w->second);
+				voice_who.erase(w);
+			}
+		} else if (buf[3] == 3 && n > 4 && n <= 600) { // (voz1) a voice frame: to the players it shares a session with
+			auto w = voice_who.find(key(from));
+			if (w == voice_who.end()) { voice_drop++; continue; }
+			auto& v = voice[w->second];
+			const double t  = Now();
+			const double mt = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); // (Now() is whole seconds)
+			v.bucket        = std::min(30.0, v.bucket + (mt - v.bucket_t) * 60.0);
+			v.bucket_t      = mt;
+			if (v.bucket < 1.0 || t - v.seen > 6) { voice_drop++; continue; }
+			v.bucket -= 1.0;
+			std::string out("DSR\x03", 4);
+			out.append(reinterpret_cast<const char*>(&w->second), 8);
+			out.append(buf.data() + 4, static_cast<size_t>(n - 4));
+			for (const uint64_t p: v.peers) {
+				auto pv = voice.find(p);
+				if (pv == voice.end() || t - pv->second.seen > 6) continue;
+				// both ways: the listener must list me too (it shares my session and its voice is on)
+				if (std::find(pv->second.peers.begin(), pv->second.peers.end(), w->second) == pv->second.peers.end()) continue;
+				sendto(s, out.data(), static_cast<int>(out.size()), 0, reinterpret_cast<sockaddr*>(&pv->second.addr), sizeof(pv->second.addr));
+				voice_fwd++;
+			}
 		} else if (buf[3] == 2 && n >= 12) {
 			auto src = who.find(key(from));
 			uint64_t dst = 0;
@@ -2015,9 +2111,11 @@ inline bool Relay(Server* srv, std::atomic<bool>* stop, std::string* error, int 
 			sendto(s, buf.data(), n, 0, reinterpret_cast<sockaddr*>(&to->second), sizeof(to->second));
 			forwarded++;
 		}
-		if (Now() - last_log > 60 && (forwarded || dropped)) {
-			srv->Log("relay: " + std::to_string(forwarded) + " paquetes reenviados, " + std::to_string(dropped) + " descartados (destino sin conectar)");
-			forwarded = dropped = 0;
+		if (Now() - last_log > 60 && (forwarded || dropped || voice_fwd || voice_drop)) {
+			if (forwarded || dropped) srv->Log("relay: " + std::to_string(forwarded) + " paquetes reenviados, " + std::to_string(dropped) + " descartados (destino sin conectar)");
+			if (voice_fwd || voice_drop) // (voz1) counts only: no audio is kept
+				srv->Log("voz: " + std::to_string(voice_fwd) + " paquetes de voz reenviados, " + std::to_string(voice_drop) + " descartados");
+			forwarded = dropped = voice_fwd = voice_drop = 0;
 			last_log = Now();
 		}
 	}

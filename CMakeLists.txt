@@ -1552,6 +1552,8 @@ if (KYTY_DS_PORT AND WIN32)
 		"${KYTY_SOURCE_DIR}/port/ds-online.cpp"
 		"${KYTY_SOURCE_DIR}/port/ds-online.h"
 		"${KYTY_SOURCE_DIR}/port/ds-online-core.inc"
+		"${KYTY_SOURCE_DIR}/port/ds-voz.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-voz.h"
 		"${KYTY_SOURCE_DIR}/port/ds-telemetria.cpp"
 		"${KYTY_SOURCE_DIR}/port/ds-telemetria.h"
 		"${KYTY_SOURCE_DIR}/port/ds-precompile.h"
@@ -1571,7 +1573,7 @@ if (KYTY_DS_PORT AND WIN32)
 	endif()
 	if (KYTY_CLANG_CL)
 		set_source_files_properties("${KYTY_SOURCE_DIR}/port/ds-main.cpp" "${KYTY_SOURCE_DIR}/port/ds-menu.cpp"
-			"${KYTY_SOURCE_DIR}/port/ds-settings.cpp" "${KYTY_SOURCE_DIR}/port/ds-update.cpp" "${KYTY_SOURCE_DIR}/port/ds-precompile.cpp" "${KYTY_SOURCE_DIR}/port/ds-steam.cpp" "${KYTY_SOURCE_DIR}/port/ds-i18n.cpp" "${KYTY_SOURCE_DIR}/port/ds-resume.cpp" "${KYTY_SOURCE_DIR}/port/ds-online.cpp" "${KYTY_SOURCE_DIR}/port/ds-telemetria.cpp" PROPERTIES COMPILE_FLAGS "-Wno-pragma-pack -Wno-deprecated-declarations -D_TIMESPEC_DEFINED")
+			"${KYTY_SOURCE_DIR}/port/ds-settings.cpp" "${KYTY_SOURCE_DIR}/port/ds-update.cpp" "${KYTY_SOURCE_DIR}/port/ds-precompile.cpp" "${KYTY_SOURCE_DIR}/port/ds-steam.cpp" "${KYTY_SOURCE_DIR}/port/ds-i18n.cpp" "${KYTY_SOURCE_DIR}/port/ds-resume.cpp" "${KYTY_SOURCE_DIR}/port/ds-online.cpp" "${KYTY_SOURCE_DIR}/port/ds-voz.cpp" "${KYTY_SOURCE_DIR}/port/ds-telemetria.cpp" PROPERTIES COMPILE_FLAGS "-Wno-pragma-pack -Wno-deprecated-declarations -D_TIMESPEC_DEFINED")
 	endif()
 	# (The icon by name from resources/.)
 	set_property(SOURCE "${KYTY_SOURCE_DIR}/port/ds-port.rc" APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/resources")

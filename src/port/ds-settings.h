@@ -274,6 +274,12 @@ struct Settings {
 	std::string online_password;
 	bool        online_pending = false; // (cuenta-auto) multijugador_cuenta_pendiente=1: name + password chosen at JUGAR, not created on the server yet (it did not answer): created in the background
 	bool        chat_translate = true; // (chat-tr) chat_traducir: the messages received, in the menu language
+	// (voz1) Chat de voz with the players of the same session (co-op / duel): 0 off, 1 push to talk (default), 2 open mic.
+	int         voice_mode   = 1;   // chat_voz
+	std::string voice_key    = "V"; // chat_voz_tecla: SDL key name for push to talk (pad: the mic button / START + Square)
+	int         voice_volume = 100; // chat_voz_volumen: 0-200 %
+	std::string voice_muted;        // chat_voz_silenciados: account names, comma separated
+	bool        voice_notice = false; // chat_voz_aviso_visto: the first-time notice was shown
 	bool        telemetry = true; // (telemetria1) telemetria_rendimiento: the anonymous performance summary of each session to our server (ds-telemetria.h)
 	std::string online_friends; // (chat1) multijugador_amigos: account names, comma separated
 	// [Avanzado]
