@@ -13,6 +13,8 @@
 #include "jit-arena.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <bit>
 #include <cstring>
 #include <map>
@@ -24,17 +26,23 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 // expressions become native code, shared reads execute once in their original
 // order, and no evaluator callback or IR lookup occurs during execution.
 struct LinearSrtPlan {
-	enum class Kind { Immediate, User, Base, Unary, Binary, Select, Read };
+	// (srt-compacto) 24 bytes a node, not 40: indices in 16 bits (a plan holds about MaxNodes nodes at most) and the kind
+	// in one byte. ~20K plans live all session (the prefetch keeps every program's: 231 MiB of nodes in the heap
+	// census of log 20261202-094727, the biggest C++ caller).
+	enum class Kind : uint8_t { Immediate, User, Base, Unary, Binary, Select, Read };
+	static constexpr uint32_t MaxNodes = 8192;
 	struct Node {
-		Kind                    kind      = Kind::Immediate;
-		ValueOpcode             op        = ValueOpcode::Void;
 		uint64_t                immediate = 0;
-		std::array<uint32_t, 5> args {};
+		ValueOpcode             op        = ValueOpcode::Void;
+		std::array<uint16_t, 5> args {};
+		Kind                    kind  = Kind::Immediate;
 		bool                    clean = false;
 	};
+	static_assert(MaxNodes + 65 * 3 <= UINT16_MAX); // (+ the nodes the depth-64 chain of open Adds can still push)
+	static_assert(sizeof(Node) == 24);
 	std::vector<Node>                                 nodes;
 	struct ReadGroup {
-		std::array<uint32_t, 16> indices {};
+		std::array<uint16_t, 16> indices {};
 		uint32_t                 count = 0;
 	};
 	std::vector<ReadGroup>                            read_groups;
@@ -108,6 +116,21 @@ struct LinearSrtPlan {
 	}
 };
 
+// (srt-compacto) KYTY_SRT_COMPACTO (default 1; =0 off): a plan's vectors cut to their size before its code is made
+// (the code points at its nodes: nothing moves them afterwards). The bytes it saves, with the 40-byte node of before,
+// for the [srt-compacto] line (BuildLinearSrtPlan).
+struct LinearSrtCompactStats {
+	static constexpr uint64_t OldNodeBytes = 40, OldGroupBytes = 68;
+	static inline std::atomic<uint64_t> plans {0}, before {0}, after {0};
+	static bool On() {
+		static const bool on = [] {
+			const char* value = std::getenv("KYTY_SRT_COMPACTO");
+			return value == nullptr || value[0] != '0';
+		}();
+		return on;
+	}
+};
+
 #if defined(__x86_64__) || defined(_M_X64)
 class LinearSrtCompiler {
 	const ResourcePlan&                              source;
@@ -118,6 +141,12 @@ class LinearSrtCompiler {
 	static constexpr uint32_t                        Invalid = UINT32_MAX;
 	using Kind                                               = LinearSrtPlan::Kind;
 	using Node                                               = LinearSrtPlan::Node;
+	// A node's index in the node's 16 bits: Add starts no node past MaxNodes and adds at most 3 at once (a carry pair, a
+	// bitfield pair, then itself), so an index stays far below 65536.
+	static uint16_t Index16(uint32_t index) {
+		EXIT_IF(index > UINT16_MAX);
+		return static_cast<uint16_t>(index);
+	}
 
 	bool SameArgument(uint32_t a, uint32_t b) const {
 		return a == b || (result.nodes[a].kind == Kind::Immediate &&
@@ -150,7 +179,7 @@ class LinearSrtCompiler {
 		for (uint32_t first = 0; first < result.nodes.size(); ++first) {
 			if (result.nodes[first].kind != Kind::Read) continue;
 			LinearSrtPlan::ReadGroup group {};
-			group.indices[group.count++] = first;
+			group.indices[group.count++] = static_cast<uint16_t>(first);
 			for (uint32_t next = first + 1; next < result.nodes.size() && group.count < 16;
 			     ++next) {
 				const auto& n = result.nodes[next];
@@ -161,7 +190,7 @@ class LinearSrtCompiler {
 				for (const auto arg: n.args)
 					dependent |= arg >= first && result.nodes[arg].kind != Kind::Immediate;
 				if (dependent) break;
-				group.indices[group.count++] = next;
+				group.indices[group.count++] = static_cast<uint16_t>(next);
 			}
 			if (group.count < 2) continue;
 			first = group.indices[group.count - 1];
@@ -281,8 +310,9 @@ private:
 	}
 
 	uint32_t Add(Value value, bool clean, unsigned depth = 0) {
-		if (depth > 64 || result.nodes.size() >= 8192) return Fail("size");
+		if (depth > 64 || result.nodes.size() >= LinearSrtPlan::MaxNodes) return Fail("size");
 		Node node;
+		std::array<uint32_t, 5> args {}; // (32-bit here: Invalid is checked before they go in the node)
 		node.clean       = clean;
 		const Inst* inst = nullptr;
 		if (value.IsImmediate()) {
@@ -353,8 +383,8 @@ private:
 						sum.kind    = Kind::Binary;
 						sum.op      = ValueOpcode::IAdd32;
 						sum.clean   = clean;
-						sum.args[0] = lhs;
-						sum.args[1] = rhs;
+						sum.args[0] = Index16(lhs);
+						sum.args[1] = Index16(rhs);
 						const uint32_t sum_index = result.nodes.size();
 						result.nodes.push_back(sum);
 						if (component.U32() == 0) return alias(sum_index);
@@ -362,8 +392,8 @@ private:
 						carry.kind    = Kind::Binary;
 						carry.op      = ValueOpcode::ULessThan32;
 						carry.clean   = clean;
-						carry.args[0] = sum_index;
-						carry.args[1] = lhs;
+						carry.args[0] = Index16(sum_index);
+						carry.args[1] = Index16(lhs);
 						const uint32_t carry_index = result.nodes.size();
 						result.nodes.push_back(carry);
 						return alias(carry_index);
@@ -377,7 +407,7 @@ private:
 						return Fail("composite extract u64");
 					node.kind      = Kind::Unary;
 					node.immediate = component.U32();
-					node.args[0]   = arg(0);
+					args[0]        = arg(0);
 					break;
 				}
                 case ValueOpcode::BitFieldUExtract: {
@@ -397,18 +427,18 @@ private:
                     // the same semantics. Even width zero still evaluates input.
                     Node shift;
                     shift.kind = Kind::Binary; shift.op = ValueOpcode::ShiftRightLogical32;
-                    shift.clean = clean; shift.args[0] = input; shift.args[1] = shift_amount;
+                    shift.clean = clean; shift.args[0] = Index16(input); shift.args[1] = Index16(shift_amount);
                     const uint32_t shifted = result.nodes.size(); result.nodes.push_back(shift);
                     Node bits;
                     bits.kind = Kind::Binary; bits.op = ValueOpcode::BitwiseAnd32;
-                    bits.clean = clean; bits.args[0] = shifted; bits.args[1] = mask_value;
+                    bits.clean = clean; bits.args[0] = Index16(shifted); bits.args[1] = Index16(mask_value);
                     const uint32_t extracted = result.nodes.size(); result.nodes.push_back(bits);
                     return alias(extracted);
                 }
 				case ValueOpcode::BitwiseNot32:
 				case ValueOpcode::LogicalNot:
 					node.kind    = Kind::Unary;
-					node.args[0] = arg(0);
+					args[0] = arg(0);
 					break;
 				case ValueOpcode::SelectU32:
 				case ValueOpcode::SelectU1:
@@ -416,7 +446,7 @@ private:
 					// The original evaluator eagerly evaluates all three operands.
 					node.kind = Kind::Select;
 					for (int i = 0; i < 3; ++i)
-						node.args[i] = arg(i);
+						args[i] = arg(i);
 					break;
 				case ValueOpcode::LoadAddressU32:
 				case ValueOpcode::ReadConstBuffer: {
@@ -430,22 +460,23 @@ private:
 						return Fail("memory handle", node.op);
 					node.kind      = Kind::Read;
 					node.immediate = source.memory_info[memory].offset;
-					node.args[0]   = Add(handle->Arg(0), clean, depth + 1);
-					node.args[1]   = Add(handle->Arg(1), clean, depth + 1);
-					node.args[2]   = arg(1);
+					args[0]        = Add(handle->Arg(0), clean, depth + 1);
+					args[1]        = Add(handle->Arg(1), clean, depth + 1);
+					args[2]        = arg(1);
 					if (buffer)
 						for (int i = 2; i < 4; ++i)
-							node.args[i + 1] = Add(handle->Arg(i), clean, depth + 1);
+							args[i + 1] = Add(handle->Arg(i), clean, depth + 1);
 					break;
 				}
 				default:
 					if (!Binary(node.op)) return Fail("opcode", node.op);
 					node.kind    = Kind::Binary;
-					node.args[0] = arg(0);
-					node.args[1] = arg(1);
+					args[0] = arg(0);
+					args[1] = arg(1);
 					break;
 			}
-			if (std::ranges::find(node.args, Invalid) != node.args.end()) return Invalid;
+			if (std::ranges::find(args, Invalid) != args.end()) return Invalid;
+			for (size_t i = 0; i < args.size(); ++i) node.args[i] = Index16(args[i]);
 		}
 		const uint32_t index = result.nodes.size();
 		result.nodes.push_back(node);
@@ -490,7 +521,23 @@ public:
 			result.flat_words[read.flat_offset] = index;
 		}
 		if (result.nodes.empty() && active_sources.empty()) return Fail("empty"), false;
+		// (srt-compacto) Cut to size before the code takes its nodes' addresses (read nodes): it never grows after.
+		const uint64_t node_capacity = result.nodes.capacity(), word_capacity = result.descriptor_words.capacity(),
+		               size_capacity = result.descriptor_sizes.capacity();
+		if (LinearSrtCompactStats::On()) {
+			result.nodes.shrink_to_fit();
+			result.descriptor_words.shrink_to_fit();
+			result.descriptor_sizes.shrink_to_fit();
+		}
 		if (!Generate(true)) return Fail("code generation"), false;
+		LinearSrtCompactStats::plans.fetch_add(1, std::memory_order_relaxed);
+		LinearSrtCompactStats::before.fetch_add(node_capacity * LinearSrtCompactStats::OldNodeBytes + word_capacity * 4u +
+		                                            size_capacity + group_capacity * LinearSrtCompactStats::OldGroupBytes,
+		                                        std::memory_order_relaxed);
+		LinearSrtCompactStats::after.fetch_add(result.nodes.capacity() * sizeof(Node) + result.descriptor_words.capacity() * 4u +
+		                                           result.descriptor_sizes.capacity() +
+		                                           result.read_groups.capacity() * sizeof(LinearSrtPlan::ReadGroup),
+		                                       std::memory_order_relaxed);
 		return true;
 	}
     bool BuildPredicate(Value condition) {
@@ -500,8 +547,13 @@ public:
         // The predicate interpreter issues scalar clean reads, never spans.
         return Generate(false);
     }
+	uint64_t group_capacity = 0; // (srt-compacto: read_groups' capacity before the cut)
 	bool Generate(bool group_reads) {
-		if (group_reads) GroupReads();
+		if (group_reads) {
+			GroupReads();
+			group_capacity = result.read_groups.capacity();
+			if (LinearSrtCompactStats::On()) result.read_groups.shrink_to_fit(); // (the code keeps no address in it)
+		}
 		Xbyak::ClearError();
 		result.code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
 		if (Xbyak::GetError() != 0 || !result.code->getCode()) {

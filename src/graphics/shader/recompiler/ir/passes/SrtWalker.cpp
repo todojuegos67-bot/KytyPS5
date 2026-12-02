@@ -1397,9 +1397,30 @@ static std::shared_ptr<LinearSrtPlan> BuildControlledLinearSrt(const ResourcePla
 }
 #endif
 
+#if defined(__x86_64__) || defined(_M_X64)
+// (srt-compacto) Every 5000 plans built: what their nodes, words and read groups take, and took before (40-byte nodes,
+// vectors at their growth capacity). Plans built, not plans alive (a program left frees its plan).
+static void ReportLinearSrtCompact() {
+    static std::atomic<uint64_t> next {5000};
+    const uint64_t plans = LinearSrtCompactStats::plans.load(std::memory_order_relaxed);
+    uint64_t       due   = next.load(std::memory_order_relaxed);
+    if (plans < due || !next.compare_exchange_strong(due, due + 5000, std::memory_order_relaxed)) return;
+    const uint64_t before = LinearSrtCompactStats::before.load(std::memory_order_relaxed);
+    const uint64_t after  = LinearSrtCompactStats::after.load(std::memory_order_relaxed);
+    std::printf("[srt-compacto] %llu planes SRT lineales construidos: nodos+palabras+grupos %.1f MiB (antes %.1f MiB): "
+                "-%.1f MiB (nodo 24 B; recorte de capacidad %s: KYTY_SRT_COMPACTO)\n",
+                static_cast<unsigned long long>(plans), double(after) / 1048576.0, double(before) / 1048576.0,
+                double(before - std::min(before, after)) / 1048576.0, LinearSrtCompactStats::On() ? "ON" : "off");
+    std::fflush(stdout);
+}
+#endif
+
 void BuildLinearSrtPlan(ResourcePlan& program) {
     program.linear_srt.reset();
 #if defined(__x86_64__) || defined(_M_X64)
+    struct Report {
+        ~Report() { ReportLinearSrtCompact(); }
+    } report;
     auto compiled=std::make_shared<LinearSrtPlan>();
     LinearSrtCompiler compiler(program,*compiled);
     if (compiler.Build()) {
