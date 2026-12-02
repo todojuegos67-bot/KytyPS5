@@ -58,8 +58,8 @@ public:
 			// cache at once, and pure spinners starved a descheduled owner (the render thread,
 			// 100+ ms frames with its samples parked inside the critical section).
 			do {
-				if (EsperaGiro::On()) { // (espera-giro: 16 CPUs or fewer)
-					EsperaGiro::Paso(spins);
+				if (EsperaGiro::On()) { // (espera-giro: 16 CPUs or fewer; aparcar1: parked on the lock, woken by unlock)
+					EsperaGiro::PasoCerrojo(spins, m_lock, m_esperan);
 				} else if (++spins < 512) {
 					_mm_pause();
 				} else {
@@ -83,6 +83,7 @@ public:
 		m_seq.store(m_seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 		m_owner.store(0, std::memory_order_relaxed);
 		m_lock.clear(std::memory_order_release);
+		EsperaGiro::DespertarTras(m_lock, m_esperan); // (aparcar1: nobody parked -> one relaxed load)
 	}
 	[[nodiscard]] bool OwnedByCurrentThread() const noexcept { return m_owner.load(std::memory_order_relaxed) == CurrentThread(); }
 	// A read of state only holders of this lock write, without taking it: valid when no holder
@@ -130,6 +131,7 @@ private:
 	std::atomic_flag     m_lock = ATOMIC_FLAG_INIT;
 	std::atomic_uint32_t m_owner {0};
 	std::atomic_uint32_t m_seq {0};
+	std::atomic_uint32_t m_esperan {0}; // (aparcar1) waiters parked on m_lock
 };
 
 static_assert(std::atomic_uint32_t::is_always_lock_free);

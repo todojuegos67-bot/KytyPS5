@@ -59,6 +59,7 @@ struct Window {
 struct Rec { // una ventana en un ciclo
 	uint32_t frames = 0, over33 = 0;
 	double   cpu = 0, busy = 0, busy_p99 = 0, busy_max = 0, frame_max = 0, draws = 0, dispatches = 0;
+	double   proc = 0; // (aparcar1) CPU de todo el proceso, ms por segundo de la ventana
 };
 struct State {
 	std::vector<Window>                   windows;
@@ -75,6 +76,8 @@ struct State {
 	double   cpu = 0, busy = 0, busy_max = 0, frame_max = 0;
 	uint32_t hist[Bins] {};
 	uint64_t calls0[MedirFases::Kinds] {};
+	double   proc0 = 0; // (aparcar1) ProcessCpuMs al empezar a contar
+	std::chrono::steady_clock::time_point count_start {};
 	uint64_t last_cycles = 0;
 	int64_t  last_idle   = 0;
 	Rec      rec[Windows][Cycles] {};
@@ -179,13 +182,17 @@ inline void CloseWindow() {
 	               MedirFases::Sample / n;
 	r.dispatches = static_cast<double>(MedirFases::g_calls_total[MedirFases::KDispatch].load(std::memory_order_relaxed) - s.calls0[1]) *
 	               MedirFases::Sample / n;
+	{ // (aparcar1) CPU del proceso entero en la ventana (render + juego + ayudantes + shaders de fondo)
+		const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - s.count_start).count();
+		r.proc            = secs > 0.5 ? (LocalPlatform::ProcessCpuMs() - s.proc0) / secs : 0.0;
+	}
 	const int c = s.cycle % Cycles;
 	s.rec[s.current][c]  = r;
 	s.have[s.current][c] = true;
 	std::printf("[convar-ab] ventana %d ciclo %d%s: %u fot, cpu %.2f ms/fot, ocupado %.2f ms (p99 %.2f, max %.2f), fotograma max "
-	            "%.1f ms, >33 ms %u; draws %.0f/fot dispatches %.0f/fot\n",
+	            "%.1f ms, >33 ms %u; draws %.0f/fot dispatches %.0f/fot; proceso %.0f ms CPU/s\n",
 	            s.current, s.cycle, s.windows[static_cast<size_t>(s.current)].base ? " (BASE)" : "", r.frames, r.cpu, r.busy, r.busy_p99,
-	            r.busy_max, r.frame_max, r.over33, r.draws, r.dispatches);
+	            r.busy_max, r.frame_max, r.over33, r.draws, r.dispatches, r.proc);
 	std::fflush(stdout);
 }
 
@@ -197,7 +204,7 @@ inline void Summary() {
 	std::printf("[convar-ab] RESUMEN tras %d ciclo(s) (cada ventana frente a sus bases vecinas del mismo ciclo; - = gana)\n", nc);
 	for (int w = 0; w < nw; ++w) {
 		if (s.windows[static_cast<size_t>(w)].base) continue;
-		double sum_d = 0, sum_p99 = 0, sum_max = 0, sum_cpu = 0, sum_ref = 0;
+		double sum_d = 0, sum_p99 = 0, sum_max = 0, sum_cpu = 0, sum_ref = 0, sum_proc = 0;
 		int    used = 0, moved = 0;
 		char   per[512];
 		int    at = 0;
@@ -220,12 +227,12 @@ inline void Summary() {
 				if (s.windows[static_cast<size_t>(wi)].base) refs[1] = s.have[wi][ci] ? &s.rec[wi][ci] : nullptr;
 				if (s.windows[static_cast<size_t>(wi)].base) break;
 			}
-			double ref_cpu = 0, ref_p99 = 0, ref_max = 0, ref_draws = 0;
+			double ref_cpu = 0, ref_p99 = 0, ref_max = 0, ref_draws = 0, ref_proc = 0;
 			int    nref = 0;
 			for (const Rec* r: refs)
-				if (r != nullptr) ref_cpu += r->cpu, ref_p99 += r->busy_p99, ref_max += r->busy_max, ref_draws += r->draws, ++nref;
+				if (r != nullptr) ref_cpu += r->cpu, ref_p99 += r->busy_p99, ref_max += r->busy_max, ref_draws += r->draws, ref_proc += r->proc, ++nref;
 			if (nref == 0) continue;
-			ref_cpu /= nref, ref_p99 /= nref, ref_max /= nref, ref_draws /= nref;
+			ref_cpu /= nref, ref_p99 /= nref, ref_max /= nref, ref_draws /= nref, ref_proc /= nref;
 			// escena movida: las dos bases difieren en draws mas de un 5 %
 			const bool bad = nref == 2 && refs[0]->draws > 0 && std::fabs(refs[0]->draws - refs[1]->draws) > 0.05 * refs[0]->draws;
 			const Rec& r   = s.rec[w][c];
@@ -240,15 +247,16 @@ inline void Summary() {
 			sum_max += r.busy_max - ref_max;
 			sum_cpu += r.cpu;
 			sum_ref += ref_cpu;
+			sum_proc += r.proc - ref_proc;
 			++used;
 		}
 		if (used == 0) {
 			std::printf("[convar-ab]  ventana %d: sin datos validos (ciclos:%s) | %s\n", w, per, s.windows[static_cast<size_t>(w)].text.c_str());
 			continue;
 		}
-		std::printf("[convar-ab]  ventana %d: cpu %+.2f ms/fot (%.2f frente a %.2f; por ciclo:%s), ocupado p99 %+.2f max %+.2f ms "
-		            "(%d ciclos validos, %d con la escena movida) | %s\n",
-		            w, sum_d / used, sum_cpu / used, sum_ref / used, per, sum_p99 / used, sum_max / used, used, moved,
+		std::printf("[convar-ab]  ventana %d: cpu %+.2f ms/fot (%.2f frente a %.2f; por ciclo:%s), ocupado p99 %+.2f max %+.2f ms, "
+		            "CPU del proceso %+.0f ms/s (%d ciclos validos, %d con la escena movida) | %s\n",
+		            w, sum_d / used, sum_cpu / used, sum_ref / used, per, sum_p99 / used, sum_max / used, sum_proc / used, used, moved,
 		            s.windows[static_cast<size_t>(w)].text.c_str());
 	}
 	std::fflush(stdout);
@@ -322,6 +330,8 @@ inline void OnFlip(int64_t idle_ns) {
 		std::fill(std::begin(s.hist), std::end(s.hist), 0u);
 		s.calls0[0] = MedirFases::g_calls_total[MedirFases::KDraw].load(std::memory_order_relaxed);
 		s.calls0[1] = MedirFases::g_calls_total[MedirFases::KDispatch].load(std::memory_order_relaxed);
+		s.proc0       = LocalPlatform::ProcessCpuMs(); // (aparcar1)
+		s.count_start = now;
 		MedirFases::g_bda_side.store(3 + s.current, std::memory_order_relaxed);
 		return; // (este fotograma empezo en el asiento)
 	}
