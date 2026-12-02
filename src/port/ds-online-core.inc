@@ -836,6 +836,8 @@ struct Server {
 		if (duelos.t != J::T::Obj) duelos = J::Obj();
 		regalos      = store.Load("regalos.json", J::Obj()); // (regalo1) per account: {hasta, dados[]}
 		if (regalos.t != J::T::Obj) regalos = J::Obj();
+		jefes        = store.Load("jefes.json", J::Obj()); // (regalo2) per account: {boss flag: when counted}
+		if (jefes.t != J::T::Obj) jefes = J::Obj();
 		if (psn.accounts.t != J::T::Obj) psn.accounts = J::Obj();
 		for (const auto& [name, a]: psn.accounts.o)
 			if (const J* id = a.Get("accountId")) psn.names[id->AsStr()] = name;
@@ -966,6 +968,7 @@ struct Server {
 	// thrown away}. The player's emulator picks the item (it sees the inventory), gives it on the game thread and then
 	// sends op "regalo" ("<key>|<1 unique / 0 consumable>"): only then the 50 points are counted as rewarded.
 	J                                      regalos = J::Obj();
+	J                                      jefes = J::Obj(); // (regalo2) name -> {boss flag: when its 100 points counted}
 	// (duelo2) Duels: name -> {"v": wins, "d": defeats} (duelos.json). A duel is the pair red accountId -> host accountId
 	// made when the challenged accepts (inv_duelo); it ends when one of them reports its own death in it (op
 	// "duelo_muerte", its emulator): the other one wins.
@@ -1200,7 +1203,27 @@ struct Server {
 			out.Set("id", J::Str(got));
 		} else if (op == "puntos") { // (nivel1) "<points>|<enemy>": an enemy this player killed (its emulator, online only)
 			const long long pts = std::atoll(id.c_str());
-			if (pts == 1 || pts == 10 || pts == 20 || pts == 100) {
+			// (regalo2) A zone boss by its flag ("100|jefe de zona (bandera N)") counts once per account and flag in
+			// 24 h: the published clients counted a flag ALREADY set in the save (boss killed long ago) as a new kill on
+			// every load (logs 20261202-011758 / 075631: +100 "bandera 4096" with no boss fought), and those points
+			// brought gifts. A real second kill of the same boss needs a new game / NG+ (hours). jefes.json:
+			// name -> {flag: when}. The points already given stay (nothing taken away).
+			bool boss_repeat = false;
+			if (const auto fl = id.find("(bandera "); pts == 100 && fl != std::string::npos) {
+				const std::string flag = id.substr(fl + 9, id.find(')', fl) == std::string::npos ? std::string::npos : id.find(')', fl) - fl - 9);
+				J                 mine = jefes.Get(name) && jefes.Get(name)->t == J::T::Obj ? *jefes.Get(name) : J::Obj();
+				const J*          when = mine.Get(flag);
+				if (when != nullptr && now - static_cast<double>(when->AsInt()) < 24 * 3600) {
+					boss_repeat = true;
+					Log("[nivel] " + name + ": jefe de zona bandera " + flag + " repetido (ya contado hace " + std::to_string(static_cast<long long>(now - static_cast<double>(when->AsInt())) / 60) +
+					    " min): 0 puntos");
+				} else {
+					mine.Set(flag, J::Int(static_cast<long long>(now)));
+					jefes.Set(name, mine);
+					store.Save("jefes.json", jefes);
+				}
+			}
+			if (!boss_repeat && (pts == 1 || pts == 10 || pts == 20 || pts == 100)) {
 				const J*        cur = niveles.Get(name);
 				const long long now_pts = (cur ? cur->AsInt() : 0) + pts;
 				niveles.Set(name, J::Int(now_pts));
@@ -1218,12 +1241,17 @@ struct Server {
 			const std::string key   = id.substr(0, bar);
 			const bool      unique  = bar != std::string::npos && id.substr(bar + 1) == "1";
 			if (key.empty() || total / 50 * 50 <= hasta) {
-				Log("[regalo] " + name + ": " + id + " sin regalo pendiente (" + std::to_string(total) + " puntos, dados hasta " + std::to_string(hasta) + ")");
+				// (regalo2) a repeated / late confirmation: nothing counted twice (the client logs it as ignored)
+				Log("[regalo] " + name + ": " + id + " IGNORADO, repetido o sin regalo pendiente (" + std::to_string(total) + " puntos, dados hasta " + std::to_string(hasta) + ")");
+				out.Set("regalo", J::Str("repetido"));
 			} else {
+				out.Set("regalo", J::Str("dado"));
 				r.Set("hasta", J::Int(hasta + 50));
 				if (unique) {
-					J dados = r.Get("dados") && r.Get("dados")->t == J::T::Arr ? *r.Get("dados") : J::Arr();
-					dados.Push(J::Str(key));
+					J    dados = r.Get("dados") && r.Get("dados")->t == J::T::Arr ? *r.Get("dados") : J::Arr();
+					bool there = false;
+					for (const auto& k: dados.a) there = there || k.AsStr() == key;
+					if (!there) dados.Push(J::Str(key));
 					r.Set("dados", dados);
 				}
 				store.Save("regalos.json", regalos);
@@ -1370,6 +1398,7 @@ struct Server {
 			J               g     = J::Obj();
 			g.Set("pendientes", J::Int(owed > 0 ? owed : 0));
 			g.Set("dados", r.Get("dados") ? *r.Get("dados") : J::Arr());
+			g.Set("hasta", J::Int(r.Get("hasta") ? r.Get("hasta")->AsInt() : 0)); // (regalo2) the points already rewarded
 			out.Set("regalos", g);
 		}
 		return out;

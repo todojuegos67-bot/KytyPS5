@@ -9,7 +9,7 @@
 // The kind, from the enemy's own maximum HP (chr+0x718, the value the game shows in its HP logic): < 300 small (1),
 // < 1000 medium (10), < 2500 large (20), >= 2500 a boss (100). Zone bosses also by their flag (the trophies' table,
 // FUN_002a7550 on *(0x27bf328)): flag 0 -> 1 while playing = +100, once (a big kill within 10 s of it is not counted
-// twice). The thresholds are a first cut: every [nivel] line has the enemy's max HP to tune them.
+// twice; regalo2: only after the save settled, right after a fight, once per flag and session). The thresholds are a first cut: every [nivel] line has the enemy's max HP to tune them.
 // Points: the server, per account (op "puntos" of /kyty/invocar, niveles.json). Medals: 1000 bronze, 2000 silver,
 // 3000 gold, 4000 the medal of honour.
 namespace Nivel {
@@ -132,30 +132,56 @@ void Tick() {
 		Count(pts, what, kind);
 	}
 	// Zone bosses by their flag (the trophies' table, libs/trophy.cpp kRandoBosses).
+	// (regalo2) A flag counts only when it goes 0 -> 1 DURING play: the published version took its "alive" base from
+	// the title / the loading (the flag area still empty, same pointer) and then counted a boss killed long ago in the
+	// save as a new kill on every load (logs 20261202-011758 / 075631: "+100 jefe de zona (bandera 4096)" with no boss
+	// fought, then gifts). Now: the base is taken only after the whole flag area (0x4680 bits at *(0x27bf328),
+	// FUN_002a7550) has been non-empty and without a big change (a load: > 64 bits at once) for 15 s; a flip counts only
+	// if this player hit an enemy in the last 3 min (the hit hook 0x32cf8a, a fight); and each flag once per session
+	// (the server also: once per account and flag in 24 h, for the old clients).
 	static constexpr uint32_t kBossFlags[] = {4096, 4224, 4360, 4480, 6174, 6272, 6400, 5123, 5251, 5380, 4756, 4895, 4992, 5650, 5770, 5889, 16952};
-	static uint8_t            state[sizeof(kBossFlags) / sizeof(kBossFlags[0])] {}; // 0 unknown, 1 alive, 2 dead
+	constexpr size_t          kN = sizeof(kBossFlags) / sizeof(kBossFlags[0]);
+	static uint8_t            state[kN] {}; // 0 unknown, 1 alive, 2 dead
+	static bool               counted[kN] {}; // already counted in this session
 	static uint64_t           bits_seen = 0;
+	static int                pop_seen  = -1;
+	static Clock::time_point  stable_since {};
 	static Clock::time_point  last_read {};
 	if (now - last_read < std::chrono::seconds(1)) return;
 	last_read = now;
 	uint64_t bits = 0;
-	if (!Libs::LibKernel::Memory::NativeGuardedRead(&bits, reinterpret_cast<const void*>(RandoTrofeos::kFlagsPtr), 8) || bits < 0x10000) {
+	static uint8_t area[RandoTrofeos::kFlagLimit / 8];
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(&bits, reinterpret_cast<const void*>(RandoTrofeos::kFlagsPtr), 8) || bits < 0x10000 ||
+	    !Libs::LibKernel::Memory::NativeGuardedRead(area, reinterpret_cast<const void*>(bits), sizeof(area))) {
 		bits_seen = 0;
+		pop_seen  = -1;
+		std::memset(state, 0, sizeof(state));
 		return;
 	}
-	if (bits != bits_seen) { // another save (title, load): everything known again from scratch, nothing counted
-		bits_seen = bits;
+	int pop = 0;
+	for (uint8_t b: area) pop += std::popcount(b);
+	const bool load = bits != bits_seen || pop == 0 || pop_seen < 0 || (pop > pop_seen ? pop - pop_seen : pop_seen - pop) > 64;
+	if (load) { // another save (title, load): everything known again from scratch after 15 s, nothing counted
+		if (pop != 0 && pop_seen != pop) std::printf("[nivel] banderas: partida cargada o cambiada (%d -> %d activas), base de jefes de nuevo en 15 s\n", pop_seen, pop);
+		bits_seen    = bits;
+		stable_since = now;
 		std::memset(state, 0, sizeof(state));
 	}
-	for (size_t k = 0; k < sizeof(kBossFlags) / sizeof(kBossFlags[0]); k++) {
-		uint8_t byte = 0;
-		if (!Libs::LibKernel::Memory::NativeGuardedRead(&byte, reinterpret_cast<const void*>(bits + (kBossFlags[k] >> 3u)), 1)) continue;
-		const uint8_t now_state = ((byte >> (kBossFlags[k] & 7u)) & 1u) != 0 ? 2 : 1;
+	pop_seen = pop;
+	if (pop == 0 || now - stable_since < std::chrono::seconds(15)) return; // (title / still loading)
+	const bool fight = Loader::DemonsSoulsInmortal::MsSinceLastHit() < 180000;
+	for (size_t k = 0; k < kN; k++) {
+		const uint32_t f        = kBossFlags[k];
+		const uint8_t  now_state = ((area[f >> 3u] >> (f & 7u)) & 1u) != 0 ? 2 : 1;
 		if (state[k] == 1 && now_state == 2) {
-			if (now - last_boss_points >= std::chrono::seconds(10)) {
+			if (counted[k] || !fight) {
+				std::printf("[nivel] jefe de zona (bandera %u) IGNORADO: %s\n", f, counted[k] ? "ya contado en esta sesion" : "sin combate en los ultimos 3 min (no es una muerte nueva)");
+				std::fflush(stdout);
+			} else if (now - last_boss_points >= std::chrono::seconds(10)) {
 				last_boss_points = now;
+				counted[k]       = true;
 				char what[64];
-				std::snprintf(what, sizeof(what), "jefe de zona (bandera %u)", kBossFlags[k]);
+				std::snprintf(what, sizeof(what), "jefe de zona (bandera %u)", f);
 				Count(100, what, "jefe");
 			}
 		}

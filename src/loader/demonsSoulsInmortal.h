@@ -17,5 +17,8 @@ struct Kill {
 	int                id;
 };
 int PollKills(Kill* out, int max); // the kills since the last call
+// (regalo2) Milliseconds since the local player last hit a living enemy (~0: never in this run). The online level's
+// zone-boss flags count only right after a fight (a flag that turns 1 while a save loads is no kill).
+unsigned long long MsSinceLastHit();
 } // namespace DemonsSoulsInmortal
 } // namespace Loader
