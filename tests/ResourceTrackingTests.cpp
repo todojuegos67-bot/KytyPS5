@@ -3036,6 +3036,51 @@ void TestNativePredicateBitfields() {
 #endif
 }
 
+// (srt-compartir) Programs with equal linear plans share one (its nodes and code); a different one does not; the shared
+// plan evaluates each program as its own did.
+void TestSharedLinearSrt() {
+#if defined(__x86_64__) || defined(_M_X64)
+  struct Memory {
+    static bool Read(void*, uint64_t address, uint32_t* value) { *value = uint32_t(address) * 3u + 1u; return true; }
+  };
+  const auto build = [](uint32_t offset, Fixture& fixture) {
+    auto& plan = fixture.program;
+    const auto load = [&](Value low, Value high, uint32_t at) {
+      const MemoryInfo info{.kind = ResourceKind::ScalarAddress, .offset = at};
+      return fixture.Emit(ValueOpcode::LoadAddressU32,
+          {fixture.Address(low, high), Value(0u), Value(0u), Value(true)}, fixture.AddMemory(info, 0));
+    };
+    plan.srt_reads = {{load(Value(0x1000u), Value(0u), 0), 0}, {load(Value(0x1000u), Value(0u), offset), 1}};
+    plan.descriptor_sources.resize(1);
+    plan.descriptor_sources[0].dword_count = 1;
+    plan.descriptor_sources[0].dwords[0] = load(Value(0x3000u), Value(0u), 8);
+    plan.materialization_sources = {0};
+    plan.srt_plan_complete = true;
+    BuildLinearSrtPlan(plan);
+    Check(bool(plan.linear_srt), "shared linear SRT: plan not built");
+  };
+  Fixture a, b, c;
+  build(4, a);
+  build(4, b);
+  build(12, c);
+  Check(a.program.linear_srt != c.program.linear_srt, "shared linear SRT: different plans shared");
+  if (LinearSrtShare::On())
+    Check(a.program.linear_srt == b.program.linear_srt, "shared linear SRT: equal plans not shared");
+  for (auto* fixture : {&a, &b, &c}) {
+    SrtRuntime runtime{.read_memory = &Memory::Read};
+    std::vector<DescriptorValue> results;
+    std::vector<uint32_t> flat;
+    std::vector<uint8_t> active;
+    Check(EvaluateRuntimeSources(fixture->program, fixture->program.materialization_sources, runtime, results, flat,
+                                 {}, active), "shared linear SRT: evaluation failed");
+    const uint32_t second = fixture == &c ? 0x1000u + 12u : 0x1000u + 4u;
+    Check(flat.size() == 2 && flat[0] == 0x1000u * 3u + 1u && flat[1] == second * 3u + 1u &&
+          results.size() == 1 && results[0].dwords[0] == 0x3008u * 3u + 1u,
+          "shared linear SRT: wrong values");
+  }
+#endif
+}
+
 void TestControlledLinearSrt() {
 #if defined(__x86_64__) || defined(_M_X64)
   struct Memory {
@@ -3605,6 +3650,7 @@ int main(int argc, char** argv) {
     };
     Run("native predicate bitfields", TestNativePredicateBitfields);
     Run("controlled linear SRT", TestControlledLinearSrt);
+    Run("shared linear SRT", TestSharedLinearSrt);
     Run("linear SRT arithmetic", TestLinearSrtDifferential);
     Run("linear SRT reads", TestLinearSrtReads);
 	Run("linear SRT grouped reads", TestLinearSrtSpans);

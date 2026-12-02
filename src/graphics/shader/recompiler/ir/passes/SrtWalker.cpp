@@ -1324,6 +1324,15 @@ static std::optional<uint32_t> SelectNativePredicate(const LinearSrtPlan& root, 
     return root.single_condition_variants[choice];
 }
 
+// (srt-compartir) The plan a successful Build gives: an equal one alive (LinearSrtShare), or this one, made ready (AOT)
+// and kept for later equal plans.
+static std::shared_ptr<const LinearSrtPlan> KeepLinearSrt(const LinearSrtCompiler& compiler,
+                                                          std::shared_ptr<LinearSrtPlan> built) {
+    if (compiler.shared) return compiler.shared;
+    PrepareLinearSrtAot(*built);
+    return LinearSrtShare::Keep(std::move(built), compiler.share_hash);
+}
+
 static std::shared_ptr<LinearSrtPlan> BuildControlledLinearSrt(const ResourcePlan& program,
                                                                 std::string& reason) {
     if(!program.srt_plan_complete || program.control_flow.empty() || program.control_flow.size()>256 ||
@@ -1388,9 +1397,9 @@ static std::shared_ptr<LinearSrtPlan> BuildControlledLinearSrt(const ResourcePla
                                  ValueOpcodeName(compiler.failed_op));
             return {};
         }
-        PrepareLinearSrtAot(*leaf);
-        root->add_carry |= leaf->add_carry;
-        root->control_variants.push_back(std::move(leaf));
+        auto kept=KeepLinearSrt(compiler,std::move(leaf));
+        root->add_carry |= kept->add_carry;
+        root->control_variants.push_back(std::move(kept));
     }
     BuildNativePredicate(program, *root, conditional);
     return root;
@@ -1424,8 +1433,7 @@ void BuildLinearSrtPlan(ResourcePlan& program) {
     auto compiled=std::make_shared<LinearSrtPlan>();
     LinearSrtCompiler compiler(program,*compiled);
     if (compiler.Build()) {
-        PrepareLinearSrtAot(*compiled);
-        program.linear_srt=std::move(compiled);
+        program.linear_srt=KeepLinearSrt(compiler,std::move(compiled));
         return;
     }
     std::string controlled;
