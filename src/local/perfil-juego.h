@@ -10,15 +10,25 @@
 // emulador (fallos de pagina, protecciones, asentados 0xa1f290, readbacks, HLE) y cual es nucleo de Windows.
 //
 // Que hace (un hilo "Kyty.PerfilJuego", cada KYTY_PERFIL_JUEGO_US, 1000 por defecto):
-//   - registro: cada pthread del juego al arrancar (kernel/pthread.cpp RunThread, con su nombre) y el hilo de
-//     sceAgcSuspendPoint (libs/agc.cpp), marcado "fotograma";
+//   - registro: cada pthread del juego al arrancar (kernel/pthread.cpp RunThread, con su nombre) y los hilos de
+//     sceAgcSuspendPoint (libs/agc.cpp) y del envio grafico (GuestGpu::Submit) si no lo estaban;
+//   - (perfil-juego2) el HILO DEL FOTOGRAMA es, en cada fotograma, el que hace el PRIMER envio grafico tras el flip del
+//     render (GuestGpu::Submit -> OnSubmit; OnFlip desde LiveControl::Flip); los trabajadores del juego (fibras) cambian
+//     de hilo, asi que ya no queda marcado para siempre: el grupo "fotograma-cpu" suma solo la CPU de ese hilo mientras lo
+//     es (hasta su primer envio, el del fotograma anterior);
 //   - CPU: QueryThreadCycleTime de cada hilo registrado en cada vuelta -> ms de CPU por segundo por grupo (nombre del
 //     hilo sin numeros finales);
 //   - muestras de CPU: de los hilos que corrieron en la vuelta, hasta KYTY_PERFIL_JUEGO_K (3) por vuelta en turno
 //     rotatorio (SuspendThread + pila + ResumeThread: LocalPlatform::SampleThread), cada muestra PESADA con la CPU de su
 //     hilo en la vuelta (us) x corriendo/muestreados: las tablas suman us de CPU, no cuentas;
-//   - el hilo del fotograma ademas por RELOJ cada 2 vueltas (corra o espere), en dos grupos si KYTY_CADENA=1: antes del
-//     primer envio del juego de este fotograma (la parte que hace esperar al render) y despues;
+//   - (perfil-juego2) si al muestrear el hilo esta DENTRO de una espera del nucleo (NtWaitFor*, NtDelayExecution,
+//     NtRemoveIoCompletion*, NtWaitForAlertByThreadId, esperas de win32u...), su CPU de la vuelta la gasto ANTES de dormir
+//     y la pila no dice donde: va al grupo "cpu-acabo-durmiendo" (con la pila de la espera, para saber quien se duerme) y
+//     no al de su hilo; cada linea dice que parte de su CPU salio asi;
+//   - el hilo del fotograma ademas por RELOJ cada 2 vueltas (corra o espere), en dos grupos: antes de su primer envio del
+//     fotograma (la parte que hace esperar al render) y despues. Antes del envio aun no se sabe que hilo lo hara: se
+//     muestrea el del fotograma anterior y la muestra solo cuenta si el envio lo hace ese mismo hilo (la linea dice el
+//     acierto);
 //   - con KYTY_CONVAR_AB solo cuentan las ventanas medidas (como KYTY_PERFIL).
 // Salida cada 30 s y al salir: logs/perfil-juego-<sello>-<grupo>.txt (mismo formato que perfil-<sello>.txt: se
 // simboliza con tools/perfil-simbolos.py y el .map de la build; "eboot+0x..." son direcciones del eboot 01.007.000 para
@@ -49,7 +59,7 @@ inline void Register(const char* name) noexcept {
 inline void Unregister() noexcept {
 	if (On()) UnregisterSlow();
 }
-// libs/agc.cpp AgcSuspendPoint (cada fotograma): el hilo del fotograma (una vez por hilo).
+// libs/agc.cpp AgcSuspendPoint (cada fotograma): registra el hilo si no lo estaba (una vez por hilo).
 void FrameThreadSlow() noexcept;
 inline void FrameThread() noexcept {
 	if (!On()) return;
@@ -57,6 +67,16 @@ inline void FrameThread() noexcept {
 	if (done) return;
 	done = true;
 	FrameThreadSlow();
+}
+// (perfil-juego2) GuestGpu::Submit (envio grafico, hilo del juego): el primero tras cada flip marca el hilo del fotograma.
+void OnSubmitSlow() noexcept;
+inline void OnSubmit() noexcept {
+	if (On()) OnSubmitSlow();
+}
+// (perfil-juego2) LiveControl::Flip (hilo de render, cada flip).
+void OnFlipSlow() noexcept;
+inline void OnFlip() noexcept {
+	if (On()) OnFlipSlow();
 }
 
 } // namespace PerfilJuego

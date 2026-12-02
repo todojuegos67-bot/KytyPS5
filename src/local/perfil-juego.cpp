@@ -2,7 +2,6 @@
 
 #include "local/perfil-juego.h"
 
-#include "local/cadena.h"
 #include "local/local-platform.h"
 #include "local/perfil.h"
 
@@ -38,10 +37,11 @@ constexpr size_t   Frames     = Perfil::Frames;
 constexpr size_t   AddrSlots  = 1u << 14u;
 constexpr size_t   StackSlots = 1u << 12u;
 constexpr uint32_t MaxThreads = 256;
-constexpr uint32_t MaxGroups  = 10;
-// Grupos fijos: 0 el hilo del fotograma por reloj antes del primer envio (o todo, sin KYTY_CADENA), 1 despues del primer
-// envio, 2 el hilo del fotograma por CPU; desde 3 por nombre; el ultimo "otros".
-constexpr uint32_t GroupWallBefore = 0, GroupWallAfter = 1, GroupFrameCpu = 2, GroupFirstNamed = 3, GroupOthers = MaxGroups - 1;
+constexpr uint32_t MaxGroups  = 11;
+// Grupos fijos: 0 el hilo del fotograma por reloj antes de su primer envio, 1 despues, 2 el hilo del fotograma por CPU,
+// 3 la CPU de hilos que al muestrear ya dormian (perfil-juego2); desde 4 por nombre; el ultimo "otros".
+constexpr uint32_t GroupWallBefore = 0, GroupWallAfter = 1, GroupFrameCpu = 2, GroupAsleep = 3, GroupFirstNamed = 4,
+                   GroupOthers = MaxGroups - 1;
 
 struct Slot {
 	uint64_t key;
@@ -67,6 +67,8 @@ struct Group {
 	uint64_t cpu_ns = 0;       // CPU de sus hilos (QueryThreadCycleTime), en la ventana del informe
 	uint64_t cpu_ns_total = 0; // desde el principio (lo medido)
 	uint32_t threads = 0;
+	uint64_t asleep_ns = 0; // (perfil-juego2) de su CPU muestreada, la que se aparto a "cpu-acabo-durmiendo"
+	uint64_t sampled_ns = 0; // (perfil-juego2) su CPU muestreada (dormida o no)
 };
 struct Thread {
 	std::atomic<bool> ready {false};
@@ -74,7 +76,7 @@ struct Thread {
 	uint32_t          tid    = 0;
 	uint64_t          handle = 0;
 	uint32_t          group  = GroupOthers;
-	std::atomic<bool> frame {false};
+	bool              ever_frame = false; // (perfil-juego2) fue alguna vez el hilo del fotograma (para contar hilos)
 	uint64_t          last_cycles = 0;
 	bool              have_cycles = false;
 	char              name[40] {};
@@ -83,6 +85,11 @@ struct Thread {
 Thread                g_threads[MaxThreads];
 std::atomic<uint32_t> g_thread_count {0};
 std::atomic<uint32_t> g_frame_tid {0};
+// (perfil-juego2) Epoca del flip (render) y el primer envio grafico de cada epoca: (epoca << 32) | hilo.
+std::atomic<uint32_t> g_flip_seq {1};
+std::atomic<uint64_t> g_first {0};
+uint64_t              g_before_kept = 0, g_before_dropped = 0, g_before_nosubmit = 0, g_frame_changes = 0;
+uint32_t              g_frame_threads = 0;
 Group                 g_groups[MaxGroups];
 std::mutex            g_group_mutex; // (nombres de grupo; registro, raro)
 uint32_t              g_named = GroupFirstNamed;
@@ -155,6 +162,32 @@ struct Ranges {
 	uint64_t exe_begin = 0, exe_end = 0, ntdll_begin = 0, ntdll_end = 0;
 };
 Ranges g_ranges;
+
+// (perfil-juego2) Los stubs de espera del nucleo: si la hoja de la pila cae dentro (los 0x20 bytes del stub), el hilo
+// esta dormido (o entrando / saliendo de dormir) al muestrear.
+constexpr int WaitStubs = 16;
+uint64_t      g_wait_stub[WaitStubs] {};
+int           g_wait_stubs = 0;
+void ResolveWaitStubs() {
+	static const char* const ntdll[] = {"NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtWaitForMultipleObjects32",
+	                                    "NtWaitForAlertByThreadId", "NtDelayExecution", "NtRemoveIoCompletion",
+	                                    "NtRemoveIoCompletionEx", "NtSignalAndWaitForSingleObject", "NtWaitForKeyedEvent",
+	                                    "NtWaitForWorkViaWorkerFactory", "NtYieldExecution"};
+	static const char* const win32u[] = {"NtUserMsgWaitForMultipleObjectsEx", "NtGdiDdDDIWaitForSynchronizationObjectFromCpu",
+	                                     "NtUserWaitMessage"};
+	if (HMODULE m = GetModuleHandleA("ntdll.dll"); m != nullptr)
+		for (const char* n: ntdll)
+			if (auto* a = GetProcAddress(m, n); a != nullptr && g_wait_stubs < WaitStubs) g_wait_stub[g_wait_stubs++] = reinterpret_cast<uint64_t>(a);
+	HMODULE w = GetModuleHandleA("win32u.dll");
+	if (w != nullptr)
+		for (const char* n: win32u)
+			if (auto* a = GetProcAddress(w, n); a != nullptr && g_wait_stubs < WaitStubs) g_wait_stub[g_wait_stubs++] = reinterpret_cast<uint64_t>(a);
+}
+bool Asleep(uint64_t leaf) {
+	for (int i = 0; i < g_wait_stubs; ++i)
+		if (leaf >= g_wait_stub[i] && leaf < g_wait_stub[i] + 0x20) return true;
+	return false;
+}
 
 void ModuleRange(HMODULE m, uint64_t* b, uint64_t* e) {
 	if (m == nullptr) return;
@@ -231,7 +264,9 @@ void WriteGroup(uint32_t gi, bool at_exit, double seconds) {
 	dropped = g.t->dropped;
 	for (int i = 0; i < 4; ++i) where[i] = g.t->where_us[i];
 	const uint64_t cpu_ns = g.cpu_ns_total;
-	const uint32_t nthreads = g.threads;
+	const uint32_t nthreads = gi == GroupFrameCpu ? g_frame_threads : g.threads;
+	const uint64_t asleep_ns = g.asleep_ns, sampled_ns = g.sampled_ns;
+	const uint64_t bk = g_before_kept, bd = g_before_dropped, bn = g_before_nosubmit, fchg = g_frame_changes;
 	ReleaseSRWLockExclusive(&g_table_lock);
 	if (total == 0) return;
 	auto by = [](const auto& a, const auto& b) { return a.us > b.us; };
@@ -247,9 +282,25 @@ void WriteGroup(uint32_t gi, bool at_exit, double seconds) {
 	if (f == nullptr) return;
 	const double tot = static_cast<double>(total);
 	const bool   wall = gi == GroupWallBefore || gi == GroupWallAfter;
-	std::fprintf(f, "# perfil KYTY_PERFIL_JUEGO: grupo \"%s\" (%u hilos), %s, cada %llu us%s; unidades: us de %s (no cuentas)\n",
+	// (perfil-juego2) Lo que se aparto por dormido y el acierto del hilo adivinado antes del envio.
+	char extra[200] {};
+	if (gi == GroupWallBefore)
+		std::snprintf(extra, sizeof(extra), "; acierto del hilo antes del envio %.0f%% (%llu buenas, %llu de otro hilo, %llu sin envio)",
+		              bk + bd > 0 ? 100.0 * static_cast<double>(bk) / static_cast<double>(bk + bd) : 0.0,
+		              static_cast<unsigned long long>(bk), static_cast<unsigned long long>(bd), static_cast<unsigned long long>(bn));
+	else if (gi == GroupAsleep)
+		std::snprintf(extra, sizeof(extra), "; CPU de hilos que al muestrear ya dormian: la pila es la de la espera, no la del trabajo");
+	else if (!wall)
+		std::snprintf(extra, sizeof(extra), "; %.0f%% de su CPU muestreada era de hilos ya dormidos (a cpu-acabo-durmiendo)",
+		              sampled_ns > 0 ? 100.0 * static_cast<double>(asleep_ns) / static_cast<double>(sampled_ns) : 0.0);
+	if (gi == GroupFrameCpu) {
+		const size_t len = std::strlen(extra);
+		std::snprintf(extra + len, sizeof(extra) - len, "; el hilo del fotograma cambio %llu veces",
+		              static_cast<unsigned long long>(fchg));
+	}
+	std::fprintf(f, "# perfil KYTY_PERFIL_JUEGO: grupo \"%s\" (%u hilos), %s, cada %llu us%s; unidades: us de %s (no cuentas)%s\n",
 	             g.name, nthreads, wall ? "hilo del fotograma por RELOJ" : "hilos del juego por CPU",
-	             static_cast<unsigned long long>(g_period_us), at_exit ? " (final)" : "", wall ? "reloj" : "CPU");
+	             static_cast<unsigned long long>(g_period_us), at_exit ? " (final)" : "", wall ? "reloj" : "CPU", extra);
 	// (perfil-simbolos.py lee "samples N" como total: aqui son us.)
 	std::fprintf(f, "samples %llu failed 0 dropped %llu exe_base 0x%llx muestras %llu segundos %.1f cpu_ms_s %.1f\n",
 	             static_cast<unsigned long long>(total), static_cast<unsigned long long>(dropped),
@@ -309,14 +360,15 @@ void WriteGroup(uint32_t gi, bool at_exit, double seconds) {
 	const double per_s = seconds > 0 ? 1.0 / seconds : 0.0;
 	std::printf("[perfil-juego] %s (%u hilos): %s %.0f ms/s; hoja: juego %.0f%% emulador %.0f%% nucleo %.0f%% otros %.0f%%; emulador "
 	            "(inclusivo, de las 200 pilas mayores):",
-	            g.name, nthreads, wall ? "reloj muestreado" : "CPU", wall ? tot / 1000.0 * per_s : static_cast<double>(cpu_ns) / 1e6 * per_s,
+	            g.name, nthreads, wall ? "reloj muestreado" : gi == GroupAsleep ? "CPU muestreada" : "CPU",
+	            wall || gi == GroupAsleep ? tot / 1000.0 * per_s : static_cast<double>(cpu_ns) / 1e6 * per_s,
 	            100.0 * static_cast<double>(where[0]) / tot, 100.0 * static_cast<double>(where[1]) / tot,
 	            100.0 * static_cast<double>(where[2]) / tot, 100.0 * static_cast<double>(where[3]) / tot);
 	for (size_t i = 0; i < fn.size() && i < 3; ++i)
 		std::printf(" %s %.1f%%", NameOf(fn[i].key).c_str(), 100.0 * static_cast<double>(fn[i].us) / tot);
 	if (hot_guest != 0)
 		std::printf("; juego mas caliente %s %.1f%%", NameOf(hot_guest).c_str(), 100.0 * static_cast<double>(hot_us) / tot);
-	std::printf(" -> %s%s\n", path.c_str(), at_exit ? " (final)" : "");
+	std::printf("%s -> %s%s\n", extra, path.c_str(), at_exit ? " (final)" : "");
 }
 
 std::atomic<int64_t>                  g_measured_ns {0}; // tiempo que conto (ventanas medidas)
@@ -340,6 +392,7 @@ void Run() {
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 	ModuleRange(GetModuleHandleA(nullptr), &g_ranges.exe_begin, &g_ranges.exe_end);
 	ModuleRange(GetModuleHandleA("ntdll.dll"), &g_ranges.ntdll_begin, &g_ranges.ntdll_end);
+	ResolveWaitStubs(); // (perfil-juego2)
 	HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 	if (timer == nullptr) timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
 	// TSC por ns (QueryThreadCycleTime cuenta ciclos del TSC).
@@ -352,11 +405,10 @@ void Run() {
 		const double   ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - c0).count());
 		tpn               = ns > 0 ? static_cast<double>(r1 - r0) / ns : 0;
 	}
-	std::printf("[perfil-juego] ON: hilos del juego cada %llu us, hasta %u muestras de CPU por vuelta + el hilo del fotograma por "
-	            "reloj cada 2 vueltas%s -> %s-<grupo>.txt (cada 30 s y al salir); TSC %.3f/ns\n",
-	            static_cast<unsigned long long>(g_period_us), g_per_tick,
-	            Cadena::g_on.load(std::memory_order_relaxed) ? " (antes / despues del primer envio: KYTY_CADENA=1)" : "",
-	            g_prefix.c_str(), tpn);
+	std::printf("[perfil-juego] ON: hilos del juego cada %llu us, hasta %u muestras de CPU por vuelta + el hilo del fotograma (el "
+	            "del primer envio grafico de cada fotograma) por reloj cada 2 vueltas, antes / despues de ese envio; CPU de hilos ya "
+	            "dormidos aparte (%d esperas del nucleo) -> %s-<grupo>.txt (cada 30 s y al salir); TSC %.3f/ns\n",
+	            static_cast<unsigned long long>(g_period_us), g_per_tick, g_wait_stubs, g_prefix.c_str(), tpn);
 	std::fflush(stdout);
 	static const bool solo_ventanas = std::getenv("KYTY_CONVAR_AB") != nullptr;
 	uint64_t          tick = 0, rotate = 0;
@@ -369,6 +421,15 @@ void Run() {
 	std::vector<Running> running;
 	running.reserve(MaxThreads);
 	uint64_t words[Frames];
+	// (perfil-juego2) Muestras del reloj antes del envio, pendientes de saber que hilo envia en su fotograma.
+	struct Pending {
+		uint32_t seq, tid;
+		uint64_t us;
+		uint64_t words[Frames];
+	};
+	std::vector<Pending> pending;
+	pending.reserve(64);
+	uint32_t last_frame_tid = 0;
 	for (;;) {
 		if (timer != nullptr) {
 			LARGE_INTEGER due {};
@@ -386,6 +447,15 @@ void Run() {
 		if (solo_ventanas) {
 			const int side = MedirFases::g_bda_side.load(std::memory_order_relaxed);
 			counts         = side >= 3 && side < MedirFases::Asiento;
+		}
+		// (perfil-juego2) El hilo del fotograma en esta vuelta: el del primer envio grafico del fotograma en curso (o del
+		// anterior, hasta que el de este envie).
+		const uint32_t frame_tid = g_frame_tid.load(std::memory_order_relaxed);
+		if (frame_tid != 0 && frame_tid != last_frame_tid) {
+			AcquireSRWLockExclusive(&g_table_lock);
+			if (last_frame_tid != 0) ++g_frame_changes;
+			ReleaseSRWLockExclusive(&g_table_lock);
+			last_frame_tid = frame_tid;
 		}
 		// CPU de cada hilo en la vuelta (siempre se lee, para que la siguiente vuelta mida solo su intervalo).
 		running.clear();
@@ -406,7 +476,7 @@ void Run() {
 			if (!counts || tpn <= 0 || d == 0) continue;
 			const auto ns = static_cast<uint64_t>(std::min(static_cast<double>(d) / tpn, static_cast<double>(dt)));
 			AcquireSRWLockExclusive(&g_table_lock);
-			g_groups[th.frame.load(std::memory_order_relaxed) ? GroupFrameCpu : th.group].cpu_ns_total += ns;
+			g_groups[th.tid == frame_tid ? GroupFrameCpu : th.group].cpu_ns_total += ns;
 			ReleaseSRWLockExclusive(&g_table_lock);
 			if (ns * 10 >= static_cast<uint64_t>(dt)) running.push_back({i, ns}); // (corrio >= 10 % de la vuelta)
 		}
@@ -420,25 +490,64 @@ void Run() {
 				Thread&        th = g_threads[r.index];
 				std::memset(words, 0, sizeof(words));
 				if (!LocalPlatform::SampleThread(th.handle, 0, 0, words, Frames) || words[0] == 0) continue; // (suspendido dentro)
+				// (perfil-juego2) Dormido al muestrear: su CPU de la vuelta fue antes y en otro sitio -> "cpu-acabo-durmiendo".
+				const uint32_t gi     = th.tid == frame_tid ? GroupFrameCpu : th.group;
+				const bool     asleep = Asleep(words[0]);
+				const auto     us     = static_cast<uint64_t>(static_cast<double>(r.ns) / 1000.0 * scale);
 				AcquireSRWLockExclusive(&g_table_lock);
-				Record(th.frame.load(std::memory_order_relaxed) ? GroupFrameCpu : th.group, words, static_cast<uint64_t>(static_cast<double>(r.ns) / 1000.0 * scale));
+				g_groups[gi].sampled_ns += us * 1000;
+				if (asleep) g_groups[gi].asleep_ns += us * 1000;
+				Record(asleep ? GroupAsleep : gi, words, us);
 				ReleaseSRWLockExclusive(&g_table_lock);
 			}
 			rotate += k;
 		}
-		// El hilo del fotograma por reloj (corra o espere), cada 2 vueltas.
-		if (counts && (tick & 1u) == 0) {
-			const uint32_t ftid = g_frame_tid.load(std::memory_order_relaxed);
-			for (uint32_t i = 0; i < n && ftid != 0; ++i) {
+		// (perfil-juego2) Las muestras pendientes de antes del envio: cuentan si el primer envio de su fotograma lo hizo el
+		// hilo muestreado; si el fotograma acabo sin envio (o ya no se sabe), se tiran.
+		if (!pending.empty()) {
+			const uint64_t first = g_first.load(std::memory_order_acquire);
+			const auto     fseq  = static_cast<uint32_t>(first >> 32u);
+			const auto     ftid  = static_cast<uint32_t>(first);
+			const uint32_t cur   = g_flip_seq.load(std::memory_order_relaxed);
+			size_t         keep  = 0;
+			AcquireSRWLockExclusive(&g_table_lock);
+			for (auto& p: pending) {
+				if (fseq == p.seq) {
+					if (ftid == p.tid) {
+						Record(GroupWallBefore, p.words, p.us);
+						++g_before_kept;
+					} else {
+						++g_before_dropped;
+					}
+				} else if (p.seq != cur) {
+					++g_before_nosubmit;
+				} else {
+					pending[keep++] = p;
+				}
+			}
+			ReleaseSRWLockExclusive(&g_table_lock);
+			pending.resize(keep);
+		}
+		// El hilo del fotograma por reloj (corra o espere), cada 2 vueltas: despues de su primer envio, el que envio; antes,
+		// el del fotograma anterior (pendiente hasta saber si es el que envia).
+		if (counts && (tick & 1u) == 0 && frame_tid != 0) {
+			const uint32_t seq    = g_flip_seq.load(std::memory_order_acquire);
+			const bool     before = static_cast<uint32_t>(g_first.load(std::memory_order_acquire) >> 32u) != seq;
+			for (uint32_t i = 0; i < n; ++i) {
 				Thread& th = g_threads[i];
-				if (!th.ready.load(std::memory_order_acquire) || th.tid != ftid || th.handle == 0) continue;
-				const bool before = Cadena::g_on.load(std::memory_order_relaxed) && Cadena::g_sub_first.load(std::memory_order_relaxed) == 0;
+				if (!th.ready.load(std::memory_order_acquire) || th.tid != frame_tid || th.handle == 0) continue;
 				std::memset(words, 0, sizeof(words));
 				if (LocalPlatform::SampleThread(th.handle, 0, 0, words, Frames) && words[0] != 0) {
-					AcquireSRWLockExclusive(&g_table_lock);
-					Record(before || !Cadena::g_on.load(std::memory_order_relaxed) ? GroupWallBefore : GroupWallAfter, words,
-					       static_cast<uint64_t>(2 * dt / 1000));
-					ReleaseSRWLockExclusive(&g_table_lock);
+					const auto us = static_cast<uint64_t>(2 * dt / 1000);
+					if (!before) {
+						AcquireSRWLockExclusive(&g_table_lock);
+						Record(GroupWallAfter, words, us);
+						ReleaseSRWLockExclusive(&g_table_lock);
+					} else if (pending.size() < 64) {
+						Pending p {seq, frame_tid, us, {}};
+						std::memcpy(p.words, words, sizeof(words));
+						pending.push_back(p);
+					}
 				}
 				break;
 			}
@@ -452,7 +561,6 @@ void Run() {
 
 void StartOnce() {
 	if (g_started.exchange(true)) return;
-	(void)Cadena::Init(); // (KYTY_CADENA leido ya: los grupos del reloj se nombran con el)
 	if (const char* v = std::getenv("KYTY_PERFIL_JUEGO_US"); v != nullptr) {
 		const long us = std::strtol(v, nullptr, 10);
 		if (us >= 200 && us <= 20000) g_period_us = static_cast<uint64_t>(us);
@@ -461,10 +569,10 @@ void StartOnce() {
 		const long k = std::strtol(v, nullptr, 10);
 		if (k >= 1 && k <= 16) g_per_tick = static_cast<uint32_t>(k);
 	}
-	std::snprintf(g_groups[GroupWallBefore].name, sizeof(g_groups[0].name), "%s",
-	              Cadena::g_on.load(std::memory_order_relaxed) ? "fotograma-reloj-antes-del-envio" : "fotograma-reloj");
+	std::snprintf(g_groups[GroupWallBefore].name, sizeof(g_groups[0].name), "fotograma-reloj-antes-del-envio");
 	std::snprintf(g_groups[GroupWallAfter].name, sizeof(g_groups[0].name), "fotograma-reloj-despues-del-envio");
 	std::snprintf(g_groups[GroupFrameCpu].name, sizeof(g_groups[0].name), "fotograma-cpu");
+	std::snprintf(g_groups[GroupAsleep].name, sizeof(g_groups[0].name), "cpu-acabo-durmiendo");
 	std::snprintf(g_groups[GroupOthers].name, sizeof(g_groups[0].name), "otros");
 	if (const char* log = std::getenv("KYTY_RUN_LOG"); log != nullptr && *log != '\0') {
 		const std::string run   = log;
@@ -488,43 +596,37 @@ void StartOnce() {
 	}
 }
 
-void Add(const char* name, bool frame) {
+// Registra el hilo que llama (una vez); devuelve su indice o MaxThreads.
+uint32_t Add(const char* name) {
 	const uint32_t tid = LocalPlatform::ThreadId();
 	const uint32_t n   = std::min(g_thread_count.load(std::memory_order_acquire), MaxThreads);
 	for (uint32_t i = 0; i < n; ++i) {
 		Thread& th = g_threads[i];
-		if (th.ready.load(std::memory_order_acquire) && th.tid == tid && th.alive.load(std::memory_order_relaxed)) {
-			if (frame) {
-				th.frame.store(true, std::memory_order_relaxed);
-				g_frame_tid.store(tid, std::memory_order_relaxed);
-			}
-			return;
-		}
+		if (th.ready.load(std::memory_order_acquire) && th.tid == tid && th.alive.load(std::memory_order_relaxed)) return i;
 	}
 	const uint32_t i = g_thread_count.fetch_add(1, std::memory_order_acq_rel);
-	if (i >= MaxThreads) return;
+	if (i >= MaxThreads) return MaxThreads;
 	Thread& th = g_threads[i];
 	th.tid     = tid;
 	th.handle  = LocalPlatform::OpenThreadForSampling(tid);
 	std::snprintf(th.name, sizeof(th.name), "%s", name != nullptr ? name : "");
 	th.group = GroupOf(name);
-	th.frame.store(frame, std::memory_order_relaxed);
 	{
 		AcquireSRWLockExclusive(&g_table_lock);
-		++g_groups[frame ? GroupFrameCpu : th.group].threads;
+		++g_groups[th.group].threads;
 		ReleaseSRWLockExclusive(&g_table_lock);
 	}
 	th.alive.store(true, std::memory_order_relaxed);
 	th.ready.store(true, std::memory_order_release);
-	if (frame) g_frame_tid.store(tid, std::memory_order_relaxed);
 	StartOnce();
+	return i;
 }
 
 } // namespace
 
 void RegisterSlow(const char* name) noexcept {
 	try {
-		Add(name, false);
+		(void)Add(name);
 	} catch (...) {
 	}
 }
@@ -540,9 +642,36 @@ void UnregisterSlow() noexcept {
 
 void FrameThreadSlow() noexcept {
 	try {
-		Add("fotograma", true);
+		(void)Add("fotograma");
 	} catch (...) {
 	}
+}
+
+// (perfil-juego2) Envio grafico (hilo del juego): el primero de cada epoca de flip marca el hilo del fotograma.
+void OnSubmitSlow() noexcept {
+	const uint32_t seq   = g_flip_seq.load(std::memory_order_acquire);
+	uint64_t       first = g_first.load(std::memory_order_relaxed);
+	if (static_cast<uint32_t>(first >> 32u) == seq) return; // (no es el primero)
+	const uint32_t tid = LocalPlatform::ThreadId();
+	if (!g_first.compare_exchange_strong(first, static_cast<uint64_t>(seq) << 32u | tid, std::memory_order_acq_rel)) return;
+	g_frame_tid.store(tid, std::memory_order_relaxed);
+	thread_local bool seen = false; // (una vez por hilo: registrarlo si no lo estaba y contarlo)
+	if (seen) return;
+	seen = true;
+	try {
+		const uint32_t i = Add("fotograma");
+		if (i < MaxThreads && !g_threads[i].ever_frame) {
+			AcquireSRWLockExclusive(&g_table_lock);
+			g_threads[i].ever_frame = true;
+			++g_frame_threads;
+			ReleaseSRWLockExclusive(&g_table_lock);
+		}
+	} catch (...) {
+	}
+}
+
+void OnFlipSlow() noexcept {
+	g_flip_seq.fetch_add(1, std::memory_order_acq_rel);
 }
 
 #else
@@ -550,6 +679,8 @@ void FrameThreadSlow() noexcept {
 void RegisterSlow(const char* /*name*/) noexcept {}
 void UnregisterSlow() noexcept {}
 void FrameThreadSlow() noexcept {}
+void OnSubmitSlow() noexcept {}
+void OnFlipSlow() noexcept {}
 
 #endif
 

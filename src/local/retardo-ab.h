@@ -9,6 +9,15 @@
 //   21..27 dispatches: 21 entrada 22 evaluar 23 set 24 BDA 25 bloques 26 args 27 emision
 //   50     hilo de render, de una vez al final del fotograma (flip)
 //   60     hilo del juego, en la lectura del mando (una vez por fotograma del juego; el retardo se reparte si lee mas)
+// (causa-juego) Lado del juego, UNA vez por fotograma (el primero que pasa tras cada flip del render se lleva el retardo
+// entero; necesita KYTY_RETARDO_AB=1 al arrancar: los ganchos del eboot solo se ponen entonces, loader/demonsSoulsRetardo.inc):
+//   61     juego-tick: entrada del tick del fotograma del juego eboot+0xb27ec0 (vtable+0x88 del objeto del juego; el bucle
+//          principal lo llama en eboot+0xb27c30)
+//   62     juego-fase18: entrada de eboot+0xb0e390 (lo llama el tick en 0xb27ffa / 0xb28023), antes de 0xb0d2e0(mundo, 0x18),
+//          que reparte trabajos y espera cada lote con 0x8351b0 en 0xb0d674 ([lote+0x40] == 0, gestor q[0x2ee6550])
+//   63     juego-tras-espera: al volver de eboot+0xb0e390 (ya acabada la espera de 0xb0d674), en el mismo hilo
+//   64     envio-1: el primer envio grafico del fotograma (GuestGpu::Submit, hilo del juego, antes de su cerrojo)
+//   65     suspend: entrada de AgcSuspendPoint (fin del fotograma del juego), antes de GuestGpu::Done
 // Linea [retardo-ab] cada 30 s y al cerrar cada ciclo: por codigo, fotogramas, fotograma medio, ocupado medio del render,
 // retardo metido de verdad (us/fot) y PENDIENTE = (fotograma - fotograma de las bases KYTY_RETARDO=0) / retardo metido.
 // Apagado: una carga estatica por marca (dentro de medir-fases, que ya la paga) y una en la lectura del mando.
@@ -71,6 +80,8 @@ namespace RetardoAb {
 }
 
 inline std::atomic<uint64_t> g_hits_cur {0}, g_hits_last {0}, g_injected_ns {0};
+inline std::atomic<uint64_t> g_epoch {1}; // (causa-juego) flips del render: una vez por fotograma
+inline std::atomic<uint64_t> g_once[8] {}; // (causa-juego) la ultima epoca que se llevo el retardo, por codigo 61..68
 inline std::atomic<uint64_t> g_game_cur {0}, g_game_last {0};
 // Esperas del hilo de render en la cola de flips (videoOut.cpp): WAIT_FLIP_DONE (FlipQueue::Wait) y hueco de envio.
 inline std::atomic<uint64_t> g_flip_wait_ns {0}, g_slot_wait_ns {0}, g_pool_wait_ns {0}; // (+ frame preparado libre, swapchain.cpp)
@@ -101,6 +112,18 @@ inline void OnGameTick() {
 	SpinShare(g_game_cur, g_game_last);
 }
 
+// (causa-juego) Un sitio del lado del juego (codigo 61..68): si las ventanas lo piden, el primero que pasa tras cada flip
+// mete el retardo entero (KYTY_RETARDO_US) en su hilo. Apagado: una carga estatica.
+inline void OnceSite(int code) {
+	if (!On() || Code() != code) return;
+	const int i = code - 61;
+	if (i < 0 || i >= 8) return;
+	const uint64_t e   = g_epoch.load(std::memory_order_relaxed);
+	uint64_t       old = g_once[i].load(std::memory_order_relaxed);
+	if (old == e || !g_once[i].compare_exchange_strong(old, e, std::memory_order_relaxed)) return;
+	Spin(BudgetNs());
+}
+
 struct Acc {
 	uint64_t frames = 0;
 	double   frame_ms = 0, busy_ms = 0, inj_ms = 0, flipw_ms = 0, slotw_ms = 0, poolw_ms = 0;
@@ -118,6 +141,8 @@ inline const char* CodeName(int c) {
 	if (c >= 21 && c <= 27) return x[c - 21];
 	if (c == 50) return "render-flip";
 	if (c == 60) return "juego";
+	static const char* j[] = {"juego-tick", "juego-fase18", "juego-tras-espera", "envio-1", "suspend"};
+	if (c >= 61 && c <= 65) return j[c - 61];
 	return "?";
 }
 
@@ -153,6 +178,7 @@ inline void OnFlip(int side, int asiento, int64_t flip_ns, int64_t idle_ns) {
 	static int     last_code = -1;
 	g_hits_last.store(g_hits_cur.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
 	g_game_last.store(g_game_cur.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+	g_epoch.fetch_add(1, std::memory_order_relaxed); // (causa-juego)
 	const int code = Code();
 	if (code == 50) Spin(BudgetNs());
 	const uint64_t inj = g_injected_ns.exchange(0, std::memory_order_relaxed);

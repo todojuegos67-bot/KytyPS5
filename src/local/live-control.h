@@ -52,6 +52,7 @@
 #include "ds-sombras-ab.h" // (sombras-ab, KYTY_NATIVO_SOMBRAS_AB)
 #include "local/cpu-pequena.h"
 #include "local/nucleo.h" // (nucleo, KYTY_NUCLEO)
+#include "local/perfil-juego.h" // (perfil-juego2)
 #include "local/medir-fases.h" // (medir-fases, KYTY_MEDIR_FASES)
 #include "local/convar-ab.h" // (convar-ab, KYTY_CONVAR_AB)
 #include "local/lod-3d-real.h" // (lod-3d, KYTY_LOD_3D_REAL)
@@ -567,6 +568,7 @@ inline void Flip() {
 	Lod3dReal::OnFlip(); // (lod-3d, KYTY_LOD_3D_REAL: el LOD por la altura 3D real; cada 0,5 s una lectura)
 	RetardoAb::OnFlip(MedirFases::g_bda_side.load(std::memory_order_relaxed), MedirFases::Asiento, flip_ns, g_render_idle_ns); // (retardo-ab, KYTY_RETARDO_AB; una carga si apagado)
 	if (Cadena::Init()) Cadena::OnFlip(); // (cadena, KYTY_CADENA; una carga si apagado)
+	PerfilJuego::OnFlip(); // (perfil-juego2, KYTY_PERFIL_JUEGO: epoca del hilo del fotograma; una carga si apagado)
 	MedirFases::OnFlip(); // (medir-fases, KYTY_MEDIR_FASES: coste real por fase, 1 de cada 64; una carga si apagado)
 	Copia1::NoteFrame();    // (copia1: the [copia1] line's frames)
 	if (SlowLog::HitchThreshold() > 0.0) {
