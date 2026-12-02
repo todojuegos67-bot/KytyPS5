@@ -96,6 +96,213 @@ uint8_t Rd8(uint64_t a) {
 	return Libs::LibKernel::Memory::NativeGuardedRead(&v, reinterpret_cast<const void*>(a), 1) ? v : 0;
 }
 
+// ---- (invfall1) The guest fell into the void in the host's world (log NINJA25 20261202-204724: the guest in block 20070
+// at the 1-1 start, the host zakariaot in 20073; the guest appeared at the host's x,z and fell to y=-1500).
+// Ghidra (eboot 01.007.000): the "summon sign load info" is THREE things that go together, in the game data
+// gd = *(0x27bf378): +0xb40 position (FUN_002f1480), +0xb50 facing (FUN_002f1530) and +0x50 the MAP UID string
+// (FUN_002f1570(ptr, len) -> FUN_007f4790 copies it: {char* data, len, cap, refcount*}). SetSosSignPos (FUN_0021afd0)
+// takes the uid from the player's current section (FUN_008dec70(world, key 0x753d3013:0x25257a2) -> FUN_00f0a1e0: the
+// first linked entity with a name, its +0x278), and the other writer, FUN_0021c290, takes all three from ONE MSB point
+// of the player's zone (FUN_003ec500: entity 4000 + zone % 1000, +0x14 pos, +0x20 rot, +0x50 uid). When the game loads
+// as a guest (FUN_00784680, FUN_0064ad90(net) = client) it makes +0x50 the default map uid (FUN_002f0f80 -> gd+0x30)
+// and loads THAT section's area first, then puts the player at +0xb40. Before: the guest's own uid (its section, 20070)
+// with the HOST's position (section 20073): the player was put where nothing of its section is -> no ground, a fall.
+// Now the host sends its own three (it runs the same SetSosSignPos on itself, what a blue eye stone does anywhere:
+// only its own sign info changes) and the guest puts all three. Format of "posicion" / "destino":
+// "x,y,z;r=a,b,c,d;u=<uid hex>;b=<zone>" (an older server / host keeps only "x,y,z": then the safety net below).
+std::string ReadUid(uint64_t at) { // a game string {data, len, cap, refcount} at |at|
+	const uint64_t data = Rd64(at), len = Rd64(at + 8);
+	std::string    s;
+	if (data == 0 || len == 0 || len > 512) return s;
+	s.resize(len);
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(s.data(), reinterpret_cast<const void*>(data), len)) s.clear();
+	return s;
+}
+std::string Hex(const std::string& s) {
+	static const char* d = "0123456789abcdef";
+	std::string        h;
+	for (unsigned char c: s) h += d[c >> 4], h += d[c & 15];
+	return h;
+}
+std::string Unhex(const std::string& h) {
+	std::string s;
+	const auto  v = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+	for (size_t i = 0; i + 1 < h.size(); i += 2) {
+		const int a = v(h[i]), b = v(h[i + 1]);
+		if (a < 0 || b < 0) return {};
+		s += static_cast<char>(a * 16 + b);
+	}
+	return s;
+}
+std::string Printable(const std::string& s) {
+	std::string p;
+	for (unsigned char c: s) p += (c >= 32 && c < 127) ? static_cast<char>(c) : '?';
+	return p;
+}
+std::string Field(const std::string& text, const char* key) { // ";key=value" of the "posicion" text
+	const std::string k = std::string(";") + key + "=";
+	const size_t      a = text.find(k);
+	if (a == std::string::npos) return {};
+	const size_t b = text.find(';', a + k.size());
+	return text.substr(a + k.size(), b == std::string::npos ? std::string::npos : b - a - k.size());
+}
+int PlayerZone() {
+	const uint64_t world = Rd64(kEb + 0x27cf378), chr = world ? Rd64(world + 0x258) : 0;
+	return chr ? static_cast<int>(Rd32(chr + 0x674)) : -9;
+}
+// Host, game thread: its spot, facing, map uid and zone, as the game itself stores them for a sign (SetSosSignPos).
+bool HostLoadInfo(std::string* out) {
+	const uint64_t gd = Rd64(kEb + 0x27bf378);
+	if (gd == 0 || !reinterpret_cast<bool(KYTY_SYSV_ABI*)()>(kEb + 0x21afd0)()) return false;
+	float p[3] {}, r[4] {};
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(p, reinterpret_cast<const void*>(gd + 0xb40), sizeof(p)) ||
+	    !Libs::LibKernel::Memory::NativeGuardedRead(r, reinterpret_cast<const void*>(gd + 0xb50), sizeof(r)))
+		return false;
+	const std::string uid = ReadUid(gd + 0x50);
+	char              b[160];
+	std::snprintf(b, sizeof(b), "%.4f,%.4f,%.4f;r=%.5f,%.5f,%.5f,%.5f", p[0], p[1], p[2], r[0], r[1], r[2], r[3]);
+	*out = std::string(b) + (uid.empty() ? "" : ";u=" + Hex(uid)) + ";b=" + std::to_string(PlayerZone());
+	std::printf("[invocar] anfitrion: sitio de aparicion para tus invitados (%.2f,%.2f,%.2f), mapa '%s', bloque %d (SetSosSignPos del juego)\n", p[0], p[1],
+	            p[2], Printable(uid).c_str(), PlayerZone());
+	return true;
+}
+
+// ---- (invfall1) Safety net, guest: after entering the host's world, if the player falls (more than 25 m in 2 s, or
+// below 60 m under the spot it was put at, or under y -400) during its first 120 s there (the void anytime in the
+// session), it is put back by the game's own warp request (ChrCtrl = chr+0x38: +0x100 position, +0x110 angles,
+// +0xfc = 1, applied by the game the next frame: loader/demonsSoulsWarp.cpp WarpPlayer / Glide) next to the host:
+// the host's PlayerIns in this world (ChrInsMan *(0x27cf378): +0x18 array, +0x20 count; PlayerIns vtable 0x2583030,
+// golpes.h; position FUN_00325bb0) or, without it, the spot the host sent. The request is repeated every 16 ms for a
+// few seconds (the player held there while the game streams that part of the map in), then let go; up to 4 times.
+struct Rescue {
+	std::mutex                            m;
+	bool                                  armed = false;     // a summon of mine is on (until the session ends)
+	std::chrono::steady_clock::time_point armed_at {};
+	bool                                  in    = false;     // in the host's world (state 6 seen)
+	std::chrono::steady_clock::time_point since {};          // state 6 since
+	float                                 dest[3] {};        // the spot the host sent
+	bool                                  have_dest = false;
+	std::deque<std::pair<std::chrono::steady_clock::time_point, float>> ys; // the last 2 s of the player's y
+	int                                   tries = 0;
+	std::chrono::steady_clock::time_point quiet {};          // no new check before (a hold running)
+};
+Rescue           g_rescue;
+std::atomic<int> g_hold_gen {0};
+
+bool ChrPos(uint64_t chr, float out[3]) { // FUN_00325bb0: x, y in rax, z in rdx (as HostSpot)
+	struct Ret {
+		uint64_t xy, z;
+	};
+	if (chr == 0) return false;
+	const Ret r = reinterpret_cast<Ret(KYTY_SYSV_ABI*)(uint64_t)>(kEb + 0x325bb0)(chr);
+	out[0] = std::bit_cast<float>(static_cast<uint32_t>(r.xy)), out[1] = std::bit_cast<float>(static_cast<uint32_t>(r.xy >> 32));
+	out[2] = std::bit_cast<float>(static_cast<uint32_t>(r.z));
+	return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+}
+// The host's PlayerIns in this world: another PlayerIns (vtable 0x2583030) not falling, the closest to |near|.
+bool HostChrPos(const float near_to[3], float out[3]) {
+	const uint64_t man = Rd64(kEb + 0x27cf378), me = man ? Rd64(man + 0x258) : 0, arr = man ? Rd64(man + 0x18) : 0;
+	const int      n   = man ? static_cast<int>(Rd32(man + 0x20)) : 0;
+	float          best = 1e30f;
+	bool           ok   = false;
+	for (int i = 0; arr != 0 && i < n && i < 4096; i++) {
+		const uint64_t c = Rd64(arr + 8ull * static_cast<uint64_t>(i));
+		if (c == 0 || c == me || Rd64(c) != kEb + 0x2583030) continue;
+		float p[3];
+		if (!ChrPos(c, p) || p[1] < -300.0f) continue;
+		const float d = near_to ? (p[0] - near_to[0]) * (p[0] - near_to[0]) + (p[2] - near_to[2]) * (p[2] - near_to[2]) : 0.0f;
+		if (d < best) best = d, out[0] = p[0], out[1] = p[1], out[2] = p[2], ok = true;
+	}
+	return ok;
+}
+void HoldAt(const float at[3], double seconds) { // the game's warp request every 16 ms (its own thread, as Glide)
+	const int gen = ++g_hold_gen;
+	const float x = at[0], y = at[1], z = at[2];
+	std::thread([gen, x, y, z, seconds] {
+		const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+		while (std::chrono::steady_clock::now() < end && g_hold_gen.load() == gen) {
+			const uint64_t man = Rd64(kEb + 0x27cf378), chr = man ? Rd64(man + 0x258) : 0, ctrl = chr ? Rd64(chr + 0x38) : 0;
+			const uint64_t body = ctrl ? Rd64(ctrl + 0x20) : 0;
+			float          ang[4] {};
+			if (body != 0 && Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), sizeof(ang))) {
+				const float pos[4] = {x, y, z, 1.0f};
+				auto*       req    = reinterpret_cast<uint8_t*>(ctrl);
+				std::memcpy(req + 0x100, pos, sizeof(pos));
+				std::memcpy(req + 0x110, ang, sizeof(ang));
+				std::atomic_signal_fence(std::memory_order_seq_cst);
+				*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(16));
+		}
+	}).detach();
+}
+void RescueTick(int st, std::chrono::steady_clock::time_point now) { // game thread, every 250 ms
+	std::lock_guard lock(g_rescue.m);
+	if (!g_rescue.armed) return;
+	if (st != 6) {
+		if (!g_rescue.in && now - g_rescue.armed_at > std::chrono::minutes(3)) g_rescue.armed = false; // never summoned
+		if (g_rescue.in && (st == 0 || st == 7)) { // the session is over: off
+			g_rescue.armed = g_rescue.in = false;
+			++g_hold_gen;
+			std::printf("[invocar] red de seguridad: sesion terminada (%d recolocaciones)\n", g_rescue.tries);
+			std::fflush(stdout);
+		}
+		return;
+	}
+	if (!g_rescue.in) {
+		g_rescue.in = true, g_rescue.since = now, g_rescue.ys.clear();
+		std::printf("[invocar] red de seguridad: en el mundo del anfitrion, vigilando caidas\n");
+		std::fflush(stdout);
+	}
+	const uint64_t man = Rd64(kEb + 0x27cf378), chr = man ? Rd64(man + 0x258) : 0;
+	float          p[3];
+	if (!ChrPos(chr, p) || now < g_rescue.quiet) return;
+	auto& ys = g_rescue.ys;
+	static uint64_t last_chr = 0;
+	static float    last_x = 0, last_z = 0;
+	if (chr != last_chr || std::fabs(p[0] - last_x) + std::fabs(p[2] - last_z) > 30.0f) ys.clear(); // a load / warp, not a fall
+	last_chr = chr, last_x = p[0], last_z = p[2];
+	ys.emplace_back(now, p[1]);
+	while (!ys.empty() && now - ys.front().first > std::chrono::seconds(2)) ys.pop_front();
+	const bool  early = now - g_rescue.since < std::chrono::seconds(120);
+	const float drop  = ys.front().second - p[1];
+	const char* why   = p[1] < -400.0f                                             ? "bajo el mundo (y < -400)"
+	                    : early && drop > 25.0f                                    ? "cae mas de 25 m en 2 s"
+	                    : early && g_rescue.have_dest && p[1] < g_rescue.dest[1] - 60.0f ? "60 m por debajo del sitio del anfitrion"
+	                                                                               : nullptr;
+	if (why == nullptr) return;
+	if (g_rescue.tries >= 4) {
+		static auto told = std::chrono::steady_clock::time_point {};
+		if (now - told > std::chrono::seconds(10)) {
+			told = now;
+			std::printf("[invocar] red de seguridad: sigue cayendo (y=%.1f) tras 4 recolocaciones: no se insiste\n", p[1]);
+			std::fflush(stdout);
+		}
+		return;
+	}
+	float       at[3];
+	const char* from = "su PlayerIns en este mundo";
+	if (!HostChrPos(g_rescue.have_dest ? g_rescue.dest : nullptr, at)) {
+		if (!g_rescue.have_dest) {
+			std::printf("[invocar] red de seguridad: %s (%.1f,%.1f,%.1f) pero sin posicion del anfitrion\n", why, p[0], p[1], p[2]);
+			std::fflush(stdout);
+			g_rescue.quiet = now + std::chrono::seconds(2);
+			return;
+		}
+		at[0] = g_rescue.dest[0], at[1] = g_rescue.dest[1], at[2] = g_rescue.dest[2], from = "el sitio que envio";
+	}
+	at[1] += 0.5f; // just above its feet
+	g_rescue.tries++;
+	const double hold = 3.0 + 2.0 * g_rescue.tries; // 5, 7, 9, 11 s
+	HoldAt(at, hold);
+	g_rescue.quiet = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(hold + 1.0));
+	ys.clear();
+	std::printf("[invocar] red de seguridad: %s en (%.1f,%.1f,%.1f), bloque %d -> recolocado junto al anfitrion (%s) en (%.1f,%.1f,%.1f), "
+	            "sujeto %.0f s por la peticion de warp del juego (intento %d de 4)\n",
+	            why, p[0], p[1], p[2], PlayerZone(), from, at[0], at[1], at[2], hold, g_rescue.tries);
+	std::fflush(stdout);
+}
+
 void PlaceInvisibleSign() { // guest, game thread
 	using GetW  = uint64_t(KYTY_SYSV_ABI*)();
 	using Place = void(KYTY_SYSV_ABI*)(uint64_t, char);
@@ -121,12 +328,35 @@ void PlaceInvisibleSign() { // guest, game thread
 	}
 	const bool have_dest = std::sscanf(dest_text.c_str(), "%f,%f,%f", &dest[0], &dest[1], &dest[2]) == 3;
 	const uint64_t gd = Rd64(kEb + 0x27bf378);
+	// (invfall1) the three together: the host's position, facing and map uid (see HostLoadInfo)
+	const std::string my_uid  = gd != 0 ? ReadUid(gd + 0x50) : std::string();
+	const std::string host_uid = Unhex(Field(dest_text, "u"));
+	const std::string host_zone = Field(dest_text, "b");
+	float             rot[4] {};
+	const bool        have_rot = std::sscanf(Field(dest_text, "r").c_str(), "%f,%f,%f,%f", &rot[0], &rot[1], &rot[2], &rot[3]) == 4;
+	const char*       how      = "propio (posicion, orientacion y mapa del invitado)";
 	if (load_info && have_dest && gd != 0) {
 		auto* f = reinterpret_cast<float*>(gd + 0xb40);
 		f[0] = dest[0], f[1] = dest[1], f[2] = dest[2];
+		how = "posicion del anfitrion con el mapa del invitado (anfitrion sin version nueva: la red de seguridad vigila)";
+		if (!host_uid.empty()) {
+			if (have_rot) std::memcpy(reinterpret_cast<void*>(gd + 0xb50), rot, sizeof(rot));
+			reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t, uint64_t)>(kEb + 0x2f1570)(reinterpret_cast<uint64_t>(host_uid.data()), host_uid.size());
+			how = ReadUid(gd + 0x50) == host_uid ? "del anfitrion entero (posicion, orientacion y mapa, FUN_002f1570)" : "del anfitrion, pero el mapa NO quedo puesto";
+		}
 	}
 	std::printf("[invocar] aparicion: SetSosSignPos %s, sitio %s (%s)\n", load_info ? "ok" : "FALLO", have_dest ? "del anfitrion" : "propio",
 	            dest_text.empty() ? "sin destino del servidor" : dest_text.c_str());
+	std::printf("[invocar] aparicion: invitado bloque %d mapa '%s' | anfitrion bloque %s mapa '%s' (%s) -> se usa: %s\n", PlayerZone(), Printable(my_uid).c_str(),
+	            host_zone.empty() ? "?" : host_zone.c_str(), Printable(host_uid).c_str(),
+	            host_uid.empty() ? "sin mapa" : host_uid == my_uid ? "mismo mapa" : "OTRO mapa/bloque", how);
+	{ // (invfall1) the safety net, from now until this summon's session ends
+		std::lock_guard lock(g_rescue.m);
+		g_rescue.armed = true, g_rescue.in = false, g_rescue.tries = 0, g_rescue.ys.clear();
+		g_rescue.armed_at = std::chrono::steady_clock::now();
+		g_rescue.have_dest = have_dest;
+		if (have_dest) std::memcpy(g_rescue.dest, dest, sizeof(dest));
+	}
 	{ // (repetir3) a sign of an earlier F3 summon still down (log B 20261201-030321: "propia=1" when the duel's red
 	  // sign went down): taken away first, as the game does (FUN_00679970: deleteSummonSign, +0x11c 0)
 		const uint64_t m = Rd64(lv2 + 8);
@@ -359,6 +589,7 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 		const uint64_t net = Rd64(kEb + 0x282aa30);
 		const int      st  = net != 0 ? static_cast<int>(Rd32(net + 0x74)) : 0;
 		g_net_state        = st;
+		RescueTick(st, now); // (invfall1)
 		{ // (flags1) The world's event flags, to see whose world state a guest plays with: a bit array at *(0x27bf328)
 		  // (IsCompleteEvent @0x213ab0 -> FUN_002a7550: bit N of byte N >> 3, N < 0x4680). Logged on entering a session
 		  // (host or guest) and every 30 s in it. 0: castle gate lever; 240-242: the 1-1 host-only light fogs; 4096:
@@ -462,7 +693,7 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 	}
 	if (g_need_spot.exchange(false)) { // (invocar7) a guest accepted: where it will appear
 		std::string spot;
-		if (HostSpot(&spot)) {
+		if (HostLoadInfo(&spot) || HostSpot(&spot)) { // (invfall1) position + facing + map uid + zone; else only x,y,z
 			std::lock_guard lock(g_m);
 			Queue("posicion", spot, false);
 			std::printf("[invocar] tus invitados apareceran en %s\n", spot.c_str());
