@@ -780,6 +780,10 @@ std::string InvokeGroup() {
 	return g_group;
 }
 
+std::atomic<bool> g_rando_adopta {false}; // (rando-visita)
+void SetRandoAdopta(bool on) { g_rando_adopta = on; }
+bool RandoAdopta() { return g_rando_adopta.load(); }
+
 bool Invoke(const std::string& host_port, const std::string& name, const std::string& password, const std::string& op, const std::string& to,
             const std::string& id, bool yes, InvokeState* state, std::string* error) {
 	using OnlineCore::J;
@@ -793,6 +797,11 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 	// (invocar6) the randomizer's sala (KYTY_DS_SALA, "" without it): F3 lists and invites only players with the same
 	// world (same seed / difficulty / worlds), as the randomizer's online already keeps them apart.
 	if (const char* sala = std::getenv("KYTY_DS_SALA"); sala != nullptr) body.Set("sala", J::Str(sala));
+	// (rando-visita) my randomizer world (so a guest can take it) and whether my game can take another one live.
+	if (const char* m = std::getenv("KYTY_DS_SALA_MUNDO"); m != nullptr && m[0] != '\0' && std::getenv("KYTY_DS_SALA") != nullptr &&
+	                                                        std::getenv("KYTY_DS_SALA")[0] != '\0')
+		body.Set("sala_mundo", J::Str(m));
+	body.Set("adopta", J::Bool(RandoAdopta()));
 	if (const std::string g = InvokeGroup(); !g.empty()) body.Set("grupo", J::Str(g)); // (grupo2)
 	int         status = 0;
 	std::string reply;
@@ -820,13 +829,17 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 		if (const J* c = j.Get("invitaciones"))
 			for (const auto& e: c->a)
 				state->invitations.push_back({e.Get("id") ? e.Get("id")->AsStr() : "", e.Get("de") ? e.Get("de")->AsStr() : "", e.Get("t") ? e.Get("t")->AsInt() : 0,
-				                              e.Get("invasion") != nullptr && e.Get("invasion")->t == J::T::Bool && e.Get("invasion")->b});
+				                              e.Get("invasion") != nullptr && e.Get("invasion")->t == J::T::Bool && e.Get("invasion")->b,
+				                              e.Get("sala_mundo") ? e.Get("sala_mundo")->AsStr() : std::string(), e.Get("sala_mundo") != nullptr,
+				                              e.Get("sala_clave") ? e.Get("sala_clave")->AsStr() : std::string()}); // (rando-visita)
 		if (const J* c = j.Get("respuestas"))
 			for (const auto& e: c->a)
 				state->answers.push_back({e.Get("id") ? e.Get("id")->AsStr() : "", e.Get("a") ? e.Get("a")->AsStr() : "",
 				                          e.Get("si") != nullptr && e.Get("si")->t == J::T::Bool && e.Get("si")->b,
 				                          e.Get("cuenta") ? e.Get("cuenta")->AsStr() : std::string(),
-				                          e.Get("invasion") != nullptr && e.Get("invasion")->t == J::T::Bool && e.Get("invasion")->b});
+				                          e.Get("invasion") != nullptr && e.Get("invasion")->t == J::T::Bool && e.Get("invasion")->b,
+				                          e.Get("sala_mundo") ? e.Get("sala_mundo")->AsStr() : std::string(), e.Get("sala_mundo") != nullptr,
+				                              e.Get("sala_clave") ? e.Get("sala_clave")->AsStr() : std::string()}); // (rando-visita)
 		if (const J* i = j.Get("id")) state->id = i->AsStr();
 		if (const J* v = j.Get("cuenta_invasor")) state->invader = v->AsStr(); // (duelo1)
 		if (const J* v = j.Get("puntos")) state->points = v->AsInt(); // (nivel1)
