@@ -5500,14 +5500,17 @@ private:
 		// line's PROTECT BY ORIGIN.
 		struct GpuProtectTimer {
 			bool                                  on    = Raiz::On();
-			bool                                  gpu   = on && Graphics::GuestGpu::IsGpuThread();
+			bool                                  censo = ::CensoCoh::On(); // (censo-coh: por etiqueta del juego)
+			bool                                  gpu   = (on || censo) && Graphics::GuestGpu::IsGpuThread();
 			uint64_t                              pages = 0;
 			uint64_t                              range_vaddr = 0, range_size = 0; // (g1)
-			std::chrono::steady_clock::time_point start = on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+			std::chrono::steady_clock::time_point start = (on || censo) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 			~GpuProtectTimer() {
-				if (!on) return;
+				if (!on && !censo) return;
 				const auto ns = static_cast<uint64_t>(
 				    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+				if (censo) ::CensoCoh::NoteProtect(range_vaddr, range_size, ns, gpu); // (censo-coh)
+				if (!on) return;
 				const auto us = ns / 1000u;
 				Raiz::NoteProtect(gpu, pages, us);
 				G1::NoteProtect(gpu, Raiz::t_protect_origin, range_vaddr, range_size, ns); // (g1, KYTY_G1_PROBE: by label and pass)
@@ -5526,7 +5529,8 @@ private:
 		// at all (read-track / read-flush / write-track / sync / reapply to read-only or no-access): nothing is done.
 		if (::NativoCubierto::SkipWatch(vaddr, size, Raiz::t_protect_origin,
 		                                mode == VirtualMemory::Mode::NoAccess || mode == VirtualMemory::Mode::Read)) {
-			gpu_timer.on = false;
+			gpu_timer.on    = false;
+			gpu_timer.censo = false;
 			return true;
 		}
 		::FrameNativo::NoteProtect(vaddr, size); // (FRAME-NATIVO) every change, by the memory map's label

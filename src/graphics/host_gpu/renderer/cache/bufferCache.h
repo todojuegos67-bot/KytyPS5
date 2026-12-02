@@ -366,6 +366,7 @@ public:
 	}
 	[[nodiscard]] uint64_t CpuModificationEpoch(uint64_t vaddr, uint64_t size) const {
 		if (!GuestRange {vaddr, size}.Valid()) return 0;
+		if (::CensoCoh::On()) ::CensoCoh::Add(vaddr, ::CensoCoh::EpocaConsulta, 1); // (censo-coh)
 		PolicyBeforeUse(vaddr, size, false); // (policy1)
 		constexpr uint64_t MaxRegions = 64;
 		const uint64_t     first      = vaddr / TRACKER_REGION_SIZE;

@@ -89,5 +89,9 @@ size_t RangesOf(const char* const* labels, size_t label_count, uint64_t* out, si
 // DCB block seen in the last 5 s when no range does) into `out`; false and "" when none does or there is no snapshot.
 // Lock-free, no guest read; a scan of the whole snapshot: for reports, not for the fault path.
 bool LabelAt(uint64_t address, char* out, size_t out_size) noexcept;
+// (censo-coh, KYTY_CENSO_COH) Every range of the last snapshot with its label index, and the label names (16 chars +
+// NUL): begins[i] = label << 56 | begin, ends[i] = end. Returns how many ranges; SIZE_MAX when there is no snapshot to
+// read (map off, not read yet, being replaced). *names_out = labels written to names (at most max_names). Lock-free.
+size_t AllRanges(uint64_t* begins, uint64_t* ends, size_t max, char (*names)[17], size_t max_names, size_t* names_out) noexcept;
 
 } // namespace Loader::DemonsSoulsMemMap
