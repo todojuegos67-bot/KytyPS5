@@ -576,7 +576,12 @@ public:
 				if (!in.read(reinterpret_cast<char*>(&key), 8) || !in.read(reinterpret_cast<char*>(&len), 4) ||
 				    !in.read(reinterpret_cast<char*>(&hash), 8) || at + 20 + len > size)
 					break;
-				m_index[key] = {at + 20, len, hash};
+				// (ram8) A record of no bytes: the key's earlier record found bad (KYTY_PREFETCH_SOLTAR's group, translated
+				// again next start); not one to find.
+				if (len == 0)
+					m_index.erase(key);
+				else
+					m_index[key] = {at + 20, len, hash};
 				at += 20 + len;
 			}
 			m_end = at;
@@ -602,6 +607,12 @@ public:
 		return true;
 	}
 	[[nodiscard]] size_t Entries() const { return m_index.size(); }
+	// (ram8) Whether a record of `key` is on disk (any thread; it may still be found bad when read).
+	[[nodiscard]] bool Contains(uint64_t key) {
+		std::lock_guard lock(m_mutex);
+		const auto      it = m_index.find(key);
+		return it != m_index.end() && it->second.len != 0;
+	}
 	[[nodiscard]] const std::filesystem::path& Path() const { return m_path; }
 
 	// The record of `key` (its bytes checked against their XXH3; a bad one forgotten), any thread.
@@ -1351,6 +1362,12 @@ struct PipelineCache::ProgramCache {
 			uint64_t                                                          plan_offset = 0;
 			uint32_t                                                          plan_bytes = 0, plan_raw = 0;
 			std::shared_ptr<const ShaderRecompiler::IR::LinearSrtPlan>       plan_linear;
+			// (ram8, KYTY_PREFETCH_SOLTAR) Its key in the disk store, taken before its input records' words were let go
+			// (they are read only to make it and to translate the group); `inputs_released`: they are gone, so the group is
+			// only loaded from the disk store, never translated (a record found bad: left to the game's own translation).
+			uint64_t disk_key        = 0;
+			bool     disk_key_set    = false;
+			bool     inputs_released = false;
 		};
 		~Prefetch() {
 			ShaderGate::prefetch_running.store(false, std::memory_order_release); // (ds-pc-port44)
@@ -1430,6 +1447,9 @@ struct PipelineCache::ProgramCache {
 		// (ds-pc-port37) The translations on disk (SpirvDiskStore) and what it gave.
 		std::unique_ptr<SpirvDiskStore> disk;
 		std::atomic<uint64_t>           disk_hits {0}, disk_stored {0};
+		// (ram8) Input records' words let go (KYTY_PREFETCH_SOLTAR): records, bytes; at the start (not in a group, or the
+		// group on disk) and after each group's run; groups left untranslated because the disk record was bad.
+		std::atomic<uint64_t> released_records {0}, released_bytes {0}, released_start_bytes {0}, released_untranslated {0};
 		std::atomic<uint64_t>                                  spirv_bytes {0}; // before compression
 		uint64_t                                               spill = 0;
 		std::atomic<bool>                                      spill_in_store {false};
@@ -1725,6 +1745,7 @@ struct PipelineCache::ProgramCache {
 			} else {
 				PipelineCacheLog("[spirv-disk] off (KYTY_SPIRV_DISK=0): every program translated");
 			}
+			if (PrefetchReleaseInputs()) ReleaseInputsAtStart(p);
 			uint32_t threads = SpareThreads();
 			// The recording's programs (the place played, what the game soon needs) on all of them, the rest (places not
 			// played on this PC yet) on half: they ran into the play, on the other half of the render thread's core too.
@@ -1813,12 +1834,14 @@ struct PipelineCache::ProgramCache {
 			if (play != 0 && ShaderGate::passed.load(std::memory_order_relaxed) &&
 			    p.next.load(std::memory_order_relaxed) >= p.recorded_groups) {
 				if (worker >= play) {
-					if (p.play_paused.fetch_add(1, std::memory_order_relaxed) == 0)
+					if (p.play_paused.fetch_add(1, std::memory_order_relaxed) == 0) {
 						PipelineCacheLog("[prefetch-juego] world played: {} prefetch workers stop, {} go on ({} of {} programs "
 						                 "handed out, {} ms after the prefetch's start)",
 						                 p.workers > play ? p.workers - play : 0, play,
 						                 std::min(p.next.load(std::memory_order_relaxed), p.groups.size()), p.groups.size(),
 						                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - p.started).count());
+						if (PrefetchReleaseInputs()) PipelineCacheLog("{}", ReleasedSummary(p)); // (ram8)
+					}
 					break;
 				}
 				if (!gentle) {
@@ -1846,7 +1869,13 @@ struct PipelineCache::ProgramCache {
 				                 p.disk_hits.load(std::memory_order_relaxed));
 				if (p.disk != nullptr) PipelineCacheLog("[spirv-disk] {}", p.disk->Summary(p.disk_hits.load(std::memory_order_relaxed)));
 				ShaderGate::prefetch_running.store(false, std::memory_order_release);
-				std::vector<std::vector<uint32_t>>().swap(p.inputs.records); // no longer read
+				// (ram8) With KYTY_PREFETCH_SOLTAR each group's words went as it was done: the rest (programs the game
+				// translated itself) stays, as a FollowWork helper may still be translating a group of its own, reading its
+				// records: the outer vector freed under it was a use after free.
+				if (PrefetchReleaseInputs())
+					PipelineCacheLog("{}", ReleasedSummary(p));
+				else
+					std::vector<std::vector<uint32_t>>().swap(p.inputs.records); // no longer read
 				const auto mib = [&](PrefetchMemoryPart part) { return p.memory[part].load(std::memory_order_relaxed) >> 20u; };
 				PipelineCacheLog("Shader prefetch memory (MiB): plan values {} memory infos {} other {} info {}, modules info {} "
 				                 "table plans {} read plans {} bindings {} specializations {}, groups {}",
@@ -1895,6 +1924,8 @@ struct PipelineCache::ProgramCache {
 		const auto self = LocalPlatform::ThreadId();
 		group.worker.store(self, std::memory_order_release);
 		PrefetchTranslate(group);
+		if (PrefetchReleaseInputs()) // (ram8: read no more)
+			for (const auto index: group.records) ReleaseInput(p, index, false);
 		AddGroupMemory(p, group);
 		SpillPlan(p, group);
 		group.state.store(Prefetch::Done, std::memory_order_release);
@@ -1920,6 +1951,67 @@ struct PipelineCache::ProgramCache {
 			p.follow_cv.wait_for(lock, std::chrono::milliseconds(250),
 			                     [&] { return p.stop.load(std::memory_order_relaxed) || p.generation != seen; });
 		}
+	}
+
+	// (ram8) KYTY_PREFETCH_SOLTAR (default on; 0: as before): the words of the prefetch's input records (each one a
+	// shader's whole code and its specialization: ~4.6 KB, the recording's mean, 41 MiB for its 9,357) let go as soon as
+	// nothing reads them, not when the last group is done. Only a group's translation reads them (DiskKey and
+	// PrefetchTranslate, on the thread that runs the group), so they go: at the start, those of no group (programs the
+	// warmup holds, records that do not read) and those of groups the disk store holds (their key taken first: such a
+	// group is loaded, never translated); after each run, the group's own. Before, they stayed until every group was done,
+	// which a 16 GB PC never saw: its prefetch waits for free memory (WaitForMemory) for the rest of the session (log
+	// 20261202-075631: 34,982 inputs, no "all ... translated" line), ~150 MiB of the C++ heap held to the exit.
+	static bool PrefetchReleaseInputs() {
+		static const bool on = [] {
+			const char* value = std::getenv("KYTY_PREFETCH_SOLTAR");
+			return value == nullptr || std::string_view(value) != "0";
+		}();
+		return on;
+	}
+	// Record `index`'s words let go (by the thread that owns them: the loader before `ready`, then the group's runner).
+	static void ReleaseInput(Prefetch& p, uint32_t index, bool at_start) {
+		auto& words = p.inputs.records[index];
+		if (words.capacity() == 0) return;
+		const uint64_t bytes = words.capacity() * sizeof(uint32_t);
+		std::vector<uint32_t>().swap(words);
+		p.released_records.fetch_add(1, std::memory_order_relaxed);
+		p.released_bytes.fetch_add(bytes, std::memory_order_relaxed);
+		if (at_start) p.released_start_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	}
+	// The loader thread, before the workers start: records of no group, and those of the groups the disk store holds.
+	void ReleaseInputsAtStart(Prefetch& p) {
+		const auto begin = std::chrono::steady_clock::now();
+		std::vector<uint8_t> grouped(p.inputs.records.size(), 0);
+		size_t               on_disk = 0;
+		for (auto& group: p.groups) {
+			for (const auto index: group->records) grouped[index] = 1;
+			if (p.disk == nullptr) continue;
+			group->disk_key     = DiskKey(p, *group);
+			group->disk_key_set = true;
+			if (!p.disk->Contains(group->disk_key)) continue;
+			for (const auto index: group->records) ReleaseInput(p, index, true);
+			group->inputs_released = true;
+			on_disk++;
+		}
+		size_t loose = 0;
+		for (uint32_t i = 0; i < grouped.size(); ++i)
+			if (grouped[i] == 0 && p.inputs.records[i].capacity() != 0) {
+				ReleaseInput(p, i, true);
+				loose++;
+			}
+		PipelineCacheLog("[prefetch-soltar] ON (KYTY_PREFETCH_SOLTAR=0 lo apaga): {} MiB soltados al empezar ({} registros: {} "
+		                 "programas en el disco spirv, {} sueltos); {} ms",
+		                 p.released_start_bytes.load(std::memory_order_relaxed) >> 20u,
+		                 p.released_records.load(std::memory_order_relaxed), on_disk, loose,
+		                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());
+	}
+	static std::string ReleasedSummary(const Prefetch& p) {
+		return fmt::format("[prefetch-soltar] {} MiB soltados en total ({} al empezar, {} registros); {} programas no "
+		                   "traducidos (registro del disco malo: los traduce el juego)",
+		                   p.released_bytes.load(std::memory_order_relaxed) >> 20u,
+		                   p.released_start_bytes.load(std::memory_order_relaxed) >> 20u,
+		                   p.released_records.load(std::memory_order_relaxed),
+		                   p.released_untranslated.load(std::memory_order_relaxed));
 	}
 
 	// The group's plan to the scratch file (KYTY_PLAN_SPILL=0 keeps it in memory): 20K plans were ~2.5 GB of RAM.
@@ -2069,13 +2161,23 @@ struct PipelineCache::ProgramCache {
 
 	void PrefetchTranslate(Prefetch::Group& group) {
 		auto& p = *prefetch;
-		const uint64_t disk_key = p.disk != nullptr ? DiskKey(p, group) : 0;
+		const uint64_t disk_key = p.disk == nullptr ? 0 : group.disk_key_set ? group.disk_key : DiskKey(p, group);
 		if (p.disk != nullptr) {
 			std::vector<uint8_t> payload;
 			if (p.disk->Find(disk_key, payload)) {
 				if (LoadFromDisk(p, group, payload)) return;
 				p.disk->Forget(disk_key); // (spirv-disk2: a record that does not load is translated and stored again)
 			}
+		}
+		// (ram8) Its inputs let go (the disk store held it): nothing to translate here, nothing stored (an empty group
+		// would be). The game translates it when it meets it (no plan: PrefetchedGroup leaves it to Get), as one the
+		// prefetch had not reached. A record of no bytes marks the key: the next start's Open forgets the bad record, so
+		// the group keeps its inputs, is translated and stored again.
+		if (group.inputs_released) {
+			if (p.disk != nullptr) p.disk->Add(disk_key, {});
+			const auto n = p.released_untranslated.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (n <= 8) PipelineCacheLog("[prefetch-soltar] 0x{:016x}: its disk record did not load, left to the game", group.key.hash);
+			return;
 		}
 		// (ds-pc-port37) Each module's stored SPIR-V bytes, for the disk store.
 		std::vector<std::vector<char>> stored_spirv;
