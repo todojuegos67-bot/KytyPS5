@@ -79,6 +79,7 @@
 #include <xxhash.h>
 #include "local/tiron6-seeds.h" // (tiron6)
 #include "local/tiron6-uso.h"   // (tiron6-uso)
+#include "local/pipe-sin-uso.h" // (pipe-sin-uso)
 #include "local/picos-zona.h" // (picos-zona)
 #include "local/nucleo.h" // (prefetch-juego: the render thread's core)
 
@@ -3528,6 +3529,10 @@ vk::Pipeline BindPipelineHandle(const PipelineCache::Pipeline& pipeline) {
 	g_pipeline_evictions.remake_us.fetch_add(us, std::memory_order_relaxed);
 	if (us > g_pipeline_evictions.remake_max_us.load(std::memory_order_relaxed))
 		g_pipeline_evictions.remake_max_us.store(us, std::memory_order_relaxed);
+	if (pipeline.sin_uso_out) { // (pipe-sin-uso: one of its evictions came back)
+		pipeline.sin_uso_out = false;
+		PipeSinUso::NoteRemade(us);
+	}
 	return pipeline.pipeline;
 }
 
@@ -3572,6 +3577,65 @@ void PipelineCache::EvictIdlePipelines() {
 		m_scene_flip       = flip;
 		m_scene_since      = now;
 		m_scene_swept      = false;
+	}
+	// (pipe-sin-uso, KYTY_PIPE_SIN_USO=1, local/pipe-sin-uso.h) Once per map, KYTY_PIPE_SIN_USO_S after it began: the
+	// precreated pipelines (a warmup recipe, a remake) the game never bound in this session leave the driver's RAM. Never
+	// bound = in no command buffer: the handle goes to a lowest-priority thread that destroys it (this thread only clears
+	// the pointer). Bound later: BindPipelineHandle makes it again, counted.
+	if (PipeSinUso::On()) {
+		PipeSinUso::ReportRemakes();
+		static const bool tej_on = [] {
+			const char* v = std::getenv("KYTY_TEJ");
+			return v != nullptr && (std::atoi(v) == 1 || std::atoi(v) == 2);
+		}();
+		if (flip % CheckFlips == 0 && settings.on && SweepsWorldsLeft() && m_scene_generation != 0 &&
+		    m_sin_uso_generation != m_scene_generation && SceneTags::Current() != SceneTags::None &&
+		    now - m_scene_since >= std::chrono::seconds(PipeSinUso::Seconds()) &&
+		    kyty_local_speculate_mode.load(std::memory_order_relaxed) == 0 && !tej_on) {
+			m_sin_uso_generation = m_scene_generation;
+			std::vector<vk::Pipeline> handles;
+			size_t                    kept_bound = 0;
+			const auto take = [&](Pipeline& p) {
+				if (p.pipeline == nullptr || p.remake == nullptr || p.recipe == 0 || p.unoptimized || p.optimized != nullptr) return;
+				if (p.use_noted) { ++kept_bound; return; }
+				DeviceFault::ForgetPipeline(static_cast<VkPipeline>(p.pipeline));
+				handles.push_back(p.pipeline);
+				p.pipeline    = nullptr;
+				p.sin_uso_out = true;
+			};
+			for (auto& [key, pipeline]: m_graphics_pipelines) take(*pipeline);
+			for (auto& [id, pipeline]: m_compute_pipelines) take(*pipeline);
+			PipeSinUso::g_evicted.fetch_add(handles.size(), std::memory_order_relaxed);
+			const std::string scene = SceneTags::Name(SceneTags::Current());
+			if (handles.empty()) {
+				std::printf("[pipe-sin-uso] %s: ningun precreado sin usar tras %lld s (precreados enlazados %zu)\n", scene.c_str(),
+				            static_cast<long long>(PipeSinUso::Seconds()), kept_bound);
+				std::fflush(stdout);
+			} else {
+				PipeSinUso::g_destroying.fetch_add(1, std::memory_order_acq_rel);
+				std::thread([device = m_graphics.device, handles = std::move(handles), scene, kept_bound] {
+					LocalPlatform::SetThreadName("Kyty.PipeSinUso");
+					LocalPlatform::MakeShaderWorkerThread(); // (below normal: never against the game's threads)
+					const auto before = LocalPlatform::ProcessMemory();
+					const auto t0     = std::chrono::steady_clock::now();
+					for (const auto& h: handles) device.destroyPipeline(h, nullptr);
+					const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+					std::this_thread::sleep_for(std::chrono::seconds(2)); // (the driver's frees settle)
+					const auto after = LocalPlatform::ProcessMemory();
+					constexpr double MiB = 1048576.0;
+					std::printf("[pipe-sin-uso] %s: %zu precreados nunca enlazados expulsados (los enlazados se quedan: %zu); "
+					            "proceso privado %.0f -> %.0f MiB (%+.0f), residente %.0f -> %.0f MiB (%+.0f); destruidos en %.1f ms "
+					            "en hilo aparte\n",
+					            scene.c_str(), handles.size(), kept_bound, static_cast<double>(before.private_bytes) / MiB,
+					            static_cast<double>(after.private_bytes) / MiB,
+					            (static_cast<double>(after.private_bytes) - static_cast<double>(before.private_bytes)) / MiB,
+					            static_cast<double>(before.working_set) / MiB, static_cast<double>(after.working_set) / MiB,
+					            (static_cast<double>(after.working_set) - static_cast<double>(before.working_set)) / MiB, ms);
+					std::fflush(stdout);
+					PipeSinUso::g_destroying.fetch_sub(1, std::memory_order_acq_rel);
+				}).detach();
+			}
+		}
 	}
 	// (barrido1) While a world left is being swept a little at a time (the destroy budget), a check every 6 flips: the
 	// sweep ends in about half a minute instead of minutes, ~1.5 ms every 6 frames on the render thread.
@@ -4963,9 +5027,12 @@ void PipelineCache::WarmPipelines(uint64_t compute_video, bool background, const
 					// (RECURSOS-JUSTOS) A compute pipeline of the warmup keeps how to make it again (as the game's own:
 					// from the main driver cache), its last use now: unbound, idle eviction and the worlds' sweep take
 					// it. Before, none had a remake, so all of them (3,746 in 20261125-090852) stayed for the session.
-					if (VramRecursos::On() && job.compute != nullptr && pipeline->remake == nullptr) {
+					// (pipe-sin-uso) Also with KYTY_PIPE_SIN_USO=1 where the worlds are swept (<= 20 GiB): Tiron6 makes these
+					// before the first map (scene generation 0), where KeepsRemake gave none (never evictable).
+					const bool sin_uso = PipeSinUso::On() && PipelineEvictSettings().on && SweepsWorldsLeft();
+					if ((VramRecursos::On() || sin_uso) && job.compute != nullptr && pipeline->remake == nullptr) {
 						LocalShaderWarmup::Record input;
-						if (decode(job.recipe.compute, input) && KeepsRemake(m_graphics, *pipeline, true)) {
+						if (decode(job.recipe.compute, input) && (KeepsRemake(m_graphics, *pipeline, true) || sin_uso)) {
 							input.compute.stage.program = &job.compute->program;
 							pipeline->remake = std::make_shared<const std::function<void(Pipeline&)>>(
 							    [this, info = input.compute, module = job.compute->handle.module](Pipeline& target) {
@@ -5002,6 +5069,7 @@ PipelineCache::~PipelineCache() {
 	LiveCounters::g_objects_report = nullptr;
 	g_live_pipeline_cache          = nullptr;
 	FinishCompileWorkers();
+	PipeSinUso::WaitDestroyers(); // (pipe-sin-uso: its destroying thread done before the device goes)
 	Save();
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& [key, pipeline]: pipelines) {

@@ -219,6 +219,7 @@ public:
 		uint64_t         recipe      = 0;
 		mutable uint64_t scene_noted = 0;
 		mutable bool     use_noted   = false; // (solo-usados: bound once, Tiron6::NoteBound)
+		mutable bool     sin_uso_out = false; // (pipe-sin-uso: evicted precreated and never bound; its remake counted)
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 		// Immutable encoding plan; queued packets keep their own shared ownership.
 		mutable std::shared_ptr<const LocalDescriptorPlan> local_descriptor_plan;
@@ -538,6 +539,7 @@ private:
 	uint32_t                              m_prev_scene_flip  = 0;
 	std::chrono::steady_clock::time_point m_scene_since {};
 	bool                                  m_scene_swept = true;
+	uint64_t                              m_sin_uso_generation = 0; // (pipe-sin-uso: the scene generation already swept)
 	void InitializeDriverCache();
 	vk::PipelineCache LoadDriverCache(const std::filesystem::path& file_path, uint64_t limit, size_t& loaded_size);
 	bool SaveDriverCache(vk::PipelineCache cache, const std::filesystem::path& file_path, size_t& saved_size);
