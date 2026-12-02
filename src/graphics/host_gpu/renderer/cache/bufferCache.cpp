@@ -123,6 +123,7 @@ uint64_t g_bufvram_evicted = 0, g_bufvram_evicted_bytes = 0, g_bufvram_dirty = 0
 #include "local/vram-drv.h" // (VRAM-DRV)
 #include "vram-tope.h"      // (BUF-RAM: nivel 2 del tope)
 #include "local/compactar-calma.h" // (compactar-calma: KYTY_COMPACTAR_CALMA)
+#include "local/copia-libera.h"    // (copia-libera: KYTY_COPIA_LIBERA / _AB)
 #include "buf-mem.h"         // (BUF-MEM: KYTY_BUF_MEM)
 
 #define VRAM_EMU_OWNER ::VramEmu::kBufCache
@@ -6195,7 +6196,9 @@ void BufferCache::CopyGuestMemory(uint64_t dst_vaddr, uint64_t src_vaddr, uint64
 		const auto  address = dst_vaddr + run, bytes = run_end - run;
 		const auto* from    = reinterpret_cast<const void*>(src_vaddr + run);
 		DrainCopyDestination(address, bytes); // (up1118, upstream 7f7ec8a: in-order copies)
+		std::optional<CopiaLibera::Tramo> copia_libera; // (copia-libera: hasta el memcpy de abajo incluido)
 		if (!m_memory_tracker.IsRegionFullyCpuModified(address, bytes)) {
+			copia_libera.emplace(); // (copia-libera, KYTY_COPIA_LIBERA: la liberacion de escritura de InvalidateMemory, al momento)
 			// (As the write faults would: the images over the pages first.)
 			m_texture_cache.InvalidateMemory(address, bytes);
 			// (The pages are not GPU-modified, CopyBuffer checked: no GPU result is written back there.)
@@ -6209,6 +6212,7 @@ void BufferCache::CopyGuestMemory(uint64_t dst_vaddr, uint64_t src_vaddr, uint64
 			}
 			// (Memory the backing view does not hold: written through the guest's view, unprotected first.)
 			InvalidateMemory(address, bytes);
+			copia_libera->FinLiberar();
 		}
 		// (Pages CPU-dirty already change no state: their epoch moves, a copy of their bytes taken meanwhile is
 		// stale. A linear copy is a dispatch, no point the observation epoch moves at.)
