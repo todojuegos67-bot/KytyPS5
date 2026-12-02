@@ -262,6 +262,8 @@ std::vector<uint8_t> EntryFlags(const Marker& m) {
 }
 
 void RecoverAtStart(const fs::path& root) {
+	std::error_code ec0; // (bossrush2) the save sandbox of a rush left open: thrown away (never part of the saves)
+	if (fs::remove_all(root / "_SaveData-bossrush", ec0) > 0) std::printf("[bossrush] guardados desviados de un Boss Rush anterior descartados (_SaveData-bossrush)\n");
 	Marker m;
 	if (!Read(root, &m) || m.estado != "activo") return;
 	std::string err;

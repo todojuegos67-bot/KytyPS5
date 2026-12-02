@@ -28,6 +28,12 @@ std::string TitleId();
 bool        BlockForExit(int timeout_ms, int settle_ms);
 // Every slot of this title flushed to disk.
 void        FlushAll();
+// (bossrush2) The Boss Rush's save sandbox (KYTY_BOSSRUSH=2): on, every save slot the game mounts is a copy in
+// _SaveData-bossrush (seeded from the real one) and nothing of the game's saves reaches _SaveData (the game's calls all
+// succeed); off, back to _SaveData and the copies deleted. Switched only when no slot is mounted and no save file is
+// open (waits up to `timeout_ms`; false: not switched).
+bool        SetSandbox(bool on, int timeout_ms);
+bool        SandboxActive();
 
 } // namespace Libs::SaveData
 

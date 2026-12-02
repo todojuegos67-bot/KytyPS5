@@ -254,6 +254,12 @@ static Common::Mutex             g_mount_mutex;
 // (ds-pc-port8) The PC port's save-and-quit (F1): once set, no new save can start (BlockForExit).
 static std::atomic<bool>         g_exit_block {false};
 static std::atomic<uint64_t>     g_player_mounts {0};
+// (bossrush2) KYTY_BOSSRUSH=2: while set, every mount of a save slot is redirected to a copy of it in
+// _SaveData-bossrush\<title>\<slot> (seeded from the real slot at its first mount), and the slot texts (.kyty-param),
+// the save data memory, deletes and the flush + backup of the real slots are left alone: the game "saves" normally
+// (every call succeeds) but nothing reaches _SaveData. Cleared (and the copies thrown away) by SetSandbox(false).
+static std::atomic<bool>         g_sandbox {false};
+static constexpr char            SAVE_SANDBOX_DIR[] = "_SaveData-bossrush";
 
 static std::string get_title_id();
 // The save data memory (SaveDataSetSaveDataMemory2) kept on disk: it was only in RAM, and lost at every exit.
@@ -585,6 +591,34 @@ void FlushAll() {
 	}
 }
 
+bool SetSandbox(bool on, int timeout_ms) {
+	using Clock      = std::chrono::steady_clock;
+	const auto start = Clock::now();
+	for (;;) {
+		if (MountedSlots() == 0 && LibKernel::FileSystem::OpenSaveWrites() == 0 && !keep_safe_pending()) {
+			Common::LockGuard lock(g_mount_mutex);
+			if (MountedSlotsLocked() == 0 && LibKernel::FileSystem::OpenSaveWrites() == 0) {
+				std::error_code ec;
+				std::filesystem::remove_all(SAVE_SANDBOX_DIR, ec); // (no slot mounted: nothing uses the copies)
+				g_sandbox.store(on, std::memory_order_release);
+				std::printf("[save] Boss Rush: saves %s\n", on ? "redirected to _SaveData-bossrush (nothing reaches _SaveData)" : "back to _SaveData");
+				std::fflush(stdout);
+				return true;
+			}
+		}
+		if (Clock::now() - start >= std::chrono::milliseconds(timeout_ms)) {
+			std::printf("[save] Boss Rush: a save still busy after %d ms, saves %s\n", timeout_ms, on ? "NOT redirected" : "still redirected");
+			std::fflush(stdout);
+			return false;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+}
+
+bool SandboxActive() {
+	return g_sandbox.load(std::memory_order_acquire);
+}
+
 static int mount_save_data(int slot, std::string_view dir_name, const std::string& directory,
                            uint32_t status, SaveDataMountResult* result) {
 	const std::string mount_point = SaveDataMountSlots::MountPoint(static_cast<size_t>(slot));
@@ -777,11 +811,23 @@ int KYTY_SYSV_ABI SaveDataMount3(const SaveDataMount3* mount, SaveDataMountResul
 
 	Common::LockGuard lock(g_mount_mutex);
 	const std::string dir_name = mount->dir_name->data;
-	const std::string mount_dir =
+	std::string       mount_dir =
 	    std::string(SAVE_DATA_DIR) + "/" + get_title_id() + "/" + dir_name;
 	if (g_exit_block.load(std::memory_order_acquire)) {
 		std::printf("[save] mount %s mode 0x%x: refused, the game is closing (F1)\n", dir_name.c_str(), mount->mount_mode);
 		return SAVE_DATA_ERROR_BUSY;
+	}
+	const bool sandbox = g_sandbox.load(std::memory_order_acquire); // (bossrush2)
+	if (sandbox) {
+		const std::string copy = std::string(SAVE_SANDBOX_DIR) + "/" + get_title_id() + "/" + dir_name;
+		std::error_code   ec;
+		if (!std::filesystem::exists(copy, ec) && std::filesystem::is_directory(mount_dir, ec)) {
+			std::filesystem::create_directories(std::filesystem::path(copy).parent_path(), ec);
+			std::filesystem::copy(mount_dir, copy, std::filesystem::copy_options::recursive, ec);
+		}
+		std::printf("[save] mount %s mode 0x%x: Boss Rush, redirected to %s%s\n", dir_name.c_str(), mount->mount_mode, copy.c_str(),
+		            ec ? " (the seed copy failed)" : "");
+		mount_dir = copy;
 	}
 	const bool create  = ((mount->mount_mode & 4u) != 0);
 	const bool create2 = ((mount->mount_mode & 32u) != 0);
@@ -815,7 +861,7 @@ int KYTY_SYSV_ABI SaveDataMount3(const SaveDataMount3* mount, SaveDataMountResul
 		EXIT_NOT_IMPLEMENTED((!Common::File::IsDirectoryExisting(mount_dir)));
 	}
 
-	if (!created) {
+	if (!created && !sandbox) {
 		wait_keep_safe(dir_name); // (11-23) its flush + backup from the last unmount finished first
 		repair(dir_name);
 	}
@@ -922,6 +968,10 @@ int KYTY_SYSV_ABI SaveDataSetSaveDataMemory2(const SaveDataMemorySet2* set_param
 	if (g_exit_block.load(std::memory_order_acquire)) {
 		return SAVE_DATA_ERROR_BUSY; // (ds-pc-port8) closing (F1)
 	}
+	if (g_sandbox.load(std::memory_order_acquire)) {
+		std::printf("[save] save data memory: Boss Rush, not written\n"); // (bossrush2)
+		return OK;
+	}
 	const uint32_t data_num = (set_param->data_num == 0 ? 1 : set_param->data_num);
 	if (set_param->data != nullptr) {
 		for (uint32_t i = 0; i < data_num; i++) {
@@ -999,7 +1049,7 @@ int KYTY_SYSV_ABI SaveDataUmount2(uint32_t mode, const SaveDataMountPoint* mount
 	const std::string dir_name = g_mount_slots.Directory(static_cast<size_t>(slot));
 	LibKernel::FileSystem::Umount(point);
 	g_mount_slots.Release(static_cast<size_t>(slot));
-	keep_safe_after_umount(dir_name); // (11-23) on the worker (KYTY_SAVE_ASYNC_FLUSH)
+	if (!g_sandbox.load(std::memory_order_acquire)) keep_safe_after_umount(dir_name); // (11-23) on the worker (KYTY_SAVE_ASYNC_FLUSH); (bossrush2) not the real slot's
 	if ((mode & SAVE_DATA_UMOUNT_MODE_BACKUP_ASYNC) != 0) {
 		queue_save_data_event(SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP_END, 0, nullptr, nullptr);
 	}
@@ -1036,7 +1086,7 @@ int KYTY_SYSV_ABI SaveDataCommit(const SaveDataCommitParam* param) {
 
 	{
 		Common::LockGuard lock(g_mount_mutex);
-		for (size_t slot = 0; slot < SaveDataMountSlots::COUNT; slot++) {
+		for (size_t slot = 0; slot < SaveDataMountSlots::COUNT && !g_sandbox.load(std::memory_order_acquire); slot++) { // (bossrush2)
 			if (g_mount_slots.IsMounted(slot)) keep_safe(g_mount_slots.Directory(slot));
 		}
 	}
@@ -1060,6 +1110,10 @@ int KYTY_SYSV_ABI SaveDataDelete(const SaveDataDelete* del) {
 	     del->user_id, del->title_id != nullptr ? del->title_id->data : "<default>",
 	     del->dir_name->data);
 
+	if (g_sandbox.load(std::memory_order_acquire)) { // (bossrush2)
+		std::printf("[save] delete %s: Boss Rush, not deleted\n", del->dir_name->data);
+		return OK;
+	}
 	std::string dir =
 	    std::string(SAVE_DATA_DIR) + "/" + get_title_id() + "/" + std::string(del->dir_name->data);
 	if (Common::File::IsDirectoryExisting(dir)) {
@@ -1215,7 +1269,7 @@ int KYTY_SYSV_ABI SaveDataBackup(const SaveDataBackup* backup) {
 	     backup->user_id, backup->title_id != nullptr ? backup->title_id->data : "<default>",
 	     backup->dir_name->data);
 
-	{
+	if (!g_sandbox.load(std::memory_order_acquire)) { // (bossrush2)
 		Common::LockGuard lock(g_mount_mutex);
 		keep_safe(std::string(backup->dir_name->data, strnlen(backup->dir_name->data, sizeof(backup->dir_name->data))));
 	}
@@ -1248,6 +1302,7 @@ int KYTY_SYSV_ABI SaveDataSetParam(const SaveDataMountPoint* mount_point, uint32
 		}
 		name = g_mount_slots.Directory(static_cast<size_t>(slot));
 	}
+	if (g_sandbox.load(std::memory_order_acquire)) return OK; // (bossrush2) the real slot's texts left as they were
 	// Kept for the slot (read_param): the system's list shows them, GetParam and searches report them.
 	auto       stored = read_param(name);
 	const auto text   = [&](char* field, size_t size, const char* source, size_t source_size) {

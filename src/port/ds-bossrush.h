@@ -14,6 +14,9 @@
 //   and the game closes. The next JUGAR loads the save exactly as it was when the rush began.
 //   A crash, Alt+F4 or the game's own "quit" during the rush: estado is still activo, so the next start
 //   (RecoverAtStart, before the emulator opens any save) restores the copy first.
+// (bossrush2) KYTY_BOSSRUSH=2 keeps all of this as the safety net but normally does not close the game: the way back is
+// in memory (ds-bossrush.inc: the game's own cp11_gameSave / cp11_gameLoad) and the game's saves during the rush go to
+// _SaveData-bossrush (Libs::SaveData::SetSandbox), thrown away; only if the way back cannot be checked, the path above.
 // Only what the rush gave is kept: the bosses defeated in it are written here (derrotados=) and the game gives their
 // rewards after the restore (ds-bossrush.inc), then the file is renamed port-bossrush.ini.hecho.
 
