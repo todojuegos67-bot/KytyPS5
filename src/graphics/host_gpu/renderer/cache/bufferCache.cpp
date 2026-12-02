@@ -30,6 +30,7 @@
 #include "malla-nativa.h" // (MALLA-NATIVA: KYTY_MALLA_NATIVA)
 #include "local/frame-nativo.h"  // (FRAME-NATIVO2: the DefaultTagg protection counter of the [frame-nativo2] line)
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2: KYTY_FRAME_NATIVO2)
+#include "local/rascar1.h" // (rascar1: KYTY_SELLO_BDA)
 #include "local/nativo-cubierto.h" // (VIGILANCIA-DOBLE: KYTY_SIN_VIGILANCIA_DOBLE)
 #include "local/arena-dueno.h" // (ARENA-DUENO: KYTY_ARENA_DUENO=1, medidor)
 #include "loader/demonsSoulsMemMap.h" // (FRAME-NATIVO2 v3: the arenas' addresses at run time)
@@ -1532,9 +1533,7 @@ void BufferCache::TouchBuffer(const Buffer& buffer) {
 void BufferCache::TouchBufferNow(const Buffer& buffer) {
 	if (!buffer.is_deleted) {
 		// (BDA-RETIRO) Todo uso real pasa por aqui; el recolector toca la LRU sin esto (RetireStaleBuffers).
-		if (buffer.bda_read)
-			buffer.bda_use_ms =
-			    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		if (buffer.bda_read) buffer.bda_use_ms = Rascar1::SelloMs(); // (rascar1: KYTY_SELLO_BDA, el ms del fotograma)
 		m_lru_cache.Touch(buffer.lru_id, m_gc_tick);
 		if (buffer.lru_id < kBufGid) GestorMem::Tocar(g_buf_gid[buffer.lru_id].load(std::memory_order_relaxed)); // (M7)
 	}
@@ -4258,7 +4257,7 @@ inline bool On() {
 inline int64_t AhoraMs() {
 	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-inline void Usado(const Buffer& b) { b.bda_use_ms = AhoraMs(); }
+inline void Usado(const Buffer& b) { b.bda_use_ms = Rascar1::SelloMs(); } // (rascar1: KYTY_SELLO_BDA)
 constexpr int64_t IdleMs = 120000;
 std::unordered_set<uint64_t> g_retirados; // direcciones ya retiradas una vez (hilo de la GPU)
 uint64_t g_n = 0, g_bytes = 0, g_vueltos = 0, g_fijos_bytes = 0;
@@ -6858,6 +6857,7 @@ void BufferCache::EndDefragmentation() {
 
 void BufferCache::RunGarbageCollector(bool collect) {
 	const Par2::Immediate par2_now; // (par2 fase 2: drena la LRU diferida; aqui dentro todo al momento)
+	Rascar1::AnotarFotograma(); // (rascar1: KYTY_SELLO_BDA, el ms de este fotograma para los sellos de uso BDA)
 	EraseRetired();
 	VramBufReport(); // (VRAM-BUF)
 	const auto tick = m_gc_tick++;
