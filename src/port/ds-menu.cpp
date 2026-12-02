@@ -10642,7 +10642,9 @@ void FriendsInline(float unit) {
 
 #include "port/ds-nivel.inc"   // (nivel1) the online level: points for the enemies killed online (before ds-invocar: its list shows them)
 #include "port/ds-regalos.inc" // (regalo1) online rewards: the cup's 200 souls and the gifts for the points (before ds-invocar: its worker feeds it)
-namespace VozUi { void ToggleMic(); bool ToggleMute(const std::string& name); const char* MicName(bool on); void MicGlyph(ImDrawList* dl, ImVec2 c, float s, ImU32 col); std::string KeyLabel(); } // (voz1) (voz2)
+namespace VozUi { void ToggleMic(); bool ToggleMute(const std::string& name); const char* MicName(bool on); void MicGlyph(ImDrawList* dl, ImVec2 c, float s, ImU32 col); std::string KeyLabel();
+                  int GameVolume(); int VoiceVolume(); void StepGameVolume(int dir); void StepVoiceVolume(int dir); // (voz-vol) the F3 volume rows
+                  void LevelBar(ImDrawList* dl, ImVec2 p0, ImVec2 p1, int value, int lo, int hi, float a, float unit, bool sel); } // (voz1) (voz2)
 #include "port/ds-invocar.inc" // (invocar1) KYTY_INVOCAR=1: F3 summon list and the Sí/No notice
 #include "port/ds-voz-ui.inc"  // (voz1) chat de voz: (voz2) the microphone's mute, the indicator, the F3 row, settings
 #include "port/ds-bossrush.inc" // (bossrush1) KYTY_BOSSRUSH: Boss Rush (off by default)
@@ -11072,7 +11074,7 @@ void SettingsBlock(float unit) {
 		const bool mode_changed = ImGui::Combo(I18n::T("Chat de voz"), &mode, modes, 2);
 		Anim::Highlight(unit);
 		ImGui::SetNextItemWidth(std::round(300 * unit));
-		const bool vol_changed = ImGui::SliderInt(I18n::T("Volumen de las voces"), &vol, 0, 200, "%d %%");
+		const bool vol_changed = ImGui::SliderInt(I18n::T("Volumen de las voces"), &vol, 0, 300, "%d %%"); // (voz-vol) 0-300 %
 		Anim::Highlight(unit);
 		if (mode_changed || ImGui::IsItemDeactivatedAfterEdit()) {
 			Settings on_disk;

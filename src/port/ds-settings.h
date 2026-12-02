@@ -279,7 +279,7 @@ struct Settings {
 	int         voice_mode   = 1;   // chat_voz
 	bool        voice_mic    = false; // (voz2) chat_voz_micro: 0 my microphone silenced (default, also for the voz1 build's settings), 1 active
 	std::string voice_key    = "V"; // chat_voz_tecla: SDL key name that toggles my microphone (pad: the mic button / START + Square)
-	int         voice_volume = 100; // chat_voz_volumen: 0-200 %
+	int         voice_volume = 100; // chat_voz_volumen: 0-300 % (voz-vol)
 	std::string voice_muted;        // chat_voz_silenciados: account names, comma separated
 	bool        voice_notice = false; // chat_voz_aviso_visto2: the first-time notice was shown ((voz2) a new key: the voz1 one told push to talk)
 	bool        telemetry = true; // (telemetria1) telemetria_rendimiento: the anonymous performance summary of each session to our server (ds-telemetria.h)

@@ -50,6 +50,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -429,7 +430,8 @@ struct Frames { // the speakers' mix, one 20 ms frame at a time
 		}
 		for (int i = 0; i < kFrame; i++) {
 			float v = acc[i] * vol;
-			if (std::fabs(v) > 24000.0f) v = std::copysign(24000.0f + (std::fabs(v) - 24000.0f) * 0.25f, v); // soft limit
+			// soft limit; (voz-vol) a tanh knee above 24000 (up to 300 % now): it never reaches full scale, so never clips hard
+			if (std::fabs(v) > 24000.0f) v = std::copysign(24000.0f + 8767.0f * std::tanh((std::fabs(v) - 24000.0f) / 8767.0f), v);
 			mix[i] = static_cast<int16_t>(std::clamp(v, -32767.0f, 32767.0f));
 		}
 	}
@@ -536,7 +538,29 @@ struct Stream {
 };
 #endif
 
-// The microphone's side: 20 ms frames, the noise gate (open mic), encoded and sent.
+// The microphone's side: 20 ms frames, the noise gate (open mic), (voz-vol) the automatic gain, encoded and sent.
+// (voz-vol) Automatic gain control (AGC), here in the sender before encoding (the others hear it; nothing of theirs
+// changes): many microphones give speech at -30..-40 dBFS RMS (heard low even at 200 %). Only the frames that open the
+// gate (speech: rms over the gate's threshold) move it: towards an RMS of -18 dBFS (kAgcTarget), x0.5..x6 (kAgcMax);
+// down fast (~60 ms) when the voice is louder, up slowly (~2 s) when it is quieter. While the gate is closed nothing is
+// sent and the gain holds; in the gate's 400 ms tail (the pauses between words) at most x2, so the room's noise is not
+// raised with the voice. Then a peak limiter at -1 dBFS (the whole frame is known before it is sent: no overshoot,
+// release ~150 ms) and a soft clip for safety. The gate decides on the raw level (the gain never opens it).
+// KYTY_VOZ_AGC=0 turns it off. Log: "[voz] micro (30 s): ..." every 30 s with the mean level and the gain applied.
+constexpr float kAgcTarget = 4125.0f;  // -18 dBFS RMS (32767 * 10^(-18/20))
+constexpr float kAgcMax    = 6.0f;     // +15.6 dB
+constexpr float kAgcMin    = 0.5f;     // -6 dB
+constexpr float kAgcTail   = 2.0f;     // gate tail (no speech in the frame): at most x2
+constexpr float kAgcCeil   = 29205.0f; // -1 dBFS
+
+bool AgcOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_VOZ_AGC");
+		return v == nullptr || *v == '\0' || *v != '0';
+	}();
+	return on;
+}
+
 struct Sender {
 	std::vector<float> pending; // 16 kHz mono, float in s16 range
 	Adpcm              enc;
@@ -544,6 +568,12 @@ struct Sender {
 	bool               talking = false;
 	float              floor = 300.0f; // the noise floor (open mic)
 	double             gate_until = 0;
+	float              agc     = 2.0f; // (voz-vol) the AGC's gain (kept between talks; a first guess of +6 dB)
+	float              applied = 1.0f; // the gain of the last frame sent (ramped to the next one: no clicks)
+	float              lim     = 1.0f; // the limiter's gain reduction (1 = none)
+	double             log_t   = 0;    // the 30 s log
+	double             log_rms_db = 0, log_gain_db = 0;
+	long long          log_speech = 0, log_sent = 0, log_limited = 0;
 	void Push(const float* p, size_t n) { pending.insert(pending.end(), p, p + n); }
 	void Stop() { // (voz2) the microphone closes: the end of a talk is told (flag 1), nothing is left queued
 		pending.clear();
@@ -584,11 +614,62 @@ struct Sender {
 			}
 			if (!talking) enc = {};
 			talking = true;
+			if (AgcOn()) peak = Agc(pcm.data(), rms, peak, floor);
 			Out(pcm.data(), static_cast<uint8_t>(std::min(255.0f, peak / 128.0f)), false);
 			std::lock_guard lock(g_m);
 			g_my_talk  = now;
 			g_my_level = peak / 32767.0f;
 		}
+		AgcLog(NowS());
+	}
+	// (voz-vol) One 20 ms frame through the AGC and the limiter, in place; the peak after them.
+	float Agc(int16_t* pcm, float rms, float peak, float noise) {
+		const bool speech = rms > std::max(450.0f, noise * 3.0f); // the gate's own test: this frame opened it
+		if (speech) {
+			const float want = std::clamp(kAgcTarget / std::max(rms, 1.0f), kAgcMin, kAgcMax);
+			const float k    = want < agc ? 0.28f : 0.01f; // per 20 ms: down ~60 ms, up ~2 s
+			agc = std::exp(std::log(agc) + (std::log(want) - std::log(agc)) * k);
+			log_rms_db += 20.0 * std::log10(std::max(rms, 1.0f) / 32767.0);
+			log_speech++;
+		}
+		const float g    = speech ? agc : std::min(agc, kAgcTail);
+		const float post = peak * g;
+		const float need = post > kAgcCeil ? kAgcCeil / post : 1.0f;
+		if (need < lim) lim = need, log_limited++;
+		else lim += (std::min(need, 1.0f) - lim) * 0.125f; // release ~150 ms
+		const float to   = g * lim;
+		const float from = applied;
+		float       out  = 0;
+		for (int i = 0; i < kFrame; i++) {
+			const float gi = from + (to - from) * static_cast<float>(i + 1) / kFrame;
+			float       v  = pcm[i] * gi;
+			const float a  = std::fabs(v);
+			if (a > kAgcCeil) v = std::copysign(kAgcCeil + (32767.0f - kAgcCeil) * std::tanh((a - kAgcCeil) / (32767.0f - kAgcCeil)), v);
+			pcm[i] = static_cast<int16_t>(std::clamp(v, -32767.0f, 32767.0f));
+			out    = std::max(out, std::fabs(v));
+		}
+		applied = to;
+		log_gain_db += 20.0 * std::log10(std::max(to, 1e-3f));
+		log_sent++;
+		return out;
+	}
+	void AgcLog(double now) {
+		if (log_t == 0) log_t = now;
+		if (now - log_t < 30.0) return;
+		log_t = now;
+		if (!AgcOn()) {
+			std::printf("[voz] micro (30 s): ganancia automatica apagada (KYTY_VOZ_AGC=0)\n");
+		} else if (log_speech == 0) {
+			std::printf("[voz] micro (30 s): sin voz (puerta cerrada); ganancia automatica en x%.1f (%+.1f dB), objetivo -18 dBFS\n", agc, 20.0 * std::log10(agc));
+		} else {
+			const double in_db = log_rms_db / log_speech, g_db = log_sent > 0 ? log_gain_db / log_sent : 0.0;
+			std::printf("[voz] micro (30 s): nivel medio de la voz %.1f dBFS RMS (%lld tramas de voz) | ganancia automatica media %+.1f dB (x%.1f, ahora x%.1f, max x%.0f) | "
+			            "salida ~%.1f dBFS (objetivo -18) | limitador en %lld tramas\n",
+			            in_db, log_speech, g_db, std::pow(10.0, g_db / 20.0), agc, kAgcMax, in_db + g_db, log_limited);
+		}
+		std::fflush(stdout);
+		log_rms_db = log_gain_db = 0;
+		log_speech = log_sent = log_limited = 0;
 	}
 	void Out(const int16_t* pcm, uint8_t level, bool last) {
 		std::array<uint8_t, 4 + kHead + kAdpcmBytes> pk {};
@@ -812,7 +893,8 @@ void SetMode(int mode) {
 	g_cv.notify_all();
 }
 int  GetMode() { return g_mode.load(); }
-void SetVolume(int percent) { g_volume = std::clamp(percent, 0, 200); }
+void SetVolume(int percent) { g_volume = std::clamp(percent, 0, 300); } // (voz-vol) 0-300 %
+int  GetVolume() { return g_volume.load(std::memory_order_relaxed); }
 
 void SetMuted(const std::string& csv) {
 	std::lock_guard lock(g_m);
