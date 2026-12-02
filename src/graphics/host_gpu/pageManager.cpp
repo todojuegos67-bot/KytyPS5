@@ -9,6 +9,7 @@
 #include "local/tej-lag.h"       // (tej-lag4: VirtualProtect del hilo de render, A/B, solo KYTY_TECHO=1)
 #include "local/vp-render.h"     // (vp-render: KYTY_VP_RENDER / KYTY_RENDER_IDEAL)
 #include "local/prot-lote-ab.h"   // (prot-lote-ab: KYTY_PROT_LOTE=1/2)
+#include "local/aplicar-reves.h"  // (aplicar-reves: KYTY_APLICAR_REVES / _AB)
 
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "kernel/memory.h"
@@ -1503,6 +1504,37 @@ struct PageManager::Impl {
 		if (begin >= end) return;
 		const auto start   = std::chrono::steady_clock::now();
 		size_t     cleared = 0;
+		// (aplicar-reves, KYTY_APLICAR_REVES / _AB) El hilo del juego, de atras hacia delante: region a region y, dentro,
+		// granulo a granulo (64 KiB), cada granulo con su RegionLocker (un cerrojo a la vez). El hilo de liberacion recorre
+		// los mismos rangos hacia delante: se reparten la ventana en vez de ir uno detras del otro. Misma funcion por
+		// granulo (ApplyRegionDeferred): mismas marcas, put-in y protecciones; solo el orden entre granulos.
+		if (applier == Raiz::ApplierGuest && AplicarReves::On()) {
+			for (auto chunk_end = end; chunk_end > begin;) {
+				const auto region_base = (chunk_end - 1) / REGION_SIZE * REGION_SIZE;
+				const auto chunk_begin = std::max(begin, region_base);
+				if (auto* region = FindRegion(chunk_begin); region != nullptr && region->deferred_count.load(std::memory_order_relaxed) != 0) {
+					const auto first = static_cast<size_t>((chunk_begin - region_base) / PAGE_SIZE);
+					const auto last  = static_cast<size_t>((chunk_end - region_base + PAGE_SIZE - 1) / PAGE_SIZE);
+					for (size_t g_last = last; g_last > first;) {
+						const size_t g_first = std::max(first, static_cast<size_t>((g_last - 1) / READ_GRANULE_PAGES * READ_GRANULE_PAGES));
+						bool         any     = false;
+						for (size_t p = g_first; p < g_last && !any; ++p) any = region->deferred[p].load(std::memory_order_relaxed) != 0;
+						if (any) {
+							RegionLocker locker(*region);
+							cleared += ApplyRegionDeferred(*region, locker, region_base, g_first, g_last, applier);
+						}
+						if (region->deferred_count.load(std::memory_order_relaxed) == 0) break;
+						g_last = g_first;
+					}
+				}
+				chunk_end = chunk_begin;
+			}
+			if (cleared != 0) {
+				Raiz::g_rel_apply_us[applier].fetch_add(ElapsedUs(start), std::memory_order_relaxed);
+				AplicarReves::NotaPaginas(true, cleared);
+			}
+			return;
+		}
 		for (auto chunk_begin = begin; chunk_begin < end;) {
 			const auto chunk_end   = std::min(end, (chunk_begin / REGION_SIZE + 1) * REGION_SIZE);
 			const auto region_base = chunk_begin / REGION_SIZE * REGION_SIZE;
@@ -1520,6 +1552,7 @@ struct PageManager::Impl {
 		}
 		if (cleared != 0 && applier < Raiz::ApplierCount)
 			Raiz::g_rel_apply_us[applier].fetch_add(ElapsedUs(start), std::memory_order_relaxed);
+		if (applier == Raiz::ApplierGuest || applier == Raiz::ApplierWorker) AplicarReves::NotaPaginas(applier == Raiz::ApplierGuest, cleared); // (aplicar-reves)
 	}
 
 	// A fault at `vaddr`: when its page is marked, the run of marked pages around it is applied (true: retry the access).
