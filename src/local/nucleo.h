@@ -25,15 +25,15 @@
 namespace Nucleo {
 
 // (nucleo2) Encendido por defecto (probado por el usuario 30/11: 17.4 -> 16.9 ms de media y 15 -> 5 fotogramas de mas de
-// 25 ms en el mismo sitio); KYTY_NUCLEO=0 lo apaga. Solo con 12 hilos o mas en las CPU del juego (6 nucleos / 12 hilos):
-// con menos, quitarle un nucleo al resto del juego puede costar mas de lo que gana el render.
+// 25 ms en el mismo sitio); KYTY_NUCLEO=0 lo apaga. Solo con KYTY_NUCLEO_MIN hilos o mas en las CPU del juego
+// (8 por defecto desde modesto2; antes 12; ver MinHilos).
 [[nodiscard]] inline bool On() {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_NUCLEO");
 		const bool  is = !(v != nullptr && v[0] == '0');
 		const char* a  = std::getenv("KYTY_NUCLEO_ALTERNA");
 		std::printf("[nucleo] KYTY_NUCLEO=%d (%s)%s\n", is ? 1 : 0,
-		            is ? "encendido por defecto: el nucleo del render solo para el (con 12 hilos o mas)" : "apagado",
+		            is ? "encendido por defecto: el nucleo del render solo para el (con KYTY_NUCLEO_MIN hilos o mas, 8 por defecto)" : "apagado",
 		            is && a != nullptr && a[0] == '1' ? ", KYTY_NUCLEO_ALTERNA=1: 10 s encendido / 10 s apagado" : "");
 		std::fflush(stdout);
 		return is;
@@ -44,10 +44,12 @@ namespace Nucleo {
 // 12 hilos (log 20261202-122939-017, KYTY_SIM_CPUS=12, quieto): el proceso gasta 3.7 de 12 hilos ([cpu-hilos]: render
 // 0.85, juego y resto 2.86), los 13 BPE JobWorkerThread 1.6 hilos ([perfil-juego]) y el render limita (cpu 17.1 de 19.9
 // ms/fot). Con 8 hilos (4 nucleos) esos 2.86 hilos del resto caben en los 3 nucleos / 6 hilos que quedan, pero justo:
-// si el juego pasa a limitar, quitarle el nucleo cuesta. Por eso NO se enciende solo: se mide.
-//   KYTY_NUCLEO_MIN=<n> (6-64, por defecto 12): hilos minimos de las CPU del juego para usarlo.
-//   KYTY_NUCLEO_AB=1 en ventanas de KYTY_CONVAR_AB: encendido solo en esas ventanas (apagado en las demas) y, si no se dio
-//   KYTY_NUCLEO_MIN, minimo 8 hilos. La linea [convar-ab] de cada ventana da el fotograma medio y su p99 (si el juego
+// si el juego pasa a limitar, quitarle el nucleo cuesta.
+// (modesto2) Medido con 8 hilos (MODESTO-AB, log 20261202-201214-108, sim_cpu=8): solo, render -2.30 ms/fot pero 2 de 5
+// ventanas con picos (max 48 ms); junto a KYTY_OCIO, KYTY_ESPERA_LOTE y KYTY_RESERVA_BARATA (encendidos por defecto con
+// el): render -3.46, fotograma medio -3.31, p99 -1.68 y 0 fotogramas > 33 ms. Por eso el minimo por defecto pasa a 8.
+//   KYTY_NUCLEO_MIN=<n> (6-64, por defecto 8; antes 12): hilos minimos de las CPU del juego para usarlo.
+//   KYTY_NUCLEO_AB=1 en ventanas de KYTY_CONVAR_AB: encendido solo en esas ventanas (apagado en las demas). La linea [convar-ab] de cada ventana da el fotograma medio y su p99 (si el juego
 //   pasa a limitar lo dice el fotograma, no la cpu del render).
 [[nodiscard]] inline bool AbNombrado() {
 	static const bool v = [] {
@@ -63,7 +65,7 @@ namespace Nucleo {
 			const int n = std::atoi(m);
 			return n < 6 ? 6 : n > 64 ? 64 : n;
 		}
-		return AbNombrado() ? 8 : 12;
+		return 8; // (modesto2) antes 12 (8 solo en las ventanas A/B)
 	}();
 	return v;
 }

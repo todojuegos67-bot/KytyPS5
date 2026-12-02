@@ -23,9 +23,11 @@
 //     una vez puestas (solo CAS desde 0; tablas que no se liberan), asi que el puntero sigue valiendo.
 //  3) Los contadores FAllocs/FAllocPages (dos lock add globales por reserva) solo cuando alguien los imprime
 //     (politica de frame o auditoria de frame).
-// Valor: 0 o sin poner = apagado (como antes; una carga relajada); 1 = encendido; dentro de KYTY_CONVAR_AB,
-// "KYTY_RESERVA_BARATA_AB=1" en una ventana lo enciende solo ahi. Con 1 o 2: 1 de cada 16 reservas de cada hilo se
-// cronometra (rdtsc) y la linea [reserva-barata] cada ~10 s da ns por reserva con y sin, reservas/s y ms/s ahorrados.
+// Valor (modesto2, 12-02): sin poner = ENCENDIDO por defecto (MODESTO-AB 20261202-201214-108, con OCIO, ESPERA_LOTE y el
+// nucleo a 8 hilos: render -3.46 ms/fot, 0 fotogramas > 33 ms); 0 = apagado (como antes; una carga relajada); 1 = encendido
+// y medido; dentro de KYTY_CONVAR_AB, "KYTY_RESERVA_BARATA_AB=1" en una ventana lo enciende solo ahi. Solo si se pide
+// (=1, =2 o las ventanas): 1 de cada 16 reservas de cada hilo se cronometra (rdtsc) y la linea [reserva-barata] cada ~10 s
+// da ns por reserva con y sin, reservas/s y ms/s ahorrados. Por defecto, encendido sin cronometrar.
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -43,19 +45,25 @@
 namespace ReservaBarata {
 
 inline std::atomic<int>  g_modo {-1}; // -1 sin leer; 0 apagado, 1 encendido, 2 lo deciden las ventanas
+inline std::atomic<bool> g_medir {false}; // (modesto2) cronometrar 1 de cada 16: solo si se pidio (=1, =2, ventanas)
 inline std::atomic<int>* g_slot = nullptr;
 
 [[gnu::noinline]] inline int LeerModo() noexcept {
 	const char* v    = std::getenv("KYTY_RESERVA_BARATA");
 	const char* ab   = std::getenv("KYTY_CONVAR_AB");
-	int         modo = 0;
-	if (v != nullptr && v[0] == '1') modo = 1;
+	int         modo = 1; // (modesto2) encendido por defecto
+	bool        medir = true;
+	if (v != nullptr && v[0] == '0') modo = 0;
+	else if (v != nullptr && v[0] == '1') modo = 1;
 	else if (v != nullptr && v[0] == '2') modo = 2;
 	else if (ab != nullptr && std::strstr(ab, "KYTY_RESERVA_BARATA_AB") != nullptr) modo = 2;
+	else medir = false; // (sin poner: encendido, sin cronometrar)
+	g_medir.store(medir, std::memory_order_relaxed);
 	int esperado = -1;
 	if (g_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
 		std::printf("[reserva-barata] KYTY_RESERVA_BARATA: %s\n",
-		            modo == 1   ? "encendido (gancho de reservas de frame sin OR atomicos repetidos ni sondas repetidas)"
+		            modo == 1   ? (medir ? "encendido y medido (gancho de reservas de frame sin OR atomicos repetidos ni sondas repetidas)"
+		                                 : "encendido por defecto (gancho de reservas de frame sin OR atomicos repetidos ni sondas repetidas)")
 		            : modo == 2 ? "lo deciden las ventanas de KYTY_CONVAR_AB (KYTY_RESERVA_BARATA_AB=1)"
 		                        : "apagado (como antes)");
 		std::fflush(stdout);
@@ -87,8 +95,10 @@ inline void NotarCache(bool acierto) noexcept {
 	if (acierto) t_aciertos++;
 }
 
-// 1 de cada 16 reservas de cada hilo: true -> cronometrar esta.
-[[nodiscard]] inline bool Muestrear() noexcept { return (++t_cuenta & 15u) == 0; }
+// 1 de cada 16 reservas de cada hilo: true -> cronometrar esta (solo si se pidio la medida).
+[[nodiscard]] inline bool Muestrear() noexcept {
+	return g_medir.load(std::memory_order_relaxed) && (++t_cuenta & 15u) == 0;
+}
 
 inline void Informe() noexcept;
 

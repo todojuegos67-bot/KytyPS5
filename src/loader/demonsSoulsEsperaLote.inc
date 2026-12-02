@@ -1,6 +1,6 @@
-// (espera-lote) KYTY_ESPERA_LOTE=1 / KYTY_ESPERA_LOTE_AB (apagado por defecto): las tres llamadas de 0xb0d2e0 a la espera
+// (espera-lote) KYTY_ESPERA_LOTE (encendido por defecto, =0 apagado) / KYTY_ESPERA_LOTE_AB: las tres llamadas de 0xb0d2e0 a la espera
 // 0x8351b0 (comparacion 0, r8b 0: giro sin pause 0x835230-0x835246) pasan por EsperaLote::Esperar (local/espera-lote.h,
-// desensamblado y razon alli). Sin KYTY_ESPERA_LOTE=1 ni KYTY_ESPERA_LOTE_AB en KYTY_CONVAR_AB no se parchea nada.
+// desensamblado y razon alli). Con KYTY_ESPERA_LOTE=0 no se parchea nada.
 // Cada sitio: los bytes desde el `lea rax,[rip+..]` (q[0x2ee6550]) hasta el `call 0x8351b0` incluido, comprobados
 // enteros (01.007.000); solo se cambia el desplazamiento del call, hacia una cueva (base + 0x80a0000, junto a las otras:
 // idle +0, scene guard +0x8000, camera +0x20000, write audit +0x40000, inventory +0x60000, inmortal +0x70000, GPU
@@ -73,7 +73,7 @@ void InstallEsperaLote(Program* program) {
 	std::printf("[espera-lote] puesto: las esperas de lote de eboot+0xb0d445, 0xb0d674 y 0xb0dae9 (0x8351b0 con r8b=0, giro sin "
 	            "pause) pasan por el emulador (%s)\n",
 	            ::EsperaLote::Modo() == 2 ? "solo en las ventanas KYTY_ESPERA_LOTE_AB=1; las demas llaman a 0x8351b0 tal cual"
-	                                      : "KYTY_ESPERA_LOTE=1");
+	                                      : "KYTY_ESPERA_LOTE=1, por defecto");
 	std::fflush(stdout);
 #else
 	(void)program;
