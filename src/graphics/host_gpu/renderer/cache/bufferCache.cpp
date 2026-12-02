@@ -118,6 +118,7 @@ uint64_t g_bufvram_evicted = 0, g_bufvram_evicted_bytes = 0, g_bufvram_dirty = 0
 #include "local/buffercache-par.h" // (buffercache-par, KYTY_BC_PAR)
 #include "local/vram-drv.h" // (VRAM-DRV)
 #include "vram-tope.h"      // (BUF-RAM: nivel 2 del tope)
+#include "local/compactar-calma.h" // (compactar-calma: KYTY_COMPACTAR_CALMA)
 #include "buf-mem.h"         // (BUF-MEM: KYTY_BUF_MEM)
 
 #define VRAM_EMU_OWNER ::VramEmu::kBufCache
@@ -6710,6 +6711,7 @@ void BufferCache::Defragment(uint64_t tick) {
 	const uint64_t MinFree = BufVramOn() ? emu_min_free : uint64_t {256} << 20u;
 	const auto         pool    = m_graphics.game_buffer_pool;
 	auto*              allocator = m_graphics.allocator;
+	if (CompactarCalma::On()) CompactarCalma::Frame(); // (compactar-calma: la CPU del render de este fotograma)
 	if (pool == nullptr || (m_defrag == nullptr && tick < m_defrag_next_check)) return;
 	if (m_defrag_ending.valid()) {
 		if (m_defrag_ending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
@@ -6760,6 +6762,11 @@ void BufferCache::Defragment(uint64_t tick) {
 		const uint64_t free = statistics.blockBytes - statistics.allocationBytes;
 		// (More than after the last compaction: the rest it could not move.)
 		if (free < MinFree + m_defrag_free_after) return;
+		// (compactar-calma) Not while the render thread is loaded: checked again next frame (not in 120 ticks).
+		if (CompactarCalma::Hold(true)) {
+			m_defrag_next_check = tick + 1;
+			return;
+		}
 		VmaDefragmentationInfo info {};
 		info.flags                 = VMA_DEFRAGMENTATION_FLAG_ALGORITHM_BALANCED_BIT;
 		info.pool                  = pool;
@@ -6772,6 +6779,8 @@ void BufferCache::Defragment(uint64_t tick) {
 	}
 	// (On the command buffer being recorded, outside a speculation: MoveSpilledBufferBack.)
 	if (!m_scheduler.Active() || m_scheduler.Current().IsInvalid() || Spec::Current() != nullptr) return;
+	// (compactar-calma) The next pass of a compaction begun waits too (the open one above always ends).
+	if (CompactarCalma::Hold(false)) return;
 	// (The allocations of buffers erased before it stay till its end: their free on the reclaimer's thread waits.)
 	if (!HoldBufferFrees()) return;
 	timed.on         = true;
