@@ -10,7 +10,9 @@
 
 namespace Port::Voz {
 
-enum Mode : int { kOff = 0, kPushToTalk = 1, kOpen = 2 };
+// (voz2) The voice chat is on or off (the launcher); while on, the others are always heard and my microphone is open
+// mic (the noise gate) unless I silenced it (F3 / V / the pad's mic button): silenced = the capture device is closed.
+enum Mode : int { kOff = 0, kOn = 1 };
 
 // Once: the network and audio threads. host(): the server (called on the net thread: it may block); token(): the
 // relay token of the logged account (libs/network.cpp).
@@ -18,15 +20,16 @@ void Start(std::string (*host)(), std::string (*token)());
 // Called when the indicator appears / goes (from the audio thread): the overlay redraws (ds-menu.cpp Bump).
 void SetBump(void (*bump)());
 
-void SetMode(int mode); // kOff closes the microphone and tells the server at once
+void SetMode(int mode); // kOff closes the microphone and the speakers and tells the server at once (any other: kOn)
 int  GetMode();
 void SetVolume(int percent); // 0-200
 void SetMuted(const std::string& csv_names);
 bool ToggleMuted(const std::string& name); // true: muted now
 bool IsMuted(const std::string& name);
 std::string MutedCsv();
-// Push to talk: source 0 keyboard, 1 pad. Both are or-ed.
-void SetTalk(int source, bool down);
+// (voz2) My microphone: false = silenced (the default; nothing is captured, the device is closed), true = open mic.
+void SetMicOn(bool on);
+bool MicOn();
 
 // Someone is speaking (or I am): one relaxed atomic load, read by the overlay each frame.
 bool IndicatorWanted();

@@ -11,9 +11,9 @@
 //         server answers who shares a game session with me (JOINED both) and has the voice on. Voice frames come in
 //         here, are decoded (IMA ADPCM, a few microseconds) and queued per player.
 //  audio: only while there is somebody to talk to. The speakers (WASAPI, default device, its own stream) at 16 kHz
-//         mono: the players' queues mixed (a 60 ms jitter buffer each). The microphone (default capture device): in
-//         push to talk opened at the first press and closed 10 s after the last one; in open mic, opened while there
-//         is someone to talk to (a noise gate decides what is sent).
+//         mono: the players' queues mixed (a 60 ms jitter buffer each). The microphone (default capture device): (voz2)
+//         open mic, opened only while it is not silenced and there is someone to talk to (a noise gate decides what is
+//         sent); silenced (the default) it is closed: nothing is captured.
 // Packet (after "DSR\x03" [+ u64 src account from the server]): u16 seq, u8 codec (1), u8 flags (1: last of a talk),
 // u8 level (peak, 0-255), then the IMA ADPCM block: s16 predictor, u8 step index, u8 0, 160 bytes (320 samples).
 #include "port/ds-voz.h"
@@ -170,11 +170,10 @@ long long                     g_buf_ms_n = 0;
 float                         g_my_level = 0;
 double                        g_my_talk = 0; // last frame sent
 
-std::atomic<int>              g_mode {kPushToTalk};
+std::atomic<int>              g_mode {kOn};
 std::atomic<int>              g_volume {100};
-std::atomic<int>              g_talk {0}; // bit 0 key, bit 1 pad
+std::atomic<bool>             g_mic_on {false}; // (voz2) false: my microphone silenced (closed)
 std::atomic<bool>             g_started {false}, g_indicator {false}, g_mic_open {false}, g_active {false};
-std::atomic<double>           g_last_press {0.0};
 void (*g_bump)()                                = nullptr;
 std::string (*g_token)()                        = nullptr;
 std::string (*g_host_fn)()                      = nullptr;
@@ -291,7 +290,7 @@ void NetLoop() {
 #endif
 	g_host = g_host_fn != nullptr ? g_host_fn() : std::string("127.0.0.1");
 	std::printf("[voz] chat de voz listo (%s): servidor %s:%d, codec IMA-ADPCM 16 kHz mono (64 kbps)\n",
-	            g_mode.load() == kOff ? "apagado" : g_mode.load() == kOpen ? "micro abierto" : "pulsar para hablar", g_host.c_str(), kRelayPort);
+	            g_mode.load() == kOff ? "apagado" : g_mic_on.load() ? "activado, micro activo" : "activado, micro silenciado", g_host.c_str(), kRelayPort);
 	std::fflush(stdout);
 	sock_t s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 	if (s == kBadSock) {
@@ -537,16 +536,24 @@ struct Stream {
 };
 #endif
 
-// The microphone's side: 20 ms frames, push to talk or the noise gate, encoded and sent.
+// The microphone's side: 20 ms frames, the noise gate (open mic), encoded and sent.
 struct Sender {
 	std::vector<float> pending; // 16 kHz mono, float in s16 range
 	Adpcm              enc;
 	uint16_t           seq   = 0;
-	int                tail  = 0;     // frames still sent after the release (the end of the last word)
 	bool               talking = false;
 	float              floor = 300.0f; // the noise floor (open mic)
 	double             gate_until = 0;
 	void Push(const float* p, size_t n) { pending.insert(pending.end(), p, p + n); }
+	void Stop() { // (voz2) the microphone closes: the end of a talk is told (flag 1), nothing is left queued
+		pending.clear();
+		gate_until = 0;
+		if (talking) {
+			std::array<int16_t, kFrame> z {};
+			Out(z.data(), 0, true);
+		}
+		talking = false;
+	}
 	void Run() {
 		while (pending.size() >= kFrame) {
 			std::array<int16_t, kFrame> pcm {};
@@ -558,14 +565,10 @@ struct Sender {
 				energy += v * v;
 			}
 			pending.erase(pending.begin(), pending.begin() + kFrame);
-			const float rms  = std::sqrt(energy / kFrame);
-			const int   mode = g_mode.load(std::memory_order_relaxed);
-			bool        send = false;
-			const double now = NowS();
-			if (mode == kPushToTalk) {
-				if (g_talk.load(std::memory_order_relaxed) != 0) send = true, tail = 4;
-				else if (tail > 0) send = true, tail--;
-			} else if (mode == kOpen) {
+			const float  rms  = std::sqrt(energy / kFrame);
+			bool         send = false;
+			const double now  = NowS();
+			if (g_mode.load(std::memory_order_relaxed) != kOff && g_mic_on.load(std::memory_order_relaxed)) {
 				floor = rms < floor ? floor * 0.9f + rms * 0.1f : floor * 0.999f + rms * 0.001f; // falls fast, rises slowly
 				floor = std::clamp(floor, 60.0f, 3000.0f);
 				if (rms > std::max(450.0f, floor * 3.0f)) gate_until = now + 0.4; // speech: open (and 400 ms after)
@@ -611,7 +614,11 @@ void Indicator() {
 		on = now - g_my_talk < 0.3;
 		for (const auto& [a, sp]: g_speakers) on = on || now - sp.heard < 0.3;
 	}
-	if (g_indicator.exchange(on) != on && g_bump != nullptr) g_bump();
+	static bool was_active = false, was_mic = false; // (voz2) the mic icon (shown while there is a session with voice)
+	const bool  active = g_active.load(), mic = g_mic_on.load();
+	const bool  icon   = active != was_active || (active && mic != was_mic);
+	was_active = active, was_mic = mic;
+	if ((g_indicator.exchange(on) != on || icon) && g_bump != nullptr) g_bump();
 }
 
 void StatsLine(double* last) {
@@ -621,13 +628,12 @@ void StatsLine(double* last) {
 	std::lock_guard lock(g_m);
 	std::string names;
 	for (const auto& [a, nm]: g_peers) names += (names.empty() ? "" : ", ") + nm;
-	const int mode = g_mode.load();
 	static long long last_bytes = 0;
 	const double     kbps       = (g_sent_bytes - last_bytes) * 8.0 / 10.0 / 1000.0;
 	last_bytes                  = g_sent_bytes;
-	std::printf("[voz] modo %s | micro: %s%s | altavoz: %s | codec IMA-ADPCM 16 kHz mono 64 kbps (%.0f kbps en la red ahora) | enviados %lld, recibidos %lld, perdidos %lld, "
+	std::printf("[voz] chat de voz activado, micro %s | dispositivo: %s%s | altavoz: %s | codec IMA-ADPCM 16 kHz mono 64 kbps (%.0f kbps en la red ahora) | enviados %lld, recibidos %lld, perdidos %lld, "
 	            "tarde %lld, cortes %lld | latencia: ida y vuelta al servidor %d ms + bufer %.0f ms + dispositivo ~30 ms | con: %s\n",
-	            mode == kOpen ? "micro abierto" : "pulsar para hablar", g_dev_in.empty() ? "(cerrado)" : g_dev_in.c_str(),
+	            g_mic_on.load() ? "activo (abierto)" : "silenciado (cerrado, no se captura nada)", g_dev_in.empty() ? "(cerrado)" : g_dev_in.c_str(),
 	            g_mic_open.load() ? "" : " (cerrado)", g_dev_out.empty() ? "(ninguno)" : g_dev_out.c_str(), kbps, g_sent, g_recv, g_lost, g_late, g_under,
 	            g_rtt_ms, g_buf_ms_n > 0 ? g_buf_ms_sum / g_buf_ms_n : 0.0, names.c_str());
 	std::fflush(stdout);
@@ -659,16 +665,15 @@ void AudioLoop() {
 				std::fflush(stdout);
 			}
 #endif
-			sender.pending.clear();
+			sender.Stop();
 			Indicator();
 			std::unique_lock lock(g_m);
 			g_cv.wait_for(lock, std::chrono::milliseconds(500));
 			continue;
 		}
-		const double now  = NowS();
-		const int    mode = g_mode.load();
-		// the microphone: open mic always (while there is someone); push to talk from the first press, 10 s after the last
-		const bool want_mic = mode == kOpen || (mode == kPushToTalk && (g_talk.load() != 0 || now - g_last_press.load() < 10.0));
+		const double now = NowS();
+		// (voz2) the microphone: open while not silenced (and there is someone); silenced, the device is closed
+		const bool want_mic = g_mic_on.load();
 #if defined(_WIN32)
 		if (!out.Ok() && now > out_retry) {
 			if (out.Open(false)) {
@@ -695,9 +700,14 @@ void AudioLoop() {
 			}
 			std::fflush(stdout);
 		} else if (!want_mic && in.Ok()) {
+			sender.Stop();
 			in.Close();
 			g_mic_open = false;
-			std::printf("[voz] micro cerrado (10 s sin pulsar para hablar)\n");
+			{
+				std::lock_guard lock(g_m);
+				g_dev_in.clear();
+			}
+			std::printf("[voz] micro silenciado: dispositivo de captura cerrado\n");
 			std::fflush(stdout);
 		}
 		// capture: everything there, to 16 kHz mono
@@ -765,7 +775,7 @@ void AudioLoop() {
 			}
 		}
 #else
-		(void)want_mic;
+		if (!want_mic) sender.Stop();
 		(void)frame_pos;
 		(void)now;
 		static int tick = 0;
@@ -789,9 +799,9 @@ void Start(std::string (*host)(), std::string (*token)()) {
 void SetBump(void (*bump)()) { g_bump = bump; }
 
 void SetMode(int mode) {
-	mode = std::clamp(mode, 0, 2);
+	mode = mode == kOff ? kOff : kOn;
 	if (g_mode.exchange(mode) != mode) {
-		std::printf("[voz] modo: %s\n", mode == kOff ? "apagado" : mode == kOpen ? "micro abierto" : "pulsar para hablar");
+		std::printf("[voz] chat de voz: %s\n", mode == kOff ? "desactivado (ni se oye ni se habla)" : "activado");
 		std::fflush(stdout);
 	}
 	if (mode == kOff) g_active = false;
@@ -837,12 +847,14 @@ std::string MutedCsv() {
 	for (const auto& n: g_muted) out += (out.empty() ? "" : ",") + n;
 	return out;
 }
-void SetTalk(int source, bool down) {
-	const int bit = source == 0 ? 1 : 2;
-	const int was = down ? g_talk.fetch_or(bit) : g_talk.fetch_and(~bit);
-	if (down) g_last_press = NowS();
-	if ((was == 0) != (g_talk.load() == 0)) g_cv.notify_all();
+void SetMicOn(bool on) {
+	if (g_mic_on.exchange(on) != on) {
+		std::printf("[voz] micro: %s\n", on ? "activo (micro abierto con puerta de ruido)" : "silenciado (cerrado, no se captura nada)");
+		std::fflush(stdout);
+	}
+	g_cv.notify_all();
 }
+bool MicOn() { return g_mic_on.load(std::memory_order_relaxed); }
 
 bool IndicatorWanted() { return g_indicator.load(std::memory_order_relaxed); }
 bool Active() { return g_active.load(std::memory_order_relaxed); }

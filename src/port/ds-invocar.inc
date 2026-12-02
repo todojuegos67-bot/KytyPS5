@@ -755,12 +755,12 @@ void StickRest(SDL_JoystickID which) {
 void ListKey(int dir, char act) {
 	const int lr   = LeaveRow() != 0 ? 1 : 0;
 	const int n    = static_cast<int>(g_online.size());
-	const int rows = n + lr + 1; // (voz1) + the "Chat de voz" row, last
+	const int rows = n + lr + 1; // (voz1) + the "Micro" row, last
 	if (dir != 0) g_sel = rows > 0 ? (g_sel + rows + dir) % rows : 0;
 	if (act == 'm' && g_sel - lr >= 0 && g_sel - lr < n) VozUi::ToggleMute(g_online[static_cast<size_t>(g_sel - lr)]); // (voz1)
 	if (act == 'e') {
-		if (g_sel == lr + n) { // (voz1) Apagado -> Pulsar para hablar -> Micro abierto (saved in settings.ini)
-			VozUi::Cycle();
+		if (g_sel == lr + n) { // (voz2) my microphone Silenciado <-> Activo (saved in settings.ini)
+			VozUi::ToggleMic();
 		} else if (lr == 1 && g_sel == 0) {
 			g_leave = true;
 			g_panel = false;
@@ -859,11 +859,11 @@ bool OnEvent(const SDL_Event& e) {
 			Bump();
 			return true;
 		}
-		// (voz1) START held + Square (X): push to talk while Square is held (neither reaches the game)
+		// (voz2) START held + Square (X): my microphone Silenciado <-> Activo (neither reaches the game)
 		if (b == SDL_CONTROLLER_BUTTON_X && start_held && start_down(e.cbutton.which)) {
 			start_used = true;
 			x_talk     = true;
-			VozUi::PadTalk(true);
+			VozUi::ToggleMic();
 			return true;
 		}
 		if (start_held && !start_down(e.cbutton.which)) start_held = false; // (its release went elsewhere)
@@ -917,9 +917,8 @@ bool OnEvent(const SDL_Event& e) {
 			a_eaten = false;
 			return true;
 		}
-		if (b == SDL_CONTROLLER_BUTTON_X && x_talk) { // (voz1) the end of START + Square
+		if (b == SDL_CONTROLLER_BUTTON_X && x_talk) { // (voz1) the end of START + Square (its release is not the game's)
 			x_talk = false;
-			VozUi::PadTalk(false);
 			return true;
 		}
 		if (g_panel.load() || prompt) {
@@ -1305,7 +1304,7 @@ void Draw(float width, float height) {
 		add_help(I18n::T("Mando: START + Cruz (A) abrir / cerrar · Cruz (A) aceptar · Círculo (B) cerrar"), bs * 0.8f, dim);
 		if (BossRush::Enabled()) add_help(I18n::T("Boss Rush: tecla B · mando R3"), bs * 0.8f, gold); // (bossrush1)
 	}
-	add_help(I18n::T("Voz: hablar V / botón del micro / START + Cuadrado · M / Cuadrado (X) silenciar al jugador elegido"), bs * 0.8f, dim); // (voz1)
+	add_help(I18n::T("Voz: silenciar / activar tu micro V / botón del micro / START + Cuadrado · M / Cuadrado (X) silenciar al jugador elegido"), bs * 0.8f, dim); // (voz2)
 	float help_h = 0;
 	for (const auto& l: help) help_h += l.height + 6 * unit;
 	const std::string head  = SoulsUi::Caps(I18n::T("Invocar a un jugador"));
@@ -1411,17 +1410,18 @@ void Draw(float width, float height) {
 		}
 		y += row;
 	}
-	{ // (voz1) the "Chat de voz" row: Enter / Cross cycles Apagado -> Pulsar para hablar -> Micro abierto
+	{ // (voz2) the "Micro" row: Enter / Cross toggles my microphone Silenciado <-> Activo (the voice chat on / off: the launcher)
 		const int   idx = static_cast<int>(lr + n);
 		const bool  sel = g_sel == idx;
 		const float hot = plate(idx, sel);
 		const int   vm  = ::Port::Voz::GetMode();
+		const bool  mic = vm != ::Port::Voz::kOff && ::Port::Voz::MicOn();
 		const ImVec2 c {p0.x + pad + 8 * unit, y + bs * 0.6f};
-		const ImU32  mc = vm == ::Port::Voz::kOff ? DsStyle::C(DsStyle::kBoneDim, a * 0.8f) : DsStyle::C(DsStyle::kSoul, a);
+		const ImU32  mc = !mic ? DsStyle::C(DsStyle::kBoneDim, a * 0.8f) : DsStyle::C(DsStyle::kSoul, a);
 		VozUi::MicGlyph(dl, c, 15 * unit, mc);
-		if (vm == ::Port::Voz::kOff) dl->AddLine({c.x - 8 * unit, c.y + 8 * unit}, {c.x + 8 * unit, c.y - 8 * unit}, IM_COL32(230, 120, 100, static_cast<int>(230 * a)), 2 * unit);
-		std::string t = std::string(I18n::T("Chat de voz: ")) + VozUi::ModeName(vm);
-		if (vm == ::Port::Voz::kPushToTalk) t += " (" + VozUi::KeyLabel() + ")";
+		if (!mic) dl->AddLine({c.x - 8 * unit, c.y + 8 * unit}, {c.x + 8 * unit, c.y - 8 * unit}, IM_COL32(230, 120, 100, static_cast<int>(230 * a)), 2 * unit);
+		std::string t = vm == ::Port::Voz::kOff ? std::string(I18n::T("Chat de voz desactivado (actívalo en el lanzador)"))
+		                                        : std::string(I18n::T("Micro: ")) + VozUi::MicName(mic) + " (" + VozUi::KeyLabel() + ")";
 		if (vm != ::Port::Voz::kOff && !::Port::Voz::ServerHasVoice()) t += I18n::T("  (el servidor no tiene voz)");
 		else if (vm != ::Port::Voz::kOff) {
 			const auto peers = ::Port::Voz::Peers();
