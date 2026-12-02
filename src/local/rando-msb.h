@@ -490,7 +490,27 @@ inline bool MezclaOn() {
 
 // Copias del mapa redirigidas (MSB + legacy_instances): con otros mundos o con "fuertes al principio". Es lo que
 // consultan fileSystem.cpp y libAmpr.cpp antes de RedirectRead / RedirectedSize.
-inline bool CrossOn() { return DemonioOn() || CrossWorldsOn() || FuertesOn(); }
+// (rando-pasivo) Online SIN randomizer: la misma infraestructura en reposo (cgpr de cada mapa de los mundos 1-5 servido
+// ORIGINAL pero relleno, luabnd con los scripts de IA de las otras areas, ganchos de tipo puestos con la tabla vacia),
+// para poder entrar en vivo en el mundo de un anfitrion CON randomizer (GuestLoad). Mientras no hay visita el juego ve
+// los mismos datos que sin esto (cgpr original + ceros que no lee: FUN_00ba29b0 lee por recuento). KYTY_DS_RANDOMIZER_PASIVO=0
+// lo apaga; sin online o con KYTY_INVOCAR=0, apagado.
+inline bool PasivoOn() {
+	static const bool on = [] {
+		const char* o = std::getenv("KYTY_ONLINE");
+		const char* p = std::getenv("KYTY_DS_RANDOMIZER_PASIVO");
+		const char* i = std::getenv("KYTY_INVOCAR");
+		const bool  r = !Enabled() && o != nullptr && std::strcmp(o, "1") == 0 && !(p != nullptr && p[0] == '0') && !(i != nullptr && i[0] == '0');
+		if (r) {
+			std::printf("[rando] online sin randomizer: modo pasivo (mundo original; listo para entrar en mundos con randomizer)\n");
+			std::fflush(stdout);
+		}
+		return r;
+	}();
+	return on;
+}
+
+inline bool CrossOn() { return DemonioOn() || CrossWorldsOn() || FuertesOn() || PasivoOn(); }
 
 // (rando24) Alcance: el randomizer solo toca los mapas del primer mundo (Boletaria, m02_xx); el resto, original.
 // (rando28) Todos los mundos: Boletaria (m02), Stonefang (m03), Latria (m04), Santuario (m05) y Valle (m06). El Nexo
@@ -516,7 +536,7 @@ inline bool MundosOn() {
 		const char* c = std::getenv("KYTY_DS_RANDOMIZER_CROSS");
 		return Enabled() && c != nullptr && std::strcmp(c, "1") == 0;
 	}();
-	if (Ov().on) return Enabled() && Ov().cross; // (rando-visita) los mundos del anfitrion (tras fijar el propio)
+	if (Ov().on) return Ov().cross; // (rando-visita) los mundos del anfitrion (tras fijar el propio; tambien en pasivo)
 	return on;
 }
 
@@ -541,7 +561,7 @@ inline bool SalaOnline() {
 }
 // (rando-visita) Con sala online los ganchos van siempre: al entrar en el mundo de otro jugador el tipo de cada hueco
 // lo ponen ellos (como en los turnos), sea su semilla o el mundo original.
-inline bool MezclaHooksOn() { return MezclaOn() && (MundosOn() || RotarOn() || SalaOnline()); }
+inline bool MezclaHooksOn() { return (MezclaOn() && (MundosOn() || RotarOn() || SalaOnline())) || PasivoOn(); }
 
 inline bool MezclaCgprOn() {
 	static const bool on = [] {
@@ -559,7 +579,12 @@ inline bool MezclaCgprOn() {
 // (rando-visita) Este jugador puede usar en vivo el mundo de otro (su semilla, o el original si no tiene randomizer):
 // randomizer en mezcla con cgpr, online. Sin randomizer NO se puede: el juego fija el tamano de cada archivo al arrancar
 // (libAmpr, ~250K rutas) y sin copias rellenas no hay donde poner otra mezcla; los ganchos tampoco estarian puestos.
-inline bool AdoptaOn() { return Enabled() && MezclaOn() && MezclaCgprOn() && SalaOnline(); }
+inline bool AdoptaOn() { return (Enabled() && MezclaOn() && MezclaCgprOn() && SalaOnline()) || (PasivoOn() && MezclaCgprOn()); }
+
+// (rando-visita) Tamano del cgpr servido online: cabe la mezcla de cualquier anfitrion. Medido con los archivos del juego
+// (16 mapas de los mundos 1-5, 30 semillas, dificultad 2/3, mundos si/no): la mayor es 2,29 x el original (m05_01_00_00,
+// 11,4 -> 27,4 MB); aqui 2,4 x + 1 MB.
+inline uint64_t AdoptaCgprSize(uint64_t orig) { return orig * 12 / 5 + (1u << 20); }
 
 // (randomizer, fase 3) Bluepoint enlaza cada parte de enemigo del MSB con la entidad del MISMO NOMBRE de
 // scripts/worlds/<mapa>/_cmn/<mapa>_legacy_instances.cgpr (lista en cp11demonssouls/_cmn/cp11instances.crmp, clave
@@ -947,7 +972,7 @@ __attribute__((sysv_abi, noinline)) inline void HookCreate(uint64_t obj, uint64_
 		}
 	}
 	Pending().sw = nullptr;
-	if (DemonioOn()) { // (jefe-giro2) giro del jefe del patio antes de crear su ChrIns
+	if (DemonioOn() || AdoptaOn()) { // (jefe-giro2) giro del jefe del patio antes de crear su ChrIns (rando-visita: el del anfitrion)
 		int32_t     npc = 0;
 		std::string model;
 		{
@@ -3719,6 +3744,8 @@ struct RedirectEntry {
 	// es la mezcla servida ahora ("" la propia; "h<semilla>|<dif>|<mundos>" la de un
 	// anfitrion; "n" el mundo original de un anfitrion sin randomizer).
 	bool                                           adopta = false;
+	bool                                           pas_pending = false; // (rando-pasivo) el relleno aun no esta escrito
+	std::filesystem::path                          own_path;            // (rando-pasivo) el original relleno (el propio)
 	std::string                                    served;
 	std::chrono::steady_clock::time_point          glast {};
 	int                                            gen = 0;
@@ -3806,7 +3833,7 @@ inline void SetHooks(const std::string& map, int load, const std::vector<SlotFin
 inline std::filesystem::path CopyDir() {
 	std::error_code ec;
 	const auto      dir = std::filesystem::temp_directory_path(ec) / "kyty-rando" /
-	                 Utf8Path(DemonioOn() ? std::string("demonio-") + Seed() : std::string(Seed()));
+	                 Utf8Path(PasivoOn() ? std::string("pasivo") : DemonioOn() ? std::string("demonio-") + Seed() : std::string(Seed()));
 	if (!ec) std::filesystem::create_directories(dir, ec);
 	return ec ? std::filesystem::path() : dir;
 }
@@ -3824,6 +3851,24 @@ inline RedirectEntry& EntryFor(const std::string& map, const std::filesystem::pa
 	bool built = false;
 	const bool scope = InScope(map); // (rando28) mundos 1-5
 	CurSeed().clear();
+	// (rando-pasivo) Solo el tamano (stat): el cgpr original relleno se escribe en la primera lectura (PasivoWrite).
+	auto pasivo = [&]() {
+		std::error_code ec;
+		const uint64_t  n   = std::filesystem::file_size(CgprPathOf(app0, map), ec);
+		const auto      dir = CopyDir();
+		if (!ec && n > 12 && !dir.empty()) {
+			e.cgpr_size   = AdoptaCgprSize(n);
+			e.cgpr        = dir / Utf8Path(map + "_legacy_instances.p" + std::to_string(e.cgpr_size) + ".cgpr");
+			e.adopta      = true;
+			e.pas_pending = true;
+			e.own_path    = e.cgpr;
+		}
+	};
+	if (scope && PasivoOn()) {
+		pasivo();
+		RedirectTable().emplace_back(map, std::move(e));
+		return RedirectTable().back().second;
+	}
 	if (scope && MezclaOn()) {
 		built = BuildMezcla(map, app0, &msb, &cg, &finals);
 		if (!built) std::printf("[random] mundo %s (%s): 0 sitios cambiados (mezcla no aplicada, ver lineas [rando] anteriores)\n", Lower(map).substr(0, 3).c_str(), map.c_str());
@@ -3861,9 +3906,11 @@ inline RedirectEntry& EntryFor(const std::string& map, const std::filesystem::pa
 		if (e.rotate || adopta) {
 			e.msb0 = msb;
 			// Hueco para las cargas siguientes: otros donantes, otras entidades. 25% (minimo 2 MB) sobre la primera.
-			// (rando-visita) Online 50 % (minimo 4 MB): la mezcla del anfitrion puede ser DIFICIL (todas las copias)
-			// sobre una propia FACIL (~30 %).
-			const size_t cap = cg.size() + (adopta ? std::max<size_t>(cg.size() / 2, 4u << 20) : std::max<size_t>(cg.size() / 4, 2u << 20));
+			// (rando-visita) Online: AdoptaCgprSize (cabe la mezcla de cualquier anfitrion).
+			std::error_code ec;
+			const uint64_t  orig = adopta ? std::filesystem::file_size(CgprPathOf(app0, map), ec) : 0;
+			const size_t    cap  = adopta ? std::max<size_t>(cg.size() + (1u << 20), ec ? cg.size() * 2 : static_cast<size_t>(AdoptaCgprSize(orig)))
+			                              : cg.size() + std::max<size_t>(cg.size() / 4, 2u << 20);
 			if (!PadCgpr(&cg, cap)) e.rotate = false;
 			else e.adopta = adopta;
 		}
@@ -3887,6 +3934,9 @@ inline RedirectEntry& EntryFor(const std::string& map, const std::filesystem::pa
 		}
 		std::fflush(stdout);
 	}
+	// (rando-visita) Mapa sin mezcla propia (p. ej. FACIL sin huecos cambiados: m03_03, m05_02, m06_02 con la semilla 111)
+	// y sin copia: el original relleno, para poder servir alli la del anfitrion.
+	if (scope && AdoptaOn() && e.cgpr.empty() && e.copy.empty()) pasivo();
 	RedirectTable().emplace_back(map, std::move(e));
 	return RedirectTable().back().second;
 }
@@ -4013,8 +4063,27 @@ inline void KillDemonioHook() {
 
 // Una carga del mapa (lectura del cgpr desde 0) con el randomizer online: decide de quien es el mundo y, si cambia,
 // monta su mezcla (mismo tamano, relleno) y sus ganchos. Bajo RedirectMutex.
+// (rando-pasivo) El cgpr original relleno hasta |cgpr_size|, en la primera lectura del mapa (o el de una partida anterior
+// si ya esta: mismo nombre = mismo tamano, mismo contenido).
+inline void PasivoWrite(const std::string& map, RedirectEntry& e) {
+	e.pas_pending = false;
+	std::error_code ec;
+	if (std::filesystem::file_size(e.cgpr, ec) == e.cgpr_size && !ec) return;
+	std::vector<uint8_t> cg;
+	const auto           t0 = std::chrono::steady_clock::now();
+	if (ReadWhole(CgprPathOf(e.app0, map), &cg) && PadCgpr(&cg, e.cgpr_size) && WriteFile(e.cgpr, cg)) {
+		std::printf("[rando] pasivo: %s: cgpr original relleno a %llu bytes (%.0f ms, una vez)\n", map.c_str(),
+		            static_cast<unsigned long long>(e.cgpr_size), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+	} else {
+		std::printf("[rando] pasivo: %s: no se pudo escribir %s\n", map.c_str(), PathUtf8(e.cgpr).c_str());
+	}
+	std::fflush(stdout);
+}
+
+inline bool GuestApply(const std::string& map, RedirectEntry& e, const std::string& want, const Visit& v);
+
 inline void GuestLoad(const std::string& map, RedirectEntry& e) {
-	if (!e.adopta || e.cgpr.empty() || e.msb0.empty()) return;
+	if (!e.adopta || e.cgpr.empty()) return;
 	const auto now = std::chrono::steady_clock::now();
 	if (e.glast != std::chrono::steady_clock::time_point {} && now - e.glast < std::chrono::seconds(3)) { // la misma carga
 		e.glast = now;
@@ -4041,14 +4110,51 @@ inline void GuestLoad(const std::string& map, RedirectEntry& e) {
 			}
 		}
 	}
+	if (!Enabled() && want == "n") want.clear(); // (rando-pasivo) mi mundo ya es el original
 	if (want == e.served) return;
+	GuestApply(map, e, want, v);
+}
+
+// Monta y sirve la mezcla |want| ("" la propia, "h..." la del anfitrion, "n" el original). false: se queda la servida.
+inline bool GuestApply(const std::string& map, RedirectEntry& e, const std::string& want, const Visit& v) {
+	if (e.base.empty() || (e.msb0.empty() && map == "m02_00_00_00")) { // (rando-pasivo) el MSB servido es el original
+		std::vector<uint8_t>   omsb;
+		std::vector<Table>     t;
+		std::vector<EnemyPart> ps;
+		if (ReadWhole(MsbPathOf(e.app0, map), &omsb) && ParseTables(omsb, &t) && EnemyParts(t, &ps)) {
+			if (e.base.empty())
+				for (const auto& pe: ps) {
+					const auto& p = t[3].blobs[pe.index];
+					float       pos[3];
+					std::memcpy(pos, p.data() + 0x20, 12);
+					e.base[BaseKey(pe.name, pos)] = {ModelName(t[0].blobs[static_cast<size_t>(pe.model)]), BI32(p, pe.td + 0xC)};
+				}
+			if (e.msb0.empty()) e.msb0 = omsb;
+		}
+	}
+	if (want.empty() && !e.own_path.empty()) { // (rando-pasivo) de vuelta al original relleno: sin montar nada
+		SetHooks(map, 100 + e.gen, {}, e);      // los ganchos de la visita, muertos
+		if (map == "m02_00_00_00" && !DemonioOn()) KillDemonioHook();
+		std::error_code ec;
+		for (int g = std::max(1, e.gen - 1); g <= e.gen; g++)
+			std::filesystem::remove(CopyDir() / Utf8Path(map + "_legacy_instances.v" + std::to_string(g) + ".cgpr"), ec);
+		e.cgpr   = e.own_path;
+		e.served.clear();
+		std::printf("[rando] mapa %s: de vuelta en tu mundo: %s\n", map.c_str(), Enabled() ? "tu mundo sin mezcla en este mapa" : "enemigos originales");
+		std::fflush(stdout);
+		VisitNote(Enabled() ? "v" : "w");
+		return true;
+	}
 	std::vector<uint8_t>   msb, cg;
 	std::vector<SlotFinal> finals;
 	bool                   ok = false, demonio = false;
 	const bool             m02 = map == "m02_00_00_00";
-	if (want.empty()) { // la propia: igual que la primera carga
+	if (want.empty() && !Enabled()) { // (rando-pasivo) la propia sin randomizer: el original
+		ok = NeutralBuild(map, e.app0, &cg, &finals);
+	} else if (want.empty()) { // la propia: igual que la primera carga
 		CurSeed().clear();
 		ok      = BuildMezcla(map, e.app0, &msb, &cg, &finals);
+		if (!ok) finals.clear(), cg.clear(), ok = NeutralBuild(map, e.app0, &cg, &finals); // sin mezcla propia en este mapa: el original
 		demonio = DemonioOn();
 		if (ok && demonio && m02) {
 			std::vector<uint8_t> m0 = e.msb0;
@@ -4075,7 +4181,7 @@ inline void GuestLoad(const std::string& map, RedirectEntry& e) {
 		            ok ? "no cabe" : "mezcla no montada", cg.size(), static_cast<unsigned long long>(e.cgpr_size));
 		std::fflush(stdout);
 		if (!want.empty()) VisitNote("f" + v.host);
-		return;
+		return false;
 	}
 	const auto dir = CopyDir();
 	const int  gen = ++e.gen;
@@ -4084,7 +4190,7 @@ inline void GuestLoad(const std::string& map, RedirectEntry& e) {
 		std::printf("[rando] mapa %s: no se pudo escribir %s: sigue la mezcla servida\n", map.c_str(), PathUtf8(cc).c_str());
 		std::fflush(stdout);
 		if (!want.empty()) VisitNote("f" + v.host);
-		return;
+		return false;
 	}
 	std::error_code ec;
 	if (gen >= 3) std::filesystem::remove(dir / Utf8Path(map + "_legacy_instances.v" + std::to_string(gen - 2) + ".cgpr"), ec);
@@ -4092,8 +4198,9 @@ inline void GuestLoad(const std::string& map, RedirectEntry& e) {
 	e.served = want;
 	SetHooks(map, 100 + gen, finals, e);
 	if (want.empty()) {
-		std::printf("[rando] mapa %s: de vuelta en tu mundo: tu randomizer (semilla %s)\n", map.c_str(), Seed());
-		VisitNote("v");
+		if (Enabled()) std::printf("[rando] mapa %s: de vuelta en tu mundo: tu randomizer (semilla %s)\n", map.c_str(), Seed());
+		else std::printf("[rando] mapa %s: de vuelta en tu mundo: enemigos originales\n", map.c_str());
+		VisitNote(Enabled() ? "v" : "w");
 	} else if (want[0] == 'h') {
 		std::printf("[rando] mapa %s: mundo de %s: SU randomizer (semilla %s, dificultad %d, otros mundos %s%s) en %s\n", map.c_str(), v.host.c_str(),
 		            v.seed.c_str(), v.diff, v.cross ? "si" : "no", demonio && m02 ? ", jefe del patio" : "", PathUtf8(cc).c_str());
@@ -4103,6 +4210,7 @@ inline void GuestLoad(const std::string& map, RedirectEntry& e) {
 		VisitNote("n" + v.host);
 	}
 	std::fflush(stdout);
+	return true;
 }
 
 // (demonio/mundos) Ghidra: FUN_000ef430 (desde FUN_000f13a0, "ai:/ai_script.loadlist") carga por cada parte del mapa
@@ -4200,6 +4308,24 @@ inline const LuabndCopy& LuabndFor(const std::filesystem::path& real, const std:
 	auto& c = AreaLuabnd(self);
 	if (c.done) return c;
 	c.done = true;
+	// (rando-pasivo) La copia de una partida anterior (mismo original = mismo nombre): sin leer nada al arrancar.
+	std::filesystem::path pas;
+	if (PasivoOn()) {
+		std::error_code e1, e2;
+		const uint64_t  on = std::filesystem::file_size(real, e1);
+		const auto      dir = CopyDir();
+		if (!e1 && !dir.empty()) {
+			pas = dir / Utf8Path(self + "." + std::to_string(on) + ".luabnd");
+			const uint64_t have = std::filesystem::file_size(pas, e2);
+			if (!e2 && have > on) {
+				c.copy = pas;
+				c.size = have;
+				std::printf("[rando] pasivo: %s.luabnd: copia ya hecha (%llu bytes)\n", self.c_str(), static_cast<unsigned long long>(have));
+				std::fflush(stdout);
+				return c;
+			}
+		}
+	}
 	std::vector<uint8_t> orig;
 	std::vector<BndFile> fs;
 	if (!ReadWhole(real, &orig) || !ParseBnd3(orig, &fs)) {
@@ -4239,8 +4365,12 @@ inline const LuabndCopy& LuabndFor(const std::filesystem::path& real, const std:
 	const auto bytes = BuildBnd3(orig, fs);
 	std::vector<BndFile> check;
 	const auto dir = CopyDir();
-	const auto cp  = dir / Utf8Path(self + ".luabnd");
-	if (!ParseBnd3(bytes, &check) || check.size() != fs.size() || dir.empty() || !WriteFile(cp, bytes)) {
+	const auto cp  = pas.empty() ? dir / Utf8Path(self + ".luabnd") : pas;
+	std::error_code rn;
+	auto tmp = cp;
+	tmp += ".tmp";
+	if (!ParseBnd3(bytes, &check) || check.size() != fs.size() || dir.empty() || !WriteFile(tmp, bytes) ||
+	    (std::filesystem::rename(tmp, cp, rn), rn)) {
 		std::printf("[rando] %s.luabnd: la copia no se pudo hacer; scripts de IA originales\n", self.c_str());
 		std::fflush(stdout);
 		return c;
@@ -4271,7 +4401,7 @@ inline std::string AreaLuabndOf(const std::string& path) {
 	return InScope(area + "_") ? area : std::string();
 }
 // Vanguard (solo m02) o MUNDOS SI (cualquier mundo con donantes de otros mundos).
-inline bool LuabndOn(const std::string& area) { return MundosOn() || MezclaOn() || (DemonioOn() && area == "m02"); }
+inline bool LuabndOn(const std::string& area) { return MundosOn() || MezclaOn() || PasivoOn() || (DemonioOn() && area == "m02"); }
 
 } // namespace Detail
 
@@ -4281,6 +4411,16 @@ inline std::filesystem::path RedirectRead(const std::string& path, int64_t offse
 	using namespace Detail;
 	if (!CrossOn()) return {};
 	if (DemonioOn() || MezclaHooksOn()) InstallModelProbe(); // ganchos y trazas antes de cargar ningun mapa
+	{ // (rando-pasivo) solo .msb / .cgpr / .luabnd: el resto de las ~250K rutas del arranque sale aqui (128 -> pocos ms)
+		auto ends = [&path](const char* suf) {
+			const size_t k = std::strlen(suf);
+			if (path.size() < k) return false;
+			for (size_t i = 0; i < k; i++)
+				if (std::tolower(static_cast<unsigned char>(path[path.size() - k + i])) != suf[i]) return false;
+			return true;
+		};
+		if (!ends(".msb") && !ends(".cgpr") && !ends(".luabnd")) return {};
+	}
 	if (const std::string area = AreaLuabndOf(path); !area.empty()) { // scripts de IA que le faltan al mundo
 		if (!LuabndOn(area)) return {};
 		std::lock_guard<std::mutex> lock(RedirectMutex());
@@ -4296,6 +4436,7 @@ inline std::filesystem::path RedirectRead(const std::string& path, int64_t offse
 	const auto app0 = real.parent_path().parent_path().parent_path().parent_path().parent_path();
 	std::lock_guard<std::mutex> lock(RedirectMutex());
 	auto& e = EntryFor(map, app0);
+	if (cg && offset >= 0 && e.pas_pending) PasivoWrite(map, e); // (rando-pasivo)
 	if (cg && offset == 0 && e.rotate) NoteLoad(map, e);
 	else if (cg && offset == 0 && e.adopta) GuestLoad(map, e); // (rando-visita) online: el mundo de otro jugador
 	return msb ? e.copy : e.cgpr;
