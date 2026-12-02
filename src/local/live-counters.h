@@ -7,6 +7,8 @@
 #include <chrono>
 #include <cstdlib>
 
+#include "local/diag-barato.h"
+
 namespace LiveCounters {
 
 enum Id : uint32_t {
@@ -251,13 +253,24 @@ inline void Add(Id id, uint64_t n = 1) {
 	g_values[id].fetch_add(n, std::memory_order_relaxed);
 }
 // Adds the scope's duration in microseconds to a counter (the SLOW Frame line's phases).
+// (diag-barato, reloj-tsc) __rdtsc() once the TSC is calibrated against steady_clock (first second of use; invariant TSC
+// only; KYTY_RELOJ_TSC=0: steady_clock always): the same microseconds, truncated per scope, without two QPC reads.
 struct ScopedUs {
-	Id                                    id;
-	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-	explicit ScopedUs(Id id): id(id) {}
+	Id       id;
+	bool     tsc;
+	uint64_t start;
+	explicit ScopedUs(Id id): id(id), tsc(DiagBarato::RelojTsc()), start(tsc ? __rdtsc() : static_cast<uint64_t>(DiagBarato::SteadyNs())) {}
 	~ScopedUs() {
-		Add(id, static_cast<uint64_t>(
-		            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()));
+		if (tsc) {
+			const uint64_t end = __rdtsc();
+			Add(id, end > start ? static_cast<uint64_t>(static_cast<double>(end - start) *
+			                                            DiagBarato::g_flags.us_per_tick.load(std::memory_order_relaxed))
+			                    : 0);
+			return;
+		}
+		const int64_t now = DiagBarato::SteadyNs();
+		Add(id, now > static_cast<int64_t>(start) ? static_cast<uint64_t>((now - static_cast<int64_t>(start)) / 1000) : 0);
+		if (DiagBarato::RelojCalibrando()) DiagBarato::Calibrar();
 	}
 };
 [[nodiscard]] inline uint64_t Value(size_t id) {
