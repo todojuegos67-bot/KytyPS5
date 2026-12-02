@@ -18,6 +18,7 @@
 
 #include "local/ab-interruptores.h"
 #include "local/cpu5-hibrido.h"
+#include "local/espera-giro.h" // (aparcar1: esperas de cerrojo aparcadas / dormidas por segundo)
 #include "local/local-platform.h"
 #include "local/vp-render.h"
 
@@ -80,9 +81,14 @@ inline void OnFlip() {
 	             proc   = LocalPlatform::ProcessCpuMs();
 	const double r = (render - prev_render) / secs, b = (bg - prev_bg) / secs, p = (proc - prev_proc) / secs;
 	const int    h = t.hilos > 0 ? t.hilos : 1;
+	// (aparcar1) Esperas de cerrojo que pasaron del giro: aparcadas (despiertan al soltarse) y dormidas (Sleep(1) entero).
+	static uint64_t prev_ap = 0, prev_dor = 0;
+	const uint64_t  ap = EsperaGiro::g_aparcadas.load(std::memory_order_relaxed), dor = EsperaGiro::g_dormidas.load(std::memory_order_relaxed);
 	std::printf("[cpu-hilos] %.1f s, ms de CPU por segundo: render %.0f, shaders de fondo %.0f (%d hilos vivos), juego y resto "
-	            "%.0f; proceso %.0f = %.1f de %d hilos (%.0f %%); cpu-pequena %s\n",
-	            secs, r, b, live, p - r - b > 0.0 ? p - r - b : 0.0, p, p / 1000.0, h, p / 10.0 / h, applied == 1 ? "ON" : "off");
+	            "%.0f; proceso %.0f = %.1f de %d hilos (%.0f %%); cpu-pequena %s; cerrojos: aparcadas %.0f/s, dormidas 1 ms %.0f/s\n",
+	            secs, r, b, live, p - r - b > 0.0 ? p - r - b : 0.0, p, p / 1000.0, h, p / 10.0 / h, applied == 1 ? "ON" : "off",
+	            static_cast<double>(ap - prev_ap) / secs, static_cast<double>(dor - prev_dor) / secs);
+	prev_ap = ap, prev_dor = dor;
 	std::fflush(stdout);
 	prev_render = render, prev_bg = bg, prev_proc = proc, last = now;
 }

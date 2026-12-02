@@ -42,6 +42,46 @@
 #include <unistd.h>
 #endif
 
+// (aparcar1, espera-giro.h) WaitOnAddress / WakeByAddressAll, tomadas de KernelBase una vez (sin enlazar
+// Synchronization.lib). Sin ellas (u otro sistema): AparcarEn devuelve false y el que espera duerme 1 ms como antes.
+namespace EsperaGiro {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+namespace {
+using WaitOnAddressFn  = BOOL(WINAPI*)(volatile VOID*, PVOID, SIZE_T, DWORD);
+using WakeByAddressFn  = VOID(WINAPI*)(PVOID);
+struct AparcarApi {
+	WaitOnAddressFn wait = nullptr;
+	WakeByAddressFn wake = nullptr;
+	AparcarApi() {
+		HMODULE m = GetModuleHandleW(L"KernelBase.dll");
+		if (m == nullptr) m = LoadLibraryW(L"api-ms-win-core-synch-l1-2-0.dll");
+		if (m == nullptr) return;
+		wait = reinterpret_cast<WaitOnAddressFn>(reinterpret_cast<void*>(GetProcAddress(m, "WaitOnAddress")));
+		wake = reinterpret_cast<WakeByAddressFn>(reinterpret_cast<void*>(GetProcAddress(m, "WakeByAddressAll")));
+		if (wait == nullptr || wake == nullptr) wait = nullptr, wake = nullptr;
+	}
+};
+const AparcarApi& Api() noexcept {
+	static const AparcarApi api;
+	return api;
+}
+} // namespace
+bool AparcarEn(volatile void* addr, const void* compare, size_t size) noexcept {
+	const auto& api = Api();
+	if (api.wait == nullptr) return false;
+	api.wait(addr, const_cast<void*>(compare), size, 1); // (plazo 1 ms: lo mismo que el Sleep(1) de antes, en el peor caso)
+	return true;
+}
+void DespertarEn(void* addr) noexcept {
+	const auto& api = Api();
+	if (api.wake != nullptr) api.wake(addr);
+}
+#else
+bool AparcarEn(volatile void*, const void*, size_t) noexcept { return false; }
+void DespertarEn(void*) noexcept {}
+#endif
+} // namespace EsperaGiro
+
 namespace Libs::Graphics {
 namespace {
 thread_local std::vector<PageManager::DeferredRange>* g_deferred_write_protect = nullptr;
@@ -294,6 +334,14 @@ void LockTagRelease(LockTag* tag) noexcept {
 	if (held >= 100) Raiz::g_rl_hold_long[role].fetch_add(1, std::memory_order_relaxed);
 }
 
+// (aparcar1) Waiters parked on any page manager lock (one count for the family: read by every release, written only by
+// a waiter past its spin and its yields).
+alignas(64) std::atomic<uint32_t> g_pm_esperan {0};
+void SpinLockRelease(std::atomic_flag& lock) noexcept {
+	lock.clear(std::memory_order_release);
+	EsperaGiro::DespertarTras(lock, g_pm_esperan);
+}
+
 void SpinLockTake(std::atomic_flag& lock, LockTag* tag = nullptr) noexcept {
 	if (!lock.test_and_set(std::memory_order_acquire)) {
 		LockTagSet(tag);
@@ -310,8 +358,8 @@ void SpinLockTake(std::atomic_flag& lock, LockTag* tag = nullptr) noexcept {
 		uint32_t        spins = 0;
 		do {
 			do {
-				if (EsperaGiro::On()) { // (espera-giro: 16 CPUs or fewer)
-					EsperaGiro::Paso(spins);
+				if (EsperaGiro::On()) { // (espera-giro: 16 CPUs or fewer; aparcar1: parked on the lock, woken by its release)
+					EsperaGiro::PasoCerrojo(spins, lock, g_pm_esperan);
 				} else if (++spins < 512) {
 					_mm_pause();
 				} else {
@@ -786,7 +834,7 @@ struct PageManager::Impl {
 				const size_t to   = GranuleLocksOn() ? from + READ_GRANULE_PAGES : REGION_PAGES;
 				done(from, to);
 				LockTagRelease(&m_region.tags[m_lo]); // (raiz11)
-				m_region.locks[m_lo].clear(std::memory_order_release);
+				SpinLockRelease(m_region.locks[m_lo]); // (aparcar1)
 				if (m_lo == m_hi) {
 					m_held = false;
 					break;
@@ -812,7 +860,7 @@ struct PageManager::Impl {
 		}
 		~PageLock() {
 			LockTagRelease(m_tag); // (raiz11)
-			m_lock.clear(std::memory_order_release);
+			SpinLockRelease(m_lock); // (aparcar1)
 		}
 		KYTY_CLASS_NO_COPY(PageLock);
 
