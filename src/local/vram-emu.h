@@ -54,9 +54,21 @@ inline bool On() {
 	return on;
 }
 
+// (VRAM-TOP, 12-02) Que es cada asignacion, para la linea [vram-top] (las 10 mayores): imagen o buffer, tamano,
+// formato (VkFormat), capas, niveles, uso (VkImageUsageFlags / VkBufferUsageFlags) y el sitio del codigo que la creo
+// (archivo:linea; nullptr = GraphicContext::CreateImage sin macro, es decir la cache de texturas). Solo se rellena al
+// crear (una vez por asignacion); el informe es cada 30 s junto a [vram-emu]. KYTY_VRAM_TOP=0 la apaga.
+struct Desc {
+	uint32_t    w = 0, h = 0, d = 0, layers = 0, levels = 0, format = 0, usage = 0;
+	bool        image = false;
+	const char* file  = nullptr;
+	int         line  = 0;
+};
+
 struct Entry {
 	int      owner;
 	uint64_t bytes;
+	Desc     desc;
 };
 
 inline std::atomic<int64_t>  g_bytes[kCount] {};
@@ -64,11 +76,33 @@ inline std::atomic<int64_t>  g_count[kCount] {};
 inline std::mutex            g_mutex;
 inline std::unordered_map<VmaAllocation, Entry>* g_map = nullptr;
 inline thread_local int      t_next = -1; // dueno de la PROXIMA creacion de este hilo (SetNext), -1: el de la unidad
+inline thread_local const char* t_file = nullptr; // (VRAM-TOP) sitio de la PROXIMA CreateImage de este hilo
+inline thread_local int      t_line = 0;
+
+inline bool TopOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_VRAM_TOP");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
 
 // Para la macro de CreateImage (operador coma): fija el dueno de la siguiente creacion de este hilo.
 inline int SetNext(int owner) {
 	t_next = owner;
 	return owner;
+}
+inline int SetNextAt(int owner, const char* file, int line) {
+	t_file = file;
+	t_line = line;
+	return SetNext(owner);
+}
+// (VRAM-TOP) El sitio fijado por SetNextAt (y lo borra), para GraphicContext::CreateImage.
+inline void TakeSite(const char*& file, int& line) {
+	file   = t_file;
+	line   = t_line;
+	t_file = nullptr;
+	t_line = 0;
 }
 inline int TakeNext(int fallback) {
 	const int o = t_next;
@@ -88,7 +122,7 @@ inline void Untrack(VmaAllocation allocation) {
 }
 
 // Solo memoria de video (tipo DEVICE_LOCAL): la de sistema no quita VRAM.
-inline void Track(VmaAllocator allocator, VmaAllocation allocation, int owner) {
+inline void Track(VmaAllocator allocator, VmaAllocation allocation, int owner, const Desc& desc = {}) {
 	if (!On() || allocator == nullptr || allocation == nullptr || owner < 0 || owner >= kCount) return;
 	VmaAllocationInfo info {};
 	vmaGetAllocationInfo(allocator, allocation, &info);
@@ -103,7 +137,7 @@ inline void Track(VmaAllocator allocator, VmaAllocation allocation, int owner) {
 		g_map->erase(it);
 	}
 	if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) return;
-	(*g_map)[allocation] = {owner, static_cast<uint64_t>(info.size)};
+	(*g_map)[allocation] = {owner, static_cast<uint64_t>(info.size), desc};
 	g_bytes[owner].fetch_add(static_cast<int64_t>(info.size), std::memory_order_relaxed);
 	g_count[owner].fetch_add(1, std::memory_order_relaxed);
 }
@@ -115,25 +149,44 @@ inline uint64_t Bytes(int owner) {
 
 // Envolturas de VMA (las macros de abajo llevan aqui). Una asignacion de un pool propio (el de bufferes del juego) no se
 // apunta: ese pool sale aparte en "Video memory by category".
-inline VkResult EmuCreateBuffer(int owner, VmaAllocator allocator, const VkBufferCreateInfo* buffer_info,
-                             const VmaAllocationCreateInfo* allocation_info, VkBuffer* buffer, VmaAllocation* allocation,
-                             VmaAllocationInfo* result_info) {
+inline VkResult EmuCreateBuffer(int owner, const char* file, int line, VmaAllocator allocator,
+                             const VkBufferCreateInfo* buffer_info, const VmaAllocationCreateInfo* allocation_info,
+                             VkBuffer* buffer, VmaAllocation* allocation, VmaAllocationInfo* result_info) {
 	const VkResult r = ::vmaCreateBuffer(allocator, buffer_info, allocation_info, buffer, allocation, result_info);
 	if (r == VK_SUCCESS) {
 		const int o = TakeNext(owner);
-		if (allocation != nullptr && (allocation_info == nullptr || allocation_info->pool == VK_NULL_HANDLE))
-			Track(allocator, *allocation, o);
+		if (allocation != nullptr && (allocation_info == nullptr || allocation_info->pool == VK_NULL_HANDLE)) {
+			Desc d {};
+			if (buffer_info != nullptr) d.usage = static_cast<uint32_t>(buffer_info->usage);
+			d.file = file;
+			d.line = line;
+			Track(allocator, *allocation, o, d);
+		}
 	}
 	return r;
 }
-inline VkResult EmuCreateImage(int owner, VmaAllocator allocator, const VkImageCreateInfo* image_info,
-                            const VmaAllocationCreateInfo* allocation_info, VkImage* image, VmaAllocation* allocation,
-                            VmaAllocationInfo* result_info) {
+inline Desc DescOf(const VkImageCreateInfo& c, const char* file, int line) {
+	Desc d {};
+	d.w      = c.extent.width;
+	d.h      = c.extent.height;
+	d.d      = c.extent.depth;
+	d.layers = c.arrayLayers;
+	d.levels = c.mipLevels;
+	d.format = static_cast<uint32_t>(c.format);
+	d.usage  = static_cast<uint32_t>(c.usage);
+	d.image  = true;
+	d.file   = file;
+	d.line   = line;
+	return d;
+}
+inline VkResult EmuCreateImage(int owner, const char* file, int line, VmaAllocator allocator,
+                            const VkImageCreateInfo* image_info, const VmaAllocationCreateInfo* allocation_info,
+                            VkImage* image, VmaAllocation* allocation, VmaAllocationInfo* result_info) {
 	const VkResult r = ::vmaCreateImage(allocator, image_info, allocation_info, image, allocation, result_info);
 	if (r == VK_SUCCESS) {
 		const int o = TakeNext(owner);
 		if (allocation != nullptr && (allocation_info == nullptr || allocation_info->pool == VK_NULL_HANDLE))
-			Track(allocator, *allocation, o);
+			Track(allocator, *allocation, o, image_info != nullptr ? DescOf(*image_info, file, line) : Desc {});
 	}
 	return r;
 }
@@ -174,6 +227,48 @@ inline void Report(uint64_t other_local, uint64_t image_pool, uint64_t tiler_poo
 	            static_cast<long long>(g_count[kCompute].load()), Name(kOtro), mib(Bytes(kOtro)),
 	            static_cast<long long>(g_count[kOtro].load()), mib(rest), mib(image_pool), mib(free_pool), mib(free_rest));
 	std::fflush(stdout);
+	// (VRAM-TOP) Las 10 asignaciones mayores que lleva la cuenta (todas las de arriba menos el pool de bufferes del juego
+	// y el pool de imagenes): dueno, imagen WxHxD fN capas/niveles uso 0x.. o buffer uso 0x.., MiB y sitio. Copia bajo el
+	// cerrojo (solo punteros y numeros), orden y printf fuera. Cada 30 s.
+	if (!TopOn()) return;
+	struct Item { uint64_t bytes; int owner; Desc desc; };
+	Item   top[10] {};
+	size_t n = 0;
+	{
+		std::lock_guard lock(g_mutex);
+		if (g_map != nullptr) {
+			for (const auto& [alloc, e]: *g_map) {
+				(void)alloc;
+				if (n < 10) {
+					top[n++] = {e.bytes, e.owner, e.desc};
+					continue;
+				}
+				size_t lo = 0;
+				for (size_t i = 1; i < n; i++) if (top[i].bytes < top[lo].bytes) lo = i;
+				if (e.bytes > top[lo].bytes) top[lo] = {e.bytes, e.owner, e.desc};
+			}
+		}
+	}
+	for (size_t i = 0; i < n; i++)
+		for (size_t j = i + 1; j < n; j++)
+			if (top[j].bytes > top[i].bytes) { const Item t = top[i]; top[i] = top[j]; top[j] = t; }
+	std::printf("[vram-top] 30 s, las %zu asignaciones mayores (dueno: que, MiB, sitio):", n);
+	for (size_t i = 0; i < n; i++) {
+		const auto& t    = top[i];
+		const char* site = t.desc.file;
+		if (site != nullptr) {
+			for (const char* p = site; *p != 0; p++) if (*p == '/' || *p == '\\') site = p + 1;
+		}
+		if (t.desc.image)
+			std::printf(" %s: imagen %ux%ux%u f%u %u/%u uso 0x%x, %.1f MiB, %s:%d;", Name(t.owner), t.desc.w, t.desc.h, t.desc.d,
+			            t.desc.format, t.desc.layers, t.desc.levels, t.desc.usage,
+			            static_cast<double>(t.bytes) / (1024.0 * 1024.0), site != nullptr ? site : "cache", t.desc.line);
+		else
+			std::printf(" %s: buffer uso 0x%x, %.1f MiB, %s:%d;", Name(t.owner), t.desc.usage,
+			            static_cast<double>(t.bytes) / (1024.0 * 1024.0), site != nullptr ? site : "?", t.desc.line);
+	}
+	std::printf(" (KYTY_VRAM_TOP=0 la apaga)\n");
+	std::fflush(stdout);
 }
 
 } // namespace VramEmu
@@ -181,11 +276,12 @@ inline void Report(uint64_t other_local, uint64_t image_pool, uint64_t tiler_poo
 // Macros por unidad (ver arriba). vma.cpp no define VRAM_EMU_OWNER: alli se llama a Track/Untrack a mano.
 #if defined(VRAM_EMU_OWNER) && !defined(VMA_IMPLEMENTATION) && !defined(KYTY_VRAM_EMU_MACROS)
 #define KYTY_VRAM_EMU_MACROS 1
-#define vmaCreateBuffer(a, b, c, d, e, f) ::VramEmu::EmuCreateBuffer(VRAM_EMU_OWNER, a, b, c, d, e, f)
-#define vmaCreateImage(a, b, c, d, e, f)  ::VramEmu::EmuCreateImage(VRAM_EMU_OWNER, a, b, c, d, e, f)
+#define vmaCreateBuffer(a, b, c, d, e, f) ::VramEmu::EmuCreateBuffer(VRAM_EMU_OWNER, __FILE__, __LINE__, a, b, c, d, e, f)
+#define vmaCreateImage(a, b, c, d, e, f)  ::VramEmu::EmuCreateImage(VRAM_EMU_OWNER, __FILE__, __LINE__, a, b, c, d, e, f)
 #define vmaDestroyBuffer(a, b, c)         ::VramEmu::EmuDestroyBuffer(a, b, c)
 #define vmaDestroyImage(a, b, c)          ::VramEmu::EmuDestroyImage(a, b, c)
 #define vmaFreeMemory(a, b)               ::VramEmu::EmuFreeMemory(a, b)
 // graphics.CreateImage(info, image): el dueno de esta unidad para la imagen (GraphicContext::CreateImage lo toma).
-#define CreateImage(info, image) CreateImage((static_cast<void>(::VramEmu::SetNext(VRAM_EMU_OWNER)), (info)), image)
+#define CreateImage(info, image) \
+	CreateImage((static_cast<void>(::VramEmu::SetNextAt(VRAM_EMU_OWNER, __FILE__, __LINE__)), (info)), image)
 #endif
