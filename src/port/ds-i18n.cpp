@@ -1406,6 +1406,9 @@ const Row kRows[] = {
 	{{"Completado", "Completed", "Concluído", "Terminé", "Completato", "Abgeschlossen"}},
 	{{"Sin completar", "Not completed", "Não concluído", "Non terminé", "Non completato", "Nicht abgeschlossen"}},
 	{{"jefes completados", "bosses completed", "chefes concluídos", "boss terminés", "boss completati", "Bosse abgeschlossen"}},
+	// (bossrush-ui) the chosen row's details
+	{{"Premio", "Reward", "Prêmio", "Récompense", "Premio", "Belohnung"}},
+	{{"Intro / Cruz (A): entrar", "Enter / Cross (A): go in", "Enter / X (A): entrar", "Entrée / Croix (A) : entrer", "Invio / Croce (A): entra", "Enter / Kreuz (A): betreten"}},
 	{{"no cuenta para el porcentaje", "not counted in the percentage", "não conta para a porcentagem", "non compté dans le pourcentage", "non conta per la percentuale", "zählt nicht für den Prozentsatz"}},
 	{{"Trofeo «Boss Rush» (oro): conseguido", "\"Boss Rush\" trophy (gold): earned", "Troféu \"Boss Rush\" (ouro): obtido", "Trophée « Boss Rush » (or) : obtenu", "Trofeo «Boss Rush» (oro): ottenuto", "Trophäe „Boss Rush“ (Gold): erhalten"}},
 	{{"Trofeo «Boss Rush» (oro): completa todos los jefes con viaje", "\"Boss Rush\" trophy (gold): complete every boss with a travel", "Troféu \"Boss Rush\" (ouro): conclua todos os chefes com viagem", "Trophée « Boss Rush » (or) : terminez tous les boss avec voyage", "Trofeo «Boss Rush» (oro): completa tutti i boss con viaggio", "Trophäe „Boss Rush“ (Gold): schließe alle Bosse mit Reise ab"}},
