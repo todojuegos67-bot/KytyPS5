@@ -78,6 +78,7 @@
 #include <vector>
 #include <xxhash.h>
 #include "local/tiron6-seeds.h" // (tiron6)
+#include "local/tiron6-uso.h"   // (tiron6-uso)
 #include "local/picos-zona.h" // (picos-zona)
 #include "local/nucleo.h" // (prefetch-juego: the render thread's core)
 
@@ -4429,6 +4430,8 @@ void PipelineCache::Tiron1WarmCompute(uint64_t compute_video) {
 	Tiron1::g_warm_state.store(2, std::memory_order_relaxed);
 	m_tiron1_quiet.store(true, std::memory_order_release);
 	size_t pipelines_before = 0, graphics_before = 0;
+	std::unordered_set<const Pipeline*> uso_before;              // (tiron6-uso)
+	std::vector<const Pipeline*>        uso_compute, uso_graphics; // (tiron6-uso: the warm's, with a recipe)
 	{
 		Common::LockGuard lock(m_mutex);
 		programs.warming = true;
@@ -4436,6 +4439,10 @@ void PipelineCache::Tiron1WarmCompute(uint64_t compute_video) {
 		programs.warm_recipes = std::move(compute);
 		pipelines_before      = m_compute_pipelines.size();
 		graphics_before       = m_graphics_pipelines.size();
+		if (Tiron6Uso::On()) { // (tiron6-uso) what existed before the warm: not counted as precreated
+			for (const auto& [key, pipeline]: m_compute_pipelines) uso_before.insert(pipeline.get());
+			for (const auto& [key, pipeline]: m_graphics_pipelines) uso_before.insert(pipeline.get());
+		}
 	}
 	programs.TranslateWarmup(m_mutex, true, m_warmup_stop, &needed);
 	size_t translated = 0;
@@ -4451,6 +4458,13 @@ void PipelineCache::Tiron1WarmCompute(uint64_t compute_video) {
 	{
 		Common::LockGuard lock(m_mutex);
 		made = m_compute_pipelines.size() - std::min(m_compute_pipelines.size(), pipelines_before);
+		if (Tiron6Uso::On()) {
+			for (const auto& [key, pipeline]: m_compute_pipelines)
+				if (pipeline->recipe != 0 && !uso_before.contains(pipeline.get())) uso_compute.push_back(pipeline.get());
+			for (const auto& [key, pipeline]: m_graphics_pipelines)
+				if (pipeline->recipe != 0 && !uso_before.contains(pipeline.get())) uso_graphics.push_back(pipeline.get());
+			uso_before = {};
+		}
 		if (ArranqueLigeroModo() == 2) {
 			const auto graphics = m_graphics_pipelines.size() - std::min(m_graphics_pipelines.size(), graphics_before);
 			g_kyty_ligero_precreados.store(graphics, std::memory_order_relaxed);
@@ -4504,6 +4518,13 @@ void PipelineCache::Tiron1WarmCompute(uint64_t compute_video) {
 		bool       picos_pending = false;
 		std::unordered_set<uint32_t> picos_done;
 		auto       zone_saved = std::chrono::steady_clock::now();
+		// (tiron6-uso) How many of the pipelines made before play the game bound (use_noted, BindPipelineHandle), 60 s and
+		// 180 s after the first map: the precreated ones never bound are RAM spent for nothing (the MiB per pipeline is this
+		// session's own measure above). Pipelines stay owned by the cache (eviction keeps the object): the pointers hold.
+		const double uso_mib_each = Tiron6Uso::MibEach(memory_after.working_set, tiron6_memory.working_set,
+		                                               uso_compute.size() + uso_graphics.size());
+		int64_t      uso_first_ms = -1;
+		int          uso_reports  = 0;
 		// (The seeds this session adds go to the disk every 5 s, from this thread: none from the render thread.)
 		while (!m_warmup_stop.load(std::memory_order_relaxed)) {
 			for (int i = 0; i < 50 && !m_warmup_stop.load(std::memory_order_relaxed); ++i) {
@@ -4542,6 +4563,17 @@ void PipelineCache::Tiron1WarmCompute(uint64_t compute_video) {
 			}
 			Tiron6::Flush();
 			Tiron6::UsedFlush(); // (solo-usados)
+			if (Tiron6Uso::On() && uso_reports < 2 && !(uso_compute.empty() && uso_graphics.empty())) {
+				const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+				                           std::chrono::steady_clock::now().time_since_epoch())
+				                           .count();
+				if (uso_first_ms < 0 && SceneTags::Generation() != 0) uso_first_ms = now_ms;
+				if (uso_first_ms >= 0 && now_ms - uso_first_ms >= (uso_reports == 0 ? 60000 : 180000)) {
+					++uso_reports;
+					Tiron6Uso::Report(uso_reports == 1 ? 60 : 180, SceneTags::Name(SceneTags::Current()), uso_compute,
+					                  uso_graphics, uso_mib_each);
+				}
+			}
 			if (zone_warm && std::chrono::steady_clock::now() - zone_saved >= std::chrono::seconds(15)) {
 				(void)SceneTags::Save(); // (a session that ends without Save still teaches its maps)
 				zone_saved = std::chrono::steady_clock::now();
