@@ -211,7 +211,7 @@ inline std::atomic<int>* g_sin_coste_slot = nullptr;
 [[gnu::noinline]] inline int SinCosteLeer() {
 	const char* v    = std::getenv("KYTY_SIN_COSTE_TEX");
 	const char* ab   = std::getenv("KYTY_CONVAR_AB");
-	int         modo = v != nullptr && v[0] == '1' ? 1 : 0;
+	int         modo = 1; // (12-02) por defecto encendido: A/B 20261202-092422 -0,17 ms/fot en 13 de 13 ciclos, p99 -0,11, max -1,13, 0 escrituras no vistas
 	if (v != nullptr && v[0] == '0') modo = 0;
 	else if (ab != nullptr && std::strstr(ab, "KYTY_SIN_COSTE_TEX_AB") != nullptr) modo = 2;
 	int esperado = -1;
