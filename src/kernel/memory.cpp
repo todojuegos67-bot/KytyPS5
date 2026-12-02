@@ -2273,6 +2273,30 @@ void NativeWindowRun(const void* guest, uint64_t size, void (*access)(void*), vo
 #endif
 }
 
+// (subida-caminos, diagnostico) The share of guest [guest, guest + size) in this process's working set, from at most `samples`
+// pages spread over it (K32QueryWorkingSetEx, one call); -1 when unknown (not Windows, or the query failed).
+double NativeResidentShare(const void* guest, uint64_t size, uint32_t samples) {
+#if defined(_WIN32)
+	if (size == 0 || samples == 0) return -1.0;
+	constexpr uint64_t Page  = 0x1000;
+	const uint64_t     begin = reinterpret_cast<uint64_t>(guest) & ~(Page - 1u);
+	const uint64_t     pages = ((reinterpret_cast<uint64_t>(guest) + size + Page - 1u) & ~(Page - 1u)) / Page - begin / Page;
+	const uint64_t     n     = std::min<uint64_t>(std::min<uint64_t>(samples, 256u), pages);
+	PSAPI_WORKING_SET_EX_INFORMATION query[256];
+	for (uint64_t i = 0; i < n; ++i) {
+		query[i]                = {};
+		query[i].VirtualAddress = reinterpret_cast<PVOID>(begin + (pages * i / n) * Page);
+	}
+	if (K32QueryWorkingSetEx(GetCurrentProcess(), query, static_cast<DWORD>(n * sizeof(query[0]))) == 0) return -1.0;
+	uint64_t valid = 0;
+	for (uint64_t i = 0; i < n; ++i) valid += query[i].VirtualAttributes.Valid != 0 ? 1u : 0u;
+	return static_cast<double>(valid) / static_cast<double>(n);
+#else
+	(void)guest, (void)size, (void)samples;
+	return -1.0;
+#endif
+}
+
 const uint8_t* TryGetUploadSourcePointer(uint64_t vaddr, uint64_t size) {
 	if (g_guest_address_space == nullptr) return nullptr;
 	if (!Raiz::On()) return g_guest_address_space->BackingPointer(vaddr, size);
