@@ -157,99 +157,112 @@ bool LowRam() {
 #if defined(_WIN32)
 namespace {
 std::atomic<uint64_t> g_ram_ballast {0};
-// (sim-ram5, 12-01) KYTY_SIMULATE_RAM_MB=<n> as a real n MiB PC. Before: a fixed ballast of (this PC's RAM - n MiB),
-// at most what was free less 2 GiB, locked at launch; the game itself had no limit, so the RAM this PC's Windows and
-// programs did not use was the game's (user, 12-01: "16 GB simulados y el juego solo ocupa ~7 GB, nunca llega al limite").
-// Now:
-//  1. The game's working set has a hard maximum: the RAM that PC has for it. Calibrated on a real 16 GB PC's log
-//     (20261130-024829-530, [ram] at 5.6 GB in play): 16306 MiB visible = available 1505 + emulator 5608 + Windows,
-//     kernel and the other 257 programs 9193. So that PC's Windows and the rest take 9193/16306 of the RAM; the cap is
-//     the rest: 7113 MiB on 16 GB, 3557 on 8 GB (KYTY_SIMULATE_OS_MB=<m> sets Windows and the rest by hand). A hard
-//     minimum in force (KYTY_RESIDENT_MB, accepted only as that PC's Windows would: its RAM less 4 GiB) raises the cap
-//     to it + 256 MiB. Past the cap Windows takes the game's own pages out (to the page file when written), as there.
-//  2. A ballast that follows the simulated PC: real RAM committed, touched and locked so that this PC's available RAM
-//     is the simulated one (cap - game's working set, at least KYTY_SIMULATE_MIN_AVAIL_MB, default 512): the pages
-//     Windows takes out of the game do not wait in a big standby list (a soft fault, no disk) but are reused, and come
-//     back from the page file (hard faults, "lecturas de disco por paginacion") as on that PC. Adjusted every second,
-//     at most 2 GiB a step; freed when this PC needs it (its own programs).
-// The video memory is not touched. Off (no KYTY_SIMULATE_RAM_MB, or not smaller than this PC): nothing of this runs.
+// (sim-ram6, 12-02) KYTY_SIMULATE_RAM_MB=<n> as a real n MiB PC, the whole PC: a FIXED ballast of (this PC's visible RAM
+// - that PC's visible RAM: n*16306/16384, a real 16 GB PC shows 16306 MiB) committed and locked in RAM, so Windows, every
+// other program and the game share n MiB as there, and Windows pages when they do not fit. Before (sim-ram5) the game had
+// a hard working set cap calibrated on another PC (7113 MiB on 16 GB) and the ballast followed it, given back whenever
+// this PC's programs needed RAM: the others never competed with the game, and the launcher's overlay counted "the
+// game + 3 GB" (user, 12-02: "en las metricas siempre sobra la mitad"). Now the game has no cap of its own (the
+// simulated RAM only), the ballast is never given back while the game runs (Windows frees it at exit) and the overlay
+// counts this PC's real use less the ballast.
+// Safety: never more than what is available now less 1 GiB (the rest of this PC's RAM is never locked: at least the
+// simulated RAM stays for Windows and the programs); short at launch, it grows later when RAM frees up. It is locked in
+// background threads (8 blocks at a time) while the game starts, with a log line of the time it took.
+// Off (no KYTY_SIMULATE_RAM_MB, or not smaller than this PC): nothing of this runs.
 constexpr uint64_t kSimChunk      = 256ull << 20u;
-constexpr uint64_t kCalVisibleMiB = 16306; // the real 16 GB PC's visible RAM (of 16384)
-constexpr uint64_t kCalOtherMiB   = 9193;  // 16306 - available 1505 - emulator 5608
-std::vector<void*> g_sim_chunks;          // (the controller's thread, or Start before it runs)
-uint64_t           g_sim_min_avail = 0;
-uint64_t           g_sim_visible = 0, g_sim_other = 0, g_sim_base = 0;
+constexpr uint64_t kSimSpare      = 1ull << 30u; // never locked: what is available now less this, at most
+constexpr uint64_t kCalVisibleMiB = 16306;       // a real 16 GB PC's visible RAM (of 16384)
+std::vector<void*> g_sim_chunks;                 // (the ballast's thread only)
+uint64_t           g_sim_visible = 0;            // the simulated PC's visible RAM (MiB)
+uint64_t           g_sim_target  = 0;            // the ballast asked (bytes): this PC's RAM - the simulated one
 std::atomic<uint64_t> g_sim_ballast_peak {0};
 std::atomic<uint32_t> g_sim_lock_failures {0};
 
-bool SimGrowOne() {
-	const uint64_t before = LocalPlatform::RamBallastBytes();
-	LocalPlatform::SetRamBallast(before + kSimChunk);
-	g_ram_ballast = before + kSimChunk;
-	if (!LocalPlatform::SimRamReapply()) { // (the minimum raised first: VirtualLock needs it)
-		LocalPlatform::SetRamBallast(before);
-		g_ram_ballast = before;
-		LocalPlatform::SimRamReapply();
-		return false;
-	}
-	void* p = VirtualAlloc(nullptr, kSimChunk, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-	bool  ok = p != nullptr;
-	if (ok) {
-		for (uint64_t o = 0; o < kSimChunk; o += 4096) static_cast<volatile char*>(p)[o] = 1;
-		ok = VirtualLock(p, kSimChunk) != 0;
-		if (!ok) VirtualFree(p, 0, MEM_RELEASE);
-	}
-	if (!ok) {
-		g_sim_lock_failures.fetch_add(1, std::memory_order_relaxed);
-		LocalPlatform::SetRamBallast(before);
-		g_ram_ballast = before;
-		LocalPlatform::SimRamReapply();
-		return false;
-	}
-	LocalPlatform::RegisterRamBallastBlock(reinterpret_cast<uint64_t>(p));
-	g_sim_chunks.push_back(p);
-	g_sim_ballast_peak.store(std::max(g_sim_ballast_peak.load(std::memory_order_relaxed), before + kSimChunk), std::memory_order_relaxed);
-	return true;
-}
-
-void SimShrinkOne() {
-	if (g_sim_chunks.empty()) return;
-	void* p = g_sim_chunks.back();
-	g_sim_chunks.pop_back();
-	LocalPlatform::UnregisterRamBallastBlock(reinterpret_cast<uint64_t>(p));
-	VirtualUnlock(p, kSimChunk);
-	VirtualFree(p, 0, MEM_RELEASE);
-	const uint64_t now = LocalPlatform::RamBallastBytes();
-	LocalPlatform::SetRamBallast(now > kSimChunk ? now - kSimChunk : 0);
-	g_ram_ballast = LocalPlatform::RamBallastBytes();
-	LocalPlatform::SimRamReapply(); // (the maximum lowered after: the game's room stays the same)
-}
-
-// The ballast once: this PC's available RAM brought to the simulated one. max_step 0: no limit.
-void SimAdjust(uint64_t max_step) {
+uint64_t SimRoom() {
 	MEMORYSTATUSEX status {};
 	status.dwLength = sizeof(status);
-	if (GlobalMemoryStatusEx(&status) == 0) return;
-	const uint64_t real   = status.ullAvailPhys;
-	const uint64_t cap    = LocalPlatform::SimRamCap();
-	const uint64_t ws     = LocalPlatform::ProcessMemory().working_set;
-	const uint64_t target = std::max(g_sim_min_avail, cap > ws ? cap - ws : 0);
-	if (real > target + 2 * kSimChunk) {
-		uint64_t want = real - target;
-		if (max_step != 0) want = std::min(want, max_step);
-		for (uint64_t done = 0; done + kSimChunk <= want; done += kSimChunk)
-			if (!SimGrowOne()) break;
-	} else if (real + kSimChunk < target) {
-		uint64_t give = target - real;
-		for (uint64_t done = 0; done < give && !g_sim_chunks.empty(); done += kSimChunk) SimShrinkOne();
+	if (GlobalMemoryStatusEx(&status) == 0) return 0;
+	return status.ullAvailPhys > kSimSpare ? status.ullAvailPhys - kSimSpare : 0;
+}
+
+// Up to n blocks more (n <= 8): the working set minimum raised for them first (VirtualLock needs it), then committed and
+// locked in parallel. Returns the blocks locked.
+uint32_t SimGrow(uint32_t n) {
+	const uint64_t before = LocalPlatform::RamBallastBytes();
+	LocalPlatform::SetRamBallast(before + n * kSimChunk);
+	if (!LocalPlatform::SimRamReapply()) {
+		LocalPlatform::SetRamBallast(before);
+		LocalPlatform::SimRamReapply();
+		g_sim_lock_failures.fetch_add(1, std::memory_order_relaxed);
+		return 0;
+	}
+	void*       blocks[8] {};
+	std::thread workers[8];
+	for (uint32_t i = 0; i < n; i++)
+		workers[i] = std::thread([&blocks, i] {
+			void* p = VirtualAlloc(nullptr, kSimChunk, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+			if (p != nullptr && VirtualLock(p, kSimChunk) == 0) { // (VirtualLock brings the pages in: no touch needed)
+				VirtualFree(p, 0, MEM_RELEASE);
+				p = nullptr;
+			}
+			blocks[i] = p;
+		});
+	uint32_t ok = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		workers[i].join();
+		if (blocks[i] == nullptr) {
+			g_sim_lock_failures.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		LocalPlatform::RegisterRamBallastBlock(reinterpret_cast<uint64_t>(blocks[i]));
+		g_sim_chunks.push_back(blocks[i]);
+		ok++;
+	}
+	const uint64_t now = before + ok * kSimChunk;
+	LocalPlatform::SetRamBallast(now);
+	g_ram_ballast = now;
+	if (ok != n) LocalPlatform::SimRamReapply(); // (the minimum back to what is locked)
+	g_sim_ballast_peak.store(std::max(g_sim_ballast_peak.load(std::memory_order_relaxed), now), std::memory_order_relaxed);
+	return ok;
+}
+
+// The ballast toward its target, as far as this PC's available RAM lets (never below 1 GiB available).
+void SimFill() {
+	for (;;) {
+		const uint64_t have = LocalPlatform::RamBallastBytes();
+		if (have + kSimChunk > g_sim_target) return;
+		const uint64_t want = std::min(g_sim_target - have, SimRoom());
+		const uint32_t n    = static_cast<uint32_t>(std::min<uint64_t>(8, want / kSimChunk));
+		if (n == 0 || SimGrow(n) == 0) return;
 	}
 }
 
 void SimRamThread() {
 	SetThreadDescription(GetCurrentThread(), L"Kyty.SimRam");
-	for (;;) {
-		std::this_thread::sleep_for(std::chrono::seconds(1));
-		SimAdjust(2 * GiB);
+	const auto t0 = std::chrono::steady_clock::now();
+	SimFill();
+	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	MEMORYSTATUSEX status {};
+	status.dwLength = sizeof(status);
+	GlobalMemoryStatusEx(&status);
+	const uint64_t have = LocalPlatform::RamBallastBytes();
+	std::printf("[sim-ram] lastre bloqueado: %llu MiB de %llu previstos en %.0f ms (bloqueos fallidos %u); RAM de este PC %llu MiB, "
+	            "disponible ahora %llu MiB (= lo que queda en el PC de %llu MiB simulado)%s\n",
+	            static_cast<unsigned long long>(have >> 20u), static_cast<unsigned long long>(g_sim_target >> 20u), ms,
+	            g_sim_lock_failures.load(std::memory_order_relaxed), static_cast<unsigned long long>(status.ullTotalPhys >> 20u),
+	            static_cast<unsigned long long>(status.ullAvailPhys >> 20u), static_cast<unsigned long long>(g_sim_visible),
+	            have + kSimChunk <= g_sim_target ? "; REDUCIDO: no habia tanta RAM libre (se completa cuando se libere)" : "");
+	std::fflush(stdout);
+	// Short of the target (this PC's programs held the RAM at launch): grown when RAM frees up, never given back.
+	bool told = false;
+	while (LocalPlatform::RamBallastBytes() + kSimChunk <= g_sim_target) {
+		std::this_thread::sleep_for(std::chrono::seconds(5));
+		SimFill();
+		if (!told && LocalPlatform::RamBallastBytes() + kSimChunk > g_sim_target) {
+			told = true;
+			std::printf("[sim-ram] lastre completo: %llu MiB\n", static_cast<unsigned long long>(LocalPlatform::RamBallastBytes() >> 20u));
+			std::fflush(stdout);
+		}
 	}
 }
 
@@ -260,36 +273,24 @@ void HoldRamBallast() {
 	MEMORYSTATUSEX status {};
 	status.dwLength = sizeof(status);
 	if (want == 0 || GlobalMemoryStatusEx(&status) == 0) return;
-	if (status.ullTotalPhys <= want) {
+	g_sim_visible = (want >> 20u) * kCalVisibleMiB / 16384;
+	if (status.ullTotalPhys <= (g_sim_visible << 20u) + kSimChunk) {
 		std::printf("[sim-ram] KYTY_SIMULATE_RAM_MB=%llu: este PC no tiene mas RAM (%llu MiB): sin simulacion\n",
 		            static_cast<unsigned long long>(want >> 20u), static_cast<unsigned long long>(status.ullTotalPhys >> 20u));
 		std::fflush(stdout);
+		g_sim_visible = 0;
 		return;
 	}
-	g_sim_visible = (want >> 20u) * kCalVisibleMiB / 16384;
-	g_sim_other   = (want >> 20u) * kCalOtherMiB / 16384;
-	if (const char* os = std::getenv("KYTY_SIMULATE_OS_MB"); os != nullptr && *os != '\0') g_sim_other = std::strtoull(os, nullptr, 10);
-	if (g_sim_other + 1024 > g_sim_visible) g_sim_other = g_sim_visible - 1024;
-	g_sim_base = g_sim_visible - g_sim_other;
-	g_sim_min_avail = 512;
-	if (const char* m = std::getenv("KYTY_SIMULATE_MIN_AVAIL_MB"); m != nullptr && *m != '\0') g_sim_min_avail = std::strtoull(m, nullptr, 10);
-	g_sim_min_avail <<= 20u;
-	LocalPlatform::SimRamInstall(g_sim_visible << 20u, g_sim_base << 20u);
-	const auto t0 = std::chrono::steady_clock::now();
-	SimAdjust(0);
-	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-	LocalPlatform::SetRamBallast(g_ram_ballast.load());
-	std::printf("[sim-ram] PC de %llu GB simulado de verdad: RAM visible %llu MiB - Windows y otros programas %llu MiB%s = tope duro "
-	            "del working set del juego %llu MiB (sube a minimo duro en RAM + 256 MiB si es mayor); formula: tope = N*%llu/16384 - "
-	            "N*%llu/16384 (log de un PC real de 16 GB: %llu = disponible 1505 + emulador 5608 + resto %llu); pasado el tope Windows "
-	            "saca paginas del juego al fichero de paginacion. Lastre que sigue al disponible simulado (minimo %llu MiB): %llu MiB "
-	            "bloqueados de %llu MiB reales (%.0f ms). La VRAM no se toca.\n",
-	            static_cast<unsigned long long>((want + (GiB / 2)) / GiB), static_cast<unsigned long long>(g_sim_visible),
-	            static_cast<unsigned long long>(g_sim_other), std::getenv("KYTY_SIMULATE_OS_MB") != nullptr ? " (KYTY_SIMULATE_OS_MB)" : "",
-	            static_cast<unsigned long long>(g_sim_base), static_cast<unsigned long long>(kCalVisibleMiB),
-	            static_cast<unsigned long long>(kCalOtherMiB), static_cast<unsigned long long>(kCalVisibleMiB),
-	            static_cast<unsigned long long>(kCalOtherMiB), static_cast<unsigned long long>(g_sim_min_avail >> 20u),
-	            static_cast<unsigned long long>(g_ram_ballast.load() >> 20u), static_cast<unsigned long long>(status.ullTotalPhys >> 20u), ms);
+	g_sim_target = (status.ullTotalPhys - (g_sim_visible << 20u)) / kSimChunk * kSimChunk;
+	// (SimRamInstall: the working set calls go through the ballast's minimum; the game's own maximum is the simulated RAM.)
+	LocalPlatform::SimRamInstall(g_sim_visible << 20u, g_sim_visible << 20u);
+	std::printf("[sim-ram] PC de %llu GB simulado entero: lastre fijo = RAM de este PC %llu MiB - RAM visible del PC simulado %llu MiB "
+	            "= %llu MiB bloqueados en RAM (en segundo plano, mientras arranca el juego; disponible ahora %llu MiB, nunca se deja "
+	            "menos de 1024 libres). Windows, los demas programas y el juego se reparten %llu MiB: si no caben, Windows pagina. "
+	            "El juego no tiene tope propio. Se libera al cerrar. La VRAM no se toca.\n",
+	            static_cast<unsigned long long>((want + (GiB / 2)) / GiB), static_cast<unsigned long long>(status.ullTotalPhys >> 20u),
+	            static_cast<unsigned long long>(g_sim_visible), static_cast<unsigned long long>(g_sim_target >> 20u),
+	            static_cast<unsigned long long>(status.ullAvailPhys >> 20u), static_cast<unsigned long long>(g_sim_visible));
 	std::fflush(stdout);
 	std::thread(SimRamThread).detach();
 }
@@ -743,9 +744,8 @@ Sample Take(const Settings& s, HANDLE low_memory, bool walk_store, uint64_t last
 		out.total_phys = s.sim_ram;
 		const uint64_t used = s.sim_os + out.working_set;
 		out.available  = std::min(out.real_available, s.sim_ram > used ? s.sim_ram - used : 0);
-		// (sim-ram5) The real simulation: what is left under the game's hard cap (the calibrated Windows and programs).
-		if (const uint64_t cap = LocalPlatform::SimRamCap(); cap != 0)
-			out.available = std::min(out.real_available, cap > out.working_set ? cap - out.working_set : 0);
+		// (sim-ram6) The whole PC simulated (fixed ballast): what this PC has available is what that PC would have.
+		if (LocalPlatform::SimRamCap() != 0) out.available = std::min(out.real_available, s.sim_ram);
 	}
 	if (s.sim_commit_limit != 0) {
 		out.simulated = true;
@@ -1687,13 +1687,12 @@ void RamLineThread() {
 			GlobalMemoryStatusEx(&real);
 			const uint64_t game_ws = procs.ok ? procs.own_ws : LocalPlatform::ProcessMemory().working_set;
 			RamLineAdd(line, sizeof(line), &used,
-			    "; RAM SIMULADA: tope del juego %llu (base %llu = RAM %llu - Windows y otros %llu; minimo duro %llu), working set del juego %llu (%s), "
-			    "lastre %llu (pico %llu, bloqueos fallidos %u), disponible real de este PC %llu",
-			    mib(cap), static_cast<unsigned long long>(g_sim_base), static_cast<unsigned long long>(g_sim_visible),
-			    static_cast<unsigned long long>(g_sim_other), mib(LocalPlatform::SimRamHardMin()), mib(game_ws),
-			    game_ws + 64 * MiB >= cap ? "EN EL TOPE: Windows pagina" : "bajo el tope", mib(LocalPlatform::RamBallastBytes()),
-			    mib(g_sim_ballast_peak.load(std::memory_order_relaxed)), g_sim_lock_failures.load(std::memory_order_relaxed),
-			    mib(real.ullAvailPhys));
+			    "; RAM SIMULADA: PC de %llu visibles, en uso en el %llu (Windows, programas y juego) %llu, working set del juego %llu, "
+			    "lastre fijo %llu de %llu previstos (bloqueos fallidos %u), disponible real de este PC %llu",
+			    static_cast<unsigned long long>(g_sim_visible), static_cast<unsigned long long>(g_sim_visible),
+			    mib(real.ullTotalPhys - std::min<uint64_t>(real.ullTotalPhys, real.ullAvailPhys + LocalPlatform::RamBallastBytes())),
+			    mib(game_ws), mib(LocalPlatform::RamBallastBytes()), mib(g_sim_target),
+			    g_sim_lock_failures.load(std::memory_order_relaxed), mib(real.ullAvailPhys));
 		}
 		if (store != 0) RamLineAdd(line, sizeof(line), &used, ", almacen del juego con commit %llu", mib(store));
 		if (guest[0] != 0) {
@@ -3109,10 +3108,10 @@ void Start() {
 		{
 			const auto env = [](const char* k) { const char* v = std::getenv(k); return v != nullptr && *v != '\0' ? v : "real"; };
 			HoldRamBallast();
-			std::printf("[sim] cpu %s (KYTY_SIM_CPUS) | ram %s MiB (KYTY_SIMULATE_RAM_MB, lastre %llu MiB bloqueado) | vram %s MiB "
+			std::printf("[sim] cpu %s (KYTY_SIM_CPUS) | ram %s MiB (KYTY_SIMULATE_RAM_MB, lastre previsto %llu MiB) | vram %s MiB "
 			            "(KYTY_SIMULATE_VRAM_MB)%s\n",
 			            env("KYTY_SIM_CPUS"), env("KYTY_SIMULATE_RAM_MB"),
-			            static_cast<unsigned long long>(g_ram_ballast.load() >> 20u), env("KYTY_SIMULATE_VRAM_MB"),
+			            static_cast<unsigned long long>(g_sim_target >> 20u), env("KYTY_SIMULATE_VRAM_MB"),
 			            std::string_view(env("KYTY_SIM_CPUS")) != "real" || std::string_view(env("KYTY_SIMULATE_RAM_MB")) != "real" ||
 			                    std::string_view(env("KYTY_SIMULATE_VRAM_MB")) != "real"
 			                ? "  << MODO DE PRUEBA"

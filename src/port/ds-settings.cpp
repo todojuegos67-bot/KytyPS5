@@ -1958,8 +1958,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	    env.Get("KYTY_GAME_CONVARS").find("gameMinDeltaTime") == std::string::npos)
 		env.AppendConvars("gameMinDeltaTime=0.004");
 	// The launcher's own environment.
-	// (sim-equipo) The test module: CPU (sim-cpus.h), RAM (ram-guard.cpp HoldRamBallast, sim-ram5: the game's working set
-	// under a hard cap - that PC's RAM less Windows and its programs - and a ballast that follows it, so Windows pages) and VRAM (vma.cpp: that card's budget).
+	// (sim-equipo) The test module: CPU (sim-cpus.h), RAM (ram-guard.cpp HoldRamBallast, sim-ram6: a fixed ballast of
+	// this PC's RAM less that PC's, locked, so Windows, the programs and the game share that RAM and Windows pages) and VRAM (vma.cpp: that card's budget).
 	// (sim-equipo2) A key in extra= wins: these come after extra= is applied and cleared it before.
 	const auto sim_set = [&](const char* key, const std::string& value) {
 		if (s.extra.find(std::string(key) + "=") == std::string::npos) env.Set(key, value);

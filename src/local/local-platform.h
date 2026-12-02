@@ -221,8 +221,8 @@ uint64_t RamBallastBytes();
 void     RegisterRamBallastBlock(uint64_t base);
 void     UnregisterRamBallastBlock(uint64_t base); // (sim-ram5: the ballast follows the simulated PC, blocks freed)
 bool     IsRamBallast(uint64_t allocation_base);
-// (sim-ram5) KYTY_SIMULATE_RAM_MB as a real N GB PC: the game's working set under a hard maximum (the RAM that PC has
-// for it: sim_total less Windows and the other programs, ram-guard.cpp SimRam). Every working set call of the emulator
+// (sim-ram5/6) KYTY_SIMULATE_RAM_MB as a real N GB PC: the game's working set under a hard maximum (sim-ram6: that PC's
+// whole RAM; the fixed ballast, ram-guard.cpp HoldRamBallast, makes the rest of the simulation). Every working set call of the emulator
 // goes through SetWorkingSetLimits (sizes in the game's terms, without the ballast; flags QUOTA_LIMITS_*): with the
 // simulation off it is SetProcessWorkingSetSizeEx as it was; on, the hard maximum stays (cap + ballast), the ballast is
 // added to the minimum and a hard minimum that PC's Windows could not give is refused (more than its RAM less 4 GiB).

@@ -34,11 +34,10 @@
 // grew to the RAM's size) MiB charged with the emulator's
 // private bytes, the guest store's commit and KYTY_SIMULATE_OS_COMMIT_MB (default 4096). KYTY_SIMULATE_COMMIT_MB=<m>
 // sets that commit limit alone (also without KYTY_SIMULATE_RAM_MB). The real figures still count when lower.
-// (sim-ram5) And as a real n MiB PC (ram-guard.cpp HoldRamBallast): the game's working set under a hard maximum, the RAM
-// that PC has for it (calibrated on a real 16 GB PC: 7113 MiB on 16 GB, 3557 on 8 GB; KYTY_SIMULATE_OS_MB sets Windows
-// and the other programs), Windows paging the game out past it, and a ballast that keeps this PC's available RAM at
-// the simulated one (at least KYTY_SIMULATE_MIN_AVAIL_MB, 512), so the pages come back from the page file. The "[ram]"
-// line says the cap, the game's working set and the ballast; its "lecturas de disco por paginacion" are the game's.
+// (sim-ram6) And as a real n MiB PC, the whole PC (ram-guard.cpp HoldRamBallast): a fixed ballast of this PC's RAM less
+// that PC's locked in RAM (in background threads at launch, never more than available - 1 GiB), so Windows, the other
+// programs and the game share n MiB and Windows pages when they do not fit. The game has no cap of its own. The "[ram]"
+// line says that PC's use, the game's working set and the ballast; its "lecturas de disco por paginacion" are the game's.
 // In a simulation the run ends as that PC's would: when the simulated commit is used up (no headroom left) the
 // process is closed with "RAM simulada agotada: en un PC de 16 GB el juego se habria cerrado" in the log
 // (KYTY_SIMULATE_RAM_ABORT=0 keeps it running on the real memory). The periodic line also counts the seconds the
