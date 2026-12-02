@@ -41,6 +41,7 @@
 //    by FUN_007995b0), run through 0x81a990 (Loader::DemonsSoulsWarp::QueueCommand).
 // Per frame: Tick reads 4 times a second only while a rush is active or a return is pending; Draw draws only while
 // something of it is on screen. Nothing in the render.
+#include "local/ds-gong.h" // (brcuenta) the countdown's strike (mixed into the game's main audio port)
 namespace BossRush {
 namespace Inv = Loader::DemonsSoulsInventory;
 namespace BR  = Port::BossRushFiles;
@@ -873,6 +874,16 @@ void FogFireJob(const std::shared_ptr<FogFire>& out, int region, bool fire) {
 	}
 	out->done = 1;
 }
+// (brcuenta) The countdown over the fog crossing: 3 · 2 · 1 · "¡LUCHA!" (Draw / DrawCountdown), its zero on the end of
+// the walk through the fog. The crossing's length is not fixed (the turn to the point region - 4, ANIMEID_WALK_LONG,
+// a cutscene for some): it starts from an estimate (the last crossings measured in this session, 3.0 s at first),
+// and the end is moved live: when the player stops (the walk is over 0.6 s later, CrossFog's own test) and, if the
+// walk is still going at the estimated end, a little further each time. Draw advances the count so that it reaches
+// the zero at the moving end (it speeds up or slows down the numbers left), and snaps to the zero on the real end.
+// Times: Anim::Now() (steady seconds). t0 0: none.
+std::atomic<double> g_cd_t0 {0.0}, g_cd_end {0.0}, g_cd_done {0.0};
+std::atomic<int>    g_cd_boss {-1};
+double              g_cross_est = 3.0; // (the travel's thread only) the crossing's estimated length, s
 // The fog crossed for the player, and watched until the walk ends (the Boss Rush's fog still over the screen: the
 // travel is still running). true: the game's crossing ran (the player walked in). Logged with its times.
 bool CrossFog(int b) {
@@ -897,6 +908,12 @@ bool CrossFog(int b) {
 	            out->name, out->found, out->called, sec(), BossLogic(b));
 	std::fflush(stdout);
 	if (out->done.load() != 1 || out->id < 0 || out->called <= 0) return false;
+	// (brcuenta) the countdown starts with the crossing (its zero at the estimated end, moved below)
+	const double cd_t0 = Anim::Now(), cd_est = g_cross_est;
+	g_cd_done          = 0.0;
+	g_cd_end           = cd_t0 + cd_est;
+	g_cd_boss          = b;
+	g_cd_t0            = cd_t0;
 	// The walk: the turn (still), then ANIMEID_WALK_LONG through the fog; over when the player moved and stands still.
 	float p0[3] {}, p[3] {}, yaw = 0, last[3] {};
 	Loader::DemonsSoulsWarp::PlayerPlace(p0, &yaw);
@@ -914,12 +931,141 @@ bool CrossFog(int b) {
 		else if (still_since < 0) still_since = t;
 		if (moved_at >= 0 && still_since >= 0 && t - still_since >= 0.6) done = true;
 		if (moved_at < 0 && t > 8.0) break; // no walk in 8 s
+		// (brcuenta) the zero moved live: stopped -> the end is 0.6 s after it stopped (+ the 0.1 s poll); still walking
+		// at the estimated end -> 0.4 s further
+		const double now_cd = Anim::Now();
+		if (moved_at >= 0 && still_since >= 0) g_cd_end = cd_t0 + still_since + 0.7;
+		else if (now_cd > g_cd_end.load() - 0.15) g_cd_end = now_cd + 0.4;
+	}
+	{ // (brcuenta) the real end: the zero now (Draw snaps to it); the next crossing's estimate learns from this one
+		const double real = Anim::Now() - cd_t0;
+		if (moved_at >= 0) {
+			g_cd_done   = Anim::Now();
+			g_cross_est = std::clamp(0.5 * g_cross_est + 0.5 * real, 1.5, 8.0);
+		} else {
+			g_cd_t0 = 0.0; // no walk: no countdown
+		}
+		std::printf("[bossrush] %s: cuenta atras del cruce: duracion prevista %.2f s, real %.2f s (desfase %+.0f ms; el cero se fija al final real)%s; proxima estimacion %.2f s\n",
+		            kBosses[b].name, cd_est, real, (cd_est - real) * 1000.0, moved_at >= 0 ? "" : " SIN cruce: cuenta quitada", g_cross_est);
+		std::fflush(stdout);
 	}
 	std::printf("[bossrush] %s: cruce de la niebla %s: empezo a andar a los %.1f s, quieto a los %.1f s; avanzo %.1f m (jugador en %.1f %.1f %.1f, a %.1f m del jefe en el MSB); IA del jefe %d\n",
 	            kBosses[b].name, done ? "TERMINADO" : moved_at < 0 ? "SIN MOVIMIENTO" : "sin terminar en 15 s", moved_at, still_since, std::hypot(p[0] - p0[0], p[2] - p0[2]), p[0], p[1],
 	            p[2], Dist3(p, kArenas[b].bp), BossLogic(b));
 	std::fflush(stdout);
 	return moved_at >= 0;
+}
+// (brcam) After the fog (and Allant's 10 m fallback): the player turned to the boss and the camera put BEHIND him,
+// looking at the boss, as the game itself does after a warp. Ghidra (eboot 01.007.000):
+//  - the camera table *(0x27a6a40): FUN_00175120(k) = *(table + 8 + k * 8); k = 3 is the player's camera manager
+//    (BP_SetFreeCameraParameters' Lua proxy FUN_0021a1f0 -> FUN_00182da0 / 0x182dd0 write its +0x60's +0x2eb/+0x2fc).
+//    mgr+0x60 = the follow camera cd (ChrExFollowCam, loader/demonsSoulsCamera.cpp), mgr+0x68 the aim camera.
+//  - its step FUN_00181b00(mgr, chr, ..): mgr+0x80 == 1 (a reset request) -> cd+0x12c = 1, aim+0x120 = 1.
+//  - cd+0x12c == 1 (FUN_0018c590 / FUN_001926a0, the follow camera's frame): with cd+0x12d == 1 the angles are taken
+//    from cd+0x138 {pitch, yaw} (cd+0x130/0x134 = them, 0x26c/0x140 too, 0x12d cleared), else pitch 0 and the yaw of the
+//    player's facing (cd+0x80/0x88); no smoothing that frame (FUN_0018f0d0), so the camera is put there at once; then
+//    FUN_00190c80 clears 0x12c. Yaw = atan2(v.x, v.z) of the look (FUN_00182ea0), the player's convention.
+//  - the game's own use of exactly that: FUN_00796150 at 0x7963a0 (after a warp with an initial angle): movw
+//    [cd+0x12c] = 0x0101; [cd+0x138] = pitch; [cd+0x13c] = yaw (and 0x796385: mgr+0x80 = 1, the plain reset).
+//  - CamReset (Lua, FUN_001fad10) and ResetCamAngle (FUN_00209dc0) were read too: the first re-warps the player in
+//    place, the second only zeroes the chr input's stick (+0x50/+0x58): neither sets the camera's angle.
+// So, on the game thread: the player's warp request in place with the yaw to the boss (ChrCtrl +0x100/+0x110/+0xfc, as
+// PutAtFog) if he does not face it, and cd+0x138 = {0 (the game's reset pitch), yaw}, cd+0x12d = 1, cd+0x12c = 1. Read
+// back 0.4 s later (the angles, the camera's look from cd+0x100 to cd+0xd0, whether it stands behind the player); a
+// frame of another camera mode can drop the reset (FUN_00190c80 clears 0x12c every frame): tried up to 3 times, and a
+// 0x12d left set is cleared (a later aim -> follow switch would otherwise take these angles). Lock-on not forced: the
+// game's ForceChangeTarget (FUN_000f2450) only changes an AI's target (its input kind 6), not the player's lock.
+float WrapPi(float a) {
+	while (a > 3.14159265f) a -= 6.2831853f;
+	while (a < -3.14159265f) a += 6.2831853f;
+	return a;
+}
+uint64_t FollowCam() {
+	const uint64_t tab = Rd64(kEb + 0x27a6a40), mgr = tab >= 0x10000 ? Rd64(tab + 8 + 3 * 8) : 0;
+	return mgr >= 0x10000 ? Rd64(mgr + 0x60) : 0;
+}
+void FaceBoss(int b, const char* when) {
+	using namespace std::chrono_literals;
+	float   bpos[3] {}, me[3] {}, pyaw = 0;
+	int32_t hp = -1;
+	if (BossState(b, bpos, &hp) != 0 || !Loader::DemonsSoulsWarp::PlayerPlace(me, &pyaw)) {
+		std::printf("[bossrush] %s: mirar al jefe (%s): NO (jefe o jugador no legibles)\n", kBosses[b].name, when);
+		std::fflush(stdout);
+		return;
+	}
+	const float dx = bpos[0] - me[0], dz = bpos[2] - me[2];
+	if (std::hypot(dx, dz) < 0.5f) return;
+	const float face = std::atan2(dx, dz);
+	struct Out {
+		std::atomic<int> done {0};
+		int              turned = 0;
+		float            pitch0 = 0, yaw0 = 0;
+		uint64_t         cd = 0;
+	};
+	float pyaw1 = pyaw, cp = 0, cy = 0, look = 0;
+	bool  behind = false;
+	int   tries = 0, turned = 0;
+	float cyaw0 = 0, cpitch0 = 0;
+	for (tries = 1; tries <= 3; tries++) {
+		auto out = std::make_shared<Out>(); // (outlives a late job)
+		Inv::Post([out, face, turn = tries == 1] {
+			const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
+			float          ang[4] {}, pos[4] {};
+			if (turn && body != 0 && Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16) &&
+			    Libs::LibKernel::Memory::NativeGuardedRead(pos, reinterpret_cast<const void*>(body + 0x20), 16) && std::fabs(WrapPi(face - ang[1])) > 0.10f) {
+				ang[1]      = face;
+				pos[3]      = 1.0f;
+				auto* req   = reinterpret_cast<uint8_t*>(ctrl);
+				std::memcpy(req + 0x100, pos, sizeof(pos));
+				std::memcpy(req + 0x110, ang, sizeof(ang));
+				std::atomic_signal_fence(std::memory_order_seq_cst);
+				*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
+				out->turned = 1;
+			}
+			const uint64_t cd = FollowCam();
+			float          a[2] {};
+			if (cd < 0x10000 || !Gr(cd + 0x130, a, sizeof(a))) {
+				out->done = -1;
+				return;
+			}
+			out->cd             = cd;
+			out->pitch0         = a[0];
+			out->yaw0           = a[1];
+			const float want[2] = {0.0f, face};
+			std::memcpy(reinterpret_cast<uint8_t*>(cd + 0x138), want, sizeof(want));
+			std::atomic_signal_fence(std::memory_order_seq_cst);
+			*reinterpret_cast<volatile uint16_t*>(cd + 0x12c) = 0x0101; // (the game's own movw at 0x7963a0)
+			out->done = 1;
+		});
+		for (int i = 0; i < 30 && out->done.load() == 0; i++) std::this_thread::sleep_for(100ms);
+		if (tries == 1) cyaw0 = out->yaw0, cpitch0 = out->pitch0, turned = out->turned;
+		if (out->done.load() != 1) {
+			std::printf("[bossrush] %s: mirar al jefe (%s): camara del jugador NO encontrada (tabla 0x27a6a40[3]+0x60)\n", kBosses[b].name, when);
+			std::fflush(stdout);
+			return;
+		}
+		std::this_thread::sleep_for(400ms);
+		float a[2] {}, piv[4] {}, cam[4] {};
+		uint8_t pend = 0;
+		Loader::DemonsSoulsWarp::PlayerPlace(me, &pyaw1);
+		if (Gr(out->cd + 0x130, a, sizeof(a)) && Gr(out->cd + 0xd0, piv, sizeof(piv)) && Gr(out->cd + 0x100, cam, sizeof(cam))) {
+			cp = a[0], cy = a[1];
+			look   = std::atan2(piv[0] - cam[0], piv[2] - cam[2]);
+			behind = (me[0] - cam[0]) * dx + (me[2] - cam[2]) * dz > 0.0f && std::fabs(WrapPi(look - face)) < 0.52f; // 30 deg
+		}
+		Gr(out->cd + 0x12d, &pend, 1);
+		if (behind) break;
+		if (pend == 1) { // (not consumed: a frame of another mode) cleared before a retry / giving up
+			Inv::Post([cd = out->cd] { *reinterpret_cast<volatile uint8_t*>(cd + 0x12d) = 0; });
+			std::this_thread::sleep_for(100ms);
+		}
+	}
+	constexpr float kDeg = 57.29578f;
+	std::printf("[bossrush] %s: mirar al jefe (%s): angulo al jefe %.1f; personaje %.1f -> %.1f (%s); camara (FUN_0018c590, cd+0x12c/0x12d/0x138) giro %.1f -> %.1f, "
+	            "inclinacion %.1f -> %.1f, mira hacia %.1f: %s (intento %d)\n",
+	            kBosses[b].name, when, face * kDeg, pyaw * kDeg, pyaw1 * kDeg, turned ? "girado" : "ya miraba", cyaw0 * kDeg, cy * kDeg, cpitch0 * kDeg, cp * kDeg,
+	            look * kDeg, behind ? "DETRAS del personaje, mirando al jefe" : "NO quedo detras", std::min(tries, 3));
+	std::fflush(stdout);
 }
 void End(const char* why);
 void TravelFail(const Boss& boss, const std::string& why) { // (g_m NOT held) the fog lifts, the reason shown, back home
@@ -942,6 +1088,9 @@ void TravelWorker(int b) {
 	const Boss&  boss = kBosses[b];
 	const Arena& ar   = kArenas[b];
 	g_fight           = -1;
+	g_cd_t0           = 0.0;
+	g_cd_done         = 0.0;
+	DsGong::Prepare(); // (brcuenta) the countdown's strikes synthesised here (~0.1 s, this thread), not when they sound
 	// 1. The boss's defeated flag to 0 (game thread), read back until it IS 0 (the base of the victory).
 	auto cleared = std::make_shared<std::atomic<int>>(0);
 	Inv::Post([cleared, f = boss.flag] {
@@ -1004,6 +1153,7 @@ void TravelWorker(int b) {
 		const bool at = PutAtFog(b);
 		std::this_thread::sleep_for(300ms);
 		crossed = at && CrossFog(b);
+		if (crossed) FaceBoss(b, "tras cruzar la niebla"); // (brcam)
 	}
 	if (allant && !crossed) { // (bossrush-allant) the lower Nexus is long: the player put 10 m from him, facing him (the warp request)
 		float dx = me[0] - bpos[0], dz = me[2] - bpos[2];
@@ -1025,6 +1175,7 @@ void TravelWorker(int b) {
 			*reinterpret_cast<volatile uint16_t*>(request + 0xfc) = 1;
 		});
 		std::this_thread::sleep_for(1s);
+		FaceBoss(b, "Allant a 10 m"); // (brcam)
 	}
 	// 4. The flag still 0 after the load (the base), then the fight watched by Tick.
 	{
@@ -1435,8 +1586,8 @@ void Tick() {
 	// ("HUD_EventMessage_YouDied") at once, SoloPlayDeath at 0 s: SetEventFlag(4047, 1), OnKeyTime2
 	// BP_ForceEndTextEffect at 3.8 s and SoloPlayDeath_1 at 4.0 s -> SoloPlayDeath_2: SetDefaultMapUid(archstone),
 	// WarpNextStageKick (the reload), SetChrTypeDataGreyNext (soul form), UpDateBloodMark (bloodstain). So: the game's
-	// death event seen by its flag 4047 (or 16700) going 0 -> 1, the fog of the way back 3.5 s after it (the text shown
-	// 3.5 of its 3.8 s); if the event is not seen, 5 s after HP 0; at once if the player's place is already gone (the
+	// death event seen by its flag 4047 (or 16700) going 0 -> 1, the fog of the way back 2.5 s after it (the text shown
+	// 2.5 of its 3.8 s; brcam: was 3.5 s, "un segundo antes"); if the event is not seen, 4 s after HP 0 (was 5 s); at once if the player's place is already gone (the
 	// reload began). The game's reload then runs under the fog, and ReturnWorker waits for it (WaitAlive) before
 	// cp11_gameLoad, which puts back the souls, the form, the bloodstain, the tendencies and the flags (checked:
 	// "comprobacion"). Every save of the game meanwhile goes to the sandbox.
@@ -1470,11 +1621,11 @@ void Tick() {
 			}
 			if (death_at != Clock::time_point {}) {
 				const bool reload = !place; // (the game's reload already began)
-				const bool by_ev  = event_at != Clock::time_point {} && ms_since(event_at) >= 3500;
-				const bool by_hp  = event_at == Clock::time_point {} && ms_since(death_at) >= 5000;
+				const bool by_ev  = event_at != Clock::time_point {} && ms_since(event_at) >= 2500; // (brcam) 1 s earlier than 3500
+				const bool by_hp  = event_at == Clock::time_point {} && ms_since(death_at) >= 4000; // (brcam) 1 s earlier than 5000
 				if (reload || by_ev || by_hp) {
 					std::printf("[bossrush] muerte: vuelta a los %lld ms de la vida 0 (%s)\n", ms_since(death_at),
-					            reload ? "el juego ya empezaba a recargar" : by_ev ? "3.5 s tras el evento de muerte, antes de la recarga del juego" : "5 s, sin evento visto");
+					            reload ? "el juego ya empezaba a recargar" : by_ev ? "2.5 s tras el evento de muerte, antes de la recarga del juego" : "4 s, sin evento visto");
 					std::fflush(stdout);
 					death_at = event_at = {};
 					End("Has caído en el Boss Rush.");
@@ -1836,7 +1987,7 @@ const char* WorldName(int w) {
 		default: return "Nexo";
 	}
 }
-void DrawFog(float width, float height, float unit, float a, float tm, float since, bool back) { // (g_m held)
+void DrawFog(float width, float height, float unit, float a, float tm, float since, bool back, bool words = true) { // (g_m held)
 	auto* dl = ImGui::GetForegroundDrawList();
 	using DsStyle::C;
 	// (bossrush-niebla2) the white fog of crossing a fog gate (ds-niebla.h): on the way out (a falling) it opens from
@@ -1846,7 +1997,7 @@ void DrawFog(float width, float height, float unit, float a, float tm, float sin
 	prev_a = a;
 	DsNiebla::Wall(dl, width, height, unit, a, open, tm);
 	const float ta = a * (1.0f - DsNiebla::Smooth(0.0f, 0.45f, open));
-	if (ta <= 0.002f) return;
+	if (ta <= 0.002f || !words) return; // (brcuenta) the countdown takes the title's place
 	// the words: "ACCEDIENDO A LA ARENA" / "VOLVIENDO" large (Cinzel), "BOSS RUSH" above, the boss's name (or where
 	// you return) under them, the progress line low
 	const float       cy    = std::round(height * 0.45f);
@@ -1948,6 +2099,86 @@ void DrawPanel(float width, float height, float unit, float vis, bool opened_now
 }
 
 // The panel (top left) and the fog over the travel / the way back (full screen).
+// (brcuenta) The countdown of the fog crossing (g_cd_*, CrossFog): 3 · 2 · 1 in the fog title's blazing gold
+// (DsNiebla::BlazeText: dark outline, halo, flash), each number coming in with a zoom from large to its size, its flash,
+// a breathing glow and embers, then fading; "¡LUCHA!" on the zero (the real end of the walk), which fades out with the
+// fog. The boss's name small under it (the fog's own line). A deep bell (local/ds-gong.h) on each number, louder on
+// the zero. p: the count's progress 0..1, advanced each frame at the speed that reaches 1 at the (moving) end, held
+// just short of it until the walk is really over, then 1. Returns true while it is on screen.
+bool DrawCountdown(float width, float height, float unit, float tm, double now) { // (g_m held)
+	static double t0_seen = 0.0, last = 0.0, zero_at = 0.0;
+	static float  p = 0.0f;
+	static int    shown = -1; // 3, 2, 1, 0 (the strike given)
+	const double  t0 = g_cd_t0.load();
+	if (t0 <= 0.0) {
+		t0_seen = 0.0;
+		return false;
+	}
+	if (t0 != t0_seen) t0_seen = t0, p = 0.0f, shown = -1, zero_at = 0.0, last = now;
+	const double dt   = std::clamp(now - last, 0.0, 0.1);
+	last              = now;
+	const double done = g_cd_done.load();
+	if (done > 0.0) {
+		if (zero_at == 0.0) {
+			zero_at = now;
+			std::printf("[bossrush] cuenta atras: CERO a los %.2f s del inicio (cuenta en %.2f de 1.00 al llegar el final real: desfase del cero %+.0f ms)\n", now - t0, p,
+			            -(1.0 - p) * (done - t0) * 1000.0);
+			std::fflush(stdout);
+		}
+		p = 1.0f;
+	} else {
+		const double rem = g_cd_end.load() - now;
+		if (rem > 0.02) p += static_cast<float>(dt * (1.0 - p) / rem);
+		p = std::min(p, 0.97f); // (the "1" held until the walk is really over)
+	}
+	const int num = p >= 1.0f ? 0 : 3 - std::min(2, static_cast<int>(p * 3.0f));
+	if (num != shown) {
+		const bool rung = DsGong::Strike(num == 0);
+		std::printf("[bossrush] cuenta atras: %s a los %.2f s (golpe de campana %s)\n", num == 0 ? "LUCHA" : std::to_string(num).c_str(), now - t0,
+		            rung ? (num == 0 ? "fuerte" : "grave") : "NO: sonido no preparado");
+		std::fflush(stdout);
+		shown = num;
+	}
+	const double after = zero_at > 0.0 ? now - zero_at : 0.0;
+	if (after > 1.8) {
+		g_cd_t0 = 0.0;
+		return false;
+	}
+	auto*             dl   = ImGui::GetForegroundDrawList();
+	const float       lp   = num == 0 ? 1.0f : p * 3.0f - std::floor(p * 3.0f);               // the number's own phase
+	const float       life = num == 0 ? static_cast<float>(after) : lp * static_cast<float>(std::max(0.3, (g_cd_end.load() - t0) / 3.0)); // s since it came
+	const std::string text = num == 0 ? SoulsUi::Caps(I18n::T("¡Lucha!")) : std::to_string(num);
+	ImFont*           f    = SoulsUi::TitleFor(text);
+	const float       ts   = std::round((num == 0 ? 150.0f : 230.0f) * unit);
+	const float       cx = width * 0.5f, cy = std::round(height * 0.42f);
+	const ImVec2      sz = f->CalcTextSizeA(ts, FLT_MAX, 0.0f, text.c_str());
+	// in: 0.22 s (zoom 1.7 -> 1, alpha 0 -> 1); out: the number's last 15 % (not the "1" before the real end), the
+	// zero's after 1.1 s
+	const float in  = DsNiebla::Ease(std::clamp(life / 0.22f, 0.0f, 1.0f));
+	const float out = num == 0 ? 1.0f - DsNiebla::Smooth(1.1f, 1.8f, static_cast<float>(after)) : (num == 1 ? 1.0f : 1.0f - DsNiebla::Smooth(0.85f, 1.0f, lp));
+	const float a   = std::clamp(in * out, 0.0f, 1.0f);
+	if (a <= 0.002f) return true;
+	DsNiebla::Veil(dl, {cx, cy}, sz.x * 0.5f + ts * 0.9f, ts * 0.85f, a * 0.9f);
+	const int    v0 = dl->VtxBuffer.Size;
+	const ImVec2 at {std::round(cx - sz.x * 0.5f), std::round(cy - ts * 0.55f)};
+	DsNiebla::BlazeText(dl, f, ts, at, text.c_str(), 0.0f, 0.0f, sz.x, a, tm, 1.0f + life); // (its flash at since 1: on arrival)
+	const float zoom = 1.0f + 0.7f * (1.0f - in) + 0.025f * DsStyle::Breath(tm, 2.6f);   // (the beat of its glow)
+	for (int v = v0; v < dl->VtxBuffer.Size; v++) {
+		ImVec2& q = dl->VtxBuffer[v].pos;
+		q.x       = cx + (q.x - cx) * zoom;
+		q.y       = cy + (q.y - cy) * zoom;
+	}
+	DsNiebla::BlazeEmbers(dl, at.x - ts * 0.2f, at.y, sz.x + ts * 0.4f, ts, a, tm, num == 0 ? 40 : 24, unit * 1.3f);
+	// the boss's name, small, under it (the fog's own name line)
+	const int b = g_cd_boss.load();
+	if (b >= 0 && b < kBossCount) {
+		const std::string cn = SoulsUi::Caps(I18n::T(kBosses[b].name));
+		const float       ns = std::round(34 * unit);
+		DsNiebla::Name(dl, SoulsUi::TitleFor(cn), ns, cx, std::round(cy + ts * 0.75f), cn, a * DsNiebla::Smooth(0.0f, 0.4f, static_cast<float>(now - t0)), tm, 1.0f,
+		               SoulsUi::Script(cn) == 0 ? std::round(ns * 0.10f) : 0.0f, 0.0f, unit);
+	}
+	return true;
+}
 void Draw(float width, float height) {
 	if (!Enabled()) return;
 	const Phase  p    = g_phase.load();
@@ -1961,7 +2192,8 @@ void Draw(float width, float height) {
 	static bool   last_trav = false, fog_was = false, fog_back = false;
 	const bool    trav     = g_traveling.load();
 	if (p == Phase::Active && last_p == Phase::Entering && Mode() == 2) hold_until = now + 2.0;
-	if (last_trav && !trav) hold_until = now + 1.0;
+	if (last_trav && !trav) hold_until = now + (g_cd_done.load() > 0.0 ? 0.2 : 1.0); // (brcuenta) after the crossing the player
+	                                                                                    // already stands (camera set): the fog opens on "¡LUCHA!"
 	last_p    = p;
 	last_trav = trav;
 	bool       back   = false;
@@ -2000,11 +2232,13 @@ void Draw(float width, float height) {
 	g_panel_fade = panel ? 0.0f : panel_vis;
 	if (panel || panel_vis > 0.001f) DrawPanel(width, height, unit, panel_vis, panel && !panel_was);
 	panel_was = panel;
+	const bool count = !fog_back && g_cd_t0.load() > 0.0; // (brcuenta) the countdown in the title's place
 	if (a > 0.001f) {
 		const float k = target ? SoulsUi::Ease(a) : a * a * (3.0f - 2.0f * a);
-		DrawFog(width, height, unit, k, tm, static_cast<float>(now - fog_since), fog_back);
+		DrawFog(width, height, unit, k, tm, static_cast<float>(now - fog_since), fog_back, !count);
 	}
-	if (panel || panel_vis > 0.001f || a > 0.001f) Bump();
+	const bool counting = count && DrawCountdown(width, height, unit, tm, now);
+	if (panel || panel_vis > 0.001f || a > 0.001f || counting) Bump();
 }
 
 } // namespace BossRush
