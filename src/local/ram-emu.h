@@ -9,6 +9,7 @@
 #include <windows.h>
 #include "ram-dueno.h"
 #include "ram-ganchos.h" // (ram-diag2: heap / reservation hooks)
+#include "monton-censo.h" // (monton-censo)
 #include "local-platform.h" // (sim-ram3: IsRamBallast)
 #include <psapi.h>
 #include <algorithm>
@@ -410,6 +411,7 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 }
 
 inline void Start() {
+	MontonCenso::Start(); // (monton-censo: its own switches, KYTY_RAM_DIAG=1 / KYTY_MONTON_CENSO=1; every 30 s)
 	if (!On()) return;
 	static bool started = false;
 	if (started) return;
