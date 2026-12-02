@@ -2,7 +2,25 @@
 //   KYTY_BOSSRUSH=1: the sandbox (ds-bossrush.h): copy of the save on entering, the bosses defeated during the rush
 //     rewarded, the save put back exactly as it was on leaving (won, died, abandoned; a crash: at the next start).
 //     No travel: the player fights a boss that is still alive in its save, where it is.
-//   KYTY_BOSSRUSH=2: also the EXPERIMENTAL travel to an already defeated boss (not verified in the game, see below).
+//   KYTY_BOSSRUSH=2 (bossrush2, EXPERIMENTAL until tested): travel to any boss (defeated or not), and back WITHOUT closing
+//     the game, to the exact place (map, position, facing), as many times as wanted. How (Ghidra, eboot 01.007.000):
+//     - Entering: the game's own debug save "+cp11_gameSave /temp0/kyty-bossrush.sav" (handler FUN_002ecf10 ->
+//       GameMan::BP_SaveGameData FUN_002ed330 -> the save object's serializer, vtable 0x2570ca0 +0x30 FUN_00894920 /
+//       +0x60 FUN_0002de30: the same data the game's own saves hold: event flags, character, inventory, tendencies,
+//       bloodstain, map and position), plus the _SaveData copy and marker of =1 (the safety net), and the save sandbox
+//       (Libs::SaveData::SetSandbox: every save the game makes during the rush goes to _SaveData-bossrush and is thrown away).
+//     - During the rush the player cannot die: the character's own "no dead" bit (ChrIns+0x57e bit 20 = byte +0x580 |=
+//       0x10, read by FUN_00325890 "set HP": HP stays at 1); HP 1 = defeat. A death that skips it (FUN_00328570 "kill",
+//       some falls) is waited out (the game respawns the player) and undone the same way.
+//     - Back (won, defeat, abandoned): "+cp11_gameLoad /temp0/kyty-bossrush.sav" (FUN_002ed0c0: file read FUN_0082e850,
+//       the save object's loader vtable +0x38 FUN_00894d60 -> +0x58 FUN_00027550, THE SAME loader Continue uses: event
+//       flags reset FUN_002a6dc0 + FUN_002a7ad0, PlayerGameData *(*(0x27e6948)+0x10) stats / souls +0x80 / form +0x94 /
+//       inventory, tendencies *(GDM+0x48)+0x10..+0x50, bloodstain *(GDM+0x38); MAPUID -> FUN_002f0fd0 and the saved
+//       position -> FUN_002ed970 / FUN_002ed9a0), then FUN_002ed6f0: "+cp11_loadLevel W L forceReload=true
+//       unlockArchstones=false" of that map with the saved position kept (WorldMap *(0x27bf378) +0xbb0 / +0xbc0, +0xbe0).
+//       Then it is CHECKED against what was read at entry (map uid, event flags, souls, form; tendencies, bloodstain and
+//       the item count logged); only if it matches: the rewards, the marker done, the sandbox off (the game's next save
+//       writes the restored save). If anything does not match: the safe path of =1 (the copy put back, the game closes).
 // Opening: F3 (keyboard) without the online list; with the online F3 list open: B (keyboard) or R3 (pad; Square is voz1's mute);
 // offline pad: Back (Create) held + Square. Up / Down choose, Enter / Cross accept (twice to confirm entering),
 // Esc / F3 / Circle close.
@@ -25,6 +43,11 @@
 namespace BossRush {
 namespace Inv = Loader::DemonsSoulsInventory;
 namespace BR  = Port::BossRushFiles;
+namespace fs  = std::filesystem;
+std::string U8Path(const fs::path& p) {
+	const auto s = p.u8string();
+	return std::string(s.begin(), s.end());
+}
 
 constexpr uint64_t kEb        = 0x900000000ull;
 constexpr size_t   kFlagBytes = 0x8d0 + 8 * 400; // FUN_002a7550's area + FUN_002a7460's per-block areas
@@ -64,7 +87,7 @@ int Mode() {
 }
 bool Enabled() { return Mode() != 0; }
 
-enum class Phase { Off, Entering, Active, Leaving, Return };
+enum class Phase { Off, Entering, Active, Leaving, Return, Returning }; // (bossrush2) Returning: =2's way back in memory
 std::mutex                g_m;
 std::atomic<Phase>        g_phase {Phase::Off};
 std::atomic<bool>         g_panel {false};
@@ -116,8 +139,12 @@ void Notice(const std::string& text, char kind) {
 	Regalo::g_notices.push_back({text, kind, std::chrono::steady_clock::now()});
 	Bump();
 }
-bool Active() { const Phase p = g_phase.load(); return p == Phase::Entering || p == Phase::Active || p == Phase::Leaving; }
-bool Visible() { return Enabled() && (g_panel.load() || g_phase.load() == Phase::Leaving || Regalo::Showing()); }
+bool Active() {
+	const Phase p = g_phase.load();
+	return p == Phase::Entering || p == Phase::Active || p == Phase::Leaving || p == Phase::Returning;
+}
+bool Carded() { const Phase p = g_phase.load(); return p == Phase::Leaving || p == Phase::Returning; } // the centre card
+bool Visible() { return Enabled() && (g_panel.load() || Carded() || Regalo::Showing()); }
 
 // Why entering is refused now ("" allowed).
 std::string Refusal() {
@@ -129,6 +156,90 @@ std::string Refusal() {
 	return "";
 }
 
+// ---- (bossrush2) =2: the state kept at entry and checked after the way back ----
+constexpr const char* kSnapGuest = "/temp0/kyty-bossrush.sav"; // the game's own cp11_gameSave file (_TempData\<title>)
+constexpr size_t      kFlagMain  = 0x8d0 + 0xc80;               // FUN_002a7ad0: global 0x8d0 + the 8 blocks' 400 B
+struct State {
+	bool                 ok = false;
+	uint32_t             map = 0;      // map uid 0xAABB0000 (FUN_001f7a40: *(0x27df318) +8 list, +0x60 index, entry +0x228)
+	float                xyz[3] {}, yaw = 0;
+	bool                 place = false;
+	std::vector<uint8_t> flags, flags2; // flag object 0..0x1550 and 0x2b1c..0x3b1c (both loaded from the save)
+	int32_t              souls = -1, form = -1, items = -1; // pgd +0x80, +0x94 (0 body), inventory count pgd+0x130+0x128
+	uint8_t              tend[0x40] {}; // *(GDM+0x48) +0x10..+0x50: character (BW, LR) + 7 worlds (BW, LR)
+	uint8_t              blood[0x24] {}; // *(GDM+0x38): bloodstain (map, position, angle, souls)
+	int                  nodead = -1;    // the player's own "no dead" bit (ChrIns byte +0x580 & 0x10) before the rush
+};
+State                g_entry;
+std::atomic<bool>    g_nodead_posted {false};
+std::atomic<bool>    g_traveling {false}; // a travel's level load in progress (no defeat read then)
+std::atomic<int>     g_rewards_done {0};
+
+std::filesystem::path SnapHost() { return Libs::LibKernel::FileSystem::GetRealFilename(kSnapGuest); }
+bool Gr(uint64_t a, void* out, size_t n) { return Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(a), n); }
+uint32_t MapUid() {
+	const uint64_t g = Rd64(kEb + 0x27df318), list = g ? Rd64(g + 8) : 0;
+	const int32_t  idx = g ? Rd32s(g + 0x60) : -1, n = list ? Rd32s(list + 0x10) : 0;
+	if (list == 0 || idx < 0 || idx >= n) return 0;
+	const uint64_t e = Rd64(list + 0x18 + 8u * static_cast<uint64_t>(idx));
+	return e ? static_cast<uint32_t>(Rd32s(e + 0x228)) : 0;
+}
+bool ReadState(State* st) {
+	*st              = State {};
+	const uint64_t gdm = Rd64(kEb + 0x27e6948), pgd = gdm ? Rd64(gdm + 0x10) : 0, bits = Rd64(RandoTrofeos::kFlagsPtr);
+	const uint64_t tend = gdm ? Rd64(gdm + 0x48) : 0, blood = gdm ? Rd64(gdm + 0x38) : 0;
+	if (pgd == 0 || bits < 0x10000 || tend == 0 || blood == 0) return false;
+	st->flags.resize(kFlagMain);
+	st->flags2.resize(0x1000);
+	st->ok = Gr(bits, st->flags.data(), kFlagMain) && Gr(bits + 0x2b1c, st->flags2.data(), 0x1000) && Gr(pgd + 0x80, &st->souls, 4) &&
+	         Gr(pgd + 0x94, &st->form, 4) && Gr(pgd + 0x130 + 0x128, &st->items, 4) && Gr(tend + 0x10, st->tend, sizeof(st->tend)) &&
+	         Gr(blood, st->blood, sizeof(st->blood));
+	st->map   = MapUid();
+	st->place = Loader::DemonsSoulsWarp::PlayerPlace(st->xyz, &st->yaw);
+	uint8_t cb = 0;
+	if (const uint64_t chr = PlayerChr(); chr != 0 && Gr(chr + 0x580, &cb, 1)) st->nodead = cb & 0x10;
+	return st->ok && st->map != 0;
+}
+int DiffBits(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+	int d = 0;
+	for (size_t i = 0; i < std::min(a.size(), b.size()); i++) d += std::popcount(static_cast<uint8_t>(a[i] ^ b[i]));
+	return d;
+}
+// The character's own "no dead" bit (FUN_00325890: HP kept at 1), set on the game thread (a level load clears it).
+void PostNoDead() {
+	if (g_nodead_posted.exchange(true)) return;
+	if (!Inv::Post([] {
+		    const uint64_t chr = PlayerChr();
+		    if (chr != 0) *reinterpret_cast<volatile uint32_t*>(chr + 0x580) = *reinterpret_cast<volatile uint32_t*>(chr + 0x580) | 0x10u;
+		    g_nodead_posted = false;
+	    }))
+		g_nodead_posted = false;
+}
+// The game's own debug save of the state now (cp11_gameSave), waited for (the file written and settled).
+bool SnapshotNow(std::string* err) {
+	using namespace std::chrono_literals;
+	std::error_code ec;
+	const auto      host = SnapHost();
+	fs::remove(host, ec);
+	if (!Loader::DemonsSoulsWarp::QueueCommand(std::string("+cp11_gameSave ") + kSnapGuest)) {
+		*err = "cp11_gameSave no disponible en esta versión";
+		return false;
+	}
+	uintmax_t last = 0;
+	for (int i = 0; i < 80; i++) { // 8 s
+		std::this_thread::sleep_for(100ms);
+		const uintmax_t size = fs::exists(host, ec) ? fs::file_size(host, ec) : 0;
+		if (size > 1024 && size == last) {
+			std::printf("[bossrush] estado guardado por el juego (cp11_gameSave): %s, %ju bytes\n", U8Path(host).c_str(), size);
+			std::fflush(stdout);
+			return true;
+		}
+		last = size;
+	}
+	*err = "el juego no guardó su estado (cp11_gameSave: " + U8Path(host) + ")";
+	return false;
+}
+
 // ---- Travel (=2, EXPERIMENTAL) ----
 // The game thread: the boss's defeated flag to 0 in the global area (FUN_002a7550's layout), then the level reloaded by
 // the game's own command; once the player is back in the world, the character of the boss's strength nearest to the
@@ -136,6 +247,10 @@ std::string Refusal() {
 // step logged. Not verified in the game: the boss's Lua may need more flags than the defeated one (fog, fight start).
 void TravelWorker(int b) {
 	using namespace std::chrono_literals;
+	struct Flag {
+		Flag() { g_traveling = true; }
+		~Flag() { g_traveling = false; }
+	} traveling; // (bossrush2) no defeat read while the level loads
 	const Boss& boss = kBosses[b];
 	std::atomic<int> cleared {0};
 	Inv::Post([&cleared, f = boss.flag] {
@@ -235,6 +350,24 @@ void Enter(int boss) { // boss: -1 the sandbox only (=1) or all defeated in orde
 	Say(I18n::T("Copia de seguridad de tu partida..."));
 	std::thread([boss] {
 		using namespace std::chrono_literals;
+		// (bossrush2) =2: first the game's own save of the state now (what the way back loads) and what is checked after.
+		if (Mode() == 2) {
+			std::string err2;
+			State       st;
+			if (!ReadState(&st)) err2 = "no se puede leer el estado de la partida";
+			else if (!SnapshotNow(&err2)) st.ok = false;
+			if (!st.ok || !err2.empty()) {
+				std::lock_guard lock(g_m);
+				g_phase = Phase::Off;
+				Say(std::string(I18n::T("No se pudo entrar: ")) + err2);
+				return;
+			}
+			ReadState(&st); // (again, right after the game's save: the state the way back must give)
+			g_entry = st;
+			std::printf("[bossrush] entrada: mapa 0x%08x, lugar %s %.2f %.2f %.2f giro %.2f, almas %d, forma %d, objetos %d\n", st.map,
+			            st.place ? "leido" : "NO leido", st.xyz[0], st.xyz[1], st.xyz[2], st.yaw, st.souls, st.form, st.items);
+			std::fflush(stdout);
+		}
 		// The game idle for 0.8 s (no slot mounted, no save file open), then the copy (Begin refuses a torn one).
 		std::string where, err = "el juego no dejó de guardar en 15 s";
 		bool        ok = false;
@@ -254,6 +387,12 @@ void Enter(int boss) { // boss: -1 the sandbox only (=1) or all defeated in orde
 				std::this_thread::sleep_for(100ms);
 			}
 		}
+		// (bossrush2) =2: the game's saves into the sandbox from now on (the copy above is the real save as it is now).
+		if (ok && Mode() == 2 && !Libs::SaveData::SetSandbox(true, 15000)) {
+			ok  = false;
+			err = "el juego no dejó de guardar en 15 s";
+			BR::Finish(Root()); // (nothing changed: the marker closed)
+		}
 		std::lock_guard lock(g_m);
 		if (!ok) {
 			g_phase = Phase::Off;
@@ -269,8 +408,10 @@ void Enter(int boss) { // boss: -1 the sandbox only (=1) or all defeated in orde
 			for (int i = 0; i < kBossCount; i++)
 				if (kBosses[i].world != 0 && Bit(f, kBosses[i].flag) == 1) g_queue.push_back(i);
 		}
-		Say(I18n::T("Boss Rush: dentro. Tu partida está a salvo en la copia."));
-		Notice(I18n::T("Boss Rush: dentro. Tu partida está a salvo en la copia."), 'W');
+		const char* in = Mode() == 2 ? "Boss Rush: dentro. Al terminar vuelves a donde estabas, sin cerrar el juego."
+		                             : "Boss Rush: dentro. Tu partida está a salvo en la copia.";
+		Say(I18n::T(in));
+		Notice(I18n::T(in), 'W');
 		if (Mode() == 2) TravelNext();
 	}).detach();
 }
@@ -301,6 +442,146 @@ void Leave(const char* why) { // why: Spanish key
 		std::this_thread::sleep_for(ok ? 4s : 8s);
 		RequestQuit(); // (estado=activo if it failed: RecoverAtStart restores it before the next start)
 	}).detach();
+}
+
+// ---- (bossrush2) =2: back to the place of entry, in memory, without closing the game ----
+void GiveRewards(BR::Marker m);
+// The player in the world and alive (HP > 0, place readable) for 3 s in a row; false after `seconds`.
+bool WaitAlive(int seconds) {
+	using namespace std::chrono_literals;
+	int ok = 0;
+	for (int i = 0; i < seconds * 4; i++) {
+		float xyz[3] {}, yaw = 0;
+		const uint64_t chr = PlayerChr();
+		ok = (chr != 0 && Rd32s(chr + 0x710) > 0 && Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw)) ? ok + 1 : 0;
+		if (ok >= 12) return true;
+		std::this_thread::sleep_for(250ms);
+	}
+	return false;
+}
+void Leave(const char* why);
+void ReturnWorker(std::string why) {
+	using namespace std::chrono_literals;
+	const auto fail = [&](const std::string& what) { // the safe path: the copy put back and the game closed
+		std::printf("[bossrush] la vuelta en memoria NO es fiable (%s): via segura (copia restaurada y el juego se cierra)\n", what.c_str());
+		std::fflush(stdout);
+		g_phase = Phase::Active;
+		Leave("No se pudo volver en memoria: se restaura tu partida desde la copia.");
+	};
+	// 1. A death that was not stopped: the game's own respawn first (the load must not cut its death sequence).
+	if (!WaitAlive(90)) return fail("el jugador no volvio a estar vivo en 90 s");
+	// 2. The game's own load of the state of entry, then its reload of that map at the saved place.
+	if (!Loader::DemonsSoulsWarp::QueueCommand(std::string("+cp11_gameLoad ") + kSnapGuest)) return fail("cp11_gameLoad no disponible");
+	std::printf("[bossrush] vuelta (%s): +cp11_gameLoad %s\n", why.c_str(), kSnapGuest);
+	std::fflush(stdout);
+	bool gone = false, back = false;
+	for (int i = 0; i < 900 && !back; i++) { // 90 s
+		float xyz[3] {}, yaw = 0;
+		const bool here = Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw);
+		if (!here) gone = true;
+		if (gone && here) back = true;
+		if (i == 150 && !gone) break; // (15 s and no load started: the command did nothing)
+		std::this_thread::sleep_for(100ms);
+	}
+	if (!back) return fail(gone ? "la carga no termino en 90 s" : "cp11_gameLoad no cargo nada");
+	if (!WaitAlive(30)) return fail("el jugador no aparecio tras la carga");
+	// 3. Checked against the entry.
+	State now;
+	if (!ReadState(&now)) return fail("no se puede leer el estado tras la carga");
+	const State& e        = g_entry;
+	const int    d_flags  = DiffBits(e.flags, now.flags), d_flags2 = DiffBits(e.flags2, now.flags2);
+	int          d_boss   = 0;
+	for (const auto& b: kBosses) d_boss += Bit(e.flags, b.flag) != Bit(now.flags, b.flag);
+	const bool   same_t   = std::memcmp(e.tend, now.tend, sizeof(e.tend)) == 0;
+	const bool   same_b   = std::memcmp(e.blood, now.blood, sizeof(e.blood)) == 0;
+	const float  dx = now.xyz[0] - e.xyz[0], dy = now.xyz[1] - e.xyz[1], dz = now.xyz[2] - e.xyz[2];
+	const float  dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+	std::printf("[bossrush] comprobacion: mapa 0x%08x/0x%08x, banderas distintas %d (jefes %d, zona 0x2b1c: %d), almas %d/%d, forma %d/%d, "
+	            "objetos %d/%d, tendencias %s, mancha de sangre %s, lugar a %.2f m\n",
+	            now.map, e.map, d_flags, d_boss, d_flags2, now.souls, e.souls, now.form, e.form, now.items, e.items, same_t ? "iguales" : "DISTINTAS",
+	            same_b ? "igual" : "DISTINTA", e.place && now.place ? dist : -1.0f);
+	std::fflush(stdout);
+	if (now.map != e.map) return fail("otro mapa");
+	if (d_boss != 0 || d_flags > 16) return fail("banderas de evento distintas");
+	if (now.souls != e.souls || now.form != e.form) return fail("almas o forma distintas");
+	// 4. The exact place (the saved one is the place of the game's save at entry): the game's own warp request if > 3 m off.
+	if (e.place && now.place && dist > 3.0f) {
+		const State at = e;
+		Inv::Post([at] {
+			const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
+			float          ang[4] {};
+			if (body == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16)) return;
+			ang[1]             = at.yaw;
+			const float pos[4] = {at.xyz[0], at.xyz[1], at.xyz[2], 1.0f};
+			auto*       req    = reinterpret_cast<uint8_t*>(ctrl);
+			std::memcpy(req + 0x100, pos, sizeof(pos));
+			std::memcpy(req + 0x110, ang, sizeof(ang));
+			std::atomic_signal_fence(std::memory_order_seq_cst);
+			*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
+		});
+		std::printf("[bossrush] lugar a %.2f m del de entrada: puesto en %.2f %.2f %.2f (peticion de warp del juego)\n", dist, at.xyz[0], at.xyz[1], at.xyz[2]);
+		std::fflush(stdout);
+		std::this_thread::sleep_for(1s);
+	}
+	if (e.nodead == 0) // (a level load clears it; cleared again in case this one kept the character)
+		Inv::Post([] {
+			const uint64_t chr = PlayerChr();
+			if (chr != 0) *reinterpret_cast<volatile uint32_t*>(chr + 0x580) = *reinterpret_cast<volatile uint32_t*>(chr + 0x580) & ~0x10u;
+		});
+	// 5. The rewards (the marker closed by GiveRewards), then the sandbox off: the game's next save is the restored one.
+	BR::Marker m;
+	if (BR::Read(Root(), &m) && !m.derrotados.empty()) {
+		m.diferencias  = 0; // (GiveRewards closes the marker: .hecho)
+		g_rewards_done = 0;
+		const bool posted = Inv::Post([m] {
+			GiveRewards(m);
+			g_rewards_done = 1;
+		});
+		for (int i = 0; posted && i < 100 && g_rewards_done.load() == 0; i++) std::this_thread::sleep_for(100ms);
+		if (g_rewards_done.load() == 0) { // (the marker must not stay "activo" once the saves are real again: the next start
+			                              // would put the copy of entry back over what is played after)
+			std::printf("[bossrush] AVISO: las recompensas no se dieron en 10 s; la marca se cierra igualmente\n");
+			std::fflush(stdout);
+			BR::Finish(Root());
+		}
+	} else {
+		BR::Finish(Root());
+	}
+	const bool real = Libs::SaveData::SetSandbox(false, 30000);
+	std::error_code ec;
+	fs::remove(SnapHost(), ec);
+	fs::path txt = SnapHost();
+	txt += ".txt";
+	fs::remove(txt, ec);
+	std::printf("[bossrush] de vuelta donde estabas sin cerrar el juego (%s)%s\n", why.c_str(), real ? "" : "; AVISO: los guardados siguen desviados hasta que el juego deje de guardar");
+	std::fflush(stdout);
+	{
+		std::lock_guard lock(g_m);
+		g_phase = Phase::Off;
+		g_queue.clear();
+		g_current = -1;
+		Say(std::string(I18n::T(why.c_str())) + " " + I18n::T("De vuelta donde estabas; tu partida, como antes."));
+	}
+	Notice(std::string(I18n::T(why.c_str())) + " · " + I18n::T("De vuelta donde estabas; tu partida, como antes."), 'W');
+	if (!real) std::thread([] { while (!Libs::SaveData::SetSandbox(false, 60000)) {} }).detach();
+}
+void Return(const char* why) { // =2 only (why: Spanish key)
+	Phase expected = Phase::Active;
+	if (!g_phase.compare_exchange_strong(expected, Phase::Returning)) return;
+	{
+		std::lock_guard lock(g_m);
+		g_panel        = false;
+		g_victory_at   = {};
+		g_leave_text   = std::string(I18n::T(why)) + "\n" + I18n::T("Volviendo a donde estabas...");
+		std::printf("[bossrush] vuelta: %s (%d jefe(s) derrotado(s))\n", why, g_won);
+		std::fflush(stdout);
+	}
+	Bump();
+	std::thread(ReturnWorker, std::string(why)).detach();
+}
+void End(const char* why) { // the end of a rush: =2 back in memory, =1 the copy and the game closed
+	if (Mode() == 2) Return(why);
+	else Leave(why);
 }
 
 // ---- After the return (the next start) ----
@@ -416,10 +697,13 @@ void Tick() {
 	std::vector<uint8_t>        f;
 	uint64_t                    ptr = 0;
 	const uint64_t              chr = PlayerChr();
-	if (chr != 0) dead = Rd32s(chr + 0x710) == 0 ? dead + 1 : 0;
-	if (dead >= 2) { // (HP 0 twice in a row, 0.5 s)
+	const int                   hp_floor = Mode() == 2 ? 1 : 0; // (bossrush2) =2: "no dead" keeps HP at 1: that is the defeat
+	if (Mode() == 2 && chr != 0) PostNoDead();
+	if (g_traveling.load()) dead = 0;
+	else if (chr != 0) dead = Rd32s(chr + 0x710) <= hp_floor && Rd32s(chr + 0x718) > 1 ? dead + 1 : 0;
+	if (dead >= 2) { // (twice in a row, 0.5 s)
 		dead = 0;
-		Leave("Has muerto en el Boss Rush.");
+		End(Mode() == 2 ? "Has caído en el Boss Rush." : "Has muerto en el Boss Rush.");
 		return;
 	}
 	if (const int st = NetState(); st == 3 || st == 6) {
@@ -449,7 +733,7 @@ void Tick() {
 	prev_ptr = ptr;
 	if (g_victory_at != Clock::time_point {} && now - g_victory_at > std::chrono::seconds(8)) {
 		g_victory_at = {};
-		Leave("¡Boss Rush completado!");
+		End("¡Boss Rush completado!");
 	}
 }
 
@@ -466,7 +750,7 @@ std::vector<Row> Rows() { // (g_m held)
 	const bool           have = ReadFlags(&f);
 	const Phase          p    = g_phase.load();
 	if (g_mismatch) r.push_back({3, -1, I18n::T("Restaurar la copia de antes del Boss Rush"), false});
-	if (p == Phase::Active) r.push_back({2, -1, I18n::T("Abandonar el Boss Rush (volver como estabas)"), false});
+	if (p == Phase::Active) r.push_back({2, -1, I18n::T(Mode() == 2 ? "Abandonar (volver a donde estabas)" : "Abandonar el Boss Rush (volver como estabas)"), false});
 	if (p == Phase::Off) {
 		if (Mode() == 1) r.push_back({0, -1, I18n::T("Entrar: lucha contra un jefe que aún esté vivo en tu partida"), false});
 		else r.push_back({0, -1, I18n::T("Todos los jefes derrotados, en orden"), false});
@@ -475,7 +759,7 @@ std::vector<Row> Rows() { // (g_m held)
 		const auto& b    = kBosses[i];
 		const int   dead = have ? Bit(f, b.flag) : -1;
 		std::string t    = std::string(I18n::T(b.name)) + "  ·  " + I18n::T(TierText(b.tier));
-		const bool  can  = Mode() == 2 && p == Phase::Off && dead == 1 && b.world != 0;
+		const bool  can  = Mode() == 2 && p == Phase::Off && dead >= 0 && b.world != 0; // (bossrush2) defeated or not
 		if (Mode() == 2 && dead == 0) t += std::string("  ") + I18n::T("(aún no derrotado)");
 		if (Mode() == 2 && b.world == 0) t += std::string("  ") + I18n::T("(sin viaje)");
 		r.push_back({can ? 1 : -1, i, t, !can && Mode() == 2});
@@ -495,10 +779,11 @@ bool Confirmed(int index, const char* ask) {
 }
 void Choose(const Row& row, int index) {
 	if (row.action == 0 || row.action == 1) {
-		if (Confirmed(index, "Se hará una copia de tu partida; al salir se restaura y el juego se cierra. Intro / Cruz otra vez para entrar."))
-			Enter(row.action == 1 ? row.boss : -1);
+		const char* ask = Mode() == 2 ? "Al terminar (ganes, caigas o abandones) vuelves a donde estás, sin cerrar el juego; tu partida no cambia. Intro / Cruz otra vez para entrar."
+		                              : "Se hará una copia de tu partida; al salir se restaura y el juego se cierra. Intro / Cruz otra vez para entrar.";
+		if (Confirmed(index, ask)) Enter(row.action == 1 ? row.boss : -1);
 	} else if (row.action == 2) {
-		if (Confirmed(index, "Intro / Cruz otra vez para abandonar (tu partida vuelve a como estaba).")) Leave("Boss Rush abandonado.");
+		if (Confirmed(index, "Intro / Cruz otra vez para abandonar (tu partida vuelve a como estaba).")) End("Boss Rush abandonado.");
 	} else if (row.action == 3) {
 		if (!Confirmed(index, "Intro / Cruz otra vez: se restaura la copia y el juego se cierra.")) return;
 		BR::Marker m;
@@ -551,7 +836,7 @@ void Toggle() {
 // Window thread. true: ours (the game does not get it).
 bool OnEvent(const SDL_Event& e) {
 	if (!Enabled()) return false;
-	if (g_phase.load() == Phase::Leaving && (e.type == SDL_KEYDOWN || e.type == SDL_CONTROLLERBUTTONDOWN)) return true; // (closing)
+	if (Carded() && (e.type == SDL_KEYDOWN || e.type == SDL_CONTROLLERBUTTONDOWN)) return true; // (closing / on the way back)
 	const bool online_list = Invocar::Enabled();
 	if (e.type == SDL_KEYDOWN) {
 		const auto k = e.key.keysym.sym;
@@ -607,13 +892,13 @@ bool OnEvent(const SDL_Event& e) {
 void Draw(float width, float height) {
 	if (!Enabled()) return;
 	const Phase p = g_phase.load();
-	if (!g_panel.load() && p != Phase::Leaving) return;
+	if (!g_panel.load() && !Carded()) return;
 	const float unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
 	ImFont*     f    = SoulsUi::Text();
 	const float bs = std::round(21 * unit), pad = std::round(24 * unit), tm = static_cast<float>(Anim::Now());
 	auto*       dl = ImGui::GetForegroundDrawList();
 	std::lock_guard lock(g_m);
-	if (p == Phase::Leaving) {
+	if (p == Phase::Leaving || p == Phase::Returning) {
 		const std::string t  = g_leave_text;
 		const float       w  = std::round(760 * unit);
 		const float       th = f->CalcTextSizeA(bs, FLT_MAX, w - pad * 2, t.c_str()).y;
@@ -628,7 +913,7 @@ void Draw(float width, float height) {
 	const std::string head = SoulsUi::Caps("Boss Rush");
 	ImFont*           hf   = SoulsUi::TitleFor(head);
 	const float       hs   = std::round(28 * unit), htr = std::round(hs * 0.10f);
-	std::string       sub  = Mode() == 2 ? I18n::T("Cada jefe: 1000 almas y un objeto. Tu partida se restaura al salir. (Viaje experimental)")
+	std::string       sub  = Mode() == 2 ? I18n::T("Cada jefe: 1000 almas y un objeto. Al terminar vuelves a donde estabas. (Experimental)")
 	                                     : I18n::T("Cada jefe: 1000 almas y un objeto. Tu partida se restaura al salir.");
 	if (p == Phase::Active) sub = std::string(I18n::T("En el Boss Rush · jefes derrotados: ")) + std::to_string(g_won);
 	const std::string help = I18n::T("Arriba / Abajo elegir · Intro / Cruz (A) aceptar · Esc / F3 / Círculo (B) cerrar");
