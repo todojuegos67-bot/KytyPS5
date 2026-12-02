@@ -354,8 +354,11 @@ inline void Line(std::unordered_map<uint64_t, uint64_t>* last_ram) {
 	// heap pass, KYTY_TRIM=1, could give back). KYTY_RAM_EMU_MONTON=0: not asked.
 	if (used > 0 && used < static_cast<int>(sizeof(text)) - 256) {
 		static const bool monton = [] {
+			// (heap-pico, 12-02) Off unless =1: HeapSummary holds the process heap's lock 110-124 ms (log
+			// 20261202-075336), and every thread that allocates then waits: a 130-155 ms frame every 5 s with
+			// KYTY_RAM_DIAG=1. Measured once: committed 1900 MiB, in use 1729, free 171.
 			const char* v = std::getenv("KYTY_RAM_EMU_MONTON");
-			return v == nullptr || v[0] != '0';
+			return v != nullptr && v[0] == '1';
 		}();
 		struct HeapSummaryData {
 			DWORD  cb;
