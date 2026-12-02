@@ -3602,6 +3602,8 @@ static PipelineCache* g_live_pipeline_cache = nullptr;
 // there unused. The side cache keeps what the store lacks (8 pipelines that session) for the next sessions; the main
 // file is never written over, so a PC without the store or with KYTY_DRIVER_CACHE_LAZY=0 loads it as before.
 static std::filesystem::path g_main_cache_side;
+// (ram-cache1) The table pipelines' cache left on disk the same way (KYTY_DRV_SIN_CACHE_TABLA): its side cache.
+static std::filesystem::path g_table_cache_side;
 
 void PipelineCache::ReportObjects(uint64_t id) const {
 	const auto  store    = ModuleStore::Stats();
@@ -4980,11 +4982,29 @@ void PipelineCache::InitializeDriverCache() {
 		// cargo entera (242 MB, 524 ms; el driver la copia en su RAM) y de 4391 pipelines de la sesion solo 6 salieron
 		// del driver (4385 de los binarios del almacen estatico; 39 fuera del almacen). Con el almacen de binarios
 		// abierto la cache grande se queda en disco y lo nuevo va a la cache lateral (.extra.bin), como KYTY_DRIVER_CACHE_LAZY.
+		// (ram-cache1) KYTY_DRIVER_CACHE_LAZY=0 sigue mandando: la principal se carga entera como antes.
+		const auto lazy_off_forced = [](const char* e) { return e != nullptr && std::string_view(e) == "0"; };
 		static const bool sin_cache = [] {
 			const char* v = std::getenv("KYTY_DRV_SIN_CACHE");
-			return v != nullptr && v[0] == '1'; // (11-26 limpieza) apagado por defecto
+			// (ram-cache1, 12-02) Encendido por defecto otra vez (=0 como antes), con cualquier RAM: 16 sesiones del 01-02/12
+			// (logs 082557..101710, 205314..020139) cargaron la principal entera (158-159 MiB de archivo, RAM privada
+			// +195..+201 MiB cada vez) y de 4500-7000 pipelines por sesion 0-14 no salieron del almacen ni de lo jugado
+			// ([variantes] "8 ausentes" en 15 de ellas): solo esas pueden venir de una cache del driver. Con ella en disco
+			// (log 20261125-220249) la lateral costo +11 MiB. Lo que falte se compila sin bloquear (rapido sin optimizar
+			// primero, optimizado en segundo plano) y queda en la lateral para la siguiente sesion.
+			return !(v != nullptr && v[0] == '0');
 		}();
-		const bool lazy_any = lazy_on && (warmed || sin_cache);
+#ifdef KYTY_STATIC_PRECOMPILE
+		const bool lazy_any = false; // (the precompile tool fills the main cache itself)
+		(void)lazy_on;
+		(void)sin_cache;
+		(void)lazy_off_forced;
+#else
+		// (ram-cache1) Solo NVIDIA: los datos (16 sesiones, 0-14 pipelines fuera del almacen) son de NVIDIA; en AMD los
+		// binarios jugados no se cargan (log 20261130-024829: ~970 compilados cada sesion) y la cache del driver si sirve.
+		const bool nvidia   = m_graphics.GetPhysicalDeviceProperties().vendorID == 0x10deu;
+		const bool lazy_any = (lazy_on && warmed) || (sin_cache && nvidia && !lazy_off_forced(lazy_env));
+#endif
 		const auto drv_mem_before = LocalPlatform::ProcessMemory();
 		std::error_code drv_size_error;
 		const auto      drv_main_size = std::filesystem::file_size(m_driver_cache_path, drv_size_error);
@@ -5031,7 +5051,41 @@ void PipelineCache::InitializeDriverCache() {
 	// they do not push the main cache past its limit.
 	m_table_cache_path = m_driver_cache_path;
 	m_table_cache_path.replace_extension(".table.bin");
-	m_table_cache = LoadDriverCache(m_table_cache_path, ram_limit(uint64_t {2} << 30u), m_table_cache_saved_size);
+	// (ram-cache1) KYTY_DRV_SIN_CACHE_TABLA (encendido por defecto; =0 como antes): la cache de los pipelines en modo
+	// tabla (177 MB de archivo en los logs del 01-02/12) tambien se queda en disco cuando el almacen de binarios hace los
+	// pipelines: los de modo tabla salen de el como los demas (pipelines fuera del almacen y de lo jugado: 0-14 por
+	// sesion, todos los tipos juntos) y el driver de NVIDIA copiaba el archivo entero en su RAM. Lo nuevo va a la
+	// lateral <cache>.table.extra.bin; el archivo grande nunca se sobrescribe (=0 lo vuelve a cargar tal cual).
+	{
+		static const bool sin_tabla = [] {
+			const char* v = std::getenv("KYTY_DRV_SIN_CACHE_TABLA");
+			return !(v != nullptr && v[0] == '0');
+		}();
+		const auto      mem_before = LocalPlatform::ProcessMemory();
+		std::error_code size_error;
+		const auto      table_size = std::filesystem::file_size(m_table_cache_path, size_error);
+#ifdef KYTY_STATIC_PRECOMPILE
+		const bool side = false;
+#else
+		const bool side = sin_tabla && m_static_binaries != nullptr && m_graphics.pipeline_binaries_enabled &&
+		                  m_graphics.GetPhysicalDeviceProperties().vendorID == 0x10deu; // (solo NVIDIA, como la principal)
+#endif
+		if (side) {
+			g_table_cache_side = m_table_cache_path;
+			g_table_cache_side.replace_extension(".extra.bin"); // (<cache>.table.extra.bin)
+			m_table_cache = LoadDriverCache(g_table_cache_side, ram_limit(uint64_t {2} << 30u), m_table_cache_saved_size);
+		} else {
+			m_table_cache = LoadDriverCache(m_table_cache_path, ram_limit(uint64_t {2} << 30u), m_table_cache_saved_size);
+		}
+		const auto mem_after = LocalPlatform::ProcessMemory();
+		std::printf("[drv-cache] KYTY_DRV_SIN_CACHE_TABLA=%d: cache de modo tabla %s (archivo %llu MiB); RAM privada %+lld MiB, "
+		            "en RAM %+lld MiB al cargarla (con ella cargada entera: ~su tamano o algo mas)\n",
+		            sin_tabla ? 1 : 0, side ? "dejada en disco (cache lateral .table.extra.bin)" : "cargada",
+		            size_error ? 0ull : static_cast<unsigned long long>(table_size >> 20u),
+		            (static_cast<long long>(mem_after.private_bytes) - static_cast<long long>(mem_before.private_bytes)) >> 20,
+		            (static_cast<long long>(mem_after.working_set) - static_cast<long long>(mem_before.working_set)) >> 20);
+		std::fflush(stdout);
+	}
 	if (m_table_cache == nullptr) return;
 	m_table_cache_saver = std::jthread([this, store_sized = store](std::stop_token stop) {
 		LocalPlatform::SetThreadName("Kyty.TableCache");
@@ -5194,7 +5248,9 @@ bool PipelineCache::SaveDriverCache(vk::PipelineCache cache, const std::filesyst
                                     size_t& saved_size) {
 	// (ramemu1) The main cache left on disk: what this session compiled goes to the side cache, never over it.
 	const std::filesystem::path& file_path =
-	    (cache == m_driver_cache && !g_main_cache_side.empty()) ? g_main_cache_side : requested_path;
+	    (cache == m_driver_cache && !g_main_cache_side.empty())  ? g_main_cache_side
+	    : (cache == m_table_cache && !g_table_cache_side.empty()) ? g_table_cache_side // (ram-cache1)
+	                                                              : requested_path;
 	size_t               size = 0;
 	vk::Result           result;
 	std::vector<uint8_t> payload;
