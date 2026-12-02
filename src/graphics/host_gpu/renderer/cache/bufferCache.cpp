@@ -14,6 +14,9 @@
 #include "native-resource-state.h"
 #include "async-upload.h"
 #include "local/tiron7.h" // (tiron7: KYTY_TIRON7)
+#include "local/aplicar-reves.h" // (aplicar-reves: KYTY_APLICAR_REVES / _AB)
+
+#include <optional>
 #include "raiz.h" // (raiz2: KYTY_RAIZ)
 #include "parpadeo7.h" // (parpadeo7: KYTY_PARPADEO7)
 #include "local/juego3.h" // (juego3, KYTY_JUEGO3)
@@ -3457,6 +3460,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 				ReadMemoryOnGpu(vaddr, size, is_write);
 			}
 		});
+		std::optional<AplicarReves::Tramo> tramo; // (aplicar-reves: hasta el return, el ultimo ApplyDeferredReleases incluido)
 		if (request) {
 			CopyGuestReadback(request);
 			gpu.SendCommandSync([this, request, vaddr, size, is_write] {
@@ -3474,7 +3478,15 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 					for (uint64_t at = page.address & ~uint64_t {0xfff}; at < page.address + page.size; at += 0x1000)
 						(FaltasReciclado::PageDead(at) ? FaltasReciclado::g_win_dead : FaltasReciclado::g_win_live)
 						    .fetch_add(1, std::memory_order_relaxed);
-			for (const auto& page: request->pages) PageManager::ApplyDeferredReleases(page.address, page.size);
+			// (aplicar-reves, KYTY_APLICAR_REVES / _AB) Encendido: de atras hacia delante (los rangos al reves y, dentro,
+			// los granulos al reves: PageManager::ApplyDeferredRange); el hilo de liberacion va hacia delante con los mismos.
+			tramo.emplace();
+			if (tramo->modo != 0) {
+				for (auto it = request->pages.rbegin(); it != request->pages.rend(); ++it)
+					PageManager::ApplyDeferredReleases(it->address, it->size);
+			} else {
+				for (const auto& page: request->pages) PageManager::ApplyDeferredReleases(page.address, page.size);
+			}
 			if (r0 != 0) FaltasReciclado::g_rb_release.fetch_add(__rdtsc() - r0, std::memory_order_relaxed);
 		}
 		const uint64_t r1 = FaltasReciclado::t_medir ? __rdtsc() : 0; // (sync3)
