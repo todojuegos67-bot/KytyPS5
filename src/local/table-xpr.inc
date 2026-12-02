@@ -40,7 +40,47 @@ struct RenderExecutor::TableVariant {
 	uint64_t                                                                       hwrt_ps    = 0;
 	bool                                                                           hwrt_scene = false;
 	vk::ShaderModule                                                               hwrt_ps_module = nullptr; // (hwrt3: material)
+	// (store-reintento, KYTY_STORE_REINTENTO) While `pipeline` is null (a worker compiles it): asks for it again with the
+	// store's draw state and the registers of a draw of this same state (as hwrt_make), so the pair's next draw takes
+	// it once compiled instead of a second whole store (its normal-path draw and body, ~44 us, and a store slot of the
+	// frame's budget: 1035 of 1908 stores at the world entry, log 20261202-065711-495). Dropped once it gave one.
+	std::shared_ptr<std::function<const PipelineCache::Pipeline*(CommandBuffer&)>> retry;
+	uint32_t                                                                       retries = 0;
 };
+
+// (store-reintento) KYTY_STORE_REINTENTO=0 turns it off (on by default); a [store-reintento] line every 5 s while used.
+namespace StoreReintento {
+inline bool On() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_STORE_REINTENTO");
+		const bool  is    = value == nullptr || *value == '\0' || std::string_view(value) != "0";
+		std::printf("[store-reintento] %s (KYTY_STORE_REINTENTO=%s): un pipeline de tabla que compilaba un worker se %s\n",
+		            is ? "ON" : "off", is ? "1" : "0",
+		            is ? "pide otra vez al estar listo (sin repetir el store entero)" : "consigue repitiendo el store entero, como antes");
+		std::fflush(stdout);
+		return is;
+	}();
+	return on;
+}
+inline constexpr uint32_t MaxRetries = 8; // (a pipeline that never comes: the whole store as before)
+inline std::atomic<uint64_t> g_ready {0}, g_compiling {0}, g_given_up {0};
+inline void Line() {
+	static int64_t  last_ns = 0;
+	static uint64_t last[3] = {};
+	const auto      now     = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch()).count();
+	if (last_ns != 0 && now - last_ns < 5000000000LL) return;
+	const uint64_t cur[3] = {g_ready.load(std::memory_order_relaxed), g_compiling.load(std::memory_order_relaxed),
+	                         g_given_up.load(std::memory_order_relaxed)};
+	if (last_ns != 0)
+		std::printf("[store-reintento] 5 s: pipelines de tabla recogidos sin store %llu (stores enteros evitados), aun "
+		            "compilando %llu, abandonados (store entero como antes) %llu\n",
+		            static_cast<unsigned long long>(cur[0] - last[0]), static_cast<unsigned long long>(cur[1] - last[1]),
+		            static_cast<unsigned long long>(cur[2] - last[2]));
+	for (int i = 0; i < 3; ++i) last[i] = cur[i];
+	last_ns = now;
+}
+} // namespace StoreReintento
 
 // Words a draw writes whole after resizing (TableEvaluate's T#/S# words): resize leaves the new ones uninitialized. (With
 // std::allocator it zeroed them first, a memset call per draw: TableEvaluate 7.1 -> 6.8% of the GPU thread at Latria.)
@@ -737,6 +777,17 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 			variant->pipeline       = pipeline;
 			variant->mapping        = mapping;
 			variant->fetch_embedded = st.vs_input_info.fetch_embedded;
+			// (store-reintento) Asked for again once compiled (TableTry), not by a second store.
+			variant->retries = 0;
+			if (pipeline == nullptr && StoreReintento::On())
+				variant->retry = std::make_shared<std::function<const PipelineCache::Pipeline*(CommandBuffer&)>>(
+				    [this, s = st, topology = seed->topology, restart = seed->restart](CommandBuffer& command) {
+					    return static_cast<const PipelineCache::Pipeline*>(m_context.GetPipelineCache().TryCreateGraphicsPipeline(
+					        std::span<const RenderColorInfo> {s.color_info, s.color_count}, s.depth_info, s.vs_input_info, command,
+					        s.ps_active ? &s.ps_input_info : nullptr, topology, restart, s.programs.vertex, s.programs.pixel, true));
+				    });
+			else
+				variant->retry.reset();
 		}
 		if (pixel != nullptr && FrameGen::RtWaterIsWaterPs(pixel->shader_hash) && st.color_count >= 1)
 			FrameGen::RtWaterNoteState(vertex->shader_hash, pixel->shader_hash, st.color_count,
@@ -849,6 +900,28 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 	if (variant != pair.variants.end() && pair.variant_hint != static_cast<uint32_t>(variant - pair.variants.begin()))
 		pair.variant_hint = static_cast<uint32_t>(variant - pair.variants.begin()); // (tej-lagmedida: solo si cambia)
 	if (variant != pair.variants.end() && variant->refused) return Spec::Refuse("table: variant refused"), TableResult::Native;
+	// (store-reintento) The variant's pipeline a worker compiled after the store: asked for again (no second store).
+	if (variant != pair.variants.end() && variant->pipeline == nullptr && variant->retry && pair.programs[0] != nullptr &&
+	    Role() == 0 && Spec::Current() == nullptr) {
+		if (pair.waiting && !pair.waiting->load(std::memory_order_acquire))
+			return LiveCounters::Add(LiveCounters::TableStoreVariant), request_store(); // (still compiling: waits)
+		StoreReintento::Line();
+		auto&       pipelines = m_context.GetPipelineCache();
+		const auto* pipeline  = (*variant->retry)(buffer);
+		const auto  write     = CatalogWrite();
+		if (pipeline != nullptr) {
+			variant->pipeline = pipeline;
+			variant->retry.reset();
+			pair.waiting.reset();
+			StoreReintento::g_ready.fetch_add(1, std::memory_order_relaxed);
+		} else if (++variant->retries >= StoreReintento::MaxRetries) {
+			variant->retry.reset(); // (the whole store, as before)
+			StoreReintento::g_given_up.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			pair.waiting = pipelines.PipelineWaiting();
+			StoreReintento::g_compiling.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 	if (pair.programs[0] == nullptr || variant == pair.variants.end() || variant->pipeline == nullptr)
 		return LiveCounters::Add(LiveCounters::TableStoreVariant), request_store();
 	// The draw state (TableStore captures it).
@@ -4071,6 +4144,18 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 		variant->pipeline       = pipeline;
 		variant->mapping        = mapping;
 		variant->fetch_embedded = table_state.vs_input_info.fetch_embedded;
+		// (store-reintento) Asked for again once compiled (TableTry), not by a second store.
+		variant->retries = 0;
+		if (pipeline == nullptr && StoreReintento::On())
+			variant->retry = std::make_shared<std::function<const PipelineCache::Pipeline*(CommandBuffer&)>>(
+			    [this, s = table_state, topology, primitive_restart_enable](CommandBuffer& command) {
+				    return static_cast<const PipelineCache::Pipeline*>(m_context.GetPipelineCache().TryCreateGraphicsPipeline(
+				        std::span<const RenderColorInfo> {s.color_info, s.color_count}, s.depth_info, s.vs_input_info, command,
+				        s.ps_active ? &s.ps_input_info : nullptr, topology, primitive_restart_enable, s.programs.vertex,
+				        s.programs.pixel, true));
+			    });
+		else
+			variant->retry.reset();
 	}
 	// KYTY_HWRT (local/hwrt-scene.h): a G-buffer draw state (>= 3 colour targets, a single-layer depth target >= 1280 px
 	// wide it writes, a triangle list) gets the capturing variant of its pipeline too, compiled by a worker.
