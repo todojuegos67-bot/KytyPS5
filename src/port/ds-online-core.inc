@@ -1125,6 +1125,18 @@ struct Server {
 		for (const auto& [sid, why]: end) RondaFin(sid, why);
 	}
 	std::map<std::string, std::string>     inv_sala;      // (invocar6) name -> randomizer sala ("" without it)
+	// (rando-visita) name -> its randomizer world "<seed>|<difficulty>|<worlds 0/1>" ("" without it), and whether its
+	// game can take another player's world live (randomizer online in mezcla: local/rando-msb.h AdoptaOn). A guest that
+	// can enters any host's world with the host's randomizer (or the original world); older clients: the same sala only.
+	std::map<std::string, std::string>     inv_mundo;
+	std::map<std::string, bool>            inv_adopta;
+	bool PuedeEntrar(const std::string& guest, const std::string& host) { return inv_sala[guest] == inv_sala[host] || inv_adopta[guest]; }
+	std::string NoPuedeEntrar(const std::string& guest, const std::string& host, bool i_am_guest) {
+		if (!inv_sala[host].empty() && inv_sala[guest].empty())
+			return i_am_guest ? "ese mundo tiene randomizer: activa el randomizer en tu lanzador (cualquier semilla) para entrar"
+			                  : "ese jugador no tiene el randomizer: para entrar en tu mundo debe activarlo en su lanzador (cualquier semilla)";
+		return "ese jugador tiene otro randomizer (otra sala)";
+	}
 	// (grupo2) name -> group password (the game's Network > Password; "todojuegos67", the public one, when off): F3
 	// lists and invites only players of the same group (and the same sala).
 	std::map<std::string, std::string>     inv_grupo;
@@ -1151,6 +1163,8 @@ struct Server {
 		const double now = Now();
 		inv_seen[name]   = now;
 		inv_sala[name]   = p.Get("sala") ? p.Get("sala")->AsStr() : std::string(); // (invocar6) randomizer world
+		inv_mundo[name]  = p.Get("sala_mundo") ? p.Get("sala_mundo")->AsStr() : std::string(); // (rando-visita)
+		inv_adopta[name] = p.Get("adopta") != nullptr && p.Get("adopta")->t == J::T::Bool && p.Get("adopta")->b;
 		if (const J* g = p.Get("grupo"); g != nullptr && !g->AsStr().empty()) inv_grupo[name] = g->AsStr(); // (grupo2)
 		else if (inv_grupo.count(name) == 0) inv_grupo[name] = "todojuegos67";
 		if (const J* acc = psn.accounts.Get(name)) {
@@ -1177,8 +1191,9 @@ struct Server {
 			if (s == inv_seen.end() || now - s->second > kInvEnJuego) {
 				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador no esta en el juego ahora")); *status = 409; return out;
 			}
-			if (inv_sala[to] != inv_sala[name]) {
-				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador tiene otro randomizer (otra sala)")); *status = 409; return out;
+			// (rando-visita) co-op: |to| enters my world; duel: I enter |to|'s world (the guest may take the host's world).
+			if (const bool duelo_v = id == "invasion"; duelo_v ? !PuedeEntrar(name, to) : !PuedeEntrar(to, name)) {
+				out.Set("ok", J::Bool(false)); out.Set("error", J::Str(duelo_v ? NoPuedeEntrar(name, to, true) : NoPuedeEntrar(to, name, false))); *status = 409; return out;
 			}
 			if (inv_grupo[to] != inv_grupo[name]) { // (grupo2)
 				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador usa otra contrasena de grupo")); *status = 409; return out;
@@ -1322,6 +1337,10 @@ struct Server {
 				const J* ga = psn.accounts.Get(name);
 				const J* ha = psn.accounts.Get(it->second.de);
 				if (it->second.duelo) r.Set("invasion", J::Bool(true));
+				if (yes && it->second.duelo) { // (rando-visita) the challenger enters my world: my randomizer world and sala key
+					r.Set("sala_mundo", J::Str(inv_mundo[name]));
+					r.Set("sala_clave", J::Str(inv_sala[name]));
+				}
 				if (yes && it->second.duelo && ga != nullptr && ha != nullptr) { // (duelo1) reversed: the challenger's red sign
 					const std::string host = ga->Get("accountId")->AsStr(), red = ha->Get("accountId")->AsStr(); // goes to the acceptor
 					inv_activa[red] = {host, now};
@@ -1349,13 +1368,17 @@ struct Server {
 		}
 		J on = J::Arr();
 		for (const auto& [n, t]: inv_seen)
-			if (n != name && now - t < kInvEnJuego && inv_sala[n] == inv_sala[name] && inv_grupo[n] == inv_grupo[name]) on.Push(J::Str(n)); // (grupo2)
+			if (n != name && now - t < kInvEnJuego && (PuedeEntrar(n, name) || PuedeEntrar(name, n)) && inv_grupo[n] == inv_grupo[name]) on.Push(J::Str(n)); // (grupo2) (rando-visita)
 		J mine_in = J::Arr();
 		for (const auto& [k, v]: inv)
 			if (v.a == name) {
 				J e = J::Obj();
 				e.Set("id", J::Str(k)); e.Set("de", J::Str(v.de)); e.Set("t", J::Int(static_cast<long long>(v.t)));
 				if (v.duelo) e.Set("invasion", J::Bool(true)); // (duelo1)
+				else { // (rando-visita) co-op: I enter the inviter's world
+					e.Set("sala_mundo", J::Str(inv_mundo[v.de]));
+					e.Set("sala_clave", J::Str(inv_sala[v.de]));
+				}
 				mine_in.Push(e);
 			}
 		J answers = J::Arr();

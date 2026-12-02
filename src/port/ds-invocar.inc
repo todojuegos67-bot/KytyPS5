@@ -58,6 +58,8 @@ std::atomic<bool>     g_need_spot {false};                 // (invocar7) host: s
 std::chrono::steady_clock::time_point g_sign_since {};     // (invocar7) guest: when the invisible sign went down
 bool                  g_sign_check = false;
 std::deque<std::pair<std::string, std::string>> g_notices; // (invocar7) who, text: shown by Draw (g_m)
+std::atomic<bool> g_sala_visit {false}; // (rando-visita) the host's sala key is in use (libs/network.cpp SetSalaVisit)
+void              EndSalaVisit(const char* why);
 std::deque<std::pair<std::string, std::chrono::steady_clock::time_point>> g_to_summon; // host: guests' accountIds (g_m)
 std::string           g_join_host;                         // guest: who I accepted (for the countdown text)
 std::string           g_dest;                              // (invocar11) guest: the host's spot "x,y,z" (server, "destino"), g_m
@@ -376,6 +378,15 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 			}
 			last_st = st;
 		}
+		{ // (rando-visita) back to my own sala key when the visit's session is over (guest 4/6/7 -> 0)
+			static bool visit_in = false;
+			if (!g_sala_visit.load()) visit_in = false;
+			else if (st != 0 && st != 3) visit_in = true;
+			else if (visit_in && st == 0) {
+				visit_in = false;
+				EndSalaVisit("sesion del invitado cerrada");
+			}
+		}
 		{ // (duelo2) my death in a duel
 			static bool was_in = false, dead_sent = false;
 			const bool  in_session = st == 3 || st == 6;
@@ -480,6 +491,8 @@ void GameThreadTick() { // (Libs::Network::Online::SetGameThreadHook) the game's
 				// 0); else this player could never host: its own sign stops its getSummonSigns (@0x65fac0)
 				reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t)>(kEb + 0x679970)(lv2);
 				std::printf("[invocar] en 90 s %s no te ha invocado: senal invisible retirada\n", g_join_host.c_str());
+				RandoMsb::ClearVisit("no te ha invocado en 90 s"); // (rando-visita)
+				EndSalaVisit("no te ha invocado en 90 s");
 				g_in_duel = false; // (duelo2)
 				g_notices.push_back({g_join_host, I18n::T("No ha podido invocarte en 90 s")});
 			} else {
@@ -544,12 +557,54 @@ void Queue(const char* op, const std::string& arg, bool yes) { // (g_m held)
 	g_ops.push_back({op, arg, yes ? "1" : "0"});
 }
 
+// (rando-visita) Entering |host|'s world: its randomizer world "<seed>|<difficulty>|<worlds>" ("" = none) goes to
+// local/rando-msb.h, which serves it at the load the game makes on joining and serves mine again when I come back.
+void VisitHost(const std::string& host, const std::string& world, bool known, const std::string& key) {
+	if (!known) return; // an older server: same sala only, my own world is the host's
+	if (!RandoMsb::VisitReady()) {
+		if (!world.empty()) std::printf("[invocar] %s tiene randomizer y tu partida no puede usarlo en vivo (sin randomizer online)\n", host.c_str());
+		return;
+	}
+	const char* mine = std::getenv("KYTY_DS_SALA_MUNDO");
+	if (mine != nullptr && world == mine) {
+		std::printf("[rando] %s tiene tu mismo randomizer (%s): nada que cambiar\n", host.c_str(), mine);
+		std::fflush(stdout);
+		return;
+	}
+	std::string seed;
+	int         diff  = 2;
+	bool        cross = false;
+	if (!world.empty()) {
+		const auto a = world.find('|'), b = a == std::string::npos ? a : world.find('|', a + 1);
+		if (a == std::string::npos || b == std::string::npos) {
+			std::printf("[rando] mundo de %s no reconocido (%s): sigues con el tuyo\n", host.c_str(), world.c_str());
+			std::fflush(stdout);
+			return;
+		}
+		seed  = world.substr(0, a);
+		diff  = std::atoi(world.substr(a + 1, b - a - 1).c_str());
+		cross = world.substr(b + 1) == "1";
+	}
+	RandoMsb::SetVisit(host, seed, diff, cross);
+	// The game's own matching (signs, session) goes by block XOR sala key: the guest's sign must be in the host's blocks.
+	Libs::Network::Online::SetSalaVisit(true, key.empty() ? 0u : static_cast<uint32_t>(std::strtoul(key.c_str(), nullptr, 16)));
+	g_sala_visit = true;
+}
+void EndSalaVisit(const char* why) { // (rando-visita)
+	if (!g_sala_visit.exchange(false)) return;
+	Libs::Network::Online::SetSalaVisit(false, 0);
+	std::printf("[rando] visita terminada (%s): tu sala y tu randomizer\n", why);
+	std::fflush(stdout);
+}
+
 // The worker: one call every 2 s ("lista"), or at once for an invitation / an answer.
 void Start() {
 	if (!Enabled() || g_started.exchange(true)) return;
 	const std::string name = g_saved.online_name, pass = g_saved.online_password;
 	std::printf("[invocar] activo (KYTY_INVOCAR=1): F3 lista de jugadores en el juego, cuenta %s\n", name.c_str());
 	Libs::Network::Online::SetGameThreadHook(&GameThreadTick); // (invocar6)
+	On::SetRandoAdopta(RandoMsb::VisitReady()); // (rando-visita)
+	if (RandoMsb::VisitReady()) std::printf("[rando] online: puedes entrar en mundos con otro randomizer o sin el (se usa el del anfitrion mientras estas alli)\n");
 	SoulsUi::Bell::Prepare(); // (souls-ui) the countdown's bells made now, on a worker thread (never at the countdown)
 	std::fflush(stdout);
 	std::thread([name, pass] {
@@ -635,6 +690,7 @@ void Start() {
 						if (a.id == g_sent_id) g_sent_id.clear(), g_sent_to.clear();
 						if (a.yes) g_panel = false; // (f3-cierra1) accepted: the summon / duel starts with the list closed
 						if (a.yes && a.invasion) { // (duelo1) I am the red: 5 s, then my red sign for that host
+							VisitHost(a.who, a.world, a.world_known, a.world_key); // (rando-visita)
 							g_join_host   = a.who;
 							g_dest.clear();
 							g_sign_type   = 1;
@@ -698,6 +754,7 @@ void Answer(bool yes) { // (g_m held)
 	if (yes) { // (invocar6) 5, 4, 3, 2, 1 on screen; then the invisible sign (the game thread), then the host's fog
 		g_sign_type   = 2;
 		g_in_duel     = false; // (duelo2) a co-op summon
+		VisitHost(i.from, i.world, i.world_known, i.world_key); // (rando-visita)
 		g_join_host   = i.from;
 		g_dest.clear(); // (destino1) a spot from an earlier summon is not this host's
 		g_count_start = std::chrono::steady_clock::now();
@@ -1133,6 +1190,15 @@ void Draw(float width, float height) {
 			g_notices.pop_front();
 			std::lock_guard tl(ChatUi::g_cm);
 			ChatUi::Toast(n.first, n.second, false);
+		}
+		std::string note; // (rando-visita) whose randomizer this world uses (local/rando-msb.h GuestLoad)
+		while (RandoMsb::PopVisitNote(&note)) {
+			const std::string who = note.substr(1);
+			std::lock_guard tl(ChatUi::g_cm);
+			if (note[0] == 'h') ChatUi::Toast(who, std::string(I18n::T("Usando el randomizer de ")) + who, true);
+			else if (note[0] == 'n') ChatUi::Toast(who, I18n::T("Mundo sin randomizer: enemigos originales"), true);
+			else if (note[0] == 'f') ChatUi::Toast(who, I18n::T("Su randomizer no cabe en tu partida: ves el tuyo"), false);
+			else ChatUi::Toast("Randomizer", I18n::T("De vuelta en tu mundo: tu randomizer"), true);
 		}
 	}
 	// (souls-ui) When the list / the notice appeared (their entrance), by real time.
