@@ -10371,6 +10371,9 @@ void LoadHistory() {
 }
 
 void Toast(const std::string& title, const std::string& body, bool friend_on) { // (g_cm held)
+	// (voz3) The same notice again (Chat de voz: V pressed several times): it replaces the old card, at the top, instead of
+	// a column of cards.
+	for (auto it = g_toasts.begin(); it != g_toasts.end();) it = it->title == title ? g_toasts.erase(it) : it + 1;
 	g_toasts.push_back({title, body.size() > 140 ? body.substr(0, 137) + "..." : body, friend_on, Anim::Now()});
 	while (g_toasts.size() > 3) g_toasts.pop_front();
 	Chime(friend_on);
@@ -10465,10 +10468,19 @@ bool ToastActive() {
 // text in Palatino.
 void DrawToasts(float width, float height) {
 	std::vector<ToastItem> list;
+	bool                   expired = false;
 	{
+		// (voz3) Expired cards leave here too: WantsOverlay() stops at the first true (the F3 list, the metrics), so
+		// ToastActive() may not run, and an old card, invisible, kept its place and pushed the new ones down.
 		std::lock_guard lock(g_cm);
+		const double    now = Anim::Now();
+		while (!g_toasts.empty() && g_toasts.front().at + kToastSeconds < now) {
+			g_toasts.pop_front();
+			expired = true;
+		}
 		list.assign(g_toasts.begin(), g_toasts.end());
 	}
+	if (expired) Bump(); // (one more frame without it)
 	if (list.empty()) return;
 	const float  unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
 	const float  ts   = std::round(23 * unit), bs = std::round(21 * unit), pad = std::round(18 * unit), w = std::round(470 * unit);
