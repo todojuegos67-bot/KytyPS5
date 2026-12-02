@@ -40,6 +40,7 @@
 #include "soft-release.h"
 #include "ram-guard.h"
 #include "vram-drv.h" // (VRAM-DRV: vkAllocateMemory por categoria)
+#include "gpu-salud.h" // (gpu-salud: fallos de vkAllocateMemory en el log)
 #include "vram-store.h" // (mem1 etapa 2: the store's video memory added to the caches' cap)
 #include "vram-recursos.h" // (RECURSOS-JUSTOS)
 #include "gestor-memoria.h" // (GESTOR-MEM) arbitro unico de RAM y VRAM
@@ -189,6 +190,11 @@ VKAPI_ATTR VkResult VKAPI_CALL TaggedAllocateMemory(VkDevice device, const VkMem
 		serial.unlock();
 		if (tags) LocalPlatform::MemoryTagAdd(entry.tag, entry.requested, entry.committed);
 		VramDrv::Add(cat, local, entry.requested, 1);
+	} else if (result != VK_SUCCESS && info != nullptr) { // (gpu-salud) el driver no dio la memoria
+		const bool vram = info->memoryTypeIndex < g_memory_properties.memoryTypeCount &&
+		                  (g_memory_properties.memoryTypes[info->memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+		GpuSalud::FalloAsignacion(static_cast<int>(result), info->allocationSize, vram,
+		                          g_tag_ballast.load() ? VramDrv::CatLastre : VramDrv::t_cat, info->memoryTypeIndex);
 	}
 	return result;
 }
