@@ -896,6 +896,9 @@ struct FaPage {
 	std::atomic<uint64_t> key {0}, value {0};
 };
 FaPage* g_fa_pages = nullptr; // (new[] at Install, never freed)
+// (ram9) Keys the table holds (one add per new key, never per reservation): the [reservas-frame] line every 60 s says
+// how much of its 32 MiB (2M slots, zeroed at Install) the game's frame pages use, to size it by data.
+std::atomic<uint64_t> g_fa_keys {0};
 // The allocator objects seen (index 1...; 0 none).
 constexpr size_t      FaAllocators = 48;
 std::atomic<uint64_t> g_fa_allocators[FaAllocators] {};
@@ -913,7 +916,10 @@ void FaNotePage(uint64_t page, uint64_t value) noexcept {
 	size_t         i   = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 43u) % FaPageSlots;
 	for (size_t probe = 0; probe < 64; ++probe, i = (i + 1) % FaPageSlots) {
 		uint64_t current = g_fa_pages[i].key.load(std::memory_order_relaxed);
-		if (current == 0 && g_fa_pages[i].key.compare_exchange_strong(current, key, std::memory_order_relaxed)) current = key;
+		if (current == 0 && g_fa_pages[i].key.compare_exchange_strong(current, key, std::memory_order_relaxed)) {
+			current = key;
+			g_fa_keys.fetch_add(1, std::memory_order_relaxed);
+		}
 		if (current == key) {
 			// (The newest reservation stays: two threads never reserve in one page at once but for the shared cursor.)
 			uint64_t old = g_fa_pages[i].value.load(std::memory_order_relaxed);
@@ -940,7 +946,10 @@ void FaNotePageCached(uint64_t page, uint64_t value) noexcept {
 		size_t         i   = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 43u) % FaPageSlots;
 		for (size_t probe = 0; probe < 64; ++probe, i = (i + 1) % FaPageSlots) {
 			uint64_t current = g_fa_pages[i].key.load(std::memory_order_relaxed);
-			if (current == 0 && g_fa_pages[i].key.compare_exchange_strong(current, key, std::memory_order_relaxed)) current = key;
+			if (current == 0 && g_fa_pages[i].key.compare_exchange_strong(current, key, std::memory_order_relaxed)) {
+				current = key;
+				g_fa_keys.fetch_add(1, std::memory_order_relaxed);
+			}
 			if (current == key) {
 				slot = &g_fa_pages[i];
 				break;
@@ -3404,6 +3413,14 @@ void Thread() {
 			if (g_frame_audit.load(std::memory_order_relaxed)) PrintFrameAuditLine(totals, seconds, "ACUMULADO ", true);
 			if (FrameOn()) PrintFrameLine(totals, seconds, "ACUMULADO ", true);
 			if (g_verify.load(std::memory_order_relaxed)) PrintVerifyLine(totals, seconds, "ACUMULADO ", true);
+			if (g_fa_pages != nullptr) { // (ram9)
+				const uint64_t keys = g_fa_keys.load(std::memory_order_relaxed);
+				std::printf("[reservas-frame] %.0f s: tabla de paginas de las reservas de frame (TaggedFrameAllocator, gancho "
+				            "eboot+0x811f60; la usan la politica de vecinos y la de frame en cada falta): %llu paginas de %zu huecos "
+				            "(%.1f %%), %zu MiB fijos; una tabla a su medida (carga 50 %%) ocuparia ~%.1f MiB\n",
+				            seconds, static_cast<unsigned long long>(keys), FaPageSlots, 100.0 * double(keys) / double(FaPageSlots),
+				            FaPageSlots * sizeof(FaPage) >> 20u, double(keys) * 2.0 * sizeof(FaPage) / 1048576.0);
+			}
 			if (SplitOn()) { // (anuncio1)
 				uint64_t announce_now[AnnounceCounterCount];
 				AnnounceSnapshot(announce_now);

@@ -14,10 +14,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <bit>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -64,6 +68,7 @@ struct LinearSrtPlan {
 #if defined(__x86_64__) || defined(_M_X64)
 	std::unique_ptr<Xbyak::CodeGenerator> code;
 #endif
+	uint32_t code_size = 0; // (srt-compartir: bytes of its generated code, for the [srt-compartir] line)
 
 	// Keep exact scalar bounds and retain ordered scalar fallback on a rejected span.
 	static bool ReadAddress(const Node* node, const uint64_t* values, uint64_t& address) {
@@ -128,6 +133,143 @@ struct LinearSrtCompactStats {
 			return value == nullptr || value[0] != '0';
 		}();
 		return on;
+	}
+};
+
+// (srt-compartir) Identical linear plans shared between programs. ~20K plans live all session (one per program, more for
+// control-flow variants) and many programs (particle emitters: ~9.5K cooked variants) read their resources the same
+// way. A plan is a pure function of what is compared here (nodes, descriptor/flat words, sources, clean slots, sizes,
+// active sources, active count, add_carry; its read groups and code are made from its nodes alone), and it is
+// immutable once built: an equal plan already alive is used whole (its nodes, whose addresses its code holds, and its
+// code), never rebuilt. Checked at build only (hash, then every field compared: a hash collision is a miss); nothing
+// changes per draw. KYTY_SRT_COMPARTIR (default 1; =0 builds every plan as before and only counts the duplicates).
+struct LinearSrtShare {
+	static bool On() {
+		static const bool on = [] {
+			const char* value = std::getenv("KYTY_SRT_COMPARTIR");
+			return value == nullptr || value[0] != '0';
+		}();
+		return on;
+	}
+	static uint64_t Hash(const LinearSrtPlan& plan) {
+		uint64_t   hash = 14695981039346656037ull;
+		const auto mix  = [&](uint64_t value) { hash = (hash ^ value) * 1099511628211ull; hash ^= hash >> 29; };
+		mix(plan.nodes.size());
+		for (const auto& n: plan.nodes) {
+			mix(n.immediate);
+			mix(uint64_t(uint32_t(n.op)) | uint64_t(n.kind) << 32 | uint64_t(n.clean) << 40);
+			mix(uint64_t(n.args[0]) | uint64_t(n.args[1]) << 16 | uint64_t(n.args[2]) << 32 | uint64_t(n.args[3]) << 48);
+			mix(n.args[4]);
+		}
+		const auto words = [&](const auto& v) {
+			mix(v.size());
+			for (const auto x: v) mix(x);
+		};
+		words(plan.descriptor_words);
+		words(plan.flat_words);
+		words(plan.sources);
+		words(plan.clean_slots);
+		words(plan.descriptor_sizes);
+		words(plan.active_sources);
+		mix(plan.active_count);
+		mix(plan.add_carry);
+		return hash;
+	}
+	static bool Same(const LinearSrtPlan& a, const LinearSrtPlan& b) {
+		if (a.nodes.size() != b.nodes.size() || a.active_count != b.active_count || a.add_carry != b.add_carry ||
+		    a.descriptor_words != b.descriptor_words || a.flat_words != b.flat_words || a.sources != b.sources ||
+		    a.clean_slots != b.clean_slots || a.descriptor_sizes != b.descriptor_sizes ||
+		    a.active_sources != b.active_sources || !a.control_variants.empty() || !b.control_variants.empty() ||
+		    a.single_condition || b.single_condition)
+			return false;
+		for (size_t i = 0; i < a.nodes.size(); ++i) {
+			const auto &x = a.nodes[i], &y = b.nodes[i];
+			if (x.immediate != y.immediate || x.op != y.op || x.args != y.args || x.kind != y.kind || x.clean != y.clean)
+				return false;
+		}
+		return true;
+	}
+	// What a plan holds (heap: the object and its vectors) and its code (executable arena).
+	static uint64_t HeapBytes(const LinearSrtPlan& p) {
+		return sizeof(LinearSrtPlan) + 16 + p.nodes.capacity() * sizeof(LinearSrtPlan::Node) +
+		       p.read_groups.capacity() * sizeof(LinearSrtPlan::ReadGroup) +
+		       (p.descriptor_words.capacity() + p.flat_words.capacity() + p.sources.capacity()) * 4u +
+		       p.clean_slots.capacity() + p.descriptor_sizes.capacity() + p.active_sources.capacity();
+	}
+	struct Registry {
+		std::mutex                                                              mutex;
+		std::unordered_multimap<uint64_t, std::weak_ptr<const LinearSrtPlan>> plans;
+		std::atomic<uint64_t> lookups {0}, hits {0}, kept {0}, heap_saved {0}, code_saved {0}, nodes_saved {0};
+	};
+	static Registry& Get() {
+		static auto* registry = new Registry; // (never destroyed: plans may outlive static destruction)
+		return *registry;
+	}
+	// An alive plan equal to `candidate` (counted even with the switch off; then null is returned and it is built).
+	static std::shared_ptr<const LinearSrtPlan> Find(const LinearSrtPlan& candidate, uint64_t hash) {
+		auto& r = Get();
+		r.lookups.fetch_add(1, std::memory_order_relaxed);
+		std::shared_ptr<const LinearSrtPlan> found;
+		{
+			std::lock_guard lock(r.mutex);
+			auto [it, end] = r.plans.equal_range(hash);
+			while (it != end) {
+				auto alive = it->second.lock();
+				if (!alive) {
+					it = r.plans.erase(it);
+					continue;
+				}
+				if (Same(*alive, candidate)) {
+					found = std::move(alive);
+					break;
+				}
+				++it;
+			}
+		}
+		if (!found) return {};
+		r.hits.fetch_add(1, std::memory_order_relaxed);
+		r.heap_saved.fetch_add(HeapBytes(*found), std::memory_order_relaxed);
+		r.code_saved.fetch_add(found->code_size, std::memory_order_relaxed);
+		r.nodes_saved.fetch_add(found->nodes.size(), std::memory_order_relaxed);
+		Report();
+		if (!On()) return {};
+		return found;
+	}
+	// A plan just built (its code made, AOT prepared): kept for later equal plans; an equal one another thread kept
+	// first is returned instead (this one is then freed).
+	static std::shared_ptr<const LinearSrtPlan> Keep(std::shared_ptr<const LinearSrtPlan> plan, uint64_t hash) {
+		auto& r = Get();
+		{
+			std::lock_guard lock(r.mutex);
+			auto [it, end] = r.plans.equal_range(hash);
+			for (; it != end; ++it)
+				if (auto alive = it->second.lock(); alive && On() && Same(*alive, *plan)) return alive;
+			r.plans.emplace(hash, plan);
+		}
+		r.kept.fetch_add(1, std::memory_order_relaxed);
+		Report();
+		return plan;
+	}
+	// [srt-compartir] every 2500 plans looked up: how many were equal to one alive, and what they did not hold.
+	static void Report() {
+		auto&                        r = Get();
+		static std::atomic<uint64_t> next {2500};
+		const uint64_t               lookups = r.lookups.load(std::memory_order_relaxed);
+		uint64_t                     due     = next.load(std::memory_order_relaxed);
+		if (lookups < due || !next.compare_exchange_strong(due, due + 2500, std::memory_order_relaxed)) return;
+		const uint64_t hits = r.hits.load(std::memory_order_relaxed);
+		const double   heap = double(r.heap_saved.load(std::memory_order_relaxed)) / 1048576.0;
+		const double   code = double(r.code_saved.load(std::memory_order_relaxed)) / 1048576.0;
+		std::printf("[srt-compartir] %llu planes SRT lineales: %llu identicos a uno vivo (%.1f %%, %llu nodos), %llu "
+		            "distintos guardados; %s -%.1f MiB del monton + -%.1f MiB de codigo (total -%.1f MiB; "
+		            "KYTY_SRT_COMPARTIR %s)\n",
+		            static_cast<unsigned long long>(lookups), static_cast<unsigned long long>(hits),
+		            lookups ? 100.0 * double(hits) / double(lookups) : 0.0,
+		            static_cast<unsigned long long>(r.nodes_saved.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(r.kept.load(std::memory_order_relaxed)),
+		            On() ? "compartidos:" : "SIN compartir (solo cuenta), se ahorrarian", heap, code, heap + code,
+		            On() ? "ON" : "off");
+		std::fflush(stdout);
 	}
 };
 
@@ -529,6 +671,12 @@ public:
 			result.descriptor_words.shrink_to_fit();
 			result.descriptor_sizes.shrink_to_fit();
 		}
+		// (srt-compartir) An equal plan alive: used whole (its nodes and its code); this one makes no code.
+		share_hash = LinearSrtShare::Hash(result);
+		if (auto found = LinearSrtShare::Find(result, share_hash)) {
+			shared = std::move(found);
+			return true;
+		}
 		if (!Generate(true)) return Fail("code generation"), false;
 		LinearSrtCompactStats::plans.fetch_add(1, std::memory_order_relaxed);
 		LinearSrtCompactStats::before.fetch_add(node_capacity * LinearSrtCompactStats::OldNodeBytes + word_capacity * 4u +
@@ -548,6 +696,10 @@ public:
         return Generate(false);
     }
 	uint64_t group_capacity = 0; // (srt-compacto: read_groups' capacity before the cut)
+	// (srt-compartir) After a successful Build: the alive equal plan to use instead of `result` (then `result` has no
+	// code), or null; and the hash to keep `result` under (LinearSrtShare::Keep).
+	std::shared_ptr<const LinearSrtPlan> shared;
+	uint64_t                             share_hash = 0;
 	bool Generate(bool group_reads) {
 		if (group_reads) {
 			GroupReads();
@@ -735,7 +887,8 @@ public:
 			Xbyak::ClearError();
 			return false;
 		}
-		result.function = c.getCode<LinearSrtPlan::Function>();
+		result.function  = c.getCode<LinearSrtPlan::Function>();
+		result.code_size = static_cast<uint32_t>(c.getSize());
 		// Its code alone, in the shared executable memory (jit-arena.h: calls go through a register, jumps to its own
 		// labels); the generator and its page-aligned buffer go.
 		if (const void* copy = JitArena::Copy(c.getCode(), c.getSize())) {
