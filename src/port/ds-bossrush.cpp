@@ -280,4 +280,59 @@ void Finish(const fs::path& root) {
 	fs::rename(MarkerFile(root), done, ec);
 }
 
+fs::path CompletedFile(const fs::path& root) { return root / "_SaveData" / "port-bossrush-completados.ini"; }
+
+std::vector<uint32_t> ReadCompleted(const fs::path& root) {
+	std::vector<uint32_t> out;
+	std::istringstream    in(ReadAll(CompletedFile(root)));
+	std::string           line;
+	while (std::getline(in, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		if (line.rfind("completados=", 0) != 0) continue;
+		std::istringstream s(line.substr(12));
+		std::string        item;
+		while (std::getline(s, item, ',')) {
+			try {
+				if (item.empty()) continue;
+				const auto v = static_cast<uint32_t>(std::stoul(item));
+				if (std::find(out.begin(), out.end(), v) == out.end()) out.push_back(v);
+			} catch (...) {
+			}
+		}
+	}
+	return out;
+}
+
+bool AddCompleted(const fs::path& root, uint32_t flag, bool* added) {
+	auto list = ReadCompleted(root);
+	if (added != nullptr) *added = false;
+	if (std::find(list.begin(), list.end(), flag) != list.end()) return true;
+	list.push_back(flag);
+	std::ostringstream o;
+	o << "; Demon's Souls PC: jefes completados en el Boss Rush (banderas de jefe derrotado). Fuera de la partida del juego.\n"
+	  << "; Borrarlo pone a cero la lista del Boss Rush (el trofeo ya ganado se queda).\ncompletados=";
+	for (size_t i = 0; i < list.size(); i++) o << (i ? "," : "") << list[i];
+	o << "\n";
+	std::error_code ec;
+	const fs::path  file = CompletedFile(root);
+	fs::create_directories(file.parent_path(), ec);
+	fs::path tmp = file;
+	tmp += ".tmp";
+	{
+		std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+		if (!out) return false;
+		out << o.str();
+		out.flush();
+		if (!out) return false;
+	}
+	ec.clear();
+	fs::rename(tmp, file, ec);
+	if (ec) {
+		fs::remove(tmp, ec);
+		return false;
+	}
+	if (added != nullptr) *added = true;
+	return true;
+}
+
 } // namespace Port::BossRushFiles

@@ -32,6 +32,15 @@ bool RandoAllBosses();
 void RandoMedal(int size, std::vector<uint8_t>* rgba);
 void RandoMedal(int size, int trophy_id, std::vector<uint8_t>* rgba); // (rando3) that trophy's own medal
 
+// (bossrush-lista) "Boss Rush", GOLD: the port's own, for every boss (with a travel) completed in the Boss Rush
+// (ds-bossrush.inc). Outside the game's set: never counts for the platinum nor in the game's "X / 38"; its unlock is kept
+// in its own file (_SaveData/<title>/<kBossRushStoreName>), never in trophies.json. Its medal: a gold chalice, drawn in code.
+constexpr int         kBossRushTrophyId  = 300;
+constexpr const char* kBossRushStoreName = "trophies-bossrush.json";
+inline bool           IsPortMedal(int id) { return IsRando(id) || id == kBossRushTrophyId; } // the medals drawn in code
+// That trophy's medal (a randomizer one or the Boss Rush's), RGBA8 bytes, size x size.
+void PortMedal(int size, int trophy_id, std::vector<uint8_t>* rgba);
+
 struct Info {
 	int         id    = -1;
 	int         grade = 0;
