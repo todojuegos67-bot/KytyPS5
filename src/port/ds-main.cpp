@@ -16,6 +16,7 @@
 #include "port/ds-steam.h"
 #include "port/ds-i18n.h"
 #include "port/ds-resume.h"
+#include "port/ds-telemetria.h" // (telemetria1)
 
 #include <nlohmann/json.hpp>
 
@@ -1114,13 +1115,22 @@ void NoteGameEnd(const char* how) {
 	const char* none = nullptr;
 	g_game_end_how.compare_exchange_strong(none, how);
 	WriteLastGame("ended");
+	Port::Telemetria::NoteEnd(g_game_end_how.load()); // (telemetria1) the first "how" only, one small file write
 }
+
+std::atomic<bool> g_launcher_reopened {false}; // (telemetria1) this process already started the next launcher
 
 // (11-09) The game ended (F1's "Cerrar el juego", the window's X, a normal exit): the launcher opens again in a new
 // process (the emulator cannot go back to the launcher in this one). Not after a restart (that start is its own).
 void ReopenLauncher() {
 	NoteGameEnd("salida normal del proceso"); // (jugar-motivo; a more precise "how" was set by the caller)
-	if (g_restart.load() || !g_back_to_launcher.exchange(false)) return;
+	if (g_restart.load() || !g_back_to_launcher.exchange(false)) {
+		// (telemetria1) No launcher reopens (and no restart): the hidden sender, which waits for this process to end. A
+		// reopened launcher or a restart starts it itself (Telemetria::StartupCheck).
+		if (!g_restart.load() && !g_launcher_reopened.load()) Port::Telemetria::SpawnAtEnd(g_exe);
+		return;
+	}
+	g_launcher_reopened = true; // (telemetria1)
 	std::wstring        command = L"\"" + g_exe.wstring() + L"\" --restarted --lanzador --prev-pid " + std::to_wstring(GetCurrentProcessId());
 	STARTUPINFOW        si {};
 	PROCESS_INFORMATION pi {};
@@ -1588,6 +1598,8 @@ int main(int argc, char* argv[]) {
 	if (const int helper = Port::Update::HelperMain(0, nullptr); helper >= 0) return helper;
 	// (online5) "Demon's Souls.exe" --servidor: the online server only (TCP 31413 + 31415, UDP 3758; icon by the clock).
 	if (Port::Online::IsServerCommand(argc, argv)) return Port::Online::ServerMain(argc, argv);
+	// (telemetria1) "Demon's Souls.exe" --telemetria: the hidden sender of the performance summaries (no window, no log).
+	if (Port::Telemetria::IsCommand(argc, argv)) return Port::Telemetria::Main(argc, argv);
 	// (sim-cpus) KYTY_SIM_CPUS=<n>: this process and every child on the first n CPUs, before anything counts them.
 	if (const int sim = SimCpus::N(); sim != 0) {
 		DWORD_PTR own = 0, all = 0;
@@ -1704,6 +1716,9 @@ int main(int argc, char* argv[]) {
 	if (!settings.game_language_set) settings.language = Port::I18n::GameLanguageFor(ui_language);
 	Port::I18n::SetLanguage(ui_language);
 	std::printf("[port] language: %s (%s)\n", ui_language.c_str(), settings.menu_language.empty() ? "Windows" : "chosen");
+	// (telemetria1) Sessions left pending (sent at their end with no server, a crash, a kill): the hidden sender, in its
+	// own process (never this one's time). Off (the box or KYTY_TELEMETRIA=0): they are deleted, nothing is sent.
+	Port::Telemetria::StartupCheck(g_exe, Port::Telemetria::Enabled(settings.telemetry), prev_pid);
 	if (!restarted && !RamWarning()) return 0;
 	ShowSplash(image);
 	// (10-27b) With the start menu the game folder is chosen there (its "Carpeta del juego" row, or at JUGAR).
@@ -2075,6 +2090,9 @@ int main(int argc, char* argv[]) {
 	// (jugar-motivo) The game's start in logs\last-game.txt; each way out says which it was.
 	g_game_started = true;
 	WriteLastGame("start");
+	// (telemetria1) This session's pending summary (its log and settings): made and sent after the game, by the sender.
+	if (Port::Telemetria::Enabled(settings.telemetry))
+		Port::Telemetria::NoteStart(root, g_game_log, Port::Update::CurrentVersion(), Port::Telemetria::SettingsJson(settings));
 	std::atexit(+[] {
 		NoteGameEnd("exit(): el juego o el emulador terminaron el proceso");
 		RestartIfAsked();

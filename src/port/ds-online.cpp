@@ -79,6 +79,7 @@ RegResult   RegisterAccount(const std::string& /*host*/, const std::string& /*na
 }
 bool        CheckAccount(const std::string& /*host*/, const std::string& /*name*/, const std::string& /*password*/) { return false; }
 std::string ServerState(const std::string& /*host_port*/) { return {}; }
+bool        SendTelemetry(const std::string& /*json*/, int* status) { if (status != nullptr) *status = 0; return false; } // (telemetria1)
 bool        Chat(const std::string& /*host_port*/, const std::string& /*name*/, const std::string& /*password*/, const std::string& /*to*/,
                  const std::string& /*text*/, std::vector<ChatMessage>* /*inbox*/, std::vector<std::string>* /*online*/, std::string* error) {
 	if (error != nullptr) *error = I18n::T("online no incluido en esta compilación");
@@ -736,6 +737,15 @@ bool Chat(const std::string& host_port, const std::string& name, const std::stri
 }
 
 // (invocar1) The F3 summon list's call (see ds-online.h).
+// (telemetria1) See ds-online.h.
+bool SendTelemetry(const std::string& json, int* status) {
+	int         st = 0;
+	std::string reply;
+	const bool  ok = HttpPost(ServerHost() + ":" + std::to_string(kDefaultPort), "/kyty/telemetria", json, 3000, &st, &reply);
+	if (status != nullptr) *status = st;
+	return ok;
+}
+
 bool Ranking(const std::string& host_port, const std::string& name, RankingState* out) { // (ranking1)
 	using OnlineCore::J;
 	J body = J::Obj();
