@@ -1505,6 +1505,15 @@ void MakeShaderWorkerThread() {
 	}
 }
 
+void ShaderWorkerOffCores(uint64_t avoid_mask) {
+	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+	if (avoid_mask == 0) return;
+	DWORD_PTR process = 0, system = 0;
+	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) == 0 || (process & ~avoid_mask) == 0) return;
+	const auto ids = CpuSetIds(process & ~avoid_mask);
+	if (!ids.empty()) (void)SetThreadSelectedCpuSets(GetCurrentThread(), ids.data(), static_cast<ULONG>(ids.size()));
+}
+
 void BackgroundThreadsMode(bool on, uint64_t avoid_mask) {
 	std::lock_guard lock(g_bg_mutex);
 	g_bg_on    = on;
@@ -3856,6 +3865,7 @@ void MakeShaderWorkerThread() {
 	MakeBackgroundThread(nullptr);
 }
 void   BackgroundThreadsMode(bool /*on*/, uint64_t /*avoid_mask*/) {}
+void   ShaderWorkerOffCores(uint64_t /*avoid_mask*/) {}
 double BackgroundThreadsCpuMs(int* count) {
 	if (count != nullptr) *count = 0;
 	return 0.0;

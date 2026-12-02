@@ -120,6 +120,9 @@ void MakeShaderWorkerThread();
 // (cpu-pequena) Every shader worker so far (and those made later): on = lowest priority and kept off `avoid_mask` (the
 // render thread's core); off = as MakeShaderWorkerThread left them. Their CPU time in ms (and how many still run).
 void   BackgroundThreadsMode(bool on, uint64_t avoid_mask);
+// (prefetch-juego) The calling shader worker at lowest priority and kept off `avoid_mask` (the render thread's core; 0:
+// every CPU of the process). Windows; elsewhere nothing.
+void ShaderWorkerOffCores(uint64_t avoid_mask);
 double BackgroundThreadsCpuMs(int* count);
 double CurrentThreadCpuMs();
 double ProcessCpuMs();
