@@ -37,6 +37,13 @@ engine (BPE). Hashes are the emulator's shader hashes; 1.05 recompiled nearly ev
 - Job system: WaitForJobs spin 0x83b6c0; fiber Run/ReturnToThread/Switch 0x841f00/0x841f50/0x841fa0 (spinlock
   [obj+0xe08] held across sceFiberSwitch); heap alloc/realloc/free 0x9007f9cf0/0x9007f9f70/0x9007fa380; engine log
   eboot+0x8456f0 (hooking it named a resource-id collision in minutes).
+- Game-thread waits (12-02, objdump of eboot.raw = VA + 0xbdb0): 0x8351b0(mgr, ptr, value, cmp, r8b) waits for
+  `*(int64*)ptr cmp value` (0x83a760: 0 ==, 1 >, 2 <, 3 >=, 4 <=); r8b=0 spins with no pause (0x835230-0x835246),
+  r8b=1 makes a job worker (TLS fs:[-0xe0] bit 0x8000) HELP with jobs. The main loop runs as a job on a worker, so the
+  batch waits of 0xb0d2e0 (0xb0d445, 0xb0d674, 0xb0dae9: lot+0x40 == 0) cost ~56 ms/s spinning; 1 ms injected around
+  that phase moved the frame by 0.03 ms (off the critical path). KYTY_ESPERA_LOTE: pause 20 us, then 50 us sleeps.
+- Deferred releases after a readback: the waiting game thread applies its window from the end (KYTY_APLICAR_REVES,
+  default on 12-02) while the release thread goes from the start: game wait 97 -> 67 us per readback in every window.
 - Guest patches that paid: compute barriers between dispatches omitted +12.7%, memmove fast path +5%, job-worker spin
   -> sleep (CPU 1338% -> 388%).
 - Scene-tree null guards (game race exposed by timing): eboot 0x8dafd0, 0xb9d1d0, 0xc5ca90, 0x8db150 family,

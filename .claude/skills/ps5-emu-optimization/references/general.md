@@ -76,6 +76,7 @@ fork's `KYTY_*` names; the ideas carry over to any HLE PS5 emulator. Title-speci
 | Faster uploads (parallel or overlapped write-protection calls) | causal slope of frame time to upload waits 0.05-0.27 | the waits sit on the recording worker before submit, off the critical path; VirtualProtect contends across threads (7 threads 2.6x slower per call) |
 | Shader objects, pipeline libraries, DX12 | slower or <=3% | bottleneck is CPU translation |
 | Changing emitted SPIR-V for a speedup (fast format paths, padding) | forbidden | every user's caches miss: cold HUD 56 -> 105-218 s |
+| Skipping a `lock or` whose bits are already set (read first; frame-allocator page marks, 97% of 12.6 M words/s skipped) | process CPU +172 / +54 ms/s, render p99 +1.06, max +3.71 ms (KYTY_RECICLADO_LEER, removed 12-02) | the extra load + unpredictable branch per word cost more than the uncontended locked op on a line it owns; fewer atomics is not less time |
 
 ## Platform facts worth knowing early
 

@@ -32,8 +32,6 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include "local/reciclado-leer.h" // (reciclado-leer, KYTY_RECICLADO_LEER)
-
 namespace FaltasReciclado {
 
 // (sync2, KYTY_TECHO) Reparto del tramo "buffers" de la falta de escritura: la falta pone t_medir y
@@ -118,31 +116,11 @@ inline void Reserved(uint64_t address, uint64_t bytes) noexcept {
 	if (Mode() == 0 || g_off.load(std::memory_order_relaxed) || bytes == 0) return;
 	const uint64_t lo_g = (address + 7u) >> 3u, hi_g = (address + bytes) >> 3u; // granulos enteros
 	if (lo_g >= hi_g) return;
-	// (reciclado-leer, KYTY_RECICLADO_LEER) Encendido: el lock or solo en las palabras a las que les falta algun bit.
-	const bool leer     = RecicladoLeer::On();
-	uint64_t   palabras = 0, saltadas = 0;
 	for (uint64_t g = lo_g; g < hi_g;) {
 		const uint64_t page = g >> 9u, end = std::min<uint64_t>(hi_g, (page + 1u) << 9u);
-		if (Entry* e = Find(page, true); e != nullptr) {
-			if (!leer) {
-				Apply(e, g & 511u, ((end - 1u) & 511u) + 1u, true);
-				palabras += (((end - 1u) & 511u) >> 6u) - ((g & 511u) >> 6u) + 1u;
-			} else {
-				uint64_t lo = g & 511u;
-				const uint64_t hi = ((end - 1u) & 511u) + 1u;
-				while (lo < hi) {
-					const uint64_t w = lo >> 6u, b = lo & 63u, n = std::min<uint64_t>(64 - b, hi - lo);
-					const uint64_t mask = (n == 64 ? ~uint64_t {0} : ((uint64_t {1} << n) - 1u)) << b;
-					++palabras;
-					if ((e->bits[w].load(std::memory_order_relaxed) & mask) == mask) ++saltadas;
-					else e->bits[w].fetch_or(mask, std::memory_order_acq_rel);
-					lo += n;
-				}
-			}
-		}
+		if (Entry* e = Find(page, true); e != nullptr) Apply(e, g & 511u, ((end - 1u) & 511u) + 1u, true);
 		g = end;
 	}
-	if (RecicladoLeer::Modo() != 0) RecicladoLeer::Cuenta(leer ? 1 : 0, palabras, saltadas); // (apagado: sin cuentas)
 }
 
 // Escritura de la GPU anotada por el seguimiento (cualquier hilo).

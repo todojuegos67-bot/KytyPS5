@@ -1,5 +1,5 @@
 #pragma once
-// (aplicar-reves, 12-02) KYTY_APLICAR_REVES (apagado por defecto hasta medirlo; =1 encendido; "KYTY_APLICAR_REVES_AB=1" en
+// (aplicar-reves, 12-02) KYTY_APLICAR_REVES (ENCENDIDO por defecto desde cpu4 12-02; =0 lo apaga; "KYTY_APLICAR_REVES_AB=1" en
 // una ventana de KYTY_CONVAR_AB lo enciende solo en esa ventana): el hilo del juego que espero una lectura de vuelta
 // aplica las liberaciones diferidas de su ventana (KYTY_RAIZ_ASYNC_RELEASE) de ATRAS hacia DELANTE, granulo de 64 KiB a
 // granulo, en vez de hacia delante.
@@ -21,6 +21,12 @@
 // cerrojo de su granulo, y el juego aplica toda pagina que encuentre aun marcada. Un solo cerrojo de granulo a la vez
 // (cada granulo con su RegionLocker): sin riesgo de interbloqueo con quien los toma en orden ascendente.
 //
+// Resultado (A/B 20261202-083657-156 RAM real y 081934-273 16 GB simulados, 2 ciclos cada uno, 4 ventanas con el modo 1
+// en cada log): espera de aplicacion del hilo del juego 95-101 -> 66-70 us por lectura de vuelta (-30 %, en TODAS las
+// ventanas), ~1.270 lecturas/s -> ~-38 ms/s de espera del juego; el total de paginas por lectura no cambia (40 -> 36), el
+// hilo de liberacion se queda con su mitad en vez de esperar el convoy. CPU del proceso -135 / -15 ms/s; maximo del
+// ocupado -2,15 / +1,00 ms (ruido: la ventana BASE varia +-2 ms; el render no toca este camino). Encendido por defecto.
+//
 // Medida: linea "[aplicar-reves]" cada 5 s: por modo (0 antes / 1 al reves) la espera de aplicacion del hilo del juego
 // por lectura de vuelta (us) y que parte de las paginas aplica el juego frente al hilo de liberacion.
 #include <atomic>
@@ -39,11 +45,11 @@ namespace AplicarReves {
 	static const int modo = [] {
 		const char* ab = std::getenv("KYTY_CONVAR_AB");
 		const char* v  = std::getenv("KYTY_APLICAR_REVES");
-		const int   m  = (ab != nullptr && std::strstr(ab, "KYTY_APLICAR_REVES_AB") != nullptr) ? 2 : (v != nullptr && v[0] == '1' ? 1 : 0);
-		std::printf("[aplicar-reves] KYTY_APLICAR_REVES=%s: %s\n", v != nullptr ? v : "(sin poner, 0)",
+		const int   m  = (ab != nullptr && std::strstr(ab, "KYTY_APLICAR_REVES_AB") != nullptr) ? 2 : (v != nullptr && v[0] == '0' ? 0 : 1);
+		std::printf("[aplicar-reves] KYTY_APLICAR_REVES=%s: %s\n", v != nullptr ? v : "(sin poner, 1)",
 		            m == 2 ? "lo deciden las ventanas de KYTY_CONVAR_AB (KYTY_APLICAR_REVES_AB)"
 		            : m == 1 ? "el hilo del juego aplica las liberaciones de su lectura de vuelta de atras hacia delante"
-		                     : "apagado (como antes: hacia delante)");
+		                     : "apagado con KYTY_APLICAR_REVES=0 (como antes: hacia delante)");
 		std::fflush(stdout);
 		return m;
 	}();
