@@ -1,5 +1,5 @@
 #pragma once
-// (tabla-ligera, 12-02) KYTY_TABLA_LIGERA=1 (apagado por defecto; KYTY_TABLA_LIGERA_AB=1 en una ventana de KYTY_CONVAR_AB
+// (tabla-ligera, 12-02) KYTY_TABLA_LIGERA=1 (ENCENDIDO por defecto desde el A/B 20261202-192506-486, =0 lo apaga; KYTY_TABLA_LIGERA_AB=1 en una ventana de KYTY_CONVAR_AB
 // lo enciende solo en ella): en la forma plana de TableEvaluate, cada tramo se localiza y se lee sin los ganchos de
 // diagnostico por tramo (render-desglose, medir-lotes, trust1/draw1, port-r) cuando ninguno esta encendido en esa
 // evaluacion: se mira una vez por evaluacion, no ~20 veces (una por tramo, ~140.000 tramos/fot quieto).
@@ -23,9 +23,12 @@ inline std::atomic<int>* g_slot = nullptr;
 [[gnu::noinline, gnu::cold]] inline int Leer() {
 	const char* v    = std::getenv("KYTY_TABLA_LIGERA");
 	const char* ab   = std::getenv("KYTY_CONVAR_AB");
-	int         modo = 0;
-	if (v != nullptr && v[0] == '1') modo = 1;
-	else if (ab != nullptr && std::strstr(ab, "KYTY_TABLA_LIGERA_AB") != nullptr) modo = 2;
+	// (12-02, A/B 20261202-192506-486, 7 ciclos quieto, 12 hilos: los dos juntos -1.23 ms/fot de render, 6/6 ciclos,
+	// p99 -1.62, max -1.55) Encendido por defecto; =0 lo apaga; KYTY_*_AB en KYTY_CONVAR_AB sigue alternandolo.
+	int         modo = 1;
+	if (ab != nullptr && std::strstr(ab, "KYTY_TABLA_LIGERA_AB") != nullptr) modo = 2;
+	if (v != nullptr && v[0] == '0') modo = 0;
+	else if (v != nullptr && v[0] == '1') modo = 1;
 	int esperado = -1;
 	if (g_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
 		std::printf("[tabla-ligera] KYTY_TABLA_LIGERA: %s\n",

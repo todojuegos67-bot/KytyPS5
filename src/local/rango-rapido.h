@@ -1,5 +1,5 @@
 #pragma once
-// (rango-rapido, 12-02) KYTY_RANGO_RAPIDO=1 (apagado por defecto; KYTY_RANGO_RAPIDO_AB=1 en una ventana de KYTY_CONVAR_AB
+// (rango-rapido, 12-02) KYTY_RANGO_RAPIDO=1 (ENCENDIDO por defecto desde el A/B 20261202-192506-486, =0 lo apaga; KYTY_RANGO_RAPIDO_AB=1 en una ventana de KYTY_CONVAR_AB
 // lo enciende solo en ella): RegionManager::GetPageRange en linea, con su EXIT fuera, en una funcion fria aparte.
 // Perfil 20261202-122939-017 + mapa 5498d4f2a: GetPageRange (0x141a24e30) no estaba en linea: el EXIT de su comprobacion
 // (fmt::sprintf en linea) le daba un marco de 0x8f8 B, tres XMM guardados y estado de excepciones, y el PGO la dejo entre
@@ -22,9 +22,12 @@ inline std::atomic<int>* g_slot = nullptr;
 [[gnu::noinline, gnu::cold]] inline int Leer() {
 	const char* v    = std::getenv("KYTY_RANGO_RAPIDO");
 	const char* ab   = std::getenv("KYTY_CONVAR_AB");
-	int         modo = 0;
-	if (v != nullptr && v[0] == '1') modo = 1;
-	else if (ab != nullptr && std::strstr(ab, "KYTY_RANGO_RAPIDO_AB") != nullptr) modo = 2;
+	// (12-02, A/B 20261202-192506-486, 7 ciclos quieto, 12 hilos: los dos juntos -1.23 ms/fot de render, 6/6 ciclos,
+	// p99 -1.62, max -1.55) Encendido por defecto; =0 lo apaga; KYTY_*_AB en KYTY_CONVAR_AB sigue alternandolo.
+	int         modo = 1;
+	if (ab != nullptr && std::strstr(ab, "KYTY_RANGO_RAPIDO_AB") != nullptr) modo = 2;
+	if (v != nullptr && v[0] == '0') modo = 0;
+	else if (v != nullptr && v[0] == '1') modo = 1;
 	int esperado = -1;
 	if (g_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
 		std::printf("[rango-rapido] KYTY_RANGO_RAPIDO: %s\n",
