@@ -14,6 +14,7 @@
 #include "local/bloques-chk-epoch.h" // (bloques-chk)
 #include "local/nativo-cubierto.h" // (CPUHEAP-SIN-VIGILAR) KYTY_CPUHEAP_SIN_VIGILAR
 #include "local/censo-coh.h"       // (censo-coh) KYTY_CENSO_COH: censo de coherencia por asignador del juego
+#include "local/rango-rapido.h"    // (rango-rapido) KYTY_RANGO_RAPIDO: GetPageRange en linea
 
 #include <algorithm>
 #include <atomic>
@@ -1014,7 +1015,19 @@ private:
 		}
 	}
 
-	[[nodiscard]] std::pair<size_t, size_t> GetPageRange(uint64_t vaddr, uint64_t size) const {
+	// (rango-rapido, KYTY_RANGO_RAPIDO; local/rango-rapido.h) En linea, con el EXIT en RangoFuera (fria, fuera de linea);
+	// apagado, GetPageRangeAntes: la de siempre, fuera de linea con el EXIT dentro (marco de 0x8f8 B en cada llamada).
+	[[nodiscard, gnu::always_inline]] std::pair<size_t, size_t> GetPageRange(uint64_t vaddr, uint64_t size) const {
+		if (!RangoRapido::On()) return GetPageRangeAntes(vaddr, size);
+		if (size == 0 || vaddr < m_cpu_addr || vaddr >= m_cpu_addr + TRACKER_REGION_SIZE ||
+		    size > m_cpu_addr + TRACKER_REGION_SIZE - vaddr) [[unlikely]]
+			RangoFuera();
+		const auto offset = vaddr - m_cpu_addr;
+		return {static_cast<size_t>(offset / TRACKER_PAGE_SIZE),
+		        static_cast<size_t>((offset + size + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE)};
+	}
+	[[gnu::noinline, gnu::cold]] static void RangoFuera() { EXIT("range lies outside its tracking region\n"); }
+	[[nodiscard, gnu::noinline]] std::pair<size_t, size_t> GetPageRangeAntes(uint64_t vaddr, uint64_t size) const {
 		if (size == 0 || vaddr < m_cpu_addr || vaddr >= m_cpu_addr + TRACKER_REGION_SIZE ||
 		    size > m_cpu_addr + TRACKER_REGION_SIZE - vaddr) {
 			EXIT("range lies outside its tracking region\n");
