@@ -4098,6 +4098,7 @@ size_t ReadableBytes(const void* address, size_t size) noexcept {
 #include <intrin.h>
 #include <new>
 #include "local/ram-dueno.h" // (ram-diag)
+#include "local/monton-censo.h" // (monton-censo: new/delete sampled by caller, KYTY_RAM_DIAG=1 / KYTY_MONTON_CENSO=1)
 namespace LocalPlatform {
 void* LargeNewAllocate(size_t size, void* caller);
 bool  LargeNewFree(void* memory);
@@ -4122,7 +4123,10 @@ static size_t KytyNewTagBytes() {
 
 static void* KytyNew(size_t size, void* caller, bool nothrow) {
 	if (size >= (size_t {16} << 10u) && LocalPlatform::MemoryTagsEnabled() && size >= KytyNewTagBytes()) {
-		if (void* memory = LocalPlatform::LargeNewAllocate(size, caller); memory != nullptr) return memory;
+		if (void* memory = LocalPlatform::LargeNewAllocate(size, caller); memory != nullptr) {
+			MontonCenso::OnNew(memory, size, caller); // (monton-censo)
+			return memory;
+		}
 	}
 	for (;;) {
 		if (void* memory = std::malloc(size != 0 ? size : 1); memory != nullptr) {
@@ -4130,6 +4134,7 @@ static void* KytyNew(size_t size, void* caller, bool nothrow) {
 			// add and four stores, only for these rare big blocks), so the ones made at start are named too.
 			if (size >= (size_t {1} << 20u))
 				RamDueno::AddNew(reinterpret_cast<uint64_t>(memory), size, reinterpret_cast<uint64_t>(caller));
+			MontonCenso::OnNew(memory, size, caller); // (monton-censo: off, one relaxed load)
 			return memory;
 		}
 		std::new_handler handler = std::get_new_handler();
@@ -4142,6 +4147,7 @@ static void* KytyNew(size_t size, void* caller, bool nothrow) {
 }
 static void KytyDelete(void* memory) {
 	if (memory == nullptr) return;
+	MontonCenso::OnDelete(memory); // (monton-censo: off, one relaxed load)
 	if (LocalPlatform::MemoryTagsEnabled()) (void)LocalPlatform::LargeNewFree(memory);
 	std::free(memory);
 }

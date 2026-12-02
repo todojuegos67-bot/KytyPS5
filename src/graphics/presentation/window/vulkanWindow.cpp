@@ -38,6 +38,13 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/windowInternal.h"
+#if defined(_WIN32)
+#include "local/monton-censo-vk.h" // (monton-censo: KYTY_MONTON_CENSO=1, the driver's host memory by scope)
+#else
+namespace MontonCenso {
+inline const VkAllocationCallbacks* VkCallbacks() { return nullptr; }
+} // namespace MontonCenso
+#endif
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "kernel/memory.h"
@@ -1387,7 +1394,8 @@ static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const V
 		return value != nullptr && *value == '1';
 	}();
 	if (vmmap) LocalPlatform::LogAddressSpace("before vkCreateDevice", uint64_t {1} << 32u, uint64_t {1} << 42u);
-	auto result = physical_device.createDevice(&create_info, nullptr, &device);
+	// (monton-censo) KYTY_MONTON_CENSO=1: the driver's host memory counted by scope (its callbacks; nullptr otherwise).
+	auto result = physical_device.createDevice(&create_info, reinterpret_cast<const vk::AllocationCallbacks*>(MontonCenso::VkCallbacks()), &device);
 	if (vmmap) LocalPlatform::LogAddressSpace("after vkCreateDevice", uint64_t {1} << 32u, uint64_t {1} << 42u);
 	if (result != vk::Result::eSuccess) {
 		LOGF("vkCreateDevice failed: %s\n", vk::to_string(result).c_str());
@@ -2186,7 +2194,7 @@ WindowContext::~WindowContext() {
 	if (graphic_ctx.device != nullptr) {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
 		graphic_ctx.DestroyAllocator();
-		graphic_ctx.device.destroy(nullptr);
+		graphic_ctx.device.destroy(reinterpret_cast<const vk::AllocationCallbacks*>(MontonCenso::VkCallbacks())); // (monton-censo: as created)
 		graphic_ctx.device         = nullptr;
 		graphic_ctx.queue          = nullptr;
 		graphic_ctx.readback_queue = nullptr;
