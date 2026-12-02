@@ -105,6 +105,9 @@ void AvoidCpuList(const char* avoid_cpus);
 // (ds-perf-1031) KYTY_RENDER_CPUS set to the larger L3's CPUs on a dual-CCD X3D (KYTY_VCACHE_PIN=0: off). Start-up.
 void AutoVcacheRenderCpus();
 void MakeBackgroundThread(const char* avoid_cpus);
+// (spirv-disk2) The calling thread in background mode: lowest CPU priority and very low I/O and memory priority (Windows:
+// THREAD_MODE_BACKGROUND_BEGIN; Linux: nice 19): a writer that must never hold up the game or its reads.
+void MakeBackgroundIoThread();
 // The calling thread above the normal priority of the game's threads (Windows: THREAD_PRIORITY_HIGHEST; Linux:
 // unchanged): the render thread, which every frame waits for, is not time-sliced against them on its CPUs.
 void MakeCriticalThread();

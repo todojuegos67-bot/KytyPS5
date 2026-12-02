@@ -26,6 +26,13 @@
 #include "kernel/memory.h"
 #include "libs/trim.h"
 #include "kytyGitVersion.h"
+#if __has_include("kytyTranslatorHash.h")
+#include "kytyTranslatorHash.h" // (spirv-disk2) generate_translator_hash.cmake
+#endif
+#ifndef KYTY_TRANSLATOR_HASH
+#define KYTY_TRANSLATOR_HASH KYTY_GIT_REVISION // (no hash: this build's own store)
+#define KYTY_TRANSLATOR_ENV  ""
+#endif
 #include "loader/systemContent.h"
 #include "native-preparation-scratch.h"
 #include "native-resource-state.h"
@@ -468,11 +475,17 @@ static bool LoadPlanBytes(const SpilledPlan& in, ShaderRecompiler::IR::ResourceP
 
 // (ds-pc-port37) The shader prefetch's translations kept on disk (KYTY_SPIRV_DISK=0: not): every start translated every
 // shader of the game again (the static precompile keeps the driver's pipelines, not the translation that comes before
-// them): minutes of "Preparando shaders" with the work all done before. Each prefetch group (one program and its
-// specializations) is stored by the XXH3 of its input records: its resource plan and, per module, its specialization,
-// compiled info and SPIR-V. The folder is named by an identity of everything the translation depends on: this build,
-// the GPU and driver, the translator's device features and the translator's own switches; another identity is another
-// folder (the old ones removed). Each record carries the XXH3 of its bytes; a record that does not read back is translated.
+// them): 20-24 s of 12 threads at 98% (13,168 programs, PPSA01341) at every start, hundreds of hitches on few-thread
+// CPUs. Each prefetch group (one program and its specializations) is stored by the XXH3 of its input records: its
+// resource plan and, per module, its specialization, compiled info and SPIR-V. The folder is named by an identity of
+// everything the translation depends on (SpirvDiskIdentity: the translator's sources hashed at build time, the GPU and
+// driver, the translator's device features and every switch it reads); another identity is another folder (the old ones
+// removed). Each record carries the XXH3 of its bytes; a record that does not read back, or does not load, is
+// forgotten and translated (and stored again).
+// (spirv-disk2) Written by a thread of its own in background mode (lowest CPU and I/O priority), never by the prefetch
+// workers or the render thread: they queue the record (at most KYTY_SPIRV_DISK_QUEUE_MB, default 256 MiB, waiting; more
+// is left out, translated again next start). Read through 4 handles of their own (12 prefetch threads read at once).
+// A file over KYTY_SPIRV_DISK_MAX_MB (default 4096) is started again (records of groups no longer met stay in it).
 class SpirvDiskStore {
 	// (ds-pc-port45) The length of an older build's header ("KytySpirvDisk1:<git hash>|<revision>|<the rest>\n") whose rest
 	// is this identity's after "tr1|": the same translation, written before the store was keyed on the translator's
@@ -496,8 +509,21 @@ class SpirvDiskStore {
 		if (!in.read(got.data(), static_cast<std::streamsize>(got.size())) || got != expected) return 0;
 		return expected.size();
 	}
+	static uint64_t EnvMiB(const char* name, uint64_t fallback) {
+		const char* value = std::getenv(name);
+		return (value != nullptr && *value != '\0' ? std::strtoull(value, nullptr, 10) : fallback) << 20u;
+	}
 
 public:
+	~SpirvDiskStore() {
+		{
+			std::lock_guard lock(m_queue_mutex);
+			m_stop = true;
+		}
+		m_queue_cv.notify_all();
+		if (m_writer.joinable()) m_writer.join();
+	}
+
 	bool Open(const std::filesystem::path& root, const std::string& identity, const std::string& game) {
 		const auto id   = fmt::format("{:016x}", XXH3_64bits(identity.data(), identity.size()));
 		const auto dir  = root / id;
@@ -521,12 +547,17 @@ public:
 			}
 		}
 		// (Other identities: another translator's, driver's or GPU's translations, never read again.)
-		for (const auto& entry: std::filesystem::directory_iterator(root, ec))
-			if (entry.is_directory(ec) && entry.path().filename() != id) std::filesystem::remove_all(entry.path(), ec);
+		for (const auto& entry: std::filesystem::directory_iterator(root, ec)) {
+			if (entry.is_directory(ec) && entry.path().filename() != id) {
+				m_removed_old++;
+				std::filesystem::remove_all(entry.path(), ec);
+			}
+		}
 		std::filesystem::create_directories(dir, ec);
-		uint64_t          size   = std::filesystem::exists(m_path, ec) ? std::filesystem::file_size(m_path, ec) : 0;
-		bool              fresh  = true;
-		size_t header_len = 0;
+		uint64_t size       = std::filesystem::exists(m_path, ec) ? std::filesystem::file_size(m_path, ec) : 0;
+		bool     fresh      = true;
+		size_t   header_len = 0;
+		if (size > EnvMiB("KYTY_SPIRV_DISK_MAX_MB", 4096)) size = 0; // (spirv-disk2: too big, started again)
 		if (size >= header.size()) {
 			std::ifstream in(m_path, std::ios::binary);
 			std::string   got(header.size(), '\0');
@@ -535,23 +566,22 @@ public:
 		if (header_len == 0 && size > 0) header_len = LegacyHeader(m_path, identity);
 		if (header_len != 0) {
 			std::ifstream in(m_path, std::ios::binary);
-			{
-				fresh       = false;
-				uint64_t at = header_len;
-				for (;;) {
-					uint64_t key = 0, hash = 0;
-					uint32_t len = 0;
-					in.seekg(static_cast<std::streamoff>(at));
-					if (!in.read(reinterpret_cast<char*>(&key), 8) || !in.read(reinterpret_cast<char*>(&len), 4) ||
-					    !in.read(reinterpret_cast<char*>(&hash), 8) || at + 20 + len > size)
-						break;
-					m_index[key] = {at + 20, len, hash};
-					at += 20 + len;
-				}
-				m_end = at;
+			fresh       = false;
+			uint64_t at = header_len;
+			for (;;) {
+				uint64_t key = 0, hash = 0;
+				uint32_t len = 0;
+				in.seekg(static_cast<std::streamoff>(at));
+				if (!in.read(reinterpret_cast<char*>(&key), 8) || !in.read(reinterpret_cast<char*>(&len), 4) ||
+				    !in.read(reinterpret_cast<char*>(&hash), 8) || at + 20 + len > size)
+					break;
+				m_index[key] = {at + 20, len, hash};
+				at += 20 + len;
 			}
+			m_end = at;
 		}
 		if (fresh) {
+			m_index.clear();
 			std::ofstream out(m_path, std::ios::binary | std::ios::trunc);
 			out.write(header.data(), static_cast<std::streamsize>(header.size()));
 			if (!out) return false;
@@ -559,73 +589,211 @@ public:
 		} else if (m_end < size) {
 			std::filesystem::resize_file(m_path, m_end, ec); // (a record cut short by a closed or crashed run)
 		}
-		m_file.open(m_path, std::ios::binary | std::ios::in | std::ios::out);
-		return static_cast<bool>(m_file);
-	}
-	[[nodiscard]] size_t Entries() const { return m_index.size(); }
-	bool Find(uint64_t key, std::vector<uint8_t>& out) {
-		std::lock_guard lock(m_mutex);
-		const auto it = m_index.find(key);
-		if (it == m_index.end()) return false;
-		out.resize(it->second.len);
-		m_file.clear();
-		m_file.seekg(static_cast<std::streamoff>(it->second.offset));
-		if (!m_file.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size())) ||
-		    XXH3_64bits(out.data(), out.size()) != it->second.hash) {
-			m_index.erase(it);
-			return false;
+		m_opened_bytes = m_end;
+		m_out.open(m_path, std::ios::binary | std::ios::in | std::ios::out);
+		if (!m_out) return false;
+		for (auto& reader: m_readers) {
+			reader.file.open(m_path, std::ios::binary);
+			if (!reader.file) return false;
 		}
+		m_queue_limit = EnvMiB("KYTY_SPIRV_DISK_QUEUE_MB", 256);
+		m_writer      = std::thread([this] { WriterThread(); });
 		return true;
 	}
-	void Add(uint64_t key, const std::vector<uint8_t>& payload) {
-		if (payload.size() > UINT32_MAX) return;
+	[[nodiscard]] size_t Entries() const { return m_index.size(); }
+	[[nodiscard]] const std::filesystem::path& Path() const { return m_path; }
+
+	// The record of `key` (its bytes checked against their XXH3; a bad one forgotten), any thread.
+	bool Find(uint64_t key, std::vector<uint8_t>& out) {
+		const auto begin = std::chrono::steady_clock::now();
+		Entry      entry;
+		{
+			std::lock_guard lock(m_mutex);
+			const auto      it = m_index.find(key);
+			if (it == m_index.end()) {
+				m_misses.fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
+			entry = it->second;
+		}
+		bool good = false;
+		{
+			auto& reader = m_readers[std::hash<std::thread::id> {}(std::this_thread::get_id()) % m_readers.size()];
+			std::lock_guard lock(reader.mutex);
+			out.resize(entry.len);
+			reader.file.clear();
+			reader.file.seekg(static_cast<std::streamoff>(entry.offset));
+			good = static_cast<bool>(reader.file.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()))) &&
+			       XXH3_64bits(out.data(), out.size()) == entry.hash;
+		}
+		m_read_us.fetch_add(static_cast<uint64_t>(
+		                        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count()),
+		                    std::memory_order_relaxed);
+		if (!good) {
+			Forget(key);
+			return false;
+		}
+		m_read_bytes.fetch_add(entry.len, std::memory_order_relaxed);
+		return true;
+	}
+	// A record found that did not load (LoadFromDisk): left out, so that its new translation is stored.
+	void Forget(uint64_t key) {
+		m_rejected.fetch_add(1, std::memory_order_relaxed);
 		std::lock_guard lock(m_mutex);
-		if (m_index.contains(key)) return;
-		const uint32_t len  = static_cast<uint32_t>(payload.size());
-		const uint64_t hash = XXH3_64bits(payload.data(), payload.size());
-		m_file.clear();
-		m_file.seekp(static_cast<std::streamoff>(m_end));
-		m_file.write(reinterpret_cast<const char*>(&key), 8);
-		m_file.write(reinterpret_cast<const char*>(&len), 4);
-		m_file.write(reinterpret_cast<const char*>(&hash), 8);
-		m_file.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
-		m_file.flush();
-		if (!m_file) return;
-		m_index[key] = {m_end + 20, len, hash};
-		m_end += 20 + len;
+		m_index.erase(key);
+	}
+	// Queued for the writer thread (any thread; never waits for the disk). Over the queue's limit: left out.
+	void Add(uint64_t key, std::vector<uint8_t> payload) {
+		if (payload.size() > UINT32_MAX) return;
+		{
+			std::lock_guard lock(m_mutex);
+			if (m_index.contains(key)) return;
+		}
+		{
+			std::lock_guard lock(m_queue_mutex);
+			if (m_stop || m_queue_bytes + payload.size() > m_queue_limit) {
+				m_dropped.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+			m_queue_bytes += payload.size();
+			m_queue_peak = std::max(m_queue_peak, m_queue_bytes);
+			m_queue.emplace_back(key, std::move(payload));
+		}
+		m_queue_cv.notify_one();
+	}
+	// "[spirv-disk] ..." with what it gave so far.
+	[[nodiscard]] std::string Summary(uint64_t hits) const {
+		uint64_t queued = 0, peak = 0;
+		{
+			std::lock_guard lock(m_queue_mutex);
+			queued = m_queue_bytes;
+			peak   = m_queue_peak;
+		}
+		return fmt::format("{} hits, {} misses, {} rejected (bad record), {} written, {} left out (queue full); read {} MiB in {} ms "
+		                   "(summed over threads); file {} MiB (was {} MiB at the start), writer queue {} MiB now, {} MiB at most; "
+		                   "{} old identities removed",
+		                   hits, m_misses.load(std::memory_order_relaxed), m_rejected.load(std::memory_order_relaxed),
+		                   m_written.load(std::memory_order_relaxed), m_dropped.load(std::memory_order_relaxed),
+		                   m_read_bytes.load(std::memory_order_relaxed) >> 20u, m_read_us.load(std::memory_order_relaxed) / 1000,
+		                   m_file_bytes.load(std::memory_order_relaxed) >> 20u, m_opened_bytes >> 20u, queued >> 20u, peak >> 20u,
+		                   m_removed_old);
 	}
 
 private:
+	void WriterThread() {
+		LocalPlatform::SetThreadName("Kyty.SpirvDisk");
+		LocalPlatform::MakeBackgroundIoThread();
+		m_file_bytes.store(m_end, std::memory_order_relaxed);
+		std::deque<std::pair<uint64_t, std::vector<uint8_t>>> batch;
+		std::chrono::steady_clock::time_point                 stopping {};
+		for (;;) {
+			{
+				std::unique_lock lock(m_queue_mutex);
+				m_queue_cv.wait(lock, [&] { return m_stop || !m_queue.empty(); });
+				if (m_stop && stopping == std::chrono::steady_clock::time_point {}) stopping = std::chrono::steady_clock::now();
+				// (At the end: what is queued, for 2 s at most; the rest is translated again next start.)
+				if (m_queue.empty() || (m_stop && std::chrono::steady_clock::now() - stopping > std::chrono::seconds(2))) return;
+				batch.swap(m_queue);
+			}
+			std::vector<std::pair<uint64_t, Entry>> written;
+			uint64_t                                 bytes = 0;
+			m_out.clear();
+			m_out.seekp(static_cast<std::streamoff>(m_end));
+			uint64_t at = m_end;
+			for (const auto& [key, payload]: batch) {
+				const uint32_t len  = static_cast<uint32_t>(payload.size());
+				const uint64_t hash = XXH3_64bits(payload.data(), payload.size());
+				m_out.write(reinterpret_cast<const char*>(&key), 8);
+				m_out.write(reinterpret_cast<const char*>(&len), 4);
+				m_out.write(reinterpret_cast<const char*>(&hash), 8);
+				m_out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+				written.push_back({key, {at + 20, len, hash}});
+				at += 20 + len;
+				bytes += payload.size();
+			}
+			m_out.flush();
+			{
+				std::lock_guard lock(m_queue_mutex);
+				m_queue_bytes -= std::min(m_queue_bytes, bytes);
+			}
+			batch.clear();
+			if (!m_out) return; // (a disk full or gone: nothing more written; what is on disk stays good up to m_end)
+			m_end = at;
+			m_file_bytes.store(m_end, std::memory_order_relaxed);
+			m_written.fetch_add(written.size(), std::memory_order_relaxed);
+			{
+				std::lock_guard lock(m_mutex);
+				for (const auto& [key, entry]: written) m_index.emplace(key, entry);
+			}
+			bool empty = false;
+			{
+				std::lock_guard lock(m_queue_mutex);
+				empty = m_queue.empty();
+			}
+			if (const auto now = std::chrono::steady_clock::now(); empty && now - m_last_log > std::chrono::seconds(10)) {
+				m_last_log = now;
+				PipelineCacheLog("[spirv-disk] writer: {} records written so far, file {} MiB, queue empty",
+				                 m_written.load(std::memory_order_relaxed), m_end >> 20u);
+			}
+		}
+	}
+
 	struct Entry {
 		uint64_t offset = 0;
 		uint32_t len    = 0;
 		uint64_t hash   = 0;
 	};
-	std::filesystem::path                 m_path;
-	std::mutex                            m_mutex;
-	std::fstream                          m_file;
-	std::unordered_map<uint64_t, Entry>   m_index;
-	uint64_t                              m_end = 0;
+	struct Reader {
+		std::mutex    mutex;
+		std::ifstream file;
+	};
+	std::filesystem::path               m_path;
+	std::mutex                          m_mutex; // m_index
+	std::unordered_map<uint64_t, Entry> m_index;
+	std::array<Reader, 4>               m_readers;
+	std::fstream                        m_out; // the writer thread's
+	uint64_t                            m_end          = 0; // the writer thread's (Open before it)
+	uint64_t                            m_opened_bytes = 0;
+	uint32_t                            m_removed_old  = 0;
+	std::thread                         m_writer;
+	mutable std::mutex                  m_queue_mutex;
+	std::condition_variable             m_queue_cv;
+	std::deque<std::pair<uint64_t, std::vector<uint8_t>>> m_queue;
+	uint64_t                            m_queue_bytes = 0, m_queue_peak = 0, m_queue_limit = 0;
+	bool                                m_stop = false;
+	std::chrono::steady_clock::time_point m_last_log {}; // the writer thread's
+	std::atomic<uint64_t>               m_misses {0}, m_rejected {0}, m_written {0}, m_dropped {0}, m_read_us {0}, m_read_bytes {0},
+	    m_file_bytes {0};
 };
 
-// (ds-pc-port45) The translator's version: the SPIR-V store is keyed on it, not on the build. Bump it whenever a change
-// makes the shader recompiler (graphics/shader/recompiler, the resource plans, the prefetch's records) translate any
-// program differently; builds that leave the translation alone keep every translation already on disk.
-static constexpr uint32_t SpirvTranslatorVersion = 1;
+// (ds-pc-port45) The store's own format: bump it when the record layout (PrefetchTranslate / LoadFromDisk) or what a
+// group's key holds (DiskKey) changes. (spirv-disk2) The translator itself needs no bump: its sources are hashed at build
+// time (KYTY_TRANSLATOR_HASH, generate_translator_hash.cmake), so a build that changes them never reads an older one's.
+static constexpr uint32_t SpirvTranslatorVersion = 2;
 
 // Everything the translation of a program depends on besides its inputs (SpirvDiskStore's identity).
 static std::string SpirvDiskIdentity(const std::string& prefetch_identity) {
 	// (niebla) The features the translation uses (the static store's stamp, KYTY_* overrides), not the device's: those
 	// a store made without stays without until its precompile, after which the translations on disk would be the old ones
 	// (fused multiply-adds) and miss the new store's pipelines (compiled in play).
-	std::string id = fmt::format("tr{}|{}|{:08x}|{}", SpirvTranslatorVersion, prefetch_identity,
+	std::string id = fmt::format("tr{}|{}|{}|{:08x}|{}", SpirvTranslatorVersion, KYTY_TRANSLATOR_HASH, prefetch_identity,
 	                             ShaderRecompiler::Frontend::TranslatorFeatureSet(), ShaderRecompiler::IR::PortableShaders() ? 1 : 0);
-	// (The translator's own switches: graphics/shader reads these.)
+	// (The translator's own switches: every KYTY_* its sources read, found at build time, and these.)
+	std::vector<std::string> names;
 	for (const char* name: {"KYTY_LANE_LOCAL", "KYTY_LANE_LOCAL_COOP_RANGE", "KYTY_LANE_LOCAL_COOP_SKIP", "KYTY_LANE_LOCAL_UNIFORM_LOADS",
 	                        "KYTY_PORTABLE_SHADERS", "KYTY_PS_WAVE_OR", "KYTY_SHADOW_FILTER", "KYTY_SHADOW_FILTER_RADIUS",
 	                        "KYTY_SHADOW_FILTER_SCALE", "KYTY_SHADOW_FILTER_MAX", "KYTY_LANE_LOCAL_COOP", "KYTY_COMPUTE_WAVE64",
-	                        "KYTY_TRACKING_FAIL_IR", "KYTY_IR_VALIDATE"}) {
-		const char* value = std::getenv(name);
+	                        "KYTY_TRACKING_FAIL_IR", "KYTY_IR_VALIDATE"})
+		names.emplace_back(name);
+	for (std::string_view list = KYTY_TRANSLATOR_ENV; !list.empty();) {
+		const auto comma = list.find(',');
+		if (const auto name = list.substr(0, comma); !name.empty()) names.emplace_back(name);
+		list = comma == std::string_view::npos ? std::string_view {} : list.substr(comma + 1);
+	}
+	std::ranges::sort(names);
+	names.erase(std::unique(names.begin(), names.end()), names.end());
+	for (const auto& name: names) {
+		const char* value = std::getenv(name.c_str());
 		id += fmt::format("|{}={}", name, value != nullptr ? value : "");
 	}
 	return id;
@@ -1542,13 +1710,19 @@ struct PipelineCache::ProgramCache {
 				return;
 			}
 			if (const char* value = std::getenv("KYTY_SPIRV_DISK"); !(value != nullptr && std::string_view(value) == "0")) {
-				auto disk = std::make_unique<SpirvDiskStore>();
+				const auto opening = std::chrono::steady_clock::now();
+				auto       disk    = std::make_unique<SpirvDiskStore>();
 				if (disk->Open(std::filesystem::path("_PipelineCache") / "spirv", SpirvDiskIdentity(identity), PipelineCacheGameId())) {
-					PipelineCacheLog("Shader prefetch: {} translated programs on disk (_PipelineCache/spirv)", disk->Entries());
+					PipelineCacheLog("[spirv-disk] ON (KYTY_SPIRV_DISK=0 lo apaga): {} translated programs on disk ({}, translator "
+					                 "{:.12}), opened in {} ms",
+					                 disk->Entries(), Common::PathToString(disk->Path()), KYTY_TRANSLATOR_HASH,
+					                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - opening).count());
 					p.disk = std::move(disk);
 				} else {
-					PipelineCacheLog("Shader prefetch: the disk store of translations could not be opened");
+					PipelineCacheLog("[spirv-disk] the disk store of translations could not be opened: every program translated");
 				}
+			} else {
+				PipelineCacheLog("[spirv-disk] off (KYTY_SPIRV_DISK=0): every program translated");
 			}
 			uint32_t threads = SpareThreads();
 			// The recording's programs (the place played, what the game soon needs) on all of them, the rest (places not
@@ -1669,6 +1843,7 @@ struct PipelineCache::ProgramCache {
 				                 p.spill_end.load(std::memory_order_relaxed) >> 20u,
 				                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - p.started).count(),
 				                 p.disk_hits.load(std::memory_order_relaxed));
+				if (p.disk != nullptr) PipelineCacheLog("[spirv-disk] {}", p.disk->Summary(p.disk_hits.load(std::memory_order_relaxed)));
 				ShaderGate::prefetch_running.store(false, std::memory_order_release);
 				std::vector<std::vector<uint32_t>>().swap(p.inputs.records); // no longer read
 				const auto mib = [&](PrefetchMemoryPart part) { return p.memory[part].load(std::memory_order_relaxed) >> 20u; };
@@ -1841,9 +2016,8 @@ struct PipelineCache::ProgramCache {
 	}
 
 	// The group from the disk store: its plan and modules (their SPIR-V into the scratch file, as a translation's).
-	bool LoadFromDisk(Prefetch& p, Prefetch::Group& group, uint64_t key) {
-		std::vector<uint8_t> payload;
-		if (!p.disk->Find(key, payload)) return false;
+	// (spirv-disk2) `payload`: the record Find gave; false when it does not load (the caller forgets it).
+	bool LoadFromDisk(Prefetch& p, Prefetch::Group& group, const std::vector<uint8_t>& payload) {
 		size_t     at   = 0;
 		const auto take = [&](void* out, size_t n) {
 			if (at + n > payload.size()) return false;
@@ -1895,7 +2069,13 @@ struct PipelineCache::ProgramCache {
 	void PrefetchTranslate(Prefetch::Group& group) {
 		auto& p = *prefetch;
 		const uint64_t disk_key = p.disk != nullptr ? DiskKey(p, group) : 0;
-		if (p.disk != nullptr && LoadFromDisk(p, group, disk_key)) return;
+		if (p.disk != nullptr) {
+			std::vector<uint8_t> payload;
+			if (p.disk->Find(disk_key, payload)) {
+				if (LoadFromDisk(p, group, payload)) return;
+				p.disk->Forget(disk_key); // (spirv-disk2: a record that does not load is translated and stored again)
+			}
+		}
 		// (ds-pc-port37) Each module's stored SPIR-V bytes, for the disk store.
 		std::vector<std::vector<char>> stored_spirv;
 		bool                           storable = p.disk != nullptr;
@@ -1974,7 +2154,7 @@ struct PipelineCache::ProgramCache {
 			put(&m.spirv_hash, 8);
 			put(stored_spirv[i].data(), stored_spirv[i].size());
 		}
-		p.disk->Add(disk_key, payload);
+		p.disk->Add(disk_key, std::move(payload)); // (spirv-disk2: queued; the writer thread writes it)
 		p.disk_stored.fetch_add(1, std::memory_order_relaxed);
 	}
 

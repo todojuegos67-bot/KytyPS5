@@ -1207,6 +1207,10 @@ void MakeBackgroundThread(const char* avoid_cpus) {
 	AvoidCpuList(avoid_cpus);
 }
 
+void MakeBackgroundIoThread() {
+	(void)SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+}
+
 void MakeCriticalThread() {
 	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 }
@@ -3852,6 +3856,10 @@ void AvoidCpuList(const char* avoid_cpus) {
 void MakeBackgroundThread(const char* avoid_cpus) {
 	(void)setpriority(PRIO_PROCESS, static_cast<id_t>(ThreadId()), 10);
 	AvoidCpuList(avoid_cpus);
+}
+
+void MakeBackgroundIoThread() {
+	(void)setpriority(PRIO_PROCESS, static_cast<id_t>(ThreadId()), 19);
 }
 
 void MakeCriticalThread() {}

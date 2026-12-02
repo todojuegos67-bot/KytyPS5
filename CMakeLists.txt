@@ -159,7 +159,12 @@ add_custom_target(KytyGitVersion
 		-D GIT_EXECUTABLE=${GIT_EXECUTABLE}
 		-D GIT_WORKING_DIRECTORY=${CMAKE_CURRENT_SOURCE_DIR}
 		-P ${KYTY_SOURCE_DIR}/generate_version.cmake
-	BYPRODUCTS ${PROJECT_BINARY_DIR}/kytyGitVersion.h
+	# (spirv-disk2) The shader translator's sources hashed: the SPIR-V disk store's identity (pipelineCache.cpp).
+	COMMAND ${CMAKE_COMMAND}
+		-D SOURCE_DIR=${KYTY_SOURCE_DIR}
+		-D OUTPUT_FILE=${PROJECT_BINARY_DIR}/kytyTranslatorHash.h
+		-P ${KYTY_SOURCE_DIR}/generate_translator_hash.cmake
+	BYPRODUCTS ${PROJECT_BINARY_DIR}/kytyGitVersion.h ${PROJECT_BINARY_DIR}/kytyTranslatorHash.h
 	COMMENT "Generate kytyGitVersion.h"
 )
 

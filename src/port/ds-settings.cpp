@@ -1611,9 +1611,11 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	env.Default("KYTY_ASYNC_DRAW_PIPELINES", "1");
 	// (ds-pc-port47) "Debe funcionar exactamente como en el launcher": every shader default as the emulator's (de604751
 	// with its launch.json): KYTY_STATIC_WARMUP, KYTY_SCENE_WARMUP (by map) and the prefetch threads (16, then 8) left to
-	// the emulator's own defaults, no shader gate, and no SPIR-V disk store (the emulator has none: off). The warmup on 16
-	// threads, launch.json's KYTY_SHADER_WARMUP_THREADS.
-	env.Set("KYTY_SPIRV_DISK", "0");
+	// the emulator's own defaults, no shader gate. The warmup on 16 threads, launch.json's KYTY_SHADER_WARMUP_THREADS.
+	// (spirv-disk2) The SPIR-V disk store on (was forced off here "as the emulator", whose default is on): without it every
+	// start translated the 13,168 programs again (20-24 s of 12 threads at 98%, "0 from the disk store"). Keyed on the
+	// translator's sources (hashed at build time) and every switch it reads; KYTY_SPIRV_DISK=0 turns it off.
+	env.Default("KYTY_SPIRV_DISK", "1");
 	// (velas1) The deferred decals (candle light, blood, dirt) need the pixel interlock or they flicker; it was turned off
 	// whenever the static store had been precompiled without it (a clean install: "the static pipeline store was made
 	// without it"). On by default except on AMD's Windows driver (issue #355, faces), which keeps its own check.
