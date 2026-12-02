@@ -1371,7 +1371,7 @@ bool OnEvent(const SDL_Event& e) {
 // (g_traveling, TravelWorker) until the player stands in the arena (TravelWorker done + 1 s for the warp request the
 // game applies on its next frame), and on the way back (Leaving / Returning) until the phase is Off again. It only READS
 // the phases: the entry / return logic is not changed. A failed travel: the fog dissolves and the reason is shown
-// (a notice). Drawn with ImGui only (soft ellipses, gradients, motes: a few hundred vertices; nothing in the render).
+// (a notice). Drawn with ImGui only (ds-niebla.h: the fog-gate's white fog and the large title; nothing in the render).
 bool FogTarget(bool* back) {
 	const Phase p = g_phase.load();
 	*back         = p == Phase::Leaving || p == Phase::Returning;
@@ -1394,76 +1394,24 @@ const char* WorldName(int w) {
 	}
 }
 void DrawFog(float width, float height, float unit, float a, float tm, float since, bool back) { // (g_m held)
-	auto*        dl = ImGui::GetForegroundDrawList();
-	const ImVec2 o {0, 0}, e {width, height};
+	auto* dl = ImGui::GetForegroundDrawList();
 	using DsStyle::C;
-	// the wall: pale grey-white, lighter in the middle (the light behind the fog), darker below
-	dl->AddRectFilledMultiColor(o, e, C({176, 178, 184}, a), C({176, 178, 184}, a), C({104, 107, 114}, a), C({104, 107, 114}, a));
-	const ImVec2 mid {width * 0.5f, height * 0.47f};
-	for (int k = 6; k >= 1; k--) dl->AddEllipseFilled(mid, {width * 0.11f * k, height * 0.09f * k}, C({246, 247, 250}, a * 0.05f), 0.0f, 48);
-	// the swirl: banks of fog drifting slowly sideways and turning, light and shadow
-	for (int i = 0; i < 26; i++) {
-		const float sp  = 0.010f + 0.018f * DsStyle::Hash(i * 7 + 3);
-		const float dir = i % 2 ? 1.0f : -1.0f;
-		const float x   = width * (std::fmod(DsStyle::Hash(i * 7) + tm * sp * dir + 3.0f, 1.0f) * 1.5f - 0.25f);
-		const float y   = height * (DsStyle::Hash(i * 7 + 1) * 1.1f - 0.05f) + std::sin(tm * 0.35f + i) * 30.0f * unit;
-		const float r   = (220.0f + 380.0f * DsStyle::Hash(i * 7 + 2)) * unit;
-		const bool  hi  = DsStyle::Hash(i * 7 + 5) > 0.42f;
-		const DsStyle::Rgb col = hi ? DsStyle::Rgb {240, 242, 246} : DsStyle::Rgb {92, 96, 106};
-		const float rot = tm * 0.05f * dir + i;
-		for (int k = 5; k >= 1; k--) {
-			const float f = static_cast<float>(k) / 5.0f;
-			dl->AddEllipseFilled({x, y}, {r * f * 1.7f, r * f * 0.55f}, C(col, a * (hi ? 0.045f : 0.035f)), rot * 0.2f, 40);
-		}
-	}
-	// wisps: thin bright streaks crossing slowly
-	for (int i = 0; i < 9; i++) {
-		const float y  = height * (0.12f + 0.8f * DsStyle::Hash(i * 5 + 40)) + std::sin(tm * 0.4f + i * 2.0f) * 12.0f * unit;
-		const float ln = width * (0.25f + 0.3f * DsStyle::Hash(i * 5 + 41));
-		const float x  = width * std::fmod(DsStyle::Hash(i * 5 + 42) + tm * (0.02f + 0.02f * DsStyle::Hash(i * 5 + 43)), 1.0f) * 1.6f - ln;
-		const float th = (6.0f + 14.0f * DsStyle::Hash(i * 5 + 44)) * unit, k = a * 0.10f;
-		const ImU32 z = C({255, 255, 255}, 0), w = C({255, 255, 255}, k);
-		dl->AddRectFilledMultiColor({x, y - th}, {x + ln * 0.5f, y}, z, z, w, z);
-		dl->AddRectFilledMultiColor({x + ln * 0.5f, y - th}, {x + ln, y}, z, z, z, w);
-		dl->AddRectFilledMultiColor({x, y}, {x + ln * 0.5f, y + th}, z, w, z, z);
-		dl->AddRectFilledMultiColor({x + ln * 0.5f, y}, {x + ln, y + th}, w, z, z, z);
-	}
-	DsStyle::Motes(dl, o, e, a, tm, 70);
-	DsStyle::Vignette(dl, o, e, a * 0.55f);
-	// the words, on a soft dark band: "BOSS RUSH", the title breathing with a gold light running through its letters
-	// between two diamond rules, the boss's name (or where you return), the progress line
-	const float cy = std::round(height * 0.46f);
-	SoulsUi::Band(dl, width * 0.5f, cy, width * 0.95f, 150 * unit, a * 0.50f);
+	// (bossrush-niebla2) the white fog of crossing a fog gate (ds-niebla.h): on the way out (a falling) it opens from
+	// the centre, as when you step through it; the words leave faster than the fog
+	static float prev_a = 0.0f, open = 0.0f;
+	open   = a < prev_a - 1e-5f ? std::max(open, 1.0f - a) : (a > prev_a + 1e-5f ? 0.0f : open);
+	prev_a = a;
+	DsNiebla::Wall(dl, width, height, unit, a, open, tm);
+	const float ta = a * (1.0f - DsNiebla::Smooth(0.0f, 0.45f, open));
+	if (ta <= 0.002f) return;
+	// the words: "ACCEDIENDO A LA ARENA" / "VOLVIENDO" large (Cinzel), "BOSS RUSH" above, the boss's name (or where
+	// you return) under them, the progress line low
+	const float       cy    = std::round(height * 0.45f);
 	const std::string title = SoulsUi::Caps(I18n::T(back ? "Volviendo" : "Accediendo a la arena"));
-	ImFont*           tf    = SoulsUi::TitleFor(title);
-	const float       ts    = std::round(54 * unit);
-	const float       open  = SoulsUi::Ease(since / 1.6f);
-	const float       pulse = 0.72f + 0.28f * DsStyle::Breath(tm, 2.4f);
-	const float       ty    = std::round(cy - ts * 0.62f);
-	const float       tw    = SoulsUi::BannerTitle(dl, tf, ts, width * 0.5f, ty, title, a * pulse, since, open, SoulsUi::kGoldLight, DsStyle::kGold);
-	{ // the gold light running through the letters (the same glyphs again, their alpha by the distance to the light)
-		const bool  latin = SoulsUi::Script(title) == 0;
-		const float tr    = std::round(ts * (latin ? 0.08f + 0.07f * open : 0.02f));
-		const float x0    = std::round(width * 0.5f - tw * 0.5f);
-		const float sx    = x0 - tw * 0.25f + std::fmod(tm * 0.42f, 1.0f) * tw * 1.5f, sw = std::max(1.0f, tw * 0.09f);
-		const int   v0    = dl->VtxBuffer.Size;
-		DsStyle::TrackedText(dl, tf, ts, {x0, ty}, C(SoulsUi::kGoldLight, 1.0f), title.c_str(), tr);
-		for (int v = v0; v < dl->VtxBuffer.Size; v++) {
-			const float d = (dl->VtxBuffer[v].pos.x - sx) / sw;
-			ImU32&      c = dl->VtxBuffer[v].col;
-			c = (c & ~IM_COL32_A_MASK) | (static_cast<ImU32>(255.0f * std::clamp(a * 0.85f * std::exp(-d * d), 0.0f, 1.0f)) << IM_COL32_A_SHIFT);
-		}
-	}
-	const float rw = std::max(tw * 0.62f, 260 * unit);
-	DsStyle::DiamondRule(dl, width * 0.5f - rw, width * 0.5f + rw, std::round(ty - 22 * unit), a * pulse, unit);
-	DsStyle::DiamondRule(dl, width * 0.5f - rw, width * 0.5f + rw, std::round(ty + ts + 18 * unit), a * pulse, unit);
-	{
-		const std::string head = SoulsUi::Caps("Boss Rush");
-		ImFont*           hf   = SoulsUi::TitleFor(head);
-		const float       hs   = std::round(20 * unit), htr = std::round(hs * 0.30f);
-		const float       hw   = SoulsUi::Heading(nullptr, hf, hs, {0, 0}, head, 1, htr);
-		SoulsUi::Heading(dl, hf, hs, {std::round(width * 0.5f - hw * 0.5f), std::round(ty - 22 * unit - hs - 16 * unit)}, head, a * 0.9f, htr);
-	}
+	const std::string head  = SoulsUi::Caps("Boss Rush");
+	const auto        tt    = DsNiebla::Title(dl, SoulsUi::TitleFor(title), SoulsUi::TitleFor(head), width, cy, unit, ta, tm, since, title, head,
+	                                          SoulsUi::Script(title) == 0);
+	a                       = ta * DsNiebla::Smooth(0.7f, 1.5f, since);
 	std::string name;
 	if (back) {
 		name = g_leave_text;
@@ -1472,14 +1420,16 @@ void DrawFog(float width, float height, float unit, float a, float tm, float sin
 		name        = b >= 0 && b < kBossCount ? std::string(I18n::T(kBosses[b].name)) : std::string(I18n::T("Todos los jefes derrotados, en orden"));
 	}
 	ImFont*     nf = SoulsUi::TextFor(name);
-	const float ns = std::round(30 * unit), nw = std::round(900 * unit);
+	const float ns = std::round(34 * unit), nw = std::round(900 * unit);
 	const float nx = nf->CalcTextSizeA(ns, FLT_MAX, nw, name.c_str()).x;
-	SoulsUi::Ink(dl, nf, ns, {std::round(width * 0.5f - nx * 0.5f), std::round(ty + ts + 40 * unit)}, C(DsStyle::kBone, a), name, nw);
+	SoulsUi::Ink(dl, nf, ns, {std::round(width * 0.5f - nx * 0.5f), std::round(tt.y1 + 22 * unit)}, C(DsStyle::kBone, a), name, nw);
 	if (!back && !g_status.empty()) { // what the entry / the travel is doing now (and why, if it failed)
 		ImFont*     sf = SoulsUi::TextFor(g_status);
 		const float ss = std::round(19 * unit);
 		const float sx = sf->CalcTextSizeA(ss, FLT_MAX, nw, g_status.c_str()).x;
-		SoulsUi::Ink(dl, sf, ss, {std::round(width * 0.5f - sx * 0.5f), std::round(height * 0.80f)}, C(DsStyle::kBone, a * 0.85f), g_status, nw);
+		const ImVec2 at {std::round(width * 0.5f - sx * 0.5f), std::round(height * 0.80f)}; // (dark ink on the white fog)
+		dl->AddText(sf, ss, {at.x + 1, at.y + 1}, C({255, 255, 255}, a * 0.6f), g_status.c_str(), nullptr, nw);
+		dl->AddText(sf, ss, at, C({40, 42, 52}, a * 0.92f), g_status.c_str(), nullptr, nw);
 	}
 }
 

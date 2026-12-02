@@ -18,6 +18,7 @@
 #include "loader/demonsSoulsWarp.h" // (bossrush1) QueueCommand / PlayerPlace
 #include "kernel/fileSystem.h" // (bossrush1) OpenSaveWrites
 #include "port/ds-style.h" // (trucos11) the Demon's Souls remake look
+#include "port/ds-niebla.h" // (bossrush-niebla2) the Boss Rush travel's fog-gate fog and title
 #include "port/ds-online.h" // (online5) Multijugador
 #include "port/ds-voz.h"    // (voz1) chat de voz de la sesion (ds-voz-ui.inc)
 
