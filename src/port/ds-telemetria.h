@@ -9,6 +9,10 @@
 // and deletes the pending file. Started when the game ends (if no other process of ours starts then) and at every start
 // (a session left pending by a crash, a kill or an offline server is sent then).
 // Off: settings.ini telemetria_rendimiento=0 (the launcher's box) or KYTY_TELEMETRIA=0: nothing is written or sent.
+// (telemetria2) Format v=2: the figures also by phase ("fases": carga up to the first world, arranque its first 30 s or
+// while the background shader compilation takes over a core, partida the rest; ram.pagino counts only the play), by zone
+// ("zonas": the map from "Scene:" and its area from the game's activity, e.g. Boletaria 1-1, with time and hitches) and
+// the multiplayer time ("multijugador": co-op / duel sessions, how long, the role; nothing of the other players).
 // Privacy: no account name, password, IP, user path or anything personal; only a random id per installation.
 #include <filesystem>
 #include <istream>
