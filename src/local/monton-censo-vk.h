@@ -5,6 +5,8 @@
 #include "monton-censo.h"
 #include <vulkan/vulkan.h>
 #include <malloc.h>
+#include <cstdlib>
+#include <cstring>
 
 namespace MontonCenso {
 
@@ -14,16 +16,27 @@ struct VkHeader {
 	uint32_t pad;
 };
 static_assert(sizeof(VkHeader) == 16);
+// (vkalloc-fix, 12-02) _aligned_offset_malloc killed the game (0xc0000409, invalid parameter, log 20261202-093815):
+// it refuses offset >= size (a 0-byte request) and alignments that are not powers of two. Now plain malloc, aligned by
+// hand: [raw pointer][VkHeader][user data, aligned]; size 0 gives a valid 1-byte block, the alignment is rounded up to a
+// power of two (>= 16).
 inline void* VKAPI_CALL VkAlloc(void* /*user*/, size_t size, size_t alignment, VkSystemAllocationScope scope) {
-	const size_t align = alignment < 16 ? 16 : alignment;
-	auto*        base  = static_cast<uint8_t*>(_aligned_offset_malloc(size + sizeof(VkHeader), align, sizeof(VkHeader)));
-	if (base == nullptr) return nullptr;
+	size_t align = 16;
+	while (align < alignment && align < (size_t {1} << 30)) align <<= 1u;
+	const size_t extra = align + sizeof(VkHeader) + sizeof(void*);
+	auto*        raw   = static_cast<uint8_t*>(std::malloc((size == 0 ? 1 : size) + extra));
+	if (raw == nullptr) return nullptr;
+	uintptr_t user = reinterpret_cast<uintptr_t>(raw) + sizeof(void*) + sizeof(VkHeader);
+	user           = (user + align - 1) & ~(static_cast<uintptr_t>(align) - 1);
+	auto* data     = reinterpret_cast<uint8_t*>(user);
+	auto* base     = data - sizeof(VkHeader);
+	std::memcpy(base - sizeof(void*), &raw, sizeof(void*));
 	const uint32_t s = static_cast<uint32_t>(scope) < 5 ? static_cast<uint32_t>(scope) : 4;
 	*reinterpret_cast<VkHeader*>(base) = {size, s, 0};
 	g_vk_live[s].fetch_add(static_cast<int64_t>(size), std::memory_order_relaxed);
 	g_vk_count[s].fetch_add(1, std::memory_order_relaxed);
 	g_vk_calls.fetch_add(1, std::memory_order_relaxed);
-	return base + sizeof(VkHeader);
+	return data;
 }
 inline void VKAPI_CALL VkFree(void* /*user*/, void* memory) {
 	if (memory == nullptr) return;
@@ -31,7 +44,9 @@ inline void VKAPI_CALL VkFree(void* /*user*/, void* memory) {
 	const VkHeader& h    = *reinterpret_cast<VkHeader*>(base);
 	g_vk_live[h.scope].fetch_sub(static_cast<int64_t>(h.size), std::memory_order_relaxed);
 	g_vk_count[h.scope].fetch_sub(1, std::memory_order_relaxed);
-	_aligned_free(base);
+	void* raw = nullptr;
+	std::memcpy(&raw, base - sizeof(void*), sizeof(void*));
+	std::free(raw);
 }
 inline void* VKAPI_CALL VkRealloc(void* user, void* original, size_t size, size_t alignment, VkSystemAllocationScope scope) {
 	if (original == nullptr) return VkAlloc(user, size, alignment, scope);
