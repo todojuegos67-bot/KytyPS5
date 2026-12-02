@@ -1,4 +1,3 @@
-#include "local/ab-interruptores.h"
 #include "local/retardo-ab.h"
 #include <mutex>
 #include "graphics/presentation/videoOut.h"
@@ -1632,12 +1631,6 @@ void FlipQueue::WaitForSubmitSlot() {
 // last pass: under a 30 fps floor it rendered into the buffer just put on screen and kept 2 flips queued (gpu done ->
 // flip 66 ms, logs 202407 / 213420 / 215007); with the console's rule 1 (~33 ms). Never waits for a flip that is not
 // queued (no deadlock), at most 200 ms (a paused presenter).
-// (KYTY_FLIPVBLANK_AB, ventanas de KYTY_CONVAR_AB) ver FlipQueue: soltar el ultimo flip pendiente despierta WaitVblank.
-static bool FlipVblankAb() {
-	static std::atomic<int>* slot = nullptr;
-	return AbInterruptores::Cached(slot, "KYTY_FLIPVBLANK_AB") != 0;
-}
-
 static int DisplayedWaitMode() {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_DISPLAYED_WAIT");
@@ -2056,11 +2049,6 @@ bool FlipQueue::Flip(uint32_t micros, bool when_ready) {
 		r.cfg->flip_status.flipArg                  = r.flip_arg;
 		r.cfg->flip_status.currentBuffer            = r.index;
 		r.cfg->flip_status.flipPendingNum = static_cast<int>(m_requests.size() + m_cpu_requests.size());
-		// (KYTY_FLIPVBLANK_AB) Ghidra: el juego espera su flip con `while (sceVideoOutIsFlipPending) sceVideoOutWaitVblank`
-		// (FUN_0090a7fe); con el vblank virtual de 960 Hz dormia hasta el siguiente tick (0-1,04 ms) tras liberarse el flip.
-		// Encendido: los que esperan vblank en este puerto despiertan cuando ya no queda flip pendiente (en la consola el
-		// flip ocurre en un vblank); el contador de vblank no cambia. Apagado: una carga.
-		if (r.cfg->flip_status.flipPendingNum == 0 && FlipVblankAb()) r.cfg->vblank_cond.SignalAll();
 		if (r.source == FlipRequestSource::GpuEop && r.cfg->flip_status.gcQueueNum > 0) {
 			r.cfg->flip_status.gcQueueNum--;
 		}
@@ -2576,9 +2564,7 @@ KYTY_SYSV_ABI int VideoOutWaitVblank(int handle) {
 
 	Common::LockGuard lock(ctx->mutex);
 	const auto        count = ctx->vblank_status.count;
-	const auto        flips = ctx->flip_status.count; // (KYTY_FLIPVBLANK_AB)
 	while (ctx->opened && ctx->vblank_status.count == count) {
-		if (ctx->flip_status.count != flips && ctx->flip_status.flipPendingNum == 0 && FlipVblankAb()) break;
 		ctx->vblank_cond.Wait(&ctx->mutex);
 	}
 

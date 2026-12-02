@@ -380,7 +380,7 @@ static uint32_t g_test_backing_store_unmaps_before_failure = UINT32_MAX;
 static std::atomic<native_window_hook_t> g_native_window_hook {nullptr};
 
 #if defined(_WIN32)
-// ---- (guardian) KYTY_GUARDIAN_AB=1 (convar-ab), KYTY_GUARDIAN=1 (always), KYTY_GUARDIAN_VERIFICA=1 ------------------
+// ---- (guardian) on by default; KYTY_GUARDIAN=0 off, KYTY_GUARDIAN_AB=1 (convar-ab), KYTY_GUARDIAN=1 (always), KYTY_GUARDIAN_VERIFICA=1
 // KYTY_RAIZ_WB_GUARD reads the write watch of a write-back's GPU-owned pages (a GetWriteWatch each, ~15,800/s) and resets
 // it after every emulator write (~21,500/s): ~0.45 ms/frame (log 20261201-095530-512, [vigila-gpu]), and in that log not
 // one GPU-owned page was writable at a check (EXPUESTAS 0/s) nor written. A page whose OS protection stayed not writable
@@ -446,12 +446,25 @@ constexpr uint64_t                       ChunkShift = 21; // 2 MiB, 512 pages
 std::shared_mutex                        g_map_mutex;
 std::unordered_map<uint64_t, Chunk*>     g_chunks; // (never freed: a few thousand at most)
 
-bool Requested() {
+// (guardian-def) On by default (two A/B, 12 simulated threads: render cpu -0.03 / -0.08 ms/frame, max peak -0.32 /
+// -1.84 ms, never a higher peak). KYTY_GUARDIAN=0 turns it off; a KYTY_CONVAR_AB naming KYTY_GUARDIAN_AB still
+// alternates it by window (to measure), unless KYTY_GUARDIAN=1 forces it on.
+bool NamedInAb() {
 	static const bool on = [] {
-		const char* a = std::getenv("KYTY_GUARDIAN");
 		const char* b = std::getenv("KYTY_CONVAR_AB");
-		return (a != nullptr && a[0] == '1') || (b != nullptr && std::strstr(b, "KYTY_GUARDIAN_AB") != nullptr);
+		return b != nullptr && std::strstr(b, "KYTY_GUARDIAN_AB") != nullptr;
 	}();
+	return on;
+}
+bool ForcedOff() {
+	static const bool off = [] {
+		const char* a = std::getenv("KYTY_GUARDIAN");
+		return a != nullptr && a[0] == '0';
+	}();
+	return off;
+}
+bool Requested() {
+	static const bool on = NamedInAb() || !ForcedOff();
 	return on;
 }
 bool Verify() {
@@ -467,6 +480,7 @@ bool AbOn() {
 		return a != nullptr && a[0] == '1';
 	}();
 	if (always) return true;
+	if (!NamedInAb()) return !ForcedOff(); // (guardian-def) no A/B of it: on unless KYTY_GUARDIAN=0
 	static std::atomic<std::atomic<int>*> slot {nullptr};
 	auto* s = slot.load(std::memory_order_relaxed);
 	if (s == nullptr) {
@@ -796,7 +810,7 @@ void InstallOnce() {
 		if (real != nullptr) g_protect = real;
 		const bool ok = prot != 0 && g_protect != nullptr;
 		g_ready.store(ok, std::memory_order_release);
-		std::printf("[guardian] KYTY_GUARDIAN_AB: %s (VirtualProtect %d ranuras, VirtualProtectEx %d, reservas/liberaciones %d); "
+		std::printf("[guardian] (por defecto; KYTY_GUARDIAN=0 lo apaga) %s (VirtualProtect %d ranuras, VirtualProtectEx %d, reservas/liberaciones %d); "
 		            "verificacion %s\n",
 		            ok ? "instalado: el guardian no lee ni resetea el write-watch de paginas protegidas sin hueco desde que estaban limpias"
 		               : "NO instalado (VirtualProtect no parcheado: otro gancho en su ranura?) - guardian como siempre",
