@@ -1237,7 +1237,13 @@ static void NativePendingMergeOpenFast(NativeTaken& taken, DWORD final_protect, 
 		t_native_merge_raced.clear();
 	}
 	thread_local std::vector<uint8_t> differs;
+	thread_local std::vector<uint8_t> enteras; // (putin-rapido: mascara entera por pagina del tramo)
 	uint64_t                          applied = 0;
+	// (putin-rapido, KYTY_PUTIN_RAPIDO: local/putin-rapido.h) decidido una vez por llamada; medido en los dos modos.
+	const bool     rapido  = PutinRapido::On();
+	const int      rmodo   = rapido ? 1 : 0;
+	const uint64_t r_t0    = PutinRapido::Ns();
+	uint64_t       r_ns_pg = 0, r_enteras = 0, r_iguales = 0, r_comp = 0, r_salt = 0, r_cas = 0, r_paginas = 0;
 	for (size_t i = 0; i < taken.size();) {
 		size_t j = i + 1;
 		while (j < taken.size() && taken[j].first == taken[j - 1].first + Page) ++j;
@@ -1265,11 +1271,23 @@ static void NativePendingMergeOpenFast(NativeTaken& taken, DWORD final_protect, 
 		Raiz::g_counters.window_protects.fetch_add(1, std::memory_order_relaxed);
 		// 1. Each page against its kept bytes, in place (read-only: no game write meanwhile).
 		differs.assign(j - i, 0);
-		uint64_t n_diff = 0;
+		enteras.assign(j - i, 0);
+		uint64_t       n_diff = 0;
+		const uint64_t r_t1   = PutinRapido::Ns();
 		for (size_t k = i; k < j; ++k) {
 			const auto&     kept = *taken[k].second;
 			const uint64_t* cur  = reinterpret_cast<const uint64_t*>(taken[k].first);
 			bool            diff = false;
+			if (rapido && PutinRapido::MascaraEntera(kept.mask)) {
+				// (Mascara entera: la pagina guarda los bytes de la GPU si y solo si sus 4096 bytes son esos; en solo lectura.)
+				enteras[k - i] = 1;
+				++r_enteras;
+				diff = std::memcmp(cur, kept.bytes, Page) != 0;
+				if (!diff) ++r_iguales;
+				differs[k - i] = diff ? 1 : 0;
+				n_diff += diff ? 1u : 0u;
+				continue;
+			}
 			for (uint64_t w = 0; w < Page / 8u && !diff; ++w) {
 				const uint64_t bits = (kept.mask[w >> 3u] >> ((w & 7u) * 8u)) & 0xffu;
 				if (bits == 0) continue;
@@ -1281,6 +1299,7 @@ static void NativePendingMergeOpenFast(NativeTaken& taken, DWORD final_protect, 
 			differs[k - i] = diff ? 1 : 0;
 			n_diff += diff ? 1u : 0u;
 		}
+		r_ns_pg += PutinRapido::Ns() - r_t1;
 		Raiz::g_merge_pages_same.fetch_add((j - i) - n_diff, std::memory_order_relaxed);
 		Raiz::g_merge_pages_diff.fetch_add(n_diff, std::memory_order_relaxed);
 		// 2. The runs of differing pages: their old bytes aside, read-write, the differing words by CAS.
@@ -1315,7 +1334,8 @@ static void NativePendingMergeOpenFast(NativeTaken& taken, DWORD final_protect, 
 				continue;
 			}
 			Raiz::g_counters.window_protects.fetch_add(1, std::memory_order_relaxed);
-			uint64_t n_words = 0, n_cas16 = 0;
+			uint64_t       n_words = 0, n_cas16 = 0;
+			const uint64_t r_t2    = PutinRapido::Ns();
 			for (size_t k = a; k < b; ++k) {
 				const auto& kept  = *taken[k].second;
 				auto*       dst   = reinterpret_cast<uint64_t*>(taken[k].first);
@@ -1325,17 +1345,38 @@ static void NativePendingMergeOpenFast(NativeTaken& taken, DWORD final_protect, 
 				thread_local uint8_t  ours[Page / 8u];
 				std::memcpy(before, words, Page);
 				std::memset(ours, 0, sizeof(ours));
+				// (putin-rapido: mascara entera -> desired = kept, change = kept != old: los bloques de 4 palabras iguales
+				// se saltan enteros; el resto, par a par, por el mismo CAS de abajo.)
+				const bool entera = enteras[k - i] != 0;
+				uint32_t   dif4   = 0;
+				if (entera) r_comp += Page / 8u;
 				for (uint64_t w = 0; w < Page / 8u; w += 2) {
 					uint64_t desired[2] = {words[w], words[w + 1]};
 					bool     change[2]  = {false, false};
-					for (uint64_t h = 0; h < 2; ++h) {
-						const uint64_t bits = (kept.mask[(w + h) >> 3u] >> (((w + h) & 7u) * 8u)) & 0xffu;
-						if (bits == 0) continue;
-						const uint64_t mask = NativeByteMask(bits);
-						uint64_t       value;
-						std::memcpy(&value, kept.bytes + (w + h) * 8u, 8);
-						desired[h] = (words[w + h] & ~mask) | (value & mask);
-						change[h]  = desired[h] != words[w + h];
+					if (entera) {
+						if ((w & 3u) == 0) {
+							dif4 = PutinRapido::Distintas4(words + w, kept.bytes + w * 8u);
+							if (dif4 == 0) {
+								r_salt += 4;
+								w += 2; // (y el `w += 2` del bucle: el bloque de 4 entero)
+								continue;
+							}
+						}
+						const uint32_t par = (dif4 >> (w & 3u)) & 3u;
+						if (par == 0) continue;
+						std::memcpy(desired, kept.bytes + w * 8u, 16);
+						change[0] = (par & 1u) != 0;
+						change[1] = (par & 2u) != 0;
+					} else {
+						for (uint64_t h = 0; h < 2; ++h) {
+							const uint64_t bits = (kept.mask[(w + h) >> 3u] >> (((w + h) & 7u) * 8u)) & 0xffu;
+							if (bits == 0) continue;
+							const uint64_t mask = NativeByteMask(bits);
+							uint64_t       value;
+							std::memcpy(&value, kept.bytes + (w + h) * 8u, 8);
+							desired[h] = (words[w + h] & ~mask) | (value & mask);
+							change[h]  = desired[h] != words[w + h];
+						}
 					}
 					if (!change[0] && !change[1]) continue;
 					if (change[0] && change[1]) {
@@ -1384,6 +1425,8 @@ static void NativePendingMergeOpenFast(NativeTaken& taken, DWORD final_protect, 
 					if (NativePutInSeguroOn()) (void)NativePutInSeguroRevert(taken[k].first, dst, words, before, ours);
 				}
 			}
+			r_ns_pg += PutinRapido::Ns() - r_t2;
+			r_cas += n_words;
 			Raiz::g_merge_words.fetch_add(n_words, std::memory_order_relaxed);
 			Raiz::g_merge_cas16.fetch_add(n_cas16, std::memory_order_relaxed);
 			if (exposed_ns != 0 && Raiz::t_pm_role != Raiz::RoleFault) {
@@ -1429,6 +1472,17 @@ static void NativePendingMergeOpenFast(NativeTaken& taken, DWORD final_protect, 
 		t_native_merge_raced.clear();
 	}
 	if (applied != 0) Raiz::g_lazy_applied[how].fetch_add(applied, std::memory_order_relaxed);
+	r_paginas = taken.size();
+	PutinRapido::g_llamadas[rmodo].fetch_add(1, std::memory_order_relaxed);
+	PutinRapido::g_paginas[rmodo].fetch_add(r_paginas, std::memory_order_relaxed);
+	PutinRapido::g_enteras[rmodo].fetch_add(r_enteras, std::memory_order_relaxed);
+	PutinRapido::g_iguales[rmodo].fetch_add(r_iguales, std::memory_order_relaxed);
+	PutinRapido::g_comparadas[rmodo].fetch_add(r_comp, std::memory_order_relaxed);
+	PutinRapido::g_saltadas[rmodo].fetch_add(r_salt, std::memory_order_relaxed);
+	PutinRapido::g_cas[rmodo].fetch_add(r_cas, std::memory_order_relaxed);
+	PutinRapido::g_ns_pagina[rmodo].fetch_add(r_ns_pg, std::memory_order_relaxed);
+	PutinRapido::g_ns_total[rmodo].fetch_add(PutinRapido::Ns() - r_t0, std::memory_order_relaxed);
+	PutinRapido::Informe();
 	taken.clear();
 }
 
