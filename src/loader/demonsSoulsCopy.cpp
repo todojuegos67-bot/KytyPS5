@@ -30,6 +30,7 @@
 
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2 v7: el gancho de NextFrame)
 #include "local/arena-dueno.h" // (ARENA-DUENO: KYTY_ARENA_DUENO=1, medidor)
+#include "local/retardo-ab.h" // (causa-juego)
 #include "local/ds-nativo-pase.h" // (F5 pase 1: KYTY_NATIVO_PASE_SSRCLEAR)
 #include "local/ds-nativo-sombras.h" // (F5 pase 2: KYTY_NATIVO_PASE_SOMBRAS=2, extractor)
 
@@ -1040,6 +1041,7 @@ void InstallArenaDueno(Program* program) {
 }
 #include "loader/demonsSoulsNativoPase.inc" // (F5 pase 1) KYTY_NATIVO_PASE_SSRCLEAR, off by default
 #include "loader/demonsSoulsNativoSombras.inc" // (F5 pase 2) KYTY_NATIVO_PASE_SOMBRAS=2, off by default
+#include "loader/demonsSoulsRetardo.inc" // (causa-juego) KYTY_RETARDO_AB=1 only (diagnostico)
 } // namespace
 
 void Install(Program* program) {
@@ -1062,6 +1064,7 @@ void Install(Program* program) {
 	InstallDrawLoopHook(program); // (render1) eboot.bin only; KYTY_RENDER1=1|2|3, off by default (the hook observes only)
 	DemonsSoulsPortR::Install(program); // (port-r) eboot.bin only; KYTY_PORT_R=1|2 o KYTY_PORTG=1|2, off by default (eboot+0xab57d0 on the host)
 	InstallNativoSombrasHook(program); // (F5 pase 2) eboot.bin only; KYTY_NATIVO_PASE_SOMBRAS=2 (mide), off by default
+	InstallRetardoJuego(program); // (causa-juego) eboot.bin only; KYTY_RETARDO_AB=1, off by default (prueba de causalidad)
 #if defined(__x86_64__) || defined(_M_X64)
 	if (site || !program || !Libs::Graphics::DemonsSouls::IsSupportedGame() || program->file_name.filename() != "libc.prx")
 		return;

@@ -1,4 +1,6 @@
 #include "local/tej-lag.h" // (tej-sinmutex)
+#include "local/retardo-ab.h" // (causa-juego)
+#include "local/perfil-juego.h" // (perfil-juego2)
 #include "local/techo-faltas.h" // (sync1, KYTY_TECHO)
 #include "local/skip-shader.h"
 #include "local/vgeo-nativo.h" // (w11, KYTY_NATIVO_VGEO)
@@ -481,6 +483,8 @@ void GuestGpu::Submit(std::span<const uint32_t> draw_commands,
 	if (draw_commands.empty()) {
 		return;
 	}
+	PerfilJuego::OnSubmit(); // (perfil-juego2, KYTY_PERFIL_JUEGO: el primer envio del fotograma marca su hilo)
+	RetardoAb::OnceSite(64); // (causa-juego, KYTY_RETARDO=64: el primer envio grafico del fotograma llega tarde; antes del cerrojo)
 	GpuMutexLock lock(m_submission_mutex);
 	Submission   submission;
 	submission.type              = SubmissionType::Graphics;
