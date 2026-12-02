@@ -1564,6 +1564,31 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 		out = address;
 		return true;
 	};
+	// (tabla-ligera, KYTY_TABLA_LIGERA; local/tabla-ligera.h) With no per-run hook on in this evaluation (render-desglose,
+	// medir-lotes, the trust1/draw1 capture, port-r, the read probe, a speculation's journal): the flat form's runs are
+	// located as `locate` does (same bounds, same mapped-page proof, same prefetch) and read with `reader` directly.
+	const bool ligera = !probing && TablaLigera::On() && !Techo::On() && !MedirLotes::Track() && !TrustedDepth::t_capture.on &&
+	                    !PortR::Verifying() && Spec::Current() == nullptr;
+	const auto locate_ligero = [&](uint64_t low, uint64_t high, uint32_t offset, int32_t immediate, uint32_t count,
+	                               uint64_t& out, bool bounded, uint32_t records) __attribute__((always_inline)) {
+		if (bounded) {
+			const auto stride = (static_cast<uint32_t>(high) >> 16u) & 0x3fffu;
+			const auto size   = stride == 0 ? uint64_t {records} : uint64_t {stride} * records;
+			if (immediate < 0 || static_cast<uint64_t>(immediate) + count * 4ull > size) return false;
+		}
+		const auto address = ((low | high << 32u) & 0x0000fffffffffffcull) + (offset & ~3u) +
+		                     static_cast<uint64_t>(int64_t {immediate});
+		for (auto page = address >> 14u; page <= (address + count * 4ull - 1) >> 14u; ++page) {
+			auto& seen = table.mapped[page & 255u];
+			if (seen == page) continue;
+			if (!Libs::LibKernel::Memory::IsFullyMapped(page << 14u, 16384)) return false;
+			seen = page;
+		}
+		for (auto line = address & ~63ull; line < address + count * 4ull; line += 64)
+			__builtin_prefetch(reinterpret_cast<const void*>(line));
+		out = address;
+		return true;
+	};
 	// The LOD statistics fields of the T#s (the game reassigns the counters every frame) reach only the shader data
 	// (as RebindBuffers computes it), not the set.
 	const auto lod_stats = [&](const std::array<uint32_t, 8>& image) {
@@ -1688,7 +1713,22 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 		const std::array<const uint32_t*, 3> bases {user_data[st].data(), slots.data(), form.constants.data()};
 		const auto get = [&](uint16_t operand) { return bases[operand >> 14u][operand & 0x3fffu]; };
 		uint32_t   begin = 0;
-		for (const auto end: form.level_ends) {
+		if (ligera) {
+			// (tabla-ligera) The same runs, addresses and words as below, without the per-run diagnostic hooks (none is on).
+			for (const auto end: form.level_ends) {
+				for (auto i = begin; i < end; ++i) {
+					const auto& run     = form.runs[i];
+					const bool  bounded = run.records != TablePair::PackedRun::NotBounded;
+					if (!locate_ligero(get(run.address[0]), get(run.address[1]), get(run.address[2]), run.immediate, run.count,
+					                   table.addresses[i], bounded, bounded ? get(run.records) : 0))
+						return false;
+				}
+				for (auto i = begin; i < end; ++i)
+					reader.Read(table.addresses[i], form.runs[i].count, slots.data() + form.runs[i].first);
+				begin = end;
+			}
+		}
+		for (const auto end: ligera ? std::span<const uint16_t> {} : form.level_ends) {
 			for (auto i = begin; i < end; ++i) {
 				const auto& run     = form.runs[i];
 				const bool  bounded = run.records != TablePair::PackedRun::NotBounded;
