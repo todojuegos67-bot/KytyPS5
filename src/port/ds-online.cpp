@@ -862,6 +862,17 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 			for (const auto& [n, x]: v->o) state->levels[n] = x.AsInt();
 		if (const J* v = j.Get("duelos"); v != nullptr && v->t == J::T::Obj) // (duelo2)
 			for (const auto& [n, x]: v->o) state->duel_wins[n] = x.AsInt();
+		if (const J* v = j.Get("ping"); v != nullptr && v->t == J::T::Obj) // (ping1)
+			for (const auto& [n, x]: v->o) {
+				if (x.t != J::T::Obj) continue;
+				InvokeState::PeerPing pp;
+				if (const J* f = x.Get("id")) pp.account = f->AsStr();
+				if (const J* f = x.Get("ms")) pp.ms = static_cast<int>(f->AsInt());
+				if (const J* f = x.Get("jitter")) pp.jitter = static_cast<int>(f->AsInt());
+				if (const J* f = x.Get("perdida")) pp.loss = static_cast<int>(f->AsInt());
+				pp.session = x.Get("sesion") != nullptr && x.Get("sesion")->t == J::T::Bool && x.Get("sesion")->b;
+				state->pings[n] = pp;
+			}
 		if (const J* g = j.Get("regalos"); g != nullptr && g->t == J::T::Obj) { // (regalo1)
 			if (const J* n = g->Get("pendientes")) state->gifts_owed = static_cast<int>(n->AsInt());
 			if (const J* n = g->Get("hasta")) state->gifts_upto = n->AsInt(); // (regalo2)

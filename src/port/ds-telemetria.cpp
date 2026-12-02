@@ -264,6 +264,10 @@ std::string SummaryFromLog(std::istream& in, const SessionInfo& info) {
 	std::set<long long> conns, p2p;
 	bool                mp_on = false, pending_duel = false, pending_guest = false, last_invite_duel = false;
 	long long           mp_coop = 0, mp_duel = 0, mp_guest = 0, mp_host = 0;
+	// (ping1) "[online] ping con <name>: N ms (variacion J ms, perdida L %, ...)" every 30 s per session player: the
+	// figures only (no name)
+	long long ping_n = 0, ping_direct = 0;
+	double    ping_sum = 0, ping_max = 0, ping_jit_sum = 0, ping_loss_sum = 0, ping_loss_max = 0;
 	double              mp_ms_coop = 0, mp_ms_duel = 0;
 	bool                mp_cur_duel = false;
 	Part                mp;
@@ -482,6 +486,16 @@ std::string SummaryFromLog(std::istream& in, const SessionInfo& info) {
 			} else if (line.find("] volver a tu mundo") != std::string::npos || line.find("] despedir a los invitados") != std::string::npos) {
 				conns.clear();
 				mp_update();
+			}
+		} else if (Starts(line, "[online] ping con ") && line.find(" ms (variacion ") != std::string::npos) { // (ping1)
+			const double ms = After(line, ": "), j = After(line, "(variacion "), l = After(line, "perdida ");
+			if (std::isfinite(ms)) {
+				ping_n++;
+				ping_sum += ms;
+				ping_max = std::max(ping_max, ms);
+				if (std::isfinite(j)) ping_jit_sum += j;
+				if (std::isfinite(l)) ping_loss_sum += l, ping_loss_max = std::max(ping_loss_max, l);
+				if (line.find("directo por el relay") != std::string::npos) ping_direct++;
 			}
 		} else if (Starts(line, "[duelo] ")) {
 			if (line.find("] entrando en el mundo de") != std::string::npos) { pending_duel = true; pending_guest = true; }
@@ -716,6 +730,17 @@ std::string SummaryFromLog(std::istream& in, const SessionInfo& info) {
 		m.Int("como_anfitrion", mp_host);
 		m.Bool("seguia_al_cerrar", mp_on);
 		m.Raw("rendimiento", mp.frames > 0 ? PartJson(mp, slow_threshold, false) : std::string());
+		if (ping_n > 0) { // (ping1) the ping with the session's players (every 30 s each; figures only)
+			Obj pg;
+			pg.Int("muestras", ping_n);
+			pg.Int("directas", ping_direct);
+			pg.Num("medio_ms", ping_sum / ping_n, 0);
+			pg.Num("max_ms", ping_max, 0);
+			pg.Num("variacion_media_ms", ping_jit_sum / ping_n, 1);
+			pg.Num("perdida_media", ping_loss_sum / ping_n, 1);
+			pg.Num("perdida_max", ping_loss_max, 0);
+			m.Raw("ping", pg.Done());
+		}
 		o.Raw("multijugador", m.Done());
 	}
 	o.Bool("fallo_en_log", crash);
