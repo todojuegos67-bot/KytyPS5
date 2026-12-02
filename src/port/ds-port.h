@@ -25,6 +25,9 @@ struct Runtime {
 	// (10-27b) The start menu's "Carpeta del juego": a folder with eboot.bin (or a .zar), and the Windows folder picker.
 	std::function<bool(const std::string&)> is_game;
 	std::function<std::string()>            pick_folder;
+	// (version-juego) The game's title id and version (sce_sys/param.json, else param.sfo; KYTY_VERSION_JUEGO_PRUEBA forces
+	// the version for a test). False: not read (empty version: "desconocida").
+	std::function<bool(const std::string& game, std::string* title, std::string* version)> game_version;
 };
 
 // Installs the port's hooks (PortLive::g_hooks): the menu (F1, or OPTIONS held + R3), the window icon and title, the
