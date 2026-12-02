@@ -1,5 +1,6 @@
 #include "local/bloques-nativo.h" // (bloques-nativo: table-xpr.inc, KYTY_BLOQUES_NATIVO_AB)
 #include "local/medir-fases.h" // (medir-fases, KYTY_MEDIR_FASES: table-xpr.inc)
+#include "local/medir-lotes.h" // (medir-lotes, KYTY_MEDIR_LOTES: table-xpr.inc)
 #include "local/tej-coser-sonda.h" // (tej-coser)
 #include "local/tej-gancho.h" // (tej-corte: ganchos solo-render etiquetados y aprendidos)
 #include "local/tej-gen.h" // (tej-huecos: table-xpr.inc / native-xpr.inc)

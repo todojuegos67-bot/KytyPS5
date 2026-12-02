@@ -563,6 +563,8 @@ private:
 	void                         TableRuns(TablePair& pair);
 	void                         TableReset(TablePair& pair);
 	[[nodiscard]] bool           TableEvaluate(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
+	void LotesTemplado(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data, uint32_t stages, uint32_t kind,
+	                   uint64_t t0); // (medir-lotes, KYTY_MEDIR_LOTES: solo mide)
 	void                         TableGather(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
 	[[nodiscard]] TableImageSet* TableSet(CommandBuffer& buffer, TablePair& pair, const TableVariant* variant,
 	                                      const NativeXprDrawState* draw_state);

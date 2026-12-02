@@ -16,6 +16,7 @@
 #include "libs/errno.h"
 #include "live-census.h"
 #include "live-counters.h"
+#include "local/medir-lotes.h" // (medir-lotes, KYTY_MEDIR_LOTES)
 #include "native/native-render.h" // (f5, KYTY_NATIVE_RENDER)
 #include "native/g1-probe.h" // (g1, KYTY_G1_PROBE / KYTY_G1_STATE)
 #include "draw-state-observer.h" // (g1: the observer's generation, native/state-cache.inc)
@@ -1364,6 +1365,7 @@ KYTY_CP_OP_PARSER(CpOpAcquireMem) {
 }
 
 KYTY_CP_OP_PARSER(CpOpDispatchDirect) {
+	MedirLotes::Break(); // (medir-lotes, KYTY_MEDIR_LOTES: corta el lote de draws; una carga si apagado)
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(((cmd_id >> 8u) & 0xffu) != Pm4::IT_DISPATCH_DIRECT);
@@ -1390,6 +1392,7 @@ KYTY_CP_OP_PARSER(CpOpDispatchDirect) {
 }
 
 KYTY_CP_OP_PARSER(CpOpDispatchIndirect) {
+	MedirLotes::Break(); // (medir-lotes, KYTY_MEDIR_LOTES: corta el lote de draws; una carga si apagado)
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0011600 && cmd_id != 0xc0021600);
@@ -1600,6 +1603,7 @@ static uint8_t CopyDataSrcToDma(uint32_t src) {
 }
 
 KYTY_CP_OP_PARSER(CpOpCopyData) {
+	MedirLotes::Break(); // (medir-lotes, KYTY_MEDIR_LOTES: corta el lote de draws; una carga si apagado)
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != KYTY_PM4(6, Pm4::IT_COPY_DATA, 0u));
@@ -1640,6 +1644,7 @@ KYTY_CP_OP_PARSER(CpOpCopyData) {
 }
 
 KYTY_CP_OP_PARSER(CpOpDmaData) {
+	MedirLotes::Break(); // (medir-lotes, KYTY_MEDIR_LOTES: corta el lote de draws; una carga si apagado)
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != KYTY_PM4(7, Pm4::IT_DMA_DATA, 0u));

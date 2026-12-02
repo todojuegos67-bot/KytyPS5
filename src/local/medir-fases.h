@@ -123,6 +123,11 @@ private:
 		RetardoAb::OnPhase(p->kind, phase); // (retardo-ab, KYTY_RETARDO_AB)
 	}
 }
+// (medir-lotes) La llamada de este hilo lleva reloj ahora; y quitar de su reloj un trabajo de medida (no cuenta en la fase).
+[[nodiscard, gnu::always_inline]] inline bool Sampled() { return t_probe != nullptr; }
+inline void Excluir(uint64_t ticks) {
+	if (Probe* p = t_probe; p != nullptr) p->last += ticks;
+}
 [[gnu::always_inline]] inline void Mark(uint32_t phase) {
 	if (!On()) [[likely]]
 		return;
