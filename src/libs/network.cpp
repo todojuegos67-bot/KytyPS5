@@ -68,6 +68,10 @@ void DeliverCallbacks(); // (online5) libNet.cpp: queued push / signaling events
 // game's own sign functions there); called after DeliverCallbacks from sceNpCheckCallback.
 inline std::atomic<void (*)()> g_game_thread_hook {nullptr};
 void SetGameThreadHook(void (*hook)());
+// (tutorial1) The block ("blockId") of the game's last /dsgame request that carried one (0: none yet). In the tutorial
+// the game has no online area and sends 0xFFFFFFFF (-1); ds-invocar.inc reads it to refuse F3 summons there.
+inline std::atomic<uint32_t> g_last_game_block {0};
+uint32_t LastGameBlock();
 } // namespace Online
 
 class Network {
@@ -3875,10 +3879,37 @@ static void InvocarLog(const char* what, const std::string& method, const std::s
 }
 static bool HttpExchangeBase(const std::string& method, const std::string& url, const std::vector<std::pair<std::string, std::string>>& headers,
                              const std::string& body, int* status, std::string* resp_headers, std::string* resp_body);
+// (tutorial1) The game's own block of a /dsgame request (before the randomizer's room changes it): the first
+// "blockId" / "block_id" / "blockID" key with an integer value (quoted or not, -1 or 4294967295 alike). One find on the
+// URL for any other request; the game's online traffic is a few requests a minute, off the render thread.
+static void NoteGameBlock(const std::string& url, const std::string& body) {
+	if (url.find("/dsgame/") == std::string::npos) return;
+	for (const char* key: {"\"blockId\"", "\"block_id\"", "\"blockID\""}) {
+		const size_t f = body.find(key);
+		if (f == std::string::npos) continue;
+		size_t j = f + std::strlen(key);
+		while (j < body.size() && (body[j] == ' ' || body[j] == '\t')) j++;
+		if (j >= body.size() || body[j] != ':') continue;
+		j++;
+		while (j < body.size() && (body[j] == ' ' || body[j] == '\t' || body[j] == '"')) j++;
+		if (j >= body.size() || !(body[j] == '-' || (body[j] >= '0' && body[j] <= '9'))) continue;
+		const uint32_t b = static_cast<uint32_t>(std::strtoll(body.c_str() + j, nullptr, 10));
+		if (b == 0) return;
+		if (g_last_game_block.exchange(b, std::memory_order_relaxed) != b) {
+			std::printf("[invocar] bloque online del juego: %u%s\n", b, b == 0xFFFFFFFFu ? " (sin area online: tutorial)" : "");
+			std::fflush(stdout);
+		}
+		return;
+	}
+}
+uint32_t LastGameBlock() {
+	return g_last_game_block.load(std::memory_order_relaxed);
+}
 bool HttpExchange(const std::string& method, const std::string& url,
                   const std::vector<std::pair<std::string, std::string>>& headers,
                   const std::string& body, int* status, std::string* resp_headers,
                   std::string* resp_body) {
+	NoteGameBlock(url, body);
 	if (!InvocarCaptura(url)) return HttpExchangeBase(method, url, headers, body, status, resp_headers, resp_body);
 	std::string ids;
 	for (const auto& [h, v]: headers)

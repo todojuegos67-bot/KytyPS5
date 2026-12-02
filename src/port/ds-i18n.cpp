@@ -936,6 +936,8 @@ const Row kRows[] = {
 	{{"Tu nivel: ", "Your level: ", "Seu n\xC3\xADvel: ", "Votre niveau : ", "Il tuo livello: ", "Dein Level: "}},
 	// (invocar8) F3 summon, phase 2: the guest's countdown, the 90 s notices and the server's answers
 	{{"Entrando en el mundo de ", "Entering the world of ", "Entrando no mundo de ", "Entrée dans le monde de ", "Entrando nel mondo di ", "Betrete die Welt von "}},
+	// (tutorial1) F3 in the tutorial (no online area there)
+	{{"En el tutorial no se puede jugar online. Llega al Nexo y a Boletaria para invocar.", "You cannot play online in the tutorial. Reach the Nexus and Boletaria to summon.", "No tutorial não é possível jogar online. Chegue ao Nexo e a Boletaria para invocar.", "Le jeu en ligne est impossible dans le tutoriel. Atteignez le Nexus et Boletaria pour invoquer.", "Nel tutorial non si può giocare online. Raggiungi il Nexus e Boletaria per evocare.", "Im Tutorial kann man nicht online spielen. Erreiche den Nexus und Boletaria, um zu beschwören."}},
 	{{"Esperando al anfitrión...", "Waiting for the host...", "Aguardando o anfitrião...", "En attente de l'hôte...", "In attesa dell'host...", "Warte auf den Gastgeber..."}},
 	{{"No ha llegado su señal en 90 s: invocación cancelada", "Their sign did not arrive in 90 s: summon cancelled", "O sinal não chegou em 90 s: invocação cancelada", "Son signe n'est pas arrivé en 90 s : invocation annulée", "Il suo segno non è arrivato in 90 s: evocazione annullata", "Sein Zeichen kam nicht in 90 s an: Beschwörung abgebrochen"}},
 	{{"No ha podido invocarte en 90 s", "Could not summon you in 90 s", "Não conseguiu invocar você em 90 s", "N'a pas pu vous invoquer en 90 s", "Non è riuscito a evocarti in 90 s", "Konnte dich nicht in 90 s herbeirufen"}},
