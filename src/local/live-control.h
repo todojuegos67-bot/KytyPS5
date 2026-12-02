@@ -55,6 +55,7 @@
 #include "local/nucleo.h" // (nucleo, KYTY_NUCLEO)
 #include "local/perfil-juego.h" // (perfil-juego2)
 #include "local/medir-fases.h" // (medir-fases, KYTY_MEDIR_FASES)
+#include "local/medir-lotes.h" // (medir-lotes, KYTY_MEDIR_LOTES)
 #include "local/convar-ab.h" // (convar-ab, KYTY_CONVAR_AB)
 #include "local/lod-3d-real.h" // (lod-3d, KYTY_LOD_3D_REAL)
 #include "trusted-depth.h" // (trust1)
@@ -589,6 +590,7 @@ inline void Flip() {
 	if (Cadena::Init()) Cadena::OnFlip(); // (cadena, KYTY_CADENA; una carga si apagado)
 	PerfilJuego::OnFlip(); // (perfil-juego2, KYTY_PERFIL_JUEGO: epoca del hilo del fotograma; una carga si apagado)
 	MedirFases::OnFlip(); // (medir-fases, KYTY_MEDIR_FASES: coste real por fase, 1 de cada 64; una carga si apagado)
+	MedirLotes::OnFlip(); // (medir-lotes, KYTY_MEDIR_LOTES: frio/templado, paginas y lotes posibles; una carga si apagado)
 	Copia1::NoteFrame();    // (copia1: the [copia1] line's frames)
 	if (SlowLog::HitchThreshold() > 0.0) {
 		using C = LiveCounters::Id;

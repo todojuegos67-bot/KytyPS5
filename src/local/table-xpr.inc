@@ -1446,6 +1446,20 @@ inline std::atomic<int>* g_sin_pila_slot = nullptr;
 }
 } // namespace
 
+// (medir-lotes, KYTY_MEDIR_LOTES; solo mide) Tras la evaluacion muestreada (frio, desde `t0`): la misma evaluacion otra vez
+// al momento (templado: sus lecturas ya en cache; mismas palabras y bloques, sin capturas ni sondas encendidas), fuera del
+// reloj de medir-fases. frio - templado = lo que la evaluacion espero a la memoria.
+void RenderExecutor::LotesTemplado(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data, uint32_t stages,
+                                   uint32_t kind, uint64_t t0) {
+	const uint64_t t1 = __rdtsc();
+	(void)TableEvaluate(pair, user_data);
+	const uint64_t t2 = __rdtsc();
+	MedirFases::Excluir(t2 - t1);
+	uint32_t levels = 0, runs = 0;
+	MedirLotes::Shape(pair, stages, levels, runs);
+	MedirLotes::NoteSample(kind, t1 - t0, t2 - t1, levels, runs);
+}
+
 bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
 	RenderDesglose::SampledCall rd_eval(RenderDesglose::YEval, RenderDesglose::NEval); // (render-desglose, solo TECHO)
 	auto&      table     = OwnTable();
@@ -1546,6 +1560,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 		}
 		for (auto line = address & ~63ull; line < address + count * 4ull; line += 64)
 			__builtin_prefetch(reinterpret_cast<const void*>(line));
+		if (MedirLotes::Track() && LiveCensus::g_render) MedirLotes::NoteRange(address, count * 4ull); // (medir-lotes: paginas)
 		out = address;
 		return true;
 	};
@@ -3180,8 +3195,15 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	if (!trust_hit) {
 		phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 1);
 		MedirFases::Mark(MedirFases::PEval); // (medir-fases)
+		// (medir-lotes, KYTY_MEDIR_LOTES; solo mide) lotes posibles, y en la muestra de medir-fases frio/templado.
+		const bool     lotes    = MedirLotes::On() && Role() == 0 && Spec::Current() == nullptr && LiveCensus::g_render;
+		const bool     lotes_fr = lotes && MedirFases::Sampled() && !PortR::Verifying() && !SyncStats::ReadProbe() &&
+		                      !Techo::On();
+		if (lotes) MedirLotes::NoteEval(MedirLotes::KDraw);
+		const uint64_t lotes_t0 = lotes_fr ? __rdtsc() : 0;
 		const bool evaluated          = TableEvaluate(pair, user_data);
 		TrustedDepth::t_capture.on = false;
+		if (lotes_fr && evaluated) LotesTemplado(pair, user_data, stages, MedirLotes::KDraw, lotes_t0);
 		if (!evaluated)
 			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: evaluation"), TableResult::Native;
 		TableGather(pair, user_data);
@@ -4499,7 +4521,13 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 		TrustedDepth::NoteKindKey(TrustedDepth::KindDispatch,
 		                          XXH3_64bits_withSeed(user_data[0].data(), user_data[0].size_bytes(), XXH3_64bits(&head, sizeof(head))));
 	}
+	// (medir-lotes, KYTY_MEDIR_LOTES; solo mide)
+	const bool     lotes    = MedirLotes::On() && Role() == 0 && Spec::Current() == nullptr && LiveCensus::g_render;
+	const bool     lotes_fr = lotes && MedirFases::Sampled() && !PortR::Verifying() && !SyncStats::ReadProbe() && !Techo::On();
+	if (lotes) MedirLotes::NoteEval(MedirLotes::KDispatch);
+	const uint64_t lotes_t0 = lotes_fr ? __rdtsc() : 0;
 	if (!TableEvaluate(pair, user_data)) return m_dispatch_declined = "table: tables unmapped", false;
+	if (lotes_fr) LotesTemplado(pair, user_data, 1u, MedirLotes::KDispatch, lotes_t0);
 	TableGather(pair, user_data);
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1f, 2);

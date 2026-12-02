@@ -1,3 +1,4 @@
+#include "local/medir-lotes.h" // (medir-lotes, KYTY_MEDIR_LOTES)
 #include "local/tej-lag.h" // (tej-sinmutex)
 #include "local/retardo-ab.h" // (causa-juego)
 #include "local/perfil-juego.h" // (perfil-juego2)
@@ -936,6 +937,7 @@ static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* 
 // A guest memory write of the command processor: now, or when a speculative translation is committed
 // (speculation-state.h), in order with its other writes.
 static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
+	MedirLotes::Break(); // (medir-lotes, KYTY_MEDIR_LOTES: corta el lote de draws; una carga si apagado)
 	// (A state pass's: its record keeps it.)
 	if (auto* record = Spec::t_record) {
 		for (uint32_t offset = 0; offset < size; offset += 4) {
