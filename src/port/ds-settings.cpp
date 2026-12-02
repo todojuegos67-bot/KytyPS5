@@ -344,6 +344,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("metricas", s->metrics);
 	boo("menu_inicio", s->start_menu);
 	boo("lanzador_ambiente", s->launcher_ambience);
+	boo("lanzador_mas", s->launcher_more); // (lanzador-flecha)
 	boo("saltar_intro", s->skip_intro);
 	boo("vibracion", s->rumble);
 	num("vibracion_fuerza", s->rumble_gain);
@@ -739,6 +740,8 @@ std::string SettingsText(const Settings& s) {
 	  << "menu_inicio=" << b(s.start_menu) << "\n"
 	  << "; Niebla y ceniza animadas de fondo en el lanzador (0 = la ilustracion fija)\n"
 	  << "lanzador_ambiente=" << b(s.launcher_ambience) << "\n"
+	  << "; Lanzador: la flecha sobre JUGAR desplegada (saltar intro, Steam, actualizar, carpeta, shaders): 1 si, 0 plegada\n"
+	  << "lanzador_mas=" << b(s.launcher_more) << "\n"
 	  << "; Saltar el vídeo de PlayStation y la cinematica de inicio (1 si, 0 no)\n"
 	  << "saltar_intro=" << b(s.skip_intro) << "\n"
 	  << "; Vibracion del mando (el audio haptico del DualSense como vibracion; mandos Xbox, DualSense por Bluetooth)\n"
