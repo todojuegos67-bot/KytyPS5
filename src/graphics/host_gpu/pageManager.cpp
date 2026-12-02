@@ -8,6 +8,7 @@
 #include "local/proteger-junto.h" // (proteger-junto: KYTY_TECHO=1, contigüidad de las protecciones del hilo de render)
 #include "local/tej-lag.h"       // (tej-lag4: VirtualProtect del hilo de render, A/B, solo KYTY_TECHO=1)
 #include "local/vp-render.h"     // (vp-render: KYTY_VP_RENDER / KYTY_RENDER_IDEAL)
+#include "local/copia-libera.h"  // (copia-libera: KYTY_COPIA_LIBERA / _AB)
 #include "local/prot-lote-ab.h"   // (prot-lote-ab: KYTY_PROT_LOTE=1/2)
 #include "local/aplicar-reves.h"  // (aplicar-reves: KYTY_APLICAR_REVES / _AB)
 
@@ -1631,7 +1632,7 @@ struct PageManager::Impl {
 						FlushReadProtectOverlapping(base_addr + range_begin * PAGE_SIZE, base_addr + range_begin * PAGE_SIZE + range_bytes);
 					DeferRelease(region, base_addr, static_cast<size_t>(range_begin), static_cast<size_t>(range_bytes / PAGE_SIZE));
 				} else if (!track && !is_read && !offload && perms != NO_ACCESS_PROTECTION && VpRender::DeferWriteRelease() &&
-				           DeferReleasesHere()) {
+				           !CopiaLibera::t_ahora && DeferReleasesHere()) {
 					// (vp-render, KYTY_VP_RENDER) Una liberacion de escritura del render (solo lectura -> su estado), dejada
 					// a otros como las de lectura: el host sigue en solo lectura (mas estricto) hasta que se aplique; una
 					// escritura antes falla y la aplica (HandleFault -> ApplyDeferredReleaseAt). Lo pendiente sin acceso
@@ -1645,6 +1646,9 @@ struct PageManager::Impl {
 					// (raiz8: marked pages this protected have their state's protection now.)
 					ClearDeferredAfterProtect(region, base_addr, static_cast<size_t>(range_begin),
 					                          static_cast<size_t>(range_bytes / PAGE_SIZE), perms);
+					// (copia-libera: una liberacion de escritura de la copia lineal en la CPU, aplicada aqui al momento en vez
+					// de diferida: su memcpy, justo despues, ya no falla.)
+					if (!track && !is_read && !offload && perms != NO_ACCESS_PROTECTION && CopiaLibera::t_ahora) CopiaLibera::NotaLiberada(range_bytes / PAGE_SIZE);
 				}
 				range_bytes           = 0;
 				potential_range_bytes = 0;
