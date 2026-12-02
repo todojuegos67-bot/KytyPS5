@@ -1657,6 +1657,13 @@ struct Server {
 			Log(std::string(when) + " telemetria rechazada: no es un objeto JSON (" + std::to_string(body.size()) + " bytes)");
 			return 400;
 		}
+		// (telemetria2) The summary's format: v1 (one set of figures) and v2 (also by phase, zone and multiplayer). Another
+		// version is refused (400: the client drops it, no retries).
+		const long long version = p.Get("v") != nullptr ? p.Get("v")->AsInt(0) : 0;
+		if (version != 1 && version != 2) {
+			Log(std::string(when) + " telemetria rechazada: version del formato " + std::to_string(version) + " (se aceptan 1 y 2)");
+			return 400;
+		}
 		for (const char* k: {"ip", "IP", "client", "cliente"}) // (never an address in the file, even if a client sent one)
 			p.o.erase(std::remove_if(p.o.begin(), p.o.end(), [k](const auto& kv) { return kv.first == k; }), p.o.end());
 		std::string id = p.Get("id") ? p.Get("id")->AsStr() : std::string();
@@ -1696,7 +1703,7 @@ struct Server {
 		if (ec) { std::filesystem::remove(tmp, ec); Log(std::string(when) + " telemetria: no se pudo escribir en la carpeta telemetria"); return 500; }
 		tele_day_files++;
 		tele_day_bytes += static_cast<long long>(text.size());
-		Log(std::string(when) + " telemetria guardada " + std::to_string(text.size()) + " bytes");
+		Log(std::string(when) + " telemetria guardada (v" + std::to_string(version) + ") " + std::to_string(text.size()) + " bytes");
 		return 200;
 	}
 
