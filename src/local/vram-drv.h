@@ -84,6 +84,22 @@ constexpr uint64_t MaxMiBps       = 32;
 inline std::atomic<uint64_t> g_gc_runs {0}, g_gc_need_max {0};
 inline std::atomic<uint64_t> g_reup_n {0}, g_reup_bytes {0};  // re-subidas tras expulsion (cualquier recolector)
 inline std::atomic<uint64_t> g_skip_reup {0}, g_cut_rate {0}; // saltadas por re-subida reciente / pasadas cortadas por MiB/s
+// (REUP-FIRMA, 12-02) KYTY_REUP_FIRMA=1 (por defecto; =0 como antes). Log 20261202-020139 (8 GB simulados): "re-subidas"
+// 6816 (21777 MiB) contra 3035 MiB expulsados de verdad, y re-subidas durante minutos sin ninguna expulsion ([vram-reparto]
+// 0.00 expulsiones/s con 12.9 re-subidas/s): la re-subida se contaba por DIRECCION sola, y el pool de texturas del juego
+// (texpool 2048 MiB) vuelve a poner OTRA textura en la misma direccion. Cada falsa re-subida protegia esa direccion 60 s
+// (21948 saltadas; filas con 6.5-6.6 GB sobre el techo 6283 durante ~70 s con 4-20 expulsiones por 5 s y 300-2300
+// saltadas). Ahora la re-subida exige la misma forma (tamano, formato, ancho, alto, niveles, capas, tile) y cuenta los
+// bytes de VRAM que se liberaron (lo ligado si es nativa), no el tamano en la RAM del juego. Lo que no coincide es
+// "direccion reutilizada por otra textura": ni protegido ni re-subida. Solo con tarjeta de <= 8.5 GiB (real o simulada).
+inline bool ReupFirmaOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_REUP_FIRMA");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+inline std::atomic<uint64_t> g_reup_otra_n {0}, g_reup_otra_bytes {0}; // misma direccion, otra textura (no re-subida)
 inline std::atomic<uint64_t> g_activaciones {0};
 // (VRAM-REPOSO, 11-25) Tras una pasada del techo propio sin nada que expulsar, tantos fotogramas sin volver a pasar.
 constexpr uint64_t           ReposoTicks = 60;

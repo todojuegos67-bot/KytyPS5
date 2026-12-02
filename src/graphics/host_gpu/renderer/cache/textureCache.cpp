@@ -828,8 +828,12 @@ static uint32_t TestReclaimRounds() {
 // [vram-reparto] cada 30 s (expulsiones/s, MB re-subidos/s, presupuesto efectivo).
 static uint64_t g_techo_alto_mib = 0, g_techo_bajo_mib = 0; // (TECHO8b) techo real del recolector (MiB)
 namespace VramReparto {
-static std::mutex                             mutex;
-static std::unordered_map<uint64_t, uint64_t> evicted;
+static std::mutex mutex;
+struct Expulsada {
+	uint64_t bytes = 0; // VRAM liberada (lo ligado si es nativa)
+	uint64_t firma = 0; // forma de la imagen (REUP-FIRMA); 0 = sin firma (como antes: solo la direccion)
+};
+static std::unordered_map<uint64_t, Expulsada> evicted;
 static std::atomic<uint64_t>                  reup_n {0};
 static std::atomic<uint64_t>                  reup_bytes {0};
 static std::unordered_map<uint64_t, uint64_t> reup_recent; // (VRAM-DRV2) direccion -> ms en que se volvio a subir
@@ -847,24 +851,63 @@ static bool ReupReciente(uint64_t address, uint64_t now_ms) {
 	reup_recent.erase(it);
 	return false;
 }
-static void Evicted(uint64_t address, uint64_t size) {
+// (REUP-FIRMA) Solo con VRAM pequena: tarjeta (real o simulada) de <= 8.5 GiB. 0 aun sin medir: no.
+static bool FirmaActiva() {
+	if (!VramDrv::ReupFirmaOn()) return false;
+	static std::atomic<int> estado {-1}; // -1 sin decidir, 0 no, 1 si
+	const int e = estado.load(std::memory_order_relaxed);
+	if (e >= 0) return e == 1;
+	const uint64_t card = VramCardBytes();
+	if (card == 0) return false;
+	const int r = card <= (uint64_t {8704} << 20u) ? 1 : 0;
+	estado.store(r, std::memory_order_relaxed);
+	std::printf("[reup-firma] KYTY_REUP_FIRMA=1, tarjeta %llu MiB: %s\n", static_cast<unsigned long long>(card >> 20u),
+	            r ? "re-subida = misma direccion Y misma forma (otra textura en la misma direccion no se protege)"
+	              : "VRAM grande: sin cambios (re-subida por direccion, como antes)");
+	std::fflush(stdout);
+	return r == 1;
+}
+static uint64_t Firma(const ImageInfo& info) {
+	uint64_t h = 1469598103934665603ull;
+	const auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+	mix(info.data.size);
+	mix(static_cast<uint64_t>(info.pixel_format));
+	mix(static_cast<uint64_t>(info.guest_format));
+	mix(info.extent.width);
+	mix(info.extent.height);
+	mix(info.extent.depth);
+	mix(info.resources.levels);
+	mix(info.resources.layers);
+	mix(static_cast<uint64_t>(info.tile_mode));
+	return h | 1u; // nunca 0
+}
+// bytes: la VRAM que libera la expulsion (lo ligado si es nativa dispersa).
+static void Evicted(const ImageInfo& info, uint64_t bytes) {
+	const uint64_t firma = FirmaActiva() ? Firma(info) : 0;
 	std::scoped_lock lock {mutex};
 	if (evicted.size() >= 65536) evicted.clear();
-	evicted[address] = size;
+	evicted[info.data.address] = Expulsada {firma != 0 ? bytes : info.data.size, firma};
 }
-static void Created(uint64_t address) {
+static void Created(const ImageInfo& info) {
 	std::scoped_lock lock {mutex};
 	if (evicted.empty()) return;
-	if (auto it = evicted.find(address); it != evicted.end()) {
-		reup_n.fetch_add(1, std::memory_order_relaxed);
-		reup_bytes.fetch_add(it->second, std::memory_order_relaxed);
-		VramDrv::g_reup_n.fetch_add(1, std::memory_order_relaxed);
-		VramDrv::g_reup_bytes.fetch_add(it->second, std::memory_order_relaxed);
-		GestorMem::Resubido(GestorMem::Vram, it->second); // (M7) lo expulsado volvio: el gestor sube la edad minima
-		if (reup_recent.size() >= 65536) reup_recent.clear();
-		reup_recent[address] = NowMs();
+	auto it = evicted.find(info.data.address);
+	if (it == evicted.end()) return;
+	const uint64_t bytes = it->second.bytes;
+	if (it->second.firma != 0 && it->second.firma != Firma(info)) { // (REUP-FIRMA) otra textura en esa direccion
+		VramDrv::g_reup_otra_n.fetch_add(1, std::memory_order_relaxed);
+		VramDrv::g_reup_otra_bytes.fetch_add(bytes, std::memory_order_relaxed);
 		evicted.erase(it);
+		return;
 	}
+	reup_n.fetch_add(1, std::memory_order_relaxed);
+	reup_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	VramDrv::g_reup_n.fetch_add(1, std::memory_order_relaxed);
+	VramDrv::g_reup_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	GestorMem::Resubido(GestorMem::Vram, bytes); // (M7) lo expulsado volvio: el gestor sube la edad minima
+	if (reup_recent.size() >= 65536) reup_recent.clear();
+	reup_recent[info.data.address] = NowMs();
+	evicted.erase(it);
 }
 } // namespace VramReparto
 
@@ -983,7 +1026,7 @@ static uint64_t FlushRamGuard(int level) {
 } // namespace GestorTex
 
 ImageId TextureCache::InsertImage(const ImageInfo& info, bool may_fail) {
-	VramReparto::Created(info.data.address); // (VRAM-REPARTO)
+	VramReparto::Created(info); // (VRAM-REPARTO; REUP-FIRMA: con su forma)
 	const Envio1::Scope envio1_new(Envio1::TexNew); // (envio1)
 	auto id = m_slot_images.insert(m_graphics, m_scheduler, info, may_fail);
 	if (info.resources.layers > 1 && info.data.size >= (uint64_t {256} << 20u)) { // (vram8: the [vram8] line)
@@ -2017,7 +2060,7 @@ void TextureCache::GestorPass(uint64_t tick) {
 			continue;
 		}
 		const uint64_t size = image->info.data.size;
-		VramReparto::Evicted(image->info.data.address, size); // (re-subidas: GestorMem::Resubido)
+		VramReparto::Evicted(image->info, size); // (re-subidas: GestorMem::Resubido)
 		VramSaverAdd(VramEvicted, 1);
 		VramSaverAdd(VramEvictedBytes, size);
 		DeleteImage(id);
@@ -7951,7 +7994,7 @@ void TextureCache::RamSpillPass(uint64_t tick) {
 			bytes += e - b;
 		}
 		if (TexNativa::AnyOwned(base, end)) { c_violacion++; continue; } // no deberia pasar: se queda
-		VramReparto::Evicted(base, image->info.data.size); // la vuelta cuenta como re-subida (VramDrv::g_reup_*)
+		VramReparto::Evicted(image->info, j.vram); // la vuelta cuenta como re-subida (VramDrv::g_reup_*; REUP-FIRMA: VRAM ligada)
 		c_dem_n++;
 		c_dem_bytes += bytes;
 		c_dem_vram += j.vram;
@@ -9325,7 +9368,7 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 		}
 		n++;
 		bytes += im->info.data.size;
-		VramReparto::Evicted(im->info.data.address, im->info.data.size);
+		VramReparto::Evicted(im->info, im->info.data.size);
 		if (im->IsGpuModified()) im->ClearGpuModified(); // (contenido del tamano viejo: el juego ya lo rehizo; sin descarga)
 		DeleteImage(id);
 		LiveCounters::Add(LiveCounters::GcImageDeletes);
@@ -9723,6 +9766,10 @@ void TextureCache::RunGarbageCollector() {
 			            static_cast<unsigned long long>(VramDrv::g_skip_reup.load()),
 			            static_cast<unsigned long long>(VramDrv::MaxMiBps),
 			            static_cast<unsigned long long>(VramDrv::g_cut_rate.load()));
+			if (VramDrv::ReupFirmaOn()) // (REUP-FIRMA) lo que antes se contaba como re-subida y era otra textura
+				std::printf("[vram-drv] reup-firma: misma direccion con OTRA textura (no es re-subida, no se protege) %llu (%llu MiB)\n",
+				            static_cast<unsigned long long>(VramDrv::g_reup_otra_n.load()),
+				            static_cast<unsigned long long>(VramDrv::g_reup_otra_bytes.load() >> 20u));
 			std::printf("[vram-reposo] pasadas vacias %llu -> reposo de %llu fotogramas; pasadas ahorradas %llu\n",
 			            static_cast<unsigned long long>(VramDrv::g_reposo_vacias.load()),
 			            static_cast<unsigned long long>(VramDrv::ReposoTicks),
@@ -10467,7 +10514,7 @@ void TextureCache::RunGarbageCollector() {
 				std::fflush(stdout);
 			}
 		}
-		VramReparto::Evicted(owner->info.data.address, owner->info.data.size); // (VRAM-REPARTO)
+		VramReparto::Evicted(owner->info, (owner->IsSparse() && SparseIsPerLevel(owner->backing)) ? SparseBoundBytes(owner->backing) : owner->info.data.size); // (VRAM-REPARTO; REUP-FIRMA: lo ligado real)
 		{ // (N3-REAL) que tipo se expulsa
 			const bool offl = evict_last && TextureOffload::Overlaps(owner->info.data.address, owner->info.data.size);
 			(ev_nativa ? VramDrv::g_ev_nat : offl ? VramDrv::g_ev_offl : VramDrv::g_ev_tex)
