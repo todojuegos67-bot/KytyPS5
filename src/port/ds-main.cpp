@@ -16,6 +16,7 @@
 #include "port/ds-steam.h"
 #include "port/ds-i18n.h"
 #include "port/ds-resume.h"
+#include "port/ds-bossrush.h" // (bossrush1)
 #include "port/ds-telemetria.h" // (telemetria1)
 
 #include <nlohmann/json.hpp>
@@ -2018,6 +2019,8 @@ int main(int argc, char* argv[]) {
 	std::printf("[port] switches: %zu, vblank %d Hz\n", plan.env.size(), plan.vblank);
 	std::fflush(stdout);
 
+	// (bossrush1) A Boss Rush left open (crash, Alt+F4, the game's own quit): its save copy put back before anything reads it.
+	Port::BossRushFiles::RecoverAtStart(root);
 	if (settings.backup_saves) BackupSaves(root);
 	// (ds-pc-port41) Metricas is drawn in the game now (ds-menu.cpp MetricsPanel: metricas.ps1's rows, top-centre); the
 	// separate metricas.ps1 window only with KYTY_PORT_METRICS_WINDOW=1.
