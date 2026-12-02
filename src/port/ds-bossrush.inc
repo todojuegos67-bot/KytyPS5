@@ -80,8 +80,13 @@ const char*   TierText(int t) {
 
 int Mode() {
 	static const int m = [] {
+		// (bossrush3) On by default (=2: travel to any boss and back without closing; a row in the F3 list).
+		// KYTY_BOSSRUSH=0 turns it off, =1 the old way (sandbox; the game closes to come back).
 		const char* v = std::getenv("KYTY_BOSSRUSH");
-		return v == nullptr ? 0 : v[0] == '2' ? 2 : v[0] == '1' ? 1 : 0;
+		const int   m = v == nullptr || v[0] == '\0' ? 2 : v[0] == '2' ? 2 : v[0] == '1' ? 1 : 0;
+		std::printf("[bossrush] modo %d%s\n", m, m == 0 ? " (apagado: KYTY_BOSSRUSH=0)" : " (fila Boss Rush en la lista F3; tecla B / mando R3)");
+		std::fflush(stdout);
+		return m;
 	}();
 	return m;
 }
@@ -843,6 +848,8 @@ bool OnEvent(const SDL_Event& e) {
 		if (!g_panel.load()) {
 			if (k == SDLK_F3 && !online_list && e.key.repeat == 0) return Toggle(), true;
 			if (k == SDLK_b && online_list && Invocar::g_panel.load() && e.key.repeat == 0) return Invocar::g_panel = false, Toggle(), true;
+			if ((k == SDLK_RETURN || k == SDLK_KP_ENTER) && online_list && e.key.repeat == 0 && Invocar::BossRowSelected()) // (bossrush3)
+				return Invocar::g_panel = false, Toggle(), true;
 			return false;
 		}
 		switch (k) {
@@ -864,6 +871,7 @@ bool OnEvent(const SDL_Event& e) {
 		SDL_GameController* pad = SDL_GameControllerFromInstanceID(e.cbutton.which);
 		if (!g_panel.load()) {
 			if (b == SDL_CONTROLLER_BUTTON_RIGHTSTICK && online_list && Invocar::g_panel.load()) return Invocar::g_panel = false, Toggle(), true; // (Square is the voice's mute there)
+			if (b == SDL_CONTROLLER_BUTTON_A && online_list && Invocar::BossRowSelected()) return Invocar::g_panel = false, Toggle(), true; // (bossrush3)
 			if (b == SDL_CONTROLLER_BUTTON_X && !online_list && pad != nullptr && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK) == 1)
 				return Toggle(), true;
 			return false;

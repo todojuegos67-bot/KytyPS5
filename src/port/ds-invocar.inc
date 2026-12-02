@@ -755,7 +755,7 @@ void StickRest(SDL_JoystickID which) {
 void ListKey(int dir, char act) {
 	const int lr   = LeaveRow() != 0 ? 1 : 0;
 	const int n    = static_cast<int>(g_online.size());
-	const int rows = n + lr + 1; // (voz1) + the "Micro" row, last
+	const int rows = n + lr + 1 + (BossRush::Enabled() ? 1 : 0); // (voz1) + the "Micro" row; (bossrush3) + the "Boss Rush" row, last
 	if (dir != 0) g_sel = rows > 0 ? (g_sel + rows + dir) % rows : 0;
 	if (act == 'm' && g_sel - lr >= 0 && g_sel - lr < n) VozUi::ToggleMute(g_online[static_cast<size_t>(g_sel - lr)]); // (voz1)
 	if (act == 'e') {
@@ -780,6 +780,12 @@ void ListKey(int dir, char act) {
 	}
 	if (act == 'd' && !g_sent_id.empty()) Queue("cancelar", g_sent_id, false);
 	if (act == 'c') g_panel = false;
+}
+
+// (bossrush3) The "Boss Rush" row (last, under the Micro row) is chosen: BossRush::OnEvent (before ours) opens its panel.
+bool BossRowSelected() {
+	std::lock_guard lock(g_m);
+	return BossRush::Enabled() && g_panel.load() && g_inbox.empty() && g_sel == (LeaveRow() != 0 ? 1 : 0) + static_cast<int>(g_online.size()) + 1;
 }
 
 void TogglePanel() {
@@ -1311,7 +1317,7 @@ void Draw(float width, float height) {
 	ImFont*           hf    = SoulsUi::TitleFor(head);
 	const float       hs    = std::round(28 * unit), htr = std::round(hs * 0.10f);
 	const float       tab_h = std::round(bs * 1.75f); // (duelo1) the two tabs
-	const float       h     = pad * 2 + hs + 10 * unit + bs * 0.9f + 22 * unit + tab_h + 8 * unit + (std::max<size_t>(n, 1) + lr + 1) * row + 22 * unit + help_h; // (voz1) + the voice row
+	const float       h     = pad * 2 + hs + 10 * unit + bs * 0.9f + 22 * unit + tab_h + 8 * unit + (std::max<size_t>(n, 1) + lr + 1 + (BossRush::Enabled() ? 1 : 0)) * row + 22 * unit + help_h; // (voz1) + the voice row
 	const float       ein   = SoulsUi::Ease(since / 0.35f), a = SoulsUi::Smooth(0.0f, 0.25f, since);
 	const ImVec2      p0 {std::round(40 * unit - (1.0f - ein) * 36 * unit), std::round(96 * unit)}, p1 {p0.x + w, p0.y + h};
 	SoulsUi::Panel(dl, p0, p1, unit, a, tm, since);
@@ -1427,6 +1433,16 @@ void Draw(float width, float height) {
 			const auto peers = ::Port::Voz::Peers();
 			if (!peers.empty()) t += "  · " + std::to_string(peers.size()) + " " + I18n::T("con voz");
 		}
+		SoulsUi::Ink(dl, SoulsUi::TextFor(t), bs, {p0.x + pad + 26 * unit, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), t);
+		y += row;
+	}
+	if (BossRush::Enabled()) { // (bossrush3) the "Boss Rush" row: Enter / Cross opens its panel (choose any boss)
+		const int    idx = static_cast<int>(lr + n) + 1;
+		const bool   sel = g_sel == idx;
+		const float  hot = plate(idx, sel);
+		const ImVec2 c {p0.x + pad + 8 * unit, y + bs * 0.6f};
+		dl->AddNgonFilled(c, 7 * unit, DsStyle::C(SoulsUi::kGoldLight, a * 0.9f), 4); // a small gold diamond
+		const std::string t = std::string(I18n::T("Boss Rush: elegir jefe")) + " (B / R3)";
 		SoulsUi::Ink(dl, SoulsUi::TextFor(t), bs, {p0.x + pad + 26 * unit, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), t);
 		y += row;
 	}
