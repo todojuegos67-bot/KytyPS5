@@ -28,8 +28,10 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <cstring>
 #include <vector>
 
+#include "ab-interruptores.h" // (sin-coste-tex)
 #include "nativo-cubierto.h" // (11-25) rangos "solo en la GPU" fuera de la vigilancia del emulador
 #include "tex-guarda.h"      // (TEX-GUARDA) y protegidos contra escritura de la CPU
 
@@ -200,8 +202,44 @@ inline void OwnedIn(uint64_t b, uint64_t e, std::vector<std::pair<uint64_t, uint
 		if (it->second > b) out.emplace_back(std::max(b, it->first), std::min(e, it->second));
 }
 // (N2+N3e) Sin reservar memoria: los recolectores la llaman por cada imagen candidata, cada fotograma.
+// (sin-coste-tex, 12-02) KYTY_SIN_COSTE_TEX=1 (apagado; KYTY_SIN_COSTE_TEX_AB=1 en una ventana de KYTY_CONVAR_AB): AnyOwned
+// sin su cronometro. Perfil 20261202-083657-156: ~1.100 llamadas/fot desde TextureCache::RunGarbageCollector (las imagenes
+// viejas, cada fotograma), dos QPC cada una (135 muestras de RtlQueryPerformanceCounter + Coste: ~0,17 %); la medida que
+// daban se pierde igual (us enteros por llamada: "2,4 ms en 1.854.768 llamadas"). La consulta es la misma.
+inline std::atomic<int>  g_sin_coste_modo {-1};
+inline std::atomic<int>* g_sin_coste_slot = nullptr;
+[[gnu::noinline]] inline int SinCosteLeer() {
+	const char* v    = std::getenv("KYTY_SIN_COSTE_TEX");
+	const char* ab   = std::getenv("KYTY_CONVAR_AB");
+	int         modo = v != nullptr && v[0] == '1' ? 1 : 0;
+	if (v != nullptr && v[0] == '0') modo = 0;
+	else if (ab != nullptr && std::strstr(ab, "KYTY_SIN_COSTE_TEX_AB") != nullptr) modo = 2;
+	int esperado = -1;
+	if (g_sin_coste_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
+		std::printf("[sin-coste-tex] KYTY_SIN_COSTE_TEX: %s\n",
+		            modo == 1 ? "encendido (AnyOwned sin cronometro)" : modo == 2 ? "lo deciden las ventanas de KYTY_CONVAR_AB" : "apagado (como antes)");
+		std::fflush(stdout);
+		return modo;
+	}
+	return esperado;
+}
+[[nodiscard]] inline bool SinCoste() {
+	int modo = g_sin_coste_modo.load(std::memory_order_relaxed);
+	if (modo < 0) modo = SinCosteLeer();
+	if (modo != 2) return modo == 1;
+	return AbInterruptores::Cached(g_sin_coste_slot, "KYTY_SIN_COSTE_TEX_AB") != 0;
+}
+inline bool AnyOwnedQuery(uint64_t b, uint64_t e) {
+	std::lock_guard<std::mutex> lock(OwnedMutex());
+	const auto&                 m  = Owned();
+	auto                        it = m.lower_bound(e);
+	if (it == m.begin()) return false;
+	--it;
+	return it->second > b;
+}
 inline bool AnyOwned(uint64_t b, uint64_t e) {
 	if (!On() || !g_any_owned.load(std::memory_order_relaxed)) return false;
+	if (SinCoste()) return AnyOwnedQuery(b, e);
 	Coste                       coste(kCQuery); // (N2+N3f) solo cuando hay rangos que mirar
 	std::lock_guard<std::mutex> lock(OwnedMutex());
 	const auto&                 m  = Owned();

@@ -546,6 +546,76 @@ void NoteEmulatorWrote(uint64_t begin, uint64_t end) {
 		c->ew[i >> 6u].fetch_or(uint64_t {1} << (i & 63u), std::memory_order_acq_rel);
 	}
 }
+// ---- (guardian-toma, 12-02) KYTY_GUARDIAN_TOMA=1 (apagado; KYTY_GUARDIAN_TOMA_AB=1 en una ventana de KYTY_CONVAR_AB).
+// Perfil 20261202-083657-156 (KYTY_SIM_CPUS=12, mapa 6ebf95526): NtResetWriteWatch 942 muestras propias (0,99 % = ~0,17
+// ms/fot), todas desde RaizWbGpuOwned (RegionManager::UpdateGpuProtection<1> en UploadDirtyRanges: TableBlocks/
+// TableDispatch y la copia lineal): el reset del write-watch de las paginas que la GPU toma, ~2 us por llamada. Es el mismo
+// "descartar los bits que hay ahora" que RaizWbEmulatorWrote ya se salta en el conjunto (98 % de sus resets saltados):
+// una pagina del conjunto esta protegida sin escritura sin hueco desde que su write-watch estaba limpio (o desde antes de
+// ser de la GPU), asi que ninguna escritura del juego puede haber llegado mientras la GPU la tiene. Se marca "ew" (sus bits
+// no son del juego): su salida del conjunto (VirtualProtect escribible, o reserva/commit encima) resetea el write-watch
+// antes de que vuelva a ser escribible, como hoy con las escrituras del emulador; y RaizWbGameWritten no da por escrita
+// por el juego una pagina que esta en el conjunto antes y despues de leer el write-watch (sus bits no pueden ser del
+// juego). Rango con alguna pagina fuera del conjunto, VERIFICA, o el guardian en A/B: el reset de siempre.
+std::atomic<uint64_t> g_toma_skip {0}, g_toma_reset {0}, g_toma_race {0}, g_filtered {0}, g_alloc_resets {0};
+std::atomic<int>       g_toma_modo {-1}; // -1 sin leer; 0 apagado, 1 encendido, 2 lo deciden las ventanas
+std::atomic<int>*      g_toma_slot = nullptr;
+[[gnu::noinline]] int TomaLeer() {
+	const char* v    = std::getenv("KYTY_GUARDIAN_TOMA");
+	const char* ab   = std::getenv("KYTY_CONVAR_AB");
+	int         modo = v != nullptr && v[0] == '1' ? 1 : 0;
+	if (v != nullptr && v[0] == '0') modo = 0;
+	else if (ab != nullptr && std::strstr(ab, "KYTY_GUARDIAN_TOMA_AB") != nullptr) modo = 2;
+	int esperado = -1;
+	if (g_toma_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
+		std::printf("[guardian-toma] KYTY_GUARDIAN_TOMA: %s (sin reset del write-watch al tomar la GPU paginas del conjunto del guardian)\n",
+		            modo == 1 ? "encendido" : modo == 2 ? "lo deciden las ventanas de KYTY_CONVAR_AB" : "apagado (como antes)");
+		std::fflush(stdout);
+		return modo;
+	}
+	return esperado;
+}
+bool TomaActiva() {
+	int modo = g_toma_modo.load(std::memory_order_relaxed);
+	if (modo < 0) modo = TomaLeer();
+	if (modo != 2) return modo == 1;
+	return AbInterruptores::Cached(g_toma_slot, "KYTY_GUARDIAN_TOMA_AB") != 0;
+}
+bool InSet(uint64_t page);
+// Every page of [begin, end) in the set (any size): one FindChunk per 2 MiB, one load per 64 pages.
+bool AllInSetRange(uint64_t begin, uint64_t end) {
+	if (end <= begin) return false;
+	for (uint64_t chunk = begin >> ChunkShift; chunk <= ((end - 1) >> ChunkShift); ++chunk) {
+		Chunk* c = FindChunk(chunk << ChunkShift, false);
+		if (c == nullptr) return false;
+		const uint64_t from = (std::max(begin, chunk << ChunkShift) >> 12u) & 511u;
+		const uint64_t to   = ((std::min(end, (chunk + 1) << ChunkShift) - 1) >> 12u) & 511u; // (inclusive)
+		for (uint64_t w = from >> 6u; w <= to >> 6u; ++w) {
+			const uint64_t lo   = w == (from >> 6u) ? (from & 63u) : 0;
+			const uint64_t hi   = w == (to >> 6u) ? (to & 63u) : 63;
+			const uint64_t mask = (hi == 63 ? ~uint64_t {0} : ((uint64_t {1} << (hi + 1)) - 1)) & ~((uint64_t {1} << lo) - 1);
+			if ((c->bits[w].load(std::memory_order_acquire) & mask) != mask) return false;
+		}
+	}
+	return true;
+}
+// NoteEmulatorWrote over a range, a fetch_or per 64 pages.
+void NoteEmulatorWroteRange(uint64_t begin, uint64_t end) {
+	if (end <= begin) return;
+	for (uint64_t chunk = begin >> ChunkShift; chunk <= ((end - 1) >> ChunkShift); ++chunk) {
+		Chunk* c = FindChunk(chunk << ChunkShift, false);
+		if (c == nullptr) continue;
+		const uint64_t from = (std::max(begin, chunk << ChunkShift) >> 12u) & 511u;
+		const uint64_t to   = ((std::min(end, (chunk + 1) << ChunkShift) - 1) >> 12u) & 511u;
+		for (uint64_t w = from >> 6u; w <= to >> 6u; ++w) {
+			const uint64_t lo   = w == (from >> 6u) ? (from & 63u) : 0;
+			const uint64_t hi   = w == (to >> 6u) ? (to & 63u) : 63;
+			const uint64_t mask = (hi == 63 ? ~uint64_t {0} : ((uint64_t {1} << (hi + 1)) - 1)) & ~((uint64_t {1} << lo) - 1);
+			c->ew[w].fetch_or(mask, std::memory_order_acq_rel);
+		}
+	}
+}
+
 bool InSet(uint64_t page) {
 	Chunk* c = FindChunk(page, false);
 	if (c == nullptr) return false;
@@ -620,9 +690,16 @@ auto Around(const void* address, SIZE_T size, F&& call) {
 	}
 	EnsureValid();
 	const Bounds r = RangeOf(address, size);
-	if (r.e > r.b) (void)Leave(r.b, r.e);
+	const bool   held = r.e > r.b && Leave(r.b, r.e);
 	auto result = call();
 	if (r.e > r.b) (void)Leave(r.b, r.e);
+	// (guardian-toma) Pages of the set whose write watch holds bits that are not the game's (an emulator write, or a GPU
+	// take with its reset skipped) leave it here without the "out" reset: reset now, if any of the range is still there
+	// (a commit over committed pages keeps their write watch; a free leaves nothing to reset: the call just fails).
+	if (held) {
+		NativeAnnounceReset(r.b, r.e - r.b);
+		g_alloc_resets.fetch_add(1, std::memory_order_relaxed);
+	}
 	return result;
 }
 
@@ -833,10 +910,13 @@ void Line() {
 	const auto   r = [s](std::atomic<uint64_t>& v) { return static_cast<double>(v.exchange(0, std::memory_order_relaxed)) / s; };
 	std::printf("[guardian] %.0f s, AB=%d%s: saltados/s: resets %.0f, GetWriteWatch %.0f | entradas: paginas %.0f/s, comprobaciones "
 	            "(syscall) %.0f/s, rechazadas %.0f/s, carreras perdidas %.0f/s | salidas: paginas %.0f/s, resets %.0f/s, "
-	            "reservas/liberaciones %.0f/s, vaciados %.0f/s | VERIFICA muestras %.0f/s, ESCRITURAS NO VISTAS %llu (total)\n",
+	            "reservas/liberaciones %.0f/s, vaciados %.0f/s | VERIFICA muestras %.0f/s, ESCRITURAS NO VISTAS %llu (total) | "
+	            "toma de la GPU (KYTY_GUARDIAN_TOMA): resets saltados %.0f/s, hechos %.0f/s, carreras %.0f/s; paginas del conjunto "
+	            "no dadas por escritas %.0f/s; resets al reservar encima %.0f/s\n",
 	            s, AbOn() ? 1 : 0, g_broken.load() ? " APAGADO POR VERIFICA" : "", r(g_skip_reset), r(g_skip_check), r(g_in_pages),
 	            r(g_in_checks), r(g_in_refused), r(g_lost_race), r(g_out_pages), r(g_out_resets), r(g_invalidations), r(g_clears),
-	            r(g_verify_samples), static_cast<unsigned long long>(g_verify_missed.load()));
+	            r(g_verify_samples), static_cast<unsigned long long>(g_verify_missed.load()), r(g_toma_skip), r(g_toma_reset),
+	            r(g_toma_race), r(g_filtered), r(g_alloc_resets));
 	std::fflush(stdout);
 }
 } // namespace Guardian
@@ -2816,7 +2896,31 @@ bool Guardian::PeekOwned(uint64_t page, bool* known) {
 
 void RaizWbGpuOwned(uint64_t vaddr, uint64_t size) noexcept {
 	if (size == 0 || !RaizWbGuardOn()) return;
-	NativeAnnounceReset(vaddr, size);
+	bool reset = true;
+#if defined(_WIN32)
+	// (guardian-toma, KYTY_GUARDIAN_TOMA) Every page in the guardian's set: no game write can reach them while they stay
+	// in it, and their "out" resets the write watch first (ew mark). Not with VERIFICA or with the guardian in an A/B
+	// (its windows off leave the set unused: bits not reset here would then count as the game's).
+	if (Guardian::TomaActiva()) {
+		Guardian::InstallOnce();
+		if (Guardian::g_ready.load(std::memory_order_relaxed) && !Guardian::Verify() && !Guardian::NamedInAb() && Guardian::Active()) {
+			Guardian::Line();
+			Guardian::EnsureValid();
+			const uint64_t gb = vaddr & ~uint64_t {0xfff}, ge = (vaddr + size + 0xfff) & ~uint64_t {0xfff};
+			if (Guardian::AllInSetRange(gb, ge)) {
+				Guardian::NoteEmulatorWroteRange(gb, ge);
+				if (Guardian::AllInSetRange(gb, ge)) {
+					reset = false;
+					Guardian::g_toma_skip.fetch_add(1, std::memory_order_relaxed);
+				} else {
+					Guardian::g_toma_race.fetch_add(1, std::memory_order_relaxed); // (an "out" meanwhile: reset as before)
+				}
+			}
+			if (reset) Guardian::g_toma_reset.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+#endif
+	if (reset) NativeAnnounceReset(vaddr, size);
 	g_wbg_owned_calls.fetch_add(1, std::memory_order_relaxed);
 	if (g_wbg_marked_count.load(std::memory_order_relaxed) == 0) return;
 	std::lock_guard lock(g_wbg_mutex);
@@ -2935,6 +3039,22 @@ void RaizWbGameWritten(uint64_t vaddr, uint64_t size, std::vector<uint64_t>* pag
 		Guardian::g_skip_check.fetch_add(1, std::memory_order_relaxed);
 	}
 #endif
+#if defined(_WIN32)
+	// (guardian-toma) The generations of the range's chunks before its write watch is read: a page in the set after the
+	// read whose chunk saw no "out" meanwhile was in it all along (an "in" over a page whose bits are the game's is
+	// refused): its bits are not the game's (an emulator write or a GPU take whose reset was skipped). Up to 8 chunks.
+	constexpr uint64_t GenMax = 8;
+	uint64_t           gens[GenMax] {};
+	Guardian::Chunk*   gen_chunks[GenMax] {};
+	const uint64_t     gen_first = vaddr >> Guardian::ChunkShift, gen_last = (vaddr + size - 1) >> Guardian::ChunkShift;
+	const bool         filtrar   = !guardian_skip && Guardian::Active() && gen_last - gen_first < GenMax;
+	if (filtrar) {
+		for (uint64_t k = 0; k <= gen_last - gen_first; ++k) {
+			gen_chunks[k] = Guardian::FindChunk((gen_first + k) << Guardian::ChunkShift, false);
+			if (gen_chunks[k] != nullptr) gens[k] = gen_chunks[k]->gen.load(std::memory_order_acquire);
+		}
+	}
+#endif
 	// (vigila-gpu) No GPU-owned page in it: WriteBackGpuOwned writes back none of it, its bits count nowhere.
 	const bool         medir = VigilaGpuMedir();
 	const bool         gpu   = medir ? VigilaAnyGpuPage(vaddr, size) : true;
@@ -2969,7 +3089,20 @@ void RaizWbGameWritten(uint64_t vaddr, uint64_t size, std::vector<uint64_t>* pag
 		}
 		g_vgpu_found.fetch_add(std::min<uint64_t>(total, Max), std::memory_order_relaxed);
 	}
-	for (uint64_t i = 0; i < total && i < Max; ++i) pages->push_back(found[i]);
+	for (uint64_t i = 0; i < total && i < Max; ++i) {
+#if defined(_WIN32)
+		if (filtrar) {
+			const uint64_t page = found[i] & ~uint64_t {0xfff};
+			const uint64_t k    = (page >> Guardian::ChunkShift) - gen_first;
+			if (k < GenMax && gen_chunks[k] != nullptr && gen_chunks[k]->gen.load(std::memory_order_acquire) == gens[k] &&
+			    Guardian::InSet(page)) {
+				Guardian::g_filtered.fetch_add(1, std::memory_order_relaxed);
+				continue;
+			}
+		}
+#endif
+		pages->push_back(found[i]);
+	}
 	if (g_wbg_marked_count.load(std::memory_order_relaxed) != 0) {
 		std::lock_guard lock(g_wbg_mutex);
 		const uint64_t  first = vaddr & ~uint64_t {0xfff};
