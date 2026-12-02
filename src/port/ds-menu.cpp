@@ -15,6 +15,7 @@
 #include "port/ds-resume.h"
 #include "port/ds-style.h" // (trucos11) the Demon's Souls remake look
 #include "port/ds-online.h" // (online5) Multijugador
+#include "port/ds-voz.h"    // (voz1) chat de voz de la sesion (ds-voz-ui.inc)
 
 #include "local/perf-overlay.h"
 #include "local/local-platform.h"
@@ -96,6 +97,7 @@ namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint3
 namespace Libs::Network::Online {
 void SetGameThreadHook(void (*hook)()); // (invocar6) libs/network.cpp: run on the game's matching thread (sceNpCheckCallback)
 uint32_t LastGameBlock(); // (tutorial1) libs/network.cpp: the block of the game's last /dsgame request (0xFFFFFFFF: tutorial)
+std::string Token();      // (voz1) libs/network.cpp: the relay token of the logged account
 } // namespace Libs::Network::Online
 
 namespace Port {
@@ -495,8 +497,10 @@ bool PadCaptureFeed(const SDL_Event& e) {
 // Window thread, before the game's handling: true when the event is the menu's.
 namespace MenuNativo { bool OnEvent(const SDL_Event& e); } // (menu-nativo) ds-menu-nativo.inc
 namespace Invocar { bool OnEvent(const SDL_Event& e); } // (invocar1) ds-invocar.inc, KYTY_INVOCAR=1
+namespace VozUi { void OnEvent(const SDL_Event& e, bool menu_open); } // (voz1) ds-voz-ui.inc: push to talk (never takes the event)
 namespace Nivel { void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit, float hx, float hy); float HeaderWidth(ImFont* f, float unit); } // (ranking1) ds-nivel.inc
 bool OnEvent(const SDL_Event& e) {
+	VozUi::OnEvent(e, g_open.load()); // (voz1) first: a key / button release is never missed (nothing is taken)
 	// (ds-pc-port8) While F2's save and quit runs, the game gets no input (it is closing).
 	if (Resume::SaveAndQuitActive()) {
 		switch (e.type) {
@@ -7313,11 +7317,13 @@ void DrawLauncher(float width, float height) {
 
 namespace MenuNativo { bool Visible(); bool NoticeActive(); }
 namespace Invocar { bool Visible(); } // (invocar1)
+namespace VozUi { bool Wanted(); } // (voz1) someone speaking: one atomic load
 bool WantsOverlay() {
 	return MenuNativo::Visible() || MenuNativo::NoticeActive() || // (menu-aplicar 3) what APLICAR did, on screen
 	       MetricsPanel::Shown() || g_open.load(std::memory_order_relaxed) || Resume::SaveAndQuitActive() || Anim::Closing() || // (ds-pc-port38: the fade-out)
 	       ChatUi::ToastActive() || // (chat1) a notice on screen
-	       Invocar::Visible();      // (invocar1) the F3 list or the Sí/No notice (KYTY_INVOCAR=1)
+	       Invocar::Visible() ||    // (invocar1) the F3 list or the Sí/No notice (KYTY_INVOCAR=1)
+	       VozUi::Wanted();         // (voz1) who is speaking (only while someone speaks)
 }
 
 // (port34) F2 > Ver trofeos: every trophy of the game, as the PS5's trophy page. Drawn with draw lists in one window of
@@ -10615,7 +10621,9 @@ void FriendsInline(float unit) {
 
 #include "port/ds-nivel.inc"   // (nivel1) the online level: points for the enemies killed online (before ds-invocar: its list shows them)
 #include "port/ds-regalos.inc" // (regalo1) online rewards: the cup's 200 souls and the gifts for the points (before ds-invocar: its worker feeds it)
+namespace VozUi { void Cycle(); bool ToggleMute(const std::string& name); void PadTalk(bool down); const char* ModeName(int m); void MicGlyph(ImDrawList* dl, ImVec2 c, float s, ImU32 col); std::string KeyLabel(); } // (voz1)
 #include "port/ds-invocar.inc" // (invocar1) KYTY_INVOCAR=1: F3 summon list and the Sí/No notice
+#include "port/ds-voz-ui.inc"  // (voz1) chat de voz: push to talk, the indicator, the F3 row, settings
 
 namespace Multiplayer {
 namespace On = Port::Online;
@@ -11034,6 +11042,30 @@ void SettingsBlock(float unit) {
 	ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::round(760 * unit));
 	ImGui::TextColored(kDim, "%s", I18n::T("Al cerrar el juego se envía a nuestro servidor un resumen de rendimiento (FPS, tirones, CPU, gráfica, RAM y VRAM) para optimizar el port con datos de PCs reales. No se guarda tu nombre, cuenta ni IP."));
 	ImGui::PopTextWrapPos();
+	{ // (voz1) Chat de voz: Apagado / Pulsar para hablar / Micro abierto, and the voices' volume; saved at once
+		const char* modes[3] = {I18n::T("Apagado"), I18n::T("Pulsar para hablar"), I18n::T("Micro abierto")};
+		int         mode     = std::clamp(g_saved.voice_mode, 0, 2);
+		int         vol      = g_saved.voice_volume;
+		ImGui::SetNextItemWidth(std::round(300 * unit));
+		const bool mode_changed = ImGui::Combo(I18n::T("Chat de voz"), &mode, modes, 3);
+		Anim::Highlight(unit);
+		ImGui::SetNextItemWidth(std::round(300 * unit));
+		const bool vol_changed = ImGui::SliderInt(I18n::T("Volumen de las voces"), &vol, 0, 200, "%d %%");
+		Anim::Highlight(unit);
+		if (mode_changed || ImGui::IsItemDeactivatedAfterEdit()) {
+			Settings on_disk;
+			if (!LoadSettings(g_rt.ini_path, &on_disk)) on_disk = g_saved;
+			for (Settings* s: {&on_disk, &g_saved, &g_edit}) s->voice_mode = mode, s->voice_volume = vol;
+			(void)SaveSettings(g_rt.ini_path, on_disk);
+		} else if (vol_changed) {
+			for (Settings* s: {&g_saved, &g_edit}) s->voice_volume = vol;
+		}
+		if (mode_changed) Port::Voz::SetMode(mode);
+		if (vol_changed) Port::Voz::SetVolume(vol);
+		ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::round(760 * unit));
+		ImGui::TextColored(kDim, "%s", I18n::T("Habla con los jugadores de tu sesión (cooperativo o duelo). Pulsar para hablar: mantén V (mando: botón del micro o START + Cuadrado). En el juego, F3 lo cambia o lo apaga. El micro solo se abre si hay alguien en tu sesión con la voz activada; el servidor no guarda nada."));
+		ImGui::PopTextWrapPos();
+	}
 	SalaBlock(unit); // (rando-online)
 	ImGui::TextColored(kDim, "%s", (std::string(I18n::T("Servidor: ")) + On::kPublicServer + I18n::T(" (todos los jugadores al mismo)")).c_str()); // (online10)
 	ImGui::SetNextItemWidth(std::round(420 * unit));
@@ -11455,6 +11487,7 @@ void DrawInGame(float width, float height) {
 	Nivel::Tick(); // (nivel1) every frame: the kills of this player (online only)
 	if (!g_open.load()) Invocar::Draw(width, height); // (invocar1) KYTY_INVOCAR=1
 	if (!g_open.load()) Regalo::Draw(width, height);  // (regalo1) a gift / souls notice
+	if (!g_open.load()) VozUi::Draw(width, height);   // (voz1) who is speaking (nothing when nobody speaks)
 	if (!g_open.load() && !Resume::SaveAndQuitActive() && MenuNativo::Visible()) { // (menu-nativo)
 		MenuNativo::Draw(width, height);
 		return;
@@ -11512,6 +11545,8 @@ void Presented() {
 	Cheats::Tick();      // (trucos) each presented frame (DrawInGame runs only with the overlay up); work every 0.5 s
 	ChatUi::Start();     // (chat1) once: the chat's worker (messages and friends' notices in the game)
 	Invocar::Start();    // (invocar1) once, only with KYTY_INVOCAR=1: the F3 list's worker
+	VozUi::Start();      // (voz1) once, with the online and an account: the voice chat's threads (ds-voz.cpp)
+	VozUi::Tick();       // (voz1) two atomic loads: the first-time notice, a pending settings.ini save
 	Multiplayer::AccountTick(); // (cuenta-auto) the account chosen with the server down: created when it answers
 }
 
