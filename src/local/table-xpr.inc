@@ -2927,6 +2927,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	uint64_t       mdraw_emit  = 0;
 	uint32_t       mdraw_break = LiveCensus::Mdraw::Breaks; // (Breaks: a member)
 	uint32_t       mdraw_ud    = 0;                         // a member's per-draw words of the vertex stage that differ
+	uint32_t       mdraw_wide  = UINT32_MAX; // (rachas) a wide member's other user data words that differ (UINT32_MAX: none)
 	if (mdraw) {
 		LiveCensus::Mdraw::t_entry = 0;
 		auto&       last   = LiveCensus::Mdraw::g_last;
@@ -2972,6 +2973,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 				}
 			if (other[0] != 0 || other[1] != 0) {
 				mdraw_break = other[0] != 0 ? LiveCensus::Mdraw::BUdVs : LiveCensus::Mdraw::BUdPs;
+				mdraw_wide  = static_cast<uint32_t>(__builtin_popcount(other[0]) + __builtin_popcount(other[1])); // (rachas)
 				for (uint32_t st = 0; st < 2; ++st)
 					for (uint32_t i = 0; i < 32; ++i)
 						if (((other[st] >> i) & 1u) != 0) ++LiveCensus::Mdraw::g_c.ud_break[st][i];
@@ -2987,6 +2989,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			++c.members;
 			c.member_draws += commands.size();
 			++LiveCensus::Mdraw::g_group_calls;
+			++LiveCensus::Mdraw::g_wide_calls; // (rachas)
 			for (uint32_t st = 0; st < 2; ++st)
 				for (uint32_t i = 0; i < 32; ++i)
 					last.ud[st][i] = st < stages && i < user_data[st].size() ? user_data[st][i] : 0u;
@@ -3849,7 +3852,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		// (C1 on: no arguments read nor blocks copied, so that the OFF window's members cost what the ON window's do.)
 		const bool     detail    = LiveCensus::Mdraw::SkipMode() == 0;
 		if (mdraw_break == LiveCensus::Mdraw::Breaks && reinterpret_cast<uint64_t>(set) != last.set)
-			mdraw_break = LiveCensus::Mdraw::BSet;
+			mdraw_break = LiveCensus::Mdraw::BSet, mdraw_wide = 0; // (rachas: the same user data, another image set)
 		++c.calls;
 		c.draws += draws;
 		c.all_cycles += mdraw_end - mdraw_start;
@@ -3882,10 +3885,28 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			for (uint32_t st = 0; st < stages && detail; ++st)
 				if (table.blocks[st] != last.blocks[st]) blocks_differ = true;
 			if (blocks_differ) ++c.fields[LiveCensus::Mdraw::FBlocks];
+			++LiveCensus::Mdraw::g_wide_calls; // (rachas: a strict member is in the wide run too)
 		} else {
 			++c.breaks[mdraw_break];
 			LiveCensus::Mdraw::Close();
 			LiveCensus::Mdraw::g_group_calls = 1;
+			if (mdraw_wide != UINT32_MAX) {
+				// (rachas) A wide member: what one translation of the program and state with the per-draw data in a
+				// buffer would take; its cost, its words, whether its blocks came out as the call before's anyway.
+				++LiveCensus::Mdraw::g_wide_calls;
+				++c.wide;
+				c.wide_draws += draws;
+				c.wide_cycles += mdraw_end - mdraw_start;
+				c.wide_emit += mdraw_end - emit_at;
+				++c.wide_words[mdraw_wide == 0 ? 0 : mdraw_wide == 1 ? 1 : mdraw_wide == 2 ? 2 : mdraw_wide <= 4 ? 3 : 4];
+				bool same = detail;
+				for (uint32_t st = 0; st < stages && same; ++st)
+					if (table.blocks[st] != last.blocks[st]) same = false;
+				if (same) ++c.wide_blocks_same;
+			} else {
+				LiveCensus::Mdraw::CloseWide();
+				LiveCensus::Mdraw::g_wide_calls = 1;
+			}
 		}
 		last.valid      = direct == nullptr && !commands.empty() && index_base != 0;
 		last.writes     = writes;
