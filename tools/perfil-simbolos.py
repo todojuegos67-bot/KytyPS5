@@ -59,6 +59,8 @@ class Symbolizer:
 
     def func(self, token):
         """'exe+0x1234' -> function name; other modules stay 'module' (+RVA for self listings)."""
+        if token.startswith("eboot+0x"):
+            return token  # (perfil-juego: direccion del eboot para Ghidra)
         if not token.startswith("exe+0x"):
             return token.split("+")[0]
         if token in self.cache:

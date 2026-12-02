@@ -1025,6 +1025,8 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/tex-guarda.cpp"
 	"${KYTY_SOURCE_DIR}/local/juego3.h"
 	"${KYTY_SOURCE_DIR}/local/juego3.cpp"
+	"${KYTY_SOURCE_DIR}/local/perfil-juego.h"
+	"${KYTY_SOURCE_DIR}/local/perfil-juego.cpp"
 	"${KYTY_SOURCE_DIR}/local/dyn-multiplier.h"
 	"${KYTY_SOURCE_DIR}/local/frame-gen.h"
 	"${KYTY_SOURCE_DIR}/local/frame-gen.cpp"
