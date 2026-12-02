@@ -9,9 +9,10 @@
 //       +0x60 FUN_0002de30: the same data the game's own saves hold: event flags, character, inventory, tendencies,
 //       bloodstain, map and position), plus the _SaveData copy and marker of =1 (the safety net), and the save sandbox
 //       (Libs::SaveData::SetSandbox: every save the game makes during the rush goes to _SaveData-bossrush and is thrown away).
-//     - During the rush the player cannot die: the character's own "no dead" bit (ChrIns+0x57e bit 20 = byte +0x580 |=
-//       0x10, read by FUN_00325890 "set HP": HP stays at 1); HP 1 = defeat. A death that skips it (FUN_00328570 "kill",
-//       some falls) is waited out (the game respawns the player) and undone the same way.
+//     - (brvivo) During the rush the player dies for real (the death and the game's "HAS MUERTO" are seen; see Tick): the
+//       way back starts 3.5 s after the game's death event, before its reload, and waits for the game's respawn under
+//       the fog (WaitAlive) before cp11_gameLoad. (Until brvivo the "no dead" bit, ChrIns byte +0x580 |= 0x10 read by
+//       FUN_00325890, kept HP at 1 and HP 1 was the defeat: no death was seen.)
 //     - Back (won, defeat, abandoned): "+cp11_gameLoad /temp0/kytybossrush.sav" (FUN_002ed0c0: file read FUN_0082e850,
 //       the save object's loader vtable +0x38 FUN_00894d60 -> +0x58 FUN_00027550, THE SAME loader Continue uses: event
 //       flags reset FUN_002a6dc0 + FUN_002a7ad0, PlayerGameData *(*(0x27e6948)+0x10) stats / souls +0x80 / form +0x94 /
@@ -539,6 +540,68 @@ constexpr Arena kArenas[] = {
 	{1, 0, 2101, 821, -1, {8.89f, -578.61f, -109.11f}, {10.05f, -588.12f, -265.62f}, "m01_00_00_00"}, // Rey Allant (AllantGo)
 };
 static_assert(sizeof(kArenas) / sizeof(kArenas[0]) == sizeof(kBosses) / sizeof(kBosses[0]), "one arena per boss");
+// (brvivo) A boss defeated in the save must start its fight as if it never was. The maps' Lua (m0A_0B_00_00.lua /
+// _eventboss.lua, the game's own luabnd) reads, in Initialize_* (run on every load of the map: FUN_002a6890 queues
+// "Initialize_%hS" and "EventBoss_Initialize_%hS"), the boss's defeated flag (global, cleared by TravelWorker) and a
+// few flags of the map's own block (< 0xc80: FUN_002a7460 writes the current block's at bits[flag >> 3] when block ==
+// byte bits+0x3cd3, else its copy at bits + 0x8d0 + 400 * (block - 1); cp11_gameLoad's FUN_002a7ad0 reloads both
+// areas and that byte from the save). Every boss's logic is off at load (EnableLogic(<boss>, false)) and turned on by
+// its fight-start event. Where that event depends on an intro cutscene flag that the script does NOT reset itself
+// while the boss lives (SingleReset), a cutscene already seen (flag 1, always the case once the boss was killed)
+// changes the start to "region entered + the fog's ANIMEID_WALK_LONG ended" (OnChrAnimEnd), which never comes when the
+// player arrives inside the arena: the boss stays idle. With the flag 0 the start is the cutscene's end, the state of
+// a boss never reached (Tower Knight / Penetrator / False King, 5498d4f: they fought). The table (flag, value "never
+// reached"): Tower Knight m02_01 584 (OnEvent_585 via REMO_FINISH of 584); Penetrator m02_02 1036 (OnEvent_1037);
+// False King m02_03 1540, 1545 (OnEvent_1572 via REMO_FINISH of 1545); Leechmonger m05_00 162 (OnEvent_163, 163 reset
+// by the script); Flamelurker m06_01 522 (OnEvent_523). The others need nothing: Judge 641, Old Hero 4897, Maneater
+// 525, Dirty Colossus 537, Astraea 1033, Armor Spider 113 start on a region alone; Storm King 1541, Fool's Idol 382,
+// Dragon God 6410 / 6411 are SingleReset by their script; Old Monk (m04_02, 1030 / ForceSummon) is left as it is.
+struct LocalFlag {
+	uint32_t flag;
+	bool     on;
+};
+struct LocalSet {
+	int       boss; // kBosses index
+	LocalFlag f[2];
+	int       n;
+};
+constexpr LocalSet kLocal[] = {
+	{1, {{584, false}}, 1},                  // Caballero de la Torre (m02_01)
+	{2, {{1036, false}}, 1},                 // Penetrador (m02_02)
+	{3, {{1540, false}, {1545, false}}, 2},  // Falso Rey (m02_03)
+	{13, {{162, false}}, 1},                 // Monstruo Sanguijuela (m05_00)
+	{5, {{522, false}}, 1},                  // Acechador de Fuego (m06_01)
+};
+// (brvivo) Phalanx: its core and its 38 hoplites (c5001 + Jr 860..897, m02_00_00_00_eventboss.lua) are made at load by
+// BossInit_Phalanx -> BossInit_Phalanx3: ForceSetOmissionLevel(800 and each Jr, true, -1) (LuaFunc_NoOmission: not
+// updated, not drawn) and EnableLogic false. Only PhalanxStandBy turns them on (SetDoesUpdateByPhalanx(true),
+// ForceSetOmissionLevel(.., 0), SetAlwaysDrawForEvent, the Jr's logic), and only OnEvent_110 calls it: the fog door's
+// action (OnPlayerActionInRegionAttribute(110, region 2895, HELPID_GO_TO_IN)). Then crossing into region 2887 (box
+// 37 x 62 x 1.5 at 17.0 30.1 -9.0, the arena floor) runs OnEvent_114: PhalanxEventStart (EnableLogic 800), the boss bar
+// (SetBossGauge 800), BGM. The archstone start 998 (17.5 30.46 5.9) is inside 2887 and behind the boss: the core was
+// there (entity 800, HP 1150/1150, 5498d4f's log) but never stood by: "no aparece". So the Phalanx is reached at its fog:
+// after the warp to 998 (the map loaded, Initialize run with 4096 = 0), the player is put at the fog door, inside region
+// 2895 (box 5.5 x 1.2 x 1.4 at 17.50 30.10 -42.10, MSB m02_00_00_00), facing the arena (+z, yaw 0: the MSB start 998
+// rotY 175 faces -z): the game's own "go through the fog" prompt, its own walk in, its own start.
+struct FogDoor {
+	int   boss;
+	int   region;
+	float at[3], yaw;
+	float box[3], dims[3]; // the region (bottom centre, width x / depth z / height y), for the log's check
+};
+constexpr FogDoor kFog[] = {
+	{0, 2895, {17.50f, 30.30f, -42.30f}, 0.0f, {17.50f, 30.10f, -42.10f}, {5.5f, 1.2f, 1.4f}}, // Falange
+};
+const FogDoor* FogOf(int b) {
+	for (const auto& d: kFog)
+		if (d.boss == b) return &d;
+	return nullptr;
+}
+const LocalSet* LocalOf(int b) {
+	for (const auto& s: kLocal)
+		if (s.boss == b) return &s;
+	return nullptr;
+}
 float Dist3(const float* a, const float* b) {
 	const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
 	return std::sqrt(dx * dx + dy * dy + dz * dz);
@@ -625,6 +688,84 @@ std::string WaitArena(int b) {
 	              MapUid(), xyz[0], xyz[1], xyz[2], Dist3(xyz, a.sp));
 	return s;
 }
+// (brvivo) kLocal on the game thread, in the map now loaded (the boss's own block): each flag in the current block's
+// bits AND in that block's copy (as AllantGo). Logged before -> after. Returns 1 changed, 0 already so, -1 failed.
+int ApplyLocal(int b) {
+	using namespace std::chrono_literals;
+	const LocalSet* s = LocalOf(b);
+	if (s == nullptr) return 0;
+	struct Out {
+		std::atomic<int> done {0};
+		int              block = -1, before[2] {-1, -1}, after[2] {-1, -1};
+	};
+	auto out = std::make_shared<Out>(); // (outlives a late job)
+	Inv::Post([out, s] {
+		const uint64_t bits = Rd64(RandoTrofeos::kFlagsPtr);
+		uint8_t        blk  = 0;
+		if (bits < 0x10000 || !Gr(bits + 0x3cd3, &blk, 1) || blk < 1 || blk > 8) {
+			out->block = blk;
+			out->done  = -1;
+			return;
+		}
+		out->block = blk;
+		for (int i = 0; i < s->n; i++) {
+			const uint32_t f = s->f[i].flag;
+			auto*          p = reinterpret_cast<volatile uint8_t*>(bits + (f >> 3u));
+			auto*          c = reinterpret_cast<volatile uint8_t*>(bits + 0x8d0 + 400u * (blk - 1u) + (f >> 3u));
+			const uint8_t  m = static_cast<uint8_t>(1u << (f & 7u));
+			out->before[i]   = (*p & m) ? 1 : 0;
+			*p               = static_cast<uint8_t>(s->f[i].on ? (*p | m) : (*p & ~m));
+			*c               = static_cast<uint8_t>(s->f[i].on ? (*c | m) : (*c & ~m));
+			out->after[i]    = (*p & m) ? 1 : 0;
+		}
+		out->done = 1;
+	});
+	for (int i = 0; i < 50 && out->done.load() == 0; i++) std::this_thread::sleep_for(100ms);
+	std::string list;
+	bool        changed = false;
+	for (int i = 0; i < s->n; i++) {
+		char t[64];
+		std::snprintf(t, sizeof(t), "%s%u: %d -> %d", i ? ", " : "", s->f[i].flag, out->before[i], out->after[i]);
+		list += t;
+		changed |= out->before[i] != out->after[i];
+	}
+	std::printf("[bossrush] %s: banderas locales del bloque %d (mapa 0x%08x) [%s]: %s\n", kBosses[b].name, out->block, MapUid(), list.c_str(),
+	            out->done.load() != 1 ? "FALLO (bloque no leido)" : changed ? "cambiadas: se recarga la arena para que el guion las lea" : "ya estaban bien");
+	std::fflush(stdout);
+	return out->done.load() != 1 ? -1 : changed ? 1 : 0;
+}
+// (brvivo) The player put at the boss's fog door (kFog), the game's warp request (as demonsSoulsWarp.cpp WarpPlayer).
+// true: standing inside the fog's region. Logged.
+bool PutAtFog(int b) {
+	using namespace std::chrono_literals;
+	const FogDoor* d = FogOf(b);
+	if (d == nullptr) return true;
+	const FogDoor door = *d;
+	Inv::Post([door] {
+		const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
+		float          ang[4] {};
+		if (body == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16)) return;
+		ang[1]             = door.yaw;
+		const float pos[4] = {door.at[0], door.at[1], door.at[2], 1.0f};
+		auto*       req    = reinterpret_cast<uint8_t*>(ctrl);
+		std::memcpy(req + 0x100, pos, sizeof(pos));
+		std::memcpy(req + 0x110, ang, sizeof(ang));
+		std::atomic_signal_fence(std::memory_order_seq_cst);
+		*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
+	});
+	float xyz[3] {}, yaw = 0;
+	bool  in = false;
+	for (int i = 0; i < 12 && !in; i++) { // 3 s
+		std::this_thread::sleep_for(250ms);
+		if (!Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw)) continue;
+		in = std::fabs(xyz[0] - door.box[0]) <= door.dims[0] * 0.5f + 0.3f && std::fabs(xyz[2] - door.box[2]) <= door.dims[1] * 0.5f + 0.3f &&
+		     xyz[1] >= door.box[1] - 0.5f && xyz[1] <= door.box[1] + door.dims[2] + 0.5f;
+	}
+	std::printf("[bossrush] %s: puesto en la puerta de niebla (region %d): jugador en %.2f %.2f %.2f giro %.2f, %s\n", kBosses[b].name, door.region, xyz[0],
+	            xyz[1], xyz[2], yaw, in ? "DENTRO de la region: el juego ofrece atravesar la niebla" : "FUERA de la region");
+	std::fflush(stdout);
+	return in;
+}
 void End(const char* why);
 void TravelFail(const Boss& boss, const std::string& why) { // (g_m NOT held) the fog lifts, the reason shown, back home
 	std::printf("[bossrush] %s: NO se pudo llegar al jefe: %s; vuelta a donde estabas\n", boss.name, why.c_str());
@@ -674,6 +815,16 @@ void TravelWorker(int b) {
 	} else {
 		if (!GameWarp(ar.area, ar.sect, ar.spawn)) return TravelFail(boss, "el juego no aceptó el viaje (WarpNextStage)");
 		if (const std::string w = WaitArena(b); !w.empty()) return TravelFail(boss, w);
+		// (brvivo) The map's own block flags as for a boss never reached; if any changed, the arena loaded again (the
+		// same warp) so that Initialize_* reads them.
+		if (ApplyLocal(b) == 1) {
+			if (!GameWarp(ar.area, ar.sect, ar.spawn)) return TravelFail(boss, "el juego no aceptó el viaje (WarpNextStage, segunda carga)");
+			const bool reloaded = WaitLoad(); // (the player already stands at the start: wait for the load itself first)
+			std::printf("[bossrush] %s: segunda carga de la arena %s\n", boss.name, reloaded ? "hecha" : "NO vista en 10 s");
+			std::fflush(stdout);
+			if (const std::string w = WaitArena(b); !w.empty()) return TravelFail(boss, w);
+			ApplyLocal(b); // (read back: "ya estaban bien")
+		}
 	}
 	// 3. The boss, by its entity, alive (the map's characters may come a little after the player).
 	float   bpos[3] {}, me[3] {}, yaw = 0;
@@ -692,6 +843,7 @@ void TravelWorker(int b) {
 	            ar.spawn, c ? Dist3(me, bpos) : -1.0f);
 	std::fflush(stdout);
 	if (st != 0 || hp <= 0) return TravelFail(boss, c ? "el jefe ya está muerto en la arena" : "el jefe no está en la arena (entidad " + std::to_string(ar.ent) + ")");
+	if (!allant && FogOf(b) != nullptr) PutAtFog(b); // (brvivo) the Phalanx: its own fog door (see kFog)
 	if (allant) { // (bossrush-allant) the lower Nexus is long: the player put 10 m from him, facing him (the warp request)
 		float dx = me[0] - bpos[0], dz = me[2] - bpos[2];
 		const float d = std::sqrt(dx * dx + dz * dz);
@@ -724,7 +876,7 @@ void TravelWorker(int b) {
 	std::printf("[bossrush] %s: combate vigilado (victoria = bandera %u de 0 a 1 + entidad %d muerta + jugador en la arena)\n", boss.name, boss.flag, ar.ent);
 	std::fflush(stdout);
 	std::lock_guard lock(g_m);
-	Say(std::string(I18n::T("Lucha contra: ")) + I18n::T(boss.name));
+	Say(std::string(I18n::T("Lucha contra: ")) + I18n::T(boss.name) + (FogOf(b) != nullptr ? std::string(" · ") + I18n::T("Atraviesa la niebla para empezar") : std::string()));
 }
 void TravelNext() { // (g_m held)
 	if (g_queue.empty()) return;
@@ -1116,14 +1268,67 @@ void Tick() {
 	std::vector<uint8_t>        f;
 	uint64_t                    ptr = 0;
 	const uint64_t              chr = PlayerChr();
-	const int                   hp_floor = Mode() == 2 ? 1 : 0; // (bossrush2) =2: "no dead" keeps HP at 1: that is the defeat
-	if (Mode() == 2 && chr != 0) PostNoDead();
-	if (g_traveling.load()) dead = 0;
-	else if (chr != 0) dead = Rd32s(chr + 0x710) <= hp_floor && Rd32s(chr + 0x718) > 1 ? dead + 1 : 0;
-	if (dead >= 2) { // (twice in a row, 0.5 s)
-		dead = 0;
-		End(Mode() == 2 ? "Has caído en el Boss Rush." : "Has muerto en el Boss Rush.");
-		return;
+	// (brvivo) =2: the player really dies now (no "no dead" bit any more): the death and the game's own "HAS MUERTO" are
+	// seen, and the way back starts just before the game's own reload. The game's global_event.lua (all maps):
+	// OnCharacterDead(99999, 10000, "OnEvent_4000") -> SetEventFlag(16700, 1), BP_ShowTextEffect(TEXT_TYPE_Dead)
+	// ("HUD_EventMessage_YouDied") at once, SoloPlayDeath at 0 s: SetEventFlag(4047, 1), OnKeyTime2
+	// BP_ForceEndTextEffect at 3.8 s and SoloPlayDeath_1 at 4.0 s -> SoloPlayDeath_2: SetDefaultMapUid(archstone),
+	// WarpNextStageKick (the reload), SetChrTypeDataGreyNext (soul form), UpDateBloodMark (bloodstain). So: the game's
+	// death event seen by its flag 4047 (or 16700) going 0 -> 1, the fog of the way back 3.5 s after it (the text shown
+	// 3.5 of its 3.8 s); if the event is not seen, 5 s after HP 0; at once if the player's place is already gone (the
+	// reload began). The game's reload then runs under the fog, and ReturnWorker waits for it (WaitAlive) before
+	// cp11_gameLoad, which puts back the souls, the form, the bloodstain, the tendencies and the flags (checked:
+	// "comprobacion"). Every save of the game meanwhile goes to the sandbox.
+	static Clock::time_point death_at {}, event_at {};
+	static int               death_rush = -1, last_ev = -1;
+	if (death_rush != g_rush_id.load()) death_rush = g_rush_id.load(), death_at = {}, event_at = {}, last_ev = -1;
+	if (Mode() == 2) {
+		float          pxyz[3] {}, pyaw = 0;
+		const bool     place = chr != 0 && Loader::DemonsSoulsWarp::PlayerPlace(pxyz, &pyaw);
+		const uint64_t fbits = Rd64(RandoTrofeos::kFlagsPtr);
+		uint8_t        fb1 = 0, fb2 = 0;
+		const int      ev = fbits >= 0x10000 && Gr(fbits + (4047u >> 3u), &fb1, 1) && Gr(fbits + (16700u >> 3u), &fb2, 1)
+		                        ? ((fb1 >> (4047u & 7u)) & 1) | (((fb2 >> (16700u & 7u)) & 1) << 1)
+		                        : -1;
+		const bool     ev_up = ev >= 0 && last_ev >= 0 && (ev & ~last_ev) != 0; // 4047 or 16700 from 0 to 1
+		if (ev >= 0) last_ev = ev;
+		const auto ms_since = [&](Clock::time_point t) { return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - t).count()); };
+		if (g_traveling.load()) {
+			death_at = event_at = {};
+		} else {
+			if (death_at == Clock::time_point {} && chr != 0 && Rd32s(chr + 0x710) <= 0 && Rd32s(chr + 0x718) > 1) {
+				death_at = now;
+				std::printf("[bossrush] muerte: vida 0 (se deja ver la muerte y \"HAS MUERTO\"; el juego recarga a los 4.0 s de su evento de muerte)\n");
+				std::fflush(stdout);
+			}
+			if (ev_up && event_at == Clock::time_point {} && death_at != Clock::time_point {}) { // (only with HP 0: 4047 is also
+				                                                                                    // set by other reloads, e.g. the archstone)
+				event_at = now;
+				std::printf("[bossrush] muerte: evento de muerte del juego (bandera 4047/16700 a 1) a los %lld ms de la vida 0\n", ms_since(death_at));
+				std::fflush(stdout);
+			}
+			if (death_at != Clock::time_point {}) {
+				const bool reload = !place; // (the game's reload already began)
+				const bool by_ev  = event_at != Clock::time_point {} && ms_since(event_at) >= 3500;
+				const bool by_hp  = event_at == Clock::time_point {} && ms_since(death_at) >= 5000;
+				if (reload || by_ev || by_hp) {
+					std::printf("[bossrush] muerte: vuelta a los %lld ms de la vida 0 (%s)\n", ms_since(death_at),
+					            reload ? "el juego ya empezaba a recargar" : by_ev ? "3.5 s tras el evento de muerte, antes de la recarga del juego" : "5 s, sin evento visto");
+					std::fflush(stdout);
+					death_at = event_at = {};
+					End("Has caído en el Boss Rush.");
+					return;
+				}
+			}
+		}
+	} else {
+		if (g_traveling.load()) dead = 0;
+		else if (chr != 0) dead = Rd32s(chr + 0x710) <= 0 && Rd32s(chr + 0x718) > 1 ? dead + 1 : 0;
+		if (dead >= 2) { // (twice in a row, 0.5 s)
+			dead = 0;
+			End("Has muerto en el Boss Rush.");
+			return;
+		}
 	}
 	if (const int st = NetState(); st == 3 || st == 6) {
 		Leave("Sesión online: el Boss Rush termina.");
@@ -1147,10 +1352,7 @@ void Tick() {
 		completed_now = true;
 		Say(std::string(I18n::T("Jefe derrotado: ")) + I18n::T(b.name));
 		Notice(std::string(I18n::T("Jefe derrotado: ")) + I18n::T(b.name) + " · " + I18n::T("1000 almas y un objeto al volver"), 'W');
-		if (Mode() == 2) {
-			if (g_chain && !g_queue.empty()) TravelNext();
-			else g_victory_at = now;
-		}
+		if (Mode() == 2) g_victory_at = now; // (brvivo) the next boss or the way back only after the victory is seen (below)
 	};
 	static int rush_seen = -1, told = -1;
 	if (rush_seen != g_rush_id.load()) { // a new rush: no base yet
@@ -1162,6 +1364,37 @@ void Tick() {
 	if (Mode() == 2) {
 		// =2: the fight armed by TravelWorker (the boss found alive in its arena, its flag read back at 0 after the load).
 		const int  fb   = g_fight.load();
+		// (brvivo) Whether the boss came alive: its first move (> 0.5 m) or its first damage, and the player's own
+		// distance then; "quieto" if neither in 90 s (the fight did not start).
+		static int               act_fight = -1, act_rush = -1;
+		static bool              act_told  = false;
+		static float             act_p0[3] {};
+		static int32_t           act_hp0   = -1;
+		static Clock::time_point act_t0 {};
+		if (fb >= 0 && !g_traveling.load()) {
+			if (act_fight != fb || act_rush != g_rush_id.load()) {
+				act_fight = fb, act_rush = g_rush_id.load(), act_told = false, act_t0 = now, act_hp0 = -1;
+				BossState(fb, act_p0, &act_hp0);
+			} else if (!act_told) {
+				float   p[3] {}, me[3] {}, yaw = 0;
+				int32_t hp    = -1;
+				BossState(fb, p, &hp);
+				const float moved = Dist3(p, act_p0);
+				const auto  secs  = std::chrono::duration_cast<std::chrono::milliseconds>(now - act_t0).count() / 1000.0;
+				Loader::DemonsSoulsWarp::PlayerPlace(me, &yaw);
+				if (moved > 0.5f || (act_hp0 > 0 && hp >= 0 && hp < act_hp0)) {
+					act_told = true;
+					std::printf("[bossrush] %s: jefe ACTIVO a los %.1f s (se movio %.1f m, vida %d/%d; jugador a %.1f m de el, en %.1f %.1f %.1f)\n", kBosses[fb].name,
+					            secs, moved, hp, act_hp0, Dist3(me, p), me[0], me[1], me[2]);
+					std::fflush(stdout);
+				} else if (secs >= 90.0) {
+					act_told = true;
+					std::printf("[bossrush] %s: jefe QUIETO tras 90 s (vida %d/%d, sin moverse; jugador a %.1f m de el, en %.1f %.1f %.1f)\n", kBosses[fb].name, hp,
+					            act_hp0, Dist3(me, p), me[0], me[1], me[2]);
+					std::fflush(stdout);
+				}
+			}
+		}
 		if (fb >= 0 && !g_traveling.load()) {
 			const Boss& b   = kBosses[fb];
 			const int   bit = Bit(f, b.flag);
@@ -1198,7 +1431,40 @@ void Tick() {
 	prev     = std::move(f);
 	prev_ptr = ptr;
 	if (completed_now) CheckTrophy(); // (bossrush-lista) the gold trophy when the last one is done
-	if (g_victory_at != Clock::time_point {} && now - g_victory_at > std::chrono::seconds(8)) {
+	// (brvivo) After a victory: the boss's death, the game's banner and the souls seen before the next boss or the way
+	// back. The maps' Lua (e.g. m02_00_00_00.lua OnEvent_4096, the same in every boss map): the defeated flag at the
+	// boss's death, OnEvent_<flag>_3 at 4.0 s -> OnShowKillDemonDialog -> BP_ShowTextEffect(TEXT_TYPE_KillDemon)
+	// ("HUD_EventMessage_DemonVanquished", g_BPActiveTextEffectDisplayTime 3 s): the banner from ~4 s to ~7.5 s. So: at
+	// least 8.5 s after the victory and the souls (PlayerGameData +0x80) unchanged for 1.5 s; 15 s at most.
+	static int               souls_last = -1;
+	static Clock::time_point souls_since {};
+	if (Mode() == 2 && g_victory_at != Clock::time_point {}) {
+		const uint64_t gdm = Rd64(kEb + 0x27e6948), pgd = gdm ? Rd64(gdm + 0x10) : 0;
+		const int32_t  souls = pgd ? Rd32s(pgd + 0x80) : -1;
+		if (souls != souls_last) {
+			if (souls_last >= 0 && souls > souls_last)
+				std::printf("[bossrush] victoria: almas %d -> %d (+%d) a los %lld ms\n", souls_last, souls, souls - souls_last,
+				            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - g_victory_at).count()));
+			souls_last  = souls;
+			souls_since = now;
+		}
+		const auto ms     = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_victory_at).count();
+		const bool steady = now - souls_since >= std::chrono::milliseconds(1500);
+		if ((ms >= 8500 && steady) || ms >= 15000) {
+			g_victory_at = {};
+			souls_last   = -1;
+			bool next = false;
+			{
+				std::lock_guard lock(g_m);
+				next = g_chain && !g_queue.empty();
+				std::printf("[bossrush] victoria: %s a los %lld ms (letrero y almas vistos%s)\n", next ? "al siguiente jefe" : "vuelta", static_cast<long long>(ms),
+				            steady ? "" : "; almas aun cambiando: tope 15 s");
+				std::fflush(stdout);
+				if (next) TravelNext();
+			}
+			if (!next) End("¡Boss Rush completado!"); // (End takes g_m itself)
+		}
+	} else if (Mode() != 2 && g_victory_at != Clock::time_point {} && now - g_victory_at > std::chrono::seconds(8)) {
 		g_victory_at = {};
 		End("¡Boss Rush completado!");
 	}
