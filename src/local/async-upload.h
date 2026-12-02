@@ -12,6 +12,7 @@
 #include "common/guardedCopy.h"
 #include "raiz.h" // (raiz2: KYTY_RAIZ, CopyFrom)
 #include "tiron8.h" // (tiron8: KYTY_TIRON8)
+#include "subida-caminos.h" // (subida-caminos: diagnostico por camino, KYTY_RAM_DIAG)
 
 namespace Libs::LibKernel::Memory {
 bool NativeGuardedRead(void* destination, const void* guest, uint64_t size); // (raiz2, kernel/memory.h)
@@ -314,7 +315,9 @@ private:
 				if (helper) break;
 				const auto called = std::chrono::steady_clock::now();
 				call(job);
-				LiveCounters::Add(LiveCounters::UploadCallUs, since(called));
+				const auto called_us = since(called);
+				LiveCounters::Add(LiveCounters::UploadCallUs, called_us);
+				if (SubidaCaminos::On()) SubidaCaminos::Sumar(SubidaCaminos::Prot, job.size, called_us); // (subida-caminos)
 				++done;
 				continue;
 			}
@@ -331,11 +334,14 @@ private:
 			}
 			const auto protecting = std::chrono::steady_clock::now();
 			Protections(done, end, lanes);
-			LiveCounters::Add(LiveCounters::UploadCallUs, since(protecting));
+			const auto protected_us = since(protecting);
+			LiveCounters::Add(LiveCounters::UploadCallUs, protected_us);
+			if (SubidaCaminos::On()) SubidaCaminos::Sumar(SubidaCaminos::Prot, 0, protected_us); // (subida-caminos)
 			CopyRun(done, end, bytes);
 			done = end;
 		}
 		if (!helper) LiveCounters::Add(LiveCounters::UploadBusyUs, since(start));
+		if (SubidaCaminos::On()) SubidaCaminos::Informe(); // (subida-caminos)
 		m_done.store(done, std::memory_order_seq_cst);
 		if (m_waiters.load(std::memory_order_seq_cst) != 0) m_done.notify_all();
 		return done;
@@ -648,7 +654,9 @@ private:
 	// most under 1 MiB: 20261120-001423, 657 guard stops in the 564 ms frame and no copy of 1 MiB alone), the copies' bytes
 	// at offsets in the span; the last entry its end.
 	static void Tiron8Window(void* context) {
-		const auto& span = *static_cast<const std::vector<RunCopy>*>(context);
+		const auto& span  = *static_cast<const std::vector<RunCopy>*>(context);
+		const bool  diag  = SubidaCaminos::On(); // (subida-caminos: the threads' copying, apart from the gate)
+		const auto  desde = diag ? SubidaCaminos::Ahora() : 0;
 		CopyPool().For(span.back().offset, uint64_t {256} << 10u, [](void* at, uint64_t from, uint64_t to) {
 			const auto& run = *static_cast<const std::vector<RunCopy>*>(at);
 			auto it = std::prev(std::upper_bound(run.begin(), std::prev(run.end()), from,
@@ -664,12 +672,25 @@ private:
 				from = end;
 			}
 		}, const_cast<std::vector<RunCopy>*>(&span));
+		if (diag) SubidaCaminos::g_t8_copia_us.fetch_add(SubidaCaminos::Ahora() - desde, std::memory_order_relaxed);
 	}
 	// m_span's copies, through one window over guest [m_span.front().guest, + its bytes).
 	void Tiron8Flush() {
 		const uint64_t bytes = m_span.back().offset;
+		// (subida-caminos) The guest pages' residency before the copy (64 samples), and the window's time by it.
+		const bool     diag  = SubidaCaminos::On();
+		const double   share = diag ? Libs::LibKernel::Memory::NativeResidentShare(reinterpret_cast<const void*>(m_span.front().guest), bytes, 64)
+		                            : -1.0;
+		const uint64_t copia = diag ? SubidaCaminos::g_t8_copia_us.load(std::memory_order_relaxed) : 0;
 		const auto     start = std::chrono::steady_clock::now();
 		Libs::LibKernel::Memory::NativeWindowRun(reinterpret_cast<const void*>(m_span.front().guest), bytes, Tiron8Window, &m_span);
+		if (diag) {
+			const auto us = static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+			SubidaCaminos::Sumar(SubidaCaminos::PorResidencia(share), bytes, us);
+			SubidaCaminos::Lenta("t8", m_span.front().guest, bytes, us, share,
+			                     SubidaCaminos::g_t8_copia_us.load(std::memory_order_relaxed) - copia);
+		}
 		Tiron8::g_windows.fetch_add(1, std::memory_order_relaxed);
 		Tiron8::g_bytes.fetch_add(bytes, std::memory_order_relaxed);
 		Tiron8::g_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -752,10 +773,13 @@ private:
 			m_tiron8_done.clear();
 		}
 		const auto taken = [&](uint64_t at) { return !m_tiron8_done.empty() && m_tiron8_done[at - first] != 0; };
+		const bool     diag  = SubidaCaminos::On(); // (subida-caminos)
+		const uint64_t desde = diag ? SubidaCaminos::Ahora() : 0;
 		if (bytes < 4 * Chunk) {
 			for (uint64_t at = first; at < last; ++at)
 				if (const Job& job = m_jobs[at % Capacity]; job.call == nullptr && !taken(at))
 					CopyFrom(job.destination, job.source, job.guest, job.size);
+			if (diag) SubidaCaminos::Sumar(SubidaCaminos::Directo, bytes, SubidaCaminos::Ahora() - desde);
 			return;
 		}
 		// The run's copies, each at its offset in the run's bytes.
@@ -782,6 +806,11 @@ private:
 				from = end;
 			}
 		}, &m_run);
+		if (diag) {
+			const uint64_t us = SubidaCaminos::Ahora() - desde;
+			SubidaCaminos::Sumar(SubidaCaminos::Pool, offset, us);
+			SubidaCaminos::Lenta("pool", m_run.front().guest, offset, us, -1.0, us);
+		}
 	}
 
 	// The guest's bytes read through its own mapping where it can (Windows): a page of the backing view faults on its
@@ -804,6 +833,7 @@ private:
 		// KYTY_UPLOAD_LANES merge (0c88c496) had dropped it, and a shared run read from null + offset ~15 s into play.
 		if (backing == nullptr) {
 			std::memset(destination, 0, size);
+			if (SubidaCaminos::On()) SubidaCaminos::Sumar(SubidaCaminos::Cero, size, 0); // (subida-caminos)
 			return;
 		}
 #if defined(_WIN32)
@@ -813,7 +843,10 @@ private:
 			// (raiz2, KYTY_RAIZ: no backing view - `backing` is guest memory itself -: the rest through a window over
 			// the no-access pages, no guest fault on this thread. Memory::NativeGuardedRead.)
 			if (Raiz::On()) {
+				const bool     diag  = SubidaCaminos::On(); // (subida-caminos: a piece through the gate alone)
+				const uint64_t desde = diag ? SubidaCaminos::Ahora() : 0;
 				(void)Libs::LibKernel::Memory::NativeGuardedRead(destination + done, reinterpret_cast<const void*>(guest + done), left);
+				if (diag) SubidaCaminos::Sumar(SubidaCaminos::Guarded, left, SubidaCaminos::Ahora() - desde);
 				return;
 			}
 			std::memcpy(destination + done, backing + done, left);
