@@ -34,20 +34,40 @@
 #include <cstdio>
 #include <cstdlib>
 #include <span>
+#include <cstring>
+
+#include "local/ab-interruptores.h"
 
 namespace Serie1 {
 
-// 0 off, 1 on, 2 measure only. Read once.
+// 0 off, 1 on, 2 measure only, 3 A/B (cpu2: lanes made, the culling on lane 1 only in the KYTY_CONVAR_AB windows that
+// name KYTY_SERIE1_AB=1; the others as before, on lane 0). Read once.
 [[nodiscard]] inline int Mode() noexcept {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_SERIE1");
-		if (v == nullptr || v[0] == '\0' || v[1] != '\0') return 0;
+		if (v == nullptr || v[0] == '\0') {
+			const char* ab = std::getenv("KYTY_CONVAR_AB");
+			const int   m  = ab != nullptr && std::strstr(ab, "KYTY_SERIE1_AB") != nullptr ? 3 : 0;
+			if (m == 3) {
+				std::printf("[serie1] KYTY_SERIE1_AB: segunda cola creada; el cull del XPR va a ella solo en las ventanas de "
+				            "KYTY_CONVAR_AB con KYTY_SERIE1_AB=1 (las demas, como antes). Linea [serie1] cada 5 s con A y B.\n");
+				std::fflush(stdout);
+			}
+			return m;
+		}
+		if (v[1] != '\0') return 0;
 		return v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
 	}();
 	return mode;
 }
-// The second Vulkan queue and the lanes are wanted (KYTY_SERIE1=1).
-[[nodiscard]] inline bool WantsLanes() noexcept { return Mode() == 1; }
+// The second Vulkan queue and the lanes are wanted (KYTY_SERIE1=1, or its A/B).
+[[nodiscard]] inline bool WantsLanes() noexcept { return Mode() == 1 || Mode() == 3; }
+// (cpu2) For this culling: to lane 1 (mode 1 always; mode 3 in the windows that name KYTY_SERIE1_AB=1).
+inline std::atomic<int>* g_ab_slot = nullptr;
+[[nodiscard]] inline bool LaneNow() noexcept {
+	const int m = Mode();
+	return m == 1 || (m == 3 && AbInterruptores::Cached(g_ab_slot, "KYTY_SERIE1_AB") != 0);
+}
 // KYTY_ASYNC_COMPUTE=1/2 (the game's compute queues on lane 1 too).
 [[nodiscard]] inline bool AsyncComputeEnv() noexcept {
 	static const bool on = [] {
@@ -139,6 +159,13 @@ struct Counters {
 	uint64_t bda_ranges = 0, bda_full = 0;
 };
 inline Counters g_c;
+// (cpu2, A/B) The same three waits by where the last culling went (0: lane 0 as before, 1: lane 1), over the whole run.
+struct PorEstado {
+	uint64_t culls = 0, bits_n = 0, bits_ns = 0, gap_n = 0, gap_ns = 0, frames = 0;
+};
+inline PorEstado g_estado[2];
+inline int       g_ultimo = 0; // (GPU thread) where the last culling went
+inline std::atomic<int> g_bits_estado {0}; // the state of the label the game's settles measure against
 inline int64_t  g_last_report_ns = 0;
 // (GPU thread) The open lane-1 command buffer holds a culling: its submissions are counted (AddLaneWaits).
 inline bool g_open_cull = false;
@@ -158,11 +185,15 @@ inline void NoteLabel(int64_t enqueue_ns) noexcept {
 	}
 	// The previous label's bits wait, folded.
 	if (const int64_t b = g_bits_max_ns.exchange(0, std::memory_order_relaxed); b > 0) {
+		auto& e = g_estado[g_bits_estado.load(std::memory_order_relaxed) & 1];
+		++e.bits_n, e.bits_ns += static_cast<uint64_t>(b);
 		++c.bits_n;
 		c.bits_ns += static_cast<uint64_t>(b);
 		c.bits_max_ns = std::max(c.bits_max_ns, static_cast<uint64_t>(b));
 	}
 	g_label_ns.store(now, std::memory_order_relaxed);
+	g_bits_estado.store(g_ultimo, std::memory_order_relaxed);
+	++g_estado[g_ultimo & 1].culls;
 	c.gap_from_ns = now;
 }
 // GPU thread: a queue-0 graphics command buffer that is not a culling begins.
@@ -171,6 +202,8 @@ inline void NoteGraphicsStart() noexcept {
 	if (c.gap_from_ns == 0) return;
 	const int64_t now = NowNs();
 	if (now > c.gap_from_ns) {
+		auto& e = g_estado[g_ultimo & 1];
+		++e.gap_n, e.gap_ns += static_cast<uint64_t>(now - c.gap_from_ns);
 		++c.gap_n;
 		c.gap_ns += static_cast<uint64_t>(now - c.gap_from_ns);
 	}
@@ -223,7 +256,7 @@ inline void MaybeReport(bool lanes_on) noexcept {
 	            "etiqueta -> bits dentro (espera a que la GPU corra el cull, asentados con readback): media %.3f ms, max %.3f ms, "
 	            "%.3f ms/frame | hueco del hilo GPU tras la etiqueta: media %.3f ms, %.3f ms/frame\n",
 	            seconds, static_cast<unsigned long long>(c.frames), Mode(),
-	            Mode() == 1 ? (lanes_on ? ", cull en la 2a cola" : ", SIN 2a COLA: solo mide") : ", solo mide",
+	            Mode() == 3 ? (lanes_on ? ", A/B por ventanas" : ", A/B SIN 2a COLA: solo mide") : Mode() == 1 ? (lanes_on ? ", cull en la 2a cola" : ", SIN 2a COLA: solo mide") : ", solo mide",
 	            static_cast<unsigned long long>(cull), static_cast<double>(cull) / frames,
 	            static_cast<unsigned long long>(c.culls_lane1), static_cast<unsigned long long>(c.no_lane),
 	            static_cast<unsigned long long>(c.classified[Draws]), static_cast<unsigned long long>(c.classified[Indirect]),
@@ -236,6 +269,16 @@ inline void MaybeReport(bool lanes_on) noexcept {
 	            avg(c.label_ns, c.label_n), ms(c.label_max_ns), ms(c.label_ns) / frames,
 	            avg(c.bits_ns, c.bits_n), ms(c.bits_max_ns), ms(c.bits_ns) / frames,
 	            avg(c.gap_ns, c.gap_n), ms(c.gap_ns) / frames);
+	if (Mode() == 3) {
+		const auto& a = g_estado[0];
+		const auto& b = g_estado[1];
+		std::printf("[serie1] A/B acumulado (A = cull en la cola grafica como antes, B = cull en la 2a cola): culls A %llu B %llu | "
+		            "etiqueta -> bits dentro (el juego espera a la GPU): A %.3f ms B %.3f ms -> %+.3f ms | hueco del hilo de "
+		            "render tras la etiqueta (espera al juego): A %.3f ms B %.3f ms -> %+.3f ms\n",
+		            static_cast<unsigned long long>(a.culls), static_cast<unsigned long long>(b.culls), avg(a.bits_ns, a.bits_n),
+		            avg(b.bits_ns, b.bits_n), avg(b.bits_ns, b.bits_n) - avg(a.bits_ns, a.bits_n), avg(a.gap_ns, a.gap_n),
+		            avg(b.gap_ns, b.gap_n), avg(b.gap_ns, b.gap_n) - avg(a.gap_ns, a.gap_n));
+	}
 	std::fflush(stdout);
 	const int64_t gap_from = c.gap_from_ns;
 	c                      = Counters {};

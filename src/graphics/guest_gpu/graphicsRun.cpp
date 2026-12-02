@@ -1756,9 +1756,14 @@ bool GuestGpu::Process(Submission& submission) {
 		if (first_slice && !serie1_cull) Serie1::NoteGraphicsStart();
 		Serie1::MaybeReport(m_renderer.GetCommandScheduler().GetMasterSemaphore().LanesOn());
 	}
-	const bool serie1_lane = serie1_cull && Serie1::Mode() == 1 && !ParQueues::On() &&
+	// (cpu2, KYTY_SERIE1_AB: the window decides at the culling's first slice; its later slices keep that lane.)
+	if (serie1_cull && first_slice) submission.serie1_lane1 = Serie1::LaneNow();
+	const bool serie1_lane = serie1_cull && submission.serie1_lane1 && !ParQueues::On() &&
 	                         m_renderer.GetCommandScheduler().GetMasterSemaphore().LanesOn();
-	if (serie1_cull && first_slice) ++(serie1_lane ? Serie1::g_c.culls_lane1 : Serie1::g_c.no_lane);
+	if (serie1_cull && first_slice) {
+		++(serie1_lane ? Serie1::g_c.culls_lane1 : Serie1::g_c.no_lane);
+		Serie1::g_ultimo = serie1_lane ? 1 : 0;
+	}
 	// KYTY_ASYNC_COMPUTE: the game's compute queues on the second Vulkan queue (lane-sync.h).
 	// (par1, KYTY_PAR_QUEUES=1: lane 0 always: both threads record into the one open command buffer.)
 	// (serie1: KYTY_SERIE1=1 alone makes the second queue for the culling only: the compute queues stay on lane 0.)
