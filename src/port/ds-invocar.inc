@@ -839,6 +839,7 @@ void Start() {
 	if (RandoMsb::VisitReady()) std::printf("[rando] online: puedes entrar en mundos con otro randomizer o sin el (se usa el del anfitrion mientras estas alli)%s\n",
 	                                        RandoMsb::Enabled() ? "" : " [pasivo: tu mundo, original]");
 	SoulsUi::Bell::Prepare(); // (souls-ui) the countdown's bells made now, on a worker thread (never at the countdown)
+	::Port::Ping::Start(+[] { return On::ServerHost(); }, +[] { return ::Libs::Network::Online::Token(); }); // (ping1)
 	std::fflush(stdout);
 	std::thread([name, pass] {
 		const std::string host = On::ServerHost() + ":" + std::to_string(On::kDefaultPort);
@@ -871,6 +872,12 @@ void Start() {
 					g_online = st.online;
 					g_levels = st.levels; // (nivel1)
 					g_duel_wins = st.duel_wins; // (duelo2)
+					{ // (ping1) the players' pings (ds-ping.cpp): who to echo end to end, their RTT to the relay, the session
+						std::vector<::Port::Ping::PeerInfo> pi;
+						for (const auto& [pn, pp]: st.pings)
+							pi.push_back({pn, std::strtoull(pp.account.c_str(), nullptr, 10), pp.ms, pp.jitter, pp.loss, pp.session});
+						::Port::Ping::SetPeers(pi);
+					}
 					if (!st.dest.empty()) g_dest = st.dest; // (invocar11)
 					for (const auto& c: st.cups) { // (ronda1)
 						std::string names;
@@ -1397,6 +1404,16 @@ void DrawRoundEnd(float width, float height, const Port::Online::InvokeState::Cu
 // (souls-ui) A summon list / tab / prompt state that eases (Anim::Hot: real time).
 float Ease01(const char* key, int k, bool on) { return Anim::Hot(ImHashStr(key, 0, static_cast<ImGuiID>(k + 1)), on); }
 
+// (ping1) A ping's colour from its level (ds-ping.h Level): 0 green, 1 yellow, 2 orange, 3 red, interpolated.
+ImU32 PingColor(float level, float alpha) {
+	static const float k[4][3] = {{110, 220, 120}, {235, 215, 90}, {240, 150, 60}, {225, 70, 60}};
+	const float        l = std::clamp(level, 0.0f, 3.0f);
+	const int          i = std::min(2, static_cast<int>(l));
+	const float        f = l - static_cast<float>(i);
+	return IM_COL32(static_cast<int>(k[i][0] + (k[i + 1][0] - k[i][0]) * f), static_cast<int>(k[i][1] + (k[i + 1][1] - k[i][1]) * f),
+	                static_cast<int>(k[i][2] + (k[i + 1][2] - k[i][2]) * f), static_cast<int>(255 * std::clamp(alpha, 0.0f, 1.0f)));
+}
+
 void Draw(float width, float height) {
 	if (Enabled()) { // (ronda1, regalo1) the round's cup: 6.5 s (souls-ui: DrawRoundEnd; no sound)
 		std::lock_guard lock(g_m);
@@ -1615,6 +1632,16 @@ void Draw(float width, float height) {
 	};
 	if (InTutorial()) add_help(I18n::T(kTutorialText), bs * 0.9f, IM_COL32(240, 150, 120, 255)); // (tutorial1)
 	if (!g_error.empty()) add_help(g_error, bs * 0.9f, IM_COL32(240, 150, 120, 255));
+	if (g_sel - static_cast<int>(lr) >= 0 && g_sel - static_cast<int>(lr) < static_cast<int>(n)) { // (ping1) the chosen player's ping, in full
+		const std::string&       who = g_online[static_cast<size_t>(g_sel - static_cast<int>(lr))];
+		const ::Port::Ping::Stat ps  = ::Port::Ping::Get(who);
+		std::string              t   = std::string(I18n::T("Ping con ")) + who + ": ";
+		if (ps.ms < 0) t += I18n::T("sin datos (versión antigua o aún midiendo)");
+		else
+			t += std::to_string(ps.ms) + " ms · " + I18n::T("variación ") + std::to_string(std::max(0, ps.jitter)) + " ms · " + I18n::T("pérdida ") +
+			     std::to_string(std::max(0, ps.loss)) + " %" + I18n::T(ps.direct ? "  (medido de extremo a extremo)" : "  (estimado: tu ping al servidor + el suyo)");
+		add_help(t, bs * 0.8f, ps.ms < 0 ? dim : PingColor(::Port::Ping::Level(ps), 0.95f));
+	}
 	if (!g_sent_to.empty()) {
 		add_help(I18n::T("Teclado: Supr retirar la invitación · Esc / F3 cerrar"), bs * 0.8f, dim);
 		add_help(I18n::T("Mando: Triángulo (Y) retirar la invitación · Círculo (B) cerrar"), bs * 0.8f, dim);
@@ -1717,6 +1744,21 @@ void Draw(float width, float height) {
 		if (line == g_sent_to) line += I18n::T("  (esperando respuesta...)");
 		if (::Port::Voz::IsMuted(g_online[k])) line += I18n::T("  (voz silenciada)"); // (voz1)
 		SoulsUi::Ink(dl, SoulsUi::TextFor(line), bs, {p0.x + pad + 26 * unit, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), line);
+		{ // (ping1) the ping, right of the name: four bars and "NN ms", green (<= 60 ms) .. red (>= 200 ms); "—" grey: no data
+			const ::Port::Ping::Stat ps  = ::Port::Ping::Get(g_online[k]);
+			const float              lvl = ::Port::Ping::Level(ps);
+			const float              nw  = SoulsUi::TextFor(line)->CalcTextSizeA(bs, FLT_MAX, 0, line.c_str()).x;
+			const float              x0  = std::round(std::max(p0.x + pad + 26 * unit + 190 * unit, p0.x + pad + 26 * unit + nw + 16 * unit));
+			const float              by  = std::round(y + bs * 0.95f);
+			const int                lit = lvl < 0 ? 0 : std::max(1, 4 - static_cast<int>(std::lround(lvl)));
+			const ImU32              on  = lvl < 0 ? dim : PingColor(lvl, a);
+			for (int b = 0; b < 4; b++) {
+				const float bx = x0 + b * 5 * unit, bh = (4 + 3 * b) * unit;
+				dl->AddRectFilled({bx, by - bh}, {bx + 3.5f * unit, by}, b < lit ? on : DsStyle::C(DsStyle::kBoneDim, a * 0.25f), 1.0f * unit);
+			}
+			const std::string pt = ps.ms < 0 ? std::string("\xE2\x80\x94") : std::to_string(ps.ms) + " ms";
+			SoulsUi::Ink(dl, f, bs * 0.8f, {x0 + 24 * unit, y + bs * 0.15f}, ps.ms < 0 ? DsStyle::C(DsStyle::kBoneDim, a * 0.7f) : on, pt);
+		}
 		if (auto dw = g_duel_wins.find(g_online[k]); dw != g_duel_wins.end() && dw->second > 0) { // (duelo2) its duel wins
 			char vt[48];
 			std::snprintf(vt, sizeof(vt), "%lld %s", dw->second, I18n::T("vict."));

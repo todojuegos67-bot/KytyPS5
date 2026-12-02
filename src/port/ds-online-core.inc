@@ -800,6 +800,11 @@ struct Server {
 		std::map<std::string, J>           tickets;  // id -> {account, body, t}
 		std::map<std::string, std::vector<J>> push;  // accountId -> events
 		std::map<std::string, double>      seen;     // accountId -> last request time
+		struct PingInfo {                            // (ping1) what the client measured to the relay (its "DSR\x06" hello)
+			int    ms = -1, jitter = -1, loss = -1;
+			double t  = 0;
+		};
+		std::map<std::string, PingInfo>    ping;     // accountId -> its RTT to the relay (published in the F3 list)
 	} psn;
 	std::condition_variable push_cv;
 
@@ -1418,6 +1423,41 @@ struct Server {
 			const J* mine = niveles.Get(name);
 			out.Set("puntos", J::Int(mine ? mine->AsInt() : 0));
 		}
+		{ // (ping1) each listed player's RTT to the relay (its ping hello) and its accountId (the end-to-end echo); "sesion":
+		  // JOINED with me in the same game session. Only players with a recent ping hello (new clients).
+			std::string me_id;
+			if (const J* me_acc = psn.accounts.Get(name)) me_id = me_acc->Get("accountId")->AsStr();
+			std::set<std::string> mates;
+			for (auto& [sid, ses]: psn.sessions) {
+				J* pl = Server::Players(ses);
+				if (pl == nullptr || me_id.empty()) continue;
+				bool in = false;
+				for (const auto& m: pl->a) in = in || (m.Get("accountId")->AsStr() == me_id && m.Get("joinState")->AsStr() == "JOINED");
+				if (!in) continue;
+				for (const auto& m: pl->a)
+					if (m.Get("joinState")->AsStr() == "JOINED" && m.Get("accountId")->AsStr() != me_id) mates.insert(m.Get("accountId")->AsStr());
+			}
+			std::set<std::string> who;
+			for (const auto& n: on.a) who.insert(n.AsStr());
+			for (const auto& id: mates)
+				if (auto nm = psn.names.find(id); nm != psn.names.end()) who.insert(nm->second);
+			J pg = J::Obj();
+			for (const auto& n: who) {
+				const J* acc = psn.accounts.Get(n);
+				if (acc == nullptr || n == name) continue;
+				const std::string id = acc->Get("accountId")->AsStr();
+				auto              pi = psn.ping.find(id);
+				if (pi == psn.ping.end() || Now() - pi->second.t > 8) continue;
+				J e = J::Obj();
+				e.Set("id", J::Str(id));
+				e.Set("ms", J::Int(pi->second.ms));
+				e.Set("jitter", J::Int(pi->second.jitter));
+				e.Set("perdida", J::Int(pi->second.loss));
+				if (mates.count(id) != 0) e.Set("sesion", J::Bool(true));
+				pg.Set(n, e);
+			}
+			out.Set("ping", pg);
+		}
 		{ // (regalo1) the gifts still owed and the unique ones already given
 			const J&        r     = RegaloDe(name);
 			const J*        pts   = niveles.Get(name);
@@ -2004,6 +2044,12 @@ inline bool Listen(Server* srv, std::atomic<bool>* stop, std::string* error, int
 //   down: "DSR\x03" + u64 src account + frame   (to each of those players' voice endpoints)
 // The server keeps no audio: a frame is forwarded and forgotten. Old servers ignore 3/4/5 (no answer to the hello: the
 // client knows there is no voice); old clients never register a voice endpoint, so they never get a voice frame.
+// (ping1) The ping of the F3 list (ds-ping.cpp), its own endpoint too:
+//   up:   "DSR\x06" + u32 seq + u16 rtt ms + u8 loss % + u16 jitter ms + token   (every 2 s: 0xFFFF / 0xFF none)
+//   down: "DSR\x06" + u32 seq                                                    (echo: its RTT to the relay)
+//   up:   "DSR\x07" + u64 dst account + u8 kind + u32 seq   down: the same with the src account (end-to-end echo)
+// The rtt / jitter / loss it reports are published in /kyty/invocar ("ping"). Old servers ignore 6/7 (the client shows
+// "—"); old clients never send them.
 inline bool Relay(Server* srv, std::atomic<bool>* stop, std::string* error, int port) {
 #if defined(_WIN32)
 	{ WSADATA wsa {}; WSAStartup(MAKEWORD(2, 2), &wsa); } // (online8) this thread may run before the TCP ones start Winsock
@@ -2031,6 +2077,12 @@ inline bool Relay(Server* srv, std::atomic<bool>* stop, std::string* error, int 
 	std::map<uint64_t, VoiceEnd> voice;      // account -> its voice endpoint
 	std::map<uint64_t, uint64_t> voice_who;  // endpoint key -> account
 	long long                    voice_fwd = 0, voice_drop = 0;
+	struct PingEnd { // (ping1)
+		sockaddr_in addr {};
+		double      seen = 0, bucket_t = 0, bucket = 40;
+	};
+	std::map<uint64_t, PingEnd>  ping_end;   // account -> its ping endpoint
+	std::map<uint64_t, uint64_t> ping_who;   // endpoint key -> account
 	while (!stop->load()) {
 		fd_set rs;
 		FD_ZERO(&rs);
@@ -2102,6 +2154,46 @@ inline bool Relay(Server* srv, std::atomic<bool>* stop, std::string* error, int 
 			out.push_back(static_cast<char>(count));
 			out += list;
 			sendto(s, out.data(), static_cast<int>(out.size()), 0, reinterpret_cast<sockaddr*>(&from), sizeof(from));
+		} else if (buf[3] == 6 && n > 13) { // (ping1) ping hello: echo + what it measured
+			const std::string token(buf.data() + 13, static_cast<size_t>(n - 13));
+			std::string       me;
+			{
+				std::lock_guard lock(srv->store.m);
+				auto it = srv->psn.tokens.find(token);
+				if (it == srv->psn.tokens.end()) continue;
+				me = it->second;
+				uint16_t ms = 0, jt = 0;
+				std::memcpy(&ms, buf.data() + 8, 2);
+				std::memcpy(&jt, buf.data() + 11, 2);
+				const uint8_t ls = static_cast<uint8_t>(buf[10]);
+				auto&         pi = srv->psn.ping[me];
+				pi.ms     = ms == 0xFFFF ? -1 : ms;
+				pi.jitter = jt == 0xFFFF ? -1 : jt;
+				pi.loss   = ls == 0xFF ? -1 : std::min<int>(ls, 100);
+				pi.t      = Now();
+			}
+			const uint64_t acc = std::strtoull(me.c_str(), nullptr, 10);
+			auto&          pe  = ping_end[acc];
+			if (pe.seen != 0 && key(pe.addr) != key(from)) ping_who.erase(key(pe.addr));
+			pe.addr = from;
+			pe.seen = Now();
+			ping_who[key(from)] = acc;
+			sendto(s, buf.data(), 8, 0, reinterpret_cast<sockaddr*>(&from), sizeof(from));
+		} else if (buf[3] == 7 && n == 17) { // (ping1) an end-to-end echo: to the other player's ping endpoint
+			auto w = ping_who.find(key(from));
+			if (w == ping_who.end()) continue;
+			auto& src = ping_end[w->second];
+			const double mt = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+			src.bucket      = std::min(40.0, src.bucket + (mt - src.bucket_t) * 20.0); // 20 a second, a burst of 40
+			src.bucket_t    = mt;
+			if (src.bucket < 1.0) continue;
+			src.bucket -= 1.0;
+			uint64_t dst = 0;
+			std::memcpy(&dst, buf.data() + 4, 8);
+			auto to = ping_end.find(dst);
+			if (to == ping_end.end() || Now() - to->second.seen > 10) continue;
+			std::memcpy(buf.data() + 4, &w->second, 8);
+			sendto(s, buf.data(), n, 0, reinterpret_cast<sockaddr*>(&to->second.addr), sizeof(to->second.addr));
 		} else if (buf[3] == 5) { // (voz1) voice off
 			if (auto w = voice_who.find(key(from)); w != voice_who.end()) {
 				voice.erase(w->second);
