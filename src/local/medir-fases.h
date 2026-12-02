@@ -7,6 +7,7 @@
 // Linea [medir-fases] por ventana: con un modo ALTERNA (KYTY_PRECARGA_ALTERNA=1), una por ventana (ENCENDIDO / APAGADO, al
 // cambiar); sin el, cada 300 flips. Por fase: ms/fot (muestras x64) y ns por llamada.
 // Apagado: una carga estatica por llamada y por marca.
+#include "local/diag-barato.h"
 #include "local/retardo-ab.h"
 
 #include <atomic>
@@ -22,17 +23,26 @@
 
 namespace MedirFases {
 
-[[nodiscard]] inline bool On() {
-	static const bool on = [] {
-		const char* v  = std::getenv("KYTY_MEDIR_FASES");
-		const bool  is = v != nullptr && v[0] == '1';
+// (diag-barato) La bandera en la linea de solo lectura de DiagBarato (antes un estatico con guarda en la linea de cache de
+// atomicos que escriben otros hilos: 493 muestras de Mark con todo apagado); se lee igual, en el primer uso.
+[[gnu::noinline]] inline bool LeerOn() {
+	const char* v        = std::getenv("KYTY_MEDIR_FASES");
+	const bool  is       = v != nullptr && v[0] == '1';
+	int8_t      esperado = -1;
+	if (DiagBarato::g_flags.medir_fases.compare_exchange_strong(esperado, is ? 1 : 0, std::memory_order_relaxed)) {
 		if (is) {
 			std::printf("[medir-fases] KYTY_MEDIR_FASES=1: coste real por fase de draws y dispatches de tabla (1 de cada 64)\n");
 			std::fflush(stdout);
 		}
 		return is;
-	}();
-	return on;
+	}
+	return esperado > 0;
+}
+[[nodiscard, gnu::always_inline]] inline bool On() {
+	const int8_t v = DiagBarato::g_flags.medir_fases.load(std::memory_order_relaxed);
+	if (v >= 0) [[likely]]
+		return v != 0;
+	return LeerOn();
 }
 
 enum Kind : uint32_t { KDraw, KDispatch, Kinds };
@@ -61,10 +71,12 @@ struct alignas(64) Side {
 };
 inline Side g_side[Sides];
 
+// (diag-barato) Sin inicializadores: Scope la rellena solo en la llamada muestreada (antes se ponian a cero 112 bytes en
+// cada draw y dispatch de tabla aunque estuviera apagado).
 struct Probe {
-	uint32_t kind = 0, phase = 0;
-	uint64_t last = 0;
-	uint64_t ticks[Phases] {};
+	uint32_t kind, phase;
+	uint64_t last;
+	uint64_t ticks[Phases];
 };
 inline thread_local Probe*   t_probe = nullptr;
 inline thread_local uint32_t t_count[Kinds] {};
@@ -74,6 +86,7 @@ class Scope {
 public:
 	Scope(uint32_t kind, bool render) {
 		if (!On() || !render || t_probe != nullptr || (++t_count[kind] % Sample) != 0) return;
+		for (uint32_t p = 0; p < Phases; ++p) m_probe.ticks[p] = 0;
 		m_probe.kind  = kind;
 		m_probe.phase = PEntry;
 		m_probe.last  = __rdtsc();
@@ -100,9 +113,8 @@ private:
 	bool  m_on = false;
 };
 
-// Cambio de fase de la llamada muestreada (si la hay).
-inline void Mark(uint32_t phase) {
-	if (!On()) return;
+// Cambio de fase de la llamada muestreada (si la hay). (diag-barato) Apagado: una carga en linea.
+[[gnu::noinline]] inline void MarkMuestra(uint32_t phase) {
 	if (Probe* p = t_probe; p != nullptr) {
 		const uint64_t now = __rdtsc();
 		p->ticks[p->phase] += now - p->last;
@@ -110,6 +122,11 @@ inline void Mark(uint32_t phase) {
 		p->phase = phase;
 		RetardoAb::OnPhase(p->kind, phase); // (retardo-ab, KYTY_RETARDO_AB)
 	}
+}
+[[gnu::always_inline]] inline void Mark(uint32_t phase) {
+	if (!On()) [[likely]]
+		return;
+	MarkMuestra(phase);
 }
 
 // Cada flip, hilo de render (LiveControl::Flip). Apagado: una carga.

@@ -14,6 +14,7 @@
 #include <x86intrin.h>
 
 #include "blackbox.h"
+#include "diag-barato.h"
 #include "techo.h" // (techo: KYTY_TECHO enciende estos scopes)
 #include "otros1.h"
 #include "render5.h"
@@ -68,12 +69,20 @@ inline constexpr const char* KindNames[Kinds] = {"dispatch", "draw", "xpr", "dis
 // (the port sets its settings' variables after the process started, so not at static initialization). The scopes and
 // counters below that only that line prints are taken only with it (StatScope, Pm4Clock): nothing but a predicted
 // branch otherwise.
-[[nodiscard]] inline bool RenderStatsOn() {
-	static const bool on = [] {
-		const char* text = std::getenv("KYTY_RENDER_STATS");
-		return Techo::On() || (text != nullptr && text[0] != '\0' && !(text[0] == '0' && text[1] == '\0'));
-	}();
-	return on;
+// (diag-barato) Cached in DiagBarato's read-only cache line (was a guarded static: a TLS epoch read per call, 198
+// samples with everything off); read the same way, at its first use.
+[[gnu::noinline]] inline bool ReadRenderStats() {
+	const char*  text     = std::getenv("KYTY_RENDER_STATS");
+	const bool   on       = Techo::On() || (text != nullptr && text[0] != '\0' && !(text[0] == '0' && text[1] == '\0'));
+	int8_t       expected = -1;
+	if (DiagBarato::g_flags.render_stats.compare_exchange_strong(expected, on ? 1 : 0, std::memory_order_relaxed)) return on;
+	return expected > 0;
+}
+[[nodiscard, gnu::always_inline]] inline bool RenderStatsOn() {
+	const int8_t v = DiagBarato::g_flags.render_stats.load(std::memory_order_relaxed);
+	if (v >= 0) [[likely]]
+		return v != 0;
+	return ReadRenderStats();
 }
 // (render3) GpuResourceManager::PrepareBdaReadRanges' memo (KYTY_BDA_MEMO): calls it answered, calls that did the work.
 // GPU thread only.
@@ -331,21 +340,45 @@ inline int32_t Init() {
 } // namespace Light
 
 // (censo-fuera) The render thread's census only for the measurements that read it.
-[[nodiscard]] inline bool Wanted() {
-	static const bool on = [] {
-		for (const char* name: {"KYTY_RENDER_STATS", "KYTY_TECHO", "KYTY_F5P1_TECHO", "KYTY_CENSUS", "KYTY_AUDIT", "KYTY_OTROS1",
-		                         "KYTY_MDRAW_STATS", "KYTY_F0"}) {
-			const char* v = std::getenv(name);
-			if (v != nullptr && v[0] != '\0' && v[0] != '0') return true;
+// (diag-barato) Cached in DiagBarato's read-only cache line (was a guarded static), read at its first use.
+[[gnu::noinline]] inline bool ReadWanted() {
+	bool on = false;
+	for (const char* name: {"KYTY_RENDER_STATS", "KYTY_TECHO", "KYTY_F5P1_TECHO", "KYTY_CENSUS", "KYTY_AUDIT", "KYTY_OTROS1",
+	                         "KYTY_MDRAW_STATS", "KYTY_F0"}) {
+		const char* v = std::getenv(name);
+		if (v != nullptr && v[0] != '\0' && v[0] != '0') {
+			on = true;
+			break;
 		}
-		return false;
-	}();
-	return on;
+	}
+	int8_t expected = -1;
+	if (DiagBarato::g_flags.census_wanted.compare_exchange_strong(expected, on ? 1 : 0, std::memory_order_relaxed)) return on;
+	return expected > 0;
+}
+[[nodiscard, gnu::always_inline]] inline bool Wanted() {
+	const int8_t v = DiagBarato::g_flags.census_wanted.load(std::memory_order_relaxed);
+	if (v >= 0) [[likely]]
+		return v != 0;
+	return ReadWanted();
 }
 
 class Scope {
 public:
-	Scope(uint32_t kind, uint64_t a, uint64_t b = 0): m_on(g_render) {
+	// (diag-barato) Off (no measurement reads the census, Wanted() false): one inline load, nothing else. A speculation
+	// worker's scope (g_worker) needs KYTY_TECHO=1, which Wanted() includes.
+	[[gnu::always_inline]] Scope(uint32_t kind, uint64_t a, uint64_t b = 0) {
+		if (!Wanted()) [[likely]]
+			return;
+		Begin(kind, a, b);
+	}
+	[[gnu::always_inline]] ~Scope() {
+		if (m_on || m_worker) [[unlikely]]
+			End();
+	}
+
+private:
+	[[gnu::noinline]] void Begin(uint32_t kind, uint64_t a, uint64_t b) {
+		m_on = g_render;
 		if (!m_on && g_worker) { // (par3-medida)
 			m_worker = true;
 			m_kind   = kind;
@@ -372,7 +405,7 @@ public:
 			m_start = __rdtsc();
 		}
 	}
-	~Scope() {
+	[[gnu::noinline]] void End() {
 		if (m_worker) { // (par3-medida)
 			const uint64_t cycles = __rdtsc() - m_start;
 			g_w_kind_cycles[m_kind].fetch_add(cycles, std::memory_order_relaxed);
@@ -403,16 +436,18 @@ public:
 			if (m_table) Add(m_kind, m_a, m_b, cycles);
 		}
 	}
+public:
 	Scope(const Scope&)            = delete;
 	Scope& operator=(const Scope&) = delete;
 
 private:
-	bool     m_on;
+	bool     m_on     = false;
 	bool     m_worker = false; // (par3-medida)
-	bool     m_table = false;
-	bool     m_stats = false;
-	uint32_t m_kind  = 0;
-	uint64_t m_a     = 0, m_b = 0, m_start = 0;
+	// (diag-barato) Set by Begin before End reads them (no stores per scope while off).
+	bool     m_table;
+	bool     m_stats;
+	uint32_t m_kind;
+	uint64_t m_a, m_b, m_start;
 };
 
 // (render3) As Scope for the table path's phases (a = 0x7ab1e draws, 0x7ab1f dispatches; b the phase), but taken only
@@ -608,26 +643,30 @@ inline constexpr const char* BucketNames[Buckets] = {"1", "2", "3-4", "5-8", "9-
 	return calls <= 1 ? 0u : calls == 2 ? 1u : calls <= 4 ? 2u : calls <= 8 ? 3u : calls <= 16 ? 4u : 5u;
 }
 // -1 not read yet; else bit 0 statistics, bits 1-2 the skip mode (1 always, 2 alternating windows).
-inline std::atomic<int32_t> g_mode {-1};
+// (diag-barato) DiagBarato::g_flags.mdraw: was an atomic sharing its cache line with BdaDirtyRegions::g_generation (written
+// by other threads): 217 samples on its load with everything off.
 [[nodiscard]] inline int32_t EnvNumber(const char* name) {
 	const char* text = std::getenv(name);
 	return text == nullptr || *text == '\0' ? 0 : std::atoi(text);
 }
-inline int32_t Init() {
+[[gnu::noinline]] inline int32_t Init() {
 	const int32_t stats = EnvNumber("KYTY_MDRAW_STATS") != 0 ? 1 : 0;
 	int32_t       skip  = EnvNumber("KYTY_MDRAW_SKIP");
 	if (skip < 0 || skip > 2) skip = 0;
-	const int32_t mode = stats | (skip << 1);
-	g_mode.store(mode, std::memory_order_relaxed);
+	const int32_t mode     = stats | (skip << 1);
+	int32_t       expected = -1;
+	if (!DiagBarato::g_flags.mdraw.compare_exchange_strong(expected, mode, std::memory_order_relaxed)) return expected;
 	if (mode != 0) {
 		std::printf("mdraw: KYTY_MDRAW_STATS=%d KYTY_MDRAW_SKIP=%d (diagnostic; SKIP draws a broken image)\n", stats, skip);
 		std::fflush(stdout);
 	}
 	return mode;
 }
-[[nodiscard]] inline int32_t Mode() {
-	const int32_t mode = g_mode.load(std::memory_order_relaxed);
-	return mode >= 0 ? mode : Init();
+[[nodiscard, gnu::always_inline]] inline int32_t Mode() {
+	const int32_t mode = DiagBarato::g_flags.mdraw.load(std::memory_order_relaxed);
+	if (mode >= 0) [[likely]]
+		return mode;
+	return Init();
 }
 [[nodiscard]] inline bool     Active() { return Mode() != 0; }
 [[nodiscard]] inline uint32_t SkipMode() { return (static_cast<uint32_t>(Mode()) >> 1u) & 3u; }
