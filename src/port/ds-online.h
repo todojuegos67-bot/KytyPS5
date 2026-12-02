@@ -92,6 +92,8 @@ struct InvokeState {
 	std::string      invader;                   // (duelo1) "responder" yes to a duel: the challenger's accountId (its red sign)
 	int              gifts_owed = -1;           // (regalo1) gifts still owed for the online points (-1: not given)
 	std::vector<std::string> gifts_given;       // (regalo1) the unique items already given ("W20200", ...)
+	long long        gifts_upto = -1;           // (regalo2) the points already rewarded by the server ("hasta"; -1: old server)
+	std::string      gift_answer;               // (regalo2) op "regalo": "dado" / "repetido" ("" : old server)
 };
 // (ranking1) The online level's ranking for the launcher (POST /kyty/ranking, read only): the top 5 and my place.
 struct RankingEntry {
