@@ -24,6 +24,7 @@
 // Each hook compares the bytes around what it replaces with 01.007.000's before it patches; one that differs is left
 // out and said. The patches are written before any guest thread runs.
 #include "local/faltas-reciclado.h" // (faltas3)
+#include "local/reserva-barata.h"   // (cpu5) KYTY_RESERVA_BARATA
 #include "loader/demonsSoulsWriteAudit.h"
 
 #include "common/abi.h"
@@ -922,6 +923,40 @@ void FaNotePage(uint64_t page, uint64_t value) noexcept {
 		}
 	}
 	Count(FTableFull);
+}
+// (cpu5, KYTY_RESERVA_BARATA) FaNotePage with this thread's last page remembered: the slot of a key never changes once
+// set (CAS from 0 only; the table is never freed or cleared), so the pointer stays good. Same value update (the CAS max).
+thread_local uint64_t t_fa_last_page = ~uint64_t {0};
+thread_local FaPage*  t_fa_last_slot = nullptr;
+thread_local FaPage*  t_fa_last_table = nullptr;
+void FaNotePageCached(uint64_t page, uint64_t value) noexcept {
+	FaPage* slot = nullptr;
+	if (page == t_fa_last_page && t_fa_last_table == g_fa_pages && t_fa_last_slot != nullptr) {
+		slot = t_fa_last_slot;
+		ReservaBarata::NotarCache(true);
+	} else {
+		ReservaBarata::NotarCache(false);
+		const uint64_t key = page + 1;
+		size_t         i   = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 43u) % FaPageSlots;
+		for (size_t probe = 0; probe < 64; ++probe, i = (i + 1) % FaPageSlots) {
+			uint64_t current = g_fa_pages[i].key.load(std::memory_order_relaxed);
+			if (current == 0 && g_fa_pages[i].key.compare_exchange_strong(current, key, std::memory_order_relaxed)) current = key;
+			if (current == key) {
+				slot = &g_fa_pages[i];
+				break;
+			}
+		}
+		if (slot == nullptr) {
+			Count(FTableFull);
+			return;
+		}
+		t_fa_last_page  = page;
+		t_fa_last_slot  = slot;
+		t_fa_last_table = g_fa_pages;
+	}
+	uint64_t old = slot->value.load(std::memory_order_relaxed);
+	while (old < value && !slot->value.compare_exchange_weak(old, value, std::memory_order_relaxed)) {
+	}
 }
 uint64_t FaPageValue(uint64_t page) noexcept;
 bool     FrameReservedPage(uint64_t address) noexcept {
@@ -2253,12 +2288,28 @@ uint64_t KYTY_SYSV_ABI OnFrameAllocAfter(uint64_t address) {
 	const auto& slot = state.reservations[state.reservation_depth % std::size(state.reservations)];
 	// (policy5: with the split too - its guard: frame memory is never left no-watch.)
 	if (g_fa_pages != nullptr && address >= 0x10000 && slot.bytes != 0 && slot.bytes <= (uint64_t {64} << 20u)) {
+		// (cpu5, KYTY_RESERVA_BARATA: local/reserva-barata.h; apagado: una carga relajada) Mismas tablas, menos trabajo.
+		const int      barata_modo = ReservaBarata::Modo();
+		const bool     medir       = barata_modo != 0 && ReservaBarata::Muestrear();
+		const uint64_t t0          = medir ? __rdtsc() : 0;
+		const bool     barata      = barata_modo != 0 && ReservaBarata::Activo(barata_modo);
 		const uint64_t value = (g_fa_clock.fetch_add(1, std::memory_order_relaxed) + 1) << 8u | FaAllocatorIndex(slot.object);
 		const uint64_t first = address >> 12u, last = (address + slot.bytes - 1) >> 12u;
-		for (uint64_t page = first; page <= last; ++page) FaNotePage(page, value);
-		FaltasReciclado::Reserved(address, slot.bytes); // (faltas3, KYTY_FALTAS_RECICLADO: lo entregado esta muerto)
-		Count(FAllocs);
-		Count(FAllocPages, last - first + 1);
+		if (barata) {
+			for (uint64_t page = first; page <= last; ++page) FaNotePageCached(page, value);
+			(void)FaltasReciclado::ReservedBarato(address, slot.bytes);
+			// (FAllocs / FAllocPages: only the frame lines print them.)
+			if (FrameOn() || g_frame_audit.load(std::memory_order_relaxed)) {
+				Count(FAllocs);
+				Count(FAllocPages, last - first + 1);
+			}
+		} else {
+			for (uint64_t page = first; page <= last; ++page) FaNotePage(page, value);
+			FaltasReciclado::Reserved(address, slot.bytes); // (faltas3, KYTY_FALTAS_RECICLADO: lo entregado esta muerto)
+			Count(FAllocs);
+			Count(FAllocPages, last - first + 1);
+		}
+		if (medir) ReservaBarata::Anotar(barata, __rdtsc() - t0, last - first + 1);
 		if (FrameOn()) {
 			// (policy6) R1's runs. A no-watch page handed out now is frame memory: R1 marks it at the lot's submit.
 			FrNoteReservation(address, slot.bytes, value >> 8u);
