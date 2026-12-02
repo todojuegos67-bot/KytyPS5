@@ -129,7 +129,16 @@ namespace Render5Flags {
 enum Flag : uint32_t { Ssr, Contact, RtSun, ParticlesDebug, CaptureConstant, Flags };
 inline constexpr const char* FlagNames[Flags + 1] = {"SsrWanted", "ContactShadowsWanted", "RtSunWanted", "RtParticlesDebug",
                                                      "Capturing (constant half)", "Capturing"};
-inline std::atomic<int8_t> g_cached[Flags] {-1, -1, -1, -1, -1};
+// (render5-linea, 12-02) The cached answers and KYTY_DRAW_FLAGS' mode in a cache line of their own, written only at their
+// first read: g_cached (0x2a595e8 in map e76932354) shared its line with PortR::g_rec_mutex (0x2a595f0), which other
+// threads write, and every draw's Wanted() was a cache miss (173 samples, profile 20261202-065711-495, KYTY_SIM_CPUS=12).
+// The same answers, read the same way (at their first use), the same log lines; the check inline, the rest out of line.
+struct alignas(64) Line {
+	std::atomic<int8_t> mode {-1};                       // Render5::Mode(DrawFlags), -1 not read yet
+	std::atomic<int8_t> cached[Flags] {-1, -1, -1, -1, -1}; // -1 not read yet
+};
+static_assert(sizeof(Line) == 64, "render5-linea: one cache line");
+inline Line g_line;
 [[nodiscard]] inline bool Read(Flag flag) {
 	switch (flag) {
 		case Ssr: return FrameGen::SsrWanted();
@@ -139,16 +148,30 @@ inline std::atomic<int8_t> g_cached[Flags] {-1, -1, -1, -1, -1};
 		default: return Fsr3::UpscaleWanted() || Xess::Wanted() || KbmWarp::HudlessWanted();
 	}
 }
-[[nodiscard]] inline bool Cached(Flag flag) {
-	int8_t value = g_cached[flag].load(std::memory_order_relaxed);
-	if (value < 0) {
-		value = Read(flag) ? 1 : 0;
-		g_cached[flag].store(value, std::memory_order_relaxed);
-	}
+[[gnu::noinline]] inline bool ReadCached(Flag flag) {
+	const int8_t value = Read(flag) ? 1 : 0;
+	g_line.cached[flag].store(value, std::memory_order_relaxed);
 	return value != 0;
 }
+[[nodiscard, gnu::always_inline]] inline bool Cached(Flag flag) {
+	const int8_t value = g_line.cached[flag].load(std::memory_order_relaxed);
+	if (value >= 0) [[likely]]
+		return value != 0;
+	return ReadCached(flag);
+}
+[[gnu::noinline]] inline uint32_t ReadMode() {
+	const auto mode = Render5::Mode(Render5::DrawFlags); // (prints its line once, as before)
+	g_line.mode.store(static_cast<int8_t>(mode), std::memory_order_relaxed);
+	return mode;
+}
+[[nodiscard, gnu::always_inline]] inline uint32_t Mode() {
+	const int8_t mode = g_line.mode.load(std::memory_order_relaxed);
+	if (mode >= 0) [[likely]]
+		return static_cast<uint32_t>(mode);
+	return ReadMode();
+}
 // (2) The cached answer against the function's, which is returned.
-[[nodiscard]] inline bool Check(uint32_t which, bool cached, bool live) {
+[[gnu::noinline]] inline bool Check(uint32_t which, bool cached, bool live) {
 	Render5::g_flags[Render5::FlagChecks].fetch_add(1, std::memory_order_relaxed);
 	if (cached != live) {
 		const auto n = Render5::g_flags[Render5::FlagMismatches].fetch_add(1, std::memory_order_relaxed);
@@ -159,16 +182,21 @@ inline std::atomic<int8_t> g_cached[Flags] {-1, -1, -1, -1, -1};
 	}
 	return live;
 }
-// FrameGen::<flag>() as a draw asks it.
-[[nodiscard]] inline bool Wanted(Flag flag) {
-	const auto mode = Render5::Mode(Render5::DrawFlags);
+[[gnu::noinline]] inline bool WantedSlow(Flag flag, uint32_t mode) {
 	if (mode == 0) return Read(flag);
 	if (mode == 2) return Check(flag, Cached(flag), Read(flag));
 	return Cached(flag);
 }
+// FrameGen::<flag>() as a draw asks it. (render5-linea) Mode 1 with the answer read: two loads of g_line, inline.
+[[nodiscard, gnu::always_inline]] inline bool Wanted(Flag flag) {
+	const auto mode = Mode();
+	if (mode == 1) [[likely]]
+		return Cached(flag);
+	return WantedSlow(flag, mode);
+}
 // FrameGen::Capturing() as a draw asks it (the same terms; their order does not matter: none has an effect).
 [[nodiscard]] inline bool Capturing() {
-	const auto mode = Render5::Mode(Render5::DrawFlags);
+	const auto mode = Mode();
 	if (mode == 0) return FrameGen::Capturing();
 	const bool fast = Cached(CaptureConstant) || FrameGen::Enabled() || Fsr3::Active() ||
 	                  FrameGen::DlssUpscaleWanted() || FrameGen::TaaReplaceWanted();
