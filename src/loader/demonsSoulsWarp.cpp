@@ -292,6 +292,8 @@ bool               IsCommandBuild() {
 std::mutex        g_command_mutex;
 std::string       g_command;
 std::atomic<bool> g_command_pending {false};
+std::atomic<uint64_t> g_commands_run {0};   // (brsave1)
+std::atomic<int>      g_command_result {0}; // (brsave1)
 
 // 01.007.000's +cp11_allSuicideExceptPlayer (0x900346490): for each of ChrInsMan's characters (count i32 at +0x24, the
 // ChrIns pointers at q[+0x18]) it calls the ChrIns suicide at 0x9003306c0 (chr, 0, 0, 0): death flags, the death state
@@ -445,6 +447,21 @@ bool QueueCommand(std::string_view text) {
 #endif
 }
 
+uint64_t CommandsRun() {
+#if defined(_WIN32)
+	return g_commands_run.load(std::memory_order_acquire);
+#else
+	return 0;
+#endif
+}
+int LastCommandResult() {
+#if defined(_WIN32)
+	return g_command_result.load(std::memory_order_relaxed);
+#else
+	return -1;
+#endif
+}
+
 bool QueueKill(float radius, KillMode mode) {
 #if defined(_WIN32)
 	if (!(radius > 0) || !IsPlayerBuild() || !IsKillBuild() || (mode == KillMode::Death && !IsDeathBuild())) return false;
@@ -472,12 +489,21 @@ void RunQueuedCommand() {
 	uint64_t console = 0;
 	if (!IsCommandBuild() || !Peek(CommandConsole, &console) || console == 0) {
 		std::printf("Game command not run (no console): %s\n", text.c_str());
+		g_command_result.store(-1, std::memory_order_relaxed);
+		g_commands_run.fetch_add(1, std::memory_order_release);
 		return;
 	}
 	using Execute = KYTY_SYSV_ABI uint64_t (*)(uint64_t console, const char* text);
 	std::printf("Game command: %s\n", text.c_str());
 	std::fflush(stdout);
-	(void)reinterpret_cast<Execute>(CommandEntry)(console, text.c_str());
+	// (brsave1) FUN_0081a990 runs the handlers right here, on this thread, and returns 0 (all ok) or 3 (one failed).
+	const auto result = static_cast<int>(static_cast<uint32_t>(reinterpret_cast<Execute>(CommandEntry)(console, text.c_str())));
+	g_command_result.store(result, std::memory_order_relaxed);
+	g_commands_run.fetch_add(1, std::memory_order_release);
+	if (result != 0) {
+		std::printf("Game command result %d (the game's handler failed): %s\n", result, text.c_str());
+		std::fflush(stdout);
+	}
 #endif
 }
 
