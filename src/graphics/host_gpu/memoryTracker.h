@@ -6,7 +6,6 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/regionManager.h"
-#include "local/memo-nowatch.h" // (memo-nowatch) KYTY_MEMO_NOWATCH: AnyNoWatch desde copia por hilo
 
 #include <algorithm>
 #include <atomic>
@@ -229,30 +228,6 @@ public:
 	// Some page of the range is no-watch (a region without any costs one load).
 	[[nodiscard]] bool AnyNoWatch(uint64_t vaddr, uint64_t size) {
 		if (!GuestRange {vaddr, size}.Valid() || s_upload_owner == this) return false;
-		if (::MemoNoWatch::On()) {
-			// (memo-nowatch) Copia por hilo de los bits de cada region, valida mientras su generacion no cambie.
-			return Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-				if (!manager->HasNoWatch()) return false;
-				struct Memo {
-					const RegionManager* manager = nullptr;
-					uint32_t             gen     = 0;
-					RegionBits           bits;
-				};
-				constexpr size_t Slots = 128; // (18 KiB por hilo que pregunta, pedidos al primer uso: no en el TLS de cada hilo)
-				thread_local std::unique_ptr<Memo[]> memo;
-				if (!memo) [[unlikely]]
-					memo = std::make_unique<Memo[]>(Slots);
-				auto& slot = memo[(reinterpret_cast<uintptr_t>(manager) >> 6u) * 0x9E3779B97F4A7C15ull >> 57u];
-				if (slot.manager != manager || slot.gen != manager->NoWatchGen()) {
-					slot.manager = nullptr;
-					slot.gen     = manager->lock.ReadShared([&] { return manager->CopyNoWatch(slot.bits); });
-					slot.manager = manager;
-				}
-				const auto first = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
-				const auto last  = static_cast<size_t>((offset + bytes + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE);
-				return slot.bits.AnyInRange(first, last);
-			});
-		}
 		return Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			return manager->HasNoWatch() && manager->lock.ReadShared([&] { return manager->AnyNoWatch(offset, bytes); });
 		});

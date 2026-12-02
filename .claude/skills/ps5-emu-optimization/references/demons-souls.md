@@ -42,6 +42,11 @@ engine (BPE). Hashes are the emulator's shader hashes; 1.05 recompiled nearly ev
   r8b=1 makes a job worker (TLS fs:[-0xe0] bit 0x8000) HELP with jobs. The main loop runs as a job on a worker, so the
   batch waits of 0xb0d2e0 (0xb0d445, 0xb0d674, 0xb0dae9: lot+0x40 == 0) cost ~56 ms/s spinning; 1 ms injected around
   that phase moved the frame by 0.03 ms (off the critical path). KYTY_ESPERA_LOTE: pause 20 us, then 50 us sleeps.
+- Modest CPUs (12-02, sim_cpu=8, MODESTO-AB 20261202-201214-108): KYTY_OCIO (idle job workers sleep 300 us while 2
+  others watch) alone +0.03 ms; ESPERA_LOTE+RESERVA_BARATA -0.20; the render's own core at 8 threads alone -2.30 ms render
+  but hitches (max 48 ms) in 2 of 5 windows; all four together render -3.46, frame -3.31, p99 -1.68, 0 frames > 33 ms ->
+  all four default on (KYTY_NUCLEO_MIN default 8). Dead ends (12-02): per-thread memo of no-watch bits (AnyNoWatch)
+  -0.03 ms and p99 +0.79; evicting never-bound precreated pipelines freed ~10 MiB (6 of 1344 at 16 GB).
 - Deferred releases after a readback: the waiting game thread applies its window from the end (KYTY_APLICAR_REVES,
   default on 12-02) while the release thread goes from the start: game wait 97 -> 67 us per readback in every window.
 - Guest patches that paid: compute barriers between dispatches omitted +12.7%, memmove fast path +5%, job-worker spin

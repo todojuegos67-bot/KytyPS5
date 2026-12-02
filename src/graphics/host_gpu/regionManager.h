@@ -346,13 +346,6 @@ public:
 	// (MarkNoWatchDirty) or when it stops being no-watch (ClearNoWatch: a consumer asked for bytes of it no hook
 	// covers). GPU-dirty pages keep the usual rules. All of it under the region lock; HasNoWatch is a hint.
 	[[nodiscard]] bool HasNoWatch() const noexcept { return m_has_nowatch.load(std::memory_order_relaxed); }
-	// (memo-nowatch) Sube (bajo el cerrojo, antes de cambiar m_nowatch) en cada cambio de los bits sin vigilancia.
-	[[nodiscard]] uint32_t NoWatchGen() const noexcept { return m_nowatch_gen.load(std::memory_order_acquire); }
-	// (memo-nowatch; region lock held, or TrackingSpinLock::ReadShared) Los bits y su generacion.
-	uint32_t CopyNoWatch(RegionBits& bits) const {
-		bits = m_nowatch;
-		return m_nowatch_gen.load(std::memory_order_relaxed);
-	}
 	// (PROT-MENOS7, region lock held or ReadShared) Some page of the range is hot.
 	[[nodiscard]] bool AnyHot(uint64_t offset, uint64_t size) const {
 		const auto [start, end] = GetPageRange(m_cpu_addr + offset, size);
@@ -374,7 +367,6 @@ public:
 			if (why != nullptr) *why = m_gpu_dirty.Get(start) ? 1 : m_nowatch.Get(start) ? 2 : 3;
 			return false;
 		}
-		m_nowatch_gen.fetch_add(1, std::memory_order_release); // (memo-nowatch)
 		m_nowatch.Set(start);
 		m_has_nowatch.store(true, std::memory_order_relaxed);
 		if (!m_cpu_dirty.Get(start)) {
@@ -409,7 +401,6 @@ public:
 		const auto [start, end] = GetPageRange(m_cpu_addr + offset, size);
 		const RegionBits mask(m_nowatch, start, end);
 		if (mask.None()) return 0;
-		m_nowatch_gen.fetch_add(1, std::memory_order_release); // (memo-nowatch)
 		m_nowatch ^= mask;
 		// (nativo2) Watched again: no longer native either.
 		if (m_has_native.load(std::memory_order_relaxed)) {
@@ -502,7 +493,6 @@ public:
 	void ForgetNoWatch(uint64_t offset, uint64_t size) {
 		if (!HasNoWatch()) return;
 		const auto [start, end] = GetPageRange(m_cpu_addr + offset, size);
-		m_nowatch_gen.fetch_add(1, std::memory_order_release); // (memo-nowatch)
 		m_nowatch.UnsetRange(start, end);
 		m_nosplit.UnsetRange(start, end);
 		m_native.UnsetRange(start, end); // (nativo2)
@@ -1067,9 +1057,6 @@ private:
 	std::atomic<bool>     m_volatile {false}; // (SetVolatile)
 	std::atomic<bool>     m_has_nowatch {false}; // (policy1: some bit of m_nowatch was set at some time)
 	RegionBits            m_nowatch;             // (policy1: SetNoWatch; all clear without the policy)
-	// (memo-nowatch) Generacion de m_nowatch: en su propia linea (la leen todos los hilos que consultan; se escribe casi nunca).
-	alignas(64) std::atomic<uint32_t> m_nowatch_gen {0};
-	[[maybe_unused]] char m_nowatch_gen_pad[60] {};
 	RegionBits            m_nosplit;             // (policy1: ClearNoWatch with `block`)
 	std::atomic<bool>     m_has_native {false};  // (nativo2: some bit of m_native was set at some time)
 	RegionBits            m_native;              // (nativo2: KeepNative; a subset of m_nowatch)
