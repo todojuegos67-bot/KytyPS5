@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/demonsSouls.h"
 #include "kernel/memory.h"
 #include "loader/runtimeLinker.h"
+#include "local/rando-msb.h" // (inmortal3) RandoMsb::InmortalOrigin: si el enemigo salio del randomizer
 
 #include <xbyak/xbyak.h>
 
@@ -25,6 +26,8 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <thread>
+#include <algorithm>
 
 namespace Loader::DemonsSoulsInmortal {
 namespace {
@@ -82,8 +85,281 @@ void RememberHit(uint64_t chr, uint64_t attacker) {
 	g_hits[g_hits_count++] = {chr, Rd<int32_t>(chr + 0x718), Rd<int32_t>(chr + 0xac), NowMs()};
 }
 
+// (inmortal3) DETECTOR de "enemigos que no mueren", encendido siempre, solo lectura, solo escribe en el log.
+// Ghidra (eboot 01.007.000):
+//   FUN_0032d630 (restar vida, la llama el golpe 0x32cf8a): vida chr+0x710; si queda < 1 y chr+0x57e bit 20 (NoDead) o
+//     el global "All - No Dead" 0x27cc110 == 1, la vida vuelve a 1 (FUN_00325890(chr, 1)): el enemigo no puede morir.
+//   FUN_00325890 (poner vida): con 0x57e bit 20 la deja en 1; al pasar de > 0 a < 1 marca chr+0x111 |= 8.
+//   FUN_00328570 (matar): vida 0, 0x57e |= 0x2000000 (muerte pedida), y o muere ya (FUN_00330240) o pide la animacion de
+//     muerte ([[chr+0x38]+0x40]+0x1c8 = 2 / 9); FUN_00325ff0 (actualizar ChrIns) termina la muerte pedida.
+//   FUN_00330300 (muerto): vida 0 y la marca de muerto [[chr+0x38]+0x40]+0x170 = 1. FUN_003306c0 "StartingOffDead"
+//     (aparece ya muerto, chr+0x5d0 = 1). FUN_00336600 / FUN_003308e0 (revivir): marca 0x170 = 0 (vida a la maxima).
+//   FUN_003286c0 BP_CheckForExclude: el propio juego llama "ZeroHp not dead" a vida < 1 con la marca 0x170 == 0.
+//   NetworkManipulator::Update (FUN_003a7140): en partida online la vida de un personaje de red llega por la red
+//     (FUN_00325890 + FUN_00328570 al llegar a 0); FUN_00330300 mira IsClient (FUN_006469d0 en *(0x282aa30)).
+// Casos (una linea por enemigo y caso, como mucho 120 lineas):
+//   "vida 0 sin morir" : vida < 1 y marca 0x170 == 0 durante 3 s seguidos.
+//   "inmune"           : 3 golpes con daño >= 1 sin que la vida baje (incluye la vida fijada en 1 por NoDead).
+//   "revive"           : estaba muerto (marca 0x170 o vida < 1) y a los <= 20 s vuelve a tener vida (mismo ChrIns), o
+//                        un ChrIns nuevo con el mismo c/id recibe golpes a los <= 20 s de morir el anterior.
+// Los enemigos se apuntan al recibir golpes (gancho 0x32cf8a, de cualquier atacante salvo el jugador como victima);
+// un hilo propio los mira cada 250 ms con lecturas protegidas. Sin enemigos apuntados no hace nada.
+namespace Det {
+constexpr uint64_t kWorldMap = 0x27bf378, kNet = 0x282aa30, kAllNoDead = 0x27cc110, kPlayerVt = 0x2583030;
+struct Track {
+	uint64_t chr;
+	int32_t  model, id, max_hp;
+	int32_t  hp_ref;        // vida tras la ultima bajada (o al primer golpe)
+	int32_t  hits, hits_since_drop;
+	uint64_t first_ms, last_hit_ms, zero_since_ms, dead_ms;
+	bool     dead_seen;
+	int      last_attacker; // 0 jugador, 1 otro jugador, 2 otro personaje
+	uint32_t reported;      // bits: 1 vida0, 2 inmune, 4 revive
+	float    reborn_s;      // > 0: ChrIns nuevo con el mismo c/id a tantos s de morir el anterior (lo dice el hilo)
+};
+struct Death {
+	int32_t  model, id;
+	uint64_t ms;
+};
+std::mutex       g_m;
+Track            g_t[96] {};
+int              g_n = 0;
+Death            g_deaths[32] {};
+int              g_deaths_n = 0;
+std::atomic<int> g_lines {0};
+std::mutex       g_rep_m;
+uint64_t         g_rep[256] {}; // (model, id, caso) ya dichos
+int              g_rep_n = 0;
+std::atomic<bool> g_thread {false};
+
+template <typename T>
+bool Gr(uint64_t a, T* v) {
+	return a >= 0x10000 && Libs::LibKernel::Memory::NativeGuardedRead(v, reinterpret_cast<const void*>(a), sizeof(T));
+}
+uint64_t Gp(uint64_t a) {
+	uint64_t v = 0;
+	return Gr(a, &v) ? v : 0;
+}
+
+bool Once(int32_t model, int32_t id, int caso) {
+	const uint64_t k = (static_cast<uint64_t>(static_cast<uint32_t>(model)) << 32) ^ (static_cast<uint64_t>(static_cast<uint32_t>(id)) << 3) ^
+	                   static_cast<uint64_t>(caso);
+	std::scoped_lock lock(g_rep_m);
+	for (int i = 0; i < g_rep_n; i++)
+		if (g_rep[i] == k) return false;
+	if (g_rep_n < 256) g_rep[g_rep_n++] = k;
+	return g_lines.fetch_add(1) < 120;
+}
+
+// Linea completa de un caso (hilo del detector, fuera del candado de la tabla).
+void Report(const char* caso, const Track& t, const char* extra) {
+	const uint64_t chr = t.chr;
+	int32_t        hp = -1, max_hp = -1, model = -1, id = -1, s0c = -1, s104 = -1, anim = -1;
+	uint32_t       f57e = 0;
+	uint8_t        f111 = 0, f581 = 0, f582 = 0, start_dead = 0, marker = 0xff, all_nodead = 0, all_nodmg = 0;
+	float          pos[4] {};
+	Gr(chr + 0x710, &hp);
+	Gr(chr + 0x718, &max_hp);
+	Gr(chr + 0xa0, &model);
+	Gr(chr + 0xac, &id);
+	Gr(chr + 0xc, &s0c);
+	Gr(chr + 0x104, &s104);
+	Gr(chr + 0x57e, &f57e);
+	Gr(chr + 0x111, &f111);
+	Gr(chr + 0x581, &f581);
+	Gr(chr + 0x582, &f582);
+	Gr(chr + 0x5d0, &start_dead);
+	const uint64_t ctrl = Gp(chr + 0x38);
+	if (const uint64_t st = Gp(ctrl + 0x40); st != 0) {
+		Gr(st + 0x170, &marker);
+		Gr(st + 0x1c8, &anim);
+	}
+	if (const uint64_t body = Gp(ctrl + 0x20); body != 0) Gr(body + 0x20, &pos);
+	Gr(g_base + kAllNoDead, &all_nodead);
+	Gr(g_base + NoDamage, &all_nodmg);
+	// mapa pedido: *(*(0x27bf378)+0xc), id 0xAABBCCDD = mAA_BB_CC_DD (0x63646464 ninguno)
+	uint32_t map_id = 0;
+	Gr(Gp(g_base + kWorldMap) + 0xc, &map_id);
+	char map[24] = "m??";
+	if (map_id != 0 && map_id != 0x63646464u)
+		std::snprintf(map, sizeof(map), "m%02u_%02u_%02u_%02u", map_id >> 24u, (map_id >> 16u) & 0xffu, (map_id >> 8u) & 0xffu, map_id & 0xffu);
+	// online: estado de la sesion *(*(0x282aa30)+0x74): 3 anfitrion, 6 invitado (ds-invocar.inc)
+	int32_t net = -1;
+	Gr(Gp(g_base + kNet) + 0x74, &net);
+	int players = 0;
+	if (const uint64_t wcm = Gp(g_base + Params); wcm != 0) {
+		int32_t n = 0;
+		const uint64_t arr = Gp(wcm + 0x18);
+		if (Gr(wcm + 0x20, &n) && arr != 0 && n > 0 && n < 64)
+			for (int i = 0; i < n; i++)
+				if (const uint64_t c = Gp(arr + static_cast<uint64_t>(i) * 8); c != 0 && Gp(c) == g_base + kPlayerVt) players++;
+	}
+	char rando[192] = "no";
+	if (map_id != 0 && map_id != 0x63646464u) {
+		char world[4];
+		std::snprintf(world, sizeof(world), "m%02u", map_id >> 24u);
+		RandoMsb::InmortalOrigin(model, world, pos[0], pos[1], pos[2], rando, sizeof(rando));
+	}
+	static const char* const who[3] {"jugador", "otro jugador", "otro personaje"};
+	std::printf("[inmortal] %s: %s c%04d id %d chr 0x%llx vida %d/%d (al primer golpe %d) pos (%.1f, %.1f, %.1f) golpes %d (ultimo de: %s) "
+	            "%s| rando: %s | online: %s (jugadores en el mundo %d) | estado: muerto(0x170)=%d anim-muerte(0x1c8)=%d 0x111=0x%02x "
+	            "0x57e=0x%08x (nodead b20=%d, muerte-pedida b25=%d, sin-daño b16=%d b17=%d b22=%d b23=%d) 0x581=0x%02x (forcedead=%d) "
+	            "0x582=0x%02x inicio-muerto=%d +0xc=%d +0x104=%d allNoDead=%d allNoDamage=%d\n",
+	            caso, map, model, id, static_cast<unsigned long long>(chr), hp, max_hp, t.hp_ref, static_cast<double>(pos[0]),
+	            static_cast<double>(pos[1]), static_cast<double>(pos[2]), t.hits, who[t.last_attacker < 0 || t.last_attacker > 2 ? 2 : t.last_attacker],
+	            extra != nullptr ? extra : "", rando, net == 3 ? "anfitrion" : net == 6 ? "invitado" : "no", players, marker == 0xff ? -1 : marker,
+	            anim, f111, f57e, (f57e >> 20) & 1, (f57e >> 25) & 1, (f57e >> 16) & 1, (f57e >> 17) & 1, (f57e >> 22) & 1, (f57e >> 23) & 1, f581,
+	            (f581 >> 1) & 1, f582, start_dead, s0c, s104, all_nodead, all_nodmg);
+	std::fflush(stdout);
+}
+
+void Poll() {
+	for (;;) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(250));
+		struct Out {
+			int   caso;
+			Track t;
+			char  extra[96];
+		};
+		Out out[8];
+		int n_out = 0;
+		{
+			std::scoped_lock lock(g_m);
+			if (g_n == 0) continue;
+			const uint64_t now  = NowMs();
+			// El mundo se reinicia al morir el jugador o al cambiar de mapa (los enemigos vuelven): eso no es un fallo.
+			static uint64_t reset_ms = 0;
+			static uint32_t last_map = 0;
+			{
+				int32_t  php = 1;
+				uint32_t map_id = 0;
+				if (const uint64_t wcm = Gp(g_base + Params); wcm != 0)
+					if (const uint64_t pl = Gp(wcm + 0x258); pl != 0 && Gr(pl + 0x710, &php) && php < 1) reset_ms = now;
+				if (Gr(Gp(g_base + kWorldMap) + 0xc, &map_id) && map_id != last_map) last_map = map_id, reset_ms = now;
+			}
+			const bool world_reset = reset_ms != 0 && now - reset_ms < 30000;
+			int        keep        = 0;
+			for (int i = 0; i < g_n; i++) {
+				Track&  t  = g_t[i];
+				int32_t hp = 0, model = 0, id = 0;
+				uint8_t marker = 0;
+				const uint64_t st = Gp(Gp(t.chr + 0x38) + 0x40);
+				if (!Gr(t.chr + 0x710, &hp) || !Gr(t.chr + 0xa0, &model) || !Gr(t.chr + 0xac, &id) || model != t.model || id != t.id || st == 0 ||
+				    !Gr(st + 0x170, &marker))
+					continue; // ya no existe (o es otro): fuera
+				const bool dead = marker != 0;
+				if (t.reborn_s > 0.0f) {
+					if (!world_reset && (t.reported & 4) == 0 && n_out < 8) {
+						t.reported |= 4;
+						out[n_out] = {2, t, {}};
+						std::snprintf(out[n_out].extra, sizeof(out[n_out].extra), "ChrIns nuevo (mismo c/id) a los %.1f s de morir el anterior ",
+						              static_cast<double>(t.reborn_s));
+						n_out++;
+					}
+					t.reborn_s = 0.0f;
+				}
+				// vida 0 sin morir
+				if (hp < 1 && !dead) {
+					if (t.zero_since_ms == 0) t.zero_since_ms = now;
+					else if (now - t.zero_since_ms >= 3000 && (t.reported & 1) == 0 && n_out < 8) {
+						t.reported |= 1;
+						out[n_out] = {0, t, {}};
+						std::snprintf(out[n_out].extra, sizeof(out[n_out].extra), "%.1f s con vida 0 ", static_cast<double>(now - t.zero_since_ms) / 1000.0);
+						n_out++;
+					}
+				} else {
+					t.zero_since_ms = 0;
+				}
+				// muerto / revive
+				if (dead || hp < 1) {
+					if (!t.dead_seen) {
+						t.dead_seen = true;
+						t.dead_ms   = now;
+						if (g_deaths_n == 32) {
+							std::memmove(&g_deaths[0], &g_deaths[1], sizeof(Death) * 31);
+							g_deaths_n = 31;
+						}
+						g_deaths[g_deaths_n++] = {t.model, t.id, now};
+					}
+				} else if (t.dead_seen) {
+					if (!world_reset && now - t.dead_ms <= 20000 && (t.reported & 4) == 0 && n_out < 8) {
+						t.reported |= 4;
+						out[n_out] = {2, t, {}};
+						std::snprintf(out[n_out].extra, sizeof(out[n_out].extra), "revive el mismo ChrIns a los %.1f s de morir ",
+						              static_cast<double>(now - t.dead_ms) / 1000.0);
+						n_out++;
+					}
+					t.dead_seen = false;
+					t.hp_ref = hp, t.hits_since_drop = 0;
+				}
+				// inmune: la vida no baja con golpes de daño >= 1
+				if (hp < t.hp_ref) t.hp_ref = hp, t.hits_since_drop = 0;
+				if (hp > 0 && !dead && t.hits_since_drop >= 3 && now - t.last_hit_ms >= 500 && (t.reported & 2) == 0 && n_out < 8) {
+					t.reported |= 2;
+					out[n_out] = {1, t, {}};
+					std::snprintf(out[n_out].extra, sizeof(out[n_out].extra), "%d golpes con daño sin bajar la vida ", t.hits_since_drop);
+					n_out++;
+				}
+				// se olvida: sin golpes 60 s (y no pendiente de nada), o muerto hace mas de 20 s
+				if (t.dead_seen ? now - t.dead_ms > 20000 : (now - t.last_hit_ms > 60000 && t.zero_since_ms == 0)) continue;
+				g_t[keep++] = t;
+			}
+			g_n = keep;
+		}
+		static const char* const casos[3] {"VIDA 0 SIN MORIR", "INMUNE", "REVIVE"};
+		for (int i = 0; i < n_out; i++)
+			if (Once(out[i].t.model, out[i].t.id, out[i].caso)) Report(casos[out[i].caso], out[i].t, out[i].extra);
+	}
+}
+
+// Golpe (gancho 0x32cf8a, antes de restar): apunta a la victima (no el jugador local).
+void TrackHit(uint64_t chr, uint64_t attacker, uint64_t player, int32_t damage) {
+	if (chr == 0 || chr == player || attacker == 0) return;
+	if (Rd<uint64_t>(chr) == g_base + kPlayerVt) return; // otro jugador (fantasma): no es un enemigo
+	const int32_t  model = Rd<int32_t>(chr + 0xa0), id = Rd<int32_t>(chr + 0xac), hp = Rd<int32_t>(chr + 0x710);
+	const uint64_t now   = NowMs();
+	const int      who   = attacker == player ? 0 : (Rd<uint64_t>(attacker) == g_base + kPlayerVt ? 1 : 2);
+	{
+		std::scoped_lock lock(g_m);
+		for (int i = 0; i < g_n; i++)
+			if (g_t[i].chr == chr) {
+				Track& t = g_t[i];
+				if (t.model != model || t.id != id) { // otro personaje en la misma memoria: de nuevo
+					t = {chr, model, id, Rd<int32_t>(chr + 0x718), hp, 0, 0, now, now, 0, 0, false, who, 0, 0.0f};
+				}
+				t.hits++;
+				if (damage >= 1 && hp > 0) t.hits_since_drop++;
+				t.last_hit_ms   = now;
+				t.last_attacker = who;
+				return;
+			}
+		if (hp < 1) return; // golpe a un cuerpo: nada que vigilar
+		if (g_n == 96) { // el mas viejo sin golpes se va
+			int old = 0;
+			for (int i = 1; i < g_n; i++)
+				if (g_t[i].last_hit_ms < g_t[old].last_hit_ms) old = i;
+			g_t[old] = g_t[--g_n];
+		}
+		Track& t = g_t[g_n++];
+		t        = {chr, model, id, Rd<int32_t>(chr + 0x718), hp, 1, damage >= 1 ? 1 : 0, now, now, 0, 0, false, who, 0, 0.0f};
+		for (int i = 0; i < g_deaths_n; i++)
+			if (g_deaths[i].model == model && g_deaths[i].id == id && now - g_deaths[i].ms <= 20000) { // reaparece como ChrIns nuevo
+				t.reborn_s  = std::max(0.001f, static_cast<float>(now - g_deaths[i].ms) / 1000.0f);
+				g_deaths[i] = g_deaths[--g_deaths_n];
+				break;
+			}
+	}
+	if (!g_thread.exchange(true)) std::thread(Poll).detach(); // el hilo del detector, al primer golpe
+}
+} // namespace Det
+
 void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t attacker) {
 	RememberHit(chr, attacker); // (nivel1)
+	if (chr != 0 && hit != 0) { // (inmortal3) el detector
+		uint64_t pl = 0;
+		if (const uint64_t p = Rd<uint64_t>(g_base + Params); p != 0) pl = Rd<uint64_t>(p + 0x258);
+		Det::TrackHit(chr, attacker, pl, (r8 & 0xff) != 0 ? 0 : Rd<int32_t>(hit + 0x16c));
+	}
 	if (g_lines.load(std::memory_order_relaxed) >= 20 || chr == 0 || hit == 0) return;
 	const int32_t damage = Rd<int32_t>(hit + 0x16c);
 	const bool    nosub  = (r8 & 0xff) != 0;
