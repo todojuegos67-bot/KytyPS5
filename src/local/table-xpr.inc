@@ -1407,6 +1407,41 @@ void GpuReadProbePrint() {
 	std::fflush(stdout);
 	g_gpu_read_probes = {};
 }
+// (sin-pila, 12-02) KYTY_SIN_PILA=1 (apagado; KYTY_SIN_PILA_AB=1 en una ventana de KYTY_CONVAR_AB): las lecturas de tabla
+// de TableEvaluate (read_run) por una lambda ligera, sin el codigo de KYTY_GPUREAD_PROBE. Perfil 20261202-092422-814 con
+// el mapa cbdb24261: _alloca_probe (__chkstk) 617 muestras propias + 142 en la instruccion que sigue a su llamada, todas
+// desde el prologo de read_run (<lambda_79>, 0x14103bce0+0x16, inclusivo 732): ~0,6 % del hilo = ~0,1 ms/fot. Causa:
+// `g_gpu_read_probes = {}` (GpuReadProbePrint, en linea dentro de read_run) construye en la pila un temporal de
+// 1024 x 136 B = 139.264 B; el marco de read_run es de 139.368 B (clang -O2 de renderDraw.cpp) y cada llamada (decenas
+// de miles por fotograma, una por tramo de la tabla) recorre con __chkstk 34 paginas de pila: 34 entradas de TLB y 34
+// lineas en el mismo conjunto de L1 (todas al mismo desplazamiento de pagina) perdidas en cada tramo. La lambda ligera hace
+// exactamente lo mismo que read_run cuando la sonda esta apagada (NoteRun, Read, PortR) con un marco pequeno; con la
+// sonda encendida (KYTY_GPUREAD_PROBE) se sigue usando read_run. Las palabras leidas son las mismas: cambia solo la pila.
+inline std::atomic<int>  g_sin_pila_modo {-1};
+inline std::atomic<int>* g_sin_pila_slot = nullptr;
+[[gnu::noinline]] int SinPilaLeer() {
+	const char* v    = std::getenv("KYTY_SIN_PILA");
+	const char* ab   = std::getenv("KYTY_CONVAR_AB");
+	int         modo = 0; // (apagado hasta medirlo)
+	if (v != nullptr && v[0] == '1') modo = 1;
+	else if (ab != nullptr && std::strstr(ab, "KYTY_SIN_PILA_AB") != nullptr) modo = 2;
+	int esperado = -1;
+	if (g_sin_pila_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
+		std::printf("[sin-pila] KYTY_SIN_PILA: %s\n",
+		            modo == 1   ? "encendido (lecturas de tabla sin el marco de 136 KiB de read_run)"
+		            : modo == 2 ? "lo deciden las ventanas de KYTY_CONVAR_AB"
+		                        : "apagado (como antes)");
+		std::fflush(stdout);
+		return modo;
+	}
+	return esperado;
+}
+[[nodiscard]] inline bool SinPila() {
+	int modo = g_sin_pila_modo.load(std::memory_order_relaxed);
+	if (modo < 0) modo = SinPilaLeer();
+	if (modo != 2) return modo == 1;
+	return AbInterruptores::Cached(g_sin_pila_slot, "KYTY_SIN_PILA_AB") != 0;
+}
 } // namespace
 
 bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
@@ -1479,6 +1514,15 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 			}
 		}
 	};
+	// (sin-pila, KYTY_SIN_PILA) read_run with the probe off, in a frame of its own size (read_run's is 136 KiB: __chkstk
+	// over 34 stack pages a run). The same reads and notes; the probe keeps read_run.
+	const bool sin_pila   = !probing && SinPila();
+	const auto read_light = [&](uint32_t st, uint64_t address, uint32_t count, uint32_t first, uint32_t* out) {
+		RenderDesglose::SampledCall rd_read(RenderDesglose::YRead, RenderDesglose::NRead); // (render-desglose)
+		TrustedDepth::NoteRun(st, first, count, address);
+		reader.Read(address, count, out);
+		if (PortR::Verifying() && PortR::t_capture) PortR::NoteRun(st, address, count, out); // (port-r=2)
+	};
 	// A run's address, its pages proven mapped and its lines loading.
 	// (A bounded run, read through a V#: within its range, NUM_RECORDS bytes or NUM_RECORDS strides, as the normal
 	// path's evaluation, which fails past it: so does this one.)
@@ -1535,7 +1579,8 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 					return false;
 			}
 			for (size_t i = begin; i < end; ++i)
-				read_run(st, static_cast<uint32_t>(i), table.addresses[i], runs[i].count, runs[i].first, slots.data() + runs[i].first);
+				if (sin_pila) read_light(st, table.addresses[i], runs[i].count, runs[i].first, slots.data() + runs[i].first);
+				else read_run(st, static_cast<uint32_t>(i), table.addresses[i], runs[i].count, runs[i].first, slots.data() + runs[i].first);
 		}
 		for (size_t i = 0; i < plan.images.size(); ++i) {
 			const auto& descriptor = plan.images[i];
@@ -1635,7 +1680,8 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 					return false;
 			}
 			for (auto i = begin; i < end; ++i)
-				read_run(st, i, table.addresses[i], form.runs[i].count, form.runs[i].first, slots.data() + form.runs[i].first);
+				if (sin_pila) read_light(st, table.addresses[i], form.runs[i].count, form.runs[i].first, slots.data() + form.runs[i].first);
+				else read_run(st, i, table.addresses[i], form.runs[i].count, form.runs[i].first, slots.data() + form.runs[i].first);
 			begin = end;
 		}
 		const auto first = words.size();
