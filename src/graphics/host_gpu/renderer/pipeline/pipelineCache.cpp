@@ -4581,6 +4581,23 @@ void PipelineCache::Tiron1WarmCompute(uint64_t compute_video) {
 		programs.warm_records      = {};
 		programs.warm_recipes      = {};
 	}
+	// (warmup-soltar) KYTY_WARMUP_SOLTAR (default 1; =0 as before): the recording read above (Cache::ReadInputs: every
+	// record's words, ~41 MiB for 9.4K records) goes now. This thread stays in its loop below until the game ends and
+	// nothing after this reads them (warm_records, the views into `records`, emptied just above): before, the heap
+	// census (log 20261202-094727) kept 42.8 MiB under Cache::Parse the whole session.
+	if (const char* soltar = std::getenv("KYTY_WARMUP_SOLTAR"); soltar == nullptr || soltar[0] != '0') {
+		uint64_t bytes = (records.capacity() + recipes.capacity()) * sizeof(std::vector<uint32_t>) + needed.capacity();
+		for (const auto& words: records) bytes += words.capacity() * sizeof(uint32_t);
+		for (const auto& words: recipes) bytes += words.capacity() * sizeof(uint32_t);
+		const size_t record_count = records.size(), recipe_count = recipes.size();
+		std::vector<std::vector<uint32_t>>().swap(records);
+		std::vector<std::vector<uint32_t>>().swap(recipes);
+		std::vector<uint8_t>().swap(needed);
+		std::printf("[warmup-soltar] grabacion del warmup soltada tras Tiron1: %.1f MiB (%zu registros, %zu recetas; "
+		            "KYTY_WARMUP_SOLTAR=0 la guarda)\n",
+		            static_cast<double>(bytes) / 1048576.0, record_count, recipe_count);
+		std::fflush(stdout);
+	}
 	m_tiron1_quiet.store(false, std::memory_order_release);
 	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
 	Tiron1::g_warm_compute.store(made, std::memory_order_relaxed);
