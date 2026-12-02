@@ -92,7 +92,7 @@ int64_t Stamp(const fs::path& p) {
 }
 
 // The user's folders and files (the launcher's $ExcludeDirs / $ExcludeFiles, for the port).
-const char* const kUserDirs[]  = {"_PipelineCache", "_SaveData", "_SaveData-copias", "_backup_update", "logs", "config", "profiles"};
+const char* const kUserDirs[]  = {"_PipelineCache", "_SaveData", "_SaveData-trucos", "_SaveData-copias", "_backup_update", "logs", "config", "profiles"};
 // (11-22) The three AMD FidelityFX DLLs (amd_fidelityfx_vk.dll, _loader_vk.dll, _upscaler_vk.dll) must match as a set:
 // vk.dll was pinned here (10-28, to keep a hand-patched FG x3/x4 dll), but _loader and _upscaler were updated, so an
 // in-place update left a mismatched set and the exe would not start (fine on a clean download). The release already
