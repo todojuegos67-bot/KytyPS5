@@ -57,6 +57,16 @@ void RecoverAtStart(const std::filesystem::path& root);
 // Rewards given: the marker becomes port-bossrush.ini.hecho.
 void Finish(const std::filesystem::path& root);
 
+// (bossrush-lista) The bosses COMPLETED in the Boss Rush (defeated inside a rush, ds-bossrush.inc Tick "JEFE DERROTADO"),
+// for the list's green / red marks, its percentage and the gold trophy. Kept across saves and sessions, one per
+// installation, outside the game's save: <root>\_SaveData\port-bossrush-completados.ini ("completados=4096,4224,...",
+// the bosses' defeated flags). A plain file at the top of _SaveData: the rush's restore (RestoreNow) only puts back the
+// save slot FOLDERS of the title, so it is never undone by the way back. Written whole to .tmp, then renamed over.
+std::filesystem::path CompletedFile(const std::filesystem::path& root);
+std::vector<uint32_t> ReadCompleted(const std::filesystem::path& root);
+// flag added (once). *added: true when it was not there yet. false: not written.
+bool AddCompleted(const std::filesystem::path& root, uint32_t flag, bool* added);
+
 } // namespace Port::BossRushFiles
 
 #endif // EMULATOR_SRC_PORT_DS_BOSSRUSH_H_

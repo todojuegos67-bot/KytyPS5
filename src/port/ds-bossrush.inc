@@ -105,6 +105,15 @@ int                       g_current = -1; // =2: the one travelled to
 int                       g_won     = 0;  // bosses defeated in this rush
 bool                      g_mismatch = false; // the return's flags differ: offer the copy back
 std::chrono::steady_clock::time_point g_victory_at {};
+// (bossrush-lista) The bosses completed in the Boss Rush (BR::ReadCompleted, read once) and the gold trophy's state
+// (-1 not known yet, 0 not earned, 1 earned; read / given on a worker thread: never the trophy mutex in the overlay).
+std::vector<uint32_t> g_done;
+bool                  g_done_read = false;
+std::atomic<int>      g_trophy_have {-1};
+std::atomic<bool>     g_trophy_busy {false};
+// (bossrush-niebla) The fog screen over the travel: the boss chosen (-1 all in order), its opacity now (0: none).
+std::atomic<int>      g_fog_boss {-1};
+std::atomic<float>    g_fog_alpha {0.0f};
 
 std::filesystem::path Root() { return PortRoot(); }
 
@@ -149,7 +158,8 @@ bool Active() {
 	return p == Phase::Entering || p == Phase::Active || p == Phase::Leaving || p == Phase::Returning;
 }
 bool Carded() { const Phase p = g_phase.load(); return p == Phase::Leaving || p == Phase::Returning; } // the centre card
-bool Visible() { return Enabled() && (g_panel.load() || Carded() || Regalo::Showing()); }
+bool FogShown(); // (bossrush-niebla) below
+bool Visible() { return Enabled() && (g_panel.load() || Carded() || Regalo::Showing() || FogShown()); }
 
 // Why entering is refused now ("" allowed).
 std::string Refusal() {
@@ -342,6 +352,67 @@ bool AllantTravel() {
 	return on;
 }
 bool CanTravel(const Boss& b) { return b.world != 0 || (b.flag == kAllantFlag && AllantTravel()); }
+
+// ---- (bossrush-lista) Completed in the Boss Rush: the list's green / red, its percentage, the gold trophy ----
+// "Completed" = defeated INSIDE a rush (Tick's "JEFE DERROTADO"), kept in _SaveData\port-bossrush-completados.ini
+// (ds-bossrush.h, outside the game's save). Only the bosses with a travel count (CanTravel): King Allant without
+// KYTY_BOSSRUSH_ALLANT=1 has no way there, so he is listed "(sin viaje)" but left out of the percentage and the trophy
+// (else the trophy could never be earned); with the switch on he counts like the rest.
+const std::vector<uint32_t>& Done() { // (g_m held)
+	if (!g_done_read) {
+		g_done_read = true;
+		g_done      = BR::ReadCompleted(Root());
+		std::printf("[bossrush] completados leidos: %zu jefe(s) (%s)\n", g_done.size(), U8Path(BR::CompletedFile(Root())).c_str());
+		std::fflush(stdout);
+	}
+	return g_done;
+}
+bool IsDone(uint32_t flag) { // (g_m held)
+	const auto& d = Done();
+	return std::find(d.begin(), d.end(), flag) != d.end();
+}
+void Progress(int* done, int* total) { // (g_m held) the bosses with a travel, and those of them completed
+	*done = *total = 0;
+	for (const auto& b: kBosses) {
+		if (!CanTravel(b)) continue;
+		(*total)++;
+		if (IsDone(b.flag)) (*done)++;
+	}
+}
+void MarkCompleted(const Boss& b) { // (g_m held)
+	(void)Done();
+	bool       added = false;
+	const bool ok    = BR::AddCompleted(Root(), b.flag, &added);
+	if (ok && added) g_done.push_back(b.flag);
+	int d = 0, t = 0;
+	Progress(&d, &t);
+	std::printf("[bossrush] COMPLETADO en el Boss Rush: %s (bandera %u)%s - %d/%d jefes (%d %%)\n", b.name, b.flag,
+	            !ok ? " - NO se pudo escribir port-bossrush-completados.ini" : added ? "" : " (ya lo estaba)", d, t, t > 0 ? d * 100 / t : 0);
+	std::fflush(stdout);
+}
+// The gold trophy: given when every boss with a travel is completed (Libs::Trophy::Unlock: once, its popup, F2 > Ver
+// trofeos); else only whether it is earned is read. A worker thread (the trophy module may read its package). g_m NOT held.
+void CheckTrophy() {
+	int d = 0, t = 0;
+	{
+		std::lock_guard lock(g_m);
+		Progress(&d, &t);
+	}
+	if (g_trophy_busy.exchange(true)) return;
+	std::thread([d, t] {
+		if (t > 0 && d >= t) {
+			int        plat = -1;
+			const bool now  = Libs::Trophy::Unlock(Libs::Trophy::kBossRushTrophyId, &plat);
+			g_trophy_have   = 1;
+			std::printf("[bossrush] TROFEO Boss Rush (oro): %s (%d/%d jefes completados)\n", now ? "CONSEGUIDO" : "ya lo tenias", d, t);
+			std::fflush(stdout);
+		} else {
+			g_trophy_have = Libs::Trophy::IsUnlocked(Libs::Trophy::kBossRushTrophyId) ? 1 : 0;
+		}
+		g_trophy_busy = false;
+		Bump();
+	}).detach();
+}
 // The character with this event entity id (FUN_00350930's table), 0 none.
 uint64_t ChrByEntity(int32_t id) {
 	const uint64_t man = Rd64(kEb + 0x27cf378);
@@ -911,6 +982,7 @@ void Tick() {
 	int changed = 0;
 	if (ptr == prev_ptr && prev.size() == f.size())
 		for (size_t i = 0; i < 0x8d0; i++) changed += std::popcount(static_cast<uint8_t>(prev[i] ^ f[i]));
+	bool completed_now = false; // (bossrush-lista)
 	if (ptr == prev_ptr && prev.size() == f.size() && changed <= 64) { // (a load changes many at once: no kill)
 		for (const auto& b: kBosses) {
 			if (Bit(prev, b.flag) != 0 || Bit(f, b.flag) != 1) continue;
@@ -918,6 +990,8 @@ void Tick() {
 			g_won++;
 			const bool saved = BR::AddDefeated(Root(), b.flag, b.tier);
 			std::printf("[bossrush] JEFE DERROTADO: %s (bandera %u, nivel %d)%s\n", b.name, b.flag, b.tier, saved ? "" : " - NO apuntado en la marca");
+			MarkCompleted(b); // (bossrush-lista) completed in the Boss Rush (the list's green, the trophy below)
+			completed_now = true;
 			Say(std::string(I18n::T("Jefe derrotado: ")) + I18n::T(b.name));
 			Notice(std::string(I18n::T("Jefe derrotado: ")) + I18n::T(b.name) + " · " + I18n::T("1000 almas y un objeto al volver"), 'W');
 			if (Mode() == 2) {
@@ -928,6 +1002,7 @@ void Tick() {
 	}
 	prev     = std::move(f);
 	prev_ptr = ptr;
+	if (completed_now) CheckTrophy(); // (bossrush-lista) the gold trophy when the last one is done
 	if (g_victory_at != Clock::time_point {} && now - g_victory_at > std::chrono::seconds(8)) {
 		g_victory_at = {};
 		End("¡Boss Rush completado!");
@@ -940,6 +1015,7 @@ struct Row {
 	int         boss;
 	std::string text;
 	bool        dim;
+	int         dead = -1; // (bossrush-lista) the boss's defeated flag in the save now (-1 unknown)
 };
 std::vector<Row> Rows() { // (g_m held)
 	std::vector<Row> r;
@@ -960,6 +1036,7 @@ std::vector<Row> Rows() { // (g_m held)
 		if (Mode() == 2 && dead == 0) t += std::string("  ") + I18n::T("(aún no derrotado)");
 		if (Mode() == 2 && !CanTravel(b)) t += std::string("  ") + I18n::T("(sin viaje)");
 		r.push_back({can ? 1 : -1, i, t, !can && Mode() == 2});
+		r.back().dead = dead;
 	}
 	return r;
 }
@@ -978,7 +1055,10 @@ void Choose(const Row& row, int index) {
 	if (row.action == 0 || row.action == 1) {
 		const char* ask = Mode() == 2 ? "Al terminar (ganes, caigas o abandones) vuelves a donde estás, sin cerrar el juego; tu partida no cambia. Intro / Cruz otra vez para entrar."
 		                              : "Se hará una copia de tu partida; al salir se restaura y el juego se cierra. Intro / Cruz otra vez para entrar.";
-		if (Confirmed(index, ask)) Enter(row.action == 1 ? row.boss : -1);
+		if (Confirmed(index, ask)) {
+			g_fog_boss = row.action == 1 ? row.boss : -1; // (bossrush-niebla) the name on the fog
+			Enter(row.action == 1 ? row.boss : -1);
+		}
 	} else if (row.action == 2) {
 		if (Confirmed(index, "Intro / Cruz otra vez para abandonar (tu partida vuelve a como estaba).")) End("Boss Rush abandonado.");
 	} else if (row.action == 3) {
@@ -1022,12 +1102,15 @@ void Key(int dir, char act) {
 }
 void Toggle() {
 	g_panel = !g_panel.load();
-	std::lock_guard lock(g_m);
-	g_confirm = -1;
-	g_sel     = 0;
-	std::printf("[bossrush] panel %s\n", g_panel.load() ? "abierto" : "cerrado");
-	std::fflush(stdout);
+	{
+		std::lock_guard lock(g_m);
+		g_confirm = -1;
+		g_sel     = 0;
+		std::printf("[bossrush] panel %s\n", g_panel.load() ? "abierto" : "cerrado");
+		std::fflush(stdout);
+	}
 	Bump();
+	if (g_panel.load()) CheckTrophy(); // (bossrush-lista) the trophy's state for the panel (given now if it was owed)
 }
 
 // Window thread. true: ours (the game does not get it).
@@ -1088,69 +1171,432 @@ bool OnEvent(const SDL_Event& e) {
 	return false;
 }
 
-// The panel (soulslike: the F3 list's look, top left) and the leaving card (centre).
-void Draw(float width, float height) {
-	if (!Enabled()) return;
+// ---- (bossrush-niebla) The fog screen: the travel to the arena and the way back under a Demon's Souls fog wall ----
+// Shown from the confirmed choice (Phase::Entering) through the game's state save, the level load and the warp
+// (g_traveling, TravelWorker) until the player stands in the arena (TravelWorker done + 1 s for the warp request the
+// game applies on its next frame), and on the way back (Leaving / Returning) until the phase is Off again. It only READS
+// the phases: the entry / return logic is not changed. A failed travel: the fog dissolves and the reason is shown
+// (a notice). Drawn with ImGui only (soft ellipses, gradients, motes: a few hundred vertices; nothing in the render).
+bool FogTarget(bool* back) {
 	const Phase p = g_phase.load();
-	if (!g_panel.load() && !Carded()) return;
-	const float unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
-	ImFont*     f    = SoulsUi::Text();
-	const float bs = std::round(21 * unit), pad = std::round(24 * unit), tm = static_cast<float>(Anim::Now());
-	auto*       dl = ImGui::GetForegroundDrawList();
-	std::lock_guard lock(g_m);
-	if (p == Phase::Leaving || p == Phase::Returning) {
-		const std::string t  = g_leave_text;
-		const float       w  = std::round(760 * unit);
-		const float       th = f->CalcTextSizeA(bs, FLT_MAX, w - pad * 2, t.c_str()).y;
-		const ImVec2      p0 {std::round((width - w) * 0.5f), std::round(height * 0.38f)}, p1 {p0.x + w, p0.y + th + pad * 2};
-		SoulsUi::Panel(dl, p0, p1, unit, 1.0f, tm);
-		SoulsUi::Ink(dl, SoulsUi::TextFor(t), bs, {p0.x + pad, p0.y + pad}, DsStyle::C(DsStyle::kBone, 1.0f), t, w - pad * 2);
-		Bump();
-		return;
+	*back         = p == Phase::Leaving || p == Phase::Returning;
+	if (*back) return true;
+	if (Mode() != 2) return false;
+	return p == Phase::Entering || (p == Phase::Active && g_traveling.load());
+}
+bool FogShown() {
+	bool back = false;
+	return g_fog_alpha.load() > 0.001f || FogTarget(&back);
+}
+const char* WorldName(int w) {
+	switch (w) {
+		case 1: return "Palacio de Boletaria";
+		case 2: return "Mina de Piedra";
+		case 3: return "Torre de Latria";
+		case 4: return "Santuario de las Tormentas";
+		case 5: return "Valle de la Corrupción";
+		default: return "Nexo";
 	}
-	const auto        rows = Rows();
-	const float       w = std::round(860 * unit), row = std::round(36 * unit);
-	const std::string head = SoulsUi::Caps("Boss Rush");
-	ImFont*           hf   = SoulsUi::TitleFor(head);
-	const float       hs   = std::round(28 * unit), htr = std::round(hs * 0.10f);
-	std::string       sub  = Mode() == 2 ? I18n::T("Cada jefe: 1000 almas y un objeto. Al terminar vuelves a donde estabas. (Experimental)")
-	                                     : I18n::T("Cada jefe: 1000 almas y un objeto. Tu partida se restaura al salir.");
-	if (p == Phase::Active) sub = std::string(I18n::T("En el Boss Rush · jefes derrotados: ")) + std::to_string(g_won);
-	const std::string help = I18n::T("Arriba / Abajo elegir · Intro / Cruz (A) aceptar · Esc / F3 / Círculo (B) cerrar");
-	const float       sh   = f->CalcTextSizeA(bs * 0.82f, FLT_MAX, w - pad * 2, g_status.c_str()).y;
-	const float       h    = pad * 2 + hs + 10 * unit + bs + 22 * unit + rows.size() * row + 20 * unit + (g_status.empty() ? 0 : sh + 8 * unit) + bs;
-	const ImVec2      p0 {std::round(40 * unit), std::round(96 * unit)}, p1 {p0.x + w, p0.y + h};
-	SoulsUi::Panel(dl, p0, p1, unit, 1.0f, tm);
-	float y = p0.y + pad;
-	SoulsUi::Heading(dl, hf, hs, {p0.x + pad, y}, head, 1.0f, htr);
-	y += hs + 10 * unit;
-	SoulsUi::Ink(dl, SoulsUi::TextFor(sub), bs * 0.82f, {p0.x + pad, y}, DsStyle::C(DsStyle::kBoneDim, 0.95f), sub);
-	y += bs + 4 * unit;
-	DsStyle::DiamondRule(dl, p0.x + pad, p1.x - pad, y, 0.85f, unit);
-	y += 18 * unit;
-	for (size_t k = 0; k < rows.size(); k++) {
-		const auto& r   = rows[k];
-		const bool  sel = static_cast<int>(k) == g_sel && r.action >= 0;
-		if (sel) DsStyle::CandlePlate(dl, {p0.x + pad * 0.6f, y - 5 * unit}, {p1.x - pad * 0.6f, y + row - 7 * unit}, 1.0f, 1.0f, 1.0f, tm, unit);
-		if (r.boss >= 0) { // the reward's level: 1..4 small rhombi
-			for (int t = 0; t < kBosses[r.boss].tier; t++)
-				DsStyle::Rhombus(dl, {p0.x + pad + 4 * unit + t * 9 * unit, y + bs * 0.55f}, 3.5f * unit, DsStyle::C(DsStyle::kGoldHi, r.dim ? 0.35f : 0.9f));
+}
+void DrawFog(float width, float height, float unit, float a, float tm, float since, bool back) { // (g_m held)
+	auto*        dl = ImGui::GetForegroundDrawList();
+	const ImVec2 o {0, 0}, e {width, height};
+	using DsStyle::C;
+	// the wall: pale grey-white, lighter in the middle (the light behind the fog), darker below
+	dl->AddRectFilledMultiColor(o, e, C({176, 178, 184}, a), C({176, 178, 184}, a), C({104, 107, 114}, a), C({104, 107, 114}, a));
+	const ImVec2 mid {width * 0.5f, height * 0.47f};
+	for (int k = 6; k >= 1; k--) dl->AddEllipseFilled(mid, {width * 0.11f * k, height * 0.09f * k}, C({246, 247, 250}, a * 0.05f), 0.0f, 48);
+	// the swirl: banks of fog drifting slowly sideways and turning, light and shadow
+	for (int i = 0; i < 26; i++) {
+		const float sp  = 0.010f + 0.018f * DsStyle::Hash(i * 7 + 3);
+		const float dir = i % 2 ? 1.0f : -1.0f;
+		const float x   = width * (std::fmod(DsStyle::Hash(i * 7) + tm * sp * dir + 3.0f, 1.0f) * 1.5f - 0.25f);
+		const float y   = height * (DsStyle::Hash(i * 7 + 1) * 1.1f - 0.05f) + std::sin(tm * 0.35f + i) * 30.0f * unit;
+		const float r   = (220.0f + 380.0f * DsStyle::Hash(i * 7 + 2)) * unit;
+		const bool  hi  = DsStyle::Hash(i * 7 + 5) > 0.42f;
+		const DsStyle::Rgb col = hi ? DsStyle::Rgb {240, 242, 246} : DsStyle::Rgb {92, 96, 106};
+		const float rot = tm * 0.05f * dir + i;
+		for (int k = 5; k >= 1; k--) {
+			const float f = static_cast<float>(k) / 5.0f;
+			dl->AddEllipseFilled({x, y}, {r * f * 1.7f, r * f * 0.55f}, C(col, a * (hi ? 0.045f : 0.035f)), rot * 0.2f, 40);
 		}
-		std::string t = r.text;
-		if (static_cast<int>(k) == g_confirm) t += std::string("  ") + I18n::T("(otra vez para confirmar)");
-		const ImU32 col = sel ? DsStyle::C(SoulsUi::kGoldLight, 1.0f) : DsStyle::C(r.dim ? DsStyle::kBoneDim : DsStyle::kBone, r.dim ? 0.6f : 0.92f);
-		SoulsUi::Ink(dl, SoulsUi::TextFor(t), r.boss >= 0 ? bs * 0.9f : bs, {p0.x + pad + 44 * unit, y}, col, t);
-		y += row;
 	}
-	y += 4 * unit;
+	// wisps: thin bright streaks crossing slowly
+	for (int i = 0; i < 9; i++) {
+		const float y  = height * (0.12f + 0.8f * DsStyle::Hash(i * 5 + 40)) + std::sin(tm * 0.4f + i * 2.0f) * 12.0f * unit;
+		const float ln = width * (0.25f + 0.3f * DsStyle::Hash(i * 5 + 41));
+		const float x  = width * std::fmod(DsStyle::Hash(i * 5 + 42) + tm * (0.02f + 0.02f * DsStyle::Hash(i * 5 + 43)), 1.0f) * 1.6f - ln;
+		const float th = (6.0f + 14.0f * DsStyle::Hash(i * 5 + 44)) * unit, k = a * 0.10f;
+		const ImU32 z = C({255, 255, 255}, 0), w = C({255, 255, 255}, k);
+		dl->AddRectFilledMultiColor({x, y - th}, {x + ln * 0.5f, y}, z, z, w, z);
+		dl->AddRectFilledMultiColor({x + ln * 0.5f, y - th}, {x + ln, y}, z, z, z, w);
+		dl->AddRectFilledMultiColor({x, y}, {x + ln * 0.5f, y + th}, z, w, z, z);
+		dl->AddRectFilledMultiColor({x + ln * 0.5f, y}, {x + ln, y + th}, w, z, z, z);
+	}
+	DsStyle::Motes(dl, o, e, a, tm, 70);
+	DsStyle::Vignette(dl, o, e, a * 0.55f);
+	// the words, on a soft dark band: "BOSS RUSH", the title breathing with a gold light running through its letters
+	// between two diamond rules, the boss's name (or where you return), the progress line
+	const float cy = std::round(height * 0.46f);
+	SoulsUi::Band(dl, width * 0.5f, cy, width * 0.95f, 150 * unit, a * 0.50f);
+	const std::string title = SoulsUi::Caps(I18n::T(back ? "Volviendo" : "Accediendo a la arena"));
+	ImFont*           tf    = SoulsUi::TitleFor(title);
+	const float       ts    = std::round(54 * unit);
+	const float       open  = SoulsUi::Ease(since / 1.6f);
+	const float       pulse = 0.72f + 0.28f * DsStyle::Breath(tm, 2.4f);
+	const float       ty    = std::round(cy - ts * 0.62f);
+	const float       tw    = SoulsUi::BannerTitle(dl, tf, ts, width * 0.5f, ty, title, a * pulse, since, open, SoulsUi::kGoldLight, DsStyle::kGold);
+	{ // the gold light running through the letters (the same glyphs again, their alpha by the distance to the light)
+		const bool  latin = SoulsUi::Script(title) == 0;
+		const float tr    = std::round(ts * (latin ? 0.08f + 0.07f * open : 0.02f));
+		const float x0    = std::round(width * 0.5f - tw * 0.5f);
+		const float sx    = x0 - tw * 0.25f + std::fmod(tm * 0.42f, 1.0f) * tw * 1.5f, sw = std::max(1.0f, tw * 0.09f);
+		const int   v0    = dl->VtxBuffer.Size;
+		DsStyle::TrackedText(dl, tf, ts, {x0, ty}, C(SoulsUi::kGoldLight, 1.0f), title.c_str(), tr);
+		for (int v = v0; v < dl->VtxBuffer.Size; v++) {
+			const float d = (dl->VtxBuffer[v].pos.x - sx) / sw;
+			ImU32&      c = dl->VtxBuffer[v].col;
+			c = (c & ~IM_COL32_A_MASK) | (static_cast<ImU32>(255.0f * std::clamp(a * 0.85f * std::exp(-d * d), 0.0f, 1.0f)) << IM_COL32_A_SHIFT);
+		}
+	}
+	const float rw = std::max(tw * 0.62f, 260 * unit);
+	DsStyle::DiamondRule(dl, width * 0.5f - rw, width * 0.5f + rw, std::round(ty - 22 * unit), a * pulse, unit);
+	DsStyle::DiamondRule(dl, width * 0.5f - rw, width * 0.5f + rw, std::round(ty + ts + 18 * unit), a * pulse, unit);
+	{
+		const std::string head = SoulsUi::Caps("Boss Rush");
+		ImFont*           hf   = SoulsUi::TitleFor(head);
+		const float       hs   = std::round(20 * unit), htr = std::round(hs * 0.30f);
+		const float       hw   = SoulsUi::Heading(nullptr, hf, hs, {0, 0}, head, 1, htr);
+		SoulsUi::Heading(dl, hf, hs, {std::round(width * 0.5f - hw * 0.5f), std::round(ty - 22 * unit - hs - 16 * unit)}, head, a * 0.9f, htr);
+	}
+	std::string name;
+	if (back) {
+		name = g_leave_text;
+	} else {
+		const int b = g_current >= 0 ? g_current : g_fog_boss.load();
+		name        = b >= 0 && b < kBossCount ? std::string(I18n::T(kBosses[b].name)) : std::string(I18n::T("Todos los jefes derrotados, en orden"));
+	}
+	ImFont*     nf = SoulsUi::TextFor(name);
+	const float ns = std::round(30 * unit), nw = std::round(900 * unit);
+	const float nx = nf->CalcTextSizeA(ns, FLT_MAX, nw, name.c_str()).x;
+	SoulsUi::Ink(dl, nf, ns, {std::round(width * 0.5f - nx * 0.5f), std::round(ty + ts + 40 * unit)}, C(DsStyle::kBone, a), name, nw);
+	if (!back && !g_status.empty()) { // what the entry / the travel is doing now (and why, if it failed)
+		ImFont*     sf = SoulsUi::TextFor(g_status);
+		const float ss = std::round(19 * unit);
+		const float sx = sf->CalcTextSizeA(ss, FLT_MAX, nw, g_status.c_str()).x;
+		SoulsUi::Ink(dl, sf, ss, {std::round(width * 0.5f - sx * 0.5f), std::round(height * 0.80f)}, C(DsStyle::kBone, a * 0.85f), g_status, nw);
+	}
+}
+
+// ---- (bossrush-lista) The panel: the soulslike list of every boss, completed (green) or not (red), and the percentage ----
+// Top: "BOSS RUSH", what it is, a ring with the percentage of the Boss Rush completed, one notch per boss (green /
+// red) and the gold trophy's line. Then the actions and every boss in the game's order under its world, each with its
+// lamp (green "Completado", red "Sin completar"; grey "(sin viaje)": King Allant without his travel, not counted), its
+// name, its reward's level; the chosen row on a lit plate. Scrolls (eased) when it does not fit.
+void DrawPanel(float /*width*/, float height, float unit, float tm, bool opened_now) { // (g_m held)
+	using DsStyle::C;
+	static double opened_at = 0.0, last = 0.0;
+	static float  shown_pct = 0.0f, scroll = 0.0f;
+	const double  now = Anim::Now();
+	const float   dt  = static_cast<float>(std::clamp(now - last, 0.0, 0.1));
+	last              = now;
+	if (opened_now) opened_at = now, shown_pct = 0.0f, scroll = 0.0f;
+	const float since = static_cast<float>(now - opened_at);
+	const Phase p     = g_phase.load();
+	auto*       dl    = ImGui::GetForegroundDrawList();
+	ImFont*     f     = SoulsUi::Text();
+	const auto  rows  = Rows();
+	int         done = 0, total = 0;
+	Progress(&done, &total);
+	const float pct = total > 0 ? 100.0f * static_cast<float>(done) / static_cast<float>(total) : 0.0f;
+	shown_pct += (pct - shown_pct) * std::min(1.0f, dt * 3.5f);
+	if (std::fabs(pct - shown_pct) < 0.05f) shown_pct = pct;
+
+	const ImU32 green = IM_COL32(96, 214, 128, 255), red = IM_COL32(222, 70, 56, 255);
+	auto        with  = [](ImU32 c, float al) { return (c & ~IM_COL32_A_MASK) | (static_cast<ImU32>(255.0f * std::clamp(al, 0.0f, 1.0f)) << IM_COL32_A_SHIFT); };
+	const float bs = std::round(21 * unit), pad = std::round(26 * unit), w = std::round(1000 * unit);
+	const float row_h = std::round(50 * unit), group_h = std::round(36 * unit), ring = std::round(46 * unit);
+	const float hs = std::round(34 * unit);
+	// heights: the header, the footer, the list (as much as fits)
+	const float header_h = pad + hs + 10 * unit + bs + 10 * unit + bs + 8 * unit + 12 * unit + 16 * unit + 26 * unit + 16 * unit;
+	const std::string help = I18n::T("Arriba / Abajo elegir · Intro / Cruz (A) aceptar · Esc / F3 / Círculo (B) cerrar");
+	const float       sh   = g_status.empty() ? 0.0f : f->CalcTextSizeA(bs * 0.82f, FLT_MAX, w - pad * 2, g_status.c_str()).y + 8 * unit;
+	const float       hh   = f->CalcTextSizeA(bs * 0.78f, FLT_MAX, w - pad * 2, help.c_str()).y;
+	const float       footer_h = 4 * unit + 14 * unit + sh + hh + pad;
+	struct Item {
+		int   row;   // rows index, -1 a world's header
+		int   world;
+		float y, h;
+	};
+	std::vector<Item> items;
+	float             content = 0.0f;
+	int               world   = -100;
+	for (int k = 0; k < static_cast<int>(rows.size()); k++) {
+		const auto& r = rows[static_cast<size_t>(k)];
+		if (r.boss >= 0 && kBosses[r.boss].world != world) {
+			world = kBosses[r.boss].world;
+			items.push_back({-1, world, content, group_h});
+			content += group_h;
+		}
+		items.push_back({k, r.boss >= 0 ? kBosses[r.boss].world : -1, content, row_h});
+		content += row_h;
+	}
+	const ImVec2 p0 {std::round(40 * unit), std::round(80 * unit)};
+	const float  view_h = std::max(row_h * 3, std::min(content, height - p0.y - 30 * unit - header_h - footer_h));
+	const ImVec2 p1 {p0.x + w, std::round(p0.y + header_h + view_h + footer_h)};
+	const int    first = dl->VtxBuffer.Size;
+	SoulsUi::Panel(dl, p0, p1, unit, 1.0f, tm, since);
+
+	// ---- the header ----
+	float             y    = p0.y + pad;
+	const std::string head = SoulsUi::Caps("Boss Rush");
+	SoulsUi::Heading(dl, SoulsUi::TitleFor(head), hs, {p0.x + pad, y}, head, 1.0f, std::round(hs * 0.12f));
+	const float text_w = w - pad * 3 - ring * 2 - 12 * unit;
+	y += hs + 10 * unit;
+	std::string sub = Mode() == 2 ? I18n::T("Cada jefe: 1000 almas y un objeto. Al terminar vuelves a donde estabas. (Experimental)")
+	                              : I18n::T("Cada jefe: 1000 almas y un objeto. Tu partida se restaura al salir.");
+	if (p == Phase::Active) sub = std::string(I18n::T("En el Boss Rush · jefes derrotados: ")) + std::to_string(g_won);
+	SoulsUi::Ink(dl, SoulsUi::TextFor(sub), bs * 0.80f, {p0.x + pad, y}, C(DsStyle::kBoneDim, 0.95f), sub, text_w);
+	y += bs + 10 * unit;
+	const std::string count = std::to_string(done) + " / " + std::to_string(total) + "  " + I18n::T("jefes completados");
+	SoulsUi::Ink(dl, SoulsUi::TextFor(count), bs, {p0.x + pad, y}, C(SoulsUi::kGoldLight, 0.95f), count);
+	y += bs + 8 * unit;
+	{ // one notch per boss that counts, lit one after another on opening
+		const int   n   = std::max(total, 1);
+		const float gap = std::round(4 * unit), cw = (text_w - gap * (n - 1)) / n, ch = std::round(12 * unit);
+		int         i   = 0;
+		for (const auto& b: kBosses) {
+			if (!CanTravel(b)) continue;
+			const float  in = std::clamp((since - 0.15f - 0.035f * i) / 0.25f, 0.0f, 1.0f);
+			const ImVec2 c0 {std::round(p0.x + pad + i * (cw + gap)), y}, c1 {std::round(p0.x + pad + i * (cw + gap) + cw), y + ch};
+			const bool   ok = IsDone(b.flag);
+			dl->AddRectFilled(c0, c1, C(DsStyle::kInk, 0.85f));
+			dl->AddRectFilled({c0.x + 1, c0.y + 1}, {c1.x - 1, c1.y - 1}, with(ok ? green : red, (ok ? 0.85f : 0.40f) * in));
+			if (ok) dl->AddRectFilled({c0.x + 1, c0.y + 1}, {c1.x - 1, c0.y + ch * 0.4f}, IM_COL32(255, 255, 255, static_cast<int>(50 * in)));
+			dl->AddRect(c0, c1, C(DsStyle::kGold, 0.45f));
+			i++;
+		}
+	}
+	y += 12 * unit + 16 * unit;
+	{ // the gold trophy
+		const int   have = g_trophy_have.load();
+		const float cs   = std::round(24 * unit);
+		Libs::Trophy::DrawCup(dl, p0.x + pad, y - 3 * unit, cs, Libs::Trophy::CupColor(have == 1 ? 2 : 0), 1.0f);
+		const std::string t = I18n::T(have == 1 ? "Trofeo «Boss Rush» (oro): conseguido" : "Trofeo «Boss Rush» (oro): completa todos los jefes con viaje");
+		SoulsUi::Ink(dl, SoulsUi::TextFor(t), bs * 0.82f, {p0.x + pad + cs + 10 * unit, y}, have == 1 ? IM_COL32(236, 196, 72, 255) : C(DsStyle::kBoneDim, 0.9f), t);
+	}
+	{ // the ring: the percentage of the Boss Rush completed
+		const ImVec2 c {std::round(p1.x - pad - ring - 6 * unit), std::round(p0.y + pad + ring + 4 * unit)};
+		const bool   full = total > 0 && done >= total;
+		for (int k = 4; k >= 1; k--) dl->AddCircleFilled(c, ring * (1.0f + 0.10f * k), C(full ? DsStyle::kGoldHi : DsStyle::kSoul, 0.025f * (0.6f + 0.4f * DsStyle::Breath(tm, 1.6f))), 48);
+		dl->AddCircleFilled(c, ring, C(DsStyle::kInk, 0.92f), 64);
+		dl->AddCircle(c, ring, C(DsStyle::kGold, 0.30f), 64, std::max(1.0f, 6.0f * unit));
+		const float a0 = -1.5707963f, a1 = a0 + 6.2831853f * std::clamp(shown_pct / 100.0f, 0.0f, 1.0f);
+		if (a1 > a0 + 0.01f) {
+			dl->PathArcTo(c, ring, a0, a1, 64);
+			dl->PathStroke(C(DsStyle::kGoldHi, 0.22f), 0, 11.0f * unit);
+			dl->PathArcTo(c, ring, a0, a1, 64);
+			dl->PathStroke(C(SoulsUi::kGoldLight, 0.95f), 0, std::max(1.5f, 4.0f * unit));
+			DsStyle::Rhombus(dl, {c.x + std::cos(a1) * ring, c.y + std::sin(a1) * ring}, 5 * unit, C(SoulsUi::kGoldLight, 1));
+		}
+		if (full) DsStyle::Sparks(dl, c, ring * 1.05f, 1.0f, 0.8f, tm);
+		char pc[16];
+		std::snprintf(pc, sizeof(pc), "%d%%", static_cast<int>(std::lround(shown_pct)));
+		ImFont*     df = SoulsUi::Display();
+		const float ps = std::round(28 * unit);
+		const float pw = df->CalcTextSizeA(ps, FLT_MAX, 0, pc).x;
+		SoulsUi::Heading(dl, df, ps, {std::round(c.x - pw * 0.5f), std::round(c.y - ps * 0.62f)}, pc, 1.0f, 0.0f);
+		const std::string lab = SoulsUi::Caps(I18n::T("Completado"));
+		ImFont*           lf  = SoulsUi::TitleFor(lab);
+		const float       ls  = std::round(11 * unit), ltr = std::round(ls * 0.12f);
+		const float       lw  = SoulsUi::Heading(nullptr, lf, ls, {0, 0}, lab, 1, ltr);
+		SoulsUi::Heading(dl, lf, ls, {std::round(c.x - lw * 0.5f), std::round(c.y + ps * 0.45f)}, lab, 0.85f, ltr);
+	}
+	y = p0.y + header_h - 16 * unit;
+	DsStyle::DiamondRule(dl, p0.x + pad, p1.x - pad, y, 0.85f, unit);
+
+	// ---- the list (clipped, eased scroll keeping the chosen row in view) ----
+	const float top = p0.y + header_h;
+	float       target = scroll;
+	for (size_t i = 0; i < items.size(); i++) {
+		const auto& it = items[i];
+		if (it.row != g_sel) continue;
+		const float m   = row_h * 0.5f;
+		const float up  = i > 0 && items[i - 1].row < 0 ? items[i - 1].y : it.y; // its world's name in view too
+		if (up < target + m) target = up - m;
+		if (it.y + it.h > target + view_h - m) target = it.y + it.h - view_h + m;
+	}
+	target = std::clamp(target, 0.0f, std::max(0.0f, content - view_h));
+	if (opened_now) scroll = target;
+	scroll += (target - scroll) * std::min(1.0f, dt * 12.0f);
+	if (std::fabs(target - scroll) < 0.5f) scroll = target;
+	dl->PushClipRect({p0.x, top}, {p1.x, top + view_h}, true);
+	const float lx0 = p0.x + pad, lx1 = p1.x - pad - (content > view_h ? 12 * unit : 0.0f);
+	int         shown_row = 0;
+	for (const auto& it: items) {
+		const float iy = std::round(top + it.y - scroll);
+		if (iy + it.h < top - 2 || iy > top + view_h + 2) {
+			shown_row += it.row >= 0;
+			continue;
+		}
+		if (it.row < 0) { // a world: its name in small caps, a fading gold line, and how many of its bosses are completed
+			const std::string wn = SoulsUi::Caps(it.world > 0 ? std::to_string(it.world) + " · " + I18n::T(WorldName(it.world)) : std::string(I18n::T(WorldName(0))));
+			ImFont*           wf = SoulsUi::TitleFor(wn);
+			const float       ws = std::round(16 * unit), wtr = std::round(ws * 0.14f);
+			const float       gy = iy + group_h - ws - 8 * unit;
+			DsStyle::Rhombus(dl, {lx0 + 5 * unit, gy + ws * 0.55f}, 4 * unit, C(DsStyle::kGoldHi, 0.9f));
+			const float tw = SoulsUi::Heading(dl, wf, ws, {lx0 + 16 * unit, gy}, wn, 0.95f, wtr);
+			int         wd = 0, wt = 0;
+			for (const auto& b: kBosses)
+				if (b.world == it.world && CanTravel(b)) wt++, wd += IsDone(b.flag);
+			const std::string wc = wt > 0 ? std::to_string(wd) + " / " + std::to_string(wt) : std::string();
+			const float       cw = f->CalcTextSizeA(bs * 0.78f, FLT_MAX, 0, wc.c_str()).x;
+			const float       lx = lx0 + 16 * unit + tw + 14 * unit, rx = lx1 - cw - 14 * unit;
+			if (rx > lx)
+				dl->AddRectFilledMultiColor({lx, gy + ws * 0.55f}, {rx, gy + ws * 0.55f + std::max(1.0f, unit)}, C(DsStyle::kGold, 0.55f), C(DsStyle::kGold, 0.0f),
+				                            C(DsStyle::kGold, 0.0f), C(DsStyle::kGold, 0.55f));
+			if (!wc.empty()) SoulsUi::Ink(dl, f, bs * 0.78f, {lx1 - cw, gy - 1 * unit}, wt > 0 && wd >= wt ? green : C(DsStyle::kBoneDim, 0.85f), wc);
+			continue;
+		}
+		const auto& r   = rows[static_cast<size_t>(it.row)];
+		const bool  sel = it.row == g_sel && r.action >= 0;
+		const float hot = Anim::Hot(ImHashStr("bossrush-lista", 0, static_cast<ImGuiID>(it.row + 1)), sel);
+		const float in  = std::clamp((since - 0.10f - 0.03f * shown_row) / 0.30f, 0.0f, 1.0f); // the rows come in one after another
+		const float al  = SoulsUi::Ease(in);
+		const float ox  = (1.0f - al) * 18 * unit;
+		shown_row++;
+		if (hot > 0.01f) DsStyle::CandlePlate(dl, {lx0 - pad * 0.4f + ox, iy + 3 * unit}, {lx1 + pad * 0.4f, iy + it.h - 3 * unit}, hot, hot, al, tm, unit);
+		const bool conf = it.row == g_confirm;
+		if (r.boss < 0) { // an action
+			DsStyle::Rhombus(dl, {lx0 + 10 * unit + ox, iy + it.h * 0.5f}, 5 * unit, C(DsStyle::kGoldHi, al * (0.6f + 0.4f * hot)));
+			std::string t = r.text;
+			if (conf) t += std::string("  ") + I18n::T("(otra vez para confirmar)");
+			const ImU32 col = sel ? C(SoulsUi::kGoldLight, al) : C(DsStyle::kBone, 0.92f * al);
+			SoulsUi::Ink(dl, SoulsUi::TextFor(t), bs, {lx0 + 30 * unit + ox, iy + (it.h - bs) * 0.5f - 1 * unit}, col, t);
+			continue;
+		}
+		const Boss& b     = kBosses[r.boss];
+		const bool  ok    = IsDone(b.flag);
+		const bool  trav  = CanTravel(b);
+		const float cy    = iy + it.h * 0.5f;
+		const float lampx = lx0 + 14 * unit + ox;
+		if (ok) { // green lamp, breathing softly
+			const float br = 0.7f + 0.3f * DsStyle::Breath(tm, 1.8f, static_cast<float>(r.boss));
+			for (int k = 4; k >= 1; k--) dl->AddCircleFilled({lampx, cy}, (6.0f + 3.5f * k) * unit, with(green, al * 0.05f * br), 24);
+			dl->AddCircleFilled({lampx, cy}, 7 * unit, with(green, al), 24);
+			dl->AddCircleFilled({lampx - 2 * unit, cy - 2 * unit}, 2.5f * unit, IM_COL32(230, 255, 236, static_cast<int>(200 * al)), 12);
+		} else if (trav) { // red lamp, low
+			dl->AddCircleFilled({lampx, cy}, 11 * unit, with(red, al * 0.10f), 24);
+			dl->AddCircleFilled({lampx, cy}, 6.5f * unit, with(red, al * 0.85f), 24);
+			dl->AddCircle({lampx, cy}, 6.5f * unit, IM_COL32(40, 8, 6, static_cast<int>(200 * al)), 24, std::max(1.0f, unit));
+		} else { // no travel: an empty grey ring
+			dl->AddCircle({lampx, cy}, 6.5f * unit, C(DsStyle::kBoneDim, al * 0.6f), 24, std::max(1.0f, 1.5f * unit));
+		}
+		const float nx = lx0 + 36 * unit + ox;
+		const std::string name = I18n::T(b.name);
+		const ImU32       ncol = sel ? C(SoulsUi::kGoldLight, al) : C(trav ? DsStyle::kBone : DsStyle::kBoneDim, (trav ? 0.95f : 0.7f) * al);
+		SoulsUi::Ink(dl, SoulsUi::TextFor(name), bs, {nx, iy + 4 * unit}, ncol, name);
+		// the subline: the reward's level (1..4 rhombi) and what it is; whether it is defeated in your save; the confirm
+		const float sy = iy + 4 * unit + bs + 3 * unit;
+		for (int t = 0; t < b.tier; t++) DsStyle::Rhombus(dl, {nx + 4 * unit + t * 9 * unit, sy + bs * 0.36f}, 3.2f * unit, C(DsStyle::kGoldHi, (trav ? 0.9f : 0.4f) * al));
+		std::string st = I18n::T(TierText(b.tier));
+		if (!trav) st = std::string(I18n::T("(sin viaje)")) + " · " + I18n::T("no cuenta para el porcentaje");
+		else if (Mode() == 2 && r.dead == 0) st += std::string("  ·  ") + I18n::T("(aún no derrotado)");
+		if (conf) st = I18n::T("(otra vez para confirmar)");
+		const ImU32 scol = conf ? C(SoulsUi::kGoldLight, al * (0.65f + 0.35f * DsStyle::Breath(tm, 5.0f))) : C(DsStyle::kBoneDim, 0.85f * al);
+		SoulsUi::Ink(dl, SoulsUi::TextFor(st), bs * 0.70f, {nx + 44 * unit, sy}, scol, st);
+		// the status, right: COMPLETADO (green) / SIN COMPLETAR (red) / (SIN VIAJE)
+		const std::string tag = SoulsUi::Caps(I18n::T(ok ? "Completado" : trav ? "Sin completar" : "(sin viaje)"));
+		ImFont*           tf  = SoulsUi::TitleFor(tag);
+		const float       ts  = std::round(15 * unit), ttr = std::round(ts * 0.12f);
+		const float       tw  = SoulsUi::Heading(nullptr, tf, ts, {0, 0}, tag, 1, ttr);
+		const float       tx  = lx1 - tw - 6 * unit;
+		if (ok) SoulsUi::Heading(dl, tf, ts, {tx, cy - ts * 0.55f}, tag, al, ttr, DsStyle::Rgb {200, 255, 214}, DsStyle::Rgb {70, 190, 104});
+		else if (trav) SoulsUi::Heading(dl, tf, ts, {tx, cy - ts * 0.55f}, tag, al * 0.95f, ttr, DsStyle::Rgb {255, 150, 130}, DsStyle::Rgb {196, 52, 40});
+		else DsStyle::TrackedText(dl, tf, ts, {tx, cy - ts * 0.55f}, C(DsStyle::kBoneDim, 0.7f * al), tag.c_str(), ttr);
+		DsStyle::Rhombus(dl, {tx - 12 * unit, cy}, 3.5f * unit, ok ? with(green, al) : trav ? with(red, al * 0.9f) : C(DsStyle::kBoneDim, 0.5f * al));
+	}
+	dl->PopClipRect();
+	if (content > view_h + 1) { // more above / below: a fade and a gold rhombus; the bar on the right
+		const ImU32 k0 = C(DsStyle::kInk, 0.0f), k1 = C(DsStyle::kInk, 0.85f);
+		if (scroll > 1) {
+			dl->AddRectFilledMultiColor({p0.x + 6 * unit, top}, {p1.x - 6 * unit, top + 22 * unit}, k1, k1, k0, k0);
+			DsStyle::Rhombus(dl, {(p0.x + p1.x) * 0.5f, top + 6 * unit}, 4 * unit, C(DsStyle::kGoldHi, 0.6f + 0.4f * DsStyle::Breath(tm, 3.0f)));
+		}
+		if (scroll < content - view_h - 1) {
+			dl->AddRectFilledMultiColor({p0.x + 6 * unit, top + view_h - 22 * unit}, {p1.x - 6 * unit, top + view_h}, k0, k0, k1, k1);
+			DsStyle::Rhombus(dl, {(p0.x + p1.x) * 0.5f, top + view_h - 6 * unit}, 4 * unit, C(DsStyle::kGoldHi, 0.6f + 0.4f * DsStyle::Breath(tm, 3.0f)));
+		}
+		const float bx = p1.x - pad + 2 * unit, th = std::max(24 * unit, view_h * view_h / content);
+		const float ty = top + (view_h - th) * (scroll / std::max(1.0f, content - view_h));
+		dl->AddRectFilled({bx, top}, {bx + 3 * unit, top + view_h}, C(DsStyle::kBoneDim, 0.15f), 2 * unit);
+		dl->AddRectFilled({bx, ty}, {bx + 3 * unit, ty + th}, C(DsStyle::kGold, 0.8f), 2 * unit);
+	}
+
+	// ---- the footer ----
+	y = top + view_h + 4 * unit;
 	DsStyle::DiamondRule(dl, p0.x + pad, p1.x - pad, y, 0.6f, unit);
 	y += 14 * unit;
 	if (!g_status.empty()) {
-		SoulsUi::Ink(dl, SoulsUi::TextFor(g_status), bs * 0.82f, {p0.x + pad, y}, DsStyle::C(SoulsUi::kGoldLight, 0.95f), g_status, w - pad * 2);
-		y += sh + 8 * unit;
+		SoulsUi::Ink(dl, SoulsUi::TextFor(g_status), bs * 0.82f, {p0.x + pad, y}, C(SoulsUi::kGoldLight, 0.95f), g_status, w - pad * 2);
+		y += sh;
 	}
-	SoulsUi::Ink(dl, SoulsUi::TextFor(help), bs * 0.78f, {p0.x + pad, y}, DsStyle::C(DsStyle::kBoneDim, 0.9f), help, w - pad * 2);
-	Bump();
+	SoulsUi::Ink(dl, SoulsUi::TextFor(help), bs * 0.78f, {p0.x + pad, y}, C(DsStyle::kBoneDim, 0.9f), help, w - pad * 2);
+	// the entrance: 97 % -> 100 % and a short rise
+	const float e = SoulsUi::Ease(since / 0.35f);
+	if (e < 1.0f) Anim::ScaleVertices(dl, first, {(p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f}, 0.97f + 0.03f * e, (1.0f - e) * 12.0f * unit);
+}
+
+// The panel (top left) and the fog over the travel / the way back (full screen).
+void Draw(float width, float height) {
+	if (!Enabled()) return;
+	const Phase  p    = g_phase.load();
+	const float  unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
+	const double now  = Anim::Now();
+	const float  tm   = static_cast<float>(now);
+	// (bossrush-niebla) the fog: in 0.45 s, out (dissolving) in 1.4 s; held 1 s after a travel ends (the warp request
+	// is applied by the game on its next frames) and 2 s after entering (the travel's thread starting)
+	static double fog_last = 0.0, fog_since = 0.0, hold_until = 0.0;
+	static Phase  last_p   = Phase::Off;
+	static bool   last_trav = false, fog_was = false, fog_back = false;
+	const bool    trav     = g_traveling.load();
+	if (p == Phase::Active && last_p == Phase::Entering && Mode() == 2) hold_until = now + 2.0;
+	if (last_trav && !trav) hold_until = now + 1.0;
+	last_p    = p;
+	last_trav = trav;
+	bool       back   = false;
+	const bool target = FogTarget(&back) || (p == Phase::Active && now < hold_until);
+	const float dt    = static_cast<float>(std::clamp(now - fog_last, 0.0, 0.1));
+	fog_last          = now;
+	float a           = g_fog_alpha.load();
+	a                 = std::clamp(a + (target ? dt / 0.45f : -dt / 1.4f), 0.0f, 1.0f);
+	g_fog_alpha       = a;
+	if (target && !fog_was) {
+		fog_since = now;
+		fog_back  = back;
+		std::printf("[bossrush] niebla: %s\n", back ? "vuelta" : "accediendo a la arena");
+		std::fflush(stdout);
+	}
+	if (target) fog_back = back;
+	std::lock_guard lock(g_m);
+	if (!target && fog_was) { // dissolving: why, if the travel failed (the panel is closed by then)
+		std::printf("[bossrush] niebla: fuera (%s)\n", g_status.c_str());
+		std::fflush(stdout);
+		const std::string fight = I18n::T("Lucha contra: ");
+		if (p == Phase::Active && !g_status.empty() && g_status.compare(0, fight.size(), fight) != 0 &&
+		    g_status != I18n::T("Boss Rush: dentro. Al terminar vuelves a donde estabas, sin cerrar el juego."))
+			Notice(g_status, 'W');
+	}
+	fog_was = target;
+	static bool panel_was = false;
+	const bool  panel     = g_panel.load();
+	if (panel) DrawPanel(width, height, unit, tm, !panel_was);
+	panel_was = panel;
+	if (a > 0.001f) {
+		const float k = target ? SoulsUi::Ease(a) : a * a * (3.0f - 2.0f * a);
+		DrawFog(width, height, unit, k, tm, static_cast<float>(now - fog_since), fog_back);
+	}
+	if (panel || a > 0.001f) Bump();
 }
 
 } // namespace BossRush
