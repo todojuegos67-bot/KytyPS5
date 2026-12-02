@@ -390,6 +390,18 @@ bool FixedFg(const Settings& settings);
 // online cannot be turned on and a launch from this process starts offline (BuildLaunch / ds-main).
 void MarkCheatsUsed(const char* what);
 bool CheatsUsed();
+// (trucos-partida) Two saves: the clean one (_SaveData, the online mode always plays it) and the cheats' one
+// (_SaveData-trucos, offline only). SelectSaveAtStart (ds-main, before the game mounts a save): online or the randomizer
+// -> clean; offline -> the cheats' one when port-partida.ini says so and it exists. RequestCheatSave (before every cheat
+// action): true when the session already saves in the cheats' save; otherwise starts the switch (a copy of _SaveData,
+// on a worker, once the game is not saving) and returns false. CheatSaveState: 0 clean, 1 switching, 2 cheats, 3 failed.
+// CheatSaveOffline / SetCheatSaveOffline: port-partida.ini (offline starts use the cheats' save), from the next start.
+void SelectSaveAtStart(bool online_or_rando); // (paths relative: the game runs in the port's folder, like libSaveData)
+bool RequestCheatSave();
+int  CheatSaveState();
+bool CheatSaveExists();
+bool CheatSaveOffline();
+void SetCheatSaveOffline(bool on);
 
 // (rando-online) Randomizer online por salas. Codigo de sala (8 letras, base32 sin I/L/O/U): semilla (20 bits), nivel
 // (2), mundos (1), version 1 (rotacion por muerte apagada online) y una suma de 16 bits; lo crea uno y lo escriben los

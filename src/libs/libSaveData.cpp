@@ -39,7 +39,13 @@ LIB_VERSION("SaveData", 1, "SaveData", 1, 1);
 namespace SaveData {
 
 // TODO(): specify dir at launcher
-static constexpr char     SAVE_DATA_DIR[]      = "_SaveData";
+static constexpr char     SAVE_DATA_CLEAN_DIR[] = "_SaveData";
+// (trucos-partida) The cheats' own save folder: offline sessions that use cheats save there (a copy of _SaveData made
+// at the first cheat, or the one kept from an earlier cheat session), so nothing won with cheats reaches _SaveData,
+// the save the online mode always plays. Chosen at start (UseCheatSaveAtStart) or switched once (SwitchToCheatSave).
+static constexpr char     SAVE_DATA_CHEAT_DIR[] = "_SaveData-trucos";
+static std::atomic<bool>  g_cheat_root {false};
+static const char*        save_dir() { return g_cheat_root.load(std::memory_order_acquire) ? SAVE_DATA_CHEAT_DIR : SAVE_DATA_CLEAN_DIR; }
 
 struct SceSaveDataDirName {
 	char data[32];
@@ -264,7 +270,7 @@ static constexpr char            SAVE_SANDBOX_DIR[] = "_SaveData-bossrush";
 static std::string get_title_id();
 // The save data memory (SaveDataSetSaveDataMemory2) kept on disk: it was only in RAM, and lost at every exit.
 static std::filesystem::path save_memory_file() {
-	return std::filesystem::path(SAVE_DATA_DIR) / get_title_id() / "_SaveDataMemory.bin";
+	return std::filesystem::path(save_dir()) / get_title_id() / "_SaveDataMemory.bin";
 }
 static void load_save_memory() {
 	static bool loaded = false;
@@ -348,7 +354,7 @@ static bool dir_name_match(const char* str, const char* pattern) {
 
 static std::filesystem::path capacity_metadata(std::string_view name) {
 	// Keep emulator bookkeeping outside guest-visible save directories.
-	return std::filesystem::path(SAVE_DATA_DIR) / ".kyty-capacity" / get_title_id() /
+	return std::filesystem::path(save_dir()) / ".kyty-capacity" / get_title_id() /
 	       (std::string(name) + ".blocks");
 }
 
@@ -362,7 +368,7 @@ struct StoredParam {
 };
 
 static std::filesystem::path param_metadata(std::string_view name) {
-	return std::filesystem::path(SAVE_DATA_DIR) / ".kyty-param" / get_title_id() / (std::string(name) + ".param");
+	return std::filesystem::path(save_dir()) / ".kyty-param" / get_title_id() / (std::string(name) + ".param");
 }
 
 static StoredParam read_param(std::string_view name) {
@@ -393,12 +399,12 @@ static void write_param(std::string_view name, const StoredParam& param) {
 
 // Issue #73 (libs/saveDataBackup.h): a slot's files, and the folder of its backups.
 static Backup::SlotFiles slot_files(std::string_view name) {
-	return {std::filesystem::path(SAVE_DATA_DIR) / get_title_id() / std::string(name), param_metadata(name),
+	return {std::filesystem::path(save_dir()) / get_title_id() / std::string(name), param_metadata(name),
 	        capacity_metadata(name)};
 }
 
 static std::filesystem::path backup_root(std::string_view name) {
-	return std::filesystem::path(SAVE_DATA_DIR) / ".kyty-backup" / get_title_id() / std::string(name);
+	return std::filesystem::path(save_dir()) / ".kyty-backup" / get_title_id() / std::string(name);
 }
 
 // The slot's files flushed to disk, and a backup of them made when they changed since the last one.
@@ -522,7 +528,7 @@ static int64_t save_data_mtime(const std::filesystem::path& directory) {
 SaveSlotInfo GetSaveSlotInfo(std::string_view dir_name) {
 	const auto param = read_param(dir_name);
 	return {param.title, param.sub_title, param.detail,
-	        save_data_mtime(std::filesystem::path(SAVE_DATA_DIR) / get_title_id() / std::string(dir_name))};
+	        save_data_mtime(std::filesystem::path(save_dir()) / get_title_id() / std::string(dir_name))};
 }
 
 static int MountedSlotsLocked() {
@@ -584,7 +590,7 @@ bool BlockForExit(int timeout_ms, int settle_ms) {
 
 void FlushAll() {
 	drain_keep_safe(); // (11-23) the worker's pending flushes + backups first
-	const auto title = std::filesystem::path(SAVE_DATA_DIR) / get_title_id();
+	const auto title = std::filesystem::path(save_dir()) / get_title_id();
 	std::error_code error;
 	for (const auto& entry: std::filesystem::directory_iterator(title, error)) {
 		if (entry.is_directory(error)) Backup::FlushSlot(slot_files(entry.path().filename().string()));
@@ -617,6 +623,96 @@ bool SetSandbox(bool on, int timeout_ms) {
 
 bool SandboxActive() {
 	return g_sandbox.load(std::memory_order_acquire);
+}
+
+// (trucos-partida) See saveDataInfo.h.
+const char* SaveRoot() {
+	return save_dir();
+}
+
+bool CheatSaveActive() {
+	return g_cheat_root.load(std::memory_order_acquire);
+}
+
+bool UseCheatSaveAtStart(bool on) {
+	Common::LockGuard lock(g_mount_mutex);
+	std::error_code   ec;
+	const bool        have = std::filesystem::is_directory(SAVE_DATA_CHEAT_DIR, ec); // (the title id is not known before the game loads)
+	const bool        use  = on && have && MountedSlotsLocked() == 0;
+	g_cheat_root.store(use, std::memory_order_release);
+	std::printf("[trucos] partida: %s\n", use ? "con trucos (offline): _SaveData-trucos" : "limpia (la del online): _SaveData");
+	std::fflush(stdout);
+	return use;
+}
+
+bool SwitchToCheatSave(int timeout_ms, std::string* archived) {
+	namespace fs     = std::filesystem;
+	using Clock      = std::chrono::steady_clock;
+	const auto start = Clock::now();
+	if (g_cheat_root.load(std::memory_order_acquire)) return true;
+	for (;;) {
+		if (!g_sandbox.load(std::memory_order_acquire) && MountedSlots() == 0 && LibKernel::FileSystem::OpenSaveWrites() == 0 &&
+		    !keep_safe_pending()) {
+			Common::LockGuard lock(g_mount_mutex);
+			if (MountedSlotsLocked() == 0 && LibKernel::FileSystem::OpenSaveWrites() == 0 && !g_sandbox.load(std::memory_order_acquire)) {
+				const std::string title = get_title_id();
+				const fs::path    clean = SAVE_DATA_CLEAN_DIR, cheat = SAVE_DATA_CHEAT_DIR;
+				fs::path          tmp   = cheat;
+				tmp += ".tmp";
+				std::error_code ec;
+				fs::remove_all(tmp, ec);
+				ec.clear();
+				// The game's slots and the emulator's bookkeeping of this title (texts, capacity, rolling backups); the port's
+				// own files (port-*.ini) and the trophies stay in _SaveData only.
+				for (const fs::path sub: {fs::path(title), fs::path(".kyty-param") / title, fs::path(".kyty-capacity") / title,
+				                          fs::path(".kyty-backup") / title}) {
+					if (!fs::is_directory(clean / sub, ec)) {
+						ec.clear();
+						continue;
+					}
+					fs::create_directories(tmp / sub, ec);
+					if (!ec) fs::copy(clean / sub, tmp / sub, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+					if (ec) break;
+				}
+				if (!ec && fs::exists(cheat, ec)) {
+					// An earlier cheat save is never deleted: kept whole in _SaveData-copias\Trucos-<time>.
+					char        stamp[32] {};
+					std::time_t now = std::time(nullptr);
+					std::tm     local {};
+#if defined(_WIN32)
+					localtime_s(&local, &now);
+#else
+					localtime_r(&now, &local);
+#endif
+					std::strftime(stamp, sizeof(stamp), "Trucos-%Y%m%d-%H%M%S", &local);
+					const fs::path keep = fs::path("_SaveData-copias") / stamp;
+					fs::create_directories(keep.parent_path(), ec);
+					if (!ec) fs::rename(cheat, keep, ec);
+					if (!ec && archived != nullptr) *archived = keep.string();
+				}
+				if (!ec) fs::rename(tmp, cheat, ec);
+				if (ec) {
+					std::error_code ec2;
+					fs::remove_all(tmp, ec2);
+					std::printf("[trucos] partida: NO se pudo crear _SaveData-trucos (%s): los trucos siguen sin poder usarse\n", ec.message().c_str());
+					std::fflush(stdout);
+					return false;
+				}
+				g_cheat_root.store(true, std::memory_order_release);
+				std::printf("[trucos] partida: desde ahora se guarda en _SaveData-trucos (copia de _SaveData); _SaveData (online) ya no se toca%s%s\n",
+				            archived != nullptr && !archived->empty() ? "; la partida con trucos anterior queda en " : "",
+				            archived != nullptr ? archived->c_str() : "");
+				std::fflush(stdout);
+				return true;
+			}
+		}
+		if (Clock::now() - start >= std::chrono::milliseconds(timeout_ms)) {
+			std::printf("[trucos] partida: el juego sigue guardando tras %d ms: no se cambia de partida todavia\n", timeout_ms);
+			std::fflush(stdout);
+			return false;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
 }
 
 static int mount_save_data(int slot, std::string_view dir_name, const std::string& directory,
@@ -696,7 +792,7 @@ int KYTY_SYSV_ABI SaveDataDirNameSearch(const SaveDataDirNameSearchCond* cond,
 
 	std::vector<std::string> dir_list;
 	std::string              root =
-	    Common::FixDirectorySlash((std::string(SAVE_DATA_DIR) + "/" + get_title_id()));
+	    Common::FixDirectorySlash((std::string(save_dir()) + "/" + get_title_id()));
 
 	if (Common::File::IsDirectoryExisting(root)) {
 		for (const auto& entry: Common::File::GetDirEntries(root)) {
@@ -812,7 +908,7 @@ int KYTY_SYSV_ABI SaveDataMount3(const SaveDataMount3* mount, SaveDataMountResul
 	Common::LockGuard lock(g_mount_mutex);
 	const std::string dir_name = mount->dir_name->data;
 	std::string       mount_dir =
-	    std::string(SAVE_DATA_DIR) + "/" + get_title_id() + "/" + dir_name;
+	    std::string(save_dir()) + "/" + get_title_id() + "/" + dir_name;
 	if (g_exit_block.load(std::memory_order_acquire)) {
 		std::printf("[save] mount %s mode 0x%x: refused, the game is closing (F1)\n", dir_name.c_str(), mount->mount_mode);
 		return SAVE_DATA_ERROR_BUSY;
@@ -1012,7 +1108,7 @@ int KYTY_SYSV_ABI SaveDataTransferringMount(const SaveDataTransferringMount* mou
 	Common::LockGuard lock(g_mount_mutex);
 	const std::string dir_name = mount->dir_name->data;
 	const std::string mount_dir =
-	    std::string(SAVE_DATA_DIR) + "/" + get_title_id() + "/" + dir_name;
+	    std::string(save_dir()) + "/" + get_title_id() + "/" + dir_name;
 	const int slot = g_mount_slots.FindAvailable(dir_name);
 	if (slot == SaveDataMountSlots::BUSY) {
 		return SAVE_DATA_ERROR_BUSY;
@@ -1115,7 +1211,7 @@ int KYTY_SYSV_ABI SaveDataDelete(const SaveDataDelete* del) {
 		return OK;
 	}
 	std::string dir =
-	    std::string(SAVE_DATA_DIR) + "/" + get_title_id() + "/" + std::string(del->dir_name->data);
+	    std::string(save_dir()) + "/" + get_title_id() + "/" + std::string(del->dir_name->data);
 	if (Common::File::IsDirectoryExisting(dir)) {
 		Common::File::DeleteDirectory(dir);
 		std::error_code ec;
@@ -1147,7 +1243,7 @@ int KYTY_SYSV_ABI SaveDataGetParam(const SaveDataMountPoint* mount_point, uint32
 		const int         slot = g_mount_slots.Find(mount_point->data);
 		if (slot != SaveDataMountSlots::FULL) {
 			const std::string name = g_mount_slots.Directory(static_cast<size_t>(slot));
-			mtime                  = save_data_mtime(std::filesystem::path(SAVE_DATA_DIR) / get_title_id() / name);
+			mtime                  = save_data_mtime(std::filesystem::path(save_dir()) / get_title_id() / name);
 			stored                 = read_param(name);
 		}
 	}
@@ -1358,7 +1454,7 @@ int KYTY_SYSV_ABI SaveDataGetMountInfo(const SaveDataMountPoint* mount_point,
 	if (slot == SaveDataMountSlots::FULL) { return SAVE_DATA_ERROR_NOT_MOUNTED; }
 	const auto& name = g_mount_slots.Directory(static_cast<size_t>(slot));
 	const auto capacity = ReadSaveDataCapacity(
-	    std::filesystem::path(SAVE_DATA_DIR) / get_title_id() / name, capacity_metadata(name));
+	    std::filesystem::path(save_dir()) / get_title_id() / name, capacity_metadata(name));
 	if (!capacity) { return SAVE_DATA_ERROR_INTERNAL; }
 	info->blocks = capacity->blocks;
 	info->free_blocks = capacity->free_blocks;

@@ -9420,6 +9420,28 @@ bool AnySwitchOn() {
 		if (f.on) return true;
 	return false;
 }
+// (trucos-partida) Every cheat action asks first: true when this session already saves in the cheats' own save
+// (_SaveData-trucos); otherwise the switch starts (a copy of _SaveData, once the game is not saving) and `note` says so.
+bool SaveGate(std::string* note) {
+	if (Port::RequestCheatSave()) return true;
+	*note = I18n::T(Port::CheatSaveState() == 3 ? "No se pudo crear tu partida con trucos (mira el log). Prueba otra vez."
+	                                            : "Preparando tu partida con trucos... vuelve a pulsar en un momento.");
+	if (Port::CheatSaveState() == 3) Port::RequestCheatSave(); // (a failed switch is tried again)
+	return false;
+}
+// (trucos-partida) Top of the Trucos and Armas y objetos pages: which save this session writes, and the warning before
+// the first cheat.
+void SaveBanner(float unit) {
+	ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - std::round(8 * unit));
+	if (Port::CheatSaveState() == 2) {
+		ImGui::TextColored(kGold, "%s", I18n::T("Partida con trucos (offline). En online seguirás con tu partida limpia."));
+	} else {
+		ImGui::TextColored(kGold, "%s", I18n::T("Al usar trucos esta sesión guarda en tu partida con trucos; en online seguirás con tu partida limpia."));
+		if (Port::CheatSaveExists())
+			ImGui::TextColored(kDim, "%s", I18n::T("Tu partida con trucos anterior se guardará en _SaveData-copias."));
+	}
+	ImGui::PopTextWrapPos();
+}
 std::chrono::steady_clock::time_point g_next {};
 int         g_souls_edit = 0;
 bool        g_souls_loaded = false;
@@ -9682,7 +9704,7 @@ void LevelSection(float unit) {
 	ImGui::Spacing();
 	const ImVec2 bs {std::round(200 * unit), std::round(44 * unit)};
 	ImGui::PushID("nivel");
-	if (Anim::Button(I18n::T("Aplicar"), bs, unit)) {
+	if (Anim::Button(I18n::T("Aplicar"), bs, unit) && SaveGate(&g_attr_note)) { // (trucos-partida)
 		const bool sent = Loader::DemonsSoulsInventory::SetStats(g_attr_edit);
 		if (sent) Port::MarkCheatsUsed("Nivel personaje"); // (trucos-online)
 		g_attr_note = I18n::T(sent ? "Aplicando..." : "No se pudo: entra en la partida primero.");
@@ -9706,7 +9728,7 @@ void Row(Flag& f, float unit, int index) {
 	const float  h  = std::round(96 * unit);
 	const ImVec2 at = ImGui::GetCursorScreenPos();
 	const float  w  = ImGui::GetContentRegionAvail().x;
-	if (ImGui::Selectable("##row", false, 0, {w, h})) f.on = !f.on;
+	if (ImGui::Selectable("##row", false, 0, {w, h}) && (f.on || SaveGate(&g_note))) f.on = !f.on; // (trucos-partida)
 	const bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
 	float& vh = g_row_hot[index & 7];
 	float& vo = g_row_on[index & 7];
@@ -9744,6 +9766,7 @@ bool Draw(float width, float height, float unit) {
 	Anim::SmoothScroll();
 	if (const int d = g_page_scroll.exchange(0); d != 0) ImGui::SetScrollY(ImGui::GetScrollY() + d * ImGui::GetWindowHeight() * 0.6f);
 	ImGui::TextColored(kDim, "%s", I18n::T("Solo para jugar sin conexión. Se apagan al cerrar el juego."));
+	SaveBanner(unit); // (trucos-partida)
 	ImGui::Spacing();
 	int i = 0;
 	for (auto& f: g_flags) Row(f, unit, i++);
@@ -9773,7 +9796,7 @@ bool Draw(float width, float height, float unit) {
 		g_souls_edit = std::clamp(g_souls_edit, 0, 999999999);
 		ImGui::SameLine();
 		const ImVec2 bs {std::round(170 * unit), std::round(44 * unit)};
-		if (Anim::Button(I18n::T("Aplicar"), bs, unit)) {
+		if (Anim::Button(I18n::T("Aplicar"), bs, unit) && SaveGate(&g_note)) { // (trucos-partida)
 			const bool ok = Loader::DemonsSoulsInventory::SetSouls(g_souls_edit);
 			if (ok) Port::MarkCheatsUsed("Almas"); // (trucos-online)
 			g_note = I18n::T(ok ? "Almas cambiadas." : "No se pudo: entra en la partida primero.");
@@ -9904,6 +9927,7 @@ bool Draw(float width, float height, float unit) {
 	}
 	Begin("Armas y objetos", width, height, unit);
 	Bump();
+	Cheats::SaveBanner(unit); // (trucos-partida)
 	const float al = ImGui::GetStyle().Alpha;
 	const float list_h = ImGui::GetContentRegionAvail().y - std::round(84 * unit);
 	// Left: the categories, big engraved icons; the chosen one glows.
@@ -10082,6 +10106,7 @@ bool Draw(float width, float height, float unit) {
 		if (Anim::Button(I18n::T(kCats[g_cat].kind == Inv::Kind::Magic ? "Aprender" : "Comprar"), {std::round(300 * unit), std::round(56 * unit)}, unit)) {
 			if (cost > souls) g_note = I18n::T("No tienes almas suficientes.");
 			else if (g_pending.active) g_note = I18n::T("Espera: el juego est\xC3\xA1 a\xC3\xB1" "adiendo el anterior.");
+			else if (!Cheats::SaveGate(&g_note)) {} // (trucos-partida) first the cheats' own save
 			else if (Inv::Add(kCats[g_cat].kind, chosen->id, g_qty)) {
 				// (trucos8) Charged only once the game's routine said "added" for this id (Inv::Result, below).
 				g_pending = {true, Inv::ResultSeq(), chosen->id, cost, chosen->name};
@@ -11318,20 +11343,36 @@ void SettingsBlock(float unit) {
 		note = g_note;
 	}
 	const ImVec2 bs {std::round(300 * unit), std::round(50 * unit)};
-	// (trucos-online) Cheats in use: the box shows off and cannot be turned on (online and cheats never together).
+	// (trucos-online) Online and cheats never in the same session. (trucos-partida) The online mode always plays the clean
+	// save (_SaveData) and cheat sessions save in their own (_SaveData-trucos): online can be turned on after cheats, for
+	// the next start, which loads the clean save (nothing won with cheats goes online).
 	const bool   cheats = CheatsInUse(); // (rando-online) the randomizer plays online now, in its own sala (below)
-	bool         on     = g_saved.multiplayer && !cheats;
+	bool         on     = g_saved.multiplayer;
 	if (ImGui::Checkbox(I18n::T("Conexión online"), &on)) {
-		if (on && cheats) {
-			Note(I18n::T("Desactiva los trucos (o reinicia sin usarlos) para jugar online."));
-			std::printf("[port] online: no se puede activar, hay trucos en uso\n");
-		} else {
-			Save(on);
-			Note(on ? I18n::T("Multijugador activado. Se aplica al reiniciar el juego.") : I18n::T("Multijugador apagado: el juego vuelve a ser sin conexión al reiniciar."));
-		}
+		Save(on);
+		Note(on ? I18n::T(cheats ? "Multijugador activado. Al reiniciar jugarás con tu partida limpia: lo conseguido con trucos no pasa al online."
+		                         : "Multijugador activado. Se aplica al reiniciar el juego.")
+		        : I18n::T("Multijugador apagado: el juego vuelve a ser sin conexión al reiniciar."));
+		if (on && cheats) std::printf("[trucos] online activado tras usar trucos: el proximo arranque es online con la partida limpia (_SaveData)\n");
 	}
 	Anim::Highlight(unit);
-	if (cheats) ImGui::TextColored(kGold, "%s", I18n::T("Desactiva los trucos (o reinicia sin usarlos) para jugar online."));
+	{ // (trucos-partida) The save this session plays, and the one offline starts will use.
+		const int st = Port::CheatSaveState();
+		ImGui::TextColored(kGold, "%s %s", I18n::T("Partida actual:"),
+		                   I18n::T(st == 2 ? "Partida con trucos (offline)" : g_rt.launched.multiplayer ? "Partida online" : "Partida limpia (la misma del online)"));
+		const bool exists = Port::CheatSaveExists();
+		bool       use    = exists && Port::CheatSaveOffline();
+		ImGui::BeginDisabled(!exists);
+		if (ImGui::Checkbox(I18n::T("Sin conexión, seguir con la partida con trucos"), &use)) {
+			Port::SetCheatSaveOffline(use);
+			Note(I18n::T(use ? "Se aplica al reiniciar: sin conexión cargarás tu partida con trucos." : "Se aplica al reiniciar: sin conexión cargarás tu partida limpia. La de trucos se conserva en _SaveData-trucos."));
+		}
+		ImGui::EndDisabled();
+		Anim::Highlight(unit);
+		ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::round(760 * unit));
+		ImGui::TextColored(kDim, "%s", I18n::T("En online siempre se usa la partida limpia: lo conseguido con trucos (niveles, almas, armas y objetos) se queda en la partida con trucos."));
+		ImGui::PopTextWrapPos();
+	}
 	// (telemetria1) The anonymous performance summary of each session (ds-telemetria.h): on by default, saved at once.
 	if (bool tele = g_saved.telemetry; ImGui::Checkbox(I18n::T("Enviar datos de rendimiento (anónimos)"), &tele)) {
 		Settings on_disk;
