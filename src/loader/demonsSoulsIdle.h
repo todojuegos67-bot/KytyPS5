@@ -120,30 +120,47 @@ inline void EmitTicketWait(Xbyak::CodeGenerator& c, uint64_t loop, const std::at
 // The poll's observable register state is retained even on the idle path.
 // In particular this is not an ordinary C++ function replacement: its caller
 // may rely on registers the original poll was known not to modify.
-inline void EmitThunk(Xbyak::CodeGenerator& c, const void* poll, const void* sleep) {
+// (ocio1) taken/wake: with `taken` non-null, a poll that found work (al != 0) loads *taken and, only when it is not 0,
+// calls `wake` with every register kept (local/ocio-trabajadores.h: the long sleepers woken at once). The caller tests
+// al again after the call (IdleCall: "84 c0 74 d7"), so the flags at the ret do not matter.
+inline void EmitThunk(Xbyak::CodeGenerator& c, const void* poll, const void* sleep,
+                      const std::atomic<uint32_t>* taken = nullptr, const void* wake = nullptr) {
 	using namespace Xbyak::util;
-	Xbyak::Label done;
+	Xbyak::Label done, found;
+	const auto   call_saved = [&](const void* fn) {
+		c.pushfq();
+		for (const auto& reg: {rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11})
+			c.push(reg);
+		// Entry RSP is 8 mod 16; the 80-byte save above retains that alignment.
+		c.sub(rsp, 520);
+		constexpr uint8_t save_fp[] {0x48, 0x0f, 0xae, 0x04, 0x24}; // FXSAVE64 [rsp]
+		c.db(save_fp, sizeof(save_fp));
+		c.mov(rax, reinterpret_cast<uint64_t>(fn));
+		c.call(rax); // Explicit SysV callback bridges to the platform sleep API.
+		c.fxrstor64(ptr[rsp]);
+		c.add(rsp, 520);
+		for (const auto& reg: {r11, r10, r9, r8, rdi, rsi, rdx, rcx, rax})
+			c.pop(reg);
+		c.popfq();
+	};
 	c.sub(rsp, 8);
 	c.call(poll);
 	c.add(rsp, 8);
 	c.test(al, al);
-	c.jnz(done, Xbyak::CodeGenerator::T_NEAR);
-	c.pushfq();
-	for (const auto& reg: {rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11})
-		c.push(reg);
-	// Entry RSP is 8 mod 16; the 80-byte save above retains that alignment.
-	c.sub(rsp, 520);
-	constexpr uint8_t save_fp[] {0x48, 0x0f, 0xae, 0x04, 0x24}; // FXSAVE64 [rsp]
-	c.db(save_fp, sizeof(save_fp));
-	c.mov(rax, reinterpret_cast<uint64_t>(sleep));
-	c.call(rax); // Explicit SysV callback bridges to the platform sleep API.
-	c.fxrstor64(ptr[rsp]);
-	c.add(rsp, 520);
-	for (const auto& reg: {r11, r10, r9, r8, rdi, rsi, rdx, rcx, rax})
-		c.pop(reg);
-	c.popfq();
+	c.jnz(taken != nullptr && wake != nullptr ? found : done, Xbyak::CodeGenerator::T_NEAR);
+	call_saved(sleep); // (its return address stays cave + 0x3b: the blackbox's stacks keep reading the same)
 	c.L(done);
 	c.ret();
+	if (taken != nullptr && wake != nullptr) {
+		c.L(found);
+		c.push(rcx);
+		c.mov(rcx, reinterpret_cast<uint64_t>(taken));
+		c.cmp(dword[rcx], 0);
+		c.pop(rcx);
+		c.je(done, Xbyak::CodeGenerator::T_NEAR);
+		call_saved(wake);
+		c.ret();
+	}
 }
 
 // The TSC helper's stand-in in the wait for work: the backoff (its own call, every register but RAX and RDX and the
