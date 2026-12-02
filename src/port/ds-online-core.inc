@@ -1630,6 +1630,76 @@ struct Server {
 		out << line << "\n";
 	}
 
+	// (telemetria1) POST /kyty/telemetria: a player's anonymous performance summary (ds-telemetria.cpp), one JSON file per
+	// session in <data>\telemetria\AAAAMMDD-HHMMSS-<id>.json. At most 64 KB per request and 3000 files / 64 MB per day
+	// (nobody fills the disk); only a JSON object is kept (re-written by Dump: nothing but JSON); never the caller's IP,
+	// and the body never goes to peticiones.log (only its size). The HTTP status: 200 kept, 400 not JSON, 413 too big,
+	// 429 the day is full, 500 could not write.
+	std::mutex  tele_m;
+	std::string tele_day;
+	long long   tele_day_files = 0, tele_day_bytes = 0;
+	int Telemetria(const std::string& method, const std::string& body) {
+		constexpr size_t    kMaxBody   = 64u * 1024u;
+		constexpr long long kDayFiles  = 3000;
+		constexpr long long kDayBytes  = 64LL * 1024 * 1024;
+		char when[32], day[16], stamp[24];
+		const std::time_t now = std::time(nullptr);
+		const std::tm     lt  = *std::localtime(&now);
+		std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &lt);
+		std::strftime(day, sizeof(day), "%Y%m%d", &lt);
+		std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &lt);
+		if (method != "POST" || body.empty() || body.size() > kMaxBody) {
+			Log(std::string(when) + " telemetria rechazada: " + std::to_string(body.size()) + " bytes (" + method + "; maximo 65536)");
+			return body.size() > kMaxBody ? 413 : 400;
+		}
+		J p;
+		if (!Parse(body, &p) || p.t != J::T::Obj) {
+			Log(std::string(when) + " telemetria rechazada: no es un objeto JSON (" + std::to_string(body.size()) + " bytes)");
+			return 400;
+		}
+		for (const char* k: {"ip", "IP", "client", "cliente"}) // (never an address in the file, even if a client sent one)
+			p.o.erase(std::remove_if(p.o.begin(), p.o.end(), [k](const auto& kv) { return kv.first == k; }), p.o.end());
+		std::string id = p.Get("id") ? p.Get("id")->AsStr() : std::string();
+		id.erase(std::remove_if(id.begin(), id.end(), [](char c) { return !std::isalnum(static_cast<unsigned char>(c)); }), id.end());
+		if (id.size() > 32) id.resize(32);
+		if (id.empty()) id = "anonimo";
+		const std::string text = Dump(p);
+		std::lock_guard lock(tele_m);
+		const std::filesystem::path folder = store.dir / "telemetria";
+		std::error_code ec;
+		std::filesystem::create_directories(folder, ec);
+		if (tele_day != day) { // the day's count from the folder (a restart of the server keeps the limit)
+			tele_day = day;
+			tele_day_files = tele_day_bytes = 0;
+			for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
+				if (it->path().filename().string().rfind(day, 0) == 0) {
+					tele_day_files++;
+					tele_day_bytes += static_cast<long long>(it->file_size(ec));
+				}
+		}
+		if (tele_day_files >= kDayFiles || tele_day_bytes + static_cast<long long>(text.size()) > kDayBytes) {
+			Log(std::string(when) + " telemetria rechazada: limite del dia (" + std::to_string(tele_day_files) + " ficheros, " + std::to_string(tele_day_bytes) + " bytes)");
+			return 429;
+		}
+		std::filesystem::path file = folder / (std::string(stamp) + "-" + id + ".json");
+		for (int n = 2; std::filesystem::exists(file, ec) && n < 100; n++) file = folder / (std::string(stamp) + "-" + id + "-" + std::to_string(n) + ".json");
+		const std::filesystem::path tmp = std::filesystem::path(file).concat(".tmp");
+		{
+			std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+			out << text << "\n";
+			if (!out) {
+				Log(std::string(when) + " telemetria: no se pudo escribir en la carpeta telemetria");
+				return 500;
+			}
+		}
+		std::filesystem::rename(tmp, file, ec);
+		if (ec) { std::filesystem::remove(tmp, ec); Log(std::string(when) + " telemetria: no se pudo escribir en la carpeta telemetria"); return 500; }
+		tele_day_files++;
+		tele_day_bytes += static_cast<long long>(text.size());
+		Log(std::string(when) + " telemetria guardada " + std::to_string(text.size()) + " bytes");
+		return 200;
+	}
+
 	// One HTTP request (body JSON) -> the response body.
 	std::string Handle(const std::string& method, const std::string& path, const std::string& host, const std::string& client,
 	                   const std::string& body) {
@@ -1724,7 +1794,13 @@ inline void ServeClient(Server* srv, sock_t c, std::string client) {
 		int         status = 200;
 		std::string out;
 		const std::string bare = path.substr(0, path.find('?'));
-		if (bare.rfind("/cuenta/", 0) == 0 || bare.rfind("/v1/", 0) == 0 || bare == "/kyty/push" || bare == "/kyty/estado" || bare == "/kyty/miembros" || bare == "/kyty/chat" || bare == "/kyty/invocar" || bare == "/kyty/ranking") {
+		if (bare == "/kyty/telemetria") { // (telemetria1) its own path: no store lock, never its body in peticiones.log
+			status = srv->Telemetria(method, body);
+			srv->requests++;
+			J res = J::Obj();
+			res.Set("ok", J::Bool(status == 200));
+			out = Dump(res);
+		} else if (bare.rfind("/cuenta/", 0) == 0 || bare.rfind("/v1/", 0) == 0 || bare == "/kyty/push" || bare == "/kyty/estado" || bare == "/kyty/miembros" || bare == "/kyty/chat" || bare == "/kyty/invocar" || bare == "/kyty/ranking") {
 			J p;
 			if (!Parse(body, &p) || p.t != J::T::Obj) p = J::Obj();
 			J    res;

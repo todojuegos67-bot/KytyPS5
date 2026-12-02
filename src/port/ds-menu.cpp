@@ -11022,6 +11022,17 @@ void SettingsBlock(float unit) {
 	}
 	Anim::Highlight(unit);
 	if (cheats) ImGui::TextColored(kGold, "%s", I18n::T("Desactiva los trucos (o reinicia sin usarlos) para jugar online."));
+	// (telemetria1) The anonymous performance summary of each session (ds-telemetria.h): on by default, saved at once.
+	if (bool tele = g_saved.telemetry; ImGui::Checkbox(I18n::T("Enviar datos de rendimiento (anónimos)"), &tele)) {
+		Settings on_disk;
+		if (!LoadSettings(g_rt.ini_path, &on_disk)) on_disk = g_saved;
+		for (Settings* s: {&on_disk, &g_saved, &g_edit}) s->telemetry = tele;
+		(void)SaveSettings(g_rt.ini_path, on_disk);
+	}
+	Anim::Highlight(unit);
+	ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::round(760 * unit));
+	ImGui::TextColored(kDim, "%s", I18n::T("Al cerrar el juego se envía a nuestro servidor un resumen de rendimiento (FPS, tirones, CPU, gráfica, RAM y VRAM) para optimizar el port con datos de PCs reales. No se guarda tu nombre, cuenta ni IP."));
+	ImGui::PopTextWrapPos();
 	SalaBlock(unit); // (rando-online)
 	ImGui::TextColored(kDim, "%s", (std::string(I18n::T("Servidor: ")) + On::kPublicServer + I18n::T(" (todos los jugadores al mismo)")).c_str()); // (online10)
 	ImGui::SetNextItemWidth(std::round(420 * unit));

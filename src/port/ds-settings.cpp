@@ -370,6 +370,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	boo("multijugador_cuenta_pendiente", s->online_pending); // (cuenta-auto)
 	str("multijugador_amigos", s->online_friends); // (chat1)
 	boo("chat_traducir", s->chat_translate); // (chat-tr)
+	boo("telemetria_rendimiento", s->telemetry); // (telemetria1)
 	boo("sin_trucos", s->no_cheats); // (stats1)
 	boo("randomizer", s->randomizer); // (rando1)
 	// (rando30) Clave nueva "randomizer_mundos" (por defecto 1): la vieja "randomizer_otros_mundos" se guardaba siempre con 0
@@ -749,6 +750,8 @@ std::string SettingsText(const Settings& s) {
 	  << "multijugador_amigos=" << s.online_friends << "\n"
 	  << "; Traducir chat: 1 los mensajes recibidos se ven en el idioma del menu (Google / MyMemory, gratis)\n"
 	  << "chat_traducir=" << b(s.chat_translate) << "\n"
+	  << "; Enviar datos de rendimiento (anonimos): 1 al cerrar el juego se manda un resumen (FPS, tirones, CPU, grafica, RAM, VRAM) a nuestro servidor para optimizar el port. Sin nombre, cuenta ni IP. 0: no se envia nada\n"
+	  << "telemetria_rendimiento=" << b(s.telemetry) << "\n"
 	  << "; Deshabilitar trucos y mejoras: 1 el menu F2 no ofrece trucos, armas, objetos, almas ni nivel, y todos quedan apagados\n"
 	  << "sin_trucos=" << b(s.no_cheats) << "\n"
 	  << "; Randomizer: 1 partida sin conexión con los Trofeos Randomizer (y los trucos apagados); semilla 0 = una nueva cada vez\n"

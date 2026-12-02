@@ -274,6 +274,7 @@ struct Settings {
 	std::string online_password;
 	bool        online_pending = false; // (cuenta-auto) multijugador_cuenta_pendiente=1: name + password chosen at JUGAR, not created on the server yet (it did not answer): created in the background
 	bool        chat_translate = true; // (chat-tr) chat_traducir: the messages received, in the menu language
+	bool        telemetry = true; // (telemetria1) telemetria_rendimiento: the anonymous performance summary of each session to our server (ds-telemetria.h)
 	std::string online_friends; // (chat1) multijugador_amigos: account names, comma separated
 	// [Avanzado]
 	std::string extra; // KEY=VALUE;KEY=VALUE (run-windows -Set; KEY= removes it)

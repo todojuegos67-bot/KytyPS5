@@ -106,6 +106,9 @@ struct RankingState {
 	std::vector<RankingEntry> duels; // (duelo2) top 5 by duel wins
 };
 bool Ranking(const std::string& host_port, const std::string& name, RankingState* out);
+// (telemetria1) The session's performance summary (ds-telemetria.cpp) to POST /kyty/telemetria on ServerHost():31415
+// (~3 s timeouts; only from the hidden sender process, never the game). true: an answer (*status its HTTP code).
+bool SendTelemetry(const std::string& json, int* status);
 // (grupo2) F3 pairs only players with the same group password: the game's Network > Password, or "todojuegos67".
 constexpr const char* kPublicGroup = "todojuegos67";
 void        SetInvokeGroup(const std::string& group);
