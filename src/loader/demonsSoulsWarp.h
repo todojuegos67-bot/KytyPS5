@@ -44,6 +44,11 @@ double Glide(float x, float y, float z, float speed);
 // reads the pad, through the engine's own command entry (the one its debug "golden path" helper calls). False: another
 // build (nothing queued).
 bool QueueCommand(std::string_view text);
+// (brsave1) The queued commands run so far (RunQueuedCommand: one more each time one is run or dropped) and the last one's
+// result: the engine entry FUN_0081a990 returns 0 when every handler returned 0, 3 when one failed (e.g. cp11_gameSave's
+// FUN_002ecf10: no file argument or BP_SaveGameData FUN_002ed330 false), -1 not run (no console).
+uint64_t CommandsRun();
+int      LastCommandResult();
 // Live `gamekill RADIUS` (01.007.000, automated tours): the characters but the player within RADIUS m of it that still
 // have HP die the way +cp11_allSuicideExceptPlayer kills every character (the game's suicide of a ChrIns), on the
 // game's pad-reading thread as a queued command; a boss of 1000 HP or more within 40 m widens it to 60 m (a boss dies with

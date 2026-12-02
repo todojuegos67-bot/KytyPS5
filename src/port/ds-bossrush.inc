@@ -4,7 +4,7 @@
 //     No travel: the player fights a boss that is still alive in its save, where it is.
 //   KYTY_BOSSRUSH=2 (bossrush2, EXPERIMENTAL until tested): travel to any boss (defeated or not), and back WITHOUT closing
 //     the game, to the exact place (map, position, facing), as many times as wanted. How (Ghidra, eboot 01.007.000):
-//     - Entering: the game's own debug save "+cp11_gameSave /temp0/kyty-bossrush.sav" (handler FUN_002ecf10 ->
+//     - Entering: the game's own debug save "+cp11_gameSave /temp0/kytybossrush.sav" (handler FUN_002ecf10 ->
 //       GameMan::BP_SaveGameData FUN_002ed330 -> the save object's serializer, vtable 0x2570ca0 +0x30 FUN_00894920 /
 //       +0x60 FUN_0002de30: the same data the game's own saves hold: event flags, character, inventory, tendencies,
 //       bloodstain, map and position), plus the _SaveData copy and marker of =1 (the safety net), and the save sandbox
@@ -12,7 +12,7 @@
 //     - During the rush the player cannot die: the character's own "no dead" bit (ChrIns+0x57e bit 20 = byte +0x580 |=
 //       0x10, read by FUN_00325890 "set HP": HP stays at 1); HP 1 = defeat. A death that skips it (FUN_00328570 "kill",
 //       some falls) is waited out (the game respawns the player) and undone the same way.
-//     - Back (won, defeat, abandoned): "+cp11_gameLoad /temp0/kyty-bossrush.sav" (FUN_002ed0c0: file read FUN_0082e850,
+//     - Back (won, defeat, abandoned): "+cp11_gameLoad /temp0/kytybossrush.sav" (FUN_002ed0c0: file read FUN_0082e850,
 //       the save object's loader vtable +0x38 FUN_00894d60 -> +0x58 FUN_00027550, THE SAME loader Continue uses: event
 //       flags reset FUN_002a6dc0 + FUN_002a7ad0, PlayerGameData *(*(0x27e6948)+0x10) stats / souls +0x80 / form +0x94 /
 //       inventory, tendencies *(GDM+0x48)+0x10..+0x50, bloodstain *(GDM+0x38); MAPUID -> FUN_002f0fd0 and the saved
@@ -162,7 +162,12 @@ std::string Refusal() {
 }
 
 // ---- (bossrush2) =2: the state kept at entry and checked after the way back ----
-constexpr const char* kSnapGuest = "/temp0/kyty-bossrush.sav"; // the game's own cp11_gameSave file (_TempData\<title>)
+// The game's own cp11_gameSave / cp11_gameLoad file (_TempData\<title>). (brsave1) No '-' in it: the engine's command
+// tokenizer (FUN_008163e0, called by FUN_00815990 for each "+name args") ends a token at a '-' or '+' followed by
+// anything but a digit or '.' (so "-option" and "-1.5" parse) and writes a 0 there: "/temp0/kyty-bossrush.sav" became the
+// arguments "/temp0/kyty" and "bossrush.sav", and cp11_gameSave (FUN_002ecf10, argument "file" or the 1st positional
+// one, FUN_00815f80) wrote _TempData\<title>\kyty (+ kyty.txt) while the file waited for here never came.
+constexpr const char* kSnapGuest = "/temp0/kytybossrush.sav";
 constexpr size_t      kFlagMain  = 0x8d0 + 0xc80;               // FUN_002a7ad0: global 0x8d0 + the 8 blocks' 400 B
 struct State {
 	bool                 ok = false;
@@ -221,27 +226,79 @@ void PostNoDead() {
 		g_nodead_posted = false;
 }
 // The game's own debug save of the state now (cp11_gameSave), waited for (the file written and settled).
+// (brsave1) Ghidra (01.007.000): FUN_002ecf10 (cp11_gameSave_command) takes the path as it is (FUN_0082df60 ->
+// FUN_0082d720: '\\' -> '/', lower case, no prefix for "/temp0/..."), BP_SaveGameData FUN_002ed330 refuses ("Cannot save
+// player when no player exists or the player is not in their own world!") unless ChrInsMan *(0x27cf378) and its player
+// +0x258 exist and WorldMap *(0x27bf378) +0xb9a is set (FUN_002f2280(1) after a load, FUN_002f2120 clears it), then the
+// serializer (*(0x278e338) vtable +0x30 FUN_00894920) must give 1, then FUN_0082ead0 -> FUN_0082ff00(path, 2) ->
+// sceKernelOpen(path, O_WRONLY|O_CREAT|O_TRUNC, 0777) writes it, synchronously, inside the command (FUN_0081a990
+// returns 0 ok / 3 failed). Each step's outcome is logged, so a failure says which one.
 bool SnapshotNow(std::string* err) {
 	using namespace std::chrono_literals;
 	std::error_code ec;
 	const auto      host = SnapHost();
+	const auto      abs  = fs::absolute(host, ec);
 	fs::remove(host, ec);
+	{
+		fs::path txt = host;
+		txt += ".txt";
+		fs::remove(txt, ec);
+	}
+	// The game's own gates (BP_SaveGameData), read before asking.
+	const uint64_t chrman = Rd64(kEb + 0x27cf378), player = chrman ? Rd64(chrman + 0x258) : 0, wmap = Rd64(kEb + 0x27bf378);
+	uint8_t        own    = 0;
+	const bool     own_ok = wmap != 0 && Gr(wmap + 0xb9a, &own, 1);
+	std::printf("[bossrush] cp11_gameSave: fichero %s (en el PC: %s); el juego: jugador %s, mundo propio (WorldMap+0xb9a) %s\n", kSnapGuest,
+	            U8Path(abs.empty() ? host : abs).c_str(), player ? "si" : "NO", own_ok ? (own ? "si" : "NO") : "no leido");
+	std::fflush(stdout);
+	if (player == 0 || (own_ok && own == 0)) {
+		*err = player == 0 ? "el juego no tiene jugador ahora (no guarda)" : "el juego no permite guardar ahora (no estás en tu propio mundo)";
+		return false;
+	}
+	const uint64_t runs = Loader::DemonsSoulsWarp::CommandsRun();
 	if (!Loader::DemonsSoulsWarp::QueueCommand(std::string("+cp11_gameSave ") + kSnapGuest)) {
 		*err = "cp11_gameSave no disponible en esta versión";
 		return false;
 	}
-	uintmax_t last = 0;
+	const auto t0  = std::chrono::steady_clock::now();
+	const auto ms  = [&] { return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()); };
+	bool       ran = false;
+	int        res = -2;
+	uintmax_t  last = 0;
 	for (int i = 0; i < 80; i++) { // 8 s
 		std::this_thread::sleep_for(100ms);
-		const uintmax_t size = fs::exists(host, ec) ? fs::file_size(host, ec) : 0;
+		if (!ran && Loader::DemonsSoulsWarp::CommandsRun() != runs) {
+			ran = true;
+			res = Loader::DemonsSoulsWarp::LastCommandResult();
+			std::printf("[bossrush] cp11_gameSave ejecutado por el juego a los %lld ms: resultado %d (0 bien, 3 fallo del juego)\n", ms(), res);
+			std::fflush(stdout);
+			if (res != 0) break; // (the handler ran and failed: no file will come)
+		}
+		const bool      there = fs::exists(host, ec);
+		const uintmax_t size  = there ? fs::file_size(host, ec) : 0;
 		if (size > 1024 && size == last) {
-			std::printf("[bossrush] estado guardado por el juego (cp11_gameSave): %s, %ju bytes\n", U8Path(host).c_str(), size);
+			std::printf("[bossrush] estado guardado por el juego (cp11_gameSave): %s, %ju bytes, %lld ms\n", U8Path(host).c_str(), size, ms());
 			std::fflush(stdout);
 			return true;
 		}
 		last = size;
 	}
-	*err = "el juego no guardó su estado (cp11_gameSave: " + U8Path(host) + ")";
+	// Why not: what is in the folder (a file under another name says the argument was cut).
+	const bool      there = fs::exists(host, ec);
+	const uintmax_t size  = there ? fs::file_size(host, ec) : 0;
+	std::string     seen;
+	for (const auto& e: fs::directory_iterator(host.parent_path(), ec)) {
+		if (seen.size() > 300) break;
+		std::error_code ec2;
+		seen += " " + U8Path(e.path().filename()) + "(" + std::to_string(e.is_regular_file(ec2) ? e.file_size(ec2) : 0) + ")";
+	}
+	std::printf("[bossrush] cp11_gameSave SIN fichero tras %lld ms: comando %s (resultado %d), %s existe %s (%ju bytes); en %s:%s\n", ms(),
+	            ran ? "ejecutado" : "NO ejecutado (el juego no leyo la cola)", res, U8Path(host).c_str(), there ? "si" : "no", size,
+	            U8Path(host.parent_path()).c_str(), seen.empty() ? " (vacio o no existe)" : seen.c_str());
+	std::fflush(stdout);
+	if (!ran) *err = "el juego no ejecutó cp11_gameSave en 8 s";
+	else if (res != 0) *err = "el juego rechazó guardar (cp11_gameSave resultado " + std::to_string(res) + ")";
+	else *err = "el juego no guardó su estado (cp11_gameSave: " + U8Path(host) + ")";
 	return false;
 }
 
@@ -595,11 +652,27 @@ void ReturnWorker(std::string why) {
 	// 1. A death that was not stopped: the game's own respawn first (the load must not cut its death sequence).
 	if (!WaitAlive(90)) return fail("el jugador no volvio a estar vivo en 90 s");
 	// 2. The game's own load of the state of entry, then its reload of that map at the saved place.
+	{
+		std::error_code ec;
+		const auto      host = SnapHost();
+		const bool      there = fs::exists(host, ec);
+		std::printf("[bossrush] vuelta: fichero del juego %s %s (%ju bytes)\n", U8Path(host).c_str(), there ? "existe" : "NO existe",
+		            there ? fs::file_size(host, ec) : uintmax_t {0});
+		std::fflush(stdout);
+	}
+	const uint64_t runs = Loader::DemonsSoulsWarp::CommandsRun(); // (brsave1)
 	if (!Loader::DemonsSoulsWarp::QueueCommand(std::string("+cp11_gameLoad ") + kSnapGuest)) return fail("cp11_gameLoad no disponible");
 	std::printf("[bossrush] vuelta (%s): +cp11_gameLoad %s\n", why.c_str(), kSnapGuest);
 	std::fflush(stdout);
-	bool gone = false, back = false;
+	bool gone = false, back = false, ran = false;
 	for (int i = 0; i < 900 && !back; i++) { // 90 s
+		if (!ran && Loader::DemonsSoulsWarp::CommandsRun() != runs) {
+			ran           = true;
+			const int res = Loader::DemonsSoulsWarp::LastCommandResult();
+			std::printf("[bossrush] cp11_gameLoad ejecutado por el juego: resultado %d (0 bien, 3 fallo del juego)\n", res);
+			std::fflush(stdout);
+			if (res != 0) return fail("cp11_gameLoad rechazado por el juego (resultado " + std::to_string(res) + ")");
+		}
 		float xyz[3] {}, yaw = 0;
 		const bool here = Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw);
 		if (!here) gone = true;
