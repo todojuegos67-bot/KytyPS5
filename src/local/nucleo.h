@@ -16,7 +16,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
+#include "local/ab-interruptores.h"
 #include "local/local-platform.h"
 #include "local/vp-render.h"
 
@@ -38,6 +40,34 @@ namespace Nucleo {
 	}();
 	return on;
 }
+// (modesto1, 12-02) Por debajo de 12 hilos (6 nucleos / 12 hilos y menos: 4C/8T, 6C/6T) el reparto no se usaba. Medida de
+// 12 hilos (log 20261202-122939-017, KYTY_SIM_CPUS=12, quieto): el proceso gasta 3.7 de 12 hilos ([cpu-hilos]: render
+// 0.85, juego y resto 2.86), los 13 BPE JobWorkerThread 1.6 hilos ([perfil-juego]) y el render limita (cpu 17.1 de 19.9
+// ms/fot). Con 8 hilos (4 nucleos) esos 2.86 hilos del resto caben en los 3 nucleos / 6 hilos que quedan, pero justo:
+// si el juego pasa a limitar, quitarle el nucleo cuesta. Por eso NO se enciende solo: se mide.
+//   KYTY_NUCLEO_MIN=<n> (6-64, por defecto 12): hilos minimos de las CPU del juego para usarlo.
+//   KYTY_NUCLEO_AB=1 en ventanas de KYTY_CONVAR_AB: encendido solo en esas ventanas (apagado en las demas) y, si no se dio
+//   KYTY_NUCLEO_MIN, minimo 8 hilos. La linea [convar-ab] de cada ventana da el fotograma medio y su p99 (si el juego
+//   pasa a limitar lo dice el fotograma, no la cpu del render).
+[[nodiscard]] inline bool AbNombrado() {
+	static const bool v = [] {
+		const char* ab = std::getenv("KYTY_CONVAR_AB");
+		return ab != nullptr && std::strstr(ab, "KYTY_NUCLEO_AB") != nullptr;
+	}();
+	return v;
+}
+[[nodiscard]] inline int MinHilos() {
+	static const int v = [] {
+		const char* m = std::getenv("KYTY_NUCLEO_MIN");
+		if (m != nullptr && *m != '\0') {
+			const int n = std::atoi(m);
+			return n < 6 ? 6 : n > 64 ? 64 : n;
+		}
+		return AbNombrado() ? 8 : 12;
+	}();
+	return v;
+}
+
 // La linea de cada segundo solo cuando se pide (KYTY_NUCLEO=1 a mano o KYTY_NUCLEO_ALTERNA=1).
 [[nodiscard]] inline bool Verbose() {
 	static const bool v = [] {
@@ -108,11 +138,12 @@ inline void OnFlip() {
 		const char*    list    = std::getenv("KYTY_GAME_CPUS");
 		s.game_list            = list != nullptr && *list != '\0' && (LocalPlatform::CpuListToMask(list) & process) != 0;
 		s.base                 = s.game_list ? LocalPlatform::CpuListToMask(list) & process : process;
-		s.usable = s.core != 0 && (s.base & s.core) == s.core && CountOf(s.base) >= 12;
-		std::printf("[nucleo] render en CPU %d, su nucleo 0x%llx, CPU del juego 0x%llx (%s): %s\n", s.render,
+		s.usable = s.core != 0 && (s.base & s.core) == s.core && CountOf(s.base) >= MinHilos();
+		std::printf("[nucleo] render en CPU %d, su nucleo 0x%llx, CPU del juego 0x%llx (%s, %d hilos, minimo %d%s): %s\n", s.render,
 		            static_cast<unsigned long long>(s.core), static_cast<unsigned long long>(s.base),
-		            s.game_list ? "KYTY_GAME_CPUS" : "afinidad del proceso",
-		            s.usable ? "en marcha" : "no se usa (nucleo desconocido o menos de 12 hilos): no hago nada");
+		            s.game_list ? "KYTY_GAME_CPUS" : "afinidad del proceso", CountOf(s.base), MinHilos(),
+		            AbNombrado() ? ", lo deciden las ventanas de KYTY_CONVAR_AB (KYTY_NUCLEO_AB=1)" : "",
+		            s.usable ? "en marcha" : "no se usa (nucleo desconocido o menos hilos que el minimo): no hago nada");
 		std::fflush(stdout);
 		if (s.usable) g_core_pub.store(s.core, std::memory_order_relaxed);
 		(void)LocalPlatform::CpuIdleTimes(s.idle, 64);
@@ -123,7 +154,10 @@ inline void OnFlip() {
 		return a != nullptr && a[0] == '1';
 	}();
 	bool want = true;
-	if (alterna) {
+	if (AbNombrado()) { // (modesto1) la ventana de KYTY_CONVAR_AB decide
+		static std::atomic<int>* slot = nullptr;
+		want = AbInterruptores::Cached(slot, "KYTY_NUCLEO_AB") != 0;
+	} else if (alterna) {
 		const auto secs = std::chrono::duration_cast<std::chrono::seconds>(now - s.start).count();
 		want            = ((secs / 10) % 2) == 0;
 	}

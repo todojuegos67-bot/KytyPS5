@@ -213,6 +213,11 @@ std::string SummaryFromLog(std::istream& in, const SessionInfo& info) {
 	// pipelines
 	long long warm_done = -1, warm_total = -1, warm_game_first = -1, async_skipped = 0, cache_g = -1, cache_c = -1;
 	double    bind_wait_max = 0, bind_ready = NAN;
+	// (gpu-salud) the game's real version ("[port] version del juego (juego): ..."), the driver's allocation failures
+	// ("[gpu-salud] ... en total N fallos (M en VRAM, K MiB pedidos)") and a lost device ("Device fault", DEVICE_LOST).
+	std::string game_version, game_version_state, game_region;
+	long long   gpu_alloc_fail = 0, gpu_alloc_fail_vram = 0, gpu_alloc_fail_mib = 0;
+	bool        gpu_lost = false;
 	// zones and the end
 	std::vector<std::string> zones;
 	bool                     crash = false, world = false;
@@ -508,6 +513,23 @@ std::string SummaryFromLog(std::istream& in, const SessionInfo& info) {
 			const double w = After(line, "espera de pipelines "), r = After(line, "pipeline listo ");
 			if (std::isfinite(w)) bind_wait_max = std::max(bind_wait_max, w);
 			if (std::isfinite(r)) bind_ready = r;
+		} else if (Starts(line, "[port] version del juego (")) { // (gpu-salud) "... (juego): 01.007.000 (esperada 01.007.000) ok; titulo PPSA01341, region Europa (EP), de ..."
+			const auto c = line.find("): ");
+			if (c != std::string::npos) {
+				const auto sp = line.find(' ', c + 3);
+				game_version  = line.substr(c + 3, sp == std::string::npos ? 24 : std::min<size_t>(sp - c - 3, 24));
+				const auto pe = line.find(") ", sp == std::string::npos ? c : sp);
+				if (pe != std::string::npos) game_version_state = line.substr(pe + 2, std::min<size_t>(line.find(';', pe) - pe - 2, 16));
+				const auto rg = line.find("region ");
+				if (rg != std::string::npos) game_region = line.substr(rg + 7, std::min<size_t>(line.find_first_of(",", rg + 7) - rg - 7, 24));
+			}
+		} else if (Starts(line, "[gpu-salud] vkAllocateMemory FALLO")) {
+			const double n = After(line, "en total "), v = After(line, "fallos ("), m = After(line, "en VRAM, ");
+			if (std::isfinite(n)) gpu_alloc_fail = std::max(gpu_alloc_fail, static_cast<long long>(n));
+			if (std::isfinite(v)) gpu_alloc_fail_vram = std::max(gpu_alloc_fail_vram, static_cast<long long>(v));
+			if (std::isfinite(m)) gpu_alloc_fail_mib = std::max(gpu_alloc_fail_mib, static_cast<long long>(m));
+		} else if (Starts(line, "Device fault") || line.find("VK_ERROR_DEVICE_LOST") != std::string::npos) {
+			gpu_lost = true;
 		} else if (line.find("[port] crash:") != std::string::npos || line.find("--- Fatal Error ---") != std::string::npos) {
 			crash = true;
 		}
@@ -517,7 +539,9 @@ std::string SummaryFromLog(std::istream& in, const SessionInfo& info) {
 	o.Int("v", 2);
 	o.Str("id", info.id);
 	o.Str("version", info.version);
-	o.Str("juego", "PPSA01341 01.007.000");
+	o.Str("juego", "PPSA01341 " + (game_version.empty() ? std::string("01.007.000") : game_version)); // (gpu-salud) la real si el log la dice
+	o.Str("juego_version_estado", game_version_state.empty() ? std::string("sin dato") : game_version_state);
+	o.Str("juego_region", game_region);
 	o.Str("motivo", Reason(info.how, crash, frames > 0));
 	o.Str("motivo_texto", info.how.empty() ? std::string("el proceso termino sin cerrarse (fallo, error fatal o cerrado desde fuera)") : info.how);
 	o.Bool("llego_al_mundo", world);
@@ -538,6 +562,14 @@ std::string SummaryFromLog(std::istream& in, const SessionInfo& info) {
 		g.Str("driver", gpu_driver);
 		g.Str("vulkan", vulkan);
 		if (std::isfinite(vram_total_mb)) g.Num("vram_total_mib", vram_total_mb, 0); else g.Null("vram_total_mib");
+		{ // (gpu-salud) memoria que el driver no dio y dispositivo perdido
+			Obj h;
+			h.Int("fallos_asignacion", gpu_alloc_fail);
+			h.Int("fallos_asignacion_vram", gpu_alloc_fail_vram);
+			h.Int("fallos_asignacion_mib", gpu_alloc_fail_mib);
+			h.Bool("dispositivo_perdido", gpu_lost);
+			g.Raw("salud", h.Done());
+		}
 		o.Raw("gpu", g.Done());
 	}
 	{
