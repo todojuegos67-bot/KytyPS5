@@ -123,6 +123,50 @@ inline void Reserved(uint64_t address, uint64_t bytes) noexcept {
 	}
 }
 
+// (cpu5, KYTY_RESERVA_BARATA: local/reserva-barata.h) Lo mismo que Reserved, mas barato: una palabra que ya tiene todos
+// los bits que pide no se escribe; una palabra entera que no los tiene se escribe con store(~0) sin lock (equivale al
+// fetch_or(~0): su resultado no depende del valor de antes, en cualquier orden con el fetch_and de GpuWrite); una en parte
+// sigue con fetch_or. La ultima pagina de cada hilo recuerda su entrada (las claves nunca se borran: el puntero vale).
+// Devuelve las paginas que encontro en la cache del hilo (para la medida).
+inline thread_local uint64_t t_ultima_pagina = ~uint64_t {0};
+inline thread_local Entry*   t_ultima_entrada = nullptr;
+inline uint64_t ReservedBarato(uint64_t address, uint64_t bytes) noexcept {
+	if (Mode() == 0 || g_off.load(std::memory_order_relaxed) || bytes == 0) return 0;
+	const uint64_t lo_g = (address + 7u) >> 3u, hi_g = (address + bytes) >> 3u; // granulos enteros
+	if (lo_g >= hi_g) return 0;
+	uint64_t aciertos = 0;
+	for (uint64_t g = lo_g; g < hi_g;) {
+		const uint64_t page = g >> 9u, end = std::min<uint64_t>(hi_g, (page + 1u) << 9u);
+		Entry*         e    = nullptr;
+		if (page == t_ultima_pagina && t_ultima_entrada != nullptr) {
+			e = t_ultima_entrada;
+			aciertos++;
+		} else {
+			e = Find(page, true);
+			if (e != nullptr) {
+				t_ultima_pagina  = page;
+				t_ultima_entrada = e;
+			}
+		}
+		if (e != nullptr) {
+			uint64_t lo = g & 511u;
+			const uint64_t hi = ((end - 1u) & 511u) + 1u;
+			while (lo < hi) {
+				const uint64_t w = lo >> 6u, b = lo & 63u, n = std::min<uint64_t>(64 - b, hi - lo);
+				if (n == 64) {
+					if (e->bits[w].load(std::memory_order_relaxed) != ~uint64_t {0}) e->bits[w].store(~uint64_t {0}, std::memory_order_release);
+				} else {
+					const uint64_t mask = ((uint64_t {1} << n) - 1u) << b;
+					if ((e->bits[w].load(std::memory_order_relaxed) & mask) != mask) e->bits[w].fetch_or(mask, std::memory_order_acq_rel);
+				}
+				lo += n;
+			}
+		}
+		g = end;
+	}
+	return aciertos;
+}
+
 // Escritura de la GPU anotada por el seguimiento (cualquier hilo).
 inline void GpuWrite(uint64_t vaddr, uint64_t size) noexcept {
 	if (g_table.load(std::memory_order_relaxed) == nullptr || size == 0) return;
