@@ -2979,14 +2979,38 @@ static bool VramBufOn() {
 	return on;
 }
 
+// (VRAM-ANILLO16, 12-02) KYTY_VRAM_BUF_MIB=<1..128> (por defecto 16; =128 como antes). Log 20261202-020139 (8 GB
+// simulados): [vram-emu] "bufferes del emulador 200 (4)", de ellos este anillo de 128 MiB, creado y usado. Su unico
+// usuario, Image::CopyImageWithBuffer (copia entre formatos de igual tamano de bloque, p. ej. D32 <-> R32F: la superficie
+// 1280x720 0x28a010000 que alterna D32+HTILE y R32F dos veces por fotograma, 3,5 MiB), copia SIEMPRE desde el offset 0
+// y por tramos de filas que caben en buffer.Size() (CopyRows), con una barrera transfer->transfer entre tramos: el
+// tamano no cambia el resultado, solo cuantos tramos tiene una imagen mayor que el anillo (16 MiB: 1920x1080 RGBA16 o
+// 2560x1440 D32 en un tramo; 3840x2160 D32 en 2). Se reserva una vez y no se libera: sin expulsiones, re-subidas ni
+// creaciones nuevas (nada que pueda dar tirones). Ahorro: 112 MiB de VRAM en todas las graficas.
+static uint64_t VramBufBytes() {
+	static const uint64_t bytes = [] {
+		const char* v   = std::getenv("KYTY_VRAM_BUF_MIB");
+		uint64_t    mib = v != nullptr && *v != 0 ? std::strtoull(v, nullptr, 10) : 16u;
+		if (mib < 1 || mib > 128) mib = 16;
+		std::printf("[vram-anillo16] KYTY_VRAM_BUF_MIB=%llu: anillo de copias entre formatos de %llu MiB de VRAM (antes 128; "
+		            "ahorro %llu MiB)\n",
+		            static_cast<unsigned long long>(mib), static_cast<unsigned long long>(mib),
+		            static_cast<unsigned long long>(128 - mib));
+		std::fflush(stdout);
+		return mib * MiB;
+	}();
+	return bytes;
+}
+
 StreamBuffer& BufferCache::DeviceUtilityBuffer() {
 	if (m_device_buffer_made.load(std::memory_order_acquire)) return *m_device_buffer;
 	std::lock_guard lock(m_device_buffer_mutex);
 	if (!m_device_buffer) {
-		m_device_buffer = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 128 * MiB);
+		m_device_buffer = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, VramBufBytes());
 		m_device_buffer_made.store(true, std::memory_order_release);
 		if (VramBufOn()) {
-			std::printf("[vram-buf] anillo de copias entre formatos creado ahora (primera copia de ese tipo): 128 MiB\n");
+			std::printf("[vram-buf] anillo de copias entre formatos creado ahora (primera copia de ese tipo): %llu MiB\n",
+			            static_cast<unsigned long long>(VramBufBytes() >> 20u));
 			std::fflush(stdout);
 		}
 	}
@@ -3013,7 +3037,7 @@ void BufferCache::VramBufReport() {
 	const auto mib   = [](uint64_t v) { return static_cast<unsigned long long>(v >> 20u); };
 	std::printf("[vram-buf] 5 s: liberados %llu MiB (anillo de copias entre formatos %s); bufferes de la cache %llu MiB en %llu "
 	            "(leidos por puntero %llu MiB; de 16 MiB o mas %llu en %llu MiB, el mayor %llu MiB)\n",
-	            made ? 0ull : 128ull, made ? "creado: usado por el juego" : "sin crear", mib(total),
+	            made ? 0ull : static_cast<unsigned long long>(VramBufBytes() >> 20u), made ? "creado: usado por el juego" : "sin crear", mib(total),
 	            static_cast<unsigned long long>(n), mib(bda), static_cast<unsigned long long>(nbig), mib(big), mib(largest));
 	std::fflush(stdout);
 }
