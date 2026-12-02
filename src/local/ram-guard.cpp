@@ -43,6 +43,7 @@
 #endif
 #if defined(_WIN32)
 #include "ram-emu.h" // (ram-emu: the "[ram-emu]" line, game vs emulator private memory in RAM)
+#include "ram-monton.h" // (ram-monton2: the C++ heap in the "[ram]" line)
 #endif
 
 namespace Libs::LibKernel::Memory {
@@ -1639,7 +1640,7 @@ void RamLineThread() {
 		const double   ms    = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
 		const auto mib = [](uint64_t bytes) { return static_cast<unsigned long long>(bytes / MiB); };
-		char       line[2400]; // (ram6: 1400 -> 2400, the KYTY_DS_FREED_RELEASE part)
+		char       line[3072]; // (ram6: 1400 -> 2400, the KYTY_DS_FREED_RELEASE part; ram-monton2: 3072, the C++ heap part)
 		size_t     used = 0;
 		RamLineAdd(line, sizeof(line), &used, "[ram] 10 s, MiB (KYTY_RAM_LINE=1, %.1f ms): disponible %llu de %llu", ms, mib(status.ullAvailPhys),
 		    mib(status.ullTotalPhys));
@@ -1719,6 +1720,12 @@ void RamLineThread() {
 		if (guest[8] != 0)
 			RamLineAdd(line, sizeof(line), &used, "; asignador del juego: bloques liberados que siguen mapeados %llu, paginas libres sin mapear %llu", mib(guest[9]),
 			    mib(guest[10]));
+		{
+			// (ram-monton2) The emulator's C++ heap as Windows counts it, and what KYTY_RAM_MONTON gave back at loading screens.
+			char heap[384];
+			RamMonton::LinePart(heap, sizeof(heap));
+			if (heap[0] != 0) RamLineAdd(line, sizeof(line), &used, "; %s", heap);
+		}
 		first = false;
 		std::printf("%s\n", line);
 		// (ram4) "[ram+]": what "sin atribuir" and the emulator's private memory are made of, as far as system calls

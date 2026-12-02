@@ -1675,6 +1675,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 			std::printf("[ram-pico] cacheUnusedTextures=false (PC de %d GB de RAM: el juego suelta los mips que no se ven)\n", static_cast<int>(pc.ram_gb));
 		}
 		env.Default("KYTY_PREFETCH_MIN_AVAIL_MB", "1536");
+		// (ram-monton2, 12-02) The emulator's C++ heap (Segment Heap): its free but committed pages decommitted while a
+		// loading screen is up (no 3D view: no frame is seen), at most once per load and every 30 s, only with >= 64 MiB
+		// free; its numbers in the "[ram]" line. Only memory no block uses (local/ram-monton.h). KYTY_RAM_MONTON=0: off.
+		env.Default("KYTY_RAM_MONTON", "1");
 		// (ram16-t6, 11-23) Start-up compute warm: only the pipelines the game used in earlier sessions. Log 20261123-082215:
 		// all 4722 recipes cost +3.9 GB resident (emulator 8.2 GB), the 16 GB PC then played with 150-440 MiB available and
 		// all game threads stalled together (321 ms) on Windows' memory manager. KYTY_TIRON6_SEEDS_ONLY=0 turns it off.
