@@ -1109,6 +1109,10 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
 	const int emu_owner = VramEmu::TakeNext(VramEmu::kCacheImg); // (VRAM-EMU) dueno: el de la macro del llamador
+	const char* emu_file = nullptr; // (VRAM-TOP) sitio del llamador (nullptr: la cache de texturas)
+	int         emu_line = 0;
+	VramEmu::TakeSite(emu_file, emu_line);
+	const auto  emu_desc = VramEmu::DescOf(static_cast<const VkImageCreateInfo&>(image_info), emu_file, emu_line);
 
 	if (kyty_local_image_pool_mode.load(std::memory_order_relaxed) != 0 && image_info.pNext == nullptr &&
 	    image_info.tiling == vk::ImageTiling::eOptimal &&
@@ -1133,7 +1137,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			image.flags      = image_info.flags;
 			image.state      = {.layout = image_info.initialLayout};
 			image.subresource_states.clear();
-			VramEmu::Track(allocator, image.allocation, emu_owner); // (VRAM-EMU) sale del pool de imagenes
+			VramEmu::Track(allocator, image.allocation, emu_owner, emu_desc); // (VRAM-EMU) sale del pool de imagenes
 			return true;
 		}
 	}
@@ -1207,7 +1211,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	image.flags      = image_info.flags;
 	image.state      = {.layout = image_info.initialLayout};
 	image.subresource_states.clear();
-	VramEmu::Track(allocator, image.allocation, emu_owner); // (VRAM-EMU)
+	VramEmu::Track(allocator, image.allocation, emu_owner, emu_desc); // (VRAM-EMU)
 
 	return true;
 }
