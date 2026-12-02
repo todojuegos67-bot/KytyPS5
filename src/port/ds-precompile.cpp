@@ -4,7 +4,15 @@
 #include "port/ds-settings.h"
 #include "local/sim-cpus.h" // (sim-cpus2)
 
+#if __has_include("kytyTranslatorHash.h")
+#include "kytyTranslatorHash.h" // (cache-shaders) KYTY_SHADER_CACHE_ID, generate_translator_hash.cmake
+#endif
+#ifndef KYTY_SHADER_CACHE_ID
+#define KYTY_SHADER_CACHE_ID ""
+#endif
+
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -57,6 +65,11 @@ std::string ReadAll(const fs::path& p) {
 
 std::wstring Wide(const std::string& s) {
 	return fs::u8path(s).wstring();
+}
+
+// (cache-shaders) The note an update leaves for the next start (RememberShaderCache, below, says more).
+fs::path AfterUpdateFlag(const fs::path& root) {
+	return root / L"_PipelineCache" / L"static" / L"precompilar-tras-actualizar.txt";
 }
 
 std::wstring Quote(const fs::path& p) {
@@ -309,6 +322,18 @@ bool PlanOptionsChanged() {
 void RememberPlanOptions() {
 	if (const fs::path store = StoreFile(); !store.empty())
 		std::ofstream(fs::path(store.wstring() + L".plan-options"), std::ios::binary) << kPlanOptions;
+}
+
+// (cache-shaders) The shader cache identity of the build whose precompile made the store (<store>.shader-cache, written
+// when a precompile completes; none: a store of a build before this or never completed), and the note an update leaves
+// when the release's identity differs from it (_PipelineCache/static/precompilar-tras-actualizar.txt): the next start's
+// check is then "not current" (the launcher shows the shaders panel and precompiles, which compiles only what the store
+// misses) until a precompile completes.
+void RememberShaderCache() {
+	if (const fs::path store = StoreFile(); !store.empty() && *KYTY_SHADER_CACHE_ID != 0)
+		std::ofstream(fs::path(store.wstring() + L".shader-cache"), std::ios::binary) << KYTY_SHADER_CACHE_ID;
+	std::error_code ec;
+	if (!g_setup.root.empty()) fs::remove(AfterUpdateFlag(g_setup.root), ec);
 }
 
 [[maybe_unused]] bool RecordedPlayGrew() {
@@ -874,6 +899,7 @@ void Work() {
 	RememberHints();
 	RememberRecorded(); // (ds-pc-port45: the recorded play this store holds)
 	RememberPlanOptions(); // (ds-pc-port48)
+	RememberShaderCache(); // (cache-shaders)
 	RemoveOldWarmedCache();
 	std::scoped_lock lock(g_mutex);
 	g_view.running  = false;
@@ -959,6 +985,30 @@ static bool TranslationFeaturesMissing(const std::string& status_text) {
 }
 #endif
 
+const char* ShaderCacheId() {
+	return KYTY_SHADER_CACHE_ID;
+}
+
+std::string InstalledShaderCache() {
+#if defined(_WIN32)
+	// (No refresh: called from the launcher's frame; a running precompile is incomplete, and it changes g_setup.)
+	if (State().running || g_setup.id.empty()) return {};
+	const fs::path store = StoreFile();
+	if (store.empty()) return {};
+	std::string id = ReadAll(fs::path(store.wstring() + L".shader-cache"));
+	while (!id.empty() && std::isspace(static_cast<unsigned char>(id.back())) != 0) id.pop_back();
+	return id;
+#else
+	return {};
+#endif
+}
+
+void MarkPrecompileAfterUpdate(const fs::path& root, const std::string& release_id) {
+	std::error_code ec;
+	fs::create_directories(AfterUpdateFlag(root).parent_path(), ec);
+	std::ofstream(AfterUpdateFlag(root), std::ios::binary) << (release_id.empty() ? std::string("?") : release_id);
+}
+
 bool CacheCurrent() {
 #if defined(_WIN32)
 	if (g_setup.refresh) g_setup.refresh(g_setup);
@@ -981,6 +1031,12 @@ bool CacheCurrent() {
 	// session): the warmup makes the recorded pipelines at start-up; a precompile the user starts takes the recordings in.
 	if (current && PlanOptionsChanged()) current = false; // (ds-pc-port48)
 	if (current && TranslationFeaturesMissing(text)) current = false; // (niebla2)
+	if (current && fs::exists(AfterUpdateFlag(g_setup.root), ec)) { // (cache-shaders)
+		std::printf("[port] precompile: updated to a release with another shader cache (%s): the store is completed now\n",
+		            ReadAll(AfterUpdateFlag(g_setup.root)).c_str());
+		std::fflush(stdout);
+		current = false;
+	}
 	if (current) {
 		RememberHints(); // (for the next update: its hints compared by content)
 		RememberRecorded();

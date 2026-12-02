@@ -48,6 +48,10 @@ fs::path FindReleaseRoot(const fs::path& extracted);
 // every value of `user` kept.
 std::string MergeIni(const std::string& user, const std::string& shipped);
 
+// (cache-shaders) The shader cache identity a release's notes state: the <id> of "[cache-shaders: <id>]" (letters, digits,
+// '-', '_', '.'), or "" without one (a release made before this, or notes without the mark).
+std::string ShaderCacheMark(const std::string& notes);
+
 struct Result {
 	bool        ok = false;
 	std::string error;      // Spanish, for the menu
@@ -87,6 +91,7 @@ void PruneBackups(const fs::path& root, int keep, const std::vector<std::string>
 struct Release {
 	std::string tag, name, asset, url;
 	std::string published; // (port25) "2026-10-30T19:37:02Z"
+	std::string shader_cache; // (cache-shaders) ShaderCacheMark of its notes ("" unknown)
 	int64_t     size = 0;
 };
 // (port25) This build's time as "2026-10-30T20:28:00" (UTC, the CI's clock): a release published before it is older.

@@ -2802,7 +2802,40 @@ struct UpdateUi {
 	std::atomic<int64_t>              done {0}, total {0};
 	bool                              cancel = false;
 	std::atomic<bool>                 busy {false};
+	std::string                       my_shader_cache; // (cache-shaders) this PC's store's identity, read before a check
 } g_upd;
+
+// (cache-shaders) Whether this PC's precompiled shaders still hold for the release `r`: its notes' [cache-shaders: <id>]
+// equal to the identity of the build that made this PC's store. Unknown on either side: not (precompile after it).
+bool ShadersStillValid(const Update::Release& r) {
+	std::scoped_lock lock(g_upd.mutex);
+	return !r.shader_cache.empty() && !g_upd.my_shader_cache.empty() && r.shader_cache == g_upd.my_shader_cache;
+}
+const char* ShadersNote(const Update::Release& r) {
+	return ShadersStillValid(r) ? I18n::T("No hace falta volver a precompilar los shaders: los que ya tienes siguen valiendo.")
+	                            : I18n::T("Tu versión es antigua: después de actualizar, deja que se precompilen los shaders antes de jugar (si no, habrá tirones).");
+}
+// (On the launcher's thread: Precompile's state is not read from the workers.)
+void ReadMyShaderCache() {
+	const std::string mine = Precompile::InstalledShaderCache();
+	std::scoped_lock  lock(g_upd.mutex);
+	g_upd.my_shader_cache = mine;
+}
+// (cache-shaders) Test only, KYTY_UPDATE_SIMULAR=<id> (or "-": a release without the mark): GitHub's release is offered as
+// a new one whose notes say [cache-shaders: <id>], and "Sí" downloads and installs nothing (only what follows an update:
+// the message, the note for the next start and the restart). Unset (every normal start): nothing changes.
+const char* UpdateSimulation() {
+	const char* v = std::getenv("KYTY_UPDATE_SIMULAR");
+	return v != nullptr && *v != 0 ? v : nullptr;
+}
+void ApplyUpdateSimulation(Update::Release* r) {
+	if (const char* v = UpdateSimulation(); v != nullptr) {
+		r->shader_cache = std::string(v) == "-" ? std::string() : std::string(v);
+		std::printf("[port] update: SIMULATED new release %s, shader cache %s (KYTY_UPDATE_SIMULAR)\n", r->tag.c_str(),
+		            r->shader_cache.empty() ? "?" : r->shader_cache.c_str());
+		std::fflush(stdout);
+	}
+}
 
 void SetUpd(UpdateUi::State state, const std::string& text) {
 	std::scoped_lock lock(g_upd.mutex);
@@ -2832,6 +2865,7 @@ void CheckWork() {
 		SetUpd(UpdateUi::Failed, error);
 		return;
 	}
+	ApplyUpdateSimulation(&r); // (cache-shaders: test only)
 	{
 		std::scoped_lock lock(g_upd.mutex);
 		g_upd.release = r;
@@ -2844,10 +2878,11 @@ void CheckWork() {
 	// (11-23) A folder that knows its zip (version-zip.txt): up to date only with that very zip; a zip replaced in the same
 	// release (same tag, another zip name) is offered.
 	const std::string iz = Update::InstalledZip();
-	if (!iz.empty() && iz != r.asset) SetUpd(UpdateUi::Available, both + "\n" + I18n::T("Nueva versión ") + r.asset + " \xE2\x80\x94 " + I18n::T("Cruz para actualizar"));
+	if (UpdateSimulation() != nullptr) SetUpd(UpdateUi::Available, both + "\n" + I18n::T("Nueva versión ") + r.tag + " \xE2\x80\x94 " + I18n::T("Cruz para actualizar") + "\n" + ShadersNote(r));
+	else if (!iz.empty() && iz != r.asset) SetUpd(UpdateUi::Available, both + "\n" + I18n::T("Nueva versión ") + r.asset + " \xE2\x80\x94 " + I18n::T("Cruz para actualizar") + "\n" + ShadersNote(r));
 	else if (!iz.empty() || r.tag == cur) SetUpd(UpdateUi::UpToDate, both + "\n" + I18n::T("Ya tienes la última versión."));
 	else if ((!dc.empty() && !dr.empty() && dc > dr) || (r.published.size() >= 19 && r.published.substr(0, 19) <= Update::BuildIso())) SetUpd(UpdateUi::UpToDate, both + "\n" + I18n::T("Tu versión es más nueva. No hace falta actualizar."));
-	else SetUpd(UpdateUi::Available, both + "\n" + I18n::T("Nueva versión ") + r.tag + " \xE2\x80\x94 " + I18n::T("Cruz para actualizar"));
+	else SetUpd(UpdateUi::Available, both + "\n" + I18n::T("Nueva versión ") + r.tag + " \xE2\x80\x94 " + I18n::T("Cruz para actualizar") + "\n" + ShadersNote(r));
 #else
 	SetUpd(UpdateUi::Failed, I18n::T("Solo en Windows."));
 #endif
@@ -2863,6 +2898,21 @@ void InstallWork() {
 	g_upd.cancel = false;
 	g_upd.done   = 0;
 	g_upd.total  = r.size;
+	if (UpdateSimulation() != nullptr) { // (cache-shaders: test only) nothing downloaded or installed
+		const auto root       = PortRoot();
+		const bool shaders_ok = ShadersStillValid(r);
+		if (!shaders_ok) Precompile::MarkPrecompileAfterUpdate(root, r.shader_cache);
+		std::printf("[port] update: SIMULATED install of %s, shader cache %s -> %s: %s\n", r.tag.c_str(),
+		            g_upd.my_shader_cache.empty() ? "?" : g_upd.my_shader_cache.c_str(), r.shader_cache.empty() ? "?" : r.shader_cache.c_str(),
+		            shaders_ok ? "kept" : "precompile at the next start");
+		std::fflush(stdout);
+		SetUpd(UpdateUi::Done, std::string(I18n::T("Actualización completada a la versión ")) + r.tag +
+		                           I18n::T(shaders_ok ? ". Reiniciando con la nueva versión... Tus shaders compilados y partidas guardadas se mantienen."
+		                                              : ". Reiniciando con la nueva versión... Tus partidas guardadas se mantienen. Los shaders se volverán a precompilar al abrir: deja que terminen antes de jugar (si no, habrá tirones)."));
+		std::this_thread::sleep_for(std::chrono::seconds(3));
+		RequestRestart(/*to_launcher=*/true);
+		return;
+	}
 	SetUpd(UpdateUi::Working, std::string(I18n::T("Descargando ")) + r.asset + "...");
 	wchar_t temp[MAX_PATH + 1] = {};
 	GetTempPathW(MAX_PATH, temp);
@@ -2884,8 +2934,15 @@ void InstallWork() {
 	std::filesystem::remove(zip, ec);
 	// Restarted by itself (before, a line asked to close and open it again: missed, the update looked like it did nothing).
 	if (res.ok) {
+		// (cache-shaders) Another (or unknown) shader cache: the next start precompiles (the shaders panel), and says so.
+		const bool shaders_ok = ShadersStillValid(r);
+		if (!shaders_ok) Precompile::MarkPrecompileAfterUpdate(root, r.shader_cache);
+		std::printf("[port] update: %s, shader cache %s -> %s: %s\n", r.tag.c_str(), g_upd.my_shader_cache.empty() ? "?" : g_upd.my_shader_cache.c_str(),
+		            r.shader_cache.empty() ? "?" : r.shader_cache.c_str(), shaders_ok ? "kept" : "precompile at the next start");
+		std::fflush(stdout);
 		SetUpd(UpdateUi::Done, std::string(I18n::T("Actualización completada a la versión ")) + r.tag +
-		                           I18n::T(". Reiniciando con la nueva versión... Tus shaders compilados y partidas guardadas se mantienen."));
+		                           I18n::T(shaders_ok ? ". Reiniciando con la nueva versión... Tus shaders compilados y partidas guardadas se mantienen."
+		                                              : ". Reiniciando con la nueva versión... Tus partidas guardadas se mantienen. Los shaders se volverán a precompilar al abrir: deja que terminen antes de jugar (si no, habrá tirones)."));
 		std::this_thread::sleep_for(std::chrono::seconds(3));
 		RequestRestart(/*to_launcher=*/true); // (ds-pc-port38) the new version opens at the launcher
 	} else SetUpd(UpdateUi::Failed, res.error);
@@ -2929,6 +2986,7 @@ void OpenRestore() {
 }
 
 void OpenCheck() {
+	ReadMyShaderCache(); // (cache-shaders)
 	SetUpd(UpdateUi::Checking, I18n::T("Buscando la última versión en GitHub..."));
 	StartWorker(CheckWork);
 }
@@ -2967,7 +3025,7 @@ void QuietCheck() {
 			std::printf("[port] launcher: update check (quiet) failed: %s\n", error.c_str());
 			return;
 		}
-		const bool latest = IsLatest(r);
+		const bool latest = IsLatest(r) && UpdateSimulation() == nullptr; // (cache-shaders: test only)
 		std::printf("[port] launcher: update check (quiet): %s %s\n", r.tag.c_str(), latest ? "(up to date)" : "(new version)");
 		if (!latest) {
 			g_update_ready = true;
@@ -2980,6 +3038,7 @@ void QuietCheck() {
 void ManualCheck() {
 #if defined(_WIN32)
 	if (g_upd.busy.load() || g_notice_kind.load() == NoticeChecking) return;
+	ReadMyShaderCache(); // (cache-shaders)
 	g_notice_kind = NoticeChecking;
 	std::thread([] {
 		Update::Release r;
@@ -2993,7 +3052,8 @@ void ManualCheck() {
 			Bump();
 			return;
 		}
-		const bool latest = IsLatest(r); // (lanzador-flecha: the same rules, shared with QuietCheck)
+		ApplyUpdateSimulation(&r); // (cache-shaders: test only)
+		const bool latest = IsLatest(r) && UpdateSimulation() == nullptr; // (lanzador-flecha: the same rules, shared with QuietCheck)
 		{
 			std::scoped_lock lock(g_upd.mutex);
 			if (latest) g_notice_text = I18n::T("Tienes la última versión.");
@@ -3001,7 +3061,11 @@ void ManualCheck() {
 				g_upd.release = r;
 				char line[512];
 				std::snprintf(line, sizeof(line), I18n::T("Hay una versión nueva (%s). ¿Quieres actualizar?"), r.tag.c_str());
-				g_notice_text = line;
+				// (cache-shaders) Whether the shaders must be precompiled again after it (one message: this window's).
+				const bool valid = !r.shader_cache.empty() && !g_upd.my_shader_cache.empty() && r.shader_cache == g_upd.my_shader_cache;
+				g_notice_text = std::string(line) + "\n\n" +
+				                I18n::T(valid ? "No hace falta volver a precompilar los shaders: los que ya tienes siguen valiendo."
+				                              : "Tu versión es antigua: después de actualizar, deja que se precompilen los shaders antes de jugar (si no, habrá tirones).");
 			}
 		}
 		g_notice_kind = latest ? NoticeUpToDate : NoticeAvailable;
