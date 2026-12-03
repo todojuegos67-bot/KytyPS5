@@ -617,30 +617,51 @@ constexpr LocalSet kLocal[] = {
 // handler turns the player to the point <region> - 4 (TurnCharactor 2891 / 2890 / 2889 / 2888, a cylinder in the
 // arena), then the fog's walk (LuaCallStart 4014: ANIMEID_WALK_LONG, the fog's collision off meanwhile).
 // boss: region (box, its size), the turn point.
+// (brfalso) Reviewed for the 17 against the MSBs (POINT_PARAM_ST, PARTS_PARAM_ST) and the scripts: every region, turn
+// point (TurnCharactor(.., region - 4) in each OnEvent_N handler), the fog wall object (o25x1 / o65x1 / o45x1 / ...,
+// entity 1993..1999, the one the handler's SetColiEnable turns off) and the start 99x match. The stand point was
+// "0.2 m outside the box centre, 0.3 m above the box's bottom"; two things were wrong with it:
+//  - The height: the box's bottom is not the floor. Araña (box -0.50, wall 0.00: the log's player at 0.18), Dragon God
+//    (-91.00 / -90.45), Astraea (-53.14 / -52.60) and Allant (-589.00 / -588.39) put the player UNDER the floor. Now
+//    floor = the fog wall's height (its object or its SFX point; Judge's object is 1.8 m up its wall: its SFX point
+//    89.90), never under the box's bottom, and the player 0.3 m above it.
+//  - The side: False King (m02_03) has an ELEVATOR behind its door: wall o2541_3000 (1996) at -11.00 207.30 1000.00,
+//    region 2892 z 999.74 .. 1000.94, and outside it region 2651 "エレベータ降る　誰もいないか監視します" (elevator
+//    descends, watch that nobody is there) at z 1004.21, the elevator windows at y 200.5 / 190.5 / 170.5. The host's
+//    Initialize puts the elevator DOWN (SetEventFlag 1630 / 1631 false, PlayLoopAnimation(1620, 0)): the side outside the
+//    wall is an empty shaft. The player at z 1000.54 (outside the wall) was pushed out by the wall's collision and fell
+//    (log 20261203-012908: y 178.8 / 153.1 / 184.1 at z 1002..1004, then dead). So the False King's crossing starts on
+//    the arena side: z 999.25 (step +1.09), between the wall (1000.00) and the cutscene region 2896 (z 997..999, "ボス
+//    ポリ劇　発動領域"), on the floor of the door (207.30: wall, its SFX point and the turn point 2888). OnEvent_1570
+//    does not check where the player is (only 1631, the elevator moving, and SYSTEM_ID_IGNORE); its walk to 2888
+//    (997.00) enters 2896 just in (OnEvent_1540: the cutscene with 1540 / 1545 = 0, kLocal) and 2884 (the arena, z
+//    918..998: OnEvent_1572_EnterRegion when 1545 = 1).
 struct FogDoor {
 	int   boss;
 	int   region;
 	float box[3], dims[3]; // the region (bottom centre; width x / depth z / height y)
 	float to[3];           // the handler's turn point (region - 4): the player faces it
+	float floor;           // (brfalso) the floor at the door: the fog wall's height in the MSB (its object / SFX point), never under the box
+	float step;            // (brfalso) where to stand along the walk (box centre -> turn point), metres: < 0 outside the wall
 };
 constexpr FogDoor kFog[] = {
-	{0, 2895, {17.50f, 30.10f, -42.10f}, {5.5f, 1.2f, 1.4f}, {17.50f, 30.10f, -35.00f}},        // Falange m02_00, OnEvent_110
-	{1, 2894, {16.00f, 47.98f, 422.25f}, {4.0f, 1.1f, 2.0f}, {16.00f, 47.98f, 427.00f}},        // Caballero de la Torre m02_01, 582
-	{2, 2893, {-125.55f, 89.70f, 702.05f}, {8.9f, 1.8f, 2.0f}, {-110.00f, 90.00f, 742.00f}},    // Penetrador m02_02, 1034
-	{3, 2892, {-10.85f, 207.00f, 1000.34f}, {2.2f, 1.2f, 1.0f}, {-11.00f, 207.30f, 997.00f}},   // Falso Rey m02_03, 1570
-	{4, 2895, {177.00f, -0.50f, 171.00f}, {8.0f, 1.0f, 2.0f}, {177.00f, -0.50f, 167.00f}},      // Araña Acorazada m06_00, 111
-	{5, 2894, {139.08f, -83.50f, -46.93f}, {30.0f, 1.0f, 2.0f}, {139.08f, -83.50f, -50.45f}},   // Acechador de Fuego m06_01, 520
-	{6, 2893, {139.10f, -91.00f, -176.01f}, {9.0f, 2.0f, 2.0f}, {139.39f, -90.44f, -178.75f}},  // Dios Dragón m06_02, 1050
-	{7, 2895, {187.72f, -9.00f, -90.75f}, {6.0f, 1.0f, 2.0f}, {193.00f, -9.00f, -90.75f}},      // Ídolo Necio m04_00, 380
-	{8, 2894, {457.90f, 153.79f, -159.90f}, {2.0f, 3.0f, 3.0f}, {460.41f, 154.04f, -159.88f}},  // Devorahombres m04_01, 523
-	{9, 2893, {571.00f, 205.00f, -160.10f}, {2.0f, 2.0f, 2.0f}, {575.64f, 205.34f, -160.00f}},  // Viejo Monje m04_02, 1031
-	{10, 2894, {-5.57f, 89.90f, -445.41f}, {3.3f, 1.0f, 1.0f}, {-5.22f, 89.99f, -450.56f}},     // Juez m03_01, 594
-	{11, 2893, {-5.00f, 5.20f, -389.00f}, {1.5f, 1.0f, 1.75f}, {-5.00f, 4.30f, -392.20f}},      // Viejo Héroe m03_02, 1190
-	{12, 2892, {-5.29f, 6.50f, -455.46f}, {5.0f, 1.0f, 1.0f}, {-5.12f, 6.75f, -459.60f}},       // Rey de las Tormentas m03_03, 1542
-	{13, 2895, {1.25f, 14.75f, 2.05f}, {3.2f, 1.0f, 2.0f}, {1.78f, 14.93f, -2.19f}},            // Monstruo Sanguijuela m05_00, 160
-	{14, 2894, {98.52f, -22.22f, -397.31f}, {4.5f, 1.0f, 2.2f}, {96.73f, -23.74f, -402.86f}},   // Coloso Sucio m05_01, 533
-	{15, 2893, {124.82f, -53.14f, -475.56f}, {8.0f, 1.5f, 2.0f}, {130.88f, -52.70f, -475.69f}}, // Doncella Astraea m05_02, 1031
-	{16, 2895, {9.15f, -589.00f, -248.60f}, {2.5f, 0.8f, 2.0f}, {9.15f, -588.00f, -251.00f}},   // Rey Allant m01_00, 61
+	{0, 2895, {17.50f, 30.10f, -42.10f}, {5.5f, 1.2f, 1.4f}, {17.50f, 30.10f, -35.00f}, 30.10f, -0.20f},        // Falange m02_00, OnEvent_110
+	{1, 2894, {16.00f, 47.98f, 422.25f}, {4.0f, 1.1f, 2.0f}, {16.00f, 47.98f, 427.00f}, 48.00f, -0.20f},        // Caballero de la Torre m02_01, 582
+	{2, 2893, {-125.55f, 89.70f, 702.05f}, {8.9f, 1.8f, 2.0f}, {-110.00f, 90.00f, 742.00f}, 89.70f, -0.20f},    // Penetrador m02_02, 1034
+	{3, 2892, {-10.85f, 207.00f, 1000.34f}, {2.2f, 1.2f, 1.0f}, {-11.00f, 207.30f, 997.00f}, 207.30f, 1.09f},   // Falso Rey m02_03, 1570
+	{4, 2895, {177.00f, -0.50f, 171.00f}, {8.0f, 1.0f, 2.0f}, {177.00f, -0.50f, 167.00f}, 0.00f, -0.20f},      // Araña Acorazada m06_00, 111
+	{5, 2894, {139.08f, -83.50f, -46.93f}, {30.0f, 1.0f, 2.0f}, {139.08f, -83.50f, -50.45f}, -83.28f, -0.20f},   // Acechador de Fuego m06_01, 520
+	{6, 2893, {139.10f, -91.00f, -176.01f}, {9.0f, 2.0f, 2.0f}, {139.39f, -90.44f, -178.75f}, -90.45f, -0.20f},  // Dios Dragón m06_02, 1050
+	{7, 2895, {187.72f, -9.00f, -90.75f}, {6.0f, 1.0f, 2.0f}, {193.00f, -9.00f, -90.75f}, -8.96f, -0.20f},      // Ídolo Necio m04_00, 380
+	{8, 2894, {457.90f, 153.79f, -159.90f}, {2.0f, 3.0f, 3.0f}, {460.41f, 154.04f, -159.88f}, 154.18f, -0.20f},  // Devorahombres m04_01, 523
+	{9, 2893, {571.00f, 205.00f, -160.10f}, {2.0f, 2.0f, 2.0f}, {575.64f, 205.34f, -160.00f}, 205.32f, -0.20f},  // Viejo Monje m04_02, 1031
+	{10, 2894, {-5.57f, 89.90f, -445.41f}, {3.3f, 1.0f, 1.0f}, {-5.22f, 89.99f, -450.56f}, 89.90f, -0.20f},     // Juez m03_01, 594
+	{11, 2893, {-5.00f, 5.20f, -389.00f}, {1.5f, 1.0f, 1.75f}, {-5.00f, 4.30f, -392.20f}, 5.38f, -0.20f},      // Viejo Héroe m03_02, 1190
+	{12, 2892, {-5.29f, 6.50f, -455.46f}, {5.0f, 1.0f, 1.0f}, {-5.12f, 6.75f, -459.60f}, 6.74f, -0.20f},       // Rey de las Tormentas m03_03, 1542
+	{13, 2895, {1.25f, 14.75f, 2.05f}, {3.2f, 1.0f, 2.0f}, {1.78f, 14.93f, -2.19f}, 14.76f, -0.20f},            // Monstruo Sanguijuela m05_00, 160
+	{14, 2894, {98.52f, -22.22f, -397.31f}, {4.5f, 1.0f, 2.2f}, {96.73f, -23.74f, -402.86f}, -22.22f, -0.20f},   // Coloso Sucio m05_01, 533
+	{15, 2893, {124.82f, -53.14f, -475.56f}, {8.0f, 1.5f, 2.0f}, {130.88f, -52.70f, -475.69f}, -52.60f, -0.20f}, // Doncella Astraea m05_02, 1031
+	{16, 2895, {9.15f, -589.00f, -248.60f}, {2.5f, 0.8f, 2.0f}, {9.15f, -588.00f, -251.00f}, -588.39f, -0.20f},   // Rey Allant m01_00, 61
 };
 static_assert(sizeof(kFog) / sizeof(kFog[0]) == sizeof(kBosses) / sizeof(kBosses[0]), "one fog door per boss");
 const FogDoor* FogOf(int b) {
@@ -787,27 +808,97 @@ int ApplyLocal(int b) {
 	return out->done.load() != 1 ? -1 : changed ? 1 : 0;
 }
 // (brvivo) The player put at the boss's fog door (kFog), the game's warp request (as demonsSoulsWarp.cpp WarpPlayer).
-// true: standing inside the fog's region. Logged.
-// (brini) Every boss: the box's centre, 0.2 m back from the turn point (Falange's 17.50 -42.30 of brvivo, which
-// worked), 0.3 m above its bottom (the body settles on the floor), facing the turn point (yaw = atan2(dx, dz): yaw 0
-// faces +z, Falange's door).
+// true: standing at the door, on its floor, still. Logged.
+// (brini) Every boss: the box's centre moved along the walk (step: -0.2 m, outside the wall; False King +1.09, see
+// kFog), (brfalso) 0.3 m above the door's floor (kFog floor), facing the turn point (yaw = atan2(dx, dz): yaw 0 faces +z).
 void FogStand(const FogDoor& d, float at[3], float* yaw) {
 	float dx = d.to[0] - d.box[0], dz = d.to[2] - d.box[2];
 	const float n = std::sqrt(dx * dx + dz * dz);
 	if (n > 0.01f) dx /= n, dz /= n;
 	else dx = 0, dz = 1;
-	at[0] = d.box[0] - dx * 0.2f;
-	at[1] = d.box[1] + 0.3f;
-	at[2] = d.box[2] - dz * 0.2f;
+	at[0] = d.box[0] + dx * d.step;
+	at[1] = std::max(d.floor, d.box[1]) + 0.3f;
+	at[2] = d.box[2] + dz * d.step;
 	*yaw  = std::atan2(dx, dz);
 }
-// (brsync) Ghidra (01.007.000): the request is applied by the ChrCtrl's own step on the game thread, every frame it runs:
-// FUN_00385000 ("ChrCtrl::Apply Warp", from the ChrIns update FUN_00384640) and FUN_00385970 (from FUN_003282f0 /
-// FUN_00328b90): +0xfc == 1 -> FUN_000e3ab0(body, +0x100) (the position), the angles from +0x110, +0xfc = 0. The game's
-// own event warp (Warp_forEvent FUN_0038ad10, Lua proxy:Warp) writes the same three fields. So a request that was not
-// applied is either never written (no player / body yet) or overwritten by a later placement of the arrival (the Old
-// Monk's log: the player left exactly on the MSB start 996, 585.19 205.34 -163.01). Hence: written, then watched (+0xfc
-// consumed, the player inside), and asked again until inside: up to 3 attempts in ~6 s, each logged.
+// (brfalso) The game's warp request for the player (ChrCtrl +0x100 position, +0x110 angles, +0xfc = 1), on the game
+// thread. Ghidra (01.007.000) FUN_00385000 "ChrCtrl::Apply Warp" / FUN_00385970: +0xfc == 1 -> FUN_000e3ab0(body,
+// +0x100), the angles from +0x110 into body +0x10, and, with +0xfd == 0 (our uint16 write), the movement at ChrCtrl
+// +0x170..+0x18f zeroed: a player put back while falling does not keep the fall's speed; then +0xfc = 0.
+// Returns the ChrCtrl written (0: no player / body), in *ctrl once the job ran (done 1 / -1).
+struct WarpReq {
+	std::atomic<int> done {0};
+	uint64_t         ctrl = 0;
+};
+std::shared_ptr<WarpReq> PostWarp(const float at[3], float face, bool* posted) {
+	auto out = std::make_shared<WarpReq>(); // (outlives a late job)
+	*posted  = Inv::Post([out, at0 = at[0], at1 = at[1], at2 = at[2], face] {
+		const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
+		float          ang[4] {};
+		if (body == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16)) {
+			out->done = -1;
+			return;
+		}
+		ang[1]             = face;
+		const float pos[4] = {at0, at1, at2, 1.0f};
+		auto*       req    = reinterpret_cast<uint8_t*>(ctrl);
+		std::memcpy(req + 0x100, pos, sizeof(pos));
+		std::memcpy(req + 0x110, ang, sizeof(ang));
+		std::atomic_signal_fence(std::memory_order_seq_cst);
+		*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
+		out->ctrl = ctrl;
+		out->done = 1;
+	});
+	return out;
+}
+// (brfalso) The game ready for a placement: its thread runs our jobs at once (3 in a row within 300 ms) and the player's
+// body is there with no warp pending (+0xfc 0). Fool's Idol (log 20261203-012908): the first request "NO ejecutada en
+// 1 s" right after the arrival (the load still running the game thread's frames late); the second was applied.
+bool WaitGameReady(int b) {
+	using namespace std::chrono_literals;
+	const auto t0   = std::chrono::steady_clock::now();
+	int        good = 0, tries = 0;
+	for (; tries < 100 && good < 3; tries++) { // ~20 s
+		auto       ok     = std::make_shared<std::atomic<int>>(0);
+		const bool posted = Inv::Post([ok] {
+			const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
+			uint8_t        fc  = 1;
+			*ok                = body != 0 && Gr(ctrl + 0xfc, &fc, 1) && fc == 0 ? 1 : -1;
+		});
+		for (int i = 0; posted && i < 6 && ok->load() == 0; i++) std::this_thread::sleep_for(50ms);
+		good = ok->load() == 1 ? good + 1 : 0;
+		if (good < 3) std::this_thread::sleep_for(100ms);
+	}
+	std::printf("[bossrush] %s: juego listo para colocar al jugador: %s a los %lld ms (%d sondeo(s) del hilo del juego)\n", kBosses[b].name,
+	            good >= 3 ? "SI" : "NO (se intenta igual)",
+	            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()), tries);
+	std::fflush(stdout);
+	return good >= 3;
+}
+// (brfalso) After a request: applied (+0xfc back to 0), and the player there and STILL for 0.5 s (horizontal <= 1 m,
+// height within 1 m of the one asked, |dy| < 3 cm per 50 ms, 10 samples in a row). Falling (1.2 m under the height asked)
+// ends the watch at once ("CAE"), so the next request comes while he is still near. 1 still there, 0 not, -1 falling.
+int WatchPlaced(const WarpReq& req, const float at[3], float* xyz, long long* consumed, long long t0ms,
+                const std::chrono::steady_clock::time_point& t0) {
+	using namespace std::chrono_literals;
+	const auto ms = [&] { return t0ms + static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()); };
+	int        steady = 0;
+	float      last_y = 0, yaw = 0;
+	for (int i = 0; i < 60 && steady < 10; i++) { // 3 s
+		std::this_thread::sleep_for(50ms);
+		uint8_t fc = 1;
+		if (*consumed < 0 && req.ctrl != 0 && Gr(req.ctrl + 0xfc, &fc, 1) && fc == 0) *consumed = ms();
+		if (*consumed < 0 || !Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw)) continue;
+		if (xyz[1] < at[1] - 1.2f) return -1;
+		const bool in = std::hypot(xyz[0] - at[0], xyz[2] - at[2]) <= 1.0f && std::fabs(xyz[1] - at[1]) <= 1.0f;
+		steady        = in && std::fabs(xyz[1] - last_y) < 0.03f ? steady + 1 : 0;
+		last_y        = xyz[1];
+	}
+	return steady >= 10 ? 1 : 0;
+}
+// (brvivo) (brsync) the request is applied by the ChrCtrl's own step (above); a request not applied is either never
+// written (no player / body yet) or overwritten by a later placement of the arrival (the Old Monk's log: the player
+// left on the MSB start 996). Hence: the game ready first, then written, watched, and asked again: up to 4 attempts.
 bool PutAtFog(int b) {
 	using namespace std::chrono_literals;
 	const FogDoor* d = FogOf(b);
@@ -815,60 +906,30 @@ bool PutAtFog(int b) {
 	const FogDoor door = *d;
 	float         at[3] {}, face = 0;
 	FogStand(door, at, &face);
+	WaitGameReady(b);
 	float xyz[3] {}, yaw = 0;
-	bool  in = false;
-	int   attempt = 0;
-	for (attempt = 1; attempt <= 3 && !in; attempt++) {
-		struct Out {
-			std::atomic<int> done {0};
-			uint64_t         ctrl = 0;
-		};
-		auto       out    = std::make_shared<Out>(); // (outlives a late job)
+	int   res = 0, attempt = 0;
+	for (attempt = 1; attempt <= 4 && res != 1; attempt++) {
 		const auto t0     = std::chrono::steady_clock::now();
-		const bool posted = Inv::Post([out, at0 = at[0], at1 = at[1], at2 = at[2], face] {
-			const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
-			float          ang[4] {};
-			if (body == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16)) {
-				out->done = -1;
-				return;
-			}
-			ang[1]             = face;
-			const float pos[4] = {at0, at1, at2, 1.0f};
-			auto*       req    = reinterpret_cast<uint8_t*>(ctrl);
-			std::memcpy(req + 0x100, pos, sizeof(pos));
-			std::memcpy(req + 0x110, ang, sizeof(ang));
-			std::atomic_signal_fence(std::memory_order_seq_cst);
-			*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
-			out->ctrl = ctrl;
-			out->done = 1;
-		});
-		for (int i = 0; posted && i < 20 && out->done.load() == 0; i++) std::this_thread::sleep_for(50ms);
-		const auto ms = [&] { return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()); };
+		bool       posted = false;
+		const auto req    = PostWarp(at, face, &posted);
+		for (int i = 0; posted && i < 100 && req->done.load() == 0; i++) std::this_thread::sleep_for(50ms); // 5 s
 		long long consumed = -1;
-		int       steady   = 0;
-		float     last_y   = 0;
-		for (int i = 0; i < 20 && steady < 3; i++) { // 2 s: applied, there, and settled on the floor
-			std::this_thread::sleep_for(100ms);
-			uint8_t fc = 1;
-			if (consumed < 0 && out->ctrl != 0 && Gr(out->ctrl + 0xfc, &fc, 1) && fc == 0) consumed = ms();
-			if (!Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw)) continue;
-			const float h = std::hypot(xyz[0] - at[0], xyz[2] - at[2]);
-			in            = h <= 1.0f && xyz[1] >= door.box[1] - 1.0f && xyz[1] <= door.box[1] + door.dims[2] + 1.0f;
-			steady        = in && std::fabs(xyz[1] - last_y) < 0.05f ? steady + 1 : 0;
-			last_y        = xyz[1];
-		}
-		std::printf("[bossrush] %s: puesto en la niebla, intento %d: peticion de warp (ChrCtrl +0x100/+0x110/+0xfc) %s, %s; jugador en %.2f %.2f %.2f: %s\n",
+		res                = req->done.load() == 1 ? WatchPlaced(*req, at, xyz, &consumed, 0, t0) : 0;
+		Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw);
+		std::printf("[bossrush] %s: puesto en la niebla, intento %d: peticion de warp (ChrCtrl +0x100/+0x110/+0xfc) %s, %s; pedido %.2f %.2f %.2f, jugador en %.2f %.2f %.2f: %s\n",
 		            kBosses[b].name, attempt,
-		            !posted ? "NO enviada (hilo del juego no listo)" : out->done.load() == 1 ? "escrita" : out->done.load() < 0 ? "NO escrita (sin jugador o cuerpo)" : "NO ejecutada en 1 s",
-		            consumed >= 0 ? ("aplicada por el juego a los " + std::to_string(consumed) + " ms").c_str() : "NO aplicada (+0xfc sigue en 1)", xyz[0], xyz[1], xyz[2],
-		            in ? "DENTRO" : "FUERA (otra colocacion la piso o no se aplico: se pide otra vez)");
+		            !posted ? "NO enviada (hilo del juego no listo)" : req->done.load() == 1 ? "escrita" : req->done.load() < 0 ? "NO escrita (sin jugador o cuerpo)" : "NO ejecutada en 5 s",
+		            consumed >= 0 ? ("aplicada por el juego a los " + std::to_string(consumed) + " ms").c_str() : "NO aplicada (+0xfc sigue en 1)", at[0], at[1], at[2],
+		            xyz[0], xyz[1], xyz[2],
+		            res == 1 ? "QUIETO en el suelo 0.5 s" : res < 0 ? "CAE (por debajo de lo pedido): se pone otra vez" : "FUERA o sin asentarse: se pide otra vez");
 		std::fflush(stdout);
 	}
-	std::printf("[bossrush] %s: puesto en la puerta de niebla (region %d, %.1f x %.1f x %.1f en %.2f %.2f %.2f): jugador en %.2f %.2f %.2f giro %.2f (mirando al punto %d: %.2f), %s (%d intento(s))\n",
-	            kBosses[b].name, door.region, door.dims[0], door.dims[1], door.dims[2], door.box[0], door.box[1], door.box[2], xyz[0], xyz[1], xyz[2], yaw,
-	            door.region - 4, face, in ? "DENTRO de la region" : "FUERA de la region", attempt - 1);
+	std::printf("[bossrush] %s: puerta de niebla (region %d, %.1f x %.1f x %.1f en %.2f %.2f %.2f, suelo %.2f): jugador en %.2f %.2f %.2f giro %.2f (mirando al punto %d: %.2f), %s (%d intento(s))\n",
+	            kBosses[b].name, door.region, door.dims[0], door.dims[1], door.dims[2], door.box[0], door.box[1], door.box[2], door.floor, xyz[0], xyz[1], xyz[2], yaw,
+	            door.region - 4, face, res == 1 ? "EN LA PUERTA, quieto" : "NO colocado (red de seguridad)", attempt - 1);
 	std::fflush(stdout);
-	return in;
+	return res == 1;
 }
 // (brini) The boss's logic switch: EnableLogic (Lua proxy 0x216bf0 -> FUN_001fa530 -> FUN_00331700(chr, on)) writes bit 0
 // of ChrCtrl (ChrIns +0x38) +0xf0. 1 on, 0 off, -1 unreadable.
@@ -1219,6 +1280,51 @@ bool CrossFog(int b, FaceOut* face) {
 	if (st == 2 && w->by_record && w->by_anim) g_walk_est = std::clamp(walk, 1.0, 6.0); // (the same animation: the next one as long)
 	return w->start > 0.0;
 }
+// (brfalso) The safety net when the player could not be put at the fog door (or fell): back at the arena's start 99x
+// (the point WaitArena saw him standing on), facing the boss, and the boss's logic ON, never left falling.
+// EnableLogic natively: Ghidra (01.007.000) FUN_00331700(chr, on) is all of it: ChrCtrl (chr +0x38) +0xf0 =
+// (+0xf0 & 0xfe) | on (the Lua proxy FUN_001fa530 finds the chr by entity, FUN_00350930, and calls it). Returns true
+// once standing there.
+bool SafeAtStart(int b) {
+	using namespace std::chrono_literals;
+	const Arena& ar = kArenas[b];
+	float        bpos[3] {};
+	int32_t      hp = -1;
+	BossState(b, bpos, &hp);
+	if (hp < 0) std::memcpy(bpos, ar.bp, sizeof(bpos));
+	const float face  = std::atan2(bpos[0] - ar.sp[0], bpos[2] - ar.sp[2]);
+	const float at[3] = {ar.sp[0], ar.sp[1] + 0.3f, ar.sp[2]};
+	float       xyz[3] {}, yaw = 0;
+	int         res = 0, attempt = 0;
+	for (attempt = 1; attempt <= 3 && res != 1; attempt++) {
+		const auto t0     = std::chrono::steady_clock::now();
+		bool       posted = false;
+		const auto req    = PostWarp(at, face, &posted);
+		for (int i = 0; posted && i < 100 && req->done.load() == 0; i++) std::this_thread::sleep_for(50ms);
+		long long consumed = -1;
+		res                = req->done.load() == 1 ? WatchPlaced(*req, at, xyz, &consumed, 0, t0) : 0;
+	}
+	auto ai = std::make_shared<std::atomic<int>>(0);
+	Inv::Post([ai, ent = ar.ent, ent2 = ar.ent2] {
+		int n = 0;
+		for (const int32_t id: {ent, ent2}) {
+			const uint64_t c = id >= 0 ? ChrByEntity(id) : 0, ctrl = c ? Rd64(c + 0x38) : 0;
+			if (ctrl == 0) continue;
+			auto* f = reinterpret_cast<volatile uint8_t*>(ctrl + 0xf0);
+			*f      = static_cast<uint8_t>(*f | 1u); // (FUN_00331700(chr, 1))
+			n++;
+		}
+		*ai = n > 0 ? 1 : -1;
+	});
+	for (int i = 0; i < 50 && ai->load() == 0; i++) std::this_thread::sleep_for(100ms);
+	Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw);
+	std::printf("[bossrush] %s: RED DE SEGURIDAD: jugador al punto %d de la arena (%.2f %.2f %.2f): %s en %.2f %.2f %.2f (%d intento(s)); IA del jefe encendida (FUN_00331700): %s, ahora %d\n",
+	            kBosses[b].name, ar.spawn, ar.sp[0], ar.sp[1], ar.sp[2], res == 1 ? "QUIETO" : "NO asentado", xyz[0], xyz[1], xyz[2], attempt - 1,
+	            ai->load() == 1 ? "SI" : "NO", BossLogic(b));
+	std::fflush(stdout);
+	FaceBoss(b, "red de seguridad");
+	return res == 1;
+}
 void End(const char* why);
 void TravelFail(const Boss& boss, const std::string& why) { // (g_m NOT held) the fog lifts, the reason shown, back home
 	std::printf("[bossrush] %s: NO se pudo llegar al jefe: %s; vuelta a donde estabas\n", boss.name, why.c_str());
@@ -1301,12 +1407,14 @@ void TravelWorker(int b) {
 	if (st != 0 || hp <= 0) return TravelFail(boss, c ? "el jefe ya está muerto en la arena" : "el jefe no está en la arena (entidad " + std::to_string(ar.ent) + ")");
 	// (brini) Every boss: at its fog door, the game's own crossing fired (CrossFog), under the Boss Rush's fog.
 	bool crossed = false;
+	bool safety = false; // (brfalso) the player left at the start 99x with the boss on (SafeAtStart)
 	if (FogOf(b) != nullptr) {
 		const bool at = PutAtFog(b);
 		std::this_thread::sleep_for(300ms);
 		FaceOut faced;
 		crossed = at && CrossFog(b, &faced);
 		if (crossed) FaceBoss(b, "tras cruzar la niebla", &faced); // (brcam) (brsync) its first write on the walk's last frame
+		else if (!at && !allant) safety = true, SafeAtStart(b); // (Allant: his own 10 m placement below)
 	}
 	if (allant && !crossed) { // (bossrush-allant) the lower Nexus is long: the player put 10 m from him, facing him (the warp request)
 		float dx = me[0] - bpos[0], dz = me[2] - bpos[2];
@@ -1341,7 +1449,7 @@ void TravelWorker(int b) {
 	std::printf("[bossrush] %s: combate vigilado (victoria = bandera %u de 0 a 1 + entidad %d muerta + jugador en la arena)\n", boss.name, boss.flag, ar.ent);
 	std::fflush(stdout);
 	std::lock_guard lock(g_m);
-	Say(std::string(I18n::T("Lucha contra: ")) + I18n::T(boss.name) + (!crossed && !allant && FogOf(b) != nullptr ? std::string(" · ") + I18n::T("Atraviesa la niebla para empezar") : std::string()));
+	Say(std::string(I18n::T("Lucha contra: ")) + I18n::T(boss.name) + (!crossed && !safety && !allant && FogOf(b) != nullptr ? std::string(" · ") + I18n::T("Atraviesa la niebla para empezar") : std::string()));
 }
 void TravelNext() { // (g_m held)
 	if (g_queue.empty()) return;
