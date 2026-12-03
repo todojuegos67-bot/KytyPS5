@@ -25,10 +25,45 @@ bool                                  g_hud_on = false;
 std::deque<PS>                        g_results;            // rounds ended, shown one after the other
 std::chrono::steady_clock::time_point g_res_at {};
 bool                                  g_res_on = false;
-std::vector<std::pair<int, int>>      g_items_owed;         // prize items not given yet (id, quantity)
+// (pvp2) The prize of a winner, by the round's kills (the tier) and its best streak (kills in a row without dying: the
+// quantity of the grass x2 each, at most x16, from the server). Ids from the game's own item table (ds-regalos-tabla.inc,
+// read from gameparam.parambnd): stones of the normal path, pure stones (tier 4 'G' 2003..2050) and weapons the
+// player does NOT have (Inv::HeldNow: inventory + storage box, any upgrade of it), of the gifts' tiers 2 (common), 3
+// (rare) and 4 (rare unique: no demon-soul weapons, the table leaves those out). No arrows, catalysts, talismans or
+// shields (an "arma").
+struct Premio {
+	int stone, stone_qty; // 0 none; -1 a random pure stone
+	int weapon_tier;      // 0 none
+};
+constexpr Premio kPremios[6] = {
+    {0, 0, 0},       // 0 kills (the host standing): only souls and grass
+    {2000, 2, 0},    // 1: Shard of Hardstone x2
+    {2001, 2, 0},    // 2: Large Hardstone Shard x2
+    {2002, 2, 2},    // 3: Chunk of Hardstone x2 + a common weapon not owned
+    {-1, 1, 3},      // 4: a pure stone + a rare weapon not owned
+    {-1, 2, 4},      // 5 (all five reds): two pure stones + a rare unique weapon not owned
+};
+struct Owed {
+	char kind; // 'G' goods, 'W' a weapon to pick (id = its tier), 'S' souls (only a card)
+	int  id, qty, rarity; // rarity 0 common, 1 rare, 2 legendary (the card's border)
+};
+std::vector<Owed>                     g_items_owed;         // prize items not given yet
 bool                                  g_item_busy = false;
 std::chrono::steady_clock::time_point g_item_retry {};
 constexpr float                       kResLen = 11.0f;      // the final screen, seconds
+// (pvp2) The cards: one per prize given, 3.2 s each, in a queue.
+struct Card {
+	std::string name;
+	int         qty;
+	char        kind;
+	int         rarity;
+};
+std::deque<Card>                      g_cards;
+std::chrono::steady_clock::time_point g_card_at {};
+bool                                  g_card_on = false;
+int                                   g_last_streak = 0;
+std::chrono::steady_clock::time_point g_streak_at {};
+constexpr float                       kCardLen = 3.2f;
 
 // The zones the host can reach, as the server's mask (bit i = ds-online-core.inc kZonasPvp[i]).
 int ZoneMask() {
@@ -114,19 +149,63 @@ void Travel(int area, int sect, int spawn, std::string zone) {
 }
 
 // The prize items on the game thread (retried while the game cannot take them). m held.
+// Game thread: a weapon of the tier the player has not got (inventory, storage, any upgrade). 0: none left.
+int PickWeapon(int tier) {
+	std::vector<int> ids;
+	for (const auto& g: kGifts)
+		if (g.tier == tier && g.kind == 'W' && g.unique && g.id < 150000 && !(g.id >= 90000 && g.id < 100000) && Inv::HeldNow(Inv::Kind::Weapon, g.id, true) == 0)
+			ids.push_back(g.id);
+	if (ids.empty() && tier > 2) return PickWeapon(tier - 1); // all of them owned: one of the tier below
+	if (ids.empty()) return 0;
+	static std::mt19937 rng {std::random_device {}()};
+	return ids[std::uniform_int_distribution<size_t>(0, ids.size() - 1)(rng)];
+}
 void GiveItems() {
 	const auto now = std::chrono::steady_clock::now();
 	if (g_items_owed.empty() || g_item_busy || now < g_item_retry || !Inv::Ready()) return;
-	const auto [id, qty] = g_items_owed.front();
-	g_item_busy          = Inv::Post([id = id, qty = qty] {
-        const bool ok = Inv::GiveNow(Inv::Kind::Goods, id, qty);
-        std::printf("[pvp] premio: objeto %d x%d %s\n", id, qty, ok ? "dado" : "rechazado por el juego, se reintenta");
+	const Owed o = g_items_owed.front();
+	g_item_busy  = Inv::Post([o] {
+        Owed        it = o;
+        std::string name;
+        bool        ok = true;
+        if (it.kind == 'W') {
+	        it.id = PickWeapon(o.id);
+	        ok    = it.id != 0 && Inv::GiveNow(Inv::Kind::Weapon, it.id, 1);
+	        if (it.id == 0) std::printf("[pvp] premio: ya tienes todas las armas de ese nivel, sin arma\n");
+        } else if (it.kind == 'G') {
+	        ok = Inv::GiveNow(Inv::Kind::Goods, it.id, it.qty);
+        }
+        if (ok && it.kind != 'S' && !Inv::NameNow(it.kind == 'W' ? Inv::Kind::Weapon : Inv::Kind::Goods, it.id, &name)) name = "#" + std::to_string(it.id);
+        if (it.kind == 'S') name = I18n::T("Almas");
+        std::printf("[pvp] premio: %c %d x%d %s\n", it.kind, it.id, it.qty, ok ? "dado" : "rechazado por el juego, se reintenta");
         std::fflush(stdout);
         std::lock_guard lock(m);
         g_item_busy = false;
-        if (ok && !g_items_owed.empty()) g_items_owed.erase(g_items_owed.begin());
-        else if (!ok) g_item_retry = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        if (ok || (it.kind == 'W' && it.id == 0)) {
+	        if (!g_items_owed.empty()) g_items_owed.erase(g_items_owed.begin());
+	        if (ok) g_cards.push_back({name, it.qty, it.kind == 'S' ? 'S' : it.kind == 'W' ? 'W' : 'G', it.rarity});
+        } else {
+	        g_item_retry = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        }
     });
+}
+// The whole prize of a winner (m held).
+void OwePrize(int kills, int souls, int grass, int grass_qty) {
+	const Premio& p = kPremios[std::clamp(kills, 0, 5)];
+	if (souls > 0) g_items_owed.push_back({'S', 0, souls, 0});
+	if (grass > 0 && grass_qty > 0) g_items_owed.push_back({'G', grass, grass_qty, grass_qty >= 8 ? 1 : 0});
+	if (p.stone != 0) {
+		int id = p.stone;
+		if (id < 0) { // a pure stone, at random
+			std::vector<int> pure;
+			for (const auto& g: kGifts)
+				if (g.tier == 4 && g.kind == 'G' && g.id >= 2003 && g.id <= 2050) pure.push_back(g.id);
+			static std::mt19937 rng {std::random_device {}()};
+			id = pure.empty() ? 2003 : pure[std::uniform_int_distribution<size_t>(0, pure.size() - 1)(rng)];
+		}
+		g_items_owed.push_back({'G', id, p.stone_qty, p.stone < 0 ? 2 : 1});
+	}
+	if (p.weapon_tier > 0) g_items_owed.push_back({'W', p.weapon_tier, 1, p.weapon_tier >= 4 ? 2 : p.weapon_tier == 3 ? 2 : 1});
 }
 
 // The Invocar worker, after each answer (Invocar::g_m held). me: my account name.
@@ -149,6 +228,8 @@ void OnState(const PS& in, const std::string& me) {
 		std::printf("[pvp] baja: llevas %d (premio x%d)\n", st.kills, st.qty);
 	}
 	g_last_kills = st.mine ? st.kills : 0;
+	if (st.mine && st.streak > g_last_streak) g_streak_at = g_st_at; // (pvp2) the streak's glow
+	g_last_streak = st.mine ? st.streak : 0;
 	// host: the travel to the scenario (once per sala), the reds to bring
 	if (st.mine && st.i_host && !st.open && !g_traveling && g_travel_for != st.zone + "|" + st.host) {
 		g_travel_for = st.zone + "|" + st.host;
@@ -168,7 +249,7 @@ void OnState(const PS& in, const std::string& me) {
 			std::printf("[pvp] resultado (%s, %s): %s %d bajas%s\n", res.res_zone.c_str(), res.res_why.c_str(), r.name.c_str(), r.kills,
 			            r.winner ? " GANA" : "");
 			if (r.name == me && r.winner) {
-				if (r.item_id > 0 && r.qty > 0) g_items_owed.push_back({r.item_id, r.qty});
+				OwePrize(r.kills, r.souls, r.item_id, r.qty); // (pvp2) grass, stones, weapon and a card for each
 				if (r.souls > 0) {
 					std::lock_guard rl(Regalo::g_m);
 					Regalo::g_souls_owed += r.souls;
@@ -189,7 +270,7 @@ void OnState(const PS& in, const std::string& me) {
 
 bool Showing() {
 	std::lock_guard lock(m);
-	return (g_st.mine && (g_st.running || g_st.i_host)) || !g_results.empty() || g_hud_on;
+	return (g_st.mine && (g_st.running || g_st.i_host)) || !g_results.empty() || g_hud_on || !g_cards.empty() || g_card_on;
 }
 
 // A number with a soft glow (the prize when it grows).
@@ -210,6 +291,51 @@ void Draw(float width, float height) {
 	const float tm   = static_cast<float>(Anim::Now());
 	auto*       dl   = ImGui::GetForegroundDrawList();
 	ImFont*     f    = SoulsUi::Text();
+	// ---- (pvp2) the prize cards, one after another (right side, centred in height)
+	if (!g_card_on && !g_cards.empty()) g_card_on = true, g_card_at = now;
+	if (g_card_on) {
+		const float ct = std::chrono::duration<float>(now - g_card_at).count();
+		if (ct > kCardLen) {
+			g_card_on = false;
+			g_cards.pop_front();
+		} else {
+			const Card&        c    = g_cards.front();
+			const DsStyle::Rgb rim  = c.rarity >= 2 ? DsStyle::Rgb {255, 196, 92} : c.rarity == 1 ? DsStyle::Rgb {150, 180, 255} : DsStyle::kBoneDim;
+			const float        a    = SoulsUi::Smooth(0.0f, 0.35f, ct) * (1.0f - SoulsUi::Smooth(kCardLen - 0.5f, kCardLen, ct));
+			const float        flip = SoulsUi::Ease(ct / 0.6f); // it turns in: its width opens like a card turned over
+			const float        cw = std::round(300 * unit), ch = std::round(400 * unit);
+			const float        cx = std::round(width - 60 * unit - cw * 0.5f), cy = std::round(height * 0.5f);
+			const float        hw = std::max(2.0f, cw * 0.5f * flip);
+			const ImVec2       c0 {cx - hw, cy - ch * 0.5f}, c1 {cx + hw, cy + ch * 0.5f};
+			const float        shine = std::exp(-std::max(0.0f, ct - 0.5f) * 2.5f);
+			for (int k = 4; k >= 1; k--) dl->AddRectFilled({c0.x - k * 5 * unit, c0.y - k * 5 * unit}, {c1.x + k * 5 * unit, c1.y + k * 5 * unit}, DsStyle::C(rim, a * 0.04f * (1.0f + shine)), 10 * unit);
+			dl->AddRectFilledMultiColor(c0, c1, DsStyle::C({28, 28, 34}, a * 0.95f), DsStyle::C({28, 28, 34}, a * 0.95f), DsStyle::C(DsStyle::kInk, a * 0.97f), DsStyle::C(DsStyle::kInk, a * 0.97f));
+			dl->AddRect(c0, c1, DsStyle::C(rim, a), 0, 0, std::max(1.0f, 2 * unit));
+			dl->AddRect({c0.x + 7 * unit, c0.y + 7 * unit}, {c1.x - 7 * unit, c1.y - 7 * unit}, DsStyle::C(DsStyle::kGold, a * 0.45f), 0, 0, std::max(1.0f, unit));
+			for (int q = 0; q < 4; q++) DsStyle::Rhombus(dl, {q & 1 ? c1.x : c0.x, q & 2 ? c1.y : c0.y}, 6 * unit, DsStyle::C(rim, a));
+			if (flip > 0.85f) {
+				const float  ia = a * SoulsUi::Smooth(0.85f, 1.0f, flip);
+				const ImVec2 ic {cx, c0.y + ch * 0.36f};
+				for (int k = 3; k >= 1; k--) dl->AddCircleFilled(ic, 34 * unit * (0.7f + 0.35f * k), DsStyle::C(rim, ia * 0.05f * (1.0f + 2.0f * shine)), 32);
+				DsStyle::Medallion(dl, SoulsUi::IconFor(c.kind), ic, 46 * unit, ia, 0.6f + 0.4f * shine, tm, c.kind == 'S' ? 1.0f : 0.0f);
+				const std::string kind = SoulsUi::Caps(I18n::T(c.rarity >= 2 ? "Legendario" : c.rarity == 1 ? "Raro" : "Común"));
+				ImFont*           kf   = SoulsUi::TitleFor(kind);
+				const float       ks   = std::round(14 * unit);
+				const float       kw   = SoulsUi::Heading(nullptr, kf, ks, {0, 0}, kind, 1, std::round(ks * 0.2f));
+				SoulsUi::Heading(dl, kf, ks, {std::round(cx - kw * 0.5f), c0.y + 22 * unit}, kind, ia, std::round(ks * 0.2f), DsStyle::Rgb {255, 240, 210}, rim);
+				const std::string nm = c.name;
+				ImFont*           nf = SoulsUi::TextFor(nm);
+				const float       ns = std::round(22 * unit);
+				const ImVec2      nz = nf->CalcTextSizeA(ns, FLT_MAX, cw - 40 * unit, nm.c_str());
+				SoulsUi::Ink(dl, nf, ns, {std::round(cx - std::min(nz.x, cw - 40 * unit) * 0.5f), c0.y + ch * 0.62f}, DsStyle::C(SoulsUi::kGoldLight, ia), nm, cw - 40 * unit);
+				const std::string q = "x " + std::to_string(c.qty);
+				const ImVec2      qz = f->CalcTextSizeA(ns, FLT_MAX, 0, q.c_str());
+				SoulsUi::Ink(dl, f, ns, {std::round(cx - qz.x * 0.5f), c1.y - 50 * unit}, DsStyle::C(DsStyle::kBone, ia), q);
+				if (shine > 0.05f) dl->AddRectFilled(c0, c1, DsStyle::C({255, 245, 220}, a * 0.25f * shine)); // it lights up as it lands
+				SoulsUi::Ash(dl, c0, c1, ia * 0.8f, tm, c.rarity >= 2 ? 18 : 8, unit);
+			}
+		}
+	}
 	// ---- the counter
 	const bool  hud  = g_st.mine && (g_st.running || g_st.i_host) && g_results.empty();
 	if (hud && !g_hud_on) g_hud_on = true, g_hud_at = now;
@@ -220,7 +346,7 @@ void Draw(float width, float height) {
 		const float drop  = (1.0f - SoulsUi::Ease(since / 0.5f)) * 30 * unit;
 		const float el    = std::chrono::duration<float>(now - g_st_at).count();
 		const int   left  = g_st.running ? std::max(0, g_st.left - static_cast<int>(el)) : g_st.left;
-		const float w = std::round(560 * unit), h = std::round(150 * unit);
+		const float w = std::round(560 * unit), h = std::round(180 * unit);
 		const ImVec2 p0 {std::round(width * 0.5f - w * 0.5f), std::round(24 * unit - drop)}, p1 {p0.x + w, p0.y + h};
 		SoulsUi::Panel(dl, p0, p1, unit, a * 0.95f, tm, since);
 		const float pad = 18 * unit;
@@ -244,6 +370,18 @@ void Draw(float width, float height) {
 		SoulsUi::Ink(dl, f, bs, {p0.x + pad, y}, DsStyle::C(DsStyle::kBone, a * 0.9f), l1);
 		y += bs * 1.35f;
 		SoulsUi::Ink(dl, f, bs, {p0.x + pad, y}, DsStyle::C(DsStyle::kBone, a * 0.9f), std::string(I18n::T("Tus bajas: ")) + std::to_string(g_st.kills));
+		{ // (pvp2) the streak: kills in a row without dying, a glow when it grows
+			const float sg = g_streak_at.time_since_epoch().count() != 0 ? std::exp(-std::chrono::duration<float>(now - g_streak_at).count() * 1.2f) : 0.0f;
+			Glow(dl, f, bs, {p0.x + pad + 200 * unit, y}, std::string(I18n::T("Racha")) + " x" + std::to_string(g_st.streak) + "  (" + I18n::T("mejor") + " x" + std::to_string(g_st.best) + ")", sg, a);
+		}
+		y += bs * 1.35f;
+		{
+			const Premio& pr = kPremios[std::clamp(g_st.kills, 0, 5)];
+			std::string   t  = I18n::T("Tramo: ");
+			t += pr.weapon_tier >= 4 ? I18n::T("arma rara única + piedras puras") : pr.weapon_tier == 3 ? I18n::T("arma rara + piedra pura")
+			   : pr.weapon_tier == 2 ? I18n::T("arma común + piedras") : pr.stone != 0 ? I18n::T("piedras de mejora") : I18n::T("solo almas y hierba");
+			SoulsUi::Ink(dl, f, bs * 0.85f, {p0.x + pad, y}, DsStyle::C(DsStyle::kBoneDim, a * 0.9f), t);
+		}
 		y += bs * 1.35f;
 		const float glow = std::exp(-std::chrono::duration<float>(now - g_kill_at).count() * 1.2f);
 		const std::string prize = std::string(I18n::T("Premio: 200 almas + ")) + std::to_string(g_st.qty) + " x " + I18n::T(g_st.item.c_str());
@@ -272,7 +410,7 @@ void Draw(float width, float height) {
 	                     won ? SoulsUi::kGoldLight : SoulsUi::kBloodHi, won ? DsStyle::kGold : SoulsUi::kBlood);
 	if (won) SoulsUi::Ash(dl, {cx - 500 * unit, cy - 120 * unit}, {cx + 500 * unit, cy + 80 * unit}, a, tm, 40, unit);
 	// the ranking
-	const float row = std::round(40 * unit), pw = std::round(820 * unit);
+	const float row = std::round(40 * unit), pw = std::round(1000 * unit);
 	const float ph  = std::round(110 * unit + row * static_cast<float>(r.ranking.size()));
 	const float pa  = a * SoulsUi::Smooth(1.0f, 1.8f, t);
 	const ImVec2 p0 {cx - pw * 0.5f, std::round(cy + 110 * unit + (1.0f - SoulsUi::Ease((t - 1.0f) / 0.8f)) * 24 * unit)}, p1 {p0.x + pw, p0.y + ph};
@@ -282,7 +420,7 @@ void Draw(float width, float height) {
 	SoulsUi::Ink(dl, SoulsUi::TextFor(sub), bs * 0.85f, {p0.x + pad, p0.y + pad}, DsStyle::C(DsStyle::kBoneDim, pa), sub);
 	float y = p0.y + pad + 34 * unit;
 	SoulsUi::Ink(dl, f, bs * 0.8f, {p0.x + pad, y}, DsStyle::C(DsStyle::kGold, pa * 0.9f), I18n::T("Puesto    Jugador"));
-	SoulsUi::Ink(dl, f, bs * 0.8f, {p0.x + pad + 360 * unit, y}, DsStyle::C(DsStyle::kGold, pa * 0.9f), I18n::T("Bajas"));
+	SoulsUi::Ink(dl, f, bs * 0.8f, {p0.x + pad + 360 * unit, y}, DsStyle::C(DsStyle::kGold, pa * 0.9f), I18n::T("Bajas (racha)"));
 	SoulsUi::Ink(dl, f, bs * 0.8f, {p0.x + pad + 450 * unit, y}, DsStyle::C(DsStyle::kGold, pa * 0.9f), I18n::T("Premio"));
 	y += bs * 1.4f;
 	for (size_t i = 0; i < r.ranking.size(); i++) {
@@ -295,8 +433,13 @@ void Draw(float width, float height) {
 		const ImU32 col = e.winner ? DsStyle::C(SoulsUi::kGoldLight, ra) : DsStyle::C(DsStyle::kBone, ra * 0.85f);
 		const std::string who = std::to_string(i + 1) + ".   " + e.name + (e.host ? std::string(" ") + I18n::T("(anfitrión)") : std::string());
 		SoulsUi::Ink(dl, SoulsUi::TextFor(who), bs, {p0.x + pad + 18 * unit, y}, col, who);
-		SoulsUi::Ink(dl, f, bs, {p0.x + pad + 370 * unit, y}, col, std::to_string(e.kills));
-		const std::string pz = e.winner ? std::to_string(e.souls) + " " + I18n::T("almas") + " + " + std::to_string(e.qty) + " x " + I18n::T(e.item.c_str()) : std::string("—");
+		SoulsUi::Ink(dl, f, bs, {p0.x + pad + 370 * unit, y}, col, std::to_string(e.kills) + " (x" + std::to_string(e.best) + ")");
+		std::string pz = e.winner ? std::to_string(e.souls) + " " + I18n::T("almas") + " + " + std::to_string(e.qty) + " x " + I18n::T(e.item.c_str()) : std::string("—");
+		if (e.winner) { // (pvp2) the tier's extras
+			const Premio& pr = kPremios[std::clamp(e.kills, 0, 5)];
+			if (pr.stone != 0) pz += std::string(" + ") + I18n::T(pr.stone < 0 ? "piedra pura" : "piedras");
+			if (pr.weapon_tier > 0) pz += std::string(" + ") + I18n::T(pr.weapon_tier >= 3 ? "arma rara" : "arma");
+		}
 		SoulsUi::Ink(dl, SoulsUi::TextFor(pz), bs * 0.9f, {p0.x + pad + 450 * unit, y + bs * 0.05f}, col, pz);
 		y += row;
 	}

@@ -906,7 +906,7 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 				P.host = S(m, "anfitrion"), P.zone = S(m, "zona"), P.item = S(m, "objeto_nombre");
 				P.i_host = B(m, "soy_anfitrion"), P.open = B(m, "abierta"), P.running = B(m, "en_curso");
 				P.area = I(m, "area"), P.sect = I(m, "sect"), P.spawn = I(m, "spawn"), P.left = I(m, "restante"), P.alive = I(m, "vivos");
-				P.total = I(m, "total"), P.max = I(m, "max"), P.kills = I(m, "bajas"), P.qty = I(m, "cantidad");
+				P.total = I(m, "total"), P.max = I(m, "max"), P.kills = I(m, "bajas"), P.qty = I(m, "cantidad"), P.streak = I(m, "racha"), P.best = I(m, "mejor");
 				if (const J* t = m->Get("traer"); t != nullptr && t->t == J::T::Arr)
 					for (const auto& e: t->a) P.bring.push_back(e.AsStr());
 			}
@@ -915,7 +915,7 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 				P.res_zone = S(r, "zona"), P.res_why = S(r, "motivo");
 				if (const J* c = r->Get("clasificacion"); c != nullptr && c->t == J::T::Arr)
 					for (const auto& e: c->a)
-						P.ranking.push_back({S(&e, "nombre"), S(&e, "objeto_nombre"), I(&e, "bajas"), I(&e, "almas"), I(&e, "objeto"), I(&e, "cantidad"), B(&e, "ganador"), B(&e, "anfitrion")});
+						P.ranking.push_back({S(&e, "nombre"), S(&e, "objeto_nombre"), I(&e, "bajas"), I(&e, "almas"), I(&e, "objeto"), I(&e, "cantidad"), I(&e, "racha"), B(&e, "ganador"), B(&e, "anfitrion")});
 			}
 		}
 		if (const J* v = j.Get("puntos")) state->points = v->AsInt(); // (nivel1)
