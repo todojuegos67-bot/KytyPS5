@@ -395,7 +395,7 @@ struct Valor {
 inline std::unordered_map<uint64_t, Valor>& g_estado = *new std::unordered_map<uint64_t, Valor>;
 inline std::atomic<uint64_t> g_lod_disp {0}, g_lod_inst {0}, g_lod_ns {0}, g_lod_rech {0}, g_cull_completo {0}, g_cull_tibio {0},
     g_cull_super {0};
-thread_local bool t_tibio = false;
+inline thread_local bool t_tibio = false;
 inline void Poner(uint64_t at, uint32_t v) {
 	auto& e = g_estado[at];
 	e.v     = v;
