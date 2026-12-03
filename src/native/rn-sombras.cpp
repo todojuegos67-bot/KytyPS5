@@ -56,6 +56,7 @@ struct Dibujo {
 	uint64_t vbase, ibase;
 	uint32_t vbytes, icount, istart, index32, vs;
 	float    push[16];
+	uint32_t ras_ok, ras_modo, ras_pof[6]; // (12-03: rasterizado de este draw; ver RenderNativo::Rec)
 	// (F2c) PS que descarta (gpu_rn_sombras_ps.frag): ver RenderNativo::Rec
 	uint32_t frag;
 	float    fp[12];
@@ -246,6 +247,8 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	d.istart  = r.istart;
 	d.index32 = r.index32;
 	d.vs      = r.vs;
+	d.ras_ok  = r.ras_ok, d.ras_modo = r.ras_modo;
+	std::memcpy(d.ras_pof, r.ras_pof, sizeof(d.ras_pof));
 	std::memcpy(d.push, r.obj, sizeof(r.obj));
 	std::memcpy(d.push + 12, r.t3, sizeof(r.t3));
 	d.frag = r.frag;
@@ -367,6 +370,7 @@ inline std::condition_variable& g_cv   = *new std::condition_variable;
 inline std::vector<uint32_t>&   g_cola = *new std::vector<uint32_t>;
 inline std::once_flag          g_once;
 inline std::atomic<uint64_t>   g_listas {0}, g_fallos {0}, g_bytes {0}, g_lleno {0};
+inline std::atomic<uint64_t>   g_motivos[6] {}; // (no se pueden: 0 otro/tamano, 1 vertices cero/basura, 2 UV, 3 lectura, 4 rango V#, 5 sin sitio)
 
 [[nodiscard]] inline uint64_t Hash(const Clave& k) {
 	uint64_t h = 0xcbf29ce484222325ull;
@@ -389,6 +393,7 @@ inline void Hilo() {
 		const Clave& k = e.k;
 		const auto   falla = [&](uint32_t m) {
             e.motivo = m;
+            g_motivos[m < 6 ? m : 0].fetch_add(1, std::memory_order_relaxed);
             g_fallos.fetch_add(1, std::memory_order_relaxed);
             e.estado.store(3, std::memory_order_release);
 		};
@@ -401,11 +406,11 @@ inline void Hilo() {
 		const uint64_t a_i = (g_usado + 15u) & ~15ull;
 		if (a_i + ib > Bytes) {
 			g_lleno.fetch_add(1, std::memory_order_relaxed);
-			falla(0);
+			falla(5);
 			continue;
 		}
 		if (!RenderNativo::Lee(k.ibase + uint64_t {k.istart} * isz, g_cpu + a_i, ib)) {
-			falla(0);
+			falla(3);
 			continue;
 		}
 		uint32_t lo = ~0u, hi = 0;
@@ -420,11 +425,11 @@ inline void Hilo() {
 		const uint64_t a_u = (a_v + vb + 15u) & ~15ull;
 		if (lo > hi || uint64_t {hi} * 12u + 12u > uint64_t {k.vbytes} || vb > (16ull << 20u) || a_u + uvb > Bytes) {
 			if (a_u + uvb > Bytes) g_lleno.fetch_add(1, std::memory_order_relaxed);
-			falla(0);
+			falla(a_u + uvb > Bytes ? 5u : 4u);
 			continue;
 		}
 		if (!RenderNativo::Lee(k.vbase + uint64_t {lo} * 12u, g_cpu + a_v, vb)) {
-			falla(0);
+			falla(3);
 			continue;
 		}
 		{ // (vertices a cero = escritos por la GPU; no finitos o > 1e5 = basura: no se dibujan)
@@ -555,10 +560,14 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 				cola = Mallas::g_cola.size();
 			}
 			std::printf("[rn-mallas] cache de mallas (hilo aparte): listas %llu, no se pueden %llu, %.1f de %llu MB usados, sin sitio "
-			            "%llu, en cola %zu\n",
+			            "%llu, en cola %zu | no se pueden por motivo: tamano %llu, vertices a cero/basura %llu, UV %llu, lectura %llu, "
+			            "indices fuera del V# %llu, sin sitio %llu\n",
 			            static_cast<unsigned long long>(Mallas::g_listas.load()), static_cast<unsigned long long>(Mallas::g_fallos.load()),
 			            double(Mallas::g_bytes.load()) / 1e6, static_cast<unsigned long long>(Mallas::Bytes >> 20u),
-			            static_cast<unsigned long long>(Mallas::g_lleno.load()), cola);
+			            static_cast<unsigned long long>(Mallas::g_lleno.load()), cola,
+			            static_cast<unsigned long long>(Mallas::g_motivos[0].load()), static_cast<unsigned long long>(Mallas::g_motivos[1].load()),
+			            static_cast<unsigned long long>(Mallas::g_motivos[2].load()), static_cast<unsigned long long>(Mallas::g_motivos[3].load()),
+			            static_cast<unsigned long long>(Mallas::g_motivos[4].load()), static_cast<unsigned long long>(Mallas::g_motivos[5].load()));
 			std::fflush(stdout);
 		}
 	}
@@ -781,6 +790,42 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	D.vkCmdSetDepthBias(cb, d.bias_constant, d.bias_clamp, d.bias_slope);
 	D.vkCmdSetCullMode(cb, d.cull);
 	D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.face));
+	// (12-03) Rasterizado POR DRAW desde su DCB, como renderDraw.cpp (cull/cara de PA_SU_SC_MODE_CNTL; sesgo: activo si
+	// poly offset delante sin cull delante o detras sin cull detras; constante = offset (formato float) o
+	// ldexp(offset, 24 + neg_num_db_bits) en fijo -KYTY_SHADOW_FIX-; pendiente = escala / 16; clamp). Lo que no este en la
+	// DCB del draw: el estado publicado (arriba).
+	struct Ras {
+		uint32_t cull, face, be;
+		float    bc, bcl, bs;
+		bool     operator==(const Ras&) const = default;
+	};
+	Ras ras_ahora {d.cull, d.face, d.bias_enable, d.bias_constant, d.bias_clamp, d.bias_slope};
+	const auto ras_de = [&](const Dibujo& dr) {
+		Ras x = {d.cull, d.face, d.bias_enable, d.bias_constant, d.bias_clamp, d.bias_slope};
+		const uint32_t m = dr.ras_modo;
+		const bool cf = (m & 1u) != 0, cbk = (m & 2u) != 0;
+		if ((dr.ras_ok & 1u) != 0) {
+			x.cull = (cf ? uint32_t {VK_CULL_MODE_FRONT_BIT} : 0u) | (cbk ? uint32_t {VK_CULL_MODE_BACK_BIT} : 0u);
+			x.face = (m & 4u) != 0 ? uint32_t {VK_FRONT_FACE_CLOCKWISE} : uint32_t {VK_FRONT_FACE_COUNTER_CLOCKWISE};
+			if ((dr.ras_ok & 2u) != 0) {
+				const bool uf = (m >> 11u & 1u) != 0 && !cf, ub = (m >> 12u & 1u) != 0 && !cbk;
+				x.be = uf || ub ? 1u : 0u;
+				if (x.be != 0) {
+					float f[6];
+					std::memcpy(f, dr.ras_pof, sizeof(f));
+					const int8_t neg   = static_cast<int8_t>(dr.ras_pof[0] & 0xffu);
+					const bool   flot  = (dr.ras_pof[0] >> 8u & 1u) != 0;
+					const float  off   = uf ? f[3] : f[5];
+					x.bc  = flot ? off : std::ldexp(off, 24 + neg);
+					x.bcl = f[1];
+					x.bs  = (uf ? f[2] : f[4]) / 16.0f;
+				} else {
+					x.bc = x.bcl = x.bs = 0;
+				}
+			}
+		}
+		return x;
+	};
 	uint32_t hechos = 0, con_ps = 0;
 	uint64_t tex_puestas[4] {~0ull, ~0ull, ~0ull, ~0ull}; // (F2c: vista/muestreador de ruido y alfa empujados)
 	for (size_t k = 0; k < e.dibujos.size(); ++k) {
@@ -829,6 +874,14 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		} else {
 			D.vkCmdBindVertexBuffers(cb, 0, 1, &enl[k].vb, &enl[k].vo);
 			D.vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(dr.push), dr.push);
+		}
+		if (const Ras x = ras_de(dr); !(x == ras_ahora)) {
+			if (x.cull != ras_ahora.cull) D.vkCmdSetCullMode(cb, x.cull);
+			if (x.face != ras_ahora.face) D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(x.face));
+			if (x.be != ras_ahora.be) D.vkCmdSetDepthBiasEnable(cb, x.be);
+			if (x.be != 0 && (x.bc != ras_ahora.bc || x.bcl != ras_ahora.bcl || x.bs != ras_ahora.bs)) D.vkCmdSetDepthBias(cb, x.bc, x.bcl, x.bs);
+			ras_ahora = x;
+			Suma(c, CRasPorDraw);
 		}
 		D.vkCmdBindIndexBuffer(cb, enl[k].ib, enl[k].io, dr.index32 != 0 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 		D.vkCmdDrawIndexed(cb, dr.icount, 1, enl[k].first, enl[k].voff, 0);

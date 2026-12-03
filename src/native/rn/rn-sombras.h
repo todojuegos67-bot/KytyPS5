@@ -227,7 +227,8 @@ enum Cuenta : uint32_t {
 	CTarde,       // (12-03) listas abandonadas: grabarlas pasaba del tope (KYTY_RN_SOMBRAS_TOPE_US, 1000 us)
 	CAmbitoNs,    // (12-03) apertura -> cierre del ambito (el trabajo del propio juego; CGrabNs es solo lo nuestro al cerrar)
 	CApagadas,    // (12-03) instancias no grabadas: su cascada esta apagada (imagen distinta)
-	COtroHilo,    // (12-03) ambito cerrado en otro hilo que el que abrio la lista: no se graba (su pool es de otro hilo)
+	CRasPorDraw,  // (12-03) cambios de rasterizado (cull/cara/sesgo) por draw tomados de su DCB
+		COtroHilo,    // (12-03) ambito cerrado en otro hilo que el que abrio la lista: no se graba (su pool es de otro hilo)
 		CVertCero,    // (12-03) mallas con todos los vertices a cero en la memoria del juego (escritos por la GPU): no se dibujan
 		CNsAntes, CNsMallas, CNsGrabar, // (12-03) grabar al cerrar por partes (ns): hasta el 1er draw, mallas, comandos
 	Cuentas

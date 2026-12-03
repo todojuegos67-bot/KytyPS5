@@ -246,6 +246,11 @@ struct Rec {
 	uint32_t ta[8] {}, sa[4] {}; // T# del alfa ([3]+0x280 / [3]+0x140) y S# (lista PS[5]+0x170)
 	uint64_t uvbase = 0;         // V# de la UV (lista[0]+0x40: buffer_load_format_xy del VS)
 	uint32_t uvstride = 0, uvrecords = 0, uvword3 = 0;
+	// (12-03, log 20261204-000615-013: "nativo mas cerca" con error max 0,006 = sesgo/cara de otro draw) El estado de
+	// rasterizado de ESTE draw si esta en su DCB: PA_SU_SC_MODE_CNTL (cara, cull, poly offset) y PA_SU_POLY_OFFSET_*
+	// (0x2DE..0x2E3: formato, clamp, escala/offset delante y detras). ras_ok: bit 0 modo, bit 1 poly offset.
+	uint32_t ras_ok = 0, ras_modo = 0;
+	uint32_t ras_pof[6] {};
 	// (diagnostico 12-03, log 20261203-092534-604: prog_es/prog_ps DISTINTOS) De donde salio el programa ES / PS: la palabra
 	// de memoria (en la DCB para SET_SH_REG directo, en el bloque del juego para SET_SH_REG_INDIRECT) y su tipo.
 	const uint32_t* es_src = nullptr;
@@ -935,6 +940,16 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 	r.set  = set;
 	r.es_src = s.es_src, r.ps_src = s.ps_src, r.es_kind = s.es_kind, r.ps_kind = s.ps_kind;
 	r.ud_gs0_src = s.ud_gs0_src, r.ud_ps0_src = s.ud_ps0_src;
+	r.ras_ok = 0;
+	if (s.HasCx(P::PA_SU_SC_MODE_CNTL)) r.ras_ok |= 1u, r.ras_modo = s.cx[P::PA_SU_SC_MODE_CNTL];
+	{
+		bool todos = true;
+		for (uint32_t i = 0; i < 6; ++i) todos = todos && s.HasCx(P::PA_SU_POLY_OFFSET_DB_FMT_CNTL + i);
+		if (todos) {
+			r.ras_ok |= 2u;
+			for (uint32_t i = 0; i < 6; ++i) r.ras_pof[i] = s.cx[P::PA_SU_POLY_OFFSET_DB_FMT_CNTL + i];
+		}
+	}
 	r.desc = c.pass < MaxPasses && g_pass_shadow[c.pass] ? Describe(c, packet, len, r) : DNada;
 	if (r.desc != DNada) {
 		g_desc[c.pass][r.desc].fetch_add(1, std::memory_order_relaxed);
