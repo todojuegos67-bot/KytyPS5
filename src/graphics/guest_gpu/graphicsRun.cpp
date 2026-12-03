@@ -64,6 +64,7 @@
 #include "local/ds-sombras-ab.h" // (T43: tiempo de los cubos del sol) // (F5 pase 2, KYTY_NATIVO_PASE_SOMBRAS=2: volcado del VS de sombras)
 #include "local/ds-censo-dcb.h" // (w7, KYTY_CENSO_DCB: [censo-dcb])
 #include "local/gpu-tiempo.h" // (gpu-tiempo)
+#include "local/cola1.h" // (cola1, KYTY_COLA1: que tiene delante el cull)
 #include "local/perfil.h"       // (KYTY_PERFIL)
 #include "local/ds-censo-escena.h" // (F5 pase 3, KYTY_NATIVO_PASE_ESCENA=2: censo por pase)
 #include "local/sombras-cascadas.h" // (sombras-lejanas, KYTY_SOMBRAS_CASCADAS=1: draws y ms por cascada del sol)
@@ -1319,7 +1320,7 @@ void GuestGpu::Enqueue(Submission submission) {
 	if (!PageManager::WatchPolled() && Libs::Graphics::BufferCache::NativeAllOn())
 		submission.sweep_stamp = Libs::Graphics::GpuResourceManager::NativeSweepStamp();
 	// (serie1) KYTY_SERIE1: when the game queued it (the culling's: its passes wait for its label from about now).
-	if (Serie1::Mode() != 0) submission.enqueue_ns = Serie1::NowNs();
+	if (Serie1::Mode() != 0 || Cola1::On()) submission.enqueue_ns = Serie1::NowNs(); // (cola1 tambien)
 	// (KYTY_SPECULATE=4: the graphics queue's, translated ahead from now on.)
 	if (auto* ahead = m_ahead.load(std::memory_order_acquire); ahead != nullptr && submission.queue_id == 0)
 		ahead->Push({submission.serial, submission.commands, submission.reset_processor,
@@ -1820,6 +1821,19 @@ bool GuestGpu::Process(Submission& submission) {
 		return true;
 	}
 	const bool first_slice = !submission.started;
+	// (cola1, KYTY_COLA1=1: solo mide) el trozo, con su tipo; un cull de la cola 0 lleva sus marcas de GPU.
+	const bool cola1_q0 = Cola1::On() && submission.queue_id == 0 && submission.type == SubmissionType::Graphics &&
+	                      submission.constant_commands.empty();
+	if (Cola1::On()) {
+		Cola1::SliceBegin();
+		if (cola1_q0 && first_slice) {
+			submission.cola1_kind = Serie1::Classify(submission.commands);
+			if (submission.cola1_kind == Serie1::Cull)
+				submission.cola1_waits = static_cast<uint16_t>(
+				    std::min<uint32_t>(65535u, Cola1::CountWaits(submission.commands.data(), submission.commands.size())));
+		}
+	}
+	const bool cola1_cull = cola1_q0 && submission.cola1_kind == Serie1::Cull;
 	// (par2, KYTY_PAR2=1/2) Una DCB de la cola 0 en el carril 0 de este hilo: ticket = serial, enviada en orden al
 	// completarse (local/par2.h). Fase 1: identidad (mismos executors, buffer abierto y anillo): misma imagen.
 	Par2::DcbScope par2_dcb(submission.queue_id == 0 && submission.type == SubmissionType::Graphics, first_slice,
@@ -1938,6 +1952,10 @@ bool GuestGpu::Process(Submission& submission) {
 
 	cp.BufferInit();
 	bool complete = true;
+	// (cola1) Marcas de GPU al empezar el cull (en el buffer abierto, carril 0, sin grabadora de especulacion).
+	if (cola1_cull && first_slice && submission.cola1_gpu < 0 && !serie1_lane &&
+	    CommandScheduler::ThreadRecorder() == nullptr && m_renderer.GetCommandScheduler().Active())
+		submission.cola1_gpu = Cola1::GpuBegin(static_cast<VkCommandBuffer>(m_renderer.GetCommandScheduler().Current().Handle()));
 
 	switch (submission.type) {
 		case SubmissionType::Graphics: {
@@ -2073,6 +2091,15 @@ bool GuestGpu::Process(Submission& submission) {
 			if (progressed) {
 				if (complete) {
 					m_renderer.GetGpuResources().EndSubmission();
+				}
+				// (cola1) Marca de GPU al acabar el cull, antes de su envio.
+				if (complete && submission.cola1_gpu >= 0) {
+					if (m_renderer.GetCommandScheduler().Active())
+						Cola1::GpuEnd(submission.cola1_gpu, static_cast<VkCommandBuffer>(m_renderer.GetCommandScheduler().Current().Handle()),
+						              0u); // (su indice en el fotograma se pone abajo, en CullDone)
+					else
+						Cola1::GpuAbandon(submission.cola1_gpu);
+					submission.cola1_gpu = -(submission.cola1_gpu + 2); // (hecho: indice codificado para CullDone)
 				}
 				// (A slice stopped at a wait goes to the GPU at once: what it waits for may need it.)
 				// (serie1: the culling's lane-1 buffer at once too: the game reads its bits next.)
@@ -2245,6 +2272,23 @@ bool GuestGpu::Process(Submission& submission) {
 			cp.PrepareCpuFlip(submission.flip_request_id);
 			break;
 		case SubmissionType::FrameBoundary: EXIT("frame boundary already handled\n");
+	}
+	// (cola1) El trozo, y si el cull acabo: que tenia delante (CPU) y su entrada de GPU con su indice del fotograma.
+	if (Cola1::On()) {
+		const uint8_t cat = submission.queue_id != 0                         ? Cola1::CAcb
+		                    : !cola1_q0                                      ? Cola1::COtro
+		                    : submission.cola1_kind == Serie1::Cull          ? Cola1::CCullOtro
+		                                                                     : Cola1::CDcb;
+		Cola1::SliceEnd(cat, static_cast<uint8_t>(std::min<uint32_t>(submission.queue_id, 255u)), submission.serial,
+		                submission.frame_epoch, cola1_cull, complete);
+		if (cola1_cull && complete) {
+			const uint32_t idx = Cola1::CullDone(submission.serial, submission.frame_epoch, submission.enqueue_ns,
+			                                     submission.cola1_waits);
+			if (submission.cola1_gpu <= -2) Cola1::SetBucket(-submission.cola1_gpu - 2, idx);
+			else if (submission.cola1_gpu >= 0) Cola1::GpuAbandon(submission.cola1_gpu); // (otra ruta: sin marca de fin)
+			submission.cola1_gpu = -1;
+		}
+		Cola1::MaybeReport();
 	}
 	// (serie1) A culling's label is written (translated): the game's wait for it ends; the GPU thread's gap begins.
 	if (serie1_cull && complete) Serie1::NoteLabel(submission.enqueue_ns);
