@@ -1206,7 +1206,23 @@ inline Cola& g_cola = *new Cola;
 }
 inline std::atomic<uint64_t> g_muestreo {0}, g_cola_llena {0}, g_render_ns {0};
 
+// (paso 3i) Lectura de la memoria del juego y "pagina vigilada" para el hilo de la muestra (los pone renderCompute.cpp).
+inline bool (*g_crudo_hilo)(uint64_t at, void* out, uint64_t n) = nullptr;
+inline bool (*g_vig_hilo)(uint64_t at, uint64_t n)              = nullptr;
+inline std::atomic<uint64_t> g_tro_grande_leidos {0}, g_tro_grande_gpu {0};
 inline void Trabajar(Instantanea& ins) {
+	// (paso 3i) Trozos de mas de 1 MiB (hasta 8, como el modo nativo): los lee este hilo, no el del juego al enviar. Log
+	// 20261203-233158: "de mas de 1 MiB" 284 en 284 fotogramas = 1 objeto por fotograma que la muestra nunca calculaba, asi
+	// que su HiZ nunca se media ("objeto sin medir su HiZ" en todos los DCB: 0 DCB limpios).
+	if (!ins.lod && !ins.cascada && ins.trozos_n != 0 && ins.trozos_at >= 0x10000) {
+		std::vector<uint8_t> v(ins.trozos_n);
+		if (g_crudo_hilo != nullptr && (g_vig_hilo == nullptr || !g_vig_hilo(ins.trozos_at, ins.trozos_n)) &&
+		    g_crudo_hilo(ins.trozos_at, v.data(), v.size())) {
+			ins.rangos.emplace_back(ins.trozos_at, std::move(v));
+			g_tro_grande_leidos.fetch_add(1, std::memory_order_relaxed);
+		} else g_tro_grande_gpu.fetch_add(1, std::memory_order_relaxed);
+		ins.trozos_n = 0;
+	}
 	const int64_t t0   = AhoraNs();
 	const auto    leer = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n); };
 	if (ins.lod) {
@@ -2553,8 +2569,12 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 		// -24 (no es precision) al principio de la partida (carga: la malla llega por copias de la GPU y la memoria del
 		// juego tenia la caja vieja). Marcados GPU: no se calcula (contado).
 		const uint64_t n = std::min<uint64_t>(trozos, t[1].Records()) * t[1].Stride();
-		if (n > (uint64_t {1} << 20u)) {
+		if (n > (uint64_t {8} << 20u)) {
 			g_tro_grande.fetch_add(1, std::memory_order_relaxed);
+		} else if (n > (uint64_t {1} << 20u)) { // (paso 3i) los lee el hilo de la muestra
+			g_tro_grande.fetch_add(1, std::memory_order_relaxed);
+			ins.trozos_at = t[1].Base();
+			ins.trozos_n  = n;
 		} else if (n != 0) {
 			std::vector<uint8_t> v(n);
 			if (leer(t[1].Base(), v.data(), n)) ins.rangos.emplace_back(t[1].Base(), std::move(v));
@@ -2799,13 +2819,15 @@ inline void Informe(uint64_t frames) {
 		const uint64_t lo = g_lod_otros.exchange(0, std::memory_order_relaxed), tg = g_tro_gpu.exchange(0, std::memory_order_relaxed),
 		               tgr = g_tro_grande.exchange(0, std::memory_order_relaxed);
 		std::printf("[cull-nativo] LOD nativo (CS 62e514c79526925a, hilo aparte): %llu dispatches (%.1f/fot, %llu instancias), %.3f ms/fot, "
-		            "rechazados %llu, traducidos por la especulacion (perdidos) %llu, de variantes sin replica %llu | trozos escritos por la GPU (no calculados) %llu, de mas de 1 MiB %llu | "
+		            "rechazados %llu, traducidos por la especulacion (perdidos) %llu, de variantes sin replica %llu | trozos escritos por la GPU (no calculados) %llu, de mas de 1 MiB %llu (leidos en el hilo %llu, vigilados %llu) | "
 		            "cull: completos con el LOD nativo %llu, superconjunto %llu (de ellos tibios %llu) | FALTAN de culls completos: por frontera de "
 		            "precision %llu (la GPU anfitriona usa rsq/rcp/fma aproximados: no se puede igualar al bit), REALES %llu\n",
 		            static_cast<unsigned long long>(ld), fot > 0 ? ld / fot : 0.0, static_cast<unsigned long long>(li),
 		            fot > 0 ? lns / 1e6 / fot : 0.0, static_cast<unsigned long long>(lr),
 		            static_cast<unsigned long long>(g_lod_spec.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(lo),
-		            static_cast<unsigned long long>(tg), static_cast<unsigned long long>(tgr), static_cast<unsigned long long>(cc),
+		            static_cast<unsigned long long>(tg), static_cast<unsigned long long>(tgr),
+		            static_cast<unsigned long long>(g_tro_grande_leidos.exchange(0)), static_cast<unsigned long long>(g_tro_grande_gpu.exchange(0)),
+		            static_cast<unsigned long long>(cc),
 		            static_cast<unsigned long long>(cs), static_cast<unsigned long long>(ct), static_cast<unsigned long long>(ff),
 		            static_cast<unsigned long long>(fre));
 	}
