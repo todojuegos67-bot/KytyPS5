@@ -55,6 +55,7 @@
 #include "local/tex-nativa.h"   // (VRAM-FREE) free del motor sobre memoria de texturas
 #include "local/malla-nativa.h"  // (MALLA-NATIVA) KYTY_MALLA_NATIVA: lecturas de CPU de las mallas
 #include "local/unificada-bits.h" // (E2, KYTY_UNIFICADA_BITS)
+#include "local/cull-nativo.h"    // (cull-nativo, KYTY_CULL_NATIVO_VERIFICAR: solo mide)
 #include "local/subida-carga.h"  // (subida-carga) KYTY_SUBIDA_CARGA
 
 #include <algorithm>
@@ -2159,6 +2160,15 @@ uint32_t SettleChunkBitsFix(uint64_t bits_at, uint64_t mask2_at, uint64_t bytes,
 				    Common::GuardedCopy(ver.data(), reinterpret_cast<const void*>(at), bytes) == 0)
 					UnificadaBits::Verificar(at, ver.data(), bytes);
 		}
+	}
+	// (cull-nativo, KYTY_CULL_NATIVO_VERIFICAR) Los bits que la GPU dejo (ya asentados) contra los que calculo la CPU.
+	if (CullNativo::Verificar()) {
+		const auto leer = [](uint64_t at, void* out, uint64_t n) {
+			return !Libs::LibKernel::Memory::ReadFaults(at, n) && Common::GuardedCopy(out, reinterpret_cast<const void*>(at), n) == 0;
+		};
+		CullNativo::Comparar(bits_at, bytes, leer);
+		if (mask2_at != 0) CullNativo::Comparar(mask2_at, bytes, leer);
+		CullNativo::Informe(Copia1::g_frames.load(std::memory_order_relaxed));
 	}
 	CullBits::SettleEnd((flags & Libs::LibKernel::Memory::RaizSettleReadback) != 0, us); // (cull-bits)
 	CullBits::MaybeReport();

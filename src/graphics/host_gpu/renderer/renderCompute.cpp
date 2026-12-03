@@ -1,4 +1,5 @@
 #include "local/niebla2.h" // (KYTY_NIEBLA_FIX2: [niebla2], solo mide)
+#include "local/cull-nativo.h" // (cull-nativo: KYTY_CULL_NATIVO_VERIFICAR, solo mide)
 #include "local/censo-pm4.h" // (r0: the [techo] pm4 executor rows)
 #include "local/skip-shader.h"
 #include "local/vgeo-nativo.h" // (w11, KYTY_NATIVO_VGEO)
@@ -1028,6 +1029,23 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	m_context.GetCommandScheduler().PopPendingOperations();
 	auto& ctx    = buffer.GetRegisters();
 	auto& sh_ctx = buffer.GetShaders();
+	// (cull-nativo, KYTY_CULL_NATIVO_VERIFICAR=1; apagado: una lectura de un bool) El cull del XPR calculado en la CPU sin
+	// GPU (solo con entradas que la GPU no escribio), para compararlo con el de la GPU cuando el juego lo lee.
+	if (CullNativo::Verificar() && Spec::Current() == nullptr) {
+		const auto& cr = sh_ctx.GetCs();
+		if (CullNativo::EsCull(cr.cs_regs.data_addr)) {
+			const uint32_t* sg = cr.cs_user_sgpr.value;
+			ShaderTextureResource hiz;
+			std::memcpy(hiz.fields, sg, 32);
+			uint32_t probe[4] {};
+			CullNativo::NotaHiz(hiz.Base40(), hiz.Base40() != 0 &&
+			                                      !Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(hiz.Base40(), probe, sizeof(probe)));
+			CullNativo::AlTraducir(cr.cs_regs.data_addr, sg, cr.cs_regs.user_sgpr, cr.cs_regs.num_thread_x, thread_group_x,
+			                       thread_group_y, thread_group_z, indirect_args, [](uint64_t at, void* out, uint64_t bytes) {
+				                       return Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(at, out, bytes);
+			                       });
+		}
+	}
 	// (w11, KYTY_NATIVO_VGEO) (w20) Every compute dispatch tries the table way FIRST, before the normal path's prologue
 	// (traces, census and counter scopes, Envio1, SkipShader paint, the null/valid shader checks): the normal path did the
 	// same TableDispatch right after that prologue, so a dispatch the table takes is recorded the same way, ~1.6 us
@@ -1275,6 +1293,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		                  : found->second == value ? LiveCounters::DispatchKeySame
 		                                           : LiveCounters::DispatchKeyChanged);
 	}
+	CullNativo::Aprender(sh_ctx.GetCs().cs_regs.data_addr, program.shader_hash); // (cull-nativo)
 	if (FrameCapture::Active()) {
 		FrameCapture::g_call.cs = program.shader_hash;
 		for (size_t i = 0; i < 3; ++i) FrameCapture::g_call.local[i] = input_info.threads_num[i];
