@@ -1087,6 +1087,8 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/kbm-warp.cpp"
 	"${KYTY_SOURCE_DIR}/local/anti-lag.h"
 	"${KYTY_SOURCE_DIR}/local/anti-lag.cpp"
+	"${KYTY_SOURCE_DIR}/local/cull-hiz.h"
+	"${KYTY_SOURCE_DIR}/local/cull-hiz-stub.cpp"
 	"${KYTY_SOURCE_DIR}/local/xess-sr.cpp"
 	"${KYTY_SOURCE_DIR}/local/fsr4-sr.h"
 	"${KYTY_SOURCE_DIR}/local/fsr4-sr.cpp"
