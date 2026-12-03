@@ -67,7 +67,11 @@ inline std::atomic<bool>    g_cs_ready {false};
 	return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> (64u - CsTableBits));
 }
 
-enum CsCount : uint32_t { DCapt, DIndir, DGrupos, DVerif, DIguales, DDistintos, DPerdidos, DViejos, CsCounts };
+enum CsCount : uint32_t { DCapt, DIndir, DGrupos, DVerif, DIguales, DDistintos, DPerdidos, DViejos, DCiclosRender, DMedidos, CsCounts };
+// (F6d) DCiclosRender / DMedidos: ciclos TSC del manejador del paquete en el hilo de render por dispatch del pase
+// (graphicsRun, alrededor de handler(); CensoTiempo) = lo que el render nativo de ese pase podria quitar.
+inline thread_local const uint32_t* t_rn_paquete = nullptr;
+inline thread_local uint32_t t_rn_pase = 0; // (pase + 1 del dispatch del paquete t_censo_paquete; 0 ninguno)
 // (F6b, log 20261203-092534-604) Los "distintos" de Fog / skinning / partículas (y los de SSAO) salian SOLO en las
 // ventanas sin captura (capturados 0/s, comparados > 0): el registro era de un fotograma anterior en la MISMA direccion
 // de la DCB con las MISMAS palabras (p. ej. ParticleUpdate 0xa92710: por emisor una tabla de 8 / 0x28 / popcount*8 B del
@@ -183,6 +187,15 @@ inline std::atomic<uint32_t> g_cs_ex_n {0};
 inline std::atomic<uint64_t> g_cs_last_ms {0};
 inline uint64_t              g_cs_prev[MaxPasses][CsCounts] {};
 
+[[nodiscard]] inline double CsUs(uint64_t ciclos) {
+	static const double tsc_per_us = [] {
+		const auto     t0 = std::chrono::steady_clock::now();
+		const uint64_t c0 = __rdtsc();
+		while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(20)) {}
+		return static_cast<double>(__rdtsc() - c0) / 20000.0;
+	}();
+	return static_cast<double>(ciclos) / tsc_per_us;
+}
 inline void ReportCs() {
 	const uint64_t now  = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                    std::chrono::steady_clock::now().time_since_epoch())
@@ -205,10 +218,13 @@ inline void ReportCs() {
 		if (d[DCapt] == 0 && d[DVerif] == 0 && d[DPerdidos] == 0) continue;
 		uint32_t progs = 0;
 		for (auto& q: g_cs_prog[p]) progs += q.load(std::memory_order_relaxed) != 0 ? 1u : 0u;
-		std::printf("[render-nativo] %s compute: dispatches capturados %.0f/s (indirectos %.0f/s), grupos %.0f/s, programas CS "
+		std::printf("[render-nativo] %s compute: hilo de render %.3f ms/s (%.2f us/dispatch, %llu medidos) | "
+		            "dispatches capturados %.0f/s (indirectos %.0f/s), grupos %.0f/s, programas CS "
 		            "%u%s | VERIFICAR: comparados %llu, IGUALES %llu, DISTINTOS %llu, perdidos %llu, viejos %llu, sin verificar %lld | "
 		            "distintos por campo (acum.):",
-		            g_pass_name[p], static_cast<double>(d[DCapt]) / secs, static_cast<double>(d[DIndir]) / secs,
+		            g_pass_name[p], CsUs(d[DCiclosRender]) / 1000.0 / secs,
+		            d[DMedidos] ? CsUs(d[DCiclosRender]) / static_cast<double>(d[DMedidos]) : 0.0,
+		            static_cast<unsigned long long>(d[DMedidos]), static_cast<double>(d[DCapt]) / secs, static_cast<double>(d[DIndir]) / secs,
 		            static_cast<double>(d[DGrupos]) / secs, progs,
 		            g_cs_prog_mas[p].load(std::memory_order_relaxed) != 0 ? "+" : "",
 		            static_cast<unsigned long long>(d[DVerif]), static_cast<unsigned long long>(d[DIguales]),
@@ -276,6 +292,8 @@ inline int VerifyDispatch(const uint32_t* packet, uint32_t len, uint64_t cs_addr
 		if ((r.ud_set >> i & 1u) != 0) cmp(KUd, r.ud[i], ud[i], i);
 	g_cs_c[pass][DVerif].fetch_add(1, std::memory_order_relaxed);
 	g_cs_c[pass][diff ? DDistintos : DIguales].fetch_add(1, std::memory_order_relaxed);
+	t_rn_pase = pass + 1u; // (F6d: su tiempo en el hilo de render, CensoTiempo)
+	t_rn_paquete = packet;
 	ReportCs();
 	return got;
 }
@@ -333,6 +351,12 @@ inline void CensoFuera(const uint32_t* packet, uint64_t cs, bool cola_compute, u
 }
 // Tiempo del manejador del paquete (graphicsRun, alrededor de handler()).
 inline void CensoTiempo(const uint32_t* packet, uint64_t ciclos) {
+	if (t_rn_pase != 0 && t_rn_paquete == packet && t_rn_pase <= MaxPasses) { // (F6d: un dispatch de un pase capturado)
+		g_cs_c[t_rn_pase - 1u][DCiclosRender].fetch_add(ciclos, std::memory_order_relaxed);
+		g_cs_c[t_rn_pase - 1u][DMedidos].fetch_add(1, std::memory_order_relaxed);
+	}
+	t_rn_pase    = 0;
+	t_rn_paquete = nullptr;
 	if (t_censo_e != nullptr && t_censo_paquete == packet) {
 		t_censo_e->ciclos.fetch_add(ciclos, std::memory_order_relaxed);
 		t_censo_e->medidos.fetch_add(1, std::memory_order_relaxed);
