@@ -4279,7 +4279,7 @@ static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
 
 // (cull-nativo paso 3) La DCB que envia el juego, vista en su hilo antes de pasarla al render (KYTY_CULL_NATIVO_VERIFICAR
 // o una ventana KYTY_CULL_NATIVO_AB; si no, una lectura de un bool).
-static void CullNativoEnvio(const uint32_t* dcb, uint32_t dw) {
+static void CullNativoEnvio(const uint32_t* dcb, uint32_t dw, int cola = 0) {
 	if (!CullNativo::Verificar()) return;
 	namespace Mem = Libs::LibKernel::Memory;
 	CullNativo::EnEnvio(
@@ -4290,7 +4290,8 @@ static void CullNativoEnvio(const uint32_t* dcb, uint32_t dw) {
 		    // Escritura normal de la CPU en la memoria del juego: la proteccion y el seguimiento del emulador la ven.
 		    std::memcpy(reinterpret_cast<void*>(at), data, n);
 		    return 1;
-	    });
+	    },
+	    cola);
 }
 
 int KYTY_SYSV_ABI AgcDriverSubmitDcb(const Packet* packet) {
@@ -4374,6 +4375,7 @@ static void submit_command_buffer(uint32_t queue, uint32_t* commands, uint32_t s
 		return;
 	}
 
+	CullNativoEnvio(commands, size_in_dwords, queue >= 0x20 && queue < 0x58 ? 1 : 0); // (cull-nativo paso 3c)
 	if (queue >= 0x20 && queue < 0x58) {
 		submit_acb(queue, commands, size_in_dwords);
 	} else {
@@ -4443,6 +4445,7 @@ int KYTY_SYSV_ABI AgcDriverSubmitAcb(uint32_t queue, const Packet* packet) {
 	     reinterpret_cast<uint64_t>(packet->addr), packet->dw_num, packet->flags);
 
 	if (DsCensoDcb::On()) DsCensoDcb::OnSubmitAcb(packet->addr, packet->dw_num); // (w8: ACB por sitio)
+	CullNativoEnvio(packet->addr, packet->dw_num, 1); // (cull-nativo paso 3c: tambien las ACB de compute)
 	submit_acb(queue, packet->addr, packet->dw_num);
 	return OK;
 }
@@ -4464,6 +4467,7 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiAcbs(uint32_t queue, uint32_t* const* acbs
 
 	for (uint32_t i = 0; i < count; i++) {
 		if (DsCensoDcb::On()) DsCensoDcb::OnSubmitAcb(acbs[i], sizes_in_dwords[i]); // (w8)
+		CullNativoEnvio(acbs[i], sizes_in_dwords[i], 1); // (cull-nativo paso 3c)
 		submit_acb(queue, acbs[i], sizes_in_dwords[i]);
 	}
 
