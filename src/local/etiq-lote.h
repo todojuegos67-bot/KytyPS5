@@ -72,7 +72,13 @@ enum Cuenta : uint32_t {
 	EsperasSabidas,  // WAIT_REG_MEM cumplidos con el valor aplazado (sin flush ni espera)
 	SinNada,         // nada en vuelo ni pendiente: escrita al momento (no habia espera)
 	RechSolape,      // solapa un rango sin-acceso pendiente / en vuelo o una pagina vigilada: espera como antes
-	RechOtro,        // otra condicion (especulacion, C5, ...): espera como antes
+	RechOtro,        // (sin uso desde etiq-otros: desglosado abajo)
+	RechEspec,       // especulacion / pase de estado / registro
+	RechParQ,        // KYTY_PAR_QUEUES
+	RechHilo,        // no es el hilo de la GPU o graba en otro hilo
+	RechNativa,      // memoria nativa con KYTY_WRITE_WATCH_MODE poll/sweep (en protect si se aplaza)
+	RechC5,          // solapa una etiqueta C5 pendiente
+	RechOff,         // DeferLabelBehindProtection: sin PROT-LOTE / sin dueno de paginas / tamano
 	Cuentas
 };
 // [lado][cuenta]: lado 1 = encendido en ese momento (ventana B del A/B o KYTY_ETIQ_LOTE=1), 0 = apagado.
@@ -100,15 +106,28 @@ inline void Informe() {
 		const auto   n  = g_espera_n[l].load(std::memory_order_relaxed);
 		const double ms = static_cast<double>(g_espera_ns[l].load(std::memory_order_relaxed)) / 1e6;
 		const auto   e  = g_etiquetas[l].load(std::memory_order_relaxed);
-		std::printf(" %s: etiquetas WRITE_DATA %llu, esperas al hilo aparte en sincronia %llu (%.1f ms, %.2f us por etiqueta), "
-		            "aplazadas %llu, esperas cumplidas sin esperar %llu, sin nada pendiente %llu, rechazos solape %llu otros %llu;",
+		std::printf(" %s: etiquetas WRITE_DATA %llu, esperas al hilo aparte en sincronia %llu (%.1f ms, %.1f us por espera, %.2f us por etiqueta), "
+		            "aplazadas %llu, esperas cumplidas sin esperar %llu, sin nada pendiente %llu, rechazos solape %llu otros %llu "
+		            "(especulacion %llu, par_queues %llu, hilo %llu, nativa %llu, C5 %llu, sin prot-lote %llu);",
 		            l == 0 ? "A" : "B", static_cast<unsigned long long>(e), static_cast<unsigned long long>(n), ms,
-		            e != 0 ? ms * 1000.0 / static_cast<double>(e) : 0.0,
+		            n != 0 ? ms * 1000.0 / static_cast<double>(n) : 0.0, e != 0 ? ms * 1000.0 / static_cast<double>(e) : 0.0,
 		            static_cast<unsigned long long>(g_c[l][Aplazadas].load(std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(g_c[l][EsperasSabidas].load(std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(g_c[l][SinNada].load(std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(g_c[l][RechSolape].load(std::memory_order_relaxed)),
-		            static_cast<unsigned long long>(g_c[l][RechOtro].load(std::memory_order_relaxed)));
+		            static_cast<unsigned long long>(g_c[l][RechOtro].load(std::memory_order_relaxed) +
+		                                            g_c[l][RechEspec].load(std::memory_order_relaxed) +
+		                                            g_c[l][RechParQ].load(std::memory_order_relaxed) +
+		                                            g_c[l][RechHilo].load(std::memory_order_relaxed) +
+		                                            g_c[l][RechNativa].load(std::memory_order_relaxed) +
+		                                            g_c[l][RechC5].load(std::memory_order_relaxed) +
+		                                            g_c[l][RechOff].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_c[l][RechEspec].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_c[l][RechParQ].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_c[l][RechHilo].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_c[l][RechNativa].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_c[l][RechC5].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_c[l][RechOff].load(std::memory_order_relaxed)));
 	}
 	std::printf("\n");
 	std::fflush(stdout);

@@ -2427,7 +2427,10 @@ void PageManager::FlushDeferredProtection() noexcept {
 // (etiq-lote) local/etiq-lote.h. The observation epoch moves as at an async flush: the guest learns nothing until the
 // label lands, after the ranges.
 PageManager::LabelDefer PageManager::DeferLabelBehindProtection(uint64_t at, const void* value, uint32_t size) noexcept {
-	if (NativeMemoryNoReadWatch() || g_native_write_watch) return LabelDefer::Off;
+	// (etiq-otros) Native memory only in KYTY_WRITE_WATCH_MODE=protect: write watchers read-only again (WatchedSpan sees
+	// them by the pages' state, PermsOf), the processor's stores plain memcpy; poll / sweep would take the worker's store
+	// for a game write.
+	if (NativeMemoryNoReadWatch() || (g_native_write_watch && GetWatchMode() != WatchMode::Protect)) return LabelDefer::Off;
 	if (auto* owner = GetReleaseQueue().owner.load(std::memory_order_acquire); owner != nullptr) {
 		uint64_t first = 0, end = 0;
 		if (owner->WatchedSpan(at, size, &first, &end)) return LabelDefer::Overlap;

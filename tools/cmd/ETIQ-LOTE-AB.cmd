@@ -1,6 +1,8 @@
 @echo off
-rem ETIQ-LOTE-AB (12 hilos, 6 min QUIETO en el sitio fijo): el hilo de render deja de esperar al hilo de protecciones en
-rem cada etiqueta WRITE_DATA (~0,4 ms/fot en el perfil 003615). Base sin diagnosticos que inflan + RAM (KYTY_RAM_DIAG, KYTY_CADENA).
+rem ETIQ-LOTE-AB v2 (12 hilos, RAM real, 6 min QUIETO en el sitio fijo): el hilo de render deja de esperar al hilo de
+rem protecciones en cada etiqueta WRITE_DATA (~1000 esperas/s, ~23 ms/s = ~0,39 ms/fot en el log 023426). La v1 no hacia
+rem nada: la memoria nativa (siempre puesta) la rechazaba; ahora se aplaza tambien con memoria nativa en modo protect.
+rem Base sin diagnosticos que inflan + RAM (KYTY_RAM_DIAG, KYTY_CADENA). Pone sim_ram=real y sim_cpu=12 explicitamente.
 rem  - A/B cada 10 s en la misma partida: KYTY_ETIQ_LOTE_AB=1 (B: la etiqueta la escribe el hilo de protecciones) | base (A: como ahora).
 rem  - Resultado en el log: [convar-ab] RESUMEN (ms del render, p99, max: ningun tiron nuevo) y [etiq-lote] (esperas por lado).
 rem  - Sin [bloques-sub]: necesita KYTY_TECHO=1, que enciende relojes por paquete y censos y infla la medida.
@@ -10,19 +12,23 @@ set "A=I:\Demon's Souls PC"
 set "INI=%A%\settings.ini"
 set "EXE=%A%\Demon's Souls.exe"
 findstr /b /c:"extra=" "%INI%" >nul || echo extra=>>"%INI%"
+findstr /b /c:"sim_cpu=" "%INI%" >nul || echo sim_cpu=12>>"%INI%"
+findstr /b /c:"sim_ram=" "%INI%" >nul || echo sim_ram=real>>"%INI%"
 call :limpio
-powershell -NoProfile -Command "$p=$env:INI; (Get-Content -LiteralPath $p) -replace '^extra=.*','extra=KYTY_RAM_DIAG=1;KYTY_CADENA=1;KYTY_CONVAR_AB_SEG=10;KYTY_CONVAR_AB=KYTY_ETIQ_LOTE_AB=1|base' -replace '^sim_cpu=.*','sim_cpu=12' | Set-Content -LiteralPath $p"
+powershell -NoProfile -Command "$p=$env:INI; (Get-Content -LiteralPath $p) -replace '^extra=.*','extra=KYTY_RAM_DIAG=1;KYTY_CADENA=1;KYTY_CONVAR_AB_SEG=10;KYTY_CONVAR_AB=KYTY_ETIQ_LOTE_AB=1|base' -replace '^sim_cpu=.*','sim_cpu=12' -replace '^sim_ram=.*','sim_ram=real' | Set-Content -LiteralPath $p"
 echo Puesto:
-findstr /b /c:"extra=" /c:"sim_cpu=" "%INI%"
-findstr /b /l /c:"extra=KYTY_RAM_DIAG=1;KYTY_CADENA=1;KYTY_CONVAR_AB_SEG=10;KYTY_CONVAR_AB=KYTY_ETIQ_LOTE_AB=1|base" "%INI%" >nul && (echo ACTIVO: prueba ETIQ-LOTE A/B) || (echo NO SE PUDO PONER & pause & exit /b 1)
+findstr /b /c:"extra=" /c:"sim_cpu=" /c:"sim_ram=" "%INI%"
+findstr /b /l /c:"sim_cpu=12" "%INI%" >nul || (echo NO SE PUDO PONER sim_cpu=12 & pause & exit /b 1)
+findstr /b /l /c:"sim_ram=real" "%INI%" >nul || (echo NO SE PUDO PONER sim_ram=real & pause & exit /b 1)
+findstr /b /l /c:"extra=KYTY_RAM_DIAG=1;KYTY_CADENA=1;KYTY_CONVAR_AB_SEG=10;KYTY_CONVAR_AB=KYTY_ETIQ_LOTE_AB=1|base" "%INI%" >nul && (echo ACTIVO: prueba ETIQ-LOTE A/B v2 (12 hilos, RAM real)) || (echo NO SE PUDO PONER & pause & exit /b 1)
 echo.
 echo PRUEBA: cierra Chrome y lo que no uses. Entra al mundo, ve al sitio fijo y quedate QUIETO sin mover la camara 6 minutos.
 echo Luego cierra el juego Y el lanzador.
 start "" explorer "%EXE%"
 call :espera
-powershell -NoProfile -Command "$p=$env:INI; (Get-Content -LiteralPath $p) -replace '^extra=.*','extra=' -replace '^sim_cpu=.*','sim_cpu=12' | Set-Content -LiteralPath $p"
+powershell -NoProfile -Command "$p=$env:INI; (Get-Content -LiteralPath $p) -replace '^extra=.*','extra=' -replace '^sim_cpu=.*','sim_cpu=12' -replace '^sim_ram=.*','sim_ram=real' | Set-Content -LiteralPath $p"
 echo Quitado:
-findstr /b /c:"extra=" /c:"sim_cpu=" "%INI%"
+findstr /b /c:"extra=" /c:"sim_cpu=" /c:"sim_ram=" "%INI%"
 pause
 exit /b 0
 

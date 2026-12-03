@@ -960,6 +960,7 @@ static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
 			// (ww2 / nativo4: the processor wrote it - as at the immediate store below -; the worker stores the bytes.)
 			if (PageManager::WatchPolled() || Libs::Graphics::GpuResourceManager::NativeAllOn())
 				g_processor_labels.Note(reinterpret_cast<uint64_t>(dst), src, size);
+			Spec::NoteHostWrite(reinterpret_cast<uint64_t>(dst), size); // (etiq-otros: as the immediate store below)
 			t_etiq_last = {.at = reinterpret_cast<uint64_t>(dst), .value = 0, .size = size};
 			std::memcpy(&t_etiq_last.value, src, size);
 			EtiqLote::Nota(EtiqLote::Aplazadas);
@@ -967,7 +968,7 @@ static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
 		}
 		EtiqLote::Nota(r == PageManager::LabelDefer::NothingPending ? EtiqLote::SinNada
 		               : r == PageManager::LabelDefer::Overlap      ? EtiqLote::RechSolape
-		                                                            : EtiqLote::RechOtro);
+		                                                            : EtiqLote::RechOff);
 		// (As before: the sync flush - waited - the packet loop passed over, then the store.)
 		PageManager::FlushDeferredProtection();
 	}
@@ -1071,11 +1072,25 @@ static bool EtiqLoteWriteData(const uint32_t* packet, uint32_t remaining_dw, boo
 	const uint64_t dst  = packet[2] | (static_cast<uint64_t>(packet[3]) << 32u);
 	const uint32_t size = one ? 4u : (count - 2) * 4u;
 	if (dst < 0x10000 || (dst & 3u) != 0) return false;
-	if (state_only || speculating || Spec::t_record != nullptr || Spec::Current() != nullptr || ParQueues::On() ||
-	    kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0 || !GuestGpu::IsGpuThread() ||
-	    CommandScheduler::ThreadRecorder() != nullptr || PageManager::NativeWriteWatch() ||
-	    (g_deferred_labels.count.load(std::memory_order_acquire) != 0 && g_deferred_labels.Overlaps(dst, size))) {
-		EtiqLote::Nota(EtiqLote::RechOtro);
+	// (etiq-otros, 12-03) The refusals by motive ([etiq-lote] line). Log 20261203-023426-691: every label of side B was
+	// refused here by the native memory test alone (otros == etiquetas WRITE_DATA, 2 434 345): KYTY_NATIVE_MEMORY=1 is on by
+	// default, but in KYTY_WRITE_WATCH_MODE=protect (KYTY_RAIZ, the user's default) the write watchers protect read-only
+	// again and the processor's own store is a plain memcpy (no TryPrepareHostWrite, no sweep that would take the worker's
+	// store for a game write): the same as without native memory, which this was built for. Poll / sweep modes stay out.
+	EtiqLote::Cuenta motivo = EtiqLote::Cuentas;
+	if (state_only || speculating || Spec::t_record != nullptr || Spec::Current() != nullptr ||
+	    kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0)
+		motivo = EtiqLote::RechEspec;
+	else if (ParQueues::On())
+		motivo = EtiqLote::RechParQ;
+	else if (!GuestGpu::IsGpuThread() || CommandScheduler::ThreadRecorder() != nullptr)
+		motivo = EtiqLote::RechHilo;
+	else if (PageManager::NativeWriteWatch() && !PageManager::WatchProtects())
+		motivo = EtiqLote::RechNativa;
+	else if (g_deferred_labels.count.load(std::memory_order_acquire) != 0 && g_deferred_labels.Overlaps(dst, size))
+		motivo = EtiqLote::RechC5;
+	if (motivo != EtiqLote::Cuentas) {
+		EtiqLote::Nota(motivo);
 		return false;
 	}
 	return true;
