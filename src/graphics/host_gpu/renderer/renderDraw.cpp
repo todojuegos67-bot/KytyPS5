@@ -583,6 +583,7 @@ static ResolvedDynamicState ResolveGraphicsDynamicParams(const Buffer& buffer, b
 	}
 	// (RENDER-NATIVO F3b, KYTY_RN_PREPASO; native/rn/rn-prepaso.h) Lo mismo para la profundidad previa en curso, por variante
 	// (la clave de DB_DEPTH_CONTROL / PA_SU_SC_MODE_CNTL que decide este estado: la misma que calcula el hilo del juego).
+	if constexpr (requires { ctx.GetDepthControl(); ctx.GetModeControl(); }) // (la variante LocalDrawRecording no los tiene: ahi no aplica)
 	if (const uint32_t s = RnPrepaso::g_dyn_target.load(std::memory_order_relaxed); s < RnPrepaso::Slots) {
 		const auto&    dc = ctx.GetDepthControl();
 		const auto&    mc = ctx.GetModeControl();
