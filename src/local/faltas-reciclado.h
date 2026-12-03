@@ -74,16 +74,150 @@ struct Entry {
 inline std::atomic<Entry*> g_table {nullptr};
 inline std::atomic<uint64_t> g_full_lost {0};
 
+// ---- (faltas-envio) KYTY_SIN_FALTAS_ENVIO (por defecto 0 = como antes; 1 encendido; 2 A/B cada 5 s con KYTY_TECHO=1) ----
+// Log 20261203-105318-531 (8cf97bc, KYTY_TECHO=1, Boletaria + Boss Rush): el hilo de envio pierde 7,4 ms/fot (mediana de 64
+// ventanas) en faltas; "escritura" 4,7 ms con 10-13 faltas/fot (~0,4 ms cada una): todo BufferCache::InvalidateMemory ->
+// ReadMemory (lectura/descarte 4,6 ms: espera a la GPU 0,95, copia 0,94, put-in de la ventana de 512 KiB 2,1 ms, turnos).
+// La tabla de arriba (hash de 128 Ki paginas, claves que nunca se borran, 32 sondas) SE LLENA: "tabla llena" 0 hasta la
+// ventana 20 (~100 s) y 287 millones al final ([reservas-frame]: 92 711 paginas de frame a los 60 s, 124 395 a los 120 s,
+// 156 941 a los 180 s: mas que sus 131 072 huecos). Desde ahi (1) ninguna pagina nueva puede quedar muerta: las faltas
+// de escritura en memoria de frame reciclada vuelven a la lectura de vuelta entera (sin lectura: ~3 000-4 000/5 s antes ->
+// 40-700/5 s despues), y (2) cada pagina de cada reserva paga 32 sondas fallidas en el hilo del juego (~1,2 M/s).
+// Ghidra (eboot 01.007.000): las escrituras que fallan son de memoria recien entregada por TaggedFrameAllocator
+// (FUN_00811f60): 0x812046 `mov %rdx,0x10(%rcx)` escribe el nodo {sig, ant, tamano} de la lista libre DENTRO del resto
+// libre del trozo (rcx = resto, rdx = su tamano); 0x9f411f `movl $1,(%rax)` primera palabra de un objeto recien reservado
+// (FUN_00805aa0); 0x90d6b6 `vmovsd %xmm1,(%rcx)` vec3 a un flujo de vertices de frame (+0x258, paso 12 B); '?' = memcpy/
+// memset del emulador llamado por el juego sobre una reserva nueva. La pagina falla "viva" porque su resto (lo que el
+// asignador aun no ha entregado) no esta marcado: muerto de verdad, pero la tabla no lo sabe.
+// Con el interruptor:
+//  (a) Tabla directa (radix: 1 GiB -> 2 MiB -> pagina) en vez del hash: O(1), sin sondas, NUNCA llena (bloques de 2 MiB
+//      de 40 KiB que se crean al reservar en ellos; tope 1024 bloques = 2 GiB de memoria de frame, 40 MiB; pasado el
+//      tope, sin entrada = como antes). Las entradas nunca cambian de pagina: un puntero guardado sigue valiendo.
+//  (b) El resto del trozo del hilo: tras cada reserva, [cursor, cursor + lo que queda) del hueco del hilo (this+0xb8 +
+//      i*0x30, i < 0x14, sin cerrojo: solo lo toca su hilo; el hueco compartido this+0x478 no se mira) es memoria que el
+//      asignador aun no ha entregado en este frame: su contenido anterior esta muerto (misma regla que las reservas:
+//      el juego no vuelve a usar un trozo que la GPU aun escribe). Se marca una vez por trozo (fin del trozo recordado
+//      por hilo). Solo se toma el hueco cuyo cursor es exactamente el fin de ESTA reserva ((dir + bytes + 7) & ~7),
+//      leido dos veces igual. Una escritura de la GPU que llegue despues borra las marcas (como siempre): solo puede
+//      haber MAS lecturas de vuelta, nunca menos sobre bytes vivos.
+// KYTY_SIN_FALTAS_ENVIO_VERIFICAR=1: las marcas del resto se guardan aparte; una escritura de la GPU sobre un granulo
+// marcado como resto y aun no entregado (la GPU escribiendo memoria libre: la regla no se cumple) se cuenta y APAGA (b)
+// para el resto de la partida. Ademas la verificacion de siempre (1 de cada 16 candidatas con la lectura normal).
+inline std::atomic<int>  g_envio_modo {-1};
+inline std::atomic<bool> g_envio_now {false}, g_resto_off {false};
+[[nodiscard]] inline int EnvioModo() noexcept {
+	int m = g_envio_modo.load(std::memory_order_relaxed);
+	if (m >= 0) return m;
+	const char* v = std::getenv("KYTY_SIN_FALTAS_ENVIO");
+	m             = (v != nullptr && v[0] == '1') ? 1 : (v != nullptr && v[0] == '2') ? 2 : 0;
+	g_envio_now.store(m == 1, std::memory_order_relaxed);
+	g_envio_modo.store(m, std::memory_order_relaxed);
+	std::printf("[faltas-envio] KYTY_SIN_FALTAS_ENVIO=%d: %s\n", m,
+	            m == 1   ? "ENCENDIDO: tabla de paginas muertas directa (sin llenarse) + resto del trozo del asignador de frame marcado muerto"
+	            : m == 2 ? "A/B cada 5 s (necesita KYTY_TECHO=1): A = tabla hash de antes, B = tabla directa + resto"
+	                     : "apagado (como antes)");
+	std::fflush(stdout);
+	return m;
+}
+[[nodiscard]] inline bool Verificar() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_SIN_FALTAS_ENVIO_VERIFICAR");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+// La decision de PageDead sale de la tabla directa (B) o del hash (A).
+[[nodiscard]] inline bool UsaRadix() noexcept {
+	const int m = EnvioModo();
+	return m == 1 || (m == 2 && g_envio_now.load(std::memory_order_relaxed));
+}
+
+constexpr uint64_t kRadixL1 = 1024; // GiB de direccion (direcciones < 1 TiB)
+constexpr uint64_t kRadixMaxBloques = 1024;
+struct Bloque {
+	Entry e[512];
+};
+struct BloqueResto { // (VERIFICAR) granulos marcados por el resto y aun no entregados
+	std::atomic<uint64_t> bits[512][8] {};
+};
+struct Nivel2 {
+	std::atomic<Bloque*>      b[512] {};
+	std::atomic<BloqueResto*> r[512] {};
+};
+inline std::atomic<Nivel2*>  g_l1[kRadixL1] {};
+inline std::atomic<uint64_t> g_bloques {0}, g_radix_lleno {0};
+inline std::atomic<uint64_t> g_resto_trozos {0}, g_resto_paginas {0}, g_resto_gpu {0}, g_resto_sin_hueco {0};
+
+[[nodiscard]] inline Nivel2* RadixL2(uint64_t addr, bool create) noexcept {
+	const uint64_t i1 = addr >> 30u;
+	if (i1 >= kRadixL1) return nullptr;
+	Nivel2* l2 = g_l1[i1].load(std::memory_order_acquire);
+	if (l2 != nullptr || !create) return l2;
+	auto* nuevo = new (std::nothrow) Nivel2;
+	if (nuevo == nullptr) return nullptr;
+	if (!g_l1[i1].compare_exchange_strong(l2, nuevo, std::memory_order_acq_rel)) {
+		delete nuevo;
+		return l2;
+	}
+	return nuevo;
+}
+[[nodiscard]] inline Entry* FindRadix(uint64_t page, bool create) noexcept {
+	const uint64_t addr = page << 12u;
+	Nivel2*        l2   = RadixL2(addr, create);
+	if (l2 == nullptr) return nullptr;
+	auto&   slot = l2->b[(addr >> 21u) & 511u];
+	Bloque* b    = slot.load(std::memory_order_acquire);
+	if (b == nullptr) {
+		if (!create) return nullptr;
+		if (g_bloques.load(std::memory_order_relaxed) >= kRadixMaxBloques) {
+			g_radix_lleno.fetch_add(1, std::memory_order_relaxed);
+			return nullptr;
+		}
+		auto* nuevo = new (std::nothrow) Bloque;
+		if (nuevo == nullptr) return nullptr;
+		if (slot.compare_exchange_strong(b, nuevo, std::memory_order_acq_rel)) {
+			g_bloques.fetch_add(1, std::memory_order_relaxed);
+			b = nuevo;
+		} else {
+			delete nuevo;
+		}
+	}
+	return &b->e[page & 511u];
+}
+[[nodiscard]] inline BloqueResto* FindResto(uint64_t page, bool create) noexcept {
+	const uint64_t addr = page << 12u;
+	Nivel2*        l2   = RadixL2(addr, create);
+	if (l2 == nullptr) return nullptr;
+	auto&        slot = l2->r[(addr >> 21u) & 511u];
+	BloqueResto* b    = slot.load(std::memory_order_acquire);
+	if (b != nullptr || !create) return b;
+	auto* nuevo = new (std::nothrow) BloqueResto;
+	if (nuevo == nullptr) return nullptr;
+	if (!slot.compare_exchange_strong(b, nuevo, std::memory_order_acq_rel)) {
+		delete nuevo;
+		return b;
+	}
+	return nuevo;
+}
+
+// Las tablas que se mantienen: bit 0 hash (modo 0 y A/B), bit 1 directa (modos 1 y 2).
+[[nodiscard]] inline bool ConHash() noexcept {
+	return EnvioModo() != 1;
+}
+[[nodiscard]] inline bool ConRadix() noexcept {
+	return EnvioModo() != 0;
+}
+
 [[nodiscard]] inline Entry* Table() noexcept {
 	Entry* t = g_table.load(std::memory_order_acquire);
-	if (t != nullptr || Mode() == 0) return t;
+	if (t != nullptr || Mode() == 0 || !ConHash()) return t;
 	static std::atomic<bool> once {false};
 	if (once.exchange(true)) return g_table.load(std::memory_order_acquire);
 	t = new (std::nothrow) Entry[Slots];
 	g_table.store(t, std::memory_order_release);
 	return t;
 }
-[[nodiscard]] inline Entry* Find(uint64_t page, bool create) noexcept {
+[[nodiscard]] inline Entry* FindHash(uint64_t page, bool create) noexcept {
 	Entry* t = Table();
 	if (t == nullptr) return nullptr;
 	const uint64_t key = page + 1;
@@ -99,6 +233,9 @@ inline std::atomic<uint64_t> g_full_lost {0};
 	if (create) g_full_lost.fetch_add(1, std::memory_order_relaxed);
 	return nullptr;
 }
+[[nodiscard]] inline Entry* Find(uint64_t page, bool create, bool radix) noexcept {
+	return radix ? FindRadix(page, create) : FindHash(page, create);
+}
 
 // Granulos [lo, hi) de la pagina: set o clear.
 inline void Apply(Entry* e, uint64_t lo, uint64_t hi, bool set) noexcept {
@@ -111,15 +248,47 @@ inline void Apply(Entry* e, uint64_t lo, uint64_t hi, bool set) noexcept {
 	}
 }
 
-// OnFrameAllocAfter (hilo del juego): [address, address + bytes) acaba de entregarse.
-inline void Reserved(uint64_t address, uint64_t bytes) noexcept {
-	if (Mode() == 0 || g_off.load(std::memory_order_relaxed) || bytes == 0) return;
+// (VERIFICAR) Granulos [lo, hi) de la pagina en las marcas del resto: set, o clear (entregados) devolviendo si alguno
+// estaba puesto.
+inline bool ApplyResto(BloqueResto* r, uint64_t page, uint64_t lo, uint64_t hi, bool set) noexcept {
+	bool  habia = false;
+	auto& bits  = r->bits[page & 511u];
+	while (lo < hi) {
+		const uint64_t w = lo >> 6u, b = lo & 63u, n = std::min<uint64_t>(64 - b, hi - lo);
+		const uint64_t mask = (n == 64 ? ~uint64_t {0} : ((uint64_t {1} << n) - 1u)) << b;
+		if (set) bits[w].fetch_or(mask, std::memory_order_acq_rel);
+		else if ((bits[w].load(std::memory_order_relaxed) & mask) != 0) habia |= (bits[w].fetch_and(~mask, std::memory_order_acq_rel) & mask) != 0;
+		lo += n;
+	}
+	return habia;
+}
+// (VERIFICAR) Lo entregado deja de ser resto.
+inline void RestoEntregado(uint64_t address, uint64_t bytes) noexcept {
+	const uint64_t lo_g = address >> 3u, hi_g = (address + bytes + 7u) >> 3u;
+	for (uint64_t g = lo_g; g < hi_g;) {
+		const uint64_t page = g >> 9u, end = std::min<uint64_t>(hi_g, (page + 1u) << 9u);
+		if (BloqueResto* r = FindResto(page, false); r != nullptr) (void)ApplyResto(r, page, g & 511u, ((end - 1u) & 511u) + 1u, false);
+		g = end;
+	}
+}
+
+inline void ReservedEn(bool radix, uint64_t address, uint64_t bytes) noexcept {
 	const uint64_t lo_g = (address + 7u) >> 3u, hi_g = (address + bytes) >> 3u; // granulos enteros
 	if (lo_g >= hi_g) return;
 	for (uint64_t g = lo_g; g < hi_g;) {
 		const uint64_t page = g >> 9u, end = std::min<uint64_t>(hi_g, (page + 1u) << 9u);
-		if (Entry* e = Find(page, true); e != nullptr) Apply(e, g & 511u, ((end - 1u) & 511u) + 1u, true);
+		if (Entry* e = Find(page, true, radix); e != nullptr) Apply(e, g & 511u, ((end - 1u) & 511u) + 1u, true);
 		g = end;
+	}
+}
+
+// OnFrameAllocAfter (hilo del juego): [address, address + bytes) acaba de entregarse.
+inline void Reserved(uint64_t address, uint64_t bytes) noexcept {
+	if (Mode() == 0 || g_off.load(std::memory_order_relaxed) || bytes == 0) return;
+	if (ConHash()) ReservedEn(false, address, bytes);
+	if (ConRadix()) {
+		ReservedEn(true, address, bytes);
+		if (Verificar()) RestoEntregado(address, bytes);
 	}
 }
 
@@ -130,22 +299,25 @@ inline void Reserved(uint64_t address, uint64_t bytes) noexcept {
 // Devuelve las paginas que encontro en la cache del hilo (para la medida).
 inline thread_local uint64_t t_ultima_pagina = ~uint64_t {0};
 inline thread_local Entry*   t_ultima_entrada = nullptr;
-inline uint64_t ReservedBarato(uint64_t address, uint64_t bytes) noexcept {
-	if (Mode() == 0 || g_off.load(std::memory_order_relaxed) || bytes == 0) return 0;
+inline thread_local uint64_t t_ultima_pagina_r  = ~uint64_t {0}; // (faltas-envio: la de la tabla directa)
+inline thread_local Entry*   t_ultima_entrada_r = nullptr;
+inline uint64_t ReservedBaratoEn(bool radix, uint64_t address, uint64_t bytes) noexcept {
 	const uint64_t lo_g = (address + 7u) >> 3u, hi_g = (address + bytes) >> 3u; // granulos enteros
 	if (lo_g >= hi_g) return 0;
-	uint64_t aciertos = 0;
+	uint64_t& ultima_pagina  = radix ? t_ultima_pagina_r : t_ultima_pagina;
+	Entry*&   ultima_entrada = radix ? t_ultima_entrada_r : t_ultima_entrada;
+	uint64_t  aciertos       = 0;
 	for (uint64_t g = lo_g; g < hi_g;) {
 		const uint64_t page = g >> 9u, end = std::min<uint64_t>(hi_g, (page + 1u) << 9u);
 		Entry*         e    = nullptr;
-		if (page == t_ultima_pagina && t_ultima_entrada != nullptr) {
-			e = t_ultima_entrada;
+		if (page == ultima_pagina && ultima_entrada != nullptr) {
+			e = ultima_entrada;
 			aciertos++;
 		} else {
-			e = Find(page, true);
+			e = Find(page, true, radix);
 			if (e != nullptr) {
-				t_ultima_pagina  = page;
-				t_ultima_entrada = e;
+				ultima_pagina  = page;
+				ultima_entrada = e;
 			}
 		}
 		if (e != nullptr) {
@@ -166,18 +338,125 @@ inline uint64_t ReservedBarato(uint64_t address, uint64_t bytes) noexcept {
 	}
 	return aciertos;
 }
+inline uint64_t ReservedBarato(uint64_t address, uint64_t bytes) noexcept {
+	if (Mode() == 0 || g_off.load(std::memory_order_relaxed) || bytes == 0) return 0;
+	uint64_t aciertos = 0;
+	if (ConHash()) aciertos += ReservedBaratoEn(false, address, bytes);
+	if (ConRadix()) {
+		aciertos += ReservedBaratoEn(true, address, bytes);
+		if (Verificar()) RestoEntregado(address, bytes);
+	}
+	return aciertos;
+}
+
+// (faltas-envio, b) Tras una reserva de `object` (TaggedFrameAllocator) que devolvio [address, address + bytes): el resto
+// libre del trozo del hilo, marcado muerto en la tabla directa una vez por trozo. Solo con KYTY_SIN_FALTAS_ENVIO.
+// Marcas como ReservedBarato: palabra entera ya a ~0 no se escribe; entera que no, store(~0); en parte, fetch_or.
+inline void SetBarato(Entry* e, uint64_t lo, uint64_t hi) noexcept {
+	while (lo < hi) {
+		const uint64_t w = lo >> 6u, b = lo & 63u, n = std::min<uint64_t>(64 - b, hi - lo);
+		if (n == 64) {
+			if (e->bits[w].load(std::memory_order_relaxed) != ~uint64_t {0}) e->bits[w].store(~uint64_t {0}, std::memory_order_release);
+		} else {
+			const uint64_t mask = ((uint64_t {1} << n) - 1u) << b;
+			if ((e->bits[w].load(std::memory_order_relaxed) & mask) != mask) e->bits[w].fetch_or(mask, std::memory_order_acq_rel);
+		}
+		lo += n;
+	}
+}
+struct RestoMemo {
+	uint64_t hueco = 0, fin = 0;
+};
+inline thread_local RestoMemo t_resto_memo[8];
+inline thread_local uint32_t  t_resto_sig  = 0;
+inline thread_local uint64_t  t_resto_ult  = 0; // ultimo hueco hallado (se mira primero)
+inline void Resto(uint64_t object, uint64_t address, uint64_t bytes) noexcept {
+	if (!ConRadix() || Mode() == 0 || g_off.load(std::memory_order_relaxed) || g_resto_off.load(std::memory_order_relaxed)) return;
+	if (object < 0x10000 || address < 0x10000 || bytes == 0) return;
+	const uint64_t cursor = (address + 7u + bytes) & ~uint64_t {7};
+	uint64_t       hueco = 0, queda = 0;
+	// El hueco del hilo: this+0xb8 + i*0x30, i < 0x14 (Ghidra FUN_00811f60: [+0] cursor, [+8] lo que queda). Su cursor tiene
+	// que ser el fin de esta reserva; lo que queda, leido dos veces igual (el hueco compartido this+0x478 no se mira).
+	const auto probar = [&](uint64_t h) noexcept {
+		const auto*    s  = reinterpret_cast<const volatile uint64_t*>(h);
+		const uint64_t q1 = s[1];
+		if (s[0] != cursor) return false;
+		const uint64_t q2 = s[1];
+		if (q1 != q2 || q1 < 0x19 || q1 > (uint64_t {64} << 20u)) return true; // (es el hueco, pero nada que marcar)
+		hueco = h;
+		queda = q1;
+		return true;
+	};
+	const uint64_t primero = object + 0xb8, ultimo = object + 0xb8 + 0x13 * 0x30;
+	if (!(t_resto_ult >= primero && t_resto_ult <= ultimo && probar(t_resto_ult))) {
+		for (uint64_t i = 0; i < 0x14; ++i)
+			if (probar(primero + i * 0x30)) {
+				t_resto_ult = primero + i * 0x30;
+				break;
+			}
+	}
+	if (hueco == 0) {
+		g_resto_sin_hueco.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	const uint64_t fin = cursor + queda;
+	for (const auto& m: t_resto_memo)
+		if (m.hueco == hueco && m.fin == fin) return; // (este trozo ya esta marcado)
+	t_resto_memo[t_resto_sig++ & 7u] = {hueco, fin};
+	const uint64_t lo_g = (cursor + 7u) >> 3u, hi_g = fin >> 3u; // granulos enteros
+	if (lo_g >= hi_g) return;
+	const bool verificar = Verificar();
+	uint64_t   paginas   = 0;
+	for (uint64_t g = lo_g; g < hi_g;) {
+		const uint64_t page = g >> 9u, end = std::min<uint64_t>(hi_g, (page + 1u) << 9u);
+		const uint64_t lo = g & 511u, hi = ((end - 1u) & 511u) + 1u;
+		if (verificar)
+			if (BloqueResto* r = FindResto(page, true); r != nullptr) (void)ApplyResto(r, page, lo, hi, true);
+		if (Entry* e = FindRadix(page, true); e != nullptr) SetBarato(e, lo, hi);
+		++paginas;
+		g = end;
+	}
+	g_resto_paginas.fetch_add(paginas, std::memory_order_relaxed);
+	g_resto_trozos.fetch_add(1, std::memory_order_relaxed);
+}
 
 // Escritura de la GPU anotada por el seguimiento (cualquier hilo).
-inline void GpuWrite(uint64_t vaddr, uint64_t size) noexcept {
-	if (g_table.load(std::memory_order_relaxed) == nullptr || size == 0) return;
+inline void GpuWriteEn(bool radix, uint64_t vaddr, uint64_t size) noexcept {
 	const uint64_t lo_g = vaddr >> 3u, hi_g = (vaddr + size + 7u) >> 3u; // granulos tocados
 	for (uint64_t g = lo_g; g < hi_g;) {
 		const uint64_t page = g >> 9u, end = std::min<uint64_t>(hi_g, (page + 1u) << 9u);
-		if (Entry* e = Find(page, false); e != nullptr) {
+		if (Entry* e = Find(page, false, radix); e != nullptr) {
 			Apply(e, g & 511u, ((end - 1u) & 511u) + 1u, false);
 			e->gen.fetch_add(1, std::memory_order_acq_rel);
 		}
 		g = end;
+	}
+}
+inline void GpuWrite(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) return;
+	if (g_table.load(std::memory_order_relaxed) != nullptr) GpuWriteEn(false, vaddr, size);
+	if (g_envio_modo.load(std::memory_order_relaxed) > 0) {
+		GpuWriteEn(true, vaddr, size);
+		// (VERIFICAR) La GPU escribiendo granulos que el resto marco y nadie ha entregado: la regla no se cumple. Las marcas
+		// ya se borraron arriba (seguro); el resto se apaga para el resto de la partida.
+		if (Verificar()) {
+			const uint64_t lo_g = vaddr >> 3u, hi_g = (vaddr + size + 7u) >> 3u;
+			bool           mal  = false;
+			for (uint64_t g = lo_g; g < hi_g;) {
+				const uint64_t page = g >> 9u, end = std::min<uint64_t>(hi_g, (page + 1u) << 9u);
+				if (BloqueResto* r = FindResto(page, false); r != nullptr) mal |= ApplyResto(r, page, g & 511u, ((end - 1u) & 511u) + 1u, false);
+				g = end;
+			}
+			if (mal) {
+				g_resto_gpu.fetch_add(1, std::memory_order_relaxed);
+				if (!g_resto_off.exchange(true)) {
+					std::printf("[faltas-envio] VERIFICAR: la GPU escribio memoria libre del resto de un trozo (0x%llx +0x%llx): resto "
+					            "APAGADO para el resto de la partida (la tabla directa sigue)\n",
+					            static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size));
+					std::fflush(stdout);
+				}
+			}
+		}
 	}
 }
 
@@ -189,7 +468,7 @@ inline std::atomic<uint64_t> g_cand {0}, g_skip {0}, g_verify {0}, g_verify_byte
 }
 // La pagina de `vaddr`: todo lo que la GPU escribio en ella esta reservado de nuevo despues (y la GPU la escribio).
 [[nodiscard]] inline bool PageDead(uint64_t vaddr) noexcept {
-	Entry* e = Find(vaddr >> 12u, false);
+	Entry* e = Find(vaddr >> 12u, false, UsaRadix());
 	if (e == nullptr) return false;
 	if (e->gen.load(std::memory_order_acquire) == 0) {
 		g_partial.fetch_add(1, std::memory_order_relaxed);
@@ -226,6 +505,26 @@ inline void Report(char* out, size_t size) noexcept {
 	              static_cast<unsigned long long>(d[1]), static_cast<unsigned long long>(d[2]), static_cast<unsigned long long>(d[3]),
 	              static_cast<unsigned long long>(d[5]), static_cast<unsigned long long>(d[4]),
 	              static_cast<unsigned long long>(g_full_lost.load()));
+}
+
+// (faltas-envio) Desde TechoFaltas::Report: la tabla directa y el resto, cada 5 s.
+inline void ReportEnvio(char* out, size_t size) noexcept {
+	out[0] = '\0';
+	const int m = g_envio_modo.load(std::memory_order_relaxed);
+	if (m <= 0) return;
+	static uint64_t l[3] {};
+	const uint64_t  v[3] = {g_resto_trozos.load(), g_resto_paginas.load(), g_resto_sin_hueco.load()};
+	uint64_t        d[3];
+	for (int i = 0; i < 3; ++i) d[i] = v[i] - l[i], l[i] = v[i];
+	const uint64_t bloques = g_bloques.load();
+	std::snprintf(out, size,
+	              " | faltas-envio (KYTY_SIN_FALTAS_ENVIO=%d%s): tabla directa %llu bloques de 2 MiB (%.1f MiB de RAM), sin sitio por el tope %llu;"
+	              " resto: trozos marcados %llu, paginas %llu, reservas sin hueco reconocido %llu%s; VERIFICAR %s: GPU sobre memoria libre %llu%s",
+	              m, m == 2 ? (g_envio_now.load() ? ", esta ventana B" : ", esta ventana A") : "", static_cast<unsigned long long>(bloques),
+	              static_cast<double>(bloques) * sizeof(Bloque) / (1024.0 * 1024.0), static_cast<unsigned long long>(g_radix_lleno.load()),
+	              static_cast<unsigned long long>(d[0]), static_cast<unsigned long long>(d[1]), static_cast<unsigned long long>(d[2]),
+	              g_resto_off.load() ? " (APAGADO por VERIFICAR)" : "", Verificar() ? "si" : "no",
+	              static_cast<unsigned long long>(g_resto_gpu.load()), g_table.load() == nullptr ? "; tabla hash sin crear (10 MiB menos)" : "");
 }
 
 } // namespace FaltasReciclado
