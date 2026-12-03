@@ -1068,7 +1068,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			                         // nuestros (la lectura de vuelta es por bytes; se comprueba despues: intactas / PISADAS).
 			                         namespace Mem = Libs::LibKernel::Memory;
 			                         return (Mem::RaizSettleRange(at, bytes, 2u, 2) & (Mem::RaizSettleBusy | Mem::RaizSettlePending)) != 0;
-		                         })) {
+		                         },
+		                         [](uint64_t at, uint64_t bytes) { return Libs::LibKernel::Memory::IsGpuCleanRange(at, bytes); })) {
 			CullNativo::NotaHook(static_cast<uint64_t>(CullNativo::AhoraNs() - cn_t0));
 			return;
 		}
