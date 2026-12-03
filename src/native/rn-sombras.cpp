@@ -16,6 +16,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 namespace RnSombras {
 
@@ -308,6 +311,186 @@ void Diagnostico(uint32_t c, const E& e, const void* cam, const En* enl, const D
 	std::fflush(stdout);
 }
 
+// (12-03, log 20261203-223048-037: +3,7 ms/fot con la lectura de mallas en el hilo del juego) CACHE DE MALLAS en un hilo
+// aparte: el hilo del juego solo BUSCA (sin leer nada); lo que falta lo pide y ese draw se omite este fotograma. El hilo
+// "rn-mallas" lee de la memoria del juego (Lee) indices + vertices [min, max] (+ la UV en float) y los deja en un bufer
+// propio persistente (64 MiB, visible por la CPU, VERTEX|INDEX) para todos los fotogramas siguientes. Lleno: no se anade.
+namespace Mallas {
+struct Clave {
+	uint64_t vbase, ibase, uvbase;
+	uint32_t istart, icount, index32, vbytes, uvstride, uvrecords, uvword3;
+	bool     operator==(const Clave&) const = default;
+};
+struct Entrada {
+	std::atomic<uint64_t> hk {0};     // 0 libre; si no, hash | 1 (se reserva antes de escribir k)
+	std::atomic<uint32_t> estado {0}; // 0 escribiendose, 1 pedida, 2 lista, 3 no se puede
+	Clave                 k {};
+	uint64_t              io = 0, vo = 0, uvo = 0;
+	int32_t               voff = 0;
+	uint32_t              motivo = 0; // (3: 1 vertices a cero/basura, 2 UV ilegible)
+};
+constexpr uint32_t   N = 1u << 15u;
+constexpr uint64_t   Bytes = 64ull << 20u;
+inline Entrada       g_e[N];
+inline VkBuffer      g_buf = VK_NULL_HANDLE;
+inline VmaAllocation g_mem = nullptr;
+inline uint8_t*      g_cpu = nullptr;
+inline uint64_t      g_usado = 0; // (solo el hilo rn-mallas)
+// (nunca se destruyen: el hilo sigue esperando al salir del proceso; destruirlos colgaba la salida)
+inline std::mutex&              g_mx   = *new std::mutex;
+inline std::condition_variable& g_cv   = *new std::condition_variable;
+inline std::vector<uint32_t>&   g_cola = *new std::vector<uint32_t>;
+inline std::once_flag          g_once;
+inline std::atomic<uint64_t>   g_listas {0}, g_fallos {0}, g_bytes {0}, g_lleno {0};
+
+[[nodiscard]] inline uint64_t Hash(const Clave& k) {
+	uint64_t h = 0xcbf29ce484222325ull;
+	const auto m = [&](uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
+	m(k.vbase), m(k.ibase), m(k.uvbase), m(k.istart), m(k.icount), m(k.index32), m(k.uvword3);
+	return h;
+}
+
+inline void Hilo() {
+	std::vector<uint8_t> crudo;
+	for (;;) {
+		uint32_t i = 0;
+		{
+			std::unique_lock lk(g_mx);
+			g_cv.wait(lk, [] { return !g_cola.empty(); });
+			i = g_cola.back();
+			g_cola.pop_back();
+		}
+		Entrada&     e = g_e[i];
+		const Clave& k = e.k;
+		const auto   falla = [&](uint32_t m) {
+            e.motivo = m;
+            g_fallos.fetch_add(1, std::memory_order_relaxed);
+            e.estado.store(3, std::memory_order_release);
+		};
+		const uint32_t isz = k.index32 != 0 ? 4u : 2u;
+		const uint64_t ib  = uint64_t {k.icount} * isz;
+		if (g_cpu == nullptr || k.icount == 0 || k.icount > (1u << 20u)) {
+			falla(0);
+			continue;
+		}
+		const uint64_t a_i = (g_usado + 15u) & ~15ull;
+		if (a_i + ib > Bytes) {
+			g_lleno.fetch_add(1, std::memory_order_relaxed);
+			falla(0);
+			continue;
+		}
+		if (!RenderNativo::Lee(k.ibase + uint64_t {k.istart} * isz, g_cpu + a_i, ib)) {
+			falla(0);
+			continue;
+		}
+		uint32_t lo = ~0u, hi = 0;
+		for (uint32_t j = 0; j < k.icount; ++j) {
+			const uint32_t v = isz == 4u ? reinterpret_cast<const uint32_t*>(g_cpu + a_i)[j]
+			                             : reinterpret_cast<const uint16_t*>(g_cpu + a_i)[j];
+			lo = std::min(lo, v), hi = std::max(hi, v);
+		}
+		const uint64_t vb  = uint64_t {hi - lo + 1u} * 12u;
+		const uint64_t a_v = (a_i + ib + 15u) & ~15ull;
+		const uint64_t uvb = k.uvbase != 0 ? uint64_t {hi - lo + 1u} * 8u : 0u;
+		const uint64_t a_u = (a_v + vb + 15u) & ~15ull;
+		if (lo > hi || uint64_t {hi} * 12u + 12u > uint64_t {k.vbytes} || vb > (16ull << 20u) || a_u + uvb > Bytes) {
+			if (a_u + uvb > Bytes) g_lleno.fetch_add(1, std::memory_order_relaxed);
+			falla(0);
+			continue;
+		}
+		if (!RenderNativo::Lee(k.vbase + uint64_t {lo} * 12u, g_cpu + a_v, vb)) {
+			falla(0);
+			continue;
+		}
+		{ // (vertices a cero = escritos por la GPU; no finitos o > 1e5 = basura: no se dibujan)
+			const auto* q = reinterpret_cast<const uint32_t*>(g_cpu + a_v);
+			const auto* f = reinterpret_cast<const float*>(g_cpu + a_v);
+			bool        cero = true, basura = false;
+			for (uint64_t j = 0; j < vb / 4u; ++j) cero = cero && (q[j] & 0x7fffffffu) == 0, basura = basura || !(std::fabs(f[j]) < 1.0e5f);
+			if (cero || basura) {
+				falla(1);
+				continue;
+			}
+		}
+		if (uvb != 0) {
+			uint32_t eb = 0;
+			if (!UvFormato(k.uvword3, eb) || k.uvstride < eb) {
+				falla(2);
+				continue;
+			}
+			auto*          out   = reinterpret_cast<float*>(g_cpu + a_u);
+			const uint32_t hasta = std::min(hi + 1u, k.uvrecords);
+			std::memset(out, 0, uvb);
+			if (hasta > lo) {
+				crudo.resize(uint64_t {hasta - lo - 1u} * k.uvstride + eb);
+				if (!RenderNativo::Lee(k.uvbase + uint64_t {lo} * k.uvstride, crudo.data(), crudo.size())) {
+					falla(2);
+					continue;
+				}
+				for (uint32_t j = 0; j < hasta - lo; ++j) UvLeer(k.uvword3, crudo.data() + uint64_t {j} * k.uvstride, out[2 * j], out[2 * j + 1]);
+			}
+		}
+		g_usado = a_u + uvb;
+		e.io = a_i, e.vo = a_v, e.uvo = a_u, e.voff = -static_cast<int32_t>(lo);
+		g_listas.fetch_add(1, std::memory_order_relaxed);
+		g_bytes.store(g_usado, std::memory_order_relaxed);
+		e.estado.store(2, std::memory_order_release);
+	}
+}
+
+inline void Iniciar() {
+	std::call_once(g_once, [] {
+		if (RnEnvio::g_dev.allocator == nullptr) return;
+		VkBufferCreateInfo b {};
+		b.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		b.size        = Bytes;
+		b.usage       = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+		b.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		VmaAllocationCreateInfo a {};
+		a.usage = VMA_MEMORY_USAGE_AUTO;
+		a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		VmaAllocationInfo info {};
+		if (vmaCreateBuffer(RnEnvio::g_dev.allocator, &b, &a, &g_buf, &g_mem, &info) != VK_SUCCESS) return;
+		g_cpu = static_cast<uint8_t*>(info.pMappedData);
+		std::thread(Hilo).detach();
+	});
+}
+
+// (hilo del juego) La malla de `k` si ya esta en el bufer; si no, la pide. Sin leer memoria del juego.
+[[nodiscard]] inline const Entrada* Buscar(const Clave& k, bool& pedida) {
+	pedida = false;
+	Iniciar();
+	if (g_cpu == nullptr) return nullptr;
+	const uint64_t h = Hash(k);
+	const uint64_t hk = h | 1u;
+	for (uint32_t n = 0, i = static_cast<uint32_t>(h) & (N - 1u); n < 32; ++n, i = (i + 1u) & (N - 1u)) {
+		Entrada& e = g_e[i];
+		uint64_t c = e.hk.load(std::memory_order_acquire);
+		if (c == 0) {
+			if (!e.hk.compare_exchange_strong(c, hk, std::memory_order_acq_rel)) {
+				if (c != hk) continue;
+			} else {
+				e.k = k;
+				e.estado.store(1, std::memory_order_release);
+				{
+					std::lock_guard lk(g_mx);
+					g_cola.push_back(i);
+				}
+				g_cv.notify_one();
+				pedida = true;
+				return nullptr;
+			}
+		}
+		if (c != hk) continue;
+		// (misma clave: pedida, lista o imposible; e.k solo vale con estado >= 1)
+		const uint32_t st = e.estado.load(std::memory_order_acquire);
+		if (st == 2 && e.k == k) return &e;
+		return nullptr;
+	}
+	return nullptr;
+}
+} // namespace Mallas
+
 // Al cerrarse el ambito: graba la lista (este hilo, su pool) y la asocia a su punto de fin (=1) o a su tramo (=2).
 void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32_t* tras_raro) {
 	if (cap >= RenderNativo::MaxCaps) return;
@@ -325,6 +508,23 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	// (apertura -> cierre) es el trabajo del propio juego y sus esperas: se cuenta aparte (CAmbitoNs). Tope: si grabar
 	// pasa de KYTY_RN_SOMBRAS_TOPE_US (1000 us), la lista se abandona (el PM4 la dibuja como siempre).
 	const uint64_t t_cierre = RnEnvio::AhoraNs();
+	{ // (linea [rn-mallas] cada 10 s)
+		static std::atomic<uint64_t> prox {0};
+		uint64_t p = prox.load(std::memory_order_relaxed);
+		if (t_cierre >= p && prox.compare_exchange_strong(p, t_cierre + 10000000000ull)) {
+			size_t cola = 0;
+			{
+				std::lock_guard lk(Mallas::g_mx);
+				cola = Mallas::g_cola.size();
+			}
+			std::printf("[rn-mallas] cache de mallas (hilo aparte): listas %llu, no se pueden %llu, %.1f de %llu MB usados, sin sitio "
+			            "%llu, en cola %zu\n",
+			            static_cast<unsigned long long>(Mallas::g_listas.load()), static_cast<unsigned long long>(Mallas::g_fallos.load()),
+			            double(Mallas::g_bytes.load()) / 1e6, static_cast<unsigned long long>(Mallas::Bytes >> 20u),
+			            static_cast<unsigned long long>(Mallas::g_lleno.load()), cola);
+			std::fflush(stdout);
+		}
+	}
 	Suma(c, CAmbitoNs, t_cierre - e.t0);
 	static const uint64_t tope_ns = [] {
 		const char* v = std::getenv("KYTY_RN_SOMBRAS_TOPE_US");
@@ -413,85 +613,23 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		uint64_t     uvbase;
 		VkDeviceSize uvo;
 	};
-	std::vector<Subido> subidos;
 	// (12-03, log 20261203-221021-391: "mallas" 2-27 ms por instancia EN EL HILO DEL JUEGO -> fotograma +30 ms y picos de
 	// 300 ms) Leer las mallas de la memoria del juego (Lee) es lo caro: presupuesto por lista de 512 KiB leidos (tambien en
 	// las instancias sin tope) y por draw 16 K indices / 64 KiB de vertices; lo que no quepa se omite (cobertura).
-	uint64_t leidos = 0;
-	constexpr uint64_t PresupuestoLista = 512u << 10u;
 	const auto subir = [&](const Dibujo& dr, Enlace& en) -> bool {
-		for (const auto& u: subidos)
-			if (u.vbase == dr.vbase && u.ibase == dr.ibase && u.istart == dr.istart && u.icount == dr.icount &&
-			    (dr.frag == 0 || u.uvbase == dr.uvbase)) {
-				en.vb = en.ib = u.buf, en.vo = u.vo, en.io = u.io, en.voff = u.voff, en.first = 0;
-				if (dr.frag != 0) en.uvb = u.buf, en.uvo = u.uvo;
-				return true;
-			}
-		const uint32_t isz = dr.index32 != 0 ? 4u : 2u;
-		if (dr.icount == 0 || dr.icount > (16u << 10u)) return false; // (12-03: mas de 16 K indices por draw: no se sube)
-		if (leidos + uint64_t {dr.icount} * 4u > PresupuestoLista) return false;
-		const uint64_t ibytes = uint64_t {dr.icount} * isz;
-		const RnEnvio::Subida si = RnEnvio::Subir(l, ibytes, 16);
-		if (si.cpu == nullptr || !RenderNativo::Lee(dr.ibase + uint64_t {dr.istart} * isz, si.cpu, ibytes)) return false;
-		uint32_t lo = ~0u, hi = 0;
-		for (uint32_t i = 0; i < dr.icount; ++i) {
-			const uint32_t v = isz == 4u ? static_cast<const uint32_t*>(si.cpu)[i] : static_cast<const uint16_t*>(si.cpu)[i];
-			lo = std::min(lo, v), hi = std::max(hi, v);
-		}
-		if (lo > hi || uint64_t {hi} * 12u + 12u > uint64_t {dr.vbytes} || uint64_t {hi - lo + 1u} * 12u > (64ull << 10u) ||
-		    leidos + uint64_t {dr.icount} * 4u + uint64_t {hi - lo + 1u} * 20u > PresupuestoLista)
+		Mallas::Clave k {};
+		k.vbase = dr.vbase, k.ibase = dr.ibase, k.uvbase = dr.frag != 0 ? dr.uvbase : 0, k.istart = dr.istart, k.icount = dr.icount;
+		k.index32 = dr.index32, k.vbytes = dr.vbytes;
+		if (dr.frag != 0) k.uvstride = dr.uvstride, k.uvrecords = dr.uvrecords, k.uvword3 = dr.uvword3;
+		bool                  pedida = false;
+		const Mallas::Entrada* m     = Mallas::Buscar(k, pedida);
+		if (m == nullptr) {
+			if (pedida) Suma(c, CSubidas); // (pedidas al hilo rn-mallas)
 			return false;
-		const uint64_t vbytes = uint64_t {hi - lo + 1u} * 12u;
-		const RnEnvio::Subida sv = RnEnvio::Subir(l, vbytes, 16);
-		if (sv.cpu == nullptr || !RenderNativo::Lee(dr.vbase + uint64_t {lo} * 12u, sv.cpu, vbytes)) return false;
-		// (12-03, log 20261203-212958-644: [rn-sombras-diag] "pos 0 0 0" en las cascadas 1-3) Vertices que la memoria del
-		// juego tiene a cero (los escribio la GPU: el backing de la CPU no los tiene): no se dibujan basura.
-		{
-			// (y log 20261203-214241-693: cascada 3 "pos 2.79e16 5.8e7 ..." = basura: posiciones no finitas o de mas de 1e5 m
-			// en espacio de objeto tampoco se dibujan; daban "nativo mas cerca")
-			const auto* q = static_cast<const uint32_t*>(sv.cpu);
-			const auto* fq = static_cast<const float*>(sv.cpu);
-			bool        todo_cero = true, basura = false;
-			for (uint64_t i = 0; i < vbytes / 4u; ++i) {
-				todo_cero = todo_cero && (q[i] & 0x7fffffffu) == 0;
-				basura    = basura || !(std::fabs(fq[i]) < 1.0e5f);
-			}
-			if (todo_cero || basura) {
-				Suma(c, CVertCero);
-				return false;
-			}
 		}
-		if (sv.bufer != si.bufer) return false;
-		// (F2c) La UV de los mismos vertices [lo, hi], en float (x, y), para el enlace 1.
-		uint64_t uvbytes = 0;
-		VkDeviceSize uvo = 0;
-		if (dr.frag != 0) {
-			uint32_t eb = 0;
-			if (!UvFormato(dr.uvword3, eb) || dr.uvstride < eb) {
-				Suma(c, CSinUv);
-				return false;
-			}
-			const uint32_t n = hi - lo + 1u;
-			uvbytes          = uint64_t {n} * 8u;
-			const RnEnvio::Subida su = RnEnvio::Subir(l, uvbytes, 16);
-			if (su.cpu == nullptr || su.bufer != si.bufer) return false;
-			thread_local std::vector<uint8_t> crudo;
-			const uint32_t hasta = std::min(hi + 1u, dr.uvrecords); // (fuera de rango: 0, como el V#)
-			auto* out = static_cast<float*>(su.cpu);
-			std::memset(out, 0, uvbytes);
-			if (hasta > lo) {
-				crudo.resize(uint64_t {hasta - lo - 1u} * dr.uvstride + eb);
-				if (!RenderNativo::Lee(dr.uvbase + uint64_t {lo} * dr.uvstride, crudo.data(), crudo.size())) return false;
-				for (uint32_t i = 0; i < hasta - lo; ++i) UvLeer(dr.uvword3, crudo.data() + uint64_t {i} * dr.uvstride, out[2 * i], out[2 * i + 1]);
-			}
-			uvo = su.offset;
-		}
-		en.vb = sv.bufer, en.ib = si.bufer, en.vo = sv.offset, en.io = si.offset, en.voff = -static_cast<int32_t>(lo), en.first = 0;
-		if (dr.frag != 0) en.uvb = sv.bufer, en.uvo = uvo;
-		subidos.push_back({dr.vbase, dr.ibase, dr.istart, dr.icount, sv.bufer, sv.offset, si.offset, en.voff, dr.uvbase, uvo});
-		Suma(c, CSubidas);
-		Suma(c, CSubidaBytes, ibytes + vbytes + uvbytes);
-		leidos += ibytes + vbytes + uvbytes;
+		en.vb = en.ib = Mallas::g_buf;
+		en.vo = m->vo, en.io = m->io, en.voff = m->voff, en.first = 0;
+		if (dr.frag != 0) en.uvb = Mallas::g_buf, en.uvo = m->uvo;
 		return true;
 	};
 	std::vector<Enlace> enl(e.dibujos.size());
