@@ -713,11 +713,16 @@ struct Bloque {
 inline std::shared_mutex& g_estado_sm = *new std::shared_mutex;
 inline std::atomic<uint64_t> g_lod_enviados {0}, g_lod_hechos {0};
 inline std::unordered_map<uint64_t, Bloque>& g_bloques = *new std::unordered_map<uint64_t, Bloque>;
+// (paso 3d) Par del LOD (V# s4 = objeto+0x70) -> registro (s8 = objeto+0xe8) del LOD que lo escribe. El cull lee el par en
+// tabla+0 y el registro en s8 (cs_f133d4a008c3259d pc 0xc4/0xd0 y 0xd8); log 20261203-214241: en 6783 culls el par de tabla+0
+// NO es el s4 del LOD de su s8 (otro objeto con el mismo registro): hay que mirar el LOD duenno de CADA bufer.
+inline std::unordered_map<uint64_t, uint64_t>& g_reg_de_par = *new std::unordered_map<uint64_t, uint64_t>;
+inline std::atomic<uint64_t> g_par_ajeno_ok {0};
 // (paso 3c) Por que un objeto esta "frio": volcado de los primeros por ventana.
 inline std::atomic<uint32_t> g_frio_volc {0};
 inline std::atomic<uint64_t> g_frio_sin_bloque {0}, g_frio_par {0}, g_frio_pocas {0}, g_bloque_reinicios {0};
-inline void NotaFrio(uint64_t reg, uint64_t par_cull, const Bloque* bl) {
-	(bl == nullptr ? g_frio_sin_bloque : bl->par != par_cull ? g_frio_par : g_frio_pocas).fetch_add(1, std::memory_order_relaxed);
+inline void NotaFrio(uint64_t reg, uint64_t par_cull, const Bloque* bl, bool par_sin_lod = false) {
+	(bl == nullptr ? g_frio_sin_bloque : par_sin_lod ? g_frio_par : g_frio_pocas).fetch_add(1, std::memory_order_relaxed);
 	if (g_frio_volc.fetch_add(1, std::memory_order_relaxed) < 5)
 		std::printf("[cull-nativo-ab] FRIO: registro 0x%llx (s8 del cull), par 0x%llx (tabla+0) | LOD visto: %s, par del LOD 0x%llx, "
 		            "instancias %u, LOD calculados %u\n",
@@ -794,7 +799,9 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 	if (bl.n != n || bl.par != P.Base()) {
 		bl.primero = static_cast<uint32_t>(g_est.size());
 		bl.n       = n;
+		if (bl.par != 0) g_reg_de_par.erase(bl.par);
 		bl.par     = P.Base();
+		g_reg_de_par[bl.par] = R.Base();
 		g_est.resize(g_est.size() + n);
 		for (uint32_t i = 0; i < n; ++i) {
 			g_por_reg.Poner(R.Base() + uint64_t {i} * R.Stride(), bl.primero + i);
@@ -888,6 +895,7 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 	if (g_est.size() > 2'000'000) { // (tope de memoria: se vuelve a calentar)
 		g_est.clear();
 		g_bloques.clear();
+		g_reg_de_par.clear();
 		g_por_reg.Vaciar();
 		g_por_par.Vaciar();
 	}
@@ -1104,8 +1112,10 @@ inline void Trabajar(Instantanea& ins) {
 	Vs   sal[4];
 	// (v6) Completo: LOD e instancias del estado nativo; si falta alguna o esta tibia, superconjunto como en v4.
 	const auto estado = [&](uint64_t at, void* out, uint64_t n) {
-		if (ins.Leer(at, out, n)) return true;
-		return TomarEstado(at, out, n);
+		// (paso 3d) Primero el estado nativo del LOD: la instantanea de un par/registro que escribe la GPU es vieja
+		// (las 750 FALTAN "LOD [completo]" del log 20261203-214241 leian el par de tabla+0, ajeno a su LOD, de ahi).
+		if (TomarEstado(at, out, n)) return true;
+		return ins.Leer(at, out, n);
 	};
 	t_tibio         = false;
 	int rc          = -1;
@@ -1373,7 +1383,7 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 		if (leer_crudo(ins.trozos_at, v.data(), v.size())) ins.rangos.emplace_back(ins.trozos_at, std::move(v));
 	}
 	const auto    leer = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n); };
-	const auto    estado = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n) || TomarEstado(at, out, n); };
+	const auto    estado = [&](uint64_t at, void* out, uint64_t n) { return TomarEstado(at, out, n) || ins.Leer(at, out, n); };
 	if (ins.cascada) { // (cascadas)
 		if (ins.s8_n != 0) {
 			std::vector<uint8_t> v(ins.s8_n);
@@ -1703,10 +1713,18 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		std::memcpy(reg.f, sgpr + 8, 16);
 		std::shared_lock lock(g_estado_sm);
 		const auto it = g_bloques.find(reg.Base());
-		if (it == g_bloques.end() || it->second.par != t[0].Base() || it->second.actualizaciones < kCaliente) {
-			NotaFrio(reg.Base(), t[0].Base(), it == g_bloques.end() ? nullptr : &it->second);
+		// El par (tabla+0) puede ser de OTRO LOD que el registro (s8): los dos buferes, cada uno con su LOD, calientes.
+		const Bloque* bp = nullptr;
+		if (it != g_bloques.end()) {
+			if (it->second.par == t[0].Base()) bp = &it->second;
+			else if (const auto ip = g_reg_de_par.find(t[0].Base()); ip != g_reg_de_par.end())
+				if (const auto ib = g_bloques.find(ip->second); ib != g_bloques.end() && ib->second.par == t[0].Base()) bp = &ib->second;
+		}
+		if (it == g_bloques.end() || bp == nullptr || it->second.actualizaciones < kCaliente || bp->actualizaciones < kCaliente) {
+			NotaFrio(reg.Base(), t[0].Base(), it == g_bloques.end() ? nullptr : &it->second, it != g_bloques.end() && bp == nullptr);
 			return no(NFrio);
 		}
+		if (bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
 	}
 	Fase(FBloque);
 	ArrancarGrupo(escribir, crudo);
@@ -2061,11 +2079,12 @@ inline void InformeAb(double fot_total) {
 	            static_cast<unsigned long long>(x(g_env.reclamados)), static_cast<unsigned long long>(x(g_env.no_reclamados)),
 	            static_cast<unsigned long long>(x(g_env.saltados)), x(g_env.ns) / 1e6);
 	std::printf("[cull-nativo-ab] envio por partes ms: tablas indirectas %.2f (%llu leidas), lo de la traduccion (LOD/muestra) %.2f, calculo "
-	            "y encolado nativo %.2f | FRIO: sin LOD visto nunca %llu, par distinto %llu, pocas actualizaciones %llu; bloques reiniciados "
-	            "%llu\n",
+	            "y encolado nativo %.2f | FRIO: sin LOD visto nunca %llu, par de tabla+0 sin LOD %llu, pocas actualizaciones %llu; bloques reiniciados "
+	            "%llu; nativos con el par de otro LOD %llu\n",
 	            x(g_env.ns_tablas) / 1e6, static_cast<unsigned long long>(x(g_env.tablas_leidas)), x(g_env.ns_trad) / 1e6,
 	            x(g_env.ns_cons) / 1e6, static_cast<unsigned long long>(x(g_frio_sin_bloque)), static_cast<unsigned long long>(x(g_frio_par)),
-	            static_cast<unsigned long long>(x(g_frio_pocas)), static_cast<unsigned long long>(x(g_bloque_reinicios)));
+	            static_cast<unsigned long long>(x(g_frio_pocas)), static_cast<unsigned long long>(x(g_bloque_reinicios)),
+	            static_cast<unsigned long long>(x(g_par_ajeno_ok)));
 	g_frio_volc.store(0, std::memory_order_relaxed);
 	std::printf("[cull-nativo-ab] cascadas nativas %llu, a la GPU %llu | salidas: por la cache de paginas %llu, comprobadas %llu, en pagina "
 	            "vigilada (a la GPU) %llu%s\n",
