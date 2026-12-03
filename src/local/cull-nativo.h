@@ -127,6 +127,7 @@ struct Resultado {
 	std::vector<float>       det;      // (v9) por trozo, para el volcado: par actual, par anterior, fundido, valor de vista // (v6) con LOD e instancias del LOD nativo: las 4 salidas comparables
 	std::array<uint32_t, 88> cb {};
 	uint32_t                 cb_bytes = 352; // (paso 2d) 284 en las cascadas: comparar solo esos bytes
+	uint64_t                 trozos_base = 0; // (paso 2g) el objeto (su bufer de trozos), para la cuenta de HiZ por objeto
 	std::vector<uint32_t> bits[4];
 	std::vector<uint32_t> hiz;
 };
@@ -318,6 +319,7 @@ template <typename Leer, typename Crudo>
 	r->motivo.assign(uint64_t {grupos} * 32u, 3);
 	r->dpq.assign(uint64_t {grupos} * 64u, 0.0f);
 	r->cb_at    = cbv.Base();
+	r->trozos_base = tro.Base();
 	r->cb       = cb;
 	r->completo = !superconjunto;
 	if (!superconjunto) {
@@ -1078,9 +1080,42 @@ inline void NotaAsentado(uint64_t bits_at, bool lectura, uint64_t us) noexcept {
 	uint64_t m = l.max_us[c].load(std::memory_order_relaxed);
 	while (us > m && !l.max_us[c].compare_exchange_weak(m, us, std::memory_order_relaxed)) {}
 }
-enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NGrandes, NN };
+// (paso 2g) Cuanto quita la HiZ de la GPU en cada objeto (medido en VERIFICAR): sin HiZ la CPU daba +8 % a +77 % de trozos
+// visibles segun la vista (log 20261203-205912-171: SOBRAN con HiZ 50.097 de 103.005), y esos draws de mas los traduce el
+// hilo de render. El modo nativo solo toma objetos donde la HiZ casi no quita nada (<= KYTY_CULL_NATIVO_HIZ_MAX %, 3 por
+// defecto); los demas siguen en la GPU con su HiZ.
+struct HizObj {
+	float    frac = 0.0f; // media movil de (trozos que quita la HiZ / trozos visibles CPU)
+	uint32_t n    = 0;
+};
+inline std::mutex& g_hiz_m = *new std::mutex;
+inline auto&       g_hiz   = *new std::unordered_map<uint64_t, HizObj>;
+[[nodiscard]] inline float HizMax() noexcept {
+	static const float v = [] {
+		const char* e = std::getenv("KYTY_CULL_NATIVO_HIZ_MAX");
+		return e != nullptr ? static_cast<float>(std::atof(e)) / 100.0f : 0.03f;
+	}();
+	return v;
+}
+inline void NotaHizObjeto(uint64_t objeto, uint64_t quita, uint64_t visibles_cpu) {
+	if (objeto == 0 || visibles_cpu == 0) return;
+	const float     f = static_cast<float>(quita) / static_cast<float>(visibles_cpu);
+	std::lock_guard lock(g_hiz_m);
+	if (g_hiz.size() > 65536) g_hiz.clear();
+	auto& o = g_hiz[objeto];
+	o.frac  = o.n == 0 ? f : std::max(f, 0.7f * o.frac + 0.3f * f); // (sube en seguida, baja despacio: conservador)
+	if (o.n < 1000) ++o.n;
+}
+// -1 sin medir; si no, la fraccion.
+[[nodiscard]] inline float HizObjeto(uint64_t objeto) {
+	std::lock_guard lock(g_hiz_m);
+	const auto      it = g_hiz.find(objeto);
+	return it == g_hiz.end() ? -1.0f : it->second.frac;
+}
+enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NGrandes, NHizDesc, NHizMucho, NN };
 inline const char* const kMotNat[NN] = {"ruta B vista", "forma", "tabla", "CB", "trozos escritos por la GPU", "salidas con bytes de la GPU (o put-in)",
-                                        "LOD frio/desconocido", "LOD del hilo aparte atrasado", "muestra de verificacion", "trozos de mas de 8 MiB"};
+                                        "LOD frio/desconocido", "LOD del hilo aparte atrasado", "muestra de verificacion", "trozos de mas de 8 MiB",
+                                        "objeto sin medir su HiZ", "la HiZ quita mucho en el objeto"};
 // (paso 2f) Pagina vigilada por la GPU (Memory::ReadFaults), puesto por renderCompute.cpp.
 inline bool (*g_vigilada)(uint64_t at, uint64_t n) = nullptr;
 // (paso 2f) Una salida PISADA (lo escrito por la CPU cambio antes de que el juego lo leyera) apaga el modo nativo para
@@ -1493,6 +1528,11 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		ins.trozos_n  = n;
 	}
 	Fase(FTrozos);
+	{
+		const float h = HizObjeto(t[1].Base()); // (paso 2g)
+		if (h < 0.0f) return no(NHizDesc);
+		if (h > HizMax()) return no(NHizMucho);
+	}
 	// Las salidas: sin bytes de la GPU (si no, la escritura de la CPU chocaria con lo que la GPU posee ahi).
 	for (int k = 0; k < 4; ++k) {
 		ins.salidas[k] = t[2 + k].Base();
@@ -1918,6 +1958,7 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 		if (otro != 0) std::printf("%llu (salida %d, CB 0x%llx)", static_cast<unsigned long long>(otro), otro_k, static_cast<unsigned long long>(otro_cb));
 		std::printf(" | = el calculo anterior en esta direccion (entradas viejas en la GPU): %s\n", igual_anterior ? "SI" : "no");
 	}
+	if (k == 0 && !r->cascada && r->completo) NotaHizObjeto(r->trozos_base, s_hiz, vc); // (paso 2g)
 	if (r->cascada) {
 		g_casc_cmp.fetch_add(1, std::memory_order_relaxed);
 		g_casc_faltan.fetch_add(falta, std::memory_order_relaxed);
