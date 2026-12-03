@@ -36,7 +36,7 @@ namespace RbCompartida {
 [[nodiscard]] inline bool On() noexcept {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_RB_COMPARTIDA");
-		const bool  r = v != nullptr && v[0] == '1' && v[1] == '\0';
+		const bool  r = v == nullptr || v[0] != '0'; // encendido por defecto (probado 03/12: quito el corte de audio de 613 ms); =0 como antes
 		std::printf("[rb-compartida] KYTY_RB_COMPARTIDA=%d: %s. Linea [rb-compartida] cada 5 s si hubo esperas compartidas.\n",
 		            r ? 1 : 0,
 		            r ? "una lectura de vuelta compartida espera a la GPU ella misma y copia si nadie ha empezado (no espera a otro hilo)"

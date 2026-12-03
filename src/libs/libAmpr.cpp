@@ -1671,7 +1671,7 @@ struct Stats {
 static bool Enabled() {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_AMPR_ASYNC");
-		const bool  on = v != nullptr && v[0] == '1';
+		const bool  on = v == nullptr || v[0] != '0'; // encendido por defecto (probado 03/12: sin las esperas de 30 s, 0 errores); =0 como antes
 		std::printf("[ampr-async] KYTY_AMPR_ASYNC=%d: lecturas del juego (submitCommandBuffer) %s\n", on ? 1 : 0,
 		            on ? "aparte, en 3 hilos de E/S (1 para piezas <= 64 KiB, 2 para el resto); el juego espera su palabra de fin como en la consola"
 		               : "como antes (enteras en el hilo del juego que las pide)");
