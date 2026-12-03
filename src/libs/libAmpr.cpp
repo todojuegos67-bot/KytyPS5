@@ -28,6 +28,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -36,6 +38,7 @@
 #include <memory>
 #include <mutex>
 #include <string_view>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -510,6 +513,7 @@ static int WriteResult(void* result, int32_t execution_result = 0, uint32_t erro
 namespace LibAmpr::Ampr {
 static int ExecuteAprCommandBuffer(uint64_t command_buffer, int32_t* execution_result,
                                    uint32_t* error_offset);
+static bool TrySubmitAprAsync(uint64_t command_buffer, int* result);
 }
 
 namespace LibKernelApr {
@@ -696,6 +700,10 @@ static int KYTY_SYSV_ABI SubmitCommandBuffer(void* command_buffer, uint64_t) {
 		return KernelSyscallResult(LibKernel::KERNEL_ERROR_EINVAL);
 	}
 
+	// (ampr-async, KYTY_AMPR_ASYNC=1) As the console's: queued to the I/O threads, back at once (TrySubmitAprAsync).
+	if (int async_result = OK; LibAmpr::Ampr::TrySubmitAprAsync(reinterpret_cast<uint64_t>(command_buffer), &async_result)) {
+		return KernelSyscallResult(async_result);
+	}
 	int32_t  execution_result = OK;
 	uint32_t error_offset     = 0;
 	return KernelSyscallResult(LibAmpr::Ampr::ExecuteAprCommandBuffer(
@@ -1445,6 +1453,25 @@ static void NoteSceneRead(const std::string& path) {
 	VideoOut::NoteWorldFile(path.c_str());
 }
 
+// The notes a read's file gives (on the thread that submits it): a map's load list (the shader gate's wait and the
+// world gate) and the in-engine cinematics.
+static void NoteReadPath(const std::string& host_path) {
+	NoteSceneRead(host_path);
+	// The game's in-engine cinematics (cinematics/scnNNNNNN_<name>/...): shown as a movie while read.
+	if (host_path.find("cinematics") != std::string::npos) {
+		static thread_local std::string last;
+		const auto slash = host_path.find("scn");
+		const auto scene = slash != std::string::npos ? host_path.substr(slash, host_path.find_first_of("/\\", slash) - slash) : host_path;
+		VideoOut::NoteCinematic(scene != last ? scene.c_str() : nullptr);
+		last = scene;
+	}
+}
+
+// A command buffer's commands, in record order, from its snapshot (TryGetCommandBufferState: a copy taken at submit).
+// `notes`: NoteReadPath for each read here (false: the submitting thread made them, AmprAsync).
+static int ExecuteAprState(const CommandBufferState& state, int32_t* execution_result, uint32_t* error_offset,
+                           bool notes);
+
 static int ExecuteAprCommandBuffer(uint64_t command_buffer, int32_t* execution_result,
                                    uint32_t* error_offset) {
 	if (execution_result == nullptr || error_offset == nullptr) {
@@ -1458,6 +1485,13 @@ static int ExecuteAprCommandBuffer(uint64_t command_buffer, int32_t* execution_r
 	if (!TryGetCommandBufferState(command_buffer, &state)) {
 		return LibKernel::KERNEL_ERROR_EFAULT;
 	}
+	return ExecuteAprState(state, execution_result, error_offset, true);
+}
+
+static int ExecuteAprState(const CommandBufferState& state, int32_t* execution_result, uint32_t* error_offset,
+                           bool notes) {
+	*execution_result = OK;
+	*error_offset     = 0;
 	// The submitting guest thread does the reads (the console's submit returns at once): a slow one stalls that thread.
 	SlowLog::Scope slow([&](double ms) {
 		uint64_t bytes = 0;
@@ -1523,15 +1557,7 @@ static int ExecuteAprCommandBuffer(uint64_t command_buffer, int32_t* execution_r
 					return OK;
 				}
 
-				NoteSceneRead(host_path);
-				// The game's in-engine cinematics (cinematics/scnNNNNNN_<name>/...): shown as a movie while read.
-				if (host_path.find("cinematics") != std::string::npos) {
-					static thread_local std::string last;
-					const auto slash = host_path.find("scn");
-					const auto scene = slash != std::string::npos ? host_path.substr(slash, host_path.find_first_of("/\\", slash) - slash) : host_path;
-					VideoOut::NoteCinematic(scene != last ? scene.c_str() : nullptr);
-					last = scene;
-				}
+				if (notes) NoteReadPath(host_path);
 				uint64_t bytes_read = 0;
 				auto result = ReadHostFileToGuest(host_path, command.file_offset,
 				                                  command.destination, command.size, &bytes_read);
@@ -1545,6 +1571,9 @@ static int ExecuteAprCommandBuffer(uint64_t command_buffer, int32_t* execution_r
 				}
 			} break;
 			case CommandKind::KernelEvent: {
+				// (ampr-async) The reads before it all in memory first, as the console's completion: the copies may be
+				// non-temporal stores (weakly ordered) and the waiting thread is another one.
+				std::atomic_thread_fence(std::memory_order_seq_cst);
 				const auto& command = state.kernel_event_commands[entry.index];
 				const auto  eq      = static_cast<LibKernel::EventQueue::KernelEqueue>(command.eq);
 				auto        result  = LibKernel::EventQueue::KernelTriggerUserEvent(
@@ -1559,6 +1588,8 @@ static int ExecuteAprCommandBuffer(uint64_t command_buffer, int32_t* execution_r
 				}
 			} break;
 			case CommandKind::WriteAddress: {
+				// (ampr-async) As above: the completion word (bpe::File::ReadAsync's mDoneWatcher) after the data.
+				std::atomic_thread_fence(std::memory_order_seq_cst);
 				const auto& command = state.write_address_commands[entry.index];
 				if (!AprShared::WriteGuest(command.address, command.value)) {
 					LOGF("\tAMPR submit write-address failed: address=0x%016" PRIx64
@@ -1594,6 +1625,220 @@ static int ExecuteAprCommandBuffer(uint64_t command_buffer, int32_t* execution_r
 	}
 
 	return OK;
+}
+
+// (ampr-async, KYTY_AMPR_ASYNC=1) sce::Ampr::Apr::submitCommandBuffer as the console's: it returns at once and the
+// command buffer runs elsewhere (on the console the I/O hardware and its kernel queue; here a pool of the emulator's
+// I/O threads). The game's only submit (Ghidra, eboot: the one call to 0x1d35680, the eE4Szl8sil8 wrapper, is at
+// 0x830a3e in bpe::File::ReadAsync 0x8308a0; the wrappers of qvMUCyyaCSI/ASoW5WE-UPo/rqwFKI4PAiM, 0x1d356b0/0x1d356e0/
+// 0x1d35710, are never called) builds readFile + writeAddressOnCompletion(&mDoneWatcher, 1) on one of 8 slots of the
+// file (+0x70 + slot*0xc0; mDoneWatcher at +0xa8, set to 0 before the submit) and the game reads the data only after
+// WaitAsync 0x830b50 (vtable +0xb0: sceKernelUsleep(1) until mDoneWatcher == 1; also before a slot is used again) or
+// IsAsyncDone 0x830b20 (vtable +0xa8: mDoneWatcher == 1). Each command buffer runs whole on one I/O thread, its
+// commands in record order (ExecuteAprState, the same code as the synchronous path: PrepareHostOverwrite before each
+// copy, FinishHostOverwrite after it, then a full fence and the completion writes). Two lanes: pieces of up to 64 KiB
+// (the audio streams, read by Scream 0x8c7700 in 16 KiB pieces) have a thread of their own, never behind the hundreds of
+// MB of a load; the rest two threads. Synchronous as before: a buffer with no completion after its last read (nobody
+// could wait for it), a map's load list (the shader gate's wait, NoteSceneRead), AMM map commands, unknown file ids.
+namespace AmprAsync {
+
+using Clock = std::chrono::steady_clock;
+
+enum SyncReason : int { SyncMap, SyncNoCompletion, SyncAmm, SyncNoRead, SyncUnknownId, SyncReasonCount };
+
+struct Job {
+	CommandBufferState state;
+	uint64_t           bytes = 0;
+	Clock::time_point  queued;
+};
+
+struct Lane {
+	std::deque<Job>         jobs;
+	std::condition_variable cv;
+	uint32_t                max_depth = 0; // (this window)
+};
+
+struct Stats {
+	std::atomic<uint64_t> buffers {0}, bytes {0}, exec_us {0}, latency_us {0}, latency_max_us {0}, errors {0};
+	std::atomic<uint64_t> sync[SyncReasonCount] {};
+	std::atomic<uint64_t> total_exec_us {0}, total_buffers {0};
+};
+
+static bool Enabled() {
+	static const bool on = [] {
+		const char* v  = std::getenv("KYTY_AMPR_ASYNC");
+		const bool  on = v != nullptr && v[0] == '1';
+		std::printf("[ampr-async] KYTY_AMPR_ASYNC=%d: lecturas del juego (submitCommandBuffer) %s\n", on ? 1 : 0,
+		            on ? "aparte, en 3 hilos de E/S (1 para piezas <= 64 KiB, 2 para el resto); el juego espera su palabra de fin como en la consola"
+		               : "como antes (enteras en el hilo del juego que las pide)");
+		std::fflush(stdout);
+		return on;
+	}();
+	return on;
+}
+
+class Pool {
+public:
+	static Pool& Get() {
+		static Pool* pool = new Pool(); // (never destroyed: its threads may still run at exit)
+		return *pool;
+	}
+
+	void Push(Job&& job, bool small) {
+		{
+			std::lock_guard lock(m_mutex);
+			auto&           lane = small ? m_small : m_big;
+			lane.jobs.push_back(std::move(job));
+			lane.max_depth = std::max<uint32_t>(lane.max_depth, static_cast<uint32_t>(lane.jobs.size()));
+		}
+		(small ? m_small : m_big).cv.notify_one();
+	}
+
+	void NoteSync(SyncReason reason) { m_stats.sync[reason].fetch_add(1, std::memory_order_relaxed); }
+
+private:
+	Pool(): m_window_start(Clock::now()) {
+		Start(true, "Kyty.AmprAsync.P");
+		Start(false, "Kyty.AmprAsync.G1");
+		Start(false, "Kyty.AmprAsync.G2");
+	}
+
+	void Start(bool small, const char* name) {
+		std::thread([this, small, name] {
+			LocalPlatform::SetThreadName(name);
+			Run(small ? m_small : m_big);
+		}).detach();
+	}
+
+	void Run(Lane& lane) {
+		for (;;) {
+			Job job;
+			{
+				std::unique_lock lock(m_mutex);
+				while (lane.jobs.empty()) {
+					if (lane.cv.wait_for(lock, std::chrono::seconds(1)) == std::cv_status::timeout) PrintLocked();
+				}
+				job = std::move(lane.jobs.front());
+				lane.jobs.pop_front();
+			}
+			const auto start            = Clock::now();
+			int32_t    execution_result = OK;
+			uint32_t   error_offset     = 0;
+			(void)ExecuteAprState(job.state, &execution_result, &error_offset, false);
+			const auto end     = Clock::now();
+			const auto exec    = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
+			const auto latency = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(end - job.queued).count());
+			m_stats.buffers.fetch_add(1, std::memory_order_relaxed);
+			m_stats.total_buffers.fetch_add(1, std::memory_order_relaxed);
+			m_stats.bytes.fetch_add(job.bytes, std::memory_order_relaxed);
+			m_stats.exec_us.fetch_add(exec, std::memory_order_relaxed);
+			m_stats.total_exec_us.fetch_add(exec, std::memory_order_relaxed);
+			m_stats.latency_us.fetch_add(latency, std::memory_order_relaxed);
+			for (auto seen = m_stats.latency_max_us.load(std::memory_order_relaxed);
+			     latency > seen && !m_stats.latency_max_us.compare_exchange_weak(seen, latency, std::memory_order_relaxed);) {
+			}
+			if (execution_result != OK) m_stats.errors.fetch_add(1, std::memory_order_relaxed);
+			std::unique_lock lock(m_mutex);
+			PrintLocked();
+		}
+	}
+
+	// [ampr-async] each 5 s with something in it.
+	void PrintLocked() {
+		const auto now = Clock::now();
+		const auto secs = std::chrono::duration<double>(now - m_window_start).count();
+		if (secs < 5.0) return;
+		uint64_t sync[SyncReasonCount];
+		uint64_t sync_all = 0;
+		for (int i = 0; i < SyncReasonCount; i++) sync_all += (sync[i] = m_stats.sync[i].exchange(0, std::memory_order_relaxed));
+		const auto buffers = m_stats.buffers.exchange(0, std::memory_order_relaxed);
+		const auto bytes   = m_stats.bytes.exchange(0, std::memory_order_relaxed);
+		const auto exec    = m_stats.exec_us.exchange(0, std::memory_order_relaxed);
+		const auto lat     = m_stats.latency_us.exchange(0, std::memory_order_relaxed);
+		const auto lat_max = m_stats.latency_max_us.exchange(0, std::memory_order_relaxed);
+		const auto errors  = m_stats.errors.exchange(0, std::memory_order_relaxed);
+		const auto depth_s = m_small.max_depth, depth_b = m_big.max_depth;
+		m_small.max_depth  = static_cast<uint32_t>(m_small.jobs.size());
+		m_big.max_depth    = static_cast<uint32_t>(m_big.jobs.size());
+		m_window_start     = now;
+		if (buffers == 0 && sync_all == 0 && depth_s == 0 && depth_b == 0) return; // (nothing read: no line)
+		std::printf("[ampr-async] %.1f s: %.0f comandos/s, %.1f MB/s, cola max %u (piezas %u / grandes %u), latencia media %.2f ms max %.1f ms, "
+		            "ms que el hilo del juego ya no espera %.0f (total %.0f ms en %llu), sincronos %llu (mapa %llu, sin-aviso %llu, amm %llu, "
+		            "sin-lectura %llu, id-desconocido %llu), errores %llu\n",
+		            secs, static_cast<double>(buffers) / secs, static_cast<double>(bytes) / (1024.0 * 1024.0) / secs,
+		            std::max(depth_s, depth_b), depth_s, depth_b, buffers != 0 ? static_cast<double>(lat) / 1000.0 / static_cast<double>(buffers) : 0.0,
+		            static_cast<double>(lat_max) / 1000.0, static_cast<double>(exec) / 1000.0,
+		            static_cast<double>(m_stats.total_exec_us.load(std::memory_order_relaxed)) / 1000.0,
+		            static_cast<unsigned long long>(m_stats.total_buffers.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(sync_all), static_cast<unsigned long long>(sync[SyncMap]),
+		            static_cast<unsigned long long>(sync[SyncNoCompletion]), static_cast<unsigned long long>(sync[SyncAmm]),
+		            static_cast<unsigned long long>(sync[SyncNoRead]), static_cast<unsigned long long>(sync[SyncUnknownId]),
+		            static_cast<unsigned long long>(errors));
+		std::fflush(stdout);
+	}
+
+	std::mutex        m_mutex;
+	Lane              m_small, m_big;
+	Stats             m_stats;
+	Clock::time_point m_window_start;
+};
+
+} // namespace AmprAsync
+
+// The plain submit (eE4Szl8sil8) of a command buffer queued to the I/O threads: true (`*result` its return). False: run
+// it on this thread as before (KYTY_AMPR_ASYNC off, or one of the cases above).
+static bool TrySubmitAprAsync(uint64_t command_buffer, int* result) {
+	if (!AmprAsync::Enabled()) return false;
+	AmprAsync::Job job;
+	if (!TryGetCommandBufferState(command_buffer, &job.state)) return false; // (the synchronous path's EFAULT)
+	auto&       pool  = AmprAsync::Pool::Get();
+	const auto& state = job.state;
+	if (!state.amm_map_commands.empty()) {
+		pool.NoteSync(AmprAsync::SyncAmm);
+		return false;
+	}
+	bool     has_read  = false;
+	uint64_t last_read = 0;
+	for (const auto& read: state.read_file_commands) {
+		if (read.record_offset >= state.write_offset) continue;
+		has_read  = true;
+		last_read = std::max(last_read, read.record_offset);
+	}
+	if (!has_read) {
+		pool.NoteSync(AmprAsync::SyncNoRead);
+		return false;
+	}
+	bool completion = false;
+	for (const auto& write: state.write_address_commands)
+		completion = completion || (write.record_offset > last_read && write.record_offset < state.write_offset);
+	for (const auto& event: state.kernel_event_commands)
+		completion = completion || (event.record_offset > last_read && event.record_offset < state.write_offset);
+	if (!completion) {
+		pool.NoteSync(AmprAsync::SyncNoCompletion);
+		return false;
+	}
+	std::vector<std::string> paths;
+	for (const auto& read: state.read_file_commands) {
+		if (read.record_offset >= state.write_offset) continue;
+		std::string host_path;
+		if (!AprShared::TryGetHostPath(read.file_id, &host_path)) {
+			pool.NoteSync(AmprAsync::SyncUnknownId);
+			return false;
+		}
+		if (host_path.ends_with(".arealoadlist")) {
+			pool.NoteSync(AmprAsync::SyncMap);
+			return false;
+		}
+		job.bytes += read.size;
+		paths.push_back(std::move(host_path));
+	}
+	// The notes on this thread, as the synchronous path makes them (the cinematics' is per thread).
+	for (const auto& path: paths) NoteReadPath(path);
+	job.queued       = AmprAsync::Clock::now();
+	const bool small = job.bytes <= APR_STREAM_PIECE_SIZE;
+	pool.Push(std::move(job), small);
+	*result = OK;
+	return true;
 }
 
 static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size) {
