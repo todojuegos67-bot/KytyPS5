@@ -53,6 +53,10 @@ struct Vk {
 	// (F2c) gpu_rn_sombras_uv.vert + gpu_rn_sombras_ps.frag: los PS que descartan. Su propio layout: UBO de camara (VS+FS),
 	// ruido (1) y alfa (2) como combined image sampler empujados, 112 bytes de empuje (VS+FS); UV en el enlace 1 (vec2 float).
 	std::atomic<uint64_t> pipeline_frag {0}, layout_frag {0};
+	// (12-03, crash a1ebabbe1: el bufer de la cache de mallas creado desde un hilo del juego) El bufer persistente de la
+	// cache de mallas (64 MiB, VERTEX|INDEX, mapeado), creado por el HILO DE RENDER (RnsInit, como los de DsNat).
+	std::atomic<uint64_t> mallas_buf {0};
+	std::atomic<uint8_t*> mallas_cpu {nullptr};
 	std::atomic<uint64_t> a_view[4] {};             // (VERIFICAR: la imagen propia de cada cascada)
 	std::atomic<uint32_t> ancho {0}, alto {0};
 };

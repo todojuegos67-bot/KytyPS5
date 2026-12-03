@@ -334,7 +334,7 @@ constexpr uint64_t   Bytes = 64ull << 20u;
 inline Entrada       g_e[N];
 inline VkBuffer      g_buf = VK_NULL_HANDLE;
 inline VmaAllocation g_mem = nullptr;
-inline uint8_t*      g_cpu = nullptr;
+inline uint8_t* volatile g_cpu = nullptr; // (escrito una vez dentro de call_once)
 inline uint64_t      g_usado = 0; // (solo el hilo rn-mallas)
 // (nunca se destruyen: el hilo sigue esperando al salir del proceso; destruirlos colgaba la salida)
 inline std::mutex&              g_mx   = *new std::mutex;
@@ -439,19 +439,14 @@ inline void Hilo() {
 }
 
 inline void Iniciar() {
-	std::call_once(g_once, [] {
-		if (RnEnvio::g_dev.allocator == nullptr) return;
-		VkBufferCreateInfo b {};
-		b.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		b.size        = Bytes;
-		b.usage       = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-		b.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-		VmaAllocationCreateInfo a {};
-		a.usage = VMA_MEMORY_USAGE_AUTO;
-		a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-		VmaAllocationInfo info {};
-		if (vmaCreateBuffer(RnEnvio::g_dev.allocator, &b, &a, &g_buf, &g_mem, &info) != VK_SUCCESS) return;
-		g_cpu = static_cast<uint8_t*>(info.pMappedData);
+	// (el bufer lo crea y publica el hilo de render; el hilo rn-mallas arranca cuando ya existe)
+	if (g_cpu != nullptr) return;
+	uint8_t* cpu = RnSombras::g_vk.mallas_cpu.load(std::memory_order_acquire);
+	if (cpu == nullptr) return;
+	std::call_once(g_once, [cpu] {
+		g_buf = reinterpret_cast<VkBuffer>(RnSombras::g_vk.mallas_buf.load(std::memory_order_acquire));
+		if (g_buf == VK_NULL_HANDLE) return;
+		g_cpu = cpu;
 		std::thread(Hilo).detach();
 	});
 }
@@ -460,7 +455,7 @@ inline void Iniciar() {
 [[nodiscard]] inline const Entrada* Buscar(const Clave& k, bool& pedida) {
 	pedida = false;
 	Iniciar();
-	if (g_cpu == nullptr) return nullptr;
+	if (g_cpu == nullptr || g_buf == VK_NULL_HANDLE) return nullptr; // (sin bufer: ningun draw con handle nulo)
 	const uint64_t h = Hash(k);
 	const uint64_t hk = h | 1u;
 	for (uint32_t n = 0, i = static_cast<uint32_t>(h) & (N - 1u); n < 32; ++n, i = (i + 1u) & (N - 1u)) {

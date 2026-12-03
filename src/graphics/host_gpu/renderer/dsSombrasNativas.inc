@@ -2047,6 +2047,18 @@ bool RnsInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
 	R.ready  = true;
 	R.broken = false;
 	RnsInitFrag(g, format); // (F2c; sin el, los draws con PS que descarta se omiten)
+	// (12-03) El bufer de la cache de mallas de rn-sombras (rn-mallas): aqui, en el hilo de render, con DsNatCreateBuffer
+	// (antes lo creaba un hilo del juego con vmaCreateBuffer: crash a1ebabbe1 en ReplaySubmit con un handle nulo).
+	{
+		VkBuffer      mb = VK_NULL_HANDLE;
+		VmaAllocation mm = nullptr;
+		uint8_t*      mc = nullptr;
+		if (DsNatCreateBuffer(g, VkDeviceSize {64} << 20u, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, false,
+		                      mb, mm, mc)) {
+			RnSombras::g_vk.mallas_buf.store(reinterpret_cast<uint64_t>(mb), std::memory_order_relaxed);
+			RnSombras::g_vk.mallas_cpu.store(mc, std::memory_order_release);
+		}
+	}
 	auto& V  = RnSombras::g_vk;
 	V.pipeline.store(reinterpret_cast<uint64_t>(static_cast<VkPipeline>(g_ds_nat.draw_pipeline)), std::memory_order_relaxed);
 	V.layout.store(reinterpret_cast<uint64_t>(static_cast<VkPipelineLayout>(g_ds_nat.draw_layout)), std::memory_order_relaxed);
