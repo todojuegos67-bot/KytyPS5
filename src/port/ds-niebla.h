@@ -11,8 +11,8 @@
 // (the arena is still loading). So it is imitated: luminous white, swirling, denser and brighter in the middle, and on
 // leaving it OPENS from the centre outwards, as the fog does when you step through.
 //
-// The fog: one 512x512 seamless domain-warped fBm (alpha only, white), made once on a worker thread the first time the
-// screen is wanted (~50 ms, never on the render thread) and registered as an ImGui user texture (1 MB). Drawn as
+// The fog: one 512x512 seamless domain-warped fBm (alpha: density; RGB: brightness, brniebla5), made once on a worker thread the first time the
+// screen is wanted (~200 ms, never on the render thread) and registered as an ImGui user texture (1 MB). Drawn as
 // meshes with per-vertex alpha: two layers turning slowly in opposite directions with a twist (the swirl), two drifting
 // sideways (tiled, split at the tile borders: the overlay's sampler clamps), over a white glow that breathes. ~5 k vertices while
 // shown; nothing at all (no vertex, no call) while hidden.
@@ -83,26 +83,40 @@ inline float Fbm(float x, float y, int base, int oct, uint32_t seed) {
 	return sum / norm;
 }
 // The field: fBm warped by two other fBm (periodic displacement: still seamless): curling wisps and veils.
+// (brniebla5) more texture, the same one texture (made once on the worker thread, nothing more per frame): 7 octaves
+// (down to 2 px), fine ridged filaments (1 - |2n - 1| of a second, more warped fBm: thin wisps along the folds) added to
+// the density, and the BRIGHTNESS in RGB (was flat white): an independent fBm and the density's own depth, so every
+// layer drawn with it gets lit crests and shaded hollows (the vertex colour multiplies it).
 inline std::vector<uint8_t> Make() {
-	std::vector<float> f(static_cast<size_t>(kTex) * kTex);
-	float              lo = 1e9f, hi = -1e9f;
+	const size_t       N = static_cast<size_t>(kTex) * kTex;
+	std::vector<float> f(N), g(N);
+	float              lo = 1e9f, hi = -1e9f, glo = 1e9f, ghi = -1e9f;
 	for (int y = 0; y < kTex; y++)
 		for (int x = 0; x < kTex; x++) {
 			const float u = (static_cast<float>(x) + 0.5f) / kTex, v = (static_cast<float>(y) + 0.5f) / kTex;
 			const float wx = Fbm(u, v, 3, 4, 0x1234u) - 0.5f, wy = Fbm(u, v, 3, 4, 0x9876u) - 0.5f;
-			const float n  = Fbm(u + wx * 0.55f, v + wy * 0.55f, 4, 6, 0x51u);
-			f[static_cast<size_t>(y) * kTex + x] = n;
-			lo = std::min(lo, n);
-			hi = std::max(hi, n);
+			const float n  = Fbm(u + wx * 0.55f, v + wy * 0.55f, 4, 7, 0x51u);
+			const float rd = Fbm(u + wx * 0.85f + 0.31f, v + wy * 0.85f, 8, 5, 0xA7u); // (the filaments: more warped, finer)
+			const float fil = 1.0f - std::fabs(2.0f * rd - 1.0f);
+			const float val = n + 0.12f * fil * fil * fil * fil;
+			const float lit = Fbm(u - wy * 0.4f, v + wx * 0.4f, 5, 5, 0x3C1u); // (the light: independent of the density)
+			f[static_cast<size_t>(y) * kTex + x] = val;
+			g[static_cast<size_t>(y) * kTex + x] = lit;
+			lo = std::min(lo, val), hi = std::max(hi, val);
+			glo = std::min(glo, lit), ghi = std::max(ghi, lit);
 		}
-	std::vector<uint8_t> px(static_cast<size_t>(kTex) * kTex * 4);
-	for (int i = 0; i < kTex * kTex; i++) {
-		float n = (f[static_cast<size_t>(i)] - lo) / std::max(1e-4f, hi - lo);
+	std::vector<uint8_t> px(N * 4);
+	for (size_t i = 0; i < N; i++) {
+		float n = (f[i] - lo) / std::max(1e-4f, hi - lo);
 		n       = std::clamp((n - 0.18f) / 0.72f, 0.0f, 1.0f);
 		n       = n * n * (3 - 2 * n);
-		const float d = Rand01(0xD17Bu + static_cast<uint32_t>(i)) + Rand01(0x9E37u + static_cast<uint32_t>(i) * 7u) - 1.0f; // (no banding)
-		px[static_cast<size_t>(i) * 4 + 0] = px[static_cast<size_t>(i) * 4 + 1] = px[static_cast<size_t>(i) * 4 + 2] = 255;
-		px[static_cast<size_t>(i) * 4 + 3] = static_cast<uint8_t>(std::clamp(n * 255.0f + d, 0.0f, 255.0f));
+		const float l  = (g[i] - glo) / std::max(1e-4f, ghi - glo);
+		const float b  = std::clamp(0.70f + 0.22f * l + 0.10f * n, 0.0f, 1.0f); // 0.70..1: shaded hollows, lit crests
+		const float d  = Rand01(0xD17Bu + static_cast<uint32_t>(i)) + Rand01(0x9E37u + static_cast<uint32_t>(i) * 7u) - 1.0f; // (no banding)
+		const auto  bc = static_cast<uint8_t>(std::clamp(b * 255.0f + d, 0.0f, 255.0f));
+		px[i * 4 + 0] = px[i * 4 + 1] = bc;
+		px[i * 4 + 2] = static_cast<uint8_t>(std::clamp(b * 255.0f + d + 8.0f * (1.0f - b), 0.0f, 255.0f)); // (the hollows a touch colder)
+		px[i * 4 + 3] = static_cast<uint8_t>(std::clamp(n * 255.0f + d, 0.0f, 255.0f));
 	}
 	return px;
 }
@@ -168,6 +182,15 @@ struct Shape {
 			k *= Smooth(edge - 0.55f, edge, r);
 		}
 		return alpha * k;
+	}
+	// (brniebla5) the base: no thinning at the corners, only the opening's hole: with alpha 1 (closed) fully opaque,
+	// nothing of the game behind it shows; transparent only while it comes in / opens
+	float Base(float x, float y) const {
+		if (open <= 0.0f) return alpha;
+		const float dx = (x - cx) / (W * 0.5f), dy = (y - cy) / (H * 0.5f);
+		const float r  = std::sqrt(dx * dx * 0.8f + dy * dy * 1.2f);
+		const float edge = open * 1.9f;
+		return alpha * Smooth(edge - 0.55f, edge, r);
 	}
 };
 
@@ -339,7 +362,7 @@ inline void Wall(ImDrawList* dl, float W, float H, float unit, float a, float op
 		     const float r  = std::sqrt(dx * dx + dy * dy);
 		     const float l  = (1.0f - Smooth(0.0f, 1.3f, r)) * br;
 		     const Rgb   c {static_cast<int>(198 + 57 * l), static_cast<int>(204 + 51 * l), static_cast<int>(218 + 37 * l)}; // (bossrush-niebla3) a little deeper edges
-		     return Rgba(c, sh.At(x, y) * (0.88f + 0.10f * l));
+		     return Rgba(c, sh.Base(x, y)); // (brniebla5) opaque while closed (was 0.62..0.98: the game showed through)
 	     });
 	ImTextureData* tex = Texture(tm);
 	if (tex != nullptr) {
@@ -361,6 +384,17 @@ inline void Wall(ImDrawList* dl, float W, float H, float unit, float a, float op
 				     return ImVec2 {0.5f + (dx * cs - dy * sn) * 0.48f * zm - 0.012f, 0.5f + (dx * sn + dy * cs) * 0.48f * zm - 0.018f};
 			     },
 			     [&](float x, float y) { return Rgba(Rgb {112, 122, 150}, sh.At(x, y) * 0.30f * in); });
+			// (brniebla5) the lit rims: the same field a little up-left in warm white (towards the gate's light), so each
+			// billow gets a bright edge on its lit side over its shaded underside
+			Mesh(dl, grid_x, grid_y,
+			     [&](float x, float y, float, float) {
+				     const float dx = (x - sh.cx) / hd, dy = (y - sh.cy) / hd;
+				     const float r  = std::sqrt(dx * dx + dy * dy);
+				     const float an = ang + tw * (1.0f - r) * (1.0f - r);
+				     const float cs = std::cos(an), sn = std::sin(an);
+				     return ImVec2 {0.5f + (dx * cs - dy * sn) * 0.48f * zm + 0.007f, 0.5f + (dx * sn + dy * cs) * 0.48f * zm + 0.010f};
+			     },
+			     [&](float x, float y) { return Rgba(Rgb {255, 250, 236}, sh.At(x, y) * 0.26f * in); });
 		}
 		{
 			const auto  fx = Steps(0, W, 32), fy = Steps(0, H, 18);
@@ -410,10 +444,11 @@ inline void Wall(ImDrawList* dl, float W, float H, float unit, float a, float op
 		dl->PushTexture(tex->GetTexRef());
 		// 3. the drift: finer veils crossing sideways (tiled, the cells split at the tile borders), three depths (parallax:
 		// the nearer, the larger and faster)
-		for (int L = 0; L < 3; L++) {
-			const float tile = (L == 0 ? 760.0f : L == 1 ? 1150.0f : 1750.0f) * unit;
-			const float ox   = (L == 1 ? -1.0f : 1.0f) * tm * (L == 0 ? 38.0f : L == 1 ? 22.0f : 74.0f) * unit + L * 310.0f * unit;
-			const float oy   = std::sin(tm * 0.17f + L) * 40.0f * unit + tm * (L == 0 ? -9.0f : L == 1 ? 5.0f : -16.0f) * unit;
+		// (brniebla5) and a 4th, far and fine (tile 420): small curls and wisps between the large veils
+		for (int L = 0; L < 4; L++) {
+			const float tile = (L == 0 ? 760.0f : L == 1 ? 1150.0f : L == 2 ? 1750.0f : 420.0f) * unit;
+			const float ox   = (L == 1 || L == 3 ? -1.0f : 1.0f) * tm * (L == 0 ? 38.0f : L == 1 ? 22.0f : L == 2 ? 74.0f : 14.0f) * unit + L * 310.0f * unit;
+			const float oy   = std::sin(tm * 0.17f + L) * 40.0f * unit + tm * (L == 0 ? -9.0f : L == 1 ? 5.0f : L == 2 ? -16.0f : 3.0f) * unit;
 			std::vector<float> xs = grid_x, ys = grid_y;
 			for (float t = -std::fmod(std::fmod(ox, tile) + tile, tile); t < W; t += tile)
 				if (t > 0) xs.push_back(t);
@@ -421,8 +456,8 @@ inline void Wall(ImDrawList* dl, float W, float H, float unit, float a, float op
 				if (t > 0) ys.push_back(t);
 			std::sort(xs.begin(), xs.end());
 			std::sort(ys.begin(), ys.end());
-			const Rgb   col = L == 0 ? Rgb {255, 255, 255} : L == 1 ? Rgb {226, 232, 244} : Rgb {255, 255, 255};
-			const float k   = (L == 0 ? 0.42f : L == 1 ? 0.34f : 0.26f) * in;
+			const Rgb   col = L == 0 ? Rgb {255, 255, 255} : L == 1 ? Rgb {226, 232, 244} : L == 2 ? Rgb {255, 255, 255} : Rgb {236, 240, 250};
+			const float k   = (L == 0 ? 0.42f : L == 1 ? 0.34f : L == 2 ? 0.26f : 0.30f) * in;
 			Mesh(dl, xs, ys,
 			     [&](float x, float y, float mx, float my) {
 				     const float tx = std::floor((mx + ox) / tile), ty = std::floor((my + oy) / tile);
