@@ -46,6 +46,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -147,13 +148,30 @@ inline bool Dword(const Vs& v, uint64_t index, uint32_t offset, uint32_t* out, L
 // GPU; si la marca dice GPU, directo tambien, contado por entrada ("directas": si la replica coincide al bit con ellas,
 // la marca era de paginas compartidas; si no, esa entrada la escribe de verdad la GPU).
 inline std::atomic<uint64_t> g_directas[8] {};
+// (v3) Motivo exacto de cada rechazo (log 20261203-093059-404: 2.638 "CB" con el CB ya leido directo). La causa: el V#
+// del CB lo hace 0xa1f930 con FUN_00909460(&v, 0x1e, 0x160, 1, 0x800, cb, 0) = stride 0x160 y 1 registro: NumRecords = 1,
+// no 352 bytes (la comprobacion "Records() < 352" lo rechazaba siempre). El tamano es stride * registros si stride != 0.
+enum Motivo : int {
+	MSgpr, MGrupos0, MTablaDir, MTablaLeer, MCbDir, MCbTam, MCbLeer, MTrozos0, MGrupos, MTroStride, MTroDir, MPlanos, MTroLeer,
+	MLodLeer, MInstLeer, MHilos, MSalidaDir, MN
+};
+inline const char* const kMotivo[MN] = {"sgpr<14", "grupos=0", "tabla dir", "tabla lectura", "CB dir", "CB tamano", "CB lectura",
+                                        "trozos=0", "grupos!=trozos/32", "stride trozo<64", "trozos dir", "planos>16",
+                                        "trozos lectura", "LOD lectura", "instancias lectura", "hilos/indirecto", "salida dir"};
+inline std::atomic<uint64_t> g_motivo[MN] {};
+inline std::atomic<uint32_t> g_cb_stride {0}, g_cb_regs {0};
+inline int Rech(int r, int m) noexcept {
+	g_motivo[m].fetch_add(1, std::memory_order_relaxed);
+	return r;
+}
 template <typename Leer, typename Crudo>
 [[nodiscard]] inline int Calcular(const uint32_t* sgpr, uint32_t nsgpr, uint32_t grupos, Resultado* r, Vs salidas[4], Leer&& limpio,
                                   Crudo&& crudo) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-	if (nsgpr < 14 || grupos == 0) return RForma;
+	if (nsgpr < 14) return Rech(RForma, MSgpr);
+	if (grupos == 0) return Rech(RForma, MGrupos0);
 	bool       marcado[RN] {};
 	const auto leer_k = [&](int k, uint64_t at, void* out, uint64_t n) {
 		if (limpio(at, out, n)) return true;
@@ -170,20 +188,30 @@ template <typename Leer, typename Crudo>
 	std::memcpy(inst.f, sgpr + 8, 16);
 	const uint64_t tabla_at = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
 	std::array<Vs, 8> t {};
-	if (tabla_at < 0x10000 || !leer_k(RTabla, tabla_at, t.data(), sizeof(t))) return RTabla;
+	if (tabla_at < 0x10000) return Rech(RTabla, MTablaDir);
+	if (!leer_k(RTabla, tabla_at, t.data(), sizeof(t))) return Rech(RTabla, MTablaLeer);
 	const Vs& lod = t[0];
 	const Vs& tro = t[1];
 	const Vs& cbv = t[7];
 	for (int k = 0; k < 4; ++k) salidas[k] = t[2 + k];
 	std::array<uint32_t, 88> cb {};
-	if (cbv.Base() < 0x10000 || cbv.Records() < 352 || !crudo(cbv.Base(), cb.data(), sizeof(cb))) return RCb;
+	g_cb_stride.store(cbv.Stride(), std::memory_order_relaxed);
+	g_cb_regs.store(cbv.Records(), std::memory_order_relaxed);
+	const uint64_t cb_tam = cbv.Stride() != 0 ? uint64_t {cbv.Stride()} * cbv.Records() : uint64_t {cbv.Records()};
+	if (cbv.Base() < 0x10000) return Rech(RCb, MCbDir);
+	if (cb_tam < 352) return Rech(RCb, MCbTam);
+	if (!crudo(cbv.Base(), cb.data(), sizeof(cb))) return Rech(RCb, MCbLeer);
 	const uint32_t trozos = cb[0];
-	if (trozos == 0 || (trozos + 31u) / 32u != grupos || tro.Stride() < 64 || tro.Base() < 0x10000 || cb[2] > 16) return RForma;
+	if (trozos == 0) return Rech(RForma, MTrozos0);
+	if ((trozos + 31u) / 32u != grupos) return Rech(RForma, MGrupos);
+	if (tro.Stride() < 64) return Rech(RForma, MTroStride);
+	if (tro.Base() < 0x10000) return Rech(RForma, MTroDir);
+	if (cb[2] > 16) return Rech(RForma, MPlanos);
 	// Los trozos, de una vez.
 	thread_local std::vector<uint32_t> td;
 	const uint64_t n_leer = std::min<uint64_t>(trozos, tro.Records());
 	td.assign(n_leer * tro.Stride() / 4u, 0);
-	if (n_leer != 0 && !leer_k(RTrozos, tro.Base(), td.data(), n_leer * tro.Stride())) return RTrozos;
+	if (n_leer != 0 && !leer_k(RTrozos, tro.Base(), td.data(), n_leer * tro.Stride())) return Rech(RTrozos, MTroLeer);
 	const uint32_t sw = tro.Stride() / 4u;
 	const float*   m  = reinterpret_cast<const float*>(&cb[72]); // +288
 	r->palabras       = grupos;
@@ -197,8 +225,8 @@ template <typename Leer, typename Crudo>
 		if ((c[14] & cb[1]) == 0 || (c[15] & cb[70]) == 0) continue; // +56 & cb4, +60 & cb280
 		const uint32_t ii = c[12], lodt = c[13];
 		if (ii != ult_idx) {
-			if (!Dword(lod, ii, 0, &l0, leer_lod) || !Dword(lod, ii, 4, &l1, leer_lod)) return RLod;
-			if (!Dword(inst, ii, 24, &fundido, leer_inst) || !Dword(inst, ii, cb[3] << 2u, &valor, leer_inst)) return RInst;
+			if (!Dword(lod, ii, 0, &l0, leer_lod) || !Dword(lod, ii, 4, &l1, leer_lod)) return Rech(RLod, MLodLeer);
+			if (!Dword(inst, ii, 24, &fundido, leer_inst) || !Dword(inst, ii, cb[3] << 2u, &valor, leer_inst)) return Rech(RInst, MInstLeer);
 			ult_idx = ii;
 		}
 		const float v16 = static_cast<float>(lodt);
@@ -284,6 +312,7 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 	if (!Verificar() || !EsCull(data_addr)) return;
 	if (indirecto != 0 || hilos_x != 32 || gy != 1 || gz != 1) {
 		g_c.rech[RForma].fetch_add(1, std::memory_order_relaxed);
+		g_motivo[MHilos].fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
 	const int64_t t0 = AhoraNs();
@@ -297,6 +326,7 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 	for (const auto& s: sal)
 		if (s.Base() < 0x10000) {
 			g_c.rech[RSalidas].fetch_add(1, std::memory_order_relaxed);
+			g_motivo[MSalidaDir].fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 	g_c.calc.fetch_add(1, std::memory_order_relaxed);
@@ -407,6 +437,15 @@ inline void Informe(uint64_t frames) {
 	            static_cast<unsigned long long>(ps[2]), static_cast<unsigned long long>(ps[3]),
 	            static_cast<unsigned long long>(dir[RTabla]), static_cast<unsigned long long>(dir[RTrozos]),
 	            static_cast<unsigned long long>(dir[RLod]), static_cast<unsigned long long>(dir[RInst]));
+	std::string mot;
+	for (int i = 0; i < MN; ++i)
+		if (const uint64_t v = g_motivo[i].exchange(0, std::memory_order_relaxed); v != 0) {
+			char b[64];
+			std::snprintf(b, sizeof(b), "%s%s %llu", mot.empty() ? "" : ", ", kMotivo[i], static_cast<unsigned long long>(v));
+			mot += b;
+		}
+	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u\n", mot.empty() ? "ninguno" : mot.c_str(),
+	            g_cb_stride.load(std::memory_order_relaxed), g_cb_regs.load(std::memory_order_relaxed));
 	std::fflush(stdout);
 }
 
