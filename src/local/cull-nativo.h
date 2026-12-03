@@ -67,7 +67,8 @@ constexpr uint64_t HashCull = 0xf133d4a008c3259dull; // 01.007.000 (E:\dsdump)
 		const char* ab = std::getenv("KYTY_CONVAR_AB");
 		// (paso 2) Una ventana KYTY_CULL_NATIVO_AB lo enciende tambien: el LOD nativo se lleva siempre y la verificacion
 		// barata (1 de cada N enviado a la GPU y comparado) sigue en todas las ventanas.
-		const bool r = (v != nullptr && v[0] == '1') || (ab != nullptr && std::strstr(ab, "KYTY_CULL_NATIVO_AB") != nullptr);
+		const bool r = (v != nullptr && v[0] == '1') || (ab != nullptr && std::strstr(ab, "KYTY_CULL_NATIVO_AB") != nullptr) ||
+		               (ab != nullptr && std::strstr(ab, "KYTY_CULL_NATIVO_HIZ_AB") != nullptr); // (HiZ: captura / volcado)
 		if (r) {
 			std::printf("[cull-nativo] KYTY_CULL_NATIVO_VERIFICAR: encendido (solo mide: cull del XPR calculado en la CPU sin HiZ "
 			            "y comparado con la GPU; no cambia lo que se dibuja)\n");
@@ -1065,6 +1066,14 @@ inline void RegistrarPrincipal(uint64_t a) noexcept {
 [[nodiscard]] inline bool EsPrincipal(uint64_t a) noexcept {
 	return g_principal[(a >> 4u) * 0x9e3779b97f4a7c15ull >> 52u].load(std::memory_order_relaxed) == a;
 }
+// (HiZ) Salidas de culls volcados (para guardar sus bits de la GPU cuando el juego los lea).
+inline std::array<std::atomic<uint64_t>, 1024> g_volcadas_sal {};
+inline void RegistrarVolcado(uint64_t a) noexcept {
+	if (a >= 0x10000) g_volcadas_sal[(a >> 4u) * 0x9e3779b97f4a7c15ull >> 54u].store(a, std::memory_order_relaxed);
+}
+[[nodiscard]] inline bool EsVolcado(uint64_t a) noexcept {
+	return a >= 0x10000 && g_volcadas_sal[(a >> 4u) * 0x9e3779b97f4a7c15ull >> 54u].load(std::memory_order_relaxed) == a;
+}
 // (paso 2b) Salidas que escribio la CPU (este fotograma o los anteriores): el asentado de 0xa1f290 no tiene nada que
 // traer de la GPU ahi (sin lectura de vuelta ni espera), salvo que la pagina este vigilada por otros bytes de la GPU.
 inline std::array<std::atomic<uint64_t>, 4096> g_nativas {};
@@ -1583,6 +1592,163 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 	Fase(FEncolar);
 	return true;
 }
+// ===== (HiZ en la CPU, paso A) Copia de la HiZ de la GPU a memoria propia del emulador, sin esperar. =====
+// KYTY_CULL_NATIVO_HIZ_AB=1 en una ventana de KYTY_CONVAR_AB (o KYTY_CULL_NATIVO_HIZ=1 siempre); apagado por defecto.
+// Al traducir un cull principal (hilo de render, T# de la HiZ en s0..s7) se pide como mucho una copia cada 8 ms
+// (TextureCache::CopiaHostPedir: la imagen a un bufer propio de descarga, sin escribir en la memoria del juego) y se
+// recoge cuando la GPU la acabo (sin esperar). Es la HiZ del fotograma en curso o del anterior, en la disposicion del juego.
+// Volcado (KYTY_CULL_NATIVO_HIZ_VOLCAR=n, 3 por defecto en la ventana): n HiZ a disco (cull-hiz-K.bin: "HIZ1", T# 8 dwords,
+// bytes) y, para cada una, los culls principales que se traducen despues (hasta 64: sgpr, tabla, CB, trozos) en
+// cull-hiz-K-culls.bin y sus bits de la GPU cuando el juego los lee (cull-hiz-K-bits.bin): datos para simular el test.
+inline std::atomic<int>* g_slot_hiz = nullptr;
+[[nodiscard]] inline bool HizActiva() noexcept {
+	static const bool siempre = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ"); return v != nullptr && v[0] == '1'; }();
+	return siempre || AbInterruptores::Cached(g_slot_hiz, "KYTY_CULL_NATIVO_HIZ_AB") != 0;
+}
+// Interfaz para el test conservador (otro modulo): la ultima HiZ copiada, sin tileado, en floats por nivel, con la
+// matriz de vista-proyeccion (filas X, Y, Z, W en UV de la HiZ, la del CB del cull, +288) del fotograma en que se pidio.
+// El puntero de CullHiz_Obtener() vale al menos hasta 3 copias despues (anillo de 4); nullptr si aun no hay.
+struct HizCpu {
+	uint32_t           ancho = 0, alto = 0, mips = 0;
+	const float*       nivel[16] {};
+	uint32_t           ancho_mip[16] {}, alto_mip[16] {}, fila[16] {}; // fila = floats por fila del nivel
+	float              vista_proy[16] {};
+	uint64_t           numero = 0, address = 0;
+	std::vector<float> datos;
+};
+struct HizCaptura {
+	std::mutex                         m;
+	std::array<std::shared_ptr<HizCpu>, 4> anillo {};
+	std::atomic<const HizCpu*>         actual {nullptr};
+	std::array<float, 16>              vp_pedido {};
+	uint64_t                           copias = 0;
+	int64_t                            ultimo_pedido = 0;
+	int                                volcados = 0, culls_volcados = 0;
+	FILE*                              f_culls = nullptr;
+	FILE*                              f_bits  = nullptr;
+	std::atomic<uint64_t>              pedidas {0}, recogidas {0}, rechazadas {0};
+};
+inline HizCaptura& g_hizc = *new HizCaptura;
+[[nodiscard]] inline const HizCpu* CullHiz_Obtener() noexcept { return g_hizc.actual.load(std::memory_order_acquire); }
+[[nodiscard]] inline int HizVolcar() noexcept {
+	static const int n = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ_VOLCAR"); return v != nullptr ? std::atoi(v) : 3; }();
+	return n;
+}
+// Hilo de render, en cada cull principal traducido (sgpr: s0..s7 = T# de la HiZ, s12..s13 = tabla, +112 = CB).
+// `pedir(addr)` / `recoger(bytes, addr, mips)`: TextureCache (mips: {mip, ancho, alto, fila, offset}); `crudo`: lectura.
+template <typename Pedir, typename Recoger, typename Crudo>
+inline void HizPorDispatch(const uint32_t* sgpr, Pedir&& pedir, Recoger&& recoger, Crudo&& crudo) {
+	if (!Verificar() || !HizActiva()) return;
+	thread_local std::vector<uint8_t> v;
+	uint64_t                          addr = 0;
+	thread_local std::vector<std::array<uint64_t, 5>> mips;
+	if (recoger(v, addr, mips)) {
+		g_hizc.recogidas.fetch_add(1, std::memory_order_relaxed);
+		auto h = std::make_shared<HizCpu>();
+		h->datos.resize(v.size() / 4u);
+		std::memcpy(h->datos.data(), v.data(), h->datos.size() * 4u);
+		h->address = addr;
+		for (const auto& m: mips) { // {mip, ancho, alto, fila, offset}
+			if (m[0] >= 16 || h->nivel[m[0]] != nullptr || m[4] / 4u + m[3] * m[2] > h->datos.size()) continue;
+			h->nivel[m[0]]     = h->datos.data() + m[4] / 4u;
+			h->ancho_mip[m[0]] = static_cast<uint32_t>(m[1]);
+			h->alto_mip[m[0]]  = static_cast<uint32_t>(m[2]);
+			h->fila[m[0]]      = static_cast<uint32_t>(m[3]);
+			h->mips            = std::max<uint32_t>(h->mips, static_cast<uint32_t>(m[0]) + 1u);
+		}
+		h->ancho = h->ancho_mip[0];
+		h->alto  = h->alto_mip[0];
+		std::lock_guard lock(g_hizc.m);
+		std::memcpy(h->vista_proy, g_hizc.vp_pedido.data(), 64);
+		h->numero = ++g_hizc.copias;
+		g_hizc.anillo[h->numero % 4] = h;
+		g_hizc.actual.store(h.get(), std::memory_order_release);
+		if (g_hizc.volcados < HizVolcar()) {
+			const int k = g_hizc.volcados++;
+			char      nombre[64];
+			std::snprintf(nombre, sizeof(nombre), "cull-hiz-%d.bin", k);
+			if (FILE* f = std::fopen(nombre, "wb")) { // "HIZ2", T#, direccion, matriz, mips {mip, ancho, alto, fila}, floats
+				std::fwrite("HIZ2", 1, 4, f);
+				std::fwrite(sgpr, 4, 8, f);
+				std::fwrite(&addr, 8, 1, f);
+				std::fwrite(h->vista_proy, 4, 16, f);
+				std::fwrite(&h->mips, 4, 1, f);
+				for (uint32_t m = 0; m < h->mips; ++m) {
+					const uint64_t off = h->nivel[m] ? static_cast<uint64_t>(h->nivel[m] - h->datos.data()) : 0;
+					const uint32_t d[4] = {m, h->ancho_mip[m], h->alto_mip[m], h->fila[m]};
+					std::fwrite(d, 4, 4, f);
+					std::fwrite(&off, 8, 1, f);
+				}
+				const uint64_t n = h->datos.size();
+				std::fwrite(&n, 8, 1, f);
+				std::fwrite(h->datos.data(), 4, n, f);
+				std::fclose(f);
+			}
+			if (g_hizc.f_culls != nullptr) std::fclose(g_hizc.f_culls);
+			if (g_hizc.f_bits != nullptr) std::fclose(g_hizc.f_bits);
+			std::snprintf(nombre, sizeof(nombre), "cull-hiz-%d-culls.bin", k);
+			g_hizc.f_culls = std::fopen(nombre, "wb");
+			std::snprintf(nombre, sizeof(nombre), "cull-hiz-%d-bits.bin", k);
+			g_hizc.f_bits         = std::fopen(nombre, "wb");
+			g_hizc.culls_volcados = 0;
+			std::printf("[cull-nativo] HiZ volcada (%d): 0x%llx, %ux%u, %u niveles\n", k, static_cast<unsigned long long>(addr), h->ancho,
+			            h->alto, h->mips);
+			std::fflush(stdout);
+		}
+	}
+	const int64_t ahora = AhoraNs();
+	if (ahora - g_hizc.ultimo_pedido < 8'000'000) return; // (como mucho una copia cada 8 ms: ~una por fotograma)
+	const uint64_t base = ((sgpr[0] | (uint64_t {sgpr[1]} << 32u)) & 0xFFFFFFFFFFull) << 8u;
+	if (base == 0) return;
+	g_hizc.ultimo_pedido = ahora;
+	std::array<float, 16> vp {};
+	const uint64_t        ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+	std::array<Vs, 8>     t {};
+	if (ta < 0x10000 || !crudo(ta, t.data(), sizeof(t)) || t[7].Base() < 0x10000 || !crudo(t[7].Base() + 288, vp.data(), 64)) return;
+	if (pedir(base)) {
+		g_hizc.pedidas.fetch_add(1, std::memory_order_relaxed);
+		std::lock_guard lock(g_hizc.m);
+		g_hizc.vp_pedido = vp;
+	} else {
+		g_hizc.rechazadas.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+// Hilo de render: un cull principal traducido mientras se vuelca (sgpr, tabla, CB, trozos). `crudo`: lectura directa.
+template <typename Crudo>
+inline void HizVolcarCull(const uint32_t* sgpr, uint32_t gx, Crudo&& crudo) {
+	if (!HizActiva()) return;
+	std::lock_guard lock(g_hizc.m);
+	if (g_hizc.f_culls == nullptr || g_hizc.culls_volcados >= 64) return;
+	const uint64_t    ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+	std::array<Vs, 8> t {};
+	std::array<uint32_t, 88> cb {};
+	if (ta < 0x10000 || !crudo(ta, t.data(), sizeof(t)) || !crudo(t[7].Base(), cb.data(), sizeof(cb))) return;
+	const uint64_t n = std::min<uint64_t>(cb[0], t[1].Records()) * t[1].Stride();
+	if (n == 0 || n > (uint64_t {4} << 20u)) return;
+	std::vector<uint8_t> tro(n);
+	if (!crudo(t[1].Base(), tro.data(), n)) return;
+	FILE* f = g_hizc.f_culls;
+	std::fwrite("CUL1", 1, 4, f);
+	std::fwrite(sgpr, 4, 14, f);
+	std::fwrite(&gx, 4, 1, f);
+	std::fwrite(t.data(), 1, sizeof(t), f);
+	std::fwrite(cb.data(), 4, 88, f);
+	std::fwrite(&n, 8, 1, f);
+	std::fwrite(tro.data(), 1, n, f);
+	++g_hizc.culls_volcados;
+	for (int k = 2; k < 6; ++k) RegistrarVolcado(t[k].Base());
+}
+// Hilo del juego, tras el asentado: los bits de la GPU de una salida volcada.
+inline void HizVolcarBits(uint64_t at, const void* bytes, uint64_t n) {
+	if (!EsVolcado(at)) return;
+	std::lock_guard lock(g_hizc.m);
+	if (g_hizc.f_bits == nullptr) return;
+	std::fwrite("BIT1", 1, 4, g_hizc.f_bits);
+	std::fwrite(&at, 8, 1, g_hizc.f_bits);
+	std::fwrite(&n, 8, 1, g_hizc.f_bits);
+	std::fwrite(bytes, 1, n, g_hizc.f_bits);
+	std::fflush(g_hizc.f_bits);
+}
 // ===== (paso 3) Diseno en el envio (hilo del juego). =====
 // En AgcDriverSubmitDcb / SubmitMultiDcbs (codigo del emulador, hilo del juego que envia; sin ganchos en el juego) se
 // recorre la DCB (SET_SH_REG, SET_SH_REG_INDIRECT, INDIRECT_BUFFER, DISPATCH_DIRECT) siguiendo los registros de compute
@@ -1780,6 +1946,9 @@ inline void InformeAb(double fot_total) {
 	               esc = x(g_nat.escritos), escl = x(g_nat.escritos_lentos), fe = x(g_nat.fallo_escritura), tt = x(g_nat.tibios_tarde),
 	               apl = x(g_nat.aplazadas), fet = x(g_nat.fallo_etiqueta), ens2 = x(g_nat.etiq_ns), sal = x(g_nat.asent_nativo_saltado),
 	               vig = x(g_nat.asent_nativo_vigilado);
+	std::printf("[cull-nativo] HiZ a memoria propia: pedidas %llu, recogidas %llu, no se pudo %llu, volcadas %d\n",
+	            static_cast<unsigned long long>(g_hizc.pedidas.exchange(0)), static_cast<unsigned long long>(g_hizc.recogidas.exchange(0)),
+	            static_cast<unsigned long long>(g_hizc.rechazadas.exchange(0)), g_hizc.volcados);
 	std::printf("[cull-nativo-ab] envio (hilo del juego): DCB %llu, dispatches %llu, del cull/LOD %llu (LOD %llu), calculados en el envio %llu, "
 	            "a la GPU %llu, saltados por el render %llu, coste en el hilo del juego %.2f ms\n",
 	            static_cast<unsigned long long>(x(g_env.dcbs)), static_cast<unsigned long long>(x(g_env.dispatches)),

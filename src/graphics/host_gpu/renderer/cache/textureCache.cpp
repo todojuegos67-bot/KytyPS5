@@ -6145,6 +6145,69 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	return true;
 }
 
+// (cull-nativo HiZ) Una copia pendiente a la vez (una sola cache de texturas).
+namespace {
+struct CopiaHostEstado {
+	std::shared_ptr<Buffer>                 buffer;
+	uint64_t                                tick = 0, address = 0, size = 0;
+	std::vector<TextureCache::CopiaHostMip> mips;
+	bool                                    pendiente = false;
+};
+CopiaHostEstado g_copia_host;
+} // namespace
+
+bool TextureCache::CopiaHostPedir(uint64_t address) {
+	if (g_copia_host.pendiente || address == 0) return false;
+	const ImageId id = FindImageFromRange(address, 1, false);
+	if (!id) return false;
+	std::scoped_lock lock {m_lock};
+	auto*            image = m_slot_images.try_get(id);
+	if (image == nullptr || image->depth_id || image->info.data.address != address || image->info.bytes_per_block != 4) return false;
+	auto plan = BuildDownload(*image);
+	if (!plan.valid || plan.depth_target || plan.texture.regions.empty()) return false;
+	// Copia de la imagen a un bufer en LINEAL (los regions del plan, sin el paso de tileado): niveles sin tilear.
+	std::vector<CopiaHostMip> mips;
+	uint64_t                  size = 0;
+	for (const auto& r: plan.texture.regions) {
+		const uint32_t fila = r.bufferRowLength != 0 ? r.bufferRowLength : r.imageExtent.width;
+		const uint32_t alto = r.bufferImageHeight != 0 ? r.bufferImageHeight : r.imageExtent.height;
+		mips.push_back({.mip = r.imageSubresource.mipLevel, .ancho = r.imageExtent.width, .alto = r.imageExtent.height, .fila = fila,
+		                .offset = r.bufferOffset});
+		size = std::max<uint64_t>(size, r.bufferOffset + uint64_t {fila} * alto * 4u * std::max(1u, r.imageSubresource.layerCount));
+	}
+	if (size == 0 || size > (uint64_t {64} << 20u)) return false;
+	auto buffer = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, size);
+	if (buffer->Mapped().size() < size) return false;
+	m_scheduler.EndRendering();
+	image->Download(plan.texture.regions, buffer->Handle(), 0, size);
+	vk::BufferMemoryBarrier barrier {};
+	barrier.srcAccessMask       = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eShaderWrite;
+	barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.buffer              = buffer->Handle();
+	barrier.offset              = 0;
+	barrier.size                = size;
+	m_scheduler.EndRendering();
+	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
+	                                               1, &barrier, 0, nullptr);
+	g_copia_host = {.buffer = std::move(buffer), .tick = m_scheduler.CurrentTick(), .address = address, .size = size, .mips = std::move(mips),
+	                .pendiente = true};
+	return true;
+}
+
+bool TextureCache::CopiaHostRecoger(std::vector<uint8_t>& out, uint64_t& address, std::vector<CopiaHostMip>& mips) {
+	if (!g_copia_host.pendiente || !m_scheduler.IsFree(g_copia_host.tick)) return false;
+	g_copia_host.buffer->Invalidate(0, g_copia_host.size);
+	auto mapped = g_copia_host.buffer->Mapped();
+	out.assign(mapped.data(), mapped.data() + std::min<uint64_t>(mapped.size(), g_copia_host.size));
+	address = g_copia_host.address;
+	mips    = std::move(g_copia_host.mips);
+	g_copia_host.buffer.reset();
+	g_copia_host.pendiente = false;
+	return true;
+}
+
 bool TextureCache::TryDownloadImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	if (image.depth_id) {

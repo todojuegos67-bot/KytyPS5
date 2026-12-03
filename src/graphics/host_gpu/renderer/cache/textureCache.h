@@ -144,6 +144,16 @@ public:
 	// (it would take precedence). `epoch` moves to the current one when it holds.
 	[[nodiscard]] bool IsTargetCurrent(ImageId id, const ImageInfo& requested, uint64_t& epoch);
 	void                        UpdateImage(ImageId id);
+	// (cull-nativo HiZ) Copia de la imagen que empieza en `address` a memoria propia del emulador (no a la del juego), sin
+	// esperar: la pide (hilo de render; false si ya hay una pendiente o no se puede) y la recoge cuando la GPU acabo (true:
+	// `out` = los niveles en lineal, sin el tileado del juego). Una a la vez.
+	// Sin tileado: los niveles en lineal (CopiaHostMip: offset en `out`, ancho, alto, texeles por fila). Solo 4 bytes/texel.
+	struct CopiaHostMip {
+		uint32_t mip = 0, ancho = 0, alto = 0, fila = 0;
+		uint64_t offset = 0;
+	};
+	bool CopiaHostPedir(uint64_t address);
+	bool CopiaHostRecoger(std::vector<uint8_t>& out, uint64_t& address, std::vector<CopiaHostMip>& mips);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
