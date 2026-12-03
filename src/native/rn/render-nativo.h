@@ -354,13 +354,17 @@ inline void Add(uint32_t pass, Count c, uint64_t n = 1) {
 }
 
 // (F2b, native/rn/rn-sombras.h; definidas en native/rn-sombras.cpp) Las cascadas de sombras grabadas en Vulkan.
+// Viven en el espacio GLOBAL ::RnSombras (como en rn-sombras.h / rn-sombras.cpp): se cierra RenderNativo un momento.
+struct Rec;
+} // namespace RenderNativo
 namespace RnSombras {
 [[nodiscard]] bool Activo();
 void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio);
-void OnDraw(uint32_t cap, const Rec& r, const uint32_t* packet);
+void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet);
 void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32_t* tras_raro);
 void OnAbort(uint32_t cap);
 } // namespace RnSombras
+namespace RenderNativo {
 
 // ---- la captura de una DCB (hilo del juego) ----
 struct Shadow {
