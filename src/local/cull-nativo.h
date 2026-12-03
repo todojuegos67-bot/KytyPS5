@@ -109,7 +109,7 @@ struct Vs {
 // (v10) Volcados de FALTA: hasta kVolcados por ventana de 5 s (antes 20 en toda la partida: solo salia el arranque).
 constexpr uint32_t            kVolcados = 6;
 inline std::atomic<uint32_t> g_volcados {0};
-inline std::atomic<uint64_t> g_est_viejo {0}, g_inst_dudosas {0}; // (paso 3k)
+inline std::atomic<uint64_t> g_est_viejo {0}, g_inst_dudosas {0}, g_bits_ajenos {0}; // (paso 3k / 3m)
 inline thread_local bool     t_tibio = false, t_frontera = false; // (hilo aparte: el estado del LOD leido estaba tibio / en frontera)
 // (paso 3j) FNV-1a de 64 bits.
 inline uint64_t HashBytes(const void* d, uint64_t n) noexcept {
@@ -135,7 +135,9 @@ struct Resultado {
 	bool                     verif    = false; // (paso 3j)
 	uint64_t                 tro_at = 0, tro_n = 0, tro_hash = 0; // (paso 3j) para ver si los trozos cambiaron (carga)
 	uint64_t                 reg = 0; // (paso 3j) s8 del cull, para el volcado de la camara
-	uint64_t                 lod_at = 0; uint32_t lod_st = 0; // (paso 3k) V# del par (tabla+0), para el volcado
+	uint64_t                 lod_at = 0; uint32_t lod_st = 0;
+	uint64_t                 sal_at[4] {}; // (paso 3m) las 4 salidas de este dispatch
+	uint32_t                 sal_n = 0; // (paso 3k) V# del par (tabla+0), para el volcado
 	std::atomic<bool>        resumido {false};
 	std::vector<uint8_t>     frontera; // (v9) por trozo: su instancia estuvo cerca de un umbral (LOD/vista) hace poco
 	std::vector<float>       det;      // (v9) por trozo, para el volcado: par actual, par anterior, fundido, valor de vista // (v6) con LOD e instancias del LOD nativo: las 4 salidas comparables
@@ -545,6 +547,8 @@ template <typename Leer, typename Crudo>
 	const Vs& tro = t[1];
 	const Vs& cbv = t[7];
 	for (int k = 0; k < 4; ++k) salidas[k] = t[2 + k];
+	for (int k = 0; k < 4; ++k) r->sal_at[k] = t[2 + k].Base();
+	r->sal_n = 4;
 	std::array<uint32_t, 88> cb {};
 	g_cb_stride.store(cbv.Stride(), std::memory_order_relaxed);
 	g_cb_regs.store(cbv.Records(), std::memory_order_relaxed);
@@ -2515,13 +2519,14 @@ inline void InformeAb(double fot_total) {
 		std::printf("[cull-nativo-ab] DCB 100 %% nativos %llu, con alguno en la GPU %llu (por el primero que no pudo: %s) | cambiaron entre "
 		            "las 2 pasadas %llu | primera pasada %.2f ms | DCB de verificacion %llu | camara del LOD: distinta al traducir %llu, "
 		            "movida entre envios %llu | trozos cambiados (obsoletos) %llu | Est viejos/ajenos rechazados %llu, instancias dudosas "
-		            "(superconjunto) %llu | camara movida mas que la tolerancia del objeto %llu\n",
+		            "(superconjunto) %llu | camara movida mas que la tolerancia del objeto %llu | salidas 1-3 con bits que no estan en la 0 "
+		            "(de otro dispatch, no comparadas) %llu\n",
 		            static_cast<unsigned long long>(x(g_lote.limpios)), static_cast<unsigned long long>(x(g_lote.sucios)),
 		            lm.empty() ? "-" : lm.c_str(), static_cast<unsigned long long>(x(g_lote.rotos_2a)), x(g_lote.ns_seco) / 1e6,
 		            static_cast<unsigned long long>(x(g_lote.verificados)), static_cast<unsigned long long>(x(g_cam_carrera)),
 		            static_cast<unsigned long long>(x(g_cam_mov)), static_cast<unsigned long long>(x(g_tro_obsoletos)),
 		            static_cast<unsigned long long>(x(g_est_viejo)), static_cast<unsigned long long>(x(g_inst_dudosas)),
-		            static_cast<unsigned long long>(x(g_cam_fuera_tol)));
+		            static_cast<unsigned long long>(x(g_cam_fuera_tol)), static_cast<unsigned long long>(x(g_bits_ajenos)));
 	}
 	std::printf("[cull-nativo] HiZ a memoria propia: pedidas %llu, recogidas %llu, no se pudo %llu, volcadas %d\n",
 	            static_cast<unsigned long long>(g_hizc.pedidas.exchange(0)), static_cast<unsigned long long>(g_hizc.recogidas.exchange(0)),
@@ -2842,6 +2847,20 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 		return;
 	}
 	const uint32_t n = std::min<uint32_t>(r->palabras, static_cast<uint32_t>(bytes / 4u));
+	// (paso 3m) Las salidas 1-3 del CS f133d4a008c3259d son subconjuntos de la 0 (pc 0x8d0-0x8dc: todas con "vis", s0;
+	// las 4 se guardan juntas en pc 0x95c-0x974). Si en la memoria del juego la salida k tiene un trozo que la salida 0 del
+	// MISMO dispatch no tiene, esos bits no son de este dispatch (el arena reutilizo la direccion): no se comparan. Log
+	// 20261204-003103: la FALTA REAL de verificacion (dispatch 2259, salida 1, LOD) con el par de la GPU = el de la CPU.
+	if (k != 0 && !r->cascada && r->sal_n == 4 && r->sal_at[0] >= 0x10000) {
+		thread_local std::array<uint32_t, 2048> g0 {};
+		bool ajeno = !leer_juego(r->sal_at[0], g0.data(), uint64_t {n} * 4u);
+		for (uint32_t w = 0; w < n && !ajeno; ++w) ajeno = (g[w] & ~g0[w]) != 0;
+		if (ajeno) {
+			g_c.obsoletos.fetch_add(1, std::memory_order_relaxed);
+			g_bits_ajenos.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
 	// (paso 3j) Con FALTAN: los trozos del juego siguen siendo los del calculo? Si no (la carga: la malla llega por copias
 	// de la GPU), obsoleto, no FALTA (log 233158: "plano [superconjunto]" dp -14 al empezar, dispatch 18).
 	{
