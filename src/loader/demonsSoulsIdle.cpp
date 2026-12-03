@@ -11,6 +11,7 @@
 #include "local/cadena.h" // (paso-largo)
 #include "local/live-switch.h"
 #include "local/ocio-trabajadores.h" // (ocio1, KYTY_OCIO_AB)
+#include "local/nca-espera.h" // (nca-espera: despertar a los dormidos largos)
 
 #include <atomic>
 #include <chrono>
@@ -187,6 +188,9 @@ void Install(Program* program) {
 	Xbyak::ClearError();
 	Xbyak::CodeGenerator code(PageSize, reinterpret_cast<void*>(allocated));
 	(void)OcioTrabajadores::Cfg(); // (ocio1) read (and the TSC timed, when asked) before the job workers run
+	NcaEspera::g_despertar = [] {  // (nca-espera, KYTY_NCA_ESPERA=1 only: the mix's helper is queued)
+		if (OcioTrabajadores::g_largos.load(std::memory_order_relaxed) != 0) OcioTrabajadores::TrabajoCogido();
+	};
 	EmitThunk(code, reinterpret_cast<const void*>(poll), reinterpret_cast<const void*>(&WaitForWork),
 	          &OcioTrabajadores::g_largos, reinterpret_cast<const void*>(&WorkTaken));
 	// The wait for work's backoff, beside it.
