@@ -60,7 +60,7 @@ namespace P = Libs::Graphics::Pm4;
 inline std::atomic<int>  g_mode {-1};
 inline std::atomic<int>* g_ab_slot = nullptr;
 inline bool              g_ab      = false;
-constexpr int            MaxNames  = 8;
+constexpr int            MaxNames  = 16; // (F6: 8 -> 16, los pases de compute se suman a la lista)
 inline char              g_want[MaxNames][48] {};
 inline int               g_want_n = 0;
 
@@ -149,7 +149,7 @@ inline void Install(uint64_t base, uint64_t size, bool is_eboot) {
 }
 
 // ---- nombres de pase vistos (ids pequenos) ----
-constexpr uint32_t MaxPasses = 16;
+constexpr uint32_t MaxPasses = 32; // (F6: 16 -> 32, pases de compute y sus ambitos SSR*)
 inline std::atomic<uint64_t> g_pass_ptr[MaxPasses] {};
 inline char                  g_pass_name[MaxPasses][48] {};
 inline std::atomic<uint32_t> g_pass_n {0};
@@ -254,11 +254,13 @@ struct Shadow {
 	uint64_t cx_set[P::CX_NUM / 64 + 1];
 	uint64_t idx = 0, args = 0;
 	bool     idx_set = false, args_set = false;
+	uint64_t dargs = 0;        // (F6) base de argumentos de DISPATCH_INDIRECT (SET_BASE de compute)
+	bool     dargs_set = false;
 	void     Reset() {
         std::memset(sh_set, 0, sizeof(sh_set));
         std::memset(cx_set, 0, sizeof(cx_set));
-        idx = args = 0;
-        idx_set = args_set = false;
+        idx = args = dargs = 0;
+        idx_set = args_set = dargs_set = false;
 	}
 	void SetSh(uint32_t r, uint32_t v) {
 		if (r >= P::SH_NUM) return;
@@ -399,6 +401,9 @@ inline bool Pairs(const uint32_t* p, F&& set) {
 	return true;
 }
 
+// (F6, native/rn/rn-compute.h, incluido al final) un dispatch del pase a la lista nativa.
+inline void EmitDispatch(Cap& c, const uint32_t* packet, uint32_t len);
+
 // Lee [b, e) con el estado de la captura.
 inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 	Shadow& s = c.s;
@@ -448,6 +453,9 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 				if (len == 4u && (b[1] & 0xfu) == 1u && ((h >> 1u) & 3u) == 0u) {
 					s.args     = (b[2] & ~0x7ull) | (uint64_t {b[3] & 0xffffu} << 32u);
 					s.args_set = true;
+				} else if (len == 4u && (b[1] & 0xfu) == 1u && ((h >> 1u) & 3u) == 1u) { // (F6: base de compute)
+					s.dargs     = (b[2] & ~0x7ull) | (uint64_t {b[3] & 0xffffu} << 32u);
+					s.dargs_set = true;
 				}
 				break;
 			case P::IT_SET_UCONFIG_REG:
@@ -457,7 +465,10 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 			case P::IT_INDEX_BUFFER_SIZE:
 			case P::IT_NUM_INSTANCES: break;
 			case P::IT_DISPATCH_DIRECT:
-			case P::IT_DISPATCH_INDIRECT: Add(c.pass, CDispatches); break;
+			case P::IT_DISPATCH_INDIRECT:
+				Add(c.pass, CDispatches);
+				EmitDispatch(c, b, len); // (F6: a la lista, VERIFICAR en el hilo de render)
+				break;
 			default:
 				if (IsDrawOp(op)) {
 					Emit(c, b, len);
@@ -665,3 +676,5 @@ inline void MaybeReport() {
 }
 
 } // namespace RenderNativo
+
+#include "native/rn/rn-compute.h" // (F6: los dispatches de compute en la lista nativa)
