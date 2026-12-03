@@ -1489,6 +1489,8 @@ const Row kRows[] = {
 	// (bossrush-niebla) the fog screen over the travel and the way back
 	{{"Accediendo a la arena", "Entering the arena", "Entrando na arena", "Entrée dans l'arène", "Accesso all'arena", "Betrete die Arena"}},
 	{{"Volviendo", "Returning", "Voltando", "Retour", "Ritorno", "Rückkehr"}},
+	{{"Has perdido", "Defeated", "Derrotado", "Vaincu", "Sconfitto", "Besiegt"}}, // (brmuerte) the way back after a death
+	{{"Volviendo a tu mundo", "Returning to your world", "Voltando ao seu mundo", "Retour dans votre monde", "Ritorno al tuo mondo", "Rückkehr in deine Welt"}},
 	{{"¡Lucha!", "Fight!", "Lute!", "Combattez !", "Combatti!", "Kämpfe!"}}, // (brcuenta) the countdown's zero
 	{{"1000 almas y un objeto al volver", "1000 souls and an item on your return", "1000 almas e um item ao voltar", "1000 âmes et un objet au retour", "1000 anime e un oggetto al ritorno", "1000 Seelen und ein Gegenstand bei der Rückkehr"}},
 	{{"AVISO: la partida sigue siendo la del Boss Rush (no se pudo restaurar al arrancar). Restaura la copia.", "WARNING: the save is still the Boss Rush one (it could not be restored at start). Restore the copy.", "AVISO: o save ainda é o do Boss Rush (não foi possível restaurar ao iniciar). Restaure a cópia.", "ATTENTION : la sauvegarde est encore celle du Boss Rush (restauration impossible au démarrage). Restaurez la copie.", "ATTENZIONE: il salvataggio è ancora quello del Boss Rush (impossibile ripristinarlo all'avvio). Ripristina la copia.", "WARNUNG: Der Spielstand ist noch der des Boss Rush (beim Start nicht wiederherstellbar). Stelle die Kopie wieder her."}},
