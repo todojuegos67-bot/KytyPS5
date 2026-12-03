@@ -300,11 +300,19 @@ inline constexpr const char* DescNames[Descs] = {"-",           "COMPLETA",     
 //    s_cbranch_scc0 al final sin descartar); parametros en [3]+0x10..+0x40.
 // Con el interruptor a 0 el PS no descarta nada: el draw es solo profundidad y se describe COMPLETO (sin PS). Con el
 // fundido activo: DPsFundido (lo dibuja el camino de siempre hasta recompilar el fundido).
-enum PsClase : uint32_t { PsDesconocido = 0, PsNulo = 1, PsFundidoInstancia = 2, PsFundidoObjeto = 3 };
+// (12-03, log 20261203-105934-167, volcados del log desensamblados) Mas: f792fc4f (121) = el fundido por instancia de
+// 8db9a7; a6f0b136 (118) = el fundido por objeto con el interruptor en [3]+0x2c; bb2e200a (153) y 5595b3bc (154) = el
+// fundido por instancia + un tramado de LOD SIN interruptor (umbral por instancia: ver Describe); b8807462 (134) y
+// 8b353840 (136) = fundido + RECORTE ALFA de verdad (textura [3]+0x280 / [2]+0x140, umbral [3]+0x54 / [2]+0x34):
+// quedan desconocidos (hay que recompilarlos con su textura).
+enum PsClase : uint32_t { PsDesconocido = 0, PsNulo = 1, PsFundidoInstancia = 2, PsFundidoObjeto = 3, PsFundidoObjeto2C = 4,
+	                      PsFundidoMasLod = 5 };
 [[nodiscard]] inline PsClase ClaseDePs(uint64_t h, uint32_t dw) {
 	if (h == 0x8c3e2137be9ee141ull && dw == 3) return PsNulo;
-	if (h == 0x8db9a74651efd128ull && dw == 121) return PsFundidoInstancia;
+	if ((h == 0x8db9a74651efd128ull || h == 0xf792fc4fcf3ba99cull) && dw == 121) return PsFundidoInstancia;
 	if (h == 0xc490792e53f3dbacull && dw == 118) return PsFundidoObjeto;
+	if (h == 0xa6f0b1369dcd5a88ull && dw == 118) return PsFundidoObjeto2C;
+	if ((h == 0xbb2e200a70a8bb34ull && dw == 153) || (h == 0x5595b3bc28256940ull && dw == 154)) return PsFundidoMasLod;
 	return PsDesconocido;
 }
 constexpr uint64_t ShadowVsFnv = 0x8dfa4189bc0b0195ull;
@@ -320,6 +328,9 @@ inline constexpr VsConocido ShadowVsInst[] = {
     {0xe4c165dcd83b4abcull, 93}, {0x616745d3501f6db6ull, 95}, {0x9c5f1fe2d67ef309ull, 75}};
 
 }  // namespace RenderNativo
+namespace Libs::LibKernel::Memory {
+bool TryReadGpuCleanBackingToHost(uint64_t vaddr, void* data, uint64_t size); // (kernel/memory.h)
+}
 namespace Libs::Graphics {
 bool HostMemoryRangeIsReadable(uint64_t addr, uint64_t size); // (graphics/host_gpu/hostMemory.h)
 }
@@ -487,6 +498,7 @@ inline std::atomic<uint64_t> g_diff[MaxPasses][Fields] {};
 inline std::atomic<uint64_t> g_herencia[MaxPasses][Fields] {};
 inline std::atomic<uint64_t> g_unknown_op[256] {};
 inline std::atomic<uint64_t> g_desc[MaxPasses][Descs] {};
+inline std::atomic<uint64_t> g_copias_lineales {0}; // (copias lineales del juego vistas en las capturas)
 // (diagnostico) prog_es/prog_ps distintos: [directo / indirecto / sin fuente][fuente ahora = PM4 / = lista / otra]
 inline std::atomic<uint64_t> g_src[3][3] {};
 inline void Add(uint32_t pass, Count c, uint64_t n = 1) {
@@ -610,6 +622,28 @@ inline void Close(Cap* c) {
 
 // (F2a) La descripcion nativa del draw `packet` con el estado de la captura (hilo del juego, en el draw siguiente: la
 // lista y sus datos ya estan escritos). Solo lee memoria del juego legible (Readable).
+// (12-03, log 20261203-105934-167: tabla_ilegible / sin_camara) Lectura SEGURA de la memoria del juego para la descripcion:
+// la copia del backing (TryReadGpuCleanBackingToHost, como cull-nativo): legible aunque la vigilancia tenga la pagina
+// sin acceso, y falla si la GPU escribio esos bytes (la copia de la CPU no vale). Sin fallos de pagina en el hilo del juego.
+[[nodiscard]] inline bool Lee(uint64_t addr, void* out, uint64_t n) {
+	if (addr < 0x10000 || addr >= (uint64_t {1} << 47u) || n == 0) return false;
+	return Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(addr, out, n);
+}
+[[nodiscard]] inline uint64_t Lee64(uint64_t addr, bool& ok) {
+	uint64_t v = 0;
+	ok         = ok && Lee(addr, &v, 8);
+	return v & 0xffffffffffffull;
+}
+// Motivos de tabla_ilegible (diagnostico).
+enum TablaWhy : uint32_t { TwLista, TwVs, TwStride, TwIndice, TwFilas, TwObj, TwN };
+inline constexpr const char* TablaWhyNames[TwN] = {"lista", "V#", "stride", "indice", "filas", "objeto"};
+inline std::atomic<uint64_t> g_tabla_why[TwN] {};
+inline std::atomic<uint64_t> g_lod_umbral[3] {}; // (PS fundido+LOD: umbral > 1 / == 1 / < 1)
+[[nodiscard]] inline Desc TablaMal(TablaWhy w) {
+	g_tabla_why[w].fetch_add(1, std::memory_order_relaxed);
+	return DTablaIlegible;
+}
+
 [[nodiscard]] inline Desc Describe(const Cap& c, const uint32_t* packet, uint32_t len, Rec& r) {
 	const Shadow& s = c.s;
 	if (((packet[0] >> 8u) & 0xffu) != P::IT_DRAW_INDEX_OFFSET_2 || len < 5u) return DNoIndexado;
@@ -633,33 +667,31 @@ inline void Close(Cap* c) {
 			if (ps_clase == PsDesconocido) return DPsPuesto;
 		}
 	}
-	// La lista del PS (USER_DATA_PS_0/1): para el interruptor de los PS de fundido.
-	uint64_t ps_list = 0;
-	if (ps_clase == PsFundidoInstancia || ps_clase == PsFundidoObjeto) {
+	// La lista del PS (USER_DATA_PS_0/1): interruptores de los PS de fundido.
+	uint64_t ps_l[4] {};
+	if (ps_clase != PsNulo) {
 		if (!s.HasSh(P::SPI_SHADER_USER_DATA_PS_0) || !s.HasSh(P::SPI_SHADER_USER_DATA_PS_0 + 1u)) return DPsSinDatos;
-		ps_list = (s.sh[P::SPI_SHADER_USER_DATA_PS_0] | uint64_t {s.sh[P::SPI_SHADER_USER_DATA_PS_0 + 1u]} << 32u) &
-		          0xffffffffffffull;
-		if (!Readable(ps_list, 32)) return DPsSinDatos;
+		const uint64_t ps_list = (s.sh[P::SPI_SHADER_USER_DATA_PS_0] | uint64_t {s.sh[P::SPI_SHADER_USER_DATA_PS_0 + 1u]} << 32u) &
+		                         0xffffffffffffull;
+		if (!Lee(ps_list, ps_l, sizeof(ps_l))) return DPsSinDatos;
+		for (auto& x: ps_l) x &= 0xffffffffffffull;
 	}
-	if (ps_clase == PsFundidoObjeto) { // [3]+0x28 != 0: fundido activo
-		const uint64_t l3 = *reinterpret_cast<const uint64_t*>(ps_list + 0x18) & 0xffffffffffffull;
-		if (!Readable(l3 + 0x28, 4)) return DPsSinDatos;
-		if (*reinterpret_cast<const uint32_t*>(l3 + 0x28) != 0) return DPsFundido;
+	if (ps_clase == PsFundidoObjeto || ps_clase == PsFundidoObjeto2C) { // [3]+0x28 / +0x2c != 0: fundido activo
+		uint32_t g = 0;
+		if (!Lee(ps_l[3] + (ps_clase == PsFundidoObjeto ? 0x28u : 0x2cu), &g, 4)) return DPsSinDatos;
+		if (g != 0) return DPsFundido;
 	}
 	if (!s.HasSh(P::SPI_SHADER_USER_DATA_GS_0) || !s.HasSh(P::SPI_SHADER_USER_DATA_GS_0 + 1u)) return DSinTabla;
 	if (!s.idx_set) return DSinIndices;
 	if (s.index32 < 0) return DSinTipoIndice;
 	const uint64_t list = s.sh[P::SPI_SHADER_USER_DATA_GS_0] | uint64_t {s.sh[P::SPI_SHADER_USER_DATA_GS_0 + 1u]} << 32u;
-	if (!Readable(list, 32)) return DTablaIlegible;
-	uint64_t l[4];
-	std::memcpy(l, reinterpret_cast<const void*>(list), sizeof(l));
-	for (auto& p: l) p &= 0xffffffffffffull;
-	if (!Readable(l[0] + 0x10, 16) || !Readable(l[2] + 0x10, 16) || (vs == 1 && !Readable(l[3] + 0x14, 16)))
-		return DTablaIlegible;
+	uint64_t       l[4];
+	if (!Lee(list, l, sizeof(l))) return TablaMal(TwLista);
+	for (auto& x: l) x &= 0xffffffffffffull;
 	uint32_t v[4], o[4];
-	std::memcpy(v, reinterpret_cast<const void*>(l[0] + 0x10), sizeof(v));
-	std::memcpy(o, reinterpret_cast<const void*>(l[2] + 0x10), sizeof(o));
+	if (!Lee(l[0] + 0x10, v, sizeof(v)) || !Lee(l[2] + 0x10, o, sizeof(o))) return TablaMal(TwVs);
 	uint64_t obase = o[0] | uint64_t {o[1] & 0xffffu} << 32u;
+	float    obj[12] {};
 	if (vs == 2) {
 		// Instanciado (gpu_rn_sombras.vert): fila = V# de lista[2] + ((s10 & 0xffff) + instance_id) * stride; s10 =
 		// USER_DATA_GS_2 (si no esta en la DCB: 0, como el gancho de DsNat exigia; VERIFICAR lo dira).
@@ -670,27 +702,45 @@ inline void Close(Cap* c) {
 			idx           = s.sh[P::SPI_SHADER_USER_DATA_GS_0 + 2u] & 0xffffu;
 			r.s10_asumido = 0;
 		}
-		if (ostride < 48u || idx >= o[2]) return DTablaIlegible;
-		if (ps_clase == PsFundidoInstancia) {
-			// (8db9a7) el dword +152 del elemento de la instancia en el bufer de la lista del PS [2]+0x10
-			const uint64_t p2 = *reinterpret_cast<const uint64_t*>(ps_list + 0x10) & 0xffffffffffffull;
-			if (!Readable(p2 + 0x10, 16)) return DPsSinDatos;
-			uint32_t pv[4];
-			std::memcpy(pv, reinterpret_cast<const void*>(p2 + 0x10), sizeof(pv));
+		if (ostride < 48u) return TablaMal(TwStride);
+		if (idx >= o[2]) return TablaMal(TwIndice);
+		if (ps_clase == PsFundidoInstancia || ps_clase == PsFundidoMasLod) {
+			// (8db9a7 / f792fc4f / bb2e200a / 5595b3bc) el dword +152 del elemento de la instancia, en el bufer del V# de
+			// (lista del PS)[2]+0x10: != 0 = fundido activo
+			uint32_t pv[8];
+			if (!Lee(ps_l[2] + 0x10, pv, sizeof(pv))) return DPsSinDatos;
 			const uint64_t pbase   = pv[0] | uint64_t {pv[1] & 0xffffu} << 32u;
 			const uint32_t pstride = (pv[1] >> 16u) & 0x3fffu;
-			if (pstride < 156u || idx >= pv[2] || !Readable(pbase + uint64_t {idx} * pstride + 152u, 4)) return DPsSinDatos;
-			if (*reinterpret_cast<const uint32_t*>(pbase + uint64_t {idx} * pstride + 152u) != 0) return DPsFundido;
+			uint32_t       g       = 0;
+			if (pstride < 156u || idx >= pv[2] || !Lee(pbase + uint64_t {idx} * pstride + 152u, &g, 4)) return DPsSinDatos;
+			if (g != 0) return DPsFundido;
+			if (ps_clase == PsFundidoMasLod) {
+				// (bb2e200a / 5595b3bc) ademas, SIN interruptor: ruido (UNORM, <= 1) >= umbral -> descarta, umbral = el dword
+				// cam[0x6ac] del elemento de la instancia en el bufer del V# de (lista PS)[2]+0x20 (pv[4..7]), cam =
+				// (lista PS)[1]. Solo con umbral > 1 seguro que no descarta nada.
+				uint32_t sel = 0;
+				float    umbral = 0.0f;
+				const uint64_t b2 = pv[4] | uint64_t {pv[5] & 0xffffu} << 32u;
+				const uint32_t st2 = (pv[5] >> 16u) & 0x3fffu;
+				if (!Lee(ps_l[1] + 0x6ac, &sel, 4) || st2 == 0 || idx >= pv[6] || 4ull * sel + 4u > st2 ||
+				    !Lee(b2 + uint64_t {idx} * st2 + 4ull * sel, &umbral, 4))
+					return DPsSinDatos;
+				g_lod_umbral[umbral > 1.0f ? 0 : umbral == 1.0f ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+				if (!(umbral > 1.0f)) return DPsFundido;
+			}
 		}
 		obase += uint64_t {idx} * ostride;
+		if (!Lee(obase, obj, sizeof(obj))) return TablaMal(TwFilas);
+	} else {
+		if (ps_clase != PsNulo) return DPsSinDatos; // (con el VS de 121 dwords solo sin PS)
+		if (!Lee(obase, obj, sizeof(obj)) || !Lee(l[3] + 0x14, r.t3, sizeof(r.t3))) return TablaMal(TwObj);
 	}
-	if (vs == 1 && ps_clase == PsFundidoInstancia) return DPsSinDatos; // (indice de instancia solo en los instanciados)
-	if (!Readable(obase, 0x30)) return DTablaIlegible;
-	// La camara: la ultima copia de la DCB cuyo destino es lista[1] (la vista de la cascada), entera (0x720 bytes).
+	// La camara: la ultima copia de la DCB a lista[1] (la vista de la cascada, 0xa00eb0 -> 0x9131c0: la copia lineal
+	// del juego, un dispatch de cs_memset32, o un DMA_DATA), entera (0x720 bytes); se lee al grabar (Lee).
 	uint64_t cam = 0;
 	for (uint32_t k = 0; k < Shadow::Copies && k < s.ncopies; ++k)
 		if (s.copy_dst[k] == l[1] && s.copy_bytes[k] >= 0x720u) cam = s.copy_src[k];
-	if (cam == 0 || !Readable(cam, 0x720)) return DSinCamara;
+	if (cam == 0) return DSinCamara;
 	r.vbase    = v[0] | uint64_t {v[1] & 0xffffu} << 32u;
 	r.vstride  = (v[1] >> 16u) & 0x3fffu;
 	r.vrecords = v[2];
@@ -701,17 +751,15 @@ inline void Close(Cap* c) {
 	r.ibase    = s.idx;
 	r.cam_src  = cam;
 	r.cam_dst  = l[1];
-	const auto* of = reinterpret_cast<const float*>(obase);
 	if (vs == 2) {
 		r.vs = 1;
-		std::memcpy(r.obj, of, 12 * sizeof(float)); // filas r0 (+0), r1 (+16), r2 (+32)
+		std::memcpy(r.obj, obj, sizeof(r.obj)); // filas r0 (+0), r1 (+16), r2 (+32)
 		std::memset(r.t3, 0, sizeof(r.t3));
 		return DOk;
 	}
 	r.vs = 0;
-	std::memcpy(r.obj, of, 8 * sizeof(float));      // s24..s31
-	std::memcpy(r.obj + 8, of + 8, 4 * sizeof(float)); // s48..s51 (@0x20)
-	std::memcpy(r.t3, reinterpret_cast<const void*>(l[3] + 0x14), sizeof(r.t3));
+	std::memcpy(r.obj, obj, 8 * sizeof(float));      // s24..s31
+	std::memcpy(r.obj + 8, obj + 8, 4 * sizeof(float)); // s48..s51 (@0x20)
 	return DOk;
 }
 
@@ -822,6 +870,35 @@ inline bool PairsP(const uint32_t* p, F&& set) {
 	return true;
 }
 
+// (12-03) La copia lineal del juego (0x912e60: cs_memset32, dst[i] = src[i % periodo]) que 0xa00eb0 -> 0x9131c0 usa
+// para copiar la vista de la cascada al bufer de camara: un DISPATCH_DIRECT con 12 user data de computo = V# origen,
+// V# destino, V# parametros {cuenta, periodo} (las mismas comprobaciones que DemonsSouls::LinearCopyOf). Se apunta como
+// una copia (origen, destino, bytes) igual que un DMA_DATA.
+inline void CopiaLineal(Cap& c, const uint32_t* /*b*/, uint32_t len) {
+	Shadow& s = c.s;
+	if (len < 5u) return;
+	uint32_t ud[12];
+	for (uint32_t i = 0; i < 12; ++i) {
+		if (!s.HasSh(P::COMPUTE_USER_DATA_0 + i)) return;
+		ud[i] = s.sh[P::COMPUTE_USER_DATA_0 + i];
+	}
+	if (ud[3] != 0x00014004u || ud[7] != 0x00014004u || (ud[1] & 0xffff0000u) != 0x00040000u ||
+	    (ud[5] & 0xffff0000u) != 0x00040000u || ud[11] != 0x0004dfacu || (ud[9] & 0xffff0000u) != 0x00100000u)
+		return;
+	const uint64_t src = ud[0] | uint64_t {ud[1] & 0xffffu} << 32u, dst = ud[4] | uint64_t {ud[5] & 0xffffu} << 32u;
+	const uint64_t par = ud[8] | uint64_t {ud[9] & 0xffffu} << 32u;
+	uint32_t       cp[2] {};
+	if (src == 0 || dst == 0 || !Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(par, cp, sizeof(cp)) || cp[0] == 0 ||
+	    cp[1] < cp[0])
+		return;
+	const uint32_t k = s.ncopies % Shadow::Copies;
+	s.copy_src[k]    = src;
+	s.copy_dst[k]    = dst;
+	s.copy_bytes[k]  = cp[0] * 4u;
+	++s.ncopies;
+	g_copias_lineales.fetch_add(1, std::memory_order_relaxed);
+}
+
 // Lee [b, e) con el estado de la captura.
 inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 	Shadow& s = c.s;
@@ -899,6 +976,8 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 			case P::IT_INDEX_BUFFER_SIZE:
 			case P::IT_NUM_INSTANCES: break;
 			case P::IT_DISPATCH_DIRECT:
+				CopiaLineal(c, b, len); // (la copia de la vista de la cascada a la camara: dispatch de cs_memset32)
+				[[fallthrough]];
 			case P::IT_DISPATCH_INDIRECT:
 				Add(c.pass, CDispatches), c.tras_raro = b + len;
 				EmitDispatch(c, b, len); // (F6: a la lista, VERIFICAR en el hilo de render)
@@ -1204,6 +1283,14 @@ inline void MaybeReport() {
 				std::printf("\n");
 			}
 		}
+		std::printf("[render-nativo] F2a tabla_ilegible por motivo (acumulado):");
+		for (uint32_t w = 0; w < TwN; ++w)
+			std::printf(" %s=%llu", TablaWhyNames[w], static_cast<unsigned long long>(g_tabla_why[w].load(std::memory_order_relaxed)));
+		std::printf(" | copias lineales vistas %llu | PS fundido+LOD umbral >1 %llu, ==1 %llu, <1 %llu\n",
+		            static_cast<unsigned long long>(g_copias_lineales.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_lod_umbral[0].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_lod_umbral[1].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_lod_umbral[2].load(std::memory_order_relaxed)));
 		std::printf("[render-nativo] VERIFICAR 1 de cada %u draws; programas en otra direccion con el MISMO codigo (copias por "
 		            "recurso, cuentan como iguales): %llu\n", VerifCada(),
 		            static_cast<unsigned long long>(g_copias.load(std::memory_order_relaxed)));

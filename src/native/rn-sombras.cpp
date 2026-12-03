@@ -161,7 +161,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		RnEnvio::Descartar(l);
 	};
 	if (e.dibujos.empty()) return descartar(COmitidos);
-	if (e.mezcla_camara || e.cam == 0 || !RenderNativo::Readable(e.cam, 0x720)) return descartar(CSinCamara);
+	if (e.mezcla_camara || e.cam == 0) return descartar(CSinCamara);
 	Dyn d {};
 	if (!LeerDyn(c, d)) return descartar(CSinDyn);
 	const auto pipe   = static_cast<VkPipeline>(reinterpret_cast<void*>(g_vk.pipeline.load(std::memory_order_acquire)));
@@ -213,7 +213,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	// La camara de la cascada (0x720 bytes de la vista en la memoria del juego) al anillo de este hilo.
 	const RnEnvio::Subida cam = RnEnvio::Subir(l, 0x720, 256);
 	if (cam.cpu == nullptr) return descartar(CSinVk);
-	std::memcpy(cam.cpu, reinterpret_cast<const void*>(e.cam), 0x720);
+	// (lectura segura del backing, como la descripcion: la vista de la cascada la escribio la CPU del juego)
+	if (!RenderNativo::Lee(e.cam, cam.cpu, 0x720)) return descartar(CSinCamara);
 	const auto&     D  = RnEnvio::Vk();
 	VkCommandBuffer cb = RnEnvio::Comandos(l);
 	if (cb == VK_NULL_HANDLE) return descartar(CSinLista);
