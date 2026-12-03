@@ -156,4 +156,87 @@ inline void Line(uint64_t stores, uint64_t store_us) {
 	last_ns = now;
 }
 
+// --- Compute dispatches (KYTY_TABLA_GEMELA_CS=1, off by default; only "1" turns it on) ---------------------------------
+// A dispatch shader's copy at a new address went the normal way twice (TableDispatch takes a shader only from its second
+// normal-path sighting: TableDispatchSeen), each evaluating its resource tables in full. With it on, the copy's SECOND
+// dispatch goes the table way at once when a twin - the same code hash and the same dispatch words but the address -
+// already went the table way (its program and pipeline made, never refused) and no copy of that code was ever taken by
+// a special path (linear copy, clears): its own program is made as before and must be the twin's very program, else the
+// dispatch goes the normal way as before. The first dispatch of every copy still goes the normal way (special paths).
+inline bool OnCs() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_TABLA_GEMELA_CS");
+		const bool  is    = value != nullptr && std::string_view(value) == "1";
+		std::printf("[gemela] compute %s (KYTY_TABLA_GEMELA_CS=%s): %s\n", is ? "ON" : "off", is ? "1" : "0",
+		            is ? "la copia nueva de un compute shader va por tabla desde su 2o dispatch si su gemelo ya iba (1 dispatch "
+		                 "por la ruta normal en vez de 2)"
+		               : "cada copia de un compute shader pasa 2 dispatches por la ruta normal antes de la tabla, como antes");
+		std::fflush(stdout);
+		return is;
+	}();
+	return on;
+}
+inline uint64_t TwinKeyCs(uint64_t cs_hash, uint64_t w1, uint64_t w2, uint64_t w3) {
+	const uint64_t words[5] = {0xC5C5C5C5ull, cs_hash, w1, w2, w3};
+	return XXH3_64bits(words, sizeof(words));
+}
+enum CsReason { CsAdopted, CsNoTwin, CsSpecial, CsProgram, CsPending, CsReasons };
+inline std::atomic<uint64_t> g_cs_count[CsReasons] {};
+// The normal-path dispatches still made to learn a copy (first sightings): from TableDispatch's refusal to the next table
+// try on this thread (TableTry / TableDispatch) - their cost, measured in this session, is what an adoption avoids.
+inline thread_local int64_t   t_cs_normal_begin = 0;
+inline std::atomic<uint64_t>  g_cs_normal_n {0}, g_cs_normal_us {0};
+inline thread_local uint64_t  t_cs_frame = 0, t_cs_frame_adopted = 0;
+inline std::atomic<uint32_t>  g_cs_frame_lines {0};
+inline void CsNormalBegin() {
+	t_cs_normal_begin = NowNs();
+}
+inline void CsNormalEnd() {
+	if (t_cs_normal_begin == 0) return;
+	const auto ns     = NowNs() - t_cs_normal_begin;
+	t_cs_normal_begin = 0;
+	if (ns > 0 && ns < 50000000) {
+		g_cs_normal_n.fetch_add(1, std::memory_order_relaxed);
+		g_cs_normal_us.fetch_add(static_cast<uint64_t>(ns / 1000), std::memory_order_relaxed);
+	}
+}
+inline double CsNormalUs() {
+	const auto n = g_cs_normal_n.load(std::memory_order_relaxed);
+	return n != 0 ? static_cast<double>(g_cs_normal_us.load(std::memory_order_relaxed)) / static_cast<double>(n) : 0.0;
+}
+// Once a frame closes with >= 16 compute adoptions: the arrival frame's line (at most 200 a session).
+inline void CsFrame(uint64_t frame) {
+	if (t_cs_frame == frame) return;
+	if (t_cs_frame_adopted >= 16 && g_cs_frame_lines.fetch_add(1, std::memory_order_relaxed) < 200) {
+		const double each = CsNormalUs();
+		std::printf("[gemela] llegada compute: fotograma %llu: %llu dispatches por tabla desde su 2o dispatch (gemelo) | "
+		            "dispatches por la ruta normal evitados %llu x %.0f us (medido) = %.1f ms del hilo de render evitados\n",
+		            static_cast<unsigned long long>(t_cs_frame), static_cast<unsigned long long>(t_cs_frame_adopted),
+		            static_cast<unsigned long long>(t_cs_frame_adopted), each,
+		            static_cast<double>(t_cs_frame_adopted) * each / 1000.0);
+		std::fflush(stdout);
+	}
+	t_cs_frame         = frame;
+	t_cs_frame_adopted = 0;
+}
+inline void LineCs() {
+	static int64_t  last_ns = 0;
+	static uint64_t last[CsReasons] {};
+	const auto      now = NowNs();
+	if (last_ns != 0 && now - last_ns < 5000000000LL) return;
+	uint64_t cur[CsReasons], d[CsReasons], any = 0;
+	for (int i = 0; i < CsReasons; ++i) cur[i] = g_cs_count[i].load(std::memory_order_relaxed), d[i] = cur[i] - last[i], any |= d[i];
+	if (last_ns != 0 && any != 0) {
+		const double each = CsNormalUs();
+		std::printf("[gemela] compute 5 s: por tabla desde su 2o dispatch %llu (~%.1f ms evitados, %.0f us cada dispatch normal "
+		            "medido) | como antes: sin gemelo %llu, codigo de ruta especial %llu, programa distinto %llu, compilando %llu\n",
+		            static_cast<unsigned long long>(d[CsAdopted]), static_cast<double>(d[CsAdopted]) * each / 1000.0, each,
+		            static_cast<unsigned long long>(d[CsNoTwin]), static_cast<unsigned long long>(d[CsSpecial]),
+		            static_cast<unsigned long long>(d[CsProgram]), static_cast<unsigned long long>(d[CsPending]));
+		std::fflush(stdout);
+	}
+	for (int i = 0; i < CsReasons; ++i) last[i] = cur[i];
+	last_ns = now;
+}
+
 } // namespace TablaGemela
