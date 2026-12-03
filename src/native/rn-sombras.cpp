@@ -333,8 +333,9 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	// (12-03, log 20261203-211711-683: abandonadas 2575 de 2577 -> sin comparaciones ni diagnostico) 1 de cada 32 instancias
 	// por cascada se graba SIN tope (para VERIFICAR y [rn-sombras-diag]).
 	static std::atomic<uint32_t> n_inst[4] {};
-	const bool sin_tope = (n_inst[c].fetch_add(1, std::memory_order_relaxed) & 31u) == 0;
-	const auto tarde = [&] { return !sin_tope && RnEnvio::AhoraNs() - t_cierre > tope_ns; };
+	// (12-03, log 20261203-221021-391: las sin tope costaban hasta 27 ms) 1 de cada 128, con tope x3 (no ilimitado).
+	const bool sin_tope = (n_inst[c].fetch_add(1, std::memory_order_relaxed) & 127u) == 0;
+	const auto tarde = [&] { return RnEnvio::AhoraNs() - t_cierre > (sin_tope ? 3u : 1u) * tope_ns; };
 	// Medida por partes (ns): antes de los draws, mallas (Lee + anillo), grabar, cerrar/asociar.
 	uint64_t t_parte = t_cierre;
 	const auto parte = [&](Cuenta k) {
@@ -413,6 +414,11 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		VkDeviceSize uvo;
 	};
 	std::vector<Subido> subidos;
+	// (12-03, log 20261203-221021-391: "mallas" 2-27 ms por instancia EN EL HILO DEL JUEGO -> fotograma +30 ms y picos de
+	// 300 ms) Leer las mallas de la memoria del juego (Lee) es lo caro: presupuesto por lista de 512 KiB leidos (tambien en
+	// las instancias sin tope) y por draw 16 K indices / 64 KiB de vertices; lo que no quepa se omite (cobertura).
+	uint64_t leidos = 0;
+	constexpr uint64_t PresupuestoLista = 512u << 10u;
 	const auto subir = [&](const Dibujo& dr, Enlace& en) -> bool {
 		for (const auto& u: subidos)
 			if (u.vbase == dr.vbase && u.ibase == dr.ibase && u.istart == dr.istart && u.icount == dr.icount &&
@@ -422,7 +428,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 				return true;
 			}
 		const uint32_t isz = dr.index32 != 0 ? 4u : 2u;
-		if (dr.icount == 0 || dr.icount > (1u << 16u)) return false; // (12-03: mas de 64 K indices por draw: no se sube)
+		if (dr.icount == 0 || dr.icount > (16u << 10u)) return false; // (12-03: mas de 16 K indices por draw: no se sube)
+		if (leidos + uint64_t {dr.icount} * 4u > PresupuestoLista) return false;
 		const uint64_t ibytes = uint64_t {dr.icount} * isz;
 		const RnEnvio::Subida si = RnEnvio::Subir(l, ibytes, 16);
 		if (si.cpu == nullptr || !RenderNativo::Lee(dr.ibase + uint64_t {dr.istart} * isz, si.cpu, ibytes)) return false;
@@ -431,7 +438,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 			const uint32_t v = isz == 4u ? static_cast<const uint32_t*>(si.cpu)[i] : static_cast<const uint16_t*>(si.cpu)[i];
 			lo = std::min(lo, v), hi = std::max(hi, v);
 		}
-		if (lo > hi || uint64_t {hi} * 12u + 12u > uint64_t {dr.vbytes} || uint64_t {hi - lo + 1u} * 12u > (4ull << 20u))
+		if (lo > hi || uint64_t {hi} * 12u + 12u > uint64_t {dr.vbytes} || uint64_t {hi - lo + 1u} * 12u > (64ull << 10u) ||
+		    leidos + uint64_t {dr.icount} * 4u + uint64_t {hi - lo + 1u} * 20u > PresupuestoLista)
 			return false;
 		const uint64_t vbytes = uint64_t {hi - lo + 1u} * 12u;
 		const RnEnvio::Subida sv = RnEnvio::Subir(l, vbytes, 16);
@@ -483,6 +491,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		subidos.push_back({dr.vbase, dr.ibase, dr.istart, dr.icount, sv.bufer, sv.offset, si.offset, en.voff, dr.uvbase, uvo});
 		Suma(c, CSubidas);
 		Suma(c, CSubidaBytes, ibytes + vbytes + uvbytes);
+		leidos += ibytes + vbytes + uvbytes;
 		return true;
 	};
 	std::vector<Enlace> enl(e.dibujos.size());
