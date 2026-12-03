@@ -196,6 +196,7 @@ inline bool GrabadorLentoOn() {
 }
 thread_local uint64_t t_fase_upload = 0, t_fase_end = 0, t_fase_lock = 0, t_fase_submit = 0;
 thread_local bool     t_fase_hay    = false;
+thread_local const void* t_paquete = nullptr; // (grabador-lento) the packet being replayed: its replay function
 std::atomic<int>      g_lento_lineas {0}, g_vaciado_lineas {0};
 uint64_t ExeOffset(const void* p) {
     const auto a = reinterpret_cast<uint64_t>(p);
@@ -341,11 +342,12 @@ private:
             const uint64_t k0    = lento_on ? __rdtsc() : 0;
             uint64_t    k_prev = k0, k_max = 0, f_up = 0, f_end = 0, f_lock = 0, f_sub = 0;
             void (*peor)(void*) = nullptr;
+            const void* peor_paquete = nullptr;
             uint32_t    n_cmd = 0, peor_i = 0;
             bool        peor_envio = false;
             for (auto offset = chunk.first; offset != End;) {
                 const auto* header = reinterpret_cast<const Header*>(chunk.data.data() + offset);
-                if (lento_on) t_fase_hay = false;
+                if (lento_on) t_fase_hay = false, t_paquete = nullptr;
                 {
                     ParAudit::Timed audit_replay(2); // (A0b) the driver call of one recorded command, 1 in 64 timed
                     header->execute(chunk.data.data() + header->payload);
@@ -354,6 +356,7 @@ private:
                     const uint64_t k = __rdtsc();
                     if (k - k_prev > k_max) {
                         k_max = k - k_prev, peor = header->execute, peor_i = n_cmd, peor_envio = t_fase_hay;
+                        peor_paquete = t_paquete;
                         if (t_fase_hay) f_up = t_fase_upload, f_end = t_fase_end, f_lock = t_fase_lock, f_sub = t_fase_submit;
                     }
                     k_prev = k;
@@ -374,8 +377,9 @@ private:
                                     f_up / 1000.0, f_end / 1000.0, f_lock / 1000.0, f_sub / 1000.0);
                     else
                         std::printf("[grabador-lento] trozo de %u comandos %.1f ms; el peor (n %u) %.1f ms: comando exe+0x%llx "
-                                    "(no es un envio)\n",
-                                    n_cmd, ms, peor_i, peor_ms, static_cast<unsigned long long>(ExeOffset(reinterpret_cast<const void*>(peor))));
+                                    "(no es un envio; paquete: su funcion exe+0x%llx)\n",
+                                    n_cmd, ms, peor_i, peor_ms, static_cast<unsigned long long>(ExeOffset(reinterpret_cast<const void*>(peor))),
+                                    static_cast<unsigned long long>(ExeOffset(peor_paquete)));
                     std::fflush(stdout);
                 }
             }
@@ -722,7 +726,10 @@ bool EnqueuePacket(ReplayPacket replay, std::span<const Segment> segments,
         for (size_t i = 0; i < segments.size(); ++i)
             copied[i] = {writer.Copy(segments[i].data, segments[i].size), segments[i].size};
         const auto count = segments.size();
-        writer.Command([owner, copied, count, replay] { replay({copied.data(), count}, original); });
+        writer.Command([owner, copied, count, replay] {
+            t_paquete = reinterpret_cast<const void*>(replay); // (grabador-lento)
+            replay({copied.data(), count}, original);
+        });
     });
     if (!queued && noted) t_tej_noted = true; // (tej-repro) el llamador hara ReplayInline: no anotar dos veces
     return queued;

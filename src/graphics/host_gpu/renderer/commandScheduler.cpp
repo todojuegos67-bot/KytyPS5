@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
@@ -657,6 +658,66 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 namespace {
+// ---- (subida-timeline, KYTY_SUBIDA_TIMELINE=1; A/B, off by default) Log 20261204-000615-013 ([grabador-lento]): the
+// deferred submit's AsyncUpload::Wait held Kyty.Record 16.5 ms (also 41.3, 14.0, 8.3, 7.9, 5.4 ms), vkQueueSubmit
+// itself 0.02-0.30 ms, the queue lock 0; the render thread then waited 16.6 ms to drain the worker (a 37 ms frame,
+// the game's readback fault behind it). With this on, a submit whose staging copies are not done yet waits for them
+// on the GPU: a timeline semaphore the upload side signals from the host (vkSignalSemaphore) at each published done
+// sequence, added to the submit's waits; the worker goes on at once. The CPU wait stays when the submit has no free
+// wait slot or the semaphore could not be made.
+namespace SubidaTl {
+inline bool On() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_SUBIDA_TIMELINE");
+		return v != nullptr && *v == '1';
+	}();
+	return on;
+}
+VkDevice             g_device = VK_NULL_HANDLE;
+VkSemaphore          g_sem    = VK_NULL_HANDLE;
+std::mutex           g_mutex;
+uint64_t             g_signaled = 0;
+std::atomic<uint64_t> g_gpu_waits {0}, g_cpu_waits {0};
+void Hook(uint64_t done) {
+	const std::lock_guard lock(g_mutex);
+	if (done <= g_signaled || g_sem == VK_NULL_HANDLE) return;
+	VkSemaphoreSignalInfo info {};
+	info.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+	info.semaphore = g_sem;
+	info.value     = done;
+	if (VULKAN_HPP_DEFAULT_DISPATCHER.vkSignalSemaphore(g_device, &info) == VK_SUCCESS) g_signaled = done;
+}
+// Render thread: the semaphore (made at the first call; null: not available).
+VkSemaphore Get(VkDevice device) {
+	static bool tried = false;
+	if (tried) return g_sem;
+	tried = true;
+	VkSemaphoreTypeCreateInfo type {};
+	type.sType         = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+	type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+	const uint64_t done = AsyncUpload::Get().Done();
+	type.initialValue   = done;
+	VkSemaphoreCreateInfo info {};
+	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+	info.pNext = &type;
+	VkSemaphore sem = VK_NULL_HANDLE;
+	if (VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateSemaphore(device, &info, nullptr, &sem) != VK_SUCCESS) sem = VK_NULL_HANDLE;
+	{
+		const std::lock_guard lock(g_mutex);
+		g_device = device, g_sem = sem, g_signaled = done;
+	}
+	if (sem != VK_NULL_HANDLE) {
+		AsyncUpload::g_done_hook.store(&Hook, std::memory_order_release);
+		Hook(AsyncUpload::Get().Done()); // (a sequence published before the hook was in)
+	}
+	std::printf("[subida-timeline] KYTY_SUBIDA_TIMELINE=1: %s\n",
+	            sem != VK_NULL_HANDLE ? "ON - los envios diferidos esperan a Kyty.Upload en la GPU (semaforo timeline), no en Kyty.Record"
+	                                  : "no se pudo crear el semaforo: espera en la CPU como siempre");
+	std::fflush(stdout);
+	return sem;
+}
+} // namespace SubidaTl
+
 // vkEndCommandBuffer + vkQueueSubmit executed by the recording worker, in order with
 // the commands it has replayed. The tick is assigned on the producer as before.
 struct DeferredSubmit {
@@ -873,11 +934,28 @@ uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, S
 			if (!entries[i].ended) deferred.timestamp_slot = entries[i].timestamp_slot;
 		}
 		deferred.upload_sequence = AsyncUpload::SubmitSequence();
+		// (subida-timeline) copies still pending: the GPU waits for them, not Kyty.Record.
+		bool tl_wait = false;
+		if (SubidaTl::On() && deferred.upload_sequence != 0 && AsyncUpload::Get().Done() < deferred.upload_sequence) {
+			const VkSemaphore sem = SubidaTl::Get(static_cast<VkDevice>(m_graphics.device));
+			if (sem != VK_NULL_HANDLE && submit.num_wait_semaphores < SubmitInfo::MaxSemaphores) {
+				const uint32_t w            = submit.num_wait_semaphores;
+				deferred.wait_semaphores[w] = sem;
+				deferred.wait_ticks[w]      = deferred.upload_sequence;
+				deferred.wait_stages[w]     = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+				deferred.upload_sequence    = 0;
+				tl_wait                     = true;
+				SubidaTl::g_gpu_waits.fetch_add(1, std::memory_order_relaxed);
+			} else {
+				SubidaTl::g_cpu_waits.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
 		deferred.queue           = m_lane == 1 ? m_graphics.compute_queue : m_graphics.queue;
 		deferred.queue_mutex     = &m_graphics.queue_mutex;
 		deferred.waits           = submit.num_wait_semaphores;
 		deferred.signals         = submit.num_signal_semaphores;
-		for (uint32_t i = 0; i < deferred.waits; ++i) {
+		if (tl_wait) ++deferred.waits; // (subida-timeline: the wait added above, after the submit's own)
+		for (uint32_t i = 0; i < submit.num_wait_semaphores; ++i) {
 			deferred.wait_semaphores[i] = submit.wait_semaphores[i];
 			deferred.wait_ticks[i]      = submit.wait_ticks[i];
 			deferred.wait_stages[i]     = static_cast<VkPipelineStageFlags>(submit.wait_stages[i]);
