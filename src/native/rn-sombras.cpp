@@ -139,6 +139,7 @@ struct Estado {
 	// (punto de fin) y ahi acaba el tramo sustituido; lo de detras (los XPR) lo dibuja siempre el emulador encima.
 	const uint32_t*      primero = nullptr;
 	const uint32_t*      corte   = nullptr;
+	const uint32_t*      tras_ultimo = nullptr; // (el paquete siguiente al ultimo draw descrito)
 	const uint32_t*      tras_raro_corte = nullptr; // (lo ultimo no reproducible antes del corte)
 	uint32_t             raros_corte = 0;
 	RnEnvio::Lista*      lista  = nullptr;
@@ -212,11 +213,15 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	if (e.corte != nullptr) return; // (despues del corte: todo es del emulador)
 	const bool descrito = r.desc == RenderNativo::DOk && r.vstride == 12u;
 	if (!descrito && e.primero != nullptr) { // (el corte: aqui acaba la lista)
-		e.corte           = packet;
+		// (12-04, fatal "m_draw_indirect_args_base_addr == 0" en DrawIndirect con 29f194f) El punto ya no va EN el draw no
+		// descrito (un DRAW_INDIRECT / DRAW_INDEX_INDIRECT, cuyo SET_BASE va justo antes y que el emulador procesa en tandas
+		// con los siguientes) sino justo DETRAS del ultimo draw descrito: ningun punto de rn-envio cae en un draw indirecto.
+		e.corte           = e.tras_ultimo != nullptr ? e.tras_ultimo : packet;
 		e.tras_raro_corte = RenderNativo::g_caps[cap].tras_raro;
 		e.raros_corte     = RenderNativo::g_caps[cap].raros;
 		return;
 	}
+	if (descrito) e.tras_ultimo = packet + (((packet[0] >> 16u) & 0x3fffu) + 2u);
 	if (descrito && e.primero == nullptr) {
 		e.primero = packet;
 		e.inicio  = packet; // (el tramo sustituible empieza en el primer draw descrito)
