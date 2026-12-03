@@ -2076,9 +2076,11 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		std::memcpy(&R.muestra_b[c], &r[7], 4);
 		// (12-03, log 20261203-205912-171: iguales 0 % y la ventana a 51 ms/fot) 8 comparaciones seguidas con menos del 50 %
 		// iguales: la cascada se apaga para la partida (el hilo del juego deja de grabarla: ni CPU ni GPU).
-		R.mal_run[c] = uint64_t {r[0]} * 2u < p.pixels ? R.mal_run[c] + 1u : 0u;
+		// (12-03, log 20261203-214241-693) "Mal" = el nativo queda mas cerca en mas del 1 % de los pixeles (ERROR de verdad).
+		// "Emulado mas cerca" es cobertura que falta (draws que la lista no lleva): no apaga.
+		R.mal_run[c] = uint64_t {r[2]} * 100u > p.pixels ? R.mal_run[c] + 1u : 0u;
 		if (R.mal_run[c] >= 8 && !RnSombras::g_apagada[c].exchange(true)) {
-			std::printf("[rn-sombras] cascada %u APAGADA: 8 comparaciones seguidas con menos del 50 %% iguales (ultima: iguales %u de "
+			std::printf("[rn-sombras] cascada %u APAGADA: 8 comparaciones seguidas con el nativo mas cerca en mas del 1 %% de los pixeles (ultima: iguales %u de "
 			            "%llu, nativo mas cerca %u, emulado mas cerca %u; pixel central A %g B %g). Ver [rn-sombras-diag].\n",
 			            c, r[0], static_cast<unsigned long long>(p.pixels), r[2], r[3], double(R.muestra_a[c]), double(R.muestra_b[c]));
 		}
@@ -2111,7 +2113,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            "(ERROR) %llu px, emulado mas cerca (cobertura que falta) %llu px, error max %g | validada %s | "
 		            "SUSTITUIDAS %llu (tramos asociados %llu, rechazadas aqui %llu%s%s) | descartadas %llu: sin_malla %llu "
 		            "sin_estado_dinamico %llu sin_vulkan %llu sin_camara %llu sin_lista %llu | mallas subidas al anillo %llu "
-		            "(%.1f MB) | F2c draws con PS que descarta %llu, omitidos sin textura %llu, sin UV legible %llu, mallas con vertices a cero (GPU) %llu; texturas "
+		            "(%.1f MB) | F2c draws con PS que descarta %llu, omitidos sin textura %llu, sin UV legible %llu, mallas con vertices a cero o invalidos %llu; texturas "
 		            "resueltas %llu, no resolubles %llu, cambiadas al ejecutar %llu, pasadas a lectura %llu\n",
 		            c, v(RnSombras::CInstancias), v(RnSombras::CGrabadas),
 		            v(RnSombras::CInstancias) ? double(v(RnSombras::CGrabNs)) / 1e6 / double(v(RnSombras::CInstancias)) : 0.0,
