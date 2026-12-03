@@ -2056,6 +2056,20 @@ struct State {
 	std::atomic<uint64_t> since_tsc {0};
 };
 inline State g;
+// (render-nativo F6g) El modo: KYTY_BLOQUES_JUNTOS=0/1/2 fijo como antes; sin el, el valor de KYTY_BLOQUES_JUNTOS_AB en la
+// ventana de KYTY_CONVAR_AB (0 fuera de ella): =1 ventanas de paginas en el anillo, =2 ventanas comprobadas contra la
+// copia de siempre (la que se usa). Cambiar en caliente es seguro: una ventana solo vale en su tick, observacion y epoca
+// de CPU, y con 0 no se mira ninguna.
+inline int Modo() {
+	static const int fijo = [] {
+		const char* v = std::getenv("KYTY_BLOQUES_JUNTOS");
+		return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
+	}();
+	if (fijo >= 0) return fijo;
+	static std::atomic<int>* slot = nullptr;
+	const int                v    = AbInterruptores::Cached(slot, "KYTY_BLOQUES_JUNTOS_AB");
+	return v == 1 || v == 2 ? v : 0;
+}
 inline void NoteMismatch(uint64_t address, uint64_t size) {
 	if (g.mismatches.fetch_add(1, std::memory_order_relaxed) < 16)
 		std::printf("[censo-bloques] DIFERENCIA ventana vs copia en 0x%llx (%llu bytes)\n",
@@ -2830,10 +2844,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						const uint64_t censo_t2 = censo ? __rdtsc() : 0;
 						vk::DeviceAddress device = 0;
 						// (bloques juntos) =1 windows, =2 windows checked against a plain copy; (censo bloques) =1.
-						static const int juntos = [] {
-							const char* v = std::getenv("KYTY_BLOQUES_JUNTOS");
-							return v == nullptr ? 0 : std::atoi(v);
-						}();
+						const int juntos = BloquesJuntos::Modo(); // (F6g: tambien por ventana A/B)
 						uint64_t censo_copy = 0;
 						bool     censo_copied = false;
 						vk::DeviceAddress window_device = 0;
@@ -2899,6 +2910,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							if (juntos == 2 && window_device != 0) {
 								// (=2) The window's bytes at the range against the copy just made: reads the ring's mapping.
 								BloquesJuntos::g.checked.fetch_add(1, std::memory_order_relaxed);
+								BloquesJuntos::MaybeReport(); // (F6g: la linea tambien en =2 sin censo)
 								for (const auto& w: table.ring_windows)
 									if (w.device != 0 && window_device >= w.device && window_device < w.device + w.size) {
 										if (w.host != nullptr &&
