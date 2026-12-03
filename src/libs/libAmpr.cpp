@@ -12,6 +12,7 @@
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
+#include "audio-vigia.h" // (audio-vigia: las lecturas del juego durante un corte de sonido)
 #include "blackbox.h"
 #include "f0-measure.h" // (esperas, KYTY_ESPERAS: the game thread's reads)
 #include "local-platform.h"
@@ -1668,6 +1669,16 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 	// (whose pages may be write-protected: faults).
 	using Clock = std::chrono::steady_clock;
 	const auto start = Clock::now();
+	// (audio-vigia) Cuantas lecturas, bytes y ms caen dentro de un corte de sonido ([audio-hueco]).
+	AudioVigia::ReadScope vigia_in_flight;
+	struct VigiaNote {
+		const uint64_t*   bytes;
+		Clock::time_point from;
+		~VigiaNote() {
+			AudioVigia::NoteRead(*bytes, static_cast<uint64_t>(
+			                                 std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - from).count()));
+		}
+	} vigia_note {bytes_read, start};
 	Clock::duration opening {}, reading {}, copying {};
 	// (11-23) The untimed parts too: the protection hand-over before / refresh after the copy (they take the texture
 	// cache's lock) and the stream prefetch. Small audio reads took 230-513 ms with open+read+copy under 1 ms and the
@@ -1772,7 +1783,23 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 			return on;
 		}();
 		static const uint32_t uncached_min = LocalPlatform::UncachedReadMinBytes();
-		if (directo && uncached_min != 0 && readable >= uncached_min) {
+		// (audio-stream-cache, KYTY_AUDIO_STREAM_CACHE=0: como antes) Las piezas de stream (<= 64 KiB: musica, voces y
+		// sonidos que el juego lee por trozos con bpe::File::ReadAsync, eboot 0x8308a0, desde la lectura de Scream
+		// 0x8c7700) van por el asa CON cache de Windows y su lectura adelantada, como decia el diseno de
+		// lectura-sin-cache ("the small pieces (audio streams, 16 KiB) keep the cached handle"): con cache-cero (umbral
+		// 16 KiB) cada pieza iba al disco sin lectura adelantada y, en una carga, a la cola del disco detras de los
+		// cientos de MB de texturas y bancos (log 20261203-061231-768: 768 MB sin cache en ~2 s y 1953 ms sin sonido).
+		// Las lecturas grandes siguen sin cache: la RAM de cache-cero no cambia mas que en esos trozos.
+		static const bool stream_cache = [] {
+			const char* v  = std::getenv("KYTY_AUDIO_STREAM_CACHE");
+			const bool  on = v == nullptr || v[0] != '0';
+			std::printf("[audio-stream-cache] KYTY_AUDIO_STREAM_CACHE=%d: lecturas <= 64 KiB del juego %s\n", on ? 1 : 0,
+			            on ? "con cache de Windows y lectura adelantada (piezas de stream de audio)" : "como antes (sin cache si >= el umbral)");
+			std::fflush(stdout);
+			return on;
+		}();
+		const bool uncached_ok = uncached_min != 0 && readable >= uncached_min && !(stream_cache && readable <= APR_STREAM_PIECE_SIZE);
+		if (directo && uncached_ok) {
 			while (*bytes_read < readable) {
 				const auto request = static_cast<uint32_t>(std::min<uint64_t>(APR_HOST_READ_CHUNK_SIZE, readable - *bytes_read));
 				const auto before  = Clock::now();
@@ -1794,7 +1821,7 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 				const auto before  = Clock::now();
 				// (lectura-sin-cache: a large read call through the uncached twin; 0 back: the cached way)
 				uint32_t read = 0;
-				if (!directo && uncached_min != 0 && readable >= uncached_min)
+				if (!directo && uncached_ok)
 					read = LocalPlatform::ReadOpenFileAtUncached(kept, file_offset + *bytes_read, kept_buffer.data(), request);
 				if (read == 0) read = LocalPlatform::ReadOpenFileAt(kept, file_offset + *bytes_read, kept_buffer.data(), request);
 				const auto after   = Clock::now();

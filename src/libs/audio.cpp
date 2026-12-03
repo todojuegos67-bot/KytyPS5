@@ -14,6 +14,7 @@
 #include "libs/audio_internal.h"
 #include "libs/audio_latency.h"
 #include "local/audio-fix.h"
+#include "local/audio-vigia.h"
 #include "local/volumen-general.h"
 #include "local/ds-gong.h" // (brcuenta) the Boss Rush countdown's strike, mixed into the main port
 #include "libs/dualSenseHaptics.h"
@@ -1139,6 +1140,7 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 			if (port.last_output_time != 0 && current_time > port.last_output_time)
 				AudioFix::NoteGap(current_time - port.last_output_time);
 			AudioFix::OnMainOutput(current_time);
+			AudioVigia::NoteOutput(); // (audio-vigia: [audio-hueco], que tiene parado el sonido en un corte)
 		}
 	}
 

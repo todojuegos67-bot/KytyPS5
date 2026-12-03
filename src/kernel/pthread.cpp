@@ -1,6 +1,7 @@
 #include "kernel/pthread.h"
 #include "local/f0-measure.h" // (cpu1: the game thread's waits)
 #include "local/perfil-juego.h" // (perfil-juego, KYTY_PERFIL_JUEGO)
+#include "local/audio-vigia.h" // (audio-vigia: los hilos del juego, para ver que tiene parado el sonido)
 #include "time-census.h"
 
 #include "common/assert.h"
@@ -3626,6 +3627,7 @@ int PthreadGetCurrentPriorityForKernel() {
 static void CleanupThread(void* arg) {
 	auto* thread = static_cast<Pthread>(arg);
 	PerfilJuego::Unregister(); // (perfil-juego)
+	AudioVigia::Unregister(); // (audio-vigia)
 
 	LibcInternalExt::RunThreadAtexitDestructors();
 
@@ -3722,6 +3724,7 @@ static void* RunThread(void* arg) {
 #endif
 	thread->host_thread_id = os_thread_id;
 	PerfilJuego::Register(thread->name.c_str()); // (perfil-juego, KYTY_PERFIL_JUEGO: muestreador de los hilos del juego)
+	AudioVigia::Register(thread->name.c_str()); // (audio-vigia, KYTY_AUDIO_VIGIA=0 lo apaga)
 	if (GuestThreadLog())
 		std::printf("GUEST-THREAD start %s (tid %" PRIu64 "): cpumask 0x%llx priority %d policy %d stack 0x%llx+0x%llx %s\n",
 		            thread->name.c_str(), os_thread_id, static_cast<unsigned long long>(thread->attr->affinity),
