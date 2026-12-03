@@ -97,6 +97,7 @@ struct Vs {
 };
 
 // Resultado de un dispatch: 4 salidas, una palabra por grupo de 32 trozos, mas los trozos en que el shader haria la HiZ.
+inline std::atomic<uint32_t> g_volcados {0};
 struct Resultado {
 	uint64_t              seq = 0;
 	int64_t               ns  = 0; // cuando se calculo (una entrada vieja de un arena reutilizado no cuenta)
@@ -107,6 +108,8 @@ struct Resultado {
 	std::vector<uint8_t>     motivo;
 	std::vector<float>       dpq;
 	uint64_t                 cb_at = 0;
+	std::vector<uint32_t>    trozos; // (v7) copia de los trozos para el volcado (solo mientras quedan volcados)
+	uint32_t                 sw = 0;
 	bool                     completo = false; // (v6) con LOD e instancias del LOD nativo: las 4 salidas comparables
 	std::array<uint32_t, 88> cb {};
 	std::vector<uint32_t> bits[4];
@@ -288,6 +291,10 @@ template <typename Leer, typename Crudo>
 	td.assign(n_leer * tro.Stride() / 4u, 0);
 	if (n_leer != 0 && !leer_k(RTrozos, tro.Base(), td.data(), n_leer * tro.Stride())) return Rech(RTrozos, MTroLeer);
 	const uint32_t sw = tro.Stride() / 4u;
+	if (g_volcados.load(std::memory_order_relaxed) < 20 && td.size() * 4u <= 262144u) {
+		r->trozos = td;
+		r->sw     = sw;
+	}
 	const float*   m  = reinterpret_cast<const float*>(&cb[72]); // +288
 	r->palabras       = grupos;
 	for (auto& b: r->bits) b.assign(grupos, 0);
@@ -391,6 +398,56 @@ inline std::array<std::atomic<uint64_t>, 8> g_dirs_lod {};
 struct Valor {
 	uint32_t v = 0, edad = 0;
 };
+// (v7) El LOD no se veia nunca (log 20261203-111427-518: 0 dispatches): su hash no es el del volcado (0xa1f600 elige entre
+// 4 programas 0x10b..0x10e de la tabla de shaders segun vista+0xc74). Se reconoce por lo que escribe: un dispatch de 64
+// hilos cuyos V# s4 (par) y s8 (registro) son los que lee un cull ya visto (tabla+0 y s8 del cull). Su hash se busca en
+// el mapa direccion -> hash que llena la ruta normal; solo la variante 62e514c79526925a se calcula (la ISA replicada);
+// las otras se nombran una vez ("variante") para traer su ISA.
+inline std::array<std::atomic<uint64_t>, 64> g_par_cull {}, g_reg_cull {};
+inline uint32_t Ranura(uint64_t b) noexcept { return static_cast<uint32_t>((b >> 4u) ^ (b >> 12u)) & 63u; }
+inline void NotarCull(uint64_t par, uint64_t reg) noexcept {
+	if (par < 0x10000 || reg < 0x10000) return;
+	g_par_cull[Ranura(par)].store(par, std::memory_order_relaxed);
+	g_reg_cull[Ranura(reg)].store(reg, std::memory_order_relaxed);
+}
+inline std::mutex&                              g_hash_m = *new std::mutex;
+inline std::unordered_map<uint64_t, uint64_t>& g_hash   = *new std::unordered_map<uint64_t, uint64_t>;
+inline std::array<std::atomic<uint64_t>, 8>     g_dirs_lod_otros {};
+inline std::atomic<uint64_t>                    g_lod_otros {0}, g_tro_gpu {0}, g_tro_grande {0};
+inline bool EnLista(const std::array<std::atomic<uint64_t>, 8>& dirs, uint64_t a) noexcept {
+	for (const auto& d: dirs) {
+		const uint64_t v = d.load(std::memory_order_relaxed);
+		if (v == 0) return false;
+		if (v == a) return true;
+	}
+	return false;
+}
+// Al principio de cada dispatch (solo con VERIFICAR): true = es un LOD (aprendido ahora o antes).
+inline bool ReconocerLod(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x) noexcept {
+	if (EnLista(g_dirs_lod, data_addr)) return true;
+	if (nsgpr < 14 || hilos_x != 64) return false;
+	if (EnLista(g_dirs_lod_otros, data_addr)) {
+		g_lod_otros.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	const uint64_t par = (sgpr[4] | (uint64_t {sgpr[5]} << 32u)) & 0xFFFFFFFFFFFFull;
+	const uint64_t reg = (sgpr[8] | (uint64_t {sgpr[9]} << 32u)) & 0xFFFFFFFFFFFFull;
+	if (par < 0x10000 || g_par_cull[Ranura(par)].load(std::memory_order_relaxed) != par ||
+	    g_reg_cull[Ranura(reg)].load(std::memory_order_relaxed) != reg)
+		return false;
+	uint64_t hash = 0;
+	{
+		std::lock_guard lock(g_hash_m);
+		if (const auto it = g_hash.find(data_addr); it != g_hash.end()) hash = it->second;
+	}
+	const bool nuestro = hash == HashLod;
+	AprenderEn(nuestro ? g_dirs_lod : g_dirs_lod_otros, data_addr);
+	std::printf("[cull-nativo] LOD reconocido por sus salidas: programa 0x%llx hash %016llx -> %s\n", static_cast<unsigned long long>(data_addr),
+	            static_cast<unsigned long long>(hash),
+	            nuestro ? "replica 62e514c79526925a" : "VARIANTE sin replica (falta su ISA: E:\\dsdump\\cs_<hash>.rdna2)");
+	std::fflush(stdout);
+	return nuestro;
+}
 // Solo el hilo aparte: direccion de dword -> valor del estado nativo (registros +0xe8 y pares +0x70).
 inline std::unordered_map<uint64_t, Valor>& g_estado = *new std::unordered_map<uint64_t, Valor>;
 inline std::atomic<uint64_t> g_lod_disp {0}, g_lod_inst {0}, g_lod_ns {0}, g_lod_rech {0}, g_cull_completo {0}, g_cull_tibio {0},
@@ -517,6 +574,10 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer) {
 }
 inline void Aprender(uint64_t data_addr, uint64_t hash) noexcept {
 	if (data_addr == 0 || !Verificar()) return;
+	{
+		std::lock_guard lock(g_hash_m);
+		if (g_hash.size() < 65536) g_hash[data_addr] = hash;
+	}
 	if (hash == HashCull) AprenderEn(g_dirs, data_addr);
 	else if (hash == HashLod) AprenderEn(g_dirs_lod, data_addr);
 }
@@ -627,7 +688,7 @@ template <typename Leer, typename Crudo>
 inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy,
                        uint32_t gz, uint64_t indirecto, Leer&& leer, Crudo&& crudo) {
 	if (!Verificar()) return;
-	if (EsLod(data_addr)) { // (v6) todos: el estado del LOD se lleva fotograma a fotograma
+	if (ReconocerLod(data_addr, sgpr, nsgpr, hilos_x)) { // (v6/v7) todos: el estado del LOD se lleva fotograma a fotograma
 		if (indirecto != 0 || hilos_x != 64 || gy != 1 || gz != 1 || nsgpr < 14) {
 			g_lod_rech.fetch_add(1, std::memory_order_relaxed);
 			return;
@@ -699,9 +760,19 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 	uint32_t          trozos = 0;
 	if (ok) ok = t[7].Base() >= 0x10000 && copiar(t[7].Base(), 352, true) && ins.Leer(t[7].Base(), &trozos, 4);
 	if (ok && trozos != 0 && t[1].Base() >= 0x10000 && t[1].Stride() >= 64) {
+		// (v7) Los trozos SOLO si la GPU no los escribio: el log 20261203-111427-518 dio FALTAN "plano" con dp/dq de -8 a
+		// -24 (no es precision) al principio de la partida (carga: la malla llega por copias de la GPU y la memoria del
+		// juego tenia la caja vieja). Marcados GPU: no se calcula (contado).
 		const uint64_t n = std::min<uint64_t>(trozos, t[1].Records()) * t[1].Stride();
-		if (n != 0 && n <= (uint64_t {1} << 20u)) (void)copiar(t[1].Base(), n, false);
+		if (n > (uint64_t {1} << 20u)) {
+			g_tro_grande.fetch_add(1, std::memory_order_relaxed);
+		} else if (n != 0) {
+			std::vector<uint8_t> v(n);
+			if (leer(t[1].Base(), v.data(), n)) ins.rangos.emplace_back(t[1].Base(), std::move(v));
+			else g_tro_gpu.fetch_add(1, std::memory_order_relaxed);
+		}
 	}
+	if (ok) NotarCull(t[0].Base(), Vs {{sgpr[8], sgpr[9], sgpr[10], sgpr[11]}}.Base());
 	g_render_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
 	if (!ok) {
 		g_c.rech[RTabla].fetch_add(1, std::memory_order_relaxed);
@@ -728,7 +799,6 @@ inline void NotaHiz(uint64_t base, bool gpu) noexcept {
 }
 
 // Hilo del juego, tras el asentado de 0xa1f290: `bytes` de bits (palabras de 64) en `at`, ya legibles.
-inline std::atomic<uint32_t> g_volcados {0};
 template <typename LeerJuego, typename Crudo>
 inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&& crudo) {
 	if (!Verificar() || at < 0x10000 || bytes == 0 || bytes > 8192) return;
@@ -786,6 +856,12 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 			            mo == 1 ? "mascara +56" : mo == 2 ? "modo +60" : mo == 3 ? "fuera de rango/no leido" : mo == 4 ? "LOD" : mo == 5 ? "valor de vista <= 0.01" : mo >= 10 ? "plano" : "visible?",
 			            r->completo ? " [completo]" : " [superconjunto]", k2, r->cb[2], pl ? pl[0] : 0.0f, pl ? pl[1] : 0.0f, pl ? pl[2] : 0.0f, pl ? pl[3] : 0.0f,
 			            r->dpq[2u * i], r->dpq[2u * i + 1u], r->cb[1], r->cb[70]);
+			if (!r->trozos.empty() && uint64_t {i} * r->sw + 16u <= r->trozos.size()) {
+				const uint32_t* c = r->trozos.data() + uint64_t {i} * r->sw;
+				std::printf("[cull-nativo]   caja %.6g %.6g %.6g %.6g | %.6g %.6g %.6g %.6g | %.6g %.6g %.6g %.6g; inst %u lod %u m56 0x%x m60 0x%x\n",
+				            F(c[0]), F(c[1]), F(c[2]), F(c[3]), F(c[4]), F(c[5]), F(c[6]), F(c[7]), F(c[8]), F(c[9]), F(c[10]), F(c[11]),
+				            c[12], c[13], c[14], c[15]);
+			}
 		}
 		igual += std::popcount(~(gpu ^ cpu));
 		vg += std::popcount(gpu);
@@ -859,10 +935,14 @@ inline void Informe(uint64_t frames) {
 		               lns = g_lod_ns.exchange(0, std::memory_order_relaxed), lr = g_lod_rech.exchange(0, std::memory_order_relaxed),
 		               cc = g_cull_completo.exchange(0, std::memory_order_relaxed), ct = g_cull_tibio.exchange(0, std::memory_order_relaxed),
 		               cs = g_cull_super.exchange(0, std::memory_order_relaxed);
+		const uint64_t lo = g_lod_otros.exchange(0, std::memory_order_relaxed), tg = g_tro_gpu.exchange(0, std::memory_order_relaxed),
+		               tgr = g_tro_grande.exchange(0, std::memory_order_relaxed);
 		std::printf("[cull-nativo] LOD nativo (CS 62e514c79526925a, hilo aparte): %llu dispatches (%.1f/fot, %llu instancias), %.3f ms/fot, "
-		            "rechazados %llu | cull: completos con el LOD nativo %llu, superconjunto %llu (de ellos tibios %llu)\n",
+		            "rechazados %llu, de variantes sin replica %llu | trozos escritos por la GPU (no calculados) %llu, de mas de 1 MiB %llu | "
+		            "cull: completos con el LOD nativo %llu, superconjunto %llu (de ellos tibios %llu)\n",
 		            static_cast<unsigned long long>(ld), fot > 0 ? ld / fot : 0.0, static_cast<unsigned long long>(li),
-		            fot > 0 ? lns / 1e6 / fot : 0.0, static_cast<unsigned long long>(lr), static_cast<unsigned long long>(cc),
+		            fot > 0 ? lns / 1e6 / fot : 0.0, static_cast<unsigned long long>(lr), static_cast<unsigned long long>(lo),
+		            static_cast<unsigned long long>(tg), static_cast<unsigned long long>(tgr), static_cast<unsigned long long>(cc),
 		            static_cast<unsigned long long>(cs), static_cast<unsigned long long>(ct));
 	}
 	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u | muestra 1 de %u; hilo de render %.3f ms/fot "
