@@ -419,6 +419,9 @@ constexpr uint64_t HashLod = 0x62e514c79526925aull; // 01.007.000 (E:\dsdump)
 constexpr uint64_t HashCasc = 0x8a7314e3c98ff22eull;
 inline std::array<std::atomic<uint64_t>, 8> g_dirs_casc {};
 constexpr uint32_t kTibio  = 60;
+// (paso 3b) Objeto caliente para el modo nativo: 30 LOD calculados (antes max(60, duracion del fundido) = hasta 600
+// fotogramas: 7.049 culls a la GPU por "LOD frio" en el log 20261203-211711-683). El estado arranca sin fundido.
+constexpr uint32_t kCaliente = 30;
 inline std::array<std::atomic<uint64_t>, 8> g_dirs_lod {};
 [[nodiscard]] inline bool EsLod(uint64_t data_addr) noexcept {
 	for (auto& d: g_dirs_lod) {
@@ -1094,7 +1097,7 @@ inline auto&       g_hiz   = *new std::unordered_map<uint64_t, HizObj>;
 [[nodiscard]] inline float HizMax() noexcept {
 	static const float v = [] {
 		const char* e = std::getenv("KYTY_CULL_NATIVO_HIZ_MAX");
-		return e != nullptr ? static_cast<float>(std::atof(e)) / 100.0f : 0.03f;
+		return e != nullptr ? static_cast<float>(std::atof(e)) / 100.0f : 0.08f; // (paso 3b: 8 %; antes 3)
 	}();
 	return v;
 }
@@ -1472,7 +1475,7 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 	{
 		std::shared_lock lock(g_estado_sm);
 		const auto it = g_bloques.find(reg.Base());
-		if (it == g_bloques.end() || it->second.actualizaciones < std::max(kTibio, it->second.ventana) ||
+		if (it == g_bloques.end() || it->second.actualizaciones < kCaliente ||
 		    (!s8_cpu && it->second.par != s8v.Base()))
 			return no(NFrio);
 	}
@@ -1548,7 +1551,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		std::memcpy(reg.f, sgpr + 8, 16);
 		std::shared_lock lock(g_estado_sm);
 		const auto it = g_bloques.find(reg.Base());
-		if (it == g_bloques.end() || it->second.par != t[0].Base() || it->second.actualizaciones < std::max(kTibio, it->second.ventana))
+		if (it == g_bloques.end() || it->second.par != t[0].Base() || it->second.actualizaciones < kCaliente)
 			return no(NFrio);
 	}
 	Fase(FBloque);
@@ -1602,7 +1605,14 @@ inline void MarcarVisto(uint64_t ta) noexcept { g_vistos[Hueco(ta)].store(ta, st
 template <typename Crudo, typename Vigilada, typename Ocupada, typename Escribir>
 inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigilada, Ocupada ocupada, Escribir escribir) {
 	if (!Verificar() || dcb == nullptr) return;
+	if (g_dirs[0].load(std::memory_order_relaxed) == 0 && g_dirs_casc[0].load(std::memory_order_relaxed) == 0 &&
+	    g_dirs_lod[0].load(std::memory_order_relaxed) == 0)
+		return; // (nada aprendido aun)
 	const int64_t t0 = AhoraNs();
+	// (paso 3b) Las tablas SET_SH_REG_INDIRECT se leen solo al llegar a un DISPATCH (las de los draws, la gran mayoria,
+	// nunca): se guardan en orden y se aplican antes de cada dispatch (antes ~0,7 ms/fot en el hilo del juego).
+	thread_local std::vector<std::pair<uint64_t, uint32_t>> tablas;
+	tablas.clear();
 	g_env.dcbs.fetch_add(1, std::memory_order_relaxed);
 	uint64_t pgm = 0;
 	uint32_t hilos = 0, ud[16] {};
@@ -1633,11 +1643,8 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 				const uint64_t at = (uint64_t {p[0]} & 0xfffffffcu) | (uint64_t {p[1]} << 32u);
 				const uint32_t m  = p[3] & 0x3fffu;
 				if (at >= 0x10000 && m != 0 && m <= 4096) {
-					thread_local std::vector<uint32_t> pares;
-					pares.resize(uint64_t {m} * 2u);
-					if (crudo(at, pares.data(), uint64_t {m} * 8u))
-						for (uint32_t k = 0; k < m; ++k)
-							if (pares[2 * k] != 0xffffffffu) reg(pares[2 * k], pares[2 * k + 1]);
+					if (tablas.size() > 4096) tablas.erase(tablas.begin(), tablas.begin() + 2048); // (solo cuenta lo ultimo)
+					tablas.emplace_back(at, m);
 				}
 			} else if (op == 0x3F && len == 4 && prof < 4) {
 				const auto* sub = reinterpret_cast<const uint32_t*>(uint64_t {p[0]} | (uint64_t {p[1]} << 32u));
@@ -1645,6 +1652,14 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 				if (sub != nullptr && m != 0) recorrer(sub, m, prof + 1);
 			} else if (op == 0x15 && len >= 5) {
 				g_env.dispatches.fetch_add(1, std::memory_order_relaxed);
+				for (const auto& [at, m]: tablas) {
+					thread_local std::vector<uint32_t> pares;
+					pares.resize(uint64_t {m} * 2u);
+					if (crudo(at, pares.data(), uint64_t {m} * 8u))
+						for (uint32_t k = 0; k < m; ++k)
+							if (pares[2 * k] != 0xffffffffu) reg(pares[2 * k], pares[2 * k + 1]);
+				}
+				tablas.clear();
 				const bool lod = EnLista(g_dirs_lod, pgm), cull = EsCull(pgm), casc = EsCasc(pgm);
 				const uint64_t ta = (ud[12] | (uint64_t {ud[13]} << 32u)) & 0xFFFFFFFFFFFFull;
 				if ((lod || cull || casc) && ta >= 0x10000) {
