@@ -96,6 +96,7 @@ struct Vs {
 // Resultado de un dispatch: 4 salidas, una palabra por grupo de 32 trozos, mas los trozos en que el shader haria la HiZ.
 struct Resultado {
 	uint64_t              seq = 0;
+	int64_t               ns  = 0; // cuando se calculo (una entrada vieja de un arena reutilizado no cuenta)
 	uint32_t              palabras = 0;
 	std::vector<uint32_t> bits[4];
 	std::vector<uint32_t> hiz;
@@ -139,30 +140,50 @@ inline bool Dword(const Vs& v, uint64_t index, uint32_t offset, uint32_t* out, L
 }
 
 // Replica del shader sin la HiZ. `leer(addr, out, bytes)`: false si la GPU escribio esos bytes.
-template <typename Leer>
-[[nodiscard]] inline int Calcular(const uint32_t* sgpr, uint32_t nsgpr, uint32_t grupos, Resultado* r, Vs salidas[4], Leer&& leer) {
+// (v2, log 20261203-085035-340: los 5.415 dispatches rechazados por "CB escrito por la GPU": el arena por fotograma
+// 0x2f643f0 reutiliza paginas que la GPU escribio antes, y la marca de la cache es por region, no por byte.) Ghidra:
+// 0xa1f930 pide el CB al arena (0x7f9cf0(0x160, 0x2f643f0)) y lo llena con memcpy (Q3VBxCXhUHs) desde la pila ANTES de
+// grabar el dispatch: solo la CPU lo escribe. Se lee directo de la memoria del juego. Las demas entradas: primero sin
+// GPU; si la marca dice GPU, directo tambien, contado por entrada ("directas": si la replica coincide al bit con ellas,
+// la marca era de paginas compartidas; si no, esa entrada la escribe de verdad la GPU).
+inline std::atomic<uint64_t> g_directas[8] {};
+template <typename Leer, typename Crudo>
+[[nodiscard]] inline int Calcular(const uint32_t* sgpr, uint32_t nsgpr, uint32_t grupos, Resultado* r, Vs salidas[4], Leer&& limpio,
+                                  Crudo&& crudo) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
 	if (nsgpr < 14 || grupos == 0) return RForma;
+	bool       marcado[RN] {};
+	const auto leer_k = [&](int k, uint64_t at, void* out, uint64_t n) {
+		if (limpio(at, out, n)) return true;
+		if (!crudo(at, out, n)) return false;
+		if (!marcado[k]) {
+			marcado[k] = true;
+			g_directas[k].fetch_add(1, std::memory_order_relaxed);
+		}
+		return true;
+	};
+	const auto leer_lod  = [&](uint64_t at, void* out, uint64_t n) { return leer_k(RLod, at, out, n); };
+	const auto leer_inst = [&](uint64_t at, void* out, uint64_t n) { return leer_k(RInst, at, out, n); };
 	Vs inst;
 	std::memcpy(inst.f, sgpr + 8, 16);
 	const uint64_t tabla_at = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
 	std::array<Vs, 8> t {};
-	if (tabla_at < 0x10000 || !leer(tabla_at, t.data(), sizeof(t))) return RTabla;
+	if (tabla_at < 0x10000 || !leer_k(RTabla, tabla_at, t.data(), sizeof(t))) return RTabla;
 	const Vs& lod = t[0];
 	const Vs& tro = t[1];
 	const Vs& cbv = t[7];
 	for (int k = 0; k < 4; ++k) salidas[k] = t[2 + k];
 	std::array<uint32_t, 88> cb {};
-	if (cbv.Base() < 0x10000 || cbv.Records() < 352 || !leer(cbv.Base(), cb.data(), sizeof(cb))) return RCb;
+	if (cbv.Base() < 0x10000 || cbv.Records() < 352 || !crudo(cbv.Base(), cb.data(), sizeof(cb))) return RCb;
 	const uint32_t trozos = cb[0];
 	if (trozos == 0 || (trozos + 31u) / 32u != grupos || tro.Stride() < 64 || tro.Base() < 0x10000 || cb[2] > 16) return RForma;
 	// Los trozos, de una vez.
 	thread_local std::vector<uint32_t> td;
 	const uint64_t n_leer = std::min<uint64_t>(trozos, tro.Records());
 	td.assign(n_leer * tro.Stride() / 4u, 0);
-	if (n_leer != 0 && !leer(tro.Base(), td.data(), n_leer * tro.Stride())) return RTrozos;
+	if (n_leer != 0 && !leer_k(RTrozos, tro.Base(), td.data(), n_leer * tro.Stride())) return RTrozos;
 	const uint32_t sw = tro.Stride() / 4u;
 	const float*   m  = reinterpret_cast<const float*>(&cb[72]); // +288
 	r->palabras       = grupos;
@@ -176,8 +197,8 @@ template <typename Leer>
 		if ((c[14] & cb[1]) == 0 || (c[15] & cb[70]) == 0) continue; // +56 & cb4, +60 & cb280
 		const uint32_t ii = c[12], lodt = c[13];
 		if (ii != ult_idx) {
-			if (!Dword(lod, ii, 0, &l0, leer) || !Dword(lod, ii, 4, &l1, leer)) return RLod;
-			if (!Dword(inst, ii, 24, &fundido, leer) || !Dword(inst, ii, cb[3] << 2u, &valor, leer)) return RInst;
+			if (!Dword(lod, ii, 0, &l0, leer_lod) || !Dword(lod, ii, 4, &l1, leer_lod)) return RLod;
+			if (!Dword(inst, ii, 24, &fundido, leer_inst) || !Dword(inst, ii, cb[3] << 2u, &valor, leer_inst)) return RInst;
 			ult_idx = ii;
 		}
 		const float v16 = static_cast<float>(lodt);
@@ -257,9 +278,9 @@ inline int64_t AhoraNs() noexcept {
 }
 
 // Hilo de render, al traducir un dispatch. `leer(addr, out, bytes)` = lectura sin GPU.
-template <typename Leer>
+template <typename Leer, typename Crudo>
 inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy,
-                       uint32_t gz, uint64_t indirecto, Leer&& leer) {
+                       uint32_t gz, uint64_t indirecto, Leer&& leer, Crudo&& crudo) {
 	if (!Verificar() || !EsCull(data_addr)) return;
 	if (indirecto != 0 || hilos_x != 32 || gy != 1 || gz != 1) {
 		g_c.rech[RForma].fetch_add(1, std::memory_order_relaxed);
@@ -268,7 +289,7 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 	const int64_t t0 = AhoraNs();
 	auto          r  = std::make_shared<Resultado>();
 	Vs            sal[4];
-	const int     rc = Calcular(sgpr, nsgpr, gx, r.get(), sal, leer);
+	const int     rc = Calcular(sgpr, nsgpr, gx, r.get(), sal, leer, crudo);
 	if (rc >= 0) {
 		g_c.rech[rc].fetch_add(1, std::memory_order_relaxed);
 		return;
@@ -283,6 +304,7 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 	g_c.ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
 	std::lock_guard lock(g_e.m);
 	r->seq = ++g_e.seq;
+	r->ns  = AhoraNs();
 	if (g_e.por_dir.size() > 65536) g_e.por_dir.clear();
 	for (int k = 0; k < 4; ++k) g_e.por_dir[sal[k].Base()] = {r, k};
 }
@@ -308,6 +330,10 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego) {
 		}
 		r = it->second.first;
 		k = it->second.second;
+	}
+	if (AhoraNs() - r->ns > 200'000'000ll) { // > 200 ms: de otro fotograma (la direccion la reutilizo el arena)
+		g_c.sin_entrada.fetch_add(1, std::memory_order_relaxed);
+		return;
 	}
 	thread_local std::array<uint32_t, 2048> g {};
 	if (!leer_juego(at, g.data(), bytes)) {
@@ -356,13 +382,16 @@ inline void Informe(uint64_t frames) {
 	for (int i = 0; i < RN; ++i) rech[i] = x(g_c.rech[i]);
 	const uint64_t cmp = x(g_c.cmp), sin = x(g_c.sin_entrada), ile = x(g_c.ilegible), ig = x(g_c.iguales), sh = x(g_c.sobran_hiz),
 	               so = x(g_c.sobran_otros), fa = x(g_c.faltan), vg = x(g_c.vis_gpu), vc = x(g_c.vis_cpu), hg = x(g_c.hiz_gpu);
+	uint64_t dir[RN];
+	for (int i = 0; i < RN; ++i) dir[i] = g_directas[i].exchange(0, std::memory_order_relaxed);
 	uint64_t pf[4], ps[4];
 	for (int k = 0; k < 4; ++k) pf[k] = x(g_c.por_salida_faltan[k]), ps[k] = x(g_c.por_salida_sobran[k]);
 	std::printf("[cull-nativo] 5 s%s%.0f fot: CPU calcula %llu dispatches (%.1f/fot, %llu trozos), %.3f ms/fot (%.1f us/dispatch) | "
 	            "rechazados: forma %llu, tabla %llu, CB %llu, trozos %llu, LOD %llu, instancias %llu, salidas %llu (= escritos por la GPU) | "
 	            "HiZ 0x%llx escrita por la GPU en %llu | comparados %llu (sin entrada %llu, ilegibles %llu): bits iguales %llu, "
 	            "SOBRAN por HiZ %llu, sobran otros %llu, FALTAN %llu | visibles GPU %llu CPU %llu (+%.1f%%) | por salida faltan "
-	            "%llu/%llu/%llu/%llu sobran %llu/%llu/%llu/%llu\n",
+	            "%llu/%llu/%llu/%llu sobran %llu/%llu/%llu/%llu | entradas marcadas GPU leidas directas: tabla %llu, trozos %llu, LOD %llu, "
+	            "instancias %llu (CB siempre directo: solo lo escribe la CPU)\n",
 	            fot > 0 ? ", " : "", fot, static_cast<unsigned long long>(calc), fot > 0 ? calc / fot : 0.0,
 	            static_cast<unsigned long long>(trozos), fot > 0 ? ns / 1e6 / fot : 0.0, calc ? ns / 1e3 / calc : 0.0,
 	            static_cast<unsigned long long>(rech[RForma]), static_cast<unsigned long long>(rech[RTabla]),
@@ -375,7 +404,9 @@ inline void Informe(uint64_t frames) {
 	            static_cast<unsigned long long>(vc), vg ? 100.0 * (static_cast<double>(vc) - static_cast<double>(vg)) / vg : 0.0,
 	            static_cast<unsigned long long>(pf[0]), static_cast<unsigned long long>(pf[1]), static_cast<unsigned long long>(pf[2]),
 	            static_cast<unsigned long long>(pf[3]), static_cast<unsigned long long>(ps[0]), static_cast<unsigned long long>(ps[1]),
-	            static_cast<unsigned long long>(ps[2]), static_cast<unsigned long long>(ps[3]));
+	            static_cast<unsigned long long>(ps[2]), static_cast<unsigned long long>(ps[3]),
+	            static_cast<unsigned long long>(dir[RTabla]), static_cast<unsigned long long>(dir[RTrozos]),
+	            static_cast<unsigned long long>(dir[RLod]), static_cast<unsigned long long>(dir[RInst]));
 	std::fflush(stdout);
 }
 

@@ -1043,6 +1043,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			CullNativo::AlTraducir(cr.cs_regs.data_addr, sg, cr.cs_regs.user_sgpr, cr.cs_regs.num_thread_x, thread_group_x,
 			                       thread_group_y, thread_group_z, indirect_args, [](uint64_t at, void* out, uint64_t bytes) {
 				                       return Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(at, out, bytes);
+			                       },
+			                       [](uint64_t at, void* out, uint64_t bytes) {
+				                       return Libs::LibKernel::Memory::TryReadBackingToHost(at, out, bytes);
 			                       });
 		}
 	}
