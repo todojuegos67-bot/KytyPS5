@@ -118,8 +118,13 @@ std::atomic<bool>     g_trophy_busy {false};
 // (bossrush-niebla) The fog screen over the travel: the boss chosen (-1 all in order), its opacity now (0: none).
 std::atomic<int>      g_fog_boss {-1};
 std::atomic<float>    g_fog_alpha {0.0f};
+// (brmuerte) the death watcher's call (DeathStep: our fog now) and the way back after a death ("HAS PERDIDO" /
+// "Volviendo a tu mundo" on the fog)
+std::atomic<bool>     g_death_go {false};
+std::atomic<bool>     g_leave_lost {false};
 
 std::filesystem::path Root() { return PortRoot(); }
+std::filesystem::path WalkFile() { return Root() / "bossrush-paseo.txt"; } // (brlucha)
 
 uint64_t Rd64(uint64_t a) {
 	uint64_t v = 0;
@@ -1144,9 +1149,28 @@ void FaceBoss(int b, const char* when, const FaceOut* first = nullptr) {
 // frame, and on that same frame the player turned to the boss and the camera put behind him (FaceWrite); our fog
 // dissolves from the zero (Draw), not when the travel's thread finishes. Times: Anim::Now() (steady seconds). t0 0: none.
 std::atomic<double> g_cd_t0 {0.0}, g_cd_end {0.0}, g_cd_done {0.0};
+// (brlucha) no 3-2-1 any more: only "¡LUCHA!", on the game frame 1 s before the walk's predicted end (its start + the
+// walk's length measured on the last crossing), or on the end itself if it comes sooner. 0: not yet.
+std::atomic<double> g_cd_lucha {0.0};
+constexpr double    kLuchaLead = 1.0; // s before entering the arena
 std::atomic<int>    g_cd_boss {-1};
 constexpr double    kWalkFirst = 2.5;        // s: ANIMEID_WALK_LONG before one is measured (old logs: 2.2 s of movement)
 double              g_walk_est = kWalkFirst; // (the travel's thread only) the walk's length, s
+// (brlucha) the last walk measured, kept between sessions (so the first "¡LUCHA!" of a session is timed by a real walk,
+// not by kWalkFirst): <port>/bossrush-paseo.txt, its length in ms
+std::filesystem::path WalkFile();
+void LoadWalk() {
+	static bool done = false;
+	if (done) return;
+	done = true;
+	std::ifstream in(WalkFile());
+	double ms = 0;
+	if (in >> ms && ms >= 1000.0 && ms <= 6000.0) g_walk_est = ms / 1000.0;
+}
+void SaveWalk(double s) {
+	std::ofstream out(WalkFile(), std::ios::trunc);
+	if (out) out << static_cast<int>(s * 1000.0 + 0.5) << "\n";
+}
 // The watcher: a job on the game thread every frame (it posts itself again) from the fire until the walk's end.
 struct FogWatch {
 	std::atomic<int>      state {0}; // 0 waiting for the walk, 1 walking, 2 ended, 3 given up (15 s), -1 not runnable
@@ -1188,8 +1212,9 @@ void FogWatchStep(const std::shared_ptr<FogWatch>& w) {
 		const bool moved = here && w->have_p0 && std::hypot(p[0] - w->p0[0], p[2] - w->p0[2]) > 0.15f;
 		if (w->by_record || moved) {
 			w->start = now;
-			g_cd_boss = w->b;
-			g_cd_done = 0.0;
+			g_cd_boss  = w->b;
+			g_cd_done  = 0.0;
+			g_cd_lucha = 0.0;
 			g_cd_end  = now + w->est;
 			g_cd_t0   = now;
 			w->state  = 1;
@@ -1217,10 +1242,12 @@ void FogWatchStep(const std::shared_ptr<FogWatch>& w) {
 			w->end = now;
 			float face = 0;
 			if (FaceAngle(w->b, &face)) FaceWrite(face, true, &w->face), w->faced = true; // (brcam) on the zero's own frame
-			g_cd_done = now; // the zero: "¡LUCHA!", the strong bell and our fog's dissolving start on it (Draw)
+			if (g_cd_lucha.load() == 0.0) g_cd_lucha = now; // (brlucha) the walk ended sooner than predicted
+			g_cd_done = now; // the zero: the player inside and turned; our fog's dissolving starts on it (Draw)
 			w->state  = 2;
-		} else if (now > g_cd_end.load() - 0.10) {
-			g_cd_end = now + 0.25; // (still walking at the estimated end: the "1" held)
+		} else {
+			if (g_cd_lucha.load() == 0.0 && now >= w->start + w->est - kLuchaLead) g_cd_lucha = now; // (brlucha) 1 s before the end
+			if (now > g_cd_end.load() - 0.10) g_cd_end = now + 0.25; // (still walking at the estimated end)
 		}
 	}
 	if (here) std::memcpy(w->last, p, sizeof(p));
@@ -1243,6 +1270,7 @@ bool CrossFog(int b, FaceOut* face) {
 	std::shared_ptr<FogFire> out;
 	auto                     w = std::make_shared<FogWatch>();
 	w->b       = b;
+	LoadWalk();
 	w->est     = g_walk_est;
 	w->anim_ok = anim_ok;
 	for (int i = 0; i < 10; i++) {
@@ -1272,7 +1300,10 @@ bool CrossFog(int b, FaceOut* face) {
 	const int st = w->state.load();
 	if (st == 2 && w->faced) *face = w->face;
 	if (st != 2) { // no walk seen (no countdown) / no end in 15 s (the zero now)
-		if (st == 3 && w->start > 0.0) g_cd_done = Anim::Now();
+		if (st == 3 && w->start > 0.0) {
+			if (g_cd_lucha.load() == 0.0) g_cd_lucha = Anim::Now();
+			g_cd_done = Anim::Now();
+		}
 		else g_cd_t0 = 0.0;
 	}
 	const double walk = st == 2 ? w->end - w->start : 0.0;
@@ -1286,6 +1317,9 @@ bool CrossFog(int b, FaceOut* face) {
 	                    : st == 3 ? "SIN fin en 15 s" : "watcher no ejecutado",
 	            walk * 1000.0, (w->est - walk) * 1000.0, w->faced ? "en ese mismo fotograma" : "NO hecho en el fotograma (se hace ahora)",
 	            [&] { float me[3] {}, y = 0; return Loader::DemonsSoulsWarp::PlayerPlace(me, &y) ? Dist3(me, kArenas[b].bp) : -1.0f; }(), BossLogic(b));
+	if (st == 2)
+		std::printf("[bossrush] %s: LUCHA puesto a %.0f ms del fin real del paseo (objetivo %.0f ms; paseo previsto %.0f ms, real %.0f ms)\n", kBosses[b].name,
+		            (w->end - g_cd_lucha.load()) * 1000.0, kLuchaLead * 1000.0, w->est * 1000.0, walk * 1000.0);
 	if (w->turn_skipped)
 		std::printf("[bossrush] %s: giro previo NO tomado como fin del paseo (su OnChrAnimEnd se registra con el giro; fin = animacion terminada tras andar >= 0.5 m); andado %.1f m desde la puerta\n",
 		            kBosses[b].name, std::hypot(w->last[0] - w->p0[0], w->last[2] - w->p0[2]));
@@ -1297,7 +1331,7 @@ bool CrossFog(int b, FaceOut* face) {
 		std::printf("[bossrush] Rey Allant: tras el paseo jugador en %.2f %.2f %.2f: %s de la region 2061 (z -273..-249; OnEvent_422 del juego: EnableLogic 821, barra 4000, musica M29); IA del jefe %d\n",
 		            me[0], me[1], me[2], !ok ? "?" : in ? "DENTRO" : "FUERA", BossLogic(b));
 	}
-	if (st == 2 && w->by_record && w->by_anim) g_walk_est = std::clamp(walk, 1.0, 6.0); // (the same animation: the next one as long)
+	if (st == 2 && w->by_record && w->by_anim) g_walk_est = std::clamp(walk, 1.0, 6.0), SaveWalk(g_walk_est); // (the same animation: the next one as long)
 	return w->start > 0.0;
 }
 // (brfalso) The safety net when the player could not be put at the fog door (or fell): back at the arena's start 99x
@@ -1368,6 +1402,7 @@ void TravelWorker(int b) {
 	g_fight           = -1;
 	g_cd_t0           = 0.0;
 	g_cd_done         = 0.0;
+	g_cd_lucha        = 0.0;
 	DsGong::Prepare(); // (brcuenta) the countdown's strikes synthesised here (~0.1 s, this thread), not when they sound
 	// 1. The boss's defeated flag to 0 (game thread), read back until it IS 0 (the base of the victory).
 	auto cleared = std::make_shared<std::atomic<int>>(0);
@@ -1498,9 +1533,12 @@ void Enter(int boss) { // boss: -1 the sandbox only (=1) or all defeated in orde
 	g_won     = 0;
 	g_chain   = boss < 0; // (brpos1) one boss chosen: only that one; the next only with "all in order"
 	g_fight   = -1;
-	g_cd_t0   = 0.0; // (brsync) no zero of an earlier rush (Draw opens the fog on it)
-	g_cd_done = 0.0;
+	g_cd_t0    = 0.0; // (brsync) no zero of an earlier rush (Draw opens the fog on it)
+	g_cd_done  = 0.0;
+	g_cd_lucha = 0.0;
 	g_rush_id++;          // (brpos1) Tick's flag snapshot of an earlier rush is not this one's base
+	g_leave_lost = false; // (brmuerte) the way back's words: "HAS PERDIDO" only after a death
+	g_death_go   = false;
 	Say(I18n::T("Copia de seguridad de tu partida..."));
 	std::thread([boss] {
 		using namespace std::chrono_literals;
@@ -1867,9 +1905,110 @@ void TickReturn() {
 }
 
 // ---- The rush (overlay thread, 4 times a second) ----
+// ---- (brmuerte) The death in the rush: our fog only when the player's body has faded out, before the game's own ----
+// Ghidra (eboot 01.007.000):
+//  - The character's draw alpha: the ChrIns update FUN_003292c0 (vtable) advances chr+0x648 (alpha 0..1) by chr+0x64c
+//    (its rate x dt, ChrFadeIn 0x3380e0 / ChrFadeOut 0x338130 set them; the Lua proxy:ChrFadeOut binding is FUN_0021cf20,
+//    entity 10000 = *(0x27cf378)+0x258 = PlayerChr) and writes the model's alpha, *(chr+0x30)+0xf4 = +0x648 x +0x644 x
+//    +0x650. chr+0x650 is set to 1.0 each frame (FUN_00317e70) and multiplied by the character's fading slots
+//    (FUN_00317fd0 cases 0x11 / 0x12, FUN_0031c9c0, FUN_0031cb60: the "dead slot" alpha, timer -1.5/s, gated by
+//    cp11_render_enableDeadSlotDrawAlpha @ 0x27c3608, "Enable SoulDeadSlotDrawAlpha"). So model+0xf4 is the body as it
+//    is drawn: the corpse fading out is that value falling to 0.
+//  - The game's own fog: global_event.lua OnEvent_4000 (OnCharacterDead 99999) -> SoloPlayDeath (flag 4047 / 16700 to 1)
+//    -> OnKeyTime2 SoloPlayDeath_1 at 4.0 s -> SoloPlayDeath_2: WarpNextStageKick (the reload and its fade) and, in the
+//    same call, SetEventFlag(4000, false): flag 4000 going 1 -> 0 is the frame of the game's fade.
+// The watcher: a job on the game thread every frame from HP 0 (Tick) until the game's fade (20 s at most), reading only.
+// Our fog is called (g_death_go, Tick on the render thread, the next frame) on the frame the body's alpha reaches 0; if
+// no fade is seen, so as to be opaque on the game's own fade frame (event + 4.0 s - the fog's 0.45 s in).
+constexpr double  kDeathKick = 4.0;     // s: SoloPlayDeath -> SoloPlayDeath_1 (WarpNextStageKick)
+constexpr double  kFogIn     = 0.45;    // s: our fog from 0 to opaque (Draw)
+struct DeathWatch {
+	int         rush = -1, frames = 0, last_ev = -1, last_4000 = -1;
+	double      hp0 = 0, ev = 0, fade0 = 0, gone = 0, ours = 0, kick = 0, unload = 0;
+	float       a_max = -1, a_min = 2, a_ours = -1;
+	const char* why  = nullptr;
+	bool        done = false;
+};
+float DrawAlpha(uint64_t chr) { // the player's model alpha as drawn (-1 unreadable)
+	const uint64_t model = chr != 0 ? Rd64(chr + 0x30) : 0;
+	float          a     = -1.0f;
+	if (model == 0 || !Gr(model + 0xf4, &a, sizeof(a)) || !(a >= 0.0f && a <= 4.0f)) return -1.0f;
+	return a;
+}
+int FlagBit(uint64_t bits, uint32_t id) {
+	uint8_t b = 0;
+	return bits >= 0x10000 && Gr(bits + (id >> 3u), &b, 1) ? (b >> (id & 7u)) & 1 : -1;
+}
+void DeathReport(const std::shared_ptr<DeathWatch>& w, const char* end) {
+	const auto ms = [&](double t) { return t > 0.0 ? (t - w->hp0) * 1000.0 : -1.0; };
+	std::printf("[bossrush] muerte (fotogramas del juego, %d leidos; ms desde la vida 0): evento de muerte %+.0f; cadaver: empieza a desvanecerse %+.0f, desvanecido %+.0f "
+	            "(alfa de dibujado max %.2f min %.2f); NUESTRA niebla %+.0f (%s; alfa del cuerpo entonces %.2f), opaca %+.0f; niebla REAL del juego (bandera 4000 de 1 a 0, "
+	            "WarpNextStageKick) %+.0f; lugar del jugador perdido %+.0f; desfase nuestra opaca - real %+.0f ms; fin: %s\n",
+	            w->frames, ms(w->ev), ms(w->fade0), ms(w->gone), w->a_max, w->a_min > 1.5f ? -1.0f : w->a_min, ms(w->ours), w->why ? w->why : "no llamada", w->a_ours,
+	            w->ours > 0.0 ? ms(w->ours + kFogIn) : -1.0, ms(w->kick), ms(w->unload),
+	            w->ours > 0.0 && w->kick > 0.0 ? (w->ours + kFogIn - w->kick) * 1000.0 : 0.0, end);
+	std::fflush(stdout);
+}
+void DeathStep(const std::shared_ptr<DeathWatch>& w) {
+	const double now = Anim::Now();
+	w->frames++;
+	const uint64_t chr   = PlayerChr();
+	float          pxyz[3] {}, pyaw = 0;
+	const bool     place = chr != 0 && Loader::DemonsSoulsWarp::PlayerPlace(pxyz, &pyaw);
+	const uint64_t bits  = Rd64(RandoTrofeos::kFlagsPtr);
+	const int      f4047 = FlagBit(bits, 4047), f16700 = FlagBit(bits, 16700), f4000 = FlagBit(bits, 4000);
+	const int      ev    = f4047 < 0 || f16700 < 0 ? -1 : f4047 | (f16700 << 1);
+	if (ev >= 0 && w->last_ev >= 0 && (ev & ~w->last_ev) != 0 && w->ev == 0.0) w->ev = now; // 4047 or 16700 from 0 to 1
+	if (ev >= 0) w->last_ev = ev;
+	if (f4000 == 0 && w->last_4000 == 1 && w->kick == 0.0) w->kick = now; // SoloPlayDeath_2: the game's fade
+	if (f4000 >= 0) w->last_4000 = f4000;
+	if (!place && w->unload == 0.0) w->unload = now;
+	const float a = DrawAlpha(chr);
+	if (a >= 0.0f && w->unload == 0.0) {
+		w->a_max = std::max(w->a_max, a);
+		w->a_min = std::min(w->a_min, a);
+		if (w->fade0 == 0.0 && w->a_max >= 0.5f && a < 0.98f * w->a_max) w->fade0 = now;
+		if (w->gone == 0.0 && w->fade0 > 0.0 && a <= 0.02f) w->gone = now;
+	}
+	const bool alive = chr != 0 && Rd32s(chr + 0x710) > 0;
+	if (w->ours == 0.0) {
+		if (w->gone > 0.0) w->why = "cadaver desvanecido: alfa de dibujado del cuerpo a 0";
+		else if (w->kick > 0.0 || !place) w->why = "la niebla del juego ya empezaba (sin desvanecido visto)";
+		else if (w->ev > 0.0 && now >= w->ev + kDeathKick - kFogIn) w->why = "sin desvanecido: opaca en el fotograma de la recarga (evento + 4.0 s - 0.45 s)";
+		else if (w->ev == 0.0 && now - w->hp0 >= 6.0) w->why = "6 s sin evento de muerte del juego";
+		if (w->why != nullptr) {
+			w->ours   = now;
+			w->a_ours = a;
+			g_death_go = true;
+		}
+	}
+	const char* end = nullptr;
+	if (g_rush_id.load() != w->rush) end = "otro Boss Rush";
+	else if (w->ours == 0.0 && alive && g_phase.load() == Phase::Active) end = "el jugador vuelve a estar vivo (sin niebla)";
+	else if (w->kick > 0.0 && w->unload > 0.0) end = "niebla real y recarga vistas";
+	else if (now - w->hp0 > 20.0) end = "20 s";
+	if (end == nullptr && !Inv::Post([w] { DeathStep(w); })) end = "juego no listo";
+	if (end != nullptr && !w->done) {
+		w->done = true;
+		DeathReport(w, end);
+	}
+}
+bool DeathWatchStart() { // (Tick, render thread) true: the watcher runs
+	auto w  = std::make_shared<DeathWatch>();
+	w->rush = g_rush_id.load();
+	w->hp0  = Anim::Now();
+	return Inv::Post([w] { DeathStep(w); });
+}
+
 void Tick() {
 	if (!Enabled()) return;
 	using Clock = std::chrono::steady_clock;
+	// (brmuerte) the watcher's call (any frame, not 4 times a second): our fog over the faded corpse
+	if (g_death_go.exchange(false) && g_phase.load() == Phase::Active && Mode() == 2) {
+		g_leave_lost = true;
+		End("Has caído en el Boss Rush.");
+		return;
+	}
 	static Clock::time_point last {};
 	const auto               now = Clock::now();
 	if (now - last < std::chrono::milliseconds(250)) return;
@@ -1888,14 +2027,15 @@ void Tick() {
 	// ("HUD_EventMessage_YouDied") at once, SoloPlayDeath at 0 s: SetEventFlag(4047, 1), OnKeyTime2
 	// BP_ForceEndTextEffect at 3.8 s and SoloPlayDeath_1 at 4.0 s -> SoloPlayDeath_2: SetDefaultMapUid(archstone),
 	// WarpNextStageKick (the reload), SetChrTypeDataGreyNext (soul form), UpDateBloodMark (bloodstain). So: the game's
-	// death event seen by its flag 4047 (or 16700) going 0 -> 1, the fog of the way back 2.5 s after it (the text shown
-	// 2.5 of its 3.8 s; brcam: was 3.5 s, "un segundo antes"); if the event is not seen, 4 s after HP 0 (was 5 s); at once if the player's place is already gone (the
-	// reload began). The game's reload then runs under the fog, and ReturnWorker waits for it (WaitAlive) before
+	// death event seen by its flag 4047 (or 16700) going 0 -> 1. (brmuerte) Our fog of the way back only when the corpse
+	// has faded out (DeathWatch above, every game frame), before the game's own fade; without that watcher, opaque on the
+	// reload's frame (event + 4.0 s - 0.45 s), 4 s after HP 0 without the event, at once if the place is already gone. The game's reload then runs under the fog, and ReturnWorker waits for it (WaitAlive) before
 	// cp11_gameLoad, which puts back the souls, the form, the bloodstain, the tendencies and the flags (checked:
 	// "comprobacion"). Every save of the game meanwhile goes to the sandbox.
 	static Clock::time_point death_at {}, event_at {};
 	static int               death_rush = -1, last_ev = -1;
-	if (death_rush != g_rush_id.load()) death_rush = g_rush_id.load(), death_at = {}, event_at = {}, last_ev = -1;
+	static bool              watched    = false; // (brmuerte) this death's frame watcher runs (DeathStep calls our fog)
+	if (death_rush != g_rush_id.load()) death_rush = g_rush_id.load(), death_at = {}, event_at = {}, last_ev = -1, watched = false;
 	if (Mode() == 2) {
 		float          pxyz[3] {}, pyaw = 0;
 		const bool     place = chr != 0 && Loader::DemonsSoulsWarp::PlayerPlace(pxyz, &pyaw);
@@ -1909,27 +2049,32 @@ void Tick() {
 		const auto ms_since = [&](Clock::time_point t) { return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - t).count()); };
 		if (g_traveling.load()) {
 			death_at = event_at = {};
+			watched  = false;
 		} else {
 			if (death_at == Clock::time_point {} && chr != 0 && Rd32s(chr + 0x710) <= 0 && Rd32s(chr + 0x718) > 1) {
 				death_at = now;
-				std::printf("[bossrush] muerte: vida 0 (se deja ver la muerte y \"HAS MUERTO\"; el juego recarga a los 4.0 s de su evento de muerte)\n");
+				watched  = DeathWatchStart(); // (brmuerte) our fog when the corpse has faded out (DeathStep, every game frame)
+				std::printf("[bossrush] muerte: vida 0 (se deja ver la muerte, \"HAS MUERTO\" y el cadaver desvaneciendose; %s)\n",
+				            watched ? "nuestra niebla cuando el cuerpo se desvanezca, antes de la niebla del juego" : "AVISO: vigilancia por fotograma no disponible: por tiempo");
 				std::fflush(stdout);
 			}
+			if (watched && death_at != Clock::time_point {} && chr != 0 && Rd32s(chr + 0x710) > 0 && place) death_at = event_at = {}, watched = false; // (alive again)
 			if (ev_up && event_at == Clock::time_point {} && death_at != Clock::time_point {}) { // (only with HP 0: 4047 is also
 				                                                                                    // set by other reloads, e.g. the archstone)
 				event_at = now;
 				std::printf("[bossrush] muerte: evento de muerte del juego (bandera 4047/16700 a 1) a los %lld ms de la vida 0\n", ms_since(death_at));
 				std::fflush(stdout);
 			}
-			if (death_at != Clock::time_point {}) {
+			if (death_at != Clock::time_point {} && !watched) { // (only without the frame watcher: the old times)
 				const bool reload = !place; // (the game's reload already began)
-				const bool by_ev  = event_at != Clock::time_point {} && ms_since(event_at) >= 2500; // (brcam) 1 s earlier than 3500
-				const bool by_hp  = event_at == Clock::time_point {} && ms_since(death_at) >= 4000; // (brcam) 1 s earlier than 5000
+				const bool by_ev  = event_at != Clock::time_point {} && ms_since(event_at) >= static_cast<long long>((kDeathKick - kFogIn) * 1000.0); // (opaque at the reload)
+				const bool by_hp  = event_at == Clock::time_point {} && ms_since(death_at) >= 4000;
 				if (reload || by_ev || by_hp) {
 					std::printf("[bossrush] muerte: vuelta a los %lld ms de la vida 0 (%s)\n", ms_since(death_at),
-					            reload ? "el juego ya empezaba a recargar" : by_ev ? "2.5 s tras el evento de muerte, antes de la recarga del juego" : "4 s, sin evento visto");
+					            reload ? "el juego ya empezaba a recargar" : by_ev ? "3.55 s tras el evento de muerte: opaca en la recarga del juego" : "4 s, sin evento visto");
 					std::fflush(stdout);
 					death_at = event_at = {};
+					g_leave_lost = true;
 					End("Has caído en el Boss Rush.");
 					return;
 				}
@@ -2327,7 +2472,7 @@ const char* WorldName(int w) {
 		default: return "Nexo";
 	}
 }
-void DrawFog(float width, float height, float unit, float a, float tm, float since, bool back, bool words = true) { // (g_m held)
+void DrawFog(float width, float height, float unit, float a, float tm, float since, bool back, float words = 1.0f) { // (g_m held)
 	auto* dl = ImGui::GetForegroundDrawList();
 	using DsStyle::C;
 	// (bossrush-niebla2) the white fog of crossing a fog gate (ds-niebla.h): on the way out (a falling) it opens from
@@ -2336,18 +2481,22 @@ void DrawFog(float width, float height, float unit, float a, float tm, float sin
 	open   = a < prev_a - 1e-5f ? std::max(open, 1.0f - a) : (a > prev_a + 1e-5f ? 0.0f : open);
 	prev_a = a;
 	DsNiebla::Wall(dl, width, height, unit, a, open, tm);
-	const float ta = a * (1.0f - DsNiebla::Smooth(0.0f, 0.45f, open));
-	if (ta <= 0.002f || !words) return; // (brcuenta) the countdown takes the title's place
+	// (brlucha) words: 0..1, the title fading out under "¡LUCHA!" (no cut)
+	const float ta = a * (1.0f - DsNiebla::Smooth(0.0f, 0.45f, open)) * words;
+	if (ta <= 0.002f) return;
 	// the words: "ACCEDIENDO A LA ARENA" / "VOLVIENDO" large (Cinzel), "BOSS RUSH" above, the boss's name (or where
 	// you return) under them, the progress line low
 	const float       cy    = std::round(height * 0.45f);
-	const std::string title = SoulsUi::Caps(I18n::T(back ? "Volviendo" : "Accediendo a la arena"));
+	const bool        lost  = back && g_leave_lost.load(); // (brmuerte) the way back after a death
+	const std::string title = SoulsUi::Caps(I18n::T(lost ? "Has perdido" : back ? "Volviendo" : "Accediendo a la arena"));
 	const std::string head  = SoulsUi::Caps("Boss Rush");
 	const auto        tt    = DsNiebla::Title(dl, SoulsUi::TitleFor(title), SoulsUi::TitleFor(head), width, cy, unit, ta, tm, since, title, head,
 	                                          SoulsUi::Script(title) == 0);
 	a                       = ta * DsNiebla::Smooth(0.7f, 1.5f, since);
 	std::string name;
-	if (back) {
+	if (lost) {
+		name = I18n::T("Volviendo a tu mundo");
+	} else if (back) {
 		name = g_leave_text;
 	} else {
 		const int b = g_current >= 0 ? g_current : g_fog_boss.load();
@@ -2355,7 +2504,7 @@ void DrawFog(float width, float height, float unit, float a, float tm, float sin
 	}
 	// (bossrush-niebla3) the boss's name in the title's blazing gold, smaller, over its own veil; the way back's text
 	// (it may be long: wrapped) the same in the text face
-	if (back) {
+	if (back && !lost) {
 		DsNiebla::Name(dl, SoulsUi::TextFor(name), std::round(30 * unit), width * 0.5f, std::round(tt.y1 + 30 * unit), name, a, tm, since - 0.7f, 0.0f,
 		               std::round(900 * unit), unit);
 	} else {
@@ -2439,45 +2588,34 @@ void DrawPanel(float width, float height, float unit, float vis, bool opened_now
 }
 
 // The panel (top left) and the fog over the travel / the way back (full screen).
-// (brcuenta) The countdown of the fog crossing (g_cd_*, CrossFog): 3 · 2 · 1 in the fog title's blazing gold
-// (DsNiebla::BlazeText: dark outline, halo, flash), each number coming in with a zoom from large to its size, its flash,
-// a breathing glow and embers, then fading; "¡LUCHA!" on the zero (the real end of the walk), which fades out with the
-// fog. The boss's name small under it (the fog's own line). A deep bell (local/ds-gong.h) on each number, louder on
-// the zero. p: the count's progress 0..1, advanced each frame at the speed that reaches 1 at the (moving) end, held
-// just short of it until the walk is really over, then 1. Returns true while it is on screen.
+// (brlucha) "¡LUCHA!" over the fog crossing (g_cd_*, CrossFog's watcher): no 3 · 2 · 1 any more, only the word, on the
+// game frame 1 s before the player enters the arena (g_cd_lucha), with the strong bell (local/ds-gong.h). It comes in
+// out of a flare of light (zoom 1.25 -> 1 eased, alpha in 0.3 s, a white bloom behind it and a horizontal light streak
+// that decay), in the fog title's blazing gold (DsNiebla::BlazeText) while the fog's own title fades out under it
+// (Draw: no cut), and fades out with the fog 1.1..1.8 s after the zero (the walk's real end). The boss's name small under
+// it. Returns true while it is on screen.
 bool DrawCountdown(float width, float height, float unit, float tm, double now) { // (g_m held)
-	static double t0_seen = 0.0, last = 0.0, zero_at = 0.0;
-	static float  p = 0.0f;
-	static int    shown = -1; // 3, 2, 1, 0 (the strike given)
+	static double t0_seen = 0.0, shown_at = 0.0, zero_at = 0.0;
 	const double  t0 = g_cd_t0.load();
 	if (t0 <= 0.0) {
 		t0_seen = 0.0;
 		return false;
 	}
-	if (t0 != t0_seen) t0_seen = t0, p = 0.0f, shown = -1, zero_at = 0.0, last = now;
-	const double dt   = std::clamp(now - last, 0.0, 0.1);
-	last              = now;
-	const double done = g_cd_done.load();
-	if (done > 0.0) {
-		if (zero_at == 0.0) {
-			zero_at = now;
-			std::printf("[bossrush] cuenta atras: CERO dibujado a los %.2f s del inicio del paseo, a %+.0f ms del fin real (cuenta en %.2f de 1.00 al llegar el fin: %+.0f ms de la cuenta)\n",
-			            now - t0, (now - done) * 1000.0, p, -(1.0 - p) * (done - t0) * 1000.0);
-			std::fflush(stdout);
-		}
-		p = 1.0f;
-	} else {
-		const double rem = g_cd_end.load() - now;
-		if (rem > 0.02) p += static_cast<float>(dt * (1.0 - p) / rem);
-		p = std::min(p, 0.97f); // (the "1" held until the walk is really over)
-	}
-	const int num = p >= 1.0f ? 0 : 3 - std::min(2, static_cast<int>(p * 3.0f));
-	if (num != shown) {
-		const bool rung = DsGong::Strike(num == 0);
-		std::printf("[bossrush] cuenta atras: %s a los %.2f s (golpe de campana %s)\n", num == 0 ? "LUCHA" : std::to_string(num).c_str(), now - t0,
-		            rung ? (num == 0 ? "fuerte" : "grave") : "NO: sonido no preparado");
+	if (t0 != t0_seen) t0_seen = t0, shown_at = 0.0, zero_at = 0.0;
+	const double lucha = g_cd_lucha.load(), done = g_cd_done.load();
+	if (lucha <= 0.0 && done <= 0.0) return false; // (the fog's title meanwhile)
+	if (shown_at == 0.0) {
+		shown_at        = now;
+		const bool rung = DsGong::Strike(true);
+		std::printf("[bossrush] LUCHA dibujado a los %.2f s del inicio del paseo, a %+.0f ms de su fotograma del juego (campana %s)\n", now - t0,
+		            (now - (lucha > 0.0 ? lucha : done)) * 1000.0, rung ? "fuerte" : "NO: sonido no preparado");
 		std::fflush(stdout);
-		shown = num;
+	}
+	if (done > 0.0 && zero_at == 0.0) {
+		zero_at = now;
+		std::printf("[bossrush] LUCHA: fin real del paseo (CERO) dibujado a %+.0f ms de su fotograma; LUCHA llevaba %.0f ms en pantalla\n", (now - done) * 1000.0,
+		            (now - shown_at) * 1000.0);
+		std::fflush(stdout);
 	}
 	const double after = zero_at > 0.0 ? now - zero_at : 0.0;
 	if (after > 1.8) {
@@ -2485,36 +2623,42 @@ bool DrawCountdown(float width, float height, float unit, float tm, double now) 
 		return false;
 	}
 	auto*             dl   = ImGui::GetForegroundDrawList();
-	const float       lp   = num == 0 ? 1.0f : p * 3.0f - std::floor(p * 3.0f);               // the number's own phase
-	const float       life = num == 0 ? static_cast<float>(after) : lp * static_cast<float>(std::max(0.3, (g_cd_end.load() - t0) / 3.0)); // s since it came
-	const std::string text = num == 0 ? SoulsUi::Caps(I18n::T("¡Lucha!")) : std::to_string(num);
+	const float       life = static_cast<float>(now - shown_at);
+	const std::string text = SoulsUi::Caps(I18n::T("¡Lucha!"));
 	ImFont*           f    = SoulsUi::TitleFor(text);
-	const float       ts   = std::round((num == 0 ? 150.0f : 230.0f) * unit);
+	const float       ts   = std::round(150.0f * unit);
 	const float       cx = width * 0.5f, cy = std::round(height * 0.42f);
 	const ImVec2      sz = f->CalcTextSizeA(ts, FLT_MAX, 0.0f, text.c_str());
-	// in: 0.22 s (zoom 1.7 -> 1, alpha 0 -> 1); out: the number's last 15 % (not the "1" before the real end), the
-	// zero's after 1.1 s
-	const float in  = DsNiebla::Ease(std::clamp(life / 0.22f, 0.0f, 1.0f));
-	const float out = num == 0 ? 1.0f - DsNiebla::Smooth(1.1f, 1.8f, static_cast<float>(after)) : (num == 1 ? 1.0f : 1.0f - DsNiebla::Smooth(0.85f, 1.0f, lp));
-	const float a   = std::clamp(in * out, 0.0f, 1.0f);
+	const float       in  = DsNiebla::Ease(std::clamp(life / 0.30f, 0.0f, 1.0f));
+	const float       out = 1.0f - DsNiebla::Smooth(1.1f, 1.8f, static_cast<float>(after));
+	const float       a   = std::clamp(in * out, 0.0f, 1.0f);
 	if (a <= 0.002f) return true;
+	// the flare it comes out of: a white bloom and a streak of light across, decaying in ~0.6 s
+	const float flare = std::exp(-life * 4.0f) * DsNiebla::Smooth(0.0f, 0.06f, life) * out;
+	if (flare > 0.01f) {
+		DsNiebla::VeilGlow(dl, {cx, cy}, sz.x * 0.5f + ts * 1.6f, ts * 1.1f, flare * 0.85f);
+		const float sw = width * (0.25f + 0.55f * DsNiebla::Ease(std::min(1.0f, life / 0.5f))), sh = std::max(2.0f, ts * 0.05f);
+		const ImU32 c0 = DsStyle::C({255, 244, 214}, 0.0f), c1 = DsStyle::C({255, 244, 214}, flare);
+		dl->AddRectFilledMultiColor({cx - sw, cy - sh}, {cx, cy + sh}, c0, c1, c1, c0);
+		dl->AddRectFilledMultiColor({cx, cy - sh}, {cx + sw, cy + sh}, c1, c0, c0, c1);
+	}
 	DsNiebla::Veil(dl, {cx, cy}, sz.x * 0.5f + ts * 0.9f, ts * 0.85f, a * 0.9f);
 	const int    v0 = dl->VtxBuffer.Size;
 	const ImVec2 at {std::round(cx - sz.x * 0.5f), std::round(cy - ts * 0.55f)};
 	DsNiebla::BlazeText(dl, f, ts, at, text.c_str(), 0.0f, 0.0f, sz.x, a, tm, 1.0f + life); // (its flash at since 1: on arrival)
-	const float zoom = 1.0f + 0.7f * (1.0f - in) + 0.025f * DsStyle::Breath(tm, 2.6f);   // (the beat of its glow)
+	const float zoom = 1.0f + 0.25f * (1.0f - in) + 0.02f * DsStyle::Breath(tm, 2.6f);     // (the beat of its glow)
 	for (int v = v0; v < dl->VtxBuffer.Size; v++) {
 		ImVec2& q = dl->VtxBuffer[v].pos;
 		q.x       = cx + (q.x - cx) * zoom;
 		q.y       = cy + (q.y - cy) * zoom;
 	}
-	DsNiebla::BlazeEmbers(dl, at.x - ts * 0.2f, at.y, sz.x + ts * 0.4f, ts, a, tm, num == 0 ? 40 : 24, unit * 1.3f);
+	DsNiebla::BlazeEmbers(dl, at.x - ts * 0.2f, at.y, sz.x + ts * 0.4f, ts, a, tm, 40, unit * 1.3f);
 	// the boss's name, small, under it (the fog's own name line)
 	const int b = g_cd_boss.load();
 	if (b >= 0 && b < kBossCount) {
 		const std::string cn = SoulsUi::Caps(I18n::T(kBosses[b].name));
 		const float       ns = std::round(34 * unit);
-		DsNiebla::Name(dl, SoulsUi::TitleFor(cn), ns, cx, std::round(cy + ts * 0.75f), cn, a * DsNiebla::Smooth(0.0f, 0.4f, static_cast<float>(now - t0)), tm, 1.0f,
+		DsNiebla::Name(dl, SoulsUi::TitleFor(cn), ns, cx, std::round(cy + ts * 0.75f), cn, a * DsNiebla::Smooth(0.1f, 0.5f, life), tm, 1.0f,
 		               SoulsUi::Script(cn) == 0 ? std::round(ns * 0.10f) : 0.0f, 0.0f, unit);
 	}
 	return true;
@@ -2579,10 +2723,13 @@ void Draw(float width, float height) {
 	g_panel_fade = panel ? 0.0f : panel_vis;
 	if (panel || panel_vis > 0.001f) DrawPanel(width, height, unit, panel_vis, panel && !panel_was);
 	panel_was = panel;
-	const bool count = !fog_back && g_cd_t0.load() > 0.0; // (brcuenta) the countdown in the title's place
+	// (brlucha) "¡LUCHA!" in the title's place: the title fades out in 0.3 s as it comes (no cut)
+	const bool   count = !fog_back && g_cd_t0.load() > 0.0;
+	const double lucha = count ? (g_cd_lucha.load() > 0.0 ? g_cd_lucha.load() : g_cd_done.load()) : 0.0;
+	const float  words = lucha > 0.0 ? 1.0f - DsNiebla::Smooth(0.0f, 0.3f, static_cast<float>(now - lucha)) : 1.0f;
 	if (a > 0.001f) {
 		const float k = target ? SoulsUi::Ease(a) : a * a * (3.0f - 2.0f * a);
-		DrawFog(width, height, unit, k, tm, static_cast<float>(now - fog_since), fog_back, !count);
+		DrawFog(width, height, unit, k, tm, static_cast<float>(now - fog_since), fog_back, words);
 	}
 	const bool counting = count && DrawCountdown(width, height, unit, tm, now);
 	if (panel || panel_vis > 0.001f || a > 0.001f || counting) Bump();
