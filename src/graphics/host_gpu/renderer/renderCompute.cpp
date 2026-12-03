@@ -1072,6 +1072,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		    indirect_args, [](uint64_t at, void* out, uint64_t bytes) { return Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(at, out, bytes); },
 		    [](uint64_t at, void* out, uint64_t bytes) { return Libs::LibKernel::Memory::TryReadBackingToHost(at, out, bytes); },
 		    [](uint64_t at) { return ShaderHashAt(at); });
+		if (CullNativo::g_crudo_hilo == nullptr) { // (paso 3i) trozos grandes de la muestra, en su hilo
+			CullNativo::g_vig_hilo   = [](uint64_t at, uint64_t n) { return Libs::LibKernel::Memory::ReadFaults(at, n); };
+			CullNativo::g_crudo_hilo = [](uint64_t at, void* out, uint64_t n) { return Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(at, out, n); };
+		}
 		if (CullNativo::g_vigilada == nullptr) // (paso 2f)
 			CullNativo::g_vigilada = [](uint64_t at, uint64_t n) { return Libs::LibKernel::Memory::ReadFaults(at, n); };
 		// (paso 2, KYTY_CULL_NATIVO_AB) Un cull principal que la CPU hace entero: no se envia a Vulkan.
