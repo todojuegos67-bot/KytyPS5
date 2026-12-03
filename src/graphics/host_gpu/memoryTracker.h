@@ -318,6 +318,21 @@ public:
 		}
 		return pages;
 	}
+	// (veto-carga) Every region's refusals lifted (RegionManager::ForgetBlocks); returns how many pages were refused.
+	uint64_t ForgetAllBlocks() {
+		std::vector<RegionManager*> managers;
+		{
+			std::lock_guard guard(m_region_mutex);
+			for (const auto& region: m_region_storage)
+				if (region->HasNoWatch()) managers.push_back(region.get());
+		}
+		uint64_t pages = 0;
+		for (auto* manager: managers) {
+			std::scoped_lock lock(manager->lock);
+			pages += manager->ForgetBlocks();
+		}
+		return pages;
+	}
 	// The no-watch pages of the range watched again (RegionManager::ClearNoWatch); returns how many there were.
 	uint64_t ClearNoWatch(uint64_t vaddr, uint64_t size, bool block) {
 		uint64_t pages = 0;

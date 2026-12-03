@@ -488,6 +488,13 @@ public:
 		BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
 		return pages;
 	}
+	// (veto-carga, KYTY_VETO_CARGA; region lock held) Every refusal of the region lifted (as at start: SetNoWatch may take
+	// the pages again; a later uncovered GPU read refuses them again). Returns how many pages were refused.
+	size_t ForgetBlocks() {
+		const size_t n = m_nosplit.Count();
+		if (n != 0) m_nosplit.Clear();
+		return n;
+	}
 	// (Region lock held.) The range is no tracked memory any more (MemoryTracker::UntrackMemory made it CPU-dirty and
 	// unwatched): its pages forget the policy's state.
 	void ForgetNoWatch(uint64_t offset, uint64_t size) {

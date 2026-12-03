@@ -1,3 +1,4 @@
+#include "local/veto-carga.h" // (veto-carga) KYTY_VETO_CARGA
 #include "local/faltas-reciclado.h" // (faltas3, KYTY_FALTAS_RECICLADO)
 #include "local/envio3.h"
 #include "local/techo-faltas.h" // (techo-faltas, KYTY_TECHO: the handler's path)
@@ -420,6 +421,7 @@ bool GpuResourceManager::HandleFault(PageFaultAccess access, uint64_t fault_vadd
 				::Loader::DemonsSoulsWriteAudit::NoteUnblocked(fault_vaddr, done);
 			}
 			if (!done) ::Loader::DemonsSoulsWriteAudit::NoteNoWatchRefused(fault_vaddr, why); // (anuncio1: why, by reason)
+			if (!done && why == 3) ::VetoCarga::NotaRechazo(); // (veto-carga)
 			::Loader::DemonsSoulsWriteAudit::NoteNoWatch(fault_vaddr, done);
 			if (done) {
 				if (::Loader::DemonsSoulsWriteAudit::On()) ::Loader::DemonsSoulsWriteAudit::NoteWriteFault(fault_vaddr, 1);
@@ -829,6 +831,15 @@ void GpuResourceManager::SweepCpuWrites(SweepReason reason) {
 			// (The hooks' queue overflowed: what was lost may be an announcement or a request to watch a range again, so
 			// every no-watch page is watched again, CPU-dirty. policy4; policy1 only marked them written.)
 			if (everything) reverted += m_buffer_cache.PolicyRevertAll();
+			// (veto-carga) KYTY_VETO_CARGA=1: a loading screen asked for the last game's refusals to be lifted.
+			if (::VetoCarga::On()) {
+				const uint64_t now_ms = ::VetoCarga::AhoraMs();
+				if (::VetoCarga::Tomar(now_ms)) {
+					const auto     t0    = std::chrono::steady_clock::now();
+					const uint64_t pages = m_buffer_cache.PolicyForgetBlocks();
+					::VetoCarga::Informe(now_ms, pages, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+				}
+			}
 			// (nativo2) KYTY_DS_NATIVE_HEAP: the native pages the game wrote since the last sweep (the OS write watch,
 			// read and reset) CPU-dirty before this submission's work reads them. One cached load when off.
 			// (nativo3, KYTY_DS_NATIVE_ALL) A submission queued before a native sweep began (NativeSweptSince): that sweep

@@ -226,6 +226,7 @@ public:
 	uint64_t PolicyRevert(uint64_t vaddr, uint64_t size) { return m_memory_tracker.ClearNoWatch(vaddr, size, true); }
 	uint64_t PolicyMarkAllDirty() { return m_memory_tracker.MarkAllNoWatchDirty(); }
 	uint64_t PolicyRevertAll() { return m_memory_tracker.ClearAllNoWatch(); } // (policy4)
+	uint64_t PolicyForgetBlocks() { return m_memory_tracker.ForgetAllBlocks(); } // (veto-carga)
 	// (policy4) A shader reads [vaddr, vaddr + size) through the BDA page table (a buffer marked bda_read): it may read
 	// any byte of it, so its no-watch pages are trusted only when every byte of the range lies in ranges the hooks
 	// announce; else they are watched again for good. One relaxed load when the policy is off.

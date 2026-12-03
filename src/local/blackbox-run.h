@@ -20,6 +20,7 @@
 // It reads only atomics and process / system counters: no guest memory is allocated or freed, nothing touches Vulkan,
 // nothing the game or the renderer does changes.
 
+#include "local/veto-carga.h" // (veto-carga) KYTY_VETO_CARGA
 #include "blackbox.h"
 #include "espera-hilos.h" // (espera-hilos) the waits between threads, looked at every second
 #include "live-census.h"
@@ -463,6 +464,7 @@ inline void WatchLoop(std::string path) {
 		const uint32_t frame_kind = g_scene_frame.load(std::memory_order_relaxed);
 		LocalPlatform::ResidentSettle(SceneTags::Generation(), frame_kind,
 		                              AgeMs(now, g_scene_frame_since.load(std::memory_order_relaxed)) / 1000);
+		VetoCarga::AtSecond(frame_kind, AgeMs(now, g_scene_frame_since.load(std::memory_order_relaxed)) / 1000); // (veto-carga)
 		Append(line, sizeof(line), used, " fr=%s/%llds", frame_kind == 1 ? "3d" : frame_kind == 2 ? "no3d" : "-",
 		       static_cast<long long>(AgeMs(now, g_scene_frame_since.load(std::memory_order_relaxed)) / 1000));
 		char file[FileWords * 8 + 1] {};
