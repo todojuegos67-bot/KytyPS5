@@ -1034,28 +1034,69 @@ float WrapPi(float a) {
 	while (a < -3.14159265f) a += 6.2831853f;
 	return a;
 }
+// (brespalda) The body's yaw (body +0x10 [1], what PlayerPlace reads) is NOT where the character faces: Ghidra
+// FUN_00329fd0 -> FUN_00388e50, the chr's forward vector, is MINUS the Z column of ChrCtrl's matrix (+0x98/+0xa8/
+// +0xb8 negated), so he faces atan2 = yaw + pi; and TurnCharactor (FUN_001fe390) writes "atan2(to the point) + pi"
+// (DAT_0237edb8 = 3.14159). Seen in every log: the game's walk through the fog always ends with the body yaw at the
+// walk's direction + 180 (Araña -0.4 walking to -180, Penetrador -160.4 walking to +19.6), and our turn to "yaw = the
+// boss's direction" left the character with his BACK to the boss and his face to the camera.
+constexpr float kPi = 3.14159265f;
+float BodyYaw(float facing) { return WrapPi(facing + kPi); } // the yaw to write for a character facing `facing`
+float Facing(float body_yaw) { return WrapPi(body_yaw + kPi); } // where a body with that yaw faces
 uint64_t FollowCam() {
 	const uint64_t tab = Rd64(kEb + 0x27a6a40), mgr = tab >= 0x10000 ? Rd64(tab + 8 + 3 * 8) : 0;
 	return mgr >= 0x10000 ? Rd64(mgr + 0x60) : 0;
 }
 struct FaceOut {
 	int      done = 0, turned = 0; // done: 1 written, -1 no camera
+	int      busy = 0;             // (brespalda) 1: a warp of the game's own pending (ChrCtrl +0xfc) or an event animation playing: body not touched
 	float    pitch0 = 0, yaw0 = 0;
 	uint64_t cd = 0;
 };
+// (brespalda) The game's own way to put a character somewhere facing somewhere: ChrCtrl::Warp_forEvent, FUN_0038ad10
+// (ctrl, pos[4], ang[4], interp, keep_speed) (Ghidra 01.007.000: the log string "ChrCtrl::Warp_forEvent"; it sets
+// ctrl+0xfc = 1, chr+0x111 |= 2, +0x100 the position, +0x110 the angles, +0xfd keep-speed), the one the Lua's Warp
+// (FUN_00216190 -> FUN_001f9a80) and TurnCharactor (FUN_00218090 -> FUN_001fe390, a small turn) call; the next frame
+// FUN_00385970 ("ChrCtrl::Apply Warp") puts the angles into body +0x10. Our old raw writes of the same fields lacked
+// the chr+0x111 bit and, worse, were written over a warp of the game's own still pending: Penetrador (log
+// 20261203-083713) OnEvent_1036_RemoStart (the intro cutscene, region 2897 entered during the walk) runs
+// StopLoopAnimation (the walk cut at 2.0 m) and Warp(LOCAL_PLAYER, 2920): its point (m02_02 legacy_instances.cgpr,
+// added by the remake) -122.75 90.00 707.97 rotY 200 (= -160: the body's -2.800, "mira AL REVES").
+constexpr uint8_t kWarpForEvent[24] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                                       0x53, 0x48, 0x83, 0xec, 0x18, 0xc6, 0x87, 0xfc, 0x00, 0x00, 0x00, 0x01};
+bool WarpForEvent(uint64_t ctrl, const float* pos3, float yaw) {
+	static int ok = -1;
+	if (ok < 0) {
+		uint8_t code[sizeof(kWarpForEvent)] {};
+		ok = Gr(kEb + 0x38ad10, code, sizeof(code)) && std::memcmp(code, kWarpForEvent, sizeof(code)) == 0 ? 1 : 0;
+	}
+	if (ok != 1 || ctrl == 0) return false;
+	alignas(16) float pos[4] = {pos3[0], pos3[1], pos3[2], 1.0f};
+	alignas(16) float ang[4] = {0.0f, yaw, 0.0f, 0.0f};
+	using Warp = void(KYTY_SYSV_ABI*)(uint64_t ctrl, const float* pos, const float* ang, int interp, int keep_speed);
+	reinterpret_cast<Warp>(kEb + 0x38ad10)(ctrl, pos, ang, 0, 0);
+	return true;
+}
 // Game thread: the player turned to `face` (if turn and he does not face it) and the follow camera reset to it.
-void FaceWrite(float face, bool turn, FaceOut* out) {
+// at: where to put him meanwhile (null: where he is).
+void FaceWrite(float face, bool turn, FaceOut* out, const float* at = nullptr) {
 	const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
 	float          ang[4] {}, pos[4] {};
-	if (turn && body != 0 && Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16) &&
-	    Libs::LibKernel::Memory::NativeGuardedRead(pos, reinterpret_cast<const void*>(body + 0x20), 16) && std::fabs(WrapPi(face - ang[1])) > 0.10f) {
-		ang[1]    = face;
-		pos[3]    = 1.0f;
-		auto* req = reinterpret_cast<uint8_t*>(ctrl);
-		std::memcpy(req + 0x100, pos, sizeof(pos));
-		std::memcpy(req + 0x110, ang, sizeof(ang));
-		std::atomic_signal_fence(std::memory_order_seq_cst);
-		*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
+	uint8_t        pending = 0;
+	if (turn && body != 0 && Gr(ctrl + 0xfc, &pending, 1) && pending != 0) out->busy = 1; // (brespalda) the game's own warp first
+	else if (turn && body != 0 && Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16) &&
+	         Libs::LibKernel::Memory::NativeGuardedRead(pos, reinterpret_cast<const void*>(body + 0x20), 16) &&
+	         (std::fabs(WrapPi(BodyYaw(face) - ang[1])) > 0.10f || at != nullptr)) {
+		if (at != nullptr) std::memcpy(pos, at, 3 * sizeof(float));
+		if (!WarpForEvent(ctrl, pos, BodyYaw(face))) { // (fallback: the same fields by hand)
+			ang[0] = 0, ang[1] = BodyYaw(face), ang[2] = 0, ang[3] = 0;
+			pos[3]    = 1.0f;
+			auto* req = reinterpret_cast<uint8_t*>(ctrl);
+			std::memcpy(req + 0x100, pos, sizeof(pos));
+			std::memcpy(req + 0x110, ang, sizeof(ang));
+			std::atomic_signal_fence(std::memory_order_seq_cst);
+			*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
+		}
 		out->turned = 1;
 	}
 	const uint64_t cd = FollowCam();
@@ -1084,6 +1125,13 @@ bool FaceAngle(int b, float* face) {
 	return true;
 }
 // Travel thread. first: the write already made on the game thread (the walk's last frame), or null: made here.
+// (brespalda) The user's rule for every boss: after the crossing the character faces the boss with the camera behind
+// him (his back seen), never the camera facing him. Checked here on every boss: body yaw vs the boss (and vs the camera's
+// yaw cd+0x134) within 20 deg, else the body turned again with the game's Warp_forEvent, never while a warp of the
+// game's own is pending (+0xfc) nor while an event animation plays (FUN_00334440: the walk, the cutscene's turn), for up
+// to ~10 s (the Penetrador's intro cutscene, its Warp to 2920 at -160 deg); given up if the player moves on his own.
+// After the fog (first != null): left less than kSep m past the door's centre (the walk cut short: Penetrador 2.0 m,
+// the cutscene's StopLoopAnimation) he is put kSep m in along the walk (door -> its turn point), as if he walked in.
 void FaceBoss(int b, const char* when, const FaceOut* first = nullptr) {
 	using namespace std::chrono_literals;
 	float   bpos[3] {}, me[3] {}, pyaw = 0;
@@ -1093,27 +1141,56 @@ void FaceBoss(int b, const char* when, const FaceOut* first = nullptr) {
 		std::fflush(stdout);
 		return;
 	}
-	const float dx = bpos[0] - me[0], dz = bpos[2] - me[2];
-	if (std::hypot(dx, dz) < 0.5f) return;
-	const float face = std::atan2(dx, dz);
-	float pyaw1 = pyaw, cp = 0, cy = 0, look = 0;
-	bool  behind = false;
-	int   tries = 0, turned = 0;
+	constexpr float kTol = 0.349f; // 20 deg
+	constexpr float kSep = 3.5f;   // m past the door's centre (Araña's own walk: 3.48)
+	constexpr int   kTries = 20;
+	float pyaw1 = pyaw, cp = 0, cy = 0, look = 0, face = 0, last[3] {me[0], me[1], me[2]};
+	bool  behind = false, pushed = false, own_move = false;
+	int   tries = 0, turned = 0, busy = 0;
 	float cyaw0 = 0, cpitch0 = 0;
-	for (tries = 1; tries <= 3; tries++) {
+	const FogDoor* door = first != nullptr ? FogOf(b) : nullptr;
+	float          dir[2] {0, 1};
+	if (door != nullptr) {
+		const float dx = door->to[0] - door->box[0], dz = door->to[2] - door->box[2], n = std::hypot(dx, dz);
+		if (n > 0.01f) dir[0] = dx / n, dir[1] = dz / n;
+	}
+	uint8_t     code[16] {};
+	static constexpr uint8_t kAnimPlaying[16] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x8b, 0x47, 0x38, 0x48, 0x89, 0xfb, 0x48, 0x8b, 0x78};
+	const bool  anim_ok = Gr(kEb + 0x334440, code, sizeof(code)) && std::memcmp(code, kAnimPlaying, sizeof(code)) == 0;
+	for (tries = 1; tries <= kTries; tries++) {
+		{
+			const float dx = bpos[0] - me[0], dz = bpos[2] - me[2];
+			if (std::hypot(dx, dz) < 0.5f) return;
+			face = std::atan2(dx, dz);
+		}
+		float at[3] {};
+		bool  push = false;
+		if (door != nullptr && !pushed) {
+			const float past = (me[0] - door->box[0]) * dir[0] + (me[2] - door->box[2]) * dir[1];
+			if (past > 1.0f && past < kSep - 0.5f) { // (crossed the wall, the walk cut short: at most 2.5 m more, along the game's own walk)
+				const float side = (me[0] - door->box[0]) * dir[1] - (me[2] - door->box[2]) * dir[0];
+				at[0] = door->box[0] + dir[0] * kSep + dir[1] * side, at[1] = me[1] + 0.05f, at[2] = door->box[2] + dir[1] * kSep - dir[0] * side;
+				push  = true;
+			}
+		}
 		auto out = std::make_shared<std::pair<std::atomic<int>, FaceOut>>(); // (outlives a late job)
 		if (tries == 1 && first != nullptr && first->done == 1) {
 			out->second = *first;
 			out->first  = 1;
 		} else {
-			Inv::Post([out, face] { // (brdentro) the turn asked again too while he does not face the boss (Penetrador, log 075854: -159.5 vs 21.3)
-				FaceWrite(face, true, &out->second);
-				out->first = out->second.done == 1 ? 1 : -1;
+			Inv::Post([out, face, push, at, anim_ok] {
+				const uint64_t chr = PlayerChr();
+				using AnimPlaying  = bool(KYTY_SYSV_ABI*)(uint64_t chr);
+				if (anim_ok && chr != 0 && reinterpret_cast<AnimPlaying>(kEb + 0x334440)(chr)) out->second.busy = 1; // (an event animation: not now)
+				else FaceWrite(face, true, &out->second, push ? at : nullptr);
+				out->first = out->second.busy != 0 || out->second.done == 1 ? 1 : -1;
 			});
 			for (int i = 0; i < 30 && out->first.load() == 0; i++) std::this_thread::sleep_for(100ms);
 		}
 		if (tries == 1) cyaw0 = out->second.yaw0, cpitch0 = out->second.pitch0;
 		turned += out->second.turned;
+		busy += out->second.busy;
+		if (push && out->second.turned != 0 && out->second.busy == 0) pushed = true;
 		if (out->first.load() != 1) {
 			std::printf("[bossrush] %s: mirar al jefe (%s): camara del jugador NO encontrada (tabla 0x27a6a40[3]+0x60)\n", kBosses[b].name, when);
 			std::fflush(stdout);
@@ -1123,25 +1200,41 @@ void FaceBoss(int b, const char* when, const FaceOut* first = nullptr) {
 		float a[2] {}, piv[4] {}, cam[4] {};
 		uint8_t pend = 0;
 		Loader::DemonsSoulsWarp::PlayerPlace(me, &pyaw1);
-		if (Gr(out->second.cd + 0x130, a, sizeof(a)) && Gr(out->second.cd + 0xd0, piv, sizeof(piv)) && Gr(out->second.cd + 0x100, cam, sizeof(cam))) {
+		BossState(b, bpos, &hp);
+		const float dx = bpos[0] - me[0], dz = bpos[2] - me[2];
+		face             = std::atan2(dx, dz);
+		const uint64_t cd = FollowCam();
+		behind            = false;
+		if (cd >= 0x10000 && Gr(cd + 0x130, a, sizeof(a)) && Gr(cd + 0xd0, piv, sizeof(piv)) && Gr(cd + 0x100, cam, sizeof(cam))) {
 			cp = a[0], cy = a[1];
 			look   = std::atan2(piv[0] - cam[0], piv[2] - cam[2]);
 			behind = (me[0] - cam[0]) * dx + (me[2] - cam[2]) * dz > 0.0f && std::fabs(WrapPi(look - face)) < 0.52f; // 30 deg
 		}
-		Gr(out->second.cd + 0x12d, &pend, 1);
-		if (behind && std::fabs(WrapPi(pyaw1 - face)) < 0.35f) break; // (brdentro) camera behind AND the player facing the boss
-		if (pend == 1) { // (not consumed: a frame of another mode) cleared before a retry / giving up
-			Inv::Post([cd = out->second.cd] { *reinterpret_cast<volatile uint8_t*>(cd + 0x12d) = 0; });
+		if (cd >= 0x10000) Gr(cd + 0x12d, &pend, 1);
+		const bool body_ok = std::fabs(WrapPi(Facing(pyaw1) - face)) < kTol && std::fabs(WrapPi(Facing(pyaw1) - cy)) < kTol;
+		if (behind && body_ok) break; // camera behind AND the player facing the boss (his back to the camera)
+		// the player moving on his own (not our push, no event animation): his control, left to him
+		if (out->second.busy == 0 && !(push && out->second.turned != 0) && std::hypot(me[0] - last[0], me[2] - last[2]) > 0.5f) {
+			own_move = true;
+			break;
+		}
+		std::memcpy(last, me, sizeof(last));
+		if (pend == 1 && cd >= 0x10000) { // (not consumed: a frame of another mode) cleared before a retry / giving up
+			Inv::Post([cd] { *reinterpret_cast<volatile uint8_t*>(cd + 0x12d) = 0; });
 			std::this_thread::sleep_for(100ms);
 		}
 	}
-	constexpr float kDeg = 57.29578f;
-	std::printf("[bossrush] %s: mirar al jefe (%s): angulo al jefe %.1f; personaje %.1f -> %.1f (%s); camara (FUN_0018c590, cd+0x12c/0x12d/0x138) giro %.1f -> %.1f, "
-	            "inclinacion %.1f -> %.1f, mira hacia %.1f: %s (intento %d%s)\n",
-	            kBosses[b].name, when, face * kDeg, pyaw * kDeg, pyaw1 * kDeg,
-	            turned == 0 ? "ya miraba" : std::fabs(WrapPi(pyaw1 - face)) < 0.35f ? (turned > 1 ? "girado, con reintento" : "girado") : "NO quedo mirando al jefe", cyaw0 * kDeg, cy * kDeg, cpitch0 * kDeg, cp * kDeg,
-	            look * kDeg, behind ? "DETRAS del personaje, mirando al jefe" : "NO quedo detras", std::min(tries, 3),
-	            first != nullptr && first->done == 1 ? "; el 1o en el fotograma del fin del paseo" : "");
+	constexpr float kDeg  = 57.29578f;
+	const float     dbody = std::fabs(WrapPi(Facing(pyaw1) - face)) * kDeg, dcam = std::fabs(WrapPi(Facing(pyaw1) - cy)) * kDeg;
+	std::printf("[bossrush] %s: mirar al jefe (%s): angulo al jefe %.1f; personaje (hacia donde mira: giro del cuerpo + 180) %.1f -> %.1f (%s); camara (FUN_0018c590, cd+0x12c/0x12d/0x138) giro %.1f -> %.1f, "
+	            "inclinacion %.1f -> %.1f, mira hacia %.1f: %s; personaje-jefe %.0f grados, personaje-camara %.0f grados: %s (intento %d, %d giro(s) con "
+	            "ChrCtrl::Warp_forEvent FUN_0038ad10, %d espera(s) por warp/animacion del juego%s%s%s)\n",
+	            kBosses[b].name, when, face * kDeg, Facing(pyaw) * kDeg, Facing(pyaw1) * kDeg,
+	            dbody < 20.0f ? (turned == 0 ? "ya miraba" : "girado") : "NO quedo mirando al jefe", cyaw0 * kDeg, cy * kDeg, cpitch0 * kDeg, cp * kDeg,
+	            look * kDeg, behind ? "DETRAS del personaje, mirando al jefe" : "NO quedo detras", dbody, dcam,
+	            dbody < 20.0f && dcam < 20.0f && behind ? "DE ESPALDAS A LA CAMARA, de cara al jefe" : "MAL (se le ve de frente o de lado)", std::min(tries, kTries), turned, busy,
+	            first != nullptr && first->done == 1 ? "; el 1o en el fotograma del fin del paseo" : "", pushed ? "; metido 3.5 m desde la puerta (paseo cortado)" : "",
+	            own_move ? "; el jugador ya se movia solo: se le deja" : "");
 	std::fflush(stdout);
 }
 // (brcuenta) The countdown over the fog crossing: 3 · 2 · 1 · "¡LUCHA!" (Draw / DrawCountdown), its zero on the end of
@@ -1452,7 +1545,7 @@ bool SafeAtStart(int b) {
 	for (attempt = 1; attempt <= 3 && res != 1; attempt++) {
 		const auto t0     = std::chrono::steady_clock::now();
 		bool       posted = false;
-		const auto req    = PostWarp(at, face, &posted);
+		const auto req    = PostWarp(at, BodyYaw(face), &posted); // (brespalda) facing the boss: body yaw + 180
 		for (int i = 0; posted && i < 100 && req->done.load() == 0; i++) std::this_thread::sleep_for(50ms);
 		long long consumed = -1;
 		res                = req->done.load() == 1 ? WatchPlaced(*req, at, xyz, &consumed, 0, t0) : 0;
@@ -1504,7 +1597,7 @@ bool InsideAfterWalk(int b) {
 	const float me_boss = std::hypot(bpos[0] - me[0], bpos[2] - me[2]), door_boss = std::hypot(bpos[0] - d->box[0], bpos[2] - d->box[2]);
 	const bool  in      = past >= limit && me_boss < door_boss;
 	const float face    = std::atan2(bpos[0] - me[0], bpos[2] - me[2]);
-	const float off     = std::fabs(WrapPi(yaw - face));
+	const float off     = std::fabs(WrapPi(Facing(yaw) - face)); // (brespalda) where he faces = body yaw + 180
 	constexpr float kDeg = 57.29578f;
 	float           ang[4] {}; // (the body's whole angle vector: whether the walk left it in another form than {0, yaw, 0})
 	{
@@ -1512,9 +1605,9 @@ bool InsideAfterWalk(int b) {
 		if (body != 0) Gr(body + 0x10, ang, sizeof(ang));
 	}
 	std::printf("[bossrush] %s: tras el paseo: %s (jugador en %.2f %.2f %.2f: %.2f m mas alla del centro de la puerta hacia la arena, limite %.2f; a %.1f m del jefe, la puerta a %.1f m); "
-	            "mira %s (personaje %.1f, al jefe %.1f; angulos del cuerpo +0x10: %.3f %.3f %.3f %.3f)%s\n",
+	            "mira %s (personaje mira hacia %.1f, al jefe %.1f; angulos del cuerpo +0x10: %.3f %.3f %.3f %.3f)%s\n",
 	            kBosses[b].name, in ? "DENTRO" : "FUERA", me[0], me[1], me[2], past, limit, me_boss, door_boss,
-	            off < 0.6f ? "al jefe" : off > 2.5f ? "AL REVES (de espaldas al jefe)" : "de lado", yaw * kDeg, face * kDeg, ang[0], ang[1], ang[2], ang[3], in ? "" : ": red de seguridad (punto de inicio de la arena)");
+	            off < 0.35f ? "al jefe" : off > 2.5f ? "AL REVES (de espaldas al jefe)" : "de lado", Facing(yaw) * kDeg, face * kDeg, ang[0], ang[1], ang[2], ang[3], in ? "" : ": red de seguridad (punto de inicio de la arena)");
 	std::fflush(stdout);
 	return in;
 }
@@ -1628,7 +1721,7 @@ void TravelWorker(int b) {
 			const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
 			float          ang[4] {};
 			if (body == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16)) return;
-			ang[1]             = face;
+			ang[1]             = BodyYaw(face); // (brespalda) facing him
 			const float pos[4] = {to[0], to[1], to[2], 1.0f};
 			auto*       request = reinterpret_cast<uint8_t*>(ctrl);
 			std::memcpy(request + 0x100, pos, sizeof(pos));
