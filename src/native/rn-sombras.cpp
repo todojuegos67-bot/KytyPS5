@@ -189,7 +189,10 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	if (cap >= RenderNativo::MaxCaps) return;
 	Estado& e = g_est[cap];
 	if (!e.activo) return;
-	if (e.l_inicio != nullptr) { // (el punto de inicio: antes de este primer draw)
+	// (12-03, log 20261203-214241-693: cascadas 0/1 con B > A en TODOS los pixeles y "nativo mas cerca" 0: los draws que la
+	// lista no reproduce y van antes -p. ej. el que pone el fondo de la capa- no estaban en A) El punto de inicio va antes
+	// del primer draw que la lista SI dibuja: lo de antes ya esta en la capa que se copia a A.
+	if (e.l_inicio != nullptr && r.desc == RenderNativo::DOk && r.vstride == 12u) { // (el punto de inicio)
 		RnEnvio::Lista* l0 = e.l_inicio;
 		e.l_inicio         = nullptr;
 		if (!RnSombras::Registrar(packet, e.cascada, TInicio, 0)) {
@@ -436,10 +439,16 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		// (12-03, log 20261203-212958-644: [rn-sombras-diag] "pos 0 0 0" en las cascadas 1-3) Vertices que la memoria del
 		// juego tiene a cero (los escribio la GPU: el backing de la CPU no los tiene): no se dibujan basura.
 		{
+			// (y log 20261203-214241-693: cascada 3 "pos 2.79e16 5.8e7 ..." = basura: posiciones no finitas o de mas de 1e5 m
+			// en espacio de objeto tampoco se dibujan; daban "nativo mas cerca")
 			const auto* q = static_cast<const uint32_t*>(sv.cpu);
-			bool        todo_cero = true;
-			for (uint64_t i = 0; i < vbytes / 4u && todo_cero; ++i) todo_cero = (q[i] & 0x7fffffffu) == 0;
-			if (todo_cero) {
+			const auto* fq = static_cast<const float*>(sv.cpu);
+			bool        todo_cero = true, basura = false;
+			for (uint64_t i = 0; i < vbytes / 4u; ++i) {
+				todo_cero = todo_cero && (q[i] & 0x7fffffffu) == 0;
+				basura    = basura || !(std::fabs(fq[i]) < 1.0e5f);
+			}
+			if (todo_cero || basura) {
 				Suma(c, CVertCero);
 				return false;
 			}
