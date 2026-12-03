@@ -21,6 +21,7 @@
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
 #include "local/f0-measure.h" // (f0: KYTY_F0)
 #include "local/gpu-tiempo.h" // (gpu-tiempo: KYTY_TECHO=1)
+#include "local/cola1.h"      // (cola1, KYTY_COLA1=1)
 #include "local/rascar1.h" // (rascar1: KYTY_TIMELINE_RALO)
 
 #include <algorithm>
@@ -637,6 +638,17 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 		}();
 		(void)init;
 		GpuTiempo::Begin(static_cast<VkCommandBuffer>(m_command.m_buffer), true);
+	}
+	if (Cola1::On()) { // (cola1: su pool de marcas, una vez; solo mide)
+		static const bool init = [this] {
+			const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+			Cola1::InitGpu(static_cast<VkDevice>(m_graphics.device), static_cast<VkPhysicalDevice>(m_graphics.physical_device),
+			               m_graphics.queue_family, m_graphics.GetPhysicalDeviceProperties().limits.timestampPeriod,
+			               d.vkCmdWriteTimestamp, d.vkGetQueryPoolResults, d.vkResetQueryPool, d.vkCreateQueryPool,
+			               d.vkGetPhysicalDeviceQueueFamilyProperties);
+			return true;
+		}();
+		(void)init;
 	}
 	LiveTrace::g_mark_command = static_cast<VkCommandBuffer>(m_command.m_buffer);
 	return m_command;

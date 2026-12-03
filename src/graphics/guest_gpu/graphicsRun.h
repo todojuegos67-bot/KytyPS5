@@ -95,6 +95,9 @@ private:
 		int64_t                   enqueue_ns        = 0; // (serie1, KYTY_SERIE1) when it was queued (steady clock)
 		uint8_t                   serie1_kind       = 0; // (serie1) Serie1::Kind of a queue-0 graphics one (first slice)
 		bool                      serie1_lane1      = false; // (cpu2) the culling goes to lane 1 (decided at its first slice)
+		uint8_t                   cola1_kind        = 0;     // (cola1, KYTY_COLA1) Serie1::Kind (first slice)
+		uint16_t                  cola1_waits       = 0;     // (cola1) WAIT_REG_MEM of a culling's DCB
+		int                       cola1_gpu         = -1;    // (cola1) its GPU stamps' entry
 		// KYTY_SPECULATE=4: the chunk committed next; whether the one it is in is translated the normal way, up to where
 		// the next begins (none: to the end).
 		uint32_t                    spec_chunk  = 0;
