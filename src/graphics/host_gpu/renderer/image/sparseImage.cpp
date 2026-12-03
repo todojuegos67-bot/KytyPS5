@@ -163,6 +163,7 @@ void CompactarSoltarImagen(SparseImageMemory* s);
 bool HiloOn();
 void GiveMemory(VkDevice device, VkDeviceMemory memory, uint64_t bytes, uint32_t type);
 void GiveRange(VkDevice device, VkDeviceMemory memory, SparsePoolBlock* block, uint64_t offset, uint64_t bytes, uint32_t type);
+void FreeLater(VkDevice device, VkDeviceMemory memory); // (POOL-MUNDO)
 extern std::mutex g_inflight_mutex;
 
 } // namespace
@@ -408,7 +409,9 @@ void DestroySparseImage(GraphicContext& graphics, VulkanImage& image) {
 	}
 	if (s->per_level && s->moving.load(std::memory_order_relaxed) != 0) CompactarSoltarImagen(s); // (W14)
 	if (image.image != nullptr) VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyImage(native_device, static_cast<VkImage>(image.image), nullptr);
-	for (auto chunk: s->chunks) VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(native_device, chunk, nullptr);
+	// (POOL-MUNDO) Los trozos de un array disperso (un pool de 2 GB son ~130 de 16 MiB, ~0,9 ms cada vkFreeMemory medido en
+	// [sparse-pool]) los libera el hilo de SPARSE-HILO, fuera del render: la GPU ya acabo con ellos (como antes, aqui).
+	for (auto chunk: s->chunks) FreeLater(native_device, chunk);
 	// (SPARSE-HILO) La memoria por mip, la retirada y la cola: al pool (la GPU acabo con la imagen).
 	for (size_t level = 0; level < s->level_memory.size(); level++)
 		if (s->level_memory[level] != VK_NULL_HANDLE)
@@ -429,7 +432,7 @@ void DestroySparseImage(GraphicContext& graphics, VulkanImage& image) {
 	}
 	if (s->tail_memory != VK_NULL_HANDLE) {
 		if (s->per_level) GiveRange(native_device, s->tail_memory, s->tail_block, s->tail_mem_offset, s->tail_size, s->tail_type); // (SPARSE-POOL)
-		else VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(native_device, s->tail_memory, nullptr);
+		else FreeLater(native_device, s->tail_memory); // (POOL-MUNDO)
 	}
 	GestorMem::Liberar(s->gestor_id); // (M7)
 	s->gestor_id = 0;
@@ -600,6 +603,27 @@ void GiveMemory(VkDevice device, VkDeviceMemory memory, uint64_t bytes, uint32_t
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, memory, nullptr);
 	h_render_free_us.fetch_add(UsSince(t), std::memory_order_relaxed);
 	h_render_free_n.fetch_add(1, std::memory_order_relaxed);
+}
+
+// (POOL-MUNDO) Memoria que ya no usa nada (la GPU acabo): vkFreeMemory en el hilo de SPARSE-HILO; sin hilo, aqui.
+std::mutex                  g_free_later_mutex;
+std::vector<VkDeviceMemory> g_free_later; // (bajo g_free_later_mutex)
+
+void FreeLater(VkDevice device, VkDeviceMemory memory) {
+	if (memory == VK_NULL_HANDLE) return;
+	if (HiloOn() && g_hilo_graphics != nullptr) {
+		{
+			std::lock_guard lock(g_free_later_mutex);
+			g_free_later.push_back(memory);
+		}
+		{
+			std::lock_guard h(g_hilo_mutex);
+			g_hilo_pool_work = true;
+		}
+		g_hilo_cv.notify_one();
+		return;
+	}
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, memory, nullptr);
 }
 
 } // namespace
@@ -1256,6 +1280,19 @@ void HiloPoolWork(GraphicContext& graphics, bool decay) {
 		uint32_t type, bits, count;
 	};
 	std::vector<Need> needs;
+	{ // (POOL-MUNDO) trozos de arrays destruidos
+		std::vector<VkDeviceMemory> later;
+		{
+			std::lock_guard lock(g_free_later_mutex);
+			later.swap(g_free_later);
+		}
+		for (auto memory: later) {
+			const auto t = std::chrono::steady_clock::now();
+			VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, memory, nullptr);
+			h_hilo_free_us.fetch_add(UsSince(t), std::memory_order_relaxed);
+			h_hilo_free_n.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 	{
 		std::lock_guard lock(g_pool_mutex);
 		for (auto& [bytes, c]: g_pool) {
