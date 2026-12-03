@@ -49,6 +49,7 @@
 #include "port2.h" // (port2, KYTY_PORT2)
 #include "f0-measure.h" // (f0, KYTY_F0)
 #include "native/native-render.h" // (f5, KYTY_NATIVE_RENDER)
+#include "native/rn/render-nativo.h" // (render-nativo fase 1, KYTY_RENDER_NATIVO: VERIFICAR)
 #include "native/verify-gpu.h" // (f5b, KYTY_NATIVE_PASSES ..:2)
 #include "native/g1-probe.h" // (g1, KYTY_G1_PROBE / KYTY_G1_STATE)
 #include "local/pathtrace.h" // (pt1, BB_PATHTRACING)
@@ -2706,6 +2707,83 @@ static bool SpeculationTakes(uint32_t opcode, uint32_t header) {
 	}
 }
 
+// (render-nativo fase 1, KYTY_RENDER_NATIVO; native/rn/render-nativo.h) VERIFICAR: the draw packet `packet` (opcode
+// `opcode`, `len` dwords) is about to run with this state; if the game thread's list of its pass has a record for it,
+// every field the list set is compared with the emulator's. Nothing is changed.
+static void RenderNativoVerify(const HW::Context& ctx, const HW::Shader& sh, uint64_t index_base, uint64_t args_base,
+                               const uint32_t* packet, uint32_t len) {
+	using namespace RenderNativo;
+	Rec        r;
+	const int  got = Lookup(packet, len, r);
+	if (got == 0) return; // (not a draw of a captured pass)
+	if (got == 2) {
+		Add(r.pass < MaxPasses ? r.pass : 0, CPerdidos);
+		return;
+	}
+	const uint32_t pass = r.pass;
+	bool           diff = false;
+	const auto     cmp  = [&](Field f, uint64_t want, uint64_t have, uint32_t slot = 0) {
+        if (want == have) return;
+        if (!diff || g_diff[pass][f].load(std::memory_order_relaxed) == 0) NoteExample(pass, f, slot, want, have);
+        g_diff[pass][f].fetch_add(1, std::memory_order_relaxed);
+        diff = true;
+	};
+	const auto& vs = sh.GetVs();
+	const auto& ps = sh.GetPs();
+	for (uint32_t f = 0; f < Fields; ++f)
+		if ((r.set >> f & 1u) == 0 && f != FPaquete) g_herencia[pass][f].fetch_add(1, std::memory_order_relaxed);
+	if ((r.set >> FEs & 1u) != 0) cmp(FEs, r.es, vs.es_regs.data_addr);
+	if ((r.set >> FGs & 1u) != 0) cmp(FGs, r.gs, vs.gs_regs.data_addr);
+	if ((r.set >> FPs & 1u) != 0) cmp(FPs, r.ps, ps.ps_regs.data_addr);
+	if ((r.set >> FZ & 1u) != 0) cmp(FZ, r.z, ctx.GetDepthRenderTarget().z_write_base_addr);
+	if ((r.set >> FRt0 & 1u) != 0) cmp(FRt0, r.rt0, ctx.GetRenderTarget(0).base.addr);
+	const uint32_t op = (packet[0] >> 8u) & 0xffu;
+	if (op == Pm4::IT_DRAW_INDEX_OFFSET_2 && (r.set >> FIdx & 1u) != 0) cmp(FIdx, r.idx, index_base);
+	if ((op == Pm4::IT_DRAW_INDEX_INDIRECT || op == Pm4::IT_DRAW_INDIRECT || op == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI ||
+	     op == Pm4::IT_DRAW_INDIRECT_MULTI) &&
+	    (r.set >> FArgs & 1u) != 0)
+		cmp(FArgs, r.args, args_base);
+	for (uint32_t i = 0; i < 32; ++i) {
+		if ((r.ud_gs_set >> i & 1u) != 0 && static_cast<int32_t>(i) != vs.start_instance_user_sgpr)
+			cmp(FUdGs, r.ud_gs[i], vs.gs_user_sgpr.value[i], i);
+		if ((r.ud_ps_set >> i & 1u) != 0) cmp(FUdPs, r.ud_ps[i], ps.ps_user_sgpr.value[i], i);
+	}
+	Add(pass, CVerificados);
+	Add(pass, diff ? CDistintos : CIguales);
+	MaybeReport();
+}
+
+// The draws of a run after its first packet (TryNativeXprDraws took them with one state): each is compared only when
+// nothing but NOPs lies between them (the state is the same); otherwise counted as not comparable.
+static void RenderNativoVerifyRun(const HW::Context& ctx, const HW::Shader& sh, uint64_t index_base, uint64_t args_base,
+                                  const uint32_t* packet, uint32_t consumed) {
+	using namespace RenderNativo;
+	uint32_t at    = KYTY_PM4_LEN(packet[0]);
+	bool     clean = true;
+	while (at < consumed) {
+		const uint32_t h = packet[at];
+		if (h == 0x80000000u) {
+			++at;
+			continue;
+		}
+		if ((h >> 30u) != 3u) break;
+		const uint32_t len = KYTY_PM4_LEN(h);
+		if (len == 0 || at + len > consumed) break;
+		const uint32_t op = (h >> 8u) & 0xffu;
+		if (IsDrawOp(op)) {
+			if (clean) {
+				RenderNativoVerify(ctx, sh, index_base, args_base, packet + at, len);
+			} else {
+				Rec r;
+				if (Lookup(packet + at, len, r) == 1) Add(r.pass, CTanda);
+			}
+		} else if (op != Pm4::IT_NOP) {
+			clean = false;
+		}
+		at += len;
+	}
+}
+
 // The GS user SGPR at an SH register location, -1 for another register.
 static int32_t GsUserSgprAt(uint32_t location) {
 	const auto id = location - Pm4::SPI_SHADER_USER_DATA_GS_0;
@@ -2832,7 +2910,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 	// mode the walk checks at every packet is on (all static since start-up); without `fast` always true (as before).
 	const bool fast = RecorridoRapido::Active();
 	const bool rare = !fast || Render1::Mode() != 0 || Port1::Mode() != 0 || PathTrace::Requested() ||
-	                  NativeRender::WalkOn() || F5p1Techo::On() || DsNativoSombras::Mode() != 0;
+	                  NativeRender::WalkOn() || F5p1Techo::On() || DsNativoSombras::Mode() != 0 ||
+	                  RenderNativo::Active(); // (render-nativo: VERIFICAR at each draw)
 	const bool rr_count = RecorridoRapido::Mode() != 0 && Techo::On();
 	if (rr_count && fast && !rare) RecorridoRapido::Note(RecorridoRapido::g_taken);
 	// (reentrante) Contadores de regs-rapido por hilo: el bloque TLS se busca una vez por lista, no por paquete.
@@ -3549,6 +3628,10 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		auto handler = g_cp_op_func[opcode];
 		LiveCounters::AddPm4(opcode);
 		if (rare && Port1::Mode() != 0) Port1::OnPacket(opcode, packet, std::min(KYTY_PM4_LEN(packet_header), remaining_dw)); // (port1)
+		if (rare && RenderNativo::g_table_ready.load(std::memory_order_relaxed) && spec == nullptr && !m_state_only &&
+		    RenderNativo::IsDrawOp(opcode)) // (render-nativo: VERIFICAR, the list of the pass against this draw's state)
+			RenderNativoVerify(m_ctx, m_sh_ctx, m_index_base_addr, m_draw_indirect_args_base_addr, packet,
+			                   std::min(KYTY_PM4_LEN(packet_header), remaining_dw));
 		// (render1) KYTY_RENDER1=1/2: this draw (a run that takes more packets below observes the rest).
 		Render1Step render1_step; // (F2: the step of a p0/p1 draw; ends with this iteration)
 		if (rare && opcode == Pm4::IT_DRAW_INDEX_INDIRECT && Render1::On() && !m_state_only && packet_header == 0xc0032500u) {
@@ -3605,6 +3688,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				G1::WalkMark(G1::WTried); // (g1 NP1: the try returned)
 				if (consumed) {
 					if (Port1::Mode() != 0) Port1::OnRun(packet, std::min(consumed, remaining_dw)); // (port1: the run's other packets)
+					if (RenderNativo::g_table_ready.load(std::memory_order_relaxed) && spec == nullptr && !m_state_only)
+						RenderNativoVerifyRun(m_ctx, m_sh_ctx, m_index_base_addr, m_draw_indirect_args_base_addr, packet,
+						                      std::min(consumed, remaining_dw)); // (render-nativo: the run's other draws)
 					if (Render1::On() && !m_state_only && consumed > 5) Render1ObserveRest(m_ctx, m_renderer.GetRenderExecutor(), packet + 5, consumed / 5u - 1u, spec != nullptr);
 					m_draw_run_skip = 0;
 					execution.m_buffer_stack[buffer_index].offset_dw += consumed;

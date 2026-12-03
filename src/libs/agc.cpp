@@ -36,6 +36,7 @@
 #include "local/retardo-ab.h" // (causa-juego)
 #include "local/ds-censo-dcb.h" // (w7, KYTY_CENSO_DCB: censo por DCB y sitio del juego)
 #include "native/native-render.h" // (f5, KYTY_NATIVE_RENDER)
+#include "native/rn/render-nativo.h" // (render-nativo fase 1, KYTY_RENDER_NATIVO)
 
 #include <algorithm>
 #include <array>
@@ -334,6 +335,9 @@ struct CommandBuffer {
 	KYTY_SYSV_ABI uint32_t* AllocateDW(uint32_t size_dw) {
 		// (port2, KYTY_PORT2) A draw / dispatch of this layer (Port2::MarkDraw): its marker after it, the previous span sealed.
 		const bool port2_draw = Port2::Mode() != 0 && Port2::TakeDraw();
+		// (render-nativo, KYTY_RENDER_NATIVO) a draw of this layer, and the cursor before any grow of the buffer.
+		const bool      rn_draw   = RenderNativo::TakeDraw();
+		const uint32_t* rn_before = cursor_up;
 		if (size_dw == 0 || !ReserveDW(size_dw)) {
 			LOGF_COLOR(Log::Color::Red,
 			           "\t command buffer AllocateDW failed: size_dw = %" PRIu32 "\n", size_dw);
@@ -342,6 +346,8 @@ struct CommandBuffer {
 		auto* ret_ptr = cursor_up;
 		if (Port1::Mode() != 0) Port1::OnAlloc(this, ret_ptr, size_dw); // (port1: the packets the API writes here)
 		if (Port2::Mode() != 0) Port2::OnAlloc(this, ret_ptr, port2_draw); // (port2: seal at a draw, segment check)
+		if (RenderNativo::g_open.load(std::memory_order_relaxed) != 0)
+			RenderNativo::OnAlloc(this, rn_before, ret_ptr, rn_draw); // (render-nativo: the pass's list up to this draw)
 		FaltasEmu::BeforeWrite(ret_ptr, uint64_t {size_dw} * 4u); // (faltas-emu: its pages opened before, no own fault)
 		cursor_up += size_dw;
 		if (port2_draw) Port2::AfterDrawAlloc(this); // (port2: the next span's marker, right after the packet)
@@ -1809,6 +1815,7 @@ uint32_t* KYTY_SYSV_ABI AgcCbDispatch(CommandBuffer* buf, uint32_t thread_group_
 	}
 
 	Port2::MarkDraw(); // (port2: this packet is a draw / dispatch)
+	RenderNativo::MarkDraw(); // (render-nativo)
 	auto* cmd = buf->AllocateDW(5);
 
 	if (cmd == nullptr) {
@@ -2140,6 +2147,8 @@ uint32_t* KYTY_SYSV_ABI AgcCbReleaseMem(CommandBuffer* buf, uint8_t action, uint
 	cmd[6] = static_cast<uint32_t>((packet_data >> 32u) & 0xffffffffu);
 	cmd[7] = interrupt_ctx_id & 0x07ffffffu;
 	NativeRender::NoteReleaseMem(cmd, reinterpret_cast<uint64_t>(address), action, data_sel); // (f5: a profiler scope's clock?)
+	if (RenderNativo::Active()) // (render-nativo: a pass's scope opens / closes its capture)
+		RenderNativo::OnReleaseMem(buf, cmd, reinterpret_cast<uint64_t>(address), action, data_sel);
 	return cmd;
 }
 
@@ -2627,6 +2636,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndex(CommandBuffer* buf, uint32_t index_count
 	buf->DbgDump();
 
 	Port2::MarkDraw(); // (port2: this packet is a draw / dispatch)
+	RenderNativo::MarkDraw(); // (render-nativo)
 	auto* cmd = buf->AllocateDW(6);
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
@@ -2671,6 +2681,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexMultiInstanced(CommandBuffer* buf, uint32
 	buf->DbgDump();
 
 	Port2::MarkDraw(); // (port2: this packet is a draw / dispatch)
+	RenderNativo::MarkDraw(); // (render-nativo)
 	auto* cmd = buf->AllocateDW(9);
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
@@ -2741,6 +2752,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexAuto(CommandBuffer* buf, uint32_t index_c
 	buf->DbgDump();
 
 	Port2::MarkDraw(); // (port2: this packet is a draw / dispatch)
+	RenderNativo::MarkDraw(); // (render-nativo)
 	auto* cmd = buf->AllocateDW(3);
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
@@ -2772,6 +2784,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexOffset(CommandBuffer* buf, uint32_t index
 	buf->DbgDump();
 
 	Port2::MarkDraw(); // (port2: this packet is a draw / dispatch)
+	RenderNativo::MarkDraw(); // (render-nativo)
 	auto* cmd = buf->AllocateDW(5);
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
@@ -2830,6 +2843,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexIndirect(CommandBuffer* buf, uint32_t dat
 	buf->DbgDump();
 
 	Port2::MarkDraw(); // (port2: this packet is a draw / dispatch)
+	RenderNativo::MarkDraw(); // (render-nativo)
 	auto* cmd = buf->AllocateDW(5);
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
@@ -2858,6 +2872,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndirect(CommandBuffer* buf, uint32_t data_off
 	buf->DbgDump();
 
 	Port2::MarkDraw(); // (port2: this packet is a draw / dispatch)
+	RenderNativo::MarkDraw(); // (render-nativo)
 	auto* cmd = buf->AllocateDW(5);
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
@@ -2901,6 +2916,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndirectMulti(CommandBuffer*       buf,
 	    AGC_INTERNAL_DATA_PACKET_SIZE_DW + draw_packet_size_dw +
 	    AGC_INTERNAL_DATA_PACKET_SIZE_DW;
 	Port2::MarkDraw(); // (port2: this packet is a draw / dispatch)
+	RenderNativo::MarkDraw(); // (render-nativo)
 	auto* cmd = buf->AllocateDW(total_size_dw);
 	if (cmd == nullptr) {
 		return nullptr;
@@ -2960,6 +2976,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexIndirectMulti(CommandBuffer*       buf,
 	buf->DbgDump();
 
 	Port2::MarkDraw(); // (port2: this packet is a draw / dispatch)
+	RenderNativo::MarkDraw(); // (render-nativo)
 	auto* cmd = buf->AllocateDW(10);
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
@@ -3000,6 +3017,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDispatchIndirect(CommandBuffer* buf, uint32_t data
 	buf->DbgDump();
 
 	Port2::MarkDraw(); // (port2: this packet is a draw / dispatch)
+	RenderNativo::MarkDraw(); // (render-nativo)
 	auto* cmd = buf->AllocateDW(3);
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
@@ -3356,6 +3374,7 @@ uint32_t* KYTY_SYSV_ABI AgcAcbDispatchIndirect(CommandBuffer*       buf,
 	buf->DbgDump();
 
 	Port2::MarkDraw(); // (port2: this packet is a draw / dispatch)
+	RenderNativo::MarkDraw(); // (render-nativo)
 	auto* cmd = buf->AllocateDW(4);
 
 	if (cmd == nullptr) {

@@ -34,6 +34,7 @@
 #include "local/espera-lote.h" // (espera-lote: KYTY_ESPERA_LOTE / _AB)
 #include "local/ds-nativo-pase.h" // (F5 pase 1: KYTY_NATIVO_PASE_SSRCLEAR)
 #include "local/ds-nativo-sombras.h" // (F5 pase 2: KYTY_NATIVO_PASE_SOMBRAS=2, extractor)
+#include "native/rn/render-nativo.h" // (render-nativo fase 1, KYTY_RENDER_NATIVO)
 
 extern "C" {
 // KYTY_GUEST_MOVE_COMPARE (default on; 0 for an A/B): a large move writes only the destination pages whose bytes
@@ -1051,6 +1052,9 @@ void Install(Program* program) {
 	if (program != nullptr) // (f5) KYTY_NATIVE_RENDER, off by default: the profiler scopes' bytes checked, nothing patched
 		NativeRender::InstallCheck(program->base_vaddr, program->mapped_size,
 		                           program->file_name.filename() == "eboot.bin" && Libs::Graphics::DemonsSouls::IsSupportedGame());
+	if (program != nullptr) // (render-nativo fase 1, KYTY_RENDER_NATIVO, off by default: the eboot's version checked, nothing patched)
+		RenderNativo::Install(program->base_vaddr, program->mapped_size,
+		                      program->file_name.filename() == "eboot.bin" && Libs::Graphics::DemonsSouls::IsSupportedGame());
 	if (program != nullptr) // (g1, KYTY_G1_PROBE / KYTY_G1_STATE, off by default: the binder's copies checked, nothing patched)
 		G1::Install(program->base_vaddr, program->mapped_size,
 		            program->file_name.filename() == "eboot.bin" && Libs::Graphics::DemonsSouls::IsSupportedGame());
