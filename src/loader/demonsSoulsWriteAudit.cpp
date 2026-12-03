@@ -63,7 +63,6 @@
 #include <cstring>
 #include <iterator>
 #include <mutex>
-#include <new>
 #include <thread>
 #include <vector>
 
@@ -892,110 +891,14 @@ bool FilterAllows(uint64_t address) noexcept {
 // lot submit and is "covered" when its page's last reservation is not older than the kickoff before that lot's.
 std::atomic<bool>     g_frame_audit {false};
 std::atomic<uint64_t> g_fa_clock {1}; // one count per reservation, kickoff and lot submit
-// The pages' last reservation: value = clock << 8 | allocator index (0: never reserved).
-// (ram-fa, 12-03) A radix table instead of the 2M-slot hash table (32 MiB zeroed at Install, every 4 KiB page of it
-// hot: the hash spread ~94K frame pages, 4.5 % load, over all of it - logs [reservas-frame] 93-280K pages). Ghidra
-// 01.007.000 FUN_00811f60 (TaggedFrameAllocator::Allocate): a reservation is a bump inside a chunk the parent gives
-// (vtable +0xf8, size rounded up to the parent's granule, vtable +0xd0), so a chunk's pages are consecutive. Here: root
-// [page >> 13] (32 MiB of guest) -> block of 512 pointers [page >> 4 & 511] (64 KiB of guest) -> leaf of 16 values
-// (128 B), the blocks and leaves taken on first use from an arena of the table's own (reserved, committed 64 KiB at a
-// time; never freed, as the table was). RAM: 128 B per 64 KiB of frame memory seen (~94K pages -> ~0.8 MiB; at worst,
-// one page per 64 KiB, 128 B a page) + 4 KiB per 32 MiB. Lock-free reads (acquire loads); a new block or leaf is
-// published by a CAS (the loser's piece is left in the arena). Pages at or above 2^40: not noted (as a full table).
-// KYTY_FA_HASH=1: the 32 MiB hash table as before (comparison).
+// The pages' last reservation: open addressing, key = page number + 1, value = clock << 8 | allocator index.
 constexpr size_t FaPageSlots = size_t {1} << 21u;
 struct FaPage {
 	std::atomic<uint64_t> key {0}, value {0};
 };
-namespace FaRadix {
-constexpr uint64_t PageLimit  = uint64_t {1} << 28u; // (2^40 bytes of guest)
-constexpr size_t   RootCount  = size_t {1} << 15u;   // page >> 13
-struct Leaf {
-	std::atomic<uint64_t> value[16];
-};
-struct Block {
-	std::atomic<Leaf*> leaf[512];
-};
-struct Table {
-	std::atomic<Block*>   root[RootCount];
-	std::mutex            mutex; // (the arena's: taken once per new block or leaf)
-	uint64_t              arena = 0, used = 0, committed = 0;
-	std::atomic<uint64_t> leaves {0}, blocks {0}, bytes {0}, failed {0};
-};
-constexpr uint64_t ArenaBytes = uint64_t {512} << 20u; // (reserved only: 4M leaves = 64M pages at one per 64 KiB)
-inline void* Take(Table& t, uint64_t bytes) noexcept {
-	std::lock_guard lock(t.mutex);
-	if (t.arena == 0) {
-		t.arena = Common::VirtualMemory::Reserve(0, ArenaBytes);
-		if (t.arena == 0) return nullptr;
-	}
-	if (t.used + bytes > ArenaBytes) return nullptr;
-	if (t.used + bytes > t.committed) {
-		const uint64_t step = (t.used + bytes - t.committed + 0xffffu) & ~uint64_t {0xffff};
-		if (!Common::VirtualMemory::Commit(t.arena + t.committed, step, Common::VirtualMemory::Mode::ReadWrite)) return nullptr;
-		t.committed += step;
-		t.bytes.store(t.committed, std::memory_order_relaxed);
-	}
-	void* p = reinterpret_cast<void*>(t.arena + t.used); // (committed memory reads as zeros: atomics of value 0 / null)
-	t.used += bytes;
-	return p;
-}
-// The page's value slot; nullptr when it has none (create: false) or none can be made.
-inline std::atomic<uint64_t>* Slot(Table& t, uint64_t page, bool create) noexcept {
-	if (page >= PageLimit) return nullptr;
-	std::atomic<Block*>& root  = t.root[page >> 13u];
-	Block*               block = root.load(std::memory_order_acquire);
-	if (block == nullptr) {
-		if (!create) return nullptr;
-		auto* made = static_cast<Block*>(Take(t, sizeof(Block)));
-		if (made == nullptr) {
-			t.failed.fetch_add(1, std::memory_order_relaxed);
-			return nullptr;
-		}
-		if (root.compare_exchange_strong(block, made, std::memory_order_acq_rel, std::memory_order_acquire)) {
-			block = made;
-			t.blocks.fetch_add(1, std::memory_order_relaxed);
-		}
-	}
-	std::atomic<Leaf*>& at   = block->leaf[(page >> 4u) & 511u];
-	Leaf*               leaf = at.load(std::memory_order_acquire);
-	if (leaf == nullptr) {
-		if (!create) return nullptr;
-		auto* made = static_cast<Leaf*>(Take(t, sizeof(Leaf)));
-		if (made == nullptr) {
-			t.failed.fetch_add(1, std::memory_order_relaxed);
-			return nullptr;
-		}
-		if (at.compare_exchange_strong(leaf, made, std::memory_order_acq_rel, std::memory_order_acquire)) {
-			leaf = made;
-			t.leaves.fetch_add(1, std::memory_order_relaxed);
-		}
-	}
-	return &leaf->value[page & 15u];
-}
-} // namespace FaRadix
-FaRadix::Table* g_fa_pages = nullptr; // (made at Install, never freed)
-FaPage*         g_fa_hash  = nullptr; // (KYTY_FA_HASH=1 only: the table as before)
-bool FaHashWanted() noexcept {
-	static const bool wanted = [] {
-		const char* v = std::getenv("KYTY_FA_HASH");
-		return v != nullptr && v[0] == '1';
-	}();
-	return wanted;
-}
-// Makes the table (Install's thread, before any guest thread runs); false: no memory.
-bool FaMakeTable() noexcept {
-	if (g_fa_pages != nullptr) return true;
-	if (FaHashWanted() && g_fa_hash == nullptr) {
-		g_fa_hash = new (std::nothrow) FaPage[FaPageSlots];
-		if (g_fa_hash == nullptr) return false;
-	}
-	auto* t = new (std::nothrow) FaRadix::Table();
-	if (t == nullptr) return false;
-	g_fa_pages = t;
-	return true;
-}
-// (ram9) Keys the table holds (one add per new key, never per reservation): the [reservas-frame] line every 60 s.
+FaPage* g_fa_pages = nullptr; // (new[] at Install, never freed)
+// (ram9) Keys the table holds (one add per new key, never per reservation): the [reservas-frame] line every 60 s says
+// how much of its 32 MiB (2M slots, zeroed at Install) the game's frame pages use, to size it by data.
 std::atomic<uint64_t> g_fa_keys {0};
 // The allocator objects seen (index 1...; 0 none).
 constexpr size_t      FaAllocators = 48;
@@ -1009,52 +912,50 @@ uint64_t FaAllocatorIndex(uint64_t object) noexcept {
 	}
 	return FaAllocators - 1; // (full: the last one stands for the rest)
 }
-// The page's slot to note a reservation in (made if new); nullptr: the table cannot hold it (counted as full).
-std::atomic<uint64_t>* FaSlotForNote(uint64_t page) noexcept {
-	if (g_fa_hash != nullptr) {
-		const uint64_t key = page + 1;
-		size_t         i   = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 43u) % FaPageSlots;
-		for (size_t probe = 0; probe < 64; ++probe, i = (i + 1) % FaPageSlots) {
-			uint64_t current = g_fa_hash[i].key.load(std::memory_order_relaxed);
-			if (current == 0 && g_fa_hash[i].key.compare_exchange_strong(current, key, std::memory_order_relaxed)) {
-				current = key;
-				g_fa_keys.fetch_add(1, std::memory_order_relaxed);
-			}
-			if (current == key) return &g_fa_hash[i].value;
-		}
-		return nullptr;
-	}
-	std::atomic<uint64_t>* slot = FaRadix::Slot(*g_fa_pages, page, true);
-	if (slot != nullptr && slot->load(std::memory_order_relaxed) == 0) g_fa_keys.fetch_add(1, std::memory_order_relaxed); // (a race may count one twice: a statistic)
-	return slot;
-}
-void FaNoteSlot(std::atomic<uint64_t>* slot, uint64_t value) noexcept {
-	// (The newest reservation stays: two threads never reserve in one page at once but for the shared cursor.)
-	uint64_t old = slot->load(std::memory_order_relaxed);
-	while (old < value && !slot->compare_exchange_weak(old, value, std::memory_order_relaxed)) {
-	}
-}
 void FaNotePage(uint64_t page, uint64_t value) noexcept {
-	std::atomic<uint64_t>* slot = FaSlotForNote(page);
-	if (slot == nullptr) {
-		Count(FTableFull);
-		return;
+	const uint64_t key = page + 1;
+	size_t         i   = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 43u) % FaPageSlots;
+	for (size_t probe = 0; probe < 64; ++probe, i = (i + 1) % FaPageSlots) {
+		uint64_t current = g_fa_pages[i].key.load(std::memory_order_relaxed);
+		if (current == 0 && g_fa_pages[i].key.compare_exchange_strong(current, key, std::memory_order_relaxed)) {
+			current = key;
+			g_fa_keys.fetch_add(1, std::memory_order_relaxed);
+		}
+		if (current == key) {
+			// (The newest reservation stays: two threads never reserve in one page at once but for the shared cursor.)
+			uint64_t old = g_fa_pages[i].value.load(std::memory_order_relaxed);
+			while (old < value && !g_fa_pages[i].value.compare_exchange_weak(old, value, std::memory_order_relaxed)) {
+			}
+			return;
+		}
 	}
-	FaNoteSlot(slot, value);
+	Count(FTableFull);
 }
-// (cpu5, KYTY_RESERVA_BARATA) FaNotePage with this thread's last page remembered: a page's slot never moves once made
-// (the table is never freed or cleared), so the pointer stays good. Same value update (the CAS max).
-thread_local uint64_t               t_fa_last_page  = ~uint64_t {0};
-thread_local std::atomic<uint64_t>* t_fa_last_slot  = nullptr;
-thread_local const void*            t_fa_last_table = nullptr;
+// (cpu5, KYTY_RESERVA_BARATA) FaNotePage with this thread's last page remembered: the slot of a key never changes once
+// set (CAS from 0 only; the table is never freed or cleared), so the pointer stays good. Same value update (the CAS max).
+thread_local uint64_t t_fa_last_page = ~uint64_t {0};
+thread_local FaPage*  t_fa_last_slot = nullptr;
+thread_local FaPage*  t_fa_last_table = nullptr;
 void FaNotePageCached(uint64_t page, uint64_t value) noexcept {
-	std::atomic<uint64_t>* slot = nullptr;
+	FaPage* slot = nullptr;
 	if (page == t_fa_last_page && t_fa_last_table == g_fa_pages && t_fa_last_slot != nullptr) {
 		slot = t_fa_last_slot;
 		ReservaBarata::NotarCache(true);
 	} else {
 		ReservaBarata::NotarCache(false);
-		slot = FaSlotForNote(page);
+		const uint64_t key = page + 1;
+		size_t         i   = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 43u) % FaPageSlots;
+		for (size_t probe = 0; probe < 64; ++probe, i = (i + 1) % FaPageSlots) {
+			uint64_t current = g_fa_pages[i].key.load(std::memory_order_relaxed);
+			if (current == 0 && g_fa_pages[i].key.compare_exchange_strong(current, key, std::memory_order_relaxed)) {
+				current = key;
+				g_fa_keys.fetch_add(1, std::memory_order_relaxed);
+			}
+			if (current == key) {
+				slot = &g_fa_pages[i];
+				break;
+			}
+		}
 		if (slot == nullptr) {
 			Count(FTableFull);
 			return;
@@ -1063,25 +964,23 @@ void FaNotePageCached(uint64_t page, uint64_t value) noexcept {
 		t_fa_last_slot  = slot;
 		t_fa_last_table = g_fa_pages;
 	}
-	FaNoteSlot(slot, value);
+	uint64_t old = slot->value.load(std::memory_order_relaxed);
+	while (old < value && !slot->value.compare_exchange_weak(old, value, std::memory_order_relaxed)) {
+	}
 }
 uint64_t FaPageValue(uint64_t page) noexcept;
 bool     FrameReservedPage(uint64_t address) noexcept {
 	return g_fa_pages != nullptr && FaPageValue(address >> 12u) != 0;
 }
 uint64_t FaPageValue(uint64_t page) noexcept {
-	if (g_fa_hash != nullptr) {
-		const uint64_t key = page + 1;
-		size_t         i   = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 43u) % FaPageSlots;
-		for (size_t probe = 0; probe < 64; ++probe, i = (i + 1) % FaPageSlots) {
-			const uint64_t current = g_fa_hash[i].key.load(std::memory_order_relaxed);
-			if (current == key) return g_fa_hash[i].value.load(std::memory_order_relaxed);
-			if (current == 0) return 0;
-		}
-		return 0;
+	const uint64_t key = page + 1;
+	size_t         i   = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 43u) % FaPageSlots;
+	for (size_t probe = 0; probe < 64; ++probe, i = (i + 1) % FaPageSlots) {
+		const uint64_t current = g_fa_pages[i].key.load(std::memory_order_relaxed);
+		if (current == key) return g_fa_pages[i].value.load(std::memory_order_relaxed);
+		if (current == 0) return 0;
 	}
-	const std::atomic<uint64_t>* slot = FaRadix::Slot(*g_fa_pages, page, false);
-	return slot != nullptr ? slot->load(std::memory_order_relaxed) : 0;
+	return 0;
 }
 // The kickoffs' clocks (a ring) and how many kickoffs and lot submits there were. (policy6) With each kickoff also the
 // frame policy's run ring position then (FrRun).
@@ -3520,17 +3419,13 @@ void Thread() {
 			if (g_frame_audit.load(std::memory_order_relaxed)) PrintFrameAuditLine(totals, seconds, "ACUMULADO ", true);
 			if (FrameOn()) PrintFrameLine(totals, seconds, "ACUMULADO ", true);
 			if (g_verify.load(std::memory_order_relaxed)) PrintVerifyLine(totals, seconds, "ACUMULADO ", true);
-			if (g_fa_pages != nullptr) { // (ram9; ram-fa: the radix table)
+			if (g_fa_pages != nullptr) { // (ram9)
 				const uint64_t keys = g_fa_keys.load(std::memory_order_relaxed);
-				const auto&    t    = *g_fa_pages;
 				std::printf("[reservas-frame] %.0f s: tabla de paginas de las reservas de frame (TaggedFrameAllocator, gancho "
-				            "eboot+0x811f60; la usan la politica de vecinos y la de frame en cada falta): %llu paginas; %s: %.2f MiB "
-				            "(raiz %.2f + %llu bloques de 4 KiB + %llu hojas de 128 B; fallos %llu) frente a 32 MiB de la tabla hash de antes\n",
-				            seconds, static_cast<unsigned long long>(keys), g_fa_hash != nullptr ? "KYTY_FA_HASH=1 (tabla hash de 32 MiB + radix sin usar)" : "radix (ram-fa)",
-				            double(t.bytes.load(std::memory_order_relaxed) + sizeof(FaRadix::Table)) / 1048576.0 + (g_fa_hash != nullptr ? 32.0 : 0.0),
-				            double(sizeof(FaRadix::Table)) / 1048576.0, static_cast<unsigned long long>(t.blocks.load(std::memory_order_relaxed)),
-				            static_cast<unsigned long long>(t.leaves.load(std::memory_order_relaxed)),
-				            static_cast<unsigned long long>(t.failed.load(std::memory_order_relaxed)));
+				            "eboot+0x811f60; la usan la politica de vecinos y la de frame en cada falta): %llu paginas de %zu huecos "
+				            "(%.1f %%), %zu MiB fijos; una tabla a su medida (carga 50 %%) ocuparia ~%.1f MiB\n",
+				            seconds, static_cast<unsigned long long>(keys), FaPageSlots, 100.0 * double(keys) / double(FaPageSlots),
+				            FaPageSlots * sizeof(FaPage) >> 20u, double(keys) * 2.0 * sizeof(FaPage) / 1048576.0);
 			}
 			if (SplitOn()) { // (anuncio1)
 				uint64_t announce_now[AnnounceCounterCount];
@@ -4597,7 +4492,12 @@ void Install(Program* program) {
 		bool reservation = false;
 		for (size_t i = 0; i < g_patch_count; ++i)
 			if (g_patches[i].rva == FrameAllocB && g_patches[i].written) reservation = true;
-		if (reservation && g_fa_pages == nullptr) (void)FaMakeTable(); // (ram-fa: the radix table)
+		if (reservation && g_fa_pages == nullptr) {
+			try {
+				g_fa_pages = new FaPage[FaPageSlots];
+			} catch (...) {
+			}
+		}
 		if (!reservation || g_fa_pages == nullptr) missing |= HookFrameAudit;
 		// The diagnostic filter.
 		const char* only   = std::getenv("KYTY_DS_SPLIT_ONLY");
@@ -4625,11 +4525,12 @@ void Install(Program* program) {
 		size_t written = 0;
 		for (size_t i = 0; i < g_patch_count; ++i)
 			if (g_patches[i].bit == HookFrameAudit && g_patches[i].written) written++;
-		// (ram-fa) The radix table, published only with the rest below (as before).
-		FaRadix::Table* pages = g_fa_pages;
+		FaPage* pages = g_fa_pages;
 		if (written == 3 && pages == nullptr) {
-			if (FaMakeTable()) pages = g_fa_pages;
-			g_fa_pages = nullptr;
+			try {
+				pages = new FaPage[FaPageSlots];
+			} catch (...) {
+			}
 		}
 		if (written == 3 && pages != nullptr) {
 			try {
