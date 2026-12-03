@@ -652,7 +652,7 @@ template <typename Leer, typename Crudo>
 			r->motivo[i] = static_cast<uint8_t>(10 + (plano < 0 ? 0 : plano));
 			continue;
 		}
-		if (!(0.01f < F(valor))) {
+		if (!(0.01f < F(valor)) && !dudosa) { // (paso 3l) dudosa: el valor de vista tambien puede estar del otro lado
 			r->motivo[i] = 5;
 			continue;
 		}
@@ -672,7 +672,7 @@ template <typename Leer, typename Crudo>
 		if (hiz) r->hiz[w] |= bit;
 		if (vis) r->bits[0][w] |= bit;
 		if (dudosa) { // (paso 3k) union de lo que darian los dos estados (con y sin fundido) para este trozo
-			if (vis && alto) r->bits[1][w] |= bit;
+			if (vis) r->bits[1][w] |= bit;
 			if (vis) r->bits[2][w] |= bit;
 			if (vis) r->bits[3][w] |= bit;
 			continue;
@@ -707,6 +707,8 @@ constexpr uint32_t kTibio  = 60;
 // (paso 3b) Objeto caliente para el modo nativo: 30 LOD calculados (antes max(60, duracion del fundido) = hasta 600
 // fotogramas: 7.049 culls a la GPU por "LOD frio" en el log 20261203-211711-683). El estado arranca sin fundido.
 constexpr uint32_t kCaliente = 30;
+// (paso 3l) Instancias a menos de 0,1 unidades de camara de un umbral: dudosas (superconjunto), fuera de la tolerancia del bloque.
+constexpr float kTolMin = 0.1f;
 inline std::array<std::atomic<uint64_t>, 8> g_dirs_lod {};
 [[nodiscard]] inline bool EsLod(uint64_t data_addr) noexcept {
 	for (auto& d: g_dirs_lod) {
@@ -863,7 +865,8 @@ struct Bloque {
 	uint64_t par     = 0;
 	uint32_t transicion = 0;
 	uint32_t rs = 32, ps = 8; // (paso 3k) strides del registro y del par
-	int64_t  ult_ns = 0;      // (paso 3k) ultimo LOD calculado // (paso 3j) instancias con fundido en curso, par actual != anterior o cerca de un umbral
+	int64_t  ult_ns = 0;      // (paso 3k) ultimo LOD calculado
+	float    tol = 0.0f;      // (paso 3l) cuanto puede moverse la camara sin cambiar el LOD ni el valor de vista de ninguna instancia no dudosa // (paso 3j) instancias con fundido en curso, par actual != anterior o cerca de un umbral
 	uint64_t a       = 0; // (paso 3g) V# A del LOD (s0 = objeto+0xc0): lo escribe la CPU del juego; la GPU solo lo lee
 	uint32_t actualizaciones = 0; // (paso 2) LOD de este objeto calculados (todas sus instancias a la vez)
 	uint32_t ventana         = 120;
@@ -883,12 +886,27 @@ inline std::atomic<uint64_t> g_par_ajeno_ok {0}, g_s8_es_a {0};
 // objeto va a nativo solo si en los ultimos 300 ms su camara no cambio entre envios ni entre envio y traduccion.
 struct CamLod {
 	float   envio[6] {}, render[6] {};
-	int64_t t_cambio = 0, inseguro_hasta = 0;
+	int64_t t_cambio = 0, inseguro_hasta = 0; // (escala / forzado / LOD forzado distintos: duro)
 	bool    hay_envio = false;
+	// (paso 3l) Lo que se movio la posicion (entre envios y entre envio y traduccion), maximo en la ventana actual y la previa
+	// de 300 ms: con la camara quieta el juego la balancea ~1 cm por fotograma (log 20261204-000615).
+	float   dmax_cur = 0.0f, dmax_prev = 0.0f;
+	int64_t t_ventana = 0;
+	void Mov(float d, int64_t ahora) {
+		if (ahora - t_ventana > 300'000'000ll) {
+			dmax_prev = dmax_cur, dmax_cur = 0.0f, t_ventana = ahora;
+		}
+		dmax_cur = std::max(dmax_cur, d);
+	}
 };
+inline float DistCam(const float* a, const float* b) noexcept {
+	const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+	return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+inline bool DuroCam(const float* a, const float* b) noexcept { return std::memcmp(a + 3, b + 3, 12) != 0; }
 inline std::mutex&                               g_cam_m = *new std::mutex;
 inline std::unordered_map<uint64_t, CamLod>&      g_cam   = *new std::unordered_map<uint64_t, CamLod>;
-inline std::atomic<uint64_t>                     g_cam_carrera {0}, g_cam_mov {0}, g_no_seguro {0};
+inline std::atomic<uint64_t>                     g_cam_carrera {0}, g_cam_mov {0}, g_no_seguro {0}, g_cam_fuera_tol {0};
 inline void CamDe(const uint8_t* g768, float c[6]) noexcept {
 	std::memcpy(c, g768 + 720, 12);
 	std::memcpy(c + 3, g768 + 748, 8);
@@ -899,10 +917,13 @@ inline void CamEnvio(uint64_t reg, const uint8_t* g768) {
 	CamDe(g768, c);
 	std::lock_guard lock(g_cam_m);
 	if (g_cam.size() > 65536) g_cam.clear();
-	auto& e = g_cam[reg];
-	if (e.hay_envio && std::memcmp(e.envio, c, sizeof(c)) != 0) {
-		e.t_cambio = AhoraNs();
-		g_cam_mov.fetch_add(1, std::memory_order_relaxed);
+	auto&         e     = g_cam[reg];
+	const int64_t ahora = AhoraNs();
+	if (e.hay_envio) {
+		if (DuroCam(e.envio, c)) e.t_cambio = ahora;
+		const float d = DistCam(e.envio, c);
+		e.Mov(d, ahora);
+		if (d > 0.0f) g_cam_mov.fetch_add(1, std::memory_order_relaxed);
 	}
 	std::memcpy(e.envio, c, sizeof(c));
 	e.hay_envio = true;
@@ -914,18 +935,24 @@ inline void CamRender(uint64_t reg, const uint8_t* g768) {
 	const auto it = g_cam.find(reg);
 	if (it == g_cam.end()) return;
 	std::memcpy(it->second.render, c, sizeof(c));
-	if (std::memcmp(it->second.envio, c, sizeof(c)) != 0) {
-		it->second.inseguro_hasta = AhoraNs() + 300'000'000ll;
-		g_cam_carrera.fetch_add(1, std::memory_order_relaxed);
-	}
+	const int64_t ahora = AhoraNs();
+	if (DuroCam(it->second.envio, c)) it->second.inseguro_hasta = ahora + 300'000'000ll;
+	const float d = DistCam(it->second.envio, c);
+	it->second.Mov(d, ahora);
+	if (d > 0.0f) g_cam_carrera.fetch_add(1, std::memory_order_relaxed);
 }
 // true = el LOD de este registro no puede diferir del de la GPU (camara quieta y la misma al enviar y al traducir).
-[[nodiscard]] inline bool LodSeguro(uint64_t reg) {
+// (paso 3l) Y lo que se movio la posicion en los ultimos 300-600 ms es menor que la tolerancia del bloque (`tol`: ninguna
+// instancia no dudosa cambia de LOD ni de valor de vista con ese movimiento).
+[[nodiscard]] inline bool LodSeguro(uint64_t reg, float tol) {
 	std::lock_guard lock(g_cam_m);
 	const auto it = g_cam.find(reg);
 	if (it == g_cam.end() || !it->second.hay_envio) return false;
 	const int64_t ahora = AhoraNs();
-	return ahora >= it->second.inseguro_hasta && ahora - it->second.t_cambio >= 300'000'000ll;
+	const float   d     = std::max(it->second.dmax_cur, it->second.dmax_prev);
+	const bool    ok    = ahora >= it->second.inseguro_hasta && ahora - it->second.t_cambio >= 300'000'000ll && d < tol;
+	if (!ok && d >= tol) g_cam_fuera_tol.fetch_add(1, std::memory_order_relaxed);
+	return ok;
 }
 // (paso 3c) Por que un objeto esta "frio": volcado de los primeros por ventana.
 inline std::atomic<uint32_t> g_frio_volc {0};
@@ -1058,6 +1085,7 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 	++bl.actualizaciones;
 	bl.ult_ns = AhoraNs();
 	uint32_t trans = 0;
+	float    tol_min = 1e30f, tol_i = 1e30f;
 	const float   cx = F(g[180]), cy = F(g[181]), cz = F(g[182]), esc = F(g[187]), forz = F(g[188]);
 	const int32_t lod_forz = static_cast<int32_t>(g[191]);
 	const float   paso     = F(cb[1]);
@@ -1102,6 +1130,19 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 		tt           = std::isnan(tt) ? 0.0f : std::min(1.0f, std::max(0.0f, tt));
 		const float v0  = -tt * F(cb[9]) + F(cb[9]);
 		margen = std::min({margen, Margen(v0, 0.01f), Margen(v0, 0.99f)}); // (los umbrales del cull)
+		// (paso 3l) Distancia que puede moverse la camara sin cruzar ningun umbral (cota inferior): el tamano va con 1/dist
+		// (umbral de LOD a margen relativo -> margen*dist) y el valor de vista v0 con pendiente cb9*inv8 por unidad.
+		{
+			float ti = 1e30f;
+			if (forz <= 0.0f) {
+				float ml = 1.0f;
+				for (uint32_t q = 0; q < nm1; ++q) ml = std::min(ml, Margen(tam, F(a(i, 16 + 4 * q))));
+				ti = std::min(ti, ml * dist);
+			}
+			const float pend = std::fabs(F(cb[9]) * inv8);
+			if (pend > 0.0f) ti = std::min(ti, std::min(std::fabs(v0 - 0.01f), std::fabs(v0 - 0.99f)) / pend);
+			tol_i = ti;
+		}
 		const float lodf = static_cast<float>(lod);
 		const bool nuevo = nuevo_bloque;
 		Est&       e     = g_est[bl.primero + i];
@@ -1135,10 +1176,12 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 		}
 		++e.edad;
 		e.ventana = ventana;
-		if (margen < 1e-4f) e.frontera = e.edad;
+		if (margen < 1e-4f || tol_i < kTolMin) e.frontera = e.edad; // (paso 3l) cerca de un umbral: dudosa (superconjunto)
+		else tol_min = std::min(tol_min, tol_i);
 		if (F(e.rec[6]) < 1.0f || e.par[0] != e.par[1] || (e.frontera != 0xffffffffu && e.edad - e.frontera < e.ventana)) ++trans;
 	}
 	bl.transicion = trans;
+	bl.tol        = 0.5f * tol_min;
 	g_lod_inst.fetch_add(n, std::memory_order_relaxed);
 	if (g_est.size() > 2'000'000) { // (tope de memoria: se vuelve a calentar)
 		g_est.clear();
@@ -1233,13 +1276,16 @@ template <typename Leer>
 			r->motivo[i] = static_cast<uint8_t>(10 + (plano < 0 ? 0 : plano));
 			continue;
 		}
-		if (!(0.01f < F(valor))) {
+		if (!(0.01f < F(valor)) && !fr) { // (paso 3l) cerca de un umbral: las dos salidas (superconjunto)
 			r->motivo[i] = 5;
 			continue;
 		}
 		r->motivo[i]       = 0;
 		const uint32_t bit = 1u << (i & 31u), w = i >> 5u;
-		if (0.99f < F(valor)) r->bits[0][w] |= bit;
+		if (fr) {
+			r->bits[0][w] |= bit;
+			r->bits[1][w] |= bit;
+		} else if (0.99f < F(valor)) r->bits[0][w] |= bit;
 		else r->bits[1][w] |= bit;
 	}
 	return -1;
@@ -1940,8 +1986,8 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 			return no(NFrio);
 		}
 		if (!t_seco && !s8_cpu && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
-		if (!LodSeguro(reg.Base()) || // (paso 3k: la transicion ya no manda el DCB a la GPU: superconjunto por instancia)
-		    (bp != nullptr && bp != &it->second && !LodSeguro(g_reg_de_par.at(s8v.Base()))))
+		if (!LodSeguro(reg.Base(), it->second.tol) || // (paso 3k: la transicion ya no manda el DCB a la GPU: superconjunto por instancia)
+		    (bp != nullptr && bp != &it->second && !LodSeguro(g_reg_de_par.at(s8v.Base()), bp->tol)))
 			return no(NLodInseguro); // (paso 3j)
 	}
 	if (t_seco) return true; // (paso 3h) primera pasada: podria
@@ -2037,8 +2083,8 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		}
 		if (!t_seco && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
 		// (paso 3j) Solo si su LOD no puede diferir del de la GPU: sin transicion y camara quieta e igual al traducir.
-		if (!LodSeguro(reg.Base()) || // (paso 3k)
-		    (bp != &it->second && !LodSeguro(g_reg_de_par.at(t[0].Base()))))
+		if (!LodSeguro(reg.Base(), it->second.tol) || // (paso 3k)
+		    (bp != &it->second && !LodSeguro(g_reg_de_par.at(t[0].Base()), bp->tol)))
 			return no(NLodInseguro);
 	}
 	Fase(FBloque);
@@ -2469,12 +2515,13 @@ inline void InformeAb(double fot_total) {
 		std::printf("[cull-nativo-ab] DCB 100 %% nativos %llu, con alguno en la GPU %llu (por el primero que no pudo: %s) | cambiaron entre "
 		            "las 2 pasadas %llu | primera pasada %.2f ms | DCB de verificacion %llu | camara del LOD: distinta al traducir %llu, "
 		            "movida entre envios %llu | trozos cambiados (obsoletos) %llu | Est viejos/ajenos rechazados %llu, instancias dudosas "
-		            "(superconjunto) %llu\n",
+		            "(superconjunto) %llu | camara movida mas que la tolerancia del objeto %llu\n",
 		            static_cast<unsigned long long>(x(g_lote.limpios)), static_cast<unsigned long long>(x(g_lote.sucios)),
 		            lm.empty() ? "-" : lm.c_str(), static_cast<unsigned long long>(x(g_lote.rotos_2a)), x(g_lote.ns_seco) / 1e6,
 		            static_cast<unsigned long long>(x(g_lote.verificados)), static_cast<unsigned long long>(x(g_cam_carrera)),
 		            static_cast<unsigned long long>(x(g_cam_mov)), static_cast<unsigned long long>(x(g_tro_obsoletos)),
-		            static_cast<unsigned long long>(x(g_est_viejo)), static_cast<unsigned long long>(x(g_inst_dudosas)));
+		            static_cast<unsigned long long>(x(g_est_viejo)), static_cast<unsigned long long>(x(g_inst_dudosas)),
+		            static_cast<unsigned long long>(x(g_cam_fuera_tol)));
 	}
 	std::printf("[cull-nativo] HiZ a memoria propia: pedidas %llu, recogidas %llu, no se pudo %llu, volcadas %d\n",
 	            static_cast<unsigned long long>(g_hizc.pedidas.exchange(0)), static_cast<unsigned long long>(g_hizc.recogidas.exchange(0)),

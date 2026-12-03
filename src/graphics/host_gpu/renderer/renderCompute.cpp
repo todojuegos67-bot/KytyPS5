@@ -1074,7 +1074,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		    [](uint64_t at) { return ShaderHashAt(at); });
 		if (CullNativo::g_crudo_hilo == nullptr) { // (paso 3i) trozos grandes de la muestra, en su hilo
 			CullNativo::g_vig_hilo   = [](uint64_t at, uint64_t n) { return Libs::LibKernel::Memory::ReadFaults(at, n); };
-			CullNativo::g_crudo_hilo = [](uint64_t at, void* out, uint64_t n) { return Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(at, out, n); };
+			// (paso 3l) el mismo criterio que el modo nativo (TrozosLimpios: sin pagina vigilada); con TryReadGpuClean... los 139 de
+			// 139 trozos grandes del log 20261204-000615 salian "vigilados" y nunca se median
+			CullNativo::g_crudo_hilo = [](uint64_t at, void* out, uint64_t n) { return Libs::LibKernel::Memory::TryReadBackingToHost(at, out, n); };
 		}
 		if (CullNativo::g_vigilada == nullptr) // (paso 2f)
 			CullNativo::g_vigilada = [](uint64_t at, uint64_t n) { return Libs::LibKernel::Memory::ReadFaults(at, n); };
