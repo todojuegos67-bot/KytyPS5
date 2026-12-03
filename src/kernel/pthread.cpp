@@ -1,5 +1,6 @@
 #include "kernel/pthread.h"
 #include "local/f0-measure.h" // (cpu1: the game thread's waits)
+#include "local/unificada-etiq.h" // (E1: the game's waits on labels, measure)
 #include "local/perfil-juego.h" // (perfil-juego, KYTY_PERFIL_JUEGO)
 #include "local/audio-vigia.h" // (audio-vigia: los hilos del juego, para ver que tiene parado el sonido)
 #include "time-census.h"
@@ -4404,7 +4405,10 @@ int KYTY_SYSV_ABI KernelUsleep(KernelUseconds microseconds) {
 	KYTY_TIME_CENSUS(Usleep, microseconds);
 	Common::Timer t;
 	t.Start();
+	// (E1, KYTY_UNIFICADA_ETIQ: measure only) The game's wait on a label (eboot FUN_008351b0's sceKernelUsleep(1)).
+	const int64_t e1_t0 = UnificadaEtiq::Modo() != 0 ? UnificadaEtiq::NowNs() : 0;
 	SleepMicroWithSignalPoll(microseconds);
+	if (e1_t0 != 0) UnificadaEtiq::NotaUsleep(KYTY_F0_RET(), static_cast<uint64_t>(UnificadaEtiq::NowNs() - e1_t0));
 	// double ts = t.GetTimeS();
 	// LOGF("\tactual: %g microseconds\n", ts * 1000000.0);
 	return OK;
