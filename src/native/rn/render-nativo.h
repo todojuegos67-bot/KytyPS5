@@ -239,6 +239,11 @@ struct Rec {
 	const uint32_t* es_src = nullptr;
 	const uint32_t* ps_src = nullptr;
 	uint32_t        es_kind = 0, ps_kind = 0; // (1 directo, 2 indirecto)
+	// (12-03, log 20261203-193606-127: ud_gs/ud_ps DISTINTOS en las ventanas de cambio A/B) La palabra de memoria de la que
+	// salio USER_DATA_GS_0 / PS_0 (el puntero a la tabla del draw, nuevo en cada fotograma: arena 0x2f643f0). Si al verificar
+	// ya no vale lo del registro, el registro es de OTRO fotograma (la DCB reutiliza la direccion): perdido, no distinto.
+	const uint32_t* ud_gs0_src = nullptr;
+	const uint32_t* ud_ps0_src = nullptr;
 };
 constexpr uint32_t        TableBits = 14; // 16K registros (~5,5 MiB, al primer uso)
 inline Rec*               g_table   = nullptr;
@@ -564,6 +569,7 @@ struct Shadow {
         index32 = -1;
         ncopies = 0;
         es_src = ps_src = nullptr;
+        ud_gs0_src = ud_ps0_src = nullptr;
         es_kind = ps_kind = 0;
 	}
 	void SetSh(uint32_t r, uint32_t v) {
@@ -575,10 +581,14 @@ struct Shadow {
 	const uint32_t* es_src = nullptr;
 	const uint32_t* ps_src = nullptr;
 	uint32_t        es_kind = 0, ps_kind = 0;
+	const uint32_t* ud_gs0_src = nullptr; // (la palabra de USER_DATA_GS_0 / PS_0: registro de otro fotograma al verificar)
+	const uint32_t* ud_ps0_src = nullptr;
 	void            SetShFrom(uint32_t r, uint32_t v, const uint32_t* src, uint32_t kind) {
         SetSh(r, v);
         if (r == P::SPI_SHADER_PGM_LO_ES) es_src = src, es_kind = kind;
         else if (r == P::SPI_SHADER_PGM_LO_PS) ps_src = src, ps_kind = kind;
+        else if (r == P::SPI_SHADER_USER_DATA_GS_0) ud_gs0_src = src;
+        else if (r == P::SPI_SHADER_USER_DATA_PS_0) ud_ps0_src = src;
 	}
 	void SetCx(uint32_t r, uint32_t v) {
 		if (r >= P::CX_NUM) return;
@@ -832,6 +842,7 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 	if (r.ud_ps_set != 0) set |= 1u << FUdPs;
 	r.set  = set;
 	r.es_src = s.es_src, r.ps_src = s.ps_src, r.es_kind = s.es_kind, r.ps_kind = s.ps_kind;
+	r.ud_gs0_src = s.ud_gs0_src, r.ud_ps0_src = s.ud_ps0_src;
 	r.desc = c.pass < MaxPasses && g_pass_shadow[c.pass] ? Describe(c, packet, len, r) : DNada;
 	if (r.desc != DNada) {
 		g_desc[c.pass][r.desc].fetch_add(1, std::memory_order_relaxed);
@@ -1131,6 +1142,7 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 		std::memcpy(out.obj, r.obj, sizeof(out.obj));
 		std::memcpy(out.t3, r.t3, sizeof(out.t3));
 		out.es_src = r.es_src, out.ps_src = r.ps_src, out.es_kind = r.es_kind, out.ps_kind = r.ps_kind;
+		out.ud_gs0_src = r.ud_gs0_src, out.ud_ps0_src = r.ud_ps0_src;
 		out.vs = r.vs, out.s10_asumido = r.s10_asumido;
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (r.gen.load(std::memory_order_relaxed) != g0) continue;

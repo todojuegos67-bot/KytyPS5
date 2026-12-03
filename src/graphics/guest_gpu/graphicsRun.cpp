@@ -2833,6 +2833,19 @@ static void RenderNativoVerify(const HW::Context& ctx, const HW::Shader& sh, uin
 		return;
 	}
 	const uint32_t pass = r.pass;
+	// (12-03, log 20261203-193606-127) El puntero de user data del registro ya no esta en su palabra de la DCB: la DCB de
+	// este paquete es la de otro fotograma (misma direccion, mismas palabras de draw; el registro es de un fotograma de la
+	// ventana B anterior o de K fotogramas despues). Perdido, no DISTINTO (eran los ud_gs/ud_ps de los cambios de ventana).
+	{
+		const auto viejo = [&](const uint32_t* src, uint32_t set, uint32_t v0) {
+			uint32_t w = 0;
+			return src != nullptr && (set & 1u) != 0 && Lee(reinterpret_cast<uint64_t>(src), &w, 4) && w != v0;
+		};
+		if (viejo(r.ud_gs0_src, r.ud_gs_set, r.ud_gs[0]) || viejo(r.ud_ps0_src, r.ud_ps_set, r.ud_ps[0])) {
+			Add(pass < MaxPasses ? pass : 0, CPerdidos);
+			return;
+		}
+	}
 	bool           diff = false;
 	const auto     cmp  = [&](Field f, uint64_t want, uint64_t have, uint32_t slot = 0) {
         if (want == have) return;

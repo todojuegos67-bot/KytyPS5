@@ -155,7 +155,10 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 // ---- medida (hilo del juego) ----
 enum Cuenta : uint32_t {
 	CInstancias, CGrabadas, CDraws, COmitidos, CSinMalla, CSinDyn, CSinVk, CSinCamara, CSinLista, CDescartadas,
-	CSustituibles, CTramos, CGrabNs, Cuentas
+	CSustituibles, CTramos, CGrabNs,
+	CSubidas,     // (12-03) mallas sin MALLA-NATIVA subidas al anillo del hilo (indices + vertices usados)
+	CSubidaBytes,
+	Cuentas
 };
 inline std::atomic<uint64_t> g_c[4][Cuentas] {};
 inline void Suma(uint32_t c, Cuenta k, uint64_t n = 1) {
