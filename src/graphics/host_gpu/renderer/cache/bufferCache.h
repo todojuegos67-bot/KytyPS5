@@ -270,6 +270,10 @@ public:
 		uint64_t address = 0, size = 0, cpu_epoch = 0, registration_epoch = 0;
 	};
 	void SynchronizeRegionRequest(SyncRegionRequest& request);
+	// (bda-acotada) The request's proof holds (nothing to upload in it); and a part of a request synchronized alone (only
+	// its CPU-dirty pages, PolicyBdaRead only there; the request's proof is left as it was). local/bda-acotada.h.
+	[[nodiscard]] bool RegionRequestProven(const SyncRegionRequest& request);
+	bool               SynchronizeRangeBounded(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t RegistrationEpoch() const { return m_registration_epoch.load(std::memory_order_acquire); }
 	// Moves whenever something ObtainBuffer of a written range does or looks at could differ from its last call over
 	// that range within one tick: a guest readback queued or finished (DrainGuestReadback), a GPU-modified range
