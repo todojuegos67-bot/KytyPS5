@@ -830,6 +830,7 @@ inline Mapa&             g_por_par = *new Mapa;
 struct Bloque {
 	uint32_t primero = 0, n = 0;
 	uint64_t par     = 0;
+	uint64_t a       = 0; // (paso 3g) V# A del LOD (s0 = objeto+0xc0): lo escribe la CPU del juego; la GPU solo lo lee
 	uint32_t actualizaciones = 0; // (paso 2) LOD de este objeto calculados (todas sus instancias a la vez)
 	uint32_t ventana         = 120;
 };
@@ -841,12 +842,16 @@ inline std::unordered_map<uint64_t, Bloque>& g_bloques = *new std::unordered_map
 // tabla+0 y el registro en s8 (cs_f133d4a008c3259d pc 0xc4/0xd0 y 0xd8); log 20261203-214241: en 6783 culls el par de tabla+0
 // NO es el s4 del LOD de su s8 (otro objeto con el mismo registro): hay que mirar el LOD duenno de CADA bufer.
 inline std::unordered_map<uint64_t, uint64_t>& g_reg_de_par = *new std::unordered_map<uint64_t, uint64_t>;
-inline std::atomic<uint64_t> g_par_ajeno_ok {0};
+inline std::atomic<uint64_t> g_par_ajeno_ok {0}, g_s8_es_a {0};
 // (paso 3c) Por que un objeto esta "frio": volcado de los primeros por ventana.
 inline std::atomic<uint32_t> g_frio_volc {0};
 inline std::atomic<uint64_t> g_frio_sin_bloque {0}, g_frio_par {0}, g_frio_pocas {0}, g_bloque_reinicios {0};
 inline void NotaFrio(uint64_t reg, uint64_t par_cull, const Bloque* bl, bool par_sin_lod = false, const Bloque* bp = nullptr,
                      uint64_t reg_bp = 0) {
+	if (bp == nullptr && par_sin_lod && g_frio_volc.load(std::memory_order_relaxed) < 5)
+		std::printf("[cull-nativo-ab] FRIO par: el par 0x%llx no es el s4 de ningun LOD visto (registro 0x%llx: par 0x%llx, A 0x%llx)\n",
+		            static_cast<unsigned long long>(par_cull), static_cast<unsigned long long>(reg),
+		            static_cast<unsigned long long>(bl ? bl->par : 0), static_cast<unsigned long long>(bl ? bl->a : 0));
 	if (bp != nullptr && g_frio_volc.load(std::memory_order_relaxed) < 5)
 		std::printf("[cull-nativo-ab] FRIO par: el par 0x%llx (tabla+0) lo escribe el LOD del registro 0x%llx (%s): instancias %u, "
 		            "LOD calculados %u (minimo %u)\n",
@@ -925,6 +930,7 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 	};
 	// Bloque del objeto: n registros contiguos de Est (los indices por registro y por par, solo al crearlo).
 	Bloque& bl    = g_bloques[R.Base()];
+	bl.a          = A.Base();
 	bool    nuevo_bloque = false;
 	if (bl.n != n || bl.par != P.Base()) {
 		bl.primero = static_cast<uint32_t>(g_est.size());
@@ -1365,6 +1371,9 @@ struct LadoAb {
 };
 inline LadoAb g_lado[2];
 inline thread_local bool t_muestreado = false;
+// (paso 3h) Primera pasada del envio (en seco): solo decidir si el cull PODRIA ir a nativo, sin efectos; motivo si no.
+inline thread_local bool t_seco        = false;
+inline thread_local int  t_seco_motivo = -1;
 inline void NotaAsentado(uint64_t bits_at, bool lectura, uint64_t us) noexcept {
 	if (!Verificar()) return;
 	auto&     l = g_lado[VentanaNativa() ? 1 : 0];
@@ -1407,10 +1416,10 @@ inline void NotaHizObjeto(uint64_t objeto, uint64_t quita, uint64_t visibles_cpu
 	const auto      it = g_hiz.find(objeto);
 	return it == g_hiz.end() ? -1.0f : it->second.frac;
 }
-enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NGrandes, NHizDesc, NHizMucho, NN };
+enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NGrandes, NHizDesc, NHizMucho, NLote, NN };
 inline const char* const kMotNat[NN] = {"ruta B vista", "forma", "tabla", "CB", "trozos escritos por la GPU", "salidas con bytes de la GPU (o put-in)",
                                         "LOD frio/desconocido", "LOD del hilo aparte atrasado", "muestra de verificacion", "trozos de mas de 8 MiB",
-                                        "objeto sin medir su HiZ", "la HiZ quita mucho en el objeto"};
+                                        "objeto sin medir su HiZ", "la HiZ quita mucho en el objeto", "DCB con alguno a la GPU (todo o nada)"};
 // (paso 2f) Pagina vigilada por la GPU (Memory::ReadFaults), puesto por renderCompute.cpp.
 inline bool (*g_vigilada)(uint64_t at, uint64_t n) = nullptr;
 // (paso 2f) Una salida PISADA (lo escrito por la CPU cambio antes de que el juego lo leyera) apaga el modo nativo para
@@ -1714,6 +1723,10 @@ template <typename Leer, typename Crudo, typename Escribir, typename Ocupada, ty
 inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy, uint32_t gz, uint64_t indirecto,
                             Leer&& leer, Crudo&& crudo, Escribir escribir, Ocupada&& ocupada, Limpio&& limpio) {
 	const auto no = [](MotNat m) {
+		if (t_seco) {
+			t_seco_motivo = m;
+			return false;
+		}
 		g_nat.rech[m].fetch_add(1, std::memory_order_relaxed);
 		g_nat.casc_gpu.fetch_add(1, std::memory_order_relaxed);
 		return false;
@@ -1756,7 +1769,19 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 	}
 	// El u16: bufer de la CPU (comprobado sin GPU, leido por el grupo de hilos) o el par del LOD nativo.
 	const uint64_t n8     = std::min<uint64_t>(s8v.Records(), (uint64_t {1} << 20u) / std::max<uint32_t>(1u, s8v.Stride())) * s8v.Stride();
-	const bool     s8_cpu = s8v.Base() >= 0x10000 && n8 != 0 && TrozosLimpios(s8v.Base(), n8, limpio);
+	bool           s8_cpu = s8v.Base() >= 0x10000 && n8 != 0 && TrozosLimpios(s8v.Base(), n8, limpio);
+	// (paso 3g) Log 20261203-230331: TODO el FRIO (7961 / 5 s) era de cascadas con "par sin LOD": su s8 esta justo detras
+	// del registro (s8 - registro = n*32+16) y el par del LOD justo detras de el (+n*64+16): es A (objeto+0xc0, 64 B por
+	// instancia; el CS 8a7314e3c98ff22e lee su u16 +6, pc 0x9c), que escribe la CPU del juego y la GPU solo lee (el LOD lo
+	// carga en s0, pc 0x2c/0x34). Si s8 es la A de su LOD: de la memoria del juego, aunque la pagina este vigilada.
+	if (!s8_cpu && s8v.Base() >= 0x10000 && n8 != 0) {
+		std::shared_lock lock(g_estado_sm);
+		const auto it = g_bloques.find(reg.Base());
+		if (it != g_bloques.end() && it->second.a == s8v.Base()) {
+			s8_cpu = true;
+			if (!t_seco) g_s8_es_a.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 	if (s8_cpu) {
 		ins.s8_at = s8v.Base();
 		ins.s8_n  = n8;
@@ -1777,12 +1802,13 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 		}
 		if (it == g_bloques.end() || it->second.actualizaciones < kCaliente ||
 		    (!s8_cpu && (bp == nullptr || bp->actualizaciones < kCaliente))) {
-			NotaFrio(reg.Base(), s8v.Base(), it == g_bloques.end() ? nullptr : &it->second, it != g_bloques.end() && !s8_cpu && bp == nullptr,
+			if (!t_seco) NotaFrio(reg.Base(), s8v.Base(), it == g_bloques.end() ? nullptr : &it->second, it != g_bloques.end() && !s8_cpu && bp == nullptr,
 			         bp, bp == nullptr ? 0 : g_reg_de_par.count(s8v.Base()) ? g_reg_de_par.at(s8v.Base()) : reg.Base());
 			return no(NFrio);
 		}
 		if (!s8_cpu && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
 	}
+	if (t_seco) return true; // (paso 3h) primera pasada: podria
 	ArrancarGrupo(escribir, crudo);
 	g_nat.nativos.fetch_add(1, std::memory_order_relaxed);
 	g_nat.casc_nativos.fetch_add(1, std::memory_order_relaxed);
@@ -1801,6 +1827,10 @@ template <typename Leer, typename Crudo, typename Escribir, typename Ocupada, ty
 inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy, uint32_t gz,
                               uint64_t indirecto, Leer&& leer, Crudo&& crudo, Escribir escribir, Ocupada&& ocupada, Limpio&& limpio) {
 	const auto no = [](MotNat m) {
+		if (t_seco) {
+			t_seco_motivo = m;
+			return false;
+		}
 		g_nat.rech[m].fetch_add(1, std::memory_order_relaxed);
 		return false;
 	};
@@ -1865,13 +1895,14 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 				if (const auto ib = g_bloques.find(ip->second); ib != g_bloques.end() && ib->second.par == t[0].Base()) bp = &ib->second;
 		}
 		if (it == g_bloques.end() || bp == nullptr || it->second.actualizaciones < kCaliente || bp->actualizaciones < kCaliente) {
-			NotaFrio(reg.Base(), t[0].Base(), it == g_bloques.end() ? nullptr : &it->second, it != g_bloques.end() && bp == nullptr, bp,
+			if (!t_seco) NotaFrio(reg.Base(), t[0].Base(), it == g_bloques.end() ? nullptr : &it->second, it != g_bloques.end() && bp == nullptr, bp,
 			         bp == nullptr ? 0 : g_reg_de_par.at(t[0].Base()));
 			return no(NFrio);
 		}
-		if (bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
+		if (!t_seco && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
 	}
 	Fase(FBloque);
+	if (t_seco) return true; // (paso 3h) primera pasada: podria
 	ArrancarGrupo(escribir, crudo);
 	g_nat.nativos.fetch_add(1, std::memory_order_relaxed);
 	for (int k = 0; k < 4; ++k) RegistrarNativa(ins.salidas[k]);
@@ -2047,6 +2078,11 @@ struct Env {
 	    ns_cons {0}, ns_tablas {0}, tablas_leidas {0};
 };
 inline Env g_env;
+// (paso 3h) DCB con culls: 100 % nativos frente a alguno en la GPU, y por que (el primero que no pudo, por MotNat).
+struct Lote {
+	std::atomic<uint64_t> limpios {0}, sucios {0}, rotos_2a {0}, ns_seco {0}, motivo[16] {};
+};
+inline Lote g_lote;
 inline thread_local bool t_en_envio = false;
 inline std::array<std::atomic<uint64_t>, 8192>& g_reclamos = *new std::array<std::atomic<uint64_t>, 8192>;
 inline std::array<std::atomic<uint64_t>, 8192>& g_vistos   = *new std::array<std::atomic<uint64_t>, 8192>;
@@ -2099,6 +2135,12 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 		else if (off >= 0x240 && off < 0x250) ud[off - 0x240] = v;
 	};
 	t_en_envio = true;
+	// (paso 3h) Todo o nada por DCB. Log 20261203-230331: con el 57 % de los asentados saltados (23 817 de 41 596) la espera
+	// de 0xa1f290 bajo solo un 2 % (5183 frente a 5292 ms / 5 s; por asentado no saltado 0,29 frente a 0,127 ms): el primer
+	// cull que queda en la GPU espera a la GPU por todos. Primera pasada en seco (sin efectos): si TODOS los culls y cascadas
+	// del DCB pueden ir a nativo, la segunda los hace; si no, el DCB entero a la GPU (motivo del primero que no pudo).
+	bool fase_seco = false, todos = true, hay = false, hacer_nativo = false;
+	int  motivo_dcb = -1;
 	std::function<void(const uint32_t*, uint32_t, int)> recorrer = [&](const uint32_t* b, uint32_t n, int prof) {
 		for (uint32_t i = 0; i < n;) {
 			const uint32_t h = b[i];
@@ -2123,7 +2165,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 				const uint32_t m = p[2] & 0xfffffu;
 				if (sub != nullptr && m != 0) recorrer(sub, m, prof + 1);
 			} else if (op == 0x15 && len >= 5) {
-				g_env.dispatches.fetch_add(1, std::memory_order_relaxed);
+				if (!fase_seco) g_env.dispatches.fetch_add(1, std::memory_order_relaxed);
 				const int64_t tt0 = AhoraNs();
 				g_env.tablas_leidas.fetch_add(tablas.size(), std::memory_order_relaxed);
 				for (const auto& [at, m]: tablas) {
@@ -2137,7 +2179,21 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 				g_env.ns_tablas.fetch_add(static_cast<uint64_t>(AhoraNs() - tt0), std::memory_order_relaxed);
 				const bool lod = EnLista(g_dirs_lod, pgm), cull = EsCull(pgm), casc = EsCasc(pgm);
 				const uint64_t ta = (ud[12] | (uint64_t {ud[13]} << 32u)) & 0xFFFFFFFFFFFFull;
-				if ((lod || cull || casc) && ta >= 0x10000) {
+				if (fase_seco) {
+					if ((cull || casc) && ta >= 0x10000 && todos) {
+						hay           = true;
+						t_seco        = true;
+						t_seco_motivo = -1;
+						t_muestreado  = false;
+						const bool puede = casc ? ConsumirCascada(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio)
+						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
+						t_seco = false;
+						if (!puede) {
+							todos      = false;
+							motivo_dcb = t_seco_motivo;
+						}
+					}
+				} else if ((lod || cull || casc) && ta >= 0x10000) {
 					g_env.vistos.fetch_add(1, std::memory_order_relaxed);
 					if (lod) g_env.lod.fetch_add(1, std::memory_order_relaxed);
 					// Lo de siempre (LOD a la cola, muestra de verificacion, registros), aqui.
@@ -2146,7 +2202,12 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					if (cull && !casc && HizCpuActivo()) NotaMatriz(ud, crudo); // (hiz-cpu 2) matriz por objeto y fotograma
 					g_env.ns_trad.fetch_add(static_cast<uint64_t>(AhoraNs() - ta0), std::memory_order_relaxed);
 					MarcarVisto(ta);
-					if ((cull || casc) && VentanaNativa() && !g_pisado.load(std::memory_order_relaxed)) {
+					if ((cull || casc) && hacer_nativo && !todos) { // (paso 3h) el DCB entero a la GPU
+						g_nat.rech[NLote].fetch_add(1, std::memory_order_relaxed);
+						if (casc) g_nat.casc_gpu.fetch_add(1, std::memory_order_relaxed);
+						g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
+						for (int k = 0; k < t_n_salidas; ++k) InvalidarPaginas(t_salidas[k], uint64_t {p[0]} * 4u);
+					} else if ((cull || casc) && hacer_nativo) {
 						const int64_t tc0 = AhoraNs();
 						const bool hecho = casc ? ConsumirCascada(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio)
 						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
@@ -2155,6 +2216,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 							Reclamar(ta);
 							g_env.reclamados.fetch_add(1, std::memory_order_relaxed);
 						} else {
+							g_lote.rotos_2a.fetch_add(1, std::memory_order_relaxed);
 							g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
 							for (int k = 0; k < t_n_salidas; ++k) InvalidarPaginas(t_salidas[k], uint64_t {p[0]} * 4u);
 						}
@@ -2164,6 +2226,30 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 			i += len;
 		}
 	};
+	const bool hacer_nativo_0 = VentanaNativa() && !g_pisado.load(std::memory_order_relaxed);
+	if (hacer_nativo_0) {
+		// Primera pasada con una copia del estado de registros (la segunda parte del mismo estado).
+		const uint64_t pgm0 = pgm;
+		const uint32_t hilos0 = hilos;
+		uint32_t       ud0[16];
+		std::memcpy(ud0, ud, sizeof(ud0));
+		const int64_t s0 = AhoraNs();
+		fase_seco        = true;
+		recorrer(dcb, dw, 0);
+		fase_seco = false;
+		pgm = pgm0, hilos = hilos0;
+		std::memcpy(ud, ud0, sizeof(ud0));
+		tablas.clear();
+		g_lote.ns_seco.fetch_add(static_cast<uint64_t>(AhoraNs() - s0), std::memory_order_relaxed);
+		if (hay) {
+			if (todos) g_lote.limpios.fetch_add(1, std::memory_order_relaxed);
+			else {
+				g_lote.sucios.fetch_add(1, std::memory_order_relaxed);
+				g_lote.motivo[motivo_dcb >= 0 && motivo_dcb < NN ? motivo_dcb : NN].fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	}
+	hacer_nativo = hacer_nativo_0;
 	recorrer(dcb, dw, 0);
 	t_en_envio = false;
 	g_env.ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
@@ -2228,6 +2314,16 @@ inline void InformeAb(double fot_total) {
 	               esc = x(g_nat.escritos), escl = x(g_nat.escritos_lentos), fe = x(g_nat.fallo_escritura), tt = x(g_nat.tibios_tarde),
 	               apl = x(g_nat.aplazadas), fet = x(g_nat.fallo_etiqueta), ens2 = x(g_nat.etiq_ns), sal = x(g_nat.asent_nativo_saltado),
 	               vig = x(g_nat.asent_nativo_vigilado);
+	{
+		std::string lm;
+		for (int i = 0; i <= NN; ++i)
+			if (const uint64_t v = x(g_lote.motivo[i]); v != 0)
+				lm += std::string(lm.empty() ? "" : ", ") + (i < NN ? kMotNat[i] : "otro") + " " + std::to_string(v);
+		std::printf("[cull-nativo-ab] DCB 100 %% nativos %llu, con alguno en la GPU %llu (por el primero que no pudo: %s) | cambiaron entre "
+		            "las 2 pasadas %llu | primera pasada %.2f ms\n",
+		            static_cast<unsigned long long>(x(g_lote.limpios)), static_cast<unsigned long long>(x(g_lote.sucios)),
+		            lm.empty() ? "-" : lm.c_str(), static_cast<unsigned long long>(x(g_lote.rotos_2a)), x(g_lote.ns_seco) / 1e6);
+	}
 	std::printf("[cull-nativo] HiZ a memoria propia: pedidas %llu, recogidas %llu, no se pudo %llu, volcadas %d\n",
 	            static_cast<unsigned long long>(g_hizc.pedidas.exchange(0)), static_cast<unsigned long long>(g_hizc.recogidas.exchange(0)),
 	            static_cast<unsigned long long>(g_hizc.rechazadas.exchange(0)), g_hizc.volcados);
@@ -2239,11 +2335,11 @@ inline void InformeAb(double fot_total) {
 	            static_cast<unsigned long long>(x(g_env.saltados)), x(g_env.ns) / 1e6);
 	std::printf("[cull-nativo-ab] envio por partes ms: tablas indirectas %.2f (%llu leidas), lo de la traduccion (LOD/muestra) %.2f, calculo "
 	            "y encolado nativo %.2f | FRIO: sin LOD visto nunca %llu, par de tabla+0 sin LOD %llu, pocas actualizaciones %llu; bloques reiniciados "
-	            "%llu; nativos con el par de otro LOD %llu\n",
+	            "%llu; nativos con el par de otro LOD %llu; cascadas con s8 = A del LOD (de la CPU) %llu\n",
 	            x(g_env.ns_tablas) / 1e6, static_cast<unsigned long long>(x(g_env.tablas_leidas)), x(g_env.ns_trad) / 1e6,
 	            x(g_env.ns_cons) / 1e6, static_cast<unsigned long long>(x(g_frio_sin_bloque)), static_cast<unsigned long long>(x(g_frio_par)),
 	            static_cast<unsigned long long>(x(g_frio_pocas)), static_cast<unsigned long long>(x(g_bloque_reinicios)),
-	            static_cast<unsigned long long>(x(g_par_ajeno_ok)));
+	            static_cast<unsigned long long>(x(g_par_ajeno_ok)), static_cast<unsigned long long>(x(g_s8_es_a)));
 	g_frio_volc.store(0, std::memory_order_relaxed);
 	std::printf("[cull-nativo-ab] cascadas nativas %llu, a la GPU %llu | salidas: por la cache de paginas %llu, comprobadas %llu, en pagina "
 	            "vigilada (a la GPU) %llu%s\n",
@@ -2360,7 +2456,8 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 		QuitarNativa(tt[0].Base());
 		QuitarNativa(tt[1].Base());
 		t_salidas[0] = tt[0].Base(), t_salidas[1] = tt[1].Base(), t_n_salidas = 2;
-		if (g_muestreo_c.fetch_add(1, std::memory_order_relaxed) % (Cada() * (VentanaNativa() ? 8u : 1u)) != 0) return;
+		if (VentanaNativa()) return; // (paso 3h) en la ventana nativa las cascadas no se muestrean (irian a la GPU)
+		if (g_muestreo_c.fetch_add(1, std::memory_order_relaxed) % Cada() != 0) return;
 		t_muestreado = true;
 		Instantanea ins;
 		ins.cascada = true;
@@ -2416,7 +2513,14 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 		}
 	}
 	// (paso 2d) En la ventana nativa la muestra (que va a la GPU y trae lecturas de vuelta) es 8 veces mas rara.
-	if (g_muestreo.fetch_add(1, std::memory_order_relaxed) % (Cada() * (VentanaNativa() ? 8u : 1u)) != 0) return;
+	// (paso 3h) En la ventana nativa solo se muestrea (va a la GPU y se compara) el objeto sin medir su HiZ: ese DCB ya va
+	// entero a la GPU por eso, y una vez medido no vuelve a la muestra.
+	if (VentanaNativa()) {
+		if (t_n_salidas != 4 || nsgpr < 14) return;
+		const uint64_t    ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+		std::array<Vs, 2> t2 {};
+		if (ta < 0x10000 || !crudo(ta, t2.data(), sizeof(t2)) || HizObjeto(t2[1].Base()) >= 0.0f) return;
+	} else if (g_muestreo.fetch_add(1, std::memory_order_relaxed) % Cada() != 0) return;
 	t_muestreado = true; // (este va a la GPU y se compara: el modo nativo no lo toma)
 	if (indirecto != 0 || hilos_x != 32 || gy != 1 || gz != 1) {
 		g_c.rech[RForma].fetch_add(1, std::memory_order_relaxed);
