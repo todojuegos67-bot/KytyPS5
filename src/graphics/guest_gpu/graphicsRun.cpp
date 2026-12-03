@@ -3632,6 +3632,14 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		    RenderNativo::IsDrawOp(opcode)) // (render-nativo: VERIFICAR, the list of the pass against this draw's state)
 			RenderNativoVerify(m_ctx, m_sh_ctx, m_index_base_addr, m_draw_indirect_args_base_addr, packet,
 			                   std::min(KYTY_PM4_LEN(packet_header), remaining_dw));
+		if (rare && RenderNativo::g_cs_ready.load(std::memory_order_relaxed) && spec == nullptr && !m_state_only &&
+		    (opcode == Pm4::IT_DISPATCH_DIRECT || opcode == Pm4::IT_DISPATCH_INDIRECT)) {
+			// (render-nativo F6, native/rn/rn-compute.h) VERIFICAR: the pass's dispatch record against this state.
+			const auto& cs = m_sh_ctx.GetCs();
+			RenderNativo::VerifyDispatch(packet, std::min(KYTY_PM4_LEN(packet_header), remaining_dw), cs.cs_regs.data_addr,
+			                             cs.cs_user_sgpr.value, cs.cs_regs.num_thread_x, cs.cs_regs.num_thread_y,
+			                             cs.cs_regs.num_thread_z, m_dispatch_indirect_args_base_addr);
+		}
 		// (render1) KYTY_RENDER1=1/2: this draw (a run that takes more packets below observes the rest).
 		Render1Step render1_step; // (F2: the step of a p0/p1 draw; ends with this iteration)
 		if (rare && opcode == Pm4::IT_DRAW_INDEX_INDIRECT && Render1::On() && !m_state_only && packet_header == 0xc0032500u) {
