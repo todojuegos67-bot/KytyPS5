@@ -589,7 +589,7 @@ inline void Flip() {
 	Lod3dReal::OnFlip(); // (lod-3d, KYTY_LOD_3D_REAL: el LOD por la altura 3D real; cada 0,5 s una lectura)
 	RetardoAb::OnFlip(MedirFases::g_bda_side.load(std::memory_order_relaxed), MedirFases::Asiento, flip_ns, g_render_idle_ns); // (retardo-ab, KYTY_RETARDO_AB; una carga si apagado)
 	if (Cadena::Init()) Cadena::OnFlip(); // (cadena, KYTY_CADENA; una carga si apagado)
-	SubidaCarga::OnFlip(flip_ns); // (subida-carga, KYTY_SUBIDA_CARGA: linea [subida-carga] al llegar al mundo; una carga si apagado)
+	SubidaCarga::OnFlip(flip_ns, g_render_idle_ns); // (subida-carga, KYTY_SUBIDA_CARGA: linea [subida-carga] al llegar al mundo; una carga si apagado)
 	PerfilJuego::OnFlip(); // (perfil-juego2, KYTY_PERFIL_JUEGO: epoca del hilo del fotograma; una carga si apagado)
 	MedirFases::OnFlip(); // (medir-fases, KYTY_MEDIR_FASES: coste real por fase, 1 de cada 64; una carga si apagado)
 	MedirLotes::OnFlip(); // (medir-lotes, KYTY_MEDIR_LOTES: frio/templado, paginas y lotes posibles; una carga si apagado)
