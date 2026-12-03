@@ -4788,18 +4788,21 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	const bool     lotes_fr = lotes && MedirFases::Sampled() && !PortR::Verifying() && !SyncStats::ReadProbe() && !Techo::On();
 	if (lotes) MedirLotes::NoteEval(MedirLotes::KDispatch);
 	const uint64_t lotes_t0 = lotes_fr ? __rdtsc() : 0;
+	RnFases::Marca(RnFases::TablaCab); // (render-nativo F6e: fases por dispatch, solo medida)
 	if (!TableEvaluate(pair, user_data)) return m_dispatch_declined = "table: tables unmapped", false;
 	if (lotes_fr) LotesTemplado(pair, user_data, 1u, MedirLotes::KDispatch, lotes_t0);
 	TableGather(pair, user_data);
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1f, 2);
 	MedirFases::Mark(MedirFases::PSet); // (medir-fases)
+	RnFases::Marca(RnFases::Evaluar); // (render-nativo F6e)
 	auto* set = TableSet(buffer, pair, nullptr, nullptr);
 	if (set == nullptr) return false;
 	if (auto* spec = Spec::Current()) spec->NoteSet(reinterpret_cast<uint64_t>(static_cast<VkDescriptorSet>(set->set)));
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1f, 3);
 	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
+	RnFases::Marca(RnFases::Set); // (render-nativo F6e)
 	std::array<vk::DeviceAddress, 2> blocks {};
 	bool                             storage_writes = false;
 	auto&                            cache          = m_context.GetBufferCache();
@@ -4843,6 +4846,7 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1f, 4);
 	MedirFases::Mark(MedirFases::PEmit); // (medir-fases)
+	RnFases::Marca(RnFases::Bufs); // (render-nativo F6e)
 	// Emission, as DispatchDirect's.
 	buffer.EndRendering();
 	const bool chain     = DemonsSouls::ComputeChains(pair.programs[0]->shader_hash);
@@ -4964,5 +4968,7 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	m_context.GetCommandScheduler().CompleteDispatch();
 	// (A later table draw binds its pipeline and set again: the graphics state is untouched.)
 	LiveCounters::Add(LiveCounters::TableDispatches);
+	RnFases::Marca(RnFases::Emitir); // (render-nativo F6e)
+	RnFases::Tabla();
 	return true;
 }

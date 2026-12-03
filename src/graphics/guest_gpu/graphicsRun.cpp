@@ -4032,8 +4032,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		if (spec == nullptr) {
 			const uint64_t ti_t0 = opcode == Pm4::IT_DRAW_INDIRECT && IndirectTabla::Mode() != 0 ? IndirectTabla::Now() : 0; // (indirect-tabla)
 			const uint64_t rn_t0 = rare && (RenderNativo::t_censo_paquete == packet || RenderNativo::t_rn_paquete == packet) ? __rdtsc() : 0; // (render-nativo F6c/F6d: census, per pass)
+			if (rn_t0 != 0 && RenderNativo::t_rn_paquete == packet) RnFases::Empezar(RenderNativo::t_rn_pase, rn_t0); // (F6e)
 			packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
-			if (rn_t0 != 0) RenderNativo::CensoTiempo(packet, __rdtsc() - rn_t0);
+			if (rn_t0 != 0) {
+				RnFases::Terminar(); // (render-nativo F6e)
+				RenderNativo::CensoTiempo(packet, __rdtsc() - rn_t0);
+			}
 			if (ti_t0 != 0) {
 				IndirectTabla::Add(IndirectTabla::CNormal);
 				IndirectTabla::Add(IndirectTabla::CNormalNs, IndirectTabla::Now() - ti_t0);
@@ -5295,6 +5299,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode,
                                       uint64_t indirect_args) {
+	RnFases::Marca(RnFases::Manejador); // (render-nativo F6e: fases por dispatch, solo medida)
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	if (m_state_only) {
 		if (auto* record = Spec::t_record; record != nullptr && indirect_args == 0 && !Tej::t_no_predict) // (tej-enq)
@@ -5348,6 +5353,7 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 
 		const uint64_t vgeo_t0 = VgeoNativo::t_in_target ? VgeoNativo::Now() : 0; // (w11b)
 		CensoPm4::Mark(CensoPm4::KExec); // (w18)
+		RnFases::Marca(RnFases::Cp); // (render-nativo F6e)
 		m_renderer.GetComputeRenderExecutor().DispatchDirect(m_submit_id, CurrentBuffer(), thread_group_x,
 		                                                     thread_group_y, thread_group_z, mode,
 		                                                     indirect_args);
