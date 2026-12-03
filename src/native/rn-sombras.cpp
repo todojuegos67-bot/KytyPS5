@@ -132,6 +132,14 @@ struct Estado {
 	uint64_t             cam_dst = 0; // (diagnostico: el destino de la copia, lista[1])
 	RnEnvio::Lista*      l_inicio = nullptr; // (12-03: la lista vacia del punto de inicio, asociada en el PRIMER draw)
 	const uint32_t*      inicio = nullptr; // (primer paquete tras el RELEASE_MEM de inicio del ambito)
+	// (12-03, XPR) El CORTE: el primer draw que la lista NO describe despues del primero que si (Ghidra: 0xa13e60 hace los
+	// cubos 0xab57d0 y al final 0xab6080 -> 0xa1f290 -> 0xad92f0, que emite por cada trozo visible un DrawIndexIndirect
+	// 0x1d0b110 con argumentos de 20 bytes que escribe el cull). La lista cubre [primer draw descrito, corte): ahi se compara
+	// (punto de fin) y ahi acaba el tramo sustituido; lo de detras (los XPR) lo dibuja siempre el emulador encima.
+	const uint32_t*      primero = nullptr;
+	const uint32_t*      corte   = nullptr;
+	const uint32_t*      tras_raro_corte = nullptr; // (lo ultimo no reproducible antes del corte)
+	uint32_t             raros_corte = 0;
 	RnEnvio::Lista*      lista  = nullptr;
 	uint64_t             t0     = 0;
 	std::vector<Dibujo>  dibujos;
@@ -200,7 +208,19 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	// (12-03, log 20261203-214241-693: cascadas 0/1 con B > A en TODOS los pixeles y "nativo mas cerca" 0: los draws que la
 	// lista no reproduce y van antes -p. ej. el que pone el fondo de la capa- no estaban en A) El punto de inicio va antes
 	// del primer draw que la lista SI dibuja: lo de antes ya esta en la capa que se copia a A.
-	if (e.l_inicio != nullptr && r.desc == RenderNativo::DOk && r.vstride == 12u) { // (el punto de inicio)
+	if (e.corte != nullptr) return; // (despues del corte: todo es del emulador)
+	const bool descrito = r.desc == RenderNativo::DOk && r.vstride == 12u;
+	if (!descrito && e.primero != nullptr) { // (el corte: aqui acaba la lista)
+		e.corte           = packet;
+		e.tras_raro_corte = RenderNativo::g_caps[cap].tras_raro;
+		e.raros_corte     = RenderNativo::g_caps[cap].raros;
+		return;
+	}
+	if (descrito && e.primero == nullptr) {
+		e.primero = packet;
+		e.inicio  = packet; // (el tramo sustituible empieza en el primer draw descrito)
+	}
+	if (e.l_inicio != nullptr && descrito) { // (el punto de inicio)
 		RnEnvio::Lista* l0 = e.l_inicio;
 		e.l_inicio         = nullptr;
 		if (!RnSombras::Registrar(packet, e.cascada, TInicio, 0)) {
@@ -492,9 +512,12 @@ inline void Iniciar() {
 } // namespace Mallas
 
 // Al cerrarse el ambito: graba la lista (este hilo, su pool) y la asocia a su punto de fin (=1) o a su tramo (=2).
-void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32_t* tras_raro) {
+void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const uint32_t* tras_raro) {
 	if (cap >= RenderNativo::MaxCaps) return;
 	Estado& e = g_est[cap];
+	// (12-03, XPR) Con corte, la lista acaba en el corte (comparacion y tramo); lo de detras es del emulador.
+	const uint32_t* cmd_fin = e.corte != nullptr ? e.corte : cmd_fin_ambito;
+	if (e.corte != nullptr) tras_raro = e.tras_raro_corte, raros = e.raros_corte;
 	if (!e.activo || e.lista == nullptr) return;
 	const uint32_t c       = e.cascada;
 	if (e.l_inicio != nullptr) { // (ambito sin draws: sin punto de inicio)
