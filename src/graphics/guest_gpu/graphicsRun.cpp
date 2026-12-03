@@ -1580,7 +1580,17 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 	if (dw_num == 0) {
 		return;
 	}
-	if (!m_state_only && Spec::Current() == nullptr) CullNativo::AntesDeEtiqueta(); // (paso 2: una carga si no hay pendientes)
+	if (!m_state_only && Spec::Current() == nullptr && CullNativo::HayPendientes()) {
+		// (paso 2b) La etiqueta del XPR (un 1 de 64 bits) con culls nativos pendientes: la escribe el grupo de hilos detras de
+		// los bits; el hilo de render no espera. Solo sin la sombra de etiquetas del procesador (WatchPolled / NativeAllOn,
+		// que la anotan para los WAIT_REG_MEM) ni el aplazamiento de etiq-lote; si no, se espera como antes.
+		if (!write_one_address && dw_num == 2 && src[0] == 1 && src[1] == 0 && !t_etiq_write && !PageManager::WatchPolled() &&
+		    !Libs::Graphics::GpuResourceManager::NativeAllOn() && g_deferred_labels.count.load(std::memory_order_acquire) == 0 &&
+		    !E1Pending() && !ParQueues::On() && kyty_local_speculate_mode.load(std::memory_order_relaxed) == 0 &&
+		    CullNativo::AplazarEtiqueta(reinterpret_cast<uint64_t>(dst), 1u))
+			return;
+		CullNativo::AntesDeEtiqueta();
+	}
 	LiveTrace::Event(LiveTrace::LabelWrite, reinterpret_cast<uint64_t>(dst),
 	                 src[write_one_address ? dw_num - 1 : 0] | uint64_t {2} << 56u);
 	// (lab1 p7b2) The XPR labels are a WRITE_DATA, not an end-of-pipe write: 0x912960 -> 0x1d18830(cb, 0, 0x53, 2,

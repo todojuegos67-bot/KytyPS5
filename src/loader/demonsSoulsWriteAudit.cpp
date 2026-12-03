@@ -2133,6 +2133,20 @@ uint32_t SettleChunkBitsFix(uint64_t bits_at, uint64_t mask2_at, uint64_t bytes,
 	const Cadena::Espera cadena_bits(Cadena::KBits, reinterpret_cast<const void*>(uintptr_t {0x900a1f290ull})); // (paso-largo)
 	const auto start  = std::chrono::steady_clock::now();
 	CullBits::SettleBegin(); // (cull-bits)
+	// (paso 2b, KYTY_CULL_NATIVO_AB) Bits que escribio la CPU (cull nativo) en paginas sin vigilar y sin bytes de la GPU
+	// pendientes: no hay nada que traer ni esperar; el asentado se salta. Si no, como siempre (contado).
+	if (mask2_at == 0 && CullNativo::EsNativa(bits_at)) {
+		namespace Mem = Libs::LibKernel::Memory;
+		const bool limpio = !Mem::ReadFaults(bits_at, bytes) &&
+		                    (Mem::RaizSettleRange(bits_at, bytes, Raiz::SettleChunkBits, 2) & (Mem::RaizSettleBusy | Mem::RaizSettlePending)) == 0;
+		CullNativo::NotaSaltado(limpio);
+		if (limpio) {
+			CullNativo::NotaAsentado(bits_at, false, 0);
+			CullBits::SettleEnd(false, 0);
+			if (us_out != nullptr) *us_out = 0;
+			return 0;
+		}
+	}
 	uint32_t   flags  = Libs::LibKernel::Memory::RaizSettleRange(bits_at, bytes, Raiz::SettleChunkBits, 1);
 	uint32_t   ranges = 1;
 	// (parpadeo7) What the settle met of the readbacks begun at the label (diagnostics: local/parpadeo7.h's line).
