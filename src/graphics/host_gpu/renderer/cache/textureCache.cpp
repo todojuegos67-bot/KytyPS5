@@ -8735,13 +8735,38 @@ void TextureCache::RetireStaleImages(uint64_t tick) {
 		m_scene_tick       = tick;
 	}
 	if (tick <= RetireTicks) return;
-	thread_local std::vector<ImageId> stale, kept;
+	thread_local std::vector<ImageId> stale, kept, pools_left;
 	stale.clear();
 	kept.clear();
+	pools_left.clear();
 	const bool keep_pools = !m_graphics.small_video_memory;
+	// (POOL-MUNDO) KYTY_POOL_MUNDO=1 (por defecto; =0 como antes). Log 20261203-024408 (Boss Rush, RTX 5080): en el mundo
+	// del Juez (m03_01) el juego muestrea su pool de texturas con vistas de capas de 1 MiB sobre VirtualMemoryGPU
+	// (0x10a1500000 752 -> 1984 capas, 0x1089100000 2016 capas: "chunked upload" 0x2f000000 / 0x7c000000 / 0x7e000000);
+	// cada una es un array disperso (RNT) con sus capas comprometidas en trozos de 16 MiB: [vram-drv] "texturas nativas"
+	// +512 / +1376 / +1008 MiB en 32 / 86 / 63 asignaciones de 16 MiB justos, sin bloque nuevo del pool de mips
+	// ([sparse-pool] "bloques nuevos 0", [sparse-hilo] "reservas 0"). De vuelta en Boletaria (Scene m05_00) se quedaban:
+	// 5.3-5.4 GB de nativas frente a 2.7-3.0 GB de bloques hasta el final (proceso 12.8-14 GB). Sus rangos cubren memoria
+	// donde el juego pone CTextures nativas, y AnyOwned (abajo) fijaba la imagen entera para siempre; el recolector solo
+	// la soltaba con el techo pasado y tras NativeRestoreBeforeDelete (descarga del array ajeno). Un array de pool NO es
+	// dueno de esos bytes (solo los trozos de 0x901330 de una CTexture con imagen nativa entran en el registro: tex-directa.h
+	// AddOwned): sus bytes siguen en las imagenes nativas. Aqui un pool disperso no nativo de un mundo que el juego dejo
+	// (ultimo uso antes de entrar en el actual, SceneTags) se retira como los demas a los RetireTicks sin uso, sin
+	// descarga, y sus trozos los libera el hilo de SPARSE-HILO (FreeLater), fuera del render.
+	static const bool pool_mundo = [] {
+		const char* v = std::getenv("KYTY_POOL_MUNDO");
+		return v == nullptr || v[0] != '0';
+	}();
 	m_lru_cache.ForEachItemBelow(tick - RetireTicks, [&](ImageId id) {
 		const auto* owner = m_slot_images.try_get(id);
 		if (owner == nullptr || !owner->registered) return false;
+		if (pool_mundo && m_scene_generation != 0 && owner->IsSparse() && !IsNativeSparse(*owner) &&
+		    owner->info.resources.levels == 1 && owner->info.resources.layers > 1 && GuestTexture(*owner) &&
+		    m_lru_cache.TickOf(owner->lru_id) < m_scene_tick && !owner->depth_id && !owner->IsGpuModified() &&
+		    !owner->SharedWithOthers()) {
+			pools_left.push_back(id);
+			return pools_left.size() + stale.size() >= MaxRetirements;
+		}
 		// (N2+N3) Fija: sus bytes "solo en la GPU" viven mientras el juego tenga el mip comprometido (como en la PS5).
 		// (N2+N3g) Aqui no hay presion de memoria: solo RunGarbageCollector / ReclaimImageMemory la expulsan.
 		if (TexNativa::AnyOwned(owner->info.data.address, owner->info.data.End())) return false;
@@ -8765,6 +8790,24 @@ void TextureCache::RetireStaleImages(uint64_t tick) {
 	for (const auto id: stale) {
 		DeleteImage(id);
 		LiveCounters::Add(LiveCounters::GcImageDeletes);
+	}
+	// (POOL-MUNDO) Sin NativeRestoreBeforeDelete: no es duena de los bytes "solo en la GPU" de su rango.
+	for (const auto id: pools_left) {
+		const auto* owner = m_slot_images.try_get(id);
+		if (owner == nullptr || !owner->registered) continue;
+		const uint64_t bytes = owner->info.data.size, address = owner->info.data.address;
+		const uint32_t layers = owner->info.resources.layers;
+		if (DetachImage(id)) {
+			RetireImage(id);
+			LiveCounters::Add(LiveCounters::GcImageDeletes);
+			static std::atomic<uint32_t> reports {0};
+			if (reports.fetch_add(1, std::memory_order_relaxed) < 64) {
+				std::printf("[pool-mundo] array de pool de un mundo dejado retirado: 0x%llx, %u capas (%llu MiB de rango), VRAM "
+				            "de sus trozos al hilo de SPARSE-HILO\n",
+				            static_cast<unsigned long long>(address), layers, static_cast<unsigned long long>(bytes >> 20u));
+				std::fflush(stdout);
+			}
+		}
 	}
 }
 
