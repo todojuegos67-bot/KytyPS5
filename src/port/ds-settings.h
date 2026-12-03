@@ -274,6 +274,7 @@ struct Settings {
 	std::string online_server = "bloodbornetdj67.duckdns.org"; // = Port::Online::kPublicServer (ds-online.h)
 	std::string online_name;                 // the account (F2 / launcher: "Crear cuenta")
 	std::string online_password;
+	std::string online_password_new; // (cuenta-clave) multijugador_clave_nueva: a new password written with the server down; the server still has online_password (the game logs in with it) until /cuenta/cambiar says OK
 	bool        online_pending = false; // (cuenta-auto) multijugador_cuenta_pendiente=1: name + password chosen at JUGAR, not created on the server yet (it did not answer): created in the background
 	bool        chat_translate = true; // (chat-tr) chat_traducir: the messages received, in the menu language
 	// (voz1) Chat de voz with the players of the same session (co-op / duel). (voz2) 0 off, 1 on (default; the voz1 build's

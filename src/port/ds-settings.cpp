@@ -371,6 +371,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	if (s->online_server.empty()) s->online_server = Port::Online::kPublicServer; // (online-def)
 	str("multijugador_cuenta", s->online_name);
 	str("multijugador_clave", s->online_password);
+	str("multijugador_clave_nueva", s->online_password_new); // (cuenta-clave)
 	boo("multijugador_cuenta_pendiente", s->online_pending); // (cuenta-auto)
 	str("multijugador_amigos", s->online_friends); // (chat1)
 	boo("chat_traducir", s->chat_translate); // (chat-tr)
@@ -761,6 +762,8 @@ std::string SettingsText(const Settings& s) {
 	  << "multijugador_servidor=" << s.online_server << "\n"
 	  << "multijugador_cuenta=" << s.online_name << "\n"
 	  << "multijugador_clave=" << s.online_password << "\n"
+	  << "; Contraseña nueva pendiente: se cambia en el servidor al conectar (hasta entonces se entra con multijugador_clave)\n"
+	  << "multijugador_clave_nueva=" << s.online_password_new << "\n"
 	  << "; 1: la cuenta se eligio al pulsar JUGAR con el servidor caido; se crea sola en segundo plano al conectar\n"
 	  << "multijugador_cuenta_pendiente=" << b(s.online_pending) << "\n"
 	  << "; Amigos del chat (nombres de cuenta separados por comas)\n"
