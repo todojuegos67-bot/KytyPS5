@@ -1335,6 +1335,27 @@ void PthreadInitSelfForMainThread() {
 #endif
 	g_pthread_self->host_thread_id = os_thread_id;
 	g_pthread_main                 = g_pthread_self;
+	AudioVigia::Register("MainThread"); // (audio-vigia: el hilo principal del juego tambien, antes no se veia en [audio-hueco])
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// (audio-vigia, estado) quien tiene un mutex del juego: lectura a prueba de punteros malos, sin cerrojo.
+	AudioVigia::g_mutex_owner_tid = [](uint64_t handle) noexcept -> uint64_t {
+		Pthread owner = nullptr;
+		uint64_t tid   = 0;
+		SIZE_T   got   = 0;
+		if (handle == 0 ||
+		    !ReadProcessMemory(GetCurrentProcess(),
+		                       reinterpret_cast<const void*>(handle + offsetof(PthreadMutexPrivate, owner)), &owner,
+		                       sizeof(owner), &got) ||
+		    got != sizeof(owner) || owner == nullptr)
+			return 0;
+		if (!ReadProcessMemory(GetCurrentProcess(),
+		                       reinterpret_cast<const uint8_t*>(owner) + offsetof(PthreadPrivate, host_thread_id), &tid,
+		                       sizeof(tid), &got) ||
+		    got != sizeof(tid))
+			return 0;
+		return tid;
+	};
+#endif
 
 	LOGF("\tPthread main self: id = %d, os_thread_id = %" PRIu64 ", stack_addr = 0x%016" PRIx64
 	     ", stack_size = %" PRIu64 "\n",
@@ -3725,6 +3746,8 @@ static void* RunThread(void* arg) {
 	thread->host_thread_id = os_thread_id;
 	PerfilJuego::Register(thread->name.c_str()); // (perfil-juego, KYTY_PERFIL_JUEGO: muestreador de los hilos del juego)
 	AudioVigia::Register(thread->name.c_str()); // (audio-vigia, KYTY_AUDIO_VIGIA=1 lo enciende)
+	if (AudioVigia::On() && thread->name == "ncaPumpThread") // (audio-vigia, estado: Ghidra 0x1ddd500 lo crea con este argumento)
+		AudioVigia::g_pump_arg.store(reinterpret_cast<uint64_t>(thread->arg), std::memory_order_release);
 	if (GuestThreadLog())
 		std::printf("GUEST-THREAD start %s (tid %" PRIu64 "): cpumask 0x%llx priority %d policy %d stack 0x%llx+0x%llx %s\n",
 		            thread->name.c_str(), os_thread_id, static_cast<unsigned long long>(thread->attr->affinity),
