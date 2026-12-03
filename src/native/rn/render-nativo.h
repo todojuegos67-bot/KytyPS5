@@ -330,6 +330,7 @@ inline constexpr VsConocido ShadowVsInst[] = {
 }  // namespace RenderNativo
 namespace Libs::LibKernel::Memory {
 bool TryReadGpuCleanBackingToHost(uint64_t vaddr, void* data, uint64_t size); // (kernel/memory.h)
+bool TryReadBackingToHost(uint64_t vaddr, void* data, uint64_t size);         // (kernel/memory.h)
 }
 namespace Libs::Graphics {
 bool HostMemoryRangeIsReadable(uint64_t addr, uint64_t size); // (graphics/host_gpu/hostMemory.h)
@@ -401,12 +402,34 @@ inline void    NotePs(uint64_t hash, uint32_t dw, uint64_t addr) {
     }
 }
 // Hash de contenido del programa en `addr` (hasta s_endpgm). false: ilegible o sin s_endpgm.
+// (12-03, logs 20261203-105934-167 / 113339-008) Lectura de la memoria del juego para la lista nativa, como cull-nativo
+// (renderCompute.cpp, CullNativo::AlTraducir): primero la copia "limpia" (TryReadGpuCleanBackingToHost: falla si la cache
+// marca la REGION como escrita por la GPU) y si no, la copia directa del backing (TryReadBackingToHost). La marca de la
+// cache es por region y no por byte: el arena por fotograma 0x2f643f0 (0x7f9cf0) reutiliza paginas que la GPU escribio
+// en otro fotograma, y la lista del draw, los V# y los bloques los acaba de escribir la CPU del juego en ESTE fotograma,
+// antes del draw (Ghidra 0x9819d0 / 0x7f9cf0): con solo la limpia, la lista no se leia nunca (lista=224797). Sin fallos de
+// pagina: copia del backing, sea cual sea la proteccion de la pagina. Directas contadas (g_lee_directas).
+inline std::atomic<uint64_t> g_lee_directas {0};
+[[nodiscard]] inline bool Lee(uint64_t addr, void* out, uint64_t n) {
+	if (addr < 0x10000 || addr >= (uint64_t {1} << 47u) || n == 0) return false;
+	if (Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(addr, out, n)) return true;
+	if (!Libs::LibKernel::Memory::TryReadBackingToHost(addr, out, n)) return false;
+	g_lee_directas.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
 [[nodiscard]] inline bool ProgramHash(uint64_t addr, uint64_t& hash, uint32_t& dw) {
 	hash = 0xcbf29ce484222325ull;
 	dw   = 0;
+	uint32_t buf[256];
+	uint32_t base = 0, have = 0; // (trozos hasta el final de la pagina de 4 KiB: no leer pasado el final de la mapping)
 	for (uint32_t k = 0; k < 2048u; ++k) {
-		if ((k & 1023u) == 0 && !Readable(addr + 4ull * k, 4096)) return false;
-		const uint32_t w = reinterpret_cast<const uint32_t*>(addr)[k];
+		if (k >= base + have) {
+			const uint64_t at = addr + 4ull * k;
+			base              = k;
+			have              = std::min<uint32_t>(256u, static_cast<uint32_t>((0x1000u - (at & 0xfffu)) / 4u));
+			if (have == 0 || !Lee(at, buf, 4ull * have)) return false;
+		}
+		const uint32_t w = buf[k - base];
 		for (uint32_t b = 0; b < 4; ++b) hash = (hash ^ ((w >> (8u * b)) & 0xffu)) * 0x100000001b3ull;
 		if (w == 0xbf810000u) {
 			dw = k + 1u;
@@ -552,8 +575,8 @@ struct Shadow {
 	const uint32_t* es_src = nullptr;
 	const uint32_t* ps_src = nullptr;
 	uint32_t        es_kind = 0, ps_kind = 0;
-	void            SetShFrom(uint32_t r, const uint32_t* src, uint32_t kind) {
-        SetSh(r, *src);
+	void            SetShFrom(uint32_t r, uint32_t v, const uint32_t* src, uint32_t kind) {
+        SetSh(r, v);
         if (r == P::SPI_SHADER_PGM_LO_ES) es_src = src, es_kind = kind;
         else if (r == P::SPI_SHADER_PGM_LO_PS) ps_src = src, ps_kind = kind;
 	}
@@ -622,13 +645,6 @@ inline void Close(Cap* c) {
 
 // (F2a) La descripcion nativa del draw `packet` con el estado de la captura (hilo del juego, en el draw siguiente: la
 // lista y sus datos ya estan escritos). Solo lee memoria del juego legible (Readable).
-// (12-03, log 20261203-105934-167: tabla_ilegible / sin_camara) Lectura SEGURA de la memoria del juego para la descripcion:
-// la copia del backing (TryReadGpuCleanBackingToHost, como cull-nativo): legible aunque la vigilancia tenga la pagina
-// sin acceso, y falla si la GPU escribio esos bytes (la copia de la CPU no vale). Sin fallos de pagina en el hilo del juego.
-[[nodiscard]] inline bool Lee(uint64_t addr, void* out, uint64_t n) {
-	if (addr < 0x10000 || addr >= (uint64_t {1} << 47u) || n == 0) return false;
-	return Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(addr, out, n);
-}
 [[nodiscard]] inline uint64_t Lee64(uint64_t addr, bool& ok) {
 	uint64_t v = 0;
 	ok         = ok && Lee(addr, &v, 8);
@@ -833,18 +849,20 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 
 // Un bloque de registros (offset, valor) de la memoria del juego (SET_*_REG_INDIRECT).
 template <class F>
-inline bool Pairs(const uint32_t* p, F&& set) {
+inline bool Pairs(const uint32_t* p, F&& set) { // (lectura por Lee: copia del backing, sin fallos de pagina)
 	const uint64_t addr = (uint64_t {p[1]} & 0xfffffffcu) | (uint64_t {p[2]} << 32u);
 	const uint32_t num  = p[4] & 0x3fffu;
 	if (num == 0) return true;
 	if (addr == 0 || addr < 0x10000) return false;
-	for (uint64_t at = 0; at < uint64_t {num} * 8u; at += 0x8000u) // (sin fallos de pagina: solo memoria legible)
-		if (!Readable(addr + at, std::min<uint64_t>(0x8000u, uint64_t {num} * 8u - at))) return false;
-	const auto* pairs = reinterpret_cast<const uint32_t*>(addr);
-	for (uint32_t i = 0; i < num; ++i) {
-		const uint32_t raw = pairs[2u * i];
-		if (raw == 0xffffffffu) continue;
-		set(raw & ~0x70000000u, pairs[2u * i + 1u]);
+	uint32_t buf[2 * 256];
+	for (uint32_t i0 = 0; i0 < num; i0 += 256) {
+		const uint32_t n = std::min<uint32_t>(256u, num - i0);
+		if (!Lee(addr + 8ull * i0, buf, 8ull * n)) return false;
+		for (uint32_t i = 0; i < n; ++i) {
+			const uint32_t raw = buf[2u * i];
+			if (raw == 0xffffffffu) continue;
+			set(raw & ~0x70000000u, buf[2u * i + 1u]);
+		}
 	}
 	return true;
 }
@@ -854,18 +872,20 @@ inline void EmitDispatch(Cap& c, const uint32_t* packet, uint32_t len);
 
 // Como Pairs, con el puntero a cada valor (diagnostico de la fuente de los registros de programa).
 template <class F>
-inline bool PairsP(const uint32_t* p, F&& set) {
+inline bool PairsP(const uint32_t* p, F&& set) { // como Pairs, con el puntero de cada valor en la memoria del juego
 	const uint64_t addr = (uint64_t {p[1]} & 0xfffffffcu) | (uint64_t {p[2]} << 32u);
 	const uint32_t num  = p[4] & 0x3fffu;
 	if (num == 0) return true;
 	if (addr == 0 || addr < 0x10000) return false;
-	for (uint64_t at = 0; at < uint64_t {num} * 8u; at += 0x8000u)
-		if (!Readable(addr + at, std::min<uint64_t>(0x8000u, uint64_t {num} * 8u - at))) return false;
-	const auto* pairs = reinterpret_cast<const uint32_t*>(addr);
-	for (uint32_t i = 0; i < num; ++i) {
-		const uint32_t raw = pairs[2u * i];
-		if (raw == 0xffffffffu) continue;
-		set(raw & ~0x70000000u, pairs + 2u * i + 1u);
+	uint32_t buf[2 * 256];
+	for (uint32_t i0 = 0; i0 < num; i0 += 256) {
+		const uint32_t n = std::min<uint32_t>(256u, num - i0);
+		if (!Lee(addr + 8ull * i0, buf, 8ull * n)) return false;
+		for (uint32_t i = 0; i < n; ++i) {
+			const uint32_t raw = buf[2u * i];
+			if (raw == 0xffffffffu) continue;
+			set(raw & ~0x70000000u, buf[2u * i + 1u], reinterpret_cast<const uint32_t*>(addr) + 2u * (i0 + i) + 1u);
+		}
 	}
 	return true;
 }
@@ -888,7 +908,7 @@ inline void CopiaLineal(Cap& c, const uint32_t* /*b*/, uint32_t len) {
 	const uint64_t src = ud[0] | uint64_t {ud[1] & 0xffffu} << 32u, dst = ud[4] | uint64_t {ud[5] & 0xffffu} << 32u;
 	const uint64_t par = ud[8] | uint64_t {ud[9] & 0xffffu} << 32u;
 	uint32_t       cp[2] {};
-	if (src == 0 || dst == 0 || !Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(par, cp, sizeof(cp)) || cp[0] == 0 ||
+	if (src == 0 || dst == 0 || !Lee(par, cp, sizeof(cp)) || cp[0] == 0 ||
 	    cp[1] < cp[0])
 		return;
 	const uint32_t k = s.ncopies % Shadow::Copies;
@@ -926,14 +946,14 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 			}
 			case P::IT_SET_SH_REG:
 				if (len >= 3u)
-					for (uint32_t i = 0; i < len - 2u; ++i) s.SetShFrom((b[1] & ~0x70000000u) + i, b + 2u + i, 1u);
+					for (uint32_t i = 0; i < len - 2u; ++i) s.SetShFrom((b[1] & ~0x70000000u) + i, b[2u + i], b + 2u + i, 1u);
 				break;
 			case P::IT_SET_CONTEXT_REG:
 				if (len >= 3u)
 					for (uint32_t i = 0; i < len - 2u; ++i) s.SetCx((b[1] & ~0x70000000u) + i, b[2u + i]);
 				break;
 			case P::IT_SET_SH_REG_INDIRECT:
-				if (len != 5u || !PairsP(b, [&](uint32_t r, const uint32_t* v) { s.SetShFrom(r, v, 2u); }))
+				if (len != 5u || !PairsP(b, [&](uint32_t r, uint32_t v, const uint32_t* src) { s.SetShFrom(r, v, src, 2u); }))
 					Add(c.pass, CDesconocidos), c.tras_raro = b + len;
 				break;
 			case P::IT_SET_CONTEXT_REG_INDIRECT:
@@ -1286,6 +1306,8 @@ inline void MaybeReport() {
 		std::printf("[render-nativo] F2a tabla_ilegible por motivo (acumulado):");
 		for (uint32_t w = 0; w < TwN; ++w)
 			std::printf(" %s=%llu", TablaWhyNames[w], static_cast<unsigned long long>(g_tabla_why[w].load(std::memory_order_relaxed)));
+		std::printf(" | lecturas directas del backing (region marcada GPU) %llu",
+		            static_cast<unsigned long long>(g_lee_directas.load(std::memory_order_relaxed)));
 		std::printf(" | copias lineales vistas %llu | PS fundido+LOD umbral >1 %llu, ==1 %llu, <1 %llu\n",
 		            static_cast<unsigned long long>(g_copias_lineales.load(std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(g_lod_umbral[0].load(std::memory_order_relaxed)),
