@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
 	for (int i = 0; i < 64; ++i) uvh[2 * i] = 0x3c00, uvh[2 * i + 1] = static_cast<uint16_t>(0x3800 + i); // (1.0, 0.5..)
 	vsharp(vsharp_pos + 16, uvh, 4, 64);
 	vsharp_pos[19] = (29u << 12u) | 4u | (5u << 3u);
-	inst[0][0] = 3.0f, inst[0][4] = 0.0f, inst[0][8] = 4.0f; // (|columna 0| = 5)
+	pos[30] = 1.0f; inst[0][0] = 3.0f, inst[0][4] = 0.0f, inst[0][8] = 4.0f; // (|columna 0| = 5)
 	inst[0][32] = 10.0f, inst[0][33] = 20.0f, inst[0][34] = 1.0f, inst[0][35] = 2.0f, inst[0][36] = 3.0f;
 	{ uint32_t g = 1; std::memcpy(&inst[0][38], &g, 4); }
 	{ uint32_t sel = 1; std::memcpy(reinterpret_cast<uint8_t*>(camara_vista) + 0x6ac, &sel, 4); }

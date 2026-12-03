@@ -125,6 +125,7 @@ struct Estado {
 	const uint32_t*      ultimo_omitido = nullptr;
 	uint64_t             cam = 0;
 	uint64_t             cam_dst = 0; // (diagnostico: el destino de la copia, lista[1])
+	RnEnvio::Lista*      l_inicio = nullptr; // (12-03: la lista vacia del punto de inicio, asociada en el PRIMER draw)
 	const uint32_t*      inicio = nullptr; // (primer paquete tras el RELEASE_MEM de inicio del ambito)
 	RnEnvio::Lista*      lista  = nullptr;
 	uint64_t             t0     = 0;
@@ -156,6 +157,7 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 	if (cap >= RenderNativo::MaxCaps) return;
 	Estado& e = g_est[cap];
 	if (e.lista != nullptr) RnEnvio::Descartar(e.lista); // (una captura anterior sin cierre)
+	if (e.l_inicio != nullptr) RnEnvio::Descartar(e.l_inicio);
 	e = Estado {};
 	e.dibujos.reserve(512);
 	if (!Activo()) return;
@@ -170,11 +172,11 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 		RnEnvio::Lista* l0 = RnEnvio::Abrir(nombre);
 		if (l0 == nullptr) return Suma(c, CSinLista);
 		RnEnvio::Cerrar(l0);
-		if (!RnSombras::Registrar(cmd_inicio, c, TInicio, 0)) {
-			RnEnvio::Descartar(l0);
-			return Suma(c, CSinLista);
-		}
-		if (!RnEnvio::AsociarPunto(l0, cmd_inicio)) return Suma(c, CSinLista);
+		// (12-03, log 20261203-212958-644: pixel central de A 4003.77 / 1.49 / 3.36, B 0.04-0.28) El punto de inicio va en el
+		// PRIMER DRAW del ambito, no en su apertura: entre la apertura y el primer draw el juego limpia la capa (y antes de
+		// limpiarla esa memoria guarda otra cosa: A copiaba eso). Ahi el emulador ya hizo todo lo de antes (o tiene el clear
+		// HTILE pendiente, que RnSombrasDespues aplica a A).
+		e.l_inicio = l0;
 	}
 	e.lista = RnEnvio::Abrir(nombre); // (la lista del pase, abierta al abrirse su ambito: rn-envio)
 	if (e.lista == nullptr) return Suma(c, CSinLista);
@@ -187,6 +189,16 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	if (cap >= RenderNativo::MaxCaps) return;
 	Estado& e = g_est[cap];
 	if (!e.activo) return;
+	if (e.l_inicio != nullptr) { // (el punto de inicio: antes de este primer draw)
+		RnEnvio::Lista* l0 = e.l_inicio;
+		e.l_inicio         = nullptr;
+		if (!RnSombras::Registrar(packet, e.cascada, TInicio, 0)) {
+			RnEnvio::Descartar(l0);
+			Suma(e.cascada, CSinLista);
+		} else if (!RnEnvio::AsociarPunto(l0, packet)) {
+			Suma(e.cascada, CSinLista);
+		}
+	}
 	if (r.desc != RenderNativo::DOk || r.vstride != 12u) {
 		++e.omitidos;
 		e.ultimo_omitido = packet;
@@ -221,8 +233,10 @@ void OnAbort(uint32_t cap) {
 	if (cap >= RenderNativo::MaxCaps) return;
 	Estado& e = g_est[cap];
 	if (e.lista != nullptr) RnEnvio::Descartar(e.lista);
-	e.lista  = nullptr;
-	e.activo = false;
+	if (e.l_inicio != nullptr) RnEnvio::Descartar(e.l_inicio);
+	e.lista    = nullptr;
+	e.l_inicio = nullptr;
+	e.activo   = false;
 }
 
 // (12-03, log 20261203-205912-171: VERIFICAR iguales 0 %, "nativo mas cerca" en todo) Cada 5 s por cascada, el primer
@@ -297,6 +311,10 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	Estado& e = g_est[cap];
 	if (!e.activo || e.lista == nullptr) return;
 	const uint32_t c       = e.cascada;
+	if (e.l_inicio != nullptr) { // (ambito sin draws: sin punto de inicio)
+		RnEnvio::Descartar(e.l_inicio);
+		e.l_inicio = nullptr;
+	}
 	RnEnvio::Lista* l      = e.lista;
 	e.lista                = nullptr;
 	e.activo               = false;
@@ -415,6 +433,17 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		const uint64_t vbytes = uint64_t {hi - lo + 1u} * 12u;
 		const RnEnvio::Subida sv = RnEnvio::Subir(l, vbytes, 16);
 		if (sv.cpu == nullptr || !RenderNativo::Lee(dr.vbase + uint64_t {lo} * 12u, sv.cpu, vbytes)) return false;
+		// (12-03, log 20261203-212958-644: [rn-sombras-diag] "pos 0 0 0" en las cascadas 1-3) Vertices que la memoria del
+		// juego tiene a cero (los escribio la GPU: el backing de la CPU no los tiene): no se dibujan basura.
+		{
+			const auto* q = static_cast<const uint32_t*>(sv.cpu);
+			bool        todo_cero = true;
+			for (uint64_t i = 0; i < vbytes / 4u && todo_cero; ++i) todo_cero = (q[i] & 0x7fffffffu) == 0;
+			if (todo_cero) {
+				Suma(c, CVertCero);
+				return false;
+			}
+		}
 		if (sv.bufer != si.bufer) return false;
 		// (F2c) La UV de los mismos vertices [lo, hi], en float (x, y), para el enlace 1.
 		uint64_t uvbytes = 0;
