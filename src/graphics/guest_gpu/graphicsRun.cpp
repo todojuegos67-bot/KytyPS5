@@ -83,6 +83,7 @@
 #include "graphics/host_gpu/renderer/demonsSouls.h"
 #include "blackbox-run.h"
 #include "local/etiq-lote.h" // (etiq-lote, KYTY_ETIQ_LOTE)
+#include "local/unificada-etiq.h" // (E1, KYTY_UNIFICADA_ETIQ)
 #include "performance-switches.h"
 #include "speculation-state.h"
 #include "xpr-capture.h"
@@ -782,8 +783,16 @@ void CommandProcessor::BufferFlush() {
 	GetScheduler().Flush();
 }
 
+[[nodiscard]] static bool E1OpenTickHasLabel(CommandScheduler& scheduler); // (E1, below)
+
 void CommandProcessor::BufferFlushDeferrable() {
 	if (Spec::Current() != nullptr) return;
+	// (E1) A label in the open buffer: to the GPU now, as the PS5's command processor runs it.
+	if (E1OpenTickHasLabel(GetScheduler())) {
+		UnificadaEtiq::Nota(UnificadaEtiq::EnviosEtiqueta);
+		GetScheduler().Flush();
+		return;
+	}
 	GetScheduler().DeferrableFlush();
 }
 
@@ -907,9 +916,146 @@ struct DeferredLabels {
 	}
 };
 DeferredLabels g_deferred_labels;
+
+// (E1, KYTY_UNIFICADA_ETIQ; local/unificada-etiq.h) The labels written when the GPU has run the work before them, BY THE
+// RENDER THREAD (never another thread: the store faults as today's, on the same thread), in translation order. The tick's
+// deferred operation (CommandScheduler::DeferOperation) only marks one ready; the render thread writes the ready ones at
+// the top of its loop (E1Land), after the pending protections (as at a label's sync point today). The shadow: address ->
+// last value translated there, what the command processor reads meanwhile (ReadGuestMemory, WaitRegMem).
+struct E1Label {
+	uint64_t seq = 0, at = 0, value = 0, tick = 0;
+	int64_t  t_ns  = 0;
+	uint32_t size  = 0;
+	int      lado  = 0;
+	uint8_t  state = 0; // 0 GPU not done, 1 done (ready), 2 written
+};
+struct E1Shadow {
+	uint32_t count = 0, size = 0;
+	uint64_t value = 0;
+};
+struct E1State {
+	std::mutex                                 mutex; // records' state (a deferred operation may run on another thread)
+	std::deque<E1Label>                        records;
+	uint64_t                                   next_seq = 1;
+	std::unordered_map<uint64_t, E1Shadow>     shadow; // render thread only
+	std::atomic<uint32_t>                      pending {0};
+	std::atomic<uint32_t>                      ready {0};
+	uint64_t                                   open_tick = 0; // the tick of the last label deferred
+};
+E1State g_e1;
 } // namespace
 
-static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* src, uint32_t size) {
+[[nodiscard]] static bool E1Pending() noexcept {
+	return g_e1.pending.load(std::memory_order_acquire) != 0;
+}
+
+// (E1) A label's store, made now on the render thread: what WriteGuestMemory's immediate store does.
+static void E1StoreNow(uint64_t at, uint64_t value, uint32_t size) {
+	auto* dst = reinterpret_cast<void*>(at);
+	if (PageManager::NativeWriteWatch() && !PageManager::WatchProtects())
+		(void)Libs::LibKernel::Memory::TryPrepareHostWrite(at, size);
+	std::memcpy(dst, &value, size);
+	LiveCensus::Par2::Write(at);
+	if (PageManager::WatchPolled() || Libs::Graphics::GpuResourceManager::NativeAllOn()) g_processor_labels.Note(at, &value, size);
+	Spec::NoteHostWrite(at, size);
+	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0)
+		for (uint32_t offset = 0; offset < size; offset += 4) Spec::NoteLabel(at + offset);
+}
+
+// (E1, render thread) Writes, in order from the oldest, the labels the GPU is done with; with `old_ns` > 0 also those
+// pending longer than that (the safeguard); `all`: every one (an order a write / read / mode needs now). The protections
+// pending are applied first: a game thread that sees the label and reads GPU-written pages faults and reads back, as when
+// the label was written at its sync point.
+static void E1WriteFront(int64_t old_ns, bool all, UnificadaEtiq::Cuenta forced_as) {
+	if (!E1Pending()) return;
+	const int64_t        now = UnificadaEtiq::NowNs();
+	std::vector<E1Label> todo;
+	{
+		std::lock_guard lock(g_e1.mutex);
+		for (auto& r: g_e1.records) {
+			if (r.state == 2) continue;
+			const bool old = old_ns > 0 && now - r.t_ns > old_ns;
+			if (r.state != 1 && !all && !old) break; // (in order: nothing after a label not due yet)
+			if (r.state == 1) {
+				g_e1.ready.fetch_sub(1, std::memory_order_relaxed);
+			} else {
+				UnificadaEtiq::Nota(all ? forced_as : UnificadaEtiq::Salvaguardas, r.lado);
+			}
+			r.state = 2;
+			todo.push_back(r);
+		}
+		while (!g_e1.records.empty() && g_e1.records.front().state == 2) g_e1.records.pop_front();
+	}
+	if (todo.empty()) return;
+	PageManager::FlushDeferredProtection();
+	for (const auto& r: todo) {
+		E1StoreNow(r.at, r.value, r.size);
+		UnificadaEtiq::Nota(UnificadaEtiq::Escritas, r.lado);
+		UnificadaEtiq::NotaLatencia(r.lado, now - r.t_ns);
+		if (const auto found = g_e1.shadow.find(r.at); found != g_e1.shadow.end() && --found->second.count == 0)
+			g_e1.shadow.erase(found);
+		{
+			std::lock_guard lock(g_deferred_labels.mutex);
+			if (const auto found = g_deferred_labels.pending.find(r.at);
+			    found != g_deferred_labels.pending.end() && --found->second.first == 0)
+				g_deferred_labels.pending.erase(found);
+		}
+		g_deferred_labels.count.fetch_sub(1, std::memory_order_acq_rel);
+		g_e1.pending.fetch_sub(1, std::memory_order_acq_rel);
+	}
+}
+
+// (E1, render thread) The shadow at [at, at + size): 1 and `value` when a pending label covers it exactly (its last
+// translated value), 0 when none touches it, -1 when one overlaps it partly.
+static int E1ShadowRead(uint64_t at, uint32_t size, void* value) {
+	if (const auto found = g_e1.shadow.find(at); found != g_e1.shadow.end() && found->second.size >= size) {
+		std::memcpy(value, &found->second.value, size);
+		return 1;
+	}
+	for (const auto& [address, entry]: g_e1.shadow)
+		if (at < address + entry.size && address < at + size) return -1;
+	return 0;
+}
+
+// (E1) The open command buffer holds a label deferred: it goes to the GPU when its submission ends (BufferFlushDeferrable),
+// as the PS5's command processor runs it, not kept open behind the GPU's backlog.
+[[nodiscard]] static bool E1OpenTickHasLabel(CommandScheduler& scheduler) {
+	return E1Pending() && scheduler.Active() && g_e1.open_tick == scheduler.CurrentTick();
+}
+
+// (E1, render thread, top of its loop and while idle) Run the deferred operations the GPU is done with (they mark labels
+// ready), send an open buffer a label has waited in for more than 1 ms, write the ready labels and, past the safeguard,
+// the old ones; with par-render armed (its workers read memory, not the shadow): all. The [unificada-etiq] line.
+static void E1Land() {
+	if (UnificadaEtiq::Modo() == 0) return;
+	const int64_t now = UnificadaEtiq::NowNs();
+	UnificadaEtiq::Vuelta(LiveControl::g_flips.load(std::memory_order_relaxed), now);
+	if (!E1Pending() || g_deferred_labels.scheduler == nullptr) return;
+	auto& scheduler = *g_deferred_labels.scheduler;
+	if (ParRender::Armed()) {
+		E1WriteFront(0, true, UnificadaEtiq::ForzadasOrden);
+		return;
+	}
+	scheduler.PopPendingOperations();
+	if (scheduler.Active()) {
+		bool open_old = false;
+		{
+			std::lock_guard lock(g_e1.mutex);
+			for (const auto& r: g_e1.records)
+				if (r.state == 0) {
+					open_old = r.tick >= scheduler.CurrentTick() && now - r.t_ns > 1'000'000;
+					break;
+				}
+		}
+		if (open_old) {
+			UnificadaEtiq::Nota(UnificadaEtiq::EnviosOcioso);
+			scheduler.Flush();
+		}
+	}
+	E1WriteFront(UnificadaEtiq::g_max_ns, false, UnificadaEtiq::Salvaguardas);
+}
+
+static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* src, uint32_t size, bool allow_e1 = false) {
 	if (size == 0 || size > 8 || Spec::t_record != nullptr || Spec::Current() != nullptr || ParQueues::On() ||
 	    ParRender::Armed() || !GuestGpu::IsGpuThread() || // (par-render: con KYTY_SPECULATE, solo si puede haber trabajadores)
 	    CommandScheduler::ThreadRecorder() != nullptr || !scheduler.Active())
@@ -917,6 +1063,47 @@ static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* 
 	uint64_t value = 0;
 	std::memcpy(&value, src, size);
 	const auto at = reinterpret_cast<uint64_t>(dst);
+	// (E1) Written by the render thread when the GPU is done (E1Land), with a shadow for the command processor: while
+	// one is pending every deferred write goes this way (one order); C5's (priority thread) only with none pending.
+	const uint32_t e1_pending = g_e1.pending.load(std::memory_order_acquire);
+	if (e1_pending != 0 ||
+	    (allow_e1 && UnificadaEtiq::On() && g_deferred_labels.count.load(std::memory_order_acquire) == 0)) {
+		const int     lado = UnificadaEtiq::Lado();
+		const auto    tick = scheduler.CurrentTick();
+		uint64_t      seq  = 0;
+		{
+			std::lock_guard lock(g_e1.mutex);
+			seq = g_e1.next_seq++;
+			g_e1.records.push_back({.seq = seq, .at = at, .value = value, .tick = tick, .t_ns = UnificadaEtiq::NowNs(),
+			                        .size = size, .lado = lado, .state = 0});
+		}
+		auto& shadow = g_e1.shadow[at];
+		shadow.count += 1;
+		shadow.size  = std::max(shadow.size, size);
+		std::memcpy(&shadow.value, &value, size);
+		{
+			std::lock_guard lock(g_deferred_labels.mutex);
+			auto& entry  = g_deferred_labels.pending[at];
+			entry.first += 1;
+			entry.second = std::max(entry.second, size);
+		}
+		g_deferred_labels.scheduler = &scheduler;
+		g_deferred_labels.count.fetch_add(1, std::memory_order_acq_rel);
+		g_e1.pending.fetch_add(1, std::memory_order_acq_rel);
+		g_e1.open_tick = tick;
+		UnificadaEtiq::Nota(UnificadaEtiq::Aplazadas, lado);
+		// (Any thread may run it: it only marks the label ready; the render thread writes it.)
+		scheduler.DeferOperation([seq] {
+			std::lock_guard lock(g_e1.mutex);
+			if (g_e1.records.empty() || seq < g_e1.records.front().seq) return;
+			auto& r = g_e1.records[static_cast<size_t>(seq - g_e1.records.front().seq)];
+			if (r.seq == seq && r.state == 0) {
+				r.state = 1;
+				g_e1.ready.fetch_add(1, std::memory_order_relaxed);
+			}
+		});
+		return true;
+	}
 	{
 		std::lock_guard lock(g_deferred_labels.mutex);
 		auto& entry  = g_deferred_labels.pending[at];
@@ -993,6 +1180,10 @@ static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
 		P7::Add(P7::LabelsOrdered);
 		return;
 	}
+	// (E1) One that cannot go behind it (more than 8 bytes): the pending labels written first, in order.
+	if (spec == nullptr && E1Pending() && GuestGpu::IsGpuThread() &&
+	    g_deferred_labels.Overlaps(reinterpret_cast<uint64_t>(dst), size))
+		E1WriteFront(0, true, UnificadaEtiq::ForzadasOrden);
 	if (spec == nullptr) {
 		// (KYTY_NATIVE_MEMORY: this store's write fault on a page a cache watches invalidated the caches there before the
 		// bytes landed - a GPU-written page read back first -, ahead of the packets after it. No fault comes now, and the
@@ -1020,8 +1211,12 @@ static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
 }
 
 // Guest memory as the command processor reads it (a speculative translation sees its own pending writes).
+// (E1) Set by ReadGuestMemory when the shadow gave the value (WaitRegMem's measure).
+static thread_local bool t_e1_shadow = false;
+
 template <typename T>
 static T ReadGuestMemory(const T* address) {
+	t_e1_shadow = false;
 	// (A speculation's thread does not read what the GPU wrote: only the GPU thread's read fault reads it back.)
 	if (Spec::Current() != nullptr && !GuestGpu::IsGpuThread() &&
 	    Libs::LibKernel::Memory::ReadFaults(reinterpret_cast<uint64_t>(address), sizeof(T)))
@@ -1033,6 +1228,17 @@ static T ReadGuestMemory(const T* address) {
 		// (raiz1, mode protect: the read faults as without native memory; not here.)
 		if (PageManager::NativeWriteWatch() && !PageManager::WatchProtects() && GuestGpu::IsGpuThread())
 			(void)Libs::LibKernel::Memory::SyncGpuCleanBacking(reinterpret_cast<uint64_t>(address), sizeof(T));
+		// (E1) A label still to be written by the GPU's completion: its last translated value, as today's memory.
+		if (E1Pending() && GuestGpu::IsGpuThread()) [[unlikely]] {
+			T          shadow {};
+			const auto r = E1ShadowRead(reinterpret_cast<uint64_t>(address), sizeof(T), &shadow);
+			if (r == 1) {
+				t_e1_shadow = true;
+				UnificadaEtiq::Nota(UnificadaEtiq::LecturasSombra);
+				return shadow;
+			}
+			if (r < 0) E1WriteFront(0, true, UnificadaEtiq::ForzadasOrden);
+		}
 		return *address;
 	}
 	static_assert(sizeof(T) % 4 == 0);
@@ -1145,6 +1351,18 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	} else {
 		value = ReadGuestMemory(addr);
 	}
+	// (E1) Read from the shadow: satisfied there - an avoided wait for the GPU when memory does not have it yet - or by
+	// what memory holds (a value the game wrote), as today's memory would be either.
+	const bool e1_shadow = t_e1_shadow;
+	if (e1_shadow) {
+		t_e1_shadow = false;
+		const T raw = *addr;
+		if (TestWaitRegMemValue(value, ref, mask, func)) {
+			if (!TestWaitRegMemValue(raw, ref, mask, func)) UnificadaEtiq::Nota(UnificadaEtiq::EsperasSombra);
+		} else if (TestWaitRegMemValue(raw, ref, mask, func)) {
+			value = raw;
+		}
+	}
 	// (A speculation's, satisfied by what memory holds: satisfied at its commit too, Spec::WaitCheck. By its pending
 	// writes: they come first; by a previous speculation's: its chain reads.)
 	if (auto* spec = Spec::Current(); spec != nullptr && TestWaitRegMemValue(value, ref, mask, func) &&
@@ -1165,6 +1383,7 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 			return Spec::Stop("wait on memory the CPU writes");
 		}
 		if (Tej::t_side == 1) Tej::RenderWait(reinterpret_cast<uint64_t>(addr), false); // (tej F1c: el render tuvo que esperar)
+		UnificadaEtiq::Nota(UnificadaEtiq::SuspTraductor); // (E1: the render waits at a WAIT_REG_MEM)
 		LiveTrace::Event(LiveTrace::FrontSuspend, reinterpret_cast<uint64_t>(addr),
 		                 (static_cast<uint64_t>(value) << 32u) | static_cast<uint32_t>(ref));
 		SuspendPm4();
@@ -1176,7 +1395,8 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		// there itself - the game handed nothing over through this label -, g_processor_labels.)
 		// (nativo4, KYTY_DS_NATIVE_ALL: the same test - such a wait skips the native write-watch sweep.)
 		const bool processor_label = (PageManager::WatchPolled() || Libs::Graphics::GpuResourceManager::NativeAllOn()) &&
-		                             g_processor_labels.Holds(reinterpret_cast<uint64_t>(addr), &value, static_cast<uint32_t>(sizeof(T)));
+		                             (e1_shadow || // (E1: a label the processor wrote, still pending)
+		                              g_processor_labels.Holds(reinterpret_cast<uint64_t>(addr), &value, static_cast<uint32_t>(sizeof(T))));
 		GetGpuResources().SweepCpuWrites(processor_label ? GpuResourceManager::SweepReason::ProcessorWait
 		                                                 : GpuResourceManager::SweepReason::Handover);
 		BdaDirtyRegions::Publish();
@@ -1474,6 +1694,7 @@ void GuestGpu::ThreadRun(void* data) {
 	for (;;) {
 		PageManager::SetLoteSite(1);
 		PageManager::FlushDeferredProtection(); // (before a guest command, an idle wait, another queue's turn)
+		E1Land(); // (E1, KYTY_UNIFICADA_ETIQ: the labels the GPU is done with, written here; nothing when off)
 		Submission                   submission;
 		Common::UniqueFunction<void> command;
 		bool                         has_submission = false;
@@ -1512,7 +1733,15 @@ void GuestGpu::ThreadRun(void* data) {
 				LiveTrace::Event(LiveTrace::RenderIdle, 1, 0);
 				const auto idle = std::chrono::steady_clock::now();
 				LiveControl::NoteRenderIdle(idle.time_since_epoch().count());
-				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+				// (E1) Labels pending: back every 0.2 ms to write them (the game may be waiting on one to send more).
+				if (E1Pending()) {
+					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 200);
+					gpu->m_queue_mutex.Unlock();
+					E1Land();
+					gpu->m_queue_mutex.Lock();
+				} else {
+					gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+				}
 				LiveControl::g_render_idle_ns += (std::chrono::steady_clock::now() - idle).count();
 				LiveTrace::Event(LiveTrace::RenderIdle, 0, 0);
 			}
@@ -5005,9 +5234,23 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 
 	// (p7, C5) A data label: written when the GPU has run the work before it (DeferLabelWrite). Its interrupt, if any, is
 	// a priority operation queued after it (Sync::TriggerEopEventAtEndOfPipe): the game sees the label first, as before.
-	const bool label_at_completion = P7::LabelsAtCompletion() && !m_state_only && event_write_source == 0x02;
+	// (E1, KYTY_UNIFICADA_ETIQ) Also without its interrupt (the interrupt, a priority operation, would come first).
+	const bool e1_label = UnificadaEtiq::Modo() != 0 && !m_state_only && event_write_source == 0x02 &&
+	                      UnificadaEtiq::On() && !with_interrupt;
+	if (UnificadaEtiq::Modo() != 0 && !m_state_only && event_write_source == 0x02 && UnificadaEtiq::On() && with_interrupt)
+		UnificadaEtiq::Nota(UnificadaEtiq::Inmediatas);
+	// (E1) An interrupt's label behind pending E1 labels: those first (the interrupt is not theirs to pass).
+	if (with_interrupt && E1Pending() && Spec::Current() == nullptr && GuestGpu::IsGpuThread())
+		E1WriteFront(0, true, UnificadaEtiq::ForzadasOrden);
+	const bool label_at_completion = (P7::LabelsAtCompletion() || e1_label) && !m_state_only && event_write_source == 0x02;
 	const auto write_label         = [&](void* dst, const void* src, uint32_t size) {
 		if (label_at_completion) {
+			if (e1_label && !P7::LabelsAtCompletion()) {
+				if (DeferLabelWrite(GetScheduler(), dst, src, size, true)) return;
+				UnificadaEtiq::Nota(UnificadaEtiq::Inmediatas);
+				WriteGuestMemory(dst, src, size);
+				return;
+			}
 			if (DeferLabelWrite(GetScheduler(), dst, src, size)) {
 				P7::Add(P7::LabelsDeferred);
 				return;
