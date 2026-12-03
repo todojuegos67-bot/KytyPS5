@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -123,6 +124,7 @@ struct Estado {
 	uint32_t             cascada = 0, omitidos = 0;
 	const uint32_t*      ultimo_omitido = nullptr;
 	uint64_t             cam = 0;
+	uint64_t             cam_dst = 0; // (diagnostico: el destino de la copia, lista[1])
 	const uint32_t*      inicio = nullptr; // (primer paquete tras el RELEASE_MEM de inicio del ambito)
 	RnEnvio::Lista*      lista  = nullptr;
 	uint64_t             t0     = 0;
@@ -161,6 +163,7 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 	if (c >= 4) return;
 	e.cascada = c;
 	Suma(c, CInstancias);
+	if (g_apagada[c].load(std::memory_order_relaxed)) return Suma(c, CApagadas); // (imagen distinta: ni lista ni GPU)
 	e.sustituir = Modo() == 2 && g_proven[c].load(std::memory_order_acquire);
 	if (!e.sustituir) {
 		// VERIFICAR: un punto vacio al inicio del ambito (el hilo de render prepara ahi la imagen propia A[c]).
@@ -189,7 +192,7 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 		e.ultimo_omitido = packet;
 		return;
 	}
-	if (e.cam == 0) e.cam = r.cam_src;
+	if (e.cam == 0) e.cam = r.cam_src, e.cam_dst = r.cam_dst;
 	else if (e.cam != r.cam_src) e.mezcla_camara = true;
 	Dibujo d {};
 	d.paquete = packet;
@@ -222,6 +225,72 @@ void OnAbort(uint32_t cap) {
 	e.activo = false;
 }
 
+// (12-03, log 20261203-205912-171: VERIFICAR iguales 0 %, "nativo mas cerca" en todo) Cada 5 s por cascada, el primer
+// draw instanciado de la lista transformado EN LA CPU con lo mismo que recibe gpu_rn_sombras.vert (filas, camara+0xc0 /
+// +0x1c0 del anillo): 3 vertices -> clip, NDC y pixel con el viewport; y la camara de origen frente al destino (lista[1],
+// la copia del fotograma anterior: con la camara quieta deberian coincidir).
+template <typename E, typename En, typename Dy>
+void Diagnostico(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& d) {
+	static std::atomic<uint64_t> proximo[4] {};
+	const uint64_t ahora = RnEnvio::AhoraNs();
+	uint64_t       p     = proximo[c].load(std::memory_order_relaxed);
+	if (ahora < p || !proximo[c].compare_exchange_strong(p, ahora + 5000000000ull)) return;
+	const auto* C = static_cast<const float*>(cam);
+	const auto  Cf = [&](uint32_t off) { return C[off / 4u]; };
+	// origen frente a destino
+	float dst[0x720 / 4];
+	float max_d = 0;
+	uint32_t distintos = 0;
+	const bool dst_ok = e.cam_dst != 0 && RenderNativo::Lee(e.cam_dst, dst, sizeof(dst));
+	if (dst_ok)
+		for (uint32_t i = 0; i < 0x720 / 4; ++i)
+			if (dst[i] != C[i]) ++distintos, max_d = std::max(max_d, std::fabs(dst[i] - C[i]));
+	std::printf("[rn-sombras-diag] cascada %u: camara origen 0x%llx destino 0x%llx: %s %u de 456 floats distintos (max %g) | "
+	            "matriz +0xc0: %g %g %g %g / %g %g %g %g / %g %g %g %g / %g %g %g %g | +0x1c0: %g %g | viewport %g %g %g %g "
+	            "[%g, %g] tijera %d %d %d %d, prueba %u escritura %u op %u, sesgo %u (%g %g %g), cara %u/%u\n",
+	            c, static_cast<unsigned long long>(e.cam), static_cast<unsigned long long>(e.cam_dst), dst_ok ? "" : "(destino ilegible)",
+	            distintos, double(max_d), Cf(0xc0), Cf(0xc4), Cf(0xc8), Cf(0xcc), Cf(0xd0), Cf(0xd4), Cf(0xd8), Cf(0xdc), Cf(0xe0),
+	            Cf(0xe4), Cf(0xe8), Cf(0xec), Cf(0xf0), Cf(0xf4), Cf(0xf8), Cf(0xfc), Cf(0x1c0), Cf(0x1c4), d.vp[0], d.vp[1],
+	            d.vp[2], d.vp[3], d.vp[4], d.vp[5], d.sc[0], d.sc[1], d.sc[2], d.sc[3], d.depth_test, d.depth_write,
+	            d.depth_compare, d.bias_enable, d.bias_constant, d.bias_clamp, d.bias_slope, d.cull, d.face);
+	for (size_t k = 0; k < e.dibujos.size(); ++k) {
+		const auto& dr = e.dibujos[k];
+		if (dr.vs != 1 || enl[k].vb == VK_NULL_HANDLE) continue;
+		const uint32_t isz = dr.index32 != 0 ? 4u : 2u;
+		uint32_t       idx[3] {};
+		for (uint32_t j = 0; j < 3 && j < dr.icount; ++j) {
+			uint32_t v = 0;
+			if (!RenderNativo::Lee(dr.ibase + (uint64_t {dr.istart} + j) * isz, &v, isz)) return;
+			idx[j] = isz == 2u ? (v & 0xffffu) : v;
+		}
+		std::printf("[rn-sombras-diag] cascada %u draw %zu de %zu: indices %u (inicio %u), V# base 0x%llx, filas %g %g %g %g / %g %g "
+		            "%g %g / %g %g %g %g, PS %u\n",
+		            c, k, e.dibujos.size(), dr.icount, dr.istart, static_cast<unsigned long long>(dr.vbase), dr.push[0], dr.push[1],
+		            dr.push[2], dr.push[3], dr.push[4], dr.push[5], dr.push[6], dr.push[7], dr.push[8], dr.push[9], dr.push[10],
+		            dr.push[11], dr.frag);
+		for (uint32_t j = 0; j < 3; ++j) {
+			float q[3] {};
+			if (!RenderNativo::Lee(dr.vbase + uint64_t {idx[j]} * 12u, q, sizeof(q))) return;
+			const float* r = dr.push;
+			const float wx = r[3] + r[2] * q[2] + r[1] * q[1] + r[0] * q[0];
+			const float wy = r[7] + r[6] * q[2] + r[5] * q[1] + r[4] * q[0];
+			const float wz = r[11] + r[10] * q[2] + r[9] * q[1] + r[8] * q[0];
+			const float X = Cf(0xc0) * wx + Cf(0xc4) * wy + Cf(0xc8) * wz + Cf(0xcc);
+			const float Y = Cf(0xd0) * wx + Cf(0xd4) * wy + Cf(0xd8) * wz + Cf(0xdc);
+			const float Z = Cf(0xe0) * wx + Cf(0xe4) * wy + Cf(0xe8) * wz + Cf(0xec);
+			const float W = Cf(0xf0) * wx + Cf(0xf4) * wy + Cf(0xf8) * wz + Cf(0xfc);
+			const float Xf = X + Cf(0x1c0) * W, Yf = Y + Cf(0x1c4) * W;
+			const float nx = Xf / W, ny = Yf / W, nz = Z / W;
+			std::printf("[rn-sombras-diag]   v%u (indice %u): pos %g %g %g -> mundo %g %g %g -> clip %g %g %g %g -> NDC %g %g %g -> "
+			            "pixel %g %g, profundidad %g\n",
+			            j, idx[j], q[0], q[1], q[2], wx, wy, wz, Xf, Yf, Z, W, nx, ny, nz, d.vp[0] + (nx + 1.0f) * 0.5f * d.vp[2],
+			            d.vp[1] + (ny + 1.0f) * 0.5f * d.vp[3], d.vp[4] + nz * (d.vp[5] - d.vp[4]));
+		}
+		break;
+	}
+	std::fflush(stdout);
+}
+
 // Al cerrarse el ambito: graba la lista (este hilo, su pool) y la asocia a su punto de fin (=1) o a su tramo (=2).
 void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32_t* tras_raro) {
 	if (cap >= RenderNativo::MaxCaps) return;
@@ -231,6 +300,21 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	RnEnvio::Lista* l      = e.lista;
 	e.lista                = nullptr;
 	e.activo               = false;
+	// (12-03, log 20261203-205912-171) Lo que cuesta AL HILO DEL JUEGO es solo esto (grabar al cerrar); el ambito entero
+	// (apertura -> cierre) es el trabajo del propio juego y sus esperas: se cuenta aparte (CAmbitoNs). Tope: si grabar
+	// pasa de KYTY_RN_SOMBRAS_TOPE_US (1000 us), la lista se abandona (el PM4 la dibuja como siempre).
+	const uint64_t t_cierre = RnEnvio::AhoraNs();
+	Suma(c, CAmbitoNs, t_cierre - e.t0);
+	static const uint64_t tope_ns = [] {
+		const char* v = std::getenv("KYTY_RN_SOMBRAS_TOPE_US");
+		return (v != nullptr ? std::strtoull(v, nullptr, 10) : 1000ull) * 1000ull;
+	}();
+	const auto tarde = [&] { return RnEnvio::AhoraNs() - t_cierre > tope_ns; };
+	struct Medida {
+		uint32_t c;
+		uint64_t t;
+		~Medida() { Suma(c, CGrabNs, RnEnvio::AhoraNs() - t); }
+	} medida {c, t_cierre};
 	const auto descartar = [&](Cuenta k) {
 		Suma(c, k);
 		Suma(c, CDescartadas);
@@ -358,6 +442,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	uint32_t            sin_tex = 0;
 	for (size_t k = 0; k < e.dibujos.size(); ++k) {
 		const auto& dr = e.dibujos[k];
+		if ((k & 15u) == 0 && tarde()) return descartar(CTarde);
 		if (dr.vs == 1 && pipe_i == VK_NULL_HANDLE) { // (sin el pipeline de los VS instanciados)
 			enl[k] = {};
 			continue;
@@ -414,6 +499,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	if (cam.cpu == nullptr) return descartar(CSinVk);
 	// (lectura segura del backing, como la descripcion: la vista de la cascada la escribio la CPU del juego)
 	if (!RenderNativo::Lee(e.cam, cam.cpu, 0x720)) return descartar(CSinCamara);
+	if (tarde()) return descartar(CTarde);
+	Diagnostico(c, e, cam.cpu, enl.data(), d);
 	const auto&     D  = RnEnvio::Vk();
 	VkCommandBuffer cb = RnEnvio::Comandos(l);
 	if (cb == VK_NULL_HANDLE) return descartar(CSinLista);
@@ -508,7 +595,6 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	RnEnvio::Cerrar(l);
 	Suma(c, CDraws, hechos);
 	Suma(c, COmitidos, e.omitidos + (e.dibujos.size() - listos));
-	Suma(c, CGrabNs, RnEnvio::AhoraNs() - e.t0);
 	if (sustituir) {
 		Suma(c, CSustituibles);
 		const auto dw = static_cast<uint32_t>(cmd_fin - e.inicio);
