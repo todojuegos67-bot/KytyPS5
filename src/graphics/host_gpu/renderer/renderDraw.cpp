@@ -1,4 +1,5 @@
 #include "local/bloques-nativo.h" // (bloques-nativo: table-xpr.inc, KYTY_BLOQUES_NATIVO_AB)
+#include "local/tabla-gemela.h" // (tabla-gemela, KYTY_TABLA_GEMELA: table-xpr.inc, native-xpr.inc)
 #include "local/medir-fases.h" // (medir-fases, KYTY_MEDIR_FASES: table-xpr.inc)
 #include "local/medir-lotes.h" // (medir-lotes, KYTY_MEDIR_LOTES: table-xpr.inc)
 #include "local/tabla-ligera.h" // (tabla-ligera, KYTY_TABLA_LIGERA: table-xpr.inc)

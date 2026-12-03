@@ -206,6 +206,7 @@ struct RenderExecutor::TablePair {
 		uint32_t                              first = 0, count = 0, level = 0;
 	};
 	uint64_t                                                    vs = 0, ps = 0; // (a dispatch's: its shader, 0)
+	uint64_t                                                    gs = 0; // (tabla-gemela) the vertex stage's NGG back code
 	// The GS user SGPR the CP writes an indirect draw's start instance into (START_INST_LOC, -1: none): the vertex
 	// program is translated for it (ShaderVertexInputInfo::start_instance_sgpr).
 	int32_t                                                     start_instance = -1;
@@ -266,6 +267,9 @@ struct RenderExecutor::TablePair {
 	TablePair* next = nullptr;
 	// The frame the main executor last looked it up (TableSweepPairs lets one go that none used for a while).
 	uint64_t used_frame = 0;
+	// (tabla-gemela, KYTY_TABLA_GEMELA) Its shaders' hashes and start instance SGPR (0: not yet; another copy of the
+	// same shaders at other addresses has the same), and the last state an adoption failed for, under twins_epoch.
+	uint64_t twin_key = 0, twin_fail_state = 0, twin_fail_epoch = UINT64_MAX;
 };
 
 struct RenderExecutor::TableXpr {
@@ -273,6 +277,10 @@ struct RenderExecutor::TableXpr {
 	using Variant = TableVariant;
 	std::unordered_map<uint64_t, Pair, HashedKey> pairs;      // by shader addresses
 	std::unordered_map<uint64_t, Pair, HashedKey> dispatches; // by the compute stage's registers (TableDispatchKey)
+	// (tabla-gemela, KYTY_TABLA_GEMELA) Pairs that stored, by TablePair::twin_key: the last 4 pairs' keys in `pairs`
+	// (looked up again at each use: a pair swept or reset is skipped). twins_epoch moves at each new entry.
+	std::unordered_map<uint64_t, std::array<uint64_t, 4>, HashedKey> twins;
+	uint64_t                                                         twins_epoch = 0;
 	// Pairs no draw or dispatch used for PairKeepFrames leave (TableSweepPairs: every PairSweepFrames, past PairsKept):
 	// they are keyed by the shaders' addresses, and a world change loaded its shaders elsewhere (~1000 new pairs, ~8 KB
 	// each with their runs). Pairs do not move: a pointer stays valid until then, when every one held is dropped.
@@ -458,7 +466,7 @@ void RenderExecutor::TableReset(TablePair& pair) {
 	table.last_set = nullptr;
 	++table.epoch;
 	// (The key's start instance SGPR too: without it every later draw of the pair failed TableTry's key check.)
-	pair = {.vs = pair.vs, .ps = pair.ps, .start_instance = pair.start_instance, .generation = pair.generation,
+	pair = {.vs = pair.vs, .ps = pair.ps, .gs = pair.gs, .start_instance = pair.start_instance, .generation = pair.generation,
 	        .sightings = pair.sightings, .portable = pair.portable};
 }
 
@@ -590,6 +598,25 @@ static void TablePrefetchNext(Pair*& previous, Pair& pair) {
 	if (auto* const after = next->next; after != nullptr && after != &pair && after != next) TablePrefetchPair(*after);
 }
 
+// (tabla-gemela, KYTY_TABLA_GEMELA) A pair with its programs, noted under their hashes and its start instance SGPR (the
+// same as another copy of those shaders at other addresses has): its variants are the twin a new copy adopts (TableTry).
+template <typename Table, typename Pair>
+static void TableTwinNote(Table& table, Pair& pair) {
+	if (!TablaGemela::On() || pair.programs[0] == nullptr) return;
+	const auto key = TablaGemela::TwinKey(pair.programs[0]->shader_hash, 0,
+	                                      pair.programs[1] != nullptr ? pair.programs[1]->shader_hash : 0, pair.start_instance);
+	if (pair.twin_key == key) return;
+	pair.twin_key = key;
+	const std::array<uint64_t, 3> words {pair.vs, pair.ps, static_cast<uint32_t>(pair.start_instance)};
+	const auto                    hash = XXH3_64bits(words.data(), sizeof(words));
+	if (table.twins.size() >= 65536) table.twins.clear();
+	auto& slots = table.twins[key];
+	if (std::ranges::find(slots, hash) != slots.end()) return;
+	for (size_t i = slots.size() - 1; i > 0; --i) slots[i] = slots[i - 1];
+	slots[0] = hash;
+	++table.twins_epoch;
+}
+
 RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std::span<const uint64_t> commands,
                                                      uint64_t index_base, uint64_t index_bytes,
                                                      vk::IndexType index_type, const NativeXprDirectDraw* direct) {
@@ -645,6 +672,7 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 				fresh.vs            = vs_address;
 				fresh.ps            = ps_address;
 				fresh.start_instance = vs.start_instance_user_sgpr;
+				fresh.gs             = vs.gs_regs.data_addr; // (tabla-gemela)
 			}
 			known = &it->second;
 			if (own != nullptr) cached = {pair_hash, known};
@@ -788,6 +816,7 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 				    });
 			else
 				variant->retry.reset();
+			TableTwinNote(table, pair); // (tabla-gemela)
 		}
 		if (pixel != nullptr && FrameGen::RtWaterIsWaterPs(pixel->shader_hash) && st.color_count >= 1)
 			FrameGen::RtWaterNoteState(vertex->shader_hash, pixel->shader_hash, st.color_count,
@@ -895,7 +924,7 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 	// (The variant found last first: a pair's variants are a cold line each, its draws mostly keep their state.)
 	const bool hint    = (kyty_local_table_mru.load(std::memory_order_relaxed) & 2u) != 0 &&
 	                  pair.variant_hint < pair.variants.size() && pair.variants[pair.variant_hint].state == cache.state_key;
-	const auto variant = hint ? pair.variants.begin() + pair.variant_hint
+	auto       variant = hint ? pair.variants.begin() + pair.variant_hint
 	                          : std::ranges::find(pair.variants, cache.state_key, &TableXpr::Variant::state);
 	if (variant != pair.variants.end() && pair.variant_hint != static_cast<uint32_t>(variant - pair.variants.begin()))
 		pair.variant_hint = static_cast<uint32_t>(variant - pair.variants.begin()); // (tej-lagmedida: solo si cambia)
@@ -920,6 +949,119 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 		} else {
 			pair.waiting = pipelines.PipelineWaiting();
 			StoreReintento::g_compiling.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	// (tabla-gemela, KYTY_TABLA_GEMELA) The twin's variant for this state, taken: true when the pair now has it.
+	const auto twin_adopt = [&]() -> bool {
+		using G               = TablaGemela::Reason;
+		const auto begin_ns   = TablaGemela::NowNs();
+		auto&      tally      = TablaGemela::t_frame;
+		TablaGemela::FrameLine(frame, Tiron1::g_stores.load(std::memory_order_relaxed),
+		                       Tiron1::g_store_us.load(std::memory_order_relaxed));
+		TablaGemela::Line(Tiron1::g_stores.load(std::memory_order_relaxed), Tiron1::g_store_us.load(std::memory_order_relaxed));
+		const auto fail = [&](G reason) {
+			TablaGemela::g_count[reason].fetch_add(1, std::memory_order_relaxed);
+			++tally.refused;
+			return false;
+		};
+		const auto& shaders   = buffer.GetShaders();
+		const auto& vs_regs   = shaders.GetVs();
+		const auto& ps_regs   = shaders.GetPs();
+		const bool  ps_active = DrawHasActivePixelShader(buffer);
+		// (Only addresses the draw runs: the vertex stage's, the pixel stage's when it is active.)
+		const auto key = TablaGemela::TwinKey(ShaderHashAt(vs_address), 0, ps_active ? ShaderHashAt(ps_address) : 0,
+		                                      pair.start_instance);
+		const auto slots = table.twins.find(key);
+		if (slots == table.twins.end()) return fail(G::NoTwin);
+		const uint64_t from[3] = {vs_address, vs_regs.gs_regs.data_addr, ps_address};
+		// (NativeXprStateKey's context hash on this thread, proven to give this draw's key before it is trusted.)
+		const auto cfg = TablaGemela::t_cfg_hash;
+		if (TablaGemela::StateKeyAs(cfg, vs_regs, ps_regs, from, from) != cache.state_key) return fail(G::KeyCheck);
+		G why = G::NoTwin;
+		for (const auto twin_hash: slots->second) {
+			if (twin_hash == 0) break;
+			const auto found = table.pairs.find(twin_hash);
+			if (found == table.pairs.end()) continue;
+			auto& twin = found->second;
+			if (&twin == &pair || twin.refused || twin.respecialize || twin.programs[0] == nullptr || twin.twin_key != key ||
+			    twin.start_instance != pair.start_instance || (pair.programs[0] != nullptr && pair.programs != twin.programs))
+				continue;
+			const uint64_t to[3]      = {twin.vs, twin.gs, twin.ps};
+			const auto     twin_state = TablaGemela::StateKeyAs(cfg, vs_regs, ps_regs, from, to);
+			const auto     tv         = std::ranges::find(twin.variants, twin_state, &TableXpr::Variant::state);
+			if (tv == twin.variants.end() || tv->refused || tv->pipeline == nullptr) {
+				why = G::NoVariant;
+				continue;
+			}
+			auto&      states = Catalog().NativeXprState().states;
+			const auto ts     = states.find(twin_state);
+			if (ts == states.end() || !ts->second) {
+				why = G::NoState;
+				continue;
+			}
+			// The programs as TableStore asks for them (its export mapping under this state, the twin's portable
+			// formats): they must be the twin's very programs.
+			auto&                 pipelines = m_context.GetPipelineCache();
+			const auto&           ctx       = buffer.GetRegisters();
+			ShaderVertexInputInfo vs_info;
+			ShaderPixelInputInfo  ps_info;
+			const auto            got = pipelines.GetGraphicsPrograms(shaders.GetVs(), shaders.GetPs(), ctx.GetShaderRegisters(), ctx,
+			                                                          buffer.GetUserConfig(), tv->mapping, ps_active, vs_info, ps_info,
+			                                                          true, twin.portable);
+			if (pipelines.TablePending()) return fail(G::Pending);
+			const std::array<const ShaderRecompiler::IR::CompiledShaderInfo*, 2> programs {
+			    got.vertex ? vs_info.stage.program : nullptr, ps_active && got.pixel ? ps_info.stage.program : nullptr};
+			if (programs != twin.programs || vs_info.fetch_embedded != tv->fetch_embedded) {
+				why = G::Programs;
+				continue;
+			}
+			{
+				const auto write = CatalogWrite();
+				if (pair.programs[0] == nullptr) {
+					pair.programs = twin.programs;
+					pair.portable = twin.portable;
+					TableRuns(pair);
+				}
+				pair.variants.push_back({.state = cache.state_key, .pipeline = tv->pipeline, .fetch_embedded = tv->fetch_embedded,
+				                         .mapping = tv->mapping});
+				auto& slot = states[cache.state_key];
+				if (!slot) {
+					// The twin's captured state: the same registers but the shaders' addresses, so the same targets and
+					// dynamic state; its proofs start over (TableDraw proves the targets current before any use).
+					slot                     = std::make_unique<NativeXprDrawState>(*ts->second);
+					slot->meta_epoch         = 0;
+					slot->targets_epoch      = 0;
+					slot->targets_checked    = 0;
+					slot->targets_erased     = 0;
+					slot->targets_span_begin = 0;
+					slot->targets_span_end   = 0;
+					slot->emitted_epoch      = UINT64_MAX;
+					slot->used_frame         = 0;
+				}
+				slot->Use(frame);
+			}
+			TableTwinNote(table, pair);
+			TablaGemela::g_count[G::Adopted].fetch_add(1, std::memory_order_relaxed);
+			const auto ns = TablaGemela::NowNs() - begin_ns;
+			if (ns > 0 && ns < 1000000000) {
+				TablaGemela::g_adopt_us.fetch_add(static_cast<uint64_t>(ns / 1000), std::memory_order_relaxed);
+				tally.adopt_ns += static_cast<uint64_t>(ns);
+			}
+			++tally.adoptions;
+			return true;
+		}
+		return fail(why);
+	};
+	// (tabla-gemela, KYTY_TABLA_GEMELA) No variant for this state: another copy of the same shaders (a twin) may have it.
+	if (variant == pair.variants.end() && TablaGemela::On() && Role() == 0 && Spec::Current() == nullptr &&
+	    !HwScene::Active() && !(pair.twin_fail_state == cache.state_key && pair.twin_fail_epoch == table.twins_epoch)) {
+		const auto adopted = twin_adopt();
+		if (adopted) {
+			variant           = std::ranges::find(pair.variants, cache.state_key, &TableXpr::Variant::state);
+			pair.variant_hint = static_cast<uint32_t>(variant - pair.variants.begin());
+		} else {
+			pair.twin_fail_state = cache.state_key;
+			pair.twin_fail_epoch = table.twins_epoch;
 		}
 	}
 	if (pair.programs[0] == nullptr || variant == pair.variants.end() || variant->pipeline == nullptr)
@@ -4287,6 +4429,7 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 			    });
 		else
 			variant->retry.reset();
+		if (Role() == 0) TableTwinNote(table, *pair); // (tabla-gemela)
 	}
 	// KYTY_HWRT (local/hwrt-scene.h): a G-buffer draw state (>= 3 colour targets, a single-layer depth target >= 1280 px
 	// wide it writes, a triangle list) gets the capturing variant of its pipeline too, compiled by a worker.

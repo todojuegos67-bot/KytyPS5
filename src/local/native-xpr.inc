@@ -1044,6 +1044,7 @@ uint64_t RenderExecutor::NativeXprStateKey(CommandBuffer& buffer) const {
 			held.cfg_hash = full;
 		}
 	}
+	TablaGemela::t_cfg_hash = held.cfg_hash; // (tabla-gemela: TableTry's twin key starts from it)
 	auto hash = held.cfg_hash;
 	hash      = XXH3_64bits_withSeed(&vs.es_regs, sizeof(vs.es_regs), hash);
 	hash      = XXH3_64bits_withSeed(&vs.ls_regs, sizeof(vs.ls_regs), hash);
