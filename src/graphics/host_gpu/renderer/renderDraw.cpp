@@ -11,6 +11,7 @@
 #include "local/envio1.h" // (envio1: table-xpr.inc)
 #include "local/ds-nativo-sombras.h" // (F5 pase 2, =3/=1: el estado dinamico de los draws de la cascada marcada)
 #include "native/rn/rn-sombras.h" // (RENDER-NATIVO F2b: el estado dinamico de la cascada para las listas del hilo del juego)
+#include "native/rn/rn-prepaso.h" // (RENDER-NATIVO F3b: lo mismo para la profundidad previa, por variante)
 #include "local/f0-measure.h" // (f0: table-xpr.inc, KYTY_F0)
 #include "local/trad1.h" // (trad1: table-xpr.inc, KYTY_TRAD1)
 #include "local/trad1-prueba.h" // (trad1-prueba: table-xpr.inc, KYTY_TRAD1_PRUEBA)
@@ -579,6 +580,25 @@ static ResolvedDynamicState ResolveGraphicsDynamicParams(const Buffer& buffer, b
 		const int32_t sc[4] {s.offset.x, s.offset.y, static_cast<int32_t>(s.extent.width), static_cast<int32_t>(s.extent.height)};
 		RnSombras::PublicarDyn(c, vp, sc, out.depth_test, out.depth_write, static_cast<uint32_t>(out.depth_compare),
 		                       out.depth_bias_enable, out.bias_constant, out.bias_clamp, out.bias_slope);
+	}
+	// (RENDER-NATIVO F3b, KYTY_RN_PREPASO; native/rn/rn-prepaso.h) Lo mismo para la profundidad previa en curso, por variante
+	// (la clave de DB_DEPTH_CONTROL / PA_SU_SC_MODE_CNTL que decide este estado: la misma que calcula el hilo del juego).
+	if (const uint32_t s = RnPrepaso::g_dyn_target.load(std::memory_order_relaxed); s < RnPrepaso::Slots) {
+		const auto&    dc = ctx.GetDepthControl();
+		const auto&    mc = ctx.GetModeControl();
+		const auto&    v  = out.viewports[0];
+		const auto&    c  = out.scissors[0];
+		RnPrepaso::Dyn d {};
+		d.vp[0] = v.x, d.vp[1] = v.y, d.vp[2] = v.width, d.vp[3] = v.height, d.vp[4] = v.minDepth, d.vp[5] = v.maxDepth;
+		d.sc[0] = c.offset.x, d.sc[1] = c.offset.y;
+		d.sc[2] = static_cast<int32_t>(c.extent.width), d.sc[3] = static_cast<int32_t>(c.extent.height);
+		d.depth_test = out.depth_test, d.depth_write = out.depth_write, d.depth_compare = static_cast<uint32_t>(out.depth_compare);
+		d.bias_enable = out.depth_bias_enable, d.bias_constant = out.bias_constant, d.bias_clamp = out.bias_clamp, d.bias_slope = out.bias_slope;
+		d.cull = (mc.cull_front ? uint32_t {VK_CULL_MODE_FRONT_BIT} : 0u) | (mc.cull_back ? uint32_t {VK_CULL_MODE_BACK_BIT} : 0u);
+		d.face = mc.face ? uint32_t {VK_FRONT_FACE_CLOCKWISE} : uint32_t {VK_FRONT_FACE_COUNTER_CLOCKWISE};
+		RnPrepaso::PublicarDyn(s, RnPrepaso::Clave(dc.stencil_enable, dc.z_enable, dc.z_write_enable, dc.zfunc, mc.cull_front,
+		                                           mc.cull_back, mc.face, mc.poly_offset_front_enable, mc.poly_offset_back_enable),
+		                       d);
 	}
 	return out;
 }

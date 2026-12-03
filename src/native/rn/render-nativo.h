@@ -75,6 +75,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "local/ab-interruptores.h"
 #include "native/rn/rn-depth-gbuffer.h" // (F3: estado de color/mezcla/MRT/viewport/depth-stencil por draw, RnF3)
+#include "native/rn/rn-prepaso.h" // (F3a/F3b: DepthPrePass descrito y grabado en el hilo del juego, RnPrepaso)
 
 namespace RenderNativo {
 
@@ -179,6 +180,7 @@ inline char                  g_pass_name[MaxPasses][48] {};
 inline std::atomic<uint32_t> g_pass_n {0};
 inline std::atomic_flag      g_pass_lock = ATOMIC_FLAG_INIT;
 inline bool                  g_pass_shadow[MaxPasses] {}; // (F2a) "RenderShadowCascade*": se describe cada draw
+inline uint8_t               g_pass_f3[MaxPasses] {};     // (F3a/F3b, rn-prepaso.h) 1 "DepthPrePass", 2 "GBuffer"
 // El id del pase con ese nombre (puntero al eboot), o MaxPasses si no es uno pedido.
 [[nodiscard]] inline uint32_t PassOf(uint64_t name_ptr) {
 	const uint32_t n = g_pass_n.load(std::memory_order_acquire);
@@ -204,6 +206,7 @@ inline bool                  g_pass_shadow[MaxPasses] {}; // (F2a) "RenderShadow
 	if (id < MaxPasses) {
 		std::memcpy(g_pass_name[id], raw, sizeof(raw));
 		g_pass_shadow[id] = std::strncmp(norm, "rendershadowcascade", 19) == 0;
+		g_pass_f3[id]     = std::strncmp(norm, "depthprepass", 12) == 0 ? 1 : std::strncmp(norm, "gbuffer", 7) == 0 ? 2 : 0;
 		g_pass_ptr[id].store(name_ptr, std::memory_order_relaxed);
 		g_pass_n.store(id + 1, std::memory_order_release);
 	}
@@ -638,6 +641,7 @@ constexpr uint32_t        MaxCaps = 64;
 inline Cap                g_caps[MaxCaps];
 inline std::atomic<int>   g_open {0};
 inline std::atomic_flag   g_caps_lock = ATOMIC_FLAG_INIT;
+inline bool              g_cap_f3[MaxCaps] {}; // (F3a/F3b) rn-prepaso sigue esta captura (DepthPrePass / GBuffer)
 
 [[nodiscard]] inline Cap* Find(const void* buf) {
 	if (g_open.load(std::memory_order_relaxed) == 0) return nullptr;
@@ -937,6 +941,7 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 		if (r.desc == DOk) Add(c.pass, CDescritos);
 	}
 	if (c.sombras) RnSombras::OnDraw(static_cast<uint32_t>(&c - g_caps), r, packet); // (F2b: a la lista de Vulkan del pase)
+	if (g_cap_f3[&c - g_caps]) RnPrepaso::OnDraw(static_cast<uint32_t>(&c - g_caps), s, packet, len); // (F3a/F3b)
 	std::atomic_thread_fence(std::memory_order_release);
 	r.key.store(reinterpret_cast<uint64_t>(packet), std::memory_order_relaxed);
 	r.gen.store((g0 | 1u) + 1u, std::memory_order_release);
@@ -1140,6 +1145,7 @@ inline void OnAlloc(const void* buf, const uint32_t* before, const uint32_t* ptr
 	if (draw && __rdtsc() - c->opened_tsc > StaleTsc) {
 		Add(c->pass, CCaducadas);
 		if (c->sombras) RnSombras::OnAbort(static_cast<uint32_t>(c - g_caps));
+		if (g_cap_f3[c - g_caps]) RnPrepaso::OnAbort(static_cast<uint32_t>(c - g_caps));
 		Close(c);
 		return;
 	}
@@ -1170,6 +1176,7 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 	if (c != nullptr && __rdtsc() - c->opened_tsc > StaleTsc) {
 		Add(c->pass, CCaducadas);
 		if (c->sombras) RnSombras::OnAbort(static_cast<uint32_t>(c - g_caps));
+		if (g_cap_f3[c - g_caps]) RnPrepaso::OnAbort(static_cast<uint32_t>(c - g_caps));
 		Close(c);
 		c = nullptr;
 	}
@@ -1185,6 +1192,7 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 		ScanTo(*c, cmd); // (el ultimo draw ya esta completo)
 		Add(c->pass, CCerradas);
 		if (c->sombras) RnSombras::OnClose(static_cast<uint32_t>(c - g_caps), cmd, c->raros, c->tras_raro); // (F2b: grabar y asociar)
+		if (g_cap_f3[c - g_caps]) RnPrepaso::OnClose(static_cast<uint32_t>(c - g_caps), cmd); // (F3b: grabar y asociar)
 		Close(c);
 		return;
 	}
@@ -1204,6 +1212,9 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 	// (F2b) Una cascada de sombras con rn-sombras activo: su lista de Vulkan se abre con el ambito (rn-envio).
 	c->sombras = g_pass_shadow[pass] && RnSombras::Activo();
 	if (c->sombras) RnSombras::OnOpen(static_cast<uint32_t>(c - g_caps), g_pass_name[pass], cmd);
+	// (F3a/F3b) DepthPrePass / GBuffer con rn-prepaso activo: descripcion, inventario y lista de Vulkan del ambito.
+	g_cap_f3[c - g_caps] = g_pass_f3[pass] != 0 && RnPrepaso::Activo();
+	if (g_cap_f3[c - g_caps]) RnPrepaso::OnOpen(static_cast<uint32_t>(c - g_caps), g_pass_f3[pass] == 2, cmd);
 	Add(pass, CInstancias);
 }
 
@@ -1433,6 +1444,7 @@ inline void MaybeReport() {
 		            static_cast<unsigned long long>(g_src[1][2].load(std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(g_src[2][0].load(std::memory_order_relaxed)));
 	}
+	if (RnPrepaso::Modo() != 0) RnPrepaso::Informe(); // (F3a/F3b: descripcion, cuentas e inventario de DepthPrePass / GBuffer)
 	const uint32_t ex = g_ex_n.load(std::memory_order_relaxed);
 	static uint32_t printed = 0;
 	for (; printed < ex; ++printed) {

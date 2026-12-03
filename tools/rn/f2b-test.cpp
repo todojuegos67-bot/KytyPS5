@@ -1,4 +1,4 @@
-// Compilar (Linux, sin Vulkan real): clang++ -std=c++20 <includes de src y externos> tools/rn/f2b-test.cpp src/native/rn-sombras.cpp
+// Compilar (Linux, sin Vulkan real): clang++ -std=c++20 <includes de src y externos> tools/rn/f2b-test.cpp src/native/rn-sombras.cpp src/native/rn-prepaso.cpp
 // Uso: f2b-test <vs.bin> <ps.bin>  (codigo de los .csdr, como describe-test.cpp). Sale 0 si graba la lista.
 // Prueba local del camino F2a -> F2b en el hilo del juego, con un Vulkan FALSO (las llamadas se cuentan) y la memoria del
 // juego en el estado real: lectura limpia que siempre falla (region marcada GPU), MALLA-NATIVA vacia (sin_malla del log

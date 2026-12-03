@@ -3215,6 +3215,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				RnEnvio::Descartar(rn);
 				rn = nullptr;
 			}
+			// (F3b, KYTY_RN_PREPASO) Lo mismo para la profundidad previa (DepthPrePass).
+			if (rn != nullptr && rn_nueva && RnPrepaso::g_puntos_n.load(std::memory_order_relaxed) != 0 &&
+			    !m_renderer.GetRenderExecutor().RnPrepasoAntes(CurrentBuffer(), packet)) {
+				RnEnvio::Descartar(rn);
+				rn = nullptr;
+			}
 			if (rn != nullptr) {
 				if (!RnEnvio::Enviar(rn)) {
 					m_rn_lista                = rn;
@@ -3227,6 +3233,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				m_rn_lista = nullptr;
 				if (RnSombras::g_puntos_n.load(std::memory_order_relaxed) != 0)
 					m_renderer.GetRenderExecutor().RnSombrasDespues(CurrentBuffer(), packet); // (F2b)
+				if (RnPrepaso::g_puntos_n.load(std::memory_order_relaxed) != 0)
+					m_renderer.GetRenderExecutor().RnPrepasoDespues(CurrentBuffer(), packet); // (F3b)
 				cursor.offset_dw += rn_dw;
 				execution.m_made_progress = true;
 				continue;

@@ -19,6 +19,7 @@
 #include "port2.h" // (port2, KYTY_PORT2)
 #include "native/native-render.h" // (f5, KYTY_NATIVE_RENDER)
 #include "native/g1-probe.h" // (g1)
+#include "native/rn/rn-prepaso.h" // (RENDER-NATIVO F3a: registro de copias de camara)
 
 #include <algorithm>
 #include <array>
@@ -303,6 +304,9 @@ void KYTY_SYSV_ABI LinearCopyHook(uint64_t* context, uint64_t dst, int32_t dst_d
 	// (audit1) KYTY_DS_WRITE_AUDIT counts the copy; without KYTY_DS_LINEAR_COPY_HOOK the game's function then runs as
 	// it is: nothing announced, none of this hook's counters moved.
 	if (DemonsSoulsWriteAudit::On()) DemonsSoulsWriteAudit::OnLinearCopy(dst, dst_dwords, src, src_dwords);
+	// (RENDER-NATIVO F3a, KYTY_RN_PREPASO; native/rn/rn-prepaso.h) destino -> origen de las copias de camara (0x720..0x1000
+	// B): la DCB de DepthPrePass no copia su camara (lo hace 0xa00eb0 en la de la vista). Apagado: una carga relajada.
+	if (dst_dwords > 0) RnPrepaso::NotaCopia(dst, src, static_cast<uint64_t>(dst_dwords) * 4u);
 	if (H::Mode() == 0) {
 		g_linear_copy_original(context, dst, dst_dwords, src, src_dwords);
 		return;
