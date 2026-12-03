@@ -1033,21 +1033,59 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	// (cull-nativo, KYTY_CULL_NATIVO_VERIFICAR=1; apagado: una lectura de un bool) El cull del XPR calculado en la CPU sin
 	// GPU (solo con entradas que la GPU no escribio), para compararlo con el de la GPU cuando el juego lo lee.
 	if (CullNativo::Verificar() && Spec::Current() == nullptr) {
-		const auto& cr = sh_ctx.GetCs();
+		const auto&     cr = sh_ctx.GetCs();
+		const uint32_t* sg = cr.cs_user_sgpr.value;
 		if (CullNativo::EsCull(cr.cs_regs.data_addr)) {
-			const uint32_t* sg = cr.cs_user_sgpr.value;
 			ShaderTextureResource hiz;
 			std::memcpy(hiz.fields, sg, 32);
 			uint32_t probe[4] {};
 			CullNativo::NotaHiz(hiz.Base40(), hiz.Base40() != 0 &&
 			                                      !Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(hiz.Base40(), probe, sizeof(probe)));
-			CullNativo::AlTraducir(cr.cs_regs.data_addr, sg, cr.cs_regs.user_sgpr, cr.cs_regs.num_thread_x, thread_group_x,
-			                       thread_group_y, thread_group_z, indirect_args, [](uint64_t at, void* out, uint64_t bytes) {
-				                       return Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(at, out, bytes);
-			                       },
-			                       [](uint64_t at, void* out, uint64_t bytes) {
-				                       return Libs::LibKernel::Memory::TryReadBackingToHost(at, out, bytes);
-			                       });
+		}
+		// (v8) Todos los dispatches: el cull (muestreado) y el LOD (reconocido por sus salidas; antes solo se llamaba
+		// para el cull y el LOD no llegaba nunca aqui).
+		CullNativo::AlTraducir(
+		    cr.cs_regs.data_addr, sg, cr.cs_regs.user_sgpr, cr.cs_regs.num_thread_x, thread_group_x, thread_group_y, thread_group_z,
+		    indirect_args, [](uint64_t at, void* out, uint64_t bytes) { return Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(at, out, bytes); },
+		    [](uint64_t at, void* out, uint64_t bytes) { return Libs::LibKernel::Memory::TryReadBackingToHost(at, out, bytes); },
+		    [](uint64_t at) { return ShaderHashAt(at); });
+		uint64_t                 v_addr = 0, v_hash = 0;
+		std::array<uint32_t, 14> v_sg {};
+		if (CullNativo::TomarVolcado(&v_addr, &v_hash, &v_sg)) {
+			// Una vez por programa: codigo (comprobado con el hash), user data y entradas del dispatch.
+			const auto bytes = [](uint64_t at, uint32_t n) {
+				std::vector<uint32_t> v(n / 4u);
+				if (at < 0x10000 || n == 0 || !Libs::LibKernel::Memory::TryReadBackingToHost(at, v.data(), n)) v.clear();
+				return v;
+			};
+			const auto lineas = [&](const char* que, const std::vector<uint32_t>& v) {
+				for (size_t i = 0; i < v.size(); i += 8) {
+					std::string l;
+					for (size_t j = i; j < std::min(v.size(), i + 8); ++j) l += fmt::format(" {:08x}", v[j]);
+					std::printf("[cull-nativo] LOD %016llx %s +0x%04zx:%s\n", static_cast<unsigned long long>(v_hash), que, i * 4, l.c_str());
+				}
+			};
+			ShaderMappedData md {};
+			const bool       hay = ShaderLookupMappedData(v_addr, &md) && md.code_size_bytes != 0 && md.code_size_bytes <= 65536 &&
+			                 md.code_size_bytes % 4 == 0;
+			const auto codigo = hay ? bytes(v_addr, md.code_size_bytes) : std::vector<uint32_t> {};
+			const uint64_t xxh = codigo.empty() ? 0 : XXH3_64bits(codigo.data(), codigo.size() * 4u);
+			std::printf("[cull-nativo] LOD %016llx: programa 0x%llx, codigo %u bytes, xxh3 %016llx (%s)\n", static_cast<unsigned long long>(v_hash),
+			            static_cast<unsigned long long>(v_addr), hay ? md.code_size_bytes : 0u, static_cast<unsigned long long>(xxh),
+			            codigo.empty() ? "sin codigo legible" : xxh == v_hash ? "= hash" : "hash declarado por el juego, no xxh3");
+			lineas("codigo", codigo);
+			lineas("user data s0..s13", std::vector<uint32_t>(v_sg.begin(), v_sg.end()));
+			const uint64_t tabla = (v_sg[12] | (uint64_t {v_sg[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+			const auto     t     = bytes(tabla, 32);
+			lineas("tabla s12 (V# CB, V# global)", t);
+			if (t.size() == 8) {
+				const auto base = [&](size_t i) { return (t[i] | (uint64_t {t[i + 1]} << 32u)) & 0xFFFFFFFFFFFFull; };
+				lineas("CB 40 B", bytes(base(0), 40));
+				lineas("global 768 B", bytes(base(4), 768));
+			}
+			const auto a = (v_sg[0] | (uint64_t {v_sg[1]} << 32u)) & 0xFFFFFFFFFFFFull;
+			lineas("A instancia 0 (64 B)", bytes(a, 64));
+			std::fflush(stdout);
 		}
 	}
 	// (w11, KYTY_NATIVO_VGEO) (w20) Every compute dispatch tries the table way FIRST, before the normal path's prologue
