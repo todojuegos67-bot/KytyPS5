@@ -263,6 +263,7 @@ struct HizCpu {
 	uint32_t           ancho_mip[16] {}, alto_mip[16] {}, fila[16] {}; // fila = floats por fila del nivel
 	float              vista_proy[16] {};
 	uint64_t           numero = 0, address = 0;
+	int64_t            t_copia = 0; // (hiz-cpu 2) hora del ENVIO (hilo del juego) del cull que pidio la copia: su fotograma
 	std::vector<float> datos;
 };
 struct HizCaptura {
@@ -270,6 +271,7 @@ struct HizCaptura {
 	std::array<std::shared_ptr<HizCpu>, 4> anillo {};
 	std::atomic<const HizCpu*>         actual {nullptr};
 	std::array<float, 16>              vp_pedido {};
+	int64_t                            t_pedido = 0; // (hiz-cpu 2)
 	uint64_t                           copias = 0;
 	int64_t                            ultimo_pedido = 0;
 	int                                volcados = 0, culls_volcados = 0;
@@ -308,10 +310,95 @@ inline std::atomic<int>*     g_slot_hiz_cpu = nullptr;
 [[nodiscard]] inline float HizCpuMargen() noexcept {
 	static const float v = [] {
 		const char* e = std::getenv("KYTY_CULL_HIZ_CPU_MARGEN");
-		const float f = e != nullptr ? static_cast<float>(std::atof(e)) / 100.0f : 0.05f;
-		return f >= 0.0f ? f : 0.05f;
+		const float f = e != nullptr ? static_cast<float>(std::atof(e)) / 100.0f : 0.10f; // (hiz-cpu 2: 10 %, antes 5)
+		return f >= 0.0f ? f : 0.10f;
 	}();
 	return v;
+}
+
+// ===== (hiz-cpu 2, log 20261203-221021-391: 5 FALTAN tras ~10 s con 44,8 % quitado) =====
+// CAUSA: la matriz del CB +288 es vista-proyeccion x MUNDO DEL OBJETO (los trozos son datos fijos de la malla: cajas en
+// espacio del objeto). vista_proy de la copia era la del objeto que pidio la copia y se usaba con las cajas de TODOS los
+// objetos: la "reproyeccion a N-1" era basura (sin proteccion contra el movimiento de la camara ni de objetos), y la copia
+// puede tener varios fotogramas (se pide al traducir, el cull nativo se calcula al enviar, por delante del render).
+// AHORA: en el envio (hilo del juego) se apunta, por objeto (bufer de trozos) y vista (CB +12), la matriz de cada
+// fotograma con su hora y la HiZ que usa (T# s0..s1); la copia guarda la hora de envio del cull que la pidio. Para el
+// objeto Y se usa SU PROPIA matriz del fotograma de la copia (hora a <= 4 ms de la de la copia, misma HiZ): rectangulo
+// union de esa (donde esta Y en la HiZ copiada, aunque Y o la camara se movieran) y la actual. Sin esa matriz, HiZ
+// distinta o copia de mas de KYTY_CULL_HIZ_CPU_EDAD ms (34 por defecto: 2 fotogramas) respecto al envio actual de Y ->
+// visible. Margen 10 % (antes 5).
+struct MatHist {
+	int64_t  t[6] {};
+	uint64_t hiz[6] {};
+	float    m[6][16] {};
+	uint32_t n = 0;
+};
+inline std::mutex& g_mat_m  = *new std::mutex;
+inline auto&       g_mat    = *new std::unordered_map<uint64_t, MatHist>;
+inline std::atomic<uint64_t> g_hz_sin_mat {0}, g_hz_vieja {0}, g_hz_otra {0};
+[[nodiscard]] inline int64_t RelojNs() noexcept {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+[[nodiscard]] inline uint64_t ClaveMat(uint64_t objeto, uint32_t vista) noexcept { return objeto ^ (uint64_t {vista & 7u} << 56u); }
+[[nodiscard]] inline uint64_t HizBase(const uint32_t* sgpr) noexcept {
+	return ((sgpr[0] | (uint64_t {sgpr[1]} << 32u)) & 0xFFFFFFFFFFull) << 8u;
+}
+[[nodiscard]] inline int64_t HizCpuEdadNs() noexcept {
+	static const int64_t v = [] {
+		const char* e = std::getenv("KYTY_CULL_HIZ_CPU_EDAD");
+		return static_cast<int64_t>((e != nullptr ? std::atof(e) : 34.0) * 1e6);
+	}();
+	return v;
+}
+// Envio (hilo del juego), cada cull principal: su matriz, vista, HiZ y hora. `crudo(at, out, n)`.
+template <typename Crudo>
+inline void NotaMatriz(const uint32_t* sgpr, Crudo&& crudo) {
+	const uint64_t ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+	uint32_t       t8[32] {};
+	if (ta < 0x10000 || !crudo(ta, t8, sizeof(t8))) return;
+	const uint64_t objeto = (t8[4] | (uint64_t {t8[5]} << 32u)) & 0xFFFFFFFFFFFFull; // t[1] (trozos)
+	const uint64_t cb_at  = (t8[28] | (uint64_t {t8[29]} << 32u)) & 0xFFFFFFFFFFFFull; // t[7] (CB)
+	uint32_t       vista = 0;
+	float          m[16];
+	if (objeto < 0x10000 || cb_at < 0x10000 || !crudo(cb_at + 12, &vista, 4) || !crudo(cb_at + 288, m, 64)) return;
+	const int64_t   ahora = RelojNs();
+	std::lock_guard lock(g_mat_m);
+	if (g_mat.size() > 65536) g_mat.clear();
+	auto&          h = g_mat[ClaveMat(objeto, vista)];
+	const uint32_t i = h.n++ % 6u;
+	h.t[i] = ahora, h.hiz[i] = HizBase(sgpr);
+	std::memcpy(h.m[i], m, 64);
+}
+// Para el calculo de Y: su matriz en el fotograma de la copia (en `out`); false = no se puede (visible).
+[[nodiscard]] inline bool MatrizCopia(const HizCpu& h, uint64_t objeto, uint32_t vista, uint64_t hiz_y, float* out) {
+	if (h.t_copia == 0 || hiz_y != h.address) {
+		g_hz_otra.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	std::lock_guard lock(g_mat_m);
+	const auto      it = g_mat.find(ClaveMat(objeto, vista));
+	if (it == g_mat.end()) {
+		g_hz_sin_mat.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	const MatHist& mh = it->second;
+	int64_t        nuevo = 0, mejor = INT64_MAX;
+	int            k = -1;
+	for (uint32_t i = 0; i < std::min<uint32_t>(mh.n, 6u); ++i) {
+		nuevo         = std::max(nuevo, mh.t[i]);
+		const int64_t d = mh.t[i] > h.t_copia ? mh.t[i] - h.t_copia : h.t_copia - mh.t[i];
+		if (mh.hiz[i] == h.address && d < mejor) mejor = d, k = static_cast<int>(i);
+	}
+	if (nuevo - h.t_copia > HizCpuEdadNs()) {
+		g_hz_vieja.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	if (k < 0 || mejor > 4'000'000) {
+		g_hz_sin_mat.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	std::memcpy(out, mh.m[k], 64);
+	return true;
 }
 // Proyecta las 8 esquinas con `m`: false si alguna W <= 0 o NaN (visible).
 inline bool Rect(const float* m, float a0, float a1, float a2, float a3, float b0, float b1, float b2, float b3, float c0, float c1,
@@ -330,12 +417,12 @@ inline bool Rect(const float* m, float a0, float a1, float a2, float a3, float b
 	return true;
 }
 // true = la caja queda CLARAMENTE detras de la HiZ (se puede quitar). `m` = matriz del CB (N), `cb_w/cb_h` = CB +272/+276.
-inline bool Ocluido(const HizCpu& h, const float* m, float cb_w, float cb_h, float a0, float a1, float a2, float a3, float b0,
+inline bool Ocluido(const HizCpu& h, const float* m, const float* m_copia, float cb_w, float cb_h, float a0, float a1, float a2, float a3, float b0,
                     float b1, float b2, float b3, float c0, float c1, float c2, float c3) {
 	if (cb_w != static_cast<float>(h.ancho) || cb_h != static_cast<float>(h.alto)) return false; // (CB +272/+276 son floats: v_mul_f32)
 	float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f, zmax = -1e30f;
 	if (!Rect(m, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, x0, y0, x1, y1, zmax)) return false;
-	if (!Rect(h.vista_proy, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, x0, y0, x1, y1, zmax)) return false;
+	if (!Rect(m_copia, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, x0, y0, x1, y1, zmax)) return false;
 	x0 = std::clamp(x0, 0.0f, 1.0f), x1 = std::clamp(x1, 0.0f, 1.0f), y0 = std::clamp(y0, 0.0f, 1.0f), y1 = std::clamp(y1, 0.0f, 1.0f);
 	const float lado = std::max((x1 - x0) * static_cast<float>(h.ancho), (y1 - y0) * static_cast<float>(h.alto));
 	uint32_t    k    = lado > 1.0f ? static_cast<uint32_t>(std::ceil(std::log2(lado))) : 0u;
@@ -451,6 +538,8 @@ template <typename Leer, typename Crudo>
 	bool     fr      = false;
 	uint64_t ult_idx = ~uint64_t {0};
 	const HizCpu* hz = superconjunto ? nullptr : HizCpuUsable(); // (hiz-cpu)
+	float         m_copia[16]; // (hiz-cpu 2) la matriz de ESTE objeto en el fotograma de la copia
+	if (hz != nullptr && !MatrizCopia(*hz, tro.Base(), cb[3], HizBase(sgpr), m_copia)) hz = nullptr;
 	if (hz != nullptr) r->ocl.assign(grupos, 0);
 	uint32_t l0 = 0, l1 = 0, fundido = 0, valor = 0;
 	for (uint32_t i = 0; i < trozos; ++i) {
@@ -514,7 +603,7 @@ template <typename Leer, typename Crudo>
 		bool           vis = true; // sin HiZ: visible
 		if (hiz && hz != nullptr) { // (hiz-cpu) la oclusion, conservadora
 			g_hiz_cpu_probados.fetch_add(1, std::memory_order_relaxed);
-			if (Ocluido(*hz, m, F(cb[68]), F(cb[69]), a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3)) {
+			if (Ocluido(*hz, m, m_copia, F(cb[68]), F(cb[69]), a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3)) {
 				vis = false;
 				r->ocl[w] |= bit;
 				g_hiz_cpu_quitados.fetch_add(1, std::memory_order_relaxed);
@@ -1790,6 +1879,7 @@ inline void HizPorDispatch(const uint32_t* sgpr, Pedir&& pedir, Recoger&& recoge
 		h->alto  = h->alto_mip[0];
 		std::lock_guard lock(g_hizc.m);
 		std::memcpy(h->vista_proy, g_hizc.vp_pedido.data(), 64);
+		h->t_copia = g_hizc.t_pedido;
 		h->numero = ++g_hizc.copias;
 		g_hizc.anillo[h->numero % 4] = h;
 		g_hizc.actual.store(h.get(), std::memory_order_release);
@@ -1835,10 +1925,22 @@ inline void HizPorDispatch(const uint32_t* sgpr, Pedir&& pedir, Recoger&& recoge
 	const uint64_t        ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
 	std::array<Vs, 8>     t {};
 	if (ta < 0x10000 || !crudo(ta, t.data(), sizeof(t)) || t[7].Base() < 0x10000 || !crudo(t[7].Base() + 288, vp.data(), 64)) return;
+	// (hiz-cpu 2) Hora de envio de ESTE cull (su fotograma): la entrada del historial de su objeto con la MISMA matriz que
+	// lee ahora la GPU (el arena del CB se reutiliza: la direccion sola podria ser de otro fotograma). Sin ella, t = 0 y la
+	// copia no se usa para quitar nada.
+	int64_t  t_env = 0;
+	uint32_t vista = 0;
+	if (crudo(t[7].Base() + 12, &vista, 4)) {
+		std::lock_guard lm(g_mat_m);
+		if (const auto it = g_mat.find(ClaveMat(t[1].Base(), vista)); it != g_mat.end())
+			for (uint32_t i = 0; i < std::min<uint32_t>(it->second.n, 6u); ++i)
+				if (std::memcmp(it->second.m[i], vp.data(), 64) == 0 && it->second.hiz[i] == base) t_env = std::max(t_env, it->second.t[i]);
+	}
 	if (pedir(base)) {
 		g_hizc.pedidas.fetch_add(1, std::memory_order_relaxed);
 		std::lock_guard lock(g_hizc.m);
 		g_hizc.vp_pedido = vp;
+		g_hizc.t_pedido  = t_env;
 	} else {
 		g_hizc.rechazadas.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -1992,6 +2094,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					// Lo de siempre (LOD a la cola, muestra de verificacion, registros), aqui.
 					const int64_t ta0 = AhoraNs();
 					AlTraducir(pgm, ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, hash0);
+					if (cull && !casc && HizCpuActivo()) NotaMatriz(ud, crudo); // (hiz-cpu 2) matriz por objeto y fotograma
 					g_env.ns_trad.fetch_add(static_cast<uint64_t>(AhoraNs() - ta0), std::memory_order_relaxed);
 					MarcarVisto(ta);
 					if ((cull || casc) && VentanaNativa() && !g_pisado.load(std::memory_order_relaxed)) {
@@ -2557,6 +2660,11 @@ inline void Informe(uint64_t frames) {
 		            CullHiz_Obtener() != nullptr ? "disponible" : "NO disponible (sin copia: todo como antes)", static_cast<unsigned long long>(hp),
 		            static_cast<unsigned long long>(hq), hp ? 100.0 * static_cast<double>(hq) / static_cast<double>(hp) : 0.0,
 		            static_cast<unsigned long long>(g_hiz_cpu_faltan.load(std::memory_order_relaxed)));
+		std::printf("[cull-hiz-cpu] dispatches sin quitar nada: sin matriz del objeto en el fotograma de la copia %llu, copia vieja (> %.0f ms) %llu, "
+		            "otra HiZ / copia sin hora %llu | margen %.0f %%\n",
+		            static_cast<unsigned long long>(g_hz_sin_mat.exchange(0)), static_cast<double>(HizCpuEdadNs()) / 1e6,
+		            static_cast<unsigned long long>(g_hz_vieja.exchange(0)), static_cast<unsigned long long>(g_hz_otra.exchange(0)),
+		            100.0 * HizCpuMargen());
 	}
 	std::fflush(stdout);
 }
