@@ -18,6 +18,7 @@
 #include "gpu_blit_shaders/gpu_ds_sombras_spv.h"
 #include "gpu_blit_shaders/gpu_ds_sombras_skin_spv.h"
 #include "gpu_blit_shaders/gpu_ds_sombras_cmp_spv.h"
+#include "gpu_blit_shaders/gpu_rn_sombras_spv.h" // (RENDER-NATIVO: los VS instanciados reales de las sombras)
 
 namespace Libs::Graphics {
 namespace {
@@ -54,6 +55,7 @@ struct DsNatState {
 	vk::PipelineLayout      draw_layout = nullptr, cmp_layout = nullptr;
 	vk::Pipeline            draw_pipeline = nullptr, cmp_pipeline = nullptr;
 	vk::Pipeline            draw_pipeline_skin = nullptr; // (gpu_ds_sombras_skin.vert: draws con NatDraw::vs == 1)
+	vk::Pipeline            draw_pipeline_inst = nullptr; // (RENDER-NATIVO, gpu_rn_sombras.vert: VS instanciados e4c165.., 616745.., 9c5f1f..)
 	vk::Sampler             sampler = nullptr;
 	VkBuffer                cam = VK_NULL_HANDLE, res = VK_NULL_HANDLE;
 	VmaAllocation           cam_mem = nullptr, res_mem = nullptr;
@@ -315,6 +317,15 @@ bool DsNatInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
 		const vk::Result made_skin = made == vk::Result::eSuccess
 		                                 ? g.device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &s.draw_pipeline_skin)
 		                                 : made;
+		// (RENDER-NATIVO) El mismo estado con gpu_rn_sombras.vert (mismo layout: UBO de camara + 64 bytes = 3 filas).
+		const vk::ShaderModule vs_inst = DsNatModule(g, GPU_RN_SOMBRAS_SPV, std::size(GPU_RN_SOMBRAS_SPV));
+		vk::Result made_inst = vk::Result::eErrorInitializationFailed;
+		if (vs_inst && made_skin == vk::Result::eSuccess) {
+			stage.module = vs_inst;
+			made_inst    = g.device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &s.draw_pipeline_inst);
+		}
+		if (vs_inst) g.device.destroyShaderModule(vs_inst, nullptr);
+		if (made_inst != vk::Result::eSuccess) s.draw_pipeline_inst = nullptr; // (sin el: solo el VS de 121 dwords)
 		g.device.destroyShaderModule(vs, nullptr);
 		g.device.destroyShaderModule(vs_skin, nullptr);
 		if (made != vk::Result::eSuccess || made_skin != vk::Result::eSuccess) return false;
@@ -1940,6 +1951,7 @@ bool RnsInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
 	auto& V  = RnSombras::g_vk;
 	V.pipeline.store(reinterpret_cast<uint64_t>(static_cast<VkPipeline>(g_ds_nat.draw_pipeline)), std::memory_order_relaxed);
 	V.layout.store(reinterpret_cast<uint64_t>(static_cast<VkPipelineLayout>(g_ds_nat.draw_layout)), std::memory_order_relaxed);
+	V.pipeline_inst.store(reinterpret_cast<uint64_t>(static_cast<VkPipeline>(g_ds_nat.draw_pipeline_inst)), std::memory_order_relaxed);
 	for (uint32_t c = 0; c < 4; ++c)
 		V.a_view[c].store(reinterpret_cast<uint64_t>(static_cast<VkImageView>(R.a[c].view)), std::memory_order_relaxed);
 	V.ancho.store(extent.width, std::memory_order_relaxed);
