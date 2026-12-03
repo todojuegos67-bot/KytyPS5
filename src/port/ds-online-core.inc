@@ -855,6 +855,24 @@ struct Server {
 		for (char c: name) if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-')) valid = false;
 		if (!valid) { out.Set("ok", J::Bool(false)); out.Set("error", J::Str("nombre (1-16 letras/numeros/_/-) y contrasena obligatorios")); *status = 400; return out; }
 		const J* acc = psn.accounts.Get(name);
+		if (path == "/cuenta/cambiar") { // (cuenta-clave) {name, password (the current one), nueva}: the current one checked first
+			const std::string nueva = p.Get("nueva") ? p.Get("nueva")->AsStr() : "";
+			if (nueva.empty() || nueva.size() > 63) { out.Set("ok", J::Bool(false)); out.Set("error", J::Str("la contrasena nueva no es valida (1-63 caracteres)")); *status = 400; return out; }
+			if (acc == nullptr || PassHash(acc->Get("salt")->AsStr(), pw) != acc->Get("hash")->AsStr()) {
+				Ev("cambio de contrasena FALLIDO: cuenta " + name + (acc == nullptr ? " (no existe)" : " (contrasena actual incorrecta)") + ", IP " + MaskIp(cur_client));
+				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("nombre o contrasena actual incorrectos")); *status = 401; return out;
+			}
+			J a = *acc; // accountId, levels and the rest kept: only salt and hash new
+			const std::string salt = Uuid();
+			a.Set("salt", J::Str(salt));
+			a.Set("hash", J::Str(PassHash(salt, nueva)));
+			psn.accounts.Set(name, a);
+			SavePsn();
+			chat_auth.erase(name); // the old password no longer passes the cached check (chat, invocar)
+			Ev("contrasena cambiada: cuenta " + name + ", IP " + MaskIp(cur_client));
+			out.Set("ok", J::Bool(true)); out.Set("cambiada", J::Bool(true));
+			return out;
+		}
 		if (path == "/cuenta/registro") {
 			if (acc != nullptr) { out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese nombre ya existe")); *status = 409; return out; }
 			J a = J::Obj();
