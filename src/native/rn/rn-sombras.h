@@ -27,6 +27,7 @@
 // falta), nunca como error; en =2 impide sustituir esa instancia.
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <x86intrin.h>
 
 namespace RenderNativo {
@@ -49,6 +50,9 @@ void OnAbort(uint32_t cap);
 struct Vk {
 	std::atomic<uint64_t> pipeline {0}, layout {0}; // (VkPipeline / VkPipelineLayout de gpu_ds_sombras.vert, DsNatInit)
 	std::atomic<uint64_t> pipeline_inst {0};        // (gpu_rn_sombras.vert: los VS instanciados reales, mismo layout)
+	// (F2c) gpu_rn_sombras_uv.vert + gpu_rn_sombras_ps.frag: los PS que descartan. Su propio layout: UBO de camara (VS+FS),
+	// ruido (1) y alfa (2) como combined image sampler empujados, 112 bytes de empuje (VS+FS); UV en el enlace 1 (vec2 float).
+	std::atomic<uint64_t> pipeline_frag {0}, layout_frag {0};
 	std::atomic<uint64_t> a_view[4] {};             // (VERIFICAR: la imagen propia de cada cascada)
 	std::atomic<uint32_t> ancho {0}, alto {0};
 };
@@ -107,6 +111,7 @@ struct Punto {
 	std::atomic<uint64_t> key {0}; // 0 libre, 1 ocupado
 	uint32_t              cascada = 0, tipo = 0, draws = 0;
 	uint64_t              tsc = 0; // (uno que nunca llego -DCB no recorrido- se reutiliza pasado ~1 s)
+	uint64_t              tex[4] {}; // (F2c) las texturas de g_tex que usa su lista (bit por entrada)
 };
 constexpr uint32_t PuntosN = 64;
 inline Punto       g_puntos[PuntosN];
@@ -114,7 +119,7 @@ inline std::atomic<uint32_t> g_puntos_n {0};
 [[nodiscard]] inline uint32_t PuntoSlot(uint64_t a) {
 	return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 58u);
 }
-inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, uint32_t draws) {
+inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, uint32_t draws, const uint64_t* tex = nullptr) {
 	const auto a = reinterpret_cast<uint64_t>(paquete);
 	for (uint32_t k = 0, i = PuntoSlot(a); k < 8; ++k, i = (i + 1) & (PuntosN - 1)) {
 		uint64_t libre = 0;
@@ -126,6 +131,7 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 		}
 		g_puntos[i].cascada = cascada, g_puntos[i].tipo = tipo, g_puntos[i].draws = draws;
 		g_puntos[i].tsc = __rdtsc();
+		for (int k = 0; k < 4; ++k) g_puntos[i].tex[k] = tex != nullptr ? tex[k] : 0;
 		if (!viejo) g_puntos_n.fetch_add(1, std::memory_order_relaxed);
 		g_puntos[i].key.store(a, std::memory_order_release);
 		return true;
@@ -133,13 +139,16 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 	return false;
 }
 // (hilo de render) El punto de `paquete`; `quitar`: se libera.
-[[nodiscard]] inline bool Mirar(const uint32_t* paquete, bool quitar, uint32_t* cascada, uint32_t* tipo, uint32_t* draws) {
+[[nodiscard]] inline bool Mirar(const uint32_t* paquete, bool quitar, uint32_t* cascada, uint32_t* tipo, uint32_t* draws,
+                                uint64_t* tex = nullptr) {
 	if (g_puntos_n.load(std::memory_order_relaxed) == 0) return false;
 	const auto a = reinterpret_cast<uint64_t>(paquete);
 	for (uint32_t k = 0, i = PuntoSlot(a); k < 8; ++k, i = (i + 1) & (PuntosN - 1)) {
 		auto& p = g_puntos[i];
 		if (p.key.load(std::memory_order_acquire) != a) continue;
 		*cascada = p.cascada, *tipo = p.tipo, *draws = p.draws;
+		if (tex != nullptr)
+			for (int k = 0; k < 4; ++k) tex[k] = p.tex[k];
 		if (quitar) {
 			g_puntos_n.fetch_sub(1, std::memory_order_relaxed);
 			p.key.store(0, std::memory_order_release);
@@ -147,6 +156,53 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 		return true;
 	}
 	return false;
+}
+
+// ---- (F2c) texturas de los PS que descartan: T# + S# -> VkImageView + VkSampler ----
+// El hilo del juego pide (BuscarTex: si no esta lista, la deja PEDIDA y ese draw se omite: cobertura en VERIFICAR); el
+// hilo de render la resuelve con la cache de texturas del emulador (dsSombrasNativas.inc RnsTexturas: ResolveTexture +
+// FindTexture + SamplerCache, como un draw) y la publica. Antes de ejecutar una lista, el hilo de render vuelve a
+// resolver las suyas (Punto::tex): si la vista ya no es la grabada, la lista se descarta; si es, Transit a lectura.
+struct Tex {
+	std::atomic<uint64_t> clave {0}; // 0 libre, 1 reservandose; si no, hash(T#, S#) | 2
+	uint32_t              t[8] {}, s[4] {};
+	std::atomic<uint32_t> estado {0}; // 0 nada, 1 pedida, 2 lista, 3 no se puede (nula, formato, ...)
+	std::atomic<uint64_t> vista {0}, muestreador {0};
+};
+constexpr uint32_t   TexN = 256;
+inline Tex           g_tex[TexN];
+inline std::atomic<uint32_t> g_tex_pedidas {0};
+[[nodiscard]] inline uint64_t TexClave(const uint32_t t[8], const uint32_t s[4]) {
+	uint64_t h = 0xcbf29ce484222325ull;
+	for (int i = 0; i < 8; ++i) h = (h ^ t[i]) * 0x100000001b3ull;
+	for (int i = 0; i < 4; ++i) h = (h ^ s[i]) * 0x100000001b3ull;
+	return h | 2u;
+}
+// (hilo del juego) La entrada de (T#, S#) si esta lista (vista, muestreador); -1 si no (queda pedida) o no se puede.
+[[nodiscard]] inline int BuscarTex(const uint32_t t[8], const uint32_t s[4], uint64_t& vista, uint64_t& mu) {
+	const uint64_t k = TexClave(t, s);
+	for (uint32_t n = 0, i = static_cast<uint32_t>(k >> 56u); n < 16; ++n, i = (i + 1) & (TexN - 1)) {
+		Tex&     e = g_tex[i];
+		uint64_t c = e.clave.load(std::memory_order_acquire);
+		if (c == 0) {
+			if (!e.clave.compare_exchange_strong(c, 1, std::memory_order_acquire)) {
+				if (c != k) continue;
+			} else {
+				std::memcpy(e.t, t, sizeof(e.t));
+				std::memcpy(e.s, s, sizeof(e.s));
+				e.estado.store(1, std::memory_order_relaxed);
+				e.clave.store(k, std::memory_order_release);
+				g_tex_pedidas.fetch_add(1, std::memory_order_release);
+				return -1;
+			}
+		}
+		if (c != k || std::memcmp(e.t, t, sizeof(e.t)) != 0 || std::memcmp(e.s, s, sizeof(e.s)) != 0) continue;
+		if (e.estado.load(std::memory_order_acquire) != 2) return -1;
+		vista = e.vista.load(std::memory_order_relaxed);
+		mu    = e.muestreador.load(std::memory_order_relaxed);
+		return static_cast<int>(i);
+	}
+	return -1;
 }
 
 // ---- MALLA-NATIVA: el VkBuffer de un bloque ya preparado (dsSombrasNativas.inc: Buffer::Handle) ----
@@ -158,6 +214,9 @@ enum Cuenta : uint32_t {
 	CSustituibles, CTramos, CGrabNs,
 	CSubidas,     // (12-03) mallas sin MALLA-NATIVA subidas al anillo del hilo (indices + vertices usados)
 	CSubidaBytes,
+	CFrag,        // (F2c) draws grabados con gpu_rn_sombras_ps.frag (PS que descarta)
+	CSinTextura,  // (F2c) draws omitidos: su textura aun no la resolvio el hilo de render (o no se puede)
+	CSinUv,       // (F2c) draws omitidos: la UV en un formato que no se sabe leer
 	Cuentas
 };
 inline std::atomic<uint64_t> g_c[4][Cuentas] {};
