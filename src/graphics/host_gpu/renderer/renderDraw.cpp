@@ -103,6 +103,7 @@
 #include <vector>
 #include <xxhash.h>
 #include "native/rn/rn-fases.h" // (render-nativo F6e: fases por dispatch en TableDispatch, solo medida)
+#include "local/ab-interruptores.h" // (render-nativo F6g: KYTY_BLOQUES_JUNTOS_AB)
 
 // (arranque-ligero 2) pipelineCache.cpp: the graphics pipelines made before play.
 extern std::atomic<uint64_t> g_kyty_ligero_precreados;
