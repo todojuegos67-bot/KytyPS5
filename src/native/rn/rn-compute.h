@@ -26,6 +26,7 @@
 // Las rutas especiales del emulador (copia lineal 0x912e60, borrados por compute, cull XPR cs_f133d4a008c3259d) no se
 // tocan: aqui solo se mira el paquete en el recorrido, antes del ejecutor de compute (renderCompute.cpp).
 // Linea "[render-nativo] <pase> compute:" cada 5 s (la escribe el hilo de render que verifica).
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -234,16 +235,17 @@ inline void ReportCs() {
 
 // Hilo de render (graphicsRun.cpp, en el recorrido, antes de ejecutar el paquete): VERIFICAR el dispatch `packet`
 // contra el estado del emulador. `ud` = los 16 user data de compute del emulador; `dispatch_base` = base de SET_BASE.
-inline void VerifyDispatch(const uint32_t* packet, uint32_t len, uint64_t cs_addr, const uint32_t* ud, uint32_t nt_x,
-                           uint32_t nt_y, uint32_t nt_z, uint64_t dispatch_base) {
+// Devuelve lo de LookupCs (0: el dispatch no es de un pase capturado).
+inline int VerifyDispatch(const uint32_t* packet, uint32_t len, uint64_t cs_addr, const uint32_t* ud, uint32_t nt_x,
+                          uint32_t nt_y, uint32_t nt_z, uint64_t dispatch_base) {
 	RecCs     r;
 	const int got = LookupCs(packet, len, r);
-	if (got == 0) return;
+	if (got == 0) return 0;
 	const uint32_t pass = r.pass < MaxPasses ? r.pass : 0;
 	if (got == 2 || got == 3) {
 		g_cs_c[pass][got == 2 ? DPerdidos : DViejos].fetch_add(1, std::memory_order_relaxed);
 		ReportCs();
-		return;
+		return got;
 	}
 	bool       diff = false;
 	const auto cmp  = [&](CsField f, uint64_t want, uint64_t have, uint32_t slot = 0) {
@@ -275,6 +277,130 @@ inline void VerifyDispatch(const uint32_t* packet, uint32_t len, uint64_t cs_add
 	g_cs_c[pass][DVerif].fetch_add(1, std::memory_order_relaxed);
 	g_cs_c[pass][diff ? DDistintos : DIguales].fetch_add(1, std::memory_order_relaxed);
 	ReportCs();
+	return got;
+}
+
+// ---- (F6c) CENSO de los dispatches FUERA de los pases capturados (hilo de render; con KYTY_RENDER_NATIVO y solo en
+// las ventanas de captura). Para saber QUE son los ~770 dispatches/fotograma de la cola de compute 7 que [f5] pone
+// "fuera" de todo ambito (1,87 ms/fot, log 20261203-092534-604) antes de hacer nada nativo con ellos: por programa CS y
+// cola (grafica / compute), dispatches por fotograma, grupos, indirectos, si tiene forma de COPIA LINEAL (cs_memset32:
+// 0x912e60 en la DCB, ya anunciada y hecha por el gancho KYTY_DS_LINEAR_COPY_HOOK; 0x914e10 en la ACB, sin anuncio:
+// pasa por DispatchDirect) y us del manejador del paquete en el hilo de render. Linea "[render-nativo] fuera" cada 5 s.
+struct CensoE {
+	std::atomic<uint64_t> key {0}; // cs | cola << 63
+	std::atomic<uint64_t> n {0}, grupos {0}, indir {0}, ciclos {0}, medidos {0};
+	std::atomic<uint32_t> copia_si {0}, copia_no {0};
+	uint64_t              prev_n = 0, prev_ciclos = 0, prev_medidos = 0, prev_grupos = 0, prev_indir = 0;
+};
+constexpr uint32_t           CensoN = 512;
+inline CensoE                g_censo[CensoN];
+inline std::atomic<uint64_t> g_censo_lleno {0};
+inline thread_local CensoE*  t_censo_e      = nullptr; // (el dispatch del paquete t_censo_paquete, para su tiempo)
+inline thread_local const uint32_t* t_censo_paquete = nullptr;
+inline std::atomic<uint64_t> g_censo_fot0 {0}, g_censo_fot {0};
+
+[[nodiscard]] inline CensoE* CensoBuscar(uint64_t key) {
+	uint32_t i = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ull) >> 55u) & (CensoN - 1u);
+	for (uint32_t k = 0; k < 32; ++k, i = (i + 1u) & (CensoN - 1u)) {
+		uint64_t v = g_censo[i].key.load(std::memory_order_relaxed);
+		if (v == key) return &g_censo[i];
+		if (v == 0 && g_censo[i].key.compare_exchange_strong(v, key, std::memory_order_relaxed)) return &g_censo[i];
+		if (v == key) return &g_censo[i];
+	}
+	g_censo_lleno.fetch_add(1, std::memory_order_relaxed);
+	return nullptr;
+}
+// `es_copia`: se llama solo para las primeras pruebas de cada programa (devuelve si tiene forma de copia lineal).
+template <class EsCopia>
+inline void CensoFuera(const uint32_t* packet, uint64_t cs, bool cola_compute, uint32_t frame, EsCopia&& es_copia) {
+	if (!Capturing()) return;
+	g_censo_fot.store(frame, std::memory_order_relaxed);
+	uint64_t f0 = g_censo_fot0.load(std::memory_order_relaxed);
+	if (f0 == 0) g_censo_fot0.compare_exchange_strong(f0, frame, std::memory_order_relaxed);
+	CensoE* e = CensoBuscar((cs & 0x7fffffffffffffffull) | (cola_compute ? 1ull << 63u : 0ull));
+	if (e == nullptr) return;
+	e->n.fetch_add(1, std::memory_order_relaxed);
+	const uint32_t op = (packet[0] >> 8u) & 0xffu;
+	if (op == P::IT_DISPATCH_INDIRECT) {
+		e->indir.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		e->grupos.fetch_add(uint64_t {packet[1]} * packet[2] * packet[3], std::memory_order_relaxed);
+		if (e->copia_si.load(std::memory_order_relaxed) + e->copia_no.load(std::memory_order_relaxed) < 8)
+			(es_copia() ? e->copia_si : e->copia_no).fetch_add(1, std::memory_order_relaxed);
+	}
+	t_censo_e       = e;
+	t_censo_paquete = packet;
+}
+// Tiempo del manejador del paquete (graphicsRun, alrededor de handler()).
+inline void CensoTiempo(const uint32_t* packet, uint64_t ciclos) {
+	if (t_censo_e != nullptr && t_censo_paquete == packet) {
+		t_censo_e->ciclos.fetch_add(ciclos, std::memory_order_relaxed);
+		t_censo_e->medidos.fetch_add(1, std::memory_order_relaxed);
+	}
+	t_censo_e       = nullptr;
+	t_censo_paquete = nullptr;
+}
+inline std::atomic<uint64_t> g_censo_last_ms {0};
+inline void ReportCenso() {
+	const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+	                                               std::chrono::steady_clock::now().time_since_epoch())
+	                                               .count());
+	uint64_t last = g_censo_last_ms.load(std::memory_order_relaxed);
+	if (last == 0) {
+		g_censo_last_ms.compare_exchange_strong(last, now, std::memory_order_relaxed);
+		return;
+	}
+	if (now - last < 5000 || !g_censo_last_ms.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+	static double tsc_per_us = [] {
+		const auto     t0 = std::chrono::steady_clock::now();
+		const uint64_t c0 = __rdtsc();
+		while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(20)) {}
+		return static_cast<double>(__rdtsc() - c0) / 20000.0;
+	}();
+	const uint64_t f1   = g_censo_fot.load(std::memory_order_relaxed);
+	const uint64_t f0   = g_censo_fot0.exchange(f1, std::memory_order_relaxed);
+	const double   fots = f1 > f0 ? static_cast<double>(f1 - f0) : 0.0;
+	if (fots <= 0.0) return;
+	struct Fila {
+		CensoE*  e;
+		uint64_t n, ciclos, medidos, grupos, indir;
+	};
+	Fila     filas[CensoN];
+	uint32_t nf    = 0;
+	uint64_t tot_n[2] {}, tot_c[2] {}, cop_n[2] {}, cop_c[2] {};
+	for (auto& e: g_censo) {
+		if (e.key.load(std::memory_order_relaxed) == 0) continue;
+		const uint64_t n = e.n.load(std::memory_order_relaxed), c = e.ciclos.load(std::memory_order_relaxed),
+		               m = e.medidos.load(std::memory_order_relaxed), g = e.grupos.load(std::memory_order_relaxed),
+		               ind = e.indir.load(std::memory_order_relaxed);
+		Fila f {&e, n - e.prev_n, c - e.prev_ciclos, m - e.prev_medidos, g - e.prev_grupos, ind - e.prev_indir};
+		e.prev_n = n, e.prev_ciclos = c, e.prev_medidos = m, e.prev_grupos = g, e.prev_indir = ind;
+		if (f.n == 0) continue;
+		const uint32_t q = (e.key.load(std::memory_order_relaxed) >> 63u) != 0 ? 1u : 0u;
+		tot_n[q] += f.n, tot_c[q] += f.ciclos;
+		if (e.copia_si.load(std::memory_order_relaxed) > e.copia_no.load(std::memory_order_relaxed)) cop_n[q] += f.n, cop_c[q] += f.ciclos;
+		filas[nf++] = f;
+	}
+	std::sort(filas, filas + nf, [](const Fila& a, const Fila& b) { return a.ciclos > b.ciclos; });
+	const auto ms = [&](uint64_t c) { return static_cast<double>(c) / tsc_per_us / 1000.0 / fots; };
+	std::printf("[render-nativo] fuera (dispatches sin pase capturado, %.0f fot): cola grafica %.1f/fot %.3f ms/fot (copia lineal "
+	            "%.1f/fot %.3f ms) | cola compute %.1f/fot %.3f ms/fot (copia lineal %.1f/fot %.3f ms) | programas %u, "
+	            "tabla llena %llu\n",
+	            fots, static_cast<double>(tot_n[0]) / fots, ms(tot_c[0]), static_cast<double>(cop_n[0]) / fots, ms(cop_c[0]),
+	            static_cast<double>(tot_n[1]) / fots, ms(tot_c[1]), static_cast<double>(cop_n[1]) / fots, ms(cop_c[1]), nf,
+	            static_cast<unsigned long long>(g_censo_lleno.load(std::memory_order_relaxed)));
+	for (uint32_t i = 0; i < nf && i < 14; ++i) {
+		const auto&    f   = filas[i];
+		const uint64_t key = f.e->key.load(std::memory_order_relaxed);
+		std::printf("[render-nativo] fuera  cs 0x%llx %s: %.1f/fot (indirectos %.1f), grupos/dispatch %.1f, %.3f ms/fot "
+		            "(%.2f us/dispatch), copia lineal %s\n",
+		            static_cast<unsigned long long>(key & 0x7fffffffffffffffull), (key >> 63u) != 0 ? "compute" : "grafica",
+		            static_cast<double>(f.n) / fots, static_cast<double>(f.indir) / fots,
+		            f.n > f.indir ? static_cast<double>(f.grupos) / static_cast<double>(f.n - f.indir) : 0.0, ms(f.ciclos),
+		            f.medidos ? static_cast<double>(f.ciclos) / tsc_per_us / static_cast<double>(f.medidos) : 0.0,
+		            f.e->copia_si.load(std::memory_order_relaxed) > f.e->copia_no.load(std::memory_order_relaxed) ? "SI" : "no");
+	}
+	std::fflush(stdout);
 }
 
 } // namespace RenderNativo
