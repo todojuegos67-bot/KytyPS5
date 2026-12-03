@@ -1043,6 +1043,27 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			uint32_t probe[4] {};
 			CullNativo::NotaHiz(hiz.Base40(), hiz.Base40() != 0 &&
 			                                      !Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(hiz.Base40(), probe, sizeof(probe)));
+			// (HiZ en la CPU, paso A; KYTY_CULL_NATIVO_HIZ_AB) Copia de la HiZ a memoria propia, sin esperar, y volcado.
+			if (CullNativo::HizActiva()) {
+				CullNativo::HizPorDispatch(
+				    sg,
+				    [&](uint64_t a) {
+					    RenderLockGuard hl(m_context.GetMutex());
+					    return m_context.GetTextureCache().CopiaHostPedir(a);
+				    },
+				    [&](std::vector<uint8_t>& v, uint64_t& a, std::vector<std::array<uint64_t, 5>>& mips) {
+					    RenderLockGuard                         hl(m_context.GetMutex());
+					    std::vector<TextureCache::CopiaHostMip> m;
+					    if (!m_context.GetTextureCache().CopiaHostRecoger(v, a, m)) return false;
+					    mips.clear();
+					    for (const auto& x: m) mips.push_back({x.mip, x.ancho, x.alto, x.fila, x.offset});
+					    return true;
+				    },
+				    [](uint64_t at, void* out, uint64_t n) { return Libs::LibKernel::Memory::TryReadBackingToHost(at, out, n); });
+				CullNativo::HizVolcarCull(sg, thread_group_x, [](uint64_t at, void* out, uint64_t n) {
+					return Libs::LibKernel::Memory::TryReadBackingToHost(at, out, n);
+				});
+			}
 		}
 		// (v8) Todos los dispatches: el cull (muestreado) y el LOD (reconocido por sus salidas; antes solo se llamaba
 		// para el cull y el LOD no llegaba nunca aqui).

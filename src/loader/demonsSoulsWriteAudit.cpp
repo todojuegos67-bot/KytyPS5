@@ -2186,6 +2186,11 @@ uint32_t SettleChunkBitsFix(uint64_t bits_at, uint64_t mask2_at, uint64_t bytes,
 		CullNativo::Informe(Copia1::g_frames.load(std::memory_order_relaxed));
 	}
 	CullNativo::NotaAsentado(bits_at, (flags & Libs::LibKernel::Memory::RaizSettleReadback) != 0, us); // (paso 2)
+	if (CullNativo::EsVolcado(bits_at) && bytes <= 8192) { // (HiZ: volcado de los bits de la GPU de un cull volcado)
+		thread_local std::array<uint8_t, 8192> vb {};
+		if (!Libs::LibKernel::Memory::ReadFaults(bits_at, bytes) && Common::GuardedCopy(vb.data(), reinterpret_cast<const void*>(bits_at), bytes) == 0)
+			CullNativo::HizVolcarBits(bits_at, vb.data(), bytes);
+	}
 	if (mask2_at == 0 && CullNativo::EsNativa(bits_at)) // (paso 2c) lo escrito por la CPU, intacto tras el asentado?
 		CullNativo::ComprobarNativa(bits_at, bytes, [](uint64_t at, void* out, uint64_t n) {
 			return !Libs::LibKernel::Memory::ReadFaults(at, n) && Common::GuardedCopy(out, reinterpret_cast<const void*>(at), n) == 0;
