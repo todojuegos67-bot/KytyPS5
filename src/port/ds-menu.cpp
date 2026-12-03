@@ -11029,6 +11029,7 @@ namespace VozUi { void ToggleMic(); bool ToggleMute(const std::string& name); co
 #include "port/ds-invocar.inc" // (invocar1) KYTY_INVOCAR=1: F3 summon list and the Sí/No notice
 #include "port/ds-voz-ui.inc"  // (voz1) chat de voz: (voz2) the microphone's mute, the indicator, the F3 row, settings
 #include "port/ds-bossrush.inc" // (bossrush1) KYTY_BOSSRUSH: Boss Rush (off by default)
+#include "port/ds-pvp.inc"      // (pvp1) F3 > Sala PVP: the host against everybody (after ds-bossrush: its warp)
 
 namespace Multiplayer {
 namespace On = Port::Online;

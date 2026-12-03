@@ -9,6 +9,15 @@
 // invite, Supr cancel your invitation, Esc/F3 close. Notice: Left/Right + Enter, or S / N (pad: D-pad + A).
 // (mando1) Pad: START + X (Cross / A) opens / closes the list; D-pad / left stick choose, X accept, Triangle (Y)
 // withdraw, Circle (B) close.
+namespace Pvp { // (pvp1) ds-pvp.inc (included after ds-bossrush.inc)
+size_t      RowCount();
+std::string RowText(size_t i);
+bool        RowFull(size_t i);
+void        Choose(size_t i);
+void        OnState(const Port::Online::InvokeState::Pvp& st, const std::string& me);
+bool        Showing();
+void        Draw(float width, float height);
+} // namespace Pvp
 namespace Invocar {
 namespace On = Port::Online;
 
@@ -756,7 +765,7 @@ bool CupShowing() { // (ronda1)
 	std::lock_guard lock(g_m);
 	return g_cup_on || !g_cups.empty();
 }
-bool Visible() { return Enabled() && (g_panel.load() || Prompting() || Joining() || CupShowing() || Regalo::Showing()); }
+bool Visible() { return Enabled() && (g_panel.load() || Prompting() || Joining() || CupShowing() || Regalo::Showing() || Pvp::Showing()); }
 
 // (ronda1) The cup: gold, drawn (bowl, handles, stem, base, a star), with a glow behind.
 void DrawCup(ImDrawList* dl, ImVec2 c, float s, float glow) {
@@ -879,6 +888,7 @@ void Start() {
 						::Port::Ping::SetPeers(pi);
 					}
 					if (!st.dest.empty()) g_dest = st.dest; // (invocar11)
+					Pvp::OnState(st.pvp, name); // (pvp1)
 					for (const auto& c: st.cups) { // (ronda1)
 						std::string names;
 						for (const auto& n: c.winners) names += (names.empty() ? "" : ", ") + n;
@@ -1048,13 +1058,19 @@ void StickRest(SDL_JoystickID which) {
 	}
 }
 
+// (pvp1) The rows of players (or, in the Sala PVP tab, of salas) the list shows. g_m held.
+size_t ListCount() { return g_mode.load() == 2 ? Pvp::RowCount() : g_online.size(); }
 // The list's action keys, keyboard and pad alike (g_m held). dir: -1 up, +1 down; 'e' Enter / X; 'd' Supr; 'c' close.
 void ListKey(int dir, char act) {
 	const int lr   = LeaveRow() != 0 ? 1 : 0;
-	const int n    = static_cast<int>(g_online.size());
+	const int n    = static_cast<int>(ListCount());
 	const int rows = n + lr + 3 + (BossRush::Enabled() ? 1 : 0); // (voz1) + the "Micro" row; (voz-vol) + the two volume rows; (bossrush3) + the "Boss Rush" row, last
 	if (dir != 0) g_sel = rows > 0 ? (g_sel + rows + dir) % rows : 0;
-	if (act == 'm' && g_sel - lr >= 0 && g_sel - lr < n) VozUi::ToggleMute(g_online[static_cast<size_t>(g_sel - lr)]); // (voz1)
+	if (act == 'e' && g_mode.load() == 2 && g_sel - lr >= 0 && g_sel - lr < n) { // (pvp1) the Sala PVP tab's rows
+		Pvp::Choose(static_cast<size_t>(g_sel - lr));
+		return;
+	}
+	if (act == 'm' && g_mode.load() != 2 && g_sel - lr >= 0 && g_sel - lr < n) VozUi::ToggleMute(g_online[static_cast<size_t>(g_sel - lr)]); // (voz1)
 	if (act == 'e') {
 		if (g_sel == lr + n) { // (voz2) my microphone Silenciado <-> Activo (saved in settings.ini)
 			VozUi::ToggleMic();
@@ -1083,13 +1099,13 @@ void ListKey(int dir, char act) {
 // BossRush::OnEvent (before ours) opens its panel.
 bool BossRowSelected() {
 	std::lock_guard lock(g_m);
-	return BossRush::Enabled() && g_panel.load() && g_inbox.empty() && g_sel == (LeaveRow() != 0 ? 1 : 0) + static_cast<int>(g_online.size()) + 3;
+	return BossRush::Enabled() && g_panel.load() && g_inbox.empty() && g_sel == (LeaveRow() != 0 ? 1 : 0) + static_cast<int>(ListCount()) + 3;
 }
 
 // (voz-vol) Left / Right (D-pad left / right) on the "Volumen del juego" / "Volumen de las voces" rows (under Micro):
 // that volume -/+ 10 %. true: done (elsewhere Left / Right still change the tab). g_m held.
 bool VolumeKey(int dir) {
-	const int micro = (LeaveRow() != 0 ? 1 : 0) + static_cast<int>(g_online.size());
+	const int micro = (LeaveRow() != 0 ? 1 : 0) + static_cast<int>(ListCount());
 	if (g_sel == micro + 1) VozUi::StepGameVolume(dir);
 	else if (g_sel == micro + 2) VozUi::StepVoiceVolume(dir);
 	else return false;
@@ -1137,7 +1153,7 @@ bool OnEvent(const SDL_Event& e) {
 			case SDLK_m: ListKey(0, 'm'); break; // (voz1) mute / unmute the chosen player
 			case SDLK_LEFT:
 			case SDLK_RIGHT:
-				if (!VolumeKey(k == SDLK_LEFT ? -1 : 1)) g_mode = g_mode.load() ^ 1; // (duelo1) the tab; (voz-vol) a volume row: its volume
+				if (!VolumeKey(k == SDLK_LEFT ? -1 : 1)) g_mode = (g_mode.load() + (k == SDLK_LEFT ? 2 : 1)) % 3, g_sel = 0; // (duelo1) the tab; (voz-vol) a volume row: its volume
 				break;
 			case SDLK_ESCAPE: ListKey(0, 'c'); break;
 			default: return false;
@@ -1217,7 +1233,7 @@ bool OnEvent(const SDL_Event& e) {
 				if (VolumeKey(b == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? -1 : 1)) break;
 				[[fallthrough]];
 			case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
-			case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: g_mode = g_mode.load() ^ 1; break; // (duelo1) the tab
+			case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: g_mode = (g_mode.load() + (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER || b == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? 2 : 1)) % 3, g_sel = 0; break; // (duelo1) the tab; (pvp1) three
 			case SDL_CONTROLLER_BUTTON_X: ListKey(0, 'm'); break; // (voz1) Square: mute / unmute the chosen player
 			default: return false;
 		}
@@ -1415,6 +1431,7 @@ ImU32 PingColor(float level, float alpha) {
 }
 
 void Draw(float width, float height) {
+	if (Enabled()) Pvp::Draw(width, height); // (pvp1) the round's counter and its final screen
 	if (Enabled()) { // (ronda1, regalo1) the round's cup: 6.5 s (souls-ui: DrawRoundEnd; no sound)
 		std::lock_guard lock(g_m);
 		const auto now = std::chrono::steady_clock::now();
@@ -1614,7 +1631,8 @@ void Draw(float width, float height) {
 	// (Cooperativo: a pale soul light, Invasión: a red one); rows on candle-lit plates when chosen; each player's state as
 	// a small glowing soul; the help under a rule.
 	const float w = std::round(700 * unit), row = std::round(42 * unit); // (nivel1) 520 -> 680: the points on the right
-	const size_t n  = g_online.size();
+	const size_t n  = ListCount(); // (pvp1) players, or the Sala PVP rows
+	const bool   pvp_tab = g_mode.load() == 2;
 	const int    lv = LeaveRow(); // (salir1) 1 guest, 2 host: a top row to leave / end the session
 	const size_t lr = lv != 0 ? 1 : 0;
 	// (ayuda1) The help under the list: keyboard and pad on lines of their own (and the server's error first), each
@@ -1632,7 +1650,7 @@ void Draw(float width, float height) {
 	};
 	if (InTutorial()) add_help(I18n::T(kTutorialText), bs * 0.9f, IM_COL32(240, 150, 120, 255)); // (tutorial1)
 	if (!g_error.empty()) add_help(g_error, bs * 0.9f, IM_COL32(240, 150, 120, 255));
-	if (g_sel - static_cast<int>(lr) >= 0 && g_sel - static_cast<int>(lr) < static_cast<int>(n)) { // (ping1) the chosen player's ping, in full
+	if (!pvp_tab && g_sel - static_cast<int>(lr) >= 0 && g_sel - static_cast<int>(lr) < static_cast<int>(n)) { // (ping1) the chosen player's ping, in full
 		const std::string&       who = g_online[static_cast<size_t>(g_sel - static_cast<int>(lr))];
 		const ::Port::Ping::Stat ps  = ::Port::Ping::Get(who);
 		std::string              t   = std::string(I18n::T("Ping con ")) + who + ": ";
@@ -1646,7 +1664,11 @@ void Draw(float width, float height) {
 		add_help(I18n::T("Teclado: Supr retirar la invitación · Esc / F3 cerrar"), bs * 0.8f, dim);
 		add_help(I18n::T("Mando: Triángulo (Y) retirar la invitación · Círculo (B) cerrar"), bs * 0.8f, dim);
 	} else {
-		add_help(g_mode.load() == 1 ? I18n::T("Intro / Cruz (A): desafiar a duelo · Izquierda / Derecha, L1 / R1: pestaña")
+		if (pvp_tab) { // (pvp1)
+			add_help(I18n::T("Sala PVP: el anfitrión contra todos, hasta 6 jugadores, escenario al azar. Ronda de 5 minutos: gana quien más bajas haga."), bs * 0.8f, dim);
+			add_help(I18n::T("Premio del ganador: 200 almas y un objeto que se multiplica x2 con cada baja (máximo x16)."), bs * 0.8f, gold);
+		}
+		add_help(pvp_tab ? I18n::T("Intro / Cruz (A): crear una sala o pedir entrar · Izquierda / Derecha, L1 / R1: pestaña") : g_mode.load() == 1 ? I18n::T("Intro / Cruz (A): desafiar a duelo · Izquierda / Derecha, L1 / R1: pestaña")
 		                            : I18n::T("Intro / Cruz (A): invitar · Izquierda / Derecha, L1 / R1: pestaña"), bs * 0.82f, gold);
 		add_help(I18n::T("Teclado: Arriba / Abajo elegir · Intro aceptar · Esc / F3 cerrar"), bs * 0.8f, dim);
 		add_help(I18n::T("Mando: START + Cruz (A) abrir / cerrar · Cruz (A) aceptar · Círculo (B) cerrar"), bs * 0.8f, dim);
@@ -1682,9 +1704,9 @@ void Draw(float width, float height) {
 	DsStyle::DiamondRule(dl, p0.x + pad, p1.x - pad, y, a * 0.85f, unit);
 	y += 14 * unit;
 	{ // (duelo1) the tabs: Cooperativo / Invasion (Left / Right, pad L1 / R1 or D-pad)
-		const char* names[2] = {I18n::T("Cooperativo"), I18n::T("Invasión")};
+		const char* names[3] = {I18n::T("Cooperativo"), I18n::T("Invasión"), I18n::T("Sala PVP")}; // (pvp1) the third tab
 		float       x        = p0.x + pad;
-		for (int k = 0; k < 2; k++) {
+		for (int k = 0; k < 3; k++) {
 			const bool         on  = g_mode.load() == k;
 			const float        hot = Ease01("invocar-tab", k, on);
 			const std::string  nm  = SoulsUi::Caps(names[k]);
@@ -1692,7 +1714,7 @@ void Draw(float width, float height) {
 			const float        ns  = std::round(19 * unit), ntr = std::round(ns * 0.12f);
 			const float        nw  = SoulsUi::Heading(nullptr, nf, ns, {0, 0}, nm, 1, ntr);
 			const ImVec2       t0 {x, y}, t1 {x + nw + 64 * unit, y + tab_h - 6 * unit};
-			const DsStyle::Rgb hue = k == 1 ? DsStyle::Rgb {214, 70, 54} : DsStyle::kSoul;
+			const DsStyle::Rgb hue = k == 1 ? DsStyle::Rgb {214, 70, 54} : k == 2 ? DsStyle::kGoldHi : DsStyle::kSoul;
 			DsStyle::CandlePlate(dl, t0, t1, 0.0f, hot, a, tm, unit);
 			dl->AddRectFilledMultiColor(t0, t1, DsStyle::C(hue, 0), DsStyle::C(hue, 0), DsStyle::C(hue, a * 0.16f * hot), DsStyle::C(hue, a * 0.16f * hot));
 			const ImVec2 sc {t0.x + 20 * unit, (t0.y + t1.y) * 0.5f};
@@ -1736,6 +1758,17 @@ void Draw(float width, float height) {
 	for (size_t k = 0; k < n; k++) {
 		const bool  sel = static_cast<int>(k + lr) == g_sel;
 		const float hot = plate(static_cast<int>(k + lr), sel);
+		if (pvp_tab) { // (pvp1) a sala: two crossed blades (red for the salas, gold for mine / create)
+			const ImVec2       c {p0.x + pad + 8 * unit, y + bs * 0.6f};
+			const DsStyle::Rgb hue = k == 0 ? DsStyle::kGoldHi : Pvp::RowFull(k) ? DsStyle::kBoneDim : DsStyle::Rgb {214, 70, 54};
+			for (int g = 3; g >= 1; g--) dl->AddCircleFilled(c, 4.0f * unit * (0.8f + 0.5f * g), DsStyle::C(hue, a * 0.05f * (0.7f + 0.3f * DsStyle::Breath(tm, 2.0f, k * 1.3f))), 16);
+			dl->AddLine({c.x - 6 * unit, c.y + 6 * unit}, {c.x + 6 * unit, c.y - 6 * unit}, DsStyle::C(hue, a), 2 * unit);
+			dl->AddLine({c.x - 6 * unit, c.y - 6 * unit}, {c.x + 6 * unit, c.y + 6 * unit}, DsStyle::C(hue, a), 2 * unit);
+			const std::string t = Pvp::RowText(k);
+			SoulsUi::Ink(dl, SoulsUi::TextFor(t), bs, {p0.x + pad + 26 * unit, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), t);
+			y += row;
+			continue;
+		}
 		// the player's state: a small soul, glowing (green: in the game now)
 		const ImVec2 c {p0.x + pad + 8 * unit, y + bs * 0.6f};
 		for (int g = 3; g >= 1; g--) dl->AddCircleFilled(c, 4.0f * unit * (0.8f + 0.5f * g), DsStyle::C({120, 230, 140}, a * 0.06f * (0.7f + 0.3f * DsStyle::Breath(tm, 2.0f, k * 1.3f))), 16);
