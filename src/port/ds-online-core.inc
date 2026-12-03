@@ -1176,6 +1176,7 @@ struct Server {
 		std::vector<std::string>    rojos;    // names, in order of arrival
 		std::set<std::string>       fuera;    // reds dead or gone
 		std::map<std::string, int>  bajas;
+		std::map<std::string, int>  racha, mejor; // (pvp2) kills in a row without dying, and the best of the round
 		std::vector<std::string>    traer;    // red accountIds for the host's emulator (delivered once)
 	};
 	struct ZonaPvp { int area, sect, spawn; const char* nombre; };
@@ -1192,7 +1193,7 @@ struct Server {
 			if (std::find(s.rojos.begin(), s.rojos.end(), name) != s.rojos.end() && s.fuera.count(name) == 0) return &s;
 		return nullptr;
 	}
-	static int PvpCantidad(int bajas) { return 1 << std::clamp(bajas, 0, 4); } // x2 per kill, at most 16
+	static int PvpCantidad(int racha) { return 1 << std::clamp(racha, 0, 4); } // (pvp2) x2 per kill IN A ROW (best streak), at most 16
 	static int PvpObjeto(int bajas) { return 1000 + std::clamp(bajas, 0, 3); }  // Crescent / Half / Late / Full Moon Grass
 	static const char* PvpObjetoNombre(int bajas) {
 		static const char* n[4] = {"Hierba de la luna creciente", "Hierba de la media luna", "Hierba de la luna decreciente", "Hierba de la luna llena"};
@@ -1227,7 +1228,8 @@ struct Server {
 			e.Set("almas", J::Int(gan ? 200 : 0));
 			e.Set("objeto", J::Int(gan ? PvpObjeto(b) : 0));
 			e.Set("objeto_nombre", J::Str(gan ? PvpObjetoNombre(b) : ""));
-			e.Set("cantidad", J::Int(gan ? PvpCantidad(b) : 0));
+			e.Set("cantidad", J::Int(gan ? PvpCantidad(s.mejor[n]) : 0));
+			e.Set("racha", J::Int(s.mejor[n])); // (pvp2) the client builds the rest of the prize from bajas + racha (ds-pvp.inc kPremios)
 			clas.Push(e);
 			res += (res.empty() ? "" : ", ") + n + " " + std::to_string(b) + (gan ? " (GANA)" : "");
 		}
@@ -1276,7 +1278,8 @@ struct Server {
 			m.Set("restante", J::Int(s->t_inicio != 0 ? static_cast<long long>(std::max(0.0, kPvpDuracion - (now - s->t_inicio))) : static_cast<long long>(kPvpDuracion)));
 			m.Set("vivos", J::Int(vivos)); m.Set("total", J::Int(1 + static_cast<long long>(s->rojos.size()))); m.Set("max", J::Int(kPvpMaxRojos + 1));
 			const int b = s->bajas[name];
-			m.Set("bajas", J::Int(b)); m.Set("cantidad", J::Int(PvpCantidad(b))); m.Set("objeto_nombre", J::Str(PvpObjetoNombre(b)));
+			m.Set("bajas", J::Int(b)); m.Set("cantidad", J::Int(PvpCantidad(s->mejor[name])));
+			m.Set("racha", J::Int(s->racha[name])); m.Set("mejor", J::Int(s->mejor[name])); // (pvp2) m.Set("objeto_nombre", J::Str(PvpObjetoNombre(b)));
 			if (s->host == name && !s->traer.empty()) {
 				J t = J::Arr();
 				for (const auto& a: s->traer) t.Push(J::Str(a));
@@ -1369,12 +1372,17 @@ struct Server {
 		const double now = Now();
 		if (s->host == name) {
 			s->host_muerto = true;
-			for (const auto& n: s->rojos) if (s->fuera.count(n) == 0) s->bajas[n]++;
+			for (const auto& n: s->rojos)
+				if (s->fuera.count(n) == 0) s->bajas[n]++, s->racha[n]++, s->mejor[n] = std::max(s->mejor[n], s->racha[n]);
+			s->racha[name] = 0;
 			Log("[pvp] cae el anfitrion " + name + ": una baja para cada rojo en pie");
 			PvpFin(name, "el anfitrion ha caido");
 		} else {
 			s->fuera.insert(name);
 			s->bajas[s->host]++;
+			s->racha[s->host]++;
+			s->mejor[s->host] = std::max(s->mejor[s->host], s->racha[s->host]);
+			s->racha[name] = 0;
 			s->t_ultima = now;
 			Log("[pvp] cae " + name + ": baja para " + s->host + " (" + std::to_string(s->bajas[s->host]) + ")");
 		}
