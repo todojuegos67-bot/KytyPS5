@@ -31,6 +31,8 @@ bool              g_ab      = false;
 	const char* v  = std::getenv("KYTY_RN_SOMBRAS");
 	const char* ab = std::getenv("KYTY_CONVAR_AB");
 	int         m  = (v != nullptr && (v[0] == '1' || v[0] == '2')) ? v[0] - '0' : 0;
+	// (12-03) KYTY_RN_SOMBRAS_SUSTITUIR=1: modo 2 (SUSTITUIR en las cascadas validadas; las demas VERIFICAR)
+	if (const char* sv = std::getenv("KYTY_RN_SOMBRAS_SUSTITUIR"); sv != nullptr && sv[0] == '1' && (m != 0 || (ab != nullptr && std::strstr(ab, "KYTY_RN_SOMBRAS_AB") != nullptr))) m = 2;
 	g_ab           = ab != nullptr && std::strstr(ab, "KYTY_RN_SOMBRAS_AB") != nullptr;
 	if (m == 0 && g_ab) m = 1;
 	int esperado = -1;
@@ -169,7 +171,10 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 	e.cascada = c;
 	Suma(c, CInstancias);
 	if (g_apagada[c].load(std::memory_order_relaxed)) return Suma(c, CApagadas); // (imagen distinta: ni lista ni GPU)
-	e.sustituir = Modo() == 2 && g_proven[c].load(std::memory_order_acquire);
+	// (12-03) Sustituida, pero 1 de cada 16 instancias sigue VERIFICANDO: un error la devuelve a la emulada (g_proven = false).
+	static std::atomic<uint32_t> n_sus[4] {};
+	e.sustituir = Modo() == 2 && g_proven[c].load(std::memory_order_acquire) &&
+	              (n_sus[c].fetch_add(1, std::memory_order_relaxed) & 15u) != 0;
 	if (!e.sustituir) {
 		// VERIFICAR: un punto vacio al inicio del ambito (el hilo de render prepara ahi la imagen propia A[c]).
 		RnEnvio::Lista* l0 = RnEnvio::Abrir(nombre);
@@ -497,6 +502,20 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		e.l_inicio = nullptr;
 	}
 	RnEnvio::Lista* l      = e.lista;
+	// (12-03) La lista usa el pool de la ranura del hilo que la ABRIO (RnEnvio::Abrir -> MiRanura: un pool por hilo y
+	// fotograma, no compartible entre hilos). OnOpen y OnClose los llama render-nativo desde AgcCbReleaseMem (agc.cpp: el
+	// hilo que escribe el RELEASE_MEM de inicio / fin del ambito); si el ambito se cierra en OTRO hilo, la lista se cambia
+	// aqui por una nueva de ESTE hilo (su pool) antes de subir ni grabar nada; la vieja (vacia) se descarta.
+	if (l != nullptr && (l->ran == nullptr || l->ran->hilo != std::this_thread::get_id())) {
+		Suma(c, COtroHilo);
+		RnEnvio::Descartar(l);
+		l       = RnEnvio::Abrir("RenderShadowCascade (cerrada en otro hilo)");
+		e.lista = nullptr;
+		if (l == nullptr) {
+			e.activo = false;
+			return Suma(c, CSinLista);
+		}
+	}
 	e.lista                = nullptr;
 	e.activo               = false;
 	// (12-03, log 20261203-205912-171) Lo que cuesta AL HILO DEL JUEGO es solo esto (grabar al cerrar); el ambito entero
@@ -701,7 +720,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	// (12-03, crash 470bfb676 en RnEnvio::Comandos <- OnClose, escritura en nulo+0x35d0 dentro del driver) El pool de la lista
 	// es el de la ranura del hilo que la ABRIO (OnOpen); si el ambito se cierra en OTRO hilo del juego, grabar aqui usaria
 	// ese pool a la vez que su dueno (los pools no admiten dos hilos: el driver se rompe). Tampoco sin pool valido.
-	if (l->ran == nullptr || l->ran->hilo != std::this_thread::get_id()) return descartar(COtroHilo);
+	// (sin pool valido en la ranura de este hilo -vkCreateCommandPool fallo en MiRanura, que no mira el VkResult-: no se graba)
+	if (l->ran == nullptr || l->ran->hilo != std::this_thread::get_id()) return descartar(CSinLista);
 	if (l->idx >= RnEnvio::K || l->ran->f[l->idx].pool == VK_NULL_HANDLE) return descartar(CSinLista);
 	VkCommandBuffer cb = RnEnvio::Comandos(l);
 	if (cb == VK_NULL_HANDLE) return descartar(CSinLista);

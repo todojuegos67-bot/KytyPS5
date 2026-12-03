@@ -2107,7 +2107,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		const bool ok = r[2] == 0 && uint64_t {r[0]} * 1000u >= p.pixels * 999u;
 		R.ok_run[c]   = ok ? R.ok_run[c] + 1 : 0;
 		if (!ok && RnSombras::g_proven[c].load(std::memory_order_relaxed)) RnSombras::g_proven[c].store(false);
-		if (R.ok_run[c] >= 30 && !RnSombras::g_proven[c].load(std::memory_order_relaxed)) RnSombras::g_proven[c].store(true);
+		// (12-03) 8 comparaciones seguidas (antes 30); un error en una comparacion de control la devuelve a la emulada.
+		if (R.ok_run[c] >= 8 && !RnSombras::g_proven[c].load(std::memory_order_relaxed)) RnSombras::g_proven[c].store(true);
 		p.busy = false;
 	}
 	const auto now = std::chrono::steady_clock::now();
