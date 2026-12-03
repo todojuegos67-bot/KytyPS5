@@ -106,6 +106,9 @@ private:
 		// (envio2, KYTY_ENVIO2) A compute one handed to the ACB thread, committed when the GPU thread takes it again.
 		bool envio2_handed = false;
 		bool envio3_cont   = false; // (envio3: the one handed is a continuation, after a wait)
+		// (par-render, KYTY_PAR_RENDER / KYTY_SPECULATE=4) Pushed to the parallel translation at Enqueue (with the A/B, only
+		// in its B windows); one not pushed is translated the normal way.
+		bool par_pushed = false;
 	};
 
 	void              Enqueue(Submission submission);

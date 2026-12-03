@@ -1,6 +1,7 @@
 #include "graphics/guest_gpu/speculation.h"
 #include "local/buffercache-par.h" // (buffercache-par, KYTY_BC_PAR)
 #include "local/live-census.h" // (par3-medida)
+#include "local/par-render.h"  // (par-render: DCB en vuelo, parte empujada)
 #include "local/techo.h"       // (par3-medida)
 
 #include "common/assert.h"
@@ -330,6 +331,7 @@ void Speculation::Push(const Job& job) {
 				translator->thread = std::thread([this, worker = translator.get()] { AheadRun(*worker); });
 		m_jobs.push_back({job});
 		m_jobs.back().pushed_ns = NowNs();
+		ParRender::g_inflight.fetch_add(1, std::memory_order_acq_rel); // (par-render)
 	}
 	m_ahead_wake.notify_all();
 }
@@ -344,11 +346,13 @@ void Speculation::Done(uint64_t serial, const CommandProcessor& cp) {
 				Retire(std::move(record));
 			}
 		m_jobs.pop_front();
+		ParRender::g_inflight.fetch_sub(1, std::memory_order_acq_rel); // (par-render)
 	}
 	m_done_serial = serial;
 	if (!m_done_state) m_done_state = std::make_unique<CommandProcessor>(m_renderer, 0);
 	m_done_state->CopyStateFrom(cp, false);
-	m_ahead_wake.notify_all();
+	// (par-render: with nothing pushed - an A window - the workers have nothing to do; they resync when one comes, Push.)
+	if (!m_jobs.empty()) m_ahead_wake.notify_all();
 }
 
 void Speculation::ResyncStatePass() {
@@ -1272,9 +1276,14 @@ void Speculation::Report() {
 		counts.clear();
 	};
 	const auto frame  = m_renderer.FrameNumber();
-	const auto frames = static_cast<double>(std::max<uint64_t>(frame - m_report_frame, 1));
+	// (par-render: with KYTY_PAR_RENDER_AB only the B windows' DCB come here: per frame of a B window, by the share pushed.)
+	const double share  = ParRender::TakePushedShare();
+	const auto frames = static_cast<double>(std::max<uint64_t>(frame - m_report_frame, 1)) * (share > 0.01 ? share : 1.0);
 	m_report_frame    = frame;
 	const auto ms     = [&](uint64_t ns) { return static_cast<double>(ns) / 1e6 / frames; };
+	if (ParRender::AbConfigured())
+		std::printf("[par-render] informe por fotograma de ventana B (%.0f %% de las DCB graficas fueron a los %u hilos)\n",
+		            share * 100.0, static_cast<unsigned>(m_translators.size()));
 	std::printf("%s: %llu whole, %llu partly, %llu not committed; %llu segments, %llu holes (%llu waits blocked); "
 	            "ahead: %llu being translated, %llu not yet; blind %llu (stopped %llu of %llu); per frame: queue %.2f ms, "
 	            "translation kept %.2f ms, lost %.2f ms, commit %.2f ms (holes %.2f ms), waits %.2f ms; start delay %.2f ms; "
