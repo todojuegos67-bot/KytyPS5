@@ -120,6 +120,7 @@ struct Resultado {
 	std::vector<uint32_t>    trozos; // (v7) copia de los trozos para el volcado (solo mientras quedan volcados)
 	uint32_t                 sw = 0;
 	bool                     completo = false;
+	bool                     cascada  = false; // (cascadas) 2 salidas
 	std::atomic<bool>        resumido {false};
 	std::vector<uint8_t>     frontera; // (v9) por trozo: su instancia estuvo cerca de un umbral (LOD/vista) hace poco
 	std::vector<float>       det;      // (v9) por trozo, para el volcado: par actual, par anterior, fundido, valor de vista // (v6) con LOD e instancias del LOD nativo: las 4 salidas comparables
@@ -409,6 +410,9 @@ inline int64_t AhoraNs() noexcept {
 // del estado con menos de kTibio actualizaciones no se usan para comparar ("tibios").
 // Verificacion: el cull calculado con este LOD (salidas 0-3 completas) contra los bits de la GPU, como siempre.
 constexpr uint64_t HashLod = 0x62e514c79526925aull; // 01.007.000 (E:\dsdump)
+// (cascadas) El cull de cascadas de sombra 0xa20750 (5 por objeto desde 0xa0b120): CS 8a7314e3c98ff22e.
+constexpr uint64_t HashCasc = 0x8a7314e3c98ff22eull;
+inline std::array<std::atomic<uint64_t>, 8> g_dirs_casc {};
 constexpr uint32_t kTibio  = 60;
 inline std::array<std::atomic<uint64_t>, 8> g_dirs_lod {};
 [[nodiscard]] inline bool EsLod(uint64_t data_addr) noexcept {
@@ -570,6 +574,8 @@ struct Bloque {
 inline std::shared_mutex& g_estado_sm = *new std::shared_mutex;
 inline std::atomic<uint64_t> g_lod_enviados {0}, g_lod_hechos {0};
 inline std::unordered_map<uint64_t, Bloque>& g_bloques = *new std::unordered_map<uint64_t, Bloque>;
+inline std::atomic<uint64_t> g_casc_calc {0}, g_casc_rech {0}, g_casc_ns {0}, g_casc_faltan {0}, g_casc_cmp {0}, g_casc_s8_cpu {0},
+    g_casc_s8_gpu {0}, g_muestreo_c {0};
 inline std::atomic<uint64_t> g_lod_disp {0}, g_lod_inst {0}, g_lod_ns {0}, g_lod_rech {0}, g_cull_completo {0}, g_cull_tibio {0},
     g_cull_super {0}, g_faltan_frontera {0}, g_faltan_reales {0};
 // Lectura del cull de un registro o un par (n bytes en `at`) desde el estado nativo.
@@ -738,12 +744,105 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 }
 inline void Aprender(uint64_t data_addr, uint64_t hash) noexcept {
 	if (data_addr == 0 || !Verificar()) return;
+	if (hash == HashCasc) AprenderEn(g_dirs_casc, data_addr);
 	{
 		std::lock_guard lock(g_hash_m);
 		if (g_hash.size() < 65536) g_hash[data_addr] = hash;
 	}
 	if (hash == HashCull) AprenderEn(g_dirs, data_addr);
 	else if (hash == HashLod) AprenderEn(g_dirs_lod, data_addr);
+}
+
+// ===== (cascadas) Replica de cs_8a7314e3c98ff22e (0xa20750), ISA E:\dsdump pc 0x0..0x308. =====
+// GHIDRA 0xa20750: 2 salidas de ceil(trozos/32) u32 del arena 0x2f64408 -> fila objeto*0x2d0: slot 4+cascada (+0x20) y
+// 0x18+cascada (+0xc0); CB 0x160 (lee 284 B: +0 trozos, +4 mascara de pase, +8 planos, +12 vista, +16.. planos, +280 modo);
+// enlaza +0x48 (instancia 160 B), +0x70 (registro del LOD), +0xe8 (par del LOD), +0x98 (trozos), +0xc0 (A).
+// User data: s0-3 = registro (valor de la vista en +vista*4), s4-7 = trozos (64 B), s8-11 = bufer del u16 en +6 por
+// instancia comparado con el LOD del trozo (+52), s12-13 = tabla (+0 salida 0, +16 salida 1, +32 CB). Sin HiZ.
+// Por trozo: mascaras +56/+60, u16 == LOD, segmento de la caja contra los planos (el mismo calculo que el principal,
+// Dentro), y valor > 0.01: salida 0 = valor > 0.99, salida 1 = valor <= 0.99.
+// El bufer de s8 se lee de la memoria del juego si la GPU no lo escribio; si si, del estado del LOD nativo (si es el par).
+template <typename Leer>
+[[nodiscard]] inline int CalcularCascada(const uint32_t* sgpr, uint32_t grupos, Resultado* r, uint64_t sal[2], Leer&& leer) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+	Vs reg, tro, s8;
+	std::memcpy(reg.f, sgpr + 0, 16);
+	std::memcpy(tro.f, sgpr + 4, 16);
+	std::memcpy(s8.f, sgpr + 8, 16);
+	const uint64_t    tabla_at = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+	std::array<Vs, 3> t {};
+	if (tabla_at < 0x10000 || !leer(tabla_at, t.data(), sizeof(t))) return RTabla;
+	sal[0] = t[0].Base();
+	sal[1] = t[1].Base();
+	std::array<uint32_t, 88> cb {};
+	if (t[2].Base() < 0x10000 || !leer(t[2].Base(), cb.data(), 284)) return RCb;
+	const uint32_t trozos = cb[0];
+	if (trozos == 0 || (trozos + 31u) / 32u != grupos || tro.Stride() < 64 || cb[2] > 16) return RForma;
+	r->palabras = grupos;
+	for (auto& b: r->bits) b.assign(grupos, 0);
+	r->hiz.assign(grupos, 0);
+	r->motivo.assign(uint64_t {grupos} * 32u, 3);
+	r->dpq.assign(uint64_t {grupos} * 64u, 0.0f);
+	r->frontera.assign(uint64_t {grupos} * 32u, 0);
+	r->cb_at    = t[2].Base();
+	r->cb       = cb;
+	r->completo = true;
+	r->cascada  = true;
+	const uint64_t n_leer = std::min<uint64_t>(trozos, tro.Records());
+	thread_local std::vector<uint32_t> td;
+	td.assign(n_leer * tro.Stride() / 4u, 0);
+	if (n_leer != 0 && !leer(tro.Base(), td.data(), n_leer * tro.Stride())) return RTrozos;
+	const uint32_t sw = tro.Stride() / 4u;
+	uint64_t ult = ~uint64_t {0};
+	uint32_t u16 = 0, valor = 0;
+	bool     fr  = false;
+	for (uint32_t i = 0; i < n_leer; ++i) {
+		const uint32_t* c = td.data() + uint64_t {i} * sw;
+		if ((c[14] & cb[1]) == 0 || (c[15] & cb[70]) == 0) {
+			r->motivo[i] = (c[14] & cb[1]) == 0 ? 1 : 2;
+			continue;
+		}
+		const uint32_t ii = c[12];
+		if (ii != ult) {
+			uint32_t d = 0;
+			t_frontera = false;
+			if (!Dword(s8, ii, 4, &d, leer)) return RLod; // (u16 en +6 = mitad alta del dword de +4)
+			u16 = d >> 16u;
+			if (!Dword(reg, ii, cb[3] << 2u, &valor, leer)) return RInst;
+			fr  = t_frontera;
+			ult = ii;
+		}
+		r->frontera[i] = fr ? 1 : 0;
+		if (u16 != c[13]) {
+			r->motivo[i] = 4;
+			continue;
+		}
+		int plano = -1;
+		if (!Dentro(cb.data(), F(c[0]), F(c[1]), F(c[2]), F(c[3]), F(c[4]), F(c[5]), F(c[6]), F(c[7]), F(c[8]), F(c[9]), F(c[10]), F(c[11]),
+		            &plano, &r->dpq[2u * i], &r->dpq[2u * i + 1u])) {
+			r->motivo[i] = static_cast<uint8_t>(10 + (plano < 0 ? 0 : plano));
+			continue;
+		}
+		if (!(0.01f < F(valor))) {
+			r->motivo[i] = 5;
+			continue;
+		}
+		r->motivo[i]       = 0;
+		const uint32_t bit = 1u << (i & 31u), w = i >> 5u;
+		if (0.99f < F(valor)) r->bits[0][w] |= bit;
+		else r->bits[1][w] |= bit;
+	}
+	return -1;
+}
+[[nodiscard]] inline bool EsCasc(uint64_t a) noexcept {
+	for (auto& d: g_dirs_casc) {
+		const uint64_t v = d.load(std::memory_order_relaxed);
+		if (v == 0) return false;
+		if (v == a) return true;
+	}
+	return false;
 }
 
 // (v4) Log 20261203-101708-342: calcular en el hilo de render costaba 6-7,5 ms/fot (de ~70 a ~40 fps) y el LOD y las
@@ -763,6 +862,8 @@ struct Instantanea {
 	bool                                                       lod = false;
 	uint64_t                                                   salidas[4] {};
 	uint64_t                                                   trozos_at = 0, trozos_n = 0; // (paso 2b) los lee el grupo de hilos
+	bool                                                       cascada = false;  // (cascadas) 0xa20750
+	uint64_t                                                   s8_at = 0, s8_n = 0; // (cascadas) bufer del u16 +6, si es de la CPU
 	[[nodiscard]] const void* Ptr(uint64_t at, uint64_t n) const {
 		for (const auto& [base, v]: rangos)
 			if (at >= base && at + n <= base + v.size()) return v.data() + (at - base);
@@ -807,6 +908,30 @@ inline void Trabajar(Instantanea& ins) {
 		}
 		g_lod_hechos.fetch_add(1, std::memory_order_release);
 		g_lod_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
+		return;
+	}
+	if (ins.cascada) { // (cascadas) VERIFICAR: s8 de la instantanea si era de la CPU, si no el estado del LOD nativo
+		auto       rc_r   = std::make_shared<Resultado>();
+		uint64_t   sal2[2] {};
+		const auto estado = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n) || TomarEstado(at, out, n); };
+		t_tibio           = false;
+		int rc            = -1;
+		{
+			std::shared_lock lock(g_estado_sm);
+			rc = CalcularCascada(ins.sgpr.data(), ins.grupos, rc_r.get(), sal2, estado);
+		}
+		if (rc >= 0 || t_tibio) {
+			g_casc_rech.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		g_casc_calc.fetch_add(1, std::memory_order_relaxed);
+		g_casc_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
+		std::lock_guard lock(g_e.m);
+		rc_r->seq = ++g_e.seq;
+		rc_r->ns  = ins.ns;
+		if (g_e.por_dir.size() > 512) g_e.por_dir.clear();
+		for (int k = 0; k < 2; ++k)
+			if (sal2[k] >= 0x10000) g_e.por_dir[sal2[k]] = {rc_r, k};
 		return;
 	}
 	auto r = std::make_shared<Resultado>();
@@ -940,7 +1065,7 @@ inline const char* const kMotNat[NN] = {"ruta B vista", "forma", "tabla", "CB", 
 struct Nat {
 	std::atomic<uint64_t> nativos {0}, rech[NN] {}, calc_ns {0}, espera_ns {0}, espera_max_ns {0}, escritos {0}, escritos_lentos {0},
 	    fallo_escritura {0}, tibios_tarde {0}, aplazadas {0}, fallo_etiqueta {0}, etiq_ns {0}, asent_nativo_saltado {0},
-	    asent_nativo_vigilado {0};
+	    asent_nativo_vigilado {0}, casc_nativos {0}, casc_gpu {0};
 	std::vector<std::pair<uint64_t, uint64_t>> etiquetas; // (paso 2b) aplazadas: (direccion, valor), bajo m
 	std::atomic<int64_t> pendientes {0};
 	std::mutex           m;
@@ -959,6 +1084,32 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 	}
 	const auto    leer = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n); };
 	const auto    estado = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n) || TomarEstado(at, out, n); };
+	if (ins.cascada) { // (cascadas)
+		if (ins.s8_n != 0) {
+			std::vector<uint8_t> v(ins.s8_n);
+			if (leer_crudo(ins.s8_at, v.data(), v.size())) ins.rangos.emplace_back(ins.s8_at, std::move(v));
+		}
+		Resultado rc_r;
+		uint64_t  sal2[2] {};
+		t_tibio = false;
+		int rc  = -1;
+		{
+			std::shared_lock lock(g_estado_sm);
+			rc = CalcularCascada(ins.sgpr.data(), ins.grupos, &rc_r, sal2, estado);
+		}
+		if (rc >= 0) {
+			// (No deberia. Visible en las dos = cada trozo en una de las dos ramas de valor: dibujar de mas, sin huecos.)
+			for (int k = 0; k < 2; ++k) rc_r.bits[k].assign(ins.grupos, ~0u);
+			g_nat.tibios_tarde.fetch_add(1, std::memory_order_relaxed);
+		}
+		for (int k = 0; k < 2; ++k) {
+			const int e = escribir(ins.salidas[k], rc_r.bits[k].data(), uint64_t {ins.grupos} * 4u);
+			if (e == 1) g_nat.escritos.fetch_add(1, std::memory_order_relaxed);
+			else g_nat.fallo_escritura.fetch_add(1, std::memory_order_relaxed);
+		}
+		g_nat.calc_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
+		return;
+	}
 	Resultado     r;
 	Vs            sal[4];
 	t_tibio = false;
@@ -1045,11 +1196,91 @@ inline bool TrozosLimpios(uint64_t at, uint64_t n, Leer&& leer) {
 	vistos[at] = {n, ahora};
 	return true;
 }
+// (cascadas) El mismo modo nativo para un cull de cascada (0xa20750): 2 salidas, sin HiZ.
+template <typename Leer, typename Crudo, typename Escribir, typename Ocupada>
+inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy, uint32_t gz, uint64_t indirecto,
+                            Leer&& leer, Crudo&& crudo, Escribir escribir, Ocupada&& ocupada) {
+	const auto no = [](MotNat m) {
+		g_nat.rech[m].fetch_add(1, std::memory_order_relaxed);
+		g_nat.casc_gpu.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	};
+	if (t_muestreado) return no(NMuestra);
+	if (g_ruta_b.load(std::memory_order_relaxed)) return no(NRutaB);
+	if (indirecto != 0 || hilos_x != 32 || gy != 1 || gz != 1 || nsgpr < 14 || gx == 0) return no(NForma);
+	Instantanea ins;
+	ins.cascada = true;
+	std::memcpy(ins.sgpr.data(), sgpr, 14 * 4);
+	ins.grupos = gx;
+	ins.ns     = AhoraNs();
+	const uint64_t    tabla_at = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+	std::array<Vs, 3> t {};
+	{
+		std::vector<uint8_t> v(sizeof(t));
+		if (tabla_at < 0x10000 || !(leer(tabla_at, v.data(), v.size()) || crudo(tabla_at, v.data(), v.size()))) return no(NTabla);
+		std::memcpy(t.data(), v.data(), sizeof(t));
+		ins.rangos.emplace_back(tabla_at, std::move(v));
+	}
+	std::vector<uint8_t> cbv(284);
+	if (t[2].Base() < 0x10000 || !crudo(t[2].Base(), cbv.data(), cbv.size())) return no(NCb);
+	uint32_t trozos = 0;
+	std::memcpy(&trozos, cbv.data(), 4);
+	ins.rangos.emplace_back(t[2].Base(), std::move(cbv));
+	Vs reg, tro, s8v;
+	std::memcpy(reg.f, sgpr + 0, 16);
+	std::memcpy(tro.f, sgpr + 4, 16);
+	std::memcpy(s8v.f, sgpr + 8, 16);
+	if (trozos == 0 || (trozos + 31u) / 32u != gx || tro.Stride() < 64 || tro.Base() < 0x10000) return no(NForma);
+	{
+		const uint64_t n = std::min<uint64_t>(trozos, tro.Records()) * tro.Stride();
+		if (n == 0 || n > (uint64_t {1} << 20u) || !TrozosLimpios(tro.Base(), n, leer)) return no(NTrozos);
+		ins.trozos_at = tro.Base();
+		ins.trozos_n  = n;
+	}
+	for (int k = 0; k < 2; ++k) {
+		ins.salidas[k] = t[k].Base();
+		std::vector<uint8_t> v(uint64_t {gx} * 4u);
+		if (ins.salidas[k] < 0x10000 || !leer(ins.salidas[k], v.data(), v.size()) || ocupada(ins.salidas[k], v.size())) return no(NSalidas);
+	}
+	// El u16: bufer de la CPU (comprobado sin GPU, leido por el grupo de hilos) o el par del LOD nativo.
+	const uint64_t n8     = std::min<uint64_t>(s8v.Records(), (uint64_t {1} << 20u) / std::max<uint32_t>(1u, s8v.Stride())) * s8v.Stride();
+	const bool     s8_cpu = s8v.Base() >= 0x10000 && n8 != 0 && TrozosLimpios(s8v.Base(), n8, leer);
+	if (s8_cpu) {
+		ins.s8_at = s8v.Base();
+		ins.s8_n  = n8;
+	}
+	const uint64_t enviados = g_lod_enviados.load(std::memory_order_relaxed);
+	const int64_t  hasta    = AhoraNs() + 4'000'000;
+	while (g_lod_hechos.load(std::memory_order_acquire) < enviados) {
+		if (AhoraNs() > hasta) return no(NLodAtrasado);
+		std::this_thread::yield();
+	}
+	{
+		std::shared_lock lock(g_estado_sm);
+		const auto it = g_bloques.find(reg.Base());
+		if (it == g_bloques.end() || it->second.actualizaciones < std::max(kTibio, it->second.ventana) ||
+		    (!s8_cpu && it->second.par != s8v.Base()))
+			return no(NFrio);
+	}
+	ArrancarGrupo(escribir, crudo);
+	g_nat.nativos.fetch_add(1, std::memory_order_relaxed);
+	g_nat.casc_nativos.fetch_add(1, std::memory_order_relaxed);
+	for (int k = 0; k < 2; ++k) RegistrarNativa(ins.salidas[k]);
+	{
+		std::lock_guard lock(g_nat.m);
+		g_nat.pendientes.fetch_add(1, std::memory_order_acq_rel);
+		g_nat.q.push_back(std::move(ins));
+	}
+	g_nat.cv.notify_all();
+	return true;
+}
 // `ocupada(at, n)`: hay bytes de la GPU guardados o metiendose ahi (put-in): una escritura de la CPU podria quedar debajo.
 template <typename Leer, typename Crudo, typename Escribir, typename Ocupada>
 inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy, uint32_t gz,
                      uint64_t indirecto, Leer&& leer, Crudo&& crudo, Escribir escribir, Ocupada&& ocupada) {
-	if (!Verificar() || !VentanaNativa() || !EsCull(data_addr)) return false;
+	if (!Verificar() || !VentanaNativa()) return false;
+	if (EsCasc(data_addr)) return ConsumirCascada(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada);
+	if (!EsCull(data_addr)) return false;
 	const auto no = [](MotNat m) {
 		g_nat.rech[m].fetch_add(1, std::memory_order_relaxed);
 		return false;
@@ -1148,6 +1379,8 @@ inline void InformeAb(double fot_total) {
 	               esc = x(g_nat.escritos), escl = x(g_nat.escritos_lentos), fe = x(g_nat.fallo_escritura), tt = x(g_nat.tibios_tarde),
 	               apl = x(g_nat.aplazadas), fet = x(g_nat.fallo_etiqueta), ens2 = x(g_nat.etiq_ns), sal = x(g_nat.asent_nativo_saltado),
 	               vig = x(g_nat.asent_nativo_vigilado);
+	std::printf("[cull-nativo-ab] cascadas nativas %llu, a la GPU %llu\n", static_cast<unsigned long long>(x(g_nat.casc_nativos)),
+	            static_cast<unsigned long long>(x(g_nat.casc_gpu)));
 	std::printf("[cull-nativo-ab] etiquetas del XPR escritas por el grupo de hilos (sin esperar en el render) %llu, FALLOS %llu, %.2f ms | "
 	            "asentados de salidas nativas sin nada que traer (saltados) %llu, en pagina vigilada por otros bytes de la GPU (asentados como "
 	            "siempre) %llu\n",
@@ -1226,6 +1459,54 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 		return;
 	}
 	t_muestreado = false;
+	if (EsCasc(data_addr)) { // (cascadas)
+		if (nsgpr < 14 || indirecto != 0 || hilos_x != 32 || gy != 1 || gz != 1) return;
+		const uint64_t    ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+		std::array<Vs, 3> tt {};
+		if (ta < 0x10000 || !crudo(ta, tt.data(), sizeof(tt))) return;
+		QuitarNativa(tt[0].Base());
+		QuitarNativa(tt[1].Base());
+		if (g_muestreo_c.fetch_add(1, std::memory_order_relaxed) % Cada() != 0) return;
+		t_muestreado = true;
+		Instantanea ins;
+		ins.cascada = true;
+		std::memcpy(ins.sgpr.data(), sgpr, 14 * 4);
+		ins.grupos = gx;
+		ins.ns     = AhoraNs();
+		const auto copiar = [&](uint64_t at, uint64_t n, bool limpio_solo) {
+			if (at < 0x10000 || n == 0 || n > (uint64_t {1} << 20u)) return false;
+			std::vector<uint8_t> v(n);
+			if (!(leer(at, v.data(), n) || (!limpio_solo && crudo(at, v.data(), n)))) return false;
+			ins.rangos.emplace_back(at, std::move(v));
+			return true;
+		};
+		Vs tro, s8v;
+		std::memcpy(tro.f, sgpr + 4, 16);
+		std::memcpy(s8v.f, sgpr + 8, 16);
+		uint32_t trozos = 0;
+		if (!copiar(ta, sizeof(tt), false) || !copiar(tt[2].Base(), 284, false) || !ins.Leer(tt[2].Base(), &trozos, 4) || trozos == 0) {
+			g_casc_rech.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		if (!copiar(tro.Base(), std::min<uint64_t>(trozos, tro.Records()) * tro.Stride(), true)) {
+			g_casc_rech.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		// El bufer del u16: de la memoria del juego si la GPU no lo escribio (si no, el estado del LOD nativo).
+		if (!copiar(s8v.Base(), std::min<uint64_t>(s8v.Records(), (uint64_t {1} << 20u) / std::max<uint32_t>(1u, s8v.Stride())) * s8v.Stride(), true))
+			g_casc_s8_gpu.fetch_add(1, std::memory_order_relaxed);
+		else g_casc_s8_cpu.fetch_add(1, std::memory_order_relaxed);
+		std::lock_guard lock(g_cola.m);
+		if (!g_cola.hilo) {
+			g_cola.hilo = true;
+			std::thread(Hilo).detach();
+		}
+		if (g_cola.q.size() < 4096) {
+			g_cola.q.push_back(std::move(ins));
+			g_cola.cv.notify_one();
+		}
+		return;
+	}
 	if (!EsCull(data_addr)) return;
 	// (paso 2) Las salidas de todo cull, para clasificar las esperas de 0xa1f290 (principal / resto).
 	if (nsgpr >= 14) {
@@ -1411,6 +1692,10 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 		if (otro != 0) std::printf("%llu (salida %d, CB 0x%llx)", static_cast<unsigned long long>(otro), otro_k, static_cast<unsigned long long>(otro_cb));
 		std::printf(" | = el calculo anterior en esta direccion (entradas viejas en la GPU): %s\n", igual_anterior ? "SI" : "no");
 	}
+	if (r->cascada) {
+		g_casc_cmp.fetch_add(1, std::memory_order_relaxed);
+		g_casc_faltan.fetch_add(falta, std::memory_order_relaxed);
+	}
 	g_c.iguales.fetch_add(igual, std::memory_order_relaxed);
 	g_c.sobran_hiz.fetch_add(s_hiz, std::memory_order_relaxed);
 	g_c.sobran_otros.fetch_add(s_otro, std::memory_order_relaxed);
@@ -1482,6 +1767,15 @@ inline void Informe(uint64_t frames) {
 		               cc = g_cull_completo.exchange(0, std::memory_order_relaxed), ct = g_cull_tibio.exchange(0, std::memory_order_relaxed),
 		               cs = g_cull_super.exchange(0, std::memory_order_relaxed);
 		const uint64_t ff = g_faltan_frontera.exchange(0, std::memory_order_relaxed), fre = g_faltan_reales.exchange(0, std::memory_order_relaxed);
+		{
+			const uint64_t cc = g_casc_calc.exchange(0), cr = g_casc_rech.exchange(0), cn = g_casc_ns.exchange(0), cf = g_casc_faltan.exchange(0),
+			               cm = g_casc_cmp.exchange(0), c8 = g_casc_s8_cpu.exchange(0), g8 = g_casc_s8_gpu.exchange(0);
+			std::printf("[cull-nativo] cascadas (CS 8a7314e3c98ff22e, 0xa20750; muestra, hilo aparte): calculadas %llu, %.1f us cada una, "
+			            "rechazadas %llu | bufer del u16 +6: de la CPU %llu, de la GPU (estado del LOD) %llu | comparadas %llu salidas, FALTAN %llu\n",
+			            static_cast<unsigned long long>(cc), cc ? cn / 1e3 / cc : 0.0, static_cast<unsigned long long>(cr),
+			            static_cast<unsigned long long>(c8), static_cast<unsigned long long>(g8), static_cast<unsigned long long>(cm),
+			            static_cast<unsigned long long>(cf));
+		}
 		const uint64_t lo = g_lod_otros.exchange(0, std::memory_order_relaxed), tg = g_tro_gpu.exchange(0, std::memory_order_relaxed),
 		               tgr = g_tro_grande.exchange(0, std::memory_order_relaxed);
 		std::printf("[cull-nativo] LOD nativo (CS 62e514c79526925a, hilo aparte): %llu dispatches (%.1f/fot, %llu instancias), %.3f ms/fot, "
