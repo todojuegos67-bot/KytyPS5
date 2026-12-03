@@ -2543,6 +2543,105 @@ void PrintPolicyLine(const Totals& t, double seconds, const char* prefix) {
 // (FRAME-NATIVO) "[frame-nativo] 30 s: ...": every protection change by label (calls/s, pages/s), what the policies
 // spared (pages not protected again after an upload, /s), the frame pages marked written instead (/s), and the bytes
 // uploaded per frame (LiveCounters UploadBytes / flips). From the 5 s loop only.
+// (subida-top, KYTY_SUBIDA_TOP=1; apagado por defecto; DIAGNOSTICO, no cambia nada del juego) Que se sube cada
+// fotograma: las 12 zonas de 1 MiB de la memoria del juego con mas bytes subidos a bufferes de la GPU (contadores por
+// zona de LiveCounters: subidas, protecciones vueltas a poner, paginas abiertas por fallos, escrituras de la GPU),
+// con la etiqueta del mapa del juego (cpuheap, DefaultTagg...). Pelea del Penetrador (log 20261203-075854-162): 55-80
+// MB/fotograma subidos sin saber de donde; esta linea lo dice por zona. Coste encendido: unas sumas atomicas por copia.
+void PrintSubidaTopLine(double seconds) {
+	static const bool on = [] {
+		const char* v   = std::getenv("KYTY_SUBIDA_TOP");
+		const bool  yes = v != nullptr && v[0] == '1';
+		std::printf("[subida-top] KYTY_SUBIDA_TOP=%d: %s\n", yes ? 1 : 0,
+		            yes ? "ENCENDIDO (diagnostico): cada 5 s las 12 zonas de 1 MiB con mas MB subidos por fotograma"
+		                : "apagado (=1 lo enciende)");
+		return yes;
+	}();
+	static uint64_t frames0 = 0, upload0 = 0;
+	if (!on) return;
+	const uint64_t frames_now = Copia1::g_frames.load(std::memory_order_relaxed);
+	const uint64_t upload_now = LiveCounters::Value(LiveCounters::UploadBytes);
+	if (!LiveCounters::g_granules_on.load(std::memory_order_relaxed)) {
+		LiveCounters::g_granules_on.store(true, std::memory_order_relaxed);
+		frames0 = frames_now;
+		upload0 = upload_now;
+		return;
+	}
+	// Lectura y vaciado de la tabla (apagada unos ms: lo que caiga en medio se pierde, es un diagnostico).
+	LiveCounters::g_granules_on.store(false, std::memory_order_relaxed);
+	std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	struct Row {
+		uint64_t address;
+		uint64_t v[LiveCounters::GFields];
+	};
+	static std::vector<Row> rows;
+	rows.clear();
+	uint64_t total_up = 0, total_reprot = 0, total_window = 0;
+	for (auto& g: LiveCounters::g_granules) {
+		const uint64_t tag = g.tag.load(std::memory_order_relaxed);
+		if (tag == 0) continue;
+		Row r {(tag - 1) << 20u, {}};
+		for (uint32_t f = 0; f < LiveCounters::GFields; ++f) r.v[f] = g.values[f].exchange(0, std::memory_order_relaxed);
+		g.tag.store(0, std::memory_order_relaxed);
+		total_up += r.v[LiveCounters::GUploadBytes];
+		total_reprot += r.v[LiveCounters::GReprotectPages];
+		total_window += r.v[LiveCounters::GWindowPages];
+		if (r.v[LiveCounters::GUploadBytes] != 0) rows.push_back(r);
+	}
+	const uint64_t overflow = LiveCounters::g_granule_overflow.exchange(0, std::memory_order_relaxed);
+	LiveCounters::g_granules_on.store(true, std::memory_order_relaxed);
+	const double frames = static_cast<double>(frames_now > frames0 ? frames_now - frames0 : 1);
+	const double all_mb = static_cast<double>(upload_now - upload0) / 1048576.0 / frames;
+	frames0 = frames_now;
+	upload0 = upload_now;
+	std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+		return a.v[LiveCounters::GUploadBytes] > b.v[LiveCounters::GUploadBytes];
+	});
+	// Por etiqueta (todas las zonas con subidas), y las 12 mayores.
+	struct Tag {
+		char     name[24];
+		uint64_t bytes, zones;
+	};
+	static std::vector<Tag> tags;
+	tags.clear();
+	for (const auto& r: rows) {
+		char label[24] = {};
+		if (!DemonsSoulsMemMap::LabelAt(r.address, label, sizeof(label)) || label[0] == '\0') std::snprintf(label, sizeof(label), "sin-etiqueta");
+		auto it = std::find_if(tags.begin(), tags.end(), [&](const Tag& t) { return std::strcmp(t.name, label) == 0; });
+		if (it == tags.end()) {
+			Tag t {};
+			std::snprintf(t.name, sizeof(t.name), "%s", label);
+			tags.push_back(t);
+			it = std::prev(tags.end());
+		}
+		it->bytes += r.v[LiveCounters::GUploadBytes];
+		it->zones++;
+	}
+	std::sort(tags.begin(), tags.end(), [](const Tag& a, const Tag& b) { return a.bytes > b.bytes; });
+	std::printf("[subida-top] %.1f s, %.0f fotogramas: subido %.2f MB/fotograma (contado por zonas %.2f) en %zu zonas de 1 MiB; "
+	            "protecciones vueltas a poner %.0f pag/fot, paginas abiertas por fallos %.0f pag/fot%s | por etiqueta:",
+	            seconds, frames, all_mb, static_cast<double>(total_up) / 1048576.0 / frames, rows.size(),
+	            static_cast<double>(total_reprot) / frames, static_cast<double>(total_window) / frames,
+	            overflow != 0 ? " (tabla llena: faltan zonas)" : "");
+	for (size_t i = 0; i < tags.size() && i < 8; ++i)
+		std::printf(" %s %.2f MB/fot (%llu zonas)", tags[i].name, static_cast<double>(tags[i].bytes) / 1048576.0 / frames,
+		            static_cast<unsigned long long>(tags[i].zones));
+	std::printf("\n");
+	for (size_t i = 0; i < rows.size() && i < 12; ++i) {
+		const auto& r = rows[i];
+		char        label[24] = {};
+		if (!DemonsSoulsMemMap::LabelAt(r.address, label, sizeof(label)) || label[0] == '\0') std::snprintf(label, sizeof(label), "sin-etiqueta");
+		const double up    = static_cast<double>(r.v[LiveCounters::GUploadBytes]);
+		const double calls = static_cast<double>(r.v[LiveCounters::GUploadCalls]);
+		std::printf("[subida-top]   0x%09llx %-14s %.0f KB/fot en %.1f copias/fot (%.1f KB cada una) | protecciones %.1f pag/fot, "
+		            "fallos %.1f pag/fot | GPU escribe %.1f veces %.0f KB/fot\n",
+		            static_cast<unsigned long long>(r.address), label, up / 1024.0 / frames, calls / frames,
+		            calls > 0 ? up / 1024.0 / calls : 0.0, static_cast<double>(r.v[LiveCounters::GReprotectPages]) / frames,
+		            static_cast<double>(r.v[LiveCounters::GWindowPages]) / frames, static_cast<double>(r.v[LiveCounters::GGpuWrites]) / frames,
+		            static_cast<double>(r.v[LiveCounters::GGpuWriteBytes]) / 1024.0 / frames);
+	}
+}
+
 void PrintFrameNativoLine(const Totals& totals, std::chrono::steady_clock::time_point now) {
 	static bool                                  started = false;
 	static std::chrono::steady_clock::time_point last;
@@ -3432,6 +3531,7 @@ void Thread() {
 				return DemonsSoulsMemMap::AllRanges(b, e, max, names, max_names, nn);
 			});
 			::CensoCoh::Report(seconds);
+			PrintSubidaTopLine(seconds); // (subida-top, KYTY_SUBIDA_TOP=1)
 			std::fflush(stdout);
 			before    = totals;
 			last_line = now;
