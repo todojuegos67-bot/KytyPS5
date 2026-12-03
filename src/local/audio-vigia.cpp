@@ -3,6 +3,7 @@
 #include "local/audio-vigia.h"
 
 #include "local/local-platform.h"
+#include "local/nca-espera.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +17,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <x86intrin.h>
 
 #if defined(_WIN32)
 #include "local/perfil.h"
@@ -45,6 +47,7 @@ struct Thread {
 Thread                g_threads[MaxThreads];
 std::atomic<uint32_t> g_count {0};
 std::atomic<uint64_t> g_last_us {0};
+uint64_t              g_tsc0 = 0, g_us0 = 0; // (nca-espera) TSC y reloj al arrancar el vigia: ticks por us
 
 uint64_t NowUs() {
 	return static_cast<uint64_t>(
@@ -111,6 +114,54 @@ std::string Estado(uint64_t* owner_tid) {
 	} else {
 		out += " | NCATaskQueue: ilegible";
 	}
+	// (nca-espera) Los workers del sistema de trabajos (Ghidra: q[0x2ee6550] + 8 = planificador; +0xaa0 workers; por indice
+	// +0xab0 + i*0x10 trabajo actual (funcion en +0x10, o +0x50 si +8 y +0x10 son 0), +0xe10 + i*8 TSC de su inicio
+	// (0x83c1e0); +0xf08 grupos desde +0xf10 (0x9220 cada uno), +0x91e0 + i*4 = trabajos clavados a ese worker esperando
+	// (fibras suspendidas con bandera 8, solo las reanuda el); +0xe90 + i*8 entrega directa).
+	{
+		uint64_t q = 0, sch = 0, nw = 0, ng = 0, grupos = 0;
+		if (Rd(EbootBegin + 0x2ee6550, &q) && Rd(q + 8, &sch) && Rd(sch + 0xaa0, &nw) && Rd(sch + 0xf08, &ng) &&
+		    Rd(sch + 0xf10, &grupos) && nw > 0 && nw <= 32) {
+			const uint64_t tsc0 = g_tsc0, us0 = g_us0;
+			const uint64_t tsc = __rdtsc(), us = NowUs();
+			const double          tpus = us > us0 + 1000 ? static_cast<double>(tsc - tsc0) / static_cast<double>(us - us0) : 0;
+			out += " | workers (idx: funcion del trabajo, ms en el, clavados esperando):";
+			for (uint64_t i = 0; i < nw; ++i) {
+				uint64_t job = 0, t = 0, fn = 0, a8 = 0, hand = 0;
+				int32_t  pin = 0;
+				(void)Rd(sch + 0xab0 + i * 0x10, &job);
+				(void)Rd(sch + 0xe10 + i * 8, &t);
+				(void)Rd(sch + 0xe90 + i * 8, &hand);
+				for (uint64_t g = 0; g < ng && g < 8; ++g) {
+					int32_t c = 0;
+					if (Rd(grupos + g * 0x9220 + 0x91e0 + i * 4, &c) && c > 0) pin += c;
+				}
+				if (job != 0 && Rd(job + 0x10, &fn) && fn == 0 && Rd(job + 8, &a8) && a8 == 0) (void)Rd(job + 0x50, &fn);
+				const double ms = job != 0 && tpus > 0 && tsc > t ? static_cast<double>(tsc - t) / tpus / 1000.0 : 0;
+				const std::string fname = fn >= EbootBegin && fn < EbootEnd ? NameOf(fn).substr(6) : std::string("?");
+				std::snprintf(buf, sizeof(buf), " %llu:%s", static_cast<unsigned long long>(i), job == 0 ? "-" : fname.c_str());
+				out += buf;
+				if (job != 0) {
+					std::snprintf(buf, sizeof(buf), "@%.0f", ms);
+					out += buf;
+				}
+				if (pin > 0) {
+					std::snprintf(buf, sizeof(buf), "[%d CLAVADOS]", pin);
+					out += buf;
+				}
+				if (hand != 0) out += "[entrega]";
+			}
+		} else {
+			out += " | workers: ilegible";
+		}
+		if (NcaEspera::On()) {
+			std::snprintf(buf, sizeof(buf), " | nca-espera: esperas %llu, en el emulador %llu, al juego %llu",
+			              static_cast<unsigned long long>(NcaEspera::g_esperas.load(std::memory_order_relaxed)),
+			              static_cast<unsigned long long>(NcaEspera::g_nativas.load(std::memory_order_relaxed)),
+			              static_cast<unsigned long long>(NcaEspera::g_al_juego.load(std::memory_order_relaxed)));
+			out += buf;
+		}
+	}
 	uint64_t m = 0;
 	if (Rd(EbootBegin + 0x3362c48, &m) && g_mutex_owner_tid != nullptr) {
 		*owner_tid = g_mutex_owner_tid(m);
@@ -138,6 +189,8 @@ bool InExe(uint64_t a) {
 
 void Run() {
 	LocalPlatform::SetThreadName("Kyty.AudioVigia");
+	g_tsc0 = __rdtsc();
+	g_us0  = NowUs();
 	LocalPlatform::PrepareSampling();
 	bool                       in_gap   = false;
 	uint64_t                   gap_base = 0, gap_from = 0;
