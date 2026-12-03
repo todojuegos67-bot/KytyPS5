@@ -387,6 +387,36 @@ void Draw(float width, float height) {
 		const std::string prize = std::string(I18n::T("Premio: 200 almas + ")) + std::to_string(g_st.qty) + " x " + I18n::T(g_st.item.c_str());
 		Glow(dl, f, bs, {p0.x + pad, y}, prize, g_kill_at.time_since_epoch().count() != 0 ? glow : 0.0f, a);
 	}
+	// ---- (pvp3) the other players' health, soulslike bars under the counter. Ghidra: the net players' ChrIns list
+	// *(0x27cf378)+0x220 .. +0x228 (FUN_0034e6d0 walks it by the net index +0x824; SetTeamType FUN_002072b0 uses it for
+	// ids >= 10001), the local player *(0x27cf378)+0x258; HP chr+0x710, max HP chr+0x718 (Boss Rush). Read only.
+	if (g_hud_on && g_st.running) {
+		static std::map<uint64_t, float> lag; // the pale trail behind the red (the damage just taken)
+		const uint64_t man = BossRush::Rd64(BossRush::kEb + 0x27cf378);
+		const uint64_t me  = man ? BossRush::Rd64(man + 0x258) : 0;
+		const uint64_t b0  = man ? BossRush::Rd64(man + 0x220) : 0, b1 = man ? BossRush::Rd64(man + 0x228) : 0;
+		const float    bw = std::round(360 * unit), bh = std::round(9 * unit);
+		float          y  = std::round(24 * unit + 180 * unit + 18 * unit);
+		int            k  = 0;
+		for (uint64_t q = b0; b0 != 0 && q < b1 && k < 8; q += 8) {
+			const uint64_t c = BossRush::Rd64(q);
+			if (c == 0 || c == me) continue;
+			const int hp = BossRush::Rd32s(c + 0x710), mx = BossRush::Rd32s(c + 0x718);
+			if (mx <= 0 || mx > 100000 || hp < 0) continue;
+			const float fr = std::clamp(static_cast<float>(hp) / static_cast<float>(mx), 0.0f, 1.0f);
+			float&      lg = lag[c];
+			lg             = lg < fr ? fr : std::max(fr, lg - 0.4f * ImGui::GetIO().DeltaTime);
+			const ImVec2 p0 {std::round(width * 0.5f - bw * 0.5f), y}, p1 {p0.x + bw, y + bh};
+			const std::string label = std::string(I18n::T("Rival ")) + std::to_string(k + 1) + (hp == 0 ? std::string("  ") + I18n::T("(caído)") : std::string());
+			SoulsUi::Ink(dl, f, std::round(15 * unit), {p0.x, y - 18 * unit}, DsStyle::C(DsStyle::kBone, 0.9f), label);
+			dl->AddRectFilled({p0.x - 2 * unit, p0.y - 2 * unit}, {p1.x + 2 * unit, p1.y + 2 * unit}, IM_COL32(0, 0, 0, 200));
+			dl->AddRectFilled(p0, {p0.x + bw * lg, p1.y}, DsStyle::C({230, 200, 150}, 0.75f));
+			dl->AddRectFilledMultiColor(p0, {p0.x + bw * fr, p1.y}, DsStyle::C(SoulsUi::kBloodHi, 1), DsStyle::C(SoulsUi::kBloodHi, 1), DsStyle::C(SoulsUi::kBlood, 1), DsStyle::C(SoulsUi::kBlood, 1));
+			dl->AddRect({p0.x - 2 * unit, p0.y - 2 * unit}, {p1.x + 2 * unit, p1.y + 2 * unit}, DsStyle::C(DsStyle::kGold, 0.55f), 0, 0, std::max(1.0f, unit));
+			y += 34 * unit;
+			k++;
+		}
+	}
 	// ---- the final screen: everybody of the sala, the same result (the server's)
 	if (!g_res_on && !g_results.empty()) g_res_on = true, g_res_at = now;
 	if (!g_res_on) return;
