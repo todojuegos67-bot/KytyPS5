@@ -135,6 +135,7 @@ uint64_t g_bufvram_evicted = 0, g_bufvram_evicted_bytes = 0, g_bufvram_dirty = 0
 #include "local/unificada-bits.h" // (E2, KYTY_UNIFICADA_BITS)
 #include "local/par2.h"     // (par2 fase 2: LRU diferida en el carril, Drain antes de leerla)
 #include "local/vram-emu.h" // (VRAM-EMU) sus asignaciones de VMA y CreateImage apuntadas con su dueno
+#include "local/vigila-viva.h" // (vigilancia-viva: KYTY_VIGILA_VIVA, diagnostico)
 
 namespace Libs::Graphics {
 
@@ -4328,6 +4329,7 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 	}
 	LiveCounters::Add(LiveCounters::UploadCopies, copies.size());
 	LiveCounters::Add(LiveCounters::UploadBytes, total_size);
+	if (VigilaViva::On()) VigilaViva::NoteUpload(total_size); // (vigilancia-viva: por causa)
 	if (F0Measure::On()) for (const auto& copy: copies) F0Measure::NoteUpload(buffer.CpuAddress() + copy.dstOffset, copy.size); // (f0)
 	if (LiveCounters::g_granules_on.load(std::memory_order_relaxed)) {
 		for (const auto& copy: copies) {
@@ -5306,6 +5308,7 @@ void BufferCache::PolicyBdaReadSlow(uint64_t vaddr, uint64_t size) const {
 		return;
 	}
 	const uint64_t pages = tracker.ClearNoWatch(vaddr, size, true);
+	if (VigilaViva::On()) VigilaViva::NoteReveto(pages); // (vigilancia-viva)
 	::Loader::DemonsSoulsWriteAudit::NoteReverted(vaddr, pages, 2);
 	if (::Loader::DemonsSoulsWriteAudit::AnnounceOn()) ::Loader::DemonsSoulsWriteAudit::NoteVetoOther(vaddr, size, pages, 2); // (anuncio2)
 }
@@ -6573,7 +6576,11 @@ void BufferCache::RetireStaleBuffers(uint64_t tick) {
 			if (buffer.lru_id < kBufGid) GestorMem::Tocar(g_buf_gid[buffer.lru_id].load(std::memory_order_relaxed)); // (M7)
 			continue;
 		}
+		// (vigilancia-viva, KYTY_VIGILA_VIVA) El toque del recolector no es uso real: el sello bda_use_ms se queda como
+		// estaba (solo lo leen las lineas [bda-retiro] y [vigilancia-viva]; KYTY_BDA_RETIRO=1 va por la rama de arriba).
+		const int64_t vv_sello = buffer.bda_use_ms;
 		TouchBuffer(buffer);
+		if (buffer.bda_read && VigilaViva::On()) buffer.bda_use_ms = vv_sello;
 	}
 	if (stale.empty()) return;
 	for (const auto id: stale) {
@@ -7041,6 +7048,52 @@ void BufferCache::RunGarbageCollector(bool collect) {
 	VramBufReport(); // (VRAM-BUF)
 	const auto tick = m_gc_tick++;
 	RetireStaleBuffers(tick);
+	// (vigilancia-viva, KYTY_VIGILA_VIVA=1; diagnostico) Cada 5 s: paginas vetadas y sin vigilancia, bufferes bda_read y su
+	// edad real, MB/fotograma subidos por causa, paginas re-vetadas por la sincronia de region. local/vigila-viva.h.
+	if (VigilaViva::On()) {
+		static auto     vv_last   = std::chrono::steady_clock::now();
+		static uint64_t vv_flips  = LiveControl::g_flips.load(std::memory_order_relaxed);
+		const auto      vv_now    = std::chrono::steady_clock::now();
+		if (vv_now - vv_last >= std::chrono::seconds(5)) {
+			const double   secs  = std::chrono::duration<double>(vv_now - vv_last).count();
+			const uint64_t flips = LiveControl::g_flips.load(std::memory_order_relaxed);
+			const double   fot   = flips > vv_flips ? static_cast<double>(flips - vv_flips) : 1.0;
+			vv_last              = vv_now;
+			vv_flips             = flips;
+			uint64_t refused = 0, nowatch = 0;
+			m_memory_tracker.CountPolicyPages(refused, nowatch);
+			uint64_t       bda_n = 0, bda_b = 0, age5 = 0, age30 = 0, age120 = 0;
+			const int64_t  ahora = BdaRetiro::AhoraMs();
+			m_slot_buffers.ForEach([&](auto id, const Buffer& b) {
+				if (id.index == NULL_BUFFER_ID.index || b.is_deleted.load(std::memory_order_relaxed) || b.Size() == 0 || !b.bda_read)
+					return;
+				bda_n++;
+				bda_b += b.Size();
+				const int64_t edad = b.bda_use_ms != 0 && ahora > b.bda_use_ms ? ahora - b.bda_use_ms : 0;
+				if (edad >= 5000) age5 += b.Size();
+				if (edad >= 30000) age30 += b.Size();
+				if (edad >= 120000) age120 += b.Size();
+			});
+			uint64_t up[VigilaViva::Causes], rv[VigilaViva::Causes];
+			for (uint32_t c = 0; c < VigilaViva::Causes; ++c) {
+				up[c] = VigilaViva::g_upload_bytes[c].exchange(0, std::memory_order_relaxed);
+				rv[c] = VigilaViva::g_reveto_pages[c].exchange(0, std::memory_order_relaxed);
+			}
+			const auto mbf = [&](uint64_t v) { return static_cast<double>(v) / 1048576.0 / fot; };
+			const auto mib = [](uint64_t v) { return static_cast<double>(v) / 1048576.0; };
+			std::printf("[vigilancia-viva] %.1f s, %.0f fot: paginas vetadas %llu (%.0f MiB), sin vigilancia %llu (%.0f MiB) | "
+			            "bufferes bda_read %llu, %.0f MiB; sin uso real >5 s %.0f MiB, >30 s %.0f MiB, >120 s %.0f MiB | "
+			            "subido %.2f MB/fot = sincronia de region de bda_read %.2f + de otros bufferes %.2f + usos directos %.2f | "
+			            "re-vetadas por la sincronia de region %.0f pag/s (de otros caminos BDA %.0f pag/s)\n",
+			            secs, fot, static_cast<unsigned long long>(refused), mib(refused * TRACKER_PAGE_SIZE),
+			            static_cast<unsigned long long>(nowatch), mib(nowatch * TRACKER_PAGE_SIZE),
+			            static_cast<unsigned long long>(bda_n), mib(bda_b), mib(age5), mib(age30), mib(age120),
+			            mbf(up[0] + up[1] + up[2]), mbf(up[VigilaViva::RegionBda]), mbf(up[VigilaViva::RegionOther]),
+			            mbf(up[VigilaViva::Direct]), static_cast<double>(rv[VigilaViva::RegionBda] + rv[VigilaViva::RegionOther]) / secs,
+			            static_cast<double>(rv[VigilaViva::Direct]) / secs);
+			std::fflush(stdout);
+		}
+	}
 	// (BUF-VRAM) Every 30 s: the buffers' video memory now and 30 s ago, what went, and where the rest is (not used for
 	// 30 s: GPU-written / read through pointers (bda_read) / other; the pool's free bytes; the device-local rings).
 	if (BufVramOn()) {
@@ -7493,6 +7546,10 @@ void BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size) {
 		if (start < finish) {
 			// (policy4) A buffer shaders read by address: no page of it stays without its watcher unless hooks
 			// announce all of its bytes (before the stamp: the pages given back are CPU-dirty and move the epoch).
+			// (vigilancia-viva, KYTY_VIGILA_VIVA) Lo que esta sincronia de region re-veta y sube, contado aparte.
+			const VigilaViva::ScopedCause vv_cause(!VigilaViva::On()  ? VigilaViva::t_cause
+			                                       : it->buffer->bda_read ? uint32_t {VigilaViva::RegionBda}
+			                                                              : uint32_t {VigilaViva::RegionOther});
 			if (it->buffer->bda_read) PolicyBdaRead(start, finish - start);
 			SyncStamp* stamp = nullptr;
 			uint64_t epoch = 0;

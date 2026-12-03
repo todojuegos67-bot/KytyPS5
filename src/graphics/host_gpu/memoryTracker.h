@@ -318,6 +318,19 @@ public:
 		}
 		return pages;
 	}
+	// (vigilancia-viva, KYTY_VIGILA_VIVA) Refused (vetoed) and no-watch pages of every region (diagnostic, every 5 s).
+	void CountPolicyPages(uint64_t& refused, uint64_t& nowatch) {
+		std::vector<RegionManager*> managers;
+		{
+			std::lock_guard guard(m_region_mutex);
+			for (const auto& region: m_region_storage)
+				if (region->HasNoWatch()) managers.push_back(region.get());
+		}
+		for (auto* manager: managers) {
+			std::scoped_lock lock(manager->lock);
+			manager->CountPolicy(refused, nowatch);
+		}
+	}
 	// (veto-carga) Every region's refusals lifted (RegionManager::ForgetBlocks); returns how many pages were refused.
 	uint64_t ForgetAllBlocks() {
 		std::vector<RegionManager*> managers;
