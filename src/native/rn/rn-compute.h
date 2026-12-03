@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <x86intrin.h>
 
 namespace RenderNativo {
 
@@ -43,6 +44,7 @@ struct RecCs {
 	uint32_t              pass = 0;
 	uint32_t              dw[6] {};
 	uint32_t              set = 0, ud_set = 0;
+	uint64_t              tsc = 0; // (F6b) cuando se capturo: un registro viejo no vale aunque sus palabras coincidan
 	uint64_t              cs = 0, args = 0;
 	uint32_t              nt[3] {};
 	uint32_t              ud[16] {};
@@ -64,7 +66,13 @@ inline std::atomic<bool>    g_cs_ready {false};
 	return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> (64u - CsTableBits));
 }
 
-enum CsCount : uint32_t { DCapt, DIndir, DGrupos, DVerif, DIguales, DDistintos, DPerdidos, CsCounts };
+enum CsCount : uint32_t { DCapt, DIndir, DGrupos, DVerif, DIguales, DDistintos, DPerdidos, DViejos, CsCounts };
+// (F6b, log 20261203-092534-604) Los "distintos" de Fog / skinning / partículas (y los de SSAO) salian SOLO en las
+// ventanas sin captura (capturados 0/s, comparados > 0): el registro era de un fotograma anterior en la MISMA direccion
+// de la DCB con las MISMAS palabras (p. ej. ParticleUpdate 0xa92710: por emisor una tabla de 8 / 0x28 / popcount*8 B del
+// monton de fotograma 0x7f9cf0 -> 0x1d0cfd0 como user data y 0x1d0a900(cb, 1, 1, 1, mod): mismo paquete, otro puntero).
+// Ahora un registro se gasta al compararlo (una sola vez) y no vale si tiene mas de ~0,25 s (CsViejoTsc): "viejos".
+constexpr uint64_t CsViejoTsc = 750000000ull;
 inline std::atomic<uint64_t> g_cs_c[MaxPasses][CsCounts] {};
 inline std::atomic<uint64_t> g_cs_diff[MaxPasses][CsFields] {};
 inline std::atomic<uint64_t> g_cs_her[MaxPasses][CsFields] {};
@@ -95,6 +103,7 @@ inline void EmitDispatch(Cap& c, const uint32_t* packet, uint32_t len) {
 	std::atomic_thread_fence(std::memory_order_release);
 	r.key.store(0, std::memory_order_relaxed);
 	r.pass = c.pass;
+	r.tsc  = __rdtsc();
 	std::memset(r.dw, 0, sizeof(r.dw));
 	std::memcpy(r.dw, packet, 4ull * std::min<uint32_t>(len, 6u));
 	uint32_t set = 0;
@@ -148,12 +157,18 @@ inline void EmitDispatch(Cap& c, const uint32_t* packet, uint32_t len) {
 		out.set    = r.set;
 		out.ud_set = r.ud_set;
 		out.cs     = r.cs;
+		out.tsc    = r.tsc;
 		out.args   = r.args;
 		std::memcpy(out.nt, r.nt, sizeof(out.nt));
 		std::memcpy(out.ud, r.ud, sizeof(out.ud));
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (r.gen.load(std::memory_order_relaxed) != g0) continue;
-		return std::memcmp(out.dw, packet, 4ull * std::min<uint32_t>(len, 6u)) == 0 ? 1 : 2;
+		if (std::memcmp(out.dw, packet, 4ull * std::min<uint32_t>(len, 6u)) != 0) return 2;
+		// (F6b) gastado: el mismo paquete en el fotograma siguiente sin captura no lo vuelve a encontrar.
+		auto* rw = const_cast<RecCs*>(&r);
+		uint64_t k = reinterpret_cast<uint64_t>(packet);
+		rw->key.compare_exchange_strong(k, 0, std::memory_order_relaxed);
+		return __rdtsc() - out.tsc > CsViejoTsc ? 3 : 1;
 	}
 	return 2;
 }
@@ -190,14 +205,15 @@ inline void ReportCs() {
 		uint32_t progs = 0;
 		for (auto& q: g_cs_prog[p]) progs += q.load(std::memory_order_relaxed) != 0 ? 1u : 0u;
 		std::printf("[render-nativo] %s compute: dispatches capturados %.0f/s (indirectos %.0f/s), grupos %.0f/s, programas CS "
-		            "%u%s | VERIFICAR: comparados %llu, IGUALES %llu, DISTINTOS %llu, perdidos %llu, sin verificar %lld | "
+		            "%u%s | VERIFICAR: comparados %llu, IGUALES %llu, DISTINTOS %llu, perdidos %llu, viejos %llu, sin verificar %lld | "
 		            "distintos por campo (acum.):",
 		            g_pass_name[p], static_cast<double>(d[DCapt]) / secs, static_cast<double>(d[DIndir]) / secs,
 		            static_cast<double>(d[DGrupos]) / secs, progs,
 		            g_cs_prog_mas[p].load(std::memory_order_relaxed) != 0 ? "+" : "",
 		            static_cast<unsigned long long>(d[DVerif]), static_cast<unsigned long long>(d[DIguales]),
 		            static_cast<unsigned long long>(d[DDistintos]), static_cast<unsigned long long>(d[DPerdidos]),
-		            static_cast<long long>(d[DCapt]) - static_cast<long long>(d[DVerif] + d[DPerdidos]));
+		            static_cast<unsigned long long>(d[DViejos]),
+		            static_cast<long long>(d[DCapt]) - static_cast<long long>(d[DVerif] + d[DPerdidos] + d[DViejos]));
 		for (uint32_t f = 0; f < CsFields; ++f)
 			std::printf(" %s=%llu", CsFieldNames[f], static_cast<unsigned long long>(g_cs_diff[p][f].load(std::memory_order_relaxed)));
 		std::printf(" | heredados (acum.):");
@@ -224,8 +240,8 @@ inline void VerifyDispatch(const uint32_t* packet, uint32_t len, uint64_t cs_add
 	const int got = LookupCs(packet, len, r);
 	if (got == 0) return;
 	const uint32_t pass = r.pass < MaxPasses ? r.pass : 0;
-	if (got == 2) {
-		g_cs_c[pass][DPerdidos].fetch_add(1, std::memory_order_relaxed);
+	if (got == 2 || got == 3) {
+		g_cs_c[pass][got == 2 ? DPerdidos : DViejos].fetch_add(1, std::memory_order_relaxed);
 		ReportCs();
 		return;
 	}
