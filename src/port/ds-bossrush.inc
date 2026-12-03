@@ -1450,6 +1450,11 @@ void TravelWorker(int b) {
 	std::fflush(stdout);
 	std::lock_guard lock(g_m);
 	Say(std::string(I18n::T("Lucha contra: ")) + I18n::T(boss.name) + (!crossed && !safety && !allant && FogOf(b) != nullptr ? std::string(" · ") + I18n::T("Atraviesa la niebla para empezar") : std::string()));
+	// (brjuez) The Judge (Adjudicator, m03_01_00_00_eventboss.lua BossInit_Sinpansya) takes HP damage only on its head (event
+	// body 4748 "Ragdoll_Head01", rates 1.0 / 1.0): the belly (4740, CreateEventBodyPlus 423.7 HP, rates 1 / 0.0) only knocks
+	// it down when emptied (OnEvent_4740 -> SetEventCommand(804, 300)), the limbs and the fat (4746 / 4747, rate 0.0,
+	// AddEventParts_Ignore) repel. The game's own design (log 20261203-024408: every hit on it damage 0), said on screen.
+	if (b == 10) Notice(std::string(I18n::T("Juez")) + ": " + I18n::T("solo le hace daño el pájaro de la cabeza; golpea la espada del vientre para derribarlo"), 'W');
 }
 void TravelNext() { // (g_m held)
 	if (g_queue.empty()) return;
@@ -1996,6 +2001,44 @@ void Tick() {
 					act_told = true;
 					std::printf("[bossrush] %s: jefe QUIETO tras 90 s (vida %d/%d, sin moverse; jugador a %.1f m de el, en %.1f %.1f %.1f)\n", kBosses[fb].name, hp,
 					            act_hp0, Dist3(me, p), me[0], me[1], me[2]);
+					std::fflush(stdout);
+				}
+			}
+			// (brjuez) Does the boss take damage: the player's hits on it (the [inmortal] hook at 0x32cf8a, after FUN_0032d090
+			// computed the damage), how many lowered its HP, and the boss's event bodies (the map script's CreateEventBody /
+			// CreateEventBodyPlus: the event manager *(0x27b27a0) +0x110, 20 slots; body +0x0 max HP, +0x4 HP, +0x10 event id,
+			// +0x14 entity, +0x110 rate to the body, +0x118 rate to the chr's HP, +0x11d / +0x11e off; FUN_00204950 ->
+			// FUN_0028f8a0 (the hit part hit+0xf0 among the body's parts) -> FUN_0028fb00: body HP -= dmg * rate, the chr gets
+			// dmg * rate * rate2). Said at the first hit and then every 5 s while the count changes.
+			if (act_fight == fb) {
+				static int               dm_fight = -1, dm_rush = -1, dm_hits = 0;
+				static Clock::time_point dm_last {};
+				if (dm_fight != fb || dm_rush != g_rush_id.load()) dm_fight = fb, dm_rush = g_rush_id.load(), dm_hits = 0, dm_last = {};
+				const uint64_t                        bchr = ChrByEntity(kArenas[fb].ent);
+				Loader::DemonsSoulsInmortal::HitStat  hs {};
+				if (bchr != 0 && Loader::DemonsSoulsInmortal::PlayerHitsOn(bchr, &hs) && hs.hits != dm_hits &&
+				    (dm_hits == 0 || now - dm_last >= std::chrono::seconds(5))) {
+					dm_hits = hs.hits, dm_last = now;
+					float   p[3] {};
+					int32_t hp = -1;
+					BossState(fb, p, &hp);
+					std::string bodies;
+					if (const uint64_t mgr = Rd64(kEb + 0x27b27a0); mgr != 0)
+						for (int i = 0; i < 20; i++) {
+							const uint64_t body = Rd64(mgr + 0x110 + 8u * static_cast<uint64_t>(i));
+							float          v[2] {}, r[3] {};
+							uint8_t        off[2] {};
+							if (body == 0 || Rd32s(body + 0x14) != kArenas[fb].ent || !Gr(body, v, sizeof(v)) || !Gr(body + 0x110, r, sizeof(r)) ||
+							    !Gr(body + 0x11d, off, sizeof(off)))
+								continue;
+							char t[160];
+							std::snprintf(t, sizeof(t), "%s%d: vida %.0f/%.0f, al cuerpo x%.2f, a la vida del jefe x%.2f%s", bodies.empty() ? "" : "; ",
+							              Rd32s(body + 0x10), v[1], v[0], r[0], r[2], off[0] || off[1] ? " (APAGADO)" : "");
+							bodies += t;
+						}
+					std::printf("[bossrush] %s: DAÑO AL JEFE: golpes del jugador %d, con daño %d (%d puntos), sin daño %d (ultima parte sin daño %d); vida %d/%d%s%s%s\n",
+					            kBosses[fb].name, hs.hits, hs.with_damage, hs.damage_sum, hs.zero, hs.last_zero_part, hp, act_hp0,
+					            hs.with_damage > 0 ? " -> RECIBE DAÑO" : " -> sin daño todavia", bodies.empty() ? "" : "; cuerpos de evento: ", bodies.c_str());
 					std::fflush(stdout);
 				}
 			}
