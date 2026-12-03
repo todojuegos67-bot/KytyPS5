@@ -2086,6 +2086,26 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		const uint32_t c = p.c & 3u;
 		std::memcpy(&R.muestra_a[c], &r[6], 4);
 		std::memcpy(&R.muestra_b[c], &r[7], 4);
+		// (12-04) El primer pixel con el nativo mas cerca (r[6] = A, r[7] = B, r[4] = x | y << 16) y el estado publicado de
+		// la cascada: para ver si es sesgo (diferencia ~ constante/pendiente), cara o geometria.
+		if (r[2] != 0) {
+			static std::chrono::steady_clock::time_point prox[4] {};
+			if (const auto ahora = std::chrono::steady_clock::now(); ahora >= prox[c]) {
+				prox[c] = ahora + std::chrono::seconds(5);
+				float a = 0, b = 0;
+				std::memcpy(&a, &r[6], 4);
+				std::memcpy(&b, &r[7], 4);
+				RnSombras::Dyn d {};
+				(void)RnSombras::LeerDyn(c, d);
+				std::printf("[rn-sombras-px] cascada %u: %u px con el nativo mas cerca; el primero (%u, %u): A %.9g B %.9g (A-B %.3g) | "
+				            "estado publicado: op %u, sesgo %u (constante %g, clamp %g, pendiente %g), cull %u cara %u, viewport "
+				            "%g %g %g %g [%g, %g]\n",
+				            c, r[2], r[4] & 0xffffu, r[4] >> 16u, double(a), double(b), double(a - b), d.depth_compare,
+				            d.bias_enable, double(d.bias_constant), double(d.bias_clamp), double(d.bias_slope), d.cull, d.face,
+				            double(d.vp[0]), double(d.vp[1]), double(d.vp[2]), double(d.vp[3]), double(d.vp[4]), double(d.vp[5]));
+				std::fflush(stdout);
+			}
+		}
 		// (12-03, log 20261203-205912-171: iguales 0 % y la ventana a 51 ms/fot) 8 comparaciones seguidas con menos del 50 %
 		// iguales: la cascada se apaga para la partida (el hilo del juego deja de grabarla: ni CPU ni GPU).
 		// (12-03, log 20261203-214241-693) "Mal" = el nativo queda mas cerca en mas del 1 % de los pixeles (ERROR de verdad).
@@ -2484,7 +2504,10 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 	writes[2].pBufferInfo     = &result;
 	RnSombras::Dyn d {};
 	const bool     less = RnSombras::LeerDyn(c, d) && (d.depth_compare == VK_COMPARE_OP_LESS || d.depth_compare == VK_COMPARE_OP_LESS_OR_EQUAL);
-	const uint32_t size[4] {R.extent.width, R.extent.height, less ? 1u : 0u, 0u};
+	const float    tol_diag = -1.0f; // (tol < 0: el compute guarda el primer pixel con "nativo mas cerca")
+	uint32_t       tol_bits = 0;
+	std::memcpy(&tol_bits, &tol_diag, 4);
+	const uint32_t size[4] {R.extent.width, R.extent.height, less ? 1u : 0u, tol_bits};
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, s.cmp_pipeline);
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, s.cmp_layout, 0, static_cast<uint32_t>(writes.size()),
 	                             writes.data());
