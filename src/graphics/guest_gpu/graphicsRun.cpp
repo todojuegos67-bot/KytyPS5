@@ -80,6 +80,7 @@
 #include "f5p1-techo.h" // (f5p1 techo, KYTY_F5P1_TECHO)
 #include "graphics/host_gpu/renderer/demonsSouls.h"
 #include "blackbox-run.h"
+#include "local/etiq-lote.h" // (etiq-lote, KYTY_ETIQ_LOTE)
 #include "performance-switches.h"
 #include "speculation-state.h"
 #include "xpr-capture.h"
@@ -938,8 +939,38 @@ static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* 
 
 // A guest memory write of the command processor: now, or when a speculative translation is committed
 // (speculation-state.h), in order with its other writes.
+// (etiq-lote) Set by the packet loop for a WRITE_DATA whose sync flush it passed over (EtiqLoteWriteData): its write goes
+// to the protection worker (PageManager::DeferLabelBehindProtection) or, refused, the flush is made here first.
+static thread_local bool t_etiq_write = false;
+// (etiq-lote) The last label deferred so, for the WAIT_REG_MEM after it (EtiqLoteWait); cleared at any other packet that
+// is not a draw / dispatch / state / NOP. And the value such a wait is satisfied with (CommandProcessor::WaitRegMem).
+struct EtiqLoteLabel {
+	uint64_t at = 0, value = 0;
+	uint32_t size = 0;
+};
+static thread_local EtiqLoteLabel t_etiq_last;
+static thread_local EtiqLoteLabel t_etiq_known;
+
 static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
 	MedirLotes::Break(); // (medir-lotes, KYTY_MEDIR_LOTES: corta el lote de draws; una carga si apagado)
+	if (t_etiq_write) [[unlikely]] {
+		t_etiq_write = false;
+		const auto r = PageManager::DeferLabelBehindProtection(reinterpret_cast<uint64_t>(dst), src, size);
+		if (r == PageManager::LabelDefer::Deferred) {
+			// (ww2 / nativo4: the processor wrote it - as at the immediate store below -; the worker stores the bytes.)
+			if (PageManager::WatchPolled() || Libs::Graphics::GpuResourceManager::NativeAllOn())
+				g_processor_labels.Note(reinterpret_cast<uint64_t>(dst), src, size);
+			t_etiq_last = {.at = reinterpret_cast<uint64_t>(dst), .value = 0, .size = size};
+			std::memcpy(&t_etiq_last.value, src, size);
+			EtiqLote::Nota(EtiqLote::Aplazadas);
+			return;
+		}
+		EtiqLote::Nota(r == PageManager::LabelDefer::NothingPending ? EtiqLote::SinNada
+		               : r == PageManager::LabelDefer::Overlap      ? EtiqLote::RechSolape
+		                                                            : EtiqLote::RechOtro);
+		// (As before: the sync flush - waited - the packet loop passed over, then the store.)
+		PageManager::FlushDeferredProtection();
+	}
 	// (A state pass's: its record keeps it.)
 	if (auto* record = Spec::t_record) {
 		for (uint32_t offset = 0; offset < size; offset += 4) {
@@ -1025,6 +1056,59 @@ bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t f
 	return false;
 }
 
+// (etiq-lote, local/etiq-lote.h) A WRITE_DATA of 1-2 words (a label) whose sync flush the packet loop may pass over: its
+// store goes to the protection worker, behind the no-access ranges (WriteGuestMemory, t_etiq_write). The conditions of
+// DeferLabelWrite (no speculation, record, recorder, KYTY_PAR_QUEUES; the GPU thread) and no native memory, no C5 label
+// pending there.
+static bool EtiqLoteWriteData(const uint32_t* packet, uint32_t remaining_dw, bool state_only, bool speculating) {
+	if (!EtiqLote::On()) return false;
+	const uint32_t count = (packet[0] >> 16u) & 0x3fffu;
+	if (count < 3 || count > 4 || remaining_dw < count + 2) return false;
+	const uint32_t control = packet[1];
+	const uint32_t dst_sel = ((control >> 30u) & 0x1u) | ((control >> 7u) & 0x1eu);
+	if (dst_sel != 0 && dst_sel != 2 && dst_sel != 4 && dst_sel != 5 && dst_sel != 6) return false;
+	const bool     one  = ((control >> 16u) & 0x1u) != 0;
+	const uint64_t dst  = packet[2] | (static_cast<uint64_t>(packet[3]) << 32u);
+	const uint32_t size = one ? 4u : (count - 2) * 4u;
+	if (dst < 0x10000 || (dst & 3u) != 0) return false;
+	if (state_only || speculating || Spec::t_record != nullptr || Spec::Current() != nullptr || ParQueues::On() ||
+	    kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0 || !GuestGpu::IsGpuThread() ||
+	    CommandScheduler::ThreadRecorder() != nullptr || PageManager::NativeWriteWatch() ||
+	    (g_deferred_labels.count.load(std::memory_order_acquire) != 0 && g_deferred_labels.Overlaps(dst, size))) {
+		EtiqLote::Nota(EtiqLote::RechOtro);
+		return false;
+	}
+	return true;
+}
+
+// (etiq-lote) A WAIT_REG_MEM on the label just deferred (t_etiq_last) whose condition that label's value satisfies: no
+// flush (it does not block: nothing the guest can observe happens here) and CommandProcessor::WaitRegMem takes that value
+// (t_etiq_known) instead of memory's, which the worker may not have stored yet.
+static bool EtiqLoteWait(const uint32_t* packet, uint32_t remaining_dw, uint32_t opcode) {
+	const auto last = t_etiq_last;
+	if (last.size == 0) return false;
+	const bool     is64 = opcode == Pm4::IT_WAIT_REG_MEM_64;
+	const uint32_t len  = is64 ? 9u : 7u;
+	if (KYTY_PM4_LEN(packet[0]) != len || remaining_dw < len || KYTY_PM4_R(packet[0]) != 0u) return false;
+	const uint32_t ctrl = packet[1];
+	if ((ctrl & 0x10u) == 0) return false;
+	const uint32_t wait_op = is64 ? (((ctrl >> 8u) & 0x1u) | ((ctrl >> 5u) & 0x6u)) : (((ctrl >> 8u) & 0x3u) | ((ctrl >> 4u) & 0xcu));
+	if ((wait_op & ~1u) != 0) return false;
+	const uint32_t func = ctrl & 0x7u;
+	if (func == 0 || func == 7) return false;
+	const uint64_t align = is64 ? 0x7u : 0x3u;
+	const uint64_t addr  = (packet[2] & ~align) | (static_cast<uint64_t>(packet[3] & 0x3ffffu) << 32u);
+	const uint32_t wsize = is64 ? 8u : 4u;
+	if (addr < last.at || addr + wsize > last.at + last.size) return false;
+	uint64_t value = 0;
+	std::memcpy(&value, reinterpret_cast<const uint8_t*>(&last.value) + (addr - last.at), wsize);
+	const uint64_t ref  = is64 ? (packet[4] | (static_cast<uint64_t>(packet[5]) << 32u)) : packet[4];
+	const uint64_t mask = is64 ? (packet[6] | (static_cast<uint64_t>(packet[7]) << 32u)) : packet[5];
+	if (!TestWaitRegMemValue(value, ref, mask, func)) return false;
+	t_etiq_known = {.at = addr, .value = value, .size = wsize};
+	return true;
+}
+
 template <typename T>
 void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, uint32_t poll,
                                   uint32_t wait_op) {
@@ -1035,7 +1119,14 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 
 	(void)poll;
 	BreakComputeChain();
-	const T value = ReadGuestMemory(addr);
+	// (etiq-lote) Satisfied by the label just deferred to the protection worker (EtiqLoteWait): its value, not memory's.
+	T value {};
+	if (t_etiq_known.size == sizeof(T) && t_etiq_known.at == reinterpret_cast<uint64_t>(addr)) [[unlikely]] {
+		std::memcpy(&value, &t_etiq_known.value, sizeof(T));
+		t_etiq_known = {};
+	} else {
+		value = ReadGuestMemory(addr);
+	}
 	// (A speculation's, satisfied by what memory holds: satisfied at its commit too, Spec::WaitCheck. By its pending
 	// writes: they come first; by a previous speculation's: its chain reads.)
 	if (auto* spec = Spec::Current(); spec != nullptr && TestWaitRegMemValue(value, ref, mask, func) &&
@@ -3013,7 +3104,26 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		if (opcode == Pm4::IT_NOP && KYTY_PM4_R(packet_header) == Pm4::R_ZERO && remaining_dw >= 2 &&
 		    (packet[1] & 0xffff0000u) == 0x68750000u)
 			CensoPm4::Retag(CensoPm4::KNopMarker);
-		if (!KeepsDeferredProtection(opcode)) {
+		// (etiq-lote, KYTY_ETIQ_LOTE; local/etiq-lote.h) A label's WRITE_DATA and the WAIT_REG_MEM on it pass over the sync
+		// flush: the label goes to the protection worker behind the ranges (the guest sees it only after them).
+		bool etiq_skip = false;
+		if (!KeepsDeferredProtection(opcode) && EtiqLote::Modo() != 0) [[unlikely]] {
+			t_etiq_known = {};
+			t_etiq_write = false; // (a WRITE_DATA's whose handler did not store: nothing was written, nothing deferred)
+			if (opcode == Pm4::IT_WRITE_DATA) {
+				if (const uint32_t c = (packet_header >> 16u) & 0x3fffu; c == 3 || c == 4) EtiqLote::NotaEtiqueta();
+				etiq_skip    = EtiqLoteWriteData(packet, remaining_dw, m_state_only, spec != nullptr);
+				t_etiq_write = etiq_skip;
+			} else if ((opcode == Pm4::IT_WAIT_REG_MEM || opcode == Pm4::IT_WAIT_REG_MEM_64) && !m_state_only && spec == nullptr) {
+				etiq_skip = EtiqLoteWait(packet, remaining_dw, opcode);
+				if (etiq_skip) {
+					PageManager::NoteSkippedFlush();
+					EtiqLote::Nota(EtiqLote::EsperasSabidas);
+				}
+			}
+			if (opcode != Pm4::IT_NOP) t_etiq_last = {}; // (a deferred WRITE_DATA sets it again in its handler)
+		}
+		if (!KeepsDeferredProtection(opcode) && !etiq_skip) {
 			const uint32_t censo_key = CensoPm4::Current(); // (r0: the flush's time apart, then the packet's again)
 			// (FLUSH-ASYNC, KYTY_FLUSH_ASYNC=1) Packets that write no memory, wait for nothing and signal nothing: the
 			// pending no-access ranges go to a worker (joined before the next flush or protection of this thread).

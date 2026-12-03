@@ -73,6 +73,16 @@ public:
 	static void SetLoteSite(uint32_t site) noexcept;         // (PROT-LOTE v2: the next sync flush's origin, for the log)
 	// (FLUSH-ASYNC, KYTY_FLUSH_ASYNC=1) Before a packet that lets the guest learn nothing: the ranges go to a worker.
 	static void FlushDeferredProtectionAsync() noexcept;
+	// (etiq-lote, KYTY_ETIQ_LOTE; local/etiq-lote.h) On the GPU thread with PROT-LOTE: the label [at, at + size) (size <= 8)
+	// = *value is written by the protection worker after every batch in flight and the ranges pending now (handed off
+	// with it): the guest sees it only once those no-access ranges are in effect, as after FlushDeferredProtection, and
+	// this thread does not wait. Deferred: done. NothingPending: nothing in flight or pending (write it now: no wait
+	// either). Overlap / Off: nothing done (a watched page or a pending / in-flight range near it; no PROT-LOTE, native
+	// memory): flush and write as before.
+	enum class LabelDefer { Deferred, NothingPending, Overlap, Off };
+	[[nodiscard]] static LabelDefer DeferLabelBehindProtection(uint64_t at, const void* value, uint32_t size) noexcept;
+	// (etiq-lote) A flush point passed over (a wait satisfied by a deferred label): the observation epoch moves as there.
+	static void NoteSkippedFlush() noexcept;
 	// Moves with each flush of the calling thread's deferred read protections: on the GPU thread, before each point at
 	// which the guest can learn that work it submitted ran (above). Until then the guest writes no memory that work
 	// reads: guest memory the GPU thread's translation reads twice in one epoch was not changed by the guest in

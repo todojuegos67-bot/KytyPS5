@@ -10,6 +10,7 @@
 #include "local/vp-render.h"     // (vp-render: KYTY_VP_RENDER / KYTY_RENDER_IDEAL)
 #include "local/copia-libera.h"  // (copia-libera: KYTY_COPIA_LIBERA / _AB)
 #include "local/prot-lote-ab.h"   // (prot-lote-ab: KYTY_PROT_LOTE=1/2)
+#include "local/etiq-lote.h"      // (etiq-lote: KYTY_ETIQ_LOTE)
 #include "local/aplicar-reves.h"  // (aplicar-reves: KYTY_APLICAR_REVES / _AB)
 
 #include "graphics/host_gpu/regionDefinitions.h"
@@ -989,10 +990,18 @@ struct PageManager::Impl {
 	// memory write, wait, guest command, submit: FlushReadProtect) waits for all of them, as before: what the guest can
 	// observe is unchanged (the no-access is in effect before anything tells the guest the GPU work is done). The pages
 	// stay deferred until then exactly as DeferReadProtection already left them pending until the next flush.
+	// (etiq-lote) A batch may carry a label: written (memcpy) by the worker right after the batch's ranges, so that it is
+	// visible only once every no-access range handed off before it is in effect (local/etiq-lote.h).
+	struct LoteItem {
+		uint64_t                  seq = 0;
+		std::vector<PendingRange> ranges;
+		uint64_t                  label_at = 0, label_value = 0;
+		uint32_t                  label_size = 0;
+	};
 	struct LoteFlusher {
 		std::mutex                                                   mutex;
 		std::condition_variable                                      cv;
-		std::vector<std::pair<uint64_t, std::vector<PendingRange>>> queue;
+		std::vector<LoteItem>                                        queue;
 		std::atomic<uint64_t>                                        done {0};
 		// (producer only)
 		uint64_t                                         issued = 0;
@@ -1000,21 +1009,24 @@ struct PageManager::Impl {
 		LoteFlusher() {
 			std::thread([this] {
 				for (;;) {
-					std::vector<std::pair<uint64_t, std::vector<PendingRange>>> work;
+					std::vector<LoteItem> work;
 					{
 						std::unique_lock lock(mutex);
 						cv.wait(lock, [&] { return !queue.empty(); });
 						work.swap(queue);
 					}
-					for (auto& [seq, ranges]: work) {
+					for (auto& item: work) {
 						const auto start = std::chrono::steady_clock::now();
 						{
 							const Raiz::OriginScope origin(Raiz::ProtReadFlush);
-							for (const auto& range: ranges) ProtectHost(range.begin, range.end - range.begin, NO_ACCESS_PROTECTION);
+							for (const auto& range: item.ranges) ProtectHost(range.begin, range.end - range.begin, NO_ACCESS_PROTECTION);
 						}
 						g_lote_apply_ns.fetch_add(ElapsedNs(start), std::memory_order_relaxed);
-						g_lote_applied_ranges.fetch_add(ranges.size(), std::memory_order_relaxed);
-						done.store(seq, std::memory_order_release);
+						g_lote_applied_ranges.fetch_add(item.ranges.size(), std::memory_order_relaxed);
+						// (etiq-lote) After its batch: the label the GPU thread did not wait to write.
+						if (item.label_size != 0)
+							std::memcpy(reinterpret_cast<void*>(item.label_at), &item.label_value, item.label_size);
+						done.store(item.seq, std::memory_order_release);
 						done.notify_all();
 					}
 				}
@@ -1096,10 +1108,46 @@ struct PageManager::Impl {
 		ProtLoteAb::NoteHandOff(g_read_protects.size());
 		{
 			std::lock_guard lock(f.mutex);
-			f.queue.emplace_back(seq, std::move(g_read_protects));
+			f.queue.push_back(LoteItem {.seq = seq, .ranges = std::move(g_read_protects)});
 		}
 		f.cv.notify_one();
 		g_read_protects.clear();
+	}
+	// (etiq-lote) The label [at, at + size) = value, written by the worker after every batch in flight and the ranges
+	// pending now (handed off with it, as at an async flush). Producer thread with PROT-LOTE only.
+	static PageManager::LabelDefer LoteHandOffLabel(uint64_t at, const void* value, uint32_t size) noexcept {
+		if (!LoteOn() || size == 0 || size > 8) return PageManager::LabelDefer::Off;
+		const bool in_flight = t_lote != nullptr && t_lote->done.load(std::memory_order_acquire) < t_lote->issued;
+		if (!in_flight && g_read_protects.empty()) return PageManager::LabelDefer::NothingPending;
+		const uint64_t end = at + size;
+		// (Its pages: none of a pending or in-flight no-access range - the worker's store would fault on them and read back
+		// GPU work not even submitted -, none a watcher holds now - checked by the caller, WatchedSpan.)
+		for (const auto& range: g_read_protects)
+			if (range.begin < end + PAGE_SIZE && at < range.end + PAGE_SIZE) return PageManager::LabelDefer::Overlap;
+		if (t_lote != nullptr) {
+			LotePrune(*t_lote);
+			for (const auto& [range, seq]: t_lote->inflight)
+				if (range.begin < end + PAGE_SIZE && at < range.end + PAGE_SIZE) return PageManager::LabelDefer::Overlap;
+		}
+		t_lote_producer = true;
+		LoteReport();
+		auto&      f   = Lote();
+		const auto seq = ++f.issued;
+		for (const auto& range: g_read_protects) f.inflight.emplace_back(range, seq);
+		// (A later protection of this thread over the label's page waits for the label: LoteWaitOverlapping.)
+		f.inflight.emplace_back(PendingRange {PageStart(at), PageStart(end - 1) + PAGE_SIZE}, seq);
+		g_lote_batches.fetch_add(1, std::memory_order_relaxed);
+		g_lote_ranges.fetch_add(g_read_protects.size(), std::memory_order_relaxed);
+		ProtLoteAb::NoteHandOff(g_read_protects.size());
+		LoteItem item {.seq = seq, .ranges = std::move(g_read_protects), .label_at = at, .label_value = 0, .label_size = size};
+		std::memcpy(&item.label_value, value, size);
+		{
+			std::lock_guard lock(f.mutex);
+			f.queue.push_back(std::move(item));
+		}
+		f.cv.notify_one();
+		g_read_protects.clear();
+		return PageManager::LabelDefer::Deferred;
 	}
 	// A sync point: the pending ranges applied here (as before) after every batch in flight (order kept).
 	static void LoteSyncFlush() noexcept {
@@ -1116,6 +1164,7 @@ struct PageManager::Impl {
 			g_lote_site_waits[site].fetch_add(1, std::memory_order_relaxed);
 			g_lote_site_ns[site].fetch_add(ns, std::memory_order_relaxed);
 			ProtLoteAb::NoteWait(false, ns);
+			EtiqLote::NotaEspera(ns); // (etiq-lote: por lado del A/B)
 		}
 		if (t_lote != nullptr) t_lote->inflight.clear();
 		if (!g_read_protects.empty()) {
@@ -1167,6 +1216,7 @@ struct PageManager::Impl {
 		}
 		std::printf("\n");
 		std::fflush(stdout);
+		EtiqLote::Informe(); // (etiq-lote)
 	}
 
 	static void FlushReadProtect() noexcept {
@@ -2374,10 +2424,29 @@ void PageManager::FlushDeferredProtection() noexcept {
 	++g_observation_epoch;
 }
 
+// (etiq-lote) local/etiq-lote.h. The observation epoch moves as at an async flush: the guest learns nothing until the
+// label lands, after the ranges.
+PageManager::LabelDefer PageManager::DeferLabelBehindProtection(uint64_t at, const void* value, uint32_t size) noexcept {
+	if (NativeMemoryNoReadWatch() || g_native_write_watch) return LabelDefer::Off;
+	if (auto* owner = GetReleaseQueue().owner.load(std::memory_order_acquire); owner != nullptr) {
+		uint64_t first = 0, end = 0;
+		if (owner->WatchedSpan(at, size, &first, &end)) return LabelDefer::Overlap;
+	} else {
+		return LabelDefer::Off;
+	}
+	const auto r = Impl::LoteHandOffLabel(at, value, size);
+	if (r == LabelDefer::Deferred) ++g_observation_epoch;
+	return r;
+}
+
 // (FLUSH-ASYNC) KYTY_FLUSH_ASYNC=1: the pending ranges applied by a worker (joined at the next flush or protection
 // change of this thread); off, the same as FlushDeferredProtection.
 void PageManager::FlushDeferredProtectionAsync() noexcept {
 	Impl::FlushReadProtectAsync();
+	++g_observation_epoch;
+}
+
+void PageManager::NoteSkippedFlush() noexcept {
 	++g_observation_epoch;
 }
 
