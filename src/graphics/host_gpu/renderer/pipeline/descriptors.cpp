@@ -1600,7 +1600,7 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 	// Shadow-map arrays (a depth-compare sample, a depth image, or memory the GPU renders into: the 80-layer spot-light
 	// shadow pool) keep every layer to the T#'s last: the layer bound solved from the shader can miss the light's layer,
 	// which then reads a clamped, wrong layer (spot-shadow artifacts, as with the depth-array full re-upload).
-	// (vram8, 11-23) KYTY_VRAM8_BC_BOUND (default: on with small video memory, the 8 GB cards and their simulation; =1 on
+	// (vram8, 11-23) KYTY_VRAM8_BC_BOUND (default: on with any video memory since 12-03, POOL-CAPAS below; =1 on
 	// any card, =0 off): not for a block-compressed array the GPU's writes are only next to. The GPU renders no BC
 	// texture, so "GPU-written" there is another resource over the same memory (the shadow pool's lent layers inside the
 	// streamed BC7 texture pool), not a shadow map: such a view keeps the shader's layer bound (ArrayViewLayers, as every
@@ -1614,7 +1614,17 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 	// (etapa2, 11-23) On again by default on a small video memory heap: log 20261123-211651 exercised it, "array view
 	// held as layers 2865..3440 of 3441 (0x10bc100000)": the BC7 pool view widened to its last layer, a 576-layer
 	// image uploaded whole in 2756 ms (3.2 s frame), the same case as the 671 layers of log 114208.
-	const bool bc_bound = bc_bound_env == 1 || (bc_bound_env < 0 && texture_cache.SmallVramHeap());
+	// (POOL-CAPAS, 12-03) Encendido con cualquier VRAM (antes solo con poca): log 20261203-024408 (RTX 5080 16 GB, 1440p,
+	// Boss Rush, Juez m03_01): las vistas 1024x1024 BC del pool de texturas desde la capa 2145 (0x1089100000 = T#
+	// 0x1003000000 + 2145 capas de 1 MiB; 0x10a1500000) se ensancharon por "GPU cerca" (las capas prestadas a las sombras
+	// dentro del pool, "chunked upload ... with GPU-written bytes") a 752, 2016 y 1984 capas: arrays dispersos con 512 +
+	// 1376 + 1008 MiB de capas ligadas, subidas de 49-125 ms, fotogramas de 2.2 y 3.8 s y el proceso en 14.4 GB (techo
+	// 12.5 GB). Ghidra 01.007.000: el juego reparte las capas de cada pool por clases de tamano con un mapa de 512 bits
+	// (0xac4980: 8 palabras en clase*0x60+0x10, la capa en CTexture+0x68), compromete la capa con 0x901030 y la suelta
+	// con 0x901110 (lista diferida 0xac4e00); la GPU no escribe nunca un formato BC, asi que lo escrito por la GPU en ese
+	// rango es otro recurso (sombras) y la vista BC conserva el limite de capas del shader (ArrayViewLayers), como todas
+	// las demas vistas del pool (2145..2400 en el mismo log). KYTY_VRAM8_BC_BOUND=0: como antes (ensanchada).
+	const bool bc_bound = bc_bound_env != 0;
 	if (desc.info.resources.layers > 1 && desc.view_info.base_layer < desc.info.resources.layers &&
 	    (resource.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2DArray ||
 	     resource.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim1DArray)) {
@@ -1627,8 +1637,20 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 			desc.view_info.layer_count = all;
 		} else if (gpu_near && all > desc.view_info.layer_count) {
 			Vram8::kept_n.fetch_add(1, std::memory_order_relaxed);
-			Vram8::kept_bytes.fetch_add(desc.info.data.size / desc.info.resources.layers * (all - desc.view_info.layer_count),
-			                            std::memory_order_relaxed);
+			const uint64_t evita = desc.info.data.size / desc.info.resources.layers * (all - desc.view_info.layer_count);
+			Vram8::kept_bytes.fetch_add(evita, std::memory_order_relaxed);
+			// (POOL-CAPAS) Las primeras, con su rango: la vista queda en su limite de capas del shader.
+			if (evita >= (uint64_t {64} << 20u)) {
+				static std::atomic<uint32_t> reports {0};
+				if (reports.fetch_add(1, std::memory_order_relaxed) < 16) {
+					std::printf("[pool-capas] vista BC del pool sin ensanchar: 0x%llx %ux%u capas %u..%u de %u (limite del shader; "
+					            "ensanchada serian %u capas, %llu MiB mas)\n",
+					            static_cast<unsigned long long>(desc.info.data.address), width, height, desc.view_info.base_layer,
+					            desc.view_info.base_layer + desc.view_info.layer_count - 1u, desc.info.resources.layers, all,
+					            static_cast<unsigned long long>(evita >> 20u));
+					std::fflush(stdout);
+				}
+			}
 		}
 	}
 	desc.type = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;

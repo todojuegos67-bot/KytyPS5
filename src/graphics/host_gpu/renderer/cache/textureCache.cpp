@@ -9813,6 +9813,9 @@ void TextureCache::RunGarbageCollector() {
 				std::printf("[vram-drv] reup-firma: misma direccion con OTRA textura (no es re-subida, no se protege) %llu (%llu MiB)\n",
 				            static_cast<unsigned long long>(VramDrv::g_reup_otra_n.load()),
 				            static_cast<unsigned long long>(VramDrv::g_reup_otra_bytes.load() >> 20u));
+			// (POOL-CAPAS) Vistas BC del pool que conservan el limite de capas del shader (KYTY_VRAM8_BC_BOUND, ya por defecto).
+			std::printf("[pool-capas] binds de vistas BC del pool sin ensanchar (limite de capas del shader) %llu\n",
+			            static_cast<unsigned long long>(Vram8::kept_n.load(std::memory_order_relaxed)));
 			std::printf("[vram-reposo] pasadas vacias %llu -> reposo de %llu fotogramas; pasadas ahorradas %llu\n",
 			            static_cast<unsigned long long>(VramDrv::g_reposo_vacias.load()),
 			            static_cast<unsigned long long>(VramDrv::ReposoTicks),
