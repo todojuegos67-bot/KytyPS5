@@ -2125,7 +2125,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            "(ERROR) %llu px, emulado mas cerca (cobertura que falta) %llu px, error max %g | validada %s | "
 		            "SUSTITUIDAS %llu (tramos asociados %llu, rechazadas aqui %llu%s%s) | descartadas %llu: sin_malla %llu "
 		            "sin_estado_dinamico %llu sin_vulkan %llu sin_camara %llu sin_lista %llu | mallas subidas al anillo %llu "
-		            "(%.1f MB) | F2c draws con PS que descarta %llu, omitidos sin textura %llu, sin UV legible %llu, mallas con vertices a cero o invalidos %llu; texturas "
+		            "(%.1f MB) | F2c draws con PS que descarta %llu, omitidos sin textura %llu, sin UV legible %llu, mallas con vertices a cero o invalidos %llu, cerradas en otro hilo %llu; texturas "
 		            "resueltas %llu, no resolubles %llu, cambiadas al ejecutar %llu, pasadas a lectura %llu\n",
 		            c, v(RnSombras::CInstancias), v(RnSombras::CGrabadas),
 		            v(RnSombras::CInstancias) ? double(v(RnSombras::CGrabNs)) / 1e6 / double(v(RnSombras::CInstancias)) : 0.0,
@@ -2145,7 +2145,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            R.why[c] != nullptr ? R.why[c] : "", v(RnSombras::CDescartadas), v(RnSombras::CSinMalla),
 		            v(RnSombras::CSinDyn), v(RnSombras::CSinVk), v(RnSombras::CSinCamara), v(RnSombras::CSinLista),
 		            v(RnSombras::CSubidas), double(v(RnSombras::CSubidaBytes)) / 1e6, v(RnSombras::CFrag),
-		            v(RnSombras::CSinTextura), v(RnSombras::CSinUv), v(RnSombras::CVertCero), static_cast<unsigned long long>(R.tex_ok),
+		            v(RnSombras::CSinTextura), v(RnSombras::CSinUv), v(RnSombras::CVertCero), v(RnSombras::COtroHilo), static_cast<unsigned long long>(R.tex_ok),
 		            static_cast<unsigned long long>(R.tex_mal), static_cast<unsigned long long>(R.tex_cambiada),
 		            static_cast<unsigned long long>(R.tex_transit));
 	}
