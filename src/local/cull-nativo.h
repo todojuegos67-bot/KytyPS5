@@ -721,7 +721,13 @@ inline std::atomic<uint64_t> g_par_ajeno_ok {0};
 // (paso 3c) Por que un objeto esta "frio": volcado de los primeros por ventana.
 inline std::atomic<uint32_t> g_frio_volc {0};
 inline std::atomic<uint64_t> g_frio_sin_bloque {0}, g_frio_par {0}, g_frio_pocas {0}, g_bloque_reinicios {0};
-inline void NotaFrio(uint64_t reg, uint64_t par_cull, const Bloque* bl, bool par_sin_lod = false) {
+inline void NotaFrio(uint64_t reg, uint64_t par_cull, const Bloque* bl, bool par_sin_lod = false, const Bloque* bp = nullptr,
+                     uint64_t reg_bp = 0) {
+	if (bp != nullptr && g_frio_volc.load(std::memory_order_relaxed) < 5)
+		std::printf("[cull-nativo-ab] FRIO par: el par 0x%llx (tabla+0) lo escribe el LOD del registro 0x%llx (%s): instancias %u, "
+		            "LOD calculados %u (minimo %u)\n",
+		            static_cast<unsigned long long>(par_cull), static_cast<unsigned long long>(reg_bp), reg_bp == reg ? "el mismo" : "OTRO",
+		            bp->n, bp->actualizaciones, kCaliente);
 	(bl == nullptr ? g_frio_sin_bloque : par_sin_lod ? g_frio_par : g_frio_pocas).fetch_add(1, std::memory_order_relaxed);
 	if (g_frio_volc.fetch_add(1, std::memory_order_relaxed) < 5)
 		std::printf("[cull-nativo-ab] FRIO: registro 0x%llx (s8 del cull), par 0x%llx (tabla+0) | LOD visto: %s, par del LOD 0x%llx, "
@@ -1696,7 +1702,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 	Fase(FTrozos);
 	{
 		const float h = HizObjeto(t[1].Base()); // (paso 2g)
-		if (h < 0.0f) return no(NHizDesc);
+		if (h < 0.0f && HizCpuUsable() == nullptr) return no(NHizDesc); // (paso 3e) con HiZ en la CPU decide ella
 		if (h > HizMax() && HizCpuUsable() == nullptr) return no(NHizMucho); // (hiz-cpu: con HiZ en la CPU, nativo)
 	}
 	// Las salidas: sin bytes de la GPU (si no, la escritura de la CPU chocaria con lo que la GPU posee ahi).
@@ -1721,7 +1727,8 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 				if (const auto ib = g_bloques.find(ip->second); ib != g_bloques.end() && ib->second.par == t[0].Base()) bp = &ib->second;
 		}
 		if (it == g_bloques.end() || bp == nullptr || it->second.actualizaciones < kCaliente || bp->actualizaciones < kCaliente) {
-			NotaFrio(reg.Base(), t[0].Base(), it == g_bloques.end() ? nullptr : &it->second, it != g_bloques.end() && bp == nullptr);
+			NotaFrio(reg.Base(), t[0].Base(), it == g_bloques.end() ? nullptr : &it->second, it != g_bloques.end() && bp == nullptr, bp,
+			         bp == nullptr ? 0 : g_reg_de_par.at(t[0].Base()));
 			return no(NFrio);
 		}
 		if (bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
