@@ -1165,7 +1165,15 @@ void FaceBoss(int b, const char* when, const FaceOut* first = nullptr) {
 		}
 		float at[3] {};
 		bool  push = false;
-		if (door != nullptr && !pushed) {
+		if (door != nullptr && !pushed && b == 2) {
+			// (brarena) Penetrador: the arena's "boss logic ON" region 2885 (MSB m02_02 "ボスロジックON", box 22 x 45.5 x 1.8
+			// at -116.39 89.81 725.20 rotY 20) starts 22.75 m before its centre: the walk cut by the intro cutscene
+			// (OnEvent_1036_RemoStart's StopLoopAnimation) leaves him at 703.9, 0.16 m OUTSIDE it (logs 083713 /
+			// 090300: the boss walked out to him). The game itself then warps him to 2920 (Warp(LOCAL_PLAYER, 2920),
+			// legacy_instances.cgpr: -122.75 90.00 707.97, 4.4 m inside 2885, in the cutscene region 2897): put there.
+			constexpr float k2920[3] = {-122.75f, 90.00f, 707.97f};
+			if (std::hypot(me[0] - k2920[0], me[2] - k2920[2]) > 1.0f) at[0] = k2920[0], at[1] = k2920[1] + 0.05f, at[2] = k2920[2], push = true;
+		} else if (door != nullptr && !pushed) {
 			const float past = (me[0] - door->box[0]) * dir[0] + (me[2] - door->box[2]) * dir[1];
 			if (past > 1.0f && past < kSep - 0.5f) { // (crossed the wall, the walk cut short: at most 2.5 m more, along the game's own walk)
 				const float side = (me[0] - door->box[0]) * dir[1] - (me[2] - door->box[2]) * dir[0];
@@ -1233,7 +1241,7 @@ void FaceBoss(int b, const char* when, const FaceOut* first = nullptr) {
 	            dbody < 20.0f ? (turned == 0 ? "ya miraba" : "girado") : "NO quedo mirando al jefe", cyaw0 * kDeg, cy * kDeg, cpitch0 * kDeg, cp * kDeg,
 	            look * kDeg, behind ? "DETRAS del personaje, mirando al jefe" : "NO quedo detras", dbody, dcam,
 	            dbody < 20.0f && dcam < 20.0f && behind ? "DE ESPALDAS A LA CAMARA, de cara al jefe" : "MAL (se le ve de frente o de lado)", std::min(tries, kTries), turned, busy,
-	            first != nullptr && first->done == 1 ? "; el 1o en el fotograma del fin del paseo" : "", pushed ? "; metido 3.5 m desde la puerta (paseo cortado)" : "",
+	            first != nullptr && first->done == 1 ? "; el 1o en el fotograma del fin del paseo" : "", pushed ? (b == 2 ? "; puesto en el punto 2920 del juego (dentro de la region de combate 2885)" : "; metido 3.5 m desde la puerta (paseo cortado)") : "",
 	            own_move ? "; el jugador ya se movia solo: se le deja" : "");
 	std::fflush(stdout);
 }
@@ -1595,7 +1603,15 @@ bool InsideAfterWalk(int b) {
 	const float past    = (me[0] - d->box[0]) * dx + (me[2] - d->box[2]) * dz;
 	const float limit   = 0.5f * std::min(d->dims[0], d->dims[1]);
 	const float me_boss = std::hypot(bpos[0] - me[0], bpos[2] - me[2]), door_boss = std::hypot(bpos[0] - d->box[0], bpos[2] - d->box[2]);
-	const bool  in      = past >= limit && me_boss < door_boss;
+	bool        in      = past >= limit && me_boss < door_boss;
+	const char* arena   = "";
+	if (b == 2) { // (brarena) Penetrador: inside the boss-logic region 2885 (box 22 x 45.5 x 1.8 at -116.39 89.81 725.20, rotY 20)?
+		const float r = 20.0f / 57.29578f, ex = me[0] + 116.39f, ez = me[2] - 725.20f;
+		const float lx = ex * std::cos(r) - ez * std::sin(r), lz = ex * std::sin(r) + ez * std::cos(r), ly = me[1] - 89.81f;
+		const bool  in2885 = std::fabs(lx) <= 11.0f && std::fabs(lz) <= 22.75f && ly >= -0.5f && ly <= 1.8f;
+		arena = in2885 ? "; region de combate 2885: DENTRO" : "; region de combate 2885: FUERA";
+		in    = in && in2885;
+	}
 	const float face    = std::atan2(bpos[0] - me[0], bpos[2] - me[2]);
 	const float off     = std::fabs(WrapPi(Facing(yaw) - face)); // (brespalda) where he faces = body yaw + 180
 	constexpr float kDeg = 57.29578f;
@@ -1607,7 +1623,7 @@ bool InsideAfterWalk(int b) {
 	std::printf("[bossrush] %s: tras el paseo: %s (jugador en %.2f %.2f %.2f: %.2f m mas alla del centro de la puerta hacia la arena, limite %.2f; a %.1f m del jefe, la puerta a %.1f m); "
 	            "mira %s (personaje mira hacia %.1f, al jefe %.1f; angulos del cuerpo +0x10: %.3f %.3f %.3f %.3f)%s\n",
 	            kBosses[b].name, in ? "DENTRO" : "FUERA", me[0], me[1], me[2], past, limit, me_boss, door_boss,
-	            off < 0.35f ? "al jefe" : off > 2.5f ? "AL REVES (de espaldas al jefe)" : "de lado", Facing(yaw) * kDeg, face * kDeg, ang[0], ang[1], ang[2], ang[3], in ? "" : ": red de seguridad (punto de inicio de la arena)");
+	            off < 0.35f ? "al jefe" : off > 2.5f ? "AL REVES (de espaldas al jefe)" : "de lado", Facing(yaw) * kDeg, face * kDeg, ang[0], ang[1], ang[2], ang[3], in ? arena : ": red de seguridad (punto de inicio de la arena)");
 	std::fflush(stdout);
 	return in;
 }
