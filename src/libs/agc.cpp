@@ -35,6 +35,8 @@
 #include "local/perfil-juego.h" // (perfil-juego, KYTY_PERFIL_JUEGO)
 #include "local/retardo-ab.h" // (causa-juego)
 #include "local/ds-censo-dcb.h" // (w7, KYTY_CENSO_DCB: censo por DCB y sitio del juego)
+#include "local/cull-nativo.h"  // (cull-nativo paso 3: cull del XPR calculado en el envio, hilo del juego)
+#include "kernel/memory.h"
 #include "native/native-render.h" // (f5, KYTY_NATIVE_RENDER)
 #include "native/rn/render-nativo.h" // (render-nativo fase 1, KYTY_RENDER_NATIVO)
 
@@ -4275,6 +4277,22 @@ static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
 	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords}, {});
 }
 
+// (cull-nativo paso 3) La DCB que envia el juego, vista en su hilo antes de pasarla al render (KYTY_CULL_NATIVO_VERIFICAR
+// o una ventana KYTY_CULL_NATIVO_AB; si no, una lectura de un bool).
+static void CullNativoEnvio(const uint32_t* dcb, uint32_t dw) {
+	if (!CullNativo::Verificar()) return;
+	namespace Mem = Libs::LibKernel::Memory;
+	CullNativo::EnEnvio(
+	    dcb, dw, [](uint64_t at, void* out, uint64_t n) { return Mem::TryReadBackingToHost(at, out, n); },
+	    [](uint64_t at, uint64_t n) { return Mem::ReadFaults(at, n); },
+	    [](uint64_t at, uint64_t n) { return (Mem::RaizSettleRange(at, n, 2u, 2) & (Mem::RaizSettleBusy | Mem::RaizSettlePending)) != 0; },
+	    [](uint64_t at, const void* data, uint64_t n) -> int {
+		    // Escritura normal de la CPU en la memoria del juego: la proteccion y el seguimiento del emulador la ven.
+		    std::memcpy(reinterpret_cast<void*>(at), data, n);
+		    return 1;
+	    });
+}
+
 int KYTY_SYSV_ABI AgcDriverSubmitDcb(const Packet* packet) {
 	PRINT_NAME();
 
@@ -4289,6 +4307,7 @@ int KYTY_SYSV_ABI AgcDriverSubmitDcb(const Packet* packet) {
 	if (DsCensoDcb::On())
 		DsCensoDcb::OnSubmit(reinterpret_cast<uint64_t>(__builtin_return_address(0)), packet, packet->addr, packet->dw_num);
 
+	CullNativoEnvio(packet->addr, packet->dw_num); // (cull-nativo paso 3)
 	submit_dcb(packet->addr, packet->dw_num);
 
 	return OK;
@@ -4316,6 +4335,7 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiDcbs(uint32_t* const* dcb_gpu_addrs,
 		     i, reinterpret_cast<uint64_t>(dcb), i, size_in_dwords);
 
 		if (dcb != nullptr) {
+			CullNativoEnvio(dcb, size_in_dwords); // (cull-nativo paso 3)
 			submit_dcb(dcb, size_in_dwords);
 		}
 	}

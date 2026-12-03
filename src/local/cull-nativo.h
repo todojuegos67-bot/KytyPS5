@@ -44,6 +44,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <condition_variable>
 #include <mutex>
@@ -1564,6 +1565,114 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 	Fase(FEncolar);
 	return true;
 }
+// ===== (paso 3) Diseno en el envio (hilo del juego). =====
+// En AgcDriverSubmitDcb / SubmitMultiDcbs (codigo del emulador, hilo del juego que envia; sin ganchos en el juego) se
+// recorre la DCB (SET_SH_REG, SET_SH_REG_INDIRECT, INDIRECT_BUFFER, DISPATCH_DIRECT) siguiendo los registros de compute
+// (programa, hilos, user data). Para cada dispatch del LOD / cull / cascada:
+//   - lo mismo que antes al traducir (AlTraducir: LOD a la cola del hilo aparte, muestra de verificacion), aqui;
+//   - en la ventana D, el cull (con el mismo filtro de HiZ, salvaguardas y red de PISADA) se calcula en el grupo de
+//     hilos y se escribe con escrituras NORMALES de la CPU (memcpy a la memoria del juego: la proteccion y el seguimiento
+//     del emulador la ven como cualquier escritura del juego); su tabla queda "reclamada";
+//   - al traducir, el hilo de render solo mira si la tabla esta reclamada (una carga) y salta el dispatch; nada mas.
+// Comprobaciones de "sin GPU" aqui: pagina no vigilada (Memory::ReadFaults): un rango que la GPU escribio esta vigilado.
+inline std::atomic<int>* g_slot_env = nullptr;
+[[nodiscard]] inline bool EnvioActivo() noexcept { return VentanaNativa(); } // (la ventana D usa ya este diseno)
+struct Env {
+	std::atomic<uint64_t> dcbs {0}, dispatches {0}, vistos {0}, reclamados {0}, saltados {0}, no_reclamados {0}, ns {0}, lod {0};
+};
+inline Env g_env;
+inline thread_local bool t_en_envio = false;
+inline std::array<std::atomic<uint64_t>, 8192>& g_reclamos = *new std::array<std::atomic<uint64_t>, 8192>;
+inline std::array<std::atomic<uint64_t>, 8192>& g_vistos   = *new std::array<std::atomic<uint64_t>, 8192>;
+inline size_t Hueco(uint64_t a) noexcept { return static_cast<size_t>((a >> 4u) * 0x9e3779b97f4a7c15ull >> 51u); }
+inline void   Reclamar(uint64_t ta) noexcept { g_reclamos[Hueco(ta)].store(ta, std::memory_order_release); }
+[[nodiscard]] inline bool TomarReclamo(uint64_t ta) noexcept {
+	if (ta == 0) return false;
+	uint64_t v = ta;
+	return g_reclamos[Hueco(ta)].compare_exchange_strong(v, 0, std::memory_order_acq_rel);
+}
+inline void MarcarVisto(uint64_t ta) noexcept { g_vistos[Hueco(ta)].store(ta, std::memory_order_release); }
+[[nodiscard]] inline bool VistoEnEnvio(uint64_t ta) noexcept {
+	if (ta == 0) return false;
+	uint64_t v = ta;
+	return g_vistos[Hueco(ta)].compare_exchange_strong(v, 0, std::memory_order_acq_rel);
+}
+// `crudo(at, out, n)`: lectura de la memoria del juego; `vigilada(at, n)`: pagina vigilada (posibles bytes de la GPU);
+// `ocupada(at, n)`: put-in; `escribir(at, data, n)`: escritura normal (1 = hecha).
+template <typename Crudo, typename Vigilada, typename Ocupada, typename Escribir>
+inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigilada, Ocupada ocupada, Escribir escribir) {
+	if (!Verificar() || dcb == nullptr) return;
+	const int64_t t0 = AhoraNs();
+	g_env.dcbs.fetch_add(1, std::memory_order_relaxed);
+	uint64_t pgm = 0;
+	uint32_t hilos = 0, ud[16] {};
+	const auto leer = [&](uint64_t at, void* out, uint64_t n) { return !vigilada(at, n) && crudo(at, out, n); };
+	const auto limpio = [&](uint64_t at, uint64_t n) { return !vigilada(at, n); };
+	const auto hash0  = [](uint64_t) { return uint64_t {0}; };
+	const auto reg = [&](uint32_t off, uint32_t v) {
+		off &= ~0x70000000u;
+		if (off == 0x20C) pgm = (pgm & 0xFFFFFF00000000FFull) | (uint64_t {v} << 8u);
+		else if (off == 0x20D) pgm = (pgm & 0xFFFF00FFFFFFFFFFull) | ((uint64_t {v} & 0xffu) << 40u);
+		else if (off == 0x207) hilos = v & 0x3ffu;
+		else if (off >= 0x240 && off < 0x250) ud[off - 0x240] = v;
+	};
+	t_en_envio = true;
+	std::function<void(const uint32_t*, uint32_t, int)> recorrer = [&](const uint32_t* b, uint32_t n, int prof) {
+		for (uint32_t i = 0; i < n;) {
+			const uint32_t h = b[i];
+			if ((h >> 30u) != 3u) {
+				++i;
+				continue;
+			}
+			const uint32_t len = ((h >> 16u) & 0x3fffu) + 2u, op = (h >> 8u) & 0xffu;
+			if (i + len > n) break;
+			const uint32_t* p = b + i + 1;
+			if (op == 0x76 && len >= 3) {
+				for (uint32_t k = 0; k + 2 < len; ++k) reg(p[0] + k, p[1 + k]);
+			} else if (op == 0x63 && len == 5) {
+				const uint64_t at = (uint64_t {p[0]} & 0xfffffffcu) | (uint64_t {p[1]} << 32u);
+				const uint32_t m  = p[3] & 0x3fffu;
+				if (at >= 0x10000 && m != 0 && m <= 4096) {
+					thread_local std::vector<uint32_t> pares;
+					pares.resize(uint64_t {m} * 2u);
+					if (crudo(at, pares.data(), uint64_t {m} * 8u))
+						for (uint32_t k = 0; k < m; ++k)
+							if (pares[2 * k] != 0xffffffffu) reg(pares[2 * k], pares[2 * k + 1]);
+				}
+			} else if (op == 0x3F && len == 4 && prof < 4) {
+				const auto* sub = reinterpret_cast<const uint32_t*>(uint64_t {p[0]} | (uint64_t {p[1]} << 32u));
+				const uint32_t m = p[2] & 0xfffffu;
+				if (sub != nullptr && m != 0) recorrer(sub, m, prof + 1);
+			} else if (op == 0x15 && len >= 5) {
+				g_env.dispatches.fetch_add(1, std::memory_order_relaxed);
+				const bool lod = EnLista(g_dirs_lod, pgm), cull = EsCull(pgm), casc = EsCasc(pgm);
+				const uint64_t ta = (ud[12] | (uint64_t {ud[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+				if ((lod || cull || casc) && ta >= 0x10000) {
+					g_env.vistos.fetch_add(1, std::memory_order_relaxed);
+					if (lod) g_env.lod.fetch_add(1, std::memory_order_relaxed);
+					// Lo de siempre (LOD a la cola, muestra de verificacion, registros), aqui.
+					AlTraducir(pgm, ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, hash0);
+					MarcarVisto(ta);
+					if ((cull || casc) && VentanaNativa() && !g_pisado.load(std::memory_order_relaxed)) {
+						const bool hecho = casc ? ConsumirCascada(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio)
+						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
+						if (hecho) {
+							Reclamar(ta);
+							g_env.reclamados.fetch_add(1, std::memory_order_relaxed);
+						} else {
+							g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
+							for (int k = 0; k < t_n_salidas; ++k) InvalidarPaginas(t_salidas[k], uint64_t {p[0]} * 4u);
+						}
+					}
+				}
+			}
+			i += len;
+		}
+	};
+	recorrer(dcb, dw, 0);
+	t_en_envio = false;
+	g_env.ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
+}
 // `limpio(at, n)`: sin bytes de la GPU (sin copiar). Si el dispatch va a la GPU, sus salidas dejan de valer como limpias
 // en la cache de paginas (la GPU las escribira).
 template <typename Leer, typename Crudo, typename Escribir, typename Ocupada, typename Limpio>
@@ -1572,6 +1681,15 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 	if (!Verificar()) return false;
 	const bool casc = EsCasc(data_addr);
 	if (!casc && !EsCull(data_addr)) return false;
+	// (paso 3) Diseno en el envio: el hilo del juego ya decidio y calculo; el render solo salta lo reclamado.
+	if (EnvioActivo()) {
+		const uint64_t ta = nsgpr >= 14 ? ((sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull) : 0;
+		if (TomarReclamo(ta)) {
+			g_env.saltados.fetch_add(1, std::memory_order_relaxed);
+			return true;
+		}
+		return false;
+	}
 	const bool hecho = VentanaNativa() && !g_pisado.load(std::memory_order_relaxed) &&
 	                   (casc ? ConsumirCascada(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio)
 	                         : ConsumirPrincipal(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio));
@@ -1615,6 +1733,12 @@ inline void InformeAb(double fot_total) {
 	               esc = x(g_nat.escritos), escl = x(g_nat.escritos_lentos), fe = x(g_nat.fallo_escritura), tt = x(g_nat.tibios_tarde),
 	               apl = x(g_nat.aplazadas), fet = x(g_nat.fallo_etiqueta), ens2 = x(g_nat.etiq_ns), sal = x(g_nat.asent_nativo_saltado),
 	               vig = x(g_nat.asent_nativo_vigilado);
+	std::printf("[cull-nativo-ab] envio (hilo del juego): DCB %llu, dispatches %llu, del cull/LOD %llu (LOD %llu), calculados en el envio %llu, "
+	            "a la GPU %llu, saltados por el render %llu, coste en el hilo del juego %.2f ms\n",
+	            static_cast<unsigned long long>(x(g_env.dcbs)), static_cast<unsigned long long>(x(g_env.dispatches)),
+	            static_cast<unsigned long long>(x(g_env.vistos)), static_cast<unsigned long long>(x(g_env.lod)),
+	            static_cast<unsigned long long>(x(g_env.reclamados)), static_cast<unsigned long long>(x(g_env.no_reclamados)),
+	            static_cast<unsigned long long>(x(g_env.saltados)), x(g_env.ns) / 1e6);
 	std::printf("[cull-nativo-ab] cascadas nativas %llu, a la GPU %llu | salidas: por la cache de paginas %llu, comprobadas %llu, en pagina "
 	            "vigilada (a la GPU) %llu%s\n",
 	            static_cast<unsigned long long>(x(g_nat.casc_nativos)), static_cast<unsigned long long>(x(g_nat.casc_gpu)),
@@ -1674,6 +1798,8 @@ template <typename Leer, typename Crudo, typename HashDe>
 inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy,
                        uint32_t gz, uint64_t indirecto, Leer&& leer, Crudo&& crudo, HashDe&& hash_de) {
 	if (!Verificar()) return;
+	// (paso 3) Lo que ya vio el envio (LOD en cola, cull calculado o muestreado) no se vuelve a ver al traducir.
+	if (!t_en_envio && nsgpr >= 14 && VistoEnEnvio((sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull)) return;
 	if (ReconocerLod(data_addr, sgpr, nsgpr, hilos_x, hash_de)) { // (v6/v7) todos: el estado del LOD se lleva fotograma a fotograma
 		if (indirecto != 0 || hilos_x != 64 || gy != 1 || gz != 1 || nsgpr < 14) {
 			g_lod_rech.fetch_add(1, std::memory_order_relaxed);
