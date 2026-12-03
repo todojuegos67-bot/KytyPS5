@@ -232,6 +232,11 @@ struct Rec {
 	uint64_t vbase = 0, ibase = 0, cam_src = 0, cam_dst = 0;
 	float    obj[12] {}; // (tabla[2] V#+0x10: s24..s31 y s48..s51)
 	float    t3[4] {};   // (tabla[3]+0x14: s36..s39)
+	// (diagnostico 12-03, log 20261203-092534-604: prog_es/prog_ps DISTINTOS) De donde salio el programa ES / PS: la palabra
+	// de memoria (en la DCB para SET_SH_REG directo, en el bloque del juego para SET_SH_REG_INDIRECT) y su tipo.
+	const uint32_t* es_src = nullptr;
+	const uint32_t* ps_src = nullptr;
+	uint32_t        es_kind = 0, ps_kind = 0; // (1 directo, 2 indirecto)
 };
 constexpr uint32_t        TableBits = 14; // 16K registros (~5,5 MiB, al primer uso)
 inline Rec*               g_table   = nullptr;
@@ -302,22 +307,69 @@ namespace RenderNativo {
 	return true;
 }
 // El codigo del ES en `addr` es el VS estatico de profundidad (cache por direccion: el codigo de un shader no cambia).
+// (12-03, log 20261203-092534-604: COMPLETA 0, vs_otro 455210) Cada copia de un shader tiene su direccion (0xb8ec80
+// Shader::Factory copia cabecera y codigo por recurso a un bloque de 0x7f9cf0 y AgcCreateShader 0x1d0a530 apunta los
+// registros ahi), asi que se identifica por CONTENIDO: FNV-1a 64 del programa hasta su s_endpgm (0xbf810000, como mucho
+// 2048 dwords) y su longitud. Histograma de los ES vistos en los draws indexados de las sombras (linea [render-nativo]
+// VS) para saber cuales son de verdad, con el volcado de los primeros dwords de los mas usados.
+struct VsVisto {
+	std::atomic<uint64_t> hash {0};
+	std::atomic<uint64_t> n {0};
+	uint64_t              addr = 0;
+	uint32_t              dw = 0;
+	uint32_t              head[24] {};
+};
+constexpr uint32_t VsVistosN = 64;
+inline VsVisto     g_vs_vistos[VsVistosN];
+inline void        NoteVs(uint64_t hash, uint32_t dw, uint64_t addr) {
+    for (uint32_t k = 0, i = static_cast<uint32_t>(hash % VsVistosN); k < VsVistosN; ++k, i = (i + 1) % VsVistosN) {
+        auto&    v   = g_vs_vistos[i];
+        uint64_t cur = v.hash.load(std::memory_order_acquire);
+        if (cur == hash) {
+            v.n.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (cur == 0 && v.hash.compare_exchange_strong(cur, ~uint64_t {0}, std::memory_order_acq_rel)) {
+            v.addr = addr;
+            v.dw   = dw;
+            std::memcpy(v.head, reinterpret_cast<const void*>(addr), 4u * std::min<uint32_t>(dw, 24u));
+            v.n.store(1, std::memory_order_relaxed);
+            v.hash.store(hash, std::memory_order_release);
+            return;
+        }
+    }
+}
+// Hash de contenido del programa en `addr` (hasta s_endpgm). false: ilegible o sin s_endpgm.
+[[nodiscard]] inline bool ProgramHash(uint64_t addr, uint64_t& hash, uint32_t& dw) {
+	hash = 0xcbf29ce484222325ull;
+	dw   = 0;
+	for (uint32_t k = 0; k < 2048u; ++k) {
+		if ((k & 1023u) == 0 && !Readable(addr + 4ull * k, 4096)) return false;
+		const uint32_t w = reinterpret_cast<const uint32_t*>(addr)[k];
+		for (uint32_t b = 0; b < 4; ++b) hash = (hash ^ ((w >> (8u * b)) & 0xffu)) * 0x100000001b3ull;
+		if (w == 0xbf810000u) {
+			dw = k + 1u;
+			return true;
+		}
+	}
+	return false;
+}
 [[nodiscard]] inline int IsShadowVs(uint64_t addr) { // 1 si, 0 no, -1 ilegible
-	constexpr uint32_t   N = 64;
+	constexpr uint32_t   N = 256;
 	thread_local uint64_t seen[N] {};
 	thread_local int8_t   res[N] {};
+	thread_local uint64_t hs[N] {};
+	thread_local uint32_t ds[N] {};
 	const uint32_t       i = static_cast<uint32_t>((addr >> 8u) * 0x9E3779B1u) % N;
-	if (seen[i] == addr && addr != 0) return res[i];
-	int r = -1;
-	if (Readable(addr, ShadowVsDw * 4u)) {
-		const auto* b = reinterpret_cast<const uint8_t*>(addr);
-		uint64_t    h = 0xcbf29ce484222325ull;
-		for (uint32_t k = 0; k < ShadowVsDw * 4u; ++k) h = (h ^ b[k]) * 0x100000001b3ull;
-		r = h == ShadowVsFnv ? 1 : 0;
+	if (seen[i] != addr || addr == 0) {
+		uint64_t h  = 0;
+		uint32_t dw = 0;
+		int      r  = -1;
+		if (ProgramHash(addr, h, dw)) r = (dw == ShadowVsDw && h == ShadowVsFnv) ? 1 : 0;
+		seen[i] = addr, res[i] = static_cast<int8_t>(r), hs[i] = h, ds[i] = dw;
 	}
-	seen[i] = addr;
-	res[i]  = static_cast<int8_t>(r);
-	return r;
+	if (res[i] >= 0) NoteVs(hs[i], ds[i], addr);
+	return res[i];
 }
 
 // ---- contadores (por pase) ----
@@ -349,6 +401,8 @@ inline std::atomic<uint64_t> g_diff[MaxPasses][Fields] {};
 inline std::atomic<uint64_t> g_herencia[MaxPasses][Fields] {};
 inline std::atomic<uint64_t> g_unknown_op[256] {};
 inline std::atomic<uint64_t> g_desc[MaxPasses][Descs] {};
+// (diagnostico) prog_es/prog_ps distintos: [directo / indirecto / sin fuente][fuente ahora = PM4 / = lista / otra]
+inline std::atomic<uint64_t> g_src[3][3] {};
 inline void Add(uint32_t pass, Count c, uint64_t n = 1) {
 	if (pass < MaxPasses) g_c[pass][c].fetch_add(n, std::memory_order_relaxed);
 }
@@ -388,11 +442,22 @@ struct Shadow {
         idx_set = args_set = dargs_set = false;
         index32 = -1;
         ncopies = 0;
+        es_src = ps_src = nullptr;
+        es_kind = ps_kind = 0;
 	}
 	void SetSh(uint32_t r, uint32_t v) {
 		if (r >= P::SH_NUM) return;
 		sh[r] = v;
 		sh_set[r >> 6u] |= 1ull << (r & 63u);
+	}
+	// (diagnostico) la palabra de memoria de la que salio un registro de programa (LO_ES / LO_PS) y su tipo
+	const uint32_t* es_src = nullptr;
+	const uint32_t* ps_src = nullptr;
+	uint32_t        es_kind = 0, ps_kind = 0;
+	void            SetShFrom(uint32_t r, const uint32_t* src, uint32_t kind) {
+        SetSh(r, *src);
+        if (r == P::SPI_SHADER_PGM_LO_ES) es_src = src, es_kind = kind;
+        else if (r == P::SPI_SHADER_PGM_LO_PS) ps_src = src, ps_kind = kind;
 	}
 	void SetCx(uint32_t r, uint32_t v) {
 		if (r >= P::CX_NUM) return;
@@ -557,6 +622,7 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 	if (r.ud_gs_set != 0) set |= 1u << FUdGs;
 	if (r.ud_ps_set != 0) set |= 1u << FUdPs;
 	r.set  = set;
+	r.es_src = s.es_src, r.ps_src = s.ps_src, r.es_kind = s.es_kind, r.ps_kind = s.ps_kind;
 	r.desc = c.pass < MaxPasses && g_pass_shadow[c.pass] ? Describe(c, packet, len, r) : DNada;
 	if (r.desc != DNada) {
 		g_desc[c.pass][r.desc].fetch_add(1, std::memory_order_relaxed);
@@ -593,6 +659,24 @@ inline bool Pairs(const uint32_t* p, F&& set) {
 // (F6, native/rn/rn-compute.h, incluido al final) un dispatch del pase a la lista nativa.
 inline void EmitDispatch(Cap& c, const uint32_t* packet, uint32_t len);
 
+// Como Pairs, con el puntero a cada valor (diagnostico de la fuente de los registros de programa).
+template <class F>
+inline bool PairsP(const uint32_t* p, F&& set) {
+	const uint64_t addr = (uint64_t {p[1]} & 0xfffffffcu) | (uint64_t {p[2]} << 32u);
+	const uint32_t num  = p[4] & 0x3fffu;
+	if (num == 0) return true;
+	if (addr == 0 || addr < 0x10000) return false;
+	for (uint64_t at = 0; at < uint64_t {num} * 8u; at += 0x8000u)
+		if (!Readable(addr + at, std::min<uint64_t>(0x8000u, uint64_t {num} * 8u - at))) return false;
+	const auto* pairs = reinterpret_cast<const uint32_t*>(addr);
+	for (uint32_t i = 0; i < num; ++i) {
+		const uint32_t raw = pairs[2u * i];
+		if (raw == 0xffffffffu) continue;
+		set(raw & ~0x70000000u, pairs + 2u * i + 1u);
+	}
+	return true;
+}
+
 // Lee [b, e) con el estado de la captura.
 inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 	Shadow& s = c.s;
@@ -620,14 +704,15 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 			}
 			case P::IT_SET_SH_REG:
 				if (len >= 3u)
-					for (uint32_t i = 0; i < len - 2u; ++i) s.SetSh((b[1] & ~0x70000000u) + i, b[2u + i]);
+					for (uint32_t i = 0; i < len - 2u; ++i) s.SetShFrom((b[1] & ~0x70000000u) + i, b + 2u + i, 1u);
 				break;
 			case P::IT_SET_CONTEXT_REG:
 				if (len >= 3u)
 					for (uint32_t i = 0; i < len - 2u; ++i) s.SetCx((b[1] & ~0x70000000u) + i, b[2u + i]);
 				break;
 			case P::IT_SET_SH_REG_INDIRECT:
-				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetSh(r, v); })) Add(c.pass, CDesconocidos), c.tras_raro = b + len;
+				if (len != 5u || !PairsP(b, [&](uint32_t r, const uint32_t* v) { s.SetShFrom(r, v, 2u); }))
+					Add(c.pass, CDesconocidos), c.tras_raro = b + len;
 				break;
 			case P::IT_SET_CONTEXT_REG_INDIRECT:
 				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetCx(r, v); })) Add(c.pass, CDesconocidos), c.tras_raro = b + len;
@@ -801,6 +886,7 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 		out.vbase = r.vbase, out.ibase = r.ibase, out.cam_src = r.cam_src, out.cam_dst = r.cam_dst;
 		std::memcpy(out.obj, r.obj, sizeof(out.obj));
 		std::memcpy(out.t3, r.t3, sizeof(out.t3));
+		out.es_src = r.es_src, out.ps_src = r.ps_src, out.es_kind = r.es_kind, out.ps_kind = r.ps_kind;
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (r.gen.load(std::memory_order_relaxed) != g0) continue;
 		const uint32_t n = std::min<uint32_t>(len, 6u);
@@ -894,6 +980,52 @@ inline void MaybeReport() {
 		std::printf(" 0x%02x=%llu", op, static_cast<unsigned long long>(v));
 	}
 	if (any) std::printf("\n");
+	{ // (diagnostico) los ES de los draws indexados de las sombras, por contenido
+		uint32_t idx[VsVistosN], m = 0;
+		for (uint32_t i = 0; i < VsVistosN; ++i) {
+			const uint64_t h = g_vs_vistos[i].hash.load(std::memory_order_acquire);
+			if (h != 0 && h != ~uint64_t {0}) idx[m++] = i;
+		}
+		std::sort(idx, idx + m, [](uint32_t a, uint32_t b) {
+			return g_vs_vistos[a].n.load(std::memory_order_relaxed) > g_vs_vistos[b].n.load(std::memory_order_relaxed);
+		});
+		if (m != 0) {
+			std::printf("[render-nativo] VS de sombras por contenido (acumulado, FNV hasta s_endpgm / dwords / usos):");
+			for (uint32_t k = 0; k < m && k < 10; ++k) {
+				const auto& v = g_vs_vistos[idx[k]];
+				std::printf(" %016llx/%u/%llu", static_cast<unsigned long long>(v.hash.load(std::memory_order_relaxed)), v.dw,
+				            static_cast<unsigned long long>(v.n.load(std::memory_order_relaxed)));
+			}
+			std::printf(" (esperado %016llx/%u)\n", static_cast<unsigned long long>(ShadowVsFnv), ShadowVsDw);
+			static uint64_t dumped[4] {};
+			for (uint32_t k = 0; k < m && k < 4; ++k) {
+				const auto& v = g_vs_vistos[idx[k]];
+				const uint64_t h = v.hash.load(std::memory_order_relaxed);
+				bool done = false;
+				for (auto d: dumped) done = done || d == h;
+				if (done) continue;
+				for (auto& d: dumped)
+					if (d == 0) {
+						d = h;
+						break;
+					}
+				std::printf("[render-nativo] VS %016llx (%u dwords, ej. @%llx) primeros dwords:", static_cast<unsigned long long>(h),
+				            v.dw, static_cast<unsigned long long>(v.addr));
+				for (uint32_t w = 0; w < 24 && w < v.dw; ++w) std::printf(" %08x", v.head[w]);
+				std::printf("\n");
+			}
+		}
+		std::printf("[render-nativo] prog_es/prog_ps DISTINTOS por fuente (acumulado): directo: fuente_cambio_despues %llu, "
+		            "fuente_igual_a_lista %llu, otro %llu | indirecto: fuente_cambio_despues %llu, fuente_igual_a_lista %llu, "
+		            "otro %llu | sin_fuente %llu\n",
+		            static_cast<unsigned long long>(g_src[0][0].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_src[0][1].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_src[0][2].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_src[1][0].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_src[1][1].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_src[1][2].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_src[2][0].load(std::memory_order_relaxed)));
+	}
 	const uint32_t ex = g_ex_n.load(std::memory_order_relaxed);
 	static uint32_t printed = 0;
 	for (; printed < ex; ++printed) {
