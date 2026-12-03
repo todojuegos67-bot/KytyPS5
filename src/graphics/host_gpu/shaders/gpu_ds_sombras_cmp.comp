@@ -32,7 +32,7 @@ void main() {
 	if (xy.x < pc.size.x && xy.y < pc.size.y) {
 		float a  = texelFetch(native_depth, ivec2(xy), 0).r;
 		float b  = texelFetch(emulated_depth, ivec2(xy), 0).r;
-		if (xy == pc.size / 2u) { // (RENDER-NATIVO 12-03: muestra del pixel central de A y B para el informe)
+		if (pc.tol >= 0.0 && xy == pc.size / 2u) { // (RENDER-NATIVO 12-03: muestra del pixel central de A y B para el informe)
 			result.pad0 = floatBitsToUint(a);
 			result.pad1 = floatBitsToUint(b);
 		}
@@ -47,6 +47,12 @@ void main() {
 				atomicMax(result.native_max, floatBitsToUint(abs(a - b)));
 				if (abs(a - b) <= pc.tol) atomicAdd(result.native_small, 1u);
 				else atomicAdd(result.native_nearer, 1u);
+				// (RENDER-NATIVO 12-04, tol < 0: diagnostico) el PRIMER pixel con el nativo mas cerca: A (pad0), B (pad1) y su
+				// posicion x | y << 16 (native_small, que con tol < 0 no se usa)
+				if (pc.tol < 0.0 && atomicCompSwap(result.pad0, 0u, floatBitsToUint(a) | 1u) == 0u) {
+					result.pad1         = floatBitsToUint(b);
+					result.native_small = xy.x | (xy.y << 16u);
+				}
 			}
 			else atomicAdd(result.emulated_nearer, 1u);
 		}
