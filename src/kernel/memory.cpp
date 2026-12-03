@@ -3119,8 +3119,90 @@ bool InRemapWindow(uint64_t vaddr) noexcept {
 	return begin != 0 && vaddr >= begin && vaddr < g_remap_window_end.load(std::memory_order_relaxed);
 }
 
+// ---- (putin-aislado, KYTY_PUTIN_AISLADO: encendido por defecto con KYTY_RAIZ; =0 como antes) --------------------------
+// Cierre 20261203-103046-533 (b206803, Boss Rush, viaje a m04_00): "BPE JobWorkerThread CPU7", eboot+0xce4b14 `call rax`
+// con rax = 0x3ee7cf6c3ef9a493 (dos floats de la GPU) leido de [rbx+0x300]. Ghidra: 0xce4b14 esta en FUN_00ce4970, el
+// Init de un objeto de trabajo recien asignado (llamado por FUN_00ce6c30): asigna dos std::function del objeto - en
+// +0x290/+0x2c0 FUN_00c58400 y en +0x2d0/+0x300 FUN_00ce4ba0 - y, como hace std::function al asignar, si el gestor que
+// habia en +0x300 no es nulo lo llama para destruir el anterior. El constructor lo deja a 0 (un 0 escrito sobre un 0
+// viejo). La pagina 0x37a910000 tenia bytes de la GPU guardados (descarga de 0x37a90e000+0x48af8 0,6 ms antes): el
+// put-in (NativePendingMergeOpenFast, paso 2) la abre en lectura-escritura y mete las palabras de la GPU por CAS contra
+// las viejas; el juego escribio la pagina abierta durante la copia ("62 palabras"): un hilo que habia fallado sobre
+// la pagina y cuyo manejador volvio sin esperar (el estado del seguimiento ya decia "CPU" o la liberacion la hacia otro
+// hilo) reintenta, y su reintento entra en cuanto el paso 2 da escritura - sin fallo -. Su 0 sobre el 0 viejo no se
+// ve (ABA): la CAS pone el float encima, el juego lo lee y salta. putin-seguro lo deshace, pero al final de la pagina:
+// tarde para un lector que ya estaba dentro (su linea sale DESPUES del informe del cierre).
+// Ahora: un fallo de un hilo sobre una pagina con un put-in en marcha (sus franjas de 64 KiB ocupadas, raiz11) espera
+// a que acabe antes de reintentar, a la entrada del manejador y otra vez a la salida. Todo acceso del juego a esa
+// pagina antes del paso 2 fallo (sin acceso o solo lectura): ningun reintento puede caer ya dentro de la copia. El
+// hilo que hace el put-in no se espera a si mismo; espera maxima 20 ms (despues, como antes). Medido: "[putin-aislado]".
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+namespace PutinAislado {
+static bool On() {
+	static const bool on = [] {
+		const char* v   = std::getenv("KYTY_PUTIN_AISLADO");
+		const bool  set = Raiz::On() && NativeStaleCheckOn() && !(v != nullptr && v[0] == '0');
+		if (Raiz::On()) {
+			std::printf("[putin-aislado] KYTY_PUTIN_AISLADO=%d: %s\n", set ? 1 : 0,
+			            set ? "un fallo sobre una pagina con un put-in de bytes de GPU en marcha espera a que acabe antes de "
+			                  "reintentar (cierre eboot+0xce4b14: el reintento caia dentro de la copia)"
+			                : "apagado: como antes");
+			std::fflush(stdout);
+		}
+		return set;
+	}();
+	return on;
+}
+std::atomic<uint64_t> g_esperas {0}, g_esperas_us {0}, g_max_us {0}, g_agotadas {0};
+// True: a put-in was under way over the page and was waited for (or 20 ms went by).
+static bool Esperar(uint64_t vaddr, bool salida) {
+	if (t_putin_self != 0) return false; // (this thread's own put-in)
+	const uint64_t page = vaddr & ~uint64_t {0xfff};
+	if (!NativePutInBusy(page, 0x1000)) return false;
+	const auto start = std::chrono::steady_clock::now();
+	const auto until = start + std::chrono::milliseconds(20);
+	bool       left  = false;
+	while (NativePutInBusy(page, 0x1000)) {
+		if (std::chrono::steady_clock::now() >= until) {
+			left = true;
+			break;
+		}
+		std::this_thread::yield();
+	}
+	const auto us = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+	const uint64_t n = g_esperas.fetch_add(1, std::memory_order_relaxed) + 1;
+	g_esperas_us.fetch_add(us, std::memory_order_relaxed);
+	if (left) g_agotadas.fetch_add(1, std::memory_order_relaxed);
+	uint64_t m = g_max_us.load(std::memory_order_relaxed);
+	while (us > m && !g_max_us.compare_exchange_weak(m, us, std::memory_order_relaxed)) {}
+	if (n <= 16 || (n & 1023u) == 0) {
+		std::printf("[putin-aislado] fallo en 0x%llx (%s del manejador): espero %llu us a que acabara el put-in de su pagina%s; "
+		            "total %llu esperas, %.3f ms, la mayor %llu us, agotadas (20 ms) %llu\n",
+		            static_cast<unsigned long long>(vaddr), salida ? "salida" : "entrada", static_cast<unsigned long long>(us),
+		            left ? " - AGOTADA, sigue como antes -" : "", static_cast<unsigned long long>(n),
+		            static_cast<double>(g_esperas_us.load(std::memory_order_relaxed)) / 1000.0,
+		            static_cast<unsigned long long>(g_max_us.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_agotadas.load(std::memory_order_relaxed)));
+		std::fflush(stdout);
+	}
+	return true;
+}
+} // namespace PutinAislado
+#endif
+
 bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept {
-	return g_gpu_resources != nullptr && g_gpu_resources->HandleFault(access, fault_vaddr);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// (putin-aislado) A put-in over the page: waited for, then the access retried (it faults again if still protected).
+	if (PutinAislado::On() && PutinAislado::Esperar(fault_vaddr, false)) return true;
+#endif
+	const bool handled = g_gpu_resources != nullptr && g_gpu_resources->HandleFault(access, fault_vaddr);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// (putin-aislado) And one begun by another thread while this one was handled (its release, its readback): the retry
+	// waits for it too.
+	if (handled && PutinAislado::On()) (void)PutinAislado::Esperar(fault_vaddr, true);
+#endif
+	return handled;
 }
 
 // (faltas-emu, KYTY_FALTAS_EMU; local/faltas-emu.h) The emulator is about to write [vaddr, vaddr + size) of guest memory
