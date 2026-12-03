@@ -63,7 +63,9 @@ public:
 	// (parpadeo7, KYTY_PARPADEO7=1; GPU thread, a command queued at an XPR label) Each range ({address, bytes}, sorted)
 	// that holds GPU-written pages begun as an asynchronous guest readback (BufferCache::PrefetchGuestRead), never
 	// waited for here. `label_ns`: the label's time (local/parpadeo7.h, for its line).
-	void PrefetchGuestReads(const std::vector<std::pair<uint64_t, uint64_t>>& ranges, int64_t label_ns) noexcept;
+	// (E2, KYTY_UNIFICADA_BITS) `marca` != 0: then the work sent to the GPU (if a readback was begun) and the mark queued
+	// behind them in the helper (BufferCache::PrefetchMarca).
+	void PrefetchGuestReads(const std::vector<std::pair<uint64_t, uint64_t>>& ranges, int64_t label_ns, uint64_t marca = 0) noexcept;
 	// KYTY_NATIVE_MEMORY=1 only (nothing otherwise). GPU thread, at the points where guest writes become visible to
 	// the GPU work after them - the start of each submission (GuestGpu::Process) and each satisfied WAIT_REG_MEM, the
 	// points BdaDirtyRegions::Publish marks -, with no cache lock held: every page the game wrote since the last sweep

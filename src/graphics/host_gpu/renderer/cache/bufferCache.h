@@ -81,6 +81,13 @@ public:
 	// a pending readback overlaps the range (it is in flight already), when no slot is free (retiring one waits for its
 	// copy) or when the readback refuses it. Returns a Parpadeo7::PrefetchResult (local/parpadeo7.h).
 	[[nodiscard]] uint32_t PrefetchGuestRead(uint64_t vaddr, uint64_t size, int64_t label_ns);
+	// (E2, KYTY_UNIFICADA_BITS; local/unificada-bits.h; GPU thread, after the prefetches of a label) The work recorded so
+	// far sent to the GPU when `flush` (the copies right behind the culling), and a mark queued behind the prefetches in
+	// the helper: when the helper reaches it every copy before it is in guest memory (UnificadaBits::Hecha).
+	void PrefetchMarca(uint64_t marca, bool flush);
+	// (E2, GPU thread, E1 before it writes a held label) The guest readbacks already copied in, retired now (their pages
+	// the CPU's), as the helper's posted retirement would later. Never waits. Returns how many.
+	uint32_t RetirarCopiadas();
 	// (parpadeo7) The helper stopped (its queued copies made first); later prefetches begin nothing. Before the GPU thread
 	// stops (GuestGpu::Shutdown); again at destruction. Any thread but the GPU thread and the helper.
 	void StopPrefetchHelper();

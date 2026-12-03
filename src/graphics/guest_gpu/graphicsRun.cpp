@@ -84,6 +84,7 @@
 #include "blackbox-run.h"
 #include "local/etiq-lote.h" // (etiq-lote, KYTY_ETIQ_LOTE)
 #include "local/unificada-etiq.h" // (E1, KYTY_UNIFICADA_ETIQ)
+#include "local/unificada-bits.h" // (E2, KYTY_UNIFICADA_BITS)
 #include "performance-switches.h"
 #include "speculation-state.h"
 #include "xpr-capture.h"
@@ -928,6 +929,8 @@ struct E1Label {
 	uint32_t size  = 0;
 	int      lado  = 0;
 	uint8_t  state = 0; // 0 GPU not done, 1 done (ready), 2 written
+	uint64_t marca = 0;      // (E2) the helper's mark the label waits for (its bits copied in first); 0: none
+	int64_t  t_ready_ns = 0; // (E2) when the GPU was done with it
 };
 struct E1Shadow {
 	uint32_t count = 0, size = 0;
@@ -943,6 +946,10 @@ struct E1State {
 	uint64_t                                   open_tick = 0; // the tick of the last label deferred
 };
 E1State g_e1;
+// (E2, KYTY_UNIFICADA_BITS) The mark of the label being translated (WriteAtEndOfPipe -> DeferLabelWrite, render thread),
+// and the resources whose copied readbacks E1WriteFront retires before a label that waited for its bits.
+thread_local uint64_t t_e2_marca  = 0;
+GpuResourceManager*   g_e2_resources = nullptr;
 } // namespace
 
 [[nodiscard]] static bool E1Pending() noexcept {
@@ -976,6 +983,16 @@ static void E1WriteFront(int64_t old_ns, bool all, UnificadaEtiq::Cuenta forced_
 			if (r.state == 2) continue;
 			const bool old = old_ns > 0 && now - r.t_ns > old_ns;
 			if (r.state != 1 && !all && !old) break; // (in order: nothing after a label not due yet)
+			// (E2) Done on the GPU, its bits not yet in guest memory: held (the helper copies them right after the GPU).
+			const bool bits_due = r.marca != 0 && !UnificadaBits::Lista(r.marca);
+			if (r.state == 1 && bits_due && !all && !old) break;
+			if (r.marca != 0) {
+				if (bits_due) UnificadaBits::Nota(UnificadaBits::Salvaguardas, 1);
+				else if (r.t_ready_ns != 0 && now - r.t_ready_ns > 20'000) { // (more than 20 us after the GPU: held)
+					UnificadaBits::Nota(UnificadaBits::Retenidas, 1);
+					UnificadaBits::NotaRetencion(now - r.t_ready_ns);
+				}
+			}
 			if (r.state == 1) {
 				g_e1.ready.fetch_sub(1, std::memory_order_relaxed);
 			} else {
@@ -987,6 +1004,15 @@ static void E1WriteFront(int64_t old_ns, bool all, UnificadaEtiq::Cuenta forced_
 		while (!g_e1.records.empty() && g_e1.records.front().state == 2) g_e1.records.pop_front();
 	}
 	if (todo.empty()) return;
+	// (E2) The bits' readbacks the helper copied in: retired here, before the label (their pages the CPU's), so the game's
+	// settle after the label finds nothing to read back.
+	if (g_e2_resources != nullptr && GuestGpu::IsGpuThread() &&
+	    std::any_of(todo.begin(), todo.end(), [](const E1Label& r) { return r.marca != 0; })) {
+		try {
+			UnificadaBits::Nota(UnificadaBits::Retiradas, 1, g_e2_resources->GetBufferCache().RetirarCopiadas());
+		} catch (...) {
+		}
+	}
 	PageManager::FlushDeferredProtection();
 	for (const auto& r: todo) {
 		E1StoreNow(r.at, r.value, r.size);
@@ -1030,6 +1056,7 @@ static void E1Land() {
 	if (UnificadaEtiq::Modo() == 0) return;
 	const int64_t now = UnificadaEtiq::NowNs();
 	UnificadaEtiq::Vuelta(LiveControl::g_flips.load(std::memory_order_relaxed), now);
+	UnificadaBits::Vuelta(LiveControl::g_flips.load(std::memory_order_relaxed), now); // (E2)
 	if (!E1Pending() || g_deferred_labels.scheduler == nullptr) return;
 	auto& scheduler = *g_deferred_labels.scheduler;
 	if (ParRender::Armed()) {
@@ -1051,6 +1078,23 @@ static void E1Land() {
 			UnificadaEtiq::Nota(UnificadaEtiq::EnviosOcioso);
 			scheduler.Flush();
 		}
+	}
+	// (E2) The oldest label done on the GPU and held only for its bits: the helper copies them right after the GPU (tens of
+	// microseconds), so the render thread waits for that here, at most 0.3 ms, rather than leaving the label for its next
+	// turn (a whole submission's translation later). Counted as the render's cost of E2.
+	uint64_t held = 0;
+	{
+		std::lock_guard lock(g_e1.mutex);
+		for (const auto& r: g_e1.records) {
+			if (r.state == 2) continue;
+			if (r.state == 1 && r.marca != 0 && !UnificadaBits::Lista(r.marca)) held = r.marca;
+			break;
+		}
+	}
+	if (held != 0) {
+		const int64_t t0 = UnificadaEtiq::NowNs();
+		while (!UnificadaBits::Lista(held) && UnificadaEtiq::NowNs() - t0 < 300'000) std::this_thread::yield();
+		UnificadaBits::NotaEsperaRender(UnificadaEtiq::NowNs() - t0);
 	}
 	E1WriteFront(UnificadaEtiq::g_max_ns, false, UnificadaEtiq::Salvaguardas);
 }
@@ -1075,7 +1119,7 @@ static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* 
 			std::lock_guard lock(g_e1.mutex);
 			seq = g_e1.next_seq++;
 			g_e1.records.push_back({.seq = seq, .at = at, .value = value, .tick = tick, .t_ns = UnificadaEtiq::NowNs(),
-			                        .size = size, .lado = lado, .state = 0});
+			                        .size = size, .lado = lado, .state = 0, .marca = allow_e1 ? std::exchange(t_e2_marca, 0) : 0});
 		}
 		auto& shadow = g_e1.shadow[at];
 		shadow.count += 1;
@@ -1098,7 +1142,8 @@ static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* 
 			if (g_e1.records.empty() || seq < g_e1.records.front().seq) return;
 			auto& r = g_e1.records[static_cast<size_t>(seq - g_e1.records.front().seq)];
 			if (r.seq == seq && r.state == 0) {
-				r.state = 1;
+				r.state      = 1;
+				r.t_ready_ns = UnificadaEtiq::NowNs(); // (E2)
 				g_e1.ready.fetch_add(1, std::memory_order_relaxed);
 			}
 		});
@@ -5173,6 +5218,30 @@ static void Juego3PrefetchAtLabel(GpuResourceManager& resources) {
 	(void)g_gpu_state->PostCommand([&resources, spans = ranges, label_ns] { resources.PrefetchGuestReads(spans, label_ns); });
 }
 
+// (E2) See WriteAtEndOfPipe. The ranges the game reads after this label (Parpadeo7's learning, 0xa1f290's hook), a
+// prefetch command and its mark (t_e2_marca: the label's E1 record waits for it). No ranges: no mark, the label as E1's.
+static void E2PrefetchAtLabel(uint64_t label, GpuResourceManager& resources) {
+	thread_local std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	const auto read = [](uint64_t address, uint64_t* out) {
+		return address >= 0x10000 && Common::GuardedCopy(out, reinterpret_cast<const void*>(address), sizeof(*out)) == 0;
+	};
+	if (g_gpu_state == nullptr || !Parpadeo7::MatchLabel(label, read, ranges) || ranges.empty()) {
+		UnificadaBits::Nota(UnificadaBits::SinRangos, 1);
+		return;
+	}
+	Parpadeo7::JoinRanges(ranges);
+	g_e2_resources       = &resources;
+	const uint64_t marca = UnificadaBits::Pedir();
+	const int64_t  ns    = Parpadeo7::NowNs();
+	if (!g_gpu_state->PostCommand([&resources, spans = ranges, ns, marca] { resources.PrefetchGuestReads(spans, ns, marca); })) {
+		UnificadaBits::Hecha(marca); // (the GPU thread stopping: nothing to wait for)
+		return;
+	}
+	UnificadaBits::Nota(UnificadaBits::Etiquetas, 1);
+	UnificadaBits::Nota(UnificadaBits::Rangos, 1, ranges.size());
+	t_e2_marca = marca;
+}
+
 template <typename T>
 void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_write_dest,
                                         uint32_t eop_event_type, uint32_t cache_action,
@@ -5242,6 +5311,13 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 	// (E1) An interrupt's label behind pending E1 labels: those first (the interrupt is not theirs to pass).
 	if (with_interrupt && E1Pending() && Spec::Current() == nullptr && GuestGpu::IsGpuThread())
 		E1WriteFront(0, true, UnificadaEtiq::ForzadasOrden);
+	// (E2, KYTY_UNIFICADA_BITS; local/unificada-bits.h) An XPR label (1 as data) E1 defers: the culling bits it hands to
+	// the game read back right behind the culling (one command between submissions, as parpadeo7's) and the label held by
+	// E1 until the helper has them in guest memory - the PS5's order: the data, then the label -.
+	t_e2_marca = 0;
+	if (e1_label && !P7::LabelsAtCompletion() && !Parpadeo7::On() && static_cast<uint64_t>(value) == 1 &&
+	    Spec::Current() == nullptr && GuestGpu::IsGpuThread() && UnificadaBits::On())
+		E2PrefetchAtLabel(reinterpret_cast<uint64_t>(dst_gpu_addr), GetGpuResources());
 	const bool label_at_completion = (P7::LabelsAtCompletion() || e1_label) && !m_state_only && event_write_source == 0x02;
 	const auto write_label         = [&](void* dst, const void* src, uint32_t size) {
 		if (label_at_completion) {

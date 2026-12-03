@@ -130,6 +130,7 @@ uint64_t g_bufvram_evicted = 0, g_bufvram_evicted_bytes = 0, g_bufvram_dirty = 0
 #include "buf-mem.h"         // (BUF-MEM: KYTY_BUF_MEM)
 
 #define VRAM_EMU_OWNER ::VramEmu::kBufCache
+#include "local/unificada-bits.h" // (E2, KYTY_UNIFICADA_BITS)
 #include "local/par2.h"     // (par2 fase 2: LRU diferida en el carril, Drain antes de leerla)
 #include "local/vram-emu.h" // (VRAM-EMU) sus asignaciones de VMA y CreateImage apuntadas con su dueno
 
@@ -3539,6 +3540,7 @@ struct BufferCache::PrefetchHelper {
 		int64_t                        label_ns = 0;
 		uint64_t                       recent   = 0; // Parpadeo7::NotePrefetched's index
 		bool                           apply    = false; // retired: its pages' deferred releases are left
+		uint64_t                       marca    = 0;     // (E2) a mark (no request): the copies before it are in
 	};
 	std::mutex              mutex;
 	std::condition_variable available;
@@ -3600,6 +3602,38 @@ uint32_t BufferCache::PrefetchGuestRead(uint64_t vaddr, uint64_t size, int64_t l
 	return Parpadeo7::PrefetchOff;
 }
 
+// (E2) GPU thread.
+void BufferCache::PrefetchMarca(uint64_t marca, bool flush) {
+	if (marca == 0) return;
+	if (flush && m_scheduler.Active()) m_scheduler.Flush();
+	{
+		std::lock_guard lock(m_prefetch_helper_mutex);
+		if (m_prefetch_helper && !m_prefetch_helper->stop) {
+			auto&           helper = *m_prefetch_helper;
+			std::lock_guard helper_lock(helper.mutex);
+			if (!helper.stop) {
+				helper.items.push_back({{}, 0, 0, false, marca});
+				helper.available.notify_one();
+				return;
+			}
+		}
+	}
+	UnificadaBits::Hecha(marca); // (no helper: nothing of this label is being copied)
+}
+
+// (E2) GPU thread.
+uint32_t BufferCache::RetirarCopiadas() {
+	if (!m_active_guest_readbacks) return 0;
+	uint32_t n = 0;
+	for (size_t slot = 0; slot < GuestReadbackSlots; ++slot) {
+		const auto& request = m_guest_readbacks[slot];
+		if (!request || !request->copied.load(std::memory_order_acquire)) continue;
+		FinishGuestReadback(slot);
+		++n;
+	}
+	return n;
+}
+
 // The GPU thread, the request retired.
 void BufferCache::QueuePrefetchApply(const std::shared_ptr<GuestReadback>& request) {
 	if (!m_prefetch_helper) return;
@@ -3627,6 +3661,10 @@ void BufferCache::PrefetchHelperRun() {
 			helper.items.pop_front();
 			stopping = helper.stop;
 		}
+		if (item.marca != 0 && !item.request) { // (E2) every copy queued before it is in guest memory
+			UnificadaBits::Hecha(item.marca);
+			continue;
+		}
 		if (item.apply) {
 			// (raiz8: the put-in of kept bytes here, not by the game thread that reads them)
 			for (const auto& page: item.request->pages) PageManager::ApplyDeferredReleases(page.address, page.size);
@@ -3634,6 +3672,17 @@ void BufferCache::PrefetchHelperRun() {
 			continue;
 		}
 		CopyGuestReadback(item.request);
+		// (E2, KYTY_UNIFICADA_BITS_VERIFICAR) The bytes as they are now in guest memory, for the game's settle to compare.
+		if (UnificadaBits::g_verificar && UnificadaBits::Midiendo() &&
+		    item.request->state.load(std::memory_order_acquire) == GuestReadback::Copying) {
+			thread_local std::vector<uint8_t> ver;
+			for (const auto& part: item.request->parts) {
+				if (part.size == 0 || part.size > 512u * 1024u) continue;
+				ver.resize(part.size);
+				if (Common::GuardedCopy(ver.data(), reinterpret_cast<const void*>(part.address), part.size) == 0)
+					UnificadaBits::GuardarCopia(part.address, ver.data(), part.size);
+			}
+		}
 		Parpadeo7::NoteCopied(item.recent, item.label_ns,
 		                      item.request->state.load(std::memory_order_acquire) == GuestReadback::Copying);
 		if (stopping) continue; // (the GPU thread is stopping: the destructor's drain retires it)

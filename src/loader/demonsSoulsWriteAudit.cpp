@@ -54,6 +54,7 @@
 #include "live-counters.h"      // (FRAME-NATIVO) UploadBytes
 #include "local/tex-nativa.h"   // (VRAM-FREE) free del motor sobre memoria de texturas
 #include "local/malla-nativa.h"  // (MALLA-NATIVA) KYTY_MALLA_NATIVA: lecturas de CPU de las mallas
+#include "local/unificada-bits.h" // (E2, KYTY_UNIFICADA_BITS)
 #include "local/subida-carga.h"  // (subida-carga) KYTY_SUBIDA_CARGA
 
 #include <algorithm>
@@ -2147,6 +2148,18 @@ uint32_t SettleChunkBitsFix(uint64_t bits_at, uint64_t mask2_at, uint64_t bytes,
 	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
 	Parpadeo6::Note(flags, ranges, us);
 	Parpadeo6::MaybeReport();
+	// (E2, KYTY_UNIFICADA_BITS) Per side (E1 alone / E1 + E2): this settle and whether it still read back; with
+	// KYTY_UNIFICADA_BITS_VERIFICAR, on side B the bytes the game reads now against those the helper copied in.
+	if (UnificadaBits::Midiendo()) {
+		UnificadaBits::NotaAsentado((flags & Libs::LibKernel::Memory::RaizSettleReadback) != 0, us);
+		if (UnificadaBits::g_verificar && UnificadaBits::Lado() == 1 && bytes <= 8192) {
+			thread_local std::array<uint8_t, 8192> ver {};
+			for (const uint64_t at: {bits_at, mask2_at})
+				if (at >= 0x10000 && !Libs::LibKernel::Memory::ReadFaults(at, bytes) &&
+				    Common::GuardedCopy(ver.data(), reinterpret_cast<const void*>(at), bytes) == 0)
+					UnificadaBits::Verificar(at, ver.data(), bytes);
+		}
+	}
 	CullBits::SettleEnd((flags & Libs::LibKernel::Memory::RaizSettleReadback) != 0, us); // (cull-bits)
 	CullBits::MaybeReport();
 	Juego3::NoteSettle(us, (flags & Libs::LibKernel::Memory::RaizSettleReadback) != 0); // (juego3)
@@ -2219,7 +2232,7 @@ void KYTY_SYSV_ABI OnChunkDraws(uint64_t section, uint64_t view, uint64_t pass) 
 		}
 		const uint64_t words = (uint64_t {chunks} + 63u) / 64u;
 		// (parpadeo7) What the game reads after this label, for the next frame's label: the bits slot (and mask2's).
-		if (Parpadeo7::On()) {
+		if (Parpadeo7::On() || UnificadaBits::Midiendo()) { // (E2 learns the same ranges)
 			uint64_t base = 0;
 			if (!GuestRead(view + 0x120, &base)) base = 0;
 			Parpadeo7::Learn(view, label_at, base, sec_index, static_cast<uint32_t>(slot), static_cast<uint32_t>(words), table);

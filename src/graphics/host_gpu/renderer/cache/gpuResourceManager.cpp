@@ -12,6 +12,7 @@
 #include "raiz.h" // (raiz1: KYTY_RAIZ)
 #include "parpadeo7.h" // (parpadeo7: KYTY_PARPADEO7)
 #include "lane-sync.h"
+#include "local/unificada-bits.h" // (E2, KYTY_UNIFICADA_BITS)
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
 #include "async-upload.h"
 #include "graphics/host_gpu/bdaDirtyRegions.h"
@@ -544,8 +545,9 @@ bool GpuResourceManager::ReadbackRange(uint64_t vaddr, uint64_t size) noexcept {
 // (parpadeo7) The chunk bits an XPR label hands over, read back from the label on (local/parpadeo7.h). The same guard as
 // ReadbackRange (the normal path's command buffers and ticks), and the same test a read fault's readback makes: a range
 // without a GPU-written page has nothing to read back.
-void GpuResourceManager::PrefetchGuestReads(const std::vector<std::pair<uint64_t, uint64_t>>& ranges, int64_t label_ns) noexcept {
+void GpuResourceManager::PrefetchGuestReads(const std::vector<std::pair<uint64_t, uint64_t>>& ranges, int64_t label_ns, uint64_t marca) noexcept {
 	const auto start = std::chrono::steady_clock::now();
+	bool       begun = false; // (E2)
 	try {
 		struct NormalPath {
 			Spec::State*                state    = std::exchange(Spec::t_state, nullptr);
@@ -564,7 +566,10 @@ void GpuResourceManager::PrefetchGuestReads(const std::vector<std::pair<uint64_t
 				continue;
 			}
 			switch (m_buffer_cache.PrefetchGuestRead(vaddr, size, label_ns)) {
-				case Parpadeo7::PrefetchBegun: c.begun.fetch_add(1, std::memory_order_relaxed); break;
+				case Parpadeo7::PrefetchBegun:
+					c.begun.fetch_add(1, std::memory_order_relaxed);
+					begun = true;
+					break;
 				case Parpadeo7::PrefetchInflight: c.inflight.fetch_add(1, std::memory_order_relaxed); break;
 				case Parpadeo7::PrefetchNoSlot: c.no_slot.fetch_add(1, std::memory_order_relaxed); break;
 				case Parpadeo7::PrefetchNothing: c.not_gpu.fetch_add(1, std::memory_order_relaxed); break;
@@ -572,6 +577,14 @@ void GpuResourceManager::PrefetchGuestReads(const std::vector<std::pair<uint64_t
 			}
 		}
 	} catch (...) {
+	}
+	// (E2) Always after the loop (even with nothing begun): E1 holds the label until this mark is reached.
+	if (marca != 0) {
+		try {
+			m_buffer_cache.PrefetchMarca(marca, begun);
+		} catch (...) {
+			UnificadaBits::Hecha(marca); // (never left unreached: the label would wait for the safeguard)
+		}
 	}
 	Parpadeo7::g_c.gpu_us.fetch_add(
 	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()),
