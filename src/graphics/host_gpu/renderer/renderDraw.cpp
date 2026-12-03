@@ -1624,9 +1624,14 @@ static std::atomic<uint64_t> g_async_draws_skipped {0};
 static bool BindNoSpin() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_BIND_NOSPIN");
-		const bool on = value != nullptr && *value != '\0' && std::string_view(value) != "0";
-		std::printf("[bind] KYTY_BIND_NOSPIN=%s: %s\n", on ? "1" : "0",
-		            on ? "ON (no spin on compiling pipelines)" : "off");
+		// (llegada-plana, KYTY_LLEGADA_PLANA=1, apagado por defecto) Lo enciende tambien: logs 20261203-094151 (Penetrador,
+		// 70 fotogramas lentos con 168 ms de giro, casi todos los 3 ms enteros sin que acabe la compilacion) y
+		// 105318 / 112607 (35 y 25 fotogramas). El draw ya se saltaba en esos fotogramas: solo se quita el giro.
+		const char* plana = std::getenv("KYTY_LLEGADA_PLANA");
+		const bool  by_plana = plana != nullptr && plana[0] == '1';
+		const bool  on = by_plana || (value != nullptr && *value != '\0' && std::string_view(value) != "0");
+		std::printf("[bind] KYTY_BIND_NOSPIN=%s: %s%s\n", on ? "1" : "0",
+		            on ? "ON (no spin on compiling pipelines)" : "off", by_plana ? " (por KYTY_LLEGADA_PLANA=1)" : "");
 		return on;
 	}();
 	return enabled;

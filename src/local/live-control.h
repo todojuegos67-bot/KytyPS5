@@ -59,6 +59,7 @@
 #include "local/convar-ab.h" // (convar-ab, KYTY_CONVAR_AB)
 #include "local/lod-3d-real.h" // (lod-3d, KYTY_LOD_3D_REAL)
 #include "local/subida-carga.h" // (subida-carga, KYTY_SUBIDA_CARGA)
+#include "local/llegada-perfil.h" // (llegada-plana: linea [llegada-perfil], KYTY_LLEGADA_PLANA)
 #include "trusted-depth.h" // (trust1)
 #include "native/g1-probe.h" // (g1, KYTY_G1_PROBE / KYTY_G1_STATE)
 
@@ -774,6 +775,38 @@ inline void Flip() {
 				cost.xpr_stores     = count(C::XprStores);
 			}
 			Tiron1::NoteFrame(cost, now);
+		}
+		// (llegada-plana, KYTY_MAPA_DIAG/KYTY_PREPARA_MAPA) The frame by phase for the [llegada-perfil] line (one load if off).
+		if (SubidaCarga::MapaDiag() && last != std::chrono::steady_clock::time_point {}) {
+			const double per_cycle = tsc > last_tsc ? ms / static_cast<double>(tsc - last_tsc) : 0.0;
+			const auto   kind_ms   = [&](size_t kind) {
+                return static_cast<double>(LiveCensus::g_kind_cycles[kind] - last_kind_cycles[kind]) * per_cycle;
+			};
+			const auto count = [&](C id) -> uint64_t {
+				for (size_t i = 0; i < counted.size(); ++i)
+					if (counted[i] == id) return LiveCounters::Value(id) - last_counts[i];
+				return 0;
+			};
+			const auto wait_ms = [&](size_t wait) { return static_cast<double>(LiveCensus::g_waits_ns[wait] - last_waits[wait]) / 1e6; };
+			LlegadaPerfil::Frame f;
+			f.ms          = ms;
+			f.idle        = static_cast<double>(g_render_idle_ns - last_idle) / 1e6;
+			f.census      = LiveCensus::Wanted();
+			f.dispatch    = kind_ms(LiveCensus::Dispatch);
+			f.xpr         = kind_ms(LiveCensus::NativeXpr);
+			f.draw        = kind_ms(LiveCensus::Draw);
+			f.draw_us     = static_cast<double>(count(C::DrawUs)) / 1000.0;
+			f.spin        = static_cast<double>(count(C::AsyncDrawWaitUs)) / 1000.0;
+			f.image_init  = static_cast<double>(count(C::ImageInitUs)) / 1000.0;
+			f.upload_wait = static_cast<double>(LiveCensus::g_upload_wait_ns.load(std::memory_order_relaxed) - last_upload_wait) / 1e6;
+			f.gpu_waits   = wait_ms(LiveCensus::WaitGpu) + wait_ms(LiveCensus::WaitReadback) + wait_ms(LiveCensus::WaitDownload) +
+			              wait_ms(LiveCensus::WaitRecord);
+			f.compile     = wait_ms(LiveCensus::WaitCompile);
+			f.table_draws = count(C::TableDraws);
+			f.stores      = count(C::TableStores) + count(C::XprStores);
+			f.unseen      = count(C::XprMissUnseen);
+			f.pipelines   = count(C::AsyncPipelines);
+			LlegadaPerfil::OnFrame(f, std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
 		}
 		last      = now;
 		last_tsc  = tsc;
