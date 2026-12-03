@@ -355,8 +355,47 @@ void TrackHit(uint64_t chr, uint64_t attacker, uint64_t player, int32_t damage) 
 }
 } // namespace Det
 
+// (brjuez) The local player's hits per ChrIns (PlayerHitsOn).
+struct PStat {
+	uint64_t chr;
+	HitStat  s;
+	uint64_t ms;
+};
+std::mutex g_pstat_m;
+PStat      g_pstat[16] {};
+void CountPlayerHit(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t attacker) {
+	if (chr == 0 || hit == 0 || attacker == 0) return;
+	uint64_t player = 0;
+	if (const uint64_t p = Rd<uint64_t>(g_base + Params); p != 0) player = Rd<uint64_t>(p + 0x258);
+	if (player == 0 || attacker != player || chr == player) return;
+	const int32_t damage = Rd<int32_t>(hit + 0x16c), part = Rd<int32_t>(hit + 0xf0);
+	const bool    applied = damage >= 1 && (r8 & 0xff) == 0;
+	std::scoped_lock lock(g_pstat_m);
+	int slot = -1, old = 0;
+	for (int i = 0; i < 16; i++) {
+		if (g_pstat[i].chr == chr) { slot = i; break; }
+		if (g_pstat[i].ms < g_pstat[old].ms) old = i;
+	}
+	if (slot < 0) {
+		slot          = old;
+		g_pstat[slot] = {chr, {0, 0, 0, 0, -1, -1}, 0};
+	}
+	PStat& e = g_pstat[slot];
+	e.ms     = NowMs();
+	e.s.hits++;
+	e.s.last_part = part;
+	if (applied) {
+		e.s.with_damage++;
+		e.s.damage_sum += damage;
+	} else {
+		e.s.zero++;
+		e.s.last_zero_part = part;
+	}
+}
+
 void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t attacker) {
 	RememberHit(chr, attacker); // (nivel1)
+	CountPlayerHit(chr, hit, r8, attacker); // (brjuez)
 	if (chr != 0 && hit != 0) { // (inmortal3) el detector
 		uint64_t pl = 0;
 		if (const uint64_t p = Rd<uint64_t>(g_base + Params); p != 0) pl = Rd<uint64_t>(p + 0x258);
@@ -418,6 +457,17 @@ void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t att
 }
 
 } // namespace
+
+bool PlayerHitsOn(unsigned long long chr, HitStat* out) {
+	if (chr == 0 || out == nullptr) return false;
+	std::scoped_lock lock(g_pstat_m);
+	for (const auto& e: g_pstat)
+		if (e.chr == chr) {
+			*out = e.s;
+			return true;
+		}
+	return false;
+}
 
 unsigned long long MsSinceLastHit() {
 	const uint64_t t = g_last_hit_ms.load(std::memory_order_relaxed);
