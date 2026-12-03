@@ -698,6 +698,11 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	if (tarde()) return descartar(CTarde);
 	Diagnostico(c, e, cam.cpu, enl.data(), d);
 	const auto&     D  = RnEnvio::Vk();
+	// (12-03, crash 470bfb676 en RnEnvio::Comandos <- OnClose, escritura en nulo+0x35d0 dentro del driver) El pool de la lista
+	// es el de la ranura del hilo que la ABRIO (OnOpen); si el ambito se cierra en OTRO hilo del juego, grabar aqui usaria
+	// ese pool a la vez que su dueno (los pools no admiten dos hilos: el driver se rompe). Tampoco sin pool valido.
+	if (l->ran == nullptr || l->ran->hilo != std::this_thread::get_id()) return descartar(COtroHilo);
+	if (l->idx >= RnEnvio::K || l->ran->f[l->idx].pool == VK_NULL_HANDLE) return descartar(CSinLista);
 	VkCommandBuffer cb = RnEnvio::Comandos(l);
 	if (cb == VK_NULL_HANDLE) return descartar(CSinLista);
 	VkRenderingAttachmentInfo depth {};
