@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
@@ -678,7 +679,14 @@ struct DeferredSubmit {
 void ReplaySubmit(std::span<const LocalVulkanRecording::Segment> segments,
                   const vk::detail::DispatchLoaderDynamic& dispatch) {
 	const auto& submit = *static_cast<const DeferredSubmit*>(segments[0].data);
+	// (grabador-lento) the phases' times, for the worker's [grabador-lento] line (4 clock reads per submit).
+	using Reloj           = std::chrono::steady_clock;
+	const auto fase_us    = [](Reloj::time_point a, Reloj::time_point b) {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+	};
+	const auto t_upload0 = Reloj::now();
 	AsyncUpload::Wait(submit.upload_sequence);
+	const auto t_upload1 = Reloj::now();
 	LiveTrace::Event(LiveTrace::GpuSubmit, submit.tick, 1);
 	for (uint32_t i = 0; i < submit.count; ++i) {
 		if (submit.ended[i]) continue;
@@ -716,15 +724,20 @@ void ReplaySubmit(std::span<const LocalVulkanRecording::Segment> segments,
 		break;
 	}
 	VkResult result;
+	const auto t_lock0 = Reloj::now();
+	auto       t_lock1 = t_lock0;
 	{
 		std::optional<EsperaHilos::Espera> espera_cola;
 		espera_cola.emplace("cerrojo de la cola grafica (queue_mutex)"); // (espera-hilos)
 		Common::LockGuard       lock(*submit.queue_mutex);
 		espera_cola.reset();
+		t_lock1 = Reloj::now();
 		const EsperaHilos::Cerrojo cerrojo_cola("queue_mutex"); // (espera-hilos)
 		Blackbox::InFlightScope in_submit(Blackbox::g_submits); // (the black box: a submit that does not return)
 		result = dispatch.vkQueueSubmit(submit.queue, 1, &info, VK_NULL_HANDLE);
 	}
+	LocalVulkanRecording::NoteSubmitPhases(fase_us(t_upload0, t_upload1), fase_us(t_upload1, t_lock0), fase_us(t_lock0, t_lock1),
+	                                       fase_us(t_lock1, Reloj::now()));
 	if (result != VK_SUCCESS) {
 		if (result == VK_ERROR_DEVICE_LOST) DeviceFault::Report();
 		EXIT("deferred vkQueueSubmit failed: %d, tick=%" PRIu64 "\n", static_cast<int>(result), submit.tick);
