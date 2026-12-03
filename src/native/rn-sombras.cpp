@@ -159,6 +159,20 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		Suma(c, k);
 		Suma(c, CDescartadas);
 		RnEnvio::Descartar(l);
+		// (12-03, log 20261203-120006-237: F2b no grabo nada) Aunque esta instancia no se grabe, en VERIFICAR el hilo de
+		// render tiene que pasar por el FIN del ambito: alli aprende la imagen de la cascada (para el punto de inicio del
+		// fotograma siguiente) y deja de publicar su estado dinamico. Sin esto: sin imagen -> sin punto de inicio -> sin
+		// estado dinamico -> todas las listas descartadas (sin_estado_dinamico) para siempre. Un punto de fin con una lista
+		// vacia (0 draws: no se compara nada).
+		if (e.sustituir) return;
+		RnEnvio::Lista* l2 = RnEnvio::Abrir("RenderShadowCascade (aprender)");
+		if (l2 == nullptr) return;
+		RnEnvio::Cerrar(l2);
+		if (!Registrar(cmd_fin, c, TFin, 0)) {
+			RnEnvio::Descartar(l2);
+			return;
+		}
+		(void)RnEnvio::AsociarPunto(l2, cmd_fin);
 	};
 	if (e.dibujos.empty()) return descartar(COmitidos);
 	if (e.mezcla_camara || e.cam == 0) return descartar(CSinCamara);
