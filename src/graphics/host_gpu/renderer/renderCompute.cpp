@@ -1032,6 +1032,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	auto& sh_ctx = buffer.GetShaders();
 	// (cull-nativo, KYTY_CULL_NATIVO_VERIFICAR=1; apagado: una lectura de un bool) El cull del XPR calculado en la CPU sin
 	// GPU (solo con entradas que la GPU no escribio), para compararlo con el de la GPU cuando el juego lo lee.
+	if (CullNativo::Verificar() && Spec::Current() != nullptr) CullNativo::NotaSpec(sh_ctx.GetCs().cs_regs.data_addr); // (v9)
 	if (CullNativo::Verificar() && Spec::Current() == nullptr) {
 		const auto&     cr = sh_ctx.GetCs();
 		const uint32_t* sg = cr.cs_user_sgpr.value;
