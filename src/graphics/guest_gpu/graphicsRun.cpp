@@ -50,6 +50,7 @@
 #include "f0-measure.h" // (f0, KYTY_F0)
 #include "native/native-render.h" // (f5, KYTY_NATIVE_RENDER)
 #include "native/rn/render-nativo.h" // (render-nativo fase 1, KYTY_RENDER_NATIVO: VERIFICAR)
+#include "native/rn/rn-depth-gbuffer-verificar.h" // (render-nativo F3: estado de color/mezcla/MRT/viewport/depth-stencil)
 #include "native/verify-gpu.h" // (f5b, KYTY_NATIVE_PASSES ..:2)
 #include "native/g1-probe.h" // (g1, KYTY_G1_PROBE / KYTY_G1_STATE)
 #include "local/pathtrace.h" // (pt1, BB_PATHTRACING)
@@ -2757,6 +2758,7 @@ static void RenderNativoVerify(const HW::Context& ctx, const HW::Shader& sh, uin
 			            index_base + uint64_t {packet[2]} * (index_type == 1u ? 4u : 2u));
 		}
 	}
+	if (RnF3::Verify(ctx, pass, packet)) diff = true; // (F3: color/mezcla/MRT/viewport/depth-stencil, rn-depth-gbuffer-verificar.h)
 	Add(pass, CVerificados);
 	Add(pass, diff ? CDistintos : CIguales);
 	MaybeReport();
