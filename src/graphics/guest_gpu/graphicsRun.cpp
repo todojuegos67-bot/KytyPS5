@@ -2839,6 +2839,21 @@ static void RenderNativoVerify(const HW::Context& ctx, const HW::Shader& sh, uin
 	const auto& ps = sh.GetPs();
 	for (uint32_t f = 0; f < Fields; ++f)
 		if ((r.set >> f & 1u) == 0 && f != FPaquete) g_herencia[pass][f].fetch_add(1, std::memory_order_relaxed);
+	// (diagnostico 12-03) Un programa distinto: la palabra de la que lo saco la lista, leida AHORA (lo que lee el CP): si ya
+	// vale lo del PM4, el juego la cambio despues de capturarla (momento); si sigue valiendo lo de la lista, el CP tomo el
+	// programa de otro paquete / estado (orden o atribucion).
+	const auto fuente = [&](const uint32_t* src, uint32_t kind, uint64_t lista, uint64_t pm4) {
+		const uint32_t k = kind == 1u ? 0u : kind == 2u ? 1u : 2u;
+		if (src == nullptr || k == 2u || !Readable(reinterpret_cast<uint64_t>(src), 4)) {
+			g_src[2][0].fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		const uint64_t ahora = uint64_t {*src} << 8u;
+		const uint64_t lo40  = 0xFFFFFFFF00ull;
+		g_src[k][(ahora & lo40) == (pm4 & lo40) ? 0u : (ahora & lo40) == (lista & lo40) ? 1u : 2u].fetch_add(1, std::memory_order_relaxed);
+	};
+	if ((r.set >> FEs & 1u) != 0 && r.es != vs.es_regs.data_addr) fuente(r.es_src, r.es_kind, r.es, vs.es_regs.data_addr);
+	if ((r.set >> FPs & 1u) != 0 && r.ps != ps.ps_regs.data_addr) fuente(r.ps_src, r.ps_kind, r.ps, ps.ps_regs.data_addr);
 	if ((r.set >> FEs & 1u) != 0) cmp(FEs, r.es, vs.es_regs.data_addr);
 	if ((r.set >> FGs & 1u) != 0) cmp(FGs, r.gs, vs.gs_regs.data_addr);
 	if ((r.set >> FPs & 1u) != 0) cmp(FPs, r.ps, ps.ps_regs.data_addr);
