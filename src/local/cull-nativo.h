@@ -109,6 +109,7 @@ struct Vs {
 // (v10) Volcados de FALTA: hasta kVolcados por ventana de 5 s (antes 20 en toda la partida: solo salia el arranque).
 constexpr uint32_t            kVolcados = 6;
 inline std::atomic<uint32_t> g_volcados {0};
+inline std::atomic<uint64_t> g_est_viejo {0}, g_inst_dudosas {0}; // (paso 3k)
 inline thread_local bool     t_tibio = false, t_frontera = false; // (hilo aparte: el estado del LOD leido estaba tibio / en frontera)
 // (paso 3j) FNV-1a de 64 bits.
 inline uint64_t HashBytes(const void* d, uint64_t n) noexcept {
@@ -134,6 +135,7 @@ struct Resultado {
 	bool                     verif    = false; // (paso 3j)
 	uint64_t                 tro_at = 0, tro_n = 0, tro_hash = 0; // (paso 3j) para ver si los trozos cambiaron (carga)
 	uint64_t                 reg = 0; // (paso 3j) s8 del cull, para el volcado de la camara
+	uint64_t                 lod_at = 0; uint32_t lod_st = 0; // (paso 3k) V# del par (tabla+0), para el volcado
 	std::atomic<bool>        resumido {false};
 	std::vector<uint8_t>     frontera; // (v9) por trozo: su instancia estuvo cerca de un umbral (LOD/vista) hace poco
 	std::vector<float>       det;      // (v9) por trozo, para el volcado: par actual, par anterior, fundido, valor de vista // (v6) con LOD e instancias del LOD nativo: las 4 salidas comparables
@@ -575,6 +577,8 @@ template <typename Leer, typename Crudo>
 	r->cb_at    = cbv.Base();
 	r->trozos_base = tro.Base();
 	r->tro_at      = tro.Base();
+	r->lod_at      = lod.Base();
+	r->lod_st      = lod.Stride();
 	r->tro_n       = td.size() * 4u;
 	r->tro_hash    = HashBytes(td.data(), td.size() * 4u);
 	r->cb       = cb;
@@ -629,10 +633,17 @@ template <typename Leer, typename Crudo>
 		const float v16 = static_cast<float>(lodt);
 		const bool  s34 = F(l1) == v16;
 		const bool  fund = 1.0f > F(fundido);
-		if (!((fund && s34) || F(l0) == v16)) {
+		// (paso 3k) Instancia dudosa (fundido en curso, par actual != anterior o cerca de un umbral): superconjunto por
+		// instancia, visibles los trozos de los dos LOD del par (y los vecinos del actual si esta en la frontera), en todas
+		// las salidas que cualquiera de los dos estados de fundido daria. SOBRAN si; FALTAN no.
+		const bool dudosa = fund || l0 != l1 || fr;
+		const bool lod_ok = (fund && s34) || F(l0) == v16 ||
+		                    (dudosa && (s34 || (fr && std::fabs(F(l0) - v16) <= 1.0f) || (fr && std::fabs(F(l1) - v16) <= 1.0f)));
+		if (!lod_ok) {
 			r->motivo[i] = 4;
 			continue;
 		}
+		if (dudosa) g_inst_dudosas.fetch_add(1, std::memory_order_relaxed);
 		const float a0 = F(c[0]), a1 = F(c[1]), a2 = F(c[2]), a3 = F(c[3]);
 		const float b0 = F(c[4]), b1 = F(c[5]), b2 = F(c[6]), b3 = F(c[7]);
 		const float c0 = F(c[8]), c1 = F(c[9]), c2 = F(c[10]), c3 = F(c[11]);
@@ -660,6 +671,12 @@ template <typename Leer, typename Crudo>
 		const bool alto = 0.99f < F(valor);
 		if (hiz) r->hiz[w] |= bit;
 		if (vis) r->bits[0][w] |= bit;
+		if (dudosa) { // (paso 3k) union de lo que darian los dos estados (con y sin fundido) para este trozo
+			if (vis && alto) r->bits[1][w] |= bit;
+			if (vis) r->bits[2][w] |= bit;
+			if (vis) r->bits[3][w] |= bit;
+			continue;
+		}
 		if (vis && alto && !fund) r->bits[1][w] |= bit;
 		if (vis && ((!alto && !fund) || (fund && F(l1) != v16))) r->bits[2][w] |= bit;
 		if (vis && fund && s34) r->bits[3][w] |= bit;
@@ -789,6 +806,7 @@ inline bool ReconocerLod(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgp
 struct Est {
 	uint32_t rec[8] {};
 	uint32_t par[2] {};
+	uint64_t bloque = 0; // (paso 3k) registro (s8) del bloque duenno: una entrada del mapa solo vale si ese bloque la sigue cubriendo
 	uint32_t edad = 0, frontera = 0xffffffffu, ventana = 120;
 };
 struct Mapa {
@@ -843,7 +861,9 @@ inline Mapa&             g_por_par = *new Mapa;
 struct Bloque {
 	uint32_t primero = 0, n = 0;
 	uint64_t par     = 0;
-	uint32_t transicion = 0; // (paso 3j) instancias con fundido en curso, par actual != anterior o cerca de un umbral
+	uint32_t transicion = 0;
+	uint32_t rs = 32, ps = 8; // (paso 3k) strides del registro y del par
+	int64_t  ult_ns = 0;      // (paso 3k) ultimo LOD calculado // (paso 3j) instancias con fundido en curso, par actual != anterior o cerca de un umbral
 	uint64_t a       = 0; // (paso 3g) V# A del LOD (s0 = objeto+0xc0): lo escribe la CPU del juego; la GPU solo lo lee
 	uint32_t actualizaciones = 0; // (paso 2) LOD de este objeto calculados (todas sus instancias a la vez)
 	uint32_t ventana         = 120;
@@ -933,9 +953,27 @@ inline std::atomic<uint64_t> g_casc_calc {0}, g_casc_rech {0}, g_casc_ns {0}, g_
 inline std::atomic<uint64_t> g_lod_disp {0}, g_lod_inst {0}, g_lod_ns {0}, g_lod_rech {0}, g_cull_completo {0}, g_cull_tibio {0},
     g_cull_super {0}, g_faltan_frontera {0}, g_faltan_reales {0}, g_tro_obsoletos {0};
 // Lectura del cull de un registro o un par (n bytes en `at`) desde el estado nativo.
+// (paso 3k) Una entrada del mapa (direccion -> Est) solo vale si el bloque duenno de ese Est sigue existiendo, lo cubre en
+// esa misma direccion (el arena del juego reutiliza direcciones: quedaban entradas de objetos viejos, un LOD "estable" de
+// OTRO objeto: las FALTAN "LOD [completo]" par N/N fundido 1 de los logs 3c-3h) y calculo su LOD hace menos de 250 ms.
+[[nodiscard]] inline bool EstVale(uint32_t idx, uint64_t base_entrada, bool es_par) {
+	if (idx >= g_est.size()) return false;
+	const auto it = g_bloques.find(g_est[idx].bloque);
+	if (it == g_bloques.end()) return false;
+	const Bloque& b = it->second;
+	if (idx < b.primero || idx - b.primero >= b.n) return false;
+	const uint64_t k = idx - b.primero;
+	const uint64_t esperado = es_par ? b.par + k * b.ps : g_est[idx].bloque + k * b.rs;
+	if (esperado != base_entrada) return false;
+	return AhoraNs() - b.ult_ns < 250'000'000ll;
+}
 inline bool TomarEstado(uint64_t at, void* out, uint64_t n) {
 	for (uint64_t o = 0; o + n <= 32u; o += 4u)
 		if (const uint32_t* i = g_por_reg.Buscar(at - o)) {
+			if (!EstVale(*i, at - o, false)) {
+				g_est_viejo.fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
 			const Est& e = g_est[*i];
 			std::memcpy(out, reinterpret_cast<const uint8_t*>(e.rec) + o, n);
 			if (e.edad < std::max(kTibio, e.ventana)) t_tibio = true;
@@ -944,6 +982,10 @@ inline bool TomarEstado(uint64_t at, void* out, uint64_t n) {
 		}
 	for (uint64_t o = 0; o + n <= 8u; o += 4u)
 		if (const uint32_t* i = g_por_par.Buscar(at - o)) {
+			if (!EstVale(*i, at - o, true)) {
+				g_est_viejo.fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
 			const Est& e = g_est[*i];
 			std::memcpy(out, reinterpret_cast<const uint8_t*>(e.par) + o, n);
 			if (e.edad < std::max(kTibio, e.ventana)) t_tibio = true;
@@ -1002,8 +1044,10 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 		if (bl.par != 0) g_reg_de_par.erase(bl.par);
 		bl.par     = P.Base();
 		g_reg_de_par[bl.par] = R.Base();
+		bl.rs = R.Stride(), bl.ps = P.Stride();
 		g_est.resize(g_est.size() + n);
 		for (uint32_t i = 0; i < n; ++i) {
+			g_est[bl.primero + i].bloque = R.Base();
 			g_por_reg.Poner(R.Base() + uint64_t {i} * R.Stride(), bl.primero + i);
 			g_por_par.Poner(P.Base() + uint64_t {i} * P.Stride(), bl.primero + i);
 		}
@@ -1012,6 +1056,7 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 		bl.actualizaciones = 0;
 	}
 	++bl.actualizaciones;
+	bl.ult_ns = AhoraNs();
 	uint32_t trans = 0;
 	const float   cx = F(g[180]), cy = F(g[181]), cz = F(g[182]), esc = F(g[187]), forz = F(g[188]);
 	const int32_t lod_forz = static_cast<int32_t>(g[191]);
@@ -1895,7 +1940,7 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 			return no(NFrio);
 		}
 		if (!t_seco && !s8_cpu && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
-		if (it->second.transicion != 0 || (bp != nullptr && bp->transicion != 0) || !LodSeguro(reg.Base()) ||
+		if (!LodSeguro(reg.Base()) || // (paso 3k: la transicion ya no manda el DCB a la GPU: superconjunto por instancia)
 		    (bp != nullptr && bp != &it->second && !LodSeguro(g_reg_de_par.at(s8v.Base()))))
 			return no(NLodInseguro); // (paso 3j)
 	}
@@ -1992,7 +2037,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		}
 		if (!t_seco && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
 		// (paso 3j) Solo si su LOD no puede diferir del de la GPU: sin transicion y camara quieta e igual al traducir.
-		if (it->second.transicion != 0 || bp->transicion != 0 || !LodSeguro(reg.Base()) ||
+		if (!LodSeguro(reg.Base()) || // (paso 3k)
 		    (bp != &it->second && !LodSeguro(g_reg_de_par.at(t[0].Base()))))
 			return no(NLodInseguro);
 	}
@@ -2423,11 +2468,13 @@ inline void InformeAb(double fot_total) {
 				lm += std::string(lm.empty() ? "" : ", ") + (i < NN ? kMotNat[i] : "otro") + " " + std::to_string(v);
 		std::printf("[cull-nativo-ab] DCB 100 %% nativos %llu, con alguno en la GPU %llu (por el primero que no pudo: %s) | cambiaron entre "
 		            "las 2 pasadas %llu | primera pasada %.2f ms | DCB de verificacion %llu | camara del LOD: distinta al traducir %llu, "
-		            "movida entre envios %llu | trozos cambiados (obsoletos) %llu\n",
+		            "movida entre envios %llu | trozos cambiados (obsoletos) %llu | Est viejos/ajenos rechazados %llu, instancias dudosas "
+		            "(superconjunto) %llu\n",
 		            static_cast<unsigned long long>(x(g_lote.limpios)), static_cast<unsigned long long>(x(g_lote.sucios)),
 		            lm.empty() ? "-" : lm.c_str(), static_cast<unsigned long long>(x(g_lote.rotos_2a)), x(g_lote.ns_seco) / 1e6,
 		            static_cast<unsigned long long>(x(g_lote.verificados)), static_cast<unsigned long long>(x(g_cam_carrera)),
-		            static_cast<unsigned long long>(x(g_cam_mov)), static_cast<unsigned long long>(x(g_tro_obsoletos)));
+		            static_cast<unsigned long long>(x(g_cam_mov)), static_cast<unsigned long long>(x(g_tro_obsoletos)),
+		            static_cast<unsigned long long>(x(g_est_viejo)), static_cast<unsigned long long>(x(g_inst_dudosas)));
 	}
 	std::printf("[cull-nativo] HiZ a memoria propia: pedidas %llu, recogidas %llu, no se pudo %llu, volcadas %d\n",
 	            static_cast<unsigned long long>(g_hizc.pedidas.exchange(0)), static_cast<unsigned long long>(g_hizc.recogidas.exchange(0)),
@@ -2817,6 +2864,34 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 				std::printf("[cull-nativo]   LOD CPU: par actual %g anterior %g fundido %g valor de vista %g | frontera de precision %s\n",
 				            r->det[4u * i], r->det[4u * i + 1u], r->det[4u * i + 2u], r->det[4u * i + 3u],
 				            i < r->frontera.size() && r->frontera[i] ? "SI (umbral a < 1e-4 hace poco)" : "no");
+			if (mo == 4 && !r->trozos.empty() && uint64_t {i} * r->sw + 16u <= r->trozos.size() && r->lod_at >= 0x10000) {
+				// (paso 3k) El par que escribio la GPU frente al Est que uso la CPU (y su bloque duenno).
+				const uint32_t ii = r->trozos[uint64_t {i} * r->sw + 12u];
+				const uint64_t pa = r->lod_at + uint64_t {ii} * r->lod_st;
+				float          gp[2] {};
+				const bool     lg = crudo(pa, gp, 8);
+				uint64_t       dueno = 0, base = 0;
+				uint32_t       bn = 0, idx = 0xffffffffu;
+				int64_t        edad_ms = -1;
+				bool           vale = false;
+				{
+					std::shared_lock lock(g_estado_sm);
+					if (const uint32_t* e = g_por_par.Buscar(pa)) {
+						idx   = *e;
+						dueno = idx < g_est.size() ? g_est[idx].bloque : 0;
+						if (const auto it = g_bloques.find(dueno); it != g_bloques.end()) {
+							base    = it->second.par, bn = it->second.n;
+							edad_ms = (AhoraNs() - it->second.ult_ns) / 1'000'000;
+						}
+						vale = EstVale(idx, pa, true);
+					}
+				}
+				std::printf("[cull-nativo]   par de la GPU en 0x%llx (instancia %u): %s %g %g | Est %s: bloque 0x%llx (par 0x%llx, %u instancias, LOD hace "
+				            "%lld ms) %s\n",
+				            static_cast<unsigned long long>(pa), ii, lg ? "leido" : "ilegible", gp[0], gp[1], idx == 0xffffffffu ? "NINGUNO" : "encontrado",
+				            static_cast<unsigned long long>(dueno), static_cast<unsigned long long>(base), bn, static_cast<long long>(edad_ms),
+				            vale ? "VALE" : "VIEJO/AJENO");
+			}
 			if (mo == 4) { // (paso 3j) camara del LOD de su registro: al enviar (CPU) y al traducir (GPU)
 				CamLod c {};
 				bool   hay = false;
