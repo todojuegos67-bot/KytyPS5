@@ -107,6 +107,11 @@ inline bool (*g_serve_hook)(bool serve) = nullptr;
 // Set by BufferCache (bufferCache.cpp) when an audit is on.
 inline std::atomic<void (*)(uint64_t guest, const uint8_t* destination, uint64_t size, bool done)> g_copy_hook {nullptr};
 
+// (subida-timeline, KYTY_SUBIDA_TIMELINE=1) Told the new done sequence each time it is published (any thread that
+// publishes it): commandScheduler.cpp signals a Vulkan timeline semaphore to it, the deferred submits wait for it on
+// the GPU instead of Kyty.Record waiting on the CPU. Null (the default): one relaxed load per publish.
+inline std::atomic<void (*)(uint64_t done)> g_done_hook {nullptr};
+
 class Worker {
 public:
 	static constexpr uint64_t Capacity = 1u << 16;
@@ -343,6 +348,7 @@ private:
 		if (!helper) LiveCounters::Add(LiveCounters::UploadBusyUs, since(start));
 		if (SubidaCaminos::On()) SubidaCaminos::Informe(); // (subida-caminos)
 		m_done.store(done, std::memory_order_seq_cst);
+		if (auto* hook = g_done_hook.load(std::memory_order_relaxed)) hook(done); // (subida-timeline)
 		if (m_waiters.load(std::memory_order_seq_cst) != 0) m_done.notify_all();
 		return done;
 	}
@@ -367,6 +373,7 @@ private:
 
 	void PublishDone(uint64_t done) {
 		m_done.store(done, std::memory_order_seq_cst);
+		if (auto* hook = g_done_hook.load(std::memory_order_relaxed)) hook(done); // (subida-timeline)
 		if (m_waiters.load(std::memory_order_seq_cst) != 0) m_done.notify_all();
 	}
 
