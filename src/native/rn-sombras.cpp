@@ -16,7 +16,6 @@
 #include <cstring>
 #include <vector>
 
-namespace RenderNativo {
 namespace RnSombras {
 
 namespace {
@@ -273,4 +272,3 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 }
 
 } // namespace RnSombras
-} // namespace RenderNativo
