@@ -51,6 +51,7 @@
 #include "native/native-render.h" // (f5, KYTY_NATIVE_RENDER)
 #include "native/rn/render-nativo.h" // (render-nativo fase 1, KYTY_RENDER_NATIVO: VERIFICAR)
 #include "native/rn/rn-depth-gbuffer-verificar.h" // (render-nativo F3: estado de color/mezcla/MRT/viewport/depth-stencil)
+#include "native/rn/rn-envio.h" // (rn-envio, KYTY_RN_ENVIO: listas nativas enviadas en el sitio de su tramo de DCB)
 #include "native/verify-gpu.h" // (f5b, KYTY_NATIVE_PASSES ..:2)
 #include "native/g1-probe.h" // (g1, KYTY_G1_PROBE / KYTY_G1_STATE)
 #include "local/pathtrace.h" // (pt1, BB_PATHTRACING)
@@ -1312,6 +1313,110 @@ bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t f
 
 	return false;
 }
+
+// (rn-envio, KYTY_RN_ENVIO; native/rn/rn-envio.h) Los ganchos del modo HIBRIDO: la lista de un pase nativo se ejecuta en
+// el primario del emulador (secundarios), en el sitio de su tramo de DCB; sus etiquetas y esperas van por el mismo camino
+// que las del PM4 (E1 / P7 / escritura del CP, la sombra de E1 en las esperas). `u` = el CommandScheduler.
+namespace RnEnvioGlue {
+static void Ejecutar(void* u, const VkCommandBuffer* cbs, uint32_t n) {
+	auto& scheduler = *static_cast<CommandScheduler*>(u);
+	scheduler.EndRendering();
+	auto& cmd = scheduler.Current();
+	// (dispatcher normal: con KYTY_VULKAN_RECORDING va al flujo del primario, en orden con lo traducido)
+	cmd.Handle().executeCommands(n, reinterpret_cast<const vk::CommandBuffer*>(cbs));
+	cmd.InvalidateGraphicsState(); // (tras un secundario el estado ligado del primario no vale)
+}
+static void Barrera(void* u, const VkDependencyInfo* d) {
+	auto& scheduler = *static_cast<CommandScheduler*>(u);
+	scheduler.EndRendering();
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPipelineBarrier2(static_cast<VkCommandBuffer>(scheduler.Current().Handle()), d);
+}
+// RELEASE_MEM con dato (fin de pipe, sin interrupcion): como write_label de CommandProcessor::ReleaseMem.
+static void Etiqueta(void* u, uint64_t addr, uint64_t valor, uint32_t size) {
+	auto& scheduler = *static_cast<CommandScheduler*>(u);
+	auto* dst       = reinterpret_cast<void*>(addr);
+	const bool e1   = UnificadaEtiq::Modo() != 0 && UnificadaEtiq::On();
+	if (P7::LabelsAtCompletion() || e1) {
+		if (e1 && !P7::LabelsAtCompletion()) {
+			if (DeferLabelWrite(scheduler, dst, &valor, size, true)) return;
+			UnificadaEtiq::Nota(UnificadaEtiq::Inmediatas);
+		} else if (DeferLabelWrite(scheduler, dst, &valor, size)) {
+			P7::Add(P7::LabelsDeferred);
+			return;
+		}
+	}
+	WriteGuestMemory(dst, &valor, size);
+}
+static void Escribir(void*, uint64_t addr, uint64_t valor, uint32_t size) {
+	WriteGuestMemory(reinterpret_cast<void*>(addr), &valor, size);
+}
+// WAIT_REG_MEM: lo que lee el CP (la sombra de E1 incluida); no cumplido -> el tramo se suspende (sin esperar aqui).
+static bool Esperar(void*, uint64_t addr, uint64_t ref, uint64_t mask, uint32_t func, uint32_t size) {
+	uint64_t v = 0;
+	if (size == 8) v = ReadGuestMemory(reinterpret_cast<const uint64_t*>(addr));
+	else v = ReadGuestMemory(reinterpret_cast<const uint32_t*>(addr));
+	if (TestWaitRegMemValue(v, ref, mask, func)) return true;
+	// (E1: la sombra puede no cumplir y la memoria si, un valor que escribio el juego)
+	uint64_t raw = 0;
+	std::memcpy(&raw, reinterpret_cast<const void*>(addr), size == 8 ? 8u : 4u);
+	return TestWaitRegMemValue(raw, ref, mask, func);
+}
+static uint64_t Marca(void* u) { return static_cast<CommandScheduler*>(u)->GetMasterSemaphore().CurrentTick(); }
+static bool Completada(void* u, uint64_t m) { return static_cast<CommandScheduler*>(u)->GetMasterSemaphore().IsFree(m); }
+static void EsperarGpu(void* u, uint64_t m) {
+	// (hilos del juego al reciclar su pool, K fotogramas despues: ya completo casi siempre; si no, sondeo sin tocar la
+	// cola, que es del hilo de render)
+	auto& master = static_cast<CommandScheduler*>(u)->GetMasterSemaphore();
+	while (!master.IsFree(m)) std::this_thread::yield();
+}
+// El estado de una imagen del emulador (VulkanImage::state): el layout que dejo lo traducido y el que deja el pase.
+static bool LeerEstado(void*, const RnEnvio::Recurso& r, RnEnvio::Uso* out) {
+	auto* img = static_cast<VulkanImage*>(r.emu);
+	if (img == nullptr || !img->subresource_states.empty()) return false; // (por subrecurso: el seguimiento propio)
+	out->etapa   = static_cast<VkPipelineStageFlags2>(img->state.pl_stage);
+	out->acceso  = static_cast<VkAccessFlags2>(img->state.access_mask);
+	out->layout  = static_cast<VkImageLayout>(img->state.layout);
+	out->escribe = (out->acceso & (VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+	                               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+	                               VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT)) != 0;
+	return true;
+}
+static void FijarEstado(void*, const RnEnvio::Recurso& r, const RnEnvio::Uso* in) {
+	auto* img = static_cast<VulkanImage*>(r.emu);
+	if (img == nullptr || !img->subresource_states.empty()) return;
+	img->state.pl_stage    = static_cast<vk::PipelineStageFlags2>(in->etapa);
+	img->state.access_mask = static_cast<vk::AccessFlags2>(in->acceso);
+	img->state.layout      = static_cast<vk::ImageLayout>(in->layout);
+}
+// Una vez, en el hilo de render (CommandProcessor::Flip), con el dispositivo del emulador.
+static void IniciarSiHace(CommandScheduler& scheduler) {
+	if (RnEnvio::Modo() == 0 || RnEnvio::g_listo.load(std::memory_order_relaxed)) return;
+	auto&                 g = scheduler.Graphics();
+	RnEnvio::Dispositivo  d;
+	d.device    = static_cast<VkDevice>(g.device);
+	d.allocator = g.allocator;
+	d.familia   = g.queue_family;
+	d.cola      = static_cast<VkQueue>(g.queue);
+	RnEnvio::Ganchos h;
+	h.u            = &scheduler;
+	h.ejecutar     = Ejecutar;
+	h.barrera      = Barrera;
+	h.etiqueta     = Etiqueta;
+	h.escribir     = Escribir;
+	h.esperar      = Esperar;
+	h.marca        = Marca;
+	h.completada   = Completada;
+	h.esperar_gpu  = EsperarGpu;
+	h.leer_estado  = LeerEstado;
+	h.fijar_estado = FijarEstado;
+	RnEnvio::Iniciar(d, h);
+}
+static void Flip(CommandScheduler& scheduler, bool state_only) {
+	if (RnEnvio::Modo() == 0 || state_only || Spec::Current() != nullptr || !GuestGpu::IsGpuThread()) return;
+	IniciarSiHace(scheduler);
+	RnEnvio::NuevoFotograma();
+}
+} // namespace RnEnvioGlue
 
 // (etiq-lote, local/etiq-lote.h) A WRITE_DATA of 1-2 words (a label) whose sync flush the packet loop may pass over: its
 // store goes to the protection worker, behind the no-access ranges (WriteGuestMemory, t_etiq_write). The conditions of
@@ -2922,7 +3027,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 	const bool fast = RecorridoRapido::Active();
 	const bool rare = !fast || Render1::Mode() != 0 || Port1::Mode() != 0 || PathTrace::Requested() ||
 	                  NativeRender::WalkOn() || F5p1Techo::On() || DsNativoSombras::Mode() != 0 ||
-	                  RenderNativo::Active(); // (render-nativo: VERIFICAR at each draw)
+	                  RenderNativo::Active() || // (render-nativo: VERIFICAR at each draw)
+	                  RnEnvio::Modo() != 0;     // (rn-envio: tramos de DCB sustituidos por su lista nativa)
 	const bool rr_count = RecorridoRapido::Mode() != 0 && Techo::On();
 	if (rr_count && fast && !rare) RecorridoRapido::Note(RecorridoRapido::g_taken);
 	// (reentrante) Contadores de regs-rapido por hilo: el bloque TLS se busca una vez por lista, no por paquete.
@@ -3035,6 +3141,29 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		pm4_clock.Key(packet_header); // (otros1)
 		CensoPm4::Packet(CensoPm4::KeyOf(packet_header)); // (w18)
 		G1::WalkDecoded(Pm4ClassOf(opcode) == LiveCensus::Pm4Draw); // (g1 NP1, KYTY_G1_PROBE: one relaxed load when off)
+		// (rn-envio, KYTY_RN_ENVIO HIBRIDO; native/rn/rn-envio.h) Un tramo de este DCB que un pase nativo grabo entero en
+		// su hilo (AsociarTramo): su lista se ejecuta aqui, en su sitio, y el tramo se salta. Parada en un WAIT_REG_MEM no
+		// cumplido: se suspende como el PM4 y se reanuda en este mismo paquete (m_rn_lista). Sin tramos: una carga relajada.
+		if (rare && spec == nullptr && !m_state_only &&
+		    (m_rn_lista != nullptr || RnEnvio::g_tramos_n.load(std::memory_order_relaxed) != 0) && GuestGpu::IsGpuThread()) {
+			uint32_t rn_dw = m_rn_dw;
+			auto*    rn    = m_rn_lista != nullptr && m_rn_paquete == packet ? m_rn_lista
+			                                                                 : RnEnvio::TomarTramo(packet, remaining_dw, &rn_dw);
+			if (rn != nullptr) {
+				if (!RnEnvio::Enviar(rn)) {
+					m_rn_lista                = rn;
+					m_rn_paquete              = packet;
+					m_rn_dw                   = rn_dw;
+					execution.m_made_progress = true; // (lo ejecutado antes de la espera va a la GPU: BufferFlush)
+					SuspendPm4();
+					return;
+				}
+				m_rn_lista = nullptr;
+				cursor.offset_dw += rn_dw;
+				execution.m_made_progress = true;
+				continue;
+			}
+		}
 		// (sombras-lejanas, KYTY_SOMBRAS_CASCADAS=1: local/sombras-cascadas.h) the depth target of each draw, for the cascade's
 		// span; a dispatch pauses it. Off: one static load.
 		if (SombrasCascadas::On() && spec == nullptr && !m_state_only && GuestGpu::IsGpuThread()) {
@@ -5800,6 +5929,7 @@ void CommandProcessor::Flip() {
 	if (!m_state_only) SombrasCascadas::OnFlip(); // (sombras-lejanas: [sombras-cascadas] cada 300 flips; off: one load)
 	if (!m_state_only && Spec::Current() == nullptr && Tej::Mode() != 0) Tej::OnRenderFlip(); // (tej F1c: latencia)
 	NativeFlipSync(GetGpuResources(), m_state_only);
+	RnEnvioGlue::Flip(GetScheduler(), m_state_only); // (rn-envio: fin del fotograma del que envia; apagado: una carga)
 	if (!m_state_only) // (f5, KYTY_NATIVE_RENDER=map; f5b: the per-pass ceiling's windows read the GPU thread's times)
 		NativeRender::Flip(LiveControl::g_render_idle_ns, LiveCensus::g_kind_cycles[LiveCensus::Submission]);
 	if (!m_state_only && PostNativo::Mode() != 0) PostNativo::Flip(); // (postnativo)
@@ -5828,6 +5958,7 @@ void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 	if (!m_state_only && Spec::Current() == nullptr && Tej::Mode() != 0) Tej::OnRenderFlip(); // (tej F1c: latencia)
 	CheckBuffer();
 	NativeFlipSync(GetGpuResources(), m_state_only);
+	RnEnvioGlue::Flip(GetScheduler(), m_state_only); // (rn-envio: fin del fotograma del que envia; apagado: una carga)
 
 	if (GraphicsRunDebugDumpEnabled()) {
 		LOGF("CommandProcessor::Flip()\n"
@@ -5852,6 +5983,7 @@ void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache
                                          void* dst_gpu_addr, uint32_t value) {
 	CheckBuffer();
 	NativeFlipSync(GetGpuResources(), m_state_only);
+	RnEnvioGlue::Flip(GetScheduler(), m_state_only); // (rn-envio: fin del fotograma del que envia; apagado: una carga)
 
 	if (GraphicsRunDebugDumpEnabled()) {
 		LOGF("CommandProcessor::FlipWithInterrupt()\n"
@@ -5880,6 +6012,7 @@ void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	CheckBuffer();
 	NativeFlipSync(GetGpuResources(), m_state_only);
+	RnEnvioGlue::Flip(GetScheduler(), m_state_only); // (rn-envio: fin del fotograma del que envia; apagado: una carga)
 	if (g_current_processor != nullptr) {
 		EXIT("invalid graphics-thread CPU flip preparation\n");
 	}
