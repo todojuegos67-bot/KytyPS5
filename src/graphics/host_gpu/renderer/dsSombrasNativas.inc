@@ -1964,8 +1964,8 @@ bool RnsInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
 
 void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 	auto& R = g_rns;
-	if (!R.ready) return;
 	for (auto& p: R.pend) {
+		if (!R.ready) break; // (la linea sale igual: los motivos de descarte se ven antes de tener imagenes)
 		if (!p.busy || !scheduler.IsFree(p.tick)) continue;
 		const auto i = static_cast<uint32_t>(&p - R.pend);
 		vmaInvalidateAllocation(g.allocator, R.res_mem, VkDeviceSize {i} * DsNatResultStride, DsNatResultStride);
@@ -2043,6 +2043,10 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 		const uint32_t face = mc.face ? uint32_t {VK_FRONT_FACE_CLOCKWISE} : uint32_t {VK_FRONT_FACE_COUNTER_CLOCKWISE};
 		RnSombras::g_cara[c].store(cull | face << 8u | 1u << 16u, std::memory_order_relaxed);
 		RnSombras::g_dyn_target.store(0xFFu, std::memory_order_relaxed);
+		if (draws == 0) { // (lista vacia: solo aprender; A[c] queda como esta)
+			R.begun[c] = false;
+			return true;
+		}
 		if (!R.begun[c]) return no("sin punto de inicio en esta instancia");
 		return true;
 	}
@@ -2118,6 +2122,9 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 	}
 	if (tipo == RnSombras::TInicio) {
 		R.begun[c] = false;
+		// (12-03) El estado dinamico de los draws de la cascada se publica SIEMPRE desde el inicio (renderDraw), aunque aun no
+		// se conozca la imagen: sin el, el hilo del juego descarta todas las listas (sin_estado_dinamico).
+		RnSombras::g_dyn_target.store(c, std::memory_order_relaxed);
 		if (!R.img[c]) return; // (la imagen se aprende en el primer punto de fin)
 		auto&    cache = m_context.GetTextureCache();
 		uint64_t meta_address = 0;
@@ -2172,6 +2179,7 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 	}
 	// TFin: la lista ya dibujo en A[c]; B[c] = la capa del emulador ahora; comparar.
 	R.begun[c] = false;
+	if (draws == 0) return; // (punto de fin solo para aprender la imagen: lista vacia)
 	if (!R.ready || !R.img[c]) return;
 	const uint32_t slot = R.next % RnsRing;
 	if (R.pend[slot].busy) {
