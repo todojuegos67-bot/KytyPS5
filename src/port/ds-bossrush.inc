@@ -2790,22 +2790,9 @@ void Draw(float width, float height) {
 	// the dissolving start together, with the player already inside and turned (not when the travel's thread ends)
 	const double cd_done   = g_cd_done.load();
 	const bool   zero_open = p == Phase::Active && cd_done > 0.0 && now >= cd_done;
-	// (brvuelta) the way back: opaque through the load and until the game's own entry (BackWatch: InGameStart's arrival
-	// motion = the start of its fog's dissolving), then ours dissolves with it; never before. 10 s after "de vuelta"
-	// without the signal: opens anyway.
-	static double back_off_at = 0.0;
-	static bool   back_hold   = false;
-	const double  back_open   = g_back_open.load();
-	if (p == Phase::Returning) back_hold = true, back_off_at = 0.0;
-	if (back_hold && p == Phase::Off && back_off_at == 0.0) back_off_at = now;
-	const bool back_opening = back_hold && back_open > 0.0 && now >= back_open;
-	if (back_hold && (back_opening || p == Phase::Active || p == Phase::Entering || p == Phase::Leaving ||
-	                  (p == Phase::Off && now - back_off_at > 10.0)))
-		back_hold = false;
-	const bool back_keep = back_hold && !back_opening;
-	const bool target    = !zero_open && ((back_keep && (p == Phase::Returning || p == Phase::Off)) ? (back = true)
-	                                     : p == Phase::Returning ? false
-	                                                              : (FogTarget(&back) || (p == Phase::Active && now < hold_until)));
+	// (brvuelta revertido 03/12 07:49: el usuario lo prefiere como antes: la niebla de vuelta se abre al estar de vuelta)
+	const double back_open = g_back_open.load();
+	const bool   target    = !zero_open && (FogTarget(&back) || (p == Phase::Active && now < hold_until));
 	const float dt    = static_cast<float>(std::clamp(now - fog_last, 0.0, 0.1));
 	fog_last          = now;
 	float a           = g_fog_alpha.load();
