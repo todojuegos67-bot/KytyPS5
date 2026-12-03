@@ -11,6 +11,8 @@
 #include <cstring>
 #include <fstream>
 #include <vector>
+#include <thread>
+#include <chrono>
 namespace Libs::Graphics { bool HostMemoryRangeIsReadable(uint64_t, uint64_t) { return false; } }
 namespace Libs::LibKernel::Memory {
 bool TryReadGpuCleanBackingToHost(uint64_t, void*, uint64_t) { return false; }
@@ -192,7 +194,9 @@ int main(int argc, char** argv) {
 			++resueltas;
 		}
 	RnSombras::g_tex_pedidas.store(0);
-	fotograma(); // (2: grabado con el PS)
+	fotograma(); // (2: la malla ya esta en la cache del hilo rn-mallas)
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	fotograma(); // (3: grabado con el PS)
 	uint64_t mask[4] {};
 	uint32_t cc = 0, tt = 0, dd = 0;
 	bool punto = false;
