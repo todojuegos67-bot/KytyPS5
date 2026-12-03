@@ -281,6 +281,10 @@ struct RenderExecutor::TableXpr {
 	// (looked up again at each use: a pair swept or reset is skipped). twins_epoch moves at each new entry.
 	std::unordered_map<uint64_t, std::array<uint64_t, 4>, HashedKey> twins;
 	uint64_t                                                         twins_epoch = 0;
+	// (tabla-gemela compute, KYTY_TABLA_GEMELA_CS) Dispatch pairs that went the table way, by their code hash and dispatch
+	// words (keys in `dispatches`), and the code hashes a special path of the normal path ever took (never adopted).
+	std::unordered_map<uint64_t, std::array<uint64_t, 4>, HashedKey> twins_cs;
+	std::unordered_set<uint64_t>                                     twins_cs_special;
 	// Pairs no draw or dispatch used for PairKeepFrames leave (TableSweepPairs: every PairSweepFrames, past PairsKept):
 	// they are keyed by the shaders' addresses, and a world change loaded its shaders elsewhere (~1000 new pairs, ~8 KB
 	// each with their runs). Pairs do not move: a pointer stays valid until then, when every one held is dropped.
@@ -623,6 +627,7 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 	const MedirFases::Scope medir_fases(MedirFases::KDraw, LiveCensus::g_render); // (medir-fases, KYTY_MEDIR_FASES)
 	auto& table = OwnTable();
 	Tiron1::t_no_native_store = false; // (tiron1: set below only for a pair waiting for its store)
+	if (TablaGemela::OnCs() && Role() == 0) TablaGemela::CsNormalEnd(); // (tabla-gemela compute: a learning dispatch ended)
 	// (cine1) A store request whose granted draw never reached TableStore (the draw left ExecutePreparedDraw early,
 	// or drew the flip composite) is dropped here, at the next draw: it no longer waits for a later, unrelated draw's
 	// TableStore, which consumed it (the pair and state did not match: the body returned at once) and charged the whole
@@ -4532,6 +4537,7 @@ void RenderExecutor::TableDispatchSeen(const HW::ComputeShaderInfo& cs, const ch
 		if (special != nullptr) {
 			it->second.refused = true;
 			it->second.special = special;
+			if (TablaGemela::OnCs()) OwnTable().twins_cs_special.insert(ShaderHashAt(cs.cs_regs.data_addr)); // (tabla-gemela)
 		}
 	}
 	++it->second.sightings;
@@ -4553,6 +4559,13 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	const auto& sh    = buffer.GetShaders();
 	const auto& cs    = sh.GetCs();
 	const auto  words = TableDispatchWords(cs, thread_dimensions);
+	// (tabla-gemela compute) The normal-path dispatch made to learn a copy ends here; the lines.
+	const bool gemela_cs = TablaGemela::OnCs() && Role() == 0;
+	if (gemela_cs) {
+		TablaGemela::CsNormalEnd();
+		TablaGemela::CsFrame(m_context.FrameNumber());
+		TablaGemela::LineCs();
+	}
 	// (The pair found last again without its hash or lookup: runs of dispatches keep their program. A pointer stays
 	// valid until TableSweepPairs, which drops this one; the main executor's own catalog only.)
 	const bool own   = Role() == 0 && catalog == m_table_xpr.get();
@@ -4560,7 +4573,10 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	if (known == nullptr) {
 		const auto found = catalog->dispatches.find(TableDispatchKey(words));
 		// (Another executor's: a pair with its programs and pipeline had its sightings.)
-		if (found == catalog->dispatches.end()) return m_dispatch_declined = "dispatch: not seen", false;
+		if (found == catalog->dispatches.end()) {
+			if (gemela_cs) TablaGemela::CsNormalBegin(); // (tabla-gemela: a copy's first, learning, dispatch)
+			return m_dispatch_declined = "dispatch: not seen", false;
+		}
 		known = &found->second;
 		if (own) {
 			catalog->found_dispatch_key = words;
@@ -4569,7 +4585,39 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	}
 	if (known->refused)
 		return m_dispatch_declined = known->special != nullptr ? known->special : "dispatch: refused", false;
-	if ((Role() == 0 && known->sightings < 2) || known->vs != cs.cs_regs.data_addr) return false;
+	if (known->vs != cs.cs_regs.data_addr) return false;
+	// (tabla-gemela compute, KYTY_TABLA_GEMELA_CS) A copy's second dispatch: the table way when a twin (the same code and
+	// dispatch words at another address) already goes it, its code never taken by a special path.
+	const TablePair* cs_twin = nullptr;
+	if (Role() == 0 && known->sightings < 2) {
+		if (gemela_cs && Spec::Current() == nullptr && known->programs[0] == nullptr && !known->respecialize) {
+			using C          = TablaGemela::CsReason;
+			auto&      own_t = OwnTable();
+			const auto hash  = ShaderHashAt(cs.cs_regs.data_addr);
+			if (own_t.twins_cs_special.contains(hash)) {
+				TablaGemela::g_cs_count[C::CsSpecial].fetch_add(1, std::memory_order_relaxed);
+			} else {
+				const auto key = TablaGemela::TwinKeyCs(hash, words[1], words[2], words[3]);
+				if (const auto slots = own_t.twins_cs.find(key); slots != own_t.twins_cs.end())
+					for (const auto twin_key: slots->second) {
+						if (twin_key == 0) break;
+						const auto twin = own_t.dispatches.find(twin_key);
+						if (twin == own_t.dispatches.end() || &twin->second == known) continue;
+						const auto& t = twin->second;
+						if (t.refused || t.respecialize || t.programs[0] == nullptr || t.pipeline == nullptr || t.twin_key != key ||
+						    t.programs[0]->shader_hash != hash)
+							continue;
+						cs_twin = &t;
+						break;
+					}
+				if (cs_twin == nullptr) TablaGemela::g_cs_count[C::CsNoTwin].fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		if (cs_twin == nullptr) {
+			if (gemela_cs) TablaGemela::CsNormalBegin();
+			return false;
+		}
+	}
 	auto& pair = *known;
 	// (render4, KYTY_RENDER_STATS: the dispatch's shader for the [render] line's "cs" part; the dispatch's scope reads it.)
 	if (pair.programs[0] != nullptr) LiveCensus::SetDispatchShader(pair.programs[0]->shader_hash);
@@ -4628,6 +4676,16 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 		const auto* program = pair.compute->stage.program;
 		if (pipelines.TablePending()) {
 			pair.waiting = pipelines.TableWaiting(); // (asked again once it is done)
+			if (cs_twin != nullptr)
+				TablaGemela::g_cs_count[TablaGemela::CsPending].fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		// (tabla-gemela compute) Not the twin's very program: undone, the dispatch goes the normal way as before.
+		if (cs_twin != nullptr && (!pair.compute_program || program == nullptr || program != cs_twin->programs[0])) {
+			TablaGemela::g_cs_count[TablaGemela::CsProgram].fetch_add(1, std::memory_order_relaxed);
+			pair.compute.reset();
+			pair.compute_program = {};
+			TablaGemela::CsNormalBegin();
 			return false;
 		}
 		if (!pair.compute_program || program == nullptr || !program->table_mode) {
@@ -4642,6 +4700,8 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 			const auto write = CatalogWrite();
 			pair.programs[0] = program;
 			TableRuns(pair);
+			// (tabla-gemela compute) Adopted: learned as at its second normal sighting (later dispatches go on as then).
+			if (cs_twin != nullptr && pair.sightings < 2) pair.sightings = 2;
 		}
 		std::printf("Table: CS 0x%llx (0x%016llx): reads %zu slots (evaluates %zu), buffers %zu (written %zu), "
 		            "images %zu, samplers %zu\n",
@@ -4687,6 +4747,25 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 		if (pair.pipeline == nullptr) {
 			pair.waiting = pipelines.PipelineWaiting();
 			return false;
+		}
+	}
+	// (tabla-gemela compute) A pair going the table way is a twin for other copies; a copy adopted is counted.
+	if (gemela_cs) {
+		if (pair.twin_key == 0 && pair.programs[0] != nullptr) {
+			auto&      own_t = OwnTable();
+			const auto key   = TablaGemela::TwinKeyCs(pair.programs[0]->shader_hash, words[1], words[2], words[3]);
+			const auto self  = TableDispatchKey(words);
+			pair.twin_key    = key;
+			if (own_t.twins_cs.size() >= 65536) own_t.twins_cs.clear();
+			auto& slots = own_t.twins_cs[key];
+			if (std::ranges::find(slots, self) == slots.end()) {
+				for (size_t i = slots.size() - 1; i > 0; --i) slots[i] = slots[i - 1];
+				slots[0] = self;
+			}
+		}
+		if (cs_twin != nullptr) {
+			TablaGemela::g_cs_count[TablaGemela::CsAdopted].fetch_add(1, std::memory_order_relaxed);
+			++TablaGemela::t_cs_frame_adopted;
 		}
 	}
 	const std::array<std::span<const uint32_t>, 2> user_data {std::span<const uint32_t> {cs.cs_user_sgpr.value},
