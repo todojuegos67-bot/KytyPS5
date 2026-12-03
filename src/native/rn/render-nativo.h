@@ -58,6 +58,10 @@
 //    cam_src (0x720 B, la vista de la cascada en memoria del juego), push constants obj[12] + t3[4] (orden de
 //    gpu_ds_sombras.vert). Estado de rasterizado: de los registros CX de la captura (pendiente F2b).
 //  * Contadores: Add(pass, Count) y la linea [render-nativo] (MaybeReport, cada 5 s, la llama el hilo de render).
+//  * (F3, rn-depth-gbuffer.h) Estado de color/mezcla/MRT/viewport/depth-stencil de cada draw: tabla paralela RnF3::Ext
+//    (mismo Slot y clave que Rec), escrita por RnF3::Capture al final de Emit; RnF3::Lookup(slot, packet, out) en el
+//    hilo de render / el que envia; RnF3::Verify (rn-depth-gbuffer-verificar.h) la compara con el PM4. Un ejemplo de
+//    DIFERENCIA de F3 va con field == Fields y slot = campo F3 * 100 + indice.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -69,6 +73,7 @@
 
 #include "graphics/guest_gpu/pm4.h"
 #include "local/ab-interruptores.h"
+#include "native/rn/rn-depth-gbuffer.h" // (F3: estado de color/mezcla/MRT/viewport/depth-stencil por draw, RnF3)
 
 namespace RenderNativo {
 
@@ -338,6 +343,7 @@ enum Count : uint32_t {
 	CTanda,       // draws dentro de una tanda del hilo de render sin estado comparable
 	Counts
 };
+static_assert(RnF3::MaxPasses == MaxPasses, "F3: mismos ids de pase"); // (rn-depth-gbuffer.h)
 inline std::atomic<uint64_t> g_c[MaxPasses][Counts] {};
 inline std::atomic<uint64_t> g_diff[MaxPasses][Fields] {};
 inline std::atomic<uint64_t> g_herencia[MaxPasses][Fields] {};
@@ -543,6 +549,9 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 	std::atomic_thread_fence(std::memory_order_release);
 	r.key.store(reinterpret_cast<uint64_t>(packet), std::memory_order_relaxed);
 	r.gen.store((g0 | 1u) + 1u, std::memory_order_release);
+	// (F3, rn-depth-gbuffer.h) el estado de color/mezcla/MRT/viewport/depth-stencil del draw, en la tabla paralela RnF3
+	// (mismo hueco y misma clave); lo verifica RnF3::Verify en el hilo de render.
+	RnF3::Capture(s, c.pass, Slot(reinterpret_cast<uint64_t>(packet)), 1u << TableBits, packet);
 	Add(c.pass, CDraws);
 }
 
@@ -848,6 +857,7 @@ inline void MaybeReport() {
 		for (uint32_t f = 0; f < Fields; ++f)
 			std::printf(" %s=%llu", FieldNames[f], static_cast<unsigned long long>(g_herencia[p][f].load(std::memory_order_relaxed)));
 		std::printf("\n");
+		RnF3::Report(p, g_pass_name[p]); // (F3)
 	}
 	bool any = false;
 	for (uint32_t op = 0; op < 256; ++op) {
@@ -862,8 +872,11 @@ inline void MaybeReport() {
 	static uint32_t printed = 0;
 	for (; printed < ex; ++printed) {
 		const auto& e = g_ex[printed];
+		// (F3: field == Fields => campo RnF3 = slot / 100, indice = slot % 100)
+		const bool f3 = e.field >= Fields && e.slot / 100u < RnF3::Fields;
 		std::printf("[render-nativo] DIFERENCIA %s: %s[%u] lista 0x%llx, PM4 0x%llx\n",
-		            e.pass < MaxPasses ? g_pass_name[e.pass] : "?", FieldNames[e.field], e.slot,
+		            e.pass < MaxPasses ? g_pass_name[e.pass] : "?",
+		            f3 ? RnF3::FieldNames[e.slot / 100u] : (e.field < Fields ? FieldNames[e.field] : "?"), f3 ? e.slot % 100u : e.slot,
 		            static_cast<unsigned long long>(e.want), static_cast<unsigned long long>(e.got));
 	}
 	std::fflush(stdout);

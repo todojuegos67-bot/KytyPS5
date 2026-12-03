@@ -262,6 +262,31 @@ static HW::StencilControl DecodeStencilControl(uint32_t value) {
 	return r;
 }
 
+// (render-nativo F3, native/rn/rn-depth-gbuffer-verificar.h) Los decodificadores de arriba, para VERIFICAR la lista
+// nativa con exactamente la misma decodificacion que el camino PM4 (solo lectura; nada los llama si esta apagado).
+namespace RnDec {
+HW::BlendControl   Blend(uint32_t value) { return DecodeBlendControl(value); }
+HW::DepthControl   Depth(uint32_t value) { return DecodeDepthControl(value); }
+HW::StencilControl Stencil(uint32_t value) { return DecodeStencilControl(value); }
+HW::ModeControl    Mode(uint32_t value) { return DecodeModeControl(value); }
+HW::ColorControl   Color(uint32_t value) { return DecodeColorControl(value); }
+HW::ColorInfo      Info(uint32_t value) { // (= HwCtxSetColorInfo y su version indirecta)
+	HW::ColorInfo r;
+	r.format        = static_cast<Prospero::ChannelLayout>(KYTY_PM4_GET(value, CB_COLOR0_INFO, FORMAT));
+	r.channel_type  = static_cast<Prospero::ChannelType>(KYTY_PM4_GET(value, CB_COLOR0_INFO, NUMBER_TYPE));
+	r.channel_order = static_cast<Prospero::ChannelOrder>(KYTY_PM4_GET(value, CB_COLOR0_INFO, COMP_SWAP));
+	r.cmask_fast_clear_enable        = KYTY_PM4_GET(value, CB_COLOR0_INFO, FAST_CLEAR) != 0;
+	r.fmask_compression_enable       = KYTY_PM4_GET(value, CB_COLOR0_INFO, COMPRESSION) != 0;
+	r.blend_clamp                    = KYTY_PM4_GET(value, CB_COLOR0_INFO, BLEND_CLAMP) != 0;
+	r.blend_bypass                   = KYTY_PM4_GET(value, CB_COLOR0_INFO, BLEND_BYPASS) != 0;
+	r.round_mode                     = KYTY_PM4_GET(value, CB_COLOR0_INFO, ROUND_MODE) != 0;
+	r.fmask_data_compression_disable = KYTY_PM4_GET(value, CB_COLOR0_INFO, FMASK_COMPRESSION_DISABLE) != 0;
+	r.fmask_one_frag_mode            = KYTY_PM4_GET(value, CB_COLOR0_INFO, FMASK_COMPRESS_1FRAG_ONLY) != 0;
+	r.dcc_compression_enable         = KYTY_PM4_GET(value, CB_COLOR0_INFO, DCC_ENABLE) != 0;
+	return r;
+}
+} // namespace RnDec
+
 static HW::AaConfig ParseAaConfig(uint32_t value) {
 	HW::AaConfig r;
 
