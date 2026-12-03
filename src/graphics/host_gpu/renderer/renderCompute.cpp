@@ -1059,6 +1059,13 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			                         // (Solo la escritura de la CPU sin esperas: TryWriteBacking puede esperar a escrituras de
 			                         // resultados de la GPU y el hilo de render espera a este grupo en la etiqueta.)
 			                         return Libs::LibKernel::Memory::TryWriteCpuBacking(at, data, bytes) ? 1 : 0;
+		                         },
+		                         [](uint64_t at, uint64_t bytes) {
+			                         // Bytes de la GPU guardados o metiendose ahi (put-in): solo la comprobacion de entrada (modo 2,
+			                         // sitio 2 = bits del XPR, local/raiz.h SettleChunkBits).
+			                         namespace Mem = Libs::LibKernel::Memory;
+			                         return Mem::ReadFaults(at, bytes) ||
+			                                (Mem::RaizSettleRange(at, bytes, 2u, 2) & (Mem::RaizSettleBusy | Mem::RaizSettlePending)) != 0;
 		                         }))
 			return;
 		uint64_t                 v_addr = 0, v_hash = 0;
