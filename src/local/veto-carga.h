@@ -47,6 +47,8 @@ namespace VetoCarga {
 }
 
 inline std::atomic<bool>     g_pedido {false};
+inline std::atomic<uint32_t> g_mapa {0};   // (veto-carga2) el mapa cuya carga pidio soltar (m02_00_00_00 -> 0x02000000)
+inline std::atomic<int>      g_motivo {0}; // 1 pantalla sin 3D 1 s, 2 el juego lee la lista de carga de un mapa
 inline std::atomic<uint64_t> g_rechazos {0}; // escrituras rechazadas por "VETADA antes" (why 3), desde el arranque
 
 inline uint64_t AhoraMs() {
@@ -57,6 +59,19 @@ inline uint64_t AhoraMs() {
 // GpuResourceManager::HandleFault: una escritura rechazada por veto.
 inline void NotaRechazo() {
 	if (On()) g_rechazos.fetch_add(1, std::memory_order_relaxed);
+}
+
+// (veto-carga2) Cada carga de mapa del juego: libAmpr NoteSceneRead, cuando el juego lee la .arealoadlist del mapa
+// (/map/mXX_XX_XX_XX/mXX_XX_XX_XX.arealoadlist) al empezar a cargarlo: la misma lectura en el Boss Rush (WarpNextStage al
+// jefe, cp11_gameLoad de vuelta), la archipiedra y la muerte (WarpNextStageKick recarga el mapa). Log 20261203-071038:
+// la senal de la caja negra (sin vista 3D 1 s) no llego NUNCA (fr=3d en las 378 lineas de la caja negra, tambien en las
+// cargas: la niebla de la pantalla de carga del juego es una escena 3D), y no salio ninguna linea [veto-carga] de carga en
+// los 3 viajes y 3 vueltas; las 6 lecturas de .arealoadlist (Scene: m04/m02/m05/m02/m01/m02) si.
+inline void AlCargar(uint32_t mapa) {
+	if (!On()) return;
+	g_mapa.store(mapa, std::memory_order_relaxed);
+	g_motivo.store(2, std::memory_order_relaxed);
+	g_pedido.store(true, std::memory_order_release);
 }
 
 // Hilo de la caja negra, una vez por segundo: frame_kind 1 = vista 3D, 2 = sin 3D (carga / niebla / menu), desde hace
@@ -70,6 +85,7 @@ inline void AtSecond(uint32_t frame_kind, int64_t frame_seconds) {
 	}
 	if (hecho || frame_seconds < 1) return;
 	hecho = true;
+	g_motivo.store(1, std::memory_order_relaxed);
 	g_pedido.store(true, std::memory_order_release);
 }
 
@@ -119,9 +135,14 @@ inline void Informe(uint64_t now_ms, uint64_t paginas, double ms) {
 	e.carga_ms     = now_ms;
 	e.rech_carga   = r;
 	e.pendiente_60 = true;
-	std::printf("[veto-carga] carga %llu (pantalla sin 3D): vetos soltados %llu paginas (%.1f MiB) en %.2f ms en el hilo de la GPU; "
+	const uint32_t mapa = g_mapa.load(std::memory_order_relaxed);
+	char           por[64];
+	if (g_motivo.load(std::memory_order_relaxed) == 2)
+		std::snprintf(por, sizeof(por), "el juego carga el mapa m%02x_%02x_%02x_%02x", mapa >> 24u, (mapa >> 16u) & 0xffu, (mapa >> 8u) & 0xffu, mapa & 0xffu);
+	else std::snprintf(por, sizeof(por), "pantalla sin 3D");
+	std::printf("[veto-carga] carga %llu (%s): vetos soltados %llu paginas (%.1f MiB) en %.2f ms en el hilo de la GPU; "
 	            "escrituras rechazadas por veto %.0f/s en los 60 s antes; en 60 s otra linea con el despues\n",
-	            static_cast<unsigned long long>(e.cargas), static_cast<unsigned long long>(paginas),
+	            static_cast<unsigned long long>(e.cargas), por, static_cast<unsigned long long>(paginas),
 	            static_cast<double>(paginas) * 4096.0 / 1048576.0, ms, e.antes_s);
 	std::fflush(stdout);
 }
