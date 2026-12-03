@@ -23,6 +23,7 @@
 #include "shader-gate.h"
 #include "slow-log.h"
 #include "soft-release.h"
+#include "veto-carga.h" // (veto-carga2) every map load lifts the old vetoes
 
 #include <algorithm>
 #include <array>
@@ -1449,6 +1450,7 @@ static void NoteSceneRead(const std::string& path) {
 	// (ds-pc-port44) No world before the start-up's shaders and pipelines are all made (local/shader-gate.h).
 	ShaderGate::WaitBeforeWorld(name);
 	SceneTags::Enter(id != 0 ? id : 0x80000000u);
+	VetoCarga::AlCargar(id); // (veto-carga2) every map load (the same map too: a reload reads its list again)
 	// A map's load list: the world (the world gate: frame generation and frames above 60 from here).
 	VideoOut::NoteWorldFile(path.c_str());
 }

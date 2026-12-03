@@ -1154,22 +1154,38 @@ std::atomic<double> g_cd_t0 {0.0}, g_cd_end {0.0}, g_cd_done {0.0};
 std::atomic<double> g_cd_lucha {0.0};
 constexpr double    kLuchaLead = 1.0; // s before entering the arena
 std::atomic<int>    g_cd_boss {-1};
-constexpr double    kWalkFirst = 2.5;        // s: ANIMEID_WALK_LONG before one is measured (old logs: 2.2 s of movement)
-double              g_walk_est = kWalkFirst; // (the travel's thread only) the walk's length, s
-// (brlucha) the last walk measured, kept between sessions (so the first "¡LUCHA!" of a session is timed by a real walk,
-// not by kWalkFirst): <port>/bossrush-paseo.txt, its length in ms
+constexpr double    kWalkFirst = 2.8;        // s: ANIMEID_WALK_LONG before one is measured (Devorahombres / Rey Allant 2800 ms, log 20261203-071038)
+constexpr double    kMoveFirst = 2.7;        // s: from the first 0.15 m moved to the walk's end, before one is measured
+double              g_walk_est = kWalkFirst; // (the travel's thread only) the walk's length, s (no boss known)
+// (brlucha2) the walk measured PER BOSS, kept between sessions: <port>/bossrush-paseo.txt, one line per boss: its flag,
+// the walk's length in ms (from its start: the OnChrAnimEnd record / movement) and the ms from the player's first
+// 0.15 m moved to the end (the physical start: the same for every crossing of the same door, turn or no turn). Log
+// 20261203-071038: one value for all (the last walk, another boss's) put "¡LUCHA!" 1300 / 0 / 2753 ms before the entry:
+// the walks are 2800 (Devorahombres), 1782 (Astraea) and 3537 ms (Rey Allant, its turn first).
+struct WalkTimes {
+	double total = 0, move = 0; // s; 0 none
+};
+std::map<uint32_t, WalkTimes> g_walks; // (the travel's thread only)
 std::filesystem::path WalkFile();
 void LoadWalk() {
 	static bool done = false;
 	if (done) return;
 	done = true;
 	std::ifstream in(WalkFile());
-	double ms = 0;
-	if (in >> ms && ms >= 1000.0 && ms <= 6000.0) g_walk_est = ms / 1000.0;
+	std::string   line;
+	while (std::getline(in, line)) {
+		std::istringstream ls(line);
+		uint32_t           flag = 0;
+		double             total = 0, move = 0;
+		if (!(ls >> flag >> total >> move)) continue; // (the old single-number file: dropped)
+		if (total >= 500.0 && total <= 8000.0 && move >= 300.0 && move <= 8000.0) g_walks[flag] = {total / 1000.0, move / 1000.0};
+	}
 }
-void SaveWalk(double s) {
+void SaveWalk(uint32_t flag, double total, double move) {
+	g_walks[flag] = {total, move};
 	std::ofstream out(WalkFile(), std::ios::trunc);
-	if (out) out << static_cast<int>(s * 1000.0 + 0.5) << "\n";
+	for (const auto& [f, w]: g_walks)
+		if (out) out << f << " " << static_cast<int>(w.total * 1000.0 + 0.5) << " " << static_cast<int>(w.move * 1000.0 + 0.5) << "\n";
 }
 // The watcher: a job on the game thread every frame (it posts itself again) from the fire until the walk's end.
 struct FogWatch {
@@ -1177,6 +1193,8 @@ struct FogWatch {
 	std::vector<uint64_t> before;    // the walk records there before the fire
 	int                   b = -1;
 	double                fire = 0, start = 0, end = 0, est = kWalkFirst;
+	double                move_start = -1, est_move = kMoveFirst; // (brlucha2) the first 0.15 m moved; its walk to the end
+	bool                  known = false;                          // (brlucha2) this boss's walk measured before
 	bool                  by_record = false, by_anim = false, anim_ok = false, seen_playing = false;
 	bool                  pre_anim = false, turn_skipped = false; // (brallant) an event animation played / ended before the player moved 0.5 m: the turn, not the walk
 	int32_t               rec_id = -1, rec_anim = -1;
@@ -1194,6 +1212,7 @@ void FogWatchStep(const std::shared_ptr<FogWatch>& w) {
 	float          p[3] {};
 	const bool     here = body != 0 && Gr(body + 0x20, p, sizeof(p));
 	if (here && !w->have_p0) std::memcpy(w->p0, p, sizeof(p)), std::memcpy(w->last, p, sizeof(p)), w->have_p0 = true;
+	if (here && w->have_p0 && w->move_start < 0.0 && std::hypot(p[0] - w->p0[0], p[2] - w->p0[2]) > 0.15f) w->move_start = now; // (brlucha2)
 	using AnimPlaying = bool(KYTY_SYSV_ABI*)(uint64_t chr);
 	const int playing = w->anim_ok && chr != 0 ? (reinterpret_cast<AnimPlaying>(kEb + 0x334440)(chr) ? 1 : 0) : -1;
 	if (w->state.load() == 0) {
@@ -1246,7 +1265,8 @@ void FogWatchStep(const std::shared_ptr<FogWatch>& w) {
 			g_cd_done = now; // the zero: the player inside and turned; our fog's dissolving starts on it (Draw)
 			w->state  = 2;
 		} else {
-			if (g_cd_lucha.load() == 0.0 && now >= w->start + w->est - kLuchaLead) g_cd_lucha = now; // (brlucha) 1 s before the end
+			// (brlucha2) 1 s before the end: this boss's walk from the first 0.15 m moved (its own door, measured before)
+			if (g_cd_lucha.load() == 0.0 && w->move_start > 0.0 && now >= w->move_start + w->est_move - kLuchaLead) g_cd_lucha = now;
 			if (now > g_cd_end.load() - 0.10) g_cd_end = now + 0.25; // (still walking at the estimated end)
 		}
 	}
@@ -1271,7 +1291,8 @@ bool CrossFog(int b, FaceOut* face) {
 	auto                     w = std::make_shared<FogWatch>();
 	w->b       = b;
 	LoadWalk();
-	w->est     = g_walk_est;
+	if (const auto it = g_walks.find(kBosses[b].flag); it != g_walks.end()) w->est = it->second.total, w->est_move = it->second.move, w->known = true;
+	else w->est = g_walk_est;
 	w->anim_ok = anim_ok;
 	for (int i = 0; i < 10; i++) {
 		out = std::make_shared<FogFire>(); // (outlives a late job)
@@ -1318,8 +1339,12 @@ bool CrossFog(int b, FaceOut* face) {
 	            walk * 1000.0, (w->est - walk) * 1000.0, w->faced ? "en ese mismo fotograma" : "NO hecho en el fotograma (se hace ahora)",
 	            [&] { float me[3] {}, y = 0; return Loader::DemonsSoulsWarp::PlayerPlace(me, &y) ? Dist3(me, kArenas[b].bp) : -1.0f; }(), BossLogic(b));
 	if (st == 2)
-		std::printf("[bossrush] %s: LUCHA puesto a %.0f ms del fin real del paseo (objetivo %.0f ms; paseo previsto %.0f ms, real %.0f ms)\n", kBosses[b].name,
-		            (w->end - g_cd_lucha.load()) * 1000.0, kLuchaLead * 1000.0, w->est * 1000.0, walk * 1000.0);
+		std::printf("[bossrush] %s: LUCHA puesto a %.0f ms del fin real del paseo (objetivo %.0f ms, error %+.0f ms); andar desde el 1er 0.15 m: previsto %.0f ms "
+		            "(%s), real %.0f ms (empezo a +%.0f ms del inicio del paseo); paseo previsto %.0f ms, real %.0f ms\n", kBosses[b].name,
+		            (w->end - g_cd_lucha.load()) * 1000.0, kLuchaLead * 1000.0, (w->end - g_cd_lucha.load() - kLuchaLead) * 1000.0, w->est_move * 1000.0,
+		            w->known ? "medido de este jefe" : "SIN medida de este jefe: valor por defecto; la proxima vez el suyo",
+		            w->move_start > 0.0 ? (w->end - w->move_start) * 1000.0 : -1.0, w->move_start > 0.0 ? (w->move_start - w->start) * 1000.0 : -1.0,
+		            w->est * 1000.0, walk * 1000.0);
 	if (w->turn_skipped)
 		std::printf("[bossrush] %s: giro previo NO tomado como fin del paseo (su OnChrAnimEnd se registra con el giro; fin = animacion terminada tras andar >= 0.5 m); andado %.1f m desde la puerta\n",
 		            kBosses[b].name, std::hypot(w->last[0] - w->p0[0], w->last[2] - w->p0[2]));
@@ -1331,7 +1356,8 @@ bool CrossFog(int b, FaceOut* face) {
 		std::printf("[bossrush] Rey Allant: tras el paseo jugador en %.2f %.2f %.2f: %s de la region 2061 (z -273..-249; OnEvent_422 del juego: EnableLogic 821, barra 4000, musica M29); IA del jefe %d\n",
 		            me[0], me[1], me[2], !ok ? "?" : in ? "DENTRO" : "FUERA", BossLogic(b));
 	}
-	if (st == 2 && w->by_record && w->by_anim) g_walk_est = std::clamp(walk, 1.0, 6.0), SaveWalk(g_walk_est); // (the same animation: the next one as long)
+	if (st == 2 && w->by_anim && w->move_start > 0.0 && w->end > w->move_start) // (brlucha2) this boss's own walk, for its next crossing
+		SaveWalk(kBosses[b].flag, std::clamp(walk, 0.5, 8.0), std::clamp(w->end - w->move_start, 0.3, 8.0));
 	return w->start > 0.0;
 }
 // (brfalso) The safety net when the player could not be put at the fog door (or fell): back at the arena's start 99x
@@ -1651,10 +1677,71 @@ bool WaitAlive(int seconds) {
 	}
 	return false;
 }
+// (brvuelta) Our fog on the way back opens with the game's own entry into the world, not before. Ghidra / the game's
+// scripts (global_event.lua, every map): after a load the engine calls InGameStart, the start of play once the
+// loading screen goes: proxy:PlayAnimation(10000, 6100) (the arrival / revival motion, with its sound) and
+// AliveMotion_ShowWorldTendencyHud 0.5 s later. An event animation of the player is what FUN_00334440 reads (chr +0x38
+// +0x18 -> vtable +0x40 on the slots chr +0x128 / +0x130, as the walk through the fog): its 0 -> 1 after the load
+// (the player gone, then back) is that frame. Log 20261203-071038: our fog opened at "de vuelta" (3 s alive after the
+// load + the checks), before the game's own fog had gone ("se termina antes y queda cutre").
+std::atomic<double> g_back_open {0.0};  // the game's entry frame (Anim::Now); 0: not yet
+std::atomic<double> g_back_opened {0.0}; // our fog's first dissolving frame (Draw)
+std::atomic<int>    g_back_watch {0};    // 1 watching
+struct BackTimes {
+	double queued = 0, gone = 0, back = 0, entry = 0, off = 0;
+	bool   anim_ok = false;
+};
+BackTimes g_back_t; // (the watcher's thread; read after it ends)
+void BackWatch() { // its own thread: one game-thread read a frame (Inv::Post) from the cp11_gameLoad until the entry
+	using namespace std::chrono_literals;
+	static constexpr uint8_t kAnimPlaying[16] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x8b, 0x47, 0x38, 0x48, 0x89, 0xfb, 0x48, 0x8b, 0x78};
+	uint8_t                  code[sizeof(kAnimPlaying)] {};
+	g_back_t         = {};
+	g_back_t.queued  = Anim::Now();
+	g_back_t.anim_ok = Gr(kEb + 0x334440, code, sizeof(code)) && std::memcmp(code, kAnimPlaying, sizeof(code)) == 0;
+	bool gone = false, back = false;
+	while (g_back_watch.load() == 1 && Anim::Now() - g_back_t.queued < 120.0) {
+		struct Read {
+			std::atomic<int> done {0};
+			bool             here = false;
+			int              playing = -1;
+			double           at = 0;
+		};
+		auto       r       = std::make_shared<Read>();
+		const bool anim_ok = g_back_t.anim_ok;
+		if (!Inv::Post([r, anim_ok] {
+			    r->at = Anim::Now();
+			    const uint64_t chr = PlayerChr();
+			    float          xyz[3] {}, yaw = 0;
+			    r->here = chr != 0 && Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw);
+			    using AnimPlaying = bool(KYTY_SYSV_ABI*)(uint64_t chr);
+			    r->playing = anim_ok && r->here ? (reinterpret_cast<AnimPlaying>(kEb + 0x334440)(chr) ? 1 : 0) : -1;
+			    r->done    = 1;
+		    })) {
+			std::this_thread::sleep_for(5ms); // (the game thread not ready: loading)
+			continue;
+		}
+		for (int k = 0; k < 400 && r->done.load() == 0 && g_back_watch.load() == 1; k++) std::this_thread::sleep_for(1ms);
+		if (r->done.load() == 0) continue;
+		if (!r->here && !gone) gone = true, g_back_t.gone = r->at;
+		if (gone && r->here && !back) back = true, g_back_t.back = r->at;
+		if (back && r->playing == 1) { // InGameStart's arrival motion: the game's fade-in
+			g_back_t.entry = r->at;
+			g_back_open    = r->at;
+			break;
+		}
+		if (back && !g_back_t.anim_ok && r->at - g_back_t.back >= 3.0) { // (no reading: as before)
+			g_back_open = r->at;
+			break;
+		}
+	}
+	g_back_watch = 0;
+}
 void Leave(const char* why);
 void ReturnWorker(std::string why) {
 	using namespace std::chrono_literals;
 	const auto fail = [&](const std::string& what) { // the safe path: the copy put back and the game closed
+		g_back_watch = 0; // (brvuelta)
 		std::printf("[bossrush] la vuelta en memoria NO es fiable (%s): via segura (copia restaurada y el juego se cierra)\n", what.c_str());
 		std::fflush(stdout);
 		g_phase = Phase::Active;
@@ -1672,7 +1759,10 @@ void ReturnWorker(std::string why) {
 		std::fflush(stdout);
 	}
 	const uint64_t runs = Loader::DemonsSoulsWarp::CommandsRun(); // (brsave1)
-	if (!Loader::DemonsSoulsWarp::QueueCommand(std::string("+cp11_gameLoad ") + kSnapGuest)) return fail("cp11_gameLoad no disponible");
+	g_back_open = 0.0, g_back_opened = 0.0; // (brvuelta)
+	g_back_watch = 1;
+	std::thread(BackWatch).detach();
+	if (!Loader::DemonsSoulsWarp::QueueCommand(std::string("+cp11_gameLoad ") + kSnapGuest)) return g_back_watch = 0, fail("cp11_gameLoad no disponible");
 	std::printf("[bossrush] vuelta (%s): +cp11_gameLoad %s\n", why.c_str(), kSnapGuest);
 	std::fflush(stdout);
 	bool gone = false, back = false, ran = false;
@@ -1780,15 +1870,30 @@ void ReturnWorker(std::string why) {
 	{
 		std::lock_guard lock(g_m);
 		g_phase = Phase::Off;
+		g_back_t.off = Anim::Now(); // (brvuelta)
 		g_queue.clear();
 		g_current = -1;
 		Say(std::string(I18n::T(why.c_str())) + " " + I18n::T("De vuelta donde estabas; tu partida, como antes."));
 	}
+	std::thread([] { // (brvuelta) the times of the way back, once our fog has opened (or 15 s)
+		using namespace std::chrono_literals;
+		for (int i = 0; i < 150 && g_back_opened.load() == 0.0; i++) std::this_thread::sleep_for(100ms);
+		const BackTimes& t  = g_back_t;
+		const auto       ms = [&](double v) { return v > 0.0 ? (v - t.queued) * 1000.0 : -1.0; };
+		const double     ours = g_back_opened.load(), real = t.entry;
+		std::printf("[bossrush] vuelta: niebla (ms desde el cp11_gameLoad): jugador fuera %+.0f, fin de carga (jugador de vuelta) %+.0f, entrada REAL del juego "
+		            "(InGameStart: animacion de llegada 6100 con su sonido, FUN_00334440 0->1 = inicio de la disolucion de su niebla) %+.0f%s, "
+		            "comprobacion hecha (\"de vuelta\") %+.0f, NUESTRA niebla empieza a abrirse %+.0f; desfase nuestra - real %s\n",
+		            ms(t.gone), ms(t.back), ms(real), t.anim_ok ? "" : " (SIN lectura de la animacion: bytes distintos; 3 s tras la carga)", ms(t.off), ms(ours),
+		            ours > 0.0 && real > 0.0 ? (std::to_string(static_cast<int>(std::lround((ours - real) * 1000.0))) + " ms").c_str() : "? (sin una de las dos)");
+		std::fflush(stdout);
+	}).detach();
 	Notice(std::string(I18n::T(why.c_str())) + " · " + I18n::T("De vuelta donde estabas; tu partida, como antes."), 'W');
 	if (!real) std::thread([] { while (!Libs::SaveData::SetSandbox(false, 60000)) {} }).detach();
 }
 void Return(const char* why) { // =2 only (why: Spanish key)
 	Phase expected = Phase::Active;
+	if (g_phase.load() == Phase::Active) g_back_open = 0.0, g_back_opened = 0.0; // (brvuelta) before the phase: Draw holds the fog until this return's own entry
 	if (!g_phase.compare_exchange_strong(expected, Phase::Returning)) return;
 	{
 		std::lock_guard lock(g_m);
@@ -2685,7 +2790,22 @@ void Draw(float width, float height) {
 	// the dissolving start together, with the player already inside and turned (not when the travel's thread ends)
 	const double cd_done   = g_cd_done.load();
 	const bool   zero_open = p == Phase::Active && cd_done > 0.0 && now >= cd_done;
-	const bool   target    = !zero_open && (FogTarget(&back) || (p == Phase::Active && now < hold_until));
+	// (brvuelta) the way back: opaque through the load and until the game's own entry (BackWatch: InGameStart's arrival
+	// motion = the start of its fog's dissolving), then ours dissolves with it; never before. 10 s after "de vuelta"
+	// without the signal: opens anyway.
+	static double back_off_at = 0.0;
+	static bool   back_hold   = false;
+	const double  back_open   = g_back_open.load();
+	if (p == Phase::Returning) back_hold = true, back_off_at = 0.0;
+	if (back_hold && p == Phase::Off && back_off_at == 0.0) back_off_at = now;
+	const bool back_opening = back_hold && back_open > 0.0 && now >= back_open;
+	if (back_hold && (back_opening || p == Phase::Active || p == Phase::Entering || p == Phase::Leaving ||
+	                  (p == Phase::Off && now - back_off_at > 10.0)))
+		back_hold = false;
+	const bool back_keep = back_hold && !back_opening;
+	const bool target    = !zero_open && ((back_keep && (p == Phase::Returning || p == Phase::Off)) ? (back = true)
+	                                     : p == Phase::Returning ? false
+	                                                              : (FogTarget(&back) || (p == Phase::Active && now < hold_until)));
 	const float dt    = static_cast<float>(std::clamp(now - fog_last, 0.0, 0.1));
 	fog_last          = now;
 	float a           = g_fog_alpha.load();
@@ -2702,7 +2822,12 @@ void Draw(float width, float height) {
 	if (!target && fog_was && zero_open) { // (brsync)
 		std::printf("[bossrush] niebla: se disuelve en el CERO, a %+.0f ms del fin real del paseo (fotograma del juego)\n", (now - cd_done) * 1000.0);
 		std::fflush(stdout);
+	} else if (!target && fog_was && fog_back && g_back_opened.load() == 0.0 && back_open > 0.0) { // (brvuelta)
+		g_back_opened = now;
+		std::printf("[bossrush] niebla: vuelta: se disuelve con la entrada del juego (InGameStart), a %+.0f ms de su fotograma\n", (now - back_open) * 1000.0);
+		std::fflush(stdout);
 	} else if (!target && fog_was) { // dissolving: why, if the travel failed (the panel is closed by then)
+		if (fog_back && g_back_opened.load() == 0.0) g_back_opened = now; // (brvuelta: without the game's signal)
 		std::printf("[bossrush] niebla: fuera (%s)\n", g_status.c_str());
 		std::fflush(stdout);
 		const std::string fight = I18n::T("Lucha contra: ");
