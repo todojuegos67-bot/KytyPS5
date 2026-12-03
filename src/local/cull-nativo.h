@@ -110,6 +110,13 @@ struct Vs {
 constexpr uint32_t            kVolcados = 6;
 inline std::atomic<uint32_t> g_volcados {0};
 inline thread_local bool     t_tibio = false, t_frontera = false; // (hilo aparte: el estado del LOD leido estaba tibio / en frontera)
+// (paso 3j) FNV-1a de 64 bits.
+inline uint64_t HashBytes(const void* d, uint64_t n) noexcept {
+	const auto* b = static_cast<const uint8_t*>(d);
+	uint64_t    h = 0xcbf29ce484222325ull;
+	for (uint64_t i = 0; i < n; ++i) h = (h ^ b[i]) * 0x100000001b3ull;
+	return h;
+}
 struct Resultado {
 	uint64_t              seq = 0;
 	int64_t               ns  = 0; // cuando se calculo (una entrada vieja de un arena reutilizado no cuenta)
@@ -124,6 +131,9 @@ struct Resultado {
 	uint32_t                 sw = 0;
 	bool                     completo = false;
 	bool                     cascada  = false; // (cascadas) 2 salidas
+	bool                     verif    = false; // (paso 3j)
+	uint64_t                 tro_at = 0, tro_n = 0, tro_hash = 0; // (paso 3j) para ver si los trozos cambiaron (carga)
+	uint64_t                 reg = 0; // (paso 3j) s8 del cull, para el volcado de la camara
 	std::atomic<bool>        resumido {false};
 	std::vector<uint8_t>     frontera; // (v9) por trozo: su instancia estuvo cerca de un umbral (LOD/vista) hace poco
 	std::vector<float>       det;      // (v9) por trozo, para el volcado: par actual, par anterior, fundido, valor de vista // (v6) con LOD e instancias del LOD nativo: las 4 salidas comparables
@@ -564,6 +574,9 @@ template <typename Leer, typename Crudo>
 	r->dpq.assign(uint64_t {grupos} * 64u, 0.0f);
 	r->cb_at    = cbv.Base();
 	r->trozos_base = tro.Base();
+	r->tro_at      = tro.Base();
+	r->tro_n       = td.size() * 4u;
+	r->tro_hash    = HashBytes(td.data(), td.size() * 4u);
 	r->cb       = cb;
 	r->completo = !superconjunto;
 	if (!superconjunto) {
@@ -830,6 +843,7 @@ inline Mapa&             g_por_par = *new Mapa;
 struct Bloque {
 	uint32_t primero = 0, n = 0;
 	uint64_t par     = 0;
+	uint32_t transicion = 0; // (paso 3j) instancias con fundido en curso, par actual != anterior o cerca de un umbral
 	uint64_t a       = 0; // (paso 3g) V# A del LOD (s0 = objeto+0xc0): lo escribe la CPU del juego; la GPU solo lo lee
 	uint32_t actualizaciones = 0; // (paso 2) LOD de este objeto calculados (todas sus instancias a la vez)
 	uint32_t ventana         = 120;
@@ -843,6 +857,56 @@ inline std::unordered_map<uint64_t, Bloque>& g_bloques = *new std::unordered_map
 // NO es el s4 del LOD de su s8 (otro objeto con el mismo registro): hay que mirar el LOD duenno de CADA bufer.
 inline std::unordered_map<uint64_t, uint64_t>& g_reg_de_par = *new std::unordered_map<uint64_t, uint64_t>;
 inline std::atomic<uint64_t> g_par_ajeno_ok {0}, g_s8_es_a {0};
+// (paso 3j) Camara del LOD (tabla global 0x2f0a5f8+0x678: +720 posicion, +748 escala y forzado, +764 LOD forzado) al ENVIAR
+// (la replica de la CPU) frente a al TRADUCIR (lo que lee la GPU), por registro (s8) del LOD. Log 233158 y anteriores:
+// FALTAN REALES "LOD [completo]" con par N/N y fundido 1 (la CPU sin transicion y la GPU en otro LOD). Regla segura: un
+// objeto va a nativo solo si en los ultimos 300 ms su camara no cambio entre envios ni entre envio y traduccion.
+struct CamLod {
+	float   envio[6] {}, render[6] {};
+	int64_t t_cambio = 0, inseguro_hasta = 0;
+	bool    hay_envio = false;
+};
+inline std::mutex&                               g_cam_m = *new std::mutex;
+inline std::unordered_map<uint64_t, CamLod>&      g_cam   = *new std::unordered_map<uint64_t, CamLod>;
+inline std::atomic<uint64_t>                     g_cam_carrera {0}, g_cam_mov {0}, g_no_seguro {0};
+inline void CamDe(const uint8_t* g768, float c[6]) noexcept {
+	std::memcpy(c, g768 + 720, 12);
+	std::memcpy(c + 3, g768 + 748, 8);
+	std::memcpy(c + 5, g768 + 764, 4);
+}
+inline void CamEnvio(uint64_t reg, const uint8_t* g768) {
+	float c[6];
+	CamDe(g768, c);
+	std::lock_guard lock(g_cam_m);
+	if (g_cam.size() > 65536) g_cam.clear();
+	auto& e = g_cam[reg];
+	if (e.hay_envio && std::memcmp(e.envio, c, sizeof(c)) != 0) {
+		e.t_cambio = AhoraNs();
+		g_cam_mov.fetch_add(1, std::memory_order_relaxed);
+	}
+	std::memcpy(e.envio, c, sizeof(c));
+	e.hay_envio = true;
+}
+inline void CamRender(uint64_t reg, const uint8_t* g768) {
+	float c[6];
+	CamDe(g768, c);
+	std::lock_guard lock(g_cam_m);
+	const auto it = g_cam.find(reg);
+	if (it == g_cam.end()) return;
+	std::memcpy(it->second.render, c, sizeof(c));
+	if (std::memcmp(it->second.envio, c, sizeof(c)) != 0) {
+		it->second.inseguro_hasta = AhoraNs() + 300'000'000ll;
+		g_cam_carrera.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+// true = el LOD de este registro no puede diferir del de la GPU (camara quieta y la misma al enviar y al traducir).
+[[nodiscard]] inline bool LodSeguro(uint64_t reg) {
+	std::lock_guard lock(g_cam_m);
+	const auto it = g_cam.find(reg);
+	if (it == g_cam.end() || !it->second.hay_envio) return false;
+	const int64_t ahora = AhoraNs();
+	return ahora >= it->second.inseguro_hasta && ahora - it->second.t_cambio >= 300'000'000ll;
+}
 // (paso 3c) Por que un objeto esta "frio": volcado de los primeros por ventana.
 inline std::atomic<uint32_t> g_frio_volc {0};
 inline std::atomic<uint64_t> g_frio_sin_bloque {0}, g_frio_par {0}, g_frio_pocas {0}, g_bloque_reinicios {0};
@@ -867,7 +931,7 @@ inline void NotaFrio(uint64_t reg, uint64_t par_cull, const Bloque* bl, bool par
 inline std::atomic<uint64_t> g_casc_calc {0}, g_casc_rech {0}, g_casc_ns {0}, g_casc_faltan {0}, g_casc_cmp {0}, g_casc_s8_cpu {0},
     g_casc_s8_gpu {0}, g_muestreo_c {0};
 inline std::atomic<uint64_t> g_lod_disp {0}, g_lod_inst {0}, g_lod_ns {0}, g_lod_rech {0}, g_cull_completo {0}, g_cull_tibio {0},
-    g_cull_super {0}, g_faltan_frontera {0}, g_faltan_reales {0};
+    g_cull_super {0}, g_faltan_frontera {0}, g_faltan_reales {0}, g_tro_obsoletos {0};
 // Lectura del cull de un registro o un par (n bytes en `at`) desde el estado nativo.
 inline bool TomarEstado(uint64_t at, void* out, uint64_t n) {
 	for (uint64_t o = 0; o + n <= 32u; o += 4u)
@@ -948,6 +1012,7 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 		bl.actualizaciones = 0;
 	}
 	++bl.actualizaciones;
+	uint32_t trans = 0;
 	const float   cx = F(g[180]), cy = F(g[181]), cz = F(g[182]), esc = F(g[187]), forz = F(g[188]);
 	const int32_t lod_forz = static_cast<int32_t>(g[191]);
 	const float   paso     = F(cb[1]);
@@ -1026,7 +1091,9 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 		++e.edad;
 		e.ventana = ventana;
 		if (margen < 1e-4f) e.frontera = e.edad;
+		if (F(e.rec[6]) < 1.0f || e.par[0] != e.par[1] || (e.frontera != 0xffffffffu && e.edad - e.frontera < e.ventana)) ++trans;
 	}
+	bl.transicion = trans;
 	g_lod_inst.fetch_add(n, std::memory_order_relaxed);
 	if (g_est.size() > 2'000'000) { // (tope de memoria: se vuelve a calentar)
 		g_est.clear();
@@ -1159,6 +1226,7 @@ struct Instantanea {
 	uint64_t                                                   salidas[4] {};
 	uint64_t                                                   trozos_at = 0, trozos_n = 0; // (paso 2b) los lee el grupo de hilos
 	bool                                                       cascada = false;  // (cascadas) 0xa20750
+	bool                                                       verif   = false;  // (paso 3j) DCB de verificacion: FALTA REAL apaga
 	uint64_t                                                   lod_seq = 0;      // (paso 2c) LOD enviados antes que el
 	uint64_t                                                   s8_at = 0, s8_n = 0; // (cascadas) bufer del u16 +6, si es de la CPU
 	// (paso 2e) Tabla y CB del modo nativo en sitio (antes dos vectores por dispatch en el hilo de render).
@@ -1298,6 +1366,8 @@ inline void Trabajar(Instantanea& ins) {
 	std::lock_guard lock(g_e.m);
 	r->seq = ++g_e.seq;
 	r->ns  = ins.ns;
+	r->verif = ins.verif;
+	r->reg   = Vs {{ins.sgpr[8], ins.sgpr[9], ins.sgpr[10], ins.sgpr[11]}}.Base();
 	if (g_e.por_dir.size() > 512) g_e.por_dir.clear();
 	if (g_e.anterior.size() > 512) g_e.anterior.clear();
 	for (int k = 0; k < 4; ++k) {
@@ -1389,6 +1459,7 @@ inline LadoAb g_lado[2];
 inline thread_local bool t_muestreado = false;
 // (paso 3h) Primera pasada del envio (en seco): solo decidir si el cull PODRIA ir a nativo, sin efectos; motivo si no.
 inline thread_local bool t_seco        = false;
+inline thread_local bool t_forzar_muestra = false; // (paso 3j) DCB de verificacion: muestrear todos sus culls
 inline thread_local int  t_seco_motivo = -1;
 inline void NotaAsentado(uint64_t bits_at, bool lectura, uint64_t us) noexcept {
 	if (!Verificar()) return;
@@ -1432,10 +1503,11 @@ inline void NotaHizObjeto(uint64_t objeto, uint64_t quita, uint64_t visibles_cpu
 	const auto      it = g_hiz.find(objeto);
 	return it == g_hiz.end() ? -1.0f : it->second.frac;
 }
-enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NGrandes, NHizDesc, NHizMucho, NLote, NN };
+enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NGrandes, NHizDesc, NHizMucho, NLote, NLodInseguro, NVerif, NN };
 inline const char* const kMotNat[NN] = {"ruta B vista", "forma", "tabla", "CB", "trozos escritos por la GPU", "salidas con bytes de la GPU (o put-in)",
                                         "LOD frio/desconocido", "LOD del hilo aparte atrasado", "muestra de verificacion", "trozos de mas de 8 MiB",
-                                        "objeto sin medir su HiZ", "la HiZ quita mucho en el objeto", "DCB con alguno a la GPU (todo o nada)"};
+                                        "objeto sin medir su HiZ", "la HiZ quita mucho en el objeto", "DCB con alguno a la GPU (todo o nada)",
+                                        "LOD que puede diferir de la GPU (camara movida o en transicion)", "DCB de verificacion (1 de 64)"};
 // (paso 2f) Pagina vigilada por la GPU (Memory::ReadFaults), puesto por renderCompute.cpp.
 inline bool (*g_vigilada)(uint64_t at, uint64_t n) = nullptr;
 // (paso 2f) Una salida PISADA (lo escrito por la CPU cambio antes de que el juego lo leyera) apaga el modo nativo para
@@ -1822,7 +1894,10 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 			         bp, bp == nullptr ? 0 : g_reg_de_par.count(s8v.Base()) ? g_reg_de_par.at(s8v.Base()) : reg.Base());
 			return no(NFrio);
 		}
-		if (!s8_cpu && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
+		if (!t_seco && !s8_cpu && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
+		if (it->second.transicion != 0 || (bp != nullptr && bp->transicion != 0) || !LodSeguro(reg.Base()) ||
+		    (bp != nullptr && bp != &it->second && !LodSeguro(g_reg_de_par.at(s8v.Base()))))
+			return no(NLodInseguro); // (paso 3j)
 	}
 	if (t_seco) return true; // (paso 3h) primera pasada: podria
 	ArrancarGrupo(escribir, crudo);
@@ -1916,6 +1991,10 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 			return no(NFrio);
 		}
 		if (!t_seco && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
+		// (paso 3j) Solo si su LOD no puede diferir del de la GPU: sin transicion y camara quieta e igual al traducir.
+		if (it->second.transicion != 0 || bp->transicion != 0 || !LodSeguro(reg.Base()) ||
+		    (bp != &it->second && !LodSeguro(g_reg_de_par.at(t[0].Base()))))
+			return no(NLodInseguro);
 	}
 	Fase(FBloque);
 	if (t_seco) return true; // (paso 3h) primera pasada: podria
@@ -2096,7 +2175,7 @@ struct Env {
 inline Env g_env;
 // (paso 3h) DCB con culls: 100 % nativos frente a alguno en la GPU, y por que (el primero que no pudo, por MotNat).
 struct Lote {
-	std::atomic<uint64_t> limpios {0}, sucios {0}, rotos_2a {0}, ns_seco {0}, motivo[16] {};
+	std::atomic<uint64_t> limpios {0}, sucios {0}, rotos_2a {0}, ns_seco {0}, motivo[16] {}, verif_n {0}, verificados {0};
 };
 inline Lote g_lote;
 inline thread_local bool t_en_envio = false;
@@ -2155,7 +2234,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	// de 0xa1f290 bajo solo un 2 % (5183 frente a 5292 ms / 5 s; por asentado no saltado 0,29 frente a 0,127 ms): el primer
 	// cull que queda en la GPU espera a la GPU por todos. Primera pasada en seco (sin efectos): si TODOS los culls y cascadas
 	// del DCB pueden ir a nativo, la segunda los hace; si no, el DCB entero a la GPU (motivo del primero que no pudo).
-	bool fase_seco = false, todos = true, hay = false, hacer_nativo = false;
+	bool fase_seco = false, todos = true, hay = false, hacer_nativo = false, dcb_verif = false;
 	int  motivo_dcb = -1;
 	std::function<void(const uint32_t*, uint32_t, int)> recorrer = [&](const uint32_t* b, uint32_t n, int prof) {
 		for (uint32_t i = 0; i < n;) {
@@ -2214,12 +2293,14 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					if (lod) g_env.lod.fetch_add(1, std::memory_order_relaxed);
 					// Lo de siempre (LOD a la cola, muestra de verificacion, registros), aqui.
 					const int64_t ta0 = AhoraNs();
+					t_forzar_muestra = dcb_verif && cull && !casc;
 					AlTraducir(pgm, ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, hash0);
+					t_forzar_muestra = false;
 					if (cull && !casc && HizCpuActivo()) NotaMatriz(ud, crudo); // (hiz-cpu 2) matriz por objeto y fotograma
 					g_env.ns_trad.fetch_add(static_cast<uint64_t>(AhoraNs() - ta0), std::memory_order_relaxed);
 					MarcarVisto(ta);
-					if ((cull || casc) && hacer_nativo && !todos) { // (paso 3h) el DCB entero a la GPU
-						g_nat.rech[NLote].fetch_add(1, std::memory_order_relaxed);
+					if ((cull || casc) && hacer_nativo && (!todos || dcb_verif)) { // (paso 3h) el DCB entero a la GPU
+						g_nat.rech[dcb_verif ? NVerif : NLote].fetch_add(1, std::memory_order_relaxed);
 						if (casc) g_nat.casc_gpu.fetch_add(1, std::memory_order_relaxed);
 						g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
 						for (int k = 0; k < t_n_salidas; ++k) InvalidarPaginas(t_salidas[k], uint64_t {p[0]} * 4u);
@@ -2266,6 +2347,11 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 		}
 	}
 	hacer_nativo = hacer_nativo_0;
+	// (paso 3j) 1 de cada 64 DCB limpios: a la GPU con todos sus culls en la muestra; una FALTA REAL apaga el modo nativo.
+	if (hacer_nativo && hay && todos && g_lote.verif_n.fetch_add(1, std::memory_order_relaxed) % 64u == 63u) {
+		dcb_verif = true;
+		g_lote.verificados.fetch_add(1, std::memory_order_relaxed);
+	}
 	recorrer(dcb, dw, 0);
 	t_en_envio = false;
 	g_env.ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
@@ -2336,9 +2422,12 @@ inline void InformeAb(double fot_total) {
 			if (const uint64_t v = x(g_lote.motivo[i]); v != 0)
 				lm += std::string(lm.empty() ? "" : ", ") + (i < NN ? kMotNat[i] : "otro") + " " + std::to_string(v);
 		std::printf("[cull-nativo-ab] DCB 100 %% nativos %llu, con alguno en la GPU %llu (por el primero que no pudo: %s) | cambiaron entre "
-		            "las 2 pasadas %llu | primera pasada %.2f ms\n",
+		            "las 2 pasadas %llu | primera pasada %.2f ms | DCB de verificacion %llu | camara del LOD: distinta al traducir %llu, "
+		            "movida entre envios %llu | trozos cambiados (obsoletos) %llu\n",
 		            static_cast<unsigned long long>(x(g_lote.limpios)), static_cast<unsigned long long>(x(g_lote.sucios)),
-		            lm.empty() ? "-" : lm.c_str(), static_cast<unsigned long long>(x(g_lote.rotos_2a)), x(g_lote.ns_seco) / 1e6);
+		            lm.empty() ? "-" : lm.c_str(), static_cast<unsigned long long>(x(g_lote.rotos_2a)), x(g_lote.ns_seco) / 1e6,
+		            static_cast<unsigned long long>(x(g_lote.verificados)), static_cast<unsigned long long>(x(g_cam_carrera)),
+		            static_cast<unsigned long long>(x(g_cam_mov)), static_cast<unsigned long long>(x(g_tro_obsoletos)));
 	}
 	std::printf("[cull-nativo] HiZ a memoria propia: pedidas %llu, recogidas %llu, no se pudo %llu, volcadas %d\n",
 	            static_cast<unsigned long long>(g_hizc.pedidas.exchange(0)), static_cast<unsigned long long>(g_hizc.recogidas.exchange(0)),
@@ -2417,6 +2506,14 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
                        uint32_t gz, uint64_t indirecto, Leer&& leer, Crudo&& crudo, HashDe&& hash_de) {
 	if (!Verificar()) return;
 	// (paso 3) Lo que ya vio el envio (LOD en cola, cull calculado o muestreado) no se vuelve a ver al traducir.
+	// (paso 3j) Al traducir un LOD: su camara (la que leera la GPU) frente a la del envio.
+	if (!t_en_envio && nsgpr >= 14 && EnLista(g_dirs_lod, data_addr)) {
+		const uint64_t    ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+		std::array<Vs, 2> tl {};
+		thread_local std::array<uint8_t, 768> gc {};
+		if (ta >= 0x10000 && crudo(ta, tl.data(), sizeof(tl)) && tl[1].Base() >= 0x10000 && crudo(tl[1].Base(), gc.data(), gc.size()))
+			CamRender(Vs {{sgpr[8], sgpr[9], sgpr[10], sgpr[11]}}.Base(), gc.data());
+	}
 	if (!t_en_envio && nsgpr >= 14 && VistoEnEnvio((sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull)) return;
 	if (ReconocerLod(data_addr, sgpr, nsgpr, hilos_x, hash_de)) { // (v6/v7) todos: el estado del LOD se lleva fotograma a fotograma
 		if (indirecto != 0 || hilos_x != 64 || gy != 1 || gz != 1 || nsgpr < 14) {
@@ -2447,6 +2544,10 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 		if (!ok) {
 			g_lod_rech.fetch_add(1, std::memory_order_relaxed);
 			return;
+		}
+		if (t_en_envio) { // (paso 3j) la camara del envio, la de la replica
+			thread_local std::array<uint8_t, 768> gc {};
+			if (ins.Leer(t[1].Base(), gc.data(), gc.size())) CamEnvio(Vs {{sgpr[8], sgpr[9], sgpr[10], sgpr[11]}}.Base(), gc.data());
 		}
 		std::lock_guard lock(g_cola.m);
 		if (!g_cola.hilo) {
@@ -2531,7 +2632,9 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 	// (paso 2d) En la ventana nativa la muestra (que va a la GPU y trae lecturas de vuelta) es 8 veces mas rara.
 	// (paso 3h) En la ventana nativa solo se muestrea (va a la GPU y se compara) el objeto sin medir su HiZ: ese DCB ya va
 	// entero a la GPU por eso, y una vez medido no vuelve a la muestra.
-	if (VentanaNativa()) {
+	if (t_forzar_muestra) {
+		// (paso 3j) DCB de verificacion: todos sus culls, a la GPU y comparados
+	} else if (VentanaNativa()) {
 		if (t_n_salidas != 4 || nsgpr < 14) return;
 		const uint64_t    ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
 		std::array<Vs, 2> t2 {};
@@ -2553,6 +2656,7 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 	std::memcpy(ins.sgpr.data(), sgpr, 14 * 4);
 	ins.grupos = gx;
 	ins.ns     = t0;
+	ins.verif  = t_forzar_muestra;
 	const auto copiar = [&](uint64_t at, uint64_t n, bool directo) {
 		std::vector<uint8_t> v(n);
 		if (!(directo ? crudo(at, v.data(), n) : (leer(at, v.data(), n) || crudo(at, v.data(), n)))) return false;
@@ -2643,8 +2747,23 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 		g_c.ilegible.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
-	g_c.cmp.fetch_add(1, std::memory_order_relaxed);
 	const uint32_t n = std::min<uint32_t>(r->palabras, static_cast<uint32_t>(bytes / 4u));
+	// (paso 3j) Con FALTAN: los trozos del juego siguen siendo los del calculo? Si no (la carga: la malla llega por copias
+	// de la GPU), obsoleto, no FALTA (log 233158: "plano [superconjunto]" dp -14 al empezar, dispatch 18).
+	{
+		bool hay_falta = false;
+		for (uint32_t w = 0; w < n && !hay_falta; ++w) hay_falta = (g[w] & ~r->bits[k][w]) != 0;
+		if (hay_falta && r->tro_n != 0 && r->tro_n <= (uint64_t {1} << 20u)) { // (hasta 1 MiB: es el hilo del juego)
+			thread_local std::vector<uint8_t> tv;
+			tv.resize(r->tro_n);
+			if (!crudo(r->tro_at, tv.data(), r->tro_n) || HashBytes(tv.data(), r->tro_n) != r->tro_hash) {
+				g_c.obsoletos.fetch_add(1, std::memory_order_relaxed);
+				g_tro_obsoletos.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+		}
+	}
+	g_c.cmp.fetch_add(1, std::memory_order_relaxed);
 	uint64_t       igual = 0, s_hiz = 0, s_otro = 0, falta = 0, vg = 0, vc = 0;
 	for (uint32_t w = 0; w < n; ++w) {
 		const uint32_t gpu = g[w], cpu = r->bits[k][w], h = r->hiz[w];
@@ -2672,7 +2791,14 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 		if (!r->frontera.empty())
 			for (uint32_t f = gpu & ~cpu; f != 0; f &= f - 1u) {
 				const uint32_t i = w * 32u + static_cast<uint32_t>(std::countr_zero(f));
-				(i < r->frontera.size() && r->frontera[i] ? g_faltan_frontera : g_faltan_reales).fetch_add(1, std::memory_order_relaxed);
+				const bool real = !(i < r->frontera.size() && r->frontera[i]);
+				(real ? g_faltan_reales : g_faltan_frontera).fetch_add(1, std::memory_order_relaxed);
+				if (real && r->verif && r->completo && !g_pisado.exchange(true)) { // (paso 3j)
+					std::printf("[cull-nativo-ab] FALTA REAL en un DCB de verificacion (dispatch %llu, salida %d, trozo %u): modo nativo APAGADO "
+					            "para toda la partida\n",
+					            static_cast<unsigned long long>(r->seq), k, i);
+					std::fflush(stdout);
+				}
 			}
 		for (uint32_t f = gpu & ~cpu; f != 0 && !r->motivo.empty(); f &= f - 1u) {
 			const uint32_t i = w * 32u + static_cast<uint32_t>(std::countr_zero(f));
@@ -2691,6 +2817,22 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 				std::printf("[cull-nativo]   LOD CPU: par actual %g anterior %g fundido %g valor de vista %g | frontera de precision %s\n",
 				            r->det[4u * i], r->det[4u * i + 1u], r->det[4u * i + 2u], r->det[4u * i + 3u],
 				            i < r->frontera.size() && r->frontera[i] ? "SI (umbral a < 1e-4 hace poco)" : "no");
+			if (mo == 4) { // (paso 3j) camara del LOD de su registro: al enviar (CPU) y al traducir (GPU)
+				CamLod c {};
+				bool   hay = false;
+				{
+					std::lock_guard lock(g_cam_m);
+					if (const auto it = g_cam.find(r->reg); it != g_cam.end()) c = it->second, hay = true;
+				}
+				if (hay)
+					std::printf("[cull-nativo]   camara del LOD (registro 0x%llx): envio %.6g %.6g %.6g esc %.6g forz %.6g lod %d | traduccion %.6g %.6g "
+					            "%.6g esc %.6g forz %.6g lod %d | %s, movida hace %.0f ms\n",
+					            static_cast<unsigned long long>(r->reg), c.envio[0], c.envio[1], c.envio[2], c.envio[3], c.envio[4],
+					            static_cast<int>(U(c.envio[5])), c.render[0], c.render[1], c.render[2], c.render[3], c.render[4],
+					            static_cast<int>(U(c.render[5])), std::memcmp(c.envio, c.render, sizeof(c.envio)) != 0 ? "DISTINTAS" : "iguales",
+					            c.t_cambio != 0 ? (AhoraNs() - c.t_cambio) / 1e6 : -1.0);
+				else std::printf("[cull-nativo]   camara del LOD (registro 0x%llx): sin datos\n", static_cast<unsigned long long>(r->reg));
+			}
 			if (!r->trozos.empty() && uint64_t {i} * r->sw + 16u <= r->trozos.size()) {
 				const uint32_t* c = r->trozos.data() + uint64_t {i} * r->sw;
 				std::printf("[cull-nativo]   caja %.6g %.6g %.6g %.6g | %.6g %.6g %.6g %.6g | %.6g %.6g %.6g %.6g; inst %u lod %u m56 0x%x m60 0x%x\n",
