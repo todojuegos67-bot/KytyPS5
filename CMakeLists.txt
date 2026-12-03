@@ -990,6 +990,7 @@ set(gpu_blit_shader_sources
 	"${gpu_tiler_shader_dir}/gpu_ds_sombras.vert"
 	"${gpu_tiler_shader_dir}/gpu_ds_sombras_skin.vert"
 	"${gpu_tiler_shader_dir}/gpu_ds_sombras_cmp.comp"
+	"${gpu_tiler_shader_dir}/gpu_rn_sombras.vert"
 )
 foreach(shader_source IN LISTS gpu_blit_shader_sources)
 	get_filename_component(shader_name "${shader_source}" NAME_WE)

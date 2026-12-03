@@ -48,7 +48,7 @@ bool              g_ab      = false;
 struct Dibujo {
 	const uint32_t* paquete; // (su paquete en la DCB: en =2 solo van en la lista los del tramo)
 	uint64_t vbase, ibase;
-	uint32_t vbytes, icount, istart, index32;
+	uint32_t vbytes, icount, istart, index32, vs;
 	float    push[16];
 };
 struct Estado {
@@ -132,6 +132,7 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	d.icount  = r.icount;
 	d.istart  = r.istart;
 	d.index32 = r.index32;
+	d.vs      = r.vs;
 	std::memcpy(d.push, r.obj, sizeof(r.obj));
 	std::memcpy(d.push + 12, r.t3, sizeof(r.t3));
 	e.dibujos.push_back(d);
@@ -164,6 +165,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	Dyn d {};
 	if (!LeerDyn(c, d)) return descartar(CSinDyn);
 	const auto pipe   = static_cast<VkPipeline>(reinterpret_cast<void*>(g_vk.pipeline.load(std::memory_order_acquire)));
+	const auto pipe_i = static_cast<VkPipeline>(reinterpret_cast<void*>(g_vk.pipeline_inst.load(std::memory_order_acquire)));
 	const auto layout = static_cast<VkPipelineLayout>(reinterpret_cast<void*>(g_vk.layout.load(std::memory_order_acquire)));
 	const uint32_t ancho = g_vk.ancho.load(std::memory_order_relaxed), alto = g_vk.alto.load(std::memory_order_relaxed);
 	// Sustituir solo si el tramo es entero nuestro: empieza tras lo ultimo que la lista no reproduce (la copia de la
@@ -188,6 +190,10 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	uint32_t            listos = 0;
 	for (size_t k = 0; k < e.dibujos.size(); ++k) {
 		const auto& dr = e.dibujos[k];
+		if (dr.vs == 1 && pipe_i == VK_NULL_HANDLE) { // (sin el pipeline de los VS instanciados)
+			enl[k] = {};
+			continue;
+		}
 		uint64_t    vlo = 0, ilo = 0;
 		const uint32_t isz = dr.index32 != 0 ? 4u : 2u;
 		void* vg = MallaNativa::LeerListo(dr.vbase, dr.vbytes, &vlo);
@@ -224,6 +230,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	ri.pDepthAttachment  = &depth;
 	D.vkCmdBeginRendering(cb, &ri);
 	D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+	uint32_t ligado = 0; // (0: gpu_ds_sombras.vert; 1: gpu_rn_sombras.vert; mismo layout: el descriptor empujado vale)
 	VkDescriptorBufferInfo cbi {cam.bufer, cam.offset, 0x720};
 	VkWriteDescriptorSet   w {};
 	w.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -247,6 +254,10 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	for (size_t k = 0; k < e.dibujos.size(); ++k) {
 		if (enl[k].vb == VK_NULL_HANDLE) continue;
 		const auto& dr = e.dibujos[k];
+		if (dr.vs != ligado) {
+			ligado = dr.vs;
+			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ligado == 1 ? pipe_i : pipe);
+		}
 		D.vkCmdBindVertexBuffers(cb, 0, 1, &enl[k].vb, &enl[k].vo);
 		D.vkCmdBindIndexBuffer(cb, enl[k].ib, enl[k].io, dr.index32 != 0 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 		D.vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(dr.push), dr.push);

@@ -48,6 +48,7 @@ void OnAbort(uint32_t cap);
 // ---- lo que publica el hilo de render para los hilos del juego ----
 struct Vk {
 	std::atomic<uint64_t> pipeline {0}, layout {0}; // (VkPipeline / VkPipelineLayout de gpu_ds_sombras.vert, DsNatInit)
+	std::atomic<uint64_t> pipeline_inst {0};        // (gpu_rn_sombras.vert: los VS instanciados reales, mismo layout)
 	std::atomic<uint64_t> a_view[4] {};             // (VERIFICAR: la imagen propia de cada cascada)
 	std::atomic<uint32_t> ancho {0}, alto {0};
 };

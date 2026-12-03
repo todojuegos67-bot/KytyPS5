@@ -232,6 +232,8 @@ struct Rec {
 	uint64_t vbase = 0, ibase = 0, cam_src = 0, cam_dst = 0;
 	float    obj[12] {}; // (tabla[2] V#+0x10: s24..s31 y s48..s51)
 	float    t3[4] {};   // (tabla[3]+0x14: s36..s39)
+	uint32_t vs = 0;     // (F2a) 0: gpu_ds_sombras.vert (obj[12] + t3); 1: gpu_rn_sombras.vert (obj = filas r0, r1, r2)
+	uint32_t s10_asumido = 0; // (1: USER_DATA_GS_2 no estaba en la DCB: indice de instancia 0 asumido)
 	// (diagnostico 12-03, log 20261203-092534-604: prog_es/prog_ps DISTINTOS) De donde salio el programa ES / PS: la palabra
 	// de memoria (en la DCB para SET_SH_REG directo, en el bloque del juego para SET_SH_REG_INDIRECT) y su tipo.
 	const uint32_t* es_src = nullptr;
@@ -286,6 +288,15 @@ inline constexpr const char* DescNames[Descs] = {"-",           "COMPLETA",     
                                                  "sin_tipo_indice", "sin_camara",  "ps_puesto"};
 constexpr uint64_t ShadowVsFnv = 0x8dfa4189bc0b0195ull;
 constexpr uint32_t ShadowVsDw  = 121;
+// (12-03, log 20261203-095710-310: el 93 % de los draws indexados de las cascadas) Los VS de profundidad instanciados de
+// verdad, sacados de materials/!cookedshaders/version99/pbr/*/_ps5/*.csdr y recompilados en gpu_rn_sombras.vert (los tres
+// dan la misma posicion con el mismo orden de operaciones). {FNV hasta s_endpgm, dwords}.
+struct VsConocido {
+	uint64_t fnv;
+	uint32_t dw;
+};
+inline constexpr VsConocido ShadowVsInst[] = {
+    {0xe4c165dcd83b4abcull, 93}, {0x616745d3501f6db6ull, 95}, {0x9c5f1fe2d67ef309ull, 75}};
 
 }  // namespace RenderNativo
 namespace Libs::Graphics {
@@ -339,6 +350,24 @@ inline void        NoteVs(uint64_t hash, uint32_t dw, uint64_t addr) {
         }
     }
 }
+inline VsVisto g_ps_vistos[VsVistosN];
+inline void    NotePs(uint64_t hash, uint32_t dw, uint64_t addr) {
+    for (uint32_t k = 0, i = static_cast<uint32_t>(hash % VsVistosN); k < VsVistosN; ++k, i = (i + 1) % VsVistosN) {
+        auto&    v   = g_ps_vistos[i];
+        uint64_t cur = v.hash.load(std::memory_order_acquire);
+        if (cur == hash) {
+            v.n.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (cur == 0 && v.hash.compare_exchange_strong(cur, ~uint64_t {0}, std::memory_order_acq_rel)) {
+            v.addr = addr;
+            v.dw   = dw;
+            v.n.store(1, std::memory_order_relaxed);
+            v.hash.store(hash, std::memory_order_release);
+            return;
+        }
+    }
+}
 // Hash de contenido del programa en `addr` (hasta s_endpgm). false: ilegible o sin s_endpgm.
 [[nodiscard]] inline bool ProgramHash(uint64_t addr, uint64_t& hash, uint32_t& dw) {
 	hash = 0xcbf29ce484222325ull;
@@ -354,7 +383,39 @@ inline void        NoteVs(uint64_t hash, uint32_t dw, uint64_t addr) {
 	}
 	return false;
 }
-[[nodiscard]] inline int IsShadowVs(uint64_t addr) { // 1 si, 0 no, -1 ilegible
+// (12-03) Dos direcciones de programa con el MISMO codigo (copias por recurso de 0xb8ec80): iguales para VERIFICAR.
+inline std::atomic<uint64_t> g_copias {0};
+[[nodiscard]] inline uint64_t HashCached(uint64_t addr) {
+	thread_local uint64_t a[512] {}, h[512] {};
+	const uint32_t        i = static_cast<uint32_t>((addr >> 8u) * 0x9E3779B1u) % 512u;
+	if (a[i] != addr) {
+		a[i] = addr, h[i] = 0;
+		uint32_t dw = 0;
+		if (!ProgramHash(addr, h[i], dw)) h[i] = 0;
+		else h[i] ^= dw;
+	}
+	return h[i];
+}
+[[nodiscard]] inline bool SameProgram(uint64_t x, uint64_t y) {
+	if (x == y) return true;
+	if (x == 0 || y == 0) return false;
+	const uint64_t hx = HashCached(x);
+	if (hx == 0 || hx != HashCached(y)) return false;
+	g_copias.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+// (12-03, coste: ventana B +1,67 ms/fot) VERIFICAR compara 1 de cada N draws (KYTY_RENDER_NATIVO_CADA, 4 por defecto;
+// 1 = todos). La lista se construye entera igual.
+[[nodiscard]] inline uint32_t VerifCada() {
+	static const uint32_t n = [] {
+		const char* t = std::getenv("KYTY_RENDER_NATIVO_CADA");
+		const long  v = t != nullptr ? std::strtol(t, nullptr, 10) : 4;
+		return v >= 1 && v <= 1000 ? static_cast<uint32_t>(v) : 4u;
+	}();
+	return n;
+}
+
+[[nodiscard]] inline int IsShadowVs(uint64_t addr) { // 1 el de 121 dwords, 2 instanciado, 0 otro, -1 ilegible
 	constexpr uint32_t   N = 256;
 	thread_local uint64_t seen[N] {};
 	thread_local int8_t   res[N] {};
@@ -365,7 +426,11 @@ inline void        NoteVs(uint64_t hash, uint32_t dw, uint64_t addr) {
 		uint64_t h  = 0;
 		uint32_t dw = 0;
 		int      r  = -1;
-		if (ProgramHash(addr, h, dw)) r = (dw == ShadowVsDw && h == ShadowVsFnv) ? 1 : 0;
+		if (ProgramHash(addr, h, dw)) {
+			r = (dw == ShadowVsDw && h == ShadowVsFnv) ? 1 : 0;
+			for (const auto& k: ShadowVsInst)
+				if (h == k.fnv && dw == k.dw) r = 2;
+		}
 		seen[i] = addr, res[i] = static_cast<int8_t>(r), hs[i] = h, ds[i] = dw;
 	}
 	if (res[i] >= 0) NoteVs(hs[i], ds[i], addr);
@@ -531,9 +596,20 @@ inline void Close(Cap* c) {
 	const int vs = IsShadowVs(Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_ES], s.sh[P::SPI_SHADER_PGM_HI_ES]));
 	if (vs < 0) return DVsIlegible;
 	if (vs == 0) return DVsOtro;
-	if (s.HasSh(P::SPI_SHADER_PGM_LO_PS) && s.HasSh(P::SPI_SHADER_PGM_HI_PS) &&
-	    Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_PS], s.sh[P::SPI_SHADER_PGM_HI_PS]) != 0)
-		return DPsPuesto;
+	if (s.HasSh(P::SPI_SHADER_PGM_LO_PS) && s.HasSh(P::SPI_SHADER_PGM_HI_PS)) {
+		const uint64_t ps = Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_PS], s.sh[P::SPI_SHADER_PGM_HI_PS]);
+		if (ps != 0) {
+			thread_local uint64_t pa[64] {}, ph[64] {};
+			thread_local uint32_t pd[64] {};
+			const uint32_t        pi = static_cast<uint32_t>((ps >> 8u) * 0x9E3779B1u) % 64u;
+			if (pa[pi] != ps) {
+				pa[pi] = ps, ph[pi] = 0, pd[pi] = 0;
+				if (!ProgramHash(ps, ph[pi], pd[pi])) ph[pi] = 0;
+			}
+			if (ph[pi] != 0) NotePs(ph[pi], pd[pi], ps); // (diagnostico: que PS de recorte llevan)
+			return DPsPuesto;
+		}
+	}
 	if (!s.HasSh(P::SPI_SHADER_USER_DATA_GS_0) || !s.HasSh(P::SPI_SHADER_USER_DATA_GS_0 + 1u)) return DSinTabla;
 	if (!s.idx_set) return DSinIndices;
 	if (s.index32 < 0) return DSinTipoIndice;
@@ -542,11 +618,25 @@ inline void Close(Cap* c) {
 	uint64_t l[4];
 	std::memcpy(l, reinterpret_cast<const void*>(list), sizeof(l));
 	for (auto& p: l) p &= 0xffffffffffffull;
-	if (!Readable(l[0] + 0x10, 16) || !Readable(l[2] + 0x10, 16) || !Readable(l[3] + 0x14, 16)) return DTablaIlegible;
+	if (!Readable(l[0] + 0x10, 16) || !Readable(l[2] + 0x10, 16) || (vs == 1 && !Readable(l[3] + 0x14, 16)))
+		return DTablaIlegible;
 	uint32_t v[4], o[4];
 	std::memcpy(v, reinterpret_cast<const void*>(l[0] + 0x10), sizeof(v));
 	std::memcpy(o, reinterpret_cast<const void*>(l[2] + 0x10), sizeof(o));
-	const uint64_t obase = o[0] | uint64_t {o[1] & 0xffffu} << 32u;
+	uint64_t obase = o[0] | uint64_t {o[1] & 0xffffu} << 32u;
+	if (vs == 2) {
+		// Instanciado (gpu_rn_sombras.vert): fila = V# de lista[2] + ((s10 & 0xffff) + instance_id) * stride; s10 =
+		// USER_DATA_GS_2 (si no esta en la DCB: 0, como el gancho de DsNat exigia; VERIFICAR lo dira).
+		const uint32_t ostride = (o[1] >> 16u) & 0x3fffu;
+		uint32_t       idx     = 0;
+		r.s10_asumido          = 1;
+		if (s.HasSh(P::SPI_SHADER_USER_DATA_GS_0 + 2u)) {
+			idx           = s.sh[P::SPI_SHADER_USER_DATA_GS_0 + 2u] & 0xffffu;
+			r.s10_asumido = 0;
+		}
+		if (ostride < 48u || idx >= o[2]) return DTablaIlegible;
+		obase += uint64_t {idx} * ostride;
+	}
 	if (!Readable(obase, 0x30)) return DTablaIlegible;
 	// La camara: la ultima copia de la DCB cuyo destino es lista[1] (la vista de la cascada), entera (0x720 bytes).
 	uint64_t cam = 0;
@@ -564,6 +654,13 @@ inline void Close(Cap* c) {
 	r.cam_src  = cam;
 	r.cam_dst  = l[1];
 	const auto* of = reinterpret_cast<const float*>(obase);
+	if (vs == 2) {
+		r.vs = 1;
+		std::memcpy(r.obj, of, 12 * sizeof(float)); // filas r0 (+0), r1 (+16), r2 (+32)
+		std::memset(r.t3, 0, sizeof(r.t3));
+		return DOk;
+	}
+	r.vs = 0;
 	std::memcpy(r.obj, of, 8 * sizeof(float));      // s24..s31
 	std::memcpy(r.obj + 8, of + 8, 4 * sizeof(float)); // s48..s51 (@0x20)
 	std::memcpy(r.t3, reinterpret_cast<const void*>(l[3] + 0x14), sizeof(r.t3));
@@ -887,6 +984,7 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 		std::memcpy(out.obj, r.obj, sizeof(out.obj));
 		std::memcpy(out.t3, r.t3, sizeof(out.t3));
 		out.es_src = r.es_src, out.ps_src = r.ps_src, out.es_kind = r.es_kind, out.ps_kind = r.ps_kind;
+		out.vs = r.vs, out.s10_asumido = r.s10_asumido;
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (r.gen.load(std::memory_order_relaxed) != g0) continue;
 		const uint32_t n = std::min<uint32_t>(len, 6u);
@@ -1015,6 +1113,26 @@ inline void MaybeReport() {
 				std::printf("\n");
 			}
 		}
+		{ // PS de los draws de sombras con VS conocido y PS puesto
+			uint32_t pidx[VsVistosN], pm = 0;
+			for (uint32_t i = 0; i < VsVistosN; ++i) {
+				const uint64_t h = g_ps_vistos[i].hash.load(std::memory_order_acquire);
+				if (h != 0 && h != ~uint64_t {0}) pidx[pm++] = i;
+			}
+			std::sort(pidx, pidx + pm, [](uint32_t a, uint32_t b) {
+				return g_ps_vistos[a].n.load(std::memory_order_relaxed) > g_ps_vistos[b].n.load(std::memory_order_relaxed);
+			});
+			if (pm != 0) {
+				std::printf("[render-nativo] PS de los draws de sombras con VS conocido (acumulado, FNV/dwords/usos):");
+				for (uint32_t k = 0; k < pm && k < 8; ++k)
+					std::printf(" %016llx/%u/%llu", static_cast<unsigned long long>(g_ps_vistos[pidx[k]].hash.load(std::memory_order_relaxed)),
+					            g_ps_vistos[pidx[k]].dw, static_cast<unsigned long long>(g_ps_vistos[pidx[k]].n.load(std::memory_order_relaxed)));
+				std::printf("\n");
+			}
+		}
+		std::printf("[render-nativo] VERIFICAR 1 de cada %u draws; programas en otra direccion con el MISMO codigo (copias por "
+		            "recurso, cuentan como iguales): %llu\n", VerifCada(),
+		            static_cast<unsigned long long>(g_copias.load(std::memory_order_relaxed)));
 		std::printf("[render-nativo] prog_es/prog_ps DISTINTOS por fuente (acumulado): directo: fuente_cambio_despues %llu, "
 		            "fuente_igual_a_lista %llu, otro %llu | indirecto: fuente_cambio_despues %llu, fuente_igual_a_lista %llu, "
 		            "otro %llu | sin_fuente %llu\n",

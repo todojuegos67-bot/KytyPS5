@@ -2820,6 +2820,9 @@ static bool SpeculationTakes(uint32_t opcode, uint32_t header) {
 static void RenderNativoVerify(const HW::Context& ctx, const HW::Shader& sh, uint64_t index_base, uint64_t args_base,
                                uint32_t index_type, const uint32_t* packet, uint32_t len) {
 	using namespace RenderNativo;
+	static thread_local uint32_t muestra = 0; // (1 de cada VerifCada(): el coste de la ventana B)
+	if (++muestra < VerifCada()) return;
+	muestra = 0;
 	Rec        r;
 	const int  got = Lookup(packet, len, r);
 	if (got == 0) return; // (not a draw of a captured pass)
@@ -2852,11 +2855,14 @@ static void RenderNativoVerify(const HW::Context& ctx, const HW::Shader& sh, uin
 		const uint64_t lo40  = 0xFFFFFFFF00ull;
 		g_src[k][(ahora & lo40) == (pm4 & lo40) ? 0u : (ahora & lo40) == (lista & lo40) ? 1u : 2u].fetch_add(1, std::memory_order_relaxed);
 	};
-	if ((r.set >> FEs & 1u) != 0 && r.es != vs.es_regs.data_addr) fuente(r.es_src, r.es_kind, r.es, vs.es_regs.data_addr);
-	if ((r.set >> FPs & 1u) != 0 && r.ps != ps.ps_regs.data_addr) fuente(r.ps_src, r.ps_kind, r.ps, ps.ps_regs.data_addr);
-	if ((r.set >> FEs & 1u) != 0) cmp(FEs, r.es, vs.es_regs.data_addr);
+	// (12-03) Programas: iguales si el CODIGO es el mismo (cada recurso tiene su copia: 0xb8ec80 Shader::Factory).
+	const bool es_igual = (r.set >> FEs & 1u) == 0 || SameProgram(r.es, vs.es_regs.data_addr);
+	const bool ps_igual = (r.set >> FPs & 1u) == 0 || SameProgram(r.ps, ps.ps_regs.data_addr);
+	if (!es_igual) fuente(r.es_src, r.es_kind, r.es, vs.es_regs.data_addr);
+	if (!ps_igual) fuente(r.ps_src, r.ps_kind, r.ps, ps.ps_regs.data_addr);
+	if (!es_igual) cmp(FEs, r.es, vs.es_regs.data_addr);
 	if ((r.set >> FGs & 1u) != 0) cmp(FGs, r.gs, vs.gs_regs.data_addr);
-	if ((r.set >> FPs & 1u) != 0) cmp(FPs, r.ps, ps.ps_regs.data_addr);
+	if (!ps_igual) cmp(FPs, r.ps, ps.ps_regs.data_addr);
 	if ((r.set >> FZ & 1u) != 0) cmp(FZ, r.z, ctx.GetDepthRenderTarget().z_write_base_addr);
 	if ((r.set >> FRt0 & 1u) != 0) cmp(FRt0, r.rt0, ctx.GetRenderTarget(0).base.addr);
 	const uint32_t op = (packet[0] >> 8u) & 0xffu;
