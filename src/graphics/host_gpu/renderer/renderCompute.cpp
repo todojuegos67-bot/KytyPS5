@@ -1050,6 +1050,17 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		    indirect_args, [](uint64_t at, void* out, uint64_t bytes) { return Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(at, out, bytes); },
 		    [](uint64_t at, void* out, uint64_t bytes) { return Libs::LibKernel::Memory::TryReadBackingToHost(at, out, bytes); },
 		    [](uint64_t at) { return ShaderHashAt(at); });
+		// (paso 2, KYTY_CULL_NATIVO_AB) Un cull principal que la CPU hace entero: no se envia a Vulkan.
+		if (CullNativo::Consumir(cr.cs_regs.data_addr, sg, cr.cs_regs.user_sgpr, cr.cs_regs.num_thread_x, thread_group_x, thread_group_y,
+		                         thread_group_z, indirect_args,
+		                         [](uint64_t at, void* out, uint64_t bytes) { return Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(at, out, bytes); },
+		                         [](uint64_t at, void* out, uint64_t bytes) { return Libs::LibKernel::Memory::TryReadBackingToHost(at, out, bytes); },
+		                         [](uint64_t at, const void* data, uint64_t bytes) -> int {
+			                         // (Solo la escritura de la CPU sin esperas: TryWriteBacking puede esperar a escrituras de
+			                         // resultados de la GPU y el hilo de render espera a este grupo en la etiqueta.)
+			                         return Libs::LibKernel::Memory::TryWriteCpuBacking(at, data, bytes) ? 1 : 0;
+		                         }))
+			return;
 		uint64_t                 v_addr = 0, v_hash = 0;
 		std::array<uint32_t, 14> v_sg {};
 		if (CullNativo::TomarVolcado(&v_addr, &v_hash, &v_sg)) {
