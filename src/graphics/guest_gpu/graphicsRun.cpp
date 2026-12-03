@@ -2847,11 +2847,12 @@ static void RenderNativoVerify(const HW::Context& ctx, const HW::Shader& sh, uin
 	// programa de otro paquete / estado (orden o atribucion).
 	const auto fuente = [&](const uint32_t* src, uint32_t kind, uint64_t lista, uint64_t pm4) {
 		const uint32_t k = kind == 1u ? 0u : kind == 2u ? 1u : 2u;
-		if (src == nullptr || k == 2u || !Readable(reinterpret_cast<uint64_t>(src), 4)) {
+		uint32_t w = 0;
+		if (src == nullptr || k == 2u || !Lee(reinterpret_cast<uint64_t>(src), &w, 4)) {
 			g_src[2][0].fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
-		const uint64_t ahora = uint64_t {*src} << 8u;
+		const uint64_t ahora = uint64_t {w} << 8u;
 		const uint64_t lo40  = 0xFFFFFFFF00ull;
 		g_src[k][(ahora & lo40) == (pm4 & lo40) ? 0u : (ahora & lo40) == (lista & lo40) ? 1u : 2u].fetch_add(1, std::memory_order_relaxed);
 	};
