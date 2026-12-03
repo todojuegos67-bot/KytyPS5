@@ -582,6 +582,17 @@ struct Bloque {
 inline std::shared_mutex& g_estado_sm = *new std::shared_mutex;
 inline std::atomic<uint64_t> g_lod_enviados {0}, g_lod_hechos {0};
 inline std::unordered_map<uint64_t, Bloque>& g_bloques = *new std::unordered_map<uint64_t, Bloque>;
+// (paso 3c) Por que un objeto esta "frio": volcado de los primeros por ventana.
+inline std::atomic<uint32_t> g_frio_volc {0};
+inline std::atomic<uint64_t> g_frio_sin_bloque {0}, g_frio_par {0}, g_frio_pocas {0}, g_bloque_reinicios {0};
+inline void NotaFrio(uint64_t reg, uint64_t par_cull, const Bloque* bl) {
+	(bl == nullptr ? g_frio_sin_bloque : bl->par != par_cull ? g_frio_par : g_frio_pocas).fetch_add(1, std::memory_order_relaxed);
+	if (g_frio_volc.fetch_add(1, std::memory_order_relaxed) < 5)
+		std::printf("[cull-nativo-ab] FRIO: registro 0x%llx (s8 del cull), par 0x%llx (tabla+0) | LOD visto: %s, par del LOD 0x%llx, "
+		            "instancias %u, LOD calculados %u\n",
+		            static_cast<unsigned long long>(reg), static_cast<unsigned long long>(par_cull), bl ? "si" : "NUNCA",
+		            static_cast<unsigned long long>(bl ? bl->par : 0), bl ? bl->n : 0u, bl ? bl->actualizaciones : 0u);
+}
 inline std::atomic<uint64_t> g_casc_calc {0}, g_casc_rech {0}, g_casc_ns {0}, g_casc_faltan {0}, g_casc_cmp {0}, g_casc_s8_cpu {0},
     g_casc_s8_gpu {0}, g_muestreo_c {0};
 inline std::atomic<uint64_t> g_lod_disp {0}, g_lod_inst {0}, g_lod_ns {0}, g_lod_rech {0}, g_cull_completo {0}, g_cull_tibio {0},
@@ -659,6 +670,7 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 			g_por_par.Poner(P.Base() + uint64_t {i} * P.Stride(), bl.primero + i);
 		}
 		nuevo_bloque = true;
+		if (bl.actualizaciones != 0) g_bloque_reinicios.fetch_add(1, std::memory_order_relaxed);
 		bl.actualizaciones = 0;
 	}
 	++bl.actualizaciones;
@@ -1475,9 +1487,10 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 	{
 		std::shared_lock lock(g_estado_sm);
 		const auto it = g_bloques.find(reg.Base());
-		if (it == g_bloques.end() || it->second.actualizaciones < kCaliente ||
-		    (!s8_cpu && it->second.par != s8v.Base()))
+		if (it == g_bloques.end() || it->second.actualizaciones < kCaliente || (!s8_cpu && it->second.par != s8v.Base())) {
+			NotaFrio(reg.Base(), s8v.Base(), it == g_bloques.end() ? nullptr : &it->second);
 			return no(NFrio);
+		}
 	}
 	ArrancarGrupo(escribir, crudo);
 	g_nat.nativos.fetch_add(1, std::memory_order_relaxed);
@@ -1551,8 +1564,10 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		std::memcpy(reg.f, sgpr + 8, 16);
 		std::shared_lock lock(g_estado_sm);
 		const auto it = g_bloques.find(reg.Base());
-		if (it == g_bloques.end() || it->second.par != t[0].Base() || it->second.actualizaciones < kCaliente)
+		if (it == g_bloques.end() || it->second.par != t[0].Base() || it->second.actualizaciones < kCaliente) {
+			NotaFrio(reg.Base(), t[0].Base(), it == g_bloques.end() ? nullptr : &it->second);
 			return no(NFrio);
+		}
 	}
 	Fase(FBloque);
 	ArrancarGrupo(escribir, crudo);
@@ -1581,7 +1596,8 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 inline std::atomic<int>* g_slot_env = nullptr;
 [[nodiscard]] inline bool EnvioActivo() noexcept { return VentanaNativa(); } // (la ventana D usa ya este diseno)
 struct Env {
-	std::atomic<uint64_t> dcbs {0}, dispatches {0}, vistos {0}, reclamados {0}, saltados {0}, no_reclamados {0}, ns {0}, lod {0};
+	std::atomic<uint64_t> dcbs {0}, dispatches {0}, vistos {0}, reclamados {0}, saltados {0}, no_reclamados {0}, ns {0}, lod {0}, ns_trad {0},
+	    ns_cons {0}, ns_tablas {0}, tablas_leidas {0};
 };
 inline Env g_env;
 inline thread_local bool t_en_envio = false;
@@ -1603,7 +1619,7 @@ inline void MarcarVisto(uint64_t ta) noexcept { g_vistos[Hueco(ta)].store(ta, st
 // `crudo(at, out, n)`: lectura de la memoria del juego; `vigilada(at, n)`: pagina vigilada (posibles bytes de la GPU);
 // `ocupada(at, n)`: put-in; `escribir(at, data, n)`: escritura normal (1 = hecha).
 template <typename Crudo, typename Vigilada, typename Ocupada, typename Escribir>
-inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigilada, Ocupada ocupada, Escribir escribir) {
+inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigilada, Ocupada ocupada, Escribir escribir, int cola = 0) {
 	if (!Verificar() || dcb == nullptr) return;
 	if (g_dirs[0].load(std::memory_order_relaxed) == 0 && g_dirs_casc[0].load(std::memory_order_relaxed) == 0 &&
 	    g_dirs_lod[0].load(std::memory_order_relaxed) == 0)
@@ -1614,8 +1630,17 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	thread_local std::vector<std::pair<uint64_t, uint32_t>> tablas;
 	tablas.clear();
 	g_env.dcbs.fetch_add(1, std::memory_order_relaxed);
-	uint64_t pgm = 0;
-	uint32_t hilos = 0, ud[16] {};
+	// (paso 3c) El estado de registros de compute sigue de un envio al siguiente (como en la GPU): antes empezaba a 0 en cada
+	// DCB y un dispatch cuyo programa / hilos / user data se pusieron en un envio anterior no se reconocia.
+	// (cola 0 = DCB grafica, 1 = ACB de compute: cada una con su estado.)
+	static std::mutex          m_estado[2];
+	cola                       = cola == 1 ? 1 : 0;
+	std::lock_guard            lock_estado(m_estado[cola]);
+	static uint64_t            pgm_c[2] {};
+	static uint32_t            hilos_c[2] {}, ud_c[2][16] {};
+	uint64_t&                  pgm   = pgm_c[cola];
+	uint32_t&                  hilos = hilos_c[cola];
+	uint32_t*                  ud    = ud_c[cola];
 	const auto leer = [&](uint64_t at, void* out, uint64_t n) { return !vigilada(at, n) && crudo(at, out, n); };
 	const auto limpio = [&](uint64_t at, uint64_t n) { return !vigilada(at, n); };
 	const auto hash0  = [](uint64_t) { return uint64_t {0}; };
@@ -1652,6 +1677,8 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 				if (sub != nullptr && m != 0) recorrer(sub, m, prof + 1);
 			} else if (op == 0x15 && len >= 5) {
 				g_env.dispatches.fetch_add(1, std::memory_order_relaxed);
+				const int64_t tt0 = AhoraNs();
+				g_env.tablas_leidas.fetch_add(tablas.size(), std::memory_order_relaxed);
 				for (const auto& [at, m]: tablas) {
 					thread_local std::vector<uint32_t> pares;
 					pares.resize(uint64_t {m} * 2u);
@@ -1660,17 +1687,22 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 							if (pares[2 * k] != 0xffffffffu) reg(pares[2 * k], pares[2 * k + 1]);
 				}
 				tablas.clear();
+				g_env.ns_tablas.fetch_add(static_cast<uint64_t>(AhoraNs() - tt0), std::memory_order_relaxed);
 				const bool lod = EnLista(g_dirs_lod, pgm), cull = EsCull(pgm), casc = EsCasc(pgm);
 				const uint64_t ta = (ud[12] | (uint64_t {ud[13]} << 32u)) & 0xFFFFFFFFFFFFull;
 				if ((lod || cull || casc) && ta >= 0x10000) {
 					g_env.vistos.fetch_add(1, std::memory_order_relaxed);
 					if (lod) g_env.lod.fetch_add(1, std::memory_order_relaxed);
 					// Lo de siempre (LOD a la cola, muestra de verificacion, registros), aqui.
+					const int64_t ta0 = AhoraNs();
 					AlTraducir(pgm, ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, hash0);
+					g_env.ns_trad.fetch_add(static_cast<uint64_t>(AhoraNs() - ta0), std::memory_order_relaxed);
 					MarcarVisto(ta);
 					if ((cull || casc) && VentanaNativa() && !g_pisado.load(std::memory_order_relaxed)) {
+						const int64_t tc0 = AhoraNs();
 						const bool hecho = casc ? ConsumirCascada(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio)
 						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
+						g_env.ns_cons.fetch_add(static_cast<uint64_t>(AhoraNs() - tc0), std::memory_order_relaxed);
 						if (hecho) {
 							Reclamar(ta);
 							g_env.reclamados.fetch_add(1, std::memory_order_relaxed);
@@ -1754,6 +1786,13 @@ inline void InformeAb(double fot_total) {
 	            static_cast<unsigned long long>(x(g_env.vistos)), static_cast<unsigned long long>(x(g_env.lod)),
 	            static_cast<unsigned long long>(x(g_env.reclamados)), static_cast<unsigned long long>(x(g_env.no_reclamados)),
 	            static_cast<unsigned long long>(x(g_env.saltados)), x(g_env.ns) / 1e6);
+	std::printf("[cull-nativo-ab] envio por partes ms: tablas indirectas %.2f (%llu leidas), lo de la traduccion (LOD/muestra) %.2f, calculo "
+	            "y encolado nativo %.2f | FRIO: sin LOD visto nunca %llu, par distinto %llu, pocas actualizaciones %llu; bloques reiniciados "
+	            "%llu\n",
+	            x(g_env.ns_tablas) / 1e6, static_cast<unsigned long long>(x(g_env.tablas_leidas)), x(g_env.ns_trad) / 1e6,
+	            x(g_env.ns_cons) / 1e6, static_cast<unsigned long long>(x(g_frio_sin_bloque)), static_cast<unsigned long long>(x(g_frio_par)),
+	            static_cast<unsigned long long>(x(g_frio_pocas)), static_cast<unsigned long long>(x(g_bloque_reinicios)));
+	g_frio_volc.store(0, std::memory_order_relaxed);
 	std::printf("[cull-nativo-ab] cascadas nativas %llu, a la GPU %llu | salidas: por la cache de paginas %llu, comprobadas %llu, en pagina "
 	            "vigilada (a la GPU) %llu%s\n",
 	            static_cast<unsigned long long>(x(g_nat.casc_nativos)), static_cast<unsigned long long>(x(g_nat.casc_gpu)),
