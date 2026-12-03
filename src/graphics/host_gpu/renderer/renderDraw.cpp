@@ -102,6 +102,7 @@
 #include <unordered_set>
 #include <vector>
 #include <xxhash.h>
+#include "native/rn/rn-fases.h" // (render-nativo F6e: fases por dispatch en TableDispatch, solo medida)
 
 // (arranque-ligero 2) pipelineCache.cpp: the graphics pipelines made before play.
 extern std::atomic<uint64_t> g_kyty_ligero_precreados;

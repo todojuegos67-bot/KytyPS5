@@ -34,6 +34,8 @@
 #include <cstring>
 #include <x86intrin.h>
 
+#include "native/rn/rn-fases.h"
+
 namespace RenderNativo {
 
 enum CsField : uint32_t { KCs, KUd, KHilos, KArgs, CsFields };
@@ -237,6 +239,27 @@ inline void ReportCs() {
 		for (uint32_t f = 0; f < CsFields; ++f)
 			std::printf(" %s=%llu", CsFieldNames[f], static_cast<unsigned long long>(g_cs_her[p][f].load(std::memory_order_relaxed)));
 		std::printf("\n");
+		// (F6e) Fases de cada dispatch del pase en el hilo de render (rn-fases.h), us por dispatch.
+		if (p < RnFases::MaxPases) {
+			static uint64_t prev_f[RnFases::MaxPases][RnFases::Fases] {}, prev_n[RnFases::MaxPases] {}, prev_t[RnFases::MaxPases] {};
+			const uint64_t  n  = RnFases::g_n[p].load(std::memory_order_relaxed);
+			const uint64_t  t  = RnFases::g_tabla[p].load(std::memory_order_relaxed);
+			const uint64_t  dn = n - prev_n[p], dt = t - prev_t[p];
+			prev_n[p] = n, prev_t[p] = t;
+			if (dn != 0) {
+				std::printf("[render-nativo] %s fases (us/dispatch, %llu medidos, por TableDispatch %.1f%%):", g_pass_name[p],
+				            static_cast<unsigned long long>(dn), 100.0 * static_cast<double>(dt) / static_cast<double>(dn));
+				double tot = 0.0;
+				for (uint32_t f = 0; f < RnFases::Fases; ++f) {
+					const uint64_t c = RnFases::g_ciclos[p][f].load(std::memory_order_relaxed);
+					const double   us = CsUs(c - prev_f[p][f]) / static_cast<double>(dn);
+					prev_f[p][f]     = c;
+					tot += us;
+					std::printf(" %s %.3f", RnFases::Nombres[f], us);
+				}
+				std::printf(" | total %.3f\n", tot);
+			}
+		}
 	}
 	static uint32_t printed = 0;
 	const uint32_t  ex      = g_cs_ex_n.load(std::memory_order_relaxed);

@@ -74,6 +74,7 @@
 
 extern volatile std::atomic<uint32_t> kyty_local_fill_clear_mode; // (textureCache.cpp)
 
+#include "native/rn/rn-fases.h" // (render-nativo F6e: fases por dispatch, solo medida)
 #include "local/onda-dump-gpu.inc" // (onda4: KYTY_ONDA_DUMP, F12 image sequence)
 
 namespace Libs::Graphics {
@@ -1074,6 +1075,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			std::optional<RenderLockGuard> vgeo_lock;
 			if (Role() == 0) vgeo_lock.emplace(m_context.GetMutex());
 			m_dispatch_declined = nullptr;
+			RnFases::Marca(RnFases::Prologo); // (render-nativo F6e)
 			if (TableDispatch(buffer, thread_group_x, thread_group_y, thread_group_z, indirect_args, false)) {
 				vgeo_timer.count = &VgeoNativo::g_fast; vgeo_timer.ns = &VgeoNativo::g_fast_ns;
 				CensoPm4::RetagIf(CensoPm4::KExec, CensoPm4::KExecTable); // (r0)
@@ -1157,6 +1159,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	    (!thread_dimensions || indirect_args == 0) &&
 	    (indirect_args != 0 || (thread_group_x != 0 && thread_group_y != 0 && thread_group_z != 0))) {
 		LiveCensus::Scope census_table(LiveCensus::DispatchPhase, sh_ctx.GetCs().cs_regs.data_addr, 10);
+		RnFases::Marca(RnFases::Prologo); // (render-nativo F6e)
 		if (TableDispatch(buffer, thread_group_x, thread_group_y, thread_group_z, indirect_args, thread_dimensions)) {
 			CensoPm4::RetagIf(CensoPm4::KExec, CensoPm4::KExecTable); // (r0)
 			return;
