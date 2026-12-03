@@ -34,6 +34,7 @@
 #include "local/frame-gen.h"
 #include "local/anti-lag.h"
 #include "local/prot-menos.h" // (PROT-MENOS4) NoteFlip
+#include "local/flip-gpu.h"   // (flip-gpu) KYTY_FLIP_GPU / KYTY_FLIP_GPU_AB
 
 #include <algorithm>
 #include <array>
@@ -1691,6 +1692,46 @@ void FlipQueue::Wait(VideoOutConfig& cfg, int index, bool (*pending)(), void (*s
 			if (on) flag.store(false, std::memory_order_relaxed);
 		}
 	} serving_off {m_serving_wait, serve != nullptr};
+	// (flip-gpu) KYTY_FLIP_GPU / KYTY_FLIP_GPU_AB (local/flip-gpu.h): sin bloquear el render cuando la copia de cada flip
+	// pendiente de este buffer ya esta grabada en la cola de la GPU (la GPU ya ordena la escritura detras de ella).
+	if (const int fg_modo = FlipGpu::Modo(); fg_modo != 0) {
+		const bool on   = FlipGpu::On();
+		auto&      lado = FlipGpu::g_lado[on ? 1 : 0];
+		const auto now  = std::chrono::steady_clock::now();
+		lado.llamadas++;
+		FlipGpu::Informe(now);
+		if (has_request()) {
+			lado.pendientes++;
+			bool     preparado = true, retenido = false;
+			uint64_t id_ultimo = 0;
+			size_t   en_cola   = 0;
+			const double tick_ms = 1000.0 / static_cast<double>(std::max(Config::GetVblankFrequency(), 1u));
+			const bool   sin_tope = DisplayedWaitMode() == 0 && m_min_flip_ms <= 1.5 * tick_ms;
+			for (const auto& r: m_requests) {
+				if (r.cfg != &cfg) continue;
+				en_cola++;
+				if (r.index != index) continue;
+				id_ultimo = r.id;
+				if (r.state == RequestState::Reserved || r.frame == nullptr) preparado = false;
+				else if (r.state != RequestState::Recording && !sin_tope) retenido = true;
+			}
+			if (!preparado) lado.no_preparado++;
+			else if (retenido || DisplayedWaitMode() != 0) lado.con_tope++;
+			else if (en_cola > 2) lado.cola_larga++;
+			else if (on) {
+				lado.saltados++;
+				FlipGpu::NotaSalto(id_ultimo, 1, now);
+				return; // (no bloquea: el flip sigue su camino; su copia va delante en la GPU)
+			}
+			const auto t0 = std::chrono::steady_clock::now();
+			while (has_request()) {
+				if (served()) continue;
+				m_done_cond_var.Wait(&m_mutex);
+			}
+			lado.bloqueos++;
+			lado.bloq_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		}
+	}
 	while (has_request()) {
 		if (served()) continue;
 		const auto t0 = RetardoAb::On() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
@@ -2031,6 +2072,7 @@ bool FlipQueue::Flip(uint32_t micros, bool when_ready) {
 		EXIT("video-out flip queue changed while processing its front request\n");
 	}
 	m_requests.pop_front();
+	if (FlipGpu::Modo() != 0) FlipGpu::NotaSalida(r.id, std::chrono::steady_clock::now()); // (flip-gpu) ms ahorrados
 	Graphics::AntiLag::NoteFlipDepth(static_cast<int>(m_requests.size() + m_cpu_requests.size()));
 	// KYTY_DISPLAYED_WAIT: the buffer now on screen, and this release's floor (Wait).
 	r.cfg->displayed_index = r.index;
