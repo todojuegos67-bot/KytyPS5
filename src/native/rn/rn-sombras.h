@@ -1,0 +1,164 @@
+#pragma once
+// (RENDER-NATIVO F2b, 12-03) KYTY_RN_SOMBRAS=1|2 (APAGADO por defecto; "KYTY_RN_SOMBRAS_AB=1" en una ventana de
+// KYTY_CONVAR_AB lo enciende solo ahi). Las cascadas de sombras del sol GRABADAS EN VULKAN EN EL HILO DEL JUEGO que las
+// graba (el job de 0xa04ed0 de cada "RenderShadowCascade N"), con su propio pool (rn-envio.h), desde la lista nativa
+// de render-nativo.h (F2a: cada draw descrito entero), y ejecutadas por el hilo de render en su sitio del DCB.
+// Necesita KYTY_RENDER_NATIVO (la lista) y KYTY_RN_ENVIO (el envio, modo HIBRIDO).
+//
+//   =1 VERIFICAR: la lista nativa dibuja la cascada en una imagen PROPIA (A[c]) y se compara pixel a pixel con la capa
+//      que dibujo el emulador (compute de dsSombrasNativas, gpu_ds_sombras_cmp.comp). Nada cambia en la imagen del juego.
+//      Al abrirse el ambito (punto de inicio) el hilo de render prepara A[c] con la capa de antes (o el valor de su clear
+//      HTILE pendiente, como DsNatStart); al cerrarse (punto de fin) ejecuta la lista y compara.
+//   =2 SUSTITUIR (experimental): en una cascada que ya dio en =1 >= 99,9 % iguales y 0 pixeles "nativo mas cerca" en 30
+//      comparaciones seguidas, la lista dibuja DIRECTAMENTE en la capa del juego y se SALTA el tramo del DCB [tras el
+//      ultimo paquete que la lista no reproduce (la copia de la vista de la cascada de 0xa00eb0, etiquetas, esperas,
+//      dispatches, desconocidos), fin del ambito): solo si TODOS los draws de ese tramo estan descritos y no hay otro
+//      bloque. Los draws anteriores al tramo los sigue haciendo el PM4 (y no van en la lista). Si algo no cuadra en el momento (otra imagen, clear HTILE pendiente, ...) la lista se
+//      descarta y el tramo se traduce como siempre. Las demas cascadas, como =1.
+//      RIESGO conocido: los registros que el tramo deja en el CP para lo de DETRAS no se aplican (rn-envio). Antes de
+//      usarlo por defecto hay que ver en el log que lo de detras no hereda nada (lineas "heredados" de render-nativo).
+//
+// Ghidra (projelf_par1, 01.007.000): 0xa11220 CascadedShadows -> por cascada 0xa04ed0(flags 0x302) -> 0xa13650 ->
+// 0xa13e60: 0xa00eb0 (vista de la cascada: 0x9131c0 la copia dentro de la DCB al bufer de camara fijo, ctx+0x100 = la
+// vista legible por la CPU), 0xab57d0 x3 (cubos 0/1/3: 0x9142c0 indices, 0x914360 -> 0x1d0b070 DrawIndexOffset), 0xa57af0
+// VirtualGeo, 0xa9c9a0 particulas, 0xab6080 XPR x2. El VS de profundidad (ES 121 dwords, FNV 0x8dfa4189bc0b0195) esta
+// recompilado operacion por operacion en gpu_ds_sombras.vert (notas-sombras-nativas.md §3). Lo que no se describe (XPR,
+// VirtualGeo, particulas, skinning, recorte alfa) queda "omitido": en =1 sale como "emulado mas cerca" (cobertura que
+// falta), nunca como error; en =2 impide sustituir esa instancia.
+#include <atomic>
+#include <cstdint>
+#include <x86intrin.h>
+
+namespace RenderNativo {
+struct Rec;
+}
+
+namespace RnSombras {
+
+// ---- interruptor (rn-sombras.cpp) ----
+[[nodiscard]] int  Modo();   // 0 apagado, 1 verificar, 2 sustituir
+[[nodiscard]] bool Activo(); // modo != 0, ventana A/B incluida, y rn-envio listo
+
+// ---- hilo del juego (los llama render-nativo.h; `cap` = indice de la captura) ----
+void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio);
+void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet);
+void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32_t* tras_raro);
+void OnAbort(uint32_t cap);
+
+// ---- lo que publica el hilo de render para los hilos del juego ----
+struct Vk {
+	std::atomic<uint64_t> pipeline {0}, layout {0}; // (VkPipeline / VkPipelineLayout de gpu_ds_sombras.vert, DsNatInit)
+	std::atomic<uint64_t> a_view[4] {};             // (VERIFICAR: la imagen propia de cada cascada)
+	std::atomic<uint32_t> ancho {0}, alto {0};
+};
+inline Vk g_vk;
+struct Dyn {
+	float    vp[6] {};
+	int32_t  sc[4] {};
+	uint32_t depth_test = 0, depth_write = 0, depth_compare = 0, bias_enable = 0;
+	float    bias_constant = 0, bias_clamp = 0, bias_slope = 0;
+	uint32_t cull = 0, face = 0; // (VkCullModeFlags / VkFrontFace)
+};
+inline Dyn                   g_dyn[4];
+inline std::atomic<uint32_t> g_dyn_seq[4] {};      // (seqlock: impar mientras se escribe; 0 = nunca)
+inline std::atomic<uint32_t> g_dyn_target {0xFFu}; // (cascada cuyos draws estan en curso en el hilo de render)
+inline std::atomic<uint32_t> g_cara[4] {};         // (cull | face << 8 | 1 << 16 si conocido; del punto de fin)
+// renderDraw.cpp: el estado dinamico que el emulador resolvio para un draw de la cascada en curso.
+inline void PublicarDyn(uint32_t c, const float vp[6], const int32_t sc[4], uint32_t dt, uint32_t dw, uint32_t dc,
+                        uint32_t be, float bc, float bcl, float bs) {
+	if (c >= 4) return;
+	auto&          d  = g_dyn[c];
+	const uint32_t s0 = g_dyn_seq[c].load(std::memory_order_relaxed);
+	g_dyn_seq[c].store(s0 | 1u, std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_release);
+	for (int i = 0; i < 6; ++i) d.vp[i] = vp[i];
+	for (int i = 0; i < 4; ++i) d.sc[i] = sc[i];
+	d.depth_test = dt, d.depth_write = dw, d.depth_compare = dc, d.bias_enable = be;
+	d.bias_constant = bc, d.bias_clamp = bcl, d.bias_slope = bs;
+	std::atomic_thread_fence(std::memory_order_release);
+	g_dyn_seq[c].store((s0 | 1u) + 1u, std::memory_order_release);
+}
+[[nodiscard]] inline bool LeerDyn(uint32_t c, Dyn& out) {
+	if (c >= 4) return false;
+	for (int i = 0; i < 4; ++i) {
+		const uint32_t s0 = g_dyn_seq[c].load(std::memory_order_acquire);
+		if (s0 == 0) return false;
+		if ((s0 & 1u) != 0) continue;
+		out = g_dyn[c];
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (g_dyn_seq[c].load(std::memory_order_relaxed) == s0) {
+			const uint32_t cara = g_cara[c].load(std::memory_order_relaxed);
+			if ((cara >> 16u) == 0) return false;
+			out.cull = cara & 0xffu;
+			out.face = (cara >> 8u) & 0xffu;
+			return true;
+		}
+	}
+	return false;
+}
+// SUSTITUIR: la vista de la capa de la imagen del juego de cada cascada (la del ultimo punto de fin) y si esta validada.
+inline std::atomic<uint64_t> g_emu_view[4] {};
+inline std::atomic<bool>     g_proven[4] {};
+
+// ---- puntos y tramos que el hilo de render tiene que acompanar (direccion del paquete -> que es) ----
+enum Tipo : uint32_t { TInicio = 0, TFin = 1, TSustituir = 2 };
+struct Punto {
+	std::atomic<uint64_t> key {0}; // 0 libre, 1 ocupado
+	uint32_t              cascada = 0, tipo = 0, draws = 0;
+	uint64_t              tsc = 0; // (uno que nunca llego -DCB no recorrido- se reutiliza pasado ~1 s)
+};
+constexpr uint32_t PuntosN = 64;
+inline Punto       g_puntos[PuntosN];
+inline std::atomic<uint32_t> g_puntos_n {0};
+[[nodiscard]] inline uint32_t PuntoSlot(uint64_t a) {
+	return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 58u);
+}
+inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, uint32_t draws) {
+	const auto a = reinterpret_cast<uint64_t>(paquete);
+	for (uint32_t k = 0, i = PuntoSlot(a); k < 8; ++k, i = (i + 1) & (PuntosN - 1)) {
+		uint64_t libre = 0;
+		bool     viejo = false;
+		if (!g_puntos[i].key.compare_exchange_strong(libre, 1, std::memory_order_acquire)) {
+			if (libre <= 1 || __rdtsc() - g_puntos[i].tsc < 3000000000ull) continue;
+			if (!g_puntos[i].key.compare_exchange_strong(libre, 1, std::memory_order_acquire)) continue;
+			viejo = true; // (el viejo se pisa: su DCB no se recorrio)
+		}
+		g_puntos[i].cascada = cascada, g_puntos[i].tipo = tipo, g_puntos[i].draws = draws;
+		g_puntos[i].tsc = __rdtsc();
+		if (!viejo) g_puntos_n.fetch_add(1, std::memory_order_relaxed);
+		g_puntos[i].key.store(a, std::memory_order_release);
+		return true;
+	}
+	return false;
+}
+// (hilo de render) El punto de `paquete`; `quitar`: se libera.
+[[nodiscard]] inline bool Mirar(const uint32_t* paquete, bool quitar, uint32_t* cascada, uint32_t* tipo, uint32_t* draws) {
+	if (g_puntos_n.load(std::memory_order_relaxed) == 0) return false;
+	const auto a = reinterpret_cast<uint64_t>(paquete);
+	for (uint32_t k = 0, i = PuntoSlot(a); k < 8; ++k, i = (i + 1) & (PuntosN - 1)) {
+		auto& p = g_puntos[i];
+		if (p.key.load(std::memory_order_acquire) != a) continue;
+		*cascada = p.cascada, *tipo = p.tipo, *draws = p.draws;
+		if (quitar) {
+			g_puntos_n.fetch_sub(1, std::memory_order_relaxed);
+			p.key.store(0, std::memory_order_release);
+		}
+		return true;
+	}
+	return false;
+}
+
+// ---- MALLA-NATIVA: el VkBuffer de un bloque ya preparado (dsSombrasNativas.inc: Buffer::Handle) ----
+[[nodiscard]] uint64_t BufferHandle(void* gpu);
+
+// ---- medida (hilo del juego) ----
+enum Cuenta : uint32_t {
+	CInstancias, CGrabadas, CDraws, COmitidos, CSinMalla, CSinDyn, CSinVk, CSinCamara, CSinLista, CDescartadas,
+	CSustituibles, CTramos, CGrabNs, Cuentas
+};
+inline std::atomic<uint64_t> g_c[4][Cuentas] {};
+inline void Suma(uint32_t c, Cuenta k, uint64_t n = 1) {
+	if (c < 4) g_c[c][k].fetch_add(n, std::memory_order_relaxed);
+}
+
+} // namespace RnSombras

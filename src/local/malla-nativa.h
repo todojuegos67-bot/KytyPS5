@@ -637,6 +637,25 @@ inline void OnCpuRead(uint64_t base) {
 	b.last_read   = std::chrono::steady_clock::now();
 }
 
+// (RENDER-NATIVO F2b, rn-sombras: CUALQUIER hilo, p. ej. el del job del juego que graba su lista) El VkBuffer ya hecho
+// del bloque que contiene [vaddr, vaddr + size), o nullptr. Solo lectura con el candado compartido: ni prepara, ni
+// envuelve, ni firma (eso sigue en el hilo de render, Lookup); un bloque sin VkBuffer, fallido, liberado en RAM o mas
+// corto que el rango: nullptr (el pase no lo dibuja en nativo).
+inline void* LeerListo(uint64_t vaddr, uint64_t size, uint64_t* page_lo) {
+	auto& r = Get();
+	if (r.count.load(std::memory_order_relaxed) == 0 || vaddr < r.lo.load(std::memory_order_relaxed) ||
+	    vaddr >= r.hi.load(std::memory_order_relaxed) || size == 0)
+		return nullptr;
+	std::shared_lock lock(r.mutex);
+	auto             it = r.blocks.upper_bound(vaddr);
+	if (it == r.blocks.begin()) return nullptr;
+	--it;
+	const auto& b = it->second;
+	if (vaddr >= b.end || vaddr + size > b.page_hi || b.failed || b.gpu == nullptr || b.reset_hi != 0) return nullptr;
+	*page_lo = b.page_lo;
+	return b.gpu;
+}
+
 // (hilo de render) El bloque que contiene [vaddr, vaddr + size), con su VkBuffer, o nullptr (camino normal). Nunca crea
 // ni sube nada aqui: `finish(pending, plo, bytes, &mapped, &vram)` solo envuelve lo que el hilo Preparer dejo listo
 // (devuelve nullptr si aun no puede: se reintenta en el siguiente uso, sin coste).

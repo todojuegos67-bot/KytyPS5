@@ -1879,3 +1879,382 @@ void RenderExecutor::DsNatAlfaProbe(CommandBuffer& buffer, const DsNativoSombras
 }
 
 } // namespace Libs::Graphics
+
+// =====================================================================================================================
+// (RENDER-NATIVO F2b, KYTY_RN_SOMBRAS=1|2; native/rn/rn-sombras.h) La parte del HILO DE RENDER de las cascadas de sombras
+// grabadas en el hilo del juego: reutiliza DsNatInit (pipeline de gpu_ds_sombras.vert, compute gpu_ds_sombras_cmp.comp,
+// muestreador) y tiene sus propias imagenes por cascada (A = la nativa, B = copia de la capa del emulador), su anillo de
+// resultados y su linea "[rn-sombras]". graphicsRun.cpp llama a RnSombrasAntes / RnSombrasDespues alrededor de
+// RnEnvio::Enviar del punto o tramo que la cascada asocio.
+// =====================================================================================================================
+#include "native/rn/rn-sombras.h"
+
+namespace Libs::Graphics {
+namespace {
+constexpr uint32_t RnsRing = 32;
+struct RnsState {
+	bool         ready = false, broken = false;
+	vk::Format   format = vk::Format::eUndefined;
+	vk::Extent2D extent {};
+	DsNatImage   a[4], b[4];
+	VkBuffer     res = VK_NULL_HANDLE;
+	VmaAllocation res_mem = nullptr;
+	uint8_t*     res_map = nullptr;
+	struct Pend {
+		uint64_t tick = 0;
+		uint32_t c = 0, draws = 0;
+		uint64_t pixels = 0;
+		bool     busy = false;
+	} pend[RnsRing];
+	uint32_t next = 0;
+	// por cascada: la imagen del juego (aprendida en el punto de fin) y lo de esta instancia
+	ImageId  img[4] {};
+	uint64_t addr[4] {};
+	uint32_t layer[4] {};
+	bool     begun[4] {};
+	// medida
+	uint64_t compared[4] {}, eq[4] {}, total[4] {}, nat_near[4] {}, emu_near[4] {}, draws[4] {};
+	uint32_t max_err[4] {};
+	uint64_t ok_run[4] {}, sustituidas[4] {}, rech[4] {};
+	const char* why[4] {};
+	std::chrono::steady_clock::time_point next_report {};
+};
+RnsState g_rns;
+
+bool RnsInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
+	auto& R = g_rns;
+	if (R.ready) return R.format == format && R.extent == extent;
+	if (R.broken) return false;
+	R.broken = true;
+	if (!DsNatInit(g, format, extent)) return false; // (pipelines de DsNat; sus A/B propias no se usan aqui)
+	for (uint32_t c = 0; c < 4; ++c)
+		if (!DsNatCreateImage(g, R.a[c], format, extent) || !DsNatCreateImage(g, R.b[c], format, extent)) return false;
+	if (!DsNatCreateBuffer(g, VkDeviceSize {RnsRing} * DsNatResultStride,
+	                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, R.res, R.res_mem,
+	                       R.res_map))
+		return false;
+	R.format = format;
+	R.extent = extent;
+	R.ready  = true;
+	R.broken = false;
+	auto& V  = RnSombras::g_vk;
+	V.pipeline.store(reinterpret_cast<uint64_t>(static_cast<VkPipeline>(g_ds_nat.draw_pipeline)), std::memory_order_relaxed);
+	V.layout.store(reinterpret_cast<uint64_t>(static_cast<VkPipelineLayout>(g_ds_nat.draw_layout)), std::memory_order_relaxed);
+	for (uint32_t c = 0; c < 4; ++c)
+		V.a_view[c].store(reinterpret_cast<uint64_t>(static_cast<VkImageView>(R.a[c].view)), std::memory_order_relaxed);
+	V.ancho.store(extent.width, std::memory_order_relaxed);
+	V.alto.store(extent.height, std::memory_order_release);
+	std::printf("[rn-sombras] listo: %ux%u, formato %d, 4 cascadas (A nativa + B copia del emulador)\n", extent.width,
+	            extent.height, static_cast<int>(format));
+	std::fflush(stdout);
+	return true;
+}
+
+void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
+	auto& R = g_rns;
+	if (!R.ready) return;
+	for (auto& p: R.pend) {
+		if (!p.busy || !scheduler.IsFree(p.tick)) continue;
+		const auto i = static_cast<uint32_t>(&p - R.pend);
+		vmaInvalidateAllocation(g.allocator, R.res_mem, VkDeviceSize {i} * DsNatResultStride, DsNatResultStride);
+		uint32_t r[6];
+		std::memcpy(r, R.res_map + uint64_t {i} * DsNatResultStride, sizeof(r));
+		const uint32_t c = p.c & 3u;
+		++R.compared[c];
+		R.eq[c] += r[0];
+		R.total[c] += p.pixels;
+		R.nat_near[c] += r[2];
+		R.emu_near[c] += r[3];
+		R.draws[c] += p.draws;
+		if (r[1] > R.max_err[c]) R.max_err[c] = r[1];
+		// Validada para SUSTITUIR: 30 comparaciones seguidas sin "nativo mas cerca" (error) y >= 99,9 % iguales.
+		const bool ok = r[2] == 0 && uint64_t {r[0]} * 1000u >= p.pixels * 999u;
+		R.ok_run[c]   = ok ? R.ok_run[c] + 1 : 0;
+		if (!ok && RnSombras::g_proven[c].load(std::memory_order_relaxed)) RnSombras::g_proven[c].store(false);
+		if (R.ok_run[c] >= 30 && !RnSombras::g_proven[c].load(std::memory_order_relaxed)) RnSombras::g_proven[c].store(true);
+		p.busy = false;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now < R.next_report) return;
+	R.next_report = now + std::chrono::seconds(10);
+	for (uint32_t c = 0; c < 4; ++c) {
+		using RnSombras::g_c;
+		const auto v = [&](RnSombras::Cuenta k) { return static_cast<unsigned long long>(g_c[c][k].load(std::memory_order_relaxed)); };
+		if (v(RnSombras::CInstancias) == 0 && R.compared[c] == 0) continue;
+		float err = 0;
+		std::memcpy(&err, &R.max_err[c], 4);
+		std::printf("[rn-sombras] cascada %u (acumulado): instancias %llu, listas grabadas en el hilo del juego %llu (%.3f ms de "
+		            "media), draws nativos %llu, omitidos %llu | VERIFICAR comparadas %llu: iguales %.3f %%, nativo mas cerca "
+		            "(ERROR) %llu px, emulado mas cerca (cobertura que falta) %llu px, error max %g | validada %s | "
+		            "SUSTITUIDAS %llu (tramos asociados %llu, rechazadas aqui %llu%s%s) | descartadas %llu: sin_malla %llu "
+		            "sin_estado_dinamico %llu sin_vulkan %llu sin_camara %llu sin_lista %llu\n",
+		            c, v(RnSombras::CInstancias), v(RnSombras::CGrabadas),
+		            v(RnSombras::CGrabadas) ? double(v(RnSombras::CGrabNs)) / 1e6 / double(v(RnSombras::CGrabadas)) : 0.0,
+		            v(RnSombras::CDraws), v(RnSombras::COmitidos), static_cast<unsigned long long>(R.compared[c]),
+		            R.total[c] ? 100.0 * double(R.eq[c]) / double(R.total[c]) : 0.0,
+		            static_cast<unsigned long long>(R.nat_near[c]), static_cast<unsigned long long>(R.emu_near[c]), double(err),
+		            RnSombras::g_proven[c].load(std::memory_order_relaxed) ? "SI" : "no",
+		            static_cast<unsigned long long>(R.sustituidas[c]), v(RnSombras::CTramos),
+		            static_cast<unsigned long long>(R.rech[c]), R.why[c] != nullptr ? ", ultimo motivo: " : "",
+		            R.why[c] != nullptr ? R.why[c] : "", v(RnSombras::CDescartadas), v(RnSombras::CSinMalla),
+		            v(RnSombras::CSinDyn), v(RnSombras::CSinVk), v(RnSombras::CSinCamara), v(RnSombras::CSinLista));
+	}
+	std::fflush(stdout);
+}
+} // namespace
+
+// Antes de ejecutar la lista del punto / tramo de `packet`. false: no se puede ahora (la lista se descarta y el PM4 se
+// traduce como siempre).
+bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packet) {
+	uint32_t c = 0, tipo = 0, draws = 0;
+	if (!RnSombras::Mirar(packet, false, &c, &tipo, &draws)) return true; // (no es nuestro: otro pase)
+	auto& R = g_rns;
+	c &= 3u;
+	const auto no = [&](const char* why) {
+		uint32_t cc = 0, tt = 0, dd = 0;
+		(void)RnSombras::Mirar(packet, true, &cc, &tt, &dd);
+		++R.rech[c];
+		R.why[c] = why;
+		return false;
+	};
+	const auto& regs = buffer.GetRegisters();
+	if (tipo == RnSombras::TFin) {
+		// (la imagen de la cascada: la del ultimo draw de profundidad, si es la de los registros)
+		const uint64_t z = regs.GetDepthRenderTarget().z_write_base_addr;
+		if (m_ds_last_depth_id && m_ds_last_depth_addr == z) {
+			R.img[c]   = m_ds_last_depth_id;
+			R.addr[c]  = z;
+			R.layer[c] = regs.GetDepthDepthView().slice_start;
+		}
+		const auto& mc = regs.GetModeControl();
+		const uint32_t cull = (mc.cull_front ? uint32_t {VK_CULL_MODE_FRONT_BIT} : 0u) | (mc.cull_back ? uint32_t {VK_CULL_MODE_BACK_BIT} : 0u);
+		const uint32_t face = mc.face ? uint32_t {VK_FRONT_FACE_CLOCKWISE} : uint32_t {VK_FRONT_FACE_COUNTER_CLOCKWISE};
+		RnSombras::g_cara[c].store(cull | face << 8u | 1u << 16u, std::memory_order_relaxed);
+		RnSombras::g_dyn_target.store(0xFFu, std::memory_order_relaxed);
+		if (!R.begun[c]) return no("sin punto de inicio en esta instancia");
+		return true;
+	}
+	if (tipo == RnSombras::TSustituir) {
+		if (buffer.IsInvalid() || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active() ||
+		    SkipShader::g_any.load(std::memory_order_relaxed))
+			return no("no se puede ahora (especulacion, captura o buffer)");
+		auto&    cache = m_context.GetTextureCache();
+		uint64_t meta_address = 0;
+		bool     meta_htile   = false;
+		{
+			std::scoped_lock meta_lock {cache.DsNatLock()};
+			if (const auto* im = cache.TryGetImage(R.img[c]); im != nullptr) {
+				meta_htile   = im->info.metadata.kind == ImageMetadataKind::Htile;
+				meta_address = im->info.metadata.range.address;
+			}
+		}
+		uint32_t fill = 0;
+		bool     known = false;
+		if (meta_htile && cache.IsMetaCleared(meta_address, R.layer[c], &fill, &known))
+			return no("clear HTILE pendiente en la capa (lo aplica el draw del juego)");
+		m_context.GetCommandScheduler().PopPendingOperations();
+		Envio1::NoteDispatch();
+		std::optional<Envio1::Scope> envio1_lock(std::in_place, Envio1::Lock);
+		RenderLockGuard              lock(m_context.GetMutex());
+		envio1_lock.reset();
+		std::scoped_lock cache_lock {cache.DsNatLock()};
+		auto*            image = cache.TryGetImage(R.img[c]);
+		if (image == nullptr || image->backing.image == nullptr || image->backing.sparse != nullptr ||
+		    !image->Overlaps(R.addr[c], 1) || R.layer[c] >= image->backing.layers)
+			return no("la imagen de la cascada ya no esta");
+		ImageViewInfo vi {};
+		vi.format      = image->backing.format;
+		vi.type        = vk::ImageViewType::e2D;
+		vi.aspect      = vk::ImageAspectFlagBits::eDepth;
+		vi.base_layer  = R.layer[c];
+		vi.layer_count = 1;
+		vi.usage       = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+		const vk::ImageView view = image->FindView(vi);
+		if (!view || reinterpret_cast<uint64_t>(static_cast<VkImageView>(view)) != RnSombras::g_emu_view[c].load(std::memory_order_relaxed))
+			return no("la vista de la capa no es la grabada");
+		buffer.EndRendering();
+		buffer.InvalidateGraphicsState();
+		ImageSubresourceRange range {};
+		range.base_level  = 0;
+		range.level_count = 1;
+		range.base_layer  = R.layer[c];
+		range.layer_count = 1;
+		image->Transit(vk::ImageLayout::eDepthAttachmentOptimal,
+		               vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite, range,
+		               buffer.Handle());
+		return true;
+	}
+	return true; // (inicio: la lista es vacia; el trabajo va en RnSombrasDespues)
+}
+
+// Despues de ejecutar la lista del punto / tramo de `packet` (en su sitio del DCB).
+void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* packet) {
+	uint32_t c = 0, tipo = 0, draws = 0;
+	if (!RnSombras::Mirar(packet, true, &c, &tipo, &draws)) return;
+	auto& R = g_rns;
+	c &= 3u;
+	RnsPoll(m_context.GetCommandScheduler(), m_context.GetGraphics());
+	if (tipo == RnSombras::TSustituir) {
+		++R.sustituidas[c];
+		R.draws[c] += draws;
+		return; // (la imagen queda en DepthAttachment con su seguimiento del emulador: el siguiente uso hace su Transit)
+	}
+	if (buffer.IsInvalid() || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active() ||
+	    SkipShader::g_any.load(std::memory_order_relaxed)) {
+		R.begun[c] = false;
+		return;
+	}
+	if (tipo == RnSombras::TInicio) {
+		R.begun[c] = false;
+		if (!R.img[c]) return; // (la imagen se aprende en el primer punto de fin)
+		auto&    cache = m_context.GetTextureCache();
+		uint64_t meta_address = 0;
+		bool     meta_htile   = false;
+		{
+			std::scoped_lock meta_lock {cache.DsNatLock()};
+			if (const auto* im = cache.TryGetImage(R.img[c]); im != nullptr) {
+				meta_htile   = im->info.metadata.kind == ImageMetadataKind::Htile;
+				meta_address = im->info.metadata.range.address;
+			}
+		}
+		uint32_t         fill    = 0;
+		bool             known   = false;
+		const bool       cleared = meta_htile && cache.IsMetaCleared(meta_address, R.layer[c], &fill, &known);
+		m_context.GetCommandScheduler().PopPendingOperations();
+		Envio1::NoteDispatch();
+		std::optional<Envio1::Scope> envio1_lock(std::in_place, Envio1::Lock);
+		RenderLockGuard              lock(m_context.GetMutex());
+		envio1_lock.reset();
+		std::scoped_lock cache_lock {cache.DsNatLock()};
+		auto*            image = cache.TryGetImage(R.img[c]);
+		if (image == nullptr || image->backing.image == nullptr || image->backing.sparse != nullptr ||
+		    !image->Overlaps(R.addr[c], 1) || !image->info.IsDepth() || image->info.samples != 1 ||
+		    R.layer[c] >= image->backing.layers || image->backing.format != vk::Format::eD32Sfloat) {
+			R.img[c] = {};
+			return;
+		}
+		const vk::Extent2D extent {image->backing.extent.width, image->backing.extent.height};
+		if (!RnsInit(m_context.GetGraphics(), image->backing.format, extent)) return;
+		buffer.EndRendering();
+		buffer.InvalidateGraphicsState();
+		const vk::CommandBuffer command = buffer.Handle();
+		if (cleared && (!known || htile_fill_clears_depth(fill) ||
+		                htile_fill_depth_uniform(fill, image->info.metadata.stencil_compressed))) {
+			DsNatBarrier(command, R.a[c], vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eAllCommands,
+			             vk::AccessFlagBits2::eMemoryRead, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
+			const bool sc      = image->info.metadata.stencil_compressed;
+			const bool uniform = known && !htile_fill_clears_depth(fill) && htile_fill_depth_uniform(fill, sc);
+			const vk::ClearDepthStencilValue value {uniform ? htile_fill_depth_value(fill, sc) : buffer.GetRegisters().GetDepthClearValue(), 0};
+			const vk::ImageSubresourceRange  range {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1};
+			command.clearDepthStencilImage(vk::Image(R.a[c].image), vk::ImageLayout::eTransferDstOptimal, &value, 1, &range);
+		} else {
+			DsNatCopyLayer(command, image, R.layer[c], R.a[c], false); // (la capa del emulador, antes de la cascada)
+		}
+		DsNatBarrier(command, R.a[c], vk::ImageLayout::eDepthAttachmentOptimal, vk::PipelineStageFlagBits2::eTransfer,
+		             vk::AccessFlagBits2::eTransferWrite,
+		             vk::PipelineStageFlagBits2::eEarlyFragmentTests | vk::PipelineStageFlagBits2::eLateFragmentTests,
+		             vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite);
+		R.begun[c] = true;
+		RnSombras::g_dyn_target.store(c, std::memory_order_relaxed); // (renderDraw publica el estado de sus draws)
+		return;
+	}
+	// TFin: la lista ya dibujo en A[c]; B[c] = la capa del emulador ahora; comparar.
+	R.begun[c] = false;
+	if (!R.ready || !R.img[c]) return;
+	const uint32_t slot = R.next % RnsRing;
+	if (R.pend[slot].busy) {
+		++R.rech[c];
+		R.why[c] = "anillo de resultados lleno";
+		return;
+	}
+	auto& cache = m_context.GetTextureCache();
+	m_context.GetCommandScheduler().PopPendingOperations();
+	Envio1::NoteDispatch();
+	std::optional<Envio1::Scope> envio1_lock(std::in_place, Envio1::Lock);
+	RenderLockGuard              lock(m_context.GetMutex());
+	envio1_lock.reset();
+	std::scoped_lock cache_lock {cache.DsNatLock()};
+	auto*            image = cache.TryGetImage(R.img[c]);
+	if (image == nullptr || image->backing.image == nullptr || image->backing.sparse != nullptr ||
+	    !image->Overlaps(R.addr[c], 1) || R.layer[c] >= image->backing.layers)
+		return;
+	if (RnSombras::Modo() == 2) { // (SUSTITUIR: la vista de la capa para las listas de los proximos fotogramas)
+		ImageViewInfo vi {};
+		vi.format      = image->backing.format;
+		vi.type        = vk::ImageViewType::e2D;
+		vi.aspect      = vk::ImageAspectFlagBits::eDepth;
+		vi.base_layer  = R.layer[c];
+		vi.layer_count = 1;
+		vi.usage       = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+		const vk::ImageView view = image->FindView(vi);
+		RnSombras::g_emu_view[c].store(view ? reinterpret_cast<uint64_t>(static_cast<VkImageView>(view)) : 0,
+		                               std::memory_order_release);
+	}
+	buffer.EndRendering();
+	buffer.InvalidateGraphicsState();
+	const vk::CommandBuffer command = buffer.Handle();
+	DsNatBarrier(command, R.a[c], vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eLateFragmentTests,
+	             vk::AccessFlagBits2::eDepthStencilAttachmentWrite, vk::PipelineStageFlagBits2::eComputeShader,
+	             vk::AccessFlagBits2::eShaderRead);
+	DsNatCopyLayer(command, image, R.layer[c], R.b[c], false);
+	DsNatBarrier(command, R.b[c], vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eTransfer,
+	             vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+	const VkDeviceSize at = VkDeviceSize {slot} * DsNatResultStride;
+	command.fillBuffer(vk::Buffer(R.res), at, DsNatResultStride, 0);
+	vk::MemoryBarrier2 fill {};
+	fill.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	fill.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	fill.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+	fill.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+	vk::DependencyInfo dependency {};
+	dependency.memoryBarrierCount = 1;
+	dependency.pMemoryBarriers    = &fill;
+	command.pipelineBarrier2(dependency);
+	auto&                          s = g_ds_nat;
+	const vk::DescriptorImageInfo  native {s.sampler, R.a[c].view, vk::ImageLayout::eShaderReadOnlyOptimal};
+	const vk::DescriptorImageInfo  emulated {s.sampler, R.b[c].view, vk::ImageLayout::eShaderReadOnlyOptimal};
+	const vk::DescriptorBufferInfo result {vk::Buffer(R.res), at, DsNatResultStride};
+	std::array<vk::WriteDescriptorSet, 3> writes {};
+	writes[0].dstBinding      = 0;
+	writes[0].descriptorCount = 1;
+	writes[0].descriptorType  = vk::DescriptorType::eCombinedImageSampler;
+	writes[0].pImageInfo      = &native;
+	writes[1].dstBinding      = 1;
+	writes[1].descriptorCount = 1;
+	writes[1].descriptorType  = vk::DescriptorType::eCombinedImageSampler;
+	writes[1].pImageInfo      = &emulated;
+	writes[2].dstBinding      = 2;
+	writes[2].descriptorCount = 1;
+	writes[2].descriptorType  = vk::DescriptorType::eStorageBuffer;
+	writes[2].pBufferInfo     = &result;
+	RnSombras::Dyn d {};
+	const bool     less = RnSombras::LeerDyn(c, d) && (d.depth_compare == VK_COMPARE_OP_LESS || d.depth_compare == VK_COMPARE_OP_LESS_OR_EQUAL);
+	const uint32_t size[4] {R.extent.width, R.extent.height, less ? 1u : 0u, 0u};
+	command.bindPipeline(vk::PipelineBindPoint::eCompute, s.cmp_pipeline);
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, s.cmp_layout, 0, static_cast<uint32_t>(writes.size()),
+	                             writes.data());
+	command.pushConstants(s.cmp_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(size), size);
+	command.dispatch((R.extent.width + 15u) / 16u, (R.extent.height + 15u) / 16u, 1);
+	vk::MemoryBarrier2 host {};
+	host.srcStageMask          = vk::PipelineStageFlagBits2::eComputeShader;
+	host.srcAccessMask         = vk::AccessFlagBits2::eShaderWrite;
+	host.dstStageMask          = vk::PipelineStageFlagBits2::eHost;
+	host.dstAccessMask         = vk::AccessFlagBits2::eHostRead;
+	dependency.pMemoryBarriers = &host;
+	command.pipelineBarrier2(dependency);
+	auto& p  = R.pend[slot];
+	p.tick   = m_context.GetCommandScheduler().CurrentTick();
+	p.c      = c;
+	p.draws  = draws;
+	p.pixels = uint64_t {R.extent.width} * R.extent.height;
+	p.busy   = true;
+	++R.next;
+}
+
+} // namespace Libs::Graphics
+
+// (rn-sombras.cpp, hilo del juego) El VkBuffer de un bloque de MALLA-NATIVA ya hecho (Libs::Graphics::Buffer).
+uint64_t RnSombras::BufferHandle(void* gpu) {
+	return gpu == nullptr ? 0
+	                      : reinterpret_cast<uint64_t>(static_cast<VkBuffer>(static_cast<Libs::Graphics::Buffer*>(gpu)->Handle()));
+}

@@ -279,6 +279,10 @@ public:
 	void DsNatAlfaProbe(CommandBuffer& buffer, const DsNativoSombras::NatSlot& slot); // (ALFA-a: resolver T#/S#, contar)
 	[[nodiscard]] bool DsNatBeforeDraw(CommandBuffer& buffer, uint64_t index_addr, uint32_t index_count);
 	[[nodiscard]] bool DsNatWants() const noexcept; // (un cubo de sombras marcado en curso: ProcessPm4 llama a DsNatBeforeDraw)
+	// (RENDER-NATIVO F2b, KYTY_RN_SOMBRAS; dsSombrasNativas.inc) Alrededor de RnEnvio::Enviar de un punto / tramo de una
+	// cascada de sombras grabada en el hilo del juego. Antes: false = no se puede ahora (descartar la lista, PM4 normal).
+	[[nodiscard]] bool RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packet);
+	void               RnSombrasDespues(CommandBuffer& buffer, const uint32_t* packet);
 	// (B1) La imagen de profundidad del ultimo draw (ResolveRenderDepthTarget: la misma busqueda del draw) y su direccion.
 	ImageId  m_ds_last_depth_id {};
 	uint64_t m_ds_last_depth_addr = 0;

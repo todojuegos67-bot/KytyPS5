@@ -1084,9 +1084,11 @@ inline std::atomic<uint32_t> g_tramos_n {0};
 
 // (Hilo del juego, tras Cerrar) La lista `l` sustituye al tramo de `dw` palabras que empieza en `inicio` (en su DCB,
 // contiguo en un bloque). false: no cabe en el registro (la lista se descarta; el tramo se traduce como siempre).
+// (F2b) dw == 0: un PUNTO: la lista se ejecuta justo antes del paquete `inicio` y ese paquete se traduce despues como
+// siempre (no se salta nada: para listas que ANADEN trabajo, p. ej. la verificacion de las sombras nativas).
 inline bool AsociarTramo(Lista* l, const uint32_t* inicio, uint32_t dw) {
 	if (l == nullptr) return false;
-	if (inicio == nullptr || dw == 0 || !Hibrido()) {
+	if (inicio == nullptr || !Hibrido()) {
 		Descartar(l);
 		return false;
 	}
@@ -1098,7 +1100,7 @@ inline bool AsociarTramo(Lista* l, const uint32_t* inicio, uint32_t dw) {
 		t.l      = l;
 		t.dw     = dw;
 		t.w0     = inicio[0];
-		t.wfin   = inicio[dw - 1];
+		t.wfin   = inicio[dw != 0 ? dw - 1 : 0];
 		t.fot    = g_fot.load(std::memory_order_relaxed);
 		g_tramos_n.fetch_add(1, std::memory_order_relaxed);
 		t.clave.store(a, std::memory_order_release);
@@ -1108,6 +1110,8 @@ inline bool AsociarTramo(Lista* l, const uint32_t* inicio, uint32_t dw) {
 	Descartar(l);
 	return false;
 }
+// Un punto (dw = 0): ver AsociarTramo.
+inline bool AsociarPunto(Lista* l, const uint32_t* paquete) { return AsociarTramo(l, paquete, 0); }
 // (Hilo de render, en cada paquete mientras haya tramos: una carga relajada si no) La lista del tramo que empieza en
 // `paquete`, con `quedan` palabras en su bloque; nulo: ninguno (o no vale: se descarta y se traduce como siempre).
 [[nodiscard]] inline Lista* TomarTramo(const uint32_t* paquete, uint32_t quedan, uint32_t* dw_out) {
@@ -1120,7 +1124,7 @@ inline bool AsociarTramo(Lista* l, const uint32_t* inicio, uint32_t dw) {
 		if (!t.clave.compare_exchange_strong(c, 1, std::memory_order_acquire)) continue;
 		Lista*         l    = t.l;
 		const uint32_t dw   = t.dw;
-		const bool     vale = dw <= quedan && paquete[0] == t.w0 && paquete[dw - 1] == t.wfin;
+		const bool     vale = dw <= quedan && quedan != 0 && paquete[0] == t.w0 && paquete[dw != 0 ? dw - 1 : 0] == t.wfin;
 		t.l                 = nullptr;
 		g_tramos_n.fetch_sub(1, std::memory_order_relaxed);
 		t.clave.store(0, std::memory_order_release);
