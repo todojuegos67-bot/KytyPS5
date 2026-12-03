@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "speculation-state.h"
 
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <algorithm>
@@ -307,6 +308,9 @@ private:
 	// queue; the frame of the last report.
 	uint64_t m_kept_ns = 0, m_lost_ns = 0, m_commit_ns = 0, m_hole_ns = 0, m_queue_ns = 0, m_report_frame = 0;
 	uint64_t m_prepare_ns = 0, m_submit_ns = 0, m_after_ns = 0, m_chunks_committed = 0; // (spec5: the report's split)
+	// (par-render etapa 2, medida) Before() by step: lock, written ranges, read ranges, BDA, texture invalidation, images.
+	static constexpr size_t           PrepParts = 6;
+	std::array<uint64_t, PrepParts> m_prep_parts {}, m_prep_items {};
 	std::mutex m_mutex;
 	bool       m_quit  = false;
 	uint64_t   m_clock = 0; // (under m_mutex) orders translations beginning and results retired

@@ -1119,15 +1119,26 @@ void Speculation::Before(Result& result, size_t index) {
 	const auto& segment   = state.closed[index];
 	const auto  from      = index == 0 ? Spec::Counts {} : state.closed[index - 1].end;
 	const auto& to        = segment.end;
+	// (par-render etapa 2, medida) Each step of the preparation timed apart ([par-prep] line in the report): what of it
+	// could leave the GPU thread is decided with these numbers (docs/PARALLEL-TRANSLATION.md section 10).
+	uint64_t   prep_t = NowNs();
+	const auto step   = [&](size_t part, uint64_t items) {
+		const auto now = NowNs();
+		m_prep_parts[part] += now - prep_t;
+		m_prep_items[part] += items;
+		prep_t = now;
+	};
 	BdaDirtyRegions::Publish();
 	// In the scheduler's command buffer (submitted before the segment's): the ranges it writes obtained written
 	// (their CPU-dirty pages uploaded, then GPU-owned), those it reads made current, its BDA reads prepared, and each
 	// image where the work found it.
 	RenderLockGuard lock(m_renderer.GetMutex());
+	step(0, 1);
 	for (size_t i = from.written; i < to.written; ++i) {
 		const auto& range = state.written[i];
 		(void)buffers.ObtainBuffer(range.begin, range.end - range.begin, true);
 	}
+	step(1, to.written - from.written);
 	for (size_t i = from.current; i < to.current; ++i) {
 		const auto& range = state.current[i];
 		buffers.EnsureBufferContents(range.begin, range.end - range.begin);
@@ -1140,6 +1151,7 @@ void Speculation::Before(Result& result, size_t index) {
 				buffers.EnsureBufferContents(written.address, written.size);
 			});
 		}
+	step(2, to.current - from.current);
 	if (segment.bda_all) {
 		resources.PrepareBda();
 	} else {
@@ -1148,14 +1160,17 @@ void Speculation::Before(Result& result, size_t index) {
 			if (!resources.PrepareBdaReadRanges(ranges)) resources.PrepareBda();
 		}
 	}
+	step(3, segment.bda_all ? 1 : to.bda - from.bda);
 	for (size_t i = from.invalidated; i < to.invalidated; ++i) {
 		const auto& range = state.invalidated[i];
 		textures.InvalidateMemoryFromGPU(range.begin, range.end - range.begin, "speculation");
 	}
+	step(4, to.invalidated - from.invalidated);
 	for (const auto& use: segment.images) {
 		EXIT_IF(use.image->serial != use.serial); // (nothing released images since: Epochs)
 		use.image->RestoreState(use.found, use.found_subresources, scheduler.Current().Handle());
 	}
+	step(5, segment.images.size());
 }
 
 void Speculation::After(Result& result, size_t index) {
@@ -1309,6 +1324,18 @@ void Speculation::Report() {
 	            ms(m_queue_ns > m_commit_ns + m_wait_ns ? m_queue_ns - m_commit_ns - m_wait_ns : 0),
 	            ms(m_kept_ns + m_lost_ns), ms(m_kept_ns), ms(m_lost_ns), static_cast<double>(m_chunks_committed) / frames,
 	            ChunkWorkSize());
+	// (par-render etapa 2, medida) The preparation by step, per frame: ms and items (ranges / images).
+	{
+		static constexpr const char* names[PrepParts] = {"cerrojo", "escritos(ObtainBuffer)", "leidos(EnsureBufferContents)",
+		                                                 "BDA", "invalidar-tex", "imagenes(RestoreState)"};
+		std::printf("[par-prep] preparar por paso, por fotograma:");
+		for (size_t i = 0; i < PrepParts; ++i)
+			std::printf(" %s %.3f ms (%.1f)", names[i], ms(m_prep_parts[i]),
+			            static_cast<double>(m_prep_items[i]) / frames);
+		std::printf("\n");
+		m_prep_parts.fill(0);
+		m_prep_items.fill(0);
+	}
 	m_prepare_ns = m_submit_ns = m_after_ns = m_chunks_committed = 0;
 	m_waits_for_ahead = m_ahead_misses = 0;
 	m_blind = m_stopped = m_blind_stopped = 0;
