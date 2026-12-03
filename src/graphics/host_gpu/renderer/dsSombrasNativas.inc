@@ -2106,7 +2106,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		float err = 0;
 		std::memcpy(&err, &R.max_err[c], 4);
 		std::printf("[rn-sombras] cascada %u (acumulado): instancias %llu, listas grabadas en el hilo del juego %llu (grabar al "
-		            "cerrar %.3f ms de media; el ambito del juego abierto %.3f ms de media; abandonadas por el tope %llu)%s, pixel "
+		            "cerrar %.3f ms de media; el ambito del juego abierto %.3f ms de media; abandonadas por el tope %llu; por partes en ms/instancia: antes de los draws %.3f, mallas %.3f, comandos %.3f)%s, pixel "
 		            "central ultima comparacion A %g B %g, draws nativos %llu, omitidos %llu | VERIFICAR comparadas %llu: iguales %.3f %%, nativo mas cerca "
 		            "(ERROR) %llu px, emulado mas cerca (cobertura que falta) %llu px, error max %g | validada %s | "
 		            "SUSTITUIDAS %llu (tramos asociados %llu, rechazadas aqui %llu%s%s) | descartadas %llu: sin_malla %llu "
@@ -2116,7 +2116,11 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            c, v(RnSombras::CInstancias), v(RnSombras::CGrabadas),
 		            v(RnSombras::CInstancias) ? double(v(RnSombras::CGrabNs)) / 1e6 / double(v(RnSombras::CInstancias)) : 0.0,
 		            v(RnSombras::CInstancias) ? double(v(RnSombras::CAmbitoNs)) / 1e6 / double(v(RnSombras::CInstancias)) : 0.0,
-		            v(RnSombras::CTarde), RnSombras::g_apagada[c].load(std::memory_order_relaxed) ? " APAGADA (imagen distinta)" : "",
+		            v(RnSombras::CTarde),
+		            v(RnSombras::CInstancias) ? double(v(RnSombras::CNsAntes)) / 1e6 / double(v(RnSombras::CInstancias)) : 0.0,
+		            v(RnSombras::CInstancias) ? double(v(RnSombras::CNsMallas)) / 1e6 / double(v(RnSombras::CInstancias)) : 0.0,
+		            v(RnSombras::CInstancias) ? double(v(RnSombras::CNsGrabar)) / 1e6 / double(v(RnSombras::CInstancias)) : 0.0,
+		            RnSombras::g_apagada[c].load(std::memory_order_relaxed) ? " APAGADA (imagen distinta)" : "",
 		            double(R.muestra_a[c]), double(R.muestra_b[c]),
 		            v(RnSombras::CDraws), v(RnSombras::COmitidos), static_cast<unsigned long long>(R.compared[c]),
 		            R.total[c] ? 100.0 * double(R.eq[c]) / double(R.total[c]) : 0.0,

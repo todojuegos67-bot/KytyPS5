@@ -223,6 +223,7 @@ enum Cuenta : uint32_t {
 	CTarde,       // (12-03) listas abandonadas: grabarlas pasaba del tope (KYTY_RN_SOMBRAS_TOPE_US, 1000 us)
 	CAmbitoNs,    // (12-03) apertura -> cierre del ambito (el trabajo del propio juego; CGrabNs es solo lo nuestro al cerrar)
 	CApagadas,    // (12-03) instancias no grabadas: su cascada esta apagada (imagen distinta)
+	CNsAntes, CNsMallas, CNsGrabar, // (12-03) grabar al cerrar por partes (ns): hasta el 1er draw, mallas, comandos
 	Cuentas
 };
 inline std::atomic<uint64_t> g_c[4][Cuentas] {};

@@ -309,7 +309,18 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		const char* v = std::getenv("KYTY_RN_SOMBRAS_TOPE_US");
 		return (v != nullptr ? std::strtoull(v, nullptr, 10) : 1000ull) * 1000ull;
 	}();
-	const auto tarde = [&] { return RnEnvio::AhoraNs() - t_cierre > tope_ns; };
+	// (12-03, log 20261203-211711-683: abandonadas 2575 de 2577 -> sin comparaciones ni diagnostico) 1 de cada 32 instancias
+	// por cascada se graba SIN tope (para VERIFICAR y [rn-sombras-diag]).
+	static std::atomic<uint32_t> n_inst[4] {};
+	const bool sin_tope = (n_inst[c].fetch_add(1, std::memory_order_relaxed) & 31u) == 0;
+	const auto tarde = [&] { return !sin_tope && RnEnvio::AhoraNs() - t_cierre > tope_ns; };
+	// Medida por partes (ns): antes de los draws, mallas (Lee + anillo), grabar, cerrar/asociar.
+	uint64_t t_parte = t_cierre;
+	const auto parte = [&](Cuenta k) {
+		const uint64_t a = RnEnvio::AhoraNs();
+		Suma(c, k, a - t_parte);
+		t_parte = a;
+	};
 	struct Medida {
 		uint32_t c;
 		uint64_t t;
@@ -390,7 +401,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 				return true;
 			}
 		const uint32_t isz = dr.index32 != 0 ? 4u : 2u;
-		if (dr.icount == 0 || dr.icount > (1u << 20u)) return false;
+		if (dr.icount == 0 || dr.icount > (1u << 16u)) return false; // (12-03: mas de 64 K indices por draw: no se sube)
 		const uint64_t ibytes = uint64_t {dr.icount} * isz;
 		const RnEnvio::Subida si = RnEnvio::Subir(l, ibytes, 16);
 		if (si.cpu == nullptr || !RenderNativo::Lee(dr.ibase + uint64_t {dr.istart} * isz, si.cpu, ibytes)) return false;
@@ -442,7 +453,11 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	uint32_t            sin_tex = 0;
 	for (size_t k = 0; k < e.dibujos.size(); ++k) {
 		const auto& dr = e.dibujos[k];
-		if ((k & 15u) == 0 && tarde()) return descartar(CTarde);
+		if (k == 0) parte(CNsAntes);
+		if (tarde()) {
+			parte(CNsMallas);
+			return descartar(CTarde);
+		}
 		if (dr.vs == 1 && pipe_i == VK_NULL_HANDLE) { // (sin el pipeline de los VS instanciados)
 			enl[k] = {};
 			continue;
@@ -499,6 +514,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	if (cam.cpu == nullptr) return descartar(CSinVk);
 	// (lectura segura del backing, como la descripcion: la vista de la cascada la escribio la CPU del juego)
 	if (!RenderNativo::Lee(e.cam, cam.cpu, 0x720)) return descartar(CSinCamara);
+	parte(CNsMallas);
 	if (tarde()) return descartar(CTarde);
 	Diagnostico(c, e, cam.cpu, enl.data(), d);
 	const auto&     D  = RnEnvio::Vk();
@@ -592,6 +608,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	}
 	Suma(c, CFrag, con_ps);
 	D.vkCmdEndRendering(cb);
+	parte(CNsGrabar);
 	RnEnvio::Cerrar(l);
 	Suma(c, CDraws, hechos);
 	Suma(c, COmitidos, e.omitidos + (e.dibujos.size() - listos));
