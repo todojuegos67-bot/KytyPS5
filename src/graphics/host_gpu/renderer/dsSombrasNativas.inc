@@ -1999,7 +1999,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            "media), draws nativos %llu, omitidos %llu | VERIFICAR comparadas %llu: iguales %.3f %%, nativo mas cerca "
 		            "(ERROR) %llu px, emulado mas cerca (cobertura que falta) %llu px, error max %g | validada %s | "
 		            "SUSTITUIDAS %llu (tramos asociados %llu, rechazadas aqui %llu%s%s) | descartadas %llu: sin_malla %llu "
-		            "sin_estado_dinamico %llu sin_vulkan %llu sin_camara %llu sin_lista %llu\n",
+		            "sin_estado_dinamico %llu sin_vulkan %llu sin_camara %llu sin_lista %llu | mallas subidas al anillo %llu "
+		            "(%.1f MB)\n",
 		            c, v(RnSombras::CInstancias), v(RnSombras::CGrabadas),
 		            v(RnSombras::CGrabadas) ? double(v(RnSombras::CGrabNs)) / 1e6 / double(v(RnSombras::CGrabadas)) : 0.0,
 		            v(RnSombras::CDraws), v(RnSombras::COmitidos), static_cast<unsigned long long>(R.compared[c]),
@@ -2009,7 +2010,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            static_cast<unsigned long long>(R.sustituidas[c]), v(RnSombras::CTramos),
 		            static_cast<unsigned long long>(R.rech[c]), R.why[c] != nullptr ? ", ultimo motivo: " : "",
 		            R.why[c] != nullptr ? R.why[c] : "", v(RnSombras::CDescartadas), v(RnSombras::CSinMalla),
-		            v(RnSombras::CSinDyn), v(RnSombras::CSinVk), v(RnSombras::CSinCamara), v(RnSombras::CSinLista));
+		            v(RnSombras::CSinDyn), v(RnSombras::CSinVk), v(RnSombras::CSinCamara), v(RnSombras::CSinLista),
+		            v(RnSombras::CSubidas), double(v(RnSombras::CSubidaBytes)) / 1e6);
 	}
 	std::fflush(stdout);
 }

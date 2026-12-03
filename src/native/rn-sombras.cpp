@@ -199,6 +199,48 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	struct Enlace {
 		VkBuffer     vb, ib;
 		VkDeviceSize vo, io;
+		int32_t      voff  = 0; // (subida: vertexOffset = -indice minimo)
+		uint32_t     first = 0; // (primer indice: istart con MALLA-NATIVA, 0 con la subida)
+	};
+	// (12-03, log 20261203-193606-127: sin_malla 43570, listas grabadas 0) MALLA-NATIVA solo tiene VkBuffer de los bloques
+	// que el hilo de render ya envolvio (y nada si esta apagada). Lo que no tenga: los indices del draw y SOLO los vertices
+	// que usan ([min, max] de sus indices) se copian de la memoria del juego (Lee: copia del backing) al anillo de subida de
+	// este hilo (rn-envio), una vez por malla y lista; el draw usa vertexOffset = -min. Lo que no quepa: omitido.
+	struct Subido {
+		uint64_t     vbase, ibase;
+		uint32_t     istart, icount;
+		VkBuffer     buf;
+		VkDeviceSize vo, io;
+		int32_t      voff;
+	};
+	std::vector<Subido> subidos;
+	const auto subir = [&](const Dibujo& dr, Enlace& en) -> bool {
+		for (const auto& u: subidos)
+			if (u.vbase == dr.vbase && u.ibase == dr.ibase && u.istart == dr.istart && u.icount == dr.icount) {
+				en = {u.buf, u.buf, u.vo, u.io, u.voff, 0};
+				return true;
+			}
+		const uint32_t isz = dr.index32 != 0 ? 4u : 2u;
+		if (dr.icount == 0 || dr.icount > (1u << 20u)) return false;
+		const uint64_t ibytes = uint64_t {dr.icount} * isz;
+		const RnEnvio::Subida si = RnEnvio::Subir(l, ibytes, 16);
+		if (si.cpu == nullptr || !RenderNativo::Lee(dr.ibase + uint64_t {dr.istart} * isz, si.cpu, ibytes)) return false;
+		uint32_t lo = ~0u, hi = 0;
+		for (uint32_t i = 0; i < dr.icount; ++i) {
+			const uint32_t v = isz == 4u ? static_cast<const uint32_t*>(si.cpu)[i] : static_cast<const uint16_t*>(si.cpu)[i];
+			lo = std::min(lo, v), hi = std::max(hi, v);
+		}
+		if (lo > hi || uint64_t {hi} * 12u + 12u > uint64_t {dr.vbytes} || uint64_t {hi - lo + 1u} * 12u > (4ull << 20u))
+			return false;
+		const uint64_t vbytes = uint64_t {hi - lo + 1u} * 12u;
+		const RnEnvio::Subida sv = RnEnvio::Subir(l, vbytes, 16);
+		if (sv.cpu == nullptr || !RenderNativo::Lee(dr.vbase + uint64_t {lo} * 12u, sv.cpu, vbytes)) return false;
+		if (sv.bufer != si.bufer) return false;
+		en = {sv.bufer, si.bufer, sv.offset, si.offset, -static_cast<int32_t>(lo), 0};
+		subidos.push_back({dr.vbase, dr.ibase, dr.istart, dr.icount, sv.bufer, sv.offset, si.offset, en.voff});
+		Suma(c, CSubidas);
+		Suma(c, CSubidaBytes, ibytes + vbytes);
+		return true;
 	};
 	std::vector<Enlace> enl(e.dibujos.size());
 	uint32_t            listos = 0;
@@ -214,11 +256,16 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		void* ig = MallaNativa::LeerListo(dr.ibase, (uint64_t {dr.istart} + dr.icount) * isz, &ilo);
 		enl[k]   = {};
 		if (vg == nullptr || ig == nullptr || (dr.vbase - vlo) % 4u != 0 || (dr.ibase - ilo) % isz != 0) {
-			Suma(c, CSinMalla);
+			if (!subir(dr, enl[k])) {
+				enl[k] = {};
+				Suma(c, CSinMalla);
+				continue;
+			}
+			++listos;
 			continue;
 		}
 		enl[k] = {reinterpret_cast<VkBuffer>(BufferHandle(vg)), reinterpret_cast<VkBuffer>(BufferHandle(ig)),
-		          dr.vbase - vlo, dr.ibase - ilo};
+		          dr.vbase - vlo, dr.ibase - ilo, 0, dr.istart};
 		++listos;
 	}
 	if (listos == 0) return descartar(CSinMalla);
@@ -276,7 +323,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		D.vkCmdBindVertexBuffers(cb, 0, 1, &enl[k].vb, &enl[k].vo);
 		D.vkCmdBindIndexBuffer(cb, enl[k].ib, enl[k].io, dr.index32 != 0 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 		D.vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(dr.push), dr.push);
-		D.vkCmdDrawIndexed(cb, dr.icount, 1, dr.istart, 0, 0);
+		D.vkCmdDrawIndexed(cb, dr.icount, 1, enl[k].first, enl[k].voff, 0);
 		++hechos;
 	}
 	D.vkCmdEndRendering(cb);
