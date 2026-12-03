@@ -49,6 +49,23 @@
 //        RnEnvio::Etiqueta(l, addr, 1, 4);                // RELEASE_MEM del juego, en su sitio
 //        RnEnvio::Cerrar(l);
 //      y el que envia (hilo de render en hibrido, en el sitio de su DCB): RnEnvio::Enviar(l).
+//
+// INTEGRACION HIBRIDA (ya hecha, graphics/guest_gpu/graphicsRun.cpp, namespace RnEnvioGlue; apagada sin KYTY_RN_ENVIO):
+//  - Iniciar en el primer flip del hilo de render (CommandProcessor::Flip*), con el dispositivo del emulador y los ganchos:
+//    ejecutar = EndRendering + vkCmdExecuteCommands en scheduler.Current() + InvalidateGraphicsState; barrera = directo
+//    en el primario; etiqueta = el camino de RELEASE_MEM (E1 DeferLabelWrite(allow_e1) / P7 / WriteGuestMemory);
+//    escribir = WriteGuestMemory; esperar = ReadGuestMemory (sombra E1) sin bloquear; marca/completada = MasterSemaphore
+//    CurrentTick / IsFree; leer/fijar_estado = VulkanImage::state de Recurso::emu.
+//  - NuevoFotograma() en cada flip.
+//  - ProcessPm4, en cada paquete mientras haya tramos asociados: TomarTramo(paquete) -> Enviar(lista) y salta el tramo;
+//    si Enviar devuelve false (WAIT_REG_MEM no cumplido) el DCB se suspende (SuspendPm4) y se reanuda en ese paquete.
+//    Sin tramo asociado: como siempre.
+// PARA LOS PASES (F2b sombras, F3, F6), en el hilo del job, con la captura de render-nativo.h:
+//    l = Abrir(nombre) al abrirse el ambito del pase (OnReleaseMem, ScopeBegin 0x999220) ... grabar con Vk() en
+//    Comandos(l) ... Cerrar(l) y AsociarTramo(l, inicio, dw) al cerrarse el ambito (ScopeEnd 0x999420), con [inicio,
+//    inicio + dw) = los paquetes de la DCB que la lista sustituye ENTERA (contiguos en un bloque; los RELEASE_MEM /
+//    WRITE_DATA / WAIT_REG_MEM de dentro como Etiqueta / Escribir / Esperar; los del perfilador incluidos si caen dentro).
+//    Si el pase no puede (estado heredado, otro bloque...): Descartar(l) y el PM4 se traduce como siempre.
 // Linea "[rn-envio]" cada 5 s: hilos (ranuras) activos, ms de grabacion por hilo (lista abierta -> cerrada), ms del que
 // envia, esperas (lista sin cerrar, WAIT_REG_MEM, reciclado de pools), fusiones (altas, duplicados, descartes destruidos),
 // barreras, listas, bufferes de comandos, MB subidos y desbordes del anillo.
@@ -69,6 +86,7 @@
 #include <x86intrin.h>
 
 #include "graphics/host_gpu/vulkanCommon.h" // (VK_NO_PROTOTYPES + VULKAN_HPP_DEFAULT_DISPATCHER del emulador)
+#include "local/vulkan-recording.h"         // (DirectDispatch: sin la grabadora de vkCmd del hilo de render)
 #include "local/ab-interruptores.h"
 
 #include <vk_mem_alloc.h>
@@ -158,6 +176,7 @@ struct Recurso {
 	Uso                     uso;
 	bool                    con_salida = false;
 	Uso                     salida;
+	void*                   emu = nullptr; // (hibrido) el VulkanImage del emulador: su `state` lleva el layout entre pases
 };
 
 // ======================================================================================================================
@@ -177,7 +196,9 @@ struct Ganchos {
 	// WRITE_DATA del juego (al llegar el CP, sin esperar a la GPU). Nulo: memcpy en su sitio.
 	void (*escribir)(void* u, uint64_t addr, uint64_t valor, uint32_t size) = nullptr;
 	// WAIT_REG_MEM del juego: devolver cuando (mem & mask) func ref. Hibrido: la sombra de E1. Nulo: espera en memoria.
-	void (*esperar)(void* u, uint64_t addr, uint64_t ref, uint64_t mask, uint32_t func, uint32_t size) = nullptr;
+	// true = cumplida; false = aun no: en HIBRIDO Enviar devuelve false (el DCB se suspende como en un WAIT_REG_MEM y se
+	// reanuda en ese paso), en PROPIO se vuelve a preguntar.
+	bool (*esperar)(void* u, uint64_t addr, uint64_t ref, uint64_t mask, uint32_t func, uint32_t size) = nullptr;
 	// GPU: una marca que, completada, implica todo lo ejecutado/enviado hasta ahora (hibrido: scheduler.CurrentTick()),
 	// si ya se completo, y esperar a ella. Nulos: la linea de tiempo propia.
 	uint64_t (*marca)(void* u)                   = nullptr;
@@ -185,8 +206,8 @@ struct Ganchos {
 	void     (*esperar_gpu)(void* u, uint64_t m) = nullptr;
 	// Estado de un recurso entre pases (hibrido: VulkanImage::state del emulador, para que las barreras casen con las del
 	// traductor). Devuelve false si no lo conoce (se usa el seguimiento propio). Nulos: seguimiento propio.
-	bool (*leer_estado)(void* u, uint64_t clave, Uso* out)      = nullptr;
-	void (*fijar_estado)(void* u, uint64_t clave, const Uso* in) = nullptr;
+	bool (*leer_estado)(void* u, const Recurso& r, Uso* out)      = nullptr;
+	void (*fijar_estado)(void* u, const Recurso& r, const Uso* in) = nullptr;
 	// PROPIO: cerrojo de la cola (GraphicContext::queue_mutex) y semaforos extra del envio (p. ej. MasterSemaphore).
 	void (*cola)(void* u, bool bloquear)                                                    = nullptr;
 	uint32_t (*semaforos)(void* u, VkSemaphoreSubmitInfo* esperas, VkSemaphoreSubmitInfo* senal) = nullptr; // (bits 0-7 esperas, 8-15 senales)
@@ -223,6 +244,10 @@ enum Cuenta : uint32_t {
 	CDesbordes,       // peticiones que no cabian en el anillo
 	CEnvios,          // vkQueueSubmit2 (modo propio)
 	CSalvaguardas,    // esperas que pasaron de 50 ms (siguen, pero se cuentan)
+	CSuspensiones,    // (hibrido) Enviar parado en un WAIT_REG_MEM no cumplido (se reanuda)
+	CTramosDcb,       // (hibrido) tramos de DCB sustituidos por su lista (TomarTramo)
+	CTramosRech,      // ... asociados pero rechazados (palabras distintas / no cabe en el bloque)
+	CTramosViejos,    // ... asociados y nunca llegados (DCB no enviado): descartados al pasar 2 fotogramas
 	Cuentas
 };
 inline std::atomic<uint64_t> g_c[Cuentas] {};
@@ -250,7 +275,12 @@ inline VkSemaphore           g_tl = VK_NULL_HANDLE;
 inline std::atomic<uint64_t> g_tl_valor {0};      // ultimo valor senalado (enviado)
 inline std::mutex            g_cola_propia;       // si no hay gancho `cola`
 
-[[nodiscard]] inline auto& D() { return VULKAN_HPP_DEFAULT_DISPATCHER; }
+// Las llamadas de este modulo (y las de los pases sobre SUS bufferes) van DIRECTAS al driver: los vkCmd* del dispatcher
+// por defecto pasan por KYTY_VULKAN_RECORDING (local/vulkan-recording.h) cuando el hilo tiene productor (el de render),
+// y un secundario propio no es de ese flujo. Solo `ejecutar` / `barrera` (sobre el primario del emulador) usan el normal.
+[[nodiscard]] inline const vk::detail::DispatchLoaderDynamic& D() { return LocalVulkanRecording::DirectDispatch(); }
+// Para los pases: el dispatcher con que grabar en Comandos(l).
+[[nodiscard]] inline const vk::detail::DispatchLoaderDynamic& Vk() { return D(); }
 
 [[nodiscard]] inline uint64_t Marca() {
 	if (g_g.marca != nullptr) return g_g.marca(g_g.u);
@@ -468,6 +498,9 @@ struct Lista {
 	uint64_t              t_abierta = 0;
 	std::atomic<int>      estado {0};            // 0 grabando, 1 cerrada, 2 enviada
 	bool                  secundario = true;
+	uint32_t              siguiente  = 0;     // (el que envia) primer paso sin ejecutar: Enviar se reanuda aqui
+	bool                  fusionada  = false;
+	uint64_t              t_envio_ns = 0;
 };
 
 class Cache {
@@ -627,6 +660,9 @@ inline std::vector<Lista*> g_libres;
 	l->recursos.clear();
 	l->altas.clear();
 	l->rec_pend   = 0;
+	l->siguiente  = 0;
+	l->fusionada  = false;
+	l->t_envio_ns = 0;
 	l->abierto    = VK_NULL_HANDLE;
 	l->secundario = Hibrido();
 	l->t_abierta  = AhoraNs();
@@ -860,7 +896,7 @@ inline void Barreras(const Lista* l, const Paso& p) {
 		const Recurso& r = l->recursos[p.rec_ini + k];
 		Uso            prev {};
 		Uso*           seg = nullptr;
-		if (g_g.leer_estado == nullptr || !g_g.leer_estado(g_g.u, r.clave, &prev)) {
+		if (g_g.leer_estado == nullptr || !g_g.leer_estado(g_g.u, r, &prev)) {
 			seg  = SegBuscar(r.clave);
 			prev = *seg;
 		}
@@ -897,7 +933,7 @@ inline void Barreras(const Lista* l, const Paso& p) {
 			}
 		}
 		if (seg != nullptr) *seg = nuevo;
-		if (g_g.fijar_estado != nullptr) g_g.fijar_estado(g_g.u, r.clave, &nuevo);
+		if (g_g.fijar_estado != nullptr) g_g.fijar_estado(g_g.u, r, &nuevo);
 	}
 	if (ni == 0 && !hay_mem) return;
 	VkDependencyInfo d {};
@@ -935,8 +971,10 @@ inline void Liberar(Lista* l) {
 
 // Envia la lista `l` AHORA, en su sitio del orden del juego (el del DCB de su pase en 0xa18840 -> 0x911c90). Llamar
 // siempre desde el mismo hilo (hibrido: el hilo de render del emulador al llegar a ese DCB; propio: el hilo de envio).
-inline void Enviar(Lista* l) {
-	if (l == nullptr) return;
+// true: enviada entera (la lista vuelve a la reserva: no tocarla mas). false (solo HIBRIDO): parada en un WAIT_REG_MEM
+// no cumplido; volver a llamar con la misma lista cuando el emulador reanude ese DCB (sigue en el paso donde se paro).
+inline bool Enviar(Lista* l) {
+	if (l == nullptr) return true;
 	const uint64_t t0 = AhoraNs();
 	// 1) la grabacion terminada (como 0xa18840 espera el contador del job)
 	if (l->estado.load(std::memory_order_acquire) != 1) {
@@ -948,11 +986,15 @@ inline void Enviar(Lista* l) {
 		Suma(CEsperaListaNs, dt);
 		if (dt > 50'000'000) Suma(CSalvaguardas);
 	}
-	// 2) fusion de sus altas, en el orden de envio
-	const uint64_t fot = g_fot.load(std::memory_order_relaxed);
-	for (const AltaCache& a: l->altas) a.cache->Fusionar(a.clave, a.v, fot);
-	// 3) sus pasos en orden
-	for (const Paso& p: l->pasos) {
+	// 2) fusion de sus altas, en el orden de envio (una vez)
+	if (!l->fusionada) {
+		const uint64_t fot = g_fot.load(std::memory_order_relaxed);
+		for (const AltaCache& a: l->altas) a.cache->Fusionar(a.clave, a.v, fot);
+		l->fusionada = true;
+	}
+	// 3) sus pasos en orden (desde donde se quedo)
+	for (; l->siguiente < l->pasos.size(); ++l->siguiente) {
+		const Paso& p = l->pasos[l->siguiente];
 		switch (p.tipo) {
 			case TipoPaso::Comandos:
 				Barreras(l, p);
@@ -975,19 +1017,25 @@ inline void Enviar(Lista* l) {
 				else EscribirMem(p.addr, p.valor, p.size);
 				break;
 			case TipoPaso::Esperar: {
-				Suma(CEsperas);
-				if (g_g.esperar != nullptr) {
-					g_g.esperar(g_g.u, p.addr, p.valor, p.mask, p.func, p.size);
-					break;
-				}
 				if (!Hibrido()) EnviarLote(); // (lo de delante tiene que llegar a la GPU antes de esperar)
-				const uint64_t w0 = AhoraNs();
+				const uint64_t w0   = AhoraNs();
 				bool           salv = false;
 				for (;;) {
-					uint64_t v = 0;
-					if (p.addr >= 0x10000)
-						std::memcpy(&v, reinterpret_cast<const void*>(p.addr), p.size == 8 ? 8u : 4u);
-					if (p.addr < 0x10000 || CumpleFunc(v, p.valor, p.mask, p.func)) break;
+					bool ok = false;
+					if (g_g.esperar != nullptr) {
+						ok = g_g.esperar(g_g.u, p.addr, p.valor, p.mask, p.func, p.size);
+					} else {
+						uint64_t v = 0;
+						if (p.addr >= 0x10000)
+							std::memcpy(&v, reinterpret_cast<const void*>(p.addr), p.size == 8 ? 8u : 4u);
+						ok = p.addr < 0x10000 || CumpleFunc(v, p.valor, p.mask, p.func);
+					}
+					if (ok) break;
+					if (Hibrido()) { // (el DCB se suspende aqui; el emulador lo reanuda y se vuelve a llamar)
+						Suma(CSuspensiones);
+						Suma(CEnviarNs, AhoraNs() - t0);
+						return false;
+					}
 					Sondear();
 					if (!salv && AhoraNs() - w0 > 50'000'000) {
 						salv = true;
@@ -996,6 +1044,7 @@ inline void Enviar(Lista* l) {
 					_mm_pause();
 					std::this_thread::yield();
 				}
+				Suma(CEsperas);
 				Suma(CEsperaMemNs, AhoraNs() - w0);
 				break;
 			}
@@ -1012,6 +1061,96 @@ inline void Enviar(Lista* l) {
 	Sondear();
 	Suma(CEnviarNs, AhoraNs() - t0);
 	InformeSiToca();
+	return true;
+}
+
+// ======================================================================================================================
+// (HIBRIDO) Tramos de DCB sustituidos por una lista: el pase (hilo del juego) asocia su lista al tramo [inicio, inicio +
+// dw) de su DCB que la lista reproduce ENTERO (draws, estado, etiquetas y esperas incluidos); el hilo de render, al
+// llegar su recorrido del PM4 a `inicio`, la envia en su sitio y salta el tramo. Lo que el tramo deja en los registros
+// del CP para lo de detras NO se aplica: un tramo solo vale si lo de detras no hereda nada de el (el pase lo garantiza,
+// p. ej. cerrando en el fin de su ambito del perfilador, tras el que el juego vuelve a fijar todo su estado).
+// ======================================================================================================================
+struct Tramo {
+	std::atomic<uint64_t> clave {0}; // direccion del primer paquete; 0 libre, 1 ocupado (escribiendo / tomando)
+	Lista*                l   = nullptr;
+	uint32_t              dw  = 0, w0 = 0, wfin = 0;
+	uint64_t              fot = 0;
+};
+constexpr uint32_t           TramosN = 256;
+inline Tramo                 g_tramos[TramosN];
+inline std::atomic<uint32_t> g_tramos_n {0};
+[[nodiscard]] inline uint32_t TramoSlot(uint64_t a) { return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 56u); }
+
+// (Hilo del juego, tras Cerrar) La lista `l` sustituye al tramo de `dw` palabras que empieza en `inicio` (en su DCB,
+// contiguo en un bloque). false: no cabe en el registro (la lista se descarta; el tramo se traduce como siempre).
+inline bool AsociarTramo(Lista* l, const uint32_t* inicio, uint32_t dw) {
+	if (l == nullptr) return false;
+	if (inicio == nullptr || dw == 0 || !Hibrido()) {
+		Descartar(l);
+		return false;
+	}
+	const auto a = reinterpret_cast<uint64_t>(inicio);
+	for (uint32_t k = 0, i = TramoSlot(a); k < 16; ++k, i = (i + 1) & (TramosN - 1)) {
+		uint64_t libre = 0;
+		if (!g_tramos[i].clave.compare_exchange_strong(libre, 1, std::memory_order_acquire)) continue;
+		Tramo& t = g_tramos[i];
+		t.l      = l;
+		t.dw     = dw;
+		t.w0     = inicio[0];
+		t.wfin   = inicio[dw - 1];
+		t.fot    = g_fot.load(std::memory_order_relaxed);
+		g_tramos_n.fetch_add(1, std::memory_order_relaxed);
+		t.clave.store(a, std::memory_order_release);
+		return true;
+	}
+	Suma(CTramosRech);
+	Descartar(l);
+	return false;
+}
+// (Hilo de render, en cada paquete mientras haya tramos: una carga relajada si no) La lista del tramo que empieza en
+// `paquete`, con `quedan` palabras en su bloque; nulo: ninguno (o no vale: se descarta y se traduce como siempre).
+[[nodiscard]] inline Lista* TomarTramo(const uint32_t* paquete, uint32_t quedan, uint32_t* dw_out) {
+	if (g_tramos_n.load(std::memory_order_relaxed) == 0) return nullptr;
+	const auto a = reinterpret_cast<uint64_t>(paquete);
+	for (uint32_t k = 0, i = TramoSlot(a); k < 16; ++k, i = (i + 1) & (TramosN - 1)) {
+		Tramo&   t = g_tramos[i];
+		uint64_t c = a;
+		if (t.clave.load(std::memory_order_relaxed) != a) continue;
+		if (!t.clave.compare_exchange_strong(c, 1, std::memory_order_acquire)) continue;
+		Lista*         l    = t.l;
+		const uint32_t dw   = t.dw;
+		const bool     vale = dw <= quedan && paquete[0] == t.w0 && paquete[dw - 1] == t.wfin;
+		t.l                 = nullptr;
+		g_tramos_n.fetch_sub(1, std::memory_order_relaxed);
+		t.clave.store(0, std::memory_order_release);
+		if (!vale) {
+			Suma(CTramosRech);
+			Descartar(l);
+			return nullptr;
+		}
+		Suma(CTramosDcb);
+		*dw_out = dw;
+		return l;
+	}
+	return nullptr;
+}
+// (NuevoFotograma) Tramos asociados hace mas de 2 fotogramas que nunca llegaron: su lista se descarta (su pool no se
+// queda esperando).
+inline void BarrerTramos(uint64_t fot) {
+	if (g_tramos_n.load(std::memory_order_relaxed) == 0) return;
+	for (auto& t: g_tramos) {
+		const uint64_t c = t.clave.load(std::memory_order_acquire);
+		if (c <= 1 || t.fot + 2 > fot) continue;
+		uint64_t esp = c;
+		if (!t.clave.compare_exchange_strong(esp, 1, std::memory_order_acquire)) continue;
+		Lista* l = t.l;
+		t.l      = nullptr;
+		g_tramos_n.fetch_sub(1, std::memory_order_relaxed);
+		t.clave.store(0, std::memory_order_release);
+		Suma(CTramosViejos);
+		Descartar(l);
+	}
 }
 
 // PROPIO con Enviar directo: manda a la cola lo acumulado (el hilo de envio propio lo hace solo al vaciarse su cola).
@@ -1028,6 +1167,7 @@ inline void NuevoFotograma() {
 	if (!Hibrido()) EnviarLote();
 	g_fin_fot[fot % K].store(MarcaEjecutado(), std::memory_order_release);
 	for (Cache* c: g_caches) c->Publicar(fot + 1);
+	BarrerTramos(fot);
 	g_fot.store(fot + 1, std::memory_order_release);
 	Sondear();
 }
@@ -1190,6 +1330,9 @@ inline void InformeSiToca() {
 	            u(CBarrerasCb), ms(CEnviarNs), ms(CEsperaListaNs), u(CEsperas), ms(CEsperaMemNs), ms(CEsperaRecicNs),
 	            u(CSalvaguardas), u(CEtiquetas), u(CEscrituras), u(CAltas), u(CDuplicados), u(CDestruidos),
 	            u(CPublicaciones), static_cast<double>(d[CSubidaBytes]) / 1e6 / nf, u(CDesbordes), u(CEnvios));
+	std::printf("[rn-envio] tramos de DCB sustituidos %llu, rechazados %llu, viejos descartados %llu | suspensiones en "
+	            "WAIT_REG_MEM %llu\n",
+	            u(CTramosDcb), u(CTramosRech), u(CTramosViejos), u(CSuspensiones));
 	if (const uint64_t st = g_c_salv_trozo.load(std::memory_order_relaxed); st != 0)
 		std::printf("[rn-envio] SALVAGUARDA: %llu reciclados de pool esperaron mas de 50 ms a listas sin enviar (acumulado)\n",
 		            static_cast<unsigned long long>(st));

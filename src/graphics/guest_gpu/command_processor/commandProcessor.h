@@ -10,6 +10,10 @@
 #include <span>
 #include <vector>
 
+namespace RnEnvio {
+struct Lista; // (rn-envio, native/rn/rn-envio.h)
+} // namespace RnEnvio
+
 namespace Libs::Graphics {
 
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
@@ -199,6 +203,10 @@ public:
 private:
 	uint32_t            m_draw_run_skip = 0;
 	bool                m_state_only    = false;
+	// (rn-envio) La lista nativa de un tramo de DCB parada en un WAIT_REG_MEM: se reanuda al volver a `m_rn_paquete`.
+	::RnEnvio::Lista*   m_rn_lista   = nullptr;
+	const uint32_t*     m_rn_paquete = nullptr;
+	uint32_t            m_rn_dw      = 0;
 	uint32_t            m_chunk_every = 0, m_chunk_work = 0, m_chunk_last_opcode = 0;
 	bool                m_at_boundary = false, m_stop_reached = false;
 	const Pm4Execution* m_stop_at = nullptr;
