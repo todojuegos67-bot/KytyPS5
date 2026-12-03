@@ -25,6 +25,7 @@
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/window/hostInput.h"
+#include "kernel/memory.h" // (titulo60) NativeGuardedRead
 #include "kernel/pthread.h"
 #include "graphics/host_gpu/renderer/demonsSouls.h"
 #include "libs/errno.h"
@@ -702,6 +703,57 @@ void NotePace(int kind) noexcept {
 	std::fflush(stdout);
 	a.clear();
 	b.clear();
+}
+// (titulo60) Back at the title from a game (Quit Game): the logo, the title and the game's menus at the console's 60, as
+// at boot. The world gate above holds them to 60 only before the first world (g_world_ready is never cleared), so with
+// no frame limit the title came back at 213-262 fps (log 20261203-100302-777: [fps] 3.8-3.9 ms for ~80 s after the
+// "Volver al titulo" save, vblank 960 Hz, floor 0) and its animations ran ~4x ahead of the sound (real time).
+// Ghidra (01.007.000): the title flow is TitleStep (ctor 0x7c5b70, vtable 0x25ac4c0, 200 bytes; its states SetServerIp
+// .. Logo, TitleMovie, Title, BPMainMenu_* .. PlayGame/GameStepWait, name table 0x2727af0, run by 0x7ca730 once per
+// game Update), which also sets WorldMap *(0x27bf378)+0xb99 (0x2f2260, 1 in the ctor, 0 in the dtor). There is no
+// player there: ChrInsMan *(0x27cf378) +0x258 (PlayerIns, as ds-bossrush / ds-invocar read it) is 0 at the title (boot
+// and after quitting: "[invocar] senales ... on=0 jugador_zona=-9", lines 747 and 19587) and from the world load on it
+// is the player. So: no player = the console's 60 (loading screens already are, SceneFreeFloor); a player = the
+// player's own limit, untouched. Checked once for the build (the bytes of 0x2f2260), read every 100 ms on the flip
+// thread (two guarded 8-byte reads). KYTY_TITULO60=0: off (as before).
+static bool TitleWithoutPlayer() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_TITULO60");
+		if (v != nullptr && std::strcmp(v, "0") == 0) {
+			std::printf("[titulo60] off (KYTY_TITULO60=0): the title after a game without the 60 fps hold\n");
+			std::fflush(stdout);
+			return false;
+		}
+		constexpr uint64_t kEboot = 0x900000000ull;
+		// 0x2f2260: mov rax, [rip -> WorldMap 0x27bf378]; mov [rax+0xb99], dil; ret
+		static constexpr uint8_t kSetter[] = {0x48, 0x8b, 0x05, 0x11, 0xd1, 0x4c, 0x02, 0x40, 0x88, 0xb8, 0x99, 0x0b, 0x00, 0x00, 0xc3};
+		uint8_t                  code[sizeof(kSetter)] {};
+		const bool               known = LibKernel::Memory::NativeGuardedRead(code, reinterpret_cast<const void*>(kEboot + 0x2f2260), sizeof(code)) &&
+		                   std::memcmp(code, kSetter, sizeof(code)) == 0;
+		std::printf("[titulo60] %s\n", known ? "on: the title, its menus and the logo after quitting a game at 60 fps, as on the PS5 "
+		                                         "(no player: ChrInsMan 0x27cf378 +0x258 = 0; KYTY_TITULO60=0: off)"
+		                                       : "off: not the 01.007.000 eboot (0x2f2260 differs)");
+		std::fflush(stdout);
+		return known;
+	}();
+	if (!on || !g_world_ready.load(std::memory_order_relaxed)) return false; // (before the first world the gate holds 60)
+	static std::atomic<int64_t> next {0};
+	static std::atomic<bool>    held {false};
+	const int64_t               now = std::chrono::steady_clock::now().time_since_epoch().count();
+	if (now < next.load(std::memory_order_relaxed)) return held.load(std::memory_order_relaxed);
+	next.store(now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(100)).count(),
+	           std::memory_order_relaxed);
+	constexpr uint64_t kEboot = 0x900000000ull;
+	uint64_t           man = 0, player = 0;
+	if (!LibKernel::Memory::NativeGuardedRead(&man, reinterpret_cast<const void*>(kEboot + 0x27cf378), 8)) man = 0;
+	if (man != 0 && !LibKernel::Memory::NativeGuardedRead(&player, reinterpret_cast<const void*>(man + 0x258), 8)) player = 0;
+	const bool now_held = player == 0;
+	if (held.exchange(now_held, std::memory_order_relaxed) != now_held) {
+		std::printf("[titulo60] %s\n", now_held ? "no player (title / menus / loading): frames held to 60 as on the PS5"
+		                                        : "the player is in the world: the player's own frame limit");
+		std::fflush(stdout);
+	}
+	return now_held;
 }
 static std::atomic<bool> g_intro_hidden {false};
 void SetIntroHidden(bool hidden) noexcept {
@@ -1948,6 +2000,7 @@ bool FlipQueue::Flip(uint32_t micros, bool when_ready) {
 		// logo at the start ran at 103-120 fps above 60 Hz, 10-18; the game draws something with its TAA behind it.)
 		NoteFrameForWorld(Graphics::Presenter::IsSceneFrame(*r.frame) && !MoviePlaying());
 		scene_free = !Graphics::Presenter::IsSceneFrame(*r.frame) || MovieCapHeld() || CinematicPlaying() || CutsceneHeld() || !PlayerInputSeen() ||
+		             TitleWithoutPlayer() || // (titulo60)
 		             (Graphics::Presenter::GeneratesFrames() && !Graphics::Presenter::IsGameView(*r.frame));
 		// Before the first world and during movies frame generation is off for certain: 60, not the mode's base rate
 		// (Smooth 120 held the intro to 40, 10-18). In the world the floors as they were (no new pacing there).
