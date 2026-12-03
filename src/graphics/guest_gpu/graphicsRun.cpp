@@ -50,6 +50,7 @@
 #include "f0-measure.h" // (f0, KYTY_F0)
 #include "native/native-render.h" // (f5, KYTY_NATIVE_RENDER)
 #include "native/rn/render-nativo.h" // (render-nativo fase 1, KYTY_RENDER_NATIVO: VERIFICAR)
+#include "native/rn/rn-sombras.h" // (F2b, KYTY_RN_SOMBRAS)
 #include "native/rn/rn-depth-gbuffer-verificar.h" // (render-nativo F3: estado de color/mezcla/MRT/viewport/depth-stencil)
 #include "native/rn/rn-envio.h" // (rn-envio, KYTY_RN_ENVIO: listas nativas enviadas en el sitio de su tramo de DCB)
 #include "native/verify-gpu.h" // (f5b, KYTY_NATIVE_PASSES ..:2)
@@ -3149,6 +3150,14 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			uint32_t rn_dw = m_rn_dw;
 			auto*    rn    = m_rn_lista != nullptr && m_rn_paquete == packet ? m_rn_lista
 			                                                                 : RnEnvio::TomarTramo(packet, remaining_dw, &rn_dw);
+			// (F2b, KYTY_RN_SOMBRAS) Una cascada de sombras: el hilo de render prepara / valida su parte antes (false: la
+			// lista se descarta y el PM4 se traduce como siempre) y compara / devuelve la imagen despues.
+			const bool rn_nueva = rn != nullptr && m_rn_lista != rn;
+			if (rn_nueva && RnSombras::g_puntos_n.load(std::memory_order_relaxed) != 0 &&
+			    !m_renderer.GetRenderExecutor().RnSombrasAntes(CurrentBuffer(), packet)) {
+				RnEnvio::Descartar(rn);
+				rn = nullptr;
+			}
 			if (rn != nullptr) {
 				if (!RnEnvio::Enviar(rn)) {
 					m_rn_lista                = rn;
@@ -3159,6 +3168,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 					return;
 				}
 				m_rn_lista = nullptr;
+				if (RnSombras::g_puntos_n.load(std::memory_order_relaxed) != 0)
+					m_renderer.GetRenderExecutor().RnSombrasDespues(CurrentBuffer(), packet); // (F2b)
 				cursor.offset_dw += rn_dw;
 				execution.m_made_progress = true;
 				continue;

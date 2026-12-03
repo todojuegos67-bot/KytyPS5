@@ -10,6 +10,7 @@
 #include "local/bda-repite.h" // (bda-repite, KYTY_TECHO: solo mide; table-xpr.inc)
 #include "local/envio1.h" // (envio1: table-xpr.inc)
 #include "local/ds-nativo-sombras.h" // (F5 pase 2, =3/=1: el estado dinamico de los draws de la cascada marcada)
+#include "native/rn/rn-sombras.h" // (RENDER-NATIVO F2b: el estado dinamico de la cascada para las listas del hilo del juego)
 #include "local/f0-measure.h" // (f0: table-xpr.inc, KYTY_F0)
 #include "local/trad1.h" // (trad1: table-xpr.inc, KYTY_TRAD1)
 #include "local/trad1-prueba.h" // (trad1-prueba: table-xpr.inc, KYTY_TRAD1_PRUEBA)
@@ -566,6 +567,16 @@ static ResolvedDynamicState ResolveGraphicsDynamicParams(const Buffer& buffer, b
 		d.bias_enable   = out.depth_bias_enable;
 		d.bias_constant = out.bias_constant, d.bias_clamp = out.bias_clamp, d.bias_slope = out.bias_slope;
 		DsNativoSombras::g_nat_dyn_mask.fetch_or(1u << pass, std::memory_order_release);
+	}
+	// (RENDER-NATIVO F2b, KYTY_RN_SOMBRAS; native/rn/rn-sombras.h) Lo mismo para la cascada que rn-sombras sigue ahora: lo
+	// leen los hilos del juego al grabar su lista de Vulkan (del fotograma anterior: es estable por cascada).
+	if (const uint32_t c = RnSombras::g_dyn_target.load(std::memory_order_relaxed); c < 4u) {
+		const auto& v = out.viewports[0];
+		const auto& s = out.scissors[0];
+		const float   vp[6] {v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth};
+		const int32_t sc[4] {s.offset.x, s.offset.y, static_cast<int32_t>(s.extent.width), static_cast<int32_t>(s.extent.height)};
+		RnSombras::PublicarDyn(c, vp, sc, out.depth_test, out.depth_write, static_cast<uint32_t>(out.depth_compare),
+		                       out.depth_bias_enable, out.bias_constant, out.bias_clamp, out.bias_slope);
 	}
 	return out;
 }

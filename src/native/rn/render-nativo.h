@@ -353,6 +353,15 @@ inline void Add(uint32_t pass, Count c, uint64_t n = 1) {
 	if (pass < MaxPasses) g_c[pass][c].fetch_add(n, std::memory_order_relaxed);
 }
 
+// (F2b, native/rn/rn-sombras.h; definidas en native/rn-sombras.cpp) Las cascadas de sombras grabadas en Vulkan.
+namespace RnSombras {
+[[nodiscard]] bool Activo();
+void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio);
+void OnDraw(uint32_t cap, const Rec& r, const uint32_t* packet);
+void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32_t* tras_raro);
+void OnAbort(uint32_t cap);
+} // namespace RnSombras
+
 // ---- la captura de una DCB (hilo del juego) ----
 struct Shadow {
 	uint32_t sh[P::SH_NUM];
@@ -401,6 +410,9 @@ struct Cap {
 	const uint32_t*          ranges[MaxRanges][2] {}; // trozos de bloques anteriores sin leer
 	uint32_t                 nranges = 0;
 	uint64_t                 opened_tsc = 0;      // (salvaguarda: una captura sin cierre caduca)
+	uint32_t                 raros = 0;           // (F2b) rotos, trozos (otro bloque): nada del ambito es sustituible
+	const uint32_t*          tras_raro = nullptr; // (F2b) tras el ultimo paso / copia / dispatch / desconocido del ambito
+	bool                     sombras = false;     // (F2b) rn-sombras sigue esta captura
 	Shadow                   s;
 };
 // Una captura abierta mas de ~0,3 s (1e9 ciclos TSC) no se cerro con su ambito (DCB enviada sin el, otra cosa): se
@@ -546,6 +558,7 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 		g_desc[c.pass][r.desc].fetch_add(1, std::memory_order_relaxed);
 		if (r.desc == DOk) Add(c.pass, CDescritos);
 	}
+	if (c.sombras) RnSombras::OnDraw(static_cast<uint32_t>(&c - g_caps), r, packet); // (F2b: a la lista de Vulkan del pase)
 	std::atomic_thread_fence(std::memory_order_release);
 	r.key.store(reinterpret_cast<uint64_t>(packet), std::memory_order_relaxed);
 	r.gen.store((g0 | 1u) + 1u, std::memory_order_release);
@@ -586,19 +599,19 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 			continue;
 		}
 		if ((h >> 30u) != 3u) {
-			Add(c.pass, CRotos);
+			Add(c.pass, CRotos), ++c.raros;
 			return;
 		}
 		const uint32_t len = ((h >> 16u) & 0x3fffu) + 2u;
 		if (len > static_cast<uint64_t>(e - b)) {
-			Add(c.pass, CRotos);
+			Add(c.pass, CRotos), ++c.raros;
 			return;
 		}
 		const uint32_t op = (h >> 8u) & 0xffu;
 		switch (op) {
 			case P::IT_NOP: {
 				const uint32_t r = (h >> 2u) & (P::R_NUM - 1u);
-				if (r != P::R_ZERO) Add(c.pass, CPasos); // (RELEASE_MEM / ACQUIRE_MEM / ... del Agc: pasos)
+				if (r != P::R_ZERO) Add(c.pass, CPasos), c.tras_raro = b + len; // (RELEASE_MEM / ACQUIRE_MEM / ... del Agc: pasos)
 				break;
 			}
 			case P::IT_SET_SH_REG:
@@ -610,10 +623,10 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 					for (uint32_t i = 0; i < len - 2u; ++i) s.SetCx((b[1] & ~0x70000000u) + i, b[2u + i]);
 				break;
 			case P::IT_SET_SH_REG_INDIRECT:
-				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetSh(r, v); })) Add(c.pass, CDesconocidos);
+				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetSh(r, v); })) Add(c.pass, CDesconocidos), c.tras_raro = b + len;
 				break;
 			case P::IT_SET_CONTEXT_REG_INDIRECT:
-				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetCx(r, v); })) Add(c.pass, CDesconocidos);
+				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetCx(r, v); })) Add(c.pass, CDesconocidos), c.tras_raro = b + len;
 				break;
 			case P::IT_INDEX_BASE:
 				if (len >= 3u) {
@@ -641,8 +654,9 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 					s.copy_dst[k]      = b[4] | uint64_t {b[5]} << 32u;
 					s.copy_bytes[k]    = b[6] & 0x03ffffffu;
 					++s.ncopies;
+					c.tras_raro = b + len; // (F2b: una copia de la DCB no la reproduce la lista)
 				} else {
-					Add(c.pass, CPasos);
+					Add(c.pass, CPasos), c.tras_raro = b + len;
 				}
 				break;
 			case P::IT_SET_UCONFIG_REG:
@@ -652,14 +666,14 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 			case P::IT_NUM_INSTANCES: break;
 			case P::IT_DISPATCH_DIRECT:
 			case P::IT_DISPATCH_INDIRECT:
-				Add(c.pass, CDispatches);
+				Add(c.pass, CDispatches), c.tras_raro = b + len;
 				EmitDispatch(c, b, len); // (F6: a la lista, VERIFICAR en el hilo de render)
 				break;
 			default:
 				if (IsDrawOp(op)) {
 					Emit(c, b, len);
 				} else {
-					Add(c.pass, CDesconocidos);
+					Add(c.pass, CDesconocidos), c.tras_raro = b + len;
 					g_unknown_op[op].fetch_add(1, std::memory_order_relaxed);
 				}
 				break;
@@ -693,6 +707,7 @@ inline void OnAlloc(const void* buf, const uint32_t* before, const uint32_t* ptr
 	if (c == nullptr) return;
 	if (draw && __rdtsc() - c->opened_tsc > StaleTsc) {
 		Add(c->pass, CCaducadas);
+		if (c->sombras) RnSombras::OnAbort(static_cast<uint32_t>(c - g_caps));
 		Close(c);
 		return;
 	}
@@ -702,9 +717,9 @@ inline void OnAlloc(const void* buf, const uint32_t* before, const uint32_t* ptr
 				c->ranges[c->nranges][0] = c->scan;
 				c->ranges[c->nranges][1] = before;
 				++c->nranges;
-				Add(c->pass, CTrozos);
+				Add(c->pass, CTrozos), ++c->raros;
 			} else {
-				Add(c->pass, CTrozosPerdidos);
+				Add(c->pass, CTrozosPerdidos), ++c->raros;
 			}
 		}
 		c->scan = ptr;
@@ -722,6 +737,7 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 	Cap* c = Find(buf);
 	if (c != nullptr && __rdtsc() - c->opened_tsc > StaleTsc) {
 		Add(c->pass, CCaducadas);
+		if (c->sombras) RnSombras::OnAbort(static_cast<uint32_t>(c - g_caps));
 		Close(c);
 		c = nullptr;
 	}
@@ -736,6 +752,7 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 		}
 		ScanTo(*c, cmd); // (el ultimo draw ya esta completo)
 		Add(c->pass, CCerradas);
+		if (c->sombras) RnSombras::OnClose(static_cast<uint32_t>(c - g_caps), cmd, c->raros, c->tras_raro); // (F2b: grabar y asociar)
 		Close(c);
 		return;
 	}
@@ -749,7 +766,12 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 	c->nranges = 0;
 	c->scan    = cmd + 8;
 	c->opened_tsc = __rdtsc();
+	c->raros      = 0;
+	c->tras_raro  = nullptr;
 	c->s.Reset();
+	// (F2b) Una cascada de sombras con rn-sombras activo: su lista de Vulkan se abre con el ambito (rn-envio).
+	c->sombras = g_pass_shadow[pass] && RnSombras::Activo();
+	if (c->sombras) RnSombras::OnOpen(static_cast<uint32_t>(c - g_caps), g_pass_name[pass], cmd);
 	Add(pass, CInstancias);
 }
 
