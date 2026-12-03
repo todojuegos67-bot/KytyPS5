@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "local/ab-interruptores.h"
+#include "local/local-platform.h" // (paso 2d: hilos de fondo)
 
 namespace CullNativo {
 
@@ -125,6 +126,7 @@ struct Resultado {
 	std::vector<uint8_t>     frontera; // (v9) por trozo: su instancia estuvo cerca de un umbral (LOD/vista) hace poco
 	std::vector<float>       det;      // (v9) por trozo, para el volcado: par actual, par anterior, fundido, valor de vista // (v6) con LOD e instancias del LOD nativo: las 4 salidas comparables
 	std::array<uint32_t, 88> cb {};
+	uint32_t                 cb_bytes = 352; // (paso 2d) 284 en las cascadas: comparar solo esos bytes
 	std::vector<uint32_t> bits[4];
 	std::vector<uint32_t> hiz;
 };
@@ -788,6 +790,7 @@ template <typename Leer>
 	r->frontera.assign(uint64_t {grupos} * 32u, 0);
 	r->cb_at    = t[2].Base();
 	r->cb       = cb;
+	r->cb_bytes = 284;
 	r->completo = true;
 	r->cascada  = true;
 	const uint64_t n_leer = std::min<uint64_t>(trozos, tro.Records());
@@ -980,6 +983,8 @@ inline void Trabajar(Instantanea& ins) {
 	}
 }
 inline void Hilo() {
+	LocalPlatform::SetThreadName("Kyty.CullVerifica");
+	LocalPlatform::MakeBackgroundThread(std::getenv("KYTY_RENDER_CPUS"));
 	for (;;) {
 		std::vector<Instantanea> lote;
 		{
@@ -1060,15 +1065,17 @@ inline void NotaAsentado(uint64_t bits_at, bool lectura, uint64_t us) noexcept {
 	uint64_t m = l.max_us[c].load(std::memory_order_relaxed);
 	while (us > m && !l.max_us[c].compare_exchange_weak(m, us, std::memory_order_relaxed)) {}
 }
-enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NN };
-inline const char* const kMotNat[NN] = {"ruta B vista", "forma", "tabla", "CB", "trozos GPU/grandes", "salidas con bytes de la GPU (o put-in)",
-                                        "LOD frio/desconocido", "LOD del hilo aparte atrasado", "muestra de verificacion"};
+enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NGrandes, NN };
+inline const char* const kMotNat[NN] = {"ruta B vista", "forma", "tabla", "CB", "trozos escritos por la GPU", "salidas con bytes de la GPU (o put-in)",
+                                        "LOD frio/desconocido", "LOD del hilo aparte atrasado", "muestra de verificacion", "trozos de mas de 8 MiB"};
 struct Nat {
 	std::atomic<uint64_t> nativos {0}, rech[NN] {}, calc_ns {0}, espera_ns {0}, espera_max_ns {0}, escritos {0}, escritos_lentos {0},
 	    fallo_escritura {0}, tibios_tarde {0}, aplazadas {0}, fallo_etiqueta {0}, etiq_ns {0}, asent_nativo_saltado {0},
 	    asent_nativo_vigilado {0}, casc_nativos {0}, casc_gpu {0}, lod_espera_ns {0}, lod_tarde {0}, intactos {0}, pisados {0},
 	    etiq_no[8] {}, etiq_eop_espera {0}, hook_ns[2] {}, hook_n[2] {}, fase_ns[8] {};
 	std::vector<std::pair<uint64_t, uint64_t>> etiquetas; // (paso 2b) aplazadas: (direccion, valor), bajo m
+	int64_t                                    etiq_t0 = 0; // (paso 2d) cuando se aplazo la primera pendiente (bajo m)
+	std::atomic<uint64_t>                      etiq_lat_ns {0}, etiq_lat_max {0}, eop_pendientes {0};
 	std::atomic<int64_t> pendientes {0};
 	std::mutex           m;
 	std::condition_variable cv;
@@ -1211,9 +1218,13 @@ inline void ArrancarGrupo(Escribir escribir, LeerCrudo leer_crudo) {
 	std::lock_guard lock(g_nat.m);
 	if (g_nat.arrancado) return;
 	g_nat.arrancado = true;
-	const unsigned n = std::clamp(std::thread::hardware_concurrency() / 4u, 2u, 4u);
+	// (paso 2d) 2 hilos por debajo de la prioridad normal (y fuera de KYTY_RENDER_CPUS): no compiten con el render ni con
+	// los hilos del juego (log 20261203-204042-517: +459 ms/s de CPU del proceso en la ventana D).
+	const unsigned n = 2;
 	for (unsigned i = 0; i < n; ++i)
 		std::thread([escribir, leer_crudo] {
+			LocalPlatform::SetThreadName("Kyty.CullNativo");
+			LocalPlatform::MakeBackgroundThread(std::getenv("KYTY_RENDER_CPUS"));
 			for (;;) {
 				Instantanea ins;
 				{
@@ -1232,6 +1243,13 @@ inline void ArrancarGrupo(Escribir escribir, LeerCrudo leer_crudo) {
 						else if (g_nota_etiqueta != nullptr) g_nota_etiqueta(at, valor);
 						g_nat.etiq_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t_et), std::memory_order_relaxed);
 					}
+					if (!g_nat.etiquetas.empty() && g_nat.etiq_t0 != 0) {
+						const uint64_t lat = static_cast<uint64_t>(AhoraNs() - g_nat.etiq_t0);
+						g_nat.etiq_lat_ns.fetch_add(lat, std::memory_order_relaxed);
+						uint64_t m = g_nat.etiq_lat_max.load(std::memory_order_relaxed);
+						while (lat > m && !g_nat.etiq_lat_max.compare_exchange_weak(m, lat, std::memory_order_relaxed)) {}
+					}
+					g_nat.etiq_t0 = 0;
 					g_nat.etiquetas.clear();
 					g_nat.cv.notify_all();
 				}
@@ -1249,6 +1267,7 @@ inline bool AplazarEtiqueta(uint64_t at, uint64_t valor) {
 		return false;
 	}
 	g_nat.etiquetas.emplace_back(at, valor);
+	if (g_nat.etiq_t0 == 0) g_nat.etiq_t0 = AhoraNs();
 	g_nat.aplazadas.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
@@ -1309,7 +1328,8 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 	if (trozos == 0 || (trozos + 31u) / 32u != gx || tro.Stride() < 64 || tro.Base() < 0x10000) return no(NForma);
 	{
 		const uint64_t n = std::min<uint64_t>(trozos, tro.Records()) * tro.Stride();
-		if (n == 0 || n > (uint64_t {1} << 20u) || !TrozosLimpios(tro.Base(), n, leer)) return no(NTrozos);
+		if (n > (uint64_t {8} << 20u)) return no(NGrandes);
+		if (n == 0 || !TrozosLimpios(tro.Base(), n, leer)) return no(NTrozos);
 		ins.trozos_at = tro.Base();
 		ins.trozos_n  = n;
 	}
@@ -1382,7 +1402,8 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 	Fase(FTablaCb);
 	{
 		const uint64_t n = std::min<uint64_t>(trozos, t[1].Records()) * t[1].Stride();
-		if (n == 0 || n > (uint64_t {1} << 20u)) return no(NTrozos);
+		if (n == 0) return no(NTrozos);
+		if (n > (uint64_t {8} << 20u)) return no(NGrandes); // (paso 2d: antes 1 MiB; los copia el grupo de hilos)
 		// (paso 2b) Los trozos son datos fijos de la malla: comprobados sin GPU una vez por segundo y por bufer (antes una
 		// copia de hasta 1 MiB por dispatch en el hilo de render), leidos por el grupo de hilos.
 		if (!TrozosLimpios(t[1].Base(), n, leer)) return no(NTrozos);
@@ -1425,7 +1446,10 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 // escritos (el juego lee los bits en cuanto ve la etiqueta). Con tope de seguridad: avisa si pasa de 50 ms.
 inline void AntesDeEtiqueta(bool fin_de_pipe = false) {
 	if (g_nat.pendientes.load(std::memory_order_acquire) == 0) return;
-	if (fin_de_pipe) g_nat.etiq_eop_espera.fetch_add(1, std::memory_order_relaxed);
+	if (fin_de_pipe) { // (paso 2d) un fin de pipe no espera: solo la CPU lee los bits, detras de la etiqueta del XPR (aplazada)
+		g_nat.eop_pendientes.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
 	const int64_t t0 = AhoraNs();
 	std::unique_lock lock(g_nat.m);
 	while (g_nat.pendientes.load(std::memory_order_acquire) != 0) {
@@ -1474,6 +1498,9 @@ inline void InformeAb(double fot_total) {
 		            x(g_nat.lod_espera_ns) / 1e6, static_cast<unsigned long long>(x(g_nat.lod_tarde)),
 		            static_cast<unsigned long long>(x(g_nat.intactos)), static_cast<unsigned long long>(x(g_nat.pisados)));
 	}
+	std::printf("[cull-nativo-ab] etiqueta aplazada -> escrita (lo que el juego la espera de mas): %.2f ms en total, la mayor %.2f ms | fin de "
+	            "pipe con culls pendientes (ya no se espera: la GPU no lee esos bits) %llu\n",
+	            x(g_nat.etiq_lat_ns) / 1e6, x(g_nat.etiq_lat_max) / 1e6, static_cast<unsigned long long>(x(g_nat.eop_pendientes)));
 	std::printf("[cull-nativo-ab] etiquetas del XPR escritas por el grupo de hilos (sin esperar en el render) %llu, FALLOS %llu, %.2f ms | "
 	            "asentados de salidas nativas sin nada que traer (saltados) %llu, en pagina vigilada por otros bytes de la GPU (asentados como "
 	            "siempre) %llu\n",
@@ -1559,7 +1586,7 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 		if (ta < 0x10000 || !crudo(ta, tt.data(), sizeof(tt))) return;
 		QuitarNativa(tt[0].Base());
 		QuitarNativa(tt[1].Base());
-		if (g_muestreo_c.fetch_add(1, std::memory_order_relaxed) % Cada() != 0) return;
+		if (g_muestreo_c.fetch_add(1, std::memory_order_relaxed) % (Cada() * (VentanaNativa() ? 8u : 1u)) != 0) return;
 		t_muestreado = true;
 		Instantanea ins;
 		ins.cascada = true;
@@ -1611,7 +1638,8 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 				QuitarNativa(tt[k].Base()); // (paso 2b: si va a la GPU deja de ser nativa; Consumir la vuelve a poner)
 			}
 	}
-	if (g_muestreo.fetch_add(1, std::memory_order_relaxed) % Cada() != 0) return;
+	// (paso 2d) En la ventana nativa la muestra (que va a la GPU y trae lecturas de vuelta) es 8 veces mas rara.
+	if (g_muestreo.fetch_add(1, std::memory_order_relaxed) % (Cada() * (VentanaNativa() ? 8u : 1u)) != 0) return;
 	t_muestreado = true; // (este va a la GPU y se compara: el modo nativo no lo toma)
 	if (indirecto != 0 || hilos_x != 32 || gy != 1 || gz != 1) {
 		g_c.rech[RForma].fetch_add(1, std::memory_order_relaxed);
@@ -1704,7 +1732,7 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 	}
 	if (r->cb_at != 0) { // (v5) el CB del juego sigue siendo el de este calculo?
 		std::array<uint32_t, 88> ahora {};
-		if (!crudo(r->cb_at, ahora.data(), sizeof(ahora)) || ahora != r->cb) {
+		if (!crudo(r->cb_at, ahora.data(), r->cb_bytes) || std::memcmp(ahora.data(), r->cb.data(), r->cb_bytes) != 0) {
 			g_c.obsoletos.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
