@@ -2166,8 +2166,9 @@ uint32_t SettleChunkBitsFix(uint64_t bits_at, uint64_t mask2_at, uint64_t bytes,
 		const auto leer = [](uint64_t at, void* out, uint64_t n) {
 			return !Libs::LibKernel::Memory::ReadFaults(at, n) && Common::GuardedCopy(out, reinterpret_cast<const void*>(at), n) == 0;
 		};
-		CullNativo::Comparar(bits_at, bytes, leer);
-		if (mask2_at != 0) CullNativo::Comparar(mask2_at, bytes, leer);
+		const auto crudo = [](uint64_t at, void* out, uint64_t n) { return Libs::LibKernel::Memory::TryReadBackingToHost(at, out, n); };
+		CullNativo::Comparar(bits_at, bytes, leer, crudo);
+		if (mask2_at != 0) CullNativo::Comparar(mask2_at, bytes, leer, crudo);
 		CullNativo::Informe(Copia1::g_frames.load(std::memory_order_relaxed));
 	}
 	CullBits::SettleEnd((flags & Libs::LibKernel::Memory::RaizSettleReadback) != 0, us); // (cull-bits)
