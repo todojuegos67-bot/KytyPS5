@@ -280,12 +280,33 @@ enum Desc : uint32_t {
 	DSinIndices,    // sin INDEX_BASE en la DCB
 	DSinTipoIndice, // sin VGT_INDEX_TYPE en la DCB
 	DSinCamara,     // la copia de la vista de la cascada al bufer de camara no esta en la DCB
-	DPsPuesto,      // hay PS distinto de 0 (recorte alfa: no es solo profundidad)
+	DPsPuesto,      // hay un PS desconocido (recorte / fundido sin recompilar)
+	DPsFundido,     // (12-03) PS de fundido conocido con su fundido ACTIVO (este objeto se esta fundiendo: puede descartar)
+	DPsSinDatos,    // (12-03) PS de fundido conocido sin poder leer su interruptor (lista del PS)
 	Descs
 };
 inline constexpr const char* DescNames[Descs] = {"-",           "COMPLETA",      "vs_otro",        "vs_ilegible",
                                                  "sin_tabla",   "tabla_ilegible", "no_indexado",   "sin_indices",
-                                                 "sin_tipo_indice", "sin_camara",  "ps_puesto"};
+                                                 "sin_tipo_indice", "sin_camara",  "ps_puesto",    "ps_fundido_activo",
+                                                 "ps_sin_datos"};
+// (12-03, log 20261203-103501-793: el 98 % de los draws indexados con VS conocido llevan PS) Los PS conocidos de las
+// sombras (materials/!cookedshaders/.../*.csdr, llvm-mc gfx1013):
+//  - 8c3e2137be9ee141 (3 dwords): `exp null ... done vm; s_endpgm`: no descarta nada = PS nulo.
+//  - 8db9a74651efd128 (121): fundido por distancia por INSTANCIA: lee del bufer de instancias (V# de la lista del PS
+//    [2]+0x10, indice = attr1.x = el de la instancia) el dword +152; si es 0 salta al final sin descartar (v_cmpx_ne_u32
+//    0, v2; s_cbranch_execz); si no, compara un ruido (T# camara+0xa00, S# lista[5]+0xb0) con la distancia normalizada
+//    (+128..+144) y descarta.
+//  - c490792e53f3dbac (118): el mismo fundido por OBJETO: interruptor en (lista del PS)[3]+0x28 (s_cmp_lg_u32 0; si es 0,
+//    s_cbranch_scc0 al final sin descartar); parametros en [3]+0x10..+0x40.
+// Con el interruptor a 0 el PS no descarta nada: el draw es solo profundidad y se describe COMPLETO (sin PS). Con el
+// fundido activo: DPsFundido (lo dibuja el camino de siempre hasta recompilar el fundido).
+enum PsClase : uint32_t { PsDesconocido = 0, PsNulo = 1, PsFundidoInstancia = 2, PsFundidoObjeto = 3 };
+[[nodiscard]] inline PsClase ClaseDePs(uint64_t h, uint32_t dw) {
+	if (h == 0x8c3e2137be9ee141ull && dw == 3) return PsNulo;
+	if (h == 0x8db9a74651efd128ull && dw == 121) return PsFundidoInstancia;
+	if (h == 0xc490792e53f3dbacull && dw == 118) return PsFundidoObjeto;
+	return PsDesconocido;
+}
 constexpr uint64_t ShadowVsFnv = 0x8dfa4189bc0b0195ull;
 constexpr uint32_t ShadowVsDw  = 121;
 // (12-03, log 20261203-095710-310: el 93 % de los draws indexados de las cascadas) Los VS de profundidad instanciados de
@@ -596,6 +617,7 @@ inline void Close(Cap* c) {
 	const int vs = IsShadowVs(Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_ES], s.sh[P::SPI_SHADER_PGM_HI_ES]));
 	if (vs < 0) return DVsIlegible;
 	if (vs == 0) return DVsOtro;
+	PsClase ps_clase = PsNulo;
 	if (s.HasSh(P::SPI_SHADER_PGM_LO_PS) && s.HasSh(P::SPI_SHADER_PGM_HI_PS)) {
 		const uint64_t ps = Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_PS], s.sh[P::SPI_SHADER_PGM_HI_PS]);
 		if (ps != 0) {
@@ -607,8 +629,22 @@ inline void Close(Cap* c) {
 				if (!ProgramHash(ps, ph[pi], pd[pi])) ph[pi] = 0;
 			}
 			if (ph[pi] != 0) NotePs(ph[pi], pd[pi], ps); // (diagnostico: que PS de recorte llevan)
-			return DPsPuesto;
+			ps_clase = ph[pi] != 0 ? ClaseDePs(ph[pi], pd[pi]) : PsDesconocido;
+			if (ps_clase == PsDesconocido) return DPsPuesto;
 		}
+	}
+	// La lista del PS (USER_DATA_PS_0/1): para el interruptor de los PS de fundido.
+	uint64_t ps_list = 0;
+	if (ps_clase == PsFundidoInstancia || ps_clase == PsFundidoObjeto) {
+		if (!s.HasSh(P::SPI_SHADER_USER_DATA_PS_0) || !s.HasSh(P::SPI_SHADER_USER_DATA_PS_0 + 1u)) return DPsSinDatos;
+		ps_list = (s.sh[P::SPI_SHADER_USER_DATA_PS_0] | uint64_t {s.sh[P::SPI_SHADER_USER_DATA_PS_0 + 1u]} << 32u) &
+		          0xffffffffffffull;
+		if (!Readable(ps_list, 32)) return DPsSinDatos;
+	}
+	if (ps_clase == PsFundidoObjeto) { // [3]+0x28 != 0: fundido activo
+		const uint64_t l3 = *reinterpret_cast<const uint64_t*>(ps_list + 0x18) & 0xffffffffffffull;
+		if (!Readable(l3 + 0x28, 4)) return DPsSinDatos;
+		if (*reinterpret_cast<const uint32_t*>(l3 + 0x28) != 0) return DPsFundido;
 	}
 	if (!s.HasSh(P::SPI_SHADER_USER_DATA_GS_0) || !s.HasSh(P::SPI_SHADER_USER_DATA_GS_0 + 1u)) return DSinTabla;
 	if (!s.idx_set) return DSinIndices;
@@ -635,8 +671,20 @@ inline void Close(Cap* c) {
 			r.s10_asumido = 0;
 		}
 		if (ostride < 48u || idx >= o[2]) return DTablaIlegible;
+		if (ps_clase == PsFundidoInstancia) {
+			// (8db9a7) el dword +152 del elemento de la instancia en el bufer de la lista del PS [2]+0x10
+			const uint64_t p2 = *reinterpret_cast<const uint64_t*>(ps_list + 0x10) & 0xffffffffffffull;
+			if (!Readable(p2 + 0x10, 16)) return DPsSinDatos;
+			uint32_t pv[4];
+			std::memcpy(pv, reinterpret_cast<const void*>(p2 + 0x10), sizeof(pv));
+			const uint64_t pbase   = pv[0] | uint64_t {pv[1] & 0xffffu} << 32u;
+			const uint32_t pstride = (pv[1] >> 16u) & 0x3fffu;
+			if (pstride < 156u || idx >= pv[2] || !Readable(pbase + uint64_t {idx} * pstride + 152u, 4)) return DPsSinDatos;
+			if (*reinterpret_cast<const uint32_t*>(pbase + uint64_t {idx} * pstride + 152u) != 0) return DPsFundido;
+		}
 		obase += uint64_t {idx} * ostride;
 	}
+	if (vs == 1 && ps_clase == PsFundidoInstancia) return DPsSinDatos; // (indice de instancia solo en los instanciados)
 	if (!Readable(obase, 0x30)) return DTablaIlegible;
 	// La camara: la ultima copia de la DCB cuyo destino es lista[1] (la vista de la cascada), entera (0x720 bytes).
 	uint64_t cam = 0;
@@ -1123,6 +1171,32 @@ inline void MaybeReport() {
 				return g_ps_vistos[a].n.load(std::memory_order_relaxed) > g_ps_vistos[b].n.load(std::memory_order_relaxed);
 			});
 			if (pm != 0) {
+				// (12-03) El codigo ENTERO de los 6 PS desconocidos mas usados, una vez cada uno (para recompilarlos sin
+				// buscarlos en los .csdr): se relee de su direccion de ejemplo y se comprueba su hash antes de volcarlo.
+				static uint64_t volcados[6] {};
+				for (uint32_t k = 0, hechos = 0; k < pm && hechos < 6; ++k) {
+					const auto&    v = g_ps_vistos[pidx[k]];
+					const uint64_t h = v.hash.load(std::memory_order_relaxed);
+					if (ClaseDePs(h, v.dw) != PsDesconocido) continue;
+					++hechos;
+					bool ya = false;
+					for (auto x: volcados) ya = ya || x == h;
+					if (ya) continue;
+					uint64_t h2 = 0;
+					uint32_t d2 = 0;
+					if (!ProgramHash(v.addr, h2, d2) || h2 != h || d2 != v.dw) continue;
+					for (auto& x: volcados)
+						if (x == 0) {
+							x = h;
+							break;
+						}
+					const auto* w = reinterpret_cast<const uint32_t*>(v.addr);
+					for (uint32_t i = 0; i < d2; i += 16) {
+						std::printf("[render-nativo] PS %016llx +%04x:", static_cast<unsigned long long>(h), i * 4u);
+						for (uint32_t j = i; j < i + 16 && j < d2; ++j) std::printf(" %08x", w[j]);
+						std::printf("\n");
+					}
+				}
 				std::printf("[render-nativo] PS de los draws de sombras con VS conocido (acumulado, FNV/dwords/usos):");
 				for (uint32_t k = 0; k < pm && k < 8; ++k)
 					std::printf(" %016llx/%u/%llu", static_cast<unsigned long long>(g_ps_vistos[pidx[k]].hash.load(std::memory_order_relaxed)),
