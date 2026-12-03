@@ -43,6 +43,11 @@ inline void Unregister() noexcept {
 	if (On()) UnregisterSlow();
 }
 
+// (estado, KYTY_AUDIO_VIGIA) kernel/pthread.cpp: el argumento de "ncaPumpThread" (su objeto: +0x58 el sistema de
+// mezcla, Ghidra 0x1ddbc00) y como saber el hilo del SO que tiene un mutex del juego (el cerrojo global de Scream).
+inline std::atomic<uint64_t> g_pump_arg {0};
+inline uint64_t (*g_mutex_owner_tid)(uint64_t mutex_handle) noexcept = nullptr;
+
 // libs/audio.cpp: cada salida de un puerto principal con dispositivo.
 void NoteOutputSlow() noexcept;
 inline void NoteOutput() noexcept {

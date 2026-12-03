@@ -68,6 +68,69 @@ std::string NameOf(uint64_t a) {
 	return Perfil::Name(a);
 }
 
+// (estado) Lecturas de la memoria del juego a prueba de punteros malos o paginas vigiladas (sin faltas, sin efectos).
+template <typename T>
+bool Rd(uint64_t a, T* v) {
+	SIZE_T got = 0;
+	return a != 0 && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(a), v, sizeof(T), &got) &&
+	       got == sizeof(T);
+}
+
+// (estado) Lo que el juego tenia en marcha para el sonido en esta muestra (Ghidra, eboot 01.007.000):
+// - mezcla: el sistema (objeto de ncaPumpThread +0x58; el argumento del hilo es {0x1ddbc00, objeto}, 0x1ddd5d0):
+//   +0x5fe38 granos pedidos por la bomba (0x1de02c0), +0x5fe3c granos hechos (0x1ddffa0); pedidos > hechos = un trabajo
+//   de mezcla encolado o corriendo (la bomba no pide otro hasta que acabe: solo encola si hechos == pedidos);
+// - NCATaskQueue (puntero en 0x2f09ca8, QueueJob 0x8c3c40 / ProcessJobArray 0x8ce740): [0] = 1 un ProcessJobArray
+//   entregado al sistema de trabajos BPE y sin acabar; trabajos esperando ((+0x20 - +0x18) / 0x18) y en proceso
+//   ((+0x48 - +0x40) / 0x18);
+// - el cerrojo global de Scream (mutex en 0x3362c48, 0x1da78d0 / 0x1dc0270; lo toman la mezcla y snd_* del juego): su dueno.
+std::string Estado(uint64_t* owner_tid) {
+	*owner_tid = 0;
+	char        buf[384];
+	std::string out;
+	uint64_t    arg = g_pump_arg.load(std::memory_order_acquire), fn = 0, obj = 0, sys = 0;
+	uint32_t    req = 0, done = 0, jobs = 0;
+	if (Rd(arg, &fn) && fn == EbootBegin + 0x1ddbc00 && Rd(arg + 8, &obj) && Rd(obj + 0x58, &sys) &&
+	    Rd(sys + 0x5fe38, &req) && Rd(sys + 0x5fe3c, &done) && Rd(sys + 0x6006c, &jobs)) {
+		std::snprintf(buf, sizeof(buf), "mezcla: granos pedidos %u hechos %u (%s), trabajos de mezcla encolados %u", req, done,
+		              req != done ? "UN TRABAJO DE MEZCLA SIN ACABAR" : "la bomba no ha pedido", jobs);
+		out += buf;
+	} else {
+		std::snprintf(buf, sizeof(buf), "mezcla: ilegible (arg 0x%llx fn 0x%llx)", static_cast<unsigned long long>(arg),
+		              static_cast<unsigned long long>(fn));
+		out += buf;
+	}
+	uint64_t q = 0, b0 = 0, b1 = 0, p0 = 0, p1 = 0, spin = 0;
+	uint8_t  run = 0;
+	if (Rd(EbootBegin + 0x2f09ca8, &q) && Rd(q, &run) && Rd(q + 8, &spin) && Rd(q + 0x18, &b0) && Rd(q + 0x20, &b1) &&
+	    Rd(q + 0x40, &p0) && Rd(q + 0x48, &p1)) {
+		std::snprintf(buf, sizeof(buf), " | NCATaskQueue: ProcessJobArray %s, esperando %lld, en proceso %lld%s",
+		              run != 0 ? "ENTREGADO SIN ACABAR" : "parado", static_cast<long long>((b1 - b0) / 0x18),
+		              static_cast<long long>((p1 - p0) / 0x18), spin != 0 ? ", su cerrojo cogido" : "");
+		out += buf;
+	} else {
+		out += " | NCATaskQueue: ilegible";
+	}
+	uint64_t m = 0;
+	if (Rd(EbootBegin + 0x3362c48, &m) && g_mutex_owner_tid != nullptr) {
+		*owner_tid = g_mutex_owner_tid(m);
+		if (*owner_tid == 0) {
+			out += " | cerrojo Scream: libre";
+		} else {
+			const char*    who = "no apuntado";
+			const uint32_t n   = std::min(g_count.load(std::memory_order_acquire), MaxThreads);
+			for (uint32_t i = 0; i < n; ++i)
+				if (g_threads[i].ready.load(std::memory_order_acquire) && g_threads[i].tid == *owner_tid) who = g_threads[i].name;
+			std::snprintf(buf, sizeof(buf), " | cerrojo Scream: COGIDO por %s (tid %llu, marcado DUENO-SCREAM abajo)", who,
+			              static_cast<unsigned long long>(*owner_tid));
+			out += buf;
+		}
+	} else {
+		out += " | cerrojo Scream: ilegible";
+	}
+	return out;
+}
+
 bool InExe(uint64_t a) {
 	const auto* m = Perfil::FindModule(a);
 	return m != nullptr && m->name == "exe";
@@ -81,6 +144,7 @@ void Run() {
 	uint32_t                   samples = 0, reports = 0;
 	uint64_t                   r0 = 0, b0 = 0, us0 = 0, s0 = 0;
 	std::map<std::string, int> groups;
+	std::vector<std::string>   estados; // (estado: una linea por muestra)
 	uint32_t                   threads_seen = 0;
 	uint64_t                   words[Words];
 	for (;;) {
@@ -118,6 +182,7 @@ void Run() {
 			            g_reads_in_flight_max.load(std::memory_order_relaxed), samples, threads_seen);
 			for (size_t i = 0; i < sorted.size() && i < 24; ++i)
 				std::printf("[audio-hueco]   %d x %s\n", sorted[i].first, sorted[i].second.c_str());
+			for (const auto& e: estados) std::printf("[audio-hueco]   estado %s\n", e.c_str());
 			std::fflush(stdout);
 			continue;
 		}
@@ -129,6 +194,7 @@ void Run() {
 			gap_from = now - start;
 			samples  = 0;
 			groups.clear();
+			estados.clear();
 			threads_seen = 0;
 			r0           = g_reads.load(std::memory_order_relaxed);
 			b0           = g_read_bytes.load(std::memory_order_relaxed);
@@ -139,6 +205,12 @@ void Run() {
 		if (reports >= MaxReports || samples >= std::size(SampleAtUs) || now - last < SampleAtUs[samples]) continue;
 		++samples;
 		threads_seen = 0;
+		uint64_t owner_tid = 0;
+		{
+			char at[48];
+			std::snprintf(at, sizeof(at), "a los %llu ms: ", static_cast<unsigned long long>((now - last) / 1000));
+			estados.push_back(at + Estado(&owner_tid));
+		}
 		for (uint32_t i = 0; i < n; ++i) {
 			Thread& t = g_threads[i];
 			if (!t.ready.load(std::memory_order_acquire) || !t.alive.load(std::memory_order_acquire) || t.handle == 0) continue;
@@ -147,7 +219,8 @@ void Run() {
 			++threads_seen;
 			// (Tras ResumeThread: nombrar no asigna con el hilo parado. La cache de modulos de Perfil::Name, con su cerrojo.)
 			AcquireSRWLockExclusive(&Perfil::g_write_lock);
-			std::string key = Group(t.name) + " | " + NameOf(words[0]);
+			std::string key = (owner_tid != 0 && t.tid == owner_tid ? std::string("DUENO-SCREAM ") : std::string()) + Group(t.name) +
+			                  " | " + NameOf(words[0]);
 			for (size_t k = 0; k < Words && words[k] != 0; ++k) {
 				if (words[k] < EbootBegin && InExe(words[k])) {
 					if (k != 0) key += " | " + NameOf(words[k]);
