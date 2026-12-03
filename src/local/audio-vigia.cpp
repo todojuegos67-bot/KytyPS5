@@ -3,7 +3,7 @@
 #include "local/audio-vigia.h"
 
 #include "local/local-platform.h"
-#include "local/nca-espera.h"
+#include "local/cola-viva.h"
 
 #include <algorithm>
 #include <atomic>
@@ -47,7 +47,7 @@ struct Thread {
 Thread                g_threads[MaxThreads];
 std::atomic<uint32_t> g_count {0};
 std::atomic<uint64_t> g_last_us {0};
-uint64_t              g_tsc0 = 0, g_us0 = 0; // (nca-espera) TSC y reloj al arrancar el vigia: ticks por us
+uint64_t              g_tsc0 = 0, g_us0 = 0; // (cola-viva) TSC y reloj al arrancar el vigia: ticks por us
 
 uint64_t NowUs() {
 	return static_cast<uint64_t>(
@@ -114,7 +114,7 @@ std::string Estado(uint64_t* owner_tid) {
 	} else {
 		out += " | NCATaskQueue: ilegible";
 	}
-	// (nca-espera) Los workers del sistema de trabajos (Ghidra: q[0x2ee6550] + 8 = planificador; +0xaa0 workers; por indice
+	// (cola-viva) Los workers del sistema de trabajos (Ghidra: q[0x2ee6550] + 8 = planificador; +0xaa0 workers; por indice
 	// +0xab0 + i*0x10 trabajo actual (funcion en +0x10, o +0x50 si +8 y +0x10 son 0), +0xe10 + i*8 TSC de su inicio
 	// (0x83c1e0); +0xf08 grupos desde +0xf10 (0x9220 cada uno), +0x91e0 + i*4 = trabajos clavados a ese worker esperando
 	// (fibras suspendidas con bandera 8, solo las reanuda el); +0xe90 + i*8 entrega directa).
@@ -154,11 +154,11 @@ std::string Estado(uint64_t* owner_tid) {
 		} else {
 			out += " | workers: ilegible";
 		}
-		if (NcaEspera::On()) {
-			std::snprintf(buf, sizeof(buf), " | nca-espera: esperas %llu, en el emulador %llu, al juego %llu",
-			              static_cast<unsigned long long>(NcaEspera::g_esperas.load(std::memory_order_relaxed)),
-			              static_cast<unsigned long long>(NcaEspera::g_nativas.load(std::memory_order_relaxed)),
-			              static_cast<unsigned long long>(NcaEspera::g_al_juego.load(std::memory_order_relaxed)));
+		if (ColaViva::On()) {
+			std::snprintf(buf, sizeof(buf), " | cola-viva: trabajo visto antes de dormir %llu, girando %llu (giros %llu)",
+			              static_cast<unsigned long long>(ColaViva::g_vistos.load(std::memory_order_relaxed)),
+			              static_cast<unsigned long long>(ColaViva::g_al_girar.load(std::memory_order_relaxed)),
+			              static_cast<unsigned long long>(ColaViva::g_giros.load(std::memory_order_relaxed)));
 			out += buf;
 		}
 	}

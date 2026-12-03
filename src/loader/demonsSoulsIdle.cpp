@@ -11,7 +11,7 @@
 #include "local/cadena.h" // (paso-largo)
 #include "local/live-switch.h"
 #include "local/ocio-trabajadores.h" // (ocio1, KYTY_OCIO_AB)
-#include "local/nca-espera.h" // (nca-espera: despertar a los dormidos largos)
+#include "local/cola-viva.h" // (cola-viva, KYTY_COLA_VIVA=1)
 
 #include <atomic>
 #include <chrono>
@@ -62,8 +62,16 @@ void SleepUs(uint32_t us) {
 	if (us != 0) Common::Thread::SleepMicroWithoutSpinning(us);
 }
 
+// (cola-viva, KYTY_COLA_VIVA=1 only) A job queued now: no nap (look again at once), the long sleepers woken.
+bool ColaVivaAntes() {
+	return ColaViva::On() && ColaViva::AntesDeDormir([] {
+		if (OcioTrabajadores::g_largos.load(std::memory_order_relaxed) != 0) OcioTrabajadores::TrabajoCogido();
+	});
+}
+
 void KYTY_SYSV_ABI WaitForWork() {
 	const Cadena::Espera cadena(Cadena::KOcio, nullptr); // (paso-largo)
+	if (ColaVivaAntes()) return;
 	OcioTrabajadores::Vuelta(50, SleepUs); // (ocio1) off: SleepUs(50), as before
 }
 
@@ -127,6 +135,7 @@ void KYTY_SYSV_ABI SpinBackoff(uint64_t last_activity_tsc) {
 		const uint64_t now = TscNow();
 		if (now > last_activity_tsc && now - last_activity_tsc >= a.threshold) us = a.long_us;
 	}
+	if (ColaVivaAntes()) return;
 	OcioTrabajadores::Vuelta(us, SleepUs); // (ocio1) off: SleepUs(us), as before
 }
 
@@ -188,9 +197,7 @@ void Install(Program* program) {
 	Xbyak::ClearError();
 	Xbyak::CodeGenerator code(PageSize, reinterpret_cast<void*>(allocated));
 	(void)OcioTrabajadores::Cfg(); // (ocio1) read (and the TSC timed, when asked) before the job workers run
-	NcaEspera::g_despertar = [] {  // (nca-espera, KYTY_NCA_ESPERA=1 only: the mix's helper is queued)
-		if (OcioTrabajadores::g_largos.load(std::memory_order_relaxed) != 0) OcioTrabajadores::TrabajoCogido();
-	};
+	ColaViva::Preparar(program->base_vaddr, OcioTrabajadores::Cfg().tps); // (cola-viva) KYTY_COLA_VIVA=1 only
 	EmitThunk(code, reinterpret_cast<const void*>(poll), reinterpret_cast<const void*>(&WaitForWork),
 	          &OcioTrabajadores::g_largos, reinterpret_cast<const void*>(&WorkTaken));
 	// The wait for work's backoff, beside it.
