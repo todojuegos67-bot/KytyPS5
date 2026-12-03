@@ -1,5 +1,5 @@
 #pragma once
-// (audio-vigia) KYTY_AUDIO_VIGIA (encendido por defecto; =0 lo apaga): que tiene parado el sonido en cada corte.
+// (audio-vigia) KYTY_AUDIO_VIGIA (APAGADO por defecto hasta probarlo; =1 lo enciende): que tiene parado el sonido en cada corte.
 //
 // Ghidra (eboot 01.007.000): el juego NO saca el audio desde un hilo propio. ncaPumpThread (0x1ddd500 lo crea,
 // bucle 0x1ddbc00) solo mira la cola (sceAudioOut2ContextGetQueueLevel) y pide un grano (0x1de02c0 -> llamada en
@@ -28,7 +28,7 @@ namespace AudioVigia {
 [[nodiscard]] inline bool On() noexcept {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_AUDIO_VIGIA");
-		return v == nullptr || v[0] != '0';
+		return v != nullptr && v[0] == '1';
 	}();
 	return on;
 }

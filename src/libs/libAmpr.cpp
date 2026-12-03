@@ -1776,7 +1776,7 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 		// submitCommandBuffer on its own thread (0x1d35680): the destination is the game's own buffer.
 		static const bool     directo      = [] {
 			const char* v = std::getenv("KYTY_AMPR_DIRECTO");
-			const bool  on = v == nullptr || v[0] != '0';
+			const bool  on = v != nullptr && v[0] == '1';
 			std::printf("[ampr-directo] KYTY_AMPR_DIRECTO=%d: lecturas grandes del juego %s\n", on ? 1 : 0,
 			            on ? "directas al bufer del juego (sin el bufer de 4 MiB por hilo ni la segunda copia)" : "como antes");
 			std::fflush(stdout);
