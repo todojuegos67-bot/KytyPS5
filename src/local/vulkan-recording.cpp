@@ -12,6 +12,7 @@
 #include "tej-repro.h"       // (tej-repro: captura y reproduccion en sombra, KYTY_TEJ=3)
 
 #include <array>
+#include <cstdio>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -24,6 +25,12 @@
 #include <new>
 #include <thread>
 #include <type_traits>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h> // (grabador-lento: RtlCaptureStackBackTrace)
+#endif
 
 extern "C" {
 // 1: record Vulkan commands for the worker thread, draws and descriptor
@@ -173,6 +180,41 @@ struct RecordWait {
     }
 };
 
+// ---- (grabador-lento) A render-thread peak with record_wait=18.0 (log 20261203-234917-345, the BASE window's 37.5 ms
+// frame): the render thread waited 18 ms for this worker and a game thread's read fault behind it (eboot+0xadabc4)
+// 20.9 ms. Which replayed command took the time is not in any line. Here: every chunk the worker replays is timed
+// (one clock read per chunk, one rdtsc per command); a chunk over 4 ms writes one line with its slowest command (the
+// replay thunk's exe offset, for the linker map) and, when that command was a deferred submit, its phases (Kyty.Upload
+// wait, vkEndCommandBuffer, queue lock, vkQueueSubmit). A render-thread drain over 4 ms writes its caller chain.
+// At most 40 lines per run of each kind. KYTY_GRABADOR_LENTO=0: off.
+inline bool GrabadorLentoOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("KYTY_GRABADOR_LENTO");
+        return v == nullptr || *v != '0';
+    }();
+    return on;
+}
+thread_local uint64_t t_fase_upload = 0, t_fase_end = 0, t_fase_lock = 0, t_fase_submit = 0;
+thread_local bool     t_fase_hay    = false;
+std::atomic<int>      g_lento_lineas {0}, g_vaciado_lineas {0};
+uint64_t ExeOffset(const void* p) {
+    const auto a = reinterpret_cast<uint64_t>(p);
+    return a >= 0x140000000ull && a < 0x150000000ull ? a - 0x140000000ull : a;
+}
+void LogDrainCaller(double ms) {
+    if (g_vaciado_lineas.fetch_add(1, std::memory_order_relaxed) >= 40) return;
+    char text[512];
+    int  n = std::snprintf(text, sizeof(text), "[grabador-lento] el hilo de render espero %.1f ms a vaciar Kyty.Record; llamado desde:", ms);
+#if defined(_WIN32)
+    std::array<void*, 8> frames {};
+    const auto count = RtlCaptureStackBackTrace(2, static_cast<unsigned long>(frames.size()), frames.data(), nullptr);
+    for (unsigned i = 0; i < count && n > 0 && n < static_cast<int>(sizeof(text)) - 24; ++i)
+        n += std::snprintf(text + n, sizeof(text) - n, " exe+0x%llx", static_cast<unsigned long long>(ExeOffset(frames[i])));
+#endif
+    std::printf("%s\n", text);
+    std::fflush(stdout);
+}
+
 class Stream;
 thread_local Stream* executing = nullptr;
 class Stream {
@@ -228,6 +270,10 @@ public:
         const EsperaHilos::Espera espera("vaciar el grabador (Kyty.Record)");
         for (auto done = completed.load(std::memory_order_acquire); done != sequence;
              done = completed.load(std::memory_order_acquire)) completed.wait(done, std::memory_order_acquire);
+        if (GrabadorLentoOn()) { // (grabador-lento)
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waiting.start).count();
+            if (ms >= 4.0) LogDrainCaller(ms);
+        }
     }
 private:
     // Producer and consumer only touch a slot while they own it. Release /
@@ -289,14 +335,49 @@ private:
             }
             if (stopping.load(std::memory_order_acquire)) return;
             auto& chunk = chunks[current % ChunkCount];
+            // (grabador-lento) the chunk's time and its slowest command
+            const bool  lento_on = GrabadorLentoOn();
+            const auto  c0       = lento_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+            const uint64_t k0    = lento_on ? __rdtsc() : 0;
+            uint64_t    k_prev = k0, k_max = 0, f_up = 0, f_end = 0, f_lock = 0, f_sub = 0;
+            void (*peor)(void*) = nullptr;
+            uint32_t    n_cmd = 0, peor_i = 0;
+            bool        peor_envio = false;
             for (auto offset = chunk.first; offset != End;) {
                 const auto* header = reinterpret_cast<const Header*>(chunk.data.data() + offset);
+                if (lento_on) t_fase_hay = false;
                 {
                     ParAudit::Timed audit_replay(2); // (A0b) the driver call of one recorded command, 1 in 64 timed
                     header->execute(chunk.data.data() + header->payload);
                 }
+                if (lento_on) {
+                    const uint64_t k = __rdtsc();
+                    if (k - k_prev > k_max) {
+                        k_max = k - k_prev, peor = header->execute, peor_i = n_cmd, peor_envio = t_fase_hay;
+                        if (t_fase_hay) f_up = t_fase_upload, f_end = t_fase_end, f_lock = t_fase_lock, f_sub = t_fase_submit;
+                    }
+                    k_prev = k;
+                    ++n_cmd;
+                }
                 if (header->destroy) header->destroy(chunk.data.data() + header->payload);
                 offset = header->next;
+            }
+            if (lento_on && n_cmd != 0) {
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+                if (ms >= 4.0 && g_lento_lineas.fetch_add(1, std::memory_order_relaxed) < 40) {
+                    const double peor_ms = k_prev > k0 ? ms * static_cast<double>(k_max) / static_cast<double>(k_prev - k0) : 0.0;
+                    if (peor_envio)
+                        std::printf("[grabador-lento] trozo de %u comandos %.1f ms; el peor (n %u) %.1f ms: ENVIO diferido exe+0x%llx "
+                                    "| espera a Kyty.Upload %.2f ms, vkEndCommandBuffer %.2f ms, cerrojo de la cola %.2f ms, "
+                                    "vkQueueSubmit %.2f ms\n",
+                                    n_cmd, ms, peor_i, peor_ms, static_cast<unsigned long long>(ExeOffset(reinterpret_cast<const void*>(peor))),
+                                    f_up / 1000.0, f_end / 1000.0, f_lock / 1000.0, f_sub / 1000.0);
+                    else
+                        std::printf("[grabador-lento] trozo de %u comandos %.1f ms; el peor (n %u) %.1f ms: comando exe+0x%llx "
+                                    "(no es un envio)\n",
+                                    n_cmd, ms, peor_i, peor_ms, static_cast<unsigned long long>(ExeOffset(reinterpret_cast<const void*>(peor))));
+                    std::fflush(stdout);
+                }
             }
             chunk.used = 0;
             chunk.count = 0;
@@ -672,6 +753,9 @@ std::atomic<uint64_t> g_deferred_done {0};
 void NoteDeferredSubmitQueued() { g_deferred_queued.fetch_add(1, std::memory_order_release); }
 uint64_t DeferredSubmitsQueued() { return g_deferred_queued.load(std::memory_order_acquire); }
 uint64_t DeferredSubmitsDone() { return g_deferred_done.load(std::memory_order_acquire); }
+void NoteSubmitPhases(uint64_t upload_us, uint64_t end_us, uint64_t lock_us, uint64_t submit_us) {
+    t_fase_upload = upload_us, t_fase_end = end_us, t_fase_lock = lock_us, t_fase_submit = submit_us, t_fase_hay = true;
+}
 void NoteDeferredSubmitDone() {
     g_deferred_done.fetch_add(1, std::memory_order_release);
     g_deferred_done.notify_all();

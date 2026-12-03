@@ -63,6 +63,9 @@ bool EnqueueDeferred(ReplayPacket replay, std::span<const Segment> segments, boo
 // worker needs for that very submission.
 void NoteDeferredSubmitQueued();
 void NoteDeferredSubmitDone();
+// (grabador-lento) A deferred submit's phases on the worker, in us: waiting for Kyty.Upload, vkEndCommandBuffer, the
+// graphics queue lock, vkQueueSubmit (read by the worker's slow-command line).
+void NoteSubmitPhases(uint64_t upload_us, uint64_t end_us, uint64_t lock_us, uint64_t submit_us);
 void WaitDeferredSubmits();
 // Deferred submissions queued and handed to the driver so far (diagnostics).
 uint64_t DeferredSubmitsQueued();
