@@ -2508,6 +2508,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				if (writes != nullptr && resource.written && (uint64_t {words4[0]} | (words4[1] & 0xffffu)) != 0 &&
 				    words4[2] != 0)
 					*writes = true;
+				RnFases::Vsharp(RnFases::BloqEscrito); // (render-nativo F6f)
 				if (block_stats) ++LiveCensus::g_table_blocks[0];
 				BloquesSub::Timer sub_timer(BloquesSub::YWritten); // (bloques-sub)
 				if (Techo::On()) BloquesSub::Count(BloquesSub::NWritten);
@@ -2718,6 +2719,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				continue;
 			}
 			if (block_stats) ++LiveCensus::g_table_blocks[2];
+			RnFases::Vsharp(RnFases::BloqLeido); // (render-nativo F6f)
 			auto& held    = *entries[i].second;
 			bool  current = held.words == words4 && (held.special == 0 || held.special == table.special_generation);
 			// (bloques-esp) only image starts moved since it was resolved (no mapping move): it holds unless an image
@@ -2785,6 +2787,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				}
 			}
 			if (!current) {
+				RnFases::Vsharp(RnFases::BloqResolver); // (render-nativo F6f)
 				LiveCensus::Scope resolve(LiveCensus::DrawPhase, 0x7ab1e, 5);
 				if (block_stats) ++LiveCensus::g_table_blocks[3];
 				if (sub_on) BloquesSub::Count(BloquesSub::NResolve), BloquesSub::Count(sub_why);
@@ -4818,7 +4821,9 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	{
 		LiveCensus::StatScope stat_blocks(1, 6); // (render3, KYTY_RENDER_STATS: the blocks)
 		MedirFases::Mark(MedirFases::PBlocks); // (medir-fases)
+		RnFases::BloquesEmpieza(); // (render-nativo F6f: bda hasta aqui)
 		blocks_made = TableBlocks(pair, user_data, blocks, &storage_writes);
+		RnFases::BloquesTermina(); // (render-nativo F6f)
 	}
 	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
 	if (!blocks_made) {
@@ -4846,7 +4851,7 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1f, 4);
 	MedirFases::Mark(MedirFases::PEmit); // (medir-fases)
-	RnFases::Marca(RnFases::Bufs); // (render-nativo F6e)
+	RnFases::Marca(RnFases::Args); // (render-nativo F6e/F6f: argumentos indirectos y registro)
 	// Emission, as DispatchDirect's.
 	buffer.EndRendering();
 	const bool chain     = DemonsSouls::ComputeChains(pair.programs[0]->shader_hash);

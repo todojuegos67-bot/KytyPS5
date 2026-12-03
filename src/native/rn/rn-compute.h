@@ -189,6 +189,14 @@ inline std::atomic<uint32_t> g_cs_ex_n {0};
 inline std::atomic<uint64_t> g_cs_last_ms {0};
 inline uint64_t              g_cs_prev[MaxPasses][CsCounts] {};
 
+// (F6f) V# por dispatch de una categoria desde el informe anterior.
+[[nodiscard]] inline double VsDelta(uint32_t p, RnFases::Fase f, uint64_t dn) {
+	static uint64_t prev[RnFases::MaxPases][RnFases::Fases] {};
+	const uint64_t  v = RnFases::g_vsharp[p][f].load(std::memory_order_relaxed);
+	const uint64_t  d = v - prev[p][f];
+	prev[p][f]        = v;
+	return dn ? static_cast<double>(d) / static_cast<double>(dn) : 0.0;
+}
 [[nodiscard]] inline double CsUs(uint64_t ciclos) {
 	static const double tsc_per_us = [] {
 		const auto     t0 = std::chrono::steady_clock::now();
@@ -257,7 +265,9 @@ inline void ReportCs() {
 					tot += us;
 					std::printf(" %s %.3f", RnFases::Nombres[f], us);
 				}
-				std::printf(" | total %.3f\n", tot);
+				std::printf(" | total %.3f | V#/dispatch: escritos %.2f leidos %.2f resueltos de nuevo %.2f\n", tot,
+				            VsDelta(p, RnFases::BloqEscrito, dn), VsDelta(p, RnFases::BloqLeido, dn),
+				            VsDelta(p, RnFases::BloqResolver, dn));
 			}
 		}
 	}
