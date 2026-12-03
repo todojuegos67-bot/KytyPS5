@@ -1262,6 +1262,41 @@ std::atomic<double> g_cd_lucha {0.0};
 std::atomic<double> g_cd_open {0.0}, g_cd_move {0.0}, g_cd_fire {0.0}, g_cd_full {0.0}; // g_cd_full: our fog fully open (Draw)
 constexpr double    kOpenWalk = 0.8; // s: our fog's dissolving when it opens over the walk (1.4 s otherwise)
 constexpr double    kLuchaLead = 1.0; // s before entering the arena
+// (brcine) A cinematic of the game's own (a boss's intro: Viejo Monje on arrival, Penetrador's OnEvent_1036_RemoStart
+// during the walk, Tower Knight 584, False King 1540 / 1545...) is never covered by our fog nor by "¡LUCHA!". Log
+// 20261203-112607: the Old Monk's intro played on arrival under our fog (PutAtFog's warp never applied, "+0xfc sigue
+// en 1", the safety net and 20 tries of FaceBoss all during it; the fog lifted ~17 s later, at the cutscene's end) and
+// the Penetrador's "¡LUCHA!" was drawn 4 ms after its intro began. Ghidra (eboot 01.007.000), only READ:
+//  - the cutscene ("Remo") manager: RemoManStep, ctor FUN_007af480 (vtable 0x25ab598; its BPE twin FUN_007b0c80), puts
+//    itself in the global *(0x2e9d300); RequestRemo / RequestRemoPlus (Lua proxies 0x21ac70 / 0x21acc0 -> FUN_002041b0
+//    -> FUN_007afc70 = the manager's vtable +0x38) start a cutscene.
+//  - FUN_007afd90 = "return mgr ? mgr->+0x140 : 0" (bytes below): the console command cp11_playCutscene (FUN_007aede0)
+//    refuses with "The cutscene failed to start. Please end the currently playing cutscene first." when it is set, the
+//    boss bar (FUN_004da780, "HUD_Boss") is hidden while it is set, and FUN_0009f250 = it || IsPlayMovie (FUN_00486dc0).
+// So *(*(0x2e9d300) + 0x140) != 0 = a cutscene of the game is playing. 1 / 0, -1 not this eboot (bytes differ).
+int CinePlaying() {
+	static int ok = -1;
+	if (ok < 0) {
+		static constexpr uint8_t kRemoPlaying[20] = {0x48, 0x8b, 0x05, 0x69, 0xd5, 0x6e, 0x02, 0x48, 0x85, 0xc0,
+		                                             0x74, 0x08, 0x0f, 0xb6, 0x80, 0x40, 0x01, 0x00, 0x00, 0xc3};
+		uint8_t code[sizeof(kRemoPlaying)] {};
+		ok = Gr(kEb + 0x7afd90, code, sizeof(code)) && std::memcmp(code, kRemoPlaying, sizeof(code)) == 0 ? 1 : 0;
+		std::printf("[bossrush] cinematicas del juego: %s\n", ok == 1 ? "se leen (RemoMan *(0x2e9d300) +0x140, FUN_007afd90): nuestra niebla y ¡LUCHA! no las tapan"
+		                                                              : "NO se leen (FUN_007afd90 distinto: otro eboot)");
+		std::fflush(stdout);
+	}
+	if (ok != 1) return -1;
+	const uint64_t man = Rd64(kEb + 0x2e9d300);
+	uint8_t        v   = 0;
+	if (man < 0x10000) return 0;
+	return Gr(man + 0x140, &v, 1) ? (v != 0 ? 1 : 0) : -1;
+}
+// (brcine) Draw: g_cine_open the frame our fog opened for a cinematic in this travel (it stays open); g_cine_hold set
+// while one plays during the travel / "¡LUCHA!" (nothing drawn), released kCineCtrl s after its end (g_cine_clear: then
+// "¡LUCHA!" comes, never under the cinematic). 0: none.
+std::atomic<double> g_cine_open {0.0}, g_cine_clear {0.0};
+std::atomic<bool>   g_cine_hold {false};
+constexpr double    kCineCtrl = 0.6; // s after the cinematic's end: the game's fade back and the player's control
 std::atomic<int>    g_cd_boss {-1};
 constexpr double    kWalkFirst = 2.8;        // s: ANIMEID_WALK_LONG before one is measured (Devorahombres / Rey Allant 2800 ms, log 20261203-071038)
 constexpr double    kMoveFirst = 2.7;        // s: from the first 0.15 m moved to the walk's end, before one is measured
@@ -1639,6 +1674,46 @@ void TravelFail(const Boss& boss, const std::string& why) { // (g_m NOT held) th
 	Notice(std::string(I18n::T("No se pudo llegar al jefe: ")) + why, 'W');
 	End("No se pudo llegar al jefe.");
 }
+// (brcine) Travel thread: a cinematic of the game playing (CinePlaying) is left alone, nothing written meanwhile (no
+// warp, no turn, no camera): wait for its end (the user leaving the rush stops it; 5 min at most), then for the player's
+// control: on the game thread, no event animation of his (FUN_00334440, as CrossFog) and no warp of the game's own
+// pending (ChrCtrl +0xfc), twice 100 ms apart, 5 s at most. Logged. true: a cinematic was there.
+bool WaitCine(int b, const char* when) {
+	using namespace std::chrono_literals;
+	if (CinePlaying() != 1) return false;
+	const double t0 = Anim::Now();
+	std::printf("[bossrush] %s: CINEMATICA del juego en curso (%s; RemoMan *(0x2e9d300)+0x140 = 1): nuestra niebla abierta, nada escrito hasta que acabe; IA del jefe %d\n",
+	            kBosses[b].name, when, BossLogic(b));
+	std::fflush(stdout);
+	while (CinePlaying() == 1 && g_phase.load() == Phase::Active && Anim::Now() - t0 < 300.0) std::this_thread::sleep_for(50ms);
+	const double end = Anim::Now();
+	static constexpr uint8_t kAnimPlaying[16] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x8b, 0x47, 0x38, 0x48, 0x89, 0xfb, 0x48, 0x8b, 0x78};
+	uint8_t                  code[sizeof(kAnimPlaying)] {};
+	const bool               anim_ok = Gr(kEb + 0x334440, code, sizeof(code)) && std::memcmp(code, kAnimPlaying, sizeof(code)) == 0;
+	int                      good = 0, polls = 0;
+	for (; polls < 50 && good < 2 && g_phase.load() == Phase::Active; polls++) {
+		auto r = std::make_shared<std::atomic<int>>(0); // (outlives a late job)
+		Inv::Post([r, anim_ok] {
+			using AnimPlaying  = bool(KYTY_SYSV_ABI*)(uint64_t chr);
+			const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0;
+			uint8_t        pending = 1;
+			const bool     anim    = anim_ok && chr != 0 && reinterpret_cast<AnimPlaying>(kEb + 0x334440)(chr);
+			*r = ctrl != 0 && Gr(ctrl + 0xfc, &pending, 1) && pending == 0 && !anim ? 1 : -1;
+		});
+		for (int i = 0; i < 20 && r->load() == 0; i++) std::this_thread::sleep_for(10ms);
+		good = r->load() == 1 ? good + 1 : 0;
+		std::this_thread::sleep_for(100ms);
+	}
+	float me[3] {}, yaw = 0, bpos[3] {};
+	int32_t hp = -1;
+	Loader::DemonsSoulsWarp::PlayerPlace(me, &yaw);
+	BossState(b, bpos, &hp);
+	std::printf("[bossrush] %s: CINEMATICA terminada a los %.1f s (%s); control del jugador %s a +%.0f ms de su fin (sin animacion de evento ni warp pendiente%s); jugador en %.2f %.2f %.2f a %.1f m del jefe; IA del jefe %d\n",
+	            kBosses[b].name, end - t0, CinePlaying() == 1 ? "NO: sigue (5 min o fuera del Boss Rush)" : "RemoMan+0x140 a 0", good >= 2 ? "SI" : "NO confirmado",
+	            (Anim::Now() - end) * 1000.0, anim_ok ? "" : "; FUN_00334440 distinto: solo el warp", me[0], me[1], me[2], Dist3(me, bpos), BossLogic(b));
+	std::fflush(stdout);
+	return true;
+}
 void TravelWorker(int b) {
 	using namespace std::chrono_literals;
 	struct Flag {
@@ -1655,6 +1730,9 @@ void TravelWorker(int b) {
 	g_cd_move         = 0.0;
 	g_cd_fire         = 0.0;
 	g_cd_full         = 0.0;
+	g_cine_open       = 0.0; // (brcine)
+	g_cine_clear      = 0.0;
+	g_cine_hold       = false;
 	DsGong::Prepare(); // (brcuenta) the countdown's strikes synthesised here (~0.1 s, this thread), not when they sound
 	// 1. The boss's defeated flag to 0 (game thread), read back until it IS 0 (the base of the victory).
 	auto cleared = std::make_shared<std::atomic<int>>(0);
@@ -1715,18 +1793,59 @@ void TravelWorker(int b) {
 	// (brini) Every boss: at its fog door, the game's own crossing fired (CrossFog), under the Boss Rush's fog.
 	bool crossed = false;
 	bool safety = false; // (brfalso) the player left at the start 99x with the boss on (SafeAtStart)
-	if (FogOf(b) != nullptr) {
+	// (brcine) the boss's intro cinematic already playing on arrival (Viejo Monje): it IS the fight's start, the game's
+	// own; nothing put at the fog nor crossed (our fog opens over it, Draw), "¡LUCHA!" once it ends and the player has the
+	// control, the boss's logic turned on only if the game left it off.
+	bool cine_arrival = false;
+	for (int i = 0; i < 5 && !cine_arrival; i++) {
+		cine_arrival = CinePlaying() == 1;
+		if (!cine_arrival) std::this_thread::sleep_for(100ms);
+	}
+	const auto after_cine = [&] { // (brcine) the fight's start was the game's cinematic: its logic, then "¡LUCHA!"
+		for (int i = 0; i < 20 && BossLogic(b) == 0; i++) std::this_thread::sleep_for(100ms);
+		const int before = BossLogic(b);
+		if (before == 0) {
+			auto ai = std::make_shared<std::atomic<int>>(0);
+			Inv::Post([ai, ent = ar.ent, ent2 = ar.ent2] {
+				int n = 0;
+				for (const int32_t id: {ent, ent2}) {
+					const uint64_t ch = id >= 0 ? ChrByEntity(id) : 0, ctrl = ch ? Rd64(ch + 0x38) : 0;
+					if (ctrl == 0) continue;
+					auto* f = reinterpret_cast<volatile uint8_t*>(ctrl + 0xf0);
+					*f      = static_cast<uint8_t>(*f | 1u); // (FUN_00331700(chr, 1))
+					n++;
+				}
+				*ai = n > 0 ? 1 : -1;
+			});
+			for (int i = 0; i < 50 && ai->load() == 0; i++) std::this_thread::sleep_for(100ms);
+		}
+		const double now = Anim::Now(); // "¡LUCHA!" now (DrawCountdown; held by g_cine_hold until kCineCtrl after the end)
+		g_cd_boss  = b;
+		g_cd_lucha = now;
+		g_cd_done  = now;
+		g_cd_t0    = now;
+		std::printf("[bossrush] %s: tras la cinematica: sin niebla del jefe que cruzar (la presentacion es su inicio); IA del jefe %d%s; LUCHA ahora\n",
+		            boss.name, BossLogic(b), before == 0 ? " (estaba apagada: encendida, FUN_00331700)" : " (la puso el juego)");
+		std::fflush(stdout);
+		safety = true; // (no "cross the fog" in the status line)
+	};
+	if (cine_arrival) {
+		WaitCine(b, "al llegar a la arena: la presentacion del jefe");
+		after_cine();
+	} else if (FogOf(b) != nullptr) {
 		const bool at = PutAtFog(b);
 		std::this_thread::sleep_for(300ms);
 		FaceOut faced;
 		crossed = at && CrossFog(b, &faced);
 		if (crossed) {
+			WaitCine(b, "durante el paseo por la niebla");  // (brcine) its intro cut the walk (Penetrador 1036, Falso Rey 1540...)
 			FaceBoss(b, "tras cruzar la niebla", &faced); // (brcam) (brsync) its first write on the walk's last frame
 			if (!InsideAfterWalk(b)) SafeAtStart(b);      // (brdentro) left outside the door: the safety net
 		}
+		else if (!at && WaitCine(b, "al colocar en la niebla")) after_cine(); // (brcine) it began meanwhile (the warp is not applied during it)
 		else if (!at && !allant) safety = true, SafeAtStart(b); // (Allant: his own 10 m placement below)
 	}
-	if (allant && !crossed) { // (bossrush-allant) the lower Nexus is long: the player put 10 m from him, facing him (the warp request)
+	if (allant && !crossed && !safety) { // (brcine: not after a cinematic) (bossrush-allant) the lower Nexus is long: the player put 10 m from him, facing him (the warp request)
 		float dx = me[0] - bpos[0], dz = me[2] - bpos[2];
 		const float d = std::sqrt(dx * dx + dz * dz);
 		if (d > 0.1f) dx /= d, dz /= d;
@@ -1795,6 +1914,9 @@ void Enter(int boss) { // boss: -1 the sandbox only (=1) or all defeated in orde
 	g_cd_move  = 0.0;
 	g_cd_fire  = 0.0;
 	g_cd_full  = 0.0;
+	g_cine_open  = 0.0; // (brcine)
+	g_cine_clear = 0.0;
+	g_cine_hold  = false;
 	g_rush_id++;          // (brpos1) Tick's flag snapshot of an earlier rush is not this one's base
 	g_leave_lost = false; // (brmuerte) the way back's words: "HAS PERDIDO" only after a death
 	g_death_go   = false;
@@ -2940,8 +3062,17 @@ bool DrawCountdown(float width, float height, float unit, float tm, double now) 
 		return false;
 	}
 	if (t0 != t0_seen) t0_seen = t0, shown_at = 0.0, zero_at = 0.0;
-	const double lucha = g_cd_lucha.load(), done = g_cd_done.load();
+	if (g_cine_hold.load()) { // (brcine) a cinematic of the game playing (or just ended): nothing over it
+		shown_at = 0.0, zero_at = 0.0;
+		return false;
+	}
+	double       lucha = g_cd_lucha.load(), done = g_cd_done.load();
+	const double clear = g_cine_clear.load(); // (brcine) a cinematic since: "¡LUCHA!" from its end
 	if (lucha <= 0.0 && done <= 0.0) return false; // (the fog's title meanwhile)
+	if (clear > 0.0) {
+		if (lucha > 0.0) lucha = std::max(lucha, clear);
+		if (done > 0.0) done = std::max(done, clear);
+	}
 	if (shown_at == 0.0) {
 		shown_at        = now;
 		const bool rung = DsGong::Strike(true);
@@ -3025,7 +3156,29 @@ void Draw(float width, float height) {
 	// (brabre) or earlier: on the walk's first 0.15 m with the camera already behind him (CrossFog's watcher): the
 	// player is seen crossing the game's fog, our fog gone (kOpenWalk) before he is out of it
 	const double cd_open   = g_cd_open.load();
-	const bool   walk_open = p == Phase::Active && cd_open > 0.0 && now >= cd_open;
+	// (brcine) a cinematic of the game during the travel or "¡LUCHA!": our fog opens at once over it (and stays open), and
+	// "¡LUCHA!" is held until kCineCtrl s after its end (DrawCountdown)
+	static double cine_off_since = 0.0;
+	const int     cine           = p == Phase::Active && (trav || g_cd_t0.load() > 0.0 || g_cine_hold.load()) ? CinePlaying() : 0;
+	if (cine == 1) {
+		cine_off_since = 0.0;
+		if (!g_cine_hold.exchange(true)) {
+			std::printf("[bossrush] CINEMATICA del juego empieza (RemoMan+0x140 = 1)%s: ¡LUCHA! retenido hasta que acabe\n",
+			            trav && g_cine_open.load() == 0.0 ? ": nuestra niebla se abre" : "");
+			std::fflush(stdout);
+		}
+		if (trav && g_cine_open.load() == 0.0) g_cine_open = now;
+	} else if (g_cine_hold.load()) {
+		if (cine_off_since == 0.0) cine_off_since = now;
+		if (now - cine_off_since >= kCineCtrl || p != Phase::Active) {
+			g_cine_hold  = false;
+			g_cine_clear = now;
+			std::printf("[bossrush] CINEMATICA del juego terminada (RemoMan+0x140 = 0 hace %.0f ms): ¡LUCHA! permitido\n", (now - cine_off_since) * 1000.0);
+			std::fflush(stdout);
+		}
+	}
+	const bool   cine_open = p == Phase::Active && g_cine_open.load() > 0.0;
+	const bool   walk_open = (p == Phase::Active && cd_open > 0.0 && now >= cd_open) || cine_open;
 	const bool   zero_open = walk_open || (p == Phase::Active && cd_done > 0.0 && now >= cd_done);
 	// (brvuelta revertido 03/12 07:49: el usuario lo prefiere como antes: la niebla de vuelta se abre al estar de vuelta)
 	const double back_open = g_back_open.load();
@@ -3057,7 +3210,11 @@ void Draw(float width, float height) {
 	}
 	if (target) fog_back = back;
 	std::lock_guard lock(g_m);
-	if (!target && fog_was && walk_open) { // (brabre)
+	if (!target && fog_was && cine_open) { // (brcine)
+		std::printf("[bossrush] niebla: se abre por una CINEMATICA del juego (%+.0f ms desde que empezo); se disuelve en %.0f ms\n", (now - g_cine_open.load()) * 1000.0,
+		            kOpenWalk * 1000.0);
+		std::fflush(stdout);
+	} else if (!target && fog_was && walk_open) { // (brabre)
 		const double fire = g_cd_fire.load();
 		std::printf("[bossrush] niebla: INICIO DE APERTURA a +%.0f ms del disparo, %+.0f ms de su fotograma (andando por la niebla del jefe, camara detras); se disuelve en %.0f ms\n",
 		            (now - fire) * 1000.0, (now - cd_open) * 1000.0, kOpenWalk * 1000.0);
