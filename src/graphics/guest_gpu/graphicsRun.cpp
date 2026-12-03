@@ -2711,7 +2711,7 @@ static bool SpeculationTakes(uint32_t opcode, uint32_t header) {
 // `opcode`, `len` dwords) is about to run with this state; if the game thread's list of its pass has a record for it,
 // every field the list set is compared with the emulator's. Nothing is changed.
 static void RenderNativoVerify(const HW::Context& ctx, const HW::Shader& sh, uint64_t index_base, uint64_t args_base,
-                               const uint32_t* packet, uint32_t len) {
+                               uint32_t index_type, const uint32_t* packet, uint32_t len) {
 	using namespace RenderNativo;
 	Rec        r;
 	const int  got = Lookup(packet, len, r);
@@ -2748,6 +2748,15 @@ static void RenderNativoVerify(const HW::Context& ctx, const HW::Shader& sh, uin
 			cmp(FUdGs, r.ud_gs[i], vs.gs_user_sgpr.value[i], i);
 		if ((r.ud_ps_set >> i & 1u) != 0) cmp(FUdPs, r.ud_ps[i], ps.ps_user_sgpr.value[i], i);
 	}
+	// (F2a) The native description's index buffer against the emulator's (base, type 0 = 16 bits / 1 = 32 bits, start, count).
+	if (r.desc == DOk && op == Pm4::IT_DRAW_INDEX_OFFSET_2 && len >= 5u) {
+		Add(pass, CDescComparados);
+		if (r.ibase != index_base || r.index32 != (index_type == 1u ? 1u : 0u) || r.istart != packet[2] || r.icount != packet[3]) {
+			Add(pass, CDescMal);
+			NoteExample(pass, FIdx, 99, r.ibase + uint64_t {r.istart} * (r.index32 != 0 ? 4u : 2u),
+			            index_base + uint64_t {packet[2]} * (index_type == 1u ? 4u : 2u));
+		}
+	}
 	Add(pass, CVerificados);
 	Add(pass, diff ? CDistintos : CIguales);
 	MaybeReport();
@@ -2756,7 +2765,7 @@ static void RenderNativoVerify(const HW::Context& ctx, const HW::Shader& sh, uin
 // The draws of a run after its first packet (TryNativeXprDraws took them with one state): each is compared only when
 // nothing but NOPs lies between them (the state is the same); otherwise counted as not comparable.
 static void RenderNativoVerifyRun(const HW::Context& ctx, const HW::Shader& sh, uint64_t index_base, uint64_t args_base,
-                                  const uint32_t* packet, uint32_t consumed) {
+                                  uint32_t index_type, const uint32_t* packet, uint32_t consumed) {
 	using namespace RenderNativo;
 	uint32_t at    = KYTY_PM4_LEN(packet[0]);
 	bool     clean = true;
@@ -2772,7 +2781,7 @@ static void RenderNativoVerifyRun(const HW::Context& ctx, const HW::Shader& sh, 
 		const uint32_t op = (h >> 8u) & 0xffu;
 		if (IsDrawOp(op)) {
 			if (clean) {
-				RenderNativoVerify(ctx, sh, index_base, args_base, packet + at, len);
+				RenderNativoVerify(ctx, sh, index_base, args_base, index_type, packet + at, len);
 			} else {
 				Rec r;
 				if (Lookup(packet + at, len, r) == 1) Add(r.pass, CTanda);
@@ -3630,7 +3639,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		if (rare && Port1::Mode() != 0) Port1::OnPacket(opcode, packet, std::min(KYTY_PM4_LEN(packet_header), remaining_dw)); // (port1)
 		if (rare && RenderNativo::g_table_ready.load(std::memory_order_relaxed) && spec == nullptr && !m_state_only &&
 		    RenderNativo::IsDrawOp(opcode)) // (render-nativo: VERIFICAR, the list of the pass against this draw's state)
-			RenderNativoVerify(m_ctx, m_sh_ctx, m_index_base_addr, m_draw_indirect_args_base_addr, packet,
+			RenderNativoVerify(m_ctx, m_sh_ctx, m_index_base_addr, m_draw_indirect_args_base_addr, m_index_type_and_size, packet,
 			                   std::min(KYTY_PM4_LEN(packet_header), remaining_dw));
 		if (rare && RenderNativo::g_cs_ready.load(std::memory_order_relaxed) && spec == nullptr && !m_state_only &&
 		    (opcode == Pm4::IT_DISPATCH_DIRECT || opcode == Pm4::IT_DISPATCH_INDIRECT)) {
@@ -3697,7 +3706,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				if (consumed) {
 					if (Port1::Mode() != 0) Port1::OnRun(packet, std::min(consumed, remaining_dw)); // (port1: the run's other packets)
 					if (RenderNativo::g_table_ready.load(std::memory_order_relaxed) && spec == nullptr && !m_state_only)
-						RenderNativoVerifyRun(m_ctx, m_sh_ctx, m_index_base_addr, m_draw_indirect_args_base_addr, packet,
+						RenderNativoVerifyRun(m_ctx, m_sh_ctx, m_index_base_addr, m_draw_indirect_args_base_addr, m_index_type_and_size, packet,
 						                      std::min(consumed, remaining_dw)); // (render-nativo: the run's other draws)
 					if (Render1::On() && !m_state_only && consumed > 5) Render1ObserveRest(m_ctx, m_renderer.GetRenderExecutor(), packet + 5, consumed / 5u - 1u, spec != nullptr);
 					m_draw_run_skip = 0;

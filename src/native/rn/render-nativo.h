@@ -40,6 +40,24 @@
 // en los hilos del juego), y las 8 primeras diferencias con sus valores.
 // KYTY_CONVAR_AB con "KYTY_RENDER_NATIVO_AB=1" en una ventana: solo se captura en esas ventanas (A/B del coste).
 // SALVAGUARDA: nada de esto cambia el PM4 ni lo que se dibuja; cualquier cosa que no se reconoce solo se cuenta.
+//
+// ===== API ESTABLE para los otros agentes (F3 profundidad/G-buffer, F6 compute, hilo que envia) =====
+// No cambiar nombres ni significado sin avisar; anadir campos al final de Rec / nuevos enum al final de sus listas.
+//  * Seleccion de pases: KYTY_RENDER_NATIVO_PASES="Prefijo1,Prefijo2" (nombres del perfilador, sin espacios ni '_',
+//    en minusculas, por prefijo). PassOf(name_ptr) da el id (0..MaxPasses-1) y g_pass_name[id]. Un pase nuevo que
+//    necesite su descripcion propia anade su bandera como g_pass_shadow y su Describe en Emit.
+//  * Hilo del juego (lo llama libs/agc.cpp; no hace falta tocarlo): MarkDraw() antes del AllocateDW de cada draw /
+//    dispatch, OnAlloc(buf, antes, ptr, draw) en AllocateDW, OnReleaseMem(...) en AgcCbReleaseMem.
+//  * La captura de una DCB: Cap (pass, Shadow s = registros SH/CX con bits de "puesto", indices, bases, tipo de
+//    indice, copias DMA). ScanRange() decodifica; Emit() escribe un Rec por draw en la tabla (clave = direccion del
+//    paquete del draw en la DCB, con sus palabras y un seqlock gen).
+//  * Hilo de render / el que envia: Lookup(packet, len, out) -> 1 = registro de ESTE paquete copiado en `out`
+//    (Rec completo: estado + descripcion nativa F2a), 2 = de otro fotograma, 0 = nada. No tiene candados.
+//  * Rec.desc == DOk (F2a, sombras): el draw esta descrito entero sin el emulador: VS = gpu_ds_sombras.vert
+//    (ShadowVsFnv), vertices vbase/vstride/vrecords (32_32_32_FLOAT), indices ibase/index32/istart/icount, camara
+//    cam_src (0x720 B, la vista de la cascada en memoria del juego), push constants obj[12] + t3[4] (orden de
+//    gpu_ds_sombras.vert). Estado de rasterizado: de los registros CX de la captura (pendiente F2b).
+//  * Contadores: Add(pass, Count) y la linea [render-nativo] (MaybeReport, cada 5 s, la llama el hilo de render).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -154,6 +172,7 @@ inline std::atomic<uint64_t> g_pass_ptr[MaxPasses] {};
 inline char                  g_pass_name[MaxPasses][48] {};
 inline std::atomic<uint32_t> g_pass_n {0};
 inline std::atomic_flag      g_pass_lock = ATOMIC_FLAG_INIT;
+inline bool                  g_pass_shadow[MaxPasses] {}; // (F2a) "RenderShadowCascade*": se describe cada draw
 // El id del pase con ese nombre (puntero al eboot), o MaxPasses si no es uno pedido.
 [[nodiscard]] inline uint32_t PassOf(uint64_t name_ptr) {
 	const uint32_t n = g_pass_n.load(std::memory_order_acquire);
@@ -178,6 +197,7 @@ inline std::atomic_flag      g_pass_lock = ATOMIC_FLAG_INIT;
 		}
 	if (id < MaxPasses) {
 		std::memcpy(g_pass_name[id], raw, sizeof(raw));
+		g_pass_shadow[id] = std::strncmp(norm, "rendershadowcascade", 19) == 0;
 		g_pass_ptr[id].store(name_ptr, std::memory_order_relaxed);
 		g_pass_n.store(id + 1, std::memory_order_release);
 	}
@@ -200,6 +220,13 @@ struct Rec {
 	uint32_t              ud_gs_set = 0, ud_ps_set = 0;
 	uint64_t              es = 0, gs = 0, ps = 0, z = 0, rt0 = 0, idx = 0, args = 0;
 	uint32_t              ud_gs[32] {}, ud_ps[32] {};
+	// (F2a) Descripcion NATIVA del draw (solo pases de sombras con el VS conocido): todo lo que el grabador de Vulkan
+	// necesita sin leer nada mas del juego ni del emulador. desc = Desc (DOk: completa).
+	uint32_t desc = 0;
+	uint32_t vstride = 0, vrecords = 0, vword3 = 0, icount = 0, istart = 0, index32 = 0;
+	uint64_t vbase = 0, ibase = 0, cam_src = 0, cam_dst = 0;
+	float    obj[12] {}; // (tabla[2] V#+0x10: s24..s31 y s48..s51)
+	float    t3[4] {};   // (tabla[3]+0x14: s36..s39)
 };
 constexpr uint32_t        TableBits = 14; // 16K registros (~5,5 MiB, al primer uso)
 inline Rec*               g_table   = nullptr;
@@ -218,6 +245,76 @@ inline std::atomic<bool>  g_table_ready {false};
 	return g_table;
 }
 
+// ---- (F2a) descripcion nativa de un draw de sombras ----
+// Ghidra / notas-sombras-nativas.md: el VS de profundidad de las cascadas es ES (NGG); s[8:9] = USER_DATA_GS_0/1 =
+// puntero a la lista del draw (0x7f9cf0, memoria del fotograma, escrita por el hilo del juego ANTES del draw; 0x9819d0):
+//   lista[0] = tabla de V#: V# de posicion en +0x10 (32_32_32_FLOAT, stride 12) -> buffer_load_format_xyz;
+//   lista[1] = bufer de camara FIJO (0x720 B) que la propia DCB rellena con una copia (0xa00eb0 -> 0x9131c0) desde la
+//              vista de la cascada (ctx+0x100, legible por la CPU): la captura busca esa copia (DMA_DATA) en su DCB;
+//   lista[2] = V# en +0x10 -> 12 float del objeto (s_buffer_load x8 @0 y x4 @0x20);
+//   lista[3] +0x14 = 4 float (s36..s39).
+// Indices: 0x9142c0 -> SetIndexBuffer (INDEX_BASE) + SetIndexCount + 0xKRzWekV120 (SET_UCONFIG_REG_INDEX 0x243
+// VGT_INDEX_TYPE: 1 = 32 bits); draw 0x914360 -> 0x1d0b070 DrawIndexOffset (DRAW_INDEX_OFFSET_2: inicio, cuenta).
+// El VS se reconoce por su codigo (121 dwords, FNV-1a 64 = 0x8dfa4189bc0b0195, ES @26c92d600 en el log 20261124-211602):
+// otro VS (skinning, recorte) = no descriptible en F2a (lo dibuja el camino de siempre).
+enum Desc : uint32_t {
+	DNada,          // (sin intentar: no es pase de sombras)
+	DOk,            // descripcion completa
+	DVsOtro,        // el ES no es el VS estatico de profundidad (skinning, otro)
+	DVsIlegible,    // el codigo del ES no se pudo leer
+	DSinTabla,      // USER_DATA_GS 0/1 (la lista del draw) no puestos en su DCB
+	DTablaIlegible, // la lista o sus V# no son legibles
+	DNoIndexado,    // no es DRAW_INDEX_OFFSET_2
+	DSinIndices,    // sin INDEX_BASE en la DCB
+	DSinTipoIndice, // sin VGT_INDEX_TYPE en la DCB
+	DSinCamara,     // la copia de la vista de la cascada al bufer de camara no esta en la DCB
+	DPsPuesto,      // hay PS distinto de 0 (recorte alfa: no es solo profundidad)
+	Descs
+};
+inline constexpr const char* DescNames[Descs] = {"-",           "COMPLETA",      "vs_otro",        "vs_ilegible",
+                                                 "sin_tabla",   "tabla_ilegible", "no_indexado",   "sin_indices",
+                                                 "sin_tipo_indice", "sin_camara",  "ps_puesto"};
+constexpr uint64_t ShadowVsFnv = 0x8dfa4189bc0b0195ull;
+constexpr uint32_t ShadowVsDw  = 121;
+
+}  // namespace RenderNativo
+namespace Libs::Graphics {
+bool HostMemoryRangeIsReadable(uint64_t addr, uint64_t size); // (graphics/host_gpu/hostMemory.h)
+}
+namespace RenderNativo {
+
+// Legible desde la CPU: por trozos de 64 KiB ya comprobados (cache por hilo; la consulta es un VirtualQuery).
+[[nodiscard]] inline bool Readable(uint64_t addr, uint64_t bytes) {
+	if (addr < 0x10000 || addr >= (uint64_t {1} << 47u) || bytes == 0 || bytes > 0x10000) return false;
+	thread_local uint64_t ok[256] {};
+	const uint64_t        a = addr >> 16u, b = (addr + bytes - 1u) >> 16u;
+	for (uint64_t g = a; g <= b; ++g) {
+		uint64_t& slot = ok[g & 255u];
+		if (slot == g + 1u) continue;
+		if (!Libs::Graphics::HostMemoryRangeIsReadable(g << 16u, 0x10000)) return false;
+		slot = g + 1u;
+	}
+	return true;
+}
+// El codigo del ES en `addr` es el VS estatico de profundidad (cache por direccion: el codigo de un shader no cambia).
+[[nodiscard]] inline int IsShadowVs(uint64_t addr) { // 1 si, 0 no, -1 ilegible
+	constexpr uint32_t   N = 64;
+	thread_local uint64_t seen[N] {};
+	thread_local int8_t   res[N] {};
+	const uint32_t       i = static_cast<uint32_t>((addr >> 8u) * 0x9E3779B1u) % N;
+	if (seen[i] == addr && addr != 0) return res[i];
+	int r = -1;
+	if (Readable(addr, ShadowVsDw * 4u)) {
+		const auto* b = reinterpret_cast<const uint8_t*>(addr);
+		uint64_t    h = 0xcbf29ce484222325ull;
+		for (uint32_t k = 0; k < ShadowVsDw * 4u; ++k) h = (h ^ b[k]) * 0x100000001b3ull;
+		r = h == ShadowVsFnv ? 1 : 0;
+	}
+	seen[i] = addr;
+	res[i]  = static_cast<int8_t>(r);
+	return r;
+}
+
 // ---- contadores (por pase) ----
 enum Count : uint32_t {
 	CInstancias,  // capturas abiertas (ambitos del pase)
@@ -230,6 +327,9 @@ enum Count : uint32_t {
 	CTrozos,      // trozos de otro bloque (la DCB crecio)
 	CTrozosPerdidos, // trozos pendientes que no cabian
 	CCaducadas,   // capturas sin cierre soltadas por la salvaguarda
+	CDescritos,   // (F2a) draws de sombras con descripcion nativa completa
+	CDescComparados, // (F2a) descripciones completas comparadas en el hilo de render (indices: base, tipo, inicio, cuenta)
+	CDescMal,        // ... con algo distinto
 	CCiclos,      // ciclos TSC de la captura
 	CVerificados, // draws del pase comparados en el hilo de render
 	CIguales,     // ... con todos los campos puestos iguales
@@ -242,6 +342,7 @@ inline std::atomic<uint64_t> g_c[MaxPasses][Counts] {};
 inline std::atomic<uint64_t> g_diff[MaxPasses][Fields] {};
 inline std::atomic<uint64_t> g_herencia[MaxPasses][Fields] {};
 inline std::atomic<uint64_t> g_unknown_op[256] {};
+inline std::atomic<uint64_t> g_desc[MaxPasses][Descs] {};
 inline void Add(uint32_t pass, Count c, uint64_t n = 1) {
 	if (pass < MaxPasses) g_c[pass][c].fetch_add(n, std::memory_order_relaxed);
 }
@@ -256,11 +357,18 @@ struct Shadow {
 	bool     idx_set = false, args_set = false;
 	uint64_t dargs = 0;        // (F6) base de argumentos de DISPATCH_INDIRECT (SET_BASE de compute)
 	bool     dargs_set = false;
+	int32_t  index32 = -1; // (VGT_INDEX_TYPE por SET_UCONFIG_REG_INDEX 0x243: -1 sin poner)
+	// (F2a) Copias de memoria a memoria de la DCB (DMA_DATA), las ultimas: la de la vista de la cascada a la camara.
+	static constexpr uint32_t Copies = 8;
+	uint64_t copy_src[Copies] {}, copy_dst[Copies] {};
+	uint32_t copy_bytes[Copies] {}, ncopies = 0;
 	void     Reset() {
         std::memset(sh_set, 0, sizeof(sh_set));
         std::memset(cx_set, 0, sizeof(cx_set));
         idx = args = dargs = 0;
         idx_set = args_set = dargs_set = false;
+        index32 = -1;
+        ncopies = 0;
 	}
 	void SetSh(uint32_t r, uint32_t v) {
 		if (r >= P::SH_NUM) return;
@@ -327,6 +435,54 @@ inline void Close(Cap* c) {
 	       op == P::IT_DRAW_INDIRECT_MULTI;
 }
 
+// (F2a) La descripcion nativa del draw `packet` con el estado de la captura (hilo del juego, en el draw siguiente: la
+// lista y sus datos ya estan escritos). Solo lee memoria del juego legible (Readable).
+[[nodiscard]] inline Desc Describe(const Cap& c, const uint32_t* packet, uint32_t len, Rec& r) {
+	const Shadow& s = c.s;
+	if (((packet[0] >> 8u) & 0xffu) != P::IT_DRAW_INDEX_OFFSET_2 || len < 5u) return DNoIndexado;
+	if (!s.HasSh(P::SPI_SHADER_PGM_LO_ES) || !s.HasSh(P::SPI_SHADER_PGM_HI_ES)) return DVsOtro;
+	const int vs = IsShadowVs(Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_ES], s.sh[P::SPI_SHADER_PGM_HI_ES]));
+	if (vs < 0) return DVsIlegible;
+	if (vs == 0) return DVsOtro;
+	if (s.HasSh(P::SPI_SHADER_PGM_LO_PS) && s.HasSh(P::SPI_SHADER_PGM_HI_PS) &&
+	    Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_PS], s.sh[P::SPI_SHADER_PGM_HI_PS]) != 0)
+		return DPsPuesto;
+	if (!s.HasSh(P::SPI_SHADER_USER_DATA_GS_0) || !s.HasSh(P::SPI_SHADER_USER_DATA_GS_0 + 1u)) return DSinTabla;
+	if (!s.idx_set) return DSinIndices;
+	if (s.index32 < 0) return DSinTipoIndice;
+	const uint64_t list = s.sh[P::SPI_SHADER_USER_DATA_GS_0] | uint64_t {s.sh[P::SPI_SHADER_USER_DATA_GS_0 + 1u]} << 32u;
+	if (!Readable(list, 32)) return DTablaIlegible;
+	uint64_t l[4];
+	std::memcpy(l, reinterpret_cast<const void*>(list), sizeof(l));
+	for (auto& p: l) p &= 0xffffffffffffull;
+	if (!Readable(l[0] + 0x10, 16) || !Readable(l[2] + 0x10, 16) || !Readable(l[3] + 0x14, 16)) return DTablaIlegible;
+	uint32_t v[4], o[4];
+	std::memcpy(v, reinterpret_cast<const void*>(l[0] + 0x10), sizeof(v));
+	std::memcpy(o, reinterpret_cast<const void*>(l[2] + 0x10), sizeof(o));
+	const uint64_t obase = o[0] | uint64_t {o[1] & 0xffffu} << 32u;
+	if (!Readable(obase, 0x30)) return DTablaIlegible;
+	// La camara: la ultima copia de la DCB cuyo destino es lista[1] (la vista de la cascada), entera (0x720 bytes).
+	uint64_t cam = 0;
+	for (uint32_t k = 0; k < Shadow::Copies && k < s.ncopies; ++k)
+		if (s.copy_dst[k] == l[1] && s.copy_bytes[k] >= 0x720u) cam = s.copy_src[k];
+	if (cam == 0 || !Readable(cam, 0x720)) return DSinCamara;
+	r.vbase    = v[0] | uint64_t {v[1] & 0xffffu} << 32u;
+	r.vstride  = (v[1] >> 16u) & 0x3fffu;
+	r.vrecords = v[2];
+	r.vword3   = v[3];
+	r.index32  = s.index32 > 0 ? 1u : 0u;
+	r.istart   = packet[2]; // (AgcDcbDrawIndexOffset: [1] tamano max, [2] inicio, [3] cuenta)
+	r.icount   = packet[3];
+	r.ibase    = s.idx;
+	r.cam_src  = cam;
+	r.cam_dst  = l[1];
+	const auto* of = reinterpret_cast<const float*>(obase);
+	std::memcpy(r.obj, of, 8 * sizeof(float));      // s24..s31
+	std::memcpy(r.obj + 8, of + 8, 4 * sizeof(float)); // s48..s51 (@0x20)
+	std::memcpy(r.t3, reinterpret_cast<const void*>(l[3] + 0x14), sizeof(r.t3));
+	return DOk;
+}
+
 inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 	Rec* const t = Table();
 	if (t == nullptr) return;
@@ -378,7 +534,12 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 	}
 	if (r.ud_gs_set != 0) set |= 1u << FUdGs;
 	if (r.ud_ps_set != 0) set |= 1u << FUdPs;
-	r.set = set;
+	r.set  = set;
+	r.desc = c.pass < MaxPasses && g_pass_shadow[c.pass] ? Describe(c, packet, len, r) : DNada;
+	if (r.desc != DNada) {
+		g_desc[c.pass][r.desc].fetch_add(1, std::memory_order_relaxed);
+		if (r.desc == DOk) Add(c.pass, CDescritos);
+	}
 	std::atomic_thread_fence(std::memory_order_release);
 	r.key.store(reinterpret_cast<uint64_t>(packet), std::memory_order_relaxed);
 	r.gen.store((g0 | 1u) + 1u, std::memory_order_release);
@@ -392,6 +553,8 @@ inline bool Pairs(const uint32_t* p, F&& set) {
 	const uint32_t num  = p[4] & 0x3fffu;
 	if (num == 0) return true;
 	if (addr == 0 || addr < 0x10000) return false;
+	for (uint64_t at = 0; at < uint64_t {num} * 8u; at += 0x8000u) // (sin fallos de pagina: solo memoria legible)
+		if (!Readable(addr + at, std::min<uint64_t>(0x8000u, uint64_t {num} * 8u - at))) return false;
 	const auto* pairs = reinterpret_cast<const uint32_t*>(addr);
 	for (uint32_t i = 0; i < num; ++i) {
 		const uint32_t raw = pairs[2u * i];
@@ -458,8 +621,22 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 					s.dargs_set = true;
 				}
 				break;
-			case P::IT_SET_UCONFIG_REG:
 			case P::IT_SET_UCONFIG_REG_INDEX:
+				if (len == 3u && (b[1] & 0xffffu) == 0x243u) s.index32 = (b[2] & 3u) == 1u ? 1 : 0; // (VGT_INDEX_TYPE)
+				break;
+			case P::IT_DMA_DATA:
+				// (AgcDcbDmaData: src/dst de memoria = modo 0; la cuenta en los 26 bits bajos de la ultima palabra)
+				if (len == 7u && ((b[1] >> 29u) & 3u) == 0u && ((b[1] >> 20u) & 3u) == 0u) {
+					const uint32_t k   = s.ncopies % Shadow::Copies;
+					s.copy_src[k]      = b[2] | uint64_t {b[3]} << 32u;
+					s.copy_dst[k]      = b[4] | uint64_t {b[5]} << 32u;
+					s.copy_bytes[k]    = b[6] & 0x03ffffffu;
+					++s.ncopies;
+				} else {
+					Add(c.pass, CPasos);
+				}
+				break;
+			case P::IT_SET_UCONFIG_REG:
 			case P::IT_SET_UCONFIG_REG_INDIRECT:
 			case P::IT_INDEX_TYPE:
 			case P::IT_INDEX_BUFFER_SIZE:
@@ -584,6 +761,11 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 		out.es = r.es, out.gs = r.gs, out.ps = r.ps, out.z = r.z, out.rt0 = r.rt0, out.idx = r.idx, out.args = r.args;
 		std::memcpy(out.ud_gs, r.ud_gs, sizeof(out.ud_gs));
 		std::memcpy(out.ud_ps, r.ud_ps, sizeof(out.ud_ps));
+		out.desc = r.desc, out.vstride = r.vstride, out.vrecords = r.vrecords, out.vword3 = r.vword3;
+		out.icount = r.icount, out.istart = r.istart, out.index32 = r.index32;
+		out.vbase = r.vbase, out.ibase = r.ibase, out.cam_src = r.cam_src, out.cam_dst = r.cam_dst;
+		std::memcpy(out.obj, r.obj, sizeof(out.obj));
+		std::memcpy(out.t3, r.t3, sizeof(out.t3));
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (r.gen.load(std::memory_order_relaxed) != g0) continue;
 		const uint32_t n = std::min<uint32_t>(len, 6u);
@@ -647,9 +829,21 @@ inline void MaybeReport() {
 		            static_cast<unsigned long long>(d[CRotos]), static_cast<unsigned long long>(d[CTrozos]),
 		            static_cast<unsigned long long>(d[CTrozosPerdidos]), static_cast<unsigned long long>(d[CCaducadas]),
 		            d[CInstancias] ? us / static_cast<double>(d[CInstancias]) : 0.0, us / 1000.0 / secs);
+		if (g_pass_shadow[p])
+			std::printf("[render-nativo] %s: F2a draws con descripcion nativa COMPLETA %llu de %llu (%.1f %%); indices "
+			            "comparados con el PM4 %llu, distintos %llu\n",
+			            g_pass_name[p], static_cast<unsigned long long>(d[CDescritos]),
+			            static_cast<unsigned long long>(d[CDraws]),
+			            d[CDraws] ? 100.0 * static_cast<double>(d[CDescritos]) / static_cast<double>(d[CDraws]) : 0.0,
+			            static_cast<unsigned long long>(d[CDescComparados]), static_cast<unsigned long long>(d[CDescMal]));
 		std::printf("[render-nativo] %s: distintos por campo (acumulado):", g_pass_name[p]);
 		for (uint32_t f = 0; f < Fields; ++f)
 			std::printf(" %s=%llu", FieldNames[f], static_cast<unsigned long long>(g_diff[p][f].load(std::memory_order_relaxed)));
+		if (g_pass_shadow[p]) {
+			std::printf(" | F2a descripcion nativa (acumulado):");
+			for (uint32_t k = 1; k < Descs; ++k)
+				std::printf(" %s=%llu", DescNames[k], static_cast<unsigned long long>(g_desc[p][k].load(std::memory_order_relaxed)));
+		}
 		std::printf(" | heredados (no puestos en su DCB, acumulado):");
 		for (uint32_t f = 0; f < Fields; ++f)
 			std::printf(" %s=%llu", FieldNames[f], static_cast<unsigned long long>(g_herencia[p][f].load(std::memory_order_relaxed)));
