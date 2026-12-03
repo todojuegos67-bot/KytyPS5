@@ -495,6 +495,11 @@ public:
 		if (n != 0) m_nosplit.Clear();
 		return n;
 	}
+	// (vigilancia-viva, KYTY_VIGILA_VIVA; region lock held) The region's refused (vetoed) and no-watch pages, added.
+	void CountPolicy(uint64_t& refused, uint64_t& nowatch) const {
+		refused += m_nosplit.Count();
+		nowatch += m_nowatch.Count();
+	}
 	// (Region lock held.) The range is no tracked memory any more (MemoryTracker::UntrackMemory made it CPU-dirty and
 	// unwatched): its pages forget the policy's state.
 	void ForgetNoWatch(uint64_t offset, uint64_t size) {
