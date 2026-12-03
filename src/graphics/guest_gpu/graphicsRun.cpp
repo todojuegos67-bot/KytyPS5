@@ -3798,13 +3798,30 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		    RenderNativo::IsDrawOp(opcode)) // (render-nativo: VERIFICAR, the list of the pass against this draw's state)
 			RenderNativoVerify(m_ctx, m_sh_ctx, m_index_base_addr, m_draw_indirect_args_base_addr, m_index_type_and_size, packet,
 			                   std::min(KYTY_PM4_LEN(packet_header), remaining_dw));
-		if (rare && RenderNativo::g_cs_ready.load(std::memory_order_relaxed) && spec == nullptr && !m_state_only &&
+		if (rare && RenderNativo::Active() && spec == nullptr && !m_state_only &&
 		    (opcode == Pm4::IT_DISPATCH_DIRECT || opcode == Pm4::IT_DISPATCH_INDIRECT)) {
-			// (render-nativo F6, native/rn/rn-compute.h) VERIFICAR: the pass's dispatch record against this state.
-			const auto& cs = m_sh_ctx.GetCs();
-			RenderNativo::VerifyDispatch(packet, std::min(KYTY_PM4_LEN(packet_header), remaining_dw), cs.cs_regs.data_addr,
-			                             cs.cs_user_sgpr.value, cs.cs_regs.num_thread_x, cs.cs_regs.num_thread_y,
-			                             cs.cs_regs.num_thread_z, m_dispatch_indirect_args_base_addr);
+			// (render-nativo F6, native/rn/rn-compute.h) VERIFICAR: the pass's dispatch record against this state; one of
+			// no captured pass goes to the census of the dispatches outside them (F6c, with its handler's time below).
+			const auto&    cs  = m_sh_ctx.GetCs();
+			const uint32_t len = std::min(KYTY_PM4_LEN(packet_header), remaining_dw);
+			if (RenderNativo::VerifyDispatch(packet, len, cs.cs_regs.data_addr, cs.cs_user_sgpr.value, cs.cs_regs.num_thread_x,
+			                                 cs.cs_regs.num_thread_y, cs.cs_regs.num_thread_z,
+			                                 m_dispatch_indirect_args_base_addr) == 0 &&
+			    len >= 5) {
+				RenderNativo::CensoFuera(packet, cs.cs_regs.data_addr, IsAsyncComputeQueue(),
+				                         m_renderer.GetGpu().GetFrameNum(), [&] {
+					                         // The linear copy shader's form, as DemonsSouls::LinearCopyOf's register and
+					                         // descriptor checks (without its memory reads): 12 user data = 3 V# (source,
+					                         // destination, {count, period}), 64x1x1 threads, group id x only, mode 0x41.
+					                         const auto&     regs = cs.cs_regs;
+					                         const uint32_t* u    = cs.cs_user_sgpr.value;
+					                         return regs.user_sgpr == 12 && packet[4] == 0x41u && regs.num_thread_x == 64 &&
+					                                regs.num_thread_y == 1 && regs.num_thread_z == 1 && regs.tgid_x_en &&
+					                                !regs.tgid_y_en && !regs.tgid_z_en && regs.tidig_comp_cnt == 0 && !regs.tg_size_en &&
+					                                u[3] == 0x00014004u && u[7] == 0x00014004u && u[11] == 0x0004dfacu;
+				                         });
+				RenderNativo::ReportCenso();
+			}
 		}
 		// (render1) KYTY_RENDER1=1/2: this draw (a run that takes more packets below observes the rest).
 		Render1Step render1_step; // (F2: the step of a p0/p1 draw; ends with this iteration)
@@ -4008,7 +4025,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		uint32_t packet_dw = 0;
 		if (spec == nullptr) {
 			const uint64_t ti_t0 = opcode == Pm4::IT_DRAW_INDIRECT && IndirectTabla::Mode() != 0 ? IndirectTabla::Now() : 0; // (indirect-tabla)
+			const uint64_t rn_t0 = rare && RenderNativo::t_censo_paquete == packet ? __rdtsc() : 0; // (render-nativo F6c: census)
 			packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+			if (rn_t0 != 0) RenderNativo::CensoTiempo(packet, __rdtsc() - rn_t0);
 			if (ti_t0 != 0) {
 				IndirectTabla::Add(IndirectTabla::CNormal);
 				IndirectTabla::Add(IndirectTabla::CNormalNs, IndirectTabla::Now() - ti_t0);
