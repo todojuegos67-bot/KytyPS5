@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+
+#include "local/local-platform.h"
 #ifdef _MSC_VER
 #include <intrin.h>
 #else
@@ -52,7 +54,13 @@ inline thread_local uint64_t t_idle_begin = 0, t_wait_begin = 0;
 // sitio del eboot) y su espera en AgcSuspendPoint (GuestGpu::Done), por fotograma.
 inline thread_local bool     t_submitter   = false;
 inline thread_local uint64_t t_suspend_tsc = 0;
-constexpr int                Kinds         = 10; // 0 sema 1 cond 2 mutex 3 flag 4 equeue 5 sleep 6 join 7 rwlock 8 disco 9 suspend
+// 0 sema 1 cond 2 mutex 3 flag 4 equeue 5 sleep 6 join 7 rwlock 8 disco 9 suspend; (paso-largo) 10 gpu (MasterSemaphore::Wait)
+// 11 falta (manejador de fallos de pagina) 12 bits (asentado 0xa1f290) 13 ticket (TicketBackoff, 0xbed690) 14 espera-jobs
+// (SpinBackoff, 0x83b6fd) 15 ocio (WaitForWork) 16 flip (FlipQueue::Wait) 17 disco de OTROS hilos (lecturas/Ampr de hilos que
+// no envian) 18 sync (GuestGpu::SendCommandSync: el juego espera su turno en el hilo de render)
+constexpr int                Kinds         = 19;
+constexpr int                KGpu = 10, KFalta = 11, KBits = 12, KTicket = 13, KJobs = 14, KOcio = 15, KFlip = 16, KDiscoOtros = 17,
+                             KSync = 18;
 inline std::atomic<uint64_t> g_gw_sum[Kinds] {}, g_gw_n {0}, g_gw_last_end {0}, g_gw_first_begin {0};
 struct Site {
 	uintptr_t ret  = 0;
@@ -68,6 +76,79 @@ struct WaitSlot {
 };
 inline WaitSlot g_wait[WaitSlots];
 
+// ---- (paso-largo) Por PASO DEL JUEGO (de una salida de sceAgcSuspendPoint a la siguiente, en el hilo que sea): lo que
+// esperaron los hilos del juego que envian, por tipo (suma, veces, la mayor con su sitio y su hilo), el ocio del render, los
+// envios y las lecturas de fichero de cualquier hilo. Un paso de mas de KYTY_PASO_LARGO_MS (25) deja un registro que el hilo
+// de render escribe como linea [paso-largo] en el flip siguiente (nada se escribe en el hilo del juego).
+struct PasoKind {
+	std::atomic<uint64_t>  sum {0}, n {0}, max {0};
+	std::atomic<uintptr_t> max_ret {0};
+	std::atomic<uint32_t>  max_tid {0};
+};
+inline PasoKind              g_paso[Kinds];
+inline std::atomic<uint64_t> g_paso_idle {0}, g_paso_idle_max {0}, g_paso_sub_n {0}, g_paso_sub_first {0}, g_paso_sub_last {0};
+inline std::atomic<uint64_t> g_paso_last_exit {0}, g_paso_enter {0};
+inline std::atomic<double>   g_tpus {0.0}; // ticks del TSC por us (OnFlip)
+inline uint32_t              CachedTid() {
+	thread_local uint32_t tid = LocalPlatform::ThreadId();
+	return tid;
+}
+inline void PasoNote(int kind, uint64_t d, const void* ret) {
+	auto& p = g_paso[kind];
+	p.sum.fetch_add(d, std::memory_order_relaxed);
+	p.n.fetch_add(1, std::memory_order_relaxed);
+	uint64_t m = p.max.load(std::memory_order_relaxed);
+	while (d > m) {
+		if (p.max.compare_exchange_weak(m, d, std::memory_order_relaxed)) {
+			p.max_ret.store(reinterpret_cast<uintptr_t>(ret), std::memory_order_relaxed);
+			p.max_tid.store(CachedTid(), std::memory_order_relaxed);
+			break;
+		}
+	}
+}
+// Un registro de paso largo (doubles en ms; el hilo de render lo escribe).
+struct PasoRec {
+	double   step = 0, build = 0, idle = 0, idle_max = 0, sub_first = -1, sub_last = -1;
+	uint64_t sub_n = 0;
+	double   sum[Kinds] {}, max[Kinds] {};
+	uint64_t n[Kinds] {};
+	uintptr_t ret[Kinds] {};
+	uint32_t  tid[Kinds] {};
+	uint64_t  begin_tsc = 0, end_tsc = 0;
+};
+inline std::mutex           g_paso_mutex;
+inline PasoRec              g_paso_ring[32];
+inline uint32_t             g_paso_count = 0; // (bajo g_paso_mutex)
+inline std::atomic<uint64_t> g_paso_steps {0}, g_paso_long {0}, g_paso_dropped {0};
+inline double               PasoUmbralMs() {
+	static const double ms = [] {
+		const char* v = std::getenv("KYTY_PASO_LARGO_MS");
+		const double r = v != nullptr && v[0] != '\0' ? std::atof(v) : 25.0;
+		return r > 1.0 ? r : 25.0;
+	}();
+	return ms;
+}
+// Fallos de pagina DUROS: un hilo aparte cada 2 ms anota (TSC, lecturas de pagina del sistema, fallos y residente del
+// proceso) en un anillo; el registro de un paso largo saca las diferencias de su tramo (sin coste en el hilo del juego).
+struct MemSample {
+	uint64_t tsc = 0, page_reads = 0, page_read_ios = 0, faults = 0, ws_mb = 0;
+};
+inline MemSample             g_mem_ring[2048];
+inline std::atomic<uint64_t> g_mem_next {0};
+bool                         MemSamplerStart(); // (local/cadena-mem.cpp)
+inline bool                  MemAt(uint64_t tsc, MemSample* out) { // la muestra mas reciente anterior o igual a tsc
+	const uint64_t next = g_mem_next.load(std::memory_order_acquire);
+	const uint64_t n    = next < 2048 ? next : 2048;
+	for (uint64_t i = 1; i <= n; ++i) {
+		const MemSample& m = g_mem_ring[(next - i) % 2048];
+		if (m.tsc != 0 && m.tsc <= tsc) {
+			*out = m;
+			return true;
+		}
+	}
+	return false;
+}
+
 inline void MinStore(std::atomic<uint64_t>& a, uint64_t v) {
 	uint64_t cur = a.load(std::memory_order_relaxed);
 	while ((cur == 0 || v < cur) && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
@@ -82,6 +163,9 @@ inline void Note(uint32_t type, uint64_t a, uint32_t tid) {
 			g_sub_n.fetch_add(1, std::memory_order_relaxed);
 			MinStore(g_sub_first, now);
 			g_sub_last.store(now, std::memory_order_relaxed);
+			g_paso_sub_n.fetch_add(1, std::memory_order_relaxed); // (paso-largo)
+			MinStore(g_paso_sub_first, now);
+			g_paso_sub_last.store(now, std::memory_order_relaxed);
 			break;
 		case TGuestDone: g_guest_done.store(now, std::memory_order_relaxed); break;
 		case TFlipComplete: g_flip_done.store(now, std::memory_order_relaxed); break;
@@ -96,6 +180,8 @@ inline void Note(uint32_t type, uint64_t a, uint32_t tid) {
 				const uint64_t d = now - t_idle_begin;
 				g_idle_sum.fetch_add(d, std::memory_order_relaxed);
 				g_idle_n.fetch_add(1, std::memory_order_relaxed);
+				g_paso_idle.fetch_add(d, std::memory_order_relaxed); // (paso-largo)
+				if (d > g_paso_idle_max.load(std::memory_order_relaxed)) g_paso_idle_max.store(d, std::memory_order_relaxed);
 				if (d > g_idle_max.load(std::memory_order_relaxed)) {
 					g_idle_max.store(d, std::memory_order_relaxed);
 					g_idle_max_begin.store(t_idle_begin, std::memory_order_relaxed);
@@ -128,10 +214,22 @@ inline void Note(uint32_t type, uint64_t a, uint32_t tid) {
 [[nodiscard]] inline uint64_t WaitBegin() {
 	return g_on.load(std::memory_order_relaxed) && t_submitter ? __rdtsc() : 0;
 }
+// (paso-largo) Las lecturas de fichero (kind 8) se miden en cualquier hilo: en uno que no envia cuentan como KDiscoOtros.
+[[nodiscard]] inline uint64_t WaitBeginKind(int* kind) {
+	if (!g_on.load(std::memory_order_relaxed)) return 0;
+	if (t_submitter) return __rdtsc();
+	if (*kind == 8) {
+		*kind = KDiscoOtros;
+		return __rdtsc();
+	}
+	return 0;
+}
 inline void WaitEnd(uint64_t t0, int kind, const void* ret) {
 	if (t0 == 0 || kind < 0 || kind >= Kinds) return;
 	const uint64_t now = __rdtsc(), d = now - t0;
 	g_gw_sum[kind].fetch_add(d, std::memory_order_relaxed);
+	PasoNote(kind, d, ret);
+	if (kind >= 10) return; // (paso-largo: sus tipos nuevos solo van al paso; la linea de 5 s los suma arriba)
 	g_gw_n.fetch_add(1, std::memory_order_relaxed);
 	g_gw_last_end.store(now, std::memory_order_relaxed);
 	MinStore(g_gw_first_begin, t0);
@@ -149,11 +247,145 @@ inline void WaitEnd(uint64_t t0, int kind, const void* ret) {
 	if (free != nullptr) *free = {a, kind, d, 1};
 }
 // AgcSuspendPoint del juego (entering antes de GuestGpu::Done, false despues).
+// (paso-largo) Fin de un paso del juego (salida de sceAgcSuspendPoint): cierra sus cuentas; si fue largo, un registro.
+inline void PasoFin(uint64_t now) {
+	const uint64_t last  = g_paso_last_exit.exchange(now, std::memory_order_relaxed);
+	const uint64_t enter = g_paso_enter.load(std::memory_order_relaxed);
+	const double   tpus  = g_tpus.load(std::memory_order_relaxed);
+	const bool     keep  = last != 0 && tpus > 0 && now > last &&
+	                  static_cast<double>(now - last) / tpus > PasoUmbralMs() * 1000.0 && static_cast<double>(now - last) / tpus < 5e6;
+	if (last != 0) g_paso_steps.fetch_add(1, std::memory_order_relaxed);
+	PasoRec r;
+	auto    ms = [tpus](uint64_t t) { return tpus > 0 ? static_cast<double>(t) / tpus / 1000.0 : 0.0; };
+	for (int k = 0; k < Kinds; ++k) {
+		auto& p = g_paso[k];
+		// (barato: solo los tipos que se usaron en el paso)
+		if (p.n.load(std::memory_order_relaxed) == 0) continue;
+		r.sum[k] = ms(p.sum.exchange(0, std::memory_order_relaxed));
+		r.n[k]   = p.n.exchange(0, std::memory_order_relaxed);
+		r.max[k] = ms(p.max.exchange(0, std::memory_order_relaxed));
+		r.ret[k] = p.max_ret.load(std::memory_order_relaxed);
+		r.tid[k] = p.max_tid.load(std::memory_order_relaxed);
+	}
+	r.idle            = ms(g_paso_idle.exchange(0, std::memory_order_relaxed));
+	r.idle_max        = ms(g_paso_idle_max.exchange(0, std::memory_order_relaxed));
+	r.sub_n           = g_paso_sub_n.exchange(0, std::memory_order_relaxed);
+	const uint64_t sf = g_paso_sub_first.exchange(0, std::memory_order_relaxed), sl = g_paso_sub_last.exchange(0, std::memory_order_relaxed);
+	if (!keep) return;
+	r.step      = ms(now - last);
+	r.build     = enter > last ? ms(enter - last) : -1.0;
+	r.sub_first = sf > last ? ms(sf - last) : -1.0;
+	r.sub_last  = sl > last ? ms(sl - last) : -1.0;
+	r.begin_tsc = last, r.end_tsc = now;
+	g_paso_long.fetch_add(1, std::memory_order_relaxed);
+	std::lock_guard lock(g_paso_mutex);
+	if (g_paso_count < std::size(g_paso_ring)) g_paso_ring[g_paso_count++] = r;
+	else g_paso_dropped.fetch_add(1, std::memory_order_relaxed);
+}
+// AgcSuspendPoint del juego (entering antes de GuestGpu::Done, false despues).
 inline void Suspend(bool entering) {
 	if (!g_on.load(std::memory_order_relaxed)) return;
 	t_submitter = true;
-	if (entering) t_suspend_tsc = __rdtsc();
-	else if (t_suspend_tsc != 0) WaitEnd(t_suspend_tsc, 9, nullptr), t_suspend_tsc = 0;
+	if (entering) {
+		t_suspend_tsc = __rdtsc();
+		g_paso_enter.store(t_suspend_tsc, std::memory_order_relaxed);
+	} else {
+		if (t_suspend_tsc != 0) WaitEnd(t_suspend_tsc, 9, nullptr), t_suspend_tsc = 0;
+		PasoFin(__rdtsc());
+	}
+}
+// (paso-largo) Una espera de un tipo nuevo en un hilo del juego que envia (nada en los demas ni con KYTY_CADENA apagado).
+class Espera {
+public:
+	Espera(int kind, const void* ret) noexcept: m_t0(WaitBegin()), m_kind(kind), m_ret(ret) {}
+	~Espera() {
+		if (m_t0 != 0) WaitEnd(m_t0, m_kind, m_ret);
+	}
+	Espera(const Espera&)            = delete;
+	Espera& operator=(const Espera&) = delete;
+
+private:
+	uint64_t    m_t0;
+	int         m_kind;
+	const void* m_ret;
+};
+// El manejador de fallos de pagina en un hilo del juego que envia: su tiempo, y la instruccion que fallo (una espera a la GPU
+// dentro del fallo lleva ese sitio).
+inline thread_local uintptr_t t_falta_rip = 0;
+class FaltaScope {
+public:
+	explicit FaltaScope(uint64_t rip) noexcept: m_t0(WaitBegin()), m_rip(rip) {
+		if (m_t0 != 0) m_prev = t_falta_rip, t_falta_rip = static_cast<uintptr_t>(rip);
+	}
+	~FaltaScope() {
+		if (m_t0 == 0) return;
+		t_falta_rip = m_prev;
+		WaitEnd(m_t0, KFalta, reinterpret_cast<const void*>(static_cast<uintptr_t>(m_rip)));
+	}
+	FaltaScope(const FaltaScope&)            = delete;
+	FaltaScope& operator=(const FaltaScope&) = delete;
+
+private:
+	uint64_t  m_t0;
+	uint64_t  m_rip;
+	uintptr_t m_prev = 0;
+};
+
+inline const char* const g_kind_name[Kinds] = {"sema", "cond", "mutex", "flag", "equeue", "sleep", "join", "rwlock", "disco",
+                                               "suspend(GuestGpu::Done)", "gpu", "falta", "bits 0xa1f290", "ticket 0xbed690",
+                                               "espera-jobs 0x83b6fd", "ocio", "flip", "disco OTROS hilos", "sync hilo render"};
+
+// (paso-largo) El hilo de render escribe los registros de pasos largos (como mucho 25 por 5 s).
+inline void PasoPrint() {
+	PasoRec recs[std::size(g_paso_ring)];
+	uint32_t n = 0;
+	{
+		std::lock_guard lock(g_paso_mutex);
+		n = g_paso_count;
+		std::copy(g_paso_ring, g_paso_ring + n, recs);
+		g_paso_count = 0;
+	}
+	static uint32_t printed = 0;
+	static uint64_t window  = 0;
+	const double    tpus    = g_tpus.load(std::memory_order_relaxed);
+	const uint64_t  w       = tpus > 0 ? static_cast<uint64_t>(static_cast<double>(__rdtsc()) / tpus / 5e6) : 0;
+	if (w != window) window = w, printed = 0;
+	auto site = [](uintptr_t a, char* out, size_t size) {
+		if (a >= 0x900000000ull && a < 0x904000000ull) std::snprintf(out, size, " en eboot+0x%llx", static_cast<unsigned long long>(a - 0x900000000ull));
+		else if (a != 0) std::snprintf(out, size, " en 0x%llx", static_cast<unsigned long long>(a));
+		else out[0] = 0;
+	};
+	for (uint32_t i = 0; i < n; ++i) {
+		if (printed >= 25) {
+			g_paso_dropped.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		++printed;
+		const PasoRec& r = recs[i];
+		std::printf("[paso-largo] paso del juego %.1f ms (umbral %.0f; construir %.1f, el resto en sceAgcSuspendPoint) | render ocioso %.1f ms "
+		            "(la espera mas larga %.1f) | envios %llu, primero +%.1f ultimo +%.1f ms | esperas de los hilos que envian (ms total/veces, "
+		            "la mayor):",
+		            r.step, PasoUmbralMs(), r.build, r.idle, r.idle_max, static_cast<unsigned long long>(r.sub_n), r.sub_first, r.sub_last);
+		int    top    = -1;
+		for (int k = 0; k < Kinds; ++k) {
+			if (r.n[k] == 0 || (r.sum[k] < 0.3 && r.max[k] < 0.3)) continue;
+			char s[48];
+			site(r.ret[k], s, sizeof(s));
+			std::printf(" %s %.1f/%llu (max %.2f%s hilo %u);", g_kind_name[k], r.sum[k], static_cast<unsigned long long>(r.n[k]), r.max[k], s,
+			            r.tid[k]);
+			if (k != KOcio && k != 9 && (top < 0 || r.max[k] > r.max[top])) top = k;
+		}
+		if (top >= 0) std::printf(" | LA MAYOR ESPERA: %s %.1f ms", g_kind_name[top], r.max[top]);
+		MemSample a, b;
+		if (MemAt(r.begin_tsc, &a) && MemAt(r.end_tsc, &b) && b.tsc > a.tsc)
+			std::printf(" | memoria en el paso: lecturas de pagina del disco (todo el sistema) %llu en %llu E/S, fallos del proceso %llu, "
+			            "residente %llu -> %llu MiB",
+			            static_cast<unsigned long long>(b.page_reads - a.page_reads), static_cast<unsigned long long>(b.page_read_ios - a.page_read_ios),
+			            static_cast<unsigned long long>(b.faults - a.faults), static_cast<unsigned long long>(a.ws_mb),
+			            static_cast<unsigned long long>(b.ws_mb));
+		std::printf("\n");
+	}
+	if (n != 0) std::fflush(stdout);
 }
 
 struct Avg {
@@ -176,8 +408,17 @@ inline void OnFlip() {
 	const uint64_t  f0         = g_frame_tsc.exchange(now, std::memory_order_relaxed);
 	if (tpus == 0) {
 		const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - c0).count();
-		if (us > 200000) tpus = static_cast<double>(now - r0) / us;
+		if (us > 200000) {
+			tpus = static_cast<double>(now - r0) / us;
+			g_tpus.store(tpus, std::memory_order_relaxed); // (paso-largo)
+			(void)MemSamplerStart();
+			std::printf("[paso-largo] ON con KYTY_CADENA=1: una linea por paso del juego de mas de %.0f ms (KYTY_PASO_LARGO_MS) con lo que "
+			            "esperaron sus hilos, el ocio del render, los envios y las lecturas de pagina del disco en ese tramo\n",
+			            PasoUmbralMs());
+			std::fflush(stdout);
+		}
 	}
+	PasoPrint(); // (paso-largo)
 	auto rel = [&](uint64_t t) { return t != 0 && f0 != 0 && t >= f0 ? static_cast<double>(t - f0) / tpus : -1.0; };
 	auto add = [](Avg& avg, double v) {
 		if (v >= 0) avg.Add(v);
@@ -224,7 +465,7 @@ inline void OnFlip() {
 	            static_cast<unsigned long long>(frame.n), frame.Get(), sub_n.Get(), sub_first.Get(), sub_last.Get(), guest_done.Get(),
 	            idle_sum.Get(), idle_n.Get(), idle_max.Get(), idle_max_begin.Get(), idle_max_end.Get(), tick_n.Get(), tick_last.Get(),
 	            flip_done.Get());
-	static const char* const kind_name[Kinds] = {"sema", "cond", "mutex", "flag", "equeue", "sleep", "join", "rwlock", "disco", "suspend(GuestGpu::Done)"};
+	const char* const* kind_name = g_kind_name;
 	std::printf(" | hilo del juego que envia, esperas us/fot:");
 	for (int k = 0; k < Kinds; ++k)
 		if (gw_kind[k].Get() / tpus > 20) std::printf(" %s %.0f", kind_name[k], gw_kind[k].Get() / tpus);
@@ -248,6 +489,9 @@ inline void OnFlip() {
 	for (int i = 0; i < WaitSlots; ++i)
 		if (const uint32_t tid = g_wait[i].tid.load(std::memory_order_relaxed); tid != 0 && wait_sum[i].Get() > 50)
 			std::printf(" hilo %u %.0f fin %.0f;", tid, wait_sum[i].Get(), wait_end[i].Get());
+	std::printf(" | (paso-largo) pasos del juego %llu, de mas de %.0f ms %llu, registros sin escribir %llu",
+	            static_cast<unsigned long long>(g_paso_steps.exchange(0)), PasoUmbralMs(), static_cast<unsigned long long>(g_paso_long.exchange(0)),
+	            static_cast<unsigned long long>(g_paso_dropped.exchange(0)));
 	std::printf("\n");
 	std::fflush(stdout);
 	for (Avg* a: {&frame, &sub_n, &sub_first, &sub_last, &guest_done, &idle_sum, &idle_n, &idle_max, &idle_max_begin, &idle_max_end,

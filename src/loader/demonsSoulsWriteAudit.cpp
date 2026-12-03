@@ -43,6 +43,7 @@
 #include "local/parpadeo8.h" // (parpadeo8, w21: lecturas peligrosas de los bits; KYTY_PARPADEO8)
 #include "local/parpadeo7.h" // (parpadeo7: KYTY_PARPADEO7)
 #include "local/juego3.h" // (juego3: KYTY_JUEGO3)
+#include "local/cadena.h" // (paso-largo)
 #include "local/serie1.h"    // (serie1: KYTY_SERIE1)
 #include "local/raiz.h"      // (raiz12: KYTY_RAIZ_SETTLE)
 #include "local/frame-nativo.h" // (FRAME-NATIVO) KYTY_FRAME_NATIVO
@@ -2110,6 +2111,7 @@ bool ReadChunkWords(uint64_t at, uint64_t* out, uint64_t words, uint32_t* flags)
 // (parpadeo6) KYTY_PARPADEO6=1: the bits (and mask2 on the 0xad92f0 path, `mask2_at` != 0) settled before the game reads
 // them, KYTY_RAIZ_SETTLE's mode 1 whatever that variable says (local/parpadeo6.h). Returns Memory::RaizSettle* flags.
 uint32_t SettleChunkBitsFix(uint64_t bits_at, uint64_t mask2_at, uint64_t bytes, uint64_t* us_out) {
+	const Cadena::Espera cadena_bits(Cadena::KBits, reinterpret_cast<const void*>(uintptr_t {0x900a1f290ull})); // (paso-largo)
 	const auto start  = std::chrono::steady_clock::now();
 	uint32_t   flags  = Libs::LibKernel::Memory::RaizSettleRange(bits_at, bytes, Raiz::SettleChunkBits, 1);
 	uint32_t   ranges = 1;
