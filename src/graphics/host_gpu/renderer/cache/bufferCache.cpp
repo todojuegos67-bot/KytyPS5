@@ -38,6 +38,7 @@
 #include "local/nativo-cubierto.h" // (VIGILANCIA-DOBLE: KYTY_SIN_VIGILANCIA_DOBLE)
 #include "local/arena-dueno.h" // (ARENA-DUENO: KYTY_ARENA_DUENO=1, medidor)
 #include "loader/demonsSoulsMemMap.h" // (FRAME-NATIVO2 v3: the arenas' addresses at run time)
+#include "local/sin-copia.h" // (SIN-COPIA: KYTY_SIN_COPIA)
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "vulkan-recording.h"
 #endif
@@ -1606,7 +1607,16 @@ std::pair<uint64_t, uint64_t> BufferCache::DownloadEnvelope(const DownloadCopy& 
 // no upload, so the GPU's copy of the page lacks it and writing the copy back would undo it (20261116-043751: a job
 // worker's shared_ptr control blocks replaced by the page's old bytes, eboot+0xba2b1f). =1: the page is left alone
 // (the game's bytes win; it is queued as CPU-written, so the GPU's copy is uploaded again); =2: counted only.
+// (SIN-COPIA) Una escritura del emulador en la RAM del juego dentro de las arenas RT: el hilo SinCopia no suelta esas paginas.
+static void SinCopiaNote(uint64_t address, uint64_t size) {
+	if (SinCopia::On() && size != 0 &&
+	    (Loader::DemonsSoulsMemMap::RtArenaOf(address, address + 1) != 0 ||
+	     Loader::DemonsSoulsMemMap::RtArenaOf(address + size - 1, address + size) != 0))
+		SinCopia::BumpEpoch(address & ~uint64_t {0xfff}, (address + size + 0xfffu) & ~uint64_t {0xfff});
+}
+
 void BufferCache::WriteBackGpuOwned(uint64_t address, const uint8_t* data, uint64_t size, const char* source) {
+	SinCopiaNote(address, size);
 	std::vector<uint64_t> game_pages; // (sorted; empty - no allocation - unless the guard found some)
 	const int             guard = LibKernel::Memory::RaizWbGuardMode();
 	if (guard != 0) {
@@ -6210,6 +6220,7 @@ void BufferCache::CopyGuestMemory(uint64_t dst_vaddr, uint64_t src_vaddr, uint64
 		const auto  address = dst_vaddr + run, bytes = run_end - run;
 		const auto* from    = reinterpret_cast<const void*>(src_vaddr + run);
 		DrainCopyDestination(address, bytes); // (up1118, upstream 7f7ec8a: in-order copies)
+		SinCopiaNote(address, bytes);
 		std::optional<CopiaLibera::Tramo> copia_libera; // (copia-libera: hasta el memcpy de abajo incluido)
 		if (!m_memory_tracker.IsRegionFullyCpuModified(address, bytes)) {
 			copia_libera.emplace(); // (copia-libera, KYTY_COPIA_LIBERA: la liberacion de escritura de InvalidateMemory, al momento)
