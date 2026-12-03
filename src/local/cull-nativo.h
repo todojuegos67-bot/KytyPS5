@@ -45,7 +45,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -117,7 +119,7 @@ struct Cont {
 	std::atomic<uint64_t> calc {0}, ns {0}, trozos {0}, rech[RN] {};
 	std::atomic<uint64_t> cmp {0}, sin_entrada {0}, ilegible {0}, iguales {0}, sobran_hiz {0}, sobran_otros {0}, faltan {0};
 	std::atomic<uint64_t> vis_gpu {0}, vis_cpu {0}, por_salida_faltan[4] {}, por_salida_sobran[4] {};
-	std::atomic<uint64_t> hiz_base {0}, hiz_gpu {0};
+	std::atomic<uint64_t> hiz_base {0}, hiz_gpu {0}, no_comparables {0};
 	std::atomic<int64_t>  ultimo {0};
 	std::atomic<uint64_t> frames0 {0};
 };
@@ -141,6 +143,66 @@ inline bool Dword(const Vs& v, uint64_t index, uint32_t offset, uint32_t* out, L
 }
 
 // Replica del shader sin la HiZ. `leer(addr, out, bytes)`: false si la GPU escribio esos bytes.
+// Segmento de la caja recortado contra los planos del CB (pc 0x13c..0x2f0); true = dentro.
+inline bool Dentro(const uint32_t* cb, float a0, float a1, float a2, float a3, float b0, float b1, float b2, float b3, float c0, float c1,
+                   float c2, float c3) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+	float px = a0 + a3, py = b0 + b3, pz = c0 + c3, pw = 1.0f;
+	float qx = a3 - a0, qy = b3 - b0, qz = c3 - c0, qw = 1.0f;
+	bool  dentro = true;
+	for (uint32_t k = 0; k < cb[2]; ++k) {
+		const float nx = F(cb[4 + 4 * k]), ny = F(cb[5 + 4 * k]), nz = F(cb[6 + 4 * k]), nw = F(cb[7 + 4 * k]);
+		const float ox = qx, oy = qy, oz = qz, ow = qw;
+		float       d  = nx * (px - qx);
+		float       e2 = nx * a2;
+		float       e1 = nx * a1;
+		e2             = ny * b2 + e2;
+		e1             = ny * b1 + e1;
+		d              = d + ny * (py - qy);
+		e2             = e2 + nz * c2;
+		e1             = e1 + nz * c1;
+		d              = d + nz * (pz - qz);
+		const float rr = std::fabs(e1) + std::fabs(e2);
+		d              = d + nw * (pw - qw);
+		float dq       = nx * qx + rr;
+		float dp       = rr + nx * px;
+		dq             = dq + ny * qy;
+		dp             = ny * py + dp;
+		dq             = nz * qz + dq;
+		dp             = dp + nz * pz;
+		dq             = dq + nw * qw;
+		dp             = dp + nw * pw;
+		const bool q_in = 0.0f <= dq, p_in = 0.0f <= dp;
+		float      tt   = (1.0f / d) * dp;
+		tt              = std::isnan(tt) ? 0.0f : std::min(1.0f, std::max(0.0f, tt));
+		const bool cruza  = p_in != q_in;
+		const bool keep_p = cruza && dp >= dq;
+		dentro            = dentro && (p_in || q_in);
+		tt                = (cruza ? 1.0f : 0.0f) * tt;
+		qx                = tt * (qx - px) + px;
+		qy                = tt * (qy - py) + py;
+		qz                = tt * (qz - pz) + pz;
+		qw                = tt * (qw - pw) + pw;
+		px                = keep_p ? px : ox;
+		py                = keep_p ? py : oy;
+		pz                = keep_p ? pz : oz;
+		pw                = keep_p ? pw : ow;
+	}
+	return dentro;
+}
+// Si el shader haria la HiZ (las 8 esquinas con W >= 0; NaN pasa).
+inline bool Hiz(const float* m, float a0, float a1, float a2, float a3, float b0, float b1, float b2, float b3, float c0, float c1,
+                float c2, float c3) {
+	for (int e = 0; e < 8; ++e) {
+		const float s0 = (e & 1) ? 1.0f : -1.0f, s1 = (e & 2) ? 1.0f : -1.0f, s2 = (e & 4) ? 1.0f : -1.0f;
+		const float x = a3 + s0 * a0 + s1 * a1 + s2 * a2, y = b3 + s0 * b0 + s1 * b1 + s2 * b2, z = c3 + s0 * c0 + s1 * c1 + s2 * c2;
+		if (m[14] * z + m[15] + m[13] * y + m[12] * x < 0.0f) return false;
+	}
+	return true;
+}
+
 // (v2, log 20261203-085035-340: los 5.415 dispatches rechazados por "CB escrito por la GPU": el arena por fotograma
 // 0x2f643f0 reutiliza paginas que la GPU escribio antes, y la marca de la cache es por region, no por byte.) Ghidra:
 // 0xa1f930 pide el CB al arena (0x7f9cf0(0x160, 0x2f643f0)) y lo llena con memcpy (Q3VBxCXhUHs) desde la pila ANTES de
@@ -166,7 +228,7 @@ inline int Rech(int r, int m) noexcept {
 }
 template <typename Leer, typename Crudo>
 [[nodiscard]] inline int Calcular(const uint32_t* sgpr, uint32_t nsgpr, uint32_t grupos, Resultado* r, Vs salidas[4], Leer&& limpio,
-                                  Crudo&& crudo) {
+                                  Crudo&& crudo, bool superconjunto = false) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -224,6 +286,18 @@ template <typename Leer, typename Crudo>
 		const uint32_t* c = td.data() + uint64_t {i} * sw;
 		if ((c[14] & cb[1]) == 0 || (c[15] & cb[70]) == 0) continue; // +56 & cb4, +60 & cb280
 		const uint32_t ii = c[12], lodt = c[13];
+		if (superconjunto) {
+			// (v4) Sin LOD ni instancias (los escribe la GPU, CS 62e514c79526925a): esas pruebas pasan; solo la salida 0.
+			const uint32_t bit = 1u << (i & 31u), w = i >> 5u;
+			(void)lodt;
+			const float a0 = F(c[0]), a1 = F(c[1]), a2 = F(c[2]), a3 = F(c[3]);
+			const float b0 = F(c[4]), b1 = F(c[5]), b2 = F(c[6]), b3 = F(c[7]);
+			const float c0 = F(c[8]), c1 = F(c[9]), c2 = F(c[10]), c3 = F(c[11]);
+			if (!Dentro(cb.data(), a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3)) continue;
+			if (Hiz(m, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3)) r->hiz[w] |= bit;
+			r->bits[0][w] |= bit;
+			continue;
+		}
 		if (ii != ult_idx) {
 			if (!Dword(lod, ii, 0, &l0, leer_lod) || !Dword(lod, ii, 4, &l1, leer_lod)) return Rech(RLod, MLodLeer);
 			if (!Dword(inst, ii, 24, &fundido, leer_inst) || !Dword(inst, ii, cb[3] << 2u, &valor, leer_inst)) return Rech(RInst, MInstLeer);
@@ -305,38 +379,136 @@ inline int64_t AhoraNs() noexcept {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// Hilo de render, al traducir un dispatch. `leer(addr, out, bytes)` = lectura sin GPU.
+// (v4) Log 20261203-101708-342: calcular en el hilo de render costaba 6-7,5 ms/fot (de ~70 a ~40 fps) y el LOD y las
+// instancias salian SIEMPRE marcados GPU (2.244 de 2.244): los escribe el CS de LOD 62e514c79526925a en la misma cadena
+// (E:\dsdump: BUFFER_STORE x2 por s4 = el par LOD, y +0/+16/+20/+24/+28 por s8 = valores por vista y fundido), asi que
+// la memoria del juego tenia bytes viejos -> CPU 0 visibles donde la GPU veia (FALTAN 1,4 M). Ahora:
+//   - solo 1 de cada KYTY_CULL_NATIVO_CADA dispatches (32 por defecto); el hilo de render solo copia la tabla (128 B),
+//     el CB (352 B) y los trozos (hasta 1 MiB) a una instantanea; el calculo va en un hilo aparte;
+//   - la comparacion es la de lo que la CPU puede calcular sola: la salida 0 SIN las pruebas de LOD e instancias (un
+//     superconjunto: cada bit de la GPU tiene que estar; FALTAN debe ser 0). Las salidas 1-3 dependen solo del LOD de
+//     la GPU: no se comparan ("no comparables").
+struct Instantanea {
+	std::array<uint32_t, 14>                                   sgpr {};
+	uint32_t                                                   grupos = 0;
+	std::vector<std::pair<uint64_t, std::vector<uint8_t>>>      rangos;
+	int64_t                                                    ns = 0;
+	[[nodiscard]] bool Leer(uint64_t at, void* out, uint64_t n) const {
+		for (const auto& [base, v]: rangos)
+			if (at >= base && at + n <= base + v.size()) {
+				std::memcpy(out, v.data() + (at - base), n);
+				return true;
+			}
+		return false;
+	}
+};
+struct Cola {
+	std::mutex                       m;
+	std::condition_variable          cv;
+	std::vector<Instantanea>         q;
+	bool                             hilo = false;
+};
+// En el monton y nunca destruida: un hilo esperando en ella al cerrar el proceso no lo cuelga.
+inline Cola& g_cola = *new Cola;
+[[nodiscard]] inline uint32_t Cada() noexcept {
+	static const uint32_t n = [] {
+		const char* v = std::getenv("KYTY_CULL_NATIVO_CADA");
+		const long  x = v != nullptr ? std::strtol(v, nullptr, 10) : 32;
+		return static_cast<uint32_t>(x < 1 ? 1 : x > 4096 ? 4096 : x);
+	}();
+	return n;
+}
+inline std::atomic<uint64_t> g_muestreo {0}, g_cola_llena {0}, g_render_ns {0};
+
+inline void Trabajar(Instantanea& ins) {
+	const int64_t t0 = AhoraNs();
+	auto          r  = std::make_shared<Resultado>();
+	Vs            sal[4];
+	const auto    leer = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n); };
+	const int     rc   = Calcular(ins.sgpr.data(), 14, ins.grupos, r.get(), sal, leer, leer, true);
+	if (rc >= 0) {
+		g_c.rech[rc].fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	if (sal[0].Base() < 0x10000) {
+		g_c.rech[RSalidas].fetch_add(1, std::memory_order_relaxed);
+		g_motivo[MSalidaDir].fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	g_c.calc.fetch_add(1, std::memory_order_relaxed);
+	g_c.trozos.fetch_add(uint64_t {ins.grupos} * 32u, std::memory_order_relaxed);
+	g_c.ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
+	std::lock_guard lock(g_e.m);
+	r->seq = ++g_e.seq;
+	r->ns  = ins.ns;
+	if (g_e.por_dir.size() > 4096) g_e.por_dir.clear();
+	for (int k = 0; k < 4; ++k) g_e.por_dir[sal[k].Base()] = {r, k};
+}
+inline void Hilo() {
+	for (;;) {
+		std::vector<Instantanea> lote;
+		{
+			std::unique_lock lock(g_cola.m);
+			g_cola.cv.wait(lock, [] { return !g_cola.q.empty(); });
+			lote.swap(g_cola.q);
+		}
+		for (auto& ins: lote) Trabajar(ins);
+	}
+}
+
+// Hilo de render, al traducir un dispatch: 1 de cada Cada(), solo copias. `leer` = sin GPU, `crudo` = directo.
 template <typename Leer, typename Crudo>
 inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy,
                        uint32_t gz, uint64_t indirecto, Leer&& leer, Crudo&& crudo) {
 	if (!Verificar() || !EsCull(data_addr)) return;
+	if (g_muestreo.fetch_add(1, std::memory_order_relaxed) % Cada() != 0) return;
 	if (indirecto != 0 || hilos_x != 32 || gy != 1 || gz != 1) {
 		g_c.rech[RForma].fetch_add(1, std::memory_order_relaxed);
 		g_motivo[MHilos].fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
-	const int64_t t0 = AhoraNs();
-	auto          r  = std::make_shared<Resultado>();
-	Vs            sal[4];
-	const int     rc = Calcular(sgpr, nsgpr, gx, r.get(), sal, leer, crudo);
-	if (rc >= 0) {
-		g_c.rech[rc].fetch_add(1, std::memory_order_relaxed);
+	if (nsgpr < 14) {
+		g_c.rech[RForma].fetch_add(1, std::memory_order_relaxed);
+		g_motivo[MSgpr].fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
-	for (const auto& s: sal)
-		if (s.Base() < 0x10000) {
-			g_c.rech[RSalidas].fetch_add(1, std::memory_order_relaxed);
-			g_motivo[MSalidaDir].fetch_add(1, std::memory_order_relaxed);
-			return;
-		}
-	g_c.calc.fetch_add(1, std::memory_order_relaxed);
-	g_c.trozos.fetch_add(uint64_t {gx} * 32u, std::memory_order_relaxed);
-	g_c.ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
-	std::lock_guard lock(g_e.m);
-	r->seq = ++g_e.seq;
-	r->ns  = AhoraNs();
-	if (g_e.por_dir.size() > 65536) g_e.por_dir.clear();
-	for (int k = 0; k < 4; ++k) g_e.por_dir[sal[k].Base()] = {r, k};
+	const int64_t t0 = AhoraNs();
+	Instantanea   ins;
+	std::memcpy(ins.sgpr.data(), sgpr, 14 * 4);
+	ins.grupos = gx;
+	ins.ns     = t0;
+	const auto copiar = [&](uint64_t at, uint64_t n, bool directo) {
+		std::vector<uint8_t> v(n);
+		if (!(directo ? crudo(at, v.data(), n) : (leer(at, v.data(), n) || crudo(at, v.data(), n)))) return false;
+		ins.rangos.emplace_back(at, std::move(v));
+		return true;
+	};
+	const uint64_t    tabla_at = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+	std::array<Vs, 8> t {};
+	bool              ok = tabla_at >= 0x10000 && copiar(tabla_at, sizeof(t), false) && ins.Leer(tabla_at, t.data(), sizeof(t));
+	uint32_t          trozos = 0;
+	if (ok) ok = t[7].Base() >= 0x10000 && copiar(t[7].Base(), 352, true) && ins.Leer(t[7].Base(), &trozos, 4);
+	if (ok && trozos != 0 && t[1].Base() >= 0x10000 && t[1].Stride() >= 64) {
+		const uint64_t n = std::min<uint64_t>(trozos, t[1].Records()) * t[1].Stride();
+		if (n != 0 && n <= (uint64_t {1} << 20u)) (void)copiar(t[1].Base(), n, false);
+	}
+	g_render_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
+	if (!ok) {
+		g_c.rech[RTabla].fetch_add(1, std::memory_order_relaxed);
+		g_motivo[MTablaLeer].fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	std::lock_guard lock(g_cola.m);
+	if (!g_cola.hilo) {
+		g_cola.hilo = true;
+		std::thread(Hilo).detach();
+	}
+	if (g_cola.q.size() >= 16) {
+		g_cola_llena.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	g_cola.q.push_back(std::move(ins));
+	g_cola.cv.notify_one();
 }
 
 // HiZ: base del T# (s0..s7) y si la GPU la escribio (lo dice el que llama).
@@ -360,6 +532,10 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego) {
 		}
 		r = it->second.first;
 		k = it->second.second;
+	}
+	if (k != 0) { // salidas 1-3: dependen del LOD de la GPU (v4)
+		g_c.no_comparables.fetch_add(1, std::memory_order_relaxed);
+		return;
 	}
 	if (AhoraNs() - r->ns > 200'000'000ll) { // > 200 ms: de otro fotograma (la direccion la reutilizo el arena)
 		g_c.sin_entrada.fetch_add(1, std::memory_order_relaxed);
@@ -416,10 +592,10 @@ inline void Informe(uint64_t frames) {
 	for (int i = 0; i < RN; ++i) dir[i] = g_directas[i].exchange(0, std::memory_order_relaxed);
 	uint64_t pf[4], ps[4];
 	for (int k = 0; k < 4; ++k) pf[k] = x(g_c.por_salida_faltan[k]), ps[k] = x(g_c.por_salida_sobran[k]);
-	std::printf("[cull-nativo] 5 s%s%.0f fot: CPU calcula %llu dispatches (%.1f/fot, %llu trozos), %.3f ms/fot (%.1f us/dispatch) | "
+	std::printf("[cull-nativo] 5 s%s%.0f fot: CPU (hilo aparte, muestra) calcula %llu dispatches (%.1f/fot, %llu trozos), %.3f ms/fot (%.1f us/dispatch) | "
 	            "rechazados: forma %llu, tabla %llu, CB %llu, trozos %llu, LOD %llu, instancias %llu, salidas %llu (= escritos por la GPU) | "
 	            "HiZ 0x%llx escrita por la GPU en %llu | comparados %llu (sin entrada %llu, ilegibles %llu): bits iguales %llu, "
-	            "SOBRAN por HiZ %llu, sobran otros %llu, FALTAN %llu | visibles GPU %llu CPU %llu (+%.1f%%) | por salida faltan "
+	            "SOBRAN con HiZ %llu, sobran sin HiZ %llu (los quitan LOD/instancias/HiZ de la GPU), FALTAN %llu (debe ser 0) | visibles GPU %llu CPU %llu (+%.1f%%) | por salida faltan "
 	            "%llu/%llu/%llu/%llu sobran %llu/%llu/%llu/%llu | entradas marcadas GPU leidas directas: tabla %llu, trozos %llu, LOD %llu, "
 	            "instancias %llu (CB siempre directo: solo lo escribe la CPU)\n",
 	            fot > 0 ? ", " : "", fot, static_cast<unsigned long long>(calc), fot > 0 ? calc / fot : 0.0,
@@ -444,8 +620,12 @@ inline void Informe(uint64_t frames) {
 			std::snprintf(b, sizeof(b), "%s%s %llu", mot.empty() ? "" : ", ", kMotivo[i], static_cast<unsigned long long>(v));
 			mot += b;
 		}
-	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u\n", mot.empty() ? "ninguno" : mot.c_str(),
-	            g_cb_stride.load(std::memory_order_relaxed), g_cb_regs.load(std::memory_order_relaxed));
+	const uint64_t rn = g_render_ns.exchange(0, std::memory_order_relaxed), cl = g_cola_llena.exchange(0, std::memory_order_relaxed),
+	               nc = g_c.no_comparables.exchange(0, std::memory_order_relaxed);
+	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u | muestra 1 de %u; hilo de render %.3f ms/fot "
+	            "(solo copias); cola llena %llu; salidas 1-3 no comparables %llu (dependen del LOD de la GPU, CS 62e514c79526925a)\n",
+	            mot.empty() ? "ninguno" : mot.c_str(), g_cb_stride.load(std::memory_order_relaxed), g_cb_regs.load(std::memory_order_relaxed),
+	            Cada(), fot > 0 ? rn / 1e6 / fot : 0.0, static_cast<unsigned long long>(cl), static_cast<unsigned long long>(nc));
 	std::fflush(stdout);
 }
 
