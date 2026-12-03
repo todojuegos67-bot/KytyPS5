@@ -375,7 +375,7 @@ inline uint64_t ReservedBarato(uint64_t address, uint64_t bytes) noexcept {
 	int m = g_resto_modo.load(std::memory_order_relaxed);
 	if (m >= 0) return m;
 	const char* v = std::getenv("KYTY_RESTO_FALTA");
-	m             = (v != nullptr && v[0] == '1') ? 1 : (v != nullptr && v[0] == '2') ? 2 : 0;
+	m             = (v == nullptr) ? 1 : (v[0] == '0') ? 0 : (v[0] == '2') ? 2 : 1; // encendido por defecto (03/12: -0,8/-1,0 ms/fot en el hilo de envio, VERIFICAR 0); =0 como antes
 	g_resto_now.store(m == 1, std::memory_order_relaxed);
 	g_resto_modo.store(m, std::memory_order_relaxed);
 	std::printf("[faltas-envio] KYTY_RESTO_FALTA=%d: %s\n", m,
