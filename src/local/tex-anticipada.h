@@ -31,6 +31,7 @@
 
 #include "tex-directa.h"
 #include "tex-nativa.h"
+#include "subida-carga.h" // (subida-carga)
 
 #if defined(_WIN32) && (defined(__clang__) || defined(__GNUC__))
 extern "C" __declspec(dllimport) int __stdcall VirtualProtect(void*, unsigned long long, unsigned long, unsigned long*);
@@ -178,6 +179,7 @@ __attribute__((sysv_abi, noinline)) inline uint64_t OnCreateReturn(uint64_t tex)
 	auto&          s   = RetStack();
 	const uint64_t ret = s.back();
 	s.pop_back();
+	if (tex != 0 && SubidaCarga::Cargando()) SubidaCarga::NotaTextura(tex); // (subida-carga, KYTY_SUBIDA_CARGA)
 	if (tex != 0) {
 		// (N1, KYTY_TEX_NATIVA) La CTexture queda registrada por la base de su T# (escrita al final de 0x8fe750).
 		// (11-25c) Y si es nativa, su imagen se crea YA (cola propia, TexNativa::EnqueueCreate), no tras la cola de TexAnt.

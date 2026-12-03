@@ -20,6 +20,7 @@
 #include "niebla-multi.h" // (niebla2) the host-only light fogs: the game reads its scripts through AMPR
 #include "menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
 #include "scene-tags.h"
+#include "subida-carga.h" // (subida-carga, KYTY_SUBIDA_CARGA)
 #include "shader-gate.h"
 #include "slow-log.h"
 #include "soft-release.h"
@@ -1451,6 +1452,7 @@ static void NoteSceneRead(const std::string& path) {
 	ShaderGate::WaitBeforeWorld(name);
 	SceneTags::Enter(id != 0 ? id : 0x80000000u);
 	VetoCarga::AlCargar(id); // (veto-carga2) every map load (the same map too: a reload reads its list again)
+	SubidaCarga::OnSceneRead(id); // (subida-carga, KYTY_SUBIDA_CARGA: la carga del mapa empieza)
 	// A map's load list: the world (the world gate: frame generation and frames above 60 from here).
 	VideoOut::NoteWorldFile(path.c_str());
 }

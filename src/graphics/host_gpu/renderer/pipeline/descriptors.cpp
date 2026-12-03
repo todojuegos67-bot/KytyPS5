@@ -38,6 +38,9 @@
 #include "tex-nativa.h" // (N1) KYTY_TEX_NATIVA
 #include "tex-huecos.h" // (TEX-HUECOS)
 #include "local/port-live.h" // (menu-nativo-ui) Texturas live from the game's Options
+#include "local/subida-carga.h" // (subida-carga, KYTY_SUBIDA_CARGA)
+#include "speculation-state.h"  // (subida-carga: Spec::Current)
+#include "graphics/host_gpu/renderer/commandScheduler.h" // (subida-carga: ThreadRecorder)
 #include <unordered_map>
 #endif
 
@@ -1102,6 +1105,94 @@ void RenderExecutor::TexAnticipadaDrain() {
 		*size_out    = binding.desc.info.data.size;
 		return binding.image_id;
 	};
+	// (subida-carga, KYTY_SUBIDA_CARGA=1; local/subida-carga.h) En la pantalla de carga (el render ocioso): los bufferes que
+	// el juego creo con sus datos (salida de CBuffer::Create 0x909460) y las texturas / arrays de pool que cargo (retorno de
+	// 0x8fe750) se registran y suben YA, por el mismo camino que el draw del mundo (ObtainBuffer de lectura,
+	// ResolveTextureUncached), con la vigilancia de siempre. Solo en el hilo de render propio (ni especulacion, ni grabador
+	// de otro hilo, ni papel de trabajador), una vuelta cada 16 ms como mucho y <= KYTY_SUBIDA_CARGA_MS por vuelta.
+	if (SubidaCarga::Cargando() && Role() == 0 && Spec::Current() == nullptr && CommandScheduler::ThreadRecorder() == nullptr &&
+	    m_context.GetCommandScheduler().Active()) {
+		static int64_t sc_last = 0;
+		const int64_t  sc_t0   = TexAnt::NowUs();
+		if (sc_t0 - sc_last >= 16000) {
+			sc_last = sc_t0;
+			using LC = LiveCounters::Id;
+			const uint64_t sc_bytes0 = LiveCounters::Value(LC::UploadBytes) + LiveCounters::Value(LC::AsyncImageBytes);
+			const int64_t  sc_budget = SubidaCarga::BudgetUs();
+			static std::vector<SubidaCarga::Buf> sc_bufs;
+			static std::vector<SubidaCarga::Tex> sc_texs;
+			SubidaCarga::Tomar(sc_bufs, 512, sc_texs, 64);
+			auto&  buffer_cache = m_context.GetBufferCache();
+			size_t b = 0;
+			for (; b < sc_bufs.size() && TexAnt::NowUs() - sc_t0 < sc_budget; b++) {
+				const auto& it = sc_bufs[b];
+				if (!Libs::LibKernel::Memory::IsFullyMapped(it.addr, it.bytes)) {
+					SubidaCarga::c_fallos.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				const auto obtained = buffer_cache.ObtainBuffer(it.addr, it.bytes, false);
+				if (obtained.first == nullptr) {
+					SubidaCarga::c_fallos.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				SubidaCarga::c_buf_hechos.fetch_add(1, std::memory_order_relaxed);
+				SubidaCarga::c_buf_bytes.fetch_add(it.bytes, std::memory_order_relaxed);
+			}
+			size_t t = 0;
+			for (; t < sc_texs.size() && TexAnt::NowUs() - sc_t0 < sc_budget; t++) {
+				const auto& it   = sc_texs[t];
+				const uint64_t base = SubidaCarga::BaseT(it.t);
+				// (Las de VirtualMemo son de KYTY_TEX_NATIVA: su propia cola.)
+				if (base == 0 || (base >= TexAnt::kVmBegin && base < TexAnt::kVmEnd) ||
+				    !Libs::LibKernel::Memory::IsFullyMapped(base, 0x1000)) {
+					SubidaCarga::c_fallos.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				ShaderRecompiler::IR::DescriptorValue value {};
+				for (int i = 0; i < 8; i++) value.dwords[static_cast<size_t>(i)] = it.t[i];
+				value.dword_count     = 8;
+				const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+				if (descriptor.IsNull()) {
+					SubidaCarga::c_fallos.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				ShaderRecompiler::IR::ImageResource resource {};
+				resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+				resource.numeric_class  = Prospero::SampledTextureNumericClass(descriptor.Format());
+				resource.read           = true;
+				using Dim               = ShaderRecompiler::Decoder::ImageDimension;
+				switch (descriptor.Type()) {
+					case Prospero::ImageType::kColor2D: resource.dimension = Dim::Dim2D; break;
+					case Prospero::ImageType::kColor2DArray: resource.dimension = Dim::Dim2DArray; break;
+					case Prospero::ImageType::kColor3D: resource.dimension = Dim::Dim3D; break;
+					case Prospero::ImageType::kCube:
+						resource.dimension = Dim::Dim2DArray;
+						resource.cube      = true;
+						break;
+					default: resource.dimension = Dim::Unknown; break;
+				}
+				if (resource.dimension == Dim::Unknown || resource.numeric_class == Prospero::TextureNumericClass::Unsupported) {
+					SubidaCarga::c_fallos.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				TexAntRender::g_in_pre = true;
+				const auto binding     = ResolveTextureUncached(resource, value);
+				TexAntRender::g_in_pre = false;
+				if (!binding.image_id || binding.desc.info.data.address == 0) {
+					SubidaCarga::c_fallos.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				(it.array ? SubidaCarga::c_arr_hechos : SubidaCarga::c_tex_hechas).fetch_add(1, std::memory_order_relaxed);
+				(it.array ? SubidaCarga::c_arr_bytes : SubidaCarga::c_tex_bytes)
+				    .fetch_add(binding.desc.info.data.size, std::memory_order_relaxed);
+			}
+			SubidaCarga::Devolver(sc_bufs, b, sc_texs, t);
+			const uint64_t sc_bytes1 = LiveCounters::Value(LC::UploadBytes) + LiveCounters::Value(LC::AsyncImageBytes);
+			SubidaCarga::c_bytes_subidos.fetch_add(sc_bytes1 - sc_bytes0, std::memory_order_relaxed);
+			SubidaCarga::c_vueltas.fetch_add(1, std::memory_order_relaxed);
+			SubidaCarga::c_render_us.fetch_add(static_cast<uint64_t>(TexAnt::NowUs() - sc_t0), std::memory_order_relaxed);
+		}
+	}
 	// (11-25e) Presupuesto POR FOTOGRAMA (ventana de 16 ms) comun a la creacion urgente y a la anticipada. Antes cada una
 	// tenia 2 ms por LLAMADA y se llama antes de cada draw (~1700 por fotograma): en carga de zona sumaban decenas de ms en
 	// un fotograma (log 20261125-101818: render 2108 ms, max 35 ms una vuelta; SLOW Frame 51 -> 116 con queue_run/cpu

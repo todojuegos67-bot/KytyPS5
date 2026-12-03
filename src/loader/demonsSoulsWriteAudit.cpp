@@ -54,6 +54,7 @@
 #include "live-counters.h"      // (FRAME-NATIVO) UploadBytes
 #include "local/tex-nativa.h"   // (VRAM-FREE) free del motor sobre memoria de texturas
 #include "local/malla-nativa.h"  // (MALLA-NATIVA) KYTY_MALLA_NATIVA: lecturas de CPU de las mallas
+#include "local/subida-carga.h"  // (subida-carga) KYTY_SUBIDA_CARGA
 
 #include <algorithm>
 #include <array>
@@ -1458,7 +1459,22 @@ constexpr uint64_t AddressMask = 0xFFFFFFFFFFFFull;
 	}
 }
 
+// (subida-carga, KYTY_SUBIDA_CARGA=1) En una carga: el bufer recien creado con sus bytes ya escritos (memcpy 0x90954b antes
+// de esta salida, o el V# 0x800 sobre datos ya leidos), si no es de la GPU (flags 1/4) ni por fotograma (2/0x400/0x1000, arenas).
+[[gnu::noinline]] void SubidaCargaNota(uint64_t buffer) noexcept {
+	CBufferFields fields {};
+	if (!Peek(buffer, &fields)) return;
+	if ((fields.flags & (0x1u | 0x2u | 0x4u | 0x400u | 0x1000u)) != 0) return;
+	const uint64_t address = fields.descriptor[0] & AddressMask;
+	if (address < 0x10000 || fields.bytes == 0 || InFrame(address)) return;
+	try {
+		::SubidaCarga::NotaBufer(address, fields.bytes);
+	} catch (...) {
+	}
+}
+
 void KYTY_SYSV_ABI OnCreateAfter(uint64_t buffer, uint64_t frame) {
+	if (::SubidaCarga::Cargando()) SubidaCargaNota(buffer); // (subida-carga; fuera de una carga: una carga relajada)
 	CreateAfter(buffer, frame);
 }
 
