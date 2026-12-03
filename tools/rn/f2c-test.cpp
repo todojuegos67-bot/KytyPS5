@@ -164,7 +164,8 @@ int main(int argc, char** argv) {
 	// lo que publica el hilo de render (pipeline, vista A, estado dinamico, caras)
 	RnSombras::g_vk.pipeline.store(0x11); RnSombras::g_vk.pipeline_inst.store(0x12); RnSombras::g_vk.layout.store(0x13);
 	RnSombras::g_vk.a_view[0].store(0x14);
-	RnSombras::g_vk.pipeline_frag.store(0x22); RnSombras::g_vk.layout_frag.store(0x23); RnSombras::g_vk.ancho.store(1024); RnSombras::g_vk.alto.store(1024);
+	RnSombras::g_vk.pipeline_frag.store(0x22); RnSombras::g_vk.layout_frag.store(0x23);
+	RnSombras::g_vk.mallas_buf.store(0x31); RnSombras::g_vk.mallas_cpu.store(static_cast<uint8_t*>(std::calloc(1, 64u << 20u))); RnSombras::g_vk.ancho.store(1024); RnSombras::g_vk.alto.store(1024);
 	const float vp[6] {0, 0, 1024, 1024, 0, 1};
 	const int32_t sc[4] {0, 0, 1024, 1024};
 	RnSombras::PublicarDyn(0, vp, sc, 1, 1, 3, 1, -1.1f, 0, -120);
