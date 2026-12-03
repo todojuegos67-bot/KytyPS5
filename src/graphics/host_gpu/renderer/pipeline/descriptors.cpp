@@ -1114,11 +1114,11 @@ void RenderExecutor::TexAnticipadaDrain() {
 	    m_context.GetCommandScheduler().Active()) {
 		static int64_t sc_last = 0;
 		const int64_t  sc_t0   = TexAnt::NowUs();
-		if (sc_t0 - sc_last >= 16000) {
-			sc_last = sc_t0;
+		// (prepara-mapa, KYTY_PREPARA_MAPA=1: solo con ocio del hilo de render en el fotograma anterior, la mitad como mucho)
+		int64_t sc_budget = 0;
+		if (sc_t0 - sc_last >= 16000 && (sc_last = sc_t0, sc_budget = SubidaCarga::RoundBudgetUs()) > 0) {
 			using LC = LiveCounters::Id;
 			const uint64_t sc_bytes0 = LiveCounters::Value(LC::UploadBytes) + LiveCounters::Value(LC::AsyncImageBytes);
-			const int64_t  sc_budget = SubidaCarga::BudgetUs();
 			static std::vector<SubidaCarga::Buf> sc_bufs;
 			static std::vector<SubidaCarga::Tex> sc_texs;
 			SubidaCarga::Tomar(sc_bufs, 512, sc_texs, 64);
@@ -1191,6 +1191,8 @@ void RenderExecutor::TexAnticipadaDrain() {
 			SubidaCarga::c_bytes_subidos.fetch_add(sc_bytes1 - sc_bytes0, std::memory_order_relaxed);
 			SubidaCarga::c_vueltas.fetch_add(1, std::memory_order_relaxed);
 			SubidaCarga::c_render_us.fetch_add(static_cast<uint64_t>(TexAnt::NowUs() - sc_t0), std::memory_order_relaxed);
+			SubidaCarga::g_drain_us_total.fetch_add(static_cast<uint64_t>(TexAnt::NowUs() - sc_t0), std::memory_order_relaxed);
+			SubidaCarga::g_drain_rounds_total.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
 	// (11-25e) Presupuesto POR FOTOGRAMA (ventana de 16 ms) comun a la creacion urgente y a la anticipada. Antes cada una

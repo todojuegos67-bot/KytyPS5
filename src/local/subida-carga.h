@@ -50,6 +50,7 @@
 #include "common/guardedCopy.h"
 #include "local/blackbox.h"
 #include "live-counters.h"
+#include "tiron1.h" // (prepara-mapa: stores de tabla y records nativos para la linea [mapa-diag])
 
 namespace SubidaCarga {
 
@@ -81,6 +82,51 @@ constexpr int64_t  kArrayQuietNs = 250'000'000;
 
 inline int64_t NowNs() {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// (prepara-mapa, 12-03) KYTY_PREPARA_MAPA=1 (APAGADO por defecto). Log 20261203-100302-777 (y 090300-329): la ventana de
+// carga de subida-carga se abre en la 1a .arealoadlist ("carga 1") y NO SE CIERRA NUNCA: falta la linea "llegada" en toda
+// la partida y la caja negra no ve ni un fotograma "no3d" (frame.scene = TAA despachado: el juego lo despacha tambien en
+// sus pantallas de carga / fundidos del Boss Rush), asi visto_carga no se pone nunca. Con la ventana abierta, el hilo de
+// render, antes de los draws del MUNDO, cada 16 ms gasta hasta KYTY_SUBIDA_CARGA_MS (10) ms en ObtainBuffer /
+// ResolveTextureUncached de todo lo que el juego crea (CBuffer::Create 0x909460, CTexture 0x8fe750); en juego normal casi
+// nada, pero al llegar a un mapa nuevo el juego sigue cargando (ResourceFactory::ProcessLoadingThreadLoop 0x8ab340 gira
+// mientras haya cargas) y cada recurso nuevo pasa por ahi: SLOW Frame cpu 26 ms de media (31 fotogramas) con solo ~9 ms
+// atribuidos (draw 2.6, upload_wait 2.8, buffer_sync 1.4, region_sync 0.9...), 54 MB subidos por fotograma; los stores de
+// tabla son 0.1-0.2 ms/fotograma de media (56.9 ms en 5 s) y ya van con presupuesto (Tiron1: 8 + 2 ms por fotograma).
+// Con KYTY_PREPARA_MAPA=1 subida-carga hace lo que dice su diseno, nativo y sin tocar el juego:
+//  - Una vuelta del vaciado SOLO si el hilo de render estuvo ocioso en el fotograma anterior (>= 4 ms), y como mucho la
+//    mitad de ese ocio (tope KYTY_SUBIDA_CARGA_MS): en la pantalla de carga (70-150 ms ociosos) igual que antes; con el
+//    mundo en pantalla (ocio 0-2 ms) nada: cada draw hace lo suyo como sin subida-carga. No puede alargar un fotograma
+//    ocupado.
+//  - La ventana se cierra por el ocio del hilo de render, no por la marca 3D: carga vista = un fotograma con >= 30 ms
+//    ociosos tras la .arealoadlist; fin = 3 fotogramas seguidos con < 4 ms ociosos (el mundo dibujandose), o 60 s.
+//    Asi cada carga (tambien las del Boss Rush) tiene su ventana y su linea "llegada", y fuera de ella no se apunta nada.
+[[nodiscard]] inline bool PreparaMapa() {
+	static const bool on = [] {
+		const char* v   = std::getenv("KYTY_PREPARA_MAPA");
+		const bool  yes = v != nullptr && v[0] == '1';
+		std::printf("[prepara-mapa] KYTY_PREPARA_MAPA=%d: %s\n", yes ? 1 : 0,
+		            yes ? "ENCENDIDO: la subida anticipada de cada carga solo en el ocio del hilo de render y su ventana "
+		                  "cerrada por el ocio (no por la marca 3D)"
+		                : "apagado (como antes)");
+		std::fflush(stdout);
+		return yes;
+	}();
+	return on;
+}
+// (hilo de render, OnFlip) El ocio del hilo de render en el ultimo fotograma (us).
+inline std::atomic<int64_t> g_idle_prev_us {0};
+inline std::atomic<uint64_t> g_drain_us_total {0}, g_drain_rounds_total {0}, g_drain_skipped {0};
+// (hilo de render, antes de una vuelta del vaciado) El presupuesto de esta vuelta en us; 0: no hay vuelta.
+[[nodiscard]] inline int64_t RoundBudgetUs() {
+	if (!PreparaMapa()) return BudgetUs();
+	const int64_t idle = g_idle_prev_us.load(std::memory_order_relaxed);
+	if (idle < 4000) {
+		g_drain_skipped.fetch_add(1, std::memory_order_relaxed);
+		return 0;
+	}
+	return std::min(BudgetUs(), idle / 2);
 }
 
 // Entre la lectura del .arealoadlist y el primer fotograma 3D (solo con el interruptor: sin el, nunca se pone).
@@ -115,9 +161,13 @@ inline std::atomic<uint64_t> c_carga {0}, c_buf_notas {0}, c_buf_hechos {0}, c_b
 inline std::atomic<uint32_t> g_escena {0};
 
 // libAmpr NoteSceneRead: el juego empieza a cargar un mapa.
+inline std::atomic<int64_t> g_carga_ns {0};
+inline void MapaDiagSceneRead(uint32_t escena);
 inline void OnSceneRead(uint32_t escena) {
+	MapaDiagSceneRead(escena); // (prepara-mapa: linea [mapa-diag]; nada si apagada)
 	if (!On()) return;
 	g_escena.store(escena, std::memory_order_relaxed);
+	g_carga_ns.store(NowNs(), std::memory_order_relaxed);
 	if (!g_cargando.exchange(true, std::memory_order_acq_rel)) {
 		c_carga.fetch_add(1, std::memory_order_relaxed);
 		std::printf("[subida-carga] carga %llu: el juego lee el .arealoadlist de m%02x_%02x: subida anticipada en marcha\n",
@@ -225,7 +275,17 @@ inline void Devolver(const std::vector<Buf>& bufs, size_t from_b, const std::vec
 
 // (hilo de render, en cada flip) Llegada al mundo: el primer fotograma 3D tras la carga. Se miden los 3 flips de antes y
 // los 3 de despues (el fotograma pesado se presenta en el primero 3D): el mas largo, sus MB y los MB de toda la ventana.
-inline void OnFlip(int64_t flip_ns) {
+inline void MapaDiagFlip(double ms, double idle_ms, int64_t flip_ns);
+inline void OnFlip(int64_t flip_ns, int64_t idle_total_ns) {
+	static int64_t last_idle_total = -1;
+	const int64_t  idle_ns         = last_idle_total >= 0 ? idle_total_ns - last_idle_total : 0;
+	last_idle_total                = idle_total_ns;
+	g_idle_prev_us.store(idle_ns / 1000, std::memory_order_relaxed);
+	{
+		static int64_t prev_flip = 0;
+		if (prev_flip != 0) MapaDiagFlip(static_cast<double>(flip_ns - prev_flip) / 1e6, static_cast<double>(idle_ns) / 1e6, flip_ns);
+		prev_flip = flip_ns;
+	}
 	if (!On()) return;
 	using C = LiveCounters::Id;
 	struct F {
@@ -245,9 +305,26 @@ inline void OnFlip(int64_t flip_ns) {
 	static bool visto_carga = false; // (una pantalla sin 3D vista tras el .arealoadlist: si no, el 3D es el de antes)
 	if (despues < 0) {
 		if (!Cargando()) return;
-		const uint32_t kind = Blackbox::g_scene_frame.load(std::memory_order_relaxed);
-		if (kind == 2) visto_carga = true;
-		if (kind != 1 || !visto_carga) return;
+		if (PreparaMapa()) {
+			// (prepara-mapa) Por el ocio del hilo de render: carga vista = >= 30 ms ociosos en un fotograma; fin = 3
+			// fotogramas seguidos con < 4 ms ociosos tras ella, o 60 s desde la .arealoadlist.
+			static int ocupados = 0;
+			if (idle_ns >= 30'000'000) {
+				visto_carga = true;
+				ocupados    = 0;
+			} else if (visto_carga && idle_ns < 4'000'000) {
+				ocupados++;
+			} else {
+				ocupados = 0;
+			}
+			const bool tarde = flip_ns - g_carga_ns.load(std::memory_order_relaxed) > 60'000'000'000LL;
+			if (!(visto_carga && ocupados >= 3) && !tarde) return;
+			ocupados = 0;
+		} else {
+			const uint32_t kind = Blackbox::g_scene_frame.load(std::memory_order_relaxed);
+			if (kind == 2) visto_carga = true;
+			if (kind != 1 || !visto_carga) return;
+		}
 		g_cargando.store(false, std::memory_order_release); // (se acabo la carga: nada mas se apunta)
 		visto_carga = false;
 		despues     = 0;
@@ -294,6 +371,95 @@ inline void OnFlip(int64_t flip_ns) {
 	for (auto* c: {&c_buf_notas, &c_buf_hechos, &c_buf_bytes, &c_tex_notas, &c_tex_hechas, &c_tex_bytes, &c_arr_hechos, &c_arr_bytes,
 	               &c_fallos, &c_render_us, &c_bytes_subidos, &c_vueltas})
 		c->store(0, std::memory_order_relaxed);
+}
+
+
+// (prepara-mapa) Linea "[mapa-diag]" por llegada a mapa (KYTY_MAPA_DIAG=1, o con KYTY_PREPARA_MAPA=1): desde la lectura de
+// la .arealoadlist, 25 s de fotogramas: los de mas de 25 ms con el mundo (sin los de carga: ocio > la mitad del
+// fotograma, como la clase carga/juego de tiron1), el peor, y lo que gasto el hilo de render en stores de tabla (Tiron1),
+// records nativos no guardados por esperar su store, y el vaciado de subida-carga (en el mundo y en la carga). Coste: unas
+// sumas por flip en el hilo de render; nada fuera de las ventanas.
+[[nodiscard]] inline bool MapaDiag() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MAPA_DIAG");
+		return (v != nullptr && v[0] == '1') || PreparaMapa();
+	}();
+	return on;
+}
+inline std::atomic<uint32_t> g_diag_escena {0};
+inline std::atomic<uint32_t> g_diag_nueva {0};
+inline void MapaDiagSceneRead(uint32_t escena) {
+	if (!MapaDiag()) return;
+	g_diag_escena.store(escena, std::memory_order_relaxed);
+	g_diag_nueva.fetch_add(1, std::memory_order_release);
+}
+inline void MapaDiagFlip(double ms, double idle_ms, int64_t flip_ns) {
+	if (!MapaDiag()) return;
+	using C = LiveCounters::Id;
+	struct Base {
+		uint64_t stores, store_us, sin_record, drain_us, drain_rounds, drain_skip, bytes;
+	};
+	static uint32_t visto = 0, n = 0;
+	static bool     activa = false;
+	static int64_t  inicio = 0;
+	static uint32_t escena = 0, fotos = 0, lentos = 0, carga = 0, sobre17 = 0;
+	static double   peor = 0, suma = 0, drain_carga_ms = 0;
+	static Base     b {};
+	const auto      leer = [] {
+        return Base {Tiron1::g_stores.load(std::memory_order_relaxed), Tiron1::g_store_us.load(std::memory_order_relaxed),
+                     Tiron1::g_native_store_skipped.load(std::memory_order_relaxed), g_drain_us_total.load(std::memory_order_relaxed),
+                     g_drain_rounds_total.load(std::memory_order_relaxed), g_drain_skipped.load(std::memory_order_relaxed),
+                     LiveCounters::Value(C::UploadBytes) + LiveCounters::Value(C::AsyncImageBytes)};
+	};
+	static uint64_t drain_prev = 0;
+	const uint32_t  nueva      = g_diag_nueva.load(std::memory_order_acquire);
+	const auto      imprimir   = [&] {
+        const Base   a  = leer();
+        const double sm = static_cast<double>(a.store_us - b.store_us) / 1000.0;
+        std::printf("[mapa-diag] llegada %u a m%02x_%02x (KYTY_PREPARA_MAPA=%d): 25 s desde la .arealoadlist: %u fotogramas "
+                    "(media %.1f ms), %u de carga (ocio > mitad), con el mundo %u de mas de 25 ms (%u de mas de 17), el peor "
+                    "%.1f ms | stores de tabla %llu (%.1f ms del hilo de render), records nativos no guardados %llu | "
+                    "subida anticipada: %.1f ms del render en %llu vueltas (%.1f ms en fotogramas de carga), vueltas "
+                    "negadas por falta de ocio %llu | subido %.0f MB\n",
+                    n, (escena >> 24u) & 0xffu, (escena >> 16u) & 0xffu, PreparaMapa() ? 1 : 0, fotos,
+                    fotos != 0 ? suma / fotos : 0.0, carga, lentos, sobre17, peor,
+                    static_cast<unsigned long long>(a.stores - b.stores), sm,
+                    static_cast<unsigned long long>(a.sin_record - b.sin_record),
+                    static_cast<double>(a.drain_us - b.drain_us) / 1000.0,
+                    static_cast<unsigned long long>(a.drain_rounds - b.drain_rounds), drain_carga_ms,
+                    static_cast<unsigned long long>(a.drain_skip - b.drain_skip),
+                    static_cast<double>(a.bytes - b.bytes) / 1048576.0);
+        std::fflush(stdout);
+	};
+	if (nueva != visto) { // (una .arealoadlist nueva: la ventana anterior se cierra antes)
+		if (activa) imprimir();
+		visto  = nueva;
+		activa = true;
+		inicio = flip_ns;
+		escena = g_diag_escena.load(std::memory_order_relaxed);
+		n++;
+		fotos = lentos = carga = sobre17 = 0;
+		peor = suma = drain_carga_ms = 0;
+		b          = leer();
+		drain_prev = b.drain_us;
+		return;
+	}
+	if (!activa) return;
+	const uint64_t drain_now = g_drain_us_total.load(std::memory_order_relaxed);
+	fotos++;
+	suma += ms;
+	if (idle_ms > ms * 0.5 || ms > 200.0) {
+		carga++;
+		drain_carga_ms += static_cast<double>(drain_now - drain_prev) / 1000.0;
+	} else {
+		if (ms > 25.0) lentos++;
+		if (ms > 17.0) sobre17++;
+		if (ms > peor) peor = ms;
+	}
+	drain_prev = drain_now;
+	if (flip_ns - inicio < 25'000'000'000LL) return;
+	imprimir();
+	activa = false;
 }
 
 } // namespace SubidaCarga
