@@ -1011,10 +1011,17 @@ static bool NativePutInExact(uint64_t at, uint64_t size) {
 	}
 	return false;
 }
+// (putin-aislado) Put-ins this thread has under way now: its own faults never wait for them (memory.cpp).
+static thread_local uint32_t t_putin_self = 0;
 // A run's put-in under way (begin) and done (end): its bytes are all in.
 static void NativePutInMark(uint64_t at, uint64_t size, bool begin) {
 	if (begin) Raiz::g_settle_epoch.fetch_add(1, std::memory_order_acq_rel); // (raiz12: KYTY_RAIZ_SETTLE's memo)
 	if (!NativeStaleCheckOn()) return;
+	if (begin) {
+		++t_putin_self;
+	} else if (t_putin_self != 0) {
+		--t_putin_self;
+	}
 	uint32_t first = 0, count = 0;
 	NativePutInStripes(at, size, &first, &count);
 	thread_local int32_t slot = -1;
