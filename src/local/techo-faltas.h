@@ -325,6 +325,24 @@ inline void Report(double frames, double ms_cyc) noexcept {
 		            was ? "B" : "A", a, cnt[0], b, cnt[1], (cnt[0] > 0 && cnt[1] > 0) ? b - a : 0.0);
 		FaltasReciclado::g_now.store(!was, std::memory_order_relaxed);
 	}
+	{ // (faltas-envio, KYTY_SIN_FALTAS_ENVIO)
+		char env[512];
+		FaltasReciclado::ReportEnvio(env, sizeof(env));
+		std::printf("%s", env);
+		if (FaltasReciclado::g_envio_modo.load(std::memory_order_relaxed) == 2) {
+			static double sum[2] {}, cnt[2] {}, env_s[2] {};
+			const bool    was = FaltasReciclado::g_envio_now.load(std::memory_order_relaxed);
+			sum[was ? 1 : 0] += hilo_ms[0] + hilo_ms[1];
+			env_s[was ? 1 : 0] += hilo_ms[1];
+			cnt[was ? 1 : 0] += 1;
+			const auto media = [&](const double* x, int k) { return cnt[k] > 0 ? x[k] / cnt[k] : 0.0; };
+			std::printf(" | A/B KYTY_SIN_FALTAS_ENVIO: esta ventana %s; faltas A(antes) %.2f ms (envio %.2f, %.0f v) B(nuevo) %.2f ms (envio "
+			            "%.2f, %.0f v) -> %+.2f ms/fot en el hilo de envio",
+			            was ? "B" : "A", media(sum, 0), media(env_s, 0), cnt[0], media(sum, 1), media(env_s, 1), cnt[1],
+			            (cnt[0] > 0 && cnt[1] > 0) ? media(env_s, 1) - media(env_s, 0) : 0.0);
+			FaltasReciclado::g_envio_now.store(!was, std::memory_order_relaxed);
+		}
+	}
 	ReportUnknown(frames, ms_cyc);
 	std::printf(" | perdidos %llu\n", static_cast<unsigned long long>(g_lost.exchange(0, std::memory_order_relaxed)));
 	std::fflush(stdout);
