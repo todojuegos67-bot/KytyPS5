@@ -422,8 +422,27 @@ inline bool EnLista(const std::array<std::atomic<uint64_t>, 8>& dirs, uint64_t a
 	}
 	return false;
 }
-// Al principio de cada dispatch (solo con VERIFICAR): true = es un LOD (aprendido ahora o antes).
-inline bool ReconocerLod(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x) noexcept {
+// (v8) Volcado, una vez por programa de LOD reconocido: su codigo, su user data y sus entradas (lo hace renderCompute.cpp,
+// que tiene el registro de shaders), para replicar una variante con el siguiente log.
+struct Volcado {
+	std::mutex               m;
+	uint64_t                 addr = 0, hash = 0;
+	std::array<uint32_t, 14> sgpr {};
+};
+inline Volcado& g_volcado = *new Volcado;
+inline bool TomarVolcado(uint64_t* addr, uint64_t* hash, std::array<uint32_t, 14>* sgpr) {
+	std::lock_guard lock(g_volcado.m);
+	if (g_volcado.addr == 0) return false;
+	*addr            = g_volcado.addr;
+	*hash            = g_volcado.hash;
+	*sgpr            = g_volcado.sgpr;
+	g_volcado.addr   = 0;
+	return true;
+}
+// Al principio de cada dispatch (solo con VERIFICAR): true = es un LOD (aprendido ahora o antes). `hash_de(addr)` = el
+// hash del programa registrado en addr (0 si no se sabe).
+template <typename HashDe>
+inline bool ReconocerLod(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, HashDe&& hash_de) noexcept {
 	if (EnLista(g_dirs_lod, data_addr)) return true;
 	if (nsgpr < 14 || hilos_x != 64) return false;
 	if (EnLista(g_dirs_lod_otros, data_addr)) {
@@ -435,10 +454,18 @@ inline bool ReconocerLod(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgp
 	if (par < 0x10000 || g_par_cull[Ranura(par)].load(std::memory_order_relaxed) != par ||
 	    g_reg_cull[Ranura(reg)].load(std::memory_order_relaxed) != reg)
 		return false;
-	uint64_t hash = 0;
-	{
+	uint64_t hash = hash_de(data_addr);
+	if (hash == 0) {
 		std::lock_guard lock(g_hash_m);
 		if (const auto it = g_hash.find(data_addr); it != g_hash.end()) hash = it->second;
+	}
+	{
+		std::lock_guard lock(g_volcado.m);
+		if (g_volcado.addr == 0) {
+			g_volcado.addr = data_addr;
+			g_volcado.hash = hash;
+			std::memcpy(g_volcado.sgpr.data(), sgpr, 14 * 4);
+		}
 	}
 	const bool nuestro = hash == HashLod;
 	AprenderEn(nuestro ? g_dirs_lod : g_dirs_lod_otros, data_addr);
@@ -684,11 +711,11 @@ inline void Hilo() {
 }
 
 // Hilo de render, al traducir un dispatch: 1 de cada Cada(), solo copias. `leer` = sin GPU, `crudo` = directo.
-template <typename Leer, typename Crudo>
+template <typename Leer, typename Crudo, typename HashDe>
 inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy,
-                       uint32_t gz, uint64_t indirecto, Leer&& leer, Crudo&& crudo) {
+                       uint32_t gz, uint64_t indirecto, Leer&& leer, Crudo&& crudo, HashDe&& hash_de) {
 	if (!Verificar()) return;
-	if (ReconocerLod(data_addr, sgpr, nsgpr, hilos_x)) { // (v6/v7) todos: el estado del LOD se lleva fotograma a fotograma
+	if (ReconocerLod(data_addr, sgpr, nsgpr, hilos_x, hash_de)) { // (v6/v7) todos: el estado del LOD se lleva fotograma a fotograma
 		if (indirecto != 0 || hilos_x != 64 || gy != 1 || gz != 1 || nsgpr < 14) {
 			g_lod_rech.fetch_add(1, std::memory_order_relaxed);
 			return;
