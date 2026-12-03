@@ -72,9 +72,9 @@ constexpr uint64_t HashCull = 0xf133d4a008c3259dull; // 01.007.000 (E:\dsdump)
 
 // Direcciones de codigo del shader del cull (aprendidas en la ruta normal, donde se conoce el hash).
 inline std::array<std::atomic<uint64_t>, 8> g_dirs {};
-inline void Aprender(uint64_t data_addr, uint64_t hash) noexcept {
-	if (hash != HashCull || data_addr == 0 || !Verificar()) return;
-	for (auto& d: g_dirs) {
+inline void Aprender(uint64_t data_addr, uint64_t hash) noexcept;
+inline void AprenderEn(std::array<std::atomic<uint64_t>, 8>& dirs, uint64_t data_addr) noexcept {
+	for (auto& d: dirs) {
 		uint64_t v = d.load(std::memory_order_relaxed);
 		if (v == data_addr) return;
 		if (v == 0 && d.compare_exchange_strong(v, data_addr, std::memory_order_relaxed)) return;
@@ -107,6 +107,7 @@ struct Resultado {
 	std::vector<uint8_t>     motivo;
 	std::vector<float>       dpq;
 	uint64_t                 cb_at = 0;
+	bool                     completo = false; // (v6) con LOD e instancias del LOD nativo: las 4 salidas comparables
 	std::array<uint32_t, 88> cb {};
 	std::vector<uint32_t> bits[4];
 	std::vector<uint32_t> hiz;
@@ -291,19 +292,18 @@ template <typename Leer, typename Crudo>
 	r->palabras       = grupos;
 	for (auto& b: r->bits) b.assign(grupos, 0);
 	r->hiz.assign(grupos, 0);
-	if (superconjunto) {
-		r->motivo.assign(uint64_t {grupos} * 32u, 3);
-		r->dpq.assign(uint64_t {grupos} * 64u, 0.0f);
-		r->cb_at = cbv.Base();
-		r->cb    = cb;
-	}
+	r->motivo.assign(uint64_t {grupos} * 32u, 3);
+	r->dpq.assign(uint64_t {grupos} * 64u, 0.0f);
+	r->cb_at    = cbv.Base();
+	r->cb       = cb;
+	r->completo = !superconjunto;
 	uint64_t ult_idx = ~uint64_t {0};
 	uint32_t l0 = 0, l1 = 0, fundido = 0, valor = 0;
 	for (uint32_t i = 0; i < trozos; ++i) {
 		if (i >= n_leer) break; // fuera de rango: dwords 0 -> mascaras 0 -> no vivo
 		const uint32_t* c = td.data() + uint64_t {i} * sw;
 		if ((c[14] & cb[1]) == 0 || (c[15] & cb[70]) == 0) { // +56 & cb4, +60 & cb280
-			if (superconjunto) r->motivo[i] = (c[14] & cb[1]) == 0 ? 1 : 2;
+			r->motivo[i] = (c[14] & cb[1]) == 0 ? 1 : 2;
 			continue;
 		}
 		const uint32_t ii = c[12], lodt = c[13];
@@ -332,63 +332,24 @@ template <typename Leer, typename Crudo>
 		const float v16 = static_cast<float>(lodt);
 		const bool  s34 = F(l1) == v16;
 		const bool  fund = 1.0f > F(fundido);
-		if (!((fund && s34) || F(l0) == v16)) continue;
-		// Caja: filas (a0..a3), (b0..b3), (c0..c3) = 3 ejes + centro.
+		if (!((fund && s34) || F(l0) == v16)) {
+			r->motivo[i] = 4;
+			continue;
+		}
 		const float a0 = F(c[0]), a1 = F(c[1]), a2 = F(c[2]), a3 = F(c[3]);
 		const float b0 = F(c[4]), b1 = F(c[5]), b2 = F(c[6]), b3 = F(c[7]);
 		const float c0 = F(c[8]), c1 = F(c[9]), c2 = F(c[10]), c3 = F(c[11]);
-		float px = a0 + a3, py = b0 + b3, pz = c0 + c3, pw = 1.0f;
-		float qx = a3 - a0, qy = b3 - b0, qz = c3 - c0, qw = 1.0f;
-		bool dentro = true;
-		for (uint32_t k = 0; k < cb[2]; ++k) {
-			const float nx = F(cb[4 + 4 * k]), ny = F(cb[5 + 4 * k]), nz = F(cb[6 + 4 * k]), nw = F(cb[7 + 4 * k]);
-			const float ox = qx, oy = qy, oz = qz, ow = qw; // v7, v8, v11, v24
-			float d   = nx * (px - qx);
-			float e2  = nx * a2;
-			float e1  = nx * a1;
-			e2        = ny * b2 + e2;
-			e1        = ny * b1 + e1;
-			d         = d + ny * (py - qy);
-			e2        = e2 + nz * c2;
-			e1        = e1 + nz * c1;
-			d         = d + nz * (pz - qz);
-			const float rr = std::fabs(e1) + std::fabs(e2);
-			d              = d + nw * (pw - qw);
-			float dq       = nx * qx + rr;
-			float dp       = rr + nx * px;
-			dq             = dq + ny * qy;
-			dp             = ny * py + dp;
-			dq             = nz * qz + dq;
-			dp             = dp + nz * pz;
-			dq             = dq + nw * qw;
-			dp             = dp + nw * pw;
-			const bool q_in = 0.0f <= dq, p_in = 0.0f <= dp;
-			float      tt   = (1.0f / d) * dp;
-			tt              = std::isnan(tt) ? 0.0f : std::min(1.0f, std::max(0.0f, tt));
-			const bool cruza = p_in != q_in;
-			const bool keep_p = cruza && dp >= dq;
-			dentro         = dentro && (p_in || q_in);
-			tt             = (cruza ? 1.0f : 0.0f) * tt;
-			qx             = tt * (qx - px) + px;
-			qy             = tt * (qy - py) + py;
-			qz             = tt * (qz - pz) + pz;
-			qw             = tt * (qw - pw) + pw;
-			px             = keep_p ? px : ox;
-			py             = keep_p ? py : oy;
-			pz             = keep_p ? pz : oz;
-			pw             = keep_p ? pw : ow;
+		int plano = -1;
+		if (!Dentro(cb.data(), a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, &plano, &r->dpq[2u * i], &r->dpq[2u * i + 1u])) {
+			r->motivo[i] = static_cast<uint8_t>(10 + (plano < 0 ? 0 : plano));
+			continue;
 		}
-		if (!dentro) continue;
-		if (!(0.01f < F(valor))) continue;
-		// Las 8 esquinas T +- e0 +- e1 +- e2 (solo para saber si el shader haria la HiZ: W >= 0 en todas; NaN pasa).
-		bool hiz = true;
-		for (int e = 0; e < 8 && hiz; ++e) {
-			const float s0 = (e & 1) ? 1.0f : -1.0f, s1 = (e & 2) ? 1.0f : -1.0f, s2 = (e & 4) ? 1.0f : -1.0f;
-			const float x = a3 + s0 * a0 + s1 * a1 + s2 * a2, y = b3 + s0 * b0 + s1 * b1 + s2 * b2,
-			            z = c3 + s0 * c0 + s1 * c1 + s2 * c2;
-			const float w = m[14] * z + m[15] + m[13] * y + m[12] * x;
-			if (w < 0.0f) hiz = false;
+		if (!(0.01f < F(valor))) {
+			r->motivo[i] = 5;
+			continue;
 		}
+		r->motivo[i]   = 0;
+		const bool hiz = Hiz(m, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3);
 		const bool vis = true; // sin HiZ: visible
 		const bool alto = 0.99f < F(valor);
 		const uint32_t bit = 1u << (i & 31u), w = i >> 5u;
@@ -405,6 +366,161 @@ inline int64_t AhoraNs() noexcept {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// ===== (v6) LOD nativo, paso 1 (VERIFICAR): el CS de LOD 62e514c79526925a calculado en la CPU, en el emulador. =====
+// GHIDRA: 0xa0ac90 (job XPRPreRender, antes del cull) -> 0xa1f600 por objeto: CB 0x30 (instancias = malla+0x58,
+// paso de fundido, forzado, 4 tamanos de vista, ...), tabla global 0x2f0a5f8+0x678 (768 B: camara +720, escala +748,
+// tamano forzado +752, LOD forzado +764) y por instancia: A = objeto+0xc0 (64 B: flags +0, n.o de LODs u16 +4, +8/+12,
+// umbrales +16.., centro y radio +48), y lee y escribe objeto+0xe8 (registro de 32 B: valores por vista +0..+16, LOD +20,
+// fundido +24, tamano +28) y objeto+0x70 (par de LOD actual/anterior, 8 B). Grupos de 64 hilos.
+// ISA (E:\dsdump\cs_62e514c79526925a.rdna2, pc 0x0..0x320) replicada abajo, mismo orden de operaciones sin FMA.
+// El estado (par de LOD y fundido) solo existe en la GPU: la CPU lleva el SUYO desde el primer LOD que ve (un par
+// desconocido = -1, como lo deja el juego al crear la instancia: el shader entonces arranca sin fundido). Las entradas
+// del estado con menos de kTibio actualizaciones no se usan para comparar ("tibios").
+// Verificacion: el cull calculado con este LOD (salidas 0-3 completas) contra los bits de la GPU, como siempre.
+constexpr uint64_t HashLod = 0x62e514c79526925aull; // 01.007.000 (E:\dsdump)
+constexpr uint32_t kTibio  = 60;
+inline std::array<std::atomic<uint64_t>, 8> g_dirs_lod {};
+[[nodiscard]] inline bool EsLod(uint64_t data_addr) noexcept {
+	for (auto& d: g_dirs_lod) {
+		const uint64_t v = d.load(std::memory_order_relaxed);
+		if (v == 0) return false;
+		if (v == data_addr) return true;
+	}
+	return false;
+}
+struct Valor {
+	uint32_t v = 0, edad = 0;
+};
+// Solo el hilo aparte: direccion de dword -> valor del estado nativo (registros +0xe8 y pares +0x70).
+inline std::unordered_map<uint64_t, Valor>& g_estado = *new std::unordered_map<uint64_t, Valor>;
+inline std::atomic<uint64_t> g_lod_disp {0}, g_lod_inst {0}, g_lod_ns {0}, g_lod_rech {0}, g_cull_completo {0}, g_cull_tibio {0},
+    g_cull_super {0};
+thread_local bool t_tibio = false;
+inline void Poner(uint64_t at, uint32_t v) {
+	auto& e = g_estado[at];
+	e.v     = v;
+	if (e.edad < 0xffffffffu) ++e.edad;
+}
+inline bool Tomar(uint64_t at, uint32_t* v) {
+	const auto it = g_estado.find(at);
+	if (it == g_estado.end()) return false;
+	*v = it->second.v;
+	if (it->second.edad < kTibio) t_tibio = true;
+	return true;
+}
+inline uint32_t U(float f) noexcept {
+	uint32_t u;
+	std::memcpy(&u, &f, 4);
+	return u;
+}
+// La replica del shader de LOD sobre una instantanea (sgpr: s0-3 A, s4-7 par, s8-11 registro, s12-13 tabla).
+template <typename Leer>
+inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+	Vs A, P, R;
+	std::memcpy(A.f, sgpr + 0, 16);
+	std::memcpy(P.f, sgpr + 4, 16);
+	std::memcpy(R.f, sgpr + 8, 16);
+	const uint64_t    tabla_at = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+	std::array<Vs, 2> t {};
+	std::array<uint32_t, 10>  cb {};
+	std::array<uint32_t, 192> g {};
+	if (tabla_at < 0x10000 || !leer(tabla_at, t.data(), sizeof(t)) || !leer(t[0].Base(), cb.data(), sizeof(cb)) ||
+	    !leer(t[1].Base(), g.data(), sizeof(g)))
+		return false;
+	const uint32_t n = cb[0];
+	if (n > uint64_t {grupos} * 64u || A.Stride() < 64 || R.Stride() < 32 || P.Stride() < 8 || R.Base() < 0x10000 || P.Base() < 0x10000)
+		return false;
+	const auto a = [&](uint32_t i, uint32_t off) {
+		uint32_t v = 0;
+		if (i < A.Records()) (void)leer(A.Base() + uint64_t {i} * A.Stride() + off, &v, 4);
+		return v;
+	};
+	const float cx = F(g[180]), cy = F(g[181]), cz = F(g[182]), esc = F(g[187]), forz = F(g[188]);
+	const int32_t lod_forz = static_cast<int32_t>(g[191]);
+	for (uint32_t i = 0; i < n; ++i) {
+		const float    x = F(a(i, 48)), y = F(a(i, 52)), z = F(a(i, 56)), rad = F(a(i, 60));
+		const uint32_t nl = a(i, 4) & 0xffffu;
+		const float    dx = x - cx, dy = y - cy, dz = z - cz, v1 = esc * rad;
+		float          d2 = dx * dx;
+		d2              = d2 + dy * dy;
+		d2              = d2 + dz * dz;
+		const float tam = forz > 0.0f ? forz : v1 * (1.0f / std::sqrt(d2));
+		const uint32_t nm1 = (nl + 0xffffu) & 0xffffu;
+		uint32_t       k = 0;
+		for (;; ++k) {
+			if (!(k < nm1)) break;
+			if (tam >= F(a(i, 16 + 4 * k))) break;
+		}
+		const float dist  = std::sqrt(d2);
+		const float cb2   = F(cb[2]);
+		const float w0    = cb2 > 0.0f ? cb2 : F(a(i, 8));
+		const float a12   = F(a(i, 12));
+		float       r10   = rad * (1.0f / F(cb[4]));
+		float       r11   = rad * (1.0f / F(cb[5]));
+		float       r12   = rad * (1.0f / F(cb[6]));
+		float       r13   = rad * (1.0f / F(cb[7]));
+		r10 = 1080.0f * r10, r11 = 1080.0f * r11, r12 = 1080.0f * r12, r13 = 1080.0f * r13;
+		const float v1b = r10 < a12 ? 0.0f : 1.0f, v11 = r11 < a12 ? 0.0f : 1.0f, v10 = r12 < a12 ? 0.0f : 1.0f,
+		            v12 = r13 < a12 ? 0.0f : 1.0f;
+		float w = 1.0f / w0;
+		w       = esc * w;
+		uint32_t lod = lod_forz >= 0 ? static_cast<uint32_t>(lod_forz) : k;
+		lod          = std::min<uint32_t>(lod, nl - 1u);
+		float t2     = -rad * w + dist;
+		float tt     = (1.0f / F(cb[8])) * t2;
+		tt           = std::isnan(tt) ? 0.0f : std::min(1.0f, std::max(0.0f, tt));
+		const float v0  = -tt * F(cb[9]) + F(cb[9]);
+		const float lodf = static_cast<float>(lod);
+		const uint64_t rb = R.Base() + uint64_t {i} * R.Stride(), pb = P.Base() + uint64_t {i} * P.Stride();
+		Poner(rb + 0, U(v0));
+		Poner(rb + 4, U(std::fmin(v1b, v0)));
+		Poner(rb + 8, U(std::fmin(v11, v0)));
+		Poner(rb + 12, U(std::fmin(v10, v0)));
+		Poner(rb + 16, U(std::fmin(v12, v0)));
+		if ((a(i, 0) & 1u) != 0) {
+			uint32_t cur_u = U(-1.0f), fade_u = U(1.0f);
+			(void)Tomar(pb, &cur_u);
+			(void)Tomar(rb + 24, &fade_u);
+			const float cur = F(cur_u);
+			if (cur != lodf) {
+				if (cur != -1.0f) {
+					Poner(pb, U(lodf));
+					Poner(pb + 4, U(cur));
+					Poner(rb + 24, U(1.0f - F(fade_u)));
+				} else {
+					Poner(rb + 24, U(1.0f));
+					Poner(pb, U(lodf));
+					Poner(pb + 4, U(lodf));
+				}
+			} else {
+				Poner(rb + 24, U(std::fmin(1.0f, F(cb[1]) + F(fade_u))));
+				// (el par no se escribe: su edad sigue con la del fundido)
+				if (auto it = g_estado.find(pb); it != g_estado.end() && it->second.edad < 0xffffffffu) ++it->second.edad;
+				if (auto it = g_estado.find(pb + 4); it != g_estado.end() && it->second.edad < 0xffffffffu) ++it->second.edad;
+			}
+			Poner(rb + 28, U(tam));
+			Poner(rb + 20, U(lodf));
+		} else {
+			Poner(rb + 20, U(lodf));
+			Poner(rb + 24, U(1.0f));
+			Poner(rb + 28, U(tam));
+			Poner(pb, U(lodf));
+			Poner(pb + 4, U(lodf));
+		}
+	}
+	g_lod_inst.fetch_add(n, std::memory_order_relaxed);
+	if (g_estado.size() > 4'000'000) g_estado.clear(); // (tope de memoria: se vuelve a calentar)
+	return true;
+}
+inline void Aprender(uint64_t data_addr, uint64_t hash) noexcept {
+	if (data_addr == 0 || !Verificar()) return;
+	if (hash == HashCull) AprenderEn(g_dirs, data_addr);
+	else if (hash == HashLod) AprenderEn(g_dirs_lod, data_addr);
+}
+
 // (v4) Log 20261203-101708-342: calcular en el hilo de render costaba 6-7,5 ms/fot (de ~70 a ~40 fps) y el LOD y las
 // instancias salian SIEMPRE marcados GPU (2.244 de 2.244): los escribe el CS de LOD 62e514c79526925a en la misma cadena
 // (E:\dsdump: BUFFER_STORE x2 por s4 = el par LOD, y +0/+16/+20/+24/+28 por s8 = valores por vista y fundido), asi que
@@ -419,6 +535,7 @@ struct Instantanea {
 	uint32_t                                                   grupos = 0;
 	std::vector<std::pair<uint64_t, std::vector<uint8_t>>>      rangos;
 	int64_t                                                    ns = 0;
+	bool                                                       lod = false;
 	[[nodiscard]] bool Leer(uint64_t at, void* out, uint64_t n) const {
 		for (const auto& [base, v]: rangos)
 			if (at >= base && at + n <= base + v.size()) {
@@ -447,11 +564,34 @@ inline Cola& g_cola = *new Cola;
 inline std::atomic<uint64_t> g_muestreo {0}, g_cola_llena {0}, g_render_ns {0};
 
 inline void Trabajar(Instantanea& ins) {
-	const int64_t t0 = AhoraNs();
-	auto          r  = std::make_shared<Resultado>();
-	Vs            sal[4];
+	const int64_t t0   = AhoraNs();
 	const auto    leer = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n); };
-	const int     rc   = Calcular(ins.sgpr.data(), 14, ins.grupos, r.get(), sal, leer, leer, true);
+	if (ins.lod) {
+		if (Lod(ins.sgpr.data(), ins.grupos, leer)) g_lod_disp.fetch_add(1, std::memory_order_relaxed);
+		else g_lod_rech.fetch_add(1, std::memory_order_relaxed);
+		g_lod_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
+		return;
+	}
+	auto r = std::make_shared<Resultado>();
+	Vs   sal[4];
+	// (v6) Completo: LOD e instancias del estado nativo; si falta alguna o esta tibia, superconjunto como en v4.
+	const auto estado = [&](uint64_t at, void* out, uint64_t n) {
+		if (ins.Leer(at, out, n)) return true;
+		if (n % 4 != 0) return false;
+		for (uint64_t o = 0; o < n; o += 4)
+			if (!Tomar(at + o, reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(out) + o))) return false;
+		return true;
+	};
+	t_tibio         = false;
+	int rc          = Calcular(ins.sgpr.data(), 14, ins.grupos, r.get(), sal, estado, leer, false); // (CB: de la instantanea)
+	if (rc < 0 && !t_tibio) {
+		g_cull_completo.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		if (rc < 0) g_cull_tibio.fetch_add(1, std::memory_order_relaxed);
+		g_cull_super.fetch_add(1, std::memory_order_relaxed);
+		r  = std::make_shared<Resultado>();
+		rc = Calcular(ins.sgpr.data(), 14, ins.grupos, r.get(), sal, leer, leer, true);
+	}
 	if (rc >= 0) {
 		g_c.rech[rc].fetch_add(1, std::memory_order_relaxed);
 		return;
@@ -486,7 +626,51 @@ inline void Hilo() {
 template <typename Leer, typename Crudo>
 inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy,
                        uint32_t gz, uint64_t indirecto, Leer&& leer, Crudo&& crudo) {
-	if (!Verificar() || !EsCull(data_addr)) return;
+	if (!Verificar()) return;
+	if (EsLod(data_addr)) { // (v6) todos: el estado del LOD se lleva fotograma a fotograma
+		if (indirecto != 0 || hilos_x != 64 || gy != 1 || gz != 1 || nsgpr < 14) {
+			g_lod_rech.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		const int64_t t0 = AhoraNs();
+		Instantanea   ins;
+		ins.lod = true;
+		std::memcpy(ins.sgpr.data(), sgpr, 14 * 4);
+		ins.grupos = gx;
+		ins.ns     = t0;
+		const auto copiar = [&](uint64_t at, uint64_t n) {
+			std::vector<uint8_t> v(n);
+			if (!(leer(at, v.data(), n) || crudo(at, v.data(), n))) return false;
+			ins.rangos.emplace_back(at, std::move(v));
+			return true;
+		};
+		const uint64_t    tabla_at = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+		std::array<Vs, 2> t {};
+		Vs                A;
+		std::memcpy(A.f, sgpr, 16);
+		bool ok = tabla_at >= 0x10000 && copiar(tabla_at, sizeof(t)) && ins.Leer(tabla_at, t.data(), sizeof(t)) && t[0].Base() >= 0x10000 &&
+		          t[1].Base() >= 0x10000 && copiar(t[0].Base(), 40) && copiar(t[1].Base(), 768);
+		const uint64_t na = std::min<uint64_t>(uint64_t {gx} * 64u, A.Records()) * A.Stride();
+		ok                = ok && A.Base() >= 0x10000 && na <= (uint64_t {4} << 20u) && (na == 0 || copiar(A.Base(), na));
+		g_render_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
+		if (!ok) {
+			g_lod_rech.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		std::lock_guard lock(g_cola.m);
+		if (!g_cola.hilo) {
+			g_cola.hilo = true;
+			std::thread(Hilo).detach();
+		}
+		if (g_cola.q.size() >= 4096) {
+			g_cola_llena.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		g_cola.q.push_back(std::move(ins));
+		g_cola.cv.notify_one();
+		return;
+	}
+	if (!EsCull(data_addr)) return;
 	if (g_muestreo.fetch_add(1, std::memory_order_relaxed) % Cada() != 0) return;
 	if (indirecto != 0 || hilos_x != 32 || gy != 1 || gz != 1) {
 		g_c.rech[RForma].fetch_add(1, std::memory_order_relaxed);
@@ -529,7 +713,7 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 		g_cola.hilo = true;
 		std::thread(Hilo).detach();
 	}
-	if (g_cola.q.size() >= 16) {
+	if (g_cola.q.size() >= 4096) {
 		g_cola_llena.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
@@ -560,7 +744,7 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 		r = it->second.first;
 		k = it->second.second;
 	}
-	if (k != 0) { // salidas 1-3: dependen del LOD de la GPU (v4)
+	if (k != 0 && !r->completo) { // salidas 1-3: sin el LOD nativo no se pueden calcular (v4)
 		g_c.no_comparables.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
@@ -592,14 +776,15 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 		for (uint32_t f = gpu & ~cpu; f != 0 && !r->motivo.empty(); f &= f - 1u) {
 			const uint32_t i = w * 32u + static_cast<uint32_t>(std::countr_zero(f));
 			if (g_volcados.fetch_add(1, std::memory_order_relaxed) >= 20) break;
+			if (k != 0) std::printf("[cull-nativo] (salida %d)\n", k);
 			const int   mo = r->motivo[i];
 			const int   k2 = mo >= 10 ? mo - 10 : -1;
 			const float* pl = k2 >= 0 ? reinterpret_cast<const float*>(&r->cb[4 + 4 * k2]) : nullptr;
 			std::printf("[cull-nativo] FALTA dispatch %llu trozo %u: motivo %s%s (plano %d de %u: n %.9g %.9g %.9g %.9g dp %.9g dq %.9g) "
 			            "cb4 0x%x cb280 0x%x\n",
 			            static_cast<unsigned long long>(r->seq), i,
-			            mo == 1 ? "mascara +56" : mo == 2 ? "modo +60" : mo == 3 ? "fuera de rango/no leido" : mo >= 10 ? "plano" : "visible?",
-			            "", k2, r->cb[2], pl ? pl[0] : 0.0f, pl ? pl[1] : 0.0f, pl ? pl[2] : 0.0f, pl ? pl[3] : 0.0f,
+			            mo == 1 ? "mascara +56" : mo == 2 ? "modo +60" : mo == 3 ? "fuera de rango/no leido" : mo == 4 ? "LOD" : mo == 5 ? "valor de vista <= 0.01" : mo >= 10 ? "plano" : "visible?",
+			            r->completo ? " [completo]" : " [superconjunto]", k2, r->cb[2], pl ? pl[0] : 0.0f, pl ? pl[1] : 0.0f, pl ? pl[2] : 0.0f, pl ? pl[3] : 0.0f,
 			            r->dpq[2u * i], r->dpq[2u * i + 1u], r->cb[1], r->cb[70]);
 		}
 		igual += std::popcount(~(gpu ^ cpu));
@@ -669,6 +854,17 @@ inline void Informe(uint64_t frames) {
 		}
 	const uint64_t rn = g_render_ns.exchange(0, std::memory_order_relaxed), cl = g_cola_llena.exchange(0, std::memory_order_relaxed),
 	               nc = g_c.no_comparables.exchange(0, std::memory_order_relaxed), ob = g_c.obsoletos.exchange(0, std::memory_order_relaxed);
+	{
+		const uint64_t ld = g_lod_disp.exchange(0, std::memory_order_relaxed), li = g_lod_inst.exchange(0, std::memory_order_relaxed),
+		               lns = g_lod_ns.exchange(0, std::memory_order_relaxed), lr = g_lod_rech.exchange(0, std::memory_order_relaxed),
+		               cc = g_cull_completo.exchange(0, std::memory_order_relaxed), ct = g_cull_tibio.exchange(0, std::memory_order_relaxed),
+		               cs = g_cull_super.exchange(0, std::memory_order_relaxed);
+		std::printf("[cull-nativo] LOD nativo (CS 62e514c79526925a, hilo aparte): %llu dispatches (%.1f/fot, %llu instancias), %.3f ms/fot, "
+		            "rechazados %llu | cull: completos con el LOD nativo %llu, superconjunto %llu (de ellos tibios %llu)\n",
+		            static_cast<unsigned long long>(ld), fot > 0 ? ld / fot : 0.0, static_cast<unsigned long long>(li),
+		            fot > 0 ? lns / 1e6 / fot : 0.0, static_cast<unsigned long long>(lr), static_cast<unsigned long long>(cc),
+		            static_cast<unsigned long long>(cs), static_cast<unsigned long long>(ct));
+	}
 	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u | muestra 1 de %u; hilo de render %.3f ms/fot "
 	            "(solo copias); cola llena %llu; salidas 1-3 no comparables %llu (dependen del LOD de la GPU, CS 62e514c79526925a); obsoletos %llu (CB ya reescrito: no comparados)\n",
 	            mot.empty() ? "ninguno" : mot.c_str(), g_cb_stride.load(std::memory_order_relaxed), g_cb_regs.load(std::memory_order_relaxed),
