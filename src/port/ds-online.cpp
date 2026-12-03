@@ -9,6 +9,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h> // (ping-tcp) SIO_TCP_INFO
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -17,6 +18,7 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h> // (ping-tcp) TCP_INFO
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>

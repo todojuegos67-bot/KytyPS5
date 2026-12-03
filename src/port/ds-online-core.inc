@@ -805,6 +805,10 @@ struct Server {
 			double t  = 0;
 		};
 		std::map<std::string, PingInfo>    ping;     // accountId -> its RTT to the relay (published in the F3 list)
+		struct TcpRtt {                              // (ping-tcp) the system's TCP RTT of its requests: any client version
+			double ms = -1, t = 0;
+		};
+		std::map<std::string, TcpRtt>      tcp_rtt;  // accountId -> smoothed TCP RTT (the F3 list's fallback without a ping hello)
 	} psn;
 	std::condition_variable push_cv;
 
@@ -1465,12 +1469,22 @@ struct Server {
 				if (acc == nullptr || n == name) continue;
 				const std::string id = acc->Get("accountId")->AsStr();
 				auto              pi = psn.ping.find(id);
-				if (pi == psn.ping.end() || Now() - pi->second.t > 8) continue;
-				J e = J::Obj();
+				J                 e  = J::Obj();
 				e.Set("id", J::Str(id));
-				e.Set("ms", J::Int(pi->second.ms));
-				e.Set("jitter", J::Int(pi->second.jitter));
-				e.Set("perdida", J::Int(pi->second.loss));
+				if (pi != psn.ping.end() && Now() - pi->second.t <= 8) {
+					e.Set("ms", J::Int(pi->second.ms));
+					e.Set("jitter", J::Int(pi->second.jitter));
+					e.Set("perdida", J::Int(pi->second.loss));
+				} else if (auto tr = psn.tcp_rtt.find(id); tr != psn.tcp_rtt.end() && tr->second.ms >= 0 && Now() - tr->second.t <= 60) {
+					// (ping-tcp) no ping hello (an old client): its RTT to the server as this server's TCP measured it from
+					// its requests; the new client shows "my RTT to the server + his" with the coloured bars.
+					e.Set("ms", J::Int(static_cast<long long>(std::lround(tr->second.ms))));
+					e.Set("jitter", J::Int(-1));
+					e.Set("perdida", J::Int(-1));
+					e.Set("tcp", J::Bool(true));
+				} else {
+					continue;
+				}
 				if (mates.count(id) != 0) e.Set("sesion", J::Bool(true));
 				pg.Set(n, e);
 			}
@@ -1863,6 +1877,24 @@ inline void CloseSock(sock_t s) { close(s); }
 constexpr sock_t kBadSock = -1;
 #endif
 
+// (ping-tcp) The caller's round trip as the system's TCP measured it on this connection (the handshake and the request):
+// ms, -1 unknown. Windows 10 1703+: SIO_TCP_INFO -> TCP_INFO_v0.RttUs; Linux: TCP_INFO tcpi_rtt. Same PC: ~0.
+inline double TcpRttMs(sock_t c) {
+#if defined(_WIN32)
+#if defined(SIO_TCP_INFO)
+	DWORD       ver  = 0, got = 0;
+	TCP_INFO_v0 info {};
+	if (WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof(ver), &info, sizeof(info), &got, nullptr, nullptr) == 0 && got >= sizeof(info)) return info.RttUs / 1000.0;
+#endif
+	(void)c;
+	return -1;
+#else
+	tcp_info  info {};
+	socklen_t len = sizeof(info);
+	if (getsockopt(c, IPPROTO_TCP, TCP_INFO, &info, &len) == 0 && len > 0) return info.tcpi_rtt / 1000.0;
+	return -1;
+#endif
+}
 inline void ServeClient(Server* srv, sock_t c, std::string client) {
 #if defined(_WIN32)
 	DWORD tmo = 30000;
@@ -1891,6 +1923,7 @@ inline void ServeClient(Server* srv, sock_t c, std::string client) {
 		}
 		if (header_end != std::string::npos && raw.size() >= need) break;
 	}
+	const double rtt_ms = header_end != std::string::npos ? TcpRttMs(c) : -1; // (ping-tcp) taken before the answer (a long poll waits)
 	if (header_end != std::string::npos) {
 		const std::string head = raw.substr(0, header_end);
 		const auto        sp1  = head.find(' ');
@@ -1985,6 +2018,17 @@ inline void ServeClient(Server* srv, sock_t c, std::string client) {
 					res.Set("peticiones", J::Int(srv->requests.load()));
 				} else {
 					res = srv->WebApi(method, path, headers, p, &status, &known);
+				}
+				if (rtt_ms >= 0 && status == 200) { // (ping-tcp) the caller's account: its name (chat, invocar...) or its token (/v1/, push)
+					std::string id;
+					if (const J* n = p.Get("name"); n != nullptr && bare != "/cuenta/registro")
+						if (const J* acc = srv->psn.accounts.Get(n->AsStr())) id = acc->Get("accountId")->AsStr();
+					if (id.empty()) id = srv->AccountOf(headers);
+					if (!id.empty()) {
+						auto& tr = srv->psn.tcp_rtt[id];
+						tr.ms    = (tr.ms < 0 || Now() - tr.t > 60) ? rtt_ms : tr.ms * 0.7 + rtt_ms * 0.3;
+						tr.t     = Now();
+					}
 				}
 			}
 			srv->requests++;
