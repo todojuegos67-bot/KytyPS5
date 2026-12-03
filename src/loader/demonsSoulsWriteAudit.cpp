@@ -2366,8 +2366,9 @@ uint64_t KYTY_SYSV_ABI OnFrameAllocAfter(uint64_t address) {
 			Count(FAllocPages, last - first + 1);
 		}
 		if (medir) ReservaBarata::Anotar(barata, __rdtsc() - t0, last - first + 1);
-		// (faltas-envio, KYTY_SIN_FALTAS_ENVIO; apagado: una carga relajada) El resto libre del trozo del hilo, muerto.
-		if (FaltasReciclado::g_envio_modo.load(std::memory_order_relaxed) > 0) FaltasReciclado::Resto(slot.object, address, slot.bytes);
+		// (faltas-envio2, KYTY_RESTO_FALTA; apagado: una carga relajada) El hueco del hilo en este asignador, para mirar su
+		// resto libre en las faltas de escritura del hilo.
+		if (FaltasReciclado::RestoModo() > 0) FaltasReciclado::AprenderHueco(slot.object, address, slot.bytes);
 		if (FrameOn()) {
 			// (policy6) R1's runs. A no-watch page handed out now is frame memory: R1 marks it at the lot's submit.
 			FrNoteReservation(address, slot.bytes, value >> 8u);

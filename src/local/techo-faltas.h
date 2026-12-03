@@ -329,6 +329,17 @@ inline void Report(double frames, double ms_cyc) noexcept {
 		char env[512];
 		FaltasReciclado::ReportEnvio(env, sizeof(env));
 		std::printf("%s", env);
+		if (FaltasReciclado::g_resto_modo.load(std::memory_order_relaxed) == 2) { // (faltas-envio2)
+			static double sum[2] {}, cnt[2] {};
+			const bool    was = FaltasReciclado::g_resto_now.load(std::memory_order_relaxed);
+			sum[was ? 1 : 0] += hilo_ms[1];
+			cnt[was ? 1 : 0] += 1;
+			const auto media = [&](int k) { return cnt[k] > 0 ? sum[k] / cnt[k] : 0.0; };
+			std::printf(" | A/B KYTY_RESTO_FALTA: esta ventana %s; faltas del hilo de envio A(antes) %.2f ms (%.0f v) B(nuevo) %.2f ms "
+			            "(%.0f v) -> %+.2f ms/fot",
+			            was ? "B" : "A", media(0), cnt[0], media(1), cnt[1], (cnt[0] > 0 && cnt[1] > 0) ? media(1) - media(0) : 0.0);
+			FaltasReciclado::g_resto_now.store(!was, std::memory_order_relaxed);
+		}
 		if (FaltasReciclado::g_envio_modo.load(std::memory_order_relaxed) == 2) {
 			static double sum[2] {}, cnt[2] {}, env_s[2] {};
 			const bool    was = FaltasReciclado::g_envio_now.load(std::memory_order_relaxed);

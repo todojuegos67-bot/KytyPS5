@@ -464,7 +464,7 @@ bool GpuResourceManager::HandleFault(PageFaultAccess access, uint64_t fault_vadd
 		// frame allocator has handed out again since: dead, dropped without the readback (local/faltas-reciclado.h).
 		const uint64_t page = fault_vaddr & ~(TRACKER_PAGE_SIZE - 1);
 		FaltasReciclado::t_medir = tramos; // (sync2: the buffers part's split, KYTY_TECHO)
-		if (FaltasReciclado::Active() && !in_remap && FaltasReciclado::PageDead(page) && m_buffer_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
+		if (FaltasReciclado::Active() && !in_remap && FaltasReciclado::PageDeadFalta(page) && m_buffer_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
 			if (FaltasReciclado::VerifyThis()) {
 				thread_local uint8_t before[TRACKER_PAGE_SIZE], after[TRACKER_PAGE_SIZE];
 				const bool b = LibKernel::Memory::NativeGuardedRead(before, reinterpret_cast<const void*>(page), TRACKER_PAGE_SIZE);
