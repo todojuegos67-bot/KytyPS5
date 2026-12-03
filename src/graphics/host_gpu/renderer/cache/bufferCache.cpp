@@ -136,6 +136,7 @@ uint64_t g_bufvram_evicted = 0, g_bufvram_evicted_bytes = 0, g_bufvram_dirty = 0
 #include "local/par2.h"     // (par2 fase 2: LRU diferida en el carril, Drain antes de leerla)
 #include "local/vram-emu.h" // (VRAM-EMU) sus asignaciones de VMA y CreateImage apuntadas con su dueno
 #include "local/vigila-viva.h" // (vigilancia-viva: KYTY_VIGILA_VIVA, diagnostico)
+#include "local/bda-acotada.h" // (bda-acotada: KYTY_BDA_ACOTADA)
 
 namespace Libs::Graphics {
 
@@ -4330,6 +4331,8 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 	LiveCounters::Add(LiveCounters::UploadCopies, copies.size());
 	LiveCounters::Add(LiveCounters::UploadBytes, total_size);
 	if (VigilaViva::On()) VigilaViva::NoteUpload(total_size); // (vigilancia-viva: por causa)
+	if (BdaAcotada::t_region)
+		for (const auto& copy: copies) BdaAcotada::NoteUploadCopy(buffer.CpuAddress() + copy.dstOffset, copy.size); // (bda-acotada)
 	if (F0Measure::On()) for (const auto& copy: copies) F0Measure::NoteUpload(buffer.CpuAddress() + copy.dstOffset, copy.size); // (f0)
 	if (LiveCounters::g_granules_on.load(std::memory_order_relaxed)) {
 		for (const auto& copy: copies) {
@@ -5309,6 +5312,7 @@ void BufferCache::PolicyBdaReadSlow(uint64_t vaddr, uint64_t size) const {
 	}
 	const uint64_t pages = tracker.ClearNoWatch(vaddr, size, true);
 	if (VigilaViva::On()) VigilaViva::NoteReveto(pages); // (vigilancia-viva)
+	BdaAcotada::NoteReveto(pages); // (bda-acotada)
 	::Loader::DemonsSoulsWriteAudit::NoteReverted(vaddr, pages, 2);
 	if (::Loader::DemonsSoulsWriteAudit::AnnounceOn()) ::Loader::DemonsSoulsWriteAudit::NoteVetoOther(vaddr, size, pages, 2); // (anuncio2)
 }
@@ -7094,6 +7098,58 @@ void BufferCache::RunGarbageCollector(bool collect) {
 			std::fflush(stdout);
 		}
 	}
+	// (bda-acotada, KYTY_BDA_ACOTADA puesto, tambien =0) Cada 5 s: lo que sube la sincronia de region BDA, lo que deja fuera,
+	// VERIFICAR, y la VRAM de bufferes (bda_read, el mayor, cuanto de ellos leyo de verdad la GPU). local/bda-acotada.h.
+	if (BdaAcotada::Medir()) {
+		BdaAcotada::InitGran();
+		static auto     ba_last  = std::chrono::steady_clock::now();
+		static uint64_t ba_flips = LiveControl::g_flips.load(std::memory_order_relaxed);
+		const auto      ba_now   = std::chrono::steady_clock::now();
+		if (ba_now - ba_last >= std::chrono::seconds(5)) {
+			const double   secs  = std::chrono::duration<double>(ba_now - ba_last).count();
+			const uint64_t flips = LiveControl::g_flips.load(std::memory_order_relaxed);
+			const double   fot   = flips > ba_flips ? static_cast<double>(flips - ba_flips) : 1.0;
+			ba_last              = ba_now;
+			ba_flips             = flips;
+			uint64_t total = 0, bda_n = 0, bda_b = 0, bda_max = 0, bda_leido = 0;
+			m_slot_buffers.ForEach([&](auto id, const Buffer& b) {
+				if (id.index == NULL_BUFFER_ID.index || b.is_deleted.load(std::memory_order_relaxed) || b.Size() == 0) return;
+				total += b.Size();
+				if (!b.bda_read) return;
+				bda_n++;
+				bda_b += b.Size();
+				bda_max = std::max<uint64_t>(bda_max, b.Size());
+				const uint64_t a = b.CpuAddress(), e = a + b.Size();
+				if (e > (uint64_t {1} << 40u)) return;
+				for (uint64_t g = a >> BdaAcotada::GranBits; g <= (e - 1) >> BdaAcotada::GranBits; ++g) {
+					if (!BdaAcotada::GranRead(g)) continue;
+					const uint64_t ga = std::max(a, g << BdaAcotada::GranBits), ge = std::min(e, (g + 1) << BdaAcotada::GranBits);
+					bda_leido += ge - ga;
+				}
+			});
+			BdaAcotada::ClearGran();
+			const auto take = [](std::atomic<uint64_t>& v) { return v.exchange(0, std::memory_order_relaxed); };
+			const auto mbf  = [&](uint64_t v) { return static_cast<double>(v) / 1048576.0 / fot; };
+			const auto mib  = [](uint64_t v) { return static_cast<double>(v) / 1048576.0; };
+			const uint64_t subido = take(BdaAcotada::g_region_bytes), visitas = take(BdaAcotada::g_region_calls);
+			const uint64_t partes = take(BdaAcotada::g_partes), limpias = take(BdaAcotada::g_partes_limpias);
+			const uint64_t fuera = take(BdaAcotada::g_fuera_bytes), remarc = take(BdaAcotada::g_remarcadas);
+			const uint64_t vd = take(BdaAcotada::g_ver_dentro), vf = take(BdaAcotada::g_ver_fuera), rv = take(BdaAcotada::g_reveto);
+			const uint64_t amplios = take(BdaAcotada::g_amplios);
+			std::printf("[bda-acotada] %.1f s, %.0f fot, modo %d: sincronia de region subio %.2f MB/fot, regiones visitadas %.0f/fot, "
+			            "partes acotadas %.0f/fot (sin pagina sucia %.0f/fot), fuera del rango leido sin visitar %.1f MB/fot, "
+			            "regiones re-marcadas %.0f/fot, re-vetadas %.0f pag/s | VERIFICAR: la de antes subiria dentro del rango leido "
+			            "%.3f MB/fot (DIFERENCIAS totales %llu), fuera %.2f MB/fot | VRAM bufferes %.0f MiB, bda_read %llu = %.0f MiB "
+			            "(mayor %.0f MiB), leido de verdad por la GPU en 5 s %.0f MiB; lecturas amplias (>64 MiB) %.0f/fot\n",
+			            secs, fot, BdaAcotada::Modo(), mbf(subido), static_cast<double>(visitas) / fot,
+			            static_cast<double>(partes) / fot, static_cast<double>(limpias) / fot, mbf(fuera),
+			            static_cast<double>(remarc) / fot, static_cast<double>(rv) / secs, mbf(vd),
+			            static_cast<unsigned long long>(BdaAcotada::g_ver_dentro_n.load(std::memory_order_relaxed)), mbf(vf),
+			            mib(total), static_cast<unsigned long long>(bda_n), mib(bda_b), mib(bda_max), mib(bda_leido),
+			            static_cast<double>(amplios) / fot);
+			std::fflush(stdout);
+		}
+	}
 	// (BUF-VRAM) Every 30 s: the buffers' video memory now and 30 s ago, what went, and where the rest is (not used for
 	// 30 s: GPU-written / read through pointers (bda_read) / other; the pool's free bytes; the device-local rings).
 	if (BufVramOn()) {
@@ -7454,6 +7510,24 @@ void BufferCache::SynchronizeRegionRequest(SyncRegionRequest& request) {
 		request.cpu_epoch = epoch;
 		request.registration_epoch = registered;
 	}
+}
+
+// (bda-acotada) See bufferCache.h and local/bda-acotada.h.
+bool BufferCache::RegionRequestProven(const SyncRegionRequest& request) {
+	const auto epoch = m_memory_tracker.CpuModificationEpoch(request.address, request.size);
+	return epoch != 0 && request.cpu_epoch == epoch && request.registration_epoch == RegionRegistrationEpoch(request.address);
+}
+
+bool BufferCache::SynchronizeRangeBounded(uint64_t vaddr, uint64_t size) {
+	DrainGuestReadback(vaddr, size, true); // (as SynchronizeRegionRequest, before its check)
+	// As trad2's shortcut: no CPU-dirty page and no no-watch page the policy could give back -> nothing to upload.
+	const bool dirty   = m_memory_tracker.IsRegionCpuModified(vaddr, size);
+	const bool nowatch = !dirty && ::Loader::DemonsSoulsWriteAudit::SplitOn() && m_memory_tracker.AnyNoWatch(vaddr, size);
+	if (!dirty && !nowatch) return false;
+	LiveCounters::Add(LiveCounters::RegionSyncs);
+	LiveCounters::ScopedUs timed(LiveCounters::RegionSyncUs);
+	SynchronizeBuffersInRange(vaddr, size);
+	return true;
 }
 
 // The index's pieces of a buffer: its range split at tracker region boundaries.

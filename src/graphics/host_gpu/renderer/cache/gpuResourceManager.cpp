@@ -37,6 +37,7 @@
 #include "fresh-memory.h"
 #include "texture-offload.h"
 #include "gpu-residency.h"
+#include "local/bda-acotada.h" // (bda-acotada: KYTY_BDA_ACOTADA)
 
 extern "C" {
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_bda_dirty_regions_mode {0};
@@ -1333,6 +1334,7 @@ bool GpuResourceManager::PrepareBdaReadRanges(std::span<const GuestRange> ranges
 		return true;
 	}
 	Serie1NoteBda(m_scheduler, ranges.data(), ranges.size()); // (serie1)
+	if (BdaAcotada::Medir()) for (const auto& range : ranges) BdaAcotada::NoteRead(range.address, range.size); // (bda-acotada)
 	for (const auto& range: ranges) MemoryTracker::HotLazyListed(range.address, range.size); // (PROT-MENOS7)
 	// (Before the lock: making buffers asks for it.)
 	m_buffer_cache.EnsureBdaReadable(ranges);
@@ -1446,12 +1448,55 @@ void GpuResourceManager::SynchronizeDirtyBdaRegions(GuestRange range) {
 			// Clear before synchronizing: a CPU write after the epoch read sets it again.
 			if ((bits.fetch_and(~bit, std::memory_order_acq_rel) & bit) == 0) continue;
 			const auto region_begin = (word * 64 + static_cast<uint64_t>(std::countr_zero(pending))) * TRACKER_REGION_SIZE;
+			const auto region_end   = region_begin + TRACKER_REGION_SIZE;
 			auto it = std::lower_bound(m_bda_region_requests.begin(), m_bda_region_requests.end(), region_begin,
 			    [](const auto& request, uint64_t begin) { return request.address + request.size <= begin; });
 			bool unproven = false;
-			for (; it != m_bda_region_requests.end() && it->address < region_begin + TRACKER_REGION_SIZE; ++it) {
+			// (bda-acotada, KYTY_BDA_ACOTADA; local/bda-acotada.h) Only what the shader reads: a request inside the read
+			// range as before; the part of one inside it alone; the rest not uploaded, and the region marked again (a
+			// later read there uploads it then). Off: as before.
+			const BdaAcotada::ScopeRegion acot_scope;
+			if (BdaAcotada::Medir()) BdaAcotada::g_region_calls.fetch_add(1, std::memory_order_relaxed);
+			const int  acot = BdaAcotada::Modo();
+			const auto lo   = std::max(range.address, region_begin), hi = std::min(range.End(), region_end);
+			if (acot != 0 && !(lo == region_begin && hi == region_end)) {
+				bool remark = false;
+				for (auto at = it; at != m_bda_region_requests.end() && at->address < region_end; ++at) {
+					const auto a = at->address, e = at->address + at->size;
+					if (lo <= a && e <= hi) {
+						m_buffer_cache.SynchronizeRegionRequest(*at);
+						unproven |= at->cpu_epoch == 0;
+						continue;
+					}
+					if (m_buffer_cache.RegionRequestProven(*at)) continue;
+					remark = true; // (what lies outside the read range stays to upload)
+					const auto ia = std::max(a, lo), ie = std::min(e, hi);
+					if (BdaAcotada::Medir()) BdaAcotada::g_fuera_bytes.fetch_add((e - a) - (ie > ia ? ie - ia : 0), std::memory_order_relaxed);
+					if (ie <= ia) continue;
+					const bool walked = m_buffer_cache.SynchronizeRangeBounded(ia, ie - ia);
+					if (BdaAcotada::Medir()) (walked ? BdaAcotada::g_partes : BdaAcotada::g_partes_limpias).fetch_add(1, std::memory_order_relaxed);
+				}
+				static thread_local uint32_t acot_sample = 0;
+				if (acot == 2 && (++acot_sample & 7u) == 0) {
+					// VERIFICAR (1 visit in 8, so the rest measures the fix): the old synchronization over the same region;
+					// what it uploads inside [lo, hi) is a DIFERENCIA.
+					BdaAcotada::t_verif = true;
+					BdaAcotada::t_lo    = lo;
+					BdaAcotada::t_hi    = hi;
+					for (auto at = it; at != m_bda_region_requests.end() && at->address < region_end; ++at)
+						m_buffer_cache.SynchronizeRegionRequest(*at);
+					BdaAcotada::t_verif = false;
+				}
+				if (remark) {
+					if (BdaAcotada::Medir()) BdaAcotada::g_remarcadas.fetch_add(1, std::memory_order_relaxed);
+					BdaDirtyRegions::Mark(region_begin / TRACKER_REGION_SIZE);
+					continue;
+				}
+			} else {
+			for (; it != m_bda_region_requests.end() && it->address < region_end; ++it) {
 				m_buffer_cache.SynchronizeRegionRequest(*it);
 				unproven |= it->cpu_epoch == 0;
+			}
 			}
 			// A request left unproven by its own uploads' queued write protection needs no other visit:
 			// a write before the protection lands is in the copies taken after it, and a write after it
