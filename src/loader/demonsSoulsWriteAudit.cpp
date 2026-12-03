@@ -2171,6 +2171,7 @@ uint32_t SettleChunkBitsFix(uint64_t bits_at, uint64_t mask2_at, uint64_t bytes,
 		if (mask2_at != 0) CullNativo::Comparar(mask2_at, bytes, leer, crudo);
 		CullNativo::Informe(Copia1::g_frames.load(std::memory_order_relaxed));
 	}
+	CullNativo::NotaAsentado(bits_at, (flags & Libs::LibKernel::Memory::RaizSettleReadback) != 0, us); // (paso 2)
 	CullBits::SettleEnd((flags & Libs::LibKernel::Memory::RaizSettleReadback) != 0, us); // (cull-bits)
 	CullBits::MaybeReport();
 	Juego3::NoteSettle(us, (flags & Libs::LibKernel::Memory::RaizSettleReadback) != 0); // (juego3)
@@ -2220,6 +2221,7 @@ void KYTY_SYSV_ABI OnChunkDraws(uint64_t section, uint64_t view, uint64_t pass) 
 		                  GuestRead(flags_obj + 0xcac, &cac) && GuestRead(flags_obj + 0xca8, &ca8);
 		const int  i5 = ChunkIndexOf(pkind, pextra), i7 = ChunkIndexOf(ckind, cextra);
 		const bool path_a = c4c == 0 && (pkind == 0 || pkind == 6 || cac != 1);
+		if (read && !path_a && CullNativo::Verificar()) CullNativo::NotaRutaB(); // (paso 2: salvaguarda de la ruta B)
 		int        slot   = i5;
 		if (!path_a && ca8 == 1) {
 			switch (pkind) {

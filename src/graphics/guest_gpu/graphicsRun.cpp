@@ -1,4 +1,5 @@
 #include "local/medir-lotes.h" // (medir-lotes, KYTY_MEDIR_LOTES)
+#include "local/cull-nativo.h" // (paso 2, KYTY_CULL_NATIVO_AB: culls nativos escritos antes de la etiqueta)
 #include "local/par-render.h" // (par-render, KYTY_PAR_RENDER)
 #include "local/tej-lag.h" // (tej-sinmutex)
 #include "local/retardo-ab.h" // (causa-juego)
@@ -1579,6 +1580,7 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 	if (dw_num == 0) {
 		return;
 	}
+	if (!m_state_only && Spec::Current() == nullptr) CullNativo::AntesDeEtiqueta(); // (paso 2: una carga si no hay pendientes)
 	LiveTrace::Event(LiveTrace::LabelWrite, reinterpret_cast<uint64_t>(dst),
 	                 src[write_one_address ? dw_num - 1 : 0] | uint64_t {2} << 56u);
 	// (lab1 p7b2) The XPR labels are a WRITE_DATA, not an end-of-pipe write: 0x912960 -> 0x1d18830(cb, 0, 0x53, 2,
@@ -5540,6 +5542,7 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
                                         uint32_t event_index, uint32_t event_write_source,
                                         void* dst_gpu_addr, T value, uint32_t interrupt_selector,
                                         uint32_t interrupt_context_id) {
+	if (!m_state_only && Spec::Current() == nullptr) CullNativo::AntesDeEtiqueta(); // (paso 2)
 	static_assert(sizeof(T) == sizeof(uint32_t) || sizeof(T) == sizeof(uint64_t));
 
 	CheckBuffer();

@@ -47,10 +47,13 @@
 #include <memory>
 #include <condition_variable>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "local/ab-interruptores.h"
 
 namespace CullNativo {
 
@@ -58,8 +61,11 @@ constexpr uint64_t HashCull = 0xf133d4a008c3259dull; // 01.007.000 (E:\dsdump)
 
 [[nodiscard]] inline bool Verificar() noexcept {
 	static const bool on = [] {
-		const char* v = std::getenv("KYTY_CULL_NATIVO_VERIFICAR");
-		const bool  r = v != nullptr && v[0] == '1';
+		const char* v  = std::getenv("KYTY_CULL_NATIVO_VERIFICAR");
+		const char* ab = std::getenv("KYTY_CONVAR_AB");
+		// (paso 2) Una ventana KYTY_CULL_NATIVO_AB lo enciende tambien: el LOD nativo se lleva siempre y la verificacion
+		// barata (1 de cada N enviado a la GPU y comparado) sigue en todas las ventanas.
+		const bool r = (v != nullptr && v[0] == '1') || (ab != nullptr && std::strstr(ab, "KYTY_CULL_NATIVO_AB") != nullptr);
 		if (r) {
 			std::printf("[cull-nativo] KYTY_CULL_NATIVO_VERIFICAR: encendido (solo mide: cull del XPR calculado en la CPU sin HiZ "
 			            "y comparado con la GPU; no cambia lo que se dibuja)\n");
@@ -557,7 +563,12 @@ inline Mapa&             g_por_par = *new Mapa;
 struct Bloque {
 	uint32_t primero = 0, n = 0;
 	uint64_t par     = 0;
+	uint32_t actualizaciones = 0; // (paso 2) LOD de este objeto calculados (todas sus instancias a la vez)
+	uint32_t ventana         = 120;
 };
+// (paso 2) El estado del LOD lo escribe el hilo aparte (exclusivo) y lo leen los culls (compartido).
+inline std::shared_mutex& g_estado_sm = *new std::shared_mutex;
+inline std::atomic<uint64_t> g_lod_enviados {0}, g_lod_hechos {0};
 inline std::unordered_map<uint64_t, Bloque>& g_bloques = *new std::unordered_map<uint64_t, Bloque>;
 inline std::atomic<uint64_t> g_lod_disp {0}, g_lod_inst {0}, g_lod_ns {0}, g_lod_rech {0}, g_cull_completo {0}, g_cull_tibio {0},
     g_cull_super {0}, g_faltan_frontera {0}, g_faltan_reales {0};
@@ -634,11 +645,14 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 			g_por_par.Poner(P.Base() + uint64_t {i} * P.Stride(), bl.primero + i);
 		}
 		nuevo_bloque = true;
+		bl.actualizaciones = 0;
 	}
+	++bl.actualizaciones;
 	const float   cx = F(g[180]), cy = F(g[181]), cz = F(g[182]), esc = F(g[187]), forz = F(g[188]);
 	const int32_t lod_forz = static_cast<int32_t>(g[191]);
 	const float   paso     = F(cb[1]);
 	const uint32_t ventana = paso > 0.0f ? static_cast<uint32_t>(std::min(600.0f, 1.0f / paso + 3.0f)) : 600u;
+	bl.ventana             = ventana;
 	const float inv4 = 1.0f / F(cb[4]), inv5 = 1.0f / F(cb[5]), inv6 = 1.0f / F(cb[6]), inv7 = 1.0f / F(cb[7]), inv8 = 1.0f / F(cb[8]);
 	for (uint32_t i = 0; i < n; ++i) {
 		const float    x = F(a(i, 48)), y = F(a(i, 52)), z = F(a(i, 56)), rad = F(a(i, 60));
@@ -747,6 +761,7 @@ struct Instantanea {
 	std::vector<std::pair<uint64_t, std::vector<uint8_t>>>      rangos;
 	int64_t                                                    ns = 0;
 	bool                                                       lod = false;
+	uint64_t                                                   salidas[4] {};
 	[[nodiscard]] const void* Ptr(uint64_t at, uint64_t n) const {
 		for (const auto& [base, v]: rangos)
 			if (at >= base && at + n <= base + v.size()) return v.data() + (at - base);
@@ -783,8 +798,13 @@ inline void Trabajar(Instantanea& ins) {
 	const int64_t t0   = AhoraNs();
 	const auto    leer = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n); };
 	if (ins.lod) {
-		if (Lod(ins.sgpr.data(), ins.grupos, leer, [&](uint64_t at, uint64_t n) { return ins.Ptr(at, n); })) g_lod_disp.fetch_add(1, std::memory_order_relaxed);
-		else g_lod_rech.fetch_add(1, std::memory_order_relaxed);
+		{
+			std::unique_lock lock(g_estado_sm);
+			if (Lod(ins.sgpr.data(), ins.grupos, leer, [&](uint64_t at, uint64_t n) { return ins.Ptr(at, n); }))
+				g_lod_disp.fetch_add(1, std::memory_order_relaxed);
+			else g_lod_rech.fetch_add(1, std::memory_order_relaxed);
+		}
+		g_lod_hechos.fetch_add(1, std::memory_order_release);
 		g_lod_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
 		return;
 	}
@@ -796,7 +816,11 @@ inline void Trabajar(Instantanea& ins) {
 		return TomarEstado(at, out, n);
 	};
 	t_tibio         = false;
-	int rc          = Calcular(ins.sgpr.data(), 14, ins.grupos, r.get(), sal, estado, leer, false); // (CB: de la instantanea)
+	int rc          = -1;
+	{
+		std::shared_lock lock(g_estado_sm);
+		rc = Calcular(ins.sgpr.data(), 14, ins.grupos, r.get(), sal, estado, leer, false); // (CB: de la instantanea)
+	}
 	if (rc < 0 && !t_tibio) {
 		g_cull_completo.fetch_add(1, std::memory_order_relaxed);
 	} else {
@@ -838,6 +862,245 @@ inline void Hilo() {
 		}
 		for (auto& ins: lote) Trabajar(ins);
 	}
+}
+
+// ===== (paso 2) Modo nativo: KYTY_CULL_NATIVO_AB=1 en una ventana de KYTY_CONVAR_AB (apagado por defecto). =====
+// GHIDRA (antes de escribir nada en la memoria del juego):
+//   - +0x70 (registro 32 B) y +0xe8 (par 8 B) de StaticModelSection (Init 0xa1ed10: V# 0x909460 con stride 0x20 y 1)
+//     los escribe el LOD 0xa1f600 (RW) y los LEEN en la GPU el cull principal 0xa1f930 y los culls de cascada 0xa20750
+//     (0xa0b120, 5 llamadas). Por eso el modo nativo NO escribe +0x70/+0xe8: el LOD sigue en la GPU tal cual (las
+//     cascadas lo leen de ahi) y la CPU lleva su propia copia, verificada (VERIFICAR v9/v10).
+//   - Los bits (fila param_2[0xb] + objeto*0x2d0) solo los leen funciones de CPU: 0xa1f020, 0xa1f290 (-> 0xad8bc0 /
+//     0xad92f0), 0xa1f3xx (0xa1f462), 0xa1f5cb (decide el index cull, apagado por convar) y 0xa20ca0 (-> 0xadabb0, slot
+//     0x2c). Ningun dispatch de la GPU los enlaza.
+//   - 0xad92f0 (ruta B): indice del draw = rango del bit en la mascara A sobre un bufer de args del pase (config+0x28)
+//     cuyo escritor no esta confirmado: con otros bits A se descuadraria. SALVAGUARDA: si el juego lee alguna vez por
+//     la ruta B (gancho de 0xa1f290 del emulador, ya existente), el modo nativo se apaga para toda la partida.
+//   - Etiqueta del XPR: WRITE_DATA (0x912960 -> 0x1d18830 ramal 2), escrita al traducir: el emulador espera aqui a que
+//     los culls nativos pendientes esten escritos antes de escribirla (AntesDeEtiqueta).
+// Lo que hace: un dispatch del cull principal (no el muestreado para verificar) con todo listo (tabla, CB, trozos de la
+// CPU de <= 1 MiB, salidas sin bytes de la GPU, LOD de su objeto caliente y el hilo aparte al dia) NO se envia a Vulkan:
+// sus 4 mascaras (sin HiZ: superconjunto, ~1,3 % de trozos de mas) se calculan en un grupo de hilos y se escriben en la
+// memoria del juego (TryWriteCpuBacking: bytes que la GPU no posee, sin esperar). Cualquier otra cosa: a la GPU como hoy.
+inline std::atomic<int>* g_slot_ab = nullptr;
+[[nodiscard]] inline bool VentanaNativa() noexcept { return AbInterruptores::Cached(g_slot_ab, "KYTY_CULL_NATIVO_AB") != 0; }
+inline std::atomic<bool>     g_ruta_b {false};
+inline std::atomic<uint64_t> g_ruta_b_n {0};
+inline void NotaRutaB() noexcept {
+	g_ruta_b_n.fetch_add(1, std::memory_order_relaxed);
+	if (!g_ruta_b.exchange(true, std::memory_order_relaxed)) {
+		std::printf("[cull-nativo-ab] el juego leyo bits por la ruta B (0xad92f0): modo nativo APAGADO para toda la partida "
+		            "(salvaguarda: sus args van por rango de bit)\n");
+		std::fflush(stdout);
+	}
+}
+// Salidas del cull principal vistas (direccion -> marca), para clasificar los asentados de 0xa1f290.
+inline std::array<std::atomic<uint64_t>, 4096> g_principal {};
+inline void RegistrarPrincipal(uint64_t a) noexcept {
+	if (a >= 0x10000) g_principal[(a >> 4u) * 0x9e3779b97f4a7c15ull >> 52u].store(a, std::memory_order_relaxed);
+}
+[[nodiscard]] inline bool EsPrincipal(uint64_t a) noexcept {
+	return g_principal[(a >> 4u) * 0x9e3779b97f4a7c15ull >> 52u].load(std::memory_order_relaxed) == a;
+}
+// Por lado (0 = GPU como hoy, 1 = ventana nativa): asentados de 0xa1f290 con lectura de vuelta, su tiempo y el mayor.
+struct LadoAb {
+	std::atomic<uint64_t> asent[2] {}, lect[2] {}, us[2] {}, max_us[2] {}, ventanas {0}, fot0 {0}, fot {0};
+};
+inline LadoAb g_lado[2];
+inline thread_local bool t_muestreado = false;
+inline void NotaAsentado(uint64_t bits_at, bool lectura, uint64_t us) noexcept {
+	if (!Verificar()) return;
+	auto&     l = g_lado[VentanaNativa() ? 1 : 0];
+	const int c = EsPrincipal(bits_at) ? 0 : 1;
+	l.asent[c].fetch_add(1, std::memory_order_relaxed);
+	if (lectura) l.lect[c].fetch_add(1, std::memory_order_relaxed);
+	l.us[c].fetch_add(us, std::memory_order_relaxed);
+	uint64_t m = l.max_us[c].load(std::memory_order_relaxed);
+	while (us > m && !l.max_us[c].compare_exchange_weak(m, us, std::memory_order_relaxed)) {}
+}
+enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NN };
+inline const char* const kMotNat[NN] = {"ruta B vista", "forma", "tabla", "CB", "trozos GPU/grandes", "salidas con bytes de la GPU",
+                                        "LOD frio/desconocido", "LOD del hilo aparte atrasado", "muestra de verificacion"};
+struct Nat {
+	std::atomic<uint64_t> nativos {0}, rech[NN] {}, calc_ns {0}, espera_ns {0}, espera_max_ns {0}, escritos {0}, escritos_lentos {0},
+	    fallo_escritura {0}, tibios_tarde {0};
+	std::atomic<int64_t> pendientes {0};
+	std::mutex           m;
+	std::condition_variable cv;
+	std::vector<Instantanea> q;
+	std::vector<std::thread> hilos;
+	bool                     arrancado = false;
+};
+inline Nat& g_nat = *new Nat;
+template <typename Escribir>
+inline void HacerNativo(Instantanea& ins, Escribir&& escribir) {
+	const int64_t t0   = AhoraNs();
+	const auto    leer = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n); };
+	const auto    estado = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n) || TomarEstado(at, out, n); };
+	Resultado     r;
+	Vs            sal[4];
+	t_tibio = false;
+	int rc  = -1;
+	{
+		std::shared_lock lock(g_estado_sm);
+		rc = Calcular(ins.sgpr.data(), 14, ins.grupos, &r, sal, estado, leer, false);
+	}
+	if (rc >= 0) {
+		// (No deberia: todo se comprobo al decidir. Bits todos a 1 = dibujar todo, lo seguro en la ruta A.)
+		for (auto& b: r.bits) b.assign(ins.grupos, ~0u);
+		g_nat.tibios_tarde.fetch_add(1, std::memory_order_relaxed);
+	} else if (t_tibio) {
+		g_nat.tibios_tarde.fetch_add(1, std::memory_order_relaxed);
+	}
+	for (int k = 0; k < 4; ++k) {
+		const int e = escribir(sal[k].Base() >= 0x10000 ? sal[k].Base() : ins.salidas[k], r.bits[k].data(), uint64_t {ins.grupos} * 4u);
+		if (e == 1) g_nat.escritos.fetch_add(1, std::memory_order_relaxed);
+		else if (e == 2) g_nat.escritos_lentos.fetch_add(1, std::memory_order_relaxed);
+		else g_nat.fallo_escritura.fetch_add(1, std::memory_order_relaxed);
+	}
+	g_nat.calc_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
+}
+// El que llama da `escribir(addr, data, bytes)`: 1 = sin esperar, 2 = esperando escrituras de la GPU, 0 = no pudo.
+template <typename Escribir>
+inline void ArrancarGrupo(Escribir escribir) {
+	std::lock_guard lock(g_nat.m);
+	if (g_nat.arrancado) return;
+	g_nat.arrancado = true;
+	const unsigned n = std::clamp(std::thread::hardware_concurrency() / 4u, 2u, 4u);
+	for (unsigned i = 0; i < n; ++i)
+		std::thread([escribir] {
+			for (;;) {
+				Instantanea ins;
+				{
+					std::unique_lock lock(g_nat.m);
+					g_nat.cv.wait(lock, [] { return !g_nat.q.empty(); });
+					ins = std::move(g_nat.q.back());
+					g_nat.q.pop_back();
+				}
+				HacerNativo(ins, escribir);
+				if (g_nat.pendientes.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+					std::lock_guard lock(g_nat.m);
+					g_nat.cv.notify_all();
+				}
+			}
+		}).detach();
+}
+// Hilo de render, con el cerrojo del render tomado: true = este dispatch del cull lo hace la CPU (no enviarlo).
+template <typename Leer, typename Crudo, typename Escribir>
+inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy, uint32_t gz,
+                     uint64_t indirecto, Leer&& leer, Crudo&& crudo, Escribir escribir) {
+	if (!Verificar() || !VentanaNativa() || !EsCull(data_addr)) return false;
+	const auto no = [](MotNat m) {
+		g_nat.rech[m].fetch_add(1, std::memory_order_relaxed);
+		return false;
+	};
+	if (t_muestreado) return no(NMuestra);
+	if (g_ruta_b.load(std::memory_order_relaxed)) return no(NRutaB);
+	if (indirecto != 0 || hilos_x != 32 || gy != 1 || gz != 1 || nsgpr < 14 || gx == 0) return no(NForma);
+	Instantanea ins;
+	std::memcpy(ins.sgpr.data(), sgpr, 14 * 4);
+	ins.grupos = gx;
+	ins.ns     = AhoraNs();
+	const uint64_t    tabla_at = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+	std::array<Vs, 8> t {};
+	{
+		std::vector<uint8_t> v(sizeof(t));
+		if (tabla_at < 0x10000 || !(leer(tabla_at, v.data(), v.size()) || crudo(tabla_at, v.data(), v.size()))) return no(NTabla);
+		std::memcpy(t.data(), v.data(), sizeof(t));
+		ins.rangos.emplace_back(tabla_at, std::move(v));
+	}
+	std::vector<uint8_t> cbv(352);
+	if (t[7].Base() < 0x10000 || !crudo(t[7].Base(), cbv.data(), cbv.size())) return no(NCb);
+	uint32_t trozos = 0;
+	std::memcpy(&trozos, cbv.data(), 4);
+	ins.rangos.emplace_back(t[7].Base(), std::move(cbv));
+	if (trozos == 0 || (trozos + 31u) / 32u != gx || t[1].Stride() < 64 || t[1].Base() < 0x10000) return no(NForma);
+	{
+		const uint64_t n = std::min<uint64_t>(trozos, t[1].Records()) * t[1].Stride();
+		if (n == 0 || n > (uint64_t {1} << 20u)) return no(NTrozos);
+		std::vector<uint8_t> v(n);
+		if (!leer(t[1].Base(), v.data(), n)) return no(NTrozos);
+		ins.rangos.emplace_back(t[1].Base(), std::move(v));
+	}
+	// Las salidas: sin bytes de la GPU (si no, la escritura de la CPU chocaria con lo que la GPU posee ahi).
+	for (int k = 0; k < 4; ++k) {
+		ins.salidas[k] = t[2 + k].Base();
+		std::vector<uint8_t> v(uint64_t {gx} * 4u);
+		if (ins.salidas[k] < 0x10000 || !leer(ins.salidas[k], v.data(), v.size())) return no(NSalidas);
+	}
+	// El LOD de su objeto: el hilo aparte al dia con lo traducido hasta aqui, y el objeto caliente.
+	const uint64_t enviados = g_lod_enviados.load(std::memory_order_relaxed);
+	const int64_t  hasta    = AhoraNs() + 4'000'000;
+	while (g_lod_hechos.load(std::memory_order_acquire) < enviados) {
+		if (AhoraNs() > hasta) return no(NLodAtrasado);
+		std::this_thread::yield();
+	}
+	{
+		Vs reg;
+		std::memcpy(reg.f, sgpr + 8, 16);
+		std::shared_lock lock(g_estado_sm);
+		const auto it = g_bloques.find(reg.Base());
+		if (it == g_bloques.end() || it->second.par != t[0].Base() || it->second.actualizaciones < std::max(kTibio, it->second.ventana))
+			return no(NFrio);
+	}
+	ArrancarGrupo(escribir);
+	g_nat.nativos.fetch_add(1, std::memory_order_relaxed);
+	g_nat.pendientes.fetch_add(1, std::memory_order_acq_rel);
+	{
+		std::lock_guard lock(g_nat.m);
+		g_nat.q.push_back(std::move(ins));
+	}
+	g_nat.cv.notify_all();
+	return true;
+}
+// Antes de escribir una etiqueta (WRITE_DATA / fin de pipe) en el hilo que traduce: los culls nativos pendientes,
+// escritos (el juego lee los bits en cuanto ve la etiqueta). Con tope de seguridad: avisa si pasa de 50 ms.
+inline void AntesDeEtiqueta() {
+	if (g_nat.pendientes.load(std::memory_order_acquire) == 0) return;
+	const int64_t t0 = AhoraNs();
+	std::unique_lock lock(g_nat.m);
+	while (g_nat.pendientes.load(std::memory_order_acquire) != 0) {
+		if (g_nat.cv.wait_for(lock, std::chrono::milliseconds(50)) == std::cv_status::timeout &&
+		    g_nat.pendientes.load(std::memory_order_acquire) != 0) {
+			std::printf("[cull-nativo-ab] AVISO: culls nativos sin terminar tras 50 ms en la etiqueta (%lld pendientes)\n",
+			            static_cast<long long>(g_nat.pendientes.load()));
+			std::fflush(stdout);
+		}
+	}
+	const uint64_t ns = static_cast<uint64_t>(AhoraNs() - t0);
+	g_nat.espera_ns.fetch_add(ns, std::memory_order_relaxed);
+	uint64_t m = g_nat.espera_max_ns.load(std::memory_order_relaxed);
+	while (ns > m && !g_nat.espera_max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
+}
+inline void InformeAb(double fot_total) {
+	if (!Verificar() || g_slot_ab == nullptr) return;
+	const auto x = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
+	std::string mot;
+	for (int i = 0; i < NN; ++i)
+		if (const uint64_t v = x(g_nat.rech[i]); v != 0) mot += std::string(mot.empty() ? "" : ", ") + kMotNat[i] + " " + std::to_string(v);
+	const uint64_t nat = x(g_nat.nativos), cns = x(g_nat.calc_ns), ens = x(g_nat.espera_ns), emax = x(g_nat.espera_max_ns),
+	               esc = x(g_nat.escritos), escl = x(g_nat.escritos_lentos), fe = x(g_nat.fallo_escritura), tt = x(g_nat.tibios_tarde);
+	std::string lados;
+	for (int l = 0; l < 2; ++l) {
+		auto&          L = g_lado[l];
+		const uint64_t a0 = x(L.asent[0]), r0 = x(L.lect[0]), u0 = x(L.us[0]), m0 = x(L.max_us[0]);
+		const uint64_t a1 = x(L.asent[1]), r1 = x(L.lect[1]), u1 = x(L.us[1]), m1 = x(L.max_us[1]);
+		char           b[400];
+		std::snprintf(b, sizeof(b),
+		              "%s: principal %llu asentados (%llu con lectura de vuelta) %.1f ms, la mayor %.2f ms; cascadas/otros %llu (%llu) %.1f ms, "
+		              "la mayor %.2f ms",
+		              l == 0 ? "A (GPU)" : "B (nativo)", static_cast<unsigned long long>(a0), static_cast<unsigned long long>(r0), u0 / 1e3,
+		              m0 / 1e3, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(r1), u1 / 1e3, m1 / 1e3);
+		lados += std::string(lados.empty() ? "" : " || ") + b;
+	}
+	std::printf("[cull-nativo-ab] 5 s (%.0f fot): nativos %llu (grupo de hilos %.2f ms en total; espera en la etiqueta %.2f ms, la mayor %.2f ms; "
+	            "escritos %llu, esperando a la GPU %llu, FALLOS %llu, tibios tarde %llu) | a la GPU por: %s | ruta B vista %llu%s | esperas de "
+	            "bits 0xa1f290 por lado: %s\n",
+	            fot_total, static_cast<unsigned long long>(nat), cns / 1e6, ens / 1e6, emax / 1e6, static_cast<unsigned long long>(esc),
+	            static_cast<unsigned long long>(escl), static_cast<unsigned long long>(fe), static_cast<unsigned long long>(tt),
+	            mot.empty() ? "nada" : mot.c_str(), static_cast<unsigned long long>(g_ruta_b_n.exchange(0)),
+	            g_ruta_b.load() ? " (APAGADO)" : "", lados.c_str());
+	std::fflush(stdout);
 }
 
 // Hilo de render, al traducir un dispatch: 1 de cada Cada(), solo copias. `leer` = sin GPU, `crudo` = directo.
@@ -885,11 +1148,21 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 			return;
 		}
 		g_cola.q.push_back(std::move(ins));
+		g_lod_enviados.fetch_add(1, std::memory_order_relaxed);
 		g_cola.cv.notify_one();
 		return;
 	}
+	t_muestreado = false;
 	if (!EsCull(data_addr)) return;
+	// (paso 2) Las salidas de todo cull, para clasificar las esperas de 0xa1f290 (principal / resto).
+	if (nsgpr >= 14) {
+		const uint64_t    ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+		std::array<Vs, 8> tt {};
+		if (ta >= 0x10000 && crudo(ta, tt.data(), sizeof(tt)))
+			for (int k = 2; k < 6; ++k) RegistrarPrincipal(tt[k].Base());
+	}
 	if (g_muestreo.fetch_add(1, std::memory_order_relaxed) % Cada() != 0) return;
+	t_muestreado = true; // (este va a la GPU y se compara: el modo nativo no lo toma)
 	if (indirecto != 0 || hilos_x != 32 || gy != 1 || gz != 1) {
 		g_c.rech[RForma].fetch_add(1, std::memory_order_relaxed);
 		g_motivo[MHilos].fetch_add(1, std::memory_order_relaxed);
@@ -1085,6 +1358,7 @@ inline void Informe(uint64_t frames) {
 	if (now - last < 5'000'000'000ll || !g_c.ultimo.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
 	const uint64_t f0 = g_c.frames0.exchange(frames, std::memory_order_relaxed);
 	g_volcados.store(0, std::memory_order_relaxed); // (v10) otra tanda de volcados en la ventana siguiente
+	InformeAb(frames > f0 ? static_cast<double>(frames - f0) : 0.0); // (paso 2)
 	const double   fot = frames > f0 ? static_cast<double>(frames - f0) : 0.0;
 	auto           x   = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
 	const uint64_t calc = x(g_c.calc), ns = x(g_c.ns), trozos = x(g_c.trozos);
