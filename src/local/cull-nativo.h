@@ -97,6 +97,8 @@ struct Vs {
 };
 
 // Resultado de un dispatch: 4 salidas, una palabra por grupo de 32 trozos, mas los trozos en que el shader haria la HiZ.
+// (v10) Volcados de FALTA: hasta kVolcados por ventana de 5 s (antes 20 en toda la partida: solo salia el arranque).
+constexpr uint32_t            kVolcados = 6;
 inline std::atomic<uint32_t> g_volcados {0};
 inline thread_local bool     t_tibio = false, t_frontera = false; // (hilo aparte: el estado del LOD leido estaba tibio / en frontera)
 struct Resultado {
@@ -112,6 +114,7 @@ struct Resultado {
 	std::vector<uint32_t>    trozos; // (v7) copia de los trozos para el volcado (solo mientras quedan volcados)
 	uint32_t                 sw = 0;
 	bool                     completo = false;
+	std::atomic<bool>        resumido {false};
 	std::vector<uint8_t>     frontera; // (v9) por trozo: su instancia estuvo cerca de un umbral (LOD/vista) hace poco
 	std::vector<float>       det;      // (v9) por trozo, para el volcado: par actual, par anterior, fundido, valor de vista // (v6) con LOD e instancias del LOD nativo: las 4 salidas comparables
 	std::array<uint32_t, 88> cb {};
@@ -125,6 +128,7 @@ inline const char* const kRechazo[RN] = {"forma", "tabla", "CB", "trozos", "LOD"
 struct Estado {
 	std::mutex                                   m;
 	std::unordered_map<uint64_t, std::pair<std::shared_ptr<Resultado>, int>> por_dir; // salida -> (resultado, n.o salida)
+	std::unordered_map<uint64_t, std::shared_ptr<Resultado>> anterior; // (v10) salida -> el calculo previo en esa direccion
 	uint64_t                                     seq = 0;
 };
 inline Estado g_e;
@@ -294,7 +298,7 @@ template <typename Leer, typename Crudo>
 	td.assign(n_leer * tro.Stride() / 4u, 0);
 	if (n_leer != 0 && !leer_k(RTrozos, tro.Base(), td.data(), n_leer * tro.Stride())) return Rech(RTrozos, MTroLeer);
 	const uint32_t sw = tro.Stride() / 4u;
-	if (g_volcados.load(std::memory_order_relaxed) < 20 && td.size() * 4u <= 262144u) {
+	if (g_volcados.load(std::memory_order_relaxed) < kVolcados && td.size() * 4u <= 262144u) {
 		r->trozos = td;
 		r->sw     = sw;
 	}
@@ -309,7 +313,7 @@ template <typename Leer, typename Crudo>
 	r->completo = !superconjunto;
 	if (!superconjunto) {
 		r->frontera.assign(uint64_t {grupos} * 32u, 0);
-		if (g_volcados.load(std::memory_order_relaxed) < 20) r->det.assign(uint64_t {grupos} * 128u, 0.0f);
+		if (g_volcados.load(std::memory_order_relaxed) < kVolcados) r->det.assign(uint64_t {grupos} * 128u, 0.0f);
 	}
 	bool     fr      = false;
 	uint64_t ult_idx = ~uint64_t {0};
@@ -817,7 +821,12 @@ inline void Trabajar(Instantanea& ins) {
 	r->seq = ++g_e.seq;
 	r->ns  = ins.ns;
 	if (g_e.por_dir.size() > 512) g_e.por_dir.clear();
-	for (int k = 0; k < 4; ++k) g_e.por_dir[sal[k].Base()] = {r, k};
+	if (g_e.anterior.size() > 512) g_e.anterior.clear();
+	for (int k = 0; k < 4; ++k) {
+		auto& hueco = g_e.por_dir[sal[k].Base()];
+		if (hueco.first) g_e.anterior[sal[k].Base()] = hueco.first;
+		hueco = {r, k};
+	}
 }
 inline void Hilo() {
 	for (;;) {
@@ -998,7 +1007,7 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 			}
 		for (uint32_t f = gpu & ~cpu; f != 0 && !r->motivo.empty(); f &= f - 1u) {
 			const uint32_t i = w * 32u + static_cast<uint32_t>(std::countr_zero(f));
-			if (g_volcados.fetch_add(1, std::memory_order_relaxed) >= 20) break;
+			if (g_volcados.fetch_add(1, std::memory_order_relaxed) >= kVolcados) break;
 			if (k != 0) std::printf("[cull-nativo] (salida %d)\n", k);
 			const int   mo = r->motivo[i];
 			const int   k2 = mo >= 10 ? mo - 10 : -1;
@@ -1024,6 +1033,35 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 		vg += std::popcount(gpu);
 		vc += std::popcount(cpu);
 	}
+	// (v10) Con FALTAN: los bits de la GPU, son los que la CPU calculo para OTRO dispatch (la GPU corrio con las entradas o
+	// la salida de otro objeto)? Y el resumen del dispatch (una vez por resultado).
+	if (falta != 0 && g_volcados.load(std::memory_order_relaxed) <= kVolcados && !r->resumido.exchange(true)) {
+		uint64_t otro = 0, otro_cb = 0;
+		int      otro_k = -1;
+		bool     igual_anterior = false;
+		{
+			std::lock_guard lock(g_e.m);
+			if (const auto it = g_e.anterior.find(at); it != g_e.anterior.end() && it->second->bits[k].size() >= n)
+				igual_anterior = std::memcmp(it->second->bits[k].data(), g.data(), n * 4u) == 0;
+			for (const auto& [dir, par]: g_e.por_dir) {
+				const auto& r2 = par.first;
+				if (r2 == r || r2->palabras != r->palabras || r2->bits[par.second].size() < n) continue;
+				if (std::memcmp(r2->bits[par.second].data(), g.data(), n * 4u) == 0) {
+					otro    = r2->seq;
+					otro_cb = r2->cb_at;
+					otro_k  = par.second;
+					break;
+				}
+			}
+		}
+		std::printf("[cull-nativo] dispatch %llu (%s, salida %d, %u trozos, CB 0x%llx): FALTAN %llu, visibles GPU %llu CPU %llu | bits de la GPU = "
+		            "%s",
+		            static_cast<unsigned long long>(r->seq), r->completo ? "completo" : "superconjunto", k, r->palabras * 32u,
+		            static_cast<unsigned long long>(r->cb_at), static_cast<unsigned long long>(falta), static_cast<unsigned long long>(vg),
+		            static_cast<unsigned long long>(vc), otro != 0 ? "los de la CPU para OTRO dispatch " : "ningun otro calculo de la CPU");
+		if (otro != 0) std::printf("%llu (salida %d, CB 0x%llx)", static_cast<unsigned long long>(otro), otro_k, static_cast<unsigned long long>(otro_cb));
+		std::printf(" | = el calculo anterior en esta direccion (entradas viejas en la GPU): %s\n", igual_anterior ? "SI" : "no");
+	}
 	g_c.iguales.fetch_add(igual, std::memory_order_relaxed);
 	g_c.sobran_hiz.fetch_add(s_hiz, std::memory_order_relaxed);
 	g_c.sobran_otros.fetch_add(s_otro, std::memory_order_relaxed);
@@ -1046,6 +1084,7 @@ inline void Informe(uint64_t frames) {
 	}
 	if (now - last < 5'000'000'000ll || !g_c.ultimo.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
 	const uint64_t f0 = g_c.frames0.exchange(frames, std::memory_order_relaxed);
+	g_volcados.store(0, std::memory_order_relaxed); // (v10) otra tanda de volcados en la ventana siguiente
 	const double   fot = frames > f0 ? static_cast<double>(frames - f0) : 0.0;
 	auto           x   = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
 	const uint64_t calc = x(g_c.calc), ns = x(g_c.ns), trozos = x(g_c.trozos);
