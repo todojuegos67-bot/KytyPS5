@@ -227,6 +227,9 @@ bool TryGetBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<co
 // The same for a range with unmapped parts: a hole is a (null, bytes) piece. False if none of it is mapped.
 bool TryGetSparseBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
 bool                   TryReadGpuCleanBackingToHost(uint64_t vaddr, void* data, uint64_t size);
+// (cull-nativo paso 2e) TryReadGpuCleanBackingToHost's checks without the copy: whether the range holds no GPU-written
+// bytes (translating thread; false elsewhere for GPU ranges).
+bool IsGpuCleanRange(uint64_t vaddr, uint64_t size);
 // Avoid false-sharing read faults only when exact ownership proves clean.
 bool TryReadGpuCleanBackingOnWatchedPage(uint64_t vaddr, void* data, uint64_t size);
 bool TryReadGpuShaderSpan(uint64_t vaddr, void* data, uint64_t size, bool clean);

@@ -2514,6 +2514,15 @@ bool TryReadGpuCleanBackingToHost(uint64_t vaddr, void* data, uint64_t size) {
 	return TryReadBackingToHost(vaddr, data, size);
 }
 
+bool IsGpuCleanRange(uint64_t vaddr, uint64_t size) {
+	if (::FrameNativo2::SoloLectura() && ::FrameNativo2::RoAll(vaddr, size) && SpeculationReadsClean(vaddr, size)) return true;
+	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
+		return Graphics::GuestGpu::IsTranslatingThread() && !GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size) &&
+		       !GetGpuResources().GetTextureCache().IsRegionGpuModified(vaddr, size) && SpeculationReadsClean(vaddr, size);
+	}
+	return true;
+}
+
 bool IsUniqueGuestBackingRange(uint64_t vaddr, uint64_t size) {
 	return g_guest_address_space != nullptr && g_guest_address_space->IsUniqueBackingRange(vaddr, size);
 }
