@@ -36,6 +36,7 @@
 #include "loader/demonsSoulsWarp.h"
 #include "local/ab-interruptores.h"
 #include "local/blackbox.h"
+#include "local/cull-bits.h"
 #include "local/local-platform.h"
 #include "local/medir-fases.h"
 
@@ -318,6 +319,7 @@ inline void OnFlip(int64_t idle_ns) {
 				if (sw.slot == slot) v = sw.value;
 			slot->store(v, std::memory_order_relaxed);
 		}
+		CullBits::g_base_window.store(w.base, std::memory_order_relaxed); // (cull-bits: A = las bases)
 		MedirFases::g_bda_side.store(MedirFases::Asiento, std::memory_order_relaxed);
 		std::printf("[convar-ab] ventana %d (segundo %lld, ciclo %d)%s\n", want, static_cast<long long>(secs), cycle, w.base ? " BASE" : "");
 		std::fflush(stdout);
@@ -349,6 +351,7 @@ inline void OnFlip(int64_t idle_ns) {
 	if (!scene || frame_ms <= 0.0 || frame_ms > 1000.0) return;
 	const double busy = std::max(0.0, frame_ms - idle_ms);
 	++s.frames;
+	CullBits::NoteFrame(); // (cull-bits: the [cull-bits] line's frames per side)
 	s.cpu += cpu_ms;
 	s.busy += busy;
 	s.busy_max  = std::max(s.busy_max, busy);

@@ -23,6 +23,7 @@
 #include "local/juego3.h" // (juego3, KYTY_JUEGO3)
 #include "f0-measure.h" // (f0: KYTY_F0)
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
+#include "local/cull-bits.h" // (cull-bits: KYTY_CULL_BITS / _AB)
 #include "local/trad2.h" // (trad2: KYTY_TRAD2)
 #include "local/live-control.h" // (trad2: LiveControl::g_flips, the [trad2] line's frames)
 #include "raiz-wb-guard.h" // (crash-ba2b1f: KYTY_RAIZ_WB_GUARD)
@@ -212,6 +213,7 @@ struct BufferCache::GuestReadback {
 	// at `tick`), and the graphics tick of the last GPU write it waited for. Mode 3 also copies
 	// on the graphics queue at `tick` into `verify`.
 	uint64_t queue_value = 0, producer_tick = 0;
+	bool inflight = false; // (cull-bits: the copy waits for a writer still running when it was asked for)
 	Buffer* verify = nullptr;
 	size_t slot = 0;
 	Buffer* download = nullptr;
@@ -348,6 +350,10 @@ std::shared_ptr<BufferCache::GuestReadback> BufferCache::BeginGuestReadback(
 	auto&                                                   runs = *runs_scratch;
 	runs.clear();
 	available_pages.ForEach([&](uint64_t a, uint64_t e) { runs.emplace_back(a, e); });
+	// (cull-bits, KYTY_CULL_BITS / _AB) With the user's mode 1: the requested pages' last writer may still run, if its tick
+	// is closed and handed over (below the open one); the window keeps what is final when that writer completes (mode 1's
+	// rule with that tick for 0) and the copy waits on the transfer queue for that tick alone (mode 2's, ReadbackQueueReady).
+	const bool cull_bits = kyty_local_readback_queue_mode.load(std::memory_order_relaxed) == 1 && CullBits::Now();
 	if (const auto queue_mode = kyty_local_readback_queue_mode.load(std::memory_order_relaxed);
 	    (queue_mode == 1 || queue_mode == 3) && m_graphics.readback_queue != nullptr && m_gpu_writes_on &&
 	    m_gpu_writes_from != UINT64_MAX && !runs.empty()) {
@@ -356,14 +362,15 @@ std::shared_ptr<BufferCache::GuestReadback> BufferCache::BeginGuestReadback(
 		const uint64_t completed  = master.KnownGpuTick();
 		const uint64_t page_begin = address & ~(TRACKER_PAGE_SIZE - 1);
 		const uint64_t page_end   = (address + size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
-		if (completed >= m_gpu_writes_from && InflightWriteTick(page_begin, page_end, completed, true) == 0) {
+		const uint64_t limit = completed >= m_gpu_writes_from ? InflightWriteTick(page_begin, page_end, completed, true) : UINT64_MAX;
+		if (completed >= m_gpu_writes_from && (limit == 0 || (cull_bits && limit < m_scheduler.CurrentTick()))) {
 			constexpr uint64_t Piece = uint64_t {1} << GpuWriteGranuleBits;
 			const auto         drop  = [&](uint64_t from, uint64_t to) {
-				if (from < to && InflightWriteTick(from, to, completed, true) != 0) available_pages.Subtract(from, to - from);
+				if (from < to && InflightWriteTick(from, to, completed, true) > limit) available_pages.Subtract(from, to - from);
 			};
 			bool narrowed = false;
 			for (const auto& [run_begin, run_end]: runs) {
-				if (InflightWriteTick(run_begin, run_end, completed, true) == 0) continue;
+				if (InflightWriteTick(run_begin, run_end, completed, true) <= limit) continue;
 				narrowed = true;
 				// (By write granule, the requested pages apart.)
 				for (uint64_t at = run_begin; at < run_end;) {
@@ -463,7 +470,7 @@ std::shared_ptr<BufferCache::GuestReadback> BufferCache::BeginGuestReadback(
 	request->packed_size = packed_size;
 	// KYTY_READBACK_QUEUE: bytes whose writers the GPU finished (or, mode 2, has been handed)
 	// need not wait behind the rest of the graphics queue.
-	if (ReadbackQueueReady(runs, true, request->producer_tick)) {
+	if (ReadbackQueueReady(runs, true, request->producer_tick, cull_bits, &request->inflight)) {
 		// Also after the slot's last graphics-queue copy (it is submitted: that path flushes).
 		request->producer_tick = std::max(request->producer_tick, m_download_ticks[slot]);
 		thread_local std::vector<ReadbackQueue::Queue::Region> regions_home;
@@ -708,8 +715,9 @@ uint64_t BufferCache::InflightWriteTick(uint64_t begin, uint64_t end, uint64_t c
 }
 
 bool BufferCache::ReadbackQueueReady(std::span<const std::pair<uint64_t, uint64_t>> ranges,
-                                     bool between_commands, uint64_t& wait_tick) {
-	const auto mode = kyty_local_readback_queue_mode.load(std::memory_order_relaxed);
+                                     bool between_commands, uint64_t& wait_tick, bool cull_bits, bool* inflight) {
+	auto mode = kyty_local_readback_queue_mode.load(std::memory_order_relaxed);
+	if (cull_bits && mode == 1) mode = 2; // (cull-bits: a submitted, still running last writer waited for on the transfer queue)
 	if (mode == 0 || m_graphics.readback_queue == nullptr || !m_gpu_writes_on) return false;
 	auto& master = m_scheduler.GetMasterSemaphore();
 	master.Refresh();
@@ -724,6 +732,7 @@ bool BufferCache::ReadbackQueueReady(std::span<const std::pair<uint64_t, uint64_
 	if (producer != 0 && (mode < 2 || producer >= m_scheduler.CurrentTick())) return false;
 	if (!m_readback_queue) m_readback_queue = std::make_unique<ReadbackQueue::Queue>(m_graphics);
 	LiveCounters::Add(producer == 0 ? LiveCounters::RbQueueDone : LiveCounters::RbQueueInflight);
+	if (inflight != nullptr) *inflight = producer != 0;
 	wait_tick = std::max(producer, completed);
 	return true;
 }
@@ -3473,8 +3482,18 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			}
 		});
 		std::optional<AplicarReves::Tramo> tramo; // (aplicar-reves: hasta el return, el ultimo ApplyDeferredReleases incluido)
+		if (!request) CullBits::NoteReadback(CullBits::PNone, 0);
 		if (request) {
+			// (cull-bits) The copy's wait and its path, for the [cull-bits] line (the settle of the XPR bits collects them).
+			const auto cb0 = CullBits::Measuring() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 			CopyGuestReadback(request);
+			if (CullBits::Measuring())
+				CullBits::NoteReadback(request->queue_value == 0 ? CullBits::PGraphics
+				                       : request->inflight      ? CullBits::PTransferInflight
+				                                                : CullBits::PTransferDone,
+				                       static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                                                 std::chrono::steady_clock::now() - cb0)
+				                                                 .count()));
 			gpu.SendCommandSync([this, request, vaddr, size, is_write] {
 				// An overlapping access may already have retired this request.
 				if (m_guest_readbacks[request->slot] == request) FinishGuestReadback(request->slot);

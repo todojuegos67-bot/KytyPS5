@@ -45,6 +45,7 @@
 #include "local/juego3.h" // (juego3: KYTY_JUEGO3)
 #include "local/cadena.h" // (paso-largo)
 #include "local/serie1.h"    // (serie1: KYTY_SERIE1)
+#include "local/cull-bits.h" // (cull-bits: KYTY_CULL_BITS / _AB, its [cull-bits] line)
 #include "local/raiz.h"      // (raiz12: KYTY_RAIZ_SETTLE)
 #include "local/frame-nativo.h" // (FRAME-NATIVO) KYTY_FRAME_NATIVO
 #include "local/nativo-cubierto.h" // (VIGILANCIA-DOBLE) KYTY_SIN_VIGILANCIA_DOBLE
@@ -2113,6 +2114,7 @@ bool ReadChunkWords(uint64_t at, uint64_t* out, uint64_t words, uint32_t* flags)
 uint32_t SettleChunkBitsFix(uint64_t bits_at, uint64_t mask2_at, uint64_t bytes, uint64_t* us_out) {
 	const Cadena::Espera cadena_bits(Cadena::KBits, reinterpret_cast<const void*>(uintptr_t {0x900a1f290ull})); // (paso-largo)
 	const auto start  = std::chrono::steady_clock::now();
+	CullBits::SettleBegin(); // (cull-bits)
 	uint32_t   flags  = Libs::LibKernel::Memory::RaizSettleRange(bits_at, bytes, Raiz::SettleChunkBits, 1);
 	uint32_t   ranges = 1;
 	// (parpadeo7) What the settle met of the readbacks begun at the label (diagnostics: local/parpadeo7.h's line).
@@ -2129,6 +2131,8 @@ uint32_t SettleChunkBitsFix(uint64_t bits_at, uint64_t mask2_at, uint64_t bytes,
 	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
 	Parpadeo6::Note(flags, ranges, us);
 	Parpadeo6::MaybeReport();
+	CullBits::SettleEnd((flags & Libs::LibKernel::Memory::RaizSettleReadback) != 0, us); // (cull-bits)
+	CullBits::MaybeReport();
 	Juego3::NoteSettle(us, (flags & Libs::LibKernel::Memory::RaizSettleReadback) != 0); // (juego3)
 	// (serie1) KYTY_SERIE1: the wall time from the culling's label to the bits in (the game waiting for the GPU to run it).
 	if (Serie1::Mode() != 0 && (flags & Libs::LibKernel::Memory::RaizSettleReadback) != 0) Serie1::NoteSettleReadback();
