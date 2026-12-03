@@ -101,6 +101,13 @@ struct Resultado {
 	uint64_t              seq = 0;
 	int64_t               ns  = 0; // cuando se calculo (una entrada vieja de un arena reutilizado no cuenta)
 	uint32_t              palabras = 0;
+	// (v5) Para saber por que la CPU descarta un trozo que la GPU ve: motivo por trozo (0 visible, 1 mascara +56,
+	// 2 modo +60, 3 fuera de rango, 10 + k plano k) y dp/dq de ese plano; el CB con el que se calculo (si al comparar
+	// el del juego ya es otro, el arena reutilizo la direccion: obsoleto, no se compara).
+	std::vector<uint8_t>     motivo;
+	std::vector<float>       dpq;
+	uint64_t                 cb_at = 0;
+	std::array<uint32_t, 88> cb {};
 	std::vector<uint32_t> bits[4];
 	std::vector<uint32_t> hiz;
 };
@@ -119,7 +126,7 @@ struct Cont {
 	std::atomic<uint64_t> calc {0}, ns {0}, trozos {0}, rech[RN] {};
 	std::atomic<uint64_t> cmp {0}, sin_entrada {0}, ilegible {0}, iguales {0}, sobran_hiz {0}, sobran_otros {0}, faltan {0};
 	std::atomic<uint64_t> vis_gpu {0}, vis_cpu {0}, por_salida_faltan[4] {}, por_salida_sobran[4] {};
-	std::atomic<uint64_t> hiz_base {0}, hiz_gpu {0}, no_comparables {0};
+	std::atomic<uint64_t> hiz_base {0}, hiz_gpu {0}, no_comparables {0}, obsoletos {0};
 	std::atomic<int64_t>  ultimo {0};
 	std::atomic<uint64_t> frames0 {0};
 };
@@ -145,7 +152,7 @@ inline bool Dword(const Vs& v, uint64_t index, uint32_t offset, uint32_t* out, L
 // Replica del shader sin la HiZ. `leer(addr, out, bytes)`: false si la GPU escribio esos bytes.
 // Segmento de la caja recortado contra los planos del CB (pc 0x13c..0x2f0); true = dentro.
 inline bool Dentro(const uint32_t* cb, float a0, float a1, float a2, float a3, float b0, float b1, float b2, float b3, float c0, float c1,
-                   float c2, float c3) {
+                   float c2, float c3, int* plano = nullptr, float* dp_out = nullptr, float* dq_out = nullptr) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -179,6 +186,11 @@ inline bool Dentro(const uint32_t* cb, float a0, float a1, float a2, float a3, f
 		tt              = std::isnan(tt) ? 0.0f : std::min(1.0f, std::max(0.0f, tt));
 		const bool cruza  = p_in != q_in;
 		const bool keep_p = cruza && dp >= dq;
+		if (dentro && !(p_in || q_in) && plano != nullptr) {
+			*plano  = static_cast<int>(k);
+			*dp_out = dp;
+			*dq_out = dq;
+		}
 		dentro            = dentro && (p_in || q_in);
 		tt                = (cruza ? 1.0f : 0.0f) * tt;
 		qx                = tt * (qx - px) + px;
@@ -279,12 +291,21 @@ template <typename Leer, typename Crudo>
 	r->palabras       = grupos;
 	for (auto& b: r->bits) b.assign(grupos, 0);
 	r->hiz.assign(grupos, 0);
+	if (superconjunto) {
+		r->motivo.assign(uint64_t {grupos} * 32u, 3);
+		r->dpq.assign(uint64_t {grupos} * 64u, 0.0f);
+		r->cb_at = cbv.Base();
+		r->cb    = cb;
+	}
 	uint64_t ult_idx = ~uint64_t {0};
 	uint32_t l0 = 0, l1 = 0, fundido = 0, valor = 0;
 	for (uint32_t i = 0; i < trozos; ++i) {
 		if (i >= n_leer) break; // fuera de rango: dwords 0 -> mascaras 0 -> no vivo
 		const uint32_t* c = td.data() + uint64_t {i} * sw;
-		if ((c[14] & cb[1]) == 0 || (c[15] & cb[70]) == 0) continue; // +56 & cb4, +60 & cb280
+		if ((c[14] & cb[1]) == 0 || (c[15] & cb[70]) == 0) { // +56 & cb4, +60 & cb280
+			if (superconjunto) r->motivo[i] = (c[14] & cb[1]) == 0 ? 1 : 2;
+			continue;
+		}
 		const uint32_t ii = c[12], lodt = c[13];
 		if (superconjunto) {
 			// (v4) Sin LOD ni instancias (los escribe la GPU, CS 62e514c79526925a): esas pruebas pasan; solo la salida 0.
@@ -293,7 +314,12 @@ template <typename Leer, typename Crudo>
 			const float a0 = F(c[0]), a1 = F(c[1]), a2 = F(c[2]), a3 = F(c[3]);
 			const float b0 = F(c[4]), b1 = F(c[5]), b2 = F(c[6]), b3 = F(c[7]);
 			const float c0 = F(c[8]), c1 = F(c[9]), c2 = F(c[10]), c3 = F(c[11]);
-			if (!Dentro(cb.data(), a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3)) continue;
+			int plano = -1;
+			if (!Dentro(cb.data(), a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, &plano, &r->dpq[2u * i], &r->dpq[2u * i + 1u])) {
+				r->motivo[i] = static_cast<uint8_t>(10 + (plano < 0 ? 0 : plano));
+				continue;
+			}
+			r->motivo[i] = 0;
 			if (Hiz(m, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3)) r->hiz[w] |= bit;
 			r->bits[0][w] |= bit;
 			continue;
@@ -441,7 +467,7 @@ inline void Trabajar(Instantanea& ins) {
 	std::lock_guard lock(g_e.m);
 	r->seq = ++g_e.seq;
 	r->ns  = ins.ns;
-	if (g_e.por_dir.size() > 4096) g_e.por_dir.clear();
+	if (g_e.por_dir.size() > 512) g_e.por_dir.clear();
 	for (int k = 0; k < 4; ++k) g_e.por_dir[sal[k].Base()] = {r, k};
 }
 inline void Hilo() {
@@ -518,8 +544,9 @@ inline void NotaHiz(uint64_t base, bool gpu) noexcept {
 }
 
 // Hilo del juego, tras el asentado de 0xa1f290: `bytes` de bits (palabras de 64) en `at`, ya legibles.
-template <typename LeerJuego>
-inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego) {
+inline std::atomic<uint32_t> g_volcados {0};
+template <typename LeerJuego, typename Crudo>
+inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&& crudo) {
 	if (!Verificar() || at < 0x10000 || bytes == 0 || bytes > 8192) return;
 	std::shared_ptr<Resultado> r;
 	int                        k = 0;
@@ -541,6 +568,13 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego) {
 		g_c.sin_entrada.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
+	if (r->cb_at != 0) { // (v5) el CB del juego sigue siendo el de este calculo?
+		std::array<uint32_t, 88> ahora {};
+		if (!crudo(r->cb_at, ahora.data(), sizeof(ahora)) || ahora != r->cb) {
+			g_c.obsoletos.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
 	thread_local std::array<uint32_t, 2048> g {};
 	if (!leer_juego(at, g.data(), bytes)) {
 		g_c.ilegible.fetch_add(1, std::memory_order_relaxed);
@@ -555,6 +589,19 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego) {
 		s_hiz += std::popcount(sobra & h);
 		s_otro += std::popcount(sobra & ~h);
 		falta += std::popcount(gpu & ~cpu);
+		for (uint32_t f = gpu & ~cpu; f != 0 && !r->motivo.empty(); f &= f - 1u) {
+			const uint32_t i = w * 32u + static_cast<uint32_t>(std::countr_zero(f));
+			if (g_volcados.fetch_add(1, std::memory_order_relaxed) >= 20) break;
+			const int   mo = r->motivo[i];
+			const int   k2 = mo >= 10 ? mo - 10 : -1;
+			const float* pl = k2 >= 0 ? reinterpret_cast<const float*>(&r->cb[4 + 4 * k2]) : nullptr;
+			std::printf("[cull-nativo] FALTA dispatch %llu trozo %u: motivo %s%s (plano %d de %u: n %.9g %.9g %.9g %.9g dp %.9g dq %.9g) "
+			            "cb4 0x%x cb280 0x%x\n",
+			            static_cast<unsigned long long>(r->seq), i,
+			            mo == 1 ? "mascara +56" : mo == 2 ? "modo +60" : mo == 3 ? "fuera de rango/no leido" : mo >= 10 ? "plano" : "visible?",
+			            "", k2, r->cb[2], pl ? pl[0] : 0.0f, pl ? pl[1] : 0.0f, pl ? pl[2] : 0.0f, pl ? pl[3] : 0.0f,
+			            r->dpq[2u * i], r->dpq[2u * i + 1u], r->cb[1], r->cb[70]);
+		}
 		igual += std::popcount(~(gpu ^ cpu));
 		vg += std::popcount(gpu);
 		vc += std::popcount(cpu);
@@ -621,11 +668,12 @@ inline void Informe(uint64_t frames) {
 			mot += b;
 		}
 	const uint64_t rn = g_render_ns.exchange(0, std::memory_order_relaxed), cl = g_cola_llena.exchange(0, std::memory_order_relaxed),
-	               nc = g_c.no_comparables.exchange(0, std::memory_order_relaxed);
+	               nc = g_c.no_comparables.exchange(0, std::memory_order_relaxed), ob = g_c.obsoletos.exchange(0, std::memory_order_relaxed);
 	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u | muestra 1 de %u; hilo de render %.3f ms/fot "
-	            "(solo copias); cola llena %llu; salidas 1-3 no comparables %llu (dependen del LOD de la GPU, CS 62e514c79526925a)\n",
+	            "(solo copias); cola llena %llu; salidas 1-3 no comparables %llu (dependen del LOD de la GPU, CS 62e514c79526925a); obsoletos %llu (CB ya reescrito: no comparados)\n",
 	            mot.empty() ? "ninguno" : mot.c_str(), g_cb_stride.load(std::memory_order_relaxed), g_cb_regs.load(std::memory_order_relaxed),
-	            Cada(), fot > 0 ? rn / 1e6 / fot : 0.0, static_cast<unsigned long long>(cl), static_cast<unsigned long long>(nc));
+	            Cada(), fot > 0 ? rn / 1e6 / fot : 0.0, static_cast<unsigned long long>(cl), static_cast<unsigned long long>(nc),
+	            static_cast<unsigned long long>(ob));
 	std::fflush(stdout);
 }
 
