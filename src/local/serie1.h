@@ -35,6 +35,10 @@
 #include <cstdlib>
 #include <span>
 #include <cstring>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 #include "local/ab-interruptores.h"
 
@@ -47,7 +51,14 @@ namespace Serie1 {
 		const char* v = std::getenv("KYTY_SERIE1");
 		if (v == nullptr || v[0] == '\0') {
 			const char* ab = std::getenv("KYTY_CONVAR_AB");
-			const int   m  = ab != nullptr && std::strstr(ab, "KYTY_SERIE1_AB") != nullptr ? 3 : 0;
+			int         m  = ab != nullptr && std::strstr(ab, "KYTY_SERIE1_AB") != nullptr ? 3 : 0;
+			// (prisa1) KYTY_CULL_PRISA_AB en alguna ventana: solo medir (modo 2, sin segunda cola) + el A/B de prisa1.
+			if (m == 0 && ab != nullptr && std::strstr(ab, "KYTY_CULL_PRISA_AB") != nullptr) {
+				m = 2;
+				std::printf("[prisa1] KYTY_CULL_PRISA_AB: en sus ventanas el cull del XPR se envia a la GPU al acabar de traducirlo "
+				            "(sin aplazar el envio); en las demas como antes. Linea [prisa1] cada 5 s con A y B.\n");
+				std::fflush(stdout);
+			}
 			if (m == 3) {
 				std::printf("[serie1] KYTY_SERIE1_AB: segunda cola creada; el cull del XPR va a ella solo en las ventanas de "
 				            "KYTY_CONVAR_AB con KYTY_SERIE1_AB=1 (las demas, como antes). Linea [serie1] cada 5 s con A y B.\n");
@@ -59,6 +70,21 @@ namespace Serie1 {
 		return v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
 	}();
 	return mode;
+}
+// (prisa1) A/B de KYTY_CONVAR_AB con KYTY_CULL_PRISA_AB (leido una vez).
+[[nodiscard]] inline bool PrisaAb() noexcept {
+	static const bool on = [] {
+		const char* ab = std::getenv("KYTY_CONVAR_AB");
+		const char* v  = std::getenv("KYTY_SERIE1");
+		return (v == nullptr || v[0] == '\0') && ab != nullptr && std::strstr(ab, "KYTY_CULL_PRISA_AB") != nullptr &&
+		       std::strstr(ab, "KYTY_SERIE1_AB") == nullptr;
+	}();
+	return on;
+}
+inline std::atomic<int>* g_prisa_slot = nullptr;
+// (prisa1) Esta ventana es B: el cull se envia en cuanto se traduce.
+[[nodiscard]] inline bool PrisaNow() noexcept {
+	return PrisaAb() && AbInterruptores::Cached(g_prisa_slot, "KYTY_CULL_PRISA_AB") != 0;
 }
 // The second Vulkan queue and the lanes are wanted (KYTY_SERIE1=1, or its A/B).
 [[nodiscard]] inline bool WantsLanes() noexcept { return Mode() == 1 || Mode() == 3; }
@@ -219,6 +245,77 @@ inline void NoteSettleReadback() noexcept {
 	while (d > cur && !g_bits_max_ns.compare_exchange_weak(cur, d, std::memory_order_relaxed)) {
 	}
 }
+// ---- (prisa1) etiqueta -> bits en tres tramos, por ventana A/B (solo con KYTY_CULL_PRISA_AB) ----------------------------
+// etiqueta (traducida) -> su buffer pedido a la cola (CommandScheduler::Submit: tick asignado; con el envio aplazado puede
+// tardar) -> la GPU acaba ese tick (un hilo propio "Kyty.Prisa1" espera el timeline) -> bits dentro (el settle del juego,
+// arriba). "GPU acaba -> bits" = la copia de vuelta, el despertar y las vueltas del juego por el hilo de render.
+using PrisaWaitFn = void (*)(void* master, uint64_t tick);
+struct PrisaItem {
+	int64_t  label_ns = 0, submit_ns = 0;
+	uint64_t tick     = 0;
+	int      estado   = 0;
+};
+struct PrisaState {
+	std::mutex              m;
+	std::condition_variable cv;
+	std::deque<PrisaItem>   q;
+	bool                    started = false;
+	void*                   master  = nullptr;
+	PrisaWaitFn             wait    = nullptr;
+	std::atomic<uint64_t>   n[2] {}, sub_ns[2] {}, done_ns[2] {}, done_max_ns[2] {}, flushes[2] {};
+};
+inline PrisaState&             Prisa() { static PrisaState s; return s; }
+inline std::atomic<int64_t>    g_prisa_label_ns {0}; // la etiqueta de un cull cuyo buffer aun no se ha pedido a la cola
+inline std::atomic<int>        g_prisa_estado {0};
+// GPU thread, at a culling's label (NoteLabel).
+inline void PrisaLabel(int64_t now) noexcept {
+	g_prisa_estado.store(g_ultimo & 1, std::memory_order_relaxed);
+	g_prisa_label_ns.store(now, std::memory_order_release);
+}
+// CommandScheduler::Submit (lane 0): the tick of the buffer that holds the last culling's label.
+inline void PrisaSubmitted(uint64_t tick, void* master, PrisaWaitFn wait) noexcept {
+	const int64_t label = g_prisa_label_ns.exchange(0, std::memory_order_acq_rel);
+	if (label == 0) return;
+	auto& s = Prisa();
+	{
+		const std::lock_guard lock(s.m);
+		if (s.q.size() >= 64) return; // (el hilo va atrasado: no se mide este)
+		s.master = master, s.wait = wait;
+		s.q.push_back({label, NowNs(), tick, g_prisa_estado.load(std::memory_order_relaxed)});
+		if (!s.started) {
+			s.started = true;
+			std::thread([] {
+				auto& st = Prisa();
+				for (;;) {
+					PrisaItem   it;
+					void*       mst = nullptr;
+					PrisaWaitFn fn  = nullptr;
+					{
+						std::unique_lock lock(st.m);
+						st.cv.wait(lock, [&] { return !st.q.empty(); });
+						it = st.q.front();
+						st.q.pop_front();
+						mst = st.master, fn = st.wait;
+					}
+					if (fn == nullptr) continue;
+					fn(mst, it.tick);
+					const int64_t done = NowNs();
+					const int     e    = it.estado & 1;
+					if (done <= it.label_ns || done - it.label_ns > 100'000'000) continue;
+					const auto d = static_cast<uint64_t>(done - it.label_ns);
+					st.n[e].fetch_add(1, std::memory_order_relaxed);
+					st.sub_ns[e].fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, it.submit_ns - it.label_ns)), std::memory_order_relaxed);
+					st.done_ns[e].fetch_add(d, std::memory_order_relaxed);
+					uint64_t cur = st.done_max_ns[e].load(std::memory_order_relaxed);
+					while (d > cur && !st.done_max_ns[e].compare_exchange_weak(cur, d, std::memory_order_relaxed)) {
+					}
+				}
+			}).detach();
+		}
+	}
+	s.cv.notify_one();
+}
+
 // GPU thread (AddLaneWaits): a lane-1 submission of a culling. `need`: the graphics tick it waits for (0: none);
 // `newest`: the graphics lane's last tick; `newest_done`: the GPU finished it already.
 inline void NoteCullSubmit(uint64_t need, uint64_t newest, bool newest_done) noexcept {
@@ -278,6 +375,25 @@ inline void MaybeReport(bool lanes_on) noexcept {
 		            static_cast<unsigned long long>(a.culls), static_cast<unsigned long long>(b.culls), avg(a.bits_ns, a.bits_n),
 		            avg(b.bits_ns, b.bits_n), avg(b.bits_ns, b.bits_n) - avg(a.bits_ns, a.bits_n), avg(a.gap_ns, a.gap_n),
 		            avg(b.gap_ns, b.gap_n), avg(b.gap_ns, b.gap_n) - avg(a.gap_ns, a.gap_n));
+	}
+	if (PrisaAb()) { // (prisa1)
+		auto&        p   = Prisa();
+		const auto   pav = [&](const std::atomic<uint64_t>& ns, int e) {
+            const auto k = p.n[e].load(std::memory_order_relaxed);
+            return k != 0 ? ms(ns.load(std::memory_order_relaxed)) / static_cast<double>(k) : 0.0;
+		};
+		const auto& a = g_estado[0];
+		const auto& b = g_estado[1];
+		const double bits_a = avg(a.bits_ns, a.bits_n), bits_b = avg(b.bits_ns, b.bits_n);
+		const double done_a = pav(p.done_ns[0], 0), done_b = pav(p.done_ns[1], 1);
+		std::printf("[prisa1] A/B acumulado (A = envio del cull aplazable como antes, B = enviado al traducirlo): culls A %llu B %llu | "
+		            "etiqueta -> pedido a la cola: A %.3f B %.3f ms | etiqueta -> la GPU acaba el cull: A %.3f B %.3f ms (max %.3f / %.3f) | "
+		            "GPU acaba -> bits dentro (copia, despertar, vueltas): A %.3f B %.3f ms | etiqueta -> bits dentro: A %.3f B %.3f -> %+.3f ms | "
+		            "hueco del render tras la etiqueta: A %.3f B %.3f -> %+.3f ms (veredicto: ver [convar-ab] RESUMEN)\n",
+		            static_cast<unsigned long long>(a.culls), static_cast<unsigned long long>(b.culls), pav(p.sub_ns[0], 0),
+		            pav(p.sub_ns[1], 1), done_a, done_b, ms(p.done_max_ns[0].load()), ms(p.done_max_ns[1].load()),
+		            bits_a - done_a, bits_b - done_b, bits_a, bits_b, bits_b - bits_a, avg(a.gap_ns, a.gap_n), avg(b.gap_ns, b.gap_n),
+		            avg(b.gap_ns, b.gap_n) - avg(a.gap_ns, a.gap_n));
 	}
 	std::fflush(stdout);
 	const int64_t gap_from = c.gap_from_ns;

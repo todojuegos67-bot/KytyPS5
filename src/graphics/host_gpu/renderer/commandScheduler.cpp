@@ -835,6 +835,9 @@ uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, S
 		AddLaneWaits(submit);
 		deferred.tick = m_master.NextTick(m_lane);
 		submit.AddSignal(m_master.Handle(m_lane), deferred.tick);
+		// (prisa1) El buffer que lleva la etiqueta del ultimo cull: su tick, para medir cuando lo acaba la GPU.
+		if (Serie1::PrisaAb())
+			Serie1::PrisaSubmitted(deferred.tick, &m_master, [](void* m, uint64_t t) { static_cast<MasterSemaphore*>(m)->Wait(t); });
 		if (m_lanes) LaneSync::g_cur_tick = deferred.tick + 1;
 		deferred.count          = static_cast<uint32_t>(entries.size());
 		deferred.timestamp_slot = UINT32_MAX;
@@ -890,6 +893,9 @@ uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, S
 		AddLaneWaits(submit);
 		tick = m_master.NextTick(m_lane);
 		submit.AddSignal(m_master.Handle(m_lane), tick);
+		// (prisa1) El buffer que lleva la etiqueta del ultimo cull: su tick, para medir cuando lo acaba la GPU.
+		if (Serie1::PrisaAb())
+			Serie1::PrisaSubmitted(tick, &m_master, [](void* m, uint64_t t) { static_cast<MasterSemaphore*>(m)->Wait(t); });
 		if (m_lanes) LaneSync::g_cur_tick = tick + 1;
 
 		vk::TimelineSemaphoreSubmitInfo timeline_info {};
