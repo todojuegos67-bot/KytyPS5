@@ -50,7 +50,74 @@ struct Dibujo {
 	uint64_t vbase, ibase;
 	uint32_t vbytes, icount, istart, index32, vs;
 	float    push[16];
+	// (F2c) PS que descarta (gpu_rn_sombras_ps.frag): ver RenderNativo::Rec
+	uint32_t frag;
+	float    fp[12];
+	uint32_t tn[8], sn[4], ta[8], sa[4];
+	uint64_t uvbase;
+	uint32_t uvstride, uvrecords, uvword3;
 };
+
+// (F2c) Media precision -> float (IEEE 754 binary16).
+[[nodiscard]] float Media(uint16_t h) {
+	const uint32_t sg = (h & 0x8000u) << 16u, e = (h >> 10u) & 0x1fu, m = h & 0x3ffu;
+	uint32_t       f  = 0;
+	if (e == 0) {
+		if (m == 0) {
+			f = sg;
+		} else { // (subnormal: m * 2^-24)
+			float v = static_cast<float>(m) * (1.0f / 16777216.0f);
+			std::memcpy(&f, &v, 4);
+			f |= sg;
+		}
+	} else if (e == 31) {
+		f = sg | 0x7f800000u | (m << 13u);
+	} else {
+		f = sg | ((e + 112u) << 23u) | (m << 13u);
+	}
+	float r;
+	std::memcpy(&r, &f, 4);
+	return r;
+}
+// (F2c) buffer_load_format_xy del VS con el V# de la UV: el elemento `i` (x, y) en float; false si el formato no se sabe
+// leer (el draw se omite). Formatos unificados de GFX10 (gpu_defs.h BufferFormat), DST_SEL x = X, y = Y.
+[[nodiscard]] bool UvFormato(uint32_t word3, uint32_t& bytes) {
+	if ((word3 & 0x3fu) != (4u | 5u << 3u)) return false;
+	switch ((word3 >> 12u) & 0x7fu) {
+		case 29: bytes = 4; return true;  // 16_16 Float
+		case 23: bytes = 4; return true;  // 16_16 UNorm
+		case 24: bytes = 4; return true;  // 16_16 SNorm
+		case 64: bytes = 8; return true;  // 32_32 Float
+		case 71: bytes = 8; return true;  // 16_16_16_16 Float
+		case 74: bytes = 12; return true; // 32_32_32 Float
+		case 77: bytes = 16; return true; // 32_32_32_32 Float
+		default: return false;
+	}
+}
+void UvLeer(uint32_t word3, const uint8_t* p, float& x, float& y) {
+	uint16_t h[2];
+	switch ((word3 >> 12u) & 0x7fu) {
+		case 29:
+		case 71:
+			std::memcpy(h, p, 4);
+			x = Media(h[0]), y = Media(h[1]);
+			return;
+		case 23:
+			std::memcpy(h, p, 4);
+			x = static_cast<float>(h[0]) / 65535.0f, y = static_cast<float>(h[1]) / 65535.0f;
+			return;
+		case 24: {
+			int16_t q[2];
+			std::memcpy(q, p, 4);
+			x = std::max(static_cast<float>(q[0]) / 32767.0f, -1.0f), y = std::max(static_cast<float>(q[1]) / 32767.0f, -1.0f);
+			return;
+		}
+		default:
+			std::memcpy(&x, p, 4);
+			std::memcpy(&y, p + 4, 4);
+			return;
+	}
+}
 struct Estado {
 	bool                 activo = false, sustituir = false, mezcla_camara = false;
 	uint32_t             cascada = 0, omitidos = 0;
@@ -135,6 +202,15 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	d.vs      = r.vs;
 	std::memcpy(d.push, r.obj, sizeof(r.obj));
 	std::memcpy(d.push + 12, r.t3, sizeof(r.t3));
+	d.frag = r.frag;
+	if (d.frag != 0) {
+		std::memcpy(d.fp, r.fp, sizeof(d.fp));
+		std::memcpy(d.tn, r.tn, sizeof(d.tn));
+		std::memcpy(d.sn, r.sn, sizeof(d.sn));
+		std::memcpy(d.ta, r.ta, sizeof(d.ta));
+		std::memcpy(d.sa, r.sa, sizeof(d.sa));
+		d.uvbase = r.uvbase, d.uvstride = r.uvstride, d.uvrecords = r.uvrecords, d.uvword3 = r.uvword3;
+	}
 	e.dibujos.push_back(d);
 }
 
@@ -181,6 +257,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	const auto pipe   = static_cast<VkPipeline>(reinterpret_cast<void*>(g_vk.pipeline.load(std::memory_order_acquire)));
 	const auto pipe_i = static_cast<VkPipeline>(reinterpret_cast<void*>(g_vk.pipeline_inst.load(std::memory_order_acquire)));
 	const auto layout = static_cast<VkPipelineLayout>(reinterpret_cast<void*>(g_vk.layout.load(std::memory_order_acquire)));
+	const auto pipe_f = static_cast<VkPipeline>(reinterpret_cast<void*>(g_vk.pipeline_frag.load(std::memory_order_acquire)));
+	const auto lay_f  = static_cast<VkPipelineLayout>(reinterpret_cast<void*>(g_vk.layout_frag.load(std::memory_order_acquire)));
 	const uint32_t ancho = g_vk.ancho.load(std::memory_order_relaxed), alto = g_vk.alto.load(std::memory_order_relaxed);
 	// Sustituir solo si el tramo es entero nuestro: empieza tras lo ultimo que la lista no reproduce (la copia de la
 	// camara de 0xa00eb0, etiquetas, ...), todos sus draws descritos, mismo bloque. Los draws de antes: el PM4.
@@ -201,6 +279,9 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		VkDeviceSize vo, io;
 		int32_t      voff  = 0; // (subida: vertexOffset = -indice minimo)
 		uint32_t     first = 0; // (primer indice: istart con MALLA-NATIVA, 0 con la subida)
+		VkBuffer     uvb   = VK_NULL_HANDLE; // (F2c: la UV en float, enlace 1)
+		VkDeviceSize uvo   = 0;
+		uint64_t     vista_n = 0, mu_n = 0, vista_a = 0, mu_a = 0; // (F2c: ruido y alfa)
 	};
 	// (12-03, log 20261203-193606-127: sin_malla 43570, listas grabadas 0) MALLA-NATIVA solo tiene VkBuffer de los bloques
 	// que el hilo de render ya envolvio (y nada si esta apagada). Lo que no tenga: los indices del draw y SOLO los vertices
@@ -212,12 +293,16 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		VkBuffer     buf;
 		VkDeviceSize vo, io;
 		int32_t      voff;
+		uint64_t     uvbase;
+		VkDeviceSize uvo;
 	};
 	std::vector<Subido> subidos;
 	const auto subir = [&](const Dibujo& dr, Enlace& en) -> bool {
 		for (const auto& u: subidos)
-			if (u.vbase == dr.vbase && u.ibase == dr.ibase && u.istart == dr.istart && u.icount == dr.icount) {
-				en = {u.buf, u.buf, u.vo, u.io, u.voff, 0};
+			if (u.vbase == dr.vbase && u.ibase == dr.ibase && u.istart == dr.istart && u.icount == dr.icount &&
+			    (dr.frag == 0 || u.uvbase == dr.uvbase)) {
+				en.vb = en.ib = u.buf, en.vo = u.vo, en.io = u.io, en.voff = u.voff, en.first = 0;
+				if (dr.frag != 0) en.uvb = u.buf, en.uvo = u.uvo;
 				return true;
 			}
 		const uint32_t isz = dr.index32 != 0 ? 4u : 2u;
@@ -236,18 +321,68 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 		const RnEnvio::Subida sv = RnEnvio::Subir(l, vbytes, 16);
 		if (sv.cpu == nullptr || !RenderNativo::Lee(dr.vbase + uint64_t {lo} * 12u, sv.cpu, vbytes)) return false;
 		if (sv.bufer != si.bufer) return false;
-		en = {sv.bufer, si.bufer, sv.offset, si.offset, -static_cast<int32_t>(lo), 0};
-		subidos.push_back({dr.vbase, dr.ibase, dr.istart, dr.icount, sv.bufer, sv.offset, si.offset, en.voff});
+		// (F2c) La UV de los mismos vertices [lo, hi], en float (x, y), para el enlace 1.
+		uint64_t uvbytes = 0;
+		VkDeviceSize uvo = 0;
+		if (dr.frag != 0) {
+			uint32_t eb = 0;
+			if (!UvFormato(dr.uvword3, eb) || dr.uvstride < eb) {
+				Suma(c, CSinUv);
+				return false;
+			}
+			const uint32_t n = hi - lo + 1u;
+			uvbytes          = uint64_t {n} * 8u;
+			const RnEnvio::Subida su = RnEnvio::Subir(l, uvbytes, 16);
+			if (su.cpu == nullptr || su.bufer != si.bufer) return false;
+			thread_local std::vector<uint8_t> crudo;
+			const uint32_t hasta = std::min(hi + 1u, dr.uvrecords); // (fuera de rango: 0, como el V#)
+			auto* out = static_cast<float*>(su.cpu);
+			std::memset(out, 0, uvbytes);
+			if (hasta > lo) {
+				crudo.resize(uint64_t {hasta - lo - 1u} * dr.uvstride + eb);
+				if (!RenderNativo::Lee(dr.uvbase + uint64_t {lo} * dr.uvstride, crudo.data(), crudo.size())) return false;
+				for (uint32_t i = 0; i < hasta - lo; ++i) UvLeer(dr.uvword3, crudo.data() + uint64_t {i} * dr.uvstride, out[2 * i], out[2 * i + 1]);
+			}
+			uvo = su.offset;
+		}
+		en.vb = sv.bufer, en.ib = si.bufer, en.vo = sv.offset, en.io = si.offset, en.voff = -static_cast<int32_t>(lo), en.first = 0;
+		if (dr.frag != 0) en.uvb = sv.bufer, en.uvo = uvo;
+		subidos.push_back({dr.vbase, dr.ibase, dr.istart, dr.icount, sv.bufer, sv.offset, si.offset, en.voff, dr.uvbase, uvo});
 		Suma(c, CSubidas);
-		Suma(c, CSubidaBytes, ibytes + vbytes);
+		Suma(c, CSubidaBytes, ibytes + vbytes + uvbytes);
 		return true;
 	};
 	std::vector<Enlace> enl(e.dibujos.size());
 	uint32_t            listos = 0;
+	uint64_t            tex_usadas[4] {};
+	uint32_t            sin_tex = 0;
 	for (size_t k = 0; k < e.dibujos.size(); ++k) {
 		const auto& dr = e.dibujos[k];
 		if (dr.vs == 1 && pipe_i == VK_NULL_HANDLE) { // (sin el pipeline de los VS instanciados)
 			enl[k] = {};
+			continue;
+		}
+		if (dr.frag != 0) {
+			// (F2c) El PS que descarta: su pipeline, sus dos texturas ya resueltas por el hilo de render y la malla con su UV
+			// (siempre por el anillo: la UV va convertida a float).
+			enl[k] = {};
+			if (pipe_f == VK_NULL_HANDLE || lay_f == VK_NULL_HANDLE) continue;
+			const int tn = BuscarTex(dr.tn, dr.sn, enl[k].vista_n, enl[k].mu_n);
+			const int ta = BuscarTex(dr.ta, dr.sa, enl[k].vista_a, enl[k].mu_a);
+			if (tn < 0 || ta < 0) {
+				enl[k] = {};
+				++sin_tex;
+				Suma(c, CSinTextura);
+				continue;
+			}
+			if (!subir(dr, enl[k])) {
+				enl[k] = {};
+				Suma(c, CSinMalla);
+				continue;
+			}
+			tex_usadas[tn >> 6] |= 1ull << (tn & 63);
+			tex_usadas[ta >> 6] |= 1ull << (ta & 63);
+			++listos;
 			continue;
 		}
 		uint64_t    vlo = 0, ilo = 0;
@@ -264,11 +399,14 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 			++listos;
 			continue;
 		}
-		enl[k] = {reinterpret_cast<VkBuffer>(BufferHandle(vg)), reinterpret_cast<VkBuffer>(BufferHandle(ig)),
-		          dr.vbase - vlo, dr.ibase - ilo, 0, dr.istart};
+		enl[k].vb    = reinterpret_cast<VkBuffer>(BufferHandle(vg));
+		enl[k].ib    = reinterpret_cast<VkBuffer>(BufferHandle(ig));
+		enl[k].vo    = dr.vbase - vlo;
+		enl[k].io    = dr.ibase - ilo;
+		enl[k].first = dr.istart;
 		++listos;
 	}
-	if (listos == 0) return descartar(CSinMalla);
+	if (listos == 0) return descartar(sin_tex != 0 ? CSinTextura : CSinMalla);
 	if (listos != e.dibujos.size()) sustituir = false;
 	if (e.sustituir && !sustituir) return descartar(COmitidos); // (en =2 la cascada validada: o entera o como siempre)
 	// La camara de la cascada (0x720 bytes de la vista en la memoria del juego) al anillo de este hilo.
@@ -312,20 +450,60 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	D.vkCmdSetDepthBias(cb, d.bias_constant, d.bias_clamp, d.bias_slope);
 	D.vkCmdSetCullMode(cb, d.cull);
 	D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.face));
-	uint32_t hechos = 0;
+	uint32_t hechos = 0, con_ps = 0;
+	uint64_t tex_puestas[4] {~0ull, ~0ull, ~0ull, ~0ull}; // (F2c: vista/muestreador de ruido y alfa empujados)
 	for (size_t k = 0; k < e.dibujos.size(); ++k) {
 		if (enl[k].vb == VK_NULL_HANDLE) continue;
 		const auto& dr = e.dibujos[k];
-		if (dr.vs != ligado) {
-			ligado = dr.vs;
-			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ligado == 1 ? pipe_i : pipe);
+		const uint32_t quiero = dr.frag != 0 ? 2u : dr.vs;
+		if (quiero != ligado) {
+			// (0 y 1 comparten layout; 2 tiene el suyo: al cambiar de layout se vuelve a empujar el descriptor de la camara)
+			const bool otro_layout = (quiero == 2u) != (ligado == 2u);
+			ligado = quiero;
+			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ligado == 2u ? pipe_f : ligado == 1u ? pipe_i : pipe);
+			if (otro_layout) {
+				if (ligado != 2u) D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &w);
+				for (auto& t: tex_puestas) t = ~0ull;
+			}
 		}
-		D.vkCmdBindVertexBuffers(cb, 0, 1, &enl[k].vb, &enl[k].vo);
+		if (ligado == 2u) {
+			if (tex_puestas[0] != enl[k].vista_n || tex_puestas[1] != enl[k].mu_n || tex_puestas[2] != enl[k].vista_a ||
+			    tex_puestas[3] != enl[k].mu_a) {
+				VkDescriptorImageInfo ii[2] {};
+				ii[0].sampler     = reinterpret_cast<VkSampler>(enl[k].mu_n);
+				ii[0].imageView   = reinterpret_cast<VkImageView>(enl[k].vista_n);
+				ii[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				ii[1].sampler     = reinterpret_cast<VkSampler>(enl[k].mu_a);
+				ii[1].imageView   = reinterpret_cast<VkImageView>(enl[k].vista_a);
+				ii[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				VkWriteDescriptorSet ws[3] {w, w, w};
+				for (uint32_t j = 1; j < 3; ++j) {
+					ws[j].dstBinding     = j;
+					ws[j].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+					ws[j].pBufferInfo    = nullptr;
+					ws[j].pImageInfo     = &ii[j - 1];
+				}
+				D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, lay_f, 0, 3, ws);
+				tex_puestas[0] = enl[k].vista_n, tex_puestas[1] = enl[k].mu_n;
+				tex_puestas[2] = enl[k].vista_a, tex_puestas[3] = enl[k].mu_a;
+			}
+			const VkBuffer     vbs[2] {enl[k].vb, enl[k].uvb};
+			const VkDeviceSize vos[2] {enl[k].vo, enl[k].uvo};
+			D.vkCmdBindVertexBuffers(cb, 0, 2, vbs, vos);
+			float pc[28];
+			std::memcpy(pc, dr.push, sizeof(dr.push));
+			std::memcpy(pc + 16, dr.fp, sizeof(dr.fp));
+			D.vkCmdPushConstants(cb, lay_f, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), pc);
+			++con_ps;
+		} else {
+			D.vkCmdBindVertexBuffers(cb, 0, 1, &enl[k].vb, &enl[k].vo);
+			D.vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(dr.push), dr.push);
+		}
 		D.vkCmdBindIndexBuffer(cb, enl[k].ib, enl[k].io, dr.index32 != 0 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-		D.vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(dr.push), dr.push);
 		D.vkCmdDrawIndexed(cb, dr.icount, 1, enl[k].first, enl[k].voff, 0);
 		++hechos;
 	}
+	Suma(c, CFrag, con_ps);
 	D.vkCmdEndRendering(cb);
 	RnEnvio::Cerrar(l);
 	Suma(c, CDraws, hechos);
@@ -334,11 +512,11 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 	if (sustituir) {
 		Suma(c, CSustituibles);
 		const auto dw = static_cast<uint32_t>(cmd_fin - e.inicio);
-		if (!Registrar(e.inicio, c, TSustituir, hechos)) return descartar(CSinLista);
+		if (!Registrar(e.inicio, c, TSustituir, hechos, tex_usadas)) return descartar(CSinLista);
 		if (!RnEnvio::AsociarTramo(l, e.inicio, dw)) return Suma(c, CDescartadas);
 		Suma(c, CTramos);
 	} else {
-		if (!Registrar(cmd_fin, c, TFin, hechos)) return descartar(CSinLista);
+		if (!Registrar(cmd_fin, c, TFin, hechos, tex_usadas)) return descartar(CSinLista);
 		if (!RnEnvio::AsociarPunto(l, cmd_fin)) return Suma(c, CDescartadas);
 	}
 	Suma(c, CGrabadas);

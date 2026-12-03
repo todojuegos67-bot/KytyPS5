@@ -65,6 +65,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -234,6 +235,14 @@ struct Rec {
 	float    t3[4] {};   // (tabla[3]+0x14: s36..s39)
 	uint32_t vs = 0;     // (F2a) 0: gpu_ds_sombras.vert (obj[12] + t3); 1: gpu_rn_sombras.vert (obj = filas r0, r1, r2)
 	uint32_t s10_asumido = 0; // (1: USER_DATA_GS_2 no estaba en la DCB: indice de instancia 0 asumido)
+	// (F2c, 12-03) El PS que DESCARTA (fundido / tramado de LOD / recorte alfa), recompilado en gpu_rn_sombras_ps.frag con el
+	// VS gpu_rn_sombras_uv.vert: todo lo que el PS lee de sus tablas, resuelto aqui (hilo del juego, Lee).
+	uint32_t frag = 0;   // bits: 1 fundido, 2 tramado de LOD, 4 recorte alfa (0: el PS no descarta nada)
+	float    fp[12] {};  // f0, f1, f2 del empuje (ver gpu_rn_sombras_ps.frag)
+	uint32_t tn[8] {}, sn[4] {}; // T# del ruido (camara+0xa00) y S# (lista PS[5]+0xb0)
+	uint32_t ta[8] {}, sa[4] {}; // T# del alfa ([3]+0x280 / [3]+0x140) y S# (lista PS[5]+0x170)
+	uint64_t uvbase = 0;         // V# de la UV (lista[0]+0x40: buffer_load_format_xy del VS)
+	uint32_t uvstride = 0, uvrecords = 0, uvword3 = 0;
 	// (diagnostico 12-03, log 20261203-092534-604: prog_es/prog_ps DISTINTOS) De donde salio el programa ES / PS: la palabra
 	// de memoria (en la DCB para SET_SH_REG directo, en el bloque del juego para SET_SH_REG_INDIRECT) y su tipo.
 	const uint32_t* es_src = nullptr;
@@ -311,13 +320,19 @@ inline constexpr const char* DescNames[Descs] = {"-",           "COMPLETA",     
 // 8b353840 (136) = fundido + RECORTE ALFA de verdad (textura [3]+0x280 / [2]+0x140, umbral [3]+0x54 / [2]+0x34):
 // quedan desconocidos (hay que recompilarlos con su textura).
 enum PsClase : uint32_t { PsDesconocido = 0, PsNulo = 1, PsFundidoInstancia = 2, PsFundidoObjeto = 3, PsFundidoObjeto2C = 4,
-	                      PsFundidoMasLod = 5 };
+	                      PsFundidoMasLod = 5, PsFundidoMasLod2C = 6, PsAlfaObjeto = 7, PsAlfaInstancia = 8 };
+// (F2c, 12-03, desensamblados: ver gpu_rn_sombras_ps.frag) 5595b3bc = bb2e200a con la UV del fundido en [3]+0x2c (bb2e:
+// +0x28); b8807462 (134) = fundido por OBJETO ([3]+0x28) + recorte alfa (T# [3]+0x280, umbral [3]+0x54); 8b353840 (136) =
+// fundido por INSTANCIA + recorte alfa (T# lista PS[3]+0x140, umbral [3]+0x34; no [2]); S# del alfa lista PS[5]+0x170.
 [[nodiscard]] inline PsClase ClaseDePs(uint64_t h, uint32_t dw) {
 	if (h == 0x8c3e2137be9ee141ull && dw == 3) return PsNulo;
 	if ((h == 0x8db9a74651efd128ull || h == 0xf792fc4fcf3ba99cull) && dw == 121) return PsFundidoInstancia;
 	if (h == 0xc490792e53f3dbacull && dw == 118) return PsFundidoObjeto;
 	if (h == 0xa6f0b1369dcd5a88ull && dw == 118) return PsFundidoObjeto2C;
-	if ((h == 0xbb2e200a70a8bb34ull && dw == 153) || (h == 0x5595b3bc28256940ull && dw == 154)) return PsFundidoMasLod;
+	if (h == 0xbb2e200a70a8bb34ull && dw == 153) return PsFundidoMasLod;
+	if (h == 0x5595b3bc28256940ull && dw == 154) return PsFundidoMasLod2C;
+	if (h == 0xb88074623c07e164ull && dw == 134) return PsAlfaObjeto;
+	if (h == 0x8b353840aabdbc0bull && dw == 136) return PsAlfaInstancia;
 	return PsDesconocido;
 }
 constexpr uint64_t ShadowVsFnv = 0x8dfa4189bc0b0195ull;
@@ -475,7 +490,7 @@ inline std::atomic<uint64_t> g_copias {0};
 	return n;
 }
 
-[[nodiscard]] inline int IsShadowVs(uint64_t addr) { // 1 el de 121 dwords, 2 instanciado, 0 otro, -1 ilegible
+[[nodiscard]] inline int IsShadowVs(uint64_t addr, uint64_t* hash = nullptr) { // 1 el de 121 dwords, 2 instanciado, 0 otro, -1 ilegible
 	constexpr uint32_t   N = 256;
 	thread_local uint64_t seen[N] {};
 	thread_local int8_t   res[N] {};
@@ -494,6 +509,7 @@ inline std::atomic<uint64_t> g_copias {0};
 		seen[i] = addr, res[i] = static_cast<int8_t>(r), hs[i] = h, ds[i] = dw;
 	}
 	if (res[i] >= 0) NoteVs(hs[i], ds[i], addr);
+	if (hash != nullptr) *hash = hs[i];
 	return res[i];
 }
 
@@ -665,6 +681,7 @@ enum TablaWhy : uint32_t { TwLista, TwVs, TwStride, TwIndice, TwFilas, TwObj, Tw
 inline constexpr const char* TablaWhyNames[TwN] = {"lista", "V#", "stride", "indice", "filas", "objeto"};
 inline std::atomic<uint64_t> g_tabla_why[TwN] {};
 inline std::atomic<uint64_t> g_lod_umbral[3] {}; // (PS fundido+LOD: umbral > 1 / == 1 / < 1)
+inline std::atomic<uint64_t> g_frag[8] {};       // (F2c) draws COMPLETOS con PS que descarta, por bits (1 fundido, 2 LOD, 4 alfa)
 [[nodiscard]] inline Desc TablaMal(TablaWhy w) {
 	g_tabla_why[w].fetch_add(1, std::memory_order_relaxed);
 	return DTablaIlegible;
@@ -674,9 +691,12 @@ inline std::atomic<uint64_t> g_lod_umbral[3] {}; // (PS fundido+LOD: umbral > 1 
 	const Shadow& s = c.s;
 	if (((packet[0] >> 8u) & 0xffu) != P::IT_DRAW_INDEX_OFFSET_2 || len < 5u) return DNoIndexado;
 	if (!s.HasSh(P::SPI_SHADER_PGM_LO_ES) || !s.HasSh(P::SPI_SHADER_PGM_HI_ES)) return DVsOtro;
-	const int vs = IsShadowVs(Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_ES], s.sh[P::SPI_SHADER_PGM_HI_ES]));
+	uint64_t  vs_hash = 0;
+	const int vs = IsShadowVs(Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_ES], s.sh[P::SPI_SHADER_PGM_HI_ES]), &vs_hash);
 	if (vs < 0) return DVsIlegible;
 	if (vs == 0) return DVsOtro;
+	// (F2c) Los VS instanciados que exportan param0 (mundo - camara y UV: gpu_rn_sombras_uv.vert); 9c5f1fe2 no exporta nada.
+	const bool vs_uv = vs == 2 && (vs_hash == 0xe4c165dcd83b4abcull || vs_hash == 0x616745d3501f6db6ull);
 	PsClase ps_clase = PsNulo;
 	if (s.HasSh(P::SPI_SHADER_PGM_LO_PS) && s.HasSh(P::SPI_SHADER_PGM_HI_PS)) {
 		const uint64_t ps = Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_PS], s.sh[P::SPI_SHADER_PGM_HI_PS]);
@@ -693,8 +713,9 @@ inline std::atomic<uint64_t> g_lod_umbral[3] {}; // (PS fundido+LOD: umbral > 1 
 			if (ps_clase == PsDesconocido) return DPsPuesto;
 		}
 	}
-	// La lista del PS (USER_DATA_PS_0/1): interruptores de los PS de fundido.
-	uint64_t ps_l[4] {};
+	r.frag = 0;
+	// La lista del PS (USER_DATA_PS_0/1): interruptores y parametros de los PS que descartan.
+	uint64_t ps_l[6] {};
 	if (ps_clase != PsNulo) {
 		if (!s.HasSh(P::SPI_SHADER_USER_DATA_PS_0) || !s.HasSh(P::SPI_SHADER_USER_DATA_PS_0 + 1u)) return DPsSinDatos;
 		const uint64_t ps_list = (s.sh[P::SPI_SHADER_USER_DATA_PS_0] | uint64_t {s.sh[P::SPI_SHADER_USER_DATA_PS_0 + 1u]} << 32u) &
@@ -702,10 +723,25 @@ inline std::atomic<uint64_t> g_lod_umbral[3] {}; // (PS fundido+LOD: umbral > 1 
 		if (!Lee(ps_list, ps_l, sizeof(ps_l))) return DPsSinDatos;
 		for (auto& x: ps_l) x &= 0xffffffffffffull;
 	}
-	if (ps_clase == PsFundidoObjeto || ps_clase == PsFundidoObjeto2C) { // [3]+0x28 / +0x2c != 0: fundido activo
-		uint32_t g = 0;
-		if (!Lee(ps_l[3] + (ps_clase == PsFundidoObjeto ? 0x28u : 0x2cu), &g, 4)) return DPsSinDatos;
-		if (g != 0) return DPsFundido;
+	// (F2c) Lo que solo puede dibujar gpu_rn_sombras_ps.frag necesita la UV del VS: sin ella, como antes (el camino de
+	// siempre).
+	const auto necesita_frag = [&]() { return !vs_uv; };
+	// Fundido por OBJETO (c490792e / b8807462: [3]+0x28; a6f0b136: [3]+0x2c): interruptor g; centro [3]+0x10..0x18; lo, hi
+	// = [3]+g+4, +8; UV: s, o = [3]+g+0x14, +0x18.
+	if (ps_clase == PsFundidoObjeto || ps_clase == PsFundidoObjeto2C || ps_clase == PsAlfaObjeto) {
+		const uint32_t go = ps_clase == PsFundidoObjeto2C ? 0x2cu : 0x28u;
+		uint32_t       g  = 0;
+		if (!Lee(ps_l[3] + go, &g, 4)) return DPsSinDatos;
+		if (g != 0) {
+			if (necesita_frag()) return DPsFundido;
+			float centro[3], rango[2], uvp[2];
+			if (!Lee(ps_l[3] + 0x10, centro, sizeof(centro)) || !Lee(ps_l[3] + go + 4u, rango, sizeof(rango)) ||
+			    !Lee(ps_l[3] + go + 0x14u, uvp, sizeof(uvp)))
+				return DPsSinDatos;
+			r.frag |= 1u;
+			r.fp[0] = rango[0], r.fp[1] = rango[1], r.fp[2] = centro[0], r.fp[3] = centro[1];
+			r.fp[4] = centro[2], r.fp[5] = uvp[0], r.fp[6] = uvp[1];
+		}
 	}
 	if (!s.HasSh(P::SPI_SHADER_USER_DATA_GS_0) || !s.HasSh(P::SPI_SHADER_USER_DATA_GS_0 + 1u)) return DSinTabla;
 	if (!s.idx_set) return DSinIndices;
@@ -718,6 +754,11 @@ inline std::atomic<uint64_t> g_lod_umbral[3] {}; // (PS fundido+LOD: umbral > 1 
 	if (!Lee(l[0] + 0x10, v, sizeof(v)) || !Lee(l[2] + 0x10, o, sizeof(o))) return TablaMal(TwVs);
 	uint64_t obase = o[0] | uint64_t {o[1] & 0xffffu} << 32u;
 	float    obj[12] {};
+	// La camara: la ultima copia de la DCB a lista[1] (la vista de la cascada, 0xa00eb0 -> 0x9131c0: la copia lineal
+	// del juego, un dispatch de cs_memset32, o un DMA_DATA), entera (0x720 bytes); se lee al grabar (Lee).
+	uint64_t cam = 0;
+	for (uint32_t k = 0; k < Shadow::Copies && k < s.ncopies; ++k)
+		if (s.copy_dst[k] == l[1] && s.copy_bytes[k] >= 0x720u) cam = s.copy_src[k];
 	if (vs == 2) {
 		// Instanciado (gpu_rn_sombras.vert): fila = V# de lista[2] + ((s10 & 0xffff) + instance_id) * stride; s10 =
 		// USER_DATA_GS_2 (si no esta en la DCB: 0, como el gancho de DsNat exigia; VERIFICAR lo dira).
@@ -730,30 +771,68 @@ inline std::atomic<uint64_t> g_lod_umbral[3] {}; // (PS fundido+LOD: umbral > 1 
 		}
 		if (ostride < 48u) return TablaMal(TwStride);
 		if (idx >= o[2]) return TablaMal(TwIndice);
-		if (ps_clase == PsFundidoInstancia || ps_clase == PsFundidoMasLod) {
-			// (8db9a7 / f792fc4f / bb2e200a / 5595b3bc) el dword +152 del elemento de la instancia, en el bufer del V# de
-			// (lista del PS)[2]+0x10: != 0 = fundido activo
+		if (ps_clase == PsFundidoInstancia || ps_clase == PsFundidoMasLod || ps_clase == PsFundidoMasLod2C ||
+		    ps_clase == PsAlfaInstancia) {
+			// (8db9a7 / f792fc4f / bb2e200a / 5595b3bc / 8b353840) el elemento de la instancia en el bufer del V# de
+			// (lista del PS)[2]+0x10: +152 != 0 = fundido activo; lo, hi = +128, +132; centro +136..+144; UV: s, o =
+			// [3]+0x28 (5595b3bc: +0x2c).
 			uint32_t pv[8];
 			if (!Lee(ps_l[2] + 0x10, pv, sizeof(pv))) return DPsSinDatos;
 			const uint64_t pbase   = pv[0] | uint64_t {pv[1] & 0xffffu} << 32u;
 			const uint32_t pstride = (pv[1] >> 16u) & 0x3fffu;
 			uint32_t       g       = 0;
 			if (pstride < 156u || idx >= pv[2] || !Lee(pbase + uint64_t {idx} * pstride + 152u, &g, 4)) return DPsSinDatos;
-			if (g != 0) return DPsFundido;
-			if (ps_clase == PsFundidoMasLod) {
+			if (g != 0) {
+				if (necesita_frag()) return DPsFundido;
+				float f[5], uvp[2];
+				if (!Lee(pbase + uint64_t {idx} * pstride + 128u, f, sizeof(f)) ||
+				    !Lee(ps_l[3] + (ps_clase == PsFundidoMasLod2C ? 0x2cu : 0x28u), uvp, sizeof(uvp)))
+					return DPsSinDatos;
+				r.frag |= 1u;
+				for (int k = 0; k < 5; ++k) r.fp[k] = f[k];
+				r.fp[5] = uvp[0], r.fp[6] = uvp[1];
+			}
+			if (ps_clase == PsFundidoMasLod || ps_clase == PsFundidoMasLod2C) {
 				// (bb2e200a / 5595b3bc) ademas, SIN interruptor: ruido (UNORM, <= 1) >= umbral -> descarta, umbral = el dword
-				// cam[0x6ac] del elemento de la instancia en el bufer del V# de (lista PS)[2]+0x20 (pv[4..7]), cam =
-				// (lista PS)[1]. Solo con umbral > 1 seguro que no descarta nada.
+				// cam[0x6ac] del elemento de la instancia en el bufer del V# de (lista PS)[2]+0x20 (pv[4..7]). Con umbral > 1
+				// seguro que no descarta nada (sin tramado). cam: la vista de la cascada (la fuente de la copia a lista[1]:
+				// lo que lee el PS cuando corre; el destino aun tiene la del fotograma anterior).
 				uint32_t sel = 0;
 				float    umbral = 0.0f;
 				const uint64_t b2 = pv[4] | uint64_t {pv[5] & 0xffffu} << 32u;
 				const uint32_t st2 = (pv[5] >> 16u) & 0x3fffu;
-				if (!Lee(ps_l[1] + 0x6ac, &sel, 4) || st2 == 0 || idx >= pv[6] || 4ull * sel + 4u > st2 ||
+				if (cam == 0 || !Lee(cam + 0x6ac, &sel, 4) || st2 == 0 || idx >= pv[6] || 4ull * sel + 4u > st2 ||
 				    !Lee(b2 + uint64_t {idx} * st2 + 4ull * sel, &umbral, 4))
 					return DPsSinDatos;
 				g_lod_umbral[umbral > 1.0f ? 0 : umbral == 1.0f ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
-				if (!(umbral > 1.0f)) return DPsFundido;
+				if (!(umbral > 1.0f)) {
+					if (necesita_frag()) return DPsFundido;
+					// escala = |columna 0 de la instancia| (v_mul; v_mac; v_mac sin fusionar; v_sqrt), filas del bufer del PS
+					float c0[3];
+					if (!Lee(pbase + uint64_t {idx} * pstride, &c0[0], 4) || !Lee(pbase + uint64_t {idx} * pstride + 16u, &c0[1], 4) ||
+					    !Lee(pbase + uint64_t {idx} * pstride + 32u, &c0[2], 4))
+						return DPsSinDatos;
+					volatile float e = c0[0] * c0[0];
+					const float    e1 = c0[1] * c0[1];
+					e = e + e1;
+					const float e2 = c0[2] * c0[2];
+					e = e + e2;
+					r.frag |= 2u;
+					r.fp[7] = umbral;
+					r.fp[8] = std::sqrt(static_cast<float>(e));
+				}
 			}
+		}
+		if (ps_clase == PsAlfaObjeto || ps_clase == PsAlfaInstancia) {
+			// (b8807462: T# [3]+0x280, umbral [3]+0x54; 8b353840: T# [3]+0x140, umbral [3]+0x34; S# lista PS[5]+0x170)
+			if (necesita_frag()) return DPsFundido;
+			const bool obj_ps = ps_clase == PsAlfaObjeto;
+			float      umbral = 0.0f;
+			if (!Lee(ps_l[3] + (obj_ps ? 0x280u : 0x140u), r.ta, sizeof(r.ta)) || !Lee(ps_l[3] + (obj_ps ? 0x54u : 0x34u), &umbral, 4) ||
+			    !Lee(ps_l[5] + 0x170, r.sa, sizeof(r.sa)))
+				return DPsSinDatos;
+			r.frag |= 4u;
+			r.fp[9] = umbral;
 		}
 		obase += uint64_t {idx} * ostride;
 		if (!Lee(obase, obj, sizeof(obj))) return TablaMal(TwFilas);
@@ -761,12 +840,21 @@ inline std::atomic<uint64_t> g_lod_umbral[3] {}; // (PS fundido+LOD: umbral > 1 
 		if (ps_clase != PsNulo) return DPsSinDatos; // (con el VS de 121 dwords solo sin PS)
 		if (!Lee(obase, obj, sizeof(obj)) || !Lee(l[3] + 0x14, r.t3, sizeof(r.t3))) return TablaMal(TwObj);
 	}
-	// La camara: la ultima copia de la DCB a lista[1] (la vista de la cascada, 0xa00eb0 -> 0x9131c0: la copia lineal
-	// del juego, un dispatch de cs_memset32, o un DMA_DATA), entera (0x720 bytes); se lee al grabar (Lee).
-	uint64_t cam = 0;
-	for (uint32_t k = 0; k < Shadow::Copies && k < s.ncopies; ++k)
-		if (s.copy_dst[k] == l[1] && s.copy_bytes[k] >= 0x720u) cam = s.copy_src[k];
 	if (cam == 0) return DSinCamara;
+	if (r.frag != 0) {
+		// El ruido (T# camara+0xa00: fuera de lo que copia 0xa00eb0, lo escribe la CPU: se lee del destino) y su S#; la UV.
+		uint32_t uvv[4];
+		if (!Lee(ps_l[1] + 0xa00, r.tn, sizeof(r.tn)) || !Lee(ps_l[5] + 0xb0, r.sn, sizeof(r.sn)) || !Lee(l[0] + 0x40, uvv, sizeof(uvv)))
+			return DPsSinDatos;
+		if ((r.frag & 4u) == 0) std::memcpy(r.ta, r.tn, sizeof(r.ta)), std::memcpy(r.sa, r.sn, sizeof(r.sa));
+		r.uvbase    = uvv[0] | uint64_t {uvv[1] & 0xffffu} << 32u;
+		r.uvstride  = (uvv[1] >> 16u) & 0x3fffu;
+		r.uvrecords = uvv[2];
+		r.uvword3   = uvv[3];
+		uint32_t bits = r.frag;
+		std::memcpy(&r.fp[10], &bits, 4);
+		g_frag[r.frag & 7u].fetch_add(1, std::memory_order_relaxed);
+	}
 	r.vbase    = v[0] | uint64_t {v[1] & 0xffffu} << 32u;
 	r.vstride  = (v[1] >> 16u) & 0x3fffu;
 	r.vrecords = v[2];
@@ -1325,6 +1413,12 @@ inline void MaybeReport() {
 		            static_cast<unsigned long long>(g_lod_umbral[0].load(std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(g_lod_umbral[1].load(std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(g_lod_umbral[2].load(std::memory_order_relaxed)));
+		{
+			const auto f = [](uint32_t k) { return static_cast<unsigned long long>(g_frag[k].load(std::memory_order_relaxed)); };
+			std::printf("[render-nativo] F2c PS que descartan, COMPLETOS para gpu_rn_sombras_ps.frag (acumulado): fundido %llu, "
+			            "tramado LOD %llu, fundido+LOD %llu, alfa %llu, fundido+alfa %llu, otros %llu\n",
+			            f(1), f(2), f(3), f(4), f(5), f(6) + f(7));
+		}
 		std::printf("[render-nativo] VERIFICAR 1 de cada %u draws; programas en otra direccion con el MISMO codigo (copias por "
 		            "recurso, cuentan como iguales): %llu\n", VerifCada(),
 		            static_cast<unsigned long long>(g_copias.load(std::memory_order_relaxed)));

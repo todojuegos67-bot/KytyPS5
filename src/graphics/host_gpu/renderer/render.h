@@ -283,6 +283,9 @@ public:
 	// cascada de sombras grabada en el hilo del juego. Antes: false = no se puede ahora (descartar la lista, PM4 normal).
 	[[nodiscard]] bool RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packet);
 	void               RnSombrasDespues(CommandBuffer& buffer, const uint32_t* packet);
+	// (F2c) Las texturas de los PS que descartan (RnSombras::g_tex): resuelve las pedidas; con `usadas` (bit por entrada),
+	// comprueba las de la lista y las pasa a lectura. false: alguna cambio o no se puede (descartar la lista).
+	[[nodiscard]] bool RnSombrasTexturas(CommandBuffer& buffer, const uint64_t* usadas);
 	// (B1) La imagen de profundidad del ultimo draw (ResolveRenderDepthTarget: la misma busqueda del draw) y su direccion.
 	ImageId  m_ds_last_depth_id {};
 	uint64_t m_ds_last_depth_addr = 0;

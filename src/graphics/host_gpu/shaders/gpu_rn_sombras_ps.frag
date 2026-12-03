@@ -1,0 +1,81 @@
+#version 450
+// (RENDER-NATIVO F2c, native/rn/rn-sombras.h; VS gpu_rn_sombras_uv.vert) Los PS de las sombras de Demon's Souls 01.007.000 que DESCARTAN, en uno,
+// operacion por operacion (materials/!cookedshaders/version99/pbr/*/_ps5/*.csdr, llvm-mc -mcpu=gfx1013). Solo
+// profundidad: `exp null ... done vm` (sin color); lo que el PS hace es matar pixeles. Tres pruebas, cada una con su bit
+// en `flags` (el hilo del juego resuelve al grabar todo lo que el PS lee de sus tablas: render-nativo.h Describe):
+//  1 FUNDIDO por distancia (8db9a746/f792fc4f por instancia, c490792e/a6f0b136 por objeto, y el bloque de fundido de
+//    bb2e200a, 5595b3bc, b8807462, 8b353840; el mismo codigo):
+//      w = camara+0x2d0.. + rel (v_add_f32) ; d = |w - centro| ((dx*dx + dy*dy) + dz*dz, v_mac sin fusionar; v_sqrt)
+//      t = rcp(hi - lo) * (d - lo) ; uvf = s * uv + camara[0x300] * o (v_mul ; v_mad sin fusionar)
+//      ruido = image_sample(T# camara+0xa00, S# lista[5]+0xb0, uvf).x ; v_cmp_gt ruido, t -> descarta
+//  2 TRAMADO DE LOD (bb2e200a, 5595b3bc; sin interruptor):
+//      e = |columna 0 de la instancia| (r0.x, r1.x, r2.x) ; ruido = image_sample(mismos T#/S#, (e*u)*2, (e*v)*2).x
+//      v_cmp_ge ruido, umbral -> descarta (umbral = bufer de lista PS[2]+0x20, elemento de la instancia, dword camara[0x6ac])
+//  3 RECORTE ALFA (b8807462: T# lista[3]+0x280, umbral [3]+0x54 ; 8b353840: T# [3]+0x140, umbral [3]+0x34; S# lista[5]+0x170):
+//      a = image_sample(T#, S#, uv).x ; v_cmp_ge umbral, a -> descarta
+// Las muestras van todas arriba (en el PS original el exec vuelve al de cuadricula entera antes de cada image_sample: las
+// derivadas son las de los cuatro pixeles) y el descarte al final, como s_andn2 + exp ... vm.
+layout(location = 0) in vec3 rel;
+layout(location = 1) in vec2 uv;
+
+layout(std140, set = 0, binding = 0) uniform Camera {
+	vec4 c[114]; // (0x720 bytes)
+} camera;
+layout(set = 0, binding = 1) uniform sampler2D ruido; // (T# camara+0xa00, S# lista[5]+0xb0)
+layout(set = 0, binding = 2) uniform sampler2D alfa;  // (recorte: su T# y S# lista[5]+0x170; sin recorte, el ruido)
+
+layout(push_constant) uniform Draw {
+	vec4 r0;
+	vec4 r1;
+	vec4 r2;
+	vec4 pad;
+	vec4 f0; // fundido: lo, hi, centro x, centro y
+	vec4 f1; // centro z, s (escala de la UV), o (por camara[0x300]), umbral del LOD
+	vec4 f2; // escala del LOD (|columna 0|), umbral alfa, flags (bits), -
+} draw;
+
+float C(int byte_offset) {
+	int i = byte_offset >> 2;
+	return camera.c[i >> 2][i & 3];
+}
+
+void main() {
+	const uint flags = floatBitsToUint(draw.f2.z);
+	bool mata = false;
+	// 1 fundido
+	precise float wx = C(0x2d0) + rel.x;
+	precise float wy = C(0x2d4) + rel.y;
+	precise float wz = C(0x2d8) + rel.z;
+	precise float o  = C(0x300) * draw.f1.z;
+	precise float ux = draw.f1.y * uv.x;
+	ux = ux + o;
+	precise float uy = draw.f1.y * uv.y;
+	uy = uy + o;
+	const float n1 = texture(ruido, vec2(ux, uy)).x;
+	// 2 LOD
+	precise float lx = draw.f2.x * uv.x;
+	lx = lx * 2.0;
+	precise float ly = draw.f2.x * uv.y;
+	ly = ly * 2.0;
+	const float n2 = texture(ruido, vec2(lx, ly)).x;
+	// 3 alfa
+	const float a = texture(alfa, uv).x;
+	if ((flags & 1u) != 0u) {
+		precise float dx = wx - draw.f0.z;
+		precise float dy = wy - draw.f0.w;
+		precise float dz = wz - draw.f1.x;
+		precise float d2 = dx * dx;
+		precise float e1 = dy * dy;
+		d2 = d2 + e1;
+		precise float e2 = dz * dz;
+		d2 = d2 + e2;
+		precise float d  = sqrt(d2);
+		precise float r  = 1.0 / (draw.f0.y - draw.f0.x);
+		precise float dl = d - draw.f0.x;
+		precise float t  = r * dl;
+		mata = mata || n1 > t;
+	}
+	if ((flags & 2u) != 0u) mata = mata || n2 >= draw.f1.w;
+	if ((flags & 4u) != 0u) mata = mata || draw.f2.y >= a;
+	if (mata) discard;
+}

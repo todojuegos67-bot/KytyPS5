@@ -19,6 +19,8 @@
 #include "gpu_blit_shaders/gpu_ds_sombras_skin_spv.h"
 #include "gpu_blit_shaders/gpu_ds_sombras_cmp_spv.h"
 #include "gpu_blit_shaders/gpu_rn_sombras_spv.h" // (RENDER-NATIVO: los VS instanciados reales de las sombras)
+#include "gpu_blit_shaders/gpu_rn_sombras_uv_spv.h" // (RENDER-NATIVO F2c: el VS con mundo - camara y UV para el PS)
+#include "gpu_blit_shaders/gpu_rn_sombras_ps_spv.h" // (RENDER-NATIVO F2c: los PS que descartan: fundido, LOD, alfa)
 
 namespace Libs::Graphics {
 namespace {
@@ -1929,8 +1931,101 @@ struct RnsState {
 	uint64_t ok_run[4] {}, sustituidas[4] {}, rech[4] {};
 	const char* why[4] {};
 	std::chrono::steady_clock::time_point next_report {};
+	// (F2c) gpu_rn_sombras_uv.vert + gpu_rn_sombras_ps.frag
+	vk::DescriptorSetLayout frag_set = nullptr;
+	vk::PipelineLayout      frag_layout = nullptr;
+	vk::Pipeline            frag_pipeline = nullptr;
+	uint64_t tex_ok = 0, tex_mal = 0, tex_cambiada = 0, tex_transit = 0;
 };
 RnsState g_rns;
+
+// (F2c) El pipeline de los PS que descartan: el mismo estado que el de DsNat (profundidad dinamica, sin color) con el VS
+// de la UV y el PS; su layout: UBO de camara (VS+FS) + ruido + alfa (combined image sampler, empujados), 112 bytes de
+// empuje (VS+FS: filas 64 + parametros del PS 48); posicion en el enlace 0 (12 B) y UV en el 1 (vec2 float, 8 B). Si
+// falla, sin el (esos draws se omiten).
+void RnsInitFrag(GraphicContext& g, vk::Format format) {
+	auto& R = g_rns;
+	const std::array<vk::DescriptorSetLayoutBinding, 3> bindings {
+	    vk::DescriptorSetLayoutBinding {0, vk::DescriptorType::eUniformBuffer, 1,
+	                                    vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, nullptr},
+	    vk::DescriptorSetLayoutBinding {1, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment, nullptr},
+	    vk::DescriptorSetLayoutBinding {2, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment, nullptr}};
+	vk::DescriptorSetLayoutCreateInfo set {};
+	set.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+	set.bindingCount = static_cast<uint32_t>(bindings.size());
+	set.pBindings    = bindings.data();
+	if (g.device.createDescriptorSetLayout(&set, nullptr, &R.frag_set) != vk::Result::eSuccess) return;
+	const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, 112};
+	vk::PipelineLayoutCreateInfo layout {};
+	layout.setLayoutCount         = 1;
+	layout.pSetLayouts            = &R.frag_set;
+	layout.pushConstantRangeCount = 1;
+	layout.pPushConstantRanges    = &push;
+	if (g.device.createPipelineLayout(&layout, nullptr, &R.frag_layout) != vk::Result::eSuccess) return;
+	const vk::ShaderModule vs = DsNatModule(g, GPU_RN_SOMBRAS_UV_SPV, std::size(GPU_RN_SOMBRAS_UV_SPV));
+	const vk::ShaderModule fs = DsNatModule(g, GPU_RN_SOMBRAS_PS_SPV, std::size(GPU_RN_SOMBRAS_PS_SPV));
+	if (vs && fs) {
+		std::array<vk::PipelineShaderStageCreateInfo, 2> stages {};
+		stages[0].stage  = vk::ShaderStageFlagBits::eVertex;
+		stages[0].module = vs;
+		stages[0].pName  = "main";
+		stages[1].stage  = vk::ShaderStageFlagBits::eFragment;
+		stages[1].module = fs;
+		stages[1].pName  = "main";
+		const std::array vbind {vk::VertexInputBindingDescription {0, 12, vk::VertexInputRate::eVertex},
+		                        vk::VertexInputBindingDescription {1, 8, vk::VertexInputRate::eVertex}};
+		const std::array vattr {vk::VertexInputAttributeDescription {0, 0, vk::Format::eR32G32B32Sfloat, 0},
+		                        vk::VertexInputAttributeDescription {1, 1, vk::Format::eR32G32Sfloat, 0}};
+		vk::PipelineVertexInputStateCreateInfo vertex_input {};
+		vertex_input.vertexBindingDescriptionCount   = static_cast<uint32_t>(vbind.size());
+		vertex_input.pVertexBindingDescriptions      = vbind.data();
+		vertex_input.vertexAttributeDescriptionCount = static_cast<uint32_t>(vattr.size());
+		vertex_input.pVertexAttributeDescriptions    = vattr.data();
+		vk::PipelineInputAssemblyStateCreateInfo input_assembly {};
+		input_assembly.topology = vk::PrimitiveTopology::eTriangleList;
+		vk::PipelineViewportStateCreateInfo viewport {};
+		viewport.viewportCount = 1;
+		viewport.scissorCount  = 1;
+		vk::PipelineRasterizationStateCreateInfo rasterization {};
+		rasterization.polygonMode = vk::PolygonMode::eFill;
+		rasterization.lineWidth   = 1.0f;
+		vk::PipelineMultisampleStateCreateInfo multisample {};
+		multisample.rasterizationSamples = vk::SampleCountFlagBits::e1;
+		vk::PipelineDepthStencilStateCreateInfo depth {};
+		vk::PipelineColorBlendStateCreateInfo   color_blend {};
+		const std::array dynamic_states {vk::DynamicState::eViewport,         vk::DynamicState::eScissor,
+		                                 vk::DynamicState::eDepthBias,        vk::DynamicState::eDepthBiasEnable,
+		                                 vk::DynamicState::eDepthTestEnable,  vk::DynamicState::eDepthWriteEnable,
+		                                 vk::DynamicState::eDepthCompareOp,   vk::DynamicState::eCullMode,
+		                                 vk::DynamicState::eFrontFace};
+		vk::PipelineDynamicStateCreateInfo dynamic {};
+		dynamic.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
+		dynamic.pDynamicStates    = dynamic_states.data();
+		vk::PipelineRenderingCreateInfo rendering {};
+		rendering.depthAttachmentFormat = format;
+		vk::GraphicsPipelineCreateInfo create {};
+		create.pNext               = &rendering;
+		create.stageCount          = static_cast<uint32_t>(stages.size());
+		create.pStages             = stages.data();
+		create.pVertexInputState   = &vertex_input;
+		create.pInputAssemblyState = &input_assembly;
+		create.pViewportState      = &viewport;
+		create.pRasterizationState = &rasterization;
+		create.pMultisampleState   = &multisample;
+		create.pDepthStencilState  = &depth;
+		create.pColorBlendState    = &color_blend;
+		create.pDynamicState       = &dynamic;
+		create.layout              = R.frag_layout;
+		if (g.device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &R.frag_pipeline) != vk::Result::eSuccess)
+			R.frag_pipeline = nullptr;
+	}
+	if (vs) g.device.destroyShaderModule(vs, nullptr);
+	if (fs) g.device.destroyShaderModule(fs, nullptr);
+	if (!R.frag_pipeline) return;
+	auto& V = RnSombras::g_vk;
+	V.layout_frag.store(reinterpret_cast<uint64_t>(static_cast<VkPipelineLayout>(R.frag_layout)), std::memory_order_relaxed);
+	V.pipeline_frag.store(reinterpret_cast<uint64_t>(static_cast<VkPipeline>(R.frag_pipeline)), std::memory_order_release);
+}
 
 bool RnsInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
 	auto& R = g_rns;
@@ -1948,6 +2043,7 @@ bool RnsInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
 	R.extent = extent;
 	R.ready  = true;
 	R.broken = false;
+	RnsInitFrag(g, format); // (F2c; sin el, los draws con PS que descarta se omiten)
 	auto& V  = RnSombras::g_vk;
 	V.pipeline.store(reinterpret_cast<uint64_t>(static_cast<VkPipeline>(g_ds_nat.draw_pipeline)), std::memory_order_relaxed);
 	V.layout.store(reinterpret_cast<uint64_t>(static_cast<VkPipelineLayout>(g_ds_nat.draw_layout)), std::memory_order_relaxed);
@@ -1956,8 +2052,9 @@ bool RnsInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
 		V.a_view[c].store(reinterpret_cast<uint64_t>(static_cast<VkImageView>(R.a[c].view)), std::memory_order_relaxed);
 	V.ancho.store(extent.width, std::memory_order_relaxed);
 	V.alto.store(extent.height, std::memory_order_release);
-	std::printf("[rn-sombras] listo: %ux%u, formato %d, 4 cascadas (A nativa + B copia del emulador)\n", extent.width,
-	            extent.height, static_cast<int>(format));
+	std::printf("[rn-sombras] listo: %ux%u, formato %d, 4 cascadas (A nativa + B copia del emulador); PS que descartan "
+	            "(fundido/LOD/alfa, gpu_rn_sombras_ps.frag): %s\n",
+	            extent.width, extent.height, static_cast<int>(format), R.frag_pipeline ? "SI" : "NO (esos draws se omiten)");
 	std::fflush(stdout);
 	return true;
 }
@@ -2000,7 +2097,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            "(ERROR) %llu px, emulado mas cerca (cobertura que falta) %llu px, error max %g | validada %s | "
 		            "SUSTITUIDAS %llu (tramos asociados %llu, rechazadas aqui %llu%s%s) | descartadas %llu: sin_malla %llu "
 		            "sin_estado_dinamico %llu sin_vulkan %llu sin_camara %llu sin_lista %llu | mallas subidas al anillo %llu "
-		            "(%.1f MB)\n",
+		            "(%.1f MB) | F2c draws con PS que descarta %llu, omitidos sin textura %llu, sin UV legible %llu; texturas "
+		            "resueltas %llu, no resolubles %llu, cambiadas al ejecutar %llu, pasadas a lectura %llu\n",
 		            c, v(RnSombras::CInstancias), v(RnSombras::CGrabadas),
 		            v(RnSombras::CGrabadas) ? double(v(RnSombras::CGrabNs)) / 1e6 / double(v(RnSombras::CGrabadas)) : 0.0,
 		            v(RnSombras::CDraws), v(RnSombras::COmitidos), static_cast<unsigned long long>(R.compared[c]),
@@ -2011,17 +2109,105 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            static_cast<unsigned long long>(R.rech[c]), R.why[c] != nullptr ? ", ultimo motivo: " : "",
 		            R.why[c] != nullptr ? R.why[c] : "", v(RnSombras::CDescartadas), v(RnSombras::CSinMalla),
 		            v(RnSombras::CSinDyn), v(RnSombras::CSinVk), v(RnSombras::CSinCamara), v(RnSombras::CSinLista),
-		            v(RnSombras::CSubidas), double(v(RnSombras::CSubidaBytes)) / 1e6);
+		            v(RnSombras::CSubidas), double(v(RnSombras::CSubidaBytes)) / 1e6, v(RnSombras::CFrag),
+		            v(RnSombras::CSinTextura), v(RnSombras::CSinUv), static_cast<unsigned long long>(R.tex_ok),
+		            static_cast<unsigned long long>(R.tex_mal), static_cast<unsigned long long>(R.tex_cambiada),
+		            static_cast<unsigned long long>(R.tex_transit));
 	}
 	std::fflush(stdout);
 }
 } // namespace
 
+// (F2c) Resuelve las texturas pedidas (RnSombras::g_tex, estado 1) y, con `usadas`, comprueba que las de esa lista dan la
+// misma vista y muestreador que se grabaron y las pasa a lectura (Transit) en el primario, antes del secundario. Como
+// DsNatAlfaProbe (ALFA-a): ResolveTexture + FindTexture + SamplerCache, con los cerrojos de un draw.
+bool RenderExecutor::RnSombrasTexturas(CommandBuffer& buffer, const uint64_t* usadas) {
+	auto& R = g_rns;
+	m_context.GetCommandScheduler().PopPendingOperations();
+	Envio1::NoteDispatch();
+	std::optional<Envio1::Scope> envio1_lock(std::in_place, Envio1::Lock);
+	RenderLockGuard              lock(m_context.GetMutex());
+	envio1_lock.reset();
+	buffer.EndRendering();
+	buffer.InvalidateGraphicsState();
+	auto&                               cache = m_context.GetTextureCache();
+	ShaderRecompiler::IR::ImageResource res {};
+	res.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+	res.numeric_class  = Prospero::TextureNumericClass::Float;
+	res.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	res.read           = true;
+	res.source         = 0xA1FA0001u; // (clave propia en la cache de ResolveTexture)
+	const auto resolver = [&](const RnSombras::Tex& e, uint64_t& vista, uint64_t& mu, ImageSubresourceRange* range,
+	                          ImageId* id) -> bool {
+		ShaderTextureResource t {};
+		std::memcpy(t.fields, e.t, sizeof(t.fields));
+		if (t.IsNull()) return false;
+		ShaderRecompiler::IR::DescriptorValue v {};
+		for (uint32_t j = 0; j < 8; ++j) v.dwords[j] = e.t[j];
+		v.dword_count = 8;
+		TextureBinding b = ResolveTexture(res, v);
+		if (!b.image_id || b.desc.info.data.Empty() || b.desc.info.data.address != t.Base40()) return false;
+		if (cache.GetImage(b.image_id).info.IsDepth()) return false; // (una de profundidad necesitaria otro layout)
+		const vk::ImageView view = cache.FindTexture(b.image_id, b.desc);
+		if (!view) return false;
+		ShaderSamplerResource smp {};
+		std::memcpy(smp.fields, e.s, sizeof(smp.fields));
+		smp.fields[0] &= ~(0x7u << 12u); // (sin comparacion de profundidad, como NativeSampler)
+		const vk::Sampler sampler = m_context.GetSamplerCache().GetSampler(smp);
+		if (!sampler) return false;
+		vista = reinterpret_cast<uint64_t>(static_cast<VkImageView>(view));
+		mu    = reinterpret_cast<uint64_t>(static_cast<VkSampler>(sampler));
+		if (range != nullptr) {
+			const auto& vi = b.desc.view_info;
+			*range         = ImageSubresourceRange {vi.base_level, vi.level_count, vi.base_layer, vi.layer_count};
+		}
+		if (id != nullptr) *id = b.image_id;
+		return true;
+	};
+	if (RnSombras::g_tex_pedidas.exchange(0, std::memory_order_acq_rel) != 0) {
+		for (auto& e: RnSombras::g_tex) {
+			if (e.clave.load(std::memory_order_acquire) < 2 || e.estado.load(std::memory_order_acquire) != 1) continue;
+			uint64_t vista = 0, mu = 0;
+			const bool ok = resolver(e, vista, mu, nullptr, nullptr);
+			e.vista.store(vista, std::memory_order_relaxed);
+			e.muestreador.store(mu, std::memory_order_relaxed);
+			e.estado.store(ok ? 2u : 3u, std::memory_order_release);
+			++(ok ? R.tex_ok : R.tex_mal);
+		}
+	}
+	if (usadas == nullptr) return true;
+	for (uint32_t i = 0; i < RnSombras::TexN; ++i) {
+		if ((usadas[i >> 6u] >> (i & 63u) & 1u) == 0) continue;
+		auto& e = RnSombras::g_tex[i];
+		if (e.estado.load(std::memory_order_acquire) != 2) return false;
+		uint64_t              vista = 0, mu = 0;
+		ImageSubresourceRange range {};
+		ImageId               id {};
+		if (!resolver(e, vista, mu, &range, &id)) {
+			e.estado.store(3, std::memory_order_release);
+			++R.tex_mal;
+			return false;
+		}
+		if (vista != e.vista.load(std::memory_order_relaxed) || mu != e.muestreador.load(std::memory_order_relaxed)) {
+			// (la imagen se rehizo o la cache eligio otra vista: la lista grabada ya no vale; la nueva queda para las siguientes)
+			e.vista.store(vista, std::memory_order_relaxed);
+			e.muestreador.store(mu, std::memory_order_release);
+			++R.tex_cambiada;
+			return false;
+		}
+		cache.GetImage(id).Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead, range,
+		                           buffer.Handle());
+		++R.tex_transit;
+	}
+	return true;
+}
+
 // Antes de ejecutar la lista del punto / tramo de `packet`. false: no se puede ahora (la lista se descarta y el PM4 se
 // traduce como siempre).
 bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packet) {
 	uint32_t c = 0, tipo = 0, draws = 0;
-	if (!RnSombras::Mirar(packet, false, &c, &tipo, &draws)) return true; // (no es nuestro: otro pase)
+	uint64_t tex[4] {};
+	if (!RnSombras::Mirar(packet, false, &c, &tipo, &draws, tex)) return true; // (no es nuestro: otro pase)
 	auto& R = g_rns;
 	c &= 3u;
 	const auto no = [&](const char* why) {
@@ -2031,6 +2217,17 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 		R.why[c] = why;
 		return false;
 	};
+	// (F2c) Texturas: las pedidas por el hilo del juego se resuelven aqui (en cualquier punto); las que usa ESTA lista se
+	// vuelven a resolver (la vista tiene que ser la grabada) y pasan a lectura antes de ejecutarla.
+	const bool usa_tex = draws != 0 && tipo != RnSombras::TInicio && (tex[0] | tex[1] | tex[2] | tex[3]) != 0;
+	if (usa_tex || RnSombras::g_tex_pedidas.load(std::memory_order_acquire) != 0) {
+		if (buffer.IsInvalid() || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active() ||
+		    SkipShader::g_any.load(std::memory_order_relaxed)) {
+			if (usa_tex) return no("texturas: no se pueden resolver ahora (especulacion, captura o buffer)");
+		} else if (!RnSombrasTexturas(buffer, usa_tex ? tex : nullptr)) {
+			return no("una textura de la lista cambio o ya no se puede resolver");
+		}
+	}
 	const auto& regs = buffer.GetRegisters();
 	if (tipo == RnSombras::TFin) {
 		// (la imagen de la cascada: la del ultimo draw de profundidad, si es la de los registros)
