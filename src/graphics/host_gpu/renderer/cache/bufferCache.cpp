@@ -40,6 +40,8 @@
 #include "local/arena-dueno.h" // (ARENA-DUENO: KYTY_ARENA_DUENO=1, medidor)
 #include "loader/demonsSoulsMemMap.h" // (FRAME-NATIVO2 v3: the arenas' addresses at run time)
 #include "local/sin-copia.h" // (SIN-COPIA: KYTY_SIN_COPIA)
+#include "local/rb-compartida.h" // (rb-compartida: KYTY_RB_COMPARTIDA)
+#include "local/local-platform.h"
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "vulkan-recording.h"
 #endif
@@ -220,6 +222,10 @@ struct BufferCache::GuestReadback {
 	Buffer* download = nullptr;
 	std::atomic<bool> copying {false};
 	std::atomic<bool> copied {false};
+	// (rb-compartida) Quien copia: su hilo, su fase (RbCompartida::Fase) y lo que duro cada una, para quien comparte.
+	std::atomic<uint32_t> copier_tid {0};
+	std::atomic<uint32_t> fase {0};
+	std::atomic<uint64_t> fases_us[RbCompartida::Fases] {};
 	// Detach protocol: the reader claims the copy (Pending -> Copying) after the GPU
 	// finished; the GPU thread may detach a request whose copy has not started
 	// (Pending -> Detached). A detached copy never writes the backing: its pages stay
@@ -771,11 +777,60 @@ void BufferCache::VerifyReadback(uint64_t address, const uint8_t* fast, const ui
 	}
 }
 
+// (rb-compartida) The GPU work a readback's bytes wait for: the copy engine's value (and the priority operations of its
+// producer) or the graphics tick. `copier`: the copier notes each wait (false: a sharer, KYTY_RB_COMPARTIDA).
+void BufferCache::WaitGuestReadbackGpu(GuestReadback& request, bool copier) {
+	const auto fase = [&](uint32_t f, int64_t t0) {
+		if (!copier) return;
+		const uint64_t us = static_cast<uint64_t>(std::max<int64_t>(0, RbCompartida::AhoraNs() - t0) / 1000);
+		request.fases_us[f].store(us, std::memory_order_relaxed);
+		RbCompartida::NotaFase(f, us);
+	};
+	int64_t t0 = RbCompartida::AhoraNs();
+	if (request.queue_value != 0) {
+		if (copier) request.fase.store(RbCompartida::FCola, std::memory_order_release);
+		m_readback_queue->Wait(request.queue_value);
+		fase(RbCompartida::FCola, t0);
+		t0 = RbCompartida::AhoraNs();
+		if (copier) request.fase.store(RbCompartida::FPrioridad, std::memory_order_release);
+		m_scheduler.WaitPriorityOperations(request.producer_tick);
+		fase(RbCompartida::FPrioridad, t0);
+	} else {
+		if (copier) request.fase.store(RbCompartida::FTick, std::memory_order_release);
+		m_scheduler.GetMasterSemaphore().Wait(request.tick);
+		fase(RbCompartida::FTick, t0);
+		t0 = RbCompartida::AhoraNs();
+		if (copier) request.fase.store(RbCompartida::FPrioridad, std::memory_order_release);
+		m_scheduler.WaitPriorityOperations(request.tick);
+		fase(RbCompartida::FPrioridad, t0);
+	}
+	if (request.verify != nullptr) {
+		m_scheduler.GetMasterSemaphore().Wait(request.tick);
+		m_scheduler.WaitPriorityOperations(request.tick);
+	}
+}
+
 void BufferCache::CopyGuestReadback(const std::shared_ptr<GuestReadback>& request) {
 	if (request->copying.exchange(true, std::memory_order_acq_rel)) {
-		while (!request->copied.load(std::memory_order_acquire)) request->copied.wait(false);
+		// (rb-compartida) Another thread claimed the copy. Before: wait for that thread, however long it takes to get
+		// to it. KYTY_RB_COMPARTIDA=1: wait for the same GPU work here and copy if the copy has not begun (the CAS
+		// below); `copied` is set only once the bytes are in (by whoever copied), so the return means the same.
+		const int64_t  w0       = RbCompartida::AhoraNs();
+		const uint32_t fase_ini = request->fase.load(std::memory_order_acquire);
+		if (!request->copied.load(std::memory_order_acquire)) {
+			if (RbCompartida::On()) {
+				WaitGuestReadbackGpu(*request, false);
+				if (CopyGuestReadbackClaimed(*request)) RbCompartida::g_c.robadas.fetch_add(1, std::memory_order_relaxed);
+			}
+			while (!request->copied.load(std::memory_order_acquire)) request->copied.wait(false);
+			uint64_t fases[RbCompartida::Fases] {};
+			for (uint32_t f = 0; f < RbCompartida::Fases; ++f) fases[f] = request->fases_us[f].load(std::memory_order_relaxed);
+			RbCompartida::NotaCompartida(static_cast<uint64_t>(std::max<int64_t>(0, RbCompartida::AhoraNs() - w0) / 1000),
+			                             request->copier_tid.load(std::memory_order_relaxed), fase_ini, fases);
+		}
 		return;
 	}
+	request->copier_tid.store(LocalPlatform::ThreadId(), std::memory_order_relaxed);
 	const bool     medir = FaltasReciclado::t_medir; // (sync3, KYTY_TECHO: the fault's wait vs copy)
 	const uint64_t w0    = medir ? __rdtsc() : 0;
 	struct CopyClock {
@@ -789,20 +844,30 @@ void BufferCache::CopyGuestReadback(const std::shared_ptr<GuestReadback>& reques
 			FaltasReciclado::g_rb_n.fetch_add(1, std::memory_order_relaxed);
 		}
 	} copy_clock {medir, w0};
-	if (request->queue_value != 0) {
-		m_readback_queue->Wait(request->queue_value);
-		m_scheduler.WaitPriorityOperations(request->producer_tick);
-	} else {
-		m_scheduler.GetMasterSemaphore().Wait(request->tick);
-		m_scheduler.WaitPriorityOperations(request->tick);
-	}
-	if (request->verify != nullptr) {
-		m_scheduler.GetMasterSemaphore().Wait(request->tick);
-		m_scheduler.WaitPriorityOperations(request->tick);
-	}
-	uint32_t pending = GuestReadback::Pending;
+	WaitGuestReadbackGpu(*request, true);
 	if (medir) copy_clock.c0 = __rdtsc();
-	if (request->state.compare_exchange_strong(pending, GuestReadback::Copying, std::memory_order_acq_rel)) {
+	CopyGuestReadbackClaimed(*request);
+	RbCompartida::g_c.copias.fetch_add(1, std::memory_order_relaxed);
+	RbCompartida::MaybeReport();
+}
+
+// (rb-compartida) The copy itself, by the thread that wins Pending -> Copying (the copier, or with KYTY_RB_COMPARTIDA a
+// sharer that got there first). The winner sets `copied` once the bytes are in; a loser leaves it to the winner (the
+// copy under way) or sets it itself if the request was detached (nothing to copy, as before). True: this thread copied.
+bool BufferCache::CopyGuestReadbackClaimed(GuestReadback& request_ref) {
+	auto* const request = &request_ref;
+	uint32_t    pending = GuestReadback::Pending;
+	if (!request->state.compare_exchange_strong(pending, GuestReadback::Copying, std::memory_order_acq_rel)) {
+		if (pending == GuestReadback::Detached) {
+			request->copied.store(true, std::memory_order_release);
+			request->copied.notify_all();
+		}
+		while (!request->copied.load(std::memory_order_acquire)) request->copied.wait(false);
+		return false;
+	}
+	const int64_t e0 = RbCompartida::AhoraNs();
+	request->fase.store(RbCompartida::FEscribe, std::memory_order_release);
+	{
 		request->download->Invalidate(0, request->packed_size);
 		if (request->verify != nullptr) {
 			request->verify->Invalidate(0, request->packed_size);
@@ -829,8 +894,13 @@ void BufferCache::CopyGuestReadback(const std::shared_ptr<GuestReadback>& reques
 			i = next;
 		}
 	}
+	const uint64_t escribir_us = static_cast<uint64_t>(std::max<int64_t>(0, RbCompartida::AhoraNs() - e0) / 1000);
+	request->fases_us[RbCompartida::FEscribe].store(escribir_us, std::memory_order_relaxed);
+	RbCompartida::NotaFase(RbCompartida::FEscribe, escribir_us);
+	request->fase.store(RbCompartida::FHecha, std::memory_order_release);
 	request->copied.store(true, std::memory_order_release);
 	request->copied.notify_all();
+	return true;
 }
 
 void BufferCache::DrainGuestReadback(uint64_t address, uint64_t size, bool gpu_read_only, bool gpu_write) {

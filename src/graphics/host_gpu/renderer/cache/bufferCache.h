@@ -520,6 +520,8 @@ private:
 	std::shared_ptr<GuestReadback> BeginGuestReadback(uint64_t address, uint64_t size,
 	                                                  bool* completed = nullptr);
 	void CopyGuestReadback(const std::shared_ptr<GuestReadback>& request);
+	void WaitGuestReadbackGpu(GuestReadback& request, bool copier); // (rb-compartida)
+	bool CopyGuestReadbackClaimed(GuestReadback& request);          // (rb-compartida)
 	void FinishGuestReadback(size_t slot, bool detach = false);
 	static constexpr size_t GuestReadbackSlots = 32;
 	std::array<std::shared_ptr<GuestReadback>, GuestReadbackSlots> m_guest_readbacks {};
