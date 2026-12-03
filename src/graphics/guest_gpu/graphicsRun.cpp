@@ -1584,11 +1584,21 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 		// (paso 2b) La etiqueta del XPR (un 1 de 64 bits) con culls nativos pendientes: la escribe el grupo de hilos detras de
 		// los bits; el hilo de render no espera. Solo sin la sombra de etiquetas del procesador (WatchPolled / NativeAllOn,
 		// que la anotan para los WAIT_REG_MEM) ni el aplazamiento de etiq-lote; si no, se espera como antes.
-		if (!write_one_address && dw_num == 2 && src[0] == 1 && src[1] == 0 && !t_etiq_write && !PageManager::WatchPolled() &&
-		    !Libs::Graphics::GpuResourceManager::NativeAllOn() && g_deferred_labels.count.load(std::memory_order_acquire) == 0 &&
-		    !E1Pending() && !ParQueues::On() && kyty_local_speculate_mode.load(std::memory_order_relaxed) == 0 &&
-		    CullNativo::AplazarEtiqueta(reinterpret_cast<uint64_t>(dst), 1u))
-			return;
+		// (paso 2c) La sombra de etiquetas (WatchPolled / NativeAllOn) ya no lo impide: el grupo de hilos anota la etiqueta en
+		// ella al escribirla (g_nota_etiqueta, ProcessorLabels::Note tiene su cerrojo). Cada otra razon, contada.
+		int no = -1;
+		if (write_one_address || dw_num != 2 || src[0] != 1 || src[1] != 0) no = CullNativo::ENoForma;
+		else if (t_etiq_write) no = CullNativo::ENoEtiqLote;
+		else if (g_deferred_labels.count.load(std::memory_order_acquire) != 0) no = CullNativo::ENoDiferidas;
+		else if (E1Pending()) no = CullNativo::ENoE1;
+		else if (ParQueues::On()) no = CullNativo::ENoParColas;
+		else if (kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0) no = CullNativo::ENoEspec;
+		if (CullNativo::g_nota_etiqueta == nullptr)
+			CullNativo::g_nota_etiqueta = [](uint64_t at, uint64_t valor) {
+				if (PageManager::WatchPolled() || Libs::Graphics::GpuResourceManager::NativeAllOn()) g_processor_labels.Note(at, &valor, 8);
+			};
+		if (no < 0 && CullNativo::AplazarEtiqueta(reinterpret_cast<uint64_t>(dst), 1u)) return;
+		CullNativo::NotaEtiqNo(no);
 		CullNativo::AntesDeEtiqueta();
 	}
 	LiveTrace::Event(LiveTrace::LabelWrite, reinterpret_cast<uint64_t>(dst),
@@ -5565,7 +5575,7 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
                                         uint32_t event_index, uint32_t event_write_source,
                                         void* dst_gpu_addr, T value, uint32_t interrupt_selector,
                                         uint32_t interrupt_context_id) {
-	if (!m_state_only && Spec::Current() == nullptr) CullNativo::AntesDeEtiqueta(); // (paso 2)
+	if (!m_state_only && Spec::Current() == nullptr) CullNativo::AntesDeEtiqueta(true); // (paso 2: fin de pipe, contado)
 	static_assert(sizeof(T) == sizeof(uint32_t) || sizeof(T) == sizeof(uint64_t));
 
 	CheckBuffer();

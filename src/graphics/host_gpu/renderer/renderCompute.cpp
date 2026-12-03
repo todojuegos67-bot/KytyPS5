@@ -1034,6 +1034,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	// GPU (solo con entradas que la GPU no escribio), para compararlo con el de la GPU cuando el juego lo lee.
 	if (CullNativo::Verificar() && Spec::Current() != nullptr) CullNativo::NotaSpec(sh_ctx.GetCs().cs_regs.data_addr); // (v9)
 	if (CullNativo::Verificar() && Spec::Current() == nullptr) {
+		const int64_t   cn_t0 = CullNativo::AhoraNs(); // (paso 2c) coste del gancho en el hilo de render, por ventana
 		const auto&     cr = sh_ctx.GetCs();
 		const uint32_t* sg = cr.cs_user_sgpr.value;
 		if (CullNativo::EsCull(cr.cs_regs.data_addr)) {
@@ -1063,11 +1064,14 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		                         [](uint64_t at, uint64_t bytes) {
 			                         // Bytes de la GPU guardados o metiendose ahi (put-in): solo la comprobacion de entrada (modo 2,
 			                         // sitio 2 = bits del XPR, local/raiz.h SettleChunkBits).
+			                         // (paso 2c) Sin ReadFaults: una pagina vigilada por bytes de la GPU VECINOS no impide escribir los
+			                         // nuestros (la lectura de vuelta es por bytes; se comprueba despues: intactas / PISADAS).
 			                         namespace Mem = Libs::LibKernel::Memory;
-			                         return Mem::ReadFaults(at, bytes) ||
-			                                (Mem::RaizSettleRange(at, bytes, 2u, 2) & (Mem::RaizSettleBusy | Mem::RaizSettlePending)) != 0;
-		                         }))
+			                         return (Mem::RaizSettleRange(at, bytes, 2u, 2) & (Mem::RaizSettleBusy | Mem::RaizSettlePending)) != 0;
+		                         })) {
+			CullNativo::NotaHook(static_cast<uint64_t>(CullNativo::AhoraNs() - cn_t0));
 			return;
+		}
 		uint64_t                 v_addr = 0, v_hash = 0;
 		std::array<uint32_t, 14> v_sg {};
 		if (CullNativo::TomarVolcado(&v_addr, &v_hash, &v_sg)) {
@@ -1106,6 +1110,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			lineas("A instancia 0 (64 B)", bytes(a, 64));
 			std::fflush(stdout);
 		}
+		if (CullNativo::EsCull(cr.cs_regs.data_addr) || CullNativo::EsCasc(cr.cs_regs.data_addr))
+			CullNativo::NotaHook(static_cast<uint64_t>(CullNativo::AhoraNs() - cn_t0));
 	}
 	// (w11, KYTY_NATIVO_VGEO) (w20) Every compute dispatch tries the table way FIRST, before the normal path's prologue
 	// (traces, census and counter scopes, Envio1, SkipShader paint, the null/valid shader checks): the normal path did the
