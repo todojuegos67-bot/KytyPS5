@@ -1731,10 +1731,22 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 	{
 		std::shared_lock lock(g_estado_sm);
 		const auto it = g_bloques.find(reg.Base());
-		if (it == g_bloques.end() || it->second.actualizaciones < kCaliente || (!s8_cpu && it->second.par != s8v.Base())) {
-			NotaFrio(reg.Base(), s8v.Base(), it == g_bloques.end() ? nullptr : &it->second);
+		// (paso 3f) Ghidra 0xa20750: pasa objeto+0x48/+0x70/+0xe8/+0x98/+0xc0 como el cull principal; el CS 8a7314e3c98ff22e
+		// lee el u16 +6 de s8 (pc 0x9c) = la mitad alta del LOD anterior del PAR (objeto+0x70). Ese par puede ser de otro LOD
+		// que el del registro (log 20261203-223048: TODO el FRIO restante era de aqui): su LOD duenno, caliente.
+		const Bloque* bp = nullptr;
+		if (it != g_bloques.end() && !s8_cpu) {
+			if (it->second.par == s8v.Base()) bp = &it->second;
+			else if (const auto ip = g_reg_de_par.find(s8v.Base()); ip != g_reg_de_par.end())
+				if (const auto ib = g_bloques.find(ip->second); ib != g_bloques.end() && ib->second.par == s8v.Base()) bp = &ib->second;
+		}
+		if (it == g_bloques.end() || it->second.actualizaciones < kCaliente ||
+		    (!s8_cpu && (bp == nullptr || bp->actualizaciones < kCaliente))) {
+			NotaFrio(reg.Base(), s8v.Base(), it == g_bloques.end() ? nullptr : &it->second, it != g_bloques.end() && !s8_cpu && bp == nullptr,
+			         bp, bp == nullptr ? 0 : g_reg_de_par.count(s8v.Base()) ? g_reg_de_par.at(s8v.Base()) : reg.Base());
 			return no(NFrio);
 		}
+		if (!s8_cpu && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
 	}
 	ArrancarGrupo(escribir, crudo);
 	g_nat.nativos.fetch_add(1, std::memory_order_relaxed);
@@ -1791,7 +1803,9 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 	Fase(FTrozos);
 	{
 		const float h = HizObjeto(t[1].Base()); // (paso 2g)
-		if (h < 0.0f && HizCpuUsable() == nullptr) return no(NHizDesc); // (paso 3e) con HiZ en la CPU decide ella
+		// (paso 3f) Vuelve el rechazo SIEMPRE: en 3e (log 20261203-223048) dejarlos pasar con la HiZ de la CPU dio una PISADA
+		// (salidas 0x200c92000/0x200c27180/0x200c94390) y el grupo de hilos de 270 a 710 ms por 5 s.
+		if (h < 0.0f) return no(NHizDesc);
 		if (h > HizMax() && HizCpuUsable() == nullptr) return no(NHizMucho); // (hiz-cpu: con HiZ en la CPU, nativo)
 	}
 	// Las salidas: sin bytes de la GPU (si no, la escritura de la CPU chocaria con lo que la GPU posee ahi).
