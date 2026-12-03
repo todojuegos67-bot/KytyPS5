@@ -1081,11 +1081,16 @@ inline void NotaAsentado(uint64_t bits_at, bool lectura, uint64_t us) noexcept {
 enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NGrandes, NN };
 inline const char* const kMotNat[NN] = {"ruta B vista", "forma", "tabla", "CB", "trozos escritos por la GPU", "salidas con bytes de la GPU (o put-in)",
                                         "LOD frio/desconocido", "LOD del hilo aparte atrasado", "muestra de verificacion", "trozos de mas de 8 MiB"};
+// (paso 2f) Pagina vigilada por la GPU (Memory::ReadFaults), puesto por renderCompute.cpp.
+inline bool (*g_vigilada)(uint64_t at, uint64_t n) = nullptr;
+// (paso 2f) Una salida PISADA (lo escrito por la CPU cambio antes de que el juego lo leyera) apaga el modo nativo para
+// toda la partida: todo vuelve al camino de la GPU.
+inline std::atomic<bool> g_pisado {false};
 struct Nat {
 	std::atomic<uint64_t> nativos {0}, rech[NN] {}, calc_ns {0}, espera_ns {0}, espera_max_ns {0}, escritos {0}, escritos_lentos {0},
 	    fallo_escritura {0}, tibios_tarde {0}, aplazadas {0}, fallo_etiqueta {0}, etiq_ns {0}, asent_nativo_saltado {0},
 	    asent_nativo_vigilado {0}, casc_nativos {0}, casc_gpu {0}, lod_espera_ns {0}, lod_tarde {0}, intactos {0}, pisados {0},
-	    etiq_no[8] {}, etiq_eop_espera {0}, hook_ns[2] {}, hook_n[2] {}, fase_ns[8] {}, pag_cache {0}, pag_comprobadas {0};
+	    etiq_no[8] {}, etiq_eop_espera {0}, hook_ns[2] {}, hook_n[2] {}, fase_ns[8] {}, pag_cache {0}, pag_comprobadas {0}, pag_vigiladas {0};
 	std::vector<std::pair<uint64_t, uint64_t>> etiquetas; // (paso 2b) aplazadas: (direccion, valor), bajo m
 	int64_t                                    etiq_t0 = 0; // (paso 2d) cuando se aplazo la primera pendiente (bajo m)
 	std::atomic<uint64_t>                      etiq_lat_ns {0}, etiq_lat_max {0}, eop_pendientes {0};
@@ -1137,6 +1142,10 @@ inline void ComprobarNativa(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego)
 	if (n == 0 || !leer_juego(at, g.data(), n)) return;
 	const bool igual = std::memcmp(g.data(), esc.data(), n) == 0;
 	(igual ? g_nat.intactos : g_nat.pisados).fetch_add(1, std::memory_order_relaxed);
+	if (!igual && !g_pisado.exchange(true)) {
+		std::printf("[cull-nativo-ab] salida PISADA: modo nativo APAGADO para toda la partida (todo a la GPU como siempre)\n");
+		std::fflush(stdout);
+	}
 	if (!igual) {
 		static std::atomic<int> avisos {0};
 		if (avisos.fetch_add(1) < 10) {
@@ -1324,6 +1333,13 @@ inline void InvalidarPaginas(uint64_t at, uint64_t n) noexcept {
 }
 template <typename Limpio, typename Ocupada>
 inline bool SalidaLista(uint64_t at, uint64_t n, Limpio&& limpio, Ocupada&& ocupada) {
+	// (paso 2f) Log 20261203-205912-171: 14 salidas PISADAS (paginas enteras, 0x200c12000...) al permitir paginas vigiladas
+	// por bytes vecinos de la GPU: la lectura de vuelta / put-in de esa pagina trajo bytes viejos encima de los de la CPU.
+	// Vuelve la regla de v2b: nunca en una pagina vigilada (se mira SIEMPRE, tambien con la cache: es barato).
+	if (g_vigilada != nullptr && g_vigilada(at, n)) {
+		g_nat.pag_vigiladas.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
 	const int64_t ahora = AhoraNs();
 	bool          todas = true;
 	for (uint64_t p = at >> 12u; p <= (at + n - 1u) >> 12u && todas; ++p) {
@@ -1516,7 +1532,7 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 	if (!Verificar()) return false;
 	const bool casc = EsCasc(data_addr);
 	if (!casc && !EsCull(data_addr)) return false;
-	const bool hecho = VentanaNativa() &&
+	const bool hecho = VentanaNativa() && !g_pisado.load(std::memory_order_relaxed) &&
 	                   (casc ? ConsumirCascada(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio)
 	                         : ConsumirPrincipal(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio));
 	if (!hecho)
@@ -1559,9 +1575,11 @@ inline void InformeAb(double fot_total) {
 	               esc = x(g_nat.escritos), escl = x(g_nat.escritos_lentos), fe = x(g_nat.fallo_escritura), tt = x(g_nat.tibios_tarde),
 	               apl = x(g_nat.aplazadas), fet = x(g_nat.fallo_etiqueta), ens2 = x(g_nat.etiq_ns), sal = x(g_nat.asent_nativo_saltado),
 	               vig = x(g_nat.asent_nativo_vigilado);
-	std::printf("[cull-nativo-ab] cascadas nativas %llu, a la GPU %llu | salidas: por la cache de paginas %llu, comprobadas %llu\n",
+	std::printf("[cull-nativo-ab] cascadas nativas %llu, a la GPU %llu | salidas: por la cache de paginas %llu, comprobadas %llu, en pagina "
+	            "vigilada (a la GPU) %llu%s\n",
 	            static_cast<unsigned long long>(x(g_nat.casc_nativos)), static_cast<unsigned long long>(x(g_nat.casc_gpu)),
-	            static_cast<unsigned long long>(x(g_nat.pag_cache)), static_cast<unsigned long long>(x(g_nat.pag_comprobadas)));
+	            static_cast<unsigned long long>(x(g_nat.pag_cache)), static_cast<unsigned long long>(x(g_nat.pag_comprobadas)),
+	            static_cast<unsigned long long>(x(g_nat.pag_vigiladas)), g_pisado.load() ? " | APAGADO por una salida PISADA" : "");
 	{
 		std::string et, fa;
 		for (int i = 0; i < 8; ++i)
