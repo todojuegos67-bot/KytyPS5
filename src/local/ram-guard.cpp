@@ -10,6 +10,7 @@
 #include "soft-release.h"
 #include "texture-offload.h" // (ram16: the native offload's numbers for the "[ram16]" line)
 #include "vram-store.h"      // (mem1 etapa 2: KYTY_MEM1_STAGE2)
+#include "sin-copia.h"       // (SIN-COPIA: KYTY_SIN_COPIA)
 
 #include <algorithm>
 #include <atomic>
@@ -361,6 +362,19 @@ static void StartMem1();      // (mem1, below: the heap passes and the VirtualMe
 void ApplyLowRamDefaults() {
 	static std::once_flag once;
 	std::call_once(once, [] {
+		// (SIN-COPIA) KYTY_SIN_COPIA=1 (local/sin-copia.h): las arenas RT solo en la VRAM (KYTY_RT_NATIVO=1, sin vigilancia
+		// de paginas) y su copia en la RAM del juego soltada por el hilo Kyty.SinCopia (KYTY_GPUNAT_RT_RAM=1). Antes de que
+		// nadie lea esos interruptores.
+		if (SinCopia::On()) {
+			std::string sc;
+			SetDefault("KYTY_RT_NATIVO", "1", &sc);
+			SetDefault("KYTY_GPUNAT_RT_RAM", "1", &sc);
+			std::printf("[sin-copia] ENCENDIDO (KYTY_SIN_COPIA=1%s%s): RT/profundidad de RTSharedAllocator y RTPersistAllocator "
+			            "(Ghidra 0x91c680 / 0x915990: arenas solo de la GPU) solo en la VRAM, su RAM del juego soltada por el hilo "
+			            "Kyty.SinCopia (prioridad minima, nunca en el hilo de render); linea [sin-copia] cada 5 s\n",
+			            sc.empty() ? "" : ", ", sc.c_str());
+			std::fflush(stdout);
+		}
 		// (mem1) KYTY_MEM1=1 (mem1.h): implies KYTY_RAM16=1 (the native offload's window hook stamps VirtualMemo, the
 		// "[ram16]" thread prints "[mem1]") and sets the upload ring to 128 MiB unless KYTY_STAGING_RING_MB is set.
 		std::string mem1_set;

@@ -38,6 +38,7 @@ std::atomic<uint64_t>& H1TexVmBytes() { // (H1, KYTY_H1_TEX_VM) bytes tomados po
 }
 } // namespace
 #include "buf-nativo.h" // (BUF-NATIVO)
+#include "sin-copia.h" // (SIN-COPIA: KYTY_SIN_COPIA)
 #include "async-upload.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "kernel/pthread.h"
@@ -6041,6 +6042,11 @@ void TextureCache::DownloadImageData(Image& image, Buffer& destination, uint64_t
 		EXIT("TextureCache: invalid image download plan\n");
 	}
 	destination.written_serial = m_scheduler.CommandSerial();
+	// (SIN-COPIA) Una descarga de una imagen de las arenas RT escribira su RAM del juego: el hilo SinCopia no la suelta.
+	if (SinCopia::On() && !image.info.data.Empty() &&
+	    (Loader::DemonsSoulsMemMap::RtArenaOf(image.info.data.address, image.info.data.address + 1) != 0 ||
+	     Loader::DemonsSoulsMemMap::RtArenaOf(image.info.data.End() - 1, image.info.data.End()) != 0))
+		SinCopia::BumpEpoch(image.info.data.address & ~uint64_t {0xfff}, (image.info.data.End() + 0xfffu) & ~uint64_t {0xfff});
 	if (plan.depth_target) {
 		if (destination_size != image.info.data.size) {
 			EXIT("TextureCache: partial depth image download is unsupported\n");
@@ -9468,7 +9474,60 @@ void TextureCache::RunGarbageCollector() {
 	// (GPUNAT-RT) RT de las arenas solo en VRAM: su copia en la RAM del juego fuera (ver namespace GpuNatRt).
 	if (GpuNatRt::On()) {
 		GpuNatRt::Frame();
-		if (tick % 60 == 30 && LibKernel::Memory::NativeMemoryEnabled()) {
+		if (SinCopia::On()) {
+			// (SIN-COPIA, local/sin-copia.h) Cada 120 flips: aqui solo se recogen los rangos seguros (sin MEM_RESET ni
+			// VirtualProtect en este hilo); el hilo Kyty.SinCopia suelta las paginas que esten en RAM.
+			if (tick % 120 == 60 && LibKernel::Memory::NativeMemoryEnabled()) {
+				const auto     t0     = std::chrono::steady_clock::now();
+				const uint64_t epoch0 = SinCopia::Get().epoch.load(std::memory_order_acquire);
+				struct R {
+					uint64_t b, e;
+					bool     ok;
+				};
+				std::vector<R> all;
+				m_slot_images.ForEach([&](ImageId /*id*/, const Image& image) {
+					if (!image.registered || image.info.data.Empty()) return;
+					// Solo las RT-nativas (arenas, Ghidra 0x91c680) cuya verdad es la VRAM: escritas por la GPU.
+					const bool ok = !image.IsSparse() && image.backing.image != nullptr && image.IsGpuModified() && RtNativo::Es(image);
+					all.push_back({image.info.data.address, image.info.data.End(), ok});
+				});
+				// Las no aptas, ordenadas, con el maximo de fin acumulado: una apta con cualquier no apta encima no se toca.
+				std::vector<std::pair<uint64_t, uint64_t>> otras;
+				for (const auto& c: all)
+					if (!c.ok) otras.emplace_back(c.b, c.e);
+				std::sort(otras.begin(), otras.end());
+				std::vector<uint64_t> fin_max(otras.size());
+				for (size_t i = 0; i < otras.size(); i++) fin_max[i] = std::max(otras[i].second, i != 0 ? fin_max[i - 1] : 0);
+				std::vector<std::pair<uint64_t, uint64_t>> rangos;
+				uint64_t                                   imagenes = 0, saltadas = 0;
+				for (const auto& c: all) {
+					if (!c.ok) continue;
+					const uint64_t b = (c.b + 0xfffu) & ~uint64_t {0xfff}, e = c.e & ~uint64_t {0xfff};
+					if (e <= b) continue;
+					const auto it  = std::lower_bound(otras.begin(), otras.end(), std::pair<uint64_t, uint64_t> {e, 0});
+					bool       seg = it == otras.begin() || fin_max[static_cast<size_t>(it - otras.begin()) - 1] <= b;
+					seg = seg && !HasPendingDownload(b, e - b) && !TextureOffload::Overlaps(b, e - b) && !(TexNativa::On() && TexNativa::AnyOwned(b, e));
+					if (seg && m_buffer_cache.IsRegionRegistered(b, e - b))
+						seg = !m_buffer_cache.HasGpuDirtyBytes(b, e - b) && !m_buffer_cache.IsRegionCpuModified(b, e - b);
+					if (!seg) {
+						saltadas++;
+						continue;
+					}
+					imagenes++;
+					rangos.emplace_back(b, e);
+				}
+				// (RTShared aliasa RT dentro del fotograma: rangos solapados se juntan)
+				std::sort(rangos.begin(), rangos.end());
+				std::vector<std::pair<uint64_t, uint64_t>> juntos;
+				for (const auto& r: rangos) {
+					if (!juntos.empty() && r.first <= juntos.back().second) juntos.back().second = std::max(juntos.back().second, r.second);
+					else juntos.push_back(r);
+				}
+				const auto us = static_cast<uint64_t>(
+				    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+				SinCopia::Publish(std::move(juntos), epoch0, imagenes, saltadas, us);
+			}
+		} else if (tick % 60 == 30 && LibKernel::Memory::NativeMemoryEnabled()) {
 			const auto t0 = std::chrono::steady_clock::now();
 			struct R {
 				uint64_t b, e, serial;
