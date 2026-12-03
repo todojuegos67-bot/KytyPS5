@@ -1,0 +1,119 @@
+#pragma once
+// (par-render) KYTY_PAR_RENDER=N (apagado por defecto): la cola grafica (DCB, cola 0) se traduce en N hilos, una DCB (o un
+// trozo de una DCB grande) por hilo, cada hilo con su VkCommandPool y sus command buffers, y el hilo de render las envia en
+// el orden del juego. Es el traductor por DCB que ya existe (KYTY_SPECULATE=4, speculation.h, docs/PARALLEL-TRANSLATION.md
+// §8-10): pasada de estado en orden (el estado de registros con el que empieza cada DCB es EXACTO, no adivinado),
+// trabajadores con sus propios ejecutores y grabadores, envio en orden con sus subidas / BDA / estado de imagenes delante
+// (Speculation::Before) y sus efectos detras (After). Lo que un trabajador no puede hacer lo hace el hilo de render en su
+// orden. Este interruptor lo hace usable y MEDIBLE sobre la compilacion de hoy:
+//   - KYTY_PAR_RENDER=N  -> KYTY_SPECULATE=4 con N trabajadores (1..8).
+//   - KYTY_PAR_RENDER_AB=1 dentro de una ventana de KYTY_CONVAR_AB: solo las DCB que el juego envia en esas ventanas van a
+//     los trabajadores. En las demas, con ninguna DCB en vuelo, el hilo de render traduce como sin KYTY_PAR_RENDER: los
+//     atajos que el modo 4 apaga para todo el proceso (etiquetas aplazadas, etiq-lote, marcadores Port2, limpiezas
+//     nativas y copias lineales de Demon's Souls) y el registro de efectos vuelven a ir (Armed() falso).
+// Seguridad del cambio de ventana: la ventana echada (B = se empuja) y si el trozo que se traduce va armado se deciden
+// JUNTAS bajo el m_queue_mutex de GuestGpu al sacar cada trozo de la cola (Latch), y Enqueue empuja bajo ese mismo
+// cerrojo solo con la ventana echada en B. Un trozo sin armar empieza solo con la ventana en A y nada en vuelo, y durante
+// el no se puede empujar nada: ningun trabajador traduce a la vez que un trozo sin armar. Con algo en vuelo, todo va
+// armado (como en el modo 4 de siempre) hasta su Done.
+// Sin KYTY_PAR_RENDER ni KYTY_SPECULATE: una carga de un static por gancho, como antes.
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "local/ab-interruptores.h"
+
+extern "C" {
+extern volatile std::atomic_uint32_t kyty_local_speculate_mode; // (misma linkage C que speculation.h)
+}
+
+namespace ParRender {
+
+// Trabajadores pedidos (0: apagado). Leido una vez.
+[[nodiscard]] inline uint32_t Workers() {
+	static const uint32_t n = [] {
+		const char* v = std::getenv("KYTY_PAR_RENDER");
+		if (v == nullptr || *v == '\0') return 0u;
+		const long k = std::strtol(v, nullptr, 10);
+		return k <= 0 ? 0u : k > 8 ? 8u : static_cast<uint32_t>(k);
+	}();
+	return n;
+}
+
+// KYTY_CONVAR_AB nombra KYTY_PAR_RENDER_AB: el A/B por ventanas esta puesto.
+[[nodiscard]] inline bool AbConfigured() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CONVAR_AB");
+		return v != nullptr && std::strstr(v, "KYTY_PAR_RENDER_AB") != nullptr;
+	}();
+	return on;
+}
+
+// DCB empujadas a los trabajadores y aun sin Done del hilo de render (Speculation::Push / Done, bajo su m_mutex).
+inline std::atomic<int64_t> g_inflight {0};
+// Para el informe: DCB graficas de la cola 0 que el juego envio, y cuantas fueron a los trabajadores.
+inline std::atomic<uint64_t> g_enq_graphics {0};
+inline std::atomic<uint64_t> g_push_graphics {0};
+// (A/B) La ventana echada por el hilo de render (B = se empuja) y si su trozo actual va armado (ver arriba).
+inline std::atomic<bool> g_latch_b {false};
+inline std::atomic<bool> g_armed {true}; // (antes del primer Latch: armado, lo prudente)
+
+[[nodiscard]] inline bool ModeOn() { return kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0; }
+
+// Los atajos y el registro de efectos que el modo 4 apaga van apagados (true) solo en los trozos armados. Sin el A/B,
+// igual que antes: con KYTY_SPECULATE encendido, siempre.
+[[nodiscard]] inline bool Armed() {
+	if (!ModeOn()) return false;
+	if (!AbConfigured()) return true;
+	return g_armed.load(std::memory_order_relaxed);
+}
+
+// Hilo de render, bajo m_queue_mutex, al sacar el trozo que va a traducir.
+inline void Latch() {
+	if (!ModeOn() || !AbConfigured()) return;
+	static std::atomic<int>* slot = nullptr;
+	const bool b = AbInterruptores::Cached(slot, "KYTY_PAR_RENDER_AB") != 0;
+	g_latch_b.store(b, std::memory_order_relaxed);
+	g_armed.store(b || g_inflight.load(std::memory_order_acquire) > 0, std::memory_order_relaxed);
+}
+
+// GuestGpu::Enqueue (hilo del juego, bajo m_queue_mutex): esta DCB va a los trabajadores. Sin el A/B: siempre (como el
+// modo 4 de siempre).
+[[nodiscard]] inline bool PushNow() {
+	if (!AbConfigured()) return true;
+	return g_latch_b.load(std::memory_order_relaxed);
+}
+
+// Al arrancar el hilo de render, antes de crear la traduccion paralela: KYTY_PAR_RENDER=N pone el modo 4 con N hilos.
+// `blocked`: algo que no puede ir con ella (KYTY_PAR_QUEUES, KYTY_TEJ, KYTY_ENVIO2/3): se queda apagado y lo dice.
+inline void Apply(volatile std::atomic_uint32_t& mode, volatile std::atomic_uint32_t& threads, const char* blocked) {
+	const uint32_t n = Workers();
+	if (n == 0) return;
+	if (blocked != nullptr) {
+		std::printf("[par-render] KYTY_PAR_RENDER=%u APAGADO: no va con %s\n", n, blocked);
+		std::fflush(stdout);
+		return;
+	}
+	mode.store(4, std::memory_order_relaxed);
+	threads.store(n, std::memory_order_relaxed);
+	std::printf("[par-render] KYTY_PAR_RENDER=%u: la cola grafica se traduce en %u hilos (una DCB o trozo por hilo, cada "
+	            "uno con su VkCommandPool) y el render la envia en el orden del juego%s\n",
+	            n, n,
+	            AbConfigured() ? "; A/B: solo en las ventanas de KYTY_CONVAR_AB con KYTY_PAR_RENDER_AB=1 (las demas: "
+	                             "traduccion normal, con todos sus atajos)"
+	                           : " (siempre)");
+	std::fflush(stdout);
+}
+
+// Para el informe de la traduccion paralela: parte de las DCB graficas que fueron a los trabajadores desde la ultima vez
+// (1 sin A/B). Las cifras "por fotograma" del informe se dividen por ella: por fotograma de ventana B.
+[[nodiscard]] inline double TakePushedShare() {
+	const double e = static_cast<double>(g_enq_graphics.exchange(0, std::memory_order_relaxed));
+	const double p = static_cast<double>(g_push_graphics.exchange(0, std::memory_order_relaxed));
+	if (!AbConfigured()) return 1.0;
+	return e > 0 ? p / e : 0.0;
+}
+
+} // namespace ParRender

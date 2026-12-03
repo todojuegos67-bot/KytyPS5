@@ -1,4 +1,5 @@
 #include "local/medir-lotes.h" // (medir-lotes, KYTY_MEDIR_LOTES)
+#include "local/par-render.h" // (par-render, KYTY_PAR_RENDER)
 #include "local/tej-lag.h" // (tej-sinmutex)
 #include "local/retardo-ab.h" // (causa-juego)
 #include "local/perfil-juego.h" // (perfil-juego2)
@@ -909,7 +910,7 @@ DeferredLabels g_deferred_labels;
 
 static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* src, uint32_t size) {
 	if (size == 0 || size > 8 || Spec::t_record != nullptr || Spec::Current() != nullptr || ParQueues::On() ||
-	    kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0 || !GuestGpu::IsGpuThread() ||
+	    ParRender::Armed() || !GuestGpu::IsGpuThread() || // (par-render: con KYTY_SPECULATE, solo si puede haber trabajadores)
 	    CommandScheduler::ThreadRecorder() != nullptr || !scheduler.Active())
 		return false;
 	uint64_t value = 0;
@@ -1080,7 +1081,7 @@ static bool EtiqLoteWriteData(const uint32_t* packet, uint32_t remaining_dw, boo
 	// store for a game write): the same as without native memory, which this was built for. Poll / sweep modes stay out.
 	EtiqLote::Cuenta motivo = EtiqLote::Cuentas;
 	if (state_only || speculating || Spec::t_record != nullptr || Spec::Current() != nullptr ||
-	    kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0)
+	    ParRender::Armed()) // (par-render: con KYTY_SPECULATE, solo si puede haber trabajadores)
 		motivo = EtiqLote::RechEspec;
 	else if (ParQueues::On())
 		motivo = EtiqLote::RechParQ;
@@ -1322,13 +1323,22 @@ void GuestGpu::Enqueue(Submission submission) {
 	// (serie1) KYTY_SERIE1: when the game queued it (the culling's: its passes wait for its label from about now).
 	if (Serie1::Mode() != 0 || Cola1::On()) submission.enqueue_ns = Serie1::NowNs(); // (cola1 tambien)
 	// (KYTY_SPECULATE=4: the graphics queue's, translated ahead from now on.)
-	if (auto* ahead = m_ahead.load(std::memory_order_acquire); ahead != nullptr && submission.queue_id == 0)
+	// (par-render: with KYTY_PAR_RENDER_AB only while the render thread has a B window latched, ParRender::PushNow; the
+	// counters say which share of the graphics ones went, for the report.)
+	if (submission.queue_id == 0 && submission.type == SubmissionType::Graphics && ParRender::ModeOn())
+		ParRender::g_enq_graphics.fetch_add(1, std::memory_order_relaxed);
+	if (auto* ahead = m_ahead.load(std::memory_order_acquire);
+	    ahead != nullptr && submission.queue_id == 0 && ParRender::PushNow()) {
+		submission.par_pushed = true;
+		if (submission.type == SubmissionType::Graphics)
+			ParRender::g_push_graphics.fetch_add(1, std::memory_order_relaxed);
 		ahead->Push({submission.serial, submission.commands, submission.reset_processor,
 		             submission.type == SubmissionType::FlipPreparation || submission.type == SubmissionType::FrameBoundary
 		                 ? Speculation::Job::Kind::Flip
 		             : submission.type == SubmissionType::Graphics && submission.constant_commands.empty()
 		                 ? Speculation::Job::Kind::Graphics
 		                 : Speculation::Job::Kind::Other});
+	}
 	// (tej, KYTY_TEJ F1) La sombra recibe una copia de cada envio de la cola 0 (sus ordenes copiadas aqui).
 	if (submission.queue_id == 0 && Tej::Mode() != 0)
 		Tej::OnEnqueue(submission.queue_id, submission.serial,
@@ -1412,6 +1422,12 @@ void GuestGpu::ThreadRun(void* data) {
 	P7::ApplyAtGpuStart();
 	// (spec5: with KYTY_NATIVE_MEMORY too - what each write-watch sweep finds CPU-written is logged for the speculation's
 	// commits, Spec::NoteHostWrite in GpuResourceManager::InvalidateCpuWrittenPages, and checked there.)
+	// (par-render) KYTY_PAR_RENDER=N: KYTY_SPECULATE=4 with N workers, unless something that cannot go with it is on.
+	ParRender::Apply(kyty_local_speculate_mode, kyty_local_speculate_threads,
+	                 ParQueues::On()      ? "KYTY_PAR_QUEUES"
+	                 : Tej::Mode() != 0    ? "KYTY_TEJ"
+	                 : Envio2::Mode() != 0 ? "KYTY_ENVIO2/3"
+	                                       : nullptr);
 	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4) {
 		gpu->m_speculation = std::make_unique<Speculation>(gpu->m_renderer);
 		gpu->m_ahead.store(gpu->m_speculation.get(), std::memory_order_release);
@@ -1580,6 +1596,7 @@ void GuestGpu::ThreadRun(void* data) {
 				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
 				gpu->m_processing = true;
 				has_submission    = true;
+				ParRender::Latch(); // (par-render: the A/B window and whether this slice is armed, under the queue mutex)
 				LiveControl::g_render_idle_since.store(0, std::memory_order_relaxed);
 			}
 		}
@@ -1932,8 +1949,10 @@ bool GuestGpu::Process(Submission& submission) {
 	// CPU-written in the speculation's effects log - the first slice's below, the waits' and flips' inside the
 	// EffectsScope -, and each commit checks its clean reads, its images and its buffers against it: a stop, translated
 	// the normal way, never stale data.)
+	// (par-render: in mode 4 only what was pushed; the rest the normal way, as without it.)
 	const bool speculate = submission.type == SubmissionType::Graphics && submission.queue_id == 0 &&
-	                       kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0;
+	                       kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0 &&
+	                       (kyty_local_speculate_mode.load(std::memory_order_relaxed) != 4 || submission.par_pushed);
 	if (speculate && !m_speculation) m_speculation = std::make_unique<Speculation>(m_renderer);
 	// (What the translation does a speculation not committed yet must see.)
 	struct EffectsScope {
@@ -1942,7 +1961,7 @@ bool GuestGpu::Process(Submission& submission) {
 		}
 		~EffectsScope() { Spec::t_effects = nullptr; }
 		KYTY_CLASS_NO_COPY(EffectsScope);
-	} effects_scope {m_speculation ? m_speculation.get()
+	} effects_scope {m_speculation && ParRender::Armed() ? m_speculation.get() // (par-render: not in a slice not armed)
 	                 : m_acb_spec && m_acb_spec->Pending() ? m_acb_spec.get() // (envio2: one handed or blocked)
 	                                                        : nullptr};
 	// (tej, KYTY_TEJ F1) Una DCB de la cola 0: el hilo de render compara en el primer draw de cada paquete de la sombra.
@@ -2980,7 +2999,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			CensoPm4::Retag(CensoPm4::KNopHook); // (r0)
 			const bool can_apply = spec == nullptr && !m_state_only && m_stop_at == nullptr && m_chunk_every == 0 &&
 			                       g_gpu_state != nullptr && GuestGpu::IsGpuThread() &&
-			                       kyty_local_speculate_mode.load(std::memory_order_relaxed) == 0 &&
+			                       !ParRender::Armed() && // (par-render)
 			                       !GraphicsRunDebugDumpEnabled() && !Render1::On() && Port1::Mode() == 0 &&
 			                       !FrameCapture::Active() && !XprCapture::Enabled();
 			cursor.offset_dw += Port2Marker(packet, remaining_dw, can_apply);
@@ -3053,7 +3072,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			CensoPm4::Retag(CensoPm4::KNopHook); // (r0)
 			uint32_t advance = DsNativoPase::PacketDwords;
 			if (spec == nullptr && !m_state_only && m_stop_at == nullptr && m_chunk_every == 0 && g_gpu_state != nullptr &&
-			    GuestGpu::IsGpuThread() && kyty_local_speculate_mode.load(std::memory_order_relaxed) == 0 &&
+			    GuestGpu::IsGpuThread() && !ParRender::Armed() && // (par-render)
 			    DsNativoPase::IsSealed(packet, remaining_dw)) {
 				CheckBuffer();
 				if (m_renderer.GetComputeRenderExecutor().DsNativeClear(CurrentBuffer(), packet + DsNativoPase::TSharpWord)) {
@@ -3084,7 +3103,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			CensoPm4::Retag(CensoPm4::KNopCopy); // (r0)
 			uint32_t advance = DsLinearCopyHook::PacketDwords;
 			if (spec == nullptr && !m_state_only && m_stop_at == nullptr && m_chunk_every == 0 && g_gpu_state != nullptr &&
-			    GuestGpu::IsGpuThread() && kyty_local_speculate_mode.load(std::memory_order_relaxed) == 0 &&
+			    GuestGpu::IsGpuThread() && !ParRender::Armed() && // (par-render)
 			    DsLinearCopyHook::IsSealed(packet, remaining_dw)) {
 				const auto     dst    = DsLinearCopyHook::Address(packet, DsLinearCopyHook::DstWord);
 				const auto     src    = DsLinearCopyHook::Address(packet, DsLinearCopyHook::SrcWord);
