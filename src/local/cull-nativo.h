@@ -55,7 +55,6 @@
 #include <vector>
 
 #include "local/ab-interruptores.h"
-#include "local/cull-hiz.h" // (hiz-cpu) KYTY_CULL_HIZ_CPU
 #include "local/local-platform.h" // (paso 2d: hilos de fondo)
 
 namespace CullNativo {
@@ -249,12 +248,37 @@ inline bool Hiz(const float* m, float a0, float a1, float a2, float a3, float b0
 //   - 4 image_sample_l en (xmin,ymax), (xmin,ymin), (xmax,ymax), (xmax,ymin) de ese mip; visible si zmax > min de las 4
 //     (V_MIN3 + V_CMP_GT, 0x874..0x884): profundidad invertida (1 = cerca), la HiZ guarda lo mas lejano.
 // Version CONSERVADORA (la HiZ de la CPU es la del fotograma N-1): el rectangulo es la union del proyectado con la matriz
-// de N (CB) y con la de N-1 (HizCpu::vp_prev, con la que se hizo esa HiZ), ampliado 1 texel por lado en el mip elegido, y
+// de N (CB) y con la de N-1 (HizCpu::vista_proy, con la que se hizo esa HiZ), ampliado 1 texel por lado en el mip elegido, y
 // se toma el MINIMO de TODOS los texeles que cubre (no solo 4 muestras); zmax es el mayor de las dos proyecciones; se
 // descarta solo si zmax * (1 + margen) < ese minimo (margen KYTY_CULL_HIZ_CPU_MARGEN %, 5 por defecto). Cualquier NaN,
 // W <= 0, tamanos distintos o matriz de N-1 vacia -> visible (como sin HiZ).
 // Red: con la verificacion (muestra comparada con la GPU), a la primera FALTA en un trozo que quito la HiZ de la CPU se
 // apaga para el resto de la partida (todo vuelve a la GPU con su HiZ).
+// Interfaz para el test conservador (otro modulo): la ultima HiZ copiada, sin tileado, en floats por nivel, con la
+// matriz de vista-proyeccion (filas X, Y, Z, W en UV de la HiZ, la del CB del cull, +288) del fotograma en que se pidio.
+// El puntero de CullHiz_Obtener() vale al menos hasta 3 copias despues (anillo de 4); nullptr si aun no hay.
+struct HizCpu {
+	uint32_t           ancho = 0, alto = 0, mips = 0;
+	const float*       nivel[16] {};
+	uint32_t           ancho_mip[16] {}, alto_mip[16] {}, fila[16] {}; // fila = floats por fila del nivel
+	float              vista_proy[16] {};
+	uint64_t           numero = 0, address = 0;
+	std::vector<float> datos;
+};
+struct HizCaptura {
+	std::mutex                         m;
+	std::array<std::shared_ptr<HizCpu>, 4> anillo {};
+	std::atomic<const HizCpu*>         actual {nullptr};
+	std::array<float, 16>              vp_pedido {};
+	uint64_t                           copias = 0;
+	int64_t                            ultimo_pedido = 0;
+	int                                volcados = 0, culls_volcados = 0;
+	FILE*                              f_culls = nullptr;
+	FILE*                              f_bits  = nullptr;
+	std::atomic<uint64_t>              pedidas {0}, recogidas {0}, rechazadas {0};
+};
+inline HizCaptura& g_hizc = *new HizCaptura;
+[[nodiscard]] inline const HizCpu* CullHiz_Obtener() noexcept { return g_hizc.actual.load(std::memory_order_acquire); }
 inline std::atomic<bool>     g_hiz_cpu_off {false};
 inline std::atomic<uint64_t> g_hiz_cpu_quitados {0}, g_hiz_cpu_probados {0}, g_hiz_cpu_faltan {0};
 inline std::atomic<int>*     g_slot_hiz_cpu = nullptr;
@@ -276,9 +300,9 @@ inline std::atomic<int>*     g_slot_hiz_cpu = nullptr;
 [[nodiscard]] inline const HizCpu* HizCpuUsable() noexcept {
 	if (!HizCpuActivo()) return nullptr;
 	const HizCpu* h = CullHiz_Obtener();
-	if (h == nullptr || h->ancho == 0 || h->alto == 0 || h->mips == 0 || h->mips > 16 || h->mip[0] == nullptr) return nullptr;
+	if (h == nullptr || h->ancho == 0 || h->alto == 0 || h->mips == 0 || h->mips > 16 || h->nivel[0] == nullptr) return nullptr;
 	bool vp = false;
-	for (float f: h->vp_prev) vp = vp || f != 0.0f;
+	for (float f: h->vista_proy) vp = vp || f != 0.0f;
 	return vp ? h : nullptr;
 }
 [[nodiscard]] inline float HizCpuMargen() noexcept {
@@ -311,13 +335,13 @@ inline bool Ocluido(const HizCpu& h, const float* m, float cb_w, float cb_h, flo
 	if (cb_w != static_cast<float>(h.ancho) || cb_h != static_cast<float>(h.alto)) return false; // (CB +272/+276 son floats: v_mul_f32)
 	float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f, zmax = -1e30f;
 	if (!Rect(m, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, x0, y0, x1, y1, zmax)) return false;
-	if (!Rect(h.vp_prev, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, x0, y0, x1, y1, zmax)) return false;
+	if (!Rect(h.vista_proy, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, x0, y0, x1, y1, zmax)) return false;
 	x0 = std::clamp(x0, 0.0f, 1.0f), x1 = std::clamp(x1, 0.0f, 1.0f), y0 = std::clamp(y0, 0.0f, 1.0f), y1 = std::clamp(y1, 0.0f, 1.0f);
 	const float lado = std::max((x1 - x0) * static_cast<float>(h.ancho), (y1 - y0) * static_cast<float>(h.alto));
 	uint32_t    k    = lado > 1.0f ? static_cast<uint32_t>(std::ceil(std::log2(lado))) : 0u;
 	for (;; ++k) {
-		if (k >= h.mips || h.mip[k] == nullptr) return false;
-		const int64_t wk = std::max<int64_t>(1, h.ancho >> k), hk = std::max<int64_t>(1, h.alto >> k);
+		if (k >= h.mips || h.nivel[k] == nullptr || h.ancho_mip[k] == 0 || h.alto_mip[k] == 0) return false;
+		const int64_t wk = h.ancho_mip[k], hk = h.alto_mip[k], fk = h.fila[k] != 0 ? h.fila[k] : h.ancho_mip[k];
 		const int64_t i0 = std::max<int64_t>(0, static_cast<int64_t>(std::floor(x0 * static_cast<float>(wk))) - 1);
 		const int64_t i1 = std::min<int64_t>(wk - 1, static_cast<int64_t>(std::floor(x1 * static_cast<float>(wk))) + 1);
 		const int64_t j0 = std::max<int64_t>(0, static_cast<int64_t>(std::floor(y0 * static_cast<float>(hk))) - 1);
@@ -326,7 +350,7 @@ inline bool Ocluido(const HizCpu& h, const float* m, float cb_w, float cb_h, flo
 		float mn = 1e30f;
 		for (int64_t j = j0; j <= j1; ++j)
 			for (int64_t i = i0; i <= i1; ++i) {
-				const float v = h.mip[k][j * wk + i];
+				const float v = h.nivel[k][j * fk + i];
 				if (std::isnan(v)) return false;
 				mn = std::min(mn, v);
 			}
@@ -1711,31 +1735,6 @@ inline std::atomic<int>* g_slot_hiz = nullptr;
 	static const bool siempre = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ"); return v != nullptr && v[0] == '1'; }();
 	return siempre || AbInterruptores::Cached(g_slot_hiz, "KYTY_CULL_NATIVO_HIZ_AB") != 0;
 }
-// Interfaz para el test conservador (otro modulo): la ultima HiZ copiada, sin tileado, en floats por nivel, con la
-// matriz de vista-proyeccion (filas X, Y, Z, W en UV de la HiZ, la del CB del cull, +288) del fotograma en que se pidio.
-// El puntero de CullHiz_Obtener() vale al menos hasta 3 copias despues (anillo de 4); nullptr si aun no hay.
-struct HizCpu {
-	uint32_t           ancho = 0, alto = 0, mips = 0;
-	const float*       nivel[16] {};
-	uint32_t           ancho_mip[16] {}, alto_mip[16] {}, fila[16] {}; // fila = floats por fila del nivel
-	float              vista_proy[16] {};
-	uint64_t           numero = 0, address = 0;
-	std::vector<float> datos;
-};
-struct HizCaptura {
-	std::mutex                         m;
-	std::array<std::shared_ptr<HizCpu>, 4> anillo {};
-	std::atomic<const HizCpu*>         actual {nullptr};
-	std::array<float, 16>              vp_pedido {};
-	uint64_t                           copias = 0;
-	int64_t                            ultimo_pedido = 0;
-	int                                volcados = 0, culls_volcados = 0;
-	FILE*                              f_culls = nullptr;
-	FILE*                              f_bits  = nullptr;
-	std::atomic<uint64_t>              pedidas {0}, recogidas {0}, rechazadas {0};
-};
-inline HizCaptura& g_hizc = *new HizCaptura;
-[[nodiscard]] inline const HizCpu* CullHiz_Obtener() noexcept { return g_hizc.actual.load(std::memory_order_acquire); }
 [[nodiscard]] inline int HizVolcar() noexcept {
 	static const int n = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ_VOLCAR"); return v != nullptr ? std::atoi(v) : 3; }();
 	return n;
