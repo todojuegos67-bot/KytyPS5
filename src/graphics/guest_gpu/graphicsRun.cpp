@@ -4025,7 +4025,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		uint32_t packet_dw = 0;
 		if (spec == nullptr) {
 			const uint64_t ti_t0 = opcode == Pm4::IT_DRAW_INDIRECT && IndirectTabla::Mode() != 0 ? IndirectTabla::Now() : 0; // (indirect-tabla)
-			const uint64_t rn_t0 = rare && RenderNativo::t_censo_paquete == packet ? __rdtsc() : 0; // (render-nativo F6c: census)
+			const uint64_t rn_t0 = rare && (RenderNativo::t_censo_paquete == packet || RenderNativo::t_rn_paquete == packet) ? __rdtsc() : 0; // (render-nativo F6c/F6d: census, per pass)
 			packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 			if (rn_t0 != 0) RenderNativo::CensoTiempo(packet, __rdtsc() - rn_t0);
 			if (ti_t0 != 0) {
