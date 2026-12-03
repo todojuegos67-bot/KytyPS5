@@ -131,8 +131,8 @@ void WaitNote(int kind, int64_t ns, const void* ret) noexcept;
 class WaitScope {
 public:
 	WaitScope(int kind, const void* ret) noexcept {
-		m_cadena = Cadena::WaitBegin(); // (cadena 2, KYTY_CADENA: una carga si apagado)
 		m_cadena_kind = kind, m_ret = ret;
+		m_cadena = Cadena::WaitBeginKind(&m_cadena_kind); // (cadena 2, KYTY_CADENA: una carga si apagado; paso-largo: disco de todos)
 		if (!On() && !WaitsOn()) return;
 		if (Depth()++ != 0 || !WaitTimed()) {
 			m_kind = -2;

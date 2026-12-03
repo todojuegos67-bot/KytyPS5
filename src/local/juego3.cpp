@@ -578,3 +578,73 @@ void GameSuspend(bool entering) noexcept {
 }
 
 } // namespace Juego3
+
+// ---- (paso-largo, local/cadena.h) Las lecturas de pagina del disco y la memoria del proceso cada 2 ms, en un anillo: el
+// registro de un paso largo del juego saca sus diferencias (si el hilo del juego tocaba memoria recortada por Windows, las
+// lecturas de pagina del sistema suben en ese tramo). Un hilo aparte, nada en los hilos del juego ni del render.
+#include "local/cadena.h"
+
+namespace Cadena {
+namespace {
+void MemSamplerRun() {
+	LocalPlatform::SetThreadName("Kyty.PasoMem");
+#if defined(_WIN32)
+	using NtQsi = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+	auto* qsi = reinterpret_cast<NtQsi>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation")));
+	// SYSTEM_PERFORMANCE_INFORMATION (clase 2): PageReadCount en +80, PageReadIoCount en +84 (ULONG). Su tamano lo dice el
+	// sistema (STATUS_INFO_LENGTH_MISMATCH con ReturnLength).
+	ULONG size = 0;
+	std::vector<uint8_t> buffer(4096);
+	if (qsi != nullptr) {
+		ULONG need = 0;
+		const LONG st = qsi(2, buffer.data(), 0, &need);
+		(void)st;
+		size = need >= 88 && need <= buffer.size() ? need : 0;
+	}
+	uint64_t reads_hi = 0, ios_hi = 0;
+	uint32_t reads_lo = 0, ios_lo = 0;
+	bool     first    = true;
+	std::printf("[paso-largo] muestreo de memoria cada 2 ms: lecturas de pagina del sistema %s (%lu B), fallos y residente del proceso\n",
+	            size != 0 ? "si" : "NO (sin NtQuerySystemInformation)", static_cast<unsigned long>(size));
+	std::fflush(stdout);
+	for (;;) {
+		Sleep(2);
+		MemSample m;
+		m.tsc = __rdtsc();
+		if (size != 0) {
+			ULONG got = 0;
+			if (qsi(2, buffer.data(), size, &got) >= 0) {
+				uint32_t r = 0, io = 0;
+				std::memcpy(&r, buffer.data() + 80, 4);
+				std::memcpy(&io, buffer.data() + 84, 4);
+				if (!first && r < reads_lo) reads_hi += uint64_t {1} << 32u;
+				if (!first && io < ios_lo) ios_hi += uint64_t {1} << 32u;
+				reads_lo = r, ios_lo = io, first = false;
+				m.page_reads    = reads_hi + r;
+				m.page_read_ios = ios_hi + io;
+			}
+		}
+		PROCESS_MEMORY_COUNTERS pmc {};
+		if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)) != 0) {
+			m.faults = pmc.PageFaultCount;
+			m.ws_mb  = pmc.WorkingSetSize >> 20u;
+		}
+		const uint64_t i = g_mem_next.load(std::memory_order_relaxed);
+		g_mem_ring[i % 2048] = m;
+		g_mem_next.store(i + 1, std::memory_order_release);
+	}
+#endif
+}
+} // namespace
+
+bool MemSamplerStart() {
+	static std::atomic<bool> started {false};
+	if (started.exchange(true)) return true;
+	try {
+		std::thread(MemSamplerRun).detach();
+		return true;
+	} catch (...) {
+		return false;
+	}
+}
+} // namespace Cadena

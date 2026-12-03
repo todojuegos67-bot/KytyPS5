@@ -8,6 +8,7 @@
 #include "kernel/memory.h"
 #include "loader/guestCode.h"
 #include "loader/runtimeLinker.h"
+#include "local/cadena.h" // (paso-largo)
 #include "local/live-switch.h"
 #include "local/ocio-trabajadores.h" // (ocio1, KYTY_OCIO_AB)
 
@@ -48,6 +49,7 @@ std::atomic<int64_t>& TicketBackoffUs() {
 }
 
 void KYTY_SYSV_ABI TicketBackoff() {
+	const Cadena::Espera cadena(Cadena::KTicket, nullptr); // (paso-largo)
 	if (const auto us = TicketBackoffUs().load(std::memory_order_relaxed); us > 0)
 		Common::Thread::SleepMicroWithoutSpinning(static_cast<uint32_t>(us));
 }
@@ -60,6 +62,7 @@ void SleepUs(uint32_t us) {
 }
 
 void KYTY_SYSV_ABI WaitForWork() {
+	const Cadena::Espera cadena(Cadena::KOcio, nullptr); // (paso-largo)
 	OcioTrabajadores::Vuelta(50, SleepUs); // (ocio1) off: SleepUs(50), as before
 }
 
@@ -117,6 +120,7 @@ const BackoffAdapt& Adapt() {
 } // namespace
 
 void KYTY_SYSV_ABI SpinBackoff(uint64_t last_activity_tsc) {
+	const Cadena::Espera cadena(Cadena::KJobs, nullptr); // (paso-largo)
 	auto us = kyty_local_spin_backoff_us.load(std::memory_order_relaxed);
 	if (const auto& a = Adapt(); a.on) {
 		const uint64_t now = TscNow();

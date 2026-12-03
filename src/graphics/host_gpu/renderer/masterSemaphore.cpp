@@ -1,4 +1,5 @@
 #include "local/espera-hilos.h" // (espera-hilos)
+#include "local/cadena.h"       // (paso-largo)
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include "common/assert.h"
@@ -145,6 +146,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		return;
 	}
 	const auto semaphore = HandleOf(tick);
+	const Cadena::Espera cadena_gpu(Cadena::KGpu, reinterpret_cast<const void*>(Cadena::t_falta_rip)); // (paso-largo)
 
 	Blackbox::InFlightScope fence_wait(Blackbox::g_fence_waits); // (the black box: a wait for the GPU, and since when)
 	const EsperaHilos::Espera espera_hilos("la GPU (timeline; su envio puede estar en el grabador)"); // (espera-hilos)

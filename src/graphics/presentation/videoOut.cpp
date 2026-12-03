@@ -1,3 +1,4 @@
+#include "local/cadena.h" // (paso-largo)
 #include "local/retardo-ab.h"
 #include <mutex>
 #include "graphics/presentation/videoOut.h"
@@ -1669,6 +1670,7 @@ DisplayedWaitStats g_displayed_wait; // under FlipQueue's m_mutex
 // frame. (The flag is set before the queue is looked at, and InterruptWait reads it after its command was queued: one of
 // the two sees the other; the queue is looked at again under the lock, which InterruptWait takes to signal.)
 void FlipQueue::Wait(VideoOutConfig& cfg, int index, bool (*pending)(), void (*serve)()) {
+	const Cadena::Espera cadena_flip(Cadena::KFlip, nullptr); // (paso-largo: el juego espera un flip)
 	Common::LockGuard lock(m_mutex);
 
 	auto has_request = [this, &cfg, index] {
