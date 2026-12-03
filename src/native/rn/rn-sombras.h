@@ -101,6 +101,9 @@ inline void PublicarDyn(uint32_t c, const float vp[6], const int32_t sc[4], uint
 	}
 	return false;
 }
+// (12-03, log 20261203-205912-171: iguales 0 %) Cascada apagada por el hilo de render: 8 comparaciones seguidas con menos
+// del 50 % de pixeles iguales (la imagen nativa esta mal: no se sigue grabando ni gastando GPU en ella esta partida).
+inline std::atomic<bool> g_apagada[4] {};
 // SUSTITUIR: la vista de la capa de la imagen del juego de cada cascada (la del ultimo punto de fin) y si esta validada.
 inline std::atomic<uint64_t> g_emu_view[4] {};
 inline std::atomic<bool>     g_proven[4] {};
@@ -217,6 +220,9 @@ enum Cuenta : uint32_t {
 	CFrag,        // (F2c) draws grabados con gpu_rn_sombras_ps.frag (PS que descarta)
 	CSinTextura,  // (F2c) draws omitidos: su textura aun no la resolvio el hilo de render (o no se puede)
 	CSinUv,       // (F2c) draws omitidos: la UV en un formato que no se sabe leer
+	CTarde,       // (12-03) listas abandonadas: grabarlas pasaba del tope (KYTY_RN_SOMBRAS_TOPE_US, 1000 us)
+	CAmbitoNs,    // (12-03) apertura -> cierre del ambito (el trabajo del propio juego; CGrabNs es solo lo nuestro al cerrar)
+	CApagadas,    // (12-03) instancias no grabadas: su cascada esta apagada (imagen distinta)
 	Cuentas
 };
 inline std::atomic<uint64_t> g_c[4][Cuentas] {};

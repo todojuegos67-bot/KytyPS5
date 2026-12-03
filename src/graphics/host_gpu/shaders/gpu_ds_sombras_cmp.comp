@@ -14,8 +14,8 @@ layout(std430, set = 0, binding = 2) buffer Result {
 	uint emulated_nearer; // (pixeles distintos con el emulado mas cerca)
 	uint native_small;    // (T36: nativo mas cerca por <= tol; no cuenta como error)
 	uint native_max;      // (floatBitsToUint del mayor |a-b| de los pixeles con el nativo mas cerca, de todos)
-	uint pad0;
-	uint pad1;
+	uint pad0; // (A del pixel central)
+	uint pad1; // (B del pixel central)
 } result;
 layout(push_constant) uniform Params {
 	uvec2 size;
@@ -32,6 +32,10 @@ void main() {
 	if (xy.x < pc.size.x && xy.y < pc.size.y) {
 		float a  = texelFetch(native_depth, ivec2(xy), 0).r;
 		float b  = texelFetch(emulated_depth, ivec2(xy), 0).r;
+		if (xy == pc.size / 2u) { // (RENDER-NATIVO 12-03: muestra del pixel central de A y B para el informe)
+			result.pad0 = floatBitsToUint(a);
+			result.pad1 = floatBitsToUint(b);
+		}
 		uint  ua = floatBitsToUint(a), ub = floatBitsToUint(b);
 		uint  d  = ua > ub ? ua - ub : ub - ua;
 		if (a == b || d <= 1u) {

@@ -1936,6 +1936,9 @@ struct RnsState {
 	vk::PipelineLayout      frag_layout = nullptr;
 	vk::Pipeline            frag_pipeline = nullptr;
 	uint64_t tex_ok = 0, tex_mal = 0, tex_cambiada = 0, tex_transit = 0;
+	// (12-03) muestra del pixel central (A nativa, B emulada) de la ultima comparacion y racha de comparaciones malas
+	float    muestra_a[4] {}, muestra_b[4] {};
+	uint32_t mal_run[4] {};
 };
 RnsState g_rns;
 
@@ -2066,9 +2069,19 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		if (!p.busy || !scheduler.IsFree(p.tick)) continue;
 		const auto i = static_cast<uint32_t>(&p - R.pend);
 		vmaInvalidateAllocation(g.allocator, R.res_mem, VkDeviceSize {i} * DsNatResultStride, DsNatResultStride);
-		uint32_t r[6];
+		uint32_t r[8];
 		std::memcpy(r, R.res_map + uint64_t {i} * DsNatResultStride, sizeof(r));
 		const uint32_t c = p.c & 3u;
+		std::memcpy(&R.muestra_a[c], &r[6], 4);
+		std::memcpy(&R.muestra_b[c], &r[7], 4);
+		// (12-03, log 20261203-205912-171: iguales 0 % y la ventana a 51 ms/fot) 8 comparaciones seguidas con menos del 50 %
+		// iguales: la cascada se apaga para la partida (el hilo del juego deja de grabarla: ni CPU ni GPU).
+		R.mal_run[c] = uint64_t {r[0]} * 2u < p.pixels ? R.mal_run[c] + 1u : 0u;
+		if (R.mal_run[c] >= 8 && !RnSombras::g_apagada[c].exchange(true)) {
+			std::printf("[rn-sombras] cascada %u APAGADA: 8 comparaciones seguidas con menos del 50 %% iguales (ultima: iguales %u de "
+			            "%llu, nativo mas cerca %u, emulado mas cerca %u; pixel central A %g B %g). Ver [rn-sombras-diag].\n",
+			            c, r[0], static_cast<unsigned long long>(p.pixels), r[2], r[3], double(R.muestra_a[c]), double(R.muestra_b[c]));
+		}
 		++R.compared[c];
 		R.eq[c] += r[0];
 		R.total[c] += p.pixels;
@@ -2092,15 +2105,19 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		if (v(RnSombras::CInstancias) == 0 && R.compared[c] == 0) continue;
 		float err = 0;
 		std::memcpy(&err, &R.max_err[c], 4);
-		std::printf("[rn-sombras] cascada %u (acumulado): instancias %llu, listas grabadas en el hilo del juego %llu (%.3f ms de "
-		            "media), draws nativos %llu, omitidos %llu | VERIFICAR comparadas %llu: iguales %.3f %%, nativo mas cerca "
+		std::printf("[rn-sombras] cascada %u (acumulado): instancias %llu, listas grabadas en el hilo del juego %llu (grabar al "
+		            "cerrar %.3f ms de media; el ambito del juego abierto %.3f ms de media; abandonadas por el tope %llu)%s, pixel "
+		            "central ultima comparacion A %g B %g, draws nativos %llu, omitidos %llu | VERIFICAR comparadas %llu: iguales %.3f %%, nativo mas cerca "
 		            "(ERROR) %llu px, emulado mas cerca (cobertura que falta) %llu px, error max %g | validada %s | "
 		            "SUSTITUIDAS %llu (tramos asociados %llu, rechazadas aqui %llu%s%s) | descartadas %llu: sin_malla %llu "
 		            "sin_estado_dinamico %llu sin_vulkan %llu sin_camara %llu sin_lista %llu | mallas subidas al anillo %llu "
 		            "(%.1f MB) | F2c draws con PS que descarta %llu, omitidos sin textura %llu, sin UV legible %llu; texturas "
 		            "resueltas %llu, no resolubles %llu, cambiadas al ejecutar %llu, pasadas a lectura %llu\n",
 		            c, v(RnSombras::CInstancias), v(RnSombras::CGrabadas),
-		            v(RnSombras::CGrabadas) ? double(v(RnSombras::CGrabNs)) / 1e6 / double(v(RnSombras::CGrabadas)) : 0.0,
+		            v(RnSombras::CInstancias) ? double(v(RnSombras::CGrabNs)) / 1e6 / double(v(RnSombras::CInstancias)) : 0.0,
+		            v(RnSombras::CInstancias) ? double(v(RnSombras::CAmbitoNs)) / 1e6 / double(v(RnSombras::CInstancias)) : 0.0,
+		            v(RnSombras::CTarde), RnSombras::g_apagada[c].load(std::memory_order_relaxed) ? " APAGADA (imagen distinta)" : "",
+		            double(R.muestra_a[c]), double(R.muestra_b[c]),
 		            v(RnSombras::CDraws), v(RnSombras::COmitidos), static_cast<unsigned long long>(R.compared[c]),
 		            R.total[c] ? 100.0 * double(R.eq[c]) / double(R.total[c]) : 0.0,
 		            static_cast<unsigned long long>(R.nat_near[c]), static_cast<unsigned long long>(R.emu_near[c]), double(err),
