@@ -386,3 +386,17 @@ Wind/Tessellator/Water reset, Bink.
 
 Primer paso de cada agente: medir su bloque con `KYTY_NATIVE_RENDER=map` (ms y draws por pase), y validar con
 `KYTY_NATIVE_PASSES=<pase>:2` (DISCREPANCIA = 0) antes de poner `:1`.
+
+---
+
+## 6. F3a/F3b: DepthPrePass grabado en el hilo del juego (12-03, `src/native/rn-prepaso.cpp`, `rnPrepaso.inc`)
+
+- G: `0xa0a370` (listas 0..4, stencil `params[0x27]` = 1/9/0xb), `0xa0a630` (XPR 0x28/0x29/0x2a), `0xa13110`/`0xa13320`
+  (bloqueadores) abren el mismo ámbito "DepthPrePass". La cámara del VS (lista[1], 0x720 B) NO se copia en su DCB: la copia
+  0x912e60 la hace `0xa00eb0` en la DCB de la vista (`0xa0eb80` en `0xa0eee4`, antes de `0xa090e0` en `0xa0f25f` que lanza los
+  jobs) → registro global destino→origen en el gancho del emulador de la copia lineal (`RnPrepaso::NotaCopia`).
+- L (log 20261203-194612-894): DepthPrePass 0,7–2,5 ms/fot (400–1.900 draws), GBuffer 0,9–3,2 ms/fot (380–1.800 draws);
+  por tipo DepthPrePass: DrawIndexOffset 20 %, XPR DrawIndexIndirect 80 % (argumentos e índices de la GPU: fase F3c).
+- `KYTY_RN_PREPASO=1` / `KYTY_RN_PREPASO_AB=1`: descripción completa de los DrawIndexOffset con VS de profundidad conocido
+  (los 4 de las sombras), lista de Vulkan en el hilo del juego, VERIFICAR de imagen (A propia vs B del emulador) por ranura
+  de profundidad; inventario por contenido de VS/PS de DepthPrePass y GBuffer. Prueba local: `tools/rn/f3b-test.cpp`.

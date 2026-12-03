@@ -1939,3 +1939,5 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 
 // (F5 pase 2, KYTY_NATIVO_PASE_SOMBRAS=3 / =1) Sombras en cascada nativas: RenderExecutor::DsNatMark / DsNatBeforeDraw.
 #include "graphics/host_gpu/renderer/dsSombrasNativas.inc"
+// (RENDER-NATIVO F3b, KYTY_RN_PREPASO) DepthPrePass grabado en el hilo del juego: RnPrepasoAntes / RnPrepasoDespues.
+#include "graphics/host_gpu/renderer/rnPrepaso.inc"
