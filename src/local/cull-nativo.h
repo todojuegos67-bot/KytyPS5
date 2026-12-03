@@ -55,6 +55,7 @@
 #include <vector>
 
 #include "local/ab-interruptores.h"
+#include "local/cull-hiz.h" // (hiz-cpu) KYTY_CULL_HIZ_CPU
 #include "local/local-platform.h" // (paso 2d: hilos de fondo)
 
 namespace CullNativo {
@@ -132,6 +133,7 @@ struct Resultado {
 	uint64_t                 trozos_base = 0; // (paso 2g) el objeto (su bufer de trozos), para la cuenta de HiZ por objeto
 	std::vector<uint32_t> bits[4];
 	std::vector<uint32_t> hiz;
+	std::vector<uint32_t> ocl; // (hiz-cpu) trozos que quito la HiZ en la CPU (vacio si no se uso)
 };
 
 enum Rechazo : int { RForma, RTabla, RCb, RTrozos, RLod, RInst, RSalidas, RN };
@@ -238,6 +240,100 @@ inline bool Hiz(const float* m, float a0, float a1, float a2, float a3, float b0
 	return true;
 }
 
+// ===== (hiz-cpu, 12-03) KYTY_CULL_HIZ_CPU=1 (APAGADO por defecto; tambien desde una ventana de KYTY_CONVAR_AB) =====
+// La prueba de oclusion del shader del cull, en la CPU. ISA de cs_f133d4a008c3259d (E:\dsdump), pc 0x5xx..0x888:
+//   - por cada una de las 8 esquinas de la caja: X = fila s16..19, Y = s20..23, Z = s24..27, W = s28..31 del CB +288;
+//     x = X/W, y = Y/W (min/max), z = Z/W (max) (v_rcp_f32 + v_mul); si alguna W < 0 -> visible sin HiZ (V_CMPX_NLT);
+//   - min/max de x,y saturados a [0,1] (0x7d0..0x7e8, .clamp);
+//   - mip = ceil(log2(max((xmax-xmin)*ancho, (ymax-ymin)*alto))) con ancho/alto del CB +272/+276 (0x808..0x840);
+//   - 4 image_sample_l en (xmin,ymax), (xmin,ymin), (xmax,ymax), (xmax,ymin) de ese mip; visible si zmax > min de las 4
+//     (V_MIN3 + V_CMP_GT, 0x874..0x884): profundidad invertida (1 = cerca), la HiZ guarda lo mas lejano.
+// Version CONSERVADORA (la HiZ de la CPU es la del fotograma N-1): el rectangulo es la union del proyectado con la matriz
+// de N (CB) y con la de N-1 (HizCpu::vp_prev, con la que se hizo esa HiZ), ampliado 1 texel por lado en el mip elegido, y
+// se toma el MINIMO de TODOS los texeles que cubre (no solo 4 muestras); zmax es el mayor de las dos proyecciones; se
+// descarta solo si zmax * (1 + margen) < ese minimo (margen KYTY_CULL_HIZ_CPU_MARGEN %, 5 por defecto). Cualquier NaN,
+// W <= 0, tamanos distintos o matriz de N-1 vacia -> visible (como sin HiZ).
+// Red: con la verificacion (muestra comparada con la GPU), a la primera FALTA en un trozo que quito la HiZ de la CPU se
+// apaga para el resto de la partida (todo vuelve a la GPU con su HiZ).
+inline std::atomic<bool>     g_hiz_cpu_off {false};
+inline std::atomic<uint64_t> g_hiz_cpu_quitados {0}, g_hiz_cpu_probados {0}, g_hiz_cpu_faltan {0};
+inline std::atomic<int>*     g_slot_hiz_cpu = nullptr;
+[[nodiscard]] inline bool HizCpuActivo() noexcept {
+	static const bool env = [] {
+		const char* v = std::getenv("KYTY_CULL_HIZ_CPU");
+		const bool  r = v != nullptr && v[0] == '1';
+		if (r) {
+			std::printf("[cull-hiz-cpu] KYTY_CULL_HIZ_CPU: encendido (oclusion HiZ del cull calculada en la CPU, conservadora; "
+			            "se apaga sola a la primera FALTA)\n");
+			std::fflush(stdout);
+		}
+		return r;
+	}();
+	if (g_hiz_cpu_off.load(std::memory_order_relaxed)) return false;
+	return env || AbInterruptores::Cached(g_slot_hiz_cpu, "KYTY_CULL_HIZ_CPU") != 0;
+}
+// HiZ disponible y encendida: nullptr si no.
+[[nodiscard]] inline const HizCpu* HizCpuUsable() noexcept {
+	if (!HizCpuActivo()) return nullptr;
+	const HizCpu* h = CullHiz_Obtener();
+	if (h == nullptr || h->ancho == 0 || h->alto == 0 || h->mips == 0 || h->mips > 16 || h->mip[0] == nullptr) return nullptr;
+	bool vp = false;
+	for (float f: h->vp_prev) vp = vp || f != 0.0f;
+	return vp ? h : nullptr;
+}
+[[nodiscard]] inline float HizCpuMargen() noexcept {
+	static const float v = [] {
+		const char* e = std::getenv("KYTY_CULL_HIZ_CPU_MARGEN");
+		const float f = e != nullptr ? static_cast<float>(std::atof(e)) / 100.0f : 0.05f;
+		return f >= 0.0f ? f : 0.05f;
+	}();
+	return v;
+}
+// Proyecta las 8 esquinas con `m`: false si alguna W <= 0 o NaN (visible).
+inline bool Rect(const float* m, float a0, float a1, float a2, float a3, float b0, float b1, float b2, float b3, float c0, float c1,
+                 float c2, float c3, float& x0, float& y0, float& x1, float& y1, float& zmax) {
+	for (int e = 0; e < 8; ++e) {
+		const float s0 = (e & 1) ? 1.0f : -1.0f, s1 = (e & 2) ? 1.0f : -1.0f, s2 = (e & 4) ? 1.0f : -1.0f;
+		const float x = a3 + s0 * a0 + s1 * a1 + s2 * a2, y = b3 + s0 * b0 + s1 * b1 + s2 * b2, z = c3 + s0 * c0 + s1 * c1 + s2 * c2;
+		const float w = m[12] * x + m[13] * y + m[14] * z + m[15];
+		if (!(w > 0.0f)) return false;
+		const float px = (m[0] * x + m[1] * y + m[2] * z + m[3]) / w;
+		const float py = (m[4] * x + m[5] * y + m[6] * z + m[7]) / w;
+		const float pz = (m[8] * x + m[9] * y + m[10] * z + m[11]) / w;
+		if (std::isnan(px) || std::isnan(py) || std::isnan(pz)) return false;
+		x0 = std::min(x0, px), x1 = std::max(x1, px), y0 = std::min(y0, py), y1 = std::max(y1, py), zmax = std::max(zmax, pz);
+	}
+	return true;
+}
+// true = la caja queda CLARAMENTE detras de la HiZ (se puede quitar). `m` = matriz del CB (N), `cb_w/cb_h` = CB +272/+276.
+inline bool Ocluido(const HizCpu& h, const float* m, float cb_w, float cb_h, float a0, float a1, float a2, float a3, float b0,
+                    float b1, float b2, float b3, float c0, float c1, float c2, float c3) {
+	if (cb_w != static_cast<float>(h.ancho) || cb_h != static_cast<float>(h.alto)) return false; // (CB +272/+276 son floats: v_mul_f32)
+	float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f, zmax = -1e30f;
+	if (!Rect(m, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, x0, y0, x1, y1, zmax)) return false;
+	if (!Rect(h.vp_prev, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, x0, y0, x1, y1, zmax)) return false;
+	x0 = std::clamp(x0, 0.0f, 1.0f), x1 = std::clamp(x1, 0.0f, 1.0f), y0 = std::clamp(y0, 0.0f, 1.0f), y1 = std::clamp(y1, 0.0f, 1.0f);
+	const float lado = std::max((x1 - x0) * static_cast<float>(h.ancho), (y1 - y0) * static_cast<float>(h.alto));
+	uint32_t    k    = lado > 1.0f ? static_cast<uint32_t>(std::ceil(std::log2(lado))) : 0u;
+	for (;; ++k) {
+		if (k >= h.mips || h.mip[k] == nullptr) return false;
+		const int64_t wk = std::max<int64_t>(1, h.ancho >> k), hk = std::max<int64_t>(1, h.alto >> k);
+		const int64_t i0 = std::max<int64_t>(0, static_cast<int64_t>(std::floor(x0 * static_cast<float>(wk))) - 1);
+		const int64_t i1 = std::min<int64_t>(wk - 1, static_cast<int64_t>(std::floor(x1 * static_cast<float>(wk))) + 1);
+		const int64_t j0 = std::max<int64_t>(0, static_cast<int64_t>(std::floor(y0 * static_cast<float>(hk))) - 1);
+		const int64_t j1 = std::min<int64_t>(hk - 1, static_cast<int64_t>(std::floor(y1 * static_cast<float>(hk))) + 1);
+		if ((i1 - i0 + 1) * (j1 - j0 + 1) > 64) continue; // (rectangulo grande: un mip mas grueso)
+		float mn = 1e30f;
+		for (int64_t j = j0; j <= j1; ++j)
+			for (int64_t i = i0; i <= i1; ++i) {
+				const float v = h.mip[k][j * wk + i];
+				if (std::isnan(v)) return false;
+				mn = std::min(mn, v);
+			}
+		return zmax * (1.0f + HizCpuMargen()) < mn;
+	}
+}
+
 // (v2, log 20261203-085035-340: los 5.415 dispatches rechazados por "CB escrito por la GPU": el arena por fotograma
 // 0x2f643f0 reutiliza paginas que la GPU escribio antes, y la marca de la cache es por region, no por byte.) Ghidra:
 // 0xa1f930 pide el CB al arena (0x7f9cf0(0x160, 0x2f643f0)) y lo llena con memcpy (Q3VBxCXhUHs) desde la pila ANTES de
@@ -330,6 +426,8 @@ template <typename Leer, typename Crudo>
 	}
 	bool     fr      = false;
 	uint64_t ult_idx = ~uint64_t {0};
+	const HizCpu* hz = superconjunto ? nullptr : HizCpuUsable(); // (hiz-cpu)
+	if (hz != nullptr) r->ocl.assign(grupos, 0);
 	uint32_t l0 = 0, l1 = 0, fundido = 0, valor = 0;
 	for (uint32_t i = 0; i < trozos; ++i) {
 		if (i >= n_leer) break; // fuera de rango: dwords 0 -> mascaras 0 -> no vivo
@@ -388,9 +486,17 @@ template <typename Leer, typename Crudo>
 		}
 		r->motivo[i]   = 0;
 		const bool hiz = Hiz(m, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3);
-		const bool vis = true; // sin HiZ: visible
-		const bool alto = 0.99f < F(valor);
 		const uint32_t bit = 1u << (i & 31u), w = i >> 5u;
+		bool           vis = true; // sin HiZ: visible
+		if (hiz && hz != nullptr) { // (hiz-cpu) la oclusion, conservadora
+			g_hiz_cpu_probados.fetch_add(1, std::memory_order_relaxed);
+			if (Ocluido(*hz, m, F(cb[68]), F(cb[69]), a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3)) {
+				vis = false;
+				r->ocl[w] |= bit;
+				g_hiz_cpu_quitados.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		const bool alto = 0.99f < F(valor);
 		if (hiz) r->hiz[w] |= bit;
 		if (vis) r->bits[0][w] |= bit;
 		if (vis && alto && !fund) r->bits[1][w] |= bit;
@@ -1557,7 +1663,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 	{
 		const float h = HizObjeto(t[1].Base()); // (paso 2g)
 		if (h < 0.0f) return no(NHizDesc);
-		if (h > HizMax()) return no(NHizMucho);
+		if (h > HizMax() && HizCpuUsable() == nullptr) return no(NHizMucho); // (hiz-cpu: con HiZ en la CPU, nativo)
 	}
 	// Las salidas: sin bytes de la GPU (si no, la escritura de la CPU chocaria con lo que la GPU posee ahi).
 	for (int k = 0; k < 4; ++k) {
@@ -2245,6 +2351,15 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 		s_hiz += std::popcount(sobra & h);
 		s_otro += std::popcount(sobra & ~h);
 		falta += std::popcount(gpu & ~cpu);
+		if (!r->ocl.empty() && w < r->ocl.size() && (gpu & ~cpu & r->ocl[w]) != 0) { // (hiz-cpu) red
+			g_hiz_cpu_faltan.fetch_add(std::popcount(gpu & ~cpu & r->ocl[w]), std::memory_order_relaxed);
+			if (!g_hiz_cpu_off.exchange(true)) {
+				std::printf("[cull-hiz-cpu] FALTA: la GPU ve un trozo que quito la HiZ de la CPU (dispatch %llu, salida %d): HiZ en la CPU "
+				            "APAGADA para el resto de la partida (todo vuelve a la GPU con su HiZ)\n",
+				            static_cast<unsigned long long>(r->seq), k);
+				std::fflush(stdout);
+			}
+		}
 		if (!r->frontera.empty())
 			for (uint32_t f = gpu & ~cpu; f != 0; f &= f - 1u) {
 				const uint32_t i = w * 32u + static_cast<uint32_t>(std::countr_zero(f));
@@ -2410,6 +2525,14 @@ inline void Informe(uint64_t frames) {
 	            mot.empty() ? "ninguno" : mot.c_str(), g_cb_stride.load(std::memory_order_relaxed), g_cb_regs.load(std::memory_order_relaxed),
 	            Cada(), fot > 0 ? rn / 1e6 / fot : 0.0, static_cast<unsigned long long>(cl), static_cast<unsigned long long>(nc),
 	            static_cast<unsigned long long>(ob));
+	if (HizCpuActivo() || g_hiz_cpu_off.load(std::memory_order_relaxed)) { // (hiz-cpu)
+		const uint64_t hp = g_hiz_cpu_probados.exchange(0, std::memory_order_relaxed), hq = g_hiz_cpu_quitados.exchange(0, std::memory_order_relaxed);
+		std::printf("[cull-hiz-cpu] %s | HiZ en la CPU %s | trozos probados %llu, quitados %llu (%.1f %%) | FALTAN por la HiZ de la CPU %llu (debe ser 0)\n",
+		            g_hiz_cpu_off.load(std::memory_order_relaxed) ? "APAGADA (hubo una FALTA)" : "encendida",
+		            CullHiz_Obtener() != nullptr ? "disponible" : "NO disponible (sin copia: todo como antes)", static_cast<unsigned long long>(hp),
+		            static_cast<unsigned long long>(hq), hp ? 100.0 * static_cast<double>(hq) / static_cast<double>(hp) : 0.0,
+		            static_cast<unsigned long long>(g_hiz_cpu_faltan.load(std::memory_order_relaxed)));
+	}
 	std::fflush(stdout);
 }
 
