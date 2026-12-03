@@ -96,13 +96,68 @@ private:
 	std::vector<std::unique_ptr<char[]>> m_chunks;
 	size_t                               m_size = 0, m_used = 0;
 };
-static PathArena                                              g_path_arena;
-static std::unordered_map<std::string_view, ResolvedPathInfo> g_resolved_paths;
+static PathArena g_path_arena;
+// A resolved path (its guest path in g_path_arena) and its info; it never moves or goes (a path is resolved once and kept).
+struct ResolvedPath {
+	std::string_view first;
+	ResolvedPathInfo second;
+};
+// (apr-rutas) The resolved paths by guest path: entries in blocks of their own (never moved: g_files_by_id points at them)
+// and an open-addressing index of 32-bit entry numbers. Before: a std::unordered_map<std::string_view, ResolvedPathInfo>,
+// a heap block per path (a node of 56 bytes, 64-80 with the heap's header) and two pointers a bucket: the ~224K paths the
+// game resolves at start-up (bpe::FileBase::GatherFileInfo, eboot 0x830cf0 -> 0x1d354b0 -> ResolveFilepathsToIdsAndFileSizes;
+// and one per File open, 0x830760) held 39-40 MiB ([monton-censo] Apr::ResolveFilepathsToIdsAndFileSizes, log
+// 20261203-004238, 133 notes). Now 40 bytes a path in 320 KiB blocks and 4 bytes a slot (half full at most). Under g_mutex.
+class PathTable {
+public:
+	ResolvedPath* Find(std::string_view path) const {
+		if (m_slots.empty()) return nullptr;
+		const size_t mask = m_slots.size() - 1;
+		for (size_t i = Hash(path) & mask;; i = (i + 1) & mask) {
+			const uint32_t n = m_slots[i];
+			if (n == 0) return nullptr;
+			ResolvedPath& e = At(n - 1);
+			if (e.first.size() == path.size() && std::memcmp(e.first.data(), path.data(), path.size()) == 0) return &e;
+		}
+	}
+	// `kept` must stay valid for good (g_path_arena's) and not be in the table yet.
+	ResolvedPath* Add(std::string_view kept, const ResolvedPathInfo& info) {
+		if ((m_count + 1) * 2 > m_slots.size()) Grow();
+		const uint32_t n = m_count++;
+		if (n / BlockEntries >= m_blocks.size()) m_blocks.push_back(std::make_unique<ResolvedPath[]>(BlockEntries));
+		ResolvedPath& e = At(n);
+		e.first         = kept;
+		e.second        = info;
+		Place(n);
+		return &e;
+	}
+
+private:
+	static constexpr uint32_t BlockEntries = 8192;
+	static size_t Hash(std::string_view path) { return std::hash<std::string_view> {}(path); }
+	ResolvedPath& At(uint32_t n) const { return m_blocks[n / BlockEntries][n % BlockEntries]; }
+	void Place(uint32_t n) {
+		const size_t mask = m_slots.size() - 1;
+		size_t       i    = Hash(At(n).first) & mask;
+		while (m_slots[i] != 0) i = (i + 1) & mask;
+		m_slots[i] = n + 1;
+	}
+	void Grow() {
+		// (a power of two, at least four times the entries: a quarter to half full)
+		size_t size = size_t {1} << 12u;
+		while (size < (static_cast<size_t>(m_count) + 1) * 4) size <<= 1u;
+		std::vector<uint32_t>().swap(m_slots);
+		m_slots.assign(size, 0);
+		for (uint32_t n = 0; n < m_count; ++n) Place(n);
+	}
+	std::vector<std::unique_ptr<ResolvedPath[]>> m_blocks;
+	std::vector<uint32_t>                        m_slots;
+	uint32_t                                     m_count = 0;
+};
+static PathTable g_resolved_paths;
 // The files by id (at file_id - 1: ids are handed out in order from 1, under g_mutex): their g_resolved_paths entries
-// (the guest path and its info), which never move or go (a node map; a path is resolved once and kept). Two maps by id
-// held a second copy of each host path and its size before: the game resolves its ~250K paths at start-up, so the copies
-// were tens of MiB of heap.
-using ResolvedPath = std::pair<const std::string_view, ResolvedPathInfo>;
+// (the guest path and its info). Two maps by id held a second copy of each host path and its size before: the game
+// resolves its ~250K paths at start-up, so the copies were tens of MiB of heap.
 static std::vector<const ResolvedPath*> g_files_by_id;
 // The host paths of the files read so far, by id: made from the guest path at a file's first read as resolving it makes
 // them (GetRealFilename: the mount point's directory or archive and the rest of the path). The game resolves ~224K paths
@@ -257,8 +312,7 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 	bool              found = false;
 	{
 		std::scoped_lock lock(g_mutex);
-		const auto       it = g_resolved_paths.find(path);
-		if (it != g_resolved_paths.end()) {
+		if (const auto* it = g_resolved_paths.Find(path); it != nullptr) {
 			info  = it->second;
 			found = true;
 		}
@@ -289,16 +343,16 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 		bool log_missing = false;
 		{
 			std::scoped_lock lock(g_mutex);
-			auto       it       = g_resolved_paths.find(path);
-			const bool inserted = it == g_resolved_paths.end();
-			if (inserted) it = g_resolved_paths.emplace(g_path_arena.Keep(path), info).first;
+			auto*      it       = g_resolved_paths.Find(path);
+			const bool inserted = it == nullptr;
+			if (inserted) it = g_resolved_paths.Add(g_path_arena.Keep(path), info);
 			if (!inserted) {
 				info = it->second;
 			} else if (info.result == OK) {
 				// One id per path. Ids hashed from the path collided (13 pairs among Demon's Souls' 250K
 				// files, which the game resolves at start-up): one file of a pair read the other's bytes.
 				info.file_id = it->second.file_id = g_next_file_id++;
-				RegisterHostPathLocked(info.file_id, &*it);
+				RegisterHostPathLocked(info.file_id, it);
 			} else if (info.result == LibKernel::KERNEL_ERROR_ENOENT) {
 				log_missing = true;
 			}
@@ -1697,31 +1751,61 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 		const auto pf_at = Clock::now();
 		if (readable <= APR_STREAM_PIECE_SIZE && kept_size >= APR_PREFETCH_MIN_FILE_SIZE && kept_size <= APR_PREFETCH_MAX_FILE_SIZE)
 			LocalPlatform::PrefetchKeptFile(host_path);
-		thread_local SoftRelease::Scratch kept_scratch("file read buffer");
-		const auto                        kept_hold   = kept_scratch.Use();
-		auto&                             kept_buffer = kept_scratch.bytes;
-		kept_buffer.resize(static_cast<size_t>(std::min<uint64_t>(APR_HOST_READ_CHUNK_SIZE, readable)));
-		prefetching         = Clock::now() - pf_at; // (with the scratch buffer's take)
+		prefetching         = Clock::now() - pf_at;
 		const auto prep_at  = Clock::now();
 		const bool prepared = LibKernel::Memory::PrepareHostOverwrite(destination, readable);
 		preparing           = Clock::now() - prep_at;
-		while (*bytes_read < readable) {
-			const auto request = static_cast<uint32_t>(std::min<uint64_t>(kept_buffer.size(), readable - *bytes_read));
-			const auto before  = Clock::now();
-			// (lectura-sin-cache: a large read call through the uncached twin; 0 back: the cached way)
-			static const uint32_t uncached_min = LocalPlatform::UncachedReadMinBytes();
-			uint32_t              read         = 0;
-			if (uncached_min != 0 && readable >= uncached_min)
-				read = LocalPlatform::ReadOpenFileAtUncached(kept, file_offset + *bytes_read, kept_buffer.data(), request);
-			if (read == 0) read = LocalPlatform::ReadOpenFileAt(kept, file_offset + *bytes_read, kept_buffer.data(), request);
-			const auto after   = Clock::now();
-			reading += after - before;
-			if (read == 0) {
-				break;
+		// (ampr-directo, KYTY_AMPR_DIRECTO=0: as before) A large read (cache-cero / lectura-sin-cache: >= 16 KiB) goes from
+		// the uncached read's sector-aligned bounce buffer straight into the game's range: before it was copied into this
+		// thread's 4 MiB scratch buffer first and from it into the game's (two copies of every byte: 29.7 GB in log
+		// 20261203-004238; and a 4 MiB heap buffer kept by each reading thread: 41.5 MiB in 10 blocks in [monton-censo],
+		// ReadHostFileToGuestRaw). The copy into the game's range is the same memcpy as before, on this thread, after the same
+		// PrepareHostOverwrite (a page protected again meanwhile faults as it did). The game's read: bpe::File::ReadAsync
+		// (eboot 0x8308a0) -> sceAmprAprCommandBufferReadFile(file id, its buffer, size, offset) + writeAddressOnCompletion,
+		// submitCommandBuffer on its own thread (0x1d35680): the destination is the game's own buffer.
+		static const bool     directo      = [] {
+			const char* v = std::getenv("KYTY_AMPR_DIRECTO");
+			const bool  on = v == nullptr || v[0] != '0';
+			std::printf("[ampr-directo] KYTY_AMPR_DIRECTO=%d: lecturas grandes del juego %s\n", on ? 1 : 0,
+			            on ? "directas al bufer del juego (sin el bufer de 4 MiB por hilo ni la segunda copia)" : "como antes");
+			std::fflush(stdout);
+			return on;
+		}();
+		static const uint32_t uncached_min = LocalPlatform::UncachedReadMinBytes();
+		if (directo && uncached_min != 0 && readable >= uncached_min) {
+			while (*bytes_read < readable) {
+				const auto request = static_cast<uint32_t>(std::min<uint64_t>(APR_HOST_READ_CHUNK_SIZE, readable - *bytes_read));
+				const auto before  = Clock::now();
+				const auto read    = LocalPlatform::ReadOpenFileAtUncached(kept, file_offset + *bytes_read,
+				                                                           reinterpret_cast<void*>(destination + *bytes_read), request);
+				reading += Clock::now() - before;
+				if (read == 0) break; // (the rest the cached way, below)
+				*bytes_read += read;
+				if (read < request) break; // (the end of the file)
 			}
-			std::memcpy(reinterpret_cast<void*>(destination + *bytes_read), kept_buffer.data(), read);
-			copying += Clock::now() - after;
-			*bytes_read += read;
+		}
+		if (*bytes_read < readable) {
+			thread_local SoftRelease::Scratch kept_scratch("file read buffer");
+			const auto                        kept_hold   = kept_scratch.Use();
+			auto&                             kept_buffer = kept_scratch.bytes;
+			kept_buffer.resize(static_cast<size_t>(std::min<uint64_t>(APR_HOST_READ_CHUNK_SIZE, readable - *bytes_read)));
+			while (*bytes_read < readable) {
+				const auto request = static_cast<uint32_t>(std::min<uint64_t>(kept_buffer.size(), readable - *bytes_read));
+				const auto before  = Clock::now();
+				// (lectura-sin-cache: a large read call through the uncached twin; 0 back: the cached way)
+				uint32_t read = 0;
+				if (!directo && uncached_min != 0 && readable >= uncached_min)
+					read = LocalPlatform::ReadOpenFileAtUncached(kept, file_offset + *bytes_read, kept_buffer.data(), request);
+				if (read == 0) read = LocalPlatform::ReadOpenFileAt(kept, file_offset + *bytes_read, kept_buffer.data(), request);
+				const auto after   = Clock::now();
+				reading += after - before;
+				if (read == 0) {
+					break;
+				}
+				std::memcpy(reinterpret_cast<void*>(destination + *bytes_read), kept_buffer.data(), read);
+				copying += Clock::now() - after;
+				*bytes_read += read;
+			}
 		}
 		const auto fin_at = Clock::now();
 		LibKernel::Memory::FinishHostOverwrite(destination, *bytes_read, prepared);

@@ -1,5 +1,6 @@
 #include "local-platform.h"
 #include "guest-lazy-commit.h"
+#include "ram-dueno.h" // (ampr-directo)
 #include "sim-cpus.h" // (sim-cpus)
 
 #include <algorithm>
@@ -1030,8 +1031,43 @@ uint32_t ReadOpenFileAtUncached(uint64_t file, uint64_t offset, void* buffer, ui
 	}
 	if (twin == INVALID_HANDLE_VALUE) return 0;
 	constexpr uint64_t Sector = 4096, Bounce = (uint64_t {4} << 20u) + 2 * Sector;
-	thread_local uint8_t* bounce = static_cast<uint8_t*>(VirtualAlloc(nullptr, Bounce, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-	if (bounce == nullptr) return 0;
+	// (ampr-directo) The 4 MiB sector-aligned bounce buffer comes from a pool shared by the reading threads and goes back
+	// to it after the read: before, each thread that ever read >= 16 KiB kept one of its own for good (thread_local, never
+	// freed; the game reads from any of its job threads: bpe::File::ReadAsync, eboot 0x8308a0, submits one APR command
+	// buffer per read on the calling thread). Now as many as read at once. Labeled in the [ram-emu] line.
+	struct BouncePool {
+		std::mutex             mutex;
+		std::vector<uint8_t*>  free;
+		std::atomic<uint32_t>  made {0};
+	};
+	static auto* pool = new BouncePool; // (never destroyed: reads may run during exit)
+	uint8_t* bounce = nullptr;
+	{
+		std::lock_guard lock(pool->mutex);
+		if (!pool->free.empty()) {
+			bounce = pool->free.back();
+			pool->free.pop_back();
+		}
+	}
+	if (bounce == nullptr) {
+		bounce = static_cast<uint8_t*>(VirtualAlloc(nullptr, Bounce, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+		if (bounce == nullptr) return 0;
+		RamDueno::Add(reinterpret_cast<uint64_t>(bounce), Bounce, "emu:lector-ampr (anillo compartido)");
+		const uint32_t made = pool->made.fetch_add(1, std::memory_order_relaxed) + 1;
+		if ((made & (made - 1)) == 0) { // (1, 2, 4, 8...: one line each time the pool doubles)
+			std::printf("[ampr-directo] bufer de lectura sin cache %u (4 MiB cada uno, compartidos entre hilos; antes uno "
+			            "por hilo para siempre)\n", made);
+			std::fflush(stdout);
+		}
+	}
+	struct GiveBack {
+		BouncePool* pool;
+		uint8_t*    bounce;
+		~GiveBack() {
+			std::lock_guard lock(pool->mutex);
+			pool->free.push_back(bounce);
+		}
+	} give_back {pool, bounce};
 	const auto start = std::chrono::steady_clock::now();
 	GuestLazyCommit::Prefault(buffer, size);
 	uint32_t done = 0;
