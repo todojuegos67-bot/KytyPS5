@@ -1762,7 +1762,7 @@ bool GuestGpu::Process(Submission& submission) {
 	                         m_renderer.GetCommandScheduler().GetMasterSemaphore().LanesOn();
 	if (serie1_cull && first_slice) {
 		++(serie1_lane ? Serie1::g_c.culls_lane1 : Serie1::g_c.no_lane);
-		Serie1::g_ultimo = serie1_lane ? 1 : 0;
+		Serie1::g_ultimo = serie1_lane || Serie1::PrisaNow() ? 1 : 0; // (prisa1: en mode 2, B = ventana de prisa)
 	}
 	// KYTY_ASYNC_COMPUTE: the game's compute queues on the second Vulkan queue (lane-sync.h).
 	// (par1, KYTY_PAR_QUEUES=1: lane 0 always: both threads record into the one open command buffer.)
@@ -1970,7 +1970,10 @@ bool GuestGpu::Process(Submission& submission) {
 				}
 				// (A slice stopped at a wait goes to the GPU at once: what it waits for may need it.)
 				// (serie1: the culling's lane-1 buffer at once too: the game reads its bits next.)
-				if (complete && !serie1_lane) cp.BufferFlushDeferrable();
+				// (prisa1, KYTY_CULL_PRISA_AB: en las ventanas B el cull va a la GPU en cuanto acaba de traducirse.)
+				const bool prisa = serie1_cull && complete && Serie1::PrisaAb();
+				if (prisa) Serie1::PrisaLabel(Serie1::NowNs());
+				if (complete && !serie1_lane && !(prisa && Serie1::g_ultimo == 1)) cp.BufferFlushDeferrable();
 				else cp.BufferFlush();
 			} else if (complete) {
 				m_renderer.GetGpuResources().EndSubmission();
@@ -2113,7 +2116,10 @@ bool GuestGpu::Process(Submission& submission) {
 				if (complete) {
 					m_renderer.GetGpuResources().EndSubmission();
 				}
-				if (complete) cp.BufferFlushDeferrable();
+				// (prisa1, KYTY_CULL_PRISA_AB: en las ventanas B el cull va a la GPU en cuanto acaba de traducirse.)
+				const bool prisa = serie1_cull && complete && Serie1::PrisaAb();
+				if (prisa) Serie1::PrisaLabel(Serie1::NowNs());
+				if (complete && !(prisa && Serie1::g_ultimo == 1)) cp.BufferFlushDeferrable();
 				else cp.BufferFlush();
 			} else if (complete) {
 				m_renderer.GetGpuResources().EndSubmission();
