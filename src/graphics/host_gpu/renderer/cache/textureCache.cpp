@@ -9529,13 +9529,19 @@ void TextureCache::BossRushSoltarPass(uint64_t tick) {
 	const auto t0 = std::chrono::steady_clock::now();
 	const uint64_t ram0 = NativeLazyCommit::ProcessPrivateRamMiB();
 	std::vector<ImageId> ids;
-	uint64_t             prot_n = 0, nat_n = 0, offl_n = 0;
+	uint64_t             prot_n = 0, nat_n = 0, offl_n = 0, prot_b = 0, nat_b = 0, offl_b = 0, usadas_n = 0, usadas_b = 0;
+	// (SOLTAR2) Diagnostico por categoria en MiB: las usadas desde la marca (no candidatas) tambien, para ver en el log
+	// donde esta la VRAM (logs 095319/083340: 0 candidatas; [vram-desg] texturas ~687 MiB todas usadas < 30 s).
+	m_slot_images.ForEach([&](ImageId /*id*/, const Image& im) {
+		if (im.registered && m_lru_cache.TickOf(im.lru_id) >= marca) usadas_n++, usadas_b += im.info.data.size;
+	});
 	m_lru_cache.ForEachItemBelow(marca - 1, [&](ImageId id) {
 		const auto* img = m_slot_images.try_get(id);
-		if (img == nullptr || !img->registered || img->depth_id) return false;
-		if (GcProtegida(*img) || GcGpuSuciaRetiene(*img)) return prot_n++, false;
-		if (img->IsSparse() || TexNativa::AnyOwned(img->info.data.address, img->info.data.End())) return nat_n++, false;
-		if (TextureOffload::Overlaps(img->info.data.address, img->info.data.size)) return offl_n++, false;
+		if (img == nullptr || !img->registered) return false;
+		const uint64_t sz = img->info.data.size;
+		if (img->depth_id || GcProtegida(*img) || GcGpuSuciaRetiene(*img)) return prot_n++, prot_b += sz, false;
+		if (img->IsSparse() || TexNativa::AnyOwned(img->info.data.address, img->info.data.End())) return nat_n++, nat_b += sz, false;
+		if (TextureOffload::Overlaps(img->info.data.address, img->info.data.size)) return offl_n++, offl_b += sz, false;
 		ids.push_back(id);
 		return false;
 	});
@@ -9553,12 +9559,16 @@ void TextureCache::BossRushSoltarPass(uint64_t tick) {
 	const uint64_t ram1 = NativeLazyCommit::ProcessPrivateRamMiB();
 	const double   ms   = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 	std::printf("[bossrush-soltar] %llu texturas, %llu MiB VRAM, %lld MiB RAM soltadas en %.1f ms (viaje %llu: marca %llu, "
-	            "llegada %llu, ahora %llu; se quedan: RT/profundidad/pintadas por la GPU %llu, nativas %llu, copia RAM soltada %llu)\n",
+	            "llegada %llu, ahora %llu; se quedan sin usar desde la marca: RT/profundidad/pintadas por la GPU %llu (%llu MiB), nativas del juego "
+	            "%llu (%llu MiB, sus bytes solo en la GPU: las suelta el juego, vram-free), copia RAM soltada %llu (%llu MiB); usadas tras la "
+	            "marca %llu (%llu MiB))\n",
 	            static_cast<unsigned long long>(n), static_cast<unsigned long long>(bytes >> 20u),
 	            static_cast<long long>(ram0 >= ram1 ? ram0 - ram1 : -static_cast<long long>(ram1 - ram0)), ms,
 	            static_cast<unsigned long long>(pedido), static_cast<unsigned long long>(marca),
 	            static_cast<unsigned long long>(llegada_tick), static_cast<unsigned long long>(tick),
-	            static_cast<unsigned long long>(prot_n), static_cast<unsigned long long>(nat_n), static_cast<unsigned long long>(offl_n));
+	            static_cast<unsigned long long>(prot_n), static_cast<unsigned long long>(prot_b >> 20u), static_cast<unsigned long long>(nat_n),
+	            static_cast<unsigned long long>(nat_b >> 20u), static_cast<unsigned long long>(offl_n), static_cast<unsigned long long>(offl_b >> 20u),
+	            static_cast<unsigned long long>(usadas_n), static_cast<unsigned long long>(usadas_b >> 20u));
 	std::fflush(stdout);
 }
 
