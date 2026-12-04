@@ -67,13 +67,43 @@ namespace CullNativo {
 
 constexpr uint64_t HashCull = 0xf133d4a008c3259dull; // 01.007.000 (E:\dsdump)
 
+// (12-04) Encendido por defecto (prueba 566cbaa: 17 ciclos A/B, nunca APAGADO, vigia 0, -0,16 ms media / -0,69 p99):
+// modo nativo + HiZ + HiZ en CPU + LOD unico, con la verificacion barata (1 de 64 DCB) y el vigia. KYTY_CULL_NATIVO=0 lo
+// apaga. Si KYTY_CONVAR_AB nombra alguno de sus interruptores, manda el A/B (apagado en las ventanas que no lo ponen).
+[[nodiscard]] inline bool AbLosNombra() noexcept {
+	static const bool r = [] {
+		const char* ab = std::getenv("KYTY_CONVAR_AB");
+		if (ab == nullptr) return false;
+		for (const char* n: {"KYTY_CULL_NATIVO_AB", "KYTY_CULL_NATIVO_HIZ_AB", "KYTY_CULL_HIZ_CPU", "KYTY_CULL_NATIVO_LOD_AB"})
+			if (std::strstr(ab, n) != nullptr) return true;
+		return false;
+	}();
+	return r;
+}
+[[nodiscard]] inline bool Defecto() noexcept {
+	static const bool r = [] {
+		if (AbLosNombra()) return false;
+		const char* v = std::getenv("KYTY_CULL_NATIVO");
+		const bool  on = !(v != nullptr && v[0] == '0');
+		std::printf(on ? "[cull-nativo] encendido por defecto (KYTY_CULL_NATIVO=0 lo apaga)\n"
+		               : "[cull-nativo] apagado (KYTY_CULL_NATIVO=0)\n");
+		std::fflush(stdout);
+		return on;
+	}();
+	return r;
+}
+// Interruptor del A/B o, sin A/B de estos interruptores, el valor por defecto.
+[[nodiscard]] inline bool Interruptor(std::atomic<int>*& slot, const char* name) noexcept {
+	return AbLosNombra() ? AbInterruptores::Cached(slot, name) != 0 : Defecto();
+}
+
 [[nodiscard]] inline bool Verificar() noexcept {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_CULL_NATIVO_VERIFICAR");
 		const char* ab = std::getenv("KYTY_CONVAR_AB");
 		// (paso 2) Una ventana KYTY_CULL_NATIVO_AB lo enciende tambien: el LOD nativo se lleva siempre y la verificacion
 		// barata (1 de cada N enviado a la GPU y comparado) sigue en todas las ventanas.
-		const bool r = (v != nullptr && v[0] == '1') || (ab != nullptr && std::strstr(ab, "KYTY_CULL_NATIVO_AB") != nullptr) ||
+		const bool r = Defecto() || (v != nullptr && v[0] == '1') || (ab != nullptr && std::strstr(ab, "KYTY_CULL_NATIVO_AB") != nullptr) ||
 		               (ab != nullptr && std::strstr(ab, "KYTY_CULL_NATIVO_HIZ_AB") != nullptr); // (HiZ: captura / volcado)
 		if (r) {
 			std::printf("[cull-nativo] KYTY_CULL_NATIVO_VERIFICAR: encendido (solo mide: cull del XPR calculado en la CPU sin HiZ "
@@ -472,7 +502,7 @@ inline std::atomic<int>*     g_slot_hiz_cpu = nullptr;
 		return r;
 	}();
 	if (g_hiz_cpu_off.load(std::memory_order_relaxed)) return false;
-	return env || AbInterruptores::Cached(g_slot_hiz_cpu, "KYTY_CULL_HIZ_CPU") != 0;
+	return env || Interruptor(g_slot_hiz_cpu, "KYTY_CULL_HIZ_CPU");
 }
 // HiZ disponible y encendida: nullptr si no.
 [[nodiscard]] inline const HizCpu* HizCpuUsable() noexcept {
@@ -1788,7 +1818,7 @@ inline void Hilo() {
 // sus 4 mascaras (sin HiZ: superconjunto, ~1,3 % de trozos de mas) se calculan en un grupo de hilos y se escriben en la
 // memoria del juego (TryWriteCpuBacking: bytes que la GPU no posee, sin esperar). Cualquier otra cosa: a la GPU como hoy.
 inline std::atomic<int>* g_slot_ab = nullptr;
-[[nodiscard]] inline bool VentanaNativa() noexcept { return AbInterruptores::Cached(g_slot_ab, "KYTY_CULL_NATIVO_AB") != 0; }
+[[nodiscard]] inline bool VentanaNativa() noexcept { return Interruptor(g_slot_ab, "KYTY_CULL_NATIVO_AB"); }
 inline std::atomic<bool>     g_ruta_b {false};
 inline std::atomic<uint64_t> g_ruta_b_n {0};
 inline void NotaRutaB() noexcept {
@@ -2499,11 +2529,11 @@ struct EscrituraLod {
 inline std::mutex&                                        g_esclod_m = *new std::mutex;
 inline std::unordered_map<uint64_t, EscrituraLod>&        g_esclod   = *new std::unordered_map<uint64_t, EscrituraLod>;
 inline std::atomic<uint64_t>                              g_esclod_ok {0}, g_esclod_falta {0}, g_lodu_espera_ns {0}, g_lodu_espera_tarde {0};
-[[nodiscard]] inline bool LodUnicoOn() noexcept { return AbInterruptores::Cached(g_slot_lod_unico, "KYTY_CULL_NATIVO_LOD_AB") != 0; }
+[[nodiscard]] inline bool LodUnicoOn() noexcept { return Interruptor(g_slot_lod_unico, "KYTY_CULL_NATIVO_LOD_AB"); }
 inline std::atomic<uint64_t> g_lodu_hechos {0}, g_lodu_fallos {0}, g_lodu_saltados {0}, g_lodu_inst {0}, g_lodu_ns {0}, g_lodu_lotes_rotos {0};
 [[nodiscard]] inline bool HizActiva() noexcept {
 	static const bool siempre = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ"); return v != nullptr && v[0] == '1'; }();
-	return siempre || AbInterruptores::Cached(g_slot_hiz, "KYTY_CULL_NATIVO_HIZ_AB") != 0;
+	return siempre || Interruptor(g_slot_hiz, "KYTY_CULL_NATIVO_HIZ_AB");
 }
 [[nodiscard]] inline int HizVolcar() noexcept {
 	static const int n = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ_VOLCAR"); return v != nullptr ? std::atoi(v) : 0; }(); // (12-04: 0 por defecto, sin E/S a disco en el hilo de render)
