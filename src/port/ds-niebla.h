@@ -198,8 +198,120 @@ inline std::vector<float> Steps(float from, float to, int n) {
 }
 inline ImU32 Rgba(Rgb c, float a) { return C(c, a); }
 
+// The dark amber-black veil behind a block of text: a soft elliptical mesh (smooth falloff, ~80 % at its heart, no
+// banding), never a flat band. Call it with the font atlas bound (its white texel).
+inline void Veil(ImDrawList* dl, ImVec2 c, float rx, float ry, float a, Rgb tint = Rgb {18, 10, 4}) {
+	if (a <= 0.002f) return;
+	constexpr int S = 56, R = 8;
+	const ImVec2  uv = dl->_Data->TexUvWhitePixel;
+	const auto    col = [&](float t) {
+        const float k = 1.0f - t * t;
+        return C(tint, a * 0.80f * k * k);
+	};
+	dl->PrimReserve(S * 3 + S * (R - 1) * 6, 1 + S * R);
+	const ImDrawIdx b = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+	dl->PrimWriteVtx(c, uv, col(0.0f));
+	for (int r = 1; r <= R; r++)
+		for (int s = 0; s < S; s++) {
+			const float t = static_cast<float>(r) / R, an = static_cast<float>(s) * 6.2831853f / S;
+			dl->PrimWriteVtx({c.x + std::cos(an) * rx * t, c.y + std::sin(an) * ry * t}, uv, col(t));
+		}
+	const auto V = [&](int r, int s) { return static_cast<ImDrawIdx>(b + 1 + (r - 1) * S + (s % S)); };
+	for (int s = 0; s < S; s++) dl->PrimWriteIdx(b), dl->PrimWriteIdx(V(1, s)), dl->PrimWriteIdx(V(1, s + 1));
+	for (int r = 1; r < R; r++)
+		for (int s = 0; s < S; s++) {
+			dl->PrimWriteIdx(V(r, s)), dl->PrimWriteIdx(V(r + 1, s)), dl->PrimWriteIdx(V(r + 1, s + 1));
+			dl->PrimWriteIdx(V(r, s)), dl->PrimWriteIdx(V(r + 1, s + 1)), dl->PrimWriteIdx(V(r, s + 1));
+		}
+}
+// The same, white: the light at the heart of the vortex.
+inline void VeilGlow(ImDrawList* dl, ImVec2 c, float rx, float ry, float a) { Veil(dl, c, rx, ry, a, Rgb {255, 255, 255}); }
+
+// ---- (bossrush-niebla3) depth: light shafts and the vortex ----
+// A quad with a colour per corner (the atlas' white texel: call it with the font atlas bound).
+inline void Quad(ImDrawList* dl, const ImVec2* p, const ImU32* c) {
+	const ImVec2 uv = dl->_Data->TexUvWhitePixel;
+	dl->PrimReserve(6, 4);
+	const ImDrawIdx b = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+	for (int i = 0; i < 4; i++) dl->PrimWriteVtx(p[i], uv, c[i]);
+	dl->PrimWriteIdx(b); dl->PrimWriteIdx(static_cast<ImDrawIdx>(b + 1)); dl->PrimWriteIdx(static_cast<ImDrawIdx>(b + 2));
+	dl->PrimWriteIdx(b); dl->PrimWriteIdx(static_cast<ImDrawIdx>(b + 2)); dl->PrimWriteIdx(static_cast<ImDrawIdx>(b + 3));
+}
+// Volumetric light: shafts fanning down from behind the gate (above the screen), warm white, swaying and breathing
+// slowly, and between them cold blue-grey shafts (the shadow of the fog's folds). Each a wedge, bright mid-screen,
+// gone at both ends, softened by a wider faint copy. ~36 quads.
+inline void Rays(ImDrawList* dl, float W, float H, const Shape& sh, float tm, float k) {
+	if (k <= 0.002f) return;
+	(void)W;
+	const ImVec2 o {sh.cx, sh.cy - H * 0.95f};
+	const float  d0 = H * 0.45f, dm = H * 0.98f, d1 = H * 1.95f;
+	for (int i = 0; i < 18; i++) {
+		const bool  dark = (i % 3) == 1;
+		const float an   = -0.66f + 1.32f * (static_cast<float>(i) + 0.5f) / 18.0f + 0.06f * std::sin(tm * 0.11f + static_cast<float>(i) * 1.3f) +
+		                 (DsStyle::Hash(i * 11) - 0.5f) * 0.05f;
+		const float wid = (dark ? 0.020f : 0.011f) + 0.016f * DsStyle::Hash(i * 5 + 1);
+		const float br  = 0.45f + 0.55f * DsStyle::Breath(tm, 0.31f + 0.35f * DsStyle::Hash(i * 3), static_cast<float>(i) * 2.1f);
+		const Rgb   col = dark ? Rgb {104, 116, 146} : Rgb {255, 250, 236};
+		const float pk  = k * br * (dark ? 0.16f : 0.30f);
+		const ImVec2 dir {std::sin(an), std::cos(an)}, nrm {std::cos(an), -std::sin(an)};
+		for (int s = 0; s < 2; s++) { // the faint wide copy, the core
+			const float w = wid * (s == 0 ? 2.2f : 1.0f), al = pk * (s == 0 ? 0.35f : 0.65f);
+			const auto  P = [&](float d, float side) { return ImVec2 {o.x + dir.x * d + nrm.x * side * w * d, o.y + dir.y * d + nrm.y * side * w * d}; };
+			const auto  A = [&](ImVec2 q, float f) { return C(col, al * f * sh.At(q.x, q.y) / std::max(0.001f, sh.alpha)); };
+			const ImVec2 a0 = P(d0, -1), a1 = P(d0, 1), b0 = P(dm, -1), b1 = P(dm, 1), c0 = P(d1, -1), c1 = P(d1, 1);
+			const ImVec2 q0[4] = {a0, a1, b1, b0}, q1[4] = {b0, b1, c1, c0};
+			const ImU32  k0[4] = {A(a0, 0), A(a1, 0), A(b1, 1), A(b0, 1)}, k1[4] = {A(b0, 1), A(b1, 1), A(c1, 0), A(c0, 0)};
+			Quad(dl, q0, k0);
+			Quad(dl, q1, k1);
+		}
+	}
+}
+// The vortex: the fog field mapped in polar coordinates around the middle, flowing INTO the centre (the texture's
+// radial coordinate scrolls outwards) and twisting more the nearer it is (a tunnel that draws you in while the arena
+// loads). The cells are split at the texture's tile borders (the overlay's sampler clamps). k: its strength; col: its
+// tint (a cold grey pass for the shadowed streaks, a white one for the lit).
+inline void Vortex(ImDrawList* dl, float H, const Shape& sh, float tm, float k, Rgb col, float speed, float twist, float phase) {
+	if (k <= 0.002f) return;
+	const float        R = H * 0.66f, ax = 1.32f, r0 = 0.03f, kv = 1.7f, tiles = 3.0f;
+	const float        vo = tm * speed + phase;
+	std::vector<float> us = Steps(0.0f, 1.0f, 42), rs = Steps(r0, 1.0f, 16);
+	for (int n = 1; n < 3; n++) us.push_back(static_cast<float>(n) / tiles);
+	for (float v = std::ceil(r0 * kv + vo); ; v += 1.0f) {
+		const float r = (v - vo) / kv;
+		if (r >= 1.0f) break;
+		if (r > r0) rs.push_back(r);
+	}
+	std::sort(us.begin(), us.end());
+	std::sort(rs.begin(), rs.end());
+	const float spin = tm * (0.22f + 0.05f * phase);
+	const auto  pos  = [&](float u, float r) {
+        const float an = u * 6.2831853f + twist / (r + 0.16f) + spin;
+        return ImVec2 {sh.cx + std::cos(an) * r * R * ax, sh.cy + std::sin(an) * r * R};
+	};
+	const auto alpha = [&](float r, ImVec2 p) { return C(col, k * Smooth(r0, 0.24f, r) * (1.0f - Smooth(0.58f, 1.0f, r)) * sh.At(p.x, p.y)); };
+	for (size_t j = 0; j + 1 < rs.size(); j++)
+		for (size_t i = 0; i + 1 < us.size(); i++) {
+			const float u0 = us[i], u1 = us[i + 1], ra = rs[j], rb = rs[j + 1];
+			if (u1 <= u0 || rb <= ra) continue;
+			const float fu = std::floor((u0 + u1) * 0.5f * tiles), fv = std::floor((ra + rb) * 0.5f * kv + vo);
+			const auto  uv = [&](float u, float r) { return ImVec2 {u * tiles - fu, r * kv + vo - fv}; };
+			const ImVec2 p00 = pos(u0, ra), p10 = pos(u1, ra), p11 = pos(u1, rb), p01 = pos(u0, rb);
+			const ImU32  c00 = alpha(ra, p00), c10 = alpha(ra, p10), c11 = alpha(rb, p11), c01 = alpha(rb, p01);
+			if (((c00 | c10 | c11 | c01) & IM_COL32_A_MASK) == 0) continue;
+			dl->PrimReserve(6, 4);
+			const ImDrawIdx b = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+			dl->PrimWriteVtx(p00, uv(u0, ra), c00);
+			dl->PrimWriteVtx(p10, uv(u1, ra), c10);
+			dl->PrimWriteVtx(p11, uv(u1, rb), c11);
+			dl->PrimWriteVtx(p01, uv(u0, rb), c01);
+			dl->PrimWriteIdx(b); dl->PrimWriteIdx(static_cast<ImDrawIdx>(b + 1)); dl->PrimWriteIdx(static_cast<ImDrawIdx>(b + 2));
+			dl->PrimWriteIdx(b); dl->PrimWriteIdx(static_cast<ImDrawIdx>(b + 2)); dl->PrimWriteIdx(static_cast<ImDrawIdx>(b + 3));
+		}
+}
+
 // The fog, full screen. a: 0..1 (shown), open: 0..1 (opening from the centre on the way out), tm: seconds.
 inline void Wall(ImDrawList* dl, float W, float H, float unit, float a, float open, float tm) {
+	const float pull = a * (1.0f - Smooth(0.0f, 0.6f, open)); // (bossrush-niebla3) the vortex and the rays: while loading, gone as it opens
 	const Shape sh {W, H, W * 0.5f, H * 0.47f, a, open};
 	const auto  grid_x = Steps(0, W, 24), grid_y = Steps(0, H, 14);
 	const ImVec2 white = dl->_Data->TexUvWhitePixel;
@@ -211,7 +323,7 @@ inline void Wall(ImDrawList* dl, float W, float H, float unit, float a, float op
 		     const float dx = (x - sh.cx) / (W * 0.5f), dy = (y - sh.cy) / (H * 0.5f);
 		     const float r  = std::sqrt(dx * dx + dy * dy);
 		     const float l  = (1.0f - Smooth(0.0f, 1.3f, r)) * br;
-		     const Rgb   c {static_cast<int>(206 + 49 * l), static_cast<int>(211 + 44 * l), static_cast<int>(222 + 33 * l)};
+		     const Rgb   c {static_cast<int>(198 + 57 * l), static_cast<int>(204 + 51 * l), static_cast<int>(218 + 37 * l)}; // (bossrush-niebla3) a little deeper edges
 		     return Rgba(c, sh.At(x, y) * (0.88f + 0.10f * l));
 	     });
 	ImTextureData* tex = Texture(tm);
@@ -238,11 +350,22 @@ inline void Wall(ImDrawList* dl, float W, float H, float unit, float a, float op
 			     },
 			     [&](float x, float y) { return Rgba(col, sh.At(x, y) * k); });
 		}
-		// 3. the drift: finer veils crossing sideways (tiled, the cells split at the tile borders), two depths
-		for (int L = 0; L < 2; L++) {
-			const float tile = (L == 0 ? 760.0f : 1150.0f) * unit;
-			const float ox   = (L == 0 ? 1.0f : -1.0f) * tm * (L == 0 ? 38.0f : 22.0f) * unit + L * 310.0f * unit;
-			const float oy   = std::sin(tm * 0.17f + L) * 40.0f * unit + tm * (L == 0 ? -9.0f : 5.0f) * unit;
+		// (bossrush-niebla3) the light shafts through the fog (untextured: the atlas' white texel), then the vortex
+		dl->PopTexture();
+		Rays(dl, W, H, sh, tm, pull);
+		dl->PushTexture(tex->GetTexRef());
+		Vortex(dl, H, sh, tm, pull * 0.55f * in, Rgb {122, 134, 166}, 0.16f, 0.55f, 0.0f);
+		Vortex(dl, H, sh, tm, pull * 0.60f * in, Rgb {255, 255, 255}, 0.21f, 0.75f, 0.37f);
+		dl->PopTexture();
+		// the tunnel's light: a white heart the vortex flows into, breathing
+		VeilGlow(dl, {sh.cx, sh.cy}, H * 0.50f, H * 0.36f, pull * (0.62f + 0.18f * DsStyle::Breath(tm, 1.3f)));
+		dl->PushTexture(tex->GetTexRef());
+		// 3. the drift: finer veils crossing sideways (tiled, the cells split at the tile borders), three depths (parallax:
+		// the nearer, the larger and faster)
+		for (int L = 0; L < 3; L++) {
+			const float tile = (L == 0 ? 760.0f : L == 1 ? 1150.0f : 1750.0f) * unit;
+			const float ox   = (L == 1 ? -1.0f : 1.0f) * tm * (L == 0 ? 38.0f : L == 1 ? 22.0f : 74.0f) * unit + L * 310.0f * unit;
+			const float oy   = std::sin(tm * 0.17f + L) * 40.0f * unit + tm * (L == 0 ? -9.0f : L == 1 ? 5.0f : -16.0f) * unit;
 			std::vector<float> xs = grid_x, ys = grid_y;
 			for (float t = -std::fmod(std::fmod(ox, tile) + tile, tile); t < W; t += tile)
 				if (t > 0) xs.push_back(t);
@@ -250,8 +373,8 @@ inline void Wall(ImDrawList* dl, float W, float H, float unit, float a, float op
 				if (t > 0) ys.push_back(t);
 			std::sort(xs.begin(), xs.end());
 			std::sort(ys.begin(), ys.end());
-			const Rgb   col = L == 0 ? Rgb {255, 255, 255} : Rgb {236, 240, 248};
-			const float k   = (L == 0 ? 0.42f : 0.34f) * in;
+			const Rgb   col = L == 0 ? Rgb {255, 255, 255} : L == 1 ? Rgb {226, 232, 244} : Rgb {255, 255, 255};
+			const float k   = (L == 0 ? 0.42f : L == 1 ? 0.34f : 0.26f) * in;
 			Mesh(dl, xs, ys,
 			     [&](float x, float y, float mx, float my) {
 				     const float tx = std::floor((mx + ox) / tile), ty = std::floor((my + oy) / tile);
@@ -260,6 +383,17 @@ inline void Wall(ImDrawList* dl, float W, float H, float unit, float a, float op
 			     [&](float x, float y) { return Rgba(col, sh.At(x, y) * k); });
 		}
 		dl->PopTexture();
+	}
+	// (bossrush-niebla3) a cold vignette: the gate's frame of darkness, the white light in the middle
+	{
+		const Rgb   v {66, 74, 96};
+		const float k = a * (1.0f - Smooth(0.0f, 0.8f, open));
+		const ImU32 d = C(v, k * 0.42f), z = C(v, 0.0f);
+		const float ex = std::round(W * 0.30f), ey = std::round(H * 0.34f);
+		dl->AddRectFilledMultiColor({0, 0}, {ex, H}, d, z, z, d);
+		dl->AddRectFilledMultiColor({W - ex, 0}, {W, H}, z, d, d, z);
+		dl->AddRectFilledMultiColor({0, 0}, {W, ey}, d, d, z, z);
+		dl->AddRectFilledMultiColor({0, H - ey}, {W, H}, z, z, d, d);
 	}
 	// 5. pale soul motes drifting up through it
 	for (int i = 0; i < 46; i++) {
@@ -289,17 +423,126 @@ inline void Reveal(ImDrawList* dl, int v0, float x0, float w, float p, float sof
 	}
 }
 
+// ---- (bossrush-niebla3) Blazing letters: readable on the white fog, and spectacular ----
+// Saturated gold metal (pale gold at the top, deep amber at the foot) with a bright rim of light on the top edge, a
+// thick dark outline, a deep diffuse shadow, a burning halo that breathes, a light running through the letters, a
+// flash when they arrive; the embers leaving the letters are drawn apart (BlazeEmbers: not glyph quads).
+struct Blaze {
+	Rgb   light {255, 248, 214}, mid {255, 198, 64}, deep {178, 96, 18};
+	float halo    = 1.0f; // the burning halo
+	float outline = 1.0f; // the dark outline's thickness (x the size)
+};
+// The text (tracked, or wrapped when wrap > 0), every copy laid out the same.
+inline void BlazeInk(ImDrawList* dl, ImFont* f, float ts, ImVec2 at, ImU32 col, const char* t, float tr, float wrap) {
+	if (wrap > 0.0f) dl->AddText(f, ts, {std::round(at.x), std::round(at.y)}, col, t, nullptr, wrap);
+	else DsStyle::TrackedText(dl, f, ts, at, col, t, tr);
+}
+// The letters. tw: the text's width (the light's run); since: seconds since shown (the flash at ~1 s; the light every
+// 3.2 s after 1.2 s). Only glyph quads are added (Reveal / zoom may follow).
+inline void BlazeText(ImDrawList* dl, ImFont* f, float ts, ImVec2 at, const char* t, float tr, float wrap, float tw, float a, float tm, float since,
+                      const Blaze& st = Blaze {}) {
+	if (a <= 0.002f) return;
+	const float pulse = 0.75f + 0.25f * DsStyle::Breath(tm, 2.2f);
+	const float lh    = ts; // (ImGui's wrapped lines advance by the size)
+	// the deep diffuse shadow (low, wide), the burning halo (orange, two rings), the thick dark outline
+	for (int d = 0; d < 16; d++) {
+		const float an = static_cast<float>(d) * 0.3927f, r = ts * (d % 2 ? 0.045f : 0.028f);
+		BlazeInk(dl, f, ts, {at.x + std::cos(an) * r, at.y + ts * 0.045f + std::sin(an) * r}, IM_COL32(0, 0, 0, static_cast<int>(30 * a)), t, tr, wrap);
+	}
+	if (st.halo > 0.0f)
+		for (int d = 0; d < 12; d++) {
+			const float an = static_cast<float>(d) * 0.5236f + 0.26f;
+			BlazeInk(dl, f, ts, {at.x + std::cos(an) * ts * 0.10f, at.y + std::sin(an) * ts * 0.10f}, C({255, 96, 16}, a * 0.045f * st.halo * pulse), t, tr, wrap);
+			BlazeInk(dl, f, ts, {at.x + std::cos(an) * ts * 0.055f, at.y + std::sin(an) * ts * 0.055f}, C({255, 160, 48}, a * 0.085f * st.halo * pulse), t, tr, wrap);
+		}
+	const float ol = std::max(2.0f, ts * 0.028f * st.outline);
+	for (int d = 0; d < 16; d++) {
+		const float an = static_cast<float>(d) * 0.3927f;
+		BlazeInk(dl, f, ts, {at.x + std::cos(an) * ol, at.y + std::sin(an) * ol}, IM_COL32(14, 8, 2, static_cast<int>(235 * a)), t, tr, wrap);
+	}
+	BlazeInk(dl, f, ts, {at.x + ol * 0.6f, at.y + ol * 1.4f}, IM_COL32(0, 0, 0, static_cast<int>(230 * a)), t, tr, wrap);
+	// the rim of light on the top edge
+	BlazeInk(dl, f, ts, {at.x, at.y - std::max(1.0f, ts * 0.016f)}, C({255, 252, 232}, a), t, tr, wrap);
+	// the metal: light -> mid -> deep down each line
+	const int g0 = dl->VtxBuffer.Size;
+	BlazeInk(dl, f, ts, at, IM_COL32(255, 255, 255, static_cast<int>(255 * std::clamp(a, 0.0f, 1.0f))), t, tr, wrap);
+	for (int v = g0; v < dl->VtxBuffer.Size; v++) {
+		ImDrawVert& q = dl->VtxBuffer[v];
+		const float y = std::fmod(std::max(0.0f, q.pos.y - at.y), std::max(1.0f, lh)) / ts;
+		const float u = Smooth(0.18f, 0.60f, y), w = Smooth(0.60f, 0.98f, y);
+		const auto  ch = [&](int l, int m, int d) { return static_cast<ImU32>(std::clamp(static_cast<float>(l) + (m - l) * u + (d - m) * w, 0.0f, 255.0f)); };
+		q.col = (q.col & IM_COL32_A_MASK) | (ch(st.light.r, st.mid.r, st.deep.r) << IM_COL32_R_SHIFT) | (ch(st.light.g, st.mid.g, st.deep.g) << IM_COL32_G_SHIFT) |
+		        (ch(st.light.b, st.mid.b, st.deep.b) << IM_COL32_B_SHIFT);
+	}
+	// the breath, the running light, the flash
+	BlazeInk(dl, f, ts, at, C({255, 236, 170}, a * 0.30f * (pulse - 0.75f) * 4.0f), t, tr, wrap);
+	const float cyc = std::fmod(std::max(0.0f, since - 1.2f), 3.2f) / 1.4f;
+	if (since > 1.2f && cyc < 1.0f) {
+		const float sx = at.x - tw * 0.2f + cyc * tw * 1.4f, sw = std::max(1.0f, tw * 0.08f);
+		const int   s0 = dl->VtxBuffer.Size;
+		BlazeInk(dl, f, ts, at, IM_COL32(255, 253, 244, 255), t, tr, wrap);
+		for (int v = s0; v < dl->VtxBuffer.Size; v++) {
+			const float d = (dl->VtxBuffer[v].pos.x - sx) / sw;
+			ImU32&      c = dl->VtxBuffer[v].col;
+			c = (c & ~IM_COL32_A_MASK) | (static_cast<ImU32>(255.0f * std::clamp(a * std::exp(-d * d), 0.0f, 1.0f)) << IM_COL32_A_SHIFT);
+		}
+	}
+	const float flash = std::exp(-std::max(0.0f, since - 1.0f) * 2.2f) * Smooth(0.6f, 1.0f, since);
+	if (flash > 0.02f) {
+		for (int d = 0; d < 8; d++) {
+			const float an = static_cast<float>(d) * 0.785f;
+			BlazeInk(dl, f, ts, {at.x + std::cos(an) * ts * 0.05f, at.y + std::sin(an) * ts * 0.05f}, C({255, 236, 180}, a * 0.16f * flash), t, tr, wrap);
+		}
+		BlazeInk(dl, f, ts, at, IM_COL32(255, 252, 240, static_cast<int>(235 * a * flash)), t, tr, wrap);
+	}
+}
+// Embers and sparks leaving the letters (a rect: x0, y0, w, h), rising and flickering, a cycle each (no state).
+inline void BlazeEmbers(ImDrawList* dl, float x0, float y0, float w, float h, float a, float tm, int n, float unit) {
+	if (a <= 0.002f) return;
+	for (int i = 0; i < n; i++) {
+		const float per = 1.3f + 1.4f * DsStyle::Hash(i * 3 + 1);
+		const float ph  = tm / per + DsStyle::Hash(i * 3 + 2);
+		const float lt  = ph - std::floor(ph);
+		const int   cy  = static_cast<int>(std::floor(ph));
+		const float sx  = x0 + w * DsStyle::Hash(i * 7 + cy * 131);
+		const float sy  = y0 + h * (0.30f + 0.60f * DsStyle::Hash(i * 5 + cy * 71));
+		const float x   = sx + std::sin(tm * 2.1f + static_cast<float>(i)) * 9.0f * unit * lt + (DsStyle::Hash(i * 13 + cy) - 0.5f) * 40.0f * unit * lt;
+		const float y   = sy - lt * h * (1.1f + 0.9f * DsStyle::Hash(i * 17));
+		const float k   = a * std::sin(lt * 3.14159f) * (0.55f + 0.45f * std::sin(tm * (11.0f + 7.0f * DsStyle::Hash(i)) + static_cast<float>(i)));
+		const float r   = (1.1f + 1.9f * DsStyle::Hash(i * 19)) * unit;
+		dl->AddCircleFilled({x, y}, r * 5.5f, C({255, 110, 24}, k * 0.10f), 12);
+		dl->AddCircleFilled({x, y}, r * 2.2f, C({255, 160, 56}, k * 0.45f), 10);
+		dl->AddCircleFilled({x, y}, r, C({255, 244, 214}, k), 8);
+	}
+}
+// A name / a line under the title, the same treatment smaller (its veil, a lighter halo, a few embers), centred at cx.
+// wrap > 0: wrapped (no tracking), each line left-aligned in the centred block. Returns its height.
+inline float Name(ImDrawList* dl, ImFont* f, float ts, float cx, float y, const std::string& text, float a, float tm, float since, float tracking,
+                  float wrap, float unit) {
+	if (text.empty() || a <= 0.002f) return 0.0f;
+	const ImVec2 sz = wrap > 0.0f ? f->CalcTextSizeA(ts, FLT_MAX, wrap, text.c_str()) : ImVec2 {DsStyle::TrackedWidth(f, ts, text.c_str(), tracking), ts};
+	const ImVec2 at {std::round(cx - sz.x * 0.5f), std::round(y)};
+	Veil(dl, {cx, at.y + sz.y * 0.5f}, sz.x * 0.5f + ts * 2.2f, sz.y * 0.5f + ts * 1.1f, a * 0.85f);
+	Blaze st;
+	st.halo    = 0.6f;
+	st.outline = 1.2f;
+	st.light   = {255, 246, 222};
+	st.mid     = {250, 214, 132};
+	st.deep    = {196, 128, 46};
+	BlazeText(dl, f, ts, at, text.c_str(), tracking, wrap, sz.x, a, tm, since, st);
+	BlazeEmbers(dl, at.x, at.y, sz.x, sz.y, a * 0.8f, tm + 3.7f, 10, unit);
+	return sz.y;
+}
+
 struct TitleOut {
 	float y0, y1, w; // the title's top, bottom, width (for what goes under it)
 };
-// The large soulslike title, centred at cy: a soft dark band under it, a halo of deep gold, the letters shaded from
-// pale gold to old metal with a dark shadow (readable on the white fog), a light running through them, a slow breath
-// of brightness; it comes in letter by letter (each rising and fading in) under a slow zoom 108 % -> 100 %, between
-// two rules with rhombi that open from the centre. `head`: small tracked caps above ("BOSS RUSH"). since: seconds
-// since it appeared; latin: the face tracks and is Cinzel (else no tracking).
+// The large soulslike title, centred at cy, in blazing gold (BlazeText) over its dark amber veil; it comes in letter by
+// letter (each rising and fading in) under a slow zoom 108 % -> 100 %, between two rules with rhombi that open from the
+// centre, embers leaving it. `head`: small tracked caps above ("BOSS RUSH"). since: seconds since it appeared; latin: the
+// face tracks and is Cinzel (else no tracking).
 inline TitleOut Title(ImDrawList* dl, ImFont* tf, ImFont* hf, float W, float cy, float unit, float a, float tm, float since,
                       const std::string& text, const std::string& head, bool latin) {
-	const Rgb   light {255, 238, 190}, mid {226, 192, 120}, deep {128, 96, 48};
 	const float trem = latin ? 0.10f : 0.02f;
 	// the size: ~2.6x the old 54 px (140 px at 1080p), smaller if it does not fit in 88 % of the width
 	float       ts = std::round(140.0f * unit);
@@ -312,64 +555,10 @@ inline TitleOut Title(ImDrawList* dl, ImFont* tf, ImFont* hf, float W, float cy,
 	const float x0 = std::round(W * 0.5f - tw * 0.5f), ty = std::round(cy - ts * 0.58f);
 	const float pulse = 0.80f + 0.20f * DsStyle::Breath(tm, 2.2f);
 	const float in    = Ease(since / 1.8f);
-	// the band
-	{
-		const float bw = std::min(W, tw * 1.35f + 200 * unit), bh = ts * 0.80f + 60 * unit;
-		const float x0b = W * 0.5f - bw * 0.5f, x1b = W * 0.5f + bw * 0.5f, fade = bw * 0.30f;
-		const Rgb   ink {10, 10, 14};
-		for (int half = 0; half < 2; half++) {
-			const float y0 = half == 0 ? cy - bh : cy, y1 = half == 0 ? cy : cy + bh;
-			const ImU32 k0 = C(ink, 0), k1 = C(ink, a * 0.46f * in);
-			const ImU32 top = half == 0 ? k0 : k1, bot = half == 0 ? k1 : k0;
-			dl->AddRectFilledMultiColor({x0b, y0}, {x0b + fade, y1}, k0, top, bot, k0);
-			dl->AddRectFilledMultiColor({x0b + fade, y0}, {x1b - fade, y1}, top, top, bot, bot);
-			dl->AddRectFilledMultiColor({x1b - fade, y0}, {x1b, y1}, top, k0, k0, bot);
-		}
-	}
+	// the veil: dark amber-black, soft, wider than the words and the rules (and the small caps above)
+	Veil(dl, {W * 0.5f, cy - 14 * unit}, tw * 0.5f + ts * 1.1f, ts * 1.05f + 100 * unit, a * in);
 	const int v0 = dl->VtxBuffer.Size;
-	// soft shadow (dark copies around and below), the halo of deep gold
-	for (int d = 0; d < 8; d++) {
-		const float an = static_cast<float>(d) * 0.785398f, r = ts * 0.022f;
-		DsStyle::TrackedText(dl, tf, ts, {x0 + std::cos(an) * r, ty + ts * 0.03f + std::sin(an) * r}, IM_COL32(0, 0, 0, static_cast<int>(38 * a)), text.c_str(), tr);
-	}
-	for (int d = 0; d < 8; d++) {
-		const float an = static_cast<float>(d) * 0.785398f + 0.39f, r = ts * 0.035f;
-		DsStyle::TrackedText(dl, tf, ts, {x0 + std::cos(an) * r, ty + std::sin(an) * r}, C(mid, a * 0.10f * pulse), text.c_str(), tr);
-	}
-	DsStyle::TrackedText(dl, tf, ts, {x0 + std::max(2.0f, ts * 0.025f), ty + std::max(2.0f, ts * 0.035f)}, IM_COL32(0, 0, 0, static_cast<int>(220 * a)), text.c_str(), tr);
-	// the letters: pale gold at the top, old metal at the foot (two ramps: light -> mid -> deep)
-	{
-		const int g0 = dl->VtxBuffer.Size;
-		DsStyle::TrackedText(dl, tf, ts, {x0, ty}, IM_COL32(255, 255, 255, static_cast<int>(255 * a)), text.c_str(), tr);
-		ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, g0, dl->VtxBuffer.Size, {x0, ty + ts * 0.22f}, {x0, ty + ts * 0.62f}, C(light, 1), C(mid, 1));
-		for (int v = g0; v < dl->VtxBuffer.Size; v++) { // the lower half: mid -> deep
-			ImDrawVert& q = dl->VtxBuffer[v];
-			const float t = Smooth(ty + ts * 0.62f, ty + ts * 0.98f, q.pos.y);
-			if (t <= 0.0f) continue;
-			const auto lerp = [&](int s) {
-				const int m = s == 0 ? mid.r : s == 1 ? mid.g : mid.b, d = s == 0 ? deep.r : s == 1 ? deep.g : deep.b;
-				return static_cast<ImU32>(static_cast<float>(m) + static_cast<float>(d - m) * t);
-			};
-			q.col = (q.col & IM_COL32_A_MASK) | (lerp(0) << IM_COL32_R_SHIFT) | (lerp(1) << IM_COL32_G_SHIFT) | (lerp(2) << IM_COL32_B_SHIFT);
-		}
-	}
-	// the breath: a warm brightening over the letters; the light running through them (every 3.2 s); the flash at start
-	DsStyle::TrackedText(dl, tf, ts, {x0, ty}, C(light, a * 0.22f * (pulse - 0.8f) * 5.0f), text.c_str(), tr);
-	{
-		const float cyc = std::fmod(std::max(0.0f, since - 1.2f), 3.2f) / 1.6f;
-		if (since > 1.2f && cyc < 1.0f) {
-			const float sx = x0 - tw * 0.2f + cyc * tw * 1.4f, sw = std::max(1.0f, tw * 0.07f);
-			const int   s0 = dl->VtxBuffer.Size;
-			DsStyle::TrackedText(dl, tf, ts, {x0, ty}, IM_COL32(255, 252, 240, 255), text.c_str(), tr);
-			for (int v = s0; v < dl->VtxBuffer.Size; v++) {
-				const float d = (dl->VtxBuffer[v].pos.x - sx) / sw;
-				ImU32&      c = dl->VtxBuffer[v].col;
-				c = (c & ~IM_COL32_A_MASK) | (static_cast<ImU32>(255.0f * std::clamp(a * 0.9f * std::exp(-d * d), 0.0f, 1.0f)) << IM_COL32_A_SHIFT);
-			}
-		}
-		const float flash = std::exp(-std::max(0.0f, since - 1.0f) * 2.5f) * Smooth(0.6f, 1.0f, since);
-		if (flash > 0.02f) DsStyle::TrackedText(dl, tf, ts, {x0, ty}, IM_COL32(255, 250, 235, static_cast<int>(150 * a * flash)), text.c_str(), tr);
-	}
+	BlazeText(dl, tf, ts, {x0, ty}, text.c_str(), tr, 0.0f, tw, a, tm, since);
 	// letter by letter, each rising into place, under the slow zoom
 	Reveal(dl, v0, x0, tw, std::clamp(since / 1.25f, 0.0f, 1.0f), 0.22f, ts * 0.16f);
 	const float zoom = 1.0f + 0.08f * (1.0f - in);
@@ -378,21 +567,33 @@ inline TitleOut Title(ImDrawList* dl, ImFont* tf, ImFont* hf, float W, float cy,
 		p.x       = W * 0.5f + (p.x - W * 0.5f) * zoom;
 		p.y       = cy + (p.y - cy) * zoom;
 	}
-	// the rules (opening from the centre), and the small caps above
+	// the embers leaving the letters (as they are revealed)
+	BlazeEmbers(dl, x0, ty, tw * std::clamp(since / 1.25f, 0.0f, 1.0f), ts, a, tm, 46, unit * 1.3f);
+	// the rules (opening from the centre, a burning glow under them), and the small caps above
 	const float rw = std::max(tw * 0.55f, 300 * unit) * Ease(since / 1.4f);
 	const float ra = a * (0.85f + 0.15f * pulse);
 	const float r0 = std::round(ty - 26 * unit), r1 = std::round(ty + ts * 1.06f + 18 * unit);
 	if (rw > 20 * unit) {
-		DsStyle::DiamondRule(dl, W * 0.5f - rw, W * 0.5f + rw, r0, ra, unit * 1.3f);
-		DsStyle::DiamondRule(dl, W * 0.5f - rw, W * 0.5f + rw, r1, ra, unit * 1.3f);
+		for (const float ry: {r0, r1}) {
+			dl->AddRectFilledMultiColor({W * 0.5f - rw, ry - 3 * unit}, {W * 0.5f, ry + 3 * unit}, C({255, 150, 40}, 0), C({255, 150, 40}, ra * 0.35f),
+			                            C({255, 150, 40}, ra * 0.35f), C({255, 150, 40}, 0));
+			dl->AddRectFilledMultiColor({W * 0.5f, ry - 3 * unit}, {W * 0.5f + rw, ry + 3 * unit}, C({255, 150, 40}, ra * 0.35f), C({255, 150, 40}, 0),
+			                            C({255, 150, 40}, 0), C({255, 150, 40}, ra * 0.35f));
+			DsStyle::DiamondRule(dl, W * 0.5f - rw, W * 0.5f + rw, ry, ra, unit * 1.3f);
+		}
 	}
 	if (!head.empty() && hf != nullptr) {
-		const float hs = std::round(24 * unit), htr = std::round(hs * 0.34f);
+		const float hs = std::round(26 * unit), htr = std::round(hs * 0.34f);
 		const float hw = DsStyle::TrackedWidth(hf, hs, head.c_str(), htr);
 		const float hx = std::round(W * 0.5f - hw * 0.5f), hy = std::round(r0 - hs - 18 * unit);
 		const float ha = a * Smooth(0.2f, 0.9f, since);
-		DsStyle::TrackedText(dl, hf, hs, {hx + 1, hy + 2}, IM_COL32(0, 0, 0, static_cast<int>(200 * ha)), head.c_str(), htr);
-		DsStyle::TrackedText(dl, hf, hs, {hx, hy}, C(DsStyle::kGoldHi, ha), head.c_str(), htr);
+		for (int d = 0; d < 8; d++) {
+			const float an = static_cast<float>(d) * 0.785f;
+			DsStyle::TrackedText(dl, hf, hs, {hx + std::cos(an) * 2.0f, hy + std::sin(an) * 2.0f}, IM_COL32(14, 8, 2, static_cast<int>(220 * ha)), head.c_str(), htr);
+		}
+		const int h0 = dl->VtxBuffer.Size;
+		DsStyle::TrackedText(dl, hf, hs, {hx, hy}, IM_COL32(255, 255, 255, static_cast<int>(255 * std::clamp(ha, 0.0f, 1.0f))), head.c_str(), htr);
+		ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, h0, dl->VtxBuffer.Size, {hx, hy + hs * 0.2f}, {hx, hy + hs}, C({255, 240, 196}, 1), C({236, 170, 60}, 1));
 	}
 	return {ty, r1, tw};
 }
