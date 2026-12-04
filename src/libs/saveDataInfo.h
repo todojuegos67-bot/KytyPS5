@@ -43,6 +43,10 @@ const char* SaveRoot();
 bool        CheatSaveActive();
 bool        UseCheatSaveAtStart(bool on);
 bool        SwitchToCheatSave(int timeout_ms, std::string* archived);
+// (rando-partida) The randomizer's own save folder, _SaveData-randomizer (created empty the first time: a new game).
+// Before the game mounts anything; on, it wins over the cheats' save and _SaveData is never touched this session.
+bool        UseRandoSaveAtStart(bool on);
+bool        RandoSaveActive();
 
 } // namespace Libs::SaveData
 

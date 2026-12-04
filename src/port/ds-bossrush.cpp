@@ -1,6 +1,7 @@
 // "Demon's Souls" PC port: Boss Rush, the files' side (ds-bossrush.h).
 
 #include "port/ds-bossrush.h"
+#include "libs/saveDataInfo.h" // (rando-partida) SaveRoot
 
 #include <algorithm>
 #include <cstdio>
@@ -75,6 +76,7 @@ bool Read(const fs::path& root, Marker* m) {
 			else if (k == "niveles") for (auto x: list(v)) m->niveles.push_back(static_cast<int>(x));
 			else if (k == "dados") m->dados = v == "1";
 			else if (k == "diferencias") m->diferencias = std::stoi(v);
+			else if (k == "vivo" && (v == "_SaveData" || v == "_SaveData-trucos" || v == "_SaveData-randomizer")) m->vivo = v;
 		} catch (...) {
 		}
 	}
@@ -90,7 +92,7 @@ bool Write(const fs::path& root, const Marker& m) {
 	for (size_t i = 0; i < m.derrotados.size(); i++) o << (i ? "," : "") << m.derrotados[i];
 	o << "\nniveles=";
 	for (size_t i = 0; i < m.niveles.size(); i++) o << (i ? "," : "") << m.niveles[i];
-	o << "\ndados=" << (m.dados ? 1 : 0) << "\ndiferencias=" << m.diferencias << "\n";
+	o << "\ndados=" << (m.dados ? 1 : 0) << "\ndiferencias=" << m.diferencias << "\nvivo=" << m.vivo << "\n";
 	const fs::path file = MarkerFile(root);
 	fs::path       tmp  = file;
 	tmp += ".tmp";
@@ -109,7 +111,7 @@ bool Write(const fs::path& root, const Marker& m) {
 
 bool Begin(const fs::path& root, const std::string& title, const std::vector<uint8_t>& flags, std::string* where, std::string* err) {
 	std::error_code ec;
-	const fs::path  src = root / "_SaveData";
+	const fs::path  src = root / Libs::SaveData::SaveRoot(); // (rando-partida) the save in use
 	if (title.empty() || !fs::is_directory(src / P(title), ec)) {
 		*err = "no hay partida guardada";
 		return false;
@@ -168,6 +170,7 @@ bool Begin(const fs::path& root, const std::string& title, const std::vector<uin
 	m.estado = "activo";
 	m.copia  = U8(fs::absolute(done, ec));
 	m.titulo = title;
+	m.vivo   = Libs::SaveData::SaveRoot();
 	if (!Write(root, m)) {
 		*err = "no se pudo escribir _SaveData\\port-bossrush.ini";
 		return false;
@@ -195,7 +198,7 @@ bool RestoreNow(const fs::path& root, std::string* err) {
 		return false;
 	}
 	std::error_code ec;
-	const fs::path  copy = P(m.copia), live = root / "_SaveData";
+	const fs::path  copy = P(m.copia), live = root / P(m.vivo); // (rando-partida)
 	if (m.titulo.empty() || !fs::is_directory(copy / P(m.titulo), ec)) {
 		*err = "no se encuentra la copia " + m.copia;
 		return false;

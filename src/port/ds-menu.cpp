@@ -11203,6 +11203,19 @@ namespace VozUi { void ToggleMic(); bool ToggleMute(const std::string& name); co
 #include "port/ds-cadena.inc"   // (cadena1) the bots' chain (after ds-pvp: its bot, queue and cards)
 #include "port/ds-crono.inc"    // (crono1) F6: CONTRARRELOJ 20:00 (after ds-pvp: its prize queue and cards)
 
+// (trofeos-modos) No game trophy inside the port's challenge modes (only the Boss Rush's own gold one, see trophy.h).
+namespace TrofeosModos {
+const char* Why() {
+	if (BossRush::g_phase.load() != BossRush::Phase::Off) return "Boss Rush en curso";
+	if (Libs::SaveData::SandboxActive()) return "Boss Rush (guardados aparte)";
+	if (Cadena::g_active.load() || Cadena::g_travel.load()) return "cadena de bots";
+	if (Pvp::g_bot_round.load()) return "Sala PVP con bot";
+	if (Crono::g_active.load()) return "Contrarreloj";
+	return nullptr;
+}
+const bool g_set = [] { Libs::Trophy::SetBlocker(&Why); return true; }();
+} // namespace TrofeosModos
+
 namespace Multiplayer {
 namespace On = Port::Online;
 std::mutex  g_m;

@@ -60,7 +60,7 @@ std::atomic<bool>                     g_bot_ready {false};   // placed, activate
 std::atomic<int64_t>                  g_bot_ready_ms {0};
 std::atomic<int>                      g_bot_max {0};         // the HP given to it (a player's)
 std::atomic<bool>                     g_bot_kill {false};    // its death, to send (op "pvp_bot_baja")
-bool                                  g_bot_round = false;   // a round with the bot runs (host)
+std::atomic<bool>                     g_bot_round {false};   // a round with the bot runs (host)
 // (pvp-bots8) The bot of the map the player is in (local/pvp-bots.h kSpecs), or null.
 const PvpBots::Spec* BotSpec() {
 	const uint32_t uid = BossRush::MapUid();

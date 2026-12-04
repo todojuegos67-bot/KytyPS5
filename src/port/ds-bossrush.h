@@ -35,6 +35,7 @@ struct Marker {
 	std::vector<int>      niveles;    // their reward tier, same order
 	bool                  dados = false; // rewards given after the restore
 	int                   diferencias = -1; // flag bits that differed after the return (-1 not checked yet)
+	std::string           vivo = "_SaveData"; // (rando-partida) the save folder the rush copied (_SaveData, -trucos, -randomizer)
 };
 
 std::filesystem::path MarkerFile(const std::filesystem::path& root); // <root>\_SaveData\port-bossrush.ini

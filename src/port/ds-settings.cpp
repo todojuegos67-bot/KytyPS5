@@ -1180,12 +1180,17 @@ bool CheatSaveExists() {
 	std::error_code ec;
 	return std::filesystem::is_directory(g_save_root + "_SaveData-trucos", ec);
 }
-void SelectSaveAtStart(bool online_or_rando) {
-	const bool want = !online_or_rando && CheatSaveOffline();
-	if (online_or_rando) std::printf("[trucos] partida: online o randomizer: siempre la limpia (_SaveData); nada de _SaveData-trucos\n");
+void SelectSaveAtStart(bool online, bool rando) {
+	if (Libs::SaveData::UseRandoSaveAtStart(rando)) { // (rando-partida) its own playthrough, never _SaveData nor _SaveData-trucos
+		g_cheat_save = 0;
+		return;
+	}
+	const bool want = !online && CheatSaveOffline();
+	if (online) std::printf("[trucos] partida: online: siempre la limpia (_SaveData); nada de _SaveData-trucos\n");
 	g_cheat_save = Libs::SaveData::UseCheatSaveAtStart(want) ? 2 : 0;
 }
 bool RequestCheatSave() {
+	if (Libs::SaveData::RandoSaveActive()) return true; // (rando-partida) the randomizer's save is never the online one
 	if (Libs::SaveData::CheatSaveActive()) {
 		g_cheat_save = 2;
 		return true;
