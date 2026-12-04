@@ -893,6 +893,31 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 				                              e.Get("sala_clave") ? e.Get("sala_clave")->AsStr() : std::string()}); // (rando-visita)
 		if (const J* i = j.Get("id")) state->id = i->AsStr();
 		if (const J* v = j.Get("cuenta_invasor")) state->invader = v->AsStr(); // (duelo1)
+		if (const J* v = j.Get("pvp"); v != nullptr && v->t == J::T::Obj) { // (pvp1)
+			auto&      P   = state->pvp;
+			const auto S   = [](const J* o, const char* k) { const J* x = o ? o->Get(k) : nullptr; return x ? x->AsStr() : std::string(); };
+			const auto I   = [](const J* o, const char* k) { const J* x = o ? o->Get(k) : nullptr; return x ? static_cast<int>(x->AsInt()) : 0; };
+			const auto B   = [](const J* o, const char* k) { const J* x = o ? o->Get(k) : nullptr; return x != nullptr && x->t == J::T::Bool && x->b; };
+			P.known = true;
+			if (const J* a = v->Get("salas"); a != nullptr && a->t == J::T::Arr)
+				for (const auto& e: a->a) P.rooms.push_back({S(&e, "anfitrion"), S(&e, "zona"), I(&e, "jugadores"), I(&e, "max"), B(&e, "en_curso")});
+			if (const J* m = v->Get("mia"); m != nullptr && m->t == J::T::Obj) {
+				P.mine = true;
+				P.host = S(m, "anfitrion"), P.zone = S(m, "zona"), P.item = S(m, "objeto_nombre");
+				P.i_host = B(m, "soy_anfitrion"), P.open = B(m, "abierta"), P.running = B(m, "en_curso");
+				P.area = I(m, "area"), P.sect = I(m, "sect"), P.spawn = I(m, "spawn"), P.left = I(m, "restante"), P.alive = I(m, "vivos");
+				P.total = I(m, "total"), P.max = I(m, "max"), P.kills = I(m, "bajas"), P.qty = I(m, "cantidad");
+				if (const J* t = m->Get("traer"); t != nullptr && t->t == J::T::Arr)
+					for (const auto& e: t->a) P.bring.push_back(e.AsStr());
+			}
+			if (const J* r = v->Get("resultado"); r != nullptr && r->t == J::T::Obj) {
+				P.result = true;
+				P.res_zone = S(r, "zona"), P.res_why = S(r, "motivo");
+				if (const J* c = r->Get("clasificacion"); c != nullptr && c->t == J::T::Arr)
+					for (const auto& e: c->a)
+						P.ranking.push_back({S(&e, "nombre"), S(&e, "objeto_nombre"), I(&e, "bajas"), I(&e, "almas"), I(&e, "objeto"), I(&e, "cantidad"), B(&e, "ganador"), B(&e, "anfitrion")});
+			}
+		}
 		if (const J* v = j.Get("puntos")) state->points = v->AsInt(); // (nivel1)
 		if (const J* v = j.Get("destino")) state->dest = v->AsStr(); // (invocar11)
 		if (const J* v = j.Get("regalo"); v != nullptr && v->t == J::T::Str) state->gift_answer = v->AsStr(); // (regalo2)

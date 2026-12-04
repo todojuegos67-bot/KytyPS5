@@ -116,6 +116,29 @@ struct InvokeState {
 		bool        session = false; // JOINED with me in the same game session
 	};
 	std::map<std::string, PeerPing> pings;      // name -> (empty: an old server, or nobody with a new client)
+	struct Pvp { // (pvp1) F3 > Sala PVP (ds-online-core.inc PvpEstado)
+		bool known = false; // the server has salas PVP
+		struct Sala {
+			std::string host, zone;
+			int         players = 0, max = 6;
+			bool        running = false;
+		};
+		std::vector<Sala> rooms;    // open salas of others
+		bool        mine = false;   // I am in one
+		std::string host, zone;
+		bool        i_host = false, open = false, running = false;
+		int         area = 0, sect = 0, spawn = 0, left = 0, alive = 0, total = 0, max = 6, kills = 0, qty = 1;
+		std::string item;
+		std::vector<std::string> bring; // host: red accountIds to touch
+		bool        result = false;     // a round ended (once)
+		std::string res_zone, res_why;
+		struct Row {
+			std::string name, item;
+			int         kills = 0, souls = 0, item_id = 0, qty = 0;
+			bool        winner = false, host = false;
+		};
+		std::vector<Row> ranking;
+	} pvp;
 };
 // (ranking1) The online level's ranking for the launcher (POST /kyty/ranking, read only): the top 5 and my place.
 struct RankingEntry {

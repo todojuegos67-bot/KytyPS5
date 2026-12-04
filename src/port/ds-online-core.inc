@@ -1152,6 +1152,242 @@ struct Server {
 		}
 		for (const auto& [sid, why]: end) RondaFin(sid, why);
 	}
+	// (pvp1) F3 > "Sala PVP": the host against everybody. Ghidra (eboot 01.007.000):
+	//  - the session holds 6 players: WorldMan ctor FUN_002edd60 writes param_1[0x166] = 0x6ffffffff (+0xb34 = 6), read
+	//    by FUN_002f1750; the summon FUN_003fa0c0 refuses a sign when phantoms >= that - 1: host + 5 phantoms.
+	//  - every player's team (chr+0xa8) comes from its chr type (chr+0xa4) by the table 0x24fdf48 (FUN_0032ac20); the
+	//    hit / hostility tables 0x2724740 / 0x2724810 (FUN_002fa110 / FUN_002fa090, 14 x 14 bytes by team) are 0 on
+	//    the diagonal for every team a player can have: two phantoms of the same type are never enemies. The game's own
+	//    SetTeamType (Lua, FUN_002072b0) refuses chr types 3, 4, 10, 11. So no all-against-all without writing the
+	//    game's data: the reds (signType 1, the duel's path) fight the host only.
+	// A host creates the sala: the server picks the scenario at random among the zones the host can reach (its emulator
+	// sends the mask), its emulator takes it there with the game's archstone warp (BossRush::GameWarp), then opens it.
+	// Players ask to enter (op "pvp_entrar"): accepted at once while there is room (max 5 reds), each enters the host's
+	// world as a red phantom through the duel's invisible red sign. The round: 300 s from the first red. A red's death =
+	// a kill for the host; the host's death = a kill for every red still in. It ends on time, when the host falls, when
+	// every red is gone, or when the host leaves. Winner(s): most kills (nobody killed anybody: the host, last standing).
+	// The prize, for each winner: 200 souls and an item whose quantity doubles with each kill (1, 2, 4, 8, 16 at most)
+	// and whose kind rises with the kills (moon grasses 1000..1003). Every player of the sala gets the same result.
+	struct SalaPvp {
+		std::string                 host;
+		int                         zona = 0;
+		double                      t_creada = 0, t_abierta = 0, t_inicio = 0, t_ultima = 0;
+		bool                        abierta = false, host_muerto = false;
+		std::vector<std::string>    rojos;    // names, in order of arrival
+		std::set<std::string>       fuera;    // reds dead or gone
+		std::map<std::string, int>  bajas;
+		std::vector<std::string>    traer;    // red accountIds for the host's emulator (delivered once)
+	};
+	struct ZonaPvp { int area, sect, spawn; const char* nombre; };
+	static constexpr ZonaPvp kZonasPvp[5] = {
+	    {2, 0, 999, "Palacio de Boletaria (1-1)"},   {6, 0, 999, "Mina del Colmillo de Piedra (2-1)"}, {4, 0, 999, "Torre de Latria (3-1)"},
+	    {3, 1, 999, "Santuario de las Tormentas (4-1)"}, {5, 0, 999, "Valle de la Corrupción (5-1)"}};
+	static constexpr int    kPvpMaxRojos = 5;     // 6 players: the host + 5 (session size, see above)
+	static constexpr double kPvpDuracion = 300.0; // seconds
+	std::map<std::string, SalaPvp> pvp_salas; // host name -> its sala
+	std::map<std::string, J>       pvp_res;   // name -> the last result (delivered once)
+	SalaPvp* PvpDe(const std::string& name) { // the sala this player is in (host or red still in)
+		if (auto it = pvp_salas.find(name); it != pvp_salas.end()) return &it->second;
+		for (auto& [h, s]: pvp_salas)
+			if (std::find(s.rojos.begin(), s.rojos.end(), name) != s.rojos.end() && s.fuera.count(name) == 0) return &s;
+		return nullptr;
+	}
+	static int PvpCantidad(int bajas) { return 1 << std::clamp(bajas, 0, 4); } // x2 per kill, at most 16
+	static int PvpObjeto(int bajas) { return 1000 + std::clamp(bajas, 0, 3); }  // Crescent / Half / Late / Full Moon Grass
+	static const char* PvpObjetoNombre(int bajas) {
+		static const char* n[4] = {"Hierba de la luna creciente", "Hierba de la media luna", "Hierba de la luna decreciente", "Hierba de la luna llena"};
+		return n[std::clamp(bajas, 0, 3)];
+	}
+	void PvpFin(const std::string& host, const std::string& motivo) {
+		auto it = pvp_salas.find(host);
+		if (it == pvp_salas.end()) return;
+		SalaPvp s = it->second;
+		pvp_salas.erase(it);
+		if (s.t_inicio == 0) { // nobody came: no round
+			J r = J::Obj();
+			r.Set("zona", J::Str(kZonasPvp[s.zona].nombre)); r.Set("motivo", J::Str(motivo)); r.Set("clasificacion", J::Arr());
+			pvp_res[host] = r;
+			Log("[pvp] sala de " + host + " cerrada sin ronda (" + motivo + ")");
+			return;
+		}
+		std::vector<std::string> todos {host};
+		for (const auto& n: s.rojos) todos.push_back(n);
+		int best = 0;
+		for (const auto& n: todos) best = std::max(best, s.bajas[n]);
+		std::vector<std::pair<int, std::string>> orden;
+		for (const auto& n: todos) orden.push_back({-s.bajas[n], n});
+		std::stable_sort(orden.begin(), orden.end());
+		J clas = J::Arr();
+		std::string res;
+		for (const auto& [nb, n]: orden) {
+			const int  b   = -nb;
+			const bool gan = best > 0 ? b == best : (n == host && !s.host_muerto);
+			J e = J::Obj();
+			e.Set("nombre", J::Str(n)); e.Set("bajas", J::Int(b)); e.Set("ganador", J::Bool(gan)); e.Set("anfitrion", J::Bool(n == host));
+			e.Set("almas", J::Int(gan ? 200 : 0));
+			e.Set("objeto", J::Int(gan ? PvpObjeto(b) : 0));
+			e.Set("objeto_nombre", J::Str(gan ? PvpObjetoNombre(b) : ""));
+			e.Set("cantidad", J::Int(gan ? PvpCantidad(b) : 0));
+			clas.Push(e);
+			res += (res.empty() ? "" : ", ") + n + " " + std::to_string(b) + (gan ? " (GANA)" : "");
+		}
+		J r = J::Obj();
+		r.Set("zona", J::Str(kZonasPvp[s.zona].nombre)); r.Set("motivo", J::Str(motivo)); r.Set("clasificacion", clas);
+		for (const auto& n: todos) pvp_res[n] = r;
+		Log("[pvp] sala de " + host + " termina (" + motivo + "): " + res);
+		Ev("sala PVP de " + host + " terminada (" + motivo + "): " + res);
+	}
+	void PvpBarrer() {
+		const double now = Now();
+		std::vector<std::pair<std::string, std::string>> fin;
+		for (auto& [h, s]: pvp_salas) {
+			auto seen = inv_seen.find(h);
+			if (seen == inv_seen.end() || now - seen->second > 60) { fin.push_back({h, "el anfitrion se ha ido"}); continue; }
+			if (s.t_inicio == 0 && now - s.t_creada > 600) { fin.push_back({h, "nadie ha entrado en 10 minutos"}); continue; }
+			if (s.t_inicio != 0 && now - s.t_inicio >= kPvpDuracion) { fin.push_back({h, "se acabo el tiempo"}); continue; }
+			for (const auto& n: s.rojos) // a red not seen for 60 s: gone
+				if (auto rs = inv_seen.find(n); s.fuera.count(n) == 0 && (rs == inv_seen.end() || now - rs->second > 60)) s.fuera.insert(n), s.t_ultima = now;
+			if (s.t_inicio != 0 && s.fuera.size() == s.rojos.size() && now - s.t_ultima > 8) fin.push_back({h, "el anfitrion queda en pie"});
+		}
+		for (const auto& [h, why]: fin) PvpFin(h, why);
+	}
+	// The "pvp" object of every /kyty/invocar answer for |name|.
+	J PvpEstado(const std::string& name) {
+		const double now = Now();
+		J out = J::Obj(), salas = J::Arr();
+		for (const auto& [h, s]: pvp_salas) {
+			if (h == name || !s.abierta || inv_grupo[h] != inv_grupo[name] || !PuedeEntrar(name, h)) continue;
+			int dentro = 1;
+			for (const auto& n: s.rojos) dentro += s.fuera.count(n) ? 0 : 1;
+			J e = J::Obj();
+			e.Set("anfitrion", J::Str(h)); e.Set("zona", J::Str(kZonasPvp[s.zona].nombre)); e.Set("jugadores", J::Int(dentro));
+			e.Set("max", J::Int(kPvpMaxRojos + 1)); e.Set("en_curso", J::Bool(s.t_inicio != 0));
+			salas.Push(e);
+		}
+		out.Set("salas", salas);
+		if (SalaPvp* s = PvpDe(name)) {
+			int vivos = s->host_muerto ? 0 : 1;
+			for (const auto& n: s->rojos) vivos += s->fuera.count(n) ? 0 : 1;
+			J m = J::Obj();
+			const ZonaPvp& z = kZonasPvp[s->zona];
+			m.Set("anfitrion", J::Str(s->host)); m.Set("soy_anfitrion", J::Bool(s->host == name));
+			m.Set("zona", J::Str(z.nombre)); m.Set("area", J::Int(z.area)); m.Set("sect", J::Int(z.sect)); m.Set("spawn", J::Int(z.spawn));
+			m.Set("abierta", J::Bool(s->abierta)); m.Set("en_curso", J::Bool(s->t_inicio != 0));
+			m.Set("restante", J::Int(s->t_inicio != 0 ? static_cast<long long>(std::max(0.0, kPvpDuracion - (now - s->t_inicio))) : static_cast<long long>(kPvpDuracion)));
+			m.Set("vivos", J::Int(vivos)); m.Set("total", J::Int(1 + static_cast<long long>(s->rojos.size()))); m.Set("max", J::Int(kPvpMaxRojos + 1));
+			const int b = s->bajas[name];
+			m.Set("bajas", J::Int(b)); m.Set("cantidad", J::Int(PvpCantidad(b))); m.Set("objeto_nombre", J::Str(PvpObjetoNombre(b)));
+			if (s->host == name && !s->traer.empty()) {
+				J t = J::Arr();
+				for (const auto& a: s->traer) t.Push(J::Str(a));
+				m.Set("traer", t);
+				s->traer.clear();
+			}
+			out.Set("mia", m);
+		}
+		if (auto r = pvp_res.find(name); r != pvp_res.end()) {
+			out.Set("resultado", r->second);
+			pvp_res.erase(r);
+		}
+		return out;
+	}
+	// The pvp ops; true when |op| was one of them (an error in *out / *status).
+	bool PvpOp(const std::string& op, const std::string& name, const std::string& to, const std::string& id, J* out, int* status) {
+		const double now = Now();
+		const auto fail = [&](const char* e, int st) { out->Set("ok", J::Bool(false)); out->Set("error", J::Str(e)); *status = st; return true; };
+		if (op == "pvp_crear") { // id: the mask of the zones the host can reach (bit i: kZonasPvp[i])
+			if (PvpDe(name) != nullptr) return fail("ya estas en una sala PVP", 409);
+			const int mask = std::atoi(id.c_str()) & 31;
+			std::vector<int> ok;
+			for (int i = 0; i < 5; i++) if (mask & (1 << i)) ok.push_back(i);
+			if (ok.empty()) return fail("no puedes ir a ninguna zona todavia", 409);
+			static std::mt19937 rng {std::random_device {}()};
+			SalaPvp s;
+			s.host     = name;
+			s.zona     = ok[std::uniform_int_distribution<size_t>(0, ok.size() - 1)(rng)];
+			s.t_creada = now;
+			pvp_salas[name] = s;
+			Log("[pvp] " + name + " crea una sala: escenario al azar " + kZonasPvp[s.zona].nombre);
+			Ev("sala PVP: " + name + " crea una sala en " + kZonasPvp[s.zona].nombre);
+			return true;
+		}
+		if (op == "pvp_abrir") { // id "1": the host stands in the zone; "0": the travel failed (the sala closes)
+			auto it = pvp_salas.find(name);
+			if (it == pvp_salas.end()) return fail("no tienes sala PVP", 404);
+			if (id != "1") { PvpFin(name, "el viaje al escenario fallo"); return true; }
+			it->second.abierta   = true;
+			it->second.t_abierta = now;
+			Log("[pvp] sala de " + name + " abierta en " + kZonasPvp[it->second.zona].nombre);
+			return true;
+		}
+		if (op == "pvp_cerrar") {
+			if (pvp_salas.count(name)) PvpFin(name, "el anfitrion cierra la sala");
+			return true;
+		}
+		if (op == "pvp_entrar") { // to (or id): the host
+			const std::string to_ = to.empty() ? id : to;
+			return PvpEntrar(name, to_, out, status);
+		}
+		return false;
+	}
+	bool PvpEntrar(const std::string& name, const std::string& to, J* out, int* status) {
+		const double now = Now();
+		const auto fail = [&](const char* e, int st) { out->Set("ok", J::Bool(false)); out->Set("error", J::Str(e)); *status = st; return true; };
+		{
+			auto it = pvp_salas.find(to);
+			if (it == pvp_salas.end() || !it->second.abierta) return fail("esa sala ya no existe", 404);
+			SalaPvp& s = it->second;
+			if (PvpDe(name) != nullptr) return fail("ya estas en una sala PVP", 409);
+			if (inv_grupo[to] != inv_grupo[name]) return fail("ese jugador usa otra contrasena de grupo", 409);
+			if (!PuedeEntrar(name, to)) { out->Set("ok", J::Bool(false)); out->Set("error", J::Str(NoPuedeEntrar(name, to, true))); *status = 409; return true; }
+			if (s.host_muerto) return fail("el anfitrion ha caido: la ronda termina", 409);
+			int dentro = 0;
+			for (const auto& n: s.rojos) dentro += s.fuera.count(n) ? 0 : 1;
+			if (dentro >= kPvpMaxRojos) return fail("la sala esta llena (6/6)", 409);
+			const J* ga = psn.accounts.Get(to);
+			const J* ra = psn.accounts.Get(name);
+			if (ga == nullptr || ra == nullptr) return fail("cuenta desconocida", 404);
+			const std::string host_id = ga->Get("accountId")->AsStr(), red_id = ra->Get("accountId")->AsStr();
+			if (std::find(s.rojos.begin(), s.rojos.end(), name) == s.rojos.end()) s.rojos.push_back(name);
+			s.fuera.erase(name);
+			if (s.t_inicio == 0) s.t_inicio = now; // the round starts with the first red
+			inv_activa[red_id] = {host_id, now}; // its invisible red sign goes to this host only
+			s.traer.push_back(red_id);
+			J r = J::Obj(); // the duel's "accepted" answer: the red's emulator does its countdown and puts the red sign down
+			r.Set("id", J::Str(Uuid())); r.Set("a", J::Str(to)); r.Set("si", J::Bool(true)); r.Set("invasion", J::Bool(true));
+			r.Set("sala_mundo", J::Str(inv_mundo[to])); r.Set("sala_clave", J::Str(inv_sala[to]));
+			inv_resp[name].push_back(r);
+			Log("[pvp] " + name + " entra en la sala de " + to + " como fantasma rojo (" + std::to_string(dentro + 2) + "/6)");
+			Ev("sala PVP: " + name + " entra en la sala de " + to);
+			return true;
+		}
+	}
+	// A death reported (op "duelo_muerte") by a player of a running sala: counted here (true), not as a duel.
+	bool PvpMuerte(const std::string& name) {
+		SalaPvp* s = PvpDe(name);
+		if (s == nullptr || s->t_inicio == 0) return false;
+		const double now = Now();
+		if (s->host == name) {
+			s->host_muerto = true;
+			for (const auto& n: s->rojos) if (s->fuera.count(n) == 0) s->bajas[n]++;
+			Log("[pvp] cae el anfitrion " + name + ": una baja para cada rojo en pie");
+			PvpFin(name, "el anfitrion ha caido");
+		} else {
+			s->fuera.insert(name);
+			s->bajas[s->host]++;
+			s->t_ultima = now;
+			Log("[pvp] cae " + name + ": baja para " + s->host + " (" + std::to_string(s->bajas[s->host]) + ")");
+		}
+		return true;
+	}
+	bool PvpSale(const std::string& name) { // op "duelo_fin" of a red still in a sala: out, no kill
+		SalaPvp* s = PvpDe(name);
+		if (s == nullptr || s->host == name) return false;
+		s->fuera.insert(name);
+		s->t_ultima = Now();
+		Log("[pvp] " + name + " sale de la sala de " + s->host + " sin morir");
+		return true;
+	}
 	std::map<std::string, std::string>     inv_sala;      // (invocar6) name -> randomizer sala ("" without it)
 	// (rando-visita) name -> its randomizer world "<seed>|<difficulty>|<worlds 0/1>" ("" without it), and whether its
 	// game can take another player's world live (randomizer online in mezcla: local/rando-msb.h AdoptaOn). A guest that
@@ -1211,7 +1447,9 @@ struct Server {
 		const std::string op = p.Get("op") ? p.Get("op")->AsStr() : "lista";
 		const std::string to = p.Get("to") ? p.Get("to")->AsStr() : "";
 		const std::string id = p.Get("id") ? p.Get("id")->AsStr() : "";
-		if (op == "invitar") {
+		if (PvpOp(op, name, to, id, &out, status)) { // (pvp1)
+			if (out.Get("ok") != nullptr) return out;
+		} else if (op == "invitar") {
 			if (to.empty() || to == name || psn.accounts.Get(to) == nullptr) {
 				out.Set("ok", J::Bool(false)); out.Set("error", J::Str("ese jugador no existe")); *status = 404; return out;
 			}
@@ -1301,6 +1539,7 @@ struct Server {
 				Log("[regalo] " + name + ": " + key + (unique ? " (unico)" : "") + " por los " + std::to_string(hasta + 50) + " puntos");
 				Ev("regalo: " + name + " recibe " + key + (unique ? " (unico)" : "") + " por llegar a " + std::to_string(hasta + 50) + " puntos");
 			}
+		} else if (op == "duelo_muerte" && PvpMuerte(name)) { // (pvp1) a death in a sala PVP
 		} else if (op == "duelo_muerte") { // (duelo2) this player died in a duel: the other one wins
 			const J* me = psn.accounts.Get(name);
 			const std::string acc = me ? me->Get("accountId")->AsStr() : "";
@@ -1330,6 +1569,7 @@ struct Server {
 			} else {
 				Log("[duelo] " + name + " muere sin duelo abierto");
 			}
+		} else if (op == "duelo_fin" && PvpSale(name)) { // (pvp1)
 		} else if (op == "duelo_fin") { // (duelo4) this player left the duel's session without dying: no win for anybody
 			const J* me = psn.accounts.Get(name);
 			const std::string acc = me ? me->Get("accountId")->AsStr() : "";
@@ -1427,6 +1667,8 @@ struct Server {
 					out.Set("destino", J::Str(std::string(b) + (ex != inv_pos_extra.end() ? ex->second : std::string())));
 				}
 		RondaBarrer(); // (ronda1) rounds whose session is gone or whose player left the game
+		PvpBarrer(); // (pvp1)
+		out.Set("pvp", PvpEstado(name));
 		if (auto c = copas.find(name); c != copas.end()) { // (ronda1) the cups of the rounds I was in, once
 			J arr = J::Arr();
 			for (auto& x: c->second) arr.Push(x);
