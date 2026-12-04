@@ -1323,6 +1323,19 @@ struct Server {
 			Log("[pvp] sala de " + name + " abierta en " + kZonasPvp[it->second.zona].nombre);
 			return true;
 		}
+		if (op == "pvp_bot_baja") { // (pvp-bots7) the host's bot fell in its running round: a kill for the host (streak too)
+			auto it = pvp_salas.find(name);
+			if (it == pvp_salas.end() || it->second.t_inicio == 0) {
+				if (it != pvp_salas.end() && it->second.abierta) it->second.t_inicio = now; // the bot started the round
+				else return true;
+			}
+			SalaPvp& s = it->second;
+			s.bajas[name]++;
+			s.racha[name]++;
+			s.mejor[name] = std::max(s.mejor[name], s.racha[name]);
+			Log("[pvp] " + name + " derrota a su bot: baja (" + std::to_string(s.bajas[name]) + ", racha " + std::to_string(s.racha[name]) + ")");
+			return true;
+		}
 		if (op == "pvp_cerrar") {
 			if (pvp_salas.count(name)) PvpFin(name, "el anfitrion cierra la sala");
 			return true;
