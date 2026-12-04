@@ -38,6 +38,36 @@ namespace PvpBots {
 constexpr uint64_t kEb       = 0x900000000ull;
 constexpr int32_t  kEntity   = 231; // (pvp-bots2) her own (1231 was not enough: see ApplyScript)
 constexpr int32_t  kCharaRow = 43;
+// (pvp-bots8) The game's own black phantoms used as bots (the game's files: MSB parts, CharaInit rows, map scripts):
+//  1-1 m02_00 c0000_0008 entity 231 CharaInit 43 (Miralda la Negra; hidden unless black tendency: QWC 20300, event 62)
+//  3-1 m04_00 c0000_0006 entity 550 CharaInit 61 (the black phantom before the association; hidden once killed: 195)
+//  4-1 m03_01 c0000_0006 entity 420 CharaInit 45 (Satsuki la Negra; hidden unless QWC 30120 and alive: 711)
+// Each spot: about 5 m from its map's start (the player part with entity 999): 1-1 start 17.55 21.23 -159.31, 3-1 start
+// 0.38 0.06 -9.24 (yaw 0), 4-1 start 7.97 94.04 -284.70 (yaw 5); the script lines that hide each one become "always".
+struct Spec {
+	const char* map;    // MSB file name
+	const char* part;   // its part
+	int32_t     ent, row;
+	float       pos[3];
+	int         area, block;
+	const char* world;
+	const char* anchor;      // the script line that hides it
+	const char* tests[2];    // the tests before it (made always-false / always-true)
+	const char* reps[2];
+};
+constexpr Spec kSpecs[] = {
+    {"m02_00_00_00", "c0000_0008", 231, 43, {14.5f, 21.23f, -155.0f}, 2, 0, "Boletaria 1-1", "InvalidBackRead( proxy, 231 );",
+     {"proxy:IsCompleteEvent(62) == true", "proxy:IsSuccessQWC(20300) == false"}, {"false", "false"}},
+    {"m04_00_00_00", "c0000_0006", 550, 61, {0.4f, 0.06f, -4.2f}, 4, 0, "Torre de Latria 3-1", "InvalidCharactor( proxy, 550 );",
+     {"proxy:IsCompleteEvent( 195 ) == false", nullptr}, {"true", nullptr}},
+    {"m03_01_00_00", "c0000_0006", 420, 45, {7.6f, 94.3f, -289.7f}, 3, 1, "Santuario de las Tormentas 4-1", "InvalidBackRead(proxy, 420);",
+     {"proxy:IsCompleteEvent(711) == false", "proxy:IsSuccessQWC(30120) == true"}, {"true", "true"}},
+};
+inline const Spec* SpecFor(int area, int block) {
+	for (const auto& sp: kSpecs)
+		if (sp.area == area && sp.block == block) return &sp;
+	return nullptr;
+}
 
 inline bool On() {
 	static const bool on = [] {
@@ -75,36 +105,64 @@ inline uint64_t Row(uint64_t tab, int32_t id) {
 }
 
 // Row 43 gets a random starting class's equipment and a random face (the game reads it when it creates the bot).
-inline void DressBot() {
+// (pvp-bots8) Row `row` of CharaInitParam: a class's equipment not used by the last bots (all 10 before repeating), a
+// random sex (npcPlayerSex +270), and its own face (npcPlayerFaceGenId +260, the row the game gives this phantom) made
+// new: FaceGenParam (paramdef: faceGeoData00..49 +0..49, faceTexData00..49 +50..99, hairStyle +100, hairColor_Base +101,
+// hairColor_R/G/B +102..104; rows of 128 bytes) — the geometry and texture bytes drawn around a random existing face
+// (+-48, within 0..255), the hair style and base colour taken from another existing face (valid values), the hair colour
+// random. There is no "physique" field in these params (CharaInitParam / FaceGenParam): the body is the class's armour.
+inline void DressBot(int32_t row_id, const char* who) {
 	static std::mt19937 rng {std::random_device {}()};
+	static std::vector<int> used; // classes of the last bots
 	const uint64_t      ci = ParamTable("CHARACTER_INIT_PARAM");
 	if (ci == 0) {
-		std::printf("[pvp-bot] CharaInitParam aun no esta en memoria: el bot sale con el equipo de Miralda\n");
+		std::printf("[pvp-bot] CharaInitParam aun no esta en memoria: el bot sale con su equipo original\n");
 		return;
 	}
-	const uint64_t row = Row(ci, kCharaRow);
-	const int      cls = 1000 + static_cast<int>(rng() % 10);
+	const uint64_t row = Row(ci, row_id);
+	if (used.size() >= 10) used.clear();
+	int cls = 0;
+	do cls = 1000 + static_cast<int>(rng() % 10);
+	while (std::find(used.begin(), used.end(), cls) != used.end());
+	used.push_back(cls);
 	const uint64_t src = Row(ci, cls);
 	if (row == 0 || src == 0) {
-		std::printf("[pvp-bot] filas CharaInit %d / %d no encontradas: equipo sin cambiar\n", kCharaRow, cls);
+		std::printf("[pvp-bot] filas CharaInit %d / %d no encontradas: equipo sin cambiar\n", row_id, cls);
 		return;
 	}
 	const int32_t think = *reinterpret_cast<const int32_t*>(row + 264);
 	std::memcpy(reinterpret_cast<void*>(row + 60), reinterpret_cast<const void*>(src + 60), 32); // weapons, shields, armour
-	int face = -1;
-	if (const uint64_t fg = ParamTable("FACE_PARAM_ST"); fg != 0) {
-		std::vector<int32_t> ids;
-		const uint16_t       n = *reinterpret_cast<const uint16_t*>(fg + 10);
+	const uint8_t sex = static_cast<uint8_t>(rng() % 2);
+	*reinterpret_cast<uint8_t*>(row + 270) = sex;
+	static std::map<int32_t, int32_t> own_face; // the row's own face id (kept: the first one seen)
+	if (own_face.count(row_id) == 0) own_face[row_id] = *reinterpret_cast<const int32_t*>(row + 260);
+	const int32_t face = own_face[row_id];
+	char          desc[160] = "sin cambios";
+	if (const uint64_t fg = ParamTable("FACE_PARAM_ST"); fg != 0 && face > 0) {
+		std::vector<uint64_t> faces;
+		const uint16_t        n = *reinterpret_cast<const uint16_t*>(fg + 10);
 		for (uint32_t r = 0; r < n; r++) {
 			const int32_t id = *reinterpret_cast<const int32_t*>(fg + 0x30 + r * 0xc);
-			if (id >= 3000 && id < 4000) ids.push_back(id);
+			if (id >= 3000 && id < 4000) faces.push_back(fg + *reinterpret_cast<const uint32_t*>(fg + 0x34 + r * 0xc));
 		}
-		if (!ids.empty()) face = ids[rng() % ids.size()], *reinterpret_cast<int32_t*>(row + 260) = face;
+		const uint64_t mine = Row(fg, face);
+		if (mine != 0 && faces.size() >= 2) {
+			const uint64_t base = faces[rng() % faces.size()], hair = faces[rng() % faces.size()];
+			uint8_t        out[105];
+			std::memcpy(out, reinterpret_cast<const void*>(base), 100);
+			for (int k = 0; k < 100; k++) out[k] = static_cast<uint8_t>(std::clamp(static_cast<int>(out[k]) + static_cast<int>(rng() % 97) - 48, 0, 255));
+			out[100] = *reinterpret_cast<const uint8_t*>(hair + 100);
+			out[101] = *reinterpret_cast<const uint8_t*>(hair + 101);
+			out[102] = static_cast<uint8_t>(rng() % 256), out[103] = static_cast<uint8_t>(rng() % 256), out[104] = static_cast<uint8_t>(rng() % 256);
+			std::memcpy(reinterpret_cast<void*>(mine), out, sizeof(out));
+			std::snprintf(desc, sizeof(desc), "cara %d nueva (geo0 %u, tex0 %u), pelo %u color base %u RGB %u/%u/%u", face, out[0], out[50], out[100], out[101], out[102],
+			              out[103], out[104]);
+		}
 	}
 	static const char* kClases[10] = {"Soldado", "Caballero", "Cazador", "Sacerdote", "Mago", "Errante", "Barbaro", "Ladron", "Caballero del templo", "Realeza"};
-	std::printf("[pvp-bot] fila CharaInit %d: equipo de la clase %d (%s: arma %d, escudo %d, armadura %d), cara %d, IA (think) %d\n", kCharaRow, cls,
-	            kClases[cls - 1000], *reinterpret_cast<const int32_t*>(row + 60), *reinterpret_cast<const int32_t*>(row + 68),
-	            *reinterpret_cast<const int32_t*>(row + 80), face, think);
+	std::printf("[pvp-bot] %s: fila CharaInit %d con la clase %d (%s: arma %d, escudo %d, armadura %d), sexo %s, %s, IA (think) %d\n", who, row_id, cls, kClases[cls - 1000],
+	            *reinterpret_cast<const int32_t*>(row + 60), *reinterpret_cast<const int32_t*>(row + 68), *reinterpret_cast<const int32_t*>(row + 80),
+	            sex ? "mujer" : "hombre", desc, think);
 }
 
 // The MSB as it is read: true when the bot's part was set (bytes changed in place, same size).
@@ -112,7 +170,10 @@ inline bool Apply(const std::string& path, std::vector<uint8_t>& b) {
 	if (!On()) return false;
 	std::string low = path;
 	for (auto& c: low) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
-	if (low.find("m02_00_00_00.msb") == std::string::npos) return false;
+	const Spec* sp = nullptr;
+	for (const auto& k: kSpecs)
+		if (low.find(std::string(k.map) + ".msb") != std::string::npos) sp = &k;
+	if (sp == nullptr) return false;
 	const auto I32 = [&](size_t o) { int32_t v = 0; if (o + 4 <= b.size()) std::memcpy(&v, b.data() + o, 4); return v; };
 	const auto I64 = [&](size_t o) { int64_t v = 0; if (o + 8 <= b.size()) std::memcpy(&v, b.data() + o, 8); return v; };
 	// the four tables (rando-msb.h ReadParams): find PARTS_PARAM_ST
@@ -126,7 +187,7 @@ inline bool Apply(const std::string& path, std::vector<uint8_t>& b) {
 		if (next <= static_cast<int64_t>(off)) break;
 		off = static_cast<uint64_t>(next);
 	}
-	if (parts_hdr == 0) return std::printf("[pvp-bot] m02_00: tabla de partes no encontrada, MSB original\n"), false;
+	if (parts_hdr == 0) return std::printf("[pvp-bot] %s: tabla de partes no encontrada, MSB original\n", sp->map), false;
 	const int32_t n = I32(parts_hdr + 0x10) - 1;
 	for (int32_t i = 0; i < n; i++) {
 		const int64_t p = I64(parts_hdr + 0x18 + static_cast<uint64_t>(i) * 8);
@@ -134,11 +195,11 @@ inline bool Apply(const std::string& path, std::vector<uint8_t>& b) {
 		const int64_t no = I64(p), eo = I64(p + 0x68), to = I64(p + 0x70);
 		if (no <= 0 || eo <= 0 || to <= 0 || static_cast<uint64_t>(p + to + 0x20) > b.size() || static_cast<uint64_t>(p + eo + 4) > b.size()) continue;
 		// the name (Shift-JIS / ASCII in this MSB, NUL-terminated)
-		static const char kName[] = "c0000_0008";
-		if (static_cast<uint64_t>(p + no) + sizeof(kName) > b.size() || std::memcmp(b.data() + p + no, kName, sizeof(kName)) != 0) continue;
+		const size_t nl = std::strlen(sp->part) + 1;
+		if (static_cast<uint64_t>(p + no) + nl > b.size() || std::memcmp(b.data() + p + no, sp->part, nl) != 0) continue;
 		const size_t td = static_cast<size_t>(p + to);
-		if (I32(static_cast<size_t>(p) + 8) != 2 || I32(static_cast<size_t>(p + eo)) != 231 || I32(td + 0x18) != kCharaRow) {
-			std::printf("[pvp-bot] m02_00: c0000_0008 no es la esperada (tipo %d, entidad %d, charaInit %d), MSB original\n", I32(static_cast<size_t>(p) + 8),
+		if (I32(static_cast<size_t>(p) + 8) != 2 || I32(static_cast<size_t>(p + eo)) != sp->ent || I32(td + 0x18) != sp->row) {
+			std::printf("[pvp-bot] %s: %s no es la esperada (tipo %d, entidad %d, charaInit %d), MSB original\n", sp->map, sp->part, I32(static_cast<size_t>(p) + 8),
 			            I32(static_cast<size_t>(p + eo)), I32(td + 0x18));
 			return false;
 		}
@@ -148,7 +209,7 @@ inline bool Apply(const std::string& path, std::vector<uint8_t>& b) {
 		// objects' 21.2). Collision 766 (h0003B0, the courtyard soldiers' c2000_0000..2: the nearest enemies' floor).
 		// Entity 231 KEPT: the 1-1 script's own lines for her (her death event 62, her corpse) still work; what hid her
 		// (InvalidBackRead(231) unless the world tendency is black) is taken out of the script in memory (ApplyScript).
-		const float   pos[3] = {14.5f, 21.23f, -155.0f};
+		const float* pos = sp->pos;
 		// (pvp-bots5) Log 20261204-020831-820: at the spot (Warp_forEvent) but never drawn and never moving: out of the
 		// active draw groups. Ghidra FUN_006c0df0 (0x6c1d1c..0x6c1db3): at load each character takes the DrawGroups
 		// (+0x44, 16 bytes) of the collision part its typedata +0x1C names (h0003B0 = part 766: draw 0xf/0x8, disp 0x8),
@@ -160,14 +221,14 @@ inline bool Apply(const std::string& path, std::vector<uint8_t>& b) {
 		std::memcpy(b.data() + p + 0x20, pos, 12);
 		std::memcpy(b.data() + td + 0x1C, &coll, 4);
 		std::memset(b.data() + p + 0x44, 0xFF, 32);
-		std::printf("[pvp-bot] m02_00: fantasma negro c0000_0008 (parte %d, entidad 231) movido a %.1f %.1f %.1f (5 m delante de la piedra), colision %d\n", i,
+		std::printf("[pvp-bot] %s: fantasma negro %s (parte %d, entidad %d) movido a %.1f %.1f %.1f (junto a la llegada), colision %d\n", sp->map, sp->part, i, sp->ent,
 		            pos[0], pos[1], pos[2], coll);
 		std::printf("[pvp-bot] grupos de dibujo (+0x44) y de visualizacion (+0x54) del bot: todos (activo en cualquier zona de 1-1)\n");
-		DressBot();
+		DressBot(sp->row, sp->world);
 		std::fflush(stdout);
 		return true;
 	}
-	std::printf("[pvp-bot] m02_00: c0000_0008 no encontrada, MSB original\n");
+	std::printf("[pvp-bot] %s: %s no encontrada, MSB original\n", sp->map, sp->part);
 	std::fflush(stdout);
 	return false;
 }
@@ -186,14 +247,20 @@ struct ScriptEdit {
 };
 inline std::vector<ScriptEdit> PlanScript(const std::string& d) {
 	std::vector<ScriptEdit> out;
-	const size_t            inv = d.find("InvalidBackRead( proxy, 231 );");
-	if (inv == std::string::npos) return out;
-	for (const char* t: {"proxy:IsCompleteEvent(62) == true", "proxy:IsSuccessQWC(20300) == false"}) {
-		const size_t at = d.rfind(t, inv);
-		if (at == std::string::npos || inv - at > 700) return {};
-		std::string rep = "false";
-		rep.resize(std::strlen(t), ' ');
-		out.push_back({at, rep});
+	for (const auto& sp: kSpecs) { // (pvp-bots8) each bot's hiding lines
+		const size_t inv = d.find(sp.anchor);
+		if (inv == std::string::npos) continue;
+		std::vector<ScriptEdit> mine;
+		bool                    ok = true;
+		for (int k = 0; k < 2 && sp.tests[k] != nullptr; k++) {
+			const size_t at = d.rfind(sp.tests[k], inv);
+			if (at == std::string::npos || inv - at > 900) { ok = false; break; }
+			std::string rep = sp.reps[k];
+			rep.resize(std::strlen(sp.tests[k]), ' ');
+			mine.push_back({at, rep});
+		}
+		if (ok) out.insert(out.end(), mine.begin(), mine.end());
+		std::printf("[pvp-bot] script: %s (entidad %d) %s\n", sp.world, sp.ent, ok ? "ya no se oculta (lineas cambiadas en memoria)" : "NO: lineas no encontradas");
 	}
 	return out;
 }
@@ -217,7 +284,7 @@ inline void ApplyScript(const std::string& path, int64_t offset, void* buf, uint
 			if (data.empty() && offset == 0) data.assign(static_cast<const char*>(buf), got);
 			it = plans.emplace(path, PlanScript(data)).first;
 			if (!it->second.empty()) {
-				std::printf("[pvp-bot] script %s: la condicion que oculta a Miralda (entidad 231) pasa a falsa en memoria (2 cambios)\n", path.c_str());
+				std::printf("[pvp-bot] script %s: %zu cambios en memoria\n", path.c_str(), it->second.size());
 				std::fflush(stdout);
 			}
 		}
