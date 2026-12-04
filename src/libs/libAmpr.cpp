@@ -2183,6 +2183,12 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
 	}
 	// (niebla2) The map scripts (script/*.luabnd, *.lua) come through here (AMPR), not through read/pread: niebla1 only
 	// hooked those and never saw one (log 20261201-014138-794: no "[niebla]" line at all). The same in-memory edit.
+	if (result == OK && bytes_read != nullptr && *bytes_read > 0 && PvpBots::On() && PvpBots::IsMapScript(host_path)) { // (pvp-bots2)
+		const auto n        = *bytes_read;
+		const bool prepared = LibKernel::Memory::PrepareHostOverwrite(destination, n);
+		PvpBots::ApplyScript(host_path, static_cast<int64_t>(file_offset), reinterpret_cast<void*>(destination), static_cast<uint32_t>(n));
+		LibKernel::Memory::FinishHostOverwrite(destination, n, prepared);
+	}
 	if (result == OK && bytes_read != nullptr && *bytes_read > 0 && NieblaMulti::On() && NieblaMulti::IsScript(host_path)) {
 		const auto n        = *bytes_read;
 		const bool prepared = LibKernel::Memory::PrepareHostOverwrite(destination, n);

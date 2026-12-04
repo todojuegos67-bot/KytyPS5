@@ -271,7 +271,7 @@ void OnState(const PS& in, const std::string& me) {
 bool Showing() {
 	std::lock_guard lock(m);
 	static const bool bots = [] { const char* v = std::getenv("KYTY_PVP_BOTS"); return v != nullptr && v[0] == '1'; }(); // (pvp-bots1) its bar
-	return (g_st.mine && (g_st.running || g_st.i_host)) || !g_results.empty() || g_hud_on || !g_cards.empty() || g_card_on || (bots && BossRush::ChrByEntity(1231) != 0);
+	return (g_st.mine && (g_st.running || g_st.i_host)) || !g_results.empty() || g_hud_on || !g_cards.empty() || g_card_on || (bots && BossRush::ChrByEntity(231) != 0);
 }
 
 // A number with a soft glow (the prize when it grows).
@@ -418,19 +418,28 @@ void Draw(float width, float height) {
 			k++;
 		}
 	}
-	// ---- (pvp-bots1) KYTY_PVP_BOTS=1: the bot's bar (local/pvp-bots.h: entity 1231 in 1-1), its random name, while it
+	// ---- (pvp-bots1) KYTY_PVP_BOTS=1: the bot's bar (local/pvp-bots.h: entity 231 in 1-1), its random name, while it
 	// lives near: FUN_00350930's entity table (BossRush::ChrByEntity), HP chr+0x710 / max chr+0x718.
 	static const bool bots = [] { const char* v = std::getenv("KYTY_PVP_BOTS"); return v != nullptr && v[0] == '1'; }();
 	if (bots) {
 		static std::string name;
 		static int         last_hp = -1;
-		const uint64_t     c       = BossRush::ChrByEntity(1231);
+		const uint64_t     c       = BossRush::ChrByEntity(231);
 		const int          hp = c ? BossRush::Rd32s(c + 0x710) : -1, mx = c ? BossRush::Rd32s(c + 0x718) : 0;
+		{ // (pvp-bots2) said while she is not there (every 10 s, 12 times): the map may not be 1-1 yet
+			static auto said = std::chrono::steady_clock::now();
+			static int  n    = 0;
+			if (c == 0 && n < 12 && std::chrono::steady_clock::now() - said > std::chrono::seconds(10)) {
+				said = std::chrono::steady_clock::now(), n++;
+				std::printf("[pvp-bot] la entidad 231 (Miralda, el bot) no existe ahora en ChrInsMan (mapa 0x%08x)\n", BossRush::MapUid());
+				std::fflush(stdout);
+			}
+		}
 		if (c != 0 && name.empty()) {
 			static const char* kN[] = {"Garl el Errante", "Yuria de las Sombras", "Ostrava el Negro", "Selen la Fria", "Doran Sin Luz", "Mira la Cenicienta",
 			                           "Biorr el Hueco", "Ainsel la Tenue", "Vane el Roto", "Lys de Latria"};
 			name = kN[std::random_device {}() % 10];
-			std::printf("[pvp-bot] en el juego: %s (entidad 1231), vida %d/%d\n", name.c_str(), hp, mx);
+			std::printf("[pvp-bot] en el juego: %s (entidad 231), vida %d/%d\n", name.c_str(), hp, mx);
 			std::fflush(stdout);
 		}
 		if (c != 0 && hp != last_hp && (hp == 0 || last_hp == -1)) {

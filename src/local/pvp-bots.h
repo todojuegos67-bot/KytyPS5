@@ -20,7 +20,12 @@
 //    ("CHARACTER_INIT_PARAM" / "FACE_PARAM_ST"), not by a guessed index.
 // What changes: only the bytes of that one part of the MSB as it is read (entity, position, collision) and row 43's
 // equipment and face in memory. Nothing of the game's code. Safety net: any check that fails leaves the MSB original.
+#include <algorithm>
 #include <cmath>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <mutex>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -31,7 +36,7 @@
 
 namespace PvpBots {
 constexpr uint64_t kEb       = 0x900000000ull;
-constexpr int32_t  kEntity   = 1231;
+constexpr int32_t  kEntity   = 231; // (pvp-bots2) her own (1231 was not enough: see ApplyScript)
 constexpr int32_t  kCharaRow = 43;
 
 inline bool On() {
@@ -137,13 +142,17 @@ inline bool Apply(const std::string& path, std::vector<uint8_t>& b) {
 			            I32(static_cast<size_t>(p + eo)), I32(td + 0x18));
 			return false;
 		}
-		const float   pos[3] = {12.0f, 21.2f, -135.0f}; // between the 1-1 start (17.55 21.23 -159.31) and the first soldier
-		const int32_t ent = kEntity, coll = 766;          // the courtyard floor (the soldier c2000_0000's)
+		// (pvp-bots2) right out of the archstone: 5 m in front of the 1-1 start (entity 999, 17.55 21.23 -159.31), toward
+		// the archstone o0301_0000 (18.5 21.5 -150.4) and the courtyard, beside the stone (14.5, -155.0: no object there;
+		// the nearest objects o0105_0011 8.5 -156.8 and o0106_0023 8.6 -152.0); floor height 21.23 (the start's, the
+		// objects' 21.2). Collision 766 (h0003B0, the courtyard soldiers' c2000_0000..2: the nearest enemies' floor).
+		// Entity 231 KEPT: the 1-1 script's own lines for her (her death event 62, her corpse) still work; what hid her
+		// (InvalidBackRead(231) unless the world tendency is black) is taken out of the script in memory (ApplyScript).
+		const float   pos[3] = {14.5f, 21.23f, -155.0f};
+		const int32_t coll   = 766;
 		std::memcpy(b.data() + p + 0x20, pos, 12);
-		// (its rotation, 0 180 0, is kept: it faces the start)
-		std::memcpy(b.data() + p + eo, &ent, 4);
 		std::memcpy(b.data() + td + 0x1C, &coll, 4);
-		std::printf("[pvp-bot] m02_00: parte clonada del fantasma negro c0000_0008 (parte %d) -> entidad %d en %.1f %.1f %.1f, colision %d\n", i, ent,
+		std::printf("[pvp-bot] m02_00: fantasma negro c0000_0008 (parte %d, entidad 231) movido a %.1f %.1f %.1f (5 m delante de la piedra), colision %d\n", i,
 		            pos[0], pos[1], pos[2], coll);
 		DressBot();
 		std::fflush(stdout);
@@ -152,5 +161,63 @@ inline bool Apply(const std::string& path, std::vector<uint8_t>& b) {
 	std::printf("[pvp-bot] m02_00: c0000_0008 no encontrada, MSB original\n");
 	std::fflush(stdout);
 	return false;
+}
+
+// (pvp-bots2) Log 20261204-014453-271: the part was changed (entity 1231) but no character ever had entity 1231, and
+// Bluepoint's own instance list (scripts/worlds/m02_00_00_00/_cmn/m02_00_00_00_legacy_instances.cgpr) names her
+// "c0000_0008_blackphantom_miralda" apart from the MSB. What decides whether she is there is the map script
+// (m02_00_00_00.lua, "appearance judgment of Miralda Black"):
+//     if proxy:IsCompleteEvent(62) == true or proxy:IsSuccessQWC(20300) == false then ... InvalidBackRead( proxy, 231 )
+// i.e. hidden unless the world tendency is black (QWC 20300) and she was never killed (62). In memory only (the read
+// buffer, as niebla-multi.h edits the fog walls; same length, so the BND's offsets hold), both tests become "false":
+// she always comes, alive.
+struct ScriptEdit {
+	uint64_t    at;
+	std::string bytes;
+};
+inline std::vector<ScriptEdit> PlanScript(const std::string& d) {
+	std::vector<ScriptEdit> out;
+	const size_t            inv = d.find("InvalidBackRead( proxy, 231 );");
+	if (inv == std::string::npos) return out;
+	for (const char* t: {"proxy:IsCompleteEvent(62) == true", "proxy:IsSuccessQWC(20300) == false"}) {
+		const size_t at = d.rfind(t, inv);
+		if (at == std::string::npos || inv - at > 700) return {};
+		std::string rep = "false";
+		rep.resize(std::strlen(t), ' ');
+		out.push_back({at, rep});
+	}
+	return out;
+}
+inline bool IsMapScript(const std::string& path) {
+	std::string l = path;
+	for (auto& c: l) c = static_cast<char>(c == '\\' ? '/' : (c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
+	return l.find("/script/") != std::string::npos &&
+	       ((l.size() > 7 && l.compare(l.size() - 7, 7, ".luabnd") == 0) || (l.size() > 4 && l.compare(l.size() - 4, 4, ".lua") == 0));
+}
+inline void ApplyScript(const std::string& path, int64_t offset, void* buf, uint32_t got) {
+	if (!On() || got == 0 || offset < 0 || !IsMapScript(path)) return;
+	static std::mutex                                     mu;
+	static std::map<std::string, std::vector<ScriptEdit>> plans;
+	std::vector<ScriptEdit>                               edits;
+	{
+		std::lock_guard lock(mu);
+		auto            it = plans.find(path);
+		if (it == plans.end()) {
+			std::ifstream f(path, std::ios::binary);
+			std::string   data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+			if (data.empty() && offset == 0) data.assign(static_cast<const char*>(buf), got);
+			it = plans.emplace(path, PlanScript(data)).first;
+			if (!it->second.empty()) {
+				std::printf("[pvp-bot] script %s: la condicion que oculta a Miralda (entidad 231) pasa a falsa en memoria (2 cambios)\n", path.c_str());
+				std::fflush(stdout);
+			}
+		}
+		edits = it->second;
+	}
+	const uint64_t from = static_cast<uint64_t>(offset), to = from + got;
+	for (const auto& e: edits) {
+		const uint64_t a = std::max(from, e.at), b = std::min(to, e.at + e.bytes.size());
+		if (a < b) std::memcpy(static_cast<uint8_t*>(buf) + (a - from), e.bytes.data() + (a - e.at), b - a);
+	}
 }
 } // namespace PvpBots
