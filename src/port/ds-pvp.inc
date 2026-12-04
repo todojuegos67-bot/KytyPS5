@@ -9,7 +9,7 @@
 // The zones the host can reach: Boletaria (1-1) always; the other four worlds once the Phalanx is dead (flag 4096,
 // BossRush::kBosses[0]: the Nexus opens the other archstones then).
 // Included by ds-menu.cpp after ds-bossrush.inc. Logs [pvp].
-namespace Cadena { void OnBotDead(const std::string& name); void Start(); extern std::atomic<bool> g_active; } // (cadena1) ds-cadena.inc
+namespace Cadena { void QueueBotDead(const std::string& name); void Start(); extern std::atomic<bool> g_active; } // (cadena1) ds-cadena.inc
 #include "local/pvp-bots.h" // (pvp-bots8) the bots' specs (maps, parts, entities, spots)
 namespace Pvp {
 namespace Inv = Loader::DemonsSoulsInventory;
@@ -55,7 +55,7 @@ std::chrono::steady_clock::time_point g_item_retry {};
 constexpr float                       kResLen = 11.0f;      // the final screen, seconds
 // (pvp-bots7) The bot in the sala (local/pvp-bots.h: KYTY_PVP_BOTS=1, 1-1's black phantom, entity 231).
 bool BotsAvailable() { static const bool on = [] { const char* v = std::getenv("KYTY_PVP_BOTS"); return v != nullptr && v[0] == '1'; }(); return on; }
-std::atomic<bool>                     g_bots_on {true};      // the tab's "Bots: Sí / No" (only meaningful with KYTY_PVP_BOTS=1)
+std::atomic<bool>                     g_bots_on {false};      // the tab's "Bots: Sí / No" (only meaningful with KYTY_PVP_BOTS=1)
 std::atomic<bool>                     g_bot_ready {false};   // placed, activated and its HP set (the bar may show)
 std::atomic<int64_t>                  g_bot_ready_ms {0};
 std::atomic<int>                      g_bot_max {0};         // the HP given to it (a player's)
@@ -89,16 +89,7 @@ void BotSet(bool on) {
 		             {0x1f9490, on ? 1 : 0, "SetColiEnable"}, {0x1fa530, on ? 1 : 0, "EnableLogic"}};
 		for (const auto& cl: calls) reinterpret_cast<F>(E + cl.fn)(man, ent, cl.b);
 		const uint64_t c = BossRush::ChrByEntity(ent), cm = BossRush::Rd64(BossRush::Rd64(E + 0x27cf378) + 0x258);
-		if (on && c != 0 && cm != 0) {
-			const int pmax = BossRush::Rd32s(cm + 0x718);
-			if (pmax > 0 && pmax < 100000) {
-				const int hp = static_cast<int>(pmax * (0.9f + 0.2f * static_cast<float>(std::random_device {}() % 1001) / 1000.0f));
-				*reinterpret_cast<volatile int32_t*>(c + 0x718) = hp;
-				*reinterpret_cast<volatile int32_t*>(c + 0x710) = hp;
-				g_bot_max = hp;
-				std::printf("[pvp-bot] vida de jugador: %d (tu vida maxima %d, +-10 %%), escrita en chr +0x718 / +0x710\n", hp, pmax);
-			}
-		}
+		(void)cm; // (pvp-bots9) its own HP kept (the user: "la vida déjala como estaba")
 		std::printf("[pvp-bot] bot %s (SetDisable / Backread / Draw / Coli / Logic): chr %s, vida %d/%d\n", on ? "ACTIVADO" : "RETIRADO", c ? "presente" : "NO",
 		            c ? BossRush::Rd32s(c + 0x710) : -1, c ? BossRush::Rd32s(c + 0x718) : -1);
 		std::fflush(stdout);
@@ -130,33 +121,30 @@ int ZoneMask() {
 // The list's rows in the "Sala PVP" tab (Invocar::g_m held by the caller; m taken here).
 size_t RowCount() {
 	std::lock_guard lock(m);
-	return 3 + (g_st.mine ? 0 : g_st.rooms.size()); // (pvp-bots7) row 1: Bots; (cadena1) row 2: the chain
+	return 2 + (g_st.mine ? 0 : g_st.rooms.size()); // (cadena2) row 1: "Bot aleatorio"
 }
 std::string RowText(size_t i) {
 	std::lock_guard lock(m);
 	if (i == 0) {
 		if (!g_st.known) return I18n::T("Sala PVP: el servidor no la tiene todavía (actualízalo)");
-		if (!g_st.mine) return I18n::T("Crear una sala PVP (escenario al azar)");
+		if (!g_st.mine) return I18n::T("Crear sala PVP (escenario al azar)");
 		if (g_st.i_host) {
 			if (!g_st.open) return std::string(I18n::T("Viajando al escenario: ")) + g_st.zone + "...";
 			return std::string(I18n::T("Cerrar mi sala")) + " · " + g_st.zone + " · " + std::to_string(g_st.total) + "/" + std::to_string(g_st.max);
 		}
 		return std::string(I18n::T("Estás en la sala de ")) + g_st.host + " · " + g_st.zone;
 	}
-	if (i == 1) // (pvp-bots7)
-		return !BotsAvailable() ? std::string(I18n::T("Bots: no disponibles (necesitan KYTY_PVP_BOTS=1; de momento 1 bot en Boletaria 1-1)"))
-		                        : std::string(I18n::T("Bots en tu sala: ")) + I18n::T(g_bots_on.load() ? "Sí (1, en Boletaria 1-1)" : "No");
-	if (i == 2) // (cadena1)
-		return !BotsAvailable() ? std::string(I18n::T("Cadena de bots: no disponible (necesita KYTY_PVP_BOTS=1)"))
-		                        : std::string(I18n::T(Cadena::g_active.load() ? "Cadena de bots: en marcha (F6 para abandonar)" : "Empezar la CADENA DE BOTS (un rival tras otro, premios crecientes)"));
-	if (i - 3 >= g_st.rooms.size()) return "";
-	const auto& r = g_st.rooms[i - 3];
+	if (i == 1) // (cadena2) the random bot (a chain of them)
+		return !BotsAvailable() ? std::string(I18n::T("Bot aleatorio: necesita KYTY_PVP_BOTS=1"))
+		                        : std::string(I18n::T(Cadena::g_active.load() ? "Bot aleatorio: en marcha (F6 abandona)" : "Bot aleatorio (premios crecientes)"));
+	if (i - 2 >= g_st.rooms.size()) return "";
+	const auto& r = g_st.rooms[i - 2];
 	return std::string(I18n::T("Sala de ")) + r.host + " · " + r.zone + " · " + std::to_string(r.players) + "/" + std::to_string(r.max) + " · " +
 	       I18n::T(r.running ? "en curso" : "abierta");
 }
 bool RowFull(size_t i) {
 	std::lock_guard lock(m);
-	return i >= 3 && i - 3 < g_st.rooms.size() && g_st.rooms[i - 3].players >= g_st.rooms[i - 3].max;
+	return i >= 2 && i - 2 < g_st.rooms.size() && g_st.rooms[i - 2].players >= g_st.rooms[i - 2].max;
 }
 // Enter on a row (Invocar::g_m held: Invocar::Queue).
 void Choose(size_t i) {
@@ -164,6 +152,16 @@ void Choose(size_t i) {
 	{
 		std::lock_guard lock(m);
 		st = g_st;
+	}
+	if (i == 1) { // (cadena2) the random bot: from anywhere, with or without the server
+		if (!BotsAvailable() || Cadena::g_active.load()) return;
+		if (Invocar::g_net_state.load() != 0) {
+			Invocar::g_error = I18n::T("Bot aleatorio: no se puede en una sesion online (vuelve a tu mundo o despide a los invitados)");
+			return;
+		}
+		Invocar::g_panel = false;
+		Cadena::Start();
+		return;
 	}
 	if (!st.known) return;
 	if (i == 0) {
@@ -179,22 +177,14 @@ void Choose(size_t i) {
 			Invocar::Queue("pvp_cerrar", "", false);
 			std::printf("[pvp] cerrar mi sala\n");
 		}
-	} else if (i == 1) { // (pvp-bots7)
-		if (BotsAvailable()) g_bots_on = !g_bots_on.load();
-		std::printf("[pvp] bots en la sala: %s\n", g_bots_on.load() ? "si" : "no");
-	} else if (i == 2) { // (cadena1)
-		if (BotsAvailable() && !Cadena::g_active.load() && Invocar::g_net_state.load() == 0) {
-			Invocar::g_panel = false;
-			Cadena::Start();
-		}
-	} else if (i - 3 < st.rooms.size() && !st.mine) {
+	} else if (i - 2 < st.rooms.size() && !st.mine) {
 		if (Invocar::g_net_state.load() != 0) {
 			Invocar::g_error = I18n::T("Para entrar en una sala PVP no puedes estar en una sesión");
 			return;
 		}
-		Invocar::Queue("pvp_entrar", st.rooms[i - 3].host, false);
+		Invocar::Queue("pvp_entrar", st.rooms[i - 2].host, false);
 		Invocar::g_panel = false;
-		std::printf("[pvp] pedir entrar en la sala de %s\n", st.rooms[i - 3].host.c_str());
+		std::printf("[pvp] pedir entrar en la sala de %s\n", st.rooms[i - 2].host.c_str());
 	}
 	std::fflush(stdout);
 }
@@ -532,7 +522,7 @@ void Draw(float width, float height) {
 			if (hp == 0) {
 				std::printf("[pvp-bot] %s ha caido\n", name.c_str()), std::fflush(stdout);
 				if (g_bot_round) g_bot_kill = true; // (pvp-bots7) sent with the next answer
-				Cadena::OnBotDead(name); // (cadena1) the bots' chain: a victory
+				Cadena::QueueBotDead(name); // (cadena2) a victory, handled by Cadena::Tick (Pvp::m is held here)
 			}
 			last_hp = hp;
 		}
@@ -557,15 +547,6 @@ void Draw(float width, float height) {
 				const float    dp = have && mine ? std::sqrt((pos[0] - me[0]) * (pos[0] - me[0]) + (pos[2] - me[2]) * (pos[2] - me[2])) : -1.0f;
 				std::printf("[pvp-bot] %s: posicion %.1f %.1f %.1f, a %.1f m del sitio y %.1f m de ti, vida %d/%d, tipo chr %d, mapa 0x%08x\n", name.c_str(), pos[0], pos[1],
 				            pos[2], d, dp, hp, mx, BossRush::Rd32s(c + 0xa4), BossRush::MapUid());
-				if (const int want = g_bot_max.load(); want > 0 && mx != want && hp > 0) { // (pvp-bots7) a copy that restored its HP?
-					std::printf("[pvp-bot] su vida maxima volvio a %d (el juego la restauro): se pone de nuevo a %d\n", mx, want);
-					Inv::Post([c, want] {
-						if (BotEnt() < 0 || BossRush::ChrByEntity(BotEnt()) != c) return;
-						const int cur = BossRush::Rd32s(c + 0x710);
-						*reinterpret_cast<volatile int32_t*>(c + 0x718) = want;
-						if (cur > want) *reinterpret_cast<volatile int32_t*>(c + 0x710) = want;
-					});
-				}
 				if (have && (d > 3.0f || !g_bot_ready.load()) && warps < 3) { // (pvp-bots8) also when placed but not yet activated
 					warps++;
 					// (pvp-bots4) Ghidra 01.007.000: the game's own ChrCtrl::Warp_forEvent FUN_0038ad10 (ctrl, pos, ang, interp,

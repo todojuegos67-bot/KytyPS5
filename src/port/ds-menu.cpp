@@ -6740,28 +6740,43 @@ void DrawContrarreloj(float width, float height) {
 	// the measures (RANDOMIZER's: title Px(22) spacing U(0.5), sub Px(16), the label / value rows at Px(18))
 	const char* title = "CONTRARRELOJ";
 	const char* sub   = "20:00";
-	const float tsz = Px(22), tsp = U(0.5f), ssz = Px(16), cfs = Px(18);
 	const char* kEstado = I18n::T("ESTADO:"), *kRecord = I18n::T("R\xC3\x89" "CORD:");
 	const char* vEstado = on ? I18n::T("ACTIVADO") : I18n::T("DESACTIVADO");
 	char        vRecord[24];
 	if (best >= 0) std::snprintf(vRecord, sizeof(vRecord), "%d", best);
 	else std::snprintf(vRecord, sizeof(vRecord), "%s", "\xE2\x80\x94");
-	const float mr      = std::round(th * 0.34f);                     // the icon (RANDOMIZER's medal, off size)
-	const float col2_w  = std::max(Spaced(nullptr, cinzel, tsz, {0, 0}, 0, title, tsp), Spaced(nullptr, cinzel, ssz, {0, 0}, 0, sub, 0.0f));
-	const float labw    = std::max(Spaced(nullptr, cinzel, cfs, {0, 0}, 0, kEstado, 0.0f), Spaced(nullptr, cinzel, cfs, {0, 0}, 0, kRecord, 0.0f));
-	const float valw    = std::max(Spaced(nullptr, cinzel, cfs, {0, 0}, 0, vEstado, 0.0f), Spaced(nullptr, cinzel, cfs, {0, 0}, 0, vRecord, 0.0f));
-	const float col3_w  = labw + Px(5) + valw;
-	const float gap     = std::max(Px(4), (th - 2.0f * cfs) / 3.0f);
-	const float medr    = std::round(std::min((2.0f * cfs + gap) * 0.5f * 0.62f, th * 0.26f)); // the medal and its ribbon fit two text rows
+	// (crono6) It never covers JUGAR: the width allowed is the free room up to the right column (g_tiles_limit, its
+	// left x, set each frame) minus a margin. Measured at full size; too wide: every size scaled down to fit; below 60 %
+	// the medals' column is left out rather than overlap.
+	const float maxw = g_tiles_limit > 0.0f ? g_tiles_limit - Px(16) - tx : 1e9f;
+	float       sc = 1.0f, tsz = 0, tsp = 0, ssz = 0, cfs = 0, mr = 0, col2_w = 0, labw = 0, valw = 0, col3_w = 0, gap = 0, medr = 0, col4_w = 0;
+	float       x_icon = 0, x2 = 0, sep1 = 0, x3 = 0, sep2 = 0, x4 = 0, cw_total = 0;
+	bool        medals = true;
 	char        cnt[3][12];
-	float       cntw[3], col4_w = 0;
-	for (int m = 0; m < 3; m++) {
-		std::snprintf(cnt[m], sizeof(cnt[m]), "%d", n[m + 1]);
-		cntw[m] = Spaced(nullptr, cinzel, cfs, {0, 0}, 0, cnt[m], 0.0f);
-		col4_w += 2 * medr + Px(4) + cntw[m] + (m < 2 ? Px(10) : 0.0f);
+	float       cntw[3] {};
+	for (int pass = 0; pass < 4; pass++) {
+		tsz = Px(22) * sc, tsp = U(0.5f) * sc, ssz = Px(16) * sc, cfs = Px(18) * sc;
+		mr     = std::round(th * 0.34f * std::max(sc, 0.7f));
+		col2_w = std::max(Spaced(nullptr, cinzel, tsz, {0, 0}, 0, title, tsp), Spaced(nullptr, cinzel, ssz, {0, 0}, 0, sub, 0.0f));
+		labw   = std::max(Spaced(nullptr, cinzel, cfs, {0, 0}, 0, kEstado, 0.0f), Spaced(nullptr, cinzel, cfs, {0, 0}, 0, kRecord, 0.0f));
+		valw   = std::max(Spaced(nullptr, cinzel, cfs, {0, 0}, 0, vEstado, 0.0f), Spaced(nullptr, cinzel, cfs, {0, 0}, 0, vRecord, 0.0f));
+		col3_w = labw + Px(5) * sc + valw;
+		gap    = std::max(Px(4), (th - 2.0f * cfs) / 3.0f);
+		medr   = std::round(std::min((2.0f * cfs + gap) * 0.5f * 0.62f, th * 0.26f));
+		col4_w = 0;
+		for (int m = 0; m < 3; m++) {
+			std::snprintf(cnt[m], sizeof(cnt[m]), "%d", n[m + 1]);
+			cntw[m] = Spaced(nullptr, cinzel, cfs, {0, 0}, 0, cnt[m], 0.0f);
+			col4_w += 2 * medr + Px(4) + cntw[m] + (m < 2 ? Px(10) * sc : 0.0f);
+		}
+		x_icon = tx + Px(12) * sc, x2 = x_icon + 2 * mr + Px(10) * sc, sep1 = x2 + col2_w + Px(8) * sc, x3 = sep1 + Px(8) * sc, sep2 = x3 + col3_w + Px(8) * sc;
+		x4       = sep2 + Px(10) * sc;
+		cw_total = (medals ? x4 + col4_w : sep2) + Px(12) * sc - tx;
+		if (cw_total <= maxw) break;
+		if (sc > 0.62f) sc = std::max(0.6f, sc * (maxw / cw_total) * 0.98f);
+		else medals = false; // still too wide at 60 %: no medals column
 	}
-	const float x_icon = tx + Px(12), x2 = x_icon + 2 * mr + Px(10), sep1 = x2 + col2_w + Px(8), x3 = sep1 + Px(8), sep2 = x3 + col3_w + Px(8),
-	            x4 = sep2 + Px(10), cw_total = x4 + col4_w + Px(12) - tx;
+	if (cw_total > maxw) cw_total = std::max(maxw, Px(40)); // (the texts are clipped by the window, nothing is covered)
 	const float cy = std::round(ty - Px(14) - th * k);
 	const float al = k;
 	ImGui::SetNextWindowPos({tx, cy});
@@ -6812,11 +6827,11 @@ void DrawContrarreloj(float width, float height) {
 	Spaced(dl, cinzel, tsz, {x2, std::round(a.y + Px(7))}, Ca(222, 196, 140, (0.85f + 0.15f * hot) * al), title, tsp);
 	Spaced(dl, cinzel, ssz, {x2, a.y + Px(33)}, Ca(236, 214, 190, 0.9f * al), sub, 0.0f);
 	// separators
-	for (float sx: {sep1, sep2}) dl->AddLine({sx, a.y + Px(10)}, {sx, b.y - Px(10)}, Ca(204, 176, 122, 0.35f * al), 1.0f);
+	for (float sx: {sep1, sep2}) if (medals || sx == sep1) dl->AddLine({sx, a.y + Px(10)}, {sx, b.y - Px(10)}, Ca(204, 176, 122, 0.35f * al), 1.0f);
 	// column 3: ESTADO / RÉCORD as NIVEL / MUNDOS
 	const auto row = [&](float y, const char* label, const char* value, ImU32 vcol) {
 		Spaced(dl, cinzel, cfs, {x3, std::round(y)}, Ca(214, 204, 180, 0.94f * al), label, 0.0f);
-		Spaced(dl, cinzel, cfs, {std::round(x3 + labw + Px(5)), std::round(y)}, vcol, value, 0.0f);
+		Spaced(dl, cinzel, cfs, {std::round(x3 + labw + Px(5) * sc), std::round(y)}, vcol, value, 0.0f);
 	};
 	row(a.y + gap, kEstado, vEstado, on ? Ca(150, 214, 130, al) : Ca(206, 206, 212, al));
 	row(a.y + gap * 2 + cfs, kRecord, vRecord, Ca(246, 222, 160, al));
@@ -6829,7 +6844,7 @@ void DrawContrarreloj(float width, float height) {
 		return ImGui::ColorConvertFloat4ToU32({(g + (c.x - g) * sat) * shade, (g + (c.y - g) * sat) * shade, (g + (c.z - g) * sat) * shade, op});
 	};
 	float x = x4;
-	for (int m = 0; m < 3; m++) {
+	for (int m = 0; m < (medals ? 3 : 0); m++) {
 		const bool   won = n[m + 1] > 0;
 		const ImVec2 c {std::round(x + medr), std::round(a.y + th * 0.42f)};
 		// the ribbon (two short tails under the medal, inside the card)
@@ -6854,7 +6869,7 @@ void DrawContrarreloj(float width, float height) {
 		dl->AddEllipseFilled({c.x - medr * 0.32f, c.y - medr * 0.42f}, {medr * 0.24f, medr * 0.11f}, IM_COL32(255, 255, 255, static_cast<int>((won ? 120 : 50) * al)), -0.6f, 16);
 		x += 2 * medr + Px(4);
 		Spaced(dl, cinzel, cfs, {std::round(x), std::round(c.y - cfs * 0.5f)}, won ? Ca(246, 230, 196, al) : Ca(170, 166, 160, 0.85f * al), cnt[m], 0.0f);
-		x += cntw[m] + Px(10);
+		x += cntw[m] + Px(10) * sc;
 	}
 	ImGui::End();
 }
