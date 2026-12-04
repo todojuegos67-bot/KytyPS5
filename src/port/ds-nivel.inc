@@ -12,6 +12,7 @@
 // twice; regalo2: only after the save settled, right after a fight, once per flag and session). The thresholds are a first cut: every [nivel] line has the enemy's max HP to tune them.
 // Points: the server, per account (op "puntos" of /kyty/invocar, niveles.json). Medals: 1000 bronze, 2000 silver,
 // 3000 gold, 4000 the medal of honour.
+namespace Crono { void OnKill(int max_hp); } // (crono1) ds-crono.inc: each kill also counts for a running CONTRARRELOJ
 namespace Nivel {
 namespace On = Port::Online;
 
@@ -117,6 +118,7 @@ void Tick() {
 	const int                         n = Loader::DemonsSoulsInmortal::PollKills(kills, 16);
 	for (int i = 0; i < n; i++) {
 		const int   hp = kills[i].max_hp;
+		Crono::OnKill(hp); // (crono1)
 		const char* kind;
 		int         pts;
 		if (hp >= 2500) kind = "jefe", pts = 100;
