@@ -71,7 +71,7 @@ std::string Stamp(const char* format) {
 }
 
 fs::path SaveDir(const fs::path& root, const std::string& title) {
-	return root / "_SaveData" / P(title);
+	return root / Libs::SaveData::SaveRoot() / P(title); // (trucos-partida) the save in use: _SaveData or _SaveData-trucos
 }
 
 // The character being played: the PlayerProfile slot whose USR-DATA was written last.
@@ -136,7 +136,7 @@ bool Write(const fs::path& root, const Info& info) {
 // _SaveData to _SaveData-copias\F1-<date-time>: copied into a .tmp folder, renamed when complete; the last 3 kept.
 bool BackupF1(const fs::path& root, std::string* where) {
 	std::error_code ec;
-	const fs::path  src = root / "_SaveData";
+	const fs::path  src = root / Libs::SaveData::SaveRoot(); // (trucos-partida) the save in use
 	if (!fs::is_directory(src, ec)) return false;
 	const fs::path dir  = root / "_SaveData-copias";
 	const std::string name = "F1-" + Stamp("%Y%m%d-%H%M%S");

@@ -1162,6 +1162,11 @@ void BackupSaves(const fs::path& root) {
 	const fs::path dst = root / L"_SaveData-copias" / stamp;
 	fs::create_directories(dst, ec);
 	fs::copy(src, dst, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+	// (trucos-partida) the cheats' save too, in its own folder of the copy
+	if (const fs::path cheats = root / L"_SaveData-trucos"; fs::is_directory(cheats, ec)) {
+		ec.clear();
+		fs::copy(cheats, dst / L"_SaveData-trucos", fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+	}
 }
 
 void SetEnv(const std::string& key, const std::string& value) {
@@ -2113,6 +2118,9 @@ int main(int argc, char* argv[]) {
 
 	// (bossrush1) A Boss Rush left open (crash, Alt+F4, the game's own quit): its save copy put back before anything reads it.
 	Port::BossRushFiles::RecoverAtStart(root);
+	// (trucos-partida) Which save this start plays, before the game mounts any: online (or the randomizer) always the clean
+	// _SaveData; offline the cheats' _SaveData-trucos when the player has one in use (port-partida.ini).
+	Port::SelectSaveAtStart((settings.multiplayer && !Port::CheatsUsed()) || settings.randomizer);
 	if (settings.backup_saves) BackupSaves(root);
 	// (ds-pc-port41) Metricas is drawn in the game now (ds-menu.cpp MetricsPanel: metricas.ps1's rows, top-centre); the
 	// separate metricas.ps1 window only with KYTY_PORT_METRICS_WINDOW=1.

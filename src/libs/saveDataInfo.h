@@ -34,6 +34,15 @@ void        FlushAll();
 // open (waits up to `timeout_ms`; false: not switched).
 bool        SetSandbox(bool on, int timeout_ms);
 bool        SandboxActive();
+// (trucos-partida) Two saves: _SaveData (clean; the online mode always plays it) and _SaveData-trucos (offline with
+// cheats). SaveRoot: the folder in use now. UseCheatSaveAtStart (before the game mounts anything): on and a cheat save
+// exists -> it is used; otherwise _SaveData. SwitchToCheatSave: once per session, when no save is in progress (waits up
+// to `timeout_ms`, refused during the Boss Rush sandbox): _SaveData copied to _SaveData-trucos (an earlier cheat save is
+// moved whole to _SaveData-copias\Trucos-<time>, `archived`) and every later save goes there. False: not switched.
+const char* SaveRoot();
+bool        CheatSaveActive();
+bool        UseCheatSaveAtStart(bool on);
+bool        SwitchToCheatSave(int timeout_ms, std::string* archived);
 
 } // namespace Libs::SaveData
 

@@ -3,6 +3,7 @@
 #include "port/ds-tables.h"
 #include "port/ds-i18n.h"
 #include "port/ds-online.h"
+#include "libs/saveDataInfo.h" // (trucos-partida)
 #include "local/cpu5-hibrido.h" // (cpu5-hibrido)
 #include "local/cpu-auto.h"     // (cpu-auto)
 
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -1141,6 +1143,60 @@ void MarkCheatsUsed(const char* what) {
 	}
 }
 bool CheatsUsed() { return g_cheats_used.load(); }
+
+// (trucos-partida) ds-settings.h
+namespace {
+const std::string g_save_root;         // "" = the current folder, the port's (libSaveData's paths are relative too)
+std::atomic<int> g_cheat_save {0};     // 0 clean, 1 switching, 2 cheats, 3 failed
+std::string PartidaFile() { return g_save_root + "_SaveData/port-partida.ini"; }
+} // namespace
+bool CheatSaveOffline() {
+	std::ifstream f(PartidaFile());
+	std::string   line;
+	while (std::getline(f, line))
+		if (line.rfind("partida=", 0) == 0) return line.substr(8, 6) == "trucos";
+	return false;
+}
+void SetCheatSaveOffline(bool on) {
+	std::error_code ec;
+	std::filesystem::create_directories(g_save_root + "_SaveData", ec);
+	const std::string tmp = PartidaFile() + ".tmp";
+	{
+		std::ofstream f(tmp, std::ios::trunc);
+		f << "; Partida de las sesiones sin conexion: trucos = _SaveData-trucos, limpia = _SaveData (la del online)\n"
+		  << "partida=" << (on ? "trucos" : "limpia") << "\n";
+	}
+	std::filesystem::rename(tmp, PartidaFile(), ec);
+	std::printf("[trucos] partida sin conexion desde el proximo arranque: %s\n", on ? "con trucos (_SaveData-trucos)" : "limpia (_SaveData)");
+	std::fflush(stdout);
+}
+bool CheatSaveExists() {
+	std::error_code ec;
+	return std::filesystem::is_directory(g_save_root + "_SaveData-trucos", ec);
+}
+void SelectSaveAtStart(bool online_or_rando) {
+	const bool want = !online_or_rando && CheatSaveOffline();
+	if (online_or_rando) std::printf("[trucos] partida: online o randomizer: siempre la limpia (_SaveData); nada de _SaveData-trucos\n");
+	g_cheat_save = Libs::SaveData::UseCheatSaveAtStart(want) ? 2 : 0;
+}
+bool RequestCheatSave() {
+	if (Libs::SaveData::CheatSaveActive()) {
+		g_cheat_save = 2;
+		return true;
+	}
+	int expected = g_cheat_save.load();
+	if (expected == 1 || !g_cheat_save.compare_exchange_strong(expected, 1)) return false;
+	std::printf("[trucos] partida: primer truco de la sesion: se pasa a la partida con trucos (_SaveData-trucos)\n");
+	std::fflush(stdout);
+	std::thread([] {
+		std::string archived;
+		const bool  ok = Libs::SaveData::SwitchToCheatSave(60000, &archived);
+		if (ok) SetCheatSaveOffline(true);
+		g_cheat_save = ok ? 2 : 3;
+	}).detach();
+	return false;
+}
+int CheatSaveState() { return g_cheat_save.load(); }
 
 // (rando-online) See ds-settings.h.
 namespace {
