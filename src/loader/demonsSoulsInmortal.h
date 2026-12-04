@@ -20,5 +20,17 @@ int PollKills(Kill* out, int max); // the kills since the last call
 // (regalo2) Milliseconds since the local player last hit a living enemy (~0: never in this run). The online level's
 // zone-boss flags count only right after a fight (a flag that turns 1 while a save loads is no kill).
 unsigned long long MsSinceLastHit();
+// (brjuez) The local player's hits on one ChrIns (the Boss Rush's "does the boss take damage" line), counted in the same
+// hook (0x32cf8a: FUN_0032d090 already computed the damage hit+0x16c, FUN_00204950 applied the event bodies' rates by the
+// hit part hit+0xf0; r8 != 0: HP not subtracted). Up to 16 chrs, the oldest replaced. false: no hit by the player yet.
+struct HitStat {
+	int hits;        // the player's hits that reached the apply-hit
+	int with_damage; // damage >= 1 and r8 == 0 (HP subtracted)
+	int zero;        // damage < 1 (an event body with rate 0 / a part that repels) or r8 != 0
+	int damage_sum;  // the damage of with_damage
+	int last_part;   // hit+0xf0 of the last hit
+	int last_zero_part;
+};
+bool PlayerHitsOn(unsigned long long chr, HitStat* out);
 } // namespace DemonsSoulsInmortal
 } // namespace Loader
