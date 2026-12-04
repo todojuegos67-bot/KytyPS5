@@ -1299,7 +1299,20 @@ void SyncFromSave(State& s) {
 
 } // namespace
 
+static std::atomic<const char* (*)()> g_blocker {nullptr};
+void SetBlocker(const char* (*why)()) { g_blocker.store(why); }
+
 bool Unlock(int trophy_id, int* platinum_id) {
+	if (platinum_id != nullptr) *platinum_id = -1;
+	if (trophy_id != kBossRushTrophyId) {
+		if (auto* f = g_blocker.load(); f != nullptr) {
+			if (const char* why = f(); why != nullptr) {
+				std::printf("[trophy] trofeo %d NO concedido: %s (los trofeos solo en partida normal o randomizer)\n", trophy_id, why);
+				std::fflush(stdout);
+				return false;
+			}
+		}
+	}
 	auto&           s = S();
 	std::lock_guard lock(s.mutex);
 	Load(s);

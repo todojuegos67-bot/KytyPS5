@@ -398,7 +398,7 @@ bool CheatsUsed();
 // action): true when the session already saves in the cheats' save; otherwise starts the switch (a copy of _SaveData,
 // on a worker, once the game is not saving) and returns false. CheatSaveState: 0 clean, 1 switching, 2 cheats, 3 failed.
 // CheatSaveOffline / SetCheatSaveOffline: port-partida.ini (offline starts use the cheats' save), from the next start.
-void SelectSaveAtStart(bool online_or_rando); // (paths relative: the game runs in the port's folder, like libSaveData)
+void SelectSaveAtStart(bool online, bool rando); // (rando-partida) rando: _SaveData-randomizer. (paths relative: the game runs in the port's folder, like libSaveData)
 bool RequestCheatSave();
 int  CheatSaveState();
 bool CheatSaveExists();

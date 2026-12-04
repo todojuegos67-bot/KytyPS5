@@ -101,7 +101,7 @@ static std::atomic<uint64_t> g_save_write_opens {0};
 
 static bool IsUnderSaveData(const std::filesystem::path& real) {
 	for (const auto& part: real) {
-		if (part == "_SaveData" || part == "_SaveData-trucos") return true; // (trucos-partida) the cheats' save too
+		if (part == "_SaveData" || part == "_SaveData-trucos" || part == "_SaveData-randomizer") return true; // (rando-partida) // (trucos-partida) the cheats' save too
 	}
 	return false;
 }
