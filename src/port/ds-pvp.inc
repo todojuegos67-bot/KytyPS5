@@ -54,7 +54,7 @@ bool                                  g_item_busy = false;
 std::chrono::steady_clock::time_point g_item_retry {};
 constexpr float                       kResLen = 11.0f;      // the final screen, seconds
 // (pvp-bots7) The bot in the sala (local/pvp-bots.h: KYTY_PVP_BOTS=1, 1-1's black phantom, entity 231).
-bool BotsAvailable() { static const bool on = [] { const char* v = std::getenv("KYTY_PVP_BOTS"); return v != nullptr && v[0] == '1'; }(); return on; }
+bool BotsAvailable() { return PvpBots::Available(); } // (pvp-bots14) on by default; KYTY_PVP_BOTS=0 off
 std::atomic<bool>                     g_bots_on {false};      // the tab's "Bots: Sí / No" (only meaningful with KYTY_PVP_BOTS=1)
 std::atomic<bool>                     g_bot_ready {false};   // placed, activated and its HP set (the bar may show)
 std::atomic<int64_t>                  g_bot_ready_ms {0};
@@ -135,7 +135,7 @@ std::string RowText(size_t i) {
 		return std::string(I18n::T("Estás en la sala de ")) + g_st.host + " · " + g_st.zone;
 	}
 	if (i == 1) // (cadena2) the random bot (a chain of them)
-		return !BotsAvailable() ? std::string(I18n::T("Bot aleatorio: necesita KYTY_PVP_BOTS=1"))
+		return !BotsAvailable() ? std::string(I18n::T("Bot aleatorio: desactivado"))
 		                        : std::string(I18n::T(Cadena::g_active.load() ? "Bot aleatorio: en marcha (F6 abandona)" : "Bot aleatorio (premios crecientes)"));
 	if (i - 2 >= g_st.rooms.size()) return "";
 	const auto& r = g_st.rooms[i - 2];
@@ -298,7 +298,7 @@ void OnState(const PS& in, const std::string& me) {
 	}
 	if (!st.mine) g_travel_for.clear();
 	// (pvp-bots7) host with the bot: on when the sala opens (it waits in 1-1 for the round), its death a kill, off at the end
-	const bool bot_round = BotsAvailable() && g_bots_on.load() && st.mine && st.i_host && st.open;
+	const bool bot_round = PvpBots::On() && g_bots_on.load() && st.mine && st.i_host && st.open;
 	if (bot_round && !g_bot_round) BotSet(true), std::printf("[pvp-bot] la sala empieza: bot activado\n");
 	if (!bot_round && g_bot_round) BotSet(false), std::printf("[pvp-bot] la sala acaba: bot retirado\n");
 	g_bot_round = bot_round;
@@ -339,7 +339,7 @@ void OnState(const PS& in, const std::string& me) {
 
 bool Showing() {
 	std::lock_guard lock(m);
-	static const bool bots = [] { const char* v = std::getenv("KYTY_PVP_BOTS"); return v != nullptr && v[0] == '1'; }(); // (pvp-bots1) its bar
+	const bool bots = PvpBots::On(); // (pvp-bots14) its bar: only during a Bot aleatorio run
 	return (g_st.mine && (g_st.running || g_st.i_host)) || !g_results.empty() || g_hud_on || !g_cards.empty() || g_card_on || (bots && BotEnt() >= 0 && BossRush::ChrByEntity(BotEnt()) != 0);
 }
 
@@ -489,7 +489,12 @@ void Draw(float width, float height) {
 	}
 	// ---- (pvp-bots1) KYTY_PVP_BOTS=1: the bot's bar (local/pvp-bots.h: entity 231 in 1-1), its random name, while it
 	// lives near: FUN_00350930's entity table (BossRush::ChrByEntity), HP chr+0x710 / max chr+0x718.
-	static const bool bots = [] { const char* v = std::getenv("KYTY_PVP_BOTS"); return v != nullptr && v[0] == '1'; }();
+	const bool bots = PvpBots::On(); // (pvp-bots14) only during a Bot aleatorio run: in normal play the game's own phantom is untouched
+	{ // (pvp-bots14) run over: the damage scaling hook forgets the bot's chr (it never matches a normal enemy)
+		static bool was = false;
+		if (was && !bots) Loader::DemonsSoulsInmortal::SetBotScale(0, 1.0f);
+		was = bots;
+	}
 	if (bots) {
 		static std::string name;
 		static int         last_hp = -1;
