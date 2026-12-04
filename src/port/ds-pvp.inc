@@ -517,19 +517,25 @@ void Draw(float width, float height) {
 			std::printf("[pvp-bot] en el juego: %s (entidad %d, %s), vida %d/%d\n", name.c_str(), spec->ent, spec->world, hp, mx);
 			std::fflush(stdout);
 		}
-		{ // (pvp-bots10) stronger with each victory: max HP x Strength() (chr +0x718 max, +0x710 current), rewritten if the
-		  // game puts its own value back; the first bot (factor 1) keeps its own HP
+		{ // (pvp-bots12) stronger with each victory, as the damage it TAKES / Strength() (inmortal hook 0x32cf8a, before
+		  // 0x32d630 subtracts hit+0x16c). Log 20261204-050414-974: rewriting +0x718/+0x710 (pvp-bots10) made it
+		  // unkillable: Ghidra FUN_00336c50 (SetMaxHp: +0x718 = max(v,1), +0x710 = min(+0x710, max)) is called again by
+		  // the game, so +0x718 went back to 1698 and every frame +0x710 was scaled up by 1851/1698 and clamped: any hit
+		  // of < ~9 % was healed (1698/1698 the whole fight). Its HP is now the game's own, never written.
 			static uint64_t scaled_c = 0;
-			static int      want     = 0;
-			if (c == 0) scaled_c = 0, want = 0;
 			const float k = PvpBots::Strength();
-			if (c != 0 && hp > 0 && mx > 0 && mx < 100000 && k > 1.001f) {
-				if (scaled_c != c) scaled_c = c, want = static_cast<int>(std::lround(static_cast<float>(mx) * k)),
-				                  std::printf("[pvp-bot] fuerza x%.2f: vida %d -> %d\n", k, mx, want), std::fflush(stdout);
-				if (mx != want) {
-					*reinterpret_cast<volatile int32_t*>(c + 0x718) = want;
-					*reinterpret_cast<volatile int32_t*>(c + 0x710) = std::min(want, static_cast<int>(std::lround(static_cast<float>(hp) * static_cast<float>(want) / static_cast<float>(mx))));
-				}
+			if (c != scaled_c) {
+				scaled_c = c;
+				Loader::DemonsSoulsInmortal::SetBotScale(c, k > 1.001f ? 1.0f / k : 1.0f);
+				if (c != 0) std::printf("[pvp-bot] fuerza x%.2f: dano recibido x%.3f (vida del juego %d/%d intacta)\n", k, k > 1.001f ? 1.0f / k : 1.0f, hp, mx), std::fflush(stdout);
+			}
+		}
+		{ // (pvp-bots12) every change of its HP (after each hit, a heal, a reload)
+			static int seen = -2;
+			if (c == 0) seen = -2;
+			else if (hp != seen) {
+				if (seen != -2) std::printf("[pvp-bot] %s: vida %d -> %d / %d\n", name.c_str(), seen, hp, mx), std::fflush(stdout);
+				seen = hp;
 			}
 		}
 		if (c != 0 && hp != last_hp && (hp == 0 || last_hp == -1)) {
@@ -561,7 +567,33 @@ void Draw(float width, float height) {
 				const float    dp = have && mine ? std::sqrt((pos[0] - me[0]) * (pos[0] - me[0]) + (pos[2] - me[2]) * (pos[2] - me[2])) : -1.0f;
 				std::printf("[pvp-bot] %s: posicion %.1f %.1f %.1f, a %.1f m del sitio y %.1f m de ti, vida %d/%d, tipo chr %d, mapa 0x%08x\n", name.c_str(), pos[0], pos[1],
 				            pos[2], d, dp, hp, mx, BossRush::Rd32s(c + 0xa4), BossRush::MapUid());
-				if (have && (d > 3.0f || !g_bot_ready.load()) && warps < 3) { // (pvp-bots8) also when placed but not yet activated
+				{ // (pvp-bots12) Log 20261204-050414-974, Latria 3-1 (entity 550): warped and "ACTIVADO" during the loading
+				  // screen (before "viaje ... hecho"), then the map's own init left it disabled: 0.4 0.1 -4.2 for 3 minutes, not
+				  // drawn, no gravity, HP untouched. Bots of 1-1/1-2 only worked because a later warp re-ran BotSet after the
+				  // load. So: after activation it is checked every 5 s; it counts as alive once it moved > 0.3 m or lost HP,
+				  // else the game's functions are applied again (BotSet), up to 8 times. Each check is logged, with the
+				  // player's height next to the spot's (the arrival floor).
+					static uint64_t chk_c = 0;
+					static float    lp[3] {};
+					static int      tries = 0;
+					static bool     ok    = false;
+					if (chk_c != c) chk_c = c, ok = false, tries = 0, lp[0] = lp[1] = lp[2] = 1e9f;
+					if (have && g_bot_ready.load() && !ok) {
+						const float mv = std::sqrt((pos[0] - lp[0]) * (pos[0] - lp[0]) + (pos[1] - lp[1]) * (pos[1] - lp[1]) + (pos[2] - lp[2]) * (pos[2] - lp[2]));
+						const bool  first = lp[0] > 1e8f;
+						if (!first && (mv > 0.3f || hp < mx)) {
+							ok = true;
+							std::printf("[pvp-bot] comprobacion: %s VIVO (se movio %.1f m, vida %d/%d, tipo chr %d)\n", name.c_str(), mv, hp, mx, BossRush::Rd32s(c + 0xa4));
+						} else if (!first && tries < 8) {
+							tries++;
+							BotSet(true);
+							std::printf("[pvp-bot] comprobacion: %s QUIETO (%.2f m en 5 s, y %.1f, tu y %.1f, sitio y %.1f): funciones del juego otra vez (%d/8)\n", name.c_str(), mv,
+							            pos[1], mine ? me[1] : -999.0f, spot[1], tries);
+						}
+						lp[0] = pos[0], lp[1] = pos[1], lp[2] = pos[2];
+					}
+				}
+				if (have && mine && (d > 10.0f || !g_bot_ready.load()) && warps < 3) { // (pvp-bots12) only with the player in the world (Latria: done in the loading screen, then undone by the map init); 10 m: it walks; at 4 m it was warped and reactivated 3 times // (pvp-bots8) also when placed but not yet activated
 					warps++;
 					// (pvp-bots4) Ghidra 01.007.000: the game's own ChrCtrl::Warp_forEvent FUN_0038ad10 (ctrl, pos, ang, interp,
 					// keep_speed), the one the map scripts' Warp(entity, point) uses for ANY character (Lua Warp FUN_00216190 ->
