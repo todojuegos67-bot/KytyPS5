@@ -669,12 +669,28 @@ void Start() {
 	}).detach();
 }
 
+// (tutorial1) In the tutorial the game has no online area: its /dsgame requests carry block 0xFFFFFFFF (-1; a player,
+// 12-02: the server took the invitation and "invoca", but no phantom can come). The last block the game sent says it
+// (libs/network.cpp); none sent yet (0) or a real block: as always.
+constexpr const char* kTutorialText = "En el tutorial no se puede jugar online. Llega al Nexo y a Boletaria para invocar.";
+bool InTutorial() {
+	return Libs::Network::Online::LastGameBlock() == 0xFFFFFFFFu;
+}
+
 void Answer(bool yes) { // (g_m held)
 	if (g_inbox.empty()) return;
 	const On::Invitation i = g_inbox.front();
 	g_inbox.pop_front();
 	g_choice = 0;
 	g_panel  = false; // (f3-cierra1) answering closes the list too: it is not drawn again under the countdown / the cup
+	if (yes && InTutorial()) { // (tutorial1) a notice instead of going: the inviter gets a "no" (not left waiting)
+		Queue("responder", i.id, false);
+		std::printf("[invocar] bloqueado: aceptar a %s desde el tutorial (sin area online, bloque -1); se responde NO\n", i.from.c_str());
+		std::fflush(stdout);
+		std::lock_guard tl(ChatUi::g_cm);
+		ChatUi::Toast(i.from, I18n::T(kTutorialText), false);
+		return;
+	}
 	Queue("responder", i.id, yes);
 	std::printf("[invocar] respondes %s a %s\n", yes ? "SI" : "NO", i.from.c_str());
 	std::fflush(stdout);
@@ -746,6 +762,10 @@ void ListKey(int dir, char act) {
 			g_leave = true;
 			g_panel = false;
 			std::printf("[invocar] elegido: %s\n", LeaveRow() == 1 ? "volver a tu mundo" : "despedir a los invitados");
+			std::fflush(stdout);
+		} else if (g_sent_id.empty() && g_sent_to.empty() && g_sel - lr >= 0 && g_sel - lr < n && InTutorial()) {
+			// (tutorial1) nothing is sent; the list stays open with its notice (Draw)
+			std::printf("[invocar] bloqueado: invitar a %s desde el tutorial (sin area online, bloque -1)\n", g_online[static_cast<size_t>(g_sel - lr)].c_str());
 			std::fflush(stdout);
 		} else if (g_sent_id.empty() && g_sent_to.empty() && g_sel - lr >= 0 && g_sel - lr < n) {
 			g_sent_to = g_online[static_cast<size_t>(g_sel - lr)];
@@ -1257,6 +1277,7 @@ void Draw(float width, float height) {
 	const auto            add_help = [&](const std::string& t, float size, ImU32 col) {
 		help.push_back({t, size, col, f->CalcTextSizeA(size, FLT_MAX, help_w, t.c_str()).y});
 	};
+	if (InTutorial()) add_help(I18n::T(kTutorialText), bs * 0.9f, IM_COL32(240, 150, 120, 255)); // (tutorial1)
 	if (!g_error.empty()) add_help(g_error, bs * 0.9f, IM_COL32(240, 150, 120, 255));
 	if (!g_sent_to.empty()) {
 		add_help(I18n::T("Teclado: Supr retirar la invitación · Esc / F3 cerrar"), bs * 0.8f, dim);

@@ -95,6 +95,7 @@ namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint3
 
 namespace Libs::Network::Online {
 void SetGameThreadHook(void (*hook)()); // (invocar6) libs/network.cpp: run on the game's matching thread (sceNpCheckCallback)
+uint32_t LastGameBlock(); // (tutorial1) libs/network.cpp: the block of the game's last /dsgame request (0xFFFFFFFF: tutorial)
 } // namespace Libs::Network::Online
 
 namespace Port {
