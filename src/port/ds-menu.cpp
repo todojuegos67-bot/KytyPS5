@@ -7,6 +7,7 @@
 // and outside frame generation.
 
 #include "port/ds-port.h"
+#include "bossrush-soltar.h" // (BOSSRUSH-SOLTAR) used by ds-bossrush.inc
 #include <functional>
 #include "port/ds-update.h"
 #include "port/ds-precompile.h"
