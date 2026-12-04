@@ -1898,6 +1898,116 @@ static const Common::ArchiveFile* KeptArchiveFile(const std::string& host_path) 
 	return file.get();
 }
 
+
+// (apr-cache, KYTY_APR_CACHE=0: como antes) Lecturas grandes repetidas de los ficheros del juego (solo lectura) servidas
+// desde RAM. Log 20261204-100835-859: sky_boletarian_01_col.chunk0.ctxc (64 MiB, desplazamiento 0) leido 16 veces en la
+// partida, cada una ~34-41 ms (read 16-20 + copy 16) con el juego esperando (SLOW Frame idle 45-54 ms). Clave: ruta +
+// tamano del fichero + desplazamiento + bytes. Solo entra a la SEGUNDA lectura de la misma clave (los bancos que se leen
+// una vez no ocupan RAM); LRU con tope min(512 MiB, RAM libre / 8); se vacia si la RAM libre baja de 2 GiB.
+namespace AprCache {
+struct Entry {
+	std::shared_ptr<std::vector<uint8_t>> data;
+	uint64_t                              last = 0;
+};
+struct State {
+	std::mutex                                mutex;
+	std::unordered_map<std::string, Entry>    entries;
+	std::unordered_map<std::string, uint32_t> seen;
+	uint64_t                                  bytes = 0, tick = 0;
+	uint64_t hits = 0, misses = 0, hit_bytes = 0, inserted = 0, evicted = 0;
+	double   saved_ms = 0;
+	std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+};
+constexpr uint64_t MinBytes = uint64_t {1} << 20u;
+static bool Enabled() {
+	static const bool on = [] {
+		const char* v  = std::getenv("KYTY_APR_CACHE");
+		const bool  r = v == nullptr || v[0] != '0';
+		std::printf("[apr-cache] KYTY_APR_CACHE=%d: lecturas grandes repetidas del juego %s\n", r ? 1 : 0,
+		            r ? "desde RAM (tope 512 MiB o RAM libre/8)" : "del disco como antes");
+		std::fflush(stdout);
+		return r;
+	}();
+	return on;
+}
+static State& Get() {
+	static auto* s = new State; // (nunca destruido: lecturas durante la salida)
+	return *s;
+}
+static std::string Key(const std::string& path, uint64_t file_size, uint64_t offset, uint64_t bytes) {
+	return path + '|' + std::to_string(file_size) + '|' + std::to_string(offset) + '|' + std::to_string(bytes);
+}
+static uint64_t Budget() {
+	const uint64_t free_ram = LocalPlatform::AvailablePhysicalBytes();
+	if (free_ram != 0 && free_ram < (uint64_t {2} << 30u)) return 0;
+	const uint64_t cap = uint64_t {512} << 20u;
+	return free_ram == 0 ? cap : std::min(cap, free_ram / 8);
+}
+static void EvictLocked(State& s, uint64_t budget) {
+	while (s.bytes > budget && !s.entries.empty()) {
+		auto oldest = s.entries.begin();
+		for (auto it = s.entries.begin(); it != s.entries.end(); ++it)
+			if (it->second.last < oldest->second.last) oldest = it;
+		s.bytes -= oldest->second.data->size();
+		s.entries.erase(oldest);
+		s.evicted++;
+	}
+}
+static void ReportLocked(State& s) {
+	const auto now = std::chrono::steady_clock::now();
+	if (now - s.window < std::chrono::seconds(5)) return;
+	s.window = now;
+	if (s.hits == 0 && s.misses == 0) return;
+	std::printf("[apr-cache] aciertos %llu fallos %llu (%.0f MiB servidos de RAM, ~%.0f ms de disco ahorrados) en cache %.0f MiB "
+	            "en %zu lecturas, metidas %llu echadas %llu\n",
+	            static_cast<unsigned long long>(s.hits), static_cast<unsigned long long>(s.misses),
+	            static_cast<double>(s.hit_bytes) / 1048576.0, s.saved_ms, static_cast<double>(s.bytes) / 1048576.0,
+	            s.entries.size(), static_cast<unsigned long long>(s.inserted), static_cast<unsigned long long>(s.evicted));
+	std::fflush(stdout);
+}
+// Copia la lectura en cache a `destination` (ya preparada). Verdadero: servida.
+static bool Lookup(const std::string& key, uint64_t destination, uint64_t bytes) {
+	auto&                                 s = Get();
+	std::shared_ptr<std::vector<uint8_t>> data;
+	{
+		std::lock_guard lock(s.mutex);
+		auto            it = s.entries.find(key);
+		if (it == s.entries.end() || it->second.data->size() != bytes) {
+			s.misses++;
+			ReportLocked(s);
+			return false;
+		}
+		it->second.last = ++s.tick;
+		data            = it->second.data;
+	}
+	std::memcpy(reinterpret_cast<void*>(destination), data->data(), static_cast<size_t>(bytes));
+	std::lock_guard lock(s.mutex);
+	s.hits++;
+	s.hit_bytes += bytes;
+	s.saved_ms += static_cast<double>(bytes) / (3.5e9 / 1000.0); // (el disco a ~3,5 GB/s: lo que ya no se lee)
+	ReportLocked(s);
+	return true;
+}
+// Tras una lectura completa del disco: a la segunda vez de la misma clave se guarda (copia de los bytes del juego).
+static void Note(const std::string& key, uint64_t source, uint64_t bytes) {
+	auto& s = Get();
+	{
+		std::lock_guard lock(s.mutex);
+		if (++s.seen[key] < 2 || s.entries.count(key) != 0) return;
+	}
+	const uint64_t budget = Budget();
+	if (bytes > budget) return;
+	auto data = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(bytes));
+	std::memcpy(data->data(), reinterpret_cast<const void*>(source), static_cast<size_t>(bytes));
+	std::lock_guard lock(s.mutex);
+	if (s.entries.count(key) != 0) return;
+	s.bytes += bytes;
+	s.entries[key] = Entry {std::move(data), ++s.tick};
+	s.inserted++;
+	EvictLocked(s, budget);
+}
+} // namespace AprCache
+
 static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_offset,
                                   uint64_t destination, uint64_t size, uint64_t* bytes_read) {
 	if (bytes_read == nullptr) {
@@ -2016,6 +2126,20 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 		const auto prep_at  = Clock::now();
 		const bool prepared = LibKernel::Memory::PrepareHostOverwrite(destination, readable);
 		preparing           = Clock::now() - prep_at;
+		const bool  cacheable = AprCache::Enabled() && readable >= AprCache::MinBytes;
+		std::string cache_key = cacheable ? AprCache::Key(host_path, kept_size, file_offset, readable) : std::string();
+		if (cacheable) {
+			const auto before = Clock::now();
+			if (AprCache::Lookup(cache_key, destination, readable)) {
+				copying     = Clock::now() - before;
+				*bytes_read = readable;
+				const auto fin_at = Clock::now();
+				LibKernel::Memory::FinishHostOverwrite(destination, *bytes_read, prepared);
+				finishing = Clock::now() - fin_at;
+				LogAprRead(host_path, destination, *bytes_read, file_offset);
+				return OK;
+			}
+		}
 		// (ampr-directo, KYTY_AMPR_DIRECTO=0: as before) A large read (cache-cero / lectura-sin-cache: >= 16 KiB) goes from
 		// the uncached read's sector-aligned bounce buffer straight into the game's range: before it was copied into this
 		// thread's 4 MiB scratch buffer first and from it into the game's (two copies of every byte: 29.7 GB in log
@@ -2026,7 +2150,7 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 		// submitCommandBuffer on its own thread (0x1d35680): the destination is the game's own buffer.
 		static const bool     directo      = [] {
 			const char* v = std::getenv("KYTY_AMPR_DIRECTO");
-			const bool  on = v != nullptr && v[0] == '1';
+			const bool  on = v == nullptr || v[0] != '0';
 			std::printf("[ampr-directo] KYTY_AMPR_DIRECTO=%d: lecturas grandes del juego %s\n", on ? 1 : 0,
 			            on ? "directas al bufer del juego (sin el bufer de 4 MiB por hilo ni la segunda copia)" : "como antes");
 			std::fflush(stdout);
@@ -2084,6 +2208,7 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 				*bytes_read += read;
 			}
 		}
+		if (cacheable && *bytes_read == readable) AprCache::Note(cache_key, destination, readable);
 		const auto fin_at = Clock::now();
 		LibKernel::Memory::FinishHostOverwrite(destination, *bytes_read, prepared);
 		finishing = Clock::now() - fin_at;
