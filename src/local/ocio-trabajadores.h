@@ -10,14 +10,16 @@
 // parados en esa espera (pila eboot+0x833046 -> cueva +0x3b = vuelta de WaitForWork) gastan 0,11-0,27 s de CPU por
 // segundo cada uno (~1,6 hilos de 12 en total) solo en despertar cada ~60 us.
 //
-// KYTY_OCIO_AB (apagado por defecto; =1 siempre; o "KYTY_OCIO_AB=1" en una ventana de KYTY_CONVAR_AB): un worker que lleva
+// KYTY_OCIO (ENCENDIDO por defecto desde modesto2, 12-02; =0 lo apaga; "KYTY_OCIO_AB=1" en una ventana de KYTY_CONVAR_AB
+// lo deja solo en esas ventanas). Medido (MODESTO-AB, log 20261202-201214-108, 8 hilos): con ESPERA_LOTE, RESERVA_BARATA
+// y el nucleo del render a 8 hilos, render -3.46 ms/fot, fotograma medio -3.31, p99 -1.68 y 0 fotogramas > 33 ms. Un worker que lleva
 // >= KYTY_OCIO_VUELTAS vueltas vacias seguidas (16, ~1 ms) duerme KYTY_OCIO_US (300 us) en vez de 50 us, SOLO si hay al
 // menos KYTY_OCIO_VIGIAS (2) otros workers vigilando a 50 us ahora mismo (vigilaron hace < 200 us). Cuando un worker coge
 // un trabajo (el 'poll' devuelve verdadero) despierta al momento a todos los dormidos largos (un evento por worker), asi
 // una oleada de trabajos los encuentra igual que antes: los vigias la ven en <= ~60 us, como hoy, y el resto llega tras
 // un SetEvent (~10-30 us). Sin vigias suficientes, nada cambia (50 us). Apagado: el 'poll' con exito hace una carga y una
 // comparacion (dormidos largos = 0) y las esperas una carga del interruptor; nada mas.
-// Linea "[ocio]" cada 5 s si se pide (KYTY_OCIO_AB en el entorno o en KYTY_CONVAR_AB): despertares por segundo de los
+// Linea "[ocio]" cada 5 s si se pide (KYTY_OCIO=1 o KYTY_OCIO_AB=1 a mano, o KYTY_OCIO_AB en KYTY_CONVAR_AB): despertares por segundo de los
 // workers con el interruptor a 0 y a 1, dormidos largos, despertados por trabajo y por tiempo.
 #include <atomic>
 #include <cstdint>
@@ -66,7 +68,7 @@ inline int EnvInt(const char* name, int fallback, int lo, int hi) {
 }
 
 struct Config {
-	bool     siempre = false, pedido = false;
+	bool     siempre = false, pedido = false, linea = false;
 	int      vueltas = 16, vigias = 2, us = 300;
 	uint64_t tps = 0; // ticks del TSC por us
 };
@@ -74,15 +76,23 @@ struct Config {
 inline const Config& Cfg() {
 	static const Config c = [] {
 		Config r;
+		const char* o = std::getenv("KYTY_OCIO");
 		const char* a = std::getenv("KYTY_OCIO_AB");
 		const char* b = std::getenv("KYTY_CONVAR_AB");
-		r.siempre     = a != nullptr && a[0] == '1';
-		r.pedido      = r.siempre || (b != nullptr && std::strstr(b, "KYTY_OCIO_AB") != nullptr);
+		const bool  ventanas = b != nullptr && std::strstr(b, "KYTY_OCIO_AB") != nullptr;
+		const bool  apagado  = (o != nullptr && o[0] == '0') || (a != nullptr && a[0] == '0');
+		r.siempre     = !apagado && !ventanas; // (modesto2) encendido por defecto
+		r.pedido      = r.siempre || (!apagado && ventanas);
+		r.linea       = ventanas || (o != nullptr && o[0] == '1') || (a != nullptr && a[0] == '1');
 		r.vueltas     = EnvInt("KYTY_OCIO_VUELTAS", 16, 2, 100000);
 		r.vigias      = EnvInt("KYTY_OCIO_VIGIAS", 2, 1, Slots - 1);
 		r.us          = EnvInt("KYTY_OCIO_US", 300, 60, 2000);
+		if (!r.pedido) {
+			std::printf("[ocio] KYTY_OCIO=0: apagado (los workers ociosos duermen 50 us, como antes)\n");
+			std::fflush(stdout);
+			return r;
+		}
 #ifdef _WIN32
-		if (!r.pedido) return r;
 		LARGE_INTEGER f {}, q0 {}, q1 {};
 		QueryPerformanceFrequency(&f);
 		QueryPerformanceCounter(&q0);
@@ -93,11 +103,11 @@ inline const Config& Cfg() {
 		const double   us = static_cast<double>(q1.QuadPart - q0.QuadPart) * 1e6 / static_cast<double>(f.QuadPart);
 		r.tps             = us > 0 ? static_cast<uint64_t>(static_cast<double>(t1 - t0) / us) : 0;
 #endif
-		if (r.pedido)
-			std::printf("[ocio] KYTY_OCIO_AB %s: tras %d vueltas vacias un worker duerme %d us (no 50) si %d o mas vigilan; "
+		std::printf("[ocio] KYTY_OCIO %s: tras %d vueltas vacias un worker duerme %d us (no 50) si %d o mas vigilan; "
 			            "coger trabajo los despierta; TSC %llu ticks/us\n",
-			            r.siempre ? "=1 siempre" : "en las ventanas de KYTY_CONVAR_AB", r.vueltas, r.us, r.vigias,
+			            r.siempre ? "=1 (por defecto)" : "solo en las ventanas KYTY_OCIO_AB=1 de KYTY_CONVAR_AB", r.vueltas, r.us, r.vigias,
 			            static_cast<unsigned long long>(r.tps));
+		std::fflush(stdout);
 		return r;
 	}();
 	return c;
@@ -132,7 +142,7 @@ inline void Linea(uint64_t ahora) {
 	static std::atomic<uint64_t> proxima {0};
 	static uint64_t              prev[6] {};
 	const auto&                  c = Cfg();
-	if (c.tps == 0) return;
+	if (c.tps == 0 || !c.linea) return;
 	uint64_t p = proxima.load(std::memory_order_relaxed);
 	if (p == 0) {
 		proxima.compare_exchange_strong(p, ahora + c.tps * 5000000);

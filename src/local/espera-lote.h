@@ -1,5 +1,6 @@
 #pragma once
-// (espera-lote, 12-02) KYTY_ESPERA_LOTE (apagado por defecto hasta medirlo; =1 encendido; "KYTY_ESPERA_LOTE_AB=1" en una
+// (espera-lote, 12-02) KYTY_ESPERA_LOTE (ENCENDIDO por defecto desde modesto2: MODESTO-AB 20261202-201214-108, con OCIO,
+// RESERVA_BARATA y el nucleo a 8 hilos, render -3.46 ms/fot y 0 fotogramas > 33 ms; =0 apagado; "KYTY_ESPERA_LOTE_AB=1" en una
 // ventana de KYTY_CONVAR_AB lo enciende solo en esa ventana): la espera del hilo del juego a que acaben los trabajos de
 // cada lote (eboot 01.007.000, fase 0x18 de 0xb0d2e0) deja de girar sin pausa: gira con `pause` KYTY_ESPERA_LOTE_GIRO_US
 // (20 us por defecto) y luego duerme a trozos de KYTY_ESPERA_LOTE_DORMIR_US (50 us por defecto, como la espera de
@@ -47,13 +48,14 @@
 
 namespace EsperaLote {
 
-// 0 apagado (como antes), 1 encendido, 2 lo deciden las ventanas de KYTY_CONVAR_AB.
+// 0 apagado (como antes), 1 encendido (por defecto), 2 lo deciden las ventanas de KYTY_CONVAR_AB.
 [[nodiscard]] inline int Modo() noexcept {
 	static const int modo = [] {
-		const char* ab = std::getenv("KYTY_CONVAR_AB");
-		const char* v  = std::getenv("KYTY_ESPERA_LOTE");
-		const int   m  = (ab != nullptr && std::strstr(ab, "KYTY_ESPERA_LOTE_AB") != nullptr) ? 2 : (v != nullptr && v[0] == '1' ? 1 : 0);
-		std::printf("[espera-lote] KYTY_ESPERA_LOTE=%s: %s\n", v != nullptr ? v : "(sin poner, 0)",
+		const char* ab  = std::getenv("KYTY_CONVAR_AB");
+		const char* v   = std::getenv("KYTY_ESPERA_LOTE");
+		const bool  off = v != nullptr && v[0] == '0';
+		const int   m   = off ? 0 : (ab != nullptr && std::strstr(ab, "KYTY_ESPERA_LOTE_AB") != nullptr) ? 2 : 1;
+		std::printf("[espera-lote] KYTY_ESPERA_LOTE=%s: %s\n", v != nullptr ? v : "(sin poner, 1 por defecto)",
 		            m == 2   ? "lo deciden las ventanas de KYTY_CONVAR_AB (KYTY_ESPERA_LOTE_AB)"
 		            : m == 1 ? "la espera de los lotes del juego (0xb0d2e0) gira con pause y luego duerme"
 		                     : "apagado (como antes: el giro del juego sin pause)");
@@ -108,7 +110,17 @@ inline void Preparar(Original original) noexcept {
 // [modo]: esperas, ya acabadas al llegar, ns de reloj en total, ns maximo, ns durmiendo, siestas.
 inline std::atomic<uint64_t> g_n[2], g_listas[2], g_ns[2], g_max[2], g_dormido[2], g_siestas[2];
 
+// La linea cada 5 s solo si se pide (KYTY_ESPERA_LOTE=1 a mano o las ventanas de KYTY_CONVAR_AB).
+[[nodiscard]] inline bool Linea() noexcept {
+	static const bool v = [] {
+		const char* e = std::getenv("KYTY_ESPERA_LOTE");
+		return Modo() == 2 || (e != nullptr && e[0] == '1');
+	}();
+	return v;
+}
+
 inline void Informe() noexcept {
+	if (!Linea()) return;
 	using Clock = std::chrono::steady_clock;
 	static std::atomic<int64_t> ultimo {0};
 	const int64_t               ahora = Clock::now().time_since_epoch().count();

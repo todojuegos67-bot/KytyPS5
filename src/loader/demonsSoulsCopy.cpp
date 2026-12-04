@@ -1041,7 +1041,7 @@ void InstallArenaDueno(Program* program) {
 }
 #include "loader/demonsSoulsNativoPase.inc" // (F5 pase 1) KYTY_NATIVO_PASE_SSRCLEAR, off by default
 #include "loader/demonsSoulsNativoSombras.inc" // (F5 pase 2) KYTY_NATIVO_PASE_SOMBRAS=2, off by default
-#include "loader/demonsSoulsEsperaLote.inc" // (espera-lote) KYTY_ESPERA_LOTE=1 / KYTY_ESPERA_LOTE_AB, off by default
+#include "loader/demonsSoulsEsperaLote.inc" // (espera-lote) KYTY_ESPERA_LOTE (on by default, =0 off) / KYTY_ESPERA_LOTE_AB
 } // namespace
 
 void Install(Program* program) {
