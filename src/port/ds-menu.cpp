@@ -3066,7 +3066,7 @@ std::vector<TrophyRow> LoadTrophyRows() {
 	}
 	if (list.empty()) return rows;
 	std::set<int> got;
-	for (const char* name: {"trophies.json", Libs::Trophy::kRandoStoreName}) { // (rando-trofeos) + the randomizer's file
+	for (const char* name: {"trophies.json", Libs::Trophy::kRandoStoreName, Libs::Trophy::kBossRushStoreName}) { // (rando-trofeos) + the randomizer's file; (bossrush-lista) + the Boss Rush's
 		if (std::ifstream f(list.parent_path() / name, std::ios::binary); f) {
 			const auto j = nlohmann::json::parse(f, nullptr, false);
 			if (j.is_object() && j.contains("unlocked") && j["unlocked"].is_object())
@@ -5564,7 +5564,7 @@ void Reload() {
 	g_dir    = FindDir();
 	std::map<int, int64_t> times;
 	if (!g_dir.empty()) {
-		for (const char* name: {"trophies.json", Libs::Trophy::kRandoStoreName}) { // (rando-trofeos) + the randomizer's file
+		for (const char* name: {"trophies.json", Libs::Trophy::kRandoStoreName, Libs::Trophy::kBossRushStoreName}) { // (rando-trofeos) + the randomizer's file; (bossrush-lista) + the Boss Rush's
 			if (std::ifstream f(g_dir / name, std::ios::binary); f) {
 				const auto j = nlohmann::json::parse(f, nullptr, false);
 				if (j.is_object() && j.contains("unlocked") && j["unlocked"].is_object())
@@ -5609,6 +5609,7 @@ void Reload() {
 			if (r.t.earned) g_rando_have++;
 			continue;
 		}
+		if (r.t.id == Libs::Trophy::kBossRushTrophyId) continue; // (bossrush-lista) the port's own: listed, not in the game's count nor percent
 		g_game_total++;
 		const int g = r.t.grade >= 1 && r.t.grade <= 4 ? r.t.grade : 0;
 		total += points(g);
@@ -5687,9 +5688,9 @@ void BuildIcons(std::shared_ptr<IconJob> job, std::filesystem::path dir, std::ve
 	job->pixels.assign(static_cast<size_t>(job->width) * job->height * 4, 0);
 	int loaded = 0;
 	for (int i = 0; i < n && !job->cancel.load(); i++) {
-		if (Libs::Trophy::IsRando(ids[i])) { // (rando1) the randomizer's medal, drawn in code
+		if (Libs::Trophy::IsPortMedal(ids[i])) { // (rando1) the randomizer's medal, drawn in code; (bossrush-lista) the Boss Rush's chalice
 			std::vector<uint8_t> medal;
-			Libs::Trophy::RandoMedal(256, ids[i], &medal); // (rando3) each trophy its own medal
+			Libs::Trophy::PortMedal(256, ids[i], &medal); // (rando3) each trophy its own medal
 			PutIcon(*job, 2 * i, medal.data(), 256, 256, false);
 			PutIcon(*job, 2 * i + 1, medal.data(), 256, 256, true);
 			job->slots[ids[i]] = i;

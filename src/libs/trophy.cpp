@@ -284,7 +284,7 @@ inline void DrawRandoMedal(int size, int which, std::vector<uint8_t>* out) {
 	auto area   = [&](float sd, float amt) { return amt * smooth(0.0f, 0.03f, -sd); };
 	auto ridge  = [&](float d, float w, float amt) { return amt * (1.0f - smooth(w, w + 0.016f, d)); };
 	auto groove = [&](float d, float w, float amt) { return -amt * (1.0f - smooth(w, w + 0.01f, d)); };
-	const bool gold = which >= 17;
+	const bool gold = which >= 17; // (bossrush-lista) 18: the Boss Rush's gold chalice
 	auto coin_r = [&](float a) { return 0.90f * (1.0f + 0.005f * std::sin(5.0f * a + 0.7f) + 0.004f * std::sin(13.0f * a + 2.1f)); };
 	// The heater shield (gold medal): margin inside it (>0 inside).
 	auto shield = [&](float x, float y, float cx, float cy, float s) {
@@ -474,6 +474,24 @@ inline void DrawRandoMedal(int size, int which, std::vector<uint8_t>* out) {
 				if (y < -0.12f) h += ridge(wisp, 0.008f, 0.025f);
 				break;
 			}
+			case 18: { // (bossrush-lista) Boss Rush: a chalice (deep bowl, two handles, stem with a knot, foot) and a flame of souls above
+				const float bowl = std::max(len(x / 0.30f, (y + 0.10f) / 0.34f) - 1.0f, -(y + 0.10f)) * 0.30f;
+				const float lip  = std::max(std::fabs(x) - 0.33f, std::fabs(y + 0.11f) - 0.03f);
+				const float stem = std::max(std::fabs(x) - 0.04f - 0.04f * clamp01((y - 0.24f) / 0.12f), std::fabs(y - 0.30f) - 0.08f);
+				const float knot = len(x / 0.085f, (y - 0.29f) / 0.035f) * 0.035f - 0.035f;
+				const float foot = std::max(std::fabs(x) - 0.21f + 0.09f * clamp01((0.46f - y) / 0.08f), std::fabs(y - 0.42f) - 0.04f);
+				h += area(std::min(std::min(bowl, lip), std::min(std::min(stem, knot), foot)), 0.065f);
+				for (int side = -1; side <= 1; side += 2) { // the handles
+					const float hd = std::fabs(len(x - side * 0.29f, y - 0.0f) - 0.10f);
+					if (x * side > 0.29f) h = std::max(h, ridge(hd, 0.022f, 0.055f));
+				}
+				h += groove(seg(x, y, -0.27f, 0.02f, 0.27f, 0.02f), 0.006f, 0.02f); // a band round the bowl
+				h += groove(seg(x, y, -0.20f, 0.12f, 0.20f, 0.12f), 0.005f, 0.015f);
+				const float fl[] = {0.0f, -0.50f, 0.06f, -0.38f, 0.10f, -0.26f, 0.06f, -0.17f, -0.06f, -0.17f, -0.10f, -0.26f, -0.06f, -0.38f};
+				h += area(poly(x, y, fl, 7), 0.05f);
+				h += 0.03f * (1.0f - smooth(0.0f, 0.05f, len(x, y + 0.24f)));
+				break;
+			}
 			default: { // The last one, "Señor del caos": the shield and the crossed swords
 				const float m = shield(x, y, 0.0f, 0.0f, 1.0f);
 				h += 0.06f * smooth(-0.004f, 0.035f, m);
@@ -605,20 +623,26 @@ void LoadIcon(const std::map<std::string, Bytes>& files, int id, Entry& e) {
 // (rando-trofeos) The randomizer's unlocks (200 .. 217) live in their own file, next to trophies.json and never in it:
 // the game's trophies and saves are not touched by the randomizer.
 std::filesystem::path RandoStore(const State& s) { return s.store.parent_path() / kRandoStoreName; }
+// (bossrush-lista) The Boss Rush trophy's unlock: its own file too.
+std::filesystem::path BossRushStore(const State& s) { return s.store.parent_path() / kBossRushStoreName; }
 
 void WriteJson(const std::filesystem::path& file, const nlohmann::json& j);
 
 void SaveStore(State& s) {
-	nlohmann::json j, r;
+	nlohmann::json j, r, b;
 	j["title_id"] = s.title_id;
 	r["title_id"] = s.title_id;
+	b["title_id"] = s.title_id;
 	auto& u       = j["unlocked"];
 	u             = nlohmann::json::object();
 	auto& ru      = r["unlocked"];
 	ru            = nlohmann::json::object();
-	for (const auto& [id, t]: s.unlocked) (IsRando(id) ? ru : u)[std::to_string(id)] = t;
+	auto& bu      = b["unlocked"]; // (bossrush-lista)
+	bu            = nlohmann::json::object();
+	for (const auto& [id, t]: s.unlocked) (IsRando(id) ? ru : id == kBossRushTrophyId ? bu : u)[std::to_string(id)] = t;
 	WriteJson(s.store, j);
 	if (!ru.empty() || std::filesystem::exists(RandoStore(s))) WriteJson(RandoStore(s), r);
+	if (!bu.empty() || std::filesystem::exists(BossRushStore(s))) WriteJson(BossRushStore(s), b);
 }
 
 void WriteJson(const std::filesystem::path& file, const nlohmann::json& j) {
@@ -696,7 +720,7 @@ void Load(State& s) {
 
 	// The unlocks so far: the game's (trophies.json) and the randomizer's (rando-trofeos: their own file; any randomizer
 	// id an older build left in trophies.json is kept and moves to the randomizer file at the next save).
-	for (const auto& file: {s.store, RandoStore(s)}) {
+	for (const auto& file: {s.store, RandoStore(s), BossRushStore(s)}) { // (bossrush-lista) + the Boss Rush's
 		if (std::ifstream f(file, std::ios::binary); f) {
 			const auto j = nlohmann::json::parse(f, nullptr, false);
 			if (j.is_object() && j.contains("unlocked") && j["unlocked"].is_object()) {
@@ -834,6 +858,27 @@ void Load(State& s) {
 			e.icon_w = 128, e.icon_h = 128, e.icon = icon;
 			s.trophies[e.info.id] = std::move(e);
 		}
+	}
+	// (bossrush-lista) The Boss Rush trophy (gold), with its own medal: a gold chalice.
+	if (!s.trophies.empty() && s.trophies.count(kBossRushTrophyId) == 0) {
+		std::vector<uint8_t> medal;
+		DrawRandoMedal(128, 18, &medal);
+		Entry e;
+		e.info.id    = kBossRushTrophyId;
+		e.info.grade = 2;
+		static const char* const kName[6]   = {"Boss Rush", "Boss Rush", "Boss Rush", "Boss Rush", "Boss Rush", "Boss Rush"};
+		static const char* const kDetail[6] = {"Completa el Boss Rush: derrota a todos sus jefes.", "Complete the Boss Rush: defeat all of its bosses.",
+		                                       "Complete o Boss Rush: derrote todos os seus chefes.", "Terminez le Boss Rush : vainquez tous ses boss.",
+		                                       "Completa il Boss Rush: sconfiggi tutti i suoi boss.", "Schließe den Boss Rush ab: Besiege alle seine Bosse."};
+		const int k   = RandoLang(s.language);
+		e.info.name   = kName[k];
+		e.info.detail = kDetail[k];
+		e.icon_w = e.icon_h = 128;
+		e.icon.resize(128 * 128);
+		for (size_t i = 0; i < e.icon.size(); i++)
+			e.icon[i] = static_cast<uint32_t>(medal[i * 4]) | (static_cast<uint32_t>(medal[i * 4 + 1]) << 8u) |
+			            (static_cast<uint32_t>(medal[i * 4 + 2]) << 16u) | (static_cast<uint32_t>(medal[i * 4 + 3]) << 24u);
+		s.trophies[kBossRushTrophyId] = std::move(e);
 	}
 	LOGF("Trophy: %zu trophies (%s), %zu unlocked\n", s.trophies.size(), s.language.c_str(), s.unlocked.size());
 	std::printf("Trophy: opened %s: %zu trophies, language %s (console language %u), %zu unlocked (%s)\n",
@@ -1305,6 +1350,11 @@ void RandoMedal(int size, int trophy_id, std::vector<uint8_t>* rgba) { // (rando
 	DrawRandoMedal(size, IsRando(trophy_id) ? trophy_id - kRandoFirst : kRandoAll - kRandoFirst, rgba);
 }
 
+void PortMedal(int size, int trophy_id, std::vector<uint8_t>* rgba) { // (bossrush-lista)
+	if (trophy_id == kBossRushTrophyId) DrawRandoMedal(size, 18, rgba);
+	else RandoMedal(size, trophy_id, rgba);
+}
+
 bool IsUnlocked(int trophy_id) {
 	auto&           s = S();
 	std::lock_guard lock(s.mutex);
@@ -1399,9 +1449,9 @@ bool BuildArt(int cell, Art* art) {
 	art->pixels.assign(static_cast<size_t>(art->width) * art->height, 0);
 	int next = 0;
 	for (const int id: ids) {
-		if (IsRando(id)) { // (rando1) the medal, drawn in code
+		if (IsPortMedal(id)) { // (rando1) the medal, drawn in code; (bossrush-lista) the Boss Rush's chalice too
 			std::vector<uint8_t> medal;
-			DrawRandoMedal(256, id - kRandoFirst, &medal);
+			DrawRandoMedal(256, id == kBossRushTrophyId ? 18 : id - kRandoFirst, &medal);
 			if (PlaceRgba(medal.data(), 256, 256, *art, next)) art->slots[id] = next++;
 			continue;
 		}
