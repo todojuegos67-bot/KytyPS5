@@ -2,7 +2,7 @@
 // Miralda la Negra, 3-1 the black phantom before the association, 4-1 Satsuki la Negra), one after another. Started from
 // F3 > Sala PVP > "Cadena de bots". Each victory: souls and an item that grow with the victory number N (cards), then,
 // 4 s later, the fog and the game's own archstone warp (WarpNextStage FUN_00216300, BossRush::GameWarp) to the next
-// world with a bot, in a loop 1-1 -> 3-1 -> 4-1 -> 1-1 among the reachable ones (3-1 and 4-1 open with the Phalanx dead,
+// world with a bot, in a random loop among the reachable archstones (pvp-bots11: 1-1, 1-2, 2-3, 3-1, 4-1, 4-2, 4-3, 5-3; kSpecs) (3-1 and 4-1 open with the Phalanx dead,
 // flag 4096; without it only 1-1, and the chain stays there). Each bot: another class (no repeat until the 10 are
 // used), another face / hair and another name (DressBot, at each map load), stronger with each victory. The player's death
 // ends the run (pvp-bots10: result card, then the Nexus). F6: "¿Abandonar la cadena?" Sí / No (No first); Sí: the fog and the Nexus
@@ -45,10 +45,13 @@ Item ItemFor(int n) {
 	}
 }
 
+// (pvp-bots11) Each archstone opens with the boss before it (Spec::need, BossRush::kBosses' flags); the first spot of
+// the other worlds with the Phalanx (4096), as before.
 bool Reachable(const PvpBots::Spec& s) {
-	if (s.area == 2) return true;
+	const uint32_t need = s.need != 0 ? s.need : s.area == 2 ? 0u : 4096u;
+	if (need == 0) return true;
 	std::vector<uint8_t> f;
-	return BossRush::ReadFlags(&f) && BossRush::Bit(f, 4096) == 1;
+	return BossRush::ReadFlags(&f) && BossRush::Bit(f, need) == 1;
 }
 void Travel(int spec_i) { // own thread
 	using namespace std::chrono_literals;
@@ -59,10 +62,11 @@ void Travel(int spec_i) { // own thread
 		g_fog_at   = std::chrono::steady_clock::now();
 	}
 	g_travel = true;
+	PvpBots::g_target = spec_i; // (pvp-bots11) the MSB part goes to this archstone's spot (two spots can share a map)
 	std::this_thread::sleep_for(1500ms);
-	const bool ok = BossRush::GameWarp(s.area, s.block, 999) && BossRush::WaitLoad();
+	const bool ok = BossRush::GameWarp(s.area, s.block, s.ev) && BossRush::WaitLoad();
 	std::this_thread::sleep_for(1500ms);
-	std::printf("[cadena] viaje a %s: WarpNextStage(%d,%d,0,0,999) del juego: %s (mapa 0x%08x)\n", s.world, s.area, s.block, ok ? "hecho" : "FALLO",
+	std::printf("[cadena] viaje a %s: WarpNextStage(%d,%d,0,0,%d) del juego: %s (mapa 0x%08x)\n", s.world, s.area, s.block, s.ev, ok ? "hecho" : "FALLO",
 	            BossRush::MapUid());
 	std::fflush(stdout);
 	g_travel = false;
@@ -75,6 +79,7 @@ void LeaveToNexus() { // own thread
 		g_fog_at   = std::chrono::steady_clock::now();
 	}
 	g_travel = true;
+	PvpBots::g_target = -1; // (pvp-bots11)
 	std::this_thread::sleep_for(1500ms);
 	const bool ok = Loader::DemonsSoulsWarp::QueueCommand("+cp11_loadLevel 0 1 forceReload=true unlockArchstones=false") && BossRush::WaitLoad();
 	std::this_thread::sleep_for(1500ms);
@@ -83,21 +88,31 @@ void LeaveToNexus() { // own thread
 	g_travel = false;
 }
 
+// (pvp-bots11) 1-1 / 1-2 and 4-1 / 4-2 share a map: never one right after the other (the next bot must come from a
+// fresh load of its map, not a warp inside the map that just lost its phantom).
+bool SameMapNext(const std::vector<int>& r) {
+	for (size_t i = 0; i + 1 < r.size(); i++)
+		if (std::strcmp(PvpBots::kSpecs[r[i]].map, PvpBots::kSpecs[r[i + 1]].map) == 0) return true;
+	return false;
+}
 void Start() {
 	if (!Pvp::BotsAvailable()) return;
 	std::lock_guard lock(m);
 	g_route.clear();
-	for (int i = 0; i < static_cast<int>(sizeof(PvpBots::kSpecs) / sizeof(PvpBots::kSpecs[0])); i++)
+	for (int i = 0; i < PvpBots::kSpecCount; i++)
 		if (Reachable(PvpBots::kSpecs[i])) g_route.push_back(i);
 	g_n = 0, g_next = false, g_active = true;
 	PvpBots::g_level = 0; // (pvp-bots10) the first bot as it is
 	// (cadena2) a random world first (any of them, from anywhere), then the others in a random order without repeating
 	std::mt19937 rng {std::random_device {}()};
-	std::shuffle(g_route.begin(), g_route.end(), rng);
+	for (int t = 0; t < 200; t++) {
+		std::shuffle(g_route.begin(), g_route.end(), rng);
+		if (!SameMapNext(g_route)) break;
+	}
 	g_route_i = 0;
 	std::printf("[cadena] BOT ALEATORIO empieza: %zu mundos con bot, orden:", g_route.size());
 	for (int r: g_route) std::printf(" %s", PvpBots::kSpecs[r].world);
-	std::printf("%s\n", g_route.size() < 2 ? " (sin la Falange muerta solo hay Boletaria 1-1)" : "");
+	std::printf("%s\n", g_route.size() < 2 ? " (sin la Falange muerta solo hay Boletaria 1-1; cada piedra intermedia se abre con su jefe)" : "");
 	std::fflush(stdout);
 	if (!g_route.empty()) std::thread(Travel, g_route[0]).detach();
 }
@@ -185,7 +200,7 @@ void Tick() {
 		std::fflush(stdout);
 		g_end_n = g_n, g_end_at = std::chrono::steady_clock::now(), g_end_pending = true;
 		g_active = false, g_next = false, g_confirm = false;
-		g_n = 0, PvpBots::g_level = 0;
+		g_n = 0, PvpBots::g_level = 0, PvpBots::g_target = -1;
 		return;
 	}
 	if (g_next && std::chrono::steady_clock::now() >= g_next_at && !g_travel.load()) {
@@ -195,8 +210,10 @@ void Tick() {
 			if (g_route_i == 0 && g_route.size() > 2) { // a new random round, not starting where the last one ended
 				const int last = g_route.back();
 				std::mt19937 rng {std::random_device {}()};
-				do std::shuffle(g_route.begin(), g_route.end(), rng);
-				while (g_route.front() == last);
+				for (int t = 0; t < 200; t++) {
+					std::shuffle(g_route.begin(), g_route.end(), rng);
+					if (g_route.front() != last && std::strcmp(PvpBots::kSpecs[g_route.front()].map, PvpBots::kSpecs[last].map) != 0 && !SameMapNext(g_route)) break;
+				}
 			}
 			std::thread(Travel, g_route[static_cast<size_t>(g_route_i)]).detach();
 		}

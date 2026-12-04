@@ -194,6 +194,7 @@ void Travel(int area, int sect, int spawn, std::string zone) {
 	using namespace std::chrono_literals;
 	std::printf("[pvp] viaje al escenario %s: WarpNextStage(%d,%d,0,0,%d) del juego\n", zone.c_str(), area, sect, spawn);
 	std::fflush(stdout);
+	PvpBots::g_target = -1; // (pvp-bots11) the sala's bot: the map's first spot (1-1), not a chain's
 	bool ok = Inv::Ready() && BossRush::GameWarp(area, sect, spawn) && BossRush::WaitLoad();
 	if (ok) std::this_thread::sleep_for(3s); // standing there (as Boss Rush after a load)
 	ok = ok && (BossRush::MapUid() >> 24u) == static_cast<uint32_t>(area);
