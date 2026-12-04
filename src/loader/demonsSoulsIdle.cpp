@@ -9,6 +9,7 @@
 #include "loader/guestCode.h"
 #include "loader/runtimeLinker.h"
 #include "local/live-switch.h"
+#include "local/ocio-trabajadores.h" // (ocio1, KYTY_OCIO_AB)
 
 #include <atomic>
 #include <chrono>
@@ -54,8 +55,17 @@ constexpr uint64_t     PageSize = 0x4000, CaveOffset = 0x8000000;
 uint64_t               cave = 0, site = 0, spin_site = 0;
 std::array<uint8_t, 5> installed_call {}, original_call {}, spin_installed {}, spin_original {};
 
+void SleepUs(uint32_t us) {
+	if (us != 0) Common::Thread::SleepMicroWithoutSpinning(us);
+}
+
 void KYTY_SYSV_ABI WaitForWork() {
-	Common::Thread::SleepMicroWithoutSpinning(50);
+	OcioTrabajadores::Vuelta(50, SleepUs); // (ocio1) off: SleepUs(50), as before
+}
+
+// (ocio1) The poll found work and some worker sleeps long: wake them all (the cave calls it only then).
+void KYTY_SYSV_ABI WorkTaken() {
+	OcioTrabajadores::TrabajoCogido();
 }
 
 // (backoff-adapt) KYTY_BACKOFF_ADAPT=1 (apagado por defecto). El backoff fijo de 200 us (backoff-ab2, "-2 ms") bajaba
@@ -112,7 +122,7 @@ void KYTY_SYSV_ABI SpinBackoff(uint64_t last_activity_tsc) {
 		const uint64_t now = TscNow();
 		if (now > last_activity_tsc && now - last_activity_tsc >= a.threshold) us = a.long_us;
 	}
-	if (us != 0) Common::Thread::SleepMicroWithoutSpinning(us);
+	OcioTrabajadores::Vuelta(us, SleepUs); // (ocio1) off: SleepUs(us), as before
 }
 
 bool Readable(uint64_t address, uint64_t size) {
@@ -172,8 +182,9 @@ void Install(Program* program) {
 	}
 	Xbyak::ClearError();
 	Xbyak::CodeGenerator code(PageSize, reinterpret_cast<void*>(allocated));
-	EmitThunk(code, reinterpret_cast<const void*>(poll),
-	          reinterpret_cast<const void*>(&WaitForWork));
+	(void)OcioTrabajadores::Cfg(); // (ocio1) read (and the TSC timed, when asked) before the job workers run
+	EmitThunk(code, reinterpret_cast<const void*>(poll), reinterpret_cast<const void*>(&WaitForWork),
+	          &OcioTrabajadores::g_largos, reinterpret_cast<const void*>(&WorkTaken));
 	// The wait for work's backoff, beside it.
 	const uint64_t spin_call  = FindSpinCall(*program);
 	uint64_t       spin_thunk = 0;
