@@ -393,6 +393,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	boo("randomizer_mundos", s->randomizer_cross); // (rando20) enemigos de otros mundos (KYTY_DS_RANDOMIZER_CROSS)
 	num("randomizer_semilla", s->randomizer_seed);
 	num("randomizer_dificultad", s->randomizer_difficulty); // (rando27)
+	boo("contrarreloj", s->contrarreloj); // (crono2)
 	if (s->randomizer_difficulty < 1 || s->randomizer_difficulty > 3) s->randomizer_difficulty = 2;
 	boo("antilag", s->antilag);
 	// (before 10-27 "antilag" was a box, written 0 by default: the launcher's default, auto, either way)
@@ -791,7 +792,9 @@ std::string SettingsText(const Settings& s) {
 	  << "; Enemigos de todos los mundos en todos los mundos (1 por defecto)\n"
 	  << "randomizer_mundos=" << b(s.randomizer_cross) << "\n"
 	  << "; Dificultad del randomizer: 1 fácil (menos copias), 2 intermedio (todas), 3 difícil (todas + Vanguard en el primer patio)\n"
-	  << "randomizer_dificultad=" << s.randomizer_difficulty << "\n\n"
+	  << "randomizer_dificultad=" << s.randomizer_difficulty << "\n"
+	  << "; Modo Contrarreloj (20:00) del randomizer: empieza solo al cargar el mundo (F6 dos veces tambien lo empieza)\n"
+	  << "contrarreloj=" << b(s.contrarreloj) << "\n\n"
 	  << "[Avanzado]\n"
 	  << "; Interruptores del emulador: KYTY_X=1;KYTY_Y=2 (KYTY_X= lo quita). Solo para pruebas.\n"
 	  << "extra=" << s.extra << "\n";
@@ -1813,6 +1816,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		env.Set("KYTY_DS_RANDOMIZER_SEED", std::to_string(seed));
 		if (s.randomizer_cross) env.Set("KYTY_DS_RANDOMIZER_CROSS", "1"); // (rando20) enemigos de otros mundos
 		env.Set("KYTY_DS_RANDOMIZER_DIFICULTAD", std::to_string(s.randomizer_difficulty)); // (rando27)
+		env.Set("KYTY_CONTRARRELOJ", s.contrarreloj ? "1" : ""); // (crono2)
 		// (rando-online) Online: the world must be the same for everyone of the sala. The per-load rotation (seed + this
 		// PC's own load counter) differs between players (a phantom loads the host's world at another count), and nothing
 		// shared counts loads without touching the server: online it is off (one mix per seed, the same on every PC).
@@ -1840,6 +1844,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		env.Set("KYTY_DS_RANDOMIZER_SEED", "");
 		env.Set("KYTY_DS_RANDOMIZER_CROSS", "");
 		env.Set("KYTY_DS_RANDOMIZER_DIFICULTAD", "");
+		env.Set("KYTY_CONTRARRELOJ", ""); // (crono2)
 		env.Set("KYTY_DS_RANDOMIZER_ROTAR", ""); // (rando-online)
 		env.Set("KYTY_DS_SALA", "");
 		env.Set("KYTY_DS_SALA_MUNDO", ""); // (rando-visita)
