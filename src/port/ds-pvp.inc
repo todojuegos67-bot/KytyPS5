@@ -512,11 +512,24 @@ void Draw(float width, float height) {
 			}
 		}
 		if (c != 0 && name.empty()) {
-			static const char* kN[] = {"Garl el Errante", "Yuria de las Sombras", "Ostrava el Negro", "Selen la Fria", "Doran Sin Luz", "Mira la Cenicienta",
-			                           "Biorr el Hueco", "Ainsel la Tenue", "Vane el Roto", "Lys de Latria"};
-			name = kN[std::random_device {}() % 10];
+			name = PvpBots::EpicName(PvpBots::g_sex.load() == 1);
 			std::printf("[pvp-bot] en el juego: %s (entidad %d, %s), vida %d/%d\n", name.c_str(), spec->ent, spec->world, hp, mx);
 			std::fflush(stdout);
+		}
+		{ // (pvp-bots10) stronger with each victory: max HP x Strength() (chr +0x718 max, +0x710 current), rewritten if the
+		  // game puts its own value back; the first bot (factor 1) keeps its own HP
+			static uint64_t scaled_c = 0;
+			static int      want     = 0;
+			if (c == 0) scaled_c = 0, want = 0;
+			const float k = PvpBots::Strength();
+			if (c != 0 && hp > 0 && mx > 0 && mx < 100000 && k > 1.001f) {
+				if (scaled_c != c) scaled_c = c, want = static_cast<int>(std::lround(static_cast<float>(mx) * k)),
+				                  std::printf("[pvp-bot] fuerza x%.2f: vida %d -> %d\n", k, mx, want), std::fflush(stdout);
+				if (mx != want) {
+					*reinterpret_cast<volatile int32_t*>(c + 0x718) = want;
+					*reinterpret_cast<volatile int32_t*>(c + 0x710) = std::min(want, static_cast<int>(std::lround(static_cast<float>(hp) * static_cast<float>(want) / static_cast<float>(mx))));
+				}
+			}
 		}
 		if (c != 0 && hp != last_hp && (hp == 0 || last_hp == -1)) {
 			if (hp == 0) {
