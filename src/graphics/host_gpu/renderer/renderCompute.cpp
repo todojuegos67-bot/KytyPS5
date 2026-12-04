@@ -784,10 +784,10 @@ AsyncComputeDispatches& AsyncComputeState() {
 			return std::clamp(value != nullptr && *value != '\0' ? std::atof(value) : fallback, low, high);
 		};
 		const char* value   = std::getenv("KYTY_ASYNC_COMPUTE_PIPELINES");
-		made.on             = value != nullptr && *value != '\0' && std::string_view(value) != "0";
+		made.on             = value == nullptr || *value == '\0' || std::string_view(value) != "0"; // (04/12) por defecto: probado sin cuelgues ni picos de compilacion (log 20261204-100835-859); =0 lo apaga
 		if (Tiron4::PipeOn()) made.on = true; // (tiron5: KYTY_TIRON5_PIPE=1)
-		made.sync_budget_us = static_cast<int64_t>(number("KYTY_ASYNC_COMPUTE_SYNC_MS", 2.0, 0.0, 1000.0) * 1000.0);
-		made.wait_budget_us = static_cast<int64_t>(number("KYTY_ASYNC_COMPUTE_WAIT_MS", 2.0, 0.0, 1000.0) * 1000.0);
+		made.sync_budget_us = static_cast<int64_t>(number("KYTY_ASYNC_COMPUTE_SYNC_MS", 0.0, 0.0, 1000.0) * 1000.0);
+		made.wait_budget_us = static_cast<int64_t>(number("KYTY_ASYNC_COMPUTE_WAIT_MS", 3.0, 0.0, 1000.0) * 1000.0);
 		made.hold_ms        = static_cast<int64_t>(number("KYTY_ASYNC_COMPUTE_HOLD_MS", 250.0, 0.0, 60000.0));
 		if (made.on) {
 			std::printf("Async compute pipelines: on (KYTY_ASYNC_COMPUTE_PIPELINES=1): %.1f ms of compiles a frame on the "
