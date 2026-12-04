@@ -755,10 +755,13 @@ void StickRest(SDL_JoystickID which) {
 void ListKey(int dir, char act) {
 	const int lr   = LeaveRow() != 0 ? 1 : 0;
 	const int n    = static_cast<int>(g_online.size());
-	const int rows = n + lr;
+	const int rows = n + lr + 1; // (voz1) + the "Chat de voz" row, last
 	if (dir != 0) g_sel = rows > 0 ? (g_sel + rows + dir) % rows : 0;
+	if (act == 'm' && g_sel - lr >= 0 && g_sel - lr < n) VozUi::ToggleMute(g_online[static_cast<size_t>(g_sel - lr)]); // (voz1)
 	if (act == 'e') {
-		if (lr == 1 && g_sel == 0) {
+		if (g_sel == lr + n) { // (voz1) Apagado -> Pulsar para hablar -> Micro abierto (saved in settings.ini)
+			VozUi::Cycle();
+		} else if (lr == 1 && g_sel == 0) {
 			g_leave = true;
 			g_panel = false;
 			std::printf("[invocar] elegido: %s\n", LeaveRow() == 1 ? "volver a tu mundo" : "despedir a los invitados");
@@ -789,7 +792,7 @@ void TogglePanel() {
 // Window thread. true: the event is ours (it does not reach the game).
 bool OnEvent(const SDL_Event& e) {
 	if (!Enabled()) return false;
-	static bool           start_held = false, start_used = false, a_eaten = false;
+	static bool           start_held = false, start_used = false, a_eaten = false, x_talk = false;
 	static SDL_JoystickID start_pad  = 0;
 	static int            stick_dir  = 0;
 	std::lock_guard lock(g_m);
@@ -817,6 +820,7 @@ bool OnEvent(const SDL_Event& e) {
 				if (e.key.repeat == 0) ListKey(0, 'e');
 				break;
 			case SDLK_DELETE: ListKey(0, 'd'); break;
+			case SDLK_m: ListKey(0, 'm'); break; // (voz1) mute / unmute the chosen player
 			case SDLK_LEFT:
 			case SDLK_RIGHT: g_mode = g_mode.load() ^ 1; break; // (duelo1) the tab
 			case SDLK_ESCAPE: ListKey(0, 'c'); break;
@@ -855,6 +859,13 @@ bool OnEvent(const SDL_Event& e) {
 			Bump();
 			return true;
 		}
+		// (voz1) START held + Square (X): push to talk while Square is held (neither reaches the game)
+		if (b == SDL_CONTROLLER_BUTTON_X && start_held && start_down(e.cbutton.which)) {
+			start_used = true;
+			x_talk     = true;
+			VozUi::PadTalk(true);
+			return true;
+		}
 		if (start_held && !start_down(e.cbutton.which)) start_held = false; // (its release went elsewhere)
 		if (prompt) { // the notice: D-pad left / right move, X = the chosen one (Si first), Circle = No
 			switch (b) {
@@ -889,7 +900,7 @@ bool OnEvent(const SDL_Event& e) {
 			case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
 			case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
 			case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: g_mode = g_mode.load() ^ 1; break; // (duelo1) the tab
-			case SDL_CONTROLLER_BUTTON_X: break;
+			case SDL_CONTROLLER_BUTTON_X: ListKey(0, 'm'); break; // (voz1) Square: mute / unmute the chosen player
 			default: return false;
 		}
 		Bump();
@@ -904,6 +915,11 @@ bool OnEvent(const SDL_Event& e) {
 		}
 		if (b == SDL_CONTROLLER_BUTTON_A && a_eaten) {
 			a_eaten = false;
+			return true;
+		}
+		if (b == SDL_CONTROLLER_BUTTON_X && x_talk) { // (voz1) the end of START + Square
+			x_talk = false;
+			VozUi::PadTalk(false);
 			return true;
 		}
 		if (g_panel.load() || prompt) {
@@ -1288,13 +1304,14 @@ void Draw(float width, float height) {
 		add_help(I18n::T("Teclado: Arriba / Abajo elegir · Intro aceptar · Esc / F3 cerrar"), bs * 0.8f, dim);
 		add_help(I18n::T("Mando: START + Cruz (A) abrir / cerrar · Cruz (A) aceptar · Círculo (B) cerrar"), bs * 0.8f, dim);
 	}
+	add_help(I18n::T("Voz: hablar V / botón del micro / START + Cuadrado · M / Cuadrado (X) silenciar al jugador elegido"), bs * 0.8f, dim); // (voz1)
 	float help_h = 0;
 	for (const auto& l: help) help_h += l.height + 6 * unit;
 	const std::string head  = SoulsUi::Caps(I18n::T("Invocar a un jugador"));
 	ImFont*           hf    = SoulsUi::TitleFor(head);
 	const float       hs    = std::round(28 * unit), htr = std::round(hs * 0.10f);
 	const float       tab_h = std::round(bs * 1.75f); // (duelo1) the two tabs
-	const float       h     = pad * 2 + hs + 10 * unit + bs * 0.9f + 22 * unit + tab_h + 8 * unit + (std::max<size_t>(n, 1) + lr) * row + 22 * unit + help_h;
+	const float       h     = pad * 2 + hs + 10 * unit + bs * 0.9f + 22 * unit + tab_h + 8 * unit + (std::max<size_t>(n, 1) + lr + 1) * row + 22 * unit + help_h; // (voz1) + the voice row
 	const float       ein   = SoulsUi::Ease(since / 0.35f), a = SoulsUi::Smooth(0.0f, 0.25f, since);
 	const ImVec2      p0 {std::round(40 * unit - (1.0f - ein) * 36 * unit), std::round(96 * unit)}, p1 {p0.x + w, p0.y + h};
 	SoulsUi::Panel(dl, p0, p1, unit, a, tm, since);
@@ -1376,6 +1393,7 @@ void Draw(float width, float height) {
 		dl->AddCircleFilled(c, 4.5f * unit, DsStyle::C({150, 240, 165}, a), 16);
 		std::string line = g_online[k];
 		if (line == g_sent_to) line += I18n::T("  (esperando respuesta...)");
+		if (::Port::Voz::IsMuted(g_online[k])) line += I18n::T("  (voz silenciada)"); // (voz1)
 		SoulsUi::Ink(dl, SoulsUi::TextFor(line), bs, {p0.x + pad + 26 * unit, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), line);
 		if (auto dw = g_duel_wins.find(g_online[k]); dw != g_duel_wins.end() && dw->second > 0) { // (duelo2) its duel wins
 			char vt[48];
@@ -1390,6 +1408,25 @@ void Draw(float width, float height) {
 			SoulsUi::Ink(dl, f, bs * 0.85f, {p1.x - pad - sz.x - (m > 0 ? 26 * unit : 0), y + bs * 0.1f}, DsStyle::C(DsStyle::kBoneDim, a), t);
 			Nivel::DrawMedal(dl, {p1.x - pad - 9 * unit, y + bs * 0.55f}, 9 * unit, m);
 		}
+		y += row;
+	}
+	{ // (voz1) the "Chat de voz" row: Enter / Cross cycles Apagado -> Pulsar para hablar -> Micro abierto
+		const int   idx = static_cast<int>(lr + n);
+		const bool  sel = g_sel == idx;
+		const float hot = plate(idx, sel);
+		const int   vm  = ::Port::Voz::GetMode();
+		const ImVec2 c {p0.x + pad + 8 * unit, y + bs * 0.6f};
+		const ImU32  mc = vm == ::Port::Voz::kOff ? DsStyle::C(DsStyle::kBoneDim, a * 0.8f) : DsStyle::C(DsStyle::kSoul, a);
+		VozUi::MicGlyph(dl, c, 15 * unit, mc);
+		if (vm == ::Port::Voz::kOff) dl->AddLine({c.x - 8 * unit, c.y + 8 * unit}, {c.x + 8 * unit, c.y - 8 * unit}, IM_COL32(230, 120, 100, static_cast<int>(230 * a)), 2 * unit);
+		std::string t = std::string(I18n::T("Chat de voz: ")) + VozUi::ModeName(vm);
+		if (vm == ::Port::Voz::kPushToTalk) t += " (" + VozUi::KeyLabel() + ")";
+		if (vm != ::Port::Voz::kOff && !::Port::Voz::ServerHasVoice()) t += I18n::T("  (el servidor no tiene voz)");
+		else if (vm != ::Port::Voz::kOff) {
+			const auto peers = ::Port::Voz::Peers();
+			if (!peers.empty()) t += "  · " + std::to_string(peers.size()) + " " + I18n::T("con voz");
+		}
+		SoulsUi::Ink(dl, SoulsUi::TextFor(t), bs, {p0.x + pad + 26 * unit, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), t);
 		y += row;
 	}
 	y += 6 * unit;
