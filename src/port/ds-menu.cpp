@@ -5626,7 +5626,7 @@ namespace TrophyPage {
 std::string DateText(int64_t t); // ("Obtenido el 18/11/2026 20:43", below)
 } // namespace TrophyPage
 
-namespace Crono { void Medal(ImDrawList* dl, ImVec2 c, float r, int medal, float spin, float glow); } // (crono2) ds-crono.inc
+namespace Crono { void Medal(ImDrawList* dl, ImVec2 c, float r, int medal, float spin, float glow, float alpha); } // (crono2) ds-crono.inc
 namespace LauncherTrophy {
 
 struct Row {
@@ -6734,7 +6734,7 @@ void DrawRandomizer(float width, float height) {
 void DrawContrarreloj(float width, float height) {
 	if (!g_saved.randomizer) return;
 	ImFont*     cinzel = g_font_display != nullptr ? g_font_display : ImGui::GetFont();
-	const float th = Px(60), ch = Px(46);
+	const float th = Px(60), ch = Px(64); // (crono3) two rows
 	float       tx, tw;
 	TileRect(3, tx, tw);
 	const float ty = std::round(height - U(34) - th - Px(10) - ch);
@@ -6787,8 +6787,10 @@ void DrawContrarreloj(float width, float height) {
 	dl->AddRectFilledMultiColor({a.x + rr * 0.5f, a.y + 1}, {b.x - rr * 0.5f, a.y + ch * 0.55f}, Ca(90, 60, 30, 0.30f + 0.25f * hot), Ca(90, 60, 30, 0.10f),
 	                            Ca(90, 60, 30, 0.0f), Ca(90, 60, 30, 0.0f));
 	dl->AddRect(a, b, Ca(204, 176, 122, 0.45f + 0.45f * hot), rr, 0, std::max(1.0f, U(1.25f)));
-	// an hourglass in a gold ring, left
-	const float  mr = std::round(ch * 0.32f);
+	// (crono3) Layout, measured (no overlap at any UI scale): [hourglass | title over state | record over the three
+	// medals]. The right column is measured first (record text, three medals with their counts); the left texts get
+	// the rest and shrink to fit.
+	const float  mr = std::round(ch * 0.30f);
 	const ImVec2 mc {std::round(a.x + Px(10) + mr), std::round(a.y + ch * 0.5f)};
 	dl->AddCircleFilled(mc, mr, IM_COL32(20, 19, 23, 255), 32);
 	dl->AddCircle(mc, mr * 0.92f, Ca(200, 150, 70, 0.75f + 0.25f * hot), 32, std::max(1.5f, U(2.0f)));
@@ -6796,27 +6798,41 @@ void DrawContrarreloj(float width, float height) {
 	dl->AddTriangleFilled({mc.x - hw, mc.y - hh}, {mc.x + hw, mc.y - hh}, {mc.x, mc.y}, IM_COL32(210, 170, 90, 230));
 	dl->AddTriangle({mc.x - hw, mc.y + hh}, {mc.x + hw, mc.y + hh}, {mc.x, mc.y}, IM_COL32(210, 170, 90, 230), std::max(1.0f, U(1.4f)));
 	const float sand = std::fmod(static_cast<float>(ImGui::GetTime()) * 0.25f, 1.0f);
-	dl->AddTriangleFilled({mc.x - hw * sand, mc.y + hh - (hh * sand)}, {mc.x + hw * sand, mc.y + hh - (hh * sand)}, {mc.x, mc.y + hh}, IM_COL32(236, 214, 160, 200));
-	const float lx = mc.x + mr + Px(8);
-	Spaced(dl, cinzel, Px(16), {lx, a.y + Px(5)}, Ca(222, 196, 140, 0.85f + 0.15f * hot), I18n::T("CONTRARRELOJ 20:00"), U(1.5f));
-	Spaced(dl, cinzel, Px(13), {lx, a.y + Px(25)}, on ? IM_COL32(236, 214, 190, 240) : IM_COL32(160, 160, 170, 220), I18n::T(on ? "Activado: empieza al entrar" : "Desactivado"), 0.0f);
-	// the record, right: best score and the three medals with their counts
-	float x = b.x - Px(10);
-	for (int m = 3; m >= 1; m--) {
-		const std::string c = std::to_string(n[m]);
-		const float       cw = Spaced(nullptr, cinzel, Px(14), {0, 0}, 0, c.c_str(), 0.0f);
-		x -= cw;
-		Spaced(dl, cinzel, Px(14), {x, a.y + ch * 0.5f - Px(8)}, n[m] > 0 ? IM_COL32(236, 214, 190, 240) : IM_COL32(120, 120, 128, 200), c.c_str(), 0.0f);
-		x -= Px(4) + Px(10);
-		Crono::Medal(dl, {x, a.y + ch * 0.5f}, Px(10), n[m] > 0 ? m : 0, 0.0f, 0.3f * hot);
-		x -= Px(10) + Px(8);
+	dl->AddTriangleFilled({mc.x - hw * sand, mc.y + hh - hh * sand}, {mc.x + hw * sand, mc.y + hh - hh * sand}, {mc.x, mc.y + hh}, IM_COL32(236, 214, 160, 200));
+	// the right column
+	const float nsz = Px(14), medr = Px(9), mgap = Px(6), item_gap = Px(10);
+	char        cnt[3][12];
+	float       cw[3], medals_w = 0;
+	for (int m = 1; m <= 3; m++) {
+		std::snprintf(cnt[m - 1], sizeof(cnt[m - 1]), "%d", n[m]);
+		cw[m - 1] = Spaced(nullptr, cinzel, nsz, {0, 0}, 0, cnt[m - 1], 0.0f);
+		medals_w += medr * 2 + mgap + cw[m - 1] + (m < 3 ? item_gap : 0);
 	}
-	if (best >= 0) {
-		char bt[48];
-		std::snprintf(bt, sizeof(bt), "%s %d", I18n::T("R\xC3\xA9" "cord"), best);
-		const float bw = Spaced(nullptr, cinzel, Px(13), {0, 0}, 0, bt, 0.0f);
-		if (x - bw > lx + Px(150)) Spaced(dl, cinzel, Px(13), {x - bw, a.y + ch * 0.5f - Px(7)}, IM_COL32(214, 204, 180, 230), bt, 0.0f);
+	char rec[48];
+	if (best >= 0) std::snprintf(rec, sizeof(rec), "%s %d", I18n::T("R\xC3\xA9" "cord:"), best);
+	else std::snprintf(rec, sizeof(rec), "%s", I18n::T("Sin r\xC3\xA9" "cord"));
+	const float rec_s = Px(14), rec_w = Spaced(nullptr, cinzel, rec_s, {0, 0}, 0, rec, 0.0f);
+	const float col_w = std::max(medals_w, rec_w), col_x = b.x - Px(12) - col_w;
+	const float row1 = a.y + Px(9), row2 = a.y + ch * 0.5f + Px(4);
+	Spaced(dl, cinzel, rec_s, {std::round(b.x - Px(12) - rec_w), std::round(row1 + Px(2))}, IM_COL32(214, 204, 180, 235), rec, 0.0f);
+	float x = b.x - Px(12) - medals_w;
+	for (int m = 1; m <= 3; m++) { // bronze, silver, gold: their metal always (dimmed at 0), the count beside
+		const bool got = n[m] > 0;
+		Crono::Medal(dl, {std::round(x + medr), std::round(row2 + nsz * 0.55f)}, medr, m, 0.0f, got ? 0.4f + 0.3f * hot : 0.0f, got ? 1.0f : 0.45f);
+		x += medr * 2 + mgap;
+		Spaced(dl, cinzel, nsz, {std::round(x), std::round(row2)}, got ? IM_COL32(240, 222, 190, 245) : IM_COL32(150, 146, 140, 220), cnt[m - 1], 0.0f);
+		x += cw[m - 1] + item_gap;
 	}
+	dl->AddLine({col_x - Px(8), a.y + Px(9)}, {col_x - Px(8), b.y - Px(9)}, Ca(204, 176, 122, 0.30f), 1.0f);
+	// the left texts, in the room left of the column
+	const float lx = mc.x + mr + Px(9), lw = col_x - Px(16) - lx;
+	const char* title = I18n::T("CONTRARRELOJ 20:00");
+	const char* state = I18n::T(on ? "Activado: empieza al entrar" : "Desactivado");
+	float       ts = Px(17), ss = Px(13);
+	while (ts > 8.0f && Spaced(nullptr, cinzel, ts, {0, 0}, 0, title, U(1.2f)) > lw) ts -= 1.0f;
+	while (ss > 7.0f && Spaced(nullptr, cinzel, ss, {0, 0}, 0, state, 0.0f) > lw) ss -= 1.0f;
+	Spaced(dl, cinzel, ts, {lx, std::round(row1)}, Ca(222, 196, 140, 0.85f + 0.15f * hot), title, U(1.2f));
+	Spaced(dl, cinzel, ss, {lx, std::round(row2 + (nsz - ss) * 0.5f)}, on ? IM_COL32(236, 214, 190, 240) : IM_COL32(160, 160, 170, 220), state, 0.0f);
 	ImGui::End();
 }
 } // namespace LauncherTrophy
