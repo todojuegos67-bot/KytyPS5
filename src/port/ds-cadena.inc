@@ -347,18 +347,22 @@ void Draw(float width, float height) {
 		}
 	}
 	if (!g_active.load()) return;
-	// the counter, small, top right
-	const float  w = std::round(300 * unit), h = std::round(112 * unit);
-	const ImVec2 p0 {width - 40 * unit - w, 36 * unit}, p1 {p0.x + w, p0.y + h};
-	SoulsUi::Panel(dl, p0, p1, unit * 0.7f, 0.9f, tm);
+	// the counter, (hud-br) bottom-right, semi-transparent, sized from its text
+	const float ia = SoulsUi::kHudInk, pad = std::round(12 * unit);
 	const std::string hd = SoulsUi::Caps(I18n::T("Bot aleatorio"));
-	SoulsUi::Heading(dl, SoulsUi::TitleFor(hd), std::round(16 * unit), {p0.x + 14 * unit, p0.y + 10 * unit}, hd, 1.0f, std::round(16 * unit * 0.1f));
-	const float glow = std::exp(-std::chrono::duration<float>(now - g_win_at).count() * 1.2f);
-	Pvp::Glow(dl, f, std::round(19 * unit), {p0.x + 14 * unit, p0.y + 36 * unit},
-	          std::string(I18n::T("Victorias: ")) + std::to_string(g_n) + "   " + I18n::T("mejor: ") + std::to_string(g_best), g_win_at.time_since_epoch().count() ? glow : 0.0f, 1.0f);
+	const std::string vt = std::string(I18n::T("Victorias: ")) + std::to_string(g_n) + "   " + I18n::T("mejor: ") + std::to_string(g_best);
 	const Item        nx = ItemFor(g_n + 1);
 	const std::string nt = std::string(I18n::T("Siguiente: ")) + std::to_string(Souls(g_n + 1)) + " " + I18n::T("almas") + " + " + I18n::T(nx.text);
-	SoulsUi::Ink(dl, SoulsUi::TextFor(nt), std::round(14 * unit), {p0.x + 14 * unit, p0.y + 64 * unit}, DsStyle::C(DsStyle::kBoneDim, 1), nt, w - 28 * unit);
+	const float hw = SoulsUi::Heading(nullptr, SoulsUi::TitleFor(hd), std::round(15 * unit), {0, 0}, hd, 1, std::round(15 * unit * 0.1f));
+	const float vw = f->CalcTextSizeA(std::round(17 * unit), FLT_MAX, 0, vt.c_str()).x;
+	const float nw = SoulsUi::TextFor(nt)->CalcTextSizeA(std::round(14 * unit), FLT_MAX, 0, nt.c_str()).x;
+	const float  w = std::round(pad * 2 + std::min(std::max({hw, vw, nw}), 420 * unit)), h = std::round(pad * 2 + 15 * unit + 6 * unit + 17 * unit * 1.3f + 14 * unit * 1.2f);
+	const ImVec2 p0 = SoulsUi::CornerSlot(width, height, w, h, unit), p1 {p0.x + w, p0.y + h};
+	SoulsUi::Panel(dl, p0, p1, unit * 0.7f, SoulsUi::kHudPanel, tm);
+	SoulsUi::Heading(dl, SoulsUi::TitleFor(hd), std::round(15 * unit), {p0.x + pad, p0.y + pad}, hd, ia, std::round(15 * unit * 0.1f));
+	const float glow = std::exp(-std::chrono::duration<float>(now - g_win_at).count() * 1.2f);
+	Pvp::Glow(dl, f, std::round(17 * unit), {p0.x + pad, std::round(p0.y + pad + 21 * unit)}, vt, g_win_at.time_since_epoch().count() ? glow : 0.0f, ia);
+	SoulsUi::Ink(dl, SoulsUi::TextFor(nt), std::round(14 * unit), {p0.x + pad, std::round(p0.y + pad + 21 * unit + 17 * unit * 1.3f)}, DsStyle::C(DsStyle::kBoneDim, ia), nt, w - 2 * pad);
 	// the confirmation
 	if (g_confirm) {
 		const float since = std::chrono::duration<float>(now - g_confirm_at).count();
