@@ -1079,6 +1079,12 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			// 139 trozos grandes del log 20261204-000615 salian "vigilados" y nunca se median
 			CullNativo::g_crudo_hilo = [](uint64_t at, void* out, uint64_t n) { return Libs::LibKernel::Memory::TryReadBackingToHost(at, out, n); };
 		}
+		{ // (paso 3w) el LOD que escribe la CPU en el envio: la copia de la GPU de esos buferes se descarta antes
+			static auto* s_ctx_cull = &m_context;
+			s_ctx_cull              = &m_context;
+			if (CullNativo::g_inval_escritura == nullptr)
+				CullNativo::g_inval_escritura = [](uint64_t at, uint64_t n) { s_ctx_cull->GetBufferCache().InvalidateMemoryForWrite(at, n); };
+		}
 		if (CullNativo::g_vigilada == nullptr) // (paso 2f)
 			CullNativo::g_vigilada = [](uint64_t at, uint64_t n) { return Libs::LibKernel::Memory::ReadFaults(at, n); };
 		// (paso 2, KYTY_CULL_NATIVO_AB) Un cull principal que la CPU hace entero: no se envia a Vulkan.

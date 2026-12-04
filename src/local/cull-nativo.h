@@ -2445,6 +2445,18 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 inline std::atomic<int>* g_slot_hiz = nullptr;
 // (paso 3v) LOD nativo como unica fuente de verdad: KYTY_CULL_NATIVO_LOD_AB=1 en la ventana del modo nativo.
 inline std::atomic<int>* g_slot_lod_unico = nullptr;
+// (paso 3w) Antes de escribir desde la CPU un bufer que la GPU va a LEER (par / registro del LOD): la cache de buferes del
+// render descarta su copia (BufferCache::InvalidateMemoryForWrite, cualquier hilo). Lo pone renderCompute.cpp.
+inline void (*g_inval_escritura)(uint64_t at, uint64_t n) = nullptr;
+// (paso 3w) Lo que el LOD nativo escribe se guarda aqui (por reclamo) y lo escribe el render al llegar a su dispatch: en el
+// orden de la GPU, ni antes (los culls de la GPU del fotograma anterior aun lo leerian) ni despues.
+struct EscrituraLod {
+	uint64_t             r = 0, p = 0;
+	std::vector<uint8_t> wr, wp;
+};
+inline std::mutex&                                        g_esclod_m = *new std::mutex;
+inline std::unordered_map<uint64_t, EscrituraLod>&        g_esclod   = *new std::unordered_map<uint64_t, EscrituraLod>;
+inline std::atomic<uint64_t>                              g_esclod_ok {0}, g_esclod_falta {0}, g_lodu_espera_ns {0}, g_lodu_espera_tarde {0};
 [[nodiscard]] inline bool LodUnicoOn() noexcept { return AbInterruptores::Cached(g_slot_lod_unico, "KYTY_CULL_NATIVO_LOD_AB") != 0; }
 inline std::atomic<uint64_t> g_lodu_hechos {0}, g_lodu_fallos {0}, g_lodu_saltados {0}, g_lodu_inst {0}, g_lodu_ns {0}, g_lodu_lotes_rotos {0};
 [[nodiscard]] inline bool HizActiva() noexcept {
@@ -2738,7 +2750,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 							motivo_dcb = t_seco_motivo;
 						}
 					}
-				} else if (lod && ta >= 0x10000 && hacer_nativo && LodUnicoOn() && hilos == 64 && p[1] == 1 && p[2] == 1) {
+				} else if (lod && ta >= 0x10000 && hacer_nativo && LodUnicoOn() && g_inval_escritura != nullptr && hilos == 64 && p[1] == 1 && p[2] == 1) {
 					// (paso 3v) El LOD lo calcula la CPU aqui (antes de pasar la DCB al render) y lo escribe en el par (s4) y el
 					// registro (s8) del juego; el render salta su dispatch. Todos los culls (nativos y de la GPU) leen ese estado.
 					g_env.vistos.fetch_add(1, std::memory_order_relaxed);
@@ -2749,13 +2761,28 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						abuf.resize(n);
 						return leer(at, abuf.data(), n) ? abuf.data() : nullptr;
 					};
+					// (paso 3w) Los culls nativos ya encolados (de fotogramas anteriores) usan el estado de ANTES de este LOD:
+					// se espera a que terminen (tope 20 ms; si no, este LOD va a la GPU).
+					bool espera_ok = true;
+					{
+						const int64_t e0 = AhoraNs();
+						while (g_nat.pendientes.load(std::memory_order_acquire) != 0) {
+							if (AhoraNs() - e0 > 20'000'000) {
+								espera_ok = false;
+								g_lodu_espera_tarde.fetch_add(1, std::memory_order_relaxed);
+								break;
+							}
+							std::this_thread::yield();
+						}
+						g_lodu_espera_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - e0), std::memory_order_relaxed);
+					}
 					bool ok = false;
 					Vs   Pv, Rv;
 					std::memcpy(Pv.f, ud + 4, 16);
 					std::memcpy(Rv.f, ud + 8, 16);
 					{
 						std::unique_lock lock(g_estado_sm);
-						ok = Lod(ud, p[0], leer, ptr);
+						ok = espera_ok && Lod(ud, p[0], leer, ptr);
 						if (ok) {
 							Bloque& bl = g_bloques[Rv.Base()];
 							thread_local std::vector<uint8_t> wr, wp;
@@ -2767,7 +2794,14 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 								std::memcpy(wr.data() + uint64_t {i} * bl.rs, e.rec, 32);
 								std::memcpy(wp.data() + uint64_t {i} * bl.ps, e.par, 8);
 							}
-							if (ok && (escribir(Rv.Base(), wr.data(), wr.size()) == 0 || escribir(Pv.Base(), wp.data(), wp.size()) == 0)) ok = false;
+							// (paso 3w) Log 20261204-034002: la memoria del juego tenia el par de la CPU (2/2) y la GPU dibujo trozos
+							// del LOD 1: leyo su copia vieja del bufer (el LOD de la GPU ya no corre y nadie la invalidaba).
+							if (ok) {
+								std::lock_guard lk(g_esclod_m);
+								if (g_esclod.size() > 4096) g_esclod.clear();
+								auto& e = g_esclod[ClaveRecl(ta, Pv.Base())];
+								e.r = Rv.Base(), e.p = Pv.Base(), e.wr = wr, e.wp = wp;
+							}
 							if (ok) bl.unico_ns = AhoraNs(), g_lodu_inst.fetch_add(bl.n, std::memory_order_relaxed);
 						}
 					}
@@ -2780,6 +2814,10 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						// No se pudo: a la GPU como siempre (y su replica en el hilo aparte), y los culls de este DCB tambien.
 						g_lodu_fallos.fetch_add(1, std::memory_order_relaxed);
 						lod_fallo = true;
+						{
+							std::unique_lock lock(g_estado_sm);
+							if (const auto it = g_bloques.find(Rv.Base()); it != g_bloques.end()) it->second.unico_ns = 0; // vuelve a haber dos estados
+						}
 						AlTraducir(pgm, ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, hash0);
 						MarcarVisto(ta);
 					}
@@ -2913,6 +2951,19 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 			const uint64_t pb = (sgpr[4] | (uint64_t {sgpr[5]} << 32u)) & 0xFFFFFFFFFFFFull;
 			if (TomarReclamo(ta, pb)) {
 				g_lodu_saltados.fetch_add(1, std::memory_order_relaxed);
+				// (paso 3w) Aqui, en el orden de la GPU: el par y el registro que calculo la CPU, con la copia de la GPU descartada.
+				EscrituraLod e;
+				bool         hay = false;
+				{
+					std::lock_guard lk(g_esclod_m);
+					if (const auto it = g_esclod.find(ClaveRecl(ta, pb)); it != g_esclod.end()) e = std::move(it->second), g_esclod.erase(it), hay = true;
+				}
+				if (hay && g_inval_escritura != nullptr) {
+					g_inval_escritura(e.r, e.wr.size());
+					g_inval_escritura(e.p, e.wp.size());
+					const bool w = escribir(e.r, e.wr.data(), e.wr.size()) != 0 && escribir(e.p, e.wp.data(), e.wp.size()) != 0;
+					(w ? g_esclod_ok : g_esclod_falta).fetch_add(1, std::memory_order_relaxed);
+				} else g_esclod_falta.fetch_add(1, std::memory_order_relaxed);
 				return true;
 			}
 		}
@@ -3008,10 +3059,12 @@ inline void InformeAb(double fot_total) {
 	            static_cast<unsigned long long>(x(g_env.reclamados)), static_cast<unsigned long long>(x(g_env.no_reclamados)),
 	            static_cast<unsigned long long>(x(g_env.saltados)), x(g_env.ns) / 1e6);
 	std::printf("[cull-nativo-ab] LOD nativo unico (KYTY_CULL_NATIVO_LOD_AB): calculados y escritos en el envio %llu (%llu instancias, %.2f ms), "
-	            "no se pudo (a la GPU, su DCB tambien) %llu, saltados por el render %llu, lotes de culls a la GPU por un LOD fallido %llu\n",
+	            "no se pudo (a la GPU, su DCB tambien) %llu, saltados por el render %llu, lotes de culls a la GPU por un LOD fallido %llu | escritos en el "
+	            "render %llu, sin escribir %llu | espera a los culls anteriores %.2f ms (tarde %llu)\n",
 	            static_cast<unsigned long long>(x(g_lodu_hechos)), static_cast<unsigned long long>(x(g_lodu_inst)), x(g_lodu_ns) / 1e6,
 	            static_cast<unsigned long long>(x(g_lodu_fallos)), static_cast<unsigned long long>(x(g_lodu_saltados)),
-	            static_cast<unsigned long long>(x(g_lodu_lotes_rotos)));
+	            static_cast<unsigned long long>(x(g_lodu_lotes_rotos)), static_cast<unsigned long long>(x(g_esclod_ok)),
+	            static_cast<unsigned long long>(x(g_esclod_falta)), x(g_lodu_espera_ns) / 1e6, static_cast<unsigned long long>(x(g_lodu_espera_tarde)));
 	std::printf("[cull-nativo-ab] traduccion en el envio por partes ms: LOD (copias para la replica) %.2f, cascadas %.2f, culls (muestra y salidas) "
 	            "%.2f, matriz de la HiZ en la CPU %.2f\n",
 	            x(g_env.ns_trad_k[0]) / 1e6, x(g_env.ns_trad_k[1]) / 1e6, x(g_env.ns_trad_k[2]) / 1e6, x(g_env.ns_trad_k[3]) / 1e6);
