@@ -291,7 +291,22 @@ void RescueTick(int st, std::chrono::steady_clock::time_point now) { // game thr
 	}
 	float       at[3];
 	const char* from = "su PlayerIns en este mundo";
-	if (!HostChrPos(g_rescue.have_dest ? g_rescue.dest : nullptr, at)) {
+	// (rescate2) Log 20261204-034002-869 (invitado NINJA25): the host's PlayerIns "in this world" read (0.0,0.5,0.0) and
+	// (0.0,2.7,0.1): not loaded / not the host in this map, and the guest was put at the origin three times. A spot near
+	// the origin (|x|,|z| < 2 and |y| < 5) or not finite is never a place to go: no PlayerIns spot -> the host's sent spot;
+	// no valid one either -> nothing is moved.
+	const auto valid = [](const float* v) {
+		return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]) && !(std::fabs(v[0]) < 2.0f && std::fabs(v[2]) < 2.0f && std::fabs(v[1]) < 5.0f);
+	};
+	const bool chr_ok = HostChrPos(g_rescue.have_dest ? g_rescue.dest : nullptr, at) && valid(at);
+	if (!chr_ok && g_rescue.have_dest && !valid(g_rescue.dest)) {
+		std::printf("[invocar] red de seguridad: %s (%.1f,%.1f,%.1f) pero ni el PlayerIns del anfitrion ni su sitio son validos (cerca del origen): no se recoloca\n",
+		            why, p[0], p[1], p[2]);
+		std::fflush(stdout);
+		g_rescue.quiet = now + std::chrono::seconds(2);
+		return;
+	}
+	if (!chr_ok) {
 		if (!g_rescue.have_dest) {
 			std::printf("[invocar] red de seguridad: %s (%.1f,%.1f,%.1f) pero sin posicion del anfitrion\n", why, p[0], p[1], p[2]);
 			std::fflush(stdout);
@@ -344,7 +359,17 @@ void PlaceInvisibleSign() { // guest, game thread
 	float             rot[4] {};
 	const bool        have_rot = std::sscanf(Field(dest_text, "r").c_str(), "%f,%f,%f,%f", &rot[0], &rot[1], &rot[2], &rot[3]) == 4;
 	const char*       how      = "propio (posicion, orientacion y mapa del invitado)";
-	if (load_info && have_dest && gd != 0) {
+	const bool old_host = have_dest && host_uid.empty() && host_zone.empty(); // (rescate2) an older host: only "x,y,z"
+	if (old_host) {
+		// (rescate2) Log 20261204-034002-869: the host sent only "1.85,479.31,-24.08" (no ";u=" map, no ";b=" zone: an older
+		// port), the guest used that position with ITS OWN map (block 20070) and fell; then the safety net put it at the
+		// origin. Without the host's map the spot cannot be trusted: the guest keeps its own sign place (the game's own way)
+		// and both are told to update.
+		std::printf("[invocar] aparicion: el anfitrion tiene una version antigua del port (no envia su mapa): no se usa su posicion; actualizad los dos\n");
+		std::lock_guard tl(ChatUi::g_cm);
+		ChatUi::Toast(g_join_host, I18n::T("El anfitrion tiene una version antigua del port: actualizadla para entrar bien en su mundo"), false);
+	}
+	if (load_info && have_dest && gd != 0 && !old_host) {
 		auto* f = reinterpret_cast<float*>(gd + 0xb40);
 		f[0] = dest[0], f[1] = dest[1], f[2] = dest[2];
 		how = "posicion del anfitrion con el mapa del invitado (anfitrion sin version nueva: la red de seguridad vigila)";
@@ -363,7 +388,7 @@ void PlaceInvisibleSign() { // guest, game thread
 		std::lock_guard lock(g_rescue.m);
 		g_rescue.armed = true, g_rescue.in = false, g_rescue.tries = 0, g_rescue.ys.clear();
 		g_rescue.armed_at = std::chrono::steady_clock::now();
-		g_rescue.have_dest = have_dest;
+		g_rescue.have_dest = have_dest && !old_host; // (rescate2) an older host's spot is not watched
 		if (have_dest) std::memcpy(g_rescue.dest, dest, sizeof(dest));
 	}
 	{ // (repetir3) a sign of an earlier F3 summon still down (log B 20261201-030321: "propia=1" when the duel's red
