@@ -18,6 +18,7 @@ std::atomic<bool>        g_started {false};
 std::atomic<SDL_Keycode> g_key {SDLK_v};
 std::atomic<int>         g_pending {0}; // 1: mode / mutes changed (window thread): saved by the next Draw / Tick
 std::atomic<bool>        g_noticed {false};
+std::atomic<int>         g_save_game {-1}, g_save_voice {-1}; // (voz-vol) the F3 volume rows: to settings.ini (-1: unchanged)
 
 std::string ServerHost() { return ::Port::Online::ServerHost(); }
 std::string Token() { return ::Libs::Network::Online::Token(); }
@@ -31,9 +32,14 @@ void SaveNow() {
 	const bool        mic    = V::MicOn();
 	const std::string muted  = V::MutedCsv();
 	const bool        notice = g_noticed.load();
-	for (Settings* s: {&g_saved, &g_edit}) s->voice_mic = mic, s->voice_muted = muted, s->voice_notice = s->voice_notice || notice;
+	const int         game   = g_save_game.exchange(-1), voice = g_save_voice.exchange(-1); // (voz-vol)
+	for (Settings* s: {&g_saved, &g_edit}) {
+		s->voice_mic = mic, s->voice_muted = muted, s->voice_notice = s->voice_notice || notice;
+		if (game >= 0) s->volume = static_cast<float>(game);
+		if (voice >= 0) s->voice_volume = voice;
+	}
 	const std::string ini = g_rt.ini_path;
-	std::thread([ini, mic, muted, notice] {
+	std::thread([ini, mic, muted, notice, game, voice] {
 		static std::mutex m;
 		std::lock_guard   lock(m);
 		Settings          on_disk;
@@ -41,7 +47,14 @@ void SaveNow() {
 		on_disk.voice_mic    = mic;
 		on_disk.voice_muted  = muted;
 		on_disk.voice_notice = on_disk.voice_notice || notice;
-		(void)SaveSettings(ini, on_disk);
+		if (game >= 0) on_disk.volume = static_cast<float>(game);
+		if (voice >= 0) on_disk.voice_volume = voice;
+		const bool ok = SaveSettings(ini, on_disk);
+		if (game >= 0 || voice >= 0) { // (voz-vol)
+			if (game >= 0) std::printf("[volumen-general] %d %% (F3) %s\n", game, ok ? "guardado en settings.ini" : "NO se pudo guardar settings.ini");
+			if (voice >= 0) std::printf("[voz] volumen de las voces %d %% (F3) %s\n", voice, ok ? "guardado en settings.ini" : "NO se pudo guardar settings.ini");
+			std::fflush(stdout);
+		}
 	}).detach();
 }
 
@@ -92,6 +105,47 @@ void ToggleMic() {
 	}
 	Bump();
 }
+// (voz-vol) The F3 rows "Volumen del juego" / "Volumen de las voces" (Left / Right, D-pad): steps of 10, live at once
+// (the game: PortLive::volumen, the same bar as the launcher / F2 menu, read by audio.cpp each grain; the voices:
+// Port::Voz::SetVolume, its own WASAPI stream), and written to settings.ini by the next Tick (a worker thread).
+// Independent: the game's gain is applied to the emulated audio ports only (audio.cpp); the voices never pass there.
+int GameVolume() {
+	const float live = PortLive::volumen.load(std::memory_order_relaxed);
+	const float v    = live > 0.0f ? live * 100.0f : g_saved.volume;
+	return static_cast<int>(std::lround(std::clamp(v, 50.0f, 300.0f)));
+}
+int VoiceVolume() { return V::GetVolume(); }
+void StepGameVolume(int dir) {
+	const int v = std::clamp((GameVolume() + 5) / 10 * 10 + dir * 10, 50, 300);
+	PortLive::volumen = static_cast<float>(v) / 100.0f;
+	g_save_game       = v;
+	g_pending         = 1;
+	Bump();
+}
+void StepVoiceVolume(int dir) {
+	const int v = std::clamp((VoiceVolume() + 5) / 10 * 10 + dir * 10, 0, 300);
+	V::SetVolume(v);
+	g_save_voice = v;
+	g_pending    = 1;
+	Bump();
+}
+// A soulslike level bar: a dark groove with gold hairlines, the fill in shaded gold up to the level, a small rhombus at
+// its end; the 100 % mark as a bone tick. lo-hi: the row's range.
+void LevelBar(ImDrawList* dl, ImVec2 p0, ImVec2 p1, int value, int lo, int hi, float a, float unit, bool sel) {
+	const float t  = std::clamp(static_cast<float>(value - lo) / static_cast<float>(hi - lo), 0.0f, 1.0f);
+	const float x  = p0.x + (p1.x - p0.x) * t;
+	const float my = (p0.y + p1.y) * 0.5f;
+	dl->AddRectFilled(p0, p1, DsStyle::C(DsStyle::kInk, a * 0.85f), 2 * unit);
+	if (x > p0.x + 1) dl->AddRectFilledMultiColor({p0.x + 1, p0.y + 1}, {x, p1.y - 1}, DsStyle::C(DsStyle::kGold, a * 0.55f), DsStyle::C(DsStyle::kGoldHi, a * (sel ? 0.95f : 0.75f)),
+		                                          DsStyle::C(DsStyle::kGoldHi, a * (sel ? 0.95f : 0.75f)), DsStyle::C(DsStyle::kGold, a * 0.55f));
+	dl->AddRect(p0, p1, DsStyle::C(DsStyle::kGold, a * (sel ? 0.7f : 0.4f)), 2 * unit, 0, std::max(1.0f, unit));
+	if (lo < 100 && hi > 100) {
+		const float tx = p0.x + (p1.x - p0.x) * (100.0f - lo) / static_cast<float>(hi - lo);
+		dl->AddLine({tx, p0.y - 2 * unit}, {tx, p1.y + 2 * unit}, DsStyle::C(DsStyle::kBone, a * 0.6f), std::max(1.0f, unit));
+	}
+	DsStyle::Rhombus(dl, {x, my}, 4.5f * unit, DsStyle::C(sel ? DsStyle::kGoldHi : DsStyle::kBone, a));
+}
+
 bool ToggleMute(const std::string& name) {
 	const bool on = V::ToggleMuted(name);
 	std::printf("[voz] %s %s\n", name.c_str(), on ? "silenciado" : "ya no esta silenciado");

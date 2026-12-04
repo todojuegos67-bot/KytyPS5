@@ -376,7 +376,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("chat_voz_tecla", s->voice_key);
 	if (s->voice_key.empty()) s->voice_key = "V";
 	num("chat_voz_volumen", s->voice_volume);
-	s->voice_volume = std::clamp(s->voice_volume, 0, 200);
+	s->voice_volume = std::clamp(s->voice_volume, 0, 300); // (voz-vol) 0-300 %
 	str("chat_voz_silenciados", s->voice_muted);
 	boo("chat_voz_aviso_visto2", s->voice_notice); // (voz2)
 	boo("telemetria_rendimiento", s->telemetry); // (telemetria1)
@@ -765,7 +765,7 @@ std::string SettingsText(const Settings& s) {
 	  << "chat_voz_micro=" << b(s.voice_mic) << "\n"
 	  << "; Tecla para silenciar / activar tu micro (nombre de tecla de SDL: V, B, Left Alt...). Mando: boton del micro (DualSense) / Compartir (Xbox Series), o START + Cuadrado\n"
 	  << "chat_voz_tecla=" << s.voice_key << "\n"
-	  << "; Volumen de las voces en % (0-200)\n"
+	  << "; Volumen de las voces en % (0-300)\n"
 	  << "chat_voz_volumen=" << s.voice_volume << "\n"
 	  << "; Jugadores silenciados en el chat de voz (nombres de cuenta separados por comas)\n"
 	  << "chat_voz_silenciados=" << s.voice_muted << "\n"

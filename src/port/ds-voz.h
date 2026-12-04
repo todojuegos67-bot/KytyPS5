@@ -22,7 +22,8 @@ void SetBump(void (*bump)());
 
 void SetMode(int mode); // kOff closes the microphone and the speakers and tells the server at once (any other: kOn)
 int  GetMode();
-void SetVolume(int percent); // 0-200
+void SetVolume(int percent); // 0-300 (voz-vol: was 0-200)
+int  GetVolume();             // (voz-vol) the voices' volume now, %
 void SetMuted(const std::string& csv_names);
 bool ToggleMuted(const std::string& name); // true: muted now
 bool IsMuted(const std::string& name);

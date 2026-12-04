@@ -755,7 +755,7 @@ void StickRest(SDL_JoystickID which) {
 void ListKey(int dir, char act) {
 	const int lr   = LeaveRow() != 0 ? 1 : 0;
 	const int n    = static_cast<int>(g_online.size());
-	const int rows = n + lr + 1 + (BossRush::Enabled() ? 1 : 0); // (voz1) + the "Micro" row; (bossrush3) + the "Boss Rush" row, last
+	const int rows = n + lr + 3 + (BossRush::Enabled() ? 1 : 0); // (voz1) + the "Micro" row; (voz-vol) + the two volume rows; (bossrush3) + the "Boss Rush" row, last
 	if (dir != 0) g_sel = rows > 0 ? (g_sel + rows + dir) % rows : 0;
 	if (act == 'm' && g_sel - lr >= 0 && g_sel - lr < n) VozUi::ToggleMute(g_online[static_cast<size_t>(g_sel - lr)]); // (voz1)
 	if (act == 'e') {
@@ -782,10 +782,21 @@ void ListKey(int dir, char act) {
 	if (act == 'c') g_panel = false;
 }
 
-// (bossrush3) The "Boss Rush" row (last, under the Micro row) is chosen: BossRush::OnEvent (before ours) opens its panel.
+// (bossrush3) The "Boss Rush" row (last, under the Micro row and the (voz-vol) two volume rows) is chosen:
+// BossRush::OnEvent (before ours) opens its panel.
 bool BossRowSelected() {
 	std::lock_guard lock(g_m);
-	return BossRush::Enabled() && g_panel.load() && g_inbox.empty() && g_sel == (LeaveRow() != 0 ? 1 : 0) + static_cast<int>(g_online.size()) + 1;
+	return BossRush::Enabled() && g_panel.load() && g_inbox.empty() && g_sel == (LeaveRow() != 0 ? 1 : 0) + static_cast<int>(g_online.size()) + 3;
+}
+
+// (voz-vol) Left / Right (D-pad left / right) on the "Volumen del juego" / "Volumen de las voces" rows (under Micro):
+// that volume -/+ 10 %. true: done (elsewhere Left / Right still change the tab). g_m held.
+bool VolumeKey(int dir) {
+	const int micro = (LeaveRow() != 0 ? 1 : 0) + static_cast<int>(g_online.size());
+	if (g_sel == micro + 1) VozUi::StepGameVolume(dir);
+	else if (g_sel == micro + 2) VozUi::StepVoiceVolume(dir);
+	else return false;
+	return true;
 }
 
 void TogglePanel() {
@@ -828,7 +839,9 @@ bool OnEvent(const SDL_Event& e) {
 			case SDLK_DELETE: ListKey(0, 'd'); break;
 			case SDLK_m: ListKey(0, 'm'); break; // (voz1) mute / unmute the chosen player
 			case SDLK_LEFT:
-			case SDLK_RIGHT: g_mode = g_mode.load() ^ 1; break; // (duelo1) the tab
+			case SDLK_RIGHT:
+				if (!VolumeKey(k == SDLK_LEFT ? -1 : 1)) g_mode = g_mode.load() ^ 1; // (duelo1) the tab; (voz-vol) a volume row: its volume
+				break;
 			case SDLK_ESCAPE: ListKey(0, 'c'); break;
 			default: return false;
 		}
@@ -903,7 +916,9 @@ bool OnEvent(const SDL_Event& e) {
 			case SDL_CONTROLLER_BUTTON_Y: ListKey(0, 'd'); break; // Triangle / Y: withdraw my invitation
 			case SDL_CONTROLLER_BUTTON_B: ListKey(0, 'c'); break;
 			case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
-			case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+			case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: // (voz-vol) on a volume row: its volume; elsewhere the tab
+				if (VolumeKey(b == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? -1 : 1)) break;
+				[[fallthrough]];
 			case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
 			case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: g_mode = g_mode.load() ^ 1; break; // (duelo1) the tab
 			case SDL_CONTROLLER_BUTTON_X: ListKey(0, 'm'); break; // (voz1) Square: mute / unmute the chosen player
@@ -1311,13 +1326,14 @@ void Draw(float width, float height) {
 		if (BossRush::Enabled()) add_help(I18n::T("Boss Rush: tecla B · mando R3"), bs * 0.8f, gold); // (bossrush1)
 	}
 	add_help(I18n::T("Voz: silenciar / activar tu micro V / botón del micro / START + Cuadrado · M / Cuadrado (X) silenciar al jugador elegido"), bs * 0.8f, dim); // (voz2)
+	add_help(I18n::T("Volumen del juego / de las voces: Izquierda / Derecha (mando: cruceta izquierda / derecha) en su fila"), bs * 0.8f, dim); // (voz-vol)
 	float help_h = 0;
 	for (const auto& l: help) help_h += l.height + 6 * unit;
 	const std::string head  = SoulsUi::Caps(I18n::T("Invocar a un jugador"));
 	ImFont*           hf    = SoulsUi::TitleFor(head);
 	const float       hs    = std::round(28 * unit), htr = std::round(hs * 0.10f);
 	const float       tab_h = std::round(bs * 1.75f); // (duelo1) the two tabs
-	const float       h     = pad * 2 + hs + 10 * unit + bs * 0.9f + 22 * unit + tab_h + 8 * unit + (std::max<size_t>(n, 1) + lr + 1 + (BossRush::Enabled() ? 1 : 0)) * row + 22 * unit + help_h; // (voz1) + the voice row
+	const float       h     = pad * 2 + hs + 10 * unit + bs * 0.9f + 22 * unit + tab_h + 8 * unit + (std::max<size_t>(n, 1) + lr + 3 + (BossRush::Enabled() ? 1 : 0)) * row + 22 * unit + help_h; // (voz1) + the voice row; (voz-vol) + the two volume rows
 	const float       ein   = SoulsUi::Ease(since / 0.35f), a = SoulsUi::Smooth(0.0f, 0.25f, since);
 	const ImVec2      p0 {std::round(40 * unit - (1.0f - ein) * 36 * unit), std::round(96 * unit)}, p1 {p0.x + w, p0.y + h};
 	SoulsUi::Panel(dl, p0, p1, unit, a, tm, since);
@@ -1436,8 +1452,40 @@ void Draw(float width, float height) {
 		SoulsUi::Ink(dl, SoulsUi::TextFor(t), bs, {p0.x + pad + 26 * unit, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), t);
 		y += row;
 	}
+	for (int v = 0; v < 2; v++) { // (voz-vol) "Volumen del juego" / "Volumen de las voces": Left / Right (D-pad) -/+ 10 %
+		const int    idx = static_cast<int>(lr + n) + 1 + v;
+		const bool   sel = g_sel == idx;
+		const float  hot = plate(idx, sel);
+		const int    val = v == 0 ? VozUi::GameVolume() : VozUi::VoiceVolume();
+		const int    lo = v == 0 ? 50 : 0, hi = 300;
+		const ImVec2 c {p0.x + pad + 8 * unit, y + bs * 0.6f};
+		if (v == 0) { // a small speaker
+			const ImU32 sc = DsStyle::C(DsStyle::kGoldHi, a * 0.9f);
+			dl->AddRectFilled({c.x - 7 * unit, c.y - 3 * unit}, {c.x - 3 * unit, c.y + 3 * unit}, sc);
+			dl->AddTriangleFilled({c.x - 3 * unit, c.y - 3 * unit}, {c.x + 3 * unit, c.y - 8 * unit}, {c.x + 3 * unit, c.y + 8 * unit}, sc);
+			dl->AddTriangleFilled({c.x - 3 * unit, c.y - 3 * unit}, {c.x + 3 * unit, c.y + 8 * unit}, {c.x - 3 * unit, c.y + 3 * unit}, sc);
+			dl->PathArcTo({c.x + 4 * unit, c.y}, 6 * unit, -0.9f, 0.9f, 8);
+			dl->PathStroke(sc, 0, std::max(1.0f, 1.4f * unit));
+		} else {
+			VozUi::MicGlyph(dl, c, 15 * unit, DsStyle::C(DsStyle::kSoul, a));
+		}
+		const std::string t = std::string(I18n::T(v == 0 ? "Volumen del juego: " : "Volumen de las voces: ")) + std::to_string(val) + " %";
+		SoulsUi::Ink(dl, SoulsUi::TextFor(t), bs, {p0.x + pad + 26 * unit, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), t);
+		const float bx1 = p1.x - pad - 8 * unit, bx0 = bx1 - std::round(220 * unit);
+		const float by  = y + bs * 0.6f;
+		if (sel) { // the arrows: Left / Right change it
+			const ImU32 ac = DsStyle::C(DsStyle::kGoldHi, a);
+			dl->AddTriangleFilled({bx0 - 16 * unit, by}, {bx0 - 9 * unit, by - 5 * unit}, {bx0 - 9 * unit, by + 5 * unit}, ac);
+		}
+		VozUi::LevelBar(dl, {bx0, by - 4 * unit}, {bx1 - (sel ? 14 * unit : 0), by + 4 * unit}, val, lo, hi, a, unit, sel);
+		if (sel) {
+			const ImU32 ac = DsStyle::C(DsStyle::kGoldHi, a);
+			dl->AddTriangleFilled({bx1 + 2 * unit, by}, {bx1 - 5 * unit, by - 5 * unit}, {bx1 - 5 * unit, by + 5 * unit}, ac);
+		}
+		y += row;
+	}
 	if (BossRush::Enabled()) { // (bossrush3) the "Boss Rush" row: Enter / Cross opens its panel (choose any boss)
-		const int    idx = static_cast<int>(lr + n) + 1;
+		const int    idx = static_cast<int>(lr + n) + 3; // (voz-vol) under the two volume rows
 		const bool   sel = g_sel == idx;
 		const float  hot = plate(idx, sel);
 		const ImVec2 c {p0.x + pad + 8 * unit, y + bs * 0.6f};
