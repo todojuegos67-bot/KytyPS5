@@ -1630,6 +1630,12 @@ inline std::atomic<uint64_t> g_muestreo {0}, g_cola_llena {0}, g_render_ns {0};
 inline bool (*g_crudo_hilo)(uint64_t at, void* out, uint64_t n) = nullptr;
 inline bool (*g_vig_hilo)(uint64_t at, uint64_t n)              = nullptr;
 inline std::atomic<uint64_t> g_tro_grande_leidos {0}, g_tro_grande_gpu {0};
+// (vigia) Hasta cuando (AhoraNs) el modo nativo queda en la GPU tras disparar el vigia (0 = libre).
+inline std::atomic<int64_t> g_vigia_gpu_hasta {0};
+inline std::atomic<uint64_t> g_vigia_disparos {0}, g_vigia_etiquetas {0}, g_vigia_antes {0};
+// (vigia) Por donde va cada hilo (para el volcado si el juego deja de enviar): fase y cuando entro.
+inline std::atomic<int>     g_fase_envio {0}, g_fase_render {0}, g_fase_verif {0};
+inline std::atomic<int64_t> g_fase_envio_ns {0}, g_fase_render_ns {0}, g_fase_verif_ns {0};
 inline void Trabajar(Instantanea& ins) {
 	// (paso 3i) Trozos de mas de 1 MiB (hasta 8, como el modo nativo): los lee este hilo, no el del juego al enviar. Log
 	// 20261203-233158: "de mas de 1 MiB" 284 en 284 fotogramas = 1 objeto por fotograma que la muestra nunca calculaba, asi
@@ -1647,7 +1653,9 @@ inline void Trabajar(Instantanea& ins) {
 	const auto    leer = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n); };
 	if (ins.lod) {
 		{
+			g_fase_verif.store(1, std::memory_order_relaxed), g_fase_verif_ns.store(AhoraNs(), std::memory_order_relaxed); // (vigia)
 			std::unique_lock lock(g_estado_sm);
+			g_fase_verif.store(2, std::memory_order_relaxed);
 			{ // (paso 3t) hash de la foto de A (antes en el hilo del juego al enviar)
 				Vs A;
 				std::memcpy(A.f, ins.sgpr.data(), 16);
@@ -1660,6 +1668,7 @@ inline void Trabajar(Instantanea& ins) {
 				g_lod_disp.fetch_add(1, std::memory_order_relaxed);
 			else g_lod_rech.fetch_add(1, std::memory_order_relaxed);
 		}
+		g_fase_verif.store(0, std::memory_order_relaxed); // (vigia)
 		g_lod_hechos.fetch_add(1, std::memory_order_release);
 		g_lod_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
 		return;
@@ -1902,6 +1911,10 @@ struct Nat {
 	bool                     arrancado = false;
 };
 inline Nat& g_nat = *new Nat;
+// (vigia) Quien escribe las etiquetas aplazadas fuera del grupo de hilos (el vigia), puesto al arrancar el grupo.
+inline std::function<int(uint64_t, const void*, uint64_t)>& g_escribir_etiq = *new std::function<int(uint64_t, const void*, uint64_t)>;
+inline std::mutex& g_m_estado0 = *new std::mutex; // (vigia) el estado de registros del envio (DCB), visible para el volcado
+inline std::mutex& g_m_estado1 = *new std::mutex; // (vigia) el de las ACB
 // (paso 2c) Medida por partes del coste en el hilo de render de Consumir (por dispatch del cull en la ventana D).
 enum FaseN : int { FTablaCb, FTrozos, FSalidas, FBloque, FEncolar, FN };
 inline const char* const kFase[FN] = {"tabla+CB", "trozos", "salidas (limpias + put-in)", "objeto caliente", "encolar"};
@@ -2118,6 +2131,7 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 		return std::clamp(hw / 4u, 2u, 4u);
 	}();
 	g_nat.n_hilos = n;
+	g_escribir_etiq = [escribir](uint64_t at, const void* d, uint64_t b) -> int { return escribir(at, d, b); };
 	for (unsigned i = 0; i < n; ++i)
 		std::thread([escribir, leer_crudo] {
 			LocalPlatform::SetThreadName("Kyty.CullNativo");
@@ -2641,6 +2655,106 @@ struct Env {
 	    ns_cons {0}, ns_tablas {0}, tablas_leidas {0};
 };
 inline Env g_env;
+// (vigia) Hilo que vigila que ninguna etiqueta aplazada se quede sin escribir (el juego la espera: ticket / bits del XPR)
+// y que, si el juego deja de enviar DCB 3 s, vuelca donde esta cada hilo y que cerrojos estan tomados.
+// Etiqueta aplazada mas de KYTY_CULL_NATIVO_VIGIA_MS (30 ms por defecto): se escribe aqui, se cuenta y el modo nativo
+// pasa 2 s a la GPU. Coste: un hilo que duerme 5 ms entre miradas (lecturas atomicas).
+inline const char* const kFaseEnvio[7] = {"fuera", "esperando el estado de registros", "primera pasada (en seco)",
+                                          "esperando culls nativos antes del LOD", "LOD en la CPU (estado tomado)", "segunda pasada", "lote/reclamos"};
+template <typename M>
+inline const char* Tomado(M& m) {
+	if (m.try_lock()) {
+		m.unlock();
+		return "libre";
+	}
+	return "TOMADO";
+}
+inline void VigiaVolcado(int64_t sin_envio_ms) {
+	const int64_t ahora = AhoraNs();
+	const auto    edad  = [&](const std::atomic<int64_t>& t) { return static_cast<long long>((ahora - t.load()) / 1'000'000); };
+	size_t        etiq = 0, cola_nat = 0;
+	int64_t       etiq_ms = -1;
+	int           dormidos = -1;
+	const char*   nat_m = "TOMADO";
+	if (g_nat.m.try_lock()) {
+		nat_m = "libre", etiq = g_nat.etiquetas.size(), cola_nat = g_nat.q.size(), dormidos = g_nat.dormidos;
+		if (g_nat.etiq_t0 != 0) etiq_ms = (ahora - g_nat.etiq_t0) / 1'000'000;
+		g_nat.m.unlock();
+	}
+	const char* sm = "TOMADO";
+	if (g_estado_sm.try_lock()) {
+		g_estado_sm.unlock();
+		sm = "libre";
+	} else if (g_estado_sm.try_lock_shared()) {
+		g_estado_sm.unlock_shared();
+		sm = "TOMADO (compartido)";
+	}
+	const int fe = g_fase_envio.load();
+	std::printf("[cull-nativo-vigia] el juego no envia DCB desde hace %lld ms: envio fase %d (%s, %lld ms) | render escribiendo LOD %d (%lld ms) | "
+	            "verificacion LOD %d (%lld ms) | pendientes %lld, cola %zu, hilos dormidos %d/%u, etiquetas aplazadas %zu (%lld ms) | "
+	            "cerrojos: grupo %s, estado %s, registros DCB %s ACB %s, LOD escrito %s, cola de verificacion %s | ventana nativa %d, apagado %d\n",
+	            static_cast<long long>(sin_envio_ms), fe, kFaseEnvio[fe >= 0 && fe < 7 ? fe : 0], fe != 0 ? edad(g_fase_envio_ns) : 0LL,
+	            g_fase_render.load(), g_fase_render.load() != 0 ? edad(g_fase_render_ns) : 0LL, g_fase_verif.load(),
+	            g_fase_verif.load() != 0 ? edad(g_fase_verif_ns) : 0LL, static_cast<long long>(g_nat.pendientes.load()), cola_nat, dormidos,
+	            g_nat.n_hilos, etiq, static_cast<long long>(etiq_ms), nat_m, sm, Tomado(g_m_estado0), Tomado(g_m_estado1), Tomado(g_esclod_m),
+	            Tomado(g_cola.m), VentanaNativa() ? 1 : 0, g_pisado.load() ? 1 : 0);
+	std::fflush(stdout);
+}
+inline void Vigia() {
+	LocalPlatform::SetThreadName("Kyty.CullVigia");
+	const int64_t tope = [] {
+		const char* v = std::getenv("KYTY_CULL_NATIVO_VIGIA_MS");
+		return int64_t {v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 30} * 1'000'000;
+	}();
+	uint64_t dcbs_ant = g_env.dcbs.load();
+	int64_t  t_ultimo = AhoraNs();
+	bool     volcado = false;
+	for (;;) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		const int64_t ahora = AhoraNs();
+		// 1) Etiquetas aplazadas demasiado tiempo: se escriben ya (detras de lo que haya; el juego deja de esperar).
+		{
+			std::unique_lock lock(g_nat.m, std::try_to_lock);
+			if (lock.owns_lock() && !g_nat.etiquetas.empty() && g_nat.etiq_t0 != 0 && ahora - g_nat.etiq_t0 > tope && g_escribir_etiq) {
+				const size_t n  = g_nat.etiquetas.size();
+				const auto   ms = static_cast<long long>((ahora - g_nat.etiq_t0) / 1'000'000);
+				for (const auto& [at, valor]: g_nat.etiquetas) {
+					if (g_escribir_etiq(at, &valor, 8) == 0) g_nat.fallo_etiqueta.fetch_add(1, std::memory_order_relaxed);
+					else if (g_nota_etiqueta != nullptr) g_nota_etiqueta(at, valor);
+				}
+				g_nat.etiquetas.clear();
+				g_nat.etiq_t0 = 0;
+				g_nat.cv.notify_all();
+				g_vigia_etiquetas.fetch_add(n, std::memory_order_relaxed);
+				const uint64_t d = g_vigia_disparos.fetch_add(1, std::memory_order_relaxed);
+				g_vigia_gpu_hasta.store(ahora + 2'000'000'000, std::memory_order_release);
+				if (d < 50 || d % 100 == 0) {
+					std::printf("[cull-nativo-vigia] %zu etiqueta(s) aplazada(s) sin escribir tras %lld ms (pendientes %lld): escritas por el vigia; "
+					            "modo nativo a la GPU 2 s (disparos %llu)\n",
+					            n, ms, static_cast<long long>(g_nat.pendientes.load()), static_cast<unsigned long long>(d + 1));
+					std::fflush(stdout);
+				}
+			}
+		}
+		// 2) El juego dejo de enviar: volcado (una vez por parada).
+		const uint64_t dcbs = g_env.dcbs.load(std::memory_order_relaxed);
+		if (dcbs != dcbs_ant) {
+			dcbs_ant = dcbs, t_ultimo = ahora;
+			if (volcado) {
+				std::printf("[cull-nativo-vigia] el juego vuelve a enviar DCB\n");
+				std::fflush(stdout);
+			}
+			volcado = false;
+		} else if (!volcado && dcbs != 0 && ahora - t_ultimo > 3'000'000'000) {
+			volcado = true;
+			VigiaVolcado((ahora - t_ultimo) / 1'000'000);
+		}
+	}
+}
+inline void ArrancarVigia() {
+	static std::once_flag una;
+	std::call_once(una, [] { std::thread(Vigia).detach(); });
+}
 // (paso 3h) DCB con culls: 100 % nativos frente a alguno en la GPU, y por que (el primero que no pudo, por MotNat).
 struct Lote {
 	std::atomic<uint64_t> limpios {0}, sucios {0}, rotos_2a {0}, ns_seco {0}, motivo[16] {}, verif_n {0}, verificados {0};
@@ -2683,6 +2797,7 @@ inline void MarcarVisto(uint64_t ta) noexcept { g_vistos[Hueco(ta)].store(ta, st
 // `ocupada(at, n)`: put-in; `escribir(at, data, n)`: escritura normal (1 = hecha).
 template <typename Crudo, typename Vigilada, typename Ocupada, typename Escribir>
 inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigilada, Ocupada ocupada, Escribir escribir, int cola = 0) {
+	ArrancarVigia(); // (vigia: una vez)
 	if (!Verificar() || dcb == nullptr) return;
 	if (g_dirs[0].load(std::memory_order_relaxed) == 0 && g_dirs_casc[0].load(std::memory_order_relaxed) == 0 &&
 	    g_dirs_lod[0].load(std::memory_order_relaxed) == 0)
@@ -2696,9 +2811,10 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	// (paso 3c) El estado de registros de compute sigue de un envio al siguiente (como en la GPU): antes empezaba a 0 en cada
 	// DCB y un dispatch cuyo programa / hilos / user data se pusieron en un envio anterior no se reconocia.
 	// (cola 0 = DCB grafica, 1 = ACB de compute: cada una con su estado.)
-	static std::mutex          m_estado[2];
 	cola                       = cola == 1 ? 1 : 0;
-	std::lock_guard            lock_estado(m_estado[cola]);
+	g_fase_envio.store(1, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed); // (vigia)
+	std::lock_guard            lock_estado(cola == 1 ? g_m_estado1 : g_m_estado0);
+	g_fase_envio.store(2, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed);
 	static uint64_t            pgm_c[2] {};
 	static uint32_t            hilos_c[2] {}, ud_c[2][16] {};
 	uint64_t&                  pgm   = pgm_c[cola];
@@ -2792,6 +2908,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					// (paso 3w) Los culls nativos ya encolados (de fotogramas anteriores) usan el estado de ANTES de este LOD:
 					// se espera a que terminen (tope 20 ms; si no, este LOD va a la GPU).
 					bool espera_ok = true;
+					g_fase_envio.store(3, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed); // (vigia)
 					{
 						const int64_t e0 = AhoraNs();
 						while (g_nat.pendientes.load(std::memory_order_acquire) != 0) {
@@ -2810,6 +2927,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					std::memcpy(Rv.f, ud + 8, 16);
 					{
 						std::unique_lock lock(g_estado_sm);
+						g_fase_envio.store(4, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed); // (vigia)
 						ok = espera_ok && Lod(ud, p[0], leer, ptr);
 						if (ok) {
 							Bloque& bl = g_bloques[Rv.Base()];
@@ -2897,7 +3015,8 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 			i += len;
 		}
 	};
-	const bool hacer_nativo_0 = VentanaNativa() && !g_pisado.load(std::memory_order_relaxed);
+	const bool hacer_nativo_0 = VentanaNativa() && !g_pisado.load(std::memory_order_relaxed) &&
+	                            AhoraNs() >= g_vigia_gpu_hasta.load(std::memory_order_acquire); // (vigia)
 	if (hacer_nativo_0) {
 		// Primera pasada con una copia del estado de registros (la segunda parte del mismo estado).
 		const uint64_t pgm0 = pgm;
@@ -2928,7 +3047,9 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 		g_lote.verificados.fetch_add(1, std::memory_order_relaxed);
 	}
 	usar_lote = hacer_nativo && hay && todos && !dcb_verif;
+	g_fase_envio.store(5, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed); // (vigia)
 	recorrer(dcb, dw, 0);
+	g_fase_envio.store(6, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed);
 	// (paso 3v) Los LOD calculados aqui: el render los salta.
 	for (const auto& [ta_r, pb]: lod_reclamos) Reclamar(ta_r, pb);
 	// (paso 3t) El lote de la primera pasada: reclamos y cola juntos (o nada, si algo cambio en la segunda pasada o un LOD
@@ -2963,6 +3084,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	}
 	t_lote.clear();
 	t_en_envio = false;
+	g_fase_envio.store(0, std::memory_order_relaxed); // (vigia)
 	g_env.ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
 }
 // `limpio(at, n)`: sin bytes de la GPU (sin copiar). Si el dispatch va a la GPU, sus salidas dejan de valer como limpias
@@ -2987,10 +3109,12 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 					if (const auto it = g_esclod.find(ClaveRecl(ta, pb)); it != g_esclod.end()) e = std::move(it->second), g_esclod.erase(it), hay = true;
 				}
 				if (hay && g_inval_escritura != nullptr) {
+					g_fase_render.store(1, std::memory_order_relaxed), g_fase_render_ns.store(AhoraNs(), std::memory_order_relaxed); // (vigia)
 					g_inval_escritura(e.r, e.wr.size());
 					g_inval_escritura(e.p, e.wp.size());
 					const bool w = escribir(e.r, e.wr.data(), e.wr.size()) != 0 && escribir(e.p, e.wp.data(), e.wp.size()) != 0;
 					(w ? g_esclod_ok : g_esclod_falta).fetch_add(1, std::memory_order_relaxed);
+					g_fase_render.store(0, std::memory_order_relaxed);
 				} else g_esclod_falta.fetch_add(1, std::memory_order_relaxed);
 				return true;
 			}
@@ -3030,12 +3154,21 @@ inline void AntesDeEtiqueta(bool fin_de_pipe = false) {
 	}
 	const int64_t t0 = AhoraNs();
 	std::unique_lock lock(g_nat.m);
+	// (vigia) Nunca sin tope: a los 100 ms la etiqueta se escribe igual (el juego no se queda esperando para siempre) y el
+	// modo nativo pasa 2 s a la GPU.
 	while (g_nat.pendientes.load(std::memory_order_acquire) != 0) {
 		if (g_nat.cv.wait_for(lock, std::chrono::milliseconds(50)) == std::cv_status::timeout &&
 		    g_nat.pendientes.load(std::memory_order_acquire) != 0) {
-			std::printf("[cull-nativo-ab] AVISO: culls nativos sin terminar tras 50 ms en la etiqueta (%lld pendientes)\n",
-			            static_cast<long long>(g_nat.pendientes.load()));
+			std::printf("[cull-nativo-ab] AVISO: culls nativos sin terminar tras %lld ms en la etiqueta (%lld pendientes)\n",
+			            static_cast<long long>((AhoraNs() - t0) / 1'000'000), static_cast<long long>(g_nat.pendientes.load()));
 			std::fflush(stdout);
+			if (AhoraNs() - t0 >= 100'000'000) {
+				g_vigia_antes.fetch_add(1, std::memory_order_relaxed);
+				g_vigia_gpu_hasta.store(AhoraNs() + 2'000'000'000, std::memory_order_release);
+				std::printf("[cull-nativo-vigia] la etiqueta del render no espera mas (100 ms): se escribe ya; modo nativo a la GPU 2 s\n");
+				std::fflush(stdout);
+				break;
+			}
 		}
 	}
 	const uint64_t ns = static_cast<uint64_t>(AhoraNs() - t0);
@@ -3130,6 +3263,9 @@ inline void InformeAb(double fot_total) {
 	std::printf("[cull-nativo-ab] etiqueta aplazada -> escrita (lo que el juego la espera de mas): %.2f ms en total, la mayor %.2f ms | fin de "
 	            "pipe con culls pendientes (ya no se espera: la GPU no lee esos bits) %llu\n",
 	            x(g_nat.etiq_lat_ns) / 1e6, x(g_nat.etiq_lat_max) / 1e6, static_cast<unsigned long long>(x(g_nat.eop_pendientes)));
+	std::printf("[cull-nativo-vigia] total: etiquetas escritas por el vigia %llu en %llu disparos, etiquetas del render sin esperar mas (100 ms) %llu (0 = sano)\n",
+	            static_cast<unsigned long long>(g_vigia_etiquetas.load()), static_cast<unsigned long long>(g_vigia_disparos.load()),
+	            static_cast<unsigned long long>(g_vigia_antes.load()));
 	std::printf("[cull-nativo-ab] etiquetas del XPR escritas por el grupo de hilos (sin esperar en el render) %llu, FALLOS %llu, %.2f ms | "
 	            "asentados de salidas nativas sin nada que traer (saltados) %llu, en pagina vigilada por otros bytes de la GPU (asentados como "
 	            "siempre) %llu\n",
