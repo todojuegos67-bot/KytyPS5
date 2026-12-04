@@ -468,17 +468,19 @@ void Draw(float width, float height) {
 				            pos[2], d, dp, hp, mx, BossRush::Rd32s(c + 0xa4), BossRush::MapUid());
 				if (have && d > 3.0f && warps < 3 && (BossRush::MapUid() >> 24u) == 2u) {
 					warps++;
-					const float yaw = mine ? std::atan2(me[0] - spot[0], me[2] - spot[2]) : 0.0f;
-					Inv::Post([ctrl, body, yaw] {
-						float angles[4] {};
-						if (!BossRush::Gr(body + 0x10, angles, 16)) return;
-						angles[1]          = yaw;
-						const float pp[4]  = {14.5f, 21.23f, -155.0f, 1.0f};
-						auto*       req    = reinterpret_cast<uint8_t*>(ctrl);
-						std::memcpy(req + 0x100, pp, sizeof(pp));
-						std::memcpy(req + 0x110, angles, sizeof(angles));
-						std::atomic_signal_fence(std::memory_order_seq_cst);
-						*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
+					// (pvp-bots4) Ghidra 01.007.000: the game's own ChrCtrl::Warp_forEvent FUN_0038ad10 (ctrl, pos, ang, interp,
+					// keep_speed), the one the map scripts' Warp(entity, point) uses for ANY character (Lua Warp FUN_00216190 ->
+					// FUN_001f9a80; TurnCharactor FUN_00218090 -> FUN_001fe390); it sets ctrl +0xfc = 1, chr +0x111 |= 2, the
+					// position +0x100 and the angles +0x110, and ChrCtrl's update FUN_00385000 ("ChrCtrl::Apply Warp", run for
+					// every ChrCtrl: param_2[1] the chr, param_2[4] its body) moves the body (FUN_000e3ab0(body, +0x100)) and
+					// clears +0xfc. Facing: forward = minus the Z column of the ChrCtrl matrix (FUN_00329fd0 -> FUN_00388e50), so
+					// the body yaw to write is atan2(dx, dz) toward the player + pi (BossRush::BodyYaw), about Y (angles[1]).
+					const float face = mine ? std::atan2(me[0] - spot[0], me[2] - spot[2]) : 0.0f;
+					Inv::Post([ctrl, face] {
+						const float sp[3] = {14.5f, 21.23f, -155.0f};
+						const bool  ok    = BossRush::WarpForEvent(ctrl, sp, BossRush::BodyYaw(face));
+						std::printf("[pvp-bot] Warp_forEvent 0x38ad10 del juego: %s\n", ok ? "llamado" : "NO (bytes distintos)");
+						std::fflush(stdout);
 					});
 					std::printf("[pvp-bot] %s lejos del sitio: peticion de warp del juego a 14.5 21.2 -155.0 mirando hacia ti (intento %d/3)\n", name.c_str(), warps);
 				}
