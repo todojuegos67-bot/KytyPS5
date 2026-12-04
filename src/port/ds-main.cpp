@@ -509,6 +509,90 @@ GameParam ReadParam(const std::string& game) {
 	return param;
 }
 
+// ---- (version-juego) The game's version for the launcher's warning and the log: sce_sys/param.json (contentVersion,
+// else masterVersion / version), else sce_sys/param.sfo (VERSION / APP_VER, TITLE_ID / CONTENT_ID). The port's patches
+// and hooks are made on the 01.007.000 eboot (released-PPSA01341_01.007.000.seeds). KYTY_VERSION_JUEGO_PRUEBA=01.004.000
+// forces the version read (a test of the warning). ----
+constexpr const char* kGameVersionExpected = "01.007.000";
+
+struct GameVersion {
+	std::string title, version, content_id, source; // source: param.json, param.sfo, prueba or empty
+};
+
+void ReadSfo(const fs::path& file, GameVersion* v) {
+	std::ifstream in(file, std::ios::binary);
+	if (!in) return;
+	std::vector<uint8_t> d((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	const auto u16 = [&](size_t o) { return o + 2 <= d.size() ? static_cast<uint32_t>(d[o] | d[o + 1] << 8) : 0u; };
+	const auto u32 = [&](size_t o) { return o + 4 <= d.size() ? static_cast<uint32_t>(d[o] | d[o + 1] << 8 | d[o + 2] << 16 | static_cast<uint32_t>(d[o + 3]) << 24) : 0u; };
+	if (d.size() < 20 || d[0] != 0 || d[1] != 'P' || d[2] != 'S' || d[3] != 'F') return;
+	const uint32_t keys = u32(8), data = u32(12), count = std::min<uint32_t>(u32(16), 4096);
+	std::string ver, app;
+	for (uint32_t i = 0; i < count; i++) {
+		const size_t e = 20 + static_cast<size_t>(i) * 16;
+		if (e + 16 > d.size()) break;
+		const size_t ko = keys + u16(e), vo = data + static_cast<size_t>(u32(e + 12)), len = u32(e + 4);
+		if (ko >= d.size() || vo >= d.size() || u16(e + 2) != 0x0204) continue; // only UTF-8 strings
+		std::string key;
+		for (size_t k = ko; k < d.size() && d[k] != 0; k++) key += static_cast<char>(d[k]);
+		std::string val;
+		for (size_t k = vo; k < d.size() && k < vo + len && d[k] != 0; k++) val += static_cast<char>(d[k]);
+		if (key == "TITLE_ID" && v->title.empty()) v->title = val;
+		else if (key == "CONTENT_ID" && v->content_id.empty()) v->content_id = val;
+		else if (key == "VERSION") ver = val;
+		else if (key == "APP_VER") app = val;
+	}
+	if (v->version.empty()) v->version = !ver.empty() ? ver : app;
+	if (!v->version.empty()) v->source = "param.sfo";
+}
+
+GameVersion ReadGameVersion(const std::string& game) {
+	GameVersion v;
+	if (!game.empty()) {
+		const fs::path sys = fs::path(Wide(game)) / L"sce_sys";
+		std::ifstream  in(sys / L"param.json");
+		if (in) {
+			try {
+				const auto json = nlohmann::json::parse(in);
+				v.title         = json.value("titleId", "");
+				v.content_id    = json.value("contentId", "");
+				for (const char* k: {"contentVersion", "masterVersion", "version"})
+					if (v.version.empty() && json.contains(k) && json[k].is_string()) v.version = json[k].get<std::string>();
+				if (!v.version.empty()) v.source = "param.json";
+			} catch (...) {
+			}
+		}
+		std::error_code ec;
+		if (v.version.empty() || v.title.empty())
+			if (fs::exists(sys / L"param.sfo", ec)) ReadSfo(sys / L"param.sfo", &v);
+	}
+	if (const char* t = std::getenv("KYTY_VERSION_JUEGO_PRUEBA"); t != nullptr && *t != '\0') {
+		v.version = t;
+		v.source  = "prueba";
+		if (v.title.empty()) v.title = "PPSA01341";
+	}
+	return v;
+}
+
+// The region from the content id's service prefix (UP: America, EP: Europa, JP: Japon, HP: Asia).
+std::string GameRegion(const GameVersion& v) {
+	const std::string p = v.content_id.substr(0, std::min<size_t>(2, v.content_id.size()));
+	if (p == "UP") return "America (UP)";
+	if (p == "EP") return "Europa (EP)";
+	if (p == "JP") return "Japon (JP)";
+	if (p == "HP") return "Asia (HP)";
+	return v.content_id.empty() ? "desconocida" : "desconocida (" + v.content_id + ")";
+}
+
+void LogGameVersion(const std::string& game, const char* when) {
+	const GameVersion v = ReadGameVersion(game);
+	const char* state = v.version.empty() ? "desconocida" : (v.version == kGameVersionExpected && (v.title.empty() || v.title == "PPSA01341")) ? "ok" : "DISTINTA";
+	std::printf("[port] version del juego (%s): %s (esperada %s) %s; titulo %s, region %s%s%s\n", when,
+	            v.version.empty() ? "?" : v.version.c_str(), kGameVersionExpected, state, v.title.empty() ? "?" : v.title.c_str(),
+	            GameRegion(v).c_str(), v.source.empty() ? "" : ", de ", v.source.c_str());
+	std::fflush(stdout);
+}
+
 // ---- (pkg1) The game from an archive: .zip / .7z / .rar extracted next to it (7-Zip if installed, else Windows' tar.exe),
 // then checked (eboot.bin, sce_sys/param.json PPSA01341 01.007.000) and used as the game folder. A PS5 .pkg holds an
 // encrypted PFS image (keys needed): not unpacked here, a clear message instead. ----
@@ -1757,6 +1841,7 @@ int main(int argc, char* argv[]) {
 	std::string version = param.title_id + " " + param.version;
 	if (!param.title_id.empty() && version != "PPSA01341 01.007.000" && version != "PPSA01341 01.005.000")
 		std::printf("[port] untested game version %s (tested: PPSA01341 01.007.000 and 01.005.000)\n", version.c_str());
+	LogGameVersion(settings.game, "arranque"); // (version-juego)
 
 	const auto make_runtime = [&](const Port::LaunchPlan& plan) {
 	Port::Runtime runtime;
@@ -1906,6 +1991,12 @@ int main(int argc, char* argv[]) {
 		// (ds-pc-port8) The launcher's background: fondo-launcher.jpg (the key art with the logo), else the splash's.
 		if (fs::exists(root / L"fondo-launcher.jpg", ec)) menu_rt.image_path = Utf8((root / L"fondo-launcher.jpg").wstring());
 		menu_rt.pick_folder           = [] { return PickFolder(); };
+		menu_rt.game_version          = [](const std::string& g, std::string* title, std::string* version) { // (version-juego)
+			const GameVersion v = ReadGameVersion(g);
+			if (title != nullptr) *title = v.title;
+			if (version != nullptr) *version = v.version;
+			return !v.version.empty();
+		};
 		std::printf("[port] launcher: shown\n");
 		const bool play = Port::RunStartMenu(menu_rt, &settings);
 		// (ds-pc-port38) How the launcher ended, in the log: a log that stops at the cache line was the launcher closed.
@@ -1969,6 +2060,7 @@ int main(int argc, char* argv[]) {
 			PrepareShaders(root, settings.game, param, 0, all_cpus);
 		}
 	}
+	LogGameVersion(settings.game, "juego"); // (version-juego) the folder the game starts with
 
 	// (10-28) The Configurador at the first start (configurado=0 in settings.ini); later from F1 > Sistema.
 	// (10-28b) Folded into the launcher's Sistema tab: shown only if the launcher could not be (no window).

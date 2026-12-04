@@ -6720,6 +6720,103 @@ void SetLauncherMore(bool open) {
 	if (!SaveSettings(g_rt.ini_path, on_disk)) g_status = "No se pudo guardar settings.ini";
 }
 
+// ---- (version-juego) The game's version (sce_sys/param.json / param.sfo, ds-main ReadGameVersion): the port's patches
+// and hooks are made on the 01.007.000 eboot. Another version (or one that cannot be read): a warning at JUGAR, before
+// the game, and a discreet line at the bottom left. "No volver a avisar" keeps "TITULO VERSION" in aviso_version_ignorada.
+struct GameVer {
+	std::string folder = "\x01", title, version;
+};
+GameVer g_game_ver;
+bool    g_ver_ask       = false; // the warning is open (JUGAR waits)
+bool    g_ver_skip_tick = false; // its "No volver a avisar para esta versión" box
+constexpr const char* kGameVerExpected = "01.007.000";
+
+void RefreshGameVer(const std::string& game) {
+	if (game == g_game_ver.folder) return;
+	g_game_ver        = {};
+	g_game_ver.folder = game;
+	if (g_rt.game_version) g_rt.game_version(game, &g_game_ver.title, &g_game_ver.version);
+	const bool ok = !g_game_ver.version.empty() && g_game_ver.version == kGameVerExpected && (g_game_ver.title.empty() || g_game_ver.title == "PPSA01341");
+	std::printf("[port] lanzador: version del juego: %s (esperada %s) %s; titulo %s\n", g_game_ver.version.empty() ? "?" : g_game_ver.version.c_str(),
+	            kGameVerExpected, g_game_ver.version.empty() ? "desconocida" : ok ? "ok" : "DISTINTA", g_game_ver.title.empty() ? "?" : g_game_ver.title.c_str());
+	std::fflush(stdout);
+}
+bool GameVerOk() {
+	return !g_game_ver.version.empty() && g_game_ver.version == kGameVerExpected && (g_game_ver.title.empty() || g_game_ver.title == "PPSA01341");
+}
+std::string GameVerKey() {
+	return (g_game_ver.title.empty() ? std::string("?") : g_game_ver.title) + " " + (g_game_ver.version.empty() ? std::string("desconocida") : g_game_ver.version);
+}
+// The version as shown: "01.004.000", "01.007.000 (PPSA01342)" for another title, or "desconocida".
+std::string GameVerShown() {
+	if (g_game_ver.version.empty()) return I18n::T("desconocida");
+	return g_game_ver.title.empty() || g_game_ver.title == "PPSA01341" ? g_game_ver.version : g_game_ver.version + " (" + g_game_ver.title + ")";
+}
+
+// JUGAR's last step (after the folder and the version): the online account if it is missing, else saved and played.
+void LauncherGo(Settings& s) {
+	if (s.multiplayer) Port::Online::PrefetchServer(); // (online-def) the server's answer ready for the box and the launch
+	if (Multiplayer::NeedAccount()) { // (cuenta-auto) no online account yet: the name first (the box plays)
+		Save();
+		Multiplayer::OpenAccountDialog();
+	} else {
+		Save();
+		g_start_result = 1;
+	}
+}
+
+// The warning box (the account box's look: dark, gold border, Cinzel title). Keyboard and pad: the focus starts on
+// Cancelar; Esc / B cancel.
+void VersionDialog(Settings& s) {
+	if (!g_ver_ask) return;
+	const float u = g_unit;
+	if (!ImGui::IsPopupOpen("##version_juego")) ImGui::OpenPopup("##version_juego");
+	const ImGuiIO& io = ImGui::GetIO();
+	ImGui::SetNextWindowPos({io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
+	ImGui::SetNextWindowSize({std::round(620 * u), 0});
+	ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4 {0.06f, 0.055f, 0.05f, 0.97f});
+	ImGui::PushStyleColor(ImGuiCol_Border, kGold);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {std::round(28 * u), std::round(24 * u)});
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+	int answer = 0; // 1 jugar igualmente, -1 cancelar
+	if (ImGui::BeginPopupModal("##version_juego", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+	                                                       ImGuiWindowFlags_NoSavedSettings)) {
+		ImGui::PushFont(DisplayFont(), std::round(30 * u));
+		ImGui::TextColored(kGold, "%s", I18n::T("Versión del juego distinta"));
+		ImGui::PopFont();
+		ImGui::PushFont(g_font_semi, std::round(17 * u));
+		ImGui::PushTextWrapPos(0.0f);
+		char text[1024];
+		std::snprintf(text, sizeof(text),
+		              I18n::T("Tu juego es la versión %s. Este port está hecho para la 01.007.000: con otra versión pueden salir destellos, fallos gráficos, fps bajos o cierres. Actualiza tu volcado a la 01.007.000."),
+		              GameVerShown().c_str());
+		ImGui::TextColored(ImVec4 {0.93f, 0.90f, 0.84f, 1.0f}, "%s", text);
+		ImGui::PopTextWrapPos();
+		ImGui::Spacing();
+		ImGui::Checkbox(I18n::T("No volver a avisar para esta versión"), &g_ver_skip_tick);
+		ImGui::Spacing();
+		const ImVec2 bs {std::round(270 * u), std::round(50 * u)};
+		if (Anim::Button(I18n::T("Jugar igualmente"), bs, u)) answer = 1;
+		ImGui::SameLine();
+		if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere(); // the focus on Cancelar (keyboard and pad)
+		if (Anim::Button(I18n::T("Cancelar"), bs, u)) answer = -1;
+		if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+		if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) answer = -1;
+		ImGui::PopFont();
+		if (answer != 0) ImGui::CloseCurrentPopup();
+		ImGui::EndPopup();
+	}
+	ImGui::PopStyleVar(2);
+	ImGui::PopStyleColor(2);
+	if (answer == 0) return;
+	g_ver_ask = false;
+	if (g_ver_skip_tick) s.version_warn_skip = GameVerKey(); // (saved by LauncherGo / the change saver)
+	std::printf("[port] aviso de version (%s): %s%s\n", GameVerKey().c_str(), answer > 0 ? "jugar igualmente" : "cancelado",
+	            g_ver_skip_tick ? ", no volver a avisar" : "");
+	std::fflush(stdout);
+	if (answer > 0) LauncherGo(s);
+}
+
 void DrawLauncher(float width, float height) {
 	DrainInputs();
 	QuietCheck(); // (lanzador-flecha) once, in the background: only the "Actualización disponible" tag
@@ -7317,13 +7414,18 @@ void DrawLauncher(float width, float height) {
 					g_show_settings = true;
 				}
 			}
-			if (ok && s.multiplayer) Port::Online::PrefetchServer(); // (online-def) the server's answer ready for the box and the launch
-			if (ok && Multiplayer::NeedAccount()) { // (cuenta-auto) no online account yet: the name first (the box plays)
-				Save();
-				Multiplayer::OpenAccountDialog();
-			} else if (ok) {
-				Save();
-				g_start_result = 1;
+			if (ok) {
+				// (version-juego) Another game version (or unknown) and not skipped: the warning first (VersionDialog).
+				RefreshGameVer(s.game);
+				if (!GameVerOk() && s.version_warn_skip != GameVerKey()) {
+					g_ver_ask       = true;
+					g_ver_skip_tick = false;
+					std::printf("[port] aviso de version: mostrado (%s, esperada %s)\n", GameVerKey().c_str(), kGameVerExpected);
+					std::fflush(stdout);
+				} else {
+					if (!GameVerOk()) std::printf("[port] aviso de version: omitido (no volver a avisar: %s)\n", GameVerKey().c_str());
+					LauncherGo(s);
+				}
 			}
 		}
 		RowEnd(y, 66);
@@ -7450,6 +7552,21 @@ void DrawLauncher(float width, float height) {
 		std::snprintf(ver, sizeof(ver), I18n::T("Version instalada: %s"), Update::CurrentVersion());
 		const std::string line = std::string(ver) + "  \xC2\xB7  " + Update::BuildStamp();
 		bg->AddText({U(12), height - U(26)}, IM_COL32(220, 214, 200, 230), line.c_str());
+		// (version-juego) The game's version beside it: "Juego 01.007.000" and a drawn tick, or in a soft red when another.
+		if (g_rt.game_version && g_rt.is_game && g_rt.is_game(s.game)) {
+			RefreshGameVer(s.game);
+			const bool        good = GameVerOk();
+			const std::string gl   = "   \xC2\xB7   " + std::string(I18n::T("Juego")) + " " + GameVerShown() + (good ? "" : std::string("  (") + I18n::T("el port es para la 01.007.000") + ")");
+			const float       gx   = U(12) + ImGui::CalcTextSize(line.c_str()).x;
+			const ImU32       gc   = good ? IM_COL32(220, 214, 200, 230) : IM_COL32(232, 120, 104, 240);
+			bg->AddText({gx, height - U(26)}, gc, gl.c_str());
+			if (good) {
+				const float  fh = ImGui::GetFontSize();
+				const float  tx = gx + ImGui::CalcTextSize(gl.c_str()).x + fh * 0.35f, ty = height - U(26);
+				const ImVec2 pts[3] = {{tx, ty + fh * 0.55f}, {tx + fh * 0.25f, ty + fh * 0.8f}, {tx + fh * 0.65f, ty + fh * 0.25f}};
+				bg->AddPolyline(pts, 3, IM_COL32(150, 205, 130, 240), 0, std::max(1.5f, fh * 0.12f));
+			}
+		}
 	}
 	if (UpdateNotice(width, height)) g_show_settings = true;
 
@@ -7472,6 +7589,7 @@ void DrawLauncher(float width, float height) {
 		if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && ImGui::IsMouseHoveringRect(np0, np1, false)) g_launcher_notice.clear();
 	}
 
+	VersionDialog(s); // (version-juego) the warning at JUGAR
 	g_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
 	if (ctx.ColorStack.Size > colors_before) ImGui::PopStyleColor(ctx.ColorStack.Size - colors_before);
 	if (ctx.StyleVarStack.Size > vars_before) ImGui::PopStyleVar(ctx.StyleVarStack.Size - vars_before);

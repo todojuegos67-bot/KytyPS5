@@ -283,6 +283,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("idioma_interfaz", s->menu_language);
 	if (s->menu_language == "auto") s->menu_language.clear();
 	boo("copia_partidas", s->backup_saves);
+	str("aviso_version_ignorada", s->version_warn_skip); // (version-juego)
 	boo("continuar_f1", s->continue_f1);
 	boo("pantalla_completa", s->fullscreen);
 	// (lanzador-ventana) F2 of the launcher has its own key now; bc96edb0 wrote it into pantalla_completa: a file without
@@ -536,6 +537,8 @@ std::string SettingsText(const Settings& s) {
 	  << "copia_partidas=" << b(s.backup_saves) << "\n"
 	  << "; JUGAR tras F1 (guardar y salir) continua solo donde lo dejaste\n"
 	  << "continuar_f1=" << b(s.continue_f1) << "\n"
+	  << "; Aviso de version del juego distinta de 01.007.000 que no se vuelve a mostrar (titulo y version; vacio: avisa siempre)\n"
+	  << "aviso_version_ignorada=" << s.version_warn_skip << "\n"
 	  << "\n"
 	  << "[Pantalla]\n"
 	  << "; Iluminación IBL: mitad, completa; Teselado: bajo, medio, alto, ultra, extremo (vacio: según la salida, 4K completa + alto, si no mitad + medio)\n"

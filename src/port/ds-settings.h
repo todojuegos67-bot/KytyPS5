@@ -127,6 +127,7 @@ struct Settings {
 	std::string menu_language;    // (10-27b) idioma_menu: es, en, pt, fr, it, de (empty: the Windows UI language at start)
 	bool        backup_saves = true;
 	bool        continue_f1 = false; // (ds-pc-port8) continuar_f1: JUGAR after F1 (save and quit) continues by itself where F1 left
+	std::string version_warn_skip; // (version-juego) aviso_version_ignorada: "TITULO VERSION" the player said not to be warned about again
 	// [Pantalla]
 	bool        fullscreen = true;
 	bool        launcher_windowed = false; // (lanzador-ventana) lanzador_ventana: F2 in the launcher (the launcher only; the game keeps pantalla_completa)
