@@ -143,6 +143,11 @@ const uint8_t*         TryGetUploadSourcePointer(uint64_t vaddr, uint64_t size);
 void                   NativeWindowRun(const void* guest, uint64_t size, void (*access)(void*), void* context);
 // (subida-caminos, diagnostico) Share of guest [guest, guest + size) in the working set (<= samples pages, one query); -1 unknown.
 double                 NativeResidentShare(const void* guest, uint64_t size, uint32_t samples);
+// (subida-ceros, KYTY_SUBIDA_CEROS=1) Pages of [page, page + pages * 4 KiB) (page 4 KiB aligned, pages <= 64) that were never
+// touched (not in the working set and with no contents anywhere: demand-zero), as bits in *untouched. False when unknown.
+bool                   NativeUntouchedPages(uint64_t page, uint32_t pages, uint64_t* untouched);
+// (subida-ceros) Whether this Windows reports a never-touched page apart from a trimmed one (checked once, at first call).
+bool                   NativeUntouchedPagesUsable();
 // The end of the backing mapping `vaddr` is in (0: none): a range up to it has one backing pointer.
 uint64_t               BackingMappingEnd(uint64_t vaddr);
 // KYTY_GUEST_LAZY_COMMIT (local/guest-lazy-commit.h): the never-touched pages of [address, address + size) committed,
