@@ -110,6 +110,8 @@ struct Vs {
 constexpr uint32_t            kVolcados = 6;
 inline std::atomic<uint32_t> g_volcados {0};
 inline std::atomic<uint64_t> g_est_viejo {0}, g_inst_dudosas {0}, g_bits_ajenos {0}; // (paso 3k / 3m)
+inline thread_local bool     t_comparable = false; // (paso 3o) calculo de la muestra (se compara): hash de los trozos
+inline thread_local int64_t  t_ev_ahora = 0; inline thread_local uint64_t t_ev_key = ~0ull; inline thread_local const void* t_ev_b = nullptr; // (paso 3o) cache de EstVale por calculo
 inline thread_local bool     t_verif_calc = false; // (paso 3n) calculo de un DCB de verificacion: guardar trozos para el volcado
 inline thread_local bool     t_tibio = false, t_frontera = false; // (hilo aparte: el estado del LOD leido estaba tibio / en frontera)
 // (paso 3j) FNV-1a de 64 bits.
@@ -586,7 +588,7 @@ template <typename Leer, typename Crudo>
 	r->lod_at      = lod.Base();
 	r->lod_st      = lod.Stride();
 	r->tro_n       = td.size() * 4u;
-	r->tro_hash    = HashBytes(td.data(), td.size() * 4u);
+	r->tro_hash    = t_comparable ? HashBytes(td.data(), td.size() * 4u) : 0; // (paso 3o) solo si se va a comparar (no en el modo nativo)
 	r->cb       = cb;
 	r->completo = !superconjunto;
 	if (!superconjunto) {
@@ -1018,15 +1020,26 @@ inline std::atomic<uint64_t> g_lod_disp {0}, g_lod_inst {0}, g_lod_ns {0}, g_lod
 // OTRO objeto: las FALTAN "LOD [completo]" par N/N fundido 1 de los logs 3c-3h) y calculo su LOD hace menos de 250 ms.
 [[nodiscard]] inline bool EstVale(uint32_t idx, uint64_t base_entrada, bool es_par) {
 	if (idx >= g_est.size()) return false;
-	const auto it = g_bloques.find(g_est[idx].bloque);
-	if (it == g_bloques.end()) return false;
-	const Bloque& b = it->second;
+	// (paso 3o) Cache del ultimo bloque y una sola lectura del reloj por calculo (log 20261204-011709: el grupo de hilos
+	// paso de 0,087 a 0,236 ms por cull nativo con una busqueda en g_bloques y un reloj por lectura de estado).
+	const uint64_t key = g_est[idx].bloque;
+	const Bloque*  bp  = nullptr;
+	if (key == t_ev_key && t_ev_b != nullptr) bp = static_cast<const Bloque*>(t_ev_b);
+	else {
+		const auto it = g_bloques.find(key);
+		if (it == g_bloques.end()) return false;
+		bp = &it->second, t_ev_key = key, t_ev_b = bp;
+	}
+	const Bloque& b = *bp;
 	if (idx < b.primero || idx - b.primero >= b.n) return false;
 	const uint64_t k = idx - b.primero;
 	const uint64_t esperado = es_par ? b.par + k * b.ps : g_est[idx].bloque + k * b.rs;
 	if (esperado != base_entrada) return false;
-	return AhoraNs() - b.ult_ns < 250'000'000ll;
+	if (t_ev_ahora == 0) t_ev_ahora = AhoraNs();
+	return t_ev_ahora - b.ult_ns < 250'000'000ll;
 }
+// (paso 3o) Al empezar cada calculo (con g_estado_sm tomado): la cache de EstVale no sobrevive entre calculos.
+inline void EstValeNuevo() noexcept { t_ev_ahora = 0, t_ev_key = ~0ull, t_ev_b = nullptr; }
 inline bool TomarEstado(uint64_t at, void* out, uint64_t n) {
 	for (uint64_t o = 0; o + n <= 32u; o += 4u)
 		if (const uint32_t* i = g_por_reg.Buscar(at - o)) {
@@ -1438,6 +1451,7 @@ inline void Trabajar(Instantanea& ins) {
 		int rc            = -1;
 		{
 			std::shared_lock lock(g_estado_sm);
+			EstValeNuevo();
 			rc = CalcularCascada(ins.sgpr.data(), ins.grupos, rc_r.get(), sal2, estado);
 		}
 		if (rc >= 0 || t_tibio) {
@@ -1467,9 +1481,12 @@ inline void Trabajar(Instantanea& ins) {
 	int rc          = -1;
 	{
 		std::shared_lock lock(g_estado_sm);
+		EstValeNuevo();
 		t_verif_calc = ins.verif;
+		t_comparable = true;
 		rc = Calcular(ins.sgpr.data(), 14, ins.grupos, r.get(), sal, estado, leer, false); // (CB: de la instantanea)
 		t_verif_calc = false;
+		t_comparable = false;
 	}
 	if (rc < 0 && !t_tibio) {
 		g_cull_completo.fetch_add(1, std::memory_order_relaxed);
@@ -1477,7 +1494,9 @@ inline void Trabajar(Instantanea& ins) {
 		if (rc < 0) g_cull_tibio.fetch_add(1, std::memory_order_relaxed);
 		g_cull_super.fetch_add(1, std::memory_order_relaxed);
 		r  = std::make_shared<Resultado>();
+		t_comparable = true;
 		rc = Calcular(ins.sgpr.data(), 14, ins.grupos, r.get(), sal, leer, leer, true);
+		t_comparable = false;
 	}
 	if (rc >= 0) {
 		g_c.rech[rc].fetch_add(1, std::memory_order_relaxed);
@@ -1676,10 +1695,28 @@ inline void NotaHook(uint64_t ns) noexcept {
 // (paso 2c) Lo que escribio la CPU en cada salida nativa (ultimo), para comprobar tras el asentado que nadie lo piso.
 inline std::mutex& g_escritos_m = *new std::mutex;
 inline auto&       g_escritos   = *new std::unordered_map<uint64_t, std::vector<uint32_t>>;
+inline std::unordered_map<uint64_t, int64_t>& g_esc_ns  = *new std::unordered_map<uint64_t, int64_t>;
 inline void GuardarEscrito(uint64_t at, const std::vector<uint32_t>& v) {
 	std::lock_guard lock(g_escritos_m);
 	if (g_escritos.size() > 8192) g_escritos.clear();
 	g_escritos[at] = v;
+	if (g_esc_ns.size() > 8192) g_esc_ns.clear();
+	g_esc_ns[at] = AhoraNs();
+}
+// (paso 3o) Para demostrar quien pisa una salida nativa: salidas de culls/cascadas que fueron a la GPU (direccion, bytes,
+// cuando, cascada?) y cuando escribio la CPU cada salida nativa.
+struct SalGpu {
+	uint64_t at, n;
+	int64_t  ns;
+	bool     casc;
+};
+inline std::mutex&                          g_salgpu_m = *new std::mutex;
+inline std::vector<SalGpu>&                 g_salgpu   = *new std::vector<SalGpu>;
+inline void NotaSalGpu(uint64_t at, uint64_t n, bool casc) {
+	if (at < 0x10000 || n == 0) return;
+	std::lock_guard lock(g_salgpu_m);
+	if (g_salgpu.size() >= 4096) g_salgpu.erase(g_salgpu.begin(), g_salgpu.begin() + 2048);
+	g_salgpu.push_back({at, n, AhoraNs(), casc});
 }
 // Tras el asentado de una salida nativa (hilo del juego): los bytes que va a leer el juego == los escritos?
 template <typename LeerJuego>
@@ -1704,8 +1741,27 @@ inline void ComprobarNativa(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego)
 	if (!igual) {
 		static std::atomic<int> avisos {0};
 		if (avisos.fetch_add(1) < 10) {
-			std::printf("[cull-nativo-ab] PISADO: salida nativa 0x%llx cambio entre la escritura de la CPU y la lectura del juego\n",
-			            static_cast<unsigned long long>(at));
+			uint32_t w = 0;
+			while (w + 1u < (n + 3u) / 4u && g[w] == esc[w]) ++w;
+			int64_t t_esc = 0;
+			{
+				std::lock_guard lock(g_escritos_m);
+				if (const auto it = g_esc_ns.find(at); it != g_esc_ns.end()) t_esc = it->second;
+			}
+			const int64_t ahora = AhoraNs();
+			std::printf("[cull-nativo-ab] PISADO: salida nativa 0x%llx (%llu bytes) cambio entre la escritura de la CPU (hace %.2f ms) y la lectura "
+			            "del juego: palabra %u CPU 0x%08x memoria 0x%08x\n",
+			            static_cast<unsigned long long>(at), static_cast<unsigned long long>(n), t_esc ? (ahora - t_esc) / 1e6 : -1.0, w, esc[w], g[w]);
+			// Salidas de culls a la GPU que se solapan con esta (en los ultimos 2 s): quien la escribe.
+			std::lock_guard lock(g_salgpu_m);
+			int impresas = 0;
+			for (auto it = g_salgpu.rbegin(); it != g_salgpu.rend() && impresas < 4; ++it)
+				if (it->at < at + n && at < it->at + it->n && ahora - it->ns < 2'000'000'000ll) {
+					std::printf("[cull-nativo-ab]   la solapa un %s que fue a la GPU: 0x%llx (%llu bytes) hace %.2f ms\n", it->casc ? "cascada" : "cull",
+					            static_cast<unsigned long long>(it->at), static_cast<unsigned long long>(it->n), (ahora - it->ns) / 1e6);
+					++impresas;
+				}
+			if (impresas == 0) std::printf("[cull-nativo-ab]   ningun cull/cascada a la GPU la solapa en 2 s (otra cola o la CPU del juego)\n");
 			std::fflush(stdout);
 		}
 	}
@@ -1750,6 +1806,7 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 		int rc  = -1;
 		{
 			std::shared_lock lock(g_estado_sm);
+			EstValeNuevo();
 			rc = CalcularCascada(ins.sgpr.data(), ins.grupos, &rc_r, sal2, estado);
 		}
 		if (rc >= 0) {
@@ -1772,6 +1829,7 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 	int rc  = -1;
 	{
 		std::shared_lock lock(g_estado_sm);
+		EstValeNuevo();
 		rc = Calcular(ins.sgpr.data(), 14, ins.grupos, &r, sal, estado, leer, false);
 	}
 	if (rc >= 0) {
@@ -1992,6 +2050,7 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 	// carga en s0, pc 0x2c/0x34). Si s8 es la A de su LOD: de la memoria del juego, aunque la pagina este vigilada.
 	if (!s8_cpu && s8v.Base() >= 0x10000 && n8 != 0) {
 		std::shared_lock lock(g_estado_sm);
+		EstValeNuevo();
 		const auto it = g_bloques.find(reg.Base());
 		if (it != g_bloques.end() && it->second.a == s8v.Base()) {
 			s8_cpu = true;
@@ -2006,6 +2065,7 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 	ins.lod_seq = g_lod_enviados.load(std::memory_order_relaxed);
 	{
 		std::shared_lock lock(g_estado_sm);
+		EstValeNuevo();
 		const auto it = g_bloques.find(reg.Base());
 		// (paso 3f) Ghidra 0xa20750: pasa objeto+0x48/+0x70/+0xe8/+0x98/+0xc0 como el cull principal; el CS 8a7314e3c98ff22e
 		// lee el u16 +6 de s8 (pc 0x9c) = la mitad alta del LOD anterior del PAR (objeto+0x70). Ese par puede ser de otro LOD
@@ -2105,6 +2165,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		Vs reg;
 		std::memcpy(reg.f, sgpr + 8, 16);
 		std::shared_lock lock(g_estado_sm);
+		EstValeNuevo();
 		const auto it = g_bloques.find(reg.Base());
 		// El par (tabla+0) puede ser de OTRO LOD que el registro (s8): los dos buferes, cada uno con su LOD, calientes.
 		const Bloque* bp = nullptr;
@@ -2431,7 +2492,10 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						g_nat.rech[dcb_verif ? NVerif : NLote].fetch_add(1, std::memory_order_relaxed);
 						if (casc) g_nat.casc_gpu.fetch_add(1, std::memory_order_relaxed);
 						g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
-						for (int k = 0; k < t_n_salidas; ++k) InvalidarPaginas(t_salidas[k], uint64_t {p[0]} * 4u);
+						for (int k = 0; k < t_n_salidas; ++k) {
+							InvalidarPaginas(t_salidas[k], uint64_t {p[0]} * 4u);
+							NotaSalGpu(t_salidas[k], uint64_t {p[0]} * 4u, casc);
+						}
 					} else if ((cull || casc) && hacer_nativo) {
 						const int64_t tc0 = AhoraNs();
 						const bool hecho = casc ? ConsumirCascada(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio)
@@ -2443,7 +2507,10 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						} else {
 							g_lote.rotos_2a.fetch_add(1, std::memory_order_relaxed);
 							g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
-							for (int k = 0; k < t_n_salidas; ++k) InvalidarPaginas(t_salidas[k], uint64_t {p[0]} * 4u);
+							for (int k = 0; k < t_n_salidas; ++k) {
+								InvalidarPaginas(t_salidas[k], uint64_t {p[0]} * 4u);
+								NotaSalGpu(t_salidas[k], uint64_t {p[0]} * 4u, casc);
+							}
 						}
 					}
 				}
@@ -2987,6 +3054,7 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 				bool           vale = false;
 				{
 					std::shared_lock lock(g_estado_sm);
+					EstValeNuevo();
 					if (const uint32_t* e = g_por_par.Buscar(pa)) {
 						idx   = *e;
 						dueno = idx < g_est.size() ? g_est[idx].bloque : 0;
@@ -3011,6 +3079,7 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 					float    esc = 0.0f;
 					{
 						std::shared_lock lock(g_estado_sm);
+						EstValeNuevo();
 						if (idx < g_est.size()) std::memcpy(cpu_pos, g_est[idx].pos, sizeof(cpu_pos));
 						if (const auto it = g_bloques.find(dueno); it != g_bloques.end()) a_at = it->second.a, a_st = it->second.as;
 					}
