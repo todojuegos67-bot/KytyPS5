@@ -109,7 +109,7 @@ struct Vs {
 // (v10) Volcados de FALTA: hasta kVolcados por ventana de 5 s (antes 20 en toda la partida: solo salia el arranque).
 constexpr uint32_t            kVolcados = 6;
 inline std::atomic<uint32_t> g_volcados {0};
-inline std::atomic<uint64_t> g_est_viejo {0}, g_inst_dudosas {0}, g_bits_ajenos {0}; // (paso 3k / 3m)
+inline std::atomic<uint64_t> g_est_viejo {0}, g_inst_dudosas {0}, g_bits_ajenos {0}, g_ev_fallo[4] {}; // (paso 3k / 3m)
 inline thread_local bool     t_comparable = false; // (paso 3o) calculo de la muestra (se compara): hash de los trozos
 inline thread_local int64_t  t_ev_ahora = 0; inline thread_local uint64_t t_ev_key = ~0ull; inline thread_local const void* t_ev_b = nullptr; // (paso 3o) cache de EstVale por calculo
 inline thread_local bool     t_verif_calc = false; // (paso 3n) calculo de un DCB de verificacion: guardar trozos para el volcado
@@ -1027,16 +1027,33 @@ inline std::atomic<uint64_t> g_lod_disp {0}, g_lod_inst {0}, g_lod_ns {0}, g_lod
 	if (key == t_ev_key && t_ev_b != nullptr) bp = static_cast<const Bloque*>(t_ev_b);
 	else {
 		const auto it = g_bloques.find(key);
-		if (it == g_bloques.end()) return false;
+		if (it == g_bloques.end()) {
+			g_ev_fallo[0].fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
 		bp = &it->second, t_ev_key = key, t_ev_b = bp;
 	}
 	const Bloque& b = *bp;
-	if (idx < b.primero || idx - b.primero >= b.n) return false;
+	if (idx < b.primero || idx - b.primero >= b.n) {
+		g_ev_fallo[1].fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
 	const uint64_t k = idx - b.primero;
 	const uint64_t esperado = es_par ? b.par + k * b.ps : g_est[idx].bloque + k * b.rs;
-	if (esperado != base_entrada) return false;
+	if (esperado != base_entrada) {
+		g_ev_fallo[2].fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	// (paso 3r) Vivo: su LOD calculado en los ultimos 5 s (antes 250 ms). Log 20261204-021343: el objeto grande de cada
+	// fotograma fallaba siempre la lectura del LOD en la muestra ("LOD lectura" 247 = sus 247 DCB) y nunca se media su
+	// HiZ: 0 DCB limpios. La seguridad la da que el bloque siga cubriendo esa direccion (el arena reutilizado reescribe las
+	// entradas); el modo nativo ademas exige sus bloques calientes al decidir.
 	if (t_ev_ahora == 0) t_ev_ahora = AhoraNs();
-	return t_ev_ahora - b.ult_ns < 250'000'000ll;
+	if (t_ev_ahora - b.ult_ns >= 5'000'000'000ll) {
+		g_ev_fallo[3].fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	return true;
 }
 // (paso 3o) Al empezar cada calculo (con g_estado_sm tomado): la cache de EstVale no sobrevive entre calculos.
 inline void EstValeNuevo() noexcept { t_ev_ahora = 0, t_ev_key = ~0ull, t_ev_b = nullptr; }
@@ -2670,14 +2687,17 @@ inline void InformeAb(double fot_total) {
 		            "las 2 pasadas %llu | primera pasada %.2f ms | DCB de verificacion %llu | camara del LOD: distinta al traducir %llu, "
 		            "movida entre envios %llu | trozos cambiados (obsoletos) %llu | Est viejos/ajenos rechazados %llu, instancias dudosas "
 		            "(superconjunto) %llu | camara movida mas que la tolerancia del objeto %llu | salidas 1-3 con bits que no estan en la 0 "
-		            "(de otro dispatch, no comparadas) %llu | instancias (A) distintas al traducir %llu\n",
+		            "(de otro dispatch, no comparadas) %llu | instancias (A) distintas al traducir %llu | Est rechazado por: sin bloque %llu, fuera de "
+		            "su bloque %llu, otra direccion %llu, bloque muerto (>5 s) %llu\n",
 		            static_cast<unsigned long long>(x(g_lote.limpios)), static_cast<unsigned long long>(x(g_lote.sucios)),
 		            lm.empty() ? "-" : lm.c_str(), static_cast<unsigned long long>(x(g_lote.rotos_2a)), x(g_lote.ns_seco) / 1e6,
 		            static_cast<unsigned long long>(x(g_lote.verificados)), static_cast<unsigned long long>(x(g_cam_carrera)),
 		            static_cast<unsigned long long>(x(g_cam_mov)), static_cast<unsigned long long>(x(g_tro_obsoletos)),
 		            static_cast<unsigned long long>(x(g_est_viejo)), static_cast<unsigned long long>(x(g_inst_dudosas)),
 		            static_cast<unsigned long long>(x(g_cam_fuera_tol)), static_cast<unsigned long long>(x(g_bits_ajenos)),
-		            static_cast<unsigned long long>(x(g_a_movida)));
+		            static_cast<unsigned long long>(x(g_a_movida)), static_cast<unsigned long long>(x(g_ev_fallo[0])),
+		            static_cast<unsigned long long>(x(g_ev_fallo[1])), static_cast<unsigned long long>(x(g_ev_fallo[2])),
+		            static_cast<unsigned long long>(x(g_ev_fallo[3])));
 	}
 	std::printf("[cull-nativo] HiZ a memoria propia: pedidas %llu, recogidas %llu, no se pudo %llu, volcadas %d\n",
 	            static_cast<unsigned long long>(g_hizc.pedidas.exchange(0)), static_cast<unsigned long long>(g_hizc.recogidas.exchange(0)),
@@ -3215,7 +3235,9 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 		if (otro != 0) std::printf("%llu (salida %d, CB 0x%llx)", static_cast<unsigned long long>(otro), otro_k, static_cast<unsigned long long>(otro_cb));
 		std::printf(" | = el calculo anterior en esta direccion (entradas viejas en la GPU): %s\n", igual_anterior ? "SI" : "no");
 	}
-	if (k == 0 && !r->cascada && r->completo) NotaHizObjeto(r->trozos_base, s_hiz, vc); // (paso 2g)
+	// (paso 3r) Tambien con el superconjunto (sin el LOD de la CPU): la fraccion que quita la HiZ de la GPU entre lo que la
+	// CPU deja pasar. Si no, un objeto cuyo LOD la CPU no puede leer en la muestra nunca se mide y todos sus DCB van a la GPU.
+	if (k == 0 && !r->cascada) NotaHizObjeto(r->trozos_base, s_hiz, vc); // (paso 2g)
 	if (r->cascada) {
 		g_casc_cmp.fetch_add(1, std::memory_order_relaxed);
 		g_casc_faltan.fetch_add(falta, std::memory_order_relaxed);
