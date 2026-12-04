@@ -81,11 +81,12 @@ struct Spec {
 // Left out (checked in the MSB and the lua): 1-3 m02_01, 1-4 m02_02, 3-2/3-3 m04_01, 5-1/5-2 m05_00: no black phantom
 // in that map (only friendly NPCs or none); 2-1/2-2 m06_00: its only c0000 without talk (664, NpcParam 211000) is a
 // scripted body the lua keeps without logic, gravity or drawing, not a phantom.
+// (pvp-bots13) Latria 3-1 (m04_00, entity 550) removed: log 20261204-053416-945 (12c4e93), warped + ACTIVADO and
+// re-activated 8 times, it never moved nor lost HP (QUIETO 0.00 m, 8/8). Its Lua (m04_00_00_00.lua) only arms
+// OnCharacterDead(195, 550) / AddCorpseEvent(15500, 550): no proven cause found, so the site is out.
 constexpr Spec kSpecs[] = {
     {"m02_00_00_00", "c0000_0008", 231, 43, {14.5f, 21.23f, -155.0f}, 2, 0, "Boletaria 1-1", "InvalidBackRead( proxy, 231 );",
      {"proxy:IsCompleteEvent(62) == true", "proxy:IsSuccessQWC(20300) == false"}, {"false", "false"}},
-    {"m04_00_00_00", "c0000_0006", 550, 61, {0.4f, 0.06f, -4.2f}, 4, 0, "Torre de Latria 3-1", "InvalidCharactor( proxy, 550 );",
-     {"proxy:IsCompleteEvent( 195 ) == false", nullptr}, {"true", nullptr}},
     {"m03_01_00_00", "c0000_0006", 420, 45, {7.6f, 94.3f, -289.7f}, 3, 1, "Santuario de las Tormentas 4-1", "InvalidBackRead(proxy, 420);",
      {"proxy:IsCompleteEvent(711) == false", "proxy:IsSuccessQWC(30120) == true"}, {"true", "true"}},
     {"m02_00_00_00", "c0000_0008", 231, 43, {16.5f, 30.66f, 0.5f}, 2, 0, "Boletaria 1-2", "InvalidBackRead( proxy, 231 );",
