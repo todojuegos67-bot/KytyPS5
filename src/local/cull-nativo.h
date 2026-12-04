@@ -2205,7 +2205,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 // Al traducir un cull principal (hilo de render, T# de la HiZ en s0..s7) se pide como mucho una copia cada 8 ms
 // (TextureCache::CopiaHostPedir: la imagen a un bufer propio de descarga, sin escribir en la memoria del juego) y se
 // recoge cuando la GPU la acabo (sin esperar). Es la HiZ del fotograma en curso o del anterior, en la disposicion del juego.
-// Volcado (KYTY_CULL_NATIVO_HIZ_VOLCAR=n, 3 por defecto en la ventana): n HiZ a disco (cull-hiz-K.bin: "HIZ1", T# 8 dwords,
+// Volcado (KYTY_CULL_NATIVO_HIZ_VOLCAR=n, APAGADO por defecto: escribe a disco en el hilo de render): n HiZ a disco (cull-hiz-K.bin: "HIZ1", T# 8 dwords,
 // bytes) y, para cada una, los culls principales que se traducen despues (hasta 64: sgpr, tabla, CB, trozos) en
 // cull-hiz-K-culls.bin y sus bits de la GPU cuando el juego los lee (cull-hiz-K-bits.bin): datos para simular el test.
 inline std::atomic<int>* g_slot_hiz = nullptr;
@@ -2214,7 +2214,7 @@ inline std::atomic<int>* g_slot_hiz = nullptr;
 	return siempre || AbInterruptores::Cached(g_slot_hiz, "KYTY_CULL_NATIVO_HIZ_AB") != 0;
 }
 [[nodiscard]] inline int HizVolcar() noexcept {
-	static const int n = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ_VOLCAR"); return v != nullptr ? std::atoi(v) : 3; }();
+	static const int n = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ_VOLCAR"); return v != nullptr ? std::atoi(v) : 0; }(); // (12-04: 0 por defecto, sin E/S a disco en el hilo de render)
 	return n;
 }
 // Hilo de render, en cada cull principal traducido (sgpr: s0..s7 = T# de la HiZ, s12..s13 = tabla, +112 = CB).
