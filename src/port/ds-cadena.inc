@@ -1,0 +1,266 @@
+// (cadena1) CADENA DE BOTS (KYTY_PVP_BOTS=1): the game's own black phantoms as bots (local/pvp-bots.h kSpecs: 1-1
+// Miralda la Negra, 3-1 the black phantom before the association, 4-1 Satsuki la Negra), one after another. Started from
+// F3 > Sala PVP > "Cadena de bots". Each victory: souls and an item that grow with the victory number N (cards), then,
+// 4 s later, the fog and the game's own archstone warp (WarpNextStage FUN_00216300, BossRush::GameWarp) to the next
+// world with a bot, in a loop 1-1 -> 3-1 -> 4-1 -> 1-1 among the reachable ones (3-1 and 4-1 open with the Phalanx dead,
+// flag 4096; without it only 1-1, and the chain stays there). Each bot: another class (no repeat until the 10 are
+// used), another face / hair / sex and another name (DressBot, at each map load), a player's HP. The player's death
+// resets the chain (N back to 0). F6: "¿Abandonar la cadena?" Sí / No (No first); Sí: the fog and the Nexus
+// ("+cp11_loadLevel 0 1", as Boss Rush). The counter: small, top right. Logs [cadena].
+namespace Cadena {
+namespace Inv = Loader::DemonsSoulsInventory;
+
+std::mutex                            m;
+std::atomic<bool>                     g_active {false}, g_travel {false};
+int                                   g_n = 0, g_best = 0, g_route_i = 0;
+std::vector<int>                      g_route;                 // indexes into PvpBots::kSpecs
+std::chrono::steady_clock::time_point g_next_at {};            // the travel after a victory
+bool                                  g_next = false, g_leave_after = false;
+bool                                  g_confirm = false;
+int                                   g_confirm_yes = 0;
+std::chrono::steady_clock::time_point g_confirm_at {}, g_fog_at {}, g_win_at {};
+std::string                           g_fog_text, g_last_name;
+float                                 g_fog = 0.0f;
+
+// The prize of victory N: souls 200 x 2^(N-1), at most 6400 (N >= 6); the item climbs with N.
+int Souls(int n) { return std::min(200 << std::min(std::max(n, 1) - 1, 5), 6400); }
+struct Item {
+	char        kind;
+	int         id, qty, rarity;
+	const char* text;
+};
+Item ItemFor(int n) {
+	switch (std::max(n, 1)) {
+		case 1: return {'G', 1003, 3, 0, "Hierba de la luna llena x3"};
+		case 2: return {'G', 2000, 3, 0, "Frag. de Piedra dura x3"};
+		case 3: return {'G', 2001, 2, 1, "Frag. Piedra dura grande x2"};
+		case 4: return {'G', 2002, 2, 1, "Trozo de Piedra dura x2"};
+		case 5: return {'G', -1, 1, 2, "Una piedra pura"};
+		case 6: return {'W', 2, 1, 1, "Un arma que no tengas"};
+		case 7: return {'W', 3, 1, 2, "Un arma rara que no tengas"};
+		default: return {'W', 4, 1, 2, "Un arma rara unica que no tengas"};
+	}
+}
+
+bool Reachable(const PvpBots::Spec& s) {
+	if (s.area == 2) return true;
+	std::vector<uint8_t> f;
+	return BossRush::ReadFlags(&f) && BossRush::Bit(f, 4096) == 1;
+}
+void Travel(int spec_i) { // own thread
+	using namespace std::chrono_literals;
+	const auto& s = PvpBots::kSpecs[spec_i];
+	{
+		std::lock_guard lock(m);
+		g_fog_text = std::string(I18n::T("Siguiente rival: ")) + s.world;
+		g_fog_at   = std::chrono::steady_clock::now();
+	}
+	g_travel = true;
+	std::this_thread::sleep_for(1500ms);
+	const bool ok = BossRush::GameWarp(s.area, s.block, 999) && BossRush::WaitLoad();
+	std::this_thread::sleep_for(1500ms);
+	std::printf("[cadena] viaje a %s: WarpNextStage(%d,%d,0,0,999) del juego: %s (mapa 0x%08x)\n", s.world, s.area, s.block, ok ? "hecho" : "FALLO",
+	            BossRush::MapUid());
+	std::fflush(stdout);
+	g_travel = false;
+}
+void LeaveToNexus() { // own thread
+	using namespace std::chrono_literals;
+	{
+		std::lock_guard lock(m);
+		g_fog_text = I18n::T("Volviendo al Nexo");
+		g_fog_at   = std::chrono::steady_clock::now();
+	}
+	g_travel = true;
+	std::this_thread::sleep_for(1500ms);
+	const bool ok = Loader::DemonsSoulsWarp::QueueCommand("+cp11_loadLevel 0 1 forceReload=true unlockArchstones=false") && BossRush::WaitLoad();
+	std::this_thread::sleep_for(1500ms);
+	std::printf("[cadena] abandono: viaje al Nexo %s\n", ok ? "hecho" : "FALLO");
+	std::fflush(stdout);
+	g_travel = false;
+}
+
+void Start() {
+	if (!Pvp::BotsAvailable()) return;
+	std::lock_guard lock(m);
+	g_route.clear();
+	for (int i = 0; i < static_cast<int>(sizeof(PvpBots::kSpecs) / sizeof(PvpBots::kSpecs[0])); i++)
+		if (Reachable(PvpBots::kSpecs[i])) g_route.push_back(i);
+	g_n = 0, g_next = false, g_active = true;
+	// where the player stands, if it is one of them; else the first
+	const PvpBots::Spec* here = Pvp::BotSpec();
+	g_route_i = 0;
+	for (size_t k = 0; k < g_route.size(); k++)
+		if (here == &PvpBots::kSpecs[g_route[k]]) g_route_i = static_cast<int>(k);
+	std::printf("[cadena] CADENA DE BOTS empieza: %zu mundos con bot (", g_route.size());
+	for (int r: g_route) std::printf(" %s", PvpBots::kSpecs[r].world);
+	std::printf(" )%s\n", g_route.size() < 2 ? " — sin la Falange muerta solo hay Boletaria 1-1" : "");
+	std::fflush(stdout);
+	if (here == nullptr) std::thread(Travel, g_route[static_cast<size_t>(g_route_i)]).detach();
+}
+
+void OnBotDead(const std::string& name) {
+	if (!g_active.load()) return;
+	std::lock_guard lock(m);
+	g_n++;
+	g_best      = std::max(g_best, g_n);
+	g_win_at    = std::chrono::steady_clock::now();
+	g_last_name = name;
+	const int  souls = Souls(g_n);
+	const Item it    = ItemFor(g_n);
+	{
+		std::lock_guard pl(Pvp::m);
+		Pvp::g_items_owed.push_back({'S', 0, souls, g_n >= 6 ? 2 : g_n >= 3 ? 1 : 0});
+		int id = it.id;
+		if (it.kind == 'G' && id < 0) {
+			std::vector<int> pure;
+			for (const auto& g: kGifts)
+				if (g.tier == 4 && g.kind == 'G' && g.id >= 2003 && g.id <= 2050) pure.push_back(g.id);
+			id = pure.empty() ? 2003 : pure[std::random_device {}() % pure.size()];
+		}
+		Pvp::g_items_owed.push_back({it.kind, id, it.qty, it.rarity});
+		if (g_n >= 8) Pvp::g_items_owed.push_back({'G', 2003 + static_cast<int>(std::random_device {}() % 4) * 3, 1, 2}); // + a pure stone
+	}
+	{
+		std::lock_guard rl(Regalo::g_m);
+		Regalo::g_souls_owed += souls;
+		Regalo::TryNow();
+	}
+	std::printf("[cadena] victoria %d contra %s: %d almas + %s; siguiente mundo en 4 s\n", g_n, name.c_str(), souls, it.text);
+	std::fflush(stdout);
+	g_next    = true;
+	g_next_at = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+}
+
+void Tick() {
+	if (!g_active.load()) return;
+	{
+		std::lock_guard pl(Pvp::m);
+		Pvp::GiveItems();
+	}
+	// the player's death resets the chain
+	static bool dead = false;
+	const uint64_t man = BossRush::Rd64(BossRush::kEb + 0x27cf378), me = man ? BossRush::Rd64(man + 0x258) : 0;
+	const int      hp  = me ? BossRush::Rd32s(me + 0x710) : 1;
+	std::lock_guard lock(m);
+	if (hp <= 0 && !dead && !g_travel.load()) {
+		dead = true;
+		if (g_n > 0) std::printf("[cadena] has caido: la cadena se reinicia (llevabas %d victorias)\n", g_n), std::fflush(stdout);
+		g_n = 0;
+	} else if (hp > 0) {
+		dead = false;
+	}
+	if (g_next && std::chrono::steady_clock::now() >= g_next_at && !g_travel.load()) {
+		g_next = false;
+		if (!g_route.empty()) {
+			g_route_i = (g_route_i + 1) % static_cast<int>(g_route.size());
+			std::thread(Travel, g_route[static_cast<size_t>(g_route_i)]).detach();
+		}
+	}
+}
+
+void Answer(bool yes) { // (m held)
+	g_confirm = false;
+	if (!yes) return;
+	std::printf("[cadena] abandonada (confirmado) con %d victorias\n", g_n);
+	g_active = false, g_next = false;
+	std::thread(LeaveToNexus).detach();
+}
+bool OnEvent(const SDL_Event& e) {
+	if (!g_active.load()) return false;
+	std::lock_guard lock(m);
+	if (g_confirm) {
+		if (e.type == SDL_KEYDOWN) {
+			if (e.key.repeat != 0) return true;
+			switch (e.key.keysym.sym) {
+				case SDLK_LEFT:
+				case SDLK_RIGHT: g_confirm_yes ^= 1; break;
+				case SDLK_RETURN:
+				case SDLK_KP_ENTER: Answer(g_confirm_yes == 1); break;
+				case SDLK_s: Answer(true); break;
+				case SDLK_n:
+				case SDLK_ESCAPE:
+				case SDLK_F6: Answer(false); break;
+				default: break;
+			}
+			return true;
+		}
+		if (e.type == SDL_CONTROLLERBUTTONDOWN) {
+			switch (e.cbutton.button) {
+				case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+				case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: g_confirm_yes ^= 1; break;
+				case SDL_CONTROLLER_BUTTON_A: Answer(g_confirm_yes == 1); break;
+				case SDL_CONTROLLER_BUTTON_B: Answer(false); break;
+				default: break;
+			}
+			return true;
+		}
+		return false;
+	}
+	if (e.type == SDL_KEYDOWN && e.key.repeat == 0 && e.key.keysym.sym == SDLK_F6) {
+		g_confirm = true, g_confirm_yes = 0, g_confirm_at = std::chrono::steady_clock::now();
+		return true;
+	}
+	return false;
+}
+bool Visible() { return g_active.load() || g_travel.load() || g_fog > 0.001f; }
+
+void Draw(float width, float height) {
+	std::lock_guard lock(m);
+	const auto  now  = std::chrono::steady_clock::now();
+	const float unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
+	const float tm   = static_cast<float>(Anim::Now());
+	auto*       dl   = ImGui::GetForegroundDrawList();
+	ImFont*     f    = SoulsUi::Text();
+	{ // the fog of the travel
+		const float want = g_travel.load() ? 1.0f : 0.0f;
+		g_fog            = want > g_fog ? std::min(1.0f, g_fog + ImGui::GetIO().DeltaTime / 1.2f) : std::max(0.0f, g_fog - ImGui::GetIO().DeltaTime / 1.6f);
+		if (g_fog > 0.001f) {
+			static float open = 0.0f;
+			open              = want < 0.5f ? std::min(1.0f, open + ImGui::GetIO().DeltaTime / 1.6f) : 0.0f;
+			DsNiebla::Wall(dl, width, height, unit, g_fog, open, tm);
+			const std::string head = SoulsUi::Caps(g_fog_text), title = SoulsUi::Caps(I18n::T("Cadena de bots"));
+			DsNiebla::Title(dl, SoulsUi::TitleFor(head), SoulsUi::TitleFor(title), width, std::round(height * 0.45f), unit, g_fog * (1.0f - open), tm,
+			                std::chrono::duration<float>(now - g_fog_at).count(), head, title, SoulsUi::Script(head) == 0);
+		}
+	}
+	if (!g_active.load()) return;
+	// the counter, small, top right
+	const float  w = std::round(300 * unit), h = std::round(112 * unit);
+	const ImVec2 p0 {width - 40 * unit - w, 36 * unit}, p1 {p0.x + w, p0.y + h};
+	SoulsUi::Panel(dl, p0, p1, unit * 0.7f, 0.9f, tm);
+	const std::string hd = SoulsUi::Caps(I18n::T("Cadena de bots"));
+	SoulsUi::Heading(dl, SoulsUi::TitleFor(hd), std::round(16 * unit), {p0.x + 14 * unit, p0.y + 10 * unit}, hd, 1.0f, std::round(16 * unit * 0.1f));
+	const float glow = std::exp(-std::chrono::duration<float>(now - g_win_at).count() * 1.2f);
+	Pvp::Glow(dl, f, std::round(19 * unit), {p0.x + 14 * unit, p0.y + 36 * unit},
+	          std::string(I18n::T("Victorias: ")) + std::to_string(g_n) + "   " + I18n::T("mejor: ") + std::to_string(g_best), g_win_at.time_since_epoch().count() ? glow : 0.0f, 1.0f);
+	const Item        nx = ItemFor(g_n + 1);
+	const std::string nt = std::string(I18n::T("Siguiente: ")) + std::to_string(Souls(g_n + 1)) + " " + I18n::T("almas") + " + " + I18n::T(nx.text);
+	SoulsUi::Ink(dl, SoulsUi::TextFor(nt), std::round(14 * unit), {p0.x + 14 * unit, p0.y + 64 * unit}, DsStyle::C(DsStyle::kBoneDim, 1), nt, w - 28 * unit);
+	// the confirmation
+	if (g_confirm) {
+		const float since = std::chrono::duration<float>(now - g_confirm_at).count();
+		const float a     = SoulsUi::Smooth(0.0f, 0.25f, since);
+		DsStyle::Vignette(dl, {0, 0}, {width, height}, a * 0.45f);
+		const float  cw = std::round(640 * unit), ch = std::round(190 * unit);
+		const ImVec2 c0 {std::round(width * 0.5f - cw * 0.5f), std::round(height * 0.42f - ch * 0.5f)}, c1 {c0.x + cw, c0.y + ch};
+		SoulsUi::Panel(dl, c0, c1, unit, a, tm, since);
+		const std::string q  = SoulsUi::Caps(I18n::T("¿Abandonar la cadena?"));
+		ImFont*           qf = SoulsUi::TitleFor(q);
+		const float       qs = std::round(26 * unit), qtr = std::round(qs * 0.08f);
+		const float       qw = SoulsUi::Heading(nullptr, qf, qs, {0, 0}, q, 1, qtr);
+		SoulsUi::Heading(dl, qf, qs, {std::round(c0.x + (cw - qw) * 0.5f), c0.y + 32 * unit}, q, a, qtr);
+		const char* opt[2] = {I18n::T("Sí"), I18n::T("No")};
+		for (int k = 0; k < 2; k++) {
+			const bool   sel = (k == 0) == (g_confirm_yes == 1);
+			const float  bw = std::round(150 * unit), bh = std::round(44 * unit);
+			const float  bx = std::round(width * 0.5f + (k == 0 ? -bw - 20 * unit : 20 * unit));
+			const ImVec2 b0 {bx, c1.y - bh - 26 * unit}, b1 {bx + bw, c1.y - 26 * unit};
+			DsStyle::CandlePlate(dl, b0, b1, sel ? 1.0f : 0.0f, sel ? 1.0f : 0.15f, a, tm, unit);
+			const ImVec2 oz = f->CalcTextSizeA(std::round(22 * unit), FLT_MAX, 0, opt[k]);
+			SoulsUi::Ink(dl, f, std::round(22 * unit), {std::round(b0.x + (bw - oz.x) * 0.5f), std::round(b0.y + (bh - oz.y) * 0.5f)},
+			             sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * 0.75f), opt[k]);
+		}
+	}
+}
+} // namespace Cadena

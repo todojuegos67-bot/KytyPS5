@@ -523,7 +523,8 @@ void Set(const std::string& p) {
 namespace VozUi { void OnEvent(const SDL_Event& e, bool menu_open); } // (voz1) ds-voz-ui.inc: (voz2) V / mic button toggle my microphone (never takes the event)
 namespace BossRush { bool OnEvent(const SDL_Event& e); bool Visible(); bool Active(); bool Enabled(); } // (bossrush1) ds-bossrush.inc, KYTY_BOSSRUSH
 namespace Nivel { void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit, float hx, float hy); float HeaderWidth(ImFont* f, float unit); } // (ranking1) ds-nivel.inc
-namespace Crono { bool OnEvent(const SDL_Event& e); bool Visible(); } // (crono1) ds-crono.inc
+namespace Crono { bool OnEvent(const SDL_Event& e); bool Visible(); }
+namespace Cadena { bool OnEvent(const SDL_Event& e); bool Visible(); } // (cadena1) ds-cadena.inc // (crono1) ds-crono.inc
 namespace Pvp { bool Showing(); }                                     // (pvp1) ds-pvp.inc
 bool OnEvent(const SDL_Event& e) {
 	VozUi::OnEvent(e, g_open.load()); // (voz1) first: a key / button release is never missed (nothing is taken)
@@ -542,6 +543,7 @@ bool OnEvent(const SDL_Event& e) {
 		}
 	}
 	if (MenuNativo::OnEvent(e)) return true; // (menu-nativo) F4 / L3 over the game's menu, and the panel's keys
+	if (!g_open.load() && Cadena::OnEvent(e)) return true; // (cadena1) F6 while the chain runs
 	if (!g_open.load() && Crono::OnEvent(e)) return true; // (crono1) F6: the CONTRARRELOJ
 	if (!g_open.load() && BossRush::OnEvent(e)) return true; // (bossrush1) its panel (F3 offline; B / Square from the F3 list)
 	if (!g_open.load() && Invocar::OnEvent(e)) return true; // (invocar1) F3 list / the Sí-No notice (only with KYTY_INVOCAR=1)
@@ -7824,7 +7826,7 @@ bool WantsOverlay() {
 	       Invocar::Visible() ||    // (invocar1) the F3 list or the Sí/No notice (KYTY_INVOCAR=1)
 	       VozUi::Wanted() ||      // (voz1) who is speaking; (voz2) the mic icon while there is a session with voice
 	       BossRush::Visible() ||   // (bossrush1) its panel / the leaving card / its notices
-	       Crono::Visible() || Pvp::Showing(); // (crono1) the CONTRARRELOJ; (pvp2) the prize cards (also without KYTY_INVOCAR)
+	       Crono::Visible() || Pvp::Showing() || Cadena::Visible(); // (crono1) the CONTRARRELOJ; (pvp2) the prize cards (also without KYTY_INVOCAR)
 }
 
 // (port34) F2 > Ver trofeos: every trophy of the game, as the PS5's trophy page. Drawn with draw lists in one window of
@@ -11167,6 +11169,7 @@ namespace VozUi { void ToggleMic(); bool ToggleMute(const std::string& name); co
 #include "port/ds-bossrush.inc" // (bossrush1) KYTY_BOSSRUSH: Boss Rush (off by default)
 #include "port/ds-esqueletos.inc" // (rando-esqueletos) the 4-1 skeletons woken in other maps
 #include "port/ds-pvp.inc"      // (pvp1) F3 > Sala PVP: the host against everybody (after ds-bossrush: its warp)
+#include "port/ds-cadena.inc"   // (cadena1) the bots' chain (after ds-pvp: its bot, queue and cards)
 #include "port/ds-crono.inc"    // (crono1) F6: CONTRARRELOJ 20:00 (after ds-pvp: its prize queue and cards)
 
 namespace Multiplayer {
@@ -12174,6 +12177,7 @@ void DrawInGame(float width, float height) {
 	if (!BossRush::Active()) Nivel::Tick(); // (nivel1) every frame: the kills of this player (online only); (bossrush1) not in a Boss Rush
 	BossRush::Tick(); // (bossrush1) 4 times a second, only with KYTY_BOSSRUSH
 	Crono::Tick();    // (crono1) only while a CONTRARRELOJ runs
+	Cadena::Tick();   // (cadena1) only while the bots' chain runs
 	Esqueletos::Tick(); // (rando-esqueletos) with the randomizer: the 4-1 skeletons placed elsewhere rise
 	if (!g_open.load()) Invocar::Draw(width, height); // (invocar1) KYTY_INVOCAR=1
 	if (!g_open.load()) Regalo::Draw(width, height);  // (regalo1) a gift / souls notice
@@ -12181,6 +12185,7 @@ void DrawInGame(float width, float height) {
 	if (!g_open.load()) BossRush::Draw(width, height); // (bossrush1)
 	if (!g_open.load() && !Invocar::Enabled()) Pvp::Draw(width, height); // (crono1) the prize cards without the online list
 	if (!g_open.load()) Crono::Draw(width, height); // (crono1)
+	if (!g_open.load()) Cadena::Draw(width, height); // (cadena1)
 	if (!g_open.load() && !Resume::SaveAndQuitActive() && MenuNativo::Visible()) { // (menu-nativo)
 		MenuNativo::Draw(width, height);
 		return;
