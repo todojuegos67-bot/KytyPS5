@@ -102,6 +102,12 @@ struct InvokeState {
 	std::vector<std::string> gifts_given;       // (regalo1) the unique items already given ("W20200", ...)
 	long long        gifts_upto = -1;           // (regalo2) the points already rewarded by the server ("hasta"; -1: old server)
 	std::string      gift_answer;               // (regalo2) op "regalo": "dado" / "repetido" ("" : old server)
+	struct PeerPing {                           // (ping1) "ping": a listed player's RTT to the relay (its own measure)
+		std::string account;
+		int         ms = -1, jitter = -1, loss = -1;
+		bool        session = false; // JOINED with me in the same game session
+	};
+	std::map<std::string, PeerPing> pings;      // name -> (empty: an old server, or nobody with a new client)
 };
 // (ranking1) The online level's ranking for the launcher (POST /kyty/ranking, read only): the top 5 and my place.
 struct RankingEntry {

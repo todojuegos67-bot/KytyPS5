@@ -22,6 +22,7 @@
 #include "port/ds-bossrush-ui.h" // (bossrush-ui) the Boss Rush panel's cinematic list
 #include "port/ds-online.h" // (online5) Multijugador
 #include "port/ds-voz.h"    // (voz1) chat de voz de la sesion (ds-voz-ui.inc)
+#include "port/ds-ping.h"   // (ping1) el ping de cada jugador de la lista F3 (ds-invocar.inc)
 
 #include "local/perf-overlay.h"
 #include "local/local-platform.h"
