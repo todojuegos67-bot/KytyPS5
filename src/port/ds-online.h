@@ -127,14 +127,14 @@ struct InvokeState {
 		bool        mine = false;   // I am in one
 		std::string host, zone;
 		bool        i_host = false, open = false, running = false;
-		int         area = 0, sect = 0, spawn = 0, left = 0, alive = 0, total = 0, max = 6, kills = 0, qty = 1;
+		int         area = 0, sect = 0, spawn = 0, left = 0, alive = 0, total = 0, max = 6, kills = 0, qty = 1, streak = 0, best = 0;
 		std::string item;
 		std::vector<std::string> bring; // host: red accountIds to touch
 		bool        result = false;     // a round ended (once)
 		std::string res_zone, res_why;
 		struct Row {
 			std::string name, item;
-			int         kills = 0, souls = 0, item_id = 0, qty = 0;
+			int         kills = 0, souls = 0, item_id = 0, qty = 0, best = 0;
 			bool        winner = false, host = false;
 		};
 		std::vector<Row> ranking;
