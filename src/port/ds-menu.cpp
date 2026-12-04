@@ -5626,6 +5626,7 @@ namespace TrophyPage {
 std::string DateText(int64_t t); // ("Obtenido el 18/11/2026 20:43", below)
 } // namespace TrophyPage
 
+namespace Crono { void Medal(ImDrawList* dl, ImVec2 c, float r, int medal, float spin, float glow); } // (crono2) ds-crono.inc
 namespace LauncherTrophy {
 
 struct Row {
@@ -6725,6 +6726,99 @@ void DrawRandomizer(float width, float height) {
 	}
 	ImGui::End();
 }
+
+// (crono2) MODO CONTRARRELOJ (20:00), a card over RANDOMIZER while the randomizer is on: a click marks it (settings.ini
+// "contrarreloj"; the game then starts it by itself once the world has loaded: KYTY_CONTRARRELOJ=1, ds-crono.inc). On its
+// right the best score and the bronze / silver / gold medals won, read from _SaveData/contrarreloj.json (written by the
+// game at each run's end), drawn as the run's own medals (Crono::Medal).
+void DrawContrarreloj(float width, float height) {
+	if (!g_saved.randomizer) return;
+	ImFont*     cinzel = g_font_display != nullptr ? g_font_display : ImGui::GetFont();
+	const float th = Px(60), ch = Px(46);
+	float       tx, tw;
+	TileRect(3, tx, tw);
+	const float ty = std::round(height - U(34) - th - Px(10) - ch);
+	static int  best = -1, n[4] {};
+	static double read_at = -100.0;
+	if (ImGui::GetTime() - read_at > 3.0) { // the file, every 3 s (a run ended in another launch)
+		read_at = ImGui::GetTime();
+		best    = -1;
+		std::memset(n, 0, sizeof(n));
+		std::error_code ec;
+		const auto      path = std::filesystem::current_path(ec) / "_SaveData" / "contrarreloj.json";
+		if (FILE* f = std::fopen(path.string().c_str(), "rb")) {
+			char buf[256] {};
+			std::fread(buf, 1, sizeof(buf) - 1, f);
+			std::fclose(f);
+			if (std::sscanf(buf, "{\"mejor\":%d,\"bronce\":%d,\"plata\":%d,\"oro\":%d", &best, &n[1], &n[2], &n[3]) != 4) best = -1;
+		}
+	}
+	ImGui::SetNextWindowPos({tx, ty});
+	ImGui::SetNextWindowSize({tw, ch});
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
+	ImGui::Begin("##crono-tab", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove |
+	                                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing);
+	ImGui::PopStyleVar();
+	ImGui::SetCursorScreenPos({tx, ty});
+	const bool clicked = ImGui::InvisibleButton("##crono-tab-button", {tw, ch}, ImGuiButtonFlags_EnableNav | ImGuiButtonFlags_MouseButtonLeft);
+	const bool hov     = ImGui::IsItemHovered();
+	if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+	const bool  on  = g_saved.contrarreloj;
+	const float hot = Anim::Hot(ImGui::GetItemID(), hov || ImGui::IsItemFocused() || on);
+	Tip("Modo Contrarreloj (20:00): al entrar en la partida empieza solo. 4 fases de 5 minutos por la niebla a zonas al azar, puntos por "
+	    "enemigo, medallones de bronce (500), plata (1200) y oro (2500) y premios cada 10 bajas. En el juego, F6 dos veces tambi\xC3\xA9n lo empieza.");
+	if (clicked) {
+		Settings on_disk;
+		if (!LoadSettings(g_rt.ini_path, &on_disk)) on_disk = g_saved;
+		for (Settings* s: {&on_disk, &g_saved, &g_edit}) s->contrarreloj = !on;
+		(void)SaveSettings(g_rt.ini_path, on_disk);
+		std::printf("[port] contrarreloj=%d\n", on ? 0 : 1);
+	}
+	auto*        dl = ImGui::GetWindowDrawList();
+	const ImVec2 a {tx, ty}, b {tx + tw, ty + ch};
+	const float  rr = Px(6);
+	dl->PushClipRect({0, 0}, {width, height}, false);
+	for (int k = 1; k <= 3; k++) {
+		const float g = static_cast<float>(k) * U(2.5f);
+		dl->AddRect({a.x - g, a.y - g}, {b.x + g, b.y + g}, IM_COL32(230, 180, 90, static_cast<int>(30.0f / k * hot)), rr + g, 0, U(2));
+	}
+	dl->PopClipRect();
+	dl->AddRectFilled(a, b, IM_COL32(9, 9, 11, 228), rr);
+	dl->AddRectFilledMultiColor({a.x + rr * 0.5f, a.y + 1}, {b.x - rr * 0.5f, a.y + ch * 0.55f}, Ca(90, 60, 30, 0.30f + 0.25f * hot), Ca(90, 60, 30, 0.10f),
+	                            Ca(90, 60, 30, 0.0f), Ca(90, 60, 30, 0.0f));
+	dl->AddRect(a, b, Ca(204, 176, 122, 0.45f + 0.45f * hot), rr, 0, std::max(1.0f, U(1.25f)));
+	// an hourglass in a gold ring, left
+	const float  mr = std::round(ch * 0.32f);
+	const ImVec2 mc {std::round(a.x + Px(10) + mr), std::round(a.y + ch * 0.5f)};
+	dl->AddCircleFilled(mc, mr, IM_COL32(20, 19, 23, 255), 32);
+	dl->AddCircle(mc, mr * 0.92f, Ca(200, 150, 70, 0.75f + 0.25f * hot), 32, std::max(1.5f, U(2.0f)));
+	const float hw = mr * 0.42f, hh = mr * 0.55f;
+	dl->AddTriangleFilled({mc.x - hw, mc.y - hh}, {mc.x + hw, mc.y - hh}, {mc.x, mc.y}, IM_COL32(210, 170, 90, 230));
+	dl->AddTriangle({mc.x - hw, mc.y + hh}, {mc.x + hw, mc.y + hh}, {mc.x, mc.y}, IM_COL32(210, 170, 90, 230), std::max(1.0f, U(1.4f)));
+	const float sand = std::fmod(static_cast<float>(ImGui::GetTime()) * 0.25f, 1.0f);
+	dl->AddTriangleFilled({mc.x - hw * sand, mc.y + hh - (hh * sand)}, {mc.x + hw * sand, mc.y + hh - (hh * sand)}, {mc.x, mc.y + hh}, IM_COL32(236, 214, 160, 200));
+	const float lx = mc.x + mr + Px(8);
+	Spaced(dl, cinzel, Px(16), {lx, a.y + Px(5)}, Ca(222, 196, 140, 0.85f + 0.15f * hot), I18n::T("CONTRARRELOJ 20:00"), U(1.5f));
+	Spaced(dl, cinzel, Px(13), {lx, a.y + Px(25)}, on ? IM_COL32(236, 214, 190, 240) : IM_COL32(160, 160, 170, 220), I18n::T(on ? "Activado: empieza al entrar" : "Desactivado"), 0.0f);
+	// the record, right: best score and the three medals with their counts
+	float x = b.x - Px(10);
+	for (int m = 3; m >= 1; m--) {
+		const std::string c = std::to_string(n[m]);
+		const float       cw = Spaced(nullptr, cinzel, Px(14), {0, 0}, 0, c.c_str(), 0.0f);
+		x -= cw;
+		Spaced(dl, cinzel, Px(14), {x, a.y + ch * 0.5f - Px(8)}, n[m] > 0 ? IM_COL32(236, 214, 190, 240) : IM_COL32(120, 120, 128, 200), c.c_str(), 0.0f);
+		x -= Px(4) + Px(10);
+		Crono::Medal(dl, {x, a.y + ch * 0.5f}, Px(10), n[m] > 0 ? m : 0, 0.0f, 0.3f * hot);
+		x -= Px(10) + Px(8);
+	}
+	if (best >= 0) {
+		char bt[48];
+		std::snprintf(bt, sizeof(bt), "%s %d", I18n::T("R\xC3\xA9" "cord"), best);
+		const float bw = Spaced(nullptr, cinzel, Px(13), {0, 0}, 0, bt, 0.0f);
+		if (x - bw > lx + Px(150)) Spaced(dl, cinzel, Px(13), {x - bw, a.y + ch * 0.5f - Px(7)}, IM_COL32(214, 204, 180, 230), bt, 0.0f);
+	}
+	ImGui::End();
+}
 } // namespace LauncherTrophy
 
 // (ds-pc-port11) Text with a dark outline (shadow) for the shaders' panel: legible over the panel and over the gold bar.
@@ -7629,6 +7723,7 @@ void DrawLauncher(float width, float height) {
 	LauncherTrophy::DrawOnline(width, height); // (online12) ONLINE beside TROFEOS
 	LauncherTrophy::DrawNoCheats(width, height); // (cleanbtn) SIN TRUCOS beside ONLINE: toggles g_saved.no_cheats
 	LauncherTrophy::DrawRandomizer(width, height); // (rando20) back in the launcher, off by default
+	LauncherTrophy::DrawContrarreloj(width, height); // (crono2) over RANDOMIZER while it is on
 
 	// (ds-pc-port17) The installed version, always visible (bottom left), and the startup update notice.
 	{
