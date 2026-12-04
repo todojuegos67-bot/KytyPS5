@@ -1086,7 +1086,7 @@ void FaceWrite(float face, bool turn, FaceOut* out, const float* at = nullptr) {
 	if (turn && body != 0 && Gr(ctrl + 0xfc, &pending, 1) && pending != 0) out->busy = 1; // (brespalda) the game's own warp first
 	else if (turn && body != 0 && Libs::LibKernel::Memory::NativeGuardedRead(ang, reinterpret_cast<const void*>(body + 0x10), 16) &&
 	         Libs::LibKernel::Memory::NativeGuardedRead(pos, reinterpret_cast<const void*>(body + 0x20), 16) &&
-	         (std::fabs(WrapPi(BodyYaw(face) - ang[1])) > 0.10f || at != nullptr)) {
+	         (std::fabs(WrapPi(BodyYaw(face) - ang[1])) > 0.349f || at != nullptr)) { // (brquieto) already facing it within 20 deg (the game's walk leaves him so): no turn written at all
 		if (at != nullptr) std::memcpy(pos, at, 3 * sizeof(float));
 		if (!WarpForEvent(ctrl, pos, BodyYaw(face))) { // (fallback: the same fields by hand)
 			ang[0] = 0, ang[1] = BodyYaw(face), ang[2] = 0, ang[3] = 0;
