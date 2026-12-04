@@ -482,6 +482,32 @@ void Draw(float width, float height) {
 						std::printf("[pvp-bot] Warp_forEvent 0x38ad10 del juego: %s\n", ok ? "llamado" : "NO (bytes distintos)");
 						std::fflush(stdout);
 					});
+					// (pvp-bots6) then what the 1-1 script's "ValidBackRead" and a living black phantom have, with the game's own
+					// functions by her entity 231. Ghidra (FUN_002455c0: each CALL [RAX+0x58] has RSI = the descriptor, RDX = the
+					// name; the descriptor's function is stored BEFORE the call): SetDisable desc 0x27b4938 -> 0x219240 ->
+					// FUN_00202070(man, id, b); SetDisableBackread_forEvent desc 0x27b58e0 -> 0x21bb90 -> FUN_00207870(man, id, b);
+					// SetDrawEnable desc 0x27b37f8 -> 0x216080 -> FUN_001f8b60 ("DsEventManImp::SetDrawEnable(const dl_int32,
+					// const dl_bool)", its own log string); SetColiEnable desc 0x27b3840 -> 0x216100 -> FUN_001f9490;
+					// EnableLogic desc 0x27b3b88 -> 0x216bf0 -> FUN_001fa530(man, id, on). man = *(0x27b27a0) (the event man).
+					Inv::Post([] {
+						using F = uint64_t(KYTY_SYSV_ABI*)(uint64_t man, int id, int b);
+						constexpr uint64_t E   = BossRush::kEb;
+						const uint64_t     man = BossRush::Rd64(E + 0x27b27a0);
+						if (man == 0) return;
+						const struct {
+							uint64_t    fn;
+							int         b;
+							const char* name;
+						} calls[] = {{0x202070, 0, "SetDisable(231,false)"}, {0x207870, 0, "SetDisableBackread_forEvent(231,false)"},
+						             {0x1f8b60, 1, "SetDrawEnable(231,true)"}, {0x1f9490, 1, "SetColiEnable(231,true)"}, {0x1fa530, 1, "EnableLogic(231,true)"}};
+						for (const auto& cl: calls) {
+							reinterpret_cast<F>(E + cl.fn)(man, 231, cl.b);
+							const uint64_t c = BossRush::ChrByEntity(231);
+							std::printf("[pvp-bot] %s (0x%llx): chr %s, flags +0x57e 0x%08x, vida %d\n", cl.name, static_cast<unsigned long long>(cl.fn), c ? "presente" : "NO",
+							            c ? static_cast<uint32_t>(BossRush::Rd32s(c + 0x57e)) : 0u, c ? BossRush::Rd32s(c + 0x710) : -1);
+						}
+						std::fflush(stdout);
+					});
 					std::printf("[pvp-bot] %s lejos del sitio: peticion de warp del juego a 14.5 21.2 -155.0 mirando hacia ti (intento %d/3)\n", name.c_str(), warps);
 				}
 				std::fflush(stdout);
