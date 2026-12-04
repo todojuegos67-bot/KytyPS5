@@ -270,7 +270,8 @@ void OnState(const PS& in, const std::string& me) {
 
 bool Showing() {
 	std::lock_guard lock(m);
-	return (g_st.mine && (g_st.running || g_st.i_host)) || !g_results.empty() || g_hud_on || !g_cards.empty() || g_card_on;
+	static const bool bots = [] { const char* v = std::getenv("KYTY_PVP_BOTS"); return v != nullptr && v[0] == '1'; }(); // (pvp-bots1) its bar
+	return (g_st.mine && (g_st.running || g_st.i_host)) || !g_results.empty() || g_hud_on || !g_cards.empty() || g_card_on || (bots && BossRush::ChrByEntity(1231) != 0);
 }
 
 // A number with a soft glow (the prize when it grows).
@@ -415,6 +416,38 @@ void Draw(float width, float height) {
 			dl->AddRect({p0.x - 2 * unit, p0.y - 2 * unit}, {p1.x + 2 * unit, p1.y + 2 * unit}, DsStyle::C(DsStyle::kGold, 0.55f), 0, 0, std::max(1.0f, unit));
 			y += 34 * unit;
 			k++;
+		}
+	}
+	// ---- (pvp-bots1) KYTY_PVP_BOTS=1: the bot's bar (local/pvp-bots.h: entity 1231 in 1-1), its random name, while it
+	// lives near: FUN_00350930's entity table (BossRush::ChrByEntity), HP chr+0x710 / max chr+0x718.
+	static const bool bots = [] { const char* v = std::getenv("KYTY_PVP_BOTS"); return v != nullptr && v[0] == '1'; }();
+	if (bots) {
+		static std::string name;
+		static int         last_hp = -1;
+		const uint64_t     c       = BossRush::ChrByEntity(1231);
+		const int          hp = c ? BossRush::Rd32s(c + 0x710) : -1, mx = c ? BossRush::Rd32s(c + 0x718) : 0;
+		if (c != 0 && name.empty()) {
+			static const char* kN[] = {"Garl el Errante", "Yuria de las Sombras", "Ostrava el Negro", "Selen la Fria", "Doran Sin Luz", "Mira la Cenicienta",
+			                           "Biorr el Hueco", "Ainsel la Tenue", "Vane el Roto", "Lys de Latria"};
+			name = kN[std::random_device {}() % 10];
+			std::printf("[pvp-bot] en el juego: %s (entidad 1231), vida %d/%d\n", name.c_str(), hp, mx);
+			std::fflush(stdout);
+		}
+		if (c != 0 && hp != last_hp && (hp == 0 || last_hp == -1)) {
+			if (hp == 0) std::printf("[pvp-bot] %s ha caido\n", name.c_str()), std::fflush(stdout);
+			last_hp = hp;
+		}
+		if (c != 0 && mx > 0 && mx < 100000 && hp > 0) {
+			const float bw = std::round(560 * unit), bh = std::round(11 * unit);
+			const ImVec2 p0 {std::round(width * 0.5f - bw * 0.5f), std::round(height * 0.86f)}, p1 {p0.x + bw, p0.y + bh};
+			static float lag = 1.0f;
+			const float  fr  = std::clamp(static_cast<float>(hp) / static_cast<float>(mx), 0.0f, 1.0f);
+			lag              = lag < fr ? fr : std::max(fr, lag - 0.4f * ImGui::GetIO().DeltaTime);
+			SoulsUi::Ink(dl, SoulsUi::TextFor(name), std::round(20 * unit), {p0.x, p0.y - 26 * unit}, DsStyle::C(DsStyle::kBone, 0.95f), name);
+			dl->AddRectFilled({p0.x - 2 * unit, p0.y - 2 * unit}, {p1.x + 2 * unit, p1.y + 2 * unit}, IM_COL32(0, 0, 0, 200));
+			dl->AddRectFilled(p0, {p0.x + bw * lag, p1.y}, DsStyle::C({230, 200, 150}, 0.75f));
+			dl->AddRectFilledMultiColor(p0, {p0.x + bw * fr, p1.y}, DsStyle::C(SoulsUi::kBloodHi, 1), DsStyle::C(SoulsUi::kBloodHi, 1), DsStyle::C(SoulsUi::kBlood, 1), DsStyle::C(SoulsUi::kBlood, 1));
+			dl->AddRect({p0.x - 2 * unit, p0.y - 2 * unit}, {p1.x + 2 * unit, p1.y + 2 * unit}, DsStyle::C(DsStyle::kGold, 0.6f), 0, 0, std::max(1.0f, unit));
 		}
 	}
 	// ---- the final screen: everybody of the sala, the same result (the server's)

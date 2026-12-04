@@ -19,6 +19,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "local/f0-measure.h" // (esperas, KYTY_ESPERAS: the game thread's file calls)
 #include "local/rando-msb.h" // (randomizer)
+#include "local/pvp-bots.h"  // (pvp-bots1) KYTY_PVP_BOTS=1
 #include "local/niebla-multi.h" // (niebla1) the host-only light fogs, passable online with the F3 summons
 #include "local/menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1: the port's rows in the game's Options
 #include "local/golpes.h"    // (golpes) KYTY_TECHO=1
@@ -752,12 +753,14 @@ static void RandomizeMsbRead(const std::filesystem::path& name, int64_t offset, 
 		const auto t = Common::PathToString(name);
 		RandoMsb::TraceChunk(t, offset, got, got, RandoMsb::CrossOn() && !RandoMsb::RedirectRead(t).empty());
 	}
-	if (offset != 0 || got < 0x40 || !RandoMsb::Enabled()) return;
+	if (offset != 0 || got < 0x40 || !(RandoMsb::Enabled() || PvpBots::On())) return; // (pvp-bots1)
 	const auto text = Common::PathToString(name);
 	if (!RandoMsb::IsMsbPath(text)) return;
 	std::vector<uint8_t> copy(got);
 	std::memcpy(copy.data(), buf, got);
-	if (!RandoMsb::Shuffle(text, copy)) return;
+	const bool shuffled = RandoMsb::Enabled() && RandoMsb::Shuffle(text, copy);
+	const bool bot      = PvpBots::Apply(text, copy); // (pvp-bots1) the 1-1 bot (only with KYTY_PVP_BOTS=1)
+	if (!shuffled && !bot) return;
 	const auto destination = reinterpret_cast<uint64_t>(buf);
 	Memory::InvalidateMemoryForWrite(destination, got);
 	std::memcpy(buf, copy.data(), got);
