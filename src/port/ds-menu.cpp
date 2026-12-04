@@ -506,6 +506,20 @@ bool PadCaptureFeed(const SDL_Event& e) {
 // Window thread, before the game's handling: true when the event is the menu's.
 namespace MenuNativo { bool OnEvent(const SDL_Event& e); } // (menu-nativo) ds-menu-nativo.inc
 namespace Invocar { bool OnEvent(const SDL_Event& e); } // (invocar1) ds-invocar.inc, KYTY_INVOCAR=1
+// (cuenta-clave) The account's password after a change the server accepted while the game runs (Multiplayer::SetAccount):
+// the chat, the online level and the F3 list use it from their next call (they started with the old one).
+namespace OnlinePass {
+std::mutex  m;
+std::string now;
+std::string Get(const std::string& start) {
+	std::lock_guard lock(m);
+	return now.empty() ? start : now;
+}
+void Set(const std::string& p) {
+	std::lock_guard lock(m);
+	now = p;
+}
+} // namespace OnlinePass
 namespace VozUi { void OnEvent(const SDL_Event& e, bool menu_open); } // (voz1) ds-voz-ui.inc: (voz2) V / mic button toggle my microphone (never takes the event)
 namespace BossRush { bool OnEvent(const SDL_Event& e); bool Visible(); bool Active(); bool Enabled(); } // (bossrush1) ds-bossrush.inc, KYTY_BOSSRUSH
 namespace Nivel { void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, float y, float unit, float hx, float hy); float HeaderWidth(ImFont* f, float unit); } // (ranking1) ds-nivel.inc
@@ -10719,7 +10733,7 @@ void Start() {
 			std::vector<On::ChatMessage> in;
 			std::vector<std::string>     on;
 			std::string                  err;
-			const bool                   ok = On::Chat(host, name, pass, to, text, &in, &on, &err);
+			const bool                   ok = On::Chat(host, name, OnlinePass::Get(pass), to, text, &in, &on, &err);
 			bool                         more = false;
 			{
 				std::lock_guard lock(g_cm);
@@ -11006,34 +11020,40 @@ void FindIps() {
 		Bump();
 	}).detach();
 }
-void Save(bool on) {
+void Save(bool on) { // (cuenta-clave) the switch and the server only: the account is saved by Guardar, checked with the server
 	Settings on_disk;
 	if (!LoadSettings(g_rt.ini_path, &on_disk)) on_disk = g_saved;
 	for (Settings* s: {&on_disk, &g_saved, &g_edit}) {
-		s->multiplayer     = on;
-		s->online_server   = Host();
-		s->online_name     = g_name;
-		s->online_password = g_pass;
+		s->multiplayer   = on;
+		s->online_server = Host();
 	}
 	(void)SaveSettings(g_rt.ini_path, on_disk);
 }
 
-// (cuenta-auto) The own online account, asked once at JUGAR. Without an account (multijugador_cuenta or _clave empty)
-// JUGAR opens "Nombre de usuario:" first and does not pass until a valid name is written: the account is registered with
-// that name and a strong random password (settings.ini, as "Crear cuenta" saves them; changeable in the launcher). Taken
-// name: the box asks for another. Server down: the name is kept (multijugador_cuenta_pendiente=1) and the account is
-// created in the background (worker thread, retries 15 s .. 5 min) when the server answers; then the online level
-// (ds-nivel.inc Enabled) and the ranking count it. Same /cuenta/registro as "Crear cuenta": no server change.
+// (cuenta-auto, cuenta-clave) The own online account. Only without an account in settings.ini (multijugador_cuenta or
+// _clave empty) JUGAR opens the box: name and password, both written by the player (never a random one). New name:
+// registered with that password. Name already on the server: its password logs in (that account is used), any other is
+// refused ("Ese nombre ya existe: escribe su contraseña o elige otro nombre"). Server down: kept as pending
+// (multijugador_cuenta_pendiente=1) with the player's password and registered in the background when the server answers;
+// if the name turns out to be someone else's there, nothing is renamed: the launcher warns (and JUGAR opens the box again)
+// until the right password or another name is written. The players with an account (also the old random passwords) are
+// never asked anything. Password change (the launcher's field + Guardar): /cuenta/cambiar with the saved password as the
+// current one; the server down: kept as multijugador_clave_nueva (the old one still logs in) and changed at the next
+// connection. settings.ini never holds a password the server does not have.
 namespace Acc {
 std::mutex        m;
 bool              ask_open = false;
 std::string       ask_msg;
-char              ask_name[17] = "";
+char              ask_name[17] = "", ask_pass[64] = "";
 std::atomic<bool> ask_busy {false};
 int               ask_code = 2; // the worker's answer (On::RegResult; 2: none waiting)
 std::string       ask_err, ask_try_name, ask_try_pass;
-std::atomic<bool> bg_started {false}, bg_have {false};
-std::string       bg_name, bg_pass; // created in the background: applied by the frame thread
+std::atomic<bool> bg_started {false}, chg_started {false}, save_busy {false};
+std::atomic<bool> bg_conflict {false}; // the pending account's name is someone else's (or refused): the box at JUGAR, the launcher's warning
+std::string       warn;                // the launcher's warning (under m)
+std::atomic<bool> apply_have {false};  // a worker wrote the account on disk: the frame thread copies it (AccountTick)
+std::string       apply_name, apply_pass, apply_new;
+bool              apply_pending = false;
 std::mutex        disk_m;
 }
 bool ValidName(const std::string& n) {
@@ -11042,35 +11062,62 @@ bool ValidName(const std::string& n) {
 		if (!(std::isalnum(static_cast<unsigned char>(c)) && static_cast<unsigned char>(c) < 0x80) && c != '_' && c != '-') return false;
 	return true;
 }
-std::string RandomPassword() {
-	static const char k[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-	std::random_device rd; // (Windows: the system's cryptographic generator)
-	std::string        p;
-	for (int i = 0; i < 20; i++) p += k[rd() % (sizeof(k) - 1)];
-	return p;
+bool ValidPass(const std::string& p) {
+	return !p.empty() && p.size() <= 63;
 }
-// The account into the three copies (disk, g_saved, g_edit) and the fields of the online card.
-void SetAccount(const std::string& name, const std::string& pass, bool pending) {
+void Warn(const std::string& s) {
+	std::lock_guard lock(Acc::m);
+	Acc::warn = s;
+}
+// The account into the three copies (g_saved, g_edit, the launcher's fields) and the running threads' password (frame thread).
+void SetAccount(const std::string& name, const std::string& pass, bool pending, const std::string& nueva = std::string()) {
 	for (Settings* s: {&g_saved, &g_edit}) {
-		s->online_name     = name;
-		s->online_password = pass;
-		s->online_pending  = pending;
+		s->online_name         = name;
+		s->online_password     = pass;
+		s->online_pending      = pending;
+		s->online_password_new = nueva;
 	}
+	OnlinePass::Set(pass);
 	if (g_inited) {
 		std::snprintf(g_name, sizeof(g_name), "%s", name.c_str());
-		std::snprintf(g_pass, sizeof(g_pass), "%s", pass.c_str());
+		std::snprintf(g_pass, sizeof(g_pass), "%s", (nueva.empty() ? pass : nueva).c_str());
 	}
 }
+// (worker threads) The account written to settings.ini, then handed to the frame thread. `expect`: only if the disk still
+// has that account name (the player did not write another meanwhile).
+void WriteAccount(const std::string& name, const std::string& pass, bool pending, const std::string& nueva, const std::string& expect) {
+	{
+		std::lock_guard disk(Acc::disk_m);
+		Settings on_disk;
+		if (LoadSettings(g_rt.ini_path, &on_disk)) {
+			if (on_disk.online_name != expect) return;
+			on_disk.online_name         = name;
+			on_disk.online_password     = pass;
+			on_disk.online_pending      = pending;
+			on_disk.online_password_new = nueva;
+			(void)SaveSettings(g_rt.ini_path, on_disk);
+		}
+	}
+	{
+		std::lock_guard lock(Acc::m);
+		Acc::apply_name = name, Acc::apply_pass = pass, Acc::apply_new = nueva, Acc::apply_pending = pending;
+		Acc::warn.clear();
+	}
+	Acc::bg_conflict = false;
+	Acc::apply_have  = true;
+	Bump();
+}
 bool NeedAccount() {
-	return g_edit.online_name.empty() || g_edit.online_password.empty();
+	return g_edit.online_name.empty() || g_edit.online_password.empty() || Acc::bg_conflict.load();
 }
 void OpenAccountDialog() {
 	std::lock_guard lock(Acc::m);
 	if (Acc::ask_open) return;
 	Acc::ask_open = true;
-	Acc::ask_msg.clear();
+	Acc::ask_msg  = Acc::bg_conflict.load() ? Acc::warn : std::string();
 	std::snprintf(Acc::ask_name, sizeof(Acc::ask_name), "%s", ValidName(g_edit.online_name) ? g_edit.online_name.c_str() : "");
-	std::printf("[cuenta] sin cuenta online: JUGAR pide el nombre de usuario\n");
+	Acc::ask_pass[0] = 0;
+	std::printf("[cuenta] %s: JUGAR pide nombre y contrasena\n", Acc::bg_conflict.load() ? "la cuenta pendiente no entra en el servidor" : "sin cuenta online");
 	std::fflush(stdout);
 }
 bool AccountDialogOpen() {
@@ -11093,16 +11140,19 @@ bool AccountDialog() {
 			lock.unlock();
 			if (code == On::kRegOk || code == On::kRegNoAnswer) {
 				SetAccount(name, pass, code == On::kRegNoAnswer);
-				if (code == On::kRegOk) std::printf("[cuenta] creada automaticamente: %s\n", name.c_str());
-				else std::printf("[cuenta] el servidor no responde: %s guardada, se crea en segundo plano al conectar\n", name.c_str());
+				Acc::bg_conflict = false;
+				Warn(std::string());
+				if (code == On::kRegOk) std::printf("[cuenta] cuenta online lista: %s (contrasena elegida por el jugador)\n", name.c_str());
+				else std::printf("[cuenta] el servidor no responde: %s guardada con su contrasena, se crea en segundo plano al conectar\n", name.c_str());
 				std::fflush(stdout);
 				lock.lock();
 				Acc::ask_open = false;
 				play          = true;
 			} else {
 				lock.lock();
-				Acc::ask_msg = code == On::kRegTaken ? I18n::T("Ese nombre ya existe, elige otro") : std::string(I18n::T("No se pudo crear la cuenta: ")) + err;
-				std::printf("[cuenta] %s: %s\n", name.c_str(), code == On::kRegTaken ? "ese nombre ya existe" : err.c_str());
+				Acc::ask_msg = code == On::kRegTaken ? I18n::T("Ese nombre ya existe: escribe su contraseña o elige otro nombre")
+				                                     : std::string(I18n::T("No se pudo crear la cuenta: ")) + err;
+				std::printf("[cuenta] %s: %s\n", name.c_str(), code == On::kRegTaken ? "ese nombre ya existe con otra contrasena" : err.c_str());
 				std::fflush(stdout);
 			}
 		}
@@ -11125,23 +11175,30 @@ bool AccountDialog() {
 		ImGui::PopFont();
 		ImGui::PushFont(g_font_semi, std::round(17 * u));
 		ImGui::PushTextWrapPos(0.0f);
-		ImGui::TextColored(kDim, "%s", I18n::T("Elige tu nombre para jugar online: con él sumas puntos y sales en la clasificación. La contraseña se crea sola y se guarda en este PC (puedes cambiarla en el lanzador)."));
+		ImGui::TextColored(kDim, "%s", I18n::T("Elige tu nombre y tu contraseña para jugar online: con ellos sumas puntos y sales en la clasificación. Si ya tienes cuenta, escribe su nombre y su contraseña. Se guardan en este PC (puedes cambiarlos en el lanzador)."));
 		ImGui::PopTextWrapPos();
 		ImGui::Spacing();
 		ImGui::TextColored(kGold, "%s", I18n::T("Nombre de usuario:"));
 		ImGui::SetNextItemWidth(-1.0f);
 		if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
 		ImGui::BeginDisabled(busy);
-		const bool enter = ImGui::InputText("##cuenta_nombre", Acc::ask_name, sizeof(Acc::ask_name),
-		                                    ImGuiInputTextFlags_CallbackCharFilter | ImGuiInputTextFlags_EnterReturnsTrue, NameFilter);
+		bool enter = ImGui::InputText("##cuenta_nombre", Acc::ask_name, sizeof(Acc::ask_name),
+		                              ImGuiInputTextFlags_CallbackCharFilter | ImGuiInputTextFlags_EnterReturnsTrue, NameFilter);
+		ImGui::TextColored(kGold, "%s", I18n::T("Contraseña:"));
+		ImGui::SetNextItemWidth(-1.0f);
+		enter |= ImGui::InputText("##cuenta_clave", Acc::ask_pass, sizeof(Acc::ask_pass), ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
 		ImGui::EndDisabled();
 		std::string msg;
 		{
 			std::lock_guard lock(Acc::m);
 			msg = Acc::ask_msg;
 		}
-		if (busy) ImGui::TextColored(kDim, "%s", I18n::T("Creando cuenta..."));
-		else if (!msg.empty()) ImGui::TextColored(kWarn, "%s", msg.c_str());
+		if (busy) ImGui::TextColored(kDim, "%s", I18n::T("Comprobando la cuenta..."));
+		else if (!msg.empty()) {
+			ImGui::PushTextWrapPos(0.0f);
+			ImGui::TextColored(kWarn, "%s", msg.c_str());
+			ImGui::PopTextWrapPos();
+		}
 		ImGui::Spacing();
 		const ImVec2 bs {std::round(240 * u), std::round(50 * u)};
 		ImGui::BeginDisabled(busy);
@@ -11151,23 +11208,26 @@ bool AccountDialog() {
 		ImGui::EndDisabled();
 		ImGui::PopFont();
 		if (accept && !busy) {
-			const std::string name = Acc::ask_name;
+			const std::string name = Acc::ask_name, pass = Acc::ask_pass;
 			if (!ValidName(name)) {
 				std::lock_guard lock(Acc::m);
 				Acc::ask_msg = I18n::T("Escribe un nombre (1-16 letras, números, _ o -)");
+			} else if (!ValidPass(pass)) {
+				std::lock_guard lock(Acc::m);
+				Acc::ask_msg = I18n::T("Escribe una contraseña");
 			} else {
 				Acc::ask_busy = true;
 				{
 					std::lock_guard lock(Acc::m);
 					Acc::ask_msg.clear();
 				}
-				std::thread([name] {
-					const std::string pass = RandomPassword();
+				std::thread([name, pass] {
 					// (online10) this PC's server or the public one. (online-def) None answering (probed in the background
-					// since the start / JUGAR): no 4 s register attempt, the name is kept and created later (pending).
+					// since the start / JUGAR): no 4 s register attempt, the account is kept and created later (pending).
 					const std::string host = On::ReachableServer(60);
 					std::string       err;
-					const auto        r = host.empty() ? On::kRegNoAnswer : On::RegisterAccount(host, name, pass, &err);
+					auto              r = host.empty() ? On::kRegNoAnswer : On::RegisterAccount(host, name, pass, &err);
+					if (r == On::kRegTaken && On::LoginAccount(host, name, pass, nullptr) == On::kRegOk) r = On::kRegOk; // its own password: that account
 					{
 						std::lock_guard lock(Acc::m);
 						Acc::ask_code     = r;
@@ -11193,68 +11253,138 @@ bool AccountDialog() {
 	ImGui::PopStyleColor(2);
 	return play;
 }
-// The pending account (server down at JUGAR): registered in the background, never on the frame thread. Taken name (not
-// ours: our password does not log in): a short suffix (-1234) and again. The disk updated here; the frame thread only
-// copies the strings (AccountTick).
-void AccountTick() {
-	if (Acc::bg_have.load(std::memory_order_relaxed)) {
-		std::string name, pass;
-		{
-			std::lock_guard lock(Acc::m);
-			name = Acc::bg_name, pass = Acc::bg_pass;
-			Acc::bg_have = false;
-		}
-		if (g_saved.online_password == pass) SetAccount(name, pass, false); // (unless the player changed it meanwhile)
-	}
-	if (Acc::bg_started.load(std::memory_order_relaxed) || !g_saved.online_pending || g_saved.online_name.empty() || g_saved.online_password.empty()) return;
-	if (Acc::bg_started.exchange(true)) return;
-	std::thread([first = g_saved.online_name, pass = g_saved.online_password] {
-		std::string name = first;
-		std::mt19937 rng(std::random_device {}());
-		for (int wait = 15, taken = 0;;) {
-			const std::string host = On::ServerHost();
+// (worker) settings.ini read again (the account the player has now, not the one this thread started with).
+bool DiskAccount(Settings* d) {
+	std::lock_guard disk(Acc::disk_m);
+	return LoadSettings(g_rt.ini_path, d);
+}
+// The pending account (server down at JUGAR), registered in the background with the player's password. Taken with another
+// password: never renamed, a warning in the launcher (the right password or another name, then Guardar).
+void PendingRegister() {
+	for (int wait = 15;;) {
+		Settings d;
+		if (DiskAccount(&d)) {
+			if (!d.online_pending || d.online_name.empty() || d.online_password.empty()) break;
+			const std::string name = d.online_name, pass = d.online_password, host = On::ServerHost();
 			std::string       err;
 			auto              r = On::RegisterAccount(host, name, pass, &err);
-			if (r == On::kRegTaken && On::CheckAccount(host, name, pass)) r = On::kRegOk; // already ours (an earlier reply lost)
+			if (r == On::kRegTaken && On::LoginAccount(host, name, pass, nullptr) == On::kRegOk) r = On::kRegOk; // already ours
 			if (r == On::kRegOk) {
-				{
-					std::lock_guard disk(Acc::disk_m);
-					Settings on_disk;
-					if (LoadSettings(g_rt.ini_path, &on_disk) && on_disk.online_password == pass) {
-						on_disk.online_name    = name;
-						on_disk.online_pending = false;
-						(void)SaveSettings(g_rt.ini_path, on_disk);
-					}
-				}
-				{
-					std::lock_guard lock(Acc::m);
-					Acc::bg_name = name, Acc::bg_pass = pass;
-				}
-				Acc::bg_have = true;
-				std::printf("[cuenta] creada automaticamente: %s\n", name.c_str());
+				WriteAccount(name, pass, false, std::string(), name);
+				std::printf("[cuenta] cuenta pendiente creada en el servidor: %s\n", name.c_str());
+				std::fflush(stdout);
+				break;
+			}
+			if (r == On::kRegTaken || r == On::kRegRefused) {
+				Warn(r == On::kRegTaken ? std::string(I18n::T("La cuenta ")) + name + I18n::T(" ya existe en el servidor con otra contraseña: escribe su contraseña o elige otro nombre y pulsa Guardar.")
+				                        : std::string(I18n::T("El servidor rechaza la cuenta ")) + name + ": " + err);
+				Acc::bg_conflict = true;
+				std::printf("[cuenta] la cuenta pendiente %s no entra: %s (el lanzador pide la contrasena correcta u otro nombre)\n", name.c_str(),
+				            r == On::kRegTaken ? "ese nombre ya existe con otra contrasena" : err.c_str());
 				std::fflush(stdout);
 				Bump();
-				return;
-			}
-			if (r == On::kRegTaken && ++taken <= 20) {
-				char sfx[8];
-				std::snprintf(sfx, sizeof(sfx), "-%04u", static_cast<unsigned>(rng() % 10000));
-				name = first.substr(0, 11) + sfx;
-				std::printf("[cuenta] %s ya existe en el servidor: se prueba %s\n", first.c_str(), name.c_str());
-				std::fflush(stdout);
-				continue;
-			}
-			if (r == On::kRegRefused) {
-				std::printf("[cuenta] el servidor rechaza la cuenta %s: %s (cambiala en el lanzador)\n", name.c_str(), err.c_str());
-				std::fflush(stdout);
-				return;
+				break;
 			}
 			std::printf("[cuenta] servidor sin respuesta: la cuenta %s se reintenta en %d s\n", name.c_str(), wait);
 			std::fflush(stdout);
-			std::this_thread::sleep_for(std::chrono::seconds(wait));
-			wait = std::min(wait * 2, 300);
 		}
-	}).detach();
+		std::this_thread::sleep_for(std::chrono::seconds(wait));
+		wait = std::min(wait * 2, 300);
+	}
+	Acc::bg_started = false;
+}
+// A new password written with the server down (multijugador_clave_nueva): /cuenta/cambiar with the saved one as the
+// current one when the server answers. Until then the old one logs in (settings.ini and the server agree).
+void PendingChange() {
+	for (int wait = 15;;) {
+		Settings d;
+		if (DiskAccount(&d)) {
+			if (d.online_pending || d.online_name.empty() || d.online_password.empty() || d.online_password_new.empty()) break;
+			const std::string name = d.online_name, pass = d.online_password, nueva = d.online_password_new, host = On::ServerHost();
+			std::string       err;
+			const auto        r = On::ChangePassword(host, name, pass, nueva, &err);
+			if (r == On::kChgOk || (r != On::kChgNoAnswer && On::LoginAccount(host, name, nueva, nullptr) == On::kRegOk)) { // (or an earlier reply lost)
+				WriteAccount(name, nueva, false, std::string(), name);
+				std::printf("[cuenta] contrasena nueva puesta en el servidor: cuenta %s\n", name.c_str());
+				std::fflush(stdout);
+				break;
+			}
+			if (r != On::kChgNoAnswer) { // the old one stays (the server's): the pending change dropped, a warning
+				WriteAccount(name, pass, false, std::string(), name);
+				Warn(r == On::kChgWrong ? std::string(I18n::T("El servidor no acepta la contraseña guardada de ")) + name +
+				                              I18n::T(": la nueva no se ha podido poner. Escribe la contraseña que tiene la cuenta y pulsa Guardar.")
+				                        : std::string(I18n::T("No se pudo cambiar la contraseña: ")) + err);
+				std::printf("[cuenta] cambio de contrasena pendiente de %s rechazado: %s\n", name.c_str(), err.c_str());
+				std::fflush(stdout);
+				break;
+			}
+			std::printf("[cuenta] servidor sin respuesta: el cambio de contrasena de %s se reintenta en %d s\n", name.c_str(), wait);
+			std::fflush(stdout);
+		}
+		std::this_thread::sleep_for(std::chrono::seconds(wait));
+		wait = std::min(wait * 2, 300);
+	}
+	Acc::chg_started = false;
+}
+// Every launcher / game frame: a worker's account copied (frame thread only), the pending work started on a worker.
+void AccountTick() {
+	if (Acc::apply_have.exchange(false)) {
+		std::string name, pass, nueva;
+		bool        pending;
+		{
+			std::lock_guard lock(Acc::m);
+			name = Acc::apply_name, pass = Acc::apply_pass, nueva = Acc::apply_new, pending = Acc::apply_pending;
+		}
+		SetAccount(name, pass, pending, nueva);
+	}
+	if (g_saved.online_name.empty() || g_saved.online_password.empty()) return;
+	if (g_saved.online_pending && !Acc::bg_conflict.load() && !Acc::bg_started.exchange(true)) std::thread(PendingRegister).detach();
+	if (!g_saved.online_pending && !g_saved.online_password_new.empty() && !Acc::chg_started.exchange(true)) std::thread(PendingChange).detach();
+}
+// (cuenta-clave) The launcher's Guardar with the account fields changed (worker): checked with the server, written only when
+// settings.ini and the server agree. `s_*`: the account saved when Guardar was pressed.
+void SaveAccountWorker(std::string host, std::string name, std::string pass, std::string s_name, std::string s_pass, bool s_pending) {
+	std::string err;
+	if (name == s_name && s_pending) { // not on the server yet: the background registration uses the new values
+		WriteAccount(name, pass, true, std::string(), s_name);
+		Note(I18n::T("Guardado: la cuenta se crea en el servidor al conectar."));
+	} else if (name == s_name) { // the same account, a new password: changed on the server with the saved one as the current one
+		const auto r = pass == s_pass ? On::kChgOk : On::ChangePassword(host, name, s_pass, pass, &err);
+		if (r == On::kChgOk) {
+			WriteAccount(name, pass, false, std::string(), s_name);
+			Note(pass == s_pass ? I18n::T("Guardado.") : I18n::T("Contraseña cambiada."));
+			if (pass != s_pass) std::printf("[cuenta] contrasena cambiada en el servidor: cuenta %s\n", name.c_str());
+		} else if (r == On::kChgNoAnswer) {
+			WriteAccount(name, s_pass, false, pass, s_name);
+			Note(I18n::T("El servidor no responde: la contraseña nueva se pondrá sola al conectar (hasta entonces sigue valiendo la anterior)."));
+			std::printf("[cuenta] servidor sin respuesta: cambio de contrasena de %s pendiente\n", name.c_str());
+		} else if (On::LoginAccount(host, name, pass, nullptr) == On::kRegOk) { // what was written is the server's password: saved
+			WriteAccount(name, pass, false, std::string(), s_name);
+			Note(I18n::T("Contraseña correcta: guardada."));
+		} else {
+			Note(r == On::kChgWrong ? I18n::T("El servidor no acepta la contraseña guardada de esta cuenta: escribe la contraseña que tiene la cuenta y pulsa Guardar.")
+			                        : std::string(I18n::T("No se pudo cambiar la contraseña: ")) + err);
+			std::printf("[cuenta] cambio de contrasena de %s rechazado: %s\n", name.c_str(), err.c_str());
+		}
+	} else { // another account: its password logs in, or a new one is registered
+		auto r = On::RegisterAccount(host, name, pass, &err);
+		if (r == On::kRegTaken && On::LoginAccount(host, name, pass, nullptr) == On::kRegOk) r = On::kRegOk;
+		if (r == On::kRegOk) {
+			WriteAccount(name, pass, false, std::string(), s_name);
+			Note(std::string(I18n::T("Cuenta guardada: ")) + name);
+			std::printf("[cuenta] cuenta online guardada en el lanzador: %s\n", name.c_str());
+		} else if (r == On::kRegNoAnswer && s_name.empty()) { // no account yet: pending, as the box at JUGAR
+			WriteAccount(name, pass, true, std::string(), s_name);
+			Note(I18n::T("Guardado: la cuenta se crea en el servidor al conectar."));
+		} else {
+			Note(r == On::kRegTaken    ? std::string(I18n::T("Ese nombre ya existe: escribe su contraseña o elige otro nombre"))
+			     : r == On::kRegNoAnswer ? std::string(I18n::T("El servidor no responde: la cuenta no se cambia (inténtalo al conectar)."))
+			                             : std::string(I18n::T("No se pudo crear la cuenta: ")) + err);
+		}
+	}
+	std::fflush(stdout);
+	Acc::save_busy = false;
+	Bump();
 }
 // The flat values of a key in the server's /kyty/estado JSON (a tiny reader for our own answer).
 std::vector<std::string> Strings(const std::string& json, const std::string& array_key) {
@@ -11331,7 +11461,7 @@ void SettingsBlock(float unit) {
 		g_inited = true;
 		std::snprintf(g_server, sizeof(g_server), "%s", g_saved.online_server.c_str());
 		std::snprintf(g_name, sizeof(g_name), "%s", g_saved.online_name.c_str());
-		std::snprintf(g_pass, sizeof(g_pass), "%s", g_saved.online_password.c_str());
+		std::snprintf(g_pass, sizeof(g_pass), "%s", (g_saved.online_password_new.empty() ? g_saved.online_password : g_saved.online_password_new).c_str());
 		FindIps();
 	}
 	if (std::chrono::steady_clock::now() >= g_next) {
@@ -11420,29 +11550,40 @@ void SettingsBlock(float unit) {
 	ImGui::InputTextWithHint(I18n::T("Contraseña"), "", g_pass, sizeof(g_pass), ImGuiInputTextFlags_Password);
 	Anim::Highlight(unit);
 	FieldTools("##g_pass", g_pass, sizeof(g_pass)); // (online6) Pegar
-	ImGui::BeginDisabled(g_busy.load());
-	if (Anim::Button(I18n::T("Crear cuenta"), bs, unit)) {
-		const std::string host = Host(), name = g_name, pass = g_pass;
-		std::thread([host, name, pass] {
-			std::string error;
-			const bool  ok = On::CreateAccount(host, name, pass, &error);
-			Note(ok ? std::string(I18n::T("Cuenta creada: ")) + name : std::string(I18n::T("No se pudo crear la cuenta: ")) + error);
-			Bump();
-		}).detach();
-		Save(g_saved.multiplayer);
-	}
-	ImGui::SameLine();
+	// (cuenta-clave) Guardar: the account checked with the server (a new password changed there with the saved one as the
+	// current one; another name: its password logs in or it is created). Nothing is written that the server does not have.
+	const std::string shown_pass = g_saved.online_password_new.empty() ? g_saved.online_password : g_saved.online_password_new;
+	const bool        acc_edit   = g_saved.online_name != g_name || shown_pass != g_pass;
+	ImGui::BeginDisabled(Acc::save_busy.load());
 	if (Anim::Button(I18n::T("Guardar"), bs, unit)) {
-		Save(g_saved.multiplayer);
-		Note(I18n::T("Guardado. Se aplica al reiniciar el juego."));
+		if (g_saved.online_server != Host()) Save(g_saved.multiplayer);
+		if (!acc_edit) {
+			Note(I18n::T("Guardado. Se aplica al reiniciar el juego."));
+		} else if (!ValidName(g_name)) {
+			Note(I18n::T("Escribe un nombre (1-16 letras, números, _ o -)"));
+		} else if (!ValidPass(g_pass)) {
+			Note(I18n::T("Escribe una contraseña"));
+		} else if (!Acc::save_busy.exchange(true)) {
+			Note(I18n::T("Comprobando la cuenta..."));
+			std::thread(SaveAccountWorker, Host(), std::string(g_name), std::string(g_pass), g_saved.online_name, g_saved.online_password, g_saved.online_pending).detach();
+		}
 	}
 	ImGui::EndDisabled();
-	// (online7) what is written is kept without "Guardar": once no field is being edited, a server, account or password
-	// different from the saved one goes to settings.ini (the game reads it at its next start).
-	if (!ImGui::IsAnyItemActive() && (g_saved.online_server != Host() || g_saved.online_name != g_name || g_saved.online_password != g_pass)) {
-		Save(g_saved.multiplayer);
-		Note(I18n::T("Guardado. Se aplica al reiniciar el juego."));
+	if (acc_edit && !Acc::save_busy.load()) ImGui::TextColored(kDim, "%s", I18n::T("Pulsa Guardar para aplicar la cuenta o la contraseña."));
+	{
+		std::string warn;
+		{
+			std::lock_guard lock(Acc::m);
+			warn = Acc::warn;
+		}
+		if (!warn.empty()) {
+			ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::round(760 * unit));
+			ImGui::TextColored(kWarn, "%s", warn.c_str());
+			ImGui::PopTextWrapPos();
+		}
 	}
+	// (online7) the server is kept without Guardar (the account fields only with Guardar: checked with the server).
+	if (!ImGui::IsAnyItemActive() && g_saved.online_server != Host()) Save(g_saved.multiplayer);
 	if (!note.empty()) ImGui::TextColored(kGold, "%s", note.c_str());
 }
 

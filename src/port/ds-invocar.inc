@@ -859,7 +859,7 @@ void Start() {
 			On::InvokeState   st;
 			std::string       err;
 			const std::string inv_id = invite ? (op[2] == "1" ? std::string("invasion") : std::string()) : op[1]; // (duelo1)
-			const bool        ok = On::Invoke(host, name, pass, op[0], invite ? op[1] : std::string(), inv_id, op[2] == "1", &st, &err);
+			const bool        ok = On::Invoke(host, name, OnlinePass::Get(pass), op[0], invite ? op[1] : std::string(), inv_id, op[2] == "1", &st, &err);
 			bool              more = false;
 			{
 				std::lock_guard lock(g_m);

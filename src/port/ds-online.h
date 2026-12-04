@@ -48,6 +48,14 @@ enum RegResult { kRegOk = 1, kRegTaken = 0, kRegNoAnswer = -1, kRegRefused = -2 
 RegResult RegisterAccount(const std::string& host, const std::string& name, const std::string& password, std::string* error);
 // (cuenta-auto) POST /cuenta/login: true when name + password are a valid account on the server.
 bool CheckAccount(const std::string& host, const std::string& name, const std::string& password);
+// (cuenta-clave) POST /cuenta/login with the cases told apart: kRegOk (name + password valid), kRegRefused (401: the name
+// does not exist or the password is not its one; *error the server's reason), kRegNoAnswer (server down or no reply).
+RegResult LoginAccount(const std::string& host, const std::string& name, const std::string& password, std::string* error);
+// (cuenta-clave) POST /cuenta/cambiar {name, password (the current one), nueva}: the server checks the current password and
+// keeps the new one (new salt and hash). kChgOld: a server without /cuenta/cambiar (it answers it as a login: ok without
+// "cambiada"), nothing changed. Only kChgOk changed the password on the server.
+enum ChangeResult { kChgOk = 1, kChgWrong = 0, kChgNoAnswer = -1, kChgOld = -2, kChgRefused = -3 };
+ChangeResult ChangePassword(const std::string& host, const std::string& name, const std::string& password, const std::string& nueva, std::string* error);
 // (online5) The server's state (/kyty/estado) as JSON text ("" if it does not answer).
 std::string ServerState(const std::string& host_port);
 // (chat1) One call to /kyty/chat: sends `text` to `to` (both empty: only reads), returns the messages waiting for this

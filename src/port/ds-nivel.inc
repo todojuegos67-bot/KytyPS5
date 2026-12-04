@@ -85,7 +85,7 @@ void Start() {
 			}
 			On::InvokeState st;
 			std::string     err;
-			if (On::Invoke(host, name, pass, "puntos", std::string(), std::to_string(p.points) + "|" + p.what, false, &st, &err)) {
+			if (On::Invoke(host, name, OnlinePass::Get(pass), "puntos", std::string(), std::to_string(p.points) + "|" + p.what, false, &st, &err)) {
 				{
 					std::lock_guard lock(g_m);
 					if (!g_out.empty()) g_out.pop_front();

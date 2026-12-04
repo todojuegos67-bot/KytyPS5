@@ -78,6 +78,15 @@ RegResult   RegisterAccount(const std::string& /*host*/, const std::string& /*na
 	return kRegRefused;
 }
 bool        CheckAccount(const std::string& /*host*/, const std::string& /*name*/, const std::string& /*password*/) { return false; }
+RegResult   LoginAccount(const std::string& /*host*/, const std::string& /*name*/, const std::string& /*password*/, std::string* error) {
+	if (error != nullptr) *error = I18n::T("online no incluido en esta compilación");
+	return kRegNoAnswer;
+}
+ChangeResult ChangePassword(const std::string& /*host*/, const std::string& /*name*/, const std::string& /*password*/, const std::string& /*nueva*/,
+                            std::string* error) {
+	if (error != nullptr) *error = I18n::T("online no incluido en esta compilación");
+	return kChgNoAnswer;
+}
 std::string ServerState(const std::string& /*host_port*/) { return {}; }
 bool        SendTelemetry(const std::string& /*json*/, int* status) { if (status != nullptr) *status = 0; return false; } // (telemetria1)
 bool        Chat(const std::string& /*host_port*/, const std::string& /*name*/, const std::string& /*password*/, const std::string& /*to*/,
@@ -691,6 +700,46 @@ bool CheckAccount(const std::string& host, const std::string& name, const std::s
 	if (!HttpPost(host + ":" + std::to_string(kAccountPort), "/cuenta/login", OnlineCore::Dump(body), 4000, &status, &reply)) return false;
 	OnlineCore::J j;
 	return OnlineCore::Parse(reply, &j) && j.Get("ok") != nullptr && j.Get("ok")->t == OnlineCore::J::T::Bool && j.Get("ok")->b;
+}
+
+RegResult LoginAccount(const std::string& host, const std::string& name, const std::string& password, std::string* error) {
+	OnlineCore::J body = OnlineCore::J::Obj();
+	body.Set("name", OnlineCore::J::Str(name));
+	body.Set("password", OnlineCore::J::Str(password));
+	int         status = 0;
+	std::string reply;
+	if (!HttpPost(host + ":" + std::to_string(kAccountPort), "/cuenta/login", OnlineCore::Dump(body), 4000, &status, &reply) || status == 0 || status >= 500) {
+		if (error) *error = std::string(I18n::T("el servidor no responde (")) + host + ":" + std::to_string(kAccountPort) + ")";
+		return kRegNoAnswer;
+	}
+	OnlineCore::J j;
+	if (OnlineCore::Parse(reply, &j) && j.Get("ok") != nullptr && j.Get("ok")->t == OnlineCore::J::T::Bool && j.Get("ok")->b) return kRegOk;
+	if (error) *error = (j.Get("error") ? j.Get("error")->AsStr() : I18n::T("respuesta no válida"));
+	return kRegRefused;
+}
+
+ChangeResult ChangePassword(const std::string& host, const std::string& name, const std::string& password, const std::string& nueva, std::string* error) {
+	OnlineCore::J body = OnlineCore::J::Obj();
+	body.Set("name", OnlineCore::J::Str(name));
+	body.Set("password", OnlineCore::J::Str(password));
+	body.Set("nueva", OnlineCore::J::Str(nueva));
+	int         status = 0;
+	std::string reply;
+	if (!HttpPost(host + ":" + std::to_string(kAccountPort), "/cuenta/cambiar", OnlineCore::Dump(body), 6000, &status, &reply) || status == 0 || status >= 500) {
+		if (error) *error = std::string(I18n::T("el servidor no responde (")) + host + ":" + std::to_string(kAccountPort) + ")";
+		return kChgNoAnswer;
+	}
+	OnlineCore::J j;
+	const bool ok = OnlineCore::Parse(reply, &j) && j.Get("ok") != nullptr && j.Get("ok")->t == OnlineCore::J::T::Bool && j.Get("ok")->b;
+	if (ok) {
+		// An old server answers /cuenta/cambiar as a login (ok, no "cambiada"): the password did not change there.
+		const OnlineCore::J* c = j.Get("cambiada");
+		if (c != nullptr && c->t == OnlineCore::J::T::Bool && c->b) return kChgOk;
+		if (error) *error = I18n::T("el servidor es de una versión antigua y no permite cambiar la contraseña (hay que actualizarlo)");
+		return kChgOld;
+	}
+	if (error) *error = (j.Get("error") ? j.Get("error")->AsStr() : I18n::T("respuesta no válida"));
+	return status == 401 ? kChgWrong : kChgRefused;
 }
 
 std::string ServerState(const std::string& host_port) {
