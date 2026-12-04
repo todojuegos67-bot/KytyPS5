@@ -1664,11 +1664,12 @@ struct Nat {
 	std::atomic<uint64_t> nativos {0}, rech[NN] {}, calc_ns {0}, espera_ns {0}, espera_max_ns {0}, escritos {0}, escritos_lentos {0},
 	    fallo_escritura {0}, tibios_tarde {0}, aplazadas {0}, fallo_etiqueta {0}, etiq_ns {0}, asent_nativo_saltado {0},
 	    asent_nativo_vigilado {0}, casc_nativos {0}, casc_gpu {0}, lod_espera_ns {0}, lod_tarde {0}, intactos {0}, pisados {0},
-	    etiq_no[8] {}, etiq_eop_espera {0}, hook_ns[2] {}, hook_n[2] {}, fase_ns[8] {}, pag_cache {0}, pag_comprobadas {0}, pag_vigiladas {0};
+	    etiq_no[8] {}, etiq_eop_espera {0}, grupo_ns[4] {}, grupo_n[2] {}, hook_ns[2] {}, hook_n[2] {}, fase_ns[8] {}, pag_cache {0}, pag_comprobadas {0}, pag_vigiladas {0};
 	std::vector<std::pair<uint64_t, uint64_t>> etiquetas; // (paso 2b) aplazadas: (direccion, valor), bajo m
 	int64_t                                    etiq_t0 = 0; // (paso 2d) cuando se aplazo la primera pendiente (bajo m)
 	std::atomic<uint64_t>                      etiq_lat_ns {0}, etiq_lat_max {0}, eop_pendientes {0};
 	std::atomic<int64_t> pendientes {0};
+	unsigned             n_hilos = 0; // (paso 3q)
 	std::mutex           m;
 	std::condition_variable cv;      // el render espera aqui a que no haya pendientes (AntesDeEtiqueta)
 	std::condition_variable cv_trabajo; // (paso 2e) los hilos del grupo esperan aqui trabajo
@@ -1708,15 +1709,15 @@ inline void GuardarEscrito(uint64_t at, const std::vector<uint32_t>& v) {
 struct SalGpu {
 	uint64_t at, n;
 	int64_t  ns;
-	bool     casc;
+	bool     casc, render = false; // render: el hilo de render lo corrio en la GPU (no estaba reclamado)
 };
 inline std::mutex&                          g_salgpu_m = *new std::mutex;
 inline std::vector<SalGpu>&                 g_salgpu   = *new std::vector<SalGpu>;
-inline void NotaSalGpu(uint64_t at, uint64_t n, bool casc) {
+inline void NotaSalGpu(uint64_t at, uint64_t n, bool casc, bool render = false) {
 	if (at < 0x10000 || n == 0) return;
 	std::lock_guard lock(g_salgpu_m);
-	if (g_salgpu.size() >= 4096) g_salgpu.erase(g_salgpu.begin(), g_salgpu.begin() + 2048);
-	g_salgpu.push_back({at, n, AhoraNs(), casc});
+	if (g_salgpu.size() >= 8192) g_salgpu.erase(g_salgpu.begin(), g_salgpu.begin() + 4096);
+	g_salgpu.push_back({at, n, AhoraNs(), casc, render});
 }
 // Tras el asentado de una salida nativa (hilo del juego): los bytes que va a leer el juego == los escritos?
 template <typename LeerJuego>
@@ -1757,8 +1758,9 @@ inline void ComprobarNativa(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego)
 			int impresas = 0;
 			for (auto it = g_salgpu.rbegin(); it != g_salgpu.rend() && impresas < 4; ++it)
 				if (it->at < at + n && at < it->at + it->n && ahora - it->ns < 2'000'000'000ll) {
-					std::printf("[cull-nativo-ab]   la solapa un %s que fue a la GPU: 0x%llx (%llu bytes) hace %.2f ms\n", it->casc ? "cascada" : "cull",
-					            static_cast<unsigned long long>(it->at), static_cast<unsigned long long>(it->n), (ahora - it->ns) / 1e6);
+					std::printf("[cull-nativo-ab]   la solapa un %s que fue a la GPU (%s): 0x%llx (%llu bytes) hace %.2f ms\n", it->casc ? "cascada" : "cull",
+					            it->render ? "corrido por el render" : "decidido en el envio", static_cast<unsigned long long>(it->at),
+					            static_cast<unsigned long long>(it->n), (ahora - it->ns) / 1e6);
 					++impresas;
 				}
 			if (impresas == 0) std::printf("[cull-nativo-ab]   ningun cull/cascada a la GPU la solapa en 2 s (otra cola o la CPU del juego)\n");
@@ -1793,13 +1795,26 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 		std::vector<uint8_t> v(ins.trozos_n);
 		if (leer_crudo(ins.trozos_at, v.data(), v.size())) ins.rangos.emplace_back(ins.trozos_at, std::move(v));
 	}
+	g_nat.grupo_ns[0].fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
 	const auto    leer = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n); };
 	const auto    estado = [&](uint64_t at, void* out, uint64_t n) { return TomarEstado(at, out, n) || ins.Leer(at, out, n); };
 	if (ins.cascada) { // (cascadas)
 		if (ins.s8_n != 0) {
-			std::vector<uint8_t> v(ins.s8_n);
-			if (leer_crudo(ins.s8_at, v.data(), v.size())) ins.rangos.emplace_back(ins.s8_at, std::move(v));
+			// (paso 3p) A (hasta 1 MiB) se copiaba entera en cada una de las 5 cascadas de un objeto: una copia por hilo,
+			// reutilizada 2 ms (las cascadas de un objeto llegan seguidas; A la escribe la CPU del juego entre fotogramas).
+			const int64_t ts = AhoraNs();
+			thread_local uint64_t             c_at = 0, c_n = 0;
+			thread_local int64_t              c_ns = 0;
+			thread_local std::vector<uint8_t> c_v;
+			if (!(c_at == ins.s8_at && c_n == ins.s8_n && ts - c_ns < 2'000'000)) {
+				c_v.resize(ins.s8_n);
+				if (leer_crudo(ins.s8_at, c_v.data(), c_v.size())) c_at = ins.s8_at, c_n = ins.s8_n, c_ns = ts;
+				else c_at = 0;
+			} else g_nat.grupo_n[1].fetch_add(1, std::memory_order_relaxed);
+			if (c_at == ins.s8_at) ins.rangos.emplace_back(ins.s8_at, c_v);
+			g_nat.grupo_ns[0].fetch_add(static_cast<uint64_t>(AhoraNs() - ts), std::memory_order_relaxed);
 		}
+		const int64_t tc = AhoraNs();
 		Resultado rc_r;
 		uint64_t  sal2[2] {};
 		t_tibio = false;
@@ -1809,6 +1824,7 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 			EstValeNuevo();
 			rc = CalcularCascada(ins.sgpr.data(), ins.grupos, &rc_r, sal2, estado);
 		}
+		g_nat.grupo_ns[2].fetch_add(static_cast<uint64_t>(AhoraNs() - tc), std::memory_order_relaxed);
 		if (rc >= 0) {
 			// (No deberia. Visible en las dos = cada trozo en una de las dos ramas de valor: dibujar de mas, sin huecos.)
 			for (int k = 0; k < 2; ++k) rc_r.bits[k].assign(ins.grupos, ~0u);
@@ -1827,11 +1843,14 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 	Vs            sal[4];
 	t_tibio = false;
 	int rc  = -1;
+	const int64_t tc = AhoraNs();
 	{
 		std::shared_lock lock(g_estado_sm);
 		EstValeNuevo();
 		rc = Calcular(ins.sgpr.data(), 14, ins.grupos, &r, sal, estado, leer, false);
 	}
+	g_nat.grupo_ns[1].fetch_add(static_cast<uint64_t>(AhoraNs() - tc), std::memory_order_relaxed);
+	g_nat.grupo_n[0].fetch_add(1, std::memory_order_relaxed);
 	if (rc >= 0) {
 		// (No deberia: todo se comprobo al decidir. Bits todos a 1 = dibujar todo, lo seguro en la ruta A.)
 		for (auto& b: r.bits) b.assign(ins.grupos, ~0u);
@@ -1867,7 +1886,14 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 	g_nat.q.reserve(256);
 	// (paso 2d) 2 hilos por debajo de la prioridad normal (y fuera de KYTY_RENDER_CPUS): no compiten con el render ni con
 	// los hilos del juego (log 20261203-204042-517: +459 ms/s de CPU del proceso en la ventana D).
-	const unsigned n = 2;
+	// (paso 3q) 3-4 hilos si hay nucleos (log 20261204-013857: 2 hilos al 65 % y el juego esperando la etiqueta ~2 ms/fot).
+	// KYTY_CULL_NATIVO_HILOS=n lo fija (1-6).
+	const unsigned n = [] {
+		if (const char* v = std::getenv("KYTY_CULL_NATIVO_HILOS"); v != nullptr && std::atoi(v) >= 1) return std::min(6u, static_cast<unsigned>(std::atoi(v)));
+		const unsigned hw = std::thread::hardware_concurrency();
+		return std::clamp(hw / 4u, 2u, 4u);
+	}();
+	g_nat.n_hilos = n;
 	for (unsigned i = 0; i < n; ++i)
 		std::thread([escribir, leer_crudo] {
 			LocalPlatform::SetThreadName("Kyty.CullNativo");
@@ -2371,11 +2397,28 @@ inline thread_local bool t_en_envio = false;
 inline std::array<std::atomic<uint64_t>, 8192>& g_reclamos = *new std::array<std::atomic<uint64_t>, 8192>;
 inline std::array<std::atomic<uint64_t>, 8192>& g_vistos   = *new std::array<std::atomic<uint64_t>, 8192>;
 inline size_t Hueco(uint64_t a) noexcept { return static_cast<size_t>((a >> 4u) * 0x9e3779b97f4a7c15ull >> 51u); }
-inline void   Reclamar(uint64_t ta) noexcept { g_reclamos[Hueco(ta)].store(ta, std::memory_order_release); }
-[[nodiscard]] inline bool TomarReclamo(uint64_t ta) noexcept {
+// (paso 3q) Reclamo exacto: (tabla, primera salida) con cuenta, no un hueco por la tabla. Antes el hueco de 8192 entradas
+// por la direccion de la tabla podia confundir dos dispatches (tabla reutilizada o hueco compartido): uno reclamado que el
+// render corria tambien en la GPU (bits de la GPU encima de los de la CPU: la PISADA "memoria con menos bits" del log
+// 20261204-013857, sin ningun cull a la GPU decidido en el envio) y otro de la GPU saltado (bits viejos: parpadeo).
+inline std::mutex&                                g_recl_m = *new std::mutex;
+inline std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>>& g_recl = *new std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>>; // clave -> (tabla, cuenta)
+inline std::atomic<uint64_t>                      g_recl_otro {0};
+inline uint64_t ClaveRecl(uint64_t ta, uint64_t sal0) noexcept { return ta * 0x9e3779b97f4a7c15ull ^ sal0; }
+inline void Reclamar(uint64_t ta, uint64_t sal0) {
+	std::lock_guard lock(g_recl_m);
+	if (g_recl.size() > 65536) g_recl.clear();
+	auto& e = g_recl[ClaveRecl(ta, sal0)];
+	e.first = ta;
+	++e.second;
+}
+[[nodiscard]] inline bool TomarReclamo(uint64_t ta, uint64_t sal0) {
 	if (ta == 0) return false;
-	uint64_t v = ta;
-	return g_reclamos[Hueco(ta)].compare_exchange_strong(v, 0, std::memory_order_acq_rel);
+	std::lock_guard lock(g_recl_m);
+	const auto it = g_recl.find(ClaveRecl(ta, sal0));
+	if (it == g_recl.end() || it->second.first != ta) return false;
+	if (--it->second.second == 0) g_recl.erase(it);
+	return true;
 }
 inline void MarcarVisto(uint64_t ta) noexcept { g_vistos[Hueco(ta)].store(ta, std::memory_order_release); }
 [[nodiscard]] inline bool VistoEnEnvio(uint64_t ta) noexcept {
@@ -2502,7 +2545,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
 						g_env.ns_cons.fetch_add(static_cast<uint64_t>(AhoraNs() - tc0), std::memory_order_relaxed);
 						if (hecho) {
-							Reclamar(ta);
+							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0);
 							g_env.reclamados.fetch_add(1, std::memory_order_relaxed);
 						} else {
 							g_lote.rotos_2a.fetch_add(1, std::memory_order_relaxed);
@@ -2562,10 +2605,17 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 	// (paso 3) Diseno en el envio: el hilo del juego ya decidio y calculo; el render solo salta lo reclamado.
 	if (EnvioActivo()) {
 		const uint64_t ta = nsgpr >= 14 ? ((sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull) : 0;
-		if (TomarReclamo(ta)) {
+		// (paso 3q) Las salidas que lee AHORA la GPU de la tabla: la primera identifica el dispatch (con la tabla).
+		std::array<Vs, 6> tt {};
+		const bool        lt   = ta >= 0x10000 && crudo(ta, tt.data(), casc ? 32u : 96u);
+		const uint64_t    sal0 = lt ? (casc ? tt[0].Base() : tt[2].Base()) : 0;
+		if (TomarReclamo(ta, sal0)) {
 			g_env.saltados.fetch_add(1, std::memory_order_relaxed);
 			return true;
 		}
+		// A la GPU: sus salidas, para el volcado de la PISADA (quien la escribe).
+		if (lt)
+			for (int k = casc ? 0 : 2; k < (casc ? 2 : 6); ++k) NotaSalGpu(tt[k].Base(), uint64_t {gx} * 4u, casc, true);
 		return false;
 	}
 	const bool hecho = VentanaNativa() && !g_pisado.load(std::memory_order_relaxed) &&
@@ -2689,6 +2739,14 @@ inline void InformeAb(double fot_total) {
 		              l == 0 ? "A (GPU)" : "B (nativo)", static_cast<unsigned long long>(a0), static_cast<unsigned long long>(r0), u0 / 1e3,
 		              m0 / 1e3, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(r1), u1 / 1e3, m1 / 1e3);
 		lados += std::string(lados.empty() ? "" : " || ") + b;
+	}
+	{
+		const uint64_t n0 = x(g_nat.grupo_n[0]), nr = x(g_nat.grupo_n[1]);
+		const uint64_t c0 = x(g_nat.grupo_ns[0]), c1 = x(g_nat.grupo_ns[1]), c2 = x(g_nat.grupo_ns[2]);
+		std::printf("[cull-nativo-ab] grupo de hilos (%u hilos) por partes: copias %.2f ms (A de cascada reutilizada %llu veces), calculo principal "
+		            "%.2f ms (%llu, %.3f ms cada uno), calculo cascadas %.2f ms\n",
+		            g_nat.n_hilos, c0 / 1e6, static_cast<unsigned long long>(nr), c1 / 1e6, static_cast<unsigned long long>(n0),
+		            n0 ? c1 / 1e6 / static_cast<double>(n0) : 0.0, c2 / 1e6);
 	}
 	std::printf("[cull-nativo-ab] 5 s (%.0f fot): nativos %llu (grupo de hilos %.2f ms en total; espera en la etiqueta %.2f ms, la mayor %.2f ms; "
 	            "escritos %llu, esperando a la GPU %llu, FALLOS %llu, tibios tarde %llu) | a la GPU por: %s | ruta B vista %llu%s | esperas de "
