@@ -53,6 +53,12 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
 
 #include "local/ab-interruptores.h"
 #include "local/local-platform.h" // (paso 2d: hilos de fondo)
@@ -109,6 +115,10 @@ struct Vs {
 // (v10) Volcados de FALTA: hasta kVolcados por ventana de 5 s (antes 20 en toda la partida: solo salia el arranque).
 constexpr uint32_t            kVolcados = 6;
 inline std::atomic<uint32_t> g_volcados {0};
+inline int64_t AhoraNs() noexcept {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+inline std::atomic<uint64_t> g_calc_ns[3] {}; // (paso 3t) en Calcular: planos (lote), HiZ en la CPU (Ocluido), resto
 inline std::atomic<uint64_t> g_est_viejo {0}, g_inst_dudosas {0}, g_bits_ajenos {0}, g_ev_fallo[4] {}; // (paso 3k / 3m)
 inline thread_local bool     t_comparable = false; // (paso 3o) calculo de la muestra (se compara): hash de los trozos
 inline thread_local int64_t  t_ev_ahora = 0; inline thread_local uint64_t t_ev_key = ~0ull; inline thread_local const void* t_ev_b = nullptr; // (paso 3o) cache de EstVale por calculo
@@ -246,6 +256,125 @@ inline bool Dentro(const uint32_t* cb, float a0, float a1, float a2, float a3, f
 		pw                = keep_p ? pw : ow;
 	}
 	return dentro;
+}
+
+// (paso 3t) Dentro() de 8 trozos a la vez (AVX2), bit a bit igual que el escalar: las mismas operaciones IEEE en el mismo
+// orden y asociacion (sin FMA), max/min con la misma semantica que std::max(0,x) / std::min(1,x) y el mismo NaN.
+// Precalcula para los n trozos de td (stride sw dwords): dentro, plano del primer fallo y su dp/dq.
+[[nodiscard]] inline bool CpuAvx2() noexcept {
+	static const bool si = [] {
+		if (const char* v = std::getenv("KYTY_CULL_NATIVO_SIMD"); v != nullptr && v[0] == '0') return false;
+#if defined(_MSC_VER)
+		int r1[4] {}, r7[4] {};
+		__cpuid(r1, 1);
+		__cpuidex(r7, 7, 0);
+		const unsigned ecx1 = static_cast<unsigned>(r1[2]), ebx7 = static_cast<unsigned>(r7[1]);
+#else
+		unsigned a = 0, b = 0, c = 0, d = 0, ecx1 = 0, ebx7 = 0;
+		if (__get_cpuid(1, &a, &b, &c, &d)) ecx1 = c;
+		if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) ebx7 = b;
+#endif
+		return (ecx1 & (1u << 27u)) != 0 && (ecx1 & (1u << 28u)) != 0 && (ebx7 & (1u << 5u)) != 0;
+	}();
+	return si;
+}
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((target("avx2")))
+#endif
+inline void DentroLoteAvx2(const uint32_t* cb, const uint32_t* td, uint32_t sw, uint32_t n, uint8_t* dentro_o, int8_t* plano_o, float* dp_o,
+                           float* dq_o) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+	const __m256 zero = _mm256_setzero_ps(), one = _mm256_set1_ps(1.0f);
+	const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+	const uint32_t planos = cb[2];
+	for (uint32_t i0 = 0; i0 < n; i0 += 8) {
+		alignas(32) float f[12][8];
+		const uint32_t m = std::min<uint32_t>(8u, n - i0);
+		for (uint32_t l = 0; l < 8; ++l)
+			for (int j = 0; j < 12; ++j) f[j][l] = l < m ? F(td[uint64_t {i0 + l} * sw + j]) : 0.0f;
+		const __m256 a0 = _mm256_load_ps(f[0]), a1 = _mm256_load_ps(f[1]), a2 = _mm256_load_ps(f[2]), a3 = _mm256_load_ps(f[3]);
+		const __m256 b0 = _mm256_load_ps(f[4]), b1 = _mm256_load_ps(f[5]), b2 = _mm256_load_ps(f[6]), b3 = _mm256_load_ps(f[7]);
+		const __m256 c0 = _mm256_load_ps(f[8]), c1 = _mm256_load_ps(f[9]), c2 = _mm256_load_ps(f[10]), c3 = _mm256_load_ps(f[11]);
+		__m256 px = _mm256_add_ps(a0, a3), py = _mm256_add_ps(b0, b3), pz = _mm256_add_ps(c0, c3), pw = one;
+		__m256 qx = _mm256_sub_ps(a3, a0), qy = _mm256_sub_ps(b3, b0), qz = _mm256_sub_ps(c3, c0), qw = one;
+		__m256 dentro = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+		__m256i plano = _mm256_set1_epi32(-1);
+		__m256 dpo = zero, dqo = zero;
+		for (uint32_t k = 0; k < planos; ++k) {
+			const __m256 nx = _mm256_set1_ps(F(cb[4 + 4 * k])), ny = _mm256_set1_ps(F(cb[5 + 4 * k])), nz = _mm256_set1_ps(F(cb[6 + 4 * k])),
+			             nw = _mm256_set1_ps(F(cb[7 + 4 * k]));
+			const __m256 ox = qx, oy = qy, oz = qz, ow = qw;
+			__m256 d  = _mm256_mul_ps(nx, _mm256_sub_ps(px, qx));
+			__m256 e2 = _mm256_mul_ps(nx, a2);
+			__m256 e1 = _mm256_mul_ps(nx, a1);
+			e2        = _mm256_add_ps(_mm256_mul_ps(ny, b2), e2);
+			e1        = _mm256_add_ps(_mm256_mul_ps(ny, b1), e1);
+			d         = _mm256_add_ps(d, _mm256_mul_ps(ny, _mm256_sub_ps(py, qy)));
+			e2        = _mm256_add_ps(e2, _mm256_mul_ps(nz, c2));
+			e1        = _mm256_add_ps(e1, _mm256_mul_ps(nz, c1));
+			d         = _mm256_add_ps(d, _mm256_mul_ps(nz, _mm256_sub_ps(pz, qz)));
+			const __m256 rr = _mm256_add_ps(_mm256_and_ps(e1, absm), _mm256_and_ps(e2, absm));
+			d         = _mm256_add_ps(d, _mm256_mul_ps(nw, _mm256_sub_ps(pw, qw)));
+			__m256 dq = _mm256_add_ps(_mm256_mul_ps(nx, qx), rr);
+			__m256 dp = _mm256_add_ps(rr, _mm256_mul_ps(nx, px));
+			dq        = _mm256_add_ps(dq, _mm256_mul_ps(ny, qy));
+			dp        = _mm256_add_ps(_mm256_mul_ps(ny, py), dp);
+			dq        = _mm256_add_ps(_mm256_mul_ps(nz, qz), dq);
+			dp        = _mm256_add_ps(dp, _mm256_mul_ps(nz, pz));
+			dq        = _mm256_add_ps(dq, _mm256_mul_ps(nw, qw));
+			dp        = _mm256_add_ps(dp, _mm256_mul_ps(nw, pw));
+			const __m256 q_in = _mm256_cmp_ps(zero, dq, _CMP_LE_OQ), p_in = _mm256_cmp_ps(zero, dp, _CMP_LE_OQ);
+			__m256 tt = _mm256_mul_ps(_mm256_div_ps(one, d), dp);
+			tt        = _mm256_blendv_ps(tt, zero, _mm256_cmp_ps(tt, tt, _CMP_UNORD_Q));
+			tt        = _mm256_min_ps(_mm256_max_ps(tt, zero), one);
+			const __m256 cruza  = _mm256_xor_ps(p_in, q_in);
+			const __m256 keep_p = _mm256_and_ps(cruza, _mm256_cmp_ps(dp, dq, _CMP_GE_OQ));
+			const __m256 alguno = _mm256_or_ps(p_in, q_in);
+			const __m256 nuevo  = _mm256_andnot_ps(alguno, dentro); // dentro && !(p_in || q_in)
+			plano = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(plano), _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(k))), nuevo));
+			dpo   = _mm256_blendv_ps(dpo, dp, nuevo);
+			dqo   = _mm256_blendv_ps(dqo, dq, nuevo);
+			dentro = _mm256_and_ps(dentro, alguno);
+			tt     = _mm256_mul_ps(_mm256_blendv_ps(zero, one, cruza), tt);
+			qx     = _mm256_add_ps(_mm256_mul_ps(tt, _mm256_sub_ps(qx, px)), px);
+			qy     = _mm256_add_ps(_mm256_mul_ps(tt, _mm256_sub_ps(qy, py)), py);
+			qz     = _mm256_add_ps(_mm256_mul_ps(tt, _mm256_sub_ps(qz, pz)), pz);
+			qw     = _mm256_add_ps(_mm256_mul_ps(tt, _mm256_sub_ps(qw, pw)), pw);
+			px     = _mm256_blendv_ps(ox, px, keep_p);
+			py     = _mm256_blendv_ps(oy, py, keep_p);
+			pz     = _mm256_blendv_ps(oz, pz, keep_p);
+			pw     = _mm256_blendv_ps(ow, pw, keep_p);
+		}
+		alignas(32) int32_t dm[8], pl[8];
+		alignas(32) float   dpa[8], dqa[8];
+		_mm256_store_si256(reinterpret_cast<__m256i*>(dm), _mm256_castps_si256(dentro));
+		_mm256_store_si256(reinterpret_cast<__m256i*>(pl), plano);
+		_mm256_store_ps(dpa, dpo);
+		_mm256_store_ps(dqa, dqo);
+		for (uint32_t l = 0; l < m; ++l) {
+			dentro_o[i0 + l] = dm[l] != 0 ? 1 : 0;
+			plano_o[i0 + l]  = static_cast<int8_t>(pl[l]);
+			dp_o[i0 + l]     = dpa[l];
+			dq_o[i0 + l]     = dqa[l];
+		}
+	}
+}
+inline void DentroLote(const uint32_t* cb, const uint32_t* td, uint32_t sw, uint32_t n, uint8_t* dentro_o, int8_t* plano_o, float* dp_o,
+                       float* dq_o) {
+	if (CpuAvx2()) {
+		DentroLoteAvx2(cb, td, sw, n, dentro_o, plano_o, dp_o, dq_o);
+		return;
+	}
+	for (uint32_t i = 0; i < n; ++i) {
+		const uint32_t* c  = td + uint64_t {i} * sw;
+		int             pl = -1;
+		float           dp = 0.0f, dq = 0.0f;
+		dentro_o[i] = Dentro(cb, F(c[0]), F(c[1]), F(c[2]), F(c[3]), F(c[4]), F(c[5]), F(c[6]), F(c[7]), F(c[8]), F(c[9]), F(c[10]), F(c[11]), &pl, &dp,
+		                     &dq) ? 1 : 0;
+		plano_o[i] = static_cast<int8_t>(pl), dp_o[i] = dp, dq_o[i] = dq;
+	}
 }
 // Si el shader haria la HiZ (las 8 esquinas con W >= 0; NaN pasa).
 inline bool Hiz(const float* m, float a0, float a1, float a2, float a3, float b0, float b1, float b2, float b3, float c0, float c1,
@@ -602,6 +731,23 @@ template <typename Leer, typename Crudo>
 	if (hz != nullptr && !MatrizCopia(*hz, tro.Base(), cb[3], HizBase(sgpr), reinterpret_cast<const float*>(&cb[72]), mc)) hz = nullptr;
 	if (hz != nullptr) r->ocl.assign(grupos, 0), r->ocl_det.assign(uint64_t {grupos} * 128u, 0.0f);
 	uint32_t l0 = 0, l1 = 0, fundido = 0, valor = 0;
+	// (paso 3t) La prueba de planos de todos los trozos de una vez (AVX2, igual bit a bit que Dentro()).
+	thread_local std::vector<uint8_t> pre_d;
+	thread_local std::vector<int8_t>  pre_p;
+	thread_local std::vector<float>   pre_dp, pre_dq;
+	{
+		const int64_t tpl = AhoraNs();
+		pre_d.resize(n_leer), pre_p.resize(n_leer), pre_dp.resize(n_leer), pre_dq.resize(n_leer);
+		if (n_leer != 0) DentroLote(cb.data(), td.data(), sw, static_cast<uint32_t>(n_leer), pre_d.data(), pre_p.data(), pre_dp.data(), pre_dq.data());
+		g_calc_ns[0].fetch_add(static_cast<uint64_t>(AhoraNs() - tpl), std::memory_order_relaxed);
+	}
+	const auto dentro_pre = [&](uint32_t i, int* plano) {
+		if (pre_d[i] != 0) return true;
+		*plano               = pre_p[i];
+		r->dpq[2u * i]      = pre_dp[i];
+		r->dpq[2u * i + 1u] = pre_dq[i];
+		return false;
+	};
 	for (uint32_t i = 0; i < trozos; ++i) {
 		if (i >= n_leer) break; // fuera de rango: dwords 0 -> mascaras 0 -> no vivo
 		const uint32_t* c = td.data() + uint64_t {i} * sw;
@@ -618,7 +764,7 @@ template <typename Leer, typename Crudo>
 			const float b0 = F(c[4]), b1 = F(c[5]), b2 = F(c[6]), b3 = F(c[7]);
 			const float c0 = F(c[8]), c1 = F(c[9]), c2 = F(c[10]), c3 = F(c[11]);
 			int plano = -1;
-			if (!Dentro(cb.data(), a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, &plano, &r->dpq[2u * i], &r->dpq[2u * i + 1u])) {
+			if (!dentro_pre(i, &plano)) {
 				r->motivo[i] = static_cast<uint8_t>(10 + (plano < 0 ? 0 : plano));
 				continue;
 			}
@@ -656,7 +802,7 @@ template <typename Leer, typename Crudo>
 		const float b0 = F(c[4]), b1 = F(c[5]), b2 = F(c[6]), b3 = F(c[7]);
 		const float c0 = F(c[8]), c1 = F(c[9]), c2 = F(c[10]), c3 = F(c[11]);
 		int plano = -1;
-		if (!Dentro(cb.data(), a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, &plano, &r->dpq[2u * i], &r->dpq[2u * i + 1u])) {
+		if (!dentro_pre(i, &plano)) {
 			r->motivo[i] = static_cast<uint8_t>(10 + (plano < 0 ? 0 : plano));
 			continue;
 		}
@@ -670,7 +816,10 @@ template <typename Leer, typename Crudo>
 		bool           vis = true; // sin HiZ: visible
 		if (hiz && hz != nullptr) { // (hiz-cpu) la oclusion, conservadora
 			g_hiz_cpu_probados.fetch_add(1, std::memory_order_relaxed);
-			if (Ocluido(*hz, m, mc, F(cb[68]), F(cb[69]), a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, &r->ocl_det[4u * i])) {
+			const int64_t toc = AhoraNs();
+			const bool    oc  = Ocluido(*hz, m, mc, F(cb[68]), F(cb[69]), a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, &r->ocl_det[4u * i]);
+			g_calc_ns[1].fetch_add(static_cast<uint64_t>(AhoraNs() - toc), std::memory_order_relaxed);
+			if (oc) {
 				vis = false;
 				r->ocl[w] |= bit;
 				g_hiz_cpu_quitados.fetch_add(1, std::memory_order_relaxed);
@@ -692,9 +841,6 @@ template <typename Leer, typename Crudo>
 	return -1;
 }
 
-inline int64_t AhoraNs() noexcept {
-	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 
 // ===== (v6) LOD nativo, paso 1 (VERIFICAR): el CS de LOD 62e514c79526925a calculado en la CPU, en el emulador. =====
 // GHIDRA: 0xa0ac90 (job XPRPreRender, antes del cull) -> 0xa1f600 por objeto: CB 0x30 (instancias = malla+0x58,
@@ -1452,6 +1598,14 @@ inline void Trabajar(Instantanea& ins) {
 	if (ins.lod) {
 		{
 			std::unique_lock lock(g_estado_sm);
+			{ // (paso 3t) hash de la foto de A (antes en el hilo del juego al enviar)
+				Vs A;
+				std::memcpy(A.f, ins.sgpr.data(), 16);
+				const uint64_t na = std::min<uint64_t>(uint64_t {ins.grupos} * 64u, A.Records()) * A.Stride();
+				if (na != 0)
+					if (const auto* pa = static_cast<const uint8_t*>(ins.Ptr(A.Base(), na)))
+						AEnvio(Vs {{ins.sgpr[8], ins.sgpr[9], ins.sgpr[10], ins.sgpr[11]}}.Base(), HashA(pa, na));
+			}
 			if (Lod(ins.sgpr.data(), ins.grupos, leer, [&](uint64_t at, uint64_t n) { return ins.Ptr(at, n); }))
 				g_lod_disp.fetch_add(1, std::memory_order_relaxed);
 			else g_lod_rech.fetch_add(1, std::memory_order_relaxed);
@@ -2036,6 +2190,12 @@ inline bool TrozosLimpios(uint64_t at, uint64_t n, Limpio&& limpio) {
 	return true;
 }
 // (cascadas) El mismo modo nativo para un cull de cascada (0xa20750): 2 salidas, sin HiZ.
+// (paso 3t) Lo que la primera pasada dejo listo (instantanea hecha): si el DCB va entero a nativo se encola tal cual.
+struct LoteNat {
+	Instantanea ins;
+	bool        casc = false;
+};
+inline thread_local std::vector<LoteNat> t_lote;
 template <typename Leer, typename Crudo, typename Escribir, typename Ocupada, typename Limpio>
 inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy, uint32_t gz, uint64_t indirecto,
                             Leer&& leer, Crudo&& crudo, Escribir escribir, Ocupada&& ocupada, Limpio&& limpio) {
@@ -2130,7 +2290,10 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 		    (bp != nullptr && bp != &it->second && !LodSeguro(g_reg_de_par.at(s8v.Base()), bp->tol)))
 			return no(NLodInseguro); // (paso 3j)
 	}
-	if (t_seco) return true; // (paso 3h) primera pasada: podria
+	if (t_seco) { // (paso 3h) primera pasada: podria; (paso 3t) y deja el trabajo hecho para encolarlo sin recalcular
+		t_lote.push_back({std::move(ins), true});
+		return true;
+	}
 	ArrancarGrupo(escribir, crudo);
 	g_nat.nativos.fetch_add(1, std::memory_order_relaxed);
 	g_nat.casc_nativos.fetch_add(1, std::memory_order_relaxed);
@@ -2229,7 +2392,10 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 			return no(NLodInseguro);
 	}
 	Fase(FBloque);
-	if (t_seco) return true; // (paso 3h) primera pasada: podria
+	if (t_seco) { // (paso 3h) primera pasada: podria; (paso 3t) y deja el trabajo hecho para encolarlo sin recalcular
+		t_lote.push_back({std::move(ins), false});
+		return true;
+	}
 	ArrancarGrupo(escribir, crudo);
 	g_nat.nativos.fetch_add(1, std::memory_order_relaxed);
 	for (int k = 0; k < 4; ++k) RegistrarNativa(ins.salidas[k]);
@@ -2484,7 +2650,9 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	// de 0xa1f290 bajo solo un 2 % (5183 frente a 5292 ms / 5 s; por asentado no saltado 0,29 frente a 0,127 ms): el primer
 	// cull que queda en la GPU espera a la GPU por todos. Primera pasada en seco (sin efectos): si TODOS los culls y cascadas
 	// del DCB pueden ir a nativo, la segunda los hace; si no, el DCB entero a la GPU (motivo del primero que no pudo).
-	bool fase_seco = false, todos = true, hay = false, hacer_nativo = false, dcb_verif = false;
+	bool fase_seco = false, todos = true, hay = false, hacer_nativo = false, dcb_verif = false, usar_lote = false, lote_roto = false;
+	thread_local std::vector<std::pair<uint64_t, uint64_t>> reclamos;
+	reclamos.clear();
 	int  motivo_dcb = -1;
 	std::function<void(const uint32_t*, uint32_t, int)> recorrer = [&](const uint32_t* b, uint32_t n, int prof) {
 		for (uint32_t i = 0; i < n;) {
@@ -2560,6 +2728,10 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 							InvalidarPaginas(t_salidas[k], uint64_t {p[0]} * 4u);
 							NotaSalGpu(t_salidas[k], uint64_t {p[0]} * 4u, casc);
 						}
+					} else if ((cull || casc) && hacer_nativo && usar_lote) {
+						// (paso 3t) Ya calculado en la primera pasada: solo su reclamo (se aplican todos al final, con el lote).
+						if (t_muestreado) lote_roto = true;
+						reclamos.emplace_back(ta, t_n_salidas > 0 ? t_salidas[0] : 0);
 					} else if ((cull || casc) && hacer_nativo) {
 						const int64_t tc0 = AhoraNs();
 						const bool hecho = casc ? ConsumirCascada(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio)
@@ -2591,6 +2763,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 		std::memcpy(ud0, ud, sizeof(ud0));
 		const int64_t s0 = AhoraNs();
 		fase_seco        = true;
+		t_lote.clear();
 		recorrer(dcb, dw, 0);
 		fase_seco = false;
 		pgm = pgm0, hilos = hilos0;
@@ -2611,7 +2784,37 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 		dcb_verif = true;
 		g_lote.verificados.fetch_add(1, std::memory_order_relaxed);
 	}
+	usar_lote = hacer_nativo && hay && todos && !dcb_verif;
 	recorrer(dcb, dw, 0);
+	// (paso 3t) El lote de la primera pasada: reclamos y cola juntos (o nada, si algo cambio en la segunda pasada).
+	if (usar_lote) {
+		if (lote_roto || reclamos.size() != t_lote.size()) {
+			g_lote.rotos_2a.fetch_add(t_lote.size(), std::memory_order_relaxed);
+			g_env.no_reclamados.fetch_add(t_lote.size(), std::memory_order_relaxed);
+			for (auto& l: t_lote)
+				for (int k = 0; k < (l.casc ? 2 : 4); ++k) {
+					InvalidarPaginas(l.ins.salidas[k], uint64_t {l.ins.grupos} * 4u);
+					NotaSalGpu(l.ins.salidas[k], uint64_t {l.ins.grupos} * 4u, l.casc);
+				}
+		} else if (!t_lote.empty()) {
+			const uint64_t seq = g_lod_enviados.load(std::memory_order_relaxed); // los LOD de este DCB ya en la cola
+			for (const auto& [ta_r, s0]: reclamos) Reclamar(ta_r, s0);
+			g_env.reclamados.fetch_add(reclamos.size(), std::memory_order_relaxed);
+			ArrancarGrupo(escribir, crudo);
+			std::lock_guard lock(g_nat.m);
+			for (auto& l: t_lote) {
+				l.ins.lod_seq = seq;
+				g_nat.nativos.fetch_add(1, std::memory_order_relaxed);
+				if (l.casc) g_nat.casc_nativos.fetch_add(1, std::memory_order_relaxed);
+				for (int k = 0; k < (l.casc ? 2 : 4); ++k) RegistrarNativa(l.ins.salidas[k]);
+				g_nat.pendientes.fetch_add(1, std::memory_order_acq_rel);
+				g_nat.q.push_back(std::move(l.ins));
+			}
+			if (g_nat.dormidos > 0) g_nat.cv_trabajo.notify_all();
+		}
+		t_lote.clear();
+	}
+	t_lote.clear();
 	t_en_envio = false;
 	g_env.ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
 }
@@ -2771,9 +2974,10 @@ inline void InformeAb(double fot_total) {
 		const uint64_t n0 = x(g_nat.grupo_n[0]), nr = x(g_nat.grupo_n[1]);
 		const uint64_t c0 = x(g_nat.grupo_ns[0]), c1 = x(g_nat.grupo_ns[1]), c2 = x(g_nat.grupo_ns[2]);
 		std::printf("[cull-nativo-ab] grupo de hilos (%u hilos) por partes: copias %.2f ms (A de cascada reutilizada %llu veces), calculo principal "
-		            "%.2f ms (%llu, %.3f ms cada uno), calculo cascadas %.2f ms\n",
+		            "%.2f ms (%llu, %.3f ms cada uno; dentro: planos %.2f ms con %s, HiZ en la CPU %.2f ms), calculo cascadas %.2f ms\n",
 		            g_nat.n_hilos, c0 / 1e6, static_cast<unsigned long long>(nr), c1 / 1e6, static_cast<unsigned long long>(n0),
-		            n0 ? c1 / 1e6 / static_cast<double>(n0) : 0.0, c2 / 1e6);
+		            n0 ? c1 / 1e6 / static_cast<double>(n0) : 0.0, x(g_calc_ns[0]) / 1e6, CpuAvx2() ? "AVX2" : "escalar", x(g_calc_ns[1]) / 1e6,
+		            c2 / 1e6);
 	}
 	std::printf("[cull-nativo-ab] 5 s (%.0f fot): nativos %llu (grupo de hilos %.2f ms en total; espera en la etiqueta %.2f ms, la mayor %.2f ms; "
 	            "escritos %llu, esperando a la GPU %llu, FALLOS %llu, tibios tarde %llu) | a la GPU por: %s | ruta B vista %llu%s | esperas de "
@@ -2841,9 +3045,7 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 		if (t_en_envio) { // (paso 3j) la camara del envio, la de la replica
 			thread_local std::array<uint8_t, 768> gc {};
 			if (ins.Leer(t[1].Base(), gc.data(), gc.size())) CamEnvio(Vs {{sgpr[8], sgpr[9], sgpr[10], sgpr[11]}}.Base(), gc.data());
-			if (na != 0)
-				if (const auto* pa = static_cast<const uint8_t*>(ins.Ptr(A.Base(), na)))
-					AEnvio(Vs {{sgpr[8], sgpr[9], sgpr[10], sgpr[11]}}.Base(), HashA(pa, na));
+			// (paso 3t) El hash de A se calcula en el hilo aparte, con esta misma foto (Trabajar).
 		}
 		std::lock_guard lock(g_cola.m);
 		if (!g_cola.hilo) {
