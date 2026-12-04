@@ -1136,6 +1136,7 @@ inline bool Ensure(const void*, uint64_t) { return true; }
 inline void Register(uint64_t, uint64_t) {}
 inline void Unregister(uint64_t, uint64_t) {}
 inline uint64_t DecommitFree(uint64_t, uint64_t, uint64_t* rest) { *rest = 0; return 0; }
+inline uint64_t ProcessPrivateRamMiB() { return 0; } // (BOSSRUSH-SOLTAR)
 } // namespace NativeLazyCommit
 
 namespace GuestLazyCommit {

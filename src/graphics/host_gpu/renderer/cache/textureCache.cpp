@@ -61,6 +61,7 @@ std::atomic<uint64_t>& H1TexVmBytes() { // (H1, KYTY_H1_TEX_VM) bytes tomados po
 #include "vram-drv.h" // (VRAM-DRV: desglose medido y techo propio del recolector)
 #include "vram-juego.h" // (VRAM-JUEGO: KYTY_VRAM_JUEGO, pool de streaming del juego)
 #include "async-mundo.h" // (ASYNC-MUNDO: enableAsyncCompute=false solo en Latria)
+#include "bossrush-soltar.h" // (BOSSRUSH-SOLTAR)
 #include "vram-tope.h" // (VRAM-TOPE: tope unico por tarjeta, calidad proporcional, cambio de mundo)
 #include "tex-stream.h" // (TEX-STREAM: KYTY_TEX_STREAM, mips bajo demanda con el juego)
 #include "gestor-memoria.h" // (M7) gestor central de memoria: registro, uso y expulsion por prioridad
@@ -9499,11 +9500,74 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 	}
 }
 
+// (BOSSRUSH-SOLTAR) Ver bossrush-soltar.h. En el hilo de render, con m_lock tomado (RunGarbageCollector). Al ver un
+// viaje nuevo apunta la marca del LRU (marca); LlegadaTicks fotogramas despues de la llegada del jugador a la arena borra
+// de una vez todo lo que no se ha usado desde la marca. DeleteImage es el mismo borrado diferido del recolector (la
+// VRAM se devuelve cuando la GPU termina los fotogramas que la usaron). Se quedan, como en el recolector con el tope:
+// RT, profundidad, almacenamiento, VideoOut y lo pintado por la GPU (GcProtegida: sin descarga, ningun dato perdido);
+// las nativas / dispersas (sus bytes solo en la GPU: las suelta el propio juego al liberar sus CTexture, gancho
+// vram-free) y las de copia RAM soltada (TextureOffload: borrarlas obligaria a bajarlas a la RAM). Lo que se borra es
+// lo que se puede rehacer igual desde la RAM del juego: sin re-subida ni descarga, la VRAM vuelve en ese momento.
+void TextureCache::BossRushSoltarPass(uint64_t tick) {
+	if (!BossRushSoltar::On()) return;
+	static uint64_t gen_visto = 0, marca = 0, llegada_tick = 0, gen_hecho = 0;
+	const uint64_t  pedido  = BossRushSoltar::g_pedido.load(std::memory_order_acquire);
+	const uint64_t  llegado = BossRushSoltar::g_llegado.load(std::memory_order_acquire);
+	if (pedido != gen_visto) { // viaje nuevo (fundido a la niebla, antes del WarpNextStage)
+		gen_visto    = pedido;
+		marca        = tick;
+		llegada_tick = 0;
+		return;
+	}
+	if (pedido == 0 || gen_hecho == pedido || llegado != pedido) return;
+	if (llegada_tick == 0) {
+		llegada_tick = tick;
+		return;
+	}
+	if (tick < llegada_tick + BossRushSoltar::LlegadaTicks || marca == 0) return;
+	gen_hecho     = pedido;
+	const auto t0 = std::chrono::steady_clock::now();
+	const uint64_t ram0 = NativeLazyCommit::ProcessPrivateRamMiB();
+	std::vector<ImageId> ids;
+	uint64_t             prot_n = 0, nat_n = 0, offl_n = 0;
+	m_lru_cache.ForEachItemBelow(marca - 1, [&](ImageId id) {
+		const auto* img = m_slot_images.try_get(id);
+		if (img == nullptr || !img->registered || img->depth_id) return false;
+		if (GcProtegida(*img) || GcGpuSuciaRetiene(*img)) return prot_n++, false;
+		if (img->IsSparse() || TexNativa::AnyOwned(img->info.data.address, img->info.data.End())) return nat_n++, false;
+		if (TextureOffload::Overlaps(img->info.data.address, img->info.data.size)) return offl_n++, false;
+		ids.push_back(id);
+		return false;
+	});
+	uint64_t n = 0, bytes = 0;
+	for (const auto id: ids) {
+		const auto* img = m_slot_images.try_get(id);
+		if (img == nullptr || !img->registered) continue;
+		bytes += img->info.data.size;
+		n++;
+		VramSaverAdd(VramEvicted, 1);
+		VramSaverAdd(VramEvictedBytes, img->info.data.size);
+		DeleteImage(id);
+		LiveCounters::Add(LiveCounters::GcImageDeletes);
+	}
+	const uint64_t ram1 = NativeLazyCommit::ProcessPrivateRamMiB();
+	const double   ms   = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	std::printf("[bossrush-soltar] %llu texturas, %llu MiB VRAM, %lld MiB RAM soltadas en %.1f ms (viaje %llu: marca %llu, "
+	            "llegada %llu, ahora %llu; se quedan: RT/profundidad/pintadas por la GPU %llu, nativas %llu, copia RAM soltada %llu)\n",
+	            static_cast<unsigned long long>(n), static_cast<unsigned long long>(bytes >> 20u),
+	            static_cast<long long>(ram0 >= ram1 ? ram0 - ram1 : -static_cast<long long>(ram1 - ram0)), ms,
+	            static_cast<unsigned long long>(pedido), static_cast<unsigned long long>(marca),
+	            static_cast<unsigned long long>(llegada_tick), static_cast<unsigned long long>(tick),
+	            static_cast<unsigned long long>(prot_n), static_cast<unsigned long long>(nat_n), static_cast<unsigned long long>(offl_n));
+	std::fflush(stdout);
+}
+
 void TextureCache::RunGarbageCollector() {
 	EraseRetired();
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
 	RamSpillPass(tick); // (VRAM-RAM-SPILL)
+	BossRushSoltarPass(tick); // (BOSSRUSH-SOLTAR)
 	ResVivoPass(tick);  // (reescalado-vivo 3) los RT del tamano viejo tras un cambio de resolucion en vivo
 	if (tick == 0) { // (POOL8) que pool del juego se aplico (lo pone el lanzador: texturePoolSizeMiBs)
 		const char* pool = std::getenv("KYTY_DS_TEXTURE_POOL_MB");

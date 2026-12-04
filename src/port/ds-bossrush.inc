@@ -1756,6 +1756,7 @@ void TravelWorker(int b) {
 	            ar.ent2 >= 0 ? (std::string(" y ") + std::to_string(ar.ent2)).c_str() : "");
 	std::fflush(stdout);
 	if (bit != 0) return TravelFail(boss, "la bandera del jefe no se pudo poner a 0");
+	BossRushSoltar::Pedir(); // (BOSSRUSH-SOLTAR) la marca del mundo que se deja: lo no usado desde aqui se suelta al llegar
 	// 2. The game's own warp to the arena's start, and the player standing there.
 	if (allant) {
 		if (!AllantGo()) return TravelFail(boss, "el viaje al Nexo de abajo no terminó");
@@ -1788,6 +1789,7 @@ void TravelWorker(int b) {
 	std::printf("[bossrush] %s: mapa 0x%08x; entidad %d %s, vida %d/%d en %.1f %.1f %.1f; jugador en %.1f %.1f %.1f (a %.1f m del punto %d, a %.1f m del jefe)\n",
 	            boss.name, MapUid(), ar.ent, c ? "encontrada" : "NO encontrada", hp, mx, bpos[0], bpos[1], bpos[2], me[0], me[1], me[2], Dist3(me, ar.sp),
 	            ar.spawn, c ? Dist3(me, bpos) : -1.0f);
+	BossRushSoltar::Llegado(); // (BOSSRUSH-SOLTAR) mundo nuevo cargado y dibujando: el render suelta el anterior
 	std::fflush(stdout);
 	if (st != 0 || hp <= 0) return TravelFail(boss, c ? "el jefe ya está muerto en la arena" : "el jefe no está en la arena (entidad " + std::to_string(ar.ent) + ")");
 	// (brini) Every boss: at its fog door, the game's own crossing fired (CrossFog), under the Boss Rush's fog.
