@@ -3344,6 +3344,31 @@ void BufferCache::InvalidateMemoryForWrite(uint64_t vaddr, uint64_t size) {
 	});
 }
 
+// (cull-nativo LOD, 12-04 cuelgue tras volver de Boss Rush, log 20261204-082154-306: "render escribiendo LOD 1 (3002 ms)",
+// cerrojos del cull libres) InvalidateMemoryForWrite -> DiscardGpuWrites -> DrainGuestReadback -> FinishGuestReadback
+// espera SIN TOPE (`copied.wait`) a que un hilo del juego copie una lectura de vuelta; ese hilo espera el tick / la cola
+// de lecturas de la GPU, que avanza el propio hilo de render: interbloqueo. Aqui: si hay una lectura sin copiar en esas
+// paginas, no se hace nada (false) y el dispatch va a la GPU como siempre.
+bool BufferCache::TryInvalidateMemoryForWriteNoWait(uint64_t vaddr, uint64_t size) {
+	if (size == 0 || !GuestRange {vaddr, size}.Valid() || !GuestGpu::IsGpuThread()) return false;
+	if (m_active_guest_readbacks != 0 && Spec::Current() == nullptr) {
+		const auto first = vaddr & ~(TRACKER_PAGE_SIZE - 1);
+		const auto last  = (vaddr + size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+		const auto n     = last - first;
+		for (size_t slot = 0; slot < GuestReadbackSlots; ++slot) {
+			const auto& request = m_guest_readbacks[slot];
+			if (!request || request->copied.load(std::memory_order_acquire)) continue;
+			if (first >= request->begin + request->size || (first < request->begin && n <= request->begin - first)) continue;
+			if (std::ranges::any_of(request->pages, [&](const GuestRange& page) {
+				    return first < page.End() && (first >= page.address || n > page.address - first);
+			    }))
+				return false;
+		}
+	}
+	InvalidateMemoryForWrite(vaddr, size);
+	return true;
+}
+
 // As ReadMemoryOnGpu for a write, but only the GPU-written bytes of the first and last page outside [vaddr, vaddr +
 // size) are read back (the rest of those pages); the others are dropped: the write replaces them. A GPU write still
 // under way to the range races the guest's write on the console too.
