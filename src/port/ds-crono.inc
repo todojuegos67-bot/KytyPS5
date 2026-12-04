@@ -363,27 +363,33 @@ void Draw(float width, float height) {
 	}
 	const float el   = g_active.load() ? std::chrono::duration<float>(now - g_t0).count() : static_cast<float>(kTotal);
 	const int   left = std::max(0, static_cast<int>(kTotal - el));
-	// ---- the small timer, top right
-	const ImVec2 corner {width - 40 * unit - 230 * unit, 36 * unit};
+	// ---- the small timer, (hud-br) bottom-right, semi-transparent, sized from its text
 	if (g_active.load()) {
-		const float w = std::round(230 * unit), h = std::round(108 * unit);
-		const ImVec2 p0 = corner, p1 {p0.x + w, p0.y + h};
-		SoulsUi::Panel(dl, p0, p1, unit * 0.7f, 0.9f, tm);
 		char tt[16];
 		std::snprintf(tt, sizeof(tt), "%d:%02d", left / 60, left % 60);
 		const bool  hurry = left <= 10 || (static_cast<int>(el) % 300) >= 290;
 		const float pulse = hurry ? 0.5f + 0.5f * std::sin(tm * 6.2832f) : 0.0f;
-		SoulsUi::Ink(dl, df, std::round(34 * unit), {p0.x + 14 * unit, p0.y + 8 * unit}, hurry ? DsStyle::C(SoulsUi::kBloodHi, 0.75f + 0.25f * pulse) : DsStyle::C(DsStyle::kBone, 1), tt);
+		const float ia = SoulsUi::kHudInk, pad = std::round(12 * unit), ts = std::round(30 * unit);
 		const std::string ph = std::string(I18n::T("Fase ")) + std::to_string(std::min(g_phase + 1, kPhases)) + "/4";
-		SoulsUi::Ink(dl, f, std::round(15 * unit), {p0.x + 140 * unit, p0.y + 16 * unit}, DsStyle::C(DsStyle::kBoneDim, 1), ph);
-		const float glow = std::exp(-std::chrono::duration<float>(now - g_point_at).count() * 1.5f);
 		const std::string pt = std::to_string(g_points) + " " + I18n::T("pts");
-		Pvp::Glow(dl, f, std::round(19 * unit), {p0.x + 14 * unit, p0.y + 50 * unit}, pt, g_point_at.time_since_epoch().count() != 0 ? glow : 0.0f, 1.0f);
 		const int nm = MedalOf(g_points);
 		const int need = nm == 0 ? kBronze : nm == 1 ? kSilver : nm == 2 ? kGold : 0;
-		Medal(dl, {p1.x - 24 * unit, p0.y + 60 * unit}, 10 * unit, nm, 0.0f, 0.3f);
 		const std::string nx = need > 0 ? std::string(I18n::T("siguiente: ")) + std::to_string(need) : std::string(I18n::T("oro conseguido"));
-		SoulsUi::Ink(dl, f, std::round(14 * unit), {p0.x + 14 * unit, p0.y + 78 * unit}, DsStyle::C(DsStyle::kBoneDim, 1), nx);
+		const ImVec2 tz = df->CalcTextSizeA(ts, FLT_MAX, 0, "00:00");
+		const float  pw = f->CalcTextSizeA(std::round(15 * unit), FLT_MAX, 0, ph.c_str()).x;
+		const float  lw = std::max(f->CalcTextSizeA(std::round(18 * unit), FLT_MAX, 0, pt.c_str()).x + 30 * unit, f->CalcTextSizeA(std::round(14 * unit), FLT_MAX, 0, nx.c_str()).x);
+		const float  w  = std::round(pad * 2 + std::max(tz.x + 16 * unit + pw, lw));
+		const float  h  = std::round(pad * 2 + tz.y + 4 * unit + 18 * unit * 1.3f + 14 * unit * 1.2f);
+		const ImVec2 p0 = SoulsUi::CornerSlot(width, height, w, h, unit), p1 {p0.x + w, p0.y + h};
+		SoulsUi::Panel(dl, p0, p1, unit * 0.7f, SoulsUi::kHudPanel, tm);
+		SoulsUi::Ink(dl, df, ts, {p0.x + pad, p0.y + pad}, hurry ? DsStyle::C(SoulsUi::kBloodHi, ia * (0.75f + 0.25f * pulse)) : DsStyle::C(DsStyle::kBone, ia), tt);
+		SoulsUi::Ink(dl, f, std::round(15 * unit), {std::round(p1.x - pad - pw), std::round(p0.y + pad + (tz.y - 15 * unit) * 0.5f)}, DsStyle::C(DsStyle::kBoneDim, ia), ph);
+		float y = std::round(p0.y + pad + tz.y + 4 * unit);
+		const float glow = std::exp(-std::chrono::duration<float>(now - g_point_at).count() * 1.5f);
+		Pvp::Glow(dl, f, std::round(18 * unit), {p0.x + pad, y}, pt, g_point_at.time_since_epoch().count() != 0 ? glow : 0.0f, ia);
+		Medal(dl, {p1.x - pad - 10 * unit, y + 9 * unit}, 10 * unit, nm, 0.0f, 0.3f);
+		y += std::round(18 * unit * 1.3f);
+		SoulsUi::Ink(dl, f, std::round(14 * unit), {p0.x + pad, y}, DsStyle::C(DsStyle::kBoneDim, ia), nx);
 	}
 	// ---- (crono3) "¿Abandonar el Contrarreloj?" — centred stone panel, two candle-lit plates (No chosen first)
 	if (g_confirm) {
@@ -422,7 +428,7 @@ void Draw(float width, float height) {
 	const float cx = width * 0.5f;
 	// 1. the timer flies from the corner to the centre and becomes the scoreboard (0..0.9 s)
 	const float fly = SoulsUi::Ease(t / 0.9f);
-	const ImVec2 from {corner.x + 115 * unit, corner.y + 54 * unit}, to {cx, height * 0.28f};
+	const ImVec2 from {width * 0.97f - 100 * unit, height * 0.97f - 50 * unit}, to {cx, height * 0.28f};
 	const ImVec2 at {from.x + (to.x - from.x) * fly, from.y + (to.y - from.y) * fly};
 	const float  bw = (230 + 470 * fly) * unit, bh = (108 + 92 * fly) * unit;
 	SoulsUi::Panel(dl, {at.x - bw * 0.5f, at.y - bh * 0.5f}, {at.x + bw * 0.5f, at.y + bh * 0.5f}, unit, a, tm, t);
