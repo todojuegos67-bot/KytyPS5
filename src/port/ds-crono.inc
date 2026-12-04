@@ -51,6 +51,10 @@ constexpr Hito kHitos[] = {
 
 std::mutex                            m;
 std::atomic<bool>                     g_active {false};
+bool                                  g_confirm = false; // (crono3) "¿Abandonar el Contrarreloj?" open
+int                                   g_confirm_yes = 0; // 1 Sí, 0 No (No by default)
+std::chrono::steady_clock::time_point g_confirm_at {};
+std::atomic<bool>                     g_leaving {false};  // (crono3) the way to the Nexus after abandoning
 std::chrono::steady_clock::time_point g_t0 {}, g_ask {};
 int                                   g_phase = 0, g_points = 0, g_kills = 0, g_next_hito = 0;
 std::vector<int>                      g_route;           // spots of the 4 phases
@@ -201,15 +205,15 @@ void AutoStart() {
 }
 void Tick() {
 	AutoStart();
+	{ // the prizes still owed (also after the run's end: the final prize)
+		std::lock_guard pl(Pvp::m);
+		Pvp::GiveItems();
+	}
 	if (!g_active.load()) return;
 	if (!Nivel::Enabled()) { // offline: the kills polled here (online: Nivel::Tick polls and calls OnKill)
 		Loader::DemonsSoulsInmortal::Kill k[16];
 		const int n = Loader::DemonsSoulsInmortal::PollKills(k, 16);
 		for (int i = 0; i < n; i++) OnKill(k[i].max_hp);
-	}
-	{
-		std::lock_guard pl(Pvp::m);
-		Pvp::GiveItems();
 	}
 	std::lock_guard lock(m);
 	const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_t0).count();
@@ -222,19 +226,79 @@ void Tick() {
 	}
 }
 
-bool OnEvent(const SDL_Event& e) { // F6: start (twice within 3 s), or stop
-	if (e.type != SDL_KEYDOWN || e.key.repeat != 0 || e.key.keysym.sym != SDLK_F6) return false;
+// (crono3) Abandoning: the game's own travel to the Nexus (the engine command "+cp11_loadLevel 0 1 forceReload=true
+// unlockArchstones=false" through Loader::DemonsSoulsWarp::QueueCommand, the way Boss Rush returns to the Nexus) under
+// the port's fog; the final screen shows what was won until then. Own thread.
+void LeaveToNexus() {
+	using namespace std::chrono_literals;
+	{
+		std::lock_guard lock(m);
+		g_fog_text = I18n::T("Volviendo al Nexo");
+		g_fog_at   = std::chrono::steady_clock::now();
+	}
+	g_traveling = true;
+	std::this_thread::sleep_for(1500ms);
+	const bool ok = Loader::DemonsSoulsWarp::QueueCommand("+cp11_loadLevel 0 1 forceReload=true unlockArchstones=false") && BossRush::WaitLoad();
+	std::this_thread::sleep_for(1500ms);
+	std::printf("[crono] abandono: viaje al Nexo %s (mapa 0x%08x)\n", ok ? "hecho" : "FALLO", BossRush::MapUid());
+	std::fflush(stdout);
+	g_traveling = false;
+	g_leaving   = false;
+	std::lock_guard lock(m);
+	Finish();
+}
+void Answer(bool yes) { // (m held)
+	g_confirm = false;
+	if (!yes || !g_active.load()) return;
+	std::printf("[crono] abandonado (confirmado): niebla y viaje al Nexo\n");
+	g_active  = false;
+	g_leaving = true;
+	std::thread(LeaveToNexus).detach();
+}
+// F6: out of a run, twice within 3 s starts it (as before); during a run, once opens "¿Abandonar el Contrarreloj?"
+// (Sí / No, No chosen; keyboard Left / Right + Enter, S / N, Esc = No; pad D-pad + A, B = No).
+bool OnEvent(const SDL_Event& e) {
 	const auto now = std::chrono::steady_clock::now();
+	{
+		std::lock_guard lock(m);
+		if (g_confirm) {
+			if (e.type == SDL_KEYDOWN) {
+				if (e.key.repeat != 0) return true;
+				switch (e.key.keysym.sym) {
+					case SDLK_LEFT:
+					case SDLK_RIGHT: g_confirm_yes ^= 1; break;
+					case SDLK_RETURN:
+					case SDLK_KP_ENTER: Answer(g_confirm_yes == 1); break;
+					case SDLK_s: Answer(true); break;
+					case SDLK_n:
+					case SDLK_ESCAPE:
+					case SDLK_F6: Answer(false); break;
+					default: break;
+				}
+				return true;
+			}
+			if (e.type == SDL_CONTROLLERBUTTONDOWN) {
+				switch (e.cbutton.button) {
+					case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+					case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: g_confirm_yes ^= 1; break;
+					case SDL_CONTROLLER_BUTTON_A: Answer(g_confirm_yes == 1); break;
+					case SDL_CONTROLLER_BUTTON_B: Answer(false); break;
+					default: break;
+				}
+				return true;
+			}
+			return false;
+		}
+	}
+	if (e.type != SDL_KEYDOWN || e.key.repeat != 0 || e.key.keysym.sym != SDLK_F6) return false;
 	if (g_active.load()) {
 		std::lock_guard lock(m);
-		if (now - g_ask < std::chrono::seconds(3)) {
-			std::printf("[crono] abandonado a mano\n");
-			Finish();
-		} else {
-			g_ask = now;
-		}
+		g_confirm     = true;
+		g_confirm_yes = 0;
+		g_confirm_at  = now;
 		return true;
 	}
+	if (g_leaving.load()) return true;
 	if (Invocar::g_net_state.load() != 0 || BossRush::Active() || !Inv::Ready()) {
 		std::printf("[crono] no se puede empezar ahora (en sesion online, en Boss Rush o sin partida cargada)\n");
 		std::fflush(stdout);
@@ -252,20 +316,20 @@ bool OnEvent(const SDL_Event& e) { // F6: start (twice within 3 s), or stop
 bool Visible() {
 	std::lock_guard lock(m);
 	const auto now = std::chrono::steady_clock::now();
-	return g_active.load() || g_end || now - g_ask < std::chrono::seconds(3) || g_fog > 0.001f;
+	return g_active.load() || g_end || g_confirm || g_leaving.load() || now - g_ask < std::chrono::seconds(3) || g_fog > 0.001f;
 }
 
 // A spinning medal: a coin seen at an angle (its width by |cos|), the metal's glow.
-void Medal(ImDrawList* dl, ImVec2 c, float r, int medal, float spin, float glow) {
+void Medal(ImDrawList* dl, ImVec2 c, float r, int medal, float spin, float glow, float alpha = 1.0f) {
 	static const DsStyle::Rgb face[4] = {{90, 90, 96}, {176, 112, 60}, {200, 204, 214}, {236, 194, 84}};
 	static const DsStyle::Rgb rim[4]  = {{50, 50, 56}, {100, 60, 30}, {110, 114, 124}, {150, 110, 30}};
 	const float w = std::max(0.06f, std::fabs(std::cos(spin)));
-	for (int k = 4; k >= 1; k--) dl->AddCircleFilled(c, r * (1.0f + 0.25f * k), DsStyle::C(face[medal], 0.05f * glow), 48);
-	dl->AddEllipseFilled(c, {r * w, r}, DsStyle::C(rim[medal], 1), 0.0f, 48);
-	dl->AddEllipseFilled(c, {r * 0.82f * w, r * 0.82f}, DsStyle::C(face[medal], 1), 0.0f, 48);
-	dl->AddEllipse(c, {r * 0.6f * w, r * 0.6f}, DsStyle::C(rim[medal], 1), 0.0f, 48, std::max(1.0f, r * 0.06f));
-	if (w > 0.4f) DsStyle::Rhombus(dl, c, r * 0.22f * w, DsStyle::C(rim[medal], 0.9f)); // the demon's-soul rhombus in its middle
-	dl->AddEllipseFilled({c.x - r * 0.3f * w, c.y - r * 0.32f}, {r * 0.16f * w, r * 0.12f}, IM_COL32(255, 255, 255, static_cast<int>(110 + 100 * glow)), 0.0f, 16);
+	for (int k = 4; k >= 1; k--) dl->AddCircleFilled(c, r * (1.0f + 0.25f * k), DsStyle::C(face[medal], 0.05f * glow * alpha), 48);
+	dl->AddEllipseFilled(c, {r * w, r}, DsStyle::C(rim[medal], alpha), 0.0f, 48);
+	dl->AddEllipseFilled(c, {r * 0.82f * w, r * 0.82f}, DsStyle::C(face[medal], alpha), 0.0f, 48);
+	dl->AddEllipse(c, {r * 0.6f * w, r * 0.6f}, DsStyle::C(rim[medal], alpha), 0.0f, 48, std::max(1.0f, r * 0.06f));
+	if (w > 0.4f) DsStyle::Rhombus(dl, c, r * 0.22f * w, DsStyle::C(rim[medal], 0.9f * alpha)); // the demon's-soul rhombus in its middle
+	dl->AddEllipseFilled({c.x - r * 0.3f * w, c.y - r * 0.32f}, {r * 0.16f * w, r * 0.12f}, IM_COL32(255, 255, 255, static_cast<int>((110 + 100 * glow) * alpha)), 0.0f, 16);
 }
 
 void Draw(float width, float height) {
@@ -320,6 +384,34 @@ void Draw(float width, float height) {
 		Medal(dl, {p1.x - 24 * unit, p0.y + 60 * unit}, 10 * unit, nm, 0.0f, 0.3f);
 		const std::string nx = need > 0 ? std::string(I18n::T("siguiente: ")) + std::to_string(need) : std::string(I18n::T("oro conseguido"));
 		SoulsUi::Ink(dl, f, std::round(14 * unit), {p0.x + 14 * unit, p0.y + 78 * unit}, DsStyle::C(DsStyle::kBoneDim, 1), nx);
+	}
+	// ---- (crono3) "¿Abandonar el Contrarreloj?" — centred stone panel, two candle-lit plates (No chosen first)
+	if (g_confirm) {
+		const float since = std::chrono::duration<float>(now - g_confirm_at).count();
+		const float a     = SoulsUi::Smooth(0.0f, 0.25f, since);
+		DsStyle::Vignette(dl, {0, 0}, {width, height}, a * 0.45f);
+		const float  w = std::round(640 * unit), h = std::round(200 * unit);
+		const ImVec2 p0 {std::round(width * 0.5f - w * 0.5f), std::round(height * 0.42f - h * 0.5f + (1.0f - SoulsUi::Ease(since / 0.3f)) * 16 * unit)}, p1 {p0.x + w, p0.y + h};
+		SoulsUi::Panel(dl, p0, p1, unit, a, tm, since);
+		const std::string q  = SoulsUi::Caps(I18n::T("¿Abandonar el Contrarreloj?"));
+		ImFont*           qf = SoulsUi::TitleFor(q);
+		const float       qs = std::round(26 * unit), qtr = std::round(qs * 0.08f);
+		const float       qw = SoulsUi::Heading(nullptr, qf, qs, {0, 0}, q, 1, qtr);
+		SoulsUi::Heading(dl, qf, qs, {std::round(p0.x + (w - qw) * 0.5f), p0.y + 34 * unit}, q, a, qtr);
+		const std::string sub = std::string(I18n::T("Llevas ")) + std::to_string(g_points) + " " + I18n::T("puntos") + ". " + I18n::T("Volverás al Nexo con lo conseguido.");
+		const ImVec2      sz  = f->CalcTextSizeA(std::round(17 * unit), FLT_MAX, 0, sub.c_str());
+		SoulsUi::Ink(dl, f, std::round(17 * unit), {std::round(p0.x + (w - sz.x) * 0.5f), p0.y + 78 * unit}, DsStyle::C(DsStyle::kBoneDim, a), sub);
+		const char* opt[2] = {I18n::T("Sí"), I18n::T("No")};
+		for (int k = 0; k < 2; k++) {
+			const bool   sel = (k == 0) == (g_confirm_yes == 1);
+			const float  bw = std::round(150 * unit), bh = std::round(44 * unit);
+			const float  bx = std::round(width * 0.5f + (k == 0 ? -bw - 20 * unit : 20 * unit));
+			const ImVec2 b0 {bx, p1.y - bh - 26 * unit}, b1 {bx + bw, p1.y - 26 * unit};
+			DsStyle::CandlePlate(dl, b0, b1, sel ? 1.0f : 0.0f, sel ? 1.0f : 0.15f, a, tm, unit);
+			const ImVec2 oz = f->CalcTextSizeA(std::round(22 * unit), FLT_MAX, 0, opt[k]);
+			SoulsUi::Ink(dl, f, std::round(22 * unit), {std::round(b0.x + (bw - oz.x) * 0.5f), std::round(b0.y + (bh - oz.y) * 0.5f)},
+			             sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * 0.75f), opt[k]);
+		}
 	}
 	// ---- the final screen
 	if (!g_end) return;
