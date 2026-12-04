@@ -371,13 +371,14 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("multijugador_amigos", s->online_friends); // (chat1)
 	boo("chat_traducir", s->chat_translate); // (chat-tr)
 	num("chat_voz", s->voice_mode); // (voz1)
-	if (s->voice_mode < 0 || s->voice_mode > 2) s->voice_mode = 1;
+	s->voice_mode = s->voice_mode == 0 ? 0 : 1; // (voz2) 1 / 2 (push to talk / open mic of the voz1 build): on
+	boo("chat_voz_micro", s->voice_mic); // (voz2) absent (a new install, the voz1 build): silenced
 	str("chat_voz_tecla", s->voice_key);
 	if (s->voice_key.empty()) s->voice_key = "V";
 	num("chat_voz_volumen", s->voice_volume);
 	s->voice_volume = std::clamp(s->voice_volume, 0, 200);
 	str("chat_voz_silenciados", s->voice_muted);
-	boo("chat_voz_aviso_visto", s->voice_notice);
+	boo("chat_voz_aviso_visto2", s->voice_notice); // (voz2)
 	boo("telemetria_rendimiento", s->telemetry); // (telemetria1)
 	boo("sin_trucos", s->no_cheats); // (stats1)
 	boo("randomizer", s->randomizer); // (rando1)
@@ -758,15 +759,17 @@ std::string SettingsText(const Settings& s) {
 	  << "multijugador_amigos=" << s.online_friends << "\n"
 	  << "; Traducir chat: 1 los mensajes recibidos se ven en el idioma del menu (Google / MyMemory, gratis)\n"
 	  << "chat_traducir=" << b(s.chat_translate) << "\n"
-	  << "; Chat de voz con los jugadores de tu sesion (cooperativo / duelo): 0 apagado, 1 pulsar para hablar, 2 micro abierto\n"
+	  << "; Chat de voz con los jugadores de tu sesion (cooperativo / duelo): 0 desactivado (ni se oye ni se habla), 1 activado\n"
 	  << "chat_voz=" << s.voice_mode << "\n"
-	  << "; Tecla para hablar (nombre de tecla de SDL: V, B, Left Alt...). Mando: boton del micro (DualSense) / Compartir (Xbox Series), o START + Cuadrado\n"
+	  << "; Tu micro en el chat de voz (micro abierto): 0 silenciado (no se captura nada), 1 activo. Se cambia en F3 o con la tecla de abajo\n"
+	  << "chat_voz_micro=" << b(s.voice_mic) << "\n"
+	  << "; Tecla para silenciar / activar tu micro (nombre de tecla de SDL: V, B, Left Alt...). Mando: boton del micro (DualSense) / Compartir (Xbox Series), o START + Cuadrado\n"
 	  << "chat_voz_tecla=" << s.voice_key << "\n"
 	  << "; Volumen de las voces en % (0-200)\n"
 	  << "chat_voz_volumen=" << s.voice_volume << "\n"
 	  << "; Jugadores silenciados en el chat de voz (nombres de cuenta separados por comas)\n"
 	  << "chat_voz_silenciados=" << s.voice_muted << "\n"
-	  << "chat_voz_aviso_visto=" << b(s.voice_notice) << "\n"
+	  << "chat_voz_aviso_visto2=" << b(s.voice_notice) << "\n"
 	  << "; Enviar datos de rendimiento (anonimos): 1 al cerrar el juego se manda un resumen (FPS, tirones, CPU, grafica, RAM, VRAM) a nuestro servidor para optimizar el port. Sin nombre, cuenta ni IP. 0: no se envia nada\n"
 	  << "telemetria_rendimiento=" << b(s.telemetry) << "\n"
 	  << "; Deshabilitar trucos y mejoras: 1 el menu F2 no ofrece trucos, armas, objetos, almas ni nivel, y todos quedan apagados\n"

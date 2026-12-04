@@ -274,12 +274,14 @@ struct Settings {
 	std::string online_password;
 	bool        online_pending = false; // (cuenta-auto) multijugador_cuenta_pendiente=1: name + password chosen at JUGAR, not created on the server yet (it did not answer): created in the background
 	bool        chat_translate = true; // (chat-tr) chat_traducir: the messages received, in the menu language
-	// (voz1) Chat de voz with the players of the same session (co-op / duel): 0 off, 1 push to talk (default), 2 open mic.
+	// (voz1) Chat de voz with the players of the same session (co-op / duel). (voz2) 0 off, 1 on (default; the voz1 build's
+	// 2, open mic, reads as 1): the others are heard, my microphone is open mic unless silenced (voice_mic).
 	int         voice_mode   = 1;   // chat_voz
-	std::string voice_key    = "V"; // chat_voz_tecla: SDL key name for push to talk (pad: the mic button / START + Square)
+	bool        voice_mic    = false; // (voz2) chat_voz_micro: 0 my microphone silenced (default, also for the voz1 build's settings), 1 active
+	std::string voice_key    = "V"; // chat_voz_tecla: SDL key name that toggles my microphone (pad: the mic button / START + Square)
 	int         voice_volume = 100; // chat_voz_volumen: 0-200 %
 	std::string voice_muted;        // chat_voz_silenciados: account names, comma separated
-	bool        voice_notice = false; // chat_voz_aviso_visto: the first-time notice was shown
+	bool        voice_notice = false; // chat_voz_aviso_visto2: the first-time notice was shown ((voz2) a new key: the voz1 one told push to talk)
 	bool        telemetry = true; // (telemetria1) telemetria_rendimiento: the anonymous performance summary of each session to our server (ds-telemetria.h)
 	std::string online_friends; // (chat1) multijugador_amigos: account names, comma separated
 	// [Avanzado]

@@ -1,12 +1,16 @@
 // (voz1) The voice chat's place in the port's overlay (the voice itself: ds-voz.cpp). Included by ds-menu.cpp after
 // ChatUi and before ds-invocar.inc (the F3 list has the "Chat de voz" row and mutes players).
-//  - Talk: hold V (chat_voz_tecla in settings.ini; an SDL key name), or the pad's mic button (DualSense: SDL's MISC1;
-//    Xbox Series: Share), or START + Square (X) (ds-invocar.inc: START is already held back for START + Cross).
-//    None of these is taken from the game (V is not in the game's keyboard map; MISC1 is no PS5 button).
-//  - F3 list: the last row "Chat de voz: ..." cycles Apagado -> Pulsar para hablar -> Micro abierto (Enter / Cross);
-//    M / Square (X) on a player mutes it. Saved at once in settings.ini (a worker thread writes the file).
-//  - A small indicator on the left of the screen: who is speaking (and "Tú"), only while someone speaks. Nothing is
-//    drawn, nor any overlay frame asked, when nobody speaks (WantsOverlay reads one atomic).
+//  - (voz2) Open mic always, silenced by default: V (chat_voz_tecla in settings.ini; an SDL key name), the pad's mic
+//    button (DualSense: SDL's MISC1; Xbox Series: Share) or START + Square (X) (ds-invocar.inc: START is already held
+//    back for START + Cross) toggle my microphone Silenciado / Activo. None of these is taken from the game (V is not
+//    in the game's keyboard map; MISC1 is no PS5 button). Silenced, the capture device is closed (nothing captured);
+//    the others are still heard. chat_voz_micro=0/1 in settings.ini (0, silenced, the default).
+//  - F3 list: the last row "Micro: Silenciado / Activo" toggles it (Enter / Cross); M / Square (X) on a player mutes
+//    it. Saved at once in settings.ini (a worker thread writes the file). The voice chat itself (on / off) and the
+//    volume are the launcher's.
+//  - On the left of the screen: a small microphone (crossed out when silenced) while there is a session with voice,
+//    and who is speaking (and "Tú") while someone speaks. Nothing is drawn, nor any overlay frame asked, without a
+//    session with voice (WantsOverlay reads two atomics).
 namespace VozUi {
 namespace V = ::Port::Voz;
 
@@ -20,23 +24,21 @@ std::string Token() { return ::Libs::Network::Online::Token(); }
 
 std::string KeyLabel() { return SDL_GetKeyName(g_key.load()); } // "V" (chat_voz_tecla)
 
-const char* ModeName(int m) {
-	return m == V::kOff ? I18n::T("Apagado") : m == V::kOpen ? I18n::T("Micro abierto") : I18n::T("Pulsar para hablar");
-}
+const char* MicName(bool on) { return on ? I18n::T("Activo") : I18n::T("Silenciado"); } // (voz2)
 
-// settings.ini: chat_voz, chat_voz_silenciados, chat_voz_aviso_visto (read again and written whole, off the frame).
+// settings.ini: chat_voz_micro, chat_voz_silenciados, chat_voz_aviso_visto (read again and written whole, off the frame).
 void SaveNow() {
-	const int         mode   = V::GetMode();
+	const bool        mic    = V::MicOn();
 	const std::string muted  = V::MutedCsv();
 	const bool        notice = g_noticed.load();
-	for (Settings* s: {&g_saved, &g_edit}) s->voice_mode = mode, s->voice_muted = muted, s->voice_notice = s->voice_notice || notice;
+	for (Settings* s: {&g_saved, &g_edit}) s->voice_mic = mic, s->voice_muted = muted, s->voice_notice = s->voice_notice || notice;
 	const std::string ini = g_rt.ini_path;
-	std::thread([ini, mode, muted, notice] {
+	std::thread([ini, mic, muted, notice] {
 		static std::mutex m;
 		std::lock_guard   lock(m);
 		Settings          on_disk;
 		if (!LoadSettings(ini, &on_disk)) return;
-		on_disk.voice_mode   = mode;
+		on_disk.voice_mic    = mic;
 		on_disk.voice_muted  = muted;
 		on_disk.voice_notice = on_disk.voice_notice || notice;
 		(void)SaveSettings(ini, on_disk);
@@ -48,6 +50,7 @@ void Start() {
 	if (g_started.load(std::memory_order_relaxed) || !Invocar::Enabled()) return;
 	if (g_started.exchange(true)) return;
 	V::SetMode(g_saved.voice_mode);
+	V::SetMicOn(g_saved.voice_mic); // (voz2) silenced unless chat_voz_micro=1
 	V::SetVolume(g_saved.voice_volume);
 	V::SetMuted(g_saved.voice_muted);
 	g_noticed = g_saved.voice_notice;
@@ -66,8 +69,8 @@ void Tick() {
 		{
 			std::lock_guard tl(ChatUi::g_cm);
 			ChatUi::Toast(I18n::T("Chat de voz"),
-			              V::GetMode() == V::kOpen ? I18n::T("Micro abierto con los jugadores de tu sesión. Cámbialo o apágalo en F3.")
-			                                       : I18n::T("Mantén V (mando: botón del micro o START + Cuadrado) para hablar con los jugadores de tu sesión. Apágalo en F3."),
+			              V::MicOn() ? I18n::T("Tu micro está activo: te oyen los jugadores de tu sesión. Siléncialo con V (mando: botón del micro o START + Cuadrado) o en F3.")
+			                         : I18n::T("Oyes a los jugadores de tu sesión; tu micro está silenciado. Actívalo con V (mando: botón del micro o START + Cuadrado) o en F3."),
 			              true);
 		}
 		std::printf("[voz] aviso de privacidad mostrado (primera vez)\n");
@@ -77,10 +80,17 @@ void Tick() {
 	}
 }
 
-void Cycle() { // the F3 row (window thread)
-	const int m = (V::GetMode() + 1) % 3;
-	V::SetMode(m);
+// (voz2) My microphone Silenciado <-> Activo: the F3 row, V, the pad's mic button, START + Square (window thread).
+void ToggleMic() {
+	if (!g_started.load() || V::GetMode() == V::kOff) return;
+	const bool on = !V::MicOn();
+	V::SetMicOn(on);
 	g_pending = 1;
+	{
+		std::lock_guard tl(ChatUi::g_cm);
+		ChatUi::Toast(I18n::T("Chat de voz"), on ? I18n::T("Micro activo") : I18n::T("Micro silenciado"), true);
+	}
+	Bump();
 }
 bool ToggleMute(const std::string& name) {
 	const bool on = V::ToggleMuted(name);
@@ -89,34 +99,23 @@ bool ToggleMute(const std::string& name) {
 	g_pending = 1;
 	return on;
 }
-void PadTalk(bool down) {
-	if (g_started.load()) V::SetTalk(1, down);
-}
-
-// Window thread, first of all: the push to talk. Never takes the event (the game and the menus see it as before).
+// Window thread, first of all: V / the mic button toggle my microphone. Never takes the event (the game and the menus
+// see it as before). Not while a text is typed (the chat): a "v" there is a letter.
 void OnEvent(const SDL_Event& e, bool menu_open) {
 	if (!g_started.load(std::memory_order_relaxed)) return;
 	switch (e.type) {
 		case SDL_KEYDOWN:
-			if (e.key.repeat == 0 && !menu_open && e.key.keysym.sym == g_key.load()) V::SetTalk(0, true);
-			break;
-		case SDL_KEYUP:
-			if (e.key.keysym.sym == g_key.load()) V::SetTalk(0, false);
+			if (e.key.repeat == 0 && !menu_open && e.key.keysym.sym == g_key.load() && SDL_IsTextInputActive() == SDL_FALSE) ToggleMic();
 			break;
 		case SDL_CONTROLLERBUTTONDOWN:
-			if (e.cbutton.button == SDL_CONTROLLER_BUTTON_MISC1 && !menu_open) V::SetTalk(1, true);
-			break;
-		case SDL_CONTROLLERBUTTONUP:
-			if (e.cbutton.button == SDL_CONTROLLER_BUTTON_MISC1) V::SetTalk(1, false);
-			break;
-		case SDL_WINDOWEVENT:
-			if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) V::SetTalk(0, false), V::SetTalk(1, false);
+			if (e.cbutton.button == SDL_CONTROLLER_BUTTON_MISC1 && !menu_open) ToggleMic();
 			break;
 		default: break;
 	}
 }
 
-bool Wanted() { return V::IndicatorWanted(); }
+// (voz2) the mic icon while there is a session with voice, and who speaks: two relaxed atomic loads
+bool Wanted() { return V::IndicatorWanted() || V::Active(); }
 
 // A small microphone: the capsule, the stand's arc, the foot.
 void MicGlyph(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
@@ -127,17 +126,27 @@ void MicGlyph(ImDrawList* dl, ImVec2 c, float s, ImU32 col) {
 	dl->AddLine({c.x - s * 0.22f, c.y + s * 0.55f}, {c.x + s * 0.22f, c.y + s * 0.55f}, col, std::max(1.0f, s * 0.1f));
 }
 
-// Who speaks: left side, under the middle, each name with a soul light that breathes with its voice.
+// (voz2) My microphone's state: a small microphone, gold when active, dim and crossed out (red) when silenced.
+void MicState(ImDrawList* dl, ImVec2 c, float unit, bool on) {
+	dl->AddCircleFilled(c, 15 * unit, DsStyle::C(DsStyle::kInk, 0.72f), 20);
+	dl->AddCircle(c, 15 * unit, DsStyle::C(DsStyle::kGold, on ? 0.55f : 0.3f), 20, std::max(1.0f, unit));
+	MicGlyph(dl, c, 13.0f * unit, on ? DsStyle::C(DsStyle::kGoldHi, 0.95f) : DsStyle::C(DsStyle::kBoneDim, 0.8f));
+	if (!on) dl->AddLine({c.x - 9 * unit, c.y + 9 * unit}, {c.x + 9 * unit, c.y - 9 * unit}, IM_COL32(230, 120, 100, 235), std::max(1.5f, 2.2f * unit));
+}
+
+// Who speaks: left side, under the middle, each name with a soul light that breathes with its voice; above them, my
+// microphone's state (only while there is a session with voice).
 void Draw(float width, float height) {
 	if (!Wanted()) return;
+	const float unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
+	auto*       dl   = ImGui::GetForegroundDrawList();
+	if (V::Active()) MicState(dl, {std::round(46 * unit), std::round(height * 0.58f - 26 * unit)}, unit, V::MicOn());
+	if (!V::IndicatorWanted()) return; // the icon alone: drawn again only when it changes (ds-voz.cpp Indicator bumps)
 	const auto talkers = V::Talkers();
 	if (talkers.empty()) {
 		Bump();
 		return;
 	}
-	const float unit = std::max(std::min(width / 1920.0f, height / 1080.0f), 0.5f);
-	auto*       dl   = ImGui::GetForegroundDrawList();
-	ImFont*     f    = SoulsUi::Text();
 	const float ts = std::round(22 * unit), row = std::round(34 * unit), tm = static_cast<float>(Anim::Now());
 	float       y  = std::round(height * 0.58f);
 	for (const auto& t: talkers) {
