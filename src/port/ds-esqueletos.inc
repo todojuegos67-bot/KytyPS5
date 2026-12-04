@@ -6,14 +6,19 @@
 //     EnableLogic(id, true)
 // (their MSB typedata +0x30 = 7000, the collapsed stay animation, in all 30 of 4-1). Other maps have no such event, so
 // nothing wakes them. Here, with the randomizer on and outside 4-1, the same calls are made on the game thread when the
-// player comes within 30 m, through the game's own functions on the character (Ghidra, eboot 01.007.000; the Lua
-// table built by FUN_002455c0, each name followed by its function):
-//   StopLoopAnimation  0x217950 -> FUN_001fc8a0: chr by entity, FUN_00335290(chr) then FUN_0038ac70(chr+0x38 ChrCtrl);
-//   SetSpStayAndDamageAnimId 0x21c110 -> FUN_00207d60: ChrCtrl +0x250 stay, +0x254 damage, +0x258 the third, +0x260 = 1;
-//   EnableLogic 0x216c10 -> FUN_001fa5e0: chr by entity, then its vtable +800 (chr, on, 0).
-// The character itself is used (the entity of a randomizer slot may be -1), so the same functions are called past
-// their entity lookup. The rise animation 7001 is not played (its call needs the event manager's id path): the AI
-// stands it up. Each skeleton once per load. Logs [esqueletos].
+// player comes within 30 m, with the game's own functions on the character (Ghidra, eboot 01.007.000). The Lua table
+// (FUN_002455c0): each registration is "CALL [RAX+0x58]" with RSI = the function's descriptor and RDX = its name; the
+// descriptor's function (+8) is stored BEFORE that call (the LEA after a call fills the NEXT descriptor):
+//   StopLoopAnimation        desc 0x27b4020 -> 0x217930 -> FUN_001fa450(man, id): chr by entity, then FUN_00335120(chr)
+//   PlayAnimation            desc 0x27b39d8 -> 0x2166d0 -> FUN_001fa010(man, id, anim, 0, 0, 0): if !FUN_00334440(chr):
+//                            chr+0x57e bit 11 = 0, FUN_00324fa0(chr, anim, 0)
+//   SetSpStayAndDamageAnimId desc 0x27b5be0 -> 0x21c0f0 -> FUN_00207d60(man, id, stay, damage, -1): ChrCtrl +0x250 stay,
+//                            +0x254 damage, +0x258 -1, +0x260 = 1
+//   EnableLogic              desc 0x27b3b88 -> 0x216bf0 -> FUN_001fa530(man, id, on): FUN_00331700(chr, on); then if
+//                            vtable+0x120(chr) and FUN_00326a00(chr) != 0: its +0x50 / +0x58 = the 16 bytes at 0x2514450
+// The same calls are made on the character itself (the entity of a randomizer slot may be -1), in the script's order:
+// StopLoopAnimation, PlayAnimation 7001 (the rise), SetSpStayAndDamageAnimId(-1, -1), EnableLogic(true). The collision
+// is left as is (outside 4-1 nobody turned it off). Each skeleton once per load. Logs [esqueletos].
 namespace Esqueletos {
 namespace Inv = Loader::DemonsSoulsInventory;
 
@@ -53,20 +58,32 @@ void Tick() {
 		woken.insert(c);
 		const int32_t npc = BossRush::Rd32s(c + 0xac);
 		Inv::Post([c, ctrl, model, npc, d] {
-			using Check = bool(KYTY_SYSV_ABI*)(uint64_t chr);
-			using Stop  = void(KYTY_SYSV_ABI*)(uint64_t ctrl);
-			using Logic = void(KYTY_SYSV_ABI*)(uint64_t chr, int on, int extra);
-			if (BossRush::Rd64(c + 0x38) != ctrl) return; // gone meanwhile
-			if (reinterpret_cast<Check>(BossRush::kEb + 0x335290)(c)) reinterpret_cast<Stop>(BossRush::kEb + 0x38ac70)(ctrl); // StopLoopAnimation
-			*reinterpret_cast<volatile int32_t*>(ctrl + 0x250) = -1;                                                         // SetSpStayAndDamageAnimId(-1, -1)
+			using Chr1  = uint64_t(KYTY_SYSV_ABI*)(uint64_t chr);
+			using Anim  = void(KYTY_SYSV_ABI*)(uint64_t chr, int anim, int extra);
+			using Logic = void(KYTY_SYSV_ABI*)(uint64_t chr, int on);
+			constexpr uint64_t E = BossRush::kEb;
+			if (BossRush::Rd64(c + 0x38) != ctrl || BossRush::Rd32s(c + 0x710) <= 0) return; // gone or dead meanwhile
+			reinterpret_cast<Chr1>(E + 0x335120)(c); // StopLoopAnimation
+			bool anim = false;
+			if ((reinterpret_cast<Chr1>(E + 0x334440)(c) & 0xff) == 0) { // PlayAnimation(7001): the rise
+				*reinterpret_cast<volatile uint32_t*>(c + 0x57e) &= ~0x800u;
+				reinterpret_cast<Anim>(E + 0x324fa0)(c, 7001, 0);
+				anim = true;
+			}
+			*reinterpret_cast<volatile int32_t*>(ctrl + 0x250) = -1; // SetSpStayAndDamageAnimId(-1, -1)
 			*reinterpret_cast<volatile int32_t*>(ctrl + 0x254) = -1;
 			*reinterpret_cast<volatile int32_t*>(ctrl + 0x258) = -1;
 			*reinterpret_cast<volatile uint8_t*>(ctrl + 0x260) = 1;
-			const uint64_t vt = BossRush::Rd64(c);
-			const uint64_t fn = vt ? BossRush::Rd64(vt + 800) : 0;
-			if (fn != 0) reinterpret_cast<Logic>(fn)(c, 1, 0); // EnableLogic(true)
-			std::printf("[esqueletos] esqueleto c%d (NpcParam %d) a %.1f m: animacion de tumbado parada, espera especial anulada, logica %s\n", model, npc, d,
-			            fn != 0 ? "ON" : "sin funcion");
+			reinterpret_cast<Logic>(E + 0x331700)(c, 1); // EnableLogic(true)
+			const uint64_t vt = BossRush::Rd64(c), f120 = vt ? BossRush::Rd64(vt + 0x120) : 0;
+			if (f120 != 0 && (reinterpret_cast<Chr1>(f120)(c) & 0xff) != 0) {
+				const uint64_t ai = reinterpret_cast<Chr1>(E + 0x326a00)(c);
+				if (ai != 0) {
+					std::memcpy(reinterpret_cast<void*>(ai + 0x50), reinterpret_cast<const void*>(E + 0x2514450), 16);
+				}
+			}
+			std::printf("[esqueletos] esqueleto c%d (NpcParam %d) a %.1f m: parada la animacion de tumbado, %s, espera especial anulada, logica ON\n", model, npc,
+			            d, anim ? "animacion 7001 de levantarse" : "sin animacion (ocupado)");
 			std::fflush(stdout);
 		});
 	}
