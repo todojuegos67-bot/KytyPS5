@@ -961,6 +961,7 @@ struct Server {
 	std::map<std::string, std::vector<J>>  inv_resp;      // inviter name -> answers not delivered yet
 	std::map<std::string, double>          inv_seen;      // name -> last "lista" (in the game with F3 on)
 	std::map<std::string, std::array<double, 3>> inv_pos; // (invocar7) host accountId -> where its F3 guests appear
+	std::map<std::string, std::string> inv_pos_extra; // (invfall1) host accountId -> ";r=..;u=..;b=.." (facing, map uid, zone)
 	J                                      niveles = J::Obj(); // (nivel1) name -> points (niveles.json)
 	// (regalo1) The gifts for the online points: one each time the account's total crosses a multiple of 50. regalos.json:
 	// name -> {"hasta": the points already rewarded (a multiple of 50; the first time: the total then, so old points give
@@ -1323,6 +1324,8 @@ struct Server {
 			std::array<double, 3> v {};
 			if (const J* acc = psn.accounts.Get(name); acc != nullptr && std::sscanf(id.c_str(), "%lf,%lf,%lf", &v[0], &v[1], &v[2]) == 3) {
 				inv_pos[acc->Get("accountId")->AsStr()] = v;
+				const size_t sc = id.find(';'); // (invfall1) the rest goes to its guests as it came
+				inv_pos_extra[acc->Get("accountId")->AsStr()] = sc != std::string::npos && id.size() - sc < 1200 ? id.substr(sc) : std::string();
 				Log("invocar: " + name + " invoca en " + id);
 			}
 		} else if (op == "responder" || op == "cancelar") {
@@ -1393,7 +1396,8 @@ struct Server {
 				if (auto hp = inv_pos.find(ia->second.first); hp != inv_pos.end()) {
 					char b[96];
 					std::snprintf(b, sizeof(b), "%.4f,%.4f,%.4f", hp->second[0], hp->second[1], hp->second[2]);
-					out.Set("destino", J::Str(b));
+					const auto ex = inv_pos_extra.find(ia->second.first); // (invfall1)
+					out.Set("destino", J::Str(std::string(b) + (ex != inv_pos_extra.end() ? ex->second : std::string())));
 				}
 		RondaBarrer(); // (ronda1) rounds whose session is gone or whose player left the game
 		if (auto c = copas.find(name); c != copas.end()) { // (ronda1) the cups of the rounds I was in, once
