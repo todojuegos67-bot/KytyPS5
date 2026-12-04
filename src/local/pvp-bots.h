@@ -149,11 +149,20 @@ inline bool Apply(const std::string& path, std::vector<uint8_t>& b) {
 		// Entity 231 KEPT: the 1-1 script's own lines for her (her death event 62, her corpse) still work; what hid her
 		// (InvalidBackRead(231) unless the world tendency is black) is taken out of the script in memory (ApplyScript).
 		const float   pos[3] = {14.5f, 21.23f, -155.0f};
-		const int32_t coll   = 766;
+		// (pvp-bots5) Log 20261204-020831-820: at the spot (Warp_forEvent) but never drawn and never moving: out of the
+		// active draw groups. Ghidra FUN_006c0df0 (0x6c1d1c..0x6c1db3): at load each character takes the DrawGroups
+		// (+0x44, 16 bytes) of the collision part its typedata +0x1C names (h0003B0 = part 766: draw 0xf/0x8, disp 0x8),
+		// and only the groups of the collision the player stands on are drawn and updated (her original 764 was the
+		// execution-ground's, 766 the courtyard's: neither is the archstone's floor). Now: collision -1 (she keeps her
+		// own groups) and her own DrawGroups (+0x44) and DispGroups (+0x54, 16 bytes each) all set: drawn and updated in
+		// every group of 1-1, wherever the player stands.
+		const int32_t coll   = -1;
 		std::memcpy(b.data() + p + 0x20, pos, 12);
 		std::memcpy(b.data() + td + 0x1C, &coll, 4);
+		std::memset(b.data() + p + 0x44, 0xFF, 32);
 		std::printf("[pvp-bot] m02_00: fantasma negro c0000_0008 (parte %d, entidad 231) movido a %.1f %.1f %.1f (5 m delante de la piedra), colision %d\n", i,
 		            pos[0], pos[1], pos[2], coll);
+		std::printf("[pvp-bot] grupos de dibujo (+0x44) y de visualizacion (+0x54) del bot: todos (activo en cualquier zona de 1-1)\n");
 		DressBot();
 		std::fflush(stdout);
 		return true;
