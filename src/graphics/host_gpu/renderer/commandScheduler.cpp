@@ -669,7 +669,7 @@ namespace SubidaTl {
 inline bool On() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_SUBIDA_TIMELINE");
-		return v != nullptr && *v == '1';
+		return v == nullptr || *v != '0'; // (04/12) encendido por defecto: probado sin texturas rotas (log 20261204-023716-213)
 	}();
 	return on;
 }
