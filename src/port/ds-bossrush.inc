@@ -2023,8 +2023,8 @@ void Leave(const char* why) { // why: Spanish key
 bool UnaCarga() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_BOSSRUSH_UNA_CARGA");
-		const bool  b = v != nullptr && v[0] == '1';
-		std::printf("[bossrush] vuelta tras morir: %s\n", b ? "UNA carga (KYTY_BOSSRUSH_UNA_CARGA=1)" : "dos cargas como antes (KYTY_BOSSRUSH_UNA_CARGA=1 deja una)");
+		const bool  b = !(v != nullptr && v[0] == '0'); // (04/12) por defecto
+		std::printf("[bossrush] vuelta tras morir: %s\n", b ? "UNA carga (por defecto; KYTY_BOSSRUSH_UNA_CARGA=0 deja dos)" : "dos cargas como antes (KYTY_BOSSRUSH_UNA_CARGA=0)");
 		std::fflush(stdout);
 		return b;
 	}();
