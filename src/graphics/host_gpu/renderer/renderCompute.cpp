@@ -791,7 +791,7 @@ AsyncComputeDispatches& AsyncComputeState() {
 		made.hold_ms        = static_cast<int64_t>(number("KYTY_ASYNC_COMPUTE_HOLD_MS", 250.0, 0.0, 60000.0));
 		if (made.on) {
 			std::printf("Async compute pipelines: on (KYTY_ASYNC_COMPUTE_PIPELINES=1): %.1f ms of compiles a frame on the "
-			            "GPU thread (KYTY_ASYNC_COMPUTE_SYNC_MS), then on the compile workers, waited for %.1f ms a frame "
+			            "GPU thread (KYTY_ASYNC_COMPUTE_SYNC_MS), then on the compile workers, waited for %.1f ms a frame, never skipped (blocks past it) "
 			            "(KYTY_ASYNC_COMPUTE_WAIT_MS), the dispatch skipped meanwhile for at most %lld ms "
 			            "(KYTY_ASYNC_COMPUTE_HOLD_MS)\n",
 			            static_cast<double>(made.sync_budget_us) / 1000.0, static_cast<double>(made.wait_budget_us) / 1000.0,
@@ -1621,7 +1621,11 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 				}
 				if (async_pipeline == nullptr) {
 					const auto first = async.skipping.try_emplace(compute_program.id, begin).first->second;
-					if (keep || begin - first >= std::chrono::milliseconds(async.hold_ms)) {
+					// (fix 04/12: two GPU device losts in Boss Rush, 095319/083340, came after skipped dispatches: a
+					// game compute pass that writes indirect args / addresses must never be dropped. Never skip: past
+					// the wait budget the GPU thread blocks for the worker's pipeline.)
+					(void)first;
+					{
 						const auto held_begin = time_now();
 						async_pipeline        = cache.TryCreateComputePipelineAsync(input_info, compute_program, How::Block);
 						async.total.held++;
