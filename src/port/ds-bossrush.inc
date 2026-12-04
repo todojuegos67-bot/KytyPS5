@@ -245,6 +245,125 @@ bool SnapshotNow(std::string* err) {
 	return false;
 }
 
+// ---- (bossrush-allant) King Allant's travel (KYTY_BOSSRUSH_ALLANT=1, off by default: not tried in the game yet) ----
+// Ghidra (eboot 01.007.000) and the game's own m01.luabnd (m01_00_00_00.lua, Bluepoint's port of the PS3 script):
+//  - The boss: the activity table (FUN_006561a0, record 0x282d890 "Allant", flag at +0x38 = 16952, boss bit +0x20 = 1,
+//    area +0x24 = 1: the Nexus) is the 17th boss; every other boss record (+0x20 = 1) already has its travel. The fight
+//    is in the Nexus map itself (m01_00_00_00, MAPUID 0x01000000), far below the stone pillar: the MSB's
+//    c4000_0015 (event entity 821, "the demon that guards the Demon's Soul") at 10.05 -588.12 -265.62.
+//  - The game's way there: OnEvent_42_2 (the keystone 1140 at the top, offered only once flag 40 "the jump down to the
+//    last boss" is set and 70 "last boss dead" is not) runs proxy:WarpNextStage(1, 0, 0, 0, 2101): the Lua proxy
+//    FUN_00216300 -> FUN_002f0fd0(MAPUID 0x01000000) (WorldMap *(0x27bf378) +0xc), FUN_002ed9b0(2101) (the init-pos
+//    event, +0x90; +0x94 the last one, read by GetLastPlayerInitPosEventId FUN_002f1080), FUN_002f1110(1) (+0x8: the
+//    stage change). 2101 = MSB c0000_0024 at 8.89 -578.61 -109.11, the bottom of the stone pillar (2100 the top,
+//    2102 "inside the Old One", used only after the boss is dead). cp11_loadLevel cannot reach it: FUN_01471e30(0, 1)
+//    gives the Nexus with no init pos (-1, the top).
+//  - The flags the map's Initialize reads (Nexus block-local, < 0xc80: the current block's bits at bits[flag >> 3]
+//    (FUN_002a7550 / FUN_002a7400, Lua SetEventFlag proxy FUN_00216ca0), the other blocks' at bits + 0x8d0 +
+//    400 * (block - 1), the current block at bits + 0x3cd3 (FUN_002a7460)): 40 false -> the boss is invalidated
+//    (InvalidCharactor 821) and the way down has no collision; 39 false with the 5 areas cleared -> the release
+//    cutscene; 60 -> the Old One's cutscene; 70 true -> the boss dead. 61 (fog), 72 / 73 (voices), 422 (the fight's
+//    start, region 2061: EnableLogic 821, the boss bar) are reset by the script itself while 70 is false.
+//  - So: (1) the Nexus loaded the usual way (cp11_loadLevel 0 1) if the player is not there; (2) on the game thread,
+//    in the Nexus: 39, 40, 60 on, 70 / 62 / 61 / 422 / 72 / 73 off, in the current area and in the Nexus block's own
+//    copy; (3) the game's WarpNextStage(1, 0, 0, 0, 2101) (FUN_00216300 itself, with the guards cp11_loadLevel uses:
+//    PlayerGameData and the player's ChrIns present); (4) the boss found by its event entity 821 (ChrInsMan
+//    *(0x27cf378): sorted {id, index} pairs at +0x200, count +0x1f8, ChrIns array +0x18, size +0x20: FUN_00350930,
+//    the lookup FUN_001f8f60 makes for ids < 10000) and the player put 10 m from it. The way back is the usual one
+//    (cp11_gameLoad: all the flag areas, the Nexus block's copy included, come back from the save).
+constexpr uint32_t kAllantFlag   = 16952;
+constexpr uint32_t kNexusUid     = 0x01000000;
+constexpr int32_t  kAllantEntity = 821;
+bool AllantTravel() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_BOSSRUSH_ALLANT");
+		const bool  b = v != nullptr && v[0] == '1';
+		std::printf("[bossrush] viaje al Rey Allant: %s\n", b ? "ENCENDIDO (KYTY_BOSSRUSH_ALLANT=1, experimental)" : "apagado (KYTY_BOSSRUSH_ALLANT=1 lo enciende)");
+		std::fflush(stdout);
+		return b;
+	}();
+	return on;
+}
+bool CanTravel(const Boss& b) { return b.world != 0 || (b.flag == kAllantFlag && AllantTravel()); }
+// The character with this event entity id (FUN_00350930's table), 0 none.
+uint64_t ChrByEntity(int32_t id) {
+	const uint64_t man = Rd64(kEb + 0x27cf378);
+	if (man == 0) return 0;
+	const int32_t  n = Rd32s(man + 0x1f8), size = Rd32s(man + 0x20);
+	const uint64_t pairs = Rd64(man + 0x200), arr = Rd64(man + 0x18);
+	for (int32_t i = 0; i < n && i < 8192 && pairs != 0 && arr != 0; i++) {
+		int32_t e[2] {};
+		if (!Libs::LibKernel::Memory::NativeGuardedRead(e, reinterpret_cast<const void*>(pairs + 8u * static_cast<uint64_t>(i)), 8)) return 0;
+		if (e[0] == id) return static_cast<uint32_t>(e[1]) < static_cast<uint32_t>(size) ? Rd64(arr + 8u * static_cast<uint64_t>(static_cast<uint32_t>(e[1]))) : 0;
+	}
+	return 0;
+}
+// A level load seen through: the player's place unreadable, then readable again (false: nothing happened in 10 s or
+// no end in 60 s).
+bool WaitLoad() {
+	using namespace std::chrono_literals;
+	float xyz[3] {}, yaw = 0;
+	bool  gone = false;
+	for (int i = 0; i < 600; i++) {
+		const bool here = Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw);
+		if (!here) gone = true;
+		if (gone && here) return true;
+		if (i == 100 && !gone) return false;
+		std::this_thread::sleep_for(100ms);
+	}
+	return false;
+}
+// Steps (1) to (3) above; true once the player stands in the lower Nexus. Logged.
+bool AllantGo() {
+	using namespace std::chrono_literals;
+	if (MapUid() != kNexusUid) {
+		const char* cmd = "+cp11_loadLevel 0 1 forceReload=true unlockArchstones=false";
+		std::printf("[bossrush] Rey Allant: primero al Nexo (%s)\n", cmd);
+		std::fflush(stdout);
+		if (!Loader::DemonsSoulsWarp::QueueCommand(cmd) || !WaitLoad()) return false;
+		std::this_thread::sleep_for(3s);
+	}
+	if (MapUid() != kNexusUid) {
+		std::printf("[bossrush] Rey Allant: no estoy en el Nexo (mapa 0x%08x)\n", MapUid());
+		return false;
+	}
+	static constexpr uint8_t kWarpNextStage[12] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x10, 0x4c};
+	auto done = std::make_shared<std::atomic<int>>(0), block = std::make_shared<std::atomic<int>>(-1); // (outlive a late job)
+	Inv::Post([done, block] {
+		const uint64_t bits = Rd64(RandoTrofeos::kFlagsPtr), gdm = Rd64(kEb + 0x27e6948), man = Rd64(kEb + 0x27cf378);
+		uint8_t        code[sizeof(kWarpNextStage)] {}, b = 0;
+		if (bits < 0x10000 || gdm == 0 || Rd64(gdm + 0x10) == 0 || man == 0 || Rd64(man + 0x258) == 0 || MapUid() != kNexusUid ||
+		    !Gr(kEb + 0x216300, code, sizeof(code)) || std::memcmp(code, kWarpNextStage, sizeof(code)) != 0 || !Gr(bits + 0x3cd3, &b, 1)) {
+			*done = -1;
+			return;
+		}
+		*block = b;
+		const auto put = [bits, b](uint32_t f, bool on) {
+			for (int area = 0; area < 2; area++) {
+				if (area == 1 && (b < 1 || b > 8)) break;
+				auto* p = reinterpret_cast<volatile uint8_t*>(bits + (area == 0 ? 0 : 0x8d0 + 400u * (b - 1u)) + (f >> 3u));
+				*p      = static_cast<uint8_t>(on ? (*p | (1u << (f & 7u))) : (*p & ~(1u << (f & 7u))));
+			}
+		};
+		for (const uint32_t f: {39u, 40u, 60u}) put(f, true);
+		for (const uint32_t f: {70u, 62u, 61u, 422u, 72u, 73u}) put(f, false);
+		using WarpNextStage = uint64_t(KYTY_SYSV_ABI*)(uint64_t proxy, int area, int block, int x, int y, int init_pos);
+		reinterpret_cast<WarpNextStage>(kEb + 0x216300)(0, 1, 0, 0, 0, 2101); // (the proxy argument is not read)
+		*done = 1;
+	});
+	for (int i = 0; i < 50 && done->load() == 0; i++) std::this_thread::sleep_for(100ms);
+	std::printf("[bossrush] Rey Allant: banderas del Nexo (bloque %d) 39/40/60 a 1, 70/62/61/422/72/73 a 0 y WarpNextStage(1,0,0,0,2101): %s\n",
+	            block->load(), done->load() == 1 ? "hecho" : "FALLO");
+	std::fflush(stdout);
+	if (done->load() != 1 || !WaitLoad()) return false;
+	std::this_thread::sleep_for(2s);
+	float xyz[3] {}, yaw = 0;
+	const bool here = Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw);
+	std::printf("[bossrush] Rey Allant: en el mapa 0x%08x, jugador en %.1f %.1f %.1f (abajo del pilar: y < -500)\n", MapUid(), xyz[0], xyz[1], xyz[2]);
+	std::fflush(stdout);
+	return here && MapUid() == kNexusUid && xyz[1] < -500.0f;
+}
+
 // ---- Travel (=2, EXPERIMENTAL) ----
 // The game thread: the boss's defeated flag to 0 in the global area (FUN_002a7550's layout), then the level reloaded by
 // the game's own command; once the player is back in the world, the character of the boss's strength nearest to the
@@ -266,32 +385,32 @@ void TravelWorker(int b) {
 		cleared = 1;
 	});
 	for (int i = 0; i < 50 && cleared.load() == 0; i++) std::this_thread::sleep_for(100ms);
+	const bool allant = boss.flag == kAllantFlag; // (bossrush-allant) the Nexus below the stone pillar, see AllantGo
 	char cmd[96];
-	std::snprintf(cmd, sizeof(cmd), "+cp11_loadLevel %d %d forceReload=true unlockArchstones=false", boss.world, boss.level);
+	if (allant) std::snprintf(cmd, sizeof(cmd), "WarpNextStage(1,0,0,0,2101) del juego");
+	else std::snprintf(cmd, sizeof(cmd), "+cp11_loadLevel %d %d forceReload=true unlockArchstones=false", boss.world, boss.level);
 	std::printf("[bossrush] viaje (experimental) a %s: bandera %u a 0 (%s), %s\n", boss.name, boss.flag, cleared.load() == 1 ? "hecho" : "FALLO", cmd);
 	std::fflush(stdout);
-	if (cleared.load() != 1 || !Loader::DemonsSoulsWarp::QueueCommand(cmd)) {
+	if (cleared.load() != 1 || (allant ? !AllantGo() : !Loader::DemonsSoulsWarp::QueueCommand(cmd))) {
 		std::lock_guard lock(g_m);
 		Say(I18n::T("No se pudo viajar a la arena (experimental)."));
 		return;
 	}
-	// The load: the player's place unreadable, then readable again.
 	float xyz[3] {}, yaw = 0;
-	bool  gone = false;
-	for (int i = 0; i < 600; i++) {
-		const bool here = Loader::DemonsSoulsWarp::PlayerPlace(xyz, &yaw);
-		if (!here) gone = true;
-		if (gone && here) break;
-		if (i == 100 && !gone) break; // (10 s and it never went: the command did nothing visible)
-		std::this_thread::sleep_for(100ms);
-	}
+	if (!allant) WaitLoad(); // the load: the player's place unreadable, then readable again
 	std::this_thread::sleep_for(4s);
 	const uint64_t man = Rd64(kEb + 0x27cf378), me = PlayerChr(), arr = man ? Rd64(man + 0x18) : 0;
 	const int32_t  n   = man ? Rd32s(man + 0x24) : 0;
 	uint64_t       best = 0;
 	int32_t        best_hp = 0;
 	float          bpos[3] {};
-	for (int32_t i = 0; i < n && i < 4096 && arr != 0; i++) {
+	if (allant) { // (bossrush-allant) the boss by its event entity (821), not by its strength (the Nexus has strong NPCs)
+		const uint64_t c = ChrByEntity(kAllantEntity), ctrl = c ? Rd64(c + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
+		const int32_t  hp = c ? Rd32s(c + 0x710) : 0, mx = c ? Rd32s(c + 0x718) : 0;
+		if (c != 0 && c != me && hp > 0 && body != 0 && Gr(body + 0x20, bpos, 12)) best = c, best_hp = mx;
+		std::printf("[bossrush]   Rey Allant (entidad %d): %s vida %d/%d en %.1f %.1f %.1f\n", kAllantEntity, best ? "encontrado," : "NO encontrado", hp, mx, bpos[0], bpos[1], bpos[2]);
+	}
+	for (int32_t i = 0; i < n && i < 4096 && arr != 0 && !allant; i++) {
 		const uint64_t c = Rd64(arr + 8u * static_cast<uint64_t>(i));
 		if (c == 0 || c == me) continue;
 		const int32_t hp = Rd32s(c + 0x710), mx = Rd32s(c + 0x718);
@@ -411,7 +530,7 @@ void Enter(int boss) { // boss: -1 the sandbox only (=1) or all defeated in orde
 			std::vector<uint8_t> f;
 			ReadFlags(&f);
 			for (int i = 0; i < kBossCount; i++)
-				if (kBosses[i].world != 0 && Bit(f, kBosses[i].flag) == 1) g_queue.push_back(i);
+				if (CanTravel(kBosses[i]) && Bit(f, kBosses[i].flag) == 1) g_queue.push_back(i);
 		}
 		const char* in = Mode() == 2 ? "Boss Rush: dentro. Al terminar vuelves a donde estabas, sin cerrar el juego."
 		                             : "Boss Rush: dentro. Tu partida está a salvo en la copia.";
@@ -764,9 +883,9 @@ std::vector<Row> Rows() { // (g_m held)
 		const auto& b    = kBosses[i];
 		const int   dead = have ? Bit(f, b.flag) : -1;
 		std::string t    = std::string(I18n::T(b.name)) + "  ·  " + I18n::T(TierText(b.tier));
-		const bool  can  = Mode() == 2 && p == Phase::Off && dead >= 0 && b.world != 0; // (bossrush2) defeated or not
+		const bool  can  = Mode() == 2 && p == Phase::Off && dead >= 0 && CanTravel(b); // (bossrush2) defeated or not; (bossrush-allant) Allant with KYTY_BOSSRUSH_ALLANT=1
 		if (Mode() == 2 && dead == 0) t += std::string("  ") + I18n::T("(aún no derrotado)");
-		if (Mode() == 2 && b.world == 0) t += std::string("  ") + I18n::T("(sin viaje)");
+		if (Mode() == 2 && !CanTravel(b)) t += std::string("  ") + I18n::T("(sin viaje)");
 		r.push_back({can ? 1 : -1, i, t, !can && Mode() == 2});
 	}
 	return r;
