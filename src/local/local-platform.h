@@ -82,6 +82,7 @@ uint32_t ReadOpenFileAt(uint64_t file, uint64_t offset, void* buffer, uint32_t s
 // (lectura-sin-cache, KYTY_LECTURA_SIN_CACHE=1) The smallest read call taken uncached (0: off), and ReadOpenFileAt
 // through an uncached twin of the kept file (no copy in the Windows file cache). 0: not read (read it the cached way).
 uint32_t UncachedReadMinBytes();
+uint64_t AvailablePhysicalBytes(); // (apr-cache) RAM fisica libre; 0 si no se sabe
 uint32_t ReadOpenFileAtUncached(uint64_t file, uint64_t offset, void* buffer, uint32_t size);
 // A kept file read whole once, in the background (the first call for the path; Windows only): its later reads come from
 // the system file cache.

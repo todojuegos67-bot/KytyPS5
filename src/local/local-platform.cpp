@@ -1015,6 +1015,12 @@ uint32_t UncachedReadMinBytes() {
 	return min;
 }
 
+uint64_t AvailablePhysicalBytes() {
+	MEMORYSTATUSEX m {};
+	m.dwLength = sizeof(m);
+	return GlobalMemoryStatusEx(&m) != 0 ? m.ullAvailPhys : 0;
+}
+
 uint32_t ReadOpenFileAtUncached(uint64_t file, uint64_t offset, void* buffer, uint32_t size) {
 	if (file == 0 || size == 0) return 0;
 	auto&  u    = Uncached();
@@ -1071,6 +1077,29 @@ uint32_t ReadOpenFileAtUncached(uint64_t file, uint64_t offset, void* buffer, ui
 	const auto start = std::chrono::steady_clock::now();
 	GuestLazyCommit::Prefault(buffer, size);
 	uint32_t done = 0;
+	// (apr-directa) Destino y desplazamiento alineados a sector (los bufferes grandes del juego: texturas .ctxc y bancos
+	// .bnk, leidos por bpe::File::ReadAsync eboot 0x8308a0 a su propio bufer): el disco escribe directo en la memoria del
+	// juego, sin el bufer de rebote ni su memcpy (log 20261204-100835-859: sky_boletarian_01_col.chunk0.ctxc, 64 MiB,
+	// read=16-20 + copy=16 ms en el hilo que espera el juego). Si Windows no puede escribir ahi (pagina vigilada:
+	// ERROR_NOACCESS) ese trozo se lee de nuevo por el rebote: mismos bytes.
+	static const bool apr_directa = [] {
+		const char* v = std::getenv("KYTY_APR_DIRECTA");
+		return v == nullptr || v[0] != '0';
+	}();
+	if (apr_directa && (reinterpret_cast<uintptr_t>(buffer) & (Sector - 1)) == 0 && (offset & (Sector - 1)) == 0) {
+		constexpr uint64_t Piece = uint64_t {16} << 20u;
+		while (size - done >= Sector) {
+			const auto  want = static_cast<DWORD>(std::min<uint64_t>((size - done) & ~(Sector - 1), Piece));
+			OVERLAPPED  o {};
+			const auto  at = offset + done;
+			o.Offset       = static_cast<DWORD>(at);
+			o.OffsetHigh   = static_cast<DWORD>(at >> 32u);
+			DWORD got      = 0;
+			if (ReadFile(twin, static_cast<uint8_t*>(buffer) + done, want, &got, &o) == 0) break; // (el rebote, abajo)
+			done += got;
+			if (got < want) break; // (el final del fichero)
+		}
+	}
 	while (done < size) {
 		const uint64_t at    = offset + done;
 		const uint64_t begin = at & ~(Sector - 1);
@@ -3799,6 +3828,10 @@ uint32_t ReadOpenFileAt(uint64_t /*file*/, uint64_t /*offset*/, void* /*buffer*/
 void PrefetchKeptFile(const std::string& /*path*/) {}
 
 uint32_t UncachedReadMinBytes() {
+	return 0;
+}
+
+uint64_t AvailablePhysicalBytes() {
 	return 0;
 }
 
