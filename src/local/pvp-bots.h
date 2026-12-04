@@ -146,7 +146,7 @@ inline uint64_t Row(uint64_t tab, int32_t id) {
 }
 
 // (pvp-bots10) The chain's strength: victories so far (Cadena sets it before each travel). Bot N+1 = +9 % per victory
-// of HP (chr +0x718/+0x710, ds-pvp.inc) and of attack stats (CharaInit baseStr/Dex/Mag/Fai +12/+16/+20/+24, from which
+// of toughness (pvp-bots12: damage taken / factor, inmortal hook; its HP is never written) and of attack stats (CharaInit baseStr/Dex/Mag/Fai +12/+16/+20/+24, from which
 // the game computes an NPC player's attack rating), at most x2. Victory 0 = the bot as it was (factor 1).
 inline std::atomic<int> g_level {0};
 inline float Strength() { return std::min(1.0f + 0.09f * static_cast<float>(std::max(g_level.load(), 0)), 2.0f); }
