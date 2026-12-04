@@ -571,6 +571,7 @@ void VisitHost(const std::string& host, const std::string& world, bool known, co
 		std::fflush(stdout);
 		return;
 	}
+	if (world.empty() && !RandoMsb::Enabled()) return; // (rando-pasivo) los dos sin randomizer: nada que cambiar
 	std::string seed;
 	int         diff  = 2;
 	bool        cross = false;
@@ -604,7 +605,8 @@ void Start() {
 	std::printf("[invocar] activo (KYTY_INVOCAR=1): F3 lista de jugadores en el juego, cuenta %s\n", name.c_str());
 	Libs::Network::Online::SetGameThreadHook(&GameThreadTick); // (invocar6)
 	On::SetRandoAdopta(RandoMsb::VisitReady()); // (rando-visita)
-	if (RandoMsb::VisitReady()) std::printf("[rando] online: puedes entrar en mundos con otro randomizer o sin el (se usa el del anfitrion mientras estas alli)\n");
+	if (RandoMsb::VisitReady()) std::printf("[rando] online: puedes entrar en mundos con otro randomizer o sin el (se usa el del anfitrion mientras estas alli)%s\n",
+	                                        RandoMsb::Enabled() ? "" : " [pasivo: tu mundo, original]");
 	SoulsUi::Bell::Prepare(); // (souls-ui) the countdown's bells made now, on a worker thread (never at the countdown)
 	std::fflush(stdout);
 	std::thread([name, pass] {
@@ -1198,6 +1200,7 @@ void Draw(float width, float height) {
 			if (note[0] == 'h') ChatUi::Toast(who, std::string(I18n::T("Usando el randomizer de ")) + who, true);
 			else if (note[0] == 'n') ChatUi::Toast(who, I18n::T("Mundo sin randomizer: enemigos originales"), true);
 			else if (note[0] == 'f') ChatUi::Toast(who, I18n::T("Su randomizer no cabe en tu partida: ves el tuyo"), false);
+			else if (note[0] == 'w') ChatUi::Toast("Randomizer", I18n::T("De vuelta en tu mundo: enemigos originales"), true);
 			else ChatUi::Toast("Randomizer", I18n::T("De vuelta en tu mundo: tu randomizer"), true);
 		}
 	}
