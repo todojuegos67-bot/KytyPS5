@@ -2379,6 +2379,77 @@ double NativeResidentShare(const void* guest, uint64_t size, uint32_t samples) {
 #endif
 }
 
+// (subida-ceros) NtQueryVirtualMemory(MemoryWorkingSetExInformation): for a page not in the working set, bits 22-23
+// (Invalid.Location) say where its contents are - 0 nowhere (a committed private page never touched: it reads as zeros),
+// 1 resident elsewhere (standby/modified list: a trimmed page), 2 page file. PSAPI's K32QueryWorkingSetEx leaves them out.
+#if defined(_WIN32)
+namespace {
+struct SubidaCerosQuery {
+	void*     address;
+	ULONG_PTR flags;
+};
+using SubidaCerosNtQuery = LONG(NTAPI*)(HANDLE, PVOID, int, PVOID, SIZE_T, PSIZE_T);
+SubidaCerosNtQuery SubidaCerosFn() {
+	static const auto fn = reinterpret_cast<SubidaCerosNtQuery>(
+	    reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryVirtualMemory")));
+	return fn;
+}
+bool SubidaCerosRaw(SubidaCerosQuery* query, uint32_t n) {
+	const auto fn = SubidaCerosFn();
+	if (fn == nullptr) return false;
+	SIZE_T out = 0;
+	return fn(GetCurrentProcess(), nullptr, 4 /* MemoryWorkingSetExInformation */, query, n * sizeof(SubidaCerosQuery),
+	          &out) >= 0;
+}
+constexpr ULONG_PTR SubidaCerosValid(ULONG_PTR f) { return f & 1u; }
+constexpr ULONG_PTR SubidaCerosLocation(ULONG_PTR f) { return (f >> 22u) & 3u; }
+} // namespace
+#endif
+
+bool NativeUntouchedPagesUsable() {
+#if defined(_WIN32)
+	static const bool usable = [] {
+		// A never-touched page must read as "nowhere" and a written page taken out of the working set (VirtualUnlock of an
+		// unlocked page drops it to the standby list) as "somewhere": otherwise this Windows does not tell them apart.
+		auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+		if (base == nullptr) return false;
+		base[0x1000] = 1;
+		(void)VirtualUnlock(base + 0x1000, 0x1000);
+		SubidaCerosQuery query[2] {{base, 0}, {base + 0x1000, 0}};
+		const bool ok    = SubidaCerosRaw(query, 2);
+		const bool fresh = ok && SubidaCerosValid(query[0].flags) == 0 && SubidaCerosLocation(query[0].flags) == 0;
+		const bool trimmed = ok && SubidaCerosValid(query[1].flags) == 0;
+		// (Only a page really out of the working set proves it: one left in RAM says nothing - then not usable.)
+		const bool kept    = trimmed && SubidaCerosLocation(query[1].flags) != 0;
+		VirtualFree(base, 0, MEM_RELEASE);
+		std::printf("[subida-ceros] prueba de Windows: pagina sin tocar %s, pagina escrita y sacada de RAM %s (%s) -> %s\n",
+		            fresh ? "'en ningun sitio' (bien)" : "MAL", kept ? "'con contenido' (bien)" : "MAL",
+		            trimmed ? "sacada" : "no se pudo sacar de RAM", fresh && kept ? "USABLE" : "NO usable: copia normal");
+		std::fflush(stdout);
+		return fresh && kept;
+	}();
+	return usable;
+#else
+	return false;
+#endif
+}
+
+bool NativeUntouchedPages(uint64_t page, uint32_t pages, uint64_t* untouched) {
+	*untouched = 0;
+#if defined(_WIN32)
+	if (pages == 0 || pages > 64 || !NativeUntouchedPagesUsable()) return false;
+	SubidaCerosQuery query[64];
+	for (uint32_t i = 0; i < pages; ++i) query[i] = {reinterpret_cast<void*>(page + uint64_t {i} * 0x1000u), 0};
+	if (!SubidaCerosRaw(query, pages)) return false;
+	for (uint32_t i = 0; i < pages; ++i)
+		if (SubidaCerosValid(query[i].flags) == 0 && SubidaCerosLocation(query[i].flags) == 0) *untouched |= uint64_t {1} << i;
+	return true;
+#else
+	(void)page, (void)pages;
+	return false;
+#endif
+}
+
 const uint8_t* TryGetUploadSourcePointer(uint64_t vaddr, uint64_t size) {
 	if (g_guest_address_space == nullptr) return nullptr;
 	if (!Raiz::On()) return g_guest_address_space->BackingPointer(vaddr, size);

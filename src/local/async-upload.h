@@ -13,8 +13,10 @@
 #include "raiz.h" // (raiz2: KYTY_RAIZ, CopyFrom)
 #include "tiron8.h" // (tiron8: KYTY_TIRON8)
 #include "subida-caminos.h" // (subida-caminos: diagnostico por camino, KYTY_RAM_DIAG)
+#include "subida-ceros.h" // (subida-ceros: KYTY_SUBIDA_CEROS)
 
 namespace Libs::LibKernel::Memory {
+bool NativeUntouchedPages(uint64_t page, uint32_t pages, uint64_t* untouched); // (subida-ceros, kernel/memory.h)
 bool NativeGuardedRead(void* destination, const void* guest, uint64_t size); // (raiz2, kernel/memory.h)
 void NativeWindowRun(const void* guest, uint64_t size, void (*access)(void*), void* context); // (tiron8, kernel/memory.h)
 } // namespace Libs::LibKernel::Memory
@@ -672,14 +674,51 @@ private:
 				const auto end  = std::min(to, std::next(it)->offset);
 				const auto skip = from - it->offset;
 				// (Inside the window every committed page reads; one not committed reads as zeros, as NativeGuardedRead.)
-				if (const uint64_t rest = Common::GuardedCopy(it->destination + skip,
-				                                              reinterpret_cast<const uint8_t*>(it->guest + skip), end - from);
-				    rest != 0)
-					std::memset(it->destination + skip + (end - from) - rest, 0, rest);
+				CerosCopy(it->destination + skip, it->guest + skip, end - from); // (subida-ceros)
 				from = end;
 			}
 		}, const_cast<std::vector<RunCopy>*>(&span));
 		if (diag) SubidaCaminos::g_t8_copia_us.fetch_add(SubidaCaminos::Ahora() - desde, std::memory_order_relaxed);
+	}
+	// The window's copy of guest [guest, + size) (every committed page reads; one not committed reads as zeros).
+	static void GuardedPiece(uint8_t* destination, uint64_t guest, uint64_t size) {
+		if (const uint64_t rest = Common::GuardedCopy(destination, reinterpret_cast<const uint8_t*>(guest), size); rest != 0)
+			std::memset(destination + size - rest, 0, rest);
+	}
+	// (subida-ceros, KYTY_SUBIDA_CEROS=1) Inside the window (the kept GPU bytes and the offloaded texture bytes are in the
+	// pages already): a page never touched - not in RAM and with no contents anywhere (NativeUntouchedPages) - reads as
+	// zeros, so zeros are written for it instead of reading it. Reading it made Windows give the process a zeroed page
+	// for nothing: 20261204-*, the 145-210 ms frame at every arrival in a map (the 180 MiB 360-layer pool and the textures
+	// around it), ~200 000 faults and +360-400 MiB of RAM in that one game step; t8<10%RAM copies at 9 GB/s against 22.
+	static void CerosCopy(uint8_t* destination, uint64_t guest, uint64_t size) {
+		if (!SubidaCeros::On() || size < SubidaCeros::MinBytes) {
+			GuardedPiece(destination, guest, size);
+			return;
+		}
+		constexpr uint64_t Page = 0x1000;
+		uint64_t           at   = guest;
+		const uint64_t     end  = guest + size;
+		while (at < end) {
+			const uint64_t page  = at & ~(Page - 1u);
+			const uint32_t pages = static_cast<uint32_t>(std::min<uint64_t>(64u, (end - page + Page - 1u) / Page));
+			uint64_t       untouched = 0;
+			if (!Libs::LibKernel::Memory::NativeUntouchedPages(page, pages, &untouched)) untouched = 0;
+			for (uint32_t i = 0; i < pages && at < end;) {
+				const bool     zero = ((untouched >> i) & 1u) != 0;
+				uint32_t       j    = i + 1;
+				while (j < pages && (((untouched >> j) & 1u) != 0) == zero) ++j;
+				const uint64_t stop = std::min(end, page + uint64_t {j} * Page);
+				if (zero) {
+					std::memset(destination + (at - guest), 0, stop - at);
+					SubidaCeros::g_zero_bytes.fetch_add(stop - at, std::memory_order_relaxed);
+				} else {
+					GuardedPiece(destination + (at - guest), at, stop - at);
+					SubidaCeros::g_read_bytes.fetch_add(stop - at, std::memory_order_relaxed);
+				}
+				at = stop;
+				i  = j;
+			}
+		}
 	}
 	// m_span's copies, through one window over guest [m_span.front().guest, + its bytes).
 	void Tiron8Flush() {
@@ -775,6 +814,7 @@ private:
 		if (Tiron8::On() && Raiz::On() && g_copy_hook.load(std::memory_order_relaxed) == nullptr) {
 			bytes -= std::min(bytes, Tiron8Spans(first, last));
 			Tiron8::Report();
+			SubidaCeros::Report();
 			if (bytes == 0) return;
 		} else {
 			m_tiron8_done.clear();
