@@ -1763,11 +1763,14 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 			std::snprintf(key, sizeof(key), "%08X", RandoSalaKey(static_cast<int>(seed), s.randomizer_difficulty, s.randomizer_cross));
 			env.Set("KYTY_DS_RANDOMIZER_ROTAR", "0");
 			env.Set("KYTY_DS_SALA", key);
+			// (rando-visita) the world itself (seed as the game gets it | difficulty | worlds): a guest takes it live
+			env.Set("KYTY_DS_SALA_MUNDO", std::to_string(seed) + "|" + std::to_string(s.randomizer_difficulty) + "|" + (s.randomizer_cross ? "1" : "0"));
 			std::printf("[port] randomizer online: sala %s (codigo %s), rotacion por muerte apagada\n", key,
 			            RandoSalaCode(static_cast<int>(seed), s.randomizer_difficulty, s.randomizer_cross).c_str());
 		} else {
 			env.Set("KYTY_DS_RANDOMIZER_ROTAR", "");
 			env.Set("KYTY_DS_SALA", "");
+			env.Set("KYTY_DS_SALA_MUNDO", ""); // (rando-visita)
 		}
 		std::printf("[port] randomizer: activo, semilla %lld%s, otros mundos %s (trucos apagados)\n", seed,
 		            s.randomizer_seed != 0 ? "" : " (aleatoria)", s.randomizer_cross ? "si" : "no");
@@ -1780,6 +1783,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		env.Set("KYTY_DS_RANDOMIZER_DIFICULTAD", "");
 		env.Set("KYTY_DS_RANDOMIZER_ROTAR", ""); // (rando-online)
 		env.Set("KYTY_DS_SALA", "");
+		env.Set("KYTY_DS_SALA_MUNDO", ""); // (rando-visita)
 	}
 	// (11-21) The switches the test folder played with for days (native memory KYTY_RAIZ, the RAM savings RAM16 / RAM17 /
 	// RAM2 / RAM_NATIVE_TEX, the hitch fixes TIRON1-13...): on by default for everyone, first; settings.ini extra goes

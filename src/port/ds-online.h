@@ -66,12 +66,20 @@ struct Invitation {
 	std::string id, from;
 	long long   t        = 0;
 	bool        invasion = false; // (duelo1) a duel: the inviter would enter my world as a red phantom
+	// (rando-visita) co-op: the inviter's randomizer world "<seed>|<difficulty>|<worlds>" ("" without randomizer);
+	// |world_known| false: an older server that does not say it.
+	std::string world;
+	bool        world_known = false;
+	std::string world_key; // its sala key (KYTY_DS_SALA, "" without randomizer)
 };
 struct InviteAnswer {
 	std::string id, who;
 	bool        yes = false;
 	std::string account; // (invocar6) the guest's accountId when yes: the host's emulator summons its invisible sign
 	bool        invasion = false; // (duelo1) my duel challenge: on yes I enter their world as a red phantom
+	std::string world;              // (rando-visita) duel accepted: the acceptor's (host's) randomizer world, as above
+	bool        world_known = false;
+	std::string world_key;
 };
 struct InvokeState {
 	std::vector<std::string>  online;
@@ -115,6 +123,10 @@ bool SendTelemetry(const std::string& json, int* status);
 constexpr const char* kPublicGroup = "todojuegos67";
 void        SetInvokeGroup(const std::string& group);
 std::string InvokeGroup();
+// (rando-visita) This game can take another player's randomizer world live (ds-invocar.inc sets it from
+// local/rando-msb.h AdoptaOn): sent as "adopta" with every /kyty/invocar call.
+void SetRandoAdopta(bool on);
+bool RandoAdopta();
 bool Invoke(const std::string& host_port, const std::string& name, const std::string& password, const std::string& op, const std::string& to,
             const std::string& id, bool yes, InvokeState* state, std::string* error);
 

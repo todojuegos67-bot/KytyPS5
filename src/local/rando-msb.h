@@ -53,6 +53,19 @@ inline const char* Seed() {
 	return seed.c_str();
 }
 
+// (rando-visita) Mientras se monta la mezcla del mundo de OTRO jugador (el anfitrion online, ver GuestLoad), su
+// dificultad y sus "otros mundos" sustituyen a los propios SOLO en el hilo que la monta (bajo RedirectMutex).
+struct BuildOv {
+	bool on      = false;
+	int  diff    = 2;
+	bool cross   = false;
+	bool demonio = false; // el anfitrion tiene el jefe del patio (DIFICIL): su hueco no entra en la mezcla
+};
+inline BuildOv& Ov() {
+	static thread_local BuildOv o;
+	return o;
+}
+
 inline bool Enabled() {
 	static const bool on = [] {
 		const char* r = std::getenv("KYTY_DS_RANDOMIZER");
@@ -81,6 +94,7 @@ inline bool Enabled() {
 // (rando27) Dificultad del randomizer (lanzador, KYTY_DS_RANDOMIZER_DIFICULTAD): 1 facil (~30 % de los huecos con copia),
 // 2 intermedio (todos los huecos elegibles, como hasta ahora), 3 dificil (todos + el Vanguard del primer patio).
 inline int Dificultad() {
+	if (Ov().on) return Ov().diff; // (rando-visita)
 	static const int d = [] {
 		const char* c = std::getenv("KYTY_DS_RANDOMIZER_DIFICULTAD");
 		const int   v = c != nullptr ? std::atoi(c) : 2;
@@ -502,6 +516,7 @@ inline bool MundosOn() {
 		const char* c = std::getenv("KYTY_DS_RANDOMIZER_CROSS");
 		return Enabled() && c != nullptr && std::strcmp(c, "1") == 0;
 	}();
+	if (Ov().on) return Enabled() && Ov().cross; // (rando-visita) los mundos del anfitrion (tras fijar el propio)
 	return on;
 }
 
@@ -516,7 +531,17 @@ inline bool RotarOn() {
 }
 
 // (rando26) Huecos cambiados por gancho (otros mundos o turnos): hacen falta los ganchos 0x359990/0x1451700 y 0xef430.
-inline bool MezclaHooksOn() { return MezclaOn() && (MundosOn() || RotarOn()); }
+// (rando-visita) Randomizer online por salas (KYTY_DS_SALA, la pone el lanzador con multijugador + randomizer).
+inline bool SalaOnline() {
+	static const bool on = [] {
+		const char* c = std::getenv("KYTY_DS_SALA");
+		return c != nullptr && c[0] != '\0';
+	}();
+	return on;
+}
+// (rando-visita) Con sala online los ganchos van siempre: al entrar en el mundo de otro jugador el tipo de cada hueco
+// lo ponen ellos (como en los turnos), sea su semilla o el mundo original.
+inline bool MezclaHooksOn() { return MezclaOn() && (MundosOn() || RotarOn() || SalaOnline()); }
 
 inline bool MezclaCgprOn() {
 	static const bool on = [] {
@@ -530,6 +555,11 @@ inline bool MezclaCgprOn() {
 	}();
 	return on;
 }
+
+// (rando-visita) Este jugador puede usar en vivo el mundo de otro (su semilla, o el original si no tiene randomizer):
+// randomizer en mezcla con cgpr, online. Sin randomizer NO se puede: el juego fija el tamano de cada archivo al arrancar
+// (libAmpr, ~250K rutas) y sin copias rellenas no hay donde poner otra mezcla; los ganchos tampoco estarian puestos.
+inline bool AdoptaOn() { return Enabled() && MezclaOn() && MezclaCgprOn() && SalaOnline(); }
 
 // (randomizer, fase 3) Bluepoint enlaza cada parte de enemigo del MSB con la entidad del MISMO NOMBRE de
 // scripts/worlds/<mapa>/_cmn/<mapa>_legacy_instances.cgpr (lista en cp11demonssouls/_cmn/cp11instances.crmp, clave
@@ -2985,7 +3015,7 @@ inline bool BuildMezcla(const std::string& map, const std::filesystem::path& app
 	for (size_t i = 0; i < ps.size(); i++) {
 		if (!use(ps[i])) { rj_elig++; continue; }
 		if (cine.count(ps[i].name) != 0) { rj_cine++; continue; }
-		if (DemonioOn() && map == "m02_00_00_00" && ps[i].name == DemonioTarget()) continue; // (rando24) hueco del Vanguard
+		if ((Ov().on ? Ov().demonio : DemonioOn()) && map == "m02_00_00_00" && ps[i].name == DemonioTarget()) continue; // (rando24) hueco del Vanguard (rando-visita: el del anfitrion)
 		if (map == MiniJefeMap() && ps[i].name == MiniJefeSlot()) continue; // (rando27) hueco del mini-jefe tras la Falange
 		const std::string mname = ModelName(models[static_cast<size_t>(ps[i].model)]);
 		const int32_t coll = BI32(parts[ps[i].index], ps[i].td + 0x1C);
@@ -3479,14 +3509,16 @@ inline const JefeDef& JefeDe(int load) {
 		if (f[0] != '\0' && std::strcmp(f, d.model) == 0) return d;
 	// (jefe-azar) SplitMix64 sobre (FNV de la semilla, carga): bits bien mezclados, reparto 50/25/25 (simulado: 1e6 semillas
 	// x cargas 0..9, desviacion < 0,5 %). La semilla la pone el lanzador en cada arranque (time % 1e6) salvo semilla fija.
-	uint64_t       st = Fnv(std::string(Seed())) ^ (0xA24BAED4963EE407ull * static_cast<uint64_t>(load + 1));
+	// (rando-visita) En el mundo de otro jugador, su jefe: el de su semilla.
+	const std::string jseed = Ov().on && !CurSeed().empty() ? CurSeed() : std::string(Seed());
+	uint64_t       st = Fnv(jseed) ^ (0xA24BAED4963EE407ull * static_cast<uint64_t>(load + 1));
 	const uint64_t h  = SplitMix(&st);
 	// (jefe-peso) Vanguard 50 %, Gran bugbear 25 %, Bugbear 25 % (el usuario: "siempre salen esos").
 	const uint64_t r  = h % 4;
 	const size_t   k  = j.size() == 3 ? (r < 2 ? 0 : static_cast<size_t>(r - 1)) : static_cast<size_t>(h % j.size());
 	static std::atomic<int> logged {-1};
 	if (logged.exchange(load) != load) {
-		std::printf("[jefe] eleccion: semilla %s, carga %d -> %zu de %zu (%s)\n", Seed(), load, k, j.size(), j[k].model);
+		std::printf("[jefe] eleccion: semilla %s, carga %d -> %zu de %zu (%s)\n", jseed.c_str(), load, k, j.size(), j[k].model);
 		std::fflush(stdout);
 	}
 	return j[k];
@@ -3683,6 +3715,13 @@ struct RedirectEntry {
 	std::map<std::string, std::pair<std::string, int32_t>> base; // nombre@pos -> (modelo, npc) en el MSB servido
 	std::vector<uint8_t>                           msb0;            // MSB servido (para BuildDemonio en cada carga)
 	bool                                           minijefe = false; // (rando27) la copia servida lleva el mini-jefe
+	// (rando-visita) Online: el cgpr va relleno (|adopta|) para poder servir la mezcla de otro jugador; |served| = de quien
+	// es la mezcla servida ahora ("" la propia; "h<semilla>|<dif>|<mundos>" la de un
+	// anfitrion; "n" el mundo original de un anfitrion sin randomizer).
+	bool                                           adopta = false;
+	std::string                                    served;
+	std::chrono::steady_clock::time_point          glast {};
+	int                                            gen = 0;
 };
 
 inline std::mutex& RedirectMutex() {
@@ -3818,11 +3857,15 @@ inline RedirectEntry& EntryFor(const std::string& map, const std::filesystem::pa
 			}
 		SetHooks(map, 1, finals, e);
 		e.rotate = RotarOn();
-		if (e.rotate) {
+		const bool adopta = AdoptaOn(); // (rando-visita) online: hueco para la mezcla de otro jugador (otra dificultad)
+		if (e.rotate || adopta) {
 			e.msb0 = msb;
 			// Hueco para las cargas siguientes: otros donantes, otras entidades. 25% (minimo 2 MB) sobre la primera.
-			const size_t cap = cg.size() + std::max<size_t>(cg.size() / 4, 2u << 20);
+			// (rando-visita) Online 50 % (minimo 4 MB): la mezcla del anfitrion puede ser DIFICIL (todas las copias)
+			// sobre una propia FACIL (~30 %).
+			const size_t cap = cg.size() + (adopta ? std::max<size_t>(cg.size() / 2, 4u << 20) : std::max<size_t>(cg.size() / 4, 2u << 20));
 			if (!PadCgpr(&cg, cap)) e.rotate = false;
+			else e.adopta = adopta;
 		}
 	}
 	if (built) {
@@ -3891,6 +3934,174 @@ inline void NoteLoad(const std::string& map, RedirectEntry& e) {
 		return;
 	}
 	std::printf("[rando] mapa %s: carga %d: no se pudo montar otra mezcla, se repite la anterior\n", map.c_str(), e.load);
+	std::fflush(stdout);
+}
+
+// (rando-visita) El mundo de OTRO jugador (online, F3): al entrar como invitado se ve SU randomizer (su semilla, su
+// dificultad, sus mundos) o, si no tiene, el mundo original; al volver, el propio. Nada se guarda en la partida: solo
+// cambia que cgpr se sirve y los ganchos de tipo de cada hueco (lo mismo que los turnos de rando26, probado offline).
+// Cuando: el puerto (ds-invocar.inc) apunta la visita al aceptar (SetVisit); la carga del mapa que hace el juego al
+// unirse (estado de red 4 -> 6, log 20261202-053103: "sesion=6" y luego mgr28=-1 / zona=-1 / 20070 = recarga) lee el
+// cgpr desde el byte 0 con el estado 4..6: esa carga (y las de los 20 s siguientes) es la del anfitrion. Cualquier
+// otra (volver: Ghidra FUN_00644e90 pone net+0x74 = 7 antes de recargar; morir; despedido) es la propia.
+struct Visit {
+	bool        set = false, used = false;
+	bool        rando = false;   // el anfitrion tiene randomizer (si no: mundo original)
+	std::string host, seed;      // semilla tal cual la pone su lanzador (KYTY_DS_RANDOMIZER_SEED)
+	int         diff  = 2;
+	bool        cross = false;
+	std::chrono::steady_clock::time_point when {}, used_at {};
+};
+inline std::mutex& VisitMutex() {
+	static std::mutex m;
+	return m;
+}
+inline Visit& VisitState() {
+	static Visit v;
+	return v;
+}
+// Avisos para la pantalla (los saca el puerto): "h<anfitrion>" su randomizer, "n<anfitrion>" mundo original, "f<anfitrion>"
+// no cabe (sigues con el tuyo), "v" de vuelta con el tuyo.
+inline std::deque<std::string>& VisitNotes() {
+	static std::deque<std::string> q;
+	return q;
+}
+inline void VisitNote(const std::string& n) {
+	std::lock_guard<std::mutex> lock(VisitMutex());
+	VisitNotes().push_back(n);
+	if (VisitNotes().size() > 8) VisitNotes().pop_front();
+}
+
+// Estado de red del juego: *(*(eboot+0x282aa30)+0x74): 0 sin sesion, 3 anfitrion, 4 uniendose, 6 invitado, 7 saliendo
+// (ds-invocar.inc lo lee igual; Ghidra FUN_00644e90 = salir como invitado: lo pone a 7).
+inline int GameNetState() {
+#if defined(_WIN32) && (defined(__clang__) || defined(__GNUC__))
+	const uint64_t net = *reinterpret_cast<const uint64_t*>(kEbootBase + 0x282aa30);
+	if (!GuestPtrOk(net)) return 0;
+	return static_cast<int>(*reinterpret_cast<const uint32_t*>(net + 0x74));
+#else
+	return 0;
+#endif
+}
+
+// El mundo original (anfitrion sin randomizer): cgpr original y el tipo original de cada hueco (los ganchos deshacen lo
+// que la mezcla propia cambio en el MSB servido).
+inline bool NeutralBuild(const std::string& map, const std::filesystem::path& app0, std::vector<uint8_t>* cg, std::vector<SlotFinal>* finals) {
+	std::vector<uint8_t>   msb;
+	std::vector<Table>     t;
+	std::vector<EnemyPart> ps;
+	if (!ReadWhole(MsbPathOf(app0, map), &msb) || !ReadWhole(CgprPathOf(app0, map), cg) || !ParseTables(msb, &t) || !EnemyParts(t, &ps)) return false;
+	for (const auto& pe: ps) {
+		const auto& p = t[3].blobs[pe.index];
+		SlotFinal   f;
+		f.name  = pe.name;
+		f.model = ModelName(t[0].blobs[static_cast<size_t>(pe.model)]);
+		std::memcpy(f.pos, p.data() + 0x20, 12);
+		std::memcpy(f.td_head, p.data() + pe.td, 0x14);
+		std::memcpy(f.td_init, p.data() + pe.td + 0x18, 4);
+		finals->push_back(f);
+	}
+	return true;
+}
+
+inline void KillDemonioHook() {
+	const uint64_t owner = Fnv("demonio-jefe");
+	std::lock_guard<std::mutex> lock(HookMutex());
+	for (auto& o: HookSwaps())
+		if (o.owner == owner) o.dead = true;
+}
+
+// Una carga del mapa (lectura del cgpr desde 0) con el randomizer online: decide de quien es el mundo y, si cambia,
+// monta su mezcla (mismo tamano, relleno) y sus ganchos. Bajo RedirectMutex.
+inline void GuestLoad(const std::string& map, RedirectEntry& e) {
+	if (!e.adopta || e.cgpr.empty() || e.msb0.empty()) return;
+	const auto now = std::chrono::steady_clock::now();
+	if (e.glast != std::chrono::steady_clock::time_point {} && now - e.glast < std::chrono::seconds(3)) { // la misma carga
+		e.glast = now;
+		return;
+	}
+	e.glast = now;
+	std::string want;
+	Visit       v;
+	{
+		std::lock_guard<std::mutex> lock(VisitMutex());
+		auto& s = VisitState();
+		if (s.set && !s.used && now - s.when > std::chrono::minutes(10)) {
+			std::printf("[rando] visita a %s caducada (10 min sin entrar)\n", s.host.c_str());
+			s.set = false;
+		}
+		if (s.set && (!s.used || now - s.used_at < std::chrono::seconds(20))) {
+			const int st = GameNetState();
+			if (st >= 4 && st <= 6) {
+				if (!s.used) s.used = true, s.used_at = now;
+				v    = s;
+				want = s.rando ? "h" + s.seed + "|" + std::to_string(s.diff) + "|" + (s.cross ? "1" : "0") : std::string("n");
+			} else if (!s.used) {
+				std::printf("[rando] mapa %s: carga en tu mundo (estado de red %d): la visita a %s sigue pendiente\n", map.c_str(), st, s.host.c_str());
+			}
+		}
+	}
+	if (want == e.served) return;
+	std::vector<uint8_t>   msb, cg;
+	std::vector<SlotFinal> finals;
+	bool                   ok = false, demonio = false;
+	const bool             m02 = map == "m02_00_00_00";
+	if (want.empty()) { // la propia: igual que la primera carga
+		CurSeed().clear();
+		ok      = BuildMezcla(map, e.app0, &msb, &cg, &finals);
+		demonio = DemonioOn();
+		if (ok && demonio && m02) {
+			std::vector<uint8_t> m0 = e.msb0;
+			BuildDemonio(map, e.app0, &m0, &cg);
+		}
+	} else if (want[0] == 'h') {
+		Ov()      = BuildOv {true, v.diff, v.cross, v.diff == 3};
+		CurSeed() = v.seed;
+		ok        = BuildMezcla(map, e.app0, &msb, &cg, &finals);
+		demonio   = v.diff == 3;
+		if (ok && demonio && m02) {
+			std::vector<uint8_t> m0 = e.msb0;
+			if (!BuildDemonio(map, e.app0, &m0, &cg)) KillDemonioHook();
+		}
+		Ov() = BuildOv {};
+		CurSeed().clear();
+	} else {
+		ok = NeutralBuild(map, e.app0, &cg, &finals);
+	}
+	if (ok && !demonio && m02) KillDemonioHook(); // sin jefe del patio en ese mundo
+	const char* who = want.empty() ? "tu randomizer" : (want[0] == 'h' ? "el randomizer del anfitrion" : "el mundo original del anfitrion");
+	if (!ok || !PadCgpr(&cg, e.cgpr_size)) {
+		std::printf("[rando] mapa %s: no se pudo montar %s (%s; %zu bytes, caben %llu): sigue la mezcla servida\n", map.c_str(), who,
+		            ok ? "no cabe" : "mezcla no montada", cg.size(), static_cast<unsigned long long>(e.cgpr_size));
+		std::fflush(stdout);
+		if (!want.empty()) VisitNote("f" + v.host);
+		return;
+	}
+	const auto dir = CopyDir();
+	const int  gen = ++e.gen;
+	const auto cc  = dir / Utf8Path(map + "_legacy_instances.v" + std::to_string(gen) + ".cgpr");
+	if (dir.empty() || !WriteFile(cc, cg)) {
+		std::printf("[rando] mapa %s: no se pudo escribir %s: sigue la mezcla servida\n", map.c_str(), PathUtf8(cc).c_str());
+		std::fflush(stdout);
+		if (!want.empty()) VisitNote("f" + v.host);
+		return;
+	}
+	std::error_code ec;
+	if (gen >= 3) std::filesystem::remove(dir / Utf8Path(map + "_legacy_instances.v" + std::to_string(gen - 2) + ".cgpr"), ec);
+	e.cgpr   = cc;
+	e.served = want;
+	SetHooks(map, 100 + gen, finals, e);
+	if (want.empty()) {
+		std::printf("[rando] mapa %s: de vuelta en tu mundo: tu randomizer (semilla %s)\n", map.c_str(), Seed());
+		VisitNote("v");
+	} else if (want[0] == 'h') {
+		std::printf("[rando] mapa %s: mundo de %s: SU randomizer (semilla %s, dificultad %d, otros mundos %s%s) en %s\n", map.c_str(), v.host.c_str(),
+		            v.seed.c_str(), v.diff, v.cross ? "si" : "no", demonio && m02 ? ", jefe del patio" : "", PathUtf8(cc).c_str());
+		VisitNote("h" + v.host);
+	} else {
+		std::printf("[rando] mapa %s: mundo de %s: sin randomizer, enemigos originales\n", map.c_str(), v.host.c_str());
+		VisitNote("n" + v.host);
+	}
 	std::fflush(stdout);
 }
 
@@ -4086,7 +4297,43 @@ inline std::filesystem::path RedirectRead(const std::string& path, int64_t offse
 	std::lock_guard<std::mutex> lock(RedirectMutex());
 	auto& e = EntryFor(map, app0);
 	if (cg && offset == 0 && e.rotate) NoteLoad(map, e);
+	else if (cg && offset == 0 && e.adopta) GuestLoad(map, e); // (rando-visita) online: el mundo de otro jugador
 	return msb ? e.copy : e.cgpr;
+}
+
+// (rando-visita) API para el puerto (ds-invocar.inc). |seed| vacia: el anfitrion no tiene randomizer (mundo original).
+inline bool VisitReady() { return AdoptaOn(); }
+inline void SetVisit(const std::string& host, const std::string& seed, int diff, bool cross) {
+	std::lock_guard<std::mutex> lock(Detail::VisitMutex());
+	auto& s = Detail::VisitState();
+	s       = Detail::Visit {};
+	s.set   = true;
+	s.host  = host;
+	s.rando = !seed.empty();
+	s.seed  = seed;
+	s.diff  = diff >= 1 && diff <= 3 ? diff : 2;
+	s.cross = cross;
+	s.when  = std::chrono::steady_clock::now();
+	std::printf("[rando] visita apuntada: mundo de %s, %s\n", host.c_str(),
+	            s.rando ? ("su randomizer: semilla " + seed + ", dificultad " + std::to_string(s.diff) + ", otros mundos " + (cross ? "si" : "no")).c_str()
+	                    : "sin randomizer (enemigos originales)");
+	std::fflush(stdout);
+}
+inline void ClearVisit(const char* why) {
+	std::lock_guard<std::mutex> lock(Detail::VisitMutex());
+	auto& s = Detail::VisitState();
+	if (s.set && !s.used) {
+		std::printf("[rando] visita a %s anulada (%s)\n", s.host.c_str(), why);
+		std::fflush(stdout);
+	}
+	if (!s.used) s.set = false;
+}
+inline bool PopVisitNote(std::string* out) {
+	std::lock_guard<std::mutex> lock(Detail::VisitMutex());
+	if (Detail::VisitNotes().empty()) return false;
+	*out = Detail::VisitNotes().front();
+	Detail::VisitNotes().pop_front();
+	return true;
 }
 
 inline std::optional<uint64_t> RedirectedSize(const std::string& path) {

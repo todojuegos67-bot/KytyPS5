@@ -32,6 +32,7 @@
 #include "local/rtx1-convars.h" // (menu-nativo) the render-config object of the game (Plausible, ConfigPointer)
 #include "local/lod-3d-real.h" // (lod-3d) Distancia por la altura 3D real (CvApply le pasa el nivel)
 #include "local/cpu-auto.h" // (cpu-auto) Optimizacion de CPU automatica
+#include "local/rando-msb.h" // (rando-visita) ds-invocar.inc: el randomizer del anfitrion al entrar en su mundo
 namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height, uint32_t output_width, uint32_t output_height); int UpscalerKind(); void SetUpscalerLive(int kind); void SetDlssPresetLive(const char* preset); void SetFrameGenUserOff(bool off); bool FrameGenUserOff(); } // (reescalado-vivo) frame-gen.cpp
 #include "kernel/memory.h" // (trucos) the cheats' guest reads / writes
 #include "loader/demonsSoulsRenderSize.h" // (menu-nativo-ui) Resolución 3D en vivo
@@ -103,6 +104,7 @@ namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint3
 namespace Libs::Network::Online {
 void SetGameThreadHook(void (*hook)()); // (invocar6) libs/network.cpp: run on the game's matching thread (sceNpCheckCallback)
 uint32_t LastGameBlock(); // (tutorial1) libs/network.cpp: the block of the game's last /dsgame request (0xFFFFFFFF: tutorial)
+void     SetSalaVisit(bool on, uint32_t key); // (rando-visita) libs/network.cpp: the host's sala key while entering its world
 std::string Token();      // (voz1) libs/network.cpp: the relay token of the logged account
 } // namespace Libs::Network::Online
 

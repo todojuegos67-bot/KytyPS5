@@ -72,6 +72,11 @@ void SetGameThreadHook(void (*hook)());
 // the game has no online area and sends 0xFFFFFFFF (-1); ds-invocar.inc reads it to refuse F3 summons there.
 inline std::atomic<uint32_t> g_last_game_block {0};
 uint32_t LastGameBlock();
+// (rando-visita) While this player goes into another player's world (F3, randomizer online): the HOST's sala key
+// (0 = a host without randomizer: no mapping) instead of its own, so its sign and session land in the host's blocks;
+// off again when it is back home (ds-invocar.inc). Bit 32 = active.
+inline std::atomic<uint64_t> g_sala_visit {0};
+void SetSalaVisit(bool on, uint32_t key);
 } // namespace Online
 
 class Network {
@@ -3905,6 +3910,14 @@ static void NoteGameBlock(const std::string& url, const std::string& body) {
 uint32_t LastGameBlock() {
 	return g_last_game_block.load(std::memory_order_relaxed);
 }
+void SetSalaVisit(bool on, uint32_t key) {
+	const uint64_t v = on ? ((1ull << 32) | key) : 0ull;
+	if (g_sala_visit.exchange(v) != v) {
+		if (on) std::printf("Online: sala del anfitrion %08X mientras entras en su mundo (la tuya %08X)\n", key, SalaKey());
+		else std::printf("Online: de vuelta a tu sala %08X\n", SalaKey());
+		std::fflush(stdout);
+	}
+}
 bool HttpExchange(const std::string& method, const std::string& url,
                   const std::vector<std::pair<std::string, std::string>>& headers,
                   const std::string& body, int* status, std::string* resp_headers,
@@ -3921,7 +3934,8 @@ bool HttpExchange(const std::string& method, const std::string& url,
 }
 static bool HttpExchangeBase(const std::string& method, const std::string& url, const std::vector<std::pair<std::string, std::string>>& headers,
                              const std::string& body, int* status, std::string* resp_headers, std::string* resp_body) {
-	const uint32_t k = SalaKey();
+	const uint64_t vk = g_sala_visit.load(); // (rando-visita) in another player's world: its key
+	const uint32_t k  = (vk >> 32) != 0 ? static_cast<uint32_t>(vk) : SalaKey();
 	if (k == 0) return HttpExchangeTwice(method, url, headers, body, status, resp_headers, resp_body);
 	const bool ok = HttpExchangeTwice(method, url, headers, SalaOut(url, body, k), status, resp_headers, resp_body);
 	if (ok && resp_body != nullptr) {

@@ -2169,7 +2169,7 @@ int main(int argc, char* argv[]) {
 		// multijugador=0 (no KYTY_ONLINE: no logins, no 4 s timeouts in the game, no PSN error notices); the randomizer back
 		// to its offline rotation. With one: that server (this PC's own, or the public one).
 		if (server.empty()) {
-			for (const char* k: {"KYTY_ONLINE", "KYTY_ONLINE_SERVER", "KYTY_ONLINE_NAME", "KYTY_ONLINE_PASSWORD", "KYTY_DS_SALA", "KYTY_DS_RANDOMIZER_ROTAR"})
+			for (const char* k: {"KYTY_ONLINE", "KYTY_ONLINE_SERVER", "KYTY_ONLINE_NAME", "KYTY_ONLINE_PASSWORD", "KYTY_DS_SALA", "KYTY_DS_SALA_MUNDO", "KYTY_DS_RANDOMIZER_ROTAR"})
 				SetEnv(k, "");
 			std::printf("[port] multijugador: el servidor no responde: esta partida se juega offline\n");
 		} else {
