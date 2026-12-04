@@ -1,3 +1,5 @@
+#include "local/frame-gen.h" // (cs-fondo: the TAA pass stays on the render thread)
+#include "local/cs-fondo.h" // (cs-fondo: KYTY_CS_FONDO)
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/recompiler/Rtq2Patch.h" // (rtq2: suelo estable, the disk key)
 
@@ -1100,6 +1102,8 @@ struct PipelineCache::ProgramCache {
 		std::vector<PrefetchedModule> prefetched;
 		// Table mode permutations being translated.
 		std::vector<std::shared_ptr<TableJob>> table_jobs;
+		// (cs-fondo, KYTY_CS_FONDO=1) Normal-path compute specializations being translated on a compile worker.
+		std::vector<std::shared_ptr<TableJob>> normal_jobs;
 		// The plan out of memory (SweepPlans): its bytes, whether only they hold it, its linear SRT plan meanwhile (made
 		// from the plan alone: rebuilding it took ~1 ms), the sweep of its last use.
 		SpilledPlan                                                 plan_spilled;
@@ -1316,6 +1320,8 @@ struct PipelineCache::ProgramCache {
 	// completion.
 	bool                                     table_pending = false;
 	std::shared_ptr<const std::atomic<bool>> table_waiting;
+	// (cs-fondo) The next compute Get may hand a new specialization of a known program to a worker (GetComputeProgram).
+	bool                                     normal_async = false;
 
 	struct ProgramKeyHash {
 		std::size_t operator()(const ProgramKey& key) const {
@@ -2777,6 +2783,68 @@ struct PipelineCache::ProgramCache {
 		const auto adopt = [&] { return AdoptPrefetchedModule(entry->second, options, specialization, push_data_cursor); };
 		if (entry == programs.end() ||
 		    (adopt() == nullptr && (!TakePrefetchedModules(entry->second, params) || adopt() == nullptr))) {
+			// (cs-fondo, KYTY_CS_FONDO=1) A new specialization of a known compute program: translated on a compile worker
+			// (log 20261204-023716-213: 7 such translations on the render thread, 38-96 ms each, front 21-68 ms; the
+			// 448.8 ms frame compile=417.2 was five of them in a row). Empty meanwhile, as table mode (table_pending):
+			// the caller skips the dispatch. Done: published here as the render thread would have.
+			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+				if (normal_async && entry != programs.end() && !FrameGen::IsTaaShader(params.hash)) { // (TAA: never skipped)
+					auto& jobs  = entry->second.normal_jobs;
+					auto  found = std::ranges::find_if(jobs, [&](const auto& job) {
+						return job->push_data_cursor == push_data_cursor && job->specialization == specialization;
+					});
+					if (found == jobs.end()) {
+						auto job              = std::make_shared<TableJob>();
+						job->specialization   = specialization;
+						job->push_data_cursor = push_data_cursor;
+						job->code.assign(params.code.begin(), params.code.end());
+						job->back_code.assign(params.back_code.begin(), params.back_code.end());
+						job->user_data          = params.user_data;
+						job->options            = options;
+						job->options.user_data  = job->user_data;
+						job->options.back_code  = job->back_code;
+						job->options.input_info = {};
+						job->compute                    = input_info;
+						job->options.input_info.compute = &job->compute;
+						jobs.push_back(job);
+						push_job([job, device = device] {
+							try {
+								Common::RecoverableExitScope recoverable;
+								auto translated = ShaderRecompiler::TranslateProgram(job->code, job->options);
+								job->result     = ShaderRecompiler::CompileProgram(std::move(translated), job->options,
+								                                                   job->specialization, job->push_data_cursor);
+								job->module     = CreateModule(device, job->options, job->result->spirv);
+								job->info       = TakeOnWorker(*job->result);
+							} catch (const Common::RecoverableExit& refused) {
+								job->refused = refused.message;
+							}
+							job->done.store(true, std::memory_order_release);
+						});
+						CsFondo::g_queued.fetch_add(1, std::memory_order_relaxed);
+						table_pending = true;
+						table_waiting = std::shared_ptr<const std::atomic<bool>>(job, &job->done);
+						return {};
+					}
+					const auto job = *found;
+					if (!job->done.load(std::memory_order_acquire)) {
+						table_pending = true;
+						table_waiting = std::shared_ptr<const std::atomic<bool>>(job, &job->done);
+						return {};
+					}
+					jobs.erase(found);
+					if (job->result) {
+						const ShaderParams job_params {.code = job->code, .user_data = job->user_data, .hash = params.hash,
+						                               .back_code = job->back_code};
+						entry->second.permutations.push_back(FinishPermutation(job_params, job->options, *job->result,
+						                                                       std::move(job->info), job->specialization,
+						                                                       job->module));
+						CsFondo::g_done.fetch_add(1, std::memory_order_relaxed);
+						render_translations++;
+						goto cs_fondo_published;
+					}
+					// (Refused on the worker: translated here, where the refusal is handled as before.)
+				}
+			}
 			translated_here = true;
 			// With the slow-call log: the translation's specialization-independent part (front) and
 			// whether the program had other permutations already.
@@ -2826,6 +2894,7 @@ struct PipelineCache::ProgramCache {
 			render_translate_ms +=
 			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - front_begin).count();
 		}
+	cs_fondo_published:
 		const auto& permutation = entry->second.permutations.back();
 		if (PipelineSourceLog())
 			std::printf("PROGSRC %s hash=%016llx translated=%d translate_ms=%.1f ms=%.1f\n", label,
@@ -5913,7 +5982,10 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	m_program_cache->table_waiting.reset();
 	uint32_t          push_data_cursor = 0;
 	g_unevaluated     = unevaluated;
+	m_program_cache->normal_async = !table_mode && CsFondo::t_request; // (cs-fondo)
+	CsFondo::t_request            = false;
 	const auto program = m_program_cache->Get(params, input_info, push_data_cursor, table_mode, table_portable);
+	m_program_cache->normal_async = false;
 	g_unevaluated     = nullptr;
 	return program;
 }
