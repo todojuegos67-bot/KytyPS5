@@ -125,6 +125,7 @@ inline thread_local bool     t_comparable = false; // (paso 3o) calculo de la mu
 inline thread_local int64_t  t_ev_ahora = 0; inline thread_local uint64_t t_ev_key = ~0ull; inline thread_local const void* t_ev_b = nullptr; // (paso 3o) cache de EstVale por calculo
 inline thread_local bool     t_verif_calc = false; // (paso 3n) calculo de un DCB de verificacion: guardar trozos para el volcado
 inline thread_local bool     t_tibio = false, t_frontera = false;
+inline thread_local bool     t_no_unico = false; // (paso 3v) algun estado leido no es de la fuente unica (LOD escrito por la CPU)
 inline thread_local bool     t_reciente = false; // (paso 3u) estado joven o con un cambio de LOD reciente: la GPU puede ir por detras // (hilo aparte: el estado del LOD leido estaba tibio / en frontera)
 // (paso 3j) FNV-1a de 64 bits.
 inline uint64_t HashBytes(const void* d, uint64_t n) noexcept {
@@ -731,7 +732,7 @@ template <typename Leer, typename Crudo>
 		r->frontera.assign(uint64_t {grupos} * 32u, 0);
 		if (g_volcados.load(std::memory_order_relaxed) < kVolcados) r->det.assign(uint64_t {grupos} * 128u, 0.0f);
 	}
-	bool     fr      = false, recien = false;
+	bool     fr      = false, recien = false, unico = false;
 	uint64_t ult_idx = ~uint64_t {0};
 	const HizCpu* hz = superconjunto ? nullptr : HizCpuUsable(); // (hiz-cpu)
 	thread_local MatsCopia mc; // (hiz-cpu 3) las matrices de ESTE objeto desde el fotograma de la copia
@@ -783,6 +784,7 @@ template <typename Leer, typename Crudo>
 		if (ii != ult_idx) {
 			t_frontera = false;
 			t_reciente = false;
+			t_no_unico = false;
 			const int64_t tle = AhoraNs();
 			if (!Dword(lod, ii, 0, &l0, leer_lod) || !Dword(lod, ii, 4, &l1, leer_lod)) return Rech(RLod, MLodLeer);
 			if (!Dword(inst, ii, 24, &fundido, leer_inst) || !Dword(inst, ii, cb[3] << 2u, &valor, leer_inst)) return Rech(RInst, MInstLeer);
@@ -790,6 +792,7 @@ template <typename Leer, typename Crudo>
 			ult_idx = ii;
 			fr      = t_frontera;
 			recien  = t_reciente;
+			unico   = !t_no_unico;
 		}
 		if (!r->frontera.empty()) r->frontera[i] = fr ? 1 : 0;
 		if (!r->det.empty()) {
@@ -803,8 +806,10 @@ template <typename Leer, typename Crudo>
 		// las salidas que cualquiera de los dos estados de fundido daria. SOBRAN si; FALTAN no.
 		// (paso 3u) Tambien dudosa si su estado es joven o cambio de LOD hace poco (log 20261204-025208: FALTA REAL de
 		// verificacion con la CPU estable en LOD 5 / 3 y la GPU dibujando el 4: la GPU aun en el fundido). Vecinos +-1.
-		const bool cerca  = fr || recien;
-		const bool dudosa = fund || l0 != l1 || cerca;
+		// (paso 3v) Con el LOD de la fuente unica (lo escribio la CPU y la GPU lee eso mismo) el calculo es exacto: sin
+		// superconjunto.
+		const bool cerca  = !unico && (fr || recien);
+		const bool dudosa = !unico && (fund || l0 != l1 || cerca);
 		const bool lod_ok = (fund && s34) || F(l0) == v16 ||
 		                    (dudosa && (s34 || (cerca && std::fabs(F(l0) - v16) <= 1.0f) || (cerca && std::fabs(F(l1) - v16) <= 1.0f)));
 		if (!lod_ok) {
@@ -1037,6 +1042,7 @@ struct Bloque {
 	uint32_t rs = 32, ps = 8; // (paso 3k) strides del registro y del par
 	int64_t  ult_ns = 0;      // (paso 3k) ultimo LOD calculado
 	float    tol = 0.0f;
+	int64_t  unico_ns = 0; // (paso 3v) su LOD lo calculo la CPU en el envio y lo escribio en la memoria del juego (fuente unica)
 	uint32_t as = 64; // (paso 3n) stride de A      // (paso 3l) cuanto puede moverse la camara sin cambiar el LOD ni el valor de vista de ninguna instancia no dudosa // (paso 3j) instancias con fundido en curso, par actual != anterior o cerca de un umbral
 	uint64_t a       = 0; // (paso 3g) V# A del LOD (s0 = objeto+0xc0): lo escribe la CPU del juego; la GPU solo lo lee
 	uint32_t actualizaciones = 0; // (paso 2) LOD de este objeto calculados (todas sus instancias a la vez)
@@ -1214,6 +1220,7 @@ inline std::atomic<uint64_t> g_lod_disp {0}, g_lod_inst {0}, g_lod_ns {0}, g_lod
 		g_ev_fallo[3].fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}
+	if (t_ev_ahora - b.unico_ns >= 100'000'000ll) t_no_unico = true;
 	return true;
 }
 // (paso 3o) Al empezar cada calculo (con g_estado_sm tomado): la cache de EstVale no sobrevive entre calculos.
@@ -2304,8 +2311,8 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 			return no(NFrio);
 		}
 		if (!t_seco && !s8_cpu && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
-		if (!LodSeguro(reg.Base(), it->second.tol) || // (paso 3k: la transicion ya no manda el DCB a la GPU: superconjunto por instancia)
-		    (bp != nullptr && bp != &it->second && !LodSeguro(g_reg_de_par.at(s8v.Base()), bp->tol)))
+		if (!(AhoraNs() - it->second.unico_ns < 100'000'000ll || LodSeguro(reg.Base(), it->second.tol)) || // (paso 3k: la transicion ya no manda el DCB a la GPU: superconjunto por instancia)
+		    (bp != nullptr && bp != &it->second && !(AhoraNs() - bp->unico_ns < 100'000'000ll || LodSeguro(g_reg_de_par.at(s8v.Base()), bp->tol))))
 			return no(NLodInseguro); // (paso 3j)
 	}
 	if (t_seco) { // (paso 3h) primera pasada: podria; (paso 3t) y deja el trabajo hecho para encolarlo sin recalcular
@@ -2405,8 +2412,8 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		}
 		if (!t_seco && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
 		// (paso 3j) Solo si su LOD no puede diferir del de la GPU: sin transicion y camara quieta e igual al traducir.
-		if (!LodSeguro(reg.Base(), it->second.tol) || // (paso 3k)
-		    (bp != &it->second && !LodSeguro(g_reg_de_par.at(t[0].Base()), bp->tol)))
+		if (!(AhoraNs() - it->second.unico_ns < 100'000'000ll || LodSeguro(reg.Base(), it->second.tol)) || // (paso 3k)
+		    (bp != &it->second && !(AhoraNs() - bp->unico_ns < 100'000'000ll || LodSeguro(g_reg_de_par.at(t[0].Base()), bp->tol))))
 			return no(NLodInseguro);
 	}
 	Fase(FBloque);
@@ -2436,6 +2443,10 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 // bytes) y, para cada una, los culls principales que se traducen despues (hasta 64: sgpr, tabla, CB, trozos) en
 // cull-hiz-K-culls.bin y sus bits de la GPU cuando el juego los lee (cull-hiz-K-bits.bin): datos para simular el test.
 inline std::atomic<int>* g_slot_hiz = nullptr;
+// (paso 3v) LOD nativo como unica fuente de verdad: KYTY_CULL_NATIVO_LOD_AB=1 en la ventana del modo nativo.
+inline std::atomic<int>* g_slot_lod_unico = nullptr;
+[[nodiscard]] inline bool LodUnicoOn() noexcept { return AbInterruptores::Cached(g_slot_lod_unico, "KYTY_CULL_NATIVO_LOD_AB") != 0; }
+inline std::atomic<uint64_t> g_lodu_hechos {0}, g_lodu_fallos {0}, g_lodu_saltados {0}, g_lodu_inst {0}, g_lodu_ns {0}, g_lodu_lotes_rotos {0};
 [[nodiscard]] inline bool HizActiva() noexcept {
 	static const bool siempre = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ"); return v != nullptr && v[0] == '1'; }();
 	return siempre || AbInterruptores::Cached(g_slot_hiz, "KYTY_CULL_NATIVO_HIZ_AB") != 0;
@@ -2668,7 +2679,10 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	// de 0xa1f290 bajo solo un 2 % (5183 frente a 5292 ms / 5 s; por asentado no saltado 0,29 frente a 0,127 ms): el primer
 	// cull que queda en la GPU espera a la GPU por todos. Primera pasada en seco (sin efectos): si TODOS los culls y cascadas
 	// del DCB pueden ir a nativo, la segunda los hace; si no, el DCB entero a la GPU (motivo del primero que no pudo).
-	bool fase_seco = false, todos = true, hay = false, hacer_nativo = false, dcb_verif = false, usar_lote = false, lote_roto = false;
+	bool fase_seco = false, todos = true, hay = false, hacer_nativo = false, dcb_verif = false, usar_lote = false, lote_roto = false,
+	     lod_fallo = false;
+	thread_local std::vector<std::pair<uint64_t, uint64_t>> lod_reclamos;
+	lod_reclamos.clear();
 	thread_local std::vector<std::pair<uint64_t, uint64_t>> reclamos;
 	reclamos.clear();
 	int  motivo_dcb = -1;
@@ -2723,6 +2737,51 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 							todos      = false;
 							motivo_dcb = t_seco_motivo;
 						}
+					}
+				} else if (lod && ta >= 0x10000 && hacer_nativo && LodUnicoOn() && hilos == 64 && p[1] == 1 && p[2] == 1) {
+					// (paso 3v) El LOD lo calcula la CPU aqui (antes de pasar la DCB al render) y lo escribe en el par (s4) y el
+					// registro (s8) del juego; el render salta su dispatch. Todos los culls (nativos y de la GPU) leen ese estado.
+					g_env.vistos.fetch_add(1, std::memory_order_relaxed);
+					g_env.lod.fetch_add(1, std::memory_order_relaxed);
+					const int64_t tl0 = AhoraNs();
+					thread_local std::vector<uint8_t> abuf;
+					const auto ptr = [&](uint64_t at, uint64_t n) -> const void* {
+						abuf.resize(n);
+						return leer(at, abuf.data(), n) ? abuf.data() : nullptr;
+					};
+					bool ok = false;
+					Vs   Pv, Rv;
+					std::memcpy(Pv.f, ud + 4, 16);
+					std::memcpy(Rv.f, ud + 8, 16);
+					{
+						std::unique_lock lock(g_estado_sm);
+						ok = Lod(ud, p[0], leer, ptr);
+						if (ok) {
+							Bloque& bl = g_bloques[Rv.Base()];
+							thread_local std::vector<uint8_t> wr, wp;
+							wr.assign(uint64_t {bl.n} * bl.rs, 0), wp.assign(uint64_t {bl.n} * bl.ps, 0);
+							// Lo que hay entre registros / pares (si el stride es mayor) se conserva: se lee primero.
+							if ((bl.rs != 32 && !crudo(Rv.Base(), wr.data(), wr.size())) || (bl.ps != 8 && !crudo(Pv.Base(), wp.data(), wp.size()))) ok = false;
+							for (uint32_t i = 0; ok && i < bl.n; ++i) {
+								const Est& e = g_est[bl.primero + i];
+								std::memcpy(wr.data() + uint64_t {i} * bl.rs, e.rec, 32);
+								std::memcpy(wp.data() + uint64_t {i} * bl.ps, e.par, 8);
+							}
+							if (ok && (escribir(Rv.Base(), wr.data(), wr.size()) == 0 || escribir(Pv.Base(), wp.data(), wp.size()) == 0)) ok = false;
+							if (ok) bl.unico_ns = AhoraNs(), g_lodu_inst.fetch_add(bl.n, std::memory_order_relaxed);
+						}
+					}
+					g_lodu_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - tl0), std::memory_order_relaxed);
+					if (ok) {
+						lod_reclamos.emplace_back(ta, Pv.Base());
+						g_lodu_hechos.fetch_add(1, std::memory_order_relaxed);
+						MarcarVisto(ta);
+					} else {
+						// No se pudo: a la GPU como siempre (y su replica en el hilo aparte), y los culls de este DCB tambien.
+						g_lodu_fallos.fetch_add(1, std::memory_order_relaxed);
+						lod_fallo = true;
+						AlTraducir(pgm, ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, hash0);
+						MarcarVisto(ta);
 					}
 				} else if ((lod || cull || casc) && ta >= 0x10000) {
 					g_env.vistos.fetch_add(1, std::memory_order_relaxed);
@@ -2804,9 +2863,13 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	}
 	usar_lote = hacer_nativo && hay && todos && !dcb_verif;
 	recorrer(dcb, dw, 0);
-	// (paso 3t) El lote de la primera pasada: reclamos y cola juntos (o nada, si algo cambio en la segunda pasada).
+	// (paso 3v) Los LOD calculados aqui: el render los salta.
+	for (const auto& [ta_r, pb]: lod_reclamos) Reclamar(ta_r, pb);
+	// (paso 3t) El lote de la primera pasada: reclamos y cola juntos (o nada, si algo cambio en la segunda pasada o un LOD
+	// de este DCB no se pudo calcular en la CPU).
 	if (usar_lote) {
-		if (lote_roto || reclamos.size() != t_lote.size()) {
+		if (lod_fallo) g_lodu_lotes_rotos.fetch_add(1, std::memory_order_relaxed);
+		if (lote_roto || lod_fallo || reclamos.size() != t_lote.size()) {
 			g_lote.rotos_2a.fetch_add(t_lote.size(), std::memory_order_relaxed);
 			g_env.no_reclamados.fetch_add(t_lote.size(), std::memory_order_relaxed);
 			for (auto& l: t_lote)
@@ -2843,7 +2906,18 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
                      uint64_t indirecto, Leer&& leer, Crudo&& crudo, Escribir escribir, Ocupada&& ocupada, Limpio&& limpio) {
 	if (!Verificar()) return false;
 	const bool casc = EsCasc(data_addr);
-	if (!casc && !EsCull(data_addr)) return false;
+	if (!casc && !EsCull(data_addr)) {
+		// (paso 3v) Un LOD calculado y escrito por la CPU en el envio: el render no lo corre.
+		if (EnvioActivo() && nsgpr >= 14 && EsLod(data_addr)) {
+			const uint64_t ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+			const uint64_t pb = (sgpr[4] | (uint64_t {sgpr[5]} << 32u)) & 0xFFFFFFFFFFFFull;
+			if (TomarReclamo(ta, pb)) {
+				g_lodu_saltados.fetch_add(1, std::memory_order_relaxed);
+				return true;
+			}
+		}
+		return false;
+	}
 	// (paso 3) Diseno en el envio: el hilo del juego ya decidio y calculo; el render solo salta lo reclamado.
 	if (EnvioActivo()) {
 		const uint64_t ta = nsgpr >= 14 ? ((sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull) : 0;
@@ -2933,6 +3007,11 @@ inline void InformeAb(double fot_total) {
 	            static_cast<unsigned long long>(x(g_env.vistos)), static_cast<unsigned long long>(x(g_env.lod)),
 	            static_cast<unsigned long long>(x(g_env.reclamados)), static_cast<unsigned long long>(x(g_env.no_reclamados)),
 	            static_cast<unsigned long long>(x(g_env.saltados)), x(g_env.ns) / 1e6);
+	std::printf("[cull-nativo-ab] LOD nativo unico (KYTY_CULL_NATIVO_LOD_AB): calculados y escritos en el envio %llu (%llu instancias, %.2f ms), "
+	            "no se pudo (a la GPU, su DCB tambien) %llu, saltados por el render %llu, lotes de culls a la GPU por un LOD fallido %llu\n",
+	            static_cast<unsigned long long>(x(g_lodu_hechos)), static_cast<unsigned long long>(x(g_lodu_inst)), x(g_lodu_ns) / 1e6,
+	            static_cast<unsigned long long>(x(g_lodu_fallos)), static_cast<unsigned long long>(x(g_lodu_saltados)),
+	            static_cast<unsigned long long>(x(g_lodu_lotes_rotos)));
 	std::printf("[cull-nativo-ab] traduccion en el envio por partes ms: LOD (copias para la replica) %.2f, cascadas %.2f, culls (muestra y salidas) "
 	            "%.2f, matriz de la HiZ en la CPU %.2f\n",
 	            x(g_env.ns_trad_k[0]) / 1e6, x(g_env.ns_trad_k[1]) / 1e6, x(g_env.ns_trad_k[2]) / 1e6, x(g_env.ns_trad_k[3]) / 1e6);
