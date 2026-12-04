@@ -2935,6 +2935,44 @@ enum NoticeKind { NoticeNone, NoticeChecking, NoticeUpToDate, NoticeAvailable, N
 std::atomic<int> g_notice_kind {NoticeNone};
 std::string       g_notice_text;
 
+// (lanzador-flecha) Whether the published release is not newer than this folder's (the same rules as before).
+bool IsLatest(const Update::Release& r) {
+#if defined(_WIN32)
+	const std::string cur = Update::CurrentVersion();
+	const std::string dc = Update::TagDate(cur), dr = Update::TagDate(r.tag);
+	const std::string iz = Update::InstalledZip(); // (11-23) the zip this folder came from: only that one is "latest"
+	return !iz.empty() ? iz == r.asset
+	                   : (r.tag == cur || (!dc.empty() && !dr.empty() && dc > dr) || (r.published.size() >= 19 && r.published.substr(0, 19) <= Update::BuildIso()));
+#else
+	return true;
+#endif
+}
+
+// (lanzador-flecha) One quiet check per launcher, in the background: it only lights the small "Actualización
+// disponible" tag beside the arrow above JUGAR (no window, nothing waits for it; no network or an error: nothing shown).
+std::atomic<bool> g_update_ready {false};
+void QuietCheck() {
+#if defined(_WIN32)
+	static bool once = false;
+	if (once) return;
+	once = true;
+	std::thread([] {
+		Update::Release r;
+		std::string     error;
+		if (!Update::CheckLatest(&r, &error)) {
+			std::printf("[port] launcher: update check (quiet) failed: %s\n", error.c_str());
+			return;
+		}
+		const bool latest = IsLatest(r);
+		std::printf("[port] launcher: update check (quiet): %s %s\n", r.tag.c_str(), latest ? "(up to date)" : "(new version)");
+		if (!latest) {
+			g_update_ready = true;
+			Bump();
+		}
+	}).detach();
+#endif
+}
+
 void ManualCheck() {
 #if defined(_WIN32)
 	if (g_upd.busy.load() || g_notice_kind.load() == NoticeChecking) return;
@@ -2951,11 +2989,7 @@ void ManualCheck() {
 			Bump();
 			return;
 		}
-		const std::string cur = Update::CurrentVersion();
-		const std::string dc = Update::TagDate(cur), dr = Update::TagDate(r.tag);
-		const std::string iz = Update::InstalledZip(); // (11-23) the zip this folder came from: only that one is "latest"
-		const bool latest = !iz.empty() ? iz == r.asset
-		                                : (r.tag == cur || (!dc.empty() && !dr.empty() && dc > dr) || (r.published.size() >= 19 && r.published.substr(0, 19) <= Update::BuildIso()));
+		const bool latest = IsLatest(r); // (lanzador-flecha: the same rules, shared with QuietCheck)
 		{
 			std::scoped_lock lock(g_upd.mutex);
 			if (latest) g_notice_text = I18n::T("Tienes la última versión.");
@@ -4054,6 +4088,8 @@ ImTextureData* g_knight     = nullptr; // caballero-espada.png (TU EQUIPO)
 int            g_knight_w = 0, g_knight_h = 0;
 bool           g_knight_tried   = false;
 bool           g_show_settings  = false;
+float          g_more_k         = -1.0f; // (lanzador-flecha) the fold above JUGAR: 0 folded .. 1 unfolded (eased; -1 not drawn yet)
+bool           g_more_focus_upd = false; // (lanzador-flecha) the update tag was pressed: focus "Actualizar versión" once unfolded
 bool           g_show_controls  = false;
 bool           g_show_trophies  = false;
 bool           g_show_keys      = false;
@@ -6673,8 +6709,19 @@ void DrawHourglass(ImDrawList* dl, ImVec2 c, float h, double t) {
 
 // (step5) The launcher's fog and dust layer was removed: the static illustration only (as before the fog work).
 
+// (lanzador-flecha) The arrow above JUGAR folded / unfolded, saved at once (settings.ini lanzador_mas, only that key).
+void SetLauncherMore(bool open) {
+	g_edit.launcher_more  = open;
+	g_saved.launcher_more = open;
+	Settings on_disk;
+	if (!LoadSettings(g_rt.ini_path, &on_disk)) on_disk = g_edit;
+	on_disk.launcher_more = open;
+	if (!SaveSettings(g_rt.ini_path, on_disk)) g_status = "No se pudo guardar settings.ini";
+}
+
 void DrawLauncher(float width, float height) {
 	DrainInputs();
+	QuietCheck(); // (lanzador-flecha) once, in the background: only the "Actualización disponible" tag
 	EnsureBackground();
 	// (ds-pc-port9) Bigger text: 1.125 x the launcher's pixels at 1080 lines; the column (440 of those) on the right, its
 	// width at most 34 % of the window: the art (the knight and the logo) is never covered.
@@ -6907,12 +6954,28 @@ void DrawLauncher(float width, float height) {
 		sh_text_h = std::max(sh_head_h + sh_detail_h, sh_glass > 0.0f ? U(50) : 0.0f);
 		sh_h      = sh_pad + sh_text_h + (pv.running ? U(12) + U(32) : 0.0f) + (sh_button ? U(12) + U(36) : 0.0f) + sh_pad;
 	}
-	float bottom_h = U(58 + 8 + 40 + 16);
-	bottom_h += U(44); // (11-10) the "skip the intro" row
-	bottom_h += U(44); // (steam-boton) the "Añadir a Steam" row
-	bottom_h += U(44); // (update1) the red "Actualizar versión" row
-	if (g_rt.pick_folder) bottom_h += U(44); // (port26) the game folder row
-	if (shader_row) bottom_h += sh_h + U(14);
+	// (lanzador-flecha) What stays out of the fold (pinned above it): an invalid game folder (checked when it changes) and
+	// the shaders' panel unless the cache is ready (precompiling, stopped or failed: its text set). The fold's height eases.
+	static std::string folder_seen = "\x01";
+	static bool        folder_bad  = false;
+	if (g_rt.pick_folder && s.game != folder_seen) {
+		folder_seen = s.game;
+		folder_bad  = g_rt.is_game ? !g_rt.is_game(s.game) : s.game.empty();
+	}
+	const bool  pin_folder  = g_rt.pick_folder && folder_bad;
+	const bool  pin_shaders = shader_row && (pv.running || pv.failed || !pv.text.empty());
+	const float pin_h       = (pin_folder ? U(44) : 0.0f) + (pin_shaders ? sh_h + U(14) : 0.0f);
+	const float more_h      = U(44) * 3 + (g_rt.pick_folder && !pin_folder ? U(44) : 0.0f) + (shader_row && !pin_shaders ? sh_h + U(14) : 0.0f);
+	{
+		const float to = s.launcher_more ? 1.0f : 0.0f;
+		if (g_more_k < 0.0f) g_more_k = to; // (the first frame: as saved, no animation)
+		const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f);
+		g_more_k += (to - g_more_k) * std::min(1.0f, dt * 11.0f);
+		if (std::fabs(to - g_more_k) < 0.003f) g_more_k = to;
+		else Bump();
+	}
+	const float more_vis = std::round(more_h * g_more_k);
+	float       bottom_h = U(58 + 8 + 40 + 16) + U(30) + pin_h + more_vis; // (JUGAR, Opciones / Salir, the arrow's row)
 	if (!when.empty()) bottom_h += U(26);
 	const float bottom_y = height - bottom_h - U(10);
 	// A dark backing under the column's text (only the column: the art stays as it is).
@@ -6929,7 +6992,11 @@ void DrawLauncher(float width, float height) {
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {U(8), 0});
 	g_lbox.at = {px + U(10), ImGui::GetCursorScreenPos().y};
 	g_lbox.w  = U(420);
-	{
+	// (lanzador-flecha) The rows above JUGAR (skip the intro, Steam, update, the game folder, the shaders) fold behind a
+	// small gold arrow over JUGAR (folded by default, settings.ini lanzador_mas): the art stays in view. What needs the user
+	// stays out of the fold: an invalid game folder and the shaders' panel while they are not ready (precompiling, stopped,
+	// failed); a new version on GitHub (QuietCheck) shows a small "Actualización disponible" tag beside the arrow.
+	auto row_skip = [&] {
 		// (11-10) Skip the PlayStation logo video and the opening cinematic: above the game folder, saved at once.
 		const float y     = RowY();
 		std::string label = std::string(I18n::T("Saltar intro y vídeos de inicio: ")) + I18n::T(s.skip_intro ? "Si" : "No");
@@ -6943,8 +7010,8 @@ void DrawLauncher(float width, float height) {
 			g_status = SaveSettings(g_rt.ini_path, on_disk) ? "Guardado en settings.ini" : "No se pudo guardar settings.ini";
 		}
 		RowEnd(y, 44);
-	}
-	{
+	};
+	auto row_steam = [&] {
 		// (steam-boton) "Añadir a Steam" under "skip the intro": Anadir-a-Steam.ps1 run hidden (Steam::RunAddToSteamPs1), its
 		// result beside the button. The icon is steam.exe's own, taken from the user's Steam install (none drawn here); no
 		// Steam: a plain "+".
@@ -7034,8 +7101,8 @@ void DrawLauncher(float width, float height) {
 			if (th > U(34)) TipText(t);
 		}
 		RowEnd(y, 44);
-	}
-	{
+	};
+	auto row_update = [&] {
 		// (update1) "Actualizar versión" in red, just above the game folder: checks GitHub only when pressed (ManualCheck).
 		const float y = RowY();
 		ImGui::SetCursorScreenPos({g_lbox.at.x, y});
@@ -7046,7 +7113,18 @@ void DrawLauncher(float width, float height) {
 		ImGui::PushStyleColor(ImGuiCol_Border, ImVec4 {0.90f, 0.22f, 0.18f, 0.95f});
 		ImGui::PushFont(g_font_semi, U(15));
 		ImGui::BeginDisabled(g_upd.busy.load());
+		if (g_more_focus_upd && g_more_k > 0.98f) { // (lanzador-flecha) the "Actualización disponible" tag brings the focus here
+			ImGui::SetKeyboardFocusHere();
+			g_more_focus_upd = false;
+		}
 		const bool upd = ImGui::Button(I18n::T("Actualizar versión"), {U(420), U(36)});
+		if (g_update_ready.load()) { // (lanzador-flecha) a new version on GitHub: a soft gold dot breathing at the button's right
+			const float  k = 0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 3.0f);
+			const ImVec2 c {std::round(g_lbox.at.x + U(400)), std::round(y + U(18))};
+			ImGui::GetWindowDrawList()->AddCircleFilled(c, U(7), IM_COL32(240, 206, 136, static_cast<int>(40 + 50 * k)));
+			ImGui::GetWindowDrawList()->AddCircleFilled(c, U(3.5f), IM_COL32(240, 206, 136, 255));
+			Bump();
+		}
 		Anim::Highlight(g_unit);
 		ImGui::EndDisabled();
 		ImGui::PopFont();
@@ -7054,8 +7132,8 @@ void DrawLauncher(float width, float height) {
 		Tip("Busca en GitHub si hay una versión nueva del port y te pregunta si quieres instalarla. Al arrancar ya no se comprueba nada.");
 		if (upd) ManualCheck();
 		RowEnd(y, 44);
-	}
-	if (g_rt.pick_folder) {
+	};
+	auto row_folder = [&] {
 		// (port26) The game folder, above the shaders' panel: chosen, checked and saved to settings.ini at once (only that key).
 		const float y     = RowY();
 		std::string label = s.game.empty() ? std::string(I18n::T("Elegir carpeta del juego...")) : std::string(I18n::T("Carpeta del juego: ")) + s.game;
@@ -7077,8 +7155,8 @@ void DrawLauncher(float width, float height) {
 			}
 		}
 		RowEnd(y, 44);
-	}
-	if (shader_row) {
+	};
+	auto row_shaders = [&] {
 		auto*       dl = ImGui::GetWindowDrawList();
 		const float sy = RowY();
 		const float x0 = g_lbox.at.x, x1 = g_lbox.at.x + U(420);
@@ -7131,6 +7209,26 @@ void DrawLauncher(float width, float height) {
 		}
 		ImGui::SetCursorScreenPos({g_lbox.at.x, sy});
 		ImGui::Dummy({g_lbox.w, sh_h + U(14)});
+	};
+	if (pin_folder) row_folder();
+	if (pin_shaders) row_shaders();
+	{
+		// The fold: it slides up from behind the arrow (clipped to its visible height) and fades in.
+		const float y0 = RowY();
+		if (more_vis >= 1.0f) {
+			ImGui::PushClipRect({px, y0}, {px + col_w, y0 + more_vis}, true);
+			ImGui::PushStyleVar(ImGuiStyleVar_Alpha, std::clamp(0.15f + 0.85f * g_more_k, 0.0f, 1.0f));
+			ImGui::SetCursorScreenPos({g_lbox.at.x, y0 + more_vis - more_h});
+			row_skip();
+			row_steam();
+			row_update();
+			if (g_rt.pick_folder && !pin_folder) row_folder();
+			if (shader_row && !pin_shaders) row_shaders();
+			ImGui::PopStyleVar();
+			ImGui::PopClipRect();
+		}
+		ImGui::SetCursorScreenPos({g_lbox.at.x, y0});
+		ImGui::Dummy({g_lbox.w, more_vis});
 	}
 	if (!when.empty()) {
 		const float wy = RowY();
@@ -7144,11 +7242,68 @@ void DrawLauncher(float width, float height) {
 		RowEnd(wy, 26);
 	}
 	{
+		// (lanzador-flecha) The arrow: ^ folded, v unfolded (as TROFEOS' chevron); the mouse, Intro / A with the focus.
+		const float y   = RowY();
+		const float aw  = U(64), ah = U(24);
+		const float cx  = std::round(g_lbox.at.x + U(210));
+		ImDrawList* dl  = ImGui::GetWindowDrawList();
+		ImGui::SetCursorScreenPos({std::round(cx - aw * 0.5f), std::round(y + U(2))});
+		const bool   pressed = ImGui::InvisibleButton("##lanzador-mas", {aw, ah});
+		const float  hot     = Anim::Hot(ImGui::GetItemID(), ImGui::IsItemHovered() || ImGui::IsItemFocused() || ImGui::IsItemActive());
+		Tip(s.launcher_more ? "Ocultar estas opciones." : "Más opciones: saltar intro, Steam, actualizar, carpeta del juego y shaders.");
+		const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+		const float  mid = std::round((a.y + b.y) * 0.5f);
+		const bool   tag = g_update_ready.load() && !s.launcher_more;
+		const ImU32  line_in = IM_COL32(222, 196, 140, static_cast<int>(90 + 80 * hot)), line_out = IM_COL32(222, 196, 140, 0);
+		if (!tag) dl->AddRectFilledMultiColor({g_lbox.at.x + U(60), mid}, {a.x - U(8), mid + 1}, line_out, line_in, line_in, line_out);
+		dl->AddRectFilledMultiColor({b.x + U(8), mid}, {g_lbox.at.x + U(360), mid + 1}, line_in, line_out, line_out, line_in);
+		dl->AddRectFilled(a, b, IM_COL32(8, 8, 10, static_cast<int>(150 + 60 * hot)), U(5));
+		dl->AddRect(a, b, IM_COL32(222, 196, 140, static_cast<int>(70 + 130 * hot)), U(5), 0, 1.0f);
+		LauncherTrophy::Chevron(dl, {cx, mid}, U(7), 3.14159265f * g_more_k, IM_COL32(222, 196, 140, static_cast<int>(180 + 75 * hot)), std::max(1.5f, U(1.8f)));
+		if (pressed) SetLauncherMore(!s.launcher_more);
+		if (tag) {
+			// "Actualización disponible": a small dark pill left of the arrow, a gold dot breathing softly; pressed, it unfolds
+			// the rows and puts the focus on "Actualizar versión" (nothing pops up, nothing waits).
+			const char* t     = I18n::T("Actualización disponible");
+			const float room  = a.x - U(10) - g_lbox.at.x;
+			float       fsize = U(13);
+			ImGui::PushFont(g_font_semi, fsize);
+			const float tw0 = ImGui::CalcTextSize(t).x;
+			ImGui::PopFont();
+			if (tw0 + U(30) > room) fsize = std::max(U(9), fsize * (room - U(30)) / std::max(1.0f, tw0));
+			ImGui::PushFont(g_font_semi, fsize);
+			const ImVec2 ts = ImGui::CalcTextSize(t);
+			ImGui::PopFont();
+			const float  pw = std::min(room, ts.x + U(30)), ph = U(22);
+			const ImVec2 pa {std::round(a.x - U(10) - pw), std::round(mid - ph * 0.5f)};
+			ImGui::SetCursorScreenPos(pa);
+			const bool  go = ImGui::InvisibleButton("##lanzador-actualizacion", {pw, ph});
+			const float th = Anim::Hot(ImGui::GetItemID(), ImGui::IsItemHovered() || ImGui::IsItemFocused() || ImGui::IsItemActive());
+			Tip("Hay una versión nueva del port en GitHub. Pulsa para ver el botón Actualizar versión.");
+			const float  k  = 0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 3.0f);
+			const ImVec2 pb {pa.x + pw, pa.y + ph};
+			dl->AddRectFilled(pa, pb, IM_COL32(8, 8, 10, static_cast<int>(165 + 50 * th)), ph * 0.5f);
+			dl->AddRect(pa, pb, IM_COL32(222, 196, 140, static_cast<int>(70 + 40 * k + 110 * th)), ph * 0.5f, 0, 1.0f);
+			const ImVec2 dc {std::round(pa.x + U(12)), std::round(mid)};
+			dl->AddCircleFilled(dc, U(6.5f), IM_COL32(240, 206, 136, static_cast<int>(30 + 55 * k)));
+			dl->AddCircleFilled(dc, U(3.2f), IM_COL32(240, 206, 136, 255));
+			ShadowText(dl, g_font_semi, fsize, {pa.x + U(22), std::round(mid - ts.y * 0.5f)}, IM_COL32(236, 222, 190, static_cast<int>(215 + 40 * th)), t, 0.0f);
+			Bump(); // (the dot breathes: frames while the tag is shown)
+			if (go) {
+				SetLauncherMore(true);
+				g_more_focus_upd = true;
+			}
+		}
+		RowEnd(y, 30);
+	}
+	{
 		const float y = RowY();
 		g_focus_once  = false;
-		if (LButton(pv.running && !pv.playable ? "JUGAR (sin esperar)" : "JUGAR", {g_lbox.at.x, y}, {U(420), U(58)}, true, g_font_display, std::round(U(32)),
+		const bool play_now = LButton(pv.running && !pv.playable ? "JUGAR (sin esperar)" : "JUGAR", {g_lbox.at.x, y}, {U(420), U(58)}, true, g_font_display, std::round(U(32)),
 		            pv.running ? "Detiene la preparacion de shaders (lo hecho se guarda y sigue la proxima vez). Sin ella, el juego compila shaders al jugar (tirones)."
-		                       : "Guarda los ajustes en settings.ini y empieza el juego.")) {
+		                       : "Guarda los ajustes en settings.ini y empieza el juego.");
+		ImGui::SetItemDefaultFocus(); // (lanzador-flecha) JUGAR keeps the first focus (the arrow and the fold come before it)
+		if (play_now) {
 			// (No game folder: the picker at once; a valid one chosen, saved and played.)
 			bool ok = !g_rt.is_game || g_rt.is_game(s.game);
 			if (!ok && g_rt.pick_folder) {

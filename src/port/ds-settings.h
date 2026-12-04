@@ -254,6 +254,7 @@ struct Settings {
 	std::string metrics = "0"; // KYTY_FPS_HUD 0/1/2
 	bool        skip_intro        = false; // (11-10) saltar_intro: the PlayStation logo and the opening cinematic skipped
 	bool        launcher_ambience = true; // (des-combo-1108) lanzador_ambiente: fog and ash in the launcher
+	bool        launcher_more = false; // (lanzador-flecha) lanzador_mas: the launcher's extra rows above JUGAR unfolded
 	bool        start_menu = true; // (10-27b) menu_inicio: the launcher-style menu before the game
 	bool        rumble = true;
 	float       rumble_gain = 4.0f;
