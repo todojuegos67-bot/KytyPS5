@@ -2019,6 +2019,17 @@ void Leave(const char* why) { // why: Spanish key
 	}).detach();
 }
 
+// (br1carga) KYTY_BOSSRUSH_UNA_CARGA=1: the way back after a death with one load (ReturnWorker).
+bool UnaCarga() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_BOSSRUSH_UNA_CARGA");
+		const bool  b = v != nullptr && v[0] == '1';
+		std::printf("[bossrush] vuelta tras morir: %s\n", b ? "UNA carga (KYTY_BOSSRUSH_UNA_CARGA=1)" : "dos cargas como antes (KYTY_BOSSRUSH_UNA_CARGA=1 deja una)");
+		std::fflush(stdout);
+		return b;
+	}();
+	return on;
+}
 // ---- (bossrush2) =2: back to the place of entry, in memory, without closing the game ----
 void GiveRewards(BR::Marker m);
 // The player in the world and alive (HP > 0, place readable) for 3 s in a row; false after `seconds`.
@@ -2105,7 +2116,14 @@ void ReturnWorker(std::string why) {
 		Leave("No se pudo volver en memoria: se restaura tu partida desde la copia.");
 	};
 	// 1. A death that was not stopped: the game's own respawn first (the load must not cut its death sequence).
-	if (!WaitAlive(90)) return fail("el jugador no volvio a estar vivo en 90 s");
+	// (br1carga) KYTY_BOSSRUSH_UNA_CARGA=1 (off by default): after a death, no wait for the game's own respawn reload
+	// (SoloPlayDeath_2 WarpNextStageKick, a full map load under our fog): cp11_gameLoad at once, its loadLevel
+	// forceReload is then the only load (logs 20261204-072128: two loading screens per death, 10403 and 10686).
+	// The checks after the load (comprobacion) stay: anything not matching takes the safe path as before.
+	if (UnaCarga() && g_leave_lost.load()) {
+		std::printf("[bossrush] vuelta: una sola carga (KYTY_BOSSRUSH_UNA_CARGA=1): sin esperar la recarga de muerte del juego\n");
+		std::fflush(stdout);
+	} else if (!WaitAlive(90)) return fail("el jugador no volvio a estar vivo en 90 s");
 	// 2. The game's own load of the state of entry, then its reload of that map at the saved place.
 	{
 		std::error_code ec;
@@ -2140,6 +2158,10 @@ void ReturnWorker(std::string why) {
 	}
 	if (!back) return fail(gone ? "la carga no termino en 90 s" : "cp11_gameLoad no cargo nada");
 	if (!WaitAlive(30)) return fail("el jugador no aparecio tras la carga");
+	if (UnaCarga() && g_leave_lost.load()) {
+		std::printf("[bossrush] vuelta: una sola carga: jugador vivo tras cp11_gameLoad (si sale otra pantalla de carga despues, la recarga de muerte del juego no se anulo)\n");
+		std::fflush(stdout);
+	}
 	// 3. Checked against the entry.
 	State now;
 	if (!ReadState(&now)) return fail("no se puede leer el estado tras la carga");
