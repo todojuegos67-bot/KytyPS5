@@ -1167,6 +1167,11 @@ void BackupSaves(const fs::path& root) {
 		ec.clear();
 		fs::copy(cheats, dst / L"_SaveData-trucos", fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
 	}
+	// (rando-partida) and the randomizer's own playthrough
+	if (const fs::path rando = root / L"_SaveData-randomizer"; fs::is_directory(rando, ec)) {
+		ec.clear();
+		fs::copy(rando, dst / L"_SaveData-randomizer", fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+	}
 }
 
 void SetEnv(const std::string& key, const std::string& value) {
@@ -2120,7 +2125,7 @@ int main(int argc, char* argv[]) {
 	Port::BossRushFiles::RecoverAtStart(root);
 	// (trucos-partida) Which save this start plays, before the game mounts any: online (or the randomizer) always the clean
 	// _SaveData; offline the cheats' _SaveData-trucos when the player has one in use (port-partida.ini).
-	Port::SelectSaveAtStart((settings.multiplayer && !Port::CheatsUsed()) || settings.randomizer);
+	Port::SelectSaveAtStart(settings.multiplayer && !Port::CheatsUsed(), settings.randomizer); // (rando-partida) randomizer: _SaveData-randomizer
 	if (settings.backup_saves) BackupSaves(root);
 	// (ds-pc-port41) Metricas is drawn in the game now (ds-menu.cpp MetricsPanel: metricas.ps1's rows, top-centre); the
 	// separate metricas.ps1 window only with KYTY_PORT_METRICS_WINDOW=1.

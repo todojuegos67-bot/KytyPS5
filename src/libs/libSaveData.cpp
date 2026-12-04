@@ -45,7 +45,14 @@ static constexpr char     SAVE_DATA_CLEAN_DIR[] = "_SaveData";
 // the save the online mode always plays. Chosen at start (UseCheatSaveAtStart) or switched once (SwitchToCheatSave).
 static constexpr char     SAVE_DATA_CHEAT_DIR[] = "_SaveData-trucos";
 static std::atomic<bool>  g_cheat_root {false};
-static const char*        save_dir() { return g_cheat_root.load(std::memory_order_acquire) ? SAVE_DATA_CHEAT_DIR : SAVE_DATA_CLEAN_DIR; }
+// (rando-partida) The randomizer's own playthrough: _SaveData-randomizer (new game the first time: never a copy of
+// _SaveData), so a boss killed in the normal game is alive in the randomizer and nothing mixes. Chosen at start only.
+static constexpr char     SAVE_DATA_RANDO_DIR[] = "_SaveData-randomizer";
+static std::atomic<bool>  g_rando_root {false};
+static const char*        save_dir() {
+    if (g_rando_root.load(std::memory_order_acquire)) return SAVE_DATA_RANDO_DIR;
+    return g_cheat_root.load(std::memory_order_acquire) ? SAVE_DATA_CHEAT_DIR : SAVE_DATA_CLEAN_DIR;
+}
 
 struct SceSaveDataDirName {
 	char data[32];
@@ -634,8 +641,29 @@ bool CheatSaveActive() {
 	return g_cheat_root.load(std::memory_order_acquire);
 }
 
+bool UseRandoSaveAtStart(bool on) {
+	Common::LockGuard lock(g_mount_mutex);
+	if (MountedSlotsLocked() != 0) on = false;
+	std::error_code ec;
+	const bool      had = std::filesystem::is_directory(SAVE_DATA_RANDO_DIR, ec);
+	if (on && !had) std::filesystem::create_directories(SAVE_DATA_RANDO_DIR, ec);
+	if (on && ec) on = false;
+	g_rando_root.store(on, std::memory_order_release);
+	if (on) g_cheat_root.store(false, std::memory_order_release);
+	std::printf("[rando] partida: %s\n", !on ? "la normal (_SaveData)"
+	                                         : had ? "la del randomizer (_SaveData-randomizer); _SaveData no se toca"
+	                                               : "la del randomizer, NUEVA (_SaveData-randomizer creada vacia: partida nueva); _SaveData no se toca");
+	std::fflush(stdout);
+	return on;
+}
+
+bool RandoSaveActive() {
+	return g_rando_root.load(std::memory_order_acquire);
+}
+
 bool UseCheatSaveAtStart(bool on) {
 	Common::LockGuard lock(g_mount_mutex);
+	if (g_rando_root.load(std::memory_order_acquire)) return false; // (rando-partida) the randomizer keeps its own
 	std::error_code   ec;
 	const bool        have = std::filesystem::is_directory(SAVE_DATA_CHEAT_DIR, ec); // (the title id is not known before the game loads)
 	const bool        use  = on && have && MountedSlotsLocked() == 0;
@@ -650,6 +678,7 @@ bool SwitchToCheatSave(int timeout_ms, std::string* archived) {
 	using Clock      = std::chrono::steady_clock;
 	const auto start = Clock::now();
 	if (g_cheat_root.load(std::memory_order_acquire)) return true;
+	if (g_rando_root.load(std::memory_order_acquire)) return false; // (rando-partida) cheats in the randomizer stay in its own save
 	for (;;) {
 		if (!g_sandbox.load(std::memory_order_acquire) && MountedSlots() == 0 && LibKernel::FileSystem::OpenSaveWrites() == 0 &&
 		    !keep_safe_pending()) {

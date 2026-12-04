@@ -63,6 +63,10 @@ struct Toast {
 // sceNpTrophy2UnlockTrophy: false when the trophy was already unlocked (no popup). platinum_id: the platinum's id when
 // this unlock completed the set, else -1.
 bool Unlock(int trophy_id, int* platinum_id);
+// (trofeos-modos) The port's challenge modes (Boss Rush, Sala PVP with the bot, the bots' chain, Contrarreloj) are not
+// the game: while the predicate returns a reason (non-null), every unlock is refused (nothing recorded, no popup)
+// except the Boss Rush's own gold trophy (kBossRushTrophyId). Set once by the port; nullptr: never blocked.
+void SetBlocker(const char* (*why)());
 bool IsUnlocked(int trophy_id);
 bool GetInfo(int trophy_id, Info* info);
 int  Count();
