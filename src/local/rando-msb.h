@@ -2276,6 +2276,11 @@ inline std::filesystem::path CgprPathOf(const std::filesystem::path& app0, const
 }
 
 // Todos los enemigos normales elegibles de los mundos 1..7 de los tipos de la lista blanca (una vez).
+// (inmortal3) Ya leida la tabla de donantes (Insts): el detector [inmortal] solo la consulta si ya existe (no lee MSB).
+inline std::atomic<bool>& InstsBuilt() {
+	static std::atomic<bool> b {false};
+	return b;
+}
 inline const std::vector<Inst>& Insts(const std::filesystem::path& app0) {
 	static std::once_flag    once;
 	static std::vector<Inst> all;
@@ -2321,6 +2326,7 @@ inline const std::vector<Inst>& Insts(const std::filesystem::path& app0) {
 		}
 		std::printf("[rando] otros mundos (entidades): %zu enemigos donantes posibles\n", all.size());
 		std::fflush(stdout);
+		InstsBuilt() = true; // (inmortal3)
 	});
 	return all;
 }
@@ -4096,6 +4102,52 @@ inline std::optional<uint64_t> RedirectedSize(const std::string& path) {
 	for (const auto& [name, e]: Detail::RedirectTable())
 		if (name == map) return msb ? e.size : e.cgpr_size;
 	return std::nullopt;
+}
+
+// (inmortal3) Para el detector [inmortal] (loader/demonsSoulsInmortal.cpp): si el enemigo c<model> que esta en el
+// mundo <world> ("m02") salio del randomizer. Busca en los huecos cambiados por gancho (HookSwaps, vivos) el de ese tipo
+// nuevo en ese mundo mas cercano a (x, y, z) (su sitio del MSB); si no hay hueco pero el tipo es de otro mundo (Insts, solo
+// si ya esta leida), lo dice igual. Mundo de origen del tipo: el mundo con mas ejemplares en los MSB originales (Insts).
+// Devuelve false si no parece del randomizer. Solo lectura; con el randomizer apagado no hay huecos ni tabla.
+inline bool InmortalOrigin(int model, const char* world, float x, float y, float z, char* out, size_t out_size) {
+	if (out == nullptr || out_size == 0) return false;
+	out[0] = '\0';
+	char m[16];
+	std::snprintf(m, sizeof(m), "c%04d", model);
+	const std::string w = world != nullptr ? std::string(world) : std::string();
+	std::string home;
+	if (Detail::InstsBuilt().load()) {
+		std::map<std::string, int> per;
+		for (const auto& in: Detail::Insts({}))
+			if (in.model == m) per[in.map.substr(0, 3)]++;
+		int best = 0;
+		for (const auto& [k, n]: per)
+			if (n > best) best = n, home = k;
+	}
+	bool  found = false;
+	float best_d = 1e30f;
+	{
+		std::lock_guard<std::mutex> lock(HookMutex());
+		for (const auto& h: HookSwaps()) {
+			if (h.dead || std::strncmp(h.new_model, m, sizeof(h.new_model)) != 0) continue;
+			if (!w.empty() && h.map[0] != '\0' && std::strncmp(h.map, w.c_str(), 3) != 0) continue;
+			const float dx = h.has_pos ? h.pos[0] - x : 0.0f, dy = h.has_pos ? h.pos[1] - y : 0.0f, dz = h.has_pos ? h.pos[2] - z : 0.0f;
+			const float d  = dx * dx + dy * dy + dz * dz;
+			if (found && d >= best_d) continue;
+			found  = true;
+			best_d = d;
+			std::snprintf(out, out_size, "SI: hueco %s de %s (era %s) -> %s, tipo de %s, a %.0f m de su sitio", h.name.c_str(),
+			              h.map[0] != '\0' ? h.map : "?", h.orig_model, h.new_model, home.empty() ? "?" : home.c_str(),
+			              h.has_pos ? static_cast<double>(std::sqrt(d)) : -1.0);
+		}
+	}
+	if (found) return true;
+	if (!home.empty() && !w.empty() && home.compare(0, 3, w, 0, 3) != 0) {
+		std::snprintf(out, out_size, "SI: tipo %s de %s en %s (hueco no localizado)", m, home.c_str(), w.c_str());
+		return true;
+	}
+	std::snprintf(out, out_size, "no%s%s", home.empty() ? "" : " (tipo de ", home.empty() ? "" : (home + ")").c_str());
+	return false;
 }
 
 // Fase 1 sobre lo leído en memoria. Si el mapa ya va por la copia (fase 2), la copia ya está barajada: no se toca.
