@@ -12,6 +12,7 @@ namespace Inv = Loader::DemonsSoulsInventory;
 
 std::mutex                            m;
 std::atomic<bool>                     g_active {false}, g_travel {false};
+std::vector<int>                      g_broken_sites; // (pvp-bots13) kSpecs indices broken for the whole session
 int                                   g_n = 0, g_best = 0, g_route_i = 0;
 std::vector<int>                      g_route;                 // indexes into PvpBots::kSpecs
 std::chrono::steady_clock::time_point g_next_at {};            // the travel after a victory
@@ -100,7 +101,7 @@ void Start() {
 	std::lock_guard lock(m);
 	g_route.clear();
 	for (int i = 0; i < PvpBots::kSpecCount; i++)
-		if (Reachable(PvpBots::kSpecs[i])) g_route.push_back(i);
+		if (Reachable(PvpBots::kSpecs[i]) && std::find(g_broken_sites.begin(), g_broken_sites.end(), i) == g_broken_sites.end()) g_route.push_back(i);
 	g_n = 0, g_next = false, g_active = true;
 	PvpBots::g_level = 0; // (pvp-bots10) the first bot as it is
 	// (cadena2) a random world first (any of them, from anywhere), then the others in a random order without repeating
@@ -127,6 +128,18 @@ void QueueBotDead(const std::string& name) {
 	std::lock_guard lock(g_dead_m);
 	g_dead      = true;
 	g_dead_name = name;
+}
+// (pvp-bots13) A site whose bot never comes alive (QUIETO after 8 retries, or no chr): out of the route for this
+// session and straight to another site, without ending the run nor counting anything against the player.
+std::atomic<bool> g_broken_q {false};
+std::string       g_broken_why;
+void QueueSiteBroken(const char* why) {
+	if (!g_active.load() || g_travel.load() || g_broken_q.load()) return;
+	{
+		std::lock_guard lock(g_dead_m);
+		g_broken_why = why;
+	}
+	g_broken_q = true;
 }
 void OnBotDead(const std::string& name) {
 	if (!g_active.load()) return;
@@ -202,6 +215,30 @@ void Tick() {
 		g_active = false, g_next = false, g_confirm = false;
 		g_n = 0, PvpBots::g_level = 0, PvpBots::g_target = -1;
 		return;
+	}
+	if (g_broken_q.load() && !g_travel.load() && !g_next) { // (pvp-bots13)
+		g_broken_q   = false;
+		const int bt = PvpBots::g_target.load();
+		std::string why;
+		{
+			std::lock_guard dl(g_dead_m);
+			why = g_broken_why;
+		}
+		if (bt >= 0 && bt < PvpBots::kSpecCount && g_route_i >= 0 && g_route_i < static_cast<int>(g_route.size()) && g_route[static_cast<size_t>(g_route_i)] == bt) {
+			g_broken_sites.push_back(bt);
+			g_route.erase(g_route.begin() + g_route_i);
+			std::printf("[cadena] sitio roto %s (%s): fuera para esta sesion; quedan %zu mundos; otro mundo sin penalizar\n", PvpBots::kSpecs[bt].world, why.c_str(), g_route.size());
+			std::fflush(stdout);
+			if (g_route.empty()) {
+				std::printf("[cadena] sin mundos validos: vuelta al Nexo (victorias %d se conservan)\n", g_n);
+				std::fflush(stdout);
+				g_active = false, g_next = false;
+				std::thread(LeaveToNexus).detach();
+				return;
+			}
+			g_route_i = (g_route_i + static_cast<int>(g_route.size()) - 1) % static_cast<int>(g_route.size()); // the step below goes to the one that followed
+			g_next = true, g_next_at = std::chrono::steady_clock::now();
+		}
 	}
 	if (g_next && std::chrono::steady_clock::now() >= g_next_at && !g_travel.load()) {
 		g_next = false;

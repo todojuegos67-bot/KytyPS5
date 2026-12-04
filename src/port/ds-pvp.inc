@@ -9,7 +9,7 @@
 // The zones the host can reach: Boletaria (1-1) always; the other four worlds once the Phalanx is dead (flag 4096,
 // BossRush::kBosses[0]: the Nexus opens the other archstones then).
 // Included by ds-menu.cpp after ds-bossrush.inc. Logs [pvp].
-namespace Cadena { void QueueBotDead(const std::string& name); void Start(); extern std::atomic<bool> g_active; } // (cadena1) ds-cadena.inc
+namespace Cadena { void QueueBotDead(const std::string& name); void QueueSiteBroken(const char* why); void Start(); extern std::atomic<bool> g_active; } // (cadena1) ds-cadena.inc
 #include "local/pvp-bots.h" // (pvp-bots8) the bots' specs (maps, parts, entities, spots)
 namespace Pvp {
 namespace Inv = Loader::DemonsSoulsInventory;
@@ -505,6 +505,16 @@ void Draw(float width, float height) {
 				std::fflush(stdout);
 			}
 		}
+		{ // (pvp-bots13) the site's chr absent 40 s with the player in the world: another site
+			static auto since = std::chrono::steady_clock::now();
+			float       pp[3] {}, py = 0;
+			if (c != 0 || spec == nullptr || !Loader::DemonsSoulsWarp::PlayerPlace(pp, &py)) since = std::chrono::steady_clock::now();
+			else if (std::chrono::steady_clock::now() - since > std::chrono::seconds(40)) {
+				since = std::chrono::steady_clock::now();
+				std::printf("[pvp-bot] la entidad %d (%s) sigue sin existir tras 40 s: sitio roto\n", spec->ent, spec->world);
+				Cadena::QueueSiteBroken("el bot no existe (40 s)");
+			}
+		}
 		{ // (pvp-bots7) another bot (a new load): everything again
 			static uint64_t prev = 0;
 			if (c != prev) {
@@ -584,6 +594,10 @@ void Draw(float width, float height) {
 						if (!first && (mv > 0.3f || hp < mx)) {
 							ok = true;
 							std::printf("[pvp-bot] comprobacion: %s VIVO (se movio %.1f m, vida %d/%d, tipo chr %d)\n", name.c_str(), mv, hp, mx, BossRush::Rd32s(c + 0xa4));
+						} else if (!first && tries >= 8) { // (pvp-bots13) still QUIETO after 8 retries: this site is broken for the session
+							ok = true;
+							std::printf("[pvp-bot] comprobacion: %s sigue QUIETO tras 8 intentos: sitio roto, otro mundo\n", name.c_str());
+							Cadena::QueueSiteBroken("bot quieto tras 8 intentos");
 						} else if (!first && tries < 8) {
 							tries++;
 							BotSet(true);
