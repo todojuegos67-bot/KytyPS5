@@ -1,6 +1,7 @@
 // "Demon's Souls" PC port: Boss Rush, the files' side (ds-bossrush.h).
 
 #include "port/ds-bossrush.h"
+#include "bossrush-soltar.h" // (BOSSRUSH-SOLTAR)
 
 #include <algorithm>
 #include <cstdio>
