@@ -62,6 +62,10 @@ public:
 	// Before a host write of all of [vaddr, vaddr + size) (any thread): as InvalidateMemory, but the GPU-written bytes the
 	// write replaces are dropped, not read back (only those of its first and last page outside it are).
 	void                   InvalidateMemoryForWrite(uint64_t vaddr, uint64_t size);
+	// (cull-nativo LOD, GPU/ACB thread only) As InvalidateMemoryForWrite, but never waits on another thread: false (nothing
+	// done) when the range is invalid / not registered by the guest mapping, or a guest readback not yet copied touches its
+	// pages (FinishGuestReadback would wait, unbounded, on the game thread copying it).
+	[[nodiscard]] bool     TryInvalidateMemoryForWriteNoWait(uint64_t vaddr, uint64_t size);
 	// Live "sync" (any thread, racy by design: for a stalled GPU thread).
 	void                   PrintSyncState();
 	// Live "buffers <path>": the cached buffers as a tab-separated table (on the GPU thread).

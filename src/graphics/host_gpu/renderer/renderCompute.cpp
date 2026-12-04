@@ -1083,7 +1083,11 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			static auto* s_ctx_cull = &m_context;
 			s_ctx_cull              = &m_context;
 			if (CullNativo::g_inval_escritura == nullptr)
-				CullNativo::g_inval_escritura = [](uint64_t at, uint64_t n) { s_ctx_cull->GetBufferCache().InvalidateMemoryForWrite(at, n); };
+				CullNativo::g_inval_escritura = [](uint64_t at, uint64_t n) {
+					// (Sin IsGuestMappedAfterChanges: espera a un cambio de mapeo, que a su vez espera al hilo de la GPU.
+					// Un rango ya no mapeado lo rechaza TryWriteCpuBacking sin esperar.)
+					return s_ctx_cull->GetBufferCache().TryInvalidateMemoryForWriteNoWait(at, n);
+				};
 		}
 		if (CullNativo::g_vigilada == nullptr) // (paso 2f)
 			CullNativo::g_vigilada = [](uint64_t at, uint64_t n) { return Libs::LibKernel::Memory::ReadFaults(at, n); };

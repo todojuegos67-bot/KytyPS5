@@ -2519,7 +2519,9 @@ inline std::atomic<int>* g_slot_hiz = nullptr;
 inline std::atomic<int>* g_slot_lod_unico = nullptr;
 // (paso 3w) Antes de escribir desde la CPU un bufer que la GPU va a LEER (par / registro del LOD): la cache de buferes del
 // render descarta su copia (BufferCache::InvalidateMemoryForWrite, cualquier hilo). Lo pone renderCompute.cpp.
-inline void (*g_inval_escritura)(uint64_t at, uint64_t n) = nullptr;
+// (12-04) Sin esperas: false = no se pudo sin esperar a otro hilo, o el rango ya no esta mapeado (mapa cambiado).
+inline bool (*g_inval_escritura)(uint64_t at, uint64_t n) = nullptr;
+inline std::atomic<uint64_t> g_esclod_abortos {0}, g_esclod_lentas {0};
 // (paso 3w) Lo que el LOD nativo escribe se guarda aqui (por reclamo) y lo escribe el render al llegar a su dispatch: en el
 // orden de la GPU, ni antes (los culls de la GPU del fotograma anterior aun lo leerian) ni despues.
 struct EscrituraLod {
@@ -3138,15 +3140,32 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 					std::lock_guard lk(g_esclod_m);
 					if (const auto it = g_esclod.find(ClaveRecl(ta, pb)); it != g_esclod.end()) e = std::move(it->second), g_esclod.erase(it), hay = true;
 				}
-				if (hay && g_inval_escritura != nullptr) {
-					g_fase_render.store(1, std::memory_order_relaxed), g_fase_render_ns.store(AhoraNs(), std::memory_order_relaxed); // (vigia)
-					g_inval_escritura(e.r, e.wr.size());
-					g_inval_escritura(e.p, e.wp.size());
-					const bool w = escribir(e.r, e.wr.data(), e.wr.size()) != 0 && escribir(e.p, e.wp.data(), e.wp.size()) != 0;
-					(w ? g_esclod_ok : g_esclod_falta).fetch_add(1, std::memory_order_relaxed);
-					g_fase_render.store(0, std::memory_order_relaxed);
-				} else g_esclod_falta.fetch_add(1, std::memory_order_relaxed);
-				return true;
+				if (!hay || g_inval_escritura == nullptr || e.wr.empty() || e.wp.empty()) {
+					// (12-04) Sin lo calculado (borrado al cambiar de mapa, o no llego): a la GPU, que lo calcula ella.
+					g_esclod_falta.fetch_add(1, std::memory_order_relaxed);
+					return false;
+				}
+				const int64_t t0 = AhoraNs();
+				g_fase_render.store(1, std::memory_order_relaxed), g_fase_render_ns.store(t0, std::memory_order_relaxed); // (vigia)
+				// (12-04, cuelgue 20261204-082154-306) Nada que espere a otro hilo: si no se puede invalidar sin esperar (lectura
+				// de vuelta de un hilo del juego en esas paginas) o el rango ya no esta mapeado, se aborta y va a la GPU.
+				const bool inv = g_inval_escritura(e.r, e.wr.size()) && g_inval_escritura(e.p, e.wp.size());
+				const bool w   = inv && escribir(e.r, e.wr.data(), e.wr.size()) != 0 && escribir(e.p, e.wp.data(), e.wp.size()) != 0;
+				const int64_t dt = AhoraNs() - t0;
+				g_fase_render.store(0, std::memory_order_relaxed);
+				if (!w || dt >= 50'000'000) {
+					(w ? g_esclod_lentas : g_esclod_abortos).fetch_add(1, std::memory_order_relaxed);
+					g_vigia_gpu_hasta.store(AhoraNs() + 2'000'000'000, std::memory_order_release);
+					std::printf("[cull-nativo-vigia] escritura del LOD en el render %s (%.2f ms, %s): modo nativo a la GPU 2 s "
+					            "(abortadas %llu, lentas %llu)\n",
+					            w ? "LENTA" : "ABORTADA", static_cast<double>(dt) / 1e6,
+					            !inv ? "lectura de vuelta pendiente en esas paginas" : (w ? "hecha" : "escritura fallida"),
+					            static_cast<unsigned long long>(g_esclod_abortos.load()), static_cast<unsigned long long>(g_esclod_lentas.load()));
+					std::fflush(stdout);
+				}
+				(w ? g_esclod_ok : g_esclod_falta).fetch_add(1, std::memory_order_relaxed);
+				// Si no se escribio entero, el dispatch de la GPU lo recalcula y lo escribe (mismo resultado).
+				return w;
 			}
 		}
 		return false;
