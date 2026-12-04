@@ -1154,6 +1154,7 @@ struct FogWatch {
 	int                   b = -1;
 	double                fire = 0, start = 0, end = 0, est = kWalkFirst;
 	bool                  by_record = false, by_anim = false, anim_ok = false, seen_playing = false;
+	bool                  pre_anim = false, turn_skipped = false; // (brallant) an event animation played / ended before the player moved 0.5 m: the turn, not the walk
 	int32_t               rec_id = -1, rec_anim = -1;
 	float                 p0[3] {}, last[3] {};
 	bool                  have_p0 = false;
@@ -1194,7 +1195,16 @@ void FogWatchStep(const std::shared_ptr<FogWatch>& w) {
 			w->state  = 1;
 		}
 	} else if (w->state.load() == 1) {
-		if (playing == 1) w->seen_playing = true;
+		// (brallant) The walk is "seen playing" only once the player has moved 0.5 m from where the fog was fired. King
+		// Allant's script (m01_00_00_00.lua OnEvent_61_1) registers OnChrAnimEnd(61, 10000, ANIMEID_WALK_LONG) TOGETHER
+		// with OnTurnCharactorEnd (the other maps do it in _2, after LuaCallStart(4014)): the record is there from the fire
+		// and FUN_00334440 (any event animation: slots chr+0x128 / +0x130) goes 1 -> 0 at the end of the TURN (749 ms, log
+		// 20261203-054651), which was taken as the walk's end: FaceWrite's warp request on that frame, the player left at
+		// the door (z -248.4, region 2061 starts at -249), OnEvent_61_3 (ResetThink 821) and OnEvent_422 never ran.
+		const float walked = here && w->have_p0 ? std::hypot(p[0] - w->p0[0], p[2] - w->p0[2]) : 0.0f;
+		if (playing == 1 && walked >= 0.5f) w->seen_playing = true;
+		if (playing == 1 && walked < 0.5f) w->pre_anim = true;
+		if (playing == 0 && w->pre_anim && !w->seen_playing) w->turn_skipped = true;
 		const bool still = here && std::hypot(p[0] - w->last[0], p[2] - w->last[2]) < 0.01f;
 		if (!still) w->still_since = -1;
 		else if (w->still_since < 0) w->still_since = now;
@@ -1276,7 +1286,17 @@ bool CrossFog(int b, FaceOut* face) {
 	                    : st == 3 ? "SIN fin en 15 s" : "watcher no ejecutado",
 	            walk * 1000.0, (w->est - walk) * 1000.0, w->faced ? "en ese mismo fotograma" : "NO hecho en el fotograma (se hace ahora)",
 	            [&] { float me[3] {}, y = 0; return Loader::DemonsSoulsWarp::PlayerPlace(me, &y) ? Dist3(me, kArenas[b].bp) : -1.0f; }(), BossLogic(b));
+	if (w->turn_skipped)
+		std::printf("[bossrush] %s: giro previo NO tomado como fin del paseo (su OnChrAnimEnd se registra con el giro; fin = animacion terminada tras andar >= 0.5 m); andado %.1f m desde la puerta\n",
+		            kBosses[b].name, std::hypot(w->last[0] - w->p0[0], w->last[2] - w->p0[2]));
 	std::fflush(stdout);
+	if (kBosses[b].flag == kAllantFlag) { // (brallant) the fight's own start: OnEvent_422 = OnRegionIn(422, 10000, 2061) (MSB box 20 x 24 x 10 at 9 -589 -261)
+		float me[3] {}, y = 0;
+		const bool ok = Loader::DemonsSoulsWarp::PlayerPlace(me, &y);
+		const bool in = ok && std::fabs(me[0] - 9.0f) <= 10.0f && std::fabs(me[2] + 261.0f) <= 12.0f && me[1] >= -589.5f && me[1] <= -579.0f;
+		std::printf("[bossrush] Rey Allant: tras el paseo jugador en %.2f %.2f %.2f: %s de la region 2061 (z -273..-249; OnEvent_422 del juego: EnableLogic 821, barra 4000, musica M29); IA del jefe %d\n",
+		            me[0], me[1], me[2], !ok ? "?" : in ? "DENTRO" : "FUERA", BossLogic(b));
+	}
 	if (st == 2 && w->by_record && w->by_anim) g_walk_est = std::clamp(walk, 1.0, 6.0); // (the same animation: the next one as long)
 	return w->start > 0.0;
 }
