@@ -94,6 +94,18 @@ void Ink(ImDrawList* dl, ImFont* f, float size, ImVec2 at, ImU32 col, const std:
 // inside, small gold brackets and rhombi in the corners, a little crest (rhombus and fading lines) at the top's middle, and
 // every ~7 s a light running along the top edge and back along the bottom one. `since`: seconds since it appeared (the
 // first run of the light comes at once).
+// (hud-br) The in-game panels (Sala PVP, Bot aleatorio, Contrarreloj) live in the bottom-right corner, 3 % from the
+// edges, stacked upwards without overlapping (each frame the first one asking takes the bottom). Semi-transparent:
+// Panel(alpha kHudPanel) gives a background of ~0.45 and a faint border; their text is drawn at kHudInk.
+constexpr float kHudPanel = 0.52f, kHudInk = 0.85f;
+ImVec2 CornerSlot(float width, float height, float w, float h, float unit) {
+	static int   frame = -1;
+	static float used  = 0.0f;
+	if (ImGui::GetFrameCount() != frame) frame = ImGui::GetFrameCount(), used = 0.0f;
+	const ImVec2 p {std::round(width - width * 0.03f - w), std::round(height - height * 0.03f - used - h)};
+	used += h + std::round(12 * unit);
+	return p;
+}
 void Panel(ImDrawList* dl, ImVec2 a, ImVec2 b, float unit, float alpha, float time, float since = 99.0f) {
 	a             = {std::round(a.x), std::round(a.y)};
 	b             = {std::round(b.x), std::round(b.y)};

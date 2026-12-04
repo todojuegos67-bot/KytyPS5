@@ -416,48 +416,63 @@ void Draw(float width, float height) {
 		const float drop  = (1.0f - SoulsUi::Ease(since / 0.5f)) * 30 * unit;
 		const float el    = std::chrono::duration<float>(now - g_st_at).count();
 		const int   left  = g_st.running ? std::max(0, g_st.left - static_cast<int>(el)) : g_st.left;
-		const float w = std::round(560 * unit), h = std::round(180 * unit);
-		const ImVec2 p0 {std::round(width * 0.5f - w * 0.5f), std::round(24 * unit - drop)}, p1 {p0.x + w, p0.y + h};
-		SoulsUi::Panel(dl, p0, p1, unit, a * 0.95f, tm, since);
-		const float pad = 18 * unit;
+		// (hud-br) compact, bottom-right, semi-transparent; its size from the text (CalcTextSize)
+		const float  pad = std::round(12 * unit), bs = std::round(16 * unit), hs = std::round(15 * unit), lh = std::round(bs * 1.3f);
+		const float  ia  = a * SoulsUi::kHudInk;
 		const std::string head = SoulsUi::Caps(I18n::T("Sala PVP")) + "  ·  " + g_st.zone;
-		SoulsUi::Heading(dl, SoulsUi::TitleFor(head), std::round(18 * unit), {p0.x + pad, p0.y + pad}, head, a, std::round(18 * unit * 0.10f));
-		// the time: big, centre right; pulsing red under 10 s
 		char tt[16];
 		std::snprintf(tt, sizeof(tt), "%d:%02d", left / 60, left % 60);
+		const std::string tstr = g_st.running ? std::string(tt) : std::string("--:--");
 		const bool  hurry = g_st.running && left <= 10;
 		const float pulse = hurry ? 0.5f + 0.5f * std::sin(tm * 6.2832f) : 0.0f;
-		const float ts    = std::round(46 * unit * (1.0f + 0.08f * pulse));
+		const float ts    = std::round(32 * unit);
 		ImFont*     df    = SoulsUi::Display();
-		const ImVec2 tsz  = df->CalcTextSizeA(ts, FLT_MAX, 0, tt);
-		const ImVec2 tat {std::round(p1.x - pad - tsz.x), std::round(p0.y + h * 0.5f - tsz.y * 0.5f + 6 * unit)};
-		if (hurry) dl->AddCircleFilled({tat.x + tsz.x * 0.5f, tat.y + tsz.y * 0.5f}, tsz.x * 0.75f, DsStyle::C(SoulsUi::kBlood, a * 0.18f * pulse), 32);
-		SoulsUi::Ink(dl, df, ts, tat, hurry ? DsStyle::C(SoulsUi::kBloodHi, a) : DsStyle::C(DsStyle::kBone, a), g_st.running ? std::string(tt) : std::string("--:--"));
-		const float bs = std::round(19 * unit);
-		float       y  = p0.y + pad + 30 * unit;
 		const std::string l1 = g_st.running ? std::string(I18n::T("Jugadores en pie: ")) + std::to_string(g_st.alive) + "/" + std::to_string(g_st.max)
 		                                    : std::string(I18n::T("Esperando jugadores: ")) + std::to_string(g_st.total) + "/" + std::to_string(g_st.max);
-		SoulsUi::Ink(dl, f, bs, {p0.x + pad, y}, DsStyle::C(DsStyle::kBone, a * 0.9f), l1);
-		y += bs * 1.35f;
-		SoulsUi::Ink(dl, f, bs, {p0.x + pad, y}, DsStyle::C(DsStyle::kBone, a * 0.9f), std::string(I18n::T("Tus bajas: ")) + std::to_string(g_st.kills));
-		{ // (pvp2) the streak: kills in a row without dying, a glow when it grows
-			const float sg = g_streak_at.time_since_epoch().count() != 0 ? std::exp(-std::chrono::duration<float>(now - g_streak_at).count() * 1.2f) : 0.0f;
-			Glow(dl, f, bs, {p0.x + pad + 200 * unit, y}, std::string(I18n::T("Racha")) + " x" + std::to_string(g_st.streak) + "  (" + I18n::T("mejor") + " x" + std::to_string(g_st.best) + ")", sg, a);
-		}
-		y += bs * 1.35f;
+		const std::string kl = std::string(I18n::T("Tus bajas: ")) + std::to_string(g_st.kills);
+		const std::string st = std::string(I18n::T("Racha")) + " x" + std::to_string(g_st.streak) + "  (" + I18n::T("mejor") + " x" + std::to_string(g_st.best) + ")";
+		std::string tr;
 		{
 			const Premio& pr = kPremios[std::clamp(g_st.kills, 0, 5)];
-			std::string   t  = I18n::T("Tramo: ");
-			t += pr.weapon_tier >= 4 ? I18n::T("arma rara única + piedras puras") : pr.weapon_tier == 3 ? I18n::T("arma rara + piedra pura")
-			   : pr.weapon_tier == 2 ? I18n::T("arma común + piedras") : pr.stone != 0 ? I18n::T("piedras de mejora") : I18n::T("solo almas y hierba");
-			SoulsUi::Ink(dl, f, bs * 0.85f, {p0.x + pad, y}, DsStyle::C(DsStyle::kBoneDim, a * 0.9f), t);
+			tr = I18n::T("Tramo: ");
+			tr += pr.weapon_tier >= 4 ? I18n::T("arma rara única + piedras puras") : pr.weapon_tier == 3 ? I18n::T("arma rara + piedra pura")
+			    : pr.weapon_tier == 2 ? I18n::T("arma común + piedras") : pr.stone != 0 ? I18n::T("piedras de mejora") : I18n::T("solo almas y hierba");
 		}
-		y += bs * 1.35f;
+		// the prize: "+ N x <item>" only when the server already said which item (it was "+ 1 x " with no name)
+		std::string prize = I18n::T("Premio: 200 almas");
+		if (g_st.qty > 0 && !g_st.item.empty()) prize += std::string(" + ") + std::to_string(g_st.qty) + " x " + I18n::T(g_st.item.c_str());
+		auto tw = [&](const std::string& t, float sz) { return f->CalcTextSizeA(sz, FLT_MAX, 0, t.c_str()).x; };
+		const float  hw   = SoulsUi::Heading(nullptr, SoulsUi::TitleFor(head), hs, {0, 0}, head, 1, std::round(hs * 0.10f));
+		const ImVec2 tsz  = df->CalcTextSizeA(ts, FLT_MAX, 0, "00:00");
+		const float  gap  = std::round(16 * unit);
+		const float  left_w = std::max({tw(l1, bs), tw(kl, bs) + gap + tw(st, bs), tw(tr, bs * 0.85f), tw(prize, bs)});
+		const float  w = std::round(pad * 2 + std::max(hw, left_w + gap + tsz.x));
+		const float  h = std::round(pad * 2 + hs + 6 * unit + lh * 4);
+		ImVec2       p0 = SoulsUi::CornerSlot(width, height, w, h, unit);
+		p0.y            = std::round(p0.y + drop);
+		const ImVec2 p1 {p0.x + w, p0.y + h};
+		SoulsUi::Panel(dl, p0, p1, unit * 0.7f, a * SoulsUi::kHudPanel, tm, since);
+		SoulsUi::Heading(dl, SoulsUi::TitleFor(head), hs, {p0.x + pad, p0.y + pad}, head, ia, std::round(hs * 0.10f));
+		const float  tsc = 1.0f + 0.08f * pulse;
+		const ImVec2 tz  = df->CalcTextSizeA(std::round(ts * tsc), FLT_MAX, 0, tstr.c_str());
+		const ImVec2 tat {std::round(p1.x - pad - tz.x), std::round(p0.y + pad + hs + 6 * unit + (lh * 4 - tz.y) * 0.5f)};
+		if (hurry) dl->AddCircleFilled({tat.x + tz.x * 0.5f, tat.y + tz.y * 0.5f}, tz.x * 0.75f, DsStyle::C(SoulsUi::kBlood, a * 0.18f * pulse), 32);
+		SoulsUi::Ink(dl, df, std::round(ts * tsc), tat, hurry ? DsStyle::C(SoulsUi::kBloodHi, ia) : DsStyle::C(DsStyle::kBone, ia), tstr);
+		float y = p0.y + pad + hs + 6 * unit;
+		SoulsUi::Ink(dl, f, bs, {p0.x + pad, y}, DsStyle::C(DsStyle::kBone, ia), l1);
+		y += lh;
+		SoulsUi::Ink(dl, f, bs, {p0.x + pad, y}, DsStyle::C(DsStyle::kBone, ia), kl);
+		{ // (pvp2) the streak: kills in a row without dying, a glow when it grows
+			const float sg = g_streak_at.time_since_epoch().count() != 0 ? std::exp(-std::chrono::duration<float>(now - g_streak_at).count() * 1.2f) : 0.0f;
+			Glow(dl, f, bs, {std::round(p0.x + pad + tw(kl, bs) + gap), y}, st, sg, ia);
+		}
+		y += lh;
+		SoulsUi::Ink(dl, f, bs * 0.85f, {p0.x + pad, y + bs * 0.08f}, DsStyle::C(DsStyle::kBoneDim, ia), tr);
+		y += lh;
 		const float glow = std::exp(-std::chrono::duration<float>(now - g_kill_at).count() * 1.2f);
-		const std::string prize = std::string(I18n::T("Premio: 200 almas + ")) + std::to_string(g_st.qty) + " x " + I18n::T(g_st.item.c_str());
-		Glow(dl, f, bs, {p0.x + pad, y}, prize, g_kill_at.time_since_epoch().count() != 0 ? glow : 0.0f, a);
+		Glow(dl, f, bs, {p0.x + pad, y}, prize, g_kill_at.time_since_epoch().count() != 0 ? glow : 0.0f, ia);
 	}
-	// ---- (pvp3) the other players' health, soulslike bars under the counter. Ghidra: the net players' ChrIns list
+	// ---- (pvp3) the other players' health, soulslike bars stacked above the counter (bottom-right). Ghidra: the net players' ChrIns list
 	// *(0x27cf378)+0x220 .. +0x228 (FUN_0034e6d0 walks it by the net index +0x824; SetTeamType FUN_002072b0 uses it for
 	// ids >= 10001), the local player *(0x27cf378)+0x258; HP chr+0x710, max HP chr+0x718 (Boss Rush). Read only.
 	if (g_hud_on && g_st.running) {
@@ -465,26 +480,34 @@ void Draw(float width, float height) {
 		const uint64_t man = BossRush::Rd64(BossRush::kEb + 0x27cf378);
 		const uint64_t me  = man ? BossRush::Rd64(man + 0x258) : 0;
 		const uint64_t b0  = man ? BossRush::Rd64(man + 0x220) : 0, b1 = man ? BossRush::Rd64(man + 0x228) : 0;
-		const float    bw = std::round(360 * unit), bh = std::round(9 * unit);
-		float          y  = std::round(24 * unit + 180 * unit + 18 * unit);
-		int            k  = 0;
-		for (uint64_t q = b0; b0 != 0 && q < b1 && k < 8; q += 8) {
+		const float    bw = std::round(300 * unit), bh = std::round(8 * unit), row = std::round(30 * unit);
+		struct Bar { uint64_t c; int hp, mx; };
+		std::vector<Bar> bars;
+		for (uint64_t q = b0; b0 != 0 && q < b1 && bars.size() < 8; q += 8) {
 			const uint64_t c = BossRush::Rd64(q);
 			if (c == 0 || c == me) continue;
 			const int hp = BossRush::Rd32s(c + 0x710), mx = BossRush::Rd32s(c + 0x718);
 			if (mx <= 0 || mx > 100000 || hp < 0) continue;
-			const float fr = std::clamp(static_cast<float>(hp) / static_cast<float>(mx), 0.0f, 1.0f);
-			float&      lg = lag[c];
-			lg             = lg < fr ? fr : std::max(fr, lg - 0.4f * ImGui::GetIO().DeltaTime);
-			const ImVec2 p0 {std::round(width * 0.5f - bw * 0.5f), y}, p1 {p0.x + bw, y + bh};
-			const std::string label = std::string(I18n::T("Rival ")) + std::to_string(k + 1) + (hp == 0 ? std::string("  ") + I18n::T("(caído)") : std::string());
-			SoulsUi::Ink(dl, f, std::round(15 * unit), {p0.x, y - 18 * unit}, DsStyle::C(DsStyle::kBone, 0.9f), label);
-			dl->AddRectFilled({p0.x - 2 * unit, p0.y - 2 * unit}, {p1.x + 2 * unit, p1.y + 2 * unit}, IM_COL32(0, 0, 0, 200));
-			dl->AddRectFilled(p0, {p0.x + bw * lg, p1.y}, DsStyle::C({230, 200, 150}, 0.75f));
-			dl->AddRectFilledMultiColor(p0, {p0.x + bw * fr, p1.y}, DsStyle::C(SoulsUi::kBloodHi, 1), DsStyle::C(SoulsUi::kBloodHi, 1), DsStyle::C(SoulsUi::kBlood, 1), DsStyle::C(SoulsUi::kBlood, 1));
-			dl->AddRect({p0.x - 2 * unit, p0.y - 2 * unit}, {p1.x + 2 * unit, p1.y + 2 * unit}, DsStyle::C(DsStyle::kGold, 0.55f), 0, 0, std::max(1.0f, unit));
-			y += 34 * unit;
-			k++;
+			bars.push_back({c, hp, mx});
+		}
+		if (!bars.empty()) {
+			const ImVec2 at = SoulsUi::CornerSlot(width, height, bw, row * static_cast<float>(bars.size()), unit);
+			float        y  = std::round(at.y + 18 * unit);
+			int          k  = 0;
+			for (const Bar& b : bars) {
+				const float fr = std::clamp(static_cast<float>(b.hp) / static_cast<float>(b.mx), 0.0f, 1.0f);
+				float&      lg = lag[b.c];
+				lg             = lg < fr ? fr : std::max(fr, lg - 0.4f * ImGui::GetIO().DeltaTime);
+				const ImVec2 p0 {at.x, y}, p1 {p0.x + bw, y + bh};
+				const std::string label = std::string(I18n::T("Rival ")) + std::to_string(k + 1) + (b.hp == 0 ? std::string("  ") + I18n::T("(caído)") : std::string());
+				SoulsUi::Ink(dl, f, std::round(14 * unit), {p0.x, y - 17 * unit}, DsStyle::C(DsStyle::kBone, SoulsUi::kHudInk), label);
+				dl->AddRectFilled({p0.x - 2 * unit, p0.y - 2 * unit}, {p1.x + 2 * unit, p1.y + 2 * unit}, IM_COL32(0, 0, 0, 115));
+				dl->AddRectFilled(p0, {p0.x + bw * lg, p1.y}, DsStyle::C({230, 200, 150}, 0.6f));
+				dl->AddRectFilledMultiColor(p0, {p0.x + bw * fr, p1.y}, DsStyle::C(SoulsUi::kBloodHi, 0.85f), DsStyle::C(SoulsUi::kBloodHi, 0.85f), DsStyle::C(SoulsUi::kBlood, 0.85f), DsStyle::C(SoulsUi::kBlood, 0.85f));
+				dl->AddRect({p0.x - 2 * unit, p0.y - 2 * unit}, {p1.x + 2 * unit, p1.y + 2 * unit}, DsStyle::C(DsStyle::kGold, 0.3f), 0, 0, std::max(1.0f, unit));
+				y += row;
+				k++;
+			}
 		}
 	}
 	// ---- (pvp-bots1) KYTY_PVP_BOTS=1: the bot's bar (local/pvp-bots.h: entity 231 in 1-1), its random name, while it
@@ -712,7 +735,7 @@ void Draw(float width, float height) {
 		const std::string who = std::to_string(i + 1) + ".   " + e.name + (e.host ? std::string(" ") + I18n::T("(anfitrión)") : std::string());
 		SoulsUi::Ink(dl, SoulsUi::TextFor(who), bs, {p0.x + pad + 18 * unit, y}, col, who);
 		SoulsUi::Ink(dl, f, bs, {p0.x + pad + 370 * unit, y}, col, std::to_string(e.kills) + " (x" + std::to_string(e.best) + ")");
-		std::string pz = e.winner ? std::to_string(e.souls) + " " + I18n::T("almas") + " + " + std::to_string(e.qty) + " x " + I18n::T(e.item.c_str()) : std::string("—");
+		std::string pz = e.winner ? std::to_string(e.souls) + " " + I18n::T("almas") + (e.qty > 0 && !e.item.empty() ? std::string(" + ") + std::to_string(e.qty) + " x " + I18n::T(e.item.c_str()) : std::string()) : std::string("—");
 		if (e.winner) { // (pvp2) the tier's extras
 			const Premio& pr = kPremios[std::clamp(e.kills, 0, 5)];
 			if (pr.stone != 0) pz += std::string(" + ") + I18n::T(pr.stone < 0 ? "piedra pura" : "piedras");
