@@ -1,3 +1,4 @@
+#include "local/cs-fondo.h" // (cs-fondo: KYTY_CS_FONDO)
 #include "local/niebla2.h" // (KYTY_NIEBLA_FIX2: [niebla2], solo mide)
 #include "local/cull-nativo.h" // (cull-nativo: KYTY_CULL_NATIVO_VERIFICAR, solo mide)
 #include "local/censo-pm4.h" // (r0: the [techo] pm4 executor rows)
@@ -1337,8 +1338,33 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	const auto  shader_generation = ShaderMapGeneration(); // (before the program reads the code)
 	Kyty::Niebla2::NoteDispatch(thread_group_x, thread_group_y, thread_group_z, cs_regs.cs_regs.num_thread_x,
 	                            cs_regs.cs_regs.num_thread_y, cs_regs.cs_regs.num_thread_z); // ([niebla2])
-	const auto  compute_program   = m_context.GetPipelineCache().GetComputeProgram(
+	// (cs-fondo, KYTY_CS_FONDO=1) A new specialization's translation on a compile worker; the dispatch skipped meanwhile.
+	const bool cs_fondo = CsFondo::On() && Role() == 0 && !FrameCapture::Active() && Spec::Current() == nullptr;
+	if (cs_fondo) CsFondo::Report();
+	CsFondo::t_request = cs_fondo;
+	auto        compute_program   = m_context.GetPipelineCache().GetComputeProgram(
 	    cs_regs, sh_regs, input_info, &unevaluated);
+	CsFondo::t_request = false;
+	if (cs_fondo && !compute_program && unevaluated.empty() && m_context.GetPipelineCache().TablePending()) {
+		static std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> skipping;
+		const auto now   = std::chrono::steady_clock::now();
+		const auto first = skipping.try_emplace(census_shader, now).first->second;
+		if (now - first < std::chrono::milliseconds(CsFondo::HoldMs())) {
+			CsFondo::g_skipped.fetch_add(1, std::memory_order_relaxed);
+			ResetBindings();
+			return;
+		}
+		// Past the limit: wait for the worker, then take it (as the render thread would have made it).
+		if (const auto waiting = m_context.GetPipelineCache().TableWaiting(); waiting != nullptr)
+			while (!waiting->load(std::memory_order_acquire)) std::this_thread::yield();
+		CsFondo::g_held.fetch_add(1, std::memory_order_relaxed);
+		CsFondo::g_held_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+		                                 std::chrono::steady_clock::now() - now).count()), std::memory_order_relaxed);
+		CsFondo::t_request = true;
+		compute_program    = m_context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info, &unevaluated);
+		CsFondo::t_request = false;
+		skipping.erase(census_shader);
+	}
 	if (!compute_program && !unevaluated.empty()) {
 		// An indirect dispatch whose resource tables do not evaluate (pointers into memory the guest has not
 		// mapped, while it loads; a stale descriptor no specialization can take, such as an FMASK surface in a
