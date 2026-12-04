@@ -446,6 +446,45 @@ void Draw(float width, float height) {
 			if (hp == 0) std::printf("[pvp-bot] %s ha caido\n", name.c_str()), std::fflush(stdout);
 			last_hp = hp;
 		}
+		// (pvp-bots3) Log 20261204-015645-135: she exists (1876/1876) but is not seen at the archstone. Where she really is,
+		// every 5 s: her physics body (ChrIns +0x38 ChrCtrl, +0x20 body, position +0x20, angles +0x10: demonsSoulsWarp.cpp,
+		// the player's layout), her chr type (+0xa4), the distance to the spot and to the player. Away from the spot
+		// (> 3 m) she is put there with the game's own warp request on HER ChrCtrl (+0x100 position, +0x110 angles, +0xfc
+		// = 1, applied by the game next frame: the same request the port uses for the player), facing the player, on the
+		// game thread; up to 3 times.
+		if (c != 0 && hp > 0) {
+			static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+			static int  warps = 0;
+			if (std::chrono::steady_clock::now() - last > std::chrono::seconds(5)) {
+				last = std::chrono::steady_clock::now();
+				const uint64_t ctrl = BossRush::Rd64(c + 0x38), body = ctrl ? BossRush::Rd64(ctrl + 0x20) : 0;
+				float          pos[3] {}, me[3] {}, myaw = 0;
+				const bool     have = body != 0 && BossRush::Gr(body + 0x20, pos, 12);
+				const bool     mine = Loader::DemonsSoulsWarp::PlayerPlace(me, &myaw);
+				const float    spot[3] = {14.5f, 21.23f, -155.0f};
+				const float    d = have ? std::sqrt((pos[0] - spot[0]) * (pos[0] - spot[0]) + (pos[1] - spot[1]) * (pos[1] - spot[1]) + (pos[2] - spot[2]) * (pos[2] - spot[2])) : -1.0f;
+				const float    dp = have && mine ? std::sqrt((pos[0] - me[0]) * (pos[0] - me[0]) + (pos[2] - me[2]) * (pos[2] - me[2])) : -1.0f;
+				std::printf("[pvp-bot] %s: posicion %.1f %.1f %.1f, a %.1f m del sitio y %.1f m de ti, vida %d/%d, tipo chr %d, mapa 0x%08x\n", name.c_str(), pos[0], pos[1],
+				            pos[2], d, dp, hp, mx, BossRush::Rd32s(c + 0xa4), BossRush::MapUid());
+				if (have && d > 3.0f && warps < 3 && (BossRush::MapUid() >> 24u) == 2u) {
+					warps++;
+					const float yaw = mine ? std::atan2(me[0] - spot[0], me[2] - spot[2]) : 0.0f;
+					Inv::Post([ctrl, body, yaw] {
+						float angles[4] {};
+						if (!BossRush::Gr(body + 0x10, angles, 16)) return;
+						angles[1]          = yaw;
+						const float pp[4]  = {14.5f, 21.23f, -155.0f, 1.0f};
+						auto*       req    = reinterpret_cast<uint8_t*>(ctrl);
+						std::memcpy(req + 0x100, pp, sizeof(pp));
+						std::memcpy(req + 0x110, angles, sizeof(angles));
+						std::atomic_signal_fence(std::memory_order_seq_cst);
+						*reinterpret_cast<volatile uint16_t*>(req + 0xfc) = 1;
+					});
+					std::printf("[pvp-bot] %s lejos del sitio: peticion de warp del juego a 14.5 21.2 -155.0 mirando hacia ti (intento %d/3)\n", name.c_str(), warps);
+				}
+				std::fflush(stdout);
+			}
+		}
 		if (c != 0 && mx > 0 && mx < 100000 && hp > 0) {
 			const float bw = std::round(560 * unit), bh = std::round(11 * unit);
 			const ImVec2 p0 {std::round(width * 0.5f - bw * 0.5f), std::round(height * 0.86f)}, p1 {p0.x + bw, p0.y + bh};
