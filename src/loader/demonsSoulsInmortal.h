@@ -32,5 +32,9 @@ struct HitStat {
 	int last_zero_part;
 };
 bool PlayerHitsOn(unsigned long long chr, HitStat* out);
+// (pvp-bots12) The random bot (0: none): each hit on it is logged (damage, HP before/after, chr type, the no-damage
+// flags 0x32d630 checks) and its damage hit+0x16c multiplied by damage_mul (>= 1 left) before 0x32d630 subtracts it.
+// Its HP is never written: SetMaxHp FUN_00336c50 (max = v, HP clamped to it) is called again by the game.
+void SetBotScale(unsigned long long chr, float damage_mul);
 } // namespace DemonsSoulsInmortal
 } // namespace Loader

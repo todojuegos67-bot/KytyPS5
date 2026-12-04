@@ -393,7 +393,33 @@ void CountPlayerHit(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t attacker) 
 	}
 }
 
+// (pvp-bots12) The random bot's strength as damage taken (SetBotScale): the game's own HP is never rewritten.
+std::atomic<uint64_t> g_bot_chr {0};
+std::atomic<float>    g_bot_mul {1.0f};
+std::atomic<int>      g_bot_lines {0};
+
+void BotHit(uint64_t chr, uint64_t hit, uint64_t r8) {
+	const int32_t damage = Rd<int32_t>(hit + 0x16c);
+	const bool    nosub  = (r8 & 0xff) != 0;
+	const float   mul    = g_bot_mul.load(std::memory_order_relaxed);
+	int32_t       out    = damage;
+	if (!nosub && damage >= 1 && mul < 0.999f) {
+		out = std::max(1, static_cast<int32_t>(static_cast<float>(damage) * mul + 0.5f));
+		*reinterpret_cast<volatile int32_t*>(hit + 0x16c) = out; // read next by 0x32d630 (the HP subtraction)
+	}
+	if (g_bot_lines.fetch_add(1) >= 80) return;
+	const int32_t hp = Rd<int32_t>(chr + 0x710), mx = Rd<int32_t>(chr + 0x718);
+	const uint32_t f57e = Rd<uint32_t>(chr + 0x57e);
+	std::printf("[pvp-bot] golpe al bot: dano %d -> %d (x%.3f), vida %d -> %d / %d, tipo chr %d, sin-restar r8=%d, inmune 7d8&40=%d 57e=0x%08x "
+	            "(b16 %u b17 %u b22 %u b23 %u) 582&10=%d allNoDamage=%d\n",
+	            damage, out, mul, hp, nosub ? hp : std::max(0, hp - out), mx, Rd<int32_t>(chr + 0xa4), nosub ? 1 : 0, (Rd<uint8_t>(chr + 0x7d8) & 0x40) ? 1 : 0, f57e,
+	            (f57e >> 16) & 1u, (f57e >> 17) & 1u, (f57e >> 22) & 1u, (f57e >> 23) & 1u, (Rd<uint16_t>(chr + 0x582) & 0x10) ? 1 : 0,
+	            Rd<uint8_t>(g_base + NoDamage));
+	std::fflush(stdout);
+}
+
 void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t attacker) {
+	if (chr != 0 && hit != 0 && chr == g_bot_chr.load(std::memory_order_relaxed)) BotHit(chr, hit, r8); // (pvp-bots12)
 	RememberHit(chr, attacker); // (nivel1)
 	CountPlayerHit(chr, hit, r8, attacker); // (brjuez)
 	if (chr != 0 && hit != 0) { // (inmortal3) el detector
@@ -457,6 +483,11 @@ void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t att
 }
 
 } // namespace
+
+void SetBotScale(unsigned long long chr, float damage_mul) {
+	g_bot_mul.store(damage_mul, std::memory_order_relaxed);
+	if (g_bot_chr.exchange(chr) != chr) g_bot_lines.store(0);
+}
 
 bool PlayerHitsOn(unsigned long long chr, HitStat* out) {
 	if (chr == 0 || out == nullptr) return false;
