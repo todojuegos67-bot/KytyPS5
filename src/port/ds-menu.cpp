@@ -11144,6 +11144,7 @@ namespace VozUi { void ToggleMic(); bool ToggleMute(const std::string& name); co
 #include "port/ds-invocar.inc" // (invocar1) KYTY_INVOCAR=1: F3 summon list and the Sí/No notice
 #include "port/ds-voz-ui.inc"  // (voz1) chat de voz: (voz2) the microphone's mute, the indicator, the F3 row, settings
 #include "port/ds-bossrush.inc" // (bossrush1) KYTY_BOSSRUSH: Boss Rush (off by default)
+#include "port/ds-esqueletos.inc" // (rando-esqueletos) the 4-1 skeletons woken in other maps
 #include "port/ds-pvp.inc"      // (pvp1) F3 > Sala PVP: the host against everybody (after ds-bossrush: its warp)
 #include "port/ds-crono.inc"    // (crono1) F6: CONTRARRELOJ 20:00 (after ds-pvp: its prize queue and cards)
 
@@ -12152,6 +12153,7 @@ void DrawInGame(float width, float height) {
 	if (!BossRush::Active()) Nivel::Tick(); // (nivel1) every frame: the kills of this player (online only); (bossrush1) not in a Boss Rush
 	BossRush::Tick(); // (bossrush1) 4 times a second, only with KYTY_BOSSRUSH
 	Crono::Tick();    // (crono1) only while a CONTRARRELOJ runs
+	Esqueletos::Tick(); // (rando-esqueletos) with the randomizer: the 4-1 skeletons placed elsewhere rise
 	if (!g_open.load()) Invocar::Draw(width, height); // (invocar1) KYTY_INVOCAR=1
 	if (!g_open.load()) Regalo::Draw(width, height);  // (regalo1) a gift / souls notice
 	if (!g_open.load()) VozUi::Draw(width, height);   // (voz1) who is speaking (nothing when nobody speaks)
