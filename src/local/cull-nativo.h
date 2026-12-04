@@ -151,6 +151,7 @@ struct Resultado {
 	bool                     verif    = false; // (paso 3j)
 	uint64_t                 tro_at = 0, tro_n = 0, tro_hash = 0; // (paso 3j) para ver si los trozos cambiaron (carga)
 	uint64_t                 reg = 0; // (paso 3j) s8 del cull, para el volcado de la camara
+	uint64_t                 tabla = 0; // (paso 3x) s12:s13 (tabla de V#) del dispatch: quien escribio la salida en la GPU
 	uint64_t                 lod_at = 0; uint32_t lod_st = 0;
 	uint64_t                 sal_at[4] {}; // (paso 3m) las 4 salidas de este dispatch
 	uint32_t                 sal_n = 0;
@@ -169,6 +170,30 @@ struct Resultado {
 
 enum Rechazo : int { RForma, RTabla, RCb, RTrozos, RLod, RInst, RSalidas, RN };
 inline const char* const kRechazo[RN] = {"forma", "tabla", "CB", "trozos", "LOD", "instancias", "salidas"};
+
+// (paso 3x) Procedencia de los bits que lee el juego. Log 20261204-044441-942: el modo nativo se APAGO por una "FALTA REAL en
+// un DCB de verificacion" (dispatch 2207, salida 0, trozos 8 y 9) que no era del cull: la GPU tenia 2 bits y la CPU 10, sin
+// ninguno en comun (trozo 8 fuera del plano 3 por dp -5.78, trozo 9 de LOD 3 con la instancia en LOD 1/1 y camara igual), y
+// en el dispatch 2436 el volcado dice "bits de la GPU = los de la CPU para OTRO dispatch 2406". El arena del juego reutiliza
+// la direccion de salida entre fotogramas/objetos: por_dir tiene el calculo MAS NUEVO en esa direccion, pero el juego puede
+// estar leyendo los bits de un dispatch anterior (u otro objeto no muestreado). Ahora el hilo de render anota, al traducir
+// cada cull/cascada, que tabla (s12:s13) escribe cada salida; Comparar solo cuenta FALTAN si la ultima traduccion en esa
+// direccion es la de ESTE calculo, y ademas descarta (como ajenos) bits imposibles para este dispatch (un trozo que la mascara
+// +56 / el modo +60 / el rango quitan: no dependen de la camara) o iguales a los de otro calculo / el anterior.
+inline std::mutex&                                 g_trad_m = *new std::mutex;
+inline std::unordered_map<uint64_t, uint64_t>&     g_trad   = *new std::unordered_map<uint64_t, uint64_t>; // salida -> tabla
+inline std::atomic<uint64_t> g_prov_otra {0}, g_prov_sin {0}, g_prov_imposible {0}, g_prov_copia {0};
+inline void NotaTraducida(uint64_t salida, uint64_t tabla) {
+	if (salida < 0x10000) return;
+	std::lock_guard lock(g_trad_m);
+	if (g_trad.size() > 16384) g_trad.clear();
+	g_trad[salida] = tabla;
+}
+[[nodiscard]] inline uint64_t TablaTraducida(uint64_t salida) {
+	std::lock_guard lock(g_trad_m);
+	const auto      it = g_trad.find(salida);
+	return it == g_trad.end() ? 0 : it->second;
+}
 
 struct Estado {
 	std::mutex                                   m;
@@ -1659,6 +1684,7 @@ inline void Trabajar(Instantanea& ins) {
 		std::lock_guard lock(g_e.m);
 		rc_r->seq = ++g_e.seq;
 		rc_r->ns  = ins.ns;
+		rc_r->tabla = (ins.sgpr[12] | (uint64_t {ins.sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull; // (paso 3x)
 		if (g_e.por_dir.size() > 512) g_e.por_dir.clear();
 		for (int k = 0; k < 2; ++k)
 			if (sal2[k] >= 0x10000) g_e.por_dir[sal2[k]] = {rc_r, k};
@@ -1711,6 +1737,7 @@ inline void Trabajar(Instantanea& ins) {
 	r->ns  = ins.ns;
 	r->verif = ins.verif;
 	r->reg   = Vs {{ins.sgpr[8], ins.sgpr[9], ins.sgpr[10], ins.sgpr[11]}}.Base();
+	r->tabla = (ins.sgpr[12] | (uint64_t {ins.sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull; // (paso 3x)
 	if (g_e.por_dir.size() > 512) g_e.por_dir.clear();
 	if (g_e.anterior.size() > 512) g_e.anterior.clear();
 	for (int k = 0; k < 4; ++k) {
@@ -1947,8 +1974,9 @@ inline void ComprobarNativa(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego)
 			}
 			const int64_t ahora = AhoraNs();
 			std::printf("[cull-nativo-ab] PISADO: salida nativa 0x%llx (%llu bytes) cambio entre la escritura de la CPU (hace %.2f ms) y la lectura "
-			            "del juego: palabra %u CPU 0x%08x memoria 0x%08x\n",
-			            static_cast<unsigned long long>(at), static_cast<unsigned long long>(n), t_esc ? (ahora - t_esc) / 1e6 : -1.0, w, esc[w], g[w]);
+			            "del juego: palabra %u (+0x%x) CPU 0x%08x memoria 0x%08x | ultima tabla traducida en esa salida 0x%llx (paso 3x)\n",
+			            static_cast<unsigned long long>(at), static_cast<unsigned long long>(n), t_esc ? (ahora - t_esc) / 1e6 : -1.0, w, w * 4u, esc[w], g[w],
+			            static_cast<unsigned long long>(TablaTraducida(at)));
 			// Salidas de culls a la GPU que se solapan con esta (en los ultimos 2 s): quien la escribe.
 			std::lock_guard lock(g_salgpu_m);
 			int impresas = 0;
@@ -3163,6 +3191,15 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 			if (crudo(A0.Base(), av.data(), na0)) ARender(Vs {{sgpr[8], sgpr[9], sgpr[10], sgpr[11]}}.Base(), HashA(av.data(), na0));
 		}
 	}
+	// (paso 3x) Al traducir (va a la GPU o lo consume el nativo): que tabla escribe cada salida de este cull/cascada.
+	if (!t_en_envio && nsgpr >= 14 && (EsCull(data_addr) || EsCasc(data_addr))) {
+		const uint64_t    ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+		std::array<Vs, 6> tt {};
+		if (ta >= 0x10000 && crudo(ta, tt.data(), sizeof(tt))) {
+			if (EsCasc(data_addr)) NotaTraducida(tt[0].Base(), ta), NotaTraducida(tt[1].Base(), ta);
+			else for (int k = 2; k < 6; ++k) NotaTraducida(tt[k].Base(), ta);
+		}
+	}
 	if (!t_en_envio && nsgpr >= 14 && VistoEnEnvio((sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull)) return;
 	if (ReconocerLod(data_addr, sgpr, nsgpr, hilos_x, hash_de)) { // (v6/v7) todos: el estado del LOD se lleva fotograma a fotograma
 		if (indirecto != 0 || hilos_x != 64 || gy != 1 || gz != 1 || nsgpr < 14) {
@@ -3426,6 +3463,55 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 				return;
 			}
 		}
+		// (paso 3x) Procedencia: con FALTAN, los bits que lee el juego son de ESTE dispatch?
+		if (hay_falta) {
+			const uint64_t tr  = r->tabla != 0 ? TablaTraducida(at) : 0;
+			const char*    por = nullptr;
+			if (r->tabla != 0 && tr == 0) {
+				por = "sin traduccion anotada en esta direccion";
+				g_prov_sin.fetch_add(1, std::memory_order_relaxed);
+			} else if (r->tabla != 0 && tr != r->tabla) {
+				por = "la ultima traduccion en esta direccion es de otra tabla";
+				g_prov_otra.fetch_add(1, std::memory_order_relaxed);
+			}
+			if (por == nullptr && !r->motivo.empty()) // bits en trozos que la mascara/modo/rango quitan (sin camara): imposibles
+				for (uint32_t w = 0; w < n && por == nullptr; ++w)
+					for (uint32_t f = g[w] & ~r->bits[k][w]; f != 0; f &= f - 1u) {
+						const uint32_t i = w * 32u + static_cast<uint32_t>(std::countr_zero(f));
+						if (i < r->motivo.size() && r->motivo[i] >= 1 && r->motivo[i] <= 3) {
+							por = "trozo quitado por mascara/modo/rango (imposible para este dispatch)";
+							g_prov_imposible.fetch_add(1, std::memory_order_relaxed);
+							break;
+						}
+					}
+			if (por == nullptr) { // iguales a los de otro calculo de la CPU (u el anterior en esta direccion)
+				std::lock_guard lock(g_e.m);
+				if (const auto it = g_e.anterior.find(at); it != g_e.anterior.end() && it->second != r && it->second->bits[k].size() >= n &&
+				                                         std::memcmp(it->second->bits[k].data(), g.data(), n * 4u) == 0)
+					por = "iguales al calculo anterior en esta direccion";
+				for (auto it = g_e.por_dir.begin(); it != g_e.por_dir.end() && por == nullptr; ++it) {
+					const auto& r2 = it->second.first;
+					if (r2 == r || r2->bits[it->second.second].size() < n) continue;
+					bool cero = true;
+					for (uint32_t w = 0; w < n && cero; ++w) cero = g[w] == 0;
+					if (!cero && std::memcmp(r2->bits[it->second.second].data(), g.data(), n * 4u) == 0) por = "iguales a los de otro dispatch";
+				}
+				if (por != nullptr) g_prov_copia.fetch_add(1, std::memory_order_relaxed);
+			}
+			if (por != nullptr) {
+				static std::atomic<int> avisos {0};
+				if (r->verif && avisos.fetch_add(1, std::memory_order_relaxed) < 6) {
+					std::printf("[cull-nativo] procedencia: bits ajenos en 0x%llx (dispatch %llu, salida %d, %s, tabla 0x%llx, traducida 0x%llx): %s -> no "
+					            "comparados\n",
+					            static_cast<unsigned long long>(at), static_cast<unsigned long long>(r->seq), k, r->cascada ? "cascada" : "cull",
+					            static_cast<unsigned long long>(r->tabla), static_cast<unsigned long long>(tr), por);
+					std::fflush(stdout);
+				}
+				g_c.obsoletos.fetch_add(1, std::memory_order_relaxed);
+				g_bits_ajenos.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+		}
 	}
 	g_c.cmp.fetch_add(1, std::memory_order_relaxed);
 	uint64_t       igual = 0, s_hiz = 0, s_otro = 0, falta = 0, vg = 0, vc = 0;
@@ -3461,6 +3547,14 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 					std::printf("[cull-nativo-ab] FALTA REAL en un DCB de verificacion (dispatch %llu, salida %d, trozo %u): modo nativo APAGADO "
 					            "para toda la partida\n",
 					            static_cast<unsigned long long>(r->seq), k, i);
+					// (paso 3x) Todo lo necesario para diagnosticarla en una sola partida.
+					const int mo = i < r->motivo.size() ? r->motivo[i] : -1;
+					std::printf("[cull-nativo-ab]   APAGADO por: pase %s (CS %s), salida 0x%llx (+0x%x bytes, palabra %u bit %u), tabla 0x%llx (traducida en esa "
+					            "direccion: 0x%llx), CB 0x%llx, trozos 0x%llx, s8 0x%llx, motivo de la CPU %d, calculado hace %.2f ms, palabras GPU 0x%08x CPU 0x%08x\n",
+					            r->cascada ? "cascada" : "cull principal", r->cascada ? "8a7314e3c98ff22e" : "f133d4a008c3259d",
+					            static_cast<unsigned long long>(at), w * 4u, w, i & 31u, static_cast<unsigned long long>(r->tabla),
+					            static_cast<unsigned long long>(TablaTraducida(at)), static_cast<unsigned long long>(r->cb_at),
+					            static_cast<unsigned long long>(r->tro_at), static_cast<unsigned long long>(r->reg), mo, (AhoraNs() - r->ns) / 1e6, gpu, cpu);
 					std::fflush(stdout);
 				}
 			}
@@ -3703,6 +3797,11 @@ inline void Informe(uint64_t frames) {
 	            mot.empty() ? "ninguno" : mot.c_str(), g_cb_stride.load(std::memory_order_relaxed), g_cb_regs.load(std::memory_order_relaxed),
 	            Cada(), fot > 0 ? rn / 1e6 / fot : 0.0, static_cast<unsigned long long>(cl), static_cast<unsigned long long>(nc),
 	            static_cast<unsigned long long>(ob));
+	std::printf("[cull-nativo] procedencia (paso 3x): FALTAN descartadas por bits ajenos: ultima traduccion de otra tabla %llu, sin traduccion %llu, "
+	            "trozo imposible (mascara/modo/rango) %llu, iguales a otro calculo %llu\n",
+	            static_cast<unsigned long long>(g_prov_otra.load(std::memory_order_relaxed)), static_cast<unsigned long long>(g_prov_sin.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(g_prov_imposible.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(g_prov_copia.load(std::memory_order_relaxed)));
 	if (HizCpuActivo() || g_hiz_cpu_off.load(std::memory_order_relaxed)) { // (hiz-cpu)
 		const uint64_t hp = g_hiz_cpu_probados.exchange(0, std::memory_order_relaxed), hq = g_hiz_cpu_quitados.exchange(0, std::memory_order_relaxed);
 		std::printf("[cull-hiz-cpu] %s | HiZ en la CPU %s | trozos probados %llu, quitados %llu (%.1f %%) | FALTAN por la HiZ de la CPU %llu (debe ser 0)\n",
