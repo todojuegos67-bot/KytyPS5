@@ -267,6 +267,7 @@ struct Settings {
 	bool        randomizer = false;    // (rando1) randomizer=1: offline, "Trofeos Randomizer" (KYTY_DS_RANDOMIZER)
 	bool        randomizer_cross = true;  // (rando20) KYTY_DS_RANDOMIZER_CROSS=1; (rando30) encendido por defecto, clave randomizer_mundos
 	int         randomizer_difficulty = 2; // (rando27) randomizer_dificultad: 1 facil, 2 intermedio, 3 dificil (KYTY_DS_RANDOMIZER_DIFICULTAD)
+	bool        contrarreloj = false;  // (crono2) contrarreloj=1: with the randomizer, the CONTRARRELOJ 20:00 starts by itself (KYTY_CONTRARRELOJ)
 	int         randomizer_seed = 0;   // (rando1) randomizer_semilla: the same seed, the same draw (0: a new one each launch)
 	bool        no_cheats = false; // (stats1) sin_trucos=1: "Deshabilitar trucos y mejoras" (F2: no Trucos / Armas y objetos, every cheat forced off)
 	// (online-def) The public server by default: "127.0.0.1" made every new player a host (ds-main.cpp started a server on

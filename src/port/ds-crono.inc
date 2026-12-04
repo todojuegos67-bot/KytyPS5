@@ -182,7 +182,25 @@ void Finish() { // (m held)
 }
 
 // Every frame (overlay thread).
+void Start();
+// (crono2) KYTY_CONTRARRELOJ=1 (the launcher's "Modo Contrarreloj" with the randomizer): it starts by itself, once per
+// launch, when a world (not the Nexus, not the title) has been loaded and the game thread is ready for 8 s.
+void AutoStart() {
+	static const bool want = [] { const char* v = std::getenv("KYTY_CONTRARRELOJ"); return v != nullptr && v[0] == '1'; }();
+	static bool       done = false;
+	static auto       since = std::chrono::steady_clock::now();
+	if (!want || done || g_active.load()) return;
+	const uint32_t uid   = BossRush::MapUid();
+	const bool     world = Inv::Ready() && uid != 0 && uid != 0xFFFFFFFFu && (uid >> 24u) >= 2u && (uid >> 24u) <= 6u && Invocar::g_net_state.load() == 0 &&
+	                   !BossRush::Active();
+	if (!world) { since = std::chrono::steady_clock::now(); return; }
+	if (std::chrono::steady_clock::now() - since < std::chrono::seconds(8)) return;
+	done = true;
+	std::printf("[crono] modo Contrarreloj del lanzador: empieza solo (mapa 0x%08x)\n", uid);
+	Start();
+}
 void Tick() {
+	AutoStart();
 	if (!g_active.load()) return;
 	if (!Nivel::Enabled()) { // offline: the kills polled here (online: Nivel::Tick polls and calls OnKill)
 		Loader::DemonsSoulsInmortal::Kill k[16];
