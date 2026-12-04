@@ -1808,13 +1808,13 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 		g_nat.lod_espera_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - e0), std::memory_order_relaxed);
 	}
 	const int64_t t0   = AhoraNs();
-	if (ins.trozos_n != 0) {
-		std::vector<uint8_t> v(ins.trozos_n);
-		if (leer_crudo(ins.trozos_at, v.data(), v.size())) ins.rangos.emplace_back(ins.trozos_at, std::move(v));
-	}
-	g_nat.grupo_ns[0].fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
-	const auto    leer = [&](uint64_t at, void* out, uint64_t n) { return ins.Leer(at, out, n); };
-	const auto    estado = [&](uint64_t at, void* out, uint64_t n) { return TomarEstado(at, out, n) || ins.Leer(at, out, n); };
+	// (paso 3s) Los trozos ya no se copian aqui y otra vez en Calcular: Calcular los lee una vez de la memoria del juego
+	// directamente a su vector (log 20261204-022736: copias 220-340 ms / 5 s en el grupo de hilos).
+	const auto    leer = [&](uint64_t at, void* out, uint64_t n) {
+		if (ins.Leer(at, out, n)) return true;
+		return ins.trozos_n != 0 && at >= ins.trozos_at && at + n <= ins.trozos_at + ins.trozos_n && leer_crudo(at, out, n);
+	};
+	const auto    estado = [&](uint64_t at, void* out, uint64_t n) { return TomarEstado(at, out, n) || leer(at, out, n); };
 	if (ins.cascada) { // (cascadas)
 		if (ins.s8_n != 0) {
 			// (paso 3p) A (hasta 1 MiB) se copiaba entera en cada una de las 5 cascadas de un objeto: una copia por hilo,
@@ -2401,6 +2401,7 @@ inline void HizVolcarBits(uint64_t at, const void* bytes, uint64_t n) {
 inline std::atomic<int>* g_slot_env = nullptr;
 [[nodiscard]] inline bool EnvioActivo() noexcept { return VentanaNativa(); } // (la ventana D usa ya este diseno)
 struct Env {
+	std::atomic<uint64_t> ns_trad_k[4] {}; // (paso 3s) traduccion en el envio: LOD, cascadas, culls (muestra), matriz de la HiZ en la CPU
 	std::atomic<uint64_t> dcbs {0}, dispatches {0}, vistos {0}, reclamados {0}, saltados {0}, no_reclamados {0}, ns {0}, lod {0}, ns_trad {0},
 	    ns_cons {0}, ns_tablas {0}, tablas_leidas {0};
 };
@@ -2545,7 +2546,10 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					t_forzar_muestra = dcb_verif && cull && !casc;
 					AlTraducir(pgm, ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, hash0);
 					t_forzar_muestra = false;
+					const int64_t ta1 = AhoraNs();
+					g_env.ns_trad_k[lod ? 0 : casc ? 1 : 2].fetch_add(static_cast<uint64_t>(ta1 - ta0), std::memory_order_relaxed);
 					if (cull && !casc && HizCpuActivo()) NotaMatriz(ud, crudo); // (hiz-cpu 2) matriz por objeto y fotograma
+					g_env.ns_trad_k[3].fetch_add(static_cast<uint64_t>(AhoraNs() - ta1), std::memory_order_relaxed);
 					g_env.ns_trad.fetch_add(static_cast<uint64_t>(AhoraNs() - ta0), std::memory_order_relaxed);
 					MarcarVisto(ta);
 					if ((cull || casc) && hacer_nativo && (!todos || dcb_verif)) { // (paso 3h) el DCB entero a la GPU
@@ -2708,6 +2712,9 @@ inline void InformeAb(double fot_total) {
 	            static_cast<unsigned long long>(x(g_env.vistos)), static_cast<unsigned long long>(x(g_env.lod)),
 	            static_cast<unsigned long long>(x(g_env.reclamados)), static_cast<unsigned long long>(x(g_env.no_reclamados)),
 	            static_cast<unsigned long long>(x(g_env.saltados)), x(g_env.ns) / 1e6);
+	std::printf("[cull-nativo-ab] traduccion en el envio por partes ms: LOD (copias para la replica) %.2f, cascadas %.2f, culls (muestra y salidas) "
+	            "%.2f, matriz de la HiZ en la CPU %.2f\n",
+	            x(g_env.ns_trad_k[0]) / 1e6, x(g_env.ns_trad_k[1]) / 1e6, x(g_env.ns_trad_k[2]) / 1e6, x(g_env.ns_trad_k[3]) / 1e6);
 	std::printf("[cull-nativo-ab] envio por partes ms: tablas indirectas %.2f (%llu leidas), lo de la traduccion (LOD/muestra) %.2f, calculo "
 	            "y encolado nativo %.2f | FRIO: sin LOD visto nunca %llu, par de tabla+0 sin LOD %llu, pocas actualizaciones %llu; bloques reiniciados "
 	            "%llu; nativos con el par de otro LOD %llu; cascadas con s8 = A del LOD (de la CPU) %llu\n",
