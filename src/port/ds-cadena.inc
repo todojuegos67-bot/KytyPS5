@@ -103,6 +103,7 @@ void Start() {
 	for (int i = 0; i < PvpBots::kSpecCount; i++)
 		if (Reachable(PvpBots::kSpecs[i]) && std::find(g_broken_sites.begin(), g_broken_sites.end(), i) == g_broken_sites.end()) g_route.push_back(i);
 	g_n = 0, g_next = false, g_active = true;
+	PvpBots::g_run = true; // (pvp-bots14) the game data edits / hooks only from here (the travel below reloads the map)
 	PvpBots::g_level = 0; // (pvp-bots10) the first bot as it is
 	// (cadena2) a random world first (any of them, from anywhere), then the others in a random order without repeating
 	std::mt19937 rng {std::random_device {}()};
@@ -212,7 +213,7 @@ void Tick() {
 		std::printf("[cadena] has caido: fin del bot aleatorio con %d victorias (mejor %d); vuelta al Nexo\n", g_n, g_best);
 		std::fflush(stdout);
 		g_end_n = g_n, g_end_at = std::chrono::steady_clock::now(), g_end_pending = true;
-		g_active = false, g_next = false, g_confirm = false;
+		g_active = false, g_next = false, g_confirm = false, PvpBots::g_run = false, Loader::DemonsSoulsInmortal::SetBotScale(0, 1.0f); // (pvp-bots14) edits and damage hook off
 		g_n = 0, PvpBots::g_level = 0, PvpBots::g_target = -1;
 		return;
 	}
@@ -232,7 +233,7 @@ void Tick() {
 			if (g_route.empty()) {
 				std::printf("[cadena] sin mundos validos: vuelta al Nexo (victorias %d se conservan)\n", g_n);
 				std::fflush(stdout);
-				g_active = false, g_next = false;
+				g_active = false, g_next = false, PvpBots::g_run = false, Loader::DemonsSoulsInmortal::SetBotScale(0, 1.0f); // (pvp-bots14) edits and damage hook off
 				std::thread(LeaveToNexus).detach();
 				return;
 			}
@@ -261,7 +262,7 @@ void Answer(bool yes) { // (m held)
 	g_confirm = false;
 	if (!yes) return;
 	std::printf("[cadena] abandonada (confirmado) con %d victorias\n", g_n);
-	g_active = false, g_next = false;
+	g_active = false, g_next = false, PvpBots::g_run = false, Loader::DemonsSoulsInmortal::SetBotScale(0, 1.0f); // (pvp-bots14) edits and damage hook off
 	std::thread(LeaveToNexus).detach();
 }
 bool OnEvent(const SDL_Event& e) {

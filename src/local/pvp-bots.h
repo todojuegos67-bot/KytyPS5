@@ -1,5 +1,5 @@
 #pragma once
-// (pvp-bots1) KYTY_PVP_BOTS=1 (off by default; off = not one line of this runs): a hostile bot in 1-1, a black phantom
+// (pvp-bots1) available by default (KYTY_PVP_BOTS=0 off); acts only during a Bot aleatorio run (g_run, pvp-bots14): a hostile bot in 1-1, a black phantom
 // of the game's own (Miralda la Negra: m02_00_00_00.msb part c0000_0008, entity 231, CharaInitParam 43, think 832002,
 // npcPlayerDrawType 2), with a random class's equipment and a random face, standing in the first courtyard.
 // Data (the game's files, read on the user's PC, not invented):
@@ -111,13 +111,18 @@ inline const Spec* SpecFor(int area, int block) {
 	return nullptr;
 }
 
-inline bool On() {
+// (pvp-bots14) Available by default (KYTY_PVP_BOTS=0 turns the feature off). Nothing of the game is touched unless a
+// Bot aleatorio run is active (g_run: set by Cadena::Start, cleared when the run ends or is abandoned), so a normal
+// playthrough loads the original MSBs / scripts / params and no hook acts.
+inline bool Available() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_PVP_BOTS");
-		return v != nullptr && v[0] == '1';
+		return !(v != nullptr && v[0] == '0');
 	}();
 	return on;
 }
+inline std::atomic<bool> g_run {false};
+inline bool On() { return Available() && g_run.load(); }
 inline int Count() {
 	const char* v = std::getenv("KYTY_PVP_BOTS_N");
 	const int   n = v != nullptr ? std::atoi(v) : 1;
