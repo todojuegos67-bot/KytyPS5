@@ -17,6 +17,7 @@
 #include "f0-measure.h" // (esperas, KYTY_ESPERAS: the game thread's reads)
 #include "local-platform.h"
 #include "rando-msb.h"
+#include "pvp-bots.h" // (pvp-bots1) KYTY_PVP_BOTS=1
 #include "niebla-multi.h" // (niebla2) the host-only light fogs: the game reads its scripts through AMPR
 #include "menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
 #include "scene-tags.h"
@@ -2168,12 +2169,13 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
 	if (RandoMsb::Traced()) RandoMsb::TraceRead(host_path, false); // (randomizer: traza de personajes y MSB)
 	const int result = ReadHostFileToGuestRaw(host_path, file_offset, destination, size, bytes_read);
 	RandoMsb::TraceChunk(host_path, static_cast<int64_t>(file_offset), size, bytes_read != nullptr ? *bytes_read : 0, false);
-	if (result == OK && file_offset == 0 && bytes_read != nullptr && *bytes_read >= 0x40 && RandoMsb::Enabled() &&
+	if (result == OK && file_offset == 0 && bytes_read != nullptr && *bytes_read >= 0x40 && (RandoMsb::Enabled() || PvpBots::On()) &&
 	    RandoMsb::IsMsbPath(host_path)) {
 		const auto           n = *bytes_read;
 		std::vector<uint8_t> copy(static_cast<size_t>(n));
 		std::memcpy(copy.data(), reinterpret_cast<const void*>(destination), static_cast<size_t>(n));
-		if (RandoMsb::Shuffle(host_path, copy)) {
+		const bool shuffled = RandoMsb::Enabled() && RandoMsb::Shuffle(host_path, copy);
+		if (const bool bot = PvpBots::Apply(host_path, copy); shuffled || bot) { // (pvp-bots1)
 			const bool prepared = LibKernel::Memory::PrepareHostOverwrite(destination, n);
 			std::memcpy(reinterpret_cast<void*>(destination), copy.data(), static_cast<size_t>(n));
 			LibKernel::Memory::FinishHostOverwrite(destination, n, prepared);
