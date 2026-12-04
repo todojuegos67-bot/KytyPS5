@@ -51,6 +51,51 @@ std::vector<Owed>                     g_items_owed;         // prize items not g
 bool                                  g_item_busy = false;
 std::chrono::steady_clock::time_point g_item_retry {};
 constexpr float                       kResLen = 11.0f;      // the final screen, seconds
+// (pvp-bots7) The bot in the sala (local/pvp-bots.h: KYTY_PVP_BOTS=1, 1-1's black phantom, entity 231).
+bool BotsAvailable() { static const bool on = [] { const char* v = std::getenv("KYTY_PVP_BOTS"); return v != nullptr && v[0] == '1'; }(); return on; }
+std::atomic<bool>                     g_bots_on {true};      // the tab's "Bots: Sí / No" (only meaningful with KYTY_PVP_BOTS=1)
+std::atomic<bool>                     g_bot_ready {false};   // placed, activated and its HP set (the bar may show)
+std::atomic<int64_t>                  g_bot_ready_ms {0};
+std::atomic<int>                      g_bot_max {0};         // the HP given to it (a player's)
+std::atomic<bool>                     g_bot_kill {false};    // its death, to send (op "pvp_bot_baja")
+bool                                  g_bot_round = false;   // a round with the bot runs (host)
+int64_t NowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// The bot on / off with the game's own functions by its entity (Ghidra: the script table FUN_002455c0, each function
+// stored in its descriptor before the registering CALL): SetDisable 0x219240 -> FUN_00202070, SetDisableBackread_forEvent
+// 0x21bb90 -> FUN_00207870, SetDrawEnable 0x216080 -> FUN_001f8b60, SetColiEnable 0x216100 -> FUN_001f9490, EnableLogic
+// 0x216bf0 -> FUN_001fa530; man = *(0x27b27a0). On: also its HP made a player's: the local player's max HP
+// (chr+0x718) +-10 %, written to the bot's chr +0x718 (max) and +0x710 (current). Game thread.
+void BotSet(bool on) {
+	Loader::DemonsSoulsInventory::Post([on] {
+		using F = uint64_t(KYTY_SYSV_ABI*)(uint64_t man, int id, int b);
+		constexpr uint64_t E   = BossRush::kEb;
+		const uint64_t     man = BossRush::Rd64(E + 0x27b27a0);
+		if (man == 0) return;
+		const struct {
+			uint64_t    fn;
+			int         b;
+			const char* name;
+		} calls[] = {{0x202070, on ? 0 : 1, "SetDisable"}, {0x207870, on ? 0 : 1, "SetDisableBackread_forEvent"}, {0x1f8b60, on ? 1 : 0, "SetDrawEnable"},
+		             {0x1f9490, on ? 1 : 0, "SetColiEnable"}, {0x1fa530, on ? 1 : 0, "EnableLogic"}};
+		for (const auto& cl: calls) reinterpret_cast<F>(E + cl.fn)(man, 231, cl.b);
+		const uint64_t c = BossRush::ChrByEntity(231), cm = BossRush::Rd64(BossRush::Rd64(E + 0x27cf378) + 0x258);
+		if (on && c != 0 && cm != 0) {
+			const int pmax = BossRush::Rd32s(cm + 0x718);
+			if (pmax > 0 && pmax < 100000) {
+				const int hp = static_cast<int>(pmax * (0.9f + 0.2f * static_cast<float>(std::random_device {}() % 1001) / 1000.0f));
+				*reinterpret_cast<volatile int32_t*>(c + 0x718) = hp;
+				*reinterpret_cast<volatile int32_t*>(c + 0x710) = hp;
+				g_bot_max = hp;
+				std::printf("[pvp-bot] vida de jugador: %d (tu vida maxima %d, +-10 %%), escrita en chr +0x718 / +0x710\n", hp, pmax);
+			}
+		}
+		std::printf("[pvp-bot] bot %s (SetDisable / Backread / Draw / Coli / Logic): chr %s, vida %d/%d\n", on ? "ACTIVADO" : "RETIRADO", c ? "presente" : "NO",
+		            c ? BossRush::Rd32s(c + 0x710) : -1, c ? BossRush::Rd32s(c + 0x718) : -1);
+		std::fflush(stdout);
+		if (on && c != 0) g_bot_ready = true, g_bot_ready_ms = NowMs();
+		if (!on) g_bot_ready = false;
+	});
+}
 // (pvp2) The cards: one per prize given, 3.2 s each, in a queue.
 struct Card {
 	std::string name;
@@ -75,7 +120,7 @@ int ZoneMask() {
 // The list's rows in the "Sala PVP" tab (Invocar::g_m held by the caller; m taken here).
 size_t RowCount() {
 	std::lock_guard lock(m);
-	return 1 + (g_st.mine ? 0 : g_st.rooms.size());
+	return 2 + (g_st.mine ? 0 : g_st.rooms.size()); // (pvp-bots7) row 1: Bots
 }
 std::string RowText(size_t i) {
 	std::lock_guard lock(m);
@@ -88,14 +133,17 @@ std::string RowText(size_t i) {
 		}
 		return std::string(I18n::T("Estás en la sala de ")) + g_st.host + " · " + g_st.zone;
 	}
-	if (i - 1 >= g_st.rooms.size()) return "";
-	const auto& r = g_st.rooms[i - 1];
+	if (i == 1) // (pvp-bots7)
+		return !BotsAvailable() ? std::string(I18n::T("Bots: no disponibles (necesitan KYTY_PVP_BOTS=1; de momento 1 bot en Boletaria 1-1)"))
+		                        : std::string(I18n::T("Bots en tu sala: ")) + I18n::T(g_bots_on.load() ? "Sí (1, en Boletaria 1-1)" : "No");
+	if (i - 2 >= g_st.rooms.size()) return "";
+	const auto& r = g_st.rooms[i - 2];
 	return std::string(I18n::T("Sala de ")) + r.host + " · " + r.zone + " · " + std::to_string(r.players) + "/" + std::to_string(r.max) + " · " +
 	       I18n::T(r.running ? "en curso" : "abierta");
 }
 bool RowFull(size_t i) {
 	std::lock_guard lock(m);
-	return i >= 1 && i - 1 < g_st.rooms.size() && g_st.rooms[i - 1].players >= g_st.rooms[i - 1].max;
+	return i >= 2 && i - 2 < g_st.rooms.size() && g_st.rooms[i - 2].players >= g_st.rooms[i - 2].max;
 }
 // Enter on a row (Invocar::g_m held: Invocar::Queue).
 void Choose(size_t i) {
@@ -111,21 +159,24 @@ void Choose(size_t i) {
 				Invocar::g_error = I18n::T("Para crear una sala PVP no puedes estar en una sesión (vuelve a tu mundo o despide a los invitados)");
 				return;
 			}
-			const int mask = ZoneMask();
+			const int mask = BotsAvailable() && g_bots_on.load() ? 1 : ZoneMask(); // (pvp-bots7) with the bot: Boletaria 1-1 (where it is)
 			Invocar::Queue("pvp_crear", std::to_string(mask), false);
 			std::printf("[pvp] crear sala (zonas posibles: mascara %d)\n", mask);
 		} else if (st.i_host) {
 			Invocar::Queue("pvp_cerrar", "", false);
 			std::printf("[pvp] cerrar mi sala\n");
 		}
-	} else if (i - 1 < st.rooms.size() && !st.mine) {
+	} else if (i == 1) { // (pvp-bots7)
+		if (BotsAvailable()) g_bots_on = !g_bots_on.load();
+		std::printf("[pvp] bots en la sala: %s\n", g_bots_on.load() ? "si" : "no");
+	} else if (i - 2 < st.rooms.size() && !st.mine) {
 		if (Invocar::g_net_state.load() != 0) {
 			Invocar::g_error = I18n::T("Para entrar en una sala PVP no puedes estar en una sesión");
 			return;
 		}
-		Invocar::Queue("pvp_entrar", st.rooms[i - 1].host, false);
+		Invocar::Queue("pvp_entrar", st.rooms[i - 2].host, false);
 		Invocar::g_panel = false;
-		std::printf("[pvp] pedir entrar en la sala de %s\n", st.rooms[i - 1].host.c_str());
+		std::printf("[pvp] pedir entrar en la sala de %s\n", st.rooms[i - 2].host.c_str());
 	}
 	std::fflush(stdout);
 }
@@ -237,6 +288,15 @@ void OnState(const PS& in, const std::string& me) {
 		std::thread(Travel, st.area, st.sect, st.spawn, st.zone).detach();
 	}
 	if (!st.mine) g_travel_for.clear();
+	// (pvp-bots7) host with the bot: on when the sala opens (it waits in 1-1 for the round), its death a kill, off at the end
+	const bool bot_round = BotsAvailable() && g_bots_on.load() && st.mine && st.i_host && st.open;
+	if (bot_round && !g_bot_round) BotSet(true), std::printf("[pvp-bot] la sala empieza: bot activado\n");
+	if (!bot_round && g_bot_round) BotSet(false), std::printf("[pvp-bot] la sala acaba: bot retirado\n");
+	g_bot_round = bot_round;
+	if (g_bot_kill.exchange(false) && bot_round) {
+		Invocar::Queue("pvp_bot_baja", "", false);
+		std::printf("[pvp-bot] su muerte cuenta como baja tuya (racha y premios)\n");
+	}
 	for (const auto& acc: st.bring) {
 		Invocar::g_to_summon.emplace_back(acc, std::chrono::steady_clock::now() + std::chrono::seconds(90));
 		Invocar::g_need_spot = true;
@@ -435,6 +495,13 @@ void Draw(float width, float height) {
 				std::fflush(stdout);
 			}
 		}
+		{ // (pvp-bots7) another bot (a new load): everything again
+			static uint64_t prev = 0;
+			if (c != prev) {
+				if (prev != 0 || c == 0) name.clear(), last_hp = -1, g_bot_ready = false;
+				prev = c;
+			}
+		}
 		if (c != 0 && name.empty()) {
 			static const char* kN[] = {"Garl el Errante", "Yuria de las Sombras", "Ostrava el Negro", "Selen la Fria", "Doran Sin Luz", "Mira la Cenicienta",
 			                           "Biorr el Hueco", "Ainsel la Tenue", "Vane el Roto", "Lys de Latria"};
@@ -443,7 +510,10 @@ void Draw(float width, float height) {
 			std::fflush(stdout);
 		}
 		if (c != 0 && hp != last_hp && (hp == 0 || last_hp == -1)) {
-			if (hp == 0) std::printf("[pvp-bot] %s ha caido\n", name.c_str()), std::fflush(stdout);
+			if (hp == 0) {
+				std::printf("[pvp-bot] %s ha caido\n", name.c_str()), std::fflush(stdout);
+				if (g_bot_round) g_bot_kill = true; // (pvp-bots7) sent with the next answer
+			}
 			last_hp = hp;
 		}
 		// (pvp-bots3) Log 20261204-015645-135: she exists (1876/1876) but is not seen at the archstone. Where she really is,
@@ -455,6 +525,7 @@ void Draw(float width, float height) {
 		if (c != 0 && hp > 0) {
 			static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(10);
 			static int  warps = 0;
+			if (!g_bot_ready.load() && warps >= 3) warps = 0; // (pvp-bots7) a new load: placed again
 			if (std::chrono::steady_clock::now() - last > std::chrono::seconds(5)) {
 				last = std::chrono::steady_clock::now();
 				const uint64_t ctrl = BossRush::Rd64(c + 0x38), body = ctrl ? BossRush::Rd64(ctrl + 0x20) : 0;
@@ -466,6 +537,15 @@ void Draw(float width, float height) {
 				const float    dp = have && mine ? std::sqrt((pos[0] - me[0]) * (pos[0] - me[0]) + (pos[2] - me[2]) * (pos[2] - me[2])) : -1.0f;
 				std::printf("[pvp-bot] %s: posicion %.1f %.1f %.1f, a %.1f m del sitio y %.1f m de ti, vida %d/%d, tipo chr %d, mapa 0x%08x\n", name.c_str(), pos[0], pos[1],
 				            pos[2], d, dp, hp, mx, BossRush::Rd32s(c + 0xa4), BossRush::MapUid());
+				if (const int want = g_bot_max.load(); want > 0 && mx != want && hp > 0) { // (pvp-bots7) a copy that restored its HP?
+					std::printf("[pvp-bot] su vida maxima volvio a %d (el juego la restauro): se pone de nuevo a %d\n", mx, want);
+					Inv::Post([c, want] {
+						if (BossRush::ChrByEntity(231) != c) return;
+						const int cur = BossRush::Rd32s(c + 0x710);
+						*reinterpret_cast<volatile int32_t*>(c + 0x718) = want;
+						if (cur > want) *reinterpret_cast<volatile int32_t*>(c + 0x710) = want;
+					});
+				}
 				if (have && d > 3.0f && warps < 3 && (BossRush::MapUid() >> 24u) == 2u) {
 					warps++;
 					// (pvp-bots4) Ghidra 01.007.000: the game's own ChrCtrl::Warp_forEvent FUN_0038ad10 (ctrl, pos, ang, interp,
@@ -482,48 +562,41 @@ void Draw(float width, float height) {
 						std::printf("[pvp-bot] Warp_forEvent 0x38ad10 del juego: %s\n", ok ? "llamado" : "NO (bytes distintos)");
 						std::fflush(stdout);
 					});
-					// (pvp-bots6) then what the 1-1 script's "ValidBackRead" and a living black phantom have, with the game's own
-					// functions by her entity 231. Ghidra (FUN_002455c0: each CALL [RAX+0x58] has RSI = the descriptor, RDX = the
-					// name; the descriptor's function is stored BEFORE the call): SetDisable desc 0x27b4938 -> 0x219240 ->
-					// FUN_00202070(man, id, b); SetDisableBackread_forEvent desc 0x27b58e0 -> 0x21bb90 -> FUN_00207870(man, id, b);
-					// SetDrawEnable desc 0x27b37f8 -> 0x216080 -> FUN_001f8b60 ("DsEventManImp::SetDrawEnable(const dl_int32,
-					// const dl_bool)", its own log string); SetColiEnable desc 0x27b3840 -> 0x216100 -> FUN_001f9490;
-					// EnableLogic desc 0x27b3b88 -> 0x216bf0 -> FUN_001fa530(man, id, on). man = *(0x27b27a0) (the event man).
-					Inv::Post([] {
-						using F = uint64_t(KYTY_SYSV_ABI*)(uint64_t man, int id, int b);
-						constexpr uint64_t E   = BossRush::kEb;
-						const uint64_t     man = BossRush::Rd64(E + 0x27b27a0);
-						if (man == 0) return;
-						const struct {
-							uint64_t    fn;
-							int         b;
-							const char* name;
-						} calls[] = {{0x202070, 0, "SetDisable(231,false)"}, {0x207870, 0, "SetDisableBackread_forEvent(231,false)"},
-						             {0x1f8b60, 1, "SetDrawEnable(231,true)"}, {0x1f9490, 1, "SetColiEnable(231,true)"}, {0x1fa530, 1, "EnableLogic(231,true)"}};
-						for (const auto& cl: calls) {
-							reinterpret_cast<F>(E + cl.fn)(man, 231, cl.b);
-							const uint64_t c = BossRush::ChrByEntity(231);
-							std::printf("[pvp-bot] %s (0x%llx): chr %s, flags +0x57e 0x%08x, vida %d\n", cl.name, static_cast<unsigned long long>(cl.fn), c ? "presente" : "NO",
-							            c ? static_cast<uint32_t>(BossRush::Rd32s(c + 0x57e)) : 0u, c ? BossRush::Rd32s(c + 0x710) : -1);
-						}
-						std::fflush(stdout);
-					});
+					BotSet(true); // (pvp-bots6/7) activated with the game's functions, its HP a player's (BotSet)
 					std::printf("[pvp-bot] %s lejos del sitio: peticion de warp del juego a 14.5 21.2 -155.0 mirando hacia ti (intento %d/3)\n", name.c_str(), warps);
 				}
 				std::fflush(stdout);
 			}
 		}
-		if (c != 0 && mx > 0 && mx < 100000 && hp > 0) {
+		// (pvp-bots7) the bar and the name only once the player is in the world with control and the bot stands placed and
+		// activated (g_bot_ready, 1.5 s after), fading in, with "<name> ha aparecido en tu mundo" as an invader's notice.
+		float in_a = 0.0f;
+		{
+			float pp[3] {}, py = 0;
+			const bool    placed = g_bot_ready.load() && Loader::DemonsSoulsWarp::PlayerPlace(pp, &py);
+			const int64_t since  = NowMs() - g_bot_ready_ms.load();
+			in_a                 = placed ? std::clamp((static_cast<float>(since) - 1500.0f) / 1200.0f, 0.0f, 1.0f) : 0.0f;
+			if (placed && since > 1500 && since < 7500) {
+				const float       na = std::min(std::clamp((static_cast<float>(since) - 1500.0f) / 800.0f, 0.0f, 1.0f), std::clamp((7500.0f - static_cast<float>(since)) / 1000.0f, 0.0f, 1.0f));
+				const std::string tx = name + " " + I18n::T("ha aparecido en tu mundo");
+				ImFont*           nf = SoulsUi::TextFor(tx);
+				const float       ns = std::round(30 * unit);
+				const ImVec2      nz = nf->CalcTextSizeA(ns, FLT_MAX, 0, tx.c_str());
+				SoulsUi::Band(dl, width * 0.5f, std::round(height * 0.30f), std::min(width, nz.x + 400 * unit), std::round(40 * unit), na * 0.7f, {24, 4, 4});
+				SoulsUi::Ink(dl, nf, ns, {std::round(width * 0.5f - nz.x * 0.5f), std::round(height * 0.30f - nz.y * 0.5f)}, DsStyle::C(SoulsUi::kBloodHi, na), tx);
+			}
+		}
+		if (c != 0 && mx > 0 && mx < 100000 && hp > 0 && in_a > 0.0f) {
 			const float bw = std::round(560 * unit), bh = std::round(11 * unit);
 			const ImVec2 p0 {std::round(width * 0.5f - bw * 0.5f), std::round(height * 0.86f)}, p1 {p0.x + bw, p0.y + bh};
 			static float lag = 1.0f;
 			const float  fr  = std::clamp(static_cast<float>(hp) / static_cast<float>(mx), 0.0f, 1.0f);
 			lag              = lag < fr ? fr : std::max(fr, lag - 0.4f * ImGui::GetIO().DeltaTime);
-			SoulsUi::Ink(dl, SoulsUi::TextFor(name), std::round(20 * unit), {p0.x, p0.y - 26 * unit}, DsStyle::C(DsStyle::kBone, 0.95f), name);
-			dl->AddRectFilled({p0.x - 2 * unit, p0.y - 2 * unit}, {p1.x + 2 * unit, p1.y + 2 * unit}, IM_COL32(0, 0, 0, 200));
-			dl->AddRectFilled(p0, {p0.x + bw * lag, p1.y}, DsStyle::C({230, 200, 150}, 0.75f));
-			dl->AddRectFilledMultiColor(p0, {p0.x + bw * fr, p1.y}, DsStyle::C(SoulsUi::kBloodHi, 1), DsStyle::C(SoulsUi::kBloodHi, 1), DsStyle::C(SoulsUi::kBlood, 1), DsStyle::C(SoulsUi::kBlood, 1));
-			dl->AddRect({p0.x - 2 * unit, p0.y - 2 * unit}, {p1.x + 2 * unit, p1.y + 2 * unit}, DsStyle::C(DsStyle::kGold, 0.6f), 0, 0, std::max(1.0f, unit));
+			SoulsUi::Ink(dl, SoulsUi::TextFor(name), std::round(20 * unit), {p0.x, p0.y - 26 * unit}, DsStyle::C(DsStyle::kBone, 0.95f * in_a), name);
+			dl->AddRectFilled({p0.x - 2 * unit, p0.y - 2 * unit}, {p1.x + 2 * unit, p1.y + 2 * unit}, IM_COL32(0, 0, 0, static_cast<int>(200 * in_a)));
+			dl->AddRectFilled(p0, {p0.x + bw * lag, p1.y}, DsStyle::C({230, 200, 150}, 0.75f * in_a));
+			dl->AddRectFilledMultiColor(p0, {p0.x + bw * fr, p1.y}, DsStyle::C(SoulsUi::kBloodHi, in_a), DsStyle::C(SoulsUi::kBloodHi, in_a), DsStyle::C(SoulsUi::kBlood, in_a), DsStyle::C(SoulsUi::kBlood, in_a));
+			dl->AddRect({p0.x - 2 * unit, p0.y - 2 * unit}, {p1.x + 2 * unit, p1.y + 2 * unit}, DsStyle::C(DsStyle::kGold, 0.6f * in_a), 0, 0, std::max(1.0f, unit));
 		}
 	}
 	// ---- the final screen: everybody of the sala, the same result (the server's)
