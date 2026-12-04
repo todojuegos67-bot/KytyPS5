@@ -1106,13 +1106,14 @@ void FaceBoss(int b, const char* when, const FaceOut* first = nullptr) {
 			out->second = *first;
 			out->first  = 1;
 		} else {
-			Inv::Post([out, face, turn = tries == 1] {
-				FaceWrite(face, turn, &out->second);
+			Inv::Post([out, face] { // (brdentro) the turn asked again too while he does not face the boss (Penetrador, log 075854: -159.5 vs 21.3)
+				FaceWrite(face, true, &out->second);
 				out->first = out->second.done == 1 ? 1 : -1;
 			});
 			for (int i = 0; i < 30 && out->first.load() == 0; i++) std::this_thread::sleep_for(100ms);
 		}
-		if (tries == 1) cyaw0 = out->second.yaw0, cpitch0 = out->second.pitch0, turned = out->second.turned;
+		if (tries == 1) cyaw0 = out->second.yaw0, cpitch0 = out->second.pitch0;
+		turned += out->second.turned;
 		if (out->first.load() != 1) {
 			std::printf("[bossrush] %s: mirar al jefe (%s): camara del jugador NO encontrada (tabla 0x27a6a40[3]+0x60)\n", kBosses[b].name, when);
 			std::fflush(stdout);
@@ -1128,7 +1129,7 @@ void FaceBoss(int b, const char* when, const FaceOut* first = nullptr) {
 			behind = (me[0] - cam[0]) * dx + (me[2] - cam[2]) * dz > 0.0f && std::fabs(WrapPi(look - face)) < 0.52f; // 30 deg
 		}
 		Gr(out->second.cd + 0x12d, &pend, 1);
-		if (behind) break;
+		if (behind && std::fabs(WrapPi(pyaw1 - face)) < 0.35f) break; // (brdentro) camera behind AND the player facing the boss
 		if (pend == 1) { // (not consumed: a frame of another mode) cleared before a retry / giving up
 			Inv::Post([cd = out->second.cd] { *reinterpret_cast<volatile uint8_t*>(cd + 0x12d) = 0; });
 			std::this_thread::sleep_for(100ms);
@@ -1137,7 +1138,8 @@ void FaceBoss(int b, const char* when, const FaceOut* first = nullptr) {
 	constexpr float kDeg = 57.29578f;
 	std::printf("[bossrush] %s: mirar al jefe (%s): angulo al jefe %.1f; personaje %.1f -> %.1f (%s); camara (FUN_0018c590, cd+0x12c/0x12d/0x138) giro %.1f -> %.1f, "
 	            "inclinacion %.1f -> %.1f, mira hacia %.1f: %s (intento %d%s)\n",
-	            kBosses[b].name, when, face * kDeg, pyaw * kDeg, pyaw1 * kDeg, turned ? "girado" : "ya miraba", cyaw0 * kDeg, cy * kDeg, cpitch0 * kDeg, cp * kDeg,
+	            kBosses[b].name, when, face * kDeg, pyaw * kDeg, pyaw1 * kDeg,
+	            turned == 0 ? "ya miraba" : std::fabs(WrapPi(pyaw1 - face)) < 0.35f ? (turned > 1 ? "girado, con reintento" : "girado") : "NO quedo mirando al jefe", cyaw0 * kDeg, cy * kDeg, cpitch0 * kDeg, cp * kDeg,
 	            look * kDeg, behind ? "DETRAS del personaje, mirando al jefe" : "NO quedo detras", std::min(tries, 3),
 	            first != nullptr && first->done == 1 ? "; el 1o en el fotograma del fin del paseo" : "");
 	std::fflush(stdout);
@@ -1152,6 +1154,12 @@ std::atomic<double> g_cd_t0 {0.0}, g_cd_end {0.0}, g_cd_done {0.0};
 // (brlucha) no 3-2-1 any more: only "¡LUCHA!", on the game frame 1 s before the walk's predicted end (its start + the
 // walk's length measured on the last crossing), or on the end itself if it comes sooner. 0: not yet.
 std::atomic<double> g_cd_lucha {0.0};
+// (brabre) our fog opens WHILE the player crosses the game's fog: from his first 0.15 m walked (g_cd_move), once the
+// follow camera already stands behind him looking at the boss (written on the walk's start, read back on the game
+// frames: g_cd_open = the frame it opens), dissolving in kOpenWalk s, before he is out of the game's fog. The walk's end
+// (g_cd_done) stays the zero for the rest. g_cd_fire: the fire's frame (the log's base). 0: not yet / not this way.
+std::atomic<double> g_cd_open {0.0}, g_cd_move {0.0}, g_cd_fire {0.0}, g_cd_full {0.0}; // g_cd_full: our fog fully open (Draw)
+constexpr double    kOpenWalk = 0.8; // s: our fog's dissolving when it opens over the walk (1.4 s otherwise)
 constexpr double    kLuchaLead = 1.0; // s before entering the arena
 std::atomic<int>    g_cd_boss {-1};
 constexpr double    kWalkFirst = 2.8;        // s: ANIMEID_WALK_LONG before one is measured (Devorahombres / Rey Allant 2800 ms, log 20261203-071038)
@@ -1204,7 +1212,52 @@ struct FogWatch {
 	int                   frames = 0;
 	FaceOut               face;
 	bool                  faced = false;
+	// (brabre) the camera put behind the player at the walk's start, before our fog opens
+	FaceOut               cam;
+	int                   cam_state = 0, cam_writes = 0, cam_frames = 0; // 0 not yet, 1 written, 2 behind (read back), -1 not done
+	float                 cam_face = 0, cam_yaw0 = 0, cam_look = 0;
+	double                cam_ok = -1, open = -1;
 };
+// (brabre) Game thread, each walk frame: the follow camera reset to the boss (FaceWrite without the turn: the player is
+// in the game's walk) and read back (cd+0x134 its yaw, cd+0x100 -> cd+0xd0 where it looks) until it stands so; a
+// reset dropped (cd+0x12c cleared by a frame of another camera mode, FUN_00190c80) is written again, up to 5 times.
+void CamBehind(FogWatch* w, double now) {
+	if (w->cam_state == 2 || w->cam_state < 0) return;
+	if (w->cam_state == 0) {
+		float face = 0;
+		if (!FaceAngle(w->b, &face)) {
+			w->cam_state = -1;
+			return;
+		}
+		w->cam_face = face;
+		FaceWrite(face, false, &w->cam);
+		w->cam_yaw0   = w->cam.yaw0;
+		w->cam_state  = w->cam.done == 1 ? 1 : -1;
+		w->cam_writes = 1;
+		w->cam_frames = 0;
+		return;
+	}
+	w->cam_frames++;
+	const uint64_t cd = w->cam.cd;
+	float          a[2] {}, piv[4] {}, cam[4] {};
+	if (Gr(cd + 0x130, a, sizeof(a)) && Gr(cd + 0xd0, piv, sizeof(piv)) && Gr(cd + 0x100, cam, sizeof(cam))) {
+		const float look = std::atan2(piv[0] - cam[0], piv[2] - cam[2]);
+		if (std::fabs(WrapPi(a[1] - w->cam_face)) < 0.10f && std::fabs(WrapPi(look - w->cam_face)) < 0.35f) {
+			w->cam_state = 2, w->cam_ok = now, w->cam_look = look;
+			return;
+		}
+	}
+	uint8_t pend = 1;
+	Gr(cd + 0x12c, &pend, 1);
+	if (w->cam_frames >= 30 || (pend == 0 && w->cam_frames >= 3 && w->cam_writes >= 5)) {
+		w->cam_state                                      = -1; // (our fog then opens on the walk's end, as before)
+		*reinterpret_cast<volatile uint8_t*>(cd + 0x12d) = 0;  // (no reset left pending for a later mode switch)
+	} else if (pend == 0 && w->cam_frames >= 3) {
+		FaceWrite(w->cam_face, false, &w->cam);
+		w->cam_writes++;
+		w->cam_frames = 0;
+	}
+}
 void FogWatchStep(const std::shared_ptr<FogWatch>& w) {
 	const double now = Anim::Now();
 	w->frames++;
@@ -1212,7 +1265,7 @@ void FogWatchStep(const std::shared_ptr<FogWatch>& w) {
 	float          p[3] {};
 	const bool     here = body != 0 && Gr(body + 0x20, p, sizeof(p));
 	if (here && !w->have_p0) std::memcpy(w->p0, p, sizeof(p)), std::memcpy(w->last, p, sizeof(p)), w->have_p0 = true;
-	if (here && w->have_p0 && w->move_start < 0.0 && std::hypot(p[0] - w->p0[0], p[2] - w->p0[2]) > 0.15f) w->move_start = now; // (brlucha2)
+	if (here && w->have_p0 && w->move_start < 0.0 && std::hypot(p[0] - w->p0[0], p[2] - w->p0[2]) > 0.15f) w->move_start = now, g_cd_move = now; // (brlucha2)
 	using AnimPlaying = bool(KYTY_SYSV_ABI*)(uint64_t chr);
 	const int playing = w->anim_ok && chr != 0 ? (reinterpret_cast<AnimPlaying>(kEb + 0x334440)(chr) ? 1 : 0) : -1;
 	if (w->state.load() == 0) {
@@ -1234,9 +1287,12 @@ void FogWatchStep(const std::shared_ptr<FogWatch>& w) {
 			g_cd_boss  = w->b;
 			g_cd_done  = 0.0;
 			g_cd_lucha = 0.0;
+			g_cd_open  = 0.0;
+			g_cd_full  = 0.0;
 			g_cd_end  = now + w->est;
 			g_cd_t0   = now;
 			w->state  = 1;
+			CamBehind(w.get(), now); // (brabre) the camera behind him while our fog still covers the screen
 		}
 	} else if (w->state.load() == 1) {
 		// (brallant) The walk is "seen playing" only once the player has moved 0.5 m from where the fog was fired. King
@@ -1265,6 +1321,9 @@ void FogWatchStep(const std::shared_ptr<FogWatch>& w) {
 			g_cd_done = now; // the zero: the player inside and turned; our fog's dissolving starts on it (Draw)
 			w->state  = 2;
 		} else {
+			// (brabre) our fog opens once he walks (first 0.15 m) with the camera already behind him
+			CamBehind(w.get(), now);
+			if (w->open < 0.0 && w->cam_state == 2 && w->move_start > 0.0) w->open = now, g_cd_open = now;
 			// (brlucha2) 1 s before the end: this boss's walk from the first 0.15 m moved (its own door, measured before)
 			if (g_cd_lucha.load() == 0.0 && w->move_start > 0.0 && now >= w->move_start + w->est_move - kLuchaLead) g_cd_lucha = now;
 			if (now > g_cd_end.load() - 0.10) g_cd_end = now + 0.25; // (still walking at the estimated end)
@@ -1303,6 +1362,7 @@ bool CrossFog(int b, FaceOut* face) {
 			    if (out->done.load() == 1 && out->id >= 0 && out->called > 0) {
 				    w->before = out->walk_before;
 				    w->fire   = Anim::Now();
+				    g_cd_fire = w->fire; // (brabre)
 				    FogWatchStep(w);
 			    }
 		    }))
@@ -1345,6 +1405,19 @@ bool CrossFog(int b, FaceOut* face) {
 		            w->known ? "medido de este jefe" : "SIN medida de este jefe: valor por defecto; la proxima vez el suyo",
 		            w->move_start > 0.0 ? (w->end - w->move_start) * 1000.0 : -1.0, w->move_start > 0.0 ? (w->move_start - w->start) * 1000.0 : -1.0,
 		            w->est * 1000.0, walk * 1000.0);
+	{ // (brabre) the opening over the walk, all in ms from the fire (-1: none)
+		const double full = g_cd_full.load();
+		const auto   ms   = [&](double t) { return t > 0.0 ? (t - w->fire) * 1000.0 : -1.0; };
+		std::printf("[bossrush] %s: apertura de nuestra niebla (ms desde el disparo): disparo 0, inicio del paseo %+.0f, 1er 0.15 m andado %+.0f, camara detras %+.0f (%s, %d escritura(s), "
+		            "giro %.1f -> %.1f), INICIO DE APERTURA %+.0f, APERTURA COMPLETA %s, FIN DEL PASEO %+.0f; %s\n",
+		            kBosses[b].name, ms(w->start), ms(w->move_start), ms(w->cam_ok),
+		            w->cam_state == 2 ? "leida en la camara" : w->cam_state < 0 ? "NO quedo: se abre en el fin del paseo, como antes" : "sin confirmar", w->cam_writes,
+		            w->cam_yaw0 * 57.29578f, w->cam_face * 57.29578f, ms(w->open > 0.0 ? w->open : (st == 2 ? w->end : -1.0)),
+		            full > 0.0 && w->open > 0.0 ? (std::to_string(static_cast<int>(ms(full))) + (full <= w->end || st != 2 ? " (antes del fin del paseo)" : " (DESPUES del fin del paseo)")).c_str()
+		                                        : (w->open > 0.0 ? ("prevista +" + std::to_string(static_cast<int>(ms(w->open) + kOpenWalk * 1000.0))).c_str() : "en el CERO (+1400 ms)"),
+		            ms(st == 2 ? w->end : -1.0),
+		            w->open > 0.0 ? "se ve al personaje atravesar la niebla del jefe" : "nuestra niebla se abrio en el CERO (fin del paseo)");
+	}
 	if (w->turn_skipped)
 		std::printf("[bossrush] %s: giro previo NO tomado como fin del paseo (su OnChrAnimEnd se registra con el giro; fin = animacion terminada tras andar >= 0.5 m); andado %.1f m desde la puerta\n",
 		            kBosses[b].name, std::hypot(w->last[0] - w->p0[0], w->last[2] - w->p0[2]));
@@ -1405,6 +1478,46 @@ bool SafeAtStart(int b) {
 	FaceBoss(b, "red de seguridad");
 	return res == 1;
 }
+// (brdentro) After the game's walk through the fog: is the player INSIDE the arena? Penetrador (log 20261203-075854,
+// MSB m02_02: region 2893 "ボス進入領域" box at -125.55 89.70 702.05, its wall o2531 (1997) at -124.65 702.66 rotY 20,
+// the turn point 2889 "PC目標ポイント" -110 90 742, the boss 802 at -114.0 731.8): the user saw him "out of the stage".
+// Measured along the walk (the door's box centre -> its turn point): past the box's far side (half its smaller size)
+// and nearer the boss than the box centre = DENTRO; else FUERA and the safety net (SafeAtStart: the arena's start 99x,
+// facing the boss, its logic on). Logged for every boss, with where he faces.
+bool InsideAfterWalk(int b) {
+	const FogDoor* d = FogOf(b);
+	if (d == nullptr) return true;
+	float me[3] {}, yaw = 0, bpos[3] {};
+	int32_t hp = -1;
+	if (!Loader::DemonsSoulsWarp::PlayerPlace(me, &yaw)) {
+		std::printf("[bossrush] %s: tras el paseo: ? (jugador no legible)\n", kBosses[b].name);
+		std::fflush(stdout);
+		return true;
+	}
+	if (BossState(b, bpos, &hp) != 0) std::memcpy(bpos, kArenas[b].bp, sizeof(bpos));
+	float dx = d->to[0] - d->box[0], dz = d->to[2] - d->box[2];
+	const float n = std::sqrt(dx * dx + dz * dz);
+	if (n > 0.01f) dx /= n, dz /= n;
+	else dx = 0, dz = 1;
+	const float past    = (me[0] - d->box[0]) * dx + (me[2] - d->box[2]) * dz;
+	const float limit   = 0.5f * std::min(d->dims[0], d->dims[1]);
+	const float me_boss = std::hypot(bpos[0] - me[0], bpos[2] - me[2]), door_boss = std::hypot(bpos[0] - d->box[0], bpos[2] - d->box[2]);
+	const bool  in      = past >= limit && me_boss < door_boss;
+	const float face    = std::atan2(bpos[0] - me[0], bpos[2] - me[2]);
+	const float off     = std::fabs(WrapPi(yaw - face));
+	constexpr float kDeg = 57.29578f;
+	float           ang[4] {}; // (the body's whole angle vector: whether the walk left it in another form than {0, yaw, 0})
+	{
+		const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
+		if (body != 0) Gr(body + 0x10, ang, sizeof(ang));
+	}
+	std::printf("[bossrush] %s: tras el paseo: %s (jugador en %.2f %.2f %.2f: %.2f m mas alla del centro de la puerta hacia la arena, limite %.2f; a %.1f m del jefe, la puerta a %.1f m); "
+	            "mira %s (personaje %.1f, al jefe %.1f; angulos del cuerpo +0x10: %.3f %.3f %.3f %.3f)%s\n",
+	            kBosses[b].name, in ? "DENTRO" : "FUERA", me[0], me[1], me[2], past, limit, me_boss, door_boss,
+	            off < 0.6f ? "al jefe" : off > 2.5f ? "AL REVES (de espaldas al jefe)" : "de lado", yaw * kDeg, face * kDeg, ang[0], ang[1], ang[2], ang[3], in ? "" : ": red de seguridad (punto de inicio de la arena)");
+	std::fflush(stdout);
+	return in;
+}
 void End(const char* why);
 void TravelFail(const Boss& boss, const std::string& why) { // (g_m NOT held) the fog lifts, the reason shown, back home
 	std::printf("[bossrush] %s: NO se pudo llegar al jefe: %s; vuelta a donde estabas\n", boss.name, why.c_str());
@@ -1429,6 +1542,10 @@ void TravelWorker(int b) {
 	g_cd_t0           = 0.0;
 	g_cd_done         = 0.0;
 	g_cd_lucha        = 0.0;
+	g_cd_open         = 0.0; // (brabre)
+	g_cd_move         = 0.0;
+	g_cd_fire         = 0.0;
+	g_cd_full         = 0.0;
 	DsGong::Prepare(); // (brcuenta) the countdown's strikes synthesised here (~0.1 s, this thread), not when they sound
 	// 1. The boss's defeated flag to 0 (game thread), read back until it IS 0 (the base of the victory).
 	auto cleared = std::make_shared<std::atomic<int>>(0);
@@ -1494,7 +1611,10 @@ void TravelWorker(int b) {
 		std::this_thread::sleep_for(300ms);
 		FaceOut faced;
 		crossed = at && CrossFog(b, &faced);
-		if (crossed) FaceBoss(b, "tras cruzar la niebla", &faced); // (brcam) (brsync) its first write on the walk's last frame
+		if (crossed) {
+			FaceBoss(b, "tras cruzar la niebla", &faced); // (brcam) (brsync) its first write on the walk's last frame
+			if (!InsideAfterWalk(b)) SafeAtStart(b);      // (brdentro) left outside the door: the safety net
+		}
 		else if (!at && !allant) safety = true, SafeAtStart(b); // (Allant: his own 10 m placement below)
 	}
 	if (allant && !crossed) { // (bossrush-allant) the lower Nexus is long: the player put 10 m from him, facing him (the warp request)
@@ -1562,6 +1682,10 @@ void Enter(int boss) { // boss: -1 the sandbox only (=1) or all defeated in orde
 	g_cd_t0    = 0.0; // (brsync) no zero of an earlier rush (Draw opens the fog on it)
 	g_cd_done  = 0.0;
 	g_cd_lucha = 0.0;
+	g_cd_open  = 0.0; // (brabre)
+	g_cd_move  = 0.0;
+	g_cd_fire  = 0.0;
+	g_cd_full  = 0.0;
 	g_rush_id++;          // (brpos1) Tick's flag snapshot of an earlier rush is not this one's base
 	g_leave_lost = false; // (brmuerte) the way back's words: "HAS PERDIDO" only after a death
 	g_death_go   = false;
@@ -2789,14 +2913,32 @@ void Draw(float width, float height) {
 	// (brsync) the zero (the walk's last frame, CrossFog's watcher) opens the fog at once: "¡LUCHA!", the strong bell and
 	// the dissolving start together, with the player already inside and turned (not when the travel's thread ends)
 	const double cd_done   = g_cd_done.load();
-	const bool   zero_open = p == Phase::Active && cd_done > 0.0 && now >= cd_done;
+	// (brabre) or earlier: on the walk's first 0.15 m with the camera already behind him (CrossFog's watcher): the
+	// player is seen crossing the game's fog, our fog gone (kOpenWalk) before he is out of it
+	const double cd_open   = g_cd_open.load();
+	const bool   walk_open = p == Phase::Active && cd_open > 0.0 && now >= cd_open;
+	const bool   zero_open = walk_open || (p == Phase::Active && cd_done > 0.0 && now >= cd_done);
 	// (brvuelta revertido 03/12 07:49: el usuario lo prefiere como antes: la niebla de vuelta se abre al estar de vuelta)
 	const double back_open = g_back_open.load();
 	const bool   target    = !zero_open && (FogTarget(&back) || (p == Phase::Active && now < hold_until));
 	const float dt    = static_cast<float>(std::clamp(now - fog_last, 0.0, 0.1));
 	fog_last          = now;
 	float a           = g_fog_alpha.load();
-	a                 = std::clamp(a + (target ? dt / 0.45f : -dt / 1.4f), 0.0f, 1.0f);
+	a                 = std::clamp(a + (target ? dt / 0.45f : -dt / static_cast<float>(walk_open ? kOpenWalk : 1.4)), 0.0f, 1.0f);
+	static bool full_logged = false; // (brabre) our fog fully open over the walk: when, for CrossFog's log
+	if (!walk_open) full_logged = false;
+	else if (!full_logged && a <= 0.0f) {
+		full_logged = true;
+		g_cd_full   = now;
+		const double fire = g_cd_fire.load(), mv = g_cd_move.load();
+		std::printf("[bossrush] niebla: APERTURA COMPLETA a +%.0f ms del disparo (%.0f ms desde el inicio de apertura; 1er 0.15 m andado a +%.0f ms; %s)\n", (now - fire) * 1000.0,
+		            (now - cd_open) * 1000.0, mv > 0.0 ? (mv - fire) * 1000.0 : -1.0,
+		            cd_done > 0.0 ? ("fin del paseo a +" + std::to_string(static_cast<int>((cd_done - fire) * 1000.0)) + " ms: completa " +
+		                             (now <= cd_done ? "ANTES" : "DESPUES") + " del fin")
+		                                .c_str()
+		                          : "paseo aun en marcha: completa ANTES del fin");
+		std::fflush(stdout);
+	}
 	g_fog_alpha       = a;
 	if (target && !fog_was) {
 		fog_since = now;
@@ -2806,7 +2948,12 @@ void Draw(float width, float height) {
 	}
 	if (target) fog_back = back;
 	std::lock_guard lock(g_m);
-	if (!target && fog_was && zero_open) { // (brsync)
+	if (!target && fog_was && walk_open) { // (brabre)
+		const double fire = g_cd_fire.load();
+		std::printf("[bossrush] niebla: INICIO DE APERTURA a +%.0f ms del disparo, %+.0f ms de su fotograma (andando por la niebla del jefe, camara detras); se disuelve en %.0f ms\n",
+		            (now - fire) * 1000.0, (now - cd_open) * 1000.0, kOpenWalk * 1000.0);
+		std::fflush(stdout);
+	} else if (!target && fog_was && zero_open) { // (brsync)
 		std::printf("[bossrush] niebla: se disuelve en el CERO, a %+.0f ms del fin real del paseo (fotograma del juego)\n", (now - cd_done) * 1000.0);
 		std::fflush(stdout);
 	} else if (!target && fog_was && fog_back && g_back_opened.load() == 0.0 && back_open > 0.0) { // (brvuelta)
