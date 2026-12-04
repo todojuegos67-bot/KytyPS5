@@ -15,6 +15,7 @@
 #include "libs/audio_latency.h"
 #include "local/audio-fix.h"
 #include "local/volumen-general.h"
+#include "local/ds-gong.h" // (brcuenta) the Boss Rush countdown's strike, mixed into the main port
 #include "libs/dualSenseHaptics.h"
 #include "libs/controller.h"
 #include "libs/errno.h"
@@ -610,6 +611,17 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, b
 	const auto           output_channels = PreparedChannels(*port);
 	const auto           prepared_size =
 	    BytesPerSample(port->format) * output_channels * port->samples_num;
+
+	// (brcuenta) The Boss Rush countdown's strike (local/ds-gong.h), only while one plays (one atomic read otherwise),
+	// into the main port, before the master volume: it follows "Volumen general" and its limiter.
+	if (port->type == AUDIO_OUT_PORT_TYPE_MAIN && DsGong::S().active.load(std::memory_order_relaxed) != 0 && output_channels > 0) {
+		if (prepared_data != prepared_buffer.data()) {
+			prepared_buffer.assign(static_cast<const uint8_t*>(prepared_data),
+			                       static_cast<const uint8_t*>(prepared_data) + prepared_size);
+			prepared_data = prepared_buffer.data();
+		}
+		DsGong::Mix(port, prepared_buffer.data(), port->samples_num, output_channels, port->freq, FormatIsFloat(port->format));
+	}
 
 	// [volumen-general] The launcher's master volume, with a peak limiter (100 %: untouched).
 	{
