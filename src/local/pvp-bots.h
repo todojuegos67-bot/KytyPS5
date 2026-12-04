@@ -55,7 +55,32 @@ struct Spec {
 	const char* anchor;      // the script line that hides it
 	const char* tests[2];    // the tests before it (made always-false / always-true)
 	const char* reps[2];
+	int32_t     ev   = 999;  // (pvp-bots11) the archstone spot (gBPWarpSpots mEventId: the MSB player part with that entity)
+	uint32_t    need = 0;    // (pvp-bots11) the boss flag that opens that archstone (BossRush::kBosses; 0: the world's first)
+	const char* far_find = nullptr, *far_rep = nullptr; // (pvp-bots11) one more line anywhere in the script (unique)
 };
+// (pvp-bots11) EVERY ARCHSTONE where the game's files give a black phantom to reuse (gBPWarpSpots in global_event.lua:
+// X-1 = mEventId 999, then one spot per boss: 998/997/996 in the map of that section; the arrival = the MSB player part
+// (type 4) with that entity). Only black phantoms (c0000 parts whose NpcParam talk id is 0, hidden by the map's lua only
+// when killed / by tendency); friendly NPCs (talk id != 0: Ostrava, Biorr, ...) are never used. Spots: on the floor of
+// parts of the same height around the arrival, on the far side of the archstone object (o0300/o0400), +0.2 m.
+//  1-2 m02_00 998 (17.50 30.46 5.90; archstone 17.5 6.95; bridge floor 30.46: soldiers c5000_0026..34 at z 3.26 and
+//      -3.47, the dragon c5001): Miralda (231 / 43) at 16.5 30.66 0.5. Opens with the Phalanx (4096).
+//  2-3 m06_01 997 (139.53 -83.00 -81.45; archstone 138.73 -79.64; c4050_0000 at 138.61 -83.45 -74.78): the barbarian
+//      black phantom c0000_0005 (500 / CharaInit 63; lua: InvalidCharactor only once killed, event 800) at 140.0 -83.1
+//      -76.5. Opens with the Flamelurker (6272).
+//  4-2 m03_01 997 (-6.20 80.05 -463.92; archstone -6.25 -465.23; floor o3160_1000..1004 at 79.99, x -9..-2 z -465..-451):
+//      Satsuki (420 / 45) at -5.5 80.2 -458.5. Opens with the Adjudicator (4756).
+//  4-3 m03_02 996 (-5.62 5.43 -435.22; archstone -5.05 -433.31; o3200_2002 / o3522_2000 at -4.85 5.37 -439.53): the
+//      black phantom of the skill shop NPC c0000_0003 (355 / CharaInit 8; lua: InvalidBackRead once he is saved, event
+//      1250; its logic off until region 1143: "proxy:EnableLogic(355,false);" made true) at -5.3 5.6 -438.0. Opens with
+//      the Old Hero (4895).
+//  5-3 m05_01 997 (96.70 -28.93 -462.06; archstone 95.67 -464.07; o5993_1003 106.1 -28.02 -461.72): the "meat grill"
+//      black phantom c0000_0002 (470 / CharaInit 62; lua: InvalidCharactor only once killed, event 842) at 100.5 -28.4
+//      -461.9. Opens with the Dirty Colossus (5770).
+// Left out (checked in the MSB and the lua): 1-3 m02_01, 1-4 m02_02, 3-2/3-3 m04_01, 5-1/5-2 m05_00: no black phantom
+// in that map (only friendly NPCs or none); 2-1/2-2 m06_00: its only c0000 without talk (664, NpcParam 211000) is a
+// scripted body the lua keeps without logic, gravity or drawing, not a phantom.
 constexpr Spec kSpecs[] = {
     {"m02_00_00_00", "c0000_0008", 231, 43, {14.5f, 21.23f, -155.0f}, 2, 0, "Boletaria 1-1", "InvalidBackRead( proxy, 231 );",
      {"proxy:IsCompleteEvent(62) == true", "proxy:IsSuccessQWC(20300) == false"}, {"false", "false"}},
@@ -63,8 +88,23 @@ constexpr Spec kSpecs[] = {
      {"proxy:IsCompleteEvent( 195 ) == false", nullptr}, {"true", nullptr}},
     {"m03_01_00_00", "c0000_0006", 420, 45, {7.6f, 94.3f, -289.7f}, 3, 1, "Santuario de las Tormentas 4-1", "InvalidBackRead(proxy, 420);",
      {"proxy:IsCompleteEvent(711) == false", "proxy:IsSuccessQWC(30120) == true"}, {"true", "true"}},
+    {"m02_00_00_00", "c0000_0008", 231, 43, {16.5f, 30.66f, 0.5f}, 2, 0, "Boletaria 1-2", "InvalidBackRead( proxy, 231 );",
+     {"proxy:IsCompleteEvent(62) == true", "proxy:IsSuccessQWC(20300) == false"}, {"false", "false"}, 998, 4096},
+    {"m06_01_00_00", "c0000_0005", 500, 63, {140.0f, -83.1f, -76.5f}, 6, 1, "Colmillo de Piedra 2-3", "InvalidCharactor( proxy, 500 );",
+     {"proxy:IsCompleteEvent( 800 ) == false", nullptr}, {"true", nullptr}, 997, 6272},
+    {"m03_01_00_00", "c0000_0006", 420, 45, {-5.5f, 80.2f, -458.5f}, 3, 1, "Santuario de las Tormentas 4-2", "InvalidBackRead(proxy, 420);",
+     {"proxy:IsCompleteEvent(711) == false", "proxy:IsSuccessQWC(30120) == true"}, {"true", "true"}, 997, 4756},
+    {"m03_02_00_00", "c0000_0003", 355, 8, {-5.3f, 5.6f, -438.0f}, 3, 2, "Santuario de las Tormentas 4-3", "InvalidBackRead(proxy,355);",
+     {"proxy:IsCompleteEvent(1250) == false", nullptr}, {"true", nullptr}, 996, 4895, "proxy:EnableLogic(355,false);", "proxy:EnableLogic(355,true);"},
+    {"m05_01_00_00", "c0000_0002", 470, 62, {100.5f, -28.4f, -461.9f}, 5, 1, "Valle de la Corrupcion 5-3", "InvalidCharactor(proxy,470 );",
+     {"proxy:IsCompleteEvent( 842 ) == false", nullptr}, {"true", nullptr}, 997, 5770},
 };
+constexpr int kSpecCount = static_cast<int>(sizeof(kSpecs) / sizeof(kSpecs[0]));
+// (pvp-bots11) The spot the chain travels to (index into kSpecs; -1: none). Two spots can share a map (1-1 / 1-2,
+// 4-1 / 4-2): the MSB part is placed at this one's spot when its map loads, and the bar finds this one.
+inline std::atomic<int> g_target {-1};
 inline const Spec* SpecFor(int area, int block) {
+	if (const int t = g_target.load(); t >= 0 && t < kSpecCount && kSpecs[t].area == area && kSpecs[t].block == block) return &kSpecs[t];
 	for (const auto& sp: kSpecs)
 		if (sp.area == area && sp.block == block) return &sp;
 	return nullptr;
@@ -190,10 +230,13 @@ inline void DressBot(int32_t row_id, const char* who) {
 	int32_t     think = og.think;
 	const char* style = "cuerpo a cuerpo";
 	if (cat_slot >= 0) {
-		const int32_t goal = area == 2 ? 821000 : area == 3 ? 814000 : area == 4 ? 817000 : 0;
+		// (pvp-bots11) area 5 (m05.luabnd): 820000 (ChangeEquipMagic, NPC_ATK_Magic: left hand); area 6 (m06.luabnd): 815000
+		// (ChangeEquipMagic, NPC_ATK_Magic, Magic_Comb_Cure: left hand). NpcThinkParam rows 815000/820000: logicId 10000,
+		// battleGoalID = the row, as 814000/817000/821000.
+		const int32_t goal = area == 2 ? 821000 : area == 3 ? 814000 : area == 4 ? 817000 : area == 5 ? 820000 : area == 6 ? 815000 : 0;
 		if (goal != 0) {
 			think          = goal;
-			const int hand = area == 3 ? 2 : 0; // 814000 casts with the left hand, 821000/817000 with the right
+			const int hand = area == 3 || area == 5 || area == 6 ? 2 : 0; // NPC_ATK_Magic casts with the left hand, NPC_ATK_MagicR with the right
 			std::swap(W(60 + hand * 4), W(60 + cat_slot * 4));
 			// spells: the class's, then extra ones of its school, without repeats (7 slots +140..+164)
 			static const int32_t kMag[] = {1001, 1002, 1007, 1009, 1011, 1018}, kMir[] = {2001, 2011};
@@ -299,7 +342,8 @@ inline bool Apply(const std::string& path, std::vector<uint8_t>& b) {
 	for (auto& c: low) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
 	const Spec* sp = nullptr;
 	for (const auto& k: kSpecs)
-		if (low.find(std::string(k.map) + ".msb") != std::string::npos) sp = &k;
+		if (sp == nullptr && low.find(std::string(k.map) + ".msb") != std::string::npos) sp = &k;
+	if (const int t = g_target.load(); sp != nullptr && t >= 0 && t < kSpecCount && std::strcmp(kSpecs[t].map, sp->map) == 0) sp = &kSpecs[t];
 	if (sp == nullptr) return false;
 	const auto I32 = [&](size_t o) { int32_t v = 0; if (o + 4 <= b.size()) std::memcpy(&v, b.data() + o, 4); return v; };
 	const auto I64 = [&](size_t o) { int64_t v = 0; if (o + 8 <= b.size()) std::memcpy(&v, b.data() + o, 8); return v; };
@@ -350,7 +394,7 @@ inline bool Apply(const std::string& path, std::vector<uint8_t>& b) {
 		std::memset(b.data() + p + 0x44, 0xFF, 32);
 		std::printf("[pvp-bot] %s: fantasma negro %s (parte %d, entidad %d) movido a %.1f %.1f %.1f (junto a la llegada), colision %d\n", sp->map, sp->part, i, sp->ent,
 		            pos[0], pos[1], pos[2], coll);
-		std::printf("[pvp-bot] grupos de dibujo (+0x44) y de visualizacion (+0x54) del bot: todos (activo en cualquier zona de 1-1)\n");
+		std::printf("[pvp-bot] %s: grupos de dibujo (+0x44) y de visualizacion (+0x54) del bot: todos (activo en cualquier zona del mapa)\n", sp->world);
 		DressBot(sp->row, sp->world);
 		std::fflush(stdout);
 		return true;
@@ -374,7 +418,9 @@ struct ScriptEdit {
 };
 inline std::vector<ScriptEdit> PlanScript(const std::string& d) {
 	std::vector<ScriptEdit> out;
+	std::vector<int32_t>    done;
 	for (const auto& sp: kSpecs) { // (pvp-bots8) each bot's hiding lines
+		if (std::find(done.begin(), done.end(), sp.ent * 100 + sp.area * 10 + sp.block) != done.end()) continue; // (pvp-bots11) 1-2 / 4-2: same lines
 		const size_t inv = d.find(sp.anchor);
 		if (inv == std::string::npos) continue;
 		std::vector<ScriptEdit> mine;
@@ -386,7 +432,17 @@ inline std::vector<ScriptEdit> PlanScript(const std::string& d) {
 			rep.resize(std::strlen(sp.tests[k]), ' ');
 			mine.push_back({at, rep});
 		}
+		if (ok && sp.far_find != nullptr) { // (pvp-bots11) e.g. 355's logic, switched off far from its hiding line
+			const size_t at = d.find(sp.far_find);
+			if (at == std::string::npos || d.find(sp.far_find, at + 1) != std::string::npos) ok = false;
+			else {
+				std::string rep = sp.far_rep;
+				rep.resize(std::strlen(sp.far_find), ' ');
+				mine.push_back({at, rep});
+			}
+		}
 		if (ok) out.insert(out.end(), mine.begin(), mine.end());
+		done.push_back(sp.ent * 100 + sp.area * 10 + sp.block);
 		std::printf("[pvp-bot] script: %s (entidad %d) %s\n", sp.world, sp.ent, ok ? "ya no se oculta (lineas cambiadas en memoria)" : "NO: lineas no encontradas");
 	}
 	return out;
