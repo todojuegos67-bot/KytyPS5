@@ -831,6 +831,7 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 		if (const J* v = j.Get("cuenta_invasor")) state->invader = v->AsStr(); // (duelo1)
 		if (const J* v = j.Get("puntos")) state->points = v->AsInt(); // (nivel1)
 		if (const J* v = j.Get("destino")) state->dest = v->AsStr(); // (invocar11)
+		if (const J* v = j.Get("regalo"); v != nullptr && v->t == J::T::Str) state->gift_answer = v->AsStr(); // (regalo2)
 		if (const J* v = j.Get("copas"); v != nullptr && v->t == J::T::Arr) // (ronda1)
 			for (const auto& c: v->a) {
 				InvokeState::Cup cup;
@@ -850,6 +851,7 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 			for (const auto& [n, x]: v->o) state->duel_wins[n] = x.AsInt();
 		if (const J* g = j.Get("regalos"); g != nullptr && g->t == J::T::Obj) { // (regalo1)
 			if (const J* n = g->Get("pendientes")) state->gifts_owed = static_cast<int>(n->AsInt());
+			if (const J* n = g->Get("hasta")) state->gifts_upto = n->AsInt(); // (regalo2)
 			if (const J* d = g->Get("dados"); d != nullptr && d->t == J::T::Arr)
 				for (const auto& k: d->a) state->gifts_given.push_back(k.AsStr());
 		}

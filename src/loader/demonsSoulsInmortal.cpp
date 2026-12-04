@@ -61,6 +61,7 @@ struct Hit {
 std::mutex       g_hits_mutex;
 Hit              g_hits[64] {};
 int              g_hits_count = 0;
+std::atomic<uint64_t> g_last_hit_ms {0}; // (regalo2) the local player's last hit on a living enemy (steady ms)
 
 uint64_t NowMs() {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -72,6 +73,7 @@ void RememberHit(uint64_t chr, uint64_t attacker) {
 	if (const uint64_t p = Rd<uint64_t>(g_base + Params); p != 0) player = Rd<uint64_t>(p + 0x258);
 	if (player == 0 || attacker != player || chr == player) return;
 	if (Rd<int32_t>(chr + 0x710) < 1) return; // already dead
+	g_last_hit_ms.store(NowMs(), std::memory_order_relaxed); // (regalo2) the boss flags count only in a fight
 	std::scoped_lock lock(g_hits_mutex);
 	for (int i = 0; i < g_hits_count; i++)
 		if (g_hits[i].chr == chr) {
@@ -416,6 +418,11 @@ void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t att
 }
 
 } // namespace
+
+unsigned long long MsSinceLastHit() {
+	const uint64_t t = g_last_hit_ms.load(std::memory_order_relaxed);
+	return t == 0 ? ~0ull : NowMs() - t;
+}
 
 int PollKills(Kill* out, int max) {
 	if (g_base == 0 || out == nullptr || max <= 0) return 0;

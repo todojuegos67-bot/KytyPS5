@@ -25,6 +25,11 @@ bool                  g_sending = false;   // the worker took g_send
 int                   g_souls_owed = 0;    // cup souls not given yet (the game was not ready)
 bool                  g_souls_busy = false;
 std::chrono::steady_clock::time_point g_retry {};
+// (regalo2) One gift per threshold: the server's "hasta" (points already rewarded; -1 old server) and the "hasta" a gift
+// of this session was given for. While the server still says that same "hasta" (its confirmation not counted yet), no
+// second gift: the same confirmation is sent again instead.
+long long             g_upto = -1;
+long long             g_given_upto = -1;
 
 // The notice of a gift / of the cup souls (drawn by Draw).
 struct Notice {
@@ -50,7 +55,7 @@ std::string Key(const GiftItem& g) { return std::string(1, g.kind) + std::to_str
 int         TierOf(long long pts) { return pts >= 4000 ? 4 : pts >= 3000 ? 3 : pts >= 2000 ? 2 : pts >= 1000 ? 1 : 0; } // Nivel::Medal's
 
 // Game thread (an Inv::Post job). given: the server's unique keys.
-void Pick(int tier, std::set<std::string> given) {
+void Pick(int tier, std::set<std::string> given, long long upto) {
 	static std::mt19937 rng {std::random_device {}()};
 	const GiftItem*     pick = nullptr;
 	for (int t = tier; t >= 0 && pick == nullptr; t--) { // the tier, else the ones below: an item not held (unique: never given)
@@ -87,10 +92,11 @@ void Pick(int tier, std::set<std::string> given) {
 	std::string name;
 	if (!Inv::NameNow(KindOf(pick->kind), pick->id, &name)) name = pick->en;
 	if (pick->quantity > 1) name += " x" + std::to_string(pick->quantity);
-	std::printf("[regalo] nivel %d: %s (%s%s) dado\n", tier, Key(*pick).c_str(), pick->en, pick->unique ? ", unico" : "");
+	std::printf("[regalo] DADO nivel %d: %s (%s%s) por los %lld puntos\n", tier, Key(*pick).c_str(), pick->en, pick->unique ? ", unico" : "", upto >= 0 ? upto + 50 : -1LL);
 	std::fflush(stdout);
 	std::lock_guard lock(g_m);
-	g_send    = Key(*pick) + (pick->unique ? "|1" : "|0");
+	g_send       = Key(*pick) + (pick->unique ? "|1" : "|0");
+	g_given_upto = upto; // (regalo2) this threshold is given: never a second gift for it
 	g_sending = false;
 	if (pick->unique) g_given.insert(Key(*pick)); // (until the server's list says it too)
 	g_notices.push_back({std::string(I18n::T("Regalo por tus puntos: ")) + name, pick->kind, std::chrono::steady_clock::now()});
@@ -117,10 +123,16 @@ void TryNow() { // (g_m held) start what is owed, if the game can take it
 			else g_retry = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 		});
 	}
+	if (g_owed > 0 && !g_busy && g_send.empty() && g_points >= 0 && g_upto >= 0 && g_upto == g_given_upto) {
+		static long long said = -1;
+		if (said != g_upto) std::printf("[regalo] IGNORADO: el regalo de los %lld puntos ya se dio en esta sesion (no se repite)\n", g_upto + 50), said = g_upto;
+		return;
+	}
 	if (g_owed > 0 && !g_busy && g_send.empty() && g_points >= 0) {
 		const int  tier  = TierOf(g_points);
 		const auto given = g_given;
-		g_busy           = Inv::Post([tier, given] { Pick(tier, given); });
+		const long long upto = g_upto;
+		g_busy           = Inv::Post([tier, given, upto] { Pick(tier, given, upto); });
 		if (g_busy) std::printf("[regalo] %d pendiente(s) por puntos (%lld): eligiendo del nivel %d\n", g_owed, g_points, tier);
 	}
 }
@@ -129,6 +141,9 @@ void TryNow() { // (g_m held) start what is owed, if the game can take it
 void OnState(const Port::Online::InvokeState& st, const std::string& op) {
 	std::lock_guard lock(g_m);
 	if (op == "regalo") { // confirmed: the next one may go
+		if (st.gift_answer == "repetido") std::printf("[regalo] el servidor lo IGNORO: repetido o sin regalo pendiente (no cuenta dos veces)\n");
+		else std::printf("[regalo] confirmado por el servidor%s (dados hasta %lld puntos)\n", st.gift_answer.empty() ? " (servidor antiguo)" : "", st.gifts_upto);
+		std::fflush(stdout);
 		g_send.clear();
 		g_sending = false;
 		g_busy    = false;
@@ -136,6 +151,7 @@ void OnState(const Port::Online::InvokeState& st, const std::string& op) {
 	if (st.gifts_owed >= 0) g_owed = st.gifts_owed;
 	for (const auto& k: st.gifts_given) g_given.insert(k);
 	if (st.points >= 0) g_points = st.points;
+	if (st.gifts_owed >= 0) g_upto = st.gifts_upto; // (regalo2) -1 with an old server (no threshold check then)
 	TryNow();
 }
 void OnFail(const std::string& op) {
