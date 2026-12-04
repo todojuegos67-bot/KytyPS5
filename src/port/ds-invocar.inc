@@ -1303,6 +1303,7 @@ void Draw(float width, float height) {
 		                            : I18n::T("Intro / Cruz (A): invitar · Izquierda / Derecha, L1 / R1: pestaña"), bs * 0.82f, gold);
 		add_help(I18n::T("Teclado: Arriba / Abajo elegir · Intro aceptar · Esc / F3 cerrar"), bs * 0.8f, dim);
 		add_help(I18n::T("Mando: START + Cruz (A) abrir / cerrar · Cruz (A) aceptar · Círculo (B) cerrar"), bs * 0.8f, dim);
+		if (BossRush::Enabled()) add_help(I18n::T("Boss Rush: tecla B · mando R3"), bs * 0.8f, gold); // (bossrush1)
 	}
 	add_help(I18n::T("Voz: hablar V / botón del micro / START + Cuadrado · M / Cuadrado (X) silenciar al jugador elegido"), bs * 0.8f, dim); // (voz1)
 	float help_h = 0;
