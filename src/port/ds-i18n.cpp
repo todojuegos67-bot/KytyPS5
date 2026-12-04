@@ -1435,6 +1435,9 @@ const Row kRows[] = {
 	{{"Volumen del juego / de las voces: Izquierda / Derecha (mando: cruceta izquierda / derecha) en su fila", "Game / voice volume: Left / Right (pad: D-pad left / right) on its row", "Volume do jogo / das vozes: Esquerda / Direita (controle: direcional esquerda / direita) na sua linha", "Volume du jeu / des voix : Gauche / Droite (manette : croix gauche / droite) sur sa ligne", "Volume del gioco / delle voci: Sinistra / Destra (controller: croce sinistra / destra) sulla sua riga", "Spiel-/Stimmenlautstärke: Links / Rechts (Controller: Steuerkreuz links / rechts) in ihrer Zeile"}},
 	{{"con voz", "with voice", "com voz", "avec voix", "con voce", "mit Sprache"}},
 	{{"  (voz silenciada)", "  (voice muted)", "  (voz silenciada)", "  (voix coupée)", "  (voce silenziata)", "  (Stimme stumm)"}},
+	{{"Silenciar a ", "Mute ", "Silenciar ", "Couper ", "Silenzia ", "Stummschalten: "}}, // (voz-mute) the F3 list's help for the chosen player
+	{{"Quitar silencio a ", "Unmute ", "Tirar silêncio de ", "Réactiver ", "Riattiva ", "Stumm aufheben: "}},
+	{{":  M · Cuadrado (X) · clic en su micro (F7 suelta el ratón)", ":  M · Square (X) · click their mic (F7 releases the mouse)", ":  M · Quadrado (X) · clique no microfone dele (F7 solta o mouse)", " :  M · Carré (X) · clic sur son micro (F7 libère la souris)", ":  M · Quadrato (X) · clic sul suo microfono (F7 rilascia il mouse)", ":  M · Quadrat (X) · Klick auf sein Mikrofon (F7 gibt die Maus frei)"}},
 	// (ping1) the F3 list: the chosen player's ping
 	{{"Ping con ", "Ping to ", "Ping com ", "Ping avec ", "Ping con ", "Ping zu "}},
 	{{"sin datos (versión antigua o aún midiendo)", "no data (old version or still measuring)", "sem dados (versão antiga ou ainda medindo)", "pas de données (ancienne version ou mesure en cours)", "nessun dato (versione vecchia o misurazione in corso)", "keine Daten (alte Version oder Messung läuft)"}},

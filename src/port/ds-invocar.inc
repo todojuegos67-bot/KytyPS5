@@ -1145,6 +1145,19 @@ void TogglePanel() {
 }
 
 // Window thread. true: the event is ours (it does not reach the game).
+// (voz-mute) The F3 list's mic buttons (one per player row), in the overlay's pixels, as last drawn (under g_m): a left
+// click on one mutes / unmutes that player (only with the mouse free: F7). Drawn and read under g_m.
+struct MicHit {
+	float       x0, y0, x1, y1;
+	std::string name;
+};
+std::vector<MicHit> g_mic_hits;
+bool SameName(const std::string& a, const std::string& b) {
+	if (a.size() != b.size()) return false;
+	for (size_t i = 0; i < a.size(); i++)
+		if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
+	return true;
+}
 bool OnEvent(const SDL_Event& e) {
 	if (!Enabled()) return false;
 	static bool           start_held = false, start_used = false, a_eaten = false, x_talk = false;
@@ -1152,6 +1165,17 @@ bool OnEvent(const SDL_Event& e) {
 	static int            stick_dir  = 0;
 	std::lock_guard lock(g_m);
 	const bool prompt = !g_inbox.empty();
+	if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT && g_panel.load() && !prompt && g_mode.load() != 2 &&
+	    SDL_GetRelativeMouseMode() == SDL_FALSE) { // (voz-mute) a click on a player's mic: Silenciar / Quitar silencio
+		const float mx = static_cast<float>(e.button.x), my = static_cast<float>(e.button.y);
+		for (const auto& h: g_mic_hits)
+			if (mx >= h.x0 && mx <= h.x1 && my >= h.y0 && my <= h.y1) {
+				VozUi::ToggleMute(h.name);
+				Bump();
+				return true;
+			}
+		return false;
+	}
 	if (e.type == SDL_KEYDOWN) {
 		const auto k = e.key.keysym.sym;
 		if (prompt) { // the notice first: it stays until answered
@@ -1684,6 +1708,10 @@ void Draw(float width, float height) {
 			t += std::to_string(ps.ms) + " ms · " + I18n::T("variación ") + std::to_string(std::max(0, ps.jitter)) + " ms · " + I18n::T("pérdida ") +
 			     std::to_string(std::max(0, ps.loss)) + " %" + I18n::T(ps.direct ? "  (medido de extremo a extremo)" : "  (estimado: tu ping al servidor + el suyo)");
 		add_help(t, bs * 0.8f, ps.ms < 0 ? dim : PingColor(::Port::Ping::Level(ps), 0.95f));
+		// (voz-mute) the chosen player's voice: Silenciar / Quitar silencio, with its keys, pad button and the mouse
+		add_help(std::string(I18n::T(::Port::Voz::IsMuted(who) ? "Quitar silencio a " : "Silenciar a ")) + who +
+		             I18n::T(":  M · Cuadrado (X) · clic en su micro (F7 suelta el ratón)"),
+		         bs * 0.8f, gold);
 	}
 	if (!g_sent_to.empty()) {
 		add_help(I18n::T("Teclado: Supr retirar la invitación · Esc / F3 cerrar"), bs * 0.8f, dim);
@@ -1781,6 +1809,11 @@ void Draw(float width, float height) {
 		SoulsUi::Ink(dl, f, bs, {p0.x + pad, y}, DsStyle::C(DsStyle::kBoneDim, a), I18n::T("No hay nadie más en el juego ahora."));
 		y += row;
 	}
+	g_mic_hits.clear(); // (voz-mute) rebuilt below with this frame's rows
+	std::vector<std::string>             voz_peers;
+	std::vector<::Port::Voz::Talker>     voz_talk;
+	if (!pvp_tab && n > 0 && ::Port::Voz::GetMode() != ::Port::Voz::kOff) voz_peers = ::Port::Voz::Peers(), voz_talk = ::Port::Voz::Talkers();
+	const float mic_w = 24 * unit; // (voz-mute) the mic button's column, between the soul and the name
 	for (size_t k = 0; k < n; k++) {
 		const bool  sel = static_cast<int>(k + lr) == g_sel;
 		const float hot = plate(static_cast<int>(k + lr), sel);
@@ -1810,13 +1843,32 @@ void Draw(float width, float height) {
 		dl->AddCircleFilled(c, 4.5f * unit, DsStyle::C({150, 240, 165}, a), 16);
 		std::string line = g_online[k];
 		if (line == g_sent_to) line += I18n::T("  (esperando respuesta...)");
-		if (::Port::Voz::IsMuted(g_online[k])) line += I18n::T("  (voz silenciada)"); // (voz1)
-		SoulsUi::Ink(dl, SoulsUi::TextFor(line), bs, {p0.x + pad + 26 * unit, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), line);
+		const bool muted = ::Port::Voz::IsMuted(g_online[k]);
+		if (muted) line += I18n::T("  (voz silenciada)"); // (voz1)
+		{ // (voz-mute) the mic: bone when the player has voice on, a gold glow that breathes with its voice while it speaks,
+		  // red and struck through when muted (its voice is dropped here); dim when it has no voice. Click: mute / unmute.
+			const bool has_voice = std::any_of(voz_peers.begin(), voz_peers.end(), [&](const std::string& p) { return SameName(p, g_online[k]); });
+			float      level     = -1.0f;
+			for (const auto& tk: voz_talk)
+				if (!tk.me && SameName(tk.name, g_online[k])) level = std::max(level, tk.level);
+			const float  mx = std::round(p0.x + pad + 26 * unit + mic_w * 0.4f), my = std::round(y + bs * 0.55f);
+			const ImU32  ink = muted ? DsStyle::C({214, 70, 54}, a) : level >= 0 ? DsStyle::C(DsStyle::kGoldHi, a) : has_voice ? DsStyle::C(DsStyle::kBone, a * 0.9f) : DsStyle::C(DsStyle::kBoneDim, a * 0.4f);
+			if (level >= 0 && !muted)
+				for (int g = 3; g >= 1; g--) dl->AddCircleFilled({mx, my}, 5.0f * unit * (0.8f + 0.45f * g) * (0.8f + 0.5f * std::min(1.0f, level * 3)), DsStyle::C(DsStyle::kGoldHi, a * 0.07f), 20);
+			dl->AddRectFilled({mx - 2.6f * unit, my - 7 * unit}, {mx + 2.6f * unit, my + 1.5f * unit}, ink, 2.6f * unit); // the capsule
+			dl->PathArcTo({mx, my - 1.5f * unit}, 5.0f * unit, 0.0f, 3.14159265f, 12);                                   // its cradle
+			dl->PathStroke(ink, 0, 1.4f * unit);
+			dl->AddLine({mx, my + 3.5f * unit}, {mx, my + 6.5f * unit}, ink, 1.4f * unit);
+			dl->AddLine({mx - 3.5f * unit, my + 6.5f * unit}, {mx + 3.5f * unit, my + 6.5f * unit}, ink, 1.4f * unit);
+			if (muted) dl->AddLine({mx - 7 * unit, my - 8 * unit}, {mx + 7 * unit, my + 8 * unit}, ink, 2.0f * unit);
+			g_mic_hits.push_back({mx - 11 * unit, y - 4 * unit, mx + 11 * unit, y + row - 8 * unit, g_online[k]});
+		}
+		SoulsUi::Ink(dl, SoulsUi::TextFor(line), bs, {p0.x + pad + 26 * unit + mic_w, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), line);
 		{ // (ping1) the ping, right of the name: four bars and "NN ms", green (<= 60 ms) .. red (>= 200 ms); "—" grey: no data
 			const ::Port::Ping::Stat ps  = ::Port::Ping::Get(g_online[k]);
 			const float              lvl = ::Port::Ping::Level(ps);
 			const float              nw  = SoulsUi::TextFor(line)->CalcTextSizeA(bs, FLT_MAX, 0, line.c_str()).x;
-			const float              x0  = std::round(std::max(p0.x + pad + 26 * unit + 190 * unit, p0.x + pad + 26 * unit + nw + 16 * unit));
+			const float              x0  = std::round(std::max(p0.x + pad + 26 * unit + mic_w + 190 * unit, p0.x + pad + 26 * unit + mic_w + nw + 16 * unit)); // (voz-mute) + the mic
 			const float              by  = std::round(y + bs * 0.95f);
 			const int                lit = lvl < 0 ? 0 : std::max(1, 4 - static_cast<int>(std::lround(lvl)));
 			const ImU32              on  = lvl < 0 ? dim : PingColor(lvl, a);
