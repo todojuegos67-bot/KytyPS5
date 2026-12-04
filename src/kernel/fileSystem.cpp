@@ -769,6 +769,15 @@ static void RandomizeMsbRead(const std::filesystem::path& name, int64_t offset, 
 
 // (niebla1) A script file read (local/niebla-multi.h): only online with KYTY_INVOCAR=1, the edits in memory.
 static void NieblaRead(const std::filesystem::path& name, int64_t offset, void* buf, uint32_t got) {
+	if (PvpBots::On() && got != 0) { // (pvp-bots2) the 1-1 script: Miralda always there (local/pvp-bots.h)
+		const auto t = Common::PathToString(name);
+		if (PvpBots::IsMapScript(t)) {
+			const auto d = reinterpret_cast<uint64_t>(buf);
+			Memory::InvalidateMemoryForWrite(d, got);
+			PvpBots::ApplyScript(t, offset, buf, got);
+			Memory::FinishHostOverwrite(d, got, true);
+		}
+	}
 	if (!NieblaMulti::On() || got == 0) return;
 	const auto text = Common::PathToString(name);
 	if (!NieblaMulti::IsScript(text)) return;
