@@ -21,6 +21,7 @@
 // What changes: only the bytes of that one part of the MSB as it is read (entity, position, collision) and row 43's
 // equipment and face in memory. Nothing of the game's code. Safety net: any check that fails leaves the MSB original.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <fstream>
 #include <iterator>
@@ -104,13 +105,49 @@ inline uint64_t Row(uint64_t tab, int32_t id) {
 	return 0;
 }
 
+// (pvp-bots10) The chain's strength: victories so far (Cadena sets it before each travel). Bot N+1 = +9 % per victory
+// of HP (chr +0x718/+0x710, ds-pvp.inc) and of attack stats (CharaInit baseStr/Dex/Mag/Fai +12/+16/+20/+24, from which
+// the game computes an NPC player's attack rating), at most x2. Victory 0 = the bot as it was (factor 1).
+inline std::atomic<int> g_level {0};
+inline float Strength() { return std::min(1.0f + 0.09f * static_cast<float>(std::max(g_level.load(), 0)), 2.0f); }
+// (pvp-bots10) What DressBot chose, read by the bar (ds-pvp.inc): the sex (1 = male, see below) for the name.
+inline std::atomic<int> g_sex {1};
+
 // Row 43 gets a random starting class's equipment and a random face (the game reads it when it creates the bot).
-// (pvp-bots8) Row `row` of CharaInitParam: a class's equipment not used by the last bots (all 10 before repeating), a
-// random sex (npcPlayerSex +270), and its own face (npcPlayerFaceGenId +260, the row the game gives this phantom) made
-// new: FaceGenParam (paramdef: faceGeoData00..49 +0..49, faceTexData00..49 +50..99, hairStyle +100, hairColor_Base +101,
-// hairColor_R/G/B +102..104; rows of 128 bytes) — the geometry and texture bytes drawn around a random existing face
-// (+-48, within 0..255), the hair style and base colour taken from another existing face (valid values), the hair colour
-// random. There is no "physique" field in these params (CharaInitParam / FaceGenParam): the body is the class's armour.
+// (pvp-bots8) Row `row` of CharaInitParam: a class's equipment not used by the last bots (all 10 before repeating), and
+// its own face (npcPlayerFaceGenId +260, the row the game gives this phantom) made new: FaceGenParam (paramdef:
+// faceGeoData00..49 +0..49, faceTexData00..49 +50..99, hairStyle +100, hairColor_Base +101, hairColor_R/G/B +102..104;
+// rows of 128 bytes) — geometry and texture bytes drawn around a random existing face (+-48), hair style and base colour
+// from another existing face, hair colour random.
+// (pvp-bots10) SEX AND VOICE. Ghidra 01.007.000: FUN_00447a20 reads CharaInit +0x10e (npcPlayerSex) and stores
+// (sex == 1) in chr +0xba / +0xbb; chr +0xba == 1 picks the "_m_" body parts (FUN_00089160: hd_m_/bd_m_/am_m_/lg_m_ vs
+// _f_; FUN_000bdc70: Tex_InvIcon_*_m_* vs _f_), so 1 = male, 0 = female (the game's rows agree: 43 Miralda 0, 45 Satsuki
+// 1). The voice is NOT in any param (CharaInit/NpcParam/FaceGen have no voice field): Bluepoint's own instance of each
+// phantom (scripts/worlds/<map>/_cmn/<map>_legacy_instances.cgpr: c0000_0008_blackphantom_miralda,
+// c0000_0006_blackphantom_crossbow, c0000_0006_satsuki_blackphantom) carries it, with the avatar banks vo_avt01/04/09/
+// 12/18/19 that every map loads (property key "Player_VoiceType", hashed by FUN_00dd4690). So the bot keeps its row's
+// own sex (the one its voice was recorded for): voice and body always match. Variety comes from the world (1-1 and 3-1
+// female voices, 4-1 male), the class, the face and the name.
+// (pvp-bots10) SPELLS AND ITEMS. The whole class loadout is copied (equipment +60..+91, arrows/bolts +92..+107, rings
+// +108..+127, skills/spells +128..+167, items +180..+259), and the AI (npcPlayerThinkId +264) follows it. The game's AI
+// battle scripts (script/mXX.luabnd ai/out/<goal>_battle.lua; NpcThinkParam logicId 10000, battleGoalID = row): only
+// the goals loaded by that area's luabnd can be used:
+//   area 2 (1-1): 832000 (Miralda) melee only; 821000 casts (Magic_Comb, NPC_ATK_MagicR, catalyst in the right hand:
+//                 CharaInit 26 Wep_Right 90000)
+//   area 3 (4-1): 830000 (Satsuki) melee + GOAL_COMMON_UseItem at >= 10 m; 814000 casts (ChangeEquipMagic,
+//                 NPC_ATK_Magic, talisman in the left hand: CharaInit 12 Wep_Left 90400) and heals itself
+//   area 4 (3-1): 836000 melee; 817000 casts 70 % (Magic_Attack / Magic_Comb, ChangeEquipMagic(0..3), NPC_ATK_MagicR,
+//                 catalyst right: CharaInit 22 Wep_Right 90000) and uses items (MP potion 1006 x99 in item_01)
+// A class with spells and a catalyst/talisman (Temple Knight/Priest 1003/1008: talisman 90400 + 2010/2011; Magician
+// 1004: catalyst 90000 + 1001 Soul Arrow/1015; Royalty 1009: catalyst 90100 + 1000) gets its area's caster goal, the
+// catalyst moved to the hand that goal casts with, and extra offensive spells (Soul Arrow 1001, Firebolt 1002, Poison
+// Cloud 1007, Fireball 1009, Soul Ray 1011, Homing 1018 for catalysts; God's Wrath 2001, Heal 2011 for talismans) plus
+// MP potions in item_01. Melee classes keep their own goal and get a throwable in item_01 (Throwing knife 1012, Poison
+// knife 1013 or Firebomb 1014: EquipParamGoods).
+struct Orig {
+	int32_t stats[4], think, w[4];
+	uint8_t sex;
+};
 inline void DressBot(int32_t row_id, const char* who) {
 	static std::mt19937 rng {std::random_device {}()};
 	static std::vector<int> used; // classes of the last bots
@@ -130,10 +167,59 @@ inline void DressBot(int32_t row_id, const char* who) {
 		std::printf("[pvp-bot] filas CharaInit %d / %d no encontradas: equipo sin cambiar\n", row_id, cls);
 		return;
 	}
-	const int32_t think = *reinterpret_cast<const int32_t*>(row + 264);
-	std::memcpy(reinterpret_cast<void*>(row + 60), reinterpret_cast<const void*>(src + 60), 32); // weapons, shields, armour
-	const uint8_t sex = static_cast<uint8_t>(rng() % 2);
-	*reinterpret_cast<uint8_t*>(row + 270) = sex;
+	static std::map<int32_t, Orig> orig; // the row as the game has it (first seen)
+	if (orig.count(row_id) == 0) {
+		Orig o {};
+		for (int k = 0; k < 4; k++) o.stats[k] = *reinterpret_cast<const int32_t*>(row + 12 + k * 4);
+		o.think = *reinterpret_cast<const int32_t*>(row + 264);
+		o.sex   = *reinterpret_cast<const uint8_t*>(row + 270);
+		orig[row_id] = o;
+	}
+	const Orig& og = orig[row_id];
+	auto        W  = [&](int off) -> int32_t& { return *reinterpret_cast<int32_t*>(row + off); };
+	std::memcpy(reinterpret_cast<void*>(row + 60), reinterpret_cast<const void*>(src + 60), 108);  // equipment .. spells (+60..+167)
+	std::memcpy(reinterpret_cast<void*>(row + 180), reinterpret_cast<const void*>(src + 180), 80); // items (+180..+259)
+	// the catalyst / talisman of the class (weapons 90000..90999), if any
+	int cat_slot = -1;
+	for (int k = 0; k < 4; k++)
+		if (W(60 + k * 4) >= 90000 && W(60 + k * 4) < 91000) cat_slot = k;
+	const bool talisman = cat_slot >= 0 && W(60 + cat_slot * 4) >= 90400;
+	int        area     = 0;
+	for (const auto& sp: kSpecs)
+		if (sp.row == row_id) area = sp.area;
+	int32_t     think = og.think;
+	const char* style = "cuerpo a cuerpo";
+	if (cat_slot >= 0) {
+		const int32_t goal = area == 2 ? 821000 : area == 3 ? 814000 : area == 4 ? 817000 : 0;
+		if (goal != 0) {
+			think          = goal;
+			const int hand = area == 3 ? 2 : 0; // 814000 casts with the left hand, 821000/817000 with the right
+			std::swap(W(60 + hand * 4), W(60 + cat_slot * 4));
+			// spells: the class's, then extra ones of its school, without repeats (7 slots +140..+164)
+			static const int32_t kMag[] = {1001, 1002, 1007, 1009, 1011, 1018}, kMir[] = {2001, 2011};
+			std::vector<int32_t> sp;
+			for (int k = 0; k < 7; k++)
+				if (W(140 + k * 4) > 0) sp.push_back(W(140 + k * 4));
+			const int32_t* pool = talisman ? kMir : kMag;
+			const int      np   = talisman ? 2 : 6;
+			for (int tries = 0; tries < 12 && sp.size() < 4; tries++) {
+				const int32_t s = pool[rng() % np];
+				if (std::find(sp.begin(), sp.end(), s) == sp.end()) sp.push_back(s);
+			}
+			for (int k = 0; k < 7; k++) W(140 + k * 4) = k < static_cast<int>(sp.size()) ? sp[k] : -1;
+			W(180) = 1006, W(184) = 20; // MP potions (the casters' own item: CharaInit 22/26 item_01 1006)
+			style  = talisman ? "milagros" : "hechizos";
+		}
+	}
+	if (cat_slot < 0 || think == og.think) { // melee: a throwable first
+		static const int32_t kThrow[] = {1012, 1013, 1014};
+		W(180) = kThrow[rng() % 3], W(184) = 10;
+	}
+	W(264) = think;
+	*reinterpret_cast<uint8_t*>(row + 270) = og.sex; // its voice's sex (see above)
+	g_sex = og.sex;
+	const float k = Strength();
+	for (int i = 0; i < 4; i++) W(12 + i * 4) = static_cast<int32_t>(std::lround(static_cast<float>(og.stats[i]) * k));
 	static std::map<int32_t, int32_t> own_face; // the row's own face id (kept: the first one seen)
 	if (own_face.count(row_id) == 0) own_face[row_id] = *reinterpret_cast<const int32_t*>(row + 260);
 	const int32_t face = own_face[row_id];
@@ -150,7 +236,7 @@ inline void DressBot(int32_t row_id, const char* who) {
 			const uint64_t base = faces[rng() % faces.size()], hair = faces[rng() % faces.size()];
 			uint8_t        out[105];
 			std::memcpy(out, reinterpret_cast<const void*>(base), 100);
-			for (int k = 0; k < 100; k++) out[k] = static_cast<uint8_t>(std::clamp(static_cast<int>(out[k]) + static_cast<int>(rng() % 97) - 48, 0, 255));
+			for (int q = 0; q < 100; q++) out[q] = static_cast<uint8_t>(std::clamp(static_cast<int>(out[q]) + static_cast<int>(rng() % 97) - 48, 0, 255));
 			out[100] = *reinterpret_cast<const uint8_t*>(hair + 100);
 			out[101] = *reinterpret_cast<const uint8_t*>(hair + 101);
 			out[102] = static_cast<uint8_t>(rng() % 256), out[103] = static_cast<uint8_t>(rng() % 256), out[104] = static_cast<uint8_t>(rng() % 256);
@@ -160,9 +246,50 @@ inline void DressBot(int32_t row_id, const char* who) {
 		}
 	}
 	static const char* kClases[10] = {"Soldado", "Caballero", "Cazador", "Sacerdote", "Mago", "Errante", "Barbaro", "Ladron", "Caballero del templo", "Realeza"};
-	std::printf("[pvp-bot] %s: fila CharaInit %d con la clase %d (%s: arma %d, escudo %d, armadura %d), sexo %s, %s, IA (think) %d\n", who, row_id, cls, kClases[cls - 1000],
-	            *reinterpret_cast<const int32_t*>(row + 60), *reinterpret_cast<const int32_t*>(row + 68), *reinterpret_cast<const int32_t*>(row + 80),
-	            sex ? "mujer" : "hombre", desc, think);
+	std::printf("[pvp-bot] %s: fila CharaInit %d con la clase %d (%s: arma %d, izq %d, armadura %d), %s (IA %d), hechizos %d %d %d %d, objeto %d, sexo %s (el de su voz), "
+	            "fuerza x%.2f (victorias %d: fue/des/mag/fe %d/%d/%d/%d), %s\n",
+	            who, row_id, cls, kClases[cls - 1000], W(60), W(68), W(80), style, think, W(140), W(144), W(148), W(152), W(180), og.sex ? "hombre" : "mujer", k,
+	            g_level.load(), W(12), W(16), W(20), W(24), desc);
+}
+
+// (pvp-bots10) The bot's name: a first name of its sex and an epithet that agrees with it ("el Desterrado" / "la
+// Desterrada"), soulslike, Spanish. At most 34 characters, so it always fits above the 560-unit health bar (20-unit font).
+inline std::string EpicName(bool male) {
+	static std::mt19937 rng {std::random_device {}()};
+	static const char* kM[] = {"Aldric", "Vael", "Orven", "Garrick", "Thorne", "Bardolf", "Caedmon", "Edrik", "Halvard", "Ivar", "Jorund", "Kael", "Leoric",
+	                           "Malric", "Norvin", "Osric", "Percival", "Ragnar", "Sigurd", "Tarvos", "Ulric", "Varric", "Wulfric", "Yorick", "Zarek", "Bram",
+	                           "Corvin", "Draven", "Eamon", "Fenrick", "Gideon", "Hrothgar", "Isembard", "Lothar", "Morcant", "Oswin", "Rodrik", "Severin",
+	                           "Torvald", "Alaric", "Benedikt", "Cassius", "Dunstan", "Galahad", "Hector"};
+	static const char* kF[] = {"Morwen", "Vaela", "Isolde", "Elspeth", "Rowena", "Brynja", "Cyrene", "Darya", "Eirlys", "Freya", "Gwendolyn", "Helewise", "Ilse",
+	                           "Jorunn", "Kaelin", "Liriel", "Maelis", "Nimue", "Oriana", "Perenelle", "Ragna", "Seraphine", "Thalia", "Ursula", "Vesna",
+	                           "Wenna", "Ysolde", "Astrid", "Brunhild", "Ceridwen", "Delphine", "Edda", "Fiora", "Gisela", "Hilde", "Idris", "Lenora",
+	                           "Mirela", "Ondine", "Sigrun", "Talia", "Aveline", "Berenice", "Selene"};
+	// {male, female}: epithets that change with the sex, and ones that do not (the same text twice)
+	static const char* kE[][2] = {
+	    {"el Desterrado", "la Desterrada"}, {"el Sin Alma", "la Sin Alma"}, {"el Maldito", "la Maldita"}, {"el Hueco", "la Hueca"},
+	    {"el Errante", "la Errante"}, {"el Perjuro", "la Perjura"}, {"el Olvidado", "la Olvidada"}, {"el Penitente", "la Penitente"},
+	    {"el Ciego", "la Ciega"}, {"el Silencioso", "la Silenciosa"}, {"el Carmesí", "la Carmesí"}, {"el Ceniciento", "la Cenicienta"},
+	    {"el Profanador", "la Profanadora"}, {"el Devorador", "la Devoradora"}, {"el Corrompido", "la Corrompida"}, {"el Juramentado", "la Juramentada"},
+	    {"el Insomne", "la Insomne"}, {"el Inmortal", "la Inmortal"}, {"el Mudo", "la Muda"}, {"el Proscrito", "la Proscrita"},
+	    {"el Sombrío", "la Sombría"}, {"el Paciente", "la Paciente"}, {"el Cazador de Almas", "la Cazadora de Almas"}, {"el Verdugo", "la Verduga"},
+	    {"de la Llama Negra", "de la Llama Negra"}, {"del Velo Tormentoso", "del Velo Tormentoso"}, {"de la Niebla", "de la Niebla"},
+	    {"de Boletaria", "de Boletaria"}, {"de Latria", "de Latria"}, {"del Abismo", "del Abismo"}, {"de la Ceniza", "de la Ceniza"},
+	    {"del Nexo Caído", "del Nexo Caído"}, {"de la Luna Pálida", "de la Luna Pálida"}, {"del Pantano", "del Pantano"},
+	    {"de las Mil Cicatrices", "de las Mil Cicatrices"}, {"del Fuego Eterno", "del Fuego Eterno"}, {"de la Torre Hendida", "de la Torre Hendida"},
+	    {", Azote de Latria", ", Azote de Latria"}, {", Azote de Boletaria", ", Azote de Boletaria"}, {", Heraldo del Antiguo", ", Heraldo del Antiguo"},
+	    {", Sangre de Reyes", ", Sangre de Reyes"}, {", Espada del Vacío", ", Espada del Vacío"}, {", Hijo de la Niebla", ", Hija de la Niebla"},
+	    {", Portador de Plaga", ", Portadora de Plaga"}, {", Caballero Negro", ", Dama Negra"}, {", Último de su Estirpe", ", Última de su Estirpe"},
+	};
+	constexpr int nm = sizeof(kM) / sizeof(kM[0]), nf = sizeof(kF) / sizeof(kF[0]), ne = sizeof(kE) / sizeof(kE[0]);
+	for (int tries = 0;; tries++) {
+		std::string n = male ? kM[rng() % nm] : kF[rng() % nf];
+		if (male && rng() % 6 == 0) n = "Sir " + n;
+		if (!male && rng() % 8 == 0) n = "Dama " + n;
+		const char* e = kE[rng() % ne][male ? 0 : 1];
+		n += (e[0] == ',' ? "" : " ");
+		n += e;
+		if (n.size() <= 34 || tries > 20) return n;
+	}
 }
 
 // The MSB as it is read: true when the bot's part was set (bytes changed in place, same size).
