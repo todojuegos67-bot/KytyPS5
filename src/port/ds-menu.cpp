@@ -6629,7 +6629,7 @@ void DrawRandomizer(float width, float height) {
 		const float mr0  = std::round(th * (on ? 0.28f : 0.34f));
 		const float lx0  = tx + Px(on ? 8 : 12) + 2.0f * mr0 + Px(on ? 6 : 10); // the text after the medal
 		const float rx   = tx + tw - Px(8);
-		float       cfs  = Px(18), labw = 0, valw = 0; // (rando-ui4) bigger text; shrinks to fit as before
+		float       cfs  = Px(20), labw = 0, valw = 0; // (rando-ui5) bigger text (was Px(18)); shrinks to fit as before
 		for (int it = 0; it < 8; it++) {
 			labw = std::max(Spaced(nullptr, cinzel, cfs, {0, 0}, 0, kLevel, 0.0f), Spaced(nullptr, cinzel, cfs, {0, 0}, 0, kWorlds, 0.0f));
 			valw = std::max(Spaced(nullptr, cinzel, cfs, {0, 0}, 0, kYes, 0.0f), Spaced(nullptr, cinzel, cfs, {0, 0}, 0, kNo, 0.0f));
@@ -6698,19 +6698,19 @@ void DrawRandomizer(float width, float height) {
 			return size;
 		};
 		const float tsp = on ? U(0.5f) : U(2.5f); // tighter letters while the sub-columns share the tile
-		const float ts  = fit("RANDOMIZER", Px(22), tsp);
-		Spaced(dl, cinzel, ts, {lx, std::round(a.y + Px(7) + (Px(22) - ts) * 0.5f)}, Ca(222, 196, 140, 0.85f + 0.15f * hot), "RANDOMIZER", tsp);
+		const float ts  = fit("RANDOMIZER", Px(24), tsp); // (rando-ui5) was Px(22)
+		Spaced(dl, cinzel, ts, {lx, std::round(a.y + Px(6) + (Px(24) - ts) * 0.5f)}, Ca(222, 196, 140, 0.85f + 0.15f * hot), "RANDOMIZER", tsp);
 		char sub[64];
 		if (on && g_saved.randomizer_seed != 0) std::snprintf(sub, sizeof(sub), I18n::T("Semilla %d"), g_saved.randomizer_seed);
 		else if (on) std::snprintf(sub, sizeof(sub), "%s", I18n::T("Semilla aleatoria"));
 		else std::snprintf(sub, sizeof(sub), "%s", I18n::T("Desactivado"));
-		float ss = fit(sub, Px(16), 0.0f);
+		float ss = fit(sub, Px(18), 0.0f); // (rando-ui5) was Px(16)
 		if (on && ss < Px(11)) { // too small: the short form
 			if (g_saved.randomizer_seed != 0) std::snprintf(sub, sizeof(sub), "#%d", g_saved.randomizer_seed);
 			else std::snprintf(sub, sizeof(sub), "%s", I18n::T("Aleatoria"));
-			ss = fit(sub, Px(16), 0.0f);
+			ss = fit(sub, Px(18), 0.0f);
 		}
-		Spaced(dl, cinzel, ss, {lx, a.y + Px(33)}, IM_COL32(236, 214, 190, 230), sub, 0.0f);
+		Spaced(dl, cinzel, ss, {lx, std::round(b.y - Px(7) - ss)}, IM_COL32(236, 214, 190, 230), sub, 0.0f);
 		if (on) { // (rando-ui3) "NIVEL: x" over "MUNDOS: y", labels light grey-gold, values bright
 			const int   d   = std::clamp(g_saved.randomizer_difficulty, 1, 3);
 			const float vx  = c1x + Px(8) + labw + Px(5);
@@ -6753,9 +6753,10 @@ void DrawContrarreloj(float width, float height) {
 	const float dt = ImGui::GetIO().DeltaTime;
 	g_crono_fold   = g_crono_open ? std::min(1.0f, g_crono_fold + dt / 0.28f) : std::max(0.0f, g_crono_fold - dt / 0.22f);
 	const float k  = 1.0f - (1.0f - g_crono_fold) * (1.0f - g_crono_fold) * (1.0f - g_crono_fold); // ease-out
-	// ---- the chevron, a small gold tab on the RANDOMIZER tile's top edge (centre)
-	const float cw = Px(46), chh = Px(20);
-	const ImVec2 c0 {std::round(tx + tw * 0.5f - cw * 0.5f), std::round(ty - chh * 0.5f)};
+	// ---- the chevron, a small gold tab above the RANDOMIZER tile (centre). (crono7) Fully outside both cards: a gap
+	// (larger than the tile's hover glow, 3 x U(2.5)) under it to RANDOMIZER and above it to the CONTRARRELOJ card.
+	const float cw = Px(46), chh = Px(20), cgap = std::max(Px(5), U(9));
+	const ImVec2 c0 {std::round(tx + tw * 0.5f - cw * 0.5f), std::round(ty - cgap - chh)};
 	ImGui::SetNextWindowPos(c0);
 	ImGui::SetNextWindowSize({cw, chh});
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
@@ -6805,7 +6806,7 @@ void DrawContrarreloj(float width, float height) {
 	const char* title = "CONTRARRELOJ";
 	const char* sub   = "20:00";
 	const char* kEstado = I18n::T("ESTADO:"), *kRecord = I18n::T("R\xC3\x89" "CORD:");
-	const char* vEstado = on ? I18n::T("ACTIVADO") : I18n::T("DESACTIVADO");
+	// (crono7) ESTADO is a round light, not a word ("DESACTIVADO" did not fit): green = on, red = off
 	char        vRecord[24];
 	if (best >= 0) std::snprintf(vRecord, sizeof(vRecord), "%d", best);
 	else std::snprintf(vRecord, sizeof(vRecord), "%s", "\xE2\x80\x94");
@@ -6813,20 +6814,22 @@ void DrawContrarreloj(float width, float height) {
 	// left x, set each frame) minus a margin. Measured at full size; too wide: every size scaled down to fit; below 60 %
 	// the medals' column is left out rather than overlap.
 	const float maxw = g_tiles_limit > 0.0f ? g_tiles_limit - Px(16) - tx : 1e9f;
-	float       sc = 1.0f, tsz = 0, tsp = 0, ssz = 0, cfs = 0, mr = 0, col2_w = 0, labw = 0, valw = 0, col3_w = 0, gap = 0, medr = 0, col4_w = 0;
+	float       thc = th, sc = 1.0f, tsz = 0, tsp = 0, ssz = 0, cfs = 0, mr = 0, col2_w = 0, labw = 0, valw = 0, col3_w = 0, gap = 0, medr = 0, col4_w = 0;
 	float       x_icon = 0, x2 = 0, sep1 = 0, x3 = 0, sep2 = 0, x4 = 0, cw_total = 0;
 	bool        medals = true;
 	char        cnt[3][12];
 	float       cntw[3] {};
 	for (int pass = 0; pass < 4; pass++) {
-		tsz = Px(22) * sc, tsp = U(0.5f) * sc, ssz = Px(16) * sc, cfs = Px(18) * sc;
-		mr     = std::round(th * 0.34f * std::max(sc, 0.7f));
+		tsz = Px(24) * sc, tsp = U(0.5f) * sc, ssz = Px(18) * sc, cfs = Px(20) * sc; // (crono7) bigger (was 22 / 16 / 18)
+		mr     = std::round(th * 0.34f * std::max(sc, 0.7f)); // (the icon keeps RANDOMIZER's size)
 		col2_w = std::max(Spaced(nullptr, cinzel, tsz, {0, 0}, 0, title, tsp), Spaced(nullptr, cinzel, ssz, {0, 0}, 0, sub, 0.0f));
 		labw   = std::max(Spaced(nullptr, cinzel, cfs, {0, 0}, 0, kEstado, 0.0f), Spaced(nullptr, cinzel, cfs, {0, 0}, 0, kRecord, 0.0f));
-		valw   = std::max(Spaced(nullptr, cinzel, cfs, {0, 0}, 0, vEstado, 0.0f), Spaced(nullptr, cinzel, cfs, {0, 0}, 0, vRecord, 0.0f));
+		valw   = std::max(std::round(cfs * 0.8f) + Px(4), Spaced(nullptr, cinzel, cfs, {0, 0}, 0, vRecord, 0.0f)); // the light + its glow
 		col3_w = labw + Px(5) * sc + valw;
-		gap    = std::max(Px(4), (th - 2.0f * cfs) / 3.0f);
-		medr   = std::round(std::min((2.0f * cfs + gap) * 0.5f * 0.62f, th * 0.26f));
+		// (crono7) the card's height: grows (never the width) so both text columns fit with their margins
+		thc    = std::max({th, 2.0f * cfs + 3.0f * Px(5), Px(6) + tsz + Px(4) + ssz + Px(7)});
+		gap    = std::max(Px(4), (thc - 2.0f * cfs) / 3.0f);
+		medr   = std::round(std::min((2.0f * cfs + gap) * 0.5f * 0.62f, thc * 0.26f));
 		col4_w = 0;
 		for (int m = 0; m < 3; m++) {
 			std::snprintf(cnt[m], sizeof(cnt[m]), "%d", n[m + 1]);
@@ -6841,16 +6844,18 @@ void DrawContrarreloj(float width, float height) {
 		else medals = false; // still too wide at 60 %: no medals column
 	}
 	if (cw_total > maxw) cw_total = std::max(maxw, Px(40)); // (the texts are clipped by the window, nothing is covered)
-	const float cy = std::round(ty - Px(14) - th * k);
+	// (crono7) the card sits above the chevron with the same gap and never comes down onto it: it fades in while it
+	// drops the last Px(8) into place (from above).
+	const float cy = std::round(c0.y - cgap - thc - (1.0f - k) * Px(8));
 	const float al = k;
 	ImGui::SetNextWindowPos({tx, cy});
-	ImGui::SetNextWindowSize({cw_total, th});
+	ImGui::SetNextWindowSize({cw_total, thc});
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
 	ImGui::Begin("##crono-tab", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove |
 	                                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing);
 	ImGui::PopStyleVar();
 	ImGui::SetCursorScreenPos({tx, cy});
-	const bool clicked = ImGui::InvisibleButton("##crono-tab-button", {cw_total, th}, ImGuiButtonFlags_EnableNav | ImGuiButtonFlags_MouseButtonLeft);
+	const bool clicked = ImGui::InvisibleButton("##crono-tab-button", {cw_total, thc}, ImGuiButtonFlags_EnableNav | ImGuiButtonFlags_MouseButtonLeft);
 	const bool hov     = ImGui::IsItemHovered();
 	if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 	const float hot = Anim::Hot(ImGui::GetItemID(), hov || ImGui::IsItemFocused() || on);
@@ -6864,7 +6869,7 @@ void DrawContrarreloj(float width, float height) {
 		std::printf("[port] contrarreloj=%d\n", on ? 0 : 1);
 	}
 	auto*        dl = ImGui::GetWindowDrawList();
-	const ImVec2 a {tx, cy}, b {tx + cw_total, cy + th};
+	const ImVec2 a {tx, cy}, b {tx + cw_total, cy + thc};
 	const float  rr = Px(6);
 	// the frame: RANDOMIZER's, exactly
 	dl->PushClipRect({0, 0}, {width, height}, false);
@@ -6874,12 +6879,12 @@ void DrawContrarreloj(float width, float height) {
 	}
 	dl->PopClipRect();
 	dl->AddRectFilled(a, b, IM_COL32(9, 9, 11, static_cast<int>(228 * al)), rr);
-	dl->AddRectFilledMultiColor({a.x + rr * 0.5f, a.y + 1}, {b.x - rr * 0.5f, a.y + th * 0.55f}, Ca(90, 60, 30, (0.30f + 0.25f * hot) * al), Ca(90, 60, 30, 0.10f * al),
+	dl->AddRectFilledMultiColor({a.x + rr * 0.5f, a.y + 1}, {b.x - rr * 0.5f, a.y + thc * 0.55f}, Ca(90, 60, 30, (0.30f + 0.25f * hot) * al), Ca(90, 60, 30, 0.10f * al),
 	                            Ca(90, 60, 30, 0.0f), Ca(90, 60, 30, 0.0f));
 	dl->AddRect(a, b, Ca(204, 176, 122, (0.45f + 0.45f * hot) * al), rr, 0, std::max(1.0f, U(1.25f)));
 	dl->AddRect({a.x + Px(3), a.y + Px(3)}, {b.x - Px(3), b.y - Px(3)}, Ca(204, 176, 122, (0.12f + 0.10f * hot) * al), Px(4), 0, 1.0f);
 	// column 1: the round icon (iron disc, gold rim, an hourglass, the soul in the middle: RANDOMIZER's medal style)
-	const ImVec2 mc {std::round(x_icon + mr), std::round(a.y + th * 0.5f)};
+	const ImVec2 mc {std::round(x_icon + mr), std::round(a.y + thc * 0.5f)};
 	dl->AddCircleFilled(mc, mr, IM_COL32(20, 19, 23, static_cast<int>(255 * al)), 32);
 	dl->AddCircle(mc, mr * 0.92f, Ca(200, 150, 70, (0.75f + 0.25f * hot) * al), 32, std::max(1.5f, U(2.4f)));
 	const float hw = mr * 0.40f, hh = mr * 0.52f;
@@ -6888,8 +6893,8 @@ void DrawContrarreloj(float width, float height) {
 	const float sand = std::fmod(tm * 0.25f, 1.0f);
 	dl->AddTriangleFilled({mc.x - hw * sand, mc.y + hh - hh * sand}, {mc.x + hw * sand, mc.y + hh - hh * sand}, {mc.x, mc.y + hh}, Ca(200, 228, 255, 0.85f * al));
 	// column 2: CONTRARRELOJ (RANDOMIZER's title) over 20:00 (its seed line)
-	Spaced(dl, cinzel, tsz, {x2, std::round(a.y + Px(7))}, Ca(222, 196, 140, (0.85f + 0.15f * hot) * al), title, tsp);
-	Spaced(dl, cinzel, ssz, {x2, a.y + Px(33)}, Ca(236, 214, 190, 0.9f * al), sub, 0.0f);
+	Spaced(dl, cinzel, tsz, {x2, std::round(a.y + Px(6))}, Ca(222, 196, 140, (0.85f + 0.15f * hot) * al), title, tsp);
+	Spaced(dl, cinzel, ssz, {x2, std::round(b.y - Px(7) - ssz)}, Ca(236, 214, 190, 0.9f * al), sub, 0.0f);
 	// separators
 	for (float sx: {sep1, sep2}) if (medals || sx == sep1) dl->AddLine({sx, a.y + Px(10)}, {sx, b.y - Px(10)}, Ca(204, 176, 122, 0.35f * al), 1.0f);
 	// column 3: ESTADO / RÉCORD as NIVEL / MUNDOS
@@ -6897,7 +6902,18 @@ void DrawContrarreloj(float width, float height) {
 		Spaced(dl, cinzel, cfs, {x3, std::round(y)}, Ca(214, 204, 180, 0.94f * al), label, 0.0f);
 		Spaced(dl, cinzel, cfs, {std::round(x3 + labw + Px(5) * sc), std::round(y)}, vcol, value, 0.0f);
 	};
-	row(a.y + gap, kEstado, vEstado, on ? Ca(150, 214, 130, al) : Ca(206, 206, 212, al));
+	{ // (crono7) ESTADO: the label, then a round light (soft glow, breathing a little): green = on, red = off
+		const float y = std::round(a.y + gap);
+		Spaced(dl, cinzel, cfs, {x3, y}, Ca(214, 204, 180, 0.94f * al), kEstado, 0.0f);
+		const float  dr = std::round(cfs * 0.3f);
+		const ImVec2 dc {std::round(x3 + labw + Px(5) * sc + Px(2) + cfs * 0.4f), std::round(y + cfs * 0.5f)};
+		const float  br = 0.85f + 0.15f * std::sin(tm * 2.4f);
+		const int    r = on ? 70 : 235, g = on ? 220 : 50, bl = on ? 90 : 45;
+		for (int q = 3; q >= 1; q--) dl->AddCircleFilled(dc, dr * (1.0f + 0.22f * q), IM_COL32(r, g, bl, static_cast<int>(28.0f * br * al)), 32);
+		dl->AddCircleFilled(dc, dr, IM_COL32(r, g, bl, static_cast<int>(255 * al)), 32);
+		dl->AddCircleFilled({dc.x - dr * 0.3f, dc.y - dr * 0.3f}, dr * 0.3f, IM_COL32(255, 255, 255, static_cast<int>(110 * al)), 16);
+		dl->AddCircle(dc, dr, IM_COL32(0, 0, 0, static_cast<int>(140 * al)), 32, 1.0f);
+	}
 	row(a.y + gap * 2 + cfs, kRecord, vRecord, Ca(246, 222, 160, al));
 	// column 4: bronze, silver, gold — true metal colours (top -> bottom), a darker rim; at 0: 35 % saturation, 60 % opacity
 	static const ImVec4 kTop[3] = {{0xB0 / 255.f, 0x70 / 255.f, 0x3A / 255.f, 1}, {0xE0 / 255.f, 0xE3 / 255.f, 0xE8 / 255.f, 1}, {0xF5 / 255.f, 0xCF / 255.f, 0x5A / 255.f, 1}};
@@ -6910,7 +6926,7 @@ void DrawContrarreloj(float width, float height) {
 	float x = x4;
 	for (int m = 0; m < (medals ? 3 : 0); m++) {
 		const bool   won = n[m + 1] > 0;
-		const ImVec2 c {std::round(x + medr), std::round(a.y + th * 0.42f)};
+		const ImVec2 c {std::round(x + medr), std::round(a.y + thc * 0.42f)};
 		// the ribbon (two short tails under the medal, inside the card)
 		const ImU32 rib = won ? (m == 2 ? IM_COL32(150, 26, 26, 255) : m == 1 ? IM_COL32(40, 64, 130, 255) : IM_COL32(40, 96, 52, 255)) : IM_COL32(80, 80, 86, 150);
 		for (int sgn = -1; sgn <= 1; sgn += 2)
