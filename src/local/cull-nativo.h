@@ -118,12 +118,14 @@ inline std::atomic<uint32_t> g_volcados {0};
 inline int64_t AhoraNs() noexcept {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-inline std::atomic<uint64_t> g_calc_ns[3] {}; // (paso 3t) en Calcular: planos (lote), HiZ en la CPU (Ocluido), resto
+inline std::atomic<uint64_t> g_calc_ns[4] {}; // [2] lectura de trozos, [3] lecturas de estado del LOD (paso 3u)
+ // (paso 3t) en Calcular: planos (lote), HiZ en la CPU (Ocluido), resto
 inline std::atomic<uint64_t> g_est_viejo {0}, g_inst_dudosas {0}, g_bits_ajenos {0}, g_ev_fallo[4] {}; // (paso 3k / 3m)
 inline thread_local bool     t_comparable = false; // (paso 3o) calculo de la muestra (se compara): hash de los trozos
 inline thread_local int64_t  t_ev_ahora = 0; inline thread_local uint64_t t_ev_key = ~0ull; inline thread_local const void* t_ev_b = nullptr; // (paso 3o) cache de EstVale por calculo
 inline thread_local bool     t_verif_calc = false; // (paso 3n) calculo de un DCB de verificacion: guardar trozos para el volcado
-inline thread_local bool     t_tibio = false, t_frontera = false; // (hilo aparte: el estado del LOD leido estaba tibio / en frontera)
+inline thread_local bool     t_tibio = false, t_frontera = false;
+inline thread_local bool     t_reciente = false; // (paso 3u) estado joven o con un cambio de LOD reciente: la GPU puede ir por detras // (hilo aparte: el estado del LOD leido estaba tibio / en frontera)
 // (paso 3j) FNV-1a de 64 bits.
 inline uint64_t HashBytes(const void* d, uint64_t n) noexcept {
 	const auto* b = static_cast<const uint8_t*>(d);
@@ -699,7 +701,12 @@ template <typename Leer, typename Crudo>
 	thread_local std::vector<uint32_t> td;
 	const uint64_t n_leer = std::min<uint64_t>(trozos, tro.Records());
 	td.assign(n_leer * tro.Stride() / 4u, 0);
-	if (n_leer != 0 && !leer_k(RTrozos, tro.Base(), td.data(), n_leer * tro.Stride())) return Rech(RTrozos, MTroLeer);
+	{
+		const int64_t tlt = AhoraNs();
+		const bool    okt = n_leer == 0 || leer_k(RTrozos, tro.Base(), td.data(), n_leer * tro.Stride());
+		g_calc_ns[2].fetch_add(static_cast<uint64_t>(AhoraNs() - tlt), std::memory_order_relaxed);
+		if (!okt) return Rech(RTrozos, MTroLeer);
+	}
 	const uint32_t sw = tro.Stride() / 4u;
 	if ((t_verif_calc && td.size() * 4u <= (8u << 20u)) || (g_volcados.load(std::memory_order_relaxed) < kVolcados && td.size() * 4u <= 262144u)) {
 		r->trozos = td;
@@ -724,7 +731,7 @@ template <typename Leer, typename Crudo>
 		r->frontera.assign(uint64_t {grupos} * 32u, 0);
 		if (g_volcados.load(std::memory_order_relaxed) < kVolcados) r->det.assign(uint64_t {grupos} * 128u, 0.0f);
 	}
-	bool     fr      = false;
+	bool     fr      = false, recien = false;
 	uint64_t ult_idx = ~uint64_t {0};
 	const HizCpu* hz = superconjunto ? nullptr : HizCpuUsable(); // (hiz-cpu)
 	thread_local MatsCopia mc; // (hiz-cpu 3) las matrices de ESTE objeto desde el fotograma de la copia
@@ -775,10 +782,14 @@ template <typename Leer, typename Crudo>
 		}
 		if (ii != ult_idx) {
 			t_frontera = false;
+			t_reciente = false;
+			const int64_t tle = AhoraNs();
 			if (!Dword(lod, ii, 0, &l0, leer_lod) || !Dword(lod, ii, 4, &l1, leer_lod)) return Rech(RLod, MLodLeer);
 			if (!Dword(inst, ii, 24, &fundido, leer_inst) || !Dword(inst, ii, cb[3] << 2u, &valor, leer_inst)) return Rech(RInst, MInstLeer);
+			g_calc_ns[3].fetch_add(static_cast<uint64_t>(AhoraNs() - tle), std::memory_order_relaxed);
 			ult_idx = ii;
 			fr      = t_frontera;
+			recien  = t_reciente;
 		}
 		if (!r->frontera.empty()) r->frontera[i] = fr ? 1 : 0;
 		if (!r->det.empty()) {
@@ -790,9 +801,12 @@ template <typename Leer, typename Crudo>
 		// (paso 3k) Instancia dudosa (fundido en curso, par actual != anterior o cerca de un umbral): superconjunto por
 		// instancia, visibles los trozos de los dos LOD del par (y los vecinos del actual si esta en la frontera), en todas
 		// las salidas que cualquiera de los dos estados de fundido daria. SOBRAN si; FALTAN no.
-		const bool dudosa = fund || l0 != l1 || fr;
+		// (paso 3u) Tambien dudosa si su estado es joven o cambio de LOD hace poco (log 20261204-025208: FALTA REAL de
+		// verificacion con la CPU estable en LOD 5 / 3 y la GPU dibujando el 4: la GPU aun en el fundido). Vecinos +-1.
+		const bool cerca  = fr || recien;
+		const bool dudosa = fund || l0 != l1 || cerca;
 		const bool lod_ok = (fund && s34) || F(l0) == v16 ||
-		                    (dudosa && (s34 || (fr && std::fabs(F(l0) - v16) <= 1.0f) || (fr && std::fabs(F(l1) - v16) <= 1.0f)));
+		                    (dudosa && (s34 || (cerca && std::fabs(F(l0) - v16) <= 1.0f) || (cerca && std::fabs(F(l1) - v16) <= 1.0f)));
 		if (!lod_ok) {
 			r->motivo[i] = 4;
 			continue;
@@ -965,6 +979,7 @@ struct Est {
 	float    pos[4] {}; // (paso 3n) centro y radio de la instancia con que se calculo su LOD (A +48)
 	uint64_t bloque = 0; // (paso 3k) registro (s8) del bloque duenno: una entrada del mapa solo vale si ese bloque la sigue cubriendo
 	uint32_t edad = 0, frontera = 0xffffffffu, ventana = 120;
+	uint32_t cambio = 0xffffffffu; // (paso 3u) edad del ultimo cambio de LOD (incluido el primero)
 };
 struct Mapa {
 	std::vector<uint64_t> k;
@@ -1214,6 +1229,7 @@ inline bool TomarEstado(uint64_t at, void* out, uint64_t n) {
 			std::memcpy(out, reinterpret_cast<const uint8_t*>(e.rec) + o, n);
 			if (e.edad < std::max(kTibio, e.ventana)) t_tibio = true;
 			if (e.frontera != 0xffffffffu && e.edad - e.frontera < e.ventana) t_frontera = true;
+			if (e.edad < std::max(kTibio, e.ventana) + 8u || (e.cambio != 0xffffffffu && e.edad - e.cambio < 2u * e.ventana + 8u)) t_reciente = true;
 			return true;
 		}
 	for (uint64_t o = 0; o + n <= 8u; o += 4u)
@@ -1226,6 +1242,7 @@ inline bool TomarEstado(uint64_t at, void* out, uint64_t n) {
 			std::memcpy(out, reinterpret_cast<const uint8_t*>(e.par) + o, n);
 			if (e.edad < std::max(kTibio, e.ventana)) t_tibio = true;
 			if (e.frontera != 0xffffffffu && e.edad - e.frontera < e.ventana) t_frontera = true;
+			if (e.edad < std::max(kTibio, e.ventana) + 8u || (e.cambio != 0xffffffffu && e.edad - e.cambio < 2u * e.ventana + 8u)) t_reciente = true;
 			return true;
 		}
 	return false;
@@ -1366,6 +1383,7 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 			const float cur  = nuevo ? -1.0f : F(e.par[0]);
 			const float fade = nuevo ? 1.0f : F(e.rec[6]);
 			if (cur != lodf) {
+				e.cambio = e.edad;
 				if (cur != -1.0f) {
 					e.par[0] = U(lodf);
 					e.par[1] = U(cur);
@@ -2974,9 +2992,11 @@ inline void InformeAb(double fot_total) {
 		const uint64_t n0 = x(g_nat.grupo_n[0]), nr = x(g_nat.grupo_n[1]);
 		const uint64_t c0 = x(g_nat.grupo_ns[0]), c1 = x(g_nat.grupo_ns[1]), c2 = x(g_nat.grupo_ns[2]);
 		std::printf("[cull-nativo-ab] grupo de hilos (%u hilos) por partes: copias %.2f ms (A de cascada reutilizada %llu veces), calculo principal "
-		            "%.2f ms (%llu, %.3f ms cada uno; dentro: planos %.2f ms con %s, HiZ en la CPU %.2f ms), calculo cascadas %.2f ms\n",
+		            "%.2f ms (%llu, %.3f ms cada uno; dentro: lectura de trozos %.2f ms, planos %.2f ms con %s, estado del LOD %.2f ms, HiZ en la CPU "
+		            "%.2f ms), calculo cascadas %.2f ms\n",
 		            g_nat.n_hilos, c0 / 1e6, static_cast<unsigned long long>(nr), c1 / 1e6, static_cast<unsigned long long>(n0),
-		            n0 ? c1 / 1e6 / static_cast<double>(n0) : 0.0, x(g_calc_ns[0]) / 1e6, CpuAvx2() ? "AVX2" : "escalar", x(g_calc_ns[1]) / 1e6,
+		            n0 ? c1 / 1e6 / static_cast<double>(n0) : 0.0, x(g_calc_ns[2]) / 1e6, x(g_calc_ns[0]) / 1e6, CpuAvx2() ? "AVX2" : "escalar",
+		            x(g_calc_ns[3]) / 1e6, x(g_calc_ns[1]) / 1e6,
 		            c2 / 1e6);
 	}
 	std::printf("[cull-nativo-ab] 5 s (%.0f fot): nativos %llu (grupo de hilos %.2f ms en total; espera en la etiqueta %.2f ms, la mayor %.2f ms; "
