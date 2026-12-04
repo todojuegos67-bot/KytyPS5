@@ -87,18 +87,28 @@ void Start() {
 	for (int i = 0; i < static_cast<int>(sizeof(PvpBots::kSpecs) / sizeof(PvpBots::kSpecs[0])); i++)
 		if (Reachable(PvpBots::kSpecs[i])) g_route.push_back(i);
 	g_n = 0, g_next = false, g_active = true;
-	// where the player stands, if it is one of them; else the first
-	const PvpBots::Spec* here = Pvp::BotSpec();
+	// (cadena2) a random world first (any of them, from anywhere), then the others in a random order without repeating
+	std::mt19937 rng {std::random_device {}()};
+	std::shuffle(g_route.begin(), g_route.end(), rng);
 	g_route_i = 0;
-	for (size_t k = 0; k < g_route.size(); k++)
-		if (here == &PvpBots::kSpecs[g_route[k]]) g_route_i = static_cast<int>(k);
-	std::printf("[cadena] CADENA DE BOTS empieza: %zu mundos con bot (", g_route.size());
+	std::printf("[cadena] BOT ALEATORIO empieza: %zu mundos con bot, orden:", g_route.size());
 	for (int r: g_route) std::printf(" %s", PvpBots::kSpecs[r].world);
-	std::printf(" )%s\n", g_route.size() < 2 ? " — sin la Falange muerta solo hay Boletaria 1-1" : "");
+	std::printf("%s\n", g_route.size() < 2 ? " (sin la Falange muerta solo hay Boletaria 1-1)" : "");
 	std::fflush(stdout);
-	if (here == nullptr) std::thread(Travel, g_route[static_cast<size_t>(g_route_i)]).detach();
+	if (!g_route.empty()) std::thread(Travel, g_route[0]).detach();
 }
 
+// (cadena2) Log 20261204-033221-877: "Fatal: abort" right after "ha caido": OnBotDead was called from Pvp::Draw, which
+// holds Pvp::m, and it locked Pvp::m again (std::mutex relocked by the same thread: std::system_error, abort). Now the
+// death is only noted there (no lock) and handled here, in Tick.
+std::mutex  g_dead_m;
+std::string g_dead_name;
+bool        g_dead = false;
+void QueueBotDead(const std::string& name) {
+	std::lock_guard lock(g_dead_m);
+	g_dead      = true;
+	g_dead_name = name;
+}
 void OnBotDead(const std::string& name) {
 	if (!g_active.load()) return;
 	std::lock_guard lock(m);
@@ -133,6 +143,15 @@ void OnBotDead(const std::string& name) {
 }
 
 void Tick() {
+	{
+		std::string dn;
+		bool        d = false;
+		{
+			std::lock_guard lock(g_dead_m);
+			d = g_dead, dn = g_dead_name, g_dead = false;
+		}
+		if (d) OnBotDead(dn);
+	}
 	if (!g_active.load()) return;
 	{
 		std::lock_guard pl(Pvp::m);
@@ -154,6 +173,12 @@ void Tick() {
 		g_next = false;
 		if (!g_route.empty()) {
 			g_route_i = (g_route_i + 1) % static_cast<int>(g_route.size());
+			if (g_route_i == 0 && g_route.size() > 2) { // a new random round, not starting where the last one ended
+				const int last = g_route.back();
+				std::mt19937 rng {std::random_device {}()};
+				do std::shuffle(g_route.begin(), g_route.end(), rng);
+				while (g_route.front() == last);
+			}
 			std::thread(Travel, g_route[static_cast<size_t>(g_route_i)]).detach();
 		}
 	}
@@ -219,7 +244,7 @@ void Draw(float width, float height) {
 			static float open = 0.0f;
 			open              = want < 0.5f ? std::min(1.0f, open + ImGui::GetIO().DeltaTime / 1.6f) : 0.0f;
 			DsNiebla::Wall(dl, width, height, unit, g_fog, open, tm);
-			const std::string head = SoulsUi::Caps(g_fog_text), title = SoulsUi::Caps(I18n::T("Cadena de bots"));
+			const std::string head = SoulsUi::Caps(g_fog_text), title = SoulsUi::Caps(I18n::T("Bot aleatorio"));
 			DsNiebla::Title(dl, SoulsUi::TitleFor(head), SoulsUi::TitleFor(title), width, std::round(height * 0.45f), unit, g_fog * (1.0f - open), tm,
 			                std::chrono::duration<float>(now - g_fog_at).count(), head, title, SoulsUi::Script(head) == 0);
 		}
@@ -229,7 +254,7 @@ void Draw(float width, float height) {
 	const float  w = std::round(300 * unit), h = std::round(112 * unit);
 	const ImVec2 p0 {width - 40 * unit - w, 36 * unit}, p1 {p0.x + w, p0.y + h};
 	SoulsUi::Panel(dl, p0, p1, unit * 0.7f, 0.9f, tm);
-	const std::string hd = SoulsUi::Caps(I18n::T("Cadena de bots"));
+	const std::string hd = SoulsUi::Caps(I18n::T("Bot aleatorio"));
 	SoulsUi::Heading(dl, SoulsUi::TitleFor(hd), std::round(16 * unit), {p0.x + 14 * unit, p0.y + 10 * unit}, hd, 1.0f, std::round(16 * unit * 0.1f));
 	const float glow = std::exp(-std::chrono::duration<float>(now - g_win_at).count() * 1.2f);
 	Pvp::Glow(dl, f, std::round(19 * unit), {p0.x + 14 * unit, p0.y + 36 * unit},
@@ -245,7 +270,7 @@ void Draw(float width, float height) {
 		const float  cw = std::round(640 * unit), ch = std::round(190 * unit);
 		const ImVec2 c0 {std::round(width * 0.5f - cw * 0.5f), std::round(height * 0.42f - ch * 0.5f)}, c1 {c0.x + cw, c0.y + ch};
 		SoulsUi::Panel(dl, c0, c1, unit, a, tm, since);
-		const std::string q  = SoulsUi::Caps(I18n::T("¿Abandonar la cadena?"));
+		const std::string q  = SoulsUi::Caps(I18n::T("¿Abandonar el bot aleatorio?"));
 		ImFont*           qf = SoulsUi::TitleFor(q);
 		const float       qs = std::round(26 * unit), qtr = std::round(qs * 0.08f);
 		const float       qw = SoulsUi::Heading(nullptr, qf, qs, {0, 0}, q, 1, qtr);

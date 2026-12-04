@@ -1667,8 +1667,9 @@ void Draw(float width, float height) {
 		if (pvp_tab) { // (pvp1)
 			add_help(I18n::T("Sala PVP: el anfitrión contra todos, hasta 6 jugadores, escenario al azar. Ronda de 5 minutos: gana quien más bajas haga."), bs * 0.8f, dim);
 			add_help(I18n::T("Premio del ganador: 200 almas y un objeto que se multiplica x2 con cada baja (máximo x16)."), bs * 0.8f, gold);
+			add_help(I18n::T("Bot aleatorio: un fantasma negro en un mundo al azar; cada victoria da más almas y un objeto mejor, y te lleva a otro. F6 abandona."), bs * 0.8f, dim);
 		}
-		add_help(pvp_tab ? I18n::T("Intro / Cruz (A): crear una sala o pedir entrar · Izquierda / Derecha, L1 / R1: pestaña") : g_mode.load() == 1 ? I18n::T("Intro / Cruz (A): desafiar a duelo · Izquierda / Derecha, L1 / R1: pestaña")
+		add_help(pvp_tab ? I18n::T("Intro / Cruz (A): crear sala, bot aleatorio o pedir entrar · Izquierda / Derecha, L1 / R1: pestaña") : g_mode.load() == 1 ? I18n::T("Intro / Cruz (A): desafiar a duelo · Izquierda / Derecha, L1 / R1: pestaña")
 		                            : I18n::T("Intro / Cruz (A): invitar · Izquierda / Derecha, L1 / R1: pestaña"), bs * 0.82f, gold);
 		add_help(I18n::T("Teclado: Arriba / Abajo elegir · Intro aceptar · Esc / F3 cerrar"), bs * 0.8f, dim);
 		add_help(I18n::T("Mando: START + Cruz (A) abrir / cerrar · Cruz (A) aceptar · Círculo (B) cerrar"), bs * 0.8f, dim);
@@ -1764,8 +1765,17 @@ void Draw(float width, float height) {
 			for (int g = 3; g >= 1; g--) dl->AddCircleFilled(c, 4.0f * unit * (0.8f + 0.5f * g), DsStyle::C(hue, a * 0.05f * (0.7f + 0.3f * DsStyle::Breath(tm, 2.0f, k * 1.3f))), 16);
 			dl->AddLine({c.x - 6 * unit, c.y + 6 * unit}, {c.x + 6 * unit, c.y - 6 * unit}, DsStyle::C(hue, a), 2 * unit);
 			dl->AddLine({c.x - 6 * unit, c.y - 6 * unit}, {c.x + 6 * unit, c.y + 6 * unit}, DsStyle::C(hue, a), 2 * unit);
-			const std::string t = Pvp::RowText(k);
-			SoulsUi::Ink(dl, SoulsUi::TextFor(t), bs, {p0.x + pad + 26 * unit, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), t);
+			std::string t  = Pvp::RowText(k);
+			ImFont*     tf = SoulsUi::TextFor(t);
+			const float aw = p1.x - pad - (p0.x + pad + 26 * unit); // (cadena2) the row always fits: smaller, then cut with "..."
+			float       ts = bs;
+			while (ts > bs * 0.75f && tf->CalcTextSizeA(ts, FLT_MAX, 0, t.c_str()).x > aw) ts -= 1.0f;
+			while (t.size() > 4 && tf->CalcTextSizeA(ts, FLT_MAX, 0, (t + "...").c_str()).x > aw) {
+				t.pop_back();
+				while (!t.empty() && (static_cast<unsigned char>(t.back()) & 0xC0) == 0x80) t.pop_back(); // whole UTF-8 characters
+			}
+			if (t != Pvp::RowText(k)) t += "...";
+			SoulsUi::Ink(dl, tf, ts, {p0.x + pad + 26 * unit, y + (bs - ts) * 0.5f}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), t);
 			y += row;
 			continue;
 		}
