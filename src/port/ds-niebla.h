@@ -309,6 +309,21 @@ inline void Vortex(ImDrawList* dl, float H, const Shape& sh, float tm, float k, 
 		}
 }
 
+// (brniebla4) Curl flow: the curl of a stream function made of a few travelling sine waves (analytic: no texture, no
+// state), so the displacement is divergence-free (it swirls, it never bunches up or tears) and bounded (no stretch builds
+// up over time). Returns the displacement at (x, y) in screen units of `scale`, animated by tm.
+inline ImVec2 Curl(float x, float y, float tm, float scale) {
+	static constexpr float K[4][5] = { // kx, ky, speed, phase, amplitude
+	    {1.3f, 0.9f, 0.23f, 0.0f, 1.00f}, {-0.8f, 1.7f, 0.17f, 1.9f, 0.70f}, {2.3f, -1.4f, 0.31f, 4.1f, 0.40f}, {-2.9f, -2.2f, 0.27f, 2.7f, 0.25f}};
+	float dx = 0, dy = 0;
+	for (const auto& k: K) {
+		const float c = std::cos(k[0] * x / scale + k[1] * y / scale + k[2] * tm + k[3]) * k[4];
+		dx += c * k[1]; // d psi / dy
+		dy -= c * k[0]; // -d psi / dx
+	}
+	return {dx, dy};
+}
+
 // The fog, full screen. a: 0..1 (shown), open: 0..1 (opening from the centre on the way out), tm: seconds.
 inline void Wall(ImDrawList* dl, float W, float H, float unit, float a, float open, float tm) {
 	const float pull = a * (1.0f - Smooth(0.0f, 0.6f, open)); // (bossrush-niebla3) the vortex and the rays: while loading, gone as it opens
@@ -333,6 +348,33 @@ inline void Wall(ImDrawList* dl, float W, float H, float unit, float a, float op
 		// 2. the swirl: the field over the whole screen, turning slowly around the middle (two layers, opposite ways),
 		// twisted more towards the centre (a vortex), breathing in scale
 		const float hd = std::sqrt(W * W + H * H) * 0.5f;
+		// (brniebla4) volume: the billows' shaded undersides, the same field a little lower-right in cold grey under the
+		// white swirl (the light comes from the gate, up-centre), and a third layer advected by the curl flow (billowing)
+		{
+			const float ang = tm * 0.045f, zm = 0.92f + 0.03f * std::sin(tm * 0.21f), tw = 0.9f + 0.25f * std::sin(tm * 0.13f);
+			Mesh(dl, grid_x, grid_y,
+			     [&](float x, float y, float, float) {
+				     const float dx = (x - sh.cx) / hd, dy = (y - sh.cy) / hd;
+				     const float r  = std::sqrt(dx * dx + dy * dy);
+				     const float an = ang + tw * (1.0f - r) * (1.0f - r);
+				     const float cs = std::cos(an), sn = std::sin(an);
+				     return ImVec2 {0.5f + (dx * cs - dy * sn) * 0.48f * zm - 0.012f, 0.5f + (dx * sn + dy * cs) * 0.48f * zm - 0.018f};
+			     },
+			     [&](float x, float y) { return Rgba(Rgb {112, 122, 150}, sh.At(x, y) * 0.30f * in); });
+		}
+		{
+			const auto  fx = Steps(0, W, 32), fy = Steps(0, H, 18);
+			const float sc = H * 0.55f;
+			Mesh(dl, fx, fy,
+			     [&](float x, float y, float, float) {
+				     const ImVec2 d = Curl(x, y, tm, sc);
+				     return ImVec2 {0.5f + (x - sh.cx) / (W * 1.9f) + d.x * 0.035f + tm * 0.004f, 0.5f + (y - sh.cy) / (W * 1.9f) + d.y * 0.035f};
+			     },
+			     [&](float x, float y) {
+				     const ImVec2 d = Curl(x, y, tm + 1.7f, sc); // (brighter where it rises)
+				     return Rgba(Rgb {255, 255, 255}, sh.At(x, y) * (0.20f + 0.10f * std::clamp(-d.y, -1.0f, 1.0f)) * in);
+			     });
+		}
 		for (int L = 0; L < 2; L++) {
 			const float dir = L == 0 ? 1.0f : -1.0f;
 			const float ang = dir * tm * (L == 0 ? 0.045f : 0.032f) + L * 2.1f;
@@ -359,6 +401,12 @@ inline void Wall(ImDrawList* dl, float W, float H, float unit, float a, float op
 		dl->PopTexture();
 		// the tunnel's light: a white heart the vortex flows into, breathing
 		VeilGlow(dl, {sh.cx, sh.cy}, H * 0.50f, H * 0.36f, pull * (0.62f + 0.18f * DsStyle::Breath(tm, 1.3f)));
+		// (brniebla4) soft light drifting through the fog: three wide pools wandering slowly, breathing out of phase
+		for (int i = 0; i < 3; i++) {
+			const float fi = static_cast<float>(i);
+			const ImVec2 c {sh.cx + W * 0.30f * std::sin(tm * (0.07f + 0.02f * fi) + fi * 2.1f), sh.cy + H * 0.22f * std::sin(tm * (0.05f + 0.015f * fi) + fi * 1.3f)};
+			VeilGlow(dl, c, H * (0.38f + 0.08f * fi), H * (0.24f + 0.05f * fi), a * (1.0f - Smooth(0.0f, 0.7f, open)) * 0.16f * DsStyle::Breath(tm, 0.35f + 0.1f * fi, fi * 2.4f) * sh.At(c.x, c.y) / std::max(0.001f, sh.alpha));
+		}
 		dl->PushTexture(tex->GetTexRef());
 		// 3. the drift: finer veils crossing sideways (tiled, the cells split at the tile borders), three depths (parallax:
 		// the nearer, the larger and faster)
@@ -394,6 +442,45 @@ inline void Wall(ImDrawList* dl, float W, float H, float unit, float a, float op
 		dl->AddRectFilledMultiColor({W - ex, 0}, {W, H}, z, d, d, z);
 		dl->AddRectFilledMultiColor({0, 0}, {W, ey}, d, d, z, z);
 		dl->AddRectFilledMultiColor({0, H - ey}, {W, H}, z, z, d, d);
+	}
+	// (brniebla4) the opening's rim: as the fog opens from the centre, a soft ring of light runs along its edge (the
+	// fog lit from the arena behind it), fading as it reaches the screen's edge
+	if (open > 0.01f && open < 0.99f) {
+		const float edge = open * 1.9f - 0.28f; // (Shape: the hole's soft edge from edge-0.55 to edge)
+		const float k    = a * Smooth(0.0f, 0.12f, open) * (1.0f - Smooth(0.55f, 0.95f, open));
+		const ImVec2 uv  = dl->_Data->TexUvWhitePixel;
+		constexpr int S  = 72;
+		const float  rx = W * 0.5f / std::sqrt(0.8f), ry = H * 0.5f / std::sqrt(1.2f);
+		const float  w  = 0.16f;
+		dl->PrimReserve(S * 12, S * 3);
+		const ImDrawIdx b = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+		for (int i = 0; i < S; i++) {
+			const float an = static_cast<float>(i) * 6.2831853f / S;
+			const float wob = 1.0f + 0.03f * std::sin(an * 5.0f + tm * 1.3f) + 0.02f * std::sin(an * 9.0f - tm * 0.9f);
+			for (int j = 0; j < 3; j++) {
+				const float r = std::max(0.0f, (edge + (static_cast<float>(j) - 1.0f) * w) * wob);
+				dl->PrimWriteVtx({sh.cx + std::cos(an) * rx * r, sh.cy + std::sin(an) * ry * r}, uv, C({255, 248, 228}, j == 1 ? k * 0.80f : 0.0f));
+			}
+		}
+		const auto V = [&](int i, int j) { return static_cast<ImDrawIdx>(b + (i % S) * 3 + j); };
+		for (int i = 0; i < S; i++)
+			for (int j = 0; j < 2; j++) {
+				dl->PrimWriteIdx(V(i, j)), dl->PrimWriteIdx(V(i + 1, j)), dl->PrimWriteIdx(V(i + 1, j + 1));
+				dl->PrimWriteIdx(V(i, j)), dl->PrimWriteIdx(V(i + 1, j + 1)), dl->PrimWriteIdx(V(i, j + 1));
+			}
+	}
+	// (brniebla4) fine dust in three depths (parallax: the nearer, larger, faster, softer), drifting with the curl flow
+	for (int i = 0; i < 90; i++) {
+		const int   d  = i % 3;
+		const float sp = (0.006f + 0.010f * DsStyle::Hash(i * 5 + 3)) * (1.0f + d);
+		const float x0 = W * DsStyle::Hash(i * 5 + 1), y0 = H * DsStyle::Hash(i * 5 + 2);
+		const ImVec2 f = Curl(x0, y0, tm * 0.5f, H * 0.4f);
+		const float x  = std::fmod(x0 + tm * sp * W * 0.4f + f.x * 30.0f * unit * (1 + d) + W * 4.0f, W);
+		const float y  = std::fmod(y0 - tm * sp * H * 0.6f + f.y * 30.0f * unit * (1 + d) + H * 4.0f, H);
+		const float k  = sh.At(x, y) * (0.35f + 0.25f * d) * DsStyle::Breath(tm, 0.8f + DsStyle::Hash(i * 5 + 4), static_cast<float>(i));
+		const float r  = (0.6f + 0.6f * static_cast<float>(d)) * unit;
+		if (d == 2) dl->AddCircleFilled({x, y}, r * 3.0f, C({255, 255, 255}, k * 0.12f), 8);
+		dl->AddCircleFilled({x, y}, r, C({255, 255, 255}, k * 0.8f), 6);
 	}
 	// 5. pale soul motes drifting up through it
 	for (int i = 0; i < 46; i++) {
