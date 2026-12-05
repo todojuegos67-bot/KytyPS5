@@ -106,11 +106,17 @@ void Start() {
 	PvpBots::g_run = true; // (pvp-bots14) the game data edits / hooks only from here (the travel below reloads the map)
 	PvpBots::g_level = 0; // (pvp-bots10) the first bot as it is
 	// (cadena2) a random world first (any of them, from anywhere), then the others in a random order without repeating
-	std::mt19937 rng {std::random_device {}()};
+	// (pvp-bots16) seeded with random_device + clock + counter (PvpBots::Reseed): MinGW's random_device alone can give
+	// the same numbers every run, which gave the same first world (and bot) each time.
+	const uint64_t seed = PvpBots::Reseed();
+	auto&          rng  = PvpBots::Rng();
 	for (int t = 0; t < 200; t++) {
 		std::shuffle(g_route.begin(), g_route.end(), rng);
 		if (!SameMapNext(g_route)) break;
 	}
+	std::printf("[pvp-bot] semilla de la partida %016llx, orden de escenarios:", static_cast<unsigned long long>(seed));
+	for (int r: g_route) std::printf(" %s", PvpBots::kSpecs[r].world);
+	std::printf("\n");
 	g_route_i = 0;
 	std::printf("[cadena] BOT ALEATORIO empieza: %zu mundos con bot, orden:", g_route.size());
 	for (int r: g_route) std::printf(" %s", PvpBots::kSpecs[r].world);
@@ -247,11 +253,15 @@ void Tick() {
 			g_route_i = (g_route_i + 1) % static_cast<int>(g_route.size());
 			if (g_route_i == 0 && g_route.size() > 2) { // a new random round, not starting where the last one ended
 				const int last = g_route.back();
-				std::mt19937 rng {std::random_device {}()};
+				const uint64_t seed = PvpBots::Reseed(); // (pvp-bots16)
+				auto&          rng  = PvpBots::Rng();
 				for (int t = 0; t < 200; t++) {
 					std::shuffle(g_route.begin(), g_route.end(), rng);
 					if (g_route.front() != last && std::strcmp(PvpBots::kSpecs[g_route.front()].map, PvpBots::kSpecs[last].map) != 0 && !SameMapNext(g_route)) break;
 				}
+				std::printf("[pvp-bot] nueva ronda, semilla %016llx, orden de escenarios:", static_cast<unsigned long long>(seed));
+				for (int r: g_route) std::printf(" %s", PvpBots::kSpecs[r].world);
+				std::printf("\n");
 			}
 			std::thread(Travel, g_route[static_cast<size_t>(g_route_i)]).detach();
 		}

@@ -224,10 +224,12 @@ inline void DressBot(int32_t row_id, const char* who) {
 		return;
 	}
 	const uint64_t row = Row(ci, row_id);
+	static int last_cls = 0;
 	if (used.size() >= 10) used.clear();
 	int cls = 0;
 	do cls = 1000 + static_cast<int>(rng() % 10);
-	while (std::find(used.begin(), used.end(), cls) != used.end());
+	while (std::find(used.begin(), used.end(), cls) != used.end() || cls == last_cls); // (pvp-bots16) never the last bot's class
+	last_cls = cls;
 	used.push_back(cls);
 	const uint64_t src = Row(ci, cls);
 	if (row == 0 || src == 0) {
@@ -258,6 +260,22 @@ inline void DressBot(int32_t row_id, const char* who) {
 		if (const uint64_t a = Row(ci, o); a != 0) {
 			const int32_t l = *reinterpret_cast<const int32_t*>(a + 68);
 			if (l > 0 && !(l >= 90000 && l < 91000)) W(68) = l;
+		}
+	}
+	// (pvp-bots16) a melee bot's right-hand weapon from any melee class (not a catalyst/talisman), so the 1-1 bot is not
+	// always the axe woman: weapon, armour, shield, class and sex are all drawn per bot.
+	auto IsCat = [](int32_t w) { return w >= 90000 && w < 91000; };
+	int  weapon_from = cls;
+	if (!IsCat(W(60)) && !IsCat(W(68))) {
+		for (int t = 0; t < 10; t++) {
+			const int o = 1000 + static_cast<int>(rng() % 10);
+			if (const uint64_t a = Row(ci, o); a != 0) {
+				const int32_t r = *reinterpret_cast<const int32_t*>(a + 60), l = *reinterpret_cast<const int32_t*>(a + 68);
+				if (r > 0 && !IsCat(r) && !IsCat(l)) {
+					W(60) = r, weapon_from = o;
+					break;
+				}
+			}
 		}
 	}
 	// the catalyst / talisman of the class (weapons 90000..90999), if any
@@ -300,8 +318,15 @@ inline void DressBot(int32_t row_id, const char* who) {
 		W(180) = kThrow[rng() % 3], W(184) = 10;
 	}
 	W(264) = think;
-	*reinterpret_cast<uint8_t*>(row + 270) = og.sex; // its voice's sex (see above)
-	g_sex = og.sex;
+	// (pvp-bots16) the sex drawn per bot (CharaInit +0x10e, read by FUN_00447a20 into chr +0xba/+0xbb: body parts _m_/_f_).
+	// The voice stays the phantom instance's (Player_VoiceType, not a param), so a bot of the other sex may speak with it.
+	// Never the same bot twice in a row: same class+weapon+sex as the last one flips the sex.
+	static uint64_t last_sig = 0;
+	uint8_t         sex      = static_cast<uint8_t>(rng() & 1u);
+	if ((static_cast<uint64_t>(cls) << 40u | static_cast<uint64_t>(static_cast<uint32_t>(W(60))) << 8u | sex) == last_sig) sex ^= 1u;
+	last_sig = static_cast<uint64_t>(cls) << 40u | static_cast<uint64_t>(static_cast<uint32_t>(W(60))) << 8u | sex;
+	*reinterpret_cast<uint8_t*>(row + 270) = sex;
+	g_sex = sex;
 	const float k = Strength();
 	for (int i = 0; i < 4; i++) W(12 + i * 4) = static_cast<int32_t>(std::lround(static_cast<float>(og.stats[i]) * k));
 	static std::map<int32_t, int32_t> own_face; // the row's own face id (kept: the first one seen)
@@ -330,11 +355,11 @@ inline void DressBot(int32_t row_id, const char* who) {
 		}
 	}
 	static const char* kClases[10] = {"Soldado", "Caballero", "Cazador", "Sacerdote", "Mago", "Errante", "Barbaro", "Ladron", "Caballero del templo", "Realeza"};
-	std::printf("[pvp-bot] semilla %016llx: armadura de las clases %d/%d/%d/%d (casco %d, cuerpo %d, brazos %d, piernas %d)\n", static_cast<unsigned long long>(seed),
+	std::printf("[pvp-bot] semilla %016llx: arma derecha de la clase %d, armadura de las clases %d/%d/%d/%d (casco %d, cuerpo %d, brazos %d, piernas %d)\n", static_cast<unsigned long long>(seed), weapon_from,
 	            armour_from[0], armour_from[1], armour_from[2], armour_from[3], W(76), W(80), W(84), W(88));
-	std::printf("[pvp-bot] %s: fila CharaInit %d con la clase %d (%s: arma %d, izq %d, armadura %d), %s (IA %d), hechizos %d %d %d %d, objeto %d, sexo %s (el de su voz), "
+	std::printf("[pvp-bot] %s: fila CharaInit %d con la clase %d (%s: arma %d, izq %d, armadura %d), %s (IA %d), hechizos %d %d %d %d, objeto %d, sexo %s, "
 	            "fuerza x%.2f (victorias %d: fue/des/mag/fe %d/%d/%d/%d), %s\n",
-	            who, row_id, cls, kClases[cls - 1000], W(60), W(68), W(80), style, think, W(140), W(144), W(148), W(152), W(180), og.sex ? "hombre" : "mujer", k,
+	            who, row_id, cls, kClases[cls - 1000], W(60), W(68), W(80), style, think, W(140), W(144), W(148), W(152), W(180), sex ? "hombre" : "mujer", k,
 	            g_level.load(), W(12), W(16), W(20), W(24), desc);
 }
 
