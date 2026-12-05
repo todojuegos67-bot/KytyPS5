@@ -3019,8 +3019,11 @@ inline std::atomic<uint64_t> g_listo_ns {0}, g_listo_max {0}, g_listo_n {0}, g_l
 	}
 	static const int64_t tope = [] {
 		const char* v = std::getenv("KYTY_CULL_NATIVO_ESPERA_US");
-		const long  x = v != nullptr ? std::strtol(v, nullptr, 10) : 6000;
-		return static_cast<int64_t>(x < 200 ? 200 : x > 50000 ? 50000 : x) * 1000;
+		// (05/12, log 20261205-050046-723: el render esperaba bits 2.0 ms/fot, ~1.5 ms por espera, 1321 esperas/5 s) Por
+		// defecto 100 us: si el grupo no ha empezado ese calculo, se cancela y lo hace la GPU (~20 us de GPU, nada en el
+		// render) en vez de parar el hilo de render. Uno que ya se esta escribiendo se espera (es corto).
+		const long  x = v != nullptr ? std::strtol(v, nullptr, 10) : 100;
+		return static_cast<int64_t>(x < 0 ? 0 : x > 50000 ? 50000 : x) * 1000;
 	}();
 	const int64_t t0 = AhoraNs();
 	g_listo_espero.fetch_add(1, std::memory_order_relaxed);
