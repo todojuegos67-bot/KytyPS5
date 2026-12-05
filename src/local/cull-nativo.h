@@ -1965,7 +1965,7 @@ enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodA
 inline const char* const kMotNat[NN] = {"ruta B vista", "forma", "tabla", "CB", "trozos escritos por la GPU", "salidas con bytes de la GPU (o put-in)",
                                         "LOD frio/desconocido", "LOD del hilo aparte atrasado", "muestra de verificacion", "trozos de mas de 8 MiB",
                                         "objeto sin medir su HiZ", "la HiZ quita mucho en el objeto", "DCB con alguno a la GPU (todo o nada)",
-                                        "LOD que puede diferir de la GPU (camara movida o en transicion)", "DCB de verificacion (1 de 64)"};
+                                        "LOD que puede diferir de la GPU (camara movida o en transicion)", "DCB de verificacion (1 de 256)"};
 // (paso 2f) Pagina vigilada por la GPU (Memory::ReadFaults), puesto por renderCompute.cpp.
 inline bool (*g_vigilada)(uint64_t at, uint64_t n) = nullptr;
 // (paso 2f) Una salida PISADA (lo escrito por la CPU cambio antes de que el juego lo leyera) apaga el modo nativo para
@@ -2036,9 +2036,10 @@ inline void Excluir(uint64_t at, uint64_t n, const char* por) {
 [[nodiscard]] inline bool Parado() noexcept { return false; }
 // (05/12, log 20261205-025320-202: escritos 88 en toda la partida con 0 rechazos contados) Por que va cada cull/cascada del
 // envio a la GPU o a nativo, por ventana de 5 s: el "a la GPU" de la linea MODO NATIVO eran solo las cascadas.
-enum Puerta : int { PNativo, PVentana, PParado, PVigia, PLote, PVerif, PRoto, PN };
+enum Puerta : int { PNativo, PVentana, PParado, PVigia, PLote, PVerif, PRoto, PSuelto, PN };
 inline const char* const kPuerta[PN] = {"NATIVO", "interruptor apagado", "parado por PISADA", "vigia (2 s a la GPU)",
-                                        "DCB con alguno que no puede", "DCB de verificacion", "roto entre pasadas / LOD fallido"};
+                                        "DCB con alguno que no puede", "DCB de verificacion", "roto entre pasadas / LOD fallido",
+                                        "cull suelto a la GPU (resto del DCB nativo)"};
 inline std::atomic<uint64_t> g_puerta[PN] {};
 inline void Puerta_(int k, uint64_t n = 1) noexcept { g_puerta[k].fetch_add(n, std::memory_order_relaxed); }
 // (05/12) TryWriteCpuBacking: reintentos con la ventana abierta (lo pone renderCompute.cpp).
@@ -2969,7 +2970,8 @@ inline void ArrancarVigia() {
 }
 // (paso 3h) DCB con culls: 100 % nativos frente a alguno en la GPU, y por que (el primero que no pudo, por MotNat).
 struct Lote {
-	std::atomic<uint64_t> limpios {0}, sucios {0}, rotos_2a {0}, ns_seco {0}, motivo[16] {}, verif_n {0}, verificados {0};
+	std::atomic<uint64_t> limpios {0}, sucios {0}, rotos_2a {0}, ns_seco {0}, motivo[16] {}, verif_n {0}, verificados {0},
+	    mixtos {0}, suelto_motivo[16] {}, mixto_choque {0}; // (07/12) DCB mixtos, culls sueltos a la GPU por motivo, mixto imposible
 };
 inline Lote g_lote;
 inline thread_local bool t_en_envio = false;
@@ -3103,6 +3105,13 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	thread_local std::vector<std::pair<uint64_t, uint64_t>> reclamos;
 	reclamos.clear();
 	int  motivo_dcb = -1;
+	// (07/12) DCB MIXTO: en vez de todo o nada, los culls que no pueden van SUELTOS a la GPU y el resto nativo (ver abajo).
+	thread_local std::vector<int8_t> seco_mot; // por cull/cascada del DCB, en orden: -1 = puede, si no su MotNat
+	seco_mot.clear();
+	thread_local std::vector<std::pair<uint64_t, uint64_t>> gpu_sal; // salidas de los que van sueltos a la GPU
+	gpu_sal.clear();
+	int  idx_cull = 0;
+	bool mixto    = false;
 	int  puerta_off = PVentana; // (05/12) por que el envio entero va a la GPU (si hacer_nativo es false)
 	std::function<void(const uint32_t*, uint32_t, int)> recorrer = [&](const uint32_t* b, uint32_t n, int prof) {
 		for (uint32_t i = 0; i < n;) {
@@ -3142,8 +3151,9 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 				g_env.ns_tablas.fetch_add(static_cast<uint64_t>(AhoraNs() - tt0), std::memory_order_relaxed);
 				const bool lod = EnLista(g_dirs_lod, pgm), cull = EsCull(pgm), casc = EsCasc(pgm);
 				const uint64_t ta = (ud[12] | (uint64_t {ud[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+				const int idx = (cull || casc) && ta >= 0x10000 ? idx_cull++ : -1; // (07/12) mismo orden en las dos pasadas
 				if (fase_seco) {
-					if ((cull || casc) && ta >= 0x10000 && todos) {
+					if (idx >= 0) { // (07/12) se miran TODOS (antes paraba en el primero que no podia)
 						hay           = true;
 						t_seco        = true;
 						t_seco_motivo = -1;
@@ -3151,9 +3161,15 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						const bool puede = casc ? ConsumirCascada(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio)
 						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
 						t_seco = false;
+						seco_mot.push_back(static_cast<int8_t>(puede ? -1 : (t_seco_motivo >= 0 && t_seco_motivo < NN ? t_seco_motivo : NN)));
 						if (!puede) {
-							todos      = false;
-							motivo_dcb = t_seco_motivo;
+							if (todos) motivo_dcb = t_seco_motivo;
+							todos = false;
+							// Sus salidas (de la tabla, como las leera la GPU): para comprobar que no comparten pagina con las nativas.
+							std::array<Vs, 6> tt {};
+							if (crudo(ta, tt.data(), casc ? 32u : 96u)) {
+								for (int k = casc ? 0 : 2; k < (casc ? 2 : 6); ++k) gpu_sal.emplace_back(tt[k].Base(), uint64_t {p[0]} * 4u);
+							} else gpu_sal.emplace_back(0, ~uint64_t {0}); // no se sabe: choca con todo (DCB entero a la GPU)
 						}
 					}
 				} else if (lod && ta >= 0x10000 && hacer_nativo && LodUnicoOn() && g_inval_escritura != nullptr && hilos == 64 && p[1] == 1 && p[2] == 1) {
@@ -3258,7 +3274,18 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					g_env.ns_trad_k[3].fetch_add(static_cast<uint64_t>(AhoraNs() - ta1), std::memory_order_relaxed);
 					g_env.ns_trad.fetch_add(static_cast<uint64_t>(AhoraNs() - ta0), std::memory_order_relaxed);
 					MarcarVisto(ta);
-					if ((cull || casc) && hacer_nativo && (!todos || dcb_verif)) { // (paso 3h) el DCB entero a la GPU
+					const bool suelto = mixto && idx >= 0 && idx < static_cast<int>(seco_mot.size()) && seco_mot[idx] >= 0;
+					if ((cull || casc) && hacer_nativo && suelto && !dcb_verif) { // (07/12) solo este cull a la GPU
+						g_nat.rech[seco_mot[idx] < NN ? seco_mot[idx] : NLote].fetch_add(1, std::memory_order_relaxed);
+						g_lote.suelto_motivo[seco_mot[idx]].fetch_add(1, std::memory_order_relaxed);
+						Puerta_(PSuelto);
+						if (casc) g_nat.casc_gpu.fetch_add(1, std::memory_order_relaxed);
+						g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
+						for (int k = 0; k < t_n_salidas; ++k) {
+							InvalidarPaginas(t_salidas[k], uint64_t {p[0]} * 4u);
+							NotaSalGpu(t_salidas[k], uint64_t {p[0]} * 4u, casc);
+						}
+					} else if ((cull || casc) && hacer_nativo && ((!todos && !mixto) || dcb_verif)) { // (paso 3h) el DCB entero a la GPU
 						g_nat.rech[dcb_verif ? NVerif : NLote].fetch_add(1, std::memory_order_relaxed);
 						Puerta_(dcb_verif ? PVerif : PLote);
 						if (casc) g_nat.casc_gpu.fetch_add(1, std::memory_order_relaxed);
@@ -3309,6 +3336,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 		t_lote.clear();
 		recorrer(dcb, dw, 0);
 		fase_seco = false;
+		idx_cull  = 0;
 		pgm = pgm0, hilos = hilos0;
 		std::memcpy(ud, ud0, sizeof(ud0));
 		tablas.clear();
@@ -3323,11 +3351,64 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	}
 	hacer_nativo = hacer_nativo_0;
 	// (paso 3j) 1 de cada 64 DCB limpios: a la GPU con todos sus culls en la muestra; una FALTA REAL apaga el modo nativo.
-	if (hacer_nativo && hay && todos && g_lote.verif_n.fetch_add(1, std::memory_order_relaxed) % 64u == 63u) {
+	// (07/12) 1 de 256 (KYTY_CULL_VERIF_CADA=64 vuelve a lo de antes): log 20261205-050046-723, 136-142 DCB/5 s a la GPU solo
+	// por la muestra con FALTAS REALES 0 en toda la partida. La muestra sigue: cualquier FALTA REAL excluye esa salida.
+	static const uint64_t verif_cada = [] {
+		const char* v = std::getenv("KYTY_CULL_VERIF_CADA");
+		const long  x = v != nullptr ? std::strtol(v, nullptr, 10) : 256;
+		const uint64_t r = x >= 8 && x <= 65536 ? static_cast<uint64_t>(x) : 256u;
+		std::printf("[cull-nativo] DCB de verificacion: 1 de cada %llu (KYTY_CULL_VERIF_CADA)\n", static_cast<unsigned long long>(r));
+		std::fflush(stdout);
+		return r;
+	}();
+	if (hacer_nativo && hay && todos && g_lote.verif_n.fetch_add(1, std::memory_order_relaxed) % verif_cada == verif_cada - 1u) {
 		dcb_verif = true;
 		g_lote.verificados.fetch_add(1, std::memory_order_relaxed);
 	}
-	usar_lote = hacer_nativo && hay && todos && !dcb_verif;
+	// (07/12) DCB MIXTO. El todo o nada (paso 3h) era por coste, no por correccion: con un cull en la GPU el asentado de
+	// 0xa1f290 espera a la GPU igual, y el DCB entero a la GPU no la espera menos; mandar solo ese cull quita los demas
+	// dispatches de la GPU sin anadir espera. Correccion: cada cull escribe SOLO sus salidas (tabla+8..+20 / cascada +0..+8;
+	// ISA del CS: los unicos BUFFER_STORE son a esas salidas) y lee tabla/CB/trozos/registro/par/HiZ, que no escribe ningun
+	// cull: el orden entre un cull de la GPU y uno nativo del mismo DCB no cambia nada. La unica interaccion es la pagina
+	// (la GPU escribe su salida -> pagina vigilada -> la lectura de vuelta pisaria bytes de la CPU vecinos, paso 2f): si una
+	// salida de un cull suelto comparte pagina de 4 KiB con una salida o los trozos de uno nativo, el DCB entero a la GPU.
+	// El mismo estado mixto ya existia en la segunda pasada sin lote ("roto entre pasadas"). KYTY_CULL_MIXTO=0 lo apaga.
+	if (hacer_nativo && hay && !todos && !seco_mot.empty() && !t_lote.empty()) {
+		static const bool mixto_on = [] {
+			const char* v = std::getenv("KYTY_CULL_MIXTO");
+			const bool  r = !(v != nullptr && v[0] == '0');
+			std::printf("[cull-nativo] DCB mixto (culls que no pueden, sueltos a la GPU; el resto nativo): %s (KYTY_CULL_MIXTO=0 lo apaga)\n", r ? "SI" : "NO");
+			std::fflush(stdout);
+			return r;
+		}();
+		if (mixto_on) {
+			const auto choca = [&](uint64_t a, uint64_t an) {
+				if (a < 0x10000 || an == 0) return false;
+				const uint64_t a0 = a >> 12u, a1 = (a + an - 1u) >> 12u;
+				for (const auto& [g, gn]: gpu_sal) {
+					if (gn == ~uint64_t {0}) return true;
+					if (g < 0x10000 || gn == 0) continue;
+					const uint64_t g0 = g >> 12u, g1 = (g + gn - 1u) >> 12u;
+					if (a0 <= g1 && g0 <= a1) return true;
+				}
+				return false;
+			};
+			bool ok = true;
+			for (const auto& l: t_lote) {
+				for (int k = 0; ok && k < (l.casc ? 2 : 4); ++k) ok = !choca(l.ins.salidas[k], uint64_t {l.ins.grupos} * 4u);
+				if (ok) ok = !choca(l.ins.trozos_at, l.ins.trozos_n);
+				if (!ok) break;
+			}
+			if (ok) {
+				mixto = true;
+				g_lote.mixtos.fetch_add(1, std::memory_order_relaxed);
+				// (ya no es un DCB a la GPU: fuera de "DCB a la GPU por motivo"; sus culls sueltos se cuentan aparte)
+				g_lote.motivo[motivo_dcb >= 0 && motivo_dcb < NN ? motivo_dcb : NN].fetch_sub(1, std::memory_order_relaxed);
+				g_lote.sucios.fetch_sub(1, std::memory_order_relaxed);
+			} else g_lote.mixto_choque.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	usar_lote = hacer_nativo && hay && (todos || mixto) && !dcb_verif;
 	g_fase_envio.store(5, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed); // (vigia)
 	recorrer(dcb, dw, 0);
 	g_fase_envio.store(6, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed);
@@ -4310,10 +4391,22 @@ inline void Informe(uint64_t frames) {
 			ant[m] = t;
 			if (v != 0) dcb += std::string(dcb.empty() ? "" : ", ") + kMot[m] + " " + std::to_string(v);
 		}
-		std::printf("[cull-nativo] DCB a la GPU por motivo (primera pasada, 5 s): %s | salidas excluidas %u paginas (caducadas y devueltas a "
+		std::string sue;
+		static uint64_t ant_s[NN + 1] {}, ant_mx = 0, ant_ch = 0;
+		uint64_t        n_sue = 0;
+		for (int m = 0; m <= NN; ++m) {
+			const uint64_t t = g_lote.suelto_motivo[m].load(std::memory_order_relaxed), v = t - ant_s[m];
+			ant_s[m] = t, n_sue += v;
+			if (v != 0) sue += std::string(sue.empty() ? "" : ", ") + kMot[m] + " " + std::to_string(v);
+		}
+		const uint64_t mx = g_lote.mixtos.load(std::memory_order_relaxed), ch = g_lote.mixto_choque.load(std::memory_order_relaxed);
+		std::printf("[cull-nativo] DCB a la GPU por motivo (primera pasada, 5 s): %s | DCB MIXTOS %llu (culls sueltos a la GPU %llu: %s; "
+		            "mixto imposible por pagina compartida %llu DCB) | salidas excluidas %u paginas (caducadas y devueltas a "
 		            "nativo, acum. %llu) | ruta B %s\n",
-		            dcb.empty() ? "-" : dcb.c_str(), g_excl_n.load(std::memory_order_relaxed),
+		            dcb.empty() ? "-" : dcb.c_str(), static_cast<unsigned long long>(mx - ant_mx), static_cast<unsigned long long>(n_sue),
+		            sue.empty() ? "-" : sue.c_str(), static_cast<unsigned long long>(ch - ant_ch), g_excl_n.load(std::memory_order_relaxed),
 		            static_cast<unsigned long long>(g_excl_caducadas.load(std::memory_order_relaxed)), g_ruta_b.load() ? "APAGADA" : "no");
+		ant_mx = mx, ant_ch = ch;
 		// (06/12) Esperas y LOD de la CPU, por ventana de 5 s.
 		const auto x = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
 		const uint64_t ln = x(g_listo_n), le = x(g_listo_espero), lc = x(g_listo_cancel), lns = x(g_listo_ns), lmax = x(g_listo_max);
