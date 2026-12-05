@@ -164,6 +164,16 @@ inline thread_local int64_t  t_ev_ahora = 0; inline thread_local uint64_t t_ev_k
 inline thread_local bool     t_verif_calc = false; // (paso 3n) calculo de un DCB de verificacion: guardar trozos para el volcado
 inline thread_local bool     t_tibio = false, t_frontera = false;
 inline thread_local bool     t_no_unico = false; // (paso 3v) algun estado leido no es de la fuente unica (LOD escrito por la CPU)
+// (07/12) Log 20261205-062223-643 (be8c6f8): 2 FALTA REAL al cargar Boletaria, dispatch 48: instancias con LOD de la
+// fuente unica (paso 3v) en la frontera de precision (CPU par 3, GPU 2) o con el valor de vista recien calculado
+// (0.0059 en la CPU, > 0.01 en la GPU): el paso 3v las daba por exactas y no hacia superconjunto. Ahora la frontera y el
+// estado joven hacen dudosa la instancia tambien con fuente unica, y el valor de vista tiene margen (x2 bajo 0.01).
+// KYTY_CULL_UNICO_EXACTO=1 vuelve al paso 3v exacto.
+[[nodiscard]] inline bool UnicoExacto() noexcept {
+	static const bool v = [] { const char* e = std::getenv("KYTY_CULL_UNICO_EXACTO"); return e != nullptr && e[0] == '1'; }();
+	return v;
+}
+inline std::atomic<uint64_t> g_evit_frontera {0}, g_evit_valor {0}; // (07/12) instancias salvadas del corte
 inline thread_local bool     t_reciente = false; // (paso 3u) estado joven o con un cambio de LOD reciente: la GPU puede ir por detras // (hilo aparte: el estado del LOD leido estaba tibio / en frontera)
 // (paso 3j) FNV-1a de 64 bits.
 inline uint64_t HashBytes(const void* d, uint64_t n) noexcept {
@@ -891,8 +901,10 @@ template <typename Leer, typename Crudo>
 		// verificacion con la CPU estable en LOD 5 / 3 y la GPU dibujando el 4: la GPU aun en el fundido). Vecinos +-1.
 		// (paso 3v) Con el LOD de la fuente unica (lo escribio la CPU y la GPU lee eso mismo) el calculo es exacto: sin
 		// superconjunto.
-		const bool cerca  = !unico && (fr || recien);
-		const bool dudosa = !unico && (fund || l0 != l1 || cerca);
+		const bool exacto = unico && UnicoExacto();
+		const bool cerca  = !exacto && (fr || recien);
+		const bool dudosa = (!unico && (fund || l0 != l1)) || cerca;
+		if (unico && cerca && !UnicoExacto() && F(l0) != v16) g_evit_frontera.fetch_add(1, std::memory_order_relaxed);
 		const bool lod_ok = (fund && s34) || F(l0) == v16 ||
 		                    (dudosa && (s34 || (cerca && std::fabs(F(l0) - v16) <= 1.0f) || (cerca && std::fabs(F(l1) - v16) <= 1.0f)));
 		if (!lod_ok) {
@@ -909,8 +921,11 @@ template <typename Leer, typename Crudo>
 			continue;
 		}
 		if (!(0.01f < F(valor)) && !dudosa) { // (paso 3l) dudosa: el valor de vista tambien puede estar del otro lado
-			r->motivo[i] = 5;
-			continue;
+			if (UnicoExacto() || !(0.005f < F(valor))) {
+				r->motivo[i] = 5;
+				continue;
+			}
+			g_evit_valor.fetch_add(1, std::memory_order_relaxed); // (07/12) cerca del umbral: visible (superconjunto)
 		}
 		r->motivo[i]   = 0;
 		const bool hiz = Hiz(m, a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3);
@@ -4507,6 +4522,9 @@ inline void Informe(uint64_t frames) {
 		            "objetos sin medir nativos: %s (pendientes < %lld)\n",
 		            Diferir() ? 1 : 0, static_cast<unsigned long long>(x(g_dif_vaciados)), static_cast<unsigned long long>(x(g_dif_atascos)),
 		            HizDescNativo() ? "SI" : "NO", static_cast<long long>(HizDescPend()));
+		std::printf("[cull-nativo] FALTAS EVITADAS 5 s (KYTY_CULL_UNICO_EXACTO=%d): LOD de fuente unica en frontera/estado joven "
+		            "(superconjunto) %llu, valor de vista cerca de 0.01 (visible) %llu\n",
+		            UnicoExacto() ? 1 : 0, static_cast<unsigned long long>(x(g_evit_frontera)), static_cast<unsigned long long>(x(g_evit_valor)));
 	}
 	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u | muestra 1 de %u; hilo de render %.3f ms/fot "
 	            "(solo copias); cola llena %llu; salidas 1-3 no comparables %llu (dependen del LOD de la GPU, CS 62e514c79526925a); obsoletos %llu (CB ya reescrito: no comparados)\n",
