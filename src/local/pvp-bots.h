@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <random>
 #include <string>
 #include <vector>
@@ -190,12 +191,32 @@ inline std::atomic<int> g_sex {1};
 // Cloud 1007, Fireball 1009, Soul Ray 1011, Homing 1018 for catalysts; God's Wrath 2001, Heal 2011 for talismans) plus
 // MP potions in item_01. Melee classes keep their own goal and get a throwable in item_01 (Throwing knife 1012, Poison
 // knife 1013 or Firebomb 1014: EquipParamGoods).
+// (pvp-bots15) One generator for every bot choice, seeded per run AND per bot: random_device mixed with the steady
+// clock, a run counter and an address (ASLR), so no two runs or bots share a seed. Seed() returns the bot's seed (log).
+inline std::mt19937_64& Rng() {
+	static std::mt19937_64 r;
+	return r;
+}
+inline uint64_t Reseed() {
+	static std::atomic<uint64_t> counter {0};
+	std::random_device rd;
+	const uint64_t t = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+	const uint64_t c = counter.fetch_add(1) + 1;
+	std::seed_seq  sq {rd(), rd(), rd(), rd(), static_cast<uint32_t>(t), static_cast<uint32_t>(t >> 32u), static_cast<uint32_t>(c),
+                      static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&counter))};
+	uint32_t       v[2];
+	sq.generate(v, v + 2);
+	const uint64_t seed = (static_cast<uint64_t>(v[0]) << 32u) | v[1];
+	Rng().seed(seed);
+	return seed;
+}
 struct Orig {
 	int32_t stats[4], think, w[4];
 	uint8_t sex;
 };
 inline void DressBot(int32_t row_id, const char* who) {
-	static std::mt19937 rng {std::random_device {}()};
+	const uint64_t seed = Reseed();
+	auto&          rng  = Rng();
 	static std::vector<int> used; // classes of the last bots
 	const uint64_t      ci = ParamTable("CHARACTER_INIT_PARAM");
 	if (ci == 0) {
@@ -225,6 +246,20 @@ inline void DressBot(int32_t row_id, const char* who) {
 	auto        W  = [&](int off) -> int32_t& { return *reinterpret_cast<int32_t*>(row + off); };
 	std::memcpy(reinterpret_cast<void*>(row + 60), reinterpret_cast<const void*>(src + 60), 108);  // equipment .. spells (+60..+167)
 	std::memcpy(reinterpret_cast<void*>(row + 180), reinterpret_cast<const void*>(src + 180), 80); // items (+180..+259)
+	// (pvp-bots15) not the class's fixed set: each armour piece (+76 head, +80 body, +84 arms, +88 legs) from a random
+	// class, and a melee class's left hand (+68 shield) from another melee class, so two bots of one class still differ.
+	int armour_from[4];
+	for (int k = 0; k < 4; k++) {
+		armour_from[k] = 1000 + static_cast<int>(rng() % 10);
+		if (const uint64_t a = Row(ci, armour_from[k]); a != 0) W(76 + k * 4) = *reinterpret_cast<const int32_t*>(a + 76 + k * 4);
+	}
+	if (!(W(68) >= 90000 && W(68) < 91000) && !(W(60) >= 90000 && W(60) < 91000)) {
+		const int o = 1000 + static_cast<int>(rng() % 10);
+		if (const uint64_t a = Row(ci, o); a != 0) {
+			const int32_t l = *reinterpret_cast<const int32_t*>(a + 68);
+			if (l > 0 && !(l >= 90000 && l < 91000)) W(68) = l;
+		}
+	}
 	// the catalyst / talisman of the class (weapons 90000..90999), if any
 	int cat_slot = -1;
 	for (int k = 0; k < 4; k++)
@@ -295,6 +330,8 @@ inline void DressBot(int32_t row_id, const char* who) {
 		}
 	}
 	static const char* kClases[10] = {"Soldado", "Caballero", "Cazador", "Sacerdote", "Mago", "Errante", "Barbaro", "Ladron", "Caballero del templo", "Realeza"};
+	std::printf("[pvp-bot] semilla %016llx: armadura de las clases %d/%d/%d/%d (casco %d, cuerpo %d, brazos %d, piernas %d)\n", static_cast<unsigned long long>(seed),
+	            armour_from[0], armour_from[1], armour_from[2], armour_from[3], W(76), W(80), W(84), W(88));
 	std::printf("[pvp-bot] %s: fila CharaInit %d con la clase %d (%s: arma %d, izq %d, armadura %d), %s (IA %d), hechizos %d %d %d %d, objeto %d, sexo %s (el de su voz), "
 	            "fuerza x%.2f (victorias %d: fue/des/mag/fe %d/%d/%d/%d), %s\n",
 	            who, row_id, cls, kClases[cls - 1000], W(60), W(68), W(80), style, think, W(140), W(144), W(148), W(152), W(180), og.sex ? "hombre" : "mujer", k,
@@ -304,7 +341,7 @@ inline void DressBot(int32_t row_id, const char* who) {
 // (pvp-bots10) The bot's name: a first name of its sex and an epithet that agrees with it ("el Desterrado" / "la
 // Desterrada"), soulslike, Spanish. At most 34 characters, so it always fits above the 560-unit health bar (20-unit font).
 inline std::string EpicName(bool male) {
-	static std::mt19937 rng {std::random_device {}()};
+	auto& rng = Rng();
 	static const char* kM[] = {"Aldric", "Vael", "Orven", "Garrick", "Thorne", "Bardolf", "Caedmon", "Edrik", "Halvard", "Ivar", "Jorund", "Kael", "Leoric",
 	                           "Malric", "Norvin", "Osric", "Percival", "Ragnar", "Sigurd", "Tarvos", "Ulric", "Varric", "Wulfric", "Yorick", "Zarek", "Bram",
 	                           "Corvin", "Draven", "Eamon", "Fenrick", "Gideon", "Hrothgar", "Isembard", "Lothar", "Morcant", "Oswin", "Rodrik", "Severin",
