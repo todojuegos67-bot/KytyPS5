@@ -1365,8 +1365,30 @@ void WriteCrashFiles(const CrashJob& job) {
 			}
 		}
 	}
+	// (fallo-tele) the faulting thread's name (SetThreadDescription; GetThreadDescription looked up by name: Windows 10
+	// 1607+) and the module's file name only (never the user's path): the telemetry summary reads this line.
+	wchar_t thread_name[64] = L"?";
+	using GetDesc = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+	if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll"); k32 != nullptr)
+		if (auto* get_desc = reinterpret_cast<GetDesc>(reinterpret_cast<void*>(GetProcAddress(k32, "GetThreadDescription"))); get_desc != nullptr)
+			if (HANDLE th = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, job.thread_id); th != nullptr) {
+				PWSTR desc = nullptr;
+				if (SUCCEEDED(get_desc(th, &desc)) && desc != nullptr) {
+					if (desc[0] != 0) {
+						wcsncpy_s(thread_name, desc, _TRUNCATE);
+						for (wchar_t* c = thread_name; *c != 0; c++)
+							if (*c == L';' || *c == L'"' || *c < 32) *c = L'_';
+					}
+					LocalFree(desc);
+				}
+				CloseHandle(th);
+			}
+	const wchar_t* module_file = name;
+	for (const wchar_t* c = name; *c != 0; c++)
+		if (*c == L'\\' || *c == L'/') module_file = c + 1;
 	std::printf("[port] crash: %s: exception 0x%08lx in %ls + 0x%llx (thread %lu); logs\\crash-%ls.txt%s\n", job.what, code, name, off,
 	            job.thread_id, stamp.c_str(), dumped ? " and .dmp" : " (no minidump)");
+	std::printf("[fallo-tele] codigo=0x%08lx modulo=%ls offset=0x%llx hilo=%ls;\n", code, module_file, off, thread_name);
 	std::fflush(stdout);
 }
 

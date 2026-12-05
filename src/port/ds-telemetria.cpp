@@ -242,6 +242,7 @@ std::string SummaryFromLog(std::istream& in, const SessionInfo& info) {
 	std::vector<std::string>           route;               // the zones in order (consecutive repeats once)
 	std::string                        cur_map;
 	int                                cur_zone = -1;
+	std::string crash_what, crash_code, crash_module, crash_offset, crash_thread, crash_map, crash_zone; // (fallo-tele)
 	const auto enter_zone = [&](const std::string& map, const std::string& stage, const std::string& name) {
 		int found = -1;
 		for (size_t k = 0; k < zone_list.size(); k++)
@@ -545,7 +546,30 @@ std::string SummaryFromLog(std::istream& in, const SessionInfo& info) {
 		} else if (Starts(line, "Device fault") || line.find("VK_ERROR_DEVICE_LOST") != std::string::npos) {
 			gpu_lost = true;
 		} else if (line.find("[port] crash:") != std::string::npos || line.find("--- Fatal Error ---") != std::string::npos) {
+			if (!crash) { // (fallo-tele) the first one: where the game was then
+				crash_map  = cur_map;
+				crash_zone = cur_zone >= 0 ? zone_list[static_cast<size_t>(cur_zone)].name : std::string();
+				if (const size_t c = line.find("[port] crash: "); c != std::string::npos) {
+					const size_t b = c + 14, e = line.find(": exception", b);
+					crash_what     = line.substr(b, std::min<size_t>(e == std::string::npos ? 60 : e - b, 60));
+				} else {
+					crash_what = "Fatal Error";
+				}
+			}
 			crash = true;
+		} else if (const size_t ft = line.find("[fallo-tele] "); ft != std::string::npos && crash_code.empty()) {
+			const auto field = [&](const char* k) {
+				const size_t b = line.find(k, ft);
+				if (b == std::string::npos) return std::string();
+				const size_t s0 = b + std::strlen(k), e = line.find_first_of(" ;", s0);
+				return line.substr(s0, std::min<size_t>(e == std::string::npos ? line.size() - s0 : e - s0, 64));
+			};
+			crash_code   = field("codigo=");
+			if (const size_t mb = line.find("modulo=", ft), me = line.find(" offset=", ft); mb != std::string::npos && me != std::string::npos && me > mb + 7)
+				crash_module = line.substr(mb + 7, std::min<size_t>(me - mb - 7, 64)); // (a file name can have spaces)
+			crash_offset = field("offset=");
+			const size_t h = line.find("hilo=", ft);
+			if (h != std::string::npos) crash_thread = line.substr(h + 5, std::min<size_t>(line.find(';', h) == std::string::npos ? 64 : line.find(';', h) - h - 5, 64));
 		}
 	}
 
@@ -744,6 +768,17 @@ std::string SummaryFromLog(std::istream& in, const SessionInfo& info) {
 		o.Raw("multijugador", m.Done());
 	}
 	o.Bool("fallo_en_log", crash);
+	if (crash) { // (fallo-tele) what failed and where: no path, no name, only the module's file name
+		Obj f;
+		f.Str("tipo", crash_what);
+		f.Str("codigo", crash_code.empty() ? std::string("sin dato") : crash_code);
+		f.Str("modulo", crash_module.empty() ? std::string("sin dato") : crash_module);
+		f.Str("offset", crash_offset.empty() ? std::string("sin dato") : crash_offset);
+		f.Str("hilo", crash_thread.empty() ? std::string("sin dato") : crash_thread);
+		f.Str("mapa", crash_map.empty() ? std::string("sin dato") : crash_map);
+		f.Str("zona", crash_zone);
+		o.Raw("fallo_info", f.Done());
+	}
 	return o.Done();
 }
 
