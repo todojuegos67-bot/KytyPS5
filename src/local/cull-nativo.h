@@ -34,6 +34,7 @@
 //   - Linea "[cull-nativo]" cada 5 s: dispatches calculados y rechazados (por que entrada era de la GPU), tiempo de CPU
 //     por dispatch y por fotograma, y la comparacion por salida. Es la medida que decide si el cull puede ir nativo
 //     (FALTAN = 0, entradas de CPU, coste de los bits de mas).
+#include <unordered_set>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -519,6 +520,26 @@ inline std::atomic<int>*     g_slot_hiz_cpu = nullptr;
 	for (float f: h->vista_proy) vp = vp || f != 0.0f;
 	return vp ? h : nullptr;
 }
+// (05/12, log 20261205-032113-796) La HiZ de la CPU NO es un superconjunto de la de la GPU: es la de 2 fotogramas antes
+// y la reproyeccion solo sigue al objeto probado, no a lo que lo tapaba (personajes, puertas, camara girando). En ese log
+// quito 10 trozos con zmax/min 0,47..0,62 (muy por debajo del margen del 10 %) que la GPU SI dibujaba: FALTA REAL ->
+// modo nativo APAGADO toda la partida ("parado por PISADA" 100 %), y antes de eso, en las salidas nativas ESCRITAS
+// (que no se comparan, 1 de 64), esos mismos trozos quitados de mas = objetos que parpadean. Una salida nativa debe ser
+// superconjunto de la GPU: la HiZ de la CPU ya no se usa para las salidas nativas (solo en la muestra que se mide).
+// KYTY_CULL_HIZ_CPU_NATIVO=1 la vuelve a dejar (experimental).
+inline thread_local bool t_salida_nativa = false;
+[[nodiscard]] inline bool HizCpuNativo() noexcept {
+	static const bool v = [] {
+		const char* e = std::getenv("KYTY_CULL_HIZ_CPU_NATIVO");
+		const bool  r = e != nullptr && e[0] == '1';
+		std::printf("[cull-hiz-cpu] salidas nativas %s (KYTY_CULL_HIZ_CPU_NATIVO=%d): la HiZ de la CPU es de 2 fotogramas antes, no "
+		            "garantiza superconjunto de la GPU\n",
+		            r ? "CON HiZ de la CPU" : "SIN HiZ de la CPU (superconjunto)", r ? 1 : 0);
+		std::fflush(stdout);
+		return r;
+	}();
+	return v;
+}
 [[nodiscard]] inline float HizCpuMargen() noexcept {
 	static const float v = [] {
 		const char* e = std::getenv("KYTY_CULL_HIZ_CPU_MARGEN");
@@ -795,7 +816,7 @@ template <typename Leer, typename Crudo>
 	}
 	bool     fr      = false, recien = false, unico = false;
 	uint64_t ult_idx = ~uint64_t {0};
-	const HizCpu* hz = superconjunto ? nullptr : HizCpuUsable(); // (hiz-cpu)
+	const HizCpu* hz = (superconjunto || (t_salida_nativa && !HizCpuNativo())) ? nullptr : HizCpuUsable(); // (hiz-cpu; 05/12: no en salidas nativas)
 	thread_local MatsCopia mc; // (hiz-cpu 3) las matrices de ESTE objeto desde el fotograma de la copia
 	if (hz != nullptr && !MatrizCopia(*hz, tro.Base(), cb[3], HizBase(sgpr), reinterpret_cast<const float*>(&cb[72]), mc)) hz = nullptr;
 	if (hz != nullptr) r->ocl.assign(grupos, 0), r->ocl_det.assign(uint64_t {grupos} * 128u, 0.0f);
@@ -1927,7 +1948,7 @@ inline const char* const kMotNat[NN] = {"ruta B vista", "forma", "tabla", "CB", 
 inline bool (*g_vigilada)(uint64_t at, uint64_t n) = nullptr;
 // (paso 2f) Una salida PISADA (lo escrito por la CPU cambio antes de que el juego lo leyera) apaga el modo nativo para
 // toda la partida: todo vuelve al camino de la GPU.
-inline std::atomic<bool> g_pisado {false};
+inline std::atomic<bool> g_pisado {false}; // (05/12) solo informa: ya no apaga nada
 // (05/12) Log 20261205-022343-690: UNA sola PISADA (0x200bc0000, escrita por una CASCADA nativa hace 124 ms y luego
 // reutilizada por un cull principal que fue a la GPU) apago el modo nativo toda la partida: era una comparacion con una
 // escritura VIEJA de otro dispatch (misma direccion, el juego recicla el bufer). Ahora: (a) solo se compara lo escrito
@@ -1936,9 +1957,38 @@ inline std::atomic<bool> g_pisado {false};
 inline std::atomic<int64_t>  g_pisado_hasta {0};
 inline std::atomic<int>      g_n_pisadas {0};
 inline std::atomic<uint64_t> g_pisado_viejas {0};
-[[nodiscard]] inline bool Parado() noexcept {
-	return g_pisado.load(std::memory_order_relaxed) || AhoraNs() < g_pisado_hasta.load(std::memory_order_relaxed);
+// (05/12, requisito: el nativo SIEMPRE encendido) Ya no hay apagado global ni parada de 30 s: una PISADA o FALTA REAL
+// excluye solo ESA salida (direccion) y su pagina de 4 KiB: sus dispatches van a la GPU el resto de la partida; todo lo
+// demas sigue nativo. g_pisado / g_pisado_hasta quedan solo como contadores (nunca paran).
+inline std::mutex&                   g_excl_m = *new std::mutex;
+inline std::unordered_set<uint64_t>& g_excl   = *new std::unordered_set<uint64_t>; // paginas de 4 KiB excluidas
+inline std::atomic<uint32_t>         g_excl_n {0};
+inline void Excluir(uint64_t at, uint64_t n, const char* por) {
+	if (at < 0x10000) return;
+	n = std::max<uint64_t>(n, 4);
+	uint32_t nuevas = 0;
+	{
+		std::lock_guard lock(g_excl_m);
+		if (g_excl.size() >= 4096) return; // acotado
+		for (uint64_t p = at >> 12u; p <= (at + n - 1u) >> 12u; ++p) nuevas += g_excl.insert(p).second ? 1u : 0u;
+	}
+	if (nuevas != 0) {
+		const uint32_t t = g_excl_n.fetch_add(nuevas, std::memory_order_relaxed) + nuevas;
+		std::printf("[cull-nativo-ab] EXCLUIDA por %s: salida 0x%llx (%llu bytes, %u paginas nuevas, %u en total): esos dispatches a la GPU; "
+		            "el resto sigue NATIVO\n",
+		            por, static_cast<unsigned long long>(at), static_cast<unsigned long long>(n), nuevas, t);
+		std::fflush(stdout);
+	}
 }
+[[nodiscard]] inline bool Excluida(uint64_t at, uint64_t n) {
+	if (g_excl_n.load(std::memory_order_relaxed) == 0) return false;
+	n = std::max<uint64_t>(n, 4);
+	std::lock_guard lock(g_excl_m);
+	for (uint64_t p = at >> 12u; p <= (at + n - 1u) >> 12u; ++p)
+		if (g_excl.count(p) != 0) return true;
+	return false;
+}
+[[nodiscard]] inline bool Parado() noexcept { return false; }
 // (05/12, log 20261205-025320-202: escritos 88 en toda la partida con 0 rechazos contados) Por que va cada cull/cascada del
 // envio a la GPU o a nativo, por ventana de 5 s: el "a la GPU" de la linea MODO NATIVO eran solo las cascadas.
 enum Puerta : int { PNativo, PVentana, PParado, PVigia, PLote, PVerif, PRoto, PN };
@@ -1989,8 +2039,11 @@ inline void NotaHook(uint64_t ns) noexcept {
 inline std::mutex& g_escritos_m = *new std::mutex;
 inline auto&       g_escritos   = *new std::unordered_map<uint64_t, std::vector<uint32_t>>;
 inline std::unordered_map<uint64_t, int64_t>& g_esc_ns  = *new std::unordered_map<uint64_t, int64_t>;
-inline void GuardarEscrito(uint64_t at, const std::vector<uint32_t>& v) {
+inline std::unordered_map<uint64_t, uint8_t>& g_esc_tipo = *new std::unordered_map<uint64_t, uint8_t>; // 0 cull, 1 cascada
+inline void GuardarEscrito(uint64_t at, const std::vector<uint32_t>& v, uint8_t tipo = 0) {
 	std::lock_guard lock(g_escritos_m);
+	if (g_esc_tipo.size() > 8192) g_esc_tipo.clear();
+	g_esc_tipo[at] = tipo;
 	if (g_escritos.size() > 8192) g_escritos.clear();
 	g_escritos[at] = v;
 	if (g_esc_ns.size() > 8192) g_esc_ns.clear();
@@ -2021,12 +2074,17 @@ template <typename LeerJuego>
 inline void ComprobarNativa(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego) {
 	std::vector<uint32_t> esc;
 	int64_t               t_esc = 0;
+	uint8_t               tipo  = 0;
 	{
 		std::lock_guard lock(g_escritos_m);
 		const auto it = g_escritos.find(at);
 		if (it == g_escritos.end()) return;
 		esc = std::move(it->second);
 		g_escritos.erase(it); // (05/12) cada escritura se compara una sola vez
+		if (const auto kt = g_esc_tipo.find(at); kt != g_esc_tipo.end()) {
+			tipo = kt->second;
+			g_esc_tipo.erase(kt);
+		}
 		if (const auto jt = g_esc_ns.find(at); jt != g_esc_ns.end()) {
 			t_esc = jt->second;
 			g_esc_ns.erase(jt);
@@ -2043,28 +2101,21 @@ inline void ComprobarNativa(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego)
 	const bool igual = std::memcmp(g.data(), esc.data(), n) == 0;
 	(igual ? g_nat.intactos : g_nat.pisados).fetch_add(1, std::memory_order_relaxed);
 	if (!igual) {
-		const int np = g_n_pisadas.fetch_add(1, std::memory_order_relaxed) + 1;
-		if (np >= 3) {
-			if (!g_pisado.exchange(true)) {
-				std::printf("[cull-nativo-ab] salida PISADA (%d.a): modo nativo APAGADO para toda la partida (todo a la GPU como siempre)\n", np);
-				std::fflush(stdout);
-			}
-		} else {
-			g_pisado_hasta.store(AhoraNs() + 30'000'000'000ll, std::memory_order_relaxed);
-			std::printf("[cull-nativo-ab] salida PISADA (%d.a de 3): modo nativo PARADO 30 s (todo a la GPU); vuelve solo\n", np);
-			std::fflush(stdout);
-		}
+		g_n_pisadas.fetch_add(1, std::memory_order_relaxed);
+		Excluir(at, n, tipo == 1 ? "PISADA (cascada)" : "PISADA (cull principal)");
 	}
 	if (!igual) {
 		static std::atomic<int> avisos {0};
-		if (avisos.fetch_add(1) < 10) {
+		if (avisos.fetch_add(1) < 20) {
 			uint32_t w = 0;
 			while (w + 1u < (n + 3u) / 4u && g[w] == esc[w]) ++w;
 			const int64_t ahora = AhoraNs();
 			std::printf("[cull-nativo-ab] PISADO: salida nativa 0x%llx (%llu bytes) cambio entre la escritura de la CPU (hace %.2f ms) y la lectura "
-			            "del juego: palabra %u (+0x%x) CPU 0x%08x memoria 0x%08x | ultima tabla traducida en esa salida 0x%llx (paso 3x)\n",
+			            "del juego: palabra %u (+0x%x) CPU 0x%08x memoria 0x%08x | ultima tabla traducida en esa salida 0x%llx (paso 3x) | %s (CS %s), "
+			            "HiZ de la CPU en nativo %d\n",
 			            static_cast<unsigned long long>(at), static_cast<unsigned long long>(n), t_esc ? (ahora - t_esc) / 1e6 : -1.0, w, w * 4u, esc[w], g[w],
-			            static_cast<unsigned long long>(TablaTraducida(at)));
+			            static_cast<unsigned long long>(TablaTraducida(at)), tipo == 1 ? "cascada" : "cull principal",
+			            tipo == 1 ? "8a7314e3c98ff22e" : "f133d4a008c3259d", HizCpuNativo() ? 1 : 0);
 			// Salidas de culls a la GPU que se solapan con esta (en los ultimos 2 s): quien la escribe.
 			std::lock_guard lock(g_salgpu_m);
 			int impresas = 0;
@@ -2144,7 +2195,7 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 		}
 		for (int k = 0; k < 2; ++k) {
 			const int e = escribir(ins.salidas[k], rc_r.bits[k].data(), uint64_t {ins.grupos} * 4u);
-			if (e == 1) GuardarEscrito(ins.salidas[k], rc_r.bits[k]);
+			if (e == 1) GuardarEscrito(ins.salidas[k], rc_r.bits[k], 1);
 			if (e == 1) g_nat.escritos.fetch_add(1, std::memory_order_relaxed);
 			else g_nat.fallo_escritura.fetch_add(1, std::memory_order_relaxed);
 		}
@@ -2159,7 +2210,9 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 	{
 		std::shared_lock lock(g_estado_sm);
 		EstValeNuevo();
+		t_salida_nativa = true; // (05/12) lo que se escribe: sin HiZ de la CPU
 		rc = Calcular(ins.sgpr.data(), 14, ins.grupos, &r, sal, estado, leer, false);
+		t_salida_nativa = false;
 	}
 	g_nat.grupo_ns[1].fetch_add(static_cast<uint64_t>(AhoraNs() - tc), std::memory_order_relaxed);
 	g_nat.grupo_n[0].fetch_add(1, std::memory_order_relaxed);
@@ -2285,6 +2338,7 @@ inline void InvalidarPaginas(uint64_t at, uint64_t n) noexcept {
 }
 template <typename Limpio, typename Ocupada>
 inline bool SalidaLista(uint64_t at, uint64_t n, Limpio&& limpio, Ocupada&& ocupada) {
+	if (Excluida(at, n)) return false; // (05/12) exclusion fina por PISADA / FALTA REAL
 	// (paso 2f) Log 20261203-205912-171: 14 salidas PISADAS (paginas enteras, 0x200c12000...) al permitir paginas vigiladas
 	// por bytes vecinos de la GPU: la lectura de vuelta / put-in de esa pagina trajo bytes viejos encima de los de la CPU.
 	// Vuelve la regla de v2b: nunca en una pagina vigilada (se mira SIEMPRE, tambien con la cache: es barato).
@@ -2498,7 +2552,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		// (paso 3f) Vuelve el rechazo SIEMPRE: en 3e (log 20261203-223048) dejarlos pasar con la HiZ de la CPU dio una PISADA
 		// (salidas 0x200c92000/0x200c27180/0x200c94390) y el grupo de hilos de 270 a 710 ms por 5 s.
 		if (h < 0.0f) return no(NHizDesc);
-		if (h > HizMax() && HizCpuUsable() == nullptr) return no(NHizMucho); // (hiz-cpu: con HiZ en la CPU, nativo)
+		if (h > HizMax() && (!HizCpuNativo() || HizCpuUsable() == nullptr)) return no(NHizMucho); // (05/12: sin HiZ de la CPU, a la GPU con su HiZ) // (hiz-cpu: con HiZ en la CPU, nativo)
 	}
 	// Las salidas: sin bytes de la GPU (si no, la escritura de la CPU chocaria con lo que la GPU posee ahi).
 	for (int k = 0; k < 4; ++k) {
@@ -3355,7 +3409,7 @@ inline void InformeAb(double fot_total) {
 	            "vigilada (a la GPU) %llu%s\n",
 	            static_cast<unsigned long long>(x(g_nat.casc_nativos)), static_cast<unsigned long long>(x(g_nat.casc_gpu)),
 	            static_cast<unsigned long long>(x(g_nat.pag_cache)), static_cast<unsigned long long>(x(g_nat.pag_comprobadas)),
-	            static_cast<unsigned long long>(x(g_nat.pag_vigiladas)), g_pisado.load() ? " | APAGADO por una salida PISADA" : "");
+	            static_cast<unsigned long long>(x(g_nat.pag_vigiladas)), g_excl_n.load() != 0 ? " | hay salidas EXCLUIDAS (a la GPU)" : "");
 	{
 		std::string et, fa;
 		for (int i = 0; i < 8; ++i)
@@ -3793,9 +3847,10 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 				const uint32_t i = w * 32u + static_cast<uint32_t>(std::countr_zero(f));
 				const bool real = !(i < r->frontera.size() && r->frontera[i]);
 				(real ? g_faltan_reales : g_faltan_frontera).fetch_add(1, std::memory_order_relaxed);
-				if (real && r->verif && r->completo && !g_pisado.exchange(true)) { // (paso 3j)
-					std::printf("[cull-nativo-ab] FALTA REAL en un DCB de verificacion (dispatch %llu, salida %d, trozo %u): modo nativo APAGADO "
-					            "para toda la partida\n",
+				if (real && r->verif && r->completo) Excluir(at, uint64_t {r->bits[k].size()} * 4u, r->cascada ? "FALTA REAL (cascada)" : "FALTA REAL (cull principal)");
+				if (real && r->verif && r->completo && !g_pisado.exchange(true)) { // (paso 3j; 05/12: solo informa la 1a, ya no apaga)
+					std::printf("[cull-nativo-ab] FALTA REAL en un DCB de verificacion (dispatch %llu, salida %d, trozo %u): salida EXCLUIDA (a la GPU), "
+					            "el resto sigue nativo\n",
 					            static_cast<unsigned long long>(r->seq), k, i);
 					// (paso 3x) Todo lo necesario para diagnosticarla en una sola partida.
 					const int mo = i < r->motivo.size() ? r->motivo[i] : -1;
@@ -4043,7 +4098,7 @@ inline void Informe(uint64_t frames) {
 		            static_cast<unsigned long long>(fre));
 	}
 	std::printf("[cull-nativo] MODO NATIVO: %s | culls nativos (acum.) escritos %llu, cascadas nativas %llu, a la GPU %llu | salidas tras el asentado: intactas %llu, PISADAS %llu, viejas no comparadas %llu\n",
-	            !VentanaNativa() ? "apagado" : g_pisado.load() ? "APAGADO (3 PISADAS)" : Parado() ? "PARADO 30 s por una PISADA" : "CALCULANDO",
+	            !VentanaNativa() ? "apagado" : g_excl_n.load() != 0 ? "CALCULANDO (con salidas excluidas)" : "CALCULANDO",
 	            static_cast<unsigned long long>(g_nat.escritos.load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(g_nat.casc_nativos.load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(g_nat.casc_gpu.load(std::memory_order_relaxed)),
