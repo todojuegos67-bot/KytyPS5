@@ -2208,6 +2208,7 @@ inline const char* const kEtiqNo[8] = {"no es un 1 de 64 bits", "etiq-lote", "so
 inline void NotaEtiqNo(int m) noexcept {
 	if (m >= 0 && m < 8) g_nat.etiq_no[m].fetch_add(1, std::memory_order_relaxed);
 }
+inline void DrenarEtiq(bool esperar, bool grupo = false); // (05/12 b, abajo)
 // Quien anota la etiqueta para los WAIT_REG_MEM (sombra de etiquetas), puesta por graphicsRun.cpp.
 inline void (*g_nota_etiqueta)(uint64_t at, uint64_t valor) = nullptr;
 template <typename Escribir, typename LeerCrudo>
@@ -2361,6 +2362,7 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 					g_nat.q.erase(g_nat.q.begin(), g_nat.q.begin() + static_cast<std::ptrdiff_t>(nq));
 				}
 				for (auto& ins: lote) HacerNativo(ins, escribir, leer_crudo);
+				DrenarEtiq(false, true); // (05/12 b) etiquetas del XPR encoladas detras de estos culls
 				if (g_nat.pendientes.fetch_sub(static_cast<int64_t>(lote.size()), std::memory_order_acq_rel) != static_cast<int64_t>(lote.size()))
 					continue; // (quedan otros: el ultimo escribe las etiquetas)
 				std::lock_guard lock(g_nat.m);
@@ -3094,44 +3096,169 @@ inline std::atomic<uint64_t> g_listo_ns {0}, g_listo_max {0}, g_listo_n {0}, g_l
 	static const bool v = [] { const char* e = std::getenv("KYTY_CULL_DIFERIR"); return !(e != nullptr && e[0] == '0'); }();
 	return v;
 }
+// (05/12 b) Cada cull diferido guarda sus salidas (rangos de bits) para que solo esperen las copias/escrituras que las
+// tocan. `todo`: salidas desconocidas (cualquier copia o escritura espera).
+struct DifSal {
+	Listo    st;
+	bool     todo = false;
+	uint8_t  n    = 0;
+	uint64_t lo[6] {}, hi[6] {};
+};
 inline std::mutex&              g_dif_m = *new std::mutex;
-inline std::vector<Listo>&      g_dif   = *new std::vector<Listo>;
+inline std::vector<DifSal>&     g_dif   = *new std::vector<DifSal>;
 inline std::atomic<int>         g_dif_n {0};
 inline std::atomic<uint64_t>    g_dif_vaciados {0}, g_dif_atascos {0};
-inline void Diferido(Listo st) {
+inline void Diferido(Listo st, const uint64_t* bases = nullptr, int nb = 0, uint64_t bytes = 0) {
 	if (!st) return;
+	DifSal d;
+	d.st = std::move(st);
+	if (bases == nullptr || nb <= 0 || bytes == 0) d.todo = true;
+	else
+		for (int k = 0; k < nb && k < 6; ++k)
+			if (bases[k] >= 0x10000) d.lo[d.n] = bases[k], d.hi[d.n] = bases[k] + bytes, ++d.n;
 	std::lock_guard lock(g_dif_m);
-	g_dif.push_back(std::move(st));
+	g_dif.push_back(std::move(d));
 	g_dif_n.store(static_cast<int>(g_dif.size()), std::memory_order_release);
 }
+[[nodiscard]] inline bool Hecho(const Listo& st) noexcept {
+	const int e = st->load(std::memory_order_acquire);
+	return e == 2 || e == 3;
+}
+// Espera (sin cancelar: el grupo siempre lo termina) a que esten escritos; tope de seguridad 100 ms. True = espero algo.
+inline bool EsperarDif(const std::vector<DifSal>& v, int64_t t0) {
+	bool espero = false;
+	for (const auto& d: v) {
+		for (int vuelta = 0; !Hecho(d.st); ++vuelta) {
+			espero = true;
+			if (AhoraNs() - t0 > 100'000'000) {
+				g_dif_atascos.fetch_add(1, std::memory_order_relaxed);
+				std::printf("[cull-nativo] AVISO: culls diferidos sin escribir tras 100 ms (%zu en el lote)\n", v.size());
+				std::fflush(stdout);
+				return espero;
+			}
+			if (vuelta < 64) _mm_pause();
+			else std::this_thread::yield();
+		}
+	}
+	return espero;
+}
+// (05/12 b, KYTY_CULL_DIF_ETIQ) La etiqueta del XPR (WRITE_DATA de un 1 de 64 bits, Ghidra 0x912960 -> 0x1d18830(cb, 0,
+// 0x53, 2, etiqueta, 1)) con culls diferidos sin escribir: no espera el render. Se encola con ESOS culls (los saltados
+// antes de ella, en este orden de PM4) y la escribe quien vea el ultimo escrito: el grupo de hilos al terminar un lote, o
+// el render (sin esperar) en cada paquete. Orden: las etiquetas se escriben en el orden en que llegaron; y mientras haya
+// alguna encolada, todo paquete que escriba memoria del juego o sea un fin de pipe espera a la cola entera (VaciarDiferidos):
+// ninguna escritura posterior del PM4 adelanta a la etiqueta.
+struct EtiqDif {
+	uint64_t            at = 0, valor = 0;
+	int64_t             t0 = 0;
+	std::vector<DifSal> dep;
+};
+inline std::mutex&            g_eq_m = *new std::mutex;
+inline std::deque<EtiqDif>&   g_eq   = *new std::deque<EtiqDif>;
+inline std::atomic<int>       g_eq_n {0};
+inline std::atomic<uint64_t>  g_eq_encoladas {0}, g_eq_directas {0}, g_eq_por_render {0}, g_eq_por_grupo {0}, g_eq_esperadas {0},
+                              g_eq_lat_ns {0}, g_eq_lat_max {0}, g_eq_fallo {0};
+[[nodiscard]] inline bool DifEtiqOn() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CULL_DIF_ETIQ");
+		const bool  r = !(v != nullptr && v[0] == '0');
+		std::printf("[cull-nativo] etiqueta del XPR sin esperar a los culls diferidos (la escribe quien termine): %s "
+		            "(KYTY_CULL_DIF_ETIQ=0 vuelve a esperar en cada paquete lector)\n", r ? "SI" : "NO");
+		std::fflush(stdout);
+		return r;
+	}();
+	return on;
+}
+inline void EscribirEtiqDif(const EtiqDif& e) {
+	if (!g_escribir_etiq || g_escribir_etiq(e.at, &e.valor, 8) == 0) g_eq_fallo.fetch_add(1, std::memory_order_relaxed);
+	else if (g_nota_etiqueta != nullptr) g_nota_etiqueta(e.at, e.valor);
+	const uint64_t lat = static_cast<uint64_t>(AhoraNs() - e.t0);
+	g_eq_lat_ns.fetch_add(lat, std::memory_order_relaxed);
+	uint64_t m = g_eq_lat_max.load(std::memory_order_relaxed);
+	while (lat > m && !g_eq_lat_max.compare_exchange_weak(m, lat, std::memory_order_relaxed)) {}
+}
+// Escribe, en orden, las etiquetas encoladas cuyos culls ya estan escritos. `esperar`: el render, que espera a toda la cola.
+inline void DrenarEtiq(bool esperar, bool grupo) {
+	if (g_eq_n.load(std::memory_order_acquire) == 0) return;
+	std::lock_guard lock(g_eq_m);
+	const int64_t t0 = AhoraNs();
+	while (!g_eq.empty()) {
+		auto& e = g_eq.front();
+		if (esperar) {
+			EsperarDif(e.dep, t0);
+			g_eq_esperadas.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			bool listo = true;
+			for (const auto& d: e.dep)
+				if (!Hecho(d.st)) { listo = false; break; }
+			if (!listo && t0 - e.t0 < 100'000'000) break;
+			if (!listo) { // (tope de seguridad, como la vigia de las aplazadas: no deberia; el juego no espera para siempre)
+				g_dif_atascos.fetch_add(1, std::memory_order_relaxed);
+				std::printf("[cull-nativo] AVISO: etiqueta del XPR encolada sin sus culls tras 100 ms: se escribe igual\n");
+				std::fflush(stdout);
+			}
+			(grupo ? g_eq_por_grupo : g_eq_por_render).fetch_add(1, std::memory_order_relaxed);
+		}
+		EscribirEtiqDif(e);
+		g_eq.pop_front();
+		g_eq_n.store(static_cast<int>(g_eq.size()), std::memory_order_release);
+	}
+}
+// Hilo de render: la etiqueta `at` (un 1 de 64 bits) detras de los culls diferidos. True = encolada (no escribir ahora).
+inline bool EncolarEtiqDif(uint64_t at, uint64_t valor) {
+	EtiqDif e;
+	{
+		std::lock_guard lock(g_dif_m);
+		e.dep.swap(g_dif);
+		g_dif_n.store(0, std::memory_order_release);
+	}
+	// Los ya escritos no hacen falta (y sin ninguno pendiente ni cola, se escribe ya).
+	e.dep.erase(std::remove_if(e.dep.begin(), e.dep.end(), [](const DifSal& d) { return Hecho(d.st); }), e.dep.end());
+	std::lock_guard lock(g_eq_m);
+	if (e.dep.empty() && g_eq.empty()) {
+		g_eq_directas.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	e.at = at, e.valor = valor, e.t0 = AhoraNs();
+	g_eq.push_back(std::move(e));
+	g_eq_n.store(static_cast<int>(g_eq.size()), std::memory_order_release);
+	g_eq_encoladas.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+// Rango [lo, hi) que solapa una salida de un cull diferido (o de una etiqueta encolada). Raro (copias): con cerrojos.
+[[nodiscard]] inline bool SolapaDif(uint64_t lo, uint64_t hi) {
+	const auto toca = [&](const DifSal& d) {
+		if (d.todo) return true;
+		for (int k = 0; k < d.n; ++k)
+			if (lo < d.hi[k] && d.lo[k] < hi) return true;
+		return false;
+	};
+	{
+		std::lock_guard lock(g_dif_m);
+		for (const auto& d: g_dif)
+			if (toca(d)) return true;
+	}
+	if (g_eq_n.load(std::memory_order_acquire) != 0) {
+		std::lock_guard lock(g_eq_m);
+		for (const auto& e: g_eq)
+			for (const auto& d: e.dep)
+				if (toca(d)) return true;
+	}
+	return false;
+}
+// Todo lo saltado, escrito: las etiquetas encoladas (en orden, detras de sus culls) y los culls diferidos.
 inline void VaciarDiferidos() {
+	DrenarEtiq(true);
 	if (g_dif_n.load(std::memory_order_acquire) == 0) return;
-	std::vector<Listo> v;
+	std::vector<DifSal> v;
 	{
 		std::lock_guard lock(g_dif_m);
 		v.swap(g_dif);
 		g_dif_n.store(0, std::memory_order_release);
 	}
 	if (v.empty()) return;
-	const int64_t t0 = AhoraNs();
-	bool espero = false;
-	for (const auto& st: v) {
-		for (int vuelta = 0;; ++vuelta) {
-			const int e = st->load(std::memory_order_acquire);
-			if (e == 2 || e == 3) break;
-			espero = true;
-			// Sin cancelar (2842aaea6): el grupo siempre lo termina. Tope de seguridad 100 ms (no deberia): sigue y lo avisa.
-			if (AhoraNs() - t0 > 100'000'000) {
-				g_dif_atascos.fetch_add(1, std::memory_order_relaxed);
-				std::printf("[cull-nativo] AVISO: culls diferidos sin escribir tras 100 ms (%zu en el lote)\n", v.size());
-				std::fflush(stdout);
-				break;
-			}
-			if (vuelta < 64) _mm_pause();
-			else std::this_thread::yield();
-		}
-		if (AhoraNs() - t0 > 100'000'000) break;
-	}
+	const int64_t t0     = AhoraNs();
+	const bool    espero = EsperarDif(v, t0);
 	g_dif_vaciados.fetch_add(v.size(), std::memory_order_relaxed);
 	if (espero) {
 		const uint64_t ns = static_cast<uint64_t>(AhoraNs() - t0);
@@ -3625,7 +3752,11 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 		Listo st;
 		if (TomarReclamo(ta, sal0, &st)) {
 			if (Diferir() && st) { // (06/12) saltado ya; la espera, junta, antes del primer lector
-				Diferido(std::move(st));
+				uint64_t bs[6] {};
+				int      nb = 0;
+				if (lt)
+					for (int k = casc ? 0 : 2; k < (casc ? 2 : 6); ++k) bs[nb++] = tt[k].Base();
+				Diferido(std::move(st), bs, nb, uint64_t {gx} * 4u);
 				g_env.saltados.fetch_add(1, std::memory_order_relaxed);
 				return true;
 			}
@@ -3646,7 +3777,7 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 	                   (casc ? ConsumirCascada(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio)
 	                         : ConsumirPrincipal(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio));
 	if (hecho && Diferir() && t_listo_ult) { // (06/12)
-		Diferido(std::move(t_listo_ult));
+		Diferido(std::move(t_listo_ult), t_salidas, t_n_salidas, uint64_t {gx} * 4u);
 		t_listo_ult.reset();
 		return true;
 	}
@@ -3663,7 +3794,9 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 // Antes de escribir una etiqueta (WRITE_DATA / fin de pipe) en el hilo que traduce: los culls nativos pendientes,
 // escritos (el juego lee los bits en cuanto ve la etiqueta). Con tope de seguridad: avisa si pasa de 50 ms.
 inline void AntesDeEtiqueta(bool fin_de_pipe = false) {
-	VaciarDiferidos(); // (06/12) la etiqueta lee (el juego) detras de los bits
+	// (05/12 b) Un fin de pipe sin etiquetas encoladas no espera a los diferidos (no lee las mascaras: solo la CPU, detras de
+	// la etiqueta del XPR). Con alguna encolada, si: no la adelanta. KYTY_CULL_DIF_ETIQ=0 vuelve.
+	if (!(fin_de_pipe && DifEtiqOn() && g_eq_n.load(std::memory_order_acquire) == 0)) VaciarDiferidos(); // (06/12)
 	if (g_nat.pendientes.load(std::memory_order_acquire) == 0) return;
 	if (!fin_de_pipe && EtiquetaSinEspera()) return; // (05/12) los bits saltados ya estan escritos
 	if (fin_de_pipe) { // (paso 2d) un fin de pipe no espera: solo la CPU lee los bits, detras de la etiqueta del XPR (aplazada)

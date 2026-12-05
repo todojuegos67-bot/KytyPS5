@@ -368,6 +368,105 @@ static bool CullNativoSinLector(uint32_t opcode, uint32_t header) {
 		default: return false;
 	}
 }
+// (05/12 b) Cuanto y donde espera el render a los culls diferidos (clave: opcode, o 256 + R_ de un NOP), y los paquetes
+// que ya no esperan. Solo el hilo de render los toca; una linea [cull-nativo] DIFERIDOS POR PAQUETE cada 5 s.
+namespace CullDifCenso {
+inline uint64_t g_n[320] {}, g_ns[320] {}, g_libres[320] {};
+inline int64_t  g_t0 = 0;
+inline int Clave(uint32_t opcode, uint32_t header) { return opcode == Pm4::IT_NOP ? 256 + static_cast<int>(KYTY_PM4_R(header)) : static_cast<int>(opcode); }
+inline const char* Nombre(int k, char* buf) {
+	switch (k) {
+		case Pm4::IT_WRITE_DATA: return "WRITE_DATA"; case Pm4::IT_COPY_DATA: return "COPY_DATA"; case Pm4::IT_DMA_DATA: return "DMA_DATA";
+		case Pm4::IT_CP_DMA: return "CP_DMA"; case Pm4::IT_WAIT_REG_MEM: return "WAIT_REG_MEM"; case Pm4::IT_WAIT_REG_MEM_64: return "WAIT_REG_MEM_64";
+		case Pm4::IT_COND_EXEC: return "COND_EXEC"; case Pm4::IT_RELEASE_MEM: return "RELEASE_MEM"; case Pm4::IT_EVENT_WRITE_EOP: return "EVENT_WRITE_EOP";
+		case Pm4::IT_EVENT_WRITE_EOS: return "EVENT_WRITE_EOS"; case Pm4::IT_MEM_SEMAPHORE: return "MEM_SEMAPHORE"; case Pm4::IT_SET_PREDICATION: return "SET_PREDICATION";
+		case 256 + Pm4::R_ZERO: return "NOP R_ZERO"; case 256 + Pm4::R_WRITE_DATA: return "NOP R_WRITE_DATA"; case 256 + Pm4::R_RELEASE_MEM: return "NOP R_RELEASE_MEM";
+		case 256 + Pm4::R_DMA_DATA: return "NOP R_DMA_DATA"; case 256 + Pm4::R_FLIP: return "NOP R_FLIP"; case 256 + Pm4::R_WAIT_FLIP_DONE: return "NOP R_WAIT_FLIP_DONE";
+		case 256 + Pm4::R_ACQUIRE_MEM: return "NOP R_ACQUIRE_MEM"; case 256 + Pm4::R_DRAW_RESET: return "NOP R_DRAW_RESET"; case 256 + Pm4::R_PUSH_MARKER: return "NOP R_PUSH_MARKER";
+		case 256 + Pm4::R_POP_MARKER: return "NOP R_POP_MARKER";
+		default: std::snprintf(buf, 24, k >= 256 ? "NOP R_0x%02x" : "op 0x%02x", k >= 256 ? k - 256 : k); return buf;
+	}
+}
+inline void Informe() {
+	const int64_t ahora = CullNativo::AhoraNs();
+	if (g_t0 == 0) g_t0 = ahora;
+	if (ahora - g_t0 < 5'000'000'000) return;
+	const double seg = static_cast<double>(ahora - g_t0) / 1e9;
+	g_t0             = ahora;
+	int orden[320];
+	for (int k = 0; k < 320; ++k) orden[k] = k;
+	std::sort(orden, orden + 320, [](int a, int b) { return g_ns[a] > g_ns[b]; });
+	char linea[1400];
+	int  w = std::snprintf(linea, sizeof linea, "[cull-nativo] DIFERIDOS POR PAQUETE (%.1f s): espera", seg);
+	double tot = 0;
+	for (int k = 0; k < 320; ++k) tot += static_cast<double>(g_ns[k]);
+	w += std::snprintf(linea + w, sizeof linea - w, " total %.2f ms/s;", tot / 1e6 / seg);
+	char buf[24];
+	for (int i = 0; i < 8 && g_n[orden[i]] != 0 && w < 1200; ++i) {
+		const int k = orden[i];
+		w += std::snprintf(linea + w, sizeof linea - w, " %s %llu x %.2f ms/s;", Nombre(k, buf), static_cast<unsigned long long>(g_n[k]),
+		                   static_cast<double>(g_ns[k]) / 1e6 / seg);
+	}
+	w += std::snprintf(linea + w, sizeof linea - w, " SIN ESPERA:");
+	for (int k = 0; k < 320 && w < 1350; ++k)
+		if (g_libres[k] != 0) w += std::snprintf(linea + w, sizeof linea - w, " %s %llu;", Nombre(k, buf), static_cast<unsigned long long>(g_libres[k]));
+	std::printf("%s\n", linea);
+	std::printf("[cull-nativo] ETIQUETAS XPR TRAS DIFERIDOS: encoladas %llu, directas %llu, escritas por el grupo %llu / por el render %llu / "
+	            "esperadas %llu, latencia media %.3f ms max %.3f ms, fallos %llu\n",
+	            static_cast<unsigned long long>(CullNativo::g_eq_encoladas.exchange(0)), static_cast<unsigned long long>(CullNativo::g_eq_directas.exchange(0)),
+	            static_cast<unsigned long long>(CullNativo::g_eq_por_grupo.load()), static_cast<unsigned long long>(CullNativo::g_eq_por_render.load()),
+	            static_cast<unsigned long long>(CullNativo::g_eq_esperadas.load()),
+	            [] { const uint64_t n = CullNativo::g_eq_por_grupo.exchange(0) + CullNativo::g_eq_por_render.exchange(0) + CullNativo::g_eq_esperadas.exchange(0);
+	                 return n != 0 ? static_cast<double>(CullNativo::g_eq_lat_ns.exchange(0)) / 1e6 / static_cast<double>(n) : 0.0; }(),
+	            static_cast<double>(CullNativo::g_eq_lat_max.exchange(0)) / 1e6, static_cast<unsigned long long>(CullNativo::g_eq_fallo.load()));
+	std::fflush(stdout);
+	std::memset(g_n, 0, sizeof g_n), std::memset(g_ns, 0, sizeof g_ns), std::memset(g_libres, 0, sizeof g_libres);
+}
+} // namespace CullDifCenso
+// (05/12 b) La etiqueta del XPR que llega con culls diferidos: el bucle no espera; WriteData la encola (t_etiq_dif).
+static thread_local bool t_etiq_dif = false;
+// (05/12 b, KYTY_CULL_DIF_ETIQ=0 lo quita) Paquetes que NO leen las salidas del cull (Ghidra: solo la CPU las lee, en
+// 0xa1f290 -> 0xad8bc0 / 0xad92f0, detras de la etiqueta del XPR) y no escriben encima de ellas:
+//  - la etiqueta del XPR (WRITE_DATA de 1 de 64 bits): no espera; WriteData la encola detras de los culls (los escribe el grupo);
+//  - otro WRITE_DATA, COPY_DATA, DMA_DATA: solo si sus rangos (origen y destino) no solapan salidas pendientes y no hay
+//    etiquetas encoladas (orden de escrituras);
+//  - fin de pipe (RELEASE_MEM / EOP / EOS / NOP R_RELEASE_MEM) y WAIT_REG_MEM: no leen las mascaras; solo sin etiquetas
+//    encoladas (un fin de pipe no adelanta a la etiqueta; un WAIT_REG_MEM sobre ella se suspende hasta que la escriba el grupo).
+// Todo lo demas (COND_EXEC, NOPs R_ del emulador, desconocidos...) espera como antes.
+static bool CullNativoDifLibre(const uint32_t* p, uint32_t remaining_dw, uint32_t opcode, uint32_t header) {
+	if (!CullNativo::DifEtiqOn() || Spec::Current() != nullptr) return false;
+	const uint32_t len = KYTY_PM4_LEN(header);
+	if (len > remaining_dw || (header >> 30u) != 3u) return false;
+	const bool cola = CullNativo::g_eq_n.load(std::memory_order_acquire) != 0;
+	switch (opcode) {
+		case Pm4::IT_WRITE_DATA: {
+			if (len < 5) return false;
+			const uint32_t ctl = p[1];
+			const uint64_t dst = p[2] | (static_cast<uint64_t>(p[3]) << 32u);
+			const bool     one = ((ctl >> 16u) & 0x1u) != 0;
+			if (len == 6 && !one && p[4] == 1 && p[5] == 0 && (header & 1u) == 0) {
+				t_etiq_dif = true; // (la etiqueta del XPR: WriteData la encola o, si no puede, espera alli)
+				return true;
+			}
+			return !cola && !CullNativo::SolapaDif(dst, dst + (one ? 4u : (len - 4u) * 4u));
+		}
+		case Pm4::IT_COPY_DATA: {
+			if (len != 6 || cola) return false;
+			const uint64_t src = p[2] | (static_cast<uint64_t>(p[3]) << 32u), dst = p[4] | (static_cast<uint64_t>(p[5]) << 32u);
+			return !CullNativo::SolapaDif(src, src + 8) && !CullNativo::SolapaDif(dst, dst + 8);
+		}
+		case Pm4::IT_DMA_DATA: {
+			if (len != 7 || cola) return false;
+			const uint64_t src = p[2] | (static_cast<uint64_t>(p[3]) << 32u), dst = p[4] | (static_cast<uint64_t>(p[5]) << 32u);
+			const uint64_t n   = p[6] & 0x03ffffffu;
+			return !CullNativo::SolapaDif(src, src + n + 1) && !CullNativo::SolapaDif(dst, dst + n + 1);
+		}
+		case Pm4::IT_RELEASE_MEM: case Pm4::IT_EVENT_WRITE_EOP: case Pm4::IT_EVENT_WRITE_EOS:
+		case Pm4::IT_WAIT_REG_MEM: case Pm4::IT_WAIT_REG_MEM_64: return !cola;
+		case Pm4::IT_NOP: return KYTY_PM4_R(header) == Pm4::R_RELEASE_MEM && !cola;
+		default: return false;
+	}
+}
 static bool DrawsOrDispatches(uint32_t opcode) {
 	return opcode == Pm4::IT_DRAW_INDEX_INDIRECT || opcode == Pm4::IT_DRAW_INDEX_OFFSET_2 ||
 	       opcode == Pm4::IT_DRAW_INDEX_2 || opcode == Pm4::IT_DRAW_INDEX_AUTO ||
@@ -1602,6 +1701,23 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 	}
 	if (dw_num == 0) {
 		return;
+	}
+	if (t_etiq_dif) { // (05/12 b) la etiqueta del XPR con culls diferidos: detras de ellos, sin que espere el render
+		t_etiq_dif = false;
+		const bool forma = !write_one_address && dw_num == 2 && src[0] == 1 && src[1] == 0;
+		if (!forma || m_state_only || Spec::Current() != nullptr || t_etiq_write || g_deferred_labels.count.load(std::memory_order_acquire) != 0 ||
+		    E1Pending() || ParQueues::On() || kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0) {
+			CullNativo::VaciarDiferidos(); // (como antes: espera aqui)
+		} else {
+			if (CullNativo::g_nota_etiqueta == nullptr)
+				CullNativo::g_nota_etiqueta = [](uint64_t at, uint64_t valor) {
+					if (PageManager::WatchPolled() || Libs::Graphics::GpuResourceManager::NativeAllOn()) g_processor_labels.Note(at, &valor, 8);
+				};
+			if (CullNativo::EncolarEtiqDif(reinterpret_cast<uint64_t>(dst), 1u)) {
+				CullNativo::DrenarEtiq(false); // (si el grupo ya los termino entretanto)
+				return;
+			}
+		}
 	}
 	if (!m_state_only && Spec::Current() == nullptr && CullNativo::HayPendientes() && !CullNativo::EtiquetaSinEspera()) {
 		// (paso 2b) La etiqueta del XPR (un 1 de 64 bits) con culls nativos pendientes: la escribe el grupo de hilos detras de
@@ -3220,7 +3336,21 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		EXIT_NOT_IMPLEMENTED(remaining_dw > total_dw);
 		// (06/12, cull-nativo diferido) Los culls nativos saltados se esperan juntos antes de lo primero que pueda leer sus
 		// bits: todo paquete que no sea de registros/estado (los dispatches, en Consumir: un cull nativo no espera).
-		if (CullNativo::g_dif_n.load(std::memory_order_acquire) != 0 && !CullNativoSinLector(opcode, packet_header)) CullNativo::VaciarDiferidos();
+		if (t_etiq_dif) [[unlikely]] t_etiq_dif = false; // (05/12 b) una etiqueta que no llego a WriteData
+		if (CullNativo::g_eq_n.load(std::memory_order_acquire) != 0) [[unlikely]] CullNativo::DrenarEtiq(false); // (sin esperar)
+		if ((CullNativo::g_dif_n.load(std::memory_order_acquire) != 0 || CullNativo::g_eq_n.load(std::memory_order_acquire) != 0) &&
+		    !CullNativoSinLector(opcode, packet_header)) [[unlikely]] {
+			const int k = CullDifCenso::Clave(opcode, packet_header);
+			if (CullNativoDifLibre(packet, remaining_dw, opcode, packet_header)) {
+				++CullDifCenso::g_libres[k];
+			} else {
+				const int64_t t0 = CullNativo::AhoraNs();
+				CullNativo::VaciarDiferidos();
+				++CullDifCenso::g_n[k];
+				CullDifCenso::g_ns[k] += static_cast<uint64_t>(CullNativo::AhoraNs() - t0);
+			}
+			CullDifCenso::Informe();
+		}
 		pm4_clock.Class(Pm4ClassOf(opcode));
 		pm4_clock.Key(packet_header); // (otros1)
 		CensoPm4::Packet(CensoPm4::KeyOf(packet_header)); // (w18)
