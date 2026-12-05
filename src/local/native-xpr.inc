@@ -917,11 +917,8 @@ struct RenderExecutor::NativeXprCache {
 	// Draw states leave when no draw used them for StateKeepFrames (NativeXprCollect: every StateSweepFrames, past
 	// StatesKept): their keys hold the render targets' addresses, and entering an area made a few thousand that were
 	// never used again (~3 KB each, ~25 MB a world change with what they hold).
-	// (05/12, tirones-stores) 2048 / 3600 frames dropped the states that store-sin-draw needs when the camera came back
-	// (log 20261205-204611-722: 310 stores without their draw against 23348 "sin estado"): 8192 kept, 5 min unused
-	// (~3 KB each: at most ~18 MB more).
-	static constexpr uint64_t StateSweepFrames = 600, StateKeepFrames = 18000;
-	static constexpr size_t   StatesKept       = 8192;
+	static constexpr uint64_t StateSweepFrames = 600, StateKeepFrames = 3600;
+	static constexpr size_t   StatesKept       = 2048;
 	uint64_t                  states_swept_frame = UINT64_MAX;
 	// Draw-state key of the latest draw (native or normal), for clean draws.
 	uint64_t state_key       = 0;
