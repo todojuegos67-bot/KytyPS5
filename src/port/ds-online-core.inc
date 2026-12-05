@@ -2296,7 +2296,27 @@ inline void ServeClient(Server* srv, sock_t c, std::string client) {
 			}
 			srv->requests++;
 			if (bare != "/kyty/push" && bare != "/kyty/chat" && bare != "/kyty/invocar") // (chat1, invocar1: every 2-3 s per player, and its body has the password)
-				srv->Log(client + " " + method + " " + path + " -> " + std::to_string(status) + (known ? "" : " (ruta desconocida: respuesta vacia)") + " " + body.substr(0, 400));
+			{
+				// (clave-log) /cuenta/* (login, registro, cambiar) carry the password in clear: never written to peticiones.log,
+				// only the account name and the size. Any other body: "password"/"nueva" values replaced before logging.
+				std::string shown;
+				if (bare.rfind("/cuenta/", 0) == 0) {
+					const J* n = p.Get("name");
+					shown = "{name=" + (n != nullptr ? n->AsStr().substr(0, 64) : std::string("?")) + ", contrasena oculta, " + std::to_string(body.size()) + " bytes}";
+				} else if (body.find("\"password\"") != std::string::npos || body.find("\"nueva\"") != std::string::npos) {
+					J red = p;
+					if (red.t == J::T::Obj) {
+						if (red.Get("password") != nullptr) red.Set("password", J::Str("***"));
+						if (red.Get("nueva") != nullptr) red.Set("nueva", J::Str("***"));
+						shown = Dump(red).substr(0, 400);
+					} else {
+						shown = "(cuerpo oculto: contiene una contrasena, " + std::to_string(body.size()) + " bytes)";
+					}
+				} else {
+					shown = body.substr(0, 400);
+				}
+				srv->Log(client + " " + method + " " + path + " -> " + std::to_string(status) + (known ? "" : " (ruta desconocida: respuesta vacia)") + " " + shown);
+			}
 			out = (status == 204) ? std::string() : Dump(res);
 		} else {
 			out = srv->Handle(method, path, host, client, body);
