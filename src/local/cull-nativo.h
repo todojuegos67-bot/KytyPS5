@@ -1928,6 +1928,17 @@ inline bool (*g_vigilada)(uint64_t at, uint64_t n) = nullptr;
 // (paso 2f) Una salida PISADA (lo escrito por la CPU cambio antes de que el juego lo leyera) apaga el modo nativo para
 // toda la partida: todo vuelve al camino de la GPU.
 inline std::atomic<bool> g_pisado {false};
+// (05/12) Log 20261205-022343-690: UNA sola PISADA (0x200bc0000, escrita por una CASCADA nativa hace 124 ms y luego
+// reutilizada por un cull principal que fue a la GPU) apago el modo nativo toda la partida: era una comparacion con una
+// escritura VIEJA de otro dispatch (misma direccion, el juego recicla el bufer). Ahora: (a) solo se compara lo escrito
+// hace <= 60 ms y cada escritura se compara una vez; (b) si un dispatch de esa salida va a la GPU se olvida lo escrito;
+// (c) una PISADA de verdad para el modo nativo 30 s (todo a la GPU) y solo la 3a lo apaga para toda la partida.
+inline std::atomic<int64_t>  g_pisado_hasta {0};
+inline std::atomic<int>      g_n_pisadas {0};
+inline std::atomic<uint64_t> g_pisado_viejas {0};
+[[nodiscard]] inline bool Parado() noexcept {
+	return g_pisado.load(std::memory_order_relaxed) || AhoraNs() < g_pisado_hasta.load(std::memory_order_relaxed);
+}
 struct Nat {
 	std::atomic<uint64_t> nativos {0}, rech[NN] {}, calc_ns {0}, espera_ns {0}, espera_max_ns {0}, escritos {0}, escritos_lentos {0},
 	    fallo_escritura {0}, tibios_tarde {0}, aplazadas {0}, fallo_etiqueta {0}, etiq_ns {0}, asent_nativo_saltado {0},
@@ -1987,6 +1998,11 @@ inline std::mutex&                          g_salgpu_m = *new std::mutex;
 inline std::vector<SalGpu>&                 g_salgpu   = *new std::vector<SalGpu>;
 inline void NotaSalGpu(uint64_t at, uint64_t n, bool casc, bool render = false) {
 	if (at < 0x10000 || n == 0) return;
+	{ // (05/12) esa salida la escribe ahora la GPU: lo que escribio antes la CPU ya no se compara
+		std::lock_guard lock(g_escritos_m);
+		g_escritos.erase(at);
+		g_esc_ns.erase(at);
+	}
 	std::lock_guard lock(g_salgpu_m);
 	if (g_salgpu.size() >= 8192) g_salgpu.erase(g_salgpu.begin(), g_salgpu.begin() + 4096);
 	g_salgpu.push_back({at, n, AhoraNs(), casc, render});
@@ -1995,11 +2011,21 @@ inline void NotaSalGpu(uint64_t at, uint64_t n, bool casc, bool render = false) 
 template <typename LeerJuego>
 inline void ComprobarNativa(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego) {
 	std::vector<uint32_t> esc;
+	int64_t               t_esc = 0;
 	{
 		std::lock_guard lock(g_escritos_m);
 		const auto it = g_escritos.find(at);
 		if (it == g_escritos.end()) return;
-		esc = it->second;
+		esc = std::move(it->second);
+		g_escritos.erase(it); // (05/12) cada escritura se compara una sola vez
+		if (const auto jt = g_esc_ns.find(at); jt != g_esc_ns.end()) {
+			t_esc = jt->second;
+			g_esc_ns.erase(jt);
+		}
+	}
+	if (t_esc == 0 || AhoraNs() - t_esc > 60'000'000ll) { // (05/12) escritura vieja: de otro dispatch, no comparable
+		g_pisado_viejas.fetch_add(1, std::memory_order_relaxed);
+		return;
 	}
 	const uint64_t n = std::min<uint64_t>(esc.size() * 4u, bytes);
 	thread_local std::vector<uint32_t> g;
@@ -2007,20 +2033,24 @@ inline void ComprobarNativa(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego)
 	if (n == 0 || !leer_juego(at, g.data(), n)) return;
 	const bool igual = std::memcmp(g.data(), esc.data(), n) == 0;
 	(igual ? g_nat.intactos : g_nat.pisados).fetch_add(1, std::memory_order_relaxed);
-	if (!igual && !g_pisado.exchange(true)) {
-		std::printf("[cull-nativo-ab] salida PISADA: modo nativo APAGADO para toda la partida (todo a la GPU como siempre)\n");
-		std::fflush(stdout);
+	if (!igual) {
+		const int np = g_n_pisadas.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (np >= 3) {
+			if (!g_pisado.exchange(true)) {
+				std::printf("[cull-nativo-ab] salida PISADA (%d.a): modo nativo APAGADO para toda la partida (todo a la GPU como siempre)\n", np);
+				std::fflush(stdout);
+			}
+		} else {
+			g_pisado_hasta.store(AhoraNs() + 30'000'000'000ll, std::memory_order_relaxed);
+			std::printf("[cull-nativo-ab] salida PISADA (%d.a de 3): modo nativo PARADO 30 s (todo a la GPU); vuelve solo\n", np);
+			std::fflush(stdout);
+		}
 	}
 	if (!igual) {
 		static std::atomic<int> avisos {0};
 		if (avisos.fetch_add(1) < 10) {
 			uint32_t w = 0;
 			while (w + 1u < (n + 3u) / 4u && g[w] == esc[w]) ++w;
-			int64_t t_esc = 0;
-			{
-				std::lock_guard lock(g_escritos_m);
-				if (const auto it = g_esc_ns.find(at); it != g_esc_ns.end()) t_esc = it->second;
-			}
 			const int64_t ahora = AhoraNs();
 			std::printf("[cull-nativo-ab] PISADO: salida nativa 0x%llx (%llu bytes) cambio entre la escritura de la CPU (hace %.2f ms) y la lectura "
 			            "del juego: palabra %u (+0x%x) CPU 0x%08x memoria 0x%08x | ultima tabla traducida en esa salida 0x%llx (paso 3x)\n",
@@ -3053,7 +3083,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 			i += len;
 		}
 	};
-	const bool hacer_nativo_0 = VentanaNativa() && !g_pisado.load(std::memory_order_relaxed) &&
+	const bool hacer_nativo_0 = VentanaNativa() && !Parado() &&
 	                            AhoraNs() >= g_vigia_gpu_hasta.load(std::memory_order_acquire); // (vigia)
 	if (hacer_nativo_0) {
 		// Primera pasada con una copia del estado de registros (la segunda parte del mismo estado).
@@ -3192,7 +3222,7 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 			for (int k = casc ? 0 : 2; k < (casc ? 2 : 6); ++k) NotaSalGpu(tt[k].Base(), uint64_t {gx} * 4u, casc, true);
 		return false;
 	}
-	const bool hecho = VentanaNativa() && !g_pisado.load(std::memory_order_relaxed) &&
+	const bool hecho = VentanaNativa() && !Parado() &&
 	                   (casc ? ConsumirCascada(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio)
 	                         : ConsumirPrincipal(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio));
 	if (!hecho)
@@ -3983,6 +4013,14 @@ inline void Informe(uint64_t frames) {
 		            static_cast<unsigned long long>(cs), static_cast<unsigned long long>(ct), static_cast<unsigned long long>(ff),
 		            static_cast<unsigned long long>(fre));
 	}
+	std::printf("[cull-nativo] MODO NATIVO: %s | culls nativos (acum.) escritos %llu, cascadas nativas %llu, a la GPU %llu | salidas tras el asentado: intactas %llu, PISADAS %llu, viejas no comparadas %llu\n",
+	            !VentanaNativa() ? "apagado" : g_pisado.load() ? "APAGADO (3 PISADAS)" : Parado() ? "PARADO 30 s por una PISADA" : "CALCULANDO",
+	            static_cast<unsigned long long>(g_nat.escritos.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(g_nat.casc_nativos.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(g_nat.casc_gpu.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(g_nat.intactos.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(g_nat.pisados.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(g_pisado_viejas.load(std::memory_order_relaxed)));
 	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u | muestra 1 de %u; hilo de render %.3f ms/fot "
 	            "(solo copias); cola llena %llu; salidas 1-3 no comparables %llu (dependen del LOD de la GPU, CS 62e514c79526925a); obsoletos %llu (CB ya reescrito: no comparados)\n",
 	            mot.empty() ? "ninguno" : mot.c_str(), g_cb_stride.load(std::memory_order_relaxed), g_cb_regs.load(std::memory_order_relaxed),
