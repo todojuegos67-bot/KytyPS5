@@ -4331,6 +4331,14 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 		const auto  sinst = NativeXprStateKey(buffer);
 		StoreSinDraw::Note(StoreSinDraw::PairKey(sinvs, sinps, sinsi), sinst, StoreSinDraw::Key(sinvs, sinps, sinsi, sinst), state,
 		                   topology, primitive_restart_enable, true);
+		// (05/12, draws-estado) The seed without its catalog draw state was useless: log 20261205-212808-085, 261 stores
+		// without draw against 20600 "sin estado" (the state is captured only for a store that reaches the end below).
+		// Captured here once per state key, as that path does, so a later store of this pair state finds it.
+		{
+			const auto& states_now = Catalog().NativeXprState().states;
+			const auto  have       = states_now.find(sinst);
+			if (have == states_now.end() || !have->second) NativeXprCaptureState(buffer, state, rendering, sinst);
+		}
 	}
 	if (!storable || pair == nullptr) return;
 	// (tiron1) The request's time, from its grant (TableTry) to here, whatever the store's way out.
