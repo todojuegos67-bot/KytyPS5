@@ -258,6 +258,8 @@ struct PAtk {
 	uint64_t t0, tl;
 	uint32_t pas, pas_res, res;
 	int32_t  p580, p584;
+	int32_t  s664;  // (golpe2) DmgIns+0x664 (ApplyHits/PrepareWork solo siguen si < 0)
+	uint64_t s30;   // (golpe2) DmgIns+0x30 (objetivo fijo: ApplyHits no mira el barrido)
 	int      nt;
 	Tgt      t[kTgt];
 };
@@ -318,10 +320,10 @@ inline void WhiffNear(const PAtk& a) { // con PaMutex
 	const int32_t  n   = *reinterpret_cast<const int32_t*>(tb + 0x20);
 	const uint64_t arr = *reinterpret_cast<const uint64_t*>(tb + 0x18);
 	if (!RandoMsb::GuestPtrOk(arr) || n <= 0 || n > 4096) return;
-	char buf[1024];
+	char buf[2048];
 	int  len = 0, found = 0;
 	buf[0] = '\0';
-	for (int32_t i = 0; i < n && len < 900; i++) {
+	for (int32_t i = 0; i < n && len < 1700; i++) {
 		const uint64_t c = *reinterpret_cast<const uint64_t*>(arr + static_cast<uint64_t>(i) * 8);
 		if (!RandoMsb::GuestPtrOk(c) || c == pl) continue;
 		const int32_t hp = *reinterpret_cast<const int32_t*>(c + 0x710);
@@ -332,21 +334,32 @@ inline void WhiffNear(const PAtk& a) { // con PaMutex
 		if (!(d2 < 16.0f)) continue;
 		const uint64_t ctrl = *reinterpret_cast<const uint64_t*>(c + 0x38);
 		const uint32_t fl   = *reinterpret_cast<const uint32_t*>(c + 0x57e);
+		// (golpe2) Ghidra 01.007.000: FUN_0032c400 (lo llama 0x321d40, slot +0x30 de la vtable 0x25813b0 que DecideDamage
+		// 0x3c3230 usa con atacante ChrIns) rechaza si 0x57e b16; b17 y [[c+0x38]+0x40]+0x170 != 1; +0xc != 2;
+		// [[c+0x38]+0x40]+0xb7 != 0; [[c+0x38]+0x40]+0x30b != 0; o FUN_002fa110: tabla 14x14 en 0x2724740
+		// [equipo atacante +0xa8][equipo victima +0xa8] == 0 (jugador equipo 1 solo puede pegar a 3,7..13).
+		const uint64_t st40 = RandoMsb::GuestPtrOk(ctrl) ? *reinterpret_cast<const uint64_t*>(ctrl + 0x40) : 0;
+		const bool     s40  = RandoMsb::GuestPtrOk(st40);
+		const uint32_t tv = *reinterpret_cast<const uint32_t*>(c + 0xa8), ta = *reinterpret_cast<const uint32_t*>(pl + 0xa8);
+		const int      mx = (ta < 14 && tv < 14) ? *reinterpret_cast<const uint8_t*>(RandoMsb::kEbootBase + 0x2724740 + ta * 14 + tv) : -1;
 		found++;
 		len += std::snprintf(buf + len, sizeof(buf) - len,
-		                     " | c%04d id %d a %.1f m vida %d/%d 57e=0x%08x(b16 %u b17 %u) estado+0xc %d +0x104 %d 581=0x%x 582=0x%x cuerpo 0x%llx",
+		                     " | c%04d id %d a %.1f m vida %d/%d 57e=0x%08x(b16 %u b17 %u) estado+0xc %d +0x104 %d 581=0x%x 582=0x%x cuerpo 0x%llx"
+		                     " equipo+0xa8 %u (jugador %u, tabla %d) +0xa4 %d st40 b7=%d 30b=%d 170=%d",
 		                     *reinterpret_cast<const int32_t*>(c + 0xa0), *reinterpret_cast<const int32_t*>(c + 0xac),
 		                     static_cast<double>(std::sqrt(d2)), hp, *reinterpret_cast<const int32_t*>(c + 0x718), fl, (fl >> 16) & 1u,
 		                     (fl >> 17) & 1u, *reinterpret_cast<const int32_t*>(c + 0xc), *reinterpret_cast<const int32_t*>(c + 0x104),
 		                     *reinterpret_cast<const uint8_t*>(c + 0x581), *reinterpret_cast<const uint8_t*>(c + 0x582),
-		                     static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(ctrl + 0x20)));
+		                     static_cast<unsigned long long>(RandoMsb::GuestPtrOk(ctrl) ? *reinterpret_cast<const uint64_t*>(ctrl + 0x20) : 0), tv, ta, mx,
+		                     *reinterpret_cast<const int32_t*>(c + 0xa4), s40 ? *reinterpret_cast<const uint8_t*>(st40 + 0xb7) : -1,
+		                     s40 ? *reinterpret_cast<const uint8_t*>(st40 + 0x30b) : -1, s40 ? *reinterpret_cast<const uint8_t*>(st40 + 0x170) : -1);
 	}
 	if (found == 0 || g_near_lines.fetch_add(1) >= 120) return;
 	char h[16];
 	Hora(h, sizeof(h));
-	std::printf("[golpes] SIN TOCAR a las %s: ataque del jugador (param %d/%d, %u pasadas, %u resultados de barrido) sin contacto con %d "
-	            "personaje(s) a menos de 4 m%s\n",
-	            h, a.p580, a.p584, a.pas, a.res, found, buf);
+	std::printf("[golpes] SIN TOCAR a las %s: ataque del jugador (param %d/%d, %u pasadas, %u resultados de barrido, DmgIns+0x664 %d +0x30 %s) "
+	            "sin contacto con %d personaje(s) a menos de 4 m%s\n",
+	            h, a.p580, a.p584, a.pas, a.res, a.s664, a.s30 != 0 ? "fijo" : "0", found, buf);
 	std::fflush(stdout);
 }
 inline void PaClose(uint64_t now) { // con PaMutex
@@ -431,6 +444,8 @@ __attribute__((sysv_abi, noinline)) inline void Apply(uint64_t d, uint64_t, uint
 	if (r > 0) { g_pa.pas_res++; g_pa.res += static_cast<uint32_t>(r); }
 	g_pa.p580 = *reinterpret_cast<const int32_t*>(d + 0x580);
 	g_pa.p584 = *reinterpret_cast<const int32_t*>(d + 0x584);
+	g_pa.s664 = *reinterpret_cast<const int32_t*>(d + 0x664);
+	g_pa.s30  = *reinterpret_cast<const uint64_t*>(d + 0x30);
 }
 __attribute__((sysv_abi, noinline)) inline void HitChr(uint64_t d, uint64_t tgt, uint64_t, uint64_t, uint64_t) {
 	Inc(CHitChr);
