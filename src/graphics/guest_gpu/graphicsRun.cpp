@@ -356,6 +356,15 @@ static bool CullNativoSinLector(uint32_t opcode, uint32_t header) {
 		case Pm4::IT_EVENT_WRITE: case Pm4::IT_PFP_SYNC_ME: case Pm4::IT_INDIRECT_BUFFER: case Pm4::IT_INDIRECT_BUFFER_CNST:
 		case Pm4::IT_DISPATCH_DIRECT: return Spec::Current() == nullptr; // (si no, Consumir no corre: se vacia aqui)
 		case Pm4::IT_NOP: return header == 0x80000000u || KYTY_PM4_R(header) == Pm4::R_ZERO;
+		// (05/12, GHIDRA: las mascaras del cull 0xa1f930 solo las leen funciones de la CPU del juego, 0xa1f290 -> 0xad8bc0 /
+		// 0xad92f0, que graban los draws en un DCB POSTERIOR; ningun draw ni dispatch de la GPU las lee) Un draw no es
+		// lector: no se espera a los culls diferidos (log 20261205-063337-545: render esperando 7.3 ms/fot). Solo esperan
+		// las etiquetas y las copias. KYTY_CULL_DIF_DRAWS=0 vuelve a esperar en los draws.
+		case Pm4::IT_DRAW_INDEX_INDIRECT: case Pm4::IT_DRAW_INDEX_OFFSET_2: case Pm4::IT_DRAW_INDEX_2: case Pm4::IT_DRAW_INDEX_AUTO:
+		case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI: case Pm4::IT_DRAW_INDIRECT: case Pm4::IT_DISPATCH_INDIRECT: {
+			static const bool on = [] { const char* v = std::getenv("KYTY_CULL_DIF_DRAWS"); return !(v != nullptr && v[0] == '0'); }();
+			return on && Spec::Current() == nullptr;
+		}
 		default: return false;
 	}
 }
