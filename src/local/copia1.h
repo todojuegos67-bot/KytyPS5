@@ -1,5 +1,5 @@
 #pragma once
-// (copia1) KYTY_COPIA1=1 (off by default; needs KYTY_DS_LINEAR_COPY_HOOK=1): the game's linear copies announced by
+// (copia1) KYTY_COPIA1 (on by default since 05/12, =0 off; needs KYTY_DS_LINEAR_COPY_HOOK=1): the game's linear copies announced by
 // consecutive sealed hook packets (local/ds-linear-copy-hook.h: announcement + the game's own packets of the copy,
 // then the next announcement, with nothing of the game's between them but one-dword NOPs) are made together: one
 // check of DsLinearCopy's terms, one PopPendingOperations, one render lock and one census scope for the run, the
@@ -25,8 +25,17 @@ constexpr uint32_t MaxRun = 64;
 
 [[nodiscard]] inline bool On() {
 	static const bool on = [] {
+		// (05/12) Por defecto encendido: el log 20261203-115418-585 ([techo]/[censo-pm4], Boletaria quieto) da 796 anuncios
+		// de copia lineal por fotograma a 1.86 us = 1.48 ms/fot del hilo de render, la 4a fase mas cara; cada uno pagaba
+		// PopPendingOperations + 2 ambitos de censo + cerrojo Envio1 + cerrojo de render. Aqui se pagan una vez por tanda
+		// (las copias, una a una y en el orden del juego, por el mismo TryLinearCopyRanges). =0 lo apaga (camino de antes).
 		const char* text = std::getenv("KYTY_COPIA1");
-		return text != nullptr && text[0] == '1' && text[1] == '\0';
+		const bool  o    = !(text != nullptr && text[0] == '0');
+		std::printf("[copia1] KYTY_COPIA1=%s: %s\n", text != nullptr ? text : "(sin poner, 1)",
+		            o ? "copias lineales seguidas en una tanda (un cerrojo por tanda); linea [copia1] cada 5 s"
+		              : "apagado (una copia por anuncio, como antes)");
+		std::fflush(stdout);
+		return o;
 	}();
 	return on;
 }
