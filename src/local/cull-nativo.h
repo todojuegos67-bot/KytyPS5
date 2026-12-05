@@ -2376,6 +2376,23 @@ inline bool AplazarEtiqueta(uint64_t at, uint64_t valor) {
 	return true;
 }
 [[nodiscard]] inline bool HayPendientes() noexcept { return g_nat.pendientes.load(std::memory_order_acquire) != 0; }
+// (05/12, log 20261205-043658-972: "etiqueta 4.112 ms/fot" de 4.7 de coste del cull en el render, juego a 40 fps) Desde
+// d65f600bc el render solo salta un dispatch nativo cuando sus bits YA estan escritos (Consumir -> EsperarListo == 2; si no
+// a tiempo, se cancela y va a la GPU). Asi, al llegar a una etiqueta, los bits de todo dispatch saltado antes de ella ya
+// estan en memoria: esperar a TODOS los pendientes (que incluyen los de DCB posteriores que el juego ya envio) sobra. La
+// etiqueta se escribe ya, sin esperar ni aplazarla. KYTY_CULL_ETIQ_ESPERA=1 vuelve a la espera anterior.
+inline std::atomic<uint64_t> g_etiq_sin_espera {0};
+[[nodiscard]] inline bool EtiquetaSinEspera() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CULL_ETIQ_ESPERA");
+		const bool  r = !(v != nullptr && v[0] == '1');
+		std::printf("[cull-nativo] etiquetas sin esperar a culls pendientes: %s (KYTY_CULL_ETIQ_ESPERA=1 vuelve a esperar)\n", r ? "SI" : "NO");
+		std::fflush(stdout);
+		return r;
+	}();
+	if (on) g_etiq_sin_espera.fetch_add(1, std::memory_order_relaxed);
+	return on;
+}
 // (paso 2e) Cache por pagina de 4 KiB de "salida lista" (sin bytes de la GPU ni put-in), valida 1 s y mientras ningun cull
 // o cascada que escriba en esa pagina vaya a la GPU (InvalidarPaginas): la comprobacion completa una vez por pagina, no
 // por dispatch (0,10 ms/fot en el log 20261203-204042-517). La red sigue: intactas / PISADAS tras el asentado.
@@ -3460,6 +3477,7 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 // escritos (el juego lee los bits en cuanto ve la etiqueta). Con tope de seguridad: avisa si pasa de 50 ms.
 inline void AntesDeEtiqueta(bool fin_de_pipe = false) {
 	if (g_nat.pendientes.load(std::memory_order_acquire) == 0) return;
+	if (!fin_de_pipe && EtiquetaSinEspera()) return; // (05/12) los bits saltados ya estan escritos
 	if (fin_de_pipe) { // (paso 2d) un fin de pipe no espera: solo la CPU lee los bits, detras de la etiqueta del XPR (aplazada)
 		g_nat.eop_pendientes.fetch_add(1, std::memory_order_relaxed);
 		return;

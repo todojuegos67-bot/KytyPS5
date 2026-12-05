@@ -1580,7 +1580,7 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 	if (dw_num == 0) {
 		return;
 	}
-	if (!m_state_only && Spec::Current() == nullptr && CullNativo::HayPendientes()) {
+	if (!m_state_only && Spec::Current() == nullptr && CullNativo::HayPendientes() && !CullNativo::EtiquetaSinEspera()) {
 		// (paso 2b) La etiqueta del XPR (un 1 de 64 bits) con culls nativos pendientes: la escribe el grupo de hilos detras de
 		// los bits; el hilo de render no espera. Solo sin la sombra de etiquetas del procesador (WatchPolled / NativeAllOn,
 		// que la anotan para los WAIT_REG_MEM) ni el aplazamiento de etiq-lote; si no, se espera como antes.
