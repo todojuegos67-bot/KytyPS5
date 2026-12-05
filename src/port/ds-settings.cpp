@@ -1942,6 +1942,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// recolector siguio ACTIVO (10548 expulsadas, re-subidas 12-36/s). Las nativas son lo unico que el juego baja solo
 		// (Ghidra 0xac9d80: pasada 1, mips lejanos primero): -512 MiB de pool deja el uso bajo el tope.
 		if (pool_mb.empty() && vram_gb > 0 && vram_gb <= 8) pool_mb = "2048"; // (POOL8) por defecto en <= 8 GB
+		// (05/12, tope-texturas) Tambien con mas de 8 GB: 4096 MiB en vez de los 8192 de fabrica (log 20261205-230435-242:
+		// nativas ~3.5 GB, VRAM 10.4-11 GB, memoria del juego al limite y picos de carga). El juego baja antes los mips
+		// LEJANOS (pasada 1 de 0xac9d80), nunca los cercanos. =0 en extra: los 8192 de fabrica.
+		if (pool_mb.empty() && vram_gb > 8) pool_mb = "4096";
 		// (POOL8) A/B 20261127-104731 (pool 2560, SPILL apagado): >50 ms 3 en 3375 fotogramas; nativas 955-1284 MiB (antes
 		// 2130, pico 2418, con 8192). El emulador lo apunta en su log: [texpool] (textureCache.cpp, primer fotograma).
 		if (!pool_mb.empty() && pool_mb != "0") env.Set("KYTY_DS_TEXTURE_POOL_MB", pool_mb);
