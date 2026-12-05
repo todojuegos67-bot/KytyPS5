@@ -30,6 +30,8 @@
 
 #if defined(_WIN32) && (defined(__clang__) || defined(__GNUC__))
 #include <chrono>
+#include <cmath>
+#include <ctime>
 
 namespace Golpes {
 
@@ -285,6 +287,68 @@ inline void WhiffFlush() { // con PaMutex
 	g_whiff_n   = 0;
 	g_whiff[0]  = '\0';
 }
+// (golpe1, 05/12) Log 20261205-035840-656: golpes que atraviesan sin ninguna linea SIN DANO: el barrido no dio
+// contacto (HitChr ni se llama) y esa linea ("SIN TOCAR") solo salia con KYTY_GOLPES=1. Ahora, por defecto, al cerrar un
+// ataque del jugador sin contacto con nadie se mira la tabla de personajes ([0x27cf378]: +0x18 punteros, +0x20 cuantos;
+// posicion [[[chr+0x38]+0x20]+0x20]) y por cada personaje vivo a menos de 4 m del jugador se apunta: c/id, distancia,
+// vida, flags +0x57e (b16 no-golpeable 0x10000, b17 0x20000), estado +0xc (DecideDamage pide 2), +0x104, +0x581/+0x582,
+// ChrCtrl+0x20 (cuerpo fisico; 0 = sin capsula) y la hora. Solo lectura; 1 linea por ataque, tope 120 por partida.
+inline bool ChrPos(uint64_t c, float* p) {
+	const uint64_t ctrl = *reinterpret_cast<const uint64_t*>(c + 0x38);
+	if (!RandoMsb::GuestPtrOk(ctrl)) return false;
+	const uint64_t body = *reinterpret_cast<const uint64_t*>(ctrl + 0x20);
+	if (!RandoMsb::GuestPtrOk(body)) return false;
+	std::memcpy(p, reinterpret_cast<const void*>(body + 0x20), 12);
+	return true;
+}
+inline void Hora(char* out, size_t n) {
+	const std::time_t t = std::time(nullptr);
+	std::tm           tm {};
+	localtime_s(&tm, &t);
+	std::snprintf(out, n, "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+inline std::atomic<int> g_near_lines {0};
+inline void WhiffNear(const PAtk& a) { // con PaMutex
+	if (g_near_lines.load(std::memory_order_relaxed) >= 120) return;
+	const uint64_t pl = ChrOf(a.h);
+	float          pp[3];
+	if (pl == 0 || !ChrPos(pl, pp)) return;
+	const uint64_t tb = *reinterpret_cast<const uint64_t*>(RandoMsb::kEbootBase + 0x27cf378);
+	if (!RandoMsb::GuestPtrOk(tb)) return;
+	const int32_t  n   = *reinterpret_cast<const int32_t*>(tb + 0x20);
+	const uint64_t arr = *reinterpret_cast<const uint64_t*>(tb + 0x18);
+	if (!RandoMsb::GuestPtrOk(arr) || n <= 0 || n > 4096) return;
+	char buf[1024];
+	int  len = 0, found = 0;
+	buf[0] = '\0';
+	for (int32_t i = 0; i < n && len < 900; i++) {
+		const uint64_t c = *reinterpret_cast<const uint64_t*>(arr + static_cast<uint64_t>(i) * 8);
+		if (!RandoMsb::GuestPtrOk(c) || c == pl) continue;
+		const int32_t hp = *reinterpret_cast<const int32_t*>(c + 0x710);
+		float         cp[3];
+		if (hp < 1 || !ChrPos(c, cp)) continue;
+		const float dx = cp[0] - pp[0], dy = cp[1] - pp[1], dz = cp[2] - pp[2];
+		const float d2 = dx * dx + dy * dy + dz * dz;
+		if (!(d2 < 16.0f)) continue;
+		const uint64_t ctrl = *reinterpret_cast<const uint64_t*>(c + 0x38);
+		const uint32_t fl   = *reinterpret_cast<const uint32_t*>(c + 0x57e);
+		found++;
+		len += std::snprintf(buf + len, sizeof(buf) - len,
+		                     " | c%04d id %d a %.1f m vida %d/%d 57e=0x%08x(b16 %u b17 %u) estado+0xc %d +0x104 %d 581=0x%x 582=0x%x cuerpo 0x%llx",
+		                     *reinterpret_cast<const int32_t*>(c + 0xa0), *reinterpret_cast<const int32_t*>(c + 0xac),
+		                     static_cast<double>(std::sqrt(d2)), hp, *reinterpret_cast<const int32_t*>(c + 0x718), fl, (fl >> 16) & 1u,
+		                     (fl >> 17) & 1u, *reinterpret_cast<const int32_t*>(c + 0xc), *reinterpret_cast<const int32_t*>(c + 0x104),
+		                     *reinterpret_cast<const uint8_t*>(c + 0x581), *reinterpret_cast<const uint8_t*>(c + 0x582),
+		                     static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(ctrl + 0x20)));
+	}
+	if (found == 0 || g_near_lines.fetch_add(1) >= 120) return;
+	char h[16];
+	Hora(h, sizeof(h));
+	std::printf("[golpes] SIN TOCAR a las %s: ataque del jugador (param %d/%d, %u pasadas, %u resultados de barrido) sin contacto con %d "
+	            "personaje(s) a menos de 4 m%s\n",
+	            h, a.p580, a.p584, a.pas, a.res, found, buf);
+	std::fflush(stdout);
+}
 inline void PaClose(uint64_t now) { // con PaMutex
 	if (!g_pa_open.load(std::memory_order_relaxed)) return;
 	const PAtk& a = g_pa;
@@ -293,6 +357,7 @@ inline void PaClose(uint64_t now) { // con PaMutex
 	bool any_ok = false;
 	for (int i = 0; i < a.nt; i++) any_ok = any_ok || a.t[i].ok != 0;
 	if (a.nt == 0) {
+		if (Caza()) WhiffNear(a); // (golpe1) por defecto: personajes cerca del jugador que el barrido no toco
 		if (g_whiff_n == 0) g_whiff_t0 = now;
 		if (g_whiff_len < 440)
 			g_whiff_len += std::snprintf(g_whiff + g_whiff_len, sizeof(g_whiff) - g_whiff_len, " %llu:%02llu(%u res)", m, sec, a.res);
@@ -303,11 +368,13 @@ inline void PaClose(uint64_t now) { // con PaMutex
 		if (x.ok != 0 || x.con == 0) continue;
 		if (g_caza_lines.fetch_add(1) >= 300) break;
 		const uint32_t sin = x.con > x.l668 + x.l670 + x.dec ? x.con - x.l668 - x.l670 - x.dec : 0;
-		std::printf("[golpes] SIN DANO a los %llu:%02llu: jugador 0x%x -> victima 0x%x (vida %d -> %d, flags+0x57e 0x%x estado+0xc %d "
+		char hora[16];
+		Hora(hora, sizeof(hora));
+		std::printf("[golpes] SIN DANO a las %s (%llu:%02llu de juego): jugador 0x%x -> victima 0x%x (vida %d -> %d, flags+0x57e 0x%x estado+0xc %d "
 		            "+0x581 0x%x +0x582 0x%x muerto %u): contactos %u = ya-golpeado-antes(+0x668) %u + ya-mirado(+0x670) %u + "
 		            "sin-decidir(golpe-unico) %u + decididos %u (aceptados 0; rechazos no-golpeable=%u 0x20000=%u estado=%u 104=%u calculo=%u) | "
 		            "ataque: param %d/%d, %u pasadas, %u con resultados de barrido (%u resultados), otros personajes golpeados: %s\n",
-		            m, sec, a.h, static_cast<uint32_t>(x.id), x.hp0, x.hp1, x.fl, x.st, x.b581, x.b582, x.dead, x.con, x.l668, x.l670, sin, x.dec,
+		            hora, m, sec, a.h, static_cast<uint32_t>(x.id), x.hp0, x.hp1, x.fl, x.st, x.b581, x.b582, x.dead, x.con, x.l668, x.l670, sin, x.dec,
 		            x.rej[0], x.rej[1], x.rej[2], x.rej[3], x.rej[4], a.p580, a.p584, a.pas, a.pas_res, a.res, any_ok ? "si" : "no");
 		std::fflush(stdout);
 	}
