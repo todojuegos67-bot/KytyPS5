@@ -1887,7 +1887,7 @@ namespace StoreSinDraw {
 inline bool On() {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_STORE_SIN_DRAW");
-		const bool  is    = value != nullptr && std::string_view(value) == "1";
+		const bool  is    = value == nullptr || std::string_view(value) != "0"; // (05/12) ON por defecto; =0 lo apaga
 		std::printf("[store-sin-draw] %s (KYTY_STORE_SIN_DRAW=%s): table stores %s\n", is ? "ON" : "off", is ? "1" : "0",
 		            is ? "made from the saved draw state, the draw from its native record (no normal-path draw)"
 		               : "draw their draw the normal way, as always");
