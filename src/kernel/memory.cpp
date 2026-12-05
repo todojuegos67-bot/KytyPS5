@@ -2465,6 +2465,18 @@ bool TryWriteCpuBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	return g_guest_address_space != nullptr &&
 	       g_guest_address_space->TryWriteCpuBacking(vaddr, data, size);
 }
+// (cull-nativo 06/12) The same write with the window opened from the start (VirtualQuery, the retry's path): the LOD state
+// the CPU cull writes on the render thread (2 writes per LOD, ~5 LOD a frame) needed the retry almost every time (log
+// 20261205-035840-656: "reintento con ventana ok" 2918-7182 per 5 s): one guarded copy that faults and a second one with
+// the window. Now one copy with the window, once per range.
+bool TryWriteCpuBackingWindow(uint64_t vaddr, const void* data, uint64_t size) {
+	Raiz::SiteScope site(Raiz::SiteCpuWrite);
+	if (g_guest_address_space == nullptr) return false;
+	t_native_force_window = true;
+	const bool ok         = g_guest_address_space->TryWriteCpuBacking(vaddr, data, size);
+	t_native_force_window = false;
+	return ok;
+}
 // (cull-nativo 05/12) TryWriteCpuBacking since the last call: retried with the window opened (ok / still short), no mapping.
 void TakeCpuWriteStats(uint64_t* retry_ok, uint64_t* retry_fail, uint64_t* no_map) {
 	*retry_ok   = g_cpu_write_retry_ok.exchange(0, std::memory_order_relaxed);

@@ -123,6 +123,7 @@ void                   ReleaseFrameGenAddressHole();
 // A write of bytes the GPU does not own (no GPU result is written back there while it lasts), one guest mapping's:
 // it does not wait behind TryWriteBacking's writes of GPU results. False when it cannot (TryWriteBacking can).
 bool                   TryWriteCpuBacking(uint64_t vaddr, const void* data, uint64_t size);
+bool                   TryWriteCpuBackingWindow(uint64_t vaddr, const void* data, uint64_t size); // (cull-nativo 06/12) window from the start
 void                   TakeCpuWriteStats(uint64_t* retry_ok, uint64_t* retry_fail, uint64_t* no_map);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 // Destination must be ordinary host storage: copying must not enter guest fault

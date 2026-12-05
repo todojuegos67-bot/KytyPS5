@@ -1109,7 +1109,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		                         [](uint64_t at, const void* data, uint64_t bytes) -> int {
 			                         // (Solo la escritura de la CPU sin esperas: TryWriteBacking puede esperar a escrituras de
 			                         // resultados de la GPU y el hilo de render espera a este grupo en la etiqueta.)
-			                         return Libs::LibKernel::Memory::TryWriteCpuBacking(at, data, bytes) ? 1 : 0;
+			                         // (06/12) Con la ventana abierta desde el principio: sin el intento que falla y el reintento.
+			                         return Libs::LibKernel::Memory::TryWriteCpuBackingWindow(at, data, bytes) ? 1 : 0;
 		                         },
 		                         [](uint64_t at, uint64_t bytes) {
 			                         // Bytes de la GPU guardados o metiendose ahi (put-in): solo la comprobacion de entrada (modo 2,

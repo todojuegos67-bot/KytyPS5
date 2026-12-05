@@ -48,6 +48,7 @@
 #include <functional>
 #include <memory>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
@@ -955,6 +956,14 @@ template <typename Leer, typename Crudo>
 // del estado con menos de kTibio actualizaciones no se usan para comparar ("tibios").
 // Verificacion: el cull calculado con este LOD (salidas 0-3 completas) contra los bits de la GPU, como siempre.
 constexpr uint64_t HashLod = 0x62e514c79526925aull; // 01.007.000 (E:\dsdump)
+// (06/12) Variante del LOD que el juego elige en algunas zonas (log 20261205-035840-656, linea 9840: "VARIANTE sin replica",
+// programa 0x269db1200, 944 B volcados en el log). ISA desensamblada (llvm-mc gfx1010): el mismo calculo que 62e514c79526925a
+// (pc 0x2c-0x1f0 iguales: dist con v_mac/v_mad, rsq, bucle de umbrales +16, lod forzado g+0x2fc, rcp de cb4..cb8, 1080*rad,
+// v0 = clamp(cb8^-1 * (dist - rad*esc/w0)), -v0*cb9+cb9) pero SIN fundido: guarda siempre rec[0..7] = v0, min(.,v0) x4, lod,
+// 1.0, tam y par = (lod, lod) (BUFFER_STORE_DWORDX4 s8 +0/+16, BUFFER_STORE_DWORDX2 s4). Es la rama "a(i,0)&1 == 0" de la
+// replica para todas las instancias. Desde que aparecia, sus objetos quedaban sin LOD nativo (FRIO) y sus DCB a la GPU.
+constexpr uint64_t HashLodSf = 0xb8ca97b8944f1ea0ull;
+inline std::array<std::atomic<uint64_t>, 8> g_dirs_lod_sf {}; // programas de la variante sin fundido (tambien en g_dirs_lod)
 // (cascadas) El cull de cascadas de sombra 0xa20750 (5 por objeto desde 0xa0b120): CS 8a7314e3c98ff22e.
 constexpr uint64_t HashCasc = 0x8a7314e3c98ff22eull;
 inline std::array<std::atomic<uint64_t>, 8> g_dirs_casc {};
@@ -1050,11 +1059,12 @@ inline bool ReconocerLod(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgp
 			std::memcpy(g_volcado.sgpr.data(), sgpr, 14 * 4);
 		}
 	}
-	const bool nuestro = hash == HashLod;
+	const bool nuestro = hash == HashLod || hash == HashLodSf;
+	if (hash == HashLodSf) AprenderEn(g_dirs_lod_sf, data_addr);
 	AprenderEn(nuestro ? g_dirs_lod : g_dirs_lod_otros, data_addr);
 	std::printf("[cull-nativo] LOD reconocido por sus salidas: programa 0x%llx hash %016llx -> %s\n", static_cast<unsigned long long>(data_addr),
 	            static_cast<unsigned long long>(hash),
-	            nuestro ? "replica 62e514c79526925a" : "VARIANTE sin replica (falta su ISA: E:\\dsdump\\cs_<hash>.rdna2)");
+	            hash == HashLodSf ? "replica b8ca97b8944f1ea0 (sin fundido)" : nuestro ? "replica 62e514c79526925a" : "VARIANTE sin replica (falta su ISA: E:\\dsdump\\cs_<hash>.rdna2)");
 	std::fflush(stdout);
 	return nuestro;
 }
@@ -1132,6 +1142,8 @@ struct Bloque {
 };
 // (paso 2) El estado del LOD lo escribe el hilo aparte (exclusivo) y lo leen los culls (compartido).
 inline std::shared_mutex& g_estado_sm = *new std::shared_mutex;
+// (06/12) Caliente: 30 LOD calculados, o su LOD lo calculo y escribio la CPU hace < 100 ms (fuente unica).
+[[nodiscard]] inline bool Caliente(const Bloque& b) noexcept { return b.actualizaciones >= kCaliente || (b.unico_ns != 0 && AhoraNs() - b.unico_ns < 100'000'000ll); }
 inline std::atomic<uint64_t> g_lod_enviados {0}, g_lod_hechos {0};
 inline std::unordered_map<uint64_t, Bloque>& g_bloques = *new std::unordered_map<uint64_t, Bloque>;
 // (paso 3d) Par del LOD (V# s4 = objeto+0x70) -> registro (s8 = objeto+0xe8) del LOD que lo escribe. El cull lee el par en
@@ -1347,7 +1359,7 @@ inline uint32_t U(float f) noexcept {
 }
 // La replica del shader de LOD sobre una instantanea (sgpr: s0-3 A, s4-7 par, s8-11 registro, s12-13 tabla).
 template <typename Leer, typename Puntero>
-inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& puntero) {
+inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& puntero, bool sin_fundido = false) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -1468,7 +1480,7 @@ inline bool Lod(const uint32_t* sgpr, uint32_t grupos, Leer&& leer, Puntero&& pu
 		e.rec[2]   = U(std::fmin(v11, v0));
 		e.rec[3]   = U(std::fmin(v10, v0));
 		e.rec[4]   = U(std::fmin(v12, v0));
-		if ((a(i, 0) & 1u) != 0) {
+		if (!sin_fundido && (a(i, 0) & 1u) != 0) {
 			const float cur  = nuevo ? -1.0f : F(e.par[0]);
 			const float fade = nuevo ? 1.0f : F(e.rec[6]);
 			if (cur != lodf) {
@@ -1519,6 +1531,7 @@ inline void Aprender(uint64_t data_addr, uint64_t hash) noexcept {
 	}
 	if (hash == HashCull) AprenderEn(g_dirs, data_addr);
 	else if (hash == HashLod) AprenderEn(g_dirs_lod, data_addr);
+	else if (hash == HashLodSf) AprenderEn(g_dirs_lod_sf, data_addr), AprenderEn(g_dirs_lod, data_addr);
 }
 
 // ===== (cascadas) Replica de cs_8a7314e3c98ff22e (0xa20750), ISA E:\dsdump pc 0x0..0x308. =====
@@ -1626,12 +1639,16 @@ template <typename Leer>
 //   - la comparacion es la de lo que la CPU puede calcular sola: la salida 0 SIN las pruebas de LOD e instancias (un
 //     superconjunto: cada bit de la GPU tiene que estar; FALTAN debe ser 0). Las salidas 1-3 dependen solo del LOD de
 //     la GPU: no se comparan ("no comparables").
+inline std::atomic<uint64_t> g_nat_cancelados {0}; // (06/12) calculos cancelados por Consumir (no empezaron a tiempo): no se escriben
+using Listo = std::shared_ptr<std::atomic<int>>; // (06/12) estado de un calculo nativo: 0 pendiente, 1 escribiendo, 2 escrito, 3 cancelado
 struct Instantanea {
 	std::array<uint32_t, 14>                                   sgpr {};
 	uint32_t                                                   grupos = 0;
 	std::vector<std::pair<uint64_t, std::vector<uint8_t>>>      rangos;
 	int64_t                                                    ns = 0;
 	bool                                                       lod = false;
+	bool                                                       lod_sf = false; // (06/12) variante sin fundido b8ca97b8944f1ea0
+	std::shared_ptr<std::atomic<int>>                          listo; // (06/12) 0 pendiente, 1 escribiendo, 2 escrito, 3 cancelado (Consumir lo espera)
 	uint64_t                                                   salidas[4] {};
 	uint64_t                                                   trozos_at = 0, trozos_n = 0; // (paso 2b) los lee el grupo de hilos
 	bool                                                       cascada = false;  // (cascadas) 0xa20750
@@ -1726,7 +1743,7 @@ inline void Trabajar(Instantanea& ins) {
 					if (const auto* pa = static_cast<const uint8_t*>(ins.Ptr(A.Base(), na)))
 						AEnvio(Vs {{ins.sgpr[8], ins.sgpr[9], ins.sgpr[10], ins.sgpr[11]}}.Base(), HashA(pa, na));
 			}
-			if (Lod(ins.sgpr.data(), ins.grupos, leer, [&](uint64_t at, uint64_t n) { return ins.Ptr(at, n); }))
+			if (Lod(ins.sgpr.data(), ins.grupos, leer, [&](uint64_t at, uint64_t n) { return ins.Ptr(at, n); }, ins.lod_sf))
 				g_lod_disp.fetch_add(1, std::memory_order_relaxed);
 			else g_lod_rech.fetch_add(1, std::memory_order_relaxed);
 		}
@@ -1965,34 +1982,56 @@ inline std::atomic<uint64_t> g_pisado_viejas {0};
 // (05/12, requisito: el nativo SIEMPRE encendido) Ya no hay apagado global ni parada de 30 s: una PISADA o FALTA REAL
 // excluye solo ESA salida (direccion) y su pagina de 4 KiB: sus dispatches van a la GPU el resto de la partida; todo lo
 // demas sigue nativo. g_pisado / g_pisado_hasta quedan solo como contadores (nunca paran).
-inline std::mutex&                   g_excl_m = *new std::mutex;
-inline std::unordered_set<uint64_t>& g_excl   = *new std::unordered_set<uint64_t>; // paginas de 4 KiB excluidas
+// (06/12) Con CADUCIDAD: log 20261205-035840-656, 5 paginas excluidas para siempre (nunca se borraban). Ahora cada pagina
+// vuelve a nativo a los 20 s (la siguiente vez que falle, 40 s, 80 s... tope 5 min): el DCB de verificacion (1 de 64) la
+// vuelve a comprobar y una FALTA REAL de verdad la excluye otra vez.
+inline std::mutex&                                    g_excl_m     = *new std::mutex;
+inline std::unordered_map<uint64_t, int64_t>&         g_excl       = *new std::unordered_map<uint64_t, int64_t>;  // pagina -> hasta (ns)
+inline std::unordered_map<uint64_t, uint32_t>&        g_excl_veces = *new std::unordered_map<uint64_t, uint32_t>; // pagina -> veces excluida
 inline std::atomic<uint32_t>         g_excl_n {0};
-inline std::atomic<uint64_t>         g_excl_disp {0}; // dispatches a la GPU por exclusion fina (acum.)
+inline std::atomic<uint64_t>         g_excl_disp {0}, g_excl_caducadas {0}; // dispatches a la GPU por exclusion fina; paginas devueltas a nativo (acum.)
 inline void Excluir(uint64_t at, uint64_t n, const char* por) {
 	if (at < 0x10000) return;
 	n = std::max<uint64_t>(n, 4);
-	uint32_t nuevas = 0;
+	uint32_t      nuevas = 0;
+	int64_t       dur    = 0;
+	const int64_t ahora  = AhoraNs();
 	{
 		std::lock_guard lock(g_excl_m);
 		if (g_excl.size() >= 4096) return; // acotado
-		for (uint64_t p = at >> 12u; p <= (at + n - 1u) >> 12u; ++p) nuevas += g_excl.insert(p).second ? 1u : 0u;
+		for (uint64_t p = at >> 12u; p <= (at + n - 1u) >> 12u; ++p) {
+			uint32_t& v = g_excl_veces[p];
+			v           = std::min<uint32_t>(v + 1u, 5u);
+			dur         = std::min<int64_t>(20'000'000'000ll << (v - 1u), 300'000'000'000ll);
+			const bool nueva = g_excl.find(p) == g_excl.end();
+			g_excl[p]        = ahora + dur;
+			nuevas += nueva ? 1u : 0u;
+		}
+		g_excl_n.store(static_cast<uint32_t>(g_excl.size()), std::memory_order_relaxed);
 	}
 	if (nuevas != 0) {
-		const uint32_t t = g_excl_n.fetch_add(nuevas, std::memory_order_relaxed) + nuevas;
-		std::printf("[cull-nativo-ab] EXCLUIDA por %s: salida 0x%llx (%llu bytes, %u paginas nuevas, %u en total): esos dispatches a la GPU; "
-		            "el resto sigue NATIVO\n",
-		            por, static_cast<unsigned long long>(at), static_cast<unsigned long long>(n), nuevas, t);
+		std::printf("[cull-nativo-ab] EXCLUIDA por %s: salida 0x%llx (%llu bytes, %u paginas nuevas, %u en total) durante %.0f s: esos "
+		            "dispatches a la GPU; el resto sigue NATIVO\n",
+		            por, static_cast<unsigned long long>(at), static_cast<unsigned long long>(n), nuevas, g_excl_n.load(), static_cast<double>(dur) / 1e9);
 		std::fflush(stdout);
 	}
 }
 [[nodiscard]] inline bool Excluida(uint64_t at, uint64_t n) {
 	if (g_excl_n.load(std::memory_order_relaxed) == 0) return false;
 	n = std::max<uint64_t>(n, 4);
+	const int64_t   ahora = AhoraNs();
 	std::lock_guard lock(g_excl_m);
+	bool            si = false;
 	for (uint64_t p = at >> 12u; p <= (at + n - 1u) >> 12u; ++p)
-		if (g_excl.count(p) != 0) return true;
-	return false;
+		if (const auto it = g_excl.find(p); it != g_excl.end()) {
+			if (ahora < it->second) si = true;
+			else {
+				g_excl.erase(it); // caducada: vuelve a nativo (re-verificada por la muestra 1 de 64)
+				g_excl_caducadas.fetch_add(1, std::memory_order_relaxed);
+				g_excl_n.store(static_cast<uint32_t>(g_excl.size()), std::memory_order_relaxed);
+			}
+		}
+	return si;
 }
 [[nodiscard]] inline bool Parado() noexcept { return false; }
 // (05/12, log 20261205-025320-202: escritos 88 en toda la partida con 0 rechazos contados) Por que va cada cull/cascada del
@@ -2199,12 +2238,17 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 			for (int k = 0; k < 2; ++k) rc_r.bits[k].assign(ins.grupos, ~0u);
 			g_nat.tibios_tarde.fetch_add(1, std::memory_order_relaxed);
 		}
+		if (int esp = 0; ins.listo && !ins.listo->compare_exchange_strong(esp, 1, std::memory_order_acq_rel)) { // (06/12) cancelado
+			g_nat_cancelados.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
 		for (int k = 0; k < 2; ++k) {
 			const int e = escribir(ins.salidas[k], rc_r.bits[k].data(), uint64_t {ins.grupos} * 4u);
 			if (e == 1) GuardarEscrito(ins.salidas[k], rc_r.bits[k], 1);
 			if (e == 1) g_nat.escritos.fetch_add(1, std::memory_order_relaxed);
 			else g_nat.fallo_escritura.fetch_add(1, std::memory_order_relaxed);
 		}
+		if (ins.listo) ins.listo->store(2, std::memory_order_release); // (06/12) bits escritos: el render ya puede saltar el dispatch
 		g_nat.calc_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
 		return;
 	}
@@ -2229,6 +2273,10 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 	} else if (t_tibio) {
 		g_nat.tibios_tarde.fetch_add(1, std::memory_order_relaxed);
 	}
+	if (int esp = 0; ins.listo && !ins.listo->compare_exchange_strong(esp, 1, std::memory_order_acq_rel)) { // (06/12) cancelado
+		g_nat_cancelados.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
 	for (int k = 0; k < 4; ++k) {
 		const uint64_t dst = sal[k].Base() >= 0x10000 ? sal[k].Base() : ins.salidas[k];
 		const int      e   = escribir(dst, r.bits[k].data(), uint64_t {ins.grupos} * 4u);
@@ -2237,6 +2285,7 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 		else if (e == 2) g_nat.escritos_lentos.fetch_add(1, std::memory_order_relaxed);
 		else g_nat.fallo_escritura.fetch_add(1, std::memory_order_relaxed);
 	}
+	if (ins.listo) ins.listo->store(2, std::memory_order_release); // (06/12)
 	g_nat.calc_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
 }
 // El que llama da `escribir(addr, data, bytes)`: 1 = sin esperar, 2 = esperando escrituras de la GPU, 0 = no pudo.
@@ -2280,10 +2329,11 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 					++g_nat.dormidos;
 					g_nat.cv_trabajo.wait(lock, [] { return !g_nat.q.empty(); });
 					--g_nat.dormidos;
-					for (int k = 0; k < 4 && !g_nat.q.empty(); ++k) {
-						lote.push_back(std::move(g_nat.q.back()));
-						g_nat.q.pop_back();
-					}
+					// (06/12) En ORDEN de llegada (antes el ultimo primero: los mas viejos, los que el render salta antes,
+					// esperaban detras de los nuevos).
+					const size_t nq = std::min<size_t>(4, g_nat.q.size());
+					for (size_t k = 0; k < nq; ++k) lote.push_back(std::move(g_nat.q[k]));
+					g_nat.q.erase(g_nat.q.begin(), g_nat.q.begin() + static_cast<std::ptrdiff_t>(nq));
 				}
 				for (auto& ins: lote) HacerNativo(ins, escribir, leer_crudo);
 				if (g_nat.pendientes.fetch_sub(static_cast<int64_t>(lote.size()), std::memory_order_acq_rel) != static_cast<int64_t>(lote.size()))
@@ -2376,6 +2426,7 @@ inline bool SalidaLista(uint64_t at, uint64_t n, Limpio&& limpio, Ocupada&& ocup
 }
 // Las salidas del cull / cascada que se esta traduciendo (las pone AlTraducir), para invalidar si va a la GPU.
 inline thread_local uint64_t t_salidas[4] {};
+inline thread_local Listo    t_listo_ult; // (06/12) estado del ultimo calculo encolado por ConsumirPrincipal/Cascada (fuera del lote)
 inline thread_local int      t_n_salidas = 0;
 // Trozos sin bytes de la GPU vistos hace < 1 s (por base y tamano).
 template <typename Limpio>
@@ -2484,8 +2535,7 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 			else if (const auto ip = g_reg_de_par.find(s8v.Base()); ip != g_reg_de_par.end())
 				if (const auto ib = g_bloques.find(ip->second); ib != g_bloques.end() && ib->second.par == s8v.Base()) bp = &ib->second;
 		}
-		if (it == g_bloques.end() || it->second.actualizaciones < kCaliente ||
-		    (!s8_cpu && (bp == nullptr || bp->actualizaciones < kCaliente))) {
+		if (it == g_bloques.end() || !Caliente(it->second) || (!s8_cpu && (bp == nullptr || !Caliente(*bp)))) { // (06/12)
 			if (!t_seco) NotaFrio(reg.Base(), s8v.Base(), it == g_bloques.end() ? nullptr : &it->second, it != g_bloques.end() && !s8_cpu && bp == nullptr,
 			         bp, bp == nullptr ? 0 : g_reg_de_par.count(s8v.Base()) ? g_reg_de_par.at(s8v.Base()) : reg.Base());
 			return no(NFrio);
@@ -2503,6 +2553,7 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 	g_nat.nativos.fetch_add(1, std::memory_order_relaxed);
 	g_nat.casc_nativos.fetch_add(1, std::memory_order_relaxed);
 	for (int k = 0; k < 2; ++k) RegistrarNativa(ins.salidas[k]);
+	ins.listo = t_listo_ult = std::make_shared<std::atomic<int>>(0); // (06/12)
 	{
 		std::lock_guard lock(g_nat.m);
 		g_nat.pendientes.fetch_add(1, std::memory_order_acq_rel);
@@ -2585,7 +2636,9 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 			else if (const auto ip = g_reg_de_par.find(t[0].Base()); ip != g_reg_de_par.end())
 				if (const auto ib = g_bloques.find(ip->second); ib != g_bloques.end() && ib->second.par == t[0].Base()) bp = &ib->second;
 		}
-		if (it == g_bloques.end() || bp == nullptr || it->second.actualizaciones < kCaliente || bp->actualizaciones < kCaliente) {
+		// (06/12) Con el LOD nativo unico reciente (< 100 ms) el estado que lee la GPU ES el de la CPU (lo escribe Consumir antes
+		// del cull): no hace falta "calentar" 30 LOD para coincidir con la GPU (antes FRIO tras cada reinicio de bloque).
+		if (it == g_bloques.end() || bp == nullptr || !Caliente(it->second) || !Caliente(*bp)) {
 			if (!t_seco) NotaFrio(reg.Base(), t[0].Base(), it == g_bloques.end() ? nullptr : &it->second, it != g_bloques.end() && bp == nullptr, bp,
 			         bp == nullptr ? 0 : g_reg_de_par.at(t[0].Base()));
 			return no(NFrio);
@@ -2604,6 +2657,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 	ArrancarGrupo(escribir, crudo);
 	g_nat.nativos.fetch_add(1, std::memory_order_relaxed);
 	for (int k = 0; k < 4; ++k) RegistrarNativa(ins.salidas[k]);
+	ins.listo = t_listo_ult = std::make_shared<std::atomic<int>>(0); // (06/12)
 	{
 		std::lock_guard lock(g_nat.m);
 		g_nat.pendientes.fetch_add(1, std::memory_order_acq_rel);
@@ -2640,6 +2694,7 @@ inline std::mutex&                                        g_esclod_m = *new std:
 inline std::unordered_map<uint64_t, EscrituraLod>&        g_esclod   = *new std::unordered_map<uint64_t, EscrituraLod>;
 inline std::atomic<uint64_t>                              g_esclod_ok {0}, g_esclod_falta {0}, g_lodu_espera_ns {0}, g_lodu_espera_tarde {0};
 [[nodiscard]] inline bool LodUnicoOn() noexcept { return Interruptor(g_slot_lod_unico, "KYTY_CULL_NATIVO_LOD_AB"); }
+inline std::atomic<uint64_t> g_lodu_motivo[3] {}; // (06/12) LOD en el envio fallido por: espera 20 ms, lectura, Lod() (forma)
 inline std::atomic<uint64_t> g_lodu_hechos {0}, g_lodu_fallos {0}, g_lodu_saltados {0}, g_lodu_inst {0}, g_lodu_ns {0}, g_lodu_lotes_rotos {0};
 [[nodiscard]] inline bool HizActiva() noexcept {
 	static const bool siempre = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ"); return v != nullptr && v[0] == '1'; }();
@@ -2909,23 +2964,72 @@ inline size_t Hueco(uint64_t a) noexcept { return static_cast<size_t>((a >> 4u) 
 // render corria tambien en la GPU (bits de la GPU encima de los de la CPU: la PISADA "memoria con menos bits" del log
 // 20261204-013857, sin ningun cull a la GPU decidido en el envio) y otro de la GPU saltado (bits viejos: parpadeo).
 inline std::mutex&                                g_recl_m = *new std::mutex;
-inline std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>>& g_recl = *new std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>>; // clave -> (tabla, cuenta)
+// (06/12) Cada reclamo lleva el estado de SU calculo (0 pendiente, 1 escribiendo, 2 escrito, 3 cancelado), en orden: el
+// render (Consumir) solo salta el dispatch de la GPU cuando los bits de la CPU ya estan escritos (destellos negros: antes
+// saltaba con el calculo aun en la cola y los draws leian bits sin escribir).
+struct Recl {
+	uint64_t          ta = 0;
+	std::deque<Listo> q;
+};
+inline std::unordered_map<uint64_t, Recl>& g_recl = *new std::unordered_map<uint64_t, Recl>; // clave -> (tabla, estados en orden)
 inline std::atomic<uint64_t>                      g_recl_otro {0};
 inline uint64_t ClaveRecl(uint64_t ta, uint64_t sal0) noexcept { return ta * 0x9e3779b97f4a7c15ull ^ sal0; }
-inline void Reclamar(uint64_t ta, uint64_t sal0) {
+inline void Reclamar(uint64_t ta, uint64_t sal0, Listo st = nullptr) {
 	std::lock_guard lock(g_recl_m);
 	if (g_recl.size() > 65536) g_recl.clear();
 	auto& e = g_recl[ClaveRecl(ta, sal0)];
-	e.first = ta;
-	++e.second;
+	e.ta = ta;
+	e.q.push_back(std::move(st));
 }
-[[nodiscard]] inline bool TomarReclamo(uint64_t ta, uint64_t sal0) {
+[[nodiscard]] inline bool TomarReclamo(uint64_t ta, uint64_t sal0, Listo* st = nullptr) {
 	if (ta == 0) return false;
 	std::lock_guard lock(g_recl_m);
 	const auto it = g_recl.find(ClaveRecl(ta, sal0));
-	if (it == g_recl.end() || it->second.first != ta) return false;
-	if (--it->second.second == 0) g_recl.erase(it);
+	if (it == g_recl.end() || it->second.ta != ta || it->second.q.empty()) return false;
+	if (st != nullptr) *st = std::move(it->second.q.front());
+	it->second.q.pop_front();
+	if (it->second.q.empty()) g_recl.erase(it);
 	return true;
+}
+// (06/12) Espera (con tope) a que el grupo de hilos haya escrito los bits de un dispatch reclamado. true = escritos (el
+// render salta el dispatch); false = no empezo a tiempo: se cancela (el grupo no lo escribira) y va a la GPU.
+inline std::atomic<uint64_t> g_listo_ns {0}, g_listo_max {0}, g_listo_n {0}, g_listo_espero {0}, g_listo_cancel {0};
+[[nodiscard]] inline bool EsperarListo(const Listo& st) {
+	if (!st) return true;
+	if (st->load(std::memory_order_acquire) == 2) {
+		g_listo_n.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+	static const int64_t tope = [] {
+		const char* v = std::getenv("KYTY_CULL_NATIVO_ESPERA_US");
+		const long  x = v != nullptr ? std::strtol(v, nullptr, 10) : 6000;
+		return static_cast<int64_t>(x < 200 ? 200 : x > 50000 ? 50000 : x) * 1000;
+	}();
+	const int64_t t0 = AhoraNs();
+	g_listo_espero.fetch_add(1, std::memory_order_relaxed);
+	bool ok = false;
+	for (int vuelta = 0;; ++vuelta) {
+		const int v = st->load(std::memory_order_acquire);
+		if (v == 2) {
+			ok = true;
+			break;
+		}
+		const int64_t dt = AhoraNs() - t0;
+		if (v == 0 && dt > tope) {
+			int esp = 0;
+			if (st->compare_exchange_strong(esp, 3, std::memory_order_acq_rel)) break; // cancelado: a la GPU
+			continue;                                                                   // empezo a escribir justo ahora
+		}
+		if (v == 1 && dt > tope + 20'000'000) break; // escribiendo y atascado (no deberia): a la GPU igualmente
+		if (vuelta < 64) _mm_pause();
+		else std::this_thread::yield();
+	}
+	const uint64_t ns = static_cast<uint64_t>(AhoraNs() - t0);
+	g_listo_ns.fetch_add(ns, std::memory_order_relaxed);
+	uint64_t m = g_listo_max.load(std::memory_order_relaxed);
+	while (ns > m && !g_listo_max.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
+	(ok ? g_listo_n : g_listo_cancel).fetch_add(1, std::memory_order_relaxed);
+	return ok;
 }
 inline void MarcarVisto(uint64_t ta) noexcept { g_vistos[Hueco(ta)].store(ta, std::memory_order_release); }
 [[nodiscard]] inline bool VistoEnEnvio(uint64_t ta) noexcept {
@@ -3042,9 +3146,21 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					g_env.lod.fetch_add(1, std::memory_order_relaxed);
 					const int64_t tl0 = AhoraNs();
 					thread_local std::vector<uint8_t> abuf;
+					// (06/12) Causa del 0 % desde ~115 s (log 20261205-035840-656): estas lecturas usaban `leer` (= sin pagina
+					// vigilada). Tabla, CB, global y A los escribe SOLO la CPU del juego (ISA de 62e514c79526925a y b8ca97b8944f1ea0:
+					// los unicos BUFFER_STORE son a s4 = par y s8 = registro; A, el par y el registro son contiguos). En cuanto UN
+					// LOD iba a la GPU (la variante sin replica, linea 9840), la GPU escribia su par/registro, sus paginas quedaban
+					// vigiladas, la A vecina "no se podia leer", Lod() fallaba, ese LOD volvia a la GPU y volvia a vigilar las
+					// paginas: un bucle sin salida (LOD fallido 4-6/fot, todos los DCB a la GPU). La replica del hilo aparte ya
+					// leia con `crudo` de respaldo (AlTraducir: copiar = leer || crudo) y no fallaba nunca (rechazados 0).
+					const auto lcru = [&](uint64_t at, void* out, uint64_t n) {
+						if (crudo(at, out, n)) return true;
+						g_lodu_motivo[1].fetch_add(1, std::memory_order_relaxed);
+						return false;
+					};
 					const auto ptr = [&](uint64_t at, uint64_t n) -> const void* {
 						abuf.resize(n);
-						return leer(at, abuf.data(), n) ? abuf.data() : nullptr;
+						return lcru(at, abuf.data(), n) ? abuf.data() : nullptr;
 					};
 					// (paso 3w) Los culls nativos ya encolados (de fotogramas anteriores) usan el estado de ANTES de este LOD:
 					// se espera a que terminen (tope 20 ms; si no, este LOD va a la GPU).
@@ -3055,6 +3171,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						while (g_nat.pendientes.load(std::memory_order_acquire) != 0) {
 							if (AhoraNs() - e0 > 20'000'000) {
 								espera_ok = false;
+								g_lodu_motivo[0].fetch_add(1, std::memory_order_relaxed);
 								g_lodu_espera_tarde.fetch_add(1, std::memory_order_relaxed);
 								break;
 							}
@@ -3069,7 +3186,8 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					{
 						std::unique_lock lock(g_estado_sm);
 						g_fase_envio.store(4, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed); // (vigia)
-						ok = espera_ok && Lod(ud, p[0], leer, ptr);
+						ok = espera_ok && Lod(ud, p[0], lcru, ptr, EnLista(g_dirs_lod_sf, pgm));
+						if (espera_ok && !ok) g_lodu_motivo[2].fetch_add(1, std::memory_order_relaxed);
 						if (ok) {
 							Bloque& bl = g_bloques[Rv.Base()];
 							thread_local std::vector<uint8_t> wr, wp;
@@ -3142,7 +3260,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
 						g_env.ns_cons.fetch_add(static_cast<uint64_t>(AhoraNs() - tc0), std::memory_order_relaxed);
 						if (hecho) {
-							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0);
+							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0, std::move(t_listo_ult));
 							g_env.reclamados.fetch_add(1, std::memory_order_relaxed);
 							Puerta_(PNativo);
 						} else {
@@ -3213,7 +3331,11 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 				}
 		} else if (!t_lote.empty()) {
 			const uint64_t seq = g_lod_enviados.load(std::memory_order_relaxed); // los LOD de este DCB ya en la cola
-			for (const auto& [ta_r, s0]: reclamos) Reclamar(ta_r, s0);
+			// (06/12) Cada reclamo con el estado de su calculo (mismo orden en las dos pasadas: tamanos iguales comprobados arriba).
+			for (size_t q = 0; q < reclamos.size(); ++q) {
+				t_lote[q].ins.listo = std::make_shared<std::atomic<int>>(0);
+				Reclamar(reclamos[q].first, reclamos[q].second, t_lote[q].ins.listo);
+			}
 			g_env.reclamados.fetch_add(reclamos.size(), std::memory_order_relaxed);
 			Puerta_(PNativo, reclamos.size());
 			ArrancarGrupo(escribir, crudo);
@@ -3306,9 +3428,15 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 		std::array<Vs, 6> tt {};
 		const bool        lt   = ta >= 0x10000 && crudo(ta, tt.data(), casc ? 32u : 96u);
 		const uint64_t    sal0 = lt ? (casc ? tt[0].Base() : tt[2].Base()) : 0;
-		if (TomarReclamo(ta, sal0)) {
-			g_env.saltados.fetch_add(1, std::memory_order_relaxed);
-			return true;
+		Listo st;
+		if (TomarReclamo(ta, sal0, &st)) {
+			if (EsperarListo(st)) {
+				g_env.saltados.fetch_add(1, std::memory_order_relaxed);
+				return true;
+			}
+			// No empezo a tiempo (cancelado: el grupo no lo escribe): lo hace la GPU, como si no fuera nativo.
+			for (int k = casc ? 0 : 2; k < (casc ? 2 : 6); ++k) InvalidarPaginas(tt[k].Base(), uint64_t {gx} * 4u);
+			return false;
 		}
 		// A la GPU: sus salidas, para el volcado de la PISADA (quien la escribe).
 		if (lt)
@@ -3318,6 +3446,12 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 	const bool hecho = VentanaNativa() && !Parado() &&
 	                   (casc ? ConsumirCascada(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio)
 	                         : ConsumirPrincipal(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio));
+	if (hecho && !EsperarListo(t_listo_ult)) { // (06/12) los bits escritos antes de que los lea un draw; si no a tiempo, la GPU
+		t_listo_ult.reset();
+		for (int k = 0; k < t_n_salidas; ++k) InvalidarPaginas(t_salidas[k], uint64_t {gx} * 4u);
+		return false;
+	}
+	t_listo_ult.reset();
 	if (!hecho)
 		for (int k = 0; k < t_n_salidas; ++k) InvalidarPaginas(t_salidas[k], uint64_t {gx} * 4u);
 	return hecho;
@@ -3525,7 +3659,8 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 		}
 		const int64_t t0 = AhoraNs();
 		Instantanea   ins;
-		ins.lod = true;
+		ins.lod    = true;
+		ins.lod_sf = EnLista(g_dirs_lod_sf, data_addr);
 		std::memcpy(ins.sgpr.data(), sgpr, 14 * 4);
 		ins.grupos = gx;
 		ins.ns     = t0;
@@ -4151,12 +4286,29 @@ inline void Informe(uint64_t frames) {
 		static const char* const kMot[NN + 1] = {"RutaB", "Forma", "Tabla", "CB", "Trozos", "Salidas", "Frio", "LodAtrasado", "Muestra",
 		                                         "Grandes", "HizDesc", "HizMucho", "Lote", "LodInseguro", "Verif", "Sin motivo"};
 		std::string dcb;
+		static uint64_t ant[NN + 1] {};
 		for (int m = 0; m <= NN; ++m) {
-			const uint64_t v = g_lote.motivo[m].load(std::memory_order_relaxed); // acumulado (no resetea el otro resumen)
+			const uint64_t t = g_lote.motivo[m].load(std::memory_order_relaxed), v = t - ant[m]; // de esta ventana de 5 s
+			ant[m] = t;
 			if (v != 0) dcb += std::string(dcb.empty() ? "" : ", ") + kMot[m] + " " + std::to_string(v);
 		}
-		std::printf("[cull-nativo] DCB a la GPU por motivo (primera pasada, acumulado): %s | salidas excluidas %u (paginas) | ruta B %s\n",
-		            dcb.empty() ? "-" : dcb.c_str(), g_excl_n.load(std::memory_order_relaxed), g_ruta_b.load() ? "APAGADA" : "no");
+		std::printf("[cull-nativo] DCB a la GPU por motivo (primera pasada, 5 s): %s | salidas excluidas %u paginas (caducadas y devueltas a "
+		            "nativo, acum. %llu) | ruta B %s\n",
+		            dcb.empty() ? "-" : dcb.c_str(), g_excl_n.load(std::memory_order_relaxed),
+		            static_cast<unsigned long long>(g_excl_caducadas.load(std::memory_order_relaxed)), g_ruta_b.load() ? "APAGADA" : "no");
+		// (06/12) Esperas y LOD de la CPU, por ventana de 5 s.
+		const auto x = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
+		const uint64_t ln = x(g_listo_n), le = x(g_listo_espero), lc = x(g_listo_cancel), lns = x(g_listo_ns), lmax = x(g_listo_max);
+		const uint64_t f0 = x(g_lodu_motivo[0]), f1 = x(g_lodu_motivo[1]), f2 = x(g_lodu_motivo[2]);
+		std::printf("[cull-nativo] ESPERAS 5 s: render esperando bits nativos %.3f ms/fot (la mayor %.2f ms; saltados ya escritos %llu, "
+		            "de ellos tras esperar %llu; no a tiempo -> GPU %llu, calculos cancelados %llu) | LOD de la CPU en el envio: fallidos por "
+		            "espera %llu, lectura %llu, forma %llu; variante sin fundido %s | espera del envio a culls anteriores (LOD) %.3f ms/fot\n",
+		            fot > 0 ? static_cast<double>(lns) / 1e6 / fot : 0.0, static_cast<double>(lmax) / 1e6, static_cast<unsigned long long>(ln),
+		            static_cast<unsigned long long>(le), static_cast<unsigned long long>(lc),
+		            static_cast<unsigned long long>(x(g_nat_cancelados)), static_cast<unsigned long long>(f0),
+		            static_cast<unsigned long long>(f1), static_cast<unsigned long long>(f2),
+		            g_dirs_lod_sf[0].load(std::memory_order_relaxed) != 0 ? "vista (replica)" : "no vista",
+		            fot > 0 ? static_cast<double>(x(g_lodu_espera_ns)) / 1e6 / fot : 0.0);
 	}
 	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u | muestra 1 de %u; hilo de render %.3f ms/fot "
 	            "(solo copias); cola llena %llu; salidas 1-3 no comparables %llu (dependen del LOD de la GPU, CS 62e514c79526925a); obsoletos %llu (CB ya reescrito: no comparados)\n",
