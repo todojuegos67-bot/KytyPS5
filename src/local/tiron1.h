@@ -70,6 +70,62 @@ inline std::atomic<uint32_t> g_warm_state {0}; // 0 off, 1 waiting for the prefe
 // native record for it (the thread's own: TableTry runs right before, on the same thread).
 inline thread_local bool t_no_native_store = false;
 
+// (tiron14, picos 20261205-025320: 60-150 ms spikes every 20-30 s, ~10k table_store_deferred a frame) A draw of a pair
+// waiting for its store whose native record misses draws the normal way anyway: granting it the store costs only the
+// TableStore body. The time budget (KYTY_TIRON1_STORE_MS) used to be charged the granted draw's whole normal-path
+// draw, so ~26 stores a frame used it up while ~10k waiting draws paid that same normal draw without storing (the new
+// area stayed slow for many frames). Charged now: the body plus the normal draw times the share of waiting draws that
+// had a native record (the only ones a grant makes slower). No data yet: the whole time, as before. KYTY_TIRON14=0 off.
+inline bool Tiron14On() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_TIRON14");
+		const bool  is    = value == nullptr || std::string_view(value) != "0";
+		std::printf("[tiron14] presupuesto de stores de tablas por coste real (cuerpo + draw normal x fraccion con record "
+		            "nativo): %s (KYTY_TIRON14=0 lo apaga)\n",
+		            is ? "ON" : "OFF");
+		std::fflush(stdout);
+		return is;
+	}();
+	return on;
+}
+// The render thread's waiting draws and those of them that found a native record (decayed: halved past 4096).
+inline thread_local uint32_t t_wait_draws = 0, t_wait_hits = 0;
+inline void NoteWait() {
+	if (++t_wait_draws >= 4096) t_wait_draws /= 2, t_wait_hits /= 2;
+}
+inline void NoteWaitHit() {
+	if (t_no_native_store && t_wait_hits < t_wait_draws) ++t_wait_hits;
+}
+// The part of a granted store's time (us, of which `body_us` is TableStore's body) charged to the frame's budget.
+inline int64_t ChargeUs(int64_t full_us, int64_t body_us) {
+	if (!Tiron14On() || t_wait_draws < 64 || body_us < 0 || body_us > full_us) return full_us;
+	const double hit = static_cast<double>(t_wait_hits) / static_cast<double>(t_wait_draws);
+	return body_us + static_cast<int64_t>(static_cast<double>(full_us - body_us) * hit);
+}
+inline std::atomic<uint64_t> g_t14_full_us {0}, g_t14_charged_us {0}, g_t14_stores {0};
+// The 5 s line (render thread, once a frame).
+inline void Tiron14Line(uint64_t frame) {
+	if (!Tiron14On()) return;
+	static thread_local uint64_t last_frame = 0, f0 = 0, s0 = 0, u0 = 0, c0 = 0;
+	static thread_local int64_t  last_ns    = 0;
+	if (frame == last_frame) return;
+	last_frame     = frame;
+	const auto now = NowNs();
+	if (last_ns == 0) {
+		last_ns = now, f0 = frame;
+		return;
+	}
+	if (now - last_ns < 5000000000LL) return;
+	const auto s = g_t14_stores.load(), u = g_t14_full_us.load(), c = g_t14_charged_us.load();
+	std::printf("[tiron14] 5 s: %llu fotogramas | stores %llu | tiempo real %.1f ms, cargado al presupuesto %.1f ms | "
+	            "draws en espera con record nativo %.0f %%\n",
+	            static_cast<unsigned long long>(frame - f0), static_cast<unsigned long long>(s - s0), static_cast<double>(u - u0) / 1000.0,
+	            static_cast<double>(c - c0) / 1000.0,
+	            t_wait_draws != 0 ? 100.0 * static_cast<double>(t_wait_hits) / static_cast<double>(t_wait_draws) : 0.0);
+	std::fflush(stdout);
+	last_ns = now, f0 = frame, s0 = s, u0 = u, c0 = c;
+}
+
 enum Cause : uint32_t { Tables, Pipeline, Program, Upload, GpuWait, Images, Loading, Other, Causes };
 inline constexpr const char* CauseNames[Causes] = {"tablas", "pipelines", "programas", "subidas", "esperas_gpu",
                                                    "imagenes", "carga/juego", "otros"};

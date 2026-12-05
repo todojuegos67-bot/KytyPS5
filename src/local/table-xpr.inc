@@ -313,6 +313,7 @@ struct RenderExecutor::TableXpr {
 	// (tiron1, KYTY_TIRON1=1) The render thread's time this frame from each granted store request to the end of its
 	// TableStore (its normal-path draw and the store), and the time the last one was granted.
 	int64_t tiron1_store_us = 0, tiron1_grant_ns = 0;
+	int64_t tiron14_body_us = -1; // (tiron14) the last TableStore body's time (us), -1 none
 	// The draw's T#/S# words (the set's key) and pixel stage LOD statistics words; its runs' addresses.
 	TableWords                           words;
 	std::vector<uint32_t>                lod_stats;
@@ -655,6 +656,7 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 	if (vs.es_regs.data_addr == 0 || vs.ls_regs.data_addr != 0 || vs.hs_regs.data_addr != 0)
 		return Spec::Refuse("table: stages"), TableResult::Native;
 	const auto frame      = m_context.FrameNumber();
+	if (Role() == 0) Tiron1::Tiron14Line(frame); // (tiron14: once a frame, a line every 5 s)
 	const auto vs_address = vs.es_regs.data_addr, ps_address = sh.GetPs().ps_regs.data_addr;
 	const std::array<uint64_t, 3> pair_key {vs_address, ps_address, static_cast<uint32_t>(vs.start_instance_user_sgpr)};
 	auto* own   = Role() != 0 ? nullptr : &table.pairs;
@@ -726,6 +728,7 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 		LiveCounters::Add(LiveCounters::TableStoreDeferred);
 		Tiron1::t_no_native_store = true;
 		Tiron1::g_native_kept.fetch_add(1, std::memory_order_relaxed);
+		Tiron1::NoteWait(); // (tiron14)
 		return TableResult::Native;
 	};
 	// (KYTY_STORE_SIN_DRAW) The store made here from the seed a normal draw left (StoreSinDraw, native-xpr.inc):
@@ -4339,8 +4342,14 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 		~Tiron1StoreTime() {
 			if (table.tiron1_grant_ns == 0) return;
 			const auto us = (Tiron1::NowNs() - std::exchange(table.tiron1_grant_ns, 0)) / 1000;
+			const auto body = std::exchange(table.tiron14_body_us, -1);
 			if (us <= 0 || us > 1000000) return;
-			table.tiron1_store_us += us;
+			// (tiron14) Charged: the body plus the normal draw as far as a waiting draw would not have drawn it anyway.
+			const auto charged = Tiron1::ChargeUs(us, body);
+			table.tiron1_store_us += charged;
+			Tiron1::g_t14_stores.fetch_add(1, std::memory_order_relaxed);
+			Tiron1::g_t14_full_us.fetch_add(static_cast<uint64_t>(us), std::memory_order_relaxed);
+			Tiron1::g_t14_charged_us.fetch_add(static_cast<uint64_t>(charged), std::memory_order_relaxed);
 			Tiron1::g_store_us.fetch_add(static_cast<uint64_t>(us), std::memory_order_relaxed);
 		}
 	};
@@ -4348,15 +4357,17 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 	if (Tiron1::On()) tiron1_time.emplace(table);
 	// (tablas1) The body's own time (the rest of g_store_us is the granted draw's normal-path draw).
 	struct Tiron1BodyTime {
-		int64_t begin = Tiron1::NowNs();
+		TableXpr& table;
+		int64_t   begin = Tiron1::NowNs();
 		~Tiron1BodyTime() {
 			const auto us = (Tiron1::NowNs() - begin) / 1000;
+			table.tiron14_body_us = us; // (tiron14)
 			Tiron1::g_store_bodies.fetch_add(1, std::memory_order_relaxed);
 			if (us > 0 && us <= 1000000) Tiron1::g_store_body_us.fetch_add(static_cast<uint64_t>(us), std::memory_order_relaxed);
 		}
 	};
 	std::optional<Tiron1BodyTime> tiron1_body;
-	if (tiron1_time) tiron1_body.emplace();
+	if (tiron1_time) tiron1_body.emplace(table);
 	const auto& sh = buffer.GetShaders();
 	// (A request whose packet never reached a prepared draw must not store for another state.)
 	if (sh.GetVs().es_regs.data_addr != pair->vs || sh.GetPs().ps_regs.data_addr != pair->ps ||

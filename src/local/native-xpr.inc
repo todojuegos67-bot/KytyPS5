@@ -3836,6 +3836,7 @@ bool RenderExecutor::NativeXprTry(CommandBuffer& buffer, bool clean, std::span<c
 		return false;
 	}
 	auto& record = *found;
+	Tiron1::NoteWaitHit(); // (tiron14: a waiting draw with a native record)
 	// A record that no longer holds: the normal path draws and stores again.
 	const auto drop = [&] {
 		LiveCounters::Add(LiveCounters::XprMissValidate);
