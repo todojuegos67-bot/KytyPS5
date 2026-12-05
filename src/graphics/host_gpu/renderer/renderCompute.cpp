@@ -1036,6 +1036,13 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (CullNativo::Verificar() && Spec::Current() != nullptr) CullNativo::NotaSpec(sh_ctx.GetCs().cs_regs.data_addr); // (v9)
 	if (CullNativo::Verificar() && Spec::Current() == nullptr) {
 		const int64_t   cn_t0 = CullNativo::AhoraNs(); // (paso 2c) coste del gancho en el hilo de render, por ventana
+		struct CnFin { // (05/12) todo el gancho, en cada dispatch y por cualquier salida: "render: X ms/fot" del REPARTO
+			int64_t t;
+			~CnFin() {
+				CullNativo::g_rt_ns[0].fetch_add(static_cast<uint64_t>(CullNativo::AhoraNs() - t), std::memory_order_relaxed);
+				CullNativo::g_rt_n.fetch_add(1, std::memory_order_relaxed);
+			}
+		} cn_fin {cn_t0};
 		const auto&     cr = sh_ctx.GetCs();
 		const uint32_t* sg = cr.cs_user_sgpr.value;
 		if (CullNativo::EsCull(cr.cs_regs.data_addr)) {
@@ -1093,7 +1100,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		if (CullNativo::g_vigilada == nullptr) // (paso 2f)
 			CullNativo::g_vigilada = [](uint64_t at, uint64_t n) { return Libs::LibKernel::Memory::ReadFaults(at, n); };
 		// (paso 2, KYTY_CULL_NATIVO_AB) Un cull principal que la CPU hace entero: no se envia a Vulkan.
-		if (CullNativo::Consumir(cr.cs_regs.data_addr, sg, cr.cs_regs.user_sgpr, cr.cs_regs.num_thread_x, thread_group_x, thread_group_y,
+		const int64_t cn_tc = CullNativo::AhoraNs();
+		struct CnCons { int64_t t; ~CnCons() { CullNativo::g_rt_ns[3].fetch_add(static_cast<uint64_t>(CullNativo::AhoraNs() - t), std::memory_order_relaxed); } };
+		const bool cn_hecho = [&] { CnCons fc {cn_tc}; return CullNativo::Consumir(cr.cs_regs.data_addr, sg, cr.cs_regs.user_sgpr, cr.cs_regs.num_thread_x, thread_group_x, thread_group_y,
 		                         thread_group_z, indirect_args,
 		                         [](uint64_t at, void* out, uint64_t bytes) { return Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(at, out, bytes); },
 		                         [](uint64_t at, void* out, uint64_t bytes) { return Libs::LibKernel::Memory::TryReadBackingToHost(at, out, bytes); },
@@ -1110,7 +1119,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			                         namespace Mem = Libs::LibKernel::Memory;
 			                         return (Mem::RaizSettleRange(at, bytes, 2u, 2) & (Mem::RaizSettleBusy | Mem::RaizSettlePending)) != 0;
 		                         },
-		                         [](uint64_t at, uint64_t bytes) { return Libs::LibKernel::Memory::IsGpuCleanRange(at, bytes); })) {
+		                         [](uint64_t at, uint64_t bytes) { return Libs::LibKernel::Memory::IsGpuCleanRange(at, bytes); }); }();
+		if (cn_hecho) {
 			CullNativo::NotaHook(static_cast<uint64_t>(CullNativo::AhoraNs() - cn_t0));
 			return;
 		}

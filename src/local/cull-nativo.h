@@ -1682,6 +1682,11 @@ inline Cola& g_cola = *new Cola;
 	return n;
 }
 inline std::atomic<uint64_t> g_muestreo {0}, g_cola_llena {0}, g_render_ns {0};
+// (05/12, coste real) Tiempo del cull nativo en el hilo de render (Kyty.Gpu) por partes, para el REPARTO: [0] gancho de
+// cada dispatch en RenderCompute (todo: HiZ, AlTraducir, Consumir), [1] de ello la camara/hash de A del LOD (paso 3j),
+// [2] espera de la etiqueta a culls pendientes, [3] Consumir. g_envio_rt_ns: EnEnvio en el hilo del juego (calculo y
+// escrituras de la CPU, con sus fallos/reintentos).
+inline std::atomic<uint64_t> g_rt_ns[4] {}, g_rt_n {0}, g_envio_rt_ns {0};
 
 // (paso 3i) Lectura de la memoria del juego y "pagina vigilada" para el hilo de la muestra (los pone renderCompute.cpp).
 inline bool (*g_crudo_hilo)(uint64_t at, void* out, uint64_t n) = nullptr;
@@ -3229,6 +3234,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	t_en_envio = false;
 	g_fase_envio.store(0, std::memory_order_relaxed); // (vigia)
 	g_env.ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
+	g_envio_rt_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t0), std::memory_order_relaxed);
 }
 // `limpio(at, n)`: sin bytes de la GPU (sin copiar). Si el dispatch va a la GPU, sus salidas dejan de valer como limpias
 // en la cache de paginas (la GPU las escribira).
@@ -3345,6 +3351,7 @@ inline void AntesDeEtiqueta(bool fin_de_pipe = false) {
 	}
 	const uint64_t ns = static_cast<uint64_t>(AhoraNs() - t0);
 	g_nat.espera_ns.fetch_add(ns, std::memory_order_relaxed);
+	g_rt_ns[2].fetch_add(ns, std::memory_order_relaxed);
 	uint64_t m = g_nat.espera_max_ns.load(std::memory_order_relaxed);
 	while (ns > m && !g_nat.espera_max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
 }
@@ -3485,6 +3492,8 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 	// (paso 3) Lo que ya vio el envio (LOD en cola, cull calculado o muestreado) no se vuelve a ver al traducir.
 	// (paso 3j) Al traducir un LOD: su camara (la que leera la GPU) frente a la del envio.
 	if (!t_en_envio && nsgpr >= 14 && EnLista(g_dirs_lod, data_addr)) {
+		const int64_t     t3j = AhoraNs();
+		struct Fin3j { int64_t t; ~Fin3j() { g_rt_ns[1].fetch_add(static_cast<uint64_t>(AhoraNs() - t), std::memory_order_relaxed); } } fin3j {t3j};
 		const uint64_t    ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
 		std::array<Vs, 2> tl {};
 		thread_local std::array<uint8_t, 768> gc {};
@@ -4120,11 +4129,13 @@ inline void Informe(uint64_t frames) {
 			const double d = v != nullptr ? std::atof(v) : 20.0;
 			return d > 0.0 ? d : 20.0;
 		}();
+		double rt[4];
+		for (int k = 0; k < 4; ++k) rt[k] = fot > 0 ? static_cast<double>(g_rt_ns[k].exchange(0, std::memory_order_relaxed)) / 1e6 / fot : 0.0;
 		uint64_t rok = 0, rfa = 0, rnm = 0;
 		if (g_cpu_write_stats != nullptr) g_cpu_write_stats(&rok, &rfa, &rnm);
 		std::printf("[cull-nativo] REPARTO 5 s: culls+cascadas %llu | NATIVO %llu (%.1f %%), GPU %llu (%.1f %%) | a la GPU por: %s | GPU ahorrada "
 		            "~%.2f ms/fot (estimada a %.0f us/dispatch, KYTY_CULL_NATIVO_GPU_US) | escrituras de la CPU: reintento con ventana ok %llu, "
-		            "fallido %llu, sin mapeo %llu | LOD escrito por la CPU: abortos (acum.) %llu | exclusion fina: %u paginas, %llu dispatches a la GPU (acum.)\n",
+		            "fallido %llu, sin mapeo %llu | LOD escrito por la CPU: abortos (acum.) %llu | exclusion fina: %u paginas, %llu dispatches a la GPU (acum.) | render: %.3f ms/fot (gancho %.3f [de ello LOD camara/A %.3f, Consumir %.3f], etiqueta %.3f; %.0f dispatches/fot) | envio (hilo del juego): %.3f ms/fot\n",
 		            static_cast<unsigned long long>(tot), static_cast<unsigned long long>(pu[PNativo]),
 		            tot ? 100.0 * static_cast<double>(pu[PNativo]) / static_cast<double>(tot) : 0.0,
 		            static_cast<unsigned long long>(tot - pu[PNativo]),
@@ -4132,7 +4143,9 @@ inline void Informe(uint64_t frames) {
 		            fot > 0 ? static_cast<double>(pu[PNativo]) * us_disp / 1e3 / fot : 0.0, us_disp, static_cast<unsigned long long>(rok),
 		            static_cast<unsigned long long>(rfa), static_cast<unsigned long long>(rnm),
 		            static_cast<unsigned long long>(g_esclod_abortos.load(std::memory_order_relaxed)),
-		            g_excl_n.load(std::memory_order_relaxed), static_cast<unsigned long long>(g_excl_disp.load(std::memory_order_relaxed)));
+		            g_excl_n.load(std::memory_order_relaxed), static_cast<unsigned long long>(g_excl_disp.load(std::memory_order_relaxed)),
+		            rt[0] + rt[2], rt[0], rt[1], rt[3], rt[2], fot > 0 ? static_cast<double>(g_rt_n.exchange(0, std::memory_order_relaxed)) / fot : 0.0,
+		            fot > 0 ? static_cast<double>(g_envio_rt_ns.exchange(0, std::memory_order_relaxed)) / 1e6 / fot : 0.0);
 	}
 	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u | muestra 1 de %u; hilo de render %.3f ms/fot "
 	            "(solo copias); cola llena %llu; salidas 1-3 no comparables %llu (dependen del LOD de la GPU, CS 62e514c79526925a); obsoletos %llu (CB ya reescrito: no comparados)\n",
