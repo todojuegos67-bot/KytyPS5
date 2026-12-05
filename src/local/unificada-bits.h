@@ -44,8 +44,8 @@ inline bool              g_verificar = false;
 	const char* ab   = std::getenv("KYTY_CONVAR_AB");
 	const char* ver  = std::getenv("KYTY_UNIFICADA_BITS_VERIFICAR");
 	int         modo = 0;
-	if (v != nullptr && v[0] == '1') modo = 1;
-	else if (ab != nullptr && std::strstr(ab, "KYTY_UNIFICADA_BITS_AB") != nullptr) modo = 2;
+	if (v == nullptr || v[0] != '0') modo = 1; // (05/12) ENCENDIDO por defecto; =0 lo apaga
+	if (v == nullptr && ab != nullptr && std::strstr(ab, "KYTY_UNIFICADA_BITS_AB") != nullptr) modo = 2;
 	g_verificar  = ver != nullptr && ver[0] == '1';
 	int esperado = -1;
 	if (g_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
