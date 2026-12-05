@@ -185,6 +185,10 @@ static std::atomic<uint64_t> g_native_watch_calls {0};
 [[maybe_unused]] static bool g_native_alias_selftest = false;
 static std::atomic<uint64_t> g_native_watch_retries {0};
 
+// (cull-nativo 05/12) TryWriteCpuBacking's retry: the window opened from VirtualQuery even when the hints say the range is
+// not protected (log 20261205-025320-202: 405 LOD writes of the CPU cull failed - a stale hint, the guarded copy short -).
+[[maybe_unused]] static thread_local bool t_native_force_window = false;
+static std::atomic<uint64_t> g_cpu_write_retry_ok {0}, g_cpu_write_retry_fail {0}, g_cpu_write_no_map {0};
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 // (nativemem1) Every protection change of guest memory (ProtectMappedUnlocked) and every opening of NativeGuardedAccess
 // take it (KYTY_WRITE_WATCH only): no protection changes while a copy has pages opened, so the protection it restores is
@@ -1915,8 +1919,8 @@ static void NativeGuardedAccess(const uint8_t* host, uint64_t bytes, Access&& ac
 	// (ram15, KYTY_NATIVE_TEXTURE_OFFLOAD: dropped texture bytes under the window given back first; memory.cpp.)
 	if (const auto hook = g_native_window_hook.load(std::memory_order_acquire); hook != nullptr && bytes != 0)
 		hook(vaddr, bytes, writes, t_native_window_depth != 0 || t_native_protect_depth != 0);
-	if (bytes == 0 || !NativeReadFaultsRequested() ||
-	    !(NativeMayBeProtected(vaddr, bytes) || (writes && NativeMayBeWriteProtected(vaddr, bytes)))) {
+	if (bytes == 0 || (!t_native_force_window && (!NativeReadFaultsRequested() ||
+	    !(NativeMayBeProtected(vaddr, bytes) || (writes && NativeMayBeWriteProtected(vaddr, bytes)))))) {
 		// (raiz11, KYTY_RAIZ_VERIFY) A read with no window: checked against the put-ins under way (only counted: no hint
 		// is set over a put-in's pages until it ends, so this must stay 0).
 		if (!writes && Raiz::VerifyOn()) {
@@ -2778,10 +2782,12 @@ public:
 		std::lock_guard cpu_lock(m_cpu_write_mutex);
 		MapEntry        entry {};
 		if (!FindContainingUnlocked(vaddr, size, &entry)) {
+			g_cpu_write_no_map.fetch_add(1, std::memory_order_relaxed);
 			return false;
 		}
 		const auto begin = entry.backing_offset + vaddr - entry.vaddr;
 		if (!RangeOk(begin, size)) {
+			g_cpu_write_no_map.fetch_add(1, std::memory_order_relaxed);
 			return false;
 		}
 		DataWriteFence fence(*this, begin, begin + size, m_cpu_write_pages);
@@ -2792,6 +2798,15 @@ public:
 		// never enters the handler: a short copy returns false (callers fall back: cull-nativo to the GPU dispatch).
 		uint64_t left = size;
 		NativeGuardedAccess(host, size, [&] { left = Common::GuardedCopy(host, data, size); }, true); // (nativemem1; ww2)
+		if (left != 0) {
+			// (cull-nativo 05/12) Short copy: a page protected the hints did not show. Once more with the window opened from
+			// VirtualQuery (same locks as a write-back's window: no fault handler entered). Still short: false as before.
+			t_native_force_window = true;
+			left                  = size;
+			NativeGuardedAccess(host, size, [&] { left = Common::GuardedCopy(host, data, size); }, true);
+			t_native_force_window = false;
+			(left == 0 ? g_cpu_write_retry_ok : g_cpu_write_retry_fail).fetch_add(1, std::memory_order_relaxed);
+		}
 		if (size - left != 0) FreshMemory::MarkBacking(reinterpret_cast<uint64_t>(host), size - left);
 		return left == 0;
 	}

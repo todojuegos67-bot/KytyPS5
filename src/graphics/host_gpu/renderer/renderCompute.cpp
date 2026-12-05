@@ -1089,6 +1089,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 					return s_ctx_cull->GetBufferCache().TryInvalidateMemoryForWriteNoWait(at, n);
 				};
 		}
+		if (CullNativo::g_cpu_write_stats == nullptr) CullNativo::g_cpu_write_stats = &Libs::LibKernel::Memory::TakeCpuWriteStats; // (05/12)
 		if (CullNativo::g_vigilada == nullptr) // (paso 2f)
 			CullNativo::g_vigilada = [](uint64_t at, uint64_t n) { return Libs::LibKernel::Memory::ReadFaults(at, n); };
 		// (paso 2, KYTY_CULL_NATIVO_AB) Un cull principal que la CPU hace entero: no se envia a Vulkan.

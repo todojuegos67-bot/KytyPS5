@@ -1655,7 +1655,7 @@ inline Cola& g_cola = *new Cola;
 [[nodiscard]] inline uint32_t Cada() noexcept {
 	static const uint32_t n = [] {
 		const char* v = std::getenv("KYTY_CULL_NATIVO_CADA");
-		const long  x = v != nullptr ? std::strtol(v, nullptr, 10) : 32;
+		const long  x = v != nullptr ? std::strtol(v, nullptr, 10) : 64; // (05/12: 64, antes 32)
 		return static_cast<uint32_t>(x < 1 ? 1 : x > 4096 ? 4096 : x);
 	}();
 	return n;
@@ -1939,6 +1939,15 @@ inline std::atomic<uint64_t> g_pisado_viejas {0};
 [[nodiscard]] inline bool Parado() noexcept {
 	return g_pisado.load(std::memory_order_relaxed) || AhoraNs() < g_pisado_hasta.load(std::memory_order_relaxed);
 }
+// (05/12, log 20261205-025320-202: escritos 88 en toda la partida con 0 rechazos contados) Por que va cada cull/cascada del
+// envio a la GPU o a nativo, por ventana de 5 s: el "a la GPU" de la linea MODO NATIVO eran solo las cascadas.
+enum Puerta : int { PNativo, PVentana, PParado, PVigia, PLote, PVerif, PRoto, PN };
+inline const char* const kPuerta[PN] = {"NATIVO", "interruptor apagado", "parado por PISADA", "vigia (2 s a la GPU)",
+                                        "DCB con alguno que no puede", "DCB de verificacion", "roto entre pasadas / LOD fallido"};
+inline std::atomic<uint64_t> g_puerta[PN] {};
+inline void Puerta_(int k, uint64_t n = 1) noexcept { g_puerta[k].fetch_add(n, std::memory_order_relaxed); }
+// (05/12) TryWriteCpuBacking: reintentos con la ventana abierta (lo pone renderCompute.cpp).
+inline void (*g_cpu_write_stats)(uint64_t*, uint64_t*, uint64_t*) = nullptr;
 struct Nat {
 	std::atomic<uint64_t> nativos {0}, rech[NN] {}, calc_ns {0}, espera_ns {0}, espera_max_ns {0}, escritos {0}, escritos_lentos {0},
 	    fallo_escritura {0}, tibios_tarde {0}, aplazadas {0}, fallo_etiqueta {0}, etiq_ns {0}, asent_nativo_saltado {0},
@@ -2910,6 +2919,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	thread_local std::vector<std::pair<uint64_t, uint64_t>> reclamos;
 	reclamos.clear();
 	int  motivo_dcb = -1;
+	int  puerta_off = PVentana; // (05/12) por que el envio entero va a la GPU (si hacer_nativo es false)
 	std::function<void(const uint32_t*, uint32_t, int)> recorrer = [&](const uint32_t* b, uint32_t n, int prof) {
 		for (uint32_t i = 0; i < n;) {
 			const uint32_t h = b[i];
@@ -3037,6 +3047,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					}
 				} else if ((lod || cull || casc) && ta >= 0x10000) {
 					g_env.vistos.fetch_add(1, std::memory_order_relaxed);
+					if ((cull || casc) && !hacer_nativo) Puerta_(puerta_off);
 					if (lod) g_env.lod.fetch_add(1, std::memory_order_relaxed);
 					// Lo de siempre (LOD a la cola, muestra de verificacion, registros), aqui.
 					const int64_t ta0 = AhoraNs();
@@ -3051,6 +3062,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					MarcarVisto(ta);
 					if ((cull || casc) && hacer_nativo && (!todos || dcb_verif)) { // (paso 3h) el DCB entero a la GPU
 						g_nat.rech[dcb_verif ? NVerif : NLote].fetch_add(1, std::memory_order_relaxed);
+						Puerta_(dcb_verif ? PVerif : PLote);
 						if (casc) g_nat.casc_gpu.fetch_add(1, std::memory_order_relaxed);
 						g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
 						for (int k = 0; k < t_n_salidas; ++k) {
@@ -3069,7 +3081,9 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						if (hecho) {
 							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0);
 							g_env.reclamados.fetch_add(1, std::memory_order_relaxed);
+							Puerta_(PNativo);
 						} else {
+							Puerta_(PRoto);
 							g_lote.rotos_2a.fetch_add(1, std::memory_order_relaxed);
 							g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
 							for (int k = 0; k < t_n_salidas; ++k) {
@@ -3085,6 +3099,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	};
 	const bool hacer_nativo_0 = VentanaNativa() && !Parado() &&
 	                            AhoraNs() >= g_vigia_gpu_hasta.load(std::memory_order_acquire); // (vigia)
+	puerta_off = !VentanaNativa() ? PVentana : Parado() ? PParado : PVigia;
 	if (hacer_nativo_0) {
 		// Primera pasada con una copia del estado de registros (la segunda parte del mismo estado).
 		const uint64_t pgm0 = pgm;
@@ -3127,6 +3142,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 		if (lote_roto || lod_fallo || reclamos.size() != t_lote.size()) {
 			g_lote.rotos_2a.fetch_add(t_lote.size(), std::memory_order_relaxed);
 			g_env.no_reclamados.fetch_add(t_lote.size(), std::memory_order_relaxed);
+			Puerta_(PRoto, t_lote.size());
 			for (auto& l: t_lote)
 				for (int k = 0; k < (l.casc ? 2 : 4); ++k) {
 					InvalidarPaginas(l.ins.salidas[k], uint64_t {l.ins.grupos} * 4u);
@@ -3136,6 +3152,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 			const uint64_t seq = g_lod_enviados.load(std::memory_order_relaxed); // los LOD de este DCB ya en la cola
 			for (const auto& [ta_r, s0]: reclamos) Reclamar(ta_r, s0);
 			g_env.reclamados.fetch_add(reclamos.size(), std::memory_order_relaxed);
+			Puerta_(PNativo, reclamos.size());
 			ArrancarGrupo(escribir, crudo);
 			std::lock_guard lock(g_nat.m);
 			for (auto& l: t_lote) {
@@ -3189,8 +3206,20 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 				const bool w   = inv && escribir(e.r, e.wr.data(), e.wr.size()) != 0 && escribir(e.p, e.wp.data(), e.wp.size()) != 0;
 				const int64_t dt = AhoraNs() - t0;
 				g_fase_render.store(0, std::memory_order_relaxed);
-				if (!w || dt >= 50'000'000) {
-					(w ? g_esclod_lentas : g_esclod_abortos).fetch_add(1, std::memory_order_relaxed);
+				// (05/12, log 20261205-025320-202: 405 abortos rapidos, 0.01 ms, "escritura fallida", cada uno 2 s todo a la GPU:
+				// el modo nativo casi nunca corria) Un aborto rapido no es peligro: el dispatch del LOD va a la GPU y escribe el
+				// mismo estado. Solo una escritura LENTA (>= 50 ms) o 4 abortos en 1 s paran el modo nativo 2 s.
+				static std::atomic<int64_t> s_rafaga_t0 {0};
+				static std::atomic<int>     s_rafaga_n {0};
+				bool                        parar = w && dt >= 50'000'000;
+				if (!w) {
+					const int64_t ah = AhoraNs();
+					if (ah - s_rafaga_t0.load(std::memory_order_relaxed) > 1'000'000'000) s_rafaga_t0.store(ah, std::memory_order_relaxed), s_rafaga_n.store(0, std::memory_order_relaxed);
+					if (s_rafaga_n.fetch_add(1, std::memory_order_relaxed) + 1 >= 4) parar = true, s_rafaga_n.store(0, std::memory_order_relaxed);
+				}
+				if (!w) g_esclod_abortos.fetch_add(1, std::memory_order_relaxed);
+				if (parar) {
+					if (w) g_esclod_lentas.fetch_add(1, std::memory_order_relaxed);
 					g_vigia_gpu_hasta.store(AhoraNs() + 2'000'000'000, std::memory_order_release);
 					std::printf("[cull-nativo-vigia] escritura del LOD en el render %s (%.2f ms, %s): modo nativo a la GPU 2 s "
 					            "(abortadas %llu, lentas %llu)\n",
@@ -4021,6 +4050,30 @@ inline void Informe(uint64_t frames) {
 	            static_cast<unsigned long long>(g_nat.intactos.load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(g_nat.pisados.load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(g_pisado_viejas.load(std::memory_order_relaxed)));
+	{ // (05/12) Reparto de los culls/cascadas del envio: nativo frente a GPU, y por que puerta van a la GPU.
+		uint64_t pu[PN], tot = 0;
+		for (int k = 0; k < PN; ++k) pu[k] = g_puerta[k].exchange(0, std::memory_order_relaxed), tot += pu[k];
+		std::string por;
+		for (int k = 1; k < PN; ++k)
+			if (pu[k] != 0) por += std::string(por.empty() ? "" : ", ") + kPuerta[k] + " " + std::to_string(pu[k]);
+		static const double us_disp = [] {
+			const char* v = std::getenv("KYTY_CULL_NATIVO_GPU_US");
+			const double d = v != nullptr ? std::atof(v) : 20.0;
+			return d > 0.0 ? d : 20.0;
+		}();
+		uint64_t rok = 0, rfa = 0, rnm = 0;
+		if (g_cpu_write_stats != nullptr) g_cpu_write_stats(&rok, &rfa, &rnm);
+		std::printf("[cull-nativo] REPARTO 5 s: culls+cascadas %llu | NATIVO %llu (%.1f %%), GPU %llu (%.1f %%) | a la GPU por: %s | GPU ahorrada "
+		            "~%.2f ms/fot (estimada a %.0f us/dispatch, KYTY_CULL_NATIVO_GPU_US) | escrituras de la CPU: reintento con ventana ok %llu, "
+		            "fallido %llu, sin mapeo %llu | LOD escrito por la CPU: abortos (acum.) %llu\n",
+		            static_cast<unsigned long long>(tot), static_cast<unsigned long long>(pu[PNativo]),
+		            tot ? 100.0 * static_cast<double>(pu[PNativo]) / static_cast<double>(tot) : 0.0,
+		            static_cast<unsigned long long>(tot - pu[PNativo]),
+		            tot ? 100.0 * static_cast<double>(tot - pu[PNativo]) / static_cast<double>(tot) : 0.0, por.empty() ? "-" : por.c_str(),
+		            fot > 0 ? static_cast<double>(pu[PNativo]) * us_disp / 1e3 / fot : 0.0, us_disp, static_cast<unsigned long long>(rok),
+		            static_cast<unsigned long long>(rfa), static_cast<unsigned long long>(rnm),
+		            static_cast<unsigned long long>(g_esclod_abortos.load(std::memory_order_relaxed)));
+	}
 	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u | muestra 1 de %u; hilo de render %.3f ms/fot "
 	            "(solo copias); cola llena %llu; salidas 1-3 no comparables %llu (dependen del LOD de la GPU, CS 62e514c79526925a); obsoletos %llu (CB ya reescrito: no comparados)\n",
 	            mot.empty() ? "ninguno" : mot.c_str(), g_cb_stride.load(std::memory_order_relaxed), g_cb_regs.load(std::memory_order_relaxed),
