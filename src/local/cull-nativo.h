@@ -2336,7 +2336,7 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 	const unsigned n = [] {
 		if (const char* v = std::getenv("KYTY_CULL_NATIVO_HILOS"); v != nullptr && std::atoi(v) >= 1) return std::min(6u, static_cast<unsigned>(std::atoi(v)));
 		const unsigned hw = std::thread::hardware_concurrency();
-		return std::clamp(hw / 4u, 2u, 4u);
+		return std::clamp(hw / 3u, 2u, 6u); // (05/12: con 97-99 % nativo 3 hilos no daban abasto)
 	}();
 	g_nat.n_hilos = n;
 	g_escribir_etiq = [escribir](uint64_t at, const void* d, uint64_t b) -> int { return escribir(at, d, b); };
@@ -2494,6 +2494,13 @@ struct LoteNat {
 	bool        casc = false;
 };
 inline thread_local std::vector<LoteNat> t_lote;
+// (05/12, log 20261205-062223-643: en la otra zona 97-99 % nativo pero el render esperaba bits 9 ms/fot y el juego a
+// 22-27 ms) Control de carga para TODOS los culls: si el grupo de hilos ya tiene muchos pendientes, este va a la GPU sin
+// esperar (nunca se cancela uno ya reclamado). KYTY_CULL_PEND_MAX (por defecto 48).
+[[nodiscard]] inline bool GrupoLleno() noexcept {
+	static const int64_t v = [] { const char* e = std::getenv("KYTY_CULL_PEND_MAX"); const long x = e != nullptr ? std::strtol(e, nullptr, 10) : 48; return static_cast<int64_t>(x < 1 ? 1 : x); }();
+	return g_nat.pendientes.load(std::memory_order_acquire) >= v;
+}
 template <typename Leer, typename Crudo, typename Escribir, typename Ocupada, typename Limpio>
 inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy, uint32_t gz, uint64_t indirecto,
                             Leer&& leer, Crudo&& crudo, Escribir escribir, Ocupada&& ocupada, Limpio&& limpio) {
@@ -2506,6 +2513,7 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 		g_nat.casc_gpu.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	};
+	if (GrupoLleno()) return no(NLote); // (05/12) grupo de hilos lleno: a la GPU sin esperar
 	if (t_muestreado) return no(NMuestra);
 	if (g_ruta_b.load(std::memory_order_relaxed)) return no(NRutaB);
 	if (indirecto != 0 || hilos_x != 32 || gy != 1 || gz != 1 || nsgpr < 14 || gx == 0) return no(NForma);
@@ -2617,6 +2625,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		g_nat.rech[m].fetch_add(1, std::memory_order_relaxed);
 		return false;
 	};
+	if (GrupoLleno()) return no(NLote); // (05/12) grupo de hilos lleno: a la GPU sin esperar
 	if (t_muestreado) return no(NMuestra);
 	if (g_ruta_b.load(std::memory_order_relaxed)) return no(NRutaB);
 	if (indirecto != 0 || hilos_x != 32 || gy != 1 || gz != 1 || nsgpr < 14 || gx == 0) return no(NForma);
