@@ -2786,9 +2786,14 @@ public:
 		}
 		DataWriteFence fence(*this, begin, begin + size, m_cpu_write_pages);
 		uint8_t* host = HostAt(entry, vaddr);
-		NativeGuardedAccess(host, size, [&] { std::memcpy(host, data, size); }, true); // (nativemem1; ww2: a write)
-		FreshMemory::MarkBacking(reinterpret_cast<uint64_t>(host), size);
-		return true;
+		// (cuelgue 20261205-024133, Kyty.Gpu) A plain memcpy here faulted on a page the window had not opened (write
+		// watch / no access) with the map lock held: the fault handler (GpuResourceManager::HandleFault ->
+		// IsUniqueGuestBackingRange) took the same shared_mutex behind a queued writer -> self-deadlock. A guarded copy
+		// never enters the handler: a short copy returns false (callers fall back: cull-nativo to the GPU dispatch).
+		uint64_t left = size;
+		NativeGuardedAccess(host, size, [&] { left = Common::GuardedCopy(host, data, size); }, true); // (nativemem1; ww2)
+		if (size - left != 0) FreshMemory::MarkBacking(reinterpret_cast<uint64_t>(host), size - left);
+		return left == 0;
 	}
 
 	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
