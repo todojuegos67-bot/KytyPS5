@@ -84,11 +84,15 @@ constexpr uint64_t HashCull = 0xf133d4a008c3259dull; // 01.007.000 (E:\dsdump)
 	static const bool r = [] {
 		if (AbLosNombra()) return false;
 		const char* v = std::getenv("KYTY_CULL_NATIVO");
-		// (04/12 08:38) APAGADO por defecto: se colgo tras volver de Boss Rush (log 20261204-082154-306) y otra vez
-		// con 1eafede75. Solo con KYTY_CULL_NATIVO=1 o en A/B.
-		const bool  on = v != nullptr && v[0] == '1';
-		std::printf(on ? "[cull-nativo] encendido (KYTY_CULL_NATIVO=1)\n"
-		               : "[cull-nativo] apagado por defecto (KYTY_CULL_NATIVO=1 lo enciende)\n");
+		// (05/12) ENCENDIDO otra vez por defecto. El cuelgue del 04/12 (log 20261204-082154-306, "render escribiendo LOD 1
+		// (3002 ms)") era de la build f5c85d7, ANTERIOR al arreglo 1eafede75/a2e5603ca (la escritura del LOD en el render
+		// ya no espera a ningun hilo: TryInvalidateMemoryForWriteNoWait; toda espera del cull tiene tope 20/100 ms y cae
+		// a la GPU). El "otra vez con 1eafede75" (log 20261204-083340-283) fue un VK_ERROR_DEVICE_LOST con fallo de GPU en
+		// una direccion entre asignaciones; el MISMO fallo sale con el cull APAGADO (log 20261204-095319-831, f978460):
+		// no es del cull. KYTY_CULL_NATIVO=0 lo apaga.
+		const bool  on = !(v != nullptr && v[0] == '0');
+		std::printf(on ? "[cull-nativo] encendido por defecto (KYTY_CULL_NATIVO=0 lo apaga)\n"
+		               : "[cull-nativo] apagado (KYTY_CULL_NATIVO=0)\n");
 		std::fflush(stdout);
 		return on;
 	}();
