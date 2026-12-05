@@ -47,8 +47,8 @@ inline int64_t           g_max_ns = 50'000'000;
 	const char* v    = std::getenv("KYTY_UNIFICADA_ETIQ");
 	const char* ab   = std::getenv("KYTY_CONVAR_AB");
 	int         modo = 0; // (apagado por defecto hasta medirlo)
-	if (v == nullptr || v[0] != '0') modo = 1; // (05/12) ENCENDIDO por defecto; =0 lo apaga
-	if (v == nullptr && ab != nullptr && std::strstr(ab, "KYTY_UNIFICADA_ETIQ_AB") != nullptr) modo = 2;
+	if (v != nullptr && v[0] == '1') modo = 1;
+	else if (ab != nullptr && std::strstr(ab, "KYTY_UNIFICADA_ETIQ_AB") != nullptr) modo = 2;
 	if (const char* ms = std::getenv("KYTY_UNIFICADA_ETIQ_MS"); ms != nullptr && *ms != '\0') {
 		const long k = std::strtol(ms, nullptr, 10);
 		if (k >= 5 && k <= 1000) g_max_ns = static_cast<int64_t>(k) * 1'000'000;
