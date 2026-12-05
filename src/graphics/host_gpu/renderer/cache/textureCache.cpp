@@ -3703,7 +3703,25 @@ void DirtyRowBands(const std::vector<std::pair<uint64_t, uint64_t>>& dirty, uint
 		// page (a page that cannot be read hashes as zeros, as a range the guest never wrote), never a fault.
 		uint64_t readable = 0;
 		if (Libs::Graphics::HostMemoryQueryReadable(reinterpret_cast<uint64_t>(data), size, readable) && readable >= size) {
-			return XXH3_64bits(data, static_cast<size_t>(size));
+			// (cierre-hash) Readable when asked is not readable while hashing: the game can decommit the range meanwhile
+			// (log 20261205-142848-320, build 8e0949f: fault in XXH3_hashLong_64b <- UploadDepthPartial at a MEM_RESERVE page
+			// of 0x1032828000). Hashed in 64 KiB chunks through a guarded copy: same value as the straight hash when
+			// nothing changes, zeros for a page that vanished, never a fault.
+			thread_local SoftRelease::Scratch chunk_s("texture hash chunk");
+			const auto                        hold_c = chunk_s.Use();
+			auto&                             chunk  = chunk_s.bytes;
+			constexpr uint64_t                Chunk  = 0x10000;
+			chunk.resize(Chunk);
+			XXH3_state_t state;
+			XXH3_64bits_reset(&state);
+			for (uint64_t done = 0; done < size; done += Chunk) {
+				const uint64_t step = std::min<uint64_t>(size - done, Chunk);
+				if (const uint64_t left = Common::GuardedCopy(chunk.data(), data + done, step); left != 0) {
+					std::memset(chunk.data() + (step - left), 0, static_cast<size_t>(left));
+				}
+				XXH3_64bits_update(&state, chunk.data(), static_cast<size_t>(step));
+			}
+			return XXH3_64bits_digest(&state);
 		}
 		thread_local SoftRelease::Scratch guarded("texture hash guarded copy");
 		const auto                        hold_g = guarded.Use();
