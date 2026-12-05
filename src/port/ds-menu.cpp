@@ -8845,8 +8845,7 @@ void Sample(LogState& L,
 		if (std::regex_search(part, std::regex(R"(DLSS super resolution[^\r\n]*ready)"))) L.dlss_ready = true;
 		if (part.find("DLSS 5: on, evaluate OK") != std::string::npos) L.dlss5_on = true; // (11-11)
 		if (std::regex_search(part, mm, re_xess)) {
-			L.xess_ver = mm[1];
-			if (L.kind.empty()) L.kind = "XeSS";
+			L.xess_ver = mm[1]; // (05/12) solo la version: libxess se carga siempre (cambio en vivo); que trabaje lo dicen las lineas de abajo
 		}
 		if (last(part, re_preset, mm)) L.preset = mm[1];
 		{
