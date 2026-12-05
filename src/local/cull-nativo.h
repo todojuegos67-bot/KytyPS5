@@ -4147,6 +4147,17 @@ inline void Informe(uint64_t frames) {
 		            rt[0] + rt[2], rt[0], rt[1], rt[3], rt[2], fot > 0 ? static_cast<double>(g_rt_n.exchange(0, std::memory_order_relaxed)) / fot : 0.0,
 		            fot > 0 ? static_cast<double>(g_envio_rt_ns.exchange(0, std::memory_order_relaxed)) / 1e6 / fot : 0.0);
 	}
+	{ // (log, sin cambiar logica) Desglose por MotNat de los DCB que van a la GPU en esta ventana (primera pasada), y salidas excluidas.
+		static const char* const kMot[NN + 1] = {"RutaB", "Forma", "Tabla", "CB", "Trozos", "Salidas", "Frio", "LodAtrasado", "Muestra",
+		                                         "Grandes", "HizDesc", "HizMucho", "Lote", "LodInseguro", "Verif", "Sin motivo"};
+		std::string dcb;
+		for (int m = 0; m <= NN; ++m) {
+			const uint64_t v = g_lote.motivo[m].load(std::memory_order_relaxed); // acumulado (no resetea el otro resumen)
+			if (v != 0) dcb += std::string(dcb.empty() ? "" : ", ") + kMot[m] + " " + std::to_string(v);
+		}
+		std::printf("[cull-nativo] DCB a la GPU por motivo (primera pasada, acumulado): %s | salidas excluidas %u (paginas) | ruta B %s\n",
+		            dcb.empty() ? "-" : dcb.c_str(), g_excl_n.load(std::memory_order_relaxed), g_ruta_b.load() ? "APAGADA" : "no");
+	}
 	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u | muestra 1 de %u; hilo de render %.3f ms/fot "
 	            "(solo copias); cola llena %llu; salidas 1-3 no comparables %llu (dependen del LOD de la GPU, CS 62e514c79526925a); obsoletos %llu (CB ya reescrito: no comparados)\n",
 	            mot.empty() ? "ninguno" : mot.c_str(), g_cb_stride.load(std::memory_order_relaxed), g_cb_regs.load(std::memory_order_relaxed),
