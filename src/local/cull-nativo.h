@@ -1947,13 +1947,22 @@ inline auto&       g_hiz   = *new std::unordered_map<uint64_t, HizObj>;
 	return v;
 }
 inline void NotaHizObjeto(uint64_t objeto, uint64_t quita, uint64_t visibles_cpu) {
-	if (objeto == 0 || visibles_cpu == 0) return;
-	const float     f = static_cast<float>(quita) / static_cast<float>(visibles_cpu);
+	if (objeto == 0) return;
+	// (06/12) Tambien sin trozos visibles en la CPU (antes nunca se median: siempre "sin medir"): la HiZ no quita nada.
+	const float     f = visibles_cpu == 0 ? 0.0f : static_cast<float>(quita) / static_cast<float>(visibles_cpu);
 	std::lock_guard lock(g_hiz_m);
-	if (g_hiz.size() > 65536) g_hiz.clear();
+	if (g_hiz.size() > 65536 && g_hiz.find(objeto) == g_hiz.end()) g_hiz.erase(g_hiz.begin()); // (06/12) reemplazo, no vaciar
 	auto& o = g_hiz[objeto];
 	o.frac  = o.n == 0 ? f : std::max(f, 0.7f * o.frac + 0.3f * f); // (sube en seguida, baja despacio: conservador)
 	if (o.n < 1000) ++o.n;
+}
+[[nodiscard]] inline bool HizDescNativo() noexcept {
+	static const bool v = [] { const char* e = std::getenv("KYTY_CULL_HIZDESC"); return !(e != nullptr && e[0] == '0'); }();
+	return v;
+}
+[[nodiscard]] inline int64_t HizDescPend() noexcept {
+	static const int64_t v = [] { const char* e = std::getenv("KYTY_CULL_HIZDESC_PEND"); const long x = e != nullptr ? std::strtol(e, nullptr, 10) : 8; return static_cast<int64_t>(x < 1 ? 1 : x); }();
+	return v;
 }
 // -1 sin medir; si no, la fraccion.
 [[nodiscard]] inline float HizObjeto(uint64_t objeto) {
@@ -2629,7 +2638,10 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		const float h = HizObjeto(t[1].Base()); // (paso 2g)
 		// (paso 3f) Vuelve el rechazo SIEMPRE: en 3e (log 20261203-223048) dejarlos pasar con la HiZ de la CPU dio una PISADA
 		// (salidas 0x200c92000/0x200c27180/0x200c94390) y el grupo de hilos de 270 a 710 ms por 5 s.
-		if (h < 0.0f) return no(NHizDesc);
+		// (06/12) Sin HiZ de la CPU en salidas nativas (3cdc1ee79) un objeto sin medir es un superconjunto como los demas:
+		// nativo mientras el grupo de hilos tenga poco pendiente (< KYTY_CULL_HIZDESC_PEND, 8); si no, a la GPU sin esperar.
+		// KYTY_CULL_HIZDESC=0 vuelve al rechazo siempre.
+		if (h < 0.0f && (!HizDescNativo() || g_nat.pendientes.load(std::memory_order_acquire) >= HizDescPend())) return no(NHizDesc);
 		if (h > HizMax() && HizCpuNativo() && HizCpuUsable() == nullptr) return no(NHizMucho); // (05/12: sigue NATIVO en superconjunto aunque la HiZ de la CPU se apague; se conserva el % nativo) // (hiz-cpu: con HiZ en la CPU, nativo)
 	}
 	// Las salidas: sin bytes de la GPU (si no, la escritura de la CPU chocaria con lo que la GPU posee ahi).
@@ -3049,6 +3061,62 @@ inline std::atomic<uint64_t> g_listo_ns {0}, g_listo_max {0}, g_listo_n {0}, g_l
 	while (ns > m && !g_listo_max.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
 	(ok ? g_listo_n : g_listo_cancel).fetch_add(1, std::memory_order_relaxed);
 	return ok;
+}
+// (06/12) El render ya no espera cull a cull: un dispatch reclamado o hecho en nativo se salta YA (sin cancelar nunca lo
+// reclamado) y su estado se apunta aqui; se espera, todos juntos, solo antes de lo primero que pueda leer los bits: un
+// paquete que no sea de registros ni un cull/cascada nativo (draw, dispatch a la GPU, etiqueta, copia...). Asi N culls
+// seguidos cuestan la espera del mas lento, no la suma. KYTY_CULL_DIFERIR=0 vuelve a esperar uno a uno.
+[[nodiscard]] inline bool Diferir() noexcept {
+	static const bool v = [] { const char* e = std::getenv("KYTY_CULL_DIFERIR"); return !(e != nullptr && e[0] == '0'); }();
+	return v;
+}
+inline std::mutex&              g_dif_m = *new std::mutex;
+inline std::vector<Listo>&      g_dif   = *new std::vector<Listo>;
+inline std::atomic<int>         g_dif_n {0};
+inline std::atomic<uint64_t>    g_dif_vaciados {0}, g_dif_atascos {0};
+inline void Diferido(Listo st) {
+	if (!st) return;
+	std::lock_guard lock(g_dif_m);
+	g_dif.push_back(std::move(st));
+	g_dif_n.store(static_cast<int>(g_dif.size()), std::memory_order_release);
+}
+inline void VaciarDiferidos() {
+	if (g_dif_n.load(std::memory_order_acquire) == 0) return;
+	std::vector<Listo> v;
+	{
+		std::lock_guard lock(g_dif_m);
+		v.swap(g_dif);
+		g_dif_n.store(0, std::memory_order_release);
+	}
+	if (v.empty()) return;
+	const int64_t t0 = AhoraNs();
+	bool espero = false;
+	for (const auto& st: v) {
+		for (int vuelta = 0;; ++vuelta) {
+			const int e = st->load(std::memory_order_acquire);
+			if (e == 2 || e == 3) break;
+			espero = true;
+			// Sin cancelar (2842aaea6): el grupo siempre lo termina. Tope de seguridad 100 ms (no deberia): sigue y lo avisa.
+			if (AhoraNs() - t0 > 100'000'000) {
+				g_dif_atascos.fetch_add(1, std::memory_order_relaxed);
+				std::printf("[cull-nativo] AVISO: culls diferidos sin escribir tras 100 ms (%zu en el lote)\n", v.size());
+				std::fflush(stdout);
+				break;
+			}
+			if (vuelta < 64) _mm_pause();
+			else std::this_thread::yield();
+		}
+		if (AhoraNs() - t0 > 100'000'000) break;
+	}
+	g_dif_vaciados.fetch_add(v.size(), std::memory_order_relaxed);
+	if (espero) {
+		const uint64_t ns = static_cast<uint64_t>(AhoraNs() - t0);
+		g_listo_ns.fetch_add(ns, std::memory_order_relaxed);
+		g_listo_espero.fetch_add(1, std::memory_order_relaxed);
+		uint64_t m = g_listo_max.load(std::memory_order_relaxed);
+		while (ns > m && !g_listo_max.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
+	}
+	g_listo_n.fetch_add(v.size(), std::memory_order_relaxed);
 }
 inline void MarcarVisto(uint64_t ta) noexcept { g_vistos[Hueco(ta)].store(ta, std::memory_order_release); }
 [[nodiscard]] inline bool VistoEnEnvio(uint64_t ta) noexcept {
@@ -3532,6 +3600,11 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 		const uint64_t    sal0 = lt ? (casc ? tt[0].Base() : tt[2].Base()) : 0;
 		Listo st;
 		if (TomarReclamo(ta, sal0, &st)) {
+			if (Diferir() && st) { // (06/12) saltado ya; la espera, junta, antes del primer lector
+				Diferido(std::move(st));
+				g_env.saltados.fetch_add(1, std::memory_order_relaxed);
+				return true;
+			}
 			if (EsperarListo(st)) {
 				g_env.saltados.fetch_add(1, std::memory_order_relaxed);
 				return true;
@@ -3548,6 +3621,11 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 	const bool hecho = VentanaNativa() && !Parado() &&
 	                   (casc ? ConsumirCascada(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio)
 	                         : ConsumirPrincipal(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio));
+	if (hecho && Diferir() && t_listo_ult) { // (06/12)
+		Diferido(std::move(t_listo_ult));
+		t_listo_ult.reset();
+		return true;
+	}
 	if (hecho && !EsperarListo(t_listo_ult)) { // (06/12) los bits escritos antes de que los lea un draw; si no a tiempo, la GPU
 		t_listo_ult.reset();
 		for (int k = 0; k < t_n_salidas; ++k) InvalidarPaginas(t_salidas[k], uint64_t {gx} * 4u);
@@ -3561,6 +3639,7 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 // Antes de escribir una etiqueta (WRITE_DATA / fin de pipe) en el hilo que traduce: los culls nativos pendientes,
 // escritos (el juego lee los bits en cuanto ve la etiqueta). Con tope de seguridad: avisa si pasa de 50 ms.
 inline void AntesDeEtiqueta(bool fin_de_pipe = false) {
+	VaciarDiferidos(); // (06/12) la etiqueta lee (el juego) detras de los bits
 	if (g_nat.pendientes.load(std::memory_order_acquire) == 0) return;
 	if (!fin_de_pipe && EtiquetaSinEspera()) return; // (05/12) los bits saltados ya estan escritos
 	if (fin_de_pipe) { // (paso 2d) un fin de pipe no espera: solo la CPU lee los bits, detras de la etiqueta del XPR (aplazada)
@@ -4424,6 +4503,10 @@ inline void Informe(uint64_t frames) {
 		            static_cast<unsigned long long>(f1), static_cast<unsigned long long>(f2),
 		            g_dirs_lod_sf[0].load(std::memory_order_relaxed) != 0 ? "vista (replica)" : "no vista",
 		            fot > 0 ? static_cast<double>(x(g_lodu_espera_ns)) / 1e6 / fot : 0.0);
+		std::printf("[cull-nativo] DIFERIDOS 5 s (KYTY_CULL_DIFERIR=%d): culls saltados esperados en lote %llu, atascos 100 ms %llu | "
+		            "objetos sin medir nativos: %s (pendientes < %lld)\n",
+		            Diferir() ? 1 : 0, static_cast<unsigned long long>(x(g_dif_vaciados)), static_cast<unsigned long long>(x(g_dif_atascos)),
+		            HizDescNativo() ? "SI" : "NO", static_cast<long long>(HizDescPend()));
 	}
 	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u | muestra 1 de %u; hilo de render %.3f ms/fot "
 	            "(solo copias); cola llena %llu; salidas 1-3 no comparables %llu (dependen del LOD de la GPU, CS 62e514c79526925a); obsoletos %llu (CB ya reescrito: no comparados)\n",

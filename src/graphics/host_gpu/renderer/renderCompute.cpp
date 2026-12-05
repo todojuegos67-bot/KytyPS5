@@ -1121,6 +1121,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			                         return (Mem::RaizSettleRange(at, bytes, 2u, 2) & (Mem::RaizSettleBusy | Mem::RaizSettlePending)) != 0;
 		                         },
 		                         [](uint64_t at, uint64_t bytes) { return Libs::LibKernel::Memory::IsGpuCleanRange(at, bytes); }); }();
+		if (!cn_hecho) CullNativo::VaciarDiferidos(); // (06/12) a la GPU: puede leer bits de culls nativos diferidos
 		if (cn_hecho) {
 			CullNativo::NotaHook(static_cast<uint64_t>(CullNativo::AhoraNs() - cn_t0));
 			return;

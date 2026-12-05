@@ -345,6 +345,20 @@ static bool RegsIndirectPacket(const uint32_t* commands, uint32_t at, uint32_t t
 // feedback between packets wait at most this long: ~64 register packets, a few microseconds).
 constexpr uint32_t RegLaneMaxPackets = 64;
 
+// (06/12) Paquetes que no leen memoria que pueda escribir un cull: registros, estado e indices (no los lee hasta el draw),
+// saltos de bufer (sus paquetes pasan por aqui) y el DISPATCH_DIRECT (lo decide Consumir). Un NOP solo si no es etiqueta.
+static bool CullNativoSinLector(uint32_t opcode, uint32_t header) {
+	switch (opcode) {
+		case Pm4::IT_SET_SH_REG: case Pm4::IT_SET_CONTEXT_REG: case Pm4::IT_SET_UCONFIG_REG: case Pm4::IT_SET_CONFIG_REG:
+		case Pm4::IT_SET_SH_REG_INDIRECT: case Pm4::IT_SET_CONTEXT_REG_INDIRECT: case Pm4::IT_SET_UCONFIG_REG_INDIRECT:
+		case Pm4::IT_SET_UCONFIG_REG_INDEX: case Pm4::IT_SET_BASE: case Pm4::IT_INDEX_BASE: case Pm4::IT_INDEX_TYPE:
+		case Pm4::IT_INDEX_BUFFER_SIZE: case Pm4::IT_NUM_INSTANCES: case Pm4::IT_CONTEXT_CONTROL: case Pm4::IT_ACQUIRE_MEM:
+		case Pm4::IT_EVENT_WRITE: case Pm4::IT_PFP_SYNC_ME: case Pm4::IT_INDIRECT_BUFFER: case Pm4::IT_INDIRECT_BUFFER_CNST:
+		case Pm4::IT_DISPATCH_DIRECT: return Spec::Current() == nullptr; // (si no, Consumir no corre: se vacia aqui)
+		case Pm4::IT_NOP: return header == 0x80000000u || KYTY_PM4_R(header) == Pm4::R_ZERO;
+		default: return false;
+	}
+}
 static bool DrawsOrDispatches(uint32_t opcode) {
 	return opcode == Pm4::IT_DRAW_INDEX_INDIRECT || opcode == Pm4::IT_DRAW_INDEX_OFFSET_2 ||
 	       opcode == Pm4::IT_DRAW_INDEX_2 || opcode == Pm4::IT_DRAW_INDEX_AUTO ||
@@ -3195,6 +3209,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		const auto        packet_header = packet[0];
 		const auto        opcode        = (packet_header >> 8u) & 0xffu;
 		EXIT_NOT_IMPLEMENTED(remaining_dw > total_dw);
+		// (06/12, cull-nativo diferido) Los culls nativos saltados se esperan juntos antes de lo primero que pueda leer sus
+		// bits: todo paquete que no sea de registros/estado (los dispatches, en Consumir: un cull nativo no espera).
+		if (CullNativo::g_dif_n.load(std::memory_order_acquire) != 0 && !CullNativoSinLector(opcode, packet_header)) CullNativo::VaciarDiferidos();
 		pm4_clock.Class(Pm4ClassOf(opcode));
 		pm4_clock.Key(packet_header); // (otros1)
 		CensoPm4::Packet(CensoPm4::KeyOf(packet_header)); // (w18)
