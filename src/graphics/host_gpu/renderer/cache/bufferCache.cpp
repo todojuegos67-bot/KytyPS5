@@ -41,6 +41,7 @@
 #include "loader/demonsSoulsMemMap.h" // (FRAME-NATIVO2 v3: the arenas' addresses at run time)
 #include "local/sin-copia.h" // (SIN-COPIA: KYTY_SIN_COPIA)
 #include "local/rb-compartida.h" // (rb-compartida: KYTY_RB_COMPARTIDA)
+#include "local/rb-unica.h" // (rb-unica: KYTY_RB_UNICA)
 #include "local/local-platform.h"
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "vulkan-recording.h"
@@ -620,6 +621,7 @@ static void LogGpuWriteWatch(uint64_t vaddr, uint64_t size) {
 // into a guest buffer is noted: shader writes, uploads, image copies and buffer joins.
 void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t caller) {
 	Juego3::NoteWrite(vaddr, size); // (juego3: what a dispatch writes, by its shader; off: one load)
+	RbUnica::g_gen.fetch_add(1, std::memory_order_release); // (rb-unica: a recorded GPU write)
 	if (caller == 0 && SyncStats::Enabled()) caller = reinterpret_cast<uint64_t>(__builtin_return_address(0));
 	LogGpuWriteWatch(vaddr, size);
 	TraceGpuWrite(vaddr, size, m_scheduler.CurrentTick());
@@ -3567,9 +3569,19 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	});
 	Juego3::Scope juego3_readback(guest ? Juego3::TagReadback : 0u); // (juego3: the game thread's whole readback)
 	if ((!is_write || async_write) && !GuestGpu::IsGpuThread() && GuestReadbacksEnabled()) {
+		// (rb-unica, KYTY_RB_UNICA) Another thread reading back a range holding this one: its result, no GPU-thread turn;
+		// if any byte of the range is still GPU-owned after it, the usual path below.
+		RbUnica::Lead rb_lead;
+		if (!is_write && size != 0 && RbUnica::On()) {
+			if (RbUnica::JoinOrLead(vaddr, vaddr + size, &rb_lead.en) && !HasGpuDirtyBytes(vaddr, size)) {
+				PageManager::ApplyDeferredReleases(vaddr, size); // (raiz8: as at the end)
+				return;
+			}
+		}
 		std::shared_ptr<GuestReadback> request;
 		auto& gpu = m_scheduler.Context().GetGpu();
 		gpu.SendCommandSync([&] {
+			RbUnica::Setup(rb_lead.en);
 			Juego3::LearnReadback(vaddr, size); // (juego3: the range's writer, for the readback at the label)
 			if (TryGuestReadFromFeedback(vaddr, size, is_write)) return;
 			bool completed = false;
