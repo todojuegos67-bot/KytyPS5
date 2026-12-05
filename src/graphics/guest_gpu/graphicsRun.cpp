@@ -100,6 +100,7 @@
 #include "local/juego3.h" // (juego3, KYTY_JUEGO3)
 #include "p7-compat.h" // (p7, KYTY_P7)
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
+#include "local/cull-bits.h" // (cull-envio: KYTY_CULL_ENVIO)
 #include "local/parpadeo8.h" // (parpadeo8, w21: el tick del ultimo cull para 0xa1f290)
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2 v13: g_guest_consumed)
 #include "local/censo-coh.h"     // (censo-coh: fotogramas traducidos)
@@ -2288,6 +2289,13 @@ bool GuestGpu::Process(Submission& submission) {
 	// translated here as always (same processor, same order); its semaphore waits are the graphics ticks that last wrote
 	// (or used, for its writes) what it touches, and every later graphics submission waits for it (lanes' safe mode).
 	bool serie1_cull = false;
+	bool envio_cull  = false; // (cull-envio) solo decide el envio; nada mas de serie1/parpadeo8 cambia
+	// (cull-envio) Sin serie1: solo clasificar (sale en el primer draw) para enviar el cull al traducirlo.
+	if (Serie1::Mode() == 0 && CullBits::Envio() && submission.queue_id == 0 && submission.type == SubmissionType::Graphics &&
+	    submission.constant_commands.empty()) {
+		if (first_slice) submission.serie1_kind = Serie1::Classify(submission.commands);
+		envio_cull = submission.serie1_kind == Serie1::Cull;
+	}
 	if (Serie1::Mode() != 0 && submission.queue_id == 0 && submission.type == SubmissionType::Graphics &&
 	    submission.constant_commands.empty()) {
 		if (first_slice) {
@@ -2530,7 +2538,14 @@ bool GuestGpu::Process(Submission& submission) {
 				// (prisa1, KYTY_CULL_PRISA_AB: en las ventanas B el cull va a la GPU en cuanto acaba de traducirse.)
 				const bool prisa = serie1_cull && complete && Serie1::PrisaAb();
 				if (prisa) Serie1::PrisaLabel(Serie1::NowNs());
-				if (complete && !serie1_lane && !(prisa && Serie1::g_ultimo == 1)) cp.BufferFlushDeferrable();
+				// (cull-envio, KYTY_CULL_ENVIO: por defecto) el cull, a la GPU al traducirlo: su tick cerrado -> cull-bits copia
+				// sus bits por la cola de transferencia esperando solo a el, no a lo grafico que se traduce despues.
+				const bool envio = envio_cull && complete && !serie1_lane;
+				if (envio) {
+					CullBits::g_envio_culls.fetch_add(1, std::memory_order_relaxed);
+					if (m_renderer.GetCommandScheduler().DeferWouldHold()) CullBits::g_envio_extra.fetch_add(1, std::memory_order_relaxed);
+				}
+				if (complete && !serie1_lane && !envio && !(prisa && Serie1::g_ultimo == 1)) cp.BufferFlushDeferrable();
 				else cp.BufferFlush();
 			} else if (complete) {
 				m_renderer.GetGpuResources().EndSubmission();
@@ -2676,7 +2691,12 @@ bool GuestGpu::Process(Submission& submission) {
 				// (prisa1, KYTY_CULL_PRISA_AB: en las ventanas B el cull va a la GPU en cuanto acaba de traducirse.)
 				const bool prisa = serie1_cull && complete && Serie1::PrisaAb();
 				if (prisa) Serie1::PrisaLabel(Serie1::NowNs());
-				if (complete && !(prisa && Serie1::g_ultimo == 1)) cp.BufferFlushDeferrable();
+				const bool envio = envio_cull && complete; // (cull-envio)
+				if (envio) {
+					CullBits::g_envio_culls.fetch_add(1, std::memory_order_relaxed);
+					if (m_renderer.GetCommandScheduler().DeferWouldHold()) CullBits::g_envio_extra.fetch_add(1, std::memory_order_relaxed);
+				}
+				if (complete && !envio && !(prisa && Serie1::g_ultimo == 1)) cp.BufferFlushDeferrable();
 				else cp.BufferFlush();
 			} else if (complete) {
 				m_renderer.GetGpuResources().EndSubmission();

@@ -298,6 +298,11 @@ void CommandScheduler::DeferrableFlush() {
 	Flush();
 }
 
+bool CommandScheduler::DeferWouldHold() {
+	const auto backlog = kyty_local_flush_defer.load(std::memory_order_relaxed);
+	return backlog != 0 && t_recorder == nullptr && !m_command.IsInvalid() && BacklogAtLeast(backlog);
+}
+
 void CommandScheduler::FlushDeferred() {
 	if (m_flush_deferred) Flush();
 }

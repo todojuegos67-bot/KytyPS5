@@ -79,6 +79,28 @@ inline std::atomic<int>* g_slot = nullptr;
 }
 [[nodiscard]] inline bool Measuring() noexcept { return Forced() || AbOn(); }
 
+// (cull-envio) ENCENDIDO por defecto, KYTY_CULL_ENVIO=0 lo apaga. El command buffer del cull del XPR (forma de serie1:
+// dispatches + etiqueta, sin draws; el CS f133d4a008c3259d) se envia a la GPU en cuanto acaba de traducirse, en vez del
+// envio aplazable (DeferrableFlush deja el buffer abierto si la GPU lleva >= 2 envios y le anade lo grafico siguiente).
+// Por que: log 20261205-074233-032 (a778d48, Boletaria): ~1.900 de ~2.600 lecturas de bits por 5 s salian "aun detras
+// de la cola grafica" (el tick del cull seguia abierto al leer el juego) y esperaban todo lo traducido despues. Con el
+// tick cerrado, cull-bits manda la copia a la cola de transferencia esperando solo ese tick. prisa1 (log
+// 20261203-020655-469) midio esto mismo SIN cull-bits: neutro (+0,03 ms etiqueta->bits) porque entonces la copia iba
+// igualmente por la cola grafica; por eso quedo apagado. Coste: <= 1 envio mas por cull (~5 por fotograma).
+[[nodiscard]] inline bool Envio() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CULL_ENVIO");
+		const bool  r = Forced() && !(v != nullptr && v[0] == '0' && v[1] == '\0');
+		std::printf("[cull-envio] %s\n", r ? "encendido por defecto (KYTY_CULL_ENVIO=0 lo apaga): el cull del XPR va a la GPU al traducirlo"
+		                                   : "apagado (envio aplazable como antes)");
+		std::fflush(stdout);
+		return r;
+	}();
+	return on;
+}
+// (cull-envio, hilo de render) culls enviados al traducirlos; de ellos, los que el envio aplazable habria dejado abiertos.
+inline std::atomic<uint64_t> g_envio_culls {0}, g_envio_extra {0};
+
 // Camino de una lectura de vuelta del juego (BufferCache::ReadMemory, hilo del juego).
 enum Path : uint32_t { PNone = 0, PGraphics = 1, PTransferDone = 2, PTransferInflight = 3, Paths = 4 };
 struct Local {
@@ -170,14 +192,19 @@ inline void MaybeReport() noexcept {
 		uint64_t d[6];
 		for (int i = 0; i < 6; ++i) d[i] = v[i] - last[i], last[i] = v[i];
 		const uint64_t rb = d[2] + d[3] + d[4];
+		static uint64_t last_e[2] {};
+		const uint64_t  ec = g_envio_culls.load(std::memory_order_relaxed), ex = g_envio_extra.load(std::memory_order_relaxed);
+		const uint64_t  dc = ec - last_e[0], dx = ex - last_e[1];
+		last_e[0] = ec, last_e[1] = ex;
 		std::printf("[cull-bits] 5 s (KYTY_CULL_BITS=0 lo apaga): bits leidos de vuelta %llu, espera media %.3f ms (max acumulado "
 		            "%.2f ms); copias: esperas EVITADAS (solo al cull, cola de transferencia) %llu (ya acabado %llu + cull en "
-		            "curso %llu), aun detras de la cola grafica %llu; espera de copia media %.3f ms\n",
+		            "curso %llu), aun detras de la cola grafica %llu; espera de copia media %.3f ms | cull-envio%s: culls enviados al traducir %llu, envios extra %llu (%.1f/s)\n",
 		            static_cast<unsigned long long>(d[0]), d[0] != 0 ? static_cast<double>(d[1]) / 1000.0 / static_cast<double>(d[0]) : 0.0,
 		            static_cast<double>(a.max_us.load(std::memory_order_relaxed)) / 1000.0,
 		            static_cast<unsigned long long>(d[3] + d[4]), static_cast<unsigned long long>(d[3]),
 		            static_cast<unsigned long long>(d[4]), static_cast<unsigned long long>(d[2]),
-		            rb != 0 ? static_cast<double>(d[5]) / 1e6 / static_cast<double>(rb) : 0.0);
+		            rb != 0 ? static_cast<double>(d[5]) / 1e6 / static_cast<double>(rb) : 0.0, Envio() ? "" : " (APAGADO)",
+		            static_cast<unsigned long long>(dc), static_cast<unsigned long long>(dx), static_cast<double>(dx) / 5.0);
 		std::fflush(stdout);
 		return;
 	}
