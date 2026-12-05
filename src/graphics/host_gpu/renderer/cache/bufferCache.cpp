@@ -23,6 +23,7 @@
 #include "local/juego3.h" // (juego3, KYTY_JUEGO3)
 #include "f0-measure.h" // (f0: KYTY_F0)
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
+#include "local/tirones-gpu.h" // (tirones-gpu)
 #include "local/cull-bits.h" // (cull-bits: KYTY_CULL_BITS / _AB)
 #include "local/trad2.h" // (trad2: KYTY_TRAD2)
 #include "local/live-control.h" // (trad2: LiveControl::g_flips, the [trad2] line's frames)
@@ -6077,6 +6078,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 
 	auto [staging, stage_offset] = m_staging_buffer.Map(size, 16);
 	marks[3] = Clock::now();
+	if (TironesGpu::On()) // (tirones-gpu: el anillo de staging lleno, la espera de Map a la GPU)
+		TironesGpu::NoteMap(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(marks[3] - marks[2]).count()));
 	// KYTY_ASYNC_UPLOAD=2: the upload worker fills the staging copy too (the image upload only
 	// records GPU work on it, and every submission waits for the copies pushed before it).
 	// (ww2: not with KYTY_NATIVE_MEMORY=1 and KYTY_WRITE_WATCH=1, as UploadCopies: the worker would read guest memory

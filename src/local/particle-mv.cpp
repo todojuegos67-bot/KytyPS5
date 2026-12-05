@@ -18,6 +18,7 @@
 
 #include "local/local-pass-cache.h"
 #include "local/smoke.h" // RtParticlesPreCopy
+#include "local/tirones-gpu.h"
 
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/presentation/videoOut.h"
@@ -25,6 +26,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <thread>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -238,9 +241,7 @@ vk::DescriptorType DescType(uint32_t i) {
 	return i >= 8 ? vk::DescriptorType::eStorageBuffer : i >= 6 ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eCombinedImageSampler;
 }
 
-bool EnsurePipeline(GraphicContext& graphics) {
-	if (g_pm.pipeline != nullptr) return true;
-	if (g_pm.failed) return false;
+bool EnsurePipelineNow(GraphicContext& graphics) {
 	g_pm.failed       = true;
 	const auto device = graphics.device;
 	std::array<vk::DescriptorSetLayoutBinding, Bindings> bindings {};
@@ -315,6 +316,40 @@ bool EnsurePipeline(GraphicContext& graphics) {
 	g_pm.period_ns = graphics.GetPhysicalDeviceProperties().limits.timestampPeriod;
 	g_pm.failed    = false;
 	return true;
+}
+
+// (tirones-gpu, KYTY_TIRONES_GPU=1 por defecto) El pipeline del pase se crea en un hilo aparte, no en el hilo que graba
+// el fotograma. Log 20261205-065259-540 (linea 1120): "SLOW UpscalePass ParticleMvMeasure 120.2 ms" en el primer
+// fotograma con el pase activo (justo antes "FG particle MV: on", que sale solo tras crear pipeline e imagenes), y
+// "[grabador-lento] ... 120.4 ms": el hilo de render espero 121.2 ms (record_wait) -> fotograma de 140.9 ms. Mientras el
+// hilo aparte compila, el pase no se hace (igual que cuando falta la capa previa: sin vectores de particulas esos
+// fotogramas, nada mas). KYTY_TIRONES_GPU=0: como antes (en el hilo de grabacion).
+std::atomic<int>     g_pipe_state {0}; // 0 sin pedir, 1 compilando, 2 listo, 3 fallo
+std::atomic<int64_t> g_pipe_us {0};
+bool EnsurePipeline(GraphicContext& graphics) {
+	if (g_pm.pipeline != nullptr && g_pipe_state.load(std::memory_order_acquire) != 1) return true;
+	if (!TironesGpu::On()) {
+		if (g_pm.failed) return false;
+		const auto t0 = std::chrono::steady_clock::now();
+		const bool ok = EnsurePipelineNow(graphics);
+		g_pipe_us.store(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+		return ok;
+	}
+	int expected = 0;
+	if (g_pipe_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+		GraphicContext* gc = &graphics;
+		std::thread([gc] {
+			const auto t0 = std::chrono::steady_clock::now();
+			const bool ok = EnsurePipelineNow(*gc);
+			g_pipe_us.store(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+			TironesGpu::NotePipelineAparte(g_pipe_us.load());
+			g_pipe_state.store(ok ? 2 : 3, std::memory_order_release);
+		}).detach();
+		return false;
+	}
+	const int st = g_pipe_state.load(std::memory_order_acquire);
+	if (st == 1) TironesGpu::NotePaseSaltado();
+	return st == 2;
 }
 
 bool EnsureImages(GraphicContext& graphics, vk::Extent2D full) {
@@ -728,7 +763,7 @@ bool ParticleMvMeasure(vk::CommandBuffer command, const UpscaleInputs& inputs, c
 	}
 	if (!EnsurePipeline(*graphics) || !EnsureImages(*graphics, extent)) {
 		static bool said = false;
-		if (!said) {
+		if (!said && g_pipe_state.load(std::memory_order_acquire) != 1) {
 			said = true;
 			std::printf("FG particle MV: off (could not create its pipeline or images)\n");
 			std::fflush(stdout);
