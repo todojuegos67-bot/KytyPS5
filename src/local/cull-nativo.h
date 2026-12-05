@@ -3577,7 +3577,11 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 				if (!w) {
 					const int64_t ah = AhoraNs();
 					if (ah - s_rafaga_t0.load(std::memory_order_relaxed) > 1'000'000'000) s_rafaga_t0.store(ah, std::memory_order_relaxed), s_rafaga_n.store(0, std::memory_order_relaxed);
-					if (s_rafaga_n.fetch_add(1, std::memory_order_relaxed) + 1 >= 4) parar = true, s_rafaga_n.store(0, std::memory_order_relaxed);
+					// (05/12, log 20261205-054858-271: 80 abortos rapidos encadenaban paradas de 2 s y el nativo se quedo en 0 % al final,
+					// con destellos en las transiciones) Un aborto rapido solo manda ESE LOD a la GPU (mismo resultado): ya no para el
+					// modo nativo. KYTY_CULL_ABORTO_PARA=1 vuelve a parar a los 4 en 1 s.
+					static const bool para_rafaga = [] { const char* v = std::getenv("KYTY_CULL_ABORTO_PARA"); return v != nullptr && v[0] == '1'; }();
+					if (s_rafaga_n.fetch_add(1, std::memory_order_relaxed) + 1 >= 4) parar = para_rafaga, s_rafaga_n.store(0, std::memory_order_relaxed);
 				}
 				if (!w) g_esclod_abortos.fetch_add(1, std::memory_order_relaxed);
 				if (parar) {
