@@ -3712,16 +3712,20 @@ void DirtyRowBands(const std::vector<std::pair<uint64_t, uint64_t>>& dirty, uint
 			auto&                             chunk  = chunk_s.bytes;
 			constexpr uint64_t                Chunk  = 0x10000;
 			chunk.resize(Chunk);
-			XXH3_state_t state;
-			XXH3_64bits_reset(&state);
+			struct StateFree {
+				void operator()(XXH3_state_t* st) const { XXH3_freeState(st); }
+			};
+			thread_local std::unique_ptr<XXH3_state_t, StateFree> state_p {XXH3_createState()};
+			XXH3_state_t* const state = state_p.get();
+			XXH3_64bits_reset(state);
 			for (uint64_t done = 0; done < size; done += Chunk) {
 				const uint64_t step = std::min<uint64_t>(size - done, Chunk);
 				if (const uint64_t left = Common::GuardedCopy(chunk.data(), data + done, step); left != 0) {
 					std::memset(chunk.data() + (step - left), 0, static_cast<size_t>(left));
 				}
-				XXH3_64bits_update(&state, chunk.data(), static_cast<size_t>(step));
+				XXH3_64bits_update(state, chunk.data(), static_cast<size_t>(step));
 			}
-			return XXH3_64bits_digest(&state);
+			return XXH3_64bits_digest(state);
 		}
 		thread_local SoftRelease::Scratch guarded("texture hash guarded copy");
 		const auto                        hold_g = guarded.Use();
