@@ -397,13 +397,20 @@ void CountPlayerHit(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t attacker) 
 std::atomic<uint64_t> g_bot_chr {0};
 std::atomic<float>    g_bot_mul {1.0f};
 std::atomic<int>      g_bot_lines {0};
+// (golpe0, 05/12) The bot's c/id when SetBotScale was called: a normal enemy later created at the same ChrIns address
+// (the bot unloaded, run not ended yet) is NOT the bot and its damage is never scaled.
+std::atomic<int32_t>  g_bot_model {0}, g_bot_id {0};
+bool IsBot(uint64_t chr) {
+	return chr != 0 && chr == g_bot_chr.load(std::memory_order_relaxed) && Rd<int32_t>(chr + 0xa0) == g_bot_model.load(std::memory_order_relaxed) &&
+	       Rd<int32_t>(chr + 0xac) == g_bot_id.load(std::memory_order_relaxed);
+}
 
 void BotHit(uint64_t chr, uint64_t hit, uint64_t r8) {
 	const int32_t damage = Rd<int32_t>(hit + 0x16c);
 	const bool    nosub  = (r8 & 0xff) != 0;
 	const float   mul    = g_bot_mul.load(std::memory_order_relaxed);
 	int32_t       out    = damage;
-	if (!nosub && damage >= 1 && mul < 0.999f) {
+	if (!nosub && damage >= 1 && mul < 0.999f && mul > 0.0f) { // (golpe0) mul <= 0 / NaN never scales
 		out = std::max(1, static_cast<int32_t>(static_cast<float>(damage) * mul + 0.5f));
 		*reinterpret_cast<volatile int32_t*>(hit + 0x16c) = out; // read next by 0x32d630 (the HP subtraction)
 	}
@@ -419,7 +426,7 @@ void BotHit(uint64_t chr, uint64_t hit, uint64_t r8) {
 }
 
 void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t attacker) {
-	if (chr != 0 && hit != 0 && chr == g_bot_chr.load(std::memory_order_relaxed)) BotHit(chr, hit, r8); // (pvp-bots12)
+	if (hit != 0 && IsBot(chr)) BotHit(chr, hit, r8); // (pvp-bots12; golpe0: same c/id, not only the address)
 	RememberHit(chr, attacker); // (nivel1)
 	CountPlayerHit(chr, hit, r8, attacker); // (brjuez)
 	if (chr != 0 && hit != 0) { // (inmortal3) el detector
@@ -485,6 +492,8 @@ void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t att
 } // namespace
 
 void SetBotScale(unsigned long long chr, float damage_mul) {
+	g_bot_model.store(chr != 0 ? Rd<int32_t>(chr + 0xa0) : 0, std::memory_order_relaxed);
+	g_bot_id.store(chr != 0 ? Rd<int32_t>(chr + 0xac) : 0, std::memory_order_relaxed);
 	g_bot_mul.store(damage_mul, std::memory_order_relaxed);
 	if (g_bot_chr.exchange(chr) != chr) g_bot_lines.store(0);
 }
