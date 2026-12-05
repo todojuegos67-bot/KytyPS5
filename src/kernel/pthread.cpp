@@ -3552,6 +3552,10 @@ Pthread PthreadSelfOrNull() {
 	return g_pthread_self;
 }
 
+const char* PthreadSelfName() {
+	return g_pthread_self != nullptr ? g_pthread_self->name.c_str() : "";
+}
+
 Pthread PthreadSwapSelfForSignal(Pthread thread) {
 	auto* previous = g_pthread_self;
 	g_pthread_self = thread;

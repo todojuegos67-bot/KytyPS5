@@ -66,6 +66,35 @@ struct Counters {
 	std::atomic<uint64_t> changed {0};       // (with KYTY_PARPADEO5) bytes readable before the settle that it changed
 };
 inline Counters g_c;
+// (cpu-hilos, 05/12) Per guest thread: which threads wait here (the game's main thread or its job threads), by name.
+struct Hilo {
+	std::atomic<uint64_t> key {0}; // name hash (0 free)
+	char                  name[32] {};
+	std::atomic<uint64_t> n {0}, us {0};
+};
+inline Hilo g_hilos[32];
+inline void NoteThread(const char* name, uint64_t us) noexcept {
+	uint64_t h = 1469598103934665603ull;
+	for (const char* c = name; *c != 0; ++c) h = (h ^ static_cast<uint8_t>(*c)) * 1099511628211ull;
+	if (h == 0) h = 1;
+	for (auto& t: g_hilos) {
+		uint64_t k = t.key.load(std::memory_order_acquire);
+		if (k == 0) {
+			uint64_t z = 0;
+			if (t.key.compare_exchange_strong(z, h, std::memory_order_acq_rel)) {
+				for (int i = 0; i < 31 && name[i] != 0; ++i) t.name[i] = name[i];
+				k = h;
+			} else {
+				k = z;
+			}
+		}
+		if (k == h) {
+			t.n.fetch_add(1, std::memory_order_relaxed);
+			t.us.fetch_add(us, std::memory_order_relaxed);
+			return;
+		}
+	}
+}
 inline std::atomic<int64_t> g_last_ns {0};
 
 inline int64_t NowNs() noexcept {
@@ -126,6 +155,23 @@ inline void MaybeReport() noexcept {
 	            seconds, calls, ranges, rb + wt, static_cast<double>(rb_us + wt_us) / 1000.0, rb, static_cast<double>(rb_us) / 1000.0,
 	            wt, static_cast<double>(wt_us) / 1000.0, busy, pending, left, static_cast<double>(total_us) / 1000.0,
 	            seconds > 0.0 ? static_cast<double>(total_us) / 1000.0 / seconds : 0.0, max_us, changed, unw);
+	{ // (cpu-hilos) the threads that waited, the most first (name: calls, ms in 5 s)
+		struct R { const char* name; unsigned long long n; double ms; };
+		R   r[32];
+		int count = 0;
+		for (auto& t: g_hilos) {
+			if (t.key.load(std::memory_order_acquire) == 0) continue;
+			const auto n  = t.n.exchange(0, std::memory_order_relaxed);
+			const auto us = t.us.exchange(0, std::memory_order_relaxed);
+			if (n != 0) r[count++] = {t.name, static_cast<unsigned long long>(n), static_cast<double>(us) / 1000.0};
+		}
+		for (int i = 0; i < count; ++i)
+			for (int j = i + 1; j < count; ++j)
+				if (r[j].ms > r[i].ms) std::swap(r[i], r[j]);
+		std::printf("[cpu-hilos] esperas en 0xa1f290 por hilo (5 s):");
+		for (int i = 0; i < count && i < 8; ++i) std::printf(" '%s' %llu (%.1f ms)", r[i].name[0] ? r[i].name : "?", r[i].n, r[i].ms);
+		std::printf("\n");
+	}
 	std::fflush(stdout);
 }
 

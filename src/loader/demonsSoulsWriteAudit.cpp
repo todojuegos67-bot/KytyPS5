@@ -34,6 +34,7 @@
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/renderer/demonsSouls.h"
 #include "kernel/memory.h"
+#include "kernel/pthread.h" // (cpu-hilos) PthreadSelfName
 #include "loader/demonsSoulsMemMap.h"
 #include "loader/demonsSoulsWriteAuditRegistry.h"
 #include "loader/demonsSoulsWriteAuditStubs.h"
@@ -2162,6 +2163,7 @@ uint32_t SettleChunkBitsFix(uint64_t bits_at, uint64_t mask2_at, uint64_t bytes,
 	const auto us = static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
 	Parpadeo6::Note(flags, ranges, us);
+	Parpadeo6::NoteThread(Libs::LibKernel::PthreadSelfName(), us); // (cpu-hilos)
 	Parpadeo6::MaybeReport();
 	// (E2, KYTY_UNIFICADA_BITS) Per side (E1 alone / E1 + E2): this settle and whether it still read back; with
 	// KYTY_UNIFICADA_BITS_VERIFICAR, on side B the bytes the game reads now against those the helper copied in.
