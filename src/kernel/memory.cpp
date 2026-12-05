@@ -1,4 +1,5 @@
 #include "local/espera-giro.h" // (espera-giro)
+#include "local/copia-paralela.h" // (copia-paralela: KYTY_COPIA_PARALELA, memoryAddressSpace.inc TryReadBacking)
 #include "local/ab-interruptores.h" // (guardian)
 #include "local/putin-rapido.h" // (putin-rapido: KYTY_PUTIN_RAPIDO, memoryAddressSpace.inc)
 #include "local/censo-coh.h" // (censo-coh: KYTY_CENSO_COH, memoryAddressSpace.inc)

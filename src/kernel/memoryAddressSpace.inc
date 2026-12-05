@@ -2801,7 +2801,7 @@ public:
 		const auto start = large ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		const bool ok    = TryTransferBacking<false>(
             vaddr, size, [destination](uint8_t* backing, uint64_t data_offset, size_t bytes) {
-                std::memcpy(destination + data_offset, backing, bytes);
+                CopiaParalela::Copiar(destination + data_offset, backing, bytes); // (copia-paralela: >= 4 MiB en varios hilos)
             });
 		if (large && ok) {
 			LiveCounters::Add(LiveCounters::BackingReadBytes, size);
