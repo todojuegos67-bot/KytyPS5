@@ -1,5 +1,5 @@
 #pragma once
-// (cull-bits) KYTY_CULL_BITS=1 (apagado por defecto; A/B: KYTY_CULL_BITS_AB=1 en una ventana de KYTY_CONVAR_AB): la lectura
+// (cull-bits) ENCENDIDO por defecto, KYTY_CULL_BITS=0 lo apaga ( A/B: KYTY_CULL_BITS_AB=1 en una ventana de KYTY_CONVAR_AB): la lectura
 // de vuelta de los bits del cull del XPR (y de cualquier lectura del juego de datos que la GPU escribio) espera SOLO a la
 // GPU que los escribio, no a todo lo que el hilo de render tradujo despues.
 //
@@ -43,11 +43,16 @@
 
 namespace CullBits {
 
-// KYTY_CULL_BITS=1: siempre. Leido una vez.
+// (tirones-camara) ENCENDIDO por defecto; KYTY_CULL_BITS=0 lo apaga. Leido una vez.
+// Log 20261205-072416-199 (mina, camara en movimiento): ventanas de tiron1 con carga/juego 21 y 25 (render 11 ms, idle
+// 8-9 ms/fot); [rb-compartida] fase "tick grafico" max 19.8 / 28.2 ms (3-5 ms quieto), [parpadeo6] lecturas de vuelta
+// 8646 / 10889 ms por 5 s (6668 quieto), ampr 3 comandos/s (sin disco). Ghidra: 0xab6080 (pase) espera la etiqueta en
+// 0x8351b0 (bucle sobre 0x83a760) y lee los bits en 0xa1f290 -> 0xad92f0: en PS5 la etiqueta = el cull acabo; aqui la
+// copia esperaba a TODO el trabajo grafico traducido despues del cull.
 [[nodiscard]] inline bool Forced() noexcept {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_CULL_BITS");
-		return v != nullptr && v[0] == '1' && v[1] == '\0';
+		return !(v != nullptr && v[0] == '0' && v[1] == '\0');
 	}();
 	return on;
 }
@@ -59,7 +64,7 @@ namespace CullBits {
 		if (r || Forced()) {
 			std::printf("[cull-bits] %s: la lectura de vuelta de lo que la GPU escribio espera solo a su ultimo escritor "
 			            "(cola de transferencia, semaforo de su tick), no a todo lo traducido despues. Linea [cull-bits] cada 5 s.\n",
-			            r ? "KYTY_CULL_BITS_AB (solo en sus ventanas)" : "KYTY_CULL_BITS=1");
+			            r ? "KYTY_CULL_BITS_AB (solo en sus ventanas)" : "encendido por defecto (KYTY_CULL_BITS=0 lo apaga)");
 			std::fflush(stdout);
 		}
 		return r;
@@ -69,8 +74,8 @@ namespace CullBits {
 inline std::atomic<int>* g_slot = nullptr;
 // Para esta lectura (hilo de la GPU, BeginGuestReadback).
 [[nodiscard]] inline bool Now() noexcept {
-	if (Forced()) return true;
-	return AbOn() && AbInterruptores::Cached(g_slot, "KYTY_CULL_BITS_AB") != 0;
+	if (AbOn()) return AbInterruptores::Cached(g_slot, "KYTY_CULL_BITS_AB") != 0; // (A/B: solo en sus ventanas)
+	return Forced();
 }
 [[nodiscard]] inline bool Measuring() noexcept { return Forced() || AbOn(); }
 
@@ -153,6 +158,29 @@ inline void MaybeReport() noexcept {
 		return;
 	}
 	if (now - prev < 5'000'000'000LL || !last.compare_exchange_strong(prev, now, std::memory_order_relaxed)) return;
+	if (!AbOn()) {
+		// (tirones-camara) Sin A/B: lo de los ultimos 5 s (lado 1 = encendido).
+		static uint64_t                last[6] {};
+		const auto&                    a = g_acc[1];
+		const uint64_t                 v[6] {a.settles.load(std::memory_order_relaxed), a.settle_us.load(std::memory_order_relaxed),
+		                                     a.paths[PGraphics].load(std::memory_order_relaxed),
+		                                     a.paths[PTransferDone].load(std::memory_order_relaxed),
+		                                     a.paths[PTransferInflight].load(std::memory_order_relaxed),
+		                                     a.rb_ns.load(std::memory_order_relaxed)};
+		uint64_t d[6];
+		for (int i = 0; i < 6; ++i) d[i] = v[i] - last[i], last[i] = v[i];
+		const uint64_t rb = d[2] + d[3] + d[4];
+		std::printf("[cull-bits] 5 s (KYTY_CULL_BITS=0 lo apaga): bits leidos de vuelta %llu, espera media %.3f ms (max acumulado "
+		            "%.2f ms); copias: esperas EVITADAS (solo al cull, cola de transferencia) %llu (ya acabado %llu + cull en "
+		            "curso %llu), aun detras de la cola grafica %llu; espera de copia media %.3f ms\n",
+		            static_cast<unsigned long long>(d[0]), d[0] != 0 ? static_cast<double>(d[1]) / 1000.0 / static_cast<double>(d[0]) : 0.0,
+		            static_cast<double>(a.max_us.load(std::memory_order_relaxed)) / 1000.0,
+		            static_cast<unsigned long long>(d[3] + d[4]), static_cast<unsigned long long>(d[3]),
+		            static_cast<unsigned long long>(d[4]), static_cast<unsigned long long>(d[2]),
+		            rb != 0 ? static_cast<double>(d[5]) / 1e6 / static_cast<double>(rb) : 0.0);
+		std::fflush(stdout);
+		return;
+	}
 	double per_frame[2] {}, mean[2] {};
 	for (int s = 0; s < 2; ++s) {
 		const auto&    a  = g_acc[s];
