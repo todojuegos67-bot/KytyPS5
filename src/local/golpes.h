@@ -45,7 +45,8 @@ inline bool On() {
 inline bool Caza() {
 	static const bool on = [] {
 		const char* t = std::getenv("KYTY_GOLPES");
-		return t != nullptr && t[0] == '1'; // (golpes12) apagada por defecto: solo con KYTY_GOLPES=1
+		return !(t != nullptr && t[0] == '0'); // (golpe0, 05/12) ENCENDIDA otra vez por defecto: el usuario quiere que la
+		// proxima vez que un golpe atraviese a un enemigo el log diga por que (lineas [golpes] SIN DANO; KYTY_GOLPES=0 la apaga)
 	}();
 	return on;
 }
@@ -275,7 +276,7 @@ inline void MinSec(uint64_t ms, unsigned long long* m, unsigned long long* sec) 
 }
 inline void WhiffFlush() { // con PaMutex
 	if (g_whiff_n == 0) return;
-	if (g_caza_lines.fetch_add(1) < 300) {
+	if (On() && g_caza_lines.fetch_add(1) < 300) { // (golpe0) ataques al aire: solo con KYTY_GOLPES=1 (ruido)
 		std::printf("[golpes] ataques del jugador SIN TOCAR a ningun personaje (el barrido no dio contacto con nadie): %d, a los%s\n",
 		            g_whiff_n, g_whiff);
 		std::fflush(stdout);

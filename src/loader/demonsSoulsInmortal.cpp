@@ -106,6 +106,7 @@ void RememberHit(uint64_t chr, uint64_t attacker) {
 //                        un ChrIns nuevo con el mismo c/id recibe golpes a los <= 20 s de morir el anterior.
 // Los enemigos se apuntan al recibir golpes (gancho 0x32cf8a, de cualquier atacante salvo el jugador como victima);
 // un hilo propio los mira cada 250 ms con lecturas protegidas. Sin enemigos apuntados no hace nada.
+void Golpe0Tick(); // (golpe0) defined below, called by the detector thread
 namespace Det {
 constexpr uint64_t kWorldMap = 0x27bf378, kNet = 0x282aa30, kAllNoDead = 0x27cc110, kPlayerVt = 0x2583030;
 struct Track {
@@ -218,6 +219,7 @@ void Report(const char* caso, const Track& t, const char* extra) {
 void Poll() {
 	for (;;) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(250));
+		Golpe0Tick(); // (golpe0)
 		struct Out {
 			int   caso;
 			Track t;
@@ -397,13 +399,20 @@ void CountPlayerHit(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t attacker) 
 std::atomic<uint64_t> g_bot_chr {0};
 std::atomic<float>    g_bot_mul {1.0f};
 std::atomic<int>      g_bot_lines {0};
+// (golpe0, 05/12) The bot's c/id when SetBotScale was called: a normal enemy later created at the same ChrIns address
+// (the bot unloaded, run not ended yet) is NOT the bot and its damage is never scaled.
+std::atomic<int32_t>  g_bot_model {0}, g_bot_id {0};
+bool IsBot(uint64_t chr) {
+	return chr != 0 && chr == g_bot_chr.load(std::memory_order_relaxed) && Rd<int32_t>(chr + 0xa0) == g_bot_model.load(std::memory_order_relaxed) &&
+	       Rd<int32_t>(chr + 0xac) == g_bot_id.load(std::memory_order_relaxed);
+}
 
 void BotHit(uint64_t chr, uint64_t hit, uint64_t r8) {
 	const int32_t damage = Rd<int32_t>(hit + 0x16c);
 	const bool    nosub  = (r8 & 0xff) != 0;
 	const float   mul    = g_bot_mul.load(std::memory_order_relaxed);
 	int32_t       out    = damage;
-	if (!nosub && damage >= 1 && mul < 0.999f) {
+	if (!nosub && damage >= 1 && mul < 0.999f && mul > 0.0f) { // (golpe0) mul <= 0 / NaN never scales (never 0 damage)
 		out = std::max(1, static_cast<int32_t>(static_cast<float>(damage) * mul + 0.5f));
 		*reinterpret_cast<volatile int32_t*>(hit + 0x16c) = out; // read next by 0x32d630 (the HP subtraction)
 	}
@@ -418,8 +427,108 @@ void BotHit(uint64_t chr, uint64_t hit, uint64_t r8) {
 	std::fflush(stdout);
 }
 
+// (golpe0, 05/12) ALWAYS ON, cheap: each hit of the local player that reaches the apply-hit (0x32cf8a, before 0x32d630
+// subtracts hit+0x16c from chr+0x710) is kept (chr, c/id, HP before, damage, r8); the detector thread (Det::Poll, every
+// 250 ms) looks at the HP >= 250 ms later and, if it did not go down on a living target, says why in one line: the
+// no-damage flags 0x32d630 checks, the damage, and the bot state (the bot run's chr / scale). At most 1 line per 2 s,
+// 200 per run. (Hits that never reach the apply-hit - DecideDamage 0x3c3230 refusing all contacts - are the [golpes]
+// SIN DANO lines of local/golpes.h, also on by default now.)
+struct G0 {
+	uint64_t chr, ms;
+	int32_t  model, id, hp0, dmg;
+	bool     nosub, bot;
+	float    mul;
+};
+std::mutex         g_g0_m;
+G0                 g_g0[16] {};
+int                g_g0_n = 0;
+std::atomic<int>   g_g0_lines {0};
+std::atomic<uint64_t> g_g0_last_ms {0}, g_g0_hits {0}, g_g0_zero {0};
+void Golpe0Note(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t attacker) {
+	uint64_t player = 0;
+	if (const uint64_t p = Rd<uint64_t>(g_base + Params); p != 0) player = Rd<uint64_t>(p + 0x258);
+	if (player == 0 || attacker != player || chr == player) return;
+	const int32_t hp = Rd<int32_t>(chr + 0x710);
+	if (hp < 1) return; // a body
+	g_g0_hits.fetch_add(1, std::memory_order_relaxed);
+	const bool bot = IsBot(chr);
+	std::scoped_lock lock(g_g0_m);
+	if (g_g0_n == 16) {
+		std::memmove(&g_g0[0], &g_g0[1], sizeof(G0) * 15);
+		g_g0_n = 15;
+	}
+	g_g0[g_g0_n++] = {chr, NowMs(), Rd<int32_t>(chr + 0xa0), Rd<int32_t>(chr + 0xac), hp, Rd<int32_t>(hit + 0x16c), (r8 & 0xff) != 0, bot,
+	                  bot ? g_bot_mul.load(std::memory_order_relaxed) : 1.0f};
+}
+template <typename ReadI32, typename ReadPtr, typename ReadU8>
+void Golpe0Poll(ReadI32&& rd32, ReadPtr&& rdp, ReadU8&& rd8) {
+	G0  out[16];
+	int n = 0;
+	{
+		std::scoped_lock lock(g_g0_m);
+		const uint64_t now  = NowMs();
+		int            keep = 0;
+		for (int i = 0; i < g_g0_n; i++) {
+			if (now - g_g0[i].ms < 250) {
+				g_g0[keep++] = g_g0[i];
+				continue;
+			}
+			// one line per chr per poll: the last hit on it wins
+			bool dup = false;
+			for (int k = 0; k < n; k++)
+				if (out[k].chr == g_g0[i].chr) out[k] = g_g0[i], dup = true;
+			if (!dup) out[n++] = g_g0[i];
+		}
+		g_g0_n = keep;
+	}
+	for (int k = 0; k < n; k++) {
+		const G0& g = out[k];
+		int32_t   hp = 0, model = 0, id = 0;
+		if (!rd32(g.chr + 0x710, &hp) || !rd32(g.chr + 0xa0, &model) || !rd32(g.chr + 0xac, &id) || model != g.model || id != g.id) continue; // gone
+		if (hp < g.hp0) continue; // took damage: fine
+		g_g0_zero.fetch_add(1, std::memory_order_relaxed);
+		const uint64_t now = NowMs(), last = g_g0_last_ms.load(std::memory_order_relaxed);
+		if (now - last < 2000 || g_g0_lines.fetch_add(1) >= 200) continue;
+		g_g0_last_ms.store(now, std::memory_order_relaxed);
+		int32_t  mx = -1;
+		uint32_t f57e = 0;
+		uint8_t  f7d8 = 0, all = 0, c120 = 0, b7 = 0xff, s170 = 0xff;
+		uint16_t f582 = 0;
+		rd32(g.chr + 0x718, &mx);
+		rd32(g.chr + 0x57e, reinterpret_cast<int32_t*>(&f57e));
+		rd8(g.chr + 0x7d8, &f7d8);
+		rd8(g_base + NoDamage, &all);
+		rd8(g_base + Convar120, &c120);
+		uint8_t lo = 0, hi = 0;
+		rd8(g.chr + 0x582, &lo);
+		rd8(g.chr + 0x583, &hi);
+		f582 = static_cast<uint16_t>(lo | (hi << 8u));
+		if (const uint64_t st = rdp(rdp(g.chr + 0x38) + 0x40); st != 0) {
+			rd8(st + 0xb7, &b7);
+			rd8(st + 0x170, &s170);
+		}
+		const uint64_t bc = g_bot_chr.load(std::memory_order_relaxed);
+		std::printf("[golpe0] golpe del jugador SIN BAJAR LA VIDA: c%04d id %d chr 0x%llx vida %d -> %d / %d, dano calculado %d, sin-restar(r8) %d | "
+		            "0x7d8&40=%d 0x57e=0x%08x (b16 %u b17 %u b22 %u b23 %u nodead b20 %u) 0x582&10=%d b7=%d muerto170=%d allNoDamage=%d cvar120=%d | "
+		            "bot: es-el-bot %d (escala x%.3f), bot activo %d (chr 0x%llx, escala x%.3f) | golpes del jugador %llu, sin bajar %llu\n",
+		            g.model, g.id, static_cast<unsigned long long>(g.chr), g.hp0, hp, mx, g.dmg, g.nosub ? 1 : 0, (f7d8 & 0x40) ? 1 : 0, f57e,
+		            (f57e >> 16) & 1u, (f57e >> 17) & 1u, (f57e >> 22) & 1u, (f57e >> 23) & 1u, (f57e >> 20) & 1u, (f582 & 0x10) ? 1 : 0,
+		            b7 == 0xff ? -1 : b7, s170 == 0xff ? -1 : s170, all, c120, g.bot ? 1 : 0, static_cast<double>(g.mul), bc != 0 ? 1 : 0,
+		            static_cast<unsigned long long>(bc), static_cast<double>(g_bot_mul.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_g0_hits.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_g0_zero.load(std::memory_order_relaxed)));
+		std::fflush(stdout);
+	}
+}
+
+void Golpe0Tick() {
+	Golpe0Poll([](uint64_t a, int32_t* v) { return Det::Gr(a, v); }, [](uint64_t a) { return Det::Gp(a); },
+	           [](uint64_t a, uint8_t* v) { return Det::Gr(a, v); });
+}
+
 void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t attacker) {
-	if (chr != 0 && hit != 0 && chr == g_bot_chr.load(std::memory_order_relaxed)) BotHit(chr, hit, r8); // (pvp-bots12)
+	if (hit != 0 && IsBot(chr)) BotHit(chr, hit, r8); // (pvp-bots12; golpe0: same c/id, not only the address)
+	if (chr != 0 && hit != 0) Golpe0Note(chr, hit, r8, attacker); // (golpe0) the player's hit: HP checked 300 ms later
 	RememberHit(chr, attacker); // (nivel1)
 	CountPlayerHit(chr, hit, r8, attacker); // (brjuez)
 	if (chr != 0 && hit != 0) { // (inmortal3) el detector
@@ -485,6 +594,8 @@ void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t att
 } // namespace
 
 void SetBotScale(unsigned long long chr, float damage_mul) {
+	g_bot_model.store(chr != 0 ? Rd<int32_t>(chr + 0xa0) : 0, std::memory_order_relaxed);
+	g_bot_id.store(chr != 0 ? Rd<int32_t>(chr + 0xac) : 0, std::memory_order_relaxed);
 	g_bot_mul.store(damage_mul, std::memory_order_relaxed);
 	if (g_bot_chr.exchange(chr) != chr) g_bot_lines.store(0);
 }
