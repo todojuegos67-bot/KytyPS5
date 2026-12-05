@@ -1963,6 +1963,7 @@ inline std::atomic<uint64_t> g_pisado_viejas {0};
 inline std::mutex&                   g_excl_m = *new std::mutex;
 inline std::unordered_set<uint64_t>& g_excl   = *new std::unordered_set<uint64_t>; // paginas de 4 KiB excluidas
 inline std::atomic<uint32_t>         g_excl_n {0};
+inline std::atomic<uint64_t>         g_excl_disp {0}; // dispatches a la GPU por exclusion fina (acum.)
 inline void Excluir(uint64_t at, uint64_t n, const char* por) {
 	if (at < 0x10000) return;
 	n = std::max<uint64_t>(n, 4);
@@ -2338,7 +2339,10 @@ inline void InvalidarPaginas(uint64_t at, uint64_t n) noexcept {
 }
 template <typename Limpio, typename Ocupada>
 inline bool SalidaLista(uint64_t at, uint64_t n, Limpio&& limpio, Ocupada&& ocupada) {
-	if (Excluida(at, n)) return false; // (05/12) exclusion fina por PISADA / FALTA REAL
+	if (Excluida(at, n)) { // (05/12) exclusion fina por PISADA / FALTA REAL
+		g_excl_disp.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
 	// (paso 2f) Log 20261203-205912-171: 14 salidas PISADAS (paginas enteras, 0x200c12000...) al permitir paginas vigiladas
 	// por bytes vecinos de la GPU: la lectura de vuelta / put-in de esa pagina trajo bytes viejos encima de los de la CPU.
 	// Vuelve la regla de v2b: nunca en una pagina vigilada (se mira SIEMPRE, tambien con la cache: es barato).
@@ -2552,7 +2556,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		// (paso 3f) Vuelve el rechazo SIEMPRE: en 3e (log 20261203-223048) dejarlos pasar con la HiZ de la CPU dio una PISADA
 		// (salidas 0x200c92000/0x200c27180/0x200c94390) y el grupo de hilos de 270 a 710 ms por 5 s.
 		if (h < 0.0f) return no(NHizDesc);
-		if (h > HizMax() && (!HizCpuNativo() || HizCpuUsable() == nullptr)) return no(NHizMucho); // (05/12: sin HiZ de la CPU, a la GPU con su HiZ) // (hiz-cpu: con HiZ en la CPU, nativo)
+		if (h > HizMax() && HizCpuNativo() && HizCpuUsable() == nullptr) return no(NHizMucho); // (05/12: sigue NATIVO en superconjunto aunque la HiZ de la CPU se apague; se conserva el % nativo) // (hiz-cpu: con HiZ en la CPU, nativo)
 	}
 	// Las salidas: sin bytes de la GPU (si no, la escritura de la CPU chocaria con lo que la GPU posee ahi).
 	for (int k = 0; k < 4; ++k) {
@@ -4120,14 +4124,15 @@ inline void Informe(uint64_t frames) {
 		if (g_cpu_write_stats != nullptr) g_cpu_write_stats(&rok, &rfa, &rnm);
 		std::printf("[cull-nativo] REPARTO 5 s: culls+cascadas %llu | NATIVO %llu (%.1f %%), GPU %llu (%.1f %%) | a la GPU por: %s | GPU ahorrada "
 		            "~%.2f ms/fot (estimada a %.0f us/dispatch, KYTY_CULL_NATIVO_GPU_US) | escrituras de la CPU: reintento con ventana ok %llu, "
-		            "fallido %llu, sin mapeo %llu | LOD escrito por la CPU: abortos (acum.) %llu\n",
+		            "fallido %llu, sin mapeo %llu | LOD escrito por la CPU: abortos (acum.) %llu | exclusion fina: %u paginas, %llu dispatches a la GPU (acum.)\n",
 		            static_cast<unsigned long long>(tot), static_cast<unsigned long long>(pu[PNativo]),
 		            tot ? 100.0 * static_cast<double>(pu[PNativo]) / static_cast<double>(tot) : 0.0,
 		            static_cast<unsigned long long>(tot - pu[PNativo]),
 		            tot ? 100.0 * static_cast<double>(tot - pu[PNativo]) / static_cast<double>(tot) : 0.0, por.empty() ? "-" : por.c_str(),
 		            fot > 0 ? static_cast<double>(pu[PNativo]) * us_disp / 1e3 / fot : 0.0, us_disp, static_cast<unsigned long long>(rok),
 		            static_cast<unsigned long long>(rfa), static_cast<unsigned long long>(rnm),
-		            static_cast<unsigned long long>(g_esclod_abortos.load(std::memory_order_relaxed)));
+		            static_cast<unsigned long long>(g_esclod_abortos.load(std::memory_order_relaxed)),
+		            g_excl_n.load(std::memory_order_relaxed), static_cast<unsigned long long>(g_excl_disp.load(std::memory_order_relaxed)));
 	}
 	std::printf("[cull-nativo] motivos de rechazo: %s | V# del CB: stride %u, registros %u | muestra 1 de %u; hilo de render %.3f ms/fot "
 	            "(solo copias); cola llena %llu; salidas 1-3 no comparables %llu (dependen del LOD de la GPU, CS 62e514c79526925a); obsoletos %llu (CB ya reescrito: no comparados)\n",
