@@ -2101,11 +2101,10 @@ struct SalGpu {
 	uint64_t at, n;
 	int64_t  ns;
 	bool     casc, render = false; // render: el hilo de render lo corrio en la GPU (no estaba reclamado)
-	bool     verif = false;        // (08/12) DCB de verificacion (1 de N)
 };
 inline std::mutex&                          g_salgpu_m = *new std::mutex;
 inline std::vector<SalGpu>&                 g_salgpu   = *new std::vector<SalGpu>;
-inline void NotaSalGpu(uint64_t at, uint64_t n, bool casc, bool render = false, bool verif = false) {
+inline void NotaSalGpu(uint64_t at, uint64_t n, bool casc, bool render = false) {
 	if (at < 0x10000 || n == 0) return;
 	{ // (05/12) esa salida la escribe ahora la GPU: lo que escribio antes la CPU ya no se compara
 		std::lock_guard lock(g_escritos_m);
@@ -2114,82 +2113,7 @@ inline void NotaSalGpu(uint64_t at, uint64_t n, bool casc, bool render = false, 
 	}
 	std::lock_guard lock(g_salgpu_m);
 	if (g_salgpu.size() >= 8192) g_salgpu.erase(g_salgpu.begin(), g_salgpu.begin() + 4096);
-	g_salgpu.push_back({at, n, AhoraNs(), casc, render, verif});
-}
-// (08/12) PAGINAS DE SALIDA VIGILADAS: quien las dejo vigiladas y RECUPERARLAS para nativo (romper el circulo).
-// Log 20261205-054858-271 (ec31304): cada 5 s ~40 DCB a la GPU por "Salidas" (SalidaLista: g_vigilada = la GPU escribio
-// la pagina). Hipotesis: un DCB a la GPU deja vigiladas las paginas de salida de sus culls y en el fotograma siguiente
-// esos culls vuelven a fallar por eso mismo. Cada pagina vigilada rechazada se clasifica por las salidas de culls a la GPU
-// (g_salgpu, 2 s) que caen en sus paginas: 0 el mismo cull (misma direccion), 1 otro cull/cascada de la misma pagina,
-// 2 DCB de verificacion, 3 ningun cull (otro shader o mas de 2 s). Si TODO lo que la vigila son culls ya traducidos por
-// el render (cada envio a la GPU tiene detras su paso por el render: el dispatch ya esta en Vulkan), las paginas se leen
-// de vuelta AQUI (Memory::TryReadbackRange: lo mismo que haria el fallo de lectura del juego, espera a esa GPU) y dejan
-// de estar vigiladas; la CPU escribe despues encima (sin lectura de vuelta posterior que la pise: la regla 2f y el
-// choque por pagina del mixto siguen igual). Solo en el envio (hilo del juego). Si una lectura tarda > 2 ms, se para 2 s
-// (sin tirones). KYTY_CULL_RECUPERAR=0 lo apaga (solo queda el conteo).
-inline bool (*g_recuperar)(uint64_t at, uint64_t n) = nullptr; // Memory::TryReadbackRange, puesto por renderCompute.cpp
-inline std::atomic<uint64_t> g_vig_orig[4] {}, g_rec_ok {0}, g_rec_pend {0}, g_rec_otro {0}, g_rec_fallo {0}, g_rec_lentas {0}, g_rec_ns {0},
-    g_rec_max {0}, g_rec_pags {0};
-inline std::atomic<int64_t> g_rec_pausa_hasta {0};
-[[nodiscard]] inline bool RecuperarOn() noexcept {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_CULL_RECUPERAR");
-		const bool  r = !(v != nullptr && v[0] == '0');
-		std::printf("[cull-nativo] recuperar paginas de salida vigiladas por culls de la GPU (lectura de vuelta en el envio): %s "
-		            "(KYTY_CULL_RECUPERAR=0 lo apaga)\n", r ? "SI" : "NO");
-		std::fflush(stdout);
-		return r;
-	}();
-	return on;
-}
-// Devuelve el origen (0-3) y si se puede recuperar (todo lo que la vigila son culls ya traducidos por el render).
-inline int OrigenVigilada(uint64_t at, uint64_t n, bool* recuperable) {
-	*recuperable           = false;
-	const uint64_t p0 = at >> 12u, p1 = (at + n - 1u) >> 12u;
-	const int64_t  ahora   = AhoraNs();
-	int            orig    = 3;
-	bool           alguno  = false, pendiente = false;
-	thread_local std::vector<std::pair<uint64_t, bool>> vistos; // direccion -> ya vi su paso por el render (mas nuevo)
-	vistos.clear();
-	std::lock_guard lock(g_salgpu_m);
-	int mirados = 0;
-	for (auto it = g_salgpu.rbegin(); it != g_salgpu.rend() && ++mirados <= 4096 && ahora - it->ns < 2'000'000'000ll; ++it) {
-		if (it->n == 0 || (it->at >> 12u) > p1 || ((it->at + it->n - 1u) >> 12u) < p0) continue;
-		alguno       = true;
-		const int o  = it->verif ? 2 : it->at == at ? 0 : 1;
-		if (o < orig) orig = o;
-		auto v = std::find_if(vistos.begin(), vistos.end(), [&](const auto& e) { return e.first == it->at; });
-		if (v == vistos.end()) {
-			vistos.emplace_back(it->at, it->render);
-			if (!it->render) pendiente = true; // lo mas nuevo de esa salida es un envio a la GPU que el render aun no paso
-		}
-	}
-	*recuperable = alguno && !pendiente;
-	if (alguno && pendiente) g_rec_pend.fetch_add(1, std::memory_order_relaxed);
-	if (!alguno) g_rec_otro.fetch_add(1, std::memory_order_relaxed);
-	return orig;
-}
-// true: las paginas de [at, at+n) ya no estan vigiladas (recuperadas para la CPU).
-inline bool RecuperarVigilada(uint64_t at, uint64_t n) {
-	bool      rec = false;
-	const int o   = OrigenVigilada(at, n, &rec);
-	g_vig_orig[o].fetch_add(1, std::memory_order_relaxed);
-	if (!rec || g_recuperar == nullptr || !RecuperarOn() || AhoraNs() < g_rec_pausa_hasta.load(std::memory_order_relaxed)) return false;
-	const uint64_t a0 = at & ~uint64_t {0xfff}, a1 = ((at + n - 1u) | 0xfffu) + 1u;
-	const int64_t  t0 = AhoraNs();
-	(void)g_recuperar(a0, a1 - a0);
-	const uint64_t ns = static_cast<uint64_t>(AhoraNs() - t0);
-	g_rec_ns.fetch_add(ns, std::memory_order_relaxed);
-	uint64_t m = g_rec_max.load(std::memory_order_relaxed);
-	while (ns > m && !g_rec_max.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
-	if (ns > 2'000'000) {
-		g_rec_lentas.fetch_add(1, std::memory_order_relaxed);
-		g_rec_pausa_hasta.store(AhoraNs() + 2'000'000'000ll, std::memory_order_relaxed);
-	}
-	const bool ok = g_vigilada != nullptr && !g_vigilada(at, n);
-	(ok ? g_rec_ok : g_rec_fallo).fetch_add(1, std::memory_order_relaxed);
-	if (ok) g_rec_pags.fetch_add((a1 - a0) >> 12u, std::memory_order_relaxed);
-	return ok;
+	g_salgpu.push_back({at, n, AhoraNs(), casc, render});
 }
 // Tras el asentado de una salida nativa (hilo del juego): los bytes que va a leer el juego == los escritos?
 template <typename LeerJuego>
@@ -2497,9 +2421,7 @@ inline bool SalidaLista(uint64_t at, uint64_t n, Limpio&& limpio, Ocupada&& ocup
 	// Vuelve la regla de v2b: nunca en una pagina vigilada (se mira SIEMPRE, tambien con la cache: es barato).
 	if (g_vigilada != nullptr && g_vigilada(at, n)) {
 		g_nat.pag_vigiladas.fetch_add(1, std::memory_order_relaxed);
-		// (08/12) Solo en la primera pasada del envio (hilo del juego): recuperar si lo vigilan culls ya traducidos.
-		if (!t_seco || !RecuperarVigilada(at, n)) return false;
-		InvalidarPaginas(at, n); // (la comprobacion completa de abajo, sin la cache)
+		return false;
 	}
 	const int64_t ahora = AhoraNs();
 	bool          todas = true;
@@ -3370,7 +3292,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
 						for (int k = 0; k < t_n_salidas; ++k) {
 							InvalidarPaginas(t_salidas[k], uint64_t {p[0]} * 4u);
-							NotaSalGpu(t_salidas[k], uint64_t {p[0]} * 4u, casc, false, dcb_verif);
+							NotaSalGpu(t_salidas[k], uint64_t {p[0]} * 4u, casc);
 						}
 					} else if ((cull || casc) && hacer_nativo && usar_lote) {
 						// (paso 3t) Ya calculado en la primera pasada: solo su reclamo (se aplican todos al final, con el lote).
@@ -4489,21 +4411,6 @@ inline void Informe(uint64_t frames) {
 		            sue.empty() ? "-" : sue.c_str(), static_cast<unsigned long long>(ch - ant_ch), g_excl_n.load(std::memory_order_relaxed),
 		            static_cast<unsigned long long>(g_excl_caducadas.load(std::memory_order_relaxed)), g_ruta_b.load() ? "APAGADA" : "no");
 		ant_mx = mx, ant_ch = ch;
-		{ // (08/12) quien dejo vigiladas las paginas de salida y cuantas se recuperaron para nativo
-			const auto x = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
-			const uint64_t o0 = x(g_vig_orig[0]), o1 = x(g_vig_orig[1]), o2 = x(g_vig_orig[2]), o3 = x(g_vig_orig[3]);
-			const uint64_t ok = x(g_rec_ok), fa = x(g_rec_fallo), pe = x(g_rec_pend), ot = x(g_rec_otro), le = x(g_rec_lentas), ns = x(g_rec_ns),
-			               mxn = x(g_rec_max), pg = x(g_rec_pags);
-			std::printf("[cull-nativo] SALIDAS VIGILADAS 5 s: rechazos por pagina vigilada %llu (la dejo: el mismo cull en la GPU %llu, otro "
-			            "cull/cascada de su pagina %llu, DCB de verificacion %llu, otro shader / sin cull en 2 s %llu) | RECUPERADAS para nativo "
-			            "%llu (%llu paginas; siguen vigiladas %llu), no recuperables: envio a la GPU aun sin pasar por el render %llu, sin cull "
-			            "%llu | lectura de vuelta %.3f ms en total, la mayor %.3f ms, lentas >2 ms %llu (pausa 2 s) | %s\n",
-			            static_cast<unsigned long long>(o0 + o1 + o2 + o3), static_cast<unsigned long long>(o0), static_cast<unsigned long long>(o1),
-			            static_cast<unsigned long long>(o2), static_cast<unsigned long long>(o3), static_cast<unsigned long long>(ok),
-			            static_cast<unsigned long long>(pg), static_cast<unsigned long long>(fa), static_cast<unsigned long long>(pe),
-			            static_cast<unsigned long long>(ot), static_cast<double>(ns) / 1e6, static_cast<double>(mxn) / 1e6,
-			            static_cast<unsigned long long>(le), RecuperarOn() ? "KYTY_CULL_RECUPERAR=0 lo apaga" : "APAGADO");
-		}
 		// (06/12) Esperas y LOD de la CPU, por ventana de 5 s.
 		const auto x = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
 		const uint64_t ln = x(g_listo_n), le = x(g_listo_espero), lc = x(g_listo_cancel), lns = x(g_listo_ns), lmax = x(g_listo_max);

@@ -1099,8 +1099,6 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		if (CullNativo::g_cpu_write_stats == nullptr) CullNativo::g_cpu_write_stats = &Libs::LibKernel::Memory::TakeCpuWriteStats; // (05/12)
 		if (CullNativo::g_vigilada == nullptr) // (paso 2f)
 			CullNativo::g_vigilada = [](uint64_t at, uint64_t n) { return Libs::LibKernel::Memory::ReadFaults(at, n); };
-		if (CullNativo::g_recuperar == nullptr) // (08/12) recuperar paginas de salida vigiladas por culls de la GPU
-			CullNativo::g_recuperar = [](uint64_t at, uint64_t n) { return Libs::LibKernel::Memory::TryReadbackRange(at, n); };
 		// (paso 2, KYTY_CULL_NATIVO_AB) Un cull principal que la CPU hace entero: no se envia a Vulkan.
 		const int64_t cn_tc = CullNativo::AhoraNs();
 		struct CnCons { int64_t t; ~CnCons() { CullNativo::g_rt_ns[3].fetch_add(static_cast<uint64_t>(CullNativo::AhoraNs() - t), std::memory_order_relaxed); } };
