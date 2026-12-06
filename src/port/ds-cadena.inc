@@ -87,6 +87,7 @@ void LeaveToNexus() { // own thread
 	std::printf("[cadena] abandono: viaje al Nexo %s\n", ok ? "hecho" : "FALLO");
 	std::fflush(stdout);
 	g_travel = false;
+	Tendencia::Devolver("Bot aleatorio"); // (tendencia1) death, abandon, no sites: all end here
 }
 
 // (pvp-bots11) 1-1 / 1-2 and 4-1 / 4-2 share a map: never one right after the other (the next bot must come from a
@@ -103,6 +104,7 @@ void Start() {
 	for (int i = 0; i < PvpBots::kSpecCount; i++)
 		if (Reachable(PvpBots::kSpecs[i]) && std::find(g_broken_sites.begin(), g_broken_sites.end(), i) == g_broken_sites.end()) g_route.push_back(i);
 	g_n = 0, g_next = false, g_active = true;
+	Tendencia::Guardar("Bot aleatorio"); // (tendencia1)
 	PvpBots::g_run = true; // (pvp-bots14) the game data edits / hooks only from here (the travel below reloads the map)
 	PvpBots::g_level = 0; // (pvp-bots10) the first bot as it is
 	// (cadena2) a random world first (any of them, from anywhere), then the others in a random order without repeating

@@ -134,6 +134,7 @@ void Start() {
 	for (int k = 0; k < kPhases; k++) g_route.push_back(can[static_cast<size_t>(k) % can.size()]); // fewer than 4 open: they repeat
 	g_t0 = std::chrono::steady_clock::now();
 	g_phase = 0, g_points = 0, g_kills = 0, g_next_hito = 0, g_end = false;
+	Tendencia::Guardar("Contrarreloj"); // (tendencia1)
 	g_active    = true;
 	g_traveling = true;
 	std::printf("[crono] CONTRARRELOJ 20:00 empieza: %zu zonas abiertas, ruta", can.size());
@@ -161,6 +162,7 @@ void OnKill(int max_hp) {
 
 void Finish() { // (m held)
 	g_active     = false;
+	Tendencia::Devolver("Contrarreloj"); // (tendencia1)
 	g_end        = true;
 	g_end_at     = std::chrono::steady_clock::now();
 	g_end_points = g_points, g_end_kills = g_kills, g_end_medal = MedalOf(g_points);

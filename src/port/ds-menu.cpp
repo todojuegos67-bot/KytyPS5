@@ -12286,6 +12286,7 @@ void DrawInGame(float width, float height) {
 	BossRush::Tick(); // (bossrush1) 4 times a second, only with KYTY_BOSSRUSH
 	Crono::Tick();    // (crono1) only while a CONTRARRELOJ runs
 	Cadena::Tick();   // (cadena1) only while the bots' chain runs
+	Tendencia::Tick(); // (tendencia1) the tendency put back after a mode
 	Esqueletos::Tick(); // (rando-esqueletos) with the randomizer: the 4-1 skeletons placed elsewhere rise
 	if (!g_open.load()) Invocar::Draw(width, height); // (invocar1) KYTY_INVOCAR=1
 	if (!g_open.load()) Regalo::Draw(width, height);  // (regalo1) a gift / souls notice

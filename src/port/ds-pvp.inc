@@ -11,6 +11,121 @@
 // Included by ds-menu.cpp after ds-bossrush.inc. Logs [pvp].
 namespace Cadena { void QueueBotDead(const std::string& name); void QueueSiteBroken(const char* why); void Start(); extern std::atomic<bool> g_active; } // (cadena1) ds-cadena.inc
 #include "local/pvp-bots.h" // (pvp-bots8) the bots' specs (maps, parts, entities, spots)
+// (tendencia1) The port's modes (Bot aleatorio, Contrarreloj, Sala PVP) play inside the player's own save: a death in
+// body form there moved the world / character tendency to black, and so the normal game changed (4-1: Satsuki la Negra,
+// hidden by the lua unless IsSuccessQWC(30120) - black tendency of world area 3 - showed up). Now the tendency is kept
+// at the mode's start and put back exactly when it ends (won, died, abandoned, back to the Nexus). KYTY_MODOS_TENDENCIA=0 off.
+// Ghidra / disassembly (eboot 01.007.000): the tendency object = *(GDM+0x48), GDM = *(eboot+0x27e6948) (the getter
+// FUN_00445c60, called by the save loader FUN_00027550 at 0x276af). Its setters (0x461840 area): character tendency
+// "mov [rdi+0x10], rax" (BW float +0x10, LR float +0x14), world k "mov [rdi+rax*8+0x10], rcx" with k = byte [rdx+3]
+// (the world area: 2 = Boletaria m02, 3 = Shrine m03; QWC 20300 / 30120); the deltas "vaddps / clamp, [rdi+rcx*8+0x48]";
+// the copies of +0x18..+0x50 into +0x88.. and +0xc8.. (+0x114 the "kept" byte) and back. All of +0x10..+0x118 is floats
+// and that byte: it is kept and put back whole (on the game thread), then read back to check.
+// Not covered: closing the game DURING a mode (the snapshot lives in memory only). Boss Rush has its own whole restore.
+namespace Tendencia {
+constexpr uint64_t    kOff = 0x10, kLen = 0x108; // +0x10 .. +0x118
+std::mutex            g_tm;
+bool                  g_have = false, g_pending = false;
+int                   g_users = 0;
+uint8_t               g_snap[kLen] {};
+uint32_t              g_last_map = 0;
+std::chrono::steady_clock::time_point g_stable_since {};
+bool On() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_MODOS_TENDENCIA"); return v == nullptr || v[0] != '0'; }();
+	return on;
+}
+uint64_t Obj() {
+	const uint64_t gdm = BossRush::Rd64(BossRush::kEb + 0x27e6948);
+	return gdm ? BossRush::Rd64(gdm + 0x48) : 0;
+}
+std::string Text(const uint8_t* b) { // character BW/LR, then worlds m01..m05 (BW)
+	float f[16] {};
+	std::memcpy(f, b, sizeof(f));
+	char t[256];
+	std::snprintf(t, sizeof(t), "mundo1 %.1f, mundo2 %.1f, mundo3 %.1f, mundo4 %.1f, mundo5 %.1f (m01..m05, blanco/negro), personaje %.1f / %.1f", f[2], f[4],
+	              f[6], f[8], f[10], f[0], f[1]);
+	return t;
+}
+// A mode starts (any thread). A mode inside another keeps the first snapshot.
+void Guardar(const char* modo) {
+	if (!On()) return;
+	std::lock_guard lock(g_tm);
+	g_users++;
+	g_pending = false;
+	if (g_have) {
+		std::printf("[tendencia] %s: se conserva la guardada al empezar el modo anterior\n", modo);
+		std::fflush(stdout);
+		return;
+	}
+	const uint64_t o = Obj();
+	if (Invocar::g_net_state.load() != 0 || o == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(g_snap, reinterpret_cast<const void*>(o + kOff), kLen)) {
+		std::printf("[tendencia] %s: NO guardada (sin datos del juego o en sesion online)\n", modo);
+		std::fflush(stdout);
+		return;
+	}
+	g_have = true;
+	std::printf("[tendencia] guardada (%s): %s\n", modo, Text(g_snap).c_str());
+	std::fflush(stdout);
+}
+// A mode ends (any thread): put back by Tick once the player stands alive in his own world for 4 s.
+void Devolver(const char* modo) {
+	if (!On()) return;
+	std::lock_guard lock(g_tm);
+	if (g_users > 0) g_users--;
+	if (g_users == 0 && g_have) {
+		g_pending      = true;
+		g_stable_since = std::chrono::steady_clock::now();
+		std::printf("[tendencia] %s termina: se devuelve cuando estes vivo y quieto en tu mundo\n", modo);
+		std::fflush(stdout);
+	}
+}
+// Every frame (overlay thread).
+void Tick() {
+	if (!On()) return;
+	std::lock_guard lock(g_tm);
+	if (!g_have) return;
+	const auto     now = std::chrono::steady_clock::now();
+	const uint32_t map = BossRush::MapUid();
+	// back at the title (no map for 20 s): another character may be loaded next; the snapshot is dropped
+	static auto zero_since = now;
+	if (map != 0 && map != 0xFFFFFFFFu) zero_since = now;
+	if (now - zero_since > std::chrono::seconds(20)) {
+		g_have = false, g_pending = false, g_users = 0;
+		std::printf("[tendencia] descartada: 20 s sin mapa (vuelta al titulo); no se toca nada\n");
+		std::fflush(stdout);
+		return;
+	}
+	if (!g_pending) return;
+	const uint64_t man = BossRush::Rd64(BossRush::kEb + 0x27cf378), me = man ? BossRush::Rd64(man + 0x258) : 0;
+	const bool     ok  = me != 0 && BossRush::Rd32s(me + 0x710) > 0 && map == g_last_map && map != 0 && Invocar::g_net_state.load() == 0;
+	g_last_map         = map;
+	if (!ok) {
+		g_stable_since = now;
+		return;
+	}
+	if (now - g_stable_since < std::chrono::seconds(4)) return;
+	std::vector<uint8_t> snap(g_snap, g_snap + kLen);
+	if (!Loader::DemonsSoulsInventory::Post([snap] {
+		    const uint64_t o = Obj();
+		    if (o == 0) {
+			    std::printf("[tendencia] devuelta: FALLO (sin objeto de tendencia)\n");
+			    std::fflush(stdout);
+			    return;
+		    }
+		    uint8_t before[kLen] {}, after[kLen] {};
+		    Libs::LibKernel::Memory::NativeGuardedRead(before, reinterpret_cast<const void*>(o + kOff), kLen);
+		    std::memcpy(reinterpret_cast<void*>(o + kOff), snap.data(), kLen);
+		    const bool same = Libs::LibKernel::Memory::NativeGuardedRead(after, reinterpret_cast<const void*>(o + kOff), kLen) &&
+		                      std::memcmp(after, snap.data(), kLen) == 0;
+		    std::printf("[tendencia] antes de devolver: %s\n", Text(before).c_str());
+		    std::printf("[tendencia] devuelta: %s (%s)\n", Text(after).c_str(), same ? "comprobado" : "NO coincide");
+		    std::fflush(stdout);
+	    }))
+		return; // the game thread cannot take it now: next frame
+	g_have = false, g_pending = false;
+}
+} // namespace Tendencia
+
 namespace Pvp {
 namespace Inv = Loader::DemonsSoulsInventory;
 using PS      = Port::Online::InvokeState::Pvp;
@@ -282,6 +397,8 @@ void OnState(const PS& in, const std::string& me) {
 	if (!st.known) st.known = g_st.known; // an answer of an error: keep what was known
 	g_st    = st;
 	g_st_at = std::chrono::steady_clock::now();
+	if (!had && st.mine) Tendencia::Guardar("Sala PVP"); // (tendencia1)
+	if (had && !st.mine) Tendencia::Devolver("Sala PVP");
 	if (!had && st.mine) std::printf("[pvp] en la sala de %s (%s)%s\n", st.host.c_str(), st.zone.c_str(), st.i_host ? ", soy el anfitrion" : "");
 	if (st.mine && st.kills > g_last_kills) {
 		g_kill_at = g_st_at;
