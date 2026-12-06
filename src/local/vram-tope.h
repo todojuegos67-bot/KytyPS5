@@ -72,17 +72,6 @@ inline bool On() {
 	return on;
 }
 
-// (05/12, soltar-mundo) Solo el soltado del cambio de mundo (entrar por la niebla / archipiedra), sin el resto del tope:
-// KYTY_SOLTAR_MUNDO ENCENDIDO por defecto (=0 lo apaga). Detecta el mapa en 0x27bf378+0xc (leido por FUN_002f0fd0) y,
-// 15 s despues del cambio, el recolector suelta lo que no se uso desde entonces (las texturas del mundo anterior).
-inline bool MundoOn() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_SOLTAR_MUNDO");
-		return !(v != nullptr && v[0] == '0');
-	}();
-	return on;
-}
-
 constexpr uint64_t MiB            = uint64_t {1} << 20u;
 constexpr uint64_t DrvMarginMiB   = 128;
 constexpr uint64_t N1Pct = 90, N1OffPct = 80;   // VRAM_TECHO (lejanas)
@@ -353,11 +342,7 @@ inline void Mundo(Estado& e, uint64_t now_ms, uint64_t gc_tick) {
 inline uint64_t Tick(uint64_t card_bytes, uint64_t uso_bytes, uint64_t drv_budget_bytes, uint64_t now_ms,
                      uint64_t gc_tick, uint64_t evicted_bytes, uint64_t freed_mips_bytes, bool drv_activo,
                      uint64_t reup_bytes = 0) {
-	if (!On()) { // (soltar-mundo) sin el tope: solo la deteccion del cambio de mundo
-		if (MundoOn()) Mundo(E(), now_ms, gc_tick);
-		return 0;
-	}
-	if (card_bytes == 0 || drv_budget_bytes == 0) return 0;
+	if (!On() || card_bytes == 0 || drv_budget_bytes == 0) return 0;
 	auto& e        = E();
 	e.card         = card_bytes / MiB;
 	e.tabla        = TablaMiB(e.card);
