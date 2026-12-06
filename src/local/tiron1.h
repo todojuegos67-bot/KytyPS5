@@ -24,6 +24,8 @@
 #include <cstdlib>
 #include <string_view>
 
+#include "local/parpadeo6.h" // (tiron-detalle) esperas en 0xa1f290 por fotograma
+
 namespace Tiron1 {
 
 inline bool On() {
@@ -110,9 +112,22 @@ inline void NoteFrame(const FrameCost& c, std::chrono::steady_clock::time_point 
 	static std::array<uint64_t, 13>              last {};
 	if (start == std::chrono::steady_clock::time_point {}) start = now;
 	frames++;
+	const uint64_t p6_us  = Parpadeo6::g_frame_us.exchange(0, std::memory_order_relaxed);
+	const uint64_t p6_n   = Parpadeo6::g_frame_n.exchange(0, std::memory_order_relaxed);
+	const uint64_t p6_max = Parpadeo6::g_frame_max_us.exchange(0, std::memory_order_relaxed);
 	if (c.ms > 25.0) {
 		slow++;
-		causes[Classify(c)]++;
+		const Cause cause = Classify(c);
+		causes[cause]++;
+		// (tiron-detalle, 06/12) Each spike: its cause, how long the render thread was idle waiting for the game (the
+		// game thread late), and how long the game's job threads were blocked in the cull-bits readback 0xa1f290 in
+		// this same frame (sum over threads, count, longest). Decides whether the 'carga/juego' spikes come from that
+		// wait (fix: bits ready earlier) or from the game's own loading (fix: file reads in the background).
+		std::printf("[tiron-detalle] %.1f ms (%s): render esperando al juego %.1f ms, draws %.1f ms, stores %u | esperas "
+		            "0xa1f290 en este fotograma %.1f ms en %llu lecturas (la mayor %.2f ms)\n",
+		            c.ms, CauseNames[cause], c.idle, c.draw, static_cast<unsigned>(c.xpr_stores),
+		            static_cast<double>(p6_us) / 1000.0, static_cast<unsigned long long>(p6_n),
+		            static_cast<double>(p6_max) / 1000.0);
 	}
 	if (now - start < std::chrono::seconds(5)) return;
 	const std::array<uint64_t, 13> totals {g_stores.load(), g_stores_by_time.load(), g_store_us.load(), g_native_kept.load(),
