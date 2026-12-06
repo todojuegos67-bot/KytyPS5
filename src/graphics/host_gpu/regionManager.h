@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 
+#include "local/prot-crece.h" // (prot-crece)
 #include "local/espera-giro.h" // (espera-giro)
 #include "common/assert.h"
 #include "live-counters.h"
@@ -189,7 +190,10 @@ public:
 	}
 	// The upload worker (or the render thread as a fallback) applies it.
 	void ApplyDeferredProtection(uint64_t vaddr, uint64_t size) {
-		m_page_manager.ReapplyProtection(vaddr, size);
+		{
+			const ProtCrece::OriginScope pc_origin(ProtCrece::OrigSubida); // (prot-crece)
+			m_page_manager.ReapplyProtection(vaddr, size);
+		}
 		m_cpu_epoch.fetch_add(1, std::memory_order_acq_rel);
 		m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel);
 	}

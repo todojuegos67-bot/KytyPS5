@@ -5,6 +5,7 @@
 #include "lock-watch.h" // (raiz10: the granule locks' waits)
 #include "native/g1-probe.h" // (g1, KYTY_G1_PROBE: the pages GPU work marks no-access)
 #include "local/live-census.h"
+#include "local/prot-crece.h"     // (prot-crece: linea [prot-crece], KYTY_PROT_CRECE=0 la apaga)
 #include "local/proteger-junto.h" // (proteger-junto: KYTY_TECHO=1, contigüidad de las protecciones del hilo de render)
 #include "local/tej-lag.h"       // (tej-lag4: VirtualProtect del hilo de render, A/B, solo KYTY_TECHO=1)
 #include "local/vp-render.h"     // (vp-render: KYTY_VP_RENDER / KYTY_RENDER_IDEAL)
@@ -945,12 +946,17 @@ struct PageManager::Impl {
 			if (Techo::On()) vp_t0 = __rdtsc();
 		}
 		if (Techo::On() && LiveCensus::g_render) ProtegerJunto::Note(vaddr, size, protection); // (proteger-junto)
+		const int64_t pc_t0 = ProtCrece::On() ? ProtCrece::NowNs() : 0; // (prot-crece)
 		if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size,
 		                                                     ToMemoryMode(protection))) {
 			Fatal("address-space protection failed at 0x%016" PRIx64 ", new=0x%08" PRIx32, vaddr,
 			      protection);
 		}
 		if (vp_t0 != 0) VpRender::NoteProtect(__rdtsc() - vp_t0);
+		if (pc_t0 != 0) { // (prot-crece)
+			ProtCrece::g_vp_calls.fetch_add(1, std::memory_order_relaxed);
+			ProtCrece::g_vp_ns.fetch_add(static_cast<uint64_t>(ProtCrece::NowNs() - pc_t0), std::memory_order_relaxed);
+		}
 		if (protection == NO_ACCESS_PROTECTION && GetWatchMode() == WatchMode::Poll) CaptureAfterNoAccess(vaddr, size);
 	}
 
@@ -1581,7 +1587,9 @@ struct PageManager::Impl {
 				chunk_end = chunk_begin;
 			}
 			if (cleared != 0) {
-				Raiz::g_rel_apply_us[applier].fetch_add(ElapsedUs(start), std::memory_order_relaxed);
+				const auto pc_us = ElapsedUs(start);
+				Raiz::g_rel_apply_us[applier].fetch_add(pc_us, std::memory_order_relaxed);
+				if (applier == Raiz::ApplierGuest || applier == Raiz::ApplierFault) ProtCrece::g_fault_us.fetch_add(pc_us, std::memory_order_relaxed); // (prot-crece)
 				AplicarReves::NotaPaginas(true, cleared);
 			}
 			return;
@@ -1601,8 +1609,11 @@ struct PageManager::Impl {
 			}
 			chunk_begin = chunk_end;
 		}
-		if (cleared != 0 && applier < Raiz::ApplierCount)
-			Raiz::g_rel_apply_us[applier].fetch_add(ElapsedUs(start), std::memory_order_relaxed);
+		if (cleared != 0 && applier < Raiz::ApplierCount) {
+			const auto pc_us = ElapsedUs(start);
+			Raiz::g_rel_apply_us[applier].fetch_add(pc_us, std::memory_order_relaxed);
+			if (applier == Raiz::ApplierGuest || applier == Raiz::ApplierFault) ProtCrece::g_fault_us.fetch_add(pc_us, std::memory_order_relaxed); // (prot-crece)
+		}
 		if (applier == Raiz::ApplierGuest || applier == Raiz::ApplierWorker) AplicarReves::NotaPaginas(applier == Raiz::ApplierGuest, cleared); // (aplicar-reves)
 	}
 
@@ -1635,7 +1646,9 @@ struct PageManager::Impl {
 			while (hi < held_end && region->deferred[hi].load(std::memory_order_relaxed) != 0) ++hi;
 			(void)ApplyRegionDeferred(*region, locker, region_base, lo, hi, Raiz::ApplierFault);
 		}
-		Raiz::g_rel_apply_us[Raiz::ApplierFault].fetch_add(ElapsedUs(start), std::memory_order_relaxed);
+		const auto pc_us = ElapsedUs(start);
+		Raiz::g_rel_apply_us[Raiz::ApplierFault].fetch_add(pc_us, std::memory_order_relaxed);
+		ProtCrece::g_fault_us.fetch_add(pc_us, std::memory_order_relaxed); // (prot-crece)
 		return true;
 	}
 
@@ -1753,6 +1766,18 @@ struct PageManager::Impl {
 					    region.listed.load() == 0)
 						g_watch_generation.fetch_add(1);
 					if (update && !track && new_count == 0) region.write_pages.fetch_sub(1, std::memory_order_relaxed);
+				}
+				// (prot-crece) paginas vigiladas: transiciones 0 <-> 1
+				if (update) {
+					auto& gauge = is_read ? ProtCrece::g_access_pages : ProtCrece::g_write_pages;
+					if (track && new_count == 1) gauge.fetch_add(1, std::memory_order_relaxed);
+					else if (!track && new_count == 0) gauge.fetch_sub(1, std::memory_order_relaxed);
+					// (prot-crece) paginas que vigilan 2 o mas objetos a la vez (solapes: objetos viejos y nuevos sobre la
+					// misma memoria reutilizada), transiciones 1 <-> 2 del contador de escritura.
+					if constexpr (!is_read) {
+						if (track && new_count == 2) ProtCrece::g_overlap_pages.fetch_add(1, std::memory_order_relaxed);
+						else if (!track && new_count == 1) ProtCrece::g_overlap_pages.fetch_sub(1, std::memory_order_relaxed);
+					}
 				}
 			}
 			const auto new_perms = PermsOf(region, page_index);
@@ -1891,6 +1916,7 @@ struct PageManager::Impl {
 
 	void ReapplyProtection(uint64_t vaddr, uint64_t size) {
 		const Raiz::OriginScope origin(Raiz::ProtReapply); // (raiz8)
+		ProtCrece::NoteReapply(size); // (prot-crece)
 		const auto begin = PageStart(vaddr);
 		const auto end   = PageEnd(vaddr, size);
 		for (auto chunk_begin = begin; chunk_begin < end;) {
@@ -2381,6 +2407,7 @@ void PageManager::UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
 		            static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size));
 	});
 	m_impl->UpdatePageWatchers<track, false>(vaddr, size);
+	ProtCrece::g_regs_write.fetch_add(track ? 1 : -1, std::memory_order_relaxed); // (prot-crece)
 }
 
 template void PageManager::UpdatePageWatchers<true>(uint64_t, uint64_t);
@@ -2389,6 +2416,7 @@ template void PageManager::UpdatePageWatchers<false>(uint64_t, uint64_t);
 template <bool track>
 void PageManager::UpdateReadWatchers(uint64_t vaddr, uint64_t size) {
 	m_impl->UpdatePageWatchers<track, false, true>(vaddr, size);
+	ProtCrece::g_regs_read.fetch_add(track ? 1 : -1, std::memory_order_relaxed); // (prot-crece)
 }
 
 template void PageManager::UpdateReadWatchers<true>(uint64_t, uint64_t);

@@ -1,3 +1,4 @@
+#include "local/prot-crece.h" // (prot-crece)
 #include "local/veto-carga.h" // (veto-carga) KYTY_VETO_CARGA
 #include "local/faltas-reciclado.h" // (faltas3, KYTY_FALTAS_RECICLADO)
 #include "local/envio3.h"
@@ -742,6 +743,7 @@ void GpuResourceManager::SyncProtectPause() {
 	// went unprotected is invalidated as written (a write made meanwhile is not lost).
 	if (ending) {
 		mapped(reprotect, pieces);
+		const ProtCrece::OriginScope pc_origin(ProtCrece::OrigPausa); // (prot-crece)
 		for (const auto& piece: pieces) m_page_manager.ReapplyProtection(piece.address, piece.size);
 	}
 	mapped(resync, pieces);

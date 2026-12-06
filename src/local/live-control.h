@@ -39,6 +39,7 @@
 #include "f0-measure.h" // (f0)
 #include "live-counters.h"
 #include "tiron1.h" // (tiron1)
+#include "prot-crece.h" // (prot-crece)
 #include "tiron3.h" // (lab1 tiron3, KYTY_TIRON3)
 #include "lane-sync.h"
 #include "live-trace.h"
@@ -745,6 +746,8 @@ inline void Flip() {
 			                                   .count()));
 			std::fflush(stdout);
 		}
+		// (prot-crece) linea [prot-crece] cada 5 s (KYTY_PROT_CRECE=0 la apaga)
+		if (last != std::chrono::steady_clock::time_point {}) ProtCrece::NoteFrame(ms, now);
 		// (tiron1, KYTY_TIRON1=1) The frame by cause, from the SLOW Frame line's sources; a [tiron1] line every 5 s.
 		if (Tiron1::On() && last != std::chrono::steady_clock::time_point {}) {
 			Tiron1::FrameCost cost;

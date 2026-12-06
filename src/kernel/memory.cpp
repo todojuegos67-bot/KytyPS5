@@ -1,3 +1,4 @@
+#include "local/prot-crece.h" // (prot-crece)
 #include "local/espera-giro.h" // (espera-giro)
 #include "local/ab-interruptores.h" // (guardian)
 #include "local/putin-rapido.h" // (putin-rapido: KYTY_PUTIN_RAPIDO, memoryAddressSpace.inc)
@@ -8501,6 +8502,7 @@ int KYTY_SYSV_ABI KernelMprotect(const void* addr, size_t len, int prot) {
 	}
 	// A writable page the GPU tracker watches would stop reporting CPU writes.
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(aligned_addr, aligned_len)) {
+		const ProtCrece::OriginScope pc_origin(ProtCrece::OrigMprotect); // (prot-crece)
 		g_gpu_resources->ReapplyProtection(aligned_addr, aligned_len);
 	}
 	for (const auto& old_range: old_ranges) {
