@@ -73,14 +73,7 @@ struct Hilo {
 	std::atomic<uint64_t> n {0}, us {0};
 };
 inline Hilo g_hilos[32];
-// (tiron-detalle, 06/12) Per frame (flip to flip): waits in 0xa1f290 of all threads, for the spike line in tiron1.h.
-inline std::atomic<uint64_t> g_frame_us {0}, g_frame_n {0}, g_frame_max_us {0};
 inline void NoteThread(const char* name, uint64_t us) noexcept {
-	g_frame_us.fetch_add(us, std::memory_order_relaxed);
-	g_frame_n.fetch_add(1, std::memory_order_relaxed);
-	for (uint64_t m = g_frame_max_us.load(std::memory_order_relaxed);
-	     us > m && !g_frame_max_us.compare_exchange_weak(m, us, std::memory_order_relaxed);) {
-	}
 	uint64_t h = 1469598103934665603ull;
 	for (const char* c = name; *c != 0; ++c) h = (h ^ static_cast<uint8_t>(*c)) * 1099511628211ull;
 	if (h == 0) h = 1;
