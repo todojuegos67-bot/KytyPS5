@@ -24,6 +24,13 @@
 #include <cstdlib>
 #include <string_view>
 
+#if defined(_WIN32)
+namespace Libs::LibKernel { // (muestreo-juego) kernel/pthread.cpp
+void JuegoMuestreoArranca();
+void JuegoMuestreoPico(double frame_ms);
+} // namespace Libs::LibKernel
+#endif
+
 namespace Tiron1 {
 
 inline bool On() {
@@ -110,9 +117,17 @@ inline void NoteFrame(const FrameCost& c, std::chrono::steady_clock::time_point 
 	static std::array<uint64_t, 13>              last {};
 	if (start == std::chrono::steady_clock::time_point {}) start = now;
 	frames++;
+#if defined(_WIN32)
+	Libs::LibKernel::JuegoMuestreoArranca(); // (muestreo-juego) once
+#endif
 	if (c.ms > 25.0) {
 		slow++;
-		causes[Classify(c)]++;
+		const Cause cause = Classify(c);
+		causes[cause]++;
+#if defined(_WIN32)
+		// (muestreo-juego) a spike the game caused (not the render): where the game's MainThread was
+		if (cause == Loading || cause == Other) Libs::LibKernel::JuegoMuestreoPico(c.ms);
+#endif
 	}
 	if (now - start < std::chrono::seconds(5)) return;
 	const std::array<uint64_t, 13> totals {g_stores.load(), g_stores_by_time.load(), g_store_us.load(), g_native_kept.load(),

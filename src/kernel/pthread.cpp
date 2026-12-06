@@ -80,6 +80,8 @@
 #undef pthread_attr_getguardsize
 #endif
 
+#include "native/pass-registry.h" // (muestreo-juego) eboot base
+
 namespace Libs {
 
 namespace LibcInternalExt {
@@ -1320,6 +1322,9 @@ void PthreadInitSelfForMainThread() {
 	UpdateCurrentThreadStackAttr(&g_pthread_self->attr);
 	g_pthread_self->p               = pthread_self();
 	g_pthread_self->name            = "MainThread";
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	JuegoMuestreoGuardaHilo(); // (muestreo-juego) handle of the game's MainThread for the spike sampler
+#endif
 	g_pthread_self->guest.thread_id = ++g_pthread_thread_id;
 	g_pthread_self->unique_id       = Common::Thread::GetThreadIdUnique();
 	g_pthread_self->free            = false;
@@ -3551,6 +3556,88 @@ Pthread KYTY_SYSV_ABI PthreadSelf() {
 Pthread PthreadSelfOrNull() {
 	return g_pthread_self;
 }
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+// (muestreo-juego, 06/12) Which game function the MainThread is in during a spike. A sampler thread suspends the
+// game's MainThread every ~1 ms, reads its RIP and resumes it (~10 us); each sample goes into a ring with its time.
+// At a frame over 25 ms (tiron1.h) the samples of that frame are grouped by function (RIP rounded to 64 bytes) and the
+// most frequent printed as eboot+offset, to read them in Ghidra. KYTY_MUESTREO_JUEGO=0 off.
+namespace {
+HANDLE                g_mj_hilo = nullptr;
+std::atomic<bool>     g_mj_arrancado {false};
+constexpr uint32_t    MjRing = 4096;
+std::atomic<uint64_t> g_mj_pos {0};
+uint64_t              g_mj_rip[MjRing] {};
+int64_t               g_mj_t[MjRing] {};
+bool MjOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MUESTREO_JUEGO");
+		return !(v != nullptr && v[0] == '0');
+	}();
+	return on;
+}
+int64_t MjAhoraUs() {
+	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+} // namespace
+
+void JuegoMuestreoGuardaHilo() {
+	if (!MjOn() || g_mj_hilo != nullptr) return;
+	HANDLE h = nullptr;
+	if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
+	                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0) != 0) {
+		g_mj_hilo = h;
+	}
+}
+
+void JuegoMuestreoArranca() {
+	if (!MjOn() || g_mj_hilo == nullptr || g_mj_arrancado.exchange(true)) return;
+	std::thread([] {
+		for (;;) {
+			Sleep(1);
+			if (SuspendThread(g_mj_hilo) == static_cast<DWORD>(-1)) continue;
+			CONTEXT ctx {};
+			ctx.ContextFlags = CONTEXT_CONTROL;
+			const BOOL ok    = GetThreadContext(g_mj_hilo, &ctx);
+			ResumeThread(g_mj_hilo);
+			if (ok == 0) continue;
+			const uint64_t i  = g_mj_pos.fetch_add(1, std::memory_order_relaxed) % MjRing;
+			g_mj_rip[i]       = ctx.Rip;
+			g_mj_t[i]         = MjAhoraUs();
+		}
+	}).detach();
+}
+
+void JuegoMuestreoPico(double frame_ms) {
+	if (!MjOn() || !g_mj_arrancado.load(std::memory_order_relaxed)) return;
+	const int64_t  desde = MjAhoraUs() - static_cast<int64_t>(frame_ms * 1000.0);
+	const uint64_t fin   = g_mj_pos.load(std::memory_order_relaxed);
+	const uint64_t base  = NativeRender::PassRegistry::EbootBase();
+	struct Cuenta { uint64_t rip; uint32_t n; };
+	Cuenta   top[64] {};
+	uint32_t usados = 0, total = 0, fuera = 0;
+	for (uint64_t k = fin > MjRing ? fin - MjRing : 0; k < fin; ++k) {
+		const uint64_t i = k % MjRing;
+		if (g_mj_t[i] < desde) continue;
+		total++;
+		const uint64_t rip = g_mj_rip[i];
+		if (base == 0 || rip < base || rip >= base + 0x4000000) { fuera++; continue; }
+		const uint64_t clave = (rip - base) & ~uint64_t {63};
+		uint32_t j = 0;
+		while (j < usados && top[j].rip != clave) ++j;
+		if (j == usados) {
+			if (usados == 64) continue;
+			top[usados++] = {clave, 0};
+		}
+		top[j].n++;
+	}
+	std::sort(top, top + usados, [](const Cuenta& a, const Cuenta& b) { return a.n > b.n; });
+	std::printf("[muestreo-juego] pico %.1f ms: MainThread %u muestras (%u fuera del juego: emulador/Windows)", frame_ms, total, fuera);
+	for (uint32_t j = 0; j < usados && j < 6; ++j)
+		std::printf(" | eboot+0x%llx x%u", static_cast<unsigned long long>(top[j].rip), top[j].n);
+	std::printf("\n");
+}
+#endif
 
 const char* PthreadSelfName() {
 	return g_pthread_self != nullptr ? g_pthread_self->name.c_str() : "";
