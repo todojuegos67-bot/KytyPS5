@@ -912,6 +912,7 @@ private:
 					runs++;
 				}
 				FrameNativo::NoteAvoided(m_cpu_addr + start * TRACKER_PAGE_SIZE, runs);
+				ProtMenos::g_avoided.fetch_add(kept.Count(), std::memory_order_relaxed); // (prot-caliente)
 				// (PROT-MENOS7, KYTY_PROT_MENOS_V7=2) The stale check (policy6) on hot pages too: hashed as they become clean.
 				if (::Loader::DemonsSoulsWriteAudit::CheckStaleOn()) {
 					for (const auto [first, last]: kept) {

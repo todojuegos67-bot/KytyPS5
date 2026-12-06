@@ -26,6 +26,7 @@
 // A demoted page still clean is write-protected again (normal watch) and the write watch read once more after that,
 // so a write landing in between makes it dirty as a fault would.
 #include "local/frame-nativo.h"
+#include "local/prot-crece.h" // (prot-caliente: VirtualProtect de todos los hilos para la linea [prot-caliente])
 
 #include <atomic>
 #include <chrono>
@@ -48,7 +49,7 @@ namespace ProtMenos {
 
 constexpr uint64_t kWindowMs    = 500;
 constexpr uint64_t kDemoteMs    = 2000;
-constexpr int64_t  kMaxHotPages = 16384; // 64 MiB re-uploaded at most, when every hot page is used
+constexpr int64_t  kMaxHotPages = 32768; // (prot-caliente: 16384 -> 32768, 128 MiB; solo se resube lo que el write watch dice escrito)
 constexpr size_t   kMaxRegions  = 1u << 16u;
 
 [[nodiscard]] inline bool On() noexcept {
@@ -58,7 +59,17 @@ constexpr size_t   kMaxRegions  = 1u << 16u;
 		const char* v = std::getenv("KYTY_PROT_MENOS");
 		if (v != nullptr && v[0] == '0') return false;
 		if (v != nullptr && v[0] == '1') return true;
-		return false; // (11-24: apagado por defecto; con el va lento en Boletaria)
+		// (prot-caliente, 12-06) Encendido por defecto con memoria nativa (KYTY_PROT_CALIENTE=0 lo apaga). Log
+		// 20261206-223116-265, linea [prot-crece]: todo el reapply viene de la re-proteccion tras subir (subida_epoca,
+		// 25K llamadas/s, 100K paginas/s) y VirtualProtect de todos los hilos sube a 108K/s y 520-640 ms/s, con paginas
+		// vigiladas planas (~900K): ping-pong fallo -> liberar -> subir -> re-proteger de las paginas que el juego
+		// escribe cada fotograma. Las paginas calientes (2 fallos de escritura en 500 ms) ya no se re-protegen; antes de
+		// cada uso se lee su write watch (MEM_WRITE_WATCH de la memoria nativa) y solo lo escrito se sube (V7 + V8: por
+		// rango, en todos los hilos y BDA, relectura dentro del mismo envio). Sin memoria nativa sigue apagado (el modo
+		// viejo resubia todo: 480 MB/frame, log 063947).
+		const char* c = std::getenv("KYTY_PROT_CALIENTE");
+		if (c != nullptr && c[0] == '0') return false;
+		return ::Libs::LibKernel::Memory::NativeMemoryEnabled();
 	}();
 	return on;
 }
@@ -100,7 +111,8 @@ constexpr uint64_t kCallUs  = 1; // (3.5 ms / 3,254 GetWriteWatch per frame, log
 [[nodiscard]] inline bool V7() noexcept {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_PROT_MENOS_V7");
-		const bool  y = On() && v != nullptr && (v[0] == '1' || v[0] == '2'); // (=2: + stale check)
+		// (prot-caliente) Por defecto V7 encendido (=0 vuelve al modo PROT-MENOS6). =2: + comprobacion de datos viejos.
+		const bool  y = On() && !(v != nullptr && v[0] == '0');
 		if (On()) {
 			std::printf("[prot-menos] KYTY_PROT_MENOS_V7=%d: %s\n", y ? 1 : 0,
 			            y ? "lectura perezosa por rango, en todos los hilos y BDA; barrido completo 1 por frame; calientes por beneficio"
@@ -118,6 +130,7 @@ inline std::atomic<uint64_t> g_other_thread {0}; // (V7) lazy HotSteps done off 
 inline std::atomic<uint64_t> g_recheck {0};     // (PROT-MENOS8) write-watch re-reads of a query's clean hot pages
 inline std::atomic<uint64_t> g_recheck_hit {0}; // (PROT-MENOS8) pages they found written (missed before: stale)
 inline std::atomic<uint64_t> g_nopromo {0};     // (PROT-MENOS8) promotions refused: page demoted < 10-20 s ago
+inline std::atomic<uint64_t> g_avoided {0};     // (prot-caliente) paginas calientes que quedaron limpias SIN re-proteger
 
 [[nodiscard]] inline uint64_t NowMs() noexcept {
 	return static_cast<uint64_t>(
@@ -270,6 +283,25 @@ inline void Report() noexcept {
 	            pf(cur.lazy_ns, last.lazy_ns) / 1000.0, LazyOn() ? 1 : 0, V7() ? 1 : 0, pf(cur.skip, last.skip),
 	            pf(cur.other, last.other), pf(cur.bda, last.bda), static_cast<unsigned long long>(cur.banned - last.banned), pf(cur.recheck, last.recheck),
 	            static_cast<unsigned long long>(cur.rhit - last.rhit), static_cast<unsigned long long>(cur.nopromo - last.nopromo));
+	{ // (prot-caliente) resumen: lo que corta el ping-pong de proteccion
+		static uint64_t lvp = 0, lvp_ns = 0, lav = 0;
+		const uint64_t  vp = ProtCrece::g_vp_calls.load(std::memory_order_relaxed), vp_ns = ProtCrece::g_vp_ns.load(std::memory_order_relaxed);
+		const uint64_t  av = g_avoided.load(std::memory_order_relaxed);
+		std::printf("[prot-caliente] %.1f s: paginas calientes sin vigilancia %lld (tope %lld, rechazadas %llu), re-protecciones evitadas "
+		            "%.0f pag/s, VirtualProtect todos los hilos %.0f/s %.2f ms/s, subido por contenido (write watch) %.2f MB/s, "
+		            "promovidas %.0f/s, vueltas a vigilar %.0f/s (re-promociones bloqueadas %llu), coste lectura write watch %.0f us/frame\n",
+		            secs, static_cast<long long>(g_hot_pages.load(std::memory_order_relaxed)), static_cast<long long>(kMaxHotPages),
+		            static_cast<unsigned long long>(g_refused.load(std::memory_order_relaxed)),
+		            static_cast<double>(av - lav) / secs, static_cast<double>(vp - lvp) / secs,
+		            static_cast<double>(vp_ns - lvp_ns) / 1e6 / secs,
+		            static_cast<double>(cur.pages - last.pages) * 4096.0 / (1024.0 * 1024.0) / secs,
+		            static_cast<double>(cur.promoted - last.promoted) / secs, static_cast<double>(cur.demoted - last.demoted) / secs,
+		            static_cast<unsigned long long>(cur.nopromo - last.nopromo),
+		            pf(cur.redirty_us, last.redirty_us) + pf(cur.lazy_ns, last.lazy_ns) / 1000.0);
+		lvp = vp;
+		lvp_ns = vp_ns;
+		lav = av;
+	}
 	if (const char* v = std::getenv("KYTY_PROT_MENOS_V7"); v != nullptr && v[0] == '2')
 		std::printf("[prot-menos] COMPROBACION (V7=2): usos con datos viejos %llu desde el arranque (paginas sin vigilancia y "
 		            "calientes, muestreo 1/64; tiene que ser 0)\n",
