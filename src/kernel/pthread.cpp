@@ -3568,6 +3568,7 @@ constexpr uint32_t    MjRing = 4096;
 std::atomic<uint64_t> g_mj_pos {0};
 std::atomic<uint64_t> g_mj_eboot {0}; // set by the loader (JuegoMuestreoEboot)
 uint64_t              g_mj_rip[MjRing] {};
+uint64_t              g_mj_emu[MjRing] {}; // first frame inside the emulator exe (unwound), 0 if none
 int64_t               g_mj_t[MjRing] {};
 bool MjOn() {
 	static const bool on = [] {
@@ -3605,12 +3606,36 @@ void JuegoMuestreoArranca() {
 			Sleep(1);
 			if (SuspendThread(g_mj_hilo) == static_cast<DWORD>(-1)) continue;
 			CONTEXT ctx {};
-			ctx.ContextFlags = CONTEXT_CONTROL;
+			ctx.ContextFlags = CONTEXT_FULL;
 			const BOOL ok    = GetThreadContext(g_mj_hilo, &ctx);
+			// (muestreo-juego) walk up from the system wait to the first emulator frame: which emulator function waits
+			uint64_t emu = 0;
+			if (ok != 0) {
+				static const uint64_t eb0 = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+				static const uint64_t ee0 = [] {
+					const auto* m = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+					const auto* d = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
+					return reinterpret_cast<uint64_t>(m) +
+					       reinterpret_cast<const IMAGE_NT_HEADERS*>(m + d->e_lfanew)->OptionalHeader.SizeOfImage;
+				}();
+				CONTEXT c = ctx;
+				for (int f = 0; f < 24 && c.Rip != 0; ++f) {
+					if (c.Rip >= eb0 && c.Rip < ee0) {
+						if (f > 0) { emu = c.Rip; break; }
+					}
+					DWORD64 image = 0;
+					auto*   fe    = RtlLookupFunctionEntry(c.Rip, &image, nullptr);
+					if (fe == nullptr) break; // guest code or leaf: stop
+					void*   hd = nullptr;
+					DWORD64 ef = 0;
+					RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, fe, &c, &hd, &ef, nullptr);
+				}
+			}
 			ResumeThread(g_mj_hilo);
 			if (ok == 0) continue;
 			const uint64_t i  = g_mj_pos.fetch_add(1, std::memory_order_relaxed) % MjRing;
 			g_mj_rip[i]       = ctx.Rip;
+			g_mj_emu[i]       = emu;
 			g_mj_t[i]         = MjAhoraUs();
 		}
 	}).detach();
@@ -3637,7 +3662,7 @@ void JuegoMuestreoPico(double frame_ms) {
 		const uint64_t i = k % MjRing;
 		if (g_mj_t[i] < desde) continue;
 		total++;
-		const uint64_t rip = g_mj_rip[i];
+		const uint64_t rip = g_mj_emu[i] != 0 ? g_mj_emu[i] : g_mj_rip[i]; // (unwound) the emulator function that waits
 		uint64_t clave = 0;
 		if (rip >= exe_base && rip < exe_end) { emu++; clave = (uint64_t {1} << 63u) | ((rip - exe_base) & ~uint64_t {63}); }
 		else if (eb != 0 && rip >= eb && rip < eb + 0x4000000) { juego++; clave = (uint64_t {1} << 62u) | ((rip - eb) & ~uint64_t {63}); }
