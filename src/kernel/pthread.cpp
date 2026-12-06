@@ -3618,10 +3618,13 @@ void JuegoMuestreoArranca() {
 					return reinterpret_cast<uint64_t>(m) +
 					       reinterpret_cast<const IMAGE_NT_HEADERS*>(m + d->e_lfanew)->OptionalHeader.SizeOfImage;
 				}();
-				CONTEXT c = ctx;
-				for (int f = 0; f < 24 && c.Rip != 0; ++f) {
+				CONTEXT c     = ctx;
+				int     n_exe = 0;
+				for (int f = 0; f < 32 && c.Rip != 0; ++f) {
+					// the 3rd emulator frame: past the generic CondVar/Mutex wrappers, at the HLE call that waits
 					if (c.Rip >= eb0 && c.Rip < ee0) {
-						if (f > 0) { emu = c.Rip; break; }
+						emu = c.Rip;
+						if (++n_exe == 3) break;
 					}
 					DWORD64 image = 0;
 					auto*   fe    = RtlLookupFunctionEntry(c.Rip, &image, nullptr);
