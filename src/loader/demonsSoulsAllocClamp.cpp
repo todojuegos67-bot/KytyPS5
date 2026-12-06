@@ -21,6 +21,7 @@
 //      start-up's shape around it: a GetDirectMemorySize call in the 0x400 bytes before, and in the 0x1800 bytes after
 //      exactly 3 AllocateDirect and 2 MapDirect calls in the order Allocate, Map, Allocate, Map, Allocate.
 // Anything else: nothing is changed and the reason is printed.
+#include "kernel/pthread.h" // (muestreo-juego) JuegoMuestreoEboot
 #include "loader/demonsSoulsAllocClamp.h"
 
 #include "common/guardedCopy.h"
@@ -225,6 +226,9 @@ void Install(Program* program) {
 	if (program == nullptr || !Libs::Graphics::DemonsSouls::IsSupportedGame() || program->file_name.filename() != "eboot.bin")
 		return;
 	const auto base     = program->base_vaddr;
+#if defined(_WIN32)
+	Libs::LibKernel::JuegoMuestreoEboot(base); // (muestreo-juego)
+#endif
 	const auto segments = Segments(*program);
 	const auto found    = Scan(segments);
 

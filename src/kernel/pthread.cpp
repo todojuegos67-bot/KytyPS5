@@ -80,7 +80,6 @@
 #undef pthread_attr_getguardsize
 #endif
 
-#include "native/pass-registry.h" // (muestreo-juego) eboot base
 
 namespace Libs {
 
@@ -3567,6 +3566,7 @@ HANDLE                g_mj_hilo = nullptr;
 std::atomic<bool>     g_mj_arrancado {false};
 constexpr uint32_t    MjRing = 4096;
 std::atomic<uint64_t> g_mj_pos {0};
+std::atomic<uint64_t> g_mj_eboot {0}; // set by the loader (JuegoMuestreoEboot)
 uint64_t              g_mj_rip[MjRing] {};
 int64_t               g_mj_t[MjRing] {};
 bool MjOn() {
@@ -3580,6 +3580,10 @@ int64_t MjAhoraUs() {
 	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 } // namespace
+
+void JuegoMuestreoEboot(uint64_t base) {
+	g_mj_eboot.store(base, std::memory_order_relaxed);
+}
 
 void JuegoMuestreoGuardaHilo() {
 	if (!MjOn() || g_mj_hilo != nullptr) return;
@@ -3612,29 +3616,45 @@ void JuegoMuestreoPico(double frame_ms) {
 	if (!MjOn() || !g_mj_arrancado.load(std::memory_order_relaxed)) return;
 	const int64_t  desde = MjAhoraUs() - static_cast<int64_t>(frame_ms * 1000.0);
 	const uint64_t fin   = g_mj_pos.load(std::memory_order_relaxed);
-	const uint64_t base  = NativeRender::PassRegistry::EbootBase();
-	struct Cuenta { uint64_t rip; uint32_t n; };
-	Cuenta   top[64] {};
-	uint32_t usados = 0, total = 0, fuera = 0;
+	const uint64_t eb    = g_mj_eboot.load(std::memory_order_relaxed);
+	static uint64_t exe_base = 0, exe_end = 0;
+	if (exe_base == 0) {
+		const auto* m   = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+		const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
+		const auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS*>(m + dos->e_lfanew);
+		exe_base        = reinterpret_cast<uint64_t>(m);
+		exe_end         = exe_base + nt->OptionalHeader.SizeOfImage;
+	}
+	// key: bit 63 = emulator exe, else game (eboot offset) or other (raw)
+	struct Cuenta { uint64_t clave; uint32_t n; };
+	Cuenta   top[96] {};
+	uint32_t usados = 0, total = 0, juego = 0, emu = 0;
 	for (uint64_t k = fin > MjRing ? fin - MjRing : 0; k < fin; ++k) {
 		const uint64_t i = k % MjRing;
 		if (g_mj_t[i] < desde) continue;
 		total++;
 		const uint64_t rip = g_mj_rip[i];
-		if (base == 0 || rip < base || rip >= base + 0x4000000) { fuera++; continue; }
-		const uint64_t clave = (rip - base) & ~uint64_t {63};
+		uint64_t clave = 0;
+		if (rip >= exe_base && rip < exe_end) { emu++; clave = (uint64_t {1} << 63u) | ((rip - exe_base) & ~uint64_t {63}); }
+		else if (eb != 0 && rip >= eb && rip < eb + 0x4000000) { juego++; clave = (uint64_t {1} << 62u) | ((rip - eb) & ~uint64_t {63}); }
+		else clave = rip & ~uint64_t {63};
 		uint32_t j = 0;
-		while (j < usados && top[j].rip != clave) ++j;
+		while (j < usados && top[j].clave != clave) ++j;
 		if (j == usados) {
-			if (usados == 64) continue;
+			if (usados == 96) continue;
 			top[usados++] = {clave, 0};
 		}
 		top[j].n++;
 	}
 	std::sort(top, top + usados, [](const Cuenta& a, const Cuenta& b) { return a.n > b.n; });
-	std::printf("[muestreo-juego] pico %.1f ms: MainThread %u muestras (%u fuera del juego: emulador/Windows)", frame_ms, total, fuera);
-	for (uint32_t j = 0; j < usados && j < 6; ++j)
-		std::printf(" | eboot+0x%llx x%u", static_cast<unsigned long long>(top[j].rip), top[j].n);
+	std::printf("[muestreo-juego] pico %.1f ms: MainThread %u muestras (juego %u, emulador %u, otros %u)", frame_ms, total, juego, emu,
+	            total - juego - emu);
+	for (uint32_t j = 0; j < usados && j < 6; ++j) {
+		const uint64_t c = top[j].clave;
+		if ((c >> 63u) != 0) std::printf(" | exe+0x%llx x%u", static_cast<unsigned long long>(c & ~(uint64_t {1} << 63u)), top[j].n);
+		else if ((c >> 62u) != 0) std::printf(" | eboot+0x%llx x%u", static_cast<unsigned long long>(c & ~(uint64_t {1} << 62u)), top[j].n);
+		else std::printf(" | 0x%llx x%u", static_cast<unsigned long long>(c), top[j].n);
+	}
 	std::printf("\n");
 }
 #endif
