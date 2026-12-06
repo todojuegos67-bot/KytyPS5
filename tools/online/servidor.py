@@ -180,8 +180,11 @@ def c_getTimeMessage(p, h):
 
 
 def c_getQWCData(p, h):
-    # data es una lista de 7 objetos {wb, lr} (@0x672e40). Sin datos de tendencia global: neutro.
-    return [{"wb": 0, "lr": 0} for _ in range(7)]
+    # data es una lista de 7 objetos {wb, lr} (@0x672e40). (modos-aislados1) Lista vacia: el juego conserva la
+    # tendencia de la partida, igual que sin conexion (con 7 neutros, Satsuki la Negra salia en 4-1 solo online).
+    if os.environ.get("KYTY_ONLINE_QWC") == "1":
+        return [{"wb": 0, "lr": 0} for _ in range(7)]
+    return []
 
 
 def c_addBloodMessage(p, h):

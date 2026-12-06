@@ -185,6 +185,20 @@ void OnBotDead(const std::string& name) {
 }
 
 void Tick() {
+	{ // (modos-aislados1) back at the title (no map for 20 s) with the run still on: it ends here, so the edits / hooks
+	  // (PvpBots::g_run: MSB part, map scripts, damage scale) never reach the normal game loaded next.
+		static auto    map_seen = std::chrono::steady_clock::now();
+		const uint32_t mp       = BossRush::MapUid();
+		if (mp != 0 && mp != 0xFFFFFFFFu) map_seen = std::chrono::steady_clock::now();
+		if ((g_active.load() || PvpBots::g_run.load()) && !g_travel.load() && std::chrono::steady_clock::now() - map_seen > std::chrono::seconds(20)) {
+			std::lock_guard lock(m);
+			g_active = false, g_next = false, g_confirm = false, g_end_pending = false, PvpBots::g_run = false, PvpBots::g_target = -1;
+			Loader::DemonsSoulsInmortal::SetBotScale(0, 1.0f);
+			std::printf("[modos-aislados] cadena de bots cerrada: 20 s sin mapa (vuelta al titulo); nada del modo sigue activo en la partida normal\n");
+			std::fflush(stdout);
+			Tendencia::Devolver("Bot aleatorio");
+		}
+	}
 	{
 		std::string dn;
 		bool        d = false;

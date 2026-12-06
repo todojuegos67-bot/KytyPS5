@@ -487,9 +487,21 @@ struct Server {
 		if (cmd == "initializeMultiplay" || cmd == "initializeCharacter") return J::Obj();
 		if (cmd == "getMultiplayGrade") { J d = J::Obj(); d.Set("multiPlayCount", J::Int(0)); return d; }
 		if (cmd == "getTimeMessage") { J d = J::Obj(); d.Set("timeMessages", J::Arr()); d.Set("timeMessageIds", J::Arr()); return d; }
-		if (cmd == "getQWCData") { // data: a list of 7 {wb, lr} (@0x672e40); no global tendency kept: neutral
+		if (cmd == "getQWCData") { // data: a list of 7 {wb, lr} (@0x672e40)
+			// (modos-aislados1) The user's report: Satsuki la Negra (4-1, entity 420, lua: shown only if IsSuccessQWC(30120)
+			// and event 711 off) appears ONLY when playing online, never offline. The only online input to that test is
+			// this reply: the game takes it as the server's (global) world tendency (QWC object *(GDM+0x48): "Global QWC
+			// value", "Server QWC applicable rate" +0x110, "Server QWC has been applied?" +0x115; dumpC.c ~514850-515230)
+			// and the seven {wb:0, lr:0} we sent were applied over the player's own tendency (log 20261206-214729-777:
+			// every world exactly 0.0 right after the login's /dsgame/qwc). Now no server tendency is given (empty list):
+			// the game keeps the player's own, the same as offline. KYTY_ONLINE_QWC=1: the old neutral list.
+			static const bool old_qwc = [] { const char* v = std::getenv("KYTY_ONLINE_QWC"); return v != nullptr && v[0] == '1'; }();
 			J d = J::Arr();
-			for (int k = 0; k < 7; k++) { J w = J::Obj(); w.Set("wb", J::Int(0)); w.Set("lr", J::Int(0)); d.Push(w); }
+			if (old_qwc)
+				for (int k = 0; k < 7; k++) { J w = J::Obj(); w.Set("wb", J::Int(0)); w.Set("lr", J::Int(0)); d.Push(w); }
+			std::printf("[modos-aislados] getQWCData: %s\n", old_qwc ? "tendencia del servidor neutra (KYTY_ONLINE_QWC=1, como antes)"
+			                                                              : "sin tendencia del servidor: el juego conserva la de tu partida, igual que sin conexion");
+			std::fflush(stdout);
 			return d;
 		}
 		if (cmd == "addBloodMessage") {

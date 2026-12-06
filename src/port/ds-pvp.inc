@@ -83,6 +83,28 @@ void Devolver(const char* modo) {
 void Tick() {
 	if (!On()) return;
 	std::lock_guard lock(g_tm);
+	{ // (modos-aislados1) on each arrival at 4-1 (m03_01, MapUid 0x03010000): what decides Satsuki la Negra there
+		static uint32_t seen = 0;
+		static auto     since = std::chrono::steady_clock::now();
+		const uint32_t  mp    = BossRush::MapUid();
+		if (mp != seen) seen = mp, since = std::chrono::steady_clock::now();
+		static uint32_t told = 0;
+		if (mp == 0x03010000u && told != mp && std::chrono::steady_clock::now() - since > std::chrono::seconds(5)) {
+			told = mp;
+			const uint64_t o = Obj(), bits = BossRush::Rd64(RandoTrofeos::kFlagsPtr);
+			float    w3 = 0, gl = 0;
+			uint8_t  b = 0, applied = 0;
+			const bool okw = o != 0 && Libs::LibKernel::Memory::NativeGuardedRead(&w3, reinterpret_cast<const void*>(o + 0x10 + 3 * 8), 4) &&
+			                 Libs::LibKernel::Memory::NativeGuardedRead(&gl, reinterpret_cast<const void*>(o + 0x110), 4) &&
+			                 Libs::LibKernel::Memory::NativeGuardedRead(&applied, reinterpret_cast<const void*>(o + 0x115), 1);
+			const bool okf = bits >= 0x10000 && Libs::LibKernel::Memory::NativeGuardedRead(&b, reinterpret_cast<const void*>(bits + (711u >> 3u)), 1);
+			std::printf("[modos-aislados] 4-1: tendencia del mundo 3 %s%.1f, servidor aplicado %d (tasa %.3f), bandera 711 %d; cadena %s, bots del modo %s, online %d\n",
+			            okw ? "" : "(sin leer) ", w3, applied, gl, okf ? (b >> (711u & 7u)) & 1 : -1, Cadena::g_active.load() ? "ACTIVA" : "no",
+			            PvpBots::g_run.load() ? "ACTIVOS" : "no", Invocar::g_net_state.load());
+			std::fflush(stdout);
+		}
+		if (mp != 0x03010000u) told = 0;
+	}
 	if (!g_have) return;
 	const auto     now = std::chrono::steady_clock::now();
 	const uint32_t map = BossRush::MapUid();
