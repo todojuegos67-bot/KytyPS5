@@ -20,6 +20,7 @@ LIB_NAME("libkernel", "libkernel");
 
 class KernelEventFlagPrivate {
 public:
+	static inline thread_local uint64_t t_ret = 0; // (espera-larga) the game's call site of sceKernelWaitEventFlag
 	enum class Result { Ok, AlreadyWaiting, TimedOut, Canceled, Deleted };
 
 	enum class ClearMode { None, All, Bits };
@@ -175,11 +176,18 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 	update_timeout();
 	// (espera-larga, 06/12) A spike's MainThread sits here (log 20261206-045504-238: 96% of its samples in the
 	// kernel wait under KernelEventFlagPrivate::Wait). Which flag, how long, and which thread finally set it.
-	if (const double ms = t.GetTimeS() * 1000.0; ms > 20.0) {
+	if (const double ms = t.GetTimeS() * 1000.0; ms > 8.0) {
 		const char* who = Libs::LibKernel::PthreadSelfName();
 		if (who != nullptr && std::strcmp(who, "MainThread") == 0) {
-			std::printf("[espera-larga] MainThread %.1f ms en el event flag '%s' (bits 0x%llx), lo puso el hilo '%s'\n", ms,
-			            m_name.c_str(), static_cast<unsigned long long>(bits), m_last_setter);
+#if defined(_WIN32)
+			const uint64_t eb = Libs::LibKernel::JuegoMuestreoEbootBase();
+#else
+			const uint64_t eb = 0;
+#endif
+			std::printf("[espera-larga] MainThread %.1f ms en el event flag '%s' (bits 0x%llx), lo puso el hilo '%s', llamada del "
+			            "juego en eboot+0x%llx\n",
+			            ms, m_name.c_str(), static_cast<unsigned long long>(bits), m_last_setter,
+			            static_cast<unsigned long long>(eb != 0 && t_ret > eb ? t_ret - eb : t_ret));
 		}
 	}
 
@@ -313,6 +321,7 @@ int KYTY_SYSV_ABI KernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
 		return KERNEL_ERROR_EINVAL;
 	}
 
+	KernelEventFlagPrivate::t_ret = reinterpret_cast<uint64_t>(KYTY_F0_RET()); // (espera-larga)
 	const auto mode   = DecodeEventFlagWaitMode(wait_mode);
 	auto       result = ef->Wait(bit_pattern, mode.wait, mode.clear, result_pat, timeout);
 

@@ -3581,6 +3581,10 @@ int64_t MjAhoraUs() {
 }
 } // namespace
 
+uint64_t JuegoMuestreoEbootBase() {
+	return g_mj_eboot.load(std::memory_order_relaxed);
+}
+
 void JuegoMuestreoEboot(uint64_t base) {
 	g_mj_eboot.store(base, std::memory_order_relaxed);
 }

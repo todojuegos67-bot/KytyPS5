@@ -93,6 +93,7 @@ Pthread KYTY_SYSV_ABI PthreadSelf();
 Pthread               PthreadSelfOrNull();
 const char*           PthreadSelfName();
 void                  JuegoMuestreoEboot(uint64_t base);
+uint64_t              JuegoMuestreoEbootBase();
 void                  JuegoMuestreoGuardaHilo();       // (muestreo-juego) Windows only
 void                  JuegoMuestreoArranca();
 void                  JuegoMuestreoPico(double frame_ms); // (cpu-hilos) the guest thread's name, "" if none
