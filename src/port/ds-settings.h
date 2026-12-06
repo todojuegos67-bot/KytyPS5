@@ -392,6 +392,10 @@ bool FixedFg(const Settings& settings);
 // online cannot be turned on and a launch from this process starts offline (BuildLaunch / ds-main).
 void MarkCheatsUsed(const char* what);
 bool CheatsUsed();
+// (trucos-online) KYTY_TRUCOS_ONLINE=1 (off by default): cheats do not turn the online off; online with cheats plays
+// _SaveData-trucos. CheatsBlockOnline: CheatsUsed() unless that switch is on (the old behaviour without it).
+bool CheatsOnlineAllowed();
+bool CheatsBlockOnline();
 // (trucos-partida) Two saves: the clean one (_SaveData, the online mode always plays it) and the cheats' one
 // (_SaveData-trucos, offline only). SelectSaveAtStart (ds-main, before the game mounts a save): online or the randomizer
 // -> clean; offline -> the cheats' one when port-partida.ini says so and it exists. RequestCheatSave (before every cheat

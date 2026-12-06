@@ -1803,7 +1803,7 @@ int main(int argc, char* argv[]) {
 	}
 	// (online-def) Which online server answers, found in the background from now on (the launch and the account box at
 	// JUGAR take the answer without waiting).
-	if (settings.multiplayer && !Port::CheatsUsed()) Port::Online::PrefetchServer();
+	if (settings.multiplayer && !Port::CheatsBlockOnline()) Port::Online::PrefetchServer();
 	// (10-27b) The menus' language: settings.ini's idioma_menu, else (a first start) the Windows UI language; the
 	// game's follows it until chosen.
 	// (ds-pc-port9) An empty idioma_interfaz: Windows' UI language (GetUserDefaultUILanguage) at every start, not stored.
@@ -1862,7 +1862,7 @@ int main(int argc, char* argv[]) {
 	                    (param.title_id.empty() ? std::string() : "  " + version);
 	runtime.launched   = settings;
 	// (rando-online) the randomizer plays online too, in its own sala (ds-settings BuildLaunch); cheats stay off (CheatsBlocked)
-	if (Port::CheatsUsed()) runtime.launched.multiplayer = false; // (trucos-online) launched offline: cheats were used
+	if (Port::CheatsBlockOnline()) runtime.launched.multiplayer = false; // (trucos-online) launched offline: cheats were used
 	runtime.notes      = plan.notes;
 	runtime.pc         = pc;
 	runtime.exe_path   = g_exe;
@@ -2125,7 +2125,11 @@ int main(int argc, char* argv[]) {
 	Port::BossRushFiles::RecoverAtStart(root);
 	// (trucos-partida) Which save this start plays, before the game mounts any: online (or the randomizer) always the clean
 	// _SaveData; offline the cheats' _SaveData-trucos when the player has one in use (port-partida.ini).
-	Port::SelectSaveAtStart(settings.multiplayer && !Port::CheatsUsed(), settings.randomizer); // (rando-partida) randomizer: _SaveData-randomizer
+	if (Port::CheatsOnlineAllowed()) {
+		std::printf("[trucos-online] ENCENDIDO: trucos permitidos en online, partida _SaveData-trucos\n");
+		std::fflush(stdout);
+	}
+	Port::SelectSaveAtStart(settings.multiplayer && !Port::CheatsBlockOnline(), settings.randomizer); // (rando-partida) randomizer: _SaveData-randomizer
 	if (settings.backup_saves) BackupSaves(root);
 	// (ds-pc-port41) Metricas is drawn in the game now (ds-menu.cpp MetricsPanel: metricas.ps1's rows, top-centre); the
 	// separate metricas.ps1 window only with KYTY_PORT_METRICS_WINDOW=1.
@@ -2160,7 +2164,7 @@ int main(int argc, char* argv[]) {
 	// (online5) Multijugador on with the server on this PC (127.0.0.1): its server is up before the game asks (started
 	// in the background if it does not answer; it stays on after the game closes).
 	// (trucos-online) Cheats used in this process: offline, no server started (BuildLaunch left KYTY_ONLINE out too).
-	if (settings.multiplayer && Port::CheatsUsed()) {
+	if (settings.multiplayer && Port::CheatsBlockOnline()) {
 		std::printf("[port] online: desactivado porque hay trucos activos\n");
 		std::fflush(stdout);
 	} else if (settings.multiplayer) {

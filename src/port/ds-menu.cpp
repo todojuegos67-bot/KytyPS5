@@ -140,7 +140,7 @@ namespace Cheats { bool AnySwitchOn(); }
 inline bool CheatsInUse() { return Port::CheatsUsed() || Cheats::AnySwitchOn(); }
 // The live online switch blocks cheats only when online is really in use (saved on and not refused for cheats); the
 // launch mode (g_rt.launched.multiplayer, false when the launch was refused) blocks them for the whole session.
-inline bool CheatsBlocked() { return g_saved.no_cheats || g_rt.launched.randomizer || g_rt.launched.multiplayer || (g_saved.multiplayer && !CheatsInUse()); } // (rando1: the randomizer too)
+inline bool CheatsBlocked() { return g_saved.no_cheats || g_rt.launched.randomizer || (!Port::CheatsOnlineAllowed() && (g_rt.launched.multiplayer || (g_saved.multiplayer && !CheatsInUse()))); } // (rando1: the randomizer too)
 
 // (ds-pc-port13) Preparar shaders: all CPU threads or relaxed (asked the first time, then settings.ini's
 // precompilar_hilos; Opciones > Sistema changes it), then the precompile.

@@ -1149,6 +1149,14 @@ void MarkCheatsUsed(const char* what) {
 	}
 }
 bool CheatsUsed() { return g_cheats_used.load(); }
+bool CheatsOnlineAllowed() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_TRUCOS_ONLINE");
+		return v != nullptr && std::string(v) == "1";
+	}();
+	return on;
+}
+bool CheatsBlockOnline() { return CheatsUsed() && !CheatsOnlineAllowed(); }
 
 // (trucos-partida) ds-settings.h
 namespace {
@@ -1185,8 +1193,8 @@ void SelectSaveAtStart(bool online, bool rando) {
 		g_cheat_save = 0;
 		return;
 	}
-	const bool want = !online && CheatSaveOffline();
-	if (online) std::printf("[trucos] partida: online: siempre la limpia (_SaveData); nada de _SaveData-trucos\n");
+	const bool want = online ? CheatsOnlineAllowed() : CheatSaveOffline(); // (trucos-online) switch on: online plays _SaveData-trucos
+	if (online && !CheatsOnlineAllowed()) std::printf("[trucos] partida: online: siempre la limpia (_SaveData); nada de _SaveData-trucos\n");
 	g_cheat_save = Libs::SaveData::UseCheatSaveAtStart(want) ? 2 : 0;
 }
 bool RequestCheatSave() {
@@ -1807,7 +1815,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (online5) [Multijugador]: the online switches (libs/network.cpp, libs/libNet.cpp, loader/gameArgs.cpp). Our server:
 	// TCP 31415 (game server + WebAPI), TCP 31413 (accounts), UDP 3758 (P2P relay). Off: offline as before.
 	// (trucos-online) Cheats used in this process: the launch is offline (no KYTY_ONLINE / server switches).
-	if (s.multiplayer && CheatsUsed()) {
+	if (s.multiplayer && CheatsBlockOnline()) {
 		std::printf("[port] online: desactivado porque hay trucos activos\n");
 		std::fflush(stdout);
 	} else if (s.multiplayer) { // (rando-online) also with the randomizer: its own "sala" (below), never mixed with others
@@ -1834,7 +1842,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// PC's own load counter) differs between players (a phantom loads the host's world at another count), and nothing
 		// shared counts loads without touching the server: online it is off (one mix per seed, the same on every PC).
 		// KYTY_DS_SALA: the key that keeps this configuration apart on the server (libs/network.cpp).
-		if (s.multiplayer && !CheatsUsed()) {
+		if (s.multiplayer && !CheatsBlockOnline()) {
 			char key[16];
 			std::snprintf(key, sizeof(key), "%08X", RandoSalaKey(static_cast<int>(seed), s.randomizer_difficulty, s.randomizer_cross));
 			env.Set("KYTY_DS_RANDOMIZER_ROTAR", "0");
