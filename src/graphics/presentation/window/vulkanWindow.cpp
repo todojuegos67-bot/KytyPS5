@@ -890,6 +890,7 @@ static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const V
 	std::array<vk::DeviceQueueCreateInfo, 3> queue_create_infos {queue_create_info, queue_create_info, queue_create_info};
 	uint32_t                                 queue_create_count = 1;
 	graphics.readback_family                                    = static_cast<uint32_t>(-1);
+	graphics.readback_free_created                              = false;
 #if defined(_WIN32)
 	// A second graphics-family queue for presents (GraphicContext::present_queue).
 	{
@@ -929,6 +930,11 @@ static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const V
 				queue_create_infos[1].queueFamilyIndex           = family;
 				queue_create_count                               = 2;
 				LOGF("\treadback queue family %u\n", family);
+				const char* libre = std::getenv("KYTY_RB_LIBRE");
+				graphics.readback_free_created = families[family].queueCount >= 2 && !(libre != nullptr && std::strcmp(libre, "0") == 0);
+				if (graphics.readback_free_created) queue_create_infos[1].queueCount = 2;
+				std::printf("[rb-libre] %s (KYTY_RB_LIBRE=0 lo apaga): segunda cola de transferencia, familia %u (%u colas)\n",
+				            graphics.readback_free_created ? "ENCENDIDO" : "apagado", family, families[family].queueCount);
 				break;
 			}
 		}
@@ -2004,6 +2010,10 @@ void WindowContext::CreateVulkan() {
 		graphic_ctx.device.getQueue(graphic_ctx.readback_family, 0, &graphic_ctx.readback_queue);
 		EXIT_IF(graphic_ctx.readback_queue == nullptr);
 		DeviceFault::NoteQueue(graphic_ctx.readback_queue, "readback");
+		if (graphic_ctx.readback_free_created) {
+			graphic_ctx.device.getQueue(graphic_ctx.readback_family, 1, &graphic_ctx.readback_queue_free);
+			if (graphic_ctx.readback_queue_free != nullptr) DeviceFault::NoteQueue(graphic_ctx.readback_queue_free, "readback-libre");
+		}
 	}
 	Libs::Graphics::Fsr3::OnDevice(graphic_ctx, g_fsr3_plan);
 	Libs::Graphics::FrameGen::OnDevice(graphic_ctx.instance, graphic_ctx.physical_device, graphic_ctx.device);
@@ -2163,6 +2173,8 @@ bool CreateHeadlessGraphicContext(GraphicContext& graphic_ctx) {
 	graphic_ctx.device.getQueue(queue_family, 0, &graphic_ctx.queue);
 	if (graphic_ctx.readback_family != static_cast<uint32_t>(-1))
 		graphic_ctx.device.getQueue(graphic_ctx.readback_family, 0, &graphic_ctx.readback_queue);
+	if (graphic_ctx.readback_family != static_cast<uint32_t>(-1) && graphic_ctx.readback_free_created)
+		graphic_ctx.device.getQueue(graphic_ctx.readback_family, 1, &graphic_ctx.readback_queue_free);
 	return graphic_ctx.queue != nullptr && graphic_ctx.CreateAllocator();
 }
 
@@ -2198,6 +2210,7 @@ WindowContext::~WindowContext() {
 		graphic_ctx.device         = nullptr;
 		graphic_ctx.queue          = nullptr;
 		graphic_ctx.readback_queue = nullptr;
+		graphic_ctx.readback_queue_free = nullptr;
 	}
 	if (surface != nullptr) {
 		graphic_ctx.instance.destroySurfaceKHR(surface, nullptr);

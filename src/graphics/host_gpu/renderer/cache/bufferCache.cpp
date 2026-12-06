@@ -794,6 +794,11 @@ void BufferCache::WaitGuestReadbackGpu(GuestReadback& request, bool copier) {
 		if (copier) request.fase.store(RbCompartida::FCola, std::memory_order_release);
 		m_readback_queue->Wait(request.queue_value);
 		fase(RbCompartida::FCola, t0);
+		if (copier && ReadbackQueue::Queue::IsFree(request.queue_value)) { // (rb-libre) [cull-bits]
+			CullBits::g_libre_n.fetch_add(1, std::memory_order_relaxed);
+			CullBits::g_libre_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, RbCompartida::AhoraNs() - t0)),
+			                                    std::memory_order_relaxed);
+		}
 		t0 = RbCompartida::AhoraNs();
 		if (copier) request.fase.store(RbCompartida::FPrioridad, std::memory_order_release);
 		m_scheduler.WaitPriorityOperations(request.producer_tick);
@@ -1650,10 +1655,12 @@ void BufferCache::DeleteBuffer(BufferId id) {
 	// passes (it waits on that timeline only for the bytes' last writer). Freed then, its memory was
 	// in use again on GPUs short of VRAM (frequent GC): VK_ERROR_DEVICE_LOST.
 	const uint64_t readback = m_readback_queue ? m_readback_queue->Submitted() : 0;
+	const uint64_t readback_free = m_readback_queue ? m_readback_queue->SubmittedFree() : 0; // (rb-libre)
 	// (A speculation's packet may still read it: Spec::PacketNow.)
 	const auto     packet   = Spec::PacketNow();
-	const auto     erase    = [this, id, readback, packet] {
+	const auto     erase    = [this, id, readback, readback_free, packet] {
 		if (readback != 0 && m_readback_queue) m_readback_queue->Wait(readback);
+		if (readback_free != 0 && m_readback_queue) m_readback_queue->Wait(readback_free);
 		m_retired.emplace_back(id, packet);
 		EraseRetired();
 	};

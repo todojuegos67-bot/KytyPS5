@@ -25,14 +25,22 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <span>
 #include <utility>
 
 namespace ReadbackQueue {
 
+// (rb-libre) KYTY_RB_LIBRE (encendido por defecto; =0 lo apaga al crear el dispositivo): una copia cuyo escritor la GPU
+// ya acabo se envia al momento, desde el hilo de la GPU, a una SEGUNDA cola de la familia de transferencia (con su
+// propia linea de tiempo): no espera al hilo grabador detras de los envios graficos ni, en la cola, a copias que esperan
+// un cull aun en curso. Sus valores llevan el bit FreeBit; Wait/Done los llevan a esa linea.
+
 class Queue {
 public:
-	static constexpr size_t Buffers = 64;
+	static constexpr size_t   Buffers = 64;
+	static constexpr uint64_t FreeBit = uint64_t {1} << 63u;
+	[[nodiscard]] static bool IsFree(uint64_t value) { return (value & FreeBit) != 0; }
 	struct Region {
 		VkBuffer     source;
 		VkBufferCopy copy;
@@ -135,8 +143,20 @@ public:
 		semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
 		semaphore.pNext = &type;
 		Check(d.vkCreateSemaphore(m_device, &semaphore, nullptr, &m_semaphore), "create readback timeline");
+		if (graphics.readback_queue_free != nullptr) {
+			m_free_queue = graphics.readback_queue_free;
+			Check(d.vkCreateCommandPool(m_device, &pool, nullptr, &m_free_pool), "create free readback command pool");
+			allocate.commandPool = m_free_pool;
+			Check(d.vkAllocateCommandBuffers(m_device, &allocate, m_free_commands.data()), "allocate free readback commands");
+			Check(d.vkCreateSemaphore(m_device, &semaphore, nullptr, &m_free_semaphore), "create free readback timeline");
+		}
 	}
 	~Queue() {
+		if (m_free_queue != VK_NULL_HANDLE) {
+			(void)d.vkQueueWaitIdle(m_free_queue);
+			d.vkDestroySemaphore(m_device, m_free_semaphore, nullptr);
+			d.vkDestroyCommandPool(m_device, m_free_pool, nullptr);
+		}
 		(void)d.vkQueueWaitIdle(m_queue);
 		d.vkDestroySemaphore(m_device, m_semaphore, nullptr);
 		d.vkDestroyCommandPool(m_device, m_pool, nullptr);
@@ -148,6 +168,12 @@ public:
 	// Returns the value this queue's timeline reaches when the bytes are available to the host.
 	uint64_t Copy(std::span<const Region> regions, VkBuffer destination, VkSemaphore timeline,
 	              uint64_t wait_value) {
+		// (rb-libre) Escritor ya acabado: la segunda cola, enviada ahora (sin espera-antes-de-senal posible).
+		if (m_free_queue != VK_NULL_HANDLE && timeline != VK_NULL_HANDLE) {
+			uint64_t reached = 0;
+			if (d.vkGetSemaphoreCounterValue(m_device, timeline, &reached) == VK_SUCCESS && reached >= wait_value)
+				return CopyFree(regions, destination, timeline, wait_value);
+		}
 		const uint64_t value   = ++m_submitted;
 		const size_t   index   = value % Buffers;
 		const auto     command = m_commands[index];
@@ -187,8 +213,21 @@ public:
 	}
 	// GPU thread: the value of the last copy handed to this queue.
 	[[nodiscard]] uint64_t Submitted() const { return m_submitted; }
+	// GPU thread: the same for the free lane (a value for Wait; 0 if none).
+	[[nodiscard]] uint64_t SubmittedFree() {
+		std::lock_guard lock(m_free_mutex);
+		return m_free_submitted != 0 ? (m_free_submitted | FreeBit) : 0;
+	}
 	// Any thread.
 	[[nodiscard]] bool Done(uint64_t value) {
+		if (IsFree(value)) {
+			const uint64_t v = value & ~FreeBit;
+			if (m_free_known.load(std::memory_order_acquire) >= v) return true;
+			uint64_t counter = 0;
+			Check(d.vkGetSemaphoreCounterValue(m_device, m_free_semaphore, &counter), "read free readback timeline");
+			AdvanceFree(counter);
+			return counter >= v;
+		}
 		if (m_known.load(std::memory_order_acquire) >= value) return true;
 		LiveCounters::Add(LiveCounters::TimelineQueries);
 		if (LiveCensus::g_render) LiveCounters::Add(LiveCounters::TimelineQueriesRender);
@@ -199,6 +238,24 @@ public:
 	}
 	void Wait(uint64_t value) {
 		if (Done(value)) return;
+		if (IsFree(value)) {
+			const uint64_t      v = value & ~FreeBit;
+			VkSemaphoreWaitInfo wait {};
+			wait.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+			wait.semaphoreCount = 1;
+			wait.pSemaphores    = &m_free_semaphore;
+			wait.pValues        = &v;
+			for (uint32_t round = 1;; ++round) {
+				const VkResult result = d.vkWaitSemaphores(m_device, &wait, StallSeconds * 1000000000ull);
+				if (result == VK_SUCCESS) break;
+				if (result != VK_TIMEOUT) Check(result, "wait for free readback copy");
+				std::printf("STALL [rb-libre] copia %llu sin acabar tras %llu s\n", static_cast<unsigned long long>(v),
+				            static_cast<unsigned long long>(round * StallSeconds));
+				std::fflush(stdout);
+			}
+			AdvanceFree(v);
+			return;
+		}
 		VkSemaphoreWaitInfo wait {};
 		wait.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
 		wait.semaphoreCount = 1;
@@ -216,6 +273,34 @@ public:
 
 private:
 	static constexpr uint64_t StallSeconds = 5;
+	uint64_t CopyFree(std::span<const Region> regions, VkBuffer destination, VkSemaphore timeline, uint64_t wait_value) {
+		std::lock_guard lock(m_free_mutex);
+		const uint64_t value   = ++m_free_submitted;
+		const size_t   index   = value % Buffers;
+		const auto     command = m_free_commands[index];
+		if (m_free_used[index] != 0) {
+			const uint64_t previous = m_free_used[index];
+			if (m_free_known.load(std::memory_order_acquire) < previous) {
+				VkSemaphoreWaitInfo wait {};
+				wait.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+				wait.semaphoreCount = 1;
+				wait.pSemaphores    = &m_free_semaphore;
+				wait.pValues        = &previous;
+				Check(d.vkWaitSemaphores(m_device, &wait, UINT64_MAX), "wait free readback command buffer");
+				AdvanceFree(previous);
+			}
+		}
+		m_free_used[index] = value;
+		Record(d, command, regions, destination);
+		// (The graphics timeline wait is already satisfied: it orders the writer's memory before the copy.)
+		const SubmitPacket packet {m_free_queue, command, timeline, wait_value, m_free_semaphore, value};
+		Submit(packet, d);
+		return value | FreeBit;
+	}
+	void AdvanceFree(uint64_t value) {
+		uint64_t known = m_free_known.load(std::memory_order_relaxed);
+		while (known < value && !m_free_known.compare_exchange_weak(known, value, std::memory_order_release)) {}
+	}
 	void ReportStall(uint64_t value, uint32_t round) const {
 		const auto [graphics, graphics_value] = m_waits[value % Buffers];
 		uint64_t graphics_now = 0, copies_now = 0;
@@ -248,6 +333,15 @@ private:
 	uint64_t                                 m_submitted = 0;
 	bool                                     m_worker_records = false; // the worker may record into the pool
 	std::atomic<uint64_t>                    m_known {0};
+	// (rb-libre) The free lane.
+	VkQueue                                  m_free_queue     = VK_NULL_HANDLE;
+	VkCommandPool                            m_free_pool      = VK_NULL_HANDLE;
+	VkSemaphore                              m_free_semaphore = VK_NULL_HANDLE;
+	std::array<VkCommandBuffer, Buffers>     m_free_commands {};
+	std::array<uint64_t, Buffers>            m_free_used {};
+	uint64_t                                 m_free_submitted = 0;
+	std::mutex                               m_free_mutex;
+	std::atomic<uint64_t>                    m_free_known {0};
 };
 
 } // namespace ReadbackQueue
