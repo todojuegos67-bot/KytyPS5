@@ -1,4 +1,8 @@
 #include "kernel/eventFlag.h"
+
+#include <cstdio>
+#include <cstring>
+#include "kernel/pthread.h" // (espera-larga) nombres de hilo
 #include "local/f0-measure.h" // (cpu1: the game thread's waits)
 
 #include "common/assert.h"
@@ -47,6 +51,7 @@ private:
 	Status          m_status          = Status::Set;
 	int             m_waiting_threads = 0;
 	std::string     m_name;
+	const char*     m_last_setter = ""; // (espera-larga) the thread that last set bits
 	bool            m_single_thread = false;
 	uint64_t        m_bits          = 0;
 };
@@ -168,6 +173,15 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 		*result = m_bits;
 	}
 	update_timeout();
+	// (espera-larga, 06/12) A spike's MainThread sits here (log 20261206-045504-238: 96% of its samples in the
+	// kernel wait under KernelEventFlagPrivate::Wait). Which flag, how long, and which thread finally set it.
+	if (const double ms = t.GetTimeS() * 1000.0; ms > 20.0) {
+		const char* who = Libs::LibKernel::PthreadSelfName();
+		if (who != nullptr && std::strcmp(who, "MainThread") == 0) {
+			std::printf("[espera-larga] MainThread %.1f ms en el event flag '%s' (bits 0x%llx), lo puso el hilo '%s'\n", ms,
+			            m_name.c_str(), static_cast<unsigned long long>(bits), m_last_setter);
+		}
+	}
 
 	switch (clear_mode) {
 		case ClearMode::All: m_bits = 0; break;
@@ -190,6 +204,7 @@ void KernelEventFlagPrivate::Set(uint64_t bits) {
 	}
 
 	m_bits |= bits;
+	m_last_setter = Libs::LibKernel::PthreadSelfName(); // (espera-larga) the guest pthread's own name string
 
 	m_cond_var.SignalAll();
 }
