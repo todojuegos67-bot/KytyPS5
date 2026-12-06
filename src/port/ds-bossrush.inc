@@ -2326,7 +2326,7 @@ void GiveRewards(BR::Marker m) { // game thread
 	}
 	m.dados = true;
 	BR::Write(Root(), m);
-	if (m.diferencias <= 0) BR::Finish(Root());
+	BR::Finish(Root()); // (br-aviso-una-vez) closed even with differing flags: the warning was already shown once
 	std::fflush(stdout);
 }
 
@@ -2383,8 +2383,12 @@ void TickReturn() {
 		const BR::Marker copy = m;
 		Inv::Post([copy] { GiveRewards(copy); });
 	} else {
+		// (br-aviso-una-vez 06/12) Before: with diff > 0 the marker stayed "restaurado" forever, so EVERY start said
+		// "vuelta del Boss Rush" and opened the Boss Rush panel by itself. Now the warning is shown once and the
+		// marker is closed (the backup copy stays in _SaveData-copias for a manual restore).
 		BR::Write(Root(), m);
-		if (diff == 0) BR::Finish(Root());
+		BR::Finish(Root());
+		if (diff > 0) std::printf("[bossrush] aviso de banderas mostrado una vez; marca cerrada (la copia sigue en _SaveData-copias)\n");
 	}
 }
 
