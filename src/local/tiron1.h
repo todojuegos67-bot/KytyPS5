@@ -28,6 +28,7 @@
 namespace Libs::LibKernel { // (muestreo-juego) kernel/pthread.cpp
 void JuegoMuestreoArranca();
 void JuegoMuestreoPico(double frame_ms);
+void JuegoMuestreoHilosPico(double frame_ms); // (muestreo-hilos)
 } // namespace Libs::LibKernel
 #endif
 
@@ -126,7 +127,10 @@ inline void NoteFrame(const FrameCost& c, std::chrono::steady_clock::time_point 
 		causes[cause]++;
 #if defined(_WIN32)
 		// (muestreo-juego) a spike the game caused (not the render): where the game's MainThread was
-		if (cause == Loading || cause == Other) Libs::LibKernel::JuegoMuestreoPico(c.ms);
+		if (cause == Loading || cause == Other) {
+			Libs::LibKernel::JuegoMuestreoPico(c.ms);
+			Libs::LibKernel::JuegoMuestreoHilosPico(c.ms); // (muestreo-hilos) what the 12 job workers were doing
+		}
 #endif
 	}
 	if (now - start < std::chrono::seconds(5)) return;

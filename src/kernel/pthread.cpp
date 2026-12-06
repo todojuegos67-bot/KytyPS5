@@ -3689,6 +3689,162 @@ void JuegoMuestreoPico(double frame_ms) {
 	}
 	std::printf("\n");
 }
+
+// (muestreo-hilos, 06/12) Same sampler over the 12 'BPE JobWorkerThread CPUn' workers (they set PS5SyncEvent, which
+// the MainThread waits on in spikes). Round-robin, 2 workers per ~1 ms tick. At a spike: one line per worker with
+// samples, plus the top 6 locations across all workers. KYTY_MUESTREO_HILOS=0 off. Nothing is locked or allocated
+// while a worker is suspended (only GetThreadContext + RtlLookupFunctionEntry/RtlVirtualUnwind, as the MainThread one).
+namespace {
+constexpr uint32_t    MhMax  = 16;
+constexpr uint32_t    MhRing = 16384;
+HANDLE                g_mh_h[MhMax] {};
+char                  g_mh_nombre[MhMax][40] {};
+std::atomic<uint32_t> g_mh_n {0};
+std::atomic<bool>     g_mh_arrancado {false};
+std::atomic<uint64_t> g_mh_pos {0};
+uint64_t              g_mh_rip[MhRing] {};
+int64_t               g_mh_t[MhRing] {};
+uint8_t               g_mh_w[MhRing] {};
+uint64_t              g_mh_exe0 = 0; // exe range, computed before the sampler starts (nothing initialised while suspended)
+uint64_t              g_mh_exe1 = 0;
+bool MhOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MUESTREO_HILOS");
+		return !(v != nullptr && v[0] == '0');
+	}();
+	return on;
+}
+// guest RIP (eboot) as is; otherwise unwind to the 3rd emulator frame (past CondVar/Mutex wrappers)
+uint64_t MhUbicacion(const CONTEXT& ctx) {
+	const uint64_t eb0 = g_mh_exe0;
+	const uint64_t ee0 = g_mh_exe1;
+	const uint64_t eb = g_mj_eboot.load(std::memory_order_relaxed);
+	if (eb != 0 && ctx.Rip >= eb && ctx.Rip < eb + 0x4000000) return ctx.Rip;
+	CONTEXT  c     = ctx;
+	uint64_t emu   = 0;
+	int      n_exe = 0;
+	for (int f = 0; f < 32 && c.Rip != 0; ++f) {
+		if (c.Rip >= eb0 && c.Rip < ee0) {
+			emu = c.Rip;
+			if (++n_exe == 3) break;
+		}
+		DWORD64 image = 0;
+		auto*   fe    = RtlLookupFunctionEntry(c.Rip, &image, nullptr);
+		if (fe == nullptr) break;
+		void*   hd = nullptr;
+		DWORD64 ef = 0;
+		RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, fe, &c, &hd, &ef, nullptr);
+	}
+	return emu != 0 ? emu : ctx.Rip;
+}
+} // namespace
+
+void JuegoMuestreoGuardaWorker(const char* name, uint64_t os_tid) {
+	if (!MhOn() || name == nullptr || os_tid == 0 || std::strncmp(name, "BPE JobWorkerThread", 19) != 0) return;
+	static std::mutex m;
+	std::lock_guard<std::mutex> lk(m);
+	const uint32_t n = g_mh_n.load(std::memory_order_relaxed);
+	if (n >= MhMax) return;
+	for (uint32_t i = 0; i < n; ++i)
+		if (std::strncmp(g_mh_nombre[i], name, sizeof(g_mh_nombre[i]) - 1) == 0) return;
+	HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, static_cast<DWORD>(os_tid));
+	if (h == nullptr) return;
+	std::strncpy(g_mh_nombre[n], name, sizeof(g_mh_nombre[n]) - 1);
+	g_mh_h[n] = h;
+	g_mh_n.store(n + 1, std::memory_order_release);
+	if (!g_mh_arrancado.load(std::memory_order_relaxed)) {
+		const auto* mm = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+		g_mh_exe0      = reinterpret_cast<uint64_t>(mm);
+		g_mh_exe1 = g_mh_exe0 + reinterpret_cast<const IMAGE_NT_HEADERS*>(mm + reinterpret_cast<const IMAGE_DOS_HEADER*>(mm)->e_lfanew)
+		                            ->OptionalHeader.SizeOfImage;
+		g_mh_arrancado.store(true, std::memory_order_release);
+		std::thread([] {
+			uint32_t rr = 0;
+			for (;;) {
+				Sleep(1);
+				const uint32_t cnt = g_mh_n.load(std::memory_order_acquire);
+				for (uint32_t k = 0; k < 2 && cnt != 0; ++k) {
+					const uint32_t w = (rr++) % cnt;
+					if (SuspendThread(g_mh_h[w]) == static_cast<DWORD>(-1)) continue;
+					CONTEXT ctx {};
+					ctx.ContextFlags = CONTEXT_FULL;
+					const BOOL     ok  = GetThreadContext(g_mh_h[w], &ctx);
+					const uint64_t loc = ok != 0 ? MhUbicacion(ctx) : 0;
+					ResumeThread(g_mh_h[w]);
+					if (ok == 0) continue;
+					const uint64_t i = g_mh_pos.fetch_add(1, std::memory_order_relaxed) % MhRing;
+					g_mh_rip[i]      = loc;
+					g_mh_w[i]        = static_cast<uint8_t>(w);
+					g_mh_t[i]        = MjAhoraUs();
+				}
+			}
+		}).detach();
+	}
+}
+
+void JuegoMuestreoHilosPico(double frame_ms) {
+	if (!MhOn() || !g_mh_arrancado.load(std::memory_order_relaxed)) return;
+	const int64_t  desde = MjAhoraUs() - static_cast<int64_t>(frame_ms * 1000.0);
+	const uint64_t fin   = g_mh_pos.load(std::memory_order_relaxed);
+	const uint64_t eb    = g_mj_eboot.load(std::memory_order_relaxed);
+	const auto*    m     = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+	const uint64_t exe_base = reinterpret_cast<uint64_t>(m);
+	const uint64_t exe_end =
+	    exe_base + reinterpret_cast<const IMAGE_NT_HEADERS*>(m + reinterpret_cast<const IMAGE_DOS_HEADER*>(m)->e_lfanew)->OptionalHeader.SizeOfImage;
+	struct Cuenta { uint64_t clave; uint32_t n; };
+	auto clave_de = [&](uint64_t rip, int* tipo) -> uint64_t {
+		if (rip >= exe_base && rip < exe_end) { *tipo = 1; return (uint64_t {1} << 63u) | ((rip - exe_base) & ~uint64_t {63}); }
+		if (eb != 0 && rip >= eb && rip < eb + 0x4000000) { *tipo = 0; return (uint64_t {1} << 62u) | ((rip - eb) & ~uint64_t {63}); }
+		*tipo = 2;
+		return rip & ~uint64_t {63};
+	};
+	auto anota = [](Cuenta* top, uint32_t* usados, uint32_t cap, uint64_t clave) {
+		uint32_t j = 0;
+		while (j < *usados && top[j].clave != clave) ++j;
+		if (j == *usados) {
+			if (*usados == cap) return;
+			top[(*usados)++] = {clave, 0};
+		}
+		top[j].n++;
+	};
+	auto imprime = [](const Cuenta* top, uint32_t usados, uint32_t max) {
+		for (uint32_t j = 0; j < usados && j < max; ++j) {
+			const uint64_t c = top[j].clave;
+			if ((c >> 63u) != 0) std::printf(" | exe+0x%llx x%u", static_cast<unsigned long long>(c & ~(uint64_t {1} << 63u)), top[j].n);
+			else if ((c >> 62u) != 0) std::printf(" | eboot+0x%llx x%u", static_cast<unsigned long long>(c & ~(uint64_t {1} << 62u)), top[j].n);
+			else std::printf(" | 0x%llx x%u", static_cast<unsigned long long>(c), top[j].n);
+		}
+	};
+	static Cuenta todos[128];
+	uint32_t      usados_t = 0;
+	const uint32_t cnt = g_mh_n.load(std::memory_order_acquire);
+	const uint64_t ini = fin > MhRing ? fin - MhRing : 0;
+	for (uint32_t w = 0; w < cnt; ++w) {
+		Cuenta   top[32] {};
+		uint32_t usados = 0, total = 0, juego = 0, emu = 0;
+		for (uint64_t k = ini; k < fin; ++k) {
+			const uint64_t i = k % MhRing;
+			if (g_mh_w[i] != w || g_mh_t[i] < desde) continue;
+			total++;
+			int            tipo  = 2;
+			const uint64_t clave = clave_de(g_mh_rip[i], &tipo);
+			if (tipo == 0) juego++;
+			else if (tipo == 1) emu++;
+			anota(top, &usados, 32, clave);
+			anota(todos, &usados_t, 128, clave);
+		}
+		if (total == 0) continue;
+		std::sort(top, top + usados, [](const Cuenta& a, const Cuenta& b) { return a.n > b.n; });
+		std::printf("[muestreo-hilos] pico %.1f ms: %s: juego %u, emulador %u, otros %u (top:", frame_ms, g_mh_nombre[w], juego, emu,
+		            total - juego - emu);
+		imprime(top, usados, 3);
+		std::printf(")\n");
+	}
+	std::sort(todos, todos + usados_t, [](const Cuenta& a, const Cuenta& b) { return a.n > b.n; });
+	std::printf("[muestreo-hilos] pico %.1f ms: resumen workers (top 6:", frame_ms);
+	imprime(todos, usados_t, 6);
+	std::printf(")\n");
+}
 #endif
 
 const char* PthreadSelfName() {
@@ -3888,6 +4044,9 @@ static void* RunThread(void* arg) {
 	os_thread_id = GetHostThreadId();
 #endif
 	thread->host_thread_id = os_thread_id;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	JuegoMuestreoGuardaWorker(thread->name.c_str(), os_thread_id); // (muestreo-hilos)
+#endif
 	PerfilJuego::Register(thread->name.c_str()); // (perfil-juego, KYTY_PERFIL_JUEGO: muestreador de los hilos del juego)
 	AudioVigia::Register(thread->name.c_str()); // (audio-vigia, KYTY_AUDIO_VIGIA=1 lo enciende)
 	if (AudioVigia::On() && thread->name == "ncaPumpThread") // (audio-vigia, estado: Ghidra 0x1ddd500 lo crea con este argumento)
@@ -4301,6 +4460,9 @@ int KYTY_SYSV_ABI PthreadRename(Pthread thread, const char* name) {
 	}
 
 	thread->name = std::string(name);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	JuegoMuestreoGuardaWorker(name, thread->host_thread_id); // (muestreo-hilos) renamed after start
+#endif
 
 	return OK;
 }

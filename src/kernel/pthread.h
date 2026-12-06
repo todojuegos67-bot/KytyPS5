@@ -96,6 +96,8 @@ void                  JuegoMuestreoEboot(uint64_t base);
 uint64_t              JuegoMuestreoEbootBase();
 void                  JuegoMuestreoGuardaHilo();       // (muestreo-juego) Windows only
 void                  JuegoMuestreoArranca();
+void                  JuegoMuestreoGuardaWorker(const char* name, uint64_t os_tid); // (muestreo-hilos) Windows only
+void                  JuegoMuestreoHilosPico(double frame_ms);
 void                  JuegoMuestreoPico(double frame_ms); // (cpu-hilos) the guest thread's name, "" if none
 Pthread               PthreadSwapSelfForSignal(Pthread thread);
 int KYTY_SYSV_ABI     PthreadCreate(Pthread* thread, const PthreadAttr* attr,
