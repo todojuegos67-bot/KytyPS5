@@ -1632,7 +1632,7 @@ namespace RtNativo {
 inline bool On() {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_RT_NATIVO");
-		const bool  ok = v != nullptr && (v[0] == '1' || v[0] == '2'); // (11-26 limpieza) apagado por defecto
+		const bool  ok = v == nullptr || v[0] == '1' || v[0] == '2'; // (06/12) ENCENDIDO por defecto (fase 1; =0 apaga), probado con SIN_COPIA
 		std::printf("RT nativo: %s (KYTY_RT_NATIVO=%s): imagenes en RTShared/RTPersist sin vigilancia de paginas ni offload "
 		            "(necesita KYTY_MEMMAP)\n",
 		            ok ? "on" : "off", v != nullptr ? v : "1 por defecto");

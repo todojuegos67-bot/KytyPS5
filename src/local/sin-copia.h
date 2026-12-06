@@ -50,7 +50,7 @@ namespace SinCopia {
 inline bool On() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_SIN_COPIA");
-		return v != nullptr && v[0] == '1' && v[1] == '\0';
+		return v == nullptr || v[0] != '0'; // (06/12) ENCENDIDO por defecto (log 20261206-210120-307: 0.45 GB de RAM soltados, sin fallos); =0 apaga
 	}();
 	return on;
 }
