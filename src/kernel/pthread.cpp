@@ -3573,7 +3573,7 @@ int64_t               g_mj_t[MjRing] {};
 bool MjOn() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_MUESTREO_JUEGO");
-		return !(v != nullptr && v[0] == '0');
+		return v != nullptr && v[0] == '1'; // (06/12) APAGADO por defecto (medida ya hecha); =1 lo enciende
 	}();
 	return on;
 }
@@ -3710,7 +3710,7 @@ uint64_t              g_mh_exe1 = 0;
 bool MhOn() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_MUESTREO_HILOS");
-		return !(v != nullptr && v[0] == '0');
+		return v != nullptr && v[0] == '1'; // (06/12) APAGADO por defecto: su hilo muestreador se colgo al cargar un Boss Rush (log 20261206-213044-984); =1 lo enciende
 	}();
 	return on;
 }
