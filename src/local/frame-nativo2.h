@@ -103,6 +103,47 @@ constexpr int      kArenas    = 8;
 // Written once per slot (render thread, before g_excluded/g_imported of that slot), never changed after.
 inline std::atomic<uint64_t> g_base[kArenas] {};
 [[nodiscard]] inline uint64_t Base(int i) noexcept { return g_base[i].load(std::memory_order_acquire); }
+// (v17c) Apunta la base b en un hueco libre (o nada si ya esta): hilo de render (memmap) o del juego (gancho AddChunk).
+inline int ClaimBase(uint64_t b) noexcept {
+	for (int i = 0; i < kArenas; ++i)
+		if (g_base[i].load(std::memory_order_acquire) == b) return -1;
+	for (int i = 0; i < kArenas; ++i) {
+		uint64_t z = 0;
+		if (g_base[i].compare_exchange_strong(z, b, std::memory_order_acq_rel)) return i;
+		if (z == b) return -1;
+	}
+	return -1;
+}
+inline std::atomic<bool>     g_chunk_hooked {false};
+inline std::atomic<bool>     g_chunk_pending {false}; // (arena recien creado: la siguiente pasada de import ya)
+// (v17c) Log 20261207-075751-849: la pasada de import (Discover de memmap + 8 huecos) corria en CADA ObtainBuffer
+// (295542/s) porque con 8 huecos nunca se llega a 8 importados. Ahora a lo sumo cada 2 ms (rdtsc), o ya si AddChunk
+// acaba de crear un arena. Solo el hilo de la GPU.
+[[nodiscard]] inline bool ImportPassDue() noexcept {
+	static uint64_t last = 0;
+	if (g_chunk_pending.exchange(false, std::memory_order_acq_rel)) {
+		last = __rdtsc();
+		return true;
+	}
+	const uint64_t t = __rdtsc();
+	if (t - last < 6000000ull) return false; // (~2 ms a 3 GHz)
+	last = t;
+	return true;
+}
+inline std::atomic<uint64_t> g_chunk_seen {0}, g_chunk_arenas {0};
+// (v17c) Gancho AddChunk 0x801d00 (loader/demonsSoulsCopy.cpp): un trozo nuevo del backend; los de kArenaSize son arenas.
+inline void OnChunkAdded(uint64_t b, uint64_t n, uint64_t caller) noexcept {
+	g_chunk_seen.fetch_add(1, std::memory_order_relaxed);
+	if (b == 0 || n != kArenaSize || (b & 0xffff) != 0) return;
+	const int slot = ClaimBase(b);
+	if (slot < 0) return;
+	g_chunk_arenas.fetch_add(1, std::memory_order_relaxed);
+	g_chunk_pending.store(true, std::memory_order_release);
+	std::printf("[frame-nativo2] arena %d creado por el juego (gancho AddChunk, llamador 0x%llx): guest 0x%llx, 120 MiB; se importa "
+	            "en la siguiente pasada del hilo de la GPU\n",
+	            slot, static_cast<unsigned long long>(caller), static_cast<unsigned long long>(b));
+	std::fflush(stdout);
+}
 
 // Set (release) once the arena is imported; read lock-free by the lookup.
 inline std::atomic<bool>     g_imported[kArenas] {};

@@ -2455,15 +2455,8 @@ look:
 	for (size_t r = 0; r < n; ++r) {
 		const uint64_t b = ranges[2 * r], e = ranges[2 * r + 1];
 		if (e - b != FrameNativo2::kArenaSize) continue;
-		bool known = false;
-		int  slot  = -1;
-		for (int i = 0; i < FrameNativo2::kArenas; ++i) {
-			const uint64_t have = FrameNativo2::Base(i);
-			if (have == b) known = true;
-			if (have == 0 && slot < 0) slot = i;
-		}
-		if (known || slot < 0) continue;
-		FrameNativo2::g_base[slot].store(b, std::memory_order_release);
+		const int slot = FrameNativo2::ClaimBase(b); // (v17c: CAS; el gancho AddChunk puede haberla apuntado antes)
+		if (slot < 0) continue;
 		std::printf("[frame-nativo2] arena %d encontrado en el asignador del juego: guest 0x%llx, %llu MiB\n", slot,
 		            static_cast<unsigned long long>(b), static_cast<unsigned long long>((e - b) >> 20u));
 		std::fflush(stdout);
@@ -2681,7 +2674,8 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 	if (!AsyncUpload::t_worker && !CommandScheduler::InDeferredOperation() && CommandScheduler::ThreadRecorder() == nullptr &&
 	    GuestGpu::IsGpuThread()) {
 		if ((!FrameNativo2::SoloLectura() || FrameNativo2::Nativo()) && // (v11, =4: nada que importar; v13 =6: si)
-		    FrameNativo2::g_imported_count.load(std::memory_order_relaxed) < FrameNativo2::kArenas) {
+		    FrameNativo2::g_imported_count.load(std::memory_order_relaxed) < FrameNativo2::kArenas &&
+		    FrameNativo2::ImportPassDue()) { // (v17c: a lo sumo cada 2 ms, salvo un arena recien creado por AddChunk)
 			const auto now = std::chrono::steady_clock::now();
 			FrameNativo2Discover();
 			for (int i = 0; i < FrameNativo2::kArenas; ++i) {
@@ -2693,6 +2687,9 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 				// GPU encima (arena 0: 22 y escrito por la GPU) -> 0/8 importados. Sin base no se intenta ni se cuenta: el
 				// import corre en la MISMA pasada en que FrameNativo2Discover la encuentra.
 				if (FrameNativo2::Base(i) == 0) continue;
+				// (v17c) Recien creado por AddChunk puede no estar comprometido aun: se reintenta en la siguiente pasada, sin
+				// gastar el turno de 2 s (si no, la cache pondria buferes encima mientras tanto).
+				if (!LibKernel::Memory::IsFullyMapped(FrameNativo2::Base(i), FrameNativo2::kArenaSize)) continue;
 				st.next_try[i] = now + std::chrono::seconds(2);
 				// (v17, =6) Logs 20261207-062550-310 y -073153-911: "Device fault" en la linea siguiente a importar en caliente
 				// un arena (2 y 3) sobre el que la cache ya tenia buferes y rangos escritos por la GPU (la red del culling, tag

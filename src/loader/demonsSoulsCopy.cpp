@@ -775,6 +775,50 @@ void KYTY_SYSV_ABI NextFrameHook(uint64_t self) {
 	g_next_frame_original(self);
 }
 
+// (v17c, =6) AddChunk del backend de paginas: juego 0x801d00 (archivo 0x80dab0; objdump de eboot.raw, VA = archivo - 0xbdb0).
+// (rdi backend, rsi bytes) -> redondea a 64 KiB, pide el trozo con 0x80d640 y lo engancha en la lista [backend+0x50/+0x60]
+// (incl [+0x70], [+0x48] += [trozo+0x58]): es la inversa de FUN_00801a10 (desengancha) y la lista que recorre FUN_00801b80
+// (trozo [+0x60] base, [+0x58] tamano). Llamadores 0x7fdd5c/0x7fde9e/0x7ff02c/0x7ff16b: la clase de AllocTag 0x7fe350 /
+// FreeTag 0x7fe540 (DefaultTagg). Al volver, un trozo de kArenaSize (120 MiB) es un arena DefaultTagg recien creado: su
+// base se apunta AQUI, antes de que el juego lo use, sin esperar al hilo de memmap.
+// Entrada: push rbp; mov rbp,rsp; push r14; push rbx; sub rsp,0x10 (11 B) + mov r14,[rip+0x1ed05ae] (7 B, cookie
+// 0x26d22c0): el trampolin rehace ese mov con la direccion absoluta y sigue en +0x12.
+constexpr uint64_t AddChunkOffset = 0x801d00, AddChunkCookie = 0x26d22c0;
+constexpr std::array<uint8_t, 18> AddChunkCode {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x10,
+                                                0x4c, 0x8b, 0x35, 0xae, 0x05, 0xed, 0x01};
+using AddChunkFunction = KYTY_SYSV_ABI uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+AddChunkFunction g_add_chunk_original = nullptr;
+uint64_t KYTY_SYSV_ABI AddChunkHook(uint64_t backend, uint64_t bytes, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+	const uint64_t node = g_add_chunk_original(backend, bytes, a2, a3, a4, a5);
+	if (node != 0) {
+		const uint64_t b = *reinterpret_cast<const volatile uint64_t*>(node + 0x60);
+		const uint64_t n = *reinterpret_cast<const volatile uint64_t*>(node + 0x58);
+		::FrameNativo2::OnChunkAdded(b, n, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+	}
+	return node;
+}
+bool InstallAddChunkHook(uint64_t base, uint64_t trampoline) {
+	if (!Libs::Graphics::HostMemoryRangeIsReadable(base + AddChunkOffset, AddChunkCode.size()) ||
+	    std::memcmp(reinterpret_cast<const void*>(base + AddChunkOffset), AddChunkCode.data(), AddChunkCode.size()) != 0)
+		return false;
+	uint8_t t[11 + 10 + 3 + 13] {};
+	std::memcpy(t, AddChunkCode.data(), 11);
+	const uint64_t cookie = base + AddChunkCookie, resume = base + AddChunkOffset + 0x12;
+	t[11] = 0x49; t[12] = 0xbe; std::memcpy(t + 13, &cookie, 8);  // movabs r14, &cookie
+	t[21] = 0x4d; t[22] = 0x8b; t[23] = 0x36;                      // mov r14, [r14]
+	t[24] = 0x49; t[25] = 0xbb; std::memcpy(t + 26, &resume, 8);   // movabs r11, entrada + 0x12
+	t[34] = 0x41; t[35] = 0xff; t[36] = 0xe3;                      // jmp r11
+	std::memcpy(reinterpret_cast<void*>(trampoline), t, sizeof(t));
+	if (!Common::VirtualMemory::FlushInstructionCache(trampoline, sizeof(t))) return false;
+	g_add_chunk_original = reinterpret_cast<AddChunkFunction>(trampoline);
+	std::array<uint8_t, 13> e {0x49, 0xbb};
+	const uint64_t hook = reinterpret_cast<uint64_t>(&AddChunkHook);
+	std::memcpy(e.data() + 2, &hook, 8);
+	e[10] = 0x41; e[11] = 0xff; e[12] = 0xe3;
+	std::memcpy(reinterpret_cast<void*>(base + AddChunkOffset), e.data(), e.size());
+	return Common::VirtualMemory::FlushInstructionCache(base + AddChunkOffset, e.size());
+}
+
 void InstallFrameNativo2(Program* program) {
 #if defined(__x86_64__) || defined(_M_X64)
 	if (program == nullptr || program->file_name.filename() != "eboot.bin" || !Libs::Graphics::DemonsSouls::IsSupportedGame() ||
@@ -803,6 +847,14 @@ void InstallFrameNativo2(Program* program) {
 	if (!PatchEntry(base + NextFrameOffset, NextFrameCode, reinterpret_cast<uint64_t>(&NextFrameHook), mem))
 		return refuse("no se pudo parchear eboot+0x811860");
 	::FrameNativo2::g_hooked.store(true, std::memory_order_release);
+	if (::FrameNativo2::Nativo()) { // (v17c) bases de los arenas desde el juego, al crearse
+		const bool ok = InstallAddChunkHook(base, mem + 0x100);
+		::FrameNativo2::g_chunk_hooked.store(ok, std::memory_order_release);
+		std::printf("[frame-nativo2] gancho AddChunk (eboot+0x801d00) %s\n",
+		            ok ? "puesto: cada arena DefaultTagg (trozo de 120 MiB) se apunta e importa al crearse, sin esperar a memmap"
+		               : "NO puesto (bytes distintos): las bases llegan por memmap como antes");
+		std::fflush(stdout);
+	}
 	std::printf("[frame-nativo2] gancho NextFrame puesto (eboot+0x811860): copias COPIA reutilizadas dentro de la misma "
 	            "epoca y tick\n");
 	std::fflush(stdout);
