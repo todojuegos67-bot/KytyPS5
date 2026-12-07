@@ -1620,6 +1620,19 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (menu-nativo-defecto, 30/11 el usuario lo probo) el menu de opciones del juego con los ajustes del port, encendido por
 	// defecto; extra=KYTY_MENU_NATIVO=0 lo apaga.
 	if (demons) env.Default("KYTY_MENU_NATIVO", "1");
+	// (sombras-nativas, 07/12) Sombras del sol en nativo ENCENDIDAS por defecto: probadas por el usuario (logs
+	// 20261207-071255-462 y 072305-364: las 4 cascadas validadas y sustituyendo, rechazadas 0, sin fallos vistos; control
+	// 1 de cada 16-128 que devuelve la cascada al emulador ante cualquier diferencia). KYTY_RN_SOMBRAS=0 las apaga.
+	if (demons) {
+		env.Default("KYTY_RENDER_NATIVO", "1");
+		env.Default("KYTY_RN_ENVIO", "1");
+		env.Default("KYTY_RN_SOMBRAS", "1");
+		env.Default("KYTY_RN_SOMBRAS_MALLAS_GPU", "2");
+		env.Default("KYTY_RN_SOMBRAS_RAS_DRAW", "1");
+		env.Default("KYTY_RN_SOMBRAS_RELEER", "1");
+		env.Default("KYTY_RN_SOMBRAS_SUSTITUIR", "1");
+		env.Default("KYTY_RN_SOMBRAS_CLEAR", "1");
+	}
 	if (ratio > 0) env.Set("KYTY_UPSCALE_RATIO", Num(ratio));
 	// (ds-pc-port12, res-1029) Without an upscaler the 3D is the output (native; the game's rows at their height, never above it).
 	// (reescalado-vivo) Demon's Souls: the game's PS5 Pro path installed even with no upscaler (the family this PC has:
