@@ -38,7 +38,7 @@ inline std::atomic<int>* g_slot = nullptr;
 [[gnu::noinline]] inline int Leer() {
 	const char* v    = std::getenv("KYTY_BDA_ACOTADA");
 	const char* ab   = std::getenv("KYTY_CONVAR_AB");
-	int         modo = 1; // (pingpong-bda, 12-07) ENCENDIDO por defecto; KYTY_BDA_ACOTADA=0 lo apaga
+	int         modo = 0; // (07/12) APAGADO otra vez por defecto: log 20261207-043701-360 no bajo el ping-pong (partes acotadas 7-9/fot); =1 lo enciende
 	if (v != nullptr && (v[0] == '0' || v[0] == '1' || v[0] == '2')) modo = v[0] - '0';
 	else if (ab != nullptr && std::strstr(ab, "KYTY_BDA_ACOTADA_AB") != nullptr) modo = 3;
 	int esperado = -1;
@@ -116,7 +116,7 @@ inline void NoteReveto(uint64_t pages) noexcept {
 		const char* ab = std::getenv("KYTY_CONVAR_AB");
 		if (v != nullptr && v[0] == 'n') return false; // KYTY_BDA_ACOTADA=n: sin linea (encendido)
 		(void)ab;
-		return true; // (pingpong-bda) linea siempre: comprobar el efecto
+		return v != nullptr; // (07/12) linea solo si se pone el interruptor
 	}();
 	return on;
 }
