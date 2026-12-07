@@ -1637,7 +1637,7 @@ static bool AsyncDrawSyncSmall() {
 	return enabled;
 }
 static std::atomic<uint64_t> g_async_draws_skipped {0};
-// KYTY_BIND_NOSPIN=1 (off by default): the render thread stops spinning on pipelines that are still compiling.
+// KYTY_BIND_NOSPIN (ON by default since picos7; =0 turns it off): the render thread stops spinning on pipelines that are still compiling.
 // Log 20261124-120220-003: in every frame with a pipeline on the worker (53 of 206 slow frames) the draw spent the
 // whole KYTY_ASYNC_DRAW_WAIT_MS budget (async_draw_wait_us = 3000 in all of them) and still skipped draws
 // (async_draw_skips 1-1069): a driver compile takes 100 ms or more, a 3 ms spin almost never sees it finish. That
@@ -1652,7 +1652,11 @@ static bool BindNoSpin() {
 		// 105318 / 112607 (35 y 25 fotogramas). El draw ya se saltaba en esos fotogramas: solo se quita el giro.
 		const char* plana = std::getenv("KYTY_LLEGADA_PLANA");
 		const bool  by_plana = plana != nullptr && plana[0] == '1';
-		const bool  on = by_plana || (value != nullptr && *value != '\0' && std::string_view(value) != "0");
+		// (picos7, log 20261207-190214-711, Boss Rush 12 CPUs) ENCENDIDO por defecto; KYTY_BIND_NOSPIN=0 lo apaga. Las
+		// esperas agotadas (async_draw_wait_us=3000/3370) acabaron siempre con el draw saltado igual (async_draw_skips
+		// 14-18): 3 ms de giro perdidos en fotogramas de 45-53 ms. Las esperas que si acabaron (334-905 us) siguen igual.
+		const bool  off = value != nullptr && std::string_view(value) == "0";
+		const bool  on  = by_plana || !off;
 		std::printf("[bind] KYTY_BIND_NOSPIN=%s: %s%s\n", on ? "1" : "0",
 		            on ? "ON (no spin on compiling pipelines)" : "off", by_plana ? " (por KYTY_LLEGADA_PLANA=1)" : "");
 		return on;
