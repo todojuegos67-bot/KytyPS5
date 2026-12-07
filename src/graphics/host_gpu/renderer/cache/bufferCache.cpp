@@ -2488,7 +2488,7 @@ void FrameNativo2Report() {
 	            "%.0f/s (%.1f MB/s que antes se copiaban y protegian); protecciones DefaultTagg ahora %s; intentos %llu, "
 	            "fallos %llu; protecciones descartadas (arena excluido) %llu; motivos sin importar: sin direccion %llu, sin "
 	            "VK_EXT_external_memory_host %llu, no mapeado %llu, RestoreGuestWritable %llu, sin puntero (TryGetBackingPointer) "
-	            "%llu, VirtualQuery %llu, no RW %llu, Vulkan %llu; arenas%s\n",
+	            "%llu, VirtualQuery %llu, no RW %llu, Vulkan %llu; reset/decommit evitados sobre arenas importados %llu; arenas%s\n",
 	            n, FrameNativo2::kArenas, static_cast<unsigned long long>(mib), static_cast<double>(hits - st.last_hits) / dt,
 	            static_cast<double>(hbytes - st.last_bytes) / dt / 1e6, prot_text,
 	            static_cast<unsigned long long>(FrameNativo2::g_tries.load(std::memory_order_relaxed)),
@@ -2502,7 +2502,7 @@ void FrameNativo2Report() {
 	            static_cast<unsigned long long>(FrameNativo2::g_reason[FrameNativo2::RQuery].load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(FrameNativo2::g_reason[FrameNativo2::RNotRw].load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(FrameNativo2::g_reason[FrameNativo2::RVulkan].load(std::memory_order_relaxed)),
-	            bases_text);
+	            static_cast<unsigned long long>(FrameNativo2::g_pinned_skips.load(std::memory_order_relaxed)), bases_text);
 	std::printf("[frame-nativo2] modo %s: copiadas al traducir %llu (%.1f MB en total), al camino de la cache por anilla "
 	            "llena %llu, rangos BDA del arena subidos al traducir %llu; etiquetas %s\n",
 	            FrameNativo2::Live() ? "VIVO (KYTY_FRAME_NATIVO2=2)" : "COPIA (KYTY_FRAME_NATIVO2=1)",

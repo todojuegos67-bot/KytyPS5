@@ -231,7 +231,7 @@ inline uint64_t DecommitFree(uint64_t vaddr, uint64_t size, uint64_t* rest) {
 		if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE) {
 			const DWORD mapping = info.AllocationProtect & 0xffu;
 			const bool  same    = mapping != 0 && (info.Protect & 0xffu) == mapping && (info.Protect & (PAGE_GUARD | PAGE_NOCACHE)) == 0;
-			if (inside && same && VirtualFree(reinterpret_cast<void*>(at), stop - at, MEM_DECOMMIT) != 0) {
+			if (inside && same && !::FrameNativo2::SkipPinned(at, stop - at) && VirtualFree(reinterpret_cast<void*>(at), stop - at, MEM_DECOMMIT) != 0) {
 				done += stop - at;
 			} else {
 				*rest += stop - at;
@@ -1127,6 +1127,7 @@ inline void Report(uint64_t written_bytes, uint64_t watched_bytes) {
 #else
 
 #include <cstdint>
+#include "local/frame-nativo2.h" // (frame-nativo2 v15b: arenas importados fuera de reset/decommit)
 
 namespace NativeLazyCommit {
 inline bool Requested() { return false; }

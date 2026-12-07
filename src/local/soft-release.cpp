@@ -22,6 +22,7 @@
 #include <windows.h>
 #include <malloc.h>
 #include <psapi.h>
+#include "local/frame-nativo2.h" // (frame-nativo2 v15b: arenas importados fuera de reset/decommit)
 #endif
 
 namespace SoftRelease {
@@ -141,6 +142,7 @@ uint64_t DiscardPages(void* address, uint64_t size) {
 	const auto begin = (reinterpret_cast<uintptr_t>(address) + 4095u) & ~uintptr_t {4095};
 	const auto end   = (reinterpret_cast<uintptr_t>(address) + size) & ~uintptr_t {4095};
 	if (end <= begin) return 0;
+	if (::FrameNativo2::SkipPinned(begin, end - begin)) return 0; // (v15b)
 	// (DiscardVirtualMemory: Windows 8.1+; MEM_RESET otherwise. Either way the pages are dropped, never paged out.)
 	if (DiscardVirtualMemory(reinterpret_cast<void*>(begin), end - begin) != ERROR_SUCCESS)
 		if (VirtualAlloc(reinterpret_cast<void*>(begin), end - begin, MEM_RESET, PAGE_READWRITE) == nullptr) return 0;

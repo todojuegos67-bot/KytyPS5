@@ -130,6 +130,26 @@ inline std::atomic<uint64_t> g_copies {0}, g_copy_bytes {0}, g_copy_fallbacks {0
 	return -1;
 }
 
+// (v15b) Log 20261207-062550-310 (77eca39, =6): "Device fault" justo tras importar el arena 2. Un arena importado con
+// VK_EXT_external_memory_host lo lee la GPU por sus paginas fisicas: MEM_RESET, DiscardVirtualMemory, MEM_DECOMMIT o
+// VirtualFree sobre el pueden quitarle o cambiarle esas paginas. Todo sistema del emulador que devuelve memoria a Windows
+// pregunta aqui y se salta [vaddr, vaddr + size) si toca un arena importado o en proceso de importarse (excluido).
+[[nodiscard]] inline bool Pinned(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) return false;
+	for (int i = 0; i < kArenas; ++i) {
+		const uint64_t b = g_base[i].load(std::memory_order_acquire);
+		if (b == 0 || vaddr >= b + kArenaSize || b >= vaddr + size) continue;
+		if (g_imported[i].load(std::memory_order_acquire) || g_excluded[i].load(std::memory_order_acquire)) return true;
+	}
+	return false;
+}
+inline std::atomic<uint64_t> g_pinned_skips {0}; // devoluciones a Windows evitadas sobre arenas importados
+[[nodiscard]] inline bool SkipPinned(uint64_t vaddr, uint64_t size) noexcept {
+	if (!Pinned(vaddr, size)) return false;
+	g_pinned_skips.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
 // Some arena excluded (one acquire load per arena; all false while off).
 [[nodiscard]] inline bool AnyExcluded() noexcept {
 	for (int i = 0; i < kArenas; ++i)

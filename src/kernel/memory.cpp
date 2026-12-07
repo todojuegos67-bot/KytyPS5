@@ -2063,7 +2063,7 @@ uint64_t NativeOffloadDrop(uint64_t vaddr, uint64_t size, uint64_t* refused) {
                     const uint64_t stop =
                         std::min(chunk_end, reinterpret_cast<uint64_t>(info.BaseAddress) + static_cast<uint64_t>(info.RegionSize));
                     if (stop <= at) break;
-                    if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE) {
+                    if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && !::FrameNativo2::SkipPinned(at, stop - at)) {
                         if (VirtualAlloc(reinterpret_cast<void*>(at), stop - at, MEM_RESET, PAGE_READWRITE) != nullptr) {
                             reset += stop - at;
                             (void)VirtualUnlock(reinterpret_cast<void*>(at), stop - at); // (fails "not locked": out of the working set)
@@ -4181,7 +4181,7 @@ uint64_t NativeRelease(uint64_t vaddr, uint64_t size, bool act, GuestBackingStor
 		const uint64_t region_end = reinterpret_cast<uint64_t>(info.BaseAddress) + static_cast<uint64_t>(info.RegionSize);
 		const uint64_t stop       = std::min(end, region_end);
 		if (stop <= at) break;
-		if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE) {
+		if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && !::FrameNativo2::SkipPinned(at, stop - at)) {
 			const uint64_t bytes = stop - at;
 			if (!act) {
 				done += bytes;

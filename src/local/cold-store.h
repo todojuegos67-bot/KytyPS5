@@ -59,6 +59,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "local/frame-nativo2.h" // (frame-nativo2 v15b: arenas importados fuera de reset/decommit)
 #endif
 
 namespace ColdStore {
@@ -778,6 +779,7 @@ inline uint32_t PageProt(uint64_t page) {
 	return info.Protect;
 }
 inline bool Decommit(uint64_t granule) {
+	if (::FrameNativo2::SkipPinned(granule, Granule)) return false; // (v15b)
 	return VirtualFree(reinterpret_cast<void*>(granule), Granule, MEM_DECOMMIT) != 0;
 }
 inline bool CommitRw(uint64_t granule) {

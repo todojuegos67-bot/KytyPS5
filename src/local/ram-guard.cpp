@@ -45,6 +45,7 @@
 #if defined(_WIN32)
 #include "ram-emu.h" // (ram-emu: the "[ram-emu]" line, game vs emulator private memory in RAM)
 #include "ram-monton.h" // (ram-monton2: the C++ heap in the "[ram]" line)
+#include "local/frame-nativo2.h" // (frame-nativo2 v15b: arenas importados fuera de reset/decommit)
 #endif
 
 namespace Libs::LibKernel::Memory {
@@ -2574,7 +2575,8 @@ void Mem1HeapPass() {
 			if (stop <= at) break;
 			if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && (info.Protect & 0xffu) == PAGE_READWRITE &&
 			    (info.Protect & PAGE_GUARD) == 0) {
-				if (VirtualAlloc(reinterpret_cast<void*>(at), stop - at, MEM_RESET, PAGE_READWRITE) != nullptr) {
+				if (!::FrameNativo2::SkipPinned(at, stop - at) &&
+				    VirtualAlloc(reinterpret_cast<void*>(at), stop - at, MEM_RESET, PAGE_READWRITE) != nullptr) {
 					given += stop - at;
 					(void)VirtualUnlock(reinterpret_cast<void*>(at), stop - at);
 				} else {

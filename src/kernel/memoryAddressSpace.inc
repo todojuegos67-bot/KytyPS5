@@ -3283,7 +3283,7 @@ public:
 			// (Native: decommitted only with KYTY_NATIVE_PARK_DECOMMIT=1, NativeParkDecommit; otherwise kept committed and
 			// trimmed like a view's parked pages, so a late write of the emulator's there does not fault.)
 			if (m_native) NativeOpenParked(vaddr, size); // (ram4, KYTY_WRITE_WATCH: no page of a parked range stays no-access)
-			if (m_native && NativeParkDecommit() && VirtualFree(reinterpret_cast<void*>(vaddr), size, MEM_DECOMMIT) != 0) {
+			if (m_native && NativeParkDecommit() && !::FrameNativo2::SkipPinned(vaddr, size) && VirtualFree(reinterpret_cast<void*>(vaddr), size, MEM_DECOMMIT) != 0) {
 				LiveCounters::Add(LiveCounters::ParkedUnmaps);
 				if (parked != nullptr) *parked = true;
 				if (placeholder_preserved != nullptr) *placeholder_preserved = true;
@@ -4419,7 +4419,8 @@ public: // (ram1) used by DiscardUncoveredBacking
 			if (offset < pool_begin || offset + (last - first) > pool_end) continue;
 			if (!CoverageIsUnlocked(offset, offset + (last - first), 1)) {
 				*shared += last - first;
-			} else if (VirtualAlloc(reinterpret_cast<void*>(first), last - first, MEM_RESET, PAGE_READWRITE) != nullptr) {
+			} else if (!::FrameNativo2::SkipPinned(first, last - first) &&
+			           VirtualAlloc(reinterpret_cast<void*>(first), last - first, MEM_RESET, PAGE_READWRITE) != nullptr) {
 				done += last - first;
 			} else {
 				*refused += last - first;
@@ -4468,6 +4469,7 @@ public: // (ram1) used by DiscardUncoveredBacking
 		// done after, out of the game's lock and with the guest memory quiet: TrimSole.
 		const auto drop = [](void* at, uint64_t bytes, bool* discarded) {
 			*discarded = false;
+			if (::FrameNativo2::SkipPinned(reinterpret_cast<uint64_t>(at), bytes)) return false; // (v15b)
 			return VirtualAlloc(at, bytes, MEM_RESET, PAGE_READWRITE) != nullptr;
 		};
 		std::shared_lock lock(m_mutex);
@@ -5471,7 +5473,8 @@ public:
 			// otherwise - the parked private pages are discarded instead: their RAM goes back with no page-file write and they
 			// stay committed and writable, so a late write of the emulator's there does not fault. A map there zeroes them
 			// anyway, AdoptParkedNative. The trim when Windows refuses.)
-			if (!NativeParkDiscard() || DiscardVirtualMemory(reinterpret_cast<void*>(at), next - at) != ERROR_SUCCESS)
+			if (::FrameNativo2::SkipPinned(at, next - at)) {
+			} else if (!NativeParkDiscard() || DiscardVirtualMemory(reinterpret_cast<void*>(at), next - at) != ERROR_SUCCESS)
 				VirtualUnlock(reinterpret_cast<void*>(at), next - at);
 			{
 				ExclusiveLock lock(m_mutex);

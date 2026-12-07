@@ -29,6 +29,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "local/frame-nativo2.h" // (frame-nativo2 v15b: arenas importados fuera de reset/decommit)
 #endif
 
 namespace Loader::DemonsSoulsPageFree {
@@ -201,7 +202,7 @@ uint64_t DropLocked(uint64_t address, uint64_t size, uint64_t* skipped) {
 			if (stop <= at) break;
 			const DWORD protect = info.Protect & 0xffu;
 			const bool  rw      = (info.Protect & PAGE_GUARD) == 0 && (protect == PAGE_READWRITE || protect == PAGE_EXECUTE_READWRITE);
-			if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && rw) {
+			if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && rw && !::FrameNativo2::SkipPinned(at, stop - at)) {
 				if (VirtualAlloc(reinterpret_cast<void*>(at), stop - at, MEM_RESET, PAGE_READWRITE) != nullptr) {
 					(void)VirtualUnlock(reinterpret_cast<void*>(at), stop - at); // (falla "not locked": sale del working set)
 					done += stop - at;
