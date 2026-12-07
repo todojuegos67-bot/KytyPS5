@@ -367,7 +367,19 @@ struct Entrada {
 	// toda la partida. Ahora se vuelve a pedir pasado un tiempo (2 s, 4 s, ... hasta 6 intentos).
 	std::atomic<int64_t>  reintento_ms {0}; // (0 = nunca; si no, instante steady en ms a partir del que se vuelve a pedir)
 	uint32_t              intentos = 0;     // (solo el hilo rn-mallas)
+	// (12-07b) Fallo 1 con la region de vertices escrita por la GPU: lo que hay que leer de vuelta (lo pide el hilo del
+	// juego, KYTY_RN_SOMBRAS_MALLAS_GPU=1). Se escriben antes de publicar estado 3 (release) y se leen tras el acquire.
+	uint64_t              gpu_va = 0, gpu_bytes = 0;
+	std::atomic<bool>     gpu_leida {false};
 };
+// (12-07b, APAGADO; KYTY_RN_SOMBRAS_MALLAS_GPU=1) Malla con los vertices en una region que escribio la GPU (el backing
+// tiene ceros/viejos): el hilo del juego (hilo invitado: TryReadbackRange es para hilos invitados, como un fallo de
+// pagina) trae de vuelta los bytes de la GPU UNA vez por malla y la vuelve a pedir en seguida.
+[[nodiscard]] inline bool MallasGpu() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_MALLAS_GPU"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
+inline std::atomic<uint64_t> g_gpu_pedidas {0}, g_gpu_hechas {0};
 constexpr uint32_t   N = 1u << 15u;
 constexpr uint64_t   Bytes = 64ull << 20u;
 inline Entrada       g_e[N];
@@ -466,6 +478,7 @@ inline void Hilo() {
 			bool        cero = true, basura = false;
 			for (uint64_t j = 0; j < vb / 4u; ++j) cero = cero && (q[j] & 0x7fffffffu) == 0, basura = basura || !(std::fabs(f[j]) < 1.0e5f);
 			if (cero || basura) {
+				if (v_gpu) e.gpu_va = k.vbase + uint64_t {lo} * 12u, e.gpu_bytes = vb;
 				const uint32_t sub = (cero ? 0u : 2u) + (v_gpu ? 0u : 1u);
 				g_m1[sub].fetch_add(1, std::memory_order_relaxed);
 				if (g_m1_muestras.fetch_add(1, std::memory_order_relaxed) < 4u) {
@@ -553,7 +566,11 @@ inline void Iniciar() {
 		const uint32_t st = e.estado.load(std::memory_order_acquire);
 		if (st == 2 && e.k == k) return &e;
 		if (st == 3 && e.k == k) { // (12-07) fallo que puede ser temporal: se vuelve a pedir cuando toca
-			const int64_t r = e.reintento_ms.load(std::memory_order_relaxed);
+			int64_t r = e.reintento_ms.load(std::memory_order_relaxed);
+			if (MallasGpu() && e.motivo == 1u && e.gpu_bytes != 0 && !e.gpu_leida.exchange(true, std::memory_order_acq_rel)) {
+				g_gpu_pedidas.fetch_add(1, std::memory_order_relaxed);
+				if (Libs::LibKernel::Memory::TryReadbackRange(e.gpu_va, e.gpu_bytes)) g_gpu_hechas.fetch_add(1, std::memory_order_relaxed), r = 1;
+			}
 			if (r != 0 && std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() >= r) {
 				uint32_t tres = 3;
 				if (e.estado.compare_exchange_strong(tres, 1, std::memory_order_acq_rel)) {
@@ -619,7 +636,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			std::printf("[rn-mallas] cache de mallas (hilo aparte): listas %llu, no se pueden %llu, %.1f de %llu MB usados, sin sitio "
 			            "%llu, en cola %zu | no se pueden por motivo: tamano %llu, vertices a cero/basura %llu, UV %llu, lectura %llu, "
 			            "indices fuera del V# %llu, sin sitio %llu | REINTENTOS %llu, recuperadas %llu | motivo vertices: cero+GPU %llu, "
-			            "cero+limpia(streaming) %llu, basura+GPU %llu, basura+limpia(formato) %llu\n",
+			            "cero+limpia(streaming) %llu, basura+GPU %llu, basura+limpia(formato) %llu | lectura de vuelta de la GPU (=MALLAS_GPU) "
+			            "pedidas %llu hechas %llu\n",
 			            static_cast<unsigned long long>(Mallas::g_listas.load()), static_cast<unsigned long long>(Mallas::g_fallos.load()),
 			            double(Mallas::g_bytes.load()) / 1e6, static_cast<unsigned long long>(Mallas::Bytes >> 20u),
 			            static_cast<unsigned long long>(Mallas::g_lleno.load()), cola,
@@ -628,7 +646,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			            static_cast<unsigned long long>(Mallas::g_motivos[4].load()), static_cast<unsigned long long>(Mallas::g_motivos[5].load()),
 			            static_cast<unsigned long long>(Mallas::g_reintentos.load()), static_cast<unsigned long long>(Mallas::g_recuperadas.load()),
 			            static_cast<unsigned long long>(Mallas::g_m1[0].load()), static_cast<unsigned long long>(Mallas::g_m1[1].load()),
-			            static_cast<unsigned long long>(Mallas::g_m1[2].load()), static_cast<unsigned long long>(Mallas::g_m1[3].load()));
+			            static_cast<unsigned long long>(Mallas::g_m1[2].load()), static_cast<unsigned long long>(Mallas::g_m1[3].load()),
+			            static_cast<unsigned long long>(Mallas::g_gpu_pedidas.load()), static_cast<unsigned long long>(Mallas::g_gpu_hechas.load()));
 			std::fflush(stdout);
 		}
 	}
@@ -936,6 +955,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			D.vkCmdBindVertexBuffers(cb, 0, 1, &enl[k].vb, &enl[k].vo);
 			D.vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(dr.push), dr.push);
 		}
+		if ((dr.ras_ok & 1u) == 0) Suma(c, CRasSinModo);
+		if ((dr.ras_ok & 2u) == 0) Suma(c, CRasSinSesgo);
 		if (const Ras x = ras_de(dr); !(x == ras_ahora)) {
 			if (x.cull != ras_ahora.cull) D.vkCmdSetCullMode(cb, x.cull);
 			if (x.face != ras_ahora.face) D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(x.face));

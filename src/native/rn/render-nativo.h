@@ -358,6 +358,7 @@ inline constexpr VsConocido ShadowVsInst[] = {
 }  // namespace RenderNativo
 namespace Libs::LibKernel::Memory {
 bool TryReadGpuCleanBackingToHost(uint64_t vaddr, void* data, uint64_t size); // (kernel/memory.h)
+[[nodiscard]] bool TryReadbackRange(uint64_t vaddr, uint64_t size) noexcept; // (kernel/memory.h)
 bool TryReadBackingToHost(uint64_t vaddr, void* data, uint64_t size);         // (kernel/memory.h)
 }
 namespace Libs::Graphics {

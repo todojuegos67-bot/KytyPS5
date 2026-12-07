@@ -230,6 +230,8 @@ enum Cuenta : uint32_t {
 	CRasPorDraw,  // (12-03) cambios de rasterizado (cull/cara/sesgo) por draw tomados de su DCB
 		COtroHilo,    // (12-03) ambito cerrado en otro hilo que el que abrio la lista: no se graba (su pool es de otro hilo)
 		CVertCero,    // (12-03) mallas con todos los vertices a cero en la memoria del juego (escritos por la GPU): no se dibujan
+		CRasSinModo,  // (12-07b) draws grabados sin PA_SU_SC_MODE_CNTL en su DCB: cull/cara del estado publicado (otro draw)
+		CRasSinSesgo, // (12-07b) draws grabados sin los 6 PA_SU_POLY_OFFSET_*: sesgo del estado publicado (otro draw)
 		CNsAntes, CNsMallas, CNsGrabar, // (12-03) grabar al cerrar por partes (ns): hasta el 1er draw, mallas, comandos
 	Cuentas
 };

@@ -1939,6 +1939,10 @@ struct RnsState {
 	// (12-03) muestra del pixel central (A nativa, B emulada) de la ultima comparacion y racha de comparaciones malas
 	float    muestra_a[4] {}, muestra_b[4] {};
 	uint32_t mal_run[4] {};
+	// (12-07b) comparaciones con "nativo mas cerca" separadas por el mayor |A-B| de esos pixeles (resultado [5]):
+	// <= cota de sesgo (pendiente * 2^-16 + 2^-20: lo que mueve un sesgo de pendiente distinto en un triangulo normal)
+	// = sesgo/estado de rasterizado; mas = geometria (otra malla/LOD/fundido/cara). Solo informe: no toca la validacion.
+	uint64_t cmp_sesgo[4] {}, cmp_geom[4] {}, px_sesgo[4] {}, px_geom[4] {};
 };
 RnsState g_rns;
 
@@ -2110,6 +2114,14 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		// iguales: la cascada se apaga para la partida (el hilo del juego deja de grabarla: ni CPU ni GPU).
 		// (12-03, log 20261203-214241-693) "Mal" = el nativo queda mas cerca en mas del 1 % de los pixeles (ERROR de verdad).
 		// "Emulado mas cerca" es cobertura que falta (draws que la lista no lleva): no apaga.
+		if (r[2] != 0) {
+			float nmax = 0;
+			std::memcpy(&nmax, &r[5], 4);
+			RnSombras::Dyn dd {};
+			const float cota = (RnSombras::LeerDyn(c, dd) ? std::fabs(dd.bias_slope) : 0.0f) * 0x1p-16f + 0x1p-20f;
+			if (nmax <= cota) ++R.cmp_sesgo[c], R.px_sesgo[c] += r[2];
+			else ++R.cmp_geom[c], R.px_geom[c] += r[2];
+		}
 		R.mal_run[c] = uint64_t {r[2]} * 100u > p.pixels ? R.mal_run[c] + 1u : 0u;
 		if (R.mal_run[c] >= 8 && !RnSombras::g_apagada[c].exchange(true)) {
 			std::printf("[rn-sombras] cascada %u APAGADA: 8 comparaciones seguidas con el nativo mas cerca en mas del 1 %% de los pixeles (ultima: iguales %u de "
@@ -2169,6 +2181,22 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            v(RnSombras::CSinTextura), v(RnSombras::CSinUv), v(RnSombras::CVertCero), v(RnSombras::COtroHilo), v(RnSombras::CRasPorDraw), static_cast<unsigned long long>(R.tex_ok),
 		            static_cast<unsigned long long>(R.tex_mal), static_cast<unsigned long long>(R.tex_cambiada),
 		            static_cast<unsigned long long>(R.tex_transit));
+		{ // (12-07b) una linea corta por cascada: validada si/no y el motivo dominante
+			const unsigned long long sm = v(RnSombras::CSinMalla), cob = R.emu_near[c];
+			const char* motivo = "ninguno";
+			unsigned long long mx = 0;
+			const auto cand = [&](unsigned long long n, const char* m) { if (n > mx) mx = n, motivo = m; };
+			cand(R.px_geom[c], "geometria (nativo mas cerca por mas que el sesgo: otra malla/LOD/fundido/cara)");
+			cand(R.px_sesgo[c], "sesgo/rasterizado (nativo mas cerca por <= cota de sesgo)");
+			cand(cob, "cobertura que falta (draws que la lista no lleva)");
+			std::printf("[rn-sombras-estado] cascada %u: validada %s%s | ERROR px: sesgo %llu (en %llu comparaciones), geometria %llu (en %llu) | "
+			            "cobertura que falta %llu px | sin_malla %llu | draws sin modo propio %llu, sin sesgo propio %llu | motivo dominante: %s\n",
+			            c, RnSombras::g_proven[c].load(std::memory_order_relaxed) ? "SI" : "no",
+			            RnSombras::g_apagada[c].load(std::memory_order_relaxed) ? " (APAGADA)" : "",
+			            static_cast<unsigned long long>(R.px_sesgo[c]), static_cast<unsigned long long>(R.cmp_sesgo[c]),
+			            static_cast<unsigned long long>(R.px_geom[c]), static_cast<unsigned long long>(R.cmp_geom[c]), cob, sm,
+			            v(RnSombras::CRasSinModo), v(RnSombras::CRasSinSesgo), motivo);
+		}
 	}
 	std::fflush(stdout);
 }
