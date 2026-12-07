@@ -2693,6 +2693,21 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 			const auto now = std::chrono::steady_clock::now();
 			FrameNativo2Discover();
 			for (int i = 0; i < FrameNativo2::kArenas; ++i) {
+				// (v19g) Log 094709: el juego desmapea 2-53 MiB de un arena (FreeTag 0x7fe540 -> 0x801a10 -> ReleasePages
+				// 0x80f550 -> UnmapPhysicalPages 0x80eb90, con el pool de memoria directa lleno: margen 18 MiB) y el arena
+				// entero quedaba retirado para siempre (4 de 4 al final: 0 usos nativos). Ya destruido el import (estado 2) y
+				// con el arena otra vez mapeado entero, vuelve a la cola de import con las mismas comprobaciones de v17
+				// (sin rangos de la GPU, sin tiron7 ni solapes). KYTY_FN2_REIMPORT=0 lo apaga.
+				if (FrameNativo2::g_retire[i].load(std::memory_order_acquire) == 2 && FrameNativo2::ReimportOn() &&
+				    !FrameNativo2::g_imported[i].load(std::memory_order_acquire) && FrameNativo2::Base(i) != 0 && now >= st.next_try[i] &&
+				    LibKernel::Memory::IsFullyMapped(FrameNativo2::Base(i), FrameNativo2::kArenaSize)) {
+					st.retire[i] = {};
+					FrameNativo2::g_retire[i].store(0, std::memory_order_release);
+					FrameNativo2::g_reimports.fetch_add(1, std::memory_order_relaxed);
+					std::printf("[frame-nativo2 v19g] arena %d (0x%llx) mapeado entero otra vez tras el unmap del juego: se reintenta el import\n",
+					            i, static_cast<unsigned long long>(FrameNativo2::Base(i)));
+					std::fflush(stdout);
+				}
 				if (FrameNativo2::g_imported[i].load(std::memory_order_relaxed) || FrameNativo2::g_retire[i].load(std::memory_order_acquire) != 0 ||
 				    now < st.next_try[i])
 					continue; // (v16b: un arena retirado no se vuelve a importar)
@@ -3136,6 +3151,9 @@ static void FrameNativo2Report6() {
 			            static_cast<unsigned long long>(FrameNativo2::g_use_pending.load()),
 			            static_cast<unsigned long long>(FrameNativo2::g_pend_resolved.load()),
 			            static_cast<unsigned long long>(FrameNativo2::g_hold_pending_wait.load()));
+			std::printf("[frame-nativo2 v19g] arenas retirados por unmap %llu, reimportados %llu (KYTY_FN2_REIMPORT=0 lo apaga)\n",
+			            static_cast<unsigned long long>(FrameNativo2::g_retired.load()),
+			            static_cast<unsigned long long>(FrameNativo2::g_reimports.load()));
 		}
 		for (int k = 0; k < 8; ++k) l[k] = c[k];
 		lh = h;

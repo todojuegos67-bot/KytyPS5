@@ -202,6 +202,11 @@ inline std::atomic<uint64_t> g_edge_rejects {0};
 // GPU termine con el), 2 VkBuffer destruido (ya no fijado: el unmap puede pasar).
 inline std::atomic<int>      g_retire[kArenas] {};
 inline std::atomic<uint64_t> g_retired {0}, g_retire_timeouts {0};
+inline std::atomic<uint64_t> g_reimports {0}; // (v19g)
+[[nodiscard]] inline bool ReimportOn() noexcept {
+	static const bool on = [] { const char* v = std::getenv("KYTY_FN2_REIMPORT"); return v == nullptr || v[0] != '0'; }();
+	return on;
+}
 [[nodiscard]] inline bool Pinned(uint64_t vaddr, uint64_t size) noexcept {
 	if (size == 0) return false;
 	for (int i = 0; i < kArenas; ++i) {
