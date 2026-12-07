@@ -56,7 +56,9 @@ namespace BufDinamico {
 [[nodiscard]] inline bool On() noexcept {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_BUF_DINAMICO");
-		const bool  r = !(v != nullptr && v[0] == '0') && NativeOn();
+		// (07/12) APAGADO por defecto: log 20261207-051357-886 (af3d1d5): 28 fps, 86 MB/fot subidos por sombra, 1.1 ms
+		// comparando, todos los fotogramas > 25 ms. =1 lo enciende para pruebas.
+		const bool  r = v != nullptr && v[0] == '1' && NativeOn();
 		std::printf("[buf-dinamico] KYTY_BUF_DINAMICO=%d: %s\n", r ? 1 : 0,
 		            r ? "paginas reescritas cada fotograma sin proteccion; comparadas con su sombra en cada uso"
 		              : "apagado (KYTY_BUF_DINAMICO=0 o sin memoria nativa; ping-pong de proteccion como antes)");
