@@ -1599,8 +1599,10 @@ std::mutex           g_pila_reg;
 thread_local bool    t_pila_reg = false;
 bool PilaOn() {
 	static const bool on = [] {
+		// (12-07) APAGADO por defecto: cerro el juego (acceso invalido en PilaThread al desenrollar la pila de un hilo ya
+		// reanudado, log 20261207-192208-531). Solo con KYTY_PICO_PILA=1.
 		const char* v = std::getenv("KYTY_PICO_PILA");
-		return v == nullptr || v[0] != '0';
+		return v != nullptr && v[0] == '1';
 	}();
 	return on;
 }
