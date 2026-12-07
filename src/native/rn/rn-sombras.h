@@ -74,7 +74,21 @@ struct Dyn {
 	float    bias_constant = 0, bias_clamp = 0, bias_slope = 0;
 	uint32_t cull = 0, face = 0; // (VkCullModeFlags / VkFrontFace)
 	uint32_t zclip = 1;          // (12-07m: PA_CL_CLIP_CNTL IsZClipEnabled del draw emulado; 0 = el emulador no recorta en Z)
+	// (12-07n) registros crudos que resolvio el emulador (PA_SU_SC_MODE_CNTL bits 0/1/2/11/12 y PA_SU_POLY_OFFSET_*): base
+	// para mezclar los registros sueltos que traiga cada draw (antes: o los 6 POLY_OFFSET o nada)
+	uint32_t raw_ok = 0, raw_modo = 0, raw_pof[6] {};
 };
+// (12-07n) KYTY_RN_SOMBRAS_POF_DRAW (ENCENDIDO; =0 lo apaga): sesgo por draw con los PA_SU_POLY_OFFSET_* propios de cada
+// draw aunque solo traiga algunos (el resto, los heredados crudos), como ctx.GetPolyOffset() del emulador.
+[[nodiscard]] inline bool PofDrawOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_POF_DRAW"); return v == nullptr || v[0] != '0'; }();
+	return on;
+}
+inline std::atomic<uint64_t> g_pof_parcial[4] {}; // (draws con POLY_OFFSET propio incompleto, mezclado con la base)
+inline void PublicarRaw(Dyn& d, uint32_t modo, const uint32_t pof[6]) {
+	d.raw_ok = 1, d.raw_modo = modo;
+	for (int i = 0; i < 6; ++i) d.raw_pof[i] = pof[i];
+}
 inline Dyn                   g_dyn[4];
 // (12-07l) diagnostico (renderDraw.cpp, draws emulados de cada cascada): sin recorte en Z / sin recorte, cambios de sesgo
 // (12-07m) KYTY_RN_SOMBRAS_ZCLIP (ENCENDIDO; =0 lo apaga): el recorte en Z del pipeline nativo, el del emulador.
@@ -95,7 +109,8 @@ inline std::atomic<uint32_t> g_dyn_target {0xFFu}; // (cascada cuyos draws estan
 inline std::atomic<uint32_t> g_cara[4] {};         // (cull | face << 8 | 1 << 16 si conocido; del punto de fin)
 // renderDraw.cpp: el estado dinamico que el emulador resolvio para un draw de la cascada en curso.
 inline void PublicarDyn(uint32_t c, const float vp[6], const int32_t sc[4], uint32_t dt, uint32_t dw, uint32_t dc,
-                        uint32_t be, float bc, float bcl, float bs, uint32_t zclip = 1) {
+                        uint32_t be, float bc, float bcl, float bs, uint32_t zclip = 1, uint32_t modo = 0,
+                        const uint32_t* pof = nullptr) {
 	if (c >= 4) return;
 	auto&          d  = g_dyn[c];
 	const uint32_t s0 = g_dyn_seq[c].load(std::memory_order_relaxed);
@@ -106,6 +121,7 @@ inline void PublicarDyn(uint32_t c, const float vp[6], const int32_t sc[4], uint
 	d.depth_test = dt, d.depth_write = dw, d.depth_compare = dc, d.bias_enable = be;
 	d.bias_constant = bc, d.bias_clamp = bcl, d.bias_slope = bs;
 	d.zclip = zclip;
+	if (pof != nullptr) PublicarRaw(d, modo, pof); else d.raw_ok = 0;
 	std::atomic_thread_fence(std::memory_order_release);
 	g_dyn_seq[c].store((s0 | 1u) + 1u, std::memory_order_release);
 }
@@ -121,6 +137,7 @@ struct DynDraw {
 	std::atomic<uint32_t> seq {0}; // (seqlock: impar escribiendo; 0 nunca)
 	uint32_t              cull = 0, face = 0, be = 0;
 	float                 bc = 0, bcl = 0, bs = 0;
+	uint32_t              raw_ok = 0, raw_modo = 0, raw_pof[6] {}; // (12-07n)
 };
 inline DynDraw               g_dyn_primero[4];
 inline std::atomic<uint32_t> g_dyn_ord[4] {}; // (draws vistos desde el punto de inicio; lo pone a 0 el punto de inicio)
@@ -148,17 +165,21 @@ inline std::atomic<uint64_t> g_filas_cmp[4][3] {}; // (en el punto de fin: draws
 	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_RAS_DRAW"); return v != nullptr && v[0] == '1'; }();
 	return on;
 }
-inline void PublicarDynPrimero(uint32_t c, uint32_t cull, uint32_t face, uint32_t be, float bc, float bcl, float bs) {
+inline void PublicarDynPrimero(uint32_t c, uint32_t cull, uint32_t face, uint32_t be, float bc, float bcl, float bs,
+                               uint32_t modo = 0, const uint32_t* pof = nullptr) {
 	if (c >= 4 || g_dyn_ord[c].fetch_add(1, std::memory_order_relaxed) != 0) return;
 	DynDraw&       d  = g_dyn_primero[c];
 	const uint32_t s0 = d.seq.load(std::memory_order_relaxed);
 	d.seq.store(s0 | 1u, std::memory_order_relaxed);
 	std::atomic_thread_fence(std::memory_order_release);
 	d.cull = cull, d.face = face, d.be = be, d.bc = bc, d.bcl = bcl, d.bs = bs;
+	d.raw_ok = pof != nullptr ? 1u : 0u, d.raw_modo = modo;
+	if (pof != nullptr) for (int i = 0; i < 6; ++i) d.raw_pof[i] = pof[i];
 	std::atomic_thread_fence(std::memory_order_release);
 	d.seq.store((s0 | 1u) + 1u, std::memory_order_release);
 }
-[[nodiscard]] inline bool LeerDynPrimero(uint32_t c, uint32_t& cull, uint32_t& face, uint32_t& be, float& bc, float& bcl, float& bs) {
+[[nodiscard]] inline bool LeerDynPrimero(uint32_t c, uint32_t& cull, uint32_t& face, uint32_t& be, float& bc, float& bcl, float& bs,
+                                         Dyn* raw = nullptr) {
 	if (c >= 4) return false;
 	const DynDraw& d = g_dyn_primero[c];
 	for (int i = 0; i < 4; ++i) {
@@ -166,6 +187,10 @@ inline void PublicarDynPrimero(uint32_t c, uint32_t cull, uint32_t face, uint32_
 		if (s0 == 0) return false;
 		if ((s0 & 1u) != 0) continue;
 		cull = d.cull, face = d.face, be = d.be, bc = d.bc, bcl = d.bcl, bs = d.bs;
+		if (raw != nullptr) {
+			raw->raw_ok = d.raw_ok, raw->raw_modo = d.raw_modo;
+			for (int k = 0; k < 6; ++k) raw->raw_pof[k] = d.raw_pof[k];
+		}
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (d.seq.load(std::memory_order_relaxed) == s0) return true;
 	}

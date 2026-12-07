@@ -578,9 +578,16 @@ static ResolvedDynamicState ResolveGraphicsDynamicParams(const Buffer& buffer, b
 		const auto& s = out.scissors[0];
 		const float   vp[6] {v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth};
 		const int32_t sc[4] {s.offset.x, s.offset.y, static_cast<int32_t>(s.extent.width), static_cast<int32_t>(s.extent.height)};
+		// (12-07n) crudos de modo y POLY_OFFSET (la base para mezclar los registros sueltos de cada draw nativo)
+		const uint32_t raw_modo = (mode.cull_front ? 1u : 0u) | (mode.cull_back ? 2u : 0u) | (mode.face ? 4u : 0u) |
+		                          (mode.poly_offset_front_enable ? 1u << 11u : 0u) | (mode.poly_offset_back_enable ? 1u << 12u : 0u);
+		const uint32_t raw_pof[6] {static_cast<uint32_t>(static_cast<uint8_t>(poly_offset.neg_num_db_bits)) | (poly_offset.db_is_float_fmt ? 1u << 8u : 0u),
+		                           std::bit_cast<uint32_t>(poly_offset.clamp), std::bit_cast<uint32_t>(poly_offset.front_scale),
+		                           std::bit_cast<uint32_t>(poly_offset.front_offset), std::bit_cast<uint32_t>(poly_offset.back_scale),
+		                           std::bit_cast<uint32_t>(poly_offset.back_offset)};
 		RnSombras::PublicarDyn(c, vp, sc, out.depth_test, out.depth_write, static_cast<uint32_t>(out.depth_compare),
 		                       out.depth_bias_enable, out.bias_constant, out.bias_clamp, out.bias_slope,
-		                       ctx.GetClipControl().IsZClipEnabled() ? 1u : 0u);
+		                       ctx.GetClipControl().IsZClipEnabled() ? 1u : 0u, raw_modo, raw_pof);
 		{ // (12-07l) diagnostico del sesgo: draws del emulador de la cascada sin recorte en Z (PA_CL_CLIP_CNTL ZCLIP_*_DISABLE:
 		  // el pipeline nativo SI recorta) y cambios de sesgo entre draws seguidos (el nativo usa la base heredada)
 			const auto& cc = ctx.GetClipControl();
@@ -594,7 +601,7 @@ static ResolvedDynamicState ResolveGraphicsDynamicParams(const Buffer& buffer, b
 		if (RnSombras::RasDrawOn()) // (12-07c) el estado heredado: el del primer draw tras el punto de inicio
 			RnSombras::PublicarDynPrimero(c, (mode.cull_front ? uint32_t {VK_CULL_MODE_FRONT_BIT} : 0u) | (mode.cull_back ? uint32_t {VK_CULL_MODE_BACK_BIT} : 0u),
 			                              mode.face ? uint32_t {VK_FRONT_FACE_CLOCKWISE} : uint32_t {VK_FRONT_FACE_COUNTER_CLOCKWISE},
-			                              out.depth_bias_enable, out.bias_constant, out.bias_clamp, out.bias_slope);
+			                              out.depth_bias_enable, out.bias_constant, out.bias_clamp, out.bias_slope, raw_modo, raw_pof);
 	}
 	// (RENDER-NATIVO F3b, KYTY_RN_PREPASO; native/rn/rn-prepaso.h) Lo mismo para la profundidad previa en curso, por variante
 	// (la clave de DB_DEPTH_CONTROL / PA_SU_SC_MODE_CNTL que decide este estado: la misma que calcula el hilo del juego).

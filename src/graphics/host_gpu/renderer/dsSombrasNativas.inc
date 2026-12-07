@@ -2285,10 +2285,10 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			cand(R.px_geom[c], "geometria (nativo mas cerca por mas que el sesgo: otra malla/LOD/fundido/cara)");
 			cand(R.px_sesgo[c], "sesgo/rasterizado (nativo mas cerca por <= cota de sesgo)");
 			cand(cob, "cobertura que falta (draws que la lista no lleva)");
-			std::printf("[rn-sombras-clip] cascada %u: draws emulados %llu, sin recorte Z %llu, sin recorte %llu, cambios de sesgo entre draws %llu, listas nativas sin recorte Z (=ZCLIP) %llu, draws con el sesgo activado/quitado por su modo (=SESGO_DRAW) %llu, sin valores heredados %llu\n", c,
+			std::printf("[rn-sombras-clip] cascada %u: draws emulados %llu, sin recorte Z %llu, sin recorte %llu, cambios de sesgo entre draws %llu, listas nativas sin recorte Z (=ZCLIP) %llu, draws con el sesgo activado/quitado por su modo (=SESGO_DRAW) %llu, sin valores heredados %llu, POLY_OFFSET propio parcial mezclado (=POF_DRAW) %llu\n", c,
 			            static_cast<unsigned long long>(RnSombras::g_diag_draws[c].load()), static_cast<unsigned long long>(RnSombras::g_diag_sin_zclip[c].load()),
 			            static_cast<unsigned long long>(RnSombras::g_diag_sin_clip[c].load()), static_cast<unsigned long long>(RnSombras::g_diag_bias_cambios[c].load()), static_cast<unsigned long long>(RnSombras::g_listas_sin_zclip[c].load()),
-			            static_cast<unsigned long long>(RnSombras::g_sesgo_modo[c].load()), static_cast<unsigned long long>(RnSombras::g_sesgo_sin_valores[c].load()));
+			            static_cast<unsigned long long>(RnSombras::g_sesgo_modo[c].load()), static_cast<unsigned long long>(RnSombras::g_sesgo_sin_valores[c].load()), static_cast<unsigned long long>(RnSombras::g_pof_parcial[c].load()));
 			std::printf("[rn-sombras-estado] cascada %u: validada %s%s | ERROR px: sesgo %llu (en %llu comparaciones), geometria %llu (en %llu) | "
 			            "cobertura que falta %llu px | sin_malla %llu | draws sin modo propio %llu, sin sesgo propio %llu (=RAS_DRAW: listas con la base "
 			            "heredada %llu, sin ella %llu; base distinta de la del ultimo draw en %llu listas, en el sesgo %llu) | filas de objetos: al cerrar (=RELEER) iguales %llu cambiadas %llu ilegibles/redescrito distinto %llu, con el PS cambiado %llu, t3 cambiado %llu; al ejecutar el "

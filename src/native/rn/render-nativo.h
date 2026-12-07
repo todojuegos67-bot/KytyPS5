@@ -260,6 +260,7 @@ struct Rec {
 	// (0x2DE..0x2E3: formato, clamp, escala/offset delante y detras). ras_ok: bit 0 modo, bit 1 poly offset.
 	uint32_t ras_ok = 0, ras_modo = 0;
 	uint32_t ras_pof[6] {};
+	uint32_t ras_pof_mask = 0; // (12-07n) registros POLY_OFFSET propios de este draw (bit i: DB_FMT_CNTL + i), aunque falten otros
 	// (diagnostico 12-03, log 20261203-092534-604: prog_es/prog_ps DISTINTOS) De donde salio el programa ES / PS: la palabra
 	// de memoria (en la DCB para SET_SH_REG directo, en el bloque del juego para SET_SH_REG_INDIRECT) y su tipo.
 	const uint32_t* es_src = nullptr;
@@ -1061,7 +1062,12 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 	if (s.HasCx(P::PA_SU_SC_MODE_CNTL)) r.ras_ok |= 1u, r.ras_modo = s.cx[P::PA_SU_SC_MODE_CNTL];
 	{
 		bool todos = true;
-		for (uint32_t i = 0; i < 6; ++i) todos = todos && s.HasCx(P::PA_SU_POLY_OFFSET_DB_FMT_CNTL + i);
+		r.ras_pof_mask = 0;
+		for (uint32_t i = 0; i < 6; ++i) {
+			const bool h = s.HasCx(P::PA_SU_POLY_OFFSET_DB_FMT_CNTL + i);
+			todos = todos && h;
+			if (h) r.ras_pof[i] = s.cx[P::PA_SU_POLY_OFFSET_DB_FMT_CNTL + i], r.ras_pof_mask |= 1u << i;
+		}
 		if (todos) {
 			r.ras_ok |= 2u;
 			for (uint32_t i = 0; i < 6; ++i) r.ras_pof[i] = s.cx[P::PA_SU_POLY_OFFSET_DB_FMT_CNTL + i];

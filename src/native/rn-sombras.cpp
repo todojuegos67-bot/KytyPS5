@@ -61,7 +61,7 @@ struct Dibujo {
 	uint32_t snap[9], snap_mask; // (12-07e) registros de Describe (RenderNativo::Redescribir)
 	int32_t  snap_i32;
 	uint64_t cam_src, cam_dst;
-	uint32_t ras_ok, ras_modo, ras_pof[6]; // (12-03: rasterizado de este draw; ver RenderNativo::Rec)
+	uint32_t ras_ok, ras_modo, ras_pof[6], ras_pof_mask; // (12-03: rasterizado de este draw; ver RenderNativo::Rec)
 	// (F2c) PS que descarta (gpu_rn_sombras_ps.frag): ver RenderNativo::Rec
 	uint32_t frag;
 	float    fp[12];
@@ -258,7 +258,7 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	d.istart  = r.istart;
 	d.index32 = r.index32;
 	d.vs      = r.vs;
-	d.ras_ok  = r.ras_ok, d.ras_modo = r.ras_modo;
+	d.ras_ok  = r.ras_ok, d.ras_modo = r.ras_modo, d.ras_pof_mask = r.ras_pof_mask;
 	std::memcpy(d.ras_pof, r.ras_pof, sizeof(d.ras_pof));
 	std::memcpy(d.push, r.obj, sizeof(r.obj));
 	d.obj_addr = r.obj_addr;
@@ -922,7 +922,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	if (RasDrawOn()) { // (12-07c) base = estado heredado por la cascada (primer draw), no el del ultimo draw
 		uint32_t cu = 0, fa = 0, be = 0;
 		float    bc = 0, bcl = 0, bs = 0;
-		if (LeerDynPrimero(c, cu, fa, be, bc, bcl, bs)) {
+		if (LeerDynPrimero(c, cu, fa, be, bc, bcl, bs, &d)) {
 			if (d.cull != cu || d.face != fa || d.bias_enable != be || d.bias_constant != bc || d.bias_clamp != bcl || d.bias_slope != bs) {
 				g_base_distinta[c].fetch_add(1, std::memory_order_relaxed); // (12-07d: la base heredada no es la del ultimo draw)
 				if (d.bias_slope != bs || d.bias_constant != bc || d.bias_enable != be) g_base_sesgo_distinto[c].fetch_add(1, std::memory_order_relaxed);
@@ -1182,7 +1182,36 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		bool     operator==(const Ras&) const = default;
 	};
 	Ras ras_ahora {d.cull, d.face, d.bias_enable, d.bias_constant, d.bias_clamp, d.bias_slope};
+	// (12-07n, KYTY_RN_SOMBRAS_POF_DRAW) Con los crudos de la base: modo = el propio o el heredado; POLY_OFFSET = cada
+	// registro propio del draw sobre los heredados (el emulador, pm4Handlers.cpp HwCtxSetPolyOffsetRegister, cambia uno a
+	// uno); sesgo como renderDraw.cpp. Exactamente lo que resuelve el emulador para ese draw.
+	const bool pof_draw = PofDrawOn() && d.raw_ok != 0;
+	const auto ras_crudo = [&](const Dibujo& dr) {
+		const uint32_t m = (dr.ras_ok & 1u) != 0 ? dr.ras_modo : d.raw_modo;
+		uint32_t       p[6];
+		for (uint32_t i = 0; i < 6; ++i) p[i] = (dr.ras_pof_mask >> i & 1u) != 0 ? dr.ras_pof[i] : d.raw_pof[i];
+		if (dr.ras_pof_mask != 0 && dr.ras_pof_mask != 0x3fu) g_pof_parcial[c].fetch_add(1, std::memory_order_relaxed);
+		const bool cf = (m & 1u) != 0, cbk = (m & 2u) != 0;
+		Ras x {};
+		x.cull = (cf ? uint32_t {VK_CULL_MODE_FRONT_BIT} : 0u) | (cbk ? uint32_t {VK_CULL_MODE_BACK_BIT} : 0u);
+		x.face = (m & 4u) != 0 ? uint32_t {VK_FRONT_FACE_CLOCKWISE} : uint32_t {VK_FRONT_FACE_COUNTER_CLOCKWISE};
+		if ((dr.ras_ok & 1u) == 0) x.cull = d.cull, x.face = d.face; // (cull/cara heredados: los ya resueltos)
+		const bool uf = (m >> 11u & 1u) != 0 && !cf, ub = (m >> 12u & 1u) != 0 && !cbk;
+		x.be = uf || ub ? 1u : 0u;
+		if (x.be != 0) {
+			float f[6];
+			std::memcpy(f, p, sizeof(f));
+			const int8_t neg  = static_cast<int8_t>(p[0] & 0xffu);
+			const bool   flot = (p[0] >> 8u & 1u) != 0;
+			const float  off  = uf ? f[3] : f[5];
+			x.bc  = flot ? off : std::ldexp(off, 24 + neg);
+			x.bcl = f[1];
+			x.bs  = (uf ? f[2] : f[4]) / 16.0f;
+		}
+		return x;
+	};
 	const auto ras_de = [&](const Dibujo& dr) {
+		if (pof_draw) return ras_crudo(dr);
 		Ras x = {d.cull, d.face, d.bias_enable, d.bias_constant, d.bias_clamp, d.bias_slope};
 		const uint32_t m = dr.ras_modo;
 		const bool cf = (m & 1u) != 0, cbk = (m & 2u) != 0;
