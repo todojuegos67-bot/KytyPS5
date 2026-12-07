@@ -763,7 +763,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			            "%llu, en cola %zu | no se pueden por motivo: tamano %llu, vertices a cero/basura %llu, UV %llu, lectura %llu, "
 			            "indices fuera del V# %llu, sin sitio %llu | REINTENTOS %llu, recuperadas %llu | motivo vertices: cero+GPU %llu, "
 			            "cero+limpia(streaming) %llu, basura+GPU %llu, basura+limpia(formato) %llu | lectura de vuelta de la GPU (=MALLAS_GPU, copia GPU->GPU) "
-			            "pedidas %llu copiadas %llu sin bufer en la cache %llu, recopiadas por fotograma (=2) %llu, mallas dinamicas %llu\n",
+			            "pedidas %llu copiadas %llu sin bufer en la cache %llu, recopiadas por fotograma (=2) %llu, mallas dinamicas %llu | ALIAS (draws dinamicos servidos con su V# de este fotograma) %llu, choques %llu\n",
 			            static_cast<unsigned long long>(Mallas::g_listas.load()), static_cast<unsigned long long>(Mallas::g_fallos.load()),
 			            double(Mallas::g_bytes.load()) / 1e6, static_cast<unsigned long long>(Mallas::Bytes >> 20u),
 			            static_cast<unsigned long long>(Mallas::g_lleno.load()), cola,
@@ -774,7 +774,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			            static_cast<unsigned long long>(Mallas::g_m1[0].load()), static_cast<unsigned long long>(Mallas::g_m1[1].load()),
 			            static_cast<unsigned long long>(Mallas::g_m1[2].load()), static_cast<unsigned long long>(Mallas::g_m1[3].load()),
 			            static_cast<unsigned long long>(RnSombras::g_mg_pedidas.load()), static_cast<unsigned long long>(RnSombras::g_mg_copiadas.load()),
-			            static_cast<unsigned long long>(RnSombras::g_mg_sin_bufer.load()), static_cast<unsigned long long>(RnSombras::g_rf_copias.load()), static_cast<unsigned long long>(RnSombras::g_rf_dinamicas.load()));
+			            static_cast<unsigned long long>(RnSombras::g_mg_sin_bufer.load()), static_cast<unsigned long long>(RnSombras::g_rf_copias.load()), static_cast<unsigned long long>(RnSombras::g_rf_dinamicas.load()),
+			            static_cast<unsigned long long>(RnSombras::g_alias_usadas.load()), static_cast<unsigned long long>(RnSombras::g_alias_choque.load()));
 			std::fflush(stdout);
 		}
 	}
@@ -985,13 +986,49 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		if (dr.frag != 0) k.uvstride = dr.uvstride, k.uvrecords = dr.uvrecords, k.uvword3 = dr.uvword3;
 		bool                  pedida = false;
 		const Mallas::Entrada* m     = Mallas::Buscar(k, pedida);
+		// (12-07j) Draw DINAMICO: los mismos indices (ibase, inicio, cuenta) con otro V# base que la vez anterior (mallas que la
+		// GPU reescribe cada fotograma en un anillo: cada V# nuevo era una clave nueva -> pedida -> "sin_malla" ESE fotograma
+		// -> instancia descartada entera; log 20261207-084427-401: sin_malla c0 193, c1 504, c2 292, c3 317 con "mallas
+		// dinamicas 53"). Con MALLAS_GPU=2: si la clave exacta no esta lista, se usa la entrada lista de los mismos indices
+		// (ALIAS: mismos indices -> mismo rango [lo, hi] y mismo sitio de vertices) y sus vertices se recopian GPU->GPU desde
+		// el V# de ESTE draw antes de ejecutar la lista (refresco). La misma entrada con dos V# distintos en una lista: no.
+		struct Alias {
+			std::atomic<uint64_t> clave {0};
+			std::atomic<uint32_t> entrada {0}; // (indice + 1)
+		};
+		static Alias   alias[1u << 14u];
+		const uint64_t ca = ((dr.ibase * 0x9E3779B97F4A7C15ull) ^ (uint64_t {dr.istart} << 20u) ^ dr.icount ^ (uint64_t {k.index32} << 63u) ^
+		                     (k.uvbase * 0xC2B2AE3D27D4EB4Full) ^ (uint64_t {k.vbytes} << 40u)) | 1u;
+		Alias&         al = alias[(ca >> 18u) & ((1u << 14u) - 1u)];
+		bool           por_alias = false;
+		if (m != nullptr && m->gpu_bytes != 0 && MallasGpuRefresco()) {
+			al.entrada.store(static_cast<uint32_t>(m - Mallas::g_e) + 1u, std::memory_order_relaxed);
+			al.clave.store(ca, std::memory_order_release);
+		} else if (m == nullptr && MallasGpuRefresco() && AliasOn() && al.clave.load(std::memory_order_acquire) == ca) {
+			const uint32_t ie = al.entrada.load(std::memory_order_relaxed);
+			if (ie != 0 && ie <= Mallas::N) {
+				const Mallas::Entrada& a = Mallas::g_e[ie - 1u];
+				const Mallas::Clave&   ak = a.k;
+				if (a.estado.load(std::memory_order_acquire) == 2u && a.gpu_bytes != 0 && ak.ibase == k.ibase && ak.istart == k.istart &&
+				    ak.icount == k.icount && ak.index32 == k.index32 && ak.vbytes == k.vbytes && ak.uvbase == k.uvbase &&
+				    ak.uvstride == k.uvstride && ak.uvrecords == k.uvrecords && ak.uvword3 == k.uvword3) {
+					m = &a, por_alias = true;
+				}
+			}
+		}
 		if (m == nullptr) {
 			if (pedida) Suma(c, CSubidas); // (pedidas al hilo rn-mallas)
 			return false;
 		}
-		en.vb = en.ib = Mallas::g_buf;
-		en.vo = m->vo, en.io = m->io, en.voff = m->voff, en.first = 0;
 		if (m->gpu_bytes != 0 && MallasGpuRefresco()) {
+			// (el V# de ESTE draw: con alias la entrada guarda el de otro fotograma; lo = -voff)
+			const uint64_t va = dr.vbase + uint64_t(-int64_t {m->voff}) * 12u;
+			const uint32_t ie = static_cast<uint32_t>(m - Mallas::g_e);
+			for (const auto& r: refresco)
+				if (r.entrada == ie && r.va != va) {
+					g_alias_choque.fetch_add(1, std::memory_order_relaxed);
+					return false; // (otro draw de esta lista ya la usa con otro V#)
+				}
 			// (12-07i) solo las dinamicas: este draw (ibase, inicio, cuenta) visto antes con otro V# base
 			struct Visto {
 				std::atomic<uint64_t> clave {0}, vbase {0};
@@ -1005,15 +1042,17 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			} else if (v.vbase.exchange(dr.vbase, std::memory_order_relaxed) != dr.vbase && v.dinamica.exchange(1, std::memory_order_relaxed) == 0) {
 				g_rf_dinamicas.fetch_add(1, std::memory_order_relaxed);
 			}
-			if (v.dinamica.load(std::memory_order_relaxed) != 0)
-				refresco.push_back({static_cast<uint32_t>(m - Mallas::g_e), m->gpu_va, m->gpu_bytes, m->gpu_dst});
+			if (por_alias || v.dinamica.load(std::memory_order_relaxed) != 0) refresco.push_back({ie, va, m->gpu_bytes, m->gpu_dst});
+			if (por_alias) g_alias_usadas.fetch_add(1, std::memory_order_relaxed);
 		}
+		en.vb = en.ib = Mallas::g_buf;
+		en.vo = m->vo, en.io = m->io, en.voff = m->voff, en.first = 0;
 		if (dr.frag != 0) en.uvb = Mallas::g_buf, en.uvo = m->uvo;
 		return true;
 	};
 	std::vector<Enlace> enl(e.dibujos.size());
 	uint32_t            listos = 0;
-	uint64_t            tex_usadas[4] {};
+	uint64_t            tex_usadas[TexW] {};
 	uint32_t            sin_tex = 0;
 	for (size_t k = 0; k < e.dibujos.size(); ++k) {
 		const auto& dr = e.dibujos[k];

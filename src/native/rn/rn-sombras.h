@@ -179,11 +179,17 @@ inline std::atomic<bool>     g_proven[4] {};
 
 // ---- puntos y tramos que el hilo de render tiene que acompanar (direccion del paquete -> que es) ----
 enum Tipo : uint32_t { TInicio = 0, TFin = 1, TSustituir = 2 };
+// (12-07j) Log 20261207-084427-401: "texturas resueltas 255" en todas las cascadas = la tabla de 256 LLENA (las entradas no
+// se liberan); toda textura nueva despues -> BuscarTex -1 para siempre -> "omitidos sin textura" (c0 3964, c1 7658, c2
+// 4382) -> la lista no lleva esos draws: "cobertura que falta" en VERIFICAR y la instancia descartada en SUSTITUIR.
+// 2048 entradas (y 16 -> 64 sondeos).
+constexpr uint32_t TexN = 2048;
+constexpr uint32_t TexW = TexN / 64u; // (palabras de 64 bits de la mascara de texturas de una lista)
 struct Punto {
 	std::atomic<uint64_t> key {0}; // 0 libre, 1 ocupado
 	uint32_t              cascada = 0, tipo = 0, draws = 0;
 	uint64_t              tsc = 0; // (uno que nunca llego -DCB no recorrido- se reutiliza pasado ~1 s)
-	uint64_t              tex[4] {}; // (F2c) las texturas de g_tex que usa su lista (bit por entrada)
+	uint64_t              tex[TexW] {}; // (F2c) las texturas de g_tex que usa su lista (bit por entrada)
 };
 constexpr uint32_t PuntosN = 64;
 inline Punto       g_puntos[PuntosN];
@@ -203,7 +209,7 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 		}
 		g_puntos[i].cascada = cascada, g_puntos[i].tipo = tipo, g_puntos[i].draws = draws;
 		g_puntos[i].tsc = __rdtsc();
-		for (int k = 0; k < 4; ++k) g_puntos[i].tex[k] = tex != nullptr ? tex[k] : 0;
+		for (uint32_t k = 0; k < TexW; ++k) g_puntos[i].tex[k] = tex != nullptr ? tex[k] : 0;
 		if (!viejo) g_puntos_n.fetch_add(1, std::memory_order_relaxed);
 		g_puntos[i].key.store(a, std::memory_order_release);
 		return true;
@@ -220,7 +226,7 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 		if (p.key.load(std::memory_order_acquire) != a) continue;
 		*cascada = p.cascada, *tipo = p.tipo, *draws = p.draws;
 		if (tex != nullptr)
-			for (int k = 0; k < 4; ++k) tex[k] = p.tex[k];
+			for (uint32_t k = 0; k < TexW; ++k) tex[k] = p.tex[k];
 		if (quitar) {
 			g_puntos_n.fetch_sub(1, std::memory_order_relaxed);
 			p.key.store(0, std::memory_order_release);
@@ -241,7 +247,6 @@ struct Tex {
 	std::atomic<uint32_t> estado {0}; // 0 nada, 1 pedida, 2 lista, 3 no se puede (nula, formato, ...)
 	std::atomic<uint64_t> vista {0}, muestreador {0};
 };
-constexpr uint32_t   TexN = 256;
 inline Tex           g_tex[TexN];
 inline std::atomic<uint32_t> g_tex_pedidas {0};
 [[nodiscard]] inline uint64_t TexClave(const uint32_t t[8], const uint32_t s[4]) {
@@ -253,7 +258,7 @@ inline std::atomic<uint32_t> g_tex_pedidas {0};
 // (hilo del juego) La entrada de (T#, S#) si esta lista (vista, muestreador); -1 si no (queda pedida) o no se puede.
 [[nodiscard]] inline int BuscarTex(const uint32_t t[8], const uint32_t s[4], uint64_t& vista, uint64_t& mu) {
 	const uint64_t k = TexClave(t, s);
-	for (uint32_t n = 0, i = static_cast<uint32_t>(k >> 56u); n < 16; ++n, i = (i + 1) & (TexN - 1)) {
+	for (uint32_t n = 0, i = static_cast<uint32_t>(k >> 53u) & (TexN - 1); n < 64; ++n, i = (i + 1) & (TexN - 1)) {
 		Tex&     e = g_tex[i];
 		uint64_t c = e.clave.load(std::memory_order_acquire);
 		if (c == 0) {
@@ -313,6 +318,13 @@ inline std::atomic<uint64_t>  g_rf_copias {0};
 // cuenta) con un V# base distinto al de la vez anterior (doble bufer que la GPU reescribe, c3: 0x3b968fe60 / 0x3b96482a0).
 // Las escritas una vez (carga) se quedan con la primera copia.
 inline std::atomic<uint64_t>  g_rf_dinamicas {0};
+// (12-07j) Alias de mallas dinamicas (KYTY_RN_SOMBRAS_ALIAS, ENCENDIDO por defecto con MALLAS_GPU=2; =0 lo apaga): draws
+// servidos con la entrada de los mismos indices y su V# de este fotograma; choques = misma entrada con dos V# en una lista.
+inline std::atomic<uint64_t>  g_alias_usadas {0}, g_alias_choque {0};
+[[nodiscard]] inline bool AliasOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_ALIAS"); return v == nullptr || v[0] != '0'; }();
+	return on;
+}
 // (12-07i) Comparaciones buenas seguidas por cascada (hilo de render): con muchas, el control de SUSTITUIR se espacia.
 inline std::atomic<uint32_t>  g_ok_seguidas[4] {};
 // (12-07i) Ahorro: ns del hilo de render por tramo emulado (de inicio a fin, al verificar) y por tramo sustituido.

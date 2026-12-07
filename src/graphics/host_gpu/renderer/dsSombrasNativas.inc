@@ -2337,6 +2337,10 @@ bool RenderExecutor::RnSombrasTexturas(CommandBuffer& buffer, const uint64_t* us
 	}
 	if (usadas == nullptr) return true;
 	for (uint32_t i = 0; i < RnSombras::TexN; ++i) {
+		if ((i & 63u) == 0 && usadas[i >> 6u] == 0) {
+			i += 63u;
+			continue;
+		}
 		if ((usadas[i >> 6u] >> (i & 63u) & 1u) == 0) continue;
 		auto& e = RnSombras::g_tex[i];
 		if (e.estado.load(std::memory_order_acquire) != 2) return false;
@@ -2366,7 +2370,7 @@ bool RenderExecutor::RnSombrasTexturas(CommandBuffer& buffer, const uint64_t* us
 // traduce como siempre).
 bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packet) {
 	uint32_t c = 0, tipo = 0, draws = 0;
-	uint64_t tex[4] {};
+	uint64_t tex[RnSombras::TexW] {};
 	if (!RnSombras::Mirar(packet, false, &c, &tipo, &draws, tex)) return true; // (no es nuestro: otro pase)
 	auto& R = g_rns;
 	c &= 3u;
@@ -2388,7 +2392,7 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 	};
 	// (F2c) Texturas: las pedidas por el hilo del juego se resuelven aqui (en cualquier punto); las que usa ESTA lista se
 	// vuelven a resolver (la vista tiene que ser la grabada) y pasan a lectura antes de ejecutarla.
-	const bool usa_tex = draws != 0 && tipo != RnSombras::TInicio && (tex[0] | tex[1] | tex[2] | tex[3]) != 0;
+	const bool usa_tex = draws != 0 && tipo != RnSombras::TInicio && std::any_of(tex, tex + RnSombras::TexW, [](uint64_t w) { return w != 0; });
 	if (usa_tex || RnSombras::g_tex_pedidas.load(std::memory_order_acquire) != 0) {
 		if (buffer.IsInvalid() || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active() ||
 		    SkipShader::g_any.load(std::memory_order_relaxed)) {
