@@ -1,5 +1,11 @@
 #pragma once
-// (bda-acotada, 12-03) KYTY_BDA_ACOTADA=1 (APAGADO por defecto; =2 VERIFICAR; KYTY_BDA_ACOTADA_AB=1 en una ventana de
+// (pingpong-bda, 12-07) ENCENDIDO POR DEFECTO (KYTY_BDA_ACOTADA=0 lo apaga). Log 20261207-041957-026: ~40K paginas/s de
+// ping-pong (fallo -> subida -> re-proteccion), 45 % de eboot+0xab4939 (FUN_00ab4882: floats de LOD/fundido en obj+0x174..
+// +0x188, datos de escena de CPU). Logs 20261203 [vigilancia-viva]: 29 MB/fot subidos = 28 de sincronia de region BDA (19-20
+// de bufferes que NO son bda_read) + <1 de usos directos: la sincronia de region sube y RE-PROTEGE paginas de la region de
+// 4 MiB que el shader no lee; el juego las vuelve a escribir y fallan otra vez. Acotada: lo de fuera queda sucio y sin
+// proteger (sin fallo al reescribirlo) hasta que algo lo lea de verdad.
+// (bda-acotada, 12-03) KYTY_BDA_ACOTADA=1 (antes APAGADO por defecto; =2 VERIFICAR; KYTY_BDA_ACOTADA_AB=1 en una ventana de
 // KYTY_CONVAR_AB). La sincronia de region de la lectura por puntero (BDA) sube SOLO lo que el shader va a leer.
 //
 // Causa (log 20261203-083713-846, build d28a9f9): cada preparacion BDA acotada (PrepareBdaReadRanges: los rangos que da el
@@ -32,8 +38,8 @@ inline std::atomic<int>* g_slot = nullptr;
 [[gnu::noinline]] inline int Leer() {
 	const char* v    = std::getenv("KYTY_BDA_ACOTADA");
 	const char* ab   = std::getenv("KYTY_CONVAR_AB");
-	int         modo = 0;
-	if (v != nullptr && (v[0] == '1' || v[0] == '2')) modo = v[0] - '0';
+	int         modo = 1; // (pingpong-bda, 12-07) ENCENDIDO por defecto; KYTY_BDA_ACOTADA=0 lo apaga
+	if (v != nullptr && (v[0] == '0' || v[0] == '1' || v[0] == '2')) modo = v[0] - '0';
 	else if (ab != nullptr && std::strstr(ab, "KYTY_BDA_ACOTADA_AB") != nullptr) modo = 3;
 	int esperado = -1;
 	if (g_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
@@ -41,7 +47,7 @@ inline std::atomic<int>* g_slot = nullptr;
 		            modo == 1   ? "ENCENDIDO: la sincronia de region BDA sube solo los rangos que lee el shader"
 		            : modo == 2 ? "VERIFICAR: acotada y, en 1 de cada 8 regiones, la de antes detras contando lo que faltaria dentro del rango leido"
 		            : modo == 3 ? "lo deciden las ventanas de KYTY_CONVAR_AB (KYTY_BDA_ACOTADA_AB)"
-		                        : "apagado (como antes; =1 lo enciende, =2 verifica)");
+		                        : "apagado (como antes; sin poner o =1 lo enciende, =2 verifica)");
 		std::fflush(stdout);
 		return modo;
 	}
@@ -108,7 +114,9 @@ inline void NoteReveto(uint64_t pages) noexcept {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_BDA_ACOTADA");
 		const char* ab = std::getenv("KYTY_CONVAR_AB");
-		return v != nullptr || (ab != nullptr && std::strstr(ab, "KYTY_BDA_ACOTADA_AB") != nullptr);
+		if (v != nullptr && v[0] == 'n') return false; // KYTY_BDA_ACOTADA=n: sin linea (encendido)
+		(void)ab;
+		return true; // (pingpong-bda) linea siempre: comprobar el efecto
 	}();
 	return on;
 }
