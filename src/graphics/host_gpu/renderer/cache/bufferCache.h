@@ -384,10 +384,7 @@ public:
 	[[nodiscard]] uint64_t CpuModificationEpoch(uint64_t vaddr, uint64_t size) const {
 		if (!GuestRange {vaddr, size}.Valid()) return 0;
 		if (::CensoCoh::On()) ::CensoCoh::Add(vaddr, ::CensoCoh::EpocaConsulta, 1); // (censo-coh)
-		{
-			const ::VetoPreciso::Scope sin_veto; // (veto-preciso) pregunta de epoca, no lectura de la GPU: sin veto
-			PolicyBeforeUse(vaddr, size, false); // (policy1)
-		}
+		PolicyBeforeUse(vaddr, size, false); // (policy1) (veto-preciso RETIRADO: sin veto aqui la epoca no ve escrituras -> datos viejos)
 		constexpr uint64_t MaxRegions = 64;
 		const uint64_t     first      = vaddr / TRACKER_REGION_SIZE;
 		const uint64_t     last       = (vaddr + size - 1) / TRACKER_REGION_SIZE;

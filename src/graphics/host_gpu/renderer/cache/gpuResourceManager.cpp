@@ -1,5 +1,6 @@
 #include "local/prot-crece.h" // (prot-crece)
 #include "local/veto-carga.h" // (veto-carga) KYTY_VETO_CARGA
+#include "local/veto-caduca.h" // (veto-caduca) KYTY_VETO_CADUCA
 #include "local/veto-preciso.h" // (veto-preciso) KYTY_VETO_PRECISO
 #include "local/faltas-reciclado.h" // (faltas3, KYTY_FALTAS_RECICLADO)
 #include "local/envio3.h"
@@ -857,6 +858,15 @@ void GpuResourceManager::SweepCpuWrites(SweepReason reason) {
 					const auto     t0    = std::chrono::steady_clock::now();
 					const uint64_t pages = m_buffer_cache.PolicyForgetBlocks();
 					::VetoCarga::Informe(now_ms, pages, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+				}
+			}
+			// (veto-caduca) KYTY_VETO_CADUCA=1: cada N s los vetos caducan (estado del arranque; lo que la GPU lee se re-veta).
+			if (::VetoCaduca::On()) {
+				const uint64_t now_ms = ::VetoCaduca::AhoraMs();
+				if (::VetoCaduca::Toca(now_ms)) {
+					const auto     t0    = std::chrono::steady_clock::now();
+					const uint64_t pages = m_buffer_cache.PolicyForgetBlocks();
+					::VetoCaduca::Informe(now_ms, pages, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 				}
 			}
 			// (nativo2) KYTY_DS_NATIVE_HEAP: the native pages the game wrote since the last sweep (the OS write watch,

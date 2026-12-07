@@ -12,6 +12,10 @@
 // siempre): se marcan CPU-modificadas (MarkNoWatchDirty, mueve la epoca), asi la sincronia sube sus bytes actuales
 // (correcto) y la CPU sigue escribiendolas sin fallo. Una pagina con bytes que la GPU lee de verdad la veta su uso
 // exacto (ObtainBuffer/BDA) igual que antes.
+// RETIRADO (log 20261207-100132-881): con =1 VETADA subio a 14-24K/s, VirtualProtect a 100-128K/s y las sombras c0/c1 se
+// rompieron. Motivo (codigo): la sincronia de region decide subir o no por la epoca CPU (SynchronizeRegion: stamp->epoch ==
+// epoch -> continue); una pagina sin vigilancia escrita por la CPU no mueve la epoca, asi que sin veto la sincronia se
+// salta datos nuevos (datos viejos a la GPU). El veto ahi es necesario. KYTY_VETO_PRECISO ya no cambia nada; solo queda la linea.
 // Linea "[veto-preciso]" cada ~5 s (tambien apagado, para comparar): paginas vetadas/s, evitadas/s, escrituras VETADA/s.
 #include <atomic>
 #include <chrono>
@@ -26,7 +30,7 @@ inline bool On() noexcept {
 		const char* v = std::getenv("KYTY_VETO_PRECISO");
 		const bool  r = v != nullptr && v[0] == '1';
 		std::printf("[veto-preciso] KYTY_VETO_PRECISO=%d: %s\n", r ? 1 : 0,
-		            r ? "ACTIVO (la pregunta de epoca de la sincronia de region no veta paginas: las marca CPU-modificadas)"
+		            r ? "RETIRADO (no cambia nada; ver veto-preciso.h)"
 		              : "apagado (como antes)");
 		return r;
 	}();
