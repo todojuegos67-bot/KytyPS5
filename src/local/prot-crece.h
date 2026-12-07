@@ -35,6 +35,9 @@ inline constexpr const char* OrigNames[OrigCount] = {"otros", "mprotect_juego", 
 inline std::atomic<int64_t>  g_write_pages {0};  // paginas con write_watchers > 0
 inline std::atomic<int64_t>  g_access_pages {0}; // paginas con access_watchers > 0
 inline std::atomic<int64_t>  g_overlap_pages {0}; // paginas con write_watchers >= 2 (objetos solapados)
+// (PICOS) escrituras de la CPU rechazadas por "VETADA antes" (gpuResourceManager, why 3), siempre contadas: con
+// KYTY_CBUF_GPU=2 deben caer de ~7700/s (log 073919: mediana 38411 por 5 s) a casi 0; lo que quede es otra estructura.
+inline std::atomic<uint64_t> g_vetadas {0};
 inline std::atomic<int64_t>  g_regs_write {0};   // altas - bajas de UpdatePageWatchers
 inline std::atomic<int64_t>  g_regs_read {0};    // altas - bajas de UpdateReadWatchers
 inline std::atomic<uint64_t> g_reapply_calls[OrigCount];
@@ -93,6 +96,8 @@ inline void NoteFrame(double ms, std::chrono::steady_clock::time_point now) {
 	const double   secs     = std::chrono::duration<double>(now - start).count();
 	const uint64_t vp_calls = g_vp_calls.load(std::memory_order_relaxed);
 	const uint64_t subida0  = last_calls[OrigSubida];
+	static uint64_t vetadas0 = 0;
+	const uint64_t  vetadas  = g_vetadas.load(std::memory_order_relaxed);
 	std::printf("[prot-crece] %.1f s, %u fotogramas: paginas vigiladas escritura %lld (por 2+ objetos %lld) lectura %lld; registros vivos "
 	            "escritura %lld lectura %lld; reapply por origen (llamadas/s paginas/s):",
 	            secs, frames, static_cast<long long>(g_write_pages.load()), static_cast<long long>(g_overlap_pages.load()),
@@ -114,11 +119,14 @@ inline void NoteFrame(double ms, std::chrono::steady_clock::time_point now) {
 		const double vps = static_cast<double>(vp_calls - win_vp_calls0) / secs;
 		std::printf("[picos] %.1f s (KYTY_CBUF_GPU=%d): protecciones VirtualProtect/s antes (log 073919) ~90000 -> ahora %.0f (%.0f ms/s, "
 		            "antes ~500); re-proteccion tras subir antes ~21000 llamadas/s -> ahora %.0f; liberaciones por fallo antes ~110 ms/s "
-		            "-> ahora %.1f; fotogramas %u, de mas de 25 ms %u, de mas de 33 ms %u, peor %.1f ms\n",
+		            "-> ahora %.1f; escrituras VETADA antes ~7700/s -> ahora %.0f; fotogramas %u, de mas de 25 ms %u, de mas de 33 ms %u, "
+		            "peor %.1f ms\n",
 		            secs, Loader::DemonsSoulsCbufGpu::g_mode.load(std::memory_order_relaxed), vps,
 		            static_cast<double>(vp_ns - win_vp_ns0) / 1e6 / secs,
 		            static_cast<double>(g_reapply_calls[OrigSubida].load(std::memory_order_relaxed) - subida0) / secs,
-		            static_cast<double>(fault_us - win_fault0) / 1e3 / secs, frames, over25, over33, worst_ms);
+		            static_cast<double>(fault_us - win_fault0) / 1e3 / secs, static_cast<double>(vetadas - vetadas0) / secs, frames,
+		            over25, over33, worst_ms);
+		vetadas0 = vetadas;
 	}
 	std::fflush(stdout);
 	start         = now;

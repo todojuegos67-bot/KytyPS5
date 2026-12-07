@@ -324,7 +324,7 @@ inline void Report(double secs) noexcept {
 		const uint64_t g[2] = {st ? st[0] : 0, st ? st[1] : 0};
 		std::printf("[cbuf-gpu] %.1f s (KYTY_CBUF_GPU=%d): bufferes redirigidos %llu (+%.0f/s), %.1f MB; cpuheap protecciones/s "
 		            "antes (log 081232) 12387 -> ahora %.0f\n",
-		            secs, st ? 1 : 0, static_cast<unsigned long long>(g[0]), static_cast<double>(g[0] - prev_g[0]) * ps,
+		            secs, Loader::DemonsSoulsCbufGpu::g_mode.load(), static_cast<unsigned long long>(g[0]), static_cast<double>(g[0] - prev_g[0]) * ps,
 		            static_cast<double>(g[1]) / 1048576.0, zona[FrameNativo::CCpuheap]);
 		prev_g[0] = g[0];
 		prev_g[1] = g[1];

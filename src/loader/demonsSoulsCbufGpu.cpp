@@ -35,6 +35,18 @@ void Install(Program* program) {
 	// o sin datos) -> GPUMemory en paginas propias. Asi ninguna pagina del cpuheap con objetos de dibujo (FUN_00ab46f0
 	// escribe obj+0x174..0x193 cada fotograma en 0xab4857/0xab4893/0xab4939/0xab4a3a) contiene bytes que use la GPU, y
 	// esas paginas no se vigilan: se acaba el ciclo fallo -> liberar -> subir -> re-proteger de cada fotograma.
+	// Riesgos revisados (Ghidra 01.007.000):
+	//  - GPUMemory 0x2ea0d00 es otro HeapAllocator (0x7f756f: bloque 0x6400000 en +0xd8 por 0x8020b0): si no cabe,
+	//    0x802745 pide otro bloque de max(100 MiB, tamano+0x30) a PlatformPageAllocator 0x801d00: crece, no se agota.
+	//    Cabecera del bloque en linea (0x30 B, antes del puntero): con alin 0x1000 cae en la pagina ANTERIOR, nunca
+	//    dentro de las paginas del CBuffer; con el tamano redondeado a 4 KiB la ultima pagina es solo suya.
+	//  - Esas paginas se vigilan como cualquier otra (RegionManager generico; zona "otros"), pero la CPU solo las escribe
+	//    al crear (memcpy 0x90954b, antes de que la GPU las use) y en Alloc/Free (cabeceras, otra pagina): sin ciclo.
+	//  - Liberacion: Destroy 0x9093c0/0x909410 -> cola diferida del backend 0x903460 -> Free por direccion (sirve igual
+	//    para GPUMemory; los flag 1 ya iban ahi).
+	//  - Fuera: flag 0x800 (V# a datos del llamador: mallas, estaticas), flag 2/0x1000 y AllocFrame 0x909890 (arena por
+	//    fotograma 0x2f643f0, memoria de frame con su propia politica). El V# en el objeto CBuffer (0x9098ba) lo lee la
+	//    CPU, no la GPU: su pagina dejaba de vetarse al salir de ella los datos.
 	mode = v == nullptr ? 0 : (v[0] == '1' ? 1 : (v[0] == '2' ? 2 : 0));
 	const bool on = mode != 0;
 	std::printf("[cbuf-gpu] KYTY_CBUF_GPU=%d: %s\n", mode,

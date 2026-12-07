@@ -425,6 +425,7 @@ bool GpuResourceManager::HandleFault(PageFaultAccess access, uint64_t fault_vadd
 			}
 			if (!done) ::Loader::DemonsSoulsWriteAudit::NoteNoWatchRefused(fault_vaddr, why); // (anuncio1: why, by reason)
 			if (!done && why == 3) ::VetoCarga::NotaRechazo(); // (veto-carga)
+			if (!done && why == 3) ::ProtCrece::g_vetadas.fetch_add(1, std::memory_order_relaxed); // (PICOS) linea [picos]
 			::Loader::DemonsSoulsWriteAudit::NoteNoWatch(fault_vaddr, done);
 			if (done) {
 				if (::Loader::DemonsSoulsWriteAudit::On()) ::Loader::DemonsSoulsWriteAudit::NoteWriteFault(fault_vaddr, 1);
