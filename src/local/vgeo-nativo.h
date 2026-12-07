@@ -17,7 +17,8 @@
 //     SkipShader, catalogos de copia/limpieza) y va directo al camino de tabla (pipeline cacheado, set, push data,
 //     dispatchIndirect). Si la tabla lo rechaza, sigue por el camino normal (contado aparte).
 // KYTY_NATIVO_VGEO=1 encendido; =2 validacion: 1 de cada 8 frames va por el camino normal entero y la linea
-// [nativo-vgeo] da los us/dispatch de cada camino (comparacion de coste; la imagen se compara a ojo: sin readback).
+// [nativo-vgeo] da los us/dispatch de cada camino y la linea "AHORRO hilo de render: X ms/fot" (la imagen se compara a
+// ojo: sin readback). =1 no mide tiempos (solo cuenta).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -208,6 +209,14 @@ inline void OnFrame(uint32_t frame) {
 	            "(camino normal entero) %.1f dispatches/f de sus frames, %.2f us/dispatch\n",
 	            f, fan / 1000.0 / f, fa / f, fa ? fan / 1000.0 / fa : 0.0, no / f, non / 1000.0 / f, arg / f,
 	            vn ? vn / (f / 8.0) : 0.0, vn ? vnn / 1000.0 / vn : 0.0);
+	// (=2) Lo ahorrado en el hilo de render: (us/dispatch del camino normal entero, frames de validacion - us/dispatch de
+	// la via corta) x dispatches/f por la via corta. Con =1 no se mide (sin relojes por dispatch).
+	if (Mode() == 2 && fa != 0 && vn != 0) {
+		const double us_corta = fan / 1000.0 / fa, us_normal = vnn / 1000.0 / vn;
+		std::printf("[nativo-vgeo] AHORRO hilo de render: %.3f ms/fot (%.2f us/dispatch normal - %.2f us/dispatch via corta = %.2f "
+		            "us x %.1f dispatches/f)\n",
+		            (us_normal - us_corta) * (fa / f) / 1000.0, us_normal, us_corta, us_normal - us_corta, fa / f);
+	}
 	std::fflush(stdout);
 }
 

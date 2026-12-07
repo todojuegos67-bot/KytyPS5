@@ -103,6 +103,14 @@ inline void Imprimir(int64_t ahora_ns) {
 	            static_cast<double>(n[0]) / 1e6 / s, static_cast<unsigned long long>(t[1]),
 	            t[1] ? static_cast<double>(n[1]) / 1e3 / t[1] : 0.0, static_cast<double>(n[1]) / 1e6 / s,
 	            static_cast<unsigned long long>(l), static_cast<unsigned long long>(p));
+	// (A/B) Lo ahorrado en el hilo de render si estuviera siempre encendido: (us/tramo 0 - us/tramo 1) x tramos/s (los
+	// dos lados juntos: el ritmo de tramos no depende del lado). ms/fot = este ms/s / los fps de la linea [fps].
+	if (t[0] != 0 && t[1] != 0) {
+		const double us0 = static_cast<double>(n[0]) / 1e3 / t[0], us1 = static_cast<double>(n[1]) / 1e3 / t[1];
+		std::printf("[copia-libera] AHORRO hilo de render: %.3f ms/s (%.2f - %.2f us/tramo x %.0f tramos/s); a 55 fps %.3f ms/fot\n",
+		            (us0 - us1) * static_cast<double>(t[0] + t[1]) / s / 1e3, us0, us1, static_cast<double>(t[0] + t[1]) / s,
+		            (us0 - us1) * static_cast<double>(t[0] + t[1]) / s / 1e3 / 55.0);
+	}
 	std::fflush(stdout);
 }
 

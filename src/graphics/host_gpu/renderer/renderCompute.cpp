@@ -1163,13 +1163,14 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	// a learned list of 48 CS (>= 2/f, rows emptied every 300 frames) took 157 of ~1320 dispatches/f.
 	struct VgeoTimer {
 		std::atomic<uint64_t>* count = nullptr; std::atomic<uint64_t>* ns = nullptr; uint64_t t0 = 0;
-		~VgeoTimer() { if (count != nullptr) { count->fetch_add(1, std::memory_order_relaxed); ns->fetch_add(VgeoNativo::Now() - t0, std::memory_order_relaxed); } }
+		// (Solo con =2 se mide el tiempo: con =1 dos relojes por dispatch, ~1.300/fot, se comerian parte de lo ahorrado.)
+		~VgeoTimer() { if (count != nullptr) { count->fetch_add(1, std::memory_order_relaxed); if (t0 != 0) ns->fetch_add(VgeoNativo::Now() - t0, std::memory_order_relaxed); } }
 	} vgeo_timer;
 	bool table_tried = false;
 	if (VgeoNativo::Mode() != 0) {
 		const uint64_t vgeo_cs = sh_ctx.GetCs().cs_regs.data_addr;
 		const auto&    paint   = SkipShader::Paint::Get();
-		vgeo_timer.t0          = VgeoNativo::Now();
+		vgeo_timer.t0          = VgeoNativo::Mode() == 2 ? VgeoNativo::Now() : 0;
 		if (VgeoNativo::TableFirst() && vgeo_cs != 0 && kyty_local_table_dispatch_mode.load(std::memory_order_relaxed) != 0 &&
 		    Spec::Current() == nullptr && !FrameCapture::Active() && !OndaDump::Recording() && !paint.list && !paint.live &&
 		    !Juego3::FixCapable() && (mode & (1u << 5u)) == 0 &&
