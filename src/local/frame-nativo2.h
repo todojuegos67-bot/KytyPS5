@@ -28,6 +28,9 @@
 #include <mutex>
 #include <thread>
 #include <utility>
+#ifdef _WIN32
+extern "C" __declspec(dllimport) int __stdcall Beep(unsigned long, unsigned long); // (v18f) kernel32, sin windows.h
+#endif
 #include <vector>
 #include <x86intrin.h>
 
@@ -921,7 +924,33 @@ inline void IsoPoll() {
 		env_bda = env("KYTY_FN2_SIN_BDA"), env_obtain = env("KYTY_FN2_SIN_OBTAIN"), env_texel = env("KYTY_FN2_SIN_TEXEL");
 	}
 	bool bda = env_bda, obtain = env_obtain, texel = env_texel;
-	if (FILE* f = std::fopen("fn2-aislar.txt", "rb"); f != nullptr) {
+	// (v18f) KYTY_FN2_AISLAR_CICLO=N: el propio emulador rota las fases cada N s (tras 60 s de arranque):
+	// 0 normal, 1 sin BDA, 2 sin OBTAIN, 3 sin TEXEL; avisa con fase+1 pitidos (Beep de Windows, hilo aparte).
+	static const int ciclo = [] { const char* v = std::getenv("KYTY_FN2_AISLAR_CICLO"); return v != nullptr ? std::atoi(v) : 0; }();
+	if (ciclo > 0) {
+		static const auto t0  = std::chrono::steady_clock::now();
+		const auto        sec = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
+		const int         fase = sec < 60 ? -1 : static_cast<int>(((sec - 60) / ciclo) % 4);
+		static int        prev = -1;
+		bda = fase == 1, obtain = fase == 2, texel = fase == 3;
+		if (fase != prev) {
+			prev = fase;
+			if (fase >= 0) {
+				std::printf("[frame-nativo2 aislar] CICLO: fase %d (%s), %d pitidos, a los %lld s\n", fase,
+				            fase == 0 ? "normal" : fase == 1 ? "sin BDA" : fase == 2 ? "sin OBTAIN" : "sin TEXEL", fase + 1,
+				            static_cast<long long>(sec));
+				std::fflush(stdout);
+#ifdef _WIN32
+				std::thread([n = fase + 1] {
+					for (int i = 0; i < n; ++i) {
+						::Beep(900, 300);
+						std::this_thread::sleep_for(std::chrono::milliseconds(200));
+					}
+				}).detach();
+#endif
+			}
+		}
+	} else if (FILE* f = std::fopen("fn2-aislar.txt", "rb"); f != nullptr) {
 		char   buf[256] {};
 		size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
 		std::fclose(f);
