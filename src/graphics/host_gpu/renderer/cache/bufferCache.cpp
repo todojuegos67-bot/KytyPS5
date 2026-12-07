@@ -1,6 +1,7 @@
 #include "local/faltas-reciclado.h" // (sync3)
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "local/envio1.h"
+#include "local/buf-dinamico.h" // (buf-dinamico)
 #include "local/censo-coh.h" // (censo-coh) KYTY_CENSO_COH: censo de coherencia por asignador del juego
 #include "gpu-residency.h"
 #include "lane-sync.h"
@@ -4345,6 +4346,36 @@ static void ReadUploadSourceBytes(uint8_t* destination, uint64_t address, uint64
 #endif
 }
 
+// (buf-dinamico) Alguna pagina de [address, address+size) es dinamica (buf-dinamico.h).
+static bool DynamicOverlaps(uint64_t address, uint64_t size) {
+	if (!BufDinamico::Any() || size == 0) return false;
+	for (uint64_t page = address & ~uint64_t {0xfff}; page < address + size; page += 0x1000)
+		if (BufDinamico::Has(page)) return true;
+	return false;
+}
+// (buf-dinamico) Copia de subida con las paginas dinamicas pasando por su sombra: lo que recibe la GPU es exactamente lo
+// que queda en la sombra (se lee una vez a un temporal, se guarda en la sombra y se copia al destino; el destino puede ser
+// memoria de video: nunca se lee de vuelta). El resto, como siempre.
+static void ReadUploadSource(uint8_t* destination, uint64_t address, uint64_t size);
+static void ReadUploadSourceDynamic(uint8_t* destination, uint64_t address, uint64_t size) {
+	alignas(64) thread_local uint8_t tmp[0x1000];
+	uint64_t run_from = 0, at = 0; // (tramo pendiente de paginas normales [run_from, at))
+	while (at < size) {
+		const uint64_t addr = address + at;
+		const uint64_t page = addr & ~uint64_t {0xfff};
+		const uint64_t n    = std::min<uint64_t>(size - at, page + 0x1000 - addr);
+		if (BufDinamico::Has(page)) {
+			if (at > run_from) ReadUploadSource(destination + run_from, address + run_from, at - run_from);
+			ReadUploadSource(tmp, addr, n);
+			BufDinamico::Store(addr, tmp, n);
+			std::memcpy(destination + at, tmp, n);
+			run_from = at + n;
+		}
+		at += n;
+	}
+	if (size > run_from) ReadUploadSource(destination + run_from, address + run_from, size - run_from);
+}
+
 vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
                                      uint64_t total_size, const Buffer** ring_used) {
 	if (copies.empty()) {
@@ -4383,12 +4414,17 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 		std::tie(mapped, base_offset) = m_staging_buffer.Map(total_size, 4);
 	}
 	auto& staging_ring = *ring;
+	// (buf-dinamico) Copias sobre paginas dinamicas: en este hilo y ahora (su sombra = lo subido). Con alguna, las
+	// protecciones diferidas se aplican antes de copiar (no en el trabajador detras de copias ya hechas).
+	bool any_dyn = false;
+	if (BufDinamico::Any())
+		for (const auto& copy: copies) any_dyn = any_dyn || DynamicOverlaps(buffer.CpuAddress() + copy.dstOffset, copy.size);
 	// KYTY_ASYNC_REPROTECT: the pages being copied were marked clean with their write
 	// protection deferred. It precedes every copy: queued ahead of them when all go to the
 	// worker, applied here otherwise.
 	if (auto deferred = MemoryTracker::TakeDeferredProtects(); !deferred.empty()) {
 		// (ww2, KYTY_NATIVE_MEMORY=1 with KYTY_WRITE_WATCH=1: nothing is handed to the upload worker, see below.)
-		bool queued = mapped != nullptr && AsyncUpload::Enabled() && staging_ring.IsCoherent() && UploadWorkerAllowed();
+		bool queued = !any_dyn && mapped != nullptr && AsyncUpload::Enabled() && staging_ring.IsCoherent() && UploadWorkerAllowed();
 		for (const auto& copy: copies)
 			queued = queued && UploadSourcePointer(buffer.CpuAddress() + copy.dstOffset, copy.size);
 		for (const auto& item: deferred) {
@@ -4418,6 +4454,11 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 		const bool async = AsyncUpload::Enabled() && staging_ring.IsCoherent() && UploadWorkerAllowed(); // (raiz2)
 		for (auto& copy: copies) {
 			const auto address = buffer.CpuAddress() + copy.dstOffset;
+			if (any_dyn && DynamicOverlaps(address, copy.size)) { // (buf-dinamico)
+				ReadUploadSourceDynamic(mapped + copy.srcOffset, address, copy.size);
+				copy.srcOffset += base_offset;
+				continue;
+			}
 			const auto* source = async ? UploadSourcePointer(address, copy.size) : nullptr;
 			if (source != nullptr) {
 				PushUploadCopy(mapped + copy.srcOffset, source, copy.size, address);
@@ -4435,7 +4476,8 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 	auto temporary = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Upload, 0,
 	                                         vk::BufferUsageFlagBits::eTransferSrc, total_size);
 	for (const auto& copy: copies) {
-		ReadUploadSource(temporary->Mapped().data() + copy.srcOffset, buffer.CpuAddress() + copy.dstOffset, copy.size);
+		if (any_dyn) ReadUploadSourceDynamic(temporary->Mapped().data() + copy.srcOffset, buffer.CpuAddress() + copy.dstOffset, copy.size); // (buf-dinamico)
+		else ReadUploadSource(temporary->Mapped().data() + copy.srcOffset, buffer.CpuAddress() + copy.dstOffset, copy.size);
 	}
 	temporary->Flush(0, total_size);
 	const auto handle = temporary->Handle();

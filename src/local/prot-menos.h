@@ -25,6 +25,7 @@
 // Without native memory (or KYTY_PROT_MENOS_WW=0) the PROT-MENOS behaviour (all of them dirty).
 // A demoted page still clean is write-protected again (normal watch) and the write watch read once more after that,
 // so a write landing in between makes it dirty as a fault would.
+#include "local/buf-dinamico.h" // (buf-dinamico)
 #include "local/frame-nativo.h"
 #include "local/prot-crece.h" // (prot-caliente: VirtualProtect de todos los hilos para la linea [prot-caliente])
 
@@ -53,6 +54,8 @@ constexpr uint64_t kWindowMs    = 500;
 // ping-pong: escritas cada fotograma). Sin vaiven para ellas: una pagina escrita cada fotograma nunca se degrada; una
 // escrita cada pocos segundos vuelve a la vigilancia normal (1 fallo + 1 re-proteccion por escritura, lo de siempre).
 constexpr uint64_t kDemoteMs    = 2000;
+// (buf-dinamico) Con KYTY_BUF_DINAMICO, 10 s (histeresis: una pagina dinamica sale tras 10 s sin escrituras halladas).
+[[nodiscard]] inline uint64_t DemoteMs() noexcept { return BufDinamico::On() ? 10000 : kDemoteMs; }
 constexpr int64_t  kMaxHotPages = 262144; // (prot-caliente2: 32768 -> 262144, 1 GiB; el coste de lectura va por region, no por pagina)
 constexpr size_t   kMaxRegions  = 1u << 16u;
 
@@ -62,6 +65,9 @@ constexpr size_t   kMaxRegions  = 1u << 16u;
 		// escrito). Sin ella, apagado (log 063947: 480 MB/frame). KYTY_PROT_MENOS=0 lo apaga, =1 lo fuerza.
 		const char* v = std::getenv("KYTY_PROT_MENOS");
 		if (v != nullptr && v[0] == '0') return false;
+		// (buf-dinamico, 12-07) Las paginas calientes son las dinamicas: encendido con KYTY_BUF_DINAMICO (por defecto),
+		// sin GetWriteWatch (comparacion con la sombra de lo subido, buf-dinamico.h). No necesita memoria nativa.
+		if (BufDinamico::On()) return true;
 		if (v != nullptr && v[0] == '1') return true;
 		// (prot-caliente, 12-06) Encendido por defecto con memoria nativa (KYTY_PROT_CALIENTE=0 lo apaga). Log
 		// 20261206-223116-265, linea [prot-crece]: todo el reapply viene de la re-proteccion tras subir (subida_epoca,
@@ -93,6 +99,7 @@ constexpr size_t   kMaxRegions  = 1u << 16u;
 		// Necesita memoria nativa (MEM_WRITE_WATCH). KYTY_PROT_MENOS_WW=0 vuelve al modo viejo.
 		const char* v = std::getenv("KYTY_PROT_MENOS_WW");
 		if (v != nullptr && v[0] == '0') return false;
+		if (BufDinamico::On()) return false; // (buf-dinamico: nada de GetWriteWatch)
 		return On() && ::Libs::LibKernel::Memory::NativeMemoryEnabled();
 	}();
 	return on;
@@ -241,7 +248,7 @@ inline std::atomic<size_t> g_region_count {0};
 [[nodiscard]] inline int64_t Reserve(int64_t want) noexcept {
 	int64_t cur = g_hot_pages.load(std::memory_order_relaxed);
 	for (;;) {
-		const int64_t room = kMaxHotPages - cur;
+		const int64_t room = (BufDinamico::On() ? static_cast<int64_t>(BufDinamico::kSlots) : kMaxHotPages) - cur;
 		if (room <= 0) return 0;
 		const int64_t take = want < room ? want : room;
 		if (g_hot_pages.compare_exchange_weak(cur, cur + take, std::memory_order_acq_rel)) return take;
@@ -303,6 +310,7 @@ inline void Report() noexcept {
 		            static_cast<double>(vp - lvp) / secs, static_cast<double>(vp_ns - lvp_ns) / 1e6 / secs,
 		            static_cast<double>(cur.cpu_writes - last.cpu_writes) / secs, static_cast<double>(av - lav) / secs,
 		            static_cast<double>(cur.pages - last.pages) * 4096.0 / (1024.0 * 1024.0) / secs, pf(cur.calls, last.calls));
+		if (BufDinamico::On()) BufDinamico::Report(secs, frames, av, vp); // (buf-dinamico)
 		lvp = vp;
 		lvp_ns = vp_ns;
 		lav = av;

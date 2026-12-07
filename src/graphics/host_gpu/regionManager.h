@@ -13,6 +13,8 @@
 #include "raiz-wb-guard.h" // (crash-ba2b1f: KYTY_RAIZ_WB_GUARD)
 #include "loader/demonsSoulsWriteAudit.h"
 #include "local/prot-menos.h" // (PROT-MENOS) KYTY_PROT_MENOS: hot pages
+#include "local/buf-dinamico.h" // (buf-dinamico) KYTY_BUF_DINAMICO
+#include "common/guardedCopy.h"     // (buf-dinamico)
 #include "local/bloques-chk-epoch.h" // (bloques-chk)
 #include "local/nativo-cubierto.h" // (CPUHEAP-SIN-VIGILAR) KYTY_CPUHEAP_SIN_VIGILAR
 #include "local/censo-coh.h"       // (censo-coh) KYTY_CENSO_COH: censo de coherencia por asignador del juego
@@ -240,6 +242,14 @@ public:
 		}
 		[[maybe_unused]] bool gpu_new = false;
 		if constexpr (source == DirtySource::Gpu && enable) gpu_new = !bits.AllInRange(start, end); // (bloques-chk)
+		// (buf-dinamico) La GPU escribe paginas dinamicas: su sombra ya no es lo que tiene la GPU.
+		if constexpr (source == DirtySource::Gpu && enable) {
+			if (m_has_hot.load(std::memory_order_relaxed) && BufDinamico::Any()) {
+				const RegionBits hot(m_hot, start, end);
+				for (const auto [first, last]: hot)
+					for (size_t page = first; page < last; ++page) BufDinamico::Invalidate(m_cpu_addr + page * TRACKER_PAGE_SIZE);
+			}
+		}
 		if constexpr (enable) {
 			bits.SetRange(start, end);
 			// (bloques-chk) Paginas nuevas GPU-escritas, despues de marcarlas: las memos de "CPU-sucio y no GPU" caen.
@@ -519,7 +529,7 @@ public:
 	[[nodiscard]] bool HasHot() const noexcept { return m_has_hot.load(std::memory_order_relaxed); } // (PROT-MENOS4)
 	// (Without the lock) the demotion pass is due.
 	[[nodiscard]] bool HotDemoteDue(uint64_t now_ms) const noexcept {
-		return m_has_hot.load(std::memory_order_acquire) && now_ms - m_hot_since.load(std::memory_order_relaxed) >= ProtMenos::kDemoteMs;
+		return m_has_hot.load(std::memory_order_acquire) && now_ms - m_hot_since.load(std::memory_order_relaxed) >= ProtMenos::DemoteMs();
 	}
 	// (Region lock held; before a submission's work reads the region.) The clean hot pages the write watch says written
 	// since the last read become CPU-dirty, so the submission's uses upload them. Returns the pages made dirty.
@@ -588,7 +598,7 @@ public:
 	// Dirty or GPU-dirty hot pages stay (nothing known; they cost nothing). Returns the pages made dirty.
 	size_t HotDemote(uint64_t now_ms) {
 		if (!m_has_hot.load(std::memory_order_relaxed)) return 0;
-		if (now_ms - m_hot_since.load(std::memory_order_relaxed) < ProtMenos::kDemoteMs) return 0;
+		if (now_ms - m_hot_since.load(std::memory_order_relaxed) < ProtMenos::DemoteMs()) return 0;
 		m_hot_since.store(now_ms, std::memory_order_relaxed);
 		RegionBits drop = m_hot & ~m_gpu_dirty;
 		drop &= ~m_cpu_dirty;
@@ -600,6 +610,7 @@ public:
 		ProtMenos::Release(static_cast<int64_t>(n));
 		ProtMenos::g_demoted.fetch_add(n, std::memory_order_relaxed);
 		if (m_hot.None()) m_has_hot.store(false, std::memory_order_release);
+		if (BufDinamico::On()) return DemoteCleanDyn(drop); // (buf-dinamico)
 		return ProtMenos::WatchOn() ? DemoteClean(drop) : 0;
 	}
 	// (Lock NOT held; any thread but inside an upload callback.) Before a query of submission `gen` reads the region's
@@ -607,6 +618,10 @@ public:
 	// range holds a clean hot page (the query reads nothing else). Nothing to do: two or three loads.
 	void HotLazy(uint64_t gen, uint64_t offset = 0, uint64_t bytes = TRACKER_REGION_SIZE) {
 		if (!m_has_hot.load(std::memory_order_acquire)) return;
+		if (BufDinamico::On()) { // (buf-dinamico)
+			HotLazyDyn(gen, offset, bytes);
+			return;
+		}
 		if (!m_hot_clean.load(std::memory_order_acquire)) return; // (every hot page dirty already: uploaded as dirty)
 		if (m_hot_gen.load(std::memory_order_acquire) == gen) return; // (read already for this submission)
 		const auto       s0 = std::chrono::steady_clock::now();
@@ -642,6 +657,7 @@ public:
 		const RegionBits drop(m_hot, start, end);
 		const size_t     n = drop.Count();
 		if (n == 0) return;
+		DropDyn(drop); // (buf-dinamico)
 		m_hot ^= drop;
 		ProtMenos::Release(static_cast<int64_t>(n));
 		if (m_hot.None()) m_has_hot.store(false, std::memory_order_release);
@@ -658,6 +674,11 @@ private:
 		prot &= ~m_gpu_dirty;
 		if (prot.None()) return;
 		const uint64_t now    = ProtMenos::NowMs();
+		if (BufDinamico::On() && m_dyn_ban.Any()) { // (buf-dinamico: devueltas hace < 10 s no vuelven)
+			if (now - m_dyn_ban_ms >= BufDinamico::kBanMs) m_dyn_ban.Clear();
+			else prot &= ~m_dyn_ban;
+			if (prot.None()) return;
+		}
 		const uint64_t window = now / ProtMenos::kWindowMs;
 		if (m_seen_window != window) {
 			m_seen.Clear();
@@ -680,11 +701,137 @@ private:
 			ProtMenos::g_refused.fetch_add(static_cast<uint64_t>(want), std::memory_order_relaxed);
 			return;
 		}
+		if (BufDinamico::On()) { // (buf-dinamico) una sombra por pagina dinamica (vacia: la primera subida la llena)
+			for (const auto [first, last]: promote)
+				for (size_t page = first; page < last; ++page)
+					if (!BufDinamico::Add(m_cpu_addr + page * TRACKER_PAGE_SIZE)) {
+						DropDyn(promote); // (las que entraron; las demas no estan)
+						ProtMenos::Release(want);
+						ProtMenos::g_refused.fetch_add(static_cast<uint64_t>(want), std::memory_order_relaxed);
+						return;
+					}
+		}
 		if (!m_has_hot.load(std::memory_order_relaxed)) m_hot_since.store(now, std::memory_order_relaxed);
 		m_hot_written ^= promote & ~m_hot_written; // (just written; an OR)
 		m_hot ^= promote; // (disjoint: an OR)
 		m_has_hot.store(true, std::memory_order_release);
 		ProtMenos::g_promoted.fetch_add(static_cast<uint64_t>(want), std::memory_order_relaxed);
+	}
+
+	// ---- (buf-dinamico) ------------------------------------------------------------------------------------------------
+	void DropDyn(const RegionBits& pages) {
+		if (!BufDinamico::On()) return;
+		for (const auto [first, last]: pages)
+			for (size_t page = first; page < last; ++page) BufDinamico::Drop(m_cpu_addr + page * TRACKER_PAGE_SIZE);
+	}
+	// (Region lock held) La pagina `page` (limpia, legible) se compara con su sombra. Changed/GiveBack -> `add`;
+	// GiveBack tambien -> `back`.
+	void CompareDyn(size_t page, uint64_t frame, RegionBits& add, RegionBits& back) {
+		const uint64_t addr = m_cpu_addr + page * TRACKER_PAGE_SIZE;
+		const bool     readable = m_readable.Get(page);
+		// (Copia protegida: una pagina sin acceso no entra en el manejador de fallos del juego con el cerrojo tomado.)
+		const auto read = [&]() -> const uint8_t* {
+			alignas(64) thread_local uint8_t tmp[TRACKER_PAGE_SIZE];
+			if (!readable) return nullptr;
+			return ::Common::GuardedCopy(tmp, reinterpret_cast<const void*>(addr), TRACKER_PAGE_SIZE) == 0 ? tmp : nullptr;
+		};
+		switch (BufDinamico::Compare(addr, read, frame)) {
+			case BufDinamico::Verdict::Same: break;
+			case BufDinamico::Verdict::GiveBack: back.Set(page); [[fallthrough]];
+			case BufDinamico::Verdict::Changed: add.Set(page); break;
+		}
+	}
+	// (Region lock held) Paginas limpias que pasan a sucias (como un fallo de escritura): la subida del uso las copia.
+	void MarkDirtyDyn(const RegionBits& add) {
+		if (add.None()) return;
+		{
+			RegionBits w = add & ~m_hot_written;
+			m_hot_written ^= w;
+		}
+		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyOtra); // (censo-coh)
+		RegionBits n = add & ~m_cpu_dirty;
+		m_cpu_dirty ^= n; // (an OR)
+		m_cpu_epoch.fetch_add(1, std::memory_order_release);
+		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
+		BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
+	}
+	// (Lock NOT held) Antes de que una consulta del envio `gen` lea [offset, offset+bytes): sus paginas dinamicas limpias
+	// aun no comparadas en este envio se comparan con su sombra; las cambiadas pasan a sucias. Una vez por pagina y envio.
+	void HotLazyDyn(uint64_t gen, uint64_t offset, uint64_t bytes) {
+		if (!m_hot_clean.load(std::memory_order_acquire)) return;
+		size_t first = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		size_t last  = bytes == 0 ? TRACKER_REGION_PAGES : static_cast<size_t>((offset + bytes + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE);
+		if (last > TRACKER_REGION_PAGES) last = TRACKER_REGION_PAGES;
+		if (bytes == 0) first = 0;
+		if (first >= last) return;
+		const auto       s0 = std::chrono::steady_clock::now();
+		std::scoped_lock guard(lock);
+		if (m_hot_gen.load(std::memory_order_relaxed) != gen) {
+			m_hot_checked.Clear();
+			m_hot_gen.store(gen, std::memory_order_release);
+		}
+		const uint64_t now   = ProtMenos::NowMs();
+		size_t         pages = HotDemote(now);
+		RegionBits     want  = m_hot & ~m_gpu_dirty;
+		want &= ~m_cpu_dirty;
+		want &= ~m_hot_checked;
+		const RegionBits cand(want, first, last);
+		if (cand.None()) {
+			ProtMenos::g_gate_skip.fetch_add(1, std::memory_order_relaxed);
+			if (pages != 0) ProtMenos::g_redirty_pages.fetch_add(pages, std::memory_order_relaxed);
+			return;
+		}
+		if (!ProtMenos::t_gpu_thread) ProtMenos::g_other_thread.fetch_add(1, std::memory_order_relaxed);
+		m_hot_checked ^= cand; // (disjoint: an OR)
+		const uint64_t frame = ProtMenos::g_frames.load(std::memory_order_relaxed);
+		RegionBits     add, back;
+		for (const auto [a, b]: cand)
+			for (size_t page = a; page < b; ++page) CompareDyn(page, frame, add, back);
+		MarkDirtyDyn(add);
+		if (!back.None()) { // (sombra que no se completa o sobre el tope: vuelve a la vigilancia normal, sucia: se sube y se
+			                    // re-protege) y no vuelve a entrar en 10 s (BufDinamico::kBanMs)
+			const size_t n = back.Count();
+			if (now - m_dyn_ban_ms >= BufDinamico::kBanMs) m_dyn_ban.Clear();
+			{
+				RegionBits b = back & ~m_dyn_ban;
+				m_dyn_ban ^= b;
+			}
+			m_dyn_ban_ms = now;
+			DropDyn(back);
+			m_hot ^= back;
+			ProtMenos::Release(static_cast<int64_t>(n));
+			ProtMenos::g_demoted.fetch_add(n, std::memory_order_relaxed);
+			BufDinamico::g_partial_out.fetch_add(n, std::memory_order_relaxed);
+			if (m_hot.None()) m_has_hot.store(false, std::memory_order_release);
+		}
+		pages += add.Count();
+		if (pages != 0) ProtMenos::g_redirty_pages.fetch_add(pages, std::memory_order_relaxed);
+		ProtMenos::g_lazy_calls.fetch_add(1, std::memory_order_relaxed);
+		const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - s0).count());
+		ProtMenos::g_lazy_ns.fetch_add(ns, std::memory_order_relaxed);
+		BufDinamico::g_ns.fetch_add(ns, std::memory_order_relaxed);
+	}
+	// (Region lock held) Salida (10 s sin escrituras halladas): las paginas `drop` (ya fuera de m_hot) limpias se
+	// re-protegen y DESPUES se comparan una vez con su sombra: lo escrito entre la ultima comparacion y la proteccion se
+	// marca sucio (y se abre), como haria un fallo. Luego se suelta su sombra.
+	size_t DemoteCleanDyn(const RegionBits& drop) {
+		RegionBits still = drop & ~m_cpu_dirty;
+		still &= ~m_nowatch;
+		size_t n = 0;
+		if (!still.None()) {
+			for (const auto [first, last]: still) UpdateCpuProtection<true>(first, last);
+			RegionBits late, back;
+			for (const auto [first, last]: still)
+				for (size_t page = first; page < last; ++page) CompareDyn(page, ~0ull, late, back);
+			if (!late.None()) {
+				MarkDirtyDyn(late);
+				for (const auto [first, last]: late) UpdateCpuProtection<false>(first, last);
+				n = late.Count();
+				ProtMenos::g_ww_late.fetch_add(n, std::memory_order_relaxed);
+			}
+		}
+		DropDyn(drop);
+		return n;
 	}
 
 	// (PROT-MENOS2, region lock held) The write watch of pages [first, last) read and reset: the ones of `clean` written
@@ -954,6 +1101,9 @@ private:
 	RegionBits            m_hot;  // (never write-protected for the CPU; dirty again before each submission)
 	RegionBits            m_seen; // (write-protected pages written once in the window m_seen_window)
 	RegionBits            m_hot_written; // (hot pages seen written since the last demotion pass)
+	RegionBits            m_hot_checked; // (buf-dinamico: paginas dinamicas ya comparadas en el envio m_hot_gen)
+	RegionBits            m_dyn_ban;     // (buf-dinamico: devueltas a la vigilancia normal; no vuelven en kBanMs)
+	uint64_t              m_dyn_ban_ms = 0;
 
 	void NoteVolatileClean() noexcept {
 		if (m_volatile.load(std::memory_order_relaxed)) m_volatile_clean.store(true, std::memory_order_release);
