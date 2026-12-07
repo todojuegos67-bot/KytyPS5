@@ -256,6 +256,10 @@ inline void OnNextFrame(uint64_t ret) noexcept {
 // [padre+0x88] (1 MiB) en [c+0x28+s*0x10] (128 bits, alto bzhi 0x38); [c+0x18] &= ~mascara; mascara = 0. Devuelve
 // bloques*[+0x88]. Cerrojo: *[+0x80] (0 -> -1 con cmpxchg). Esto apunta ANTES de liberar los rangos EXACTOS (bloques
 // contiguos unidos); el hilo de la GPU los descarta (DiscardGpuWrites + CPU-modified) antes de traducir nada que los lea.
+// (v18) Log 20261207-081232-771 (=6, 7/8 arenas): el hilo de la GPU drenaba freed/rewatch/enter (3 mutex), la cuarentena
+// (master.Refresh = consulta del timeline) y el informe EN CADA ObtainBuffer y en cada rango BDA: timeline_queries_render
+// 7.7k/s -> 27k/s y frame 15 -> 25 ms. Ahora solo cuando un Push* subio esta generacion (o la cuarentena toca: 0.25 ms).
+inline std::atomic<uint64_t>                       g_work_gen {0};
 inline std::mutex                                  g_freed_mutex;
 inline std::vector<std::pair<uint64_t, uint64_t>> g_freed;
 inline std::atomic<uint64_t> g_free_calls {0}, g_free_found {0}, g_freed_ranges {0}, g_freed_bytes {0};
@@ -323,8 +327,11 @@ inline void CollectFreed(uint64_t parent, uint64_t key) noexcept {
 	for (const auto& r: out) bytes += r.second;
 	g_freed_ranges.fetch_add(out.size(), std::memory_order_relaxed);
 	g_freed_bytes.fetch_add(bytes, std::memory_order_relaxed);
-	const std::lock_guard l(g_freed_mutex);
-	g_freed.insert(g_freed.end(), out.begin(), out.end());
+	{
+		const std::lock_guard l(g_freed_mutex);
+		g_freed.insert(g_freed.end(), out.begin(), out.end());
+	}
+	g_work_gen.fetch_add(1, std::memory_order_release); // (v18: el hilo de la GPU drena solo si hay algo)
 }
 inline void TakeFreed(std::vector<std::pair<uint64_t, uint64_t>>& out) {
 	const std::lock_guard l(g_freed_mutex);
@@ -374,8 +381,11 @@ inline std::atomic<uint64_t> g_ro_desc_reads {0};   // lecturas de descriptores/
 inline std::atomic<uint64_t> g_ro_sync_skips {0};   // descargas de la GPU evitadas en bloques sin vigilar
 inline std::atomic<uint64_t> g_ro_epoch_invals {0}; // invalidaciones de cache (GPU suelta + texturas) por epoca
 inline void PushEnter(uint64_t lo, uint64_t size) {
-	const std::lock_guard l(g_enter_mutex);
-	g_enter.emplace_back(lo, size);
+	{
+		const std::lock_guard l(g_enter_mutex);
+		g_enter.emplace_back(lo, size);
+	}
+	g_work_gen.fetch_add(1, std::memory_order_release); // (v18)
 }
 inline void TakeEnter(std::vector<std::pair<uint64_t, uint64_t>>& out) {
 	const std::lock_guard l(g_enter_mutex);
@@ -493,8 +503,11 @@ inline void RoSet(uint64_t lo, uint64_t hi, uint8_t to) noexcept {
 inline void PushRewatch(uint64_t lo, uint64_t size) {
 	g_ro_rewatch.fetch_add(1, std::memory_order_relaxed);
 	g_ro_rewatch_bytes.fetch_add(size, std::memory_order_relaxed);
-	const std::lock_guard l(g_rewatch_mutex);
-	g_rewatch.emplace_back(lo, size);
+	{
+		const std::lock_guard l(g_rewatch_mutex);
+		g_rewatch.emplace_back(lo, size);
+	}
+	g_work_gen.fetch_add(1, std::memory_order_release); // (v18)
 }
 inline void TakeRewatch(std::vector<std::pair<uint64_t, uint64_t>>& out) {
 	const std::lock_guard l(g_rewatch_mutex);
@@ -794,8 +807,15 @@ struct ObtainTimer {
 	}
 	~ObtainTimer() {
 		if (start == 0) return;
-		g_n6_calls.fetch_add(1, std::memory_order_relaxed);
-		g_n6_tsc.fetch_add(__rdtsc() - start, std::memory_order_relaxed);
+		// (v18) Por hilo y en lotes de 256: dos fetch_add compartidos por 10 hilos grabadores en cada uso (600k/s) eran
+		// rebote de linea de cache (parte de los 209 ns por uso).
+		thread_local uint64_t calls = 0, tsc = 0;
+		tsc += __rdtsc() - start;
+		if (++calls >= 256) {
+			g_n6_calls.fetch_add(calls, std::memory_order_relaxed);
+			g_n6_tsc.fetch_add(tsc, std::memory_order_relaxed);
+			calls = tsc = 0;
+		}
 	}
 	ObtainTimer(const ObtainTimer&)            = delete;
 	ObtainTimer& operator=(const ObtainTimer&) = delete;
@@ -876,6 +896,89 @@ inline void DescTry() noexcept {
 	            ArenaDueno::g_inst[a].nbuf, static_cast<unsigned long long>(ArenaDueno::g_inst[a].caller),
 	            b >= 0 ? "instancia" : kDescWhy[w2], b);
 	std::fflush(stdout);
+}
+
+// (v18, =6) VERIFICACION de la lectura en vivo: 1 de cada 64 usos servidos del arena (por hilo) se apunta con un hash de
+// sus primeros 256 bytes y el tick de Vulkan en que se graba. El hilo de la GPU (cada 0.25 ms) vuelve a calcular el hash de
+// las muestras cuyo tick la GPU AUN no termino: si cambio, la CPU reescribio bytes que la GPU todavia va a leer (= destello).
+// Ghidra (NextFrame 0x811860 = archivo 0x81d610): pone a 0 los cursores por hilo [+0xb8..] y llama SOLO a
+// padre->vtable[+0x100] (FreeTag, cuarentena); la rutina encadenada (archivo 0x8131b0) solo borra estadisticas. O sea, por
+// el asignador no hay reescritura; si esta cuenta sale > 0 es el codigo del juego escribiendo en un bloque entregado: esa
+// instancia vuelve a la vigilancia (copia al traducir, como sin FN2) y la linea lo dice. Debe ser 0.
+struct InFlightSample {
+	uint64_t vaddr = 0, tick = 0, hash = 0;
+	uint32_t len = 0;
+};
+inline std::mutex                  g_ifs_mutex;
+inline std::vector<InFlightSample> g_ifs;
+inline std::atomic<uint64_t>       g_ifs_taken {0}, g_ifs_rewrites {0}, g_ifs_rewatched {0}, g_ifs_checked {0};
+[[nodiscard]] inline uint64_t SampleHash(uint64_t vaddr, uint32_t len) noexcept {
+	const auto* p = reinterpret_cast<const volatile uint64_t*>(vaddr);
+	uint64_t    h = 0xcbf29ce484222325ull;
+	for (uint32_t i = 0; i < len / 8; ++i) h = (h ^ p[i]) * 0x100000001b3ull;
+	return h;
+}
+inline void SampleServed(uint64_t vaddr, uint64_t size, uint64_t tick) noexcept {
+	thread_local uint32_t n = 0;
+	if ((++n & 63u) != 0 || size < 8) return;
+	InFlightSample s;
+	s.vaddr = vaddr;
+	s.len   = static_cast<uint32_t>((std::min)(size, uint64_t {256})) & ~7u;
+	s.tick  = tick;
+	s.hash  = SampleHash(vaddr, s.len);
+	g_ifs_taken.fetch_add(1, std::memory_order_relaxed);
+	const std::lock_guard l(g_ifs_mutex);
+	if (g_ifs.size() < 4096) g_ifs.push_back(s);
+}
+// Instancia duena de vaddr a la vigilancia entera (sus granulos sin vigilar -> out, CPU-modificados en el hilo de la GPU).
+inline void RewatchOwner(uint64_t vaddr, std::vector<std::pair<uint64_t, uint64_t>>& out) {
+	const int inst = ArenaDueno::Owner(vaddr);
+	if (inst < 0 || inst >= ArenaDueno::kInstances || g_ro_bad[inst].exchange(true, std::memory_order_relaxed)) return;
+	g_ifs_rewatched.fetch_add(1, std::memory_order_relaxed);
+	std::printf("[frame-nativo2 v18] AVISO: la CPU reescribe 0x%llx mientras la GPU aun lo lee (instancia 0x%llx, llamador eboot+0x%llx, "
+	            "tag %u): esa instancia vuelve a la vigilancia (copia al traducir)\n",
+	            static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(ArenaDueno::g_inst[inst].self.load()),
+	            static_cast<unsigned long long>(ArenaDueno::g_inst[inst].caller), ArenaDueno::g_inst[inst].tag);
+	std::fflush(stdout);
+	const uint64_t gsize = uint64_t {1} << kRoShift;
+	for (int s = 0; s < kRoSlots; ++s) {
+		const uint64_t g = g_ro_key[s].load(std::memory_order_acquire);
+		if (g == 0 || g_ro_state[s].load(std::memory_order_acquire) == RoWatched || ArenaDueno::Owner(g * gsize) != inst) continue;
+		g_ro_gen[s].fetch_add(1, std::memory_order_acq_rel);
+		if (g_ro_state[s].exchange(RoWatched, std::memory_order_acq_rel) != RoWatched) {
+			g_ro_granules.fetch_sub(1, std::memory_order_relaxed);
+			out.emplace_back(g * gsize, gsize);
+		}
+	}
+	g_epoch.fetch_add(1, std::memory_order_seq_cst);
+}
+// Hilo de la GPU. known: ultimo tick que la GPU termino.
+inline void VerifyInFlight(uint64_t known, std::vector<std::pair<uint64_t, uint64_t>>& back) {
+	std::vector<InFlightSample> mine;
+	{
+		const std::lock_guard l(g_ifs_mutex);
+		mine.swap(g_ifs);
+	}
+	std::vector<InFlightSample> keep;
+	for (const auto& s: mine) {
+		if (known >= s.tick) continue; // (la GPU ya lo leyo)
+		g_ifs_checked.fetch_add(1, std::memory_order_relaxed);
+		if (SampleHash(s.vaddr, s.len) != s.hash) {
+			if (g_ifs_rewrites.fetch_add(1, std::memory_order_relaxed) < 16) {
+				std::printf("[frame-nativo2 v18] reescritura EN VUELO: 0x%llx (+%u), tick %llu, GPU en %llu\n",
+				            static_cast<unsigned long long>(s.vaddr), s.len, static_cast<unsigned long long>(s.tick),
+				            static_cast<unsigned long long>(known));
+				std::fflush(stdout);
+			}
+			RewatchOwner(s.vaddr, back);
+			continue;
+		}
+		keep.push_back(s);
+	}
+	if (keep.empty()) return;
+	const std::lock_guard l(g_ifs_mutex);
+	g_ifs.insert(g_ifs.end(), keep.begin(), keep.end());
+	if (g_ifs.size() > 4096) g_ifs.erase(g_ifs.begin(), g_ifs.begin() + static_cast<std::ptrdiff_t>(g_ifs.size() - 4096));
 }
 
 // (v15) Desglose de la linea [frame-nativo2 v13]: por que una lectura V# NO se sirve del arena importado (solo =6).

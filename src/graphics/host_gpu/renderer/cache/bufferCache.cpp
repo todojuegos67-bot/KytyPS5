@@ -2667,6 +2667,15 @@ void BloquesNativoDiscover() {
 	FrameNativo2Discover();
 }
 
+// (v18) Solo el hilo de la GPU: hubo Push* (freed/rewatch/enter) desde el ultimo drenaje.
+static uint64_t s_fn2_seen_gen = ~uint64_t {0};
+static bool     Fn2WorkPending() noexcept {
+	const uint64_t g = FrameNativo2::g_work_gen.load(std::memory_order_acquire);
+	if (g == s_fn2_seen_gen) return false;
+	s_fn2_seen_gen = g;
+	return true;
+}
+
 // (FRAME-NATIVO2) Render thread: the arenas not imported yet tried (each at most every 2 s), their BDA entries written,
 // the report. Then: the imported buffer holding [vaddr, vaddr + size) for a read, or null.
 std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uint64_t size) {
@@ -2799,13 +2808,15 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 		// ya puede reescribirlo sin que nadie lo vea): pasa a la CPU y la siguiente lectura sube los bytes del juego.
 		// (v9) Ya no "por fotograma" (v8 descartaba tambien lo de fotogramas aun vivos, y sin gancho no descartaba nada:
 		// log 20261124-120036-175): solo los bloques que FreeTag acaba de liberar.
-		if (FrameNativo2::NoProt() || FrameNativo2::SoloLectura())
-			FrameNativo2DrainFreed(m_memory_tracker, [this](uint64_t a, uint64_t s) { FrameNativo2DropGpu(a, s); });
-		FrameNativo2DrainRewatch(m_memory_tracker, [this](uint64_t a, uint64_t s) { FrameNativo2DropGpu(a, s); });
-		FrameNativo2DrainEnter(m_memory_tracker, [this](uint64_t a, uint64_t s) { FrameNativo2DropGpu(a, s); },
-		                       [](uint64_t a, uint64_t s) {
-			                       if (g_fn2_tex_pending.size() < 65536) g_fn2_tex_pending.emplace_back(a, s);
-		                       });
+		if (!FrameNativo2::Nativo() || Fn2WorkPending()) { // (v18, =6: solo si un Push* trajo algo)
+			if (FrameNativo2::NoProt() || FrameNativo2::SoloLectura())
+				FrameNativo2DrainFreed(m_memory_tracker, [this](uint64_t a, uint64_t s) { FrameNativo2DropGpu(a, s); });
+			FrameNativo2DrainRewatch(m_memory_tracker, [this](uint64_t a, uint64_t s) { FrameNativo2DropGpu(a, s); });
+			FrameNativo2DrainEnter(m_memory_tracker, [this](uint64_t a, uint64_t s) { FrameNativo2DropGpu(a, s); },
+			                       [](uint64_t a, uint64_t s) {
+				                       if (g_fn2_tex_pending.size() < 65536) g_fn2_tex_pending.emplace_back(a, s);
+			                       });
+		}
 		if (FrameNativo2::Nativo()) FrameNativo2Native6();
 		FrameNativo2Report();
 	}
@@ -2888,6 +2899,7 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 		FrameNativo2::g_edge_rejects.fetch_add(1, std::memory_order_relaxed);
 		return {nullptr, 0};
 	}
+	if (FrameNativo2::Nativo()) FrameNativo2::SampleServed(vaddr, size, m_scheduler.CurrentTick()); // (v18: 1 de 64)
 	return {arena.buffer, vaddr - arena.guest_base};
 }
 
@@ -3175,6 +3187,14 @@ void BufferCache::FrameNativo2Native6() {
 			FrameNativo2::g_n6_restore_bda.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
+	// (v18) La cuarentena y el informe, a lo sumo cada 0.25 ms (antes en cada uso: master.Refresh = consulta del timeline
+	// del driver, 27k/s). Soltar un poco mas tarde solo retiene memoria un instante mas; nunca suelta antes.
+	{
+		static std::chrono::steady_clock::time_point s_next {};
+		const auto                                   now = std::chrono::steady_clock::now();
+		if (now < s_next) return;
+		s_next = now + std::chrono::microseconds(250);
+	}
 	std::vector<FrameNativo2::Held> ready;
 	auto&                           master = m_scheduler.GetMasterSemaphore();
 	bool                            refreshed = false;
@@ -3188,6 +3208,26 @@ void BufferCache::FrameNativo2Native6() {
 		    return master.KnownGpuTick() >= tick;
 	    });
 	for (const auto& h: ready) FrameNativo2::Release(h);
+	// (v18) Verificacion de la lectura en vivo (frame-nativo2.h VerifyInFlight): reescrituras de bytes aun en vuelo.
+	{
+		std::vector<std::pair<uint64_t, uint64_t>> back;
+		FrameNativo2::VerifyInFlight(master.KnownGpuTick(), back);
+		for (const auto& [a, s]: back) {
+			(void)m_memory_tracker.MarkRegionAsCpuDirtyKeepProtection(a, s);
+			FrameNativo2::PushRewatch(a, s);
+		}
+		static auto s_print = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		if (const auto now = std::chrono::steady_clock::now(); now >= s_print) {
+			s_print = now + std::chrono::seconds(5);
+			std::printf("[frame-nativo2 v18] verificacion en vivo: muestras %llu, comprobadas en vuelo %llu, REESCRITURAS EN VUELO %llu "
+			            "(debe ser 0), instancias devueltas a la vigilancia %llu; drenajes por generacion, cuarentena cada 0.25 ms\n",
+			            static_cast<unsigned long long>(FrameNativo2::g_ifs_taken.load()),
+			            static_cast<unsigned long long>(FrameNativo2::g_ifs_checked.load()),
+			            static_cast<unsigned long long>(FrameNativo2::g_ifs_rewrites.load()),
+			            static_cast<unsigned long long>(FrameNativo2::g_ifs_rewatched.load()));
+			std::fflush(stdout);
+		}
+	}
 	FrameNativo2Report6();
 }
 
@@ -4789,9 +4829,12 @@ void BufferCache::EnsureBdaReadable(std::span<const GuestRange> ranges) {
 		if (FrameNativo2::Nativo()) {
 			if (!AsyncUpload::t_worker && !CommandScheduler::InDeferredOperation() && CommandScheduler::ThreadRecorder() == nullptr &&
 			    GuestGpu::IsGpuThread()) {
-				FrameNativo2DrainRewatch(m_memory_tracker, [this](uint64_t a, uint64_t s) { FrameNativo2DropGpu(a, s); });
-				FrameNativo2DrainEnter(m_memory_tracker, [this](uint64_t a, uint64_t s) { FrameNativo2DropGpu(a, s); },
-				                       [](uint64_t, uint64_t) {});
+				if (Fn2WorkPending()) { // (v18: solo si un Push* trajo algo; antes 3 mutex por rango BDA)
+					FrameNativo2DrainFreed(m_memory_tracker, [this](uint64_t a, uint64_t s) { FrameNativo2DropGpu(a, s); });
+					FrameNativo2DrainRewatch(m_memory_tracker, [this](uint64_t a, uint64_t s) { FrameNativo2DropGpu(a, s); });
+					FrameNativo2DrainEnter(m_memory_tracker, [this](uint64_t a, uint64_t s) { FrameNativo2DropGpu(a, s); },
+					                       [](uint64_t, uint64_t) {});
+				}
 				FrameNativo2FlushTexturesV12([this](uint64_t a, uint64_t s) { return m_texture_cache.HasTrackedDataOverlap(a, s); },
 				                             [this](uint64_t a, uint64_t s) { return m_texture_cache.HasGpuWrittenImageOverlap(a, s); },
 				                             [this](uint64_t a, uint64_t s) { m_texture_cache.InvalidateMemory(a, s); });
