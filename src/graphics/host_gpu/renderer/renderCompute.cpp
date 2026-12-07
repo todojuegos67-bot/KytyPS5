@@ -1,3 +1,4 @@
+#include "local/dispatch-camino.h"
 #include "local/cs-fondo.h" // (cs-fondo: KYTY_CS_FONDO)
 #include "local/niebla2.h" // (KYTY_NIEBLA_FIX2: [niebla2], solo mide)
 #include "local/cull-nativo.h" // (cull-nativo: KYTY_CULL_NATIVO_VERIFICAR, solo mide)
@@ -1183,6 +1184,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			RnFases::Marca(RnFases::Prologo); // (render-nativo F6e)
 			if (TableDispatch(buffer, thread_group_x, thread_group_y, thread_group_z, indirect_args, false)) {
 				vgeo_timer.count = &VgeoNativo::g_fast; vgeo_timer.ns = &VgeoNativo::g_fast_ns;
+				if (Spec::Current() == nullptr && Role() == 0) DispatchCamino::Tabla(); // (dispatch-camino)
 				CensoPm4::RetagIf(CensoPm4::KExec, CensoPm4::KExecTable); // (r0)
 				return;
 			}
@@ -1267,9 +1269,11 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		RnFases::Marca(RnFases::Prologo); // (render-nativo F6e)
 		if (TableDispatch(buffer, thread_group_x, thread_group_y, thread_group_z, indirect_args, thread_dimensions)) {
 			CensoPm4::RetagIf(CensoPm4::KExec, CensoPm4::KExecTable); // (r0)
+			if (Role() == 0 && Spec::Current() == nullptr) DispatchCamino::Tabla(); // (dispatch-camino)
 			return;
 		}
 	}
+	if (Role() == 0 && Spec::Current() == nullptr) DispatchCamino::Normal(m_dispatch_declined); // (dispatch-camino)
 	// A direct dispatch of no thread groups (with thread dimensions: no threads) runs nothing: skipped before its
 	// program is prepared (about 60 a frame at 1-1, each evaluating its resource tables first).
 	if (indirect_args == 0 && (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0)) return;
