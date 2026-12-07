@@ -1,3 +1,4 @@
+#include "local/render-fases.h" // (render-fases)
 #include "local/prot-crece.h" // (prot-crece)
 #include "local/veto-carga.h" // (veto-carga) KYTY_VETO_CARGA
 #include "local/veto-caduca.h" // (veto-caduca) KYTY_VETO_CADUCA
@@ -1542,6 +1543,7 @@ void GpuResourceManager::PrepareBda() {
 }
 
 void GpuResourceManager::EndSubmission() {
+	RenderFases::Scope rf_(RenderFases::FinEnvio); // (render-fases)
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();
@@ -1564,6 +1566,7 @@ void GpuResourceManager::EndSubmission() {
 }
 
 void GpuResourceManager::AdvanceFrame() {
+	RenderFases::Scope rf_(RenderFases::AvanzaFot); // (render-fases)
 	// KYTY_GPU_RESIDENCY (gpu-residency.h): the registered ranges copied for the measurement's thread, once every 30 s
 	// (otherwise an atomic load). Here no cache lock is held, and the buffer cache is this thread's.
 	if (GpuResidency::Requested()) {

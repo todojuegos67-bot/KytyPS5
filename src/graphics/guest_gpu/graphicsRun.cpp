@@ -1,3 +1,4 @@
+#include "local/render-fases.h" // (render-fases, KYTY_RENDER_FASES)
 #include "local/medir-lotes.h" // (medir-lotes, KYTY_MEDIR_LOTES)
 #include "local/cull-nativo.h" // (paso 2, KYTY_CULL_NATIVO_AB: culls nativos escritos antes de la etiqueta)
 #include "local/par-render.h" // (par-render, KYTY_PAR_RENDER)
@@ -789,6 +790,7 @@ void CommandProcessor::BufferInit() {
 void CommandProcessor::BufferFlush() {
 	// (A speculation's work goes to the GPU at its commit, before the guest memory writes that follow it.)
 	if (Spec::Current() != nullptr) return;
+	RenderFases::Scope rf_(RenderFases::Envio); // (render-fases: nada fuera del hilo de render)
 	GetScheduler().Flush();
 }
 
@@ -796,6 +798,7 @@ void CommandProcessor::BufferFlush() {
 
 void CommandProcessor::BufferFlushDeferrable() {
 	if (Spec::Current() != nullptr) return;
+	RenderFases::Scope rf_(RenderFases::Envio); // (render-fases)
 	// (E1) A label in the open buffer: to the GPU now, as the PS5's command processor runs it.
 	if (E1OpenTickHasLabel(GetScheduler())) {
 		UnificadaEtiq::Nota(UnificadaEtiq::EnviosEtiqueta);
@@ -806,6 +809,7 @@ void CommandProcessor::BufferFlushDeferrable() {
 }
 
 void CommandProcessor::BufferFlushAndWait() {
+	RenderFases::Scope rf_(RenderFases::Envio); // (render-fases)
 	GetScheduler().FlushAndWait();
 }
 
@@ -1869,17 +1873,23 @@ void GuestGpu::ThreadRun(void* data) {
 #endif
 	if (ParQueues::On()) gpu->m_acb_thread = std::thread(AcbThreadRun, gpu, recording_stream);
 
+	RenderFases::Activar(); // (render-fases: este hilo)
 	for (;;) {
 		PageManager::SetLoteSite(1);
-		PageManager::FlushDeferredProtection(); // (before a guest command, an idle wait, another queue's turn)
-		E1Land(); // (E1, KYTY_UNIFICADA_ETIQ: the labels the GPU is done with, written here; nothing when off)
+		{
+			RenderFases::Scope rf_(RenderFases::Pre); // (render-fases)
+			PageManager::FlushDeferredProtection(); // (before a guest command, an idle wait, another queue's turn)
+			E1Land(); // (E1, KYTY_UNIFICADA_ETIQ: the labels the GPU is done with, written here; nothing when off)
+		}
 		Submission                   submission;
 		Common::UniqueFunction<void> command;
 		bool                         has_submission = false;
 		bool                         should_stop    = false;
 		{
 			const auto        lock_start = std::chrono::steady_clock::now();
+			const uint64_t    rf_lock0   = __rdtsc(); // (render-fases)
 			Common::LockGuard lock(gpu->m_queue_mutex);
+			RenderFases::Sumar(RenderFases::ColaLock, __rdtsc() - rf_lock0);
 			LiveCounters::Add(LiveCounters::QueueLockUs,
 			                  static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
 			                                            std::chrono::steady_clock::now() - lock_start)
@@ -1893,7 +1903,7 @@ void GuestGpu::ThreadRun(void* data) {
 					{
 						ParQueues::WorkScope work;
 						if (gpu->m_renderer.GetCommandScheduler().FlushPending()) {
-							gpu->m_renderer.GetCommandScheduler().FlushDeferred();
+							{ RenderFases::Scope rf_fd_(RenderFases::FlushDiferido); gpu->m_renderer.GetCommandScheduler().FlushDeferred(); }
 							flushed = true;
 						}
 					}
@@ -1902,7 +1912,7 @@ void GuestGpu::ThreadRun(void* data) {
 					if (!(gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping)) break;
 				} else if (gpu->m_renderer.GetCommandScheduler().FlushPending()) {
 					gpu->m_queue_mutex.Unlock();
-					gpu->m_renderer.GetCommandScheduler().FlushDeferred();
+					{ RenderFases::Scope rf_fd_(RenderFases::FlushDiferido); gpu->m_renderer.GetCommandScheduler().FlushDeferred(); }
 					gpu->m_queue_mutex.Lock();
 					continue;
 				}
@@ -1912,6 +1922,7 @@ void GuestGpu::ThreadRun(void* data) {
 				const auto idle = std::chrono::steady_clock::now();
 				LiveControl::NoteRenderIdle(idle.time_since_epoch().count());
 				// (E1) Labels pending: back every 0.2 ms to write them (the game may be waiting on one to send more).
+				RenderFases::Scope rf_idle_(RenderFases::Ocioso); // (render-fases)
 				if (E1Pending()) {
 					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 200);
 					gpu->m_queue_mutex.Unlock();
@@ -1957,7 +1968,7 @@ void GuestGpu::ThreadRun(void* data) {
 						{
 							ParQueues::WorkScope work;
 							if (gpu->m_renderer.GetCommandScheduler().FlushPending()) {
-								gpu->m_renderer.GetCommandScheduler().FlushDeferred();
+								{ RenderFases::Scope rf_fd_(RenderFases::FlushDiferido); gpu->m_renderer.GetCommandScheduler().FlushDeferred(); }
 								flushed = true;
 							}
 						}
@@ -1965,7 +1976,7 @@ void GuestGpu::ThreadRun(void* data) {
 						if (flushed) continue;
 					} else if (gpu->m_renderer.GetCommandScheduler().FlushPending()) {
 						gpu->m_queue_mutex.Unlock();
-						gpu->m_renderer.GetCommandScheduler().FlushDeferred();
+						{ RenderFases::Scope rf_fd_(RenderFases::FlushDiferido); gpu->m_renderer.GetCommandScheduler().FlushDeferred(); }
 						gpu->m_queue_mutex.Lock();
 						continue;
 					}
@@ -1977,7 +1988,10 @@ void GuestGpu::ThreadRun(void* data) {
 						// (par1) Asleep until a label write of the ACB thread (ParWake), a submission, or 100 us.
 						const bool waits = !gpu->m_queues[0].empty();
 						ParQueues::g_sleepers.fetch_add(1, std::memory_order_seq_cst);
-						if (ParQueues::WakeEpoch() == seen_epoch) gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
+						if (ParQueues::WakeEpoch() == seen_epoch) {
+							RenderFases::Scope rf_idle_(RenderFases::Ocioso); // (render-fases)
+							gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
+						}
 						ParQueues::g_sleepers.fetch_sub(1, std::memory_order_seq_cst);
 						if (waits) {
 							ParQueues::g_side[0].label_waits.fetch_add(1, std::memory_order_relaxed);
@@ -1986,6 +2000,7 @@ void GuestGpu::ThreadRun(void* data) {
 							    std::memory_order_relaxed);
 						}
 					} else {
+						RenderFases::Scope rf_idle_(RenderFases::Ocioso); // (render-fases)
 						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
 					}
 					LiveControl::g_render_idle_ns += (std::chrono::steady_clock::now() - idle).count();
@@ -2031,7 +2046,10 @@ void GuestGpu::ThreadRun(void* data) {
 				LiveCensus::Scope census(LiveCensus::GuestCommand, 0);
 				// (envio2: what a guest command writes while a compute submission is handed is logged for its commit.)
 				Spec::t_effects = gpu->m_acb_spec && gpu->m_acb_spec->Pending() ? &gpu->m_acb_spec->Log() : TejEffLog(); // (tej F2p)
-				command();
+				{
+					RenderFases::Scope rf_cmd_(RenderFases::ComandoGuest); // (render-fases)
+					command();
+				}
 				Spec::t_effects = nullptr;
 			}
 
@@ -2055,6 +2073,7 @@ void GuestGpu::ThreadRun(void* data) {
 		const bool complete = [&] {
 			ParQueues::WorkScope work; // (par1: the queue lock for the slice; nothing unless KYTY_PAR_QUEUES=1)
 			LiveCensus::Scope census(LiveCensus::Submission, submission.queue_id);
+			RenderFases::Scope rf_proc_(RenderFases::ProcesoResto); // (render-fases)
 			return gpu->Process(submission);
 		}();
 		NativeRender::SliceEnd(); // (f5)
@@ -2067,8 +2086,12 @@ void GuestGpu::ThreadRun(void* data) {
 		LiveCensus::Par2::End(complete);
 		// (trust1) ... and at the game's flip too (CommandProcessor::Flip during this slice): FlipPreparation alone never
 		// came in a game session.
-		if (const bool flipped = LiveCensus::Par2::TakeFlip(); flipped || submission.type == SubmissionType::FlipPreparation)
+		if (const bool flipped = LiveCensus::Par2::TakeFlip(); flipped || submission.type == SubmissionType::FlipPreparation) {
 			LiveCensus::Par2::Frame();
+			RenderFases::Fotograma(static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+			                                                           std::chrono::system_clock::now().time_since_epoch())
+			                                                           .count())); // (render-fases)
+		}
 		LiveTrace::Event(LiveTrace::RenderSlice,
 		                 submission.queue_id | static_cast<uint32_t>(submission.type) << 8u |
 		                     static_cast<uint32_t>(complete) << 16u,
@@ -2759,6 +2782,7 @@ bool GuestGpu::Process(Submission& submission) {
 Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
                                            std::span<const uint32_t> commands) {
 	KYTY_PROFILER_BLOCK("CommandProcessor::Process");
+	RenderFases::Scope rf_pm4_(RenderFases::Pm4Parse); // (render-fases: incluye los manejadores, se restan al imprimir)
 	EXIT_IF(g_current_execution != nullptr);
 	EXIT_IF(commands.size() > UINT32_MAX);
 	if (execution.m_buffer_stack.empty() && !commands.empty()) {
