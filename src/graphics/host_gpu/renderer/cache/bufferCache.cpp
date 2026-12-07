@@ -7189,6 +7189,11 @@ void BufferCache::BufRamPass(uint64_t tick) {
 		    b.Allocation() == nullptr || b.Size() < MinSize || b.CpuAddress() == 0)
 			return false;
 		if (g_bufram_cooldown.contains(b.CpuAddress())) return false;
+		// (FRAME-NATIVO2 v18c, =6) Log 20261207-082847-395: con los arenas importados, los bufferes de la cache sobre ellos
+		// dejan de tocarse en la LRU (sus lecturas RO van al arena) y BUF-MEM los tomaba por frios: RAM-GPU 74 -> 544 MiB
+		// (estaticos 353, escritos GPU 190) sin presion de VRAM (proceso 10.8 GB de 14.2), y sus usos texel/escritura y
+		// sincronias seguian en ellos por PCIe (region_sync_us 152 -> 1365 por fotograma). Esos se quedan en VRAM.
+		if (FrameNativo2::Nativo() && FrameNativo2::Touching(b.CpuAddress(), b.Size()) >= 0) return false;
 		cold.push_back(id);
 		want += b.Size();
 		return out_win + want >= std::max(rate / 10, presion) || cold.size() >= (mitad || presion != 0 ? size_t {64} : size_t {16}); // (~1/10 del limite por pasada: 10 pasadas/s)
