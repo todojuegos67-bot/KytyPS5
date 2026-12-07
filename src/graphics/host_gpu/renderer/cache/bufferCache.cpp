@@ -3097,6 +3097,15 @@ static void FrameNativo2Report6() {
 		            static_cast<double>(d[FrameNativo2::WhySafetyNet]) / dt, static_cast<double>(d[FrameNativo2::WhyGpuWritten]) / dt,
 		            static_cast<double>(d[FrameNativo2::WhyWrittenTexel]) / dt, static_cast<double>(other) / dt);
 	}
+	{ // (v19) memo por epoca de las marcas CPU-modificado
+		static uint64_t lh = 0, lm = 0;
+		const uint64_t  h = FrameNativo2::g_memo_hits.load(std::memory_order_relaxed),
+		               m = FrameNativo2::g_memo_miss.load(std::memory_order_relaxed);
+		std::printf("[frame-nativo2 v19] memo por epoca (KYTY_FN2_MEMO_EPOCA=%d): marcas+subidas evitadas %.0f/s, hechas %.0f/s\n",
+		            FrameNativo2::MemoEpocaOn() ? 1 : 0, static_cast<double>(h - lh) / dt, static_cast<double>(m - lm) / dt);
+		lh = h;
+		lm = m;
+	}
 	// (v16) La guardia unica: intentos evitados sobre arenas importados (> 0 si algun sistema lo intento) y la auditoria con
 	// VirtualQuery de lo que de verdad hay (los efectivos: deben ser 0).
 	ArenaPin::Audit();
@@ -6018,7 +6027,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 				(void)m_memory_tracker.MarkRegionAsCpuDirtyKeepProtection(a, s);
 				FrameNativo2::PushRewatch(a, s);
 			}
-		} else if (is_texel_buffer && m_memory_tracker.MarkRegionAsCpuDirtyKeepProtection(vaddr, size)) {
+		} else if (is_texel_buffer && FrameNativo2::MemoEpocaMark(vaddr, size, [&] { // (v19: una vez por epoca)
+			           return m_memory_tracker.MarkRegionAsCpuDirtyKeepProtection(vaddr, size);
+		           })) {
 			FrameNativo2::g_marked_bytes.fetch_add(size, std::memory_order_relaxed);
 		}
 	}
@@ -6039,8 +6050,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		    (a >= 0 && FrameNativo2::g_excluded[a].load(std::memory_order_acquire)) ||
 		    (FrameNativo2::SoloLectura() && FrameNativo2::RoAny(vaddr, size))) { // (v11: tambien bloques sin vigilar)
 			// (v4) Only when no page of the range is GPU-dirty (checked under the regions' locks: never both states;
-			// a GPU-written range stays GPU-owned and goes the cache's way).
-			if (m_memory_tracker.MarkRegionAsCpuDirtyKeepProtection(vaddr, size))
+			// a GPU-written range stays GPU-owned and goes the cache's way). (v19: una vez por epoca, FN2=6)
+			if (FrameNativo2::Nativo() ? FrameNativo2::MemoEpocaMark(vaddr, size, [&] {
+				    return m_memory_tracker.MarkRegionAsCpuDirtyKeepProtection(vaddr, size);
+			    })
+			                           : m_memory_tracker.MarkRegionAsCpuDirtyKeepProtection(vaddr, size))
 				FrameNativo2::g_marked_bytes.fetch_add(size, std::memory_order_relaxed);
 		}
 	}

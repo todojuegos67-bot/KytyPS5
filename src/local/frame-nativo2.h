@@ -244,6 +244,40 @@ inline std::atomic<uint64_t> g_pinned_skips {0}; // devoluciones a Windows evita
 // para todas las lecturas siguientes mientras la epoca siga siendo E. El gancho (13 bytes en 0x811860, loader/
 // demonsSoulsCopy.cpp) sube g_epoch ANTES de que el juego libere nada. Sin gancho: sin reutilizacion (como v6).
 inline std::atomic<uint64_t> g_epoch {0};          // NextFrame calls (every instance)
+// (v19) Memo por epoca de los rangos del arena marcados CPU-modificados en cada uso. Logs 075751 (sin import) frente a
+// 084427 (import): por fotograma region_sync_us 167 -> 456 con menos syncs (1288 -> 937), buffer_sync_us 319 -> 536,
+// draw_us 505 -> 1356: cada lectura texel/no nativa de un bloque sin vigilar se volvia a marcar y a SUBIR entera en cada
+// uso aunque nada cambio. Regla de v7 (Ghidra 0x811860 NextFrame, gancho que sube g_epoch antes de liberar): entre dos
+// NextFrame ningun byte ya entregado a la GPU se reescribe. Asi, el mismo rango marcado (y subido) en la epoca E no se
+// vuelve a marcar en E. Tabla por hilo (sin cerrojos). KYTY_FN2_MEMO_EPOCA=0 lo apaga.
+[[nodiscard]] inline bool MemoEpocaOn() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_FN2_MEMO_EPOCA");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+inline std::atomic<uint64_t> g_memo_hits {0}, g_memo_miss {0};
+// mark(): la marca de siempre (MarkRegionAsCpuDirtyKeepProtection). Si [vaddr, size) ya se marco en esta epoca en este
+// hilo, no se llama (falso). La epoca se lee ANTES de marcar: si NextFrame llega entre medias, no se aprovecha.
+template <class Mark>
+inline bool MemoEpocaMark(uint64_t vaddr, uint64_t size, Mark&& mark) {
+	if (!MemoEpocaOn()) return mark();
+	struct E {
+		uint64_t vaddr = 0, size = 0, epoch = ~uint64_t {0};
+	};
+	thread_local E t[4096];
+	const uint64_t ep = g_epoch.load(std::memory_order_acquire);
+	E&             e  = t[((vaddr >> 4u) ^ (size * 0x9E3779B1u)) & 4095u];
+	if (e.vaddr == vaddr && e.size == size && e.epoch == ep) {
+		g_memo_hits.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	g_memo_miss.fetch_add(1, std::memory_order_relaxed);
+	const bool r = mark();
+	if (r) e = {vaddr, size, ep};
+	return r;
+}
 inline std::atomic<uint64_t> g_frames {0};         // NextFrame calls from the frame loop (return 0xa988eb)
 inline std::atomic<bool>     g_hooked {false};
 inline std::atomic<uint64_t> g_frame_loop_ret {0}; // eboot base + 0xa988eb
