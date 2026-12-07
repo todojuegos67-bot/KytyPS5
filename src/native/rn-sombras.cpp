@@ -723,8 +723,16 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	// por fotograma DESPUES del paquete, el nativo usa las de otro momento. Al cerrar el ambito se vuelven a leer: cuenta
 	// cuantas cambiaron y, con =1, se usan las nuevas (las que vera el emulador al ejecutar).
 	{
-		static const int releer = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_RELEER"); return v != nullptr && (v[0] == '1' || v[0] == '2') ? v[0] - '0' : 0; }();
-		if (releer == 2) {
+		// (12-07f, log 20261207-065217-640) =2 (redescribir entero) EMPEORA todas las cascadas (c0 de 28 K px a 1,4 M; c1 3,1 M
+		// -> 5,4 M) y casi nunca cambia el PS ("con el PS cambiado" 0-2): lo que cambia tras el paquete son las filas, y lo
+		// que =2 anade es re-resolver los punteros (lista del draw, V# de las instancias) con la memoria del cierre, que ya
+		// no son los del draw. Ahora =2 hace lo mismo que =1 (base buena); el redescribir entero queda en =3 (experimental).
+		static const int releer = [] {
+			const char* v = std::getenv("KYTY_RN_SOMBRAS_RELEER");
+			if (v == nullptr) return 0;
+			return v[0] == '3' ? 3 : (v[0] == '1' || v[0] == '2') ? 1 : 0;
+		}();
+		if (releer == 3) {
 			// (12-07e, =2) Log 20261207-064456-282: con =1 (solo las 12 floats) c0 valida, pero c1-c3 no (c1: 24979 de 54139
 			// draws con filas distintas al cerrar). Las filas no son lo unico que el juego escribe despues del paquete: con la
 			// instancia van el interruptor de fundido (+152), lo/hi/centro (+128..), el umbral de LOD (V# PS[2]+0x20) y la
