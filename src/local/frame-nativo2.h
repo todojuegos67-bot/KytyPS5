@@ -1000,7 +1000,7 @@ inline void IsoPoll() {
 	if (ciclo > 0) {
 		static const auto t0  = std::chrono::steady_clock::now();
 		const auto        sec = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
-		const int         fase = sec < 60 ? -1 : static_cast<int>(((sec - 60) / ciclo) % 5);
+		const int         fase = static_cast<int>((sec / ciclo) % 5);
 		static int        prev = -1;
 		bda = fase == 1 || fase == 4, obtain = fase == 2 || fase == 4, texel = fase == 3;
 		noimport = fase == 4; // (v19) fase 4: sin import (todo por el camino normal), 5 pitidos
