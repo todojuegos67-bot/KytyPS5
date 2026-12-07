@@ -1,4 +1,5 @@
 #include "local/dispatch-camino.h"
+#include "graphics/host_gpu/renderer/image/textureCommon.h" // (TextureFormatSupported, sombras nativas)
 #include "local/cs-fondo.h" // (cs-fondo: KYTY_CS_FONDO)
 #include "local/niebla2.h" // (KYTY_NIEBLA_FIX2: [niebla2], solo mide)
 #include "local/cull-nativo.h" // (cull-nativo: KYTY_CULL_NATIVO_VERIFICAR, solo mide)

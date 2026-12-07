@@ -2339,6 +2339,10 @@ bool RenderExecutor::RnSombrasTexturas(CommandBuffer& buffer, const uint64_t* us
 		ShaderTextureResource t {};
 		std::memcpy(t.fields, e.t, sizeof(t.fields));
 		if (t.IsNull()) return false;
+		// (12-07 cuelgue Boss Rush, build bb7dfec: 'unknown format: fmt = 0' en TextureGetSurfaceFormatInfo desde aqui)
+		// El T# de la tabla lo copio un hilo del juego y puede ser de un objeto ya liberado o leido a medias: si su
+		// formato no existe, no se resuelve (la lista vuelve al emulador) en vez de cerrar el juego.
+		if (!TextureFormatSupported(t.Format())) return false;
 		ShaderRecompiler::IR::DescriptorValue v {};
 		for (uint32_t j = 0; j < 8; ++j) v.dwords[j] = e.t[j];
 		v.dword_count = 8;

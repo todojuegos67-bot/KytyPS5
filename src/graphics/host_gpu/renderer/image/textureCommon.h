@@ -41,6 +41,7 @@ struct TextureUploadLayout {
 vk::ComponentMapping   TextureGetComponentMapping(uint32_t                        swizzle,
                                                   Prospero::ColorComponentMapping host_to_storage);
 SurfaceFormatInfo      TextureGetSurfaceFormatInfo(Prospero::BufferFormat format);
+[[nodiscard]] bool     TextureFormatSupported(Prospero::BufferFormat format); // (sin EXIT: para T# leidos fuera de un draw)
 RenderTargetFormatInfo TextureGetRenderTargetFormat(Prospero::ChannelLayout layout,
                                                     Prospero::ChannelType   type,
                                                     Prospero::ChannelOrder  order);
