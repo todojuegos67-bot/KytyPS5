@@ -1493,6 +1493,14 @@ struct EspState {
 	uint32_t fsite_count = 0;
 };
 std::atomic<uint32_t>   g_esp_threads {0};
+// (pico-causa2) The game calls sceAgcSuspendPoint once per frame from a ROTATING job thread (log 20261207-103201:
+// 10 threads, consecutive calls ~16 ms apart, each from another thread). The interval between two calls of the SAME
+// thread spans several game frames: it is not a frame (the old "expulsado/cerrojo-sin-gancho" 41 ms was that). The
+// game frame is the interval between any two consecutive calls; the per-thread breakdown only applies when the
+// same thread closes the frame it opened.
+std::atomic<int64_t>    g_esp_any_exit_ns {0};
+std::atomic<uint32_t>   g_esp_any_exit_idx {0};
+std::atomic<uint64_t>   g_esp_rotated_frames {0}, g_esp_rotated_slow {0};
 thread_local EspState* t_esp = nullptr;
 EspState& Esp() {
 	if (t_esp == nullptr) {
@@ -1574,6 +1582,21 @@ void EsperasSuspend(bool entering) noexcept {
 		e.enter_ns = now;
 		if (e.last_exit_ns == 0) return;
 		e.frames++;
+		const int64_t  any_exit = g_esp_any_exit_ns.load(std::memory_order_relaxed);
+		const uint32_t any_idx  = g_esp_any_exit_idx.load(std::memory_order_relaxed);
+		if (any_exit != 0 && any_idx != e.idx) {
+			// (pico-causa2) another thread closed the previous frame: real frame = now - any_exit, no per-thread breakdown
+			g_esp_rotated_frames.fetch_add(1, std::memory_order_relaxed);
+			const int64_t frame = now - any_exit;
+			if (frame < g_esp_thr_ns) return;
+			g_esp_rotated_slow.fetch_add(1, std::memory_order_relaxed);
+			if (!EspLineAllowed(e, now)) return;
+			std::printf("[pico-causa] fotograma del juego %.1f ms (unix_ms %llu): lo abrio el hilo %u y lo cierra el hilo %u "
+			            "(hilos de trabajo rotan) -> sin desglose por hilo; mirar [fps]/[juego3] de ese momento\n",
+			            static_cast<double>(frame) / 1e6, UnixMs(), any_idx, e.idx);
+			std::fflush(stdout);
+			return;
+		}
 		const int64_t build = now - e.last_exit_ns;
 		if (build < g_esp_thr_ns) return;
 		e.slow_frames++;
@@ -1675,6 +1698,8 @@ void EsperasSuspend(bool entering) noexcept {
 	e.site_count = 0, e.site_lost = 0;
 	e.fault_n = 0, e.fault_ns = 0, e.fault_max_ns = 0, e.fsite_count = 0;
 	e.last_exit_ns = now, e.last_exit_cycles = cycles;
+	g_esp_any_exit_ns.store(now, std::memory_order_relaxed);
+	g_esp_any_exit_idx.store(e.idx, std::memory_order_relaxed);
 }
 } // namespace
 
