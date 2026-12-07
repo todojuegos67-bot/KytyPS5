@@ -287,6 +287,7 @@ static void MapGpuRange(uint64_t vaddr, uint64_t size) {
 
 // `releasing`: the range is unmapped or decommitted right after (GpuResourceManager::UnmapMemory).
 static void UnmapGpuRange(uint64_t vaddr, uint64_t size, bool releasing = false) {
+	::FrameNativo2::RetireBeforeUnmap(vaddr, size); // (FRAME-NATIVO2 v16b, =6: un arena importado se retira antes del unmap)
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
 		return;
 	}

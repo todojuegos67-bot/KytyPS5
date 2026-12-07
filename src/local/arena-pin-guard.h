@@ -42,7 +42,7 @@ namespace ArenaPin {
 // Intentos evitados (deben ser > 0 si algun sistema lo intenta; el arena sigue intacto).
 inline std::atomic<uint64_t> g_protect {0}, g_reset {0}, g_decommit {0}, g_release {0}, g_unmap {0}, g_info {0}, g_commit {0};
 inline std::atomic<uint64_t> g_protect_ok {0}; // protecciones permitidas dentro de un arena (bloques vigilados por la cache)
-inline std::atomic<uint64_t> g_guest_free {0}; // liberaciones/unmap evitadas: el aviso grande (el juego no deberia hacerlo)
+inline std::atomic<uint64_t> g_guest_free {0}; // liberaciones/unmap denegadas (v16b: solo si la retirada no llego a tiempo)
 inline std::atomic<uint64_t> g_no_guard {0};   // imports rechazados por no tener la guardia
 inline std::atomic<int>      g_installed {0};  // 1 instalada, -1 fallo (motivo en g_why)
 inline const char*           g_why = "sin intentar";
@@ -53,7 +53,10 @@ inline std::atomic<uint64_t> g_audit_uncommitted {0}, g_audit_bad_prot {0}, g_au
 
 // Algun arena fijado (importado o en pleno import). Barato: con =6 apagado no hay ninguno.
 [[nodiscard]] inline bool AnyPinned() noexcept {
-	return FrameNativo2::g_imported_count.load(std::memory_order_relaxed) > 0 || FrameNativo2::AnyExcluded();
+	if (FrameNativo2::g_imported_count.load(std::memory_order_relaxed) > 0 || FrameNativo2::AnyExcluded()) return true;
+	for (int i = 0; i < FrameNativo2::kArenas; ++i) // (v16b: retirandose, la GPU aun puede leerlo)
+		if (FrameNativo2::g_retire[i].load(std::memory_order_acquire) == 1) return true;
+	return false;
 }
 
 // Algun granulo de [lo, hi) que la GPU lee en vivo (bloque de solo lectura sin vigilar) dentro de un arena fijado.
@@ -64,7 +67,8 @@ inline std::atomic<uint64_t> g_audit_uncommitted {0}, g_audit_bad_prot {0}, g_au
 		if (b == 0) continue;
 		const uint64_t e = b + FrameNativo2::kArenaSize;
 		if (hi <= b || lo >= e) continue;
-		if (!FrameNativo2::g_imported[i].load(std::memory_order_acquire) && !FrameNativo2::g_excluded[i].load(std::memory_order_acquire))
+		if (!FrameNativo2::g_imported[i].load(std::memory_order_acquire) && !FrameNativo2::g_excluded[i].load(std::memory_order_acquire) &&
+		    FrameNativo2::g_retire[i].load(std::memory_order_acquire) != 1)
 			continue;
 		const uint64_t a = lo > b ? lo : b, z = hi < e ? hi : e;
 		for (uint64_t g = a >> FrameNativo2::kRoShift; g <= (z - 1) >> FrameNativo2::kRoShift; ++g)

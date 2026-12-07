@@ -23,7 +23,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <x86intrin.h>
@@ -151,12 +153,18 @@ inline std::atomic<uint64_t> g_edge_rejects {0};
 // VK_EXT_external_memory_host lo lee la GPU por sus paginas fisicas: MEM_RESET, DiscardVirtualMemory, MEM_DECOMMIT o
 // VirtualFree sobre el pueden quitarle o cambiarle esas paginas. Todo sistema del emulador que devuelve memoria a Windows
 // pregunta aqui y se salta [vaddr, vaddr + size) si toca un arena importado o en proceso de importarse (excluido).
+// (v16b) Retirada de un arena que el juego desmapea: 0 nada, 1 pedida (sin usos nuevos; el hilo de la GPU espera a que la
+// GPU termine con el), 2 VkBuffer destruido (ya no fijado: el unmap puede pasar).
+inline std::atomic<int>      g_retire[kArenas] {};
+inline std::atomic<uint64_t> g_retired {0}, g_retire_timeouts {0};
 [[nodiscard]] inline bool Pinned(uint64_t vaddr, uint64_t size) noexcept {
 	if (size == 0) return false;
 	for (int i = 0; i < kArenas; ++i) {
 		const uint64_t b = g_base[i].load(std::memory_order_acquire);
 		if (b == 0 || vaddr >= b + kArenaSize || b >= vaddr + size) continue;
-		if (g_imported[i].load(std::memory_order_acquire) || g_excluded[i].load(std::memory_order_acquire)) return true;
+		if (g_imported[i].load(std::memory_order_acquire) || g_excluded[i].load(std::memory_order_acquire) ||
+		    g_retire[i].load(std::memory_order_acquire) == 1)
+			return true;
 	}
 	return false;
 }
@@ -848,6 +856,51 @@ inline void CountNotNative(uint64_t vaddr, uint64_t size) noexcept {
 		w = WhyInstNotRo;
 	}
 	g_n6_why[w].fetch_add(1, std::memory_order_relaxed);
+}
+// (v16b) Ghidra (ghidra-liberar.txt + ram6/NOTAS, eboot 01.007.000): FreeTag 0x7fe540 devuelve un trozo vacio con
+// 0x801b80 (busca el trozo que contiene la direccion) y 0x801a10 (lo desengancha, resta su tamano [+0x50] de
+// [padre+0x48] y llama a ReleasePages 0x80f550). ReleasePages deja el bloque MAPEADO en la lista libre de su categoria y
+// RequestVirtualPages 0x80d9a0 lo reutiliza sin llamada al sistema; solo cuando el mapa de bits se queda sin paginas
+// (0x80e15c) desmapea un bloque de la cache (UnmapPhysicalPages 0x80eb90 -> munmap / ReserveVirtualRange encima). O sea:
+// el juego SI puede desmapear un arena DefaultTagg (raro, con presion de memoria). Antes de que el emulador lo haga
+// (UnmapGpuRange, el paso comun de todos los unmap del kernel: memory.cpp) se retira: sin usos nuevos desde ya, las
+// entradas BDA vuelven a la cache, y el hilo de la GPU destruye el VkBuffer importado cuando la GPU termino con el.
+// Espera hasta 3 s; si no llega (p. ej. la GPU sin trabajo), la guardia deniega el unmap (como v16) y la retirada sigue.
+inline void RetireBeforeUnmap(uint64_t vaddr, uint64_t size) noexcept {
+	if (!Nativo() || size == 0 || g_imported_count.load(std::memory_order_relaxed) <= 0) return;
+	bool wait = false;
+	for (int i = 0; i < kArenas; ++i) {
+		const uint64_t b = Base(i);
+		if (b == 0 || vaddr >= b + kArenaSize || b >= vaddr + size || !g_imported[i].load(std::memory_order_acquire)) continue;
+		int none = 0;
+		if (!g_retire[i].compare_exchange_strong(none, 1, std::memory_order_acq_rel)) continue;
+		g_imported[i].store(false, std::memory_order_release); // (Find/FindSafe: ningun uso nativo nuevo)
+		g_imported_count.fetch_sub(1, std::memory_order_acq_rel);
+		if (RoAny(b, kArenaSize)) { // (bloques sin vigilar: a la vigilancia, CPU-modificados en el hilo de la GPU)
+			RoSet(b, b + kArenaSize, RoWatched);
+			PushRewatch(b, kArenaSize);
+		}
+		std::printf("[frame-nativo2] el juego DESMAPEA el arena %d (0x%llx, unmap 0x%llx +0x%llx): retirada (sin usos nuevos, "
+		            "esperando a la GPU para destruir el import)\n",
+		            i, static_cast<unsigned long long>(b), static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size));
+		std::fflush(stdout);
+		wait = true;
+	}
+	if (!wait) return;
+	const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+	for (;;) {
+		bool pending = false;
+		for (int i = 0; i < kArenas; ++i) {
+			const uint64_t b = Base(i);
+			if (b != 0 && vaddr < b + kArenaSize && b < vaddr + size && g_retire[i].load(std::memory_order_acquire) == 1) pending = true;
+		}
+		if (!pending) return;
+		if (std::chrono::steady_clock::now() > until) {
+			g_retire_timeouts.fetch_add(1, std::memory_order_relaxed);
+			return; // (la guardia deniega este unmap: la memoria sigue, la GPU a salvo)
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
 }
 } // namespace FrameNativo2
 

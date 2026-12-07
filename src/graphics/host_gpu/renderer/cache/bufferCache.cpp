@@ -2071,6 +2071,10 @@ struct FrameNativo2State {
 	bool                                  prot_base = false;
 	int                                   refusals_printed = 0;
 	bool                                  need_dirty[FrameNativo2::kArenas] {}; // (v2: arena unprotected, trackers told)
+	struct Retire {
+		int      phase = 0;
+		uint64_t frame = 0, tick = 0;
+	} retire[FrameNativo2::kArenas]; // (v16b: retirada de un arena que el juego desmapea)
 };
 // (v9, =3) Hilo de la GPU: los rangos EXACTOS que el juego libero (gancho FreeTag 0x7fe540, local/frame-nativo2.h) en un
 // arena sin proteger: lo que la GPU escribio alli se descarta y pasan a la CPU (el juego los reescribira sin fallo).
@@ -2678,7 +2682,9 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 			const auto now = std::chrono::steady_clock::now();
 			FrameNativo2Discover();
 			for (int i = 0; i < FrameNativo2::kArenas; ++i) {
-				if (FrameNativo2::g_imported[i].load(std::memory_order_relaxed) || now < st.next_try[i]) continue;
+				if (FrameNativo2::g_imported[i].load(std::memory_order_relaxed) || FrameNativo2::g_retire[i].load(std::memory_order_acquire) != 0 ||
+				    now < st.next_try[i])
+					continue; // (v16b: un arena retirado no se vuelve a importar)
 				st.next_try[i] = now + std::chrono::seconds(2);
 				if (FrameNativo2Import(m_graphics, m_scheduler, i)) {
 					if (FrameNativo2::Live()) FrameNativo2WriteBda(i);
@@ -3019,7 +3025,7 @@ static void FrameNativo2Report6() {
 	std::printf("[frame-nativo2] guardia (%s): bloqueados sobre arena importado: protect %llu, reset %llu, decommit %llu, "
 	            "liberar %llu, unmap %llu, discard/offer %llu, commit no-RW %llu (liberaciones/unmap del juego %llu: deben ser 0); "
 	            "protecciones permitidas en bloques vigilados %llu; efectivos (VirtualQuery): sin comprometer %llu B, no-RW en "
-	            "bloques leidos en vivo %llu B (deben ser 0); rangos BDA/V# rechazados por el borde %llu; imports sin guardia %llu\n",
+	            "bloques leidos en vivo %llu B (deben ser 0); rangos BDA/V# rechazados por el borde %llu; imports sin guardia %llu; arenas retirados por unmap del juego %llu (esperas agotadas %llu)\n",
 	            ArenaPin::g_why, static_cast<unsigned long long>(ArenaPin::g_protect.load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(ArenaPin::g_reset.load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(ArenaPin::g_decommit.load(std::memory_order_relaxed)),
@@ -3032,7 +3038,9 @@ static void FrameNativo2Report6() {
 	            static_cast<unsigned long long>(ArenaPin::g_audit_uncommitted.load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(ArenaPin::g_audit_bad_prot.load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(FrameNativo2::g_edge_rejects.load(std::memory_order_relaxed)),
-	            static_cast<unsigned long long>(ArenaPin::g_no_guard.load(std::memory_order_relaxed)));
+	            static_cast<unsigned long long>(ArenaPin::g_no_guard.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(FrameNativo2::g_retired.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(FrameNativo2::g_retire_timeouts.load(std::memory_order_relaxed)));
 	std::fflush(stdout);
 	last = {now, tsc, calls, native, cycles, bda_n, bda_o, frames, released, waits, heldt, enter, restore};
 }
@@ -3041,6 +3049,39 @@ static void FrameNativo2Report6() {
 // los buferes de la cache que tengan esas paginas, o 0: un fallo de pagina les dara uno), y las retenciones de FreeTag
 // cuyo trabajo de GPU ya termino, soltadas.
 void BufferCache::FrameNativo2Native6() {
+	// (v16b) Arenas que el juego desmapea (FrameNativo2::RetireBeforeUnmap): (1) entradas BDA de todo el arena a la cache;
+	// (2) tras 2 fotogramas traducidos (listas grabadas antes por otros hilos ya ejecutadas), el tick abierto; (3) cuando la
+	// GPU lo termino, el VkBuffer importado se destruye y el arena deja de estar fijado (la guardia deja pasar el unmap).
+	{
+		auto& st = FrameNativo2S();
+		for (int i = 0; i < FrameNativo2::kArenas; ++i) {
+			if (FrameNativo2::g_retire[i].load(std::memory_order_acquire) != 1) continue;
+			auto&          r        = st.retire[i];
+			const uint64_t consumed = FrameNativo2::g_guest_consumed.load(std::memory_order_acquire);
+			if (r.phase == 0) {
+				if (g_fn2_bda_restore.size() < 65536) g_fn2_bda_restore.emplace_back(FrameNativo2::Base(i), FrameNativo2::kArenaSize);
+				r.frame = consumed + 2;
+				r.phase = 1;
+			} else if (r.phase == 1 && consumed >= r.frame) {
+				r.tick  = m_scheduler.CurrentTick();
+				r.phase = 2;
+			} else if (r.phase == 2) {
+				auto& master = m_scheduler.GetMasterSemaphore();
+				master.Refresh();
+				if (master.KnownGpuTick() >= r.tick) {
+					delete st.arena[i].buffer; // (vkDestroyBuffer + vkFreeMemory del import: Buffer::~Buffer)
+					st.arena[i].buffer = nullptr;
+					st.arena[i].device = 0;
+					FrameNativo2::g_excluded[i].store(false, std::memory_order_release);
+					FrameNativo2::g_retired.fetch_add(1, std::memory_order_relaxed);
+					FrameNativo2::g_retire[i].store(2, std::memory_order_release);
+					r.phase = 3;
+					std::printf("[frame-nativo2] arena %d retirado: la GPU termino con el, import destruido; el unmap del juego puede pasar\n", i);
+					std::fflush(stdout);
+				}
+			}
+		}
+	}
 	if (!g_fn2_bda_enter.empty()) {
 		std::vector<std::pair<uint64_t, uint64_t>> in;
 		in.swap(g_fn2_bda_enter);
