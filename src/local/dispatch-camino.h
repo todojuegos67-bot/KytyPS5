@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include "native/rn/rn-fases.h"
+#include "local/bloques-chk-epoch.h"
 
 namespace DispatchCamino {
 
@@ -18,6 +19,7 @@ struct Motivo {
 };
 inline Motivo   g_m[kN];
 inline uint64_t g_escritos = 0, g_escritos_colision = 0, g_escritos_nuevo = 0; // (memo-escritos)
+inline uint64_t g_held_gpu_hit = 0, g_held_gpu_miss = 0; // (held-gpu)
 inline uint64_t g_tabla = 0, g_normal = 0, g_sin_motivo = 0, g_ultimo_ms = 0;
 
 // (dispatch-camino v2) Fases de TODOS los dispatches del ejecutor principal, 1 de cada 32 (RnFases, hueco 31, que los
@@ -84,6 +86,9 @@ inline void Informe() {
 	std::printf("[memo-escritos] V# escritos %.0f/s: prueba de otras palabras pisada %.0f/s, hueco vacio %.0f/s (tabla 1024)\n",
 	            static_cast<double>(g_escritos) / s, static_cast<double>(g_escritos_colision) / s,
 	            static_cast<double>(g_escritos_nuevo) / s);
+	std::printf("[held-gpu] copias del anillo compartidas: consulta GPU del tracker evitada %.0f/s, hecha %.0f/s\n",
+	            static_cast<double>(g_held_gpu_hit) / s, static_cast<double>(g_held_gpu_miss) / s);
+	g_held_gpu_hit = g_held_gpu_miss = 0;
 	g_escritos = g_escritos_colision = g_escritos_nuevo = 0;
 	std::fflush(stdout);
 	for (auto& m: g_m) m.n = 0;

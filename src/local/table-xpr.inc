@@ -352,6 +352,14 @@ struct RenderExecutor::TableXpr {
 		uint64_t                address = 0, size = 0, cpu_epoch = 0, registration = 0;
 	};
 	static constexpr uint64_t RingCopyMark = uint64_t {1} << 63u;
+	// (held-gpu) Rangos de copias del anillo ya vistos sin pagina GPU-escrita, con BloquesChk::g_gpu_set_epoch de entonces
+	// (sube cada vez que CUALQUIER pagina pasa a GPU-escrita, RegionManager::ChangeState): mientras no se mueva, el rango
+	// sigue sin paginas GPU-escritas y IsRegionGpuModified (recorrido del tracker con candado) daria lo mismo.
+	struct HeldGpuClean {
+		uint64_t address = 0, size = 0, epoch = 0;
+	};
+	static constexpr size_t HeldGpuCleanEntries = 4096;
+	std::array<HeldGpuClean, HeldGpuCleanEntries> held_gpu_clean {};
 	static constexpr size_t           ResolvedEntries = 65536;
 	std::unique_ptr<ResolvedBuffer[]> resolved = std::make_unique<ResolvedBuffer[]>(ResolvedEntries);
 	// A copy in the table upload ring of a small range the guest wrote (TableBlocks reads such a range from a copy,
@@ -2761,7 +2769,22 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				if (Role() == 0 && Spec::Current() == nullptr &&
 				    held.registration == (TableXpr::RingCopyMark | PageManager::ObservationEpoch()) &&
 				    cpu_epoch(held.address, held.size) == held.cpu_epoch &&
-				    !buffer_cache.IsRegionGpuModified(held.address, held.size)) {
+				    [&] { // (held-gpu) KYTY_HELD_GPU=0: la consulta del tracker siempre
+					    static const bool held_gpu = [] {
+						    const char* v = std::getenv("KYTY_HELD_GPU");
+						    return v == nullptr || std::atoi(v) != 0;
+					    }();
+					    auto& hg = table.held_gpu_clean[((held.address >> 6u) * 0x9e3779b97f4a7c15ull) >> 52u];
+					    const uint64_t gpu_epoch = BloquesChk::g_gpu_set_epoch.load(std::memory_order_acquire);
+					    if (held_gpu && hg.address == held.address && hg.size == held.size && hg.epoch == gpu_epoch) {
+						    ++DispatchCamino::g_held_gpu_hit;
+						    return true;
+					    }
+					    ++DispatchCamino::g_held_gpu_miss;
+					    if (buffer_cache.IsRegionGpuModified(held.address, held.size)) return false;
+					    hg = {held.address, held.size, gpu_epoch}; // (la epoca leida ANTES de la consulta)
+					    return true;
+				    }()) {
 					LiveCounters::Add(LiveCounters::TableRingShared);
 					LiveCounters::Add(LiveCounters::TableRingSharedBytes, held.size);
 					const auto [word, stride]      = word_of(words4);
