@@ -8312,8 +8312,31 @@ namespace {
 struct WindowFaultStats {
 	std::atomic<uint64_t> n {0}, lock_ns {0}, lock_max {0}, total_ns {0}, total_max {0}, slow {0}, slow_lock {0};
 	std::atomic<int64_t>  last_ns {0};
+	// (ventana-sin-cerrojo) Faults that found the image lock held: window opened without waiting / sent to the lock.
+	std::atomic<uint64_t> nolock_ok {0}, nolock_slow {0};
 };
 WindowFaultStats g_window_fault_stats;
+// (ventana-sin-cerrojo, 12-08) KYTY_VENTANA_SIN_CERROJO (default on; =0 off, as before). A write-window fault that finds
+// the image lock held (the render thread holds it while it translates: logs 20261207-203639-065 / -221056-385, 5 s
+// windows with 25-864 ms of the game's threads waiting for it, single waits up to 178 ms) no longer waits for it: it
+// reads the 64 KiB image-granule map without the lock (MayHaveImagesRead, a superset of every registered image), valid
+// when the granule rebuild did not run meanwhile (m_image_granule_releases <= 4096 and unchanged across the read). No
+// image granule over the window -> the window opens under the region lock as before; otherwise the lock path as before.
+// Safe as the handoff (f04dac3d6) and KYTY_FALTAS_TEX: an image registered meanwhile watches its pages through the page
+// manager's own counts, so they stay protected and a write to them faults again on the normal path; the window only
+// drops the buffer tracker's own watch (what per-page faults already do without the image lock). Same data for game/GPU.
+bool VentanaSinCerrojoOn() {
+	static const bool on = [] {
+		const char* v  = std::getenv("KYTY_VENTANA_SIN_CERROJO");
+		const bool  y  = !(v != nullptr && v[0] == '0');
+		std::printf("[ventana-sin-cerrojo] KYTY_VENTANA_SIN_CERROJO=%d: %s\n", y ? 1 : 0,
+		            y ? "encendido (un fallo de ventana no espera al cerrojo de imagenes si no hay imagenes en sus 64 KiB; =0 lo apaga)"
+		              : "apagado (espera al cerrojo de imagenes como antes)");
+		std::fflush(stdout);
+		return y;
+	}();
+	return on;
+}
 bool WindowFaultMeasureOn() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_ESPERAS");
@@ -8361,12 +8384,16 @@ struct WindowFaultTimer {
 		}
 		if (end - last < 5000000000ll || !s.last_ns.compare_exchange_strong(last, end, std::memory_order_relaxed)) return;
 		const uint64_t n = s.n.exchange(0), lw = s.lock_ns.exchange(0), lm = s.lock_max.exchange(0), tt = s.total_ns.exchange(0),
-		               tm = s.total_max.exchange(0), sl = s.slow.exchange(0), sll = s.slow_lock.exchange(0);
+		               tm = s.total_max.exchange(0), sl = s.slow.exchange(0), sll = s.slow_lock.exchange(0),
+		               nok = s.nolock_ok.exchange(0), nsl = s.nolock_slow.exchange(0);
 		std::printf("[esperas] ventanas 5 s: %llu fallos de ventana, dentro %.1f ms (el mayor %.2f ms), de eso esperando el "
-		            "cerrojo de imagenes %.1f ms (el mayor %.2f ms); lentos (>= 0.1 ms) %llu, %llu de ellos por el cerrojo\n",
+		            "cerrojo de imagenes %.1f ms (el mayor %.2f ms); lentos (>= 0.1 ms) %llu, %llu de ellos por el cerrojo; "
+		            "[ventana-sin-cerrojo] cerrojo ocupado al fallar: %llu sin esperarlo (antes: esperaban), %llu lo esperan "
+		            "(imagen cerca)\n",
 		            static_cast<unsigned long long>(n), static_cast<double>(tt) / 1e6, static_cast<double>(tm) / 1e6,
 		            static_cast<double>(lw) / 1e6, static_cast<double>(lm) / 1e6, static_cast<unsigned long long>(sl),
-		            static_cast<unsigned long long>(sll));
+		            static_cast<unsigned long long>(sll), static_cast<unsigned long long>(nok),
+		            static_cast<unsigned long long>(nsl));
 		std::fflush(stdout);
 	}
 };
@@ -8375,6 +8402,24 @@ struct WindowFaultTimer {
 bool BufferCache::TryInvalidateCpuWriteWindow(uint64_t fault, uint64_t begin, uint64_t size) {
 	if (!GuestRange {begin, size}.Valid()) return false;
 	WindowFaultTimer window_fault_timer; // (esperas3, KYTY_ESPERAS)
+	// (ventana-sin-cerrojo) The image lock held by another thread: no wait when no image granule is over the window.
+	if (m_texture_cache.m_lock.HeldHint() && !m_texture_cache.m_lock.OwnedByCurrentThread() && VentanaSinCerrojoOn()) {
+		auto&          tc     = m_texture_cache;
+		const uint32_t rel0   = std::atomic_ref<uint32_t>(tc.m_image_granule_releases).load(std::memory_order_acquire);
+		bool           images = true;
+		if (rel0 <= 4096) {
+			images = tc.MayHaveImagesRead(begin, size);
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (std::atomic_ref<uint32_t>(tc.m_image_granule_releases).load(std::memory_order_relaxed) != rel0) images = true;
+		}
+		if (!images) {
+			window_fault_timer.Locked(); // (no wait)
+			if (window_fault_timer.on) g_window_fault_stats.nolock_ok.fetch_add(1, std::memory_order_relaxed);
+			if (tc.HasPendingDownload(begin, size)) return false;
+			return m_memory_tracker.TryInvalidateCpuWriteWindow(fault, begin, size, nullptr);
+		}
+		if (window_fault_timer.on) g_window_fault_stats.nolock_slow.fetch_add(1, std::memory_order_relaxed);
+	}
 	// Follow image -> buffer-region -> page lock order. Hold the image lock
 	// through invalidation so registration cannot introduce an alias in between.
 	std::unique_lock lock(m_texture_cache.m_lock);

@@ -91,6 +91,8 @@ public:
 		m_lock.clear(std::memory_order_release);
 		EsperaGiro::DespertarTras(m_lock, m_esperan); // (aparcar1: nobody parked -> one relaxed load)
 	}
+	// (ventana-sin-cerrojo) Some thread holds the lock now (a hint: the sequence is odd while held).
+	[[nodiscard]] bool HeldHint() const noexcept { return (m_seq.load(std::memory_order_relaxed) & 1u) != 0; }
 	[[nodiscard]] bool OwnedByCurrentThread() const noexcept { return m_owner.load(std::memory_order_relaxed) == CurrentThread(); }
 	// A read of state only holders of this lock write, without taking it: valid when no holder
 	// was inside while it ran (the sequence even and unchanged), else done again under the lock.
