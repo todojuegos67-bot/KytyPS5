@@ -580,6 +580,16 @@ static ResolvedDynamicState ResolveGraphicsDynamicParams(const Buffer& buffer, b
 		const int32_t sc[4] {s.offset.x, s.offset.y, static_cast<int32_t>(s.extent.width), static_cast<int32_t>(s.extent.height)};
 		RnSombras::PublicarDyn(c, vp, sc, out.depth_test, out.depth_write, static_cast<uint32_t>(out.depth_compare),
 		                       out.depth_bias_enable, out.bias_constant, out.bias_clamp, out.bias_slope);
+		{ // (12-07l) diagnostico del sesgo: draws del emulador de la cascada sin recorte en Z (PA_CL_CLIP_CNTL ZCLIP_*_DISABLE:
+		  // el pipeline nativo SI recorta) y cambios de sesgo entre draws seguidos (el nativo usa la base heredada)
+			const auto& cc = ctx.GetClipControl();
+			RnSombras::g_diag_draws[c].fetch_add(1, std::memory_order_relaxed);
+			if (!cc.IsZClipEnabled()) RnSombras::g_diag_sin_zclip[c].fetch_add(1, std::memory_order_relaxed);
+			if (cc.clip_disable) RnSombras::g_diag_sin_clip[c].fetch_add(1, std::memory_order_relaxed);
+			const uint64_t b = (uint64_t {std::bit_cast<uint32_t>(out.bias_constant)} << 32u) ^ std::bit_cast<uint32_t>(out.bias_slope) ^
+			                   (uint64_t {out.depth_bias_enable} << 63u);
+			if (RnSombras::g_diag_bias_ult[c].exchange(b, std::memory_order_relaxed) != b) RnSombras::g_diag_bias_cambios[c].fetch_add(1, std::memory_order_relaxed);
+		}
 		if (RnSombras::RasDrawOn()) // (12-07c) el estado heredado: el del primer draw tras el punto de inicio
 			RnSombras::PublicarDynPrimero(c, (mode.cull_front ? uint32_t {VK_CULL_MODE_FRONT_BIT} : 0u) | (mode.cull_back ? uint32_t {VK_CULL_MODE_BACK_BIT} : 0u),
 			                              mode.face ? uint32_t {VK_FRONT_FACE_CLOCKWISE} : uint32_t {VK_FRONT_FACE_COUNTER_CLOCKWISE},

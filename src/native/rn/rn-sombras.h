@@ -74,6 +74,8 @@ struct Dyn {
 	uint32_t cull = 0, face = 0; // (VkCullModeFlags / VkFrontFace)
 };
 inline Dyn                   g_dyn[4];
+// (12-07l) diagnostico (renderDraw.cpp, draws emulados de cada cascada): sin recorte en Z / sin recorte, cambios de sesgo
+inline std::atomic<uint64_t> g_diag_draws[4] {}, g_diag_sin_zclip[4] {}, g_diag_sin_clip[4] {}, g_diag_bias_cambios[4] {}, g_diag_bias_ult[4] {};
 inline std::atomic<uint32_t> g_dyn_seq[4] {};      // (seqlock: impar mientras se escribe; 0 = nunca)
 inline std::atomic<uint32_t> g_dyn_target {0xFFu}; // (cascada cuyos draws estan en curso en el hilo de render)
 inline std::atomic<uint32_t> g_cara[4] {};         // (cull | face << 8 | 1 << 16 si conocido; del punto de fin)
