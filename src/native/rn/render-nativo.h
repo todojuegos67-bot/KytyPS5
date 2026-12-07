@@ -73,6 +73,8 @@
 #include <cstring>
 #include <x86intrin.h>
 
+#include "common/guardedCopy.h" // (12-07k: Lee directa)
+#include "graphics/guest_gpu/graphicsRun.h" // (12-07k: GuestGpu::IsTranslatingThread)
 #include "graphics/guest_gpu/pm4.h"
 #include "local/ab-interruptores.h"
 #include "native/rn/rn-depth-gbuffer.h" // (F3: estado de color/mezcla/MRT/viewport/depth-stencil por draw, RnF3)
@@ -371,6 +373,9 @@ bool TryReadBackingToHost(uint64_t vaddr, void* data, uint64_t size);         //
 namespace Libs::Graphics {
 bool HostMemoryRangeIsReadable(uint64_t addr, uint64_t size); // (graphics/host_gpu/hostMemory.h)
 }
+namespace Libs::LibKernel::Memory {
+bool NativeMemoryEnabled(); // (kernel/memory.h)
+}
 namespace RenderNativo {
 
 // Legible desde la CPU: por trozos de 64 KiB ya comprobados (cache por hilo; la consulta es un VirtualQuery).
@@ -446,8 +451,51 @@ inline void    NotePs(uint64_t hash, uint32_t dw, uint64_t addr, uint64_t peso =
 // antes del draw (Ghidra 0x9819d0 / 0x7f9cf0): con solo la limpia, la lista no se leia nunca (lista=224797). Sin fallos de
 // pagina: copia del backing, sea cual sea la proteccion de la pagina. Directas contadas (g_lee_directas).
 inline std::atomic<uint64_t> g_lee_directas {0};
+// (12-07k, captura 2 us/draw: cada Lee abria una transaccion del backing -CAS seq_cst de una ranura compartida, dos
+// cargas seq_cst y la ventana NativeGuardedAccess- en cada lectura, 5-12 por draw) Con memoria nativa
+// (KYTY_NATIVE_MEMORY: la memoria del juego ES la de sus direcciones) se copia directo con Common::GuardedCopy, que se
+// para en la primera pagina sin acceso (vigilancia de escrituras, sin confirmar, sombra pendiente): entonces, y en las
+// siguientes 4096 lecturas de esa pagina en este hilo, el camino de siempre. Mismo contenido: en memoria nativa la copia
+// del backing lee estas mismas paginas. Hilo de traduccion (render): el camino de siempre (la copia limpia mira la cache
+// de la GPU). KYTY_RN_LEE_DIRECTA=0 lo apaga.
+inline std::atomic<uint64_t> g_lee_total {0}, g_lee_rapidas {0};
+[[nodiscard]] inline bool LeeDirectaOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_RN_LEE_DIRECTA");
+		return !(v != nullptr && v[0] == '0') && Libs::LibKernel::Memory::NativeMemoryEnabled();
+	}();
+	return on;
+}
 [[nodiscard]] inline bool Lee(uint64_t addr, void* out, uint64_t n) {
 	if (addr < 0x10000 || addr >= (uint64_t {1} << 47u) || n == 0) return false;
+	thread_local uint32_t tot = 0, rap = 0;
+	if (++tot >= 1024u) {
+		g_lee_total.fetch_add(tot, std::memory_order_relaxed), g_lee_rapidas.fetch_add(rap, std::memory_order_relaxed);
+		tot = rap = 0;
+	}
+	if (n <= 0x10000 && LeeDirectaOn() && !Libs::Graphics::GuestGpu::IsTranslatingThread()) {
+		thread_local uint64_t malas[64] {};   // pagina (>>12) + 1 que fallo
+		thread_local uint32_t malas_n[64] {}; // lecturas que le quedan por el camino de siempre
+		const uint64_t        p0 = addr >> 12u, p1 = (addr + n - 1u) >> 12u;
+		bool                  evitar = false;
+		for (uint64_t pg = p0; pg <= p1; ++pg) {
+			const uint32_t k = static_cast<uint32_t>(pg * 0x9E3779B1u) >> 26u;
+			if (malas[k] == pg + 1u && malas_n[k] != 0) {
+				--malas_n[k];
+				evitar = true;
+			}
+		}
+		if (!evitar) {
+			const uint64_t falta = Common::GuardedCopy(out, reinterpret_cast<const void*>(addr), n);
+			if (falta == 0) {
+				++rap;
+				return true;
+			}
+			const uint64_t pg = (addr + n - falta) >> 12u;
+			const uint32_t k  = static_cast<uint32_t>(pg * 0x9E3779B1u) >> 26u;
+			malas[k] = pg + 1u, malas_n[k] = 4096u;
+		}
+	}
 	if (Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(addr, out, n)) return true;
 	if (!Libs::LibKernel::Memory::TryReadBackingToHost(addr, out, n)) return false;
 	thread_local uint32_t directas = 0; // (12-07j: volcado cada 256; era un atomico compartido por lectura)
@@ -553,6 +601,8 @@ enum Count : uint32_t {
 	CDistintos,   // ... con alguno distinto
 	CPerdidos,    // draws del pase cuyo registro no estaba (o era de otro fotograma)
 	CTanda,       // draws dentro de una tanda del hilo de render sin estado comparable
+	CCicDescribe, // (12-07k) ciclos TSC de Describe dentro de la captura
+	CCicPairs,    // (12-07k) ciclos TSC de los SET_*_REG_INDIRECT (Pairs) dentro de la captura
 	Counts
 };
 static_assert(RnF3::MaxPasses == MaxPasses, "F3: mismos ids de pase"); // (rn-depth-gbuffer.h)
@@ -1023,7 +1073,13 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 			if (s.HasSh(kSnapRegs[i])) r.snap[i] = s.sh[kSnapRegs[i]], r.snap_mask |= 1u << i;
 		r.snap_i32 = s.index32;
 	}
-	r.desc = c.pass < MaxPasses && g_pass_shadow[c.pass] ? Describe(c, packet, len, r) : DNada;
+	if (c.pass < MaxPasses && g_pass_shadow[c.pass]) {
+		const uint64_t td = __rdtsc();
+		r.desc            = Describe(c, packet, len, r);
+		Add(c.pass, CCicDescribe, __rdtsc() - td);
+	} else {
+		r.desc = DNada;
+	}
 	if (r.desc != DNada) {
 		AddDesc(c.pass, r.desc);
 		if (r.desc == DOk) Add(c.pass, CDescritos);
@@ -1144,13 +1200,19 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 				if (len >= 3u)
 					for (uint32_t i = 0; i < len - 2u; ++i) s.SetCx((b[1] & ~0x70000000u) + i, b[2u + i]);
 				break;
-			case P::IT_SET_SH_REG_INDIRECT:
+			case P::IT_SET_SH_REG_INDIRECT: {
+				const uint64_t tp = __rdtsc();
 				if (len != 5u || !PairsP(b, [&](uint32_t r, uint32_t v, const uint32_t* src) { s.SetShFrom(r, v, src, 2u); }))
 					Add(c.pass, CDesconocidos), c.tras_raro = b + len;
+				Add(c.pass, CCicPairs, __rdtsc() - tp);
 				break;
-			case P::IT_SET_CONTEXT_REG_INDIRECT:
+			}
+			case P::IT_SET_CONTEXT_REG_INDIRECT: {
+				const uint64_t tp = __rdtsc();
 				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetCx(r, v); })) Add(c.pass, CDesconocidos), c.tras_raro = b + len;
+				Add(c.pass, CCicPairs, __rdtsc() - tp);
 				break;
+			}
 			case P::IT_INDEX_BASE:
 				if (len >= 3u) {
 					s.idx     = b[1] | uint64_t {b[2]} << 32u;
@@ -1394,6 +1456,19 @@ inline void MaybeReport() {
 		            static_cast<unsigned long long>(d[CRotos]), static_cast<unsigned long long>(d[CTrozos]),
 		            static_cast<unsigned long long>(d[CTrozosPerdidos]), static_cast<unsigned long long>(d[CCaducadas]),
 		            d[CInstancias] ? us / static_cast<double>(d[CInstancias]) : 0.0, us / 1000.0 / secs);
+		if (g_pass_shadow[p] && d[CInstancias] != 0) {
+			const double ni = static_cast<double>(d[CInstancias]);
+			const double ud = static_cast<double>(d[CCicDescribe]) / tsc_per_us, up = static_cast<double>(d[CCicPairs]) / tsc_per_us;
+			static uint64_t lt0 = 0, lr0 = 0;
+			const uint64_t  lt = g_lee_total.load(std::memory_order_relaxed), lr = g_lee_rapidas.load(std::memory_order_relaxed);
+			std::printf("[render-nativo] %s: captura por partes (us/instancia): describe %.1f, registros indirectos %.1f, resto "
+			            "(paquetes, registro del draw, rn-sombras) %.1f | lecturas de memoria del juego (todas las capturas) %llu, "
+			            "directas %.1f %% (KYTY_RN_LEE_DIRECTA %s)\n",
+			            g_pass_name[p], ud / ni, up / ni, (us - ud - up) / ni, static_cast<unsigned long long>(lt - lt0),
+			            lt > lt0 ? 100.0 * static_cast<double>(lr - lr0) / static_cast<double>(lt - lt0) : 0.0,
+			            LeeDirectaOn() ? "SI" : "no");
+			if (p + 1u == n) lt0 = lt, lr0 = lr;
+		}
 		if (g_pass_shadow[p])
 			std::printf("[render-nativo] %s: F2a draws con descripcion nativa COMPLETA %llu de %llu (%.1f %%); indices "
 			            "comparados con el PM4 %llu, distintos %llu\n",
