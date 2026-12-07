@@ -513,8 +513,9 @@ private:
 	// Deleted buffers a speculation's packet may still read (Spec::PacketsPassed), destroyed once it passed.
 	std::vector<std::pair<BufferId, Spec::PacketMarks>> m_retired;
 	void                                                EraseRetired();
+	// (obtain-rapido) known_cpu_clean: el llamador acaba de ver el rango CPU-limpio (misma consulta): no se repite.
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
-	                                     bool is_written, bool is_texel_buffer);
+	                                     bool is_written, bool is_texel_buffer, bool known_cpu_clean = false);
 	void UploadDirtyRanges(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written);
 	[[nodiscard]] vk::Buffer UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
 	                                      uint64_t total_size, const Buffer** ring = nullptr);

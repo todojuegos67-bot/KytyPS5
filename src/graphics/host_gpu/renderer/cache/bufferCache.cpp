@@ -1,3 +1,4 @@
+#include "local/obtain-rapido.h"
 #include "local/faltas-reciclado.h" // (sync3)
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "local/envio1.h"
@@ -4460,8 +4461,8 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 }
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
-                                    bool is_texel_buffer) {
-	if (!is_written && !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+                                    bool is_texel_buffer, bool known_cpu_clean) {
+	if (!is_written && (known_cpu_clean || !m_memory_tracker.IsRegionCpuModified(vaddr, size))) {
 		// CPU cleanliness does not prove that an aliased image is current.
 		return is_texel_buffer && SynchronizeBufferFromImage(buffer, vaddr, size);
 	}
@@ -6028,6 +6029,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainMallaNativa(uint64_t vaddr, uint
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
+	const ObtainRapido::Muestra obtain_rapido_muestra; // (obtain-rapido: medida 1/64)
 	const FrameNativo2::ObtainTimer fn2_obtain_timer; // (FRAME-NATIVO2 v13, =6: coste por uso; nada con otros modos)
 	if (::CensoCoh::On()) ::CensoCoh::Add(vaddr, ::CensoCoh::UsoVs, 1); // (censo-coh)
 	const Envio1::Scope envio1_obtain(Envio1::BufHit); // (envio1: the read-only rest; its serial parts nested below)
@@ -6219,9 +6221,16 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: buffer request requires a recording command buffer\n");
 	}
-	if (!is_written && size <= CACHING_PAGESIZE &&
-	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
-	    m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+	// (obtain-rapido) La consulta CPU-modificado de aqui y la de SynchronizeBuffer eran la misma (dos recorridos del tracker
+	// con su candado por lectura pequena limpia): si aqui sale limpio, SynchronizeBuffer no la repite. Mismo resultado: una
+	// escritura de la CPU entre las dos consultas es igual que una que llega justo despues de la segunda (la ve el siguiente
+	// uso por su fallo de escritura). KYTY_OBTAIN_RAPIDO=0 vuelve a la doble consulta.
+	bool known_cpu_clean = false, small_cpu_dirty = false;
+	if (!is_written && size <= CACHING_PAGESIZE && !m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
+		small_cpu_dirty = m_memory_tracker.IsRegionCpuModified(vaddr, size);
+		known_cpu_clean = !small_cpu_dirty && ObtainRapido::On();
+	}
+	if (small_cpu_dirty) {
 		const Envio1::Scope envio1_dirty(Envio1::Dirty); // (envio1)
 		auto& upload = GetShaderUploadBuffer();
 		const auto alignment = std::max<uint64_t>(
@@ -6256,12 +6265,16 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 
 	auto* buffer = m_slot_buffers.try_get(id);
 	if (buffer == nullptr || buffer->is_deleted || !buffer->IsInBounds(vaddr, size)) {
+		const uint64_t registration = RegistrationEpoch(); // (obtain-rapido)
 		id     = FindBuffer(vaddr, size);
 		buffer = &m_slot_buffers[id];
+		// (obtain-rapido) Un bufer creado/reunido ahora (CreateBuffer puede cambiar las marcas del tracker): consulta entera.
+		if (RegistrationEpoch() != registration) known_cpu_clean = false;
 	}
 	TouchBuffer(*buffer);
 	LaneSync::NoteRange(buffer->lane_marks, vaddr, size, is_written);
-	(void)SynchronizeBuffer(*buffer, vaddr, size, is_written, is_texel_buffer);
+	if (known_cpu_clean) ObtainRapido::g_dobles.fetch_add(1, std::memory_order_relaxed);
+	(void)SynchronizeBuffer(*buffer, vaddr, size, is_written, is_texel_buffer, known_cpu_clean);
 	if (is_written) {
 		const Envio1::Scope envio1_mod(Envio1::BufMod); // (envio1)
 		// (Not Buffer::written_serial: the write's pages were synchronized above, none of them is a CPU-dirty page an
