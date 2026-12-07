@@ -382,7 +382,12 @@ inline std::vector<uint32_t>&   g_cola = *new std::vector<uint32_t>;
 inline std::once_flag          g_once;
 inline std::atomic<uint64_t>   g_listas {0}, g_fallos {0}, g_bytes {0}, g_lleno {0};
 inline std::atomic<uint64_t>   g_reintentos {0}, g_recuperadas {0}; // (12-07: re-pedidas tras fallo 1/3 y las que luego salieron)
-inline std::atomic<uint64_t>   g_motivos[6] {}; // (no se pueden: 0 otro/tamano, 1 vertices cero/basura, 2 UV, 3 lectura, 4 rango V#, 5 sin sitio)
+inline std::atomic<uint64_t>   g_motivos[6] {};
+// (12-07b) Motivo 1 desglosado para saber la causa: [0] todo a cero y la region la escribio la GPU (la copia limpia
+// falla: los bytes buenos estan en la GPU, no en el backing), [1] todo a cero con region limpia (aun no cargada:
+// streaming), [2] basura con region GPU, [3] basura con region limpia (formato/V# mal interpretado). Muestras: 4.
+inline std::atomic<uint64_t>   g_m1[4] {};
+inline std::atomic<uint32_t>   g_m1_muestras {0}; // (no se pueden: 0 otro/tamano, 1 vertices cero/basura, 2 UV, 3 lectura, 4 rango V#, 5 sin sitio)
 
 [[nodiscard]] inline uint64_t Hash(const Clave& k) {
 	uint64_t h = 0xcbf29ce484222325ull;
@@ -447,9 +452,13 @@ inline void Hilo() {
 			falla(a_u + uvb > Bytes ? 5u : 4u);
 			continue;
 		}
-		if (!RenderNativo::Lee(k.vbase + uint64_t {lo} * 12u, g_cpu + a_v, vb)) {
-			falla(3);
-			continue;
+		bool v_gpu = false; // (la copia limpia fallo: region marcada como escrita por la GPU)
+		if (!Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(k.vbase + uint64_t {lo} * 12u, g_cpu + a_v, vb)) {
+			v_gpu = true;
+			if (!RenderNativo::Lee(k.vbase + uint64_t {lo} * 12u, g_cpu + a_v, vb)) {
+				falla(3);
+				continue;
+			}
 		}
 		{ // (vertices a cero = escritos por la GPU; no finitos o > 1e5 = basura: no se dibujan)
 			const auto* q = reinterpret_cast<const uint32_t*>(g_cpu + a_v);
@@ -457,6 +466,19 @@ inline void Hilo() {
 			bool        cero = true, basura = false;
 			for (uint64_t j = 0; j < vb / 4u; ++j) cero = cero && (q[j] & 0x7fffffffu) == 0, basura = basura || !(std::fabs(f[j]) < 1.0e5f);
 			if (cero || basura) {
+				const uint32_t sub = (cero ? 0u : 2u) + (v_gpu ? 0u : 1u);
+				g_m1[sub].fetch_add(1, std::memory_order_relaxed);
+				if (g_m1_muestras.fetch_add(1, std::memory_order_relaxed) < 4u) {
+					uint64_t j0 = 0;
+					while (j0 < vb / 4u && std::fabs(f[j0]) < 1.0e5f && (q[j0] & 0x7fffffffu) == 0) ++j0;
+					std::printf("[rn-mallas-m1] %s, region %s: V# base 0x%llx vbytes %u, indices %u (inicio %u, %s) rango %u..%u, primer "
+					            "float raro [%llu] = %g (0x%08x), primeros %g %g %g\n",
+					            cero ? "todo a cero" : "basura", v_gpu ? "ESCRITA POR LA GPU" : "limpia",
+					            static_cast<unsigned long long>(k.vbase), k.vbytes, k.icount, k.istart, k.index32 != 0 ? "32 bits" : "16 bits",
+					            lo, hi, static_cast<unsigned long long>(j0), j0 < vb / 4u ? f[j0] : 0.0f, j0 < vb / 4u ? q[j0] : 0u,
+					            f[0], vb >= 8u ? f[1] : 0.0f, vb >= 12u ? f[2] : 0.0f);
+					std::fflush(stdout);
+				}
 				falla(1);
 				continue;
 			}
@@ -596,14 +618,17 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			}
 			std::printf("[rn-mallas] cache de mallas (hilo aparte): listas %llu, no se pueden %llu, %.1f de %llu MB usados, sin sitio "
 			            "%llu, en cola %zu | no se pueden por motivo: tamano %llu, vertices a cero/basura %llu, UV %llu, lectura %llu, "
-			            "indices fuera del V# %llu, sin sitio %llu | REINTENTOS %llu, recuperadas %llu\n",
+			            "indices fuera del V# %llu, sin sitio %llu | REINTENTOS %llu, recuperadas %llu | motivo vertices: cero+GPU %llu, "
+			            "cero+limpia(streaming) %llu, basura+GPU %llu, basura+limpia(formato) %llu\n",
 			            static_cast<unsigned long long>(Mallas::g_listas.load()), static_cast<unsigned long long>(Mallas::g_fallos.load()),
 			            double(Mallas::g_bytes.load()) / 1e6, static_cast<unsigned long long>(Mallas::Bytes >> 20u),
 			            static_cast<unsigned long long>(Mallas::g_lleno.load()), cola,
 			            static_cast<unsigned long long>(Mallas::g_motivos[0].load()), static_cast<unsigned long long>(Mallas::g_motivos[1].load()),
 			            static_cast<unsigned long long>(Mallas::g_motivos[2].load()), static_cast<unsigned long long>(Mallas::g_motivos[3].load()),
 			            static_cast<unsigned long long>(Mallas::g_motivos[4].load()), static_cast<unsigned long long>(Mallas::g_motivos[5].load()),
-			            static_cast<unsigned long long>(Mallas::g_reintentos.load()), static_cast<unsigned long long>(Mallas::g_recuperadas.load()));
+			            static_cast<unsigned long long>(Mallas::g_reintentos.load()), static_cast<unsigned long long>(Mallas::g_recuperadas.load()),
+			            static_cast<unsigned long long>(Mallas::g_m1[0].load()), static_cast<unsigned long long>(Mallas::g_m1[1].load()),
+			            static_cast<unsigned long long>(Mallas::g_m1[2].load()), static_cast<unsigned long long>(Mallas::g_m1[3].load()));
 			std::fflush(stdout);
 		}
 	}
