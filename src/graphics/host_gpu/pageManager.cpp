@@ -1156,6 +1156,59 @@ struct PageManager::Impl {
 		g_read_protects.clear();
 		return PageManager::LabelDefer::Deferred;
 	}
+	// ---- (lote-ayuda) KYTY_LOTE_AYUDA (ENCENDIDO por defecto; =0 lo apaga). Port de usa-ratt/KytyPS5-GT7 3307e49f3
+	// ("GPU thread: do a deferred protection batch instead of waiting"), adaptado a PROT-LOTE. Perfil 20261203-003615-728:
+	// LoteSyncFlush -> WaitOnAddress 2,3 % del render (~0,4 ms/fot), ~25 us por espera, casi una por lote: el hilo aparte
+	// dormia y habia que despertarlo. Aqui, en un punto de sincronia, los lotes que el hilo aparte AUN NO HA COGIDO de la
+	// cola los aplica el propio render (lo mismo que hacia antes de PROT-LOTE); solo espera los que ese hilo ya tiene en
+	// marcha. Orden: rangos de cada lote y luego su etiqueta (etiq-lote), y una etiqueta solo despues de que el hilo aparte
+	// haya terminado los lotes anteriores (seq < el primero cogido). `done` sube solo cuando todo lo anterior esta hecho.
+	static inline std::atomic<uint64_t> g_ayuda_lotes {0}, g_ayuda_rangos {0}, g_ayuda_ns {0};
+	static bool LoteAyudaOn() noexcept {
+		static const bool on = [] {
+			const char* v  = std::getenv("KYTY_LOTE_AYUDA");
+			const bool  ok = v == nullptr || v[0] != '0';
+			std::printf("[lote-ayuda] KYTY_LOTE_AYUDA=%d: %s\n", ok ? 1 : 0,
+			            ok ? "ENCENDIDO (en un punto de sincronia el render aplica el mismo los lotes sin empezar)" : "apagado");
+			std::fflush(stdout);
+			return ok;
+		}();
+		return on;
+	}
+	static void LoteAyuda(LoteFlusher& f) noexcept {
+		std::vector<LoteItem> stolen;
+		{
+			std::lock_guard lock(f.mutex);
+			stolen.swap(f.queue);
+		}
+		if (stolen.empty()) return;
+		const auto     start  = std::chrono::steady_clock::now();
+		const uint64_t before = stolen.front().seq - 1; // (the worker's own items, in progress: all below this)
+		bool           prev   = false;
+		uint64_t       ranges = 0;
+		for (auto& item: stolen) {
+			{
+				const Raiz::OriginScope origin(Raiz::ProtReadFlush);
+				for (const auto& range: item.ranges) ProtectHost(range.begin, range.end - range.begin, NO_ACCESS_PROTECTION);
+			}
+			ranges += item.ranges.size();
+			if (item.label_size != 0) {
+				if (!prev) {
+					LoteWaitSeq(f, before); // (the ranges of every earlier batch in effect before the label)
+					prev = true;
+				}
+				std::memcpy(reinterpret_cast<void*>(item.label_at), &item.label_value, item.label_size);
+			}
+		}
+		// The worker took nothing after our swap (only this thread pushes): once it reaches `before` it is idle, and
+		// `done` only moves forward.
+		LoteWaitSeq(f, before);
+		f.done.store(stolen.back().seq, std::memory_order_release);
+		f.done.notify_all();
+		g_ayuda_lotes.fetch_add(stolen.size(), std::memory_order_relaxed);
+		g_ayuda_rangos.fetch_add(ranges, std::memory_order_relaxed);
+		g_ayuda_ns.fetch_add(ElapsedNs(start), std::memory_order_relaxed);
+	}
 	// A sync point: the pending ranges applied here (as before) after every batch in flight (order kept).
 	static void LoteSyncFlush() noexcept {
 		t_lote_producer = true;
@@ -1164,6 +1217,7 @@ struct PageManager::Impl {
 		if (t_lote != nullptr && t_lote->done.load(std::memory_order_acquire) < t_lote->issued) {
 			auto&      f     = *t_lote;
 			const auto start = std::chrono::steady_clock::now();
+			if (LoteAyudaOn()) LoteAyuda(f);
 			LoteWaitSeq(f, f.issued);
 			const auto ns = ElapsedNs(start);
 			g_lote_sync_waits.fetch_add(1, std::memory_order_relaxed);
@@ -1222,6 +1276,10 @@ struct PageManager::Impl {
 			            static_cast<double>(by[k].first - flushes[i]) / 1e6 / s, static_cast<double>(flushes[i]) / s);
 		}
 		std::printf("\n");
+		if (LoteAyudaOn())
+			std::printf("[lote-ayuda] por segundo: lotes aplicados por el render en vez de esperar %.0f (%.0f rangos, %.2f ms); "
+			            "esperas que quedan: ver 'en puntos de sincronia' arriba\n",
+			            x(g_ayuda_lotes), x(g_ayuda_rangos), x(g_ayuda_ns) / 1e6);
 		std::fflush(stdout);
 		EtiqLote::Informe(); // (etiq-lote)
 	}
