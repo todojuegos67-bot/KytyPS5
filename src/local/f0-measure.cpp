@@ -1574,8 +1574,161 @@ unsigned long long UnixMs() {
 	return static_cast<unsigned long long>(
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
 }
+
+// (pico-pila, 12-07) Log 20261207-110854-023: 179 fotogramas del juego de 25-100 ms suman 5910 ms y cerrojo-emu solo
+// 314 ms: lo grande sigue en "expulsado/cerrojo-sin-gancho". Muestreador de pila: un hilo del emulador mira cada ~1 ms
+// los hilos que llaman a sceAgcSuspendPoint; si el fotograma del juego en curso lleva > 5 ms y el hilo no gano CPU desde
+// la mirada anterior (QueryThreadCycleTime igual) y no esta en una espera enganchada (WaitScope), lo suspende, lee RIP
+// (GetThreadContext) y lo reanuda; sin reservar memoria con el hilo suspendido. Despues, fuera de la suspension, 2
+// retornos con RtlLookupFunctionEntry/RtlVirtualUnwind (solo codigo con tabla de desenrollado: emulador, ntdll, drivers;
+// el eboot no tiene: solo su RIP). Cada 5 s "[pico-pila]" con los 5 sitios mas frecuentes (modulo+offset; el exe se
+// resuelve con el .map). Tope 3000 muestras por 5 s. Solo con KYTY_ESPERAS (encendido por defecto); KYTY_PICO_PILA=0
+// lo apaga.
+#if defined(_WIN32)
+struct PilaSlot {
+	HANDLE            h     = nullptr;
+	const int*        depth = nullptr;
+	uint64_t          last_cycles = 0;
+	bool              have = false;
+};
+constexpr int        kPilaMax = 32;
+PilaSlot             g_pila[kPilaMax];
+std::atomic<int>     g_pila_n {0};
+std::mutex           g_pila_reg;
+thread_local bool    t_pila_reg = false;
+bool PilaOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PICO_PILA");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+void PilaName(char* out, size_t size, uint64_t a) {
+	if (a >= 0x900000000ull && a < 0x904000000ull) {
+		std::snprintf(out, size, "eboot+0x%llx", static_cast<unsigned long long>(a - 0x900000000ull));
+		return;
+	}
+	HMODULE m = nullptr;
+	if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+	                       reinterpret_cast<LPCSTR>(a), &m) != 0 && m != nullptr) {
+		char path[MAX_PATH] = {};
+		GetModuleFileNameA(m, path, MAX_PATH);
+		const char* b = std::strrchr(path, '\\');
+		std::snprintf(out, size, "%s+0x%llx", b != nullptr ? b + 1 : path,
+		              static_cast<unsigned long long>(a - reinterpret_cast<uint64_t>(m)));
+		return;
+	}
+	std::snprintf(out, size, "0x%llx", static_cast<unsigned long long>(a));
+}
+void PilaThread() {
+	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); // (debe mirar aunque el juego llene CPUs)
+	struct Key {
+		uint64_t a[3];
+		uint32_t n;
+	};
+	std::vector<Key> keys;
+	keys.reserve(4096);
+	uint32_t samples = 0, skipped_wait = 0, looked = 0, sin_cpu = 0;
+	int64_t  since   = NowNs();
+	for (;;) {
+		Sleep(1);
+		const int64_t now   = NowNs();
+		const int64_t start = g_esp_any_exit_ns.load(std::memory_order_relaxed);
+		const bool    slow  = start != 0 && now - start > 5000000ll;
+		const int     n     = g_pila_n.load(std::memory_order_acquire);
+		for (int i = 0; i < n; ++i) {
+			auto&   s  = g_pila[i];
+			ULONG64 cy = 0;
+			if (QueryThreadCycleTime(s.h, &cy) == 0) continue;
+			const bool stalled = s.have && cy == s.last_cycles;
+			s.last_cycles = cy, s.have = true;
+			if (!slow || !stalled) continue;
+			++looked;
+			if (*static_cast<const volatile int*>(s.depth) != 0) {
+				++skipped_wait;
+				continue;
+			}
+			++sin_cpu;
+			if (samples >= 3000) continue;
+			CONTEXT c {};
+			c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+			if (SuspendThread(s.h) == static_cast<DWORD>(-1)) continue;
+			const BOOL ok = GetThreadContext(s.h, &c);
+			(void)ResumeThread(s.h);
+			if (ok == 0) continue;
+			Key k {{c.Rip, 0, 0}, 1};
+			// two returns (after the resume: stack reads only; a wrong frame just gives a wrong caller)
+			for (int d = 1; d < 3; ++d) {
+				DWORD64 base = 0;
+				auto*   fe   = RtlLookupFunctionEntry(c.Rip, &base, nullptr);
+				if (fe == nullptr) break;
+				void*   handler = nullptr;
+				DWORD64 frame   = 0;
+				RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, fe, &c, &handler, &frame, nullptr);
+				if (c.Rip == 0) break;
+				k.a[d] = c.Rip;
+			}
+			++samples;
+			bool found = false;
+			for (auto& x: keys)
+				if (x.a[0] == k.a[0] && x.a[1] == k.a[1] && x.a[2] == k.a[2]) {
+					x.n++, found = true;
+					break;
+				}
+			if (!found && keys.size() < 4096) keys.push_back(k);
+		}
+		if (now - since < 5000000000ll) continue;
+		if (samples != 0 || looked != 0) {
+			std::sort(keys.begin(), keys.end(), [](const Key& x, const Key& y) { return x.n > y.n; });
+			char   top[1400] = {};
+			size_t u         = 0;
+			for (size_t i = 0; i < keys.size() && i < 5 && u < sizeof(top); ++i) {
+				char a0[96], a1[96], a2[96];
+				PilaName(a0, sizeof(a0), keys[i].a[0]);
+				PilaName(a1, sizeof(a1), keys[i].a[1]);
+				PilaName(a2, sizeof(a2), keys[i].a[2]);
+				const int w = std::snprintf(top + u, sizeof(top) - u, " | %u (%.0f %%) %s <- %s <- %s", keys[i].n,
+				                            100.0 * keys[i].n / static_cast<double>(samples), a0, keys[i].a[1] != 0 ? a1 : "-",
+				                            keys[i].a[2] != 0 ? a2 : "-");
+				if (w <= 0) break;
+				u += static_cast<size_t>(w);
+			}
+			std::printf("[pico-pila] 5 s: hilos del juego sin CPU nueva en fotogramas > 5 ms: %u miradas (~1 ms cada una), %u en "
+			            "espera enganchada (no muestreadas), %u sin gancho, %u muestras; sitios mas frecuentes (RIP <- retorno "
+			            "<- retorno)%s\n",
+			            looked, skipped_wait, sin_cpu, samples, u == 0 ? " -" : top);
+			std::fflush(stdout);
+		}
+		keys.clear();
+		samples = skipped_wait = looked = sin_cpu = 0;
+		since = now;
+	}
+}
+void PilaRegister() {
+	if (t_pila_reg || !PilaOn()) return;
+	t_pila_reg = true;
+	HANDLE h   = nullptr;
+	if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
+	                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0) == 0)
+		return;
+	std::lock_guard lock(g_pila_reg);
+	const int n = g_pila_n.load(std::memory_order_relaxed);
+	if (n >= kPilaMax) {
+		CloseHandle(h);
+		return;
+	}
+	g_pila[n].h     = h;
+	g_pila[n].depth = WaitScope::DepthPtr();
+	g_pila_n.store(n + 1, std::memory_order_release);
+	if (n == 0) std::thread(PilaThread).detach();
+}
+#else
+void PilaRegister() {}
+#endif
+
 void EsperasSuspend(bool entering) noexcept {
 	WaitMarkGameThread();
+	PilaRegister(); // (pico-pila)
 	auto&          e      = Esp();
 	const int64_t  now    = NowNs();
 	const uint64_t cycles = LocalPlatform::CurrentThreadCycles();

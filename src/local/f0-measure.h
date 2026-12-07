@@ -149,6 +149,7 @@ public:
 	WaitScope(const WaitScope&)            = delete;
 	WaitScope& operator=(const WaitScope&) = delete;
 	[[nodiscard]] static int CurrentDepth() noexcept { return Depth(); } // (cerrojo-emu: no contar dos veces)
+	[[nodiscard]] static const int* DepthPtr() noexcept { return &Depth(); } // (pico-pila: leido desde el muestreador)
 
 private:
 	static int& Depth() noexcept {
