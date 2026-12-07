@@ -9979,6 +9979,16 @@ void TextureCache::RunGarbageCollector() {
 	}
 	// (VRAM-TECHO) KYTY_VRAM_TECHO=1 (por defecto): cada ~1 s; por encima del 90 % del presupuesto el propio juego baja la
 	// resolucion de las texturas lejanas (pasada 1 de 0xac9d80; ver vram-juego.h). Log [vram-techo] cada 5 s.
+	// (soltar-mundo) Sin VRAM_TECHO: solo la deteccion del cambio de mundo, cada ~1 s (VramTope::Tick sin el tope).
+	if (!VramJuego::TechoOn() && !VramTope::On() && VramTope::MundoOn()) {
+		static auto       last_sm = std::chrono::steady_clock::now();
+		static const auto t0_sm   = last_sm;
+		if (const auto now = std::chrono::steady_clock::now(); now - last_sm >= std::chrono::seconds(1)) {
+			last_sm = now;
+			(void)VramTope::Tick(0, 0, 0, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - t0_sm).count()),
+			                     tick, 0, 0, false);
+		}
+	}
 	if (VramJuego::TechoOn() && m_graphics.CanReportMemoryUsage()) {
 		static auto last_vt = std::chrono::steady_clock::now();
 		static const auto t0_vt = last_vt;
@@ -10465,7 +10475,7 @@ void TextureCache::RunGarbageCollector() {
 	static uint64_t drv_reposo_hasta = 0;
 	// (VRAM-TOPE) Cambio de mundo: durante su ventana se expulsa lo que no se ha usado desde el cambio (el mundo
 	// anterior), sin el limite de MiB/s ni la espera por hueco. Lo usado despues del cambio tiene marca mayor: no se toca.
-	const uint64_t mundo_tick = VramTope::On() && VramTope::g_mundo_activo.load(std::memory_order_relaxed)
+	const uint64_t mundo_tick = (VramTope::On() || VramTope::MundoOn()) && VramTope::g_mundo_activo.load(std::memory_order_relaxed)
 	                                ? VramTope::g_mundo_tick.load(std::memory_order_relaxed)
 	                                : 0;
 	const bool     mundo      = mundo_tick != 0 && tick > mundo_tick + VramDrv::InUseTicks;
