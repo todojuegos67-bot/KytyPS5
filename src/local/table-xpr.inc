@@ -1915,7 +1915,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 		for (; at < form.image_words.size(); ++at) out[at] = get(form.image_words[at]);
 		if (!indirect(st)) return false;
 	}
-	if (Techo::On() && RenderDesglose::RepiteOn()) { // (render-desglose: repite, KYTY_TECHO=1 + KYTY_REPITE=1)
+	if ((Techo::On() && RenderDesglose::RepiteOn()) || RenderDesglose::t_memo_dispatch) { // (render-desglose: repite, KYTY_TECHO=1 + KYTY_REPITE=1; reuso-memo: KYTY_MEMO_DISPATCH, dispatches)
 		uint64_t content = XXH3_64bits_withSeed(words.data(), words.size() * sizeof(uint32_t), reinterpret_cast<uintptr_t>(&pair));
 		for (uint32_t st = 0; st < stages; ++st)
 			content = XXH3_64bits_withSeed(table.blocks[st].data(), table.blocks[st].size() * sizeof(uint32_t), content);
@@ -3832,8 +3832,63 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		for (const auto& target: draw_state.targets)
 			NativeRender::NoteTarget(target.id.index, target.id.generation, target.range.base_level, target.range.base_layer,
 			                         target.requested.IsDepth());
-	const bool in_place      = same_command && emit.state == &draw_state && table.last_set == set &&
+	bool in_place            = same_command && emit.state == &draw_state && table.last_set == set &&
 	                      table.images_epoch == images_epoch && own;
+	// (reuso-memo, KYTY_REUSO_ESTADO; local/reuso-memo.h) The last own table draw's targets, set, command buffer and
+	// images epoch: another state object with the same targets, under the same set with no image moved since, finds them
+	// as that draw left them (what NativeXprEmitTargets and TableTransit would leave: they would do nothing).
+	struct ReusoTarget {
+		ImageId               id;
+		vk::ImageLayout       layout;
+		vk::AccessFlags2      access;
+		ImageSubresourceRange range;
+		uint64_t              metadata, serial;
+		uint32_t              slice;
+	};
+	struct ReusoLast {
+		vk::CommandBuffer            command {};
+		uint64_t                     generation = 0, epoch = 0;
+		const TableImageSet*         set        = nullptr;
+		uint32_t                     count      = 0;
+		std::array<ReusoTarget, 8>   targets {};
+		bool                         valid      = false;
+	};
+	thread_local ReusoLast reuso_last;
+	const int  reuso_mode  = ReusoMemo::EstadoMode();
+	bool       reuso_check = false; // (=2: the normal path below, measured and compared)
+	if (reuso_mode != 0 && !in_place && own && !render1 && same_command && emit.state != &draw_state) {
+		ReusoMemo::Add(ReusoMemo::EOtro);
+		const auto& last = reuso_last;
+		ReusoMemo::Cell why = ReusoMemo::EReusable;
+		if (table.last_set != set) why = ReusoMemo::ESet;
+		else if (table.images_epoch != images_epoch) why = ReusoMemo::EEpoch;
+		else if (!last.valid || last.command != vk_buffer || last.generation != buffer.GraphicsGeneration() ||
+		         last.epoch != images_epoch || last.set != set)
+			why = ReusoMemo::ESinPrevio;
+		else if (last.count != draw_state.targets.size() || draw_state.targets.size() > last.targets.size())
+			why = ReusoMemo::ENumTargets;
+		else
+			for (uint32_t i = 0; i < last.count && why == ReusoMemo::EReusable; ++i) {
+				const auto& a = last.targets[i];
+				const auto& b = draw_state.targets[i];
+				if (!(a.id == b.id) || a.serial != b.serial) why = ReusoMemo::EIdSerial;
+				else if (a.layout != b.layout || a.access != b.access) why = ReusoMemo::ELayout;
+				else if (a.range != b.range) why = ReusoMemo::ERango;
+				else if (a.metadata != b.metadata || a.slice != b.slice) why = ReusoMemo::EMeta;
+			}
+		ReusoMemo::Add(why);
+		if (why == ReusoMemo::EReusable) {
+			if (reuso_mode == 1) {
+				in_place = true;
+				ReusoMemo::Add(ReusoMemo::EAciertos);
+				draw_state.emitted_epoch = set->transit_epoch = images_epoch; // (what the normal path would leave)
+				set->transit_state       = &draw_state;
+			} else {
+				reuso_check = true;
+			}
+		}
+	}
+	ReusoMemo::Tick();
 	if (!in_place && Techo::On()) { // (render-desglose: en-sitio, solo TECHO)
 		RenderDesglose::Add(RenderDesglose::NSitioNo);
 		RenderDesglose::Add(!same_command                ? RenderDesglose::NSitioCmd
@@ -3845,20 +3900,28 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		if (!own || set->transit_epoch != images_epoch || set->transit_state != &draw_state)
 			RenderDesglose::Add(RenderDesglose::NSitioTransit);
 	}
+	const uint64_t reuso_t0    = reuso_check ? __rdtsc() : 0;
+	const uint64_t reuso_state = reuso_check ? ImageStateEpoch() : 0;
 	if (!in_place) {
 		// The same for the targets apart, as this draw state's last emission left them, and the set's images, as its
 		// last transit under this state did (the passes alternate materials: another set or state in between).
 		if ((!own || draw_state.emitted_epoch != images_epoch) && !NativeXprEmitTargets(draw_state, vk_buffer))
-			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"), TableResult::Native;
+			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
+			       reuso_check ? ReusoMemo::Add(ReusoMemo::EDifs) : void(), TableResult::Native;
 		// The set's images in their layouts (a DCC image's pending fast clear applied first).
 		if ((!own || set->transit_epoch != images_epoch || set->transit_state != &draw_state) &&
 		    !TableTransit(*set, vk_buffer, &draw_state))
-			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"), TableResult::Native;
+			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"),
+			       reuso_check ? ReusoMemo::Add(ReusoMemo::EDifs) : void(), TableResult::Native;
 		// (Neither moves what the other placed: a target is no image the set holds as a texture.)
 		if (own) {
 			draw_state.emitted_epoch = set->transit_epoch = texture_cache.ImagesEpoch();
 			set->transit_state       = &draw_state;
 		}
+	}
+	if (reuso_check) { // (reuso-memo =2: a barrier the shortcut would have skipped is a difference)
+		ReusoMemo::Add(ReusoMemo::ECiclosNormal, __rdtsc() - reuso_t0);
+		if (ImageStateEpoch() != reuso_state || texture_cache.ImagesEpoch() != images_epoch) ReusoMemo::Add(ReusoMemo::EDifs);
 	}
 	const bool rd_on = Techo::On(); // (render-desglose, solo TECHO)
 	MedirFases::Mark(MedirFases::PBegin); // (medir-fases)
@@ -4079,6 +4142,21 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	table.last_state   = &draw_state;
 	table.last_set     = set;
 	table.images_epoch = texture_cache.ImagesEpoch();
+	if (reuso_mode != 0) { // (reuso-memo: what this draw left, for the next one)
+		auto& last = reuso_last;
+		last.valid = own && !render1 && draw_state.targets.size() <= last.targets.size();
+		if (last.valid) {
+			last.command    = vk_buffer;
+			last.generation = buffer.GraphicsGeneration();
+			last.epoch      = table.images_epoch;
+			last.set        = set;
+			last.count      = static_cast<uint32_t>(draw_state.targets.size());
+			for (uint32_t i = 0; i < last.count; ++i) {
+				const auto& t   = draw_state.targets[i];
+				last.targets[i] = {t.id, t.layout, t.access, t.range, t.metadata, t.serial, t.slice};
+			}
+		}
+	}
 	LiveCounters::Add(LiveCounters::TableDraws, std::max<size_t>(commands.size(), 1));
 	// (thread1, KYTY_RENDER_STATS: the draws by what they draw into, LiveCensus::g_draw_targets; nothing otherwise.)
 	if (LiveCensus::g_render && LiveCensus::RenderStatsOn()) {
@@ -4842,7 +4920,149 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	if (lotes) MedirLotes::NoteEval(MedirLotes::KDispatch);
 	const uint64_t lotes_t0 = lotes_fr ? __rdtsc() : 0;
 	RnFases::Marca(RnFases::TablaCab); // (render-nativo F6e: fases por dispatch, solo medida)
-	if (!TableEvaluate(pair, user_data)) return m_dispatch_declined = "table: tables unmapped", false;
+	// (reuso-memo, KYTY_MEMO_DISPATCH; local/reuso-memo.h) The last evaluation of this pair under this user data, its
+	// runs' words read again (TableEvaluate's reader) and compared: the same words, the same addresses, blocks and image
+	// words (each level's addresses come from the user data and earlier runs' words). (Only TableEvaluate's outputs:
+	// blocks, words, LOD words, no indirect candidates.)
+	struct MemoRun {
+		uint64_t address;
+		uint32_t first, count;
+	};
+	struct MemoEntry {
+		const TablePair*                                 pair    = nullptr;
+		const ShaderRecompiler::IR::CompiledShaderInfo* program = nullptr;
+		uint64_t                                         epoch   = 0;
+		std::vector<uint32_t>                            user, block, words, lod;
+		std::vector<MemoRun>                             runs;
+		bool                                             valid   = false;
+	};
+	thread_local std::vector<MemoEntry> memo_entries;
+	const int  memo_mode = ReusoMemo::MemoMode();
+	auto&      memo_tab  = OwnTable();
+	MemoEntry* memo      = nullptr;
+	bool       memo_hit  = false;
+	uint64_t   memo_t0   = 0;
+	thread_local uint32_t memo_sample = 0;
+	const bool memo_timed = memo_mode != 0 && (++memo_sample & 7u) == 0;
+	if (memo_mode != 0) {
+		ReusoMemo::Add(ReusoMemo::MLlamadas);
+		ReusoMemo::Tick();
+		const auto& plan = pair.programs[0]->table_plan;
+		if (Role() != 0 || Spec::Current() != nullptr || !plan.indirect.empty() || plan.dynamic_reads ||
+		    SyncStats::ReadProbe() || PortR::Verifying() || TrustedDepth::t_capture.on || MedirLotes::Track() || MedirLotes::On() ||
+		    user_data[0].size() > 64) {
+			ReusoMemo::Add(ReusoMemo::MNoApto);
+		} else {
+			if (memo_entries.empty()) memo_entries.resize(4096);
+			const uint64_t head = reinterpret_cast<uint64_t>(&pair);
+			memo = &memo_entries[XXH3_64bits_withSeed(user_data[0].data(), user_data[0].size_bytes(), head) >> 52u];
+			auto& e = *memo;
+			if (memo_timed) memo_t0 = __rdtsc();
+			if (!e.valid || e.pair != &pair || e.program != pair.programs[0] || e.epoch != memo_tab.epoch) {
+				ReusoMemo::Add(ReusoMemo::MSinEntrada);
+			} else if (e.user.size() != user_data[0].size() ||
+			           !std::equal(user_data[0].begin(), user_data[0].end(), e.user.begin())) {
+				ReusoMemo::Add(ReusoMemo::MUserData);
+			} else {
+				// The runs' pages mapped, as TableEvaluate's locate proves them (its per-page memo, reset with the mapping
+				// epoch as there), then their words.
+				bool same = true;
+				if (const auto epoch = m_context.GetGpuResources().MappingEpoch(); epoch != memo_tab.mapping_epoch) {
+					memo_tab.mapped.fill(UINT64_MAX);
+					memo_tab.mapping_epoch = epoch;
+				}
+				for (const auto& run: e.runs) {
+					if (run.count == 0) continue;
+					for (auto page = run.address >> 14u; same && page <= (run.address + uint64_t {run.count} * 4u - 1) >> 14u; ++page) {
+						auto& seen = memo_tab.mapped[page & 255u];
+						if (seen == page) continue;
+						if (!Libs::LibKernel::Memory::IsFullyMapped(page << 14u, 16384)) same = false;
+						else seen = page;
+					}
+					if (!same) break;
+				}
+				if (!same) {
+					ReusoMemo::Add(ReusoMemo::MMapa);
+				} else {
+					NativeXprReader             reader(m_context.GetGpuResources());
+					std::array<uint32_t, 256>   now {};
+					for (const auto& run: e.runs) {
+						if (run.count == 0) continue;
+						if (run.count > now.size() || uint64_t {run.first} + run.count > e.block.size()) {
+							same = false;
+							break;
+						}
+						reader.Read(run.address, run.count, now.data());
+						if (std::memcmp(now.data(), e.block.data() + run.first, uint64_t {run.count} * 4u) != 0) {
+							same = false;
+							break;
+						}
+					}
+					if (!same) ReusoMemo::Add(ReusoMemo::MContenido);
+					memo_hit = same;
+				}
+			}
+			if (memo_hit) {
+				if (memo_timed) {
+					ReusoMemo::Add(ReusoMemo::MCiclosValidar, __rdtsc() - memo_t0);
+					ReusoMemo::Add(ReusoMemo::MValidaciones);
+				}
+				ReusoMemo::Add(ReusoMemo::MAciertos);
+				if (memo_mode == 1) {
+					memo_tab.blocks[0].assign(e.block.begin(), e.block.end());
+					memo_tab.indirect[0].clear();
+					memo_tab.words.assign(e.words.begin(), e.words.end());
+					memo_tab.lod_stats.assign(e.lod.begin(), e.lod.end());
+					memo_tab.gathered = nullptr;
+				}
+			}
+		}
+	}
+	if (!memo_hit || memo_mode == 2) {
+		if (memo_timed) memo_t0 = __rdtsc();
+		if (memo_mode != 0) RenderDesglose::t_memo_dispatch = true; // (repite: this evaluation's repetition, measured)
+		const bool evaluated = TableEvaluate(pair, user_data);
+		RenderDesglose::t_memo_dispatch = false;
+		if (memo_timed) {
+			ReusoMemo::Add(ReusoMemo::MCiclosEval, __rdtsc() - memo_t0);
+			ReusoMemo::Add(ReusoMemo::MEvals);
+		}
+		if (!evaluated) {
+			if (memo != nullptr) memo->valid = false;
+			return m_dispatch_declined = "table: tables unmapped", false;
+		}
+		if (memo != nullptr) {
+			auto&       e    = *memo;
+			const auto& runs = pair.runs[0];
+			if (memo_hit) { // (=2: the evaluation against the entry)
+				bool diff = memo_tab.words.size() != e.words.size() ||
+				            !std::equal(memo_tab.words.begin(), memo_tab.words.end(), e.words.begin()) ||
+				            memo_tab.lod_stats.size() != e.lod.size() ||
+				            !std::equal(memo_tab.lod_stats.begin(), memo_tab.lod_stats.end(), e.lod.begin()) ||
+				            runs.size() != e.runs.size() || memo_tab.addresses.size() < runs.size();
+				for (size_t i = 0; !diff && i < runs.size(); ++i)
+					diff = memo_tab.addresses[i] != e.runs[i].address || runs[i].first != e.runs[i].first ||
+					       runs[i].count != e.runs[i].count;
+				if (diff) ReusoMemo::Add(ReusoMemo::MDifs);
+			}
+			e.valid   = memo_tab.addresses.size() >= runs.size() && memo_tab.blocks[0].size() <= 65536;
+			e.pair    = &pair;
+			e.program = pair.programs[0];
+			e.epoch   = memo_tab.epoch;
+			e.user.assign(user_data[0].begin(), user_data[0].end());
+			e.block.assign(memo_tab.blocks[0].begin(), memo_tab.blocks[0].end());
+			e.words.assign(memo_tab.words.begin(), memo_tab.words.end());
+			e.lod.assign(memo_tab.lod_stats.begin(), memo_tab.lod_stats.end());
+			e.runs.clear();
+			for (size_t i = 0; e.valid && i < runs.size(); ++i) {
+				if (runs[i].count > 256) {
+					e.valid = false;
+					break;
+				}
+				e.runs.push_back({memo_tab.addresses[i], runs[i].first, runs[i].count});
+			}
+		}
+	}
 	if (lotes_fr) LotesTemplado(pair, user_data, 1u, MedirLotes::KDispatch, lotes_t0);
 	TableGather(pair, user_data);
 	phase.reset();

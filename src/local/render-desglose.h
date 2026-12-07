@@ -36,6 +36,8 @@ enum Cell : uint32_t {
 	NCells
 };
 inline std::atomic<uint64_t> g[NCells] {};
+// (reuso-memo) KYTY_MEMO_DISPATCH: TableDispatch's evaluation in course (its repetition measured, as KYTY_REPITE's).
+inline thread_local bool t_memo_dispatch = false;
 inline void Add(Cell c, uint64_t v = 1) { g[c].fetch_add(v, std::memory_order_relaxed); }
 
 // Ultimo push de este hilo (command buffer, layout, bytes).
