@@ -252,8 +252,12 @@ inline std::atomic<uint64_t> g_epoch {0};          // NextFrame calls (every ins
 // vuelve a marcar en E. Tabla por hilo (sin cerrojos). KYTY_FN2_MEMO_EPOCA=0 lo apaga.
 [[nodiscard]] inline bool MemoEpocaOn() noexcept {
 	static const bool on = [] {
+		// (v19c) APAGADO por defecto: el rango de un V# puede incluir la cola de un bloque AUN NO entregada (Ghidra, Alloc
+		// 0x811f60: "los NO entregados de un bloque (cola y restos) si se escriben despues", en la misma epoca). Con el
+		// memo, un segundo uso del MISMO rango en la misma epoca no se volvia a subir: la GPU leia la cola vieja (datos de
+		// otro objeto). KYTY_FN2_MEMO_EPOCA=1 lo enciende (solo para medir).
 		const char* v = std::getenv("KYTY_FN2_MEMO_EPOCA");
-		return v == nullptr || v[0] != '0';
+		return v != nullptr && v[0] == '1';
 	}();
 	return on;
 }
@@ -525,6 +529,17 @@ inline std::atomic<int>  g_iso_noimport_changed {0}; // +1 encendido (el hilo de
 	if (lo >= hi) return false;
 	for (uint64_t g = lo >> kRoShift; g <= (hi - 1) >> kRoShift; ++g)
 		if (RoGranuleUnwatched(g)) return true;
+	return false;
+}
+// (v19c) Algun granulo LIBRE (soltado de la cuarentena) en [vaddr, size): si se sirve uno asi al traducir, la cuarentena
+// lo solto antes de que se tradujera el trabajo que lo lee (corrupcion invisible a la verificacion en vuelo).
+inline std::atomic<uint64_t> g_read_freed {0};
+[[nodiscard]] inline bool RoAnyFreed(uint64_t vaddr, uint64_t size) noexcept {
+	if (g_ro_granules.load(std::memory_order_relaxed) <= 0 || size == 0) return false;
+	for (uint64_t g = vaddr >> kRoShift; g <= (vaddr + size - 1) >> kRoShift; ++g) {
+		const int s = RoSlot(g, false);
+		if (s >= 0 && g_ro_state[s].load(std::memory_order_acquire) == RoFreeUnwatched) return true;
+	}
 	return false;
 }
 // Todo [vaddr, vaddr + size) sin vigilar (la copia por epoca solo para esos rangos).

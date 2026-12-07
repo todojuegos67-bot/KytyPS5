@@ -3110,11 +3110,12 @@ static void FrameNativo2Report6() {
 		                        FrameNativo2::g_v12_enter_ranges.load()};
 		std::printf("[frame-nativo2 v19 coste] por fotograma (import %s): usos tras la parte nativa %.0f; escritos/texel en arena "
 		            "%.0f, fuera %.0f; lecturas en arena (camino normal) %.0f; REPETIDOS misma epoca %.0f; bloques con imagenes "
-		            "%.1f, imagenes invalidadas por FN2 %.1f; bloques que entran %.1f\n",
+		            "%.1f, imagenes invalidadas por FN2 %.1f; bloques que entran %.1f; LEIDOS YA SOLTADOS por la cuarentena (total, debe ser 0) %llu\n",
 		            FrameNativo2::g_iso_noimport.load() ? "APAGADO" : "encendido", static_cast<double>(c[0] - l[0]) / f,
 		            static_cast<double>(c[1] - l[1]) / f, static_cast<double>(c[2] - l[2]) / f, static_cast<double>(c[3] - l[3]) / f,
 		            static_cast<double>(c[4] - l[4]) / f, static_cast<double>(c[5] - l[5]) / f, static_cast<double>(c[6] - l[6]) / f,
-		            static_cast<double>(c[7] - l[7]) / f);
+		            static_cast<double>(c[7] - l[7]) / f,
+		            static_cast<unsigned long long>(FrameNativo2::g_read_freed.load(std::memory_order_relaxed)));
 		for (int k = 0; k < 8; ++k) l[k] = c[k];
 		lh = h;
 		lm = m;
@@ -4926,6 +4927,7 @@ void BufferCache::EnsureBdaReadable(std::span<const GuestRange> ranges) {
 			if (!FrameNativo2::g_iso_bda.load(std::memory_order_relaxed) && bda_ready && // (v18d: aislar; otros hilos al dia)
 			    FrameNativo2::RoAll(range.address, head) && FrameNativo2::Find(range.address, head) >= 0) {
 				FrameNativo2::g_n6_bda_native.fetch_add(1, std::memory_order_relaxed);
+				if (FrameNativo2::RoAnyFreed(range.address, head)) FrameNativo2::g_read_freed.fetch_add(1, std::memory_order_relaxed);
 				FrameNativo2::SampleServed(range.address, head, m_scheduler.CurrentTick()); // (v18b: ruta BDA tambien verificada)
 				continue;
 			}
@@ -6075,10 +6077,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	}
 	if (FrameNativo2::Nativo() && (is_written || is_texel_buffer)) // (v15: desglose de la linea [frame-nativo2 v13])
 		FrameNativo2::g_n6_why[FrameNativo2::WhyWrittenTexel].fetch_add(1, std::memory_order_relaxed);
+	if (FrameNativo2::Nativo() && !is_written && FrameNativo2::RoAnyFreed(vaddr, size)) // (v19c)
+		FrameNativo2::g_read_freed.fetch_add(1, std::memory_order_relaxed);
 	if (FrameNativo2::Nativo()) // (v19: contadores del coste; Touching = 8 comparaciones)
 		FrameNativo2::CountUse(vaddr, size, is_written || is_texel_buffer, FrameNativo2::Touching(vaddr, size) >= 0);
 	if (FrameNativo2::Wanted() && !is_written && !is_texel_buffer) {
-		if (const auto native = FrameNativo2Obtain(vaddr, size); native.first != nullptr) return native;
+		if (const auto native = FrameNativo2Obtain(vaddr, size); native.first != nullptr) {
+			if (FrameNativo2::RoAnyFreed(vaddr, size)) FrameNativo2::g_read_freed.fetch_add(1, std::memory_order_relaxed); // (v19c)
+			return native;
+		}
 		// (v2) Other uses (texel, written) of an excluded arena go the old way, but its pages are never protected again:
 		// no write fault tells the tracker, so the range is taken as CPU-modified at each use (unless the GPU wrote it).
 		if (const int a = FrameNativo2::Touching(vaddr, size);
