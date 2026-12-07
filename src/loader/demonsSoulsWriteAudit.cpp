@@ -41,6 +41,7 @@
 #include "loader/demonsSoulsWriteAuditStubs.h"
 #include "loader/runtimeLinker.h"
 #include "local/parpadeo5.h" // (parpadeo5: KYTY_PARPADEO5)
+#include "local/f0-measure.h" // (pico-causa)
 #include "local/parpadeo6.h" // (parpadeo6: KYTY_PARPADEO6)
 #include "local/parpadeo8.h" // (parpadeo8, w21: lecturas peligrosas de los bits; KYTY_PARPADEO8)
 #include "local/parpadeo7.h" // (parpadeo7: KYTY_PARPADEO7)
@@ -2164,6 +2165,7 @@ uint32_t SettleChunkBitsFix(uint64_t bits_at, uint64_t mask2_at, uint64_t bytes,
 	const auto us = static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
 	Parpadeo6::Note(flags, ranges, us);
+	if (F0Measure::WaitsOn()) F0Measure::WaitNote(9, static_cast<int64_t>(us) * 1000, nullptr); // (pico-causa: espera del cull)
 	Parpadeo6::NoteThread(Libs::LibKernel::PthreadSelfName(), us); // (cpu-hilos)
 	Parpadeo6::MaybeReport();
 	// (E2, KYTY_UNIFICADA_BITS) Per side (E1 alone / E1 + E2): this settle and whether it still read back; with

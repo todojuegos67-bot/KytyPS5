@@ -1462,7 +1462,7 @@ void WaitFrame(double build_ms, double cpu_ms, int64_t now) {
 }
 // ---- (esperas) KYTY_ESPERAS: one line per slow frame of the game's submit thread ----
 int64_t g_esp_thr_ns = 20000000; // (the threshold)
-const char* const EspKind[9] = {"sema", "cond", "mutex", "flag", "equeue", "sleep", "join", "rwlock", "disco"};
+const char* const EspKind[10] = {"sema", "cond", "mutex", "flag", "equeue", "sleep", "join", "rwlock", "disco", "cull-0xa1f290"};
 struct EspSite {
 	uintptr_t ret  = 0;
 	int       kind = 0;
@@ -1471,8 +1471,8 @@ struct EspSite {
 };
 // Only the game's submit thread writes these (WaitScope on that thread, the suspend point on that thread).
 struct EspState {
-	int64_t  ns[9] {};
-	uint32_t n[9] {};
+	int64_t  ns[10] {};
+	uint32_t n[10] {};
 	EspSite  sites[16];
 	uint32_t site_count = 0, site_lost = 0;
 	int64_t  last_exit_ns = 0, enter_ns = 0;
@@ -1502,7 +1502,7 @@ EspState& Esp() {
 	return *t_esp;
 }
 void EsperasNote(int kind, int64_t ns, const void* ret) noexcept {
-	if (kind < 0 || kind > 8 || ns < 5000 || t_esp == nullptr) return;
+	if (kind < 0 || kind > 9 || ns < 5000 || t_esp == nullptr) return;
 	auto& e = *t_esp;
 	e.ns[kind] += ns;
 	e.n[kind]++;
@@ -1624,7 +1624,7 @@ void EsperasSuspend(bool entering) noexcept {
 		}
 		char kinds[320] = {};
 		size_t ku       = 0;
-		for (int k = 0; k < 9 && ku < sizeof(kinds); ++k) {
+		for (int k = 0; k < 10 && ku < sizeof(kinds); ++k) {
 			if (e.n[k] == 0) continue;
 			const int w = std::snprintf(kinds + ku, sizeof(kinds) - ku, "%s%s %.1f (%u)", ku == 0 ? "" : ", ", EspKind[k],
 			                            static_cast<double>(e.ns[k]) / 1e6, e.n[k]);
@@ -1641,6 +1641,26 @@ void EsperasSuspend(bool entering) noexcept {
 			            "sitios: %s\n",
 			            e.idx, build_ms, UnixMs(), waits_ms, ku == 0 ? "ninguna" : kinds, faults, used == 0 ? "-" : top);
 		(void)fault_ms;
+		// (pico-causa) Las 3 mayores partes del fotograma del juego, para atribuir cada pico de un vistazo.
+		{
+			struct Part {
+				const char* name;
+				double      ms;
+			} parts[13];
+			int np = 0;
+			for (int k = 0; k < 10; ++k)
+				if (e.n[k] != 0) parts[np++] = Part {EspKind[k], static_cast<double>(e.ns[k]) / 1e6};
+			parts[np++] = Part {"fallos-pagina", static_cast<double>(e.fault_ns) / 1e6};
+			if (cpu_ms >= 0.0) {
+				parts[np++] = Part {"cpu-juego", std::max(0.0, cpu_ms - static_cast<double>(e.fault_ns) / 1e6)};
+				parts[np++] = Part {"expulsado/cerrojo-sin-gancho", std::max(0.0, build_ms - cpu_ms - waits_ms)};
+			}
+			std::sort(parts, parts + np, [](const Part& x, const Part& y) { return x.ms > y.ms; });
+			std::printf("[pico-causa] fotograma del juego %.1f ms (unix_ms %llu): 1) %s %.1f ms 2) %s %.1f ms 3) %s %.1f ms%s%s\n",
+			            build_ms, UnixMs(), np > 0 ? parts[0].name : "-", np > 0 ? parts[0].ms : 0.0,
+			            np > 1 ? parts[1].name : "-", np > 1 ? parts[1].ms : 0.0, np > 2 ? parts[2].name : "-",
+			            np > 2 ? parts[2].ms : 0.0, used == 0 ? "" : " | sitio mayor: ", used == 0 ? "" : top);
+		}
 		std::fflush(stdout);
 		return;
 	}
@@ -1659,8 +1679,14 @@ void EsperasSuspend(bool entering) noexcept {
 } // namespace
 
 bool WaitsEnabled() noexcept {
+	// (pico-causa) Encendido por defecto con umbral 25 ms (solo cronometra las esperas del hilo que envia al Agc y su
+	// manejador de fallos: dos lecturas de reloj por espera). KYTY_ESPERAS=0 lo apaga; N > 1 cambia el umbral.
 	const char* v = std::getenv("KYTY_ESPERAS");
-	if (v == nullptr || v[0] == '\0' || v[0] == '0') return false;
+	if (v != nullptr && v[0] == '0') return false;
+	if (v == nullptr || v[0] == '\0') {
+		v            = "25";
+		g_esp_thr_ns = 25000000ll;
+	}
 	const long n = std::strtol(v, nullptr, 10);
 	if (n > 1) g_esp_thr_ns = static_cast<int64_t>(n) * 1000000ll;
 	(void)Esp();
