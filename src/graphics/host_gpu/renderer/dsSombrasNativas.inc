@@ -2147,6 +2147,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		std::memcpy(&R.muestra_b[c], &r[7], 4);
 		// (12-04) El primer pixel con el nativo mas cerca (r[6] = A, r[7] = B, r[4] = x | y << 16) y el estado publicado de
 		// la cascada: para ver si es sesgo (diferencia ~ constante/pendiente), cara o geometria.
+		if (r[2] != 0 && r[6] != 0) // (12-07g, CULPABLE) el primer pixel malo para el hilo del juego (r[6] = A con el bit 0 marcado)
+			RnSombras::g_px_mal[c].store(uint64_t {r[4]} | uint64_t {r[6] & ~1u} << 32u, std::memory_order_release);
 		if (r[2] != 0) {
 			static std::chrono::steady_clock::time_point prox[4] {};
 			if (const auto ahora = std::chrono::steady_clock::now(); ahora >= prox[c]) {
@@ -2246,7 +2248,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			cand(cob, "cobertura que falta (draws que la lista no lleva)");
 			std::printf("[rn-sombras-estado] cascada %u: validada %s%s | ERROR px: sesgo %llu (en %llu comparaciones), geometria %llu (en %llu) | "
 			            "cobertura que falta %llu px | sin_malla %llu | draws sin modo propio %llu, sin sesgo propio %llu (=RAS_DRAW: listas con la base "
-			            "heredada %llu, sin ella %llu; base distinta de la del ultimo draw en %llu listas, en el sesgo %llu) | filas de objetos: al cerrar (=RELEER) iguales %llu cambiadas %llu ilegibles/redescrito distinto %llu, con el PS cambiado %llu; al ejecutar el "
+			            "heredada %llu, sin ella %llu; base distinta de la del ultimo draw en %llu listas, en el sesgo %llu) | filas de objetos: al cerrar (=RELEER) iguales %llu cambiadas %llu ilegibles/redescrito distinto %llu, con el PS cambiado %llu, t3 cambiado %llu; al ejecutar el "
 			            "emulador iguales %llu cambiadas %llu ilegibles %llu | motivo dominante: %s\n",
 			            c, RnSombras::g_proven[c].load(std::memory_order_relaxed) ? "SI" : "no",
 			            RnSombras::g_apagada[c].load(std::memory_order_relaxed) ? " (APAGADA)" : "",
@@ -2256,7 +2258,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			            static_cast<unsigned long long>(RnSombras::g_ras_heredado.load()), static_cast<unsigned long long>(RnSombras::g_ras_heredado_no.load()),
 			            static_cast<unsigned long long>(RnSombras::g_base_distinta[c].load()), static_cast<unsigned long long>(RnSombras::g_base_sesgo_distinto[c].load()),
 			            static_cast<unsigned long long>(RnSombras::g_releer[c][0].load()), static_cast<unsigned long long>(RnSombras::g_releer[c][1].load()),
-			            static_cast<unsigned long long>(RnSombras::g_releer[c][2].load()), static_cast<unsigned long long>(RnSombras::g_releer_frag[c].load()),
+			            static_cast<unsigned long long>(RnSombras::g_releer[c][2].load()), static_cast<unsigned long long>(RnSombras::g_releer_frag[c].load()), static_cast<unsigned long long>(RnSombras::g_releer_t3[c].load()),
 			            static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][0].load()),
 			            static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][1].load()), static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][2].load()),
 			            motivo);

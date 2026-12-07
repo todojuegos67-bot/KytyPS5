@@ -57,6 +57,7 @@ struct Dibujo {
 	uint32_t vbytes, icount, istart, index32, vs;
 	float    push[16];
 	uint64_t obj_addr; // (12-07d) direccion de las 12 floats de push[0..11] en la memoria del juego
+	uint64_t t3_addr;  // (12-07g) direccion de push[12..15] (VS no instanciado: lista[3]+0x14)
 	uint32_t snap[9], snap_mask; // (12-07e) registros de Describe (RenderNativo::Redescribir)
 	int32_t  snap_i32;
 	uint64_t cam_src, cam_dst;
@@ -260,6 +261,7 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	std::memcpy(d.ras_pof, r.ras_pof, sizeof(d.ras_pof));
 	std::memcpy(d.push, r.obj, sizeof(r.obj));
 	d.obj_addr = r.obj_addr;
+	d.t3_addr  = r.t3_addr;
 	std::memcpy(d.snap, r.snap, sizeof(d.snap));
 	d.snap_mask = r.snap_mask, d.snap_i32 = r.snap_i32, d.cam_src = r.cam_src, d.cam_dst = r.cam_dst;
 	std::memcpy(d.push + 12, r.t3, sizeof(r.t3));
@@ -611,6 +613,100 @@ void MallaGpuLista(uint32_t entrada, bool ok) {
 	}
 }
 
+template <typename Dr>
+[[nodiscard]] double r_(const Dr& dr, int i) { return double(dr.push[i]); }
+// (12-07g, KYTY_RN_SOMBRAS_CULPABLE=1, solo diagnostico) El draw del primer pixel con el "nativo mas cerca" que vio el
+// hilo de render (g_px_mal: x, y y A). Aqui, cada 5 s por cascada, se proyectan EN LA CPU todos los triangulos de la lista
+// (VS instanciado gpu_rn_sombras.vert: filas + camara +0xc0/+0x1c0; los no instanciados solo se cuentan) desde el bufer
+// de mallas (visible por la CPU) y se saca el que cubre el centro del pixel con la mayor profundidad (op GEQUAL: el que
+// gana), con todo lo necesario para Ghidra.
+template <typename E, typename En, typename Dy>
+void Culpable(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& d) {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_CULPABLE"); return v != nullptr && v[0] == '1'; }();
+	if (!on || c >= 4 || Mallas::g_cpu == nullptr) return;
+	const uint64_t obj = g_px_mal[c].exchange(0, std::memory_order_acq_rel);
+	if (obj == 0) return;
+	const float px = float(obj & 0xffffu) + 0.5f, py = float((obj >> 16u) & 0xffffu) + 0.5f;
+	float       A  = 0;
+	{
+		const uint32_t ab = static_cast<uint32_t>(obj >> 32u);
+		std::memcpy(&A, &ab, 4);
+	}
+	const auto* C  = static_cast<const float*>(cam);
+	const auto  Cf = [&](uint32_t off) { return C[off / 4u]; };
+	struct Hit {
+		size_t k;
+		float  z;
+		uint32_t tri;
+	};
+	Hit      mejor {~size_t {0}, -1e30f, 0}, cerca {~size_t {0}, 1e30f, 0};
+	uint32_t no_inst = 0, no_cpu = 0, cubren = 0;
+	for (size_t k = 0; k < e.dibujos.size(); ++k) {
+		const auto& dr = e.dibujos[k];
+		if (enl[k].vb == VK_NULL_HANDLE) continue;
+		if (dr.vs != 1) {
+			++no_inst;
+			continue;
+		}
+		if (enl[k].vb != Mallas::g_buf) {
+			++no_cpu;
+			continue;
+		}
+		const uint8_t* ib = Mallas::g_cpu + enl[k].io;
+		const uint8_t* vb = Mallas::g_cpu + enl[k].vo;
+		const float*   r  = dr.push;
+		const auto     P  = [&](uint32_t idx, float& sx, float& sy, float& sz) {
+            float q[3];
+            std::memcpy(q, vb + (int64_t {idx} + enl[k].voff) * 12, sizeof(q));
+            const float wx = r[3] + r[2] * q[2] + r[1] * q[1] + r[0] * q[0];
+            const float wy = r[7] + r[6] * q[2] + r[5] * q[1] + r[4] * q[0];
+            const float wz = r[11] + r[10] * q[2] + r[9] * q[1] + r[8] * q[0];
+            const float X = Cf(0xc0) * wx + Cf(0xc4) * wy + Cf(0xc8) * wz + Cf(0xcc);
+            const float Y = Cf(0xd0) * wx + Cf(0xd4) * wy + Cf(0xd8) * wz + Cf(0xdc);
+            const float Z = Cf(0xe0) * wx + Cf(0xe4) * wy + Cf(0xe8) * wz + Cf(0xec);
+            const float W = Cf(0xf0) * wx + Cf(0xf4) * wy + Cf(0xf8) * wz + Cf(0xfc);
+            const float nx = (X + Cf(0x1c0) * W) / W, ny = (Y + Cf(0x1c4) * W) / W, nz = Z / W;
+            sx = d.vp[0] + (nx + 1.0f) * 0.5f * d.vp[2];
+            sy = d.vp[1] + (ny + 1.0f) * 0.5f * d.vp[3];
+            sz = d.vp[4] + nz * (d.vp[5] - d.vp[4]);
+		};
+		for (uint32_t t = 0; t + 2 < dr.icount; t += 3) {
+			float x[3], y[3], z[3];
+			for (uint32_t j = 0; j < 3; ++j) {
+				const uint32_t idx = dr.index32 != 0 ? reinterpret_cast<const uint32_t*>(ib)[t + j] : reinterpret_cast<const uint16_t*>(ib)[t + j];
+				P(idx, x[j], y[j], z[j]);
+			}
+			const float ar = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+			if (!(std::fabs(ar) > 1e-12f)) continue;
+			const float b0 = ((x[1] - px) * (y[2] - py) - (x[2] - px) * (y[1] - py)) / ar;
+			const float b1 = ((x[2] - px) * (y[0] - py) - (x[0] - px) * (y[2] - py)) / ar;
+			const float b2 = 1.0f - b0 - b1;
+			if (b0 < 0 || b1 < 0 || b2 < 0) continue;
+			const float zz = b0 * z[0] + b1 * z[1] + b2 * z[2];
+			++cubren;
+			if (zz > mejor.z) mejor = {k, zz, t / 3u};
+			if (std::fabs(zz - A) < std::fabs(cerca.z - A)) cerca = {k, zz, t / 3u};
+		}
+	}
+	std::printf("[rn-sombras-culpable] cascada %u pixel (%.0f, %.0f) A %.9g: triangulos que lo cubren %u, draws no instanciados (no "
+	            "proyectados) %u, sin copia en la CPU %u\n",
+	            c, double(px - 0.5f), double(py - 0.5f), double(A), cubren, no_inst, no_cpu);
+	for (const Hit* h: {&mejor, &cerca}) {
+		if (h->k == ~size_t {0}) continue;
+		const auto& dr = e.dibujos[h->k];
+		std::printf("[rn-sombras-culpable]   %s: draw %zu de %zu (triangulo %u) profundidad %.9g | paquete %p, lista GS 0x%08x%08x (s10 %s0x%x), "
+		            "PGM ES hi/lo 0x%x/0x%08x, PGM PS hi/lo 0x%x/0x%08x, V# base 0x%llx indices %u (inicio %u, %s), filas %g %g %g %g / %g %g %g %g / %g %g %g %g "
+		            "(de 0x%llx), PS que descarta %u, rasterizado propio %u modo 0x%x\n",
+		            h == &mejor ? "el que gana (mayor profundidad)" : "el mas cercano a A", h->k, e.dibujos.size(), h->tri, double(h->z),
+		            static_cast<const void*>(dr.paquete), dr.snap[5], dr.snap[4], (dr.snap_mask & 64u) != 0 ? "" : "asumido ",
+		            dr.snap[6] & 0xffffu, dr.snap[1], dr.snap[0], dr.snap[3], dr.snap[2], static_cast<unsigned long long>(dr.vbase),
+		            dr.icount, dr.istart, dr.index32 != 0 ? "32" : "16", r_(dr, 0), r_(dr, 1), r_(dr, 2), r_(dr, 3), r_(dr, 4),
+		            r_(dr, 5), r_(dr, 6), r_(dr, 7), r_(dr, 8), r_(dr, 9), r_(dr, 10), r_(dr, 11),
+		            static_cast<unsigned long long>(dr.obj_addr), dr.frag, dr.ras_ok, dr.ras_modo);
+	}
+	std::fflush(stdout);
+}
+
 // Al cerrarse el ambito: graba la lista (este hilo, su pool) y la asocia a su punto de fin (=1) o a su tramo (=2).
 void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const uint32_t* tras_raro) {
 	if (cap >= RenderNativo::MaxCaps) return;
@@ -778,6 +874,12 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 				if (dr.obj_addr == 0 || !RenderNativo::Lee(dr.obj_addr, nuevo, sizeof(nuevo))) {
 					g_releer[c][2].fetch_add(1, std::memory_order_relaxed);
 					continue;
+				}
+				float t3n[4];
+				const bool t3_ok = dr.vs == 0 && dr.t3_addr != 0 && RenderNativo::Lee(dr.t3_addr, t3n, sizeof(t3n));
+				if (t3_ok && std::memcmp(t3n, dr.push + 12, sizeof(t3n)) != 0) { // (12-07g: el VS no instanciado usa tambien t3)
+					std::memcpy(dr.push + 12, t3n, sizeof(t3n));
+					g_releer_t3[c].fetch_add(1, std::memory_order_relaxed);
 				}
 				if (std::memcmp(nuevo, dr.push, sizeof(nuevo)) != 0) {
 					std::memcpy(dr.push, nuevo, sizeof(nuevo));
@@ -952,6 +1054,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	parte(CNsMallas);
 	if (tarde()) return descartar(CTarde);
 	Diagnostico(c, e, cam.cpu, enl.data(), d);
+	Culpable(c, e, cam.cpu, enl.data(), d);
 	const auto&     D  = RnEnvio::Vk();
 	// (12-03, crash 470bfb676 en RnEnvio::Comandos <- OnClose, escritura en nulo+0x35d0 dentro del driver) El pool de la lista
 	// es el de la ranura del hilo que la ABRIO (OnOpen); si el ambito se cierra en OTRO hilo del juego, grabar aqui usaria

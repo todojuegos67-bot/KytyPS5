@@ -240,6 +240,7 @@ struct Rec {
 	// indice y la copia de la camara: para volver a describir el draw al cerrar el ambito (RnSombras, RELEER=2).
 	uint32_t snap[9] {}, snap_mask = 0;
 	int32_t  snap_i32 = -1;
+	uint64_t t3_addr = 0;  // (12-07g) de donde se leyo t3 (lista[3]+0x14, VS no instanciado)
 	uint64_t obj_addr = 0; // (12-07d) de donde se leyo obj (memoria por fotograma del juego): para volver a leerlo al cerrar
 	float    t3[4] {};   // (tabla[3]+0x14: s36..s39)
 	uint32_t vs = 0;     // (F2a) 0: gpu_ds_sombras.vert (obj[12] + t3); 1: gpu_rn_sombras.vert (obj = filas r0, r1, r2)
@@ -855,6 +856,7 @@ inline std::atomic<uint64_t> g_frag[8] {};       // (F2c) draws COMPLETOS con PS
 	} else {
 		if (ps_clase != PsNulo) return DPsSinDatos; // (con el VS de 121 dwords solo sin PS)
 		if (!Lee(obase, obj, sizeof(obj)) || !Lee(l[3] + 0x14, r.t3, sizeof(r.t3))) return TablaMal(TwObj);
+		r.t3_addr = l[3] + 0x14;
 	}
 	r.obj_addr = obase;
 	if (cam == 0) return DSinCamara;
