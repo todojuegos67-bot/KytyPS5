@@ -2688,6 +2688,11 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 				if (FrameNativo2::g_imported[i].load(std::memory_order_relaxed) || FrameNativo2::g_retire[i].load(std::memory_order_acquire) != 0 ||
 				    now < st.next_try[i])
 					continue; // (v16b: un arena retirado no se vuelve a importar)
+				// (v17b) Log 20261207-075751-849: con la base aun sin descubrir (0x0) el intento gastaba el turno de 2 s; al
+				// aparecer la base (memmap) el import esperaba 2 s mas y para entonces la cache ya tenia buferes y rangos de la
+				// GPU encima (arena 0: 22 y escrito por la GPU) -> 0/8 importados. Sin base no se intenta ni se cuenta: el
+				// import corre en la MISMA pasada en que FrameNativo2Discover la encuentra.
+				if (FrameNativo2::Base(i) == 0) continue;
 				st.next_try[i] = now + std::chrono::seconds(2);
 				// (v17, =6) Logs 20261207-062550-310 y -073153-911: "Device fault" en la linea siguiente a importar en caliente
 				// un arena (2 y 3) sobre el que la cache ya tenia buferes y rangos escritos por la GPU (la red del culling, tag
@@ -2722,7 +2727,10 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 							overlap = j;
 					}
 					const uint64_t frames = FrameNativo2::g_guest_consumed.load(std::memory_order_relaxed);
-					if (bufs != 0 || gpu || t7 != 0 || overlap >= 0) {
+					// (v17b) Buferes de la cache SIN estado de la GPU no impiden el import: need_dirty solo los marca CPU-modificados
+					// (re-subida de los mismos bytes del juego, ordenada en la cola); lo peligroso es descartar lo que la GPU
+					// escribio (gpu) y el doble import (t7, overlap).
+					if (gpu || t7 != 0 || overlap >= 0) {
 						static int said[FrameNativo2::kArenas] {};
 						if (said[i]++ < 3) {
 							std::printf("[frame-nativo2] arena %d (0x%llx) NO importado %s: %llu buferes de la cache encima (en uso por "
@@ -2734,10 +2742,10 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 						}
 						continue;
 					}
-					std::printf("[frame-nativo2] arena %d (0x%llx): import %s (%llu fotogramas traducidos), sin buferes de la cache "
-					            "encima, sin rangos de la GPU, sin solapes\n",
+					std::printf("[frame-nativo2] arena %d (0x%llx): import %s (%llu fotogramas traducidos), %llu buferes de la cache "
+					            "encima (sin estado de la GPU: solo se marcan CPU-modificados), sin rangos de la GPU, sin solapes\n",
 					            i, static_cast<unsigned long long>(base), frames == 0 ? "en arranque" : "en caliente",
-					            static_cast<unsigned long long>(frames));
+					            static_cast<unsigned long long>(frames), static_cast<unsigned long long>(bufs));
 					std::fflush(stdout);
 				}
 				if (FrameNativo2Import(m_graphics, m_scheduler, i)) {
