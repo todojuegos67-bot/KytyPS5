@@ -19,6 +19,7 @@
 //   sleep <seconds>
 // Without KYTY_LIVE_FILE nothing runs; the flip hook is one relaxed increment.
 
+#include "local/pm4-ops.h" // (pm4-ops)
 #include "local/skip-shader.h"
 #include "local/picos-zona.h" // (picos-zona)
 #include "local/scene-tags.h" // (rachas: the zone in the [mdraw] line)
@@ -740,6 +741,7 @@ inline void Flip() {
 				}
 			}
 		}
+		Pm4Ops::Fotograma(); // (pm4-ops: [pm4-ops] cada 5 s)
 		if (last != std::chrono::steady_clock::time_point {} && ms > 25.0) PicosZona::NoteSlow(ms); // (picos-zona)
 		if (last != std::chrono::steady_clock::time_point {} && ms >= std::max(20.0, SlowLog::HitchThreshold())) {
 			std::printf("[tsc %llu] SLOW Frame %.1f ms idle=%.1f", static_cast<unsigned long long>(tsc), ms,

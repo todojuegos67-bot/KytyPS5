@@ -123,6 +123,7 @@
 #include <optional>
 #include <thread>
 #include <unordered_map>
+#include "local/pm4-ops.h" // (pm4-ops: [pm4-ops])
 #include <string>
 #include <vector>
 
@@ -4056,7 +4057,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 #endif
 		if (opcode != Pm4::IT_DRAW_INDEX_INDIRECT) m_draw_run_skip = 0;
 		if (packet_header == 0xc0032500u && !GraphicsRunDebugDumpEnabled()) {
+			const uint64_t po_t0    = LiveCensus::g_render && Pm4Ops::On() ? __rdtsc() : 0; // (pm4-ops)
 			const auto consumed = TryDrawIndirectRun({packet, remaining_dw});
+			if (po_t0 != 0) Pm4Ops::Sumar(consumed ? Pm4Ops::DrawRun : 0x25u, __rdtsc() - po_t0);
 			if (consumed) {
 				if (Render1::On() && !m_state_only && consumed > 5) Render1ObserveRest(m_ctx, m_renderer.GetRenderExecutor(), packet + 5, consumed / 5u - 1u, spec != nullptr);
 				execution.m_buffer_stack[buffer_index].offset_dw += consumed;
@@ -4097,7 +4100,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			const uint64_t ti_t0 = opcode == Pm4::IT_DRAW_INDIRECT && IndirectTabla::Mode() != 0 ? IndirectTabla::Now() : 0; // (indirect-tabla)
 			const uint64_t rn_t0 = rare && (RenderNativo::t_censo_paquete == packet || RenderNativo::t_rn_paquete == packet) ? __rdtsc() : 0; // (render-nativo F6c/F6d: census, per pass)
 			if (rn_t0 != 0 && RenderNativo::t_rn_paquete == packet) RnFases::Empezar(RenderNativo::t_rn_pase, rn_t0); // (F6e)
+			const uint64_t po_t0 = LiveCensus::g_render && Pm4Ops::On() ? __rdtsc() : 0; // (pm4-ops)
 			packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+			if (po_t0 != 0) Pm4Ops::Sumar(opcode & 0xffu, __rdtsc() - po_t0);
 			if (rn_t0 != 0) {
 				RnFases::Terminar(); // (render-nativo F6e)
 				RenderNativo::CensoTiempo(packet, __rdtsc() - rn_t0);
