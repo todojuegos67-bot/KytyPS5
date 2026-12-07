@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_MEMORYTRACKER_H_
 
 #include "local/faltas-reciclado.h" // (faltas3)
+#include "local/veto-origen.h"      // (veto-origen)
 #include "common/assert.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
@@ -355,6 +356,7 @@ public:
 			std::scoped_lock lock(manager->lock);
 			pages += manager->ClearNoWatch(offset, bytes, block);
 		});
+		if (block && pages != 0 && ::VetoOrigen::On()) ::VetoOrigen::NotaVeto(vaddr, size); // (veto-origen)
 		return pages;
 	}
 

@@ -26,6 +26,7 @@
 #include "local/faltas-reciclado.h" // (faltas3)
 #include "local/reserva-barata.h"   // (cpu5) KYTY_RESERVA_BARATA
 #include "local/censo-coh.h"       // (censo-coh) KYTY_CENSO_COH
+#include "local/veto-origen.h"     // (veto-origen) KYTY_VETO_ORIGEN
 #include "loader/demonsSoulsWriteAudit.h"
 
 #include "common/abi.h"
@@ -3843,11 +3844,53 @@ void NoteUnblocked(uint64_t /*vaddr*/, bool done) noexcept {
 	ACount(done ? AUnblockDone : AUnblockFailed);
 }
 
+// (veto-origen) Una linea por escritor (1/256 rechazos "VETADA antes"): que uso de la GPU veto esa pagina y que hay alli.
+void PrintVetoOrigen(uint64_t vaddr) noexcept {
+	using u              = unsigned long long;
+	const uint64_t page  = vaddr & ~uint64_t {0xfff};
+	char           site[40], label[24] = "", ulabel[24] = "";
+	Describe(t_state.fault_rip, site, sizeof(site));
+	if (!DemonsSoulsMemMap::LabelAt(page, label, sizeof(label)) || label[0] == 0) std::snprintf(label, sizeof(label), "sin etiqueta");
+	char         here[96] = "ninguno", used[96] = "?";
+	auto* const  registry = g_registry.load(std::memory_order_relaxed);
+	if (registry != nullptr) {
+		try {
+			const Reg::Hit h = registry->Find(vaddr);
+			if (h.where != Reg::Where::None)
+				std::snprintf(here, sizeof(here), "%s 0x%llx+0x%llx %s", h.where == Reg::Where::Inside ? "dentro" : "vecino", u(h.begin),
+				              u(h.end - h.begin), Reg::KindName(h.kind));
+		} catch (...) {
+		}
+	}
+	uint64_t base = 0, size = 0;
+	uint32_t why  = 0xff;
+	static const char* const why_name[3] = {"lectura sin regla", "escritura de la GPU", "BDA"};
+	const bool found = ::VetoOrigen::Busca(page, &base, &size, &why);
+	if (found && registry != nullptr) {
+		try {
+			const Reg::Hit h = registry->Find(base);
+			std::snprintf(used, sizeof(used), "%s", h.where == Reg::Where::None ? "no registrado" : Reg::KindName(h.kind));
+		} catch (...) {
+		}
+	}
+	if (found && (!DemonsSoulsMemMap::LabelAt(base, ulabel, sizeof(ulabel)) || ulabel[0] == 0)) std::snprintf(ulabel, sizeof(ulabel), "sin etiqueta");
+	if (::VetoOrigen::g_lineas.fetch_add(1, std::memory_order_relaxed) >= 64) return;
+	if (found)
+		std::printf("[veto-origen] escribe %s en 0x%llx (pagina %s; rango registrado alli: %s) <- vetada por uso GPU 0x%llx+0x%llx (%s, %s, "
+		            "registro: %s, desfase pagina-base %+lld)\n",
+		            site, u(vaddr), label, here, u(base), u(size), why < 3 ? why_name[why] : "?", ulabel, used,
+		            static_cast<long long>(page) - static_cast<long long>(base));
+	else
+		std::printf("[veto-origen] escribe %s en 0x%llx (pagina %s; rango registrado alli: %s) <- origen del veto ya no esta en la tabla\n",
+		            site, u(vaddr), label, here);
+}
+
 void NoteNoWatchRefused(uint64_t vaddr, int why) noexcept {
 	const bool frame = t_state.split_reason == 3;
 	const int  w     = (why < 0 || why > 3) ? 0 : why;
 	ACount(ARefused + (frame ? 4 : 0) + w);
 	NoteRefusedRip(t_state.fault_rip, frame, w, vaddr & ~uint64_t {0xfff});
+	if (w == 3 && ::VetoOrigen::On() && ::VetoOrigen::TocaImprimir(t_state.fault_rip)) PrintVetoOrigen(vaddr); // (veto-origen)
 }
 
 void NoteNoWatchCleanRun(uint64_t vaddr, uint64_t size) noexcept {
@@ -4246,6 +4289,7 @@ void NoteUploadCopied(uint64_t guest, const uint8_t* bytes, uint64_t size) noexc
 }
 
 void NoteReverted(uint64_t vaddr, uint64_t pages, int why) noexcept {
+	if (pages != 0 && ::VetoOrigen::On()) ::VetoOrigen::NotaPorque(vaddr, why); // (veto-origen)
 	if (why == 2) {
 		Count(PRevertedBdaUses);
 		Count(PRevertedPagesBda, pages);
