@@ -1462,7 +1462,7 @@ void WaitFrame(double build_ms, double cpu_ms, int64_t now) {
 }
 // ---- (esperas) KYTY_ESPERAS: one line per slow frame of the game's submit thread ----
 int64_t g_esp_thr_ns = 20000000; // (the threshold)
-const char* const EspKind[10] = {"sema", "cond", "mutex", "flag", "equeue", "sleep", "join", "rwlock", "disco", "cull-0xa1f290"};
+const char* const EspKind[11] = {"sema", "cond", "mutex", "flag", "equeue", "sleep", "join", "rwlock", "disco", "cull-0xa1f290", "cerrojo-emu"};
 struct EspSite {
 	uintptr_t ret  = 0;
 	int       kind = 0;
@@ -1471,8 +1471,8 @@ struct EspSite {
 };
 // Only the game's submit thread writes these (WaitScope on that thread, the suspend point on that thread).
 struct EspState {
-	int64_t  ns[10] {};
-	uint32_t n[10] {};
+	int64_t  ns[11] {};
+	uint32_t n[11] {};
 	EspSite  sites[16];
 	uint32_t site_count = 0, site_lost = 0;
 	int64_t  last_exit_ns = 0, enter_ns = 0;
@@ -1503,8 +1503,8 @@ std::atomic<uint32_t>   g_esp_any_exit_idx {0};
 std::atomic<uint64_t>   g_esp_rotated_frames {0}, g_esp_rotated_slow {0};
 // (pico-causa3) waits of ALL the game's job threads in the real frame, by kind (sum over threads): the cull-0xa1f290
 // readback wait is where the game waits for the render thread (log 20261207-103201: 1.36 ms each, ~950 ms/s in 5 s).
-std::atomic<int64_t>    g_esp_all_ns[10] {};
-std::atomic<uint32_t>   g_esp_all_n[10] {};
+std::atomic<int64_t>    g_esp_all_ns[11] {};
+std::atomic<uint32_t>   g_esp_all_n[11] {};
 thread_local EspState* t_esp = nullptr;
 EspState& Esp() {
 	if (t_esp == nullptr) {
@@ -1514,7 +1514,7 @@ EspState& Esp() {
 	return *t_esp;
 }
 void EsperasNote(int kind, int64_t ns, const void* ret) noexcept {
-	if (kind < 0 || kind > 9 || ns < 5000 || t_esp == nullptr) return;
+	if (kind < 0 || kind > 10 || ns < 5000 || t_esp == nullptr) return;
 	auto& e = *t_esp;
 	e.ns[kind] += ns;
 	e.n[kind]++;
@@ -1599,7 +1599,7 @@ void EsperasSuspend(bool entering) noexcept {
 			if (!EspLineAllowed(e, now)) return;
 			char   all[320] = {};
 			size_t au       = 0;
-			for (int k = 0; k < 10 && au < sizeof(all); ++k) {
+			for (int k = 0; k < 11 && au < sizeof(all); ++k) {
 				const uint32_t n = g_esp_all_n[k].load(std::memory_order_relaxed);
 				if (n == 0) continue;
 				const int w = std::snprintf(all + au, sizeof(all) - au, "%s%s %.1f (%u)", au == 0 ? "" : ", ", EspKind[k],
@@ -1664,7 +1664,7 @@ void EsperasSuspend(bool entering) noexcept {
 		}
 		char kinds[320] = {};
 		size_t ku       = 0;
-		for (int k = 0; k < 10 && ku < sizeof(kinds); ++k) {
+		for (int k = 0; k < 11 && ku < sizeof(kinds); ++k) {
 			if (e.n[k] == 0) continue;
 			const int w = std::snprintf(kinds + ku, sizeof(kinds) - ku, "%s%s %.1f (%u)", ku == 0 ? "" : ", ", EspKind[k],
 			                            static_cast<double>(e.ns[k]) / 1e6, e.n[k]);
@@ -1686,9 +1686,9 @@ void EsperasSuspend(bool entering) noexcept {
 			struct Part {
 				const char* name;
 				double      ms;
-			} parts[13];
+			} parts[14];
 			int np = 0;
-			for (int k = 0; k < 10; ++k)
+			for (int k = 0; k < 11; ++k)
 				if (e.n[k] != 0) parts[np++] = Part {EspKind[k], static_cast<double>(e.ns[k]) / 1e6};
 			parts[np++] = Part {"fallos-pagina", static_cast<double>(e.fault_ns) / 1e6};
 			if (cpu_ms >= 0.0) {
@@ -1754,6 +1754,13 @@ int64_t WaitNowNsFault() noexcept {
 }
 int64_t WaitNowNs() noexcept {
 	return NowNs();
+}
+int64_t CerrojoInicio() noexcept {
+	if (!WaitsOn() || t_esp == nullptr || WaitScope::CurrentDepth() != 0) return 0;
+	return NowNs();
+}
+void CerrojoFin(int64_t t0) noexcept {
+	EsperasNote(10, NowNs() - t0, nullptr); // (cerrojo-emu: dormido/aparcado en un cerrojo del emulador)
 }
 void WaitNote(int kind, int64_t ns, const void* ret) noexcept {
 	if (WaitsOn()) EsperasNote(kind, ns, ret); // (esperas)

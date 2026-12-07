@@ -32,6 +32,14 @@
 #include "local/ab-interruptores.h"
 #include "local/pocas-cpus.h"
 
+// (cerrojo-emu, 12-07) KYTY_ESPERAS: el tiempo que un hilo del juego (el que llama a sceAgcSuspendPoint) pasa dormido o
+// aparcado en estos cerrojos del emulador sale en "[esperas]"/"[pico-causa]" como "cerrojo-emu" (antes caia en
+// "expulsado/cerrojo-sin-gancho"). Sin KYTY_ESPERAS: un if de un bool estatico. Definido en f0-measure.cpp.
+namespace F0Measure {
+int64_t CerrojoInicio() noexcept;          // 0 si no se mide en este hilo
+void    CerrojoFin(int64_t t0) noexcept;
+} // namespace F0Measure
+
 namespace EsperaGiro {
 [[nodiscard]] inline bool On() noexcept {
 	static const bool on = PocasCpus::Activo();
@@ -64,7 +72,9 @@ inline void Paso(uint32_t& vuelta) noexcept {
 		std::this_thread::yield();
 	} else {
 		g_dormidas.fetch_add(1, std::memory_order_relaxed);
+		const int64_t t0 = F0Measure::CerrojoInicio();
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		if (t0 != 0) F0Measure::CerrojoFin(t0);
 	}
 }
 // (aparcar1) Como Paso, pero pasadas las vueltas de giro y de cesion aparca en `flag` (un cerrojo atomic_flag tomado)
@@ -82,6 +92,7 @@ inline void PasoCerrojo(uint32_t& vuelta, std::atomic_flag& flag, std::atomic<ui
 	alignas(8) unsigned char tomado[8] {};
 	std::memcpy(tomado, static_cast<const void*>(&flag), sizeof(std::atomic_flag)); // (su valor tomado: se compara al aparcar)
 	bool hecho = true;
+	const int64_t t0 = F0Measure::CerrojoInicio();
 	if (flag.test(std::memory_order_seq_cst)) {
 		hecho = AparcarEn(static_cast<volatile void*>(&flag), tomado, sizeof(std::atomic_flag));
 		if (hecho) g_aparcadas.fetch_add(1, std::memory_order_relaxed);
@@ -91,6 +102,7 @@ inline void PasoCerrojo(uint32_t& vuelta, std::atomic_flag& flag, std::atomic<ui
 		g_dormidas.fetch_add(1, std::memory_order_relaxed);
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}
+	if (t0 != 0) F0Measure::CerrojoFin(t0);
 }
 // (aparcar1) Tras soltar `flag` (clear): despierta a los aparcados, si los hay. Sin nadie aparcado: una carga relajada.
 // (Una carga adelantada al clear puede perder un despertar: el aparcado espera entonces su plazo, 1 ms, como antes.)

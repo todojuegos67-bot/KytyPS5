@@ -148,6 +148,7 @@ public:
 	}
 	WaitScope(const WaitScope&)            = delete;
 	WaitScope& operator=(const WaitScope&) = delete;
+	[[nodiscard]] static int CurrentDepth() noexcept { return Depth(); } // (cerrojo-emu: no contar dos veces)
 
 private:
 	static int& Depth() noexcept {
