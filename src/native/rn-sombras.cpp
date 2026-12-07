@@ -361,6 +361,12 @@ struct Entrada {
 	uint64_t              io = 0, vo = 0, uvo = 0;
 	int32_t               voff = 0;
 	uint32_t              motivo = 0; // (3: 1 vertices a cero/basura, 2 UV ilegible)
+	// (12-07, log 20261204-004939-438: cascada 3 con sin_malla 13013 y 0 listas, [rn-mallas] "no se pueden 240" todas por
+	// vertices a cero/basura; en 20261204-003103-906 la misma cascada si grababa) Un fallo por vertices a cero/basura (1) o
+	// por lectura (3) puede ser una malla que aun no estaba cargada cuando se leyo (streaming): antes quedaba imposible para
+	// toda la partida. Ahora se vuelve a pedir pasado un tiempo (2 s, 4 s, ... hasta 6 intentos).
+	std::atomic<int64_t>  reintento_ms {0}; // (0 = nunca; si no, instante steady en ms a partir del que se vuelve a pedir)
+	uint32_t              intentos = 0;     // (solo el hilo rn-mallas)
 };
 constexpr uint32_t   N = 1u << 15u;
 constexpr uint64_t   Bytes = 64ull << 20u;
@@ -375,6 +381,7 @@ inline std::condition_variable& g_cv   = *new std::condition_variable;
 inline std::vector<uint32_t>&   g_cola = *new std::vector<uint32_t>;
 inline std::once_flag          g_once;
 inline std::atomic<uint64_t>   g_listas {0}, g_fallos {0}, g_bytes {0}, g_lleno {0};
+inline std::atomic<uint64_t>   g_reintentos {0}, g_recuperadas {0}; // (12-07: re-pedidas tras fallo 1/3 y las que luego salieron)
 inline std::atomic<uint64_t>   g_motivos[6] {}; // (no se pueden: 0 otro/tamano, 1 vertices cero/basura, 2 UV, 3 lectura, 4 rango V#, 5 sin sitio)
 
 [[nodiscard]] inline uint64_t Hash(const Clave& k) {
@@ -398,6 +405,13 @@ inline void Hilo() {
 		const Clave& k = e.k;
 		const auto   falla = [&](uint32_t m) {
             e.motivo = m;
+            int64_t cuando = 0;
+            if ((m == 1u || m == 3u) && e.intentos < 6u) {
+	            ++e.intentos;
+	            cuando = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() +
+	                     2000 * int64_t {e.intentos};
+            }
+            e.reintento_ms.store(cuando, std::memory_order_relaxed);
             g_motivos[m < 6 ? m : 0].fetch_add(1, std::memory_order_relaxed);
             g_fallos.fetch_add(1, std::memory_order_relaxed);
             e.estado.store(3, std::memory_order_release);
@@ -468,6 +482,7 @@ inline void Hilo() {
 		g_usado = a_u + uvb;
 		e.io = a_i, e.vo = a_v, e.uvo = a_u, e.voff = -static_cast<int32_t>(lo);
 		g_listas.fetch_add(1, std::memory_order_relaxed);
+		if (e.intentos != 0) g_recuperadas.fetch_add(1, std::memory_order_relaxed);
 		g_bytes.store(g_usado, std::memory_order_relaxed);
 		e.estado.store(2, std::memory_order_release);
 	}
@@ -515,6 +530,21 @@ inline void Iniciar() {
 		// (misma clave: pedida, lista o imposible; e.k solo vale con estado >= 1)
 		const uint32_t st = e.estado.load(std::memory_order_acquire);
 		if (st == 2 && e.k == k) return &e;
+		if (st == 3 && e.k == k) { // (12-07) fallo que puede ser temporal: se vuelve a pedir cuando toca
+			const int64_t r = e.reintento_ms.load(std::memory_order_relaxed);
+			if (r != 0 && std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() >= r) {
+				uint32_t tres = 3;
+				if (e.estado.compare_exchange_strong(tres, 1, std::memory_order_acq_rel)) {
+					{
+						std::lock_guard lk(g_mx);
+						g_cola.push_back(static_cast<uint32_t>(&e - g_e));
+					}
+					g_cv.notify_one();
+					g_reintentos.fetch_add(1, std::memory_order_relaxed);
+					pedida = true;
+				}
+			}
+		}
 		return nullptr;
 	}
 	return nullptr;
@@ -566,13 +596,14 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			}
 			std::printf("[rn-mallas] cache de mallas (hilo aparte): listas %llu, no se pueden %llu, %.1f de %llu MB usados, sin sitio "
 			            "%llu, en cola %zu | no se pueden por motivo: tamano %llu, vertices a cero/basura %llu, UV %llu, lectura %llu, "
-			            "indices fuera del V# %llu, sin sitio %llu\n",
+			            "indices fuera del V# %llu, sin sitio %llu | REINTENTOS %llu, recuperadas %llu\n",
 			            static_cast<unsigned long long>(Mallas::g_listas.load()), static_cast<unsigned long long>(Mallas::g_fallos.load()),
 			            double(Mallas::g_bytes.load()) / 1e6, static_cast<unsigned long long>(Mallas::Bytes >> 20u),
 			            static_cast<unsigned long long>(Mallas::g_lleno.load()), cola,
 			            static_cast<unsigned long long>(Mallas::g_motivos[0].load()), static_cast<unsigned long long>(Mallas::g_motivos[1].load()),
 			            static_cast<unsigned long long>(Mallas::g_motivos[2].load()), static_cast<unsigned long long>(Mallas::g_motivos[3].load()),
-			            static_cast<unsigned long long>(Mallas::g_motivos[4].load()), static_cast<unsigned long long>(Mallas::g_motivos[5].load()));
+			            static_cast<unsigned long long>(Mallas::g_motivos[4].load()), static_cast<unsigned long long>(Mallas::g_motivos[5].load()),
+			            static_cast<unsigned long long>(Mallas::g_reintentos.load()), static_cast<unsigned long long>(Mallas::g_recuperadas.load()));
 			std::fflush(stdout);
 		}
 	}
