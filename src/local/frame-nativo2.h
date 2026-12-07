@@ -640,13 +640,31 @@ inline void TakeReleasable(std::vector<Held>& out, Current&& current, Completed&
 // Suelta una retencion bajo el cerrojo del juego (el mismo protocolo 0 -> -1 que FreeTag). El trozo se busca otra vez en
 // la lista del padre (si ya no esta, el padre se reinicio: nada que soltar). Despues los granulos pasan a "libres sin
 // vigilar" (OnFreedRo), como si FreeTag los hubiera soltado ahora.
+// (v14c) Log 20261207-055841-992 (ab25718, memmap encendido: los 4 arenas importados por primera vez con =6): el render
+// se queda a 0 flips/s justo tras "4 de 4 arenas". Antes el hilo de la GPU GIRABA sin limite aqui por el candado del
+// juego *[padre+0x80] mientras tenia tomados los cerrojos de la cache de buferes (se llama desde ObtainBuffer/BDA); si el
+// hilo del juego tiene ese candado (AllocTag/FreeTag) y toca una pagina vigilada, su fallo espera a esos cerrojos: abrazo
+// mortal. Ahora un intento corto: si el candado esta ocupado, la retencion vuelve a la cola y se suelta en otra pasada.
+inline std::atomic<uint64_t> g_n6_busy {0};
+inline void RequeueHeld(const Held& h) noexcept {
+	const std::lock_guard l(g_held_mutex);
+	g_held.push_back(h);
+}
 inline void Release(const Held& h) noexcept {
 	const auto rd   = [](uint64_t a) { return *reinterpret_cast<const volatile uint64_t*>(a); };
 	auto*      lock = reinterpret_cast<std::atomic<int64_t>*>(rd(h.parent + 0x80));
 	if (lock != nullptr) {
-		uint32_t v = 0; // (espera-giro)
-		for (int64_t z = 0; !lock->compare_exchange_weak(z, -1, std::memory_order_acquire); z = 0)
-			if (EsperaGiro::On()) EsperaGiro::Paso(v); else _mm_pause();
+		bool got = false;
+		for (int i = 0; i < 256 && !got; ++i) {
+			int64_t z = 0;
+			got       = lock->compare_exchange_weak(z, -1, std::memory_order_acquire);
+			if (!got) _mm_pause();
+		}
+		if (!got) {
+			g_n6_busy.fetch_add(1, std::memory_order_relaxed);
+			RequeueHeld(h);
+			return;
+		}
 	}
 	bool           found = false;
 	const uint64_t heads = h.parent + 0x518;
