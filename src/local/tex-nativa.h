@@ -689,6 +689,14 @@ inline void MaybeLog() {
 	            static_cast<unsigned long long>(c_restored_bytes.load() >> 20u),
 	            static_cast<unsigned long long>(c_lost_bytes.load() >> 20u),
 	            static_cast<unsigned long long>(c_unbound_fallback.load() >> 20u));
+	// (doble-copia, 12-07) Resumen barato: texturas cuya copia sigue doble (RAM emulada + VRAM) frente a lo que ya solo
+	// vive en la VRAM (trozos de 0x901459 que no tocaron la RAM) y la RAM real devuelta a Windows (KYTY_TEX_NATIVA_LIBERAR).
+	std::printf("[doble-copia] texturas: duplicadas (RAM+VRAM) %llu MB; solo VRAM %llu MB; RAM real liberada %llu MB "
+	            "(LIBERAR %s)\n",
+	            static_cast<unsigned long long>((c_chunk_all_bytes.load() - std::min(c_chunk_all_bytes.load(), c_direct_bytes.load())) >> 20u),
+	            static_cast<unsigned long long>(c_direct_bytes.load() >> 20u),
+	            static_cast<unsigned long long>((c_soltado_bytes.load() + c_sin_commit_bytes.load()) >> 20u),
+	            LiberarPedido() == 1 ? "1" : LiberarPedido() == 0 ? "0" : "por defecto");
 	std::printf("[tex-nativa] write-back descartado por liberacion %llu (%llu MB)\n",
 	            static_cast<unsigned long long>(c_wb_descartado_n.load()),
 	            static_cast<unsigned long long>(c_wb_descartado_bytes.load() >> 20u));

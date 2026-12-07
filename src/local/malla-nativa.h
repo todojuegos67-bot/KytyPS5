@@ -1277,6 +1277,12 @@ inline void Tick() {
 		            static_cast<double>(r.reset_bytes.load()) / MiB, static_cast<unsigned long long>(r.rewritten_after.load()),
 		            static_cast<unsigned long long>(r.rewritten_pages.load()), static_cast<unsigned long long>(r.modified.load()),
 		            static_cast<unsigned long long>(kept));
+		{ // (doble-copia, 12-07) Mallas en VkBuffer cuya copia en la RAM emulada sigue (duplicadas) frente a la RAM devuelta.
+			const double vk = static_cast<double>(r.vram_bytes.load() + r.sys_bytes.load()) / MiB;
+			const double rs = static_cast<double>(r.reset_bytes.load()) / MiB;
+			std::printf("[doble-copia] buferes de malla: en VkBuffer %.1f MB; duplicados en RAM emulada %.1f MB; RAM liberada %.1f MB "
+			            "(KYTY_MALLA_NATIVA_RAM %s)\n", vk, vk > rs ? vk - rs : 0.0, rs, RamOn() ? "1" : "0");
+		}
 		std::printf("[malla-rapida] usos servidos sin candado ni mapa (cache del hilo de render) %llu de %llu; huecos resueltos sin candado %llu de %llu\n", static_cast<unsigned long long>(r.fast_hits.load()), static_cast<unsigned long long>(r.served.load()), static_cast<unsigned long long>(r.fast_gaps.load()), static_cast<unsigned long long>(r.miss_gap.load()));
 		std::fflush(stdout);
 	}
