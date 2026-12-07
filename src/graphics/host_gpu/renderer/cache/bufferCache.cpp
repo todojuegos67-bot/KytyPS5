@@ -5702,6 +5702,12 @@ void BufferCache::PolicyBeforeUseSlow(uint64_t vaddr, uint64_t size, bool is_wri
 		NativeHeapNoteKept(tracker.KeepNative(vaddr, size), false);
 		return;
 	}
+	// (veto-preciso) KYTY_VETO_PRECISO=1: la pregunta de epoca de la sincronia de region (rango de un Buffer de la cache,
+	// redondeado a 16 KiB) no veta: las paginas sin vigilancia pasan a CPU-modificadas (se suben) y siguen sin vigilancia.
+	if (!is_written && ::VetoPreciso::t_sin_veto) {
+		::VetoPreciso::NotaEvitadas(tracker.MarkNoWatchDirty(vaddr, size));
+		return;
+	}
 	const uint64_t pages = tracker.ClearNoWatch(vaddr, size, true);
 	::Loader::DemonsSoulsWriteAudit::NoteReverted(vaddr, pages, is_written ? 1 : 0);
 	if (::Loader::DemonsSoulsWriteAudit::AnnounceOn()) ::Loader::DemonsSoulsWriteAudit::NoteVetoOther(vaddr, size, pages, 0); // (anuncio2)

@@ -1,5 +1,6 @@
 #include "local/prot-crece.h" // (prot-crece)
 #include "local/veto-carga.h" // (veto-carga) KYTY_VETO_CARGA
+#include "local/veto-preciso.h" // (veto-preciso) KYTY_VETO_PRECISO
 #include "local/faltas-reciclado.h" // (faltas3, KYTY_FALTAS_RECICLADO)
 #include "local/envio3.h"
 #include "local/techo-faltas.h" // (techo-faltas, KYTY_TECHO: the handler's path)
@@ -426,6 +427,7 @@ bool GpuResourceManager::HandleFault(PageFaultAccess access, uint64_t fault_vadd
 			if (!done) ::Loader::DemonsSoulsWriteAudit::NoteNoWatchRefused(fault_vaddr, why); // (anuncio1: why, by reason)
 			if (!done && why == 3) ::VetoCarga::NotaRechazo(); // (veto-carga)
 			if (!done && why == 3) ::ProtCrece::g_vetadas.fetch_add(1, std::memory_order_relaxed); // (PICOS) linea [picos]
+			if (!done && why == 3) ::VetoPreciso::NotaRechazo(); // (veto-preciso)
 			::Loader::DemonsSoulsWriteAudit::NoteNoWatch(fault_vaddr, done);
 			if (done) {
 				if (::Loader::DemonsSoulsWriteAudit::On()) ::Loader::DemonsSoulsWriteAudit::NoteWriteFault(fault_vaddr, 1);

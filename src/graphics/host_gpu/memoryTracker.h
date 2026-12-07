@@ -3,6 +3,7 @@
 
 #include "local/faltas-reciclado.h" // (faltas3)
 #include "local/veto-origen.h"      // (veto-origen)
+#include "local/veto-preciso.h"     // (veto-preciso)
 #include "common/assert.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
@@ -357,6 +358,7 @@ public:
 			pages += manager->ClearNoWatch(offset, bytes, block);
 		});
 		if (block && pages != 0 && ::VetoOrigen::On()) ::VetoOrigen::NotaVeto(vaddr, size); // (veto-origen)
+		if (block && pages != 0) ::VetoPreciso::NotaVetadas(pages); // (veto-preciso)
 		return pages;
 	}
 
