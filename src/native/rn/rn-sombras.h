@@ -58,6 +58,7 @@ struct Vk {
 	// (F2c) gpu_rn_sombras_uv.vert + gpu_rn_sombras_ps.frag: los PS que descartan. Su propio layout: UBO de camara (VS+FS),
 	// ruido (1) y alfa (2) como combined image sampler empujados, 112 bytes de empuje (VS+FS); UV en el enlace 1 (vec2 float).
 	std::atomic<uint64_t> pipeline_frag {0}, layout_frag {0};
+	std::atomic<uint64_t> pipeline_nc {0}, pipeline_inst_nc {0}, pipeline_frag_nc {0}; // (12-07m: sin recorte en Z)
 	// (12-03, crash a1ebabbe1: el bufer de la cache de mallas creado desde un hilo del juego) El bufer persistente de la
 	// cache de mallas (64 MiB, VERTEX|INDEX, mapeado), creado por el HILO DE RENDER (RnsInit, como los de DsNat).
 	std::atomic<uint64_t> mallas_buf {0};
@@ -72,16 +73,29 @@ struct Dyn {
 	uint32_t depth_test = 0, depth_write = 0, depth_compare = 0, bias_enable = 0;
 	float    bias_constant = 0, bias_clamp = 0, bias_slope = 0;
 	uint32_t cull = 0, face = 0; // (VkCullModeFlags / VkFrontFace)
+	uint32_t zclip = 1;          // (12-07m: PA_CL_CLIP_CNTL IsZClipEnabled del draw emulado; 0 = el emulador no recorta en Z)
 };
 inline Dyn                   g_dyn[4];
 // (12-07l) diagnostico (renderDraw.cpp, draws emulados de cada cascada): sin recorte en Z / sin recorte, cambios de sesgo
+// (12-07m) KYTY_RN_SOMBRAS_ZCLIP (ENCENDIDO; =0 lo apaga): el recorte en Z del pipeline nativo, el del emulador.
+[[nodiscard]] inline bool ZclipOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_ZCLIP"); return v == nullptr || v[0] != '0'; }();
+	return on;
+}
+inline std::atomic<uint64_t> g_listas_sin_zclip[4] {};
+// (12-07m) KYTY_RN_SOMBRAS_SESGO_DRAW (ENCENDIDO; =0 lo apaga): sesgo activado por los bits del modo propio de cada draw.
+[[nodiscard]] inline bool SesgoDrawOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_SESGO_DRAW"); return v == nullptr || v[0] != '0'; }();
+	return on;
+}
+inline std::atomic<uint64_t> g_sesgo_modo[4] {}, g_sesgo_sin_valores[4] {};
 inline std::atomic<uint64_t> g_diag_draws[4] {}, g_diag_sin_zclip[4] {}, g_diag_sin_clip[4] {}, g_diag_bias_cambios[4] {}, g_diag_bias_ult[4] {};
 inline std::atomic<uint32_t> g_dyn_seq[4] {};      // (seqlock: impar mientras se escribe; 0 = nunca)
 inline std::atomic<uint32_t> g_dyn_target {0xFFu}; // (cascada cuyos draws estan en curso en el hilo de render)
 inline std::atomic<uint32_t> g_cara[4] {};         // (cull | face << 8 | 1 << 16 si conocido; del punto de fin)
 // renderDraw.cpp: el estado dinamico que el emulador resolvio para un draw de la cascada en curso.
 inline void PublicarDyn(uint32_t c, const float vp[6], const int32_t sc[4], uint32_t dt, uint32_t dw, uint32_t dc,
-                        uint32_t be, float bc, float bcl, float bs) {
+                        uint32_t be, float bc, float bcl, float bs, uint32_t zclip = 1) {
 	if (c >= 4) return;
 	auto&          d  = g_dyn[c];
 	const uint32_t s0 = g_dyn_seq[c].load(std::memory_order_relaxed);
@@ -91,6 +105,7 @@ inline void PublicarDyn(uint32_t c, const float vp[6], const int32_t sc[4], uint
 	for (int i = 0; i < 4; ++i) d.sc[i] = sc[i];
 	d.depth_test = dt, d.depth_write = dw, d.depth_compare = dc, d.bias_enable = be;
 	d.bias_constant = bc, d.bias_clamp = bcl, d.bias_slope = bs;
+	d.zclip = zclip;
 	std::atomic_thread_fence(std::memory_order_release);
 	g_dyn_seq[c].store((s0 | 1u) + 1u, std::memory_order_release);
 }

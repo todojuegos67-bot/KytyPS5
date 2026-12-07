@@ -579,7 +579,8 @@ static ResolvedDynamicState ResolveGraphicsDynamicParams(const Buffer& buffer, b
 		const float   vp[6] {v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth};
 		const int32_t sc[4] {s.offset.x, s.offset.y, static_cast<int32_t>(s.extent.width), static_cast<int32_t>(s.extent.height)};
 		RnSombras::PublicarDyn(c, vp, sc, out.depth_test, out.depth_write, static_cast<uint32_t>(out.depth_compare),
-		                       out.depth_bias_enable, out.bias_constant, out.bias_clamp, out.bias_slope);
+		                       out.depth_bias_enable, out.bias_constant, out.bias_clamp, out.bias_slope,
+		                       ctx.GetClipControl().IsZClipEnabled() ? 1u : 0u);
 		{ // (12-07l) diagnostico del sesgo: draws del emulador de la cascada sin recorte en Z (PA_CL_CLIP_CNTL ZCLIP_*_DISABLE:
 		  // el pipeline nativo SI recorta) y cambios de sesgo entre draws seguidos (el nativo usa la base heredada)
 			const auto& cc = ctx.GetClipControl();

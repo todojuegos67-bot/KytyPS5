@@ -57,6 +57,7 @@ struct DsNatState {
 	vk::PipelineLayout      draw_layout = nullptr, cmp_layout = nullptr;
 	vk::Pipeline            draw_pipeline = nullptr, cmp_pipeline = nullptr;
 	vk::Pipeline            draw_pipeline_skin = nullptr; // (gpu_ds_sombras_skin.vert: draws con NatDraw::vs == 1)
+	vk::Pipeline            draw_pipeline_nc = nullptr, draw_pipeline_inst_nc = nullptr; // (12-07m: sin recorte en Z, como el emulador con ZCLIP desactivado)
 	vk::Pipeline            draw_pipeline_inst = nullptr; // (RENDER-NATIVO, gpu_rn_sombras.vert: VS instanciados e4c165.., 616745.., 9c5f1f..)
 	vk::Sampler             sampler = nullptr;
 	VkBuffer                cam = VK_NULL_HANDLE, res = VK_NULL_HANDLE;
@@ -328,6 +329,26 @@ bool DsNatInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
 		}
 		if (vs_inst) g.device.destroyShaderModule(vs_inst, nullptr);
 		if (made_inst != vk::Result::eSuccess) s.draw_pipeline_inst = nullptr; // (sin el: solo el VS de 121 dwords)
+		// (12-07m, KYTY_RN_SOMBRAS_ZCLIP) Variantes SIN recorte en Z: lo mismo que el emulador (shaders.cpp:1403,
+		// depthClipEnable = PA_CL_CLIP_CNTL IsZClipEnabled, pipelineCache.cpp:6105) cuando la cascada lo desactiva.
+		{
+			vk::PipelineRasterizationDepthClipStateCreateInfoEXT sin_clip {};
+			sin_clip.depthClipEnable = VK_FALSE;
+			rasterization.pNext      = &sin_clip;
+			stage.module             = vs;
+			if (made == vk::Result::eSuccess && g.device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &s.draw_pipeline_nc) != vk::Result::eSuccess)
+				s.draw_pipeline_nc = nullptr;
+			if (s.draw_pipeline_inst) {
+				const vk::ShaderModule vs_inst2 = DsNatModule(g, GPU_RN_SOMBRAS_SPV, std::size(GPU_RN_SOMBRAS_SPV));
+				if (vs_inst2) {
+					stage.module = vs_inst2;
+					if (g.device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &s.draw_pipeline_inst_nc) != vk::Result::eSuccess)
+						s.draw_pipeline_inst_nc = nullptr;
+					g.device.destroyShaderModule(vs_inst2, nullptr);
+				}
+			}
+			rasterization.pNext = nullptr;
+		}
 		g.device.destroyShaderModule(vs, nullptr);
 		g.device.destroyShaderModule(vs_skin, nullptr);
 		if (made != vk::Result::eSuccess || made_skin != vk::Result::eSuccess) return false;
@@ -1934,7 +1955,7 @@ struct RnsState {
 	// (F2c) gpu_rn_sombras_uv.vert + gpu_rn_sombras_ps.frag
 	vk::DescriptorSetLayout frag_set = nullptr;
 	vk::PipelineLayout      frag_layout = nullptr;
-	vk::Pipeline            frag_pipeline = nullptr;
+	vk::Pipeline            frag_pipeline = nullptr, frag_pipeline_nc = nullptr;
 	uint64_t tex_ok = 0, tex_mal = 0, tex_cambiada = 0, tex_transit = 0;
 	// (12-03) muestra del pixel central (A nativa, B emulada) de la ultima comparacion y racha de comparaciones malas
 	float    muestra_a[4] {}, muestra_b[4] {};
@@ -2075,12 +2096,20 @@ void RnsInitFrag(GraphicContext& g, vk::Format format) {
 		create.layout              = R.frag_layout;
 		if (g.device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &R.frag_pipeline) != vk::Result::eSuccess)
 			R.frag_pipeline = nullptr;
+		if (R.frag_pipeline) { // (12-07m) sin recorte en Z
+			vk::PipelineRasterizationDepthClipStateCreateInfoEXT sin_clip {};
+			sin_clip.depthClipEnable = VK_FALSE;
+			rasterization.pNext      = &sin_clip;
+			if (g.device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &R.frag_pipeline_nc) != vk::Result::eSuccess) R.frag_pipeline_nc = nullptr;
+			rasterization.pNext = nullptr;
+		}
 	}
 	if (vs) g.device.destroyShaderModule(vs, nullptr);
 	if (fs) g.device.destroyShaderModule(fs, nullptr);
 	if (!R.frag_pipeline) return;
 	auto& V = RnSombras::g_vk;
 	V.layout_frag.store(reinterpret_cast<uint64_t>(static_cast<VkPipelineLayout>(R.frag_layout)), std::memory_order_relaxed);
+	V.pipeline_frag_nc.store(reinterpret_cast<uint64_t>(static_cast<VkPipeline>(R.frag_pipeline_nc)), std::memory_order_relaxed);
 	V.pipeline_frag.store(reinterpret_cast<uint64_t>(static_cast<VkPipeline>(R.frag_pipeline)), std::memory_order_release);
 }
 
@@ -2117,6 +2146,8 @@ bool RnsInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
 	V.pipeline.store(reinterpret_cast<uint64_t>(static_cast<VkPipeline>(g_ds_nat.draw_pipeline)), std::memory_order_relaxed);
 	V.layout.store(reinterpret_cast<uint64_t>(static_cast<VkPipelineLayout>(g_ds_nat.draw_layout)), std::memory_order_relaxed);
 	V.pipeline_inst.store(reinterpret_cast<uint64_t>(static_cast<VkPipeline>(g_ds_nat.draw_pipeline_inst)), std::memory_order_relaxed);
+	V.pipeline_nc.store(reinterpret_cast<uint64_t>(static_cast<VkPipeline>(g_ds_nat.draw_pipeline_nc)), std::memory_order_relaxed);
+	V.pipeline_inst_nc.store(reinterpret_cast<uint64_t>(static_cast<VkPipeline>(g_ds_nat.draw_pipeline_inst_nc)), std::memory_order_relaxed);
 	for (uint32_t c = 0; c < 4; ++c)
 		V.a_view[c].store(reinterpret_cast<uint64_t>(static_cast<VkImageView>(R.a[c].view)), std::memory_order_relaxed);
 	V.ancho.store(extent.width, std::memory_order_relaxed);
@@ -2254,9 +2285,10 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			cand(R.px_geom[c], "geometria (nativo mas cerca por mas que el sesgo: otra malla/LOD/fundido/cara)");
 			cand(R.px_sesgo[c], "sesgo/rasterizado (nativo mas cerca por <= cota de sesgo)");
 			cand(cob, "cobertura que falta (draws que la lista no lleva)");
-			std::printf("[rn-sombras-clip] cascada %u: draws emulados %llu, sin recorte Z %llu, sin recorte %llu, cambios de sesgo entre draws %llu\n", c,
+			std::printf("[rn-sombras-clip] cascada %u: draws emulados %llu, sin recorte Z %llu, sin recorte %llu, cambios de sesgo entre draws %llu, listas nativas sin recorte Z (=ZCLIP) %llu, draws con el sesgo activado/quitado por su modo (=SESGO_DRAW) %llu, sin valores heredados %llu\n", c,
 			            static_cast<unsigned long long>(RnSombras::g_diag_draws[c].load()), static_cast<unsigned long long>(RnSombras::g_diag_sin_zclip[c].load()),
-			            static_cast<unsigned long long>(RnSombras::g_diag_sin_clip[c].load()), static_cast<unsigned long long>(RnSombras::g_diag_bias_cambios[c].load()));
+			            static_cast<unsigned long long>(RnSombras::g_diag_sin_clip[c].load()), static_cast<unsigned long long>(RnSombras::g_diag_bias_cambios[c].load()), static_cast<unsigned long long>(RnSombras::g_listas_sin_zclip[c].load()),
+			            static_cast<unsigned long long>(RnSombras::g_sesgo_modo[c].load()), static_cast<unsigned long long>(RnSombras::g_sesgo_sin_valores[c].load()));
 			std::printf("[rn-sombras-estado] cascada %u: validada %s%s | ERROR px: sesgo %llu (en %llu comparaciones), geometria %llu (en %llu) | "
 			            "cobertura que falta %llu px | sin_malla %llu | draws sin modo propio %llu, sin sesgo propio %llu (=RAS_DRAW: listas con la base "
 			            "heredada %llu, sin ella %llu; base distinta de la del ultimo draw en %llu listas, en el sesgo %llu) | filas de objetos: al cerrar (=RELEER) iguales %llu cambiadas %llu ilegibles/redescrito distinto %llu, con el PS cambiado %llu, t3 cambiado %llu; al ejecutar el "

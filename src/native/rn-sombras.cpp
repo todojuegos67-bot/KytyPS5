@@ -933,10 +933,13 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			g_ras_heredado_no.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
-	const auto pipe   = static_cast<VkPipeline>(reinterpret_cast<void*>(g_vk.pipeline.load(std::memory_order_acquire)));
-	const auto pipe_i = static_cast<VkPipeline>(reinterpret_cast<void*>(g_vk.pipeline_inst.load(std::memory_order_acquire)));
+	// (12-07m) Sin recorte en Z si el emulador no recorta (ZCLIP desactivado en los draws de la cascada): variantes _nc.
+	const bool sin_zclip = ZclipOn() && d.zclip == 0;
+	if (sin_zclip) g_listas_sin_zclip[c].fetch_add(1, std::memory_order_relaxed);
+	const auto pipe   = static_cast<VkPipeline>(reinterpret_cast<void*>((sin_zclip ? g_vk.pipeline_nc : g_vk.pipeline).load(std::memory_order_acquire)));
+	const auto pipe_i = static_cast<VkPipeline>(reinterpret_cast<void*>((sin_zclip ? g_vk.pipeline_inst_nc : g_vk.pipeline_inst).load(std::memory_order_acquire)));
 	const auto layout = static_cast<VkPipelineLayout>(reinterpret_cast<void*>(g_vk.layout.load(std::memory_order_acquire)));
-	const auto pipe_f = static_cast<VkPipeline>(reinterpret_cast<void*>(g_vk.pipeline_frag.load(std::memory_order_acquire)));
+	const auto pipe_f = static_cast<VkPipeline>(reinterpret_cast<void*>((sin_zclip ? g_vk.pipeline_frag_nc : g_vk.pipeline_frag).load(std::memory_order_acquire)));
 	const auto lay_f  = static_cast<VkPipelineLayout>(reinterpret_cast<void*>(g_vk.layout_frag.load(std::memory_order_acquire)));
 	const uint32_t ancho = g_vk.ancho.load(std::memory_order_relaxed), alto = g_vk.alto.load(std::memory_order_relaxed);
 	// Sustituir solo si el tramo es entero nuestro: empieza tras lo ultimo que la lista no reproduce (la copia de la
@@ -1201,6 +1204,16 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 				} else {
 					x.bc = x.bcl = x.bs = 0;
 				}
+			} else if (SesgoDrawOn()) {
+				// (12-07m, KYTY_RN_SOMBRAS_SESGO_DRAW) PA_SU_SC_MODE_CNTL propio sin PA_SU_POLY_OFFSET_* propios: el emulador
+				// (renderDraw.cpp: use_front/use_back de ESTE modo) activa o no el sesgo con los bits 11/12 de este modo y los
+				// valores heredados de POLY_OFFSET. Antes se ignoraban esos bits (se quedaba el activado de la base).
+				const bool uf = (m >> 11u & 1u) != 0 && !cf, ub = (m >> 12u & 1u) != 0 && !cbk;
+				const uint32_t be = uf || ub ? 1u : 0u;
+				if (be != x.be) g_sesgo_modo[c].fetch_add(1, std::memory_order_relaxed);
+				if (be != 0 && d.bias_enable == 0) g_sesgo_sin_valores[c].fetch_add(1, std::memory_order_relaxed); // (la base no trae valores)
+				x.be = be;
+				if (be == 0) x.bc = x.bcl = x.bs = 0;
 			}
 		}
 		return x;
