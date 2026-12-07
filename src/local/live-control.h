@@ -610,7 +610,7 @@ inline void Flip() {
 		                                     C::GraphicsPipelineUs, C::GraphicsPipelines, C::FlipSlotWaitUs,
 		                                     C::TableDraws, C::TableStores, C::TableStoreVariant, C::TableStoreTargets,
 		                                     C::TableRefusedSets, C::TableNoSet, C::TableDrawNative, C::TableEvaluations,
-		                                     C::TableStoreDeferred};
+		                                     C::TableStoreDeferred, C::XprStoreUs, C::XprPipelineUs, C::TableStoreUs};
 		static constexpr const char* waits[] = {"gpu_wait", "readback_wait", "download_wait", "compile", "record_wait"};
 		static std::chrono::steady_clock::time_point     last {};
 		static uint64_t                                  last_tsc = 0;
@@ -704,6 +704,40 @@ inline void Flip() {
 				std::fflush(stdout);
 				second       = {};
 				second.start = now;
+			}
+		}
+		// (giro) Cada 5 s, la media por fotograma de lo que el render hace con contenido nuevo: la base con la que
+		// comparar las lineas SLOW Frame al girar la camara. Solo lee contadores ya existentes (coste ~0).
+		{
+			static constexpr std::array giro {C::XprMissUnseen, C::XprStores, C::XprStorePending, C::XprStoreUs, C::XprPipelineUs,
+			                                  C::TableStoreVariant, C::TableStores, C::TableStoreUs, C::AsyncPipelines,
+			                                  C::RegionSyncs, C::RegionSyncUs, C::BufferSyncUs, C::DrawUs, C::TableDraws,
+			                                  C::TranslateUs, C::GraphicsPipelineUs, C::TextureUnmapUs};
+			static std::array<uint64_t, giro.size()> giro_last {};
+			static std::chrono::steady_clock::time_point giro_start {};
+			static uint32_t giro_frames = 0, giro_slow = 0;
+			static double   giro_ms = 0;
+			if (giro_start == std::chrono::steady_clock::time_point {}) {
+				giro_start = now;
+				for (size_t i = 0; i < giro.size(); ++i) giro_last[i] = LiveCounters::Value(giro[i]);
+			} else {
+				giro_frames++;
+				giro_ms += ms;
+				if (ms > 25.0) giro_slow++;
+				if (now - giro_start >= std::chrono::seconds(5)) {
+					const double n = static_cast<double>(giro_frames);
+					std::printf("[giro5s] %u fotogramas, media %.1f ms, %u de mas de 25 ms | media por fotograma:", giro_frames,
+					            giro_ms / n, giro_slow);
+					for (size_t i = 0; i < giro.size(); ++i) {
+						const uint64_t v = LiveCounters::Value(giro[i]);
+						std::printf(" %s=%.1f", LiveCounters::Names[giro[i]], static_cast<double>(v - giro_last[i]) / n);
+						giro_last[i] = v;
+					}
+					std::printf("\n");
+					giro_start  = now;
+					giro_frames = giro_slow = 0;
+					giro_ms     = 0;
+				}
 			}
 		}
 		if (last != std::chrono::steady_clock::time_point {} && ms > 25.0) PicosZona::NoteSlow(ms); // (picos-zona)

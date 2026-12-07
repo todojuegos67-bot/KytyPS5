@@ -2027,6 +2027,7 @@ void RenderExecutor::NativeXprStore(CommandBuffer& buffer, const DrawRenderState
                                     const RenderState& rendering,
                                     std::span<PreparedBindings* const> stages, const DrawEmitInfo& emit) {
 	LiveCounters::Add(LiveCounters::XprStores);
+	LiveCounters::ScopedUs giro_store_us(LiveCounters::XprStoreUs); // (giro) medida barata
 	auto&      cache   = NativeXprState();
 	const bool runtime = cache.logging;
 	// What the programs are (stage layout, DMA/GDS, written resources) never changes for
@@ -2124,13 +2125,14 @@ void RenderExecutor::NativeXprStore(CommandBuffer& buffer, const DrawRenderState
 	}
 	const auto colors    = std::span {state.color_info, state.color_count};
 	const auto* pixel    = state.ps_active ? &state.ps_input_info : nullptr;
-	auto* const variant  = kyty_local_async_xpr_pipelines_mode.load(std::memory_order_relaxed) != 0
+	auto* const variant  = [&] { LiveCounters::ScopedUs giro_pipe_us(LiveCounters::XprPipelineUs); return
+	                       kyty_local_async_xpr_pipelines_mode.load(std::memory_order_relaxed) != 0
 	                          ? pipelines.TryCreateGraphicsPipeline(colors, state.depth_info, state.vs_input_info,
 	                                                                buffer, pixel, topology, primitive_restart_enable,
 	                                                                state.programs.vertex, state.programs.pixel, true)
 	                          : &pipelines.CreateGraphicsPipeline(colors, state.depth_info, state.vs_input_info,
 	                                                              buffer, pixel, topology, primitive_restart_enable,
-	                                                              state.programs.vertex, state.programs.pixel, true);
+	                                                              state.programs.vertex, state.programs.pixel, true); }();
 	if (variant == nullptr) {
 		LiveCounters::Add(LiveCounters::XprStorePending);
 		return;

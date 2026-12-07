@@ -4320,6 +4320,7 @@ void RenderExecutor::TablePack(TablePair& pair, const std::array<TableFlatStage,
 // compiled by a worker, and the draw state.
 void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& state, vk::PrimitiveTopology topology,
                                 bool primitive_restart_enable, const RenderState& rendering, bool storable) {
+	LiveCounters::ScopedUs giro_table_us(LiveCounters::TableStoreUs); // (giro) medida barata
 	auto&       table = *m_table_xpr;
 	auto* const pair  = std::exchange(table.store, nullptr);
 	// (KYTY_STORE_SIN_DRAW) Every normal-path draw leaves its seed (once a pair state): a later store of the same
