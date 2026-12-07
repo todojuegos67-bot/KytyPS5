@@ -454,6 +454,37 @@ public:
 	}
 	// (veto-carga, KYTY_VETO_CARGA; region lock held) Every refusal of the region lifted (as at start: SetNoWatch may take
 	// the pages again; a later uncovered GPU read refuses them again). Returns how many pages were refused.
+	// (veto-caduca, KYTY_VETO_CADUCA) Pages of the range a GPU-side query looked at (MemoryTracker::HotLazy's call sites:
+	// CpuModificationEpoch, IsRegionCpuModified, ForEachUploadRange). Lock-free bits, set only with the switch on.
+	void MarkVetoUsed(uint64_t offset, uint64_t bytes) noexcept {
+		size_t first = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		size_t last  = bytes == 0 ? TRACKER_REGION_PAGES : static_cast<size_t>((offset + bytes + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE);
+		if (last > TRACKER_REGION_PAGES) last = TRACKER_REGION_PAGES;
+		for (size_t p = first; p < last;) {
+			const size_t w = p / 64, lo = p % 64, hi = std::min<size_t>(64, lo + (last - p));
+			const uint64_t mask = (hi - lo == 64 ? ~uint64_t {0} : ((uint64_t {1} << (hi - lo)) - 1)) << lo;
+			if ((m_vused[w].load(std::memory_order_relaxed) & mask) != mask) m_vused[w].fetch_or(mask, std::memory_order_relaxed);
+			p += hi - lo;
+		}
+	}
+	// (veto-caduca; region lock held) Lift the refusals of pages no GPU-side query looked at in the last TWO windows
+	// (a page still read keeps its veto: the region sync's epoch, which does not see no-watch writes, stays exact for it).
+	size_t ForgetUnusedBlocks() {
+		size_t n = 0;
+		for (size_t w = 0; w < TRACKER_REGION_PAGES / 64; ++w) {
+			const uint64_t used = m_vused[w].exchange(0, std::memory_order_relaxed);
+			const uint64_t keep = used | m_vused_prev[w];
+			m_vused_prev[w]     = used;
+			for (size_t b = 0; b < 64; ++b) {
+				const size_t p = w * 64 + b;
+				if (((keep >> b) & 1u) == 0 && m_nosplit.Get(p)) {
+					m_nosplit.Unset(p);
+					++n;
+				}
+			}
+		}
+		return n;
+	}
 	size_t ForgetBlocks() {
 		const size_t n = m_nosplit.Count();
 		if (n != 0) m_nosplit.Clear();
@@ -1088,6 +1119,8 @@ private:
 	std::atomic<bool>     m_has_nowatch {false}; // (policy1: some bit of m_nowatch was set at some time)
 	RegionBits            m_nowatch;             // (policy1: SetNoWatch; all clear without the policy)
 	RegionBits            m_nosplit;             // (policy1: ClearNoWatch with `block`)
+	std::atomic<uint64_t> m_vused[TRACKER_REGION_PAGES / 64] {}; // (veto-caduca) used in this window
+	uint64_t              m_vused_prev[TRACKER_REGION_PAGES / 64] {}; // (veto-caduca) used in the last one
 	std::atomic<bool>     m_has_native {false};  // (nativo2: some bit of m_native was set at some time)
 	RegionBits            m_native;              // (nativo2: KeepNative; a subset of m_nowatch)
 	std::atomic<bool>     m_volatile_clean {false}; // (VolatileCleanHint)

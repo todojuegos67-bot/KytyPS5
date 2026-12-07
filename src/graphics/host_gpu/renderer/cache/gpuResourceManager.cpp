@@ -865,7 +865,7 @@ void GpuResourceManager::SweepCpuWrites(SweepReason reason) {
 				const uint64_t now_ms = ::VetoCaduca::AhoraMs();
 				if (::VetoCaduca::Toca(now_ms)) {
 					const auto     t0    = std::chrono::steady_clock::now();
-					const uint64_t pages = m_buffer_cache.PolicyForgetBlocks();
+					const uint64_t pages = m_buffer_cache.PolicyForgetUnusedBlocks(); // (solo las no usadas en 2 ventanas)
 					::VetoCaduca::Informe(now_ms, pages, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 				}
 			}

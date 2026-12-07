@@ -4,6 +4,7 @@
 #include "local/faltas-reciclado.h" // (faltas3)
 #include "local/veto-origen.h"      // (veto-origen)
 #include "local/veto-preciso.h"     // (veto-preciso)
+#include "local/veto-caduca.h"      // (veto-caduca)
 #include "common/assert.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
@@ -333,6 +334,21 @@ public:
 			manager->CountPolicy(refused, nowatch);
 		}
 	}
+	// (veto-caduca) Refusals of pages no GPU-side query used in two windows lifted (RegionManager::ForgetUnusedBlocks).
+	uint64_t ForgetUnusedBlocks() {
+		std::vector<RegionManager*> managers;
+		{
+			std::lock_guard guard(m_region_mutex);
+			for (const auto& region: m_region_storage)
+				if (region->HasNoWatch()) managers.push_back(region.get());
+		}
+		uint64_t pages = 0;
+		for (auto* manager: managers) {
+			std::scoped_lock lock(manager->lock);
+			pages += manager->ForgetUnusedBlocks();
+		}
+		return pages;
+	}
 	// (veto-carga) Every region's refusals lifted (RegionManager::ForgetBlocks); returns how many pages were refused.
 	uint64_t ForgetAllBlocks() {
 		std::vector<RegionManager*> managers;
@@ -377,6 +393,7 @@ public:
 	// (PROT-MENOS7) With V7: only when [offset, offset + bytes) of the region holds a clean hot page, and on every thread
 	// (never inside an upload callback: its region locks are held).
 	static void HotLazy(RegionManager* manager, uint64_t offset = 0, uint64_t bytes = TRACKER_REGION_SIZE) noexcept {
+		if (::VetoCaduca::On()) manager->MarkVetoUsed(offset, bytes); // (veto-caduca)
 		if (!ProtMenos::LazyOn() || s_upload_owner != nullptr) return; // (prot-caliente2: every thread, never in an upload callback)
 		manager->HotLazy(ProtMenos::g_submit_gen.load(std::memory_order_acquire), offset, bytes);
 	}

@@ -10,6 +10,13 @@
 // vetos (ForgetAllBlocks). Correcto: es el estado del arranque. La pagina sigue vigilada hasta que la CPU la escribe; entonces
 // queda sin vigilancia (un fallo); si una lectura de la GPU sin gancho la vuelve a usar, ClearNoWatch la vigila, la marca
 // escrita por la CPU (se sube entera) y la veta otra vez. Lo que la GPU sigue leyendo se re-veta solo; lo muerto se libera.
+// CORREGIDO (log 20261207-101554-624, fallos graficos sueltos): soltar TODOS los vetos era incorrecto. La sincronia de
+// region de los buffers no-BDA (bufferCache.cpp SynchronizeBuffersInRange: m_memory_tracker.CpuModificationEpoch directo,
+// sin PolicyBeforeUse; stamp->epoch == epoch -> continue) no ve las escrituras de una pagina sin vigilancia: una pagina
+// que la GPU sigue leyendo, sin veto, pasa a sin vigilancia en la primera escritura (SetNoWatch, un solo salto de epoca)
+// y las siguientes escrituras no se suben -> datos viejos. Ahora solo caducan los vetos de paginas que NINGUNA consulta
+// del lado de la GPU (CpuModificationEpoch, IsRegionCpuModified, ForEachUploadRange: los sitios de HotLazy) miro en las
+// dos ultimas ventanas (RegionManager::MarkVetoUsed / ForgetUnusedBlocks). Una pagina en uso conserva su veto.
 // Linea "[veto-caduca]" en cada caducidad: vetos vivos soltados, caducados/s, ms.
 #include <atomic>
 #include <chrono>
@@ -33,7 +40,7 @@ inline bool On() noexcept {
 		const char* v = std::getenv("KYTY_VETO_CADUCA");
 		const bool  r = v != nullptr && v[0] == '1';
 		std::printf("[veto-caduca] KYTY_VETO_CADUCA=%d: %s (cada %llu s)\n", r ? 1 : 0,
-		            r ? "ACTIVO: los vetos de no-vigilancia caducan y vuelven al estado del arranque" : "apagado (como antes)",
+		            r ? "ACTIVO: caducan los vetos de paginas que la GPU no consulta en 2 ventanas" : "apagado (como antes)",
 		            static_cast<unsigned long long>(PeriodoMs() / 1000u));
 		return r;
 	}();
