@@ -48,10 +48,18 @@ inline uint64_t g_hot[256] {};
 inline void Heat(uint64_t granule) noexcept { g_hot[(granule ^ (granule >> 8u)) & 255u] = granule + 1; }
 [[nodiscard]] inline bool Hot(uint64_t granule) noexcept { return g_hot[(granule ^ (granule >> 8u)) & 255u] == granule + 1; }
 
-// Pedido de envio (hilo de render); envios de este fotograma.
-inline bool     g_want       = false;
-inline uint32_t g_this_frame = 0;
-inline void     OnFrame() noexcept { g_this_frame = 0; }
+// Pedido de envio y envios HECHOS en este fotograma. Log 20261207-214547-080 (f5ae53d): 48 envios en los primeros 5 s
+// y despues 0 con 10-22 mil "sin hacer por el tope": el reinicio solo estaba en FlipPreparation, que en partida no llega
+// (el juego hace submit+flip en la DCB; ver tej.h / live-census.h), asi que g_this_frame se quedaba en 24 para siempre.
+// Ahora se reinicia en FrameBoundary (cada fotograma traducido) y en FlipPreparation; atomicos por si lo tocan hilos
+// distintos. Las peticiones que llegan con otra ya pendiente se agrupan (un solo envio por punto de envio).
+inline std::atomic<bool>     g_want {false};
+inline std::atomic<uint32_t> g_this_frame {0};
+inline std::atomic<uint64_t> g_frame_epoch {0};
+inline void                  OnFrame() noexcept {
+	g_this_frame.store(0, std::memory_order_relaxed);
+	g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
+}
 
 // Ticks enviados por adelantado (los ultimos 32), para reconocer una lectura que gracias a ellos fue a la cola rapida.
 inline uint64_t g_ticks[32] {};
@@ -68,7 +76,12 @@ inline void (*g_stamp)(void*) = nullptr;
 inline void* g_stamp_ctx      = nullptr;
 
 // Contadores para la linea de 5 s.
-inline std::atomic<uint64_t> g_envios {0}, g_tope {0}, g_rapidas {0}, g_rapidas_ns {0}, g_lentas {0}, g_lentas_ns {0};
+inline std::atomic<uint64_t> g_envios {0}, g_tope {0}, g_agrupadas {0}, g_frames {0}, g_rapidas {0}, g_rapidas_ns {0}, g_lentas {0}, g_lentas_ns {0};
+
+// Escritura en un granulo caliente (NoteGpuWrite): pide envio; si ya habia uno pendiente, se agrupa con el.
+inline void Want() noexcept {
+	if (g_want.exchange(true, std::memory_order_acq_rel)) g_agrupadas.fetch_add(1, std::memory_order_relaxed);
+}
 
 // Hilo del juego, tras la copia de una lectura: rapida gracias a un envio anticipado, o detras de la cola grafica.
 inline void NoteWait(bool early, bool graphics, uint64_t ns) noexcept {
@@ -88,10 +101,12 @@ inline void NoteWait(bool early, bool graphics, uint64_t ns) noexcept {
 	}
 	if (now - prev < 5000 || !last.compare_exchange_strong(prev, now)) return;
 	const uint64_t e = g_envios.exchange(0), t = g_tope.exchange(0), r = g_rapidas.exchange(0), rn = g_rapidas_ns.exchange(0),
-	               l = g_lentas.exchange(0), ln = g_lentas_ns.exchange(0);
-	std::printf("[cull-flush] 5 s: envios anticipados %llu (%.1f/s; sin hacer por el tope de %u/fotograma %llu) | lecturas a la cola "
+	               l = g_lentas.exchange(0), ln = g_lentas_ns.exchange(0),
+	               a = g_agrupadas.exchange(0), f = g_frame_epoch.load(std::memory_order_relaxed), fp = g_frames.exchange(f);
+	std::printf("[cull-flush] 5 s: envios anticipados %llu (%.1f/s; sin hacer por el tope de %u/fotograma %llu; peticiones agrupadas %llu; reinicios del tope %llu) | lecturas a la cola "
 	            "rapida gracias a ellos %llu, espera media %.3f ms | aun detras de la cola grafica %llu, espera media %.3f ms\n",
 	            static_cast<unsigned long long>(e), static_cast<double>(e) / 5.0, MaxPerFrame(), static_cast<unsigned long long>(t),
+	            static_cast<unsigned long long>(a), static_cast<unsigned long long>(f - fp),
 	            static_cast<unsigned long long>(r), r != 0 ? static_cast<double>(rn) / static_cast<double>(r) / 1e6 : 0.0,
 	            static_cast<unsigned long long>(l), l != 0 ? static_cast<double>(ln) / static_cast<double>(l) / 1e6 : 0.0);
 	std::fflush(stdout);

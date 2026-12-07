@@ -307,16 +307,17 @@ void CommandScheduler::DeferrableFlush() {
 // read of those pages waits on the transfer queue for that tick alone. Between commands, never in a recorder; at most
 // KYTY_CULL_FLUSH_MAX a frame.
 bool CommandScheduler::CullFlushNow() {
-	if (!CullFlush::g_want || t_recorder != nullptr || m_command.IsInvalid()) return false;
-	CullFlush::g_want = false;
-	if (CullFlush::g_this_frame >= CullFlush::MaxPerFrame()) {
+	if (!CullFlush::g_want.load(std::memory_order_relaxed) || t_recorder != nullptr || m_command.IsInvalid()) return false;
+	// Every request noted until here goes in this one submission (grouped); a refused one is not counted as spent.
+	CullFlush::g_want.store(false, std::memory_order_relaxed);
+	if (CullFlush::g_this_frame.load(std::memory_order_relaxed) >= CullFlush::MaxPerFrame()) {
 		CullFlush::g_tope.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}
-	++CullFlush::g_this_frame;
 	if (CullFlush::g_stamp != nullptr) CullFlush::g_stamp(CullFlush::g_stamp_ctx);
 	const uint64_t tick = CurrentTick();
 	Flush();
+	CullFlush::g_this_frame.fetch_add(1, std::memory_order_relaxed); // (only submissions actually made)
 	CullFlush::NoteTick(tick);
 	CullFlush::g_envios.fetch_add(1, std::memory_order_relaxed);
 	return true;
@@ -897,7 +898,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	m_recorded_dispatches = 0;
 	m_recorded_draws      = 0;
 	m_flush_deferred      = false;
-	CullFlush::g_want     = false; // (cull-flush: the writer went with this one)
+	CullFlush::g_want.store(false, std::memory_order_relaxed); // (cull-flush: the writer went with this one)
 	return tick;
 }
 

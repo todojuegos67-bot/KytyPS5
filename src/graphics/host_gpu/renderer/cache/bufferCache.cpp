@@ -667,7 +667,7 @@ void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t caller) {
 			if (CullFlush::Hot(g)) {
 				CullFlush::g_stamp_ctx = this;
 				CullFlush::g_stamp     = [](void* self) { static_cast<BufferCache*>(self)->StampGpuWrites(); };
-				CullFlush::g_want      = true;
+				CullFlush::Want();
 				break;
 			}
 	m_gpu_writes.push_back({vaddr, vaddr + size, big, SyncStats::Enabled() ? SyncStats::g_shader : 0, caller});

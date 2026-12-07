@@ -2266,6 +2266,7 @@ bool GuestGpu::Process(Submission& submission) {
 		if (DsCensoDcb::On()) DsCensoDcb::OnFrameBoundary(); // (w7: [censo-dcb] cada 5 s)
 		Envio1::NoteFrame(); // (envio1, KYTY_ENVIO1=1)
 		CensoPm4::OnFrame(); // (w18)
+		CullFlush::OnFrame(); // (cull-flush: the per-frame cap restarts here; FlipPreparation never comes in a game session)
 		if (const double frames = Envio2::NoteFrame(); frames > 0) Envio3::Print(frames); // (envio2/envio3)
 		return true;
 	}
