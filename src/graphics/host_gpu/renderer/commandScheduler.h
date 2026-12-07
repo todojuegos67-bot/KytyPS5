@@ -44,6 +44,8 @@ public:
 	uint64_t       Submit(SubmitInfo submit = {});
 	// (cull-envio) DeferrableFlush dejaria ahora el buffer abierto (solo para contar).
 	[[nodiscard]] bool DeferWouldHold();
+	// (cull-flush) Submits the open buffer if a write asked for it (true).
+	bool CullFlushNow();
 	// KYTY_ASYNC_COMPUTE (lane-sync.h): the queue the open command buffer is submitted on (0 graphics, 1 compute); a
 	// change submits the open buffer first. Lane 1 needs GraphicContext::compute_queue; without it every lane is 0.
 	void           SetLane(int lane);

@@ -102,6 +102,7 @@
 #include "p7-compat.h" // (p7, KYTY_P7)
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
 #include "local/cull-bits.h" // (cull-envio: KYTY_CULL_ENVIO)
+#include "local/cull-flush.h" // (cull-flush: KYTY_CULL_FLUSH)
 #include "local/parpadeo8.h" // (parpadeo8, w21: el tick del ultimo cull para 0xa1f290)
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2 v13: g_guest_consumed)
 #include "local/censo-coh.h"     // (censo-coh: fotogramas traducidos)
@@ -2730,6 +2731,7 @@ bool GuestGpu::Process(Submission& submission) {
 		}
 		case SubmissionType::FlipPreparation:
 			m_renderer.GetGpuResources().EndSubmission();
+			CullFlush::OnFrame(); // (cull-flush: KYTY_CULL_FLUSH_MAX per frame)
 			if (AntiLag::OwnLowLatencyOn()) { // KYTY_LOWLAT: this frame's last host GPU tick (local/anti-lag.h)
 				auto& master = m_renderer.GetCommandScheduler().GetMasterSemaphore();
 				AntiLag::OnFrameSubmitted(static_cast<VkDevice>(m_renderer.GetGraphics().device),

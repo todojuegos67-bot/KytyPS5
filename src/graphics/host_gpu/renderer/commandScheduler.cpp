@@ -22,6 +22,7 @@
 #include "local/f0-measure.h" // (f0: KYTY_F0)
 #include "local/gpu-tiempo.h" // (gpu-tiempo: KYTY_TECHO=1)
 #include "local/cola1.h"      // (cola1, KYTY_COLA1=1)
+#include "local/cull-flush.h" // (cull-flush, KYTY_CULL_FLUSH)
 #include "local/rascar1.h" // (rascar1: KYTY_TIMELINE_RALO)
 
 #include <algorithm>
@@ -215,6 +216,7 @@ void CommandScheduler::CompleteDispatch() {
 	// against how early the queue receives work. Dispatches inside a batch keep
 	// the same chain barriers at any size. (A recorder's buffers are submitted later, whole.)
 	if (t_recorder != nullptr) return;
+	if (CullFlushNow()) return; // (cull-flush)
 	if (FlushedDeferred(4)) return;
 	const auto batch = std::clamp(kyty_local_dispatch_batch.load(std::memory_order_relaxed), 1u, 65536u);
 	if (++m_recorded_dispatches < batch) {
@@ -242,6 +244,7 @@ void CommandScheduler::CompleteDispatch() {
 // next frame, where the next frame's culling readbacks waited for it.
 void CommandScheduler::CompleteDraws(uint32_t draws) {
 	SombrasCascadas::OnDraws(draws); // (sombras-lejanas: the draws of the cascade in progress; off: one load)
+	if (t_recorder == nullptr && CullFlushNow()) return; // (cull-flush)
 	if (t_recorder == nullptr && FlushedDeferred(draws)) return;
 	const auto batch = kyty_local_draw_batch.load(std::memory_order_relaxed);
 	if (t_recorder != nullptr || batch == 0 || (m_recorded_draws += draws) < batch) {
@@ -288,6 +291,7 @@ bool CommandScheduler::GpuBusy() {
 // (Ended as a submission ends it: the render pass and a compute chain's pending barrier, so the commands after it are
 // recorded as they would be into the next buffer.)
 void CommandScheduler::DeferrableFlush() {
+	if (CullFlushNow()) return; // (cull-flush: a writer of the culling bits' pages goes now, not held open)
 	if (const auto backlog = kyty_local_flush_defer.load(std::memory_order_relaxed);
 	    backlog != 0 && t_recorder == nullptr && !m_command.IsInvalid() && BacklogAtLeast(backlog)) {
 		m_command.EndRendering();
@@ -296,6 +300,26 @@ void CommandScheduler::DeferrableFlush() {
 		return;
 	}
 	Flush();
+}
+
+// (cull-flush, KYTY_CULL_FLUSH; local/cull-flush.h) A GPU write into a granule of pages a culling-bits readback found
+// behind the graphics queue asked for a submission: the open buffer goes now, its noted writes dated in its tick, so a
+// read of those pages waits on the transfer queue for that tick alone. Between commands, never in a recorder; at most
+// KYTY_CULL_FLUSH_MAX a frame.
+bool CommandScheduler::CullFlushNow() {
+	if (!CullFlush::g_want || t_recorder != nullptr || m_command.IsInvalid()) return false;
+	CullFlush::g_want = false;
+	if (CullFlush::g_this_frame >= CullFlush::MaxPerFrame()) {
+		CullFlush::g_tope.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	++CullFlush::g_this_frame;
+	if (CullFlush::g_stamp != nullptr) CullFlush::g_stamp(CullFlush::g_stamp_ctx);
+	const uint64_t tick = CurrentTick();
+	Flush();
+	CullFlush::NoteTick(tick);
+	CullFlush::g_envios.fetch_add(1, std::memory_order_relaxed);
+	return true;
 }
 
 bool CommandScheduler::DeferWouldHold() {
@@ -873,6 +897,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	m_recorded_dispatches = 0;
 	m_recorded_draws      = 0;
 	m_flush_deferred      = false;
+	CullFlush::g_want     = false; // (cull-flush: the writer went with this one)
 	return tick;
 }
 

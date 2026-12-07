@@ -27,6 +27,7 @@
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
 #include "local/tirones-gpu.h" // (tirones-gpu)
 #include "local/cull-bits.h" // (cull-bits: KYTY_CULL_BITS / _AB)
+#include "local/cull-flush.h" // (cull-flush: KYTY_CULL_FLUSH)
 #include "local/trad2.h" // (trad2: KYTY_TRAD2)
 #include "local/live-control.h" // (trad2: LiveControl::g_flips, the [trad2] line's frames)
 #include "raiz-wb-guard.h" // (crash-ba2b1f: KYTY_RAIZ_WB_GUARD)
@@ -223,6 +224,7 @@ struct BufferCache::GuestReadback {
 	// on the graphics queue at `tick` into `verify`.
 	uint64_t queue_value = 0, producer_tick = 0;
 	bool inflight = false; // (cull-bits: the copy waits for a writer still running when it was asked for)
+	bool early    = false; // (cull-flush: on the transfer queue thanks to an early submission of its writer)
 	Buffer* verify = nullptr;
 	size_t slot = 0;
 	Buffer* download = nullptr;
@@ -486,6 +488,7 @@ std::shared_ptr<BufferCache::GuestReadback> BufferCache::BeginGuestReadback(
 	if (ReadbackQueueReady(runs, true, request->producer_tick, cull_bits, &request->inflight)) {
 		// Also after the slot's last graphics-queue copy (it is submitted: that path flushes).
 		request->producer_tick = std::max(request->producer_tick, m_download_ticks[slot]);
+		request->early = cull_bits && request->inflight && CullFlush::On() && CullFlush::EarlyTick(request->producer_tick);
 		thread_local std::vector<ReadbackQueue::Queue::Region> regions_home;
 		ScratchValue                                           regions_scratch(regions_home);
 		auto&                                                  regions = *regions_scratch;
@@ -521,6 +524,15 @@ std::shared_ptr<BufferCache::GuestReadback> BufferCache::BeginGuestReadback(
 		return request;
 	}
 	if (cull_bits && F0Measure::WaitsOn()) CullRazonNote(runs, address, size); // (cull-razon: measurement only)
+	// (cull-flush) Behind the graphics queue because a writer of the requested pages is in the open buffer: their
+	// granules turn hot, so the next write there sends its buffer at the next submission point (local/cull-flush.h).
+	if (cull_bits && CullFlush::On() && m_gpu_writes_on && m_gpu_writes_from != UINT64_MAX) {
+		const uint64_t page_begin = address & ~(TRACKER_PAGE_SIZE - 1);
+		const uint64_t page_end   = (address + size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+		const uint64_t completed  = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+		if (InflightWriteTick(page_begin, page_end, completed, true) >= m_scheduler.CurrentTick())
+			for (uint64_t g = page_begin >> GpuWriteGranuleBits; g <= (page_end - 1) >> GpuWriteGranuleBits; ++g) CullFlush::Heat(g);
+	}
 	// KYTY_ASYNC_COMPUTE: the copy goes on the lane that wrote the bytes last (a culling result: the compute lane,
 	// not behind the graphics work queued on the other one).
 	const int lane_before = m_scheduler.Lane();
@@ -648,6 +660,16 @@ void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t caller) {
 	for (size_t i = m_gpu_writes.size(), last = std::max(m_gpu_writes_stamped, i > 4 ? i - 4 : 0); i > last; --i)
 		if (m_gpu_writes[i - 1].begin == vaddr && m_gpu_writes[i - 1].end == vaddr + size) return;
 	const bool big = ((vaddr + size - 1) >> GpuWriteGranuleBits) - (vaddr >> GpuWriteGranuleBits) >= GpuWriteSpan;
+	// (cull-flush) A write into pages a culling-bits read found behind the graphics queue: its buffer goes at the next
+	// submission point (the scheduler dates the writes first, through StampGpuWrites).
+	if (!big && CullFlush::On() && m_gpu_writes_on && m_gpu_writes_from != UINT64_MAX)
+		for (auto g = vaddr >> GpuWriteGranuleBits; g <= (vaddr + size - 1) >> GpuWriteGranuleBits; ++g)
+			if (CullFlush::Hot(g)) {
+				CullFlush::g_stamp_ctx = this;
+				CullFlush::g_stamp     = [](void* self) { static_cast<BufferCache*>(self)->StampGpuWrites(); };
+				CullFlush::g_want      = true;
+				break;
+			}
 	m_gpu_writes.push_back({vaddr, vaddr + size, big, SyncStats::Enabled() ? SyncStats::g_shader : 0, caller});
 	if (big) {
 		m_gpu_big_writes.push_back(m_gpu_writes_base + m_gpu_writes.size() - 1);
@@ -659,24 +681,28 @@ void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t caller) {
 }
 
 
+// KYTY_READBACK_QUEUE. GPU thread, between commands: the writes noted so far get the open buffer's tick (also right
+// before cull-flush submits it: CommandScheduler::CullFlushNow).
+void BufferCache::StampGpuWrites() {
+	const uint64_t current = m_scheduler.CurrentTick();
+	if (m_gpu_writes_stamped < m_gpu_writes.size()) {
+		const auto end = m_gpu_writes_base + m_gpu_writes.size();
+		if (!m_gpu_write_stamps.empty() && m_gpu_write_stamps.back().second == current)
+			m_gpu_write_stamps.back().first = end;
+		else
+			m_gpu_write_stamps.emplace_back(end, current);
+		m_gpu_writes_stamped = m_gpu_writes.size();
+	}
+	if (m_gpu_writes_from == UINT64_MAX) m_gpu_writes_from = current;
+}
+
 // KYTY_READBACK_QUEUE. GPU thread: the latest tick of a possibly unfinished GPU write
 // overlapping [begin, end); 0 when there is none. Between commands (guest readbacks run there)
 // every noted write is recorded by now and gets its tick; inside a command an undated write
 // may still be recorded later, so it yields UINT64_MAX.
 uint64_t BufferCache::InflightWriteTick(uint64_t begin, uint64_t end, uint64_t completed,
                                         bool between_commands) {
-	if (between_commands) {
-		const uint64_t current = m_scheduler.CurrentTick();
-		if (m_gpu_writes_stamped < m_gpu_writes.size()) {
-			const auto end = m_gpu_writes_base + m_gpu_writes.size();
-			if (!m_gpu_write_stamps.empty() && m_gpu_write_stamps.back().second == current)
-				m_gpu_write_stamps.back().first = end;
-			else
-				m_gpu_write_stamps.emplace_back(end, current);
-			m_gpu_writes_stamped = m_gpu_writes.size();
-		}
-		if (m_gpu_writes_from == UINT64_MAX) m_gpu_writes_from = current;
-	}
+	if (between_commands) StampGpuWrites();
 	// Stamps never decrease: the completed writes are a prefix of the dated ones.
 	while (!m_gpu_write_stamps.empty() && m_gpu_write_stamps.front().second <= completed) {
 		m_gpu_writes_head = static_cast<size_t>(m_gpu_write_stamps.front().first - m_gpu_writes_base);
@@ -4050,6 +4076,11 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			// (cull-bits) The copy's wait and its path, for the [cull-bits] line (the settle of the XPR bits collects them).
 			const auto cb0 = CullBits::Measuring() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 			CopyGuestReadback(request);
+			if (CullBits::Measuring() && CullFlush::On())
+				CullFlush::NoteWait(request->early, request->queue_value == 0,
+				                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                                              std::chrono::steady_clock::now() - cb0)
+				                                              .count()));
 			if (CullBits::Measuring())
 				CullBits::NoteReadback(request->queue_value == 0 ? CullBits::PGraphics
 				                       : request->inflight      ? CullBits::PTransferInflight
