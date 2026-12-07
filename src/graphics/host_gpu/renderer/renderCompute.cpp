@@ -1030,6 +1030,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint64_t indirect_args) {
 	FrameCapture::Scope frame_capture("Dispatch", true);
 	EXIT_IF(buffer.IsInvalid());
+	std::optional<DispatchCamino::Muestra> dc_muestra; // (dispatch-camino v2: fases, 1 de cada 32)
+	if (Role() == 0 && Spec::Current() == nullptr) dc_muestra.emplace();
 	m_context.GetCommandScheduler().PopPendingOperations();
 	auto& ctx    = buffer.GetRegisters();
 	auto& sh_ctx = buffer.GetShaders();

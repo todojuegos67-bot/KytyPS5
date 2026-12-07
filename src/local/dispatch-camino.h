@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "native/rn/rn-fases.h"
 
 namespace DispatchCamino {
 
@@ -17,6 +18,49 @@ struct Motivo {
 };
 inline Motivo   g_m[kN];
 inline uint64_t g_tabla = 0, g_normal = 0, g_sin_motivo = 0, g_ultimo_ms = 0;
+
+// (dispatch-camino v2) Fases de TODOS los dispatches del ejecutor principal, 1 de cada 32 (RnFases, hueco 31, que los
+// pases capturados de render-nativo no usan): donde se van los us de cada dispatch por la tabla.
+constexpr uint32_t kHueco = RnFases::MaxPases; // (t_pase = hueco + 1 -> indice MaxPases - 1)
+inline uint32_t    g_contador = 0;
+struct Muestra {
+	bool activa = false;
+	Muestra() {
+		if (RnFases::t_pase != 0 || (++g_contador & 31u) != 0) return;
+		activa = true;
+		RnFases::Empezar(kHueco, __rdtsc());
+	}
+	~Muestra() {
+		if (!activa) return;
+		RnFases::Marca(RnFases::Resto); // (tras la ultima marca: emitir/fin de la tabla o el camino normal)
+		RnFases::g_n[kHueco - 1u].fetch_add(1, std::memory_order_relaxed);
+		if (RnFases::t_tabla) RnFases::g_tabla[kHueco - 1u].fetch_add(1, std::memory_order_relaxed);
+		RnFases::t_pase = 0;
+	}
+	Muestra(const Muestra&)            = delete;
+	Muestra& operator=(const Muestra&) = delete;
+};
+
+inline void InformeFases() {
+	static double tsc_us = [] {
+		const auto     t0 = std::chrono::steady_clock::now();
+		const uint64_t c0 = __rdtsc();
+		while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(10)) {}
+		return static_cast<double>(__rdtsc() - c0) / 10000.0;
+	}();
+	const uint32_t h = kHueco - 1u;
+	const uint64_t n = RnFases::g_n[h].exchange(0), t = RnFases::g_tabla[h].exchange(0);
+	if (n == 0) return;
+	double total = 0;
+	std::printf("[dispatch-fases] muestra 1/32: %llu dispatches (%.0f%% tabla), us/dispatch:", static_cast<unsigned long long>(n),
+	            100.0 * static_cast<double>(t) / static_cast<double>(n));
+	for (uint32_t f = RnFases::Prologo; f < RnFases::Fases; ++f) {
+		const double us = static_cast<double>(RnFases::g_ciclos[h][f].exchange(0)) / tsc_us / static_cast<double>(n);
+		total += us;
+		std::printf(" %s %.3f", RnFases::Nombres[f], us);
+	}
+	std::printf(" | total %.3f\n", total);
+}
 
 inline void Informe() {
 	const uint64_t ahora = static_cast<uint64_t>(
@@ -35,6 +79,7 @@ inline void Informe() {
 	for (int i = 0; i < 8 && orden[i].n != 0; ++i)
 		std::printf(" '%s'=%.0f/s", orden[i].que, static_cast<double>(orden[i].n) / s);
 	std::printf("\n");
+	InformeFases();
 	std::fflush(stdout);
 	for (auto& m: g_m) m.n = 0;
 	g_tabla = g_normal = g_sin_motivo = 0;
