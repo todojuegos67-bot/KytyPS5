@@ -11,6 +11,8 @@
 //    VirtualProtect (todos los hilos) y ms de liberaciones aplicadas por fallos/hilo del juego.
 // Coste: un contador relajado por cambio y una lectura de reloj por VirtualProtect (ya caro, ~20-50 us).
 
+#include "loader/demonsSoulsCbufGpu.h" // (PICOS) modo de KYTY_CBUF_GPU para la linea [picos]
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -64,7 +66,7 @@ inline void NoteFrame(double ms, std::chrono::steady_clock::time_point now) {
 	static uint64_t last_vp_ns = 0, last_fault_us = 0, win_vp_ns0 = 0, win_vp_calls0 = 0, win_fault0 = 0;
 	static uint64_t last_calls[OrigCount] {}, last_bytes[OrigCount] {};
 	static double   worst_ms = 0.0, worst_vp = 0.0, worst_fault = 0.0;
-	static uint32_t frames = 0;
+	static uint32_t frames = 0, over25 = 0, over33 = 0;
 	const uint64_t vp_ns = g_vp_ns.load(std::memory_order_relaxed), fault_us = g_fault_us.load(std::memory_order_relaxed);
 	if (start == std::chrono::steady_clock::time_point {}) {
 		start = now;
@@ -78,6 +80,8 @@ inline void NoteFrame(double ms, std::chrono::steady_clock::time_point now) {
 		return;
 	}
 	frames++;
+	if (ms > 25.0) over25++;
+	if (ms > 33.4) over33++;
 	if (ms > worst_ms) {
 		worst_ms    = ms;
 		worst_vp    = static_cast<double>(vp_ns - last_vp_ns) / 1e6;
@@ -88,6 +92,7 @@ inline void NoteFrame(double ms, std::chrono::steady_clock::time_point now) {
 	if (now - start < std::chrono::seconds(5)) return;
 	const double   secs     = std::chrono::duration<double>(now - start).count();
 	const uint64_t vp_calls = g_vp_calls.load(std::memory_order_relaxed);
+	const uint64_t subida0  = last_calls[OrigSubida];
 	std::printf("[prot-crece] %.1f s, %u fotogramas: paginas vigiladas escritura %lld (por 2+ objetos %lld) lectura %lld; registros vivos "
 	            "escritura %lld lectura %lld; reapply por origen (llamadas/s paginas/s):",
 	            secs, frames, static_cast<long long>(g_write_pages.load()), static_cast<long long>(g_overlap_pages.load()),
@@ -104,12 +109,24 @@ inline void NoteFrame(double ms, std::chrono::steady_clock::time_point now) {
 	            "fotograma %.1f ms (VirtualProtect %.2f ms, fallo/juego %.2f ms)\n",
 	            static_cast<double>(vp_calls - win_vp_calls0) / secs, static_cast<double>(vp_ns - win_vp_ns0) / 1e6 / secs,
 	            static_cast<double>(fault_us - win_fault0) / 1e3 / secs, worst_ms, worst_vp, worst_fault);
+	{ // (PICOS) resumen corto: antes (log 20261207-073919-713, sin aislar los CBuffer): VirtualProtect ~90K/s 500 ms/s, reapply
+	  // subida_epoca ~21K llamadas/s, liberaciones por fallo ~110 ms/s, picos >25 ms 0-16 por 5 s.
+		const double vps = static_cast<double>(vp_calls - win_vp_calls0) / secs;
+		std::printf("[picos] %.1f s (KYTY_CBUF_GPU=%d): protecciones VirtualProtect/s antes (log 073919) ~90000 -> ahora %.0f (%.0f ms/s, "
+		            "antes ~500); re-proteccion tras subir antes ~21000 llamadas/s -> ahora %.0f; liberaciones por fallo antes ~110 ms/s "
+		            "-> ahora %.1f; fotogramas %u, de mas de 25 ms %u, de mas de 33 ms %u, peor %.1f ms\n",
+		            secs, Loader::DemonsSoulsCbufGpu::g_mode.load(std::memory_order_relaxed), vps,
+		            static_cast<double>(vp_ns - win_vp_ns0) / 1e6 / secs,
+		            static_cast<double>(g_reapply_calls[OrigSubida].load(std::memory_order_relaxed) - subida0) / secs,
+		            static_cast<double>(fault_us - win_fault0) / 1e3 / secs, frames, over25, over33, worst_ms);
+	}
 	std::fflush(stdout);
 	start         = now;
 	win_vp_ns0    = vp_ns;
 	win_vp_calls0 = vp_calls;
 	win_fault0    = fault_us;
 	frames        = 0;
+	over25 = over33 = 0;
 	worst_ms = worst_vp = worst_fault = 0.0;
 }
 

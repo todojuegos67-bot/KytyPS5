@@ -19,6 +19,7 @@ constexpr uint64_t Site = 0x909509, Alloc = 0x7f9cf0, CpuCat = 0x2ea0d18, GpuCat
 constexpr uint64_t LeaCpu = 0x9094ea, LeaGpu = 0x9094fd, TestFlag1 = 0x9094e4;
 uint64_t base = 0, cave = 0;
 bool     written = false;
+int      mode    = 0;
 std::array<uint8_t, 5> original {}, installed {};
 
 bool Lea(const uint8_t* g, uint64_t at, uint64_t target) {
@@ -30,10 +31,17 @@ bool Lea(const uint8_t* g, uint64_t at, uint64_t target) {
 void Install(Program* program) {
 #if defined(__x86_64__) || defined(_M_X64)
 	const char* v = std::getenv("KYTY_CBUF_GPU");
-	const bool  on = v != nullptr && v[0] == '1';
-	std::printf("[cbuf-gpu] KYTY_CBUF_GPU=%d: %s\n", on ? 1 : 0,
-	            on ? "CBuffer escritos por la GPU (flag 4, sin datos) -> GPUMemory en paginas propias"
-	               : "apagado (como antes: en cpuheap)");
+	// (PICOS) =2: TODOS los CBuffer de categoria CPUMemory (los que la GPU lee o escribe: flag 0/4/0x10/0x14/0x100/0x200, con
+	// o sin datos) -> GPUMemory en paginas propias. Asi ninguna pagina del cpuheap con objetos de dibujo (FUN_00ab46f0
+	// escribe obj+0x174..0x193 cada fotograma en 0xab4857/0xab4893/0xab4939/0xab4a3a) contiene bytes que use la GPU, y
+	// esas paginas no se vigilan: se acaba el ciclo fallo -> liberar -> subir -> re-proteger de cada fotograma.
+	mode = v == nullptr ? 0 : (v[0] == '1' ? 1 : (v[0] == '2' ? 2 : 0));
+	const bool on = mode != 0;
+	std::printf("[cbuf-gpu] KYTY_CBUF_GPU=%d: %s\n", mode,
+	            mode == 2   ? "TODOS los CBuffer de CPUMemory (los que usa la GPU) -> GPUMemory en paginas propias (sin compartir pagina "
+	                          "con objetos de CPU)"
+	            : mode == 1 ? "CBuffer escritos por la GPU (flag 4, sin datos) -> GPUMemory en paginas propias"
+	                        : "apagado (como antes: en cpuheap)");
 	if (!on || cave || !program || program->file_name.filename() != "eboot.bin" ||
 	    !Libs::Graphics::DemonsSouls::IsSupportedGame() || program->mapped_size >= CaveOffset ||
 	    program->base_vaddr > UINT64_MAX - CaveOffset - ImageSize)
@@ -63,6 +71,10 @@ void Install(Program* program) {
 	    0x81, 0xfa, 0x00, 0x10, 0x00, 0x00, 0x73, 0x05, // 48 cmp $0x1000,%edx; jae orig
 	    0xba, 0x00, 0x10, 0x00, 0x00,                   // 50 mov $0x1000,%edx
 	    0xe9, 0, 0, 0, 0};                              // 55 orig: jmp 0x7f9cf0
+	if (mode == 2) { // sin exigir flag 4 ni r9 == 0 (los bytes iniciales los copia el juego despues, 0x90954b)
+		b[0x04] = b[0x05] = 0x90;
+		b[0x0f] = b[0x10] = 0x90;
+	}
 	std::memcpy(&b[0x13], &cpu, 8);
 	std::memcpy(&b[0x22], &gpu, 8);
 	using Loader::DemonsSoulsGpuPages::WriteRelative;
@@ -95,8 +107,9 @@ void Install(Program* program) {
 	written = true;
 	Common::VirtualMemory::FlushInstructionCache(base + Site, 5);
 	g_stats.store(reinterpret_cast<const volatile uint64_t*>(cave + StatsOffset));
-	std::printf("[cbuf-gpu] instalado en 0x909509 (CBuffer::Create -> 0x7f9cf0): flag 4 sin datos -> GPUMemory 0x2ea0d00, "
-	            "paginas de 4 KiB propias\n");
+	std::printf("[cbuf-gpu] instalado en 0x909509 (CBuffer::Create -> 0x7f9cf0): %s -> GPUMemory 0x2ea0d00, "
+	            "paginas de 4 KiB propias\n", mode == 2 ? "todo CPUMemory" : "flag 4 sin datos");
+	g_mode.store(mode);
 #endif
 }
 
@@ -113,6 +126,8 @@ void Clear() {
 	     static_cast<double>(s[1]) / 1048576.0);
 	Libs::LibKernel::Memory::FreeGuestMemory(cave, ImageSize);
 	base = cave = 0;
+	mode = 0;
+	g_mode.store(0);
 	written = false;
 }
 } // namespace Loader::DemonsSoulsCbufGpu
