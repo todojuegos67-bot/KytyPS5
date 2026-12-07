@@ -87,9 +87,9 @@ inline void End(uint64_t frames_now) noexcept {
 	for (int i = 0; i < FrameNativo2::kArenas; ++i) bases += FrameNativo2::Base(i) != 0;
 	std::printf("[bloques-nativo] fase 1 (solo mide): %.0f llamadas/fot con bloque, V# de solo lectura %.0f/fot: en arena"
 	            " DefaultTagg %.1f %% (%.2f MB/fot), nulos %.1f %%; llamadas con TODOS sus V# en arena %.1f %%; arenas"
-	            " conocidos %d/4\n",
+	            " conocidos %d/%d\n",
 	            g.calls / f, g.vs / f, 100.0 * g.vs_arena / v, g.bytes_arena / f / 1e6, 100.0 * g.vs_null / v,
-	            g.calls ? 100.0 * g.calls_all / g.calls : 0.0, bases);
+	            g.calls ? 100.0 * g.calls_all / g.calls : 0.0, bases, FrameNativo2::kArenas);
 	std::fflush(stdout);
 	g  = {};
 	f0 = frames_now;

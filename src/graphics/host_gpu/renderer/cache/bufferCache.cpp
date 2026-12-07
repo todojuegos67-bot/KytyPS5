@@ -2259,9 +2259,44 @@ bool FrameNativo2Import(GraphicContext& graphics, CommandScheduler& scheduler, i
 	}
 	st.need_dirty[i] = true; // (the trackers believed these pages protected: re-read from memory on next use)
 	const auto* source = LibKernel::Memory::TryGetBackingPointer(guest, bytes); // (after the unprotect: RAIZ refuses protected pages)
+	// (v15) Log 20261207-061700-380: el arena 0 (0x200b80000, el primero, vigilado desde el arranque) NUNCA se importo:
+	// "sin puntero (TryGetBackingPointer) 14" (uno cada 2 s) y es justo donde AllocTag da los bloques de tag 30 (por eso los
+	// usos nativos eran 25/s). TryGetBackingPointer lo niega si (a) algun vigilante pudo proteger una pagina
+	// (NativeRefusePointer: RestoreGuestWritable acaba de quitarlo, pero la marca "pudo" sigue) o (b) el rango cruza dos
+	// mapeos. (a): el puntero sin esa negativa; el bucle de VirtualQuery de abajo exige igualmente que TODO sea RW. (b): los
+	// trozos, solo si son contiguos en el host (un solo puntero vale para el import).
+	const char* via = "directo";
+	if (source == nullptr) {
+		source = LibKernel::Memory::TryGetBackingPointerAnyProtection(guest, bytes);
+		via    = "sin la negativa de paginas protegidas (se comprueba RW abajo)";
+	}
+	if (source == nullptr) {
+		std::vector<std::pair<const uint8_t*, uint64_t>> pieces;
+		if (LibKernel::Memory::TryGetBackingPieces(guest, bytes, pieces) && !pieces.empty()) {
+			bool     contiguous = true;
+			uint64_t total      = 0;
+			for (size_t k = 0; k < pieces.size(); ++k) {
+				total += pieces[k].second;
+				if (k + 1 < pieces.size() && pieces[k].first + pieces[k].second != pieces[k + 1].first) contiguous = false;
+			}
+			if (contiguous && total == bytes) {
+				source = pieces[0].first;
+				via    = "por trozos contiguos en el host";
+			}
+			if (st.refusals_printed++ < 8) {
+				std::printf("[frame-nativo2] arena %d (0x%llx): %zu trozos de respaldo, %s en el host\n", i,
+				            static_cast<unsigned long long>(guest), pieces.size(), contiguous ? "contiguos" : "NO contiguos");
+				std::fflush(stdout);
+			}
+		}
+	}
 	if (source == nullptr) {
 		FrameNativo2::g_reason[FrameNativo2::RNoBacking].fetch_add(1, std::memory_order_relaxed);
 		return unexclude();
+	}
+	if (static int said = 0; via[0] != 'd' && said++ < 8) {
+		std::printf("[frame-nativo2] arena %d (0x%llx): puntero de respaldo %s\n", i, static_cast<unsigned long long>(guest), via);
+		std::fflush(stdout);
 	}
 	const auto host = reinterpret_cast<uint64_t>(source);
 	for (uint64_t at = host; at < host + bytes;) {
@@ -2444,11 +2479,16 @@ void FrameNativo2Report() {
 			n++;
 			mib += FrameNativo2::kArenaSize >> 20u;
 		}
+	char bases_text[8 * 24] = {}; // (v15: todos los arenas, kArenas = 8)
+	for (int k = 0, at = 0; k < FrameNativo2::kArenas && at < static_cast<int>(sizeof(bases_text)) - 24; ++k)
+		at += std::snprintf(bases_text + at, sizeof(bases_text) - at, " 0x%llx%s",
+		                    static_cast<unsigned long long>(FrameNativo2::Base(k)),
+		                    FrameNativo2::g_imported[k].load(std::memory_order_relaxed) ? "" : "(no)");
 	std::printf("[frame-nativo2] importados %d/%d arenas DefaultTagg (%llu MiB); lecturas servidas sin vigilar ni resubir "
 	            "%.0f/s (%.1f MB/s que antes se copiaban y protegian); protecciones DefaultTagg ahora %s; intentos %llu, "
 	            "fallos %llu; protecciones descartadas (arena excluido) %llu; motivos sin importar: sin direccion %llu, sin "
 	            "VK_EXT_external_memory_host %llu, no mapeado %llu, RestoreGuestWritable %llu, sin puntero (TryGetBackingPointer) "
-	            "%llu, VirtualQuery %llu, no RW %llu, Vulkan %llu; arenas 0x%llx 0x%llx 0x%llx 0x%llx\n",
+	            "%llu, VirtualQuery %llu, no RW %llu, Vulkan %llu; arenas%s\n",
 	            n, FrameNativo2::kArenas, static_cast<unsigned long long>(mib), static_cast<double>(hits - st.last_hits) / dt,
 	            static_cast<double>(hbytes - st.last_bytes) / dt / 1e6, prot_text,
 	            static_cast<unsigned long long>(FrameNativo2::g_tries.load(std::memory_order_relaxed)),
@@ -2462,8 +2502,7 @@ void FrameNativo2Report() {
 	            static_cast<unsigned long long>(FrameNativo2::g_reason[FrameNativo2::RQuery].load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(FrameNativo2::g_reason[FrameNativo2::RNotRw].load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(FrameNativo2::g_reason[FrameNativo2::RVulkan].load(std::memory_order_relaxed)),
-	            static_cast<unsigned long long>(FrameNativo2::Base(0)), static_cast<unsigned long long>(FrameNativo2::Base(1)),
-	            static_cast<unsigned long long>(FrameNativo2::Base(2)), static_cast<unsigned long long>(FrameNativo2::Base(3)));
+	            bases_text);
 	std::printf("[frame-nativo2] modo %s: copiadas al traducir %llu (%.1f MB en total), al camino de la cache por anilla "
 	            "llena %llu, rangos BDA del arena subidos al traducir %llu; etiquetas %s\n",
 	            FrameNativo2::Live() ? "VIVO (KYTY_FRAME_NATIVO2=2)" : "COPIA (KYTY_FRAME_NATIVO2=1)",
@@ -2704,9 +2743,15 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 	const int i = FrameNativo2::Nativo()      ? (FrameNativo2::RoAll(vaddr, size) ? FrameNativo2::Find(vaddr, size) : -1)
 	              : FrameNativo2::SoloLectura() ? (FrameNativo2::RoAll(vaddr, size) ? 0 : -1)
 	                                            : FrameNativo2::Find(vaddr, size);
-	if (i < 0) return {nullptr, 0};
+	if (i < 0) {
+		if (FrameNativo2::Nativo()) FrameNativo2::CountNotNative(vaddr, size); // (v15: por que no va en nativo)
+		return {nullptr, 0};
+	}
 	// (Bytes the GPU wrote there live in a cache buffer: that path.)
-	if (m_memory_tracker.IsRegionGpuModified(vaddr, size)) return {nullptr, 0};
+	if (m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
+		if (FrameNativo2::Nativo()) FrameNativo2::g_n6_why[FrameNativo2::WhyGpuWritten].fetch_add(1, std::memory_order_relaxed);
+		return {nullptr, 0};
+	}
 	// (v5, COPIA) The bytes as they are now, at translation, into the upload ring (never waits on it: a full ring
 	// takes the cache's way, the range marked CPU-modified by GetBuffer).
 	if (!FrameNativo2::Live() && !FrameNativo2::Nativo()) {
@@ -2927,6 +2972,26 @@ static void FrameNativo2Report6() {
 	            static_cast<double>(FrameNativo2::g_ro_granules.load(std::memory_order_relaxed)) *
 	                static_cast<double>(uint64_t {1} << FrameNativo2::kRoShift) / 1048576.0,
 	            static_cast<unsigned long long>(FrameNativo2::g_ro_unexpected.load(std::memory_order_relaxed)));
+	// (v15) Desglose de los usos que NO van por nativo (por segundo). "otro" = el resto de llamadas a ObtainBuffer (malla
+	// nativa, traducciones especulativas, rangos de tamano 0...).
+	{
+		static uint64_t last_why[FrameNativo2::WhyCount] {};
+		uint64_t        d[FrameNativo2::WhyCount] {}, sum = 0;
+		for (int k = 0; k < FrameNativo2::WhyCount; ++k) {
+			const uint64_t v = FrameNativo2::g_n6_why[k].load(std::memory_order_relaxed);
+			d[k]             = v - last_why[k];
+			last_why[k]      = v;
+			sum += d[k];
+		}
+		const uint64_t normal = dc - dn, other = normal > sum ? normal - sum : 0;
+		std::printf("[frame-nativo2 v13] por que NO va por nativo (/s): fuera de arena %.0f, arena no importado %.0f, bloque no RO "
+		            "(instancia RO, asignado antes del import o vigilado) %.0f, instancia no RO %.0f, red de seguridad %.0f, escrito "
+		            "por la GPU %.0f, escritura o texel %.0f, otro %.0f\n",
+		            static_cast<double>(d[FrameNativo2::WhyOutside]) / dt, static_cast<double>(d[FrameNativo2::WhyNotImported]) / dt,
+		            static_cast<double>(d[FrameNativo2::WhyBlockNotRo]) / dt, static_cast<double>(d[FrameNativo2::WhyInstNotRo]) / dt,
+		            static_cast<double>(d[FrameNativo2::WhySafetyNet]) / dt, static_cast<double>(d[FrameNativo2::WhyGpuWritten]) / dt,
+		            static_cast<double>(d[FrameNativo2::WhyWrittenTexel]) / dt, static_cast<double>(other) / dt);
+	}
 	std::fflush(stdout);
 	last = {now, tsc, calls, native, cycles, bda_n, bda_o, frames, released, waits, heldt, enter, restore};
 }
@@ -5738,6 +5803,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		    m_memory_tracker.MarkRegionAsCpuDirtyKeepProtection(vaddr, size))
 			FrameNativo2::g_marked_bytes.fetch_add(size, std::memory_order_relaxed);
 	}
+	if (FrameNativo2::Nativo() && (is_written || is_texel_buffer)) // (v15: desglose de la linea [frame-nativo2 v13])
+		FrameNativo2::g_n6_why[FrameNativo2::WhyWrittenTexel].fetch_add(1, std::memory_order_relaxed);
 	if (FrameNativo2::Wanted() && !is_written && !is_texel_buffer) {
 		if (const auto native = FrameNativo2Obtain(vaddr, size); native.first != nullptr) return native;
 		// (v2) Other uses (texel, written) of an excluded arena go the old way, but its pages are never protected again:

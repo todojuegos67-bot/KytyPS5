@@ -92,7 +92,9 @@ inline void HoldFreed(uint64_t parent, uint64_t chunk, uint64_t base, uint64_t b
 inline std::atomic<uint64_t> g_inval_frames {0}, g_inval_ranges {0}, g_inval_bytes {0}, g_gpu_writes {0};
 
 constexpr uint64_t kArenaSize = 0x7800000; // 120 MiB (each DefaultTagg arena seen so far)
-constexpr int      kArenas    = 4;
+// (v15) Log 20261207-061700-380: [memmap] DefaultTagg llega a 6-7 rangos (720 MiB: 6 arenas de 120 MiB); con 4 huecos el
+// 5.o y 6.o nunca se apuntaban y sus bloques iban siempre por el camino normal. 8 huecos.
+constexpr int      kArenas    = 8;
 // (FRAME-NATIVO2 v3) The arenas' guest addresses are NOT fixed: log 20261124-100322-504 has 0x200b80000, 0x261700000,
 // 0x36f800000, 0x3b1900000 (v2 assumed 0x375800000 / 0x3fad00000). Taken at run time from the game's own allocator
 // list ([memmap], Loader::DemonsSoulsMemMap::RangesOf("DefaultTagg"), ranges of kArenaSize); 0 = slot not found yet.
@@ -788,6 +790,27 @@ inline void DescTry() noexcept {
 	            ArenaDueno::g_inst[a].nbuf, static_cast<unsigned long long>(ArenaDueno::g_inst[a].caller),
 	            b >= 0 ? "instancia" : kDescWhy[w2], b);
 	std::fflush(stdout);
+}
+
+// (v15) Desglose de la linea [frame-nativo2 v13]: por que una lectura V# NO se sirve del arena importado (solo =6).
+enum Why { WhyOutside, WhyNotImported, WhyBlockNotRo, WhyInstNotRo, WhySafetyNet, WhyGpuWritten, WhyWrittenTexel, WhyCount };
+inline std::atomic<uint64_t> g_n6_why[WhyCount] {};
+inline void CountNotNative(uint64_t vaddr, uint64_t size) noexcept {
+	Why       w = WhyOutside;
+	const int a = Touching(vaddr, size);
+	const int o = ArenaDueno::Owner(vaddr);
+	if (a < 0) {
+		w = o >= 0 ? WhyNotImported : WhyOutside; // (bloque de AllocTag en un arena sin hueco: tambien "no importado")
+	} else if (!g_imported[a].load(std::memory_order_relaxed) || Find(vaddr, size) < 0) {
+		w = g_imported[a].load(std::memory_order_relaxed) ? WhyOutside : WhyNotImported; // (cruza el borde: fuera)
+	} else if (o >= 0 && o < ArenaDueno::kInstances && g_ro_bad[o].load(std::memory_order_relaxed)) {
+		w = WhySafetyNet;
+	} else if (RoInstance(o)) {
+		w = WhyBlockNotRo;
+	} else {
+		w = WhyInstNotRo;
+	}
+	g_n6_why[w].fetch_add(1, std::memory_order_relaxed);
 }
 } // namespace FrameNativo2
 

@@ -2460,6 +2460,14 @@ const uint8_t* TryGetUploadSourcePointer(uint64_t vaddr, uint64_t size) {
 	return pointer;
 }
 
+const uint8_t* TryGetBackingPointerAnyProtection(uint64_t vaddr, uint64_t size) {
+	if (g_guest_address_space == nullptr) return nullptr;
+	t_native_allow_protected_pointer = true;
+	const auto* pointer              = g_guest_address_space->BackingPointer(vaddr, size);
+	t_native_allow_protected_pointer = false;
+	return pointer;
+}
+
 bool TryWriteCpuBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	Raiz::SiteScope site(Raiz::SiteCpuWrite); // (raiz2: the "[raiz]" line's write windows by source)
 	return g_guest_address_space != nullptr &&
