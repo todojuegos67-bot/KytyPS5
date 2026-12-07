@@ -17,6 +17,7 @@ struct Motivo {
 	uint64_t    n   = 0;
 };
 inline Motivo   g_m[kN];
+inline uint64_t g_escritos = 0, g_escritos_colision = 0, g_escritos_nuevo = 0; // (memo-escritos)
 inline uint64_t g_tabla = 0, g_normal = 0, g_sin_motivo = 0, g_ultimo_ms = 0;
 
 // (dispatch-camino v2) Fases de TODOS los dispatches del ejecutor principal, 1 de cada 32 (RnFases, hueco 31, que los
@@ -80,6 +81,10 @@ inline void Informe() {
 		std::printf(" '%s'=%.0f/s", orden[i].que, static_cast<double>(orden[i].n) / s);
 	std::printf("\n");
 	InformeFases();
+	std::printf("[memo-escritos] V# escritos %.0f/s: prueba de otras palabras pisada %.0f/s, hueco vacio %.0f/s (tabla 4096)\n",
+	            static_cast<double>(g_escritos) / s, static_cast<double>(g_escritos_colision) / s,
+	            static_cast<double>(g_escritos_nuevo) / s);
+	g_escritos = g_escritos_colision = g_escritos_nuevo = 0;
 	std::fflush(stdout);
 	for (auto& m: g_m) m.n = 0;
 	g_tabla = g_normal = g_sin_motivo = 0;

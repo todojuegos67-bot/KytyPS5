@@ -412,7 +412,9 @@ struct RenderExecutor::TableXpr {
 		const Buffer*           owner_buffer = nullptr;
 		uint64_t                tick = 0, registration = 0, obtain_epoch = 0, cpu_epoch = 0;
 	};
-	static constexpr size_t                WrittenEntries = 1024;
+	// (memo-escritos) 1024 -> 4096: con 1024 entradas directas, log 20261207-110854-023: 1332 pruebas rehechas por
+	// palabras por fotograma de ~4200 usos escritos (cada una: ClampRangeSize con su candado + memo perdida -> via vieja).
+	static constexpr size_t                WrittenEntries = 4096;
 	std::array<WrittenRange, WrittenEntries> written;
 	// (trad1b, KYTY_TRAD1; local/trad1.h) A written range's last full ObtainBuffer (the main executor, no speculation,
 	// unformatted), keyed by the range itself (its clamped address and size: what ObtainBuffer is asked), not by the
@@ -2527,6 +2529,10 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				BloquesSub::Timer sub_timer(BloquesSub::YWritten); // (bloques-sub)
 				if (Techo::On()) BloquesSub::Count(BloquesSub::NWritten);
 				auto& proof = table.written[XXH3_64bits(words4.data(), sizeof(words4)) & (TableXpr::WrittenEntries - 1)];
+				if (Role() == 0 && Spec::Current() == nullptr) {
+					++DispatchCamino::g_escritos;
+					if (proof.words != words4) ++(proof.special != 0 ? DispatchCamino::g_escritos_colision : DispatchCamino::g_escritos_nuevo);
+				}
 				if (proof.special != table.special_generation || proof.words != words4) {
 					if (Techo::On()) {
 						BloquesSub::Count(BloquesSub::NResets);
