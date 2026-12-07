@@ -1623,7 +1623,9 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (sombras-nativas, 07/12) Sombras del sol en nativo ENCENDIDAS por defecto: probadas por el usuario (logs
 	// 20261207-071255-462 y 072305-364: las 4 cascadas validadas y sustituyendo, rechazadas 0, sin fallos vistos; control
 	// 1 de cada 16-128 que devuelve la cascada al emulador ante cualquier diferencia). KYTY_RN_SOMBRAS=0 las apaga.
-	if (demons) {
+	// (07/12 20:12) APAGADAS por defecto otra vez: desde que se encendieron (07:26) los picos se multiplicaron (logs 073919-713
+	// 16 % de ventanas con picos -> 103201-776 76 %, 194541-324 >100 %). KYTY_SOMBRAS_NATIVAS=1 vuelve a poner este bloque.
+	if (demons && std::getenv("KYTY_SOMBRAS_NATIVAS") != nullptr && std::getenv("KYTY_SOMBRAS_NATIVAS")[0] == '1') {
 		env.Default("KYTY_RENDER_NATIVO", "1");
 		env.Default("KYTY_RN_ENVIO", "1");
 		env.Default("KYTY_RN_SOMBRAS", "1");
