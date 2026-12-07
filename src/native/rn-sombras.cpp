@@ -705,13 +705,14 @@ void Culpable(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& 
 		const auto& dr = e.dibujos[h->k];
 		std::printf("[rn-sombras-culpable]   %s: draw %zu de %zu (triangulo %u) profundidad %.9g | paquete %p, lista GS 0x%08x%08x (s10 %s0x%x), "
 		            "PGM ES hi/lo 0x%x/0x%08x, PGM PS hi/lo 0x%x/0x%08x, V# base 0x%llx indices %u (inicio %u, %s), filas %g %g %g %g / %g %g %g %g / %g %g %g %g "
-		            "(de 0x%llx), PS que descarta %u, rasterizado propio %u modo 0x%x\n",
+		            "(de 0x%llx), PS que descarta %u (fundido %g..%g, LOD umbral %g, alfa umbral %g), rasterizado propio %u modo 0x%x, malla %s\n",
 		            h == &mejor ? "el que gana (mayor profundidad)" : "el mas cercano a A", h->k, e.dibujos.size(), h->tri, double(h->z),
 		            static_cast<const void*>(dr.paquete), dr.snap[5], dr.snap[4], (dr.snap_mask & 64u) != 0 ? "" : "asumido ",
 		            dr.snap[6] & 0xffffu, dr.snap[1], dr.snap[0], dr.snap[3], dr.snap[2], static_cast<unsigned long long>(dr.vbase),
 		            dr.icount, dr.istart, dr.index32 != 0 ? "32" : "16", r_(dr, 0), r_(dr, 1), r_(dr, 2), r_(dr, 3), r_(dr, 4),
 		            r_(dr, 5), r_(dr, 6), r_(dr, 7), r_(dr, 8), r_(dr, 9), r_(dr, 10), r_(dr, 11),
-		            static_cast<unsigned long long>(dr.obj_addr), dr.frag, dr.ras_ok, dr.ras_modo);
+		            static_cast<unsigned long long>(dr.obj_addr), dr.frag, double(dr.fp[0]), double(dr.fp[1]), double(dr.fp[7]), double(dr.fp[9]),
+		            dr.ras_ok, dr.ras_modo, enl[h->k].vb == Mallas::g_buf ? "cache (subida/dinamica/alias)" : "MALLA-NATIVA");
 	}
 	std::fflush(stdout);
 }

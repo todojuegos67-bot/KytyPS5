@@ -2182,7 +2182,9 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		std::memcpy(&R.muestra_b[c], &r[7], 4);
 		// (12-04) El primer pixel con el nativo mas cerca (r[6] = A, r[7] = B, r[4] = x | y << 16) y el estado publicado de
 		// la cascada: para ver si es sesgo (diferencia ~ constante/pendiente), cara o geometria.
-		if (r[2] != 0 && r[6] != 0) // (12-07g, CULPABLE) el primer pixel malo para el hilo del juego (r[6] = A con el bit 0 marcado)
+		// (12-07n) Solo pixeles con B = 0 (el nativo dibuja donde el emulador no dibujo nada: log 20261207-103201-776, c0) y
+		// con la cascada que se compara: el hilo del juego busca el draw que lo cubre en la SIGUIENTE lista de esa cascada.
+		if (r[2] != 0 && r[6] != 0 && r[7] == 0) // (12-07g, CULPABLE) el primer pixel malo para el hilo del juego (r[6] = A con el bit 0 marcado)
 			RnSombras::g_px_mal[c].store(uint64_t {r[4]} | uint64_t {r[6] & ~1u} << 32u, std::memory_order_release);
 		if (r[2] != 0) {
 			static std::chrono::steady_clock::time_point prox[4] {};
