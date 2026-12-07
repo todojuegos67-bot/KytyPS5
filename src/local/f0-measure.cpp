@@ -1588,6 +1588,7 @@ unsigned long long UnixMs() {
 struct PilaSlot {
 	HANDLE            h     = nullptr;
 	const int*        depth = nullptr;
+	uint32_t          idx   = 0;
 	uint64_t          last_cycles = 0;
 	bool              have = false;
 };
@@ -1620,22 +1621,46 @@ void PilaName(char* out, size_t size, uint64_t a) {
 	}
 	std::snprintf(out, size, "0x%llx", static_cast<unsigned long long>(a));
 }
+bool PilaSistema(uint64_t a) { // ntdll / KERNELBASE / kernel32: the wait's own frames, not who asked for it
+	static uint64_t lo[3] {}, hi[3] {};
+	static const bool init = [] {
+		const char* names[3] = {"ntdll.dll", "KernelBase.dll", "kernel32.dll"};
+		for (int i = 0; i < 3; ++i) {
+			MODULEINFO mi {};
+			HMODULE    m = GetModuleHandleA(names[i]);
+			if (m != nullptr && GetModuleInformation(GetCurrentProcess(), m, &mi, sizeof(mi)) != 0) {
+				lo[i] = reinterpret_cast<uint64_t>(mi.lpBaseOfDll);
+				hi[i] = lo[i] + mi.SizeOfImage;
+			}
+		}
+		return true;
+	}();
+	(void)init;
+	for (int i = 0; i < 3; ++i)
+		if (a >= lo[i] && a < hi[i]) return true;
+	return false;
+}
 void PilaThread() {
 	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); // (debe mirar aunque el juego llene CPUs)
+	// (pico-pila2) Log 20261207-185728-816: 100 % en ntdll NtWaitForSingleObject <- KERNELBASE x2 (WaitForSingleObjectEx):
+	// hasta 8 marcos para ver quien pide la espera; la clave son los 2 primeros marcos fuera de ntdll/KERNELBASE/kernel32.
+	// Y dos grupos: "camino" = el hilo que abrio el fotograma en curso (el ultimo que cerro SuspendPoint, el que lo
+	// cerrara si no rotan) y "otros" = los demas JobWorkers (un worker ocioso esperando trabajo es normal).
 	struct Key {
-		uint64_t a[3];
+		uint64_t a[3]; // first caller outside the system DLLs, its caller, the innermost RIP
 		uint32_t n;
 	};
-	std::vector<Key> keys;
-	keys.reserve(4096);
-	uint32_t samples = 0, skipped_wait = 0, looked = 0, sin_cpu = 0;
-	int64_t  since   = NowNs();
+	std::vector<Key> keys[2];
+	keys[0].reserve(2048), keys[1].reserve(2048);
+	uint32_t samples[2] {}, skipped_wait[2] {}, looked[2] {};
+	int64_t  since = NowNs();
 	for (;;) {
 		Sleep(1);
-		const int64_t now   = NowNs();
-		const int64_t start = g_esp_any_exit_ns.load(std::memory_order_relaxed);
-		const bool    slow  = start != 0 && now - start > 5000000ll;
-		const int     n     = g_pila_n.load(std::memory_order_acquire);
+		const int64_t  now   = NowNs();
+		const int64_t  start = g_esp_any_exit_ns.load(std::memory_order_relaxed);
+		const uint32_t owner = g_esp_any_exit_idx.load(std::memory_order_relaxed);
+		const bool     slow  = start != 0 && now - start > 5000000ll;
+		const int      n     = g_pila_n.load(std::memory_order_acquire);
 		for (int i = 0; i < n; ++i) {
 			auto&   s  = g_pila[i];
 			ULONG64 cy = 0;
@@ -1643,22 +1668,23 @@ void PilaThread() {
 			const bool stalled = s.have && cy == s.last_cycles;
 			s.last_cycles = cy, s.have = true;
 			if (!slow || !stalled) continue;
-			++looked;
+			const int g = s.idx == owner ? 0 : 1;
+			++looked[g];
 			if (*static_cast<const volatile int*>(s.depth) != 0) {
-				++skipped_wait;
+				++skipped_wait[g];
 				continue;
 			}
-			++sin_cpu;
-			if (samples >= 3000) continue;
+			if (samples[g] >= 3000) continue;
 			CONTEXT c {};
 			c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
 			if (SuspendThread(s.h) == static_cast<DWORD>(-1)) continue;
 			const BOOL ok = GetThreadContext(s.h, &c);
 			(void)ResumeThread(s.h);
 			if (ok == 0) continue;
-			Key k {{c.Rip, 0, 0}, 1};
-			// two returns (after the resume: stack reads only; a wrong frame just gives a wrong caller)
-			for (int d = 1; d < 3; ++d) {
+			uint64_t fr[8] {c.Rip};
+			int      nf = 1;
+			// after the resume: stack reads only; a wrong frame just gives a wrong caller
+			for (; nf < 8; ++nf) {
 				DWORD64 base = 0;
 				auto*   fe   = RtlLookupFunctionEntry(c.Rip, &base, nullptr);
 				if (fe == nullptr) break;
@@ -1666,45 +1692,50 @@ void PilaThread() {
 				DWORD64 frame   = 0;
 				RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, fe, &c, &handler, &frame, nullptr);
 				if (c.Rip == 0) break;
-				k.a[d] = c.Rip;
+				fr[nf] = c.Rip;
 			}
-			++samples;
+			int f = 0;
+			while (f < nf && PilaSistema(fr[f])) ++f;
+			Key k {{f < nf ? fr[f] : 0, f + 1 < nf ? fr[f + 1] : 0, fr[0]}, 1};
+			++samples[g];
 			bool found = false;
-			for (auto& x: keys)
+			for (auto& x: keys[g])
 				if (x.a[0] == k.a[0] && x.a[1] == k.a[1] && x.a[2] == k.a[2]) {
 					x.n++, found = true;
 					break;
 				}
-			if (!found && keys.size() < 4096) keys.push_back(k);
+			if (!found && keys[g].size() < 2048) keys[g].push_back(k);
 		}
 		if (now - since < 5000000000ll) continue;
-		if (samples != 0 || looked != 0) {
-			std::sort(keys.begin(), keys.end(), [](const Key& x, const Key& y) { return x.n > y.n; });
+		for (int g = 0; g < 2; ++g) {
+			if (looked[g] == 0) continue;
+			std::sort(keys[g].begin(), keys[g].end(), [](const Key& x, const Key& y) { return x.n > y.n; });
 			char   top[1400] = {};
 			size_t u         = 0;
-			for (size_t i = 0; i < keys.size() && i < 5 && u < sizeof(top); ++i) {
+			for (size_t i = 0; i < keys[g].size() && i < 5 && u < sizeof(top); ++i) {
 				char a0[96], a1[96], a2[96];
-				PilaName(a0, sizeof(a0), keys[i].a[0]);
-				PilaName(a1, sizeof(a1), keys[i].a[1]);
-				PilaName(a2, sizeof(a2), keys[i].a[2]);
-				const int w = std::snprintf(top + u, sizeof(top) - u, " | %u (%.0f %%) %s <- %s <- %s", keys[i].n,
-				                            100.0 * keys[i].n / static_cast<double>(samples), a0, keys[i].a[1] != 0 ? a1 : "-",
-				                            keys[i].a[2] != 0 ? a2 : "-");
+				PilaName(a0, sizeof(a0), keys[g][i].a[0]);
+				PilaName(a1, sizeof(a1), keys[g][i].a[1]);
+				PilaName(a2, sizeof(a2), keys[g][i].a[2]);
+				const int w = std::snprintf(top + u, sizeof(top) - u, " | %u (%.0f %%) %s <- %s [en %s]", keys[g][i].n,
+				                            100.0 * keys[g][i].n / static_cast<double>(samples[g]),
+				                            keys[g][i].a[0] != 0 ? a0 : "(sin marco fuera del sistema)",
+				                            keys[g][i].a[1] != 0 ? a1 : "-", a2);
 				if (w <= 0) break;
 				u += static_cast<size_t>(w);
 			}
-			std::printf("[pico-pila] 5 s: hilos del juego sin CPU nueva en fotogramas > 5 ms: %u miradas (~1 ms cada una), %u en "
-			            "espera enganchada (no muestreadas), %u sin gancho, %u muestras; sitios mas frecuentes (RIP <- retorno "
-			            "<- retorno)%s\n",
-			            looked, skipped_wait, sin_cpu, samples, u == 0 ? " -" : top);
-			std::fflush(stdout);
+			std::printf("[pico-pila] 5 s, %s: sin CPU nueva en fotogramas > 5 ms: %u miradas (~1 ms), %u en espera enganchada, "
+			            "%u muestras; quien espera (llamador <- su llamador [RIP])%s\n",
+			            g == 0 ? "CAMINO (hilo que abrio el fotograma)" : "otros JobWorkers", looked[g], skipped_wait[g],
+			            samples[g], u == 0 ? " -" : top);
+			keys[g].clear();
+			samples[g] = skipped_wait[g] = looked[g] = 0;
 		}
-		keys.clear();
-		samples = skipped_wait = looked = sin_cpu = 0;
+		std::fflush(stdout);
 		since = now;
 	}
 }
-void PilaRegister() {
+void PilaRegister(uint32_t idx) {
 	if (t_pila_reg || !PilaOn()) return;
 	t_pila_reg = true;
 	HANDLE h   = nullptr;
@@ -1719,17 +1750,18 @@ void PilaRegister() {
 	}
 	g_pila[n].h     = h;
 	g_pila[n].depth = WaitScope::DepthPtr();
+	g_pila[n].idx   = idx;
 	g_pila_n.store(n + 1, std::memory_order_release);
 	if (n == 0) std::thread(PilaThread).detach();
 }
 #else
-void PilaRegister() {}
+void PilaRegister(uint32_t) {}
 #endif
 
 void EsperasSuspend(bool entering) noexcept {
 	WaitMarkGameThread();
-	PilaRegister(); // (pico-pila)
 	auto&          e      = Esp();
+	PilaRegister(e.idx); // (pico-pila)
 	const int64_t  now    = NowNs();
 	const uint64_t cycles = LocalPlatform::CurrentThreadCycles();
 	if (e.cal_ns == 0) {
