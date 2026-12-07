@@ -98,6 +98,13 @@
 // fotograma 0x2f643f0 / 0x7f9cf0 respaldado por un VkBuffer mapeado persistente, sin copia), que es memoria del juego
 // (dueno: heap-nativo), no este archivo. Por eso el 100 % de MALLAS ya es nativo salvo arranque (primer uso/preparandose)
 // y 1 bloque ilegible; el % de usos del rango no puede subir aqui.
+// Fase 1m (12-07, log 20261207-060114-173: 71.6 % del rango, huecos 5728838; servidos 14480824, no servidos de malla
+// 28391). Revisados en la descompilacion TODOS los demas creadores de CBuffer con datos externos (0x800/0x804/0x805):
+// 0x914600 / 0x914e10 / 0x9f8380 / 0xad8bc0 / 0xa20ce0 / 0xa1f930 / 0x9f4330 / 0xab6540 / 0xadc560: o el slot esta en
+// la PILA (auStack_*, V# por dibujo) o los datos salen de 0x7f9cf0 con los montones por fotograma 0x2f643f0/0x2f64408
+// (constantes, instancias, huesos); 0xab6540 crea 0x1c00000 (0x804) y 15000x0x14 sobre bufers que llena la GPU/CPU
+// cada fotograma. Ningun otro creador hace vertices/indices estaticos: todas las mallas pasan por 0xac0410 -> 0xaa06a0.
+// No hay cobertura nueva que anadir; el RESUMEN mide ya sobre mallas (99.8 % en ese log) y los huecos van aparte.
 // RAM: Ghidra: dentro del modulo de mallas (0xa90000-0xad0000) solo 0xaa1d10 lee +0x298/+0x2a0; el contenido se lee
 // desde la CPU solo por 0x909940 (8 llamadores, todos usan el puntero al momento) y 0x909970 (18, copia), los dos
 // enganchados (restauran antes). Las sombras (demonsSoulsNativoSombras.inc) leen la estructura CMesh, no el bloque.
@@ -1168,12 +1175,23 @@ inline void Tick() {
 	if (now - last >= std::chrono::seconds(30)) {
 		last = now;
 		const uint64_t lk = r.lookups.load(), sv = r.served.load();
-		// (fase 1k) Resumen: % de usos de la GPU en el rango de mallas servidos en nativo y MiB de RAM devueltos.
-		std::printf("[malla-nativa] RESUMEN: usos nativos %.1f %% (%llu de %llu; el resto por el emulador: huecos %llu = bufers "
-		            "por dibujo/fotograma o escritos por la GPU que NO son mallas, ver cabecera fase 1k); RAM devuelta %.1f MiB "
+		// (fase 1m) Resumen sobre MALLAS reales: los huecos (bufers por dibujo/fotograma del monton 0x2f643f0/0x2f64408 o
+		// escritos por la GPU, fase 1k/1m) no son mallas y van aparte. Mallas = servidos + no servidos por motivo de malla
+		// (pasa del bloque, fallido, preparandose, primer uso, sin prologo).
+		const uint64_t gap = r.miss_gap.load();
+		const uint64_t mesh_miss = r.miss_over.load() + r.miss_failed.load() + r.miss_preparing.load() + r.miss_first.load() +
+		                           r.miss_prologue.load();
+		const uint64_t mesh_all = sv + mesh_miss;
+		std::printf("[malla-nativa] RESUMEN: mallas nativas %.1f %% de las mallas (%llu de %llu; por el emulador %llu: arranque/"
+		            "preparandose/fallidas); no-mallas aparte (huecos %llu = %.1f %% de los usos del rango: bufers por dibujo/"
+		            "fotograma o escritos por la GPU, ver cabecera fase 1k/1m); total rango %.1f %% (%llu de %llu); RAM devuelta %.1f MiB "
 		            "(%s, accesores 0x909940/0x909970 %s)\n",
+		            mesh_all != 0 ? 100.0 * static_cast<double>(sv) / static_cast<double>(mesh_all) : 0.0,
+		            static_cast<unsigned long long>(sv), static_cast<unsigned long long>(mesh_all),
+		            static_cast<unsigned long long>(mesh_miss), static_cast<unsigned long long>(gap),
+		            lk != 0 ? 100.0 * static_cast<double>(gap) / static_cast<double>(lk) : 0.0,
 		            lk != 0 ? 100.0 * static_cast<double>(sv) / static_cast<double>(lk) : 0.0, static_cast<unsigned long long>(sv),
-		            static_cast<unsigned long long>(lk), static_cast<unsigned long long>(r.miss_gap.load()),
+		            static_cast<unsigned long long>(lk),
 		            static_cast<double>(r.reset_bytes.load()) / (1024.0 * 1024.0),
 		            RamOn() ? "encendido por defecto; KYTY_MALLA_NATIVA_RAM=0 lo apaga" : "apagado con KYTY_MALLA_NATIVA_RAM=0",
 		            r.read_hooked.load(std::memory_order_acquire) ? "enganchados" : "NO enganchados: no se suelta nada");
