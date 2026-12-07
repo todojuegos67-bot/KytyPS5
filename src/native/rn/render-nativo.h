@@ -235,6 +235,7 @@ struct Rec {
 	uint32_t vstride = 0, vrecords = 0, vword3 = 0, icount = 0, istart = 0, index32 = 0;
 	uint64_t vbase = 0, ibase = 0, cam_src = 0, cam_dst = 0;
 	float    obj[12] {}; // (tabla[2] V#+0x10: s24..s31 y s48..s51)
+	uint64_t obj_addr = 0; // (12-07d) de donde se leyo obj (memoria por fotograma del juego): para volver a leerlo al cerrar
 	float    t3[4] {};   // (tabla[3]+0x14: s36..s39)
 	uint32_t vs = 0;     // (F2a) 0: gpu_ds_sombras.vert (obj[12] + t3); 1: gpu_rn_sombras.vert (obj = filas r0, r1, r2)
 	uint32_t s10_asumido = 0; // (1: USER_DATA_GS_2 no estaba en la DCB: indice de instancia 0 asumido)
@@ -850,6 +851,7 @@ inline std::atomic<uint64_t> g_frag[8] {};       // (F2c) draws COMPLETOS con PS
 		if (ps_clase != PsNulo) return DPsSinDatos; // (con el VS de 121 dwords solo sin PS)
 		if (!Lee(obase, obj, sizeof(obj)) || !Lee(l[3] + 0x14, r.t3, sizeof(r.t3))) return TablaMal(TwObj);
 	}
+	r.obj_addr = obase;
 	if (cam == 0) return DSinCamara;
 	if (r.frag != 0) {
 		// El ruido (T# camara+0xa00: fuera de lo que copia 0xa00eb0, lo escribe la CPU: se lee del destino) y su S#; la UV.

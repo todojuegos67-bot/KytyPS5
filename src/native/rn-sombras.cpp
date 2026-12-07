@@ -56,6 +56,7 @@ struct Dibujo {
 	uint64_t vbase, ibase;
 	uint32_t vbytes, icount, istart, index32, vs;
 	float    push[16];
+	uint64_t obj_addr; // (12-07d) direccion de las 12 floats de push[0..11] en la memoria del juego
 	uint32_t ras_ok, ras_modo, ras_pof[6]; // (12-03: rasterizado de este draw; ver RenderNativo::Rec)
 	// (F2c) PS que descarta (gpu_rn_sombras_ps.frag): ver RenderNativo::Rec
 	uint32_t frag;
@@ -255,6 +256,7 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	d.ras_ok  = r.ras_ok, d.ras_modo = r.ras_modo;
 	std::memcpy(d.ras_pof, r.ras_pof, sizeof(d.ras_pof));
 	std::memcpy(d.push, r.obj, sizeof(r.obj));
+	d.obj_addr = r.obj_addr;
 	std::memcpy(d.push + 12, r.t3, sizeof(r.t3));
 	d.frag = r.frag;
 	if (d.frag != 0) {
@@ -709,6 +711,46 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		(void)RnEnvio::AsociarPunto(l2, cmd_fin);
 	};
 	if (e.dibujos.empty()) return descartar(COmitidos);
+	// (12-07d, KYTY_RN_SOMBRAS_RELEER=1, APAGADO) Log 20261207-063336-447: con las mallas ya correctas, "nativo mas cerca" y
+	// "emulado mas cerca" salen en cantidades parecidas en cada cascada (c1 3.61 M / 3.24 M, c3 1.93 M / 2.06 M) y muchos
+	// pixeles con A > 0 y B = 0: la misma geometria DESPLAZADA, no draws que falten. Las filas de cada objeto (push[0..11])
+	// se leen en OnDraw, cuando el juego escribe el paquete del draw; si el juego las escribe (o reescribe) en la memoria
+	// por fotograma DESPUES del paquete, el nativo usa las de otro momento. Al cerrar el ambito se vuelven a leer: cuenta
+	// cuantas cambiaron y, con =1, se usan las nuevas (las que vera el emulador al ejecutar).
+	{
+		static const bool releer = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_RELEER"); return v != nullptr && v[0] == '1'; }();
+		if (releer) {
+			for (auto& dr: e.dibujos) {
+				float nuevo[12];
+				if (dr.obj_addr == 0 || !RenderNativo::Lee(dr.obj_addr, nuevo, sizeof(nuevo))) {
+					g_releer[c][2].fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				if (std::memcmp(nuevo, dr.push, sizeof(nuevo)) != 0) {
+					std::memcpy(dr.push, nuevo, sizeof(nuevo));
+					g_releer[c][1].fetch_add(1, std::memory_order_relaxed);
+				} else {
+					g_releer[c][0].fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+		}
+	}
+	{ // (12-07d) muestra de filas para comparar en el punto de fin (hilo de render); solo VERIFICAR
+		FilasMuestra&  m  = g_filas[c];
+		const uint32_t s0 = m.seq.load(std::memory_order_relaxed);
+		uint32_t       esperado = s0;
+		if ((s0 & 1u) == 0 && m.seq.compare_exchange_strong(esperado, s0 | 1u, std::memory_order_acquire)) {
+			m.n = 0;
+			for (const auto& dr: e.dibujos) {
+				if (m.n >= MuestraFilas) break;
+				if (dr.obj_addr == 0) continue;
+				m.addr[m.n] = dr.obj_addr;
+				std::memcpy(m.filas[m.n], dr.push, sizeof(m.filas[0]));
+				++m.n;
+			}
+			m.seq.store((s0 | 1u) + 1u, std::memory_order_release);
+		}
+	}
 	if (e.mezcla_camara || e.cam == 0) return descartar(CSinCamara);
 	Dyn d {};
 	if (!LeerDyn(c, d)) return descartar(CSinDyn);
@@ -716,6 +758,10 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		uint32_t cu = 0, fa = 0, be = 0;
 		float    bc = 0, bcl = 0, bs = 0;
 		if (LeerDynPrimero(c, cu, fa, be, bc, bcl, bs)) {
+			if (d.cull != cu || d.face != fa || d.bias_enable != be || d.bias_constant != bc || d.bias_clamp != bcl || d.bias_slope != bs) {
+				g_base_distinta[c].fetch_add(1, std::memory_order_relaxed); // (12-07d: la base heredada no es la del ultimo draw)
+				if (d.bias_slope != bs || d.bias_constant != bc || d.bias_enable != be) g_base_sesgo_distinto[c].fetch_add(1, std::memory_order_relaxed);
+			}
 			d.cull = cu, d.face = fa, d.bias_enable = be, d.bias_constant = bc, d.bias_clamp = bcl, d.bias_slope = bs;
 			g_ras_heredado.fetch_add(1, std::memory_order_relaxed);
 		} else {

@@ -2246,13 +2246,19 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			cand(cob, "cobertura que falta (draws que la lista no lleva)");
 			std::printf("[rn-sombras-estado] cascada %u: validada %s%s | ERROR px: sesgo %llu (en %llu comparaciones), geometria %llu (en %llu) | "
 			            "cobertura que falta %llu px | sin_malla %llu | draws sin modo propio %llu, sin sesgo propio %llu (=RAS_DRAW: listas con la base "
-			            "heredada %llu, sin ella %llu) | motivo dominante: %s\n",
+			            "heredada %llu, sin ella %llu; base distinta de la del ultimo draw en %llu listas, en el sesgo %llu) | filas de objetos: al cerrar (=RELEER) iguales %llu cambiadas %llu ilegibles %llu; al ejecutar el "
+			            "emulador iguales %llu cambiadas %llu ilegibles %llu | motivo dominante: %s\n",
 			            c, RnSombras::g_proven[c].load(std::memory_order_relaxed) ? "SI" : "no",
 			            RnSombras::g_apagada[c].load(std::memory_order_relaxed) ? " (APAGADA)" : "",
 			            static_cast<unsigned long long>(R.px_sesgo[c]), static_cast<unsigned long long>(R.cmp_sesgo[c]),
 			            static_cast<unsigned long long>(R.px_geom[c]), static_cast<unsigned long long>(R.cmp_geom[c]), cob, sm,
 			            v(RnSombras::CRasSinModo), v(RnSombras::CRasSinSesgo),
-			            static_cast<unsigned long long>(RnSombras::g_ras_heredado.load()), static_cast<unsigned long long>(RnSombras::g_ras_heredado_no.load()), motivo);
+			            static_cast<unsigned long long>(RnSombras::g_ras_heredado.load()), static_cast<unsigned long long>(RnSombras::g_ras_heredado_no.load()),
+			            static_cast<unsigned long long>(RnSombras::g_base_distinta[c].load()), static_cast<unsigned long long>(RnSombras::g_base_sesgo_distinto[c].load()),
+			            static_cast<unsigned long long>(RnSombras::g_releer[c][0].load()), static_cast<unsigned long long>(RnSombras::g_releer[c][1].load()),
+			            static_cast<unsigned long long>(RnSombras::g_releer[c][2].load()), static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][0].load()),
+			            static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][1].load()), static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][2].load()),
+			            motivo);
 		}
 	}
 	std::fflush(stdout);
@@ -2536,6 +2542,20 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 	}
 	// TFin: la lista ya dibujo en A[c]; B[c] = la capa del emulador ahora; comparar.
 	R.begun[c] = false;
+	{ // (12-07d) las filas de los objetos de la ultima lista grabada, ahora (cuando el emulador ejecuta): ¿cambiaron?
+		auto&    m  = RnSombras::g_filas[c];
+		uint32_t s0 = m.seq.load(std::memory_order_acquire);
+		if (s0 != 0 && (s0 & 1u) == 0 && m.seq.compare_exchange_strong(s0, s0 | 1u, std::memory_order_acquire)) {
+			for (uint32_t i = 0; i < m.n; ++i) {
+				float ahora[12];
+				if (!Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(m.addr[i], ahora, sizeof(ahora)) &&
+				    !Libs::LibKernel::Memory::TryReadBackingToHost(m.addr[i], ahora, sizeof(ahora))) RnSombras::g_filas_cmp[c][2].fetch_add(1, std::memory_order_relaxed);
+				else if (std::memcmp(ahora, m.filas[i], sizeof(ahora)) != 0) RnSombras::g_filas_cmp[c][1].fetch_add(1, std::memory_order_relaxed);
+				else RnSombras::g_filas_cmp[c][0].fetch_add(1, std::memory_order_relaxed);
+			}
+			m.seq.store(s0 + 2u, std::memory_order_release); // (par otra vez; el hilo del juego vuelve a escribir la muestra)
+		}
+	}
 	if (draws == 0) return; // (punto de fin solo para aprender la imagen: lista vacia)
 	if (!R.ready || !R.img[c]) return;
 	const uint32_t slot = R.next % RnsRing;

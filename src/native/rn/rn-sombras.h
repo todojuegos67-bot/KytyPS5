@@ -105,7 +105,23 @@ struct DynDraw {
 };
 inline DynDraw               g_dyn_primero[4];
 inline std::atomic<uint32_t> g_dyn_ord[4] {}; // (draws vistos desde el punto de inicio; lo pone a 0 el punto de inicio)
-inline std::atomic<uint64_t> g_ras_heredado {0}, g_ras_heredado_no {0}; // (listas grabadas con la base heredada / sin ella)
+inline std::atomic<uint64_t> g_ras_heredado {0}, g_ras_heredado_no {0};
+inline std::atomic<uint64_t> g_releer[4][3] {};
+inline std::atomic<uint64_t> g_base_distinta[4] {}, g_base_sesgo_distinto[4] {}; // (12-07d, =RAS_DRAW: listas cuya base heredada difiere de la del ultimo draw / en el sesgo)
+// (12-07d) Muestra para saber si las filas de los objetos cambian entre que se graba la lista (hilo del juego, cierre) y
+// que el emulador ejecuta ese punto (hilo de render, punto de fin). Ghidra: 0xab57d0 -> 0xabc100 -> 0x9f80a0 elige el
+// bufer de transformadas del objeto entre VARIOS (indice por contadores del objeto frente al fotograma: +0x1c/+0x20 y
+// param_2[0x10]+0x78, paso 0x60) y deja su V# en param_2+0xb0; el draw (0xac3580 -> 0x914360) va despues. Si el juego
+// reescribe ese bufer para el fotograma siguiente antes de que el emulador ejecute, el emulador dibuja otras posiciones.
+constexpr uint32_t MuestraFilas = 32;
+struct FilasMuestra {
+	std::atomic<uint32_t> seq {0};
+	uint32_t              n = 0;
+	uint64_t              addr[MuestraFilas] {};
+	float                 filas[MuestraFilas][12] {};
+};
+inline FilasMuestra          g_filas[4];
+inline std::atomic<uint64_t> g_filas_cmp[4][3] {}; // (en el punto de fin: draws iguales / cambiados / ilegibles) // (12-07d, =RELEER: filas iguales al cerrar / cambiadas / ilegibles) // (listas grabadas con la base heredada / sin ella)
 [[nodiscard]] inline bool RasDrawOn() {
 	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_RAS_DRAW"); return v != nullptr && v[0] == '1'; }();
 	return on;
