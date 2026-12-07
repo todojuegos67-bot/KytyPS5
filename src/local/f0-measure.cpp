@@ -1913,8 +1913,8 @@ bool WaitsEnabled() noexcept {
 	// (pico-causa) Encendido por defecto con umbral 25 ms (solo cronometra las esperas del hilo que envia al Agc y su
 	// manejador de fallos: dos lecturas de reloj por espera). KYTY_ESPERAS=0 lo apaga; N > 1 cambia el umbral.
 	const char* v = std::getenv("KYTY_ESPERAS");
-	if (v != nullptr && v[0] == '0') return false;
-	if (v == nullptr || v[0] == '\0') {
+	if (v == nullptr || v[0] == '\0' || v[0] == '0') return false; // (medidas-off 12-07) solo con KYTY_ESPERAS=<ms> o =1
+	if (v[0] == '1' && v[1] == '\0') {
 		v            = "25";
 		g_esp_thr_ns = 25000000ll;
 	}

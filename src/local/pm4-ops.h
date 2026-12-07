@@ -40,7 +40,7 @@ inline int8_t               g_on = -1;
 
 [[gnu::noinline]] inline bool Leer() {
 	const char* v = std::getenv("KYTY_PM4_OPS");
-	g_on          = (v != nullptr && v[0] == '0') ? 0 : 1;
+	g_on          = (v != nullptr && v[0] == '1') ? 1 : 0; // (medidas-off 12-07) apagado por defecto
 	if (g_on != 0) {
 		std::printf("[pm4-ops] KYTY_PM4_OPS=1: desglose del hilo de render por paquete PM4 cada 5 s (=0 lo apaga)\n");
 		std::fflush(stdout);

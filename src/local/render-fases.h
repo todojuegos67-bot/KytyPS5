@@ -57,7 +57,7 @@ inline int8_t               g_on = -1;
 
 [[gnu::noinline]] inline bool Leer() {
 	const char* v = std::getenv("KYTY_RENDER_FASES");
-	g_on          = (v != nullptr && v[0] == '0') ? 0 : 1;
+	g_on          = (v != nullptr && v[0] == '1') ? 1 : 0; // (medidas-off 12-07) apagado por defecto
 	return g_on != 0;
 }
 inline void Activar() {
