@@ -2860,6 +2860,11 @@ static void NativoFrameReport() {
 	const double   f       = static_cast<double>(std::max<uint64_t>(frames - last.frames, 1));
 	const double   ro_mib  = static_cast<double>(FrameNativo2::g_ro_granules.load(std::memory_order_relaxed)) *
 	                      static_cast<double>(uint64_t {1} << FrameNativo2::kRoShift) / 1048576.0;
+	std::printf("[nativo-frame] (v14b) id del monton desc[+0x10]=%d (tabla 0x2ea0df0; -1: no hizo falta o id 1 por hilo); "
+	            "arenas importados %d/%d%s\n",
+	            FrameNativo2::g_desc_id.load(std::memory_order_relaxed),
+	            FrameNativo2::g_imported_count.load(std::memory_order_relaxed), FrameNativo2::kArenas,
+	            FrameNativo2::Base(0) == 0 ? " (SIN DIRECCION de arenas: falta el mapa del juego, KYTY_MEMMAP)" : "");
 	std::printf("[nativo-frame] monton 0x2f643f0: %s%s; bloques nuevos de esa instancia %.2f MB/fot (sin vigilar desde que se "
 	            "amplio); usos de bufer en nativo %.0f/fot; total sin vigilar %.1f MiB = %.0f paginas que no se protegen ni "
 	            "se suben; escrituras GPU inesperadas +%llu (debe ser 0)\n",

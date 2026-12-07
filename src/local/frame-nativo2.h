@@ -714,6 +714,8 @@ struct ObtainTimer {
 // Desde ahi sus bloques nuevos (AllocTag) salen de la vigilancia como los de tag 30/28; la red de seguridad de =6 sigue
 // (escritura de la GPU inesperada -> ese bloque vuelve a la vigilancia; 16 avisos -> la instancia entera).
 constexpr uint64_t kDescFrame = 0x2f643f0, kDescCull = 0x2f64408, kAllocateOff = 0x811f60;
+constexpr uint64_t kHeapTable = 0x2ea0df0; // (v14b) tabla de montones por id (FUN_007f9cf0)
+inline std::atomic<int> g_desc_id {-1};   // (v14b) id leido de desc[+0x10] cuando desc[+8]=0
 [[nodiscard]] inline bool DescOn() noexcept {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_FRAME_NATIVO2_DESC");
@@ -731,8 +733,16 @@ inline const char* const kDescWhy[8] = {"sin resolver aun", "AMPLIADO", "desc[+8
 [[nodiscard]] inline int DescResolve(uint64_t off, int* why) noexcept {
 	const uint64_t eboot = ArenaDueno::g_eboot.load(std::memory_order_relaxed);
 	if (eboot == 0) return *why = 0, -1;
-	const uint64_t alloc = *reinterpret_cast<const volatile uint64_t*>(eboot + off + 8);
-	if (alloc == 0) return *why = 2, -1;
+	uint64_t alloc = *reinterpret_cast<const volatile uint64_t*>(eboot + off + 8);
+	// (v14b) Ghidra FUN_007f9cf0: con desc[+8]=0 el asignador es la tabla global 0x2ea0df0[desc[+0x10]] (u32); solo con
+	// id 1 y la pila por hilo fs-0xf0 (+0x400 > 0) llena se usa otro (por hilo). Con id != 1 es fijo: se lee la tabla.
+	if (alloc == 0) {
+		const uint32_t id = *reinterpret_cast<const volatile uint32_t*>(eboot + off + 0x10);
+		if (id == 1 || id >= 0x1000) return *why = 2, -1;
+		alloc = *reinterpret_cast<const volatile uint64_t*>(eboot + kHeapTable + uint64_t {id} * 8);
+		g_desc_id.store(static_cast<int>(id), std::memory_order_relaxed);
+		if (alloc == 0) return *why = 2, -1;
+	}
 	const int n = std::min(ArenaDueno::g_inst_count.load(std::memory_order_acquire), ArenaDueno::kInstances);
 	for (int i = 0; i < n; ++i) {
 		if (ArenaDueno::g_inst[i].self.load(std::memory_order_relaxed) != alloc) continue;

@@ -31,6 +31,18 @@ inline void ApplyDefaults() {
 	for (const char* k: {"KYTY_RAM_EMU", "KYTY_RAM_LINE", "KYTY_PRIVATE_RESIDENCY", "KYTY_RESIDENCY_LOG", "KYTY_GPU_RESIDENCY",
 	                     "KYTY_MEMMAP"}) {
 		if (const char* v = std::getenv(k); v != nullptr && *v != '\0') continue;
+		// (FN2 =6) Log 20261207-053431-302: con 12 CPUs KYTY_MEMMAP=0 dejaba a FrameNativo2Discover sin las direcciones de
+		// los arenas DefaultTagg ("sin direccion 340", "importados 0/4") y =6 no servia nada en nativo. Con
+		// KYTY_FRAME_NATIVO2=6 el mapa del juego se deja encendido (solo esa prueba; sin FN2 nada cambia).
+		if (k[5] == 'M' && k[6] == 'E' && k[7] == 'M') {
+			const char* f = std::getenv("KYTY_FRAME_NATIVO2");
+			if (f != nullptr && f[0] == '6') {
+				std::printf("[pocas-cpus] KYTY_MEMMAP se deja encendido: KYTY_FRAME_NATIVO2=6 necesita el mapa del juego para "
+				            "encontrar e importar los arenas DefaultTagg\n");
+				std::fflush(stdout);
+				continue;
+			}
+		}
 #if defined(_WIN32)
 		_putenv_s(k, "0");
 #else
