@@ -339,8 +339,10 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	static const bool anillo_rebar = [] {
 		// (ram-dueno3) On by default (log 20261201-083444: ring in ReBAR, process private RAM 11.47 -> 10.76 GB,
 		// frames 15.9 ms, max 21, no spikes); =0 puts it back in RAM. Without ReBAR room it falls back to RAM.
+		// (vram2, 12-07) APAGADO por defecto (=1 lo enciende): en ReBAR son +768 MiB de VRAM que el build del 28/11 (log
+		// 20261207-200048-664, anillo en RAM) no gastaba ([vram-emu] "otros 768 (1)" en 20261207-194541-324).
 		const char* v = std::getenv("KYTY_ANILLO_REBAR");
-		const bool  on = v == nullptr || v[0] != '0';
+		const bool  on = v != nullptr && v[0] == '1';
 		std::printf("[anillo-rebar] KYTY_ANILLO_REBAR=%d: anillo de subida de imagenes en %s\n", on ? 1 : 0,
 		            on ? "VRAM escribible por la CPU (ReBAR), fuera de la RAM" : "RAM del sistema (como antes)");
 		std::fflush(stdout);

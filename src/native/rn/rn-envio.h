@@ -353,7 +353,10 @@ inline void CrearAnillo(Ranura& r) {
 	          VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 	b.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	VmaAllocationCreateInfo a {};
-	a.usage = VMA_MEMORY_USAGE_AUTO;
+	// (vram2, 12-07) En RAM del sistema, no en ReBAR: 10 hilos x 3 x 8 MiB = 240 MiB de VRAM "sin dueno" para ~0.01 MB/fot
+	// de subida (log 20261207-194541-324). KYTY_RN_ENVIO_ANILLO_VRAM=1 vuelve a dejar elegir a VMA (ReBAR).
+	static const bool en_vram = [] { const char* e = std::getenv("KYTY_RN_ENVIO_ANILLO_VRAM"); return e != nullptr && e[0] == '1'; }();
+	a.usage = en_vram ? VMA_MEMORY_USAGE_AUTO : VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 	a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
 	VmaAllocationInfo info {};
 	if (vmaCreateBuffer(g_dev.allocator, &b, &a, &r.anillo, &r.anillo_mem, &info) != VK_SUCCESS) return;
