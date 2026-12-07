@@ -21,6 +21,7 @@
 //     Granularidad: pagina de 4 KiB (Marcar y Descubrir hacia dentro: solo paginas enteras; dueno por pagina).
 //  2) Contadores de protecciones por zona x motivo y la linea "[vigilancia]" cada 5 s (antes/ahora).
 #include "frame-nativo.h"
+#include "loader/demonsSoulsCbufGpu.h"
 
 #include <atomic>
 #include <cstdint>
@@ -316,6 +317,17 @@ inline void Report(double secs) noexcept {
 		            static_cast<long long>(CpuheapSinVigilar::g_now.load(std::memory_order_relaxed)));
 		prev_c[0] = c[0];
 		prev_c[1] = c[1];
+	}
+	{ // (CBUF-GPU) KYTY_CBUF_GPU: CBuffer escritos por la GPU llevados a GPUMemory en paginas propias. Antes: cpuheap ~12 400/s.
+		static uint64_t prev_g[2] = {};
+		const volatile uint64_t* st = Loader::DemonsSoulsCbufGpu::g_stats.load();
+		const uint64_t g[2] = {st ? st[0] : 0, st ? st[1] : 0};
+		std::printf("[cbuf-gpu] %.1f s (KYTY_CBUF_GPU=%d): bufferes redirigidos %llu (+%.0f/s), %.1f MB; cpuheap protecciones/s "
+		            "antes (log 081232) 12387 -> ahora %.0f\n",
+		            secs, st ? 1 : 0, static_cast<unsigned long long>(g[0]), static_cast<double>(g[0] - prev_g[0]) * ps,
+		            static_cast<double>(g[1]) / 1048576.0, zona[FrameNativo::CCpuheap]);
+		prev_g[0] = g[0];
+		prev_g[1] = g[1];
 	}
 	{ // (DEFAULTTAGG-SIN-VIGILAR) Antes: log 20261126-022228 DefaultTagg 24632/s.
 		static uint64_t prev_d = 0;

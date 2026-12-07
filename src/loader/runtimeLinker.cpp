@@ -24,6 +24,7 @@
 #include "loader/demonsSoulsIdle.h"
 #include "loader/demonsSoulsPageFree.h"
 #include "loader/demonsSoulsCopy.h"
+#include "loader/demonsSoulsCbufGpu.h"
 #include "loader/demonsSoulsGpuPages.h"
 #include "loader/demonsSoulsWriteAudit.h"
 #include "loader/demonsSoulsRenderSize.h"
@@ -1693,6 +1694,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	GameArgs::DumpConvarNames(m_programs.empty() ? nullptr : m_programs.front());
 	for (auto* program : m_programs) DemonsSoulsCopy::Install(program);
 	DemonsSoulsGpuPages::Install(m_programs.empty() ? nullptr : m_programs.front());
+	DemonsSoulsCbufGpu::Install(m_programs.empty() ? nullptr : m_programs.front()); // (CBUF-GPU) KYTY_CBUF_GPU
 	DemonsSoulsAllocClamp::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsSuperResolution::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsRenderSize::Install(m_programs.empty() ? nullptr : m_programs.front());
@@ -1741,6 +1743,7 @@ void RuntimeLinker::Clear() {
 	DemonsSoulsPageFree::Clear();
 	DemonsSoulsPortAlloc::Clear();
 	DemonsSoulsCopy::Clear();
+	DemonsSoulsCbufGpu::Clear();
 	DemonsSoulsGpuPages::Clear();
 
 	for (auto* p: m_programs) {

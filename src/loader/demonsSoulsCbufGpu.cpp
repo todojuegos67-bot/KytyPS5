@@ -1,0 +1,118 @@
+#include "loader/demonsSoulsCbufGpu.h"
+#include "common/logging/log.h"
+#include "common/virtualMemory.h"
+#include "graphics/host_gpu/hostMemory.h"
+#include "graphics/host_gpu/renderer/demonsSouls.h"
+#include "kernel/memory.h"
+#include "loader/demonsSoulsGpuPages.h"
+#include "loader/runtimeLinker.h"
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace Loader::DemonsSoulsCbufGpu {
+namespace {
+constexpr uint64_t CaveOffset = 0x8090000; // (GpuPages usa 0x8080000..0x8088000)
+constexpr size_t   ImageSize = 0x2000, StatsOffset = 0x1000;
+constexpr uint64_t Site = 0x909509, Alloc = 0x7f9cf0, CpuCat = 0x2ea0d18, GpuCat = 0x2ea0d00;
+constexpr uint64_t LeaCpu = 0x9094ea, LeaGpu = 0x9094fd, TestFlag1 = 0x9094e4;
+uint64_t base = 0, cave = 0;
+bool     written = false;
+std::array<uint8_t, 5> original {}, installed {};
+
+bool Lea(const uint8_t* g, uint64_t at, uint64_t target) {
+	return g[at] == 0x48 && g[at + 1] == 0x8d && g[at + 2] == 0x35 &&
+	       Loader::DemonsSoulsGpuPages::RelativeTarget(g + at + 3, at + 7) == target;
+}
+} // namespace
+
+void Install(Program* program) {
+#if defined(__x86_64__) || defined(_M_X64)
+	const char* v = std::getenv("KYTY_CBUF_GPU");
+	const bool  on = v != nullptr && v[0] == '1';
+	std::printf("[cbuf-gpu] KYTY_CBUF_GPU=%d: %s\n", on ? 1 : 0,
+	            on ? "CBuffer escritos por la GPU (flag 4, sin datos) -> GPUMemory en paginas propias"
+	               : "apagado (como antes: en cpuheap)");
+	if (!on || cave || !program || program->file_name.filename() != "eboot.bin" ||
+	    !Libs::Graphics::DemonsSouls::IsSupportedGame() || program->mapped_size >= CaveOffset ||
+	    program->base_vaddr > UINT64_MAX - CaveOffset - ImageSize)
+		return;
+	const auto* g = reinterpret_cast<const uint8_t*>(program->base_vaddr);
+	// Verificacion byte a byte de lo que se usa (01.007.000): test $1,%r8b; las dos lea de categoria; la llamada.
+	static constexpr uint8_t test1[] = {0x41, 0xf6, 0xc0, 0x01, 0x75, 0x13};
+	if (!Libs::Graphics::HostMemoryRangeIsReadable(program->base_vaddr + TestFlag1, 0x30) ||
+	    std::memcmp(g + TestFlag1, test1, sizeof(test1)) != 0 || !Lea(g, LeaCpu, CpuCat) || !Lea(g, LeaGpu, GpuCat) ||
+	    g[Site] != 0xe8 || Loader::DemonsSoulsGpuPages::RelativeTarget(g + Site + 1, Site + 5) != Alloc) {
+		std::printf("[cbuf-gpu] el codigo de CBuffer::Create no es el verificado (01.007.000) u otro gancho ya esta "
+		            "en 0x909509: no se instala\n");
+		return;
+	}
+	const uint64_t cpu = program->base_vaddr + CpuCat, gpu = program->base_vaddr + GpuCat;
+	std::array<uint8_t, 0x5a> b {
+	    0x41, 0xf6, 0xc0, 0x04, 0x74, 0x4f,             // 00 test $4,%r8b; je orig
+	    0x41, 0xf6, 0xc0, 0x01, 0x75, 0x49,             // 06 test $1,%r8b; jne orig
+	    0x4d, 0x85, 0xc9, 0x75, 0x44,                   // 0c test %r9,%r9; jne orig (con datos iniciales)
+	    0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,             // 11 movabs $cpu,%rax
+	    0x48, 0x39, 0xc6, 0x75, 0x35,                   // 1b cmp %rax,%rsi; jne orig
+	    0x48, 0xbe, 0, 0, 0, 0, 0, 0, 0, 0,             // 20 movabs $gpu,%rsi
+	    0xf0, 0x48, 0xff, 0x05, 0, 0, 0, 0,             // 2a lock incq stats[0]
+	    0x48, 0x81, 0xc7, 0xff, 0x0f, 0x00, 0x00,       // 32 add $0xfff,%rdi
+	    0x48, 0x81, 0xe7, 0x00, 0xf0, 0xff, 0xff,       // 39 and $-0x1000,%rdi
+	    0xf0, 0x48, 0x01, 0x3d, 0, 0, 0, 0,             // 40 lock add %rdi,stats[1]
+	    0x81, 0xfa, 0x00, 0x10, 0x00, 0x00, 0x73, 0x05, // 48 cmp $0x1000,%edx; jae orig
+	    0xba, 0x00, 0x10, 0x00, 0x00,                   // 50 mov $0x1000,%edx
+	    0xe9, 0, 0, 0, 0};                              // 55 orig: jmp 0x7f9cf0
+	std::memcpy(&b[0x13], &cpu, 8);
+	std::memcpy(&b[0x22], &gpu, 8);
+	using Loader::DemonsSoulsGpuPages::WriteRelative;
+	const uint64_t c = program->base_vaddr + CaveOffset;
+	if (!WriteRelative(&b[0x2e], CaveOffset + 0x32, CaveOffset + StatsOffset) ||
+	    !WriteRelative(&b[0x44], CaveOffset + 0x48, CaveOffset + StatsOffset + 8) ||
+	    !WriteRelative(&b[0x56], CaveOffset + 0x5a, Alloc))
+		return;
+	installed[0] = 0xe8;
+	if (!WriteRelative(&installed[1], Site + 5, CaveOffset)) return;
+	const auto allocated = Libs::LibKernel::Memory::AllocateRuntimeMemory(c, ImageSize, Common::VirtualMemory::Mode::ReadWrite,
+	                                                                      "cbuf_gpu", true);
+	if (allocated != c) {
+		if (allocated) Libs::LibKernel::Memory::FreeGuestMemory(allocated, ImageSize);
+		std::printf("[cbuf-gpu] no hay sitio para el puente: no se instala\n");
+		return;
+	}
+	cave = c;
+	base = program->base_vaddr;
+	std::memset(reinterpret_cast<void*>(cave), 0xcc, StatsOffset);
+	std::memset(reinterpret_cast<void*>(cave + StatsOffset), 0, ImageSize - StatsOffset);
+	std::memcpy(reinterpret_cast<void*>(cave), b.data(), b.size());
+	if (!Common::VirtualMemory::FlushInstructionCache(cave, StatsOffset) ||
+	    !Libs::LibKernel::Memory::ProtectGuestMemory(cave, StatsOffset, Common::VirtualMemory::Mode::ExecuteRead, nullptr)) {
+		Clear();
+		return;
+	}
+	std::memcpy(original.data(), g + Site, 5);
+	std::memcpy(reinterpret_cast<void*>(base + Site), installed.data(), 5);
+	written = true;
+	Common::VirtualMemory::FlushInstructionCache(base + Site, 5);
+	g_stats.store(reinterpret_cast<const volatile uint64_t*>(cave + StatsOffset));
+	std::printf("[cbuf-gpu] instalado en 0x909509 (CBuffer::Create -> 0x7f9cf0): flag 4 sin datos -> GPUMemory 0x2ea0d00, "
+	            "paginas de 4 KiB propias\n");
+#endif
+}
+
+void Clear() {
+	if (!cave) return;
+	g_stats.store(nullptr);
+	auto* at = reinterpret_cast<void*>(base + Site);
+	if (written && std::memcmp(at, installed.data(), 5) == 0) {
+		std::memcpy(at, original.data(), 5);
+		Common::VirtualMemory::FlushInstructionCache(base + Site, 5);
+	}
+	const auto* s = reinterpret_cast<const uint64_t*>(cave + StatsOffset);
+	LOGF("[cbuf-gpu] total: %llu bufferes redirigidos, %.1f MB\n", static_cast<unsigned long long>(s[0]),
+	     static_cast<double>(s[1]) / 1048576.0);
+	Libs::LibKernel::Memory::FreeGuestMemory(cave, ImageSize);
+	base = cave = 0;
+	written = false;
+}
+} // namespace Loader::DemonsSoulsCbufGpu
