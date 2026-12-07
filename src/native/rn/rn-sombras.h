@@ -299,8 +299,32 @@ inline std::atomic<uint32_t> g_tex_pedidas {0};
 	for (int i = 0; i < 4; ++i) h = (h ^ s[i]) * 0x100000001b3ull;
 	return h | 2u;
 }
+// (12-07, cierre Boss Rush 'unknown format: fmt = 0', log 20261207-105247-016) El T# lo lee el hilo del juego de la memoria
+// del material al describir el draw (render-nativo.h: ps_l[1] + 0xa00); con un objeto liberado o a medio escribir (cambio
+// de zona) es basura, y ResolveTexture del emulador hace EXIT con formatos, mezclas de canales o tipos que un draw real nunca
+// trae. Se exige lo que el emulador necesita para no cerrarse: base, formato != 0, tipo 2D (el recurso es Dim2D), selectores
+// de canal validos (TextureGetComponentMapping: 0, 1, 4..7), niveles en orden y tamano razonable. Lo que no: ni entra en la
+// tabla (el draw se omite: la lista vuelve al emulador).
+inline std::atomic<uint64_t> g_tex_rechazadas {0};
+[[nodiscard]] inline bool TexSana(const uint32_t t[8]) {
+	const uint64_t base = ((t[0] | uint64_t {t[1]} << 32u) & 0xFFFFFFFFFFull) << 8u;
+	if (base == 0) return false;
+	if (((t[1] >> 20u) & 0x1FFu) == 0) return false;      // formato
+	if (((t[3] >> 28u) & 0xFu) != 9u) return false;        // ImageType kColor2D
+	for (uint32_t i = 0; i < 4; ++i) {
+		const uint32_t sel = (t[3] >> (3u * i)) & 7u;
+		if (sel == 2u || sel == 3u) return false;           // CompSwizzle sin valor: EXIT en TextureGetComponentMapping
+	}
+	if (((t[3] >> 12u) & 0xFu) > ((t[3] >> 16u) & 0xFu)) return false; // BaseLevel > LastLevel
+	const uint32_t w = (((t[1] >> 30u) & 0x3u) | ((t[2] & 0xFFFu) << 2u)) + 1u, h = ((t[2] >> 14u) & 0x3FFFu) + 1u;
+	return w <= 8192u && h <= 8192u;
+}
 // (hilo del juego) La entrada de (T#, S#) si esta lista (vista, muestreador); -1 si no (queda pedida) o no se puede.
 [[nodiscard]] inline int BuscarTex(const uint32_t t[8], const uint32_t s[4], uint64_t& vista, uint64_t& mu) {
+	if (!TexSana(t) || ((s[0] >> 9u) & 7u) > 4u) { // (S#: MaxAnisoRatio > 4 hace EXIT en SamplerCache)
+		g_tex_rechazadas.fetch_add(1, std::memory_order_relaxed);
+		return -1;
+	}
 	const uint64_t k = TexClave(t, s);
 	for (uint32_t n = 0, i = static_cast<uint32_t>(k >> 53u) & (TexN - 1); n < 64; ++n, i = (i + 1) & (TexN - 1)) {
 		Tex&     e = g_tex[i];
