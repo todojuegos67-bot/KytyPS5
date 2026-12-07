@@ -17,6 +17,7 @@
 #include <set>
 #include <tuple>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -852,6 +853,64 @@ void FollowOpenThread() {
 	}
 }
 
+// (preabrir) KYTY_PREABRIR (on; =0 off): every recorded file opened once in the background, in recorded order, at
+// background priority (CPU and I/O), by two threads of their own, a few seconds after the start. The follow window only
+// opens the 1024 files after the one the game reads, so a jump elsewhere (Boss Rush, a warp) opened its files with the
+// game waiting: log 20261207-192720-074, 35 SLOW AprRead, 2702 ms, 2242 ms of it open= (files of 748 B-23 KB 57-325 ms
+// to open: the antivirus's scan of each first open). Opened here, the scan happens now and the game's open finds the
+// handle kept (open=0). Handles kept up to KYTY_PREABRIR_MAX (default 32768; under the 2^16 of issue #249 with room
+// for the game's own); past it each file is opened and closed (the antivirus keeps its verdict of an unchanged file,
+// so the game's later open is not scanned again).
+std::atomic<uint64_t> g_pre_opened {0}, g_pre_touched {0};
+std::atomic<uint32_t> g_pre_next {0};
+size_t                g_pre_max = 32768;
+size_t                g_pre_recorded = 0; // (the recording's files at the start; the game's new ones come after)
+
+void PreOpenThread(uint32_t delay_s) {
+	SetThreadName("Kyty.FilePreOpen");
+	std::this_thread::sleep_for(std::chrono::seconds(delay_s));
+	SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+	const auto begin = std::chrono::steady_clock::now();
+	for (;;) {
+		std::string path;
+		{
+			std::lock_guard lock(g_follow.mutex);
+			const auto place = g_pre_next.fetch_add(1, std::memory_order_relaxed);
+			if (place >= g_follow.paths.size()) break;
+			path = *g_follow.paths[place];
+		}
+		bool keep = true;
+		{
+			const std::lock_guard lock(g_kept_files_mutex);
+			if (g_kept_files.contains(path)) continue;
+			keep = g_kept_files.size() < std::min(g_pre_max, g_kept_open_max.load(std::memory_order_relaxed));
+		}
+		const auto wide = WidePath(path);
+		if (wide.empty()) continue;
+		HANDLE handle = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+		                            FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (handle == INVALID_HANDLE_VALUE) continue;
+		LARGE_INTEGER length {};
+		if (!keep || GetFileSizeEx(handle, &length) == 0) {
+			CloseHandle(handle);
+			g_pre_touched.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		const std::lock_guard lock(g_kept_files_mutex);
+		const auto [kept, added] =
+		    g_kept_files.try_emplace(path, KeptFile {handle, static_cast<uint64_t>(length.QuadPart), false, true});
+		if (!added) CloseHandle(handle);
+		else g_pre_opened.fetch_add(1, std::memory_order_relaxed);
+	}
+	static std::atomic<int> done {0};
+	if (done.fetch_add(1) == 1) {
+		std::printf("[preabrir] fin: %llu archivos abiertos y guardados, %llu abiertos y cerrados (tope %zu), %.1f s en fondo\n",
+		            static_cast<unsigned long long>(g_pre_opened.load()), static_cast<unsigned long long>(g_pre_touched.load()),
+		            g_pre_max, std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+		std::fflush(stdout);
+	}
+}
+
 // The game opened (or first read) `path`: the recorded files after it queued, or it recorded.
 void FollowFrom(const std::string& path) {
 	std::lock_guard lock(g_follow.mutex);
@@ -940,7 +999,24 @@ uint64_t OpenKeptReadFile(const std::string& path, uint64_t* size) {
 		return CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
 		                   FILE_ATTRIBUTE_NORMAL, nullptr);
 	};
-	HANDLE handle = open();
+	const auto open_begin = std::chrono::steady_clock::now();
+	HANDLE     handle     = open();
+	if (const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - open_begin).count();
+	    ms >= 10.0) {
+		// (preabrir) An open the game waited for: which file, how long, and whether the background had reached it.
+		bool recorded = false;
+		{
+			std::lock_guard lock(g_follow.mutex);
+			if (const auto f = g_follow.index.find(path); f != g_follow.index.end())
+				recorded = f->second < g_pre_recorded;
+		}
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 200) {
+			std::printf("[preabrir] APERTURA LENTA %.1f ms (juego esperando) grabado=%d preabiertos=%llu archivo=%s\n", ms,
+			            recorded ? 1 : 0, static_cast<unsigned long long>(g_pre_opened.load() + g_pre_touched.load()), path.c_str());
+			std::fflush(stdout);
+		}
+	}
 	if (handle == INVALID_HANDLE_VALUE) {
 		// (Not for a file that is not there: the game asks for some.)
 		if (const DWORD error = GetLastError();
@@ -1172,11 +1248,25 @@ void FollowKeptFiles(const std::string& recording, const std::string& root) {
 			std::fclose(in);
 		}
 		g_follow.queued.assign(g_follow.paths.size(), 0);
+		g_pre_recorded = g_follow.paths.size();
 		std::error_code error;
 		std::filesystem::create_directories(std::filesystem::path(recording).parent_path(), error);
 		g_follow.out = std::fopen(recording.c_str(), "ab");
 		g_follow.on  = true;
 		for (uint32_t t = 0; t < g_follow_threads; ++t) std::thread(FollowOpenThread).detach();
+		// (preabrir) KYTY_PREABRIR=0: off. KYTY_PREABRIR_MAX=<n>: handles kept at most by it.
+		const char* pre = std::getenv("KYTY_PREABRIR");
+		if (pre == nullptr || pre[0] != '0') {
+			if (const char* value = std::getenv("KYTY_PREABRIR_MAX"); value != nullptr && *value != '\0')
+				g_pre_max = std::clamp<size_t>(std::strtoull(value, nullptr, 10), 0, 60000);
+			std::printf("[preabrir] ON: %zu archivos grabados se abriran en fondo (2 hilos, prioridad baja, tras 5 s), tope de "
+			            "handles %zu\n",
+			            g_follow.paths.size(), g_pre_max);
+			std::fflush(stdout);
+			for (int t = 0; t < 2; ++t) std::thread(PreOpenThread, 5u).detach();
+		} else {
+			std::printf("[preabrir] OFF (KYTY_PREABRIR=0)\n");
+		}
 	});
 }
 
