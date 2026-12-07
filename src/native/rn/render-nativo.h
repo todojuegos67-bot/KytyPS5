@@ -401,37 +401,37 @@ struct VsVisto {
 };
 constexpr uint32_t VsVistosN = 64;
 inline VsVisto     g_vs_vistos[VsVistosN];
-inline void        NoteVs(uint64_t hash, uint32_t dw, uint64_t addr) {
+inline void        NoteVs(uint64_t hash, uint32_t dw, uint64_t addr, uint64_t peso = 1) {
     for (uint32_t k = 0, i = static_cast<uint32_t>(hash % VsVistosN); k < VsVistosN; ++k, i = (i + 1) % VsVistosN) {
         auto&    v   = g_vs_vistos[i];
         uint64_t cur = v.hash.load(std::memory_order_acquire);
         if (cur == hash) {
-            v.n.fetch_add(1, std::memory_order_relaxed);
+            v.n.fetch_add(peso, std::memory_order_relaxed);
             return;
         }
         if (cur == 0 && v.hash.compare_exchange_strong(cur, ~uint64_t {0}, std::memory_order_acq_rel)) {
             v.addr = addr;
             v.dw   = dw;
             std::memcpy(v.head, reinterpret_cast<const void*>(addr), 4u * std::min<uint32_t>(dw, 24u));
-            v.n.store(1, std::memory_order_relaxed);
+            v.n.store(peso, std::memory_order_relaxed);
             v.hash.store(hash, std::memory_order_release);
             return;
         }
     }
 }
 inline VsVisto g_ps_vistos[VsVistosN];
-inline void    NotePs(uint64_t hash, uint32_t dw, uint64_t addr) {
+inline void    NotePs(uint64_t hash, uint32_t dw, uint64_t addr, uint64_t peso = 1) {
     for (uint32_t k = 0, i = static_cast<uint32_t>(hash % VsVistosN); k < VsVistosN; ++k, i = (i + 1) % VsVistosN) {
         auto&    v   = g_ps_vistos[i];
         uint64_t cur = v.hash.load(std::memory_order_acquire);
         if (cur == hash) {
-            v.n.fetch_add(1, std::memory_order_relaxed);
+            v.n.fetch_add(peso, std::memory_order_relaxed);
             return;
         }
         if (cur == 0 && v.hash.compare_exchange_strong(cur, ~uint64_t {0}, std::memory_order_acq_rel)) {
             v.addr = addr;
             v.dw   = dw;
-            v.n.store(1, std::memory_order_relaxed);
+            v.n.store(peso, std::memory_order_relaxed);
             v.hash.store(hash, std::memory_order_release);
             return;
         }
@@ -450,7 +450,8 @@ inline std::atomic<uint64_t> g_lee_directas {0};
 	if (addr < 0x10000 || addr >= (uint64_t {1} << 47u) || n == 0) return false;
 	if (Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(addr, out, n)) return true;
 	if (!Libs::LibKernel::Memory::TryReadBackingToHost(addr, out, n)) return false;
-	g_lee_directas.fetch_add(1, std::memory_order_relaxed);
+	thread_local uint32_t directas = 0; // (12-07j: volcado cada 256; era un atomico compartido por lectura)
+	if (++directas >= 256u) g_lee_directas.fetch_add(directas, std::memory_order_relaxed), directas = 0;
 	return true;
 }
 [[nodiscard]] inline bool ProgramHash(uint64_t addr, uint64_t& hash, uint32_t& dw) {
@@ -524,7 +525,9 @@ inline std::atomic<uint64_t> g_copias {0};
 		}
 		seen[i] = addr, res[i] = static_cast<int8_t>(r), hs[i] = h, ds[i] = dw;
 	}
-	if (res[i] >= 0) NoteVs(hs[i], ds[i], addr);
+	// (12-07j) histograma de diagnostico: 1 de cada 16 draws con peso 16 (era un atomico compartido por draw y por hilo)
+	thread_local uint32_t muestra = 0;
+	if (res[i] >= 0 && (++muestra & 15u) == 0) NoteVs(hs[i], ds[i], addr, 16);
 	if (hash != nullptr) *hash = hs[i];
 	return res[i];
 }
@@ -561,8 +564,37 @@ inline std::atomic<uint64_t> g_desc[MaxPasses][Descs] {};
 inline std::atomic<uint64_t> g_copias_lineales {0}; // (copias lineales del juego vistas en las capturas)
 // (diagnostico) prog_es/prog_ps distintos: [directo / indirecto / sin fuente][fuente ahora = PM4 / = lista / otra]
 inline std::atomic<uint64_t> g_src[3][3] {};
+// (12-07j, captura 0.55-2.6 ms/instancia en los hilos del juego) Los contadores por draw eran atomicos GLOBALES sumados
+// desde los 10 hilos de grabacion a la vez (la misma linea de cache saltando entre nucleos en cada draw). Ahora se suman
+// en el hilo y se vuelcan cada 64 sumas (el informe es cada 5 s: lo pendiente es despreciable). Mismo total.
+struct AddLocal {
+	uint64_t pend[MaxPasses][Counts] {};
+	uint64_t desc[MaxPasses][Descs] {};
+	uint32_t sucios = 0, n = 0;
+	void     Volcar() {
+		for (uint32_t m = sucios; m != 0; m &= m - 1u) {
+			const uint32_t p = static_cast<uint32_t>(__builtin_ctz(m));
+			for (uint32_t k = 0; k < Counts; ++k)
+				if (pend[p][k] != 0) g_c[p][k].fetch_add(pend[p][k], std::memory_order_relaxed), pend[p][k] = 0;
+			for (uint32_t k = 0; k < Descs; ++k)
+				if (desc[p][k] != 0) g_desc[p][k].fetch_add(desc[p][k], std::memory_order_relaxed), desc[p][k] = 0;
+		}
+		sucios = 0, n = 0;
+	}
+	~AddLocal() { Volcar(); }
+};
+inline thread_local AddLocal t_add;
 inline void Add(uint32_t pass, Count c, uint64_t n = 1) {
-	if (pass < MaxPasses) g_c[pass][c].fetch_add(n, std::memory_order_relaxed);
+	if (pass >= MaxPasses) return;
+	t_add.pend[pass][c] += n;
+	t_add.sucios |= 1u << pass;
+	if (++t_add.n >= 64u) t_add.Volcar();
+}
+inline void AddDesc(uint32_t pass, uint32_t d) {
+	if (pass >= MaxPasses || d >= Descs) return;
+	t_add.desc[pass][d] += 1;
+	t_add.sucios |= 1u << pass;
+	if (++t_add.n >= 64u) t_add.Volcar();
 }
 
 // (F2b, native/rn/rn-sombras.h; definidas en native/rn-sombras.cpp) Las cascadas de sombras grabadas en Vulkan.
@@ -725,7 +757,8 @@ inline std::atomic<uint64_t> g_frag[8] {};       // (F2c) draws COMPLETOS con PS
 				pa[pi] = ps, ph[pi] = 0, pd[pi] = 0;
 				if (!ProgramHash(ps, ph[pi], pd[pi])) ph[pi] = 0;
 			}
-			if (ph[pi] != 0) NotePs(ph[pi], pd[pi], ps); // (diagnostico: que PS de recorte llevan)
+			thread_local uint32_t muestra_ps = 0; // (12-07j: 1 de cada 16, peso 16)
+			if (ph[pi] != 0 && (++muestra_ps & 15u) == 0) NotePs(ph[pi], pd[pi], ps, 16); // (diagnostico: que PS de recorte llevan)
 			ps_clase = ph[pi] != 0 ? ClaseDePs(ph[pi], pd[pi]) : PsDesconocido;
 			if (ps_clase == PsDesconocido) return DPsPuesto;
 		}
@@ -992,7 +1025,7 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 	}
 	r.desc = c.pass < MaxPasses && g_pass_shadow[c.pass] ? Describe(c, packet, len, r) : DNada;
 	if (r.desc != DNada) {
-		g_desc[c.pass][r.desc].fetch_add(1, std::memory_order_relaxed);
+		AddDesc(c.pass, r.desc);
 		if (r.desc == DOk) Add(c.pass, CDescritos);
 	}
 	if (c.sombras) RnSombras::OnDraw(static_cast<uint32_t>(&c - g_caps), r, packet); // (F2b: a la lista de Vulkan del pase)
