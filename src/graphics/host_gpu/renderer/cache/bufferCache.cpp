@@ -7182,7 +7182,10 @@ void BufferCache::BufRamPass(uint64_t tick) {
 		for (const auto& e: g_bufram) {
 			const auto* b = m_slot_buffers.try_get(e.id);
 			if (b == nullptr || b->is_deleted) continue;
-			if (!b->bda_read && m_lru_cache.TickOf(b->lru_id) <= e.tick_mig) continue;
+			// (FN2 v18e, =6) Log 20261207-083849-112: 163 MiB se fueron a RAM ANTES del import (bases aun sin descubrir: v18c no
+			// los veia) y nunca volvian (sus lecturas RO ya van al arena: la LRU no los toca). Los que tocan un arena vuelven.
+			const bool fn2_back = FrameNativo2::Nativo() && FrameNativo2::Touching(b->CpuAddress(), b->Size()) >= 0;
+			if (!fn2_back && !b->bda_read && m_lru_cache.TickOf(b->lru_id) <= e.tick_mig) continue;
 			hot_bytes += e.size;
 			if (back_win + e.size <= rate && (room_uso + e.size) * 100 < tope_ef * VramTope::BufRamBackPct) {
 				back.emplace_back(e.id, e.size);
