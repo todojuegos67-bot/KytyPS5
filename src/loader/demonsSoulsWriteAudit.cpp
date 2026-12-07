@@ -3617,6 +3617,21 @@ void Thread() {
 
 } // namespace
 
+// (pingpong-rip) The installed hook that covers eboot+rva: a written patch at or less than 0x800 before it (same
+// function, heuristic), or the frame allocator's code; nullptr if none. Read by the render thread's report only.
+const char* CoveringHook(uint64_t rva) noexcept {
+	if (rva >= FrameAllocFirst && rva < FrameAllocEnd) return "frame-alloc";
+	const char* best = nullptr;
+	uint64_t    dist = 0x800;
+	for (size_t i = 0; i < g_patch_count && i < PatchMax; ++i) {
+		const Patch& p = g_patches[i];
+		if (!p.written || rva < p.rva || rva - p.rva > dist) continue;
+		dist = rva - p.rva;
+		best = p.name;
+	}
+	return best;
+}
+
 bool Wanted() noexcept {
 	static const bool wanted = [] {
 		const char* text = std::getenv("KYTY_DS_WRITE_AUDIT");

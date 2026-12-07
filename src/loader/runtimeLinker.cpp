@@ -1,3 +1,4 @@
+#include "local/pingpong-rip.h" // (pingpong-rip)
 #include "loader/runtimeLinker.h"
 #include "local/cadena.h" // (paso-largo)
 #include "local/raiz-wb-guard.h" // (crash-ba2b1f: PrintGuestPageState)
@@ -897,6 +898,7 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		const bool     faltas_on = Techo::On() && !LiveCensus::g_render;
 		const uint64_t faltas_t0 = faltas_on ? __rdtsc() : 0;
 		if (faltas_on) TechoFaltas::SetVia(TechoFaltas::VNoMapeada);
+		if (access == GpuAccess::Write) PingpongRip::NoteWriteFault(info->exception_address, info->access_violation_vaddr); // (pingpong-rip)
 		const bool gpu_fault_handled = Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr);
 		if (faltas_on && gpu_fault_handled) {
 			const uint64_t cycles  = __rdtsc() - faltas_t0;
