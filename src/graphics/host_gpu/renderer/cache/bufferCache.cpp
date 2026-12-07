@@ -5643,13 +5643,30 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	    (Spec::Current() != nullptr || CommandScheduler::ThreadRecorder() != nullptr)) {
 		MallaNativa::Get().spec_skipped.fetch_add(1, std::memory_order_relaxed);
 	} else if (MallaNativa::On() && !is_written && !is_texel_buffer) {
-		for (void* dead: MallaNativa::TakeGraveyard()) { // (mallas destruidas en 0xaa1d10: tras la GPU)
-			if (!m_scheduler.Active()) { // (fase 1j: antes se destruia aqui mismo; se guarda hasta poder diferirlo)
-				MallaNativa::KeepGraveyard(dead);
-				continue;
+		// (12-07, crash 3549005, log 20261207-061700-380: lectura de nulo+0x108 DENTRO del driver en un hilo del host, con
+		// MALLA-NATIVA encendida por defecto + KYTY_RN_SOMBRAS/RN_ENVIO) rn-sombras.cpp y rn-prepaso.cpp toman el VkBuffer
+		// de una malla con MallaNativa::LeerListo desde los hilos del juego/grabadores de RnEnvio y lo graban en SUS listas,
+		// que el render ejecuta en un tick POSTERIOR. Antes la fosa se diferia al tick abierto ahora: si el juego destruia
+		// la malla (0xaa1d10; 895 destruidas en esa sesion) entre LeerListo y la ejecucion de la lista, el Buffer (y su
+		// VkBuffer) se destruia con una lista aun por grabar/ejecutar: uso tras liberar en el driver. Ahora cada VkBuffer de
+		// la fosa espera kFosaFot fotogramas TRADUCIDOS (g_guest_consumed) antes de diferirse: toda lista grabada antes de
+		// la baja ya se ha ejecutado en un tick <= el actual, y DeferOperation espera ademas a que la GPU lo termine.
+		// Coste: las mallas borradas viven ~6 fotogramas mas en VRAM (unos pocos MB).
+		static std::mutex                                fosa_mx;
+		static std::deque<std::pair<void*, uint64_t>>    fosa; // (VkBuffer, fotograma traducido al recogerlo)
+		constexpr uint64_t                               kFosaFot = 6;
+		const uint64_t                                   fot_ahora = FrameNativo2::g_guest_consumed.load(std::memory_order_acquire);
+		{
+			const std::lock_guard fl(fosa_mx);
+			for (void* dead: MallaNativa::TakeGraveyard()) // (mallas destruidas en 0xaa1d10: tras la GPU)
+				fosa.emplace_back(dead, fot_ahora);
+			while (!fosa.empty() && fot_ahora >= fosa.front().second + kFosaFot) {
+				void* dead = fosa.front().first;
+				if (!m_scheduler.Active()) break; // (fase 1j: se guarda hasta poder diferirlo)
+				fosa.pop_front();
+				std::unique_ptr<Buffer> gone(static_cast<Buffer*>(dead));
+				m_scheduler.DeferOperation([owner = std::move(gone)]() mutable { owner.reset(); });
 			}
-			std::unique_ptr<Buffer> gone(static_cast<Buffer*>(dead));
-			m_scheduler.DeferOperation([owner = std::move(gone)]() mutable { owner.reset(); });
 		}
 		if (!MallaNativa::Get().backend.load(std::memory_order_acquire)) {
 			GraphicContext* g = &m_graphics;
