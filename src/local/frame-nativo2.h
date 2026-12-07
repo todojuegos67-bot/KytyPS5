@@ -258,6 +258,23 @@ inline std::atomic<uint64_t> g_epoch {0};          // NextFrame calls (every ins
 	return on;
 }
 inline std::atomic<uint64_t> g_memo_hits {0}, g_memo_miss {0};
+// (v19) Contadores para el A/B del coste (linea [frame-nativo2 v19 coste]): usos escritos/texel dentro/fuera de un arena
+// importado, y usos repetidos (mismo rango y tipo en la misma epoca, por hilo: re-obtencion).
+inline std::atomic<uint64_t> g_c_tw_arena {0}, g_c_tw_out {0}, g_c_rd_arena {0}, g_c_repeat {0}, g_c_all {0};
+inline void CountUse(uint64_t vaddr, uint64_t size, bool tw, bool arena) noexcept {
+	g_c_all.fetch_add(1, std::memory_order_relaxed);
+	if (tw) (arena ? g_c_tw_arena : g_c_tw_out).fetch_add(1, std::memory_order_relaxed);
+	else if (arena) g_c_rd_arena.fetch_add(1, std::memory_order_relaxed);
+	struct E {
+		uint64_t key = 0, epoch = ~uint64_t {0};
+	};
+	thread_local E t[2048];
+	const uint64_t key = vaddr ^ (size << 40u) ^ (tw ? 1u : 0u);
+	const uint64_t ep  = g_epoch.load(std::memory_order_relaxed);
+	E&             e   = t[((vaddr >> 6u) ^ size) & 2047u];
+	if (e.key == key && e.epoch == ep) g_c_repeat.fetch_add(1, std::memory_order_relaxed);
+	else e = {key, ep};
+}
 // mark(): la marca de siempre (MarkRegionAsCpuDirtyKeepProtection). Si [vaddr, size) ya se marco en esta epoca en este
 // hilo, no se llama (falso). La epoca se lee ANTES de marcar: si NextFrame llega entre medias, no se aprovecha.
 template <class Mark>
@@ -467,7 +484,11 @@ struct RoList {
 }
 // (v14, =6 + KYTY_FRAME_NATIVO2_DESC=1) Instancia que sirve el monton por fotograma 0x2f643f0 (DescTry, al final).
 inline std::atomic<int> g_desc_inst {-1};
+// (v19, fase "sin import" del ciclo de aislamiento) Ninguna instancia da bloques sin vigilar mientras este encendido.
+inline std::atomic<bool> g_iso_noimport {false};
+inline std::atomic<int>  g_iso_noimport_changed {0}; // +1 encendido (el hilo de la GPU devuelve todo a la vigilancia)
 [[nodiscard]] inline bool RoInstance(int i) noexcept {
+	if (g_iso_noimport.load(std::memory_order_relaxed)) return false;
 	if (i < 0 || i >= ArenaDueno::kInstances || g_ro_bad[i].load(std::memory_order_relaxed)) return false;
 	if (i == g_desc_inst.load(std::memory_order_relaxed)) return true;
 	const RoList& l = Ro();
@@ -949,6 +970,21 @@ inline void DescTry() noexcept {
 // fn2-aislar.txt en la carpeta del juego (se relee cada segundo), con palabras bda / obtain / texel (las que esten,
 // encendidas; vacio o sin archivo: lo de las variables). Cada cambio sale en una linea [frame-nativo2 aislar].
 inline std::atomic<bool> g_iso_bda {false}, g_iso_obtain {false}, g_iso_texel {false};
+// (v19) Todos los granulos sin vigilar vuelven a la vigilancia (como la red de seguridad, pero de todas las instancias):
+// la fase "sin import" deja TODO por el camino normal (vigilancia + subida), para el A/B en la misma partida y sitio.
+inline void RoReturnAll(std::vector<std::pair<uint64_t, uint64_t>>& out) {
+	const uint64_t gsize = uint64_t {1} << kRoShift;
+	for (int s = 0; s < kRoSlots; ++s) {
+		const uint64_t g = g_ro_key[s].load(std::memory_order_acquire);
+		if (g == 0 || g_ro_state[s].load(std::memory_order_acquire) == RoWatched) continue;
+		g_ro_gen[s].fetch_add(1, std::memory_order_acq_rel);
+		if (g_ro_state[s].exchange(RoWatched, std::memory_order_acq_rel) != RoWatched) {
+			g_ro_granules.fetch_sub(1, std::memory_order_relaxed);
+			out.emplace_back(g * gsize, gsize);
+		}
+	}
+	g_epoch.fetch_add(1, std::memory_order_seq_cst);
+}
 inline std::atomic<int>  g_iso_bda_changed {0}; // +1 encendido, -1 apagado (el hilo de la GPU rehace las entradas BDA)
 inline void IsoPoll() {
 	static bool env_bda = false, env_obtain = false, env_texel = false, init = false;
@@ -957,21 +993,22 @@ inline void IsoPoll() {
 		const auto env = [](const char* n) { const char* v = std::getenv(n); return v != nullptr && v[0] == '1'; };
 		env_bda = env("KYTY_FN2_SIN_BDA"), env_obtain = env("KYTY_FN2_SIN_OBTAIN"), env_texel = env("KYTY_FN2_SIN_TEXEL");
 	}
-	bool bda = env_bda, obtain = env_obtain, texel = env_texel;
+	bool bda = env_bda, obtain = env_obtain, texel = env_texel, noimport = false;
 	// (v18f) KYTY_FN2_AISLAR_CICLO=N: el propio emulador rota las fases cada N s (tras 60 s de arranque):
 	// 0 normal, 1 sin BDA, 2 sin OBTAIN, 3 sin TEXEL; avisa con fase+1 pitidos (Beep de Windows, hilo aparte).
 	static const int ciclo = [] { const char* v = std::getenv("KYTY_FN2_AISLAR_CICLO"); return v != nullptr ? std::atoi(v) : 0; }();
 	if (ciclo > 0) {
 		static const auto t0  = std::chrono::steady_clock::now();
 		const auto        sec = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
-		const int         fase = sec < 60 ? -1 : static_cast<int>(((sec - 60) / ciclo) % 4);
+		const int         fase = sec < 60 ? -1 : static_cast<int>(((sec - 60) / ciclo) % 5);
 		static int        prev = -1;
-		bda = fase == 1, obtain = fase == 2, texel = fase == 3;
+		bda = fase == 1 || fase == 4, obtain = fase == 2 || fase == 4, texel = fase == 3;
+		noimport = fase == 4; // (v19) fase 4: sin import (todo por el camino normal), 5 pitidos
 		if (fase != prev) {
 			prev = fase;
 			if (fase >= 0) {
 				std::printf("[frame-nativo2 aislar] CICLO: fase %d (%s), %d pitidos, a los %lld s\n", fase,
-				            fase == 0 ? "normal" : fase == 1 ? "sin BDA" : fase == 2 ? "sin OBTAIN" : "sin TEXEL", fase + 1,
+				            fase == 0 ? "normal" : fase == 1 ? "sin BDA" : fase == 2 ? "sin OBTAIN" : fase == 3 ? "sin TEXEL" : "SIN IMPORT", fase + 1,
 				            static_cast<long long>(sec));
 				std::fflush(stdout);
 #ifdef _WIN32
@@ -991,6 +1028,14 @@ inline void IsoPoll() {
 		buf[n] = 0;
 		bda = std::strstr(buf, "bda") != nullptr, obtain = std::strstr(buf, "obtain") != nullptr,
 		texel = std::strstr(buf, "texel") != nullptr;
+		noimport = std::strstr(buf, "sinimport") != nullptr; // (v19)
+		if (noimport) bda = obtain = true;
+	}
+	if (const bool was_ni = g_iso_noimport.exchange(noimport); was_ni != noimport) {
+		if (noimport) g_iso_noimport_changed.store(1, std::memory_order_release);
+		std::printf("[frame-nativo2 aislar] import %s\n", noimport ? "APAGADO: todo el arena vuelve a la vigilancia y al "
+		                                                             "camino normal (como sin FN2)" : "encendido otra vez (bloques nuevos de AllocTag)");
+		std::fflush(stdout);
 	}
 	const bool was_bda = g_iso_bda.exchange(bda), was_obtain = g_iso_obtain.exchange(obtain), was_texel = g_iso_texel.exchange(texel);
 	if (was_bda != bda) g_iso_bda_changed.store(bda ? 1 : -1, std::memory_order_release);

@@ -2042,6 +2042,8 @@ void RenderExecutor::PrepareBindingsInto(const ShaderStageRuntime& runtime,
                                          PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(!runtime);
+	// (frame-nativo2 v19) Texturas de bloques del arena que cambiaron de dueno, invalidadas ANTES de resolver imagenes.
+	m_context.GetBufferCache().FrameNativo2Pump();
 	const auto& program  = *runtime.program;
 	const auto& snapshot = runtime.resources;
 	SlowLog::Scope slow([&](double ms) {
