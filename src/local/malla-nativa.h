@@ -185,7 +185,7 @@ namespace MallaNativa {
 inline bool On() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_MALLA_NATIVA");
-		return v != nullptr && v[0] == '1'; // (11-26 limpieza) apagado por defecto; KYTY_MALLA_NATIVA=1 lo enciende
+		return !(v != nullptr && v[0] == '0'); // (07/12) ENCENDIDO por defecto: probado por el usuario (log 20261207-060114-173: 99,8 % de mallas nativas, sin fallos graficos, reescritos tras soltar 0); KYTY_MALLA_NATIVA=0 lo apaga
 	}();
 	return on;
 }
