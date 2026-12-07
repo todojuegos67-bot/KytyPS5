@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -511,6 +512,116 @@ void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t att
 	std::fflush(stdout);
 }
 
+// (cuerpo-evento, 07/12) ARREGLO de "golpe con daño 0" a un enemigo normal. Ghidra (eboot 01.007.000):
+//   FUN_0032d090 (calcular daño) -> FUN_00204950(daño, *(0x27b27a0), victima, golpe): recorre 20 "cuerpos de evento"
+//     (*(0x27b27a0)+0x110) y coge el primero con cuerpo+0x14 == victima->vfunc 0x3d8 (id de entidad) y cuya parte
+//     (FUN_0028f8a0, llamada en 0x2049d1: rdi cuerpo = r12, victima = r14, golpe = rbx) es golpe+0xf0.
+//   FUN_0028fb00 da daño 0 si el cuerpo esta apagado (+0x11d / +0x11e) o si su dueño FUN_001fa6b0(gestor, +0x14, +0x18)
+//     no existe o tiene vida (+0x710) <= 0. FUN_001fa6b0: con asa +0x18 != -1 -> FUN_0034f680(*(0x27cf378), asa) (tabla
+//     +0x18, cuenta +0x20, valida la generacion: ChrIns+8 == asa; si falla pone +0x18 = -1 y da 0); con -1 -> por id:
+//     < 10000 FUN_00350930 (busqueda binaria en +0x200 / +0x1f8), 10000 el jugador (+0x258), otros FUN_0034e6d0.
+//   El cuerpo NO guarda bloque de mapa: solo id de entidad y asa del dueño. Fallo: el asa es de un ChrIns que ya no
+//   existe (recargado) o el id coincide con otro personaje muerto/inexistente -> daño 0 a un enemigo vivo.
+// Arreglo: la llamada de 0x2049d1 pasa por aqui. Si el cuerpo no esta apagado, el dueño que vera FUN_0028fb00 no es la
+// victima y ese dueño no existe o esta muerto (vida <= 0) mientras la victima vive, el cuerpo se ignora (parte "no
+// coincide": el juego sigue buscando y, si no hay otro, usa el daño normal). Asa caducada cuyo id lleva a la victima:
+// +0x18 = -1 (lo mismo que hace el juego al fallar) y el cuerpo se usa normal. Mismo ChrIns (jefes y sus partes):
+// intacto. KYTY_CUERPO_EVENTO_FIX=0 lo apaga.
+namespace Cuerpo {
+constexpr uint64_t Site = 0x2049d1, Target = 0x28f8a0;
+std::atomic<int> g_lines {0};
+
+uint64_t ByHandle(uint64_t mgr, int32_t h) {
+	const uint32_t idx = static_cast<uint32_t>(h) & 0xfffffu;
+	int32_t        n   = 0;
+	uint64_t       tab = 0, p = 0;
+	uint32_t       hh  = 0;
+	if (!Det::Gr(mgr + 0x20, &n) || static_cast<int32_t>(idx) >= n || !Det::Gr(mgr + 0x18, &tab) || !Det::Gr(tab + idx * 8ull, &p) || p == 0 ||
+	    !Det::Gr(p + 8, &hh) || hh != static_cast<uint32_t>(h))
+		return 0;
+	return p;
+}
+
+// Como FUN_001fa6b0 con asa -1; *known = false si no se sabe imitar (ids > 10000).
+uint64_t ByEntity(uint64_t mgr, int32_t ent, bool* known) {
+	*known = true;
+	if (ent < 0) return 0;
+	uint64_t p = 0;
+	if (ent == 10000) return Det::Gr(mgr + 0x258, &p) ? p : 0;
+	if (ent > 10000) {
+		*known = false;
+		return 0;
+	}
+	int32_t  cnt = 0;
+	uint64_t arr = 0;
+	if (!Det::Gr(mgr + 0x1f8, &cnt) || !Det::Gr(mgr + 0x200, &arr)) return 0;
+	int lo = 0, hi = cnt - 1;
+	while (lo <= hi) {
+		const uint32_t mid = static_cast<uint32_t>(lo + hi) >> 1;
+		int32_t        key = 0;
+		if (!Det::Gr(arr + mid * 8ull, &key)) return 0;
+		if (key == ent) {
+			uint32_t slot = 0, n = 0;
+			uint64_t tab = 0;
+			if (!Det::Gr(arr + mid * 8ull + 4, &slot) || !Det::Gr(mgr + 0x20, &n) || slot >= n || !Det::Gr(mgr + 0x18, &tab) || !Det::Gr(tab + slot * 8ull, &p))
+				return 0;
+			return p;
+		}
+		if (key < ent) lo = static_cast<int>(mid) + 1;
+		else hi = static_cast<int>(mid) - 1;
+	}
+	return 0;
+}
+
+void Say(const char* why, uint64_t body, uint64_t victim, uint64_t owner, int32_t h) {
+	if (g_lines.fetch_add(1) >= 20) return;
+	int32_t ohp = -1;
+	if (owner != 0) Det::Gr(owner + 0x710, &ohp);
+	std::printf("[inmortal] cuerpo de evento %s: cuerpo 0x%llx entidad %d asa 0x%x dueño 0x%llx (vida %d) | golpeado 0x%llx c%d id %d vida %d/%d\n", why,
+	            static_cast<unsigned long long>(body), Rd<int32_t>(body + 0x14), static_cast<uint32_t>(h), static_cast<unsigned long long>(owner), ohp,
+	            static_cast<unsigned long long>(victim), Rd<int32_t>(victim + 0xa0), Rd<int32_t>(victim + 0xac), Rd<int32_t>(victim + 0x710),
+	            Rd<int32_t>(victim + 0x718));
+	std::fflush(stdout);
+}
+
+// 1 = ignorar el cuerpo (la parte "no coincide"), 0 = seguir con FUN_0028f8a0.
+uint64_t KYTY_SYSV_ABI Filter(uint64_t body, uint64_t victim) {
+	if (body == 0 || victim == 0 || g_base == 0) return 0;
+	uint8_t off1 = 0, off2 = 0;
+	int32_t h = -1, ent = -1, vhp = 0;
+	if (!Det::Gr(body + 0x11d, &off1) || !Det::Gr(body + 0x11e, &off2) || !Det::Gr(body + 0x18, &h) || !Det::Gr(body + 0x14, &ent) ||
+	    !Det::Gr(victim + 0x710, &vhp))
+		return 0;
+	if (off1 != 0 || off2 != 0 || vhp < 1) return 0; // apagado a proposito / victima ya muerta: como el juego
+	const uint64_t mgr = Rd<uint64_t>(g_base + Params);
+	if (mgr == 0) return 0;
+	bool     known = true;
+	uint64_t owner = 0;
+	if (h != -1) {
+		owner = ByHandle(mgr, h);
+		if (owner == 0) { // asa caducada
+			const uint64_t e = ByEntity(mgr, ent, &known);
+			if (!known) return 0;
+			if (e == victim) {
+				*reinterpret_cast<volatile int32_t*>(body + 0x18) = -1; // como FUN_001fa6b0 al fallar: se vuelve a buscar por id
+				Say("con asa caducada (reparada, se usa)", body, victim, e, h);
+				return 0;
+			}
+			Say("ignorado: asa caducada y su id no es el golpeado", body, victim, e, h);
+			return 1;
+		}
+	} else {
+		owner = ByEntity(mgr, ent, &known);
+		if (!known) return 0;
+	}
+	if (owner == victim) return 0; // el caso legitimo (jefes, partes del mismo ChrIns)
+	int32_t ohp = 0;
+	if (owner != 0 && Det::Gr(owner + 0x710, &ohp) && ohp > 0) return 0; // dueño vivo distinto: el juego no da 0, no se toca
+	Say(owner == 0 ? "ignorado: su dueño no existe" : "ignorado: su dueño es otro personaje y esta muerto", body, victim, owner, h);
+	return 1;
+}
+} // namespace Cuerpo
+
 } // namespace
 
 void SetBotScale(unsigned long long chr, float damage_mul) {
@@ -602,6 +713,42 @@ void Install(Program* program) {
 	c.popfq();
 	c.lea(rsp, ptr[rsp + 128]);
 	c.jmp(reinterpret_cast<const void*>(base + Target), Xbyak::CodeGenerator::T_NEAR); // (the return address is the call site's)
+	// (cuerpo-evento) 0x2049c8: mov esi, [rbx+0xf0]; mov rdi, r12; call 0x28f8a0 -> Cuerpo::Filter(rdi cuerpo, r14 victima).
+	static constexpr uint8_t body_site[] {0x8b, 0xb3, 0xf0, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xe7, 0xe8, 0xca, 0xae, 0x08, 0x00};
+	static constexpr uint8_t body_target[] {0x48, 0x8b, 0x4f, 0x20, 0x48, 0x85, 0xc9, 0x74};
+	const char*    body_env = std::getenv("KYTY_CUERPO_EVENTO_FIX");
+	const bool     body_on  = !(body_env != nullptr && body_env[0] == '0') &&
+	                     std::memcmp(reinterpret_cast<const void*>(base + Cuerpo::Site - 9), body_site, sizeof(body_site)) == 0 &&
+	                     std::memcmp(reinterpret_cast<const void*>(base + Cuerpo::Target), body_target, sizeof(body_target)) == 0;
+	const uint8_t* body_entry = nullptr;
+	if (body_on) {
+		Xbyak::Label use;
+		body_entry = c.getCurr();
+		c.lea(rsp, ptr[rsp - 128]);
+		c.pushfq();
+		for (const auto& reg: {rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, rbx})
+			c.push(reg);
+		c.mov(rbx, rsp);
+		c.and_(rsp, -16);
+		c.sub(rsp, 512);
+		c.db(save_fp, sizeof(save_fp));
+		c.mov(rsi, r14); // Filter(cuerpo = rdi, victima = r14)
+		c.mov(rax, reinterpret_cast<uint64_t>(&Cuerpo::Filter));
+		c.call(rax);
+		c.fxrstor64(ptr[rsp]);
+		c.mov(ptr[rbx + 72], rax); // the saved rax slot (rax is scratch across the call) carries the answer
+		c.mov(rsp, rbx);
+		for (const auto& reg: {rbx, r11, r10, r9, r8, rdi, rsi, rdx, rcx, rax})
+			c.pop(reg);
+		c.popfq();
+		c.lea(rsp, ptr[rsp + 128]);
+		c.test(al, al);
+		c.jz(use, Xbyak::CodeGenerator::T_NEAR);
+		c.xor_(eax, eax); // FUN_0028f8a0 "part does not match": FUN_00204950 goes on to the next body
+		c.ret();
+		c.L(use);
+		c.jmp(reinterpret_cast<const void*>(base + Cuerpo::Target), Xbyak::CodeGenerator::T_NEAR);
+	}
 	c.ready();
 	if (Xbyak::GetError() || !Common::VirtualMemory::FlushInstructionCache(cave, c.getSize())) {
 		Libs::LibKernel::Memory::FreeGuestMemory(cave, CavePage);
@@ -614,6 +761,14 @@ void Install(Program* program) {
 	std::memcpy(j + 1, &rel, 4);
 	std::memcpy(reinterpret_cast<void*>(base + Site), j, 5);
 	Common::VirtualMemory::FlushInstructionCache(base + Site, 5);
+	if (body_entry != nullptr) {
+		const int32_t brel = static_cast<int32_t>(reinterpret_cast<int64_t>(body_entry) - static_cast<int64_t>(base + Cuerpo::Site + 5));
+		std::memcpy(reinterpret_cast<void*>(base + Cuerpo::Site + 1), &brel, 4); // the call's rel32 only
+		Common::VirtualMemory::FlushInstructionCache(base + Cuerpo::Site, 5);
+		std::printf("[inmortal] arreglo cuerpo de evento activo (eboot+0x%llx; KYTY_CUERPO_EVENTO_FIX=0 lo apaga)\n", static_cast<unsigned long long>(Cuerpo::Site));
+	} else {
+		std::printf("[inmortal] arreglo cuerpo de evento apagado (KYTY_CUERPO_EVENTO_FIX=0 o bytes distintos)\n");
+	}
 	std::printf("[inmortal] diagnostico activo: call at eboot+0x%llx (golpe -> 0x%llx), solo lectura\n", static_cast<unsigned long long>(Site),
 	            static_cast<unsigned long long>(Target));
 #else
