@@ -861,7 +861,9 @@ static bool FirmaActiva() {
 	if (e >= 0) return e == 1;
 	const uint64_t card = VramCardBytes();
 	if (card == 0) return false;
-	const int r = card <= (uint64_t {8704} << 20u) ? 1 : 0;
+	const uint64_t mib = card >> 20u; // (TOPE16) tambien 14-16.5 GB: ahora su recolector expulsa por el tope de 10 GB
+	const char*    t16 = std::getenv("KYTY_VRAM16_TOPE");
+	const int r = mib <= 8704 || (!(t16 != nullptr && t16[0] == '0') && mib > 14336 && mib <= 16896) ? 1 : 0;
 	estado.store(r, std::memory_order_relaxed);
 	std::printf("[reup-firma] KYTY_REUP_FIRMA=1, tarjeta %llu MiB: %s\n", static_cast<unsigned long long>(card >> 20u),
 	            r ? "re-subida = misma direccion Y misma forma (otra textura en la misma direccion no se protege)"
@@ -9886,8 +9888,20 @@ void TextureCache::RunGarbageCollector() {
 			const char* v = std::getenv("KYTY_VRAM8_TECHO_TABLA");
 			return !(v != nullptr && v[0] == '0');
 		}();
-		if (tope_b == 0 && techo_tabla && (VramCardBytes() >> 20u) != 0 && (VramCardBytes() >> 20u) <= 8704) {
-			uint64_t cap = GestorMem::TablaVramMiB(VramCardBytes() >> 20u) << 20u;
+		// (TOPE16, 12-07; KYTY_VRAM16_TOPE=0 lo apaga) Tarjetas de 14-16.5 GB: el mismo techo de tabla con el tope del usuario
+		// (VramTope::TablaMiB: 16 GB -> 10 GB). Log 20261207-194541-324 (RTX 16 GB, 1440p): el techo era el 92 % de [vram]
+		// (14185 = driver 15209 - 1 GiB) = 13050 MiB, el proceso llego a 11530 y el recolector no expulso nada en toda la
+		// partida ("activado 0 veces", "expulsiones totales 0"): el tope de 10 GB de vram-tope.h solo cuenta con
+		// KYTY_VRAM_TOPE=1 (apagado desde el 11-26). Ahora: activo sobre 10240, sigue hasta el 97 % (9932), con los limites de
+		// VRAM_DRV2 (32 MiB/s, re-subidas protegidas 60 s, lo usado en los ultimos 5 s nunca; 30 s entre 97 y 100 %).
+		static const bool tope16 = [] {
+			const char* v = std::getenv("KYTY_VRAM16_TOPE");
+			return !(v != nullptr && v[0] == '0');
+		}();
+		const uint64_t card_mib = VramCardBytes() >> 20u;
+		const bool     es16     = tope16 && card_mib > 14336 && card_mib <= 16896;
+		if (tope_b == 0 && techo_tabla && card_mib != 0 && (card_mib <= 8704 || es16)) {
+			uint64_t cap = (es16 ? VramTope::TablaMiB(card_mib) : GestorMem::TablaVramMiB(card_mib)) << 20u;
 			if (const uint64_t drv = VramDrv::g_drv_budget_bytes.load(std::memory_order_relaxed); drv > (uint64_t {128} << 20u))
 				cap = std::min(cap, drv - (uint64_t {128} << 20u));
 			alto = cap;
