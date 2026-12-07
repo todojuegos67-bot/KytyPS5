@@ -3844,61 +3844,6 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			                         target.requested.IsDepth());
 	bool in_place            = same_command && emit.state == &draw_state && table.last_set == set &&
 	                      table.images_epoch == images_epoch && own;
-	// (reuso-memo, KYTY_REUSO_ESTADO; local/reuso-memo.h) The last own table draw's targets, set, command buffer and
-	// images epoch: another state object with the same targets, under the same set with no image moved since, finds them
-	// as that draw left them (what NativeXprEmitTargets and TableTransit would leave: they would do nothing).
-	struct ReusoTarget {
-		ImageId               id;
-		vk::ImageLayout       layout;
-		vk::AccessFlags2      access;
-		ImageSubresourceRange range;
-		uint64_t              metadata, serial;
-		uint32_t              slice;
-	};
-	struct ReusoLast {
-		vk::CommandBuffer            command {};
-		uint64_t                     generation = 0, epoch = 0;
-		const TableImageSet*         set        = nullptr;
-		uint32_t                     count      = 0;
-		std::array<ReusoTarget, 8>   targets {};
-		bool                         valid      = false;
-	};
-	thread_local ReusoLast reuso_last;
-	const int  reuso_mode  = ReusoMemo::EstadoMode();
-	bool       reuso_check = false; // (=2: the normal path below, measured and compared)
-	if (reuso_mode != 0 && !in_place && own && !render1 && same_command && emit.state != &draw_state) {
-		ReusoMemo::Add(ReusoMemo::EOtro);
-		const auto& last = reuso_last;
-		ReusoMemo::Cell why = ReusoMemo::EReusable;
-		if (table.last_set != set) why = ReusoMemo::ESet;
-		else if (table.images_epoch != images_epoch) why = ReusoMemo::EEpoch;
-		else if (!last.valid || last.command != vk_buffer || last.generation != buffer.GraphicsGeneration() ||
-		         last.epoch != images_epoch || last.set != set)
-			why = ReusoMemo::ESinPrevio;
-		else if (last.count != draw_state.targets.size() || draw_state.targets.size() > last.targets.size())
-			why = ReusoMemo::ENumTargets;
-		else
-			for (uint32_t i = 0; i < last.count && why == ReusoMemo::EReusable; ++i) {
-				const auto& a = last.targets[i];
-				const auto& b = draw_state.targets[i];
-				if (!(a.id == b.id) || a.serial != b.serial) why = ReusoMemo::EIdSerial;
-				else if (a.layout != b.layout || a.access != b.access) why = ReusoMemo::ELayout;
-				else if (a.range != b.range) why = ReusoMemo::ERango;
-				else if (a.metadata != b.metadata || a.slice != b.slice) why = ReusoMemo::EMeta;
-			}
-		ReusoMemo::Add(why);
-		if (why == ReusoMemo::EReusable) {
-			if (reuso_mode == 1) {
-				in_place = true;
-				ReusoMemo::Add(ReusoMemo::EAciertos);
-				draw_state.emitted_epoch = set->transit_epoch = images_epoch; // (what the normal path would leave)
-				set->transit_state       = &draw_state;
-			} else {
-				reuso_check = true;
-			}
-		}
-	}
-	ReusoMemo::Tick();
 	if (!in_place && Techo::On()) { // (render-desglose: en-sitio, solo TECHO)
 		RenderDesglose::Add(RenderDesglose::NSitioNo);
 		RenderDesglose::Add(!same_command                ? RenderDesglose::NSitioCmd
@@ -3910,28 +3855,20 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		if (!own || set->transit_epoch != images_epoch || set->transit_state != &draw_state)
 			RenderDesglose::Add(RenderDesglose::NSitioTransit);
 	}
-	const uint64_t reuso_t0    = reuso_check ? __rdtsc() : 0;
-	const uint64_t reuso_state = reuso_check ? ImageStateEpoch() : 0;
 	if (!in_place) {
 		// The same for the targets apart, as this draw state's last emission left them, and the set's images, as its
 		// last transit under this state did (the passes alternate materials: another set or state in between).
 		if ((!own || draw_state.emitted_epoch != images_epoch) && !NativeXprEmitTargets(draw_state, vk_buffer))
-			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
-			       reuso_check ? ReusoMemo::Add(ReusoMemo::EDifs) : void(), TableResult::Native;
+			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"), TableResult::Native;
 		// The set's images in their layouts (a DCC image's pending fast clear applied first).
 		if ((!own || set->transit_epoch != images_epoch || set->transit_state != &draw_state) &&
 		    !TableTransit(*set, vk_buffer, &draw_state))
-			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"),
-			       reuso_check ? ReusoMemo::Add(ReusoMemo::EDifs) : void(), TableResult::Native;
+			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"), TableResult::Native;
 		// (Neither moves what the other placed: a target is no image the set holds as a texture.)
 		if (own) {
 			draw_state.emitted_epoch = set->transit_epoch = texture_cache.ImagesEpoch();
 			set->transit_state       = &draw_state;
 		}
-	}
-	if (reuso_check) { // (reuso-memo =2: a barrier the shortcut would have skipped is a difference)
-		ReusoMemo::Add(ReusoMemo::ECiclosNormal, __rdtsc() - reuso_t0);
-		if (ImageStateEpoch() != reuso_state || texture_cache.ImagesEpoch() != images_epoch) ReusoMemo::Add(ReusoMemo::EDifs);
 	}
 	const bool rd_on = Techo::On(); // (render-desglose, solo TECHO)
 	MedirFases::Mark(MedirFases::PBegin); // (medir-fases)
@@ -4152,21 +4089,6 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	table.last_state   = &draw_state;
 	table.last_set     = set;
 	table.images_epoch = texture_cache.ImagesEpoch();
-	if (reuso_mode != 0) { // (reuso-memo: what this draw left, for the next one)
-		auto& last = reuso_last;
-		last.valid = own && !render1 && draw_state.targets.size() <= last.targets.size();
-		if (last.valid) {
-			last.command    = vk_buffer;
-			last.generation = buffer.GraphicsGeneration();
-			last.epoch      = table.images_epoch;
-			last.set        = set;
-			last.count      = static_cast<uint32_t>(draw_state.targets.size());
-			for (uint32_t i = 0; i < last.count; ++i) {
-				const auto& t   = draw_state.targets[i];
-				last.targets[i] = {t.id, t.layout, t.access, t.range, t.metadata, t.serial, t.slice};
-			}
-		}
-	}
 	LiveCounters::Add(LiveCounters::TableDraws, std::max<size_t>(commands.size(), 1));
 	// (thread1, KYTY_RENDER_STATS: the draws by what they draw into, LiveCensus::g_draw_targets; nothing otherwise.)
 	if (LiveCensus::g_render && LiveCensus::RenderStatsOn()) {

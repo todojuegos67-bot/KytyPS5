@@ -8,6 +8,7 @@
 #include "local/techo-faltas.h" // (sync1, KYTY_TECHO)
 #include "local/skip-shader.h"
 #include "local/vgeo-nativo.h" // (w11, KYTY_NATIVO_VGEO)
+#include "local/sh-rapido.h" // (sh-rapido, KYTY_SH_RAPIDO)
 #include "local/censo-pm4.h" // (w18, KYTY_CENSO_PM4: [censo-pm4])
 #include "local/envio1.h"
 #include "local/envio2.h"
@@ -348,6 +349,36 @@ static bool RegsIndirectPacket(const uint32_t* commands, uint32_t at, uint32_t t
 // Packets a lane run takes at most before the walk's per-packet work runs again (the guest commands and the copy
 // feedback between packets wait at most this long: ~64 register packets, a few microseconds).
 constexpr uint32_t RegLaneMaxPackets = 64;
+
+// (sh-rapido, KYTY_SH_RAPIDO; local/sh-rapido.h) A SET_SH_REG of user data in the lane: the stage whose user data
+// register `off` begins (0 GS, 1 PS, 2 HS, 3 CS) when g_hw_sh_func[off] is that stage's HwShSetXxUserSgpr and the `n`
+// values fit in it (exactly what CpOpSetShaderReg would call and UserSgprWriteNum would accept); else -1 (normal path).
+static int ShRapidoStage(uint32_t off, uint32_t n) {
+	if (off >= Pm4::SH_NUM || n == 0) return -1;
+	const auto f = g_hw_sh_func[off];
+	uint32_t   base = 0, cap = 32;
+	int        stage = -1;
+	if (f == HwShSetGsUserSgpr) { stage = 0; base = Pm4::SPI_SHADER_USER_DATA_GS_0; }
+	else if (f == HwShSetPsUserSgpr) { stage = 1; base = Pm4::SPI_SHADER_USER_DATA_PS_0; }
+	else if (f == HwShSetHsUserSgpr) { stage = 2; base = Pm4::SPI_SHADER_USER_DATA_HS_0; }
+	else if (f == HwShSetCsUserSgpr) { stage = 3; base = Pm4::COMPUTE_USER_DATA_0; cap = 16; }
+	if (stage < 0 || off < base) return -1;
+	const uint32_t slot = off - base;
+	if (slot >= cap || n > cap - slot) return -1;
+	return stage;
+}
+// The same stores as HwShSetXxUserSgpr: values with the current marker as their type, then the marker back to Unknown.
+static void ShRapidoApply(CommandProcessor& cp, int stage, uint32_t off, const uint32_t* values, uint32_t n) {
+	auto&      sh     = cp.GetShCtx();
+	const auto marker = cp.GetUserDataMarker();
+	switch (stage) {
+		case 0: for (uint32_t i = 0, s = off - Pm4::SPI_SHADER_USER_DATA_GS_0; i < n; ++i) sh.SetGsUserSgpr(s + i, values[i], marker); break;
+		case 1: for (uint32_t i = 0, s = off - Pm4::SPI_SHADER_USER_DATA_PS_0; i < n; ++i) sh.SetPsUserSgpr(s + i, values[i], marker); break;
+		case 2: for (uint32_t i = 0, s = off - Pm4::SPI_SHADER_USER_DATA_HS_0; i < n; ++i) sh.SetHsUserSgpr(s + i, values[i], marker); break;
+		default: for (uint32_t i = 0, s = off - Pm4::COMPUTE_USER_DATA_0; i < n; ++i) sh.SetCsUserSgpr(s + i, values[i], marker); break;
+	}
+	cp.SetUserDataMarker(HW::UserSgprType::Unknown);
+}
 
 static bool DrawsOrDispatches(uint32_t opcode) {
 	return opcode == Pm4::IT_DRAW_INDEX_INDIRECT || opcode == Pm4::IT_DRAW_INDEX_OFFSET_2 ||
@@ -3119,6 +3150,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 	const bool regs_lane = lane_mode == 1 && RegsRapido::Active() && !ParQueues::On() && Render1::Mode() != 2 &&
 	                       Port1::Mode() == 0 && !PathTrace::Requested() && DsNativoSombras::Mode() != 2 &&
 	                       !NativeRender::WalkOn();
+	const int sh_rapido = ShRapido::Mode(); // (sh-rapido, KYTY_SH_RAPIDO; local/sh-rapido.h)
 	const auto lane_packet = [&](const uint32_t* commands, uint32_t at, uint32_t total) {
 		return RegLanePacket(commands, at, total) || (regs_lane && RegsIndirectPacket(commands, at, total));
 	};
@@ -3515,6 +3547,59 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 					DrawStateObserver::ObservePacket(op, lane, KYTY_PM4_LEN(header) < rest ? KYTY_PM4_LEN(header) : rest, false);
 #endif
 				m_draw_run_skip           = 0;
+				// (sh-rapido) A user data SET_SH_REG: its stores in line (=2: both paths from the same state, compared).
+				if (op == Pm4::IT_SET_SH_REG && sh_rapido != 0 && !verify) {
+					const uint32_t n     = (header >> 16u) & 0x3fffu;
+					const int      stage = ShRapidoStage(lane[1], n);
+					if (stage >= 0) {
+						++ShRapido::g_hits;
+						if (sh_rapido == 2) {
+							const HW::Shader before = m_sh_ctx;
+							const auto       mark0  = GetUserDataMarker();
+							ShRapidoApply(*this, stage, lane[1], lane + 2, n);
+							const HW::Shader fast  = m_sh_ctx;
+							const auto       mark1 = GetUserDataMarker();
+							m_sh_ctx               = before;
+							SetUserDataMarker(mark0);
+							const uint32_t dw = handler(*this, header & ~1u, lane + 1, rest, total_dw) + 1;
+							if (dw != n + 2u || !(m_sh_ctx.GetVs() == fast.GetVs()) || !(m_sh_ctx.GetPs() == fast.GetPs()) ||
+							    !(m_sh_ctx.GetCs() == fast.GetCs()) || GetUserDataMarker() != mark1) {
+								if (ShRapido::g_diffs++ < 8)
+									std::printf("[sh-rapido] DIFERENCIA off=0x%x n=%u etapa=%d\n", lane[1], n, stage);
+							}
+							if ((ShRapido::g_hits & 1023u) == 0) ShRapido::Report(static_cast<uint64_t>(m_renderer.GetGpu().GetFrameNum()));
+						} else if ((ShRapido::g_hits & 1023u) == 0) {
+							// (muestra 1/1024) rapido (frio) y luego el normal (caliente, reescribe lo mismo): ahorro por lo bajo.
+							// El marcador de antes vuelve para el normal (lo usa como tipo): queda lo del camino normal.
+							const auto     mk = GetUserDataMarker();
+							const uint64_t t0 = __rdtsc();
+							ShRapidoApply(*this, stage, lane[1], lane + 2, n);
+							const uint64_t t1 = __rdtsc();
+							SetUserDataMarker(mk);
+							(void)handler(*this, header & ~1u, lane + 1, rest, total_dw);
+							const uint64_t t2 = __rdtsc();
+							ShRapido::g_fast_cyc += t1 - t0;
+							ShRapido::g_norm_cyc += t2 - t1;
+							++ShRapido::g_samples;
+							ShRapido::Report(static_cast<uint64_t>(m_renderer.GetGpu().GetFrameNum()));
+						} else {
+							ShRapidoApply(*this, stage, lane[1], lane + 2, n);
+						}
+						cursor.offset_dw += n + 2u;
+						execution.m_made_progress = true;
+						++taken;
+						while (taken < RegLaneMaxPackets && cursor.offset_dw < total_dw &&
+						       cursor.commands[cursor.offset_dw] == 0x80000000u) {
+							pm4_clock.Next();
+							pm4_clock.Class(Pm4ClassOf(0));
+							pm4_clock.Key(0x80000000u); // (otros1)
+							cursor.offset_dw++;
+							++taken;
+						}
+						if (taken >= RegLaneMaxPackets || !lane_packet(cursor.commands.data(), cursor.offset_dw, total_dw)) break;
+						continue;
+					}
+				}
 				const uint32_t packet_dw = handler(*this, header & ~1u, lane + 1, rest, total_dw) + 1;
 				EXIT_IF(packet_dw > rest);
 				if (execution.m_suspended) {

@@ -9,7 +9,7 @@
 #include "local/tej-gen.h" // (tej-huecos: table-xpr.inc / native-xpr.inc)
 #include "local/indirect-tabla.h" // (indirect-tabla: table-xpr.inc)
 #include "local/bda-repite.h" // (bda-repite, KYTY_TECHO: solo mide; table-xpr.inc)
-#include "local/reuso-memo.h" // (reuso-memo: table-xpr.inc, KYTY_REUSO_ESTADO / KYTY_MEMO_DISPATCH)
+#include "local/reuso-memo.h" // (reuso-memo: table-xpr.inc, KYTY_MEMO_DISPATCH)
 #include "local/envio1.h" // (envio1: table-xpr.inc)
 #include "local/ds-nativo-sombras.h" // (F5 pase 2, =3/=1: el estado dinamico de los draws de la cascada marcada)
 #include "native/rn/rn-sombras.h" // (RENDER-NATIVO F2b: el estado dinamico de la cascada para las listas del hilo del juego)

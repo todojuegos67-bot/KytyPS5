@@ -1,14 +1,7 @@
 #pragma once
-// (reuso-memo, 12-07) Dos atajos del camino de tabla (table-xpr.inc), APAGADOS por defecto, cada uno con modo de
-// verificacion (=2: hace el camino normal y cuenta en que se habria diferenciado el atajo).
-//
-// KYTY_REUSO_ESTADO=1: un draw de tabla que no es "en sitio" solo porque su NativeXprDrawState es otro objeto
-// ("otro estado" del render-desglose, ~2.119 draws/f en Boletaria) se trata como en sitio cuando el ultimo draw de
-// tabla de este command buffer (misma generacion) dejo los MISMOS targets (id, serial, layout, access, subrecurso,
-// metadatos, slice), con el mismo set y sin que se moviera TextureCache::ImagesEpoch (ninguna barrera, registro,
-// metadato ni escritura de CPU de imagenes desde entonces): ni NativeXprEmitTargets ni TableTransit harian nada.
-// =2: se hace el camino normal igualmente; si mueve ImageStateEpoch (una barrera que el atajo se habria saltado) o
-// rechaza, cuenta una diferencia; mide su coste (lo que se ahorraria).
+// (reuso-memo, 12-07) Atajo del camino de tabla (table-xpr.inc), APAGADO por defecto, con modo de verificacion (=2: hace
+// el camino normal y cuenta en que se habria diferenciado el atajo). (KYTY_REUSO_ESTADO, el otro atajo, borrado el 12-08:
+// medido, ahorraba ~0,003 ms/f.)
 //
 // KYTY_MEMO_DISPATCH=1: un dispatch de tabla con el mismo par (y su epoca de catalogo) y la misma user data que la
 // ultima evaluacion de ese par no se evalua: se comprueban las paginas mapeadas de sus tramos y se releen sus palabras
@@ -41,19 +34,12 @@ namespace ReusoMemo {
 	std::fflush(stdout);
 	return m;
 }
-inline int EstadoMode() {
-	static const int m = ReadMode("KYTY_REUSO_ESTADO");
-	return m;
-}
 inline int MemoMode() {
 	static const int m = ReadMode("KYTY_MEMO_DISPATCH");
 	return m;
 }
 
 enum Cell : uint32_t {
-	// reuso por estado: draws "otro estado" (mismo cb), y por que no se reusan
-	EOtro, ESet, EEpoch, ESinPrevio, ENumTargets, EIdSerial, ELayout, ERango, EMeta, EReusable, EAciertos,
-	EDifs, ECiclosNormal, // (=2) diferencias y ciclos del camino normal en los reusables
 	// memo de dispatch
 	MLlamadas, MNoApto, MSinEntrada, MUserData, MMapa, MContenido, MAciertos, MDifs, MCiclosEval, MCiclosValidar,
 	MEvals, MValidaciones,
@@ -64,7 +50,7 @@ inline void Add(Cell c, uint64_t v = 1) { g[c].fetch_add(v, std::memory_order_re
 
 // Cada 5 s (mirado cada 256 llamadas): la linea, con los ns por ciclo TSC medidos en la propia ventana.
 inline void Tick() {
-	if (EstadoMode() == 0 && MemoMode() == 0) return;
+	if (MemoMode() == 0) return;
 	thread_local uint32_t n = 0;
 	if ((++n & 255u) != 0) return;
 	static std::atomic<int64_t> last_ns {0};
@@ -88,18 +74,6 @@ inline void Tick() {
 		last[i]          = v;
 	}
 	const auto us = [&](uint64_t cycles) { return static_cast<double>(cycles) * ns_per_tick / 1000.0; };
-	if (EstadoMode() != 0) {
-		// Ahorro: =2 lo mide (ciclos del camino normal en los reusables); =1 lo estima con la media de una =2 no hay: 0.
-		const double ahorro_us_s = us(d[ECiclosNormal]) / secs;
-		std::printf("[reuso-memo] estado (KYTY_REUSO_ESTADO=%d) por s: otro estado %.0f | no: otro set %.0f, imagenes "
-		            "cambiadas %.0f, sin previo %.0f, n targets %.0f, id/serial %.0f, layout/access %.0f, subrecurso %.0f, "
-		            "metadatos %.0f | reusables %.0f, reusados %.0f | diferencias (=2) %.0f | coste normal de los reusables "
-		            "(=2) %.1f us/s = %.3f us/draw\n",
-		            EstadoMode(), d[EOtro] / secs, d[ESet] / secs, d[EEpoch] / secs, d[ESinPrevio] / secs, d[ENumTargets] / secs,
-		            d[EIdSerial] / secs, d[ELayout] / secs, d[ERango] / secs, d[EMeta] / secs, d[EReusable] / secs,
-		            d[EAciertos] / secs, d[EDifs] / secs, ahorro_us_s,
-		            d[EReusable] != 0 ? us(d[ECiclosNormal]) / static_cast<double>(d[EReusable]) : 0.0);
-	}
 	if (MemoMode() != 0) {
 		const double eval_us = d[MEvals] != 0 ? us(d[MCiclosEval]) / static_cast<double>(d[MEvals]) : 0.0;
 		const double val_us  = d[MValidaciones] != 0 ? us(d[MCiclosValidar]) / static_cast<double>(d[MValidaciones]) : 0.0;
