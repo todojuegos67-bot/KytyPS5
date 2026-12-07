@@ -13,6 +13,7 @@
 #include "local/prot-lote-ab.h"   // (prot-lote-ab: KYTY_PROT_LOTE=1/2)
 #include "local/etiq-lote.h"      // (etiq-lote: KYTY_ETIQ_LOTE)
 #include "local/aplicar-reves.h"  // (aplicar-reves: KYTY_APLICAR_REVES / _AB)
+#include "local/ciclo-gpu.h"      // (ciclo-gpu: linea [ciclo-gpu], KYTY_CICLO_GPU=0 la apaga)
 
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "kernel/memory.h"
@@ -1432,6 +1433,7 @@ struct PageManager::Impl {
 		// again (ClearDeferredAfterProtect: no put-in at all). 052640: the release thread put in 43,216 pages/s, 2.28
 		// ms/frame, before anyone asked; how many of them the game would have touched is what this measures ("[raiz]":
 		// ASYNC RELEASE "fault" and "watched again before applied", LAZY "kept now", "store full").
+		CicloGpu::Nota(base_addr + first * PAGE_SIZE, base_addr + (first + count) * PAGE_SIZE); // (ciclo-gpu)
 		if (!ReleaseLazyOn()) QueueRelease(base_addr + first * PAGE_SIZE, base_addr + (first + count) * PAGE_SIZE);
 	}
 
