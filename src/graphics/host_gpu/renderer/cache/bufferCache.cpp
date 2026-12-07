@@ -738,10 +738,11 @@ void BufferCache::CullRazonNote(std::span<const std::pair<uint64_t, uint64_t>> r
 		uint64_t begin = 0, size = 0, n = 0;
 		bool     big = false, own = false;
 	};
-	static uint64_t n_b = 0, n_a_own = 0, n_a_other = 0, n_c = 0, n_total = 0, req_min = UINT64_MAX, req_max = 0;
+	static uint64_t n_bytes_ready = 0, n_b = 0, n_a_own = 0, n_a_other = 0, n_c = 0, n_total = 0, req_min = UINT64_MAX, req_max = 0;
 	static Writer   writers[64];
 	static uint32_t writer_count = 0, writer_lost = 0;
 	static auto     last = std::chrono::steady_clock::now();
+	(void)runs;
 	n_total++;
 	req_min = std::min(req_min, size), req_max = std::max(req_max, size);
 	const uint64_t completed = m_scheduler.GetMasterSemaphore().KnownGpuTick();
@@ -749,16 +750,20 @@ void BufferCache::CullRazonNote(std::span<const std::pair<uint64_t, uint64_t>> r
 	if (!m_gpu_writes_on || m_gpu_writes_from == UINT64_MAX || completed < m_gpu_writes_from) {
 		n_b++;
 	} else {
-		// The latest write overlapping the requested pages (the log's in-flight tail; linear, measurement only).
-		size_t found = 0;
+		// (cull-razon2) The latest write overlapping the requested 4 KiB pages themselves: what decided the slow path
+		// (the window's other pages were already narrowed by their own writers above). The first version searched the
+		// whole window's runs and counted as "otro" writers in other pages (e.g. a 0x5fa00-byte one for a 1-byte read).
+		const uint64_t page_begin = address & ~(TRACKER_PAGE_SIZE - 1);
+		const uint64_t page_end   = (address + size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+		size_t         found      = 0;
 		for (size_t i = m_gpu_writes.size(); i > m_gpu_writes_head && found == 0; --i) {
 			const auto& w = m_gpu_writes[i - 1];
-			for (const auto& [rb, re]: runs)
-				if (w.begin < re && rb < w.end) {
-					found = i;
-					break;
-				}
+			if (w.begin < page_end && page_begin < w.end) found = i;
 		}
+		// The latest unfinished writer of the requested bytes alone: below the open tick, a byte-exact decision would
+		// have sent this read to the transfer queue ("bytes listos").
+		const uint64_t bytes_tick = InflightWriteTick(address, address + size, completed, true);
+		if (bytes_tick < current) n_bytes_ready++;
 		if (found == 0 || GpuWriteTick(found - 1) < current) {
 			n_c++;
 		} else {
@@ -787,14 +792,16 @@ void BufferCache::CullRazonNote(std::span<const std::pair<uint64_t, uint64_t>> r
 		                   writers[i].big ? "grande" : "pequeno", writers[i].begin >> GpuWriteGranuleBits);
 	std::printf("[cull-razon] 5 s: %llu lecturas del cull detras de la cola grafica (pedidas %llu-%llu bytes): "
 	            "(a) escritor en el CB abierto %llu (propio: escribe los bytes pedidos %llu; otro: solo las mismas paginas %llu), "
-	            "(b) completed < m_gpu_writes_from %llu, (c) otra %llu | escritores mas frecuentes: %s%s\n",
+	            "(b) completed < m_gpu_writes_from %llu, (c) otra %llu | bytes listos (decision por bytes ira a cola rapida) %llu "
+		            "| escritores mas frecuentes: %s%s\n",
 	            static_cast<unsigned long long>(n_total), static_cast<unsigned long long>(req_min == UINT64_MAX ? 0 : req_min),
 	            static_cast<unsigned long long>(req_max), static_cast<unsigned long long>(n_a_own + n_a_other),
 	            static_cast<unsigned long long>(n_a_own), static_cast<unsigned long long>(n_a_other),
-	            static_cast<unsigned long long>(n_b), static_cast<unsigned long long>(n_c), top.empty() ? "-" : top.c_str(),
+	            static_cast<unsigned long long>(n_b), static_cast<unsigned long long>(n_c),
+		            static_cast<unsigned long long>(n_bytes_ready), top.empty() ? "-" : top.c_str(),
 	            writer_lost != 0 ? " (+otros)" : "");
 	std::fflush(stdout);
-	n_b = n_a_own = n_a_other = n_c = n_total = 0, req_min = UINT64_MAX, req_max = 0, writer_count = 0, writer_lost = 0;
+	n_bytes_ready = n_b = n_a_own = n_a_other = n_c = n_total = 0, req_min = UINT64_MAX, req_max = 0, writer_count = 0, writer_lost = 0;
 }
 
 bool BufferCache::ReadbackQueueReady(std::span<const std::pair<uint64_t, uint64_t>> ranges,
