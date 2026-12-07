@@ -1501,6 +1501,10 @@ std::atomic<uint32_t>   g_esp_threads {0};
 std::atomic<int64_t>    g_esp_any_exit_ns {0};
 std::atomic<uint32_t>   g_esp_any_exit_idx {0};
 std::atomic<uint64_t>   g_esp_rotated_frames {0}, g_esp_rotated_slow {0};
+// (pico-causa3) waits of ALL the game's job threads in the real frame, by kind (sum over threads): the cull-0xa1f290
+// readback wait is where the game waits for the render thread (log 20261207-103201: 1.36 ms each, ~950 ms/s in 5 s).
+std::atomic<int64_t>    g_esp_all_ns[10] {};
+std::atomic<uint32_t>   g_esp_all_n[10] {};
 thread_local EspState* t_esp = nullptr;
 EspState& Esp() {
 	if (t_esp == nullptr) {
@@ -1514,6 +1518,8 @@ void EsperasNote(int kind, int64_t ns, const void* ret) noexcept {
 	auto& e = *t_esp;
 	e.ns[kind] += ns;
 	e.n[kind]++;
+	g_esp_all_ns[kind].fetch_add(ns, std::memory_order_relaxed);
+	g_esp_all_n[kind].fetch_add(1, std::memory_order_relaxed);
 	const auto a = reinterpret_cast<uintptr_t>(ret);
 	for (uint32_t i = 0; i < e.site_count; ++i)
 		if (e.sites[i].ret == a && e.sites[i].kind == kind) {
@@ -1591,9 +1597,20 @@ void EsperasSuspend(bool entering) noexcept {
 			if (frame < g_esp_thr_ns) return;
 			g_esp_rotated_slow.fetch_add(1, std::memory_order_relaxed);
 			if (!EspLineAllowed(e, now)) return;
+			char   all[320] = {};
+			size_t au       = 0;
+			for (int k = 0; k < 10 && au < sizeof(all); ++k) {
+				const uint32_t n = g_esp_all_n[k].load(std::memory_order_relaxed);
+				if (n == 0) continue;
+				const int w = std::snprintf(all + au, sizeof(all) - au, "%s%s %.1f (%u)", au == 0 ? "" : ", ", EspKind[k],
+				                            static_cast<double>(g_esp_all_ns[k].load(std::memory_order_relaxed)) / 1e6, n);
+				if (w <= 0) break;
+				au += static_cast<size_t>(w);
+			}
 			std::printf("[pico-causa] fotograma del juego %.1f ms (unix_ms %llu): lo abrio el hilo %u y lo cierra el hilo %u "
-			            "(hilos de trabajo rotan) -> sin desglose por hilo; mirar [fps]/[juego3] de ese momento\n",
-			            static_cast<double>(frame) / 1e6, UnixMs(), any_idx, e.idx);
+			            "(hilos de trabajo rotan); esperas de TODOS los hilos del juego en este fotograma (ms suma, n): %s; "
+			            "cierra: CPU sin desglose\n",
+			            static_cast<double>(frame) / 1e6, UnixMs(), any_idx, e.idx, au == 0 ? "ninguna" : all);
 			std::fflush(stdout);
 			return;
 		}
@@ -1698,6 +1715,8 @@ void EsperasSuspend(bool entering) noexcept {
 	e.site_count = 0, e.site_lost = 0;
 	e.fault_n = 0, e.fault_ns = 0, e.fault_max_ns = 0, e.fsite_count = 0;
 	e.last_exit_ns = now, e.last_exit_cycles = cycles;
+	for (auto& v: g_esp_all_ns) v.store(0, std::memory_order_relaxed);
+	for (auto& v: g_esp_all_n) v.store(0, std::memory_order_relaxed);
 	g_esp_any_exit_ns.store(now, std::memory_order_relaxed);
 	g_esp_any_exit_idx.store(e.idx, std::memory_order_relaxed);
 }
