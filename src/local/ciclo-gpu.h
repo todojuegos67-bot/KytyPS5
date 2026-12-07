@@ -25,7 +25,7 @@ namespace CicloGpu {
 inline bool On() noexcept {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_CICLO_GPU");
-		const bool  r  = v == nullptr || v[0] != '0';
+		const bool  r  = v != nullptr && v[0] == '1'; // (12-07) apagada por defecto: ya cumplio; =1 la enciende
 		std::printf("[ciclo-gpu] KYTY_CICLO_GPU=%s: medida del ciclo deferred-release %s (solo cuenta)\n", r ? "1" : "0",
 		            r ? "ENCENDIDA" : "apagada");
 		std::fflush(stdout);

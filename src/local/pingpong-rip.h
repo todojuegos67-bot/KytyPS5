@@ -30,7 +30,7 @@ namespace PingpongRip {
 inline bool On() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_PINGPONG_RIP");
-		return !(v != nullptr && v[0] == '0');
+		return v != nullptr && v[0] == '1'; // (12-07) apagada por defecto: ya cumplio; =1 la enciende
 	}();
 	return on;
 }
