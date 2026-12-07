@@ -820,6 +820,10 @@ uint32_t g_follow_window = 1024, g_follow_threads = 16;
 // Adapted: no cap until an open of the game's fails (our read-ahead unchanged otherwise); KYTY_FILE_OPEN_MAX=<n> sets one
 // from the start (upstream's default: 49152).
 std::atomic<size_t> g_kept_open_max {std::numeric_limits<size_t>::max()};
+// (preabrir log) Opens of the 16 follow threads under way now / done so far: an APERTURA LENTA with them busy points
+// at our own read-ahead competing with the game's open.
+std::atomic<uint32_t> g_follow_in_flight {0};
+std::atomic<uint64_t> g_follow_opened {0};
 
 void FollowOpenThread() {
 	SetThreadName("Kyty.FileOpen");
@@ -838,8 +842,11 @@ void FollowOpenThread() {
 		}
 		const auto wide = WidePath(path);
 		if (wide.empty()) continue;
+		g_follow_in_flight.fetch_add(1, std::memory_order_relaxed);
 		HANDLE handle = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
 		                            FILE_ATTRIBUTE_NORMAL, nullptr);
+		g_follow_in_flight.fetch_sub(1, std::memory_order_relaxed);
+		g_follow_opened.fetch_add(1, std::memory_order_relaxed);
 		if (handle == INVALID_HANDLE_VALUE) continue; // (a file of an earlier session gone)
 		LARGE_INTEGER length {};
 		if (GetFileSizeEx(handle, &length) == 0) {
@@ -853,7 +860,8 @@ void FollowOpenThread() {
 	}
 }
 
-// (preabrir) KYTY_PREABRIR (on; =0 off): every recorded file opened once in the background, in recorded order, at
+// (preabrir) KYTY_PREABRIR (off by default; =1 on; log 20261207-194541-324: 21297 handles kept, the 24 slow opens all in
+// its 5 s wait, so no proof it helps): every recorded file opened once in the background, in recorded order, at
 // background priority (CPU and I/O), by two threads of their own, a few seconds after the start. The follow window only
 // opens the 1024 files after the one the game reads, so a jump elsewhere (Boss Rush, a warp) opened its files with the
 // game waiting: log 20261207-192720-074, 35 SLOW AprRead, 2702 ms, 2242 ms of it open= (files of 748 B-23 KB 57-325 ms
@@ -1012,8 +1020,10 @@ uint64_t OpenKeptReadFile(const std::string& path, uint64_t* size) {
 		}
 		static std::atomic<uint32_t> logged {0};
 		if (logged.fetch_add(1, std::memory_order_relaxed) < 200) {
-			std::printf("[preabrir] APERTURA LENTA %.1f ms (juego esperando) grabado=%d preabiertos=%llu archivo=%s\n", ms,
-			            recorded ? 1 : 0, static_cast<unsigned long long>(g_pre_opened.load() + g_pre_touched.load()), path.c_str());
+			std::printf("[preabrir] APERTURA LENTA %.1f ms (juego esperando) grabado=%d preabiertos=%llu seguidores_abriendo=%u "
+			            "seguidores_abiertos=%llu archivo=%s\n",
+			            ms, recorded ? 1 : 0, static_cast<unsigned long long>(g_pre_opened.load() + g_pre_touched.load()),
+			            g_follow_in_flight.load(), static_cast<unsigned long long>(g_follow_opened.load()), path.c_str());
 			std::fflush(stdout);
 		}
 	}
@@ -1254,18 +1264,21 @@ void FollowKeptFiles(const std::string& recording, const std::string& root) {
 		g_follow.out = std::fopen(recording.c_str(), "ab");
 		g_follow.on  = true;
 		for (uint32_t t = 0; t < g_follow_threads; ++t) std::thread(FollowOpenThread).detach();
-		// (preabrir) KYTY_PREABRIR=0: off. KYTY_PREABRIR_MAX=<n>: handles kept at most by it.
+		// (preabrir) Off by default; KYTY_PREABRIR=1: on (KYTY_PREABRIR_RETRASO=<s>, default 0). KYTY_PREABRIR_MAX=<n>: handles kept at most by it.
 		const char* pre = std::getenv("KYTY_PREABRIR");
-		if (pre == nullptr || pre[0] != '0') {
+		if (pre != nullptr && pre[0] == '1') {
+			uint32_t delay_s = 0; // (log 20261207-194541-324: all 24 slow opens fell in the old 5 s wait, preabiertos=0)
+			if (const char* value = std::getenv("KYTY_PREABRIR_RETRASO"); value != nullptr && *value != '\0')
+				delay_s = static_cast<uint32_t>(std::clamp<unsigned long>(std::strtoul(value, nullptr, 10), 0ul, 60ul));
 			if (const char* value = std::getenv("KYTY_PREABRIR_MAX"); value != nullptr && *value != '\0')
 				g_pre_max = std::clamp<size_t>(std::strtoull(value, nullptr, 10), 0, 60000);
-			std::printf("[preabrir] ON: %zu archivos grabados se abriran en fondo (2 hilos, prioridad baja, tras 5 s), tope de "
-			            "handles %zu\n",
-			            g_follow.paths.size(), g_pre_max);
+			std::printf("[preabrir] ON (KYTY_PREABRIR=1): %zu archivos grabados se abriran en fondo (2 hilos, prioridad baja, tras %u s), "
+			            "tope de handles %zu\n",
+			            g_follow.paths.size(), delay_s, g_pre_max);
 			std::fflush(stdout);
-			for (int t = 0; t < 2; ++t) std::thread(PreOpenThread, 5u).detach();
+			for (int t = 0; t < 2; ++t) std::thread(PreOpenThread, delay_s).detach();
 		} else {
-			std::printf("[preabrir] OFF (KYTY_PREABRIR=0)\n");
+			std::printf("[preabrir] OFF por defecto (KYTY_PREABRIR=1 lo enciende)\n");
 		}
 	});
 }
