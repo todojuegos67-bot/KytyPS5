@@ -516,6 +516,14 @@ inline std::atomic<int>  g_iso_noimport_changed {0}; // +1 encendido (el hilo de
 	}
 	return -1;
 }
+// (v19d) Ultimo uso servido EN VIVO de cada granulo (V# o BDA, cualquier hilo/cola): tick de Vulkan y fotograma traducido
+// del uso. La cuarentena no suelta un bloque mientras (a) la GPU no haya terminado el tick del ultimo uso de sus granulos
+// ni (b) hayan pasado HoldFrames() fotogramas traducidos desde ese uso: un uso tardio (cola de computo ParQueues por
+// detras del limite de fotograma grafico, listas grabadas en otros hilos) alarga la retencion en vez de leer un bloque
+// ya reescrito. Antes: solo "consumed >= frame_al_liberar + 3" y el tick de ESE momento.
+inline std::atomic<uint64_t> g_ro_use_tick[kRoSlots] {};
+inline std::atomic<uint64_t> g_ro_use_frame[kRoSlots] {};
+inline std::atomic<uint64_t> g_hold_extended {0};
 // Granulo sin vigilar (estado 1 o 2).
 [[nodiscard]] inline bool RoGranuleUnwatched(uint64_t g) noexcept {
 	const int s = RoSlot(g, false);
@@ -531,6 +539,7 @@ inline std::atomic<int>  g_iso_noimport_changed {0}; // +1 encendido (el hilo de
 		if (RoGranuleUnwatched(g)) return true;
 	return false;
 }
+inline void NoteLiveUse(uint64_t vaddr, uint64_t size, uint64_t tick) noexcept;
 // (v19c) Algun granulo LIBRE (soltado de la cuarentena) en [vaddr, size): si se sirve uno asi al traducir, la cuarentena
 // lo solto antes de que se tradujera el trabajo que lo lee (corrupcion invisible a la verificacion en vuelo).
 inline std::atomic<uint64_t> g_read_freed {0};
@@ -541,6 +550,16 @@ inline std::atomic<uint64_t> g_read_freed {0};
 		if (s >= 0 && g_ro_state[s].load(std::memory_order_acquire) == RoFreeUnwatched) return true;
 	}
 	return false;
+}
+inline void NoteLiveUse(uint64_t vaddr, uint64_t size, uint64_t tick) noexcept {
+	if (size == 0) return;
+	const uint64_t frame = g_guest_consumed.load(std::memory_order_acquire);
+	for (uint64_t g = vaddr >> kRoShift; g <= (vaddr + size - 1) >> kRoShift; ++g) {
+		const int s = RoSlot(g, false);
+		if (s < 0) continue;
+		for (uint64_t t = g_ro_use_tick[s].load(std::memory_order_relaxed); tick > t && !g_ro_use_tick[s].compare_exchange_weak(t, tick);) {}
+		for (uint64_t f = g_ro_use_frame[s].load(std::memory_order_relaxed); frame > f && !g_ro_use_frame[s].compare_exchange_weak(f, frame);) {}
+	}
 }
 // Todo [vaddr, vaddr + size) sin vigilar (la copia por epoca solo para esos rangos).
 [[nodiscard]] inline bool RoAll(uint64_t vaddr, uint64_t size) noexcept {
@@ -811,6 +830,24 @@ inline void TakeReleasable(std::vector<Held>& out, Current&& current, Completed&
 	for (size_t r = 0; r < g_held.size(); ++r) {
 		Held& h = g_held[r];
 		if (h.tick == 0 && consumed >= h.need) h.tick = current();
+		if (h.tick != 0) { // (v19d) ultimo uso en vivo de sus granulos: frames de margen y tick terminado
+			uint64_t ut = 0, uf = 0;
+			for (uint64_t i = 0; i < 120; ++i) {
+				if (((h.bits[i >> 6] >> (i & 63)) & 1u) == 0) continue;
+				const uint64_t a = h.base + i * h.block;
+				for (uint64_t g = a >> kRoShift; g <= (a + h.block - 1) >> kRoShift; ++g) {
+					const int s = RoSlot(g, false);
+					if (s < 0) continue;
+					ut = (std::max)(ut, g_ro_use_tick[s].load(std::memory_order_acquire));
+					uf = (std::max)(uf, g_ro_use_frame[s].load(std::memory_order_acquire));
+				}
+			}
+			if (consumed < uf + HoldFrames() || (ut > h.tick && !completed(ut))) {
+				if (ut > h.tick || uf + HoldFrames() > h.need) g_hold_extended.fetch_add(1, std::memory_order_relaxed);
+				g_held[w++] = h;
+				continue;
+			}
+		}
 		if (h.tick != 0 && completed(h.tick)) {
 			out.push_back(h);
 			continue;

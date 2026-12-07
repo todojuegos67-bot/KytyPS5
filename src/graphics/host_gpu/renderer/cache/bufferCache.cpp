@@ -2829,7 +2829,8 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 	// Lo demas del arena (la instancia tag 41, que escribe la GPU) va por la cache como sin FRAME-NATIVO2.
 	// (v13, =6) Rangos enteros sin vigilar dentro de un arena importado: el VkBuffer del arena, en vivo.
 	const int i = FrameNativo2::Nativo()      ? (!FrameNativo2::g_iso_obtain.load(std::memory_order_relaxed) && // (v18d: aislar)
-                                              FrameNativo2::RoAll(vaddr, size) ? FrameNativo2::FindSafe(vaddr, size) : -1) // (v16: lejos del final)
+                                              FrameNativo2::RoAll(vaddr, size) && !FrameNativo2::RoAnyFreed(vaddr, size) // (v19d: nunca un bloque libre)
+                                                  ? FrameNativo2::FindSafe(vaddr, size) : -1) // (v16: lejos del final)
 	              : FrameNativo2::SoloLectura() ? (FrameNativo2::RoAll(vaddr, size) ? 0 : -1)
 	                                            : FrameNativo2::Find(vaddr, size);
 	if (i < 0) {
@@ -3110,12 +3111,14 @@ static void FrameNativo2Report6() {
 		                        FrameNativo2::g_v12_enter_ranges.load()};
 		std::printf("[frame-nativo2 v19 coste] por fotograma (import %s): usos tras la parte nativa %.0f; escritos/texel en arena "
 		            "%.0f, fuera %.0f; lecturas en arena (camino normal) %.0f; REPETIDOS misma epoca %.0f; bloques con imagenes "
-		            "%.1f, imagenes invalidadas por FN2 %.1f; bloques que entran %.1f; LEIDOS YA SOLTADOS por la cuarentena (total, debe ser 0) %llu\n",
+		            "%.1f, imagenes invalidadas por FN2 %.1f; bloques que entran %.1f; usos de bloques YA SOLTADOS por la cuarentena (total; v19d los manda al camino normal: >0 = la cuarentena soltaba antes de tiempo) %llu; "
+		            "retenciones alargadas por un uso tardio (v19d) %llu\n",
 		            FrameNativo2::g_iso_noimport.load() ? "APAGADO" : "encendido", static_cast<double>(c[0] - l[0]) / f,
 		            static_cast<double>(c[1] - l[1]) / f, static_cast<double>(c[2] - l[2]) / f, static_cast<double>(c[3] - l[3]) / f,
 		            static_cast<double>(c[4] - l[4]) / f, static_cast<double>(c[5] - l[5]) / f, static_cast<double>(c[6] - l[6]) / f,
 		            static_cast<double>(c[7] - l[7]) / f,
-		            static_cast<unsigned long long>(FrameNativo2::g_read_freed.load(std::memory_order_relaxed)));
+		            static_cast<unsigned long long>(FrameNativo2::g_read_freed.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(FrameNativo2::g_hold_extended.load(std::memory_order_relaxed)));
 		for (int k = 0; k < 8; ++k) l[k] = c[k];
 		lh = h;
 		lm = m;
@@ -4925,13 +4928,33 @@ void BufferCache::EnsureBdaReadable(std::span<const GuestRange> ranges) {
 			const uint64_t head = std::max<uint64_t>(std::min(range.size, HeadBytes), 1);
 			bda_ready = gpu_thread || FrameNativo2::BdaReady();
 			if (!FrameNativo2::g_iso_bda.load(std::memory_order_relaxed) && bda_ready && // (v18d: aislar; otros hilos al dia)
-			    FrameNativo2::RoAll(range.address, head) && FrameNativo2::Find(range.address, head) >= 0) {
+			    FrameNativo2::RoAll(range.address, head) && !FrameNativo2::RoAnyFreed(range.address, head) && // (v19d)
+			    FrameNativo2::Find(range.address, head) >= 0) {
 				FrameNativo2::g_n6_bda_native.fetch_add(1, std::memory_order_relaxed);
-				if (FrameNativo2::RoAnyFreed(range.address, head)) FrameNativo2::g_read_freed.fetch_add(1, std::memory_order_relaxed);
+				// (v19d) El rango entero (no solo la cabeza): la GPU puede leer todo lo que el plan BDA acota.
+				FrameNativo2::NoteLiveUse(range.address, std::clamp<uint64_t>(range.size, 1, uint64_t {16} << 20u), m_scheduler.CurrentTick());
 				FrameNativo2::SampleServed(range.address, head, m_scheduler.CurrentTick()); // (v18b: ruta BDA tambien verificada)
 				continue;
 			}
 			FrameNativo2::g_n6_bda_normal.fetch_add(1, std::memory_order_relaxed);
+			// (v19d) Camino normal con paginas sin vigilar dentro: (a) en otro hilo sin las entradas BDA al dia (bda_ready
+			// falso) esas paginas aun apuntan a buferes de la cache que nadie marco (sin vigilancia no hay fallo de
+			// escritura): se leia la copia VIEJA; (b) bloques libres o rangos en el borde. Lo sin vigilar del rango pasa
+			// a CPU-modificado (paginas enteras, hasta 1 MiB) y se sube abajo como sin FN2. Las entradas que ya apuntan al
+			// arena siguen leyendo en vivo (correcto igual). Se apunta como uso para la cuarentena.
+			if (FrameNativo2::RoAny(range.address, std::max<uint64_t>(range.size, 1))) {
+				const uint64_t mask  = (uint64_t {1} << PageTable::kPageBits) - 1;
+				const uint64_t begin = range.address & ~mask;
+				const uint64_t end   = (range.address + std::max<uint64_t>(std::min(range.size, uint64_t {1} << 20u), 1) + mask) & ~mask;
+				uint64_t       rb = 0, re = 0;
+				for (uint64_t at = begin; at < end && FrameNativo2::RoNextRun(at, end, &rb, &re); at = re) {
+					const uint64_t pb = rb & ~mask, pe = (re + mask) & ~mask;
+					if (pe > pb && IsGpuMapped(pb, pe - pb)) (void)m_memory_tracker.MarkRegionAsCpuDirtyKeepProtection(pb, pe - pb);
+				}
+				FrameNativo2::NoteLiveUse(range.address, std::clamp<uint64_t>(range.size, 1, uint64_t {16} << 20u), m_scheduler.CurrentTick());
+				if (FrameNativo2::RoAnyFreed(range.address, std::max<uint64_t>(range.size, 1)))
+					FrameNativo2::g_read_freed.fetch_add(1, std::memory_order_relaxed);
+			}
 		} else if (FrameNativo2::Wanted() && !FrameNativo2::Live()) {
 			constexpr uint64_t ArenaBytes = uint64_t {1} << 20u;
 			if (FrameNativo2::SoloLectura() && !AsyncUpload::t_worker && !CommandScheduler::InDeferredOperation() &&
@@ -6083,7 +6106,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		FrameNativo2::CountUse(vaddr, size, is_written || is_texel_buffer, FrameNativo2::Touching(vaddr, size) >= 0);
 	if (FrameNativo2::Wanted() && !is_written && !is_texel_buffer) {
 		if (const auto native = FrameNativo2Obtain(vaddr, size); native.first != nullptr) {
-			if (FrameNativo2::RoAnyFreed(vaddr, size)) FrameNativo2::g_read_freed.fetch_add(1, std::memory_order_relaxed); // (v19c)
+			FrameNativo2::NoteLiveUse(vaddr, size, m_scheduler.CurrentTick()); // (v19d: la cuarentena espera a este uso)
 			return native;
 		}
 		// (v2) Other uses (texel, written) of an excluded arena go the old way, but its pages are never protected again:
