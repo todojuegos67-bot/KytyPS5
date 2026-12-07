@@ -663,13 +663,18 @@ void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t caller) {
 	// (cull-flush) A write into pages a culling-bits read found behind the graphics queue: its buffer goes at the next
 	// submission point (the scheduler dates the writes first, through StampGpuWrites).
 	if (!big && CullFlush::On() && m_gpu_writes_on && m_gpu_writes_from != UINT64_MAX)
+	{
+		// (enfriado) Solo granulos no caducados; la peticion lleva la edad del mas reciente (todos se miran, sin break,
+		// para que los caducados se borren y la edad sea la minima).
+		uint64_t best = UINT64_MAX;
 		for (auto g = vaddr >> GpuWriteGranuleBits; g <= (vaddr + size - 1) >> GpuWriteGranuleBits; ++g)
-			if (CullFlush::Hot(g)) {
-				CullFlush::g_stamp_ctx = this;
-				CullFlush::g_stamp     = [](void* self) { static_cast<BufferCache*>(self)->StampGpuWrites(); };
-				CullFlush::Want();
-				break;
-			}
+			if (uint64_t age = 0; CullFlush::Hot(g, &age) && age < best) best = age;
+		if (best != UINT64_MAX) {
+			CullFlush::g_stamp_ctx = this;
+			CullFlush::g_stamp     = [](void* self) { static_cast<BufferCache*>(self)->StampGpuWrites(); };
+			CullFlush::Want(best);
+		}
+	}
 	m_gpu_writes.push_back({vaddr, vaddr + size, big, SyncStats::Enabled() ? SyncStats::g_shader : 0, caller});
 	if (big) {
 		m_gpu_big_writes.push_back(m_gpu_writes_base + m_gpu_writes.size() - 1);

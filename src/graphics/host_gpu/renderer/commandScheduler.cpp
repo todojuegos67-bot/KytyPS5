@@ -312,6 +312,7 @@ bool CommandScheduler::CullFlushNow() {
 	CullFlush::g_want.store(false, std::memory_order_relaxed);
 	if (CullFlush::g_this_frame.load(std::memory_order_relaxed) >= CullFlush::MaxPerFrame()) {
 		CullFlush::g_tope.fetch_add(1, std::memory_order_relaxed);
+		CullFlush::g_want_age.store(UINT64_MAX, std::memory_order_relaxed);
 		return false;
 	}
 	if (CullFlush::g_stamp != nullptr) CullFlush::g_stamp(CullFlush::g_stamp_ctx);
@@ -320,6 +321,7 @@ bool CommandScheduler::CullFlushNow() {
 	CullFlush::g_this_frame.fetch_add(1, std::memory_order_relaxed); // (only submissions actually made)
 	CullFlush::NoteTick(tick);
 	CullFlush::g_envios.fetch_add(1, std::memory_order_relaxed);
+	CullFlush::NoteSent();
 	return true;
 }
 
@@ -899,6 +901,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	m_recorded_draws      = 0;
 	m_flush_deferred      = false;
 	CullFlush::g_want.store(false, std::memory_order_relaxed); // (cull-flush: the writer went with this one)
+	CullFlush::g_want_age.store(UINT64_MAX, std::memory_order_relaxed);
 	return tick;
 }
 
