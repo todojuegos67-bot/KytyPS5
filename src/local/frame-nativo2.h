@@ -524,6 +524,44 @@ inline std::atomic<int>  g_iso_noimport_changed {0}; // +1 encendido (el hilo de
 inline std::atomic<uint64_t> g_ro_use_tick[kRoSlots] {};
 inline std::atomic<uint64_t> g_ro_use_frame[kRoSlots] {};
 inline std::atomic<uint64_t> g_hold_extended {0};
+// (v19f) Ticks PENDIENTES (commandScheduler.h PendingTick = 1<<62): CurrentTick() en un hilo con grabador (especulacion
+// speculation.cpp:740, grabadores de descriptores) devuelve pending_tick, no un tick de Vulkan. v19d lo guardaba en
+// g_ro_use_tick (max): ese granulo quedaba con un tick que ninguna GPU alcanza -> retenido PARA SIEMPRE (fuga de la
+// cuarentena; max retenidos 565 MiB en 094709). Ahora el pendiente va aparte y se traduce al tick real cuando
+// Speculation::ResolvePending lo resuelve (OnPendingResolved); sin resolver, la retencion espera.
+inline constexpr uint64_t    kPendingTick = uint64_t {1} << 62u;
+inline std::atomic<uint64_t> g_ro_use_pend[kRoSlots] {};
+inline constexpr uint64_t    kPendRing = 8192;
+inline std::atomic<uint64_t> g_pend_key[kPendRing] {}, g_pend_tick[kPendRing] {};
+inline std::atomic<uint64_t> g_use_pending {0}, g_hold_pending_wait {0}, g_pend_resolved {0};
+inline void OnPendingResolved(uint64_t pending, uint64_t tick) noexcept {
+	if (pending < kPendingTick) return;
+	const uint64_t i = pending & (kPendRing - 1);
+	g_pend_tick[i].store(tick, std::memory_order_relaxed);
+	g_pend_key[i].store(pending, std::memory_order_release);
+	g_pend_resolved.fetch_add(1, std::memory_order_relaxed);
+}
+// Tick real de un pendiente: true y *tick si ya se resolvio (o es tan viejo que su entrada se reutilizo); false si no.
+[[nodiscard]] inline bool PendingTickOf(uint64_t pending, uint64_t* tick) noexcept {
+	const uint64_t i = pending & (kPendRing - 1);
+	const uint64_t k = g_pend_key[i].load(std::memory_order_acquire);
+	if (k == pending) {
+		*tick = g_pend_tick[i].load(std::memory_order_relaxed);
+		return g_pend_key[i].load(std::memory_order_acquire) == pending;
+	}
+	if (k > pending) { // (entrada reutilizada por 8192 traducciones despues: resuelto hace mucho)
+		*tick = 0;
+		return true;
+	}
+	return false;
+}
+// (v19f) Fotogramas que el juego ya ENVIO (FrameBoundary encolado, graphicsRun.cpp) frente a los traducidos
+// (g_guest_consumed). La cuarentena v13..v19e sellaba con consumed_al_liberar + HoldFrames: si el juego va mas de
+// HoldFrames fotogramas por delante de la traduccion, el bloque se soltaba ANTES de traducir el trabajo que lo lee.
+inline std::atomic<uint64_t> g_guest_submitted {0};
+inline std::atomic<uint64_t> g_hold_lag_sum {0}, g_hold_lag_n {0}, g_hold_lag_max {0}, g_hold_early {0};
+// (v19f) N real del anillo de NextFrame 0x811860 ([self+0x94]) de la instancia del bucle, y su idx [+0x90].
+inline std::atomic<uint32_t> g_ring_n {0}, g_ring_n_min {~0u}, g_ring_n_max {0};
 // Granulo sin vigilar (estado 1 o 2).
 [[nodiscard]] inline bool RoGranuleUnwatched(uint64_t g) noexcept {
 	const int s = RoSlot(g, false);
@@ -557,9 +595,12 @@ inline void NoteLiveUse(uint64_t vaddr, uint64_t size, uint64_t tick) noexcept {
 	for (uint64_t g = vaddr >> kRoShift; g <= (vaddr + size - 1) >> kRoShift; ++g) {
 		const int s = RoSlot(g, false);
 		if (s < 0) continue;
-		for (uint64_t t = g_ro_use_tick[s].load(std::memory_order_relaxed); tick > t && !g_ro_use_tick[s].compare_exchange_weak(t, tick);) {}
+		for (uint64_t t = g_ro_use_tick[s].load(std::memory_order_relaxed); tick < kPendingTick && tick > t && !g_ro_use_tick[s].compare_exchange_weak(t, tick);) {}
 		for (uint64_t f = g_ro_use_frame[s].load(std::memory_order_relaxed); frame > f && !g_ro_use_frame[s].compare_exchange_weak(f, frame);) {}
+		if (tick >= kPendingTick) // (v19f: pendiente aparte; nunca en g_ro_use_tick)
+			for (uint64_t p = g_ro_use_pend[s].load(std::memory_order_relaxed); tick > p && !g_ro_use_pend[s].compare_exchange_weak(p, tick);) {}
 	}
+	if (tick >= kPendingTick) g_use_pending.fetch_add(1, std::memory_order_relaxed);
 }
 // Todo [vaddr, vaddr + size) sin vigilar (la copia por epoca solo para esos rangos).
 [[nodiscard]] inline bool RoAll(uint64_t vaddr, uint64_t size) noexcept {
@@ -811,6 +852,17 @@ inline void HoldFreed(uint64_t parent, uint64_t chunk, uint64_t base, uint64_t b
 	h.bits[1] = keep[1];
 	h.frame   = g_guest_consumed.load(std::memory_order_acquire);
 	h.need    = h.frame + HoldFrames(); // (v13b: 3 por defecto; KYTY_FRAME_NATIVO2_HOLD=2..8)
+	{ // (v19f) y nunca antes de traducir todo lo que el juego ya envio al liberar (+1: su limite de fotograma)
+		const uint64_t sub = g_guest_submitted.load(std::memory_order_acquire);
+		const uint64_t lag = sub > h.frame ? sub - h.frame : 0;
+		g_hold_lag_sum.fetch_add(lag, std::memory_order_relaxed);
+		g_hold_lag_n.fetch_add(1, std::memory_order_relaxed);
+		for (uint64_t mx = g_hold_lag_max.load(std::memory_order_relaxed); lag > mx && !g_hold_lag_max.compare_exchange_weak(mx, lag);) {}
+		if (sub + 1 > h.need) {
+			g_hold_early.fetch_add(1, std::memory_order_relaxed); // (v19e la habria soltado antes de traducir su trabajo)
+			h.need = sub + 1;
+		}
+	}
 	const uint64_t n = static_cast<uint64_t>(std::popcount(keep[0]) + std::popcount(keep[1]));
 	const uint64_t now = g_n6_held_blocks.fetch_add(n, std::memory_order_relaxed) + n;
 	g_n6_held_total.fetch_add(n, std::memory_order_relaxed);
@@ -832,6 +884,7 @@ inline void TakeReleasable(std::vector<Held>& out, Current&& current, Completed&
 		if (h.tick == 0 && consumed >= h.need) h.tick = current();
 		if (h.tick != 0) { // (v19d) ultimo uso en vivo de sus granulos: frames de margen y tick terminado
 			uint64_t ut = 0, uf = 0;
+			bool     pend_wait = false;
 			for (uint64_t i = 0; i < 120; ++i) {
 				if (((h.bits[i >> 6] >> (i & 63)) & 1u) == 0) continue;
 				const uint64_t a = h.base + i * h.block;
@@ -840,9 +893,15 @@ inline void TakeReleasable(std::vector<Held>& out, Current&& current, Completed&
 					if (s < 0) continue;
 					ut = (std::max)(ut, g_ro_use_tick[s].load(std::memory_order_acquire));
 					uf = (std::max)(uf, g_ro_use_frame[s].load(std::memory_order_acquire));
+					if (const uint64_t p = g_ro_use_pend[s].load(std::memory_order_acquire); p != 0) { // (v19f)
+						uint64_t rt = 0;
+						if (!PendingTickOf(p, &rt)) pend_wait = true;
+						else ut = (std::max)(ut, rt);
+					}
 				}
 			}
-			if (consumed < uf + HoldFrames() || (ut > h.tick && !completed(ut))) {
+			if (pend_wait) g_hold_pending_wait.fetch_add(1, std::memory_order_relaxed);
+			if (pend_wait || consumed < uf + HoldFrames() || (ut > h.tick && !completed(ut))) {
 				if (ut > h.tick || uf + HoldFrames() > h.need) g_hold_extended.fetch_add(1, std::memory_order_relaxed);
 				g_held[w++] = h;
 				continue;

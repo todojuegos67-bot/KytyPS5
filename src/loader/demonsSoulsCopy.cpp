@@ -759,6 +759,13 @@ uint64_t KYTY_SYSV_ABI TagFreeHook(uint64_t parent, uint64_t key) {
 
 void KYTY_SYSV_ABI NextFrameHook(uint64_t self) {
 	::FrameNativo2::OnNextFrame(reinterpret_cast<uint64_t>(__builtin_return_address(0))); // (entrada por jmp: el llamador)
+	if (self != 0 && reinterpret_cast<uint64_t>(__builtin_return_address(0)) == ::FrameNativo2::g_frame_loop_ret.load(std::memory_order_relaxed)) {
+		// (v19f) N real del anillo: idx=([+0x90]+1)%[+0x94] (Ghidra 0x811860)
+		const uint32_t n = *reinterpret_cast<const volatile uint32_t*>(self + 0x94);
+		::FrameNativo2::g_ring_n.store(n, std::memory_order_relaxed);
+		for (uint32_t v = ::FrameNativo2::g_ring_n_min.load(std::memory_order_relaxed); n < v && !::FrameNativo2::g_ring_n_min.compare_exchange_weak(v, n);) {}
+		for (uint32_t v = ::FrameNativo2::g_ring_n_max.load(std::memory_order_relaxed); n > v && !::FrameNativo2::g_ring_n_max.compare_exchange_weak(v, n);) {}
+	}
 	if ((::FrameNativo2::NoProt() || ::FrameNativo2::SoloLectura()) && ::FrameNativo2::g_vtable_ok.load(std::memory_order_relaxed) != 1 && self != 0) {
 		// (v9) Comprobacion con datos: padre = [self+0x88]; su vtable[+0x100] debe ser FreeTag (eboot+0x7fe540) (hasta
 		// que una instancia coincida: otra con otro padre, p. ej. el de 0x2eedbe0 / 0x808b00, solo se imprime una vez).

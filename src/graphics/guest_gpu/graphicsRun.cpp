@@ -554,6 +554,7 @@ void GuestGpu::Done() {
 			boundary.type = SubmissionType::FrameBoundary;
 			Enqueue(std::move(boundary));
 			++m_submitted_frame;
+			FrameNativo2::g_guest_submitted.fetch_add(1, std::memory_order_acq_rel); // (FRAME-NATIVO2 v19f: enviado)
 			m_graphics_done = true;
 			return;
 		}

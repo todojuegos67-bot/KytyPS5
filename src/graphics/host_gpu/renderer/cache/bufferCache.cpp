@@ -3119,6 +3119,24 @@ static void FrameNativo2Report6() {
 		            static_cast<double>(c[7] - l[7]) / f,
 		            static_cast<unsigned long long>(FrameNativo2::g_read_freed.load(std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(FrameNativo2::g_hold_extended.load(std::memory_order_relaxed)));
+		{ // (v19f) cuarentena frente al anillo de NextFrame y a los fotogramas en vuelo; usos con tick pendiente
+			const uint64_t ln = FrameNativo2::g_hold_lag_n.load(std::memory_order_relaxed);
+			std::printf("[frame-nativo2 v19f] anillo NextFrame N=%u (min %u, max %u); fotogramas enviados %llu, traducidos %llu "
+			            "(por delante ahora %lld); al liberar el juego iba por delante de la traduccion %.2f fotogramas de media "
+			            "(max %llu); retenciones que v19e habria soltado ANTES de traducir su trabajo %llu (ahora esperan); usos "
+			            "en vivo con tick PENDIENTE (especulacion) %llu, resueltos %llu, retenciones esperando un pendiente %llu\n",
+			            FrameNativo2::g_ring_n.load(), FrameNativo2::g_ring_n_min.load() == ~0u ? 0u : FrameNativo2::g_ring_n_min.load(),
+			            FrameNativo2::g_ring_n_max.load(),
+			            static_cast<unsigned long long>(FrameNativo2::g_guest_submitted.load()),
+			            static_cast<unsigned long long>(FrameNativo2::g_guest_consumed.load()),
+			            static_cast<long long>(FrameNativo2::g_guest_submitted.load() - FrameNativo2::g_guest_consumed.load()),
+			            ln ? static_cast<double>(FrameNativo2::g_hold_lag_sum.load()) / static_cast<double>(ln) : 0.0,
+			            static_cast<unsigned long long>(FrameNativo2::g_hold_lag_max.load()),
+			            static_cast<unsigned long long>(FrameNativo2::g_hold_early.load()),
+			            static_cast<unsigned long long>(FrameNativo2::g_use_pending.load()),
+			            static_cast<unsigned long long>(FrameNativo2::g_pend_resolved.load()),
+			            static_cast<unsigned long long>(FrameNativo2::g_hold_pending_wait.load()));
+		}
 		for (int k = 0; k < 8; ++k) l[k] = c[k];
 		lh = h;
 		lm = m;

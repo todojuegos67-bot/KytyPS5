@@ -1,6 +1,7 @@
 #include "graphics/guest_gpu/speculation.h"
 #include "local/buffercache-par.h" // (buffercache-par, KYTY_BC_PAR)
 #include "local/live-census.h" // (par3-medida)
+#include "local/frame-nativo2.h" // (FRAME-NATIVO2 v19f: pendientes -> tick real)
 #include "local/par-render.h"  // (par-render: DCB en vuelo, parte empujada)
 #include "local/techo.h"       // (par3-medida)
 
@@ -1275,6 +1276,7 @@ void Speculation::ShadowRelease(uint64_t pending, uint64_t tick) {
 }
 
 void Speculation::ResolvePending(Translator& translator, uint64_t pending, uint64_t tick) {
+	::FrameNativo2::OnPendingResolved(pending, tick); // (v19f: la cuarentena de FN2 espera a este tick, no al pendiente)
 	translator.table_upload->ResolvePendingTicks(pending, tick);
 	translator.shader_upload->ResolvePendingTicks(pending, tick);
 	translator.draw->ResolvePendingTicks(pending, tick);
