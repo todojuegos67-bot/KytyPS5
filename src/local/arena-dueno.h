@@ -263,16 +263,20 @@ inline void Report() noexcept {
 
 // Cache de buferes (ObtainBuffer): cada uso por la GPU.
 inline void OnGpuUse(uint64_t vaddr, uint64_t size, bool written) noexcept {
-	static std::atomic<uint32_t> tick {0};
-	if ((tick.fetch_add(1, std::memory_order_relaxed) & 1023u) == 0) Report();
+	// (12-07, FN2 v18d) Por hilo y 1 de cada 16 (cuentas x16): el contador compartido y los de la instancia, tocados por
+	// 10 hilos grabadores en cada ObtainBuffer (~600k/s), eran rebote de linea de cache. Solo estadistica.
+	thread_local uint32_t tick = 0;
+	if ((++tick & 15u) != 0) return;
+	if ((tick & 16383u) == 0) Report();
+	size *= 16;
 	int i = Owner(vaddr);
 	if (i < 0 && Dos()) i = OwnerB(vaddr); // (paso 0: el otro padre)
 	if (i < 0) return;
 	if (written) {
-		g_inst[i].w_n.fetch_add(1, std::memory_order_relaxed);
+		g_inst[i].w_n.fetch_add(16, std::memory_order_relaxed);
 		g_inst[i].w_b.fetch_add(size, std::memory_order_relaxed);
 	} else {
-		g_inst[i].r_n.fetch_add(1, std::memory_order_relaxed);
+		g_inst[i].r_n.fetch_add(16, std::memory_order_relaxed);
 		g_inst[i].r_b.fetch_add(size, std::memory_order_relaxed);
 	}
 }

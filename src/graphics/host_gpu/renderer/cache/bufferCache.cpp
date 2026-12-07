@@ -2107,6 +2107,10 @@ inline std::vector<std::pair<uint64_t, uint64_t>> g_fn2_bda_enter, g_fn2_bda_res
 // (v11, =4) Hilo de la GPU: los bloques que vuelven a la vigilancia (AllocTag los dio a una instancia vigilada, o la red
 // de seguridad vio una escritura de la GPU): la CPU los escribio sin que el tracker lo viera, asi que pasan enteros a
 // CPU-modificados (lo que la GPU tuviera alli se suelta antes: nunca los dos estados a la vez).
+// (v18d) Bloques que VUELVEN a la vigilancia: sus imagenes se hicieron mientras las paginas estaban RW y sin vigilar (la
+// cache de texturas no vio lo que el juego escribio entonces) y FlushTexturesV12 solo mira rangos aun sin vigilar: antes
+// nunca se invalidaban -> textura vieja hasta que algo la tocara. Se invalidan en EnsureBdaReadable (hilo de la GPU).
+inline std::vector<std::pair<uint64_t, uint64_t>> g_fn2_tex_rewatch; // (solo el hilo de la GPU)
 template <typename Tracker, typename Discard>
 void FrameNativo2DrainRewatch(Tracker& tracker, Discard&& discard) {
 	if (!FrameNativo2::SoloLectura()) return;
@@ -2117,6 +2121,7 @@ void FrameNativo2DrainRewatch(Tracker& tracker, Discard&& discard) {
 		if (tracker.IsRegionGpuModified(address, size)) discard(address, size);
 		tracker.MarkRegionAsCpuModified(address, size);
 		if (FrameNativo2::Nativo() && g_fn2_bda_restore.size() < 65536) g_fn2_bda_restore.emplace_back(address, size); // (v13)
+		if (FrameNativo2::Nativo() && g_fn2_tex_rewatch.size() < 65536) g_fn2_tex_rewatch.emplace_back(address, size); // (v18d)
 	}
 }
 // (v11b, =4) Hilo de la GPU: los bloques que AllocTag acaba de dar a una instancia de solo lectura. Lo que la GPU tuviera
@@ -2146,7 +2151,7 @@ void FrameNativo2FlushTexturesV12(HasImages&& has, HasGpuImages&& gpu, Invalidat
 	for (const auto& [address, size]: pending) {
 		if (!FrameNativo2::RoAny(address, size) || !has(address, size)) continue;
 		FrameNativo2::g_v12_img_ranges.fetch_add(1, std::memory_order_relaxed);
-		if (gpu(address, size)) {
+		if (!FrameNativo2::g_iso_texel.load(std::memory_order_relaxed) && gpu(address, size)) { // (v18d: aislar: todas)
 			FrameNativo2::g_v12_img_gpu.fetch_add(1, std::memory_order_relaxed);
 			continue;
 		}
@@ -2823,7 +2828,8 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 	// (v11, =4) Solo rangos enteros dentro de bloques sin vigilar (instancias de solo lectura): copia por epoca (v7).
 	// Lo demas del arena (la instancia tag 41, que escribe la GPU) va por la cache como sin FRAME-NATIVO2.
 	// (v13, =6) Rangos enteros sin vigilar dentro de un arena importado: el VkBuffer del arena, en vivo.
-	const int i = FrameNativo2::Nativo()      ? (FrameNativo2::RoAll(vaddr, size) ? FrameNativo2::FindSafe(vaddr, size) : -1) // (v16: lejos del final)
+	const int i = FrameNativo2::Nativo()      ? (!FrameNativo2::g_iso_obtain.load(std::memory_order_relaxed) && // (v18d: aislar)
+                                              FrameNativo2::RoAll(vaddr, size) ? FrameNativo2::FindSafe(vaddr, size) : -1) // (v16: lejos del final)
 	              : FrameNativo2::SoloLectura() ? (FrameNativo2::RoAll(vaddr, size) ? 0 : -1)
 	                                            : FrameNativo2::Find(vaddr, size);
 	if (i < 0) {
@@ -2972,6 +2978,7 @@ void BufferCache::WriteBdaEntries(uint64_t first, uint64_t count, const vk::Devi
 // (v13, =6) Entradas BDA de las paginas [first, first + count) que caen en tramos sin vigilar de un arena importado:
 // al arena (FrameNativo2WriteBda escribe solo la parte de cada arena importado).
 void BufferCache::FrameNativo2BdaToArena(uint64_t first, uint64_t count) {
+	if (FrameNativo2::g_iso_bda.load(std::memory_order_relaxed)) return; // (v18d: aislar: las entradas quedan de la cache)
 	const uint64_t lo = first << CACHING_PAGEBITS, hi = (first + count) << CACHING_PAGEBITS;
 	uint64_t       b = 0, e = 0;
 	for (uint64_t at = lo; at < hi && FrameNativo2::RoNextRun(at, hi, &b, &e); at = e) {
@@ -3120,6 +3127,21 @@ static void FrameNativo2Report6() {
 // los buferes de la cache que tengan esas paginas, o 0: un fallo de pagina les dara uno), y las retenciones de FreeTag
 // cuyo trabajo de GPU ya termino, soltadas.
 void BufferCache::FrameNativo2Native6() {
+	// (v18d) Interruptores de aislamiento (frame-nativo2.h IsoPoll), releidos cada segundo; al cambiar el de BDA, las
+	// entradas de los arenas importados vuelven a la cache (restore) o al arena (enter) en esta misma pasada.
+	{
+		static std::atomic<int64_t> s_iso_next {0};
+		const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		int64_t       nx = s_iso_next.load(std::memory_order_relaxed);
+		if (ms >= nx && s_iso_next.compare_exchange_strong(nx, ms + 1000)) FrameNativo2::IsoPoll();
+		if (const int ch = FrameNativo2::g_iso_bda_changed.exchange(0, std::memory_order_acq_rel); ch != 0) {
+			for (int a = 0; a < FrameNativo2::kArenas; ++a) {
+				if (!FrameNativo2::g_imported[a].load(std::memory_order_acquire)) continue;
+				auto& list = ch > 0 ? g_fn2_bda_restore : g_fn2_bda_enter;
+				list.emplace_back(FrameNativo2::Base(a), FrameNativo2::kArenaSize);
+			}
+		}
+	}
 	// (v16b) Arenas que el juego desmapea (FrameNativo2::RetireBeforeUnmap): (1) entradas BDA de todo el arena a la cache;
 	// (2) tras 2 fotogramas traducidos (listas grabadas antes por otros hilos ya ejecutadas), el tick abierto; (3) cuando la
 	// GPU lo termino, el VkBuffer importado se destruye y el arena deja de estar fijado (la guardia deja pasar el unmap).
@@ -3164,11 +3186,14 @@ void BufferCache::FrameNativo2Native6() {
 			FrameNativo2::g_n6_enter_bda.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
+	// (v18d) Lo drenado hasta la generacion vista ya tiene sus entradas BDA (BdaReady, para los otros hilos).
+	if (!AsyncUpload::t_worker && GuestGpu::IsGpuThread() && s_fn2_seen_gen.load(std::memory_order_acquire) == FrameNativo2::g_work_gen.load(std::memory_order_acquire))
+		FrameNativo2::g_bda_done_gen.store(s_fn2_seen_gen.load(std::memory_order_acquire), std::memory_order_release);
 	if (!g_fn2_bda_restore.empty()) {
 		std::vector<std::pair<uint64_t, uint64_t>> back;
 		back.swap(g_fn2_bda_restore);
 		for (const auto& [address, size]: back) {
-			if (FrameNativo2::RoAny(address, size)) continue; // (ya otra vez sin vigilar)
+			if (!FrameNativo2::g_iso_bda.load(std::memory_order_relaxed) && FrameNativo2::RoAny(address, size)) continue; // (ya otra vez sin vigilar)
 			PageTable::PageRange pages {};
 			if (!PageTable::TryGetPageRange(address, size, pages)) continue;
 			std::vector<vk::DeviceAddress> entries;
@@ -4809,12 +4834,17 @@ uint64_t g_n = 0, g_bytes = 0, g_vueltos = 0, g_fijos_bytes = 0;
 // given a buffer with the guest's bytes before the work is recorded (GpuResourceManager::PrepareBdaReadRanges).
 void BufferCache::EnsureBdaReadable(std::span<const GuestRange> ranges) {
 	constexpr uint64_t HeadBytes = uint64_t {64} << 10u;
-	const auto         held      = [this](uint64_t page) {
+	// (v18d) Fuera del hilo de la GPU, solo con las entradas BDA al dia (frame-nativo2.h BdaReady).
+	const bool         gpu_thread = !AsyncUpload::t_worker && !CommandScheduler::InDeferredOperation() &&
+	                        CommandScheduler::ThreadRecorder() == nullptr && GuestGpu::IsGpuThread();
+	bool               bda_ready  = true;
+	const auto         held      = [this, &bda_ready](uint64_t page) {
         const auto* owner = m_page_table.Find(page);
         // (FRAME-NATIVO2: a page of an imported arena is read through its buffer; no watched buffer made for it.)
         return (owner != nullptr && *owner) ||
                (FrameNativo2::Active() && FrameNativo2::Find(page << PageTable::kPageBits, 1) >= 0) ||
-               (FrameNativo2::Nativo() && FrameNativo2::RoAll(page << PageTable::kPageBits, 1) &&
+               (FrameNativo2::Nativo() && !FrameNativo2::g_iso_bda.load(std::memory_order_relaxed) && bda_ready &&
+                FrameNativo2::RoAll(page << PageTable::kPageBits, 1) &&
                 FrameNativo2::Find(page << PageTable::kPageBits, 1) >= 0); // (v13: leida por la entrada BDA del arena)
 	};
 	if (::CensoCoh::On())
@@ -4838,10 +4868,21 @@ void BufferCache::EnsureBdaReadable(std::span<const GuestRange> ranges) {
 				FrameNativo2FlushTexturesV12([this](uint64_t a, uint64_t s) { return m_texture_cache.HasTrackedDataOverlap(a, s); },
 				                             [this](uint64_t a, uint64_t s) { return m_texture_cache.HasGpuWrittenImageOverlap(a, s); },
 				                             [this](uint64_t a, uint64_t s) { m_texture_cache.InvalidateMemory(a, s); });
+				if (!g_fn2_tex_rewatch.empty()) { // (v18d)
+					std::vector<std::pair<uint64_t, uint64_t>> back;
+					back.swap(g_fn2_tex_rewatch);
+					for (const auto& [a, s]: back)
+						if (!FrameNativo2::RoAny(a, s) && m_texture_cache.HasTrackedDataOverlap(a, s)) {
+							m_texture_cache.InvalidateMemory(a, s);
+							FrameNativo2::g_v12_img_inval.fetch_add(1, std::memory_order_relaxed);
+						}
+				}
 				FrameNativo2Native6();
 			}
 			const uint64_t head = std::max<uint64_t>(std::min(range.size, HeadBytes), 1);
-			if (FrameNativo2::RoAll(range.address, head) && FrameNativo2::Find(range.address, head) >= 0) {
+			bda_ready = gpu_thread || FrameNativo2::BdaReady();
+			if (!FrameNativo2::g_iso_bda.load(std::memory_order_relaxed) && bda_ready && // (v18d: aislar; otros hilos al dia)
+			    FrameNativo2::RoAll(range.address, head) && FrameNativo2::Find(range.address, head) >= 0) {
 				FrameNativo2::g_n6_bda_native.fetch_add(1, std::memory_order_relaxed);
 				FrameNativo2::SampleServed(range.address, head, m_scheduler.CurrentTick()); // (v18b: ruta BDA tambien verificada)
 				continue;

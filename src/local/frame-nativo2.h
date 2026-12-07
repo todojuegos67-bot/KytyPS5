@@ -22,6 +22,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <chrono>
 #include <mutex>
@@ -260,6 +261,13 @@ inline void OnNextFrame(uint64_t ret) noexcept {
 // (master.Refresh = consulta del timeline) y el informe EN CADA ObtainBuffer y en cada rango BDA: timeline_queries_render
 // 7.7k/s -> 27k/s y frame 15 -> 25 ms. Ahora solo cuando un Push* subio esta generacion (o la cuarentena toca: 0.25 ms).
 inline std::atomic<uint64_t>                       g_work_gen {0};
+// (v18d) Generacion cuyas entradas BDA (bloques que entraron) ya escribio el hilo de la GPU. Un rango BDA traducido en OTRO
+// hilo (especulacion speculation.cpp:1160, grabadores descriptors.cpp:2380) solo se lee del arena si esta al dia: si no,
+// sus paginas podian tener aun la entrada vieja (cache o 0) y la GPU leia bytes viejos o ceros (destello).
+inline std::atomic<uint64_t>                       g_bda_done_gen {~uint64_t {0}};
+[[nodiscard]] inline bool BdaReady() noexcept {
+	return g_bda_done_gen.load(std::memory_order_acquire) == g_work_gen.load(std::memory_order_acquire);
+}
 inline std::mutex                                  g_freed_mutex;
 inline std::vector<std::pair<uint64_t, uint64_t>> g_freed;
 inline std::atomic<uint64_t> g_free_calls {0}, g_free_found {0}, g_freed_ranges {0}, g_freed_bytes {0};
@@ -896,6 +904,41 @@ inline void DescTry() noexcept {
 	            ArenaDueno::g_inst[a].nbuf, static_cast<unsigned long long>(ArenaDueno::g_inst[a].caller),
 	            b >= 0 ? "instancia" : kDescWhy[w2], b);
 	std::fflush(stdout);
+}
+
+// (v18d, =6) Interruptores de AISLAMIENTO, para una sola partida: KYTY_FN2_SIN_BDA=1 (rangos BDA por el camino normal:
+// entradas BDA de vuelta a la cache), KYTY_FN2_SIN_OBTAIN=1 (V# por el camino normal), KYTY_FN2_SIN_TEXEL=1 (toda imagen
+// sobre un bloque que entra o sale de la vigilancia se invalida, tambien las pintadas por la GPU). EN VIVO: el archivo
+// fn2-aislar.txt en la carpeta del juego (se relee cada segundo), con palabras bda / obtain / texel (las que esten,
+// encendidas; vacio o sin archivo: lo de las variables). Cada cambio sale en una linea [frame-nativo2 aislar].
+inline std::atomic<bool> g_iso_bda {false}, g_iso_obtain {false}, g_iso_texel {false};
+inline std::atomic<int>  g_iso_bda_changed {0}; // +1 encendido, -1 apagado (el hilo de la GPU rehace las entradas BDA)
+inline void IsoPoll() {
+	static bool env_bda = false, env_obtain = false, env_texel = false, init = false;
+	if (!init) {
+		init           = true;
+		const auto env = [](const char* n) { const char* v = std::getenv(n); return v != nullptr && v[0] == '1'; };
+		env_bda = env("KYTY_FN2_SIN_BDA"), env_obtain = env("KYTY_FN2_SIN_OBTAIN"), env_texel = env("KYTY_FN2_SIN_TEXEL");
+	}
+	bool bda = env_bda, obtain = env_obtain, texel = env_texel;
+	if (FILE* f = std::fopen("fn2-aislar.txt", "rb"); f != nullptr) {
+		char   buf[256] {};
+		size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+		std::fclose(f);
+		buf[n] = 0;
+		bda = std::strstr(buf, "bda") != nullptr, obtain = std::strstr(buf, "obtain") != nullptr,
+		texel = std::strstr(buf, "texel") != nullptr;
+	}
+	const bool was_bda = g_iso_bda.exchange(bda), was_obtain = g_iso_obtain.exchange(obtain), was_texel = g_iso_texel.exchange(texel);
+	if (was_bda != bda) g_iso_bda_changed.store(bda ? 1 : -1, std::memory_order_release);
+	static bool first = true;
+	if (first || was_bda != bda || was_obtain != obtain || was_texel != texel) {
+		first = false;
+		std::printf("[frame-nativo2 aislar] BDA al arena %s, V# (ObtainBuffer) al arena %s, texturas %s\n",
+		            bda ? "APAGADO (camino normal)" : "encendido", obtain ? "APAGADO (camino normal)" : "encendido",
+		            texel ? "TODAS invalidadas al entrar/salir" : "como v12");
+		std::fflush(stdout);
+	}
 }
 
 // (v18, =6) VERIFICACION de la lectura en vivo: 1 de cada 64 usos servidos del arena (por hilo) se apunta con un hash de
