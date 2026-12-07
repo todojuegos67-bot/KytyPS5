@@ -457,12 +457,12 @@ inline std::atomic<uint64_t> g_lee_directas {0};
 // para en la primera pagina sin acceso (vigilancia de escrituras, sin confirmar, sombra pendiente): entonces, y en las
 // siguientes 4096 lecturas de esa pagina en este hilo, el camino de siempre. Mismo contenido: en memoria nativa la copia
 // del backing lee estas mismas paginas. Hilo de traduccion (render): el camino de siempre (la copia limpia mira la cache
-// de la GPU). KYTY_RN_LEE_DIRECTA=0 lo apaga.
+// de la GPU). KYTY_RN_LEE_DIRECTA=1 lo enciende (apagado por defecto hasta validar).
 inline std::atomic<uint64_t> g_lee_total {0}, g_lee_rapidas {0};
 [[nodiscard]] inline bool LeeDirectaOn() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_RN_LEE_DIRECTA");
-		return !(v != nullptr && v[0] == '0') && Libs::LibKernel::Memory::NativeMemoryEnabled();
+		return v != nullptr && v[0] == '1' && Libs::LibKernel::Memory::NativeMemoryEnabled(); // apagado por defecto hasta validar
 	}();
 	return on;
 }
