@@ -440,58 +440,6 @@ public:
 		m_nosplit.Unset(start);
 		return true;
 	}
-	// (PROT-MENOS8, region lock held) The clean hot pages of [first, last) (not no-watch, not native: as HotStep) whose
-	// write watch says written since the last read become CPU-dirty. One peek over their span; a reset only on a hit.
-	size_t HotRecheck(size_t first, size_t last, uint64_t now_ms) {
-		RegionBits want(m_hot & ~m_gpu_dirty, first, last);
-		want &= ~m_cpu_dirty;
-		want &= ~m_nowatch;
-		want &= ~m_native;
-		if (want.None()) return 0;
-		size_t lo = TRACKER_REGION_PAGES, hi = 0;
-		for (const auto [a, b]: want) {
-			if (a < lo) lo = a;
-			if (b > hi) hi = b;
-		}
-		thread_local uint64_t peek[TRACKER_REGION_PAGES];
-		bool                  failed = false;
-		const uint64_t        count  = ::Libs::LibKernel::Memory::NativePeekWritten(
-            m_cpu_addr + lo * TRACKER_PAGE_SIZE, (hi - lo) * TRACKER_PAGE_SIZE, peek, TRACKER_REGION_PAGES, &failed);
-		ProtMenos::g_peek_calls.fetch_add(1, std::memory_order_relaxed);
-		ProtMenos::g_recheck.fetch_add(1, std::memory_order_relaxed);
-		m_bn_calls++;
-		RegionBits add;
-		if (failed || count > TRACKER_REGION_PAGES) {
-			for (const auto [a, b]: want) TakeHotWritten(a, b, want, add);
-		} else if (count != 0) {
-			RegionBits hit;
-			for (uint64_t i = 0; i < count; ++i) {
-				if (peek[i] < m_cpu_addr) continue;
-				const auto page = static_cast<size_t>((peek[i] - m_cpu_addr) / TRACKER_PAGE_SIZE);
-				if (page >= lo && page < hi && want.Get(page) && !hit.Get(page)) hit.Set(page);
-			}
-			for (const auto [a, b]: hit) TakeHotWritten(a, b, want, add);
-		}
-		if (add.None()) return 0;
-		{
-			RegionBits w = add & ~m_hot_written;
-			m_hot_written ^= w; // (an OR)
-		}
-		m_bn_events += add.Count();
-		{
-			RegionBits& sub = HotSub(now_ms);
-			RegionBits  w   = add & ~sub;
-			sub ^= w; // (an OR)
-		}
-		const size_t pages = add.Count();
-		ProtMenos::g_recheck_hit.fetch_add(pages, std::memory_order_relaxed);
-		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyOtra); // (censo-coh)
-		m_cpu_dirty ^= add; // (disjoint: an OR)
-		m_cpu_epoch.fetch_add(1, std::memory_order_release);
-		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
-		BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
-		return pages;
-	}
 	// (veto-carga, KYTY_VETO_CARGA; region lock held) Every refusal of the region lifted (as at start: SetNoWatch may take
 	// the pages again; a later uncovered GPU read refuses them again). Returns how many pages were refused.
 	size_t ForgetBlocks() {
@@ -556,183 +504,117 @@ public:
 	alignas(64) TrackingSpinLock lock;
 
 	// ---- (PROT-MENOS) KYTY_PROT_MENOS: hot pages (local/prot-menos.h). Never set without it. ---------------------------
-	// Hint without the lock: this region has hot pages and something to do (a hot page became clean, or a demotion).
+	// (prot-caliente2, 12-07) Rediseno. Log 20261207-031950-382 (V7+V8): 13,159 GetWriteWatch por frame (relecturas V8 en
+	// CADA consulta: 6,744/frame), vaiven promover/degradar ~1000/s (degradar cada 2 s, regla 2 de 4, bloqueos de
+	// re-promocion 27K/5 s que devolvian las paginas al ping-pong: VirtualProtect seguia en 32-37K/s). Ahora:
+	//  - Lectura del write watch de una region: UNA vez por envio como mucho (primera consulta del envio que toca sus
+	//    paginas calientes limpias), con RESET, sobre los tramos contiguos [lo, hi) de sus paginas calientes de los que solo
+	//    se excluyen las paginas cuyo write watch es de otro (no-watch/nativo2, GPU-dirty: wb-guard): 1-2 llamadas por
+	//    region, no una por tramo de paginas calientes ni una por consulta. Nada de relecturas dentro del mismo envio.
+	//  - Degradar solo las paginas calientes LIMPIAS que no se han visto escritas en 30 s (kDemoteMs); sin bans ni bloqueos.
+	//    Una pagina degradada que vuelve a fallar vuelve a caliente con ese primer fallo (m_was_hot).
+	// Hint without the lock: this region has hot pages.
 	[[nodiscard]] bool HasHot() const noexcept { return m_has_hot.load(std::memory_order_relaxed); } // (PROT-MENOS4)
-	[[nodiscard]] bool HotHint(uint64_t now_ms) const noexcept {
-		if (!m_has_hot.load(std::memory_order_acquire)) return false;
-		return m_hot_clean.load(std::memory_order_acquire) || now_ms - m_hot_since.load(std::memory_order_relaxed) >= ProtMenos::kDemoteMs;
+	// (Without the lock) the 30 s demotion pass is due.
+	[[nodiscard]] bool HotDemoteDue(uint64_t now_ms) const noexcept {
+		return m_has_hot.load(std::memory_order_acquire) && now_ms - m_hot_since.load(std::memory_order_relaxed) >= ProtMenos::kDemoteMs;
 	}
-	// (Region lock held; before a submission reads guest memory.) The hot pages neither GPU-dirty nor CPU-dirty become
-	// CPU-dirty (bits only: they are writable), so the submission's uses upload what the game wrote since. Every
-	// kDemoteMs the hot pages not GPU-dirty go back to the normal watch (dirty and writable now: their next upload
-	// write-protects them as usual). Returns the pages made dirty.
+	// (Region lock held; before a submission's work reads the region.) The clean hot pages the write watch says written
+	// since the last read become CPU-dirty, so the submission's uses upload them. Returns the pages made dirty.
+	//
+	// Orden (por que basta una lectura por envio): el juego escribe sus datos y DESPUES envia la lista de comandos que los
+	// usa; el envio se procesa en el hilo GPU despues de ese envio, y la primera consulta del envio sobre la region hace
+	// esta lectura: ve todo lo que el juego escribio antes de enviar. Una escritura que llega despues de esta lectura es
+	// del trabajo de un envio posterior (en la PS5 la GPU lee la memoria de forma asincrona tras el envio: el juego no
+	// puede contar con que una escritura posterior al envio la vea ese mismo envio), y su bit del write watch queda puesto
+	// hasta la lectura del envio siguiente: no se pierde. Una subida del mismo envio que deja limpia una pagina copia los
+	// bytes de ese momento (incluida esa escritura); el bit sigue puesto y el envio siguiente la sube otra vez (de mas,
+	// nunca de menos). Antes de PROT-MENOS el fallo marcaba sucio al instante; para datos que el juego escribe antes de
+	// enviar el resultado es el mismo.
 	size_t HotStep(uint64_t now_ms) {
 		if (!m_has_hot.load(std::memory_order_relaxed)) return 0;
-		const bool demote = now_ms - m_hot_since.load(std::memory_order_relaxed) >= ProtMenos::kDemoteMs;
-		if (!m_hot_clean.exchange(false, std::memory_order_acq_rel) && !demote) return 0;
+		if (!m_hot_clean.exchange(false, std::memory_order_acq_rel)) return 0;
 		RegionBits clean = m_hot & ~m_gpu_dirty;
 		clean &= ~m_cpu_dirty;
-		const bool watch = ProtMenos::WatchOn(); // (PROT-MENOS2)
-		RegionBits add;
-		if (!clean.None()) {
-			if (watch) {
-				add = clean & m_nowatch; // (PROT-MENOS2: a no-watch page's write watch is nativo2's: dirty as before)
-				RegionBits runs = m_hot & ~m_gpu_dirty;
-				runs &= ~m_nowatch;
-				runs &= ~m_native; // (nativo2 reads those pages' write watch)
-				// (PROT-MENOS4) Before: one GetWriteWatch+reset per run of hot pages, at EVERY submission, for every region
-				// (HotHint stays true while a hot page is unwritten): thousands of system calls per frame (log 103232:
-				// queue_run 23-25 ms with draw_us <70 and uploads <4 MB). Now one read WITHOUT reset over the span of the
-				// clean hot pages (others' write watch untouched: wb-guard, nativo2), and the reset+read only over the
-				// runs of hot pages that read says written (the ab46f0 objects: a few per frame).
-				RegionBits want = clean & runs;
-				if (!want.None()) {
-					size_t lo = TRACKER_REGION_PAGES, hi = 0;
-					for (const auto [first, last]: want) {
-						if (first < lo) lo = first;
-						if (last > hi) hi = last;
-					}
-					thread_local uint64_t peek[TRACKER_REGION_PAGES];
-					bool                  failed = false;
-					const uint64_t        count  = ::Libs::LibKernel::Memory::NativePeekWritten(
-                        m_cpu_addr + lo * TRACKER_PAGE_SIZE, (hi - lo) * TRACKER_PAGE_SIZE, peek, TRACKER_REGION_PAGES, &failed);
-					ProtMenos::g_peek_calls.fetch_add(1, std::memory_order_relaxed);
-					m_bn_calls++; // (PROT-MENOS7)
-					if (failed || count > TRACKER_REGION_PAGES) {
-						for (const auto [first, last]: runs) { // (as before: per run)
-							if (clean.AnyInRange(first, last)) TakeHotWritten(first, last, clean, add);
-						}
-					} else if (count != 0) {
-						RegionBits hit;
-						for (uint64_t i = 0; i < count; ++i) {
-							if (peek[i] < m_cpu_addr) continue;
-							const auto page = static_cast<size_t>((peek[i] - m_cpu_addr) / TRACKER_PAGE_SIZE);
-							if (page >= lo && page < hi && want.Get(page) && !hit.Get(page)) hit.Set(page);
-						}
-						for (const auto [first, last]: hit) TakeHotWritten(first, last, clean, add);
-					}
+		if (clean.None()) return 0;
+		RegionBits add = clean & m_nowatch; // (a no-watch page's write watch is nativo2's: dirty as before)
+		if (ProtMenos::WatchOn()) {
+			RegionBits want = clean & ~m_nowatch;
+			want &= ~m_native;
+			if (!want.None()) {
+				size_t lo = TRACKER_REGION_PAGES, hi = 0;
+				for (const auto [first, last]: want) {
+					if (first < lo) lo = first;
+					if (last > hi) hi = last;
 				}
-				{
-					RegionBits w = add & m_hot;
-					w &= ~m_hot_written;
-					m_hot_written ^= w; // (PROT-MENOS4: written in this demotion window; an OR)
-				}
-				if (ProtMenos::V7() && !add.None()) { // (PROT-MENOS7) benefit and sustained-writer bits
-					RegionBits w = add & m_hot;
-					m_bn_events += w.Count();
-					RegionBits& sub = HotSub(now_ms);
-					w &= ~sub;
-					sub ^= w; // (an OR)
-				}
-				RegionBits left = clean;
-				left &= ~add;
-				if (!left.None()) {
-					ProtMenos::g_ww_unchanged.fetch_add(left.Count(), std::memory_order_relaxed);
-					m_hot_clean.store(true, std::memory_order_release); // (looked at again next submission)
-				}
-			} else {
-				add = clean;
-			}
-		}
-		size_t pages = 0;
-		if (!add.None()) {
-			pages = add.Count();
-			if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyOtra); // (censo-coh)
-			m_cpu_dirty ^= add; // (disjoint: an OR)
-			m_cpu_epoch.fetch_add(1, std::memory_order_release);
-			m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
-			BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
-		}
-		if (demote) {
-			RegionBits drop = m_hot & ~m_gpu_dirty; // (GPU-dirty ones stay hot: given back, they are writable)
-			// (PROT-MENOS4) With the write watch, the hot pages written in the last window stay hot (the per-frame
-			// ab46f0 fields): only the ones not written go back to the normal watch. Hot pages are only pages written.
-			if (watch && ProtMenos::V7()) { // (PROT-MENOS7)
-				// Pays? Writes found (each a fault + unprotect + reprotect spared) against the write-watch calls made.
-				const bool pays = m_bn_events * ProtMenos::kFaultUs >= m_bn_calls * ProtMenos::kCallUs;
-				m_bn_events = m_bn_calls = 0;
-				if (!pays) {
-					m_hot_ban_until = now_ms + ProtMenos::kBanMs;
-					ProtMenos::g_banned.fetch_add(1, std::memory_order_relaxed);
-				} else {
-					// Kept: written in >= 2 of the 4 sub-windows, or promoted in this pass (not seen long enough).
-					const uint64_t cur = now_ms / ProtMenos::kSubMs;
-					RegionBits     a[4];
-					for (int i = 0; i < 4; ++i)
-						if (m_hw_win[i] + 4 > cur) a[i] = m_hw[i];
-					RegionBits two;
-					for (int i = 0; i < 4; ++i)
-						for (int j = i + 1; j < 4; ++j) {
-							RegionBits t = a[i] & a[j];
-							t &= ~two;
-							two ^= t; // (an OR)
-						}
-					RegionBits n = m_hot_new & ~two;
-					two ^= n; // (an OR)
-					const RegionBits keep = drop & two;
-					if (!keep.None()) {
-						ProtMenos::g_kept.fetch_add(keep.Count(), std::memory_order_relaxed);
-						drop &= ~two;
-					}
-				}
-				m_hot_new.Clear();
-			} else if (watch) {
-				const RegionBits keep = drop & m_hot_written;
-				if (!keep.None()) {
-					ProtMenos::g_kept.fetch_add(keep.Count(), std::memory_order_relaxed);
-					drop &= ~m_hot_written;
+				// Reset allowed over [lo, hi) except pages whose write watch another reader owns: no-watch/native
+				// (nativo2's sweep), GPU-dirty (KYTY_RAIZ_WB_GUARD reads it at write-back). Resetting the bit of a normal
+				// watched page costs nothing (its writes are seen by faults) and of a dirty hot page neither (its upload
+				// copies the bytes after the reset). Usually one run: one GetWriteWatch(RESET) for the whole region.
+				RegionBits safe(~m_nowatch, lo, hi);
+				safe &= ~m_native;
+				safe &= ~m_gpu_dirty;
+				for (const auto [first, last]: safe) {
+					if (want.AnyInRange(first, last)) TakeHotWritten(first, last, want, add);
 				}
 			}
-			m_hot_written.Clear();
-			const size_t n = drop.Count();
-			if (n != 0) {
-				m_hot ^= drop;
-				ProtMenos::Release(static_cast<int64_t>(n));
-				ProtMenos::g_demoted.fetch_add(n, std::memory_order_relaxed);
-				if (ProtMenos::V7()) { // (PROT-MENOS8) no re-promotion for 1-2 kBanMs epochs
-					const uint64_t ep = now_ms / ProtMenos::kBanMs;
-					const auto     i  = static_cast<size_t>(ep % 2u);
-					if (m_np_ep[i] != ep) {
-						m_np[i].Clear();
-						m_np_ep[i] = ep;
-					}
-					RegionBits w = drop & ~m_np[i];
-					m_np[i] ^= w; // (an OR)
-				}
-				if (watch) pages += DemoteClean(drop); // (PROT-MENOS2)
+			RegionBits left = clean;
+			left &= ~add;
+			if (!left.None()) {
+				ProtMenos::g_ww_unchanged.fetch_add(left.Count(), std::memory_order_relaxed);
+				m_hot_clean.store(true, std::memory_order_release); // (still clean: read again at the next submission)
 			}
-			m_hot_since.store(now_ms, std::memory_order_relaxed);
-			if (m_hot.None()) m_has_hot.store(false, std::memory_order_release);
+		} else {
+			add = clean;
 		}
+		(void)now_ms;
+		if (add.None()) return 0;
+		{
+			RegionBits w = add & ~m_hot_written;
+			m_hot_written ^= w; // (seen written in this 30 s window; an OR)
+		}
+		const size_t pages = add.Count();
+		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyOtra); // (censo-coh)
+		m_cpu_dirty ^= add; // (disjoint: an OR)
+		m_cpu_epoch.fetch_add(1, std::memory_order_release);
+		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
+		BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
 		return pages;
 	}
-	// (PROT-MENOS6, lock NOT held; GPU thread) Before a query of this submission reads the region's state: its clean hot
-	// pages' write watch read (HotStep) once per submission `gen`. Nothing to do (no hot page, none clean): two loads.
-	// (PROT-MENOS7) `offset`/`bytes`: the query's range in the region; with V7 nothing is read unless that range holds
-	// a clean hot page (the query reads nothing else).
+	// (Region lock held.) Every kDemoteMs (30 s): the hot pages clean and not seen written in the window go back to the
+	// normal watch (write-protected, then their write watch read: a write in between makes them dirty, as a fault would).
+	// Dirty or GPU-dirty hot pages stay (nothing known; they cost nothing). Returns the pages made dirty.
+	size_t HotDemote(uint64_t now_ms) {
+		if (!m_has_hot.load(std::memory_order_relaxed)) return 0;
+		if (now_ms - m_hot_since.load(std::memory_order_relaxed) < ProtMenos::kDemoteMs) return 0;
+		m_hot_since.store(now_ms, std::memory_order_relaxed);
+		RegionBits drop = m_hot & ~m_gpu_dirty;
+		drop &= ~m_cpu_dirty;
+		drop &= ~m_hot_written;
+		m_hot_written.Clear();
+		const size_t n = drop.Count();
+		if (n == 0) return 0;
+		m_hot ^= drop;
+		{
+			RegionBits w = drop & ~m_was_hot;
+			m_was_hot ^= w; // (an OR: a fault on them makes them hot again at once)
+		}
+		ProtMenos::Release(static_cast<int64_t>(n));
+		ProtMenos::g_demoted.fetch_add(n, std::memory_order_relaxed);
+		if (m_hot.None()) m_has_hot.store(false, std::memory_order_release);
+		return ProtMenos::WatchOn() ? DemoteClean(drop) : 0;
+	}
+	// (Lock NOT held; any thread but inside an upload callback.) Before a query of submission `gen` reads the region's
+	// state for [offset, offset + bytes): the region's write watch read (HotStep) once for that submission, only when the
+	// range holds a clean hot page (the query reads nothing else). Nothing to do: two or three loads.
 	void HotLazy(uint64_t gen, uint64_t offset = 0, uint64_t bytes = TRACKER_REGION_SIZE) {
 		if (!m_has_hot.load(std::memory_order_acquire)) return;
 		if (!m_hot_clean.load(std::memory_order_acquire)) return; // (every hot page dirty already: uploaded as dirty)
-		const bool v7 = ProtMenos::V7() && ProtMenos::WatchOn();
-		if (!v7 && m_hot_gen.load(std::memory_order_relaxed) == gen) return;
+		if (m_hot_gen.load(std::memory_order_acquire) == gen) return; // (read already for this submission)
 		const auto       s0 = std::chrono::steady_clock::now();
 		std::scoped_lock guard(lock);
-		if (!v7 && m_hot_gen.load(std::memory_order_relaxed) == gen) return;
-		// (PROT-MENOS8) Already read for this submission: before, nothing more until the next one, so a game write to a
-		// clean hot page AFTER that read (or to one an upload of this same submission made clean) went unseen by the
-		// later queries of the submission (log 20261127-004742-367, V7=2: 3 stale uses). A write-protected page faults
-		// at once; to match, the query's own clean hot pages have their write watch read again (one call, only them).
-		if (v7 && m_hot_gen.load(std::memory_order_relaxed) == gen) {
-			const size_t first = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
-			size_t       last  = static_cast<size_t>((offset + bytes + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE);
-			if (last > TRACKER_REGION_PAGES) last = TRACKER_REGION_PAGES;
-			if (first < last) {
-				const size_t pages = HotRecheck(first, last, ProtMenos::NowMs());
-				if (pages != 0) ProtMenos::g_redirty_pages.fetch_add(pages, std::memory_order_relaxed);
-			}
-			return;
-		}
-		if (ProtMenos::V7() && bytes != 0) {
+		if (m_hot_gen.load(std::memory_order_relaxed) == gen) return;
+		if (bytes != 0) {
 			const size_t first = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
 			size_t       last  = static_cast<size_t>((offset + bytes + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE);
 			if (last > TRACKER_REGION_PAGES) last = TRACKER_REGION_PAGES;
@@ -742,10 +624,12 @@ public:
 				ProtMenos::g_gate_skip.fetch_add(1, std::memory_order_relaxed);
 				return; // (gen left: another range of this region may still need it this submission)
 			}
-			if (!ProtMenos::t_gpu_thread) ProtMenos::g_other_thread.fetch_add(1, std::memory_order_relaxed);
 		}
-		m_hot_gen.store(gen, std::memory_order_relaxed);
-		const size_t pages = HotStep(ProtMenos::NowMs());
+		if (!ProtMenos::t_gpu_thread) ProtMenos::g_other_thread.fetch_add(1, std::memory_order_relaxed);
+		const uint64_t now = ProtMenos::NowMs();
+		size_t         pages = HotDemote(now);
+		m_hot_gen.store(gen, std::memory_order_release);
+		pages += HotStep(now);
 		if (pages != 0) ProtMenos::g_redirty_pages.fetch_add(pages, std::memory_order_relaxed);
 		ProtMenos::g_lazy_calls.fetch_add(1, std::memory_order_relaxed);
 		ProtMenos::g_lazy_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -755,8 +639,9 @@ public:
 	}
 	// (Region lock held.) The range is no tracked memory any more (MemoryTracker::UntrackMemory): its pages are not hot.
 	void ForgetHot(uint64_t offset, uint64_t size) {
-		if (!m_has_hot.load(std::memory_order_relaxed)) return;
 		const auto [start, end] = GetPageRange(m_cpu_addr + offset, size);
+		m_was_hot.UnsetRange(start, end);
+		if (!m_has_hot.load(std::memory_order_relaxed)) return;
 		const RegionBits drop(m_hot, start, end);
 		const size_t     n = drop.Count();
 		if (n == 0) return;
@@ -767,7 +652,7 @@ public:
 
 private:
 	// (PROT-MENOS, region lock held) [start, end) is becoming CPU-dirty. Its pages still write-protected (a fault, or an
-	// invalidation) that were already seen so in this window become hot; the others are remembered for the window.
+	// invalidation) that were already seen so in this 500 ms window, or that were hot before (demoted), become hot.
 	void NoteCpuWrite(size_t start, size_t end) {
 		ProtMenos::g_cpu_writes.fetch_add(1, std::memory_order_relaxed); // (PROT-MENOS4)
 		RegionBits prot(~m_writable, start, end);
@@ -781,26 +666,14 @@ private:
 			m_seen.Clear();
 			m_seen_window = window;
 		}
-		const RegionBits promote_all = prot & m_seen;
-		m_seen ^= prot & ~m_seen; // (an OR)
-		if (promote_all.None()) return;
-		if (ProtMenos::V7() && now < m_hot_ban_until) return; // (PROT-MENOS7: did not pay; normal watch for kBanMs)
-		// (PROT-MENOS8) A page demoted in this or the previous kBanMs epoch is not promoted again (log 004742: promoted
-		// ~= demoted, 11K per 5 s: pages written ~1/s promoted, dropped by the 2-of-4 rule, promoted again).
-		RegionBits promote = promote_all;
-		if (ProtMenos::V7()) {
-			const uint64_t ep = now / ProtMenos::kBanMs;
-			for (int i = 0; i < 2; ++i) {
-				if (m_np_ep[i] + 2 > ep && m_np_ep[i] <= ep) {
-					RegionBits blocked = promote & m_np[i];
-					if (!blocked.None()) {
-						ProtMenos::g_nopromo.fetch_add(blocked.Count(), std::memory_order_relaxed);
-						promote &= ~m_np[i];
-					}
-				}
-			}
-			if (promote.None()) return;
+		RegionBits promote = prot & m_seen;
+		{
+			RegionBits again = prot & m_was_hot; // (prot-caliente2: demoted and written again: hot at once)
+			again &= ~promote;
+			promote ^= again; // (an OR)
 		}
+		m_seen ^= prot & ~m_seen; // (an OR)
+		if (promote.None()) return;
 		const auto want = static_cast<int64_t>(promote.Count());
 		if (!m_hot_listed) {
 			m_hot_listed = ProtMenos::ListRegion(this);
@@ -813,9 +686,9 @@ private:
 			return;
 		}
 		if (!m_has_hot.load(std::memory_order_relaxed)) m_hot_since.store(now, std::memory_order_relaxed);
-		m_hot_written ^= promote & ~m_hot_written; // (PROT-MENOS4: just written; an OR)
+		m_hot_written ^= promote & ~m_hot_written; // (just written; an OR)
 		m_hot ^= promote; // (disjoint: an OR)
-		m_hot_new ^= promote & ~m_hot_new; // (PROT-MENOS7; an OR)
+		m_was_hot &= ~promote;
 		m_has_hot.store(true, std::memory_order_release);
 		ProtMenos::g_promoted.fetch_add(static_cast<uint64_t>(want), std::memory_order_relaxed);
 	}
@@ -828,7 +701,6 @@ private:
 		const uint64_t        count  = ::Libs::LibKernel::Memory::NativeTakeWritten(
             m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE, found, TRACKER_REGION_PAGES, &failed);
 		ProtMenos::g_ww_calls.fetch_add(1, std::memory_order_relaxed);
-		m_bn_calls++; // (PROT-MENOS7)
 		if (failed || count > TRACKER_REGION_PAGES) {
 			ProtMenos::g_ww_failed.fetch_add(1, std::memory_order_relaxed);
 			RegionBits part(clean, first, last);
@@ -1087,23 +959,8 @@ private:
 	uint64_t              m_seen_window = 0;
 	RegionBits            m_hot;  // (never write-protected for the CPU; dirty again before each submission)
 	RegionBits            m_seen; // (write-protected pages written once in the window m_seen_window)
-	RegionBits            m_hot_written; // (PROT-MENOS4: hot pages found written since the last demotion pass)
-	// (PROT-MENOS7) Benefit of the region's hot pages since the last demotion pass, ban, sustained-writer bits.
-	uint64_t   m_bn_events = 0, m_bn_calls = 0, m_hot_ban_until = 0;
-	RegionBits m_hot_new; // (promoted since the last demotion pass)
-	RegionBits m_np[2];   // (PROT-MENOS8: demoted in kBanMs epoch m_np_ep[i], i = epoch % 2: not promoted again)
-	uint64_t   m_np_ep[2] {~0ull, ~0ull};
-	RegionBits m_hw[4];   // (hot pages found written in the 500 ms sub-window m_hw_win[i], i = window % 4)
-	uint64_t   m_hw_win[4] {};
-	RegionBits& HotSub(uint64_t now_ms) {
-		const uint64_t w = now_ms / ProtMenos::kSubMs;
-		const auto     i = static_cast<size_t>(w % 4u);
-		if (m_hw_win[i] != w) {
-			m_hw[i].Clear();
-			m_hw_win[i] = w;
-		}
-		return m_hw[i];
-	}
+	RegionBits            m_hot_written; // (hot pages seen written since the last demotion pass)
+	RegionBits            m_was_hot;     // (prot-caliente2: demoted hot pages: one fault makes them hot again)
 
 	void NoteVolatileClean() noexcept {
 		if (m_volatile.load(std::memory_order_relaxed)) m_volatile_clean.store(true, std::memory_order_release);

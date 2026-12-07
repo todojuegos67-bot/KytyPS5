@@ -48,8 +48,8 @@ namespace Loader::DemonsSoulsWriteAudit {
 namespace ProtMenos {
 
 constexpr uint64_t kWindowMs    = 500;
-constexpr uint64_t kDemoteMs    = 2000;
-constexpr int64_t  kMaxHotPages = 32768; // (prot-caliente: 16384 -> 32768, 128 MiB; solo se resube lo que el write watch dice escrito)
+constexpr uint64_t kDemoteMs    = 30000; // (prot-caliente2: 2 s -> 30 s; solo se degradan las limpias no vistas escritas en 30 s)
+constexpr int64_t  kMaxHotPages = 262144; // (prot-caliente2: 32768 -> 262144, 1 GiB; el coste de lectura va por region, no por pagina)
 constexpr size_t   kMaxRegions  = 1u << 16u;
 
 [[nodiscard]] inline bool On() noexcept {
@@ -69,9 +69,10 @@ constexpr size_t   kMaxRegions  = 1u << 16u;
 		// viejo resubia todo: 480 MB/frame, log 063947).
 		const char* c = std::getenv("KYTY_PROT_CALIENTE");
 		if (c != nullptr && c[0] == '0') return false;
-		// (12-07) APAGADO otra vez por defecto: log 20261207-031950-382 con el encendido: GetWriteWatch 13159 llamadas
-		// por fotograma, ~1000 paginas/s promovidas y degradadas (vaiven), VirtualProtect aun 30K/s, y 30 fps con 60 %
-		// de fotogramas por encima de 25 ms. Peor que sin el. KYTY_PROT_CALIENTE=1 lo enciende para pruebas.
+		// (12-07) APAGADO otra vez por defecto: log 20261207-031950-382 con el encendido (V7+V8): GetWriteWatch 13159
+		// llamadas por fotograma, vaiven promover/degradar ~1000/s, VirtualProtect aun 30K/s, 30 fps.
+		// (prot-caliente2) Rediseno (regionManager.h HotStep/HotDemote/HotLazy): una lectura por region y envio, sin
+		// relecturas; degradar a los 30 s; sin bloqueos. Sigue APAGADO por defecto hasta medirlo: KYTY_PROT_CALIENTE=1.
 		return c != nullptr && c[0] == '1' && ::Libs::LibKernel::Memory::NativeMemoryEnabled();
 	}();
 	return on;
@@ -117,9 +118,9 @@ constexpr uint64_t kCallUs  = 1; // (3.5 ms / 3,254 GetWriteWatch per frame, log
 		// (prot-caliente) Por defecto V7 encendido (=0 vuelve al modo PROT-MENOS6). =2: + comprobacion de datos viejos.
 		const bool  y = On() && !(v != nullptr && v[0] == '0');
 		if (On()) {
-			std::printf("[prot-menos] KYTY_PROT_MENOS_V7=%d: %s\n", y ? 1 : 0,
-			            y ? "lectura perezosa por rango, en todos los hilos y BDA; barrido completo 1 por frame; calientes por beneficio"
-			              : "como antes (PROT-MENOS6)");
+			std::printf("[prot-caliente] diseno 2: lectura del write watch 1 vez por region y envio (con reset, por tramos "
+			            "contiguos), sin relecturas; degradar a los %llu s sin escrituras; tope %lld paginas\n",
+			            static_cast<unsigned long long>(kDemoteMs / 1000), static_cast<long long>(kMaxHotPages));
 			std::fflush(stdout);
 		}
 		return y;
@@ -211,12 +212,9 @@ inline thread_local bool     t_gpu_thread = false; // (set by HotRedirty: lazy c
 // One thread (HotRedirty, GPU thread).
 [[nodiscard]] inline bool ScanDue() noexcept {
 	static uint64_t last_frame = ~0ull;
-	static uint64_t last_us    = 0;
 	const uint64_t  frame      = g_frames.load(std::memory_order_relaxed);
-	const uint64_t  now        = NowUs();
-	if (frame == last_frame && (V7() || now - last_us < GapUs())) return false; // (PROT-MENOS7: once per flip)
+	if (frame == last_frame) return false; // (prot-caliente2: once per flip: the demotion pass only)
 	last_frame = frame;
-	last_us    = now;
 	g_scans.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
@@ -290,17 +288,17 @@ inline void Report() noexcept {
 		static uint64_t lvp = 0, lvp_ns = 0, lav = 0;
 		const uint64_t  vp = ProtCrece::g_vp_calls.load(std::memory_order_relaxed), vp_ns = ProtCrece::g_vp_ns.load(std::memory_order_relaxed);
 		const uint64_t  av = g_avoided.load(std::memory_order_relaxed);
-		std::printf("[prot-caliente] %.1f s: paginas calientes sin vigilancia %lld (tope %lld, rechazadas %llu), re-protecciones evitadas "
-		            "%.0f pag/s, VirtualProtect todos los hilos %.0f/s %.2f ms/s, subido por contenido (write watch) %.2f MB/s, "
-		            "promovidas %.0f/s, vueltas a vigilar %.0f/s (re-promociones bloqueadas %llu), coste lectura write watch %.0f us/frame\n",
-		            secs, static_cast<long long>(g_hot_pages.load(std::memory_order_relaxed)), static_cast<long long>(kMaxHotPages),
-		            static_cast<unsigned long long>(g_refused.load(std::memory_order_relaxed)),
-		            static_cast<double>(av - lav) / secs, static_cast<double>(vp - lvp) / secs,
-		            static_cast<double>(vp_ns - lvp_ns) / 1e6 / secs,
-		            static_cast<double>(cur.pages - last.pages) * 4096.0 / (1024.0 * 1024.0) / secs,
+		std::printf("[prot-caliente] %.1f s: GetWriteWatch %.1f/frame (objetivo <100), lectura %.0f us/frame (objetivo <300; "
+		            "lecturas de region %.1f/frame), paginas calientes %lld (tope %lld, rechazadas %llu), promovidas %.0f/s, "
+		            "degradadas %.0f/s, VirtualProtect todos los hilos %.0f/s %.2f ms/s, fallos escritura CPU %.0f/s, "
+		            "re-protecciones evitadas %.0f pag/s, subido por write watch %.2f MB/s, envios/frame %.1f\n",
+		            secs, pf(cur.ww + cur.peek, last.ww + last.peek), pf(cur.redirty_us, last.redirty_us) + pf(cur.lazy_ns, last.lazy_ns) / 1000.0,
+		            pf(cur.lazy, last.lazy), static_cast<long long>(g_hot_pages.load(std::memory_order_relaxed)),
+		            static_cast<long long>(kMaxHotPages), static_cast<unsigned long long>(g_refused.load(std::memory_order_relaxed)),
 		            static_cast<double>(cur.promoted - last.promoted) / secs, static_cast<double>(cur.demoted - last.demoted) / secs,
-		            static_cast<unsigned long long>(cur.nopromo - last.nopromo),
-		            pf(cur.redirty_us, last.redirty_us) + pf(cur.lazy_ns, last.lazy_ns) / 1000.0);
+		            static_cast<double>(vp - lvp) / secs, static_cast<double>(vp_ns - lvp_ns) / 1e6 / secs,
+		            static_cast<double>(cur.cpu_writes - last.cpu_writes) / secs, static_cast<double>(av - lav) / secs,
+		            static_cast<double>(cur.pages - last.pages) * 4096.0 / (1024.0 * 1024.0) / secs, pf(cur.calls, last.calls));
 		lvp = vp;
 		lvp_ns = vp_ns;
 		lav = av;

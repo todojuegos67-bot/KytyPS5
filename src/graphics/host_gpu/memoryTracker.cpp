@@ -533,25 +533,24 @@ void MemoryTracker::HotRedirty() noexcept {
 	ProtMenos::Report(); // (PROT-MENOS4) [prot-menos] every 5 s, without the write audit
 	const size_t count = ProtMenos::g_region_count.load(std::memory_order_acquire);
 	if (count == 0) return;
-	if (!ProtMenos::ScanDue()) return; // (PROT-MENOS5) first submission after a flip, then at most every GAP us
+	// (prot-caliente2) No write-watch read here any more (each region is read by the first query of a submission that
+	// touches its clean hot pages: RegionManager::HotLazy). Once per flip, only the 30 s demotion pass of the regions
+	// whose pass is due (one acquire load per listed region otherwise): regions no query touches demote too.
+	if (!ProtMenos::ScanDue()) return;
 	const uint64_t now     = ProtMenos::NowMs();
 	uint64_t       pages   = 0;
-	uint64_t       step_ns = 0;
 	size_t         regions = 0;
-	const auto     start   = std::chrono::steady_clock::now(); // (PROT-MENOS2) its cost, in the [prot-menos] line
+	const auto     start   = std::chrono::steady_clock::now();
 	for (size_t i = 0; i < count && i < ProtMenos::kMaxRegions; i++) {
 		auto* manager = static_cast<RegionManager*>(ProtMenos::g_regions[i].load(std::memory_order_acquire));
 		if (manager == nullptr) continue;
 		if (manager->HasHot()) regions++;
-		if (!manager->HotHint(now)) continue;
+		if (!manager->HotDemoteDue(now)) continue;
 		std::scoped_lock lock(manager->lock);
-		const auto s0 = std::chrono::steady_clock::now();
-		pages += manager->HotStep(now);
-		step_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - s0).count());
+		pages += manager->HotDemote(now);
 	}
 	ProtMenos::g_hot_regions.store(regions, std::memory_order_relaxed);
 	if (pages != 0) ProtMenos::g_redirty_pages.fetch_add(pages, std::memory_order_relaxed);
-	ProtMenos::g_step_us.fetch_add(step_ns / 1000u, std::memory_order_relaxed);
 	ProtMenos::g_redirty_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
 	                                                            std::chrono::steady_clock::now() - start)
 	                                                            .count()),
@@ -560,7 +559,7 @@ void MemoryTracker::HotRedirty() noexcept {
 
 // (PROT-MENOS7) See memoryTracker.h. One acquire load per listed region outside the range.
 void MemoryTracker::HotLazyListed(uint64_t vaddr, uint64_t size) noexcept {
-	if (!ProtMenos::V7() || !ProtMenos::LazyOn() || s_upload_owner != nullptr) return;
+	if (!ProtMenos::LazyOn() || s_upload_owner != nullptr) return;
 	const size_t count = ProtMenos::g_region_count.load(std::memory_order_acquire);
 	if (count == 0) return;
 	ProtMenos::g_bda_lazy.fetch_add(1, std::memory_order_relaxed);

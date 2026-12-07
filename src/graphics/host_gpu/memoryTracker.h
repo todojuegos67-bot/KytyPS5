@@ -373,12 +373,7 @@ public:
 	// (PROT-MENOS7) With V7: only when [offset, offset + bytes) of the region holds a clean hot page, and on every thread
 	// (never inside an upload callback: its region locks are held).
 	static void HotLazy(RegionManager* manager, uint64_t offset = 0, uint64_t bytes = TRACKER_REGION_SIZE) noexcept {
-		if (!ProtMenos::LazyOn()) return;
-		if (ProtMenos::V7()) {
-			if (s_upload_owner != nullptr) return;
-		} else if (!ProtMenos::t_gpu_thread) {
-			return;
-		}
+		if (!ProtMenos::LazyOn() || s_upload_owner != nullptr) return; // (prot-caliente2: every thread, never in an upload callback)
 		manager->HotLazy(ProtMenos::g_submit_gen.load(std::memory_order_acquire), offset, bytes);
 	}
 	// (PROT-MENOS7) Before a BDA read of [vaddr, vaddr + size) (size 0: all guest memory): the lazy check over the
