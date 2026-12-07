@@ -743,6 +743,8 @@ private:
 	}
 	void ResetGpuWrites();
 	void                  NoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t caller = 0);
+	// (cull-razon, KYTY_ESPERAS) Why a cull-bits readback did not take the transfer queue: counts and top writers, 5 s.
+	void CullRazonNote(std::span<const std::pair<uint64_t, uint64_t>> runs, uint64_t address, uint64_t size);
 	[[nodiscard]] uint64_t InflightWriteTick(uint64_t begin, uint64_t end, uint64_t completed,
 	                                         bool between_commands);
 	// The graphics tick a transfer-queue copy of `ranges` ({begin, end}) waits for; false when

@@ -45,6 +45,7 @@ std::atomic<uint64_t>& H1TexVmBytes() { // (H1, KYTY_H1_TEX_VM) bytes tomados po
 #include "common/hostException.h"
 #include "live-counters.h"
 #include "local-platform.h"
+#include "f0-measure.h" // (pico-causa4)
 #include "native-resource-state.h"
 #include "scene-tags.h"
 #include "graphics/host_gpu/renderer/cache/shadowPoolTrace.h"
@@ -8343,6 +8344,7 @@ struct WindowFaultTimer {
 		const int64_t  end   = Now();
 		const uint64_t total = static_cast<uint64_t>(end - start);
 		const uint64_t wait  = locked != 0 ? static_cast<uint64_t>(locked - start) : 0;
+		::F0Measure::EsperasVentana(total, wait); // (pico-causa4: per game frame, the game's threads)
 		s.n.fetch_add(1, std::memory_order_relaxed);
 		s.total_ns.fetch_add(total, std::memory_order_relaxed);
 		s.lock_ns.fetch_add(wait, std::memory_order_relaxed);

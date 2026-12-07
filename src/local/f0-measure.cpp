@@ -1505,6 +1505,34 @@ std::atomic<uint64_t>   g_esp_rotated_frames {0}, g_esp_rotated_slow {0};
 // readback wait is where the game waits for the render thread (log 20261207-103201: 1.36 ms each, ~950 ms/s in 5 s).
 std::atomic<int64_t>    g_esp_all_ns[11] {};
 std::atomic<uint32_t>   g_esp_all_n[11] {};
+// (pico-causa4) faults of ALL the game's job threads in the real frame: every access-violation fault (FaultScope) and,
+// of them, the write-window faults (textureCache WindowFaultTimer: the image lock's wait inside). "Por cerrojo": a window
+// fault whose wait for the image lock is half its time or more (and >= 20 us).
+std::atomic<uint64_t>   g_esp_allf_n {0}, g_esp_allf_max {0};
+std::atomic<int64_t>    g_esp_allf_ns {0};
+std::atomic<uint64_t>   g_esp_win_n {0}, g_esp_win_lock_n {0}, g_esp_win_max {0}, g_esp_win_lock_max {0};
+std::atomic<int64_t>    g_esp_win_ns {0}, g_esp_win_lock_ns {0};
+void EspAtomicMax(std::atomic<uint64_t>& a, uint64_t v) {
+	uint64_t cur = a.load(std::memory_order_relaxed);
+	while (v > cur && !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+	}
+}
+// "fallos de ventana n X ms (por cerrojo de imagenes n Y ms), el mayor Z ms; fallos de pagina (todos los hilos) n W ms"
+void EspFaultsAll(char* out, size_t size) {
+	std::snprintf(out, size,
+	              "fallos de ventana (todos los hilos del juego) %llu, %.1f ms (por el cerrojo de imagenes %llu, esperando "
+	              "el cerrojo %.1f ms, la mayor espera %.2f ms), el mayor %.2f ms; fallos de acceso en total %llu, %.1f ms "
+	              "(el mayor %.2f ms)",
+	              static_cast<unsigned long long>(g_esp_win_n.load(std::memory_order_relaxed)),
+	              static_cast<double>(g_esp_win_ns.load(std::memory_order_relaxed)) / 1e6,
+	              static_cast<unsigned long long>(g_esp_win_lock_n.load(std::memory_order_relaxed)),
+	              static_cast<double>(g_esp_win_lock_ns.load(std::memory_order_relaxed)) / 1e6,
+	              static_cast<double>(g_esp_win_lock_max.load(std::memory_order_relaxed)) / 1e6,
+	              static_cast<double>(g_esp_win_max.load(std::memory_order_relaxed)) / 1e6,
+	              static_cast<unsigned long long>(g_esp_allf_n.load(std::memory_order_relaxed)),
+	              static_cast<double>(g_esp_allf_ns.load(std::memory_order_relaxed)) / 1e6,
+	              static_cast<double>(g_esp_allf_max.load(std::memory_order_relaxed)) / 1e6);
+}
 thread_local EspState* t_esp = nullptr;
 EspState& Esp() {
 	if (t_esp == nullptr) {
@@ -1539,6 +1567,9 @@ void EsperasNote(int kind, int64_t ns, const void* ret) noexcept {
 }
 void EsperasFaultNote(int64_t ns, uint64_t rip) noexcept {
 	auto& e = *t_esp;
+	g_esp_allf_n.fetch_add(1, std::memory_order_relaxed); // (pico-causa4)
+	g_esp_allf_ns.fetch_add(ns, std::memory_order_relaxed);
+	if (ns > 0) EspAtomicMax(g_esp_allf_max, static_cast<uint64_t>(ns));
 	e.fault_n++;
 	e.fault_ns += ns;
 	if (ns > e.fault_max_ns) e.fault_max_ns = ns;
@@ -1794,10 +1825,12 @@ void EsperasSuspend(bool entering) noexcept {
 				if (w <= 0) break;
 				au += static_cast<size_t>(w);
 			}
+			char fall[420] = {};
+			EspFaultsAll(fall, sizeof(fall)); // (pico-causa4)
 			std::printf("[pico-causa] fotograma del juego %.1f ms (unix_ms %llu): lo abrio el hilo %u y lo cierra el hilo %u "
 			            "(hilos de trabajo rotan); esperas de TODOS los hilos del juego en este fotograma (ms suma, n): %s; "
-			            "cierra: CPU sin desglose\n",
-			            static_cast<double>(frame) / 1e6, UnixMs(), any_idx, e.idx, au == 0 ? "ninguna" : all);
+			            "cierra: CPU sin desglose | %s\n",
+			            static_cast<double>(frame) / 1e6, UnixMs(), any_idx, e.idx, au == 0 ? "ninguna" : all, fall);
 			std::fflush(stdout);
 			return;
 		}
@@ -1883,10 +1916,12 @@ void EsperasSuspend(bool entering) noexcept {
 				parts[np++] = Part {"expulsado/cerrojo-sin-gancho", std::max(0.0, build_ms - cpu_ms - waits_ms)};
 			}
 			std::sort(parts, parts + np, [](const Part& x, const Part& y) { return x.ms > y.ms; });
-			std::printf("[pico-causa] fotograma del juego %.1f ms (unix_ms %llu): 1) %s %.1f ms 2) %s %.1f ms 3) %s %.1f ms%s%s\n",
+			char fall[420] = {};
+			EspFaultsAll(fall, sizeof(fall)); // (pico-causa4)
+			std::printf("[pico-causa] fotograma del juego %.1f ms (unix_ms %llu): 1) %s %.1f ms 2) %s %.1f ms 3) %s %.1f ms%s%s | %s\n",
 			            build_ms, UnixMs(), np > 0 ? parts[0].name : "-", np > 0 ? parts[0].ms : 0.0,
 			            np > 1 ? parts[1].name : "-", np > 1 ? parts[1].ms : 0.0, np > 2 ? parts[2].name : "-",
-			            np > 2 ? parts[2].ms : 0.0, used == 0 ? "" : " | sitio mayor: ", used == 0 ? "" : top);
+			            np > 2 ? parts[2].ms : 0.0, used == 0 ? "" : " | sitio mayor: ", used == 0 ? "" : top, fall);
 		}
 		std::fflush(stdout);
 		return;
@@ -1904,6 +1939,11 @@ void EsperasSuspend(bool entering) noexcept {
 	e.last_exit_ns = now, e.last_exit_cycles = cycles;
 	for (auto& v: g_esp_all_ns) v.store(0, std::memory_order_relaxed);
 	for (auto& v: g_esp_all_n) v.store(0, std::memory_order_relaxed);
+	for (auto* v: {&g_esp_allf_n, &g_esp_allf_max, &g_esp_win_n, &g_esp_win_lock_n, &g_esp_win_max, &g_esp_win_lock_max})
+		v->store(0, std::memory_order_relaxed); // (pico-causa4)
+	g_esp_allf_ns.store(0, std::memory_order_relaxed);
+	g_esp_win_ns.store(0, std::memory_order_relaxed);
+	g_esp_win_lock_ns.store(0, std::memory_order_relaxed);
 	g_esp_any_exit_ns.store(now, std::memory_order_relaxed);
 	g_esp_any_exit_idx.store(e.idx, std::memory_order_relaxed);
 }
@@ -1935,6 +1975,15 @@ bool WaitTimed() noexcept {
 }
 void EsperasFault(int64_t ns, uint64_t rip) noexcept {
 	if (t_esp != nullptr) EsperasFaultNote(ns, rip);
+}
+void EsperasVentana(uint64_t total_ns, uint64_t lock_ns) noexcept {
+	if (t_esp == nullptr) return; // (pico-causa4: the game's job threads only)
+	g_esp_win_n.fetch_add(1, std::memory_order_relaxed);
+	g_esp_win_ns.fetch_add(static_cast<int64_t>(total_ns), std::memory_order_relaxed);
+	EspAtomicMax(g_esp_win_max, total_ns);
+	if (lock_ns >= 20000 && lock_ns * 2 >= total_ns) g_esp_win_lock_n.fetch_add(1, std::memory_order_relaxed);
+	g_esp_win_lock_ns.fetch_add(static_cast<int64_t>(lock_ns), std::memory_order_relaxed);
+	EspAtomicMax(g_esp_win_lock_max, lock_ns);
 }
 int64_t WaitNowNsFault() noexcept {
 	return t_esp != nullptr ? NowNs() : 0;

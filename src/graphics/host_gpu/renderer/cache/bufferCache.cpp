@@ -520,6 +520,7 @@ std::shared_ptr<BufferCache::GuestReadback> BufferCache::BeginGuestReadback(
 		LiveCounters::Add(LiveCounters::AsyncReadbacks);
 		return request;
 	}
+	if (cull_bits && F0Measure::WaitsOn()) CullRazonNote(runs, address, size); // (cull-razon: measurement only)
 	// KYTY_ASYNC_COMPUTE: the copy goes on the lane that wrote the bytes last (a culling result: the compute lane,
 	// not behind the graphics work queued on the other one).
 	const int lane_before = m_scheduler.Lane();
@@ -725,6 +726,75 @@ uint64_t BufferCache::InflightWriteTick(uint64_t begin, uint64_t end, uint64_t c
 		}
 	}
 	return found == 0 ? 0 : tick_of(found - 1);
+}
+
+// (cull-razon, KYTY_ESPERAS; GPU thread, between commands, right after ReadbackQueueReady said no) The reason:
+// (b) completed < m_gpu_writes_from (or the log not started), (a) the latest writer of the requested pages is in the
+// open command buffer (its tick >= CurrentTick): "propio" when that writer overlaps the requested bytes themselves
+// (the cull dispatch writing the bits), "otro" when it only overlaps the rest of the pages (a neighbour in the same
+// pages / granule), (c) anything else. Every 5 s one "[cull-razon]" line with the 3 most frequent writers.
+void BufferCache::CullRazonNote(std::span<const std::pair<uint64_t, uint64_t>> runs, uint64_t address, uint64_t size) {
+	struct Writer {
+		uint64_t begin = 0, size = 0, n = 0;
+		bool     big = false, own = false;
+	};
+	static uint64_t n_b = 0, n_a_own = 0, n_a_other = 0, n_c = 0, n_total = 0, req_min = UINT64_MAX, req_max = 0;
+	static Writer   writers[64];
+	static uint32_t writer_count = 0, writer_lost = 0;
+	static auto     last = std::chrono::steady_clock::now();
+	n_total++;
+	req_min = std::min(req_min, size), req_max = std::max(req_max, size);
+	const uint64_t completed = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+	const uint64_t current   = m_scheduler.CurrentTick();
+	if (!m_gpu_writes_on || m_gpu_writes_from == UINT64_MAX || completed < m_gpu_writes_from) {
+		n_b++;
+	} else {
+		// The latest write overlapping the requested pages (the log's in-flight tail; linear, measurement only).
+		size_t found = 0;
+		for (size_t i = m_gpu_writes.size(); i > m_gpu_writes_head && found == 0; --i) {
+			const auto& w = m_gpu_writes[i - 1];
+			for (const auto& [rb, re]: runs)
+				if (w.begin < re && rb < w.end) {
+					found = i;
+					break;
+				}
+		}
+		if (found == 0 || GpuWriteTick(found - 1) < current) {
+			n_c++;
+		} else {
+			const auto& w   = m_gpu_writes[found - 1];
+			const bool  own = w.begin < address + size && address < w.end;
+			(own ? n_a_own : n_a_other)++;
+			uint32_t i = 0;
+			while (i < writer_count && !(writers[i].begin == w.begin && writers[i].size == w.end - w.begin)) ++i;
+			if (i < writer_count) {
+				writers[i].n++;
+			} else if (writer_count < 64) {
+				writers[writer_count++] = Writer {w.begin, w.end - w.begin, 1, w.big, own};
+			} else {
+				writer_lost++;
+			}
+		}
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(5)) return;
+	last = now;
+	std::sort(writers, writers + writer_count, [](const Writer& x, const Writer& y) { return x.n > y.n; });
+	std::string top;
+	for (uint32_t i = 0; i < writer_count && i < 3; ++i)
+		top += fmt::format("{}{:#x}+{:#x} x{} ({}, {}, granulo {:#x})", i == 0 ? "" : "; ", writers[i].begin,
+		                   writers[i].size, writers[i].n, writers[i].own ? "propio" : "otro",
+		                   writers[i].big ? "grande" : "pequeno", writers[i].begin >> GpuWriteGranuleBits);
+	std::printf("[cull-razon] 5 s: %llu lecturas del cull detras de la cola grafica (pedidas %llu-%llu bytes): "
+	            "(a) escritor en el CB abierto %llu (propio: escribe los bytes pedidos %llu; otro: solo las mismas paginas %llu), "
+	            "(b) completed < m_gpu_writes_from %llu, (c) otra %llu | escritores mas frecuentes: %s%s\n",
+	            static_cast<unsigned long long>(n_total), static_cast<unsigned long long>(req_min == UINT64_MAX ? 0 : req_min),
+	            static_cast<unsigned long long>(req_max), static_cast<unsigned long long>(n_a_own + n_a_other),
+	            static_cast<unsigned long long>(n_a_own), static_cast<unsigned long long>(n_a_other),
+	            static_cast<unsigned long long>(n_b), static_cast<unsigned long long>(n_c), top.empty() ? "-" : top.c_str(),
+	            writer_lost != 0 ? " (+otros)" : "");
+	std::fflush(stdout);
+	n_b = n_a_own = n_a_other = n_c = n_total = 0, req_min = UINT64_MAX, req_max = 0, writer_count = 0, writer_lost = 0;
 }
 
 bool BufferCache::ReadbackQueueReady(std::span<const std::pair<uint64_t, uint64_t>> ranges,

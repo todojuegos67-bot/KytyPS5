@@ -60,6 +60,9 @@ namespace F0Measure {
 // sceAgcSuspendPoint (the "[esperas]" line's "fallos" part). Off (no KYTY_ESPERAS): one test of a static bool.
 void EsperasFault(int64_t ns, uint64_t rip) noexcept;
 [[nodiscard]] int64_t WaitNowNsFault() noexcept;
+// (pico-causa4) A write-window fault's time and its wait for the image lock (textureCache), counted per game frame for
+// the game's job threads ("[pico-causa]" lines). Call only with KYTY_ESPERAS on.
+void EsperasVentana(uint64_t total_ns, uint64_t lock_ns) noexcept;
 class FaultScope {
 public:
 	explicit FaultScope(uint64_t rip) noexcept {
