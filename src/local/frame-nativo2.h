@@ -130,6 +130,23 @@ inline std::atomic<uint64_t> g_copies {0}, g_copy_bytes {0}, g_copy_fallbacks {0
 	return -1;
 }
 
+// (v16, =6) Margen al final de cada arena que la GPU NUNCA lee en vivo: una lectura BDA se traduce por la pagina de su
+// direccion base (entrada de 16 KiB) y lee hacia delante; si empezara en la ultima pagina del arena y siguiera unos bytes,
+// saldria del VkBuffer importado (120 MiB exactos) -> fallo de pagina de la GPU. Ningun bloque que toque los ultimos
+// 64 KiB sale de la vigilancia (OnAllocTagRo), y ObtainBuffer / las entradas BDA lo comprueban otra vez (g_edge_rejects).
+constexpr uint64_t           kTail = 0x10000;
+inline std::atomic<uint64_t> g_edge_rejects {0};
+// Arena importado que contiene [vaddr, vaddr + size) entero y lejos del final (kTail), o -1.
+[[nodiscard]] inline int FindSafe(uint64_t vaddr, uint64_t size) noexcept {
+	const int i = Find(vaddr, size);
+	if (i < 0) return -1;
+	if (vaddr + size > Base(i) + kArenaSize - kTail) {
+		g_edge_rejects.fetch_add(1, std::memory_order_relaxed);
+		return -1;
+	}
+	return i;
+}
+
 // (v15b) Log 20261207-062550-310 (77eca39, =6): "Device fault" justo tras importar el arena 2. Un arena importado con
 // VK_EXT_external_memory_host lo lee la GPU por sus paginas fisicas: MEM_RESET, DiscardVirtualMemory, MEM_DECOMMIT o
 // VirtualFree sobre el pueden quitarle o cambiarle esas paginas. Todo sistema del emulador que devuelve memoria a Windows
@@ -447,7 +464,7 @@ inline void TakeRewatch(std::vector<std::pair<uint64_t, uint64_t>>& out) {
 	*lo   = result;
 	*size = n * block;
 	// (v13, =6) Solo bloques dentro de un arena ya importado y con la cuarentena de FreeTag puesta (si no, vigilados).
-	if (RoInstance(ArenaDueno::Owner(result)) && (!Nativo() || (Find(result, *size) >= 0 && NativoReady()))) {
+	if (RoInstance(ArenaDueno::Owner(result)) && (!Nativo() || (FindSafe(result, *size) >= 0 && NativoReady()))) { // (v16: lejos del final)
 		const bool already = RoAll(result, *size); // (ya RW: nada que desproteger)
 		g_ro_allocs.fetch_add(1, std::memory_order_relaxed);
 		g_ro_alloc_bytes.fetch_add(*size, std::memory_order_relaxed);

@@ -37,6 +37,7 @@
 #include "malla-nativa.h" // (MALLA-NATIVA: KYTY_MALLA_NATIVA)
 #include "local/frame-nativo.h"  // (FRAME-NATIVO2: the DefaultTagg protection counter of the [frame-nativo2] line)
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2: KYTY_FRAME_NATIVO2)
+#include "local/arena-pin-guard.h" // (FRAME-NATIVO2 v16: guardia unica de los arenas importados)
 #include "local/rascar1.h" // (rascar1: KYTY_SELLO_BDA)
 #include "local/nativo-cubierto.h" // (VIGILANCIA-DOBLE: KYTY_SIN_VIGILANCIA_DOBLE)
 #include "local/arena-dueno.h" // (ARENA-DUENO: KYTY_ARENA_DUENO=1, medidor)
@@ -2235,6 +2236,12 @@ bool FrameNativo2Import(GraphicContext& graphics, CommandScheduler& scheduler, i
 		std::fflush(stdout);
 		return true;
 	}
+	// (v16) Sin la guardia unica de ntdll (local/arena-pin-guard.h) ningun arena se importa: nada garantizaria que sus
+	// paginas sigan comprometidas y fijas mientras la GPU las lee.
+	if (!ArenaPin::Install()) {
+		ArenaPin::g_no_guard.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
 #if defined(_WIN32)
 	// (FRAME-NATIVO2 v2) RAIZ and the trackers protect the arena long before the first try (log 20261124-093927-391:
 	// 52 tries, 0 imported). So: excluded first (ProtectTransient drops every later protection of it, under the
@@ -2740,7 +2747,7 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 	// (v11, =4) Solo rangos enteros dentro de bloques sin vigilar (instancias de solo lectura): copia por epoca (v7).
 	// Lo demas del arena (la instancia tag 41, que escribe la GPU) va por la cache como sin FRAME-NATIVO2.
 	// (v13, =6) Rangos enteros sin vigilar dentro de un arena importado: el VkBuffer del arena, en vivo.
-	const int i = FrameNativo2::Nativo()      ? (FrameNativo2::RoAll(vaddr, size) ? FrameNativo2::Find(vaddr, size) : -1)
+	const int i = FrameNativo2::Nativo()      ? (FrameNativo2::RoAll(vaddr, size) ? FrameNativo2::FindSafe(vaddr, size) : -1) // (v16: lejos del final)
 	              : FrameNativo2::SoloLectura() ? (FrameNativo2::RoAll(vaddr, size) ? 0 : -1)
 	                                            : FrameNativo2::Find(vaddr, size);
 	if (i < 0) {
@@ -2811,6 +2818,11 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 	FrameNativo2::g_hit_bytes.fetch_add(size, std::memory_order_relaxed);
 	if (FrameNativo2::Nativo()) FrameNativo2::g_n6_native.fetch_add(1, std::memory_order_relaxed);
 	const auto& arena = st.arena[i];
+	// (v16) El rango servido cae ENTERO dentro del VkBuffer importado (offset + tamano <= 120 MiB); si no, el camino normal.
+	if (arena.buffer == nullptr || vaddr < arena.guest_base || vaddr - arena.guest_base + size > FrameNativo2::kArenaSize) {
+		FrameNativo2::g_edge_rejects.fetch_add(1, std::memory_order_relaxed);
+		return {nullptr, 0};
+	}
 	return {arena.buffer, vaddr - arena.guest_base};
 }
 
@@ -2824,6 +2836,15 @@ void BufferCache::FrameNativo2WriteBda(int only, uint64_t first, uint64_t count)
 		PageTable::PageRange pages {};
 		if (!PageTable::TryGetPageRange(arena.guest_base, FrameNativo2::kArenaSize, pages)) continue;
 		uint64_t lo = pages.first, hi = pages.last_exclusive;
+		// (v16, =6) Las paginas BDA de los ultimos kTail bytes nunca apuntan al arena: una lectura que empezara alli podria
+		// salir del VkBuffer importado. (Por construccion ningun bloque sin vigilar llega ahi: OnAllocTagRo / FindSafe.)
+		if (FrameNativo2::Nativo()) {
+			const uint64_t tail_page = (arena.guest_base + FrameNativo2::kArenaSize - FrameNativo2::kTail) >> CACHING_PAGEBITS;
+			if (hi > tail_page) {
+				if (only < 0 && first + count > tail_page) FrameNativo2::g_edge_rejects.fetch_add(1, std::memory_order_relaxed);
+				hi = tail_page;
+			}
+		}
 		if (only < 0) {
 			lo = std::max<uint64_t>(lo, first);
 			hi = std::min<uint64_t>(hi, first + count);
@@ -2992,6 +3013,26 @@ static void FrameNativo2Report6() {
 		            static_cast<double>(d[FrameNativo2::WhySafetyNet]) / dt, static_cast<double>(d[FrameNativo2::WhyGpuWritten]) / dt,
 		            static_cast<double>(d[FrameNativo2::WhyWrittenTexel]) / dt, static_cast<double>(other) / dt);
 	}
+	// (v16) La guardia unica: intentos evitados sobre arenas importados (> 0 si algun sistema lo intento) y la auditoria con
+	// VirtualQuery de lo que de verdad hay (los efectivos: deben ser 0).
+	ArenaPin::Audit();
+	std::printf("[frame-nativo2] guardia (%s): bloqueados sobre arena importado: protect %llu, reset %llu, decommit %llu, "
+	            "liberar %llu, unmap %llu, discard/offer %llu, commit no-RW %llu (liberaciones/unmap del juego %llu: deben ser 0); "
+	            "protecciones permitidas en bloques vigilados %llu; efectivos (VirtualQuery): sin comprometer %llu B, no-RW en "
+	            "bloques leidos en vivo %llu B (deben ser 0); rangos BDA/V# rechazados por el borde %llu; imports sin guardia %llu\n",
+	            ArenaPin::g_why, static_cast<unsigned long long>(ArenaPin::g_protect.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(ArenaPin::g_reset.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(ArenaPin::g_decommit.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(ArenaPin::g_release.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(ArenaPin::g_unmap.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(ArenaPin::g_info.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(ArenaPin::g_commit.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(ArenaPin::g_guest_free.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(ArenaPin::g_protect_ok.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(ArenaPin::g_audit_uncommitted.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(ArenaPin::g_audit_bad_prot.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(FrameNativo2::g_edge_rejects.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(ArenaPin::g_no_guard.load(std::memory_order_relaxed)));
 	std::fflush(stdout);
 	last = {now, tsc, calls, native, cycles, bda_n, bda_o, frames, released, waits, heldt, enter, restore};
 }

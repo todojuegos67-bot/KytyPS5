@@ -30,6 +30,7 @@
 #include <x86intrin.h>
 
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2 v7: el gancho de NextFrame)
+#include "local/arena-pin-guard.h" // (FRAME-NATIVO2 v16: guardia unica de los arenas importados)
 #include "local/arena-dueno.h" // (ARENA-DUENO: KYTY_ARENA_DUENO=1, medidor)
 #include "local/retardo-ab.h" // (causa-juego)
 #include "local/espera-lote.h" // (espera-lote: KYTY_ESPERA_LOTE / _AB)
@@ -784,6 +785,8 @@ void InstallFrameNativo2(Program* program) {
 		if (::FrameNativo2::Nativo()) std::printf("[frame-nativo2 v13] =6 NO ACTIVO: %s\n", why);
 		std::fflush(stdout);
 	};
+	// (v16, =6) La guardia unica de los arenas importados, ahora (al cargar el eboot: pocos hilos) y no en pleno juego.
+	if (::FrameNativo2::Nativo()) (void)::ArenaPin::Install();
 	const uint64_t base = program->base_vaddr;
 	if (program->mapped_size < NextFrameLoopReturn + 16) return refuse("eboot demasiado corto");
 	if (!Libs::Graphics::HostMemoryRangeIsReadable(base + NextFrameOffset, MeshMoved) ||
