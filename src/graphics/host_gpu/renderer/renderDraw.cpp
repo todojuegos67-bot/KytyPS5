@@ -580,6 +580,10 @@ static ResolvedDynamicState ResolveGraphicsDynamicParams(const Buffer& buffer, b
 		const int32_t sc[4] {s.offset.x, s.offset.y, static_cast<int32_t>(s.extent.width), static_cast<int32_t>(s.extent.height)};
 		RnSombras::PublicarDyn(c, vp, sc, out.depth_test, out.depth_write, static_cast<uint32_t>(out.depth_compare),
 		                       out.depth_bias_enable, out.bias_constant, out.bias_clamp, out.bias_slope);
+		if (RnSombras::RasDrawOn()) // (12-07c) el estado heredado: el del primer draw tras el punto de inicio
+			RnSombras::PublicarDynPrimero(c, (mode.cull_front ? uint32_t {VK_CULL_MODE_FRONT_BIT} : 0u) | (mode.cull_back ? uint32_t {VK_CULL_MODE_BACK_BIT} : 0u),
+			                              mode.face ? uint32_t {VK_FRONT_FACE_CLOCKWISE} : uint32_t {VK_FRONT_FACE_COUNTER_CLOCKWISE},
+			                              out.depth_bias_enable, out.bias_constant, out.bias_clamp, out.bias_slope);
 	}
 	// (RENDER-NATIVO F3b, KYTY_RN_PREPASO; native/rn/rn-prepaso.h) Lo mismo para la profundidad previa en curso, por variante
 	// (la clave de DB_DEPTH_CONTROL / PA_SU_SC_MODE_CNTL que decide este estado: la misma que calcula el hilo del juego).

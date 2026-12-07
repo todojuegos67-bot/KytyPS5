@@ -367,19 +367,7 @@ struct Entrada {
 	// toda la partida. Ahora se vuelve a pedir pasado un tiempo (2 s, 4 s, ... hasta 6 intentos).
 	std::atomic<int64_t>  reintento_ms {0}; // (0 = nunca; si no, instante steady en ms a partir del que se vuelve a pedir)
 	uint32_t              intentos = 0;     // (solo el hilo rn-mallas)
-	// (12-07b) Fallo 1 con la region de vertices escrita por la GPU: lo que hay que leer de vuelta (lo pide el hilo del
-	// juego, KYTY_RN_SOMBRAS_MALLAS_GPU=1). Se escriben antes de publicar estado 3 (release) y se leen tras el acquire.
-	uint64_t              gpu_va = 0, gpu_bytes = 0;
-	std::atomic<bool>     gpu_leida {false};
 };
-// (12-07b, APAGADO; KYTY_RN_SOMBRAS_MALLAS_GPU=1) Malla con los vertices en una region que escribio la GPU (el backing
-// tiene ceros/viejos): el hilo del juego (hilo invitado: TryReadbackRange es para hilos invitados, como un fallo de
-// pagina) trae de vuelta los bytes de la GPU UNA vez por malla y la vuelve a pedir en seguida.
-[[nodiscard]] inline bool MallasGpu() {
-	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_MALLAS_GPU"); return v != nullptr && v[0] == '1'; }();
-	return on;
-}
-inline std::atomic<uint64_t> g_gpu_pedidas {0}, g_gpu_hechas {0};
 constexpr uint32_t   N = 1u << 15u;
 constexpr uint64_t   Bytes = 64ull << 20u;
 inline Entrada       g_e[N];
@@ -472,13 +460,15 @@ inline void Hilo() {
 				continue;
 			}
 		}
-		{ // (vertices a cero = escritos por la GPU; no finitos o > 1e5 = basura: no se dibujan)
+		// (12-07c) Region de vertices escrita por la GPU: el backing puede estar a cero, con basura o VIEJO aunque parezca
+		// valido (geometria de otro momento). Con KYTY_RN_SOMBRAS_MALLAS_GPU=1 se copia SIEMPRE desde la GPU.
+		const bool por_gpu = v_gpu && RnSombras::MallasGpuOn();
+		if (!por_gpu) { // (vertices a cero = escritos por la GPU; no finitos o > 1e5 = basura: no se dibujan)
 			const auto* q = reinterpret_cast<const uint32_t*>(g_cpu + a_v);
 			const auto* f = reinterpret_cast<const float*>(g_cpu + a_v);
 			bool        cero = true, basura = false;
 			for (uint64_t j = 0; j < vb / 4u; ++j) cero = cero && (q[j] & 0x7fffffffu) == 0, basura = basura || !(std::fabs(f[j]) < 1.0e5f);
 			if (cero || basura) {
-				if (v_gpu) e.gpu_va = k.vbase + uint64_t {lo} * 12u, e.gpu_bytes = vb;
 				const uint32_t sub = (cero ? 0u : 2u) + (v_gpu ? 0u : 1u);
 				g_m1[sub].fetch_add(1, std::memory_order_relaxed);
 				if (g_m1_muestras.fetch_add(1, std::memory_order_relaxed) < 4u) {
@@ -516,6 +506,15 @@ inline void Hilo() {
 		}
 		g_usado = a_u + uvb;
 		e.io = a_i, e.vo = a_v, e.uvo = a_u, e.voff = -static_cast<int32_t>(lo);
+		if (por_gpu) { // (los vertices los copia el hilo de render GPU->GPU en a_v; estado 4 hasta que acabe)
+			e.estado.store(4, std::memory_order_release);
+			{
+				std::lock_guard lk(RnSombras::g_mg_mx);
+				RnSombras::g_mg_cola.push_back({i, k.vbase + uint64_t {lo} * 12u, vb, a_v});
+			}
+			RnSombras::g_mg_pedidas.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
 		g_listas.fetch_add(1, std::memory_order_relaxed);
 		if (e.intentos != 0) g_recuperadas.fetch_add(1, std::memory_order_relaxed);
 		g_bytes.store(g_usado, std::memory_order_relaxed);
@@ -566,11 +565,7 @@ inline void Iniciar() {
 		const uint32_t st = e.estado.load(std::memory_order_acquire);
 		if (st == 2 && e.k == k) return &e;
 		if (st == 3 && e.k == k) { // (12-07) fallo que puede ser temporal: se vuelve a pedir cuando toca
-			int64_t r = e.reintento_ms.load(std::memory_order_relaxed);
-			if (MallasGpu() && e.motivo == 1u && e.gpu_bytes != 0 && !e.gpu_leida.exchange(true, std::memory_order_acq_rel)) {
-				g_gpu_pedidas.fetch_add(1, std::memory_order_relaxed);
-				if (Libs::LibKernel::Memory::TryReadbackRange(e.gpu_va, e.gpu_bytes)) g_gpu_hechas.fetch_add(1, std::memory_order_relaxed), r = 1;
-			}
+			const int64_t r = e.reintento_ms.load(std::memory_order_relaxed);
 			if (r != 0 && std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() >= r) {
 				uint32_t tres = 3;
 				if (e.estado.compare_exchange_strong(tres, 1, std::memory_order_acq_rel)) {
@@ -589,6 +584,25 @@ inline void Iniciar() {
 	return nullptr;
 }
 } // namespace Mallas
+
+// (12-07c, hilo de render) La copia GPU->GPU de los vertices de la entrada termino (ok) o no se pudo (sin bufer).
+void MallaGpuLista(uint32_t entrada, bool ok) {
+	if (entrada >= Mallas::N) return;
+	Mallas::Entrada& e = Mallas::g_e[entrada];
+	if (e.estado.load(std::memory_order_acquire) != 4u) return;
+	if (ok) {
+		RnSombras::g_mg_copiadas.fetch_add(1, std::memory_order_relaxed);
+		Mallas::g_listas.fetch_add(1, std::memory_order_relaxed);
+		e.estado.store(2, std::memory_order_release);
+	} else {
+		RnSombras::g_mg_sin_bufer.fetch_add(1, std::memory_order_relaxed);
+		e.motivo = 1;
+		e.reintento_ms.store(0, std::memory_order_relaxed);
+		Mallas::g_motivos[1].fetch_add(1, std::memory_order_relaxed);
+		Mallas::g_fallos.fetch_add(1, std::memory_order_relaxed);
+		e.estado.store(3, std::memory_order_release);
+	}
+}
 
 // Al cerrarse el ambito: graba la lista (este hilo, su pool) y la asocia a su punto de fin (=1) o a su tramo (=2).
 void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const uint32_t* tras_raro) {
@@ -636,8 +650,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			std::printf("[rn-mallas] cache de mallas (hilo aparte): listas %llu, no se pueden %llu, %.1f de %llu MB usados, sin sitio "
 			            "%llu, en cola %zu | no se pueden por motivo: tamano %llu, vertices a cero/basura %llu, UV %llu, lectura %llu, "
 			            "indices fuera del V# %llu, sin sitio %llu | REINTENTOS %llu, recuperadas %llu | motivo vertices: cero+GPU %llu, "
-			            "cero+limpia(streaming) %llu, basura+GPU %llu, basura+limpia(formato) %llu | lectura de vuelta de la GPU (=MALLAS_GPU) "
-			            "pedidas %llu hechas %llu\n",
+			            "cero+limpia(streaming) %llu, basura+GPU %llu, basura+limpia(formato) %llu | lectura de vuelta de la GPU (=MALLAS_GPU, copia GPU->GPU) "
+			            "pedidas %llu copiadas %llu sin bufer en la cache %llu\n",
 			            static_cast<unsigned long long>(Mallas::g_listas.load()), static_cast<unsigned long long>(Mallas::g_fallos.load()),
 			            double(Mallas::g_bytes.load()) / 1e6, static_cast<unsigned long long>(Mallas::Bytes >> 20u),
 			            static_cast<unsigned long long>(Mallas::g_lleno.load()), cola,
@@ -647,7 +661,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			            static_cast<unsigned long long>(Mallas::g_reintentos.load()), static_cast<unsigned long long>(Mallas::g_recuperadas.load()),
 			            static_cast<unsigned long long>(Mallas::g_m1[0].load()), static_cast<unsigned long long>(Mallas::g_m1[1].load()),
 			            static_cast<unsigned long long>(Mallas::g_m1[2].load()), static_cast<unsigned long long>(Mallas::g_m1[3].load()),
-			            static_cast<unsigned long long>(Mallas::g_gpu_pedidas.load()), static_cast<unsigned long long>(Mallas::g_gpu_hechas.load()));
+			            static_cast<unsigned long long>(RnSombras::g_mg_pedidas.load()), static_cast<unsigned long long>(RnSombras::g_mg_copiadas.load()),
+			            static_cast<unsigned long long>(RnSombras::g_mg_sin_bufer.load()));
 			std::fflush(stdout);
 		}
 	}
@@ -697,6 +712,16 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	if (e.mezcla_camara || e.cam == 0) return descartar(CSinCamara);
 	Dyn d {};
 	if (!LeerDyn(c, d)) return descartar(CSinDyn);
+	if (RasDrawOn()) { // (12-07c) base = estado heredado por la cascada (primer draw), no el del ultimo draw
+		uint32_t cu = 0, fa = 0, be = 0;
+		float    bc = 0, bcl = 0, bs = 0;
+		if (LeerDynPrimero(c, cu, fa, be, bc, bcl, bs)) {
+			d.cull = cu, d.face = fa, d.bias_enable = be, d.bias_constant = bc, d.bias_clamp = bcl, d.bias_slope = bs;
+			g_ras_heredado.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			g_ras_heredado_no.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 	const auto pipe   = static_cast<VkPipeline>(reinterpret_cast<void*>(g_vk.pipeline.load(std::memory_order_acquire)));
 	const auto pipe_i = static_cast<VkPipeline>(reinterpret_cast<void*>(g_vk.pipeline_inst.load(std::memory_order_acquire)));
 	const auto layout = static_cast<VkPipelineLayout>(reinterpret_cast<void*>(g_vk.layout.load(std::memory_order_acquire)));

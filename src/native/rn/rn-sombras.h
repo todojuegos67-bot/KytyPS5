@@ -28,6 +28,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <mutex>
+#include <vector>
 #include <x86intrin.h>
 
 namespace RenderNativo {
@@ -86,6 +89,49 @@ inline void PublicarDyn(uint32_t c, const float vp[6], const int32_t sc[4], uint
 	d.bias_constant = bc, d.bias_clamp = bcl, d.bias_slope = bs;
 	std::atomic_thread_fence(std::memory_order_release);
 	g_dyn_seq[c].store((s0 | 1u) + 1u, std::memory_order_release);
+}
+// (12-07c, KYTY_RN_SOMBRAS_RAS_DRAW=1, APAGADO) El estado de rasterizado HEREDADO por la cascada. Log 20261207-054312-100:
+// draws sin PA_SU_SC_MODE_CNTL propio 1609..14950 y sin POLY_OFFSET propio 6502..29302 por cascada. La captura del hilo
+// del juego (render-nativo.h, Shadow::Reset al abrir el ambito) solo ve los registros escritos DENTRO del ambito: un draw
+// sin el registro antes que el tiene el valor que traia la cascada al empezar (lo que se puso antes del ambito), y antes
+// se le daba el del ULTIMO draw del emulador (PublicarDyn / g_cara del punto de fin), que el juego cambia por draw (c1 sale
+// con cull 2 y con cull 0). El valor heredado es exactamente el estado resuelto del PRIMER draw tras el punto de inicio
+// si ese draw no trae el suyo, y si lo trae, el nativo usa el del draw (ras_ok). Lo publica renderDraw.cpp (el primer
+// draw tras g_dyn_ord = 0, que pone el punto de inicio) y el hilo del juego lo usa como base en vez del ultimo.
+struct DynDraw {
+	std::atomic<uint32_t> seq {0}; // (seqlock: impar escribiendo; 0 nunca)
+	uint32_t              cull = 0, face = 0, be = 0;
+	float                 bc = 0, bcl = 0, bs = 0;
+};
+inline DynDraw               g_dyn_primero[4];
+inline std::atomic<uint32_t> g_dyn_ord[4] {}; // (draws vistos desde el punto de inicio; lo pone a 0 el punto de inicio)
+inline std::atomic<uint64_t> g_ras_heredado {0}, g_ras_heredado_no {0}; // (listas grabadas con la base heredada / sin ella)
+[[nodiscard]] inline bool RasDrawOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_RAS_DRAW"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
+inline void PublicarDynPrimero(uint32_t c, uint32_t cull, uint32_t face, uint32_t be, float bc, float bcl, float bs) {
+	if (c >= 4 || g_dyn_ord[c].fetch_add(1, std::memory_order_relaxed) != 0) return;
+	DynDraw&       d  = g_dyn_primero[c];
+	const uint32_t s0 = d.seq.load(std::memory_order_relaxed);
+	d.seq.store(s0 | 1u, std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_release);
+	d.cull = cull, d.face = face, d.be = be, d.bc = bc, d.bcl = bcl, d.bs = bs;
+	std::atomic_thread_fence(std::memory_order_release);
+	d.seq.store((s0 | 1u) + 1u, std::memory_order_release);
+}
+[[nodiscard]] inline bool LeerDynPrimero(uint32_t c, uint32_t& cull, uint32_t& face, uint32_t& be, float& bc, float& bcl, float& bs) {
+	if (c >= 4) return false;
+	const DynDraw& d = g_dyn_primero[c];
+	for (int i = 0; i < 4; ++i) {
+		const uint32_t s0 = d.seq.load(std::memory_order_acquire);
+		if (s0 == 0) return false;
+		if ((s0 & 1u) != 0) continue;
+		cull = d.cull, face = d.face, be = d.be, bc = d.bc, bcl = d.bcl, bs = d.bs;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (d.seq.load(std::memory_order_relaxed) == s0) return true;
+	}
+	return false;
 }
 [[nodiscard]] inline bool LeerDyn(uint32_t c, Dyn& out) {
 	if (c >= 4) return false;
@@ -214,6 +260,26 @@ inline std::atomic<uint32_t> g_tex_pedidas {0};
 
 // ---- MALLA-NATIVA: el VkBuffer de un bloque ya preparado (dsSombrasNativas.inc: Buffer::Handle) ----
 [[nodiscard]] uint64_t BufferHandle(void* gpu);
+
+// ---- (12-07c) MALLAS ESCRITAS POR LA GPU (KYTY_RN_SOMBRAS_MALLAS_GPU=1, APAGADO) ----
+// Log 20261207-054312-100: el 100 % de "vertices a cero/basura" son regiones que escribio la GPU (cero+GPU 665,
+// basura+GPU 323, limpia 0): los vertices buenos estan en el VkBuffer de la cache de buferes del emulador, no en el
+// backing. El hilo rn-mallas deja la malla en estado 4 (indices y UV ya en el bufer de mallas, sitio de los vertices
+// reservado) y pide aqui la copia; el hilo de render (dsSombrasNativas.inc, RnsMallasGpu) la hace GPU->GPU con
+// vkCmdCopyBuffer desde ObtainBuffer (sin pasar por la CPU ni esperar a la GPU) y, cuando ese tick termina, la da por
+// lista (MallaGpuLista). Sin bufer en la cache: falla (motivo 1, sin reintento).
+struct MallaGpu {
+	uint32_t entrada;
+	uint64_t va, bytes, dst;
+};
+[[nodiscard]] inline bool MallasGpuOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_MALLAS_GPU"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
+inline std::mutex&            g_mg_mx   = *new std::mutex;
+inline std::vector<MallaGpu>& g_mg_cola = *new std::vector<MallaGpu>;
+inline std::atomic<uint64_t>  g_mg_pedidas {0}, g_mg_copiadas {0}, g_mg_sin_bufer {0};
+void MallaGpuLista(uint32_t entrada, bool ok); // (rn-sombras.cpp)
 
 // ---- medida (hilo del juego) ----
 enum Cuenta : uint32_t {

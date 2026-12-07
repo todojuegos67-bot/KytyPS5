@@ -1943,8 +1943,54 @@ struct RnsState {
 	// <= cota de sesgo (pendiente * 2^-16 + 2^-20: lo que mueve un sesgo de pendiente distinto en un triangulo normal)
 	// = sesgo/estado de rasterizado; mas = geometria (otra malla/LOD/fundido/cara). Solo informe: no toca la validacion.
 	uint64_t cmp_sesgo[4] {}, cmp_geom[4] {}, px_sesgo[4] {}, px_geom[4] {};
+	// (12-07c) copias GPU->GPU de mallas en vuelo: entrada de la cache de mallas y el tick que las lleva
+	std::vector<std::pair<uint32_t, uint64_t>> mg_pend;
 };
 RnsState g_rns;
+
+// (12-07c, KYTY_RN_SOMBRAS_MALLAS_GPU=1; hilo de render con el candado de render, antes del de la cache de texturas,
+// fuera de un render pass) Copia GPU->GPU de los vertices de las mallas escritas por la GPU: de su VkBuffer en la cache
+// de buferes del emulador (ObtainBuffer, como el draw emulado; el mismo camino que las entradas con skinning de DsNat)
+// al bufer de mallas de rn-sombras. Se da por lista cuando el tick acaba (RnsPoll).
+void RnsMallasGpu(BufferCache& buffers, vk::CommandBuffer command, uint64_t tick) {
+	if (!RnSombras::MallasGpuOn()) return;
+	const auto dst = reinterpret_cast<VkBuffer>(RnSombras::g_vk.mallas_buf.load(std::memory_order_acquire));
+	if (dst == VK_NULL_HANDLE) return;
+	std::vector<RnSombras::MallaGpu> v;
+	{
+		std::lock_guard lk(RnSombras::g_mg_mx);
+		const size_t n = std::min<size_t>(RnSombras::g_mg_cola.size(), 64);
+		v.assign(RnSombras::g_mg_cola.end() - static_cast<std::ptrdiff_t>(n), RnSombras::g_mg_cola.end());
+		RnSombras::g_mg_cola.resize(RnSombras::g_mg_cola.size() - n);
+	}
+	if (v.empty()) return;
+	vk::MemoryBarrier2 antes {};
+	antes.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	antes.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+	antes.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	antes.dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+	vk::DependencyInfo dep {};
+	dep.memoryBarrierCount = 1;
+	dep.pMemoryBarriers    = &antes;
+	command.pipelineBarrier2(dep);
+	for (const auto& m: v) {
+		const auto [b, o] = buffers.ObtainBuffer(m.va, m.bytes, false);
+		if (b == nullptr || !b->Handle()) {
+			RnSombras::MallaGpuLista(m.entrada, false);
+			continue;
+		}
+		const vk::BufferCopy region {o, m.dst, m.bytes};
+		command.copyBuffer(b->Handle(), vk::Buffer(dst), 1, &region);
+		g_rns.mg_pend.emplace_back(m.entrada, tick);
+	}
+	vk::MemoryBarrier2 despues {};
+	despues.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	despues.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	despues.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	despues.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eVertexAttributeRead;
+	dep.pMemoryBarriers   = &despues;
+	command.pipelineBarrier2(dep);
+}
 
 // (F2c) El pipeline de los PS que descartan: el mismo estado que el de DsNat (profundidad dinamica, sin color) con el VS
 // de la UV y el PS; su layout: UBO de camara (VS+FS) + ruido + alfa (combined image sampler, empujados), 112 bytes de
@@ -2057,7 +2103,7 @@ bool RnsInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
 		VkBuffer      mb = VK_NULL_HANDLE;
 		VmaAllocation mm = nullptr;
 		uint8_t*      mc = nullptr;
-		if (DsNatCreateBuffer(g, VkDeviceSize {64} << 20u, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, false,
+		if (DsNatCreateBuffer(g, VkDeviceSize {64} << 20u, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false,
 		                      mb, mm, mc)) {
 			RnSombras::g_vk.mallas_buf.store(reinterpret_cast<uint64_t>(mb), std::memory_order_relaxed);
 			RnSombras::g_vk.mallas_cpu.store(mc, std::memory_order_release);
@@ -2080,6 +2126,15 @@ bool RnsInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
 
 void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 	auto& R = g_rns;
+	for (size_t i = 0; i < R.mg_pend.size();) { // (12-07c) copias GPU->GPU de mallas terminadas
+		if (scheduler.IsFree(R.mg_pend[i].second)) {
+			RnSombras::MallaGpuLista(R.mg_pend[i].first, true);
+			R.mg_pend[i] = R.mg_pend.back();
+			R.mg_pend.pop_back();
+		} else {
+			++i;
+		}
+	}
 	for (auto& p: R.pend) {
 		if (!R.ready) break; // (la linea sale igual: los motivos de descarte se ven antes de tener imagenes)
 		if (!p.busy || !scheduler.IsFree(p.tick)) continue;
@@ -2190,12 +2245,14 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			cand(R.px_sesgo[c], "sesgo/rasterizado (nativo mas cerca por <= cota de sesgo)");
 			cand(cob, "cobertura que falta (draws que la lista no lleva)");
 			std::printf("[rn-sombras-estado] cascada %u: validada %s%s | ERROR px: sesgo %llu (en %llu comparaciones), geometria %llu (en %llu) | "
-			            "cobertura que falta %llu px | sin_malla %llu | draws sin modo propio %llu, sin sesgo propio %llu | motivo dominante: %s\n",
+			            "cobertura que falta %llu px | sin_malla %llu | draws sin modo propio %llu, sin sesgo propio %llu (=RAS_DRAW: listas con la base "
+			            "heredada %llu, sin ella %llu) | motivo dominante: %s\n",
 			            c, RnSombras::g_proven[c].load(std::memory_order_relaxed) ? "SI" : "no",
 			            RnSombras::g_apagada[c].load(std::memory_order_relaxed) ? " (APAGADA)" : "",
 			            static_cast<unsigned long long>(R.px_sesgo[c]), static_cast<unsigned long long>(R.cmp_sesgo[c]),
 			            static_cast<unsigned long long>(R.px_geom[c]), static_cast<unsigned long long>(R.cmp_geom[c]), cob, sm,
-			            v(RnSombras::CRasSinModo), v(RnSombras::CRasSinSesgo), motivo);
+			            v(RnSombras::CRasSinModo), v(RnSombras::CRasSinSesgo),
+			            static_cast<unsigned long long>(RnSombras::g_ras_heredado.load()), static_cast<unsigned long long>(RnSombras::g_ras_heredado_no.load()), motivo);
 		}
 	}
 	std::fflush(stdout);
@@ -2403,10 +2460,27 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 		R.begun[c] = false;
 		return;
 	}
+	if (RnSombras::MallasGpuOn()) { // (12-07c) copias GPU->GPU de mallas pedidas por rn-mallas (con el candado de render)
+		bool hay = false;
+		{
+			std::lock_guard lk(RnSombras::g_mg_mx);
+			hay = !RnSombras::g_mg_cola.empty();
+		}
+		if (hay) {
+			m_context.GetCommandScheduler().PopPendingOperations();
+			Envio1::NoteDispatch();
+			std::optional<Envio1::Scope> envio1_lock(std::in_place, Envio1::Lock);
+			RenderLockGuard              lock(m_context.GetMutex());
+			envio1_lock.reset();
+			buffer.EndRendering();
+			RnsMallasGpu(m_context.GetBufferCache(), buffer.Handle(), m_context.GetCommandScheduler().CurrentTick());
+		}
+	}
 	if (tipo == RnSombras::TInicio) {
 		R.begun[c] = false;
 		// (12-03) El estado dinamico de los draws de la cascada se publica SIEMPRE desde el inicio (renderDraw), aunque aun no
 		// se conozca la imagen: sin el, el hilo del juego descarta todas las listas (sin_estado_dinamico).
+		RnSombras::g_dyn_ord[c].store(0, std::memory_order_relaxed); // (12-07c: el siguiente draw es el primero de la cascada)
 		RnSombras::g_dyn_target.store(c, std::memory_order_relaxed);
 		if (!R.img[c]) return; // (la imagen se aprende en el primer punto de fin)
 		auto&    cache = m_context.GetTextureCache();
