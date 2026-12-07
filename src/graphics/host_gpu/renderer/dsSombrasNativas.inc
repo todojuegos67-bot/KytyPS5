@@ -1947,6 +1947,7 @@ struct RnsState {
 	std::vector<std::pair<uint32_t, uint64_t>> mg_pend;
 	// (12-07h, KYTY_RN_SOMBRAS_CLEAR) clear HTILE hecho en nativo antes del tramo, pendiente de consumir en la cache
 	bool     clear_pend[4] {};
+	uint64_t t_ini[4] {}, t_sus[4] {}; // (12-07i: steady_clock en ns)
 	uint64_t clear_meta[4] {}, clears[4] {}, clear_fallos[4] {};
 };
 RnsState g_rns;
@@ -2198,6 +2199,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		// Validada para SUSTITUIR: 30 comparaciones seguidas sin "nativo mas cerca" (error) y >= 99,9 % iguales.
 		const bool ok = r[2] == 0 && uint64_t {r[0]} * 1000u >= p.pixels * 999u;
 		R.ok_run[c]   = ok ? R.ok_run[c] + 1 : 0;
+		RnSombras::g_ok_seguidas[c].store(static_cast<uint32_t>(std::min<uint64_t>(R.ok_run[c], 1u << 20u)), std::memory_order_relaxed);
 		if (!ok && RnSombras::g_proven[c].load(std::memory_order_relaxed)) RnSombras::g_proven[c].store(false);
 		// (12-03) 8 comparaciones seguidas (antes 30); un error en una comparacion de control la devuelve a la emulada.
 		if (R.ok_run[c] >= 8 && !RnSombras::g_proven[c].load(std::memory_order_relaxed)) RnSombras::g_proven[c].store(true);
@@ -2243,6 +2245,9 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            static_cast<unsigned long long>(R.tex_transit));
 		{ // (12-07b) una linea corta por cascada: validada si/no y el motivo dominante
 			const unsigned long long sm = v(RnSombras::CSinMalla), cob = R.emu_near[c];
+			const unsigned long long ne = RnSombras::g_n_emu[c].load(), ns_ = RnSombras::g_n_sus[c].load();
+			const double me = ne ? double(RnSombras::g_ns_emu[c].load()) / 1e6 / double(ne) : 0.0;
+			const double ms = ns_ ? double(RnSombras::g_ns_sus[c].load()) / 1e6 / double(ns_) : 0.0;
 			const char* motivo = "ninguno";
 			unsigned long long mx = 0;
 			const auto cand = [&](unsigned long long n, const char* m) { if (n > mx) mx = n, motivo = m; };
@@ -2252,7 +2257,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			std::printf("[rn-sombras-estado] cascada %u: validada %s%s | ERROR px: sesgo %llu (en %llu comparaciones), geometria %llu (en %llu) | "
 			            "cobertura que falta %llu px | sin_malla %llu | draws sin modo propio %llu, sin sesgo propio %llu (=RAS_DRAW: listas con la base "
 			            "heredada %llu, sin ella %llu; base distinta de la del ultimo draw en %llu listas, en el sesgo %llu) | filas de objetos: al cerrar (=RELEER) iguales %llu cambiadas %llu ilegibles/redescrito distinto %llu, con el PS cambiado %llu, t3 cambiado %llu; al ejecutar el "
-			            "emulador iguales %llu cambiadas %llu ilegibles %llu | clears HTILE hechos en nativo (=CLEAR) %llu (TouchMeta fallido %llu) | motivo dominante: %s\n",
+			            "emulador iguales %llu cambiadas %llu ilegibles %llu | clears HTILE hechos en nativo (=CLEAR) %llu (TouchMeta fallido %llu) | HILO DE RENDER por tramo: emulado %.3f ms (%llu), "
+			            "sustituido %.3f ms (%llu), ahorro %.3f ms/tramo | control 1 de cada %u | motivo dominante: %s\n",
 			            c, RnSombras::g_proven[c].load(std::memory_order_relaxed) ? "SI" : "no",
 			            RnSombras::g_apagada[c].load(std::memory_order_relaxed) ? " (APAGADA)" : "",
 			            static_cast<unsigned long long>(R.px_sesgo[c]), static_cast<unsigned long long>(R.cmp_sesgo[c]),
@@ -2264,7 +2270,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			            static_cast<unsigned long long>(RnSombras::g_releer[c][2].load()), static_cast<unsigned long long>(RnSombras::g_releer_frag[c].load()), static_cast<unsigned long long>(RnSombras::g_releer_t3[c].load()),
 			            static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][0].load()),
 			            static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][1].load()), static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][2].load()),
-			            static_cast<unsigned long long>(R.clears[c]), static_cast<unsigned long long>(R.clear_fallos[c]), motivo);
+			            static_cast<unsigned long long>(R.clears[c]), static_cast<unsigned long long>(R.clear_fallos[c]), me, ne, ms, ns_, me - ms,
+			            RnSombras::g_ok_seguidas[c].load() >= 64u ? 128u : 16u, motivo);
 		}
 	}
 	std::fflush(stdout);
@@ -2363,6 +2370,15 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 	if (!RnSombras::Mirar(packet, false, &c, &tipo, &draws, tex)) return true; // (no es nuestro: otro pase)
 	auto& R = g_rns;
 	c &= 3u;
+	{ // (12-07i) medida del ahorro: el tramo emulado va de despues del inicio a antes del fin; el sustituido, de antes a despues
+		const uint64_t ahora = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+		if (tipo == RnSombras::TFin && R.t_ini[c] != 0) {
+			RnSombras::g_ns_emu[c].fetch_add(ahora - R.t_ini[c], std::memory_order_relaxed);
+			RnSombras::g_n_emu[c].fetch_add(1, std::memory_order_relaxed);
+			R.t_ini[c] = 0;
+		}
+		if (tipo == RnSombras::TSustituir) R.t_sus[c] = ahora;
+	}
 	const auto no = [&](const char* why) {
 		uint32_t cc = 0, tt = 0, dd = 0;
 		(void)RnSombras::Mirar(packet, true, &cc, &tt, &dd);
@@ -2530,6 +2546,13 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 	auto& R = g_rns;
 	c &= 3u;
 	RnsPoll(m_context.GetCommandScheduler(), m_context.GetGraphics());
+	if (tipo == RnSombras::TSustituir && R.t_sus[c] != 0) {
+		const uint64_t ahora = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+		RnSombras::g_ns_sus[c].fetch_add(ahora - R.t_sus[c], std::memory_order_relaxed);
+		RnSombras::g_n_sus[c].fetch_add(1, std::memory_order_relaxed);
+		R.t_sus[c] = 0;
+	}
+	if (tipo == RnSombras::TInicio) R.t_ini[c] = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
 	if (tipo == RnSombras::TSustituir) {
 		if (R.clear_pend[c]) { // (12-07h) el clear ya esta hecho en la capa: la cache deja de tenerlo pendiente
 			R.clear_pend[c] = false;

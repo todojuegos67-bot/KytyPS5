@@ -308,6 +308,15 @@ struct MallaGpu {
 inline std::mutex&            g_rf_mx = *new std::mutex;
 inline std::vector<MallaGpu>* g_rf    = new std::vector<MallaGpu>[4]; // (por cascada: las de la ultima lista grabada)
 inline std::atomic<uint64_t>  g_rf_copias {0};
+// (12-07i) Log 20261207-071255-462: 76.889 recopias con =2 (todas las mallas escritas por la GPU, cada fotograma, con un
+// ObtainBuffer cada una en el hilo de render). Solo hay que recopiar las DINAMICAS: el mismo draw (indices: ibase, inicio,
+// cuenta) con un V# base distinto al de la vez anterior (doble bufer que la GPU reescribe, c3: 0x3b968fe60 / 0x3b96482a0).
+// Las escritas una vez (carga) se quedan con la primera copia.
+inline std::atomic<uint64_t>  g_rf_dinamicas {0};
+// (12-07i) Comparaciones buenas seguidas por cascada (hilo de render): con muchas, el control de SUSTITUIR se espacia.
+inline std::atomic<uint32_t>  g_ok_seguidas[4] {};
+// (12-07i) Ahorro: ns del hilo de render por tramo emulado (de inicio a fin, al verificar) y por tramo sustituido.
+inline std::atomic<uint64_t>  g_ns_emu[4] {}, g_n_emu[4] {}, g_ns_sus[4] {}, g_n_sus[4] {};
 inline std::mutex&            g_mg_mx   = *new std::mutex;
 inline std::vector<MallaGpu>& g_mg_cola = *new std::vector<MallaGpu>;
 inline std::atomic<uint64_t>  g_mg_pedidas {0}, g_mg_copiadas {0}, g_mg_sin_bufer {0};

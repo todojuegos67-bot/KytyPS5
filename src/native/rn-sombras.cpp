@@ -189,7 +189,8 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 	// (12-03) Sustituida, pero 1 de cada 16 instancias sigue VERIFICANDO: un error la devuelve a la emulada (g_proven = false).
 	static std::atomic<uint32_t> n_sus[4] {};
 	e.sustituir = Modo() == 2 && g_proven[c].load(std::memory_order_acquire) &&
-	              (n_sus[c].fetch_add(1, std::memory_order_relaxed) & 15u) != 0;
+	              (n_sus[c].fetch_add(1, std::memory_order_relaxed) & (g_ok_seguidas[c].load(std::memory_order_relaxed) >= 64u ? 127u : 15u)) != 0;
+	// (12-07i) con 64 comparaciones buenas seguidas el control pasa de 1 de cada 16 a 1 de cada 128 (un error lo devuelve a 16)
 	if (!e.sustituir) {
 		// VERIFICAR: un punto vacio al inicio del ambito (el hilo de render prepara ahi la imagen propia A[c]).
 		RnEnvio::Lista* l0 = RnEnvio::Abrir(nombre);
@@ -762,7 +763,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			            "%llu, en cola %zu | no se pueden por motivo: tamano %llu, vertices a cero/basura %llu, UV %llu, lectura %llu, "
 			            "indices fuera del V# %llu, sin sitio %llu | REINTENTOS %llu, recuperadas %llu | motivo vertices: cero+GPU %llu, "
 			            "cero+limpia(streaming) %llu, basura+GPU %llu, basura+limpia(formato) %llu | lectura de vuelta de la GPU (=MALLAS_GPU, copia GPU->GPU) "
-			            "pedidas %llu copiadas %llu sin bufer en la cache %llu, recopiadas por fotograma (=2) %llu\n",
+			            "pedidas %llu copiadas %llu sin bufer en la cache %llu, recopiadas por fotograma (=2) %llu, mallas dinamicas %llu\n",
 			            static_cast<unsigned long long>(Mallas::g_listas.load()), static_cast<unsigned long long>(Mallas::g_fallos.load()),
 			            double(Mallas::g_bytes.load()) / 1e6, static_cast<unsigned long long>(Mallas::Bytes >> 20u),
 			            static_cast<unsigned long long>(Mallas::g_lleno.load()), cola,
@@ -773,7 +774,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			            static_cast<unsigned long long>(Mallas::g_m1[0].load()), static_cast<unsigned long long>(Mallas::g_m1[1].load()),
 			            static_cast<unsigned long long>(Mallas::g_m1[2].load()), static_cast<unsigned long long>(Mallas::g_m1[3].load()),
 			            static_cast<unsigned long long>(RnSombras::g_mg_pedidas.load()), static_cast<unsigned long long>(RnSombras::g_mg_copiadas.load()),
-			            static_cast<unsigned long long>(RnSombras::g_mg_sin_bufer.load()), static_cast<unsigned long long>(RnSombras::g_rf_copias.load()));
+			            static_cast<unsigned long long>(RnSombras::g_mg_sin_bufer.load()), static_cast<unsigned long long>(RnSombras::g_rf_copias.load()), static_cast<unsigned long long>(RnSombras::g_rf_dinamicas.load()));
 			std::fflush(stdout);
 		}
 	}
@@ -990,7 +991,23 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		}
 		en.vb = en.ib = Mallas::g_buf;
 		en.vo = m->vo, en.io = m->io, en.voff = m->voff, en.first = 0;
-		if (m->gpu_bytes != 0 && MallasGpuRefresco()) refresco.push_back({static_cast<uint32_t>(m - Mallas::g_e), m->gpu_va, m->gpu_bytes, m->gpu_dst});
+		if (m->gpu_bytes != 0 && MallasGpuRefresco()) {
+			// (12-07i) solo las dinamicas: este draw (ibase, inicio, cuenta) visto antes con otro V# base
+			struct Visto {
+				std::atomic<uint64_t> clave {0}, vbase {0};
+				std::atomic<uint8_t>  dinamica {0};
+			};
+			static Visto   vistos[1u << 14u];
+			const uint64_t cl = (dr.ibase * 0x9E3779B97F4A7C15ull) ^ (uint64_t {dr.istart} << 20u) ^ dr.icount;
+			Visto&         v  = vistos[(cl >> 18u) & ((1u << 14u) - 1u)];
+			if (v.clave.load(std::memory_order_relaxed) != cl) {
+				v.clave.store(cl, std::memory_order_relaxed), v.vbase.store(dr.vbase, std::memory_order_relaxed), v.dinamica.store(0, std::memory_order_relaxed);
+			} else if (v.vbase.exchange(dr.vbase, std::memory_order_relaxed) != dr.vbase && v.dinamica.exchange(1, std::memory_order_relaxed) == 0) {
+				g_rf_dinamicas.fetch_add(1, std::memory_order_relaxed);
+			}
+			if (v.dinamica.load(std::memory_order_relaxed) != 0)
+				refresco.push_back({static_cast<uint32_t>(m - Mallas::g_e), m->gpu_va, m->gpu_bytes, m->gpu_dst});
+		}
 		if (dr.frag != 0) en.uvb = Mallas::g_buf, en.uvo = m->uvo;
 		return true;
 	};
