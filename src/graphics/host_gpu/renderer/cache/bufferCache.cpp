@@ -2054,6 +2054,9 @@ static uint64_t InitialBdaTableBytes(MemoryUsage usage) {
 	return std::min(Whole, (covered >> BufferCache::CACHING_PAGEBITS) * sizeof(vk::DeviceAddress));
 }
 
+namespace {
+int Tiron7LiveOverlaps(uint64_t vaddr, uint64_t size); // (v17: definido con tiron7, mas abajo)
+} // namespace
 // (FRAME-NATIVO2, KYTY_FRAME_NATIVO2=1: local/frame-nativo2.h) The 4 DefaultTagg arenas imported whole as VkBuffers
 // (VK_EXT_external_memory_host), never registered in the cache (no watch, no protection, no upload). Render thread
 // only for the imports; the lookup is lock-free (an arena's buffer is set before its flag, and lives to the end).
@@ -2686,6 +2689,57 @@ std::pair<Buffer*, uint64_t> BufferCache::FrameNativo2Obtain(uint64_t vaddr, uin
 				    now < st.next_try[i])
 					continue; // (v16b: un arena retirado no se vuelve a importar)
 				st.next_try[i] = now + std::chrono::seconds(2);
+				// (v17, =6) Logs 20261207-062550-310 y -073153-911: "Device fault" en la linea siguiente a importar en caliente
+				// un arena (2 y 3) sobre el que la cache ya tenia buferes y rangos escritos por la GPU (la red del culling, tag
+				// 41). El import (need_dirty, abajo) descargaba esos rangos, les quitaba el estado de la GPU y marcaba los 120 MiB
+				// como CPU-modificados: la siguiente lectura re-subia los bytes del juego ENCIMA de lo que la GPU habia escrito
+				// (o escribia en trabajo ya grabado y aun sin completar): argumentos indirectos / listas visibles basura -> la
+				// GPU lee fuera -> dispositivo perdido. Ahora solo se importa un arena que nadie usa en la GPU: sin buferes de la
+				// cache encima, sin rangos escritos por la GPU y sin imports de tiron7 solapados (doble import). Si no, queda
+				// vigilado (camino normal) y se reintenta cada 2 s.
+				if (FrameNativo2::Nativo()) {
+					const uint64_t base = FrameNativo2::Base(i);
+					const uint64_t size = FrameNativo2::kArenaSize;
+					uint64_t       bufs = 0;
+					BufferId       last {};
+					if (base != 0) {
+						for (uint64_t page = base >> PageTable::kPageBits; page < (base + size) >> PageTable::kPageBits; ++page) {
+							const auto* owner = m_page_table.Find(page);
+							if (owner != nullptr && *owner && *owner != last) {
+								last = *owner;
+								++bufs;
+							}
+						}
+					}
+					const bool gpu     = base != 0 && (m_memory_tracker.IsRegionGpuModified(base, size) ||
+					                                   m_gpu_modified_ranges.Intersects(base, size));
+					const int  t7      = base != 0 ? Tiron7LiveOverlaps(base, size) : 0;
+					int        overlap = -1; // (otro arena importado que solape: mismo rango dos veces)
+					for (int j = 0; j < FrameNativo2::kArenas && base != 0; ++j) {
+						const uint64_t b = FrameNativo2::Base(j);
+						if (j != i && b != 0 && FrameNativo2::g_imported[j].load(std::memory_order_acquire) && b < base + size &&
+						    base < b + size)
+							overlap = j;
+					}
+					const uint64_t frames = FrameNativo2::g_guest_consumed.load(std::memory_order_relaxed);
+					if (bufs != 0 || gpu || t7 != 0 || overlap >= 0) {
+						static int said[FrameNativo2::kArenas] {};
+						if (said[i]++ < 3) {
+							std::printf("[frame-nativo2] arena %d (0x%llx) NO importado %s: %llu buferes de la cache encima (en uso por "
+							            "la GPU: no se destruyen ni se tocan), escrito por la GPU %s, imports tiron7 solapados %d, "
+							            "solapa con el arena importado %d; queda vigilado (camino normal), reintento en 2 s\n",
+							            i, static_cast<unsigned long long>(base), frames == 0 ? "en arranque" : "en caliente",
+							            static_cast<unsigned long long>(bufs), gpu ? "si" : "no", t7, overlap);
+							std::fflush(stdout);
+						}
+						continue;
+					}
+					std::printf("[frame-nativo2] arena %d (0x%llx): import %s (%llu fotogramas traducidos), sin buferes de la cache "
+					            "encima, sin rangos de la GPU, sin solapes\n",
+					            i, static_cast<unsigned long long>(base), frames == 0 ? "en arranque" : "en caliente",
+					            static_cast<unsigned long long>(frames));
+					std::fflush(stdout);
+				}
 				if (FrameNativo2Import(m_graphics, m_scheduler, i)) {
 					if (FrameNativo2::Live()) FrameNativo2WriteBda(i);
 					// (v13, =6) El arena vuelve a la vigilancia normal entero (need_dirty abajo lo marca CPU-modificado): solo
@@ -6075,6 +6129,14 @@ Tiron7State& Tiron7S() {
 	static Tiron7State state;
 	return state;
 }
+// (v17, =6) Imports de tiron7 vivos que solapan [vaddr, vaddr + size) (VK_EXT_external_memory_host: el mismo rango
+// importado dos veces no se admite; FrameNativo2Import no importa un arena encima de uno).
+int Tiron7LiveOverlaps(uint64_t vaddr, uint64_t size) {
+	int n = 0;
+	for (const auto& import: Tiron7S().live)
+		if (import.guest < vaddr + size && vaddr < import.guest + import.guest_size) ++n;
+	return n;
+}
 
 void Tiron7Report() {
 	auto&      st  = Tiron7S();
@@ -6152,6 +6214,11 @@ std::pair<Buffer*, uint64_t> Tiron7Import(GraphicContext& graphics, CommandSched
 	}
 	Tiron7Reclaim();
 	Tiron7Report();
+	// (v17, =6) Nunca un import encima de un arena DefaultTagg importado o importandose (doble import del mismo rango).
+	if (FrameNativo2::Pinned(vaddr, size)) {
+		Tiron7::g_skipped.fetch_add(1, std::memory_order_relaxed);
+		return {nullptr, 0};
+	}
 	// (A copy's buffer offset is a multiple of the texel block: the staging ring's 16, kept.)
 	if (!st.usable || (reinterpret_cast<uint64_t>(source) & 15u) != 0) return {nullptr, 0};
 	const auto start   = std::chrono::steady_clock::now();
