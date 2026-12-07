@@ -33,6 +33,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <x86intrin.h>
 
 namespace RenderNativo {
@@ -249,6 +250,14 @@ inline constexpr const char* CuentaNombres[Cuentas] = {
     "instancias", "grabadas", "draws_grabados", "descritos", "omitidos", "sin_malla", "sin_estado_dinamico", "sin_vulkan",
     "sin_camara", "sin_lista", "descartadas", "grab_ns", "subidas", "subida_bytes"};
 inline std::atomic<uint64_t> g_c[Cuentas] {};
+// (12-07, KYTY_RN_PREPASO_RELEER=1, APAGADO) Leccion de rn-sombras (log 20261207-063336-447): el juego escribe las filas de
+// objetos DESPUES del paquete del draw. Al cerrar el ambito se releen fila (+t3) y el interruptor de fundido de cada draw:
+// [0] filas iguales, [1] cambiadas (se usa la de ahora), [2] ilegibles (el draw se omite), [3] fundido encendido al cerrar (se omite).
+inline std::atomic<uint64_t> g_releer[4] {};
+[[nodiscard]] inline bool Releer() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_PREPASO_RELEER"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
 inline void Suma(Cuenta k, uint64_t n = 1) { g_c[k].fetch_add(n, std::memory_order_relaxed); }
 // Por que un draw de DepthPrePass no se describe (F3a).
 enum Motivo : uint32_t {

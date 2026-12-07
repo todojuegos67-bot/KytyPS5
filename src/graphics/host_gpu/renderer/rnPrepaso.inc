@@ -35,6 +35,12 @@ struct RppSlot {
 	uint64_t compared = 0, eq = 0, total = 0, nat_near = 0, emu_near = 0, draws = 0, rech = 0, otro_tamano = 0;
 	uint32_t max_err = 0;
 	const char* why = nullptr;
+	// (12-07) Validacion como rn-sombras: 30 comparaciones SEGUIDAS sin "nativo mas cerca" y >= 99,9 % iguales. Una mala lo
+	// devuelve a no validado (racha 0) y deja su motivo. Solo informa: SUSTITUIR no existe aun para el prepaso.
+	uint32_t    racha = 0, racha_max = 0;
+	bool        validado = false;
+	uint64_t    malas = 0;
+	const char* motivo_malo = nullptr;
 };
 struct RppState {
 	bool                    base_ready = false, base_broken = false;
@@ -301,6 +307,16 @@ void RppPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			S.emu_near += r[3];
 			S.draws += p.draws;
 			if (r[1] > S.max_err) S.max_err = r[1];
+			const bool buena = r[2] == 0 && p.pixels != 0 && uint64_t {r[0]} * 1000u >= p.pixels * 999u;
+			if (buena) {
+				if (++S.racha > S.racha_max) S.racha_max = S.racha;
+				if (S.racha >= 30) S.validado = true;
+			} else {
+				++S.malas;
+				S.racha       = 0;
+				S.validado    = false;
+				S.motivo_malo = r[2] != 0 ? "nativo mas cerca (pixeles que el nativo pinta y el juego no)" : "menos de 99,9 % iguales (cobertura que falta)";
+			}
 			p.busy = false;
 		}
 	const auto now = std::chrono::steady_clock::now();
@@ -321,6 +337,15 @@ void RppPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            static_cast<unsigned long long>(S.emu_near), double(err), static_cast<unsigned long long>(S.rech),
 		            S.why != nullptr ? ", ultimo motivo: " : "", S.why != nullptr ? S.why : "",
 		            static_cast<unsigned long long>(S.otro_tamano));
+		const uint64_t grab = RnPrepaso::g_c[RnPrepaso::CGrabadas].load(std::memory_order_relaxed);
+		std::printf("[rn-prepaso] PASE ranura %u: validado %s (racha %u, mejor %u, malas %llu%s%s), sustituidos 0 (SUSTITUIR aun no existe), "
+		            "grabar en el hilo del juego %.3f ms/lista, RELEER filas cambiadas %llu de %llu\n",
+		            s, S.validado ? "SI" : "NO", S.racha, S.racha_max, static_cast<unsigned long long>(S.malas),
+		            S.motivo_malo != nullptr ? ", ultimo motivo: " : "", S.motivo_malo != nullptr ? S.motivo_malo : "",
+		            grab ? double(RnPrepaso::g_c[RnPrepaso::CGrabNs].load(std::memory_order_relaxed)) / 1e6 / double(grab) : 0.0,
+		            static_cast<unsigned long long>(RnPrepaso::g_releer[1].load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(RnPrepaso::g_releer[0].load(std::memory_order_relaxed) +
+		                                            RnPrepaso::g_releer[1].load(std::memory_order_relaxed)));
 	}
 	std::fflush(stdout);
 }

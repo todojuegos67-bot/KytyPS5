@@ -52,6 +52,7 @@ struct Dibujo {
 	uint64_t        vbase, ibase;
 	uint32_t        vbytes, icount, istart, index32, vs, clave;
 	float           push[16];
+	uint64_t        fila, t3, fundido; // (=RELEER: de donde salieron push[0..11], push[12..15] y el interruptor del PS; 0 = no hay)
 };
 struct Estado {
 	bool                activo = false, gbuffer = false, mezcla_camara = false, mezcla_slot = false;
@@ -153,10 +154,17 @@ struct Prog {
 		}
 		obase += uint64_t {idx} * ostride;
 		if (!Lee(obase, obj, sizeof(obj))) return MTablaIlegible;
+		if (ps_clase == RenderNativo::PsFundidoInstancia) {
+			uint32_t pv[4];
+			if (Lee(ps_l[2] + 0x10, pv, sizeof(pv)))
+				d.fundido = (pv[0] | uint64_t {pv[1] & 0xffffu} << 32u) + uint64_t {idx} * ((pv[1] >> 16u) & 0x3fffu) + 152u;
+		}
 	} else {
 		if (ps_clase != RenderNativo::PsNulo) return MPsSinDatos; // (con el VS de 121 dwords solo sin PS, como F2a)
 		if (!Lee(obase, obj, sizeof(obj)) || !Lee(l[3] + 0x14, t3, sizeof(t3))) return MTablaIlegible;
+		d.t3 = l[3] + 0x14;
 	}
+	d.fila = obase;
 	// La camara: una copia a lista[1] en su DCB (como las cascadas) o, si no, la del registro global (la de la vista).
 	cam = 0;
 	for (uint32_t k = 0; k < Shadow::Copies && k < s.ncopies; ++k)
@@ -270,6 +278,31 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin) {
 	e.activo = false;
 	if (e.gbuffer || e.dibujos.empty() || e.slot >= Slots) return;
 	const uint32_t slot = e.slot;
+	if (Releer()) { // (12-07) filas de objetos escritas despues del paquete: las de ahora, como rn-sombras RELEER=1
+		size_t w = 0;
+		for (size_t k = 0; k < e.dibujos.size(); ++k) {
+			Dibujo&  dr = e.dibujos[k];
+			float    f[16];
+			uint32_t g = 0;
+			if (dr.fundido != 0 && Lee(dr.fundido, &g, 4) && g != 0) {
+				g_releer[3].fetch_add(1, std::memory_order_relaxed);
+				++e.omitidos;
+				continue;
+			}
+			std::memcpy(f, dr.push, sizeof(f));
+			if (dr.fila == 0 || !Lee(dr.fila, f, 48) || (dr.t3 != 0 && !Lee(dr.t3, f + 12, 16))) {
+				g_releer[2].fetch_add(1, std::memory_order_relaxed);
+				++e.omitidos;
+				continue;
+			}
+			const bool igual = std::memcmp(f, dr.push, sizeof(f)) == 0;
+			g_releer[igual ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+			if (!igual) std::memcpy(dr.push, f, sizeof(f));
+			e.dibujos[w++] = dr;
+		}
+		e.dibujos.resize(w);
+		if (e.dibujos.empty()) return;
+	}
 	{ // punto de inicio (lista vacia)
 		RnEnvio::Lista* l0 = RnEnvio::Abrir("DepthPrePass (inicio)");
 		if (l0 == nullptr) return Suma(CSinLista);
@@ -459,6 +492,10 @@ void Informe() {
 		if (n != 0) std::printf(" %s=%llu (%.1f%%)", MotivoNombres[m], static_cast<unsigned long long>(n), total ? 100.0 * double(n) / double(total) : 0.0);
 	}
 	std::printf("\n");
+	if (Releer())
+		std::printf("[rn-prepaso] RELEER al cerrar (acumulado): filas iguales %llu, cambiadas %llu, ilegibles %llu, fundido encendido %llu\n",
+		            static_cast<unsigned long long>(g_releer[0].load()), static_cast<unsigned long long>(g_releer[1].load()),
+		            static_cast<unsigned long long>(g_releer[2].load()), static_cast<unsigned long long>(g_releer[3].load()));
 	// Inventario: los programas mas usados, por tipo de draw, y cuantos cubren el 90 % de los draws.
 	for (uint32_t t = 0; t < Invs; ++t) {
 		uint32_t idx[VistosN], n = 0;
