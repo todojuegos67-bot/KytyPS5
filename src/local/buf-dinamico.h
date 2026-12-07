@@ -36,14 +36,15 @@
 
 namespace BufDinamico {
 
-constexpr uint32_t kSlots     = 4096; // 16 MiB de sombras como mucho (reservadas en trozos de 1 MiB segun se usan)
+constexpr uint32_t kSlots     = 8192; // (buf-dinamico2: 4096 -> 8192) 32 MiB de sombras como mucho (reservadas en trozos de 1 MiB segun se usan)
 constexpr uint32_t kChunk     = 256;
 constexpr uint32_t kTable     = 16384; // tabla abierta pagina -> sombra (potencia de 2, >= 2 x kSlots)
 constexpr uint64_t kPage      = 4096;
 constexpr uint64_t kFull      = ~0ull; // 64 trozos de 64 B
 constexpr uint32_t kNone      = 0xffffffffu;
-constexpr uint32_t kMaxCmp    = 24;     // comparaciones por pagina y fotograma como mucho
+constexpr uint32_t kMaxCmp    = 48;     // comparaciones por pagina y fotograma como mucho
 constexpr uint64_t kBanMs     = 10000;  // una pagina devuelta no vuelve a ser dinamica en 10 s (sin vaiven)
+constexpr uint64_t kBanLongMs = 60000;  // (buf-dinamico2) devuelta por cara (kMaxCmp): 60 s
 
 } // namespace BufDinamico
 namespace Libs::LibKernel::Memory {
@@ -102,7 +103,7 @@ inline std::atomic<uint32_t> g_count {0}; // paginas dinamicas ahora
 
 // Contadores para [buf-dinamico].
 inline std::atomic<uint64_t> g_in {0}, g_out {0}, g_cmp_bytes {0}, g_changed {0}, g_store_bytes {0}, g_over {0},
-    g_partial_out {0}, g_ns {0}, g_refused {0};
+    g_partial_out {0}, g_ns {0}, g_refused {0}, g_budget {0};
 // Presupuesto por fotograma (ProtMenos::g_frames).
 inline std::atomic<uint64_t> g_frame_seen {~0ull};
 inline std::atomic<uint64_t> g_frame_bytes {0};
@@ -192,16 +193,18 @@ inline void Invalidate(uint64_t page) {
 	return FindLocked(s, page) != kNone;
 }
 
-// Lo que se sube de [addr, addr+size) (dentro de UNA pagina dinamica) es `bytes`: pasa a la sombra.
-inline void Store(uint64_t addr, const uint8_t* bytes, uint64_t size) {
+// (buf-dinamico2) Lo que se sube de [addr, addr+size) (dentro de UNA pagina dinamica). `span` son los bytes de la
+// pagina desde el trozo de 64 B que contiene addr hasta el trozo que contiene el final (leidos del juego en ese momento,
+// incluidos los bytes de borde que este bufer no sube): todo pasa a la sombra y esos trozos se marcan validos. Comparar
+// los bytes de borde de mas es conservador (como mucho, una subida de mas); nunca deja de comparar un byte subido.
+inline void Store(uint64_t addr, const uint8_t* span, uint64_t size) {
 	const uint64_t page = addr & ~(kPage - 1);
-	const uint64_t off  = addr - page;
+	const uint64_t c0   = (addr - page) / 64, c1 = (addr - page + size + 63) / 64;
 	auto&            s = S();
 	std::scoped_lock g(s.mutex);
 	const uint32_t   i = FindLocked(s, page);
 	if (i == kNone) return;
-	std::memcpy(Data(s, i) + off, bytes, size);
-	const uint64_t c0 = (off + 63) / 64, c1 = (off + size) / 64; // trozos enteros cubiertos
+	std::memcpy(Data(s, i) + c0 * 64, span, (c1 - c0) * 64);
 	for (uint64_t c = c0; c < c1; c++) s.slots[i].mask |= uint64_t {1} << c;
 	s.slots[i].stores++;
 	g_store_bytes.fetch_add(size, std::memory_order_relaxed);
@@ -209,10 +212,11 @@ inline void Store(uint64_t addr, const uint8_t* bytes, uint64_t size) {
 
 enum class Verdict { Same, Changed, GiveBack };
 
-// Compara la pagina (su contenido actual en `current`, legible) con su sombra. Changed: la sombra no vale o difiere
-// (se marcara sucia y se subira); GiveBack: su sombra no se completa nunca (bufer parcial): vuelve a la vigilancia normal.
-// `frame`: el fotograma (presupuesto de bytes comparados).
-// `read()`: el contenido actual (4 KiB legibles) o nullptr (ilegible: cambiada). frame ~0: sin presupuesto (salida).
+// (buf-dinamico2) Compara SOLO los trozos validos de la sombra (los que algun bufer subio; lo que ningun bufer cubre no
+// lo tiene la GPU y no importa). Changed: sin trozos validos (nada subido aun) o difiere -> sucia, se sube. GiveBack:
+// comparada mas de kMaxCmp veces en un fotograma (mas cara que su ping-pong): vuelve a la vigilancia normal con veto
+// largo (kBanLongMs, sin vaiven). Pasado el tope de bytes por fotograma: Changed (subida directa, sin salir).
+// `read(off, len)`: los bytes actuales de [off, off+len) de la pagina o nullptr (ilegible: cambiada). frame ~0: salida.
 template <typename Read>
 inline Verdict Compare(uint64_t page, Read&& read, uint64_t frame) {
 	if (frame != ~0ull && g_frame_seen.load(std::memory_order_relaxed) != frame) {
@@ -226,28 +230,34 @@ inline Verdict Compare(uint64_t page, Read&& read, uint64_t frame) {
 	auto& slot = s.slots[i];
 	if (frame != ~0ull) {
 		if (slot.cmp_frame != frame) slot.cmp_frame = frame, slot.cmp_n = 0;
-		// Una pagina comparada mas de kMaxCmp veces en un fotograma cuesta mas que su ping-pong (fallo + 2 VirtualProtect,
-		// ~12-15 us, frente a ~0.2-0.3 us por comparacion): vuelve a la vigilancia normal.
 		if (++slot.cmp_n > kMaxCmp) {
 			g_over.fetch_add(1, std::memory_order_relaxed);
 			return Verdict::GiveBack;
 		}
 	}
-	if (slot.mask != kFull) {
-		if (slot.stores >= 3) return Verdict::GiveBack;
+	if (slot.mask == 0) {
 		g_changed.fetch_add(1, std::memory_order_relaxed);
 		return Verdict::Changed;
 	}
-	if (frame != ~0ull && g_frame_bytes.fetch_add(kPage, std::memory_order_relaxed) >= BudgetBytes()) {
-		g_over.fetch_add(1, std::memory_order_relaxed);
-		return Verdict::GiveBack; // (pasado el tope: vuelve a la vigilancia normal, el conjunto se ajusta al tope)
+	const uint64_t bytes = static_cast<uint64_t>(__builtin_popcountll(slot.mask)) * 64;
+	if (frame != ~0ull && g_frame_bytes.fetch_add(bytes, std::memory_order_relaxed) >= BudgetBytes()) {
+		g_budget.fetch_add(1, std::memory_order_relaxed);
+		return Verdict::Changed;
 	}
-	const uint8_t* current = read();
-	if (current == nullptr) return Verdict::Changed;
-	g_cmp_bytes.fetch_add(kPage, std::memory_order_relaxed);
-	if (std::memcmp(Data(s, i), current, kPage) == 0) return Verdict::Same;
-	g_changed.fetch_add(1, std::memory_order_relaxed);
-	return Verdict::Changed;
+	g_cmp_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	const uint8_t* shadow = Data(s, i);
+	for (uint64_t m = slot.mask; m != 0;) { // tramos contiguos de trozos validos
+		const uint64_t c0 = static_cast<uint64_t>(__builtin_ctzll(m));
+		const uint64_t r  = ~(m >> c0);
+		const uint64_t n  = r == 0 ? 64 - c0 : static_cast<uint64_t>(__builtin_ctzll(r));
+		const uint8_t* cur = read(c0 * 64, n * 64);
+		if (cur == nullptr || std::memcmp(shadow + c0 * 64, cur, n * 64) != 0) {
+			g_changed.fetch_add(1, std::memory_order_relaxed);
+			return Verdict::Changed;
+		}
+		m = (c0 + n >= 64) ? 0 : (m & ~((uint64_t {1} << (c0 + n)) - 1));
+	}
+	return Verdict::Same;
 }
 
 // [buf-dinamico] cada 5 s (lo llama ProtMenos::Report, hilo GPU).
@@ -255,17 +265,17 @@ inline void Report(double secs, double frames, uint64_t avoided_pages, uint64_t 
 	static uint64_t l_in = 0, l_out = 0, l_cmp = 0, l_chg = 0, l_st = 0, l_over = 0, l_pout = 0, l_ns = 0, l_av = 0, l_vp = 0;
 	const auto      ld = [](const std::atomic<uint64_t>& a) { return a.load(std::memory_order_relaxed); };
 	const uint64_t  in = ld(g_in), out = ld(g_out), cmp = ld(g_cmp_bytes), chg = ld(g_changed), st = ld(g_store_bytes),
-	               over = ld(g_over), pout = ld(g_partial_out), ns = ld(g_ns);
+	               over = ld(g_over), pout = ld(g_budget), ns = ld(g_ns);
 	if (frames < 1.0) frames = 1.0;
 	std::printf("[buf-dinamico] %.1f s: paginas dinamicas %u (%.1f MiB de sombra), comparado %.2f MB/fot, subido por "
-	            "sombra %.2f MB/fot, cambiadas %.0f pag/fot, %.0f us/fot (comparar), sobre tope %.0f pag/fot (tope %llu MB), "
-	            "entradas %.0f/s, salidas %.0f/s (bufer parcial %llu), sin sitio %llu, re-protecciones evitadas %.0f pag/s, "
+	            "sombra %.2f MB/fot, cambiadas %.0f pag/fot, %.0f us/fot (comparar), salidas por caras (>%u comparaciones/fot) %.0f pag/fot, tope %llu MB/fot, "
+	            "entradas %.0f/s, salidas %.0f/s (sobre tope de bytes, subidas sin comparar %llu), sin sitio %llu, re-protecciones evitadas %.0f pag/s, "
 	            "VirtualProtect todos los hilos %.0f/s\n",
 	            secs, g_count.load(std::memory_order_relaxed),
 	            static_cast<double>(g_count.load(std::memory_order_relaxed)) * 4096.0 / (1024.0 * 1024.0),
 	            static_cast<double>(cmp - l_cmp) / 1e6 / frames, static_cast<double>(st - l_st) / 1e6 / frames,
 	            static_cast<double>(chg - l_chg) / frames, static_cast<double>(ns - l_ns) / 1000.0 / frames,
-	            static_cast<double>(over - l_over) / frames, static_cast<unsigned long long>(BudgetBytes() >> 20u),
+	            kMaxCmp, static_cast<double>(over - l_over) / frames, static_cast<unsigned long long>(BudgetBytes() >> 20u),
 	            static_cast<double>(in - l_in) / secs, static_cast<double>(out - l_out) / secs,
 	            static_cast<unsigned long long>(pout - l_pout), static_cast<unsigned long long>(ld(g_refused)),
 	            static_cast<double>(avoided_pages - l_av) / secs, static_cast<double>(vp_calls - l_vp) / secs);

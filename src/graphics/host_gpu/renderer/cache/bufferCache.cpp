@@ -4366,9 +4366,12 @@ static void ReadUploadSourceDynamic(uint8_t* destination, uint64_t address, uint
 		const uint64_t n    = std::min<uint64_t>(size - at, page + 0x1000 - addr);
 		if (BufDinamico::Has(page)) {
 			if (at > run_from) ReadUploadSource(destination + run_from, address + run_from, at - run_from);
-			ReadUploadSource(tmp, addr, n);
+			// (buf-dinamico2) Se leen los trozos de 64 B enteros que tocan [addr, addr+n): la sombra guarda tambien los
+			// bytes de borde (compararlos de mas es conservador); la GPU recibe solo [addr, addr+n).
+			const uint64_t a0 = addr & ~uint64_t {63}, a1 = std::min<uint64_t>((addr + n + 63) & ~uint64_t {63}, page + 0x1000);
+			ReadUploadSource(tmp, a0, a1 - a0);
 			BufDinamico::Store(addr, tmp, n);
-			std::memcpy(destination + at, tmp, n);
+			std::memcpy(destination + at, tmp + (addr - a0), n);
 			run_from = at + n;
 		}
 		at += n;

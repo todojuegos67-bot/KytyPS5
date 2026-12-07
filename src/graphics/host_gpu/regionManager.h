@@ -675,7 +675,7 @@ private:
 		if (prot.None()) return;
 		const uint64_t now    = ProtMenos::NowMs();
 		if (BufDinamico::On() && m_dyn_ban.Any()) { // (buf-dinamico: devueltas hace < 10 s no vuelven)
-			if (now - m_dyn_ban_ms >= BufDinamico::kBanMs) m_dyn_ban.Clear();
+			if (now - m_dyn_ban_ms >= BufDinamico::kBanLongMs) m_dyn_ban.Clear();
 			else prot &= ~m_dyn_ban;
 			if (prot.None()) return;
 		}
@@ -730,10 +730,10 @@ private:
 		const uint64_t addr = m_cpu_addr + page * TRACKER_PAGE_SIZE;
 		const bool     readable = m_readable.Get(page);
 		// (Copia protegida: una pagina sin acceso no entra en el manejador de fallos del juego con el cerrojo tomado.)
-		const auto read = [&]() -> const uint8_t* {
+		const auto read = [&](uint64_t off, uint64_t len) -> const uint8_t* { // (buf-dinamico2: solo los tramos validos)
 			alignas(64) thread_local uint8_t tmp[TRACKER_PAGE_SIZE];
 			if (!readable) return nullptr;
-			return ::Common::GuardedCopy(tmp, reinterpret_cast<const void*>(addr), TRACKER_PAGE_SIZE) == 0 ? tmp : nullptr;
+			return ::Common::GuardedCopy(tmp, reinterpret_cast<const void*>(addr + off), len) == 0 ? tmp : nullptr;
 		};
 		switch (BufDinamico::Compare(addr, read, frame)) {
 			case BufDinamico::Verdict::Same: break;
@@ -791,7 +791,7 @@ private:
 		if (!back.None()) { // (sombra que no se completa o sobre el tope: vuelve a la vigilancia normal, sucia: se sube y se
 			                    // re-protege) y no vuelve a entrar en 10 s (BufDinamico::kBanMs)
 			const size_t n = back.Count();
-			if (now - m_dyn_ban_ms >= BufDinamico::kBanMs) m_dyn_ban.Clear();
+			if (now - m_dyn_ban_ms >= BufDinamico::kBanLongMs) m_dyn_ban.Clear(); // (buf-dinamico2: veto largo)
 			{
 				RegionBits b = back & ~m_dyn_ban;
 				m_dyn_ban ^= b;
