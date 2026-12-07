@@ -2595,7 +2595,12 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						// range's last full obtain still standing on ObtainBuffer's write memo terms (registration, the
 						// same live buffer, no GPU-written byte of its regions given back), the write is only noted again
 						// (=1), or the old path checked against it (=2). Looked up by the range, not the V#'s entry.
-						const uint32_t trad1    = own_plain ? Trad1::Mode() : 0u;
+						// (trad1-fmt, KYTY_TRAD1_FMT) the formatted ones too (their stats apart: [trad1-fmt]).
+						const bool     own_fmt  = Role() == 0 && Spec::Current() == nullptr && formatted &&
+						                          kyty_local_table_written_memo.load(std::memory_order_relaxed) != 0 &&
+						                          !LaneSync::g_on;
+						const uint32_t trad1    = own_plain ? Trad1::Mode() : own_fmt ? Trad1Fmt::Mode() : 0u;
+						auto&          tg       = formatted ? Trad1Fmt::g : Trad1::g;
 						bool           taken    = false;
 						bool           eligible = false;
 						auto           why      = Trad1::NoProof;
@@ -2630,15 +2635,17 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							} else eligible = true;
 							if (eligible) range->registration = buffer_cache.RegistrationEpoch(); // (bloques-rapido)
 							if (eligible && trad1 == 1) {
-								const bool     sample = Trad1::SampleFast();
+								const bool     sample = Trad1::SampleFast(tg);
 								const uint64_t start  = sample ? __rdtsc() : 0;
 								if (buffer_cache.Trad1RenoteWritten(range->owner, range->owner_buffer, address, size,
 								                                    range->registration, range->coverage)) {
 									taken       = true;
 									device      = range->device;
 									range->used = ++table.trad1_clock;
-									++Trad1::g.hits;
+									++tg.hits;
 									region_epochs.fill({UINT64_MAX, 0}); // (the drain may have moved them)
+									// (trad1-fmt) as the full path's after ObtainBuffer: the images over it are stale.
+									if (formatted) textures.InvalidateMemoryFromGPU(address, size, "storage-buffer");
 									// As after a full obtain: the old memo holds for the rest of the tick.
 									const auto epoch   = buffer_cache.CpuModificationEpoch(address, size);
 									proof.memo         = epoch != 0;
@@ -2650,15 +2657,15 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 									proof.obtain_epoch = buffer_cache.WrittenObtainEpoch();
 									proof.cpu_epoch    = epoch;
 									if (sample) {
-										Trad1::g.fast_cycles += __rdtsc() - start;
-										++Trad1::g.fast_samples;
+										tg.fast_cycles += __rdtsc() - start;
+										++tg.fast_samples;
 									}
 								} else {
 									eligible = false;
 									why      = Trad1::Refused;
 								}
 							}
-							if (!eligible) ++Trad1::g.miss[why];
+							if (!eligible) ++tg.miss[why];
 						}
 						if (!taken) {
 							const bool verify      = trad1 == 2 && eligible;
@@ -2667,14 +2674,14 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							const Buffer*     expect_buffer = nullptr;
 							uint64_t          expect_coverage = 0, expect_registration = 0;
 							if (verify) {
-								++Trad1::g.hits; // (what =1 would take)
+								++tg.hits; // (what =1 would take)
 								would_write         = buffer_cache.Trad1SyncWouldUpload(address, size);
 								expect_device       = range->device;
 								expect_buffer       = range->owner_buffer;
 								expect_coverage     = range->coverage;
 								expect_registration = range->registration;
 							}
-							const bool     sample = trad1 != 0 && (trad1 == 1 || verify) && Trad1::SampleFull();
+							const bool     sample = trad1 != 0 && (trad1 == 1 || verify) && Trad1::SampleFull(tg);
 							const uint64_t start  = sample ? __rdtsc() : 0;
 							if (block_stats) ++LiveCensus::g_table_blocks[1];
 							if (Techo::On()) {
@@ -2695,22 +2702,24 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							if (formatted) textures.InvalidateMemoryFromGPU(address, size, "storage-buffer");
 							device = owner->BufferDeviceAddress() + offset;
 							if (sample) {
-								Trad1::g.full_cycles += __rdtsc() - start;
-								++Trad1::g.full_samples;
+								tg.full_cycles += __rdtsc() - start;
+								++tg.full_samples;
 							}
 							// (trad1, =2) Only where the shortcut would still have been taken after the drain (the
 							// epochs unchanged by the old path's own drain and lookups).
 							if (verify && !buffer_cache.Trad1CoverageMoved(address, size, expect_coverage) &&
 							    buffer_cache.RegistrationEpoch() == expect_registration) {
-								++Trad1::g.checked;
+								++tg.checked;
 								if (owner != expect_buffer)
 									Trad1::NoteDifference("buffer", address, size, reinterpret_cast<uint64_t>(expect_buffer),
-									                      reinterpret_cast<uint64_t>(owner));
+									                      reinterpret_cast<uint64_t>(owner), tg, formatted ? "[trad1-fmt]" : "[trad1]");
 								else if (device != expect_device)
-									Trad1::NoteDifference("device", address, size, expect_device, device);
+									Trad1::NoteDifference("device", address, size, expect_device, device, tg,
+									                      formatted ? "[trad1-fmt]" : "[trad1]");
 								if (would_write) {
-									++Trad1::g.dirty;
-									Trad1::NoteDifference("upload (pages not GPU-owned)", address, size, 0, 1);
+									++tg.dirty;
+									Trad1::NoteDifference("upload (pages not GPU-owned)", address, size, 0, 1, tg,
+									                      formatted ? "[trad1-fmt]" : "[trad1]");
 								}
 							}
 							// (The epochs after ObtainBuffer: its uploads and GPU marks are what the next use must find.)
@@ -2735,7 +2744,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								          .coverage     = buffer_cache.GpuCoverageEpoch(),
 								          .used         = ++table.trad1_clock};
 						}
-						if (trad1 != 0) Trad1::MaybeReport(LiveControl::g_flips.load(std::memory_order_relaxed));
+						if (trad1 != 0 && !formatted) Trad1::MaybeReport(LiveControl::g_flips.load(std::memory_order_relaxed));
+						if (trad1 != 0 && formatted) Trad1Fmt::MaybeReport(LiveControl::g_flips.load(std::memory_order_relaxed));
 					}
 				}
 				const auto [word, stride]      = word_of(words4);

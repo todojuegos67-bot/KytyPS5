@@ -85,13 +85,14 @@ inline uint64_t g_total_frames   = 0;
 }
 
 // Sampling: true for 1 in 8 calls of a path.
-[[nodiscard]] inline bool SampleFull() { return (g.full_seen++ & 7u) == 0; }
-[[nodiscard]] inline bool SampleFast() { return (g.fast_seen++ & 7u) == 0; }
+[[nodiscard]] inline bool SampleFull(Stats& s = g) { return (s.full_seen++ & 7u) == 0; }
+[[nodiscard]] inline bool SampleFast(Stats& s = g) { return (s.fast_seen++ & 7u) == 0; }
 
-inline void NoteDifference(const char* what, uint64_t address, uint64_t size, uint64_t a, uint64_t b) {
-	++g.differences;
-	if (g.differences <= 16) {
-		std::printf("[trad1] DIFERENCIA %s at 0x%llx+0x%llx: shortcut 0x%llx, old path 0x%llx\n", what,
+inline void NoteDifference(const char* what, uint64_t address, uint64_t size, uint64_t a, uint64_t b, Stats& s = g,
+                           const char* tag = "[trad1]") {
+	++s.differences;
+	if (s.differences <= 16) {
+		std::printf("%s DIFERENCIA %s at 0x%llx+0x%llx: shortcut 0x%llx, old path 0x%llx\n", tag, what,
 		            static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
 		            static_cast<unsigned long long>(a), static_cast<unsigned long long>(b));
 		std::fflush(stdout);
@@ -152,5 +153,61 @@ inline void MaybeReport(uint64_t frame) {
 }
 
 } // namespace Trad1
+
+// (trad1-fmt, KYTY_TRAD1_FMT; encendido por defecto) El mismo atajo de trad1 para los V# ESCRITOS CON FORMATO (texel
+// buffers): ~860/fot iban siempre por ObtainBuffer entero (log 20261207-194541-324, [bloques-sub] "obtain escritos por:
+// formateado 860"). Para un rango escrito, ObtainBuffer no hace nada distinto por ser texel: SynchronizeBuffer solo mira
+// is_texel_buffer en lecturas, y su memo de escritura hace lo mismo (Touch, feedback, NoteGpuWrite...) con o sin texel;
+// lo propio del formateado (que no empiece una imagen en la direccion, InvalidateMemoryFromGPU de la cache de texturas)
+// se sigue haciendo igual en TableBlocks. =0 apaga (solo sin formato, como antes); =2 verifica: donde el atajo se
+// tomaria corre la via vieja y se comparan bufer, direccion y si subiria paginas (DIFERENCIAS). Linea [trad1-fmt] cada 5 s.
+namespace Trad1Fmt {
+[[nodiscard]] inline uint32_t Mode() {
+	static const uint32_t mode = [] {
+		const char* text = std::getenv("KYTY_TRAD1_FMT");
+		const auto  m    = text == nullptr || text[0] == '\0' ? 1u : static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
+		std::printf("[trad1-fmt] %s (KYTY_TRAD1_FMT=%u)\n",
+		            m == 0 ? "apagado" : m == 2 ? "VERIFICA (via vieja + comparacion)" : "encendido", m);
+		std::fflush(stdout);
+		return m > 2 ? 1u : m;
+	}();
+	return mode;
+}
+inline Trad1::Stats g;
+inline Trad1::Stats g_last;
+inline int64_t      g_last_ns = 0;
+inline uint64_t     g_last_tsc = 0, g_last_frame = 0, g_calls = 0;
+inline void MaybeReport(uint64_t frame) {
+	if ((++g_calls & 255u) != 0) return;
+	const auto now = Trad1::NowNs();
+	const auto tsc = __rdtsc();
+	if (g_last_ns == 0) {
+		g_last_ns = now, g_last_tsc = tsc, g_last_frame = frame, g_last = g;
+		return;
+	}
+	if (now - g_last_ns < 5'000'000'000) return;
+	const auto   d   = [](uint64_t a, uint64_t b) { return static_cast<double>(a - b); };
+	const double nsc = tsc > g_last_tsc ? static_cast<double>(now - g_last_ns) / d(tsc, g_last_tsc) : 0.0;
+	const double per = frame > g_last_frame ? d(frame, g_last_frame) : static_cast<double>(now - g_last_ns) / 1e9;
+	const double full_us = g.full_samples > g_last.full_samples
+	                           ? d(g.full_cycles, g_last.full_cycles) / d(g.full_samples, g_last.full_samples) * nsc / 1e3
+	                           : 0.0;
+	const double fast_us = g.fast_samples > g_last.fast_samples
+	                           ? d(g.fast_cycles, g_last.fast_cycles) / d(g.fast_samples, g_last.fast_samples) * nsc / 1e3
+	                           : 0.0;
+	double misses = 0;
+	for (uint32_t i = 0; i < Trad1::MissCount; ++i) misses += d(g.miss[i], g_last.miss[i]);
+	const double hits  = d(g.hits, g_last.hits);
+	const double saved = full_us > 0 && hits > 0 ? hits * (full_us - fast_us) : 0.0; // us
+	std::printf("[trad1-fmt] modo=%u: aciertos %.1f/fot fallos %.1f/fot (cobertura %.1f, sin_prueba %.1f) | us: via_vieja "
+	            "%.3f atajo %.3f | %s %.1f us/fot | DIFERENCIAS %llu (comprobados %.1f/fot)\n",
+	            Mode(), hits / per, misses / per, d(g.miss[Trad1::Coverage], g_last.miss[Trad1::Coverage]) / per,
+	            d(g.miss[Trad1::NoProof], g_last.miss[Trad1::NoProof]) / per, full_us, fast_us,
+	            Mode() == 2 ? "ahorraria (=2, atajo sin medir)" : "ahorrado", saved / per,
+	            static_cast<unsigned long long>(g.differences), d(g.checked, g_last.checked) / per);
+	std::fflush(stdout);
+	g_last_ns = now, g_last_tsc = tsc, g_last_frame = frame, g_last = g;
+}
+} // namespace Trad1Fmt
 
 #endif // EMULATOR_SRC_LOCAL_TRAD1_H_
