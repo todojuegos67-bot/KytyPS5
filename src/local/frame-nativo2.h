@@ -322,8 +322,11 @@ struct RoList {
 	}();
 	return list;
 }
+// (v14, =6 + KYTY_FRAME_NATIVO2_DESC=1) Instancia que sirve el monton por fotograma 0x2f643f0 (DescTry, al final).
+inline std::atomic<int> g_desc_inst {-1};
 [[nodiscard]] inline bool RoInstance(int i) noexcept {
 	if (i < 0 || i >= ArenaDueno::kInstances || g_ro_bad[i].load(std::memory_order_relaxed)) return false;
+	if (i == g_desc_inst.load(std::memory_order_relaxed)) return true;
 	const RoList& l = Ro();
 	for (int k = 0; k < l.nc; ++k)
 		if (ArenaDueno::g_inst[i].caller == l.callers[k]) return true;
@@ -692,5 +695,71 @@ struct ObtainTimer {
 	ObtainTimer& operator=(const ObtainTimer&) = delete;
 };
 
+
+// (FRAME-NATIVO2 v14) KYTY_FRAME_NATIVO2_DESC=1 (solo con KYTY_FRAME_NATIVO2=6; apagado por defecto): amplia =6 al monton
+// por fotograma del descriptor 0x2f643f0, el que escriben 0x910cf4 (FUN_00910cc0, matrices 3x4) y 0xab4c98 (FUN_00ab4c40,
+// tabla por instancia de 0x20 B; su tabla la reserva FUN_00a12d00 con FUN_00909890).
+// Ghidra (ghidra-salida.txt, eboot 01.007.000):
+//  - FUN_00909890: FUN_007f9cf0(tamano, 0x2f643f0, 0x10, 0).
+//  - FUN_007f9cf0(tamano, desc, alin, flags): asignador = desc[+8]; si es 0, la tabla 0x2ea0df0[desc[+0x10]] (o, con id
+//    1, una pila por hilo en fs-0xf0 +0x400: puede cambiar por hilo). Llama a asignador->vtable[+0xa8](tamano, alin, info).
+//  - TaggedFrameAllocator::Allocate = FUN_00811f60 (hueco por hilo this+0xb8+i*0x30, bloques nuevos con AllocTag del padre
+//    [+0x88] vtable+0xf8 = 0x7fe350, clave tag[+0x30]<<32|idx[+0x90]); NextFrame 0x811860 (idx+1)%[+0x94] -> FreeTag
+//    0x7fe540: ring de [+0x94] fotogramas, sin fence propia (la espera de etiquetas del juego la suple la cuarentena de =6).
+//  - 0x2f64408 (arena RW del culling: la GPU escribe ahi) es OTRO descriptor, a 0x18 B.
+// El enlace descriptor -> instancia es un dato de ejecucion (lo escribe el arranque, 0x902fef / 0x902fb1), asi que se
+// resuelve en vivo y se COMPRUEBA: desc[+8] debe ser una instancia que [arena-dueno] vio en Init, su vtable[+0xa8] debe
+// ser eboot+0x811f60, no puede ser la de 0x2f64408, ni tag 41 (la unica en la que la GPU escribe, medidor ARENA-DUENO), ni
+// una devuelta por la red de seguridad. Si algo falla: no se amplia nada (todo como =6) y la linea dice por que.
+// Desde ahi sus bloques nuevos (AllocTag) salen de la vigilancia como los de tag 30/28; la red de seguridad de =6 sigue
+// (escritura de la GPU inesperada -> ese bloque vuelve a la vigilancia; 16 avisos -> la instancia entera).
+constexpr uint64_t kDescFrame = 0x2f643f0, kDescCull = 0x2f64408, kAllocateOff = 0x811f60;
+[[nodiscard]] inline bool DescOn() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_FRAME_NATIVO2_DESC");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on && Nativo();
+}
+inline std::atomic<int> g_desc_why {0}; // 0 sin intentar, 1 ok, 2 desc[+8]=0 (por id de monton), 3 instancia no vista,
+                                        // 4 vtable+0xa8 no es Allocate, 5 la misma que 0x2f64408, 6 tag 41, 7 red de seguridad
+inline const char* const kDescWhy[8] = {"sin resolver aun", "AMPLIADO", "desc[+8]=0 (monton por id, puede variar por hilo)",
+                                        "asignador no visto en Init", "vtable+0xa8 no es Allocate 0x811f60",
+                                        "misma instancia que el culling 0x2f64408", "tag 41 (la GPU escribe)",
+                                        "devuelta por la red de seguridad"};
+// -1 sin instancia (why), si no el indice en ArenaDueno::g_inst. Solo lee punteros que ya son instancias conocidas.
+[[nodiscard]] inline int DescResolve(uint64_t off, int* why) noexcept {
+	const uint64_t eboot = ArenaDueno::g_eboot.load(std::memory_order_relaxed);
+	if (eboot == 0) return *why = 0, -1;
+	const uint64_t alloc = *reinterpret_cast<const volatile uint64_t*>(eboot + off + 8);
+	if (alloc == 0) return *why = 2, -1;
+	const int n = std::min(ArenaDueno::g_inst_count.load(std::memory_order_acquire), ArenaDueno::kInstances);
+	for (int i = 0; i < n; ++i) {
+		if (ArenaDueno::g_inst[i].self.load(std::memory_order_relaxed) != alloc) continue;
+		const uint64_t vt = *reinterpret_cast<const volatile uint64_t*>(alloc);
+		if (vt == 0 || *reinterpret_cast<const volatile uint64_t*>(vt + 0xa8) != eboot + kAllocateOff) return *why = 4, -1;
+		return *why = 1, i;
+	}
+	return *why = 3, -1;
+}
+// Hilo de la GPU, en cada informe hasta resolver (barato: dos lecturas y una busqueda en 64).
+inline void DescTry() noexcept {
+	if (!DescOn() || g_desc_inst.load(std::memory_order_relaxed) >= 0) return;
+	int       w1 = 0, w2 = 0;
+	const int a = DescResolve(kDescFrame, &w1);
+	const int b = DescResolve(kDescCull, &w2);
+	if (a < 0) return g_desc_why.store(w1, std::memory_order_relaxed);
+	if (a == b) return g_desc_why.store(5, std::memory_order_relaxed);
+	if (ArenaDueno::g_inst[a].tag == 41) return g_desc_why.store(6, std::memory_order_relaxed);
+	if (g_ro_bad[a].load(std::memory_order_relaxed)) return g_desc_why.store(7, std::memory_order_relaxed);
+	g_desc_why.store(1, std::memory_order_relaxed);
+	g_desc_inst.store(a, std::memory_order_release);
+	std::printf("[nativo-frame] AMPLIADO: monton 0x2f643f0 = instancia %d (0x%llx, tag %u, %u buferes, Init desde eboot+0x%llx); "
+	            "culling 0x2f64408 = %s %d\n",
+	            a, static_cast<unsigned long long>(ArenaDueno::g_inst[a].self.load()), ArenaDueno::g_inst[a].tag,
+	            ArenaDueno::g_inst[a].nbuf, static_cast<unsigned long long>(ArenaDueno::g_inst[a].caller),
+	            b >= 0 ? "instancia" : kDescWhy[w2], b);
+	std::fflush(stdout);
+}
 } // namespace FrameNativo2
 

@@ -2840,7 +2840,39 @@ void BufferCache::FrameNativo2BdaToArena(uint64_t first, uint64_t count) {
 
 // (v13, =6) La linea [frame-nativo2 v13] cada 10 s (hilo de la GPU): usos de bufer servidos en nativo frente al camino
 // normal, coste de ObtainBuffer por uso y por fotograma traducido, rangos BDA, cuarentena.
+// (v14) La linea [nativo-frame] cada 5 s (KYTY_FRAME_NATIVO2_DESC=1 con =6): si el monton 0x2f643f0 se amplio y lo que da.
+static void NativoFrameReport() {
+	if (!FrameNativo2::DescOn()) return;
+	FrameNativo2::DescTry();
+	struct Last {
+		std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now();
+		uint64_t frames = 0, bytes = 0, native = 0, unexpected = 0;
+	};
+	static Last  last;
+	const auto   now = std::chrono::steady_clock::now();
+	const double dt  = std::chrono::duration<double>(now - last.at).count();
+	if (dt < 5.0) return;
+	const int      i       = FrameNativo2::g_desc_inst.load(std::memory_order_acquire);
+	const uint64_t frames  = FrameNativo2::g_guest_consumed.load(std::memory_order_relaxed);
+	const uint64_t bytes   = i >= 0 ? ArenaDueno::g_inst[i].alloc_bytes.load(std::memory_order_relaxed) : 0;
+	const uint64_t native  = FrameNativo2::g_n6_native.load(std::memory_order_relaxed);
+	const uint64_t unexp   = FrameNativo2::g_ro_unexpected.load(std::memory_order_relaxed);
+	const double   f       = static_cast<double>(std::max<uint64_t>(frames - last.frames, 1));
+	const double   ro_mib  = static_cast<double>(FrameNativo2::g_ro_granules.load(std::memory_order_relaxed)) *
+	                      static_cast<double>(uint64_t {1} << FrameNativo2::kRoShift) / 1048576.0;
+	std::printf("[nativo-frame] monton 0x2f643f0: %s%s; bloques nuevos de esa instancia %.2f MB/fot (sin vigilar desde que se "
+	            "amplio); usos de bufer en nativo %.0f/fot; total sin vigilar %.1f MiB = %.0f paginas que no se protegen ni "
+	            "se suben; escrituras GPU inesperadas +%llu (debe ser 0)\n",
+	            FrameNativo2::kDescWhy[std::clamp(FrameNativo2::g_desc_why.load(std::memory_order_relaxed), 0, 7)],
+	            i >= 0 && FrameNativo2::g_ro_bad[i].load(std::memory_order_relaxed) ? " (DEVUELTA por la red de seguridad)" : "",
+	            static_cast<double>(bytes - last.bytes) / 1e6 / f, static_cast<double>(native - last.native) / f, ro_mib,
+	            ro_mib * 256.0, static_cast<unsigned long long>(unexp - last.unexpected));
+	std::fflush(stdout);
+	last = {now, frames, bytes, native, unexp};
+}
+
 static void FrameNativo2Report6() {
+	NativoFrameReport();
 	struct Last {
 		std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now();
 		uint64_t tsc = __rdtsc(), calls = 0, native = 0, cycles = 0, bda_n = 0, bda_o = 0, frames = 0, released = 0, waits = 0;
