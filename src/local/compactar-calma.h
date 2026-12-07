@@ -30,10 +30,11 @@ namespace CompactarCalma {
 	static const bool on = [] {
 		const char* v     = std::getenv("KYTY_COMPACTAR_CALMA");
 		const int   hilos = static_cast<int>(LocalPlatform::AllCpus());
-		const bool  is    = v != nullptr && *v != '\0' ? v[0] != '0' : (hilos > 0 && hilos <= 12);
+		const bool  is    = v != nullptr && *v != '\0' ? v[0] != '0' : false; // (mem28) como el 28/11 (99125876c): APAGADO por defecto (antes: 1 con <=12 hilos); =1 lo enciende
+		(void)hilos;
 		std::printf("[compactar-calma] %s (KYTY_COMPACTAR_CALMA=%s, %d hilos): la compactacion del pool de bufferes del "
 		            "juego %s\n",
-		            is ? "ON" : "off", v != nullptr ? v : "(por defecto: 1 con <=12 hilos)", hilos,
+		            is ? "ON" : "off", v != nullptr ? v : "(por defecto: 0, como el 28/11)", hilos,
 		            is ? "espera a 8 fotogramas seguidos con <=20 ms de CPU del render (max 60 s; no con la VRAM a <1 GiB del "
 		                 "tope)"
 		               : "empieza en cuanto hay hueco, como antes");

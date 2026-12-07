@@ -863,7 +863,7 @@ static bool FirmaActiva() {
 	if (card == 0) return false;
 	const uint64_t mib = card >> 20u; // (TOPE16) tambien 14-16.5 GB: ahora su recolector expulsa por el tope de 10 GB
 	const char*    t16 = std::getenv("KYTY_VRAM16_TOPE");
-	const int r = mib <= 8704 || (!(t16 != nullptr && t16[0] == '0') && mib > 14336 && mib <= 16896) ? 1 : 0;
+	const int r = mib <= 8704 || ((t16 != nullptr && t16[0] == '1') && mib > 14336 /* (mem28) como el 28/11 (99125876c): KYTY_VRAM16_TOPE=1 lo enciende */ && mib <= 16896) ? 1 : 0;
 	estado.store(r, std::memory_order_relaxed);
 	std::printf("[reup-firma] KYTY_REUP_FIRMA=1, tarjeta %llu MiB: %s\n", static_cast<unsigned long long>(card >> 20u),
 	            r ? "re-subida = misma direccion Y misma forma (otra textura en la misma direccion no se protege)"
@@ -1634,10 +1634,10 @@ namespace RtNativo {
 inline bool On() {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_RT_NATIVO");
-		const bool  ok = v == nullptr || v[0] == '1' || v[0] == '2'; // (06/12) ENCENDIDO por defecto (fase 1; =0 apaga), probado con SIN_COPIA
+		const bool  ok = v != nullptr && (v[0] == '1' || v[0] == '2'); // (mem28) como el 28/11 (99125876c): APAGADO por defecto. Antes: (06/12) ENCENDIDO por defecto (fase 1; =0 apaga), probado con SIN_COPIA
 		std::printf("RT nativo: %s (KYTY_RT_NATIVO=%s): imagenes en RTShared/RTPersist sin vigilancia de paginas ni offload "
 		            "(necesita KYTY_MEMMAP)\n",
-		            ok ? "on" : "off", v != nullptr ? v : "1 por defecto");
+		            ok ? "on" : "off", v != nullptr ? v : "0 por defecto, como el 28/11");
 		std::fflush(stdout);
 		return ok;
 	}();
@@ -9896,7 +9896,7 @@ void TextureCache::RunGarbageCollector() {
 		// VRAM_DRV2 (32 MiB/s, re-subidas protegidas 60 s, lo usado en los ultimos 5 s nunca; 30 s entre 97 y 100 %).
 		static const bool tope16 = [] {
 			const char* v = std::getenv("KYTY_VRAM16_TOPE");
-			return !(v != nullptr && v[0] == '0');
+			return v != nullptr && v[0] == '1'; // (mem28) como el 28/11 (99125876c): APAGADO por defecto (techo 92 % de [vram])
 		}();
 		const uint64_t card_mib = VramCardBytes() >> 20u;
 		const bool     es16     = tope16 && card_mib > 14336 && card_mib <= 16896;

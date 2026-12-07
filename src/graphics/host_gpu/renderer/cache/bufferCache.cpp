@@ -3475,8 +3475,8 @@ static bool VramBufOn() {
 static uint64_t VramBufBytes() {
 	static const uint64_t bytes = [] {
 		const char* v   = std::getenv("KYTY_VRAM_BUF_MIB");
-		uint64_t    mib = v != nullptr && *v != 0 ? std::strtoull(v, nullptr, 10) : 16u;
-		if (mib < 1 || mib > 128) mib = 16;
+		uint64_t    mib = v != nullptr && *v != 0 ? std::strtoull(v, nullptr, 10) : 128u; // (mem28) como el 28/11 (99125876c): 128 MiB por defecto (=16 el anillo pequeno)
+		if (mib < 1 || mib > 128) mib = 128;
 		std::printf("[vram-anillo16] KYTY_VRAM_BUF_MIB=%llu: anillo de copias entre formatos de %llu MiB de VRAM (antes 128; "
 		            "ahorro %llu MiB)\n",
 		            static_cast<unsigned long long>(mib), static_cast<unsigned long long>(mib),

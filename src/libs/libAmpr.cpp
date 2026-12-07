@@ -1922,7 +1922,7 @@ constexpr uint64_t MinBytes = uint64_t {1} << 20u;
 static bool Enabled() {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_APR_CACHE");
-		const bool  r = v == nullptr || v[0] != '0';
+		const bool  r = v != nullptr && v[0] == '1'; // (mem28) como el 28/11 (99125876c): APAGADO por defecto, =1 lo enciende
 		std::printf("[apr-cache] KYTY_APR_CACHE=%d: lecturas grandes repetidas del juego %s\n", r ? 1 : 0,
 		            r ? "desde RAM (tope 512 MiB o RAM libre/8)" : "del disco como antes");
 		std::fflush(stdout);

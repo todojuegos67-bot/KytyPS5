@@ -1970,7 +1970,7 @@ struct PipelineCache::ProgramCache {
 	static bool PrefetchReleaseInputs() {
 		static const bool on = [] {
 			const char* value = std::getenv("KYTY_PREFETCH_SOLTAR");
-			return value == nullptr || std::string_view(value) != "0";
+			return value != nullptr && std::string_view(value) == "1"; // (mem28) como el 28/11 (99125876c): APAGADO por defecto, =1 lo enciende
 		}();
 		return on;
 	}
@@ -4654,7 +4654,7 @@ void PipelineCache::Tiron1WarmCompute(uint64_t compute_video) {
 	// record's words, ~41 MiB for 9.4K records) goes now. This thread stays in its loop below until the game ends and
 	// nothing after this reads them (warm_records, the views into `records`, emptied just above): before, the heap
 	// census (log 20261202-094727) kept 42.8 MiB under Cache::Parse the whole session.
-	if (const char* soltar = std::getenv("KYTY_WARMUP_SOLTAR"); soltar == nullptr || soltar[0] != '0') {
+	if (const char* soltar = std::getenv("KYTY_WARMUP_SOLTAR"); soltar != nullptr && soltar[0] == '1') { // (mem28) como el 28/11 (99125876c): APAGADO por defecto, =1 lo enciende
 		uint64_t bytes = (records.capacity() + recipes.capacity()) * sizeof(std::vector<uint32_t>) + needed.capacity();
 		for (const auto& words: records) bytes += words.capacity() * sizeof(uint32_t);
 		for (const auto& words: recipes) bytes += words.capacity() * sizeof(uint32_t);
@@ -5452,7 +5452,7 @@ void PipelineCache::InitializeDriverCache() {
 			// ([variantes] "8 ausentes" en 15 de ellas): solo esas pueden venir de una cache del driver. Con ella en disco
 			// (log 20261125-220249) la lateral costo +11 MiB. Lo que falte se compila sin bloquear (rapido sin optimizar
 			// primero, optimizado en segundo plano) y queda en la lateral para la siguiente sesion.
-			return !(v != nullptr && v[0] == '0');
+			return v != nullptr && v[0] == '1'; // (mem28) como el 28/11 (99125876c): APAGADO por defecto (cache del driver cargada entera), =1 la deja en disco
 		}();
 #ifdef KYTY_STATIC_PRECOMPILE
 		const bool lazy_any = false; // (the precompile tool fills the main cache itself)
@@ -5519,7 +5519,7 @@ void PipelineCache::InitializeDriverCache() {
 	{
 		static const bool sin_tabla = [] {
 			const char* v = std::getenv("KYTY_DRV_SIN_CACHE_TABLA");
-			return !(v != nullptr && v[0] == '0');
+			return v != nullptr && v[0] == '1'; // (mem28) como el 28/11 (99125876c): APAGADO por defecto, =1 la deja en disco
 		}();
 		const auto      mem_before = LocalPlatform::ProcessMemory();
 		std::error_code size_error;

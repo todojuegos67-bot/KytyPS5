@@ -78,7 +78,7 @@ inline bool On() {
 inline bool MundoOn() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_SOLTAR_MUNDO");
-		return !(v != nullptr && v[0] == '0');
+		return v != nullptr && v[0] == '1'; // (mem28) como el 28/11 (99125876c): APAGADO por defecto, =1 lo enciende
 	}();
 	return on;
 }
