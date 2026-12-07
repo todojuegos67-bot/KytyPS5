@@ -292,9 +292,22 @@ struct MallaGpu {
 	uint64_t va, bytes, dst;
 };
 [[nodiscard]] inline bool MallasGpuOn() {
-	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_MALLAS_GPU"); return v != nullptr && v[0] == '1'; }();
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_MALLAS_GPU"); return v != nullptr && (v[0] == '1' || v[0] == '2'); }();
 	return on;
 }
+// (12-07h, KYTY_RN_SOMBRAS_MALLAS_GPU=2) Log 20261207-070348-399 ([rn-sombras-culpable], c3): los draws culpables tienen
+// filas identidad + traslacion (vertices ya en el mundo) y su V# base ALTERNA entre fotogramas (0x3b968fe60 /
+// 0x3b96482a0, mismo draw, mismos indices): mallas que la GPU reescribe en CADA fotograma (doble bufer). La cache las
+// copiaba UNA vez: el nativo dibujaba la forma de otro momento. Con =2, las mallas escritas por la GPU que usa la lista
+// se vuelven a copiar GPU->GPU en el punto de la lista (antes de ejecutarla, en su sitio del DCB: con los datos que la GPU
+// acaba de escribir para este fotograma).
+[[nodiscard]] inline bool MallasGpuRefresco() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_MALLAS_GPU"); return v != nullptr && v[0] == '2'; }();
+	return on;
+}
+inline std::mutex&            g_rf_mx = *new std::mutex;
+inline std::vector<MallaGpu>* g_rf    = new std::vector<MallaGpu>[4]; // (por cascada: las de la ultima lista grabada)
+inline std::atomic<uint64_t>  g_rf_copias {0};
 inline std::mutex&            g_mg_mx   = *new std::mutex;
 inline std::vector<MallaGpu>& g_mg_cola = *new std::vector<MallaGpu>;
 inline std::atomic<uint64_t>  g_mg_pedidas {0}, g_mg_copiadas {0}, g_mg_sin_bufer {0};

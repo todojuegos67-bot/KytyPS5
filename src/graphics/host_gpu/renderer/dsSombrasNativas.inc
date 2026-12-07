@@ -1945,6 +1945,9 @@ struct RnsState {
 	uint64_t cmp_sesgo[4] {}, cmp_geom[4] {}, px_sesgo[4] {}, px_geom[4] {};
 	// (12-07c) copias GPU->GPU de mallas en vuelo: entrada de la cache de mallas y el tick que las lleva
 	std::vector<std::pair<uint32_t, uint64_t>> mg_pend;
+	// (12-07h, KYTY_RN_SOMBRAS_CLEAR) clear HTILE hecho en nativo antes del tramo, pendiente de consumir en la cache
+	bool     clear_pend[4] {};
+	uint64_t clear_meta[4] {}, clears[4] {}, clear_fallos[4] {};
 };
 RnsState g_rns;
 
@@ -2249,7 +2252,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			std::printf("[rn-sombras-estado] cascada %u: validada %s%s | ERROR px: sesgo %llu (en %llu comparaciones), geometria %llu (en %llu) | "
 			            "cobertura que falta %llu px | sin_malla %llu | draws sin modo propio %llu, sin sesgo propio %llu (=RAS_DRAW: listas con la base "
 			            "heredada %llu, sin ella %llu; base distinta de la del ultimo draw en %llu listas, en el sesgo %llu) | filas de objetos: al cerrar (=RELEER) iguales %llu cambiadas %llu ilegibles/redescrito distinto %llu, con el PS cambiado %llu, t3 cambiado %llu; al ejecutar el "
-			            "emulador iguales %llu cambiadas %llu ilegibles %llu | motivo dominante: %s\n",
+			            "emulador iguales %llu cambiadas %llu ilegibles %llu | clears HTILE hechos en nativo (=CLEAR) %llu (TouchMeta fallido %llu) | motivo dominante: %s\n",
 			            c, RnSombras::g_proven[c].load(std::memory_order_relaxed) ? "SI" : "no",
 			            RnSombras::g_apagada[c].load(std::memory_order_relaxed) ? " (APAGADA)" : "",
 			            static_cast<unsigned long long>(R.px_sesgo[c]), static_cast<unsigned long long>(R.cmp_sesgo[c]),
@@ -2261,7 +2264,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			            static_cast<unsigned long long>(RnSombras::g_releer[c][2].load()), static_cast<unsigned long long>(RnSombras::g_releer_frag[c].load()), static_cast<unsigned long long>(RnSombras::g_releer_t3[c].load()),
 			            static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][0].load()),
 			            static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][1].load()), static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][2].load()),
-			            motivo);
+			            static_cast<unsigned long long>(R.clears[c]), static_cast<unsigned long long>(R.clear_fallos[c]), motivo);
 		}
 	}
 	std::fflush(stdout);
@@ -2378,6 +2381,50 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 			return no("una textura de la lista cambio o ya no se puede resolver");
 		}
 	}
+	// (12-07h, MALLAS_GPU=2) Antes de la lista que dibuja (fin en VERIFICAR, tramo en SUSTITUIR): las mallas que la GPU
+	// reescribe cada fotograma, copiadas otra vez desde la cache de buferes (los datos de ESTE fotograma).
+	if (RnSombras::MallasGpuRefresco() && draws != 0 && (tipo == RnSombras::TFin || tipo == RnSombras::TSustituir) && !buffer.IsInvalid() &&
+	    Role() == 0 && Spec::Current() == nullptr && !FrameCapture::Active()) {
+		std::vector<RnSombras::MallaGpu> v;
+		{
+			std::lock_guard lk(RnSombras::g_rf_mx);
+			v = RnSombras::g_rf[c];
+		}
+		const auto dst = reinterpret_cast<VkBuffer>(RnSombras::g_vk.mallas_buf.load(std::memory_order_acquire));
+		if (!v.empty() && dst != VK_NULL_HANDLE) {
+			m_context.GetCommandScheduler().PopPendingOperations();
+			Envio1::NoteDispatch();
+			std::optional<Envio1::Scope> envio1_lock(std::in_place, Envio1::Lock);
+			RenderLockGuard              lock(m_context.GetMutex());
+			envio1_lock.reset();
+			buffer.EndRendering();
+			const vk::CommandBuffer command = buffer.Handle();
+			vk::MemoryBarrier2 antes {};
+			antes.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+			antes.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead;
+			antes.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+			antes.dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+			vk::DependencyInfo dep {};
+			dep.memoryBarrierCount = 1;
+			dep.pMemoryBarriers    = &antes;
+			command.pipelineBarrier2(dep);
+			auto& buffers = m_context.GetBufferCache();
+			for (const auto& m: v) {
+				const auto [b, o] = buffers.ObtainBuffer(m.va, m.bytes, false);
+				if (b == nullptr || !b->Handle()) continue;
+				const vk::BufferCopy region {o, m.dst, m.bytes};
+				command.copyBuffer(b->Handle(), vk::Buffer(dst), 1, &region);
+				RnSombras::g_rf_copias.fetch_add(1, std::memory_order_relaxed);
+			}
+			vk::MemoryBarrier2 despues {};
+			despues.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+			despues.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+			despues.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+			despues.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eVertexAttributeRead;
+			dep.pMemoryBarriers   = &despues;
+			command.pipelineBarrier2(dep);
+		}
+	}
 	const auto& regs = buffer.GetRegisters();
 	if (tipo == RnSombras::TFin) {
 		// (la imagen de la cascada: la del ultimo draw de profundidad, si es la de los registros)
@@ -2405,18 +2452,32 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 			return no("no se puede ahora (especulacion, captura o buffer)");
 		auto&    cache = m_context.GetTextureCache();
 		uint64_t meta_address = 0;
-		bool     meta_htile   = false;
+		bool     meta_htile   = false, stencil_c = false;
 		{
 			std::scoped_lock meta_lock {cache.DsNatLock()};
 			if (const auto* im = cache.TryGetImage(R.img[c]); im != nullptr) {
 				meta_htile   = im->info.metadata.kind == ImageMetadataKind::Htile;
 				meta_address = im->info.metadata.range.address;
+				stencil_c    = im->info.metadata.stencil_compressed;
 			}
 		}
 		uint32_t fill = 0;
 		bool     known = false;
-		if (meta_htile && cache.IsMetaCleared(meta_address, R.layer[c], &fill, &known))
-			return no("clear HTILE pendiente en la capa (lo aplica el draw del juego)");
+		// (12-07h, KYTY_RN_SOMBRAS_CLEAR=1, APAGADO) Log 20261207-070348-399: muchos tramos rechazados por un clear HTILE
+		// pendiente. Con =1 el clear se hace aqui, como el render pass del emulador (renderDraw.cpp / DsNatClearQuery:
+		// valor uniforme del relleno o DB_DEPTH_CLEAR), con vkCmdClearDepthStencilImage sobre la capa antes de la lista, y
+		// en RnSombrasDespues la cache lo da por consumido (TouchMeta(.., false), como tras el del emulador).
+		static const bool clear_on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_CLEAR"); return v != nullptr && v[0] == '1'; }();
+		bool  clear_nat = false;
+		float clear_val = 0.0f;
+		R.clear_pend[c] = false;
+		if (meta_htile && cache.IsMetaCleared(meta_address, R.layer[c], &fill, &known)) {
+			if (!clear_on) return no("clear HTILE pendiente en la capa (lo aplica el draw del juego)");
+			const bool uniforme = known && !htile_fill_clears_depth(fill) && htile_fill_depth_uniform(fill, stencil_c);
+			if (!(!known || htile_fill_clears_depth(fill) || uniforme)) return no("clear HTILE pendiente no uniforme");
+			clear_nat = true;
+			clear_val = uniforme ? htile_fill_depth_value(fill, stencil_c) : buffer.GetRegisters().GetDepthClearValue();
+		}
 		m_context.GetCommandScheduler().PopPendingOperations();
 		Envio1::NoteDispatch();
 		std::optional<Envio1::Scope> envio1_lock(std::in_place, Envio1::Lock);
@@ -2444,6 +2505,16 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 		range.level_count = 1;
 		range.base_layer  = R.layer[c];
 		range.layer_count = 1;
+		if (clear_nat) {
+			if (image->backing.format != vk::Format::eD32Sfloat) return no("clear HTILE pendiente (formato no D32)");
+			image->Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, range, buffer.Handle());
+			vk::ImageSubresourceRange vr {vk::ImageAspectFlagBits::eDepth, 0, 1, R.layer[c], 1};
+			const vk::ClearDepthStencilValue cv {clear_val, 0};
+			buffer.Handle().clearDepthStencilImage(image->backing.image, vk::ImageLayout::eTransferDstOptimal, &cv, 1, &vr);
+			R.clear_pend[c] = true;
+			R.clear_meta[c] = meta_address;
+			++R.clears[c];
+		}
 		image->Transit(vk::ImageLayout::eDepthAttachmentOptimal,
 		               vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite, range,
 		               buffer.Handle());
@@ -2460,6 +2531,10 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 	c &= 3u;
 	RnsPoll(m_context.GetCommandScheduler(), m_context.GetGraphics());
 	if (tipo == RnSombras::TSustituir) {
+		if (R.clear_pend[c]) { // (12-07h) el clear ya esta hecho en la capa: la cache deja de tenerlo pendiente
+			R.clear_pend[c] = false;
+			if (!m_context.GetTextureCache().TouchMeta(R.clear_meta[c], R.layer[c], false)) ++R.clear_fallos[c];
+		}
 		++R.sustituidas[c];
 		R.draws[c] += draws;
 		return; // (la imagen queda en DepthAttachment con su seguimiento del emulador: el siguiente uso hace su Transit)

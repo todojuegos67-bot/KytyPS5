@@ -376,6 +376,7 @@ struct Entrada {
 	// toda la partida. Ahora se vuelve a pedir pasado un tiempo (2 s, 4 s, ... hasta 6 intentos).
 	std::atomic<int64_t>  reintento_ms {0}; // (0 = nunca; si no, instante steady en ms a partir del que se vuelve a pedir)
 	uint32_t              intentos = 0;     // (solo el hilo rn-mallas)
+	uint64_t              gpu_va = 0, gpu_bytes = 0, gpu_dst = 0; // (12-07h: malla escrita por la GPU; se escriben antes de estado 4)
 };
 constexpr uint32_t   N = 1u << 15u;
 constexpr uint64_t   Bytes = 64ull << 20u;
@@ -516,6 +517,7 @@ inline void Hilo() {
 		g_usado = a_u + uvb;
 		e.io = a_i, e.vo = a_v, e.uvo = a_u, e.voff = -static_cast<int32_t>(lo);
 		if (por_gpu) { // (los vertices los copia el hilo de render GPU->GPU en a_v; estado 4 hasta que acabe)
+			e.gpu_va = k.vbase + uint64_t {lo} * 12u, e.gpu_bytes = vb, e.gpu_dst = a_v;
 			e.estado.store(4, std::memory_order_release);
 			{
 				std::lock_guard lk(RnSombras::g_mg_mx);
@@ -624,6 +626,12 @@ template <typename E, typename En, typename Dy>
 void Culpable(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& d) {
 	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_CULPABLE"); return v != nullptr && v[0] == '1'; }();
 	if (!on || c >= 4 || Mallas::g_cpu == nullptr) return;
+	// (12-07h, log 20261207-070348-399: con =1 el juego bajaba a ~5 fps: proyectar todo en el hilo del juego) Como mucho una
+	// vez cada 30 s por cascada y con tope de 200 K triangulos.
+	static std::atomic<uint64_t> prox[4] {};
+	const uint64_t ahora = RnEnvio::AhoraNs();
+	uint64_t       pr    = prox[c].load(std::memory_order_relaxed);
+	if (ahora < pr || !prox[c].compare_exchange_strong(pr, ahora + 30000000000ull)) return;
 	const uint64_t obj = g_px_mal[c].exchange(0, std::memory_order_acq_rel);
 	if (obj == 0) return;
 	const float px = float(obj & 0xffffu) + 0.5f, py = float((obj >> 16u) & 0xffffu) + 0.5f;
@@ -640,7 +648,7 @@ void Culpable(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& 
 		uint32_t tri;
 	};
 	Hit      mejor {~size_t {0}, -1e30f, 0}, cerca {~size_t {0}, 1e30f, 0};
-	uint32_t no_inst = 0, no_cpu = 0, cubren = 0;
+	uint32_t no_inst = 0, no_cpu = 0, cubren = 0, presupuesto = 200000;
 	for (size_t k = 0; k < e.dibujos.size(); ++k) {
 		const auto& dr = e.dibujos[k];
 		if (enl[k].vb == VK_NULL_HANDLE) continue;
@@ -670,7 +678,7 @@ void Culpable(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& 
             sy = d.vp[1] + (ny + 1.0f) * 0.5f * d.vp[3];
             sz = d.vp[4] + nz * (d.vp[5] - d.vp[4]);
 		};
-		for (uint32_t t = 0; t + 2 < dr.icount; t += 3) {
+		for (uint32_t t = 0; t + 2 < dr.icount && presupuesto != 0; t += 3, --presupuesto) {
 			float x[3], y[3], z[3];
 			for (uint32_t j = 0; j < 3; ++j) {
 				const uint32_t idx = dr.index32 != 0 ? reinterpret_cast<const uint32_t*>(ib)[t + j] : reinterpret_cast<const uint16_t*>(ib)[t + j];
@@ -754,7 +762,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			            "%llu, en cola %zu | no se pueden por motivo: tamano %llu, vertices a cero/basura %llu, UV %llu, lectura %llu, "
 			            "indices fuera del V# %llu, sin sitio %llu | REINTENTOS %llu, recuperadas %llu | motivo vertices: cero+GPU %llu, "
 			            "cero+limpia(streaming) %llu, basura+GPU %llu, basura+limpia(formato) %llu | lectura de vuelta de la GPU (=MALLAS_GPU, copia GPU->GPU) "
-			            "pedidas %llu copiadas %llu sin bufer en la cache %llu\n",
+			            "pedidas %llu copiadas %llu sin bufer en la cache %llu, recopiadas por fotograma (=2) %llu\n",
 			            static_cast<unsigned long long>(Mallas::g_listas.load()), static_cast<unsigned long long>(Mallas::g_fallos.load()),
 			            double(Mallas::g_bytes.load()) / 1e6, static_cast<unsigned long long>(Mallas::Bytes >> 20u),
 			            static_cast<unsigned long long>(Mallas::g_lleno.load()), cola,
@@ -765,7 +773,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			            static_cast<unsigned long long>(Mallas::g_m1[0].load()), static_cast<unsigned long long>(Mallas::g_m1[1].load()),
 			            static_cast<unsigned long long>(Mallas::g_m1[2].load()), static_cast<unsigned long long>(Mallas::g_m1[3].load()),
 			            static_cast<unsigned long long>(RnSombras::g_mg_pedidas.load()), static_cast<unsigned long long>(RnSombras::g_mg_copiadas.load()),
-			            static_cast<unsigned long long>(RnSombras::g_mg_sin_bufer.load()));
+			            static_cast<unsigned long long>(RnSombras::g_mg_sin_bufer.load()), static_cast<unsigned long long>(RnSombras::g_rf_copias.load()));
 			std::fflush(stdout);
 		}
 	}
@@ -968,6 +976,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	// (12-03, log 20261203-221021-391: "mallas" 2-27 ms por instancia EN EL HILO DEL JUEGO -> fotograma +30 ms y picos de
 	// 300 ms) Leer las mallas de la memoria del juego (Lee) es lo caro: presupuesto por lista de 512 KiB leidos (tambien en
 	// las instancias sin tope) y por draw 16 K indices / 64 KiB de vertices; lo que no quepa se omite (cobertura).
+	std::vector<MallaGpu> refresco; // (12-07h, MALLAS_GPU=2)
 	const auto subir = [&](const Dibujo& dr, Enlace& en) -> bool {
 		Mallas::Clave k {};
 		k.vbase = dr.vbase, k.ibase = dr.ibase, k.uvbase = dr.frag != 0 ? dr.uvbase : 0, k.istart = dr.istart, k.icount = dr.icount;
@@ -981,6 +990,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		}
 		en.vb = en.ib = Mallas::g_buf;
 		en.vo = m->vo, en.io = m->io, en.voff = m->voff, en.first = 0;
+		if (m->gpu_bytes != 0 && MallasGpuRefresco()) refresco.push_back({static_cast<uint32_t>(m - Mallas::g_e), m->gpu_va, m->gpu_bytes, m->gpu_dst});
 		if (dr.frag != 0) en.uvb = Mallas::g_buf, en.uvo = m->uvo;
 		return true;
 	};
@@ -1054,6 +1064,13 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	parte(CNsMallas);
 	if (tarde()) return descartar(CTarde);
 	Diagnostico(c, e, cam.cpu, enl.data(), d);
+	if (MallasGpuRefresco()) {
+		std::sort(refresco.begin(), refresco.end(), [](const MallaGpu& a, const MallaGpu& b) { return a.entrada < b.entrada; });
+		refresco.erase(std::unique(refresco.begin(), refresco.end(), [](const MallaGpu& a, const MallaGpu& b) { return a.entrada == b.entrada; }),
+		               refresco.end());
+		std::lock_guard lk(g_rf_mx);
+		g_rf[c].swap(refresco);
+	}
 	Culpable(c, e, cam.cpu, enl.data(), d);
 	const auto&     D  = RnEnvio::Vk();
 	// (12-03, crash 470bfb676 en RnEnvio::Comandos <- OnClose, escritura en nulo+0x35d0 dentro del driver) El pool de la lista
