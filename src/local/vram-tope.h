@@ -94,7 +94,8 @@ constexpr int      kMapNone     = 0x63646464;
 // Tope de la tabla del usuario (MiB) para una tarjeta de card_mib.
 inline uint64_t TablaMiB(uint64_t card_mib) {
 	struct P { double card, tope; };
-	const P t[] = {{8192, (GestorMem::On() ? 6.3 : 7.2) * 1024}, {10240, (GestorMem::On() ? 7.5 : 8.5) * 1024}, {12288, 10.0 * 1024}, {16384, 14.5 * 1024}};
+	// (12-07) el usuario: en tarjetas de 16 GB, maximo 10 GB de VRAM (antes 14,5), como el tope de 8 GB.
+	const P t[] = {{8192, (GestorMem::On() ? 6.3 : 7.2) * 1024}, {10240, (GestorMem::On() ? 7.5 : 8.5) * 1024}, {12288, 10.0 * 1024}, {16384, 10.0 * 1024}};
 	const double c = static_cast<double>(card_mib);
 	if (c <= t[0].card) return static_cast<uint64_t>(c * t[0].tope / t[0].card);
 	for (int i = 0; i + 1 < 4; i++) {
