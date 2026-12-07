@@ -478,6 +478,29 @@ void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t att
 			if (const uint64_t p = Rd<uint64_t>(g_base + Params); p != 0) pl = Rd<uint64_t>(p + 0x258);
 			std::printf("[inmortal]   daño 0 de %s, parte del golpe %d, sin-restar %d; cuerpos de evento:%s\n", attacker != 0 && attacker == pl ? "el JUGADOR" : "otro",
 			            Rd<int32_t>(hit + 0xf0), (r8 & 0xff) != 0 ? 1 : 0, n == 0 ? " ninguno" : s);
+			// (dano0, 07/12) Ghidra FUN_0032d090 (hit = param_3): caminos que dejan hit+0x16c en 0 para un chr vivo:
+			//  A) hit+0x28 == 0x40 -> no calcula nada (0x32d0..: 'if (param_3[10] != 0x40)').
+			//  B) FUN_002fa190(ataque hit+0/4/8, defensas vtable+0x1a0 por parte hit+0x160 y guardia hit+0xf4, mult. de
+			//     parte vtable+0x1a8 (hit+0x64), escala shorts hit+0xc/0xe x floats hit+0x104/0x108, factor hit+0xa4) <= 0.
+			//     Sus parciales quedan en hit+0x17c/0x180 (int).
+			//  C) byte 0x27cbb70 == 1 y atacante vtable+0x120 cierto -> daño x1e-5 (=> 0).
+			//  D) *(*0x27c4520) == 0 (multiplicador global, ya en la linea de arriba).
+			//  E) FUN_00204950 cuerpo de evento (la lista de arriba).
+			// hit+0xf0 ("parte 12") solo se usa en E; la parte que decide la defensa es hit+0x160.
+			uint32_t ab = 0;
+			int      c181 = -1;
+			if (const uint64_t a = Rd<uint64_t>(chr + 0x38); a != 0)
+				if (const uint64_t b = Rd<uint64_t>(a + 0x40); b != 0) c181 = Rd<uint8_t>(b + 0x181);
+			ab = Rd<uint8_t>(g_base + 0x27cbb70);
+			std::printf("[inmortal]   calculo: tipo(+28)=0x%x%s ataque %.1f/%.1f/%.1f escala %d/%d x %.3f/%.3f factor(+a4) %.3f parte-def(+160) %d "
+			            "guardia(+f4) %d aguante(+170) %d rotura %d/%d flags fc/fd %d/%d chr+181 %d parciales %d/%d tasas %.3f/%.3f "
+			            "0x27cbb70=%u (C) +64=%d\n",
+			            Rd<uint32_t>(hit + 0x28), Rd<uint32_t>(hit + 0x28) == 0x40 ? " (CAMINO A)" : "", Rd<float>(hit), Rd<float>(hit + 4),
+			            Rd<float>(hit + 8), Rd<int16_t>(hit + 0xc), Rd<int16_t>(hit + 0xe), Rd<float>(hit + 0x104), Rd<float>(hit + 0x108),
+			            Rd<float>(hit + 0xa4), Rd<int32_t>(hit + 0x160), Rd<uint8_t>(hit + 0xf4), Rd<int32_t>(hit + 0x170),
+			            Rd<uint8_t>(hit + 0x154), Rd<uint8_t>(hit + 0x155), Rd<uint8_t>(hit + 0xfc), Rd<uint8_t>(hit + 0xfd), c181,
+			            Rd<int32_t>(hit + 0x17c), Rd<int32_t>(hit + 0x180), Rd<float>(hit + 0x164), Rd<float>(hit + 0x168), ab,
+			            Rd<int32_t>(hit + 0x64));
 			std::fflush(stdout);
 		}
 		return;
