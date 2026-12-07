@@ -318,11 +318,11 @@ inline std::atomic<uint64_t>  g_rf_copias {0};
 // cuenta) con un V# base distinto al de la vez anterior (doble bufer que la GPU reescribe, c3: 0x3b968fe60 / 0x3b96482a0).
 // Las escritas una vez (carga) se quedan con la primera copia.
 inline std::atomic<uint64_t>  g_rf_dinamicas {0};
-// (12-07j) Alias de mallas dinamicas (KYTY_RN_SOMBRAS_ALIAS, ENCENDIDO por defecto con MALLAS_GPU=2; =0 lo apaga): draws
+// (12-07j) Alias de mallas dinamicas (KYTY_RN_SOMBRAS_ALIAS, APAGADO por defecto hasta validar; =1 lo enciende, requiere MALLAS_GPU=2): draws
 // servidos con la entrada de los mismos indices y su V# de este fotograma; choques = misma entrada con dos V# en una lista.
 inline std::atomic<uint64_t>  g_alias_usadas {0}, g_alias_choque {0};
 [[nodiscard]] inline bool AliasOn() {
-	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_ALIAS"); return v == nullptr || v[0] != '0'; }();
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_ALIAS"); return v != nullptr && v[0] == '1'; }();
 	return on;
 }
 // (12-07i) Comparaciones buenas seguidas por cascada (hilo de render): con muchas, el control de SUSTITUIR se espacia.
