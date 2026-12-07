@@ -1943,11 +1943,35 @@ static uint64_t Budget() {
 	const uint64_t cap = uint64_t {512} << 20u;
 	return free_ram == 0 ? cap : std::min(cap, free_ram / 8);
 }
+// (apr-grandes, KYTY_APR_GRANDES=0: como antes) Log 20261207-101554-624: la cache rotaba (metidas 3186, echadas 2982)
+// con lecturas de 1-8 MiB y echaba la de 64 MiB del cielo (sky_boletarian_01_col.chunk0.ctxc), que se volvia a leer
+// del disco 6 veces (30-36 ms cada una) justo antes de fotogramas lentos con el render ocioso (SLOW Frame 37.0/45.4/61.6/
+// 74.0 ms idle 21-56). Las lecturas de 16 MiB o mas solo se echan si ya no queda ninguna pequena que echar.
+static bool KeepLarge() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_APR_GRANDES");
+		const bool  r = v == nullptr || v[0] != '0';
+		std::printf("[apr-cache] KYTY_APR_GRANDES=%d: lecturas de 16 MiB o mas %s\n", r ? 1 : 0,
+		            r ? "se quedan en la cache mientras haya pequenas que echar" : "echadas por antiguedad como antes");
+		std::fflush(stdout);
+		return r;
+	}();
+	return on;
+}
 static void EvictLocked(State& s, uint64_t budget) {
+	constexpr uint64_t LargeBytes = uint64_t {16} << 20u;
+	const bool         keep_large = KeepLarge();
 	while (s.bytes > budget && !s.entries.empty()) {
-		auto oldest = s.entries.begin();
-		for (auto it = s.entries.begin(); it != s.entries.end(); ++it)
-			if (it->second.last < oldest->second.last) oldest = it;
+		auto oldest = s.entries.end();
+		for (auto it = s.entries.begin(); it != s.entries.end(); ++it) {
+			if (keep_large && it->second.data->size() >= LargeBytes) continue;
+			if (oldest == s.entries.end() || it->second.last < oldest->second.last) oldest = it;
+		}
+		if (oldest == s.entries.end()) {
+			oldest = s.entries.begin();
+			for (auto it = s.entries.begin(); it != s.entries.end(); ++it)
+				if (it->second.last < oldest->second.last) oldest = it;
+		}
 		s.bytes -= oldest->second.data->size();
 		s.entries.erase(oldest);
 		s.evicted++;
