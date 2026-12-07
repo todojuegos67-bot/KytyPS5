@@ -69,7 +69,10 @@ constexpr size_t   kMaxRegions  = 1u << 16u;
 		// viejo resubia todo: 480 MB/frame, log 063947).
 		const char* c = std::getenv("KYTY_PROT_CALIENTE");
 		if (c != nullptr && c[0] == '0') return false;
-		return ::Libs::LibKernel::Memory::NativeMemoryEnabled();
+		// (12-07) APAGADO otra vez por defecto: log 20261207-031950-382 con el encendido: GetWriteWatch 13159 llamadas
+		// por fotograma, ~1000 paginas/s promovidas y degradadas (vaiven), VirtualProtect aun 30K/s, y 30 fps con 60 %
+		// de fotogramas por encima de 25 ms. Peor que sin el. KYTY_PROT_CALIENTE=1 lo enciende para pruebas.
+		return c != nullptr && c[0] == '1' && ::Libs::LibKernel::Memory::NativeMemoryEnabled();
 	}();
 	return on;
 }
