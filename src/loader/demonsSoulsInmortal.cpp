@@ -456,7 +456,29 @@ void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t att
 		std::printf("[inmortal] golpe con daño 0: chr 0x%llx c%d id %d vida %d/%d daño %d multiplicador global %.3f\n",
 		            static_cast<unsigned long long>(chr), Rd<int32_t>(chr + 0xa0), Rd<int32_t>(chr + 0xac), Rd<int32_t>(chr + 0x710),
 		            Rd<int32_t>(chr + 0x718), damage, mult);
-		std::fflush(stdout);
+		// (golpes12, 07/12) Ghidra: FUN_0032d090 -> FUN_00204950 busca en el gestor de eventos *(0x27b27a0)+0x110 (20
+		// cuerpos de evento) el primero cuyo +0x14 (entidad) == la entidad del chr (vtable+0x3d8) y cuya parte coincide
+		// con la del golpe (hit+0xf0, FUN_0028f8a0); entonces el daño lo da FUN_0028fb00: 0 si el cuerpo esta apagado
+		// (+0x11d/+0x11e), si su chr (FUN_001fa6b0(entidad, +0x18)) no existe o tiene vida <= 0, o por las tasas +0x110/
+		// +0x118. Un cuerpo de evento que quede de otro sitio (p. ej. del Boss Rush) deja inmune a quien coincida.
+		// Se apuntan aqui los cuerpos vivos, el atacante y la parte, para ver cual es.
+		{
+			const uint64_t mgr = Rd<uint64_t>(g_base + 0x27b27a0);
+			char           s[1024];
+			int            n = 0;
+			for (int i = 0; mgr != 0 && i < 20 && n < 900; i++) {
+				const uint64_t b = Rd<uint64_t>(mgr + 0x110 + 8u * static_cast<uint64_t>(i));
+				if (b == 0) continue;
+				n += std::snprintf(s + n, sizeof(s) - n, " [%d: ev %d ent %d blq 0x%x vida %.0f/%.0f tasas %.2f/%.2f apagado %d%d]", i,
+				                   Rd<int32_t>(b + 0x10), Rd<int32_t>(b + 0x14), Rd<uint32_t>(b + 0x18), Rd<float>(b + 4), Rd<float>(b),
+				                   Rd<float>(b + 0x110), Rd<float>(b + 0x118), Rd<uint8_t>(b + 0x11d), Rd<uint8_t>(b + 0x11e));
+			}
+			uint64_t pl = 0;
+			if (const uint64_t p = Rd<uint64_t>(g_base + Params); p != 0) pl = Rd<uint64_t>(p + 0x258);
+			std::printf("[inmortal]   daño 0 de %s, parte del golpe %d, sin-restar %d; cuerpos de evento:%s\n", attacker != 0 && attacker == pl ? "el JUGADOR" : "otro",
+			            Rd<int32_t>(hit + 0xf0), (r8 & 0xff) != 0 ? 1 : 0, n == 0 ? " ninguno" : s);
+			std::fflush(stdout);
+		}
 		return;
 	}
 	const uint32_t f7d8 = Rd<uint8_t>(chr + 0x7d8) & 0x40, f57e = Rd<uint32_t>(chr + 0x57e), f582 = Rd<uint16_t>(chr + 0x582) & 0x10;
