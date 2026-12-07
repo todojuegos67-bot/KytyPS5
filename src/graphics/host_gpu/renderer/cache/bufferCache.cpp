@@ -2668,12 +2668,12 @@ void BloquesNativoDiscover() {
 }
 
 // (v18) Solo el hilo de la GPU: hubo Push* (freed/rewatch/enter) desde el ultimo drenaje.
-static uint64_t s_fn2_seen_gen = ~uint64_t {0};
-static bool     Fn2WorkPending() noexcept {
+// (v18b) Atomico: el que cambia la generacion vista drena; dos hilos nunca drenan la misma (exchange).
+static std::atomic<uint64_t> s_fn2_seen_gen {~uint64_t {0}};
+static bool                  Fn2WorkPending() noexcept {
 	const uint64_t g = FrameNativo2::g_work_gen.load(std::memory_order_acquire);
-	if (g == s_fn2_seen_gen) return false;
-	s_fn2_seen_gen = g;
-	return true;
+	if (g == s_fn2_seen_gen.load(std::memory_order_relaxed)) return false;
+	return s_fn2_seen_gen.exchange(g, std::memory_order_acq_rel) != g;
 }
 
 // (FRAME-NATIVO2) Render thread: the arenas not imported yet tried (each at most every 2 s), their BDA entries written,
@@ -3190,10 +3190,10 @@ void BufferCache::FrameNativo2Native6() {
 	// (v18) La cuarentena y el informe, a lo sumo cada 0.25 ms (antes en cada uso: master.Refresh = consulta del timeline
 	// del driver, 27k/s). Soltar un poco mas tarde solo retiene memoria un instante mas; nunca suelta antes.
 	{
-		static std::chrono::steady_clock::time_point s_next {};
-		const auto                                   now = std::chrono::steady_clock::now();
-		if (now < s_next) return;
-		s_next = now + std::chrono::microseconds(250);
+		static std::atomic<int64_t> s_next {0}; // (v18b: atomico; solo un hilo gana cada ventana de 250 us)
+		const int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		int64_t       next = s_next.load(std::memory_order_relaxed);
+		if (now < next || !s_next.compare_exchange_strong(next, now + 250, std::memory_order_acq_rel)) return;
 	}
 	std::vector<FrameNativo2::Held> ready;
 	auto&                           master = m_scheduler.GetMasterSemaphore();
@@ -4843,6 +4843,7 @@ void BufferCache::EnsureBdaReadable(std::span<const GuestRange> ranges) {
 			const uint64_t head = std::max<uint64_t>(std::min(range.size, HeadBytes), 1);
 			if (FrameNativo2::RoAll(range.address, head) && FrameNativo2::Find(range.address, head) >= 0) {
 				FrameNativo2::g_n6_bda_native.fetch_add(1, std::memory_order_relaxed);
+				FrameNativo2::SampleServed(range.address, head, m_scheduler.CurrentTick()); // (v18b: ruta BDA tambien verificada)
 				continue;
 			}
 			FrameNativo2::g_n6_bda_normal.fetch_add(1, std::memory_order_relaxed);
