@@ -412,9 +412,9 @@ struct RenderExecutor::TableXpr {
 		const Buffer*           owner_buffer = nullptr;
 		uint64_t                tick = 0, registration = 0, obtain_epoch = 0, cpu_epoch = 0;
 	};
-	// (memo-escritos) 1024 -> 4096: con 1024 entradas directas, log 20261207-110854-023: 1332 pruebas rehechas por
-	// palabras por fotograma de ~4200 usos escritos (cada una: ClampRangeSize con su candado + memo perdida -> via vieja).
-	static constexpr size_t                WrittenEntries = 4096;
+	// (memo-escritos) Se queda en 1024: 4096 ya se probo y se retiro (bloques-sub.h: expulsadas vivas 18-20/fot, log
+	// 20261128-205626-998); la linea [memo-escritos] dice si las pruebas rehechas son colisiones o palabras nuevas.
+	static constexpr size_t                WrittenEntries = 1024;
 	std::array<WrittenRange, WrittenEntries> written;
 	// (trad1b, KYTY_TRAD1; local/trad1.h) A written range's last full ObtainBuffer (the main executor, no speculation,
 	// unformatted), keyed by the range itself (its clamped address and size: what ObtainBuffer is asked), not by the

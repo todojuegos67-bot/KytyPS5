@@ -81,7 +81,7 @@ inline void Informe() {
 		std::printf(" '%s'=%.0f/s", orden[i].que, static_cast<double>(orden[i].n) / s);
 	std::printf("\n");
 	InformeFases();
-	std::printf("[memo-escritos] V# escritos %.0f/s: prueba de otras palabras pisada %.0f/s, hueco vacio %.0f/s (tabla 4096)\n",
+	std::printf("[memo-escritos] V# escritos %.0f/s: prueba de otras palabras pisada %.0f/s, hueco vacio %.0f/s (tabla 1024)\n",
 	            static_cast<double>(g_escritos) / s, static_cast<double>(g_escritos_colision) / s,
 	            static_cast<double>(g_escritos_nuevo) / s);
 	g_escritos = g_escritos_colision = g_escritos_nuevo = 0;
