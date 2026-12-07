@@ -10550,6 +10550,20 @@ void TextureCache::RunGarbageCollector() {
 				}
 				desg_stale = drv_excess == 0 ? 1800 : drv_excess >= (uint64_t {512} << 20u) ? 120 : 300;
 				if (VramTope::On()) desg_stale = std::max<uint64_t>(desg_stale, 300); // (TOPE2) nunca lo usado en ~5 s
+				// (PC-PEQ VRAM, 12-07; KYTY_VRAM8_ANTIPINGPONG=0 lo apaga) Tarjetas de <= 8,5 GB: log 20261207-221056-385
+				// (8 GB simulada): uso 6595 sobre el techo de tabla 6451 (bajo 6257) con 462 MiB aun libres bajo el
+				// driver: techo ACTIVO toda la partida (activado 5 veces), 48 expulsiones/s, 31 re-subidas/s, 5148
+				// re-subidas (853 MiB) y 25272 saltadas por re-subida reciente: expulsaba lo usado hace ~5 s (300
+				// fotogramas) y el juego lo volvia a pedir. Mientras el driver tenga >= 384 MiB de hueco, solo lo que
+				// lleva >= 1800 fotogramas (~30 s) sin usarse (lo frio, mips/zonas ya pasadas); con menos, como antes.
+				static const bool antipp = [] {
+					const char* v = std::getenv("KYTY_VRAM8_ANTIPINGPONG");
+					return !(v != nullptr && v[0] == '0');
+				}();
+				if (antipp && desg_drv_room >= (uint64_t {384} << 20u)) {
+					const uint64_t card_b = VramCardBytes();
+					if (card_b != 0 && (card_b >> 20u) <= 8704) desg_stale = std::max<uint64_t>(desg_stale, 1800);
+				}
 				over       = 0; // MaxDeletions 40
 			} else {
 				desg_stale = std::max<uint64_t>(VramDrv::InUseTicks, drv_need >= (uint64_t {512} << 20u) ? 120 : 300);

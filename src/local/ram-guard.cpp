@@ -363,6 +363,40 @@ static void StartMem1();      // (mem1, below: the heap passes and the VirtualMe
 void ApplyLowRamDefaults() {
 	static std::once_flag once;
 	std::call_once(once, [] {
+		// (PC-PEQ, 12-07; KYTY_PC_PEQ=0 lo apaga, =1 lo fuerza) PC pequeno: RAM real o simulada <= 20 GB (LowRam) o tarjeta
+		// simulada <= 8,5 GB (KYTY_SIMULATE_VRAM_MB; la real aun no se conoce aqui: en una de 8 GB el recolector ya va por
+		// su propio camino, textureCache.cpp PC-PEQ VRAM). El 07/12 (8f0fff8cd, mem28) se apagaron por defecto los ahorros
+		// de RAM; en el PC de 64 GB va bien, pero logs 20261207-213132-903 y 221056-385 (12 hilos/16 GB/8 GB simulados):
+		// disponible 0,45-0,95 GB, compresion de Windows hasta 3,7 GB, emulador 5,4-6,5 GB en RAM. Aqui vuelven, SOLO en
+		// PC pequeno y solo donde el entorno no los fija (=0 en cada uno sigue apagandolo), los ya probados sin fallos:
+		//   KYTY_SIN_COPIA=1           RT/profundidad solo en VRAM, su copia en la RAM del juego soltada (~0,45 GB, log
+		//                              20261206-210120-307)
+		//   KYTY_DRV_SIN_CACHE=1 / _TABLA=1  la cache de pipelines del driver se queda en disco, no entera en RAM
+		//   KYTY_PREFETCH_SOLTAR=1 / KYTY_WARMUP_SOLTAR=1  lo leido para la precarga de shaders se suelta al acabar
+		//   KYTY_VRAM_BUF_MIB=16       (solo tarjeta <= 8,5 GB) anillo de copias entre formatos de 16 MiB, no 128
+		// En PC grande no cambia nada.
+		{
+			const char* forzado = Env("KYTY_PC_PEQ");
+			const char* sv      = Env("KYTY_SIMULATE_VRAM_MB");
+			const unsigned long long sv_mib = sv != nullptr ? std::strtoull(sv, nullptr, 10) : 0ull;
+			const bool vram_peq = sv_mib != 0 && sv_mib <= 8704;
+			const bool peq      = forzado != nullptr ? forzado[0] == '1' : (LowRam() || vram_peq);
+			if (peq) {
+				std::string pp;
+				SetDefault("KYTY_SIN_COPIA", "1", &pp);
+				SetDefault("KYTY_DRV_SIN_CACHE", "1", &pp);
+				SetDefault("KYTY_DRV_SIN_CACHE_TABLA", "1", &pp);
+				SetDefault("KYTY_PREFETCH_SOLTAR", "1", &pp);
+				SetDefault("KYTY_WARMUP_SOLTAR", "1", &pp);
+				if (vram_peq) SetDefault("KYTY_VRAM_BUF_MIB", "16", &pp);
+				std::printf("[pc-peq] PC pequeno (RAM %s, tarjeta simulada %llu MiB%s): ahorros de memoria encendidos: %s\n",
+				            LowRam() ? "<= 20 GB" : "> 20 GB", sv_mib, forzado != nullptr ? ", KYTY_PC_PEQ=1" : "",
+				            pp.empty() ? "todos ya fijados por el entorno" : pp.c_str());
+			} else {
+				std::printf("[pc-peq] PC grande: gestion de memoria como el 28/11 (KYTY_PC_PEQ=1 fuerza los ahorros)\n");
+			}
+			std::fflush(stdout);
+		}
 		// (SIN-COPIA) KYTY_SIN_COPIA=1 (local/sin-copia.h): las arenas RT solo en la VRAM (KYTY_RT_NATIVO=1, sin vigilancia
 		// de paginas) y su copia en la RAM del juego soltada por el hilo Kyty.SinCopia (KYTY_GPUNAT_RT_RAM=1). Antes de que
 		// nadie lea esos interruptores.
