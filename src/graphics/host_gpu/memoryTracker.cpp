@@ -534,7 +534,7 @@ void MemoryTracker::HotRedirty() noexcept {
 	const size_t count = ProtMenos::g_region_count.load(std::memory_order_acquire);
 	if (count == 0) return;
 	// (prot-caliente2) No write-watch read here any more (each region is read by the first query of a submission that
-	// touches its clean hot pages: RegionManager::HotLazy). Once per flip, only the 30 s demotion pass of the regions
+	// touches its clean hot pages: RegionManager::HotLazy). Once per flip, only the demotion pass of the regions
 	// whose pass is due (one acquire load per listed region otherwise): regions no query touches demote too.
 	if (!ProtMenos::ScanDue()) return;
 	const uint64_t now     = ProtMenos::NowMs();

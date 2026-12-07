@@ -511,11 +511,11 @@ public:
 	//    paginas calientes limpias), con RESET, sobre los tramos contiguos [lo, hi) de sus paginas calientes de los que solo
 	//    se excluyen las paginas cuyo write watch es de otro (no-watch/nativo2, GPU-dirty: wb-guard): 1-2 llamadas por
 	//    region, no una por tramo de paginas calientes ni una por consulta. Nada de relecturas dentro del mismo envio.
-	//  - Degradar solo las paginas calientes LIMPIAS que no se han visto escritas en 30 s (kDemoteMs); sin bans ni bloqueos.
-	//    Una pagina degradada que vuelve a fallar vuelve a caliente con ese primer fallo (m_was_hot).
+	//  - Degradar solo las paginas calientes LIMPIAS no vistas escritas en la ventana (kDemoteMs); sin bans ni bloqueos.
+	//    (prot-caliente3: 2 s y sin atajo para las degradadas; ver ProtMenos::kDemoteMs.)
 	// Hint without the lock: this region has hot pages.
 	[[nodiscard]] bool HasHot() const noexcept { return m_has_hot.load(std::memory_order_relaxed); } // (PROT-MENOS4)
-	// (Without the lock) the 30 s demotion pass is due.
+	// (Without the lock) the demotion pass is due.
 	[[nodiscard]] bool HotDemoteDue(uint64_t now_ms) const noexcept {
 		return m_has_hot.load(std::memory_order_acquire) && now_ms - m_hot_since.load(std::memory_order_relaxed) >= ProtMenos::kDemoteMs;
 	}
@@ -571,7 +571,7 @@ public:
 		if (add.None()) return 0;
 		{
 			RegionBits w = add & ~m_hot_written;
-			m_hot_written ^= w; // (seen written in this 30 s window; an OR)
+			m_hot_written ^= w; // (seen written in this demotion window; an OR)
 		}
 		const size_t pages = add.Count();
 		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyOtra); // (censo-coh)
@@ -581,7 +581,7 @@ public:
 		BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
 		return pages;
 	}
-	// (Region lock held.) Every kDemoteMs (30 s): the hot pages clean and not seen written in the window go back to the
+	// (Region lock held.) Every kDemoteMs: the hot pages clean and not seen written in the window go back to the
 	// normal watch (write-protected, then their write watch read: a write in between makes them dirty, as a fault would).
 	// Dirty or GPU-dirty hot pages stay (nothing known; they cost nothing). Returns the pages made dirty.
 	size_t HotDemote(uint64_t now_ms) {
@@ -595,10 +595,6 @@ public:
 		const size_t n = drop.Count();
 		if (n == 0) return 0;
 		m_hot ^= drop;
-		{
-			RegionBits w = drop & ~m_was_hot;
-			m_was_hot ^= w; // (an OR: a fault on them makes them hot again at once)
-		}
 		ProtMenos::Release(static_cast<int64_t>(n));
 		ProtMenos::g_demoted.fetch_add(n, std::memory_order_relaxed);
 		if (m_hot.None()) m_has_hot.store(false, std::memory_order_release);
@@ -640,7 +636,6 @@ public:
 	// (Region lock held.) The range is no tracked memory any more (MemoryTracker::UntrackMemory): its pages are not hot.
 	void ForgetHot(uint64_t offset, uint64_t size) {
 		const auto [start, end] = GetPageRange(m_cpu_addr + offset, size);
-		m_was_hot.UnsetRange(start, end);
 		if (!m_has_hot.load(std::memory_order_relaxed)) return;
 		const RegionBits drop(m_hot, start, end);
 		const size_t     n = drop.Count();
@@ -652,7 +647,7 @@ public:
 
 private:
 	// (PROT-MENOS, region lock held) [start, end) is becoming CPU-dirty. Its pages still write-protected (a fault, or an
-	// invalidation) that were already seen so in this 500 ms window, or that were hot before (demoted), become hot.
+	// invalidation) that were already seen so in this 500 ms window become hot.
 	void NoteCpuWrite(size_t start, size_t end) {
 		ProtMenos::g_cpu_writes.fetch_add(1, std::memory_order_relaxed); // (PROT-MENOS4)
 		RegionBits prot(~m_writable, start, end);
@@ -666,12 +661,10 @@ private:
 			m_seen.Clear();
 			m_seen_window = window;
 		}
-		RegionBits promote = prot & m_seen;
-		{
-			RegionBits again = prot & m_was_hot; // (prot-caliente2: demoted and written again: hot at once)
-			again &= ~promote;
-			promote ^= again; // (an OR)
-		}
+		// (prot-caliente3) Solo 2 fallos en 500 ms (sin atajo para las degradadas): log 20261207-035156-326 con el atajo y
+		// degradar a 30 s: 62-78K paginas calientes en 330 regiones, 2,100-2,500 lecturas de region por fotograma (x 442
+		// envios), 5.4-7.8 ms/frame. El conjunto caliente tiene que ser solo lo que el juego escribe casi cada fotograma.
+		const RegionBits promote = prot & m_seen;
 		m_seen ^= prot & ~m_seen; // (an OR)
 		if (promote.None()) return;
 		const auto want = static_cast<int64_t>(promote.Count());
@@ -688,7 +681,6 @@ private:
 		if (!m_has_hot.load(std::memory_order_relaxed)) m_hot_since.store(now, std::memory_order_relaxed);
 		m_hot_written ^= promote & ~m_hot_written; // (just written; an OR)
 		m_hot ^= promote; // (disjoint: an OR)
-		m_was_hot &= ~promote;
 		m_has_hot.store(true, std::memory_order_release);
 		ProtMenos::g_promoted.fetch_add(static_cast<uint64_t>(want), std::memory_order_relaxed);
 	}
@@ -960,7 +952,6 @@ private:
 	RegionBits            m_hot;  // (never write-protected for the CPU; dirty again before each submission)
 	RegionBits            m_seen; // (write-protected pages written once in the window m_seen_window)
 	RegionBits            m_hot_written; // (hot pages seen written since the last demotion pass)
-	RegionBits            m_was_hot;     // (prot-caliente2: demoted hot pages: one fault makes them hot again)
 
 	void NoteVolatileClean() noexcept {
 		if (m_volatile.load(std::memory_order_relaxed)) m_volatile_clean.store(true, std::memory_order_release);

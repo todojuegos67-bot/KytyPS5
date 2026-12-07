@@ -48,7 +48,11 @@ namespace Loader::DemonsSoulsWriteAudit {
 namespace ProtMenos {
 
 constexpr uint64_t kWindowMs    = 500;
-constexpr uint64_t kDemoteMs    = 30000; // (prot-caliente2: 2 s -> 30 s; solo se degradan las limpias no vistas escritas en 30 s)
+// (prot-caliente3) 30 s -> 2 s: con 30 s (log 035156) se quedaban calientes 62-78K paginas escritas de vez en cuando, y
+// cada una obliga a leer su region en cada envio. Ahora solo quedan las escritas en la ultima ventana de 2 s (las del
+// ping-pong: escritas cada fotograma). Sin vaiven para ellas: una pagina escrita cada fotograma nunca se degrada; una
+// escrita cada pocos segundos vuelve a la vigilancia normal (1 fallo + 1 re-proteccion por escritura, lo de siempre).
+constexpr uint64_t kDemoteMs    = 2000;
 constexpr int64_t  kMaxHotPages = 262144; // (prot-caliente2: 32768 -> 262144, 1 GiB; el coste de lectura va por region, no por pagina)
 constexpr size_t   kMaxRegions  = 1u << 16u;
 
@@ -72,7 +76,7 @@ constexpr size_t   kMaxRegions  = 1u << 16u;
 		// (12-07) APAGADO otra vez por defecto: log 20261207-031950-382 con el encendido (V7+V8): GetWriteWatch 13159
 		// llamadas por fotograma, vaiven promover/degradar ~1000/s, VirtualProtect aun 30K/s, 30 fps.
 		// (prot-caliente2) Rediseno (regionManager.h HotStep/HotDemote/HotLazy): una lectura por region y envio, sin
-		// relecturas; degradar a los 30 s; sin bloqueos. Sigue APAGADO por defecto hasta medirlo: KYTY_PROT_CALIENTE=1.
+		// relecturas; degradar a los 2 s (prot-caliente3); sin bloqueos. Sigue APAGADO por defecto hasta medirlo: KYTY_PROT_CALIENTE=1.
 		return c != nullptr && c[0] == '1' && ::Libs::LibKernel::Memory::NativeMemoryEnabled();
 	}();
 	return on;
