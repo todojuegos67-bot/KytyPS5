@@ -2405,11 +2405,7 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 	// reescribe cada fotograma, copiadas otra vez desde la cache de buferes (los datos de ESTE fotograma).
 	if (RnSombras::MallasGpuRefresco() && draws != 0 && (tipo == RnSombras::TFin || tipo == RnSombras::TSustituir) && !buffer.IsInvalid() &&
 	    Role() == 0 && Spec::Current() == nullptr && !FrameCapture::Active()) {
-		std::vector<RnSombras::MallaGpu> v;
-		{
-			std::lock_guard lk(RnSombras::g_rf_mx);
-			v = RnSombras::g_rf[c];
-		}
+		const std::vector<RnSombras::MallaGpu> v = RnSombras::RfTomar(packet); // (12-07k: el de ESTA lista)
 		const auto dst = reinterpret_cast<VkBuffer>(RnSombras::g_vk.mallas_buf.load(std::memory_order_acquire));
 		if (!v.empty() && dst != VK_NULL_HANDLE) {
 			m_context.GetCommandScheduler().PopPendingOperations();

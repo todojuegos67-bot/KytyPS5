@@ -30,6 +30,8 @@
 #include <cstring>
 #include <cstdlib>
 #include <mutex>
+#include <unordered_map>
+#include <vector>
 #include <vector>
 #include <x86intrin.h>
 
@@ -313,6 +315,24 @@ struct MallaGpu {
 inline std::mutex&            g_rf_mx = *new std::mutex;
 inline std::vector<MallaGpu>* g_rf    = new std::vector<MallaGpu>[4]; // (por cascada: las de la ultima lista grabada)
 inline std::atomic<uint64_t>  g_rf_copias {0};
+// (12-07k) Log 20261207-092700-427 (c0 APAGADA tras el ALIAS: choques 1488 de 1960): g_rf[c] guardaba el refresco de la
+// ULTIMA lista grabada de la cascada, no el de la lista que se ejecuta. c0 tiene varias instancias por fotograma (18906
+// instancias, 4909 listas) y las descartadas tambien lo pisaban: la lista ejecutada recopiaba los vertices de OTRA
+// instancia (con ALIAS, otro V# en el mismo sitio del bufer de mallas) -> geometria/cobertura/"sesgo" en c0. Ahora el
+// refresco va con el PAQUETE de su lista (el del punto/tramo registrado) y el hilo de render toma exactamente el suyo.
+inline std::unordered_map<uint64_t, std::vector<MallaGpu>>& g_rf_por_paquete = *new std::unordered_map<uint64_t, std::vector<MallaGpu>>;
+inline void RfGuardar(const uint32_t* paquete, std::vector<MallaGpu>&& v) {
+	std::lock_guard lk(g_rf_mx);
+	if (g_rf_por_paquete.size() > 256u) g_rf_por_paquete.clear(); // (puntos que nunca llegaron)
+	if (v.empty()) g_rf_por_paquete.erase(reinterpret_cast<uint64_t>(paquete));
+	else g_rf_por_paquete[reinterpret_cast<uint64_t>(paquete)] = std::move(v);
+}
+[[nodiscard]] inline std::vector<MallaGpu> RfTomar(const uint32_t* paquete) {
+	std::lock_guard lk(g_rf_mx);
+	auto it = g_rf_por_paquete.find(reinterpret_cast<uint64_t>(paquete));
+	if (it == g_rf_por_paquete.end()) return {};
+	return it->second; // (copia: el mismo punto puede mirarse otra vez; RfGuardar lo reemplaza con la lista siguiente)
+}
 // (12-07i) Log 20261207-071255-462: 76.889 recopias con =2 (todas las mallas escritas por la GPU, cada fotograma, con un
 // ObtainBuffer cada una en el hilo de render). Solo hay que recopiar las DINAMICAS: el mismo draw (indices: ibase, inicio,
 // cuenta) con un V# base distinto al de la vez anterior (doble bufer que la GPU reescribe, c3: 0x3b968fe60 / 0x3b96482a0).

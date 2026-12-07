@@ -1124,8 +1124,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		std::sort(refresco.begin(), refresco.end(), [](const MallaGpu& a, const MallaGpu& b) { return a.entrada < b.entrada; });
 		refresco.erase(std::unique(refresco.begin(), refresco.end(), [](const MallaGpu& a, const MallaGpu& b) { return a.entrada == b.entrada; }),
 		               refresco.end());
-		std::lock_guard lk(g_rf_mx);
-		g_rf[c].swap(refresco);
+		// (12-07k) ya no aqui: se guarda con el paquete de ESTA lista al registrarla (RfGuardar, abajo)
 	}
 	Culpable(c, e, cam.cpu, enl.data(), d);
 	const auto&     D  = RnEnvio::Vk();
@@ -1279,10 +1278,12 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		Suma(c, CSustituibles);
 		const auto dw = static_cast<uint32_t>(cmd_fin - e.inicio);
 		if (!Registrar(e.inicio, c, TSustituir, hechos, tex_usadas)) return descartar(CSinLista);
+		if (MallasGpuRefresco()) RfGuardar(e.inicio, std::move(refresco));
 		if (!RnEnvio::AsociarTramo(l, e.inicio, dw)) return Suma(c, CDescartadas);
 		Suma(c, CTramos);
 	} else {
 		if (!Registrar(cmd_fin, c, TFin, hechos, tex_usadas)) return descartar(CSinLista);
+		if (MallasGpuRefresco()) RfGuardar(cmd_fin, std::move(refresco));
 		if (!RnEnvio::AsociarPunto(l, cmd_fin)) return Suma(c, CDescartadas);
 	}
 	Suma(c, CGrabadas);
