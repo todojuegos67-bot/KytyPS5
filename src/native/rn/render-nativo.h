@@ -67,6 +67,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <new>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -235,6 +236,10 @@ struct Rec {
 	uint32_t vstride = 0, vrecords = 0, vword3 = 0, icount = 0, istart = 0, index32 = 0;
 	uint64_t vbase = 0, ibase = 0, cam_src = 0, cam_dst = 0;
 	float    obj[12] {}; // (tabla[2] V#+0x10: s24..s31 y s48..s51)
+	// (12-07e) Los registros de los que Describe saca todo (programas ES/PS, listas GS/PS, indice de instancia s10), el
+	// indice y la copia de la camara: para volver a describir el draw al cerrar el ambito (RnSombras, RELEER=2).
+	uint32_t snap[9] {}, snap_mask = 0;
+	int32_t  snap_i32 = -1;
 	uint64_t obj_addr = 0; // (12-07d) de donde se leyo obj (memoria por fotograma del juego): para volver a leerlo al cerrar
 	float    t3[4] {};   // (tabla[3]+0x14: s36..s39)
 	uint32_t vs = 0;     // (F2a) 0: gpu_ds_sombras.vert (obj[12] + t3); 1: gpu_rn_sombras.vert (obj = filas r0, r1, r2)
@@ -889,6 +894,30 @@ inline std::atomic<uint64_t> g_frag[8] {};       // (F2c) draws COMPLETOS con PS
 	return DOk;
 }
 
+// (12-07e) Los registros que lee Describe (instantanea por draw en Rec::snap).
+inline constexpr uint32_t kSnapRegs[9] {P::SPI_SHADER_PGM_LO_ES, P::SPI_SHADER_PGM_HI_ES, P::SPI_SHADER_PGM_LO_PS, P::SPI_SHADER_PGM_HI_PS,
+                                        P::SPI_SHADER_USER_DATA_GS_0, P::SPI_SHADER_USER_DATA_GS_0 + 1u, P::SPI_SHADER_USER_DATA_GS_0 + 2u,
+                                        P::SPI_SHADER_USER_DATA_PS_0, P::SPI_SHADER_USER_DATA_PS_0 + 1u};
+// (12-07e, hilo del juego, al cerrar el ambito) Vuelve a describir un draw con sus registros de entonces pero leyendo la
+// memoria del juego AHORA: el juego escribe parte de lo que el draw lee (filas de la instancia, interruptores de fundido,
+// umbrales de LOD) despues de emitir el paquete (log 20261207-064456-282: c1 24979 de 54139 draws con filas distintas
+// al cerrar). Devuelve el Desc; `nuevo` solo vale con DOk.
+[[nodiscard]] inline Desc Redescribir(uint32_t pass, const uint32_t* packet, const Rec& viejo, uint64_t cam_src, uint64_t cam_dst,
+                                      Rec& nuevo) {
+	thread_local Cap* scratch = new Cap;
+	Cap& c = *scratch;
+	c.pass = pass;
+	c.s.Reset();
+	for (uint32_t i = 0; i < 9; ++i)
+		if ((viejo.snap_mask >> i & 1u) != 0) c.s.SetSh(kSnapRegs[i], viejo.snap[i]);
+	c.s.idx = viejo.ibase, c.s.idx_set = true, c.s.index32 = viejo.snap_i32;
+	if (cam_src != 0) c.s.copy_src[0] = cam_src, c.s.copy_dst[0] = cam_dst, c.s.copy_bytes[0] = 0x720u, c.s.ncopies = 1;
+	nuevo.~Rec();
+	new (&nuevo) Rec {}; // (Rec lleva un atomico: no se asigna)
+	const uint32_t len = ((packet[0] >> 16u) & 0x3fffu) + 2u;
+	return Describe(c, packet, len, nuevo);
+}
+
 inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 	Rec* const t = Table();
 	if (t == nullptr) return;
@@ -952,6 +981,12 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 			r.ras_ok |= 2u;
 			for (uint32_t i = 0; i < 6; ++i) r.ras_pof[i] = s.cx[P::PA_SU_POLY_OFFSET_DB_FMT_CNTL + i];
 		}
+	}
+	{ // (12-07e) instantanea para Redescribir
+		r.snap_mask = 0;
+		for (uint32_t i = 0; i < 9; ++i)
+			if (s.HasSh(kSnapRegs[i])) r.snap[i] = s.sh[kSnapRegs[i]], r.snap_mask |= 1u << i;
+		r.snap_i32 = s.index32;
 	}
 	r.desc = c.pass < MaxPasses && g_pass_shadow[c.pass] ? Describe(c, packet, len, r) : DNada;
 	if (r.desc != DNada) {

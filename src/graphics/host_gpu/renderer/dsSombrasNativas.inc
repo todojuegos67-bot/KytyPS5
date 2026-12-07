@@ -2246,7 +2246,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			cand(cob, "cobertura que falta (draws que la lista no lleva)");
 			std::printf("[rn-sombras-estado] cascada %u: validada %s%s | ERROR px: sesgo %llu (en %llu comparaciones), geometria %llu (en %llu) | "
 			            "cobertura que falta %llu px | sin_malla %llu | draws sin modo propio %llu, sin sesgo propio %llu (=RAS_DRAW: listas con la base "
-			            "heredada %llu, sin ella %llu; base distinta de la del ultimo draw en %llu listas, en el sesgo %llu) | filas de objetos: al cerrar (=RELEER) iguales %llu cambiadas %llu ilegibles %llu; al ejecutar el "
+			            "heredada %llu, sin ella %llu; base distinta de la del ultimo draw en %llu listas, en el sesgo %llu) | filas de objetos: al cerrar (=RELEER) iguales %llu cambiadas %llu ilegibles/redescrito distinto %llu, con el PS cambiado %llu; al ejecutar el "
 			            "emulador iguales %llu cambiadas %llu ilegibles %llu | motivo dominante: %s\n",
 			            c, RnSombras::g_proven[c].load(std::memory_order_relaxed) ? "SI" : "no",
 			            RnSombras::g_apagada[c].load(std::memory_order_relaxed) ? " (APAGADA)" : "",
@@ -2256,7 +2256,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			            static_cast<unsigned long long>(RnSombras::g_ras_heredado.load()), static_cast<unsigned long long>(RnSombras::g_ras_heredado_no.load()),
 			            static_cast<unsigned long long>(RnSombras::g_base_distinta[c].load()), static_cast<unsigned long long>(RnSombras::g_base_sesgo_distinto[c].load()),
 			            static_cast<unsigned long long>(RnSombras::g_releer[c][0].load()), static_cast<unsigned long long>(RnSombras::g_releer[c][1].load()),
-			            static_cast<unsigned long long>(RnSombras::g_releer[c][2].load()), static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][0].load()),
+			            static_cast<unsigned long long>(RnSombras::g_releer[c][2].load()), static_cast<unsigned long long>(RnSombras::g_releer_frag[c].load()),
+			            static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][0].load()),
 			            static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][1].load()), static_cast<unsigned long long>(RnSombras::g_filas_cmp[c][2].load()),
 			            motivo);
 		}

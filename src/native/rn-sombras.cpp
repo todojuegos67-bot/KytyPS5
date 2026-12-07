@@ -57,6 +57,9 @@ struct Dibujo {
 	uint32_t vbytes, icount, istart, index32, vs;
 	float    push[16];
 	uint64_t obj_addr; // (12-07d) direccion de las 12 floats de push[0..11] en la memoria del juego
+	uint32_t snap[9], snap_mask; // (12-07e) registros de Describe (RenderNativo::Redescribir)
+	int32_t  snap_i32;
+	uint64_t cam_src, cam_dst;
 	uint32_t ras_ok, ras_modo, ras_pof[6]; // (12-03: rasterizado de este draw; ver RenderNativo::Rec)
 	// (F2c) PS que descarta (gpu_rn_sombras_ps.frag): ver RenderNativo::Rec
 	uint32_t frag;
@@ -257,6 +260,8 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	std::memcpy(d.ras_pof, r.ras_pof, sizeof(d.ras_pof));
 	std::memcpy(d.push, r.obj, sizeof(r.obj));
 	d.obj_addr = r.obj_addr;
+	std::memcpy(d.snap, r.snap, sizeof(d.snap));
+	d.snap_mask = r.snap_mask, d.snap_i32 = r.snap_i32, d.cam_src = r.cam_src, d.cam_dst = r.cam_dst;
 	std::memcpy(d.push + 12, r.t3, sizeof(r.t3));
 	d.frag = r.frag;
 	if (d.frag != 0) {
@@ -718,8 +723,48 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	// por fotograma DESPUES del paquete, el nativo usa las de otro momento. Al cerrar el ambito se vuelven a leer: cuenta
 	// cuantas cambiaron y, con =1, se usan las nuevas (las que vera el emulador al ejecutar).
 	{
-		static const bool releer = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_RELEER"); return v != nullptr && v[0] == '1'; }();
-		if (releer) {
+		static const int releer = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_RELEER"); return v != nullptr && (v[0] == '1' || v[0] == '2') ? v[0] - '0' : 0; }();
+		if (releer == 2) {
+			// (12-07e, =2) Log 20261207-064456-282: con =1 (solo las 12 floats) c0 valida, pero c1-c3 no (c1: 24979 de 54139
+			// draws con filas distintas al cerrar). Las filas no son lo unico que el juego escribe despues del paquete: con la
+			// instancia van el interruptor de fundido (+152), lo/hi/centro (+128..), el umbral de LOD (V# PS[2]+0x20) y la
+			// escala. Aqui se vuelve a describir el draw ENTERO (mismos registros, memoria de ahora) y se toma todo lo nuevo.
+			const uint32_t pass = RenderNativo::g_caps[cap].pass;
+			RenderNativo::Rec& r2 = *[] { thread_local auto* x = new RenderNativo::Rec; return x; }();
+			for (auto& dr: e.dibujos) {
+				RenderNativo::Rec viejo_snap {};
+				std::memcpy(viejo_snap.snap, dr.snap, sizeof(dr.snap));
+				viejo_snap.snap_mask = dr.snap_mask, viejo_snap.snap_i32 = dr.snap_i32, viejo_snap.ibase = dr.ibase;
+				const auto res = RenderNativo::Redescribir(pass, dr.paquete, viejo_snap, dr.cam_src, dr.cam_dst, r2);
+				if (res != RenderNativo::DOk || r2.vstride != 12u || r2.vbase != dr.vbase || r2.icount != dr.icount || r2.istart != dr.istart ||
+				    r2.vs != dr.vs) {
+					g_releer[c][2].fetch_add(1, std::memory_order_relaxed); // (ya no se describe igual: se deja lo de antes)
+					continue;
+				}
+				float push2[16];
+				std::memcpy(push2, r2.obj, sizeof(r2.obj));
+				std::memcpy(push2 + 12, r2.t3, sizeof(r2.t3));
+				bool cambio = std::memcmp(push2, dr.push, sizeof(push2)) != 0 || r2.frag != dr.frag;
+				if (r2.frag != 0) cambio = cambio || std::memcmp(r2.fp, dr.fp, sizeof(dr.fp)) != 0;
+				if (!cambio) {
+					g_releer[c][0].fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				g_releer[c][1].fetch_add(1, std::memory_order_relaxed);
+				if (r2.frag != dr.frag) g_releer_frag[c].fetch_add(1, std::memory_order_relaxed);
+				std::memcpy(dr.push, push2, sizeof(push2));
+				dr.obj_addr = r2.obj_addr;
+				dr.frag     = r2.frag;
+				if (dr.frag != 0) {
+					std::memcpy(dr.fp, r2.fp, sizeof(dr.fp));
+					std::memcpy(dr.tn, r2.tn, sizeof(dr.tn));
+					std::memcpy(dr.sn, r2.sn, sizeof(dr.sn));
+					std::memcpy(dr.ta, r2.ta, sizeof(dr.ta));
+					std::memcpy(dr.sa, r2.sa, sizeof(dr.sa));
+					dr.uvbase = r2.uvbase, dr.uvstride = r2.uvstride, dr.uvrecords = r2.uvrecords, dr.uvword3 = r2.uvword3;
+				}
+			}
+		} else if (releer == 1) {
 			for (auto& dr: e.dibujos) {
 				float nuevo[12];
 				if (dr.obj_addr == 0 || !RenderNativo::Lee(dr.obj_addr, nuevo, sizeof(nuevo))) {

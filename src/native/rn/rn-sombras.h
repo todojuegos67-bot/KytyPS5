@@ -107,6 +107,7 @@ inline DynDraw               g_dyn_primero[4];
 inline std::atomic<uint32_t> g_dyn_ord[4] {}; // (draws vistos desde el punto de inicio; lo pone a 0 el punto de inicio)
 inline std::atomic<uint64_t> g_ras_heredado {0}, g_ras_heredado_no {0};
 inline std::atomic<uint64_t> g_releer[4][3] {};
+inline std::atomic<uint64_t> g_releer_frag[4] {}; // (12-07e, =RELEER 2: draws cuyo PS que descarta (fundido/LOD/alfa) cambio al cerrar)
 inline std::atomic<uint64_t> g_base_distinta[4] {}, g_base_sesgo_distinto[4] {}; // (12-07d, =RAS_DRAW: listas cuya base heredada difiere de la del ultimo draw / en el sesgo)
 // (12-07d) Muestra para saber si las filas de los objetos cambian entre que se graba la lista (hilo del juego, cierre) y
 // que el emulador ejecuta ese punto (hilo de render, punto de fin). Ghidra: 0xab57d0 -> 0xabc100 -> 0x9f80a0 elige el
