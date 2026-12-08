@@ -30,6 +30,8 @@
 #include "ds-linear-copy-hook.h"
 #include "copia1.h" // (copia1)
 #include "live-census.h"
+#include "local/esperas-render.h" // (esperas-render)
+#include "raiz.h" // (esperas-render: Raiz::g_up_wait_us)
 #include "otros2.h" // (otros2)
 #include "gancho2.h" // (gancho2)
 #include "port1.h" // (port1)
@@ -603,6 +605,9 @@ inline void Flip() {
 	MedirFases::OnFlip(); // (medir-fases, KYTY_MEDIR_FASES: coste real por fase, 1 de cada 64; una carga si apagado)
 	MedirLotes::OnFlip(); // (medir-lotes, KYTY_MEDIR_LOTES: frio/templado, paginas y lotes posibles; una carga si apagado)
 	Copia1::NoteFrame();    // (copia1: the [copia1] line's frames)
+	// (esperas-render) Linea [esperas-render] cada 5 s: ms del render parado esperando, por tipo.
+	EsperasRender::Report(LiveCensus::g_waits_ns, Raiz::g_up_wait_us.load(std::memory_order_relaxed),
+	                      LiveCounters::Value(LiveCounters::AsyncDrawWaitUs));
 	if (SlowLog::HitchThreshold() > 0.0) {
 		using C = LiveCounters::Id;
 		static constexpr std::array counted {C::XprStores, C::XprStored, C::XprStorePending, C::XprRefuseBind,

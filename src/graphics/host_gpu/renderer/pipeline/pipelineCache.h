@@ -528,6 +528,7 @@ private:
 	// m_warmup_thread, their programs translated first (local/tiron1.h). m_tiron1_quiet: GetPrefetchProgress leaves
 	// that warmup's phase out (no "Preparing" line on screen while playing).
 	void              Tiron1WarmCompute(uint64_t compute_video);
+	void              WarmBoot(uint64_t compute_video); // (esperas-render, KYTY_WARM_ARRANQUE)
 	void              Tiron6WaitInFront(); // (tiron6 v2: start-up waits for Tiron1WarmCompute)
 	std::atomic<bool> m_tiron1_quiet {false};
 	// Pipelines made where first needed (CreateGraphicsPipeline, CreateComputePipeline), and the time it took.

@@ -26,6 +26,9 @@
 namespace SceneTags {
 
 inline constexpr uint32_t None         = 0;
+// (esperas-render, KYTY_WARM_ARRANQUE) Pseudo-escena: lo ligado antes del primer mapa (titulo, menus, primera carga). No es
+// un id de mapa (mXX_..: 0x0X......; 0x80000000 = mapa sin id).
+inline constexpr uint32_t Boot         = 0x7F000000u;
 inline constexpr int64_t  KnownSeconds = 60;
 
 struct State {
@@ -48,6 +51,7 @@ inline State& Get() {
 
 // A Demon's Souls map id as the game names it: m04_01_00_00 -> 0x04010000.
 inline std::string Name(uint32_t scene) {
+	if (scene == Boot) return "arranque";
 	char text[16];
 	std::snprintf(text, sizeof(text), "m%02x_%02x_%02x_%02x", scene >> 24u, (scene >> 16u) & 0xffu, (scene >> 8u) & 0xffu,
 	              scene & 0xffu);
@@ -76,8 +80,9 @@ inline void Enter(uint32_t scene) {
 // A pipeline of recipe `recipe` bound in the current scene (BindPipelineHandle: once per scene).
 inline void NoteUse(uint64_t recipe) {
 	auto&      s     = Get();
-	const auto scene = s.current.load(std::memory_order_acquire);
-	if (scene == None || recipe == 0) return;
+	auto       scene = s.current.load(std::memory_order_acquire);
+	if (scene == None) scene = Boot; // (esperas-render: antes del primer mapa)
+	if (recipe == 0) return;
 	std::lock_guard lock(s.mutex);
 	if (s.tags[scene].insert(recipe).second) s.dirty = true;
 }
@@ -146,6 +151,11 @@ inline bool Save() {
 	auto played = s.played;
 	if (const auto now = s.current.load(std::memory_order_relaxed); now != None)
 		played[now] += std::chrono::steady_clock::now() - s.entered_at;
+	// (esperas-render) El arranque cuenta una visita por sesion en cuanto tiene algo apuntado (no hay tiempo de juego).
+	if (s.tags.contains(Boot) && !s.tags[Boot].empty() && s.counted.insert(Boot).second) {
+		s.visits[Boot]++;
+		s.dirty = true;
+	}
 	for (const auto& [scene, time]: played) {
 		if (time >= std::chrono::seconds(KnownSeconds) && s.tags.contains(scene) && s.counted.insert(scene).second) {
 			s.visits[scene]++;

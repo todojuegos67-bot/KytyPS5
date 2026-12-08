@@ -1,3 +1,5 @@
+#include "local/esperas-render.h" // (esperas-render: [esperas-render])
+#include "local/scene-tags.h" // (esperas-render: retenciones antes del primer mapa)
 #include "local/sync-pronto.h" // (sync-pronto, KYTY_SYNC_PRONTO)
 #include "local/dispatch-camino.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h" // (TextureFormatSupported, sombras nativas)
@@ -1654,6 +1656,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 					const auto spent = us(time_now() - begin);
 					async.waited_us += spent;
 					async.total.waited_us += static_cast<uint64_t>(spent);
+					EsperasRender::g_compute_us.fetch_add(static_cast<uint64_t>(spent), std::memory_order_relaxed); // (esperas-render)
 					async_pipeline = cache.TryCreateComputePipelineAsync(input_info, compute_program, How::Find);
 				}
 				if (async_pipeline == nullptr) {
@@ -1675,7 +1678,15 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 						}
 						async_pipeline        = cache.TryCreateComputePipelineAsync(input_info, compute_program, How::Block);
 						async.total.held++;
-						async.total.held_us += static_cast<uint64_t>(us(time_now() - held_begin));
+						const auto held_us = static_cast<uint64_t>(us(time_now() - held_begin));
+						async.total.held_us += held_us;
+						// (esperas-render) La retencion: en total y antes del primer mapa (lo que KYTY_WARM_ARRANQUE quita).
+						EsperasRender::g_compute_us.fetch_add(held_us, std::memory_order_relaxed);
+						EsperasRender::g_compute_n.fetch_add(1, std::memory_order_relaxed);
+						if (SceneTags::Current() == SceneTags::None) {
+							EsperasRender::g_compute_boot_us.fetch_add(held_us, std::memory_order_relaxed);
+							EsperasRender::g_compute_boot_n.fetch_add(1, std::memory_order_relaxed);
+						}
 					}
 				}
 				if (served_here != 0) {

@@ -12,6 +12,7 @@
 #include "vulkan-recording.h"
 #include "local/vram-drv.h" // (VRAM-DRV)
 #include "local/vram-tope.h" // (W16) solo lectura: uso y tope efectivo
+#include "local/esperas-render.h" // (esperas-render)
 #include "local/gestor-memoria.h" // (M7) registro de las texturas nativas en el gestor central
 
 #include <algorithm>
@@ -1434,6 +1435,7 @@ void SparseFlushPendingBinds(GraphicContext& graphics, CommandScheduler& schedul
 				g_hilo_done_cv.wait(h, [&] { return g_sent_seq >= target; });
 				const uint64_t us = UsSince(t);
 				h_render_wait_us.fetch_add(us, std::memory_order_relaxed);
+				EsperasRender::g_sparse_us.fetch_add(us, std::memory_order_relaxed); // (esperas-render)
 				h_render_wait_n.fetch_add(1, std::memory_order_relaxed);
 				AtomicMax(h_render_wait_max_us, us);
 			}

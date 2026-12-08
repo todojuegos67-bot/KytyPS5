@@ -82,6 +82,7 @@
 #include "local/tiron6-seeds.h" // (tiron6)
 #include "local/tiron6-uso.h"   // (tiron6-uso)
 #include "local/picos-zona.h" // (picos-zona)
+#include "local/esperas-render.h" // (esperas-render, KYTY_WARM_ARRANQUE)
 #include "local/nucleo.h" // (prefetch-juego: the render thread's core)
 
 extern "C" {
@@ -3578,7 +3579,9 @@ vk::Pipeline BindPipelineHandle(const PipelineCache::Pipeline& pipeline) {
 		Tiron6::NoteBound(pipeline.recipe);
 	}
 	if (pipeline.recipe != 0) {
-		if (const auto generation = SceneTags::Generation(); pipeline.scene_noted != generation) {
+		// (esperas-render) generation + 1: la generacion 0 (antes del primer mapa, el arranque) tambien se apunta; antes
+		// scene_noted (0 al nacer) == 0 la daba por apuntada y lo ligado en el titulo nunca se calentaba.
+		if (const auto generation = SceneTags::Generation() + 1; pipeline.scene_noted != generation) {
 			pipeline.scene_noted = generation;
 			SceneTags::NoteUse(pipeline.recipe);
 		}
@@ -4266,6 +4269,10 @@ void PipelineCache::RunWarmup(WarmupSettings settings) {
 	const auto memory_before = LocalPlatform::ProcessMemory();
 	m_graphics.RefreshMemoryBudget();
 	const auto video_before = m_graphics.GetDeviceMemoryUsage();
+	// (esperas-render, KYTY_WARM_ARRANQUE) Por escenas: primero los pipelines que el juego ligo antes de su primer mapa en
+	// la sesion anterior (titulo, menus, primera carga), con solo sus shaders traducidos; despues todo como antes.
+	if (settings.compile_shaders && settings.background && settings.warm_pipelines && m_scene_warmup && !m_warm_cache_only)
+		WarmBoot(settings.compute_video);
 	if (settings.compile_shaders) programs.TranslateWarmup(m_mutex, settings.background, m_warmup_stop);
 	// (The recording's records the warmup did not translate: the shader prefetch's first.)
 	std::vector<std::vector<uint32_t>> recorded_inputs;
@@ -4380,6 +4387,64 @@ void PipelineCache::RunWarmup(WarmupSettings settings) {
 		return;
 	}
 	if (!prefetch_started && !m_warmup_stop.load(std::memory_order_relaxed)) StartShaderPrefetch(std::move(recorded_inputs));
+}
+
+// (esperas-render, KYTY_WARM_ARRANQUE; local/esperas-render.h) En el hilo de calentado, antes de la traduccion de todo:
+// las recetas de la pseudo-escena del arranque (SceneTags::Boot) que estan en la grabacion, solo sus registros traducidos
+// (TranslateWarmup con `only`, como Tiron1WarmCompute) y sus pipelines hechos (WarmPipelines con `only`, como WarmScene).
+// La traduccion completa de despues vuelve a encontrar esas permutaciones (las mismas: sin cambio de SPIR-V) y las demas
+// escenas siguen igual. Lo que el juego haga antes se queda el suyo (WarmPipelines).
+void PipelineCache::WarmBoot(uint64_t compute_video) {
+	if (!EsperasRender::WarmArranqueOn()) {
+		EsperasRender::g_arranque_estado.store(3, std::memory_order_relaxed);
+		return;
+	}
+	auto& programs = *m_program_cache;
+	if (!SceneTags::Knows(SceneTags::Boot) || programs.warm_records.empty()) {
+		EsperasRender::g_arranque_estado.store(2, std::memory_order_relaxed);
+		PipelineCacheLog("[esperas-render] arranque: nada apuntado aun (se apunta en esta sesion; desde la siguiente se "
+		                 "calienta antes del titulo)");
+		return;
+	}
+	const auto begin = std::chrono::steady_clock::now();
+	auto       only  = SceneTags::Recipes(SceneTags::Boot);
+	std::vector<uint8_t>         needed(programs.warm_records.size(), 0);
+	std::unordered_set<uint64_t> present;
+	for (const auto& words: programs.warm_recipes) {
+		const auto key = LocalShaderWarmup::RecipeKey(words);
+		if (!only.contains(key)) continue;
+		LocalShaderWarmup::PipelineRecord recipe;
+		LocalShaderWarmup::Reader         reader {words};
+		if (!LocalShaderWarmup::VisitPipeline(reader, recipe)) continue;
+		present.insert(key);
+		for (const auto index: {recipe.vertex, recipe.pixel, recipe.compute})
+			if (index < needed.size()) needed[index] = 1;
+	}
+	EsperasRender::g_arranque_recetas.store(present.size(), std::memory_order_relaxed);
+	if (present.empty()) {
+		EsperasRender::g_arranque_estado.store(2, std::memory_order_relaxed);
+		PipelineCacheLog("[esperas-render] arranque: {} recetas apuntadas, ninguna en la grabacion", only.size());
+		return;
+	}
+	size_t before = 0;
+	{
+		Common::LockGuard lock(m_mutex);
+		before = m_compute_pipelines.size() + m_graphics_pipelines.size();
+	}
+	programs.TranslateWarmup(m_mutex, true, m_warmup_stop, &needed);
+	if (!m_warmup_stop.load(std::memory_order_relaxed)) WarmPipelines(compute_video, true, &present);
+	size_t made = 0;
+	{
+		Common::LockGuard lock(m_mutex);
+		made = m_compute_pipelines.size() + m_graphics_pipelines.size() - std::min(before, m_compute_pipelines.size() + m_graphics_pipelines.size());
+	}
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count();
+	EsperasRender::g_arranque_hechos.store(made, std::memory_order_relaxed);
+	EsperasRender::g_arranque_ms.store(static_cast<uint64_t>(ms), std::memory_order_relaxed);
+	EsperasRender::g_arranque_estado.store(1, std::memory_order_relaxed);
+	PipelineCacheLog("[esperas-render] arranque: {} pipelines del titulo/menus/primera carga hechos antes del titulo ({} recetas "
+	                 "apuntadas, {} en la grabacion) en {} ms; el render ya no los espera dispatch a dispatch",
+	                 made, only.size(), present.size(), ms);
 }
 
 void PipelineCache::WarmScene(uint32_t scene, uint64_t compute_video, bool in_memory, bool missing_seeds) {
