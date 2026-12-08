@@ -550,6 +550,7 @@ enum Cuenta : uint32_t {
 		CVs2Control,   // instancias de control para validar el VS2 (cascada ya validada)
 		CVs2Grande,    // (sombras17) VS2 con un flujo de > 16 MiB que no se pudo acotar a sus indices (args ilegibles, > 16 MiB aun)
 		CVaciando,     // (sombras17) instancias dibujadas por el emulador mientras se vacia la cache de mallas / texturas
+		CVs2Recopia,   // (sombras19) recopias GPU->GPU pedidas para indices / flujos VS2 escritos por la GPU
 	Cuentas
 };
 inline std::atomic<uint64_t> g_c[4][Cuentas] {};

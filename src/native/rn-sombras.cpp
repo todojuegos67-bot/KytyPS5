@@ -1514,6 +1514,33 @@ void Culpable(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& 
 	std::fflush(stdout);
 }
 
+// (sombras19) Volcado de los primeros draws VS2 de las listas de control (6 por cascada y partida): para saber, si una
+// comparacion sale distinta, que llevaba (programa, indirecto y args de la CPU, IB y flujos: de la CPU o recopiados de la GPU).
+void Vs2Volcado(uint32_t c, const Dibujo& dr, const RnVs2::Desc& vd, const MallaGpu& ib, const MallaGpu* rf, uint32_t nrf) {
+	static std::atomic<uint32_t> n[4] {};
+	if (c >= 4 || n[c].fetch_add(1, std::memory_order_relaxed) >= 6u) return;
+	uint32_t args[5] {};
+	const bool args_ok = dr.ind != 0 && RenderNativo::Lee(dr.args_addr, args, sizeof(args));
+	char flujos[640];
+	int  w = 0;
+	for (uint32_t f = 0; f < vd.nv && w < static_cast<int>(sizeof(flujos)) - 120; ++f) {
+		const uint64_t b = RnVs2::FlujoBase(vd, f);
+		bool gpu = false;
+		for (uint32_t j = 0; j < nrf; ++j) gpu = gpu || rf[j].va == b;
+		w += std::snprintf(flujos + w, sizeof(flujos) - static_cast<size_t>(w), " [%u] base 0x%llx stride %u reg %u w3 0x%08x%s%s%s", f,
+		                   static_cast<unsigned long long>(b), RnVs2::FlujoStride(vd, f), vd.vsh[f][2], vd.vsh[f][3], vd.vol[f] ? " camara" : "",
+		                   vd.grande[f] ? " grande" : "", gpu ? " GPU" : "");
+	}
+	std::printf("[rn-sombras-vs2-volcado] cascada %u: VS2 %016llx, %s, IB 0x%llx %s inicio %u cuenta %u (IB entero %u) %s, args CPU %s %u %u %u %d %u, "
+	            "s10 %u | flujos:%s | UBO[0..7] %08x %08x %08x %08x %08x %08x %08x %08x\n",
+	            c, static_cast<unsigned long long>(vd.prog < RnVs2::ProgsN ? RnVs2::kProgs[vd.prog].fnv : 0), dr.ind != 0 ? "INDIRECTO" : "directo",
+	            static_cast<unsigned long long>(dr.ibase), dr.index32 != 0 ? "32" : "16", dr.istart, dr.icount, dr.isize,
+	            ib.bytes != 0 ? "de la GPU" : "de la CPU", args_ok ? "" : "(ilegibles)", args[0], args[1], args[2], static_cast<int32_t>(args[3]), args[4],
+	            vd.prog < RnVs2::ProgsN ? vd.ubo[RnVs2::kProgs[vd.prog].ubo_s10] : 0u, flujos, vd.ubo[0], vd.ubo[1], vd.ubo[2], vd.ubo[3],
+	            vd.ubo[4], vd.ubo[5], vd.ubo[6], vd.ubo[7]);
+	std::fflush(stdout);
+}
+
 // Al cerrarse el ambito: graba la lista (este hilo, su pool) y la asocia a su punto de fin (=1) o a su tramo (=2).
 void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const uint32_t* tras_raro) {
 	if (cap >= RenderNativo::MaxCaps) return;
@@ -1592,14 +1619,14 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 				for (uint32_t k = 0; k < 4; ++k)
 					std::printf("[rn-sombras-vs2] cascada %u: VS2 %s%s (comparaciones de control con VS2: buenas %llu, malas %llu; racha buena %u, mala %u) | "
 					            "descritos %llu, dejados al emulador %llu, grabados %llu, en tramos sustituidos %llu | sin malla %llu, sin textura %llu, "
-					            "indices negativos (descompresion) %llu, flujo grande sin acotar %llu | instancias de control del VS2 %llu (tope 64 desde "
-					            "el ultimo reintento: %llu)\n",
+					            "indices negativos (descompresion) %llu, flujo grande sin acotar %llu, recopias GPU->GPU %llu | instancias de control del "
+					            "VS2 %llu (tope 64 desde el ultimo reintento: %llu)\n",
 					            k, g_vs2_veto[k].load() ? "VETADO (lo dibuja el emulador)" : g_vs2_proven[k].load() ? "VALIDADO" : "sin validar",
 					            g_vs2_veto[k].load() ? (g_vs2_veto_por[k].load() == 1u ? " por comparaciones malas" : " por no validarse") : "",
 					            w(g_vs2_cmp_ok[k].load()), w(g_vs2_cmp_mal[k].load()), g_vs2_ok_run[k].load(),
 					            g_vs2_mal_run[k].load(), w(g_c[k][CVs2Vistos].load()), w(g_c[k][CVs2Fuera].load()), w(g_c[k][CVs2Grabados].load()),
 					            w(g_c[k][CVs2Sus].load()), w(g_c[k][CVs2SinMalla].load()), w(g_c[k][CVs2SinTex].load()), w(g_c[k][CVs2Neg].load()),
-					            w(g_c[k][CVs2Grande].load()), w(g_c[k][CVs2Control].load()),
+					            w(g_c[k][CVs2Grande].load()), w(g_c[k][CVs2Recopia].load()), w(g_c[k][CVs2Control].load()),
 					            w(g_c[k][CVs2Control].load() - g_vs2_control_base[k].load()));
 				std::printf("[rn-sombras-vaciado] cache de mallas + tabla de texturas: vaciados %llu (cambio de mundo %llu, llenas %llu; %llu ms en "
 				            "total)%s | sin sitio: mallas %llu, texturas %llu | instancias dibujadas por el emulador mientras se vaciaba: c0 %llu c1 %llu "
@@ -1831,6 +1858,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		uint64_t     v2_vista[RnVs2::MaxT] {}, v2_mu[RnVs2::MaxT] {};
 		int32_t      v2_ti[RnVs2::MaxT] {-1, -1, -1, -1};
 		VkPipeline   v2_pipe = VK_NULL_HANDLE;
+		int32_t      v2_rf0 = -1, v2_rfn = 0; // (sombras19: sus recopias GPU->GPU -indices y flujos de la GPU- en `refresco`)
 	};
 	// (12-03, log 20261203-193606-127: sin_malla 43570, listas grabadas 0) MALLA-NATIVA solo tiene VkBuffer de los bloques
 	// que el hilo de render ya envolvio (y nada si esta apagada). Lo que no tenga: los indices del draw y SOLO los vertices
@@ -1991,6 +2019,13 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			uint32_t               mi_gen = 0;
 			const Mallas::Entrada* mi     = ki.vbytes != 0 ? Mallas::Buscar(ki, pedida, &mi_gen) : nullptr;
 			if (mi == nullptr) falta = true;
+			// (sombras19, log 20261208-211203-913: VS2 comparado por fin y DISTINTO -c3 "iguales 1048066 de 1048576, nativo mas
+			// cerca 490 px", A-B 9,8e-5 en el primero; c2 51 px-: geometria casi igual pero corrida) Los indices / flujos que
+			// escribio la GPU ("regiones escritas por la GPU" 10 en c3) se copiaban UNA vez (sombras18) y la GPU los reescribe
+			// (vegetacion con viento): como las mallas dinamicas de siempre (MALLAS_GPU=2), se vuelven a copiar GPU->GPU en el
+			// punto de la lista, con los datos que la GPU acaba de escribir, antes de ejecutarla. Sin recopia (=1): no van.
+			MallaGpu v2rf[1 + RnVs2::MaxV];
+			uint32_t n_v2rf = 0;
 			for (uint32_t f = 0; f < vd.nv && !falta; ++f) {
 				const uint32_t rec = RnVs2::FlujoUbo(vd, f);
 				if (vd.vol[f] != 0) {
@@ -2053,15 +2088,29 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 					break;
 				}
 				const uint64_t mf_vo = mf->vo;
+				const MallaGpu mf_rf {static_cast<uint32_t>(mf - Mallas::g_e), mf->gpu_va, mf->gpu_bytes, mf->gpu_dst};
 				if (!Mallas::Sigue(mf, mf_gen)) { // (sombras18)
 					falta = true;
 					break;
+				}
+				if (mf_rf.bytes != 0) { // (sombras19: flujo copiado de la GPU: se recopia en el punto de la lista, ver abajo)
+					if (!MallasGpuRefresco() || n_v2rf >= std::size(v2rf)) {
+						falta = true;
+						break;
+					}
+					v2rf[n_v2rf++] = mf_rf;
 				}
 				// (sombras17: con rango, corrido -min x stride; el shader suma indice x stride en 32 bits: mod 2^32 da lo mismo)
 				vd.ubo[rec + 0] = static_cast<uint32_t>(mf_vo - uint64_t {lo_rec} * RnVs2::FlujoStride(vd, f));
 			}
 			const uint64_t mi_vo = mi != nullptr ? mi->vo : 0u;
+			const MallaGpu mi_rf = mi != nullptr ? MallaGpu {static_cast<uint32_t>(mi - Mallas::g_e), mi->gpu_va, mi->gpu_bytes, mi->gpu_dst}
+			                                     : MallaGpu {0, 0, 0, 0};
 			if (!falta && !Mallas::Sigue(mi, mi_gen)) falta = true; // (sombras18: el IB re-preparado mientras se leia)
+			if (!falta && mi_rf.bytes != 0) { // (sombras19: indices copiados de la GPU: recopia en el punto)
+				if (!MallasGpuRefresco()) falta = true;
+				else v2rf[n_v2rf++] = mi_rf;
+			}
 			if (falta) {
 				enl[k] = {};
 				if (pedida) Suma(c, CSubidas);
@@ -2079,6 +2128,13 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 				tex_usadas[enl[k].ti_n >> 6] |= 1ull << (enl[k].ti_n & 63);
 				tex_usadas[enl[k].ti_a >> 6] |= 1ull << (enl[k].ti_a & 63);
 			}
+			if (n_v2rf != 0) {
+				enl[k].v2_rf0 = static_cast<int32_t>(refresco.size());
+				enl[k].v2_rfn = static_cast<int32_t>(n_v2rf);
+				refresco.insert(refresco.end(), v2rf, v2rf + n_v2rf);
+				Suma(c, CVs2Recopia, n_v2rf);
+			}
+			if (e.vs2_control) Vs2Volcado(c, dr, vd, mi_rf, v2rf, n_v2rf); // (sombras19: las primeras listas de control, al log)
 			enl[k].vb = enl[k].ib = Mallas::g_buf;
 			enl[k].vo = 0, enl[k].io = mi_vo;
 			enl[k].first = dr.ind != 0 ? dr.istart : 0u; // (directo: el IB copiado empieza en su primer indice; vertice base 0)
@@ -2437,6 +2493,10 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		if (enl[k].rf >= 0 && MallasGpuRefresco() &&
 		    std::none_of(rf_run.begin(), rf_run.end(), [&](const MallaGpu& x) { return x.entrada == refresco[size_t(enl[k].rf)].entrada; }))
 			rf_run.push_back(refresco[size_t(enl[k].rf)]);
+		for (int32_t j = 0; j < enl[k].v2_rfn; ++j) { // (sombras19: VS2, sus indices / flujos de la GPU)
+			const MallaGpu& x = refresco[size_t(enl[k].v2_rf0 + j)];
+			if (std::none_of(rf_run.begin(), rf_run.end(), [&](const MallaGpu& y) { return y.entrada == x.entrada; })) rf_run.push_back(x);
+		}
 		if (enl[k].rango_args >= 0 && std::find(rangos_run.begin(), rangos_run.end(), enl[k].rango_args) == rangos_run.end())
 			rangos_run.push_back(enl[k].rango_args);
 		if (dr.vs == 2) {
