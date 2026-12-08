@@ -196,6 +196,8 @@ struct State {
 	bool                 place = false;
 	std::vector<uint8_t> flags, flags2; // flag object 0..0x1550 and 0x2b1c..0x3b1c (both loaded from the save)
 	int32_t              souls = -1, form = -1, items = -1; // pgd +0x80, +0x94 (0 body), inventory count pgd+0x130+0x128
+	int32_t              level = -1; // (br-banderas-logicas) soul level pgd+0x90 (ds-menu stats1)
+	int                  area  = 0;  // (br-banderas-logicas) the world whose flags are in the windows: byte bits+0x3cd3 (1..8)
 	uint8_t              tend[0x40] {}; // *(GDM+0x48) +0x10..+0x50: character (BW, LR) + 7 worlds (BW, LR)
 	uint8_t              blood[0x24] {}; // *(GDM+0x38): bloodstain (map, position, angle, souls)
 	int                  nodead = -1;    // the player's own "no dead" bit (ChrIns byte +0x580 & 0x10) before the rush
@@ -226,6 +228,9 @@ bool ReadState(State* st) {
 	         Gr(blood, st->blood, sizeof(st->blood));
 	st->map   = MapUid();
 	st->place = Loader::DemonsSoulsWarp::PlayerPlace(st->xyz, &st->yaw);
+	if (!Gr(pgd + 0x90, &st->level, 4)) st->level = -1;
+	uint8_t area = 0; // (br-banderas-logicas) +0x3cd0 = map uid of the windows (-1 right after a save load: no window)
+	st->area = Gr(bits + 0x3cd3, &area, 1) && area >= 1 && area <= 8 ? area : 0;
 	uint8_t cb = 0;
 	if (const uint64_t chr = PlayerChr(); chr != 0 && Gr(chr + 0x580, &cb, 1)) st->nodead = cb & 0x10;
 	return st->ok && st->map != 0;
@@ -234,6 +239,111 @@ int DiffBits(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
 	int d = 0;
 	for (size_t i = 0; i < std::min(a.size(), b.size()); i++) d += std::popcount(static_cast<uint8_t>(a[i] ^ b[i]));
 	return d;
+}
+// (br-banderas-logicas 12-08) The event flags as the game MEANS them, not where it keeps them. GHIDRA (eboot 01.007.000):
+//  - SetEventFlag FUN_002a7460(bits, block, flag < 0xc80): block == byte bits+0x3cd3 (top byte of the map uid at +0x3cd0,
+//    i.e. the WORLD 1..8: 1 Nexo, 2 Boletaria...) -> bits[flag >> 3] (window 1, bytes 0..399), otherwise the world's own copy
+//    bits + 0x8d0 + 400 * (block - 1) + (flag >> 3).
+//  - FUN_002a7230 (map change, called by FUN_001f7960 @0x1f79b6 before FUN_002a7950 stores the new uid at +0x3cd0): if
+//    +0x3cd0 != -1 the windows go back to the old world's copies (bytes 0..399 -> 0x8d0 + 400 * (w - 1), and bytes
+//    0x400..0x5ff -> 0x2b1c + 0x200 * (w - 1): a SECOND window of 0x200 B), both windows are cleared and the new world's
+//    copies are loaded into them.
+//  - save FUN_002a7980: flushes the windows into the current world's copies before writing (so the save's copies are exact);
+//    load FUN_002a7ad0: bytes 0..0x8cf, the 8 copies (0xc80), the 8 second copies (0x1000), and +0x3ccc/+0x3cd0 = 0/-1 (so
+//    the loadLevel after cp11_gameLoad does NOT flush the old window: every world comes from the save).
+// So comparing raw bytes between "in Boletaria" (entry) and "in the Nexus" (after the way back) compares Boletaria's
+// windows with the Nexus' windows (log 20261208-081312: 158 bits, 59 in window 1 and most of the 99 others in window 2,
+// bytes 0x400..0x5ff, which the old check took for global progress): the way back was refused every time and the game was
+// closed. Here every world's flags are taken from its window if it is the loaded world, from its copies otherwise; the
+// global flags are bytes 400..0x3ff and 0x600..0x8cf (bosses 4096+, 4000/4047 death, 16700, NPC, doors...).
+constexpr size_t kWin1 = 400, kWin2 = 0x200, kWin2At = 0x400, kCopy1 = 0x8d0;
+bool   GlobalByte(size_t i) { return (i >= kWin1 && i < kWin2At) || (i >= kWin2At + kWin2 && i < kCopy1); }
+uint8_t LogicalW1(const State& s, int w, size_t j) { return w == s.area ? s.flags[j] : s.flags[kCopy1 + kWin1 * (w - 1) + j]; }
+uint8_t LogicalW2(const State& s, int w, size_t j) { return w == s.area ? s.flags[kWin2At + j] : s.flags2[kWin2 * (w - 1) + j]; }
+struct FlagDiff {
+	int      world = 0;  // 0 global, else 1..8
+	int      win   = 0;  // 0 global, 1 first window (flags 0..3199 of the world), 2 second window (bytes 0x400..0x5ff)
+	uint32_t byte  = 0;  // global: byte of bits; win 1/2: byte inside the window
+	uint8_t  mask  = 0;  // bits that differ
+	uint8_t  want  = 0;  // their values at entry
+	uint32_t Flag(int k) const { return (win == 2 ? kWin2At + byte : byte) * 8u + static_cast<uint32_t>(k); }
+};
+// Both states need their world (1..8); false: not comparable (the caller keeps the raw check).
+bool LogicalDiffs(const State& e, const State& n, std::vector<FlagDiff>* out) {
+	out->clear();
+	if (e.area < 1 || e.area > 8 || n.area < 1 || n.area > 8 || e.flags.size() < kFlagMain || n.flags.size() < kFlagMain ||
+	    e.flags2.size() < 8 * kWin2 || n.flags2.size() < 8 * kWin2)
+		return false;
+	for (size_t i = 0; i < kCopy1; i++)
+		if (GlobalByte(i) && e.flags[i] != n.flags[i]) out->push_back({0, 0, static_cast<uint32_t>(i), static_cast<uint8_t>(e.flags[i] ^ n.flags[i]), e.flags[i]});
+	for (int w = 1; w <= 8; w++) {
+		for (size_t j = 0; j < kWin1; j++) {
+			const uint8_t a = LogicalW1(e, w, j), b = LogicalW1(n, w, j);
+			if (a != b) out->push_back({w, 1, static_cast<uint32_t>(j), static_cast<uint8_t>(a ^ b), a});
+		}
+		for (size_t j = 0; j < kWin2; j++) {
+			const uint8_t a = LogicalW2(e, w, j), b = LogicalW2(n, w, j);
+			if (a != b) out->push_back({w, 2, static_cast<uint32_t>(j), static_cast<uint8_t>(a ^ b), a});
+		}
+	}
+	for (auto& d: *out) d.want &= d.mask;
+	return true;
+}
+int FlagDiffBits(const std::vector<FlagDiff>& v) {
+	int n = 0;
+	for (const auto& d: v) n += std::popcount(d.mask);
+	return n;
+}
+std::string ListDiffs(const std::vector<FlagDiff>& v, int max_n) {
+	std::string out;
+	int         n = 0;
+	for (const auto& d: v)
+		for (int k = 0; k < 8; k++)
+			if ((d.mask >> k) & 1) {
+				if (n++ >= max_n) continue;
+				out += d.world == 0 ? " " : " m" + std::to_string(d.world) + (d.win == 2 ? "b:" : ":");
+				out += std::to_string(d.Flag(k)) + ":" + std::to_string((d.want >> k) & 1) + "->" + std::to_string(((d.want >> k) & 1) ^ 1); // entrada->ahora
+			}
+	return n > max_n ? out + " ... (" + std::to_string(n) + ")" : out;
+}
+// The flags of entry put back where the game keeps them NOW (game thread): world w's copy, and also its window if w is
+// the loaded world (as ApplyLocal). Returns the bits written, -1 failed.
+int RestoreFlags(const std::vector<FlagDiff>& v) {
+	using namespace std::chrono_literals;
+	if (v.empty()) return 0;
+	struct Out {
+		std::atomic<int> done {0};
+		int              n = 0;
+	};
+	auto out = std::make_shared<Out>();
+	if (!Inv::Post([out, v] {
+		    const uint64_t bits = Rd64(RandoTrofeos::kFlagsPtr);
+		    uint8_t        cur  = 0;
+		    if (bits < 0x10000 || !Gr(bits + 0x3cd3, &cur, 1)) {
+			    out->done = -1;
+			    return;
+		    }
+		    const auto put = [](uint64_t a, uint8_t mask, uint8_t want) {
+			    auto* p = reinterpret_cast<volatile uint8_t*>(a);
+			    *p      = static_cast<uint8_t>((*p & ~mask) | want);
+		    };
+		    for (const auto& d: v) {
+			    if (d.world == 0) {
+				    put(bits + d.byte, d.mask, d.want);
+			    } else if (d.win == 1) {
+				    put(bits + kCopy1 + kWin1 * (d.world - 1u) + d.byte, d.mask, d.want);
+				    if (d.world == cur) put(bits + d.byte, d.mask, d.want);
+			    } else {
+				    put(bits + 0x2b1c + kWin2 * (d.world - 1u) + d.byte, d.mask, d.want);
+				    if (d.world == cur) put(bits + kWin2At + d.byte, d.mask, d.want);
+			    }
+			    out->n += std::popcount(d.mask);
+		    }
+		    out->done = 1;
+	    }))
+		return -1;
+	for (int i = 0; i < 100 && out->done.load() == 0; i++) std::this_thread::sleep_for(20ms);
+	return out->done.load() == 1 ? out->n : -1;
 }
 // The character's own "no dead" bit (FUN_00325890: HP kept at 1), set on the game thread (a level load clears it).
 void PostNoDead() {
@@ -1940,8 +2050,8 @@ void Enter(int boss) { // boss: -1 the sandbox only (=1) or all defeated in orde
 			}
 			ReadState(&st); // (again, right after the game's save: the state the way back must give)
 			g_entry = st;
-			std::printf("[bossrush] entrada: mapa 0x%08x, lugar %s %.2f %.2f %.2f giro %.2f, almas %d, forma %d, objetos %d\n", st.map,
-			            st.place ? "leido" : "NO leido", st.xyz[0], st.xyz[1], st.xyz[2], st.yaw, st.souls, st.form, st.items);
+			std::printf("[bossrush] entrada: mapa 0x%08x, lugar %s %.2f %.2f %.2f giro %.2f, almas %d, forma %d, objetos %d, nivel %d, mundo de las banderas %d\n", st.map,
+			            st.place ? "leido" : "NO leido", st.xyz[0], st.xyz[1], st.xyz[2], st.yaw, st.souls, st.form, st.items, st.level, st.area);
 			std::fflush(stdout);
 		}
 		// The game idle for 0.8 s (no slot mounted, no save file open), then the copy (Begin refuses a torn one).
@@ -2296,9 +2406,9 @@ void ReturnWorker(std::string why) {
 	const bool   same_b   = std::memcmp(e.blood, now.blood, sizeof(e.blood)) == 0;
 	const float  dx = now.xyz[0] - e.xyz[0], dy = now.xyz[1] - e.xyz[1], dz = now.xyz[2] - e.xyz[2];
 	const float  dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-	std::printf("[bossrush] comprobacion: mapa 0x%08x/0x%08x, banderas distintas %d (jefes %d, zona 0x2b1c: %d), almas %d/%d, forma %d/%d, "
+	std::printf("[bossrush] comprobacion: mapa 0x%08x/0x%08x, banderas distintas %d (jefes %d, zona 0x2b1c: %d), almas %d/%d, forma %d/%d, nivel %d/%d, "
 	            "objetos %d/%d, tendencias %s, mancha de sangre %s, lugar a %.2f m\n",
-	            now.map, e.map, d_flags, d_boss, d_flags2, now.souls, e.souls, now.form, e.form, now.items, e.items, same_t ? "iguales" : "DISTINTAS",
+	            now.map, e.map, d_flags, d_boss, d_flags2, now.souls, e.souls, now.form, e.form, now.level, e.level, now.items, e.items, same_t ? "iguales" : "DISTINTAS",
 	            same_b ? "igual" : "DISTINTA", e.place && now.place ? dist : -1.0f);
 	std::fflush(stdout);
 	if (d_flags != 0 || d_flags2 != 0) { // (brsync) which ones (bit number = event flag below 0x8d0 * 8; zona: from 0x2b1c)
@@ -2321,26 +2431,81 @@ void ReturnWorker(std::string why) {
 		std::fflush(stdout);
 		if (now.map != kNexusUid) return fail("la vuelta al Nexo cargo otro mapa");
 	} else if (now.map != e.map) return fail("otro mapa");
-	// (br-nexo-banderas) Ghidra FUN_002a7460 (SetEventFlag, flag < 0xc80, block 1..8): if block == byte bits+0x3cd3 (the
-	// loaded block) the bit is bits[flag >> 3], else bits + 0x8d0 + 400 * (block - 1) + (flag >> 3). So bytes 0..399
-	// (flags 0..0xc7f) are a WINDOW of the loaded map's block (they change with the map; its own copy is the per-block
-	// area), and bytes 400..0x8cf (global progress: bosses 4096+, NPC, doors...) + the 8 block copies are the game's.
-	// Going to the Nexus (another map) the window holds the Nexus block: only the rest is compared.
-	int d_cmp = d_flags;
-	if (nexo) {
-		constexpr size_t kWin = 400; // flags 0..0xc7f
-		int              d_win = 0;
-		for (size_t i = 0; i < std::min<size_t>(kWin, std::min(e.flags.size(), now.flags.size())); i++)
-			d_win += std::popcount(static_cast<uint8_t>(e.flags[i] ^ now.flags[i]));
-		d_cmp = d_flags - d_win;
-		std::printf("[bossrush] comprobacion Nexo: se IGNORAN %d bandera(s) del mapa cargado (eventos 0..0xc7f, bytes 0..399: ventana del bloque actual, "
-		            "bloque 0x3cd3); se COMPRUEBAN las de la partida (bytes 400..0x%zx: globales + copias de los 8 bloques + zona 0x2b1c): %d distinta(s) "
-		            "+ %d zona, jefes %d; mapa y lugar: destino el Nexo (no se compara con la entrada)\n",
-		            d_win, now.flags.size() - 1, d_cmp, d_flags2, d_boss);
+	// (br-banderas-logicas 12-08) Compared as the game means them (LogicalDiffs, above): world by world (window if loaded,
+	// copy otherwise) + the global bytes. Then, by who may change them after cp11_gameLoad (every flag comes from the save
+	// made at entry, FUN_002a7ad0):
+	//  - the world just loaded (the Nexus, or the place of entry): its own arrival events (InGameStart, NPC, the Nexus'
+	//    scripts) run on the fresh load: the game's, left as they are (logged);
+	//  - the Boss Rush's own flags (bosses' defeat flags, the travel's 4360-style reset, death 4000/4047/16700) and the
+	//    local flags of every OTHER world (the travel's ApplyLocal, the arena's events, a fight in another world): put back
+	//    to the entry values in memory, where the game keeps them now (RestoreFlags), and read again;
+	//  - other global flags: the game's own after the load (arrival in the Nexus): left, logged.
+	// The game is closed (safe path) only for real damage that cannot be put back: a boss' defeat flag still wrong after
+	// putting it back, souls, form (body/soul), soul level or the inventory count different.
+	std::vector<FlagDiff> diffs;
+	if (LogicalDiffs(e, now, &diffs)) {
+		std::vector<FlagDiff> fix, keep_world, keep_global;
+		for (const auto& d: diffs) {
+			if (d.world == 0) {
+				uint8_t rush = 0; // the Boss Rush's own global bits in this byte
+				for (int k = 0; k < 8; k++) {
+					const uint32_t f   = d.byte * 8u + static_cast<uint32_t>(k);
+					bool           own = f == 4000 || f == 4047 || f == 16700;
+					for (const auto& bb: kBosses) own = own || bb.flag == f;
+					if (own) rush |= static_cast<uint8_t>(1u << k);
+				}
+				FlagDiff a = d, o = d;
+				a.mask &= rush, a.want &= rush;
+				o.mask &= static_cast<uint8_t>(~rush), o.want &= static_cast<uint8_t>(~rush);
+				if (a.mask != 0) fix.push_back(a);
+				if (o.mask != 0) keep_global.push_back(o);
+			} else if (d.world == now.area) {
+				keep_world.push_back(d);
+			} else {
+				fix.push_back(d);
+			}
+		}
+		std::printf("[bossrush] comprobacion por mundos (ventana del mundo cargado, copia de los demas; mundo de entrada %d, ahora %d): %d bandera(s) "
+		            "distinta(s): %d del mundo recien cargado (sus propios eventos al llegar: se dejan), %d global(es) del juego tras la carga (se "
+		            "dejan), %d del Boss Rush o de otros mundos (se REPONEN a las de entrada)\n",
+		            e.area, now.area, FlagDiffBits(diffs), FlagDiffBits(keep_world), FlagDiffBits(keep_global), FlagDiffBits(fix));
+		if (!keep_world.empty()) std::printf("[bossrush]   mundo cargado (entrada->ahora):%s\n", ListDiffs(keep_world, 48).c_str());
+		if (!keep_global.empty()) std::printf("[bossrush]   globales (entrada->ahora):%s\n", ListDiffs(keep_global, 64).c_str());
+		if (!fix.empty()) std::printf("[bossrush]   se reponen (entrada->ahora):%s\n", ListDiffs(fix, 64).c_str());
 		std::fflush(stdout);
+		if (!fix.empty()) {
+			const int put = RestoreFlags(fix);
+			State     again;
+			std::vector<FlagDiff> left;
+			int       left_n = -1;
+			if (put >= 0 && ReadState(&again) && LogicalDiffs(e, again, &left)) {
+				left_n = 0;
+				for (const auto& d: left)
+					for (const auto& f: fix)
+						if (d.world == f.world && d.win == f.win && d.byte == f.byte) left_n += std::popcount(static_cast<uint8_t>(d.mask & f.mask));
+				now.flags = again.flags, now.flags2 = again.flags2;
+			}
+			std::printf("[bossrush] banderas repuestas en memoria: %d bit(s) escritos; siguen distintas tras releer: %d\n", put, left_n);
+			std::fflush(stdout);
+		}
+		d_boss = 0;
+		for (const auto& b: kBosses) d_boss += Bit(e.flags, b.flag) != Bit(now.flags, b.flag);
+		if (d_boss != 0) return fail("banderas de jefes derrotados distintas y no se pudieron reponer");
+	} else {
+		// (no world readable: the old raw check) bytes 0..399 are the loaded world's window: left out when going to the Nexus
+		int d_cmp = d_flags;
+		if (nexo) {
+			int d_win = 0;
+			for (size_t i = 0; i < std::min<size_t>(kWin1, std::min(e.flags.size(), now.flags.size())); i++)
+				d_win += std::popcount(static_cast<uint8_t>(e.flags[i] ^ now.flags[i]));
+			d_cmp = d_flags - d_win;
+		}
+		std::printf("[bossrush] comprobacion: mundo no leido (entrada %d, ahora %d): comparacion en bruto, %d distinta(s)\n", e.area, now.area, d_cmp);
+		std::fflush(stdout);
+		if (d_boss != 0 || d_cmp > 16) return fail("banderas de evento distintas");
 	}
-	if (d_boss != 0 || d_cmp > 16) return fail("banderas de evento distintas");
 	if (now.souls != e.souls || now.form != e.form) return fail("almas o forma distintas");
+	if (now.level != e.level || now.items != e.items) return fail("nivel u objetos distintos");
 	// 4. The exact place (the saved one is the place of the game's save at entry): the game's own warp request if > 3 m off.
 	if (!nexo && e.place && now.place && dist > 3.0f) { // (br-nexo: in the Nexus, its own start)
 		const State at = e;
