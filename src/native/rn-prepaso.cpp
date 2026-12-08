@@ -32,6 +32,7 @@ bool              g_ab      = false;
 	int         m  = (v != nullptr && v[0] == '1') ? 1 : 0;
 	g_ab           = ab != nullptr && std::strstr(ab, "KYTY_RN_PREPASO_AB") != nullptr;
 	if (m == 0 && g_ab) m = 1;
+	if (const char* esc = std::getenv("KYTY_ESCENA_NATIVA"); m == 0 && esc != nullptr && esc[0] >= '1' && esc[0] <= '9') m = 1; // (escena nativa fase 0)
 	int esperado = -1;
 	if (g_modo.compare_exchange_strong(esperado, m, std::memory_order_relaxed)) {
 		if (m != 0) {
@@ -206,6 +207,11 @@ bool Activo() {
 	return !g_ab || AbInterruptores::Cached(g_ab_slot, "KYTY_RN_PREPASO_AB") != 0;
 }
 
+// (12-08, ESCENA NATIVA fase 0, KYTY_ESCENA_NATIVA=1) censo de los draws del GBuffer por tipo: 0 DrawIndexOffset (listas
+// 0xab57d0, indices de la CPU), 1 DrawIndexIndirect (XPR 0xab6080: args e indices escritos por la GPU), 2 otros.
+std::atomic<uint64_t> g_esc_kind[3] {};
+std::atomic<uint64_t> g_esc_sin_vs {0};
+
 void OnOpen(uint32_t cap, bool gbuffer, const uint32_t* /*cmd_inicio*/) {
 	if (cap >= RenderNativo::MaxCaps) return;
 	Estado& e = g_est[cap];
@@ -240,7 +246,11 @@ void OnDraw(uint32_t cap, const Shadow& s, const uint32_t* packet, uint32_t len)
 		const Prog pp = ProgDe(Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_PS], s.sh[P::SPI_SHADER_PGM_HI_PS]));
 		if (pp.ok) NotaInv(e.gbuffer ? IGbufferPs : IPrepasoPs, pp.h, pp.dw, kind);
 	}
-	if (e.gbuffer) return;
+	if (e.gbuffer) {
+		g_esc_kind[kind].fetch_add(1, std::memory_order_relaxed); // (escena nativa fase 0: censo del GBuffer)
+		if (!vsp.ok) g_esc_sin_vs.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
 	Dibujo         d {};
 	uint64_t       cam  = 0;
 	uint32_t       slot = Slots;
@@ -500,6 +510,12 @@ void Informe() {
 		std::printf("[rn-prepaso] RELEER al cerrar (acumulado): filas iguales %llu, cambiadas %llu, ilegibles %llu, fundido encendido %llu\n",
 		            static_cast<unsigned long long>(g_releer[0].load()), static_cast<unsigned long long>(g_releer[1].load()),
 		            static_cast<unsigned long long>(g_releer[2].load()), static_cast<unsigned long long>(g_releer[3].load()));
+	if (const uint64_t et = g_esc_kind[0].load() + g_esc_kind[1].load() + g_esc_kind[2].load(); et != 0)
+		std::printf("[escena-nativa] fase 0 (censo, imagen igual) GBuffer draws %llu: offset/listas %.1f%%, XPR indirectos %.1f%%, "
+		            "otros %.1f%%, sin VS legible %llu | sustituidos 0, ms ahorrados 0.00 (la sustitucion llega en la fase 1)\n",
+		            static_cast<unsigned long long>(et), 100.0 * double(g_esc_kind[0].load()) / double(et),
+		            100.0 * double(g_esc_kind[1].load()) / double(et), 100.0 * double(g_esc_kind[2].load()) / double(et),
+		            static_cast<unsigned long long>(g_esc_sin_vs.load()));
 	// Inventario: los programas mas usados, por tipo de draw, y cuantos cubren el 90 % de los draws.
 	for (uint32_t t = 0; t < Invs; ++t) {
 		uint32_t idx[VistosN], n = 0;

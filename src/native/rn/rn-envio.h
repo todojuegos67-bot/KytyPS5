@@ -108,6 +108,7 @@ inline uint64_t          g_anillo_bytes  = 8ull << 20; // KYTY_RN_ENVIO_ANILLO_M
 	int         m  = (v != nullptr && v[0] == '1') ? 1 : 0;
 	g_ab           = ab != nullptr && std::strstr(ab, "KYTY_RN_ENVIO_AB") != nullptr;
 	if (m == 0 && g_ab) m = 1;
+	if (const char* esc = std::getenv("KYTY_ESCENA_NATIVA"); m == 0 && esc != nullptr && esc[0] >= '1' && esc[0] <= '9') m = 1; // (escena nativa fase 0)
 	if (const char* h = std::getenv("KYTY_RN_ENVIO_HILOS"); h != nullptr && *h != '\0')
 		g_hilos_propios = static_cast<uint32_t>(std::clamp(std::strtol(h, nullptr, 10), 0L, 16L));
 	if (const char* a = std::getenv("KYTY_RN_ENVIO_ANILLO_MB"); a != nullptr && *a != '\0')

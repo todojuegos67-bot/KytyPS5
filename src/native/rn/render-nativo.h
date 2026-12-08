@@ -110,8 +110,15 @@ inline void Norm(const char* in, char* out, size_t cap) {
 	int         m    = (v != nullptr && v[0] == '1') ? 1 : 0;
 	g_ab             = ab != nullptr && std::strstr(ab, "KYTY_RENDER_NATIVO_AB") != nullptr;
 	if (m == 0 && g_ab) m = 1;
+	// (12-08, ESCENA NATIVA fase 0) KYTY_ESCENA_NATIVA=1 enciende la lista con la escena principal (GBuffer + DepthPrePass)
+	// ademas de las cascadas, para el censo de rn-prepaso (inventario VS/PS y tipos de draw del GBuffer). Imagen igual.
+	const char* esc        = std::getenv("KYTY_ESCENA_NATIVA");
+	const bool  escena     = esc != nullptr && esc[0] >= '1' && esc[0] <= '9';
+	if (escena) m = 1;
 	if (m != 0) {
-		const char* src = (list != nullptr && list[0] != '\0') ? list : "RenderShadowCascade";
+		const char* src = (list != nullptr && list[0] != '\0') ? list
+		                  : escena                             ? "RenderShadowCascade,DepthPrePass,GBuffer"
+		                                                       : "RenderShadowCascade";
 		char        item[64];
 		size_t      k = 0;
 		for (const char* p = src;; ++p) {
