@@ -94,10 +94,11 @@ enum Motivo : uint32_t {
 	MFila,      // fila de instancia ilegible
 	MTsharp,    // T#/S# ilegibles
 	MGrande,    // (sombras17) flujo de mas de 16 MiB en un VS cuyos flujos no se leen por el indice de vertice (fd43f583)
+	MAddTid,    // (sombras18) V# con ADD_TID o swizzle (MStride queda solo para la base de un flujo sin alinear a 4)
 	MotivosN
 };
-inline constexpr const char* MotivoNombre[MotivosN] = {"ok", "puntero", "dato", "V#", "stride/alineacion", "formato", "tamano (fila)", "fila",
-                                                       "T#/S#", "flujo >16 MiB sin indice de vertice"};
+inline constexpr const char* MotivoNombre[MotivosN] = {"ok", "puntero", "dato", "V#", "base sin alinear", "formato", "tamano (fila)", "fila",
+                                                       "T#/S#", "flujo >16 MiB sin indice de vertice", "ADD_TID/swizzle"};
 // (sombras17, log 20261208-093731-159: "no descritos por: tamano 40736" = TODOS los VS2 de las instancias de control de c2
 // y c3 -descritos 131656 / 194742 menos dejados al emulador 115216 / 170442 = 16440 + 24300-, "con PS nulo 0, con recorte
 // alfa 0": Describir no acepto ni uno -> ni una comparacion de control con VS2, ni una lista; y 1 de cada 8 instancias de
@@ -207,7 +208,10 @@ template <typename Lee>
 			++d.nv;
 			continue;
 		}
-		if (stride == 0 || (w[3] >> 23u & 1u) != 0 || (w[1] >> 31u & 1u) != 0) return motivo = MStride, false; // (stride, ADD_TID, swizzle)
+		// (sombras18, log 20261208-111729-334: "stride/alineacion 92" = TODOS los VS2 descritos de las instancias de control de c2
+		// -53- y 39 de c3) stride 0 es legal: el emulador lee base + indice x 0 + offset con indice < registros (un valor para
+		// todos los vertices); rn_vs2_comun.glsl hace la misma cuenta y la copia es "ext" bytes. Solo ADD_TID / swizzle no.
+		if ((w[3] >> 23u & 1u) != 0 || (w[1] >> 31u & 1u) != 0) return motivo = MAddTid, false; // (ADD_TID, swizzle)
 		if (v.fila != 0) {
 			const uint32_t idx = v.w0 != 0 ? (s10 & 0xffffu) : s10;
 			if (v.bytes > 4u * (MaxUbo - v.ubo)) return motivo = MTamano, false;
@@ -216,7 +220,7 @@ template <typename Lee>
 			} // (fuera del V#: la fila a 0, como el buffer_load del emulador)
 			continue;
 		}
-		if ((base & 3u) != 0) return motivo = MStride, false;
+		if ((base & 3u) != 0) return motivo = MStride, false; // (base sin alinear: probado con wave.py, no da lo mismo -no se copia-)
 		uint32_t ext = stride > v.bytes ? stride : v.bytes; // (lo mas lejos que se lee desde el principio de un registro)
 		if (v.fmt != 0) {
 			const uint32_t f = (w[3] >> 12u) & 0x7fu, fb = FmtBytes(f);

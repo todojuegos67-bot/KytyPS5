@@ -2008,6 +2008,12 @@ void RnsMallasGpu(BufferCache& buffers, vk::CommandBuffer command, uint64_t tick
 	dep.pMemoryBarriers    = &antes;
 	command.pipelineBarrier2(dep);
 	for (const auto& m: v) {
+		if ((m.va >> 63u) != 0) { // (sombras18: MUDANZA dentro del propio bufer de mallas -otro segmento, sin solaparse-)
+			const vk::BufferCopy region {m.va & ~(1ull << 63u), m.dst, m.bytes};
+			command.copyBuffer(vk::Buffer(dst), vk::Buffer(dst), 1, &region);
+			g_rns.mg_pend.emplace_back(m.entrada, tick);
+			continue;
+		}
 		const auto [b, o] = buffers.ObtainBuffer(m.va, m.bytes, false);
 		if (b == nullptr || !b->Handle()) {
 			RnSombras::MallaGpuLista(m.entrada, false);

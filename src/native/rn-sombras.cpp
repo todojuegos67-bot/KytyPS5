@@ -273,13 +273,26 @@ std::atomic<uint64_t>    g_hechos {0}, g_por_mundo {0}, g_por_llena {0}, g_ms_to
 std::atomic<const char*> g_por {nullptr};
 std::atomic<uint64_t>    g_lleno_base {0}, g_tex_llena_base {0}; // (los contadores de "sin sitio" en el ultimo vaciado)
 // (hilo del juego, OnClose) Mientras exista, la cache se puede usar si `ok` (si no, hay un vaciado en marcha).
+// (sombras18) y por epoca (retirada gradual de segmentos: el hilo rn-mallas cambia de epoca y espera a que los de la vieja salgan)
+std::atomic<uint64_t> g_epoca {0};
+std::atomic<int32_t>  g_en_uso_ep[2] {};
 struct Uso {
-	bool ok;
+	bool     ok;
+	uint32_t ep;
 	Uso() {
+		for (;;) {
+			ep = static_cast<uint32_t>(g_epoca.load(std::memory_order_seq_cst) & 1u);
+			g_en_uso_ep[ep].fetch_add(1, std::memory_order_seq_cst);
+			if ((g_epoca.load(std::memory_order_seq_cst) & 1u) == ep) break;
+			g_en_uso_ep[ep].fetch_sub(1, std::memory_order_seq_cst);
+		}
 		g_en_uso.fetch_add(1, std::memory_order_seq_cst);
 		ok = g_pedido.load(std::memory_order_seq_cst) == 0;
 	}
-	~Uso() { g_en_uso.fetch_sub(1, std::memory_order_seq_cst); }
+	~Uso() {
+		g_en_uso.fetch_sub(1, std::memory_order_seq_cst);
+		g_en_uso_ep[ep].fetch_sub(1, std::memory_order_seq_cst);
+	}
 	Uso(const Uso&)            = delete;
 	Uso& operator=(const Uso&) = delete;
 };
@@ -733,6 +746,16 @@ struct Entrada {
 	uint64_t              gpu_va = 0, gpu_bytes = 0, gpu_dst = 0; // (12-07h: malla escrita por la GPU; se escriben antes de estado 4)
 	uint32_t              neg = 0; // (sombras16, crudo 2 de 32 bits: algun indice con el bit 31, v5 negativo en el VS)
 	uint32_t              lo = 0, hi = 0; // (sombras17, crudo 2: el menor y el mayor indice; lo > hi sin indices)
+	std::atomic<uint8_t>  seg {0xff};     // (sombras18) segmento del bufer donde esta su sitio (0xff: sin sitio)
+	uint64_t              sitio = 0, tam = 0; // (sombras18) su sitio entero en el bufer (indices + vertices + UV / crudo)
+	std::atomic<uint32_t> uso {0};        // (sombras18) ultimo fotograma (bits bajos) en que Buscar la devolvio
+	std::atomic<uint32_t> mud {0};        // (sombras18) 1: mudandose (copia GPU->GPU de su sitio a mud_dst en vuelo)
+	uint64_t              mud_dst = 0;
+	uint8_t               mud_seg = 0xff;
+	// (sombras18) cerrojo de secuencia: +2 cada vez que el hilo rn-mallas la (re)prepara; +1 / +1 alrededor de una mudanza
+	// (impar = cambiando sus campos). Quien la uso comprueba al acabar que sigue igual y par (Sigue): una retirada / vuelta a
+	// pedir / mudanza mientras un hilo leia sus campos no se cuela.
+	std::atomic<uint32_t> gen {0};
 };
 constexpr uint32_t   N = 1u << 15u;
 constexpr uint64_t   Bytes = 60ull << 20u; // (12-08: los ultimos 4 MiB del bufer de 64 son el anillo de args indirectos, RnSombras::ArgsOff)
@@ -755,6 +778,62 @@ inline std::atomic<uint64_t>   g_motivos[6] {};
 inline std::atomic<uint64_t>   g_m1[4] {};
 inline std::atomic<uint32_t>   g_m1_muestras {0}; // (no se pueden: 0 otro/tamano, 1 vertices cero/basura, 2 UV, 3 lectura, 4 rango V#, 5 sin sitio)
 inline std::atomic<uint64_t>   g_vs2_gpu {0}, g_vs2_bytes {0}; // (sombras16: copias en crudo de regiones escritas por la GPU -> no; bytes copiados)
+inline std::atomic<uint64_t>   g_vs2_porgpu {0}; // (sombras18: copias en crudo hechas GPU->GPU -regiones escritas por la GPU-)
+
+// (sombras18) EXPULSION GRADUAL sin parar nada. Log 20261208-111729-334: "vaciado n.o 3 (cache de mallas llena)" en pleno
+// juego (2627 mallas / 62,9 MB fuera de golpe, 105 ms con las sombras del emulador y despues todas las mallas pedidas otra
+// vez = tiron). Ahora el bufer de mallas son 4 SEGMENTOS de 15 MiB en anillo: se reserva en el actual; al pasar su mitad
+// empieza a RETIRARSE el siguiente (el mas viejo): las usadas en los ultimos 300 fotogramas se MUDAN al actual (copia
+// GPU->GPU dentro del bufer en el hilo de render; siguen sirviendo desde el sitio viejo hasta que acaba: sin huecos), las
+// demas pasan a estado 5 (si vuelven a hacer falta, Buscar las pide otra vez), y su sitio queda libre cuando (a) ningun OnClose
+// que pudo leerlas sigue dentro (epoca: Vac::Uso) y (b) la GPU acabo todo lo grabado hasta entonces (RnEnvio::TodoHecho) y
+// 4 fotogramas mas. Todo lo hace el hilo rn-mallas preguntando, sin esperar: ni el hilo del juego ni el de render paran. Si
+// el siguiente aun no esta libre cuando hace falta, esa malla falla 100 ms (hueco de un fotograma) y se vuelve a pedir.
+constexpr uint32_t Segs     = 4;
+constexpr uint64_t SegBytes = Bytes / Segs;
+inline uint32_t    g_seg = 0;       // (solo el hilo rn-mallas) segmento donde se reserva
+inline uint64_t    g_seg_off = 0;   // (solo el hilo rn-mallas) bytes usados de g_seg
+inline std::atomic<uint32_t> g_seg_estado[Segs] {}; // 0 libre, 1 en uso, 2 retirandose
+inline uint32_t    g_ret_fase = 0, g_ret_seg = 0; // (solo el hilo rn-mallas) 0 nada; 1 marcando; 2 OnClose de antes; 3 GPU
+inline uint64_t    g_ret_epoca = 0, g_ret_fot = 0, g_ret_t = 0;
+inline std::atomic<uint64_t> g_retiros {0}, g_retiradas {0}, g_repedidas {0}, g_espera_seg {0};
+inline std::atomic<uint64_t> g_mudadas {0}, g_mud_mal {0}; // (sombras18) mallas recientes MUDADAS (copia GPU->GPU) / mudanzas fallidas
+inline std::atomic<int32_t>  g_mud_pend {0};               // mudanzas en vuelo
+constexpr uint32_t           MudBit = 0x80000000u;          // (en MallaGpu::entrada: es una mudanza, no una malla nueva)
+constexpr uint64_t           VaPropia = 1ull << 63u;        // (en MallaGpu::va: el origen es el propio bufer de mallas, desplazamiento)
+constexpr uint32_t           Reciente = 300;               // (fotogramas: usada hace menos -> se muda; si no, se retira)
+[[nodiscard]] inline uint64_t BytesEnUso() { // (aprox.: segmentos ocupados enteros + lo usado del actual)
+	uint64_t n = 0;
+	for (uint32_t s = 0; s < Segs; ++s)
+		if (s != g_seg && g_seg_estado[s].load(std::memory_order_relaxed) != 0u) n += SegBytes;
+	return n + g_seg_off;
+}
+inline void RetirarPedir(uint32_t r) {
+	if (g_ret_fase != 0 || r >= Segs || g_seg_estado[r].load(std::memory_order_relaxed) != 1u) return;
+	g_ret_seg = r;
+	g_seg_estado[r].store(2, std::memory_order_relaxed);
+	g_ret_fase = 1;
+}
+// El sitio de n bytes (alineado a 16) en el segmento actual o el siguiente si esta libre. ~0: demasiado grande; ~1: sin sitio
+// ahora (el siguiente aun se retira).
+inline uint64_t Reservar(uint64_t n, uint8_t& seg) {
+	if (n == 0 || n > SegBytes) return ~0ull;
+	uint64_t a = (g_seg_off + 15u) & ~15ull;
+	if (a + n > SegBytes) {
+		const uint32_t sig = (g_seg + 1u) % Segs;
+		if (g_seg_estado[sig].load(std::memory_order_acquire) != 0u) {
+			RetirarPedir(sig);
+			g_espera_seg.fetch_add(1, std::memory_order_relaxed);
+			return ~1ull;
+		}
+		g_seg = sig, g_seg_off = 0, a = 0;
+	}
+	g_seg_estado[g_seg].store(1, std::memory_order_relaxed);
+	g_seg_off = a + n;
+	if (g_seg_off > SegBytes / 2u) RetirarPedir((g_seg + 1u) % Segs); // (el mas viejo, con tiempo de sobra)
+	seg = static_cast<uint8_t>(g_seg);
+	return uint64_t {g_seg} * SegBytes + a;
+}
 
 [[nodiscard]] inline uint64_t Hash(const Clave& k) {
 	uint64_t h = 0xcbf29ce484222325ull;
@@ -765,14 +844,24 @@ inline std::atomic<uint64_t>   g_vs2_gpu {0}, g_vs2_bytes {0}; // (sombras16: co
 }
 
 inline bool VaciarSiSePuede(); // (sombras17, abajo; solo este hilo)
+inline void RetirarPaso();     // (sombras18, abajo; solo este hilo)
 
 inline void Hilo() {
-	std::vector<uint8_t> crudo;
+	std::vector<uint8_t> crudo, indices;
 	for (;;) {
 		uint32_t i = 0;
 		{
 			std::unique_lock lk(g_mx);
-			g_cv.wait(lk, [] { return !g_cola.empty() || Vac::g_pedido.load(std::memory_order_acquire) != 0; });
+			const auto hay = [] { return !g_cola.empty() || Vac::g_pedido.load(std::memory_order_acquire) != 0; };
+			if (g_ret_fase != 0) {
+				g_cv.wait_for(lk, std::chrono::milliseconds(5), hay);
+				lk.unlock();
+				RetirarPaso(); // (sombras18: sin esperar; se mira otra vez en 5 ms o con la siguiente peticion)
+				lk.lock();
+				if (!hay()) continue;
+			} else {
+				g_cv.wait(lk, hay);
+			}
 			if (Vac::g_pedido.load(std::memory_order_acquire) != 0) {
 				// (sombras17) congelado: no se copia nada nuevo (sitio y copias GPU->GPU que se van a tirar); se vacia en
 				// cuanto se pueda
@@ -785,14 +874,18 @@ inline void Hilo() {
 		}
 		Entrada&     e = g_e[i];
 		const Clave& k = e.k;
+		e.gen.fetch_add(2, std::memory_order_acq_rel); // (sombras18: antes de tocar sus campos)
 		const auto   falla = [&](uint32_t m) {
             e.motivo = m;
             int64_t cuando = 0;
+            const int64_t ahora_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
             if ((m == 1u || m == 3u) && e.intentos < 6u) {
 	            ++e.intentos;
-	            cuando = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() +
-	                     2000 * int64_t {e.intentos};
+	            cuando = ahora_ms + 2000 * int64_t {e.intentos};
+            } else if (m == 5u) {
+	            cuando = ahora_ms + 100; // (sombras18: sin sitio AHORA -el segmento siguiente aun se retira-: otra vez en 100 ms)
             }
+            e.seg = 0xff;
             e.reintento_ms.store(cuando, std::memory_order_relaxed);
             g_motivos[m < 6 ? m : 0].fetch_add(1, std::memory_order_relaxed);
             g_fallos.fetch_add(1, std::memory_order_relaxed);
@@ -802,21 +895,51 @@ inline void Hilo() {
 			// (sombras16, VS2) [vbase, vbase + vbytes) tal cual. Solo de regiones LIMPIAS (escritas por la CPU del juego: una
 			// escrita por la GPU puede estar vieja en el backing -> el VS2 la deja al emulador) y que no sean todo ceros (malla
 			// aun sin cargar: se vuelve a intentar).
-			const uint64_t a = (g_usado + 15u) & ~15ull, n = k.vbytes;
+			const uint64_t n = k.vbytes;
 			if (g_cpu == nullptr || n == 0 || n > RnVs2::MaxFlujo) {
 				falla(0);
 				continue;
 			}
-			if (a + n > Bytes) {
+			uint8_t        seg = 0xff;
+			const uint64_t a   = Reservar(n, seg);
+			if (a == ~0ull) {
+				falla(0);
+				continue;
+			}
+			if (a == ~1ull) {
 				g_lleno.fetch_add(1, std::memory_order_relaxed);
 				falla(5);
 				continue;
 			}
 			if (!Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(k.vbase, g_cpu + a, n)) {
 				g_vs2_gpu.fetch_add(1, std::memory_order_relaxed);
+				// (sombras18, log 20261208-111729-334: "cache de mallas en crudo 0.0 MB copiados", "regiones escritas por la GPU
+				// rechazadas 3", VS2 "sin malla" 234 y 0 comparaciones: los indices / flujos de los VS2 de las listas de control
+				// estan en regiones que escribio la GPU -subidas por DMA/copia de la GPU-: el backing no vale y se rechazaban
+				// para siempre -falla(1), 6 reintentos-. Como las mallas de siempre con MALLAS_GPU: copia GPU->GPU desde la
+				// cache de buferes del emulador en el hilo de render, estado 4 hasta que acaba.) Sin poder leer los indices en
+				// la CPU: rango desconocido (los flujos grandes no van) y, con 32 bits, "puede haber negativos" (el camino de
+				// la camara de fd43f583 no va): lo seguro.
+				if (RnSombras::MallasGpuOn()) {
+					e.seg = seg, e.sitio = a, e.tam = n;
+					e.neg = k.crudo == 2u && k.index32 != 0 ? 1u : 0u;
+					e.lo = 1, e.hi = 0;
+					e.io = e.vo = a, e.uvo = 0, e.voff = 0;
+					e.gpu_va = k.vbase, e.gpu_bytes = n, e.gpu_dst = a;
+					e.estado.store(4, std::memory_order_release);
+					{
+						std::lock_guard lk(RnSombras::g_mg_mx);
+						RnSombras::g_mg_cola.push_back({i, k.vbase, n, a});
+					}
+					RnSombras::g_mg_pedidas.fetch_add(1, std::memory_order_relaxed);
+					g_vs2_porgpu.fetch_add(1, std::memory_order_relaxed);
+					g_vs2_bytes.fetch_add(n, std::memory_order_relaxed);
+					continue;
+				}
 				falla(1);
 				continue;
 			}
+			e.seg = seg, e.sitio = a, e.tam = n;
 			bool cero = true;
 			for (uint64_t j = 0; j + 4u <= n && cero; j += 4u) {
 				uint32_t w;
@@ -848,12 +971,12 @@ inline void Hilo() {
 				}
 				if (lo <= hi) e.lo = lo, e.hi = hi;
 			}
-			g_usado = a + n;
+			g_usado += n;
 			e.io = e.vo = a, e.uvo = 0, e.voff = 0;
 			g_vs2_bytes.fetch_add(n, std::memory_order_relaxed);
 			g_listas.fetch_add(1, std::memory_order_relaxed);
 			if (e.intentos != 0) g_recuperadas.fetch_add(1, std::memory_order_relaxed);
-			g_bytes.store(g_usado, std::memory_order_relaxed);
+			g_bytes.store(BytesEnUso(), std::memory_order_relaxed);
 			e.estado.store(2, std::memory_order_release);
 			continue;
 		}
@@ -863,20 +986,17 @@ inline void Hilo() {
 			falla(0);
 			continue;
 		}
-		const uint64_t a_i = (g_usado + 15u) & ~15ull;
-		if (a_i + ib > Bytes) {
-			g_lleno.fetch_add(1, std::memory_order_relaxed);
-			falla(5);
-			continue;
-		}
-		if (!RenderNativo::Lee(k.ibase + uint64_t {k.istart} * isz, g_cpu + a_i, ib)) {
+		// (sombras18) los indices primero a un bufer propio: el sitio (indices + vertices + UV, contiguo) se reserva cuando
+		// se sabe el total
+		indices.resize(ib);
+		if (!RenderNativo::Lee(k.ibase + uint64_t {k.istart} * isz, indices.data(), ib)) {
 			falla(3);
 			continue;
 		}
 		uint32_t lo = ~0u, hi = 0;
 		for (uint32_t j = 0; j < k.icount; ++j) {
-			const uint32_t v = isz == 4u ? reinterpret_cast<const uint32_t*>(g_cpu + a_i)[j]
-			                             : reinterpret_cast<const uint16_t*>(g_cpu + a_i)[j];
+			const uint32_t v = isz == 4u ? reinterpret_cast<const uint32_t*>(indices.data())[j]
+			                             : reinterpret_cast<const uint16_t*>(indices.data())[j];
 			lo = std::min(lo, v), hi = std::max(hi, v);
 		}
 		if (k.ind != 0 && lo <= hi) lo = 0; // (indirecto: el draw usa vertexOffset de los args, no -lo)
@@ -885,14 +1005,26 @@ inline void Hilo() {
 		// el emulado lee 0). Se copian los vertices del V# entero y el enlace se limita a vbytes (robustez).
 		if (k.ind != 0 && lo <= hi && k.vbytes >= 12u && uint64_t {hi} * 12u + 12u > uint64_t {k.vbytes}) hi = k.vbytes / 12u - 1u;
 		const uint64_t vb  = uint64_t {hi - lo + 1u} * 12u;
-		const uint64_t a_v = (a_i + ib + 15u) & ~15ull;
 		const uint64_t uvb = k.uvbase != 0 ? uint64_t {hi - lo + 1u} * 8u : 0u;
-		const uint64_t a_u = (a_v + vb + 15u) & ~15ull;
-		if (lo > hi || uint64_t {hi} * 12u + 12u > uint64_t {k.vbytes} || vb > (16ull << 20u) || a_u + uvb > Bytes) {
-			if (a_u + uvb > Bytes) g_lleno.fetch_add(1, std::memory_order_relaxed);
-			falla(a_u + uvb > Bytes ? 5u : 4u);
+		if (lo > hi || uint64_t {hi} * 12u + 12u > uint64_t {k.vbytes} || vb > (16ull << 20u)) {
+			falla(4u);
 			continue;
 		}
+		const uint64_t r_v = (ib + 15u) & ~15ull, r_u = (r_v + vb + 15u) & ~15ull; // (relativos al sitio)
+		uint8_t        seg = 0xff;
+		const uint64_t a_i = Reservar(r_u + uvb, seg);
+		if (a_i == ~0ull) {
+			falla(0);
+			continue;
+		}
+		if (a_i == ~1ull) {
+			g_lleno.fetch_add(1, std::memory_order_relaxed);
+			falla(5);
+			continue;
+		}
+		e.seg = seg, e.sitio = a_i, e.tam = r_u + uvb;
+		std::memcpy(g_cpu + a_i, indices.data(), ib);
+		const uint64_t a_v = a_i + r_v, a_u = a_i + r_u;
 		bool v_gpu = false; // (la copia limpia fallo: region marcada como escrita por la GPU)
 		if (!Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(k.vbase + uint64_t {lo} * 12u, g_cpu + a_v, vb)) {
 			v_gpu = true;
@@ -945,7 +1077,7 @@ inline void Hilo() {
 				for (uint32_t j = 0; j < hasta - lo; ++j) UvLeer(k.uvword3, crudo.data() + uint64_t {j} * k.uvstride, out[2 * j], out[2 * j + 1]);
 			}
 		}
-		g_usado = a_u + uvb;
+		g_usado += r_u + uvb;
 		e.io = a_i, e.vo = a_v, e.uvo = a_u, e.voff = -static_cast<int32_t>(lo);
 		if (por_gpu) { // (los vertices los copia el hilo de render GPU->GPU en a_v; estado 4 hasta que acabe)
 			e.gpu_va = k.vbase + uint64_t {lo} * 12u, e.gpu_bytes = vb, e.gpu_dst = a_v;
@@ -959,7 +1091,7 @@ inline void Hilo() {
 		}
 		g_listas.fetch_add(1, std::memory_order_relaxed);
 		if (e.intentos != 0) g_recuperadas.fetch_add(1, std::memory_order_relaxed);
-		g_bytes.store(g_usado, std::memory_order_relaxed);
+		g_bytes.store(BytesEnUso(), std::memory_order_relaxed);
 		e.estado.store(2, std::memory_order_release);
 	}
 }
@@ -975,8 +1107,14 @@ inline bool VaciarSiSePuede() {
 		g_vac_fot = RnEnvio::g_fot.load(std::memory_order_acquire);
 		{ // (copias GPU->GPU de mallas aun sin grabar: no se hacen; esas entradas se borran al vaciar)
 			std::lock_guard lk(RnSombras::g_mg_mx);
-			for (const auto& m: RnSombras::g_mg_cola)
-				if (m.entrada < N) g_e[m.entrada].estado.store(3, std::memory_order_release);
+			for (const auto& m: RnSombras::g_mg_cola) {
+				if ((m.entrada & MudBit) != 0) { // (sombras18: mudanza aun sin grabar: no se hace)
+					const uint32_t j = m.entrada & ~MudBit;
+					if (j < N && g_e[j].mud.exchange(0, std::memory_order_acq_rel) != 0) g_mud_pend.fetch_sub(1, std::memory_order_relaxed);
+				} else if (m.entrada < N) {
+					g_e[m.entrada].estado.store(3, std::memory_order_release);
+				}
+			}
 			RnSombras::g_mg_cola.clear();
 		}
 		g_vac_fase  = 1;
@@ -984,7 +1122,7 @@ inline bool VaciarSiSePuede() {
 	}
 	// (las ya grabadas por el hilo de render acaban en RnsPoll -estado 4 -> 2/3-: que ninguna escriba sobre lo nuevo)
 	uint32_t en_vuelo = 0;
-	for (const auto& e: g_e) en_vuelo += e.estado.load(std::memory_order_acquire) == 4u ? 1u : 0u;
+	for (const auto& e: g_e) en_vuelo += e.estado.load(std::memory_order_acquire) == 4u || e.mud.load(std::memory_order_acquire) != 0 ? 1u : 0u;
 	const uint64_t fot  = RnEnvio::g_fot.load(std::memory_order_acquire);
 	// (una lista abierta y nunca enviada ni descartada -fuga de otro pase- dejaria TodoHecho en false para siempre: pasados
 	// 120 fotogramas y 5 s desde el congelado, lo grabado antes ya no puede estar en la GPU -K = 3 en vuelo-; se sigue)
@@ -1004,7 +1142,10 @@ inline bool VaciarSiSePuede() {
 		if (e.hk.load(std::memory_order_relaxed) != 0) ++mallas;
 		e.estado.store(0, std::memory_order_relaxed);
 		e.k = {};
-		e.io = e.vo = e.uvo = 0, e.voff = 0, e.motivo = 0, e.intentos = 0, e.neg = 0, e.lo = e.hi = 0;
+		e.io = e.vo = e.uvo = 0, e.voff = 0, e.motivo = 0, e.intentos = 0, e.neg = 0, e.lo = e.hi = 0, e.seg = 0xff;
+		e.sitio = e.tam = 0, e.mud_dst = 0, e.mud_seg = 0xff;
+		e.mud.store(0, std::memory_order_relaxed);
+		e.gen.fetch_add(2, std::memory_order_relaxed);
 		e.gpu_va = e.gpu_bytes = e.gpu_dst = 0;
 		e.reintento_ms.store(0, std::memory_order_relaxed);
 		e.hk.store(0, std::memory_order_release);
@@ -1013,8 +1154,10 @@ inline bool VaciarSiSePuede() {
 		std::lock_guard lk(g_mx);
 		g_cola.clear();
 	}
-	const uint64_t usado = g_usado;
+	const uint64_t usado = BytesEnUso();
 	g_usado = 0;
+	g_seg = 0, g_seg_off = 0, g_ret_fase = 0; // (sombras18: el anillo de segmentos, vacio)
+	for (auto& x: g_seg_estado) x.store(0, std::memory_order_relaxed);
 	g_bytes.store(0, std::memory_order_relaxed);
 	for (auto& t: RnSombras::g_tex) {
 		if (t.clave.load(std::memory_order_relaxed) >= 2u) ++texturas;
@@ -1045,6 +1188,69 @@ inline bool VaciarSiSePuede() {
 	return true;
 }
 
+// (sombras18) Un paso de la retirada del segmento g_ret_seg (ver Reservar). Nunca espera: si algo no esta, vuelve luego.
+inline void RetirarPaso() {
+	const uint32_t r = g_ret_seg;
+	if (g_ret_fase == 1) {
+		// Las mallas del segmento: las usadas en los ultimos Reciente fotogramas se MUDAN (sitio nuevo en el segmento actual y
+		// copia GPU->GPU de su sitio viejo en el hilo de render; mientras, siguen sirviendo desde el viejo: ni un hueco); las
+		// demas pasan a "retiradas" (estado 5: si vuelven a hacer falta, Buscar las pide otra vez). Sin sitio para mudarla:
+		// retirada.
+		uint32_t       en_vuelo = 0, n = 0;
+		const uint32_t f        = static_cast<uint32_t>(RnEnvio::g_fot.load(std::memory_order_relaxed));
+		std::vector<MallaGpu> mudar;
+		for (auto& e: g_e) {
+			if (e.seg.load(std::memory_order_acquire) != r) continue;
+			if (e.mud.load(std::memory_order_acquire) != 0) {
+				++en_vuelo;
+				continue;
+			}
+			uint32_t st = e.estado.load(std::memory_order_acquire);
+			if (st == 4u) {
+				++en_vuelo; // (copia GPU->GPU aun en vuelo hacia su sitio: se decide cuando acabe)
+				continue;
+			}
+			if (st != 2u) continue;
+			if (RnSombras::MallasGpuOn() && f - e.uso.load(std::memory_order_relaxed) < Reciente && e.tam != 0) { // (la copia la hace RnsMallasGpu)
+				uint8_t        sg = 0xff;
+				const uint64_t a  = Reservar(e.tam, sg);
+				if (a < (~1ull) && sg != r) {
+					e.mud_dst = a, e.mud_seg = sg;
+					e.mud.store(1, std::memory_order_release);
+					g_mud_pend.fetch_add(1, std::memory_order_relaxed);
+					mudar.push_back({static_cast<uint32_t>(&e - g_e) | MudBit, VaPropia | e.sitio, e.tam, a});
+					++en_vuelo;
+					continue;
+				}
+			}
+			if (e.estado.compare_exchange_strong(st, 5u, std::memory_order_acq_rel)) ++n;
+			else ++en_vuelo;
+		}
+		if (!mudar.empty()) {
+			std::lock_guard lk(RnSombras::g_mg_mx);
+			RnSombras::g_mg_cola.insert(RnSombras::g_mg_cola.end(), mudar.begin(), mudar.end());
+		}
+		g_retiradas.fetch_add(n, std::memory_order_relaxed);
+		if (en_vuelo != 0) return;
+		g_ret_epoca = Vac::g_epoca.fetch_add(1, std::memory_order_seq_cst); // (los OnClose que pudieron verlas: esta epoca)
+		g_ret_fase  = 2;
+	}
+	if (g_ret_fase == 2) { // ningun OnClose de la epoca vieja sigue dentro (pudo leer un sitio del segmento y grabarlo)
+		if (Vac::g_en_uso_ep[g_ret_epoca & 1u].load(std::memory_order_seq_cst) != 0) return;
+		g_ret_fot  = RnEnvio::g_fot.load(std::memory_order_acquire);
+		g_ret_t    = RnEnvio::AhoraNs();
+		g_ret_fase = 3;
+	}
+	if (g_ret_fase == 3) { // la GPU acabo con todo lo grabado hasta entonces (+4 fotogramas por puntos rezagados)
+		const uint64_t fot = RnEnvio::g_fot.load(std::memory_order_acquire), ahora = RnEnvio::AhoraNs();
+		if (fot < g_ret_fot + 4u || ahora - g_ret_t < 50'000'000ull) return;
+		if (!RnEnvio::TodoHecho(g_ret_fot) && !(fot >= g_ret_fot + 120u && ahora - g_ret_t > 5'000'000'000ull)) return;
+		g_seg_estado[r].store(0, std::memory_order_release);
+		g_retiros.fetch_add(1, std::memory_order_relaxed);
+		g_ret_fase = 0;
+	}
+}
+
 inline void Iniciar() {
 	// (el bufer lo crea y publica el hilo de render; el hilo rn-mallas arranca cuando ya existe)
 	if (g_cpu != nullptr) return;
@@ -1059,7 +1265,7 @@ inline void Iniciar() {
 }
 
 // (hilo del juego) La malla de `k` si ya esta en el bufer; si no, la pide. Sin leer memoria del juego.
-[[nodiscard]] inline const Entrada* Buscar(const Clave& k, bool& pedida) {
+[[nodiscard]] inline const Entrada* Buscar(const Clave& k, bool& pedida, uint32_t* gen = nullptr) {
 	pedida = false;
 	Iniciar();
 	if (g_cpu == nullptr || g_buf == VK_NULL_HANDLE) return nullptr; // (sin bufer: ningun draw con handle nulo)
@@ -1086,8 +1292,27 @@ inline void Iniciar() {
 		}
 		if (c != hk) continue;
 		// (misma clave: pedida, lista o imposible; e.k solo vale con estado >= 1)
+		const uint32_t g0 = e.gen.load(std::memory_order_acquire); // (sombras18: antes del estado; ver Sigue)
 		const uint32_t st = e.estado.load(std::memory_order_acquire);
-		if (st == 2 && e.k == k) return &e;
+		if (st == 2 && e.k == k) {
+			if (gen != nullptr) *gen = g0;
+			const auto f = static_cast<uint32_t>(RnEnvio::g_fot.load(std::memory_order_relaxed));
+			if (e.uso.load(std::memory_order_relaxed) != f) const_cast<Entrada&>(e).uso.store(f, std::memory_order_relaxed);
+			return &e;
+		}
+		if (st == 5 && e.k == k) { // (sombras18) retirada (su segmento se libera): se pide otra vez, a un sitio nuevo
+			uint32_t cinco = 5;
+			if (e.estado.compare_exchange_strong(cinco, 1, std::memory_order_acq_rel)) {
+				{
+					std::lock_guard lk(g_mx);
+					g_cola.push_back(static_cast<uint32_t>(&e - g_e));
+				}
+				g_cv.notify_one();
+				g_repedidas.fetch_add(1, std::memory_order_relaxed);
+				pedida = true;
+			}
+			return nullptr;
+		}
 		if (st == 3 && e.k == k) { // (12-07) fallo que puede ser temporal: se vuelve a pedir cuando toca
 			const int64_t r = e.reintento_ms.load(std::memory_order_relaxed);
 			if (r != 0 && std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() >= r) {
@@ -1106,6 +1331,13 @@ inline void Iniciar() {
 		return nullptr;
 	}
 	return nullptr;
+}
+// (sombras18) Tras copiar sus campos: ¿sigue siendo la entrada que devolvio Buscar (lista y sin re-preparar)? Si no, el draw
+// se trata como sin malla (este fotograma lo hace el emulador).
+[[nodiscard]] inline bool Sigue(const Entrada* e, uint32_t gen) {
+	if (e == nullptr) return false;
+	const uint32_t st = e->estado.load(std::memory_order_acquire);
+	return (gen & 1u) == 0 && (st == 2u || st == 5u) && e->gen.load(std::memory_order_acquire) == gen; // (5: retirada despues; su sitio sigue protegido)
 }
 } // namespace Mallas
 
@@ -1140,6 +1372,30 @@ void Vaciar(const char* por, bool mundo) {
 
 // (12-07c, hilo de render) La copia GPU->GPU de los vertices de la entrada termino (ok) o no se pudo (sin bufer).
 void MallaGpuLista(uint32_t entrada, bool ok) {
+	if ((entrada & Mallas::MudBit) != 0) { // (sombras18) una mudanza acabo: la malla pasa a su sitio nuevo (cerrojo de secuencia)
+		const uint32_t i = entrada & ~Mallas::MudBit;
+		if (i >= Mallas::N) return;
+		Mallas::Entrada& e = Mallas::g_e[i];
+		if (e.mud.load(std::memory_order_acquire) == 0) return;
+		if (ok && e.estado.load(std::memory_order_acquire) == 2u) {
+			const uint64_t d = e.mud_dst - e.sitio; // (mod 2^64: los campos son desplazamientos dentro del mismo sitio)
+			e.gen.fetch_add(1, std::memory_order_acq_rel); // (impar: cambiando)
+			e.io += d, e.vo += d;
+			if (e.k.crudo == 0) e.uvo += d;
+			if (e.gpu_bytes != 0) e.gpu_dst += d;
+			e.sitio = e.mud_dst;
+			e.seg.store(e.mud_seg, std::memory_order_relaxed);
+			e.gen.fetch_add(1, std::memory_order_acq_rel); // (par otra vez)
+			Mallas::g_mudadas.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			uint32_t dos = 2; // (no se pudo copiar: retirada; si se vuelve a usar se pide otra vez)
+			(void)e.estado.compare_exchange_strong(dos, 5u, std::memory_order_acq_rel);
+			Mallas::g_mud_mal.fetch_add(1, std::memory_order_relaxed);
+		}
+		e.mud.store(0, std::memory_order_release);
+		Mallas::g_mud_pend.fetch_sub(1, std::memory_order_relaxed);
+		return;
+	}
 	if (entrada >= Mallas::N) return;
 	Mallas::Entrada& e = Mallas::g_e[entrada];
 	if (e.estado.load(std::memory_order_acquire) != 4u) return;
@@ -1347,10 +1603,14 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 					            w(g_c[k][CVs2Control].load() - g_vs2_control_base[k].load()));
 				std::printf("[rn-sombras-vaciado] cache de mallas + tabla de texturas: vaciados %llu (cambio de mundo %llu, llenas %llu; %llu ms en "
 				            "total)%s | sin sitio: mallas %llu, texturas %llu | instancias dibujadas por el emulador mientras se vaciaba: c0 %llu c1 %llu "
-				            "c2 %llu c3 %llu\n",
+				            "c2 %llu c3 %llu | EXPULSION GRADUAL (sombras18): segmentos retirados %llu, mallas mudadas %llu (fallidas %llu), retiradas %llu, vueltas a pedir %llu, "
+				            "esperas por segmento aun no libre %llu, segmento actual %u (%.1f MB), %.1f de %llu MB en uso | VS2 en crudo copiados GPU->GPU %llu\n",
 				            w(Vac::g_hechos.load()), w(Vac::g_por_mundo.load()), w(Vac::g_por_llena.load()), w(Vac::g_ms_total.load()),
 				            Vac::g_pedido.load() != 0 ? " (UNO EN MARCHA)" : "", w(Mallas::g_lleno.load()), w(g_tex_llena.load()),
-				            w(g_c[0][CVaciando].load()), w(g_c[1][CVaciando].load()), w(g_c[2][CVaciando].load()), w(g_c[3][CVaciando].load()));
+				            w(g_c[0][CVaciando].load()), w(g_c[1][CVaciando].load()), w(g_c[2][CVaciando].load()), w(g_c[3][CVaciando].load()),
+				            w(Mallas::g_retiros.load()), w(Mallas::g_mudadas.load()), w(Mallas::g_mud_mal.load()), w(Mallas::g_retiradas.load()), w(Mallas::g_repedidas.load()), w(Mallas::g_espera_seg.load()),
+				            Mallas::g_seg, double(Mallas::g_seg_off) / 1e6, double(Mallas::g_bytes.load()) / 1e6,
+				            static_cast<unsigned long long>(Mallas::Bytes >> 20u), w(Mallas::g_vs2_porgpu.load()));
 			}
 			std::fflush(stdout);
 		}
@@ -1596,7 +1856,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		if (dr.ind != 0) k.istart = 0, k.icount = dr.isize, k.ind = 1; // (12-08 sombras-ind: el IB entero, vertices desde el 0)
 		if (dr.frag != 0) k.uvstride = dr.uvstride, k.uvrecords = dr.uvrecords, k.uvword3 = dr.uvword3;
 		bool                  pedida = false;
-		const Mallas::Entrada* m     = Mallas::Buscar(k, pedida);
+		uint32_t               m_gen = 0;
+		const Mallas::Entrada* m     = Mallas::Buscar(k, pedida, &m_gen);
 		// (12-07j) Draw DINAMICO: los mismos indices (ibase, inicio, cuenta) con otro V# base que la vez anterior (mallas que la
 		// GPU reescribe cada fotograma en un anillo: cada V# nuevo era una clave nueva -> pedida -> "sin_malla" ESE fotograma
 		// -> instancia descartada entera; log 20261207-084427-401: sin_malla c0 193, c1 504, c2 292, c3 317 con "mallas
@@ -1611,7 +1872,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		const uint64_t ca = ((dr.ibase * 0x9E3779B97F4A7C15ull) ^ (uint64_t {dr.istart} << 20u) ^ dr.icount ^ (uint64_t {k.index32} << 63u) ^
 		                     (k.uvbase * 0xC2B2AE3D27D4EB4Full) ^ (uint64_t {k.vbytes} << 40u)) | 1u;
 		Alias&         al = alias[(ca >> 18u) & ((1u << 14u) - 1u)];
-		bool           por_alias = false;
+		bool           por_alias = false, empujado = false;
 		if (m != nullptr && m->gpu_bytes != 0 && MallasGpuRefresco()) {
 			al.entrada.store(static_cast<uint32_t>(m - Mallas::g_e) + 1u, std::memory_order_relaxed);
 			al.clave.store(ca, std::memory_order_release);
@@ -1620,10 +1881,11 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			if (ie != 0 && ie <= Mallas::N) {
 				const Mallas::Entrada& a = Mallas::g_e[ie - 1u];
 				const Mallas::Clave&   ak = a.k;
+				const uint32_t         a_gen = a.gen.load(std::memory_order_acquire);
 				if (a.estado.load(std::memory_order_acquire) == 2u && a.gpu_bytes != 0 && ak.ibase == k.ibase && ak.istart == k.istart &&
 				    ak.icount == k.icount && ak.index32 == k.index32 && ak.vbytes == k.vbytes && ak.uvbase == k.uvbase &&
 				    ak.uvstride == k.uvstride && ak.uvrecords == k.uvrecords && ak.uvword3 == k.uvword3) {
-					m = &a, por_alias = true;
+					m = &a, por_alias = true, m_gen = a_gen;
 				}
 			}
 		}
@@ -1653,7 +1915,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			} else if (v.vbase.exchange(dr.vbase, std::memory_order_relaxed) != dr.vbase && v.dinamica.exchange(1, std::memory_order_relaxed) == 0) {
 				g_rf_dinamicas.fetch_add(1, std::memory_order_relaxed);
 			}
-			if (por_alias || v.dinamica.load(std::memory_order_relaxed) != 0) refresco.push_back({ie, va, m->gpu_bytes, m->gpu_dst});
+			if (por_alias || v.dinamica.load(std::memory_order_relaxed) != 0) refresco.push_back({ie, va, m->gpu_bytes, m->gpu_dst}), empujado = true;
 			if (por_alias) g_alias_usadas.fetch_add(1, std::memory_order_relaxed);
 		}
 		en.vb = en.ib = Mallas::g_buf;
@@ -1663,18 +1925,18 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			en.vsz   = dr.vbytes; // (12-08c: los vertices del V#; fuera, robustez = 0 como el emulado)
 		}
 		if (dr.frag != 0) en.uvb = Mallas::g_buf, en.uvo = m->uvo;
+		if (!Mallas::Sigue(m, m_gen)) { // (sombras18: re-preparada mientras se leia: sin malla este fotograma)
+			if (empujado) refresco.pop_back();
+			en = {};
+			return false;
+		}
 		return true;
 	};
 	// (sombras17) La cache de mallas y la tabla de texturas: llenas -> vaciado (cada 60 s como mucho; en cada cambio de mundo
 	// siempre, agc.cpp). Mientras se vacia, nadie las usa (Vac::Uso): esta instancia la dibuja el emulador, con un punto vacio
 	// para que el hilo de render siga acabando las copias de mallas en vuelo.
-	{
-		const uint64_t ll = Mallas::g_lleno.load(std::memory_order_relaxed), tl = g_tex_llena.load(std::memory_order_relaxed);
-		const bool     m_llena = ll - Vac::g_lleno_base.load(std::memory_order_relaxed) >= 64u;
-		if ((m_llena || tl - Vac::g_tex_llena_base.load(std::memory_order_relaxed) >= 4096u) &&
-		    RnEnvio::AhoraNs() - Vac::g_ult.load(std::memory_order_relaxed) > 60'000'000'000ull)
-			Vac::Pedir(m_llena ? "cache de mallas llena" : "tabla de texturas llena", false);
-	}
+	// (sombras18, log 20261208-111729-334: el vaciado "por llena" en pleno juego = tiron) Ya no: la cache de mallas expulsa
+	// poco a poco lo mas viejo (Mallas::Reservar / RetirarPaso) y la tabla de texturas (8192) solo se vacia al cambiar de mundo.
 	Vac::Uso uso_cache;
 	if (!uso_cache.ok) {
 		falta_malla = true;
@@ -1726,7 +1988,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			ki.vbase   = dr.ibase + (dr.ind != 0 ? 0ull : uint64_t {dr.istart} * isz);
 			ki.vbytes  = (dr.ind != 0 ? dr.isize : dr.icount) * isz;
 			bool                   pedida = false, falta = false;
-			const Mallas::Entrada* mi     = ki.vbytes != 0 ? Mallas::Buscar(ki, pedida) : nullptr;
+			uint32_t               mi_gen = 0;
+			const Mallas::Entrada* mi     = ki.vbytes != 0 ? Mallas::Buscar(ki, pedida, &mi_gen) : nullptr;
 			if (mi == nullptr) falta = true;
 			for (uint32_t f = 0; f < vd.nv && !falta; ++f) {
 				const uint32_t rec = RnVs2::FlujoUbo(vd, f);
@@ -1782,15 +2045,23 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 				kf.vbase  = fbase;
 				kf.vbytes = static_cast<uint32_t>(fb);
 				bool                   p2 = false;
-				const Mallas::Entrada* mf = Mallas::Buscar(kf, p2);
+				uint32_t               mf_gen = 0;
+				const Mallas::Entrada* mf = Mallas::Buscar(kf, p2, &mf_gen);
 				pedida                   = pedida || p2;
 				if (mf == nullptr) {
 					falta = true;
 					break;
 				}
+				const uint64_t mf_vo = mf->vo;
+				if (!Mallas::Sigue(mf, mf_gen)) { // (sombras18)
+					falta = true;
+					break;
+				}
 				// (sombras17: con rango, corrido -min x stride; el shader suma indice x stride en 32 bits: mod 2^32 da lo mismo)
-				vd.ubo[rec + 0] = static_cast<uint32_t>(mf->vo - uint64_t {lo_rec} * RnVs2::FlujoStride(vd, f));
+				vd.ubo[rec + 0] = static_cast<uint32_t>(mf_vo - uint64_t {lo_rec} * RnVs2::FlujoStride(vd, f));
 			}
+			const uint64_t mi_vo = mi != nullptr ? mi->vo : 0u;
+			if (!falta && !Mallas::Sigue(mi, mi_gen)) falta = true; // (sombras18: el IB re-preparado mientras se leia)
 			if (falta) {
 				enl[k] = {};
 				if (pedida) Suma(c, CSubidas);
@@ -1809,7 +2080,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 				tex_usadas[enl[k].ti_a >> 6] |= 1ull << (enl[k].ti_a & 63);
 			}
 			enl[k].vb = enl[k].ib = Mallas::g_buf;
-			enl[k].vo = 0, enl[k].io = mi->vo;
+			enl[k].vo = 0, enl[k].io = mi_vo;
 			enl[k].first = dr.ind != 0 ? dr.istart : 0u; // (directo: el IB copiado empieza en su primer indice; vertice base 0)
 			enl[k].voff  = 0;
 			++listos;
