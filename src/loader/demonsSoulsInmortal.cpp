@@ -17,6 +17,8 @@
 #include "kernel/memory.h"
 #include "loader/runtimeLinker.h"
 #include "local/rando-msb.h" // (inmortal3) RandoMsb::InmortalOrigin: si el enemigo salio del randomizer
+#include "local/golpes.h"    // (marcador1) Golpes::Barrido::VictimStat: lo que el arma del jugador hizo con cada enemigo
+#include "loader/demonsSoulsWarp.h" // (marcador1) ShowNotice, PlayerPlace
 
 #include <xbyak/xbyak.h>
 
@@ -29,6 +31,10 @@
 #include <mutex>
 #include <thread>
 #include <algorithm>
+#include <cmath>
+#include <condition_variable>
+#include <ctime>
+#include <string>
 
 namespace Loader::DemonsSoulsInmortal {
 namespace {
@@ -120,6 +126,7 @@ struct Track {
 	int      last_attacker; // 0 jugador, 1 otro jugador, 2 otro personaje
 	uint32_t reported;      // bits: 1 vida0, 2 inmune, 4 revive
 	float    reborn_s;      // > 0: ChrIns nuevo con el mismo c/id a tantos s de morir el anterior (lo dice el hilo)
+	uint64_t zero_rep_ms;   // (marcador1) "vida 0 sin morir" dicho: desde cuando estaba sin vida (para decir si al final murio)
 };
 struct Death {
 	int32_t  model, id;
@@ -267,11 +274,28 @@ void Poll() {
 					if (t.zero_since_ms == 0) t.zero_since_ms = now;
 					else if (now - t.zero_since_ms >= 3000 && (t.reported & 1) == 0 && n_out < 8) {
 						t.reported |= 1;
+						t.zero_rep_ms = t.zero_since_ms;
 						out[n_out] = {0, t, {}};
 						std::snprintf(out[n_out].extra, sizeof(out[n_out].extra), "%.1f s con vida 0 ", static_cast<double>(now - t.zero_since_ms) / 1000.0);
 						n_out++;
 					}
+					// (marcador1) a los 30 s sigue sin vida y sin morir: entonces SI es un enemigo atascado (los 3 s de antes
+					// pueden ser la animacion de una puñalada / un contraataque, que mata al acabar)
+					if ((t.reported & 1) != 0 && (t.reported & 16) == 0 && now - t.zero_since_ms >= 30000 && n_out < 8) {
+						t.reported |= 16;
+						out[n_out] = {4, t, {}};
+						std::snprintf(out[n_out].extra, sizeof(out[n_out].extra), "%.0f s con vida 0 y sin morir ", static_cast<double>(now - t.zero_since_ms) / 1000.0);
+						n_out++;
+					}
 				} else {
+					// (marcador1) el "vida 0 sin morir" dicho se resolvio: murio (o volvio a tener vida)
+					if ((t.reported & 1) != 0 && (t.reported & 8) == 0 && t.zero_rep_ms != 0 && n_out < 8) {
+						t.reported |= 8;
+						out[n_out] = {3, t, {}};
+						std::snprintf(out[n_out].extra, sizeof(out[n_out].extra), "%s a los %.1f s de quedarse sin vida ", dead ? "MURIO" : "VOLVIO A TENER VIDA",
+						              static_cast<double>(now - t.zero_rep_ms) / 1000.0);
+						n_out++;
+					}
 					t.zero_since_ms = 0;
 				}
 				// muerto / revive
@@ -310,7 +334,7 @@ void Poll() {
 			}
 			g_n = keep;
 		}
-		static const char* const casos[3] {"VIDA 0 SIN MORIR", "INMUNE", "REVIVE"};
+		static const char* const casos[5] {"VIDA 0 SIN MORIR", "INMUNE", "REVIVE", "VIDA 0 resuelto (no era fallo si MURIO)", "VIDA 0 SIGUE SIN MORIR"};
 		for (int i = 0; i < n_out; i++)
 			if (Once(out[i].t.model, out[i].t.id, out[i].caso)) Report(casos[out[i].caso], out[i].t, out[i].extra);
 	}
@@ -723,7 +747,425 @@ uint64_t KYTY_SYSV_ABI Filter(uint64_t body, uint64_t victim) {
 }
 } // namespace Cuerpo
 
+// (marcador1, 08/12) MARCADOR de "enemigo sin hitbox / invencible": F5 o Select (panel tactil) + L3 mantenidos 1 s
+// (ds-menu.cpp) -> Marcar(). Solo lee: una linea [enemigo-marcado] con la hora y una por cada personaje a <= 15 m del
+// jugador, del mas cercano al mas lejano. Y el VIGIA (su propio hilo, 1 vez por segundo, nada en el fotograma): las
+// lineas [enemigo-sin-hitbox] (como mucho 1 cada 2 s por enemigo; una vez por enemigo y motivo en cada mapa).
+// Ghidra (eboot 01.007.000):
+//  - personajes: ChrInsMan *(0x27cf378): +0x18 tabla de ChrIns, +0x20 cuantos (FUN_002ecaf0, handle>>28 == 1, [chr+8] ==
+//    handle), +0x258 el jugador. ChrIns: +0xa0 c, +0xac id, +0x710/+0x718 vida/max, +0x38 ChrCtrl; ChrCtrl+0x20 cuerpo
+//    (posicion +0x20), ChrCtrl+0x40 estado (+0x170 muerto, +0xb7, +0x30b, +0x1c8 animacion de muerte).
+//  - DmgIns_DecideDamage 0x3c3230 (si un golpe a un personaje cuenta): 0x57e bit16 (0x10000) => NO; bit17 (0x20000) y
+//    no muerto (FUN_00328560) => NO; +0xc != 2 => NO; +0x104 == -1 => NO. FUN_0032c400 ademas: estado +0xb7 / +0x30b.
+//  - "sin daño" (virtual +0x400 = FUN_00336500): 0x57e bit23 / bit16 / bit17 (si no muerto) / 0x582&0x10 => sin daño;
+//    si no, estado+0xb7. FUN_0032d630 (restar vida): 0x7d8&0x40, 0x57e bit22, "All No Damage" 0x27cc200.
+//  - COLISION (la hitbox): Lua SetColiEnable (descriptor 0x27b3840 -> 0x216100 -> FUN_001f9490 -> FUN_00331780 ->
+//    FUN_00388b50): ChrCtrl+0xf8 bit1 = colision APAGADA. Lua SetIgnoreHit (0x27b3e58 -> 0x2176a0 -> FUN_001fb870 ->
+//    FUN_00388bd0): ChrCtrl+0xf8 bit7 = ignora golpes. FUN_00383cd0 aplica +0xf8 cuando cambia (+0xfa = lo ya aplicado):
+//    filtro del cuerpo de colision ChrCtrl+0x28 (+0x54 pedido, +0x50 puesto; capa = bits 0..5; con bits 0x1c0 o 0x7 de
+//    +0xf8 -> capa 0x27, sin colision; +0x68 tipo) y +0xf6 = "filtro pendiente" (FUN_00387540 lo pone en Havok, 0xe0bf0,
+//    solo si la vtable +0x28 del cuerpo dice que puede). ChrCtrl+0x20+0xbbc: filtro del proxy (choque con el mundo).
+//  - Lua EnableLogic (FUN_00331700): ChrCtrl+0xf0 bit0 = IA / logica encendida.
+//  - globales del menu de depuracion (FUN_00347a30): All No Dead 0x27cc110, All No Damage 0x27cc200, All No Hit
+//    0x27cc2f0, All No Attack 0x27cc6b0, All No Move 0x27cc7a0.
+//  - el golpe del arma: el barrido (DmgIns_NC_HitWorkJob 0x3c7e40, Havok) -> DmgIns_NC_ApplyHits 0x3c8450: cuerpo de Havok
+//    -> +0x90 datos -> +0x38 tipo (1: **(+0x60)+0x10 = ChrIns si su parte +8 < 5 y != 3; 2: +0x60 = ChrIns) ->
+//    DmgIns_HitChr 0x3c8a10 -> DecideDamage. Golpes::Barrido (golpes.h) cuenta contactos / aceptados por enemigo.
+namespace Marca {
+constexpr uint64_t kAllNoHit = 0x27cc2f0, kAllNoAttack = 0x27cc6b0, kAllNoMove = 0x27cc7a0;
+
+bool On() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_MARCADOR"); return !(v != nullptr && v[0] == '0'); }();
+	return on;
+}
+
+bool Pos(uint64_t chr, float p[3]) {
+	const uint64_t body = Det::Gp(Det::Gp(chr + 0x38) + 0x20);
+	float          v[3] {};
+	if (body == 0 || !Det::Gr(body + 0x20, &v)) return false;
+	if (!(v[0] == v[0]) || !(v[1] == v[1]) || !(v[2] == v[2])) return false;
+	p[0] = v[0], p[1] = v[1], p[2] = v[2];
+	return true;
+}
+
+// Lo que se lee de un personaje (todo con lecturas protegidas).
+struct Chr {
+	uint64_t chr = 0, ctrl = 0, st = 0, hb = 0;
+	int32_t  model = -1, id = -1, hp = -1, max_hp = -1, s0c = -1, s104 = -1, a4 = -1, a8 = -1, anim = -1, hb_type = -1;
+	uint32_t handle = 0, f57e = 0, f7d8 = 0, hb_f50 = 0, hb_f54 = 0, proxy_f = 0;
+	uint16_t f582 = 0, cf8 = 0, cfa = 0;
+	uint8_t  f111 = 0, f581 = 0, start_dead = 0, dead = 0xff, b7 = 0, b30b = 0, logic = 0, pend = 0;
+	bool     player = false;
+	float    pos[3] {};
+	bool     has_pos = false;
+};
+void Read(uint64_t c, Chr* x) {
+	x->chr = c;
+	Det::Gr(c + 8, &x->handle);
+	Det::Gr(c + 0xa0, &x->model);
+	Det::Gr(c + 0xac, &x->id);
+	Det::Gr(c + 0x710, &x->hp);
+	Det::Gr(c + 0x718, &x->max_hp);
+	Det::Gr(c + 0xc, &x->s0c);
+	Det::Gr(c + 0x104, &x->s104);
+	Det::Gr(c + 0xa4, &x->a4);
+	Det::Gr(c + 0xa8, &x->a8);
+	Det::Gr(c + 0x57e, &x->f57e);
+	Det::Gr(c + 0x582, &x->f582);
+	Det::Gr(c + 0x581, &x->f581);
+	Det::Gr(c + 0x111, &x->f111);
+	Det::Gr(c + 0x5d0, &x->start_dead);
+	Det::Gr(c + 0x7d8, &x->f7d8);
+	x->player = Det::Gp(c) == g_base + Det::kPlayerVt;
+	x->ctrl   = Det::Gp(c + 0x38);
+	if (x->ctrl != 0) {
+		x->st = Det::Gp(x->ctrl + 0x40);
+		if (x->st != 0) {
+			Det::Gr(x->st + 0x170, &x->dead);
+			Det::Gr(x->st + 0xb7, &x->b7);
+			Det::Gr(x->st + 0x30b, &x->b30b);
+			Det::Gr(x->st + 0x1c8, &x->anim);
+		}
+		Det::Gr(x->ctrl + 0xf0, &x->logic);
+		Det::Gr(x->ctrl + 0xf8, &x->cf8);
+		Det::Gr(x->ctrl + 0xfa, &x->cfa);
+		Det::Gr(x->ctrl + 0xf6, &x->pend);
+		x->hb = Det::Gp(x->ctrl + 0x28);
+		if (x->hb != 0) {
+			Det::Gr(x->hb + 0x50, &x->hb_f50);
+			Det::Gr(x->hb + 0x54, &x->hb_f54);
+			Det::Gr(x->hb + 0x68, &x->hb_type);
+		}
+		if (const uint64_t px = Det::Gp(x->ctrl + 0x20); px != 0) Det::Gr(px + 0xbbc, &x->proxy_f);
+	}
+	x->has_pos = Pos(c, x->pos);
+}
+
+// Motivos por los que un golpe no cuenta (0 = cuenta). Mismo orden que DecideDamage + FUN_0032c400.
+const char* NoGolpeable(const Chr& x) {
+	if ((x.f57e & 0x10000u) != 0) return "0x57e bit16 (no golpeable)";
+	if ((x.f57e & 0x20000u) != 0 && x.dead != 1) return "0x57e bit17 y no muerto";
+	if (x.s0c != 2) return "+0xc != 2";
+	if (x.s104 == -1) return "+0x104 == -1";
+	return nullptr;
+}
+const char* SinDano(const Chr& x) {
+	if ((x.f57e & 0x800000u) != 0) return "0x57e bit23";
+	if ((x.f57e & 0x10000u) != 0) return "0x57e bit16";
+	if ((x.f57e & 0x20000u) != 0 && x.dead != 1) return "0x57e bit17";
+	if ((x.f582 & 0x10u) != 0) return "0x582 bit4";
+	if (x.b7 != 0) return "estado+0xb7";
+	if ((x.f57e & 0x400000u) != 0) return "0x57e bit22 (0x580&0x40)";
+	if ((x.f7d8 & 0x40u) != 0) return "0x7d8&0x40";
+	return nullptr;
+}
+// La colision (hitbox): nullptr = puesta.
+const char* SinColision(const Chr& x) {
+	if (x.ctrl == 0) return "sin ChrCtrl";
+	if (x.hb == 0) return "sin cuerpo de colision (ChrCtrl+0x28 = 0)";
+	if ((x.cf8 & 0x2u) != 0) return "colision apagada (SetColiEnable false: ChrCtrl+0xf8 bit1)";
+	if ((x.cf8 & 0x80u) != 0) return "ignora golpes (SetIgnoreHit: ChrCtrl+0xf8 bit7)";
+	if ((x.cf8 & 0x1c7u) != 0) return "colision apagada (ChrCtrl+0xf8 bits 0x1c7)";
+	if ((x.hb_f50 & 0x3fu) == 0x27u) return "capa 0x27 (sin colision) puesta en el cuerpo";
+	if (x.cf8 != x.cfa) return "cambio de colision pedido y sin aplicar (+0xf8 != +0xfa)";
+	if (x.hb_f50 != x.hb_f54) return "filtro pedido sin poner en Havok (+0x54 != +0x50)";
+	return nullptr;
+}
+
+int Describe(const Chr& x, float dist, char* o, size_t n) {
+	const char* ng = NoGolpeable(x);
+	const char* sd = SinDano(x);
+	const char* sc = SinColision(x);
+	char        caza[200] = "sin contacto del arma del jugador";
+#if defined(_WIN32) && (defined(__clang__) || defined(__GNUC__)) // (Golpes::Barrido solo existe ahi: golpes.h)
+	Golpes::Barrido::VStat v {};
+	if (x.handle != 0 && Golpes::Barrido::VictimStat(static_cast<int32_t>(x.handle), &v)) {
+		const uint64_t now = Golpes::NowMs();
+		std::snprintf(caza, sizeof(caza), "arma del jugador: contactos %u (el ultimo hace %.1f s), aceptados %u, rechazados %u%s%s", v.con,
+		              v.ms_con != 0 ? static_cast<double>(now - v.ms_con) / 1000.0 : -1.0, v.ok, v.rej, v.rej != 0 ? " ultimo motivo " : "",
+		              v.rej != 0 && v.last_m >= 0 && v.last_m < Golpes::Barrido::RCount ? Golpes::Barrido::kMot[v.last_m] : "");
+	}
+#endif
+	HitStat hs {};
+	char    apl[96] = "";
+	if (PlayerHitsOn(x.chr, &hs)) std::snprintf(apl, sizeof(apl), " | golpes aplicados del jugador %d (con daño %d, daño 0 %d)", hs.hits, hs.with_damage, hs.zero);
+	return std::snprintf(
+	    o, n,
+	    "%sc%04d id %d asa 0x%x chr 0x%llx a %.1f m pos (%.1f, %.1f, %.1f) | vida %d/%d | GOLPEABLE %s%s | DAÑO %s%s | HITBOX %s%s | "
+	    "colision ChrCtrl+0xf8 0x%04x (+0xfa 0x%04x) cuerpo 0x%llx tipo %d filtro puesto 0x%08x pedido 0x%08x capa 0x%x pendiente %d proxy 0x%08x | "
+	    "IA logica %d | 0x57e=0x%08x (b11 %u b16 %u b17 %u b20-nodead %u b22 %u b23 %u b25-muerte %u) +0xc %d +0x104 %d tipo(+a4) %d equipo(+a8) %d "
+	    "0x581 0x%02x 0x582 0x%04x 0x111 0x%02x 0x7d8 0x%x inicio-muerto %u | estado 0x%llx muerto(0x170) %d +b7 %u +30b %u anim-muerte(0x1c8) %d | %s%s",
+	    x.player ? "JUGADOR " : "", x.model, x.id, x.handle, static_cast<unsigned long long>(x.chr), static_cast<double>(dist), static_cast<double>(x.pos[0]),
+	    static_cast<double>(x.pos[1]), static_cast<double>(x.pos[2]), x.hp, x.max_hp, ng == nullptr ? "si" : "NO: ", ng == nullptr ? "" : ng, sd == nullptr ? "si" : "NO: ",
+	    sd == nullptr ? "" : sd, sc == nullptr ? "activa" : "NO: ", sc == nullptr ? "" : sc, x.cf8, x.cfa, static_cast<unsigned long long>(x.hb), x.hb_type,
+	    x.hb_f50, x.hb_f54, x.hb_f50 & 0x3fu, x.pend, x.proxy_f, x.logic & 1, x.f57e, (x.f57e >> 11) & 1u, (x.f57e >> 16) & 1u, (x.f57e >> 17) & 1u,
+	    (x.f57e >> 20) & 1u, (x.f57e >> 22) & 1u, (x.f57e >> 23) & 1u, (x.f57e >> 25) & 1u, x.s0c, x.s104, x.a4, x.a8, x.f581, x.f582, x.f111, x.f7d8,
+	    x.start_dead, static_cast<unsigned long long>(x.st), x.dead == 0xff ? -1 : x.dead, x.b7, x.b30b, x.anim, caza, apl);
+}
+
+void Clock(char* o, size_t n) {
+	const std::time_t t = std::time(nullptr);
+	std::tm           tm {};
+#if defined(_WIN32)
+	localtime_s(&tm, &t);
+#else
+	localtime_r(&t, &tm);
+#endif
+	std::snprintf(o, n, "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+
+// Los personajes a <= radio m del jugador (sin el), del mas cercano al mas lejano. false: no hay jugador / juego.
+struct Near {
+	float    d;
+	uint64_t chr;
+};
+bool Around(float radio, uint64_t* player_out, float pp[3], Near* out, int* n_out, int max) {
+	*n_out = 0;
+	if (g_base == 0) return false;
+	const uint64_t mgr = Det::Gp(g_base + Params);
+	const uint64_t pl  = mgr != 0 ? Det::Gp(mgr + 0x258) : 0;
+	if (pl == 0 || !Pos(pl, pp)) return false;
+	*player_out        = pl;
+	const uint64_t arr = Det::Gp(mgr + 0x18);
+	int32_t        n   = 0;
+	if (arr == 0 || !Det::Gr(mgr + 0x20, &n) || n <= 0) return true;
+	n = std::min(n, 4096);
+	for (int32_t i = 0; i < n; i++) {
+		const uint64_t c = Det::Gp(arr + static_cast<uint64_t>(i) * 8);
+		float          p[3] {};
+		if (c == 0 || c == pl || !Pos(c, p)) continue;
+		const float d = std::sqrt((p[0] - pp[0]) * (p[0] - pp[0]) + (p[1] - pp[1]) * (p[1] - pp[1]) + (p[2] - pp[2]) * (p[2] - pp[2]));
+		if (!(d <= radio)) continue;
+		if (*n_out < max) out[(*n_out)++] = {d, c};
+		else {
+			int far = 0;
+			for (int k = 1; k < max; k++)
+				if (out[k].d > out[far].d) far = k;
+			if (d < out[far].d) out[far] = {d, c};
+		}
+	}
+	std::sort(out, out + *n_out, [](const Near& a, const Near& b) { return a.d < b.d; });
+	return true;
+}
+
+uint32_t MapId() {
+	uint32_t m = 0;
+	Det::Gr(Det::Gp(g_base + Det::kWorldMap) + 0xc, &m);
+	return m;
+}
+
+std::mutex g_out_m; // una marca / un aviso a la vez en el log (lineas seguidas)
+
+void Mark(std::string how) {
+	char hora[16];
+	Clock(hora, sizeof(hora));
+	uint64_t pl = 0;
+	float    pp[3] {};
+	Near     near[24];
+	int      n  = 0;
+	const bool ok = Around(15.0f, &pl, pp, near, &n, 24);
+	uint8_t  g_nodead = 0, g_nodmg = 0, g_nohit = 0, g_noatk = 0, g_nomove = 0;
+	if (g_base != 0) {
+		Det::Gr(g_base + Det::kAllNoDead, &g_nodead);
+		Det::Gr(g_base + NoDamage, &g_nodmg);
+		Det::Gr(g_base + kAllNoHit, &g_nohit);
+		Det::Gr(g_base + kAllNoAttack, &g_noatk);
+		Det::Gr(g_base + kAllNoMove, &g_nomove);
+	}
+	int sin_hb = 0, inmunes = 0;
+	{
+		std::scoped_lock lock(g_out_m);
+		std::printf("[enemigo-marcado] %s MARCA (%s): %s | mapa 0x%08x | jugador 0x%llx pos (%.1f, %.1f, %.1f) | %d personajes a <= 15 m | "
+		            "globales: AllNoDead %u AllNoDamage %u AllNoHit %u AllNoAttack %u AllNoMove %u\n",
+		            hora, how.c_str(), ok ? "ok" : "SIN JUGADOR (menu / carga)", MapId(), static_cast<unsigned long long>(pl), static_cast<double>(pp[0]),
+		            static_cast<double>(pp[1]), static_cast<double>(pp[2]), n, g_nodead, g_nodmg, g_nohit, g_noatk, g_nomove);
+		for (int i = 0; i < n; i++) {
+			Chr x;
+			Read(near[i].chr, &x);
+			char line[1600];
+			Describe(x, near[i].d, line, sizeof(line));
+			const bool vivo = x.hp > 0 && x.dead != 1;
+			if (vivo && SinColision(x) != nullptr) sin_hb++;
+			if (vivo && (NoGolpeable(x) != nullptr || SinDano(x) != nullptr)) inmunes++;
+			std::printf("[enemigo-marcado]   #%d %s\n", i + 1, line);
+		}
+		std::printf("[enemigo-marcado] %s fin: %d personajes, vivos sin hitbox %d, vivos no golpeables / sin daño %d\n", hora, n, sin_hb, inmunes);
+		std::fflush(stdout);
+	}
+	char msg[160];
+	std::snprintf(msg, sizeof(msg), "Marcado %s: %d enemigos cerca (sin hitbox %d, inmunes %d) - en el log", hora, n, sin_hb, inmunes);
+	Loader::DemonsSoulsWarp::ShowNotice(msg, 4);
+}
+
+// ---- VIGIA: [enemigo-sin-hitbox] ----
+struct Ev {
+	int      tipo;
+	uint32_t handle;
+	uint64_t ms;
+};
+std::mutex              g_ev_m;
+std::condition_variable g_ev_cv;
+Ev                      g_ev[16] {};
+int                     g_ev_n = 0;
+std::atomic<bool>       g_vigia {false};
+std::atomic<int>        g_lines {0};
+
+struct Seen {
+	uint64_t chr;
+	int32_t  model, id;
+	uint32_t motivos;   // bits ya dichos en este mapa
+	uint64_t since[8];  // desde cuando se cumple cada motivo (0: no)
+	uint64_t last_line; // la ultima linea de este enemigo (1 cada 2 s como mucho)
+	uint64_t seen_ms;
+};
+Seen     g_seen[128] {};
+int      g_seen_n = 0;
+uint32_t g_seen_map = 0;
+
+Seen* SeenOf(uint64_t chr, int32_t model, int32_t id, uint64_t now) {
+	for (int i = 0; i < g_seen_n; i++)
+		if (g_seen[i].chr == chr) {
+			if (g_seen[i].model != model || g_seen[i].id != id) g_seen[i] = Seen {chr, model, id, 0, {}, 0, now};
+			g_seen[i].seen_ms = now;
+			return &g_seen[i];
+		}
+	if (g_seen_n == 128) {
+		int old = 0;
+		for (int i = 1; i < g_seen_n; i++)
+			if (g_seen[i].seen_ms < g_seen[old].seen_ms) old = i;
+		g_seen[old] = g_seen[--g_seen_n];
+	}
+	g_seen[g_seen_n] = Seen {chr, model, id, 0, {}, 0, now};
+	return &g_seen[g_seen_n++];
+}
+
+void Line(const char* why, const Chr& x, float d, Seen* s, uint64_t now) {
+	if (s != nullptr) {
+		if (s->last_line != 0 && now - s->last_line < 2000) return;
+		s->last_line = now;
+	}
+	if (g_lines.fetch_add(1) >= 200) return;
+	char hora[16], line[1600];
+	Clock(hora, sizeof(hora));
+	Describe(x, d, line, sizeof(line));
+	std::scoped_lock lock(g_out_m);
+	std::printf("[enemigo-sin-hitbox] %s %s: %s\n", hora, why, line);
+	std::fflush(stdout);
+}
+
+// Un aviso de la CAZA (golpes.h): tipo 0, el arma del jugador toco a este enemigo y ningun golpe se acepto; tipo 1, un
+// ataque del jugador sin contacto con nadie: si habia un enemigo vivo a <= 1.6 m delante (±50°), se apunta.
+void Caza(const Ev& e, uint64_t now) {
+	uint64_t pl = 0;
+	float    pp[3] {};
+	Near     near[24];
+	int      n = 0;
+	if (!Around(e.tipo == 0 ? 15.0f : 2.0f, &pl, pp, near, &n, 24)) return;
+	if (e.tipo == 0) {
+		for (int i = 0; i < n; i++) {
+			uint32_t h = 0;
+			if (!Det::Gr(near[i].chr + 8, &h) || h != e.handle) continue;
+			Chr x;
+			Read(near[i].chr, &x);
+			Seen* s = SeenOf(x.chr, x.model, x.id, now);
+			Line("el arma del jugador lo TOCO y NINGUN golpe conto (ver [golpes] SIN DANO)", x, near[i].d, s, now);
+			return;
+		}
+		return;
+	}
+	float place[3] {}, yaw = 0;
+	if (!Loader::DemonsSoulsWarp::PlayerPlace(place, &yaw)) return;
+	for (int i = 0; i < n; i++) {
+		if (near[i].d > 1.6f) break;
+		Chr x;
+		Read(near[i].chr, &x);
+		if (x.player || x.hp < 1 || x.dead == 1 || !x.has_pos) continue;
+		// delante: el angulo entre la direccion de la cara (yaw, como DemonsSoulsWarp::PlayerPlace) y el enemigo
+		const float dx = x.pos[0] - pp[0], dz = x.pos[2] - pp[2];
+		const float len = std::sqrt(dx * dx + dz * dz);
+		if (len < 0.05f) continue;
+		const float fx = -std::sin(yaw), fz = -std::cos(yaw); // yaw = atan2(-dx, -dz) mirando hacia (dx, dz) (demonsSoulsWarp.cpp Glide)
+		if ((dx * fx + dz * fz) / len < 0.64f) continue; // fuera de ±50°
+		Seen* s = SeenOf(x.chr, x.model, x.id, now);
+		Line("ataque del jugador SIN CONTACTO con un enemigo vivo pegado delante", x, near[i].d, s, now);
+	}
+}
+
+void Scan(uint64_t now) {
+	const uint32_t map = MapId();
+	if (map != g_seen_map) g_seen_map = map, g_seen_n = 0; // mapa nuevo: todo de nuevo
+	uint64_t pl = 0;
+	float    pp[3] {};
+	Near     near[48];
+	int      n = 0;
+	if (!Around(15.0f, &pl, pp, near, &n, 48)) return;
+	int32_t php = 0;
+	if (!Det::Gr(pl + 0x710, &php) || php < 1) return; // jugador muerto / recargando el mundo
+	for (int i = 0; i < n; i++) {
+		Chr x;
+		Read(near[i].chr, &x);
+		if (x.player || x.hp < 1 || x.dead == 1 || x.start_dead != 0 || (x.f57e & 0x2000000u) != 0) continue;
+		Seen* s = SeenOf(x.chr, x.model, x.id, now);
+		// motivos: 0 sin colision; 1 no golpeable; 2 sin daño (con la IA encendida: un enemigo activo)
+		const bool m[3] {SinColision(x) != nullptr, NoGolpeable(x) != nullptr, SinDano(x) != nullptr};
+		for (int k = 0; k < 3; k++) {
+			if (!m[k] || (x.logic & 1) == 0) {
+				s->since[k] = 0;
+				continue;
+			}
+			if (s->since[k] == 0) s->since[k] = now;
+			if (now - s->since[k] < 4000 || (s->motivos & (1u << k)) != 0) continue;
+			s->motivos |= 1u << k;
+			static const char* const why[3] {"enemigo vivo con la IA encendida y SIN HITBOX desde hace >= 4 s",
+			                                 "enemigo vivo con la IA encendida y NO GOLPEABLE desde hace >= 4 s",
+			                                 "enemigo vivo con la IA encendida y SIN DAÑO desde hace >= 4 s"};
+			Line(why[k], x, near[i].d, s, now);
+		}
+	}
+}
+
+void Vigia() {
+	for (;;) {
+		Ev  ev[16];
+		int nev = 0;
+		{
+			std::unique_lock lock(g_ev_m);
+			g_ev_cv.wait_for(lock, std::chrono::milliseconds(1000), [] { return g_ev_n > 0; });
+			nev = g_ev_n;
+			std::copy(g_ev, g_ev + nev, ev);
+			g_ev_n = 0;
+		}
+		if (g_base == 0) continue;
+		const uint64_t now = NowMs();
+		for (int i = 0; i < nev; i++) Caza(ev[i], now);
+		static uint64_t last_scan = 0;
+		if (now - last_scan >= 1000) {
+			last_scan = now;
+			Scan(now);
+		}
+	}
+}
+void StartVigia() {
+	if (On() && !g_vigia.exchange(true)) std::thread(Vigia).detach();
+}
+} // namespace Marca
+
 } // namespace
+
+// (marcador1) F5 / Select + L3 1 s (ds-menu.cpp): la marca, en un hilo propio (lecturas protegidas, nada en el fotograma).
+void Marcar(const char* how) {
+	if (!Marca::On()) return;
+	std::thread([h = std::string(how != nullptr ? how : "")] { Marca::Mark(h); }).detach();
+}
+// (marcador1) golpes.h, la CAZA: solo encola (hilo del juego); la linea la escribe el vigia.
+void AvisoCaza(int tipo, uint32_t handle) {
+	if (!Marca::On() || g_base == 0) return;
+	{
+		std::scoped_lock lock(Marca::g_ev_m);
+		if (Marca::g_ev_n < 16) Marca::g_ev[Marca::g_ev_n++] = {tipo, handle, NowMs()};
+	}
+	Marca::g_ev_cv.notify_one();
+}
 
 void SetBotScale(unsigned long long chr, float damage_mul) {
 	g_bot_model.store(chr != 0 ? Rd<int32_t>(chr + 0xa0) : 0, std::memory_order_relaxed);
@@ -872,6 +1314,9 @@ void Install(Program* program) {
 	}
 	std::printf("[inmortal] diagnostico activo: call at eboot+0x%llx (golpe -> 0x%llx), solo lectura\n", static_cast<unsigned long long>(Site),
 	            static_cast<unsigned long long>(Target));
+	Marca::StartVigia(); // (marcador1)
+	std::printf("[enemigo-marcado] marcador %s (F5 o Select/panel tactil + L3 mantenidos 1 s; KYTY_MARCADOR=0 lo apaga); vigia [enemigo-sin-hitbox] %s\n",
+	            Marca::On() ? "ENCENDIDO" : "apagado", Marca::On() ? "encendido (1 vez por segundo, en su hilo)" : "apagado");
 #else
 	(void)program;
 #endif

@@ -527,8 +527,46 @@ namespace Nivel { void DrawRanking(ImDrawList* fg, ImFont* f, float right_x, flo
 namespace Crono { bool OnEvent(const SDL_Event& e); bool Visible(); }
 namespace Cadena { bool OnEvent(const SDL_Event& e); bool Visible(); } // (cadena1) ds-cadena.inc // (crono1) ds-crono.inc
 namespace Pvp { bool Showing(); }                                     // (pvp1) ds-pvp.inc
+// (marcador1) The enemy marker (Loader::DemonsSoulsInmortal::Marcar): F5 (no other use: F1 menu, F2 window, F3 list,
+// F4 game menu, F6 contrarreloj, F7 mouse, F8 metrics, F9 snapshot, F10/F12 debug, F11 full screen) or, on the pad,
+// Select (Back / Create / View) or the touch pad held + L3 held 1 s. The L3 pressed while Select / the touch pad is held
+// is ours (it does not reach the game), its release too; Select / the touch pad still reach the game (as Boss Rush's
+// Select + R3). Only reads the game; never with the F1 menu open.
+namespace Marcador {
+std::atomic<bool> g_mod {false}, g_l3 {false}, g_l3_eaten {false};
+std::atomic<int>  g_gen {0};
+bool OnEvent(const SDL_Event& e, bool menu_open) {
+	if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_F5) {
+		if (e.key.repeat == 0 && !menu_open) Loader::DemonsSoulsInmortal::Marcar("F5");
+		return true;
+	}
+	if (e.type == SDL_KEYUP && e.key.keysym.sym == SDLK_F5) return true;
+	if ((e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP) &&
+	    (e.cbutton.button == SDL_CONTROLLER_BUTTON_BACK || e.cbutton.button == SDL_CONTROLLER_BUTTON_TOUCHPAD ||
+	     e.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSTICK)) {
+		const bool down = e.type == SDL_CONTROLLERBUTTONDOWN;
+		const bool l3   = e.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSTICK;
+		(l3 ? g_l3 : g_mod) = down;
+		bool eat = false;
+		if (l3 && down && g_mod.load() && !menu_open) {
+			g_l3_eaten = true, eat = true;
+			const int gen = ++g_gen;
+			std::thread([gen] { // 1 s with both held (the same press): the mark
+				std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+				if (g_gen.load() == gen && g_mod.load() && g_l3.load()) Loader::DemonsSoulsInmortal::Marcar("mando: Select/panel tactil + L3 1 s");
+			}).detach();
+		}
+		if (l3 && !down && g_l3_eaten.exchange(false)) eat = true, ++g_gen;
+		if (!l3 && !down) ++g_gen; // Select / the touch pad released before 1 s: nothing
+		return eat;
+	}
+	return false;
+}
+} // namespace Marcador
+
 bool OnEvent(const SDL_Event& e) {
 	VozUi::OnEvent(e, g_open.load()); // (voz1) first: a key / button release is never missed (nothing is taken)
+	if (!Resume::SaveAndQuitActive() && Marcador::OnEvent(e, g_open.load())) return true; // (marcador1) F5 / Select + L3 1 s
 	// (ds-pc-port8) While F2's save and quit runs, the game gets no input (it is closing).
 	if (Resume::SaveAndQuitActive()) {
 		switch (e.type) {

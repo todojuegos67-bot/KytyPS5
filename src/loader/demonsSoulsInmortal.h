@@ -36,5 +36,10 @@ bool PlayerHitsOn(unsigned long long chr, HitStat* out);
 // flags 0x32d630 checks) and its damage hit+0x16c multiplied by damage_mul (>= 1 left) before 0x32d630 subtracts it.
 // Its HP is never written: SetMaxHp FUN_00336c50 (max = v, HP clamped to it) is called again by the game.
 void SetBotScale(unsigned long long chr, float damage_mul);
+// (marcador1) The "enemy without hitbox / invincible" marker (F5 or Select / touch pad + L3 held 1 s, ds-menu.cpp): one
+// [enemigo-marcado] line with the time and one per character within 15 m of the player (HP, the flags DecideDamage
+// 0x3c3230 checks, the collision ChrCtrl+0xf8 / body ChrCtrl+0x28, AI, what the player's weapon did to it). Read only,
+// on its own thread; a short notice on screen. KYTY_MARCADOR=0 turns it (and the [enemigo-sin-hitbox] watcher) off.
+void Marcar(const char* how);
 } // namespace DemonsSoulsInmortal
 } // namespace Loader

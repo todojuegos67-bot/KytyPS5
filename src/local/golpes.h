@@ -31,6 +31,13 @@
 #if defined(_WIN32) && (defined(__clang__) || defined(__GNUC__))
 #include <chrono>
 
+// (marcador1) demonsSoulsInmortal.cpp: los avisos [enemigo-sin-hitbox] de la CAZA (tipo 0 = golpe del jugador que toca
+// a un enemigo y nunca se acepta, handle = el del enemigo; tipo 1 = ataque del jugador sin contacto con nadie). Solo
+// encola: la linea la escribe el hilo del vigia, fuera del fotograma.
+namespace Loader::DemonsSoulsInmortal {
+void AvisoCaza(int tipo, uint32_t handle);
+}
+
 namespace Golpes {
 
 // (golpes11) KYTY_GOLPES=1: medicion completa (linea de 10 s, contadores, BP_CheckForExclude). Sin la variable: solo
@@ -220,7 +227,7 @@ inline bool ListHas(uint64_t d, uint64_t off, int32_t id) {
 //   [golpes] SIN DANO ... por cada personaje tocado sin ningun golpe aceptado;
 //   [golpes] ataques del jugador SIN TOCAR a ningun personaje ... (agrupados) cuando el barrido no dio contacto.
 // Solo observa: no cambia ningun resultado. Tope 300 lineas por partida.
-constexpr uint64_t kPlayerVt = RandoMsb::kEbootBase + 0x2583030;
+constexpr uint64_t kPlayerVt = RandoMsb::kEbootBase + 0x2583030; // (marcador1) la de los OTROS jugadores, no la del local (ver IsPlayer)
 inline std::atomic<uint32_t> g_player {0};
 inline uint64_t ChrOf(uint32_t h) {
 	if ((h >> 28) != 1) return 0;
@@ -234,10 +241,17 @@ inline uint64_t ChrOf(uint32_t h) {
 	if (!RandoMsb::GuestPtrOk(c) || *reinterpret_cast<const uint32_t*>(c + 8) != h) return 0;
 	return c;
 }
+// (marcador1) ARREGLO: el jugador LOCAL no tiene la vtable 0x2583030. Ghidra: el gestor lo crea en 0x34e518..0x34e68c
+// (FUN_0111b0f0 + el constructor 0x372000, que pone la vtable 0x2582ab0 en 0x372205/0x372210) y lo guarda en +0x258;
+// 0x2583030 es la de la clase derivada que construye FUN_0037ffb0 (FUN_0034efd0: los otros jugadores). Con la
+// comparacion de antes la CAZA no reconocia nunca un ataque del jugador: en 54 partidas con "CAZA ENCENDIDA" (logs del
+// 06-08/12) ni una linea SIN DANO / SIN TOCAR. Ahora: el handle es el del ChrIns de *(*(0x27cf378)+0x258) ([chr+8]).
 inline bool IsPlayer(uint32_t h) {
-	if (h != 0 && h == g_player.load(std::memory_order_relaxed)) return true;
-	const uint64_t c = ChrOf(h);
-	if (c == 0 || *reinterpret_cast<const uint64_t*>(c) != kPlayerVt) return false;
+	if (h == 0 || (h >> 28) != 1) return false;
+	const uint64_t mgr = *reinterpret_cast<const uint64_t*>(RandoMsb::kEbootBase + 0x27cf378);
+	if (!RandoMsb::GuestPtrOk(mgr)) return false;
+	const uint64_t pl = *reinterpret_cast<const uint64_t*>(mgr + 0x258);
+	if (!RandoMsb::GuestPtrOk(pl) || *reinterpret_cast<const uint32_t*>(pl + 8) != h) return false;
 	g_player.store(h, std::memory_order_relaxed);
 	return true;
 }
@@ -262,6 +276,31 @@ inline PAtk                g_pa {};
 inline std::atomic<bool>   g_pa_open {false};
 inline std::atomic<int>    g_caza_lines {0};
 inline std::mutex&         PaMutex() { static std::mutex m; return m; }
+// (marcador1) Por enemigo (handle [chr+8]): lo que el arma del jugador hizo con el en toda la partida, para la linea
+// [enemigo-marcado]: contactos del barrido (HitChr), decisiones aceptadas / rechazadas (DecideDamage) y el ultimo motivo.
+struct VStat {
+	int32_t  id;
+	uint32_t con, ok, rej;
+	int      last_m;
+	uint64_t ms_con, ms_ok;
+};
+inline VStat g_vs[32] {};
+inline VStat* VsGet(int32_t id) { // con PaMutex
+	int old = 0;
+	for (int i = 0; i < 32; i++) {
+		if (g_vs[i].id == id) return &g_vs[i];
+		if (g_vs[i].ms_con < g_vs[old].ms_con) old = i;
+	}
+	g_vs[old]    = VStat {};
+	g_vs[old].id = id;
+	return &g_vs[old];
+}
+inline bool VictimStat(int32_t id, VStat* out) {
+	std::lock_guard<std::mutex> lock(PaMutex());
+	for (const auto& v: g_vs)
+		if (v.id == id && v.id != 0) return *out = v, true;
+	return false;
+}
 // ataques sin contacto, agrupados en una linea
 inline char                g_whiff[512] {};
 inline int                 g_whiff_len = 0, g_whiff_n = 0;
@@ -292,6 +331,7 @@ inline void PaClose(uint64_t now) { // con PaMutex
 	bool any_ok = false;
 	for (int i = 0; i < a.nt; i++) any_ok = any_ok || a.t[i].ok != 0;
 	if (a.nt == 0) {
+		Loader::DemonsSoulsInmortal::AvisoCaza(1, a.h); // (marcador1) mira (en su hilo) si habia un enemigo pegado delante
 		if (g_whiff_n == 0) g_whiff_t0 = now;
 		if (g_whiff_len < 440)
 			g_whiff_len += std::snprintf(g_whiff + g_whiff_len, sizeof(g_whiff) - g_whiff_len, " %llu:%02llu(%u res)", m, sec, a.res);
@@ -300,7 +340,8 @@ inline void PaClose(uint64_t now) { // con PaMutex
 	for (int i = 0; i < a.nt; i++) {
 		const Tgt& x = a.t[i];
 		if (x.ok != 0 || x.con == 0) continue;
-		if (g_caza_lines.fetch_add(1) >= 300) break;
+		Loader::DemonsSoulsInmortal::AvisoCaza(0, static_cast<uint32_t>(x.id)); // (marcador1) el detalle del enemigo, en su hilo
+		if (g_caza_lines.fetch_add(1) >= 300) continue;
 		const uint32_t sin = x.con > x.l668 + x.l670 + x.dec ? x.con - x.l668 - x.l670 - x.dec : 0;
 		std::printf("[golpes] SIN DANO a los %llu:%02llu: jugador 0x%x -> victima 0x%x (vida %d -> %d, flags+0x57e 0x%x estado+0xc %d "
 		            "+0x581 0x%x +0x582 0x%x muerto %u): contactos %u = ya-golpeado-antes(+0x668) %u + ya-mirado(+0x670) %u + "
@@ -384,6 +425,9 @@ __attribute__((sysv_abi, noinline)) inline void HitChr(uint64_t d, uint64_t tgt,
 	x->con++;
 	if (l1) x->l668++;
 	else if (l2) x->l670++;
+	VStat* vs = VsGet(id); // (marcador1)
+	vs->con++;
+	vs->ms_con = now;
 }
 
 // Codigo de Pre: bit 0 provocar, bit 1 victima ChrIns (otra que el atacante) con atacante 1..4, bit 3 atacante jugador,
@@ -452,6 +496,9 @@ __attribute__((sysv_abi, noinline)) inline uint64_t Post(uint64_t d, uint64_t re
 				if (ok) x->ok++;
 				else if (!pro) x->rej[m]++;
 			}
+			VStat* vs = VsGet(*reinterpret_cast<const int32_t*>(v + 8)); // (marcador1)
+			if (ok) vs->ok++, vs->ms_ok = NowMs();
+			else vs->rej++, vs->last_m = m;
 		}
 	}
 	if (!ok) {
