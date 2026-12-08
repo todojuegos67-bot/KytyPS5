@@ -4284,6 +4284,8 @@ static void CullNativoEnvio(const uint32_t* dcb, uint32_t dw, int cola = 0) {
 	namespace Mem = Libs::LibKernel::Memory;
 	if (CullNativo::g_poseer == nullptr) // (cull12) poseer una pagina de salida vieja de la GPU: su lectura de vuelta
 		CullNativo::g_poseer = [](uint64_t at, uint64_t n) { return Mem::TryReadbackRange(at, n); };
+	if (CullNativo::g_bytes_gpu == nullptr) // (cull17) A del LOD en pagina vigilada: solo si en SUS bytes no hay nada de la GPU
+		CullNativo::g_bytes_gpu = [](uint64_t at, uint64_t n) { return Mem::GpuDirtyBytesAnyThread(at, n); };
 	if (CullNativo::g_escribir_etiq_crudo == nullptr) // (cull16) las etiquetas aplazadas: como siempre (con la proteccion)
 		CullNativo::g_escribir_etiq_crudo = [](uint64_t at, const void* data, uint64_t n) -> int {
 			std::memcpy(reinterpret_cast<void*>(at), data, n);

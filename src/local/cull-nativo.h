@@ -1279,6 +1279,17 @@ inline void CamRender(uint64_t reg, const uint8_t* g768) {
 	if (!ok && d >= tol) g_cam_fuera_tol.fetch_add(1, std::memory_order_relaxed);
 	return ok;
 }
+// (cull17) Bloque listo para el modo nativo: caliente (kCaliente LOD replicados) o con su LOD UNICO reciente (< 100 ms): la CPU
+// calculo su estado en el envio, lo escribio en la memoria del juego y el render salto el dispatch de la GPU, asi que GPU y
+// CPU leen el MISMO estado desde el primer LOD (el "frio" solo protegia la replica de un estado que llevaba la GPU).
+// (cull17) Culls que ya no esperan a calentarse (su LOD es el unico de la CPU: el mismo estado lo lee la GPU).
+inline std::atomic<uint64_t> g_frio_unico {0};
+[[nodiscard]] inline bool Templado(const Bloque& b, bool contar) noexcept {
+	if (b.actualizaciones >= kCaliente) return true;
+	if (b.unico_ns == 0 || AhoraNs() - b.unico_ns >= 100'000'000ll) return false;
+	if (contar) g_frio_unico.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
 // (paso 3c) Por que un objeto esta "frio": volcado de los primeros por ventana.
 inline std::atomic<uint32_t> g_frio_volc {0};
 inline std::atomic<uint64_t> g_frio_sin_bloque {0}, g_frio_par {0}, g_frio_pocas {0}, g_bloque_reinicios {0};
@@ -2234,6 +2245,9 @@ inline void MarcarLentosEnVuelo(int64_t ventana_ns) {
 inline bool (*g_vigilada)(uint64_t at, uint64_t n) = nullptr;
 // (cull12) Poseer una pagina de salida (lectura de vuelta de lo que la GPU escribio ahi; agc.cpp: Mem::TryReadbackRange).
 inline bool (*g_poseer)(uint64_t at, uint64_t n) = nullptr;
+// (cull17) Bytes EXACTOS escritos por la GPU en [at, at+n) (BufferCache::HasGpuDirtyBytes, cualquier hilo; agc.cpp:
+// Mem::GpuDirtyBytesAnyThread). Para leer A del LOD en una pagina vigilada por bytes VECINOS de la GPU.
+inline bool (*g_bytes_gpu)(uint64_t at, uint64_t n) = nullptr;
 [[nodiscard]] inline int64_t PoseerMs() noexcept {
 	static const int64_t v = [] {
 		const char* e = std::getenv("KYTY_CULL_NATIVO_POSEER_MS");
@@ -3075,8 +3089,8 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 			else if (const auto ip = g_reg_de_par.find(s8v.Base()); ip != g_reg_de_par.end())
 				if (const auto ib = g_bloques.find(ip->second); ib != g_bloques.end() && ib->second.par == s8v.Base()) bp = &ib->second;
 		}
-		if (it == g_bloques.end() || it->second.actualizaciones < kCaliente ||
-		    (!s8_cpu && (bp == nullptr || bp->actualizaciones < kCaliente))) {
+		if (it == g_bloques.end() || !Templado(it->second, !t_seco) ||
+		    (!s8_cpu && (bp == nullptr || !Templado(*bp, !t_seco && bp != &it->second)))) { // (cull17)
 			if (!t_seco) NotaFrio(reg.Base(), s8v.Base(), it == g_bloques.end() ? nullptr : &it->second, it != g_bloques.end() && !s8_cpu && bp == nullptr,
 			         bp, bp == nullptr ? 0 : g_reg_de_par.count(s8v.Base()) ? g_reg_de_par.at(s8v.Base()) : reg.Base());
 			return no(NFrio);
@@ -3194,7 +3208,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 			else if (const auto ip = g_reg_de_par.find(t[0].Base()); ip != g_reg_de_par.end())
 				if (const auto ib = g_bloques.find(ip->second); ib != g_bloques.end() && ib->second.par == t[0].Base()) bp = &ib->second;
 		}
-		if (it == g_bloques.end() || bp == nullptr || it->second.actualizaciones < kCaliente || bp->actualizaciones < kCaliente) {
+		if (it == g_bloques.end() || bp == nullptr || !Templado(it->second, !t_seco) || !Templado(*bp, !t_seco && bp != &it->second)) { // (cull17)
 			if (!t_seco) NotaFrio(reg.Base(), t[0].Base(), it == g_bloques.end() ? nullptr : &it->second, it != g_bloques.end() && bp == nullptr, bp,
 			         bp == nullptr ? 0 : g_reg_de_par.at(t[0].Base()));
 			return no(NFrio);
@@ -3260,6 +3274,8 @@ enum LodFalloPor : int { LFEspera, LFTabla, LFCb, LFConst, LFA, LFForma, LFN };
 inline const char* const kLodFalloPor[LFN] = {"espera a culls anteriores (20 ms)", "tabla (s12-13)", "CB (tabla+0)", "constantes (tabla+16)",
                                               "A instancias (s0-3)", "forma / relleno R-P"};
 inline std::atomic<uint64_t> g_lodf_por[LFN] {};
+// (cull17) A del LOD leida por el backing en una pagina vigilada sin bytes propios de la GPU / con bytes de la GPU (a la GPU).
+inline std::atomic<uint64_t> g_lodu_a_vecina {0}, g_lodu_a_gpu {0};
 inline std::atomic<uint64_t> g_lodu_hechos {0}, g_lodu_fallos {0}, g_lodu_saltados {0}, g_lodu_inst {0}, g_lodu_ns {0}, g_lodu_lotes_rotos {0};
 [[nodiscard]] inline bool HizActiva() noexcept {
 	static const bool siempre = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ"); return v != nullptr && v[0] == '1'; }();
@@ -3737,9 +3753,21 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					g_env.lod.fetch_add(1, std::memory_order_relaxed);
 					const int64_t tl0 = AhoraNs();
 					thread_local std::vector<uint8_t> abuf;
+					// (cull17) A (s0-3 = objeto+0xc0) la escribe solo la CPU del juego: Ghidra 0xa1f600 la enlaza como bufer de SOLO
+					// LECTURA del CS 62e514c79526925a (0x1d0d740, slot 0; registro +0xe8 y par +0x70 son los RW de 0x1d0d840). En la
+					// pelea sus paginas quedan vigiladas por bytes VECINOS que escribe la GPU (log 084719: "A instancias" 1400-1900
+					// LOD/5 s fallidos -> LodFalloReciente 1 s y camara movida -> 0-5 % nativo). Si en los bytes de A no hay nada de
+					// la GPU (por bytes, no por pagina), la memoria del juego ES lo que la GPU leeria: se lee por el backing.
 					const auto ptr = [&](uint64_t at, uint64_t n) -> const void* {
 						abuf.resize(n);
-						return leer(at, abuf.data(), n) ? abuf.data() : nullptr;
+						if (!vigilada(at, n)) return crudo(at, abuf.data(), n) ? abuf.data() : nullptr;
+						if (g_bytes_gpu == nullptr || g_bytes_gpu(at, n)) {
+							g_lodu_a_gpu.fetch_add(1, std::memory_order_relaxed);
+							return nullptr;
+						}
+						if (!crudo(at, abuf.data(), n)) return nullptr;
+						g_lodu_a_vecina.fetch_add(1, std::memory_order_relaxed);
+						return abuf.data();
 					};
 					// (paso 3w) Los culls nativos ya encolados (de fotogramas anteriores) usan el estado de ANTES de este LOD:
 					// se espera a que terminen (tope 20 ms; si no, este LOD va a la GPU).
@@ -4265,6 +4293,10 @@ inline void InformeAb(double fot_total) {
 	            static_cast<unsigned long long>(x(g_esclod_falta)), x(g_lodu_espera_ns) / 1e6, static_cast<unsigned long long>(x(g_lodu_espera_tarde)));
 	std::printf("[cull-nativo-ab] LOD fallido por lectura (cull9):");
 	for (int k = 0; k < LFN; ++k) std::printf(" %s %llu%s", kLodFalloPor[k], static_cast<unsigned long long>(g_lodf_por[k].load()), k + 1 < LFN ? "," : "\n");
+	std::printf("[cull17] 5 s: A del LOD en pagina vigilada leida por el backing (sin bytes de la GPU) %llu, con bytes de la GPU (a la GPU) %llu | "
+	            "culls sin esperar a calentarse (LOD unico de la CPU) %llu\n",
+	            static_cast<unsigned long long>(x(g_lodu_a_vecina)), static_cast<unsigned long long>(x(g_lodu_a_gpu)),
+	            static_cast<unsigned long long>(x(g_frio_unico)));
 	std::printf("[cull-nativo-ab] lentos por objeto (cull9, vigia por objeto en vez de global 2 s): marcados %llu, culls a la GPU por eso %llu\n",
 	            static_cast<unsigned long long>(g_lento_marcas.load()), static_cast<unsigned long long>(g_nat.rech[NLento].load()));
 	std::printf("[cull-nativo-ab] traduccion en el envio por partes ms: LOD (copias para la replica) %.2f, cascadas %.2f, culls (muestra y salidas) "
