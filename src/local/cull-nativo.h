@@ -84,6 +84,9 @@ constexpr uint64_t HashCull = 0xf133d4a008c3259dull; // 01.007.000 (E:\dsdump)
 	static const bool r = [] {
 		if (AbLosNombra()) return false;
 		const char* v = std::getenv("KYTY_CULL_NATIVO");
+		// (12-08) KYTY_CULL_CPU=1 es el mismo interruptor (cull del XPRPreRender en la CPU, bits escritos en la memoria del
+		// juego); KYTY_CULL_CPU=2 = solo verificacion (ver Verificar()).
+		if (v == nullptr) { const char* c = std::getenv("KYTY_CULL_CPU"); if (c != nullptr && c[0] == '1') v = c; }
 		// (04/12 08:38) APAGADO por defecto: se colgo tras volver de Boss Rush (log 20261204-082154-306) y otra vez
 		// con 1eafede75. Solo con KYTY_CULL_NATIVO=1 o en A/B.
 		const bool  on = v != nullptr && v[0] == '1';
@@ -102,6 +105,7 @@ constexpr uint64_t HashCull = 0xf133d4a008c3259dull; // 01.007.000 (E:\dsdump)
 [[nodiscard]] inline bool Verificar() noexcept {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_CULL_NATIVO_VERIFICAR");
+		if (v == nullptr) { const char* c = std::getenv("KYTY_CULL_CPU"); if (c != nullptr && c[0] == '2') v = "1"; } // (12-08)
 		const char* ab = std::getenv("KYTY_CONVAR_AB");
 		// (paso 2) Una ventana KYTY_CULL_NATIVO_AB lo enciende tambien: el LOD nativo se lleva siempre y la verificacion
 		// barata (1 de cada N enviado a la GPU y comparado) sigue en todas las ventanas.
