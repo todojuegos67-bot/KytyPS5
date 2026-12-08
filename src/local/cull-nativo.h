@@ -63,6 +63,7 @@
 #include "local/ab-interruptores.h"
 #include "local/local-platform.h" // (paso 2d: hilos de fondo)
 #include "local/sim-cpus.h"       // (12-08 cull-rapido: hilos del grupo segun los hilos simulados)
+#include "local/scene-tags.h"     // (12-08 cull6: nombre del mapa en [cull-mixto], reinicio en cada mundo)
 
 namespace CullNativo {
 
@@ -1690,6 +1691,7 @@ inline bool (*g_vig_hilo)(uint64_t at, uint64_t n)              = nullptr;
 inline std::atomic<uint64_t> g_tro_grande_leidos {0}, g_tro_grande_gpu {0};
 // (vigia) Hasta cuando (AhoraNs) el modo nativo queda en la GPU tras disparar el vigia (0 = libre).
 inline std::atomic<int64_t> g_vigia_gpu_hasta {0};
+inline std::atomic<uint64_t> g_reinicios {0}; // (12-08 recarga) cambios de mundo vistos (ReiniciarMundo)
 inline std::atomic<uint64_t> g_vigia_disparos {0}, g_vigia_etiquetas {0}, g_vigia_antes {0};
 // (vigia) Por donde va cada hilo (para el volcado si el juego deja de enviar): fase y cuando entro.
 inline std::atomic<int>     g_fase_envio {0}, g_fase_render {0}, g_fase_verif {0};
@@ -2245,13 +2247,16 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 	// (paso 2d) 2 hilos por debajo de la prioridad normal (y fuera de KYTY_RENDER_CPUS): no compiten con el render ni con
 	// los hilos del juego (log 20261203-204042-517: +459 ms/s de CPU del proceso en la ventana D).
 	// (paso 3q) 3-4 hilos si hay nucleos (log 20261204-013857: 2 hilos al 65 % y el juego esperando la etiqueta ~2 ms/fot).
-	// KYTY_CULL_NATIVO_HILOS=n lo fija (1-6).
+	// KYTY_CULL_NATIVO_HILOS=n lo fija (1-12).
+	// (12-08 cull6) Hilos logicos - 3 (minimo 2, maximo 9): log 20261208-044623 (12 hilos simulados, 3 en el grupo): el
+	// grupo 2002 ms / 5 s y la etiqueta del XPR esperando 41,9 ms / 5 s, con ~7 hilos libres. Quedan fuera el render, el
+	// hilo del juego que envia y uno de margen; por debajo de normal y fuera de KYTY_RENDER_CPUS (no les quitan CPU).
 	const unsigned n = [] {
-		if (const char* v = std::getenv("KYTY_CULL_NATIVO_HILOS"); v != nullptr && std::atoi(v) >= 1) return std::min(6u, static_cast<unsigned>(std::atoi(v)));
+		if (const char* v = std::getenv("KYTY_CULL_NATIVO_HILOS"); v != nullptr && std::atoi(v) >= 1) return std::min(12u, static_cast<unsigned>(std::atoi(v)));
 		// (12-08 cull-rapido) Los hilos logicos simulados (KYTY_SIM_CPUS) si los hay: en un PC de 12 hilos, 3 (antes se
 		// contaban los reales del PC: hasta 4 hilos compitiendo con el juego y el render en 12).
 		const unsigned hw = SimCpus::Logical(std::thread::hardware_concurrency());
-		return std::clamp(hw / 4u, 2u, 4u);
+		return std::clamp(hw > 5u ? hw - 3u : 2u, 2u, 9u);
 	}();
 	g_nat.n_hilos = n;
 	g_escribir_etiq = [escribir](uint64_t at, const void* d, uint64_t b) -> int { return escribir(at, d, b); };
@@ -2269,7 +2274,11 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 					++g_nat.dormidos;
 					g_nat.cv_trabajo.wait(lock, [] { return !g_nat.q.empty(); });
 					--g_nat.dormidos;
-					for (int k = 0; k < 4 && !g_nat.q.empty(); ++k) {
+					// (12-08 cull6) Repartido entre todos: cada hilo toma su parte (q / hilos, 1-4), no 4 de golpe
+					// (con 11-28 culls/f un hilo se llevaba 4 seguidos y la etiqueta esperaba al mas cargado).
+					const size_t parte = std::clamp<size_t>((g_nat.q.size() + g_nat.n_hilos - 1) / std::max(1u, g_nat.n_hilos), 1, 4);
+					if (g_nat.q.size() > parte && g_nat.dormidos > 0) g_nat.cv_trabajo.notify_one(); // (el resto para otro)
+					for (size_t k = 0; k < parte && !g_nat.q.empty(); ++k) {
 						lote.push_back(std::move(g_nat.q.back()));
 						g_nat.q.pop_back();
 					}
@@ -3450,6 +3459,21 @@ inline void InformeAb(double fot_total) {
 		            static_cast<unsigned long long>(mnp), static_cast<unsigned long long>(mpg), static_cast<unsigned long long>(ml),
 		            static_cast<unsigned long long>(mde), static_cast<unsigned long long>(sal), static_cast<double>(sal) / f,
 		            static_cast<unsigned long long>(vig));
+		// (12-08 cull6) Por mapa (m01..m07, Nexo, Boss Rush): lo de estos 5 s y lo acumulado en el mapa.
+		{
+			struct PorMapa { uint64_t nat = 0, gpu = 0; double fot = 0; };
+			static std::unordered_map<uint32_t, PorMapa> por_mapa; // (solo este hilo: el del informe de 5 s)
+			const uint32_t esc = SceneTags::Current();
+			auto& pm = por_mapa[esc];
+			pm.nat += mn, pm.gpu += mg, pm.fot += fot_total;
+			const double fm = pm.fot > 0 ? pm.fot : 1.0;
+			std::printf("[cull-mixto] mapa %s: 5 s nativos %.1f/fot, GPU %.1f/fot (%.1f %% nativo) | acumulado en el mapa (%.0f fot): nativos "
+			            "%.1f/fot, GPU %.1f/fot (%.1f %% nativo) | reinicios de mundo %llu\n",
+			            esc == 0 ? "?" : SceneTags::Name(esc).c_str(), static_cast<double>(mn) / f, static_cast<double>(mg) / f,
+			            mn + mg ? 100.0 * static_cast<double>(mn) / static_cast<double>(mn + mg) : 0.0, pm.fot, static_cast<double>(pm.nat) / fm,
+			            static_cast<double>(pm.gpu) / fm, pm.nat + pm.gpu ? 100.0 * static_cast<double>(pm.nat) / static_cast<double>(pm.nat + pm.gpu) : 0.0,
+			            static_cast<unsigned long long>(g_reinicios.load(std::memory_order_relaxed)));
+		}
 		// (12-08 cull5) Por que no podian (motivo de cada cull de la primera pasada) y lo aceptado de la HiZ.
 		std::string des;
 		for (int k = 0; k < NN; ++k)
@@ -4256,7 +4280,6 @@ inline void Informe(uint64_t frames) {
 // aprendido del cull nativo apunta a objetos, tablas, registros y bufferes del mundo anterior (direcciones del juego que
 // la carga libera y reutiliza). Se vacia TODO y el modo nativo queda en la GPU 3 s (el vigia: los culls van por la ruta
 // normal) para volver a calentar con el mundo nuevo. Lo llama el hilo que pide la carga (agc.cpp: CullNativoReiniciarMundo).
-inline std::atomic<uint64_t> g_reinicios {0};
 inline void ReiniciarMundo(const char* por) {
 	g_vigia_gpu_hasta.store(AhoraNs() + 3'000'000'000, std::memory_order_release);
 	size_t n_est = 0, n_bl = 0;

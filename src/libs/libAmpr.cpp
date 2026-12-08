@@ -1438,6 +1438,8 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
 
 // Demon's Souls loads a map: its .arealoadlist first (/map/m02_00_00_00/m02_00_00_00.arealoadlist). The map is the
 // scene the pipeline warmup makes the recorded pipelines of (local/scene-tags.h).
+void CullNativoReiniciarMundo(const char* por); // (12-08 cull6) libs/agc.cpp
+
 static void NoteSceneRead(const std::string& path) {
 	constexpr std::string_view Suffix = ".arealoadlist";
 	constexpr size_t           Name   = 12; // m02_00_00_00
@@ -1453,6 +1455,9 @@ static void NoteSceneRead(const std::string& path) {
 	ShaderGate::WaitBeforeWorld(name);
 	SceneTags::Enter(id != 0 ? id : 0x80000000u);
 	VetoCarga::AlCargar(id); // (veto-carga2) every map load (the same map too: a reload reads its list again)
+	// (12-08 cull6) Cada carga de mapa (viajes por el Nexo, mundos 1-5, recarga de muerte): el cull nativo olvida el mundo
+	// anterior (antes solo el comando de carga y el Boss Rush: m02 -> m01 -> m06 seguia con lo aprendido en m02).
+	::CullNativoReiniciarMundo("carga de mapa (.arealoadlist)");
 	SubidaCarga::OnSceneRead(id); // (subida-carga, KYTY_SUBIDA_CARGA: la carga del mapa empieza)
 	// A map's load list: the world (the world gate: frame generation and frames above 60 from here).
 	VideoOut::NoteWorldFile(path.c_str());
