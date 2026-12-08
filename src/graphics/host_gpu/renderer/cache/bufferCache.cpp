@@ -7110,7 +7110,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 static bool CopiaDirectaOn() {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_COPIA_DIRECTA");
-		const bool  r  = v != nullptr && v[0] == '1'; // (estable) apagado por defecto hasta validarlo con un log
+		const bool  r  = !(v != nullptr && v[0] == '0'); // encendido por defecto (=0 lo apaga)
 		std::printf("[copia-lineal] copia directa %s (KYTY_COPIA_DIRECTA=%d): destino escrito por la GPU y origen de la CPU -> "
 		            "los bytes del origen van directos al bufer del destino (sin registrar ni subir ni proteger el origen); "
 		            "linea [copia-lineal] cada 5 s\n",
