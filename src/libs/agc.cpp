@@ -34,6 +34,7 @@
 #include "local/faltas-emu.h" // (faltas-emu, KYTY_FALTAS_EMU)
 #include "local/juego3.h" // (juego3, KYTY_JUEGO3)
 #include "local/perfil-juego.h" // (perfil-juego, KYTY_PERFIL_JUEGO)
+#include "local/tiron-pila.h"   // (tiron-pila, KYTY_MUESTREO_TIRON)
 #include "local/retardo-ab.h" // (causa-juego)
 #include "local/ds-censo-dcb.h" // (w7, KYTY_CENSO_DCB: censo por DCB y sitio del juego)
 #include "local/cull-nativo.h"  // (cull-nativo paso 3: cull del XPR calculado en el envio, hilo del juego)
@@ -1592,6 +1593,7 @@ int KYTY_SYSV_ABI AgcSuspendPoint() {
 	EXIT_IF(g_renderer == nullptr);
 	RetardoAb::OnceSite(65);      // (causa-juego, KYTY_RETARDO=65: fin del fotograma del juego)
 	PerfilJuego::FrameThread();   // (perfil-juego, KYTY_PERFIL_JUEGO: el hilo que llama ahora)
+	TironPila::Suspend(true);     // (tiron-pila, KYTY_MUESTREO_TIRON=1: cierra el fotograma del juego)
 	MedirCull::FinJuego();        // (medir-cull, KYTY_MEDIR_CULL=1: el hilo que cierra el fotograma del juego)
 	Cadena::Suspend(true);        // (cadena 2, KYTY_CADENA)
 	F0Measure::GameSuspend(true); // (f0: the game's frame ends; what follows is its wait for the emulator)
@@ -1603,6 +1605,7 @@ int KYTY_SYSV_ABI AgcSuspendPoint() {
 	Juego3::GameSuspend(false);    // (juego3)
 	F0Measure::GameSuspend(false); // (f0)
 	Cadena::Suspend(false);        // (cadena 2)
+	TironPila::Suspend(false);     // (tiron-pila: abre el fotograma del juego siguiente)
 
 	return OK;
 }

@@ -38,6 +38,7 @@
 #include "f5p1-techo.h" // (f5p1 techo, KYTY_F5P1_TECHO)
 #include "local/gpu-tiempo.h" // (gpu-tiempo)
 #include "f0-measure.h" // (f0)
+#include "tiron-pila.h" // (tiron-pila, KYTY_MUESTREO_TIRON)
 #include "live-counters.h"
 #include "tiron1.h" // (tiron1)
 #include "prot-crece.h" // (prot-crece)
@@ -1456,6 +1457,7 @@ inline void Start() {
 	LiveCensus::g_render = true;
 	LiveCounters::g_single_writer = true;
 	(void)LocalPlatform::CurrentThreadStack(&g_stack_low, &g_stack_high);
+	TironPila::RegistraHilo("render", LocalPlatform::ThreadId(), g_stack_low, g_stack_high); // (tiron-pila)
 	g_render_known.store(true);
 #if defined(_WIN32)
 	if (const char* stall = std::getenv("KYTY_STALL_DUMP_MS"); stall != nullptr && std::atoi(stall) > 0)

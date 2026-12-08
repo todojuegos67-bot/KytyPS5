@@ -1035,6 +1035,8 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/juego3.cpp"
 	"${KYTY_SOURCE_DIR}/local/perfil-juego.h"
 	"${KYTY_SOURCE_DIR}/local/perfil-juego.cpp"
+	"${KYTY_SOURCE_DIR}/local/tiron-pila.h"
+	"${KYTY_SOURCE_DIR}/local/tiron-pila.cpp"
 	"${KYTY_SOURCE_DIR}/local/audio-vigia.h"
 	"${KYTY_SOURCE_DIR}/local/audio-vigia.cpp"
 	"${KYTY_SOURCE_DIR}/local/dyn-multiplier.h"

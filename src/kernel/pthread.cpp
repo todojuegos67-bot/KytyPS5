@@ -2,6 +2,7 @@
 #include "local/f0-measure.h" // (cpu1: the game thread's waits)
 #include "local/unificada-etiq.h" // (E1: the game's waits on labels, measure)
 #include "local/perfil-juego.h" // (perfil-juego, KYTY_PERFIL_JUEGO)
+#include "local/tiron-pila.h" // (tiron-pila, KYTY_MUESTREO_TIRON)
 #include "local/audio-vigia.h" // (audio-vigia: los hilos del juego, para ver que tiene parado el sonido)
 #include "time-census.h"
 
@@ -1323,6 +1324,7 @@ void PthreadInitSelfForMainThread() {
 	g_pthread_self->name            = "MainThread";
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	JuegoMuestreoGuardaHilo(); // (muestreo-juego) handle of the game's MainThread for the spike sampler
+	TironPila::RegistraHilo("MainThread", static_cast<uint64_t>(GetCurrentThreadId())); // (tiron-pila)
 #endif
 	g_pthread_self->guest.thread_id = ++g_pthread_thread_id;
 	g_pthread_self->unique_id       = Common::Thread::GetThreadIdUnique();
@@ -4046,6 +4048,7 @@ static void* RunThread(void* arg) {
 	thread->host_thread_id = os_thread_id;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	JuegoMuestreoGuardaWorker(thread->name.c_str(), os_thread_id); // (muestreo-hilos)
+	TironPila::RegistraHilo(thread->name.c_str(), os_thread_id);    // (tiron-pila: JobWorkers)
 #endif
 	PerfilJuego::Register(thread->name.c_str()); // (perfil-juego, KYTY_PERFIL_JUEGO: muestreador de los hilos del juego)
 	AudioVigia::Register(thread->name.c_str()); // (audio-vigia, KYTY_AUDIO_VIGIA=1 lo enciende)
@@ -4462,6 +4465,7 @@ int KYTY_SYSV_ABI PthreadRename(Pthread thread, const char* name) {
 	thread->name = std::string(name);
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	JuegoMuestreoGuardaWorker(name, thread->host_thread_id); // (muestreo-hilos) renamed after start
+	TironPila::RegistraHilo(name, thread->host_thread_id);    // (tiron-pila)
 #endif
 
 	return OK;
