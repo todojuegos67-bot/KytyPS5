@@ -44,6 +44,14 @@ namespace RnSombras {
 // ---- interruptor (rn-sombras.cpp) ----
 [[nodiscard]] int  Modo();   // 0 apagado, 1 verificar, 2 sustituir
 [[nodiscard]] bool Activo(); // modo != 0, ventana A/B incluida, y rn-envio listo
+// (12-08b) KYTY_RN_SOMBRAS_VERIFICAR=1 (APAGADO por defecto): en modo 2 vuelve el control de antes (1 de cada 16/128
+// instancias comparadas con la capa del emulador, firmas por lista, g_proven) y las lineas [rn-sombras-diag]. Apagado: una
+// cascada SUSTITUYE en cuanto el hilo de render conoce la vista de su capa (g_emu_view; una sola instancia que la aprende
+// al empezar o si la imagen cambia), sin comparar, sin firmas y sin preparar nada en paralelo.
+[[nodiscard]] inline bool VerificarOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_VERIFICAR"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
 
 // ---- hilo del juego (los llama render-nativo.h; `cap` = indice de la captura) ----
 void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio);

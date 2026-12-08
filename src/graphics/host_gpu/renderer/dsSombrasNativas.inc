@@ -2558,7 +2558,10 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 		auto*            image = cache.TryGetImage(R.img[c]);
 		if (image == nullptr || image->backing.image == nullptr || image->backing.sparse != nullptr ||
 		    !image->Overlaps(R.addr[c], 1) || R.layer[c] >= image->backing.layers)
+		{
+			RnSombras::g_emu_view[c].store(0, std::memory_order_release); // (12-08b: que la proxima instancia la aprenda)
 			return no("la imagen de la cascada ya no esta");
+		}
 		ImageViewInfo vi {};
 		vi.format      = image->backing.format;
 		vi.type        = vk::ImageViewType::e2D;
@@ -2568,7 +2571,10 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 		vi.usage       = vk::ImageUsageFlagBits::eDepthStencilAttachment;
 		const vk::ImageView view = image->FindView(vi);
 		if (!view || reinterpret_cast<uint64_t>(static_cast<VkImageView>(view)) != RnSombras::g_emu_view[c].load(std::memory_order_relaxed))
+		{
+			RnSombras::g_emu_view[c].store(0, std::memory_order_release); // (12-08b: que la proxima instancia la aprenda)
 			return no("la vista de la capa no es la grabada");
+		}
 		buffer.EndRendering();
 		buffer.InvalidateGraphicsState();
 		ImageSubresourceRange range {};
@@ -2615,6 +2621,7 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 		}
 		++R.sustituidas[c];
 		R.draws[c] += draws;
+		SombrasCascadas::NotaNativo(c, draws); // (12-08b: [sombras-cascadas] draws nativos por cascada)
 		return; // (la imagen queda en DepthAttachment con su seguimiento del emulador: el siguiente uso hace su Transit)
 	}
 	if (buffer.IsInvalid() || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active() ||

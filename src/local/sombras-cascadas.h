@@ -55,6 +55,12 @@ struct Acc {
 	std::atomic<uint32_t> w {0}, h {0}, slice {0};
 };
 inline Acc g_acc[Slots];
+// (12-08b) Draws de las cascadas SUSTITUIDOS por la lista nativa (rn-sombras, KYTY_SOMBRAS_NATIVAS=1): el hilo de render
+// no los traduce; su ejecucion es la de una lista secundaria. Se cuentan aparte para ver cuanto queda emulado.
+inline std::atomic<uint64_t> g_nat_draws[Slots] {};
+inline void NotaNativo(uint32_t c, uint32_t draws) {
+	if (On() && c < Slots) g_nat_draws[c].fetch_add(draws, std::memory_order_relaxed);
+}
 
 struct State {
 	int      cur   = -1; // cascada en curso (-1: ninguna)
@@ -136,6 +142,7 @@ inline void OnFlip() {
 	static uint64_t          c0     = __rdtsc();
 	static uint32_t          flips  = 0;
 	static uint64_t          prev[Slots][3] {};
+	static uint64_t          prev_nat[Slots] {}; // (12-08b)
 	// (render-ab) Con ventanas de KYTY_CONVAR_AB (lado 3..18 / asiento): una linea por ventana al cambiar; el asiento se tira.
 	static int   shown = 2;
 	const int    side  = MedirFases::g_bda_side.load(std::memory_order_relaxed);
@@ -180,15 +187,19 @@ inline void OnFlip() {
 		prev[i][0] = d;
 		prev[i][1] = t;
 		prev[i][2] = o;
-		if (draws == 0 && ms == 0) continue;
+		const uint64_t n   = g_nat_draws[i].load(std::memory_order_relaxed);
+		const double   nat = static_cast<double>(n - prev_nat[i]) / frames;
+		prev_nat[i]        = n;
+		if (draws == 0 && ms == 0 && nat == 0) continue;
 		total_ms += ms;
 		total_draws += draws;
 		if (at > 0 && at < static_cast<int>(sizeof(line)))
 			at += std::snprintf(line + at, sizeof(line) - static_cast<size_t>(at),
-			                    " | %s %u: %.0f draws/fot %.3f ms/fot (%.2f us/draw, %.1f veces/fot, destino %ux%u capa %u)",
+			                    " | %s %u: %.0f draws/fot %.3f ms/fot (%.2f us/draw, %.1f veces/fot, destino %ux%u capa %u; NATIVOS sin traducir "
+			                    "%.0f draws/fot = %.0f %%)",
 			                    i < 4 ? "cascada" : "extra", i, draws, ms, draws > 0 ? ms * 1000.0 / draws : 0.0, opens,
 			                    g_acc[i].w.load(std::memory_order_relaxed), g_acc[i].h.load(std::memory_order_relaxed),
-			                    g_acc[i].slice.load(std::memory_order_relaxed));
+			                    g_acc[i].slice.load(std::memory_order_relaxed), nat, draws + nat > 0 ? 100.0 * nat / (draws + nat) : 0.0);
 	}
 	std::printf("%s | total %.0f draws/fot %.3f ms/fot (0 = la mas cercana, 3 = la mas lejana)\n", line, total_draws, total_ms);
 	std::fflush(stdout);

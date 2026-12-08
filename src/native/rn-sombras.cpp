@@ -179,7 +179,10 @@ std::atomic<uint32_t> g_firma_ok_visto[4] {};          // g_ok_seguidas cuando s
 	uint64_t h = 0xcbf29ce484222325ull;
 	const auto mx = [&](uint64_t x) { h = (h ^ x) * 0x100000001b3ull; h ^= h >> 29u; };
 	mx(d.vs), mx(d.frag), mx(d.index32), mx(d.ras_modo), mx(d.ras_ok), mx(d.snap_mask);
-	for (uint32_t i = 0; i < 7; ++i) mx(d.snap[i]); // PGM ES/PS hi/lo, lista GS, s10
+	// (12-08b, log 20261208-043103-978: "firmas aprobadas 1024" = tabla LLENA y "NO sustituidas por firma nueva" 9119 de
+	// 9147 en la cascada 3) snap[4..5] (lista GS) y snap[6] (s10, desplazamiento de instancia) son direcciones de la memoria
+	// POR FOTOGRAMA (anillo): cada fotograma una firma nueva -> nunca aprobada. Solo el estado estable: PGM ES/PS hi/lo.
+	for (uint32_t i = 0; i < 4; ++i) mx(d.snap[i]);
 	return h | 1u; // (0 = hueco)
 }
 bool FirmaEsta(std::atomic<uint64_t>* t, uint64_t f) {
@@ -264,8 +267,12 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 	if (g_apagada[c].load(std::memory_order_relaxed)) return Suma(c, CApagadas); // (imagen distinta: ni lista ni GPU)
 	// (12-03) Sustituida, pero 1 de cada 16 instancias sigue VERIFICANDO: un error la devuelve a la emulada (g_proven = false).
 	static std::atomic<uint32_t> n_sus[4] {};
-	e.sustituir = Modo() == 2 && g_proven[c].load(std::memory_order_acquire) &&
-	              (n_sus[c].fetch_add(1, std::memory_order_relaxed) & (g_ok_seguidas[c].load(std::memory_order_relaxed) >= 64u ? 127u : 15u)) != 0;
+	if (Modo() == 2 && !VerificarOn())
+		// (12-08b) Sin control: sustituir siempre que la vista de la capa ya se conozca (si no, esta instancia la aprende).
+		e.sustituir = g_emu_view[c].load(std::memory_order_acquire) != 0;
+	else
+		e.sustituir = Modo() == 2 && g_proven[c].load(std::memory_order_acquire) &&
+		              (n_sus[c].fetch_add(1, std::memory_order_relaxed) & (g_ok_seguidas[c].load(std::memory_order_relaxed) >= 64u ? 127u : 15u)) != 0;
 	// (12-07i) con 64 comparaciones buenas seguidas el control pasa de 1 de cada 16 a 1 de cada 128 (un error lo devuelve a 16)
 	if (!e.sustituir) {
 		// VERIFICAR: un punto vacio al inicio del ambito (el hilo de render prepara ahi la imagen propia A[c]).
@@ -1034,7 +1041,9 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		                e.dibujos.end());
 	if (sustituir && e.dibujos.empty()) sustituir = false;
 	// (12-08) Firma por lista: VERIFICAR anota las firmas; SUSTITUIR exige que todas esten aprobadas.
-	if (!e.sustituir) {
+	if (!VerificarOn()) {
+		// (12-08b) sin control no hay firmas: nada que anotar ni que exigir
+	} else if (!e.sustituir) {
 		for (const Dibujo& dr: e.dibujos) FirmaPon(g_firma_pend[c], FirmaDe(dr));
 	} else if (sustituir) {
 		for (const Dibujo& dr: e.dibujos)
@@ -1045,6 +1054,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			}
 		if (sustituir) Suma(c, CFirmaOk);
 	}
+	// (12-08b) En =2 una instancia que no se puede sustituir no se prepara (ni mallas ni comandos): sin doble coste.
+	if (e.sustituir && !sustituir) return descartar(COmitidos);
 	const uint64_t vista = sustituir ? g_emu_view[c].load(std::memory_order_acquire)
 	                                 : g_vk.a_view[c].load(std::memory_order_acquire);
 	if (pipe == VK_NULL_HANDLE || layout == VK_NULL_HANDLE || vista == 0 || ancho == 0) return descartar(CSinVk);
@@ -1221,7 +1232,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	if (!RenderNativo::Lee(e.cam, cam.cpu, 0x720)) return descartar(CSinCamara);
 	parte(CNsMallas);
 	if (tarde()) return descartar(CTarde);
-	Diagnostico(c, e, cam.cpu, enl.data(), d);
+	if (VerificarOn()) Diagnostico(c, e, cam.cpu, enl.data(), d); // (12-08b: diagnostico solo con el control)
 	if (MallasGpuRefresco()) {
 		std::sort(refresco.begin(), refresco.end(), [](const MallaGpu& a, const MallaGpu& b) { return a.entrada < b.entrada; });
 		refresco.erase(std::unique(refresco.begin(), refresco.end(), [](const MallaGpu& a, const MallaGpu& b) { return a.entrada == b.entrada; }),

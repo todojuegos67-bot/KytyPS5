@@ -79,6 +79,7 @@ extern volatile std::atomic<uint32_t> kyty_local_fill_clear_mode; // (textureCac
 
 #include "native/rn/rn-fases.h" // (render-nativo F6e: fases por dispatch, solo medida)
 #include "local/onda-dump-gpu.inc" // (onda4: KYTY_ONDA_DUMP, F12 image sequence)
+#include "local/sombras-cascadas.h" // (12-08b: draws nativos de rn-sombras por cascada)
 
 namespace Libs::Graphics {
 
