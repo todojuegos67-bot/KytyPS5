@@ -1130,7 +1130,7 @@ void Install(Program* program) {
 	InstallBufNativo(program); // (BUF-NATIVO) eboot.bin only; KYTY_BUF_NATIVO=1 turns it on (off by default)
 	InstallFrameNativo2(program); // (FRAME-NATIVO2 v7) KYTY_FRAME_NATIVO2=1 only: NextFrame hook
 	InstallArenaDueno(program); // (ARENA-DUENO) eboot.bin only; KYTY_ARENA_DUENO=1, off by default (medidor)
-	InstallMallaNativa(program); // (MALLA-NATIVA) eboot.bin only; on by default; KYTY_MALLA_NATIVA=0 turns it off
+	InstallMallaNativa(program); // (MALLA-NATIVA) eboot.bin only; off by default since 12-08 b; KYTY_MALLA_NATIVA=1 turns it on
 	InstallLinearCopyHook(program); // (render4) eboot.bin only; KYTY_DS_LINEAR_COPY_HOOK, off by default
 	InstallNativoPaseHook(program); // (F5 pase 1) eboot.bin only; KYTY_NATIVO_PASE_SSRCLEAR=1|2, off by default
 	InstallDrawLoopHook(program); // (render1) eboot.bin only; KYTY_RENDER1=1|2|3, off by default (the hook observes only)

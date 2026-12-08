@@ -1,5 +1,5 @@
 #pragma once
-// (MALLA-NATIVA) encendido por defecto (KYTY_MALLA_NATIVA=0 lo apaga): las mallas del juego en un VkBuffer propio, desde el codigo
+// (MALLA-NATIVA) APAGADO por defecto desde el 08/12 b (KYTY_MALLA_NATIVA=1 lo enciende): las mallas del juego en un VkBuffer propio, desde el codigo
 // del juego y sin vigilar ni proteger su memoria (el camino de BUF-NATIVO colgaba: 11-24 09:08).
 //
 // Ghidra/objdump 01.007.000:
@@ -185,7 +185,7 @@ namespace MallaNativa {
 inline bool On() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_MALLA_NATIVA");
-		return !(v != nullptr && v[0] == '0'); // (08/12) ENCENDIDO por defecto otra vez (lo pide el usuario; VRAM: [vram-emu] 'bufferCache propios' 20-48 MiB en 060114-173 y 194541-324; los 768 MiB de 'otros' son el anillo ReBAR, no esto); KYTY_MALLA_NATIVA=0 lo apaga. (mem28) estuvo APAGADO. Antes: (07/12) ENCENDIDO por defecto: probado por el usuario (log 20261207-060114-173: 99,8 % de mallas nativas, sin fallos graficos, reescritos tras soltar 0); KYTY_MALLA_NATIVA=0 lo apaga
+		return v != nullptr && v[0] == '1'; // (08/12 b) APAGADO por defecto: crash GPU (Device fault, read invalid 0x631a000 sin ningun bufer BDA que la contenga = coherente con un VkBuffer de malla, que se crea sin BDA y no entra en el registro de fallos) en el log 20261208-023813-458 (b067222, ~21 s en Boletaria) y device lost en 20261207-062550-310 y 073153-911, los tres con MALLA-NATIVA encendida. =1 lo enciende. Antes: (08/12) ENCENDIDO por defecto otra vez (lo pide el usuario; VRAM: [vram-emu] 'bufferCache propios' 20-48 MiB en 060114-173 y 194541-324; los 768 MiB de 'otros' son el anillo ReBAR, no esto); KYTY_MALLA_NATIVA=0 lo apaga. (mem28) estuvo APAGADO. Antes: (07/12) ENCENDIDO por defecto: probado por el usuario (log 20261207-060114-173: 99,8 % de mallas nativas, sin fallos graficos, reescritos tras soltar 0); KYTY_MALLA_NATIVA=0 lo apaga
 	}();
 	return on;
 }
