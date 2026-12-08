@@ -2321,7 +2321,25 @@ void ReturnWorker(std::string why) {
 		std::fflush(stdout);
 		if (now.map != kNexusUid) return fail("la vuelta al Nexo cargo otro mapa");
 	} else if (now.map != e.map) return fail("otro mapa");
-	if (d_boss != 0 || d_flags > 16) return fail("banderas de evento distintas");
+	// (br-nexo-banderas) Ghidra FUN_002a7460 (SetEventFlag, flag < 0xc80, block 1..8): if block == byte bits+0x3cd3 (the
+	// loaded block) the bit is bits[flag >> 3], else bits + 0x8d0 + 400 * (block - 1) + (flag >> 3). So bytes 0..399
+	// (flags 0..0xc7f) are a WINDOW of the loaded map's block (they change with the map; its own copy is the per-block
+	// area), and bytes 400..0x8cf (global progress: bosses 4096+, NPC, doors...) + the 8 block copies are the game's.
+	// Going to the Nexus (another map) the window holds the Nexus block: only the rest is compared.
+	int d_cmp = d_flags;
+	if (nexo) {
+		constexpr size_t kWin = 400; // flags 0..0xc7f
+		int              d_win = 0;
+		for (size_t i = 0; i < std::min<size_t>(kWin, std::min(e.flags.size(), now.flags.size())); i++)
+			d_win += std::popcount(static_cast<uint8_t>(e.flags[i] ^ now.flags[i]));
+		d_cmp = d_flags - d_win;
+		std::printf("[bossrush] comprobacion Nexo: se IGNORAN %d bandera(s) del mapa cargado (eventos 0..0xc7f, bytes 0..399: ventana del bloque actual, "
+		            "bloque 0x3cd3); se COMPRUEBAN las de la partida (bytes 400..0x%zx: globales + copias de los 8 bloques + zona 0x2b1c): %d distinta(s) "
+		            "+ %d zona, jefes %d; mapa y lugar: destino el Nexo (no se compara con la entrada)\n",
+		            d_win, now.flags.size() - 1, d_cmp, d_flags2, d_boss);
+		std::fflush(stdout);
+	}
+	if (d_boss != 0 || d_cmp > 16) return fail("banderas de evento distintas");
 	if (now.souls != e.souls || now.form != e.form) return fail("almas o forma distintas");
 	// 4. The exact place (the saved one is the place of the game's save at entry): the game's own warp request if > 3 m off.
 	if (!nexo && e.place && now.place && dist > 3.0f) { // (br-nexo: in the Nexus, its own start)
