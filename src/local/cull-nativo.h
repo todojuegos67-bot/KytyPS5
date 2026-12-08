@@ -62,6 +62,7 @@
 
 #include "local/ab-interruptores.h"
 #include "local/local-platform.h" // (paso 2d: hilos de fondo)
+#include "local/sim-cpus.h"       // (12-08 cull-rapido: hilos del grupo segun los hilos simulados)
 
 namespace CullNativo {
 
@@ -526,7 +527,10 @@ inline std::atomic<int>*     g_slot_hiz_cpu = nullptr;
 		return r;
 	}();
 	if (g_hiz_cpu_off.load(std::memory_order_relaxed)) return false;
-	return env || Interruptor(g_slot_hiz_cpu, "KYTY_CULL_HIZ_CPU");
+	// (12-08 cull-rapido) Ya no sigue a KYTY_CULL_NATIVO=1: solo KYTY_CULL_HIZ_CPU=1 o su ventana A/B. Log 20261208-035644-235:
+	// con ella el modo nativo tomaba los objetos que la HiZ de la GPU recorta mucho (visibles GPU 375 / CPU 3890, +937 %) y el
+	// render tenia que dibujar +40 % de draws de tabla por fotograma (4730 frente a 3383).
+	return env || (AbLosNombra() && Interruptor(g_slot_hiz_cpu, "KYTY_CULL_HIZ_CPU"));
 }
 // HiZ disponible y encendida: nullptr si no.
 [[nodiscard]] inline const HizCpu* HizCpuUsable() noexcept {
@@ -2012,6 +2016,14 @@ inline void Fase(int f) noexcept {
 	if (t_fase0 != 0 && f >= 0 && f < FN) g_nat.fase_ns[f].fetch_add(static_cast<uint64_t>(a - t_fase0), std::memory_order_relaxed);
 	t_fase0 = a;
 }
+// (12-08 cull-rapido) Coste total del cull nativo en el hilo de render (todo el gancho de renderCompute, cualquier dispatch).
+inline std::atomic<uint64_t> g_render_total_ns {0}, g_render_total_n {0}, g_render_total_max {0};
+inline void NotaRenderTotal(uint64_t ns) noexcept {
+	g_render_total_ns.fetch_add(ns, std::memory_order_relaxed);
+	g_render_total_n.fetch_add(1, std::memory_order_relaxed);
+	uint64_t m = g_render_total_max.load(std::memory_order_relaxed);
+	while (ns > m && !g_render_total_max.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
+}
 inline void NotaHook(uint64_t ns) noexcept {
 	const int l = VentanaNativa() ? 1 : 0;
 	g_nat.hook_ns[l].fetch_add(ns, std::memory_order_relaxed);
@@ -2215,7 +2227,9 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 	// KYTY_CULL_NATIVO_HILOS=n lo fija (1-6).
 	const unsigned n = [] {
 		if (const char* v = std::getenv("KYTY_CULL_NATIVO_HILOS"); v != nullptr && std::atoi(v) >= 1) return std::min(6u, static_cast<unsigned>(std::atoi(v)));
-		const unsigned hw = std::thread::hardware_concurrency();
+		// (12-08 cull-rapido) Los hilos logicos simulados (KYTY_SIM_CPUS) si los hay: en un PC de 12 hilos, 3 (antes se
+		// contaban los reales del PC: hasta 4 hilos compitiendo con el juego y el render en 12).
+		const unsigned hw = SimCpus::Logical(std::thread::hardware_concurrency());
 		return std::clamp(hw / 4u, 2u, 4u);
 	}();
 	g_nat.n_hilos = n;
@@ -2511,7 +2525,9 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		// (paso 3f) Vuelve el rechazo SIEMPRE: en 3e (log 20261203-223048) dejarlos pasar con la HiZ de la CPU dio una PISADA
 		// (salidas 0x200c92000/0x200c27180/0x200c94390) y el grupo de hilos de 270 a 710 ms por 5 s.
 		if (h < 0.0f) return no(NHizDesc);
-		if (h > HizMax() && HizCpuUsable() == nullptr) return no(NHizMucho); // (hiz-cpu: con HiZ en la CPU, nativo)
+		// (12-08 cull-rapido) Sin excepcion por la HiZ de la CPU: quita mucho menos que la de la GPU (log 035644-235: SOBRAN con
+		// HiZ 86 % de lo visible en la CPU) y esos trozos de mas los dibuja el render. Nativo solo si la GPU casi no recorta.
+		if (h > HizMax()) return no(NHizMucho);
 	}
 	// Las salidas: sin bytes de la GPU (si no, la escritura de la CPU chocaria con lo que la GPU posee ahi).
 	for (int k = 0; k < 4; ++k) {
@@ -2593,7 +2609,9 @@ inline std::atomic<uint64_t>                              g_esclod_ok {0}, g_esc
 inline std::atomic<uint64_t> g_lodu_hechos {0}, g_lodu_fallos {0}, g_lodu_saltados {0}, g_lodu_inst {0}, g_lodu_ns {0}, g_lodu_lotes_rotos {0};
 [[nodiscard]] inline bool HizActiva() noexcept {
 	static const bool siempre = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ"); return v != nullptr && v[0] == '1'; }();
-	return siempre || Interruptor(g_slot_hiz, "KYTY_CULL_NATIVO_HIZ_AB");
+	// (12-08 cull-rapido) Ya no con KYTY_CULL_NATIVO=1: la copia de la HiZ a la CPU (descarga de toda la cadena de mips cada
+	// 8 ms, dos EndRendering + barrera AllCommands->Host, un bufer Vulkan nuevo y dos memcpy enteros) iba en el hilo de render.
+	return siempre || (AbLosNombra() && Interruptor(g_slot_hiz, "KYTY_CULL_NATIVO_HIZ_AB"));
 }
 [[nodiscard]] inline int HizVolcar() noexcept {
 	static const int n = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ_VOLCAR"); return v != nullptr ? std::atoi(v) : 0; }(); // (12-04: 0 por defecto, sin E/S a disco en el hilo de render)
@@ -3289,7 +3307,8 @@ inline void NotaSaltado(bool saltado) noexcept {
 	(saltado ? g_nat.asent_nativo_saltado : g_nat.asent_nativo_vigilado).fetch_add(1, std::memory_order_relaxed);
 }
 inline void InformeAb(double fot_total) {
-	if (!Verificar() || g_slot_ab == nullptr) return;
+	// (12-08 cull-rapido) Tambien con KYTY_CULL_NATIVO=1 (antes solo en A/B: la prueba 035644-235 salio sin REPARTO ni esperas).
+	if (!Verificar() || (g_slot_ab == nullptr && !Defecto())) return;
 	const auto x = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
 	std::string mot;
 	for (int i = 0; i < NN; ++i)
@@ -3970,6 +3989,17 @@ inline void Informe(uint64_t frames) {
 	if (now - last < 5'000'000'000ll || !g_c.ultimo.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
 	const uint64_t f0 = g_c.frames0.exchange(frames, std::memory_order_relaxed);
 	g_volcados.store(0, std::memory_order_relaxed); // (v10) otra tanda de volcados en la ventana siguiente
+	{ // (12-08 cull-rapido) lo que cuesta el cull nativo en el hilo de render, por fotograma
+		const double   fr = frames > f0 ? static_cast<double>(frames - f0) : 0.0;
+		const uint64_t rn = g_render_total_ns.exchange(0, std::memory_order_relaxed), rc = g_render_total_n.exchange(0, std::memory_order_relaxed),
+		               rm = g_render_total_max.exchange(0, std::memory_order_relaxed);
+		std::printf("[cull-nativo-render] 5 s, %.0f fot: coste del cull nativo en el hilo de render %.3f ms/fot (%llu ganchos, %.2f us cada uno, "
+		            "el mayor %.3f ms) | HiZ a la CPU %s | grupo de hilos %u\n",
+		            fr, fr > 0 ? static_cast<double>(rn) / 1e6 / fr : 0.0, static_cast<unsigned long long>(rc),
+		            rc ? static_cast<double>(rn) / 1e3 / static_cast<double>(rc) : 0.0, static_cast<double>(rm) / 1e6,
+		            HizActiva() ? "ENCENDIDA" : "apagada", g_nat.n_hilos);
+		std::fflush(stdout);
+	}
 	InformeAb(frames > f0 ? static_cast<double>(frames - f0) : 0.0); // (paso 2)
 	const double   fot = frames > f0 ? static_cast<double>(frames - f0) : 0.0;
 	auto           x   = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
