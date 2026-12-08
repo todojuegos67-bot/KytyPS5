@@ -365,14 +365,19 @@ class Wave:
                     mm = _re.match(r'buffer_load_dword(x(\d))?$', op)
                     nc = int(mm.group(2)) if mm.group(1) else 1
                 res = np.zeros((nc, N), dtype=np.uint32)
+                # (sombras19) dentro / fuera como el emulador: palabra < palabras de [base, base + tamano), tamano =
+                # stride x registros o registros (bytes) con stride 0 (spirvEmitterMemory.cpp / ScalarBufferSize)
+                size = nrec if stride == 0 else stride * nrec
+                def en(ix, rel):
+                    a_rel = (0 if stride == 0 else ix * stride) + rel
+                    return (a_rel & ~3) + 4 <= size
                 for l in range(N):
                     if not exec_[l]: continue
                     ix = int(idx[l])
-                    inb = ix < nrec
                     a = base + ix * stride + offs
                     if not fmtd:
                         for k in range(nc):
-                            res[k, l] = mem.rd32(a + 4 * k) if inb else 0
+                            res[k, l] = mem.rd32(a + 4 * k) if en(ix, offs + 4 * k) else 0
                     else:
                         f = (w[3] >> 12) & 0x7f
                         bits, offsl, packed, t = fmt_layout(f)
@@ -381,7 +386,7 @@ class Wave:
                             sel = (w[3] >> (3 * oc)) & 7
                             if sel == 0: v = 0
                             elif sel == 1: v = 1 if t in ('uint', 'sint') else 0x3f800000
-                            elif inb: v = decode_comp(mem, a, f, (sel - 4) % ncomp)
+                            elif en(ix, offs + (0 if packed else offsl[(sel - 4) % ncomp] // 8)): v = decode_comp(mem, a, f, (sel - 4) % ncomp)
                             else: v = 0
                             res[oc, l] = v
                 for k in range(nc): wr(d[1] + k, res[k])

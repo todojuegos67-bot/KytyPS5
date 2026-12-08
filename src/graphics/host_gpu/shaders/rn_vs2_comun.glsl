@@ -245,20 +245,35 @@ uint fmt_comp(uint f, uint a, uint c) { // el componente c del elemento en el by
 	return ufloat_bits(raw, bits);
 }
 
+// (sombras19, log 20261208-215509-693: fd43f583 en c2 con un flujo de stride 0 y 4 registros -[4] w3 0x30038fac- y
+// comparacion de control distinta) Dentro / fuera como el EMULADOR, no "indice < registros": el traductor
+// (spirvEmitterMemory.cpp) liga el bufer de [base, base + tamano) -tamano = stride x registros, o registros en BYTES con stride
+// 0 (ResourceMaterialization ScalarBufferSize)- con la direccion = indice x stride + offset (stride 0: solo el offset) y lee
+// cada palabra si su indice es < las palabras del bufer (EmitMemoryElementInBounds: OpULessThan con la longitud; el
+// dispositivo, igual). Con stride 0 la leen TODOS los vertices (antes solo los de indice < registros: el resto a 0).
+bool en_v(uint stride, uint nrec, uint idx, uint rel) { // rel: byte de la palabra dentro del registro
+	if (stride == 0u) return (rel & ~3u) + 4u <= nrec;
+	if (idx >= nrec) return false;
+	if (nrec > 0xffffffffu / stride) return true; // (flujo enorme: sin cuenta en 32 bits; dentro si indice < registros)
+	uint a = idx * stride + rel;
+	return (a & ~3u) + 4u <= nrec * stride;
+}
+
 uvec4 bfmt(int rec, uint idx, uint off) {
 	uint mo = ubo(rec), stride = ubo(rec + 1), nrec = ubo(rec + 2), w3 = ubo(rec + 3);
 	uint f  = (w3 >> 12u) & 0x7fu;
 	uint t  = fmt_tipo(f);
 	uint n  = fmt_ncomp(f);
 	uint one = (t == 1u || t == 2u) ? 1u : 0x3f800000u;
-	bool inb = idx < nrec;
 	uint a   = mo + idx * stride + off;
 	uint r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u;
 	for (uint o = 0u; o < 4u; o++) {
 		uint sel = (w3 >> (3u * o)) & 7u;
 		uint v   = 0u;
+		uint cc  = (sel - 4u) % n;
+		uint rel = off + (fmt_empaquetado(f) ? 0u : fmt_boff(f, cc) / 8u); // (la palabra del componente)
 		if (sel == 1u) v = one;
-		else if (sel >= 4u && inb) v = fmt_comp(f, a, (sel - 4u) % n);
+		else if (sel >= 4u && en_v(stride, nrec, idx, rel)) v = fmt_comp(f, a, cc);
 		if (o == 0u) r0 = v;
 		else if (o == 1u) r1 = v;
 		else if (o == 2u) r2 = v;
@@ -269,5 +284,5 @@ uvec4 bfmt(int rec, uint idx, uint off) {
 
 uint bdw(int rec, uint idx, uint off) {
 	uint mo = ubo(rec), stride = ubo(rec + 1), nrec = ubo(rec + 2);
-	return idx < nrec ? meshw((mo + idx * stride + off) >> 2u) : 0u;
+	return en_v(stride, nrec, idx, off) ? meshw((mo + idx * stride + off) >> 2u) : 0u;
 }

@@ -340,7 +340,12 @@ void Cerrar(uint64_t ahora) {
 		if (!g_proven[c].load(std::memory_order_relaxed) && !g_apagada[c].load(std::memory_order_relaxed)) listo = false;
 	}
 	std::lock_guard lk(g_mx);
-	const bool tarde = ahora - g_t0 > 120'000'000'000ull;
+	// (sombras19, log 20261208-215509-693 linea 25003: "sin cascadas dibujadas desde el evento en 18446744073709.6 ms" y c1 0/0) `ahora`
+	// se toma en OnOpen ANTES del cerrojo; si otro hilo lanzo un evento entretanto, g_t0 > ahora y la resta sin signo daba
+	// la vuelta: "tarde" -> el evento recien abierto se cerraba al instante sin cascadas. La hora, aqui dentro y sin pasarse.
+	ahora = std::max(ahora, RnEnvio::AhoraNs());
+	const uint64_t dt    = ahora > g_t0 ? ahora - g_t0 : 0u;
+	const bool     tarde = dt > 120'000'000'000ull;
 	if (!(alguna && listo) && !tarde) return;
 	if (!g_pend.exchange(false)) return;
 	// (revalidado: el control 1/16 sigue kCtrlNs desde AHORA, no desde el evento -una carga larga se lo comeria-)
@@ -351,7 +356,7 @@ void Cerrar(uint64_t ahora) {
 	            "c2 %llu/%llu c3 %llu/%llu | validadas: c0 %s c1 %s c2 %s c3 %s | listas de antes del evento no usadas %llu, comparaciones "
 	            "de antes tiradas %llu, tramos con otro destino en el DCB %llu, con otro tamano %llu\n",
 	            EvNombre[g_tipo], g_det, !alguna ? "sin cascadas dibujadas desde el evento" : !listo ? "SIN REVALIDAR (sigue el emulador)" : "REVALIDADO",
-	            double(ahora - g_t0) / 1e6, w(g_emu[0].load()), w(g_inst[0].load()), w(g_emu[1].load()), w(g_inst[1].load()),
+	            double(dt) / 1e6, w(g_emu[0].load()), w(g_inst[0].load()), w(g_emu[1].load()), w(g_inst[1].load()),
 	            w(g_emu[2].load()), w(g_inst[2].load()), w(g_emu[3].load()), w(g_inst[3].load()),
 	            g_proven[0].load() ? "SI" : g_apagada[0].load() ? "apagada" : "no", g_proven[1].load() ? "SI" : g_apagada[1].load() ? "apagada" : "no",
 	            g_proven[2].load() ? "SI" : g_apagada[2].load() ? "apagada" : "no", g_proven[3].load() ? "SI" : g_apagada[3].load() ? "apagada" : "no",
@@ -1860,14 +1865,14 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 				for (uint32_t k = 0; k < 4; ++k)
 					std::printf("[rn-sombras-vs2] cascada %u: VS2 %s%s (comparaciones de control con VS2: buenas %llu, malas %llu; racha buena %u, mala %u) | "
 					            "descritos %llu, dejados al emulador %llu, grabados %llu, en tramos sustituidos %llu | sin malla %llu, sin textura %llu, "
-					            "indices negativos (descompresion) %llu, flujo grande sin acotar %llu, recopias GPU->GPU %llu | instancias de control del "
+					            "indices negativos (descompresion) %llu, flujo grande sin acotar %llu, recopias GPU->GPU %llu, datos releidos al cerrar distintos %llu (no releibles %llu) | instancias de control del "
 					            "VS2 %llu (tope 64 desde el ultimo reintento: %llu)\n",
 					            k, g_vs2_veto[k].load() ? "VETADO (lo dibuja el emulador)" : g_vs2_proven[k].load() ? "VALIDADO" : "sin validar",
 					            g_vs2_veto[k].load() ? (g_vs2_veto_por[k].load() == 1u ? " por comparaciones malas" : " por no validarse") : "",
 					            w(g_vs2_cmp_ok[k].load()), w(g_vs2_cmp_mal[k].load()), g_vs2_ok_run[k].load(),
 					            g_vs2_mal_run[k].load(), w(g_c[k][CVs2Vistos].load()), w(g_c[k][CVs2Fuera].load()), w(g_c[k][CVs2Grabados].load()),
 					            w(g_c[k][CVs2Sus].load()), w(g_c[k][CVs2SinMalla].load()), w(g_c[k][CVs2SinTex].load()), w(g_c[k][CVs2Neg].load()),
-					            w(g_c[k][CVs2Grande].load()), w(g_c[k][CVs2Recopia].load()), w(g_c[k][CVs2Control].load()),
+					            w(g_c[k][CVs2Grande].load()), w(g_c[k][CVs2Recopia].load()), w(g_c[k][CVs2Releido].load()), w(g_c[k][CVs2ReleerMal].load()), w(g_c[k][CVs2Control].load()),
 					            w(g_c[k][CVs2Control].load() - g_vs2_control_base[k].load()));
 				std::printf("[rn-sombras-vaciado] cache de mallas + tabla de texturas: vaciados %llu (cambio de mundo %llu, llenas %llu; %llu ms en "
 				            "total)%s | sin sitio: mallas %llu, texturas %llu | instancias dibujadas por el emulador mientras se vaciaba: c0 %llu c1 %llu "
@@ -2230,6 +2235,33 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			if (dr.vs2 < 0 || static_cast<size_t>(dr.vs2) >= e.vs2v.size() || vs2_lay == VK_NULL_HANDLE) continue;
 			RnVs2::Desc&   vd = e.vs2v[static_cast<size_t>(dr.vs2)];
 			const uint32_t pg = vd.prog;
+			{
+				// (sombras19, log 20261208-215509-693 [rn-sombras-vs2-volcado]: fd43f583 en c3 con la fila de su instancia
+				// -UBO[6..]- distinta en cada fotograma -0x3f5368bb, 0x3f12c538, 0xb362444b: un objeto que gira- y la comparacion de
+				// control corrida 9,8e-5) Los datos del VS2 (filas, datos escalares, V#, T#) se leian al DESCRIBIR el draw; el
+				// juego los escribe despues del paquete y el emulador lee los de cuando ejecuta. Al cerrar el ambito se vuelven a
+				// leer con lo mismo (lista, camara, s10) y se usan los de ahora si los flujos y texturas siguen siendo los mismos.
+				// KYTY_RN_SOMBRAS_VS2_RELEER=0 lo apaga.
+				// (APAGADO por defecto, =1 lo enciende: en el mismo log las filas de los VS de siempre al EJECUTAR el emulador son
+				// las de describir -c0 iguales 17522 / cambiadas 126; c1-c3 0 cambiadas- mientras que al cerrar el ambito
+				// difieren en el 4-20 %: lo leido al cerrar NO es lo que ve el emulador)
+				static const bool releer_vs2 = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_VS2_RELEER"); return v != nullptr && v[0] == '1'; }();
+				if (releer_vs2 && pg < RnVs2::ProgsN) {
+					RnVs2::Desc& d2 = *[] { thread_local auto* x = new RnVs2::Desc; return x; }();
+					uint32_t     mot = 0;
+					if (RnVs2::Describir(pg, [](uint64_t a, void* o, uint64_t n) { return RenderNativo::Lee(a, o, n); }, vd.lista, vd.cam_src,
+					                     vd.cam_bytes, vd.s10, d2, mot) &&
+					    d2.nv == vd.nv && d2.nt == vd.nt && std::memcmp(d2.vsh, vd.vsh, sizeof(vd.vsh)) == 0 &&
+					    std::memcmp(d2.tsh, vd.tsh, sizeof(vd.tsh)) == 0 && std::memcmp(d2.ssh, vd.ssh, sizeof(vd.ssh)) == 0) {
+						if (std::memcmp(d2.ubo, vd.ubo, sizeof(vd.ubo)) != 0) {
+							std::memcpy(vd.ubo, d2.ubo, sizeof(vd.ubo));
+							Suma(c, CVs2Releido);
+						}
+					} else {
+						Suma(c, CVs2ReleerMal);
+					}
+				}
+			}
 			if (pg >= RnVs2::ProgsN || pg >= Vk::Vs2Max) continue;
 			const auto pp = static_cast<VkPipeline>(reinterpret_cast<void*>(g_vk.vs2_pipe[pg][(dr.frag != 0 ? 1u : 0u) + (sin_zclip ? 2u : 0u)].load(std::memory_order_acquire)));
 			if (pp == VK_NULL_HANDLE) continue;

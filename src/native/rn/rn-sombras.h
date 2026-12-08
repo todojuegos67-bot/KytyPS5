@@ -582,6 +582,8 @@ enum Cuenta : uint32_t {
 		CVs2Grande,    // (sombras17) VS2 con un flujo de > 16 MiB que no se pudo acotar a sus indices (args ilegibles, > 16 MiB aun)
 		CVaciando,     // (sombras17) instancias dibujadas por el emulador mientras se vacia la cache de mallas / texturas
 		CVs2Recopia,   // (sombras19) recopias GPU->GPU pedidas para indices / flujos VS2 escritos por la GPU
+		CVs2Releido,   // (sombras19) VS2 cuyos datos (UBO) cambiaron entre describir y cerrar el ambito (se usan los de cerrar)
+		CVs2ReleerMal, // (sombras19) VS2 que al cerrar ya no se describen igual (flujos/texturas distintos): se quedan los de antes
 	Cuentas
 };
 inline std::atomic<uint64_t> g_c[4][Cuentas] {};

@@ -127,6 +127,9 @@ struct Desc {
 	uint8_t  vol[MaxV] {};    // flujo con base en la camara: no se copia (registros 0); solo vale si no hay indices negativos
 	uint8_t  grande[MaxV] {}; // (sombras17) flujo de mas de MaxFlujo: OnClose copia solo los registros que tocan los indices
 	uint32_t ext[MaxV] {};    // (sombras17) bytes que se leen desde el principio de un registro (>= stride: lo que se copia del ultimo)
+	// (sombras19) con que se describio: para volver a leer sus datos al cerrar el ambito (Describir otra vez)
+	uint64_t lista = 0, cam_src = 0;
+	uint32_t cam_bytes = 0, s10 = 0;
 	uint32_t tsh[MaxT][8] {}, ssh[MaxT][4] {};
 	uint8_t  dim[MaxT] {};
 };
@@ -157,6 +160,7 @@ template <typename Lee>
 	if (pr.np > MaxP || pr.nv > MaxV || pr.nt > MaxT || pr.ubo_dw > MaxUbo) return motivo = MPuntero, false;
 	d.prog = static_cast<uint8_t>(pi);
 	d.nv = d.nt = 0;
+	d.lista = lista, d.cam_src = cam_src, d.cam_bytes = cam_bytes, d.s10 = s10;
 	std::memset(d.ubo, 0, sizeof(d.ubo));
 	uint64_t ptr[MaxP + 1] {};
 	ptr[0] = lista & Mask48;
