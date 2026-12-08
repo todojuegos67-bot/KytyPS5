@@ -845,13 +845,40 @@ static uint64_t NowMs() {
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 // (VRAM-DRV2) Vuelta a subir tras expulsarse hace menos de VramDrv::ReupProtegeMs: no se expulsa otra vez.
+// (VRAM8-REUP, 12-08; KYTY_VRAM8_REUP_SIEMPRE=0 lo apaga) Solo tarjeta (real o simulada) de <= 8,5 GB. Log
+// 20261208-013319-986 (8 GB simulada, antipingpong ya puesto): 7800 expulsiones (1451 MiB) y 5218 re-subidas (514 MiB):
+// el 67 % de lo expulsado vuelve, aun con 30 s sin usarse; 105056 saltadas por la proteccion de 60 s, que al caducar deja
+// expulsar otra vez la misma textura (ir y venir sin fin, 17 re-subidas/s al final). Ahora una textura que ya volvio una
+// vez no se expulsa mas (solo si el driver tiene < 128 MiB de hueco: ahi manda no paginar). Coste: lo re-subido se queda
+// (pequeno: 514 MiB / 5218 = ~100 KB de media; distintas, bastantes menos) frente a 466 MiB libres bajo el driver.
+inline std::atomic<bool>     g_reup_critico {false};
+inline std::atomic<uint64_t> g_reup_siempre_n {0};
+static bool ReupSiempre() {
+	static std::atomic<int> estado {-1};
+	const int e = estado.load(std::memory_order_relaxed);
+	if (e >= 0) return e == 1;
+	const uint64_t card = VramCardBytes();
+	if (card == 0) return false; // aun sin medir
+	const char* v = std::getenv("KYTY_VRAM8_REUP_SIEMPRE");
+	const int   r = ((card >> 20u) <= 8704 && !(v != nullptr && v[0] == '0')) ? 1 : 0;
+	estado.store(r, std::memory_order_relaxed);
+	std::printf("[vram8-reup] KYTY_VRAM8_REUP_SIEMPRE=%d, tarjeta %llu MiB: %s\n", r, static_cast<unsigned long long>(card >> 20u),
+	            r ? "lo que ya volvio tras una expulsion no se expulsa mas (salvo driver < 128 MiB de hueco)"
+	              : "como antes (proteccion de 60 s)");
+	std::fflush(stdout);
+	return r == 1;
+}
 static bool ReupReciente(uint64_t address, uint64_t now_ms) {
 	std::scoped_lock lock {mutex};
 	if (reup_recent.empty()) return false;
 	const auto it = reup_recent.find(address);
 	if (it == reup_recent.end()) return false;
 	if (now_ms - it->second < VramDrv::ReupProtegeMs) return true;
-	reup_recent.erase(it);
+	if (!g_reup_critico.load(std::memory_order_relaxed) && ReupSiempre()) { // (VRAM8-REUP) sin caducar
+		g_reup_siempre_n.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+	if (!ReupSiempre()) reup_recent.erase(it); // (VRAM8-REUP) en lo critico no protege, pero no olvida
 	return false;
 }
 // (REUP-FIRMA) Solo con VRAM pequena: tarjeta (real o simulada) de <= 8.5 GiB. 0 aun sin medir: no.
@@ -10015,6 +10042,12 @@ void TextureCache::RunGarbageCollector() {
 			            static_cast<unsigned long long>(m_pres_native_evicted_bytes >> 20u),
 			            static_cast<unsigned long long>(VramSaverGet(VramEvicted)),
 			            static_cast<unsigned long long>(VramSaverGet(VramEvictedBytes) >> 20u));
+			std::printf("[vram8-reup] 30 s: re-subidas tras expulsion %llu (%llu MiB); no expulsadas por haber vuelto antes "
+			            "(sin caducar, nuevo) %llu; por haber vuelto hace < 60 s %llu\n",
+			            static_cast<unsigned long long>(VramDrv::g_reup_n.load(std::memory_order_relaxed)),
+			            static_cast<unsigned long long>(VramDrv::g_reup_bytes.load(std::memory_order_relaxed) >> 20u),
+			            static_cast<unsigned long long>(VramReparto::g_reup_siempre_n.load(std::memory_order_relaxed)),
+			            static_cast<unsigned long long>(VramDrv::g_skip_reup.load(std::memory_order_relaxed)));
 			std::fflush(stdout);
 		}
 	}
@@ -10706,6 +10739,9 @@ void TextureCache::RunGarbageCollector() {
 		return TextureOffload::Native() && !(value != nullptr && value[0] == '0');
 	}();
 	const uint64_t       drv_now_ms = drv_mode ? VramReparto::NowMs() : 0; // (VRAM-DRV2)
+	// (VRAM8-REUP) Fuera del cambio de mundo y con el driver lejos de paginar (>= 128 MiB de hueco).
+	VramReparto::g_reup_critico.store(mundo || desg_drv_room < (uint64_t {128} << 20u), std::memory_order_relaxed);
+	const bool reup_siempre = !mundo && desg_drv_room >= (uint64_t {128} << 20u) && VramReparto::ReupSiempre();
 	std::vector<ImageId> offloaded_later;
 	std::vector<ImageId> native_later; // (P1) con rangos "solo en la GPU": despues de las demas
 	uint64_t   prot_bytes = 0; // (N3-REAL)
@@ -10741,7 +10777,7 @@ void TextureCache::RunGarbageCollector() {
 				return false;
 			}
 		}
-		if (drv_mode && VramReparto::ReupReciente(owner->info.data.address, drv_now_ms)) { // (VRAM-DRV2)
+		if ((drv_mode || reup_siempre) && VramReparto::ReupReciente(owner->info.data.address, drv_now_ms != 0 ? drv_now_ms : VramReparto::NowMs())) { // (VRAM-DRV2; VRAM8-REUP en todo camino)
 			VramDrv::g_skip_reup.fetch_add(1, std::memory_order_relaxed);
 			return false;
 		}
