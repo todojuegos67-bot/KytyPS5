@@ -2413,8 +2413,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			} else {
 				RnSombras::g_vs2_cmp_mal[c].fetch_add(1, std::memory_order_relaxed);
 				RnSombras::g_vs2_ok_run[c].store(0, std::memory_order_relaxed);
-				RnSombras::g_vs2_proven[c].store(false, std::memory_order_relaxed);
-				const uint32_t mal = RnSombras::g_vs2_mal_run[c].fetch_add(1, std::memory_order_relaxed) + 1u;
+				const bool     era_valido = RnSombras::g_vs2_proven[c].exchange(false); // (sombras22: validado y mal -> vetado ya: sin ida y vuelta)
+				const uint32_t mal = era_valido ? 3u : RnSombras::g_vs2_mal_run[c].fetch_add(1, std::memory_order_relaxed) + 1u;
 				if (mal >= 3u && !RnSombras::g_vs2_veto[c].exchange(true)) {
 					RnSombras::g_vs2_veto_por[c].store(1, std::memory_order_relaxed); // (sombras17: por comparaciones malas, para siempre)
 					std::printf("[rn-sombras-vs2] cascada %u: VS2 VETADO (3 comparaciones de control seguidas con draws VS2 distintas del "
@@ -2450,9 +2450,12 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		// Validada para SUSTITUIR: 30 comparaciones seguidas sin "nativo mas cerca" (error) y >= 99,9 % iguales.
 		R.ok_run[c]   = ok ? R.ok_run[c] + 1 : 0;
 		RnSombras::g_ok_seguidas[c].store(static_cast<uint32_t>(std::min<uint64_t>(R.ok_run[c], 1u << 20u)), std::memory_order_relaxed);
-		if (!ok && RnSombras::g_proven[c].load(std::memory_order_relaxed)) RnSombras::g_proven[c].store(false);
+		if (!ok && RnSombras::g_proven[c].exchange(false)) RnSombras::FalloValidada(c); // (sombras22: bloqueada hasta un evento)
 		// (12-03) 8 comparaciones seguidas (antes 30); un error en una comparacion de control la devuelve a la emulada.
-		if (R.ok_run[c] >= 8 && !RnSombras::g_proven[c].load(std::memory_order_relaxed) && p.ep == RnSombras::EvEpoca()) RnSombras::g_proven[c].store(true);
+		// (sombras22) no se vuelve a validar si fallo despues de validada (hasta el proximo evento o, con 3 fallos, nunca)
+		if (R.ok_run[c] >= 8 && !RnSombras::g_proven[c].load(std::memory_order_relaxed) && p.ep == RnSombras::EvEpoca() &&
+		    !RnSombras::g_bloqueo[c].load(std::memory_order_acquire) && !RnSombras::g_bloqueo_sesion[c].load(std::memory_order_acquire))
+			RnSombras::g_proven[c].store(true);
 		p.busy = false;
 	}
 	const auto now = std::chrono::steady_clock::now();

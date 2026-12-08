@@ -475,6 +475,8 @@ void Evento(uint32_t tipo, const char* detalle) {
 		g_vs2_ok_run[c].store(0, std::memory_order_relaxed);
 		g_vs2_mal_run[c].store(0, std::memory_order_relaxed);
 		g_reintento[c].fetch_add(1, std::memory_order_relaxed); // (el hilo de render pone sus rachas a cero)
+		g_bloqueo[c].store(false, std::memory_order_release); // (sombras22: fallo tras validada -> otra oportunidad tras el evento)
+		g_reintento_ev[c].store(true, std::memory_order_release);
 		// (apagada en lo de antes: se vuelve a probar ya, dentro del limite de reintentos de siempre)
 		if (g_apagada[c].load(std::memory_order_relaxed) && g_apagada_ns[c].load(std::memory_order_relaxed) != 0)
 			g_apagada_ns[c].store(t0 > 61'000'000'000ull ? t0 - 61'000'000'000ull : 1u, std::memory_order_relaxed);
@@ -621,9 +623,13 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 		// imagen del juego hasta 8 comparaciones buenas seguidas). Un apagado al cargar (log 074724-840: c2 en el Nexo)
 		// ya no la deja fuera toda la partida; si sigue mal, se vuelve a apagar con su motivo.
 		const uint64_t ahora = RnEnvio::AhoraNs(), t = g_apagada_ns[c].load(std::memory_order_relaxed);
-		if (Modo() == 2 && !VerificarOn() && t != 0 && ahora - t > 60'000'000'000ull && g_apagada_veces[c].load(std::memory_order_relaxed) <= 4u) {
+		// (sombras22) Solo tras un evento (g_reintento_ev, Evento) y sin el bloqueo de la partida: a los 60 s sola volvia a
+		// nativo y, si fallaba otra vez, otro salto (parpadeo).
+		if (Modo() == 2 && !VerificarOn() && t != 0 && ahora - t > 60'000'000'000ull && g_apagada_veces[c].load(std::memory_order_relaxed) <= 4u &&
+		    g_reintento_ev[c].load(std::memory_order_acquire) && !g_bloqueo_sesion[c].load(std::memory_order_acquire)) {
 			uint64_t esperado = t;
 			if (g_apagada_ns[c].compare_exchange_strong(esperado, 0, std::memory_order_relaxed)) {
+				g_reintento_ev[c].store(false, std::memory_order_relaxed);
 				g_verif_listas[c].store(0, std::memory_order_relaxed);
 				g_proven[c].store(false, std::memory_order_relaxed);
 				g_reintento[c].fetch_add(1, std::memory_order_relaxed);
@@ -636,6 +642,10 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 		}
 		if (g_apagada[c].load(std::memory_order_relaxed)) return Ev::Cuenta(c, false), Suma(c, CApagadas); // (imagen distinta: ni lista ni GPU)
 	}
+	// (sombras22) Fallo despues de validada: el emulador hasta el proximo evento (o hasta reiniciar), sin controles (nada que
+	// comparar: no va a volver a nativo hasta entonces).
+	if (g_bloqueo[c].load(std::memory_order_acquire) || g_bloqueo_sesion[c].load(std::memory_order_acquire))
+		return Ev::Cuenta(c, false), Suma(c, CBloqueada);
 	// (12-03) Sustituida, pero 1 de cada 16 instancias sigue VERIFICANDO: un error la devuelve a la emulada (g_proven = false).
 	static std::atomic<uint32_t> n_sus[4] {};
 	if (Modo() == 2 && !VerificarOn()) {

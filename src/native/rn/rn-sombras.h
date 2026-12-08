@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <mutex>
@@ -247,6 +248,23 @@ inline std::atomic<bool> g_apagada[4] {};
 // por partida; g_reintento sube en cada intento y el hilo de render pone a 0 sus rachas (mal_run / ok_run) al verlo.
 inline std::atomic<uint32_t> g_apagada_por[4] {}, g_apagada_veces[4] {}, g_reintento[4] {};
 inline std::atomic<uint64_t> g_apagada_ns[4] {};
+// (sombras22, PARPADEOS: log 20261208-221214-598, c0 y c2 ~50 cambios validada <-> control/APAGADA) Una cascada que falla una
+// comparacion de control DESPUES de validada queda en el emulador hasta el proximo evento (mundo / resolucion / ajustes / mapa
+// rehecho: Evento); con 3 fallos asi en la partida, en el emulador hasta reiniciar. Una apagada solo se vuelve a probar tras un
+// evento (antes: a los 60 s, sola). Sin ida y vuelta nativo <-> emulador entre eventos.
+inline std::atomic<bool>     g_bloqueo[4] {}, g_bloqueo_sesion[4] {};
+inline std::atomic<uint32_t> g_fallos_val[4] {};
+inline std::atomic<bool>     g_reintento_ev[4] {}; // (lo pone Evento: una apagada puede volver a probar una vez)
+inline void FalloValidada(uint32_t c) { // (hilo de render: comparacion mala con la cascada validada)
+	if (c >= 4) return;
+	const uint32_t n = g_fallos_val[c].fetch_add(1, std::memory_order_relaxed) + 1u;
+	g_bloqueo[c].store(true, std::memory_order_release);
+	if (n >= 3u) g_bloqueo_sesion[c].store(true, std::memory_order_release);
+	std::printf("[rn-sombras] cascada %u: comparacion de control MALA con la cascada validada (fallo %u de la partida): la dibuja el "
+	            "emulador %s (sin ida y vuelta: parpadeo)\n",
+	            c, n, n >= 3u ? "HASTA REINICIAR (3 fallos)" : "hasta el proximo evento (mundo / resolucion / ajustes / mapa rehecho)");
+	std::fflush(stdout);
+}
 inline void Apagar(uint32_t c, uint32_t por) {
 	if (c >= 4) return;
 	const uint64_t ahora_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -581,6 +599,7 @@ enum Cuenta : uint32_t {
 		CVs2Control,   // instancias de control para validar el VS2 (cascada ya validada)
 		CVs2Grande,    // (sombras17) VS2 con un flujo de > 16 MiB que no se pudo acotar a sus indices (args ilegibles, > 16 MiB aun)
 		CVaciando,     // (sombras17) instancias dibujadas por el emulador mientras se vacia la cache de mallas / texturas
+		CBloqueada,    // (sombras22) instancias al emulador por fallo despues de validada (hasta el proximo evento / reiniciar)
 		CVs2Recopia,   // (sombras19) recopias GPU->GPU pedidas para indices / flujos VS2 escritos por la GPU
 		CVs2Releido,   // (sombras19) VS2 cuyos datos (UBO) cambiaron entre describir y cerrar el ambito (se usan los de cerrar)
 		CVs2ReleerMal, // (sombras19) VS2 que al cerrar ya no se describen igual (flujos/texturas distintos): se quedan los de antes
