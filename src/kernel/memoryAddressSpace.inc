@@ -2698,10 +2698,41 @@ public:
 		std::fflush(stdout);
 #endif
 	}
-	std::shared_lock<std::shared_mutex> MapReadLock() {
-		std::shared_lock lock(m_mutex, std::defer_lock);
-		AcquireCounted(lock);
-		return lock;
+	// (cuelgue-041344) Reentrant on the thread that already holds it shared. A copy under it (TryWriteCpuBacking's memcpy,
+	// the cull nativo's masks on the GPU thread) can fault; the fault handler (HandleFault -> TryInvalidateCpuWriteWindow
+	// -> IsUniqueGuestBackingRange) took it shared AGAIN. m_mutex is an SRW lock: a second shared take waits behind any
+	// exclusive taker queued in between (a map/unmap: loading m02), which waits for the first shared hold -> the GPU
+	// thread blocked forever (blackbox 20261208-041344, Kyty.Gpu in GuestBackingStore::MapReadLock under
+	// KytyExceptionHandler under TryWriteCpuBacking). The outer hold already keeps the mappings stable, so the inner one
+	// takes nothing. (Every MapReadLock user here only scopes it: none unlocks or waits on it.)
+	struct MapReadGuard {
+		std::shared_lock<std::shared_mutex> lock;
+		bool                                counted = false;
+		MapReadGuard() = default;
+		MapReadGuard(MapReadGuard&& o) noexcept: lock(std::move(o.lock)), counted(std::exchange(o.counted, false)) {}
+		MapReadGuard& operator=(MapReadGuard&&) = delete;
+		MapReadGuard(const MapReadGuard&)       = delete;
+		~MapReadGuard() {
+			if (counted) --t_map_read_depth;
+		}
+	};
+	static inline thread_local int                      t_map_read_depth = 0;
+	static inline thread_local const GuestBackingStore* t_map_read_owner = nullptr;
+	MapReadGuard MapReadLock() {
+		MapReadGuard guard;
+		if (t_map_read_depth > 0 && t_map_read_owner == this) {
+			++t_map_read_depth;
+			guard.counted = true;
+			return guard;
+		}
+		guard.lock = std::shared_lock(m_mutex, std::defer_lock);
+		AcquireCounted(guard.lock);
+		if (t_map_read_depth == 0) {
+			t_map_read_owner = this;
+			++t_map_read_depth;
+			guard.counted = true;
+		}
+		return guard;
 	}
 	std::unique_lock<std::mutex> DataLock(bool write = false) {
 		std::unique_lock lock(m_data_mutex, std::defer_lock);
