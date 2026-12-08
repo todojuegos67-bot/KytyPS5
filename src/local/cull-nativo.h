@@ -3297,8 +3297,14 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						t_seco        = true;
 						t_seco_motivo = -1;
 						t_muestreado  = false;
+						// (reg-render) El cull PRINCIPAL nativo (desde cull11/12) dejaba al hilo de render esperando la etiqueta del grupo
+						// de 3 hilos a prioridad minima (log 20261208-060019: 'espera en la etiqueta' 400-476 ms/5 s, calculo principal
+						// 3780/5 s, region_syncs 340->810/fot, 64 fps frente a 71 en c2ace87 con el principal en la GPU). Vuelve a la
+						// GPU como en c2ace87; las cascadas siguen nativas (mixto). KYTY_CULL_NATIVO_PRINCIPAL=1 lo devuelve a nativo.
+						static const bool principal_nat = [] { const char* e = std::getenv("KYTY_CULL_NATIVO_PRINCIPAL"); return e != nullptr && e[0] == '1'; }();
+						if (!casc && !principal_nat) t_seco_motivo = NMuestra;
 						const bool puede = casc ? ConsumirCascada(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio)
-						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
+						                        : (principal_nat && ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio));
 						t_seco = false;
 						if (!puede) {
 							if (todos) motivo_dcb = t_seco_motivo;
