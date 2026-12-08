@@ -157,8 +157,9 @@ const Choice kDlss5Strengths[] = {{"baja", "Baja"}, {"media", "Media"}, {"alta",
 const int    kDlss5StrengthCount = 3;
 const Choice kYesNo[] = {{"0", "No"}, {"1", "Sí"}};
 const int    kYesNoCount = 2;
-const Choice kButtonIcons[] = {{"auto", "Autom\xC3\xA1tico (seg\xC3\xBAn el mando)"}, {"playstation", "PlayStation"}, {"xbox", "Xbox"}}; // (iconos-xbox)
-const int    kButtonIconCount = 3;
+const Choice kButtonIcons[] = {{"auto", "Autom\xC3\xA1tico (\xC3\xBAltimo dispositivo usado)"}, {"playstation", "PlayStation"}, {"xbox", "Xbox"},
+                               {"teclado", "Teclado y rat\xC3\xB3n"}}; // (iconos-xbox, iconos-teclado)
+const int    kButtonIconCount = 4;
 const Choice kSoulsModes[] = {{"ninguno", "Personalizado (ningun modo)"},
                               {"ligero", "Modo Souls ligero"},
                               {"ligero-plus", "Modo Souls ligero +"},
@@ -290,7 +291,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("aviso_version_ignorada", s->version_warn_skip); // (version-juego)
 	boo("continuar_f1", s->continue_f1);
 	str("iconos_botones", s->button_icons); // (iconos-xbox)
-	if (s->button_icons != "playstation" && s->button_icons != "xbox") s->button_icons = "auto";
+	if (s->button_icons != "playstation" && s->button_icons != "xbox" && s->button_icons != "teclado") s->button_icons = "auto";
 	boo("pantalla_completa", s->fullscreen);
 	// (lanzador-ventana) F2 of the launcher has its own key now; bc96edb0 wrote it into pantalla_completa: a file without
 	// lanzador_ventana and pantalla_completa=0 is that, so the game goes back to full screen (once: the key is then written).
@@ -545,7 +546,7 @@ std::string SettingsText(const Settings& s) {
 	  << "copia_partidas=" << b(s.backup_saves) << "\n"
 	  << "; JUGAR tras F1 (guardar y salir) continua solo donde lo dejaste\n"
 	  << "continuar_f1=" << b(s.continue_f1) << "\n"
-	  << "; Iconos de los botones en el juego y en los menus del port: auto (Xbox con un mando Xbox / XInput, PlayStation con DualSense / DualShock), playstation, xbox\n"
+	  << "; Iconos de los botones en el juego y en los menus del port: auto (el ultimo dispositivo usado, cambia en partida: teclado y raton, mando Xbox / XInput o DualSense / DualShock), playstation, xbox, teclado\n"
 	  << "iconos_botones=" << s.button_icons << "\n"
 	  << "; Aviso de version del juego distinta de 01.007.000 que no se vuelve a mostrar (titulo y version; vacio: avisa siempre)\n"
 	  << "aviso_version_ignorada=" << s.version_warn_skip << "\n"

@@ -895,9 +895,47 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 	}
 }
 
+// (iconos-teclado) The last device used, for "Iconos de botones: Automatico": the keyboard or the mouse (with the port's
+// keyboard and mouse on, KYTY_KBM=1) or a pad (a button, or a stick / trigger well past its dead zone). The mouse moving
+// counts past 40 counts within 300 ms (a nudge of the desk does not switch).
+static void NoteInputDevice(const SDL_Event* e) {
+	static const bool kbm = ButtonIcons::KbmOn();
+	const auto        pad = [](SDL_JoystickID which) {
+        auto*      gc   = SDL_GameControllerFromInstanceID(which);
+        const auto  type = gc != nullptr ? SDL_GameControllerGetType(gc) : SDL_CONTROLLER_TYPE_UNKNOWN;
+        ButtonIcons::NoteDevice(type == SDL_CONTROLLER_TYPE_PS3 || type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5
+		                                    ? ButtonIcons::kPs
+		                                    : ButtonIcons::kXbox);
+	};
+	switch (e->type) {
+		case SDL_KEYDOWN:
+			if (kbm && e->key.repeat == 0) ButtonIcons::NoteDevice(ButtonIcons::kKbm);
+			break;
+		case SDL_MOUSEBUTTONDOWN:
+		case SDL_MOUSEWHEEL:
+			if (kbm) ButtonIcons::NoteDevice(ButtonIcons::kKbm);
+			break;
+		case SDL_MOUSEMOTION: {
+			if (!kbm || ButtonIcons::g_device.load(std::memory_order_relaxed) == ButtonIcons::kKbm) break;
+			static int    acc   = 0;
+			static Uint32 since = 0;
+			if (e->motion.timestamp - since > 300) acc = 0, since = e->motion.timestamp;
+			acc += std::abs(e->motion.xrel) + std::abs(e->motion.yrel);
+			if (acc > 40) acc = 0, ButtonIcons::NoteDevice(ButtonIcons::kKbm);
+			break;
+		}
+		case SDL_CONTROLLERBUTTONDOWN: pad(e->cbutton.which); break;
+		case SDL_CONTROLLERAXISMOTION:
+			if (std::abs(static_cast<int>(e->caxis.value)) > 16000) pad(e->caxis.which);
+			break;
+		default: break;
+	}
+}
+
 void WindowContext::ProcessEvent(double time_s) {
 	auto& game  = loop;
 	auto* event = &game.event;
+	NoteInputDevice(event); // (iconos-teclado)
 	EXIT_IF(SDL_GetEventState(SDL_DISPLAYEVENT) != SDL_ENABLE);
 	if (SkipShader::Paint::g_live.load(std::memory_order_relaxed) && (event->type == SDL_KEYDOWN || event->type == SDL_KEYUP)) {
 		// KYTY_PAINT_LIVE (skip-shader.h): F6..F10 choose what is left out (their usual uses are off while it is on).

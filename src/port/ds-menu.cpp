@@ -3874,7 +3874,7 @@ void Draw(float width, float height) {
 						s.game_language_set = true;
 					}
 					ChoiceRow("Iconos de botones", s.button_icons != g_rt.launched.button_icons, kButtonIcons, kButtonIconCount, s.button_icons,
-					          "Símbolos de los botones en el juego y en los menús del port. Automático: Xbox (A, B, X, Y, LB, RB...) con un mando Xbox o XInput, PlayStation con DualSense o DualShock."); // (iconos-xbox)
+					          "Símbolos de los botones en el juego y en los menús del port. Automático: los del último dispositivo que toques, al momento y sin reiniciar (teclado y ratón, mando Xbox o XInput, DualSense o DualShock)."); // (iconos-xbox)
 					CheckRow("Copia de las partidas al arrancar", false, s.backup_saves);
 					ImGui::Spacing();
 					ImGui::TextColored(kDim, "%s", I18n::T("Carpeta del juego:"));
@@ -5582,7 +5582,7 @@ void LauncherAjustes(Settings& s) {
 	}
 	// (iconos-xbox) The game's button icons and the port's texts: PlayStation's or Xbox's (local/iconos-botones.h).
 	LChoice("Iconos de botones", kButtonIcons, kButtonIconCount, s.button_icons,
-	        "Símbolos de los botones en el juego y en los menús del port. Automático: Xbox (A, B, X, Y, LB, RB...) con un mando Xbox o XInput, PlayStation con DualSense o DualShock.",
+	        "Símbolos de los botones en el juego y en los menús del port. Automático: los del último dispositivo que toques, al momento y sin reiniciar (teclado y ratón, mando Xbox o XInput, DualSense o DualShock).",
 	        150, 256);
 	LCheckRow("Copia de las partidas al arrancar", s.backup_saves, "Copia _SaveData en _SaveData-copias cada vez que pulsas JUGAR.");
 	// (ds-pc-port37) "Continuar donde lo dejé (F1)" removed (the owner asked).

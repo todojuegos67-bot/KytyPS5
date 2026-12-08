@@ -18,10 +18,17 @@
 //   +0x600, +0x500: la tabla de AddrLib en unidades de 256 B) y despues el mip 0 (64 KiB). Mosaico "standard" de 64 KiB
 //   para 4 bytes (gpu_tiler_standard64.inc). Alfa premultiplicado en sRGB (blanco en un borde: 16,16,16,16).
 // Aqui: la misma cabecera y cola, y los pixeles de iconos dibujados por el port (originales, estilo generico de mando
-// Xbox; sin arte de Microsoft) con el mismo tamano, margenes y suavizado que los originales. Las cruceta (dpad) se
-// quedan como estan (son iguales en los dos mandos).
-// Opcion: KYTY_BUTTON_ICONS = auto (por defecto: Xbox si el mando abierto no es de PlayStation), playstation, xbox
-// (settings.ini iconos_botones). El estilo se fija la primera vez que el juego lee un icono (los carga una vez).
+// Xbox o de teclado y raton; sin arte de Microsoft) con el mismo tamano, margenes y suavizado que los originales.
+// Opcion: KYTY_BUTTON_ICONS = auto (por defecto: el ultimo dispositivo usado), playstation, xbox, teclado (settings.ini
+// iconos_botones).
+// (iconos-teclado) Cambio en caliente: [Ghidra] el cuerpo de la textura va a memoria de GPU del juego (FUN_007f9cf0,
+// alineada a 64 KiB) por InputStream::Read (FUN_00813130, en 0x8fed14 dentro de la carga de CTexture): o leida directa
+// del archivo o copiada del bufer del flujo. El juego no la vuelve a leer (uiglobal siempre cargado). Por eso: cada copia
+// lleva en los 0x500 primeros bytes del bloque de cola (nunca usados por los mips: el mas pequeno empieza en +0x500;
+// ceros en los 24 originales) una marca 'BTNI' + numero de icono; el registro de imagenes de la cache de texturas
+// (TextureCache::RegisterImage) ve la marca y apunta la direccion. Al cambiar de dispositivo, un hilo aparte escribe
+// los 128 KiB del estilo nuevo en esas direcciones con la escritura del host del emulador (PrepareHostOverwrite /
+// FinishHostOverwrite, la de las lecturas de archivos): la cache tira la copia de la GPU y la vuelve a subir al usarla.
 #pragma once
 
 #include <algorithm>
@@ -38,32 +45,53 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace ButtonIcons {
 
-constexpr int kPs = 1, kXbox = 2;
-inline std::atomic<int> g_pad_kind {0}; // el ultimo mando abierto: 0 ninguno, kPs PlayStation, kXbox otro (XInput, Xbox...)
-inline std::atomic<int> g_latched {0};  // el estilo con el que el juego cargo sus iconos (0: aun no)
+constexpr int kPs = 1, kXbox = 2, kKbm = 3;
+inline std::atomic<int> g_pad_kind {0}; // el ultimo mando abierto o usado: 0 ninguno, kPs PlayStation, kXbox otro
+inline std::atomic<int> g_device {0};   // el ultimo dispositivo usado: 0 ninguno aun, kPs / kXbox (mando), kKbm teclado y raton
+inline std::atomic<int> g_shown {0};    // el estilo de los iconos en la memoria del juego ahora (0: aun sin cargar)
+inline std::atomic<bool> g_active {false}; // Automatico con nuestras copias cargadas: se miran los registros de texturas
 
-// settings.ini iconos_botones -> KYTY_BUTTON_ICONS: auto (0), playstation (kPs), xbox (kXbox).
+// settings.ini iconos_botones -> KYTY_BUTTON_ICONS: auto (0), playstation (kPs), xbox (kXbox), teclado (kKbm).
 inline int ParseStyle(const char* v) {
 	if (v == nullptr) return 0;
 	const std::string s(v);
 	if (s == "xbox") return kXbox;
 	if (s == "playstation" || s == "ps") return kPs;
+	if (s == "teclado" || s == "kbm") return kKbm;
 	return 0;
 }
 // (Read each time until the icons are loaded: the launcher sets it in this same process just before the game starts.)
 inline int Forced() { return ParseStyle(std::getenv("KYTY_BUTTON_ICONS")); }
-// Xbox o PlayStation ahora: forzado; si no, el de los iconos ya cargados; si no, el mando conectado.
-inline bool UseXbox() {
-	if (const int l = g_latched.load(std::memory_order_relaxed); l != 0) return l == kXbox;
-	if (const int f = Forced(); f != 0) return f == kXbox;
-	return g_pad_kind.load(std::memory_order_relaxed) == kXbox;
+inline bool KbmOn() {
+	const char* v = std::getenv("KYTY_KBM");
+	return v != nullptr && v[0] == '1';
 }
+// The style the last device asks for (Automatico).
+inline int DeviceStyle() {
+	const int d = g_device.load(std::memory_order_relaxed);
+	if (d != 0) return d;
+	const int pad = g_pad_kind.load(std::memory_order_relaxed);
+	if (pad != 0) return pad;
+	return KbmOn() ? kKbm : kPs;
+}
+inline int TargetStyle() {
+	const int f = Forced();
+	return f != 0 ? f : DeviceStyle();
+}
+// The style of the port's texts: the icons' (what the screen shows), else the target.
+inline int TextStyle() {
+	const int s = g_shown.load(std::memory_order_relaxed);
+	return s != 0 ? s : TargetStyle();
+}
+inline bool UseXbox() { return TextStyle() == kXbox; }
 
 namespace Detail {
 
@@ -150,10 +178,10 @@ inline bool InTriangle(float x, float y, float ax, float ay, float bx, float by,
 	return !(((d1 < 0) || (d2 < 0) || (d3 < 0)) && ((d1 > 0) || (d2 > 0) || (d3 > 0)));
 }
 
-// Strokes: segments and arcs of a given width, round ends (the letters).
+// Strokes: segments and arcs (of ellipses) of a given width, round ends (the letters).
 struct Stroke {
 	bool  arc = false;
-	float x0 = 0, y0 = 0, x1 = 0, y1 = 0; // a segment; an arc: centre (x0, y0), radius x1
+	float x0 = 0, y0 = 0, x1 = 0, y1 = 0; // a segment; an arc: centre (x0, y0), radii x1 / y1
 	float a0 = 0, a1 = 0;                 // an arc's angles (degrees, y down, a0 < a1)
 };
 inline float SegDist2(float px, float py, float ax, float ay, float bx, float by) {
@@ -166,12 +194,16 @@ inline float SegDist2(float px, float py, float ax, float ay, float bx, float by
 }
 inline bool InStroke(const Stroke& s, float x, float y, float half) {
 	if (!s.arc) return SegDist2(x, y, s.x0, s.y0, s.x1, s.y1) <= half * half;
-	const float dx = x - s.x0, dy = y - s.y0, d = std::sqrt(dx * dx + dy * dy);
-	float       ang = std::atan2(dy, dx) * 57.29578f;
+	const float rx = s.x1, ry = s.y1 > 0 ? s.y1 : s.x1;
+	const float qx = (x - s.x0) / rx, qy = (y - s.y0) / ry, k = std::sqrt(qx * qx + qy * qy);
+	float       ang = std::atan2(qy, qx) * 57.29578f;
 	while (ang < s.a0) ang += 360.0f;
-	if (ang <= s.a1 && std::fabs(d - s.x1) <= half) return true;
+	if (k > 0 && ang <= s.a1) {
+		const float ex = s.x0 + qx / k * rx, ey = s.y0 + qy / k * ry; // the ellipse's point on the ray (radial distance)
+		if ((x - ex) * (x - ex) + (y - ey) * (y - ey) <= half * half) return true;
+	}
 	for (const float e: {s.a0, s.a1}) { // round ends
-		const float ex = s.x0 + s.x1 * std::cos(e / 57.29578f), ey = s.y0 + s.x1 * std::sin(e / 57.29578f);
+		const float ex = s.x0 + rx * std::cos(e / 57.29578f), ey = s.y0 + ry * std::sin(e / 57.29578f);
 		if ((x - ex) * (x - ex) + (y - ey) * (y - ey) <= half * half) return true;
 	}
 	return false;
@@ -183,7 +215,8 @@ struct Glyph {
 	std::vector<Stroke> strokes;
 };
 inline Stroke Seg(float x0, float y0, float x1, float y1) { return {false, x0, y0, x1, y1, 0, 0}; }
-inline Stroke Arc(float cx, float cy, float r, float a0, float a1) { return {true, cx, cy, r, 0, a0, a1}; }
+inline Stroke Arc(float cx, float cy, float r, float a0, float a1) { return {true, cx, cy, r, r, a0, a1}; }
+inline Stroke Ell(float cx, float cy, float rx, float ry, float a0, float a1) { return {true, cx, cy, rx, ry, a0, a1}; }
 inline Glyph GlyphOf(char c) {
 	switch (c) {
 		case 'A': return {0.80f, {Seg(0.02f, 1, 0.40f, 0), Seg(0.40f, 0, 0.78f, 1), Seg(0.17f, 0.66f, 0.63f, 0.66f)}};
@@ -191,13 +224,45 @@ inline Glyph GlyphOf(char c) {
 			return {0.62f,
 			        {Seg(0, 0, 0, 1), Seg(0, 0, 0.32f, 0), Arc(0.32f, 0.235f, 0.235f, -90, 90), Seg(0.32f, 0.47f, 0, 0.47f), Seg(0, 0.47f, 0.35f, 0.47f),
 			         Arc(0.35f, 0.735f, 0.265f, -90, 90), Seg(0.35f, 1, 0, 1)}};
-		case 'X': return {0.74f, {Seg(0.02f, 0, 0.72f, 1), Seg(0.72f, 0, 0.02f, 1)}};
-		case 'Y': return {0.76f, {Seg(0.02f, 0, 0.38f, 0.52f), Seg(0.74f, 0, 0.38f, 0.52f), Seg(0.38f, 0.52f, 0.38f, 1)}};
+		case 'C': return {0.62f, {Ell(0.34f, 0.5f, 0.34f, 0.5f, 45, 315)}};
+		case 'D': return {0.64f, {Seg(0, 0, 0, 1), Seg(0, 0, 0.2f, 0), Seg(0, 1, 0.2f, 1), Ell(0.2f, 0.5f, 0.44f, 0.5f, -90, 90)}};
+		case 'E': return {0.52f, {Seg(0, 0, 0, 1), Seg(0, 0, 0.52f, 0), Seg(0, 0.5f, 0.44f, 0.5f), Seg(0, 1, 0.52f, 1)}};
+		case 'F': return {0.50f, {Seg(0, 0, 0, 1), Seg(0, 0, 0.50f, 0), Seg(0, 0.5f, 0.42f, 0.5f)}};
+		case 'G': return {0.68f, {Ell(0.35f, 0.5f, 0.35f, 0.5f, 40, 320), Seg(0.40f, 0.56f, 0.66f, 0.56f), Seg(0.66f, 0.56f, 0.66f, 0.82f)}};
+		case 'H': return {0.60f, {Seg(0, 0, 0, 1), Seg(0.60f, 0, 0.60f, 1), Seg(0, 0.5f, 0.60f, 0.5f)}};
+		case 'I': return {0.0f, {Seg(0, 0, 0, 1)}};
+		case 'J': return {0.44f, {Seg(0.44f, 0, 0.44f, 0.72f), Ell(0.22f, 0.72f, 0.22f, 0.28f, 0, 180)}};
+		case 'K': return {0.60f, {Seg(0, 0, 0, 1), Seg(0.58f, 0, 0, 0.62f), Seg(0.20f, 0.44f, 0.60f, 1)}};
 		case 'L': return {0.50f, {Seg(0, 0, 0, 1), Seg(0, 1, 0.50f, 1)}};
+		case 'M': return {0.76f, {Seg(0, 1, 0, 0), Seg(0, 0, 0.38f, 0.66f), Seg(0.38f, 0.66f, 0.76f, 0), Seg(0.76f, 0, 0.76f, 1)}};
+		case 'N': return {0.62f, {Seg(0, 1, 0, 0), Seg(0, 0, 0.62f, 1), Seg(0.62f, 1, 0.62f, 0)}};
+		case 'O': return {0.72f, {Ell(0.36f, 0.5f, 0.36f, 0.5f, 0, 360)}};
+		case 'P': return {0.58f, {Seg(0, 0, 0, 1), Seg(0, 0, 0.32f, 0), Arc(0.32f, 0.26f, 0.26f, -90, 90), Seg(0.32f, 0.52f, 0, 0.52f)}};
+		case 'Q': return {0.74f, {Ell(0.36f, 0.5f, 0.36f, 0.5f, 0, 360), Seg(0.46f, 0.72f, 0.74f, 1.0f)}};
 		case 'R':
 			return {0.62f, {Seg(0, 0, 0, 1), Seg(0, 0, 0.33f, 0), Arc(0.33f, 0.25f, 0.25f, -90, 90), Seg(0.33f, 0.5f, 0, 0.5f), Seg(0.28f, 0.5f, 0.62f, 1)}};
-		case 'T': return {0.62f, {Seg(0, 0, 0.62f, 0), Seg(0.31f, 0, 0.31f, 1)}};
 		case 'S': return {0.60f, {Arc(0.30f, 0.255f, 0.255f, 100, 340), Arc(0.30f, 0.745f, 0.255f, -90, 150), Seg(0.30f, 0.49f, 0.30f, 0.51f)}};
+		case 'T': return {0.62f, {Seg(0, 0, 0.62f, 0), Seg(0.31f, 0, 0.31f, 1)}};
+		case 'U': return {0.60f, {Seg(0, 0, 0, 0.68f), Seg(0.60f, 0, 0.60f, 0.68f), Ell(0.30f, 0.68f, 0.30f, 0.32f, 0, 180)}};
+		case 'V': return {0.70f, {Seg(0, 0, 0.35f, 1), Seg(0.35f, 1, 0.70f, 0)}};
+		case 'W': return {0.90f, {Seg(0, 0, 0.21f, 1), Seg(0.21f, 1, 0.45f, 0.34f), Seg(0.45f, 0.34f, 0.69f, 1), Seg(0.69f, 1, 0.90f, 0)}};
+		case 'X': return {0.74f, {Seg(0.02f, 0, 0.72f, 1), Seg(0.72f, 0, 0.02f, 1)}};
+		case 'Y': return {0.76f, {Seg(0.02f, 0, 0.38f, 0.52f), Seg(0.74f, 0, 0.38f, 0.52f), Seg(0.38f, 0.52f, 0.38f, 1)}};
+		case 'Z': return {0.60f, {Seg(0, 0, 0.60f, 0), Seg(0.60f, 0, 0, 1), Seg(0, 1, 0.60f, 1)}};
+		case '0': return {0.60f, {Ell(0.30f, 0.5f, 0.30f, 0.5f, 0, 360)}};
+		case '1': return {0.34f, {Seg(0.30f, 0, 0.30f, 1), Seg(0.30f, 0, 0.04f, 0.22f)}};
+		case '2': return {0.60f, {Ell(0.29f, 0.28f, 0.29f, 0.28f, 195, 375), Seg(0.565f, 0.35f, 0, 1), Seg(0, 1, 0.60f, 1)}};
+		case '3': return {0.58f, {Arc(0.28f, 0.255f, 0.255f, 200, 450), Arc(0.28f, 0.745f, 0.255f, -90, 160)}};
+		case '4': return {0.62f, {Seg(0.46f, 1, 0.46f, 0), Seg(0.46f, 0, 0, 0.70f), Seg(0, 0.70f, 0.62f, 0.70f)}};
+		case '5': return {0.60f, {Seg(0.54f, 0, 0.08f, 0), Seg(0.08f, 0, 0.04f, 0.44f), Ell(0.29f, 0.68f, 0.31f, 0.32f, -130, 150)}};
+		case '6': return {0.60f, {Ell(0.30f, 0.70f, 0.30f, 0.30f, 0, 360), Seg(0.50f, 0, 0.04f, 0.62f)}};
+		case '7': return {0.58f, {Seg(0, 0, 0.58f, 0), Seg(0.58f, 0, 0.18f, 1)}};
+		case '8': return {0.58f, {Ell(0.29f, 0.25f, 0.25f, 0.25f, 0, 360), Ell(0.29f, 0.74f, 0.29f, 0.26f, 0, 360)}};
+		case '9': return {0.60f, {Ell(0.30f, 0.30f, 0.30f, 0.30f, 0, 360), Seg(0.56f, 0.38f, 0.10f, 1)}};
+		case '+': return {0.56f, {Seg(0, 0.52f, 0.56f, 0.52f), Seg(0.28f, 0.24f, 0.28f, 0.80f)}};
+		case '-': return {0.44f, {Seg(0, 0.52f, 0.44f, 0.52f)}};
+		case '.': return {0.0f, {Seg(0, 0.96f, 0, 0.97f)}};
+		case '/': return {0.44f, {Seg(0.44f, 0, 0, 1)}};
 		default: return {0.5f, {}};
 	}
 }
@@ -217,7 +282,7 @@ inline auto Text(const std::string& text, float cx, float cy, float h, float w, 
 	for (const auto& [x, g]: glyphs)
 		for (Stroke s: g.strokes) {
 			if (s.arc) {
-				s.x0 = left + x + s.x0 * h, s.y0 = top + s.y0 * h, s.x1 *= h;
+				s.x0 = left + x + s.x0 * h, s.y0 = top + s.y0 * h, s.x1 *= h, s.y1 *= h;
 			} else {
 				s.x0 = left + x + s.x0 * h, s.y0 = top + s.y0 * h, s.x1 = left + x + s.x1 * h, s.y1 = top + s.y1 * h;
 			}
@@ -342,6 +407,267 @@ inline bool Draw(const std::string& name, Canvas& c) {
 	return true;
 }
 
+// ---- (iconos-teclado) Keyboard and mouse: the keys and mouse buttons of the port's map (hostInput.cpp: KBM_DEFAULTS,
+// then KYTY_KBM_MAP; a control the user maps loses its defaults, an input the user takes leaves its default control).
+constexpr std::string_view kKbmDefaults =
+    "LeftStickUp=W;LeftStickDown=S;LeftStickLeft=A;LeftStickRight=D;Walk=Left Ctrl;"
+    "R1=Mouse:Left;L1=Mouse:Right;R2=Shift+Mouse:Left;L2=Shift+Mouse:Right;"
+    "R3=Mouse:Middle;R3=Mouse:WheelUp;R3=Mouse:WheelDown;"
+    "Circle=Space;Square=E;Cross=F;Triangle=G;Left=Q;Right=R;"
+    "Up=1;Down=2;Left=3;Right=4;Options=Tab;TouchPad=Backspace";
+inline std::vector<std::pair<std::string, std::string>> KbmBindings() {
+	std::vector<std::pair<std::string, std::string>> out;
+	const auto add = [&out](std::string_view list, bool user) {
+		std::set<std::string> replaced;
+		while (!list.empty()) {
+			const auto end   = list.find(';');
+			const auto entry = list.substr(0, end);
+			list             = end == std::string_view::npos ? std::string_view {} : list.substr(end + 1);
+			const auto eq    = entry.find('=');
+			if (eq == std::string_view::npos) continue;
+			const std::string control(entry.substr(0, eq)), host(entry.substr(eq + 1));
+			if (user && replaced.insert(control).second) std::erase_if(out, [&](const auto& b) { return b.first == control; });
+			if (host.empty() || host == "None") continue;
+			if (user) std::erase_if(out, [&](const auto& b) { return b.first != control && b.second == host; });
+			out.emplace_back(control, host);
+		}
+	};
+	add(kKbmDefaults, false);
+	if (const char* map = std::getenv("KYTY_KBM_MAP"); map != nullptr) add(map, true);
+	return out;
+}
+inline std::string KbmHost(const std::string& control) { // its first input ("" none)
+	for (const auto& [c, h]: KbmBindings())
+		if (c == control) return h;
+	return {};
+}
+
+// What an input looks like: a key (its label or a symbol) or a mouse button, maybe with Shift.
+enum Sym { kSymText, kSymSpace, kSymBack, kSymEnter, kSymShift, kSymUp, kSymDown, kSymLeft, kSymRight };
+struct KeySpec {
+	int         kind = 0; // 0 none, 1 key, 2 mouse
+	std::string label;
+	int         sym   = kSymText;
+	int         mouse = 0; // 1 left, 2 middle, 3 right, 4 wheel, 5 X1, 6 X2
+	bool        shift = false;
+};
+inline KeySpec Spec(std::string host) {
+	KeySpec k;
+	if (host.rfind("Shift+", 0) == 0) k.shift = true, host = host.substr(6);
+	if (host.empty()) return k;
+	if (host.rfind("Mouse:", 0) == 0) {
+		const std::string b = host.substr(6);
+		k.kind  = 2;
+		k.mouse = b == "Left" ? 1 : b == "Middle" ? 2 : b == "Right" ? 3 : (b == "WheelUp" || b == "WheelDown") ? 4 : b == "X1" ? 5 : b == "X2" ? 6 : 1;
+		return k;
+	}
+	k.kind = 1;
+	static const std::map<std::string, std::pair<int, const char*>> named = {
+	    {"Space", {kSymSpace, ""}},     {"Backspace", {kSymBack, ""}}, {"Return", {kSymEnter, ""}},    {"Enter", {kSymEnter, ""}},
+	    {"Left Shift", {kSymShift, ""}}, {"Right Shift", {kSymShift, ""}}, {"Shift", {kSymShift, ""}}, {"Up", {kSymUp, ""}},
+	    {"Down", {kSymDown, ""}},       {"Left", {kSymLeft, ""}},      {"Right", {kSymRight, ""}},     {"Escape", {kSymText, "ESC"}},
+	    {"Tab", {kSymText, "TAB"}},     {"Left Ctrl", {kSymText, "CTRL"}}, {"Right Ctrl", {kSymText, "CTRL"}}, {"Left Alt", {kSymText, "ALT"}},
+	    {"Right Alt", {kSymText, "ALT"}}, {"Delete", {kSymText, "DEL"}}, {"Insert", {kSymText, "INS"}}, {"Home", {kSymText, "HOME"}},
+	    {"End", {kSymText, "END"}},     {"PageUp", {kSymText, "PGUP"}}, {"PageDown", {kSymText, "PGDN"}}, {"CapsLock", {kSymText, "CAPS"}}};
+	if (const auto it = named.find(host); it != named.end()) {
+		k.sym   = it->second.first;
+		k.label = it->second.second;
+		return k;
+	}
+	std::string label;
+	for (const char ch: host)
+		if (std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '+' || ch == '-' || ch == '.' || ch == '/')
+			label += static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+	if (host.rfind("Keypad ", 0) == 0) label = "KP" + label.substr(std::min<size_t>(label.size(), 6));
+	k.label = label.substr(0, 4);
+	if (k.label.empty()) k.kind = 0;
+	return k;
+}
+
+inline float TextWidth(const std::string& text, float h, float w, float spacing = 0.20f) {
+	float total = 0;
+	for (size_t i = 0; i < text.size(); i++) total += GlyphOf(text[i]).width * h + (i > 0 ? spacing * h + w * 0.5f : 0.0f);
+	return total + w;
+}
+// `text` as Text, made smaller to fit `maxw` pixels.
+inline auto FitText(const std::string& text, float cx, float cy, float h, float w, float maxw) {
+	const float s = std::min(1.0f, maxw / std::max(1.0f, TextWidth(text, h, w, 0.16f)));
+	return Text(text, cx, cy, h * s, w * std::max(0.7f, s), 0.16f);
+}
+// A key: white edge, dark body with a darker lip at the bottom (the key's side), like LB / RB.
+inline void Keycap(Canvas& c, float x0, float y0, float x1, float y1, float r) {
+	const float e = std::max(2.5f, 4.5f * (y1 - y0) / 100.0f);
+	c.Fill(RoundRect(x0, y0, x1, y1, r, r, r, r), kWhite);
+	const float lip = (y1 - y0) * 0.10f;
+	c.Fill(RoundRect(x0 + e, y0 + e, x1 - e, y1 - e, std::max(1.0f, r - e), std::max(1.0f, r - e), std::max(1.0f, r - e), std::max(1.0f, r - e)),
+	       Mix(kDark, kBlack, 0.45f));
+	c.Paint(RoundRect(x0 + e, y0 + e, x1 - e, y1 - e - lip, std::max(1.0f, r - e), std::max(1.0f, r - e), std::max(1.0f, r - e), std::max(1.0f, r - e)),
+	        [=](float y) { return Mix(kDarkHi, kDark, std::clamp((y - y0) / (y1 - y0), 0.0f, 1.0f)); });
+}
+inline void Arrow(Canvas& c, float cx, float cy, float s, int dir, Rgb col) { // a filled triangle pointing dir (kSymUp..kSymRight)
+	const float a = 0.5f * s, b = 0.42f * s;
+	c.Fill(
+	    [=](float x, float y) {
+		    switch (dir) {
+			    case kSymUp: return InTriangle(x, y, cx, cy - a, cx - b, cy + a * 0.6f, cx + b, cy + a * 0.6f);
+			    case kSymDown: return InTriangle(x, y, cx, cy + a, cx - b, cy - a * 0.6f, cx + b, cy - a * 0.6f);
+			    case kSymLeft: return InTriangle(x, y, cx - a, cy, cx + a * 0.6f, cy - b, cx + a * 0.6f, cy + b);
+			    default: return InTriangle(x, y, cx + a, cy, cx - a * 0.6f, cy - b, cx - a * 0.6f, cy + b);
+		    }
+	    },
+	    col);
+}
+// A key's label or symbol inside the box (x0, y0)-(x1, y1).
+inline void KeyLabel(Canvas& c, const KeySpec& k, float x0, float y0, float x1, float y1) {
+	const float s = y1 - y0, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2 - s * 0.04f, w = std::max(3.0f, s * 0.075f);
+	switch (k.sym) {
+		case kSymSpace:
+			c.Fill(Strokes({Seg(cx - 0.30f * s, cy - 0.04f * s, cx - 0.30f * s, cy + 0.12f * s), Seg(cx - 0.30f * s, cy + 0.12f * s, cx + 0.30f * s, cy + 0.12f * s),
+			                Seg(cx + 0.30f * s, cy + 0.12f * s, cx + 0.30f * s, cy - 0.04f * s)},
+			               w),
+			       kWhite);
+			return;
+		case kSymBack:
+			c.Fill(Strokes({Seg(cx - 0.16f * s, cy, cx + 0.28f * s, cy)}, w), kWhite);
+			Arrow(c, cx - 0.20f * s, cy, 0.36f * s, kSymLeft, kWhite);
+			return;
+		case kSymEnter:
+			c.Fill(Strokes({Seg(cx + 0.24f * s, cy - 0.22f * s, cx + 0.24f * s, cy + 0.08f * s), Seg(cx + 0.24f * s, cy + 0.08f * s, cx - 0.12f * s, cy + 0.08f * s)}, w),
+			       kWhite);
+			Arrow(c, cx - 0.18f * s, cy + 0.08f * s, 0.32f * s, kSymLeft, kWhite);
+			return;
+		case kSymShift: {
+			const float pts[][2] = {{0, -0.30f}, {0.27f, -0.01f}, {0.12f, -0.01f}, {0.12f, 0.26f}, {-0.12f, 0.26f}, {-0.12f, -0.01f}, {-0.27f, -0.01f}, {0, -0.30f}};
+			std::vector<Stroke> st;
+			for (int i = 0; i + 1 < 8; i++) st.push_back(Seg(cx + pts[i][0] * s, cy + pts[i][1] * s, cx + pts[i + 1][0] * s, cy + pts[i + 1][1] * s));
+			c.Fill(Strokes(st, w * 0.85f), kWhite);
+			return;
+		}
+		case kSymUp:
+		case kSymDown:
+		case kSymLeft:
+		case kSymRight: Arrow(c, cx, cy, 0.46f * s, k.sym, kWhite); return;
+		default: break;
+	}
+	const bool one = k.label.size() == 1;
+	const auto t   = FitText(k.label, cx, cy, s * (one ? 0.46f : 0.30f), s * (one ? 0.095f : 0.068f), (x1 - x0) * 0.74f);
+	c.Fill(Shifted(t, s * 0.012f, s * 0.018f), kBlack, 0.35f);
+	c.Fill(t, kWhite);
+}
+inline void KeyIcon(Canvas& c, const KeySpec& k, float x0 = 14, float y0 = 14, float x1 = 113.5f, float y1 = 113.5f) {
+	Keycap(c, x0, y0, x1, y1, (y1 - y0) * 0.16f);
+	KeyLabel(c, k, x0, y0, x1, y1 - (y1 - y0) * 0.08f);
+}
+// A mouse: white edge, dark body; `button` (1 left, 2 wheel, 3 right, 4 wheel, 5 / 6 side) lit white.
+inline void Mouse(Canvas& c, float cx, float cy, float scale, int button) {
+	const float hw = 28 * scale, hh = 54 * scale, e = 4.5f * scale, r = 28 * scale;
+	const float x0 = cx - hw, x1 = cx + hw, y0 = cy - hh, y1 = cy + hh, split = y0 + 44 * scale;
+	c.Fill(RoundRect(x0, y0, x1, y1, r, r, r, r), kWhite);
+	const auto inner = RoundRect(x0 + e, y0 + e, x1 - e, y1 - e, r - e, r - e, r - e, r - e);
+	c.Paint(inner, [=](float y) { return Mix(kDarkHi, kDark, std::clamp((y - y0) / (y1 - y0), 0.0f, 1.0f)); });
+	if (button == 1 || button == 3) {
+		const bool left = button == 1;
+		c.Fill([=](float x, float y) { return inner(x, y) && y < split && (left ? x < cx : x > cx); }, kWhite);
+	}
+	c.Fill(Strokes({Seg(x0 + e, split, x1 - e, split), Seg(cx, y0 + e, cx, split)}, 3.5f * scale), kWhite);
+	const float wy0 = y0 + 14 * scale, wy1 = y0 + 34 * scale, ww = 6 * scale;
+	const bool  wheel = button == 2 || button == 4;
+	c.Fill(RoundRect(cx - ww - 2.5f * scale, wy0 - 2.5f * scale, cx + ww + 2.5f * scale, wy1 + 2.5f * scale, ww + 2.5f * scale, ww + 2.5f * scale, ww + 2.5f * scale,
+	                 ww + 2.5f * scale),
+	       kWhite);
+	c.Fill(RoundRect(cx - ww, wy0, cx + ww, wy1, ww, ww, ww, ww), wheel ? kWhite : kDark);
+	if (button == 4) {
+		Arrow(c, cx, wy0 - 9 * scale, 9 * scale, kSymUp, kWhite);
+		Arrow(c, cx, wy1 + 9 * scale, 9 * scale, kSymDown, kWhite);
+	}
+	if (button == 5 || button == 6) c.Fill(RoundRect(x0 - 1, split + (button == 5 ? 10 : 26) * scale, x0 + 9 * scale, split + (button == 5 ? 22 : 38) * scale, 3, 3, 3, 3), kWhite);
+}
+// One input on a whole icon; with Shift, a Shift key at the bottom right.
+inline void InputIcon(Canvas& c, const KeySpec& k) {
+	if (!k.shift) {
+		if (k.kind == 2) Mouse(c, 63.5f, 64.0f, 1.0f, k.mouse);
+		else KeyIcon(c, k);
+		return;
+	}
+	if (k.kind == 2) Mouse(c, 46.0f, 60.0f, 0.92f, k.mouse);
+	else KeyIcon(c, k, 8, 8, 84, 84);
+	KeySpec sh;
+	sh.kind = 1, sh.sym = kSymShift;
+	KeyIcon(c, sh, 70, 66, 122, 118);
+}
+// Two keys side by side (the D-pad's left / right and up / down).
+inline void TwoKeys(Canvas& c, const KeySpec& a, const KeySpec& b) {
+	KeyIcon(c, a, 8, 38, 60, 90);
+	KeyIcon(c, b, 68, 38, 120, 90);
+}
+// The left stick: W A S D.
+inline void Wasd(Canvas& c, const KeySpec& up, const KeySpec& left, const KeySpec& down, const KeySpec& right) {
+	KeyIcon(c, up, 46.5f, 24, 81.5f, 59);
+	KeyIcon(c, left, 6.5f, 65, 41.5f, 100);
+	KeyIcon(c, down, 46.5f, 65, 81.5f, 100);
+	KeyIcon(c, right, 86.5f, 65, 121.5f, 100);
+}
+// The right stick: the mouse moved.
+inline void MouseMove(Canvas& c) {
+	Mouse(c, 63.5f, 64.0f, 0.70f, 0);
+	Arrow(c, 18, 64, 18, kSymLeft, kWhite);
+	Arrow(c, 109, 64, 18, kSymRight, kWhite);
+	Arrow(c, 63.5f, 13, 16, kSymUp, kWhite);
+	Arrow(c, 63.5f, 115, 16, kSymDown, kWhite);
+}
+
+// The keyboard picture of a button by its file name; false: no input mapped to it (the pad's icon stays).
+inline bool DrawKbm(const std::string& name, Canvas& c) {
+	const auto one = [&](const char* control) {
+		const KeySpec k = Spec(KbmHost(control));
+		if (k.kind == 0) return false;
+		InputIcon(c, k);
+		return true;
+	};
+	const auto two = [&](const char* a, const char* b) {
+		const KeySpec ka = Spec(KbmHost(a)), kb = Spec(KbmHost(b));
+		if (ka.kind != 1 || kb.kind != 1) return false;
+		TwoKeys(c, ka, kb);
+		return true;
+	};
+	if (name == "button_cross") return one("Cross");
+	if (name == "button_circle") return one("Circle");
+	if (name == "button_square") return one("Square");
+	if (name == "button_triangle") return one("Triangle");
+	if (name == "l1") return one("L1");
+	if (name == "r1") return one("R1");
+	if (name == "l2") return one("L2");
+	if (name == "r2") return one("R2");
+	if (name == "l3") return one("L3");
+	if (name == "r3") return one("R3");
+	if (name == "options") return one("Options");
+	if (name == "touchpad" || name == "touchpad_left") return one("TouchPad");
+	if (name == "touchpad_right") return one("TouchPadRight") || one("TouchPad");
+	if (name == "dpad_u") return one("Up");
+	if (name == "dpad_d") return one("Down");
+	if (name == "dpad_l") return one("Left");
+	if (name == "dpad_r") return one("Right");
+	if (name == "dpad_lr") return two("Left", "Right");
+	if (name == "dpad_ud") return two("Up", "Down");
+	if (name == "stick_r") return MouseMove(c), true;
+	if (name == "stick_l") {
+		const KeySpec u = Spec(KbmHost("LeftStickUp")), l = Spec(KbmHost("LeftStickLeft")), d = Spec(KbmHost("LeftStickDown")), r = Spec(KbmHost("LeftStickRight"));
+		if (u.kind != 1 || l.kind != 1 || d.kind != 1 || r.kind != 1) return false;
+		Wasd(c, u, l, d, r);
+		return true;
+	}
+	if (name == "touchpad_swipe") {
+		const KeySpec k = Spec(KbmHost("TouchPad"));
+		if (k.kind != 1) return false;
+		KeyIcon(c, k, 26, 22, 101, 97);
+		const Rgb green = Hex(0x2fae5a);
+		c.Fill(RoundRect(24, 111.5f, 92, 117.5f, 3, 3, 3, 3), green);
+		c.Fill([](float x, float y) { return InTriangle(x, y, 88, 104.5f, 88, 124.5f, 107, 114.5f); }, green);
+		return true;
+	}
+	return false; // share: nothing mapped to it
+}
+
 // The whole .ctxr (kFileSize bytes): header, the 64 KiB block of mips 1..7, mip 0, trailer.
 inline std::vector<uint8_t> Ctxr(const Canvas& c) {
 	std::vector<uint8_t> out(kFileSize, 0);
@@ -390,79 +716,261 @@ inline std::string IconName(const std::filesystem::path& real) {
 	if (at == std::string::npos || p.size() < 5 || p.compare(p.size() - 5, 5, ".ctxr") != 0) return {};
 	return p.substr(at + kDir.size(), p.size() - 5 - (at + kDir.size()));
 }
-inline std::map<std::string, std::filesystem::path>& Cache() {
-	static std::map<std::string, std::filesystem::path> c;
-	return c;
+inline const std::vector<std::string>& Names() { // the 24 icons (uiglobal.cgpr's ButtonIcon_*), by index
+	static const std::vector<std::string> n = {"button_cross", "button_circle", "button_square", "button_triangle", "l1", "r1", "l2", "r2",
+	                                           "l3", "r3", "stick_l", "stick_r", "options", "share", "touchpad", "touchpad_left",
+	                                           "touchpad_right", "touchpad_swipe", "dpad_u", "dpad_d", "dpad_l", "dpad_r", "dpad_lr", "dpad_ud"};
+	return n;
 }
-inline std::mutex& CacheMutex() {
+inline int NameIndex(const std::string& name) {
+	const auto& n = Names();
+	const auto  it = std::find(n.begin(), n.end(), name);
+	return it == n.end() ? -1 : static_cast<int>(it - n.begin());
+}
+constexpr uint8_t kMark[4] = {'B', 'T', 'N', 'I'}; // in the tail block's first 0x500 bytes: no mip uses them (zeros in the game's)
+
+struct State {
+	std::filesystem::path                      dir;   // the game's buttonicons/_ps5 folder (empty: no icon read yet)
+	std::map<std::string, std::filesystem::path> files; // name -> the copy served at load
+	std::map<uint64_t, std::pair<int, int>>    where; // guest address of an icon's texture -> its index, the style there
+	std::map<int, std::vector<uint8_t>>        bodies; // (style << 8 | index) -> its 128 KiB (the hot swaps')
+};
+inline State& St() {
+	static State s;
+	return s;
+}
+inline std::mutex& Mx() {
 	static std::mutex m;
 	return m;
 }
 
+// Icon `index`'s 128 KiB in `style` (with the mark): drawn, or the game's own (PlayStation, the D-pad with Xbox, an
+// unmapped key with the keyboard: the last pad's style). Empty: the game's file cannot be read as expected.
+inline std::vector<uint8_t> Body(int index, int style) {
+	const std::string& name = Names()[static_cast<size_t>(index)];
+	Canvas             c;
+	bool               drawn = false;
+	if (style == kKbm) drawn = DrawKbm(name, c);
+	if (!drawn && (style == kXbox || (style == kKbm && g_pad_kind.load() == kXbox))) drawn = Draw(name, c);
+	std::vector<uint8_t> body;
+	if (drawn) {
+		const auto file = Ctxr(c);
+		body.assign(file.begin() + kHeader, file.begin() + kHeader + kData);
+	} else {
+		std::ifstream in(St().dir / ("ps4_" + name + ".ctxr"), std::ios::binary);
+		std::vector<uint8_t> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		if (file.size() != static_cast<size_t>(kFileSize) || std::memcmp(file.data(), kHeaderBytes, kHeader) != 0) return {};
+		body.assign(file.begin() + kHeader, file.begin() + kHeader + kData);
+	}
+	std::memcpy(body.data(), kMark, 4);
+	body[4] = static_cast<uint8_t>(index);
+	body[5] = static_cast<uint8_t>(style);
+	return body;
+}
+inline const char* StyleName(int s) { return s == kXbox ? "Xbox" : s == kKbm ? "teclado y raton" : "PlayStation"; }
+
 } // namespace Detail
 
-// A read of one of the game's button icons: the path of the Xbox copy (empty: read the game's own file).
+// The emulator's host write of guest memory (libAmpr.cpp: PrepareHostOverwrite, the bytes, FinishHostOverwrite).
+inline std::atomic<void (*)(uint64_t address, const uint8_t* data, uint64_t size)> g_write {nullptr};
+
+// A read of one of the game's button icons: the path of the port's copy (empty: read the game's own file).
 inline std::filesystem::path RedirectRead(const std::filesystem::path& real) {
-	const std::string name = Detail::IconName(real);
-	if (name.empty()) return {};
-	std::scoped_lock lock(Detail::CacheMutex());
-	if (g_latched.load() == 0) {
+	const std::string name  = Detail::IconName(real);
+	const int         index = Detail::NameIndex(name);
+	if (index < 0) return {};
+	std::scoped_lock lock(Detail::Mx());
+	auto&            st = Detail::St();
+	if (st.dir.empty()) {
+		st.dir           = real.parent_path();
 		const int forced = Forced();
-		const int pad    = g_pad_kind.load();
-		g_latched        = forced != 0 ? forced : pad == kXbox ? kXbox : kPs;
-		std::printf("[iconos-botones] estilo %s (%s; mando: %s)\n", g_latched.load() == kXbox ? "Xbox" : "PlayStation",
-		            forced != 0 ? "elegido en el lanzador" : "automatico", pad == kXbox ? "Xbox / XInput" : pad == kPs ? "PlayStation" : "ninguno");
+		g_shown          = TargetStyle();
+		g_active         = forced == 0;
+		std::printf("[iconos-botones] estilo %s (%s; ultimo dispositivo: %s)\n", Detail::StyleName(g_shown.load()),
+		            forced != 0 ? "elegido en el lanzador" : "automatico, cambia en caliente",
+		            g_device.load() == kKbm ? "teclado / raton" : g_device.load() != 0 || g_pad_kind.load() != 0 ? "mando" : "ninguno aun");
 		std::fflush(stdout);
 	}
-	if (g_latched.load() != kXbox) return {};
-	if (auto it = Detail::Cache().find(name); it != Detail::Cache().end()) return it->second;
+	if (Forced() == kPs) return {}; // nothing to change, ever
+	if (auto it = st.files.find(name); it != st.files.end()) return it->second;
 	std::filesystem::path out_path;
 	std::error_code       ec;
 	const auto            size = std::filesystem::file_size(real, ec);
-	Detail::Canvas        canvas;
-	if (!ec && size == static_cast<uintmax_t>(Detail::kFileSize) && Detail::Draw(name, canvas)) {
-		const auto bytes = Detail::Ctxr(canvas);
-		const auto dir   = std::filesystem::temp_directory_path(ec) / "kyty-iconos-xbox";
-		std::filesystem::create_directories(dir, ec);
-		static const std::string run = std::to_string(static_cast<unsigned long long>(
-		    std::chrono::steady_clock::now().time_since_epoch().count() & 0xffffffffffull));
-		static bool cleaned = false; // the copies of earlier runs (a locked one stays)
-		if (!cleaned) {
-			cleaned = true;
-			for (const auto& e: std::filesystem::directory_iterator(dir, ec))
-				if (e.path().filename().string().rfind(run + "-", 0) != 0) std::filesystem::remove(e.path(), ec);
+	if (!ec && size == static_cast<uintmax_t>(Detail::kFileSize)) {
+		const auto body = Detail::Body(index, g_shown.load());
+		if (!body.empty()) {
+			const auto dir = std::filesystem::temp_directory_path(ec) / "kyty-iconos-xbox";
+			std::filesystem::create_directories(dir, ec);
+			static const std::string run = std::to_string(static_cast<unsigned long long>(
+			    std::chrono::steady_clock::now().time_since_epoch().count() & 0xffffffffffull));
+			static bool cleaned = false; // the copies of earlier runs (a locked one stays)
+			if (!cleaned) {
+				cleaned = true;
+				for (const auto& e: std::filesystem::directory_iterator(dir, ec))
+					if (e.path().filename().string().rfind(run + "-", 0) != 0) std::filesystem::remove(e.path(), ec);
+			}
+			out_path = dir / (run + "-ps4_" + name + ".ctxr");
+			std::ofstream o(out_path, std::ios::binary | std::ios::trunc);
+			o.write(reinterpret_cast<const char*>(Detail::kHeaderBytes), Detail::kHeader);
+			o.write(reinterpret_cast<const char*>(body.data()), Detail::kData);
+			o.write(reinterpret_cast<const char*>(Detail::kTrailerBytes), Detail::kTrailer);
+			if (!o.good()) out_path.clear();
 		}
-		out_path = dir / (run + "-ps4_" + name + ".ctxr");
-		std::ofstream o(out_path, std::ios::binary | std::ios::trunc);
-		o.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-		if (!o.good()) out_path.clear();
 	}
-	std::printf("[iconos-botones] ps4_%s.ctxr: %s\n", name.c_str(),
-	            !out_path.empty() ? "icono Xbox" : ec ? "SIN cambios (no se pudo leer o escribir)" : size != static_cast<uintmax_t>(Detail::kFileSize) ? "SIN cambios (tamano distinto: otra version del juego)" : "el del juego (cruceta)");
-	std::fflush(stdout);
-	Detail::Cache()[name] = out_path;
+	if (out_path.empty()) {
+		std::printf("[iconos-botones] ps4_%s.ctxr: SIN cambios (%s)\n", name.c_str(),
+		            ec ? "no se pudo leer o escribir" : "tamano o cabecera distintos: otra version del juego");
+		std::fflush(stdout);
+	}
+	st.files[name] = out_path;
 	return out_path;
 }
 
-// The port's own texts (F1 / F2 / F3, avisos): the PlayStation names of the buttons as Xbox's, when Xbox is in use.
-// Only whole words, and the face buttons only beside a separator ("Cruz (A)", "Círculo / Esc", "Cuadrado:"): a word
-// like "Croix" in "Croix gauche" (the French D-pad) stays.
-inline std::string XboxText(const std::string& in) {
+inline void Kick();
+// (iconos-teclado) Where the icons' textures are in guest memory: (1) the file read straight into the texture (AMPR,
+// the 128 KiB body from file offset 65 to a 64 KiB-aligned address: CTexture's memory, FUN_007f9cf0 align 0x10000);
+// (2) TextureCache::RegisterImage of a 128 KiB image whose bytes carry our mark (the body copied from the stream's
+// buffer). An icon there in another style than the screen's (first shown after a switch) is rewritten at once.
+inline void Note(uint64_t address, int index, int style) {
+	bool stale = false;
+	{
+		std::scoped_lock lock(Detail::Mx());
+		auto&            w = Detail::St().where[address];
+		w                  = {index, style};
+		stale              = style != g_shown.load();
+	}
+	if (stale) Kick();
+}
+inline void NoteRead(const std::filesystem::path& real, uint64_t file_offset, uint64_t destination, uint64_t size) {
+	if (!g_active.load(std::memory_order_relaxed) || file_offset != static_cast<uint64_t>(Detail::kHeader) || size < static_cast<uint64_t>(Detail::kData) ||
+	    (destination & 0xffffu) != 0)
+		return;
+	const int index = Detail::NameIndex(Detail::IconName(real));
+	if (index < 0) return;
+	const auto* p = reinterpret_cast<const uint8_t*>(destination);
+	if (std::memcmp(p, Detail::kMark, 4) != 0 || p[4] != index) return;
+	Note(destination, index, p[5]);
+}
+inline void NoteImage(uint64_t address, uint64_t size) {
+	if (size != static_cast<uint64_t>(Detail::kData) || !g_active.load(std::memory_order_relaxed) || (address & 0xffffu) != 0) return;
+	const auto* p = reinterpret_cast<const uint8_t*>(address);
+	if (std::memcmp(p, Detail::kMark, 4) != 0 || p[4] >= Detail::Names().size()) return;
+	Note(address, p[4], p[5]);
+}
+
+// The icons in guest memory rewritten in the style the last device asks for (a thread of its own).
+inline void SwapNow() {
+	for (int round = 0; round < 8; round++) {
+		const int target = TargetStyle(), shown = g_shown.load();
+		if (g_write.load() == nullptr) return;
+		std::vector<std::pair<uint64_t, int>> todo;
+		{
+			std::scoped_lock lock(Detail::Mx());
+			for (const auto& [address, w]: Detail::St().where)
+				if (w.second != target) todo.emplace_back(address, w.first);
+		}
+		if (todo.empty() && target == shown) return;
+		const auto t0 = std::chrono::steady_clock::now();
+		// (Drawn outside Mx: the render thread's NoteImage never waits for a drawing.)
+		static std::mutex                        bodies_mutex;
+		std::scoped_lock                         lock(bodies_mutex);
+		size_t                                   written = 0;
+		for (const auto& [address, index]: todo) {
+			auto& b = Detail::St().bodies[target << 8 | index];
+			if (b.empty()) b = Detail::Body(index, target);
+			if (!b.empty()) {
+				g_write.load()(address, b.data(), static_cast<uint64_t>(Detail::kData));
+				written++;
+			}
+			std::scoped_lock wl(Detail::Mx()); // (one that cannot be drawn is not tried again)
+			Detail::St().where[address] = {index, target};
+		}
+		g_shown = target;
+		std::printf("[iconos-botones] cambio en caliente: %s -> %s, %zu iconos reescritos en memoria (%.1f ms)\n", Detail::StyleName(shown),
+		            Detail::StyleName(target), written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+		std::fflush(stdout);
+	}
+}
+inline std::atomic<bool> g_busy {false};
+// The swap thread, if none is running (it sees later changes in its loop).
+inline void Kick() {
+	if (!g_active.load() || g_shown.load() == 0 || g_busy.exchange(true)) return;
+	std::thread([] {
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(120)); // a burst of input: one switch, not one per event
+			SwapNow();
+			g_busy = false;
+			bool stale = TargetStyle() != g_shown.load();
+			{
+				std::scoped_lock lock(Detail::Mx());
+				for (const auto& [address, w]: Detail::St().where) stale = stale || w.second != g_shown.load();
+			}
+			if (!stale || g_busy.exchange(true)) return;
+		}
+	}).detach();
+}
+// window.cpp: a device was used (kPs / kXbox: a pad of that kind; kKbm: the keyboard or the mouse).
+inline void NoteDevice(int device) {
+	if (device == kPs || device == kXbox) g_pad_kind.store(device, std::memory_order_relaxed);
+	if (g_device.exchange(device, std::memory_order_relaxed) == device) return;
+	if (g_shown.load() != 0 && TargetStyle() != g_shown.load()) Kick();
+}
+
+// (iconos-teclado) An input's name in the port's texts (Spanish or English).
+inline std::string KeyName(std::string host, bool es) {
+	std::string pre;
+	if (host.rfind("Shift+", 0) == 0) pre = es ? "May\xC3\xBAs + " : "Shift + ", host = host.substr(6);
+	static const std::map<std::string, std::pair<const char*, const char*>> names = {
+	    {"Mouse:Left", {"Clic izq.", "Left click"}},       {"Mouse:Right", {"Clic der.", "Right click"}},
+	    {"Mouse:Middle", {"Clic central", "Middle click"}}, {"Mouse:WheelUp", {"Rueda", "Wheel"}},
+	    {"Mouse:WheelDown", {"Rueda", "Wheel"}},           {"Mouse:X1", {"Rat\xC3\xB3n 4", "Mouse 4"}},
+	    {"Mouse:X2", {"Rat\xC3\xB3n 5", "Mouse 5"}},       {"Space", {"Espacio", "Space"}},
+	    {"Backspace", {"Retroceso", "Backspace"}},          {"Return", {"Intro", "Enter"}},
+	    {"Escape", {"Esc", "Esc"}},                         {"Left Ctrl", {"Ctrl izq.", "Left Ctrl"}},
+	    {"Left Shift", {"May\xC3\xBAs izq.", "Left Shift"}}, {"Up", {"Flecha arriba", "Up arrow"}},
+	    {"Down", {"Flecha abajo", "Down arrow"}},           {"Left", {"Flecha izq.", "Left arrow"}},
+	    {"Right", {"Flecha der.", "Right arrow"}}};
+	if (const auto it = names.find(host); it != names.end()) return pre + (es ? it->second.first : it->second.second);
+	return pre + host;
+}
+
+// The port's own texts (F1 / F2 / F3, avisos): the PlayStation names of the buttons as the style's (Xbox's, or with the
+// keyboard the keys of the map). Only whole words, and the face buttons only beside a separator ("Cruz (A)",
+// "Círculo / Esc", "Cuadrado:"): a word like "Croix" in "Croix gauche" (the French D-pad) stays. With the keyboard a
+// pad name beside " / " goes (the text already names the key: "Intro / Cruz (A)" -> "Intro"), else it becomes its key.
+inline std::string StyleText(const std::string& in, int style, bool es) {
+	if (style != kXbox && style != kKbm) return in;
 	struct Rep {
 		const char* from;
 		const char* to;
-		bool        face; // needs a separator after it
+		bool        face;    // needs a separator after it
+		const char* control; // hostInput.cpp's name (the keyboard map)
 	};
 	static const Rep reps[] = {
-	    {"Cruz", "A", true}, {"Cross", "A", true}, {"Croix", "A", true}, {"Croce", "A", true}, {"Kreuz", "A", true}, {"Xis", "A", true},
-	    {"C\xC3\xADrculo", "B", true}, {"Circle", "B", true}, {"Rond", "B", true}, {"Cerchio", "B", true}, {"Kreis", "B", true},
-	    {"Cuadrado", "X", true}, {"Square", "X", true}, {"Carr\xC3\xA9", "X", true}, {"Quadrato", "X", true}, {"Quadrat", "X", true}, {"Quadrado", "X", true},
-	    {"Tri\xC3\xA1ngulo", "Y", true}, {"Triangle", "Y", true}, {"Triangolo", "Y", true}, {"Dreieck", "Y", true}, {"Tri\xC3\xA2ngulo", "Y", true},
-	    {"L1", "LB", false}, {"R1", "RB", false}, {"L2", "LT", false}, {"R2", "RT", false}, {"L3", "LS", false}, {"R3", "RS", false},
-	    {"OPTIONS", "MENU", false}, {"Options", "Menu", false}, {"Select", "View", false}, {"Panel t\xC3\xA1" "ctil", "View", false}, {"Touchpad", "View", false}};
+	    {"Cruz", "A", true, "Cross"}, {"Cross", "A", true, "Cross"}, {"Croix", "A", true, "Cross"}, {"Croce", "A", true, "Cross"},
+	    {"Kreuz", "A", true, "Cross"}, {"Xis", "A", true, "Cross"}, {"C\xC3\xADrculo", "B", true, "Circle"}, {"Circle", "B", true, "Circle"},
+	    {"Rond", "B", true, "Circle"}, {"Cerchio", "B", true, "Circle"}, {"Kreis", "B", true, "Circle"}, {"Cuadrado", "X", true, "Square"},
+	    {"Square", "X", true, "Square"}, {"Carr\xC3\xA9", "X", true, "Square"}, {"Quadrato", "X", true, "Square"}, {"Quadrat", "X", true, "Square"},
+	    {"Quadrado", "X", true, "Square"}, {"Tri\xC3\xA1ngulo", "Y", true, "Triangle"}, {"Triangle", "Y", true, "Triangle"},
+	    {"Triangolo", "Y", true, "Triangle"}, {"Dreieck", "Y", true, "Triangle"}, {"Tri\xC3\xA2ngulo", "Y", true, "Triangle"},
+	    {"L1", "LB", false, "L1"}, {"R1", "RB", false, "R1"}, {"L2", "LT", false, "L2"}, {"R2", "RT", false, "R2"}, {"L3", "LS", false, "L3"},
+	    {"R3", "RS", false, "R3"}, {"OPTIONS", "MENU", false, "Options"}, {"Options", "Menu", false, "Options"}, {"Select", "View", false, "TouchPad"},
+	    {"Panel t\xC3\xA1" "ctil", "View", false, "TouchPad"}, {"Touchpad", "View", false, "TouchPad"}};
 	const auto word = [](unsigned char ch) { return std::isalnum(ch) != 0 || ch >= 0x80; };
 	for (const auto& r: reps) // a bare name ("Cross", "L1") may be an id (control maps), not a text: kept
 		if (in == r.from) return in;
+	std::vector<std::pair<std::string, std::string>> kbm;
+	if (style == kKbm) {
+		for (const char* pad: {"Mando", "Controller", "Manette", "Controle"}) // a line about the pad itself stays
+			if (in.rfind(pad, 0) == 0) return in;
+		kbm = Detail::KbmBindings();
+	}
+	const auto starts_pad = [&](size_t at) {
+		for (const auto& r: reps)
+			if (in.compare(at, std::strlen(r.from), r.from) == 0) return true;
+		return false;
+	};
+	size_t pad_end = std::string::npos; // out's size after the last pad name written as a key
 	std::string out;
 	out.reserve(in.size());
 	for (size_t i = 0; i < in.size();) {
@@ -471,23 +979,38 @@ inline std::string XboxText(const std::string& in) {
 			for (const auto& r: reps) {
 				const size_t n = std::strlen(r.from);
 				if (in.compare(i, n, r.from) != 0) continue;
-				const size_t e = i + n;
+				size_t e = i + n;
 				if (e < in.size() && word(static_cast<unsigned char>(in[e]))) continue;
+				bool paren = false;
 				if (r.face) {
-					// "Name (A)" -> "A"; else only before a separator (or at the end).
-					const std::string paren = std::string(" (") + r.to + ")";
-					if (in.compare(e, paren.size(), paren) == 0) {
-						out += r.to;
-						i = e + paren.size(), done = true;
-						break;
-					}
-					const bool sep = e == in.size() || in[e] == '/' || in[e] == ':' || in[e] == ')' || in[e] == ',' ||
+					// "Name (A)": the name and its Xbox letter; else only before a separator (or at the end).
+					const std::string p = std::string(" (") + r.to + ")";
+					paren               = in.compare(e, p.size(), p) == 0;
+					const bool sep = paren || e == in.size() || in[e] == '/' || in[e] == ':' || in[e] == ')' || in[e] == ',' ||
 					                 (in[e] == ' ' && e + 1 < in.size() && (in[e + 1] == '/' || in[e + 1] == ':' || in[e + 1] == '(' || in[e + 1] == '+')) ||
 					                 in.compare(e, 3, " \xC2\xB7") == 0 || in.compare(e, 6, " para ") == 0 || in.compare(e, 4, " to ") == 0 ||
 					                 in.compare(e, 4, " et ") == 0 || in.compare(e, 3, " o ") == 0 || in.compare(e, 4, " or ") == 0 || in.compare(e, 3, " y ") == 0;
 					if (!sep) continue;
+					if (paren) e += p.size();
 				}
-				out += r.to;
+				if (style == kXbox) {
+					out += r.to;
+				} else {
+					if (out.size() >= 3 && out.compare(out.size() - 3, 3, " / ") == 0 && pad_end != out.size() - 3) {
+						out.resize(out.size() - 3); // "Intro / Cruz (A)" -> "Intro"
+					} else if (in.compare(e, 3, " / ") == 0 && !starts_pad(e + 3)) {
+						e += 3; // "Círculo / Esc" -> "Esc"
+					} else {
+						std::string host;
+						for (const auto& [c, h]: kbm)
+							if (c == r.control) {
+								host = h;
+								break;
+							}
+						out += host.empty() ? std::string(in, i, e - i) : KeyName(host, es);
+						pad_end = out.size();
+					}
+				}
 				i = e, done = true;
 				break;
 			}
@@ -496,5 +1019,6 @@ inline std::string XboxText(const std::string& in) {
 	}
 	return out;
 }
+inline std::string XboxText(const std::string& in) { return StyleText(in, kXbox, true); }
 
 } // namespace ButtonIcons

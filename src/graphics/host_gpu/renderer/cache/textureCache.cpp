@@ -1,3 +1,4 @@
+#include "local/iconos-botones.h" // (iconos-teclado) the button icons' textures, for the hot swap
 #include "local/techo-faltas.h" // (faltas2, KYTY_FALTAS_TEX)
 #include "local/res-vivo-gc.h" // (reescalado-vivo 3)
 #include <atomic>
@@ -1329,6 +1330,21 @@ bool TextureCache::IsNativeSparse(const Image& image) const {
 	return SparseIsPerLevel(image.backing);
 }
 
+// (iconos-teclado) A 128 KiB image at a 64 KiB boundary, with the port's button icons in Automatico: its first bytes
+// say whether it is one of them (local/iconos-botones.h: the hot swap rewrites it there). Only a committed, readable
+// page is read (never a fault from here).
+static void NoteButtonIcon(uint64_t address, uint64_t size) {
+	if (size != 0x20000u || (address & 0xffffu) != 0 || !ButtonIcons::g_active.load(std::memory_order_relaxed)) return;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	MEMORY_BASIC_INFORMATION mbi {};
+	if (VirtualQuery(reinterpret_cast<const void*>(address), &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT ||
+	    (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY)) == 0 ||
+	    (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
+		return;
+	ButtonIcons::NoteImage(address, size);
+#endif
+}
+
 void TextureCache::RegisterImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	if (image.registered || image.info.data.Empty()) {
@@ -1376,6 +1392,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	}
 	image.registered = true;
 	++image.registrations;
+	NoteButtonIcon(image.info.data.address, image.info.data.size); // (iconos-teclado)
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
 	m_total_used_memory += image.AccountedSize();
 	if (!image.IsSparse()) { // (M7) al gestor central; las dispersas/nativas las registra sparseImage.cpp (VRAM ligada)

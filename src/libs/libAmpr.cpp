@@ -2327,10 +2327,24 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 // del disco no se toca. Con el randomizer apagado: una comparación de un bool estático por lectura.
 static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offset,
                                uint64_t destination, uint64_t size, uint64_t* bytes_read) {
-	// (iconos-xbox) ui/textures/buttonicons/_ps5/ps4_*.ctxr: the Xbox copy (same size and layout) when Xbox is in use.
+	// (iconos-xbox) ui/textures/buttonicons/_ps5/ps4_*.ctxr: the port's copy (same size and layout) of the style in use.
+	// (iconos-teclado) A body read straight into its texture is noted (the hot swap rewrites it there).
 	if (host_path.find("buttonicons") != std::string::npos) {
-		if (const auto icon = ButtonIcons::RedirectRead(Common::PathFromUtf8(host_path)); !icon.empty())
-			return ReadHostFileToGuestRaw(Common::PathToString(icon), file_offset, destination, size, bytes_read);
+		static const bool writer = [] {
+			ButtonIcons::g_write = [](uint64_t address, const uint8_t* data, uint64_t n) {
+				const bool prepared = LibKernel::Memory::PrepareHostOverwrite(address, n);
+				std::memcpy(reinterpret_cast<void*>(address), data, static_cast<size_t>(n));
+				LibKernel::Memory::FinishHostOverwrite(address, n, prepared);
+			};
+			return true;
+		}();
+		(void)writer;
+		const auto real = Common::PathFromUtf8(host_path);
+		if (const auto icon = ButtonIcons::RedirectRead(real); !icon.empty()) {
+			const int r = ReadHostFileToGuestRaw(Common::PathToString(icon), file_offset, destination, size, bytes_read);
+			if (r == OK && bytes_read != nullptr) ButtonIcons::NoteRead(real, file_offset, destination, *bytes_read);
+			return r;
+		}
 	}
 	// (menu-nativo-ui) KYTY_MENU_NATIVO=1: the Options page and its texts from the port's copies.
 	if (MenuNativoUi::g_on.load(std::memory_order_relaxed)) {
