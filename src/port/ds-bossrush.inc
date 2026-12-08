@@ -2057,6 +2057,74 @@ bool KickBlock(bool on) {
 	return ok;
 }
 
+// (br-nexo 12-08) Al MORIR o al MATAR al jefe (fin del Boss Rush): la UNICA carga (cp11_gameLoad) lleva al NEXO, no al
+// sitio de la partida guardada. GHIDRA (eboot 01.007.000): cp11_gameLoad = FUN_002ed0c0: lee el fichero (FUN_0082e850),
+// el cargador de la partida (*(0x278e338) vtable +0x38: banderas, almas, forma, inventario, tendencias, mancha de sangre,
+// MAPUID -> WorldMap *(0x27bf378) +0xc, posicion guardada +0xbb0/+0xbc0 con +0xbd0 = 1 (FUN_002ed970), +0xbe0
+// (FUN_002ed9a0)), y luego FUN_002ed6f0: FUN_01471ba0(MAPUID>>24, (MAPUID>>16)&0xff, -1, WorldMap+0x30, &W, &L) ->
+// "+cp11_loadLevel W L forceReload=true unlockArchstones=false" (FUN_0081a990), y tras el comando vuelve a poner
+// +0xbb0/+0xbc0, +0xbd0 = 1, +0xbe0 = 1 (la posicion guardada) y +0x90 = el init pos guardado (r12d, leido antes).
+// La colocacion del jugador al cargar (FUN_00795384): si +0xbe0 (FUN_002f1ad0) -> la posicion guardada (FUN_002ed940);
+// si no -> el punto de inicio del mapa por +0x90 (FUN_003ec1b0). FUN_01471ba0(1, 0) da W 0 L 1: el Nexo (lo mismo que
+// "cp11_loadLevel 0 1" de AllantGo, init pos -1: la llegada normal al Nexo, arriba).
+// Por eso, SOLO mientras dura la vuelta, 5 cambios dentro de FUN_002ed6f0 (todo lo demas de la carga queda igual):
+//  0x2ed74a  bextr eax,edi,esi; shr edi,0x18 (c4 e2 78 f7 f7 c1 ef 18) -> xor esi,esi; mov edi,1; nop: area 1, bloque 0
+//  0x2ed765  jne (75 20) -> nop nop: copia siempre +0xbb0/+0xbc0 (memoria valida; luego no se usa)
+//  0x2ed787  mov r12d,[rax+0x90] (44 8b a0 90 00 00 00) -> mov r12d,-1; nop: +0x90 = -1 (punto de inicio por defecto)
+//  0x2ed87f  jne (75 2e) -> nop nop, y 0x2ed8a1 / 0x2ed8a8 movb $1 -> movb $0: +0xbd0 = 0 y +0xbe0 = 0 (sin posicion guardada)
+// FUN_002ed6f0 solo lo llaman cp11_gameLoad (0x2ed1d0) y otras dos cargas de partida (0x69e2c, 0x2ed6a0), que no corren
+// mientras dura nuestra vuelta; se devuelve a lo original al acabar la carga (bien o mal).
+struct NexoBytes {
+	uint64_t    addr;
+	uint8_t     n;
+	uint8_t     old_[8], new_[8];
+};
+constexpr NexoBytes kNexoPatch[] = {
+	{0x2ed74a, 8, {0xc4, 0xe2, 0x78, 0xf7, 0xf7, 0xc1, 0xef, 0x18}, {0x31, 0xf6, 0xbf, 0x01, 0x00, 0x00, 0x00, 0x90}},
+	{0x2ed765, 2, {0x75, 0x20}, {0x90, 0x90}},
+	{0x2ed787, 7, {0x44, 0x8b, 0xa0, 0x90, 0x00, 0x00, 0x00}, {0x41, 0xbc, 0xff, 0xff, 0xff, 0xff, 0x90}},
+	{0x2ed87f, 2, {0x75, 0x2e}, {0x90, 0x90}},
+	{0x2ed8a1, 7, {0xc6, 0x81, 0xd0, 0x0b, 0x00, 0x00, 0x01}, {0xc6, 0x81, 0xd0, 0x0b, 0x00, 0x00, 0x00}},
+	{0x2ed8a8, 7, {0xc6, 0x81, 0xe0, 0x0b, 0x00, 0x00, 0x01}, {0xc6, 0x81, 0xe0, 0x0b, 0x00, 0x00, 0x00}},
+};
+std::atomic<bool> g_nexo_on {false};
+bool NexoPatch(bool on) {
+	for (const auto& b: kNexoPatch) { // all of them as expected (either side) before touching anything
+		uint8_t cur[8] {};
+		if (!Libs::LibKernel::Memory::NativeGuardedRead(cur, reinterpret_cast<const void*>(kEb + b.addr), b.n) ||
+		    (std::memcmp(cur, on ? b.old_ : b.new_, b.n) != 0 && std::memcmp(cur, on ? b.new_ : b.old_, b.n) != 0)) {
+			std::printf("[bossrush] vuelta al Nexo: bytes distintos en FUN_002ed6f0 (0x%llx): sin cambio\n", static_cast<unsigned long long>(b.addr));
+			std::fflush(stdout);
+			return false;
+		}
+	}
+	if (on) g_nexo_on = true; // (a half-done patch is still undone after the load: each row accepts either side)
+	for (const auto& b: kNexoPatch) {
+		auto* p    = reinterpret_cast<uint8_t*>(kEb + b.addr);
+		DWORD prev = 0;
+		if (VirtualProtect(p, b.n, PAGE_EXECUTE_READWRITE, &prev) == 0) return false;
+		std::memcpy(p, on ? b.new_ : b.old_, b.n);
+		VirtualProtect(p, b.n, prev, &prev);
+		FlushInstructionCache(GetCurrentProcess(), p, b.n);
+	}
+	g_nexo_on = on;
+	std::printf("[bossrush] vuelta al Nexo (FUN_002ed6f0 de cp11_gameLoad): %s\n", on ? "PUESTA (la carga va al Nexo, punto de inicio normal)" : "devuelta a la normal");
+	std::fflush(stdout);
+	return true;
+}
+// KYTY_BOSSRUSH_NEXO=0 deja la vuelta de antes (al sitio de la partida guardada). Por defecto: al Nexo.
+bool NexoOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_BOSSRUSH_NEXO");
+		const bool  b = !(v != nullptr && v[0] == '0');
+		std::printf("[bossrush] al morir / al matar al jefe: %s\n", b ? "al NEXO con una sola carga (por defecto; KYTY_BOSSRUSH_NEXO=0 lo quita)" : "a donde estabas (KYTY_BOSSRUSH_NEXO=0)");
+		std::fflush(stdout);
+		return b;
+	}();
+	return on;
+}
+std::atomic<bool> g_back_nexo {false}; // this way back goes to the Nexus (set by Return)
+
 // (br1carga) KYTY_BOSSRUSH_UNA_CARGA=1: the way back after a death with one load (ReturnWorker).
 bool UnaCarga() {
 	static const bool on = [] {
@@ -2149,6 +2217,7 @@ void ReturnWorker(std::string why) {
 	const auto fail = [&](const std::string& what) { // the safe path: the copy put back and the game closed
 		g_back_watch = 0; // (brvuelta)
 		if (g_kick_bloq.load()) KickBlock(false); // (br-sin-recarga-muerte)
+		if (g_nexo_on.load()) NexoPatch(false);   // (br-nexo)
 		std::printf("[bossrush] la vuelta en memoria NO es fiable (%s): via segura (copia restaurada y el juego se cierra)\n", what.c_str());
 		std::fflush(stdout);
 		g_phase = Phase::Active;
@@ -2181,6 +2250,13 @@ void ReturnWorker(std::string why) {
 	g_back_open = 0.0, g_back_opened = 0.0; // (brvuelta)
 	g_back_watch = 1;
 	std::thread(BackWatch).detach();
+	// (br-nexo) the one load goes to the Nexus (death / boss killed); if the bytes are not the expected ones: the old way back
+	const bool nexo = g_back_nexo.load() && NexoPatch(true);
+	if (g_back_nexo.load()) {
+		std::printf("[bossrush] %s\n", !nexo ? "vuelta al Nexo NO puesta (bytes distintos): vuelta a donde estabas"
+		                               : g_leave_lost.load() ? "muerte -> Nexo directo (una sola carga)" : "jefe muerto -> Nexo directo (una sola carga)");
+		std::fflush(stdout);
+	}
 	if (!Loader::DemonsSoulsWarp::QueueCommand(std::string("+cp11_gameLoad ") + kSnapGuest)) return g_back_watch = 0, fail("cp11_gameLoad no disponible");
 	std::printf("[bossrush] vuelta (%s): +cp11_gameLoad %s\n", why.c_str(), kSnapGuest);
 	std::fflush(stdout);
@@ -2203,6 +2279,7 @@ void ReturnWorker(std::string why) {
 	if (!back) return fail(gone ? "la carga no termino en 90 s" : "cp11_gameLoad no cargo nada");
 	if (!WaitAlive(30)) return fail("el jugador no aparecio tras la carga");
 	if (g_kick_bloq.load()) KickBlock(false); // (br-sin-recarga-muerte) la carga ya termino: el juego vuelve a lo normal
+	if (g_nexo_on.load()) NexoPatch(false);   // (br-nexo) la carga ya termino
 	::CullNativoReiniciarMundo("Boss Rush: vuelta cargada (cp11_gameLoad terminado)"); // (12-08 recarga)
 	if (UnaCarga() && g_leave_lost.load()) {
 		std::printf("[bossrush] vuelta: una sola carga: jugador vivo tras cp11_gameLoad (si sale otra pantalla de carga despues, la recarga de muerte del juego no se anulo)\n");
@@ -2238,11 +2315,16 @@ void ReturnWorker(std::string why) {
 		std::printf("[bossrush] comprobacion: banderas distintas (bit: entrada->ahora):%s; zona 0x2b1c:%s\n", list(e.flags, now.flags).c_str(), list(e.flags2, now.flags2).c_str());
 		std::fflush(stdout);
 	}
-	if (now.map != e.map) return fail("otro mapa");
+	if (nexo) {
+		std::printf("[bossrush] vuelta al Nexo: mapa 0x%08x (%s), jugador en %.1f %.1f %.1f, vida %d\n", now.map, now.map == kNexusUid ? "el Nexo" : "NO es el Nexo",
+		            now.xyz[0], now.xyz[1], now.xyz[2], PlayerChr() ? Rd32s(PlayerChr() + 0x710) : -1);
+		std::fflush(stdout);
+		if (now.map != kNexusUid) return fail("la vuelta al Nexo cargo otro mapa");
+	} else if (now.map != e.map) return fail("otro mapa");
 	if (d_boss != 0 || d_flags > 16) return fail("banderas de evento distintas");
 	if (now.souls != e.souls || now.form != e.form) return fail("almas o forma distintas");
 	// 4. The exact place (the saved one is the place of the game's save at entry): the game's own warp request if > 3 m off.
-	if (e.place && now.place && dist > 3.0f) {
+	if (!nexo && e.place && now.place && dist > 3.0f) { // (br-nexo: in the Nexus, its own start)
 		const State at = e;
 		Inv::Post([at] {
 			const uint64_t chr = PlayerChr(), ctrl = chr ? Rd64(chr + 0x38) : 0, body = ctrl ? Rd64(ctrl + 0x20) : 0;
@@ -2290,7 +2372,7 @@ void ReturnWorker(std::string why) {
 	fs::path txt = SnapHost();
 	txt += ".txt";
 	fs::remove(txt, ec);
-	std::printf("[bossrush] de vuelta donde estabas sin cerrar el juego (%s)%s\n", why.c_str(), real ? "" : "; AVISO: los guardados siguen desviados hasta que el juego deje de guardar");
+	std::printf("[bossrush] de vuelta %s sin cerrar el juego (%s)%s\n", nexo ? "en el Nexo" : "donde estabas", why.c_str(), real ? "" : "; AVISO: los guardados siguen desviados hasta que el juego deje de guardar");
 	std::fflush(stdout);
 	{
 		std::lock_guard lock(g_m);
@@ -2298,7 +2380,7 @@ void ReturnWorker(std::string why) {
 		g_back_t.off = Anim::Now(); // (brvuelta)
 		g_queue.clear();
 		g_current = -1;
-		Say(std::string(I18n::T(why.c_str())) + " " + I18n::T("De vuelta donde estabas; tu partida, como antes."));
+		Say(std::string(I18n::T(why.c_str())) + " " + I18n::T(nexo ? "De vuelta en el Nexo; tu partida, como antes." : "De vuelta donde estabas; tu partida, como antes."));
 	}
 	std::thread([] { // (brvuelta) the times of the way back, once our fog has opened (or 15 s)
 		using namespace std::chrono_literals;
@@ -2313,7 +2395,7 @@ void ReturnWorker(std::string why) {
 		            ours > 0.0 && real > 0.0 ? (std::to_string(static_cast<int>(std::lround((ours - real) * 1000.0))) + " ms").c_str() : "? (sin una de las dos)");
 		std::fflush(stdout);
 	}).detach();
-	Notice(std::string(I18n::T(why.c_str())) + " · " + I18n::T("De vuelta donde estabas; tu partida, como antes."), 'W');
+	Notice(std::string(I18n::T(why.c_str())) + " · " + I18n::T(nexo ? "De vuelta en el Nexo; tu partida, como antes." : "De vuelta donde estabas; tu partida, como antes."), 'W');
 	if (!real) std::thread([] { while (!Libs::SaveData::SetSandbox(false, 60000)) {} }).detach();
 }
 void Return(const char* why) { // =2 only (why: Spanish key)
@@ -2325,7 +2407,8 @@ void Return(const char* why) { // =2 only (why: Spanish key)
 		g_panel        = false;
 		g_victory_at   = {};
 		g_fight        = -1; // (brpos1) no victory read on the way back
-		g_leave_text   = std::string(I18n::T(why)) + "\n" + I18n::T("Volviendo a donde estabas...");
+		g_back_nexo    = NexoOn() && (g_leave_lost.load() || std::strcmp(why, "¡Boss Rush completado!") == 0 || std::strcmp(why, "Has muerto en el Boss Rush.") == 0); // (br-nexo)
+		g_leave_text   = std::string(I18n::T(why)) + "\n" + I18n::T(g_back_nexo.load() ? "Volviendo al Nexo..." : "Volviendo a donde estabas...");
 		std::printf("[bossrush] vuelta: %s (%d jefe(s) derrotado(s))\n", why, g_won);
 		std::fflush(stdout);
 	}
