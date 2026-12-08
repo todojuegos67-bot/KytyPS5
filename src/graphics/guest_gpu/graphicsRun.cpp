@@ -1574,6 +1574,33 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 			if (Tej::t_side == 2 && Tej::AssumeWait(reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(value),
 			                                        static_cast<uint64_t>(ref), func))
 				return;
+			// (traduccion-mt2) En Kyty.Acb2 (KYTY_TRADUCCION_MT=1): la espera la hace este hilo, no el de render. Cumplida
+			// en el plazo: hueco (como las etiquetas del procesador): la traduccion sigue y el commit, en orden, ejecuta la
+			// espera ya cumplida en el hilo de render con su barrido de escrituras de la CPU (trabajo diferido en bloque);
+			// lo que ese barrido encuentre escrito lo comprueba el commit de los segmentos de despues (RAIZ). No cumplida:
+			// se para como antes.
+			if (Envio2::t_acb2 && Envio3::Mode() == 1 && Envio2::Acb2WaitBudgetNs() != 0) {
+				const auto t0 = std::chrono::steady_clock::now();
+				for (uint32_t spin = 0;; ++spin) {
+					const T now = *static_cast<const volatile T*>(addr);
+					std::atomic_thread_fence(std::memory_order_acquire);
+					if (TestWaitRegMemValue(now, ref, mask, func)) {
+						Envio2::Add(Envio2::g_totals.acb2_waits_ok);
+						Envio2::Add(Envio2::g_totals.acb2_wait_ns, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+						                                               std::chrono::steady_clock::now() - t0).count()));
+						return Spec::Refuse("wait (CPU, esperada en Acb2)");
+					}
+					const auto spent = static_cast<uint64_t>(
+					    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+					if (spent >= Envio2::Acb2WaitBudgetNs() || Envio2::g_render_waiting.load(std::memory_order_relaxed) != 0) {
+						Envio2::Add(Envio2::g_totals.acb2_waits_timeout);
+						Envio2::Add(Envio2::g_totals.acb2_wait_ns, spent);
+						break;
+					}
+					if (spin < 64) std::this_thread::yield();
+					else std::this_thread::sleep_for(std::chrono::microseconds(50));
+				}
+			}
 			return Spec::Stop("wait on memory the CPU writes");
 		}
 		if (Tej::t_side == 1) Tej::RenderWait(reinterpret_cast<uint64_t>(addr), false); // (tej F1c: el render tuvo que esperar)

@@ -59,8 +59,26 @@ struct Totals {
 	std::atomic<uint64_t> forced_ns {0};   // that wait
 	std::atomic<uint64_t> order_errors {0}; // mode 2's check: a queue's commits out of serial order
 	std::array<std::atomic<uint64_t>, FallbackCount> fallback {};
+	// (traduccion-mt2) Esperas a etiquetas que escribe la CPU hechas por Kyty.Acb2 (no por el hilo de render).
+	std::atomic<uint64_t> acb2_waits_ok {0};      // cumplidas en Acb2: la espera queda como hueco y sigue traduciendo
+	std::atomic<uint64_t> acb2_waits_timeout {0}; // no cumplidas en el plazo: se para como antes (continuacion)
+	std::atomic<uint64_t> acb2_wait_ns {0};       // tiempo de Acb2 esperando
 };
 inline Totals g_totals;
+
+// (traduccion-mt2) Hilo Kyty.Acb2: el que espera el mismo a las etiquetas de la CPU.
+inline thread_local bool t_acb2 = false;
+// El hilo de render esta esperando un resultado de Acb2 (CommitHanded): Acb2 deja de esperar etiquetas al momento y
+// para como antes, para que el render nunca espere por esa espera (sin picos).
+inline std::atomic<uint32_t> g_render_waiting {0};
+// Plazo de esa espera en Acb2 (us). KYTY_TRADUCCION_MT_ESPERA_US, por defecto 4000; 0 = como antes.
+inline uint64_t Acb2WaitBudgetNs() {
+	static const uint64_t ns = [] {
+		const char* v = std::getenv("KYTY_TRADUCCION_MT_ESPERA_US");
+		return (v != nullptr ? std::strtoull(v, nullptr, 10) : 4000ull) * 1000ull;
+	}();
+	return ns;
+}
 
 inline void Add(std::atomic<uint64_t>& counter, uint64_t value = 1) {
 	counter.fetch_add(value, std::memory_order_relaxed);
@@ -113,9 +131,11 @@ inline double NoteFrame() {
 	// (traduccion-mt) Lo que la cola de computo (ACB) cuesta ahora al hilo de render (entrega, envio en orden, lo que
 	// cae a el) frente a lo que se traduce en Kyty.Acb2 a la vez; "neto fuera" = Acb2 - espera forzada del render.
 	std::printf("[traduccion-mt] hilo de render en ACB %.2f ms/f (espera forzada %.2f); traducido en otro hilo %.2f ms/f; "
-	            "neto fuera del render %.2f ms/f; en paralelo %.0f%% de %.1f envios/f; orden %s\n",
+	            "neto fuera del render %.2f ms/f; en paralelo %.0f%% de %.1f envios/f; esperas CPU en Acb2 %.1f/f "
+	            "(plazo agotado %.1f/f, %.2f ms/f esperando fuera del render); orden %s\n",
 	            ms(gpu_ns), ms(forced_n), ms(acb2_ns), ms(acb2_ns) - ms(forced_n),
 	            subs != 0 ? 100.0 * static_cast<double>(handed) / static_cast<double>(subs) : 0.0, per(subs),
+	            per(take(g_totals.acb2_waits_ok)), per(take(g_totals.acb2_waits_timeout)), ms(take(g_totals.acb2_wait_ns)),
 	            order == 0 ? "ok" : "MAL");
 	std::fflush(stdout);
 	return f;

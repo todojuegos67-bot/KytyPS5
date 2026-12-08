@@ -168,6 +168,7 @@ void Speculation::DetachedRun() {
 	GuestGpu::SetSpeculationThread(true);
 	Spec::t_packet_slot = translator.index;
 	BcPar::t_reader     = true; // (buffercache-par: hilo lector del indice de BufferCache)
+	Envio2::t_acb2      = true; // (traduccion-mt2: espera el mismo a las etiquetas de la CPU)
 	std::unique_lock lock(m_detached_mutex);
 	for (;;) {
 		m_detached_job_cv.wait(lock, [&] { return m_detached_quit || !m_detached_jobs.empty(); });
@@ -248,7 +249,9 @@ Speculation::Outcome Speculation::CommitHanded(uint64_t serial, CommandProcessor
 		};
 		if (mine() == m_detached_results.end()) {
 			const auto start = NowNs();
+			Envio2::g_render_waiting.fetch_add(1, std::memory_order_relaxed); // (traduccion-mt2: Acb2 deja de esperar)
 			m_detached_done_cv.wait(lock, [&] { return mine() != m_detached_results.end(); });
+			Envio2::g_render_waiting.fetch_sub(1, std::memory_order_relaxed);
 			waited_ns = NowNs() - start;
 		}
 		const auto found = mine();
