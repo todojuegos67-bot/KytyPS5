@@ -80,6 +80,9 @@ enum Cuenta : uint32_t {
 	// (12-08b) cortes: ambitos GBuffer, tramos cortados por un paquete que la lista no reproduce (el emulador lo hace en
 	// su sitio, entre dos listas), cortes terminales (lo de detras del ambito no es sustituible), draws de los ambitos
 	CAmbitos, CCortes, CCortesFin, CDJuego,
+	// (12-08c) huecos: un draw que la lista no puede llevar (no valida / indices / buferes / imagenes / descriptores /
+	// user data / draw) parte el tramo: el emulador lo traduce en su sitio entre dos listas. Tramos barridos sin llegar.
+	CHuecos, CHuecosNoValida, CHuecosCortos, CBarridos,
 	// =3 VERIFICAR: draws comparados, iguales, distintos por grupo
 	CVDraws, CVIguales, CVP, CVV, CVI, CVA, CVR, CVT, CVS, CVB, CVD, CVPerdidos,
 	CN
@@ -92,12 +95,20 @@ enum Motivo : uint32_t {
 	MEvento,    // EVENT_WRITE(_EOP/_EOS), RELEASE_MEM / ACQUIRE_MEM reales, PFP_SYNC_ME
 	MDma,       // DMA_DATA
 	MDispatch,  // DISPATCH_DIRECT / DISPATCH_INDIRECT
-	MNopHle,    // NOP del HLE que no es etiqueta / barrera / marca (R_CONTEXT_STATE, R_DISPATCH_RESET, ...): terminal
+	MNopHle,    // (12-08c) R_CONTEXT_STATE / R_DISPATCH_RESET aplicados a la sombra: NI corte NI terminal (solo se cuentan)
 	MIndirecto, // SET_*_REG_INDIRECT que la sombra no pudo leer: terminal
-	MOtro,      // cualquier otro paquete: terminal
+	MOtro,      // cualquier otro paquete (y NOP del HLE que no se sigue: flip, PSSR, Pop sin Push): terminal
 	MN
 };
 inline std::atomic<uint64_t> g_mot[MN] {};
+inline std::atomic<uint64_t> g_ind[3] {}; // (12-08c) SET_*_REG_INDIRECT sin leer: forma, direccion 0 (sin parchear), lectura
+// (12-08c) Por que un draw no puede llevar receta (APRENDER, hilo de render): su clave de estado va a la tabla de "no
+// valida" y en adelante el draw es un hueco (lo traduce el emulador) en vez de tumbar el tramo entero.
+enum NoValida : uint32_t {
+	NvMeshFlip, NvDirecto, NvIndicesCpu, NvVertices, NvForma, NvClear, NvFeedback, NvGdsTablaUniforme, NvBuferEscrito,
+	NvImagen, NvImagenRt, NvN
+};
+inline std::atomic<uint64_t> g_nv[NvN] {};
 inline void                  Suma(Cuenta c, uint64_t n = 1) { g_c[c].fetch_add(n, std::memory_order_relaxed); }
 
 [[nodiscard]] inline uint64_t Mezcla(uint64_t h, uint64_t v) {
@@ -129,6 +140,8 @@ struct Pase {
 	uint64_t           seq    = 0;       // identidad (las notas por paquete la llevan)
 	bool               verificar = false;
 	bool               aprender  = true; // (el grabador fallo por algo que la traduccion ensena: recetas, estructuras...)
+	int32_t            hueco     = -1;   // (12-08c) el grabador paro en este draw (hueco): lo de detras es otro tramo
+	int32_t            idx_base  = 0;    // (12-08c) indice de draws[0] en las notas (un trozo de un tramo partido)
 	std::vector<DrawJ> draws;
 	void*              datos = nullptr;  // (el grabador del renderer: lista, comprobaciones, huellas)
 	uint64_t           t0 = 0;
@@ -208,11 +221,11 @@ struct Tramo {
 	uint32_t              dw = 0, w0 = 0, wfin = 0;
 	uint64_t              fot = 0;
 };
-constexpr uint32_t           TramosN = 256;
+constexpr uint32_t           TramosN = 1024; // (12-08c: tramos partidos por huecos y cortes)
 inline Tramo                 g_tramos[TramosN];
 inline std::atomic<uint32_t> g_tramos_n {0};
 inline std::atomic<uint64_t> g_fot {0}; // fotograma del hilo de render (NuevoFotograma)
-[[nodiscard]] inline uint32_t TramoSlot(uint64_t a) { return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 56u); }
+[[nodiscard]] inline uint32_t TramoSlot(uint64_t a) { return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 54u); }
 // (hilo del juego) false: no cabe; el pase sigue siendo del que llama.
 [[nodiscard]] inline bool Registrar(Pase* p) {
 	if (p == nullptr || p->inicio == nullptr || p->fin == nullptr || p->fin <= p->inicio) return false;
@@ -270,6 +283,7 @@ inline void BarrerTramos(uint64_t fot) {
 		t.pase  = nullptr;
 		g_tramos_n.fetch_sub(1, std::memory_order_relaxed);
 		t.clave.store(0, std::memory_order_release);
+		Suma(CBarridos); // (su primer paquete nunca llego al hilo de render: saltado por un camino rapido u otro DCB)
 		Liberar(p);
 	}
 }

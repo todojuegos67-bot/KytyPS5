@@ -3039,6 +3039,32 @@ bool DescriptorSetBuilderMt::Build(vk::PipelineBindPoint bind_point, const Pipel
 			return false;
 		for (const auto& view: p->buffers)
 			if (view.buffer == nullptr) return false;
+		// (12-08c, log 20261208-095908-717: Fatal en MakeImageInfo desde la escena nativa) Cada vista que AppendNativeWrites
+		// va a pedir (la misma cuenta de apariciones por recurso), comprobada aqui: sin vista / sin mip / indefinida = false
+		// (el que llama descarta su draw), nunca EXIT en un hilo del juego. Y los buferes / shader data que exige.
+		if (p->shader_data.size() != program.bindings.ShaderDataDwords()) return false;
+		m_occurrences.assign(p->images.size(), 0);
+		for (const auto& binding: program.bindings.descriptors) {
+			if (ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) != ShaderRecompiler::IR::ImageResourceClass::None) {
+				for (const auto resource: binding.resources) {
+					if (resource >= p->images.size()) return false;
+					const auto&    t       = p->images[resource];
+					const uint32_t element = m_occurrences[resource]++;
+					const vk::ImageView view = t.mip_views.empty() ? (element == 0u ? t.image_view : vk::ImageView {})
+					                                               : (element < t.mip_views.size() ? t.mip_views[element] : vk::ImageView {});
+					if (!t.image_id || view == nullptr || t.layout == vk::ImageLayout::eUndefined) return false;
+				}
+			} else if (binding.kind == BindingKind::Buffers) {
+				for (const auto resource: binding.resources)
+					if (resource >= p->buffers.size() || p->buffers[resource].buffer == nullptr) return false;
+			} else if (binding.kind == BindingKind::Samplers) {
+				for (const auto resource: binding.resources)
+					if (resource >= p->samplers.size() || p->samplers[resource] == nullptr) return false;
+			}
+		}
+		for (uint32_t i = 0; i < p->images.size(); ++i) // (la cuenta final de AppendNativeWrites: una por mip)
+			if (m_occurrences[i] != (p->images[i].mip_views.empty() ? 1u : static_cast<uint32_t>(p->images[i].mip_views.size())))
+				return false;
 		for (const auto& binding: program.bindings.descriptors) { // (lo que AppendNativeWrites exige: aqui, sin EXIT)
 			if (binding.kind == BindingKind::FlattenedSrt && p->flattened_srt.buffer == nullptr) return false;
 			if (binding.kind == BindingKind::ShaderData && p->shader_data_buffer.buffer == nullptr) return false;

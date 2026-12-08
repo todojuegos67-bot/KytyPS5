@@ -139,6 +139,21 @@ struct Datos {
 // ---- tablas (un escritor: el hilo de render) ----
 inline RnEscena::Tabla g_estr(14);
 inline RnEscena::Tabla g_rec(16);
+// (12-08c) Claves de estado de draws que no pueden llevar receta (APRENDER: no valida): el grabador los deja como HUECO.
+inline RnEscena::Tabla g_novalida(14);
+// (12-08c) Lo mismo por POSICION (clave de estado + indice del draw en su tramo) para lo que depende del momento (el
+// primer draw tras un clear, una textura que es RT, una disposicion de feedback): valor = fotograma + 1; caduca a los
+// 600 fotogramas (el grabador vuelve a intentarlo y, si sigue igual, APRENDER lo vuelve a apuntar).
+inline RnEscena::Tabla g_novalida_pos(14);
+[[nodiscard]] inline uint64_t ClavePos(uint64_t clave_estado, int64_t idx) { return Mezcla(clave_estado, 0x9e5u + static_cast<uint64_t>(idx)) | 1u; }
+[[nodiscard]] inline bool EsHueco(uint64_t clave_estado, int64_t idx, bool* por_posicion) {
+	*por_posicion = false;
+	if (g_novalida.Buscar(clave_estado) != nullptr) return true;
+	const auto v = reinterpret_cast<uintptr_t>(g_novalida_pos.Buscar(ClavePos(clave_estado, idx)));
+	if (v == 0) return false;
+	*por_posicion = true;
+	return static_cast<uint64_t>(v) + 600u > RnEscena::g_fot.load(std::memory_order_relaxed);
+}
 struct Retiro {
 	uint64_t fot;
 	void (*fn)(const void*);
@@ -501,7 +516,9 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 	uint64_t clave_estado  = 0;
 	int32_t  idx           = -1;
 	if (p == nullptr || paq == nullptr) return;
-	if (!RnEscena::LeerNota(paq, p->seq, &clave_estado, &idx) || idx < 0 || static_cast<size_t>(idx) >= p->draws.size()) {
+	if (RnEscena::LeerNota(paq, p->seq, &clave_estado, &idx)) idx -= p->idx_base; // (12-08c: un trozo de un tramo partido)
+	else idx = -1;
+	if (idx < 0 || static_cast<size_t>(idx) >= p->draws.size()) {
 		RnEscena::Suma(RnEscena::CPSinNota);
 		return;
 	}
@@ -546,35 +563,51 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 		}
 	}
 	// ---- lo que una receta no puede llevar ----
-	const auto no_valida = [&] {
+	// (12-08c) Por motivo, y la clave de estado a g_novalida: en adelante ese draw es un HUECO del tramo (lo traduce el
+	// emulador entre dos listas) en vez de tumbar el tramo entero cada fotograma.
+	const auto no_valida = [&](RnEscena::NoValida m) {
 		RnEscena::Suma(RnEscena::CPNoValida);
+		RnEscena::g_nv[m].fetch_add(1, std::memory_order_relaxed);
+		bool lleno = false;
+		// (permanente: lo decide el programa / la forma del draw, que van en la clave de estado; si no, por posicion)
+		const bool permanente = m == RnEscena::NvMeshFlip || m == RnEscena::NvDirecto || m == RnEscena::NvIndicesCpu ||
+		                        m == RnEscena::NvVertices || m == RnEscena::NvForma || m == RnEscena::NvGdsTablaUniforme ||
+		                        m == RnEscena::NvBuferEscrito;
+		if (permanente) {
+			if (g_novalida.Buscar(clave_estado) == nullptr) (void)g_novalida.Poner(clave_estado, &g_novalida, &lleno);
+		} else {
+			const uintptr_t f = static_cast<uintptr_t>(RnEscena::g_fot.load(std::memory_order_relaxed)) + 1u;
+			(void)g_novalida_pos.Poner(ClavePos(clave_estado, static_cast<int64_t>(idx) + p->idx_base), reinterpret_cast<const void*>(f), &lleno);
+		}
 	};
 	namespace P4 = Libs::Graphics::Pm4;
-	if (x.mesh || x.flip || !x.emit->direct_run.empty() || x.index_source->host_data != nullptr || x.vertex->count != 0 ||
-	    st.vs_input_info.buffers_num != 0 || !x.emit->indexed ||
-	    (dj.op != P4::IT_DRAW_INDEX_OFFSET_2 && dj.op != P4::IT_DRAW_INDEX_2 && dj.op != P4::IT_DRAW_INDEX_INDIRECT) ||
+	if (x.mesh || x.flip) return no_valida(RnEscena::NvMeshFlip);
+	if (!x.emit->direct_run.empty()) return no_valida(RnEscena::NvDirecto);
+	if (x.index_source->host_data != nullptr) return no_valida(RnEscena::NvIndicesCpu);
+	if (x.vertex->count != 0 || st.vs_input_info.buffers_num != 0) return no_valida(RnEscena::NvVertices);
+	if (!x.emit->indexed || (dj.op != P4::IT_DRAW_INDEX_OFFSET_2 && dj.op != P4::IT_DRAW_INDEX_2 && dj.op != P4::IT_DRAW_INDEX_INDIRECT) ||
 	    (dj.op == P4::IT_DRAW_INDEX_INDIRECT) != (x.emit->gpu_args != 0) || (x.emit->gpu_args != 0 && x.emit->gpu_args_count != 1))
-		return no_valida();
+		return no_valida(RnEscena::NvForma);
 	const auto& rs = *x.rendering;
 	for (uint32_t i = 0; i < rs.num_color_attachments; ++i)
-		if (rs.color_attachments[i].is_clear) return no_valida();
-	if (rs.depth_stencil_attachment.depth_clear || rs.depth_stencil_attachment.stencil_clear ||
-	    rs.depth_stencil_attachment.image_layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT)
-		return no_valida();
+		if (rs.color_attachments[i].is_clear) return no_valida(RnEscena::NvClear);
+	if (rs.depth_stencil_attachment.depth_clear || rs.depth_stencil_attachment.stencil_clear) return no_valida(RnEscena::NvClear);
+	if (rs.depth_stencil_attachment.image_layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT)
+		return no_valida(RnEscena::NvFeedback);
 	for (uint32_t s = 0; s < n; ++s) {
 		const auto& b    = *pb[s];
 		const auto& prog = *b.runtime->program;
 		if (b.gds.buffer != nullptr || prog.bindings.table_block_dwords != 0 ||
 		    b.runtime->resources.uniform_fill.kind != ShaderRecompiler::IR::UniformFillKind::None)
-			return no_valida();
+			return no_valida(RnEscena::NvGdsTablaUniforme);
 		for (const auto& r: prog.info.buffers)
-			if (r.written || r.atomic) return no_valida();
+			if (r.written || r.atomic) return no_valida(RnEscena::NvBuferEscrito);
 		for (const auto& t: b.images) {
 			if (!t.image_id || t.layout == vk::ImageLayout::eUndefined || t.desc.type == TextureCache::BindingType::Storage)
-				return no_valida();
-			if (st.depth_info.image_id && t.image_id == st.depth_info.image_id) return no_valida();
+				return no_valida(RnEscena::NvImagen);
+			if (st.depth_info.image_id && t.image_id == st.depth_info.image_id) return no_valida(RnEscena::NvImagenRt);
 			for (uint32_t i = 0; i < st.color_count; ++i)
-				if (t.image_id == st.color_info[i].image_id) return no_valida();
+				if (t.image_id == st.color_info[i].image_id) return no_valida(RnEscena::NvImagenRt);
 		}
 	}
 	// ---- user data de cada etapa como lo tiene el hilo del juego ----
@@ -724,7 +757,7 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 	for (uint32_t i = 0; i < st.color_count; ++i) {
 		const auto& c  = st.color_info[i];
 		auto*       im = cache.TryGetImage(c.image_id);
-		if (im == nullptr) return no_valida();
+		if (im == nullptr) { RnEscena::Suma(RnEscena::CPNoValida); return; }
 		const auto& v = c.desc.view_info;
 		Adjunto     a;
 		a.id     = c.image_id;
@@ -738,7 +771,7 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 	}
 	if (st.depth_info.image_id) {
 		auto* im = cache.TryGetImage(st.depth_info.image_id);
-		if (im == nullptr) return no_valida();
+		if (im == nullptr) { RnEscena::Suma(RnEscena::CPNoValida); return; }
 		const auto& v = st.depth_info.desc.view_info;
 		Adjunto     a;
 		a.id     = st.depth_info.image_id;
@@ -780,7 +813,7 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 		e.flat           = res.flattened_srt;
 		e.flat_bind      = ShaderRecompiler::IR::FindBinding(prog.bindings, BKind::FlattenedSrt) != nullptr;
 		e.sd_bind        = ShaderRecompiler::IR::FindBinding(prog.bindings, BKind::ShaderData) != nullptr;
-		if (e.buf_src.size() != prog.info.buffers.size() || e.buf_view.size() != prog.info.buffers.size()) return no_valida();
+		if (e.buf_src.size() != prog.info.buffers.size() || e.buf_view.size() != prog.info.buffers.size()) { RnEscena::Suma(RnEscena::CPNoValida); return; }
 		e.buf_ajuste.resize(prog.info.buffers.size());
 		for (uint32_t i = 0; i < prog.info.buffers.size(); ++i) {
 			const uint32_t dw = prog.bindings.memory_offset_dword + i / 4u;
@@ -910,6 +943,23 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 			if (verif) dt->huella_ok[di] = 0;
 			continue;
 		}
+		// (12-08c) HUECO: un draw que la lista no puede llevar (no valida al aprender, o indices / buferes / imagenes /
+		// descriptores / forma que no se resuelven aqui) para la grabacion: lo grabado hasta aqui es un tramo, este draw lo
+		// traduce el emulador en su sitio y lo de detras es otro tramo (rn-escena.cpp OnClose). Antes: el tramo ENTERO fuera.
+		const size_t n_bufs = dt->bufs.size(), n_imgs = dt->imgs.size();
+#define RN_ESC_HUECO(c)                                                                                                           \
+	do {                                                                                                                          \
+		RnEscena::Suma(c);                                                                                                        \
+		p.hueco = static_cast<int32_t>(di);                                                                                       \
+		dt->bufs.erase(dt->bufs.begin() + static_cast<std::ptrdiff_t>(n_bufs), dt->bufs.end());                                   \
+		dt->imgs.erase(dt->imgs.begin() + static_cast<std::ptrdiff_t>(n_imgs), dt->imgs.end());                                   \
+		goto hueco_l;                                                                                                             \
+	} while (false)
+		{
+			bool por_pos = false;
+			if (EsHueco(d.clave, static_cast<int64_t>(p.idx_base) + static_cast<int64_t>(di), &por_pos))
+				RN_ESC_HUECO(RnEscena::CHuecosNoValida);
+		}
 		// ---- estructura + traza con el user data del draw ----
 		const auto* g = static_cast<const Grupo*>(g_estr.Buscar(d.clave));
 		if (g == nullptr) return fallo(RnEscena::CJSinEstructura);
@@ -944,7 +994,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		auto*           r     = const_cast<Receta*>(static_cast<const Receta*>(g_rec.Buscar(clave)));
 		if (r == nullptr || r->forma != es->forma || r->n != es->n) return fallo(RnEscena::CJSinReceta);
 		// ---- indices / argumentos ----
-		if (d.itype != 0 && d.itype != 1) return fallo(RnEscena::CJIndices);
+		if (d.itype != 0 && d.itype != 1) RN_ESC_HUECO(RnEscena::CJIndices);
 		const uint32_t      isz   = d.itype == 1 ? 4u : 2u;
 		const vk::IndexType itype = d.itype == 1 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
 		uint64_t            iaddr = 0, ibytes = 0, aaddr = 0;
@@ -961,17 +1011,17 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 			iaddr  = d.idx;
 			ibytes = uint64_t {d.isize} * isz;
 			aaddr  = d.args + d.pk[1];
-			if ((aaddr & 3u) != 0) return fallo(RnEscena::CJDraw);
+			if ((aaddr & 3u) != 0) RN_ESC_HUECO(RnEscena::CJDraw);
 		} else {
-			return fallo(RnEscena::CJDraw);
+			RN_ESC_HUECO(RnEscena::CJDraw);
 		}
-		if (iaddr == 0 || ibytes == 0) return fallo(RnEscena::CJIndices);
+		if (iaddr == 0 || ibytes == 0) RN_ESC_HUECO(RnEscena::CJIndices);
 		vk::Buffer ib, ab;
 		uint64_t   ioff = 0, aoff = 0;
-		if (!buffers.FindStorageBufferMt(iaddr, ibytes, ib, ioff) || ioff % isz != 0) return fallo(RnEscena::CJIndices);
+		if (!buffers.FindStorageBufferMt(iaddr, ibytes, ib, ioff) || ioff % isz != 0) RN_ESC_HUECO(RnEscena::CJIndices);
 		nota_buf(iaddr, ibytes, ib, ioff);
 		if (aaddr != 0) {
-			if (!buffers.FindStorageBufferMt(aaddr, 20, ab, aoff)) return fallo(RnEscena::CJIndices);
+			if (!buffers.FindStorageBufferMt(aaddr, 20, ab, aoff)) RN_ESC_HUECO(RnEscena::CJIndices);
 			nota_buf(aaddr, 20, ab, aoff);
 		}
 		// ---- descriptores de cada etapa ----
@@ -1004,7 +1054,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				const uint32_t reg = lay.user_data_registers[k];
 				if (reg >= prog.user_data_base && reg - prog.user_data_base < udv[s].size()) pb.shader_data[k] = udv[s][reg - prog.user_data_base];
 			}
-			if (lay.memory_offset_dword > pb.shader_data.size()) return fallo(RnEscena::CJDescriptores);
+			if (lay.memory_offset_dword > pb.shader_data.size()) RN_ESC_HUECO(RnEscena::CJDescriptores);
 			std::fill(pb.shader_data.begin() + lay.memory_offset_dword, pb.shader_data.end(), 0u);
 			// imagenes (antes: la LOD stats las lee de los T# nuevos)
 			for (uint32_t i = 0; i < iv.size(); ++i) {
@@ -1016,7 +1066,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				TextureBinding tb;
 				if (!ResolveTextureMt(prog.info.images[i], iv[i], tb) || !tb.image_id || tb.layout == vk::ImageLayout::eUndefined ||
 				    tb.desc.type == TextureCache::BindingType::Storage)
-					return fallo(RnEscena::CJImagenes);
+					RN_ESC_HUECO(RnEscena::CJImagenes);
 				dt->tb_propias.push_back(tb);
 				dt->imgs.push_back({tb.image_id, &dt->tb_propias.back()});
 				pb.images.push_back(std::move(tb));
@@ -1032,7 +1082,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 					continue;
 				}
 				vk::Sampler sm;
-				if (!ResolveSamplerMt(prog, i, sv[i], pb.images, sm) || !sm) return fallo(RnEscena::CJDescriptores);
+				if (!ResolveSamplerMt(prog, i, sv[i], pb.images, sm) || !sm) RN_ESC_HUECO(RnEscena::CJDescriptores);
 				pb.samplers.push_back(sm);
 			}
 			// buferes
@@ -1056,17 +1106,17 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 					uint64_t   off = 0;
 					if (size <= r->max_range && buffers.FindStorageBufferMt(addr, size, hb, off)) {
 						const uint64_t al = off - off % r->align;
-						if (off - al >= 256) return fallo(RnEscena::CJBuferes);
+						if (off - al >= 256) RN_ESC_HUECO(RnEscena::CJBuferes);
 						ajuste = static_cast<uint32_t>(off - al);
 						view   = {hb, al, size + ajuste};
 						nota_buf(addr, size, hb, off);
 					} else if (size <= 4096) { // (memoria de la CPU sin bufer registrado: copia al anillo)
 						const auto up = RnEnvio::Subir(l, size, r->align);
 						if (up.cpu == nullptr) return fallo(RnEscena::CJAnillo);
-						if (!RenderNativo::Lee(addr, up.cpu, size)) return fallo(RnEscena::CJBuferes);
+						if (!RenderNativo::Lee(addr, up.cpu, size)) RN_ESC_HUECO(RnEscena::CJBuferes);
 						view = {vk::Buffer(up.bufer), up.offset, size};
 					} else {
-						return fallo(RnEscena::CJBuferes);
+						RN_ESC_HUECO(RnEscena::CJBuferes);
 					}
 					pb.buffer_sources.push_back({addr, size, {}});
 				}
@@ -1090,14 +1140,14 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 					if (es_dato[w] == 0) fl[w] = er.flat[w];
 			}
 			if (er.flat_bind) {
-				if (fl.empty()) return fallo(RnEscena::CJDescriptores);
+				if (fl.empty()) RN_ESC_HUECO(RnEscena::CJDescriptores);
 				const auto up = RnEnvio::Subir(l, fl.size() * 4u, 256);
 				if (up.cpu == nullptr) return fallo(RnEscena::CJAnillo);
 				std::memcpy(up.cpu, fl.data(), fl.size() * 4u);
 				pb.flattened_srt = {vk::Buffer(up.bufer), up.offset, fl.size() * 4u};
 			}
 			if (er.sd_bind) {
-				if (pb.shader_data.empty()) return fallo(RnEscena::CJDescriptores);
+				if (pb.shader_data.empty()) RN_ESC_HUECO(RnEscena::CJDescriptores);
 				const auto up = RnEnvio::Subir(l, pb.shader_data.size() * 4u, 256);
 				if (up.cpu == nullptr) return fallo(RnEscena::CJAnillo);
 				std::memcpy(up.cpu, pb.shader_data.data(), pb.shader_data.size() * 4u);
@@ -1108,7 +1158,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		DescriptorSetBuilderMt::Output out;
 		if (!h.builder->Build(vk::PipelineBindPoint::eGraphics, *r->pipe, std::span<const PreparedBindings* const>(pr.data(), r->n), gen,
 		                      out))
-			return fallo(RnEscena::CJDescriptores);
+			RN_ESC_HUECO(RnEscena::CJDescriptores);
 		// ---- huella (=3) ----
 		if (verif) {
 			auto& hj = dt->huellas[di];
@@ -1213,6 +1263,14 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		}
 		if (dt->recetas.empty() || dt->recetas.back() != r) dt->recetas.push_back(r);
 		++dt->draws;
+	}
+#undef RN_ESC_HUECO
+hueco_l:
+	if (p.hueco >= 0 && dt->draws == 0) { // (el hueco es el primero que se graba: nada delante; OnClose sigue detras)
+		if (rend_actual != nullptr) cb.endRendering(D);
+		RnEnvio::Descartar(l);
+		dt->lista = nullptr;
+		return false;
 	}
 	if (rend_actual != nullptr) cb.endRendering(D);
 	// sin repetir (ANTES valida cada cosa una vez): ordenar y quitar duplicados

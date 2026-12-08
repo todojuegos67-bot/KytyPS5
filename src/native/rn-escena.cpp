@@ -72,6 +72,8 @@ Pase* Nuevo() {
 	p->seq       = g_seq.fetch_add(1, std::memory_order_relaxed) + 1;
 	p->verificar = false;
 	p->aprender  = true;
+	p->hueco     = -1;
+	p->idx_base  = 0;
 	p->draws.clear();
 	p->datos = nullptr;
 	p->t0    = RnEnvio::AhoraNs();
@@ -196,7 +198,7 @@ void OnDraw(uint32_t cap, const Shadow& s, const uint32_t* packet, uint32_t len)
 	}
 	// Clave de ESTADO: los registros puestos en el ambito (lo heredado lo valida el hilo de render con el estado previo),
 	// rehecha por espacio solo si algo cambio.
-	if (s.cx_ver != e.cx_ver) e.cx_ver = s.cx_ver, e.h_cx = HashPuestos(s.cx, s.cx_set, P::CX_NUM, false);
+	if (s.cx_ver != e.cx_ver) e.cx_ver = s.cx_ver, e.h_cx = Mezcla(HashPuestos(s.cx, s.cx_set, P::CX_NUM, false), s.cx_firma);
 	if (s.sh_ver != e.sh_ver) e.sh_ver = s.sh_ver, e.h_sh = HashPuestos(s.sh, s.sh_set, P::SH_NUM, true);
 	if (s.uc_ver != e.uc_ver) {
 		e.uc_ver   = s.uc_ver;
@@ -262,17 +264,49 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros) {
 		Suma(CJVacio);
 		return;
 	}
-	void* ex = g_ex.load(std::memory_order_acquire);
+	void*    ex     = g_ex.load(std::memory_order_acquire);
+	uint32_t piezas = 0;
 	for (Pase* p: e.hechos) {
-		Suma(CPases);
-		if (ex == nullptr || g_grabar == nullptr) {
-			Suma(CJSinGrabador); // (se registra igual: el hilo de render aprende y fija el grabador)
-		} else {
-			(void)g_grabar(ex, *p); // (false: datos == nullptr o sin lista; el tramo se traduce y aprende)
-		}
-		if (!Registrar(p)) {
-			Suma(CJTramo);
-			Liberar(p);
+		while (p != nullptr) {
+			// (12-08c) El grabador para en un HUECO (un draw que la lista no puede llevar): lo grabado hasta ahi es un tramo,
+			// el draw lo traduce el emulador en su sitio y lo de detras es otro tramo (mismas notas: misma seq, idx_base).
+			p->hueco = -1;
+			if (ex == nullptr || g_grabar == nullptr) {
+				Suma(CJSinGrabador); // (se registra igual: el hilo de render aprende y fija el grabador)
+			} else {
+				(void)g_grabar(ex, *p); // (false: datos == nullptr o sin lista; el tramo se traduce y aprende)
+			}
+			Pase* resto = nullptr;
+			if (p->hueco >= 0 && static_cast<size_t>(p->hueco) < p->draws.size()) {
+				Suma(CHuecos);
+				const auto     di = static_cast<size_t>(p->hueco);
+				const DrawJ&   d  = p->draws[di];
+				const uint32_t* tras = d.paquete + d.len;
+				if (++piezas < 96 && di + 1 < p->draws.size() && tras < p->fin) {
+					resto            = Nuevo();
+					resto->seq       = p->seq;
+					resto->idx_base  = p->idx_base + static_cast<int32_t>(di) + 1;
+					resto->inicio    = tras;
+					resto->fin       = p->fin;
+					resto->verificar = p->verificar;
+					resto->draws.assign(p->draws.begin() + static_cast<std::ptrdiff_t>(di) + 1, p->draws.end());
+				}
+				p->fin = d.paquete;
+				p->draws.resize(di);
+				// (un trozo de menos de 4 draws: no compensa el corte de la pasada de render; lo traduce el emulador)
+				if (p->datos == nullptr || p->draws.size() < 4 || p->fin <= p->inicio) {
+					if (p->datos != nullptr) Suma(CHuecosCortos);
+					Liberar(p);
+					p = resto;
+					continue;
+				}
+			}
+			Suma(CPases);
+			if (!Registrar(p)) {
+				Suma(CJTramo);
+				Liberar(p);
+			}
+			p = resto;
 		}
 	}
 	e.hechos.clear();
@@ -299,6 +333,13 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 		dm[i]            = v - ant_m[i];
 		ant_m[i]         = v;
 	}
+	static uint64_t ant_i[3] {};
+	uint64_t        di[3];
+	for (uint32_t i = 0; i < 3; ++i) {
+		const uint64_t v = g_ind[i].load(std::memory_order_relaxed);
+		di[i]            = v - ant_i[i];
+		ant_i[i]         = v;
+	}
 	const double fot  = d[CFot] != 0 ? static_cast<double>(d[CFot]) : 1.0;
 	const double pase = d[CPases] != 0 ? static_cast<double>(d[CPases]) : 1.0;
 	// (~1,73-1,95 us por draw traducido: techo 12-07; lo que el hilo de render deja de hacer por cada draw saltado)
@@ -320,8 +361,8 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 	            ahorro_ms - static_cast<double>(d[CNsAntes] + d[CNsEnviar]) / fot / 1e6);
 	std::printf("[escena-nativa] TRAMOS: ambitos GBuffer %llu, tramos %llu (%.1f por ambito), cortes %llu, terminales %llu | draws "
 	            "del GBuffer %.1f/f, nativos %.1f/f = %.1f%% | cortes por paquete: WAIT_REG_MEM %llu, WRITE_DATA %llu, EVENT/"
-	            "RELEASE/ACQUIRE %llu, DMA %llu, dispatch %llu, NOP del HLE %llu (terminal), indirectos %llu (terminal), otros "
-	            "%llu (terminal)\n",
+	            "RELEASE/ACQUIRE %llu, DMA %llu, dispatch %llu, NOP del HLE en la sombra %llu (sin corte), indirectos %llu "
+	            "(terminal; forma %llu, direccion 0 %llu, lectura %llu), otros %llu (terminal)\n",
 	            static_cast<unsigned long long>(d[CAmbitos]), static_cast<unsigned long long>(d[CPases]),
 	            d[CAmbitos] != 0 ? static_cast<double>(d[CPases]) / static_cast<double>(d[CAmbitos]) : 0.0,
 	            static_cast<unsigned long long>(d[CCortes]), static_cast<unsigned long long>(d[CCortesFin]),
@@ -330,7 +371,26 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 	            static_cast<unsigned long long>(dm[MEspera]), static_cast<unsigned long long>(dm[MEscritura]),
 	            static_cast<unsigned long long>(dm[MEvento]), static_cast<unsigned long long>(dm[MDma]),
 	            static_cast<unsigned long long>(dm[MDispatch]), static_cast<unsigned long long>(dm[MNopHle]),
-	            static_cast<unsigned long long>(dm[MIndirecto]), static_cast<unsigned long long>(dm[MOtro]));
+	            static_cast<unsigned long long>(dm[MIndirecto]), static_cast<unsigned long long>(di[0]),
+	            static_cast<unsigned long long>(di[1]), static_cast<unsigned long long>(di[2]), static_cast<unsigned long long>(dm[MOtro]));
+	static uint64_t ant_nv[NvN] {};
+	uint64_t        dn[NvN];
+	for (uint32_t i = 0; i < NvN; ++i) {
+		const uint64_t v = g_nv[i].load(std::memory_order_relaxed);
+		dn[i]            = v - ant_nv[i];
+		ant_nv[i]        = v;
+	}
+	std::printf("[escena-nativa] HUECOS %llu (de no valida %llu, trozos cortos %llu), tramos barridos sin llegar %llu | no valida "
+	            "por: mesh/flip %llu, directo %llu, indices de CPU %llu, buferes de vertices %llu, forma %llu, clear %llu, "
+	            "feedback %llu, gds/tabla/uniforme %llu, bufer escrito %llu, imagen %llu, imagen=RT %llu\n",
+	            static_cast<unsigned long long>(d[CHuecos]), static_cast<unsigned long long>(d[CHuecosNoValida]),
+	            static_cast<unsigned long long>(d[CHuecosCortos]), static_cast<unsigned long long>(d[CBarridos]),
+	            static_cast<unsigned long long>(dn[NvMeshFlip]), static_cast<unsigned long long>(dn[NvDirecto]),
+	            static_cast<unsigned long long>(dn[NvIndicesCpu]), static_cast<unsigned long long>(dn[NvVertices]),
+	            static_cast<unsigned long long>(dn[NvForma]), static_cast<unsigned long long>(dn[NvClear]),
+	            static_cast<unsigned long long>(dn[NvFeedback]), static_cast<unsigned long long>(dn[NvGdsTablaUniforme]),
+	            static_cast<unsigned long long>(dn[NvBuferEscrito]), static_cast<unsigned long long>(dn[NvImagen]),
+	            static_cast<unsigned long long>(dn[NvImagenRt]));
 	std::printf("[escena-nativa] descartes hilo del juego: bloqueo %llu, sin grabador %llu, sin lista %llu, sin estructura %llu, "
 	            "sin receta %llu, traza %llu, user data %llu, vertices %llu, indices %llu, buferes %llu, imagenes %llu, "
 	            "descriptores %llu, draw %llu, tramo %llu, vacio %llu, anillo %llu | hilo de render (ANTES): estado previo %llu, "

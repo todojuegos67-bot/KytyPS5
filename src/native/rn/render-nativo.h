@@ -854,6 +854,10 @@ struct Shadow {
 	bool     isize_set = false;
 	int32_t  itype    = -1; // (crudo: 0 16 bits, 1 32 bits, 2 8 bits; -1 sin poner)
 	uint32_t cx_ver = 0, sh_ver = 0, uc_ver = 0;
+	// (ESCENA NATIVA, 12-08c) Lo que la sombra no puede saber de valor tras un CLEAR / reset de contexto (los valores por
+	// defecto): una firma que entra en la clave de estado (dos draws con los mismos registros puestos, uno antes y otro
+	// despues de un clear, no comparten receta).
+	uint64_t cx_firma = 0;
 	void     SetUc(uint32_t r, uint32_t v) {
         if (r < UcBase || r >= UcBase + UcN) return;
         const uint32_t i = r - UcBase;
@@ -877,6 +881,7 @@ struct Shadow {
         ninst = 1, ninst_set = false;
         isize = 0, isize_set = false;
         itype = -1;
+        cx_firma = 0;
         ++cx_ver, ++sh_ver, ++uc_ver;
         es_src = ps_src = nullptr;
         ud_gs0_src = ud_ps0_src = nullptr;
@@ -927,6 +932,15 @@ struct Cap {
 	bool                     sombras = false;     // (F2b) rn-sombras sigue esta captura
 	uint32_t                 esc_bloq = 0;        // (ESCENA NATIVA) paquetes que el escena nativa no puede dejar fuera de orden
 	Shadow                   s;
+	// (ESCENA NATIVA, 12-08c) R_CONTEXT_STATE Push / Pop del Agc (AgcDcbContextStateOp, CommandProcessor::
+	// ApplyContextStateOperation): el contexto guardado, para que la sombra siga al emulador.
+	struct EscPila {
+		uint32_t cx[P::CX_NUM];
+		uint64_t set[P::CX_NUM / 64 + 1];
+		uint64_t firma;
+	};
+	EscPila                  esc_pila {};
+	bool                     esc_pila_llena = false;
 };
 // Una captura abierta mas de ~0,3 s (1e9 ciclos TSC) no se cerro con su ambito (DCB enviada sin el, otra cosa): se
 // suelta sin mas (sus draws ya escritos quedan en la tabla; los que faltan salen como perdidos).
@@ -1484,9 +1498,18 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 	Add(c.pass, CDraws);
 }
 
-// Un bloque de registros (offset, valor) de la memoria del juego (SET_*_REG_INDIRECT).
+// (ESCENA NATIVA, 12-08c) Lectura de un bloque de registros indirecto desde el hilo del juego cuando Lee no puede (memoria
+// sin backing de la GPU: la pila / el monton del juego): copia directa protegida (el propio hilo del juego lo escribio).
+[[nodiscard]] inline bool LeeJuego(uint64_t addr, void* out, uint64_t n) {
+	if (Lee(addr, out, n)) return true;
+	if (addr < 0x10000 || addr >= (uint64_t {1} << 47u) || n == 0 || Libs::Graphics::GuestGpu::IsTranslatingThread()) return false;
+	return Common::GuardedCopy(out, reinterpret_cast<const void*>(addr), n) == 0;
+}
+
+// Un bloque de registros (offset, valor) de la memoria del juego (SET_*_REG_INDIRECT). `juego` (escena nativa): si Lee no
+// puede, copia directa protegida desde el hilo del juego (LeeJuego).
 template <class F>
-inline bool Pairs(const uint32_t* p, F&& set) { // (lectura por Lee: copia del backing, sin fallos de pagina)
+inline bool Pairs(const uint32_t* p, F&& set, bool juego = false) { // (lectura por Lee: copia del backing, sin fallos de pagina)
 	const uint64_t addr = (uint64_t {p[1]} & 0xfffffffcu) | (uint64_t {p[2]} << 32u);
 	const uint32_t num  = p[4] & 0x3fffu;
 	if (num == 0) return true;
@@ -1494,7 +1517,7 @@ inline bool Pairs(const uint32_t* p, F&& set) { // (lectura por Lee: copia del b
 	uint32_t buf[2 * 256];
 	for (uint32_t i0 = 0; i0 < num; i0 += 256) {
 		const uint32_t n = std::min<uint32_t>(256u, num - i0);
-		if (!Lee(addr + 8ull * i0, buf, 8ull * n)) return false;
+		if (!(juego ? LeeJuego(addr + 8ull * i0, buf, 8ull * n) : Lee(addr + 8ull * i0, buf, 8ull * n))) return false;
 		for (uint32_t i = 0; i < n; ++i) {
 			const uint32_t raw = buf[2u * i];
 			if (raw == 0xffffffffu) continue;
@@ -1509,7 +1532,7 @@ inline void EmitDispatch(Cap& c, const uint32_t* packet, uint32_t len);
 
 // Como Pairs, con el puntero a cada valor (diagnostico de la fuente de los registros de programa).
 template <class F>
-inline bool PairsP(const uint32_t* p, F&& set) { // como Pairs, con el puntero de cada valor en la memoria del juego
+inline bool PairsP(const uint32_t* p, F&& set, bool juego = false) { // como Pairs, con el puntero de cada valor en la memoria del juego
 	const uint64_t addr = (uint64_t {p[1]} & 0xfffffffcu) | (uint64_t {p[2]} << 32u);
 	const uint32_t num  = p[4] & 0x3fffu;
 	if (num == 0) return true;
@@ -1517,7 +1540,7 @@ inline bool PairsP(const uint32_t* p, F&& set) { // como Pairs, con el puntero d
 	uint32_t buf[2 * 256];
 	for (uint32_t i0 = 0; i0 < num; i0 += 256) {
 		const uint32_t n = std::min<uint32_t>(256u, num - i0);
-		if (!Lee(addr + 8ull * i0, buf, 8ull * n)) return false;
+		if (!(juego ? LeeJuego(addr + 8ull * i0, buf, 8ull * n) : Lee(addr + 8ull * i0, buf, 8ull * n))) return false;
 		for (uint32_t i = 0; i < n; ++i) {
 			const uint32_t raw = buf[2u * i];
 			if (raw == 0xffffffffu) continue;
@@ -1565,6 +1588,52 @@ inline void EscCorte(Cap& c, const uint32_t* b, uint32_t len, RnEscena::Motivo m
 	const auto i = static_cast<uint32_t>(&c - g_caps);
 	if (g_cap_esc[i]) RnEscena::OnCorte(i, b, b + len, m, terminal);
 }
+// (ESCENA NATIVA, 12-08c) R_CONTEXT_STATE (Clear / Push / Pop / PushClear) y R_DISPATCH_RESET aplicados a la sombra como
+// los aplica el emulador: estado puro, sin efecto de orden con los draws => ni corte ni terminal (el emulador lo hace en su
+// sitio al recorrer el tramo; las recetas ya llevan el estado de cada draw). false: no se puede seguir (Pop sin Push en el
+// ambito, Push con uno guardado, operacion desconocida) => terminal.
+[[nodiscard]] inline bool EscContexto(Cap& c, uint32_t op) {
+	Shadow&    s     = c.s;
+	const auto clear = [&] {
+		std::memset(s.cx_set, 0, sizeof(s.cx_set));
+		s.cx_firma = RnEscena::Mezcla(s.cx_firma, 0xc1ea2u);
+		++s.cx_ver;
+	};
+	const auto push = [&] {
+		std::memcpy(c.esc_pila.cx, s.cx, sizeof(s.cx));
+		std::memcpy(c.esc_pila.set, s.cx_set, sizeof(s.cx_set));
+		c.esc_pila.firma = s.cx_firma;
+		c.esc_pila_llena = true;
+	};
+	switch (op) {
+		case 0: clear(); return true;
+		case 1:
+			if (c.esc_pila_llena) return false;
+			push();
+			return true;
+		case 2:
+			if (!c.esc_pila_llena) return false;
+			std::memcpy(s.cx, c.esc_pila.cx, sizeof(s.cx));
+			std::memcpy(s.cx_set, c.esc_pila.set, sizeof(s.cx_set));
+			s.cx_firma       = c.esc_pila.firma;
+			c.esc_pila_llena = false;
+			++s.cx_ver;
+			return true;
+		case 3:
+			if (c.esc_pila_llena) return false;
+			push();
+			clear();
+			return true;
+		default: return false;
+	}
+}
+// (ESCENA NATIVA, 12-08c) Por que no se leyo un SET_*_REG_INDIRECT: 0 forma (len != 5), 1 direccion 0 / baja (sin parchear),
+// 2 lectura (ni Lee ni copia directa).
+inline void EscIndMotivo(const Cap& c, const uint32_t* b, uint32_t len) {
+	if (!g_cap_esc[&c - g_caps]) return;
+	const uint64_t addr = len >= 3u ? ((uint64_t {b[1]} & 0xfffffffcu) | (uint64_t {b[2]} << 32u)) : 0;
+	RnEscena::g_ind[len != 5u ? 0 : addr < 0x10000 ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+}
 // (ESCENA NATIVA) Un paquete desconocido para la sombra: cortar (sin cambio de registros: memoria, esperas, eventos) o
 // terminal (lo demas). El emulador (CpOpWriteData) escribe TODO WRITE_DATA en memoria del juego: no toca registros.
 [[nodiscard]] inline bool EscCorteDesconocido(uint32_t op, RnEscena::Motivo* m) {
@@ -1608,9 +1677,22 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 				// (ESCENA NATIVA) Las etiquetas, barreras de cache y marcas del perfilador pueden ir despues de los draws del
 				// pase; lo demas (escrituras del CP, DMA, estado de contexto, flip...) no.
 				if (r != P::R_ZERO && r != P::R_RELEASE_MEM && r != P::R_ACQUIRE_MEM && r != P::R_PUSH_MARKER && r != P::R_POP_MARKER) {
-					// (R_WRITE_DATA / R_DMA_DATA: memoria, se corta; R_CONTEXT_STATE, R_DISPATCH_RESET, flip...: terminal)
-					const bool mem = r == P::R_WRITE_DATA || r == P::R_DMA_DATA;
-					EscCorte(c, b, len, mem ? RnEscena::MEscritura : RnEscena::MNopHle, !mem);
+					const auto ci = static_cast<uint32_t>(&c - g_caps);
+					if (r == P::R_WRITE_DATA || r == P::R_DMA_DATA) { // (memoria: se corta)
+						EscCorte(c, b, len, RnEscena::MEscritura, false);
+					} else if (g_cap_esc[ci] && ((r == P::R_CONTEXT_STATE && len >= 2u && EscContexto(c, b[1])) ||
+					                             r == P::R_DISPATCH_RESET)) {
+						// (12-08c, log 20261208-095908-717: 2 por ambito, eran terminales) estado puro, en la sombra como
+						// en el emulador: ni corte ni terminal (CpOpDispatchReset = CommandProcessor::Reset: todo a cero)
+						if (r == P::R_DISPATCH_RESET) {
+							const uint64_t f = RnEscena::Mezcla(s.cx_firma, 0xd15ull);
+							s.Reset();
+							s.cx_firma = f;
+						}
+						RnEscena::g_mot[RnEscena::MNopHle].fetch_add(1, std::memory_order_relaxed);
+					} else { // (flip, PSSR, Pop sin Push en el ambito...: terminal)
+						EscCorte(c, b, len, RnEscena::MOtro, true);
+					}
 				}
 				break;
 			}
@@ -1624,15 +1706,15 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 				break;
 			case P::IT_SET_SH_REG_INDIRECT: {
 				const uint64_t tp = __rdtsc();
-				if (len != 5u || !PairsP(b, [&](uint32_t r, uint32_t v, const uint32_t* src) { s.SetShFrom(r, v, src, 2u); }))
-					Add(c.pass, CDesconocidos), c.tras_raro = b + len, EscCorte(c, b, len, RnEscena::MIndirecto, true);
+				if (len != 5u || !PairsP(b, [&](uint32_t r, uint32_t v, const uint32_t* src) { s.SetShFrom(r, v, src, 2u); }, g_cap_esc[&c - g_caps]))
+					Add(c.pass, CDesconocidos), c.tras_raro = b + len, EscCorte(c, b, len, RnEscena::MIndirecto, true), EscIndMotivo(c, b, len);
 				Add(c.pass, CCicPairs, __rdtsc() - tp);
 				break;
 			}
 			case P::IT_SET_CONTEXT_REG_INDIRECT: {
 				const uint64_t tp = __rdtsc();
-				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetCx(r, v); }))
-					Add(c.pass, CDesconocidos), c.tras_raro = b + len, EscCorte(c, b, len, RnEscena::MIndirecto, true);
+				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetCx(r, v); }, g_cap_esc[&c - g_caps]))
+					Add(c.pass, CDesconocidos), c.tras_raro = b + len, EscCorte(c, b, len, RnEscena::MIndirecto, true), EscIndMotivo(c, b, len);
 				Add(c.pass, CCicPairs, __rdtsc() - tp);
 				break;
 			}
@@ -1661,8 +1743,8 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 					for (uint32_t i = 0; i < len - 2u; ++i) s.SetUc((b[1] & 0xffffu) + i, b[2u + i]); // (ESCENA NATIVA)
 				break;
 			case P::IT_SET_UCONFIG_REG_INDIRECT:
-				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetUc(r & 0xffffu, v); }))
-					EscCorte(c, b, len, RnEscena::MIndirecto, true); // (ESCENA NATIVA)
+				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetUc(r & 0xffffu, v); }, g_cap_esc[&c - g_caps]))
+					EscCorte(c, b, len, RnEscena::MIndirecto, true), EscIndMotivo(c, b, len); // (ESCENA NATIVA)
 				break;
 			case P::IT_INDEX_TYPE: // (ESCENA NATIVA: como CommandProcessor::SetIndexType)
 				if (len >= 2u) {
@@ -1809,6 +1891,7 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 	c->raros      = 0;
 	c->tras_raro  = nullptr;
 	c->esc_bloq   = 0;
+	c->esc_pila_llena = false;
 	c->s.Reset();
 	// (F2b) Una cascada de sombras con rn-sombras activo: su lista de Vulkan se abre con el ambito (rn-envio).
 	c->sombras = g_pass_shadow[pass] && RnSombras::Activo();
