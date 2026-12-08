@@ -2120,6 +2120,9 @@ struct Nat {
 	std::vector<Instantanea> q;
 	std::vector<std::thread> hilos;
 	bool                     arrancado = false;
+	// (cull10) Medida: hilos del grupo que trabajaron en la ventana (bits) y su CPU real (us), y culls hechos por quien
+	// esperaba la etiqueta (ayuda) en vez de dormir.
+	std::atomic<uint64_t> activos_bits {0}, cpu_us {0}, ayudados {0};
 };
 inline Nat& g_nat = *new Nat;
 // (vigia) Quien escribe las etiquetas aplazadas fuera del grupo de hilos (el vigia), puesto al arrancar el grupo.
@@ -2327,6 +2330,7 @@ inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_
 }
 // El que llama da `escribir(addr, data, bytes)`: 1 = sin esperar, 2 = esperando escrituras de la GPU, 0 = no pudo.
 inline std::atomic<bool> g_grupo_listo {false};
+inline std::function<bool()>& g_ayudar = *new std::function<bool()>; // (cull10)
 template <typename Escribir, typename LeerCrudo>
 inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo);
 template <typename Escribir, typename LeerCrudo>
@@ -2348,31 +2352,72 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 	// (12-08 cull6) Hilos logicos - 3 (minimo 2, maximo 9): log 20261208-044623 (12 hilos simulados, 3 en el grupo): el
 	// grupo 2002 ms / 5 s y la etiqueta del XPR esperando 41,9 ms / 5 s, con ~7 hilos libres. Quedan fuera el render, el
 	// hilo del juego que envia y uno de margen; por debajo de normal y fuera de KYTY_RENDER_CPUS (no les quitan CPU).
+	// (cull10) Logs 20261208-044623 (3 hilos: fotograma 14,1 ms, juego y resto 3100-3500 ms/s) y 20261208-053425 (9 hilos:
+	// 16,4 ms, grupo 2826 ms / 5 s, juego y resto 3792-3836 ms/s, [fps] idle 2,7 ms = el render espera al juego): los 9
+	// hilos le quitaban CPU a los JobWorkers. Ahora min(3, logicos/4) (12 hilos: 3; 8: 2), a prioridad minima, y quien
+	// espera la etiqueta ayuda a terminar la cola (AntesDeEtiqueta) en vez de dormir.
 	const unsigned n = [] {
 		if (const char* v = std::getenv("KYTY_CULL_NATIVO_HILOS"); v != nullptr && std::atoi(v) >= 1) return std::min(12u, static_cast<unsigned>(std::atoi(v)));
-		// (12-08 cull-rapido) Los hilos logicos simulados (KYTY_SIM_CPUS) si los hay: en un PC de 12 hilos, 3 (antes se
-		// contaban los reales del PC: hasta 4 hilos compitiendo con el juego y el render en 12).
 		const unsigned hw = SimCpus::Logical(std::thread::hardware_concurrency());
-		return std::clamp(hw > 5u ? hw - 3u : 2u, 2u, 9u);
+		return std::clamp(hw / 4u, 1u, 3u);
 	}();
 	g_nat.n_hilos = n;
 	g_escribir_etiq = [escribir](uint64_t at, const void* d, uint64_t b) -> int { return escribir(at, d, b); };
+	// (cull10) Tras cada lote (grupo o ayudante): el ultimo escribe las etiquetas aplazadas.
+	static auto terminar = [escribir](size_t hechos) {
+		if (g_nat.pendientes.fetch_sub(static_cast<int64_t>(hechos), std::memory_order_acq_rel) != static_cast<int64_t>(hechos))
+			return; // (quedan otros: el ultimo escribe las etiquetas)
+		std::lock_guard lock(g_nat.m);
+		if (g_nat.pendientes.load(std::memory_order_acquire) == 0) { // (otro cull pudo entrar entretanto: entonces lo hara el)
+			// (paso 2b) Las etiquetas del XPR aplazadas: escritas ahora, detras de los bits (el hilo de render no espero).
+			for (const auto& [at, valor]: g_nat.etiquetas) {
+				const int64_t t_et = AhoraNs();
+				if (escribir(at, &valor, 8) == 0) g_nat.fallo_etiqueta.fetch_add(1, std::memory_order_relaxed);
+				else if (g_nota_etiqueta != nullptr) g_nota_etiqueta(at, valor);
+				g_nat.etiq_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t_et), std::memory_order_relaxed);
+			}
+			if (!g_nat.etiquetas.empty() && g_nat.etiq_t0 != 0) {
+				const uint64_t lat = static_cast<uint64_t>(AhoraNs() - g_nat.etiq_t0);
+				g_nat.etiq_lat_ns.fetch_add(lat, std::memory_order_relaxed);
+				uint64_t m = g_nat.etiq_lat_max.load(std::memory_order_relaxed);
+				while (lat > m && !g_nat.etiq_lat_max.compare_exchange_weak(m, lat, std::memory_order_relaxed)) {}
+			}
+			g_nat.etiq_t0 = 0;
+			g_nat.etiquetas.clear();
+			g_nat.cv.notify_all();
+		}
+	};
+	// (cull10) El que espera la etiqueta hace un cull de la cola (true) en vez de dormir; false: cola vacia.
+	g_ayudar = [escribir, leer_crudo]() -> bool {
+		Instantanea ins;
+		{
+			std::lock_guard lock(g_nat.m);
+			if (g_nat.q.empty() || g_lod_hechos.load(std::memory_order_acquire) < g_nat.q.back().lod_seq) return false; // (sin esperar al LOD)
+			ins = std::move(g_nat.q.back());
+			g_nat.q.pop_back();
+		}
+		const bool tib = t_tibio, fro = t_frontera;
+		HacerNativo(ins, escribir, leer_crudo);
+		t_tibio = tib, t_frontera = fro;
+		g_nat.ayudados.fetch_add(1, std::memory_order_relaxed);
+		terminar(1);
+		return true;
+	};
 	for (unsigned i = 0; i < n; ++i)
-		std::thread([escribir, leer_crudo] {
+		std::thread([escribir, leer_crudo, i] {
 			LocalPlatform::SetThreadName("Kyty.CullNativo");
 			LocalPlatform::MakeBackgroundThread(std::getenv("KYTY_RENDER_CPUS"));
+			// (cull10) Prioridad minima (Windows THREAD_PRIORITY_LOWEST; los JobWorkers del juego van a normal y les ganan
+			// siempre la CPU), fuera del nucleo del render.
+			LocalPlatform::ShaderWorkerOffCores(0);
 			std::vector<Instantanea> lote;
 			for (;;) {
 				lote.clear();
 				{
-					// (paso 2e) Hasta 4 por cerrojo (antes un cerrojo para sacar y otro para terminar cada uno: competia
-					// con el hilo de render al encolar).
 					std::unique_lock lock(g_nat.m);
 					++g_nat.dormidos;
 					g_nat.cv_trabajo.wait(lock, [] { return !g_nat.q.empty(); });
 					--g_nat.dormidos;
-					// (12-08 cull6) Repartido entre todos: cada hilo toma su parte (q / hilos, 1-4), no 4 de golpe
-					// (con 11-28 culls/f un hilo se llevaba 4 seguidos y la etiqueta esperaba al mas cargado).
 					const size_t parte = std::clamp<size_t>((g_nat.q.size() + g_nat.n_hilos - 1) / std::max(1u, g_nat.n_hilos), 1, 4);
 					if (g_nat.q.size() > parte && g_nat.dormidos > 0) g_nat.cv_trabajo.notify_one(); // (el resto para otro)
 					for (size_t k = 0; k < parte && !g_nat.q.empty(); ++k) {
@@ -2380,28 +2425,12 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 						g_nat.q.pop_back();
 					}
 				}
+				if (lote.empty()) continue; // (cull10: el ayudante se lo llevo)
+				const double c0 = LocalPlatform::CurrentThreadCpuMs();
 				for (auto& ins: lote) HacerNativo(ins, escribir, leer_crudo);
-				if (g_nat.pendientes.fetch_sub(static_cast<int64_t>(lote.size()), std::memory_order_acq_rel) != static_cast<int64_t>(lote.size()))
-					continue; // (quedan otros: el ultimo escribe las etiquetas)
-				std::lock_guard lock(g_nat.m);
-				if (g_nat.pendientes.load(std::memory_order_acquire) == 0) { // (otro cull pudo entrar entretanto: entonces lo hara el)
-					// (paso 2b) Las etiquetas del XPR aplazadas: escritas ahora, detras de los bits (el hilo de render no espero).
-					for (const auto& [at, valor]: g_nat.etiquetas) {
-						const int64_t t_et = AhoraNs();
-						if (escribir(at, &valor, 8) == 0) g_nat.fallo_etiqueta.fetch_add(1, std::memory_order_relaxed);
-						else if (g_nota_etiqueta != nullptr) g_nota_etiqueta(at, valor);
-						g_nat.etiq_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t_et), std::memory_order_relaxed);
-					}
-					if (!g_nat.etiquetas.empty() && g_nat.etiq_t0 != 0) {
-						const uint64_t lat = static_cast<uint64_t>(AhoraNs() - g_nat.etiq_t0);
-						g_nat.etiq_lat_ns.fetch_add(lat, std::memory_order_relaxed);
-						uint64_t m = g_nat.etiq_lat_max.load(std::memory_order_relaxed);
-						while (lat > m && !g_nat.etiq_lat_max.compare_exchange_weak(m, lat, std::memory_order_relaxed)) {}
-					}
-					g_nat.etiq_t0 = 0;
-					g_nat.etiquetas.clear();
-					g_nat.cv.notify_all();
-				}
+				g_nat.cpu_us.fetch_add(static_cast<uint64_t>(std::max(0.0, LocalPlatform::CurrentThreadCpuMs() - c0) * 1000.0), std::memory_order_relaxed);
+				g_nat.activos_bits.fetch_or(uint64_t {1} << (i & 63u), std::memory_order_relaxed);
+				terminar(lote.size());
 			}
 		}).detach();
 }
@@ -3545,6 +3574,10 @@ inline void AntesDeEtiqueta(bool fin_de_pipe = false) {
 		return;
 	}
 	const int64_t t0 = AhoraNs();
+	// (cull10) Antes de dormir, ayuda: los culls que siguen en la cola los hace este hilo (sin esperar a que el grupo, a
+	// prioridad minima, consiga CPU). Con tope de 20 ms (luego espera como siempre, con el vigia).
+	if (g_ayudar)
+		while (g_nat.pendientes.load(std::memory_order_acquire) != 0 && AhoraNs() - t0 < 20'000'000 && g_ayudar()) {}
 	std::unique_lock lock(g_nat.m);
 	// (vigia) Nunca sin tope: a los 100 ms la etiqueta se escribe igual (el juego no se queda esperando para siempre) y el
 	// modo nativo pasa 2 s a la GPU.
@@ -3722,6 +3755,15 @@ inline void InformeAb(double fot_total) {
 	{
 		const uint64_t n0 = x(g_nat.grupo_n[0]), nr = x(g_nat.grupo_n[1]);
 		const uint64_t c0 = x(g_nat.grupo_ns[0]), c1 = x(g_nat.grupo_ns[1]), c2 = x(g_nat.grupo_ns[2]);
+		{
+			const uint64_t bits = g_nat.activos_bits.exchange(0, std::memory_order_relaxed);
+			int            act  = 0;
+			for (uint64_t b = bits; b != 0; b &= b - 1u) ++act;
+			std::printf("[cull-nativo-ab] cull10: hilos activos %d de %u (prioridad minima), CPU del grupo %.1f ms/s, culls hechos por quien "
+			            "esperaba la etiqueta %llu\n",
+			            act, g_nat.n_hilos, static_cast<double>(g_nat.cpu_us.exchange(0, std::memory_order_relaxed)) / 1000.0 / 5.0,
+			            static_cast<unsigned long long>(g_nat.ayudados.exchange(0, std::memory_order_relaxed)));
+		}
 		std::printf("[cull-nativo-ab] grupo de hilos (%u hilos) por partes: copias %.2f ms (A de cascada reutilizada %llu veces), calculo principal "
 		            "%.2f ms (%llu, %.3f ms cada uno; dentro: lectura de trozos %.2f ms, planos %.2f ms con %s, estado del LOD %.2f ms, HiZ en la CPU "
 		            "%.2f ms), calculo cascadas %.2f ms\n",
