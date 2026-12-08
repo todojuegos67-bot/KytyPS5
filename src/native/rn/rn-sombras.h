@@ -247,11 +247,11 @@ struct Punto {
 	uint64_t              tsc = 0; // (uno que nunca llego -DCB no recorrido- se reutiliza pasado ~1 s)
 	uint64_t              tex[TexW] {}; // (F2c) las texturas de g_tex que usa su lista (bit por entrada)
 };
-constexpr uint32_t PuntosN = 64;
+constexpr uint32_t PuntosN = 512; // (12-08d: varios tramos por cascada)
 inline Punto       g_puntos[PuntosN];
 inline std::atomic<uint32_t> g_puntos_n {0};
 [[nodiscard]] inline uint32_t PuntoSlot(uint64_t a) {
-	return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 58u);
+	return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 55u);
 }
 inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, uint32_t draws, const uint64_t* tex = nullptr) {
 	const auto a = reinterpret_cast<uint64_t>(paquete);
@@ -432,7 +432,7 @@ inline std::atomic<uint64_t>  g_rf_copias {0};
 inline std::unordered_map<uint64_t, std::vector<MallaGpu>>& g_rf_por_paquete = *new std::unordered_map<uint64_t, std::vector<MallaGpu>>;
 inline void RfGuardar(const uint32_t* paquete, std::vector<MallaGpu>&& v) {
 	std::lock_guard lk(g_rf_mx);
-	if (g_rf_por_paquete.size() > 256u) g_rf_por_paquete.clear(); // (puntos que nunca llegaron)
+	if (g_rf_por_paquete.size() > 2048u) g_rf_por_paquete.clear(); // (puntos que nunca llegaron)
 	if (v.empty()) g_rf_por_paquete.erase(reinterpret_cast<uint64_t>(paquete));
 	else g_rf_por_paquete[reinterpret_cast<uint64_t>(paquete)] = std::move(v);
 }
@@ -489,6 +489,14 @@ enum Cuenta : uint32_t {
 		CDrawsVistos,  // (12-08 [sombras-cascadas]) todos los draws del ambito (descritos o no)
 		CDrawsSus,     // (12-08 [sombras-cascadas]) draws dentro de tramos sustituidos (nativos, sin traducir)
 		CRecortadas,   // (12-08c) listas acortadas hasta el primer draw sin malla (antes: descartadas enteras)
+		// (12-08d TRAMOS) varios tramos por cascada: lo que corta un tramo (hueco: ese draw lo hace el emulador en su sitio)
+		CTramosExtra,  // tramos de mas (2o, 3o, ...) por instancia
+		CHuecoDesc,    // draw no descrito (PS desconocido, VS de skinning, tabla ilegible, posicion no float3)
+		CHuecoRaro,    // paquete no reproducible (copia, paso, dispatch) u otro bloque de la DCB entre dos draws
+		CHuecoCam,     // draw con otra camara que el primero
+		CHuecoMalla,   // draw descrito sin malla / textura / args listos este fotograma (pedidos al hilo rn-mallas)
+		CHuecoPegado,  // DRAW_INDEX_INDIRECT pegado a otro (el emulador los junta en una tanda: no puede abrir tramo)
+		CHuecoTope,    // draws tras el tope de tramos por instancia
 	Cuentas
 };
 inline std::atomic<uint64_t> g_c[4][Cuentas] {};

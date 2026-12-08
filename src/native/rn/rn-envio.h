@@ -1107,10 +1107,10 @@ struct Tramo {
 	uint32_t              dw  = 0, w0 = 0, wfin = 0;
 	uint64_t              fot = 0;
 };
-constexpr uint32_t           TramosN = 256;
+constexpr uint32_t           TramosN = 1024; // (12-08d: varios tramos por cascada de sombras)
 inline Tramo                 g_tramos[TramosN];
 inline std::atomic<uint32_t> g_tramos_n {0};
-[[nodiscard]] inline uint32_t TramoSlot(uint64_t a) { return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 56u); }
+[[nodiscard]] inline uint32_t TramoSlot(uint64_t a) { return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 54u); }
 
 // (Hilo del juego, tras Cerrar) La lista `l` sustituye al tramo de `dw` palabras que empieza en `inicio` (en su DCB,
 // contiguo en un bloque). false: no cabe en el registro (la lista se descarta; el tramo se traduce como siempre).

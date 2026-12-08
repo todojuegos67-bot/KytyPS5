@@ -73,6 +73,8 @@ struct Dibujo {
 	uint32_t uvstride, uvrecords, uvword3;
 	uint32_t ind, isize; // (12-08 sombras-ind) DRAW_INDEX_INDIRECT: IB entero (isize indices), args en args_addr
 	uint64_t args_addr;
+	uint32_t corta;  // (12-08d TRAMOS) entre el draw descrito anterior y este hubo un hueco (draw del emulador o paquete raro)
+	uint32_t pegado; // (12-08d) DRAW_INDEX_INDIRECT justo detras de otro: el emulador los junta en una tanda (no abre tramo)
 };
 
 // (F2c) Media precision -> float (IEEE 754 binary16).
@@ -160,11 +162,31 @@ struct Estado {
 	const uint32_t*      tras_ultimo = nullptr; // (el paquete siguiente al ultimo draw descrito)
 	const uint32_t*      tras_raro_corte = nullptr; // (lo ultimo no reproducible antes del corte)
 	uint32_t             raros_corte = 0;
+	// (12-08d TRAMOS) en las instancias que se sustituyen no hay corte: lo no descrito es un hueco y la lista sigue
+	bool                 hueco = false;
+	const uint32_t*      raro_visto = nullptr;
+	uint32_t             raros_visto = 0;
+	const uint32_t*      prev_ind = nullptr; // (el draw anterior si era DRAW_INDEX_INDIRECT 0xc0032500)
 	RnEnvio::Lista*      lista  = nullptr;
 	uint64_t             t0     = 0;
 	std::vector<Dibujo>  dibujos;
 };
 Estado g_est[RenderNativo::MaxCaps];
+
+// (12-08d TRAMOS, log 20261208-072242-664) Con un solo tramo por cascada la lista acababa en el PRIMER draw no descrito
+// (render-nativo F2a acumulado, c1: COMPLETA 203883, ps_puesto 4397 ~ 1 por instancia; Describe no mira nada despues del
+// corte) o sin malla (recortadas 145-417 / 10 s): 9-38 % nativo. Ahora, en las instancias que se SUSTITUYEN, cada hueco
+// (draw no descrito, sin malla/textura/args, otra camara, paquete raro u otro bloque) corta un tramo y abre otro: cada
+// tramo es su lista y su punto en la DCB; el emulador dibuja el hueco en su sitio (mismo orden que el juego). El control
+// (1 de cada 16/128) sigue igual: un tramo, comparado con la capa del emulador. KYTY_RN_SOMBRAS_TRAMOS=0 lo apaga.
+[[nodiscard]] bool TramosOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_RN_SOMBRAS_TRAMOS");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+constexpr size_t kMaxTramos = 24; // (por instancia; lo de detras lo dibuja el emulador)
 
 // (12-08) VALIDACION BARATA POR LISTA. El control completo (comparar la capa) es 1 de cada 16/128 instancias; las demas se
 // sustituian a ciegas. Ahora cada draw lleva una FIRMA de su estado (VS, PS que descarta, PGM ES/PS, lista GS, mascara de
@@ -283,10 +305,16 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 				const double   tf = double(nu - prev_n_sus[k]) / nf;
 				std::printf("[sombras-cascadas] cascada %u: draws %llu, nativos sin traducir %llu = %.1f %% | indirectos en listas %llu, grabados "
 				            "%llu | hilo de render por tramo: emulado %.3f ms, nativo %.3f ms, tramos nativos/f %.2f -> ahorro %.3f ms/f | control: "
-				            "validada %s, listas de control %u, apagada %s, recortadas %llu\n",
+				            "validada %s, listas de control %u, apagada %s, recortadas %llu | TRAMOS (12-08d, %s): de mas %llu (%.2f por instancia); "
+				            "huecos (los dibuja el emulador): sin describir %llu, raro/bloque %llu, otra camara %llu, sin malla/textura/args %llu, "
+				            "indirecto pegado %llu, tras el tope %llu\n",
 				            k, w(v - prev_v[k]), w(sd - prev_s[k]), v > prev_v[k] ? 100.0 * double(sd - prev_s[k]) / double(v - prev_v[k]) : 0.0,
 				            w(g_c[k][CIndDescritos].load()), w(g_c[k][CIndGrabados].load()), me, mu, tf, me > 0.0 && tf > 0.0 ? (me - mu) * tf : 0.0,
-				            g_proven[k].load() ? "SI" : "no", g_verif_listas[k].load(), g_apagada[k].load() ? "SI" : "no", w(g_c[k][CRecortadas].load()));
+				            g_proven[k].load() ? "SI" : "no", g_verif_listas[k].load(), g_apagada[k].load() ? "SI" : "no", w(g_c[k][CRecortadas].load()),
+				            TramosOn() ? "SI" : "no", w(g_c[k][CTramosExtra].load()),
+				            g_c[k][CTramos].load() ? double(g_c[k][CTramosExtra].load()) / double(std::max<uint64_t>(1, g_c[k][CTramos].load() - g_c[k][CTramosExtra].load())) : 0.0,
+				            w(g_c[k][CHuecoDesc].load()), w(g_c[k][CHuecoRaro].load()), w(g_c[k][CHuecoCam].load()), w(g_c[k][CHuecoMalla].load()),
+				            w(g_c[k][CHuecoPegado].load()), w(g_c[k][CHuecoTope].load()));
 				prev_v[k] = v, prev_s[k] = sd, prev_ns_sus[k] = nsu, prev_n_sus[k] = nu;
 			}
 			prev_fot = fot;
@@ -354,7 +382,30 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	if (e.corte != nullptr) return; // (despues del corte: todo es del emulador)
 	const bool pos_ok   = PosFormato(r.vword3);
 	if (r.desc == RenderNativo::DOk && r.vstride == 12u && !pos_ok) g_pos_formato_mal.fetch_add(1, std::memory_order_relaxed);
-	const bool descrito = r.desc == RenderNativo::DOk && r.vstride == 12u && pos_ok;
+	bool       descrito = r.desc == RenderNativo::DOk && r.vstride == 12u && pos_ok;
+	const bool tramos   = e.sustituir && TramosOn();
+	const bool es_ind   = packet[0] == 0xc0032500u;
+	const bool pegado   = es_ind && e.prev_ind != nullptr && packet >= e.prev_ind + 5 && packet - (e.prev_ind + 5) <= 8;
+	e.prev_ind          = es_ind ? packet : nullptr;
+	if (tramos) {
+		const auto& cp = RenderNativo::g_caps[cap];
+		if (cp.tras_raro != e.raro_visto || cp.raros != e.raros_visto) { // (un paquete raro u otro bloque desde el draw anterior)
+			if (e.primero != nullptr) Suma(e.cascada, CHuecoRaro);
+			e.raro_visto = cp.tras_raro, e.raros_visto = cp.raros, e.hueco = true;
+		}
+		if (descrito && e.cam != 0 && r.cam_src != e.cam) {
+			descrito = false;
+			Suma(e.cascada, CHuecoCam);
+		} else if (!descrito) {
+			Suma(e.cascada, CHuecoDesc);
+		}
+		if (!descrito) {
+			++e.omitidos;
+			e.ultimo_omitido = packet;
+			e.hueco          = true;
+			return;
+		}
+	}
 	if (!descrito && e.primero != nullptr) { // (el corte: aqui acaba la lista)
 		// (12-04, fatal "m_draw_indirect_args_base_addr == 0" en DrawIndirect con 29f194f) El punto ya no va EN el draw no
 		// descrito (un DRAW_INDIRECT / DRAW_INDEX_INDIRECT, cuyo SET_BASE va justo antes y que el emulador procesa en tandas
@@ -405,6 +456,9 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	std::memcpy(d.push + 12, r.t3, sizeof(r.t3));
 	d.frag = r.frag;
 	d.ind = r.ind, d.isize = r.isize, d.args_addr = r.args_addr;
+	d.corta  = tramos && e.hueco ? 1u : 0u;
+	d.pegado = pegado ? 1u : 0u;
+	e.hueco  = false;
 	if (d.ind != 0) Suma(e.cascada, CIndDescritos);
 	if (d.frag != 0) {
 		std::memcpy(d.fp, r.fp, sizeof(d.fp));
@@ -871,6 +925,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	if (e.corte != nullptr) tras_raro = e.tras_raro_corte, raros = e.raros_corte;
 	if (!e.activo || e.lista == nullptr) return;
 	const uint32_t c       = e.cascada;
+	const bool     tramos  = e.sustituir && TramosOn(); // (12-08d: varios tramos; lo raro ya corto tramos en OnDraw)
 	if (e.l_inicio != nullptr) { // (ambito sin draws: sin punto de inicio)
 		RnEnvio::Descartar(e.l_inicio);
 		e.l_inicio = nullptr;
@@ -1098,9 +1153,10 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	const uint32_t ancho = g_vk.ancho.load(std::memory_order_relaxed), alto = g_vk.alto.load(std::memory_order_relaxed);
 	// Sustituir solo si el tramo es entero nuestro: empieza tras lo ultimo que la lista no reproduce (la copia de la
 	// camara de 0xa00eb0, etiquetas, ...), todos sus draws descritos, mismo bloque. Los draws de antes: el PM4.
-	if (tras_raro != nullptr && tras_raro > e.inicio && tras_raro <= cmd_fin) e.inicio = tras_raro;
-	bool sustituir = e.sustituir && raros == 0 && cmd_fin > e.inicio &&
-	                 (e.ultimo_omitido == nullptr || e.ultimo_omitido < e.inicio);
+	if (!tramos && tras_raro != nullptr && tras_raro > e.inicio && tras_raro <= cmd_fin) e.inicio = tras_raro;
+	bool sustituir = tramos ? cmd_fin > e.inicio
+	                        : e.sustituir && raros == 0 && cmd_fin > e.inicio &&
+	                              (e.ultimo_omitido == nullptr || e.ultimo_omitido < e.inicio);
 	if (sustituir) // (en la lista solo los draws del tramo)
 		e.dibujos.erase(std::remove_if(e.dibujos.begin(), e.dibujos.end(),
 		                               [&](const Dibujo& dr) { return dr.paquete < e.inicio || dr.paquete >= cmd_fin; }),
@@ -1135,6 +1191,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		VkBuffer     uvb   = VK_NULL_HANDLE; // (F2c: la UV en float, enlace 1)
 		VkDeviceSize uvo   = 0;
 		uint64_t     vista_n = 0, mu_n = 0, vista_a = 0, mu_a = 0; // (F2c: ruido y alfa)
+		int32_t      ti_n = -1, ti_a = -1; // (12-08d: sus entradas de g_tex, para la mascara de cada tramo)
+		int32_t      rf = -1, rango_args = -1; // (12-08d: su copia GPU->GPU de malla / su rango de args)
 	};
 	// (12-03, log 20261203-193606-127: sin_malla 43570, listas grabadas 0) MALLA-NATIVA solo tiene VkBuffer de los bloques
 	// que el hilo de render ya envolvio (y nada si esta apagada). Lo que no tenga: los indices del draw y SOLO los vertices
@@ -1257,12 +1315,15 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 				Suma(c, CSinTextura);
 				continue;
 			}
+			const size_t rf0 = refresco.size();
 			if (!subir(dr, enl[k])) {
 				enl[k] = {};
 				Suma(c, CSinMalla);
 				falta_malla = true;
 				continue;
 			}
+			if (refresco.size() > rf0) enl[k].rf = static_cast<int32_t>(refresco.size() - 1u);
+			enl[k].ti_n = tn, enl[k].ti_a = ta;
 			tex_usadas[tn >> 6] |= 1ull << (tn & 63);
 			tex_usadas[ta >> 6] |= 1ull << (ta & 63);
 			++listos;
@@ -1278,12 +1339,14 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		if (ig != nullptr) RnEnvio::AlReciclar(l, &MallaNativa::SoltarCb, ig);
 		enl[k]   = {};
 		if (vg == nullptr || ig == nullptr || (dr.vbase - vlo) % 4u != 0 || (dr.ibase - ilo) % isz != 0) {
+			const size_t rf0 = refresco.size();
 			if (!subir(dr, enl[k])) {
 				enl[k] = {};
 				Suma(c, CSinMalla);
 				falta_malla = true;
 				continue;
 			}
+			if (refresco.size() > rf0) enl[k].rf = static_cast<int32_t>(refresco.size() - 1u);
 			++listos;
 			continue;
 		}
@@ -1303,7 +1366,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	{
 		size_t k0 = 0;
 		while (k0 < e.dibujos.size() && enl[k0].vb != VK_NULL_HANDLE) ++k0;
-		if (k0 != 0 && k0 < e.dibujos.size()) {
+		if (!tramos && k0 != 0 && k0 < e.dibujos.size()) {
 			const uint32_t* p  = e.dibujos[k0 - 1u].paquete;
 			const uint32_t* tr = p + (((p[0] >> 16u) & 0x3fffu) + 2u);
 			if (tr > e.inicio && tr <= cmd_fin) {
@@ -1340,6 +1403,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 				for (size_t j = a; j < b; ++j) {
 					const Dibujo& dr = e.dibujos[ii[j]];
 					args_off[ii[j]]  = sitio + (dr.args_addr - lo);
+					enl[ii[j]].rango_args = static_cast<int32_t>(copias_args.size() - 1u);
 					const uint32_t ar[5] {dr.icount, 1u, dr.istart, 0u, 0u};
 					uint32_t       cpu_args[5];
 					std::memcpy(cpu + args_off[ii[j]], RenderNativo::Lee(dr.args_addr, cpu_args, 20) ? cpu_args : ar, 20);
@@ -1355,23 +1419,49 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		}
 	}
 	if (listos == 0) return descartar(sin_tex != 0 ? CSinTextura : CSinMalla);
-	if (listos != e.dibujos.size()) sustituir = false;
-	if (e.sustituir && !sustituir) return descartar(COmitidos); // (en =2 la cascada validada: o entera o como siempre)
-	// La camara de la cascada (0x720 bytes de la vista en la memoria del juego) al anillo de este hilo.
-	const RnEnvio::Subida cam = RnEnvio::Subir(l, 0x720, 256);
-	if (cam.cpu == nullptr) return descartar(CSinVk);
+	if (!tramos && listos != e.dibujos.size()) sustituir = false;
+	if (e.sustituir && !sustituir) return descartar(COmitidos); // (sin tramos: la cascada validada, o entera o como siempre)
+	// (12-08d TRAMOS) Los tramos de esta instancia: [k0, k1) de draws seguidos con todo listo y sin hueco entre ellos. Un
+	// DRAW_INDEX_INDIRECT pegado al anterior no abre tramo (el emulador los dibuja en una tanda: no pasaria por su punto).
+	struct Run {
+		size_t k0, k1;
+	};
+	std::vector<Run> runs;
+	if (tramos) {
+		const size_t n = e.dibujos.size();
+		for (size_t k = 0; k < n;) {
+			if (enl[k].vb == VK_NULL_HANDLE) {
+				Suma(c, CHuecoMalla);
+				++k;
+				continue;
+			}
+			if (e.dibujos[k].pegado != 0) {
+				Suma(c, CHuecoPegado);
+				++k;
+				continue;
+			}
+			if (runs.size() >= kMaxTramos) {
+				Suma(c, CHuecoTope, n - k);
+				break;
+			}
+			size_t j = k + 1;
+			while (j < n && enl[j].vb != VK_NULL_HANDLE && e.dibujos[j].corta == 0) ++j;
+			runs.push_back({k, j});
+			k = j;
+		}
+		if (runs.empty()) return descartar(COmitidos);
+		Suma(c, CTramosExtra, runs.size() - 1u);
+	} else {
+		runs.push_back({0, e.dibujos.size()});
+	}
+	// La camara de la cascada (0x720 bytes de la vista en la memoria del juego); cada lista la sube a su anillo.
+	alignas(16) uint8_t cam_datos[0x720];
 	// (lectura segura del backing, como la descripcion: la vista de la cascada la escribio la CPU del juego)
-	if (!RenderNativo::Lee(e.cam, cam.cpu, 0x720)) return descartar(CSinCamara);
+	if (!RenderNativo::Lee(e.cam, cam_datos, 0x720)) return descartar(CSinCamara);
 	parte(CNsMallas);
 	if (tarde()) return descartar(CTarde);
-	if (VerificarOn()) Diagnostico(c, e, cam.cpu, enl.data(), d); // (12-08b: diagnostico solo con el control)
-	if (MallasGpuRefresco()) {
-		std::sort(refresco.begin(), refresco.end(), [](const MallaGpu& a, const MallaGpu& b) { return a.entrada < b.entrada; });
-		refresco.erase(std::unique(refresco.begin(), refresco.end(), [](const MallaGpu& a, const MallaGpu& b) { return a.entrada == b.entrada; }),
-		               refresco.end());
-		// (12-07k) ya no aqui: se guarda con el paquete de ESTA lista al registrarla (RfGuardar, abajo)
-	}
-	Culpable(c, e, cam.cpu, enl.data(), d);
+	if (VerificarOn()) Diagnostico(c, e, cam_datos, enl.data(), d); // (12-08b: diagnostico solo con el control)
+	Culpable(c, e, cam_datos, enl.data(), d);
 	const auto&     D  = RnEnvio::Vk();
 	// (12-03, crash 470bfb676 en RnEnvio::Comandos <- OnClose, escritura en nulo+0x35d0 dentro del driver) El pool de la lista
 	// es el de la ranura del hilo que la ABRIO (OnOpen); si el ambito se cierra en OTRO hilo del juego, grabar aqui usaria
@@ -1379,41 +1469,6 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	// (sin pool valido en la ranura de este hilo -vkCreateCommandPool fallo en MiRanura, que no mira el VkResult-: no se graba)
 	if (l->ran == nullptr || l->ran->hilo != std::this_thread::get_id()) return descartar(CSinLista);
 	if (l->idx >= RnEnvio::K || l->ran->f[l->idx].pool == VK_NULL_HANDLE) return descartar(CSinLista);
-	VkCommandBuffer cb = RnEnvio::Comandos(l);
-	if (cb == VK_NULL_HANDLE) return descartar(CSinLista);
-	VkRenderingAttachmentInfo depth {};
-	depth.sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-	depth.imageView   = reinterpret_cast<VkImageView>(vista);
-	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-	depth.loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD;
-	depth.storeOp     = VK_ATTACHMENT_STORE_OP_STORE;
-	VkRenderingInfo ri {};
-	ri.sType             = VK_STRUCTURE_TYPE_RENDERING_INFO;
-	ri.renderArea.extent = {ancho, alto};
-	ri.layerCount        = 1;
-	ri.pDepthAttachment  = &depth;
-	D.vkCmdBeginRendering(cb, &ri);
-	D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-	uint32_t ligado = 0; // (0: gpu_ds_sombras.vert; 1: gpu_rn_sombras.vert; mismo layout: el descriptor empujado vale)
-	VkDescriptorBufferInfo cbi {cam.bufer, cam.offset, 0x720};
-	VkWriteDescriptorSet   w {};
-	w.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	w.dstBinding      = 0;
-	w.descriptorCount = 1;
-	w.descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	w.pBufferInfo     = &cbi;
-	D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &w);
-	const VkViewport vp {d.vp[0], d.vp[1], d.vp[2], d.vp[3], d.vp[4], d.vp[5]};
-	const VkRect2D   sc {{d.sc[0], d.sc[1]}, {static_cast<uint32_t>(d.sc[2]), static_cast<uint32_t>(d.sc[3])}};
-	D.vkCmdSetViewport(cb, 0, 1, &vp);
-	D.vkCmdSetScissor(cb, 0, 1, &sc);
-	D.vkCmdSetDepthTestEnable(cb, d.depth_test);
-	D.vkCmdSetDepthWriteEnable(cb, d.depth_write);
-	D.vkCmdSetDepthCompareOp(cb, static_cast<VkCompareOp>(d.depth_compare));
-	D.vkCmdSetDepthBiasEnable(cb, d.bias_enable);
-	D.vkCmdSetDepthBias(cb, d.bias_constant, d.bias_clamp, d.bias_slope);
-	D.vkCmdSetCullMode(cb, d.cull);
-	D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.face));
 	// (12-03) Rasterizado POR DRAW desde su DCB, como renderDraw.cpp (cull/cara de PA_SU_SC_MODE_CNTL; sesgo: activo si
 	// poly offset delante sin cull delante o detras sin cull detras; constante = offset (formato float) o
 	// ldexp(offset, 24 + neg_num_db_bits) en fijo -KYTY_SHADOW_FIX-; pendiente = escala / 16; clamp). Lo que no este en la
@@ -1423,7 +1478,6 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		float    bc, bcl, bs;
 		bool     operator==(const Ras&) const = default;
 	};
-	Ras ras_ahora {d.cull, d.face, d.bias_enable, d.bias_constant, d.bias_clamp, d.bias_slope};
 	// (12-07n, KYTY_RN_SOMBRAS_POF_DRAW) Con los crudos de la base: modo = el propio o el heredado; POLY_OFFSET = cada
 	// registro propio del draw sobre los heredados (el emulador, pm4Handlers.cpp HwCtxSetPolyOffsetRegister, cambia uno a
 	// uno); sesgo como renderDraw.cpp. Exactamente lo que resuelve el emulador para ese draw.
@@ -1489,11 +1543,81 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		}
 		return x;
 	};
+	uint32_t hechos_tot = 0;
+	for (size_t nr = 0; nr < runs.size(); ++nr) {
+	const size_t    k0 = runs[nr].k0, k1 = runs[nr].k1;
+	RnEnvio::Lista* lr = nr == 0 ? l : RnEnvio::Abrir("RenderShadowCascade (tramo)");
+	if (lr == nullptr) break;
+	const auto      fallo = [&](Cuenta k) {
+		if (nr == 0) return descartar(k);
+		RnEnvio::Descartar(lr);
+		Suma(c, CDescartadas);
+	};
+	if (lr->ran == nullptr || lr->ran->hilo != std::this_thread::get_id() || lr->idx >= RnEnvio::K ||
+	    lr->ran->f[lr->idx].pool == VK_NULL_HANDLE) {
+		fallo(CSinLista);
+		break;
+	}
+	const RnEnvio::Subida cam = RnEnvio::Subir(lr, 0x720, 256);
+	if (cam.cpu == nullptr) {
+		fallo(CSinVk);
+		break;
+	}
+	std::memcpy(cam.cpu, cam_datos, 0x720);
+	VkCommandBuffer cb = RnEnvio::Comandos(lr);
+	if (cb == VK_NULL_HANDLE) {
+		fallo(CSinLista);
+		break;
+	}
+	Ras ras_ahora {d.cull, d.face, d.bias_enable, d.bias_constant, d.bias_clamp, d.bias_slope};
+	uint64_t              tex_run[TexW] {};
+	std::vector<MallaGpu> rf_run;
+	std::vector<int32_t>  rangos_run;
+	VkRenderingAttachmentInfo depth {};
+	depth.sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+	depth.imageView   = reinterpret_cast<VkImageView>(vista);
+	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+	depth.loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD;
+	depth.storeOp     = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingInfo ri {};
+	ri.sType             = VK_STRUCTURE_TYPE_RENDERING_INFO;
+	ri.renderArea.extent = {ancho, alto};
+	ri.layerCount        = 1;
+	ri.pDepthAttachment  = &depth;
+	D.vkCmdBeginRendering(cb, &ri);
+	D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+	uint32_t ligado = 0; // (0: gpu_ds_sombras.vert; 1: gpu_rn_sombras.vert; mismo layout: el descriptor empujado vale)
+	VkDescriptorBufferInfo cbi {cam.bufer, cam.offset, 0x720};
+	VkWriteDescriptorSet   w {};
+	w.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	w.dstBinding      = 0;
+	w.descriptorCount = 1;
+	w.descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	w.pBufferInfo     = &cbi;
+	D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &w);
+	const VkViewport vp {d.vp[0], d.vp[1], d.vp[2], d.vp[3], d.vp[4], d.vp[5]};
+	const VkRect2D   sc {{d.sc[0], d.sc[1]}, {static_cast<uint32_t>(d.sc[2]), static_cast<uint32_t>(d.sc[3])}};
+	D.vkCmdSetViewport(cb, 0, 1, &vp);
+	D.vkCmdSetScissor(cb, 0, 1, &sc);
+	D.vkCmdSetDepthTestEnable(cb, d.depth_test);
+	D.vkCmdSetDepthWriteEnable(cb, d.depth_write);
+	D.vkCmdSetDepthCompareOp(cb, static_cast<VkCompareOp>(d.depth_compare));
+	D.vkCmdSetDepthBiasEnable(cb, d.bias_enable);
+	D.vkCmdSetDepthBias(cb, d.bias_constant, d.bias_clamp, d.bias_slope);
+	D.vkCmdSetCullMode(cb, d.cull);
+	D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.face));
 	uint32_t hechos = 0, con_ps = 0;
 	uint64_t tex_puestas[4] {~0ull, ~0ull, ~0ull, ~0ull}; // (F2c: vista/muestreador de ruido y alfa empujados)
-	for (size_t k = 0; k < e.dibujos.size(); ++k) {
+	for (size_t k = k0; k < k1; ++k) {
 		if (enl[k].vb == VK_NULL_HANDLE) continue;
 		const auto& dr = e.dibujos[k];
+		if (enl[k].ti_n >= 0) tex_run[enl[k].ti_n >> 6] |= 1ull << (enl[k].ti_n & 63);
+		if (enl[k].ti_a >= 0) tex_run[enl[k].ti_a >> 6] |= 1ull << (enl[k].ti_a & 63);
+		if (enl[k].rf >= 0 && MallasGpuRefresco() &&
+		    std::none_of(rf_run.begin(), rf_run.end(), [&](const MallaGpu& x) { return x.entrada == refresco[size_t(enl[k].rf)].entrada; }))
+			rf_run.push_back(refresco[size_t(enl[k].rf)]);
+		if (enl[k].rango_args >= 0 && std::find(rangos_run.begin(), rangos_run.end(), enl[k].rango_args) == rangos_run.end())
+			rangos_run.push_back(enl[k].rango_args);
 		const uint32_t quiero = dr.frag != 0 ? 2u : dr.vs;
 		if (quiero != ligado) {
 			// (0 y 1 comparten layout; 2 tiene el suyo: al cambiar de layout se vuelve a empujar el descriptor de la camara)
@@ -1563,28 +1687,41 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		}
 		++hechos;
 	}
+
 	Suma(c, CFrag, con_ps);
 	D.vkCmdEndRendering(cb);
 	parte(CNsGrabar);
-	RnEnvio::Cerrar(l);
+	RnEnvio::Cerrar(lr);
 	Suma(c, CDraws, hechos);
-	Suma(c, COmitidos, e.omitidos + (e.dibujos.size() - listos));
+	hechos_tot += hechos;
+	for (const int32_t ra: rangos_run) rf_run.push_back(copias_args[size_t(ra)]);
 	if (sustituir) {
+		const uint32_t* ini = tramos ? e.dibujos[k0].paquete : e.inicio;
+		const uint32_t* ul  = e.dibujos[k1 - 1u].paquete;
+		const uint32_t* fin = tramos ? ul + (((ul[0] >> 16u) & 0x3fffu) + 2u) : cmd_fin;
+		const auto      dw  = static_cast<uint32_t>(fin - ini);
+		if (!Registrar(ini, c, TSustituir, hechos, tex_run)) {
+			if (nr == 0) return descartar(CSinLista);
+			RnEnvio::Descartar(lr);
+			Suma(c, CDescartadas);
+			continue;
+		}
+		if (MallasGpuRefresco() || !rf_run.empty()) RfGuardar(ini, std::move(rf_run));
+		if (!RnEnvio::AsociarTramo(lr, ini, dw)) {
+			Suma(c, CDescartadas);
+			continue;
+		}
 		Suma(c, CSustituibles);
 		Suma(c, CDrawsSus, hechos); // (los draws del tramo: la lista los hace, el traductor los salta)
-		const auto dw = static_cast<uint32_t>(cmd_fin - e.inicio);
-		if (!Registrar(e.inicio, c, TSustituir, hechos, tex_usadas)) return descartar(CSinLista);
-		refresco.insert(refresco.end(), copias_args.begin(), copias_args.end());
-		if (MallasGpuRefresco() || !refresco.empty()) RfGuardar(e.inicio, std::move(refresco));
-		if (!RnEnvio::AsociarTramo(l, e.inicio, dw)) return Suma(c, CDescartadas);
 		Suma(c, CTramos);
 	} else {
-		if (!Registrar(cmd_fin, c, TFin, hechos, tex_usadas)) return descartar(CSinLista);
+		if (!Registrar(cmd_fin, c, TFin, hechos, tex_run)) return descartar(CSinLista);
 		if (Modo() == 2 && !VerificarOn()) g_verif_listas[c].fetch_add(1, std::memory_order_relaxed); // (12-08c: tope de control)
-		refresco.insert(refresco.end(), copias_args.begin(), copias_args.end());
-		if (MallasGpuRefresco() || !refresco.empty()) RfGuardar(cmd_fin, std::move(refresco));
-		if (!RnEnvio::AsociarPunto(l, cmd_fin)) return Suma(c, CDescartadas);
+		if (MallasGpuRefresco() || !rf_run.empty()) RfGuardar(cmd_fin, std::move(rf_run));
+		if (!RnEnvio::AsociarPunto(lr, cmd_fin)) return Suma(c, CDescartadas);
 	}
+	}
+	Suma(c, COmitidos, e.omitidos + (e.dibujos.size() - hechos_tot));
 	Suma(c, CGrabadas);
 }
 
