@@ -5596,6 +5596,28 @@ int TextureCache::TryReuseSampledImageLibre(ImageId id, const ImageDesc& desc, u
 	return 1;
 }
 
+// (desc-mt) Como TryReuseSampledImageLibre pero sin especulacion ni escrituras: epoca exacta, slot vivo antes y despues
+// (las dos epocas iguales = no estaba a medio borrar ni a medio registrar).
+int TextureCache::PeekSampledImageMt(ImageId id, const ImageDesc& desc, uint64_t epoch, vk::ImageLayout& layout) const {
+	if (epoch == 0 || desc.type != BindingType::Texture || desc.info.data.Empty() || desc.info.IsDepth() ||
+	    desc.info.HasMetadata() || desc.info.HasStencil() || desc.info.tile_mode == Prospero::TileMode::kDepth)
+		return 0;
+	const uint64_t erase0  = m_erase_epoch.load(std::memory_order_acquire);
+	const uint64_t current = m_resolution_epoch.load(std::memory_order_acquire);
+	if (epoch != current) return 0;
+	const auto* image = m_slot_images.try_get(id);
+	const bool  ok    = image != nullptr && image->registered && !image->depth_id && !image->binding.needs_rebind &&
+	                !image->binding.is_target && !image->binding.force_general && !image->info.data.Empty() &&
+	                !image->info.IsDepth() && !image->info.HasMetadata() && !image->info.HasStencil() &&
+	                SameBacking(image->info, desc.info, true) && image->info.resources == desc.info.resources;
+	std::atomic_thread_fence(std::memory_order_acquire);
+	if (!ok || !m_slot_images.is_allocated(id) || m_erase_epoch.load(std::memory_order_acquire) != erase0 ||
+	    m_resolution_epoch.load(std::memory_order_acquire) != current)
+		return 0;
+	layout = vk::ImageLayout::eShaderReadOnlyOptimal; // (CommitBindings: imagen muestreada que no es destino ni general)
+	return 1;
+}
+
 bool TextureCache::TryReuseSampledImage(ImageId id, const ImageDesc& desc, uint64_t& epoch) {
 	if (TejLinea::t_shadow && TejLinea::Libre()) { // (tej-libre: solo hilos de la sombra)
 		if (const int r = TryReuseSampledImageLibre(id, desc, epoch); r >= 0) return r == 1;

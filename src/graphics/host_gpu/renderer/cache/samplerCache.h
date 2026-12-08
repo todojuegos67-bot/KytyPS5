@@ -27,6 +27,8 @@ public:
 	// lod_bias: the KYTY_TEXTURE_LOD_BIAS variant (descriptors.cpp decides it per image + sampler pair).
 	// no_force_af: KYTY_NIEBLA_FIX, the sampler is paired with a 3D/volume or GPU-written image: no forced AF.
 	vk::Sampler GetSampler(const ShaderSamplerResource& r, bool lod_bias = false, bool no_force_af = false);
+	// (desc-mt, KYTY_CACHE_MT) GetSampler's hit only, from any thread: never creates; nullptr = ask the render thread.
+	vk::Sampler FindSamplerMt(const ShaderSamplerResource& r, bool lod_bias = false, bool no_force_af = false);
 	// KYTY_FORCE_AF's ratio (0 when off); process-constant.
 	static float ForcedAf();
 
@@ -36,8 +38,11 @@ public:
 	static bool LodBiasLegacyAll();
 	static bool IsSceneSampler(const ShaderSamplerResource& r);
 
-private:
 	using SamplerKey = std::array<uint32_t, 5>;
+	struct Recent;
+
+private:
+	static SamplerKey MakeKey(const ShaderSamplerResource& r, bool& lod_bias, bool& no_force_af);
 
 	struct SamplerKeyHash {
 		std::size_t operator()(const SamplerKey& key) const {

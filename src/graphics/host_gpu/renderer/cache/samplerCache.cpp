@@ -123,7 +123,7 @@ static float ForcedAfEnv() {
 	return force_af;
 }
 
-vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool lod_bias, bool no_force_af) {
+SamplerCache::SamplerKey SamplerCache::MakeKey(const ShaderSamplerResource& r, bool& lod_bias, bool& no_force_af) {
 	// The bias flag only splits the key when a bias is on and the legacy mode (sampler-level) is off.
 	lod_bias = lod_bias && TextureLodBias() != 0.0f && !LodBiasLegacyAll();
 	no_force_af = no_force_af && ForcedAf() > 0.0f;
@@ -132,17 +132,34 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool lod_bi
 	const float     key_bias = (lod_bias || LodBiasLegacyAll()) ? TextureLodBias() : 0.0f;
 	const uint32_t  key_af   = static_cast<uint32_t>(ForcedAf());
 	const uint32_t  key_lb   = static_cast<uint32_t>(static_cast<int32_t>(std::lround(key_bias * 64.0f)) & 0xffff);
-	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3],
-	                      (lod_bias ? 1u : 0u) | (no_force_af ? 2u : 0u) | (key_af << 2u) | (key_lb << 16u)};
-	// Samplers live as long as the cache: a thread's recent lookups need neither the lock nor
-	// the map.
-	struct Recent {
-		const SamplerCache* owner = nullptr;
-		SamplerKey          key {};
-		vk::Sampler         sampler;
-	};
-	thread_local std::array<Recent, 64> recent {};
-	auto& slot = recent[SamplerKeyHash {}(key) % recent.size()];
+	return SamplerKey {r.fields[0], r.fields[1], r.fields[2], r.fields[3],
+	                   (lod_bias ? 1u : 0u) | (no_force_af ? 2u : 0u) | (key_af << 2u) | (key_lb << 16u)};
+}
+
+// Samplers live as long as the cache: a thread's recent lookups need neither the lock nor the map.
+struct SamplerCache::Recent {
+	const SamplerCache* owner = nullptr;
+	SamplerKey          key {};
+	vk::Sampler         sampler;
+};
+static thread_local std::array<SamplerCache::Recent, 64> t_recent_samplers {};
+
+// (desc-mt) GetSampler's hit from any thread; nullptr = not created yet (the render thread creates it: GetSampler).
+vk::Sampler SamplerCache::FindSamplerMt(const ShaderSamplerResource& r, bool lod_bias, bool no_force_af) {
+	const SamplerKey key  = MakeKey(r, lod_bias, no_force_af);
+	auto&            slot = t_recent_samplers[SamplerKeyHash {}(key) % t_recent_samplers.size()];
+	if (slot.owner == this && slot.key == key) return slot.sampler;
+	Common::LockGuard lock(m_mutex);
+	if (auto iter = m_samplers.find(key); iter != m_samplers.end()) {
+		slot = {this, key, iter->second};
+		return iter->second;
+	}
+	return nullptr;
+}
+
+vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool lod_bias, bool no_force_af) {
+	const SamplerKey key  = MakeKey(r, lod_bias, no_force_af);
+	auto&            slot = t_recent_samplers[SamplerKeyHash {}(key) % t_recent_samplers.size()];
 	if (slot.owner == this && slot.key == key) return slot.sampler;
 
 	Common::LockGuard lock(m_mutex);

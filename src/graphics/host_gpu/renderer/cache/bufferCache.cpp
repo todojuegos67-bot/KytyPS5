@@ -4534,6 +4534,20 @@ BufferId BufferCache::FindBufferMt(uint64_t vaddr, uint64_t size) {
 	return buffer != nullptr && !buffer->is_deleted && buffer->IsInBounds(vaddr, size) ? id : BufferId {};
 }
 
+bool BufferCache::FindStorageBufferMt(uint64_t vaddr, uint64_t size, vk::Buffer& handle, uint64_t& offset) {
+	if (CacheMt::Mode() == 0 || vaddr == 0 || size == 0) return false;
+	if (ReadbackPendingMt(vaddr, size)) return false;
+	auto& shard = BcPar::g_shard[BcPar::ShardOf(vaddr)];
+	const std::shared_lock lock(shard);
+	const auto*    owner  = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	const BufferId id     = owner != nullptr ? *owner : BufferId {};
+	const auto*    buffer = id ? m_slot_buffers.try_get(id) : nullptr;
+	if (buffer == nullptr || buffer->is_deleted || !buffer->IsInBounds(vaddr, size)) return false;
+	handle = buffer->Handle();
+	offset = buffer->Offset(vaddr);
+	return handle != nullptr;
+}
+
 BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t size) {
 	static constexpr int      StreamLeapThreshold = 16;
 	static constexpr uint64_t StreamLeapSize      = CACHING_PAGESIZE * 128;

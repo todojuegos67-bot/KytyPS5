@@ -12,6 +12,7 @@
 #include "local/tej-lag.h" // (tej-sinmutex: CatalogWrite)
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <span>
@@ -306,11 +307,38 @@ public:
 	                    const PipelineCache::Pipeline&     pipeline,
 	                    std::span<PreparedBindings* const> bindings, bool compute_chain = false);
 
+	// (desc-mt, KYTY_CACHE_MT; descriptors.cpp) Descriptores por draw desde CUALQUIER hilo, solo aciertos: no crean nada,
+	// no tocan estado (ni LRU, ni BindImage, ni subidas). true = `out` es exactamente lo que la via normal
+	// (ResolveTexture / NativeSampler / NativeStorageBuffer) daria ahora; false = "fallo: resolver en el hilo de render".
+	// Con KYTY_CACHE_MT=2 la via normal las llama tambien y cuenta las DIFERENCIAS ([cache-mt] descriptores).
+	// Textura: solo muestreadas ya resueltas por el hilo de render a la misma epoca; `out.layout` = la de lectura.
+	[[nodiscard]] bool ResolveTextureMt(const ShaderRecompiler::IR::ImageResource&   resource,
+	                                    const ShaderRecompiler::IR::DescriptorValue& value, TextureBinding& out) const;
+	// Sampler `index` de `program` con las imagenes ya resueltas del draw (`images`, para el LOD bias / AF forzado).
+	[[nodiscard]] bool ResolveSamplerMt(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t index,
+	                                    const ShaderRecompiler::IR::DescriptorValue& value,
+	                                    std::span<const TextureBinding> images, vk::Sampler& out) const;
+	// V# de solo lectura: VkBuffer + desplazamiento alineado (y `buffer_offset`, el ajuste que va a shader_data). El
+	// contenido NO se sincroniza aqui: el hilo de render sigue haciendo la subida de paginas sucias (ObtainBuffer).
+	[[nodiscard]] bool ResolveStorageBufferMt(const PreparedBindings::BufferSource& source,
+	                                          const ShaderRecompiler::IR::BufferResource& resource,
+	                                          vk::DescriptorBufferInfo& out, uint32_t& buffer_offset) const;
+
 private:
 	[[nodiscard]] bool ReadOnlyDrawBufferRangeSafe(GuestRange range, const DrawRenderState& state,
 	                                               bool sampled_overlaps);
 	struct TextureResolveCache;
 	std::shared_ptr<TextureResolveCache> m_texture_resolve_cache;
+	// (desc-mt) Lo publicado para los *Mt: entradas inmutables de ResolveTexture y decisiones de sampler (descriptors.cpp).
+	struct DescMtState;
+	std::shared_ptr<DescMtState> m_desc_mt_owner;
+	std::atomic<DescMtState*>    m_desc_mt {nullptr};
+	void                         DescMtPublishTexture(uint64_t hash, const ShaderRecompiler::IR::DescriptorValue& value,
+	                                                  const ShaderRecompiler::IR::ImageResource& resource,
+	                                                  const TextureBinding& binding, uint64_t epoch);
+	void DescMtPublishSampler(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t index,
+	                          const ShaderRecompiler::IR::DescriptorValue& value, std::span<const TextureBinding> images,
+	                          bool lod_bias, bool no_force_af);
 
 	bool TryDrawIndexRun(uint64_t submit_id, CommandBuffer& buffer, std::span<const DrawIndexArgs> draws,
 	                     std::span<const uint64_t> argument_addresses);

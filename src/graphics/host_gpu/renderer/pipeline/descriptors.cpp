@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptorsMt.h"
+#include "local/cache-mt.h" // (desc-mt: KYTY_CACHE_MT)
 #include "slow-log.h"
 #include "local/niebla2.h" // (KYTY_NIEBLA_FIX2: [niebla2], solo mide)
 #include "local/niebla-fix.h" // (KYTY_NIEBLA_FIX: sin AF forzado en volumenes / imagenes de la GPU)
@@ -195,6 +197,39 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	    "Kyty.{}.StorageBuffer[slot={} guest=0x{:016x} size=0x{:x} access={} formatted={}]",
 	    ShaderStageResourceName(stage), slot, address, size, access, resource.formatted);
 	return result;
+}
+
+// (desc-mt) NativeStorageBuffer de un V# de solo lectura, sin crear ni sincronizar (ver ResolveStorageBufferMt).
+static bool NativeStorageBufferMt(RenderContext& context, const PreparedBindings::BufferSource& source,
+                                  const ShaderRecompiler::IR::BufferResource& resource,
+                                  vk::DescriptorBufferInfo& out, uint32_t& buffer_offset) {
+	buffer_offset = 0;
+	if (resource.written || resource.atomic) return false;
+	const auto& [address, size, id] = source;
+	auto& cache = context.GetBufferCache();
+	if (address == 0 || size == 0) {
+		out = {cache.GetBuffer(NULL_BUFFER_ID).Handle(), 0, 16};
+		return out.buffer != nullptr;
+	}
+	const auto& graphics  = context.GetGraphics();
+	const auto  alignment = graphics.StorageMinAlignment();
+	const auto  max_range = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+	vk::Buffer  handle;
+	uint64_t    offset = 0;
+	if (size > max_range || !cache.FindStorageBufferMt(address, size, handle, offset)) return false;
+	const auto aligned_offset = offset - offset % alignment;
+	const auto adjustment     = offset - aligned_offset;
+	if (adjustment >= 256 || size > max_range - adjustment) return false;
+	buffer_offset = static_cast<uint32_t>(adjustment);
+	out           = {handle, aligned_offset, size + adjustment};
+	return true;
+}
+
+bool RenderExecutor::ResolveStorageBufferMt(const PreparedBindings::BufferSource&       source,
+                                            const ShaderRecompiler::IR::BufferResource& resource,
+                                            vk::DescriptorBufferInfo& out, uint32_t& buffer_offset) const {
+	if (CacheMt::Mode() == 0) return false;
+	return NativeStorageBufferMt(m_context, source, resource, out, buffer_offset);
 }
 
 static bool IsSupportedSampledColorResource(const ShaderRecompiler::IR::ImageResource& resource) {
@@ -937,6 +972,86 @@ struct RenderExecutor::TextureResolveCache {
 	std::array<Entry, 4096> entries;
 };
 
+// (desc-mt, KYTY_CACHE_MT) Lo que el hilo de render publica para ResolveTextureMt / ResolveSamplerMt. Texturas: una
+// entrada INMUTABLE por hueco (la del TextureResolveCache), cambiada entera con un puntero atomico; las viejas se
+// liberan solo cuando ningun lector esta dentro (m_readers, todo seq_cst: un lector que entro despues del cambio ya no
+// puede ver la vieja). Samplers: decision LOD bias / sin AF forzado por (programa, sampler, S#, imagenes), par
+// secuencial (un escritor, lectores sin cerrojo).
+struct RenderExecutor::DescMtState {
+	struct TexEntry {
+		ShaderRecompiler::IR::DescriptorValue value;
+		ShaderRecompiler::IR::ImageResource   resource;
+		TextureBinding                        binding;
+		uint64_t                              epoch = 0;
+	};
+	std::array<std::atomic<const TexEntry*>, 4096> tex {};
+	std::vector<std::unique_ptr<const TexEntry>>   tex_live; // (solo el hilo de render)
+	std::vector<std::unique_ptr<const TexEntry>>   tex_retired;
+	mutable std::atomic<int64_t>                   readers {0};
+	std::array<CacheMt::SeqPair, 8192>             sampler_decisions; // (clave, decision | 4)
+
+	struct Reader {
+		const DescMtState* s;
+		explicit Reader(const DescMtState* state): s(state) {
+			if (s != nullptr) s->readers.fetch_add(1, std::memory_order_seq_cst);
+		}
+		~Reader() {
+			if (s != nullptr) s->readers.fetch_sub(1, std::memory_order_seq_cst);
+		}
+		Reader(const Reader&)            = delete;
+		Reader& operator=(const Reader&) = delete;
+	};
+};
+
+namespace {
+// (desc-mt) Contadores de la verificacion (KYTY_CACHE_MT=2), por hilo; linea cada 2^16 draws del hilo de render.
+struct DescMtStats {
+	uint64_t draws = 0, full = 0;                 // etapas preparadas / con todas sus T# y S# por acierto
+	uint64_t t = 0, s = 0, v = 0, v_draws = 0, v_full = 0;
+	uint32_t t_max = 0, s_max = 0, v_max = 0;
+	uint64_t t_hit = 0, s_hit = 0, v_hit = 0, layout_checked = 0;
+	uint64_t diffs = 0;
+};
+thread_local DescMtStats t_desc_mt;
+
+void DescMtDiff(const char* what, uint64_t a, uint64_t b) {
+	t_desc_mt.diffs++;
+	CacheMt::t_stats[CacheMt::Descriptors].diffs++;
+	if (CacheMt::g_diffs.fetch_add(1, std::memory_order_relaxed) < 8) {
+		std::printf("[cache-mt] DIFERENCIA (descriptores, %s): sin hilo de render 0x%llx, via normal 0x%llx\n", what,
+		            static_cast<unsigned long long>(a), static_cast<unsigned long long>(b));
+		std::fflush(stdout);
+	}
+}
+
+void DescMtReport() {
+	const auto& d = t_desc_mt;
+	if (d.draws == 0 || (d.draws & ((1u << 16u) - 1u)) != 0) return;
+	const double n = static_cast<double>(d.draws), nv = d.v_draws != 0 ? static_cast<double>(d.v_draws) : 1.0;
+	std::printf("[cache-mt] descriptores: %llu etapas, T# media %.1f max %u (acierto %.1f %%), S# media %.1f max %u "
+	            "(acierto %.1f %%), V# media %.1f max %u (acierto %.1f %%) | etapas T#+S# completas sin hilo de render "
+	            "%.1f %%, V# completos %.1f %% | disposiciones comprobadas %llu | DIFERENCIAS %llu\n",
+	            static_cast<unsigned long long>(d.draws), static_cast<double>(d.t) / n, d.t_max,
+	            d.t != 0 ? 100.0 * static_cast<double>(d.t_hit) / static_cast<double>(d.t) : 100.0,
+	            static_cast<double>(d.s) / n, d.s_max,
+	            d.s != 0 ? 100.0 * static_cast<double>(d.s_hit) / static_cast<double>(d.s) : 100.0,
+	            static_cast<double>(d.v) / nv, d.v_max,
+	            d.v != 0 ? 100.0 * static_cast<double>(d.v_hit) / static_cast<double>(d.v) : 100.0,
+	            100.0 * static_cast<double>(d.full) / n, 100.0 * static_cast<double>(d.v_full) / nv,
+	            static_cast<unsigned long long>(d.layout_checked), static_cast<unsigned long long>(d.diffs));
+	std::fflush(stdout);
+}
+
+uint64_t TextureResolveHash(const ShaderRecompiler::IR::ImageResource&   resource,
+                            const ShaderRecompiler::IR::DescriptorValue& value) {
+	uint64_t hash = resource.source ^ (uint64_t {resource.first_use_pc} << 32u);
+	for (const auto word: value.dwords) {
+		hash = (hash ^ word) * 0x9e3779b97f4a7c15ull;
+	}
+	return hash;
+}
+} // namespace
+
 // (etapa1, KYTY_TEX_ANTICIPADA) Estado del hilo de render: si la resolucion en curso es una anticipada y que imagen se
 // creo antes para cada direccion de textura (para contar si el draw la usa).
 // (etapa1b) Instalacion temprana de los ganchos: la llama el cargador (Loader::DemonsSoulsCopy::Install) al cargar el
@@ -1432,15 +1547,15 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	if (!m_texture_resolve_cache) {
 		m_texture_resolve_cache = std::make_shared<TextureResolveCache>();
 	}
-	uint64_t hash = resource.source ^ (uint64_t {resource.first_use_pc} << 32u);
-	for (const auto word: value.dwords) {
-		hash = (hash ^ word) * 0x9e3779b97f4a7c15ull;
-	}
-	auto&      entry       = m_texture_resolve_cache->entries[(hash ^ (hash >> 32u)) & 4095u];
-	auto&      cache       = m_context.GetTextureCache();
-	const bool key_matches = entry.epoch && entry.value == value && entry.resource == resource;
+	const uint64_t hash        = TextureResolveHash(resource, value);
+	auto&          entry       = m_texture_resolve_cache->entries[(hash ^ (hash >> 32u)) & 4095u];
+	auto&          cache       = m_context.GetTextureCache();
+	const bool     key_matches = entry.epoch && entry.value == value && entry.resource == resource;
+	const uint64_t old_epoch   = entry.epoch;
 	if (key_matches &&
 	    cache.TryReuseSampledImage(entry.binding.image_id, entry.binding.desc, entry.epoch)) {
+		if (CacheMt::Mode() != 0 && entry.epoch != old_epoch) // (desc-mt: la prueba paso a la epoca actual)
+			DescMtPublishTexture(hash, entry.value, entry.resource, entry.binding, entry.epoch);
 		return entry.binding;
 	}
 	auto epoch  = cache.ResolutionEpoch();
@@ -1448,8 +1563,56 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	// Discovery may insert/merge an owner. Publish only after a lookup with stable identity.
 	if (cache.TryReuseSampledImage(result.image_id, result.desc, epoch)) {
 		entry = {value, resource, result, epoch};
+		if (CacheMt::Mode() != 0) DescMtPublishTexture(hash, value, resource, result, epoch);
 	}
 	return result;
+}
+
+// (desc-mt) Hilo de render: publica la entrada (copia inmutable) del hueco de `hash`.
+void RenderExecutor::DescMtPublishTexture(uint64_t hash, const ShaderRecompiler::IR::DescriptorValue& value,
+                                          const ShaderRecompiler::IR::ImageResource& resource,
+                                          const TextureBinding& binding, uint64_t epoch) {
+	auto* state = m_desc_mt.load(std::memory_order_acquire);
+	if (state == nullptr) {
+		m_desc_mt_owner = std::make_shared<DescMtState>();
+		state           = m_desc_mt_owner.get();
+		m_desc_mt.store(state, std::memory_order_seq_cst);
+	}
+	auto  fresh = std::make_unique<const DescMtState::TexEntry>(DescMtState::TexEntry {value, resource, binding, epoch});
+	auto& slot  = state->tex[(hash ^ (hash >> 32u)) & 4095u];
+	const DescMtState::TexEntry* old = slot.exchange(fresh.get(), std::memory_order_seq_cst);
+	state->tex_live.push_back(std::move(fresh));
+	if (old != nullptr) { // (pasa de las vivas a las retiradas)
+		auto it = std::find_if(state->tex_live.begin(), state->tex_live.end(),
+		                       [old](const auto& p) { return p.get() == old; });
+		if (it != state->tex_live.end()) {
+			state->tex_retired.push_back(std::move(*it));
+			*it = std::move(state->tex_live.back());
+			state->tex_live.pop_back();
+		}
+	}
+	// Ningun lector dentro: ninguno puede tener ya una retirada (las quito de los huecos antes de esta lectura).
+	if (state->tex_retired.size() >= 1024 && state->readers.load(std::memory_order_seq_cst) == 0)
+		state->tex_retired.clear();
+}
+
+bool RenderExecutor::ResolveTextureMt(const ShaderRecompiler::IR::ImageResource&   resource,
+                                      const ShaderRecompiler::IR::DescriptorValue& value, TextureBinding& out) const {
+	if (CacheMt::Mode() == 0 || resource.written || resource.atomic || resource.depth_compare ||
+	    resource.resource_class != ShaderRecompiler::IR::ImageResourceClass::Sampled)
+		return false;
+	const auto*               state = m_desc_mt.load(std::memory_order_seq_cst);
+	const DescMtState::Reader reader(state);
+	if (state == nullptr) return false;
+	const uint64_t hash = TextureResolveHash(resource, value);
+	const auto*    e    = state->tex[(hash ^ (hash >> 32u)) & 4095u].load(std::memory_order_seq_cst);
+	if (e == nullptr || !(e->value == value) || !(e->resource == resource)) return false;
+	vk::ImageLayout layout = vk::ImageLayout::eUndefined;
+	if (m_context.GetTextureCache().PeekSampledImageMt(e->binding.image_id, e->binding.desc, e->epoch, layout) != 1)
+		return false;
+	out        = e->binding;
+	out.layout = layout;
+	return true;
 }
 
 TextureBinding RenderExecutor::ResolveTextureUncached(
@@ -1876,11 +2039,8 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 	return {id, nullptr, std::move(desc)};
 }
 
-static vk::Sampler NativeSampler(RenderContext&                       context,
-                                 const ShaderRecompiler::IR::CompiledShaderInfo& program,
-                                 uint32_t index,
-                                 const ShaderRecompiler::IR::DescriptorValue& value, bool lod_bias = false,
-                                 bool no_force_af = false) {
+static ShaderSamplerResource NativeSamplerDescriptor(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                                     uint32_t index, const ShaderRecompiler::IR::DescriptorValue& value) {
 	auto descriptor = DecodeNativeDescriptor<ShaderSamplerResource>(value);
 	if (!program.info.samplers[index].depth_compare) {
 		descriptor.fields[0] &= ~(0x7u << 12u);
@@ -1888,7 +2048,15 @@ static vk::Sampler NativeSampler(RenderContext&                       context,
 	if (program.info.samplers[index].force_point_filtering) {
 		descriptor.SetPointFiltering();
 	}
-	return context.GetSamplerCache().GetSampler(descriptor, lod_bias, no_force_af);
+	return descriptor;
+}
+
+static vk::Sampler NativeSampler(RenderContext&                       context,
+                                 const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                 uint32_t index,
+                                 const ShaderRecompiler::IR::DescriptorValue& value, bool lod_bias = false,
+                                 bool no_force_af = false) {
+	return context.GetSamplerCache().GetSampler(NativeSamplerDescriptor(program, index, value), lod_bias, no_force_af);
 }
 
 // KYTY_NIEBLA_FIX (local/niebla-fix.h): no forced AF on a sampler paired with a 3D/volume, cube, 1D, many-layer or
@@ -1986,6 +2154,70 @@ static bool LodBiasForSampler(TextureCache& cache, const ShaderRecompiler::IR::C
 	return reason == LbBiased;
 }
 
+// (desc-mt) Las decisiones de LodBiasForSampler / NoForcedAfForSampler leen el estado de las imagenes (escritas por la
+// GPU, destino...) en el hilo de render: fuera de el solo se usa la que el hilo de render tomo para la misma clave
+// (programa, sampler, S#, imagenes emparejadas con su tipo, AF y bias en vigor). Sin bias ni AF forzado no dependen de
+// nada (ambas falsas).
+static bool SamplerDecisionTrivial() {
+	const bool af = Kyty::NieblaFix::Mode() != 0 && SamplerCache::ForcedAf() > 0.0f;
+	const bool lb = SamplerCache::TextureLodBias() != 0.0f && !SamplerCache::LodBiasLegacyAll();
+	return !af && !lb;
+}
+
+static uint64_t SamplerDecisionKey(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t index,
+                                   const ShaderRecompiler::IR::DescriptorValue& value,
+                                   std::span<const TextureBinding> images) {
+	uint64_t h = program.shader_hash ^ (uint64_t {index} * 0x9e3779b97f4a7c15ull);
+	auto     mix = [&](uint64_t w) { h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 29u; };
+	for (const auto word: value.dwords) mix(word);
+	for (const auto& pair: program.info.sampled_pairs) {
+		if (pair.sampler != index || pair.image >= images.size()) continue;
+		const auto& b = images[pair.image];
+		mix((uint64_t {b.image_id.index} << 32u) | b.image_id.generation);
+		mix(static_cast<uint64_t>(b.desc.type));
+	}
+	uint32_t bias_bits = 0;
+	const float bias   = SamplerCache::TextureLodBias();
+	std::memcpy(&bias_bits, &bias, sizeof(bias_bits));
+	mix((uint64_t {static_cast<uint32_t>(SamplerCache::ForcedAf())} << 32u) | bias_bits);
+	return h | 1u; // (0 = hueco vacio)
+}
+
+void RenderExecutor::DescMtPublishSampler(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t index,
+                                          const ShaderRecompiler::IR::DescriptorValue& value,
+                                          std::span<const TextureBinding> images, bool lod_bias, bool no_force_af) {
+	if (SamplerDecisionTrivial()) return;
+	auto* state = m_desc_mt.load(std::memory_order_acquire);
+	if (state == nullptr) {
+		m_desc_mt_owner = std::make_shared<DescMtState>();
+		state           = m_desc_mt_owner.get();
+		m_desc_mt.store(state, std::memory_order_seq_cst);
+	}
+	const uint64_t key  = SamplerDecisionKey(program, index, value, images);
+	auto&          slot = state->sampler_decisions[(key ^ (key >> 32u)) & 8191u];
+	slot.Store(key, 4u | (lod_bias ? 1u : 0u) | (no_force_af ? 2u : 0u));
+}
+
+bool RenderExecutor::ResolveSamplerMt(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t index,
+                                      const ShaderRecompiler::IR::DescriptorValue& value,
+                                      std::span<const TextureBinding> images, vk::Sampler& out) const {
+	if (CacheMt::Mode() == 0 || index >= program.info.samplers.size()) return false;
+	bool lod_bias = false, no_force_af = false;
+	if (!SamplerDecisionTrivial()) {
+		const auto* state = m_desc_mt.load(std::memory_order_acquire);
+		if (state == nullptr) return false;
+		const uint64_t key = SamplerDecisionKey(program, index, value, images);
+		uint64_t       k = 0, d = 0;
+		if (!state->sampler_decisions[(key ^ (key >> 32u)) & 8191u].Load(k, d) || k != key || (d & 4u) == 0)
+			return false;
+		lod_bias    = (d & 1u) != 0;
+		no_force_af = (d & 2u) != 0;
+	}
+	out = m_context.GetSamplerCache().FindSamplerMt(NativeSamplerDescriptor(program, index, value), lod_bias,
+	                                                no_force_af);
+	return out != nullptr;
+}
+
 static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
                                              std::span<const uint32_t> data) {
 	EXIT_IF(data.empty());
@@ -2063,8 +2295,23 @@ void RenderExecutor::PrepareBindingsInto(const ShaderStageRuntime& runtime,
 	prepared.shader_data_buffer = vk::DescriptorBufferInfo {};
 	prepared.runtime = &runtime;
 	prepared.images.reserve(program.info.images.size());
+	const bool mt_check = CacheMt::Mode() == 2; // (desc-mt: la via sin hilo de render, comparada con esta)
+	bool       mt_full  = true;
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
-		auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
+		TextureBinding mt_tex;
+		const bool     mt_hit  = mt_check && ResolveTextureMt(program.info.images[i], snapshot.images[i], mt_tex);
+		auto           binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
+		if (mt_check) {
+			mt_full = mt_full && mt_hit;
+			if (mt_hit) {
+				t_desc_mt.t_hit++;
+				if (mt_tex.image_id != binding.image_id)
+					DescMtDiff("T# imagen", mt_tex.image_id.index, binding.image_id.index);
+				else if (mt_tex.image_view != binding.image_view || mt_tex.mip_views != binding.mip_views)
+					DescMtDiff("T# vista", reinterpret_cast<uint64_t>(static_cast<VkImageView>(mt_tex.image_view)),
+					           reinterpret_cast<uint64_t>(static_cast<VkImageView>(binding.image_view)));
+			}
+		}
 		if (Kyty::Niebla2::Mode() != 0 && binding.desc.info.IsVolume()) { // ([niebla2]: the fog's froxel volumes)
 			const auto& gi    = binding.desc.info;
 			auto*       image = binding.image_id ? m_context.GetTextureCache().TryGetImage(binding.image_id) : nullptr;
@@ -2078,10 +2325,35 @@ void RenderExecutor::PrepareBindingsInto(const ShaderStageRuntime& runtime,
 	}
 	prepared.samplers.reserve(program.info.samplers.size());
 	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
-		prepared.samplers.push_back(NativeSampler(m_context, program, i, snapshot.samplers[i],
-		                                          LodBiasForSampler(m_context.GetTextureCache(), program, prepared, i,
-		                                                            snapshot.samplers[i]),
-		                                          NoForcedAfForSampler(m_context.GetTextureCache(), program, prepared, i)));
+		vk::Sampler mt_sampler;
+		const bool  mt_hit = mt_check && ResolveSamplerMt(program, i, snapshot.samplers[i], prepared.images, mt_sampler);
+		const bool  lod_bias = LodBiasForSampler(m_context.GetTextureCache(), program, prepared, i, snapshot.samplers[i]);
+		const bool  no_force_af = NoForcedAfForSampler(m_context.GetTextureCache(), program, prepared, i);
+		prepared.samplers.push_back(NativeSampler(m_context, program, i, snapshot.samplers[i], lod_bias, no_force_af));
+		if (CacheMt::Mode() != 0)
+			DescMtPublishSampler(program, i, snapshot.samplers[i], prepared.images, lod_bias, no_force_af);
+		if (mt_check) {
+			mt_full = mt_full && mt_hit;
+			if (mt_hit) {
+				t_desc_mt.s_hit++;
+				if (mt_sampler != prepared.samplers.back())
+					DescMtDiff("S#", reinterpret_cast<uint64_t>(static_cast<VkSampler>(mt_sampler)),
+					           reinterpret_cast<uint64_t>(static_cast<VkSampler>(prepared.samplers.back())));
+			}
+		}
+	}
+	if (mt_check) {
+		auto&          d  = t_desc_mt;
+		const uint32_t nt = static_cast<uint32_t>(program.info.images.size());
+		const uint32_t ns = static_cast<uint32_t>(program.info.samplers.size());
+		d.draws++;
+		d.t += nt;
+		d.s += ns;
+		d.t_max = std::max(d.t_max, nt);
+		d.s_max = std::max(d.s_max, ns);
+		if (mt_full) d.full++;
+		CacheMt::Note(mt_full, CacheMt::Descriptors);
+		DescMtReport();
 	}
 	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
 	for (const auto reg: program.bindings.user_data_registers) {
@@ -2147,12 +2419,38 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
+	const bool mt_check = CacheMt::Mode() == 2; // (desc-mt)
+	bool       mt_full  = true;
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		uint32_t buffer_offset = 0;
+		uint32_t                 buffer_offset = 0;
+		vk::DescriptorBufferInfo mt_view;
+		uint32_t                 mt_offset = 0;
+		const bool mt_hit = mt_check && ResolveStorageBufferMt(prepared.buffer_sources[i], program.info.buffers[i],
+		                                                       mt_view, mt_offset);
 		prepared.buffers.push_back(NativeStorageBuffer(m_context, prepared.buffer_sources[i],
 		                                               program.info.buffers[i], program.stage, i,
 		                                               buffer_offset));
 		pack_memory_offset(i, buffer_offset);
+		if (mt_check) {
+			mt_full = mt_full && mt_hit;
+			if (mt_hit) {
+				t_desc_mt.v_hit++;
+				const auto& view = prepared.buffers.back();
+				if (mt_view.buffer != view.buffer)
+					DescMtDiff("V# bufer", reinterpret_cast<uint64_t>(static_cast<VkBuffer>(mt_view.buffer)),
+					           reinterpret_cast<uint64_t>(static_cast<VkBuffer>(view.buffer)));
+				else if (mt_view.offset != view.offset || mt_view.range != view.range || mt_offset != buffer_offset)
+					DescMtDiff("V# desplazamiento", mt_view.offset, view.offset);
+			}
+		}
+	}
+	if (mt_check) {
+		auto&          d  = t_desc_mt;
+		const uint32_t nv = static_cast<uint32_t>(program.info.buffers.size());
+		d.v_draws++;
+		d.v += nv;
+		d.v_max = std::max(d.v_max, nv);
+		if (mt_full) d.v_full++;
 	}
 	for (uint32_t i = 0; i < layout.buffer_word_count; i++) {
 		prepared.shader_data[layout.BufferWordDword() + i] =
@@ -2390,6 +2688,94 @@ void RenderExecutor::PrepareBdaBindings(const PreparedBindings& first, const Pre
 #include "vulkan-descriptor-packet.inc"
 #endif
 
+// The descriptor writes of one stage, in the translated pipeline's layout (set 0: one binding per stage and kind, the
+// resources in program.bindings.descriptors order). The vectors are reserved by the caller (pointers into them stay).
+// (desc-mt) Shared by CommitBindings and DescriptorSetBuilderMt: the same layout by construction.
+static void AppendNativeWrites(RenderContext& context, const PreparedBindings& descriptors,
+                               std::vector<vk::DescriptorBufferInfo>& out_buffers,
+                               std::vector<vk::DescriptorImageInfo>& out_images,
+                               std::vector<vk::WriteDescriptorSet>& out_writes, std::vector<uint32_t>& occurrences) {
+	const auto& program = *descriptors.runtime->program;
+
+	occurrences.assign(descriptors.images.size(), 0);
+	for (const auto& binding: program.bindings.descriptors) {
+		vk::WriteDescriptorSet write {};
+		write.dstBinding     = ShaderRecompiler::IR::NativeBinding(program.stage, binding.kind);
+		write.descriptorType = NativeDescriptorType(binding.kind);
+		write.descriptorCount   = NativeDescriptorCount(binding);
+		const auto buffer_start = out_buffers.size();
+		const auto image_start  = out_images.size();
+		if (ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
+		    ShaderRecompiler::IR::ImageResourceClass::None) {
+			for (const auto resource: binding.resources) {
+				out_images.push_back(MakeImageInfo(
+				    descriptors.images.at(resource), occurrences.at(resource)++));
+			}
+		} else {
+			switch (binding.kind) {
+				case BindingKind::Buffers:
+					for (const auto resource: binding.resources) {
+						const auto& view = descriptors.buffers.at(resource);
+						EXIT_IF(view.buffer == nullptr);
+						out_buffers.push_back(view);
+					}
+					break;
+				case BindingKind::LodStats: {
+					const auto* buffer = context.GetBufferCache().GetLodStatsBuffer();
+					out_buffers.emplace_back(buffer->Handle(), 0, buffer->Size());
+					break;
+				}
+				case BindingKind::BdaPagetable:
+				case BindingKind::FaultBuffer: {
+					auto&       cache      = context.GetBufferCache();
+					const auto* bda_buffer = binding.kind == BindingKind::BdaPagetable
+					                             ? cache.GetBdaPageTableBuffer()
+					                             : cache.GetFaultBuffer();
+					out_buffers.emplace_back(bda_buffer->Handle(), 0,
+					                                  bda_buffer->Size());
+					break;
+				}
+				case BindingKind::FlattenedSrt:
+				case BindingKind::ShaderData:
+				case BindingKind::Gds: {
+					const vk::DescriptorBufferInfo* view = &descriptors.gds;
+					if (binding.kind == BindingKind::FlattenedSrt) {
+						view = &descriptors.flattened_srt;
+					} else if (binding.kind == BindingKind::ShaderData) {
+						view = &descriptors.shader_data_buffer;
+					}
+					EXIT_IF(view->buffer == nullptr);
+					out_buffers.push_back(*view);
+					break;
+				}
+				case BindingKind::Samplers:
+					for (const auto resource: binding.resources) {
+						const auto sampler = descriptors.samplers.at(resource);
+						EXIT_IF(sampler == nullptr);
+						out_images.emplace_back(sampler, nullptr,
+						                                 vk::ImageLayout::eUndefined);
+					}
+					break;
+				case BindingKind::Count: EXIT("invalid descriptor binding kind");
+			}
+		}
+		if (out_buffers.size() != buffer_start) {
+			write.pBufferInfo = out_buffers.data() + buffer_start;
+		}
+		if (out_images.size() != image_start) {
+			write.pImageInfo = out_images.data() + image_start;
+		}
+		out_writes.push_back(write);
+	}
+	for (uint32_t i = 0; i < descriptors.images.size(); i++) {
+		const auto expected =
+		    descriptors.images[i].mip_views.empty()
+		        ? 1u
+		        : static_cast<uint32_t>(descriptors.images[i].mip_views.size());
+		EXIT_IF(occurrences[i] != expected);
+	}
+}
+
 void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     vk::PipelineBindPoint              pipeline_bind_point,
                                     const PipelineCache::Pipeline&     pipeline,
@@ -2512,6 +2898,16 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				              vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
 			}
 			binding.layout = image.backing.state.layout;
+			if (CacheMt::Mode() == 2 && !storage) { // (desc-mt: la disposicion que da ResolveTextureMt)
+				TextureBinding mt_tex;
+				if (ResolveTextureMt(program.info.images[i], prepared->runtime->resources.images[i], mt_tex) &&
+				    mt_tex.image_id == binding.image_id) {
+					t_desc_mt.layout_checked++;
+					if (mt_tex.layout != binding.layout)
+						DescMtDiff("T# disposicion", static_cast<uint64_t>(mt_tex.layout),
+						           static_cast<uint64_t>(binding.layout));
+				}
+			}
 		}
 
 	}
@@ -2522,85 +2918,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 
 	for (auto* prepared: prepared_bindings) {
 		const auto& program = *prepared->runtime->program;
-		auto& descriptors = *prepared;
-
-		m_image_occurrences.assign(descriptors.images.size(), 0);
-		for (const auto& binding: program.bindings.descriptors) {
-			vk::WriteDescriptorSet write {};
-			write.dstBinding     = ShaderRecompiler::IR::NativeBinding(program.stage, binding.kind);
-			write.descriptorType = NativeDescriptorType(binding.kind);
-			write.descriptorCount   = NativeDescriptorCount(binding);
-			const auto buffer_start = m_descriptor_buffers.size();
-			const auto image_start  = m_descriptor_images.size();
-			if (ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
-			    ShaderRecompiler::IR::ImageResourceClass::None) {
-				for (const auto resource: binding.resources) {
-					m_descriptor_images.push_back(MakeImageInfo(
-					    descriptors.images.at(resource), m_image_occurrences.at(resource)++));
-				}
-			} else {
-				switch (binding.kind) {
-					case BindingKind::Buffers:
-						for (const auto resource: binding.resources) {
-							const auto& view = descriptors.buffers.at(resource);
-							EXIT_IF(view.buffer == nullptr);
-							m_descriptor_buffers.push_back(view);
-						}
-						break;
-					case BindingKind::LodStats: {
-						const auto* buffer = m_context.GetBufferCache().GetLodStatsBuffer();
-						m_descriptor_buffers.emplace_back(buffer->Handle(), 0, buffer->Size());
-						break;
-					}
-					case BindingKind::BdaPagetable:
-					case BindingKind::FaultBuffer: {
-						auto&       cache      = m_context.GetBufferCache();
-						const auto* bda_buffer = binding.kind == BindingKind::BdaPagetable
-						                             ? cache.GetBdaPageTableBuffer()
-						                             : cache.GetFaultBuffer();
-						m_descriptor_buffers.emplace_back(bda_buffer->Handle(), 0,
-						                                  bda_buffer->Size());
-						break;
-					}
-					case BindingKind::FlattenedSrt:
-					case BindingKind::ShaderData:
-					case BindingKind::Gds: {
-						const vk::DescriptorBufferInfo* view = &descriptors.gds;
-						if (binding.kind == BindingKind::FlattenedSrt) {
-							view = &descriptors.flattened_srt;
-						} else if (binding.kind == BindingKind::ShaderData) {
-							view = &descriptors.shader_data_buffer;
-						}
-						EXIT_IF(view->buffer == nullptr);
-						m_descriptor_buffers.push_back(*view);
-						break;
-					}
-					case BindingKind::Samplers:
-						for (const auto resource: binding.resources) {
-							const auto sampler = descriptors.samplers.at(resource);
-							EXIT_IF(sampler == nullptr);
-							m_descriptor_images.emplace_back(sampler, nullptr,
-							                                 vk::ImageLayout::eUndefined);
-						}
-						break;
-					case BindingKind::Count: EXIT("invalid descriptor binding kind");
-				}
-			}
-			if (m_descriptor_buffers.size() != buffer_start) {
-				write.pBufferInfo = m_descriptor_buffers.data() + buffer_start;
-			}
-			if (m_descriptor_images.size() != image_start) {
-				write.pImageInfo = m_descriptor_images.data() + image_start;
-			}
-			m_descriptor_writes.push_back(write);
-		}
-		for (uint32_t i = 0; i < descriptors.images.size(); i++) {
-			const auto expected =
-			    descriptors.images[i].mip_views.empty()
-			        ? 1u
-			        : static_cast<uint32_t>(descriptors.images[i].mip_views.size());
-			EXIT_IF(m_image_occurrences[i] != expected);
-		}
+		AppendNativeWrites(m_context, *prepared, m_descriptor_buffers, m_descriptor_images, m_descriptor_writes,
+		                   m_image_occurrences);
 
 		const auto shader_data_dwords = program.bindings.ShaderDataDwords();
 		EXIT_IF(prepared->shader_data.size() != shader_data_dwords);
@@ -2633,6 +2952,147 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, 0, 1, &set,
 			                             0, nullptr);
 		}
+	}
+}
+
+// (desc-mt) DescriptorSetBuilderMt: ver descriptorsMt.h.
+namespace {
+constexpr uint32_t   DescMtPoolSets  = 1024;
+constexpr std::array DescMtPoolSizes = {
+    vk::DescriptorPoolSize {vk::DescriptorType::eStorageBuffer, 8192},
+    vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, 8192},
+    vk::DescriptorPoolSize {vk::DescriptorType::eStorageImage, 1024},
+    vk::DescriptorPoolSize {vk::DescriptorType::eSampler, 1024},
+}; // (los mismos que DescriptorHeap)
+} // namespace
+
+DescriptorSetBuilderMt::DescriptorSetBuilderMt(RenderContext& context): m_context(context) {}
+
+DescriptorSetBuilderMt::~DescriptorSetBuilderMt() {
+	auto& device = m_context.GetGraphics().device;
+	if (m_pool) device.destroyDescriptorPool(m_pool, nullptr);
+	for (const auto& [pool, tick]: m_used) device.destroyDescriptorPool(pool, nullptr);
+	for (const auto pool: m_free) device.destroyDescriptorPool(pool, nullptr);
+}
+
+void DescriptorSetBuilderMt::Recycle(uint64_t completed_tick) {
+	auto& device = m_context.GetGraphics().device;
+	while (!m_used.empty() && m_used.front().second <= completed_tick) {
+		EXIT_IF(device.resetDescriptorPool(m_used.front().first, {}) != vk::Result::eSuccess);
+		m_free.push_back(m_used.front().first);
+		m_used.pop_front();
+	}
+}
+
+void DescriptorSetBuilderMt::NewPool() {
+	if (m_pool) m_used.emplace_back(m_pool, m_pool_tick);
+	m_pool_tick = 0;
+	if (!m_free.empty()) {
+		m_pool = m_free.back();
+		m_free.pop_back();
+		return;
+	}
+	vk::DescriptorPoolCreateInfo create {};
+	create.maxSets       = DescMtPoolSets;
+	create.poolSizeCount = static_cast<uint32_t>(DescMtPoolSizes.size());
+	create.pPoolSizes    = DescMtPoolSizes.data();
+	EXIT_IF(m_context.GetGraphics().device.createDescriptorPool(&create, nullptr, &m_pool) != vk::Result::eSuccess);
+}
+
+vk::DescriptorSet DescriptorSetBuilderMt::Allocate(vk::DescriptorSetLayout layout, uint64_t tick) {
+	for (int attempt = 0; attempt < 2; attempt++) {
+		if (!m_pool) NewPool();
+		vk::DescriptorSetAllocateInfo allocate {};
+		allocate.descriptorPool     = m_pool;
+		allocate.descriptorSetCount = 1;
+		allocate.pSetLayouts        = &layout;
+		vk::DescriptorSet set;
+		const auto        result = m_context.GetGraphics().device.allocateDescriptorSets(&allocate, &set);
+		if (result == vk::Result::eSuccess) {
+			m_pool_tick = std::max(m_pool_tick, tick);
+			return set;
+		}
+		EXIT_IF(result != vk::Result::eErrorOutOfPoolMemory && result != vk::Result::eErrorFragmentedPool);
+		NewPool();
+	}
+	return nullptr;
+}
+
+bool DescriptorSetBuilderMt::Build(vk::PipelineBindPoint bind_point, const PipelineCache::Pipeline& pipeline,
+                                   std::span<const PreparedBindings* const> prepared, uint64_t tick, Output& out) {
+	out = Output {};
+	out.push_stages = bind_point == vk::PipelineBindPoint::eGraphics ? vk::ShaderStageFlagBits::eFragment
+	                                                                  : vk::ShaderStageFlags {};
+	size_t descriptor_count = 0, write_count = 0;
+	for (const auto* p: prepared) {
+		if (p == nullptr || p->runtime == nullptr || !*p->runtime) return false;
+		if (p->gds.buffer != nullptr) return false; // (barrera de GDS: hilo de render)
+		const auto& program = *p->runtime->program;
+		for (const auto& image: p->images)
+			if (!image.image_id || image.layout == vk::ImageLayout::eUndefined ||
+			    image.desc.type == TextureCache::BindingType::Storage)
+				return false;
+		for (const auto sampler: p->samplers)
+			if (sampler == nullptr) return false;
+		if (p->buffers.size() != program.info.buffers.size() || p->images.size() != program.info.images.size() ||
+		    p->samplers.size() != program.info.samplers.size())
+			return false;
+		for (const auto& view: p->buffers)
+			if (view.buffer == nullptr) return false;
+		for (const auto& binding: program.bindings.descriptors) { // (lo que AppendNativeWrites exige: aqui, sin EXIT)
+			if (binding.kind == BindingKind::FlattenedSrt && p->flattened_srt.buffer == nullptr) return false;
+			if (binding.kind == BindingKind::ShaderData && p->shader_data_buffer.buffer == nullptr) return false;
+			if (binding.kind == BindingKind::Gds) return false;
+			if (binding.kind == BindingKind::BdaPagetable &&
+			    m_context.GetBufferCache().GetBdaPageTableBuffer() == nullptr)
+				return false;
+		}
+		write_count += program.bindings.descriptors.size();
+		for (const auto& binding: program.bindings.descriptors) descriptor_count += NativeDescriptorCount(binding);
+		out.push_stages |= NativeShaderStage(program.stage);
+	}
+	m_buffers.clear();
+	m_images.clear();
+	m_writes.clear();
+	m_buffers.reserve(descriptor_count);
+	m_images.reserve(descriptor_count);
+	m_writes.reserve(write_count);
+	for (const auto* p: prepared) {
+		const auto& program = *p->runtime->program;
+		AppendNativeWrites(m_context, *p, m_buffers, m_images, m_writes, m_occurrences);
+		EXIT_IF(p->shader_data.size() != program.bindings.ShaderDataDwords());
+		if (program.bindings.UsesPushData()) {
+			std::ranges::copy(p->shader_data, out.push_data.dwords.begin() + program.bindings.push_data_start_dword);
+			out.has_push_data = true;
+		}
+	}
+	if (m_writes.empty()) return true;
+	if (pipeline.descriptor_set_layout == nullptr) return false;
+	if (pipeline.uses_push_descriptors) {
+		out.push   = true;
+		out.writes = m_writes;
+		return true;
+	}
+	out.set = Allocate(pipeline.descriptor_set_layout, tick);
+	if (!out.set) return false;
+	for (auto& write: m_writes) write.dstSet = out.set;
+	// (vkUpdateDescriptorSets: sets distintos desde hilos distintos, el pool de este hilo: sin sincronizacion externa)
+	m_context.GetGraphics().device.updateDescriptorSets(static_cast<uint32_t>(m_writes.size()), m_writes.data(), 0,
+	                                                     nullptr);
+	out.writes = m_writes;
+	return true;
+}
+
+void DescriptorSetBuilderMt::Record(vk::CommandBuffer cb, vk::PipelineBindPoint bind_point,
+                                    const PipelineCache::Pipeline& pipeline, const Output& out) {
+	if (out.has_push_data)
+		cb.pushConstants(pipeline.pipeline_layout, out.push_stages, 0, sizeof(out.push_data),
+		                 out.push_data.dwords.data());
+	if (out.push) {
+		cb.pushDescriptorSetKHR(bind_point, pipeline.pipeline_layout, 0, static_cast<uint32_t>(out.writes.size()),
+		                        out.writes.data());
+	} else if (out.set) {
+		cb.bindDescriptorSets(bind_point, pipeline.pipeline_layout, 0, 1, &out.set, 0, nullptr);
 	}
 }
 

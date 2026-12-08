@@ -139,6 +139,11 @@ public:
 	// (tej-libre) TryReuseSampledImage de un hilo de la sombra sin m_lock (KYTY_TEJ_LIBRE=1): 1 si/0 no, -1 = no se pudo
 	// probar sin cerrojo (el llamador hace el camino normal).
 	[[nodiscard]] int TryReuseSampledImageLibre(ImageId id, const ImageDesc& desc, uint64_t& epoch);
+	// (desc-mt, KYTY_CACHE_MT) TryReuseSampledImage desde cualquier hilo, sin cerrojo y sin tocar nada (ni LRU ni epoca):
+	// 1 = la imagen `id` sigue siendo la de `desc` a la MISMA epoca de resolucion `epoch` (sin recorrer paginas), no es
+	// destino de render ni force_general (su disposicion en el draw es la de lectura: `layout`); 0 = resolver en el hilo
+	// de render. El "tocar" (frame_accessed_last, LRU) lo hace el hilo de render al confirmar (TryReuseSampledImage).
+	[[nodiscard]] int PeekSampledImageMt(ImageId id, const ImageDesc& desc, uint64_t epoch, vk::ImageLayout& layout) const;
 	// (tej-libre) RegistrationsSince(address, size, epoch) contestado con el anillo m_reg_ring a la pagina de los sellos
 	// (ImageEpochTable::kPageBits), sin m_lock. `known` false: el anillo no llega o se reescribia.
 	[[nodiscard]] bool RingRegistrationsSince(uint64_t address, uint64_t size, uint64_t epoch, bool& known) const;

@@ -161,9 +161,9 @@ private:
 inline std::atomic<uint64_t> g_image_extra_epoch {0};
 
 // Que cache cuenta cada linea [cache-mt].
-enum Kind : int { ComputePipelines = 0, GraphicsPipelines = 1, Buffers = 2, Images = 3, KindCount = 4 };
+enum Kind : int { ComputePipelines = 0, GraphicsPipelines = 1, Buffers = 2, Images = 3, Descriptors = 4, KindCount = 5 };
 inline const char* KindName(int k) {
-	static const char* const names[KindCount] = {"pipelines de compute", "pipelines graficos", "buferes", "texturas"};
+	static const char* const names[KindCount] = {"pipelines de compute", "pipelines graficos", "buferes", "texturas", "descriptores"};
 	return names[k];
 }
 

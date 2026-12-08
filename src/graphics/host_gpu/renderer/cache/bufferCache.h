@@ -121,6 +121,10 @@ public:
 	[[nodiscard]] BufferId RegisteredBufferShared(uint64_t vaddr, uint64_t size);
 	// (cache-mt, KYTY_CACHE_MT) FindBuffer's hit from any thread, or the null id: the caller then asks the render thread.
 	[[nodiscard]] BufferId FindBufferMt(uint64_t vaddr, uint64_t size);
+	// (desc-mt) FindBufferMt's registered buffer with its VkBuffer and the range's offset in it, read under the same
+	// shard lock (the buffer cannot be removed meanwhile). False: ask the render thread (ObtainBuffer). The contents are
+	// NOT synchronized here (ObtainBuffer's upload of pages the CPU wrote): see ResolveStorageBufferMt.
+	[[nodiscard]] bool FindStorageBufferMt(uint64_t vaddr, uint64_t size, vk::Buffer& handle, uint64_t& offset);
 	// (cache-mt) Any thread: a guest readback still pending overlaps the range (FindBuffer/FindImage would drain it
 	// first: their hit is then the render thread's). False with KYTY_CACHE_MT=0 (nothing is published).
 	[[nodiscard]] bool ReadbackPendingMt(uint64_t vaddr, uint64_t size) const;
