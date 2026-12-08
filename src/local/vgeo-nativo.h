@@ -42,7 +42,7 @@ namespace VgeoNativo {
 		const char* v = std::getenv("KYTY_NATIVO_VGEO");
 		const int   m = v != nullptr ? std::atoi(v) : 0;
 		std::printf("[nativo-vgeo] KYTY_NATIVO_VGEO=%d (%s)\n", m,
-		            m == 1 ? "via corta" : m == 2 ? "via corta + validacion 1/8 frames por el camino normal" : "apagado");
+		            m == 1 ? "via corta" : m == 3 ? "via corta + memo de evaluacion (tabla sin re-evaluar)" : m == 2 ? "via corta + validacion 1/8 frames por el camino normal" : "apagado");
 		std::fflush(stdout);
 		return m;
 	}();

@@ -35,7 +35,17 @@ namespace ReusoMemo {
 	return m;
 }
 inline int MemoMode() {
-	static const int m = ReadMode("KYTY_MEMO_DISPATCH");
+	// (vgeo3) KYTY_NATIVO_VGEO=3 sin KYTY_MEMO_DISPATCH puesto: el memo de evaluacion encendido (=1) para todos los
+	// dispatches de tabla (los ~1000/f de la ACB #4 de a0ed3e repiten user data y tramos del fotograma anterior).
+	static const int m = [] {
+		const char* vg = std::getenv("KYTY_NATIVO_VGEO");
+		if (std::getenv("KYTY_MEMO_DISPATCH") == nullptr && vg != nullptr && std::atoi(vg) == 3) {
+			std::printf("[vgeo-nativo] KYTY_NATIVO_VGEO=3: memo de evaluacion de dispatch encendido (KYTY_MEMO_DISPATCH=1)\n");
+			std::fflush(stdout);
+			return 1;
+		}
+		return ReadMode("KYTY_MEMO_DISPATCH");
+	}();
 	return m;
 }
 
@@ -78,6 +88,13 @@ inline void Tick() {
 		const double eval_us = d[MEvals] != 0 ? us(d[MCiclosEval]) / static_cast<double>(d[MEvals]) : 0.0;
 		const double val_us  = d[MValidaciones] != 0 ? us(d[MCiclosValidar]) / static_cast<double>(d[MValidaciones]) : 0.0;
 		const double aptos   = static_cast<double>(d[MLlamadas] - d[MNoApto]);
+		if (std::getenv("KYTY_MEMO_DISPATCH") == nullptr) // (vgeo3: la medida pedida)
+			std::printf("[vgeo-nativo] %.1f%% de dispatches de tabla sin re-evaluar (%.0f/s de %.0f/s), ahorro %.3f ms/s del hilo de render\n",
+			            d[MLlamadas] != 0 ? d[MAciertos] * 100.0 / static_cast<double>(d[MLlamadas]) : 0.0, d[MAciertos] / secs,
+			            d[MLlamadas] / secs,
+			            (d[MEvals] != 0 && d[MValidaciones] != 0 && us(d[MCiclosEval]) / d[MEvals] > us(d[MCiclosValidar]) / d[MValidaciones])
+			                ? (us(d[MCiclosEval]) / d[MEvals] - us(d[MCiclosValidar]) / d[MValidaciones]) * d[MAciertos] / secs / 1000.0
+			                : 0.0);
 		std::printf("[reuso-memo] memo dispatch (KYTY_MEMO_DISPATCH=%d) por s: dispatches %.0f, no aptos %.0f | aciertos %.0f "
 		            "(%.1f%% de aptos) | fallos: sin entrada %.0f, user data %.0f, mapa %.0f, contenido %.0f | diferencias (=2) "
 		            "%.0f | evaluar %.3f us, validar %.3f us | ahorro estimado %.1f us/s\n",
