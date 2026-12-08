@@ -3815,6 +3815,28 @@ void PipelineCache::PromoteOptimized() {
 		pipeline->optimized.reset();
 		return true;
 	});
+	m_promoted_pub.store(finished, std::memory_order_release); // (cache-mt)
+}
+
+// (cache-mt) A compute pipeline's lookup without m_mutex: only where the locked lookup's PromoteOptimized would do
+// nothing (no optimized build finished and not promoted), so the result is the locked path's. Null: take the lock.
+PipelineCache::Pipeline* PipelineCache::FindComputeFast(uint64_t id) {
+	if (CacheMt::Mode() == 0) return nullptr;
+	if (m_optimized_builds.load(std::memory_order_acquire) != m_promoted_pub.load(std::memory_order_acquire)) return nullptr;
+	return m_mt_compute.Find(id);
+}
+
+// (cache-mt) The locked lookup (m_mutex held, PromoteOptimized done): indexes a hit for the lookups without m_mutex,
+// and in mode 2 compares it with what the lookup without m_mutex found.
+PipelineCache::Pipeline* PipelineCache::ComputeLockedHit(uint64_t id, Pipeline* fast) {
+	const auto iter  = m_compute_pipelines.find(id);
+	Pipeline*  found = iter != m_compute_pipelines.end() ? iter->second.get() : nullptr;
+	if (CacheMt::Mode() != 0) {
+		if (found != nullptr) m_mt_compute.Insert(id, found);
+		if (CacheMt::Mode() == 2) CacheMt::Check(fast, found);
+		CacheMt::Note(fast != nullptr);
+	}
+	return found;
 }
 
 // A table mode pipeline's compile finished (the table cache saver waits for them to settle).
@@ -6348,13 +6370,13 @@ PipelineCache::CreateComputePipeline(const ShaderComputeInputInfo& input_info,
 
 	EXIT_IF(!compute_program);
 
+	Pipeline* const fast = FindComputeFast(compute_program.id); // (cache-mt)
+	if (fast != nullptr && CacheMt::Mode() == 1) return CacheMt::Note(true), *fast;
+
 	Common::LockGuard lock(m_mutex);
 	PromoteOptimized();
 
-	if (auto iter = m_compute_pipelines.find(compute_program.id);
-	    iter != m_compute_pipelines.end()) {
-		return *iter->second;
-	}
+	if (auto* hit = ComputeLockedHit(compute_program.id, fast)) return *hit;
 
 	if (graphics_debug_dump_enabled()) {
 		ShaderDbgDumpInputInfo(input_info);
@@ -6416,10 +6438,11 @@ std::shared_ptr<const std::atomic<bool>> PipelineCache::TableWaiting() const {
 PipelineCache::Pipeline* PipelineCache::TryCreateComputePipeline(const ShaderComputeInputInfo& input_info,
                                                                  const ShaderProgram&          compute_program) {
 	EXIT_IF(!compute_program);
+	Pipeline* const fast = FindComputeFast(compute_program.id); // (cache-mt)
+	if (fast != nullptr && CacheMt::Mode() == 1) return CacheMt::Note(true), fast;
 	Common::LockGuard lock(m_mutex);
 	PromoteOptimized();
-	if (auto iter = m_compute_pipelines.find(compute_program.id); iter != m_compute_pipelines.end())
-		return iter->second.get();
+	if (auto* hit = ComputeLockedHit(compute_program.id, fast)) return hit;
 	if (auto pending = m_pending_compute_pipelines.find(compute_program.id);
 	    pending != m_pending_compute_pipelines.end()) {
 		if (!pending->second->done.load(std::memory_order_acquire)) {
@@ -6469,12 +6492,14 @@ PipelineCache::Pipeline* PipelineCache::TryCreateComputePipelineAsync(const Shad
 	EXIT_IF(!compute_program);
 	if (compiling != nullptr) *compiling = false;
 	std::shared_ptr<PendingComputePipeline> job;
+	Pipeline* const fast = FindComputeFast(compute_program.id); // (cache-mt)
+	if (fast != nullptr && CacheMt::Mode() == 1) return CacheMt::Note(true), fast;
 	{
 		Common::LockGuard lock(m_mutex);
 		PromoteOptimized();
-		if (auto iter = m_compute_pipelines.find(compute_program.id); iter != m_compute_pipelines.end()) {
+		if (auto* hit = ComputeLockedHit(compute_program.id, fast)) {
 			// (Made meanwhile by CreateComputePipeline: the worker's copy, if any, stays with its job until the end.)
-			return iter->second.get();
+			return hit;
 		}
 		if (auto pending = m_pending_normal_compute_pipelines.find(compute_program.id);
 		    pending != m_pending_normal_compute_pipelines.end()) {

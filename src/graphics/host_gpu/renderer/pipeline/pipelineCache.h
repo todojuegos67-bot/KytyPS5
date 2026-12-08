@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "graphics/shader/shader.h"
+#include "local/cache-mt.h" // (cache-mt: KYTY_CACHE_MT)
 #include "local/tiron1.h" // (tiron1: also where renderDraw.cpp's table-xpr.inc and native-xpr.inc find it)
 
 #include <array>
@@ -453,6 +454,12 @@ private:
 	uint32_t                  m_unoptimized_builds = 0;
 	std::atomic<uint32_t>     m_optimized_builds {0}; // finished by workers
 	uint32_t                  m_promoted_builds = 0;  // of those, seen by PromoteOptimized
+	// (cache-mt) m_promoted_builds as readers without m_mutex see it, and the compute pipelines' index for lookups
+	// without m_mutex (insert-only, written under m_mutex: src/local/cache-mt.h).
+	std::atomic<uint32_t>          m_promoted_pub {0};
+	CacheMt::InsertOnlyIndex<Pipeline> m_mt_compute;
+	[[nodiscard]] Pipeline* FindComputeFast(uint64_t id);
+	Pipeline*               ComputeLockedHit(uint64_t id, Pipeline* fast); // (under m_mutex, after PromoteOptimized)
 	std::atomic<bool>         m_stopping {false};     // optimized builds not started yet are skipped
 	// Table mode pipelines' driver cache (InitializeDriverCache), saved by m_table_cache_saver once their compiles
 	// settle: the jobs queued or running, those done and when the last one finished (steady clock ticks).
