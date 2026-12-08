@@ -1952,6 +1952,27 @@ struct HizObj {
 };
 inline std::mutex& g_hiz_m = *new std::mutex;
 inline auto&       g_hiz   = *new std::unordered_map<uint64_t, HizObj>;
+// (12-08 cull5) Mixto (definido aqui para que lo vea ConsumirPrincipal).
+[[nodiscard]] inline bool MixtoOn() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CULL_NATIVO_MIXTO");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+// (12-08 cull5) Aceptar el resultado conservador cuando la HiZ de la GPU recorta mucho: encendido con el mixto.
+[[nodiscard]] inline bool HizAceptar() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ_ACEPTAR");
+		return MixtoOn() && !(v != nullptr && v[0] == '0');
+	}();
+	return on;
+}
+struct Mixto {
+	std::atomic<uint64_t> dcbs {0}, nativos {0}, gpu {0}, gpu_no_puede {0}, gpu_pagina {0}, gpu_lod {0}, desfase {0};
+	std::atomic<uint64_t> no_por[16] {}, no_otro {0}, hiz_aceptados {0}, hiz_frac_milesimas {0}, hiz_sin_medir {0};
+};
+inline Mixto g_mixto;
 [[nodiscard]] inline float HizMax() noexcept {
 	static const float v = [] {
 		const char* e = std::getenv("KYTY_CULL_NATIVO_HIZ_MAX");
@@ -2524,10 +2545,22 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		const float h = HizObjeto(t[1].Base()); // (paso 2g)
 		// (paso 3f) Vuelve el rechazo SIEMPRE: en 3e (log 20261203-223048) dejarlos pasar con la HiZ de la CPU dio una PISADA
 		// (salidas 0x200c92000/0x200c27180/0x200c94390) y el grupo de hilos de 270 a 710 ms por 5 s.
+		// (12-08 cull5) Con el mixto, la HiZ que recorta mucho (o sin medir) ya no manda el cull a la GPU: un solo cull del
+		// pase en la GPU hace que 0xa1f290 espere la vuelta entera (log 20261208-044623: 326 de 354 DCB por "la HiZ quita
+		// mucho", picos 26-49 ms). Se acepta el resultado conservador (superconjunto: sin la HiZ de la GPU, dibuja de mas,
+		// nunca de menos). KYTY_CULL_NATIVO_HIZ_ACEPTAR=0 vuelve al rechazo.
+		if (HizAceptar() && (h < 0.0f || h > HizMax())) {
+			if (!t_seco) {
+				g_mixto.hiz_aceptados.fetch_add(1, std::memory_order_relaxed);
+				if (h > 0.0f) g_mixto.hiz_frac_milesimas.fetch_add(static_cast<uint64_t>(h * 1000.0f), std::memory_order_relaxed);
+				else g_mixto.hiz_sin_medir.fetch_add(1, std::memory_order_relaxed);
+			}
+		} else {
 		if (h < 0.0f) return no(NHizDesc);
 		// (12-08 cull-rapido) Sin excepcion por la HiZ de la CPU: quita mucho menos que la de la GPU (log 035644-235: SOBRAN con
 		// HiZ 86 % de lo visible en la CPU) y esos trozos de mas los dibuja el render. Nativo solo si la GPU casi no recorta.
 		if (h > HizMax()) return no(NHizMucho);
+		}
 	}
 	// Las salidas: sin bytes de la GPU (si no, la escritura de la CPU chocaria con lo que la GPU posee ahi).
 	for (int k = 0; k < 4; ++k) {
@@ -2873,17 +2906,6 @@ inline void ArrancarVigia() {
 // el todo o nada deja 0 nativos. Aqui: en la primera pasada se evaluan TODOS los culls del DCB; los que pueden y cuyas
 // paginas de salida (4 KiB) no comparte ningun cull que va a la GPU en ese DCB, a nativo; el resto a la GPU como siempre.
 // Las paginas nativas no estan vigiladas por la GPU: su asentado en 0xa1f290 no trae nada ni espera (NotaSaltado).
-[[nodiscard]] inline bool MixtoOn() noexcept {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_CULL_NATIVO_MIXTO");
-		return v != nullptr && v[0] == '1';
-	}();
-	return on;
-}
-struct Mixto {
-	std::atomic<uint64_t> dcbs {0}, nativos {0}, gpu {0}, gpu_no_puede {0}, gpu_pagina {0}, gpu_lod {0}, desfase {0};
-};
-inline Mixto g_mixto;
 // Paginas de 4 KiB de las salidas de un cull (principal: tabla+0x20.., 4 salidas; cascada: tabla+0, 2), gx*4 bytes cada una.
 template <typename Crudo>
 inline void PaginasSalida(uint64_t ta, bool casc, uint32_t gx, Crudo&& crudo, std::vector<uint64_t>& out) {
@@ -2991,7 +3013,8 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	const bool mixto = MixtoOn();
 	thread_local std::vector<uint8_t>  mx_puede;
 	thread_local std::vector<uint64_t> mx_pag_gpu, mx_pag;
-	mx_puede.clear(), mx_pag_gpu.clear();
+	thread_local std::vector<int8_t> mx_mot;
+	mx_puede.clear(), mx_pag_gpu.clear(), mx_mot.clear();
 	size_t mx_i = 0;
 	bool   mixto_dcb = false;
 	std::function<void(const uint32_t*, uint32_t, int)> recorrer = [&](const uint32_t* b, uint32_t n, int prof) {
@@ -3046,7 +3069,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 							todos = false;
 							if (mixto) PaginasSalida(ta, casc, p[0], crudo, mx_pag_gpu);
 						}
-						if (mixto) mx_puede.push_back(puede ? 1 : 0);
+						if (mixto) mx_puede.push_back(puede ? 1 : 0), mx_mot.push_back(static_cast<int8_t>(puede ? -1 : t_seco_motivo));
 					}
 				} else if (lod && ta >= 0x10000 && hacer_nativo && LodUnicoOn() && g_inval_escritura != nullptr && hilos == 64 && p[1] == 1 && p[2] == 1) {
 					// (paso 3v) El LOD lo calcula la CPU aqui (antes de pasar la DCB al render) y lo escribe en el par (s4) y el
@@ -3141,7 +3164,12 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						// paginas de salida la escribe un cull de la GPU de este DCB. Si no, a la GPU (la rama de abajo).
 						const size_t i_mx = mx_i++;
 						if (i_mx >= mx_puede.size()) g_mixto.desfase.fetch_add(1, std::memory_order_relaxed);
-						else if (mx_puede[i_mx] == 0) g_mixto.gpu_no_puede.fetch_add(1, std::memory_order_relaxed);
+						else if (mx_puede[i_mx] == 0) {
+							g_mixto.gpu_no_puede.fetch_add(1, std::memory_order_relaxed);
+							const int mm = i_mx < mx_mot.size() ? mx_mot[i_mx] : -1;
+							if (mm >= 0 && mm < NN) g_mixto.no_por[mm].fetch_add(1, std::memory_order_relaxed);
+							else g_mixto.no_otro.fetch_add(1, std::memory_order_relaxed);
+						}
 						else if (lod_fallo) g_mixto.gpu_lod.fetch_add(1, std::memory_order_relaxed);
 						else {
 							mx_pag.clear();
@@ -3422,6 +3450,16 @@ inline void InformeAb(double fot_total) {
 		            static_cast<unsigned long long>(mnp), static_cast<unsigned long long>(mpg), static_cast<unsigned long long>(ml),
 		            static_cast<unsigned long long>(mde), static_cast<unsigned long long>(sal), static_cast<double>(sal) / f,
 		            static_cast<unsigned long long>(vig));
+		// (12-08 cull5) Por que no podian (motivo de cada cull de la primera pasada) y lo aceptado de la HiZ.
+		std::string des;
+		for (int k = 0; k < NN; ++k)
+			if (const uint64_t c = x(g_mixto.no_por[k]); c != 0) des += std::string(des.empty() ? "" : ", ") + kMotNat[k] + " " + std::to_string(c);
+		if (const uint64_t c = x(g_mixto.no_otro); c != 0) des += std::string(des.empty() ? "" : ", ") + "otro " + std::to_string(c);
+		const uint64_t ha = x(g_mixto.hiz_aceptados), hf = x(g_mixto.hiz_frac_milesimas), hs = x(g_mixto.hiz_sin_medir);
+		std::printf("[cull-mixto] no podian por: %s | HiZ de la GPU aceptada como superconjunto (nativo igual): %llu culls (%.1f/fot; sin medir "
+		            "%llu), trozos de mas dibujados ~%.0f %% de lo visible en esos culls\n",
+		            des.empty() ? "ninguno" : des.c_str(), static_cast<unsigned long long>(ha), static_cast<double>(ha) / f,
+		            static_cast<unsigned long long>(hs), ha > hs ? static_cast<double>(hf) / 10.0 / static_cast<double>(ha - hs) : 0.0);
 	}
 	{
 		std::string lm;
