@@ -71,6 +71,8 @@ struct Dibujo {
 	uint32_t tn[8], sn[4], ta[8], sa[4];
 	uint64_t uvbase;
 	uint32_t uvstride, uvrecords, uvword3;
+	uint32_t ind, isize; // (12-08 sombras-ind) DRAW_INDEX_INDIRECT: IB entero (isize indices), args en args_addr
+	uint64_t args_addr;
 };
 
 // (F2c) Media precision -> float (IEEE 754 binary16).
@@ -178,7 +180,7 @@ std::atomic<uint32_t> g_firma_ok_visto[4] {};          // g_ok_seguidas cuando s
 [[nodiscard]] uint64_t FirmaDe(const Dibujo& d) {
 	uint64_t h = 0xcbf29ce484222325ull;
 	const auto mx = [&](uint64_t x) { h = (h ^ x) * 0x100000001b3ull; h ^= h >> 29u; };
-	mx(d.vs), mx(d.frag), mx(d.index32), mx(d.ras_modo), mx(d.ras_ok), mx(d.snap_mask);
+	mx(d.vs), mx(d.frag), mx(d.index32), mx(d.ras_modo), mx(d.ras_ok), mx(d.snap_mask), mx(d.ind);
 	// (12-08b, log 20261208-043103-978: "firmas aprobadas 1024" = tabla LLENA y "NO sustituidas por firma nueva" 9119 de
 	// 9147 en la cascada 3) snap[4..5] (lista GS) y snap[6] (s10, desplazamiento de instancia) son direcciones de la memoria
 	// POR FOTOGRAMA (anillo): cada fotograma una firma nueva -> nunca aprobada. Solo el estado estable: PGM ES/PS hi/lo.
@@ -261,6 +263,31 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 				            k, n, static_cast<unsigned long long>(g_c[k][CFirmaOk].load()),
 				            static_cast<unsigned long long>(g_c[k][CFirmaNueva].load()));
 			}
+			// (12-08 [sombras-cascadas]) por cascada, en los ultimos 10 s: % de draws hechos por la lista nativa (tramos
+			// sustituidos: el traductor no los toca) sobre todos los draws del ambito, indirectos descritos/grabados, y el hilo de
+			// render por tramo (emulado vs sustituido) -> ms/f ahorrados = (emulado - sustituido) x tramos sustituidos / fotogramas.
+			static uint64_t prev_v[4] {}, prev_s[4] {}, prev_ns_sus[4] {}, prev_n_sus[4] {}, prev_fot = 0;
+			const uint64_t  fot = RnEnvio::g_fot.load(std::memory_order_relaxed);
+			const double    nf  = fot > prev_fot ? double(fot - prev_fot) : 1.0;
+			const auto      w   = [](uint64_t x) { return static_cast<unsigned long long>(x); };
+			std::printf("[sombras-cascadas] nativas (KYTY_SOMBRAS_NATIVAS): fotogramas %.0f | indirectos: descritos %llu (motivos no: sin base/tamano %llu, "
+			            "START_INST no GS_2 %llu, args ilegibles %llu, instancias>1 %llu), anillo de args: copias %llu, %.1f KB, sin sitio %llu\n",
+			            nf, w(RenderNativo::g_ind_why[4].load()), w(RenderNativo::g_ind_why[0].load()), w(RenderNativo::g_ind_why[1].load()),
+			            w(RenderNativo::g_ind_why[2].load()), w(RenderNativo::g_ind_why[3].load()), w(g_args_copias.load()),
+			            double(g_args_bytes.load()) / 1e3, w(g_c[0][CIndSinArgs].load() + g_c[1][CIndSinArgs].load() + g_c[2][CIndSinArgs].load() + g_c[3][CIndSinArgs].load()));
+			for (uint32_t k = 0; k < 4; ++k) {
+				const uint64_t v = g_c[k][CDrawsVistos].load(), sd = g_c[k][CDrawsSus].load();
+				const uint64_t ne = g_n_emu[k].load(), nse = g_ns_emu[k].load(), nsu = g_ns_sus[k].load(), nu = g_n_sus[k].load();
+				const double   me = ne != 0 ? double(nse) / 1e6 / double(ne) : 0.0;
+				const double   mu = nu > prev_n_sus[k] ? double(nsu - prev_ns_sus[k]) / 1e6 / double(nu - prev_n_sus[k]) : 0.0;
+				const double   tf = double(nu - prev_n_sus[k]) / nf;
+				std::printf("[sombras-cascadas] cascada %u: draws %llu, nativos sin traducir %llu = %.1f %% | indirectos en listas %llu, grabados "
+				            "%llu | hilo de render por tramo: emulado %.3f ms, nativo %.3f ms, tramos nativos/f %.2f -> ahorro %.3f ms/f\n",
+				            k, w(v - prev_v[k]), w(sd - prev_s[k]), v > prev_v[k] ? 100.0 * double(sd - prev_s[k]) / double(v - prev_v[k]) : 0.0,
+				            w(g_c[k][CIndDescritos].load()), w(g_c[k][CIndGrabados].load()), me, mu, tf, me > 0.0 && tf > 0.0 ? (me - mu) * tf : 0.0);
+				prev_v[k] = v, prev_s[k] = sd, prev_ns_sus[k] = nsu, prev_n_sus[k] = nu;
+			}
+			prev_fot = fot;
 			std::fflush(stdout);
 		}
 	}
@@ -299,6 +326,7 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	// (12-03, log 20261203-214241-693: cascadas 0/1 con B > A en TODOS los pixeles y "nativo mas cerca" 0: los draws que la
 	// lista no reproduce y van antes -p. ej. el que pone el fondo de la capa- no estaban en A) El punto de inicio va antes
 	// del primer draw que la lista SI dibuja: lo de antes ya esta en la capa que se copia a A.
+	Suma(e.cascada, CDrawsVistos);
 	if (e.corte != nullptr) return; // (despues del corte: todo es del emulador)
 	const bool pos_ok   = PosFormato(r.vword3);
 	if (r.desc == RenderNativo::DOk && r.vstride == 12u && !pos_ok) g_pos_formato_mal.fetch_add(1, std::memory_order_relaxed);
@@ -352,6 +380,8 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	d.snap_mask = r.snap_mask, d.snap_i32 = r.snap_i32, d.cam_src = r.cam_src, d.cam_dst = r.cam_dst;
 	std::memcpy(d.push + 12, r.t3, sizeof(r.t3));
 	d.frag = r.frag;
+	d.ind = r.ind, d.isize = r.isize, d.args_addr = r.args_addr;
+	if (d.ind != 0) Suma(e.cascada, CIndDescritos);
 	if (d.frag != 0) {
 		std::memcpy(d.fp, r.fp, sizeof(d.fp));
 		std::memcpy(d.tn, r.tn, sizeof(d.tn));
@@ -447,6 +477,7 @@ namespace Mallas {
 struct Clave {
 	uint64_t vbase, ibase, uvbase;
 	uint32_t istart, icount, index32, vbytes, uvstride, uvrecords, uvword3;
+	uint32_t ind; // (12-08 sombras-ind: IB entero; vertices desde el 0 -> voff = 0, el vertice base lo ponen los args)
 	bool     operator==(const Clave&) const = default;
 };
 struct Entrada {
@@ -465,7 +496,7 @@ struct Entrada {
 	uint64_t              gpu_va = 0, gpu_bytes = 0, gpu_dst = 0; // (12-07h: malla escrita por la GPU; se escriben antes de estado 4)
 };
 constexpr uint32_t   N = 1u << 15u;
-constexpr uint64_t   Bytes = 64ull << 20u;
+constexpr uint64_t   Bytes = 60ull << 20u; // (12-08: los ultimos 4 MiB del bufer de 64 son el anillo de args indirectos, RnSombras::ArgsOff)
 inline Entrada       g_e[N];
 inline VkBuffer      g_buf = VK_NULL_HANDLE;
 inline VmaAllocation g_mem = nullptr;
@@ -488,7 +519,7 @@ inline std::atomic<uint32_t>   g_m1_muestras {0}; // (no se pueden: 0 otro/taman
 [[nodiscard]] inline uint64_t Hash(const Clave& k) {
 	uint64_t h = 0xcbf29ce484222325ull;
 	const auto m = [&](uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
-	m(k.vbase), m(k.ibase), m(k.uvbase), m(k.istart), m(k.icount), m(k.index32), m(k.uvword3);
+	m(k.vbase), m(k.ibase), m(k.uvbase), m(k.istart), m(k.icount), m(k.index32), m(k.uvword3), m(k.ind);
 	return h;
 }
 
@@ -539,6 +570,7 @@ inline void Hilo() {
 			                             : reinterpret_cast<const uint16_t*>(g_cpu + a_i)[j];
 			lo = std::min(lo, v), hi = std::max(hi, v);
 		}
+		if (k.ind != 0 && lo <= hi) lo = 0; // (indirecto: el draw usa vertexOffset de los args, no -lo)
 		const uint64_t vb  = uint64_t {hi - lo + 1u} * 12u;
 		const uint64_t a_v = (a_i + ib + 15u) & ~15ull;
 		const uint64_t uvb = k.uvbase != 0 ? uint64_t {hi - lo + 1u} * 8u : 0u;
@@ -1091,6 +1123,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		Mallas::Clave k {};
 		k.vbase = dr.vbase, k.ibase = dr.ibase, k.uvbase = dr.frag != 0 ? dr.uvbase : 0, k.istart = dr.istart, k.icount = dr.icount;
 		k.index32 = dr.index32, k.vbytes = dr.vbytes;
+		if (dr.ind != 0) k.istart = 0, k.icount = dr.isize, k.ind = 1; // (12-08 sombras-ind: el IB entero, vertices desde el 0)
 		if (dr.frag != 0) k.uvstride = dr.uvstride, k.uvrecords = dr.uvrecords, k.uvword3 = dr.uvword3;
 		bool                  pedida = false;
 		const Mallas::Entrada* m     = Mallas::Buscar(k, pedida);
@@ -1155,6 +1188,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		}
 		en.vb = en.ib = Mallas::g_buf;
 		en.vo = m->vo, en.io = m->io, en.voff = m->voff, en.first = 0;
+		if (dr.ind != 0) en.first = dr.istart; // (diagnostico; el draw indirecto toma el primer indice de los args)
 		if (dr.frag != 0) en.uvb = Mallas::g_buf, en.uvo = m->uvo;
 		return true;
 	};
@@ -1199,7 +1233,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		uint64_t    vlo = 0, ilo = 0;
 		const uint32_t isz = dr.index32 != 0 ? 4u : 2u;
 		void* vg = MallaNativa::LeerListo(dr.vbase, dr.vbytes, &vlo);
-		void* ig = MallaNativa::LeerListo(dr.ibase, (uint64_t {dr.istart} + dr.icount) * isz, &ilo);
+		void* ig = MallaNativa::LeerListo(dr.ibase, (dr.ind != 0 ? uint64_t {dr.isize} : uint64_t {dr.istart} + dr.icount) * isz, &ilo);
 		// (12-08) LeerListo los deja FIJADOS: la fosa de MALLA-NATIVA no los destruye hasta que el trozo de esta lista se
 		// recicle (lista enviada o descartada y GPU pasada de su marca). Se sueltan entonces, se usen o no.
 		if (vg != nullptr) RnEnvio::AlReciclar(l, &MallaNativa::SoltarCb, vg);
@@ -1221,6 +1255,45 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		enl[k].io    = dr.ibase - ilo;
 		enl[k].first = dr.istart;
 		++listos;
+	}
+	// (12-08 sombras-ind) Los args de los indirectos: rangos contiguos (huecos < 4 KiB) -> un sitio del anillo y una copia
+	// GPU->GPU por rango en el punto de la lista (hilo de render); el sitio de cada draw = sitio del rango + (args - inicio).
+	// En el sitio quedan ya los args leidos de la memoria (copia de la CPU): si el hilo de render no hiciera la copia, el
+	// draw usaria los de la CPU (exactos en el 66 % de tablas de la CPU; los del cull, los del backing).
+	std::vector<MallaGpu> copias_args;
+	std::vector<uint64_t> args_off(e.dibujos.size(), ~0ull);
+	{
+		std::vector<uint32_t> ii;
+		for (size_t k = 0; k < e.dibujos.size(); ++k)
+			if (e.dibujos[k].ind != 0 && enl[k].vb != VK_NULL_HANDLE) ii.push_back(static_cast<uint32_t>(k));
+		std::sort(ii.begin(), ii.end(), [&](uint32_t a, uint32_t b) { return e.dibujos[a].args_addr < e.dibujos[b].args_addr; });
+		uint8_t* const cpu = RnSombras::g_vk.mallas_cpu.load(std::memory_order_acquire);
+		for (size_t a = 0; a < ii.size();) {
+			const uint64_t lo = e.dibujos[ii[a]].args_addr;
+			uint64_t       hi = lo + 20u;
+			size_t         b  = a + 1;
+			while (b < ii.size() && e.dibujos[ii[b]].args_addr <= hi + 4096u && e.dibujos[ii[b]].args_addr + 20u - lo <= (256u << 10u))
+				hi = std::max(hi, e.dibujos[ii[b]].args_addr + 20u), ++b;
+			const uint64_t sitio = cpu != nullptr ? ArgsReservar(hi - lo) : ~0ull;
+			if (sitio != ~0ull) {
+				copias_args.push_back({ArgsEntrada, lo, hi - lo, sitio});
+				g_args_bytes.fetch_add(hi - lo, std::memory_order_relaxed);
+				for (size_t j = a; j < b; ++j) {
+					const Dibujo& dr = e.dibujos[ii[j]];
+					args_off[ii[j]]  = sitio + (dr.args_addr - lo);
+					const uint32_t ar[5] {dr.icount, 1u, dr.istart, 0u, 0u};
+					uint32_t       cpu_args[5];
+					std::memcpy(cpu + args_off[ii[j]], RenderNativo::Lee(dr.args_addr, cpu_args, 20) ? cpu_args : ar, 20);
+				}
+			} else {
+				for (size_t j = a; j < b; ++j) {
+					enl[ii[j]] = {};
+					--listos;
+					Suma(c, CIndSinArgs);
+				}
+			}
+			a = b;
+		}
 	}
 	if (listos == 0) return descartar(sin_tex != 0 ? CSinTextura : CSinMalla);
 	if (listos != e.dibujos.size()) sustituir = false;
@@ -1420,7 +1493,15 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			Suma(c, CRasPorDraw);
 		}
 		D.vkCmdBindIndexBuffer(cb, enl[k].ib, enl[k].io, dr.index32 != 0 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-		D.vkCmdDrawIndexed(cb, dr.icount, 1, enl[k].first, enl[k].voff, 0);
+		if (dr.ind != 0) {
+			// (12-08 sombras-ind) cuenta, instancias (0/1 del cull), primer indice, vertice base y primera instancia: los de la
+			// GPU, copiados al anillo antes de ejecutar la lista. Las filas (empuje) son las de la primera instancia.
+			D.vkCmdDrawIndexedIndirect(cb, Mallas::g_buf != VK_NULL_HANDLE ? Mallas::g_buf : reinterpret_cast<VkBuffer>(g_vk.mallas_buf.load(std::memory_order_acquire)),
+			                           args_off[k], 1, 20);
+			Suma(c, CIndGrabados);
+		} else {
+			D.vkCmdDrawIndexed(cb, dr.icount, 1, enl[k].first, enl[k].voff, 0);
+		}
 		++hechos;
 	}
 	Suma(c, CFrag, con_ps);
@@ -1431,14 +1512,17 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	Suma(c, COmitidos, e.omitidos + (e.dibujos.size() - listos));
 	if (sustituir) {
 		Suma(c, CSustituibles);
+		Suma(c, CDrawsSus, hechos); // (los draws del tramo: la lista los hace, el traductor los salta)
 		const auto dw = static_cast<uint32_t>(cmd_fin - e.inicio);
 		if (!Registrar(e.inicio, c, TSustituir, hechos, tex_usadas)) return descartar(CSinLista);
-		if (MallasGpuRefresco()) RfGuardar(e.inicio, std::move(refresco));
+		refresco.insert(refresco.end(), copias_args.begin(), copias_args.end());
+		if (MallasGpuRefresco() || !refresco.empty()) RfGuardar(e.inicio, std::move(refresco));
 		if (!RnEnvio::AsociarTramo(l, e.inicio, dw)) return Suma(c, CDescartadas);
 		Suma(c, CTramos);
 	} else {
 		if (!Registrar(cmd_fin, c, TFin, hechos, tex_usadas)) return descartar(CSinLista);
-		if (MallasGpuRefresco()) RfGuardar(cmd_fin, std::move(refresco));
+		refresco.insert(refresco.end(), copias_args.begin(), copias_args.end());
+		if (MallasGpuRefresco() || !refresco.empty()) RfGuardar(cmd_fin, std::move(refresco));
 		if (!RnEnvio::AsociarPunto(l, cmd_fin)) return Suma(c, CDescartadas);
 	}
 	Suma(c, CGrabadas);

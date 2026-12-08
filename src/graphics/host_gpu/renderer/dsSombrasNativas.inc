@@ -2136,7 +2136,8 @@ bool RnsInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
 		VkBuffer      mb = VK_NULL_HANDLE;
 		VmaAllocation mm = nullptr;
 		uint8_t*      mc = nullptr;
-		if (DsNatCreateBuffer(g, VkDeviceSize {64} << 20u, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false,
+		if (DsNatCreateBuffer(g, VkDeviceSize {64} << 20u, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+		                                                     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT /* (12-08 sombras-ind: anillo de args) */, false,
 		                      mb, mm, mc)) {
 			RnSombras::g_vk.mallas_buf.store(reinterpret_cast<uint64_t>(mb), std::memory_order_relaxed);
 			RnSombras::g_vk.mallas_cpu.store(mc, std::memory_order_release);
@@ -2458,7 +2459,8 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 	}
 	// (12-07h, MALLAS_GPU=2) Antes de la lista que dibuja (fin en VERIFICAR, tramo en SUSTITUIR): las mallas que la GPU
 	// reescribe cada fotograma, copiadas otra vez desde la cache de buferes (los datos de ESTE fotograma).
-	if (RnSombras::MallasGpuRefresco() && draws != 0 && (tipo == RnSombras::TFin || tipo == RnSombras::TSustituir) && !buffer.IsInvalid() &&
+	// (12-08 sombras-ind) y los args de los DRAW_INDEX_INDIRECT de la lista (entrada ArgsEntrada), al anillo de args.
+	if ((RnSombras::MallasGpuRefresco() || RnSombras::IndOn()) && draws != 0 && (tipo == RnSombras::TFin || tipo == RnSombras::TSustituir) && !buffer.IsInvalid() &&
 	    Role() == 0 && Spec::Current() == nullptr && !FrameCapture::Active()) {
 		const std::vector<RnSombras::MallaGpu> v = RnSombras::RfTomar(packet); // (12-07k: el de ESTA lista)
 		const auto dst = reinterpret_cast<VkBuffer>(RnSombras::g_vk.mallas_buf.load(std::memory_order_acquire));
@@ -2485,13 +2487,14 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 				if (b == nullptr || !b->Handle()) continue;
 				const vk::BufferCopy region {o, m.dst, m.bytes};
 				command.copyBuffer(b->Handle(), vk::Buffer(dst), 1, &region);
-				RnSombras::g_rf_copias.fetch_add(1, std::memory_order_relaxed);
+				if (m.entrada == RnSombras::ArgsEntrada) RnSombras::g_args_copias.fetch_add(1, std::memory_order_relaxed);
+				else RnSombras::g_rf_copias.fetch_add(1, std::memory_order_relaxed);
 			}
 			vk::MemoryBarrier2 despues {};
 			despues.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
 			despues.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
 			despues.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-			despues.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eVertexAttributeRead;
+			despues.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eVertexAttributeRead | vk::AccessFlagBits2::eIndirectCommandRead;
 			dep.pMemoryBarriers   = &despues;
 			command.pipelineBarrier2(dep);
 		}

@@ -287,6 +287,11 @@ struct Rec {
 	uint64_t obj_addr = 0; // (12-07d) de donde se leyo obj (memoria por fotograma del juego): para volver a leerlo al cerrar
 	float    t3[4] {};   // (tabla[3]+0x14: s36..s39)
 	uint32_t vs = 0;     // (F2a) 0: gpu_ds_sombras.vert (obj[12] + t3); 1: gpu_rn_sombras.vert (obj = filas r0, r1, r2)
+	// (12-08 sombras-ind) DRAW_INDEX_INDIRECT de las cascadas (los XPR de 0xad92f0 -> 0x1d0b110 con ranura*20): ind = 1,
+	// args_addr = SET_BASE + desplazamiento (20 bytes: cuenta, instancias, primer indice, vertice base, primera instancia),
+	// isize = INDEX_BUFFER_SIZE (el IB entero se enlaza: el primer indice y la cuenta los pone la GPU al ejecutar).
+	uint32_t ind = 0, isize = 0;
+	uint64_t args_addr = 0;
 	uint32_t s10_asumido = 0; // (1: USER_DATA_GS_2 no estaba en la DCB: indice de instancia 0 asumido)
 	// (F2c, 12-03) El PS que DESCARTA (fundido / tramado de LOD / recorte alfa), recompilado en gpu_rn_sombras_ps.frag con el
 	// VS gpu_rn_sombras_uv.vert: todo lo que el PS lee de sus tablas, resuelto aqui (hilo del juego, Lee).
@@ -862,9 +867,41 @@ inline std::atomic<uint64_t> g_frag[8] {};       // (F2c) draws COMPLETOS con PS
 	return DTablaIlegible;
 }
 
+// (12-08 sombras-ind) KYTY_SOMBRAS_NATIVAS=1 (o KYTY_RN_SOMBRAS_IND=1): los DRAW_INDEX_INDIRECT de las cascadas tambien se
+// describen (dibujados con vkCmdDrawIndexedIndirect y los 20 bytes de argumentos copiados GPU->GPU). Apagado: como antes.
+[[nodiscard]] inline bool SombrasIndOn() {
+	static const bool on = [] {
+		const char* a = std::getenv("KYTY_SOMBRAS_NATIVAS");
+		const char* b = std::getenv("KYTY_RN_SOMBRAS_IND");
+		if (b != nullptr && b[0] == '0') return false;
+		return (a != nullptr && a[0] == '1') || (b != nullptr && b[0] == '1');
+	}();
+	return on;
+}
+// [sombras-ind] motivos de los DRAW_INDEX_INDIRECT no descritos: 0 sin SET_BASE / INDEX_BUFFER_SIZE, 1 START_INST_LOC no es
+// USER_DATA_GS_2, 2 args ilegibles, 3 instancias > 1, 4 descritos
+inline std::atomic<uint64_t> g_ind_why[5] {};
+
 [[nodiscard]] inline Desc Describe(const Cap& c, const uint32_t* packet, uint32_t len, Rec& r) {
 	const Shadow& s = c.s;
-	if (((packet[0] >> 8u) & 0xffu) != P::IT_DRAW_INDEX_OFFSET_2 || len < 5u) return DNoIndexado;
+	const uint32_t op = (packet[0] >> 8u) & 0xffu;
+	// (12-08 sombras-ind) Log 20261208-053425-995 [sombras-xpr-args], 768 muestras de las cascadas 0-3: instancias > 1 en 0,
+	// IB siempre el original (escrito por la CPU, dentro de INDEX_BUFFER_SIZE), s10 = 0 en la DCB y la fila = primera
+	// instancia (la escribe el CP en el SGPR START_INST_LOC = USER_DATA_GS_2: graphicsRun.cpp SetStartInstanceUserSgpr).
+	// 66 % args de la CPU (tablas por pieza), 34 % de la GPU (cull, base 0x26a343000: solo instancias 0/1, primera 0x79c).
+	uint32_t args[5] {};
+	const bool ind = op == P::IT_DRAW_INDEX_INDIRECT && SombrasIndOn() && len >= 4u;
+	if (ind) {
+		if (!s.args_set || !s.isize_set || s.isize == 0) return g_ind_why[0].fetch_add(1, std::memory_order_relaxed), DNoIndexado;
+		if ((packet[3] & 0xffffu) != P::SPI_SHADER_USER_DATA_GS_0 + 2u) return g_ind_why[1].fetch_add(1, std::memory_order_relaxed), DNoIndexado;
+		const uint64_t a = s.args + packet[1];
+		if ((a & 3u) != 0 || !Lee(a, args, sizeof(args))) return g_ind_why[2].fetch_add(1, std::memory_order_relaxed), DNoIndexado;
+		if (args[1] > 1u) return g_ind_why[3].fetch_add(1, std::memory_order_relaxed), DNoIndexado;
+		r.args_addr = a;
+	} else if (op != P::IT_DRAW_INDEX_OFFSET_2 || len < 5u) {
+		return DNoIndexado;
+	}
+	r.ind = ind ? 1u : 0u;
 	if (!s.HasSh(P::SPI_SHADER_PGM_LO_ES) || !s.HasSh(P::SPI_SHADER_PGM_HI_ES)) return DVsOtro;
 	uint64_t  vs_hash = 0;
 	const int vs = IsShadowVs(Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_ES], s.sh[P::SPI_SHADER_PGM_HI_ES]), &vs_hash);
@@ -941,7 +978,10 @@ inline std::atomic<uint64_t> g_frag[8] {};       // (F2c) draws COMPLETOS con PS
 		const uint32_t ostride = (o[1] >> 16u) & 0x3fffu;
 		uint32_t       idx     = 0;
 		r.s10_asumido          = 1;
-		if (s.HasSh(P::SPI_SHADER_USER_DATA_GS_0 + 2u)) {
+		if (ind) { // (la primera instancia de los args: el CP la pone en s10)
+			idx           = args[4] & 0xffffu;
+			r.s10_asumido = 0;
+		} else if (s.HasSh(P::SPI_SHADER_USER_DATA_GS_0 + 2u)) {
 			idx           = s.sh[P::SPI_SHADER_USER_DATA_GS_0 + 2u] & 0xffffu;
 			r.s10_asumido = 0;
 		}
@@ -1038,8 +1078,10 @@ inline std::atomic<uint64_t> g_frag[8] {};       // (F2c) draws COMPLETOS con PS
 	r.vrecords = v[2];
 	r.vword3   = v[3];
 	r.index32  = s.index32 > 0 ? 1u : 0u;
-	r.istart   = packet[2]; // (AgcDcbDrawIndexOffset: [1] tamano max, [2] inicio, [3] cuenta)
-	r.icount   = packet[3];
+	r.istart   = ind ? args[2] : packet[2]; // (AgcDcbDrawIndexOffset: [1] tamano max, [2] inicio, [3] cuenta)
+	r.icount   = ind ? args[0] : packet[3];
+	r.isize    = s.isize_set ? s.isize : 0u;
+	if (ind) g_ind_why[4].fetch_add(1, std::memory_order_relaxed);
 	r.ibase    = s.idx;
 	r.cam_src  = cam;
 	r.cam_dst  = l[1];
@@ -1072,6 +1114,7 @@ inline constexpr uint32_t kSnapRegs[9] {P::SPI_SHADER_PGM_LO_ES, P::SPI_SHADER_P
 	for (uint32_t i = 0; i < 9; ++i)
 		if ((viejo.snap_mask >> i & 1u) != 0) c.s.SetSh(kSnapRegs[i], viejo.snap[i]);
 	c.s.idx = viejo.ibase, c.s.idx_set = true, c.s.index32 = viejo.snap_i32;
+	if (viejo.ind != 0) c.s.args = viejo.args_addr - packet[1], c.s.args_set = true, c.s.isize = viejo.isize, c.s.isize_set = true;
 	if (cam_src != 0) c.s.copy_src[0] = cam_src, c.s.copy_dst[0] = cam_dst, c.s.copy_bytes[0] = 0x720u, c.s.ncopies = 1;
 	nuevo.~Rec();
 	new (&nuevo) Rec {}; // (Rec lleva un atomico: no se asigna)

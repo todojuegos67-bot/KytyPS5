@@ -386,6 +386,37 @@ struct MallaGpu {
 	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_MALLAS_GPU"); return v != nullptr && v[0] == '2'; }();
 	return on;
 }
+// (12-08 sombras-ind) Los DRAW_INDEX_INDIRECT de las cascadas: KYTY_SOMBRAS_NATIVAS=1 (RenderNativo::SombrasIndOn). Sus 20
+// bytes de argumentos se copian GPU->GPU (ObtainBuffer, como el refresco de mallas: por rangos contiguos, uno por tabla)
+// al ANILLO DE ARGS, los ultimos 4 MiB del bufer de mallas (64 MiB, INDIRECT), en el punto de la lista antes de ejecutarla; la
+// lista los dibuja con vkCmdDrawIndexedIndirect (cuenta, primer indice y vertice base de la GPU: el mismo LOD que el
+// juego). El hilo del juego deja ademas en el sitio los args leidos de la memoria (CPU) por si la copia no se hace.
+// Los MallaGpu de args llevan entrada = ArgsEntrada.
+[[nodiscard]] inline bool IndOn() { // (lo mismo que RenderNativo::SombrasIndOn, para el hilo de render)
+	static const bool on = [] {
+		const char* a = std::getenv("KYTY_SOMBRAS_NATIVAS");
+		const char* b = std::getenv("KYTY_RN_SOMBRAS_IND");
+		if (b != nullptr && b[0] == '0') return false;
+		return (a != nullptr && a[0] == '1') || (b != nullptr && b[0] == '1');
+	}();
+	return on;
+}
+constexpr uint32_t ArgsEntrada = 0xFFFFFFFFu;
+constexpr uint64_t ArgsOff = 60ull << 20u, ArgsBytes = 4ull << 20u;
+inline std::atomic<uint64_t> g_args_pos {0};
+inline std::atomic<uint64_t> g_args_copias {0}, g_args_bytes {0};
+// Reserva `bytes` (alineado a 16) en el anillo; devuelve el desplazamiento en el bufer de mallas.
+[[nodiscard]] inline uint64_t ArgsReservar(uint64_t bytes) {
+	bytes = (bytes + 15u) & ~15ull;
+	if (bytes > ArgsBytes / 8u) return ~0ull;
+	uint64_t p = g_args_pos.load(std::memory_order_relaxed);
+	for (;;) {
+		uint64_t ini = p % ArgsBytes;
+		if (ini + bytes > ArgsBytes) ini = 0; // (no cabe al final: vuelta al principio)
+		const uint64_t sig = p - (p % ArgsBytes) + (ini == 0 && p % ArgsBytes != 0 ? ArgsBytes : 0) + ini + bytes;
+		if (g_args_pos.compare_exchange_weak(p, sig, std::memory_order_relaxed)) return ArgsOff + ini;
+	}
+}
 inline std::mutex&            g_rf_mx = *new std::mutex;
 inline std::vector<MallaGpu>* g_rf    = new std::vector<MallaGpu>[4]; // (por cascada: las de la ultima lista grabada)
 inline std::atomic<uint64_t>  g_rf_copias {0};
@@ -448,6 +479,11 @@ enum Cuenta : uint32_t {
 		CNsAntes, CNsMallas, CNsGrabar, // (12-03) grabar al cerrar por partes (ns): hasta el 1er draw, mallas, comandos
 		CFirmaNueva,  // (12-08) listas NO sustituidas: algun draw con estado (VS/PS/rasterizado/indices) nunca comparado bien
 		CFirmaOk,     // (12-08) listas sustituidas con todas las firmas de draw ya aprobadas por una comparacion buena
+		CIndDescritos, // (12-08 sombras-ind) DRAW_INDEX_INDIRECT descritos (van a la lista)
+		CIndGrabados,  // (12-08 sombras-ind) grabados con vkCmdDrawIndexedIndirect
+		CIndSinArgs,   // (12-08 sombras-ind) omitidos: sin sitio en el anillo de args
+		CDrawsVistos,  // (12-08 [sombras-cascadas]) todos los draws del ambito (descritos o no)
+		CDrawsSus,     // (12-08 [sombras-cascadas]) draws dentro de tramos sustituidos (nativos, sin traducir)
 	Cuentas
 };
 inline std::atomic<uint64_t> g_c[4][Cuentas] {};
