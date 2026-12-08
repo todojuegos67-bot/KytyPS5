@@ -1,3 +1,4 @@
+#include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: solo mide)
 #include "local/render-fases.h" // (render-fases, KYTY_RENDER_FASES)
 #include "local/medir-lotes.h" // (medir-lotes, KYTY_MEDIR_LOTES)
 #include "local/cull-nativo.h" // (paso 2, KYTY_CULL_NATIVO_AB: culls nativos escritos antes de la etiqueta)
@@ -536,6 +537,7 @@ void GuestGpu::Submit(std::span<const uint32_t> draw_commands,
 		return;
 	}
 	PerfilJuego::OnSubmit(); // (perfil-juego2, KYTY_PERFIL_JUEGO: el primer envio del fotograma marca su hilo)
+	MedirCull::Envio();      // (medir-cull, KYTY_MEDIR_CULL=1: la parada del render que este envio acaba, por el cull?)
 	RetardoAb::OnceSite(64); // (causa-juego, KYTY_RETARDO=64: el primer envio grafico del fotograma llega tarde; antes del cerrojo)
 	GpuMutexLock lock(m_submission_mutex);
 	Submission   submission;
@@ -2054,6 +2056,7 @@ void GuestGpu::ThreadRun(void* data) {
 				LiveTrace::Event(LiveTrace::RenderIdle, 1, 0);
 				const auto idle = std::chrono::steady_clock::now();
 				LiveControl::NoteRenderIdle(idle.time_since_epoch().count());
+				MedirCull::ParadoIni(1); // (medir-cull: render parado sin trabajo)
 				// (E1) Labels pending: back every 0.2 ms to write them (the game may be waiting on one to send more).
 				RenderFases::Scope rf_idle_(RenderFases::Ocioso); // (render-fases)
 				if (E1Pending()) {
@@ -2065,6 +2068,7 @@ void GuestGpu::ThreadRun(void* data) {
 					gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 				}
 				LiveControl::g_render_idle_ns += (std::chrono::steady_clock::now() - idle).count();
+				MedirCull::ParadoFin(); // (medir-cull)
 				LiveTrace::Event(LiveTrace::RenderIdle, 0, 0);
 			}
 			if (gpu->m_stopping && gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_acb_processing) {
@@ -2117,6 +2121,7 @@ void GuestGpu::ThreadRun(void* data) {
 					LiveTrace::Event(LiveTrace::RenderIdle, 1, 1);
 					const auto idle = std::chrono::steady_clock::now();
 					LiveControl::NoteRenderIdle(idle.time_since_epoch().count());
+					MedirCull::ParadoIni(2); // (medir-cull: render parado con la DCB de delante bloqueada)
 					if (par) {
 						// (par1) Asleep until a label write of the ACB thread (ParWake), a submission, or 100 us.
 						const bool waits = !gpu->m_queues[0].empty();
@@ -2137,6 +2142,7 @@ void GuestGpu::ThreadRun(void* data) {
 						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
 					}
 					LiveControl::g_render_idle_ns += (std::chrono::steady_clock::now() - idle).count();
+					MedirCull::ParadoFin(); // (medir-cull)
 					LiveTrace::Event(LiveTrace::RenderIdle, 0, 1);
 					for (auto& queue: gpu->m_queues) {
 						if (!queue.empty()) {
@@ -2382,6 +2388,13 @@ void GuestGpu::AcbThreadRun(GuestGpu* gpu, void* stream) {
 	g_gpu_thread                   = false;
 }
 
+// (medir-cull, KYTY_MEDIR_CULL=1) Una marca de tiempo de GPU en el buffer abierto del planificador (solo el hilo que traduce
+// sin grabadora de especulacion; como cola1).
+static void MedirCullMarca(CommandScheduler& scheduler, MedirCull::Marca marca) {
+	if (CommandScheduler::ThreadRecorder() != nullptr || !scheduler.Active()) return;
+	MedirCull::GpuMarca(static_cast<VkCommandBuffer>(scheduler.Current().Handle()), marca);
+}
+
 bool GuestGpu::Process(Submission& submission) {
 	BdaDirtyRegions::Publish();
 	if (submission.type == SubmissionType::FrameBoundary) {
@@ -2547,6 +2560,19 @@ bool GuestGpu::Process(Submission& submission) {
 	if (cola1_cull && first_slice && submission.cola1_gpu < 0 && !serie1_lane &&
 	    CommandScheduler::ThreadRecorder() == nullptr && m_renderer.GetCommandScheduler().Active())
 		submission.cola1_gpu = Cola1::GpuBegin(static_cast<VkCommandBuffer>(m_renderer.GetCommandScheduler().Current().Handle()));
+	// (medir-cull, KYTY_MEDIR_CULL=1) Cull del XPR de la cola 0: TOP + BOTTOM al empezar (la GPU llega / lo de delante acabado);
+	// la primera DCB de la cola 0 tras un cull: TOP (inicio del trabajo siguiente). Solo mide.
+	if (MedirCull::On() && first_slice && submission.queue_id == 0 && submission.type == SubmissionType::Graphics &&
+	    submission.constant_commands.empty() && !serie1_lane) {
+		submission.medir_cull = Serie1::Classify(submission.commands) == Serie1::Cull ? 1 : 2;
+		auto& scheduler = m_renderer.GetCommandScheduler();
+		if (submission.medir_cull == 1) {
+			MedirCullMarca(scheduler, MedirCull::MCullTop);
+			MedirCullMarca(scheduler, MedirCull::MCullIni);
+		} else if (MedirCull::SigPendiente()) {
+			MedirCullMarca(scheduler, MedirCull::MSigTop);
+		}
+	}
 
 	switch (submission.type) {
 		case SubmissionType::Graphics: {
@@ -2691,6 +2717,11 @@ bool GuestGpu::Process(Submission& submission) {
 					else
 						Cola1::GpuAbandon(submission.cola1_gpu);
 					submission.cola1_gpu = -(submission.cola1_gpu + 2); // (hecho: indice codificado para CullDone)
+				}
+				// (medir-cull) Fin del cull en la GPU (BOTTOM), antes de su envio.
+				if (complete && submission.medir_cull == 1) {
+					MedirCullMarca(m_renderer.GetCommandScheduler(), MedirCull::MCullFin);
+					submission.medir_cull = 3;
 				}
 				// (A slice stopped at a wait goes to the GPU at once: what it waits for may need it.)
 				// (serie1: the culling's lane-1 buffer at once too: the game reads its bits next.)
@@ -6436,6 +6467,7 @@ void CommandProcessor::Flip() {
 	LiveTrace::Event(LiveTrace::FlipSubmit, request);
 	Sync::WriteAtEndOfPipeOnlyFlip(m_submit_id, command, m_flip.handle, m_flip.index,
 	                               m_flip.flip_mode, m_flip.flip_arg, request);
+	if (MedirCull::On() && !m_state_only) MedirCullMarca(GetScheduler(), MedirCull::MFinPost); // (medir-cull: fin del post/DLSS/UI)
 	GetScheduler().Flush();
 }
 
@@ -6461,6 +6493,7 @@ void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 	Sync::WriteAtEndOfPipeWithFlip32(m_submit_id, command, static_cast<uint32_t*>(dst_gpu_addr),
 	                                 value, m_flip.handle, m_flip.index, m_flip.flip_mode,
 	                                 m_flip.flip_arg, request);
+	if (MedirCull::On() && !m_state_only) MedirCullMarca(GetScheduler(), MedirCull::MFinPost); // (medir-cull: fin del post/DLSS/UI)
 	GetScheduler().Flush();
 }
 
@@ -6491,6 +6524,7 @@ void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache
 	Sync::WriteAtEndOfPipeWithInterruptWriteBackFlip32(
 	    m_submit_id, command, static_cast<uint32_t*>(dst_gpu_addr), value, m_flip.handle,
 	    m_flip.index, m_flip.flip_mode, m_flip.flip_arg, request, m_interrupt_event_id);
+	if (MedirCull::On() && !m_state_only) MedirCullMarca(GetScheduler(), MedirCull::MFinPost); // (medir-cull: fin del post/DLSS/UI)
 	GetScheduler().Flush();
 }
 
@@ -6510,6 +6544,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	LiveTrace::Event(LiveTrace::FlipSubmit, request_id, 1);
 	HudAnchor::NoteFlip();
 	m_renderer.GetVideoOut().PrepareFlip(request_id, CurrentBuffer());
+	if (MedirCull::On() && !m_state_only) MedirCullMarca(GetScheduler(), MedirCull::MFinPost); // (medir-cull: fin del post/DLSS/UI)
 	GetScheduler().Flush();
 	m_renderer.GetVideoOut().CompleteFlip(request_id);
 }

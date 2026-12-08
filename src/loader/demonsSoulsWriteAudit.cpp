@@ -49,6 +49,7 @@
 #include "local/cadena.h" // (paso-largo)
 #include "local/serie1.h"    // (serie1: KYTY_SERIE1)
 #include "local/cull-bits.h" // (cull-bits: KYTY_CULL_BITS / _AB, its [cull-bits] line)
+#include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: solo mide)
 #include "local/raiz.h"      // (raiz12: KYTY_RAIZ_SETTLE)
 #include "local/frame-nativo.h" // (FRAME-NATIVO) KYTY_FRAME_NATIVO
 #include "local/nativo-cubierto.h" // (VIGILANCIA-DOBLE) KYTY_SIN_VIGILANCIA_DOBLE
@@ -2134,6 +2135,7 @@ bool ReadChunkWords(uint64_t at, uint64_t* out, uint64_t words, uint32_t* flags)
 // them, KYTY_RAIZ_SETTLE's mode 1 whatever that variable says (local/parpadeo6.h). Returns Memory::RaizSettle* flags.
 uint32_t SettleChunkBitsFix(uint64_t bits_at, uint64_t mask2_at, uint64_t bytes, uint64_t* us_out) {
 	const Cadena::Espera cadena_bits(Cadena::KBits, reinterpret_cast<const void*>(uintptr_t {0x900a1f290ull})); // (paso-largo)
+	const MedirCull::Asentado medir_cull; // (medir-cull, KYTY_MEDIR_CULL=1: entrada/salida del asentado; apagado: un bool)
 	const auto start  = std::chrono::steady_clock::now();
 	CullBits::SettleBegin(); // (cull-bits)
 	// (paso 2b, KYTY_CULL_NATIVO_AB) Bits que escribio la CPU (cull nativo) en paginas sin vigilar y sin bytes de la GPU

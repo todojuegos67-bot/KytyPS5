@@ -81,6 +81,7 @@ inline const VkAllocationCallbacks* VkCallbacks() { return nullptr; }
 #include <vector>
 #include <vulkan/vk_platform.h>
 #include "local/tiron7.h" // (tiron7)
+#include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: VK_KHR/EXT_calibrated_timestamps)
 #include "local/tej-coser-sonda.h" // (tej-coser: maintenance7 con KYTY_TEJ=3)
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2: its imports need VK_EXT_external_memory_host)
 
@@ -173,6 +174,36 @@ static void AddTiron7Extension(const std::vector<vk::ExtensionProperties>& avail
 	Tiron7::g_extension.store(has, std::memory_order_relaxed);
 	std::printf("[tiron7] KYTY_TIRON7=1: VK_EXT_external_memory_host %s (texturas grandes leidas por la GPU desde la memoria del "
 	            "juego, sin copia ni espera en el hilo de render)\n", has ? "activada" : "NO disponible: como antes");
+	std::fflush(stdout);
+}
+
+// (medir-cull) SOLO con KYTY_MEDIR_CULL=1: VK_KHR_calibrated_timestamps (o la EXT) si el dispositivo da el dominio DEVICE, para
+// pasar las marcas de tiempo de la GPU al reloj de la CPU (local/medir-cull.h). Sin la variable no se pide nada.
+static void AddMedirCullExtension(vk::PhysicalDevice physical_device, const std::vector<vk::ExtensionProperties>& available,
+                                  std::vector<const char*>& extensions) {
+	if (!MedirCull::On()) return;
+	const bool khr = HasExtension(available, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+	const bool ext = !khr && HasExtension(available, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+	bool       device_domain = false;
+	if (khr || ext) {
+		const auto& d     = VULKAN_HPP_DEFAULT_DISPATCHER;
+		const auto  query = d.vkGetPhysicalDeviceCalibrateableTimeDomainsKHR != nullptr
+		                        ? d.vkGetPhysicalDeviceCalibrateableTimeDomainsKHR
+		                        : reinterpret_cast<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR>(
+		                              d.vkGetPhysicalDeviceCalibrateableTimeDomainsEXT);
+		uint32_t n = 0;
+		if (query != nullptr && query(static_cast<VkPhysicalDevice>(physical_device), &n, nullptr) == VK_SUCCESS && n != 0) {
+			std::vector<VkTimeDomainKHR> domains(n);
+			if (query(static_cast<VkPhysicalDevice>(physical_device), &n, domains.data()) == VK_SUCCESS)
+				for (uint32_t i = 0; i < n; ++i) device_domain |= domains[i] == VK_TIME_DOMAIN_DEVICE_KHR;
+		}
+	}
+	const char* name = khr ? VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME : VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+	if (device_domain && !HasExtension(extensions, name)) extensions.push_back(name);
+	MedirCull::g_ext_cal.store(device_domain ? (khr ? 1 : 2) : 0, std::memory_order_relaxed);
+	std::printf("[medir-cull] %s\n", device_domain ? (khr ? "VK_KHR_calibrated_timestamps activada (dominio DEVICE)"
+	                                                       : "VK_EXT_calibrated_timestamps activada (dominio DEVICE)")
+	                                               : "sin calibrated_timestamps con dominio DEVICE: calibracion por consulta");
 	std::fflush(stdout);
 }
 
@@ -1939,6 +1970,7 @@ void WindowContext::CreateVulkan() {
 		AddPipelineBinaryExtensions(available_extensions, device_extensions);
 		AddCopyMemoryIndirectExtension(available_extensions, device_extensions);
 		AddTiron7Extension(available_extensions, device_extensions); // (tiron7)
+		AddMedirCullExtension(graphic_ctx.physical_device, available_extensions, device_extensions); // (medir-cull)
 		AddTejCoserExtension(graphic_ctx.physical_device, available_extensions, device_extensions); // (tej-coser)
 		(void)PixelInterlockExtension(graphic_ctx.physical_device, available_extensions, device_extensions, graphic_ctx, true); // (up1118)
 		// KYTY_HWRT=1: acceleration structures and ray queries (local/hwrt-scene.h; nothing asked for without it).
@@ -2142,6 +2174,7 @@ bool CreateHeadlessGraphicContext(GraphicContext& graphic_ctx) {
 		AddPipelineBinaryExtensions(available_extensions, device_extensions);
 		AddCopyMemoryIndirectExtension(available_extensions, device_extensions);
 		AddTiron7Extension(available_extensions, device_extensions); // (tiron7)
+		AddMedirCullExtension(graphic_ctx.physical_device, available_extensions, device_extensions); // (medir-cull)
 		AddTejCoserExtension(graphic_ctx.physical_device, available_extensions, device_extensions); // (tej-coser)
 		(void)PixelInterlockExtension(graphic_ctx.physical_device, available_extensions, device_extensions, graphic_ctx, false); // (up1118)
 		// KYTY_HWRT=1: acceleration structures and ray queries (local/hwrt-scene.h; nothing asked for without it).

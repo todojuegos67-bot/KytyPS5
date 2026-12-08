@@ -98,6 +98,7 @@ private:
 		uint8_t                   cola1_kind        = 0;     // (cola1, KYTY_COLA1) Serie1::Kind (first slice)
 		uint16_t                  cola1_waits       = 0;     // (cola1) WAIT_REG_MEM of a culling's DCB
 		int                       cola1_gpu         = -1;    // (cola1) its GPU stamps' entry
+		uint8_t                   medir_cull        = 0;     // (medir-cull) 0 sin clasificar, 1 cull con marca de inicio, 2 otra, 3 cull acabado
 		// KYTY_SPECULATE=4: the chunk committed next; whether the one it is in is translated the normal way, up to where
 		// the next begins (none: to the end).
 		uint32_t                    spec_chunk  = 0;

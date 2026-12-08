@@ -1,4 +1,5 @@
 #include "local/cadena.h"
+#include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: solo mide)
 #include "libs/agc.h"
 
 #include "common/assert.h"
@@ -1591,6 +1592,7 @@ int KYTY_SYSV_ABI AgcSuspendPoint() {
 	EXIT_IF(g_renderer == nullptr);
 	RetardoAb::OnceSite(65);      // (causa-juego, KYTY_RETARDO=65: fin del fotograma del juego)
 	PerfilJuego::FrameThread();   // (perfil-juego, KYTY_PERFIL_JUEGO: el hilo que llama ahora)
+	MedirCull::FinJuego();        // (medir-cull, KYTY_MEDIR_CULL=1: el hilo que cierra el fotograma del juego)
 	Cadena::Suspend(true);        // (cadena 2, KYTY_CADENA)
 	F0Measure::GameSuspend(true); // (f0: the game's frame ends; what follows is its wait for the emulator)
 	Juego3::GameSuspend(true);    // (juego3, KYTY_JUEGO3: the game thread's frame and its time off the CPU)

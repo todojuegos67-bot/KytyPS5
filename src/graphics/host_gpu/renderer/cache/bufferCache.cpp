@@ -27,6 +27,7 @@
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
 #include "local/tirones-gpu.h" // (tirones-gpu)
 #include "local/cull-bits.h" // (cull-bits: KYTY_CULL_BITS / _AB)
+#include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: solo mide)
 #include "local/cull-flush.h" // (cull-flush: KYTY_CULL_FLUSH)
 #include "local/mask-flush.h" // (mask-flush: KYTY_MASK_FLUSH)
 #include "local/trad2.h" // (trad2: KYTY_TRAD2)
@@ -4101,7 +4102,10 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		if (request) {
 			// (cull-bits) The copy's wait and its path, for the [cull-bits] line (the settle of the XPR bits collects them).
 			const auto cb0 = CullBits::Measuring() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-			CopyGuestReadback(request);
+			{
+				const MedirCull::EsperaGpu medir_cull; // (medir-cull: la espera a la GPU de un asentado 0xa1f290; apagado: un bool)
+				CopyGuestReadback(request);
+			}
 			if (MaskFlush::t_mask) // (mask-flush: the bit mask's path, for the [mask-flush] line)
 				MaskFlush::t_path = request->early ? 3u : request->queue_value == 0 ? 1u : 2u;
 			if (CullBits::Measuring() && CullFlush::On())
