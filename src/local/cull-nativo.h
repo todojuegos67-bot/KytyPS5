@@ -2863,6 +2863,41 @@ inline void ArrancarVigia() {
 	static std::once_flag una;
 	std::call_once(una, [] { std::thread(Vigia).detach(); });
 }
+// (12-08 mixto) KYTY_CULL_NATIVO_MIXTO=1 (APAGADO por defecto; se lee una vez): por objeto, no todo o nada por DCB.
+// Por que existia el todo o nada (paso 3h, log 20261203-230331): la etiqueta del XPR (WRITE_DATA, AntesDeEtiqueta) es UNA
+// por pase; 0xab6080 la espera (0x8351b0) y luego 0xa1f290 lee los bits de cada objeto (fila param_2[0xb] + obj*0x2d0) con
+// su asentado: el primer objeto del pase con bytes de la GPU espera la vuelta de la GPU y los demas ya la tienen, asi que
+// saltar el 57 % de los asentados bajo la espera solo un 2 %. Ademas, una salida nativa y otra de la GPU en la MISMA pagina
+// harian que la lectura de vuelta de esa pagina trajera bytes viejos de la GPU encima de los de la CPU.
+// Log 20261208-041344-592 (b0f19f8): con la HiZ de la GPU decidiendo, TODOS los DCB tienen alguno a la GPU (14735/5 s) y
+// el todo o nada deja 0 nativos. Aqui: en la primera pasada se evaluan TODOS los culls del DCB; los que pueden y cuyas
+// paginas de salida (4 KiB) no comparte ningun cull que va a la GPU en ese DCB, a nativo; el resto a la GPU como siempre.
+// Las paginas nativas no estan vigiladas por la GPU: su asentado en 0xa1f290 no trae nada ni espera (NotaSaltado).
+[[nodiscard]] inline bool MixtoOn() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CULL_NATIVO_MIXTO");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+struct Mixto {
+	std::atomic<uint64_t> dcbs {0}, nativos {0}, gpu {0}, gpu_no_puede {0}, gpu_pagina {0}, gpu_lod {0}, desfase {0};
+};
+inline Mixto g_mixto;
+// Paginas de 4 KiB de las salidas de un cull (principal: tabla+0x20.., 4 salidas; cascada: tabla+0, 2), gx*4 bytes cada una.
+template <typename Crudo>
+inline void PaginasSalida(uint64_t ta, bool casc, uint32_t gx, Crudo&& crudo, std::vector<uint64_t>& out) {
+	std::array<Vs, 6> tt {};
+	if (ta < 0x10000 || gx == 0 || !crudo(ta, tt.data(), casc ? 32u : 96u)) {
+		out.push_back(~0ull); // (sin leer la tabla: comodin, choca con todo)
+		return;
+	}
+	for (int k = casc ? 0 : 2; k < (casc ? 2 : 6); ++k) {
+		const uint64_t a = tt[k].Base();
+		if (a < 0x10000) continue;
+		for (uint64_t pg = a >> 12u; pg <= (a + uint64_t {gx} * 4u - 1u) >> 12u; ++pg) out.push_back(pg);
+	}
+}
 // (paso 3h) DCB con culls: 100 % nativos frente a alguno en la GPU, y por que (el primero que no pudo, por MotNat).
 struct Lote {
 	std::atomic<uint64_t> limpios {0}, sucios {0}, rotos_2a {0}, ns_seco {0}, motivo[16] {}, verif_n {0}, verificados {0};
@@ -2952,6 +2987,13 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	thread_local std::vector<std::pair<uint64_t, uint64_t>> reclamos;
 	reclamos.clear();
 	int  motivo_dcb = -1;
+	// (12-08 mixto) Decision por cull de la primera pasada (en orden) y paginas de salida de los que van a la GPU.
+	const bool mixto = MixtoOn();
+	thread_local std::vector<uint8_t>  mx_puede;
+	thread_local std::vector<uint64_t> mx_pag_gpu, mx_pag;
+	mx_puede.clear(), mx_pag_gpu.clear();
+	size_t mx_i = 0;
+	bool   mixto_dcb = false;
 	std::function<void(const uint32_t*, uint32_t, int)> recorrer = [&](const uint32_t* b, uint32_t n, int prof) {
 		for (uint32_t i = 0; i < n;) {
 			const uint32_t h = b[i];
@@ -2991,7 +3033,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 				const bool lod = EnLista(g_dirs_lod, pgm), cull = EsCull(pgm), casc = EsCasc(pgm);
 				const uint64_t ta = (ud[12] | (uint64_t {ud[13]} << 32u)) & 0xFFFFFFFFFFFFull;
 				if (fase_seco) {
-					if ((cull || casc) && ta >= 0x10000 && todos) {
+					if ((cull || casc) && ta >= 0x10000 && (todos || mixto)) {
 						hay           = true;
 						t_seco        = true;
 						t_seco_motivo = -1;
@@ -3000,9 +3042,11 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
 						t_seco = false;
 						if (!puede) {
-							todos      = false;
-							motivo_dcb = t_seco_motivo;
+							if (todos) motivo_dcb = t_seco_motivo;
+							todos = false;
+							if (mixto) PaginasSalida(ta, casc, p[0], crudo, mx_pag_gpu);
 						}
+						if (mixto) mx_puede.push_back(puede ? 1 : 0);
 					}
 				} else if (lod && ta >= 0x10000 && hacer_nativo && LodUnicoOn() && g_inval_escritura != nullptr && hilos == 64 && p[1] == 1 && p[2] == 1) {
 					// (paso 3v) El LOD lo calcula la CPU aqui (antes de pasar la DCB al render) y lo escribe en el par (s4) y el
@@ -3091,7 +3135,51 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					g_env.ns_trad_k[3].fetch_add(static_cast<uint64_t>(AhoraNs() - ta1), std::memory_order_relaxed);
 					g_env.ns_trad.fetch_add(static_cast<uint64_t>(AhoraNs() - ta0), std::memory_order_relaxed);
 					MarcarVisto(ta);
-					if ((cull || casc) && hacer_nativo && (!todos || dcb_verif)) { // (paso 3h) el DCB entero a la GPU
+					bool mx_nat = false;
+					if ((cull || casc) && mixto_dcb) {
+						// (12-08 mixto) Nativo solo si la primera pasada pudo, ningun LOD de este DCB fallo y ninguna de sus
+						// paginas de salida la escribe un cull de la GPU de este DCB. Si no, a la GPU (la rama de abajo).
+						const size_t i_mx = mx_i++;
+						if (i_mx >= mx_puede.size()) g_mixto.desfase.fetch_add(1, std::memory_order_relaxed);
+						else if (mx_puede[i_mx] == 0) g_mixto.gpu_no_puede.fetch_add(1, std::memory_order_relaxed);
+						else if (lod_fallo) g_mixto.gpu_lod.fetch_add(1, std::memory_order_relaxed);
+						else {
+							mx_pag.clear();
+							PaginasSalida(ta, casc, p[0], crudo, mx_pag);
+							bool choca = false;
+							for (const uint64_t pg: mx_pag) {
+								for (const uint64_t pq: mx_pag_gpu)
+									if (pg == pq || pq == ~0ull || pg == ~0ull) {
+										choca = true;
+										break;
+									}
+								if (choca) break;
+							}
+							if (choca) g_mixto.gpu_pagina.fetch_add(1, std::memory_order_relaxed);
+							else mx_nat = true;
+						}
+					}
+					if ((cull || casc) && mixto_dcb && mx_nat) {
+						const int64_t tc0 = AhoraNs();
+						const bool hecho = casc ? ConsumirCascada(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio)
+						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
+						g_env.ns_cons.fetch_add(static_cast<uint64_t>(AhoraNs() - tc0), std::memory_order_relaxed);
+						if (hecho) {
+							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0);
+							g_env.reclamados.fetch_add(1, std::memory_order_relaxed);
+							g_mixto.nativos.fetch_add(1, std::memory_order_relaxed);
+						} else {
+							g_lote.rotos_2a.fetch_add(1, std::memory_order_relaxed);
+							g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
+							g_mixto.gpu.fetch_add(1, std::memory_order_relaxed);
+							PaginasSalida(ta, casc, p[0], crudo, mx_pag_gpu); // (los siguientes de este DCB no comparten pagina con el)
+							for (int k = 0; k < t_n_salidas; ++k) {
+								InvalidarPaginas(t_salidas[k], uint64_t {p[0]} * 4u);
+								NotaSalGpu(t_salidas[k], uint64_t {p[0]} * 4u, casc);
+							}
+						}
+					} else if ((cull || casc) && hacer_nativo && (!todos || dcb_verif)) { // (paso 3h) el DCB entero a la GPU
+						if (mixto_dcb) g_mixto.gpu.fetch_add(1, std::memory_order_relaxed);
 						g_nat.rech[dcb_verif ? NVerif : NLote].fetch_add(1, std::memory_order_relaxed);
 						if (casc) g_nat.casc_gpu.fetch_add(1, std::memory_order_relaxed);
 						g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
@@ -3157,6 +3245,12 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 		g_lote.verificados.fetch_add(1, std::memory_order_relaxed);
 	}
 	usar_lote = hacer_nativo && hay && todos && !dcb_verif;
+	// (12-08 mixto) DCB con alguno a la GPU: por objeto (lo de la primera pasada se descarta; la segunda encola lo nativo).
+	mixto_dcb = mixto && hacer_nativo && hay && !todos && !dcb_verif;
+	if (mixto_dcb) {
+		t_lote.clear();
+		g_mixto.dcbs.fetch_add(1, std::memory_order_relaxed);
+	}
 	g_fase_envio.store(5, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed); // (vigia)
 	recorrer(dcb, dw, 0);
 	g_fase_envio.store(6, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed);
@@ -3317,6 +3411,18 @@ inline void InformeAb(double fot_total) {
 	               esc = x(g_nat.escritos), escl = x(g_nat.escritos_lentos), fe = x(g_nat.fallo_escritura), tt = x(g_nat.tibios_tarde),
 	               apl = x(g_nat.aplazadas), fet = x(g_nat.fallo_etiqueta), ens2 = x(g_nat.etiq_ns), sal = x(g_nat.asent_nativo_saltado),
 	               vig = x(g_nat.asent_nativo_vigilado);
+	if (MixtoOn()) {
+		const uint64_t md = x(g_mixto.dcbs), mn = x(g_mixto.nativos), mg = x(g_mixto.gpu), mnp = x(g_mixto.gpu_no_puede),
+		               mpg = x(g_mixto.gpu_pagina), ml = x(g_mixto.gpu_lod), mde = x(g_mixto.desfase);
+		const double f = fot_total > 0 ? fot_total : 1.0;
+		std::printf("[cull-mixto] 5 s: DCB mixtos %llu | culls por fotograma: nativos %.1f, a la GPU %.1f (no podian %llu, pagina "
+		            "compartida con uno de la GPU %llu, LOD fallido %llu, desfase %llu) | esperas evitadas (asentados 0xa1f290 sin "
+		            "lectura de vuelta) %llu (%.1f/fot), con pagina vigilada %llu\n",
+		            static_cast<unsigned long long>(md), static_cast<double>(mn) / f, static_cast<double>(mg) / f,
+		            static_cast<unsigned long long>(mnp), static_cast<unsigned long long>(mpg), static_cast<unsigned long long>(ml),
+		            static_cast<unsigned long long>(mde), static_cast<unsigned long long>(sal), static_cast<double>(sal) / f,
+		            static_cast<unsigned long long>(vig));
+	}
 	{
 		std::string lm;
 		for (int i = 0; i <= NN; ++i)
