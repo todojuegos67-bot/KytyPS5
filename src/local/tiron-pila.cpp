@@ -46,9 +46,9 @@ constexpr size_t   Words       = 12;   // pc y hasta 11 llamadores (SampleThread
 constexpr uint32_t MaxDetalle  = 60;   // tirones con detalle por partida
 // (tiron-reparto) Antes los 20 detalles se gastaban en los primeros segundos de la llegada al mapa (log 20261208-105551-217:
 // los 20 en 8 s) y los tirones de juego normal (40-80 ms, al moverse) nunca se muestreaban. Ahora: como mucho
-// MaxPorMinuto detalles por ventana de 60 s, y los fotogramas de >= MsCarga (pantallas de carga) no gastan detalle.
-constexpr uint32_t MaxPorMinuto = 4;
-constexpr double   MsCarga      = 250.0;
+// MaxPorMinuto detalles por ventana de 60 s, los de llegada a un mundo tambien.
+constexpr uint32_t MaxPorMinuto = 12;
+constexpr double   MsCarga      = 1e9; // (el usuario: los tirones que importan son justo al llegar a un mundo: se muestrean todos)
 constexpr uint32_t MaxVueltas  = 2000; // muestreo de un mismo fotograma: hasta ~2 s (pantallas de carga)
 constexpr uint64_t EbootSize   = 0x4000000ull;
 constexpr uint64_t EbootDefecto = 0x900000000ull; // (01.007.000, si el cargador no dio la base)
