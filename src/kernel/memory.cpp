@@ -39,6 +39,7 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/demonsSoulsMemMap.h" // (ram2: PageAllocatorFree for the "[ram]" line)
+#include "loader/demonsSoulsWriteAudit.h" // (volver-mundo: RegistrySizes)
 #include "loader/demonsSoulsTextureProbe.h"
 #include "native-resource-state.h"
 #include "speculation-state.h"
@@ -1353,6 +1354,12 @@ public:
 		}
 	}
 
+	// (volver-mundo) The ranges kept (the line at each world change).
+	size_t Count() {
+		Common::LockGuard lock(m_mutex);
+		return m_ranges.size();
+	}
+
 	// (11-13) Committed guest bytes by access: [0] CPU only, [1] GPU only, [2] both.
 	void SumByAccess(uint64_t out[3]) {
 		Common::LockGuard lock(m_mutex);
@@ -1763,6 +1770,13 @@ public:
 		return m_physical;
 	}
 	[[nodiscard]] const std::map<uint64_t, AllocatedBlock>& GetMappings() const { return m_mappings; }
+	// (volver-mundo) Sizes only: mappings, allocated blocks, free ranges.
+	void Sizes(size_t* mappings, size_t* blocks, size_t* free_ranges) {
+		Common::LockGuard lock(m_mutex);
+		*mappings    = m_mappings.size();
+		*blocks      = m_physical.size();
+		*free_ranges = m_free.size();
+	}
 	// (The periodic RAM flush, ram-guard.h: the free ranges as backing offsets, and whether a range is all free.)
 	void FreeRanges(std::vector<std::pair<uint64_t, uint64_t>>* out) {
 		Common::LockGuard lock(m_mutex);
@@ -1952,6 +1966,52 @@ static std::atomic<uint64_t>              g_memory_pool_committed = 0;
 static void                               MemoryPoolSubtractCommitted(uint64_t len);
 // Keep host mappings, physical blocks, placeholders, and virtual ranges in step.
 static std::recursive_mutex g_memory_operation_mutex;
+
+// (volver-mundo, 12-08) One line at each world change (agc.cpp CullNativoReiniciarMundo) with the sizes of every
+// structure the guest's maps, unmaps, protections, faults and copies go through: log 20261208-111729-334, the stutter
+// came back after Boletaria -> Nexus -> Boletaria (the game cuts its memory finer at each load: anything kept per
+// mapping, range or granule that only grows makes the next world slower). Compared line to line, a size that keeps
+// growing across loads is the next suspect. O(1) per structure (the registry's granule count: one scan of 2 MiB).
+void ReportWorldStructures(const char* why) {
+	const auto t0     = std::chrono::steady_clock::now();
+	static int loads  = 0;
+	const int  load   = ++loads;
+	size_t     ranges = g_virtual_ranges != nullptr ? g_virtual_ranges->Count() : 0;
+	size_t     dmaps = 0, dblocks = 0, dfree = 0, flex = 0;
+	if (g_physical_memory != nullptr) g_physical_memory->Sizes(&dmaps, &dblocks, &dfree);
+	if (g_flexible_memory != nullptr) {
+		g_flexible_memory->GetMutex().Lock();
+		flex = g_flexible_memory->GetBlocks().size();
+		g_flexible_memory->GetMutex().Unlock();
+	}
+	size_t free_list = 0, mapped = 0, maps = 0, views = 0, parked = 0, coverage = 0;
+	if (g_guest_address_space != nullptr) g_guest_address_space->Sizes(&free_list, &mapped, &maps, &views, &parked, &coverage);
+	uint64_t kept = 0, shadows = 0, chunks = 0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	kept = g_pending_count.load(std::memory_order_relaxed);
+	{
+		std::shared_lock lock(g_shadow_mutex);
+		shadows = g_shadow.size();
+	}
+	{
+		std::shared_lock lock(Guardian::g_map_mutex);
+		chunks = Guardian::g_chunks.size();
+	}
+#endif
+	uint64_t   reg_ranges = 0, reg_granules = 0, reg_cleared = 0, reg_sweep_us = 0;
+	const bool reg = ::Loader::DemonsSoulsWriteAudit::RegistrySizes(&reg_ranges, &reg_granules, &reg_cleared, &reg_sweep_us);
+	const auto us  = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+	const auto u   = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+	std::printf("[volver-mundo] carga %d (%s): rangos del kernel %llu | memoria directa: mapeos %llu, bloques %llu, huecos libres %llu | "
+	            "flexible: bloques %llu | espacio de direcciones: huecos libres %llu, regiones %llu | vistas: mapeos %llu, vistas %llu, "
+	            "aparcados %llu, cobertura %llu | raiz: paginas guardadas %llu, sombras %llu | guardian: trozos de 2 MiB %llu | "
+	            "registro write-audit: %s%llu rangos, granulos de 64 KiB con 'quiza' %llu, limpiados al borrar %llu (en total), "
+	            "barrido de caducados mas largo %llu us | medido en %lld us\n",
+	            load, why != nullptr ? why : "?", u(ranges), u(dmaps), u(dblocks), u(dfree), u(flex), u(free_list), u(mapped), u(maps),
+	            u(views), u(parked), u(coverage), u(kept), u(shadows), u(chunks), reg ? "" : "(sin registro) ", u(reg_ranges),
+	            u(reg_granules), u(reg_cleared), u(reg_sweep_us), static_cast<long long>(us));
+	std::fflush(stdout);
+}
 
 // The base address the PS5 kernel hands out for hint-less user mappings. Guest code can
 // assume mappings it did not place explicitly are at or above this (Sony's libc rejects a

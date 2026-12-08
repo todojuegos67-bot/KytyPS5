@@ -4607,6 +4607,8 @@ int KYTY_SYSV_ABI AgcDriverUnknownU9ueyEhSkF4() {
 // (12-08 recarga) Cambio de mundo / recarga de partida: el estado del cull nativo se vacia (CullNativo::ReiniciarMundo).
 // Global y sin cabeceras pesadas: lo llaman demonsSoulsWarp.cpp (cp11_gameLoad / loadLevel) y el Boss Rush.
 void CullNativoReiniciarMundo(const char* por) {
+	// (volver-mundo) Los tamanos de lo que va por mapeo/rango/granulo, al dejar el mundo anterior (crece si algo se acumula).
+	Libs::LibKernel::Memory::ReportWorldStructures(por);
 	CullNativo::ReiniciarMundo(por);
 	// (sombras17) y la cache de mallas / tabla de texturas de las sombras nativas (claves por direccion del mundo anterior;
 	// llenas tras dos cargas: log 20261208-093731-159). Solo pide: el vaciado lo hace el hilo rn-mallas sin carreras con la GPU.

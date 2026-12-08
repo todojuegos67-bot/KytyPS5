@@ -233,5 +233,10 @@ void NoteUploadCopied(uint64_t guest, const uint8_t* bytes, uint64_t size) noexc
 void NoteKeptPages(uint64_t total) noexcept;
 void   NoteDrained(uint64_t dirty_pages, uint64_t reverted_pages, bool everything) noexcept;
 
+// (volver-mundo, 12-08) The registry's sizes for the line at each world change: ranges, 64 KiB granules MayContain says
+// "maybe" for, granules cleared by erases so far, and the longest SweepStale (exclusive lock, every 5 s) in microseconds
+// since the last call. False: no registry.
+bool RegistrySizes(uint64_t* ranges, uint64_t* granules, uint64_t* cleared, uint64_t* sweep_max_us) noexcept;
+
 } // namespace DemonsSoulsWriteAudit
 } // namespace Loader

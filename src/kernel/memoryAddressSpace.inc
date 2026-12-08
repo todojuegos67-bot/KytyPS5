@@ -2584,6 +2584,19 @@ public:
 
 	[[nodiscard]] bool IsNative() const { return m_native; }
 
+	// (volver-mundo, 12-08) The sizes of the per-mapping structures, for the line at each world change (O(1) each).
+	void Sizes(size_t* maps, size_t* views, size_t* parked, size_t* coverage) {
+		auto lock = MapReadLock(); // (reentrant on a thread that holds it already: cuelgue-041344)
+		*maps     = m_maps.size();
+		*coverage = m_coverage.size();
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		*views  = m_views.size();
+		*parked = m_parked.size();
+#else
+		*views = *parked = 0;
+#endif
+	}
+
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_size; }
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	bool   m_on_demand = false;
@@ -4838,6 +4851,15 @@ public:
 	[[nodiscard]] uint64_t GetBackingBase() const { return m_backing->GetBackingBase(); }
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_backing->GetBackingSize(); }
 	[[nodiscard]] bool     IsNative() const { return m_backing->IsNative(); }
+	// (volver-mundo) The address space's own lists and its backing's, sizes only.
+	void Sizes(size_t* free_list, size_t* mapped, size_t* maps, size_t* views, size_t* parked, size_t* coverage) {
+		{
+			std::shared_lock lock(m_mutex);
+			*free_list = m_free.size();
+			*mapped    = m_mapped.size();
+		}
+		m_backing->Sizes(maps, views, parked, coverage);
+	}
 
 	// (KYTY_NATIVE_MEMORY) The 4 KiB pages of [vaddr, vaddr + size) written since their last reset, appended to `pages`
 	// in order, over the guest mappings there (direct and flexible); `reset`: cleared at once, 64 MiB per call. False:

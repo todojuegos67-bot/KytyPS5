@@ -515,6 +515,7 @@ std::atomic<uint64_t> g_faults[FaultKinds][ClassCount] {};
 
 // ---- The registry and the frame ranges --------------------------------------------------------------------------
 std::atomic<Reg::Registry*> g_registry {nullptr};
+std::atomic<uint64_t>       g_sweep_max_us {0}; // (volver-mundo: the longest SweepStale since RegistrySizes)
 
 // The per-frame arenas: sorted, disjoint [begin, end) pairs, two buffers and the one to read. Written by the audit's
 // thread only (every 500 ms, from DemonsSoulsMemMap's snapshot: the rings, the Default TaggedArenas' blocks, the small
@@ -3544,7 +3545,13 @@ void Thread() {
 			// (policy1) Per-use ranges nothing announced for 8 s: taken out (their memory may be anything now).
 			if (auto* const registry = g_registry.load(std::memory_order_relaxed); registry != nullptr) {
 				try {
+					const auto sweep_t0 = std::chrono::steady_clock::now();
 					if (const size_t swept = registry->SweepStale(64); swept != 0) Count(CStaleSwept, swept);
+					const auto sweep_us = static_cast<uint64_t>(
+					    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - sweep_t0).count());
+					uint64_t seen = g_sweep_max_us.load(std::memory_order_relaxed);
+					while (sweep_us > seen && !g_sweep_max_us.compare_exchange_weak(seen, sweep_us, std::memory_order_relaxed)) {
+					}
 				} catch (...) {
 				}
 			}
@@ -4344,6 +4351,16 @@ void NoteDrained(uint64_t dirty_pages, uint64_t reverted_pages, bool everything)
 	Count(PDirtyPages, dirty_pages);
 	Count(PRevertedPagesHook, reverted_pages);
 	if (everything) Count(PEverything);
+}
+
+bool RegistrySizes(uint64_t* ranges, uint64_t* granules, uint64_t* cleared, uint64_t* sweep_max_us) noexcept {
+	auto* const registry = g_registry.load(std::memory_order_acquire);
+	if (registry == nullptr) return false;
+	*ranges       = registry->Size();
+	*granules     = registry->GranulesSet();
+	*cleared      = registry->GranulesCleared();
+	*sweep_max_us = g_sweep_max_us.exchange(0, std::memory_order_relaxed);
+	return true;
 }
 
 void NoteSweptRun(uint64_t vaddr, uint64_t size) noexcept {
