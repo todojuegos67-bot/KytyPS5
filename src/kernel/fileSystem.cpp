@@ -22,6 +22,7 @@
 #include "local/pvp-bots.h"  // (pvp-bots1) KYTY_PVP_BOTS=1
 #include "local/niebla-multi.h" // (niebla1) the host-only light fogs, passable online with the F3 summons
 #include "local/iconos-botones.h" // (iconos-xbox) los iconos de botones del juego al estilo Xbox
+#include "local/mando-xbox.h"     // (mando-xbox) el dibujo del mando de Ajustes > Controles al estilo Xbox
 #include "local/menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1: the port's rows in the game's Options
 #include "local/golpes.h"    // (golpes) KYTY_TECHO=1
 #include "local/soft-release.h"
@@ -772,6 +773,12 @@ static void RandomizeMsbRead(const std::filesystem::path& name, int64_t offset, 
 
 // (niebla1) A script file read (local/niebla-multi.h): only online with KYTY_INVOCAR=1, the edits in memory.
 static void NieblaRead(const std::filesystem::path& name, int64_t offset, void* buf, uint32_t got) {
+	if (got != 0 && MandoXbox::Wants(name.native())) { // (mando-xbox) the controller drawing in the UI atlas
+		const auto d = reinterpret_cast<uint64_t>(buf);
+		Memory::InvalidateMemoryForWrite(d, got);
+		MandoXbox::Apply(static_cast<uint64_t>(offset), buf, got);
+		Memory::FinishHostOverwrite(d, got, true);
+	}
 	if (PvpBots::On() && got != 0) { // (pvp-bots2) the 1-1 script: Miralda always there (local/pvp-bots.h)
 		const auto t = Common::PathToString(name);
 		if (PvpBots::IsMapScript(t)) {

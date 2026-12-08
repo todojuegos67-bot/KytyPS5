@@ -10502,7 +10502,8 @@ bool Draw(float width, float height, float unit) {
 //     u32 page} (40 bytes); key = FNV-1a 32 of the UPPER-CASE texture name (checked: "TEX_INVICON_PLACEHOLDER",
 //     "TEX_INVICON_PURESTONE", "TEX_INVICON_WP_A_99999_REPAIRALL" ... all found). Corners may be listed rotated: the
 //     rectangle is their min / max.
-//   <game>/ui/textures/_ps5/_ps5/global_pages.ctxr: 77-byte header, then 5 pages of 4096 x 4096 RGBA8 (premultiplied),
+//   <game>/ui/textures/_ps5/_ps5/global_pages.ctxr: 65-byte header (mando-xbox: it was read as 77, a 3-pixel shift
+//     inside every tile, the pictures with a grid; the other 12 bytes are the "RTXT" trailer at the END), then 5 pages of 4096 x 4096 RGBA8 (premultiplied),
 //     64 KiB "standard" tiles of 128 x 128 (the emulator's gpu_tiler_standard64 for 4-byte elements); only the tiles an
 //     icon touches are read (by offset), never the 320 MiB.
 //   Names: "Tex_InvIcon_<asset>" (the eboot's format at 0x245bf62, built by 0xbceb0). Weapons and shields: the asset is
@@ -10583,7 +10584,7 @@ bool ReadSrc(std::ifstream& in, const Rect& r, std::map<uint64_t, std::string>& 
 			auto           it   = tiles.find(tile);
 			if (it == tiles.end()) {
 				std::string t(65536, '\0');
-				in.seekg(static_cast<std::streamoff>(77 + static_cast<uint64_t>(r.page) * kPage * kPage * 4 + ((gy / 128) * (kPage / 128) + gx / 128) * 65536ull));
+				in.seekg(static_cast<std::streamoff>(65 + static_cast<uint64_t>(r.page) * kPage * kPage * 4 + ((gy / 128) * (kPage / 128) + gx / 128) * 65536ull));
 				in.read(t.data(), 65536);
 				if (!in) return false;
 				it = tiles.emplace(tile, std::move(t)).first;
@@ -10762,7 +10763,7 @@ void Build() {
 	const auto cache = std::filesystem::u8path(g_rt.exe_dir) / "_TempData" / "tienda-iconos.bin";
 	// (trucos18) The cache key starts with the mapping's version: a new port build with another mapping rebuilds it by
 	// itself (the id=name list below also changes it whenever a name changes).
-	constexpr const char* kIconMapVersion = "iconmap-3";
+	constexpr const char* kIconMapVersion = "iconmap-4"; // (mando-xbox: 65-byte header, the old cache had the grid)
 	std::string key  = std::string(kIconMapVersion) + "|" + std::to_string(ctxr_size) + "|" + std::to_string(atlas.size());
 	for (const auto& [id, n]: want) key += "|" + std::to_string(id) + "=" + n;
 	g.pixels.assign(static_cast<size_t>(kSide) * kHeight * 4, 0);

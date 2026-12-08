@@ -21,6 +21,7 @@
 #include "niebla-multi.h" // (niebla2) the host-only light fogs: the game reads its scripts through AMPR
 #include "menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
 #include "iconos-botones.h" // (iconos-xbox) KYTY_BUTTON_ICONS: los iconos de botones al estilo Xbox
+#include "mando-xbox.h"     // (mando-xbox) el dibujo del mando de Ajustes > Controles al estilo Xbox
 #include "scene-tags.h"
 #include "subida-carga.h" // (subida-carga, KYTY_SUBIDA_CARGA)
 #include "shader-gate.h"
@@ -2359,6 +2360,13 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
 			std::memcpy(reinterpret_cast<void*>(destination), copy.data(), static_cast<size_t>(n));
 			LibKernel::Memory::FinishHostOverwrite(destination, n, prepared);
 		}
+	}
+	// (mando-xbox) The UI atlas (ui/textures/_ps5/_ps5/global_pages.ctxr): the controller drawing in Xbox style.
+	if (result == OK && bytes_read != nullptr && *bytes_read > 0 && MandoXbox::Wants(host_path)) {
+		const auto n        = *bytes_read;
+		const bool prepared = LibKernel::Memory::PrepareHostOverwrite(destination, n);
+		MandoXbox::Apply(file_offset, reinterpret_cast<void*>(destination), n);
+		LibKernel::Memory::FinishHostOverwrite(destination, n, prepared);
 	}
 	// (niebla2) The map scripts (script/*.luabnd, *.lua) come through here (AMPR), not through read/pread: niebla1 only
 	// hooked those and never saw one (log 20261201-014138-794: no "[niebla]" line at all). The same in-memory edit.
