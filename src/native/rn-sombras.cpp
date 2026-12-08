@@ -93,6 +93,14 @@ struct Dibujo {
 }
 // (F2c) buffer_load_format_xy del VS con el V# de la UV: el elemento `i` (x, y) en float; false si el formato no se sabe
 // leer (el draw se omite). Formatos unificados de GFX10 (gpu_defs.h BufferFormat), DST_SEL x = X, y = Y.
+// (12-08 nativas) La posicion del VS de sombras: el emulado la lee con el formato de SU V# (buffer_load_format) y el
+// nativo como R32G32B32_SFLOAT. Solo es exacto si el V# es 32_32_32 Float (74) con dst_sel x,y,z. Logs 20261208-023813-458
+// y -025925-814: [rn-sombras-diag] con posiciones 5.9e-24 / -5.4e+23 / 3.8e+06 (datos de otro formato o pasados del V#)
+// y "geometria" de ~1 M px por comparacion fallida. Lo demas: draw no descrito (corta la lista: lo hace el emulador).
+inline std::atomic<uint64_t> g_pos_formato_mal {0};
+[[nodiscard]] bool PosFormato(uint32_t word3) {
+	return ((word3 >> 12u) & 0x7fu) == 74u && (word3 & 0x1ffu) == (4u | 5u << 3u | 6u << 6u);
+}
 [[nodiscard]] bool UvFormato(uint32_t word3, uint32_t& bytes) {
 	if ((word3 & 0x3fu) != (4u | 5u << 3u)) return false;
 	switch ((word3 >> 12u) & 0x7fu) {
@@ -217,7 +225,9 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	// lista no reproduce y van antes -p. ej. el que pone el fondo de la capa- no estaban en A) El punto de inicio va antes
 	// del primer draw que la lista SI dibuja: lo de antes ya esta en la capa que se copia a A.
 	if (e.corte != nullptr) return; // (despues del corte: todo es del emulador)
-	const bool descrito = r.desc == RenderNativo::DOk && r.vstride == 12u;
+	const bool pos_ok   = PosFormato(r.vword3);
+	if (r.desc == RenderNativo::DOk && r.vstride == 12u && !pos_ok) g_pos_formato_mal.fetch_add(1, std::memory_order_relaxed);
+	const bool descrito = r.desc == RenderNativo::DOk && r.vstride == 12u && pos_ok;
 	if (!descrito && e.primero != nullptr) { // (el corte: aqui acaba la lista)
 		// (12-04, fatal "m_draw_indirect_args_base_addr == 0" en DrawIndirect con 29f194f) El punto ya no va EN el draw no
 		// descrito (un DRAW_INDIRECT / DRAW_INDEX_INDIRECT, cuyo SET_BASE va justo antes y que el emulador procesa en tandas
@@ -242,7 +252,7 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 			Suma(e.cascada, CSinLista);
 		}
 	}
-	if (r.desc != RenderNativo::DOk || r.vstride != 12u) {
+	if (!descrito) {
 		++e.omitidos;
 		e.ultimo_omitido = packet;
 		return;
@@ -777,6 +787,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			            static_cast<unsigned long long>(RnSombras::g_mg_pedidas.load()), static_cast<unsigned long long>(RnSombras::g_mg_copiadas.load()),
 			            static_cast<unsigned long long>(RnSombras::g_mg_sin_bufer.load()), static_cast<unsigned long long>(RnSombras::g_rf_copias.load()), static_cast<unsigned long long>(RnSombras::g_rf_dinamicas.load()),
 			            static_cast<unsigned long long>(RnSombras::g_alias_usadas.load()), static_cast<unsigned long long>(RnSombras::g_alias_choque.load()));
+			std::printf("[rn-sombras-formato] draws de sombra con posicion que NO es 32_32_32 Float xyz (los hace el emulador, cortan la lista): %llu\n",
+			            static_cast<unsigned long long>(g_pos_formato_mal.load(std::memory_order_relaxed)));
 			std::fflush(stdout);
 		}
 	}
@@ -962,6 +974,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		VkDeviceSize vo, io;
 		int32_t      voff  = 0; // (subida: vertexOffset = -indice minimo)
 		uint32_t     first = 0; // (primer indice: istart con MALLA-NATIVA, 0 con la subida)
+		VkDeviceSize vsz   = VK_WHOLE_SIZE; // (12-08: MALLA-NATIVA: solo los vrecords del V#; fuera, robustez = 0 como el emulado)
 		VkBuffer     uvb   = VK_NULL_HANDLE; // (F2c: la UV en float, enlace 1)
 		VkDeviceSize uvo   = 0;
 		uint64_t     vista_n = 0, mu_n = 0, vista_a = 0, mu_a = 0; // (F2c: ruido y alfa)
@@ -1113,6 +1126,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		enl[k].vb    = reinterpret_cast<VkBuffer>(BufferHandle(vg));
 		enl[k].ib    = reinterpret_cast<VkBuffer>(BufferHandle(ig));
 		enl[k].vo    = dr.vbase - vlo;
+		enl[k].vsz   = dr.vbytes; // (indices mas alla de vrecords: el emulado lee 0; sin esto leia la malla vecina del bloque)
 		enl[k].io    = dr.ibase - ilo;
 		enl[k].first = dr.istart;
 		++listos;
@@ -1291,14 +1305,17 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			}
 			const VkBuffer     vbs[2] {enl[k].vb, enl[k].uvb};
 			const VkDeviceSize vos[2] {enl[k].vo, enl[k].uvo};
-			D.vkCmdBindVertexBuffers(cb, 0, 2, vbs, vos);
+			const VkDeviceSize vsz[2] {enl[k].vsz, VK_WHOLE_SIZE};
+			if (D.vkCmdBindVertexBuffers2 != nullptr) D.vkCmdBindVertexBuffers2(cb, 0, 2, vbs, vos, vsz, nullptr);
+			else D.vkCmdBindVertexBuffers(cb, 0, 2, vbs, vos);
 			float pc[28];
 			std::memcpy(pc, dr.push, sizeof(dr.push));
 			std::memcpy(pc + 16, dr.fp, sizeof(dr.fp));
 			D.vkCmdPushConstants(cb, lay_f, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), pc);
 			++con_ps;
 		} else {
-			D.vkCmdBindVertexBuffers(cb, 0, 1, &enl[k].vb, &enl[k].vo);
+			if (D.vkCmdBindVertexBuffers2 != nullptr) D.vkCmdBindVertexBuffers2(cb, 0, 1, &enl[k].vb, &enl[k].vo, &enl[k].vsz, nullptr);
+			else D.vkCmdBindVertexBuffers(cb, 0, 1, &enl[k].vb, &enl[k].vo);
 			D.vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(dr.push), dr.push);
 		}
 		if ((dr.ras_ok & 1u) == 0) Suma(c, CRasSinModo);
