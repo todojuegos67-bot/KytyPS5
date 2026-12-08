@@ -120,6 +120,7 @@ struct Datos {
 		uint64_t   addr = 0, size = 0;
 		vk::Buffer h;
 		uint64_t   off = 0;
+		bool       texel = false; // (12-08e4: ObtainBuffer con is_texel_buffer, como el emulador: sin MALLA-NATIVA)
 		bool       operator<(const Buf& o) const { return addr != o.addr ? addr < o.addr : size < o.size; }
 		bool       operator==(const Buf& o) const { return addr == o.addr && size == o.size; }
 	};
@@ -587,7 +588,7 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p, in
 		auto&          m  = g_memo[k];
 		const bool     ok = m.h == b.h && m.off == b.off && m.epoca == epoca && !buffers.IsRegionCpuDirty(b.addr, b.size);
 		if (!ok) {
-			const auto got = buffers.ObtainBuffer(b.addr, b.size, false);
+			const auto got = buffers.ObtainBuffer(b.addr, b.size, false, b.texel);
 			if (got.first == nullptr || got.first->Handle() != b.h || got.second != b.off) {
 				m.epoca = ~0ull;
 				return fallo(RnEscena::CABufer);
@@ -658,6 +659,7 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p, in
 	d->lista   = nullptr;
 	RnEscena::Suma(RnEscena::CNsEnviar, RnEnvio::AhoraNs() - t1);
 	RnEscena::Suma(RnEscena::CSustituidos);
+	RnEscena::g_amb_sin_sust.store(0, std::memory_order_relaxed);
 	RnEscena::Suma(RnEscena::CDNativos, d->draws);
 	RnEscena::t_saltar = p;
 	RnEscena::t_fin    = p->fin;
@@ -1163,7 +1165,28 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		dt->lista = nullptr;
 		return false;
 	};
-	const auto nota_buf = [&](uint64_t a, uint64_t s, vk::Buffer hb, uint64_t off) { dt->bufs.push_back({a, s, hb, off}); };
+	const auto nota_buf = [&](uint64_t a, uint64_t s, vk::Buffer hb, uint64_t off, bool texel = false) {
+		dt->bufs.push_back({a, s, hb, off, texel});
+	};
+	// (12-08e4) El VkBuffer que el emulador usaria para [a, a+s) leido por la GPU: ObtainBuffer devuelve, ANTES que la cache,
+	// el VkBuffer propio del bloque de MALLA-NATIVA (bufferCache.cpp: `return {native, vaddr - page_lo}`) para lo que no
+	// es escritura ni bufer de texel. El grabador usaba siempre el de la cache: otro VkBuffer -> =3 "indices" distintos
+	// (1165 de 1395, log 20261208-232218) y ANTES "bufer" 1882 (ObtainBuffer da el de la malla). Ahora igual que el
+	// emulador: MallaNativa::LeerListo (fijado hasta que el trozo de la lista se recicle) y si no, la cache.
+	const auto buscar_gpu = [&](uint64_t a, uint64_t s, bool texel, vk::Buffer& hb, uint64_t& off, bool* pend) -> int {
+		*pend = false;
+		if (!texel && MallaNativa::On()) {
+			uint64_t lo = 0;
+			if (void* g = MallaNativa::LeerListo(a, s, &lo); g != nullptr) {
+				RnEnvio::AlReciclar(l, &MallaNativa::SoltarCb, g);
+				hb  = static_cast<Buffer*>(g)->Handle();
+				off = a - lo;
+				RnEscena::Suma(RnEscena::CJMalla);
+				return hb ? 0 : 1;
+			}
+		}
+		return buffers.FindGpuReadBufferMt(a, s, hb, off, pend);
+	};
 	for (size_t di = 0; di < p.draws.size(); ++di) {
 		const auto& d = p.draws[di];
 		// (lo que el emulador no dibuja: DrawIndex sale sin hacer nada con 0 indices o 0 instancias)
@@ -1295,7 +1318,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		uint64_t   ioff = 0, aoff = 0;
 		{
 			bool      pend = false;
-			const int why  = buffers.FindGpuReadBufferMt(iaddr, ibytes, ib, ioff, &pend);
+			const int why  = buscar_gpu(iaddr, ibytes, false, ib, ioff, &pend);
 			if (why != 0) {
 				idx_mal(why == 1 ? RnEscena::IwIdxSinBufer : RnEscena::IwIdxFuera);
 				RN_ESC_HUECO(RnEscena::CJIndices);
@@ -1308,7 +1331,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		}
 		if (aaddr != 0) {
 			bool      pend = false;
-			const int why  = buffers.FindGpuReadBufferMt(aaddr, 20, ab, aoff, &pend);
+			const int why  = buscar_gpu(aaddr, 20, false, ab, aoff, &pend);
 			if (why != 0) {
 				idx_mal(why == 1 ? RnEscena::IwArgSinBufer : RnEscena::IwArgFuera);
 				RN_ESC_HUECO(RnEscena::CJIndices);
@@ -1428,7 +1451,8 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				} else if (addr == er.buf_src[i].address && size == er.buf_src[i].size && er.buf_view[i].buffer) {
 					view   = er.buf_view[i];
 					ajuste = er.buf_ajuste[i];
-					nota_buf(addr, size, er.buf_view[i].buffer, er.buf_view[i].offset + ajuste);
+					nota_buf(addr, size, er.buf_view[i].buffer, er.buf_view[i].offset + ajuste,
+				         i < prog.info.buffers.size() && prog.info.buffers[i].formatted);
 					pb.buffer_sources.push_back(er.buf_src[i]);
 				} else {
 					vk::Buffer hb;
@@ -1436,14 +1460,15 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 					// (12-08e3) como los indices: una lectura de vuelta pendiente no impide usar el VkBuffer (lo lee la GPU;
 					// lo que la CPU escribio lo sube ANTES con ObtainBuffer)
 					bool pend_b = false;
-					if (size <= r->max_range && buffers.FindGpuReadBufferMt(addr, size, hb, off, &pend_b) == 0) {
+					const bool texel_b = i < prog.info.buffers.size() && prog.info.buffers[i].formatted;
+					if (size <= r->max_range && buscar_gpu(addr, size, texel_b, hb, off, &pend_b) == 0) {
 						const uint64_t al = off - off % r->align;
 						if (off - al >= 256) {
 							RnEscena::g_dw[RnEscena::DwBufAlin].fetch_add(1, std::memory_order_relaxed); RN_ESC_HUECO(RnEscena::CJBuferes);
 						}
 						ajuste = static_cast<uint32_t>(off - al);
 						view   = {hb, al, size + ajuste};
-						nota_buf(addr, size, hb, off);
+						nota_buf(addr, size, hb, off, texel_b);
 					} else if (size <= 4096) { // (memoria de la CPU sin bufer registrado: copia al anillo)
 						const auto up = RnEnvio::Subir(l, size, r->align);
 						if (up.cpu == nullptr) return fallo(RnEscena::CJAnillo);

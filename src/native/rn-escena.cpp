@@ -265,6 +265,17 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros) {
 		Soltar(e);
 		return;
 	}
+	// (12-08e4) FRENO: si la escena lleva 256 ambitos sin sustituir ningun tramo, el hilo del juego graba 1 de cada 8 (los
+	// de =3 VERIFICAR siempre): lo demas lo traduce el emulador como siempre. Log 20261208-232218: 2,25 ms/f grabando listas
+	// que ANTES descartaba. Al primer tramo sustituido (ANTES) vuelve a grabarlos todos.
+	{
+		const uint64_t sin = g_amb_sin_sust.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (sin > 256 && !e.verificar && (sin % 8u) != 0) {
+			Suma(CJFreno);
+			Soltar(e);
+			return;
+		}
+	}
 	const uint64_t t0 = RnEnvio::AhoraNs();
 	CerrarTramo(e, cmd_fin);
 	if (e.hechos.empty()) {
@@ -470,6 +481,9 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 			const uint64_t v = g_img[i].load(std::memory_order_relaxed);
 			dm2[i] = v - ant_m2[i], ant_m2[i] = v;
 		}
+		std::printf("[escena-nativa] 12-08e4: indices/argumentos/buferes del VkBuffer de MALLA-NATIVA %llu | ambitos sin grabar "
+		            "por el freno (la escena no sustituye) %llu\n",
+		            u(d[CJMalla]), u(d[CJFreno]));
 		std::printf("[escena-nativa] 12-08e indices: tipo 8 bits %llu, tipo otro %llu, tipo heredado (grabado) %llu, heredado "
 		            "mezclado %llu, ANTES tipo distinto %llu, sin direccion %llu, bufer de indices: ninguno %llu, no cubre %llu, sin "
 		            "alinear %llu | argumentos: ninguno %llu, no cubre %llu | usados con lectura de vuelta pendiente: indices %llu, "

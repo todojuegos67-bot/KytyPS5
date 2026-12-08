@@ -92,6 +92,9 @@ enum Cuenta : uint32_t {
 	CHuecosFalta, CHuecosUd, CTrozosAprender, CPRotaciones, CPIndCpu, CAArgsImagen,
 	// (12-08e) ANTES: el tipo de indice heredado (no puesto en el ambito) que la lista dio por hecho no es el del procesador
 	CAIndexTipo,
+	// (12-08e4) indices / argumentos / buferes del VkBuffer de MALLA-NATIVA (el que ObtainBuffer da al emulador); ambitos
+	// que el hilo del juego no graba porque la escena no sustituye nada (freno: 1 de cada 8)
+	CJMalla, CJFreno,
 	CN
 };
 inline std::atomic<uint64_t> g_c[CN] {};
@@ -151,6 +154,7 @@ inline std::atomic<uint64_t> g_et[EtN] {};
 // shader data vacio, Build (pool / disposicion). "buferes": desplazamiento >= 256 tras alinear, lectura de la CPU fallida
 // (copia al anillo), bufer > 4 KiB sin registrar, bufer de mas de maxStorageBufferRange.
 enum DescWhy : uint32_t { DwMemOff, DwSampler, DwFlat, DwSd, DwBuild, DwBufAlin, DwBufLee, DwBufSinReg, DwBufGrande, DwN };
+inline std::atomic<uint64_t> g_amb_sin_sust {0}; // (12-08e4) ambitos cerrados desde el ultimo tramo sustituido
 inline std::atomic<uint64_t> g_dw[DwN] {};
 inline void                  Suma(Cuenta c, uint64_t n = 1) { g_c[c].fetch_add(n, std::memory_order_relaxed); }
 

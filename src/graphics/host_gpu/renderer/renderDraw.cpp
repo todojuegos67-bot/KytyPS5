@@ -13,6 +13,7 @@
 #include "local/reuso-memo.h" // (reuso-memo: table-xpr.inc, KYTY_MEMO_DISPATCH)
 #include "local/envio1.h" // (envio1: table-xpr.inc)
 #include "local/ds-nativo-sombras.h" // (F5 pase 2, =3/=1: el estado dinamico de los draws de la cascada marcada)
+#include "malla-nativa.h"         // (ESCENA NATIVA 12-08e4: el VkBuffer de MALLA-NATIVA, como ObtainBuffer)
 #include "native/rn/rn-sombras.h" // (RENDER-NATIVO F2b: el estado dinamico de la cascada para las listas del hilo del juego)
 #include "native/rn/rn-prepaso.h" // (RENDER-NATIVO F3b: lo mismo para la profundidad previa, por variante)
 #include "native/rn/rn-escena.h"     // (ESCENA NATIVA, KYTY_ESCENA_NATIVA=2/3: rnEscena.inc)
