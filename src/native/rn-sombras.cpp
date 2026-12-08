@@ -31,6 +31,9 @@ bool              g_ab      = false;
 	const char* v  = std::getenv("KYTY_RN_SOMBRAS");
 	const char* ab = std::getenv("KYTY_CONVAR_AB");
 	int         m  = (v != nullptr && (v[0] == '1' || v[0] == '2')) ? v[0] - '0' : 0;
+	// (12-08) KYTY_SOMBRAS_NATIVAS=1: el interruptor unico de la prueba = modo 2 (VERIFICAR hasta validar, luego SUSTITUIR
+	// con control 1/16..1/128 y firma por lista). Apagado por defecto.
+	if (const char* sn = std::getenv("KYTY_SOMBRAS_NATIVAS"); sn != nullptr && sn[0] == '1') m = 2;
 	// (12-03) KYTY_RN_SOMBRAS_SUSTITUIR=1: modo 2 (SUSTITUIR en las cascadas validadas; las demas VERIFICAR)
 	if (const char* sv = std::getenv("KYTY_RN_SOMBRAS_SUSTITUIR"); sv != nullptr && sv[0] == '1' && (m != 0 || (ab != nullptr && std::strstr(ab, "KYTY_RN_SOMBRAS_AB") != nullptr))) m = 2;
 	g_ab           = ab != nullptr && std::strstr(ab, "KYTY_RN_SOMBRAS_AB") != nullptr;
@@ -161,6 +164,54 @@ struct Estado {
 };
 Estado g_est[RenderNativo::MaxCaps];
 
+// (12-08) VALIDACION BARATA POR LISTA. El control completo (comparar la capa) es 1 de cada 16/128 instancias; las demas se
+// sustituian a ciegas. Ahora cada draw lleva una FIRMA de su estado (VS, PS que descarta, PGM ES/PS, lista GS, mascara de
+// registros, rasterizado, indices 16/32): una lista solo se sustituye si TODAS sus firmas salieron antes en instancias
+// VERIFICADAS cuyo resultado fue bueno (g_ok_seguidas sube). Una firma nueva (otro shader, otro estado, otra malla rara)
+// -> esa instancia la dibuja el emulador y la siguiente verificacion la aprueba o apaga la cascada. Coste: un hash de 12
+// palabras por draw y una busqueda en una tabla de 1024 entradas sin bloqueos (~20-40 ns/draw, ~0,01 ms/f).
+constexpr uint32_t FirmaSlots = 1024;
+std::atomic<uint64_t> g_firma_ok[4][FirmaSlots] {};   // aprobadas
+std::atomic<uint64_t> g_firma_pend[4][FirmaSlots] {}; // vistas en VERIFICAR, a la espera de una comparacion buena
+std::atomic<uint32_t> g_firma_ok_visto[4] {};          // g_ok_seguidas cuando se promovio por ultima vez
+
+[[nodiscard]] uint64_t FirmaDe(const Dibujo& d) {
+	uint64_t h = 0xcbf29ce484222325ull;
+	const auto mx = [&](uint64_t x) { h = (h ^ x) * 0x100000001b3ull; h ^= h >> 29u; };
+	mx(d.vs), mx(d.frag), mx(d.index32), mx(d.ras_modo), mx(d.ras_ok), mx(d.snap_mask);
+	for (uint32_t i = 0; i < 7; ++i) mx(d.snap[i]); // PGM ES/PS hi/lo, lista GS, s10
+	return h | 1u; // (0 = hueco)
+}
+bool FirmaEsta(std::atomic<uint64_t>* t, uint64_t f) {
+	for (uint32_t i = 0, k = static_cast<uint32_t>(f) & (FirmaSlots - 1); i < 64; ++i, k = (k + 1) & (FirmaSlots - 1)) {
+		const uint64_t v = t[k].load(std::memory_order_relaxed);
+		if (v == f) return true;
+		if (v == 0) return false;
+	}
+	return false;
+}
+void FirmaPon(std::atomic<uint64_t>* t, uint64_t f) {
+	for (uint32_t i = 0, k = static_cast<uint32_t>(f) & (FirmaSlots - 1); i < 64; ++i, k = (k + 1) & (FirmaSlots - 1)) {
+		uint64_t v = t[k].load(std::memory_order_relaxed);
+		if (v == f) return;
+		if (v == 0 && (t[k].compare_exchange_strong(v, f, std::memory_order_relaxed) || v == f)) return;
+	}
+}
+// (hilo del juego, al abrir) Promover pendientes si hubo comparaciones buenas nuevas; borrar todo si la cascada cayo.
+void FirmaPromover(uint32_t c) {
+	const uint32_t ok = g_ok_seguidas[c].load(std::memory_order_relaxed);
+	uint32_t       visto = g_firma_ok_visto[c].load(std::memory_order_relaxed);
+	if (ok == visto) return;
+	if (!g_firma_ok_visto[c].compare_exchange_strong(visto, ok)) return;
+	if (ok < visto) { // (una comparacion mala: g_ok_seguidas vuelve a 0) nada aprobado sobrevive
+		for (auto& x: g_firma_ok[c]) x.store(0, std::memory_order_relaxed);
+		for (auto& x: g_firma_pend[c]) x.store(0, std::memory_order_relaxed);
+		return;
+	}
+	for (auto& x: g_firma_pend[c])
+		if (const uint64_t f = x.exchange(0, std::memory_order_relaxed); f != 0) FirmaPon(g_firma_ok[c], f);
+}
+
 [[nodiscard]] uint32_t CascadaDe(const char* nombre) {
 	// "RenderShadowCascade N": el ultimo digito del nombre del perfilador.
 	uint32_t c = 0xFFu;
@@ -193,6 +244,23 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 	if (c >= 4) return;
 	e.cascada = c;
 	Suma(c, CInstancias);
+	FirmaPromover(c);
+	{ // (12-08) linea [rn-sombras-firma] cada 10 s
+		static std::atomic<uint64_t> prox {0};
+		const uint64_t ahora = RnEnvio::AhoraNs();
+		uint64_t       p     = prox.load(std::memory_order_relaxed);
+		if (c == 0 && ahora >= p && prox.compare_exchange_strong(p, ahora + 10000000000ull)) {
+			for (uint32_t k = 0; k < 4; ++k) {
+				uint32_t n = 0;
+				for (auto& x: g_firma_ok[k]) n += x.load(std::memory_order_relaxed) != 0 ? 1u : 0u;
+				std::printf("[rn-sombras-firma] cascada %u: firmas aprobadas %u, listas sustituidas con firma valida %llu, "
+				            "NO sustituidas por firma nueva %llu (las dibujo el emulador)\n",
+				            k, n, static_cast<unsigned long long>(g_c[k][CFirmaOk].load()),
+				            static_cast<unsigned long long>(g_c[k][CFirmaNueva].load()));
+			}
+			std::fflush(stdout);
+		}
+	}
 	if (g_apagada[c].load(std::memory_order_relaxed)) return Suma(c, CApagadas); // (imagen distinta: ni lista ni GPU)
 	// (12-03) Sustituida, pero 1 de cada 16 instancias sigue VERIFICANDO: un error la devuelve a la emulada (g_proven = false).
 	static std::atomic<uint32_t> n_sus[4] {};
@@ -965,6 +1033,18 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		                               [&](const Dibujo& dr) { return dr.paquete < e.inicio || dr.paquete >= cmd_fin; }),
 		                e.dibujos.end());
 	if (sustituir && e.dibujos.empty()) sustituir = false;
+	// (12-08) Firma por lista: VERIFICAR anota las firmas; SUSTITUIR exige que todas esten aprobadas.
+	if (!e.sustituir) {
+		for (const Dibujo& dr: e.dibujos) FirmaPon(g_firma_pend[c], FirmaDe(dr));
+	} else if (sustituir) {
+		for (const Dibujo& dr: e.dibujos)
+			if (!FirmaEsta(g_firma_ok[c], FirmaDe(dr))) {
+				sustituir = false;
+				Suma(c, CFirmaNueva);
+				break;
+			}
+		if (sustituir) Suma(c, CFirmaOk);
+	}
 	const uint64_t vista = sustituir ? g_emu_view[c].load(std::memory_order_acquire)
 	                                 : g_vk.a_view[c].load(std::memory_order_acquire);
 	if (pipe == VK_NULL_HANDLE || layout == VK_NULL_HANDLE || vista == 0 || ancho == 0) return descartar(CSinVk);

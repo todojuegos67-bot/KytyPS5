@@ -438,6 +438,8 @@ enum Cuenta : uint32_t {
 		CRasSinModo,  // (12-07b) draws grabados sin PA_SU_SC_MODE_CNTL en su DCB: cull/cara del estado publicado (otro draw)
 		CRasSinSesgo, // (12-07b) draws grabados sin los 6 PA_SU_POLY_OFFSET_*: sesgo del estado publicado (otro draw)
 		CNsAntes, CNsMallas, CNsGrabar, // (12-03) grabar al cerrar por partes (ns): hasta el 1er draw, mallas, comandos
+		CFirmaNueva,  // (12-08) listas NO sustituidas: algun draw con estado (VS/PS/rasterizado/indices) nunca comparado bien
+		CFirmaOk,     // (12-08) listas sustituidas con todas las firmas de draw ya aprobadas por una comparacion buena
 	Cuentas
 };
 inline std::atomic<uint64_t> g_c[4][Cuentas] {};
