@@ -2331,3 +2331,11 @@ void SparseCompactar(GraphicContext& graphics, CommandScheduler& scheduler, cons
 }
 
 } // namespace Libs::Graphics
+
+namespace Libs::Graphics {
+// (cuelgue-025925) Diagnostico del STALL: lectura sin cerrojo de g_timeline_mutex (el que lo pide esta colgado).
+uint64_t SparseTimelineSent(VkSemaphore* semaphore) {
+	if (semaphore != nullptr) *semaphore = g_timeline;
+	return g_timeline_value;
+}
+} // namespace Libs::Graphics

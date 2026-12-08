@@ -379,11 +379,23 @@ inline void NoteDispatch(uint64_t tick, uint64_t hash, uint32_t x, uint32_t y, u
 // few), each with what it waits for and where those semaphores are now (`counter`: a semaphore's current value).
 // The 8 GB simulation froze with everything submitted and no thread in a binding (10-13): is the first unfinished
 // submission waiting for a semaphore that never comes (a sparse binding's, WaitBeforeNextSubmit), or did the GPU stall?
+// (cuelgue-025925) El estado del scheduler en un STALL, con breadcrumbs o sin ellos: la marca esperada, la ultima
+// asignada y la ultima entregada a vkQueueSubmit, quien envio la marca esperada (origen del CB) y las esperas GPU que no
+// salen en las entregas (subida-timeline, ligados sparse, WaitBeforeNextSubmit). Lo pone CommandScheduler.
+inline std::atomic<void (*)(void* ctx, uint64_t waited, uint64_t reached, std::string& out)> g_stall_state {nullptr};
+inline std::atomic<void*>                                                                  g_stall_state_ctx {nullptr};
+
 template <typename Counter>
-inline void ReportStall(uint64_t timeline, uint64_t reached, Counter&& counter) {
+inline void ReportStall(uint64_t timeline, uint64_t reached, Counter&& counter, uint64_t waited = 0) {
 	if (const auto dump = g_stall_dump.load(std::memory_order_acquire); dump != nullptr) {
 		static std::atomic<uint64_t> dumped {UINT64_MAX};
 		if (dumped.exchange(reached) != reached) dump(reached);
+	}
+	if (const auto state = g_stall_state.load(std::memory_order_acquire); state != nullptr) {
+		std::string line;
+		state(g_stall_state_ctx.load(std::memory_order_acquire), waited, reached, line);
+		std::fwrite(line.data(), 1, line.size(), stdout);
+		std::fflush(stdout);
 	}
 	if (!BreadcrumbsOn()) return;
 	std::string text;

@@ -40,6 +40,8 @@ void SparseUpdateLevels(GraphicContext& graphics, CommandScheduler& scheduler, V
 // (P5) Los ligados que SparseUpdateLevels dejo pendientes para `scheduler`, en un solo vkQueueBindSparse; su siguiente
 // entrega los espera. CommandScheduler::SubmitBuffers lo llama antes de cada entrega.
 void SparseFlushPendingBinds(GraphicContext& graphics, CommandScheduler& scheduler);
+// (cuelgue-025925) El timeline de los ligados sparse de imagenes y su ultimo valor enviado (diagnostico del STALL).
+uint64_t SparseTimelineSent(VkSemaphore* semaphore);
 
 // (NEGRAS) Si el mip `level` de una textura nativa tiene memoria ligada (true si no es nativa). Una subida a un mip sin
 // ligar se pierde (sparse: se lee como cero = textura negra).

@@ -204,7 +204,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 				uint64_t value = 0;
 				(void)m_graphics.device.getSemaphoreCounterValue(vk::Semaphore(reinterpret_cast<VkSemaphore>(semaphore)), &value);
 				return value;
-			});
+			}, tick);
 		}
 	}
 	// (Watched, lanes off: the tick waited for is reached, the watcher may not have said so yet.)

@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <string>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -90,6 +91,8 @@ public:
 	// A speculative translation's (src/graphics/guest_gpu/speculation.cpp): its recorder's pending tick (from
 	// PendingTick on), which no GPU completion reaches; what it fences gets the real tick when it is committed.
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept;
+	// (cuelgue-025925) Para el STALL de MasterSemaphore::Wait (DeviceFault::g_stall_state): ver commandScheduler.cpp.
+	void DescribeStall(uint64_t waited, uint64_t reached, std::string& out);
 	[[nodiscard]] bool             IsFree(uint64_t tick);
 	[[nodiscard]] MasterSemaphore& GetMasterSemaphore() noexcept { return m_master; }
 	[[nodiscard]] RenderContext&   Context() const noexcept { return m_context; }

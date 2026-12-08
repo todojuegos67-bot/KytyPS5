@@ -26,6 +26,7 @@
 #include "local/rascar1.h" // (rascar1: KYTY_TIMELINE_RALO)
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -431,12 +432,39 @@ void CommandScheduler::EndRendering() {
 	}
 }
 
+// (cuelgue-025925) Quien envio cada marca (las ultimas 256): la direccion de retorno del llamador de Flush, para el STALL
+// (DescribeStall). Solo el hilo que envia escribe; el informe lee sin cerrojo (diagnostico).
+namespace StallOrigen {
+struct Nota {
+	std::atomic<uint64_t> tick {0};
+	std::atomic<uint64_t> desde {0};
+};
+inline std::array<Nota, 256> g_notas;
+inline void Anota(uint64_t tick, const void* desde) {
+	auto& n = g_notas[tick % g_notas.size()];
+	if (n.tick.load(std::memory_order_relaxed) == tick) return; // (Flush() ya la anoto con su llamador)
+	n.desde.store(reinterpret_cast<uint64_t>(desde), std::memory_order_relaxed);
+	n.tick.store(tick, std::memory_order_release);
+}
+} // namespace StallOrigen
+
 void CommandScheduler::Flush() {
 	SubmitInfo submit;
+	if (DeviceFault::g_stall_state_ctx.load(std::memory_order_relaxed) == nullptr) { // (cuelgue-025925) el primero
+		void* expected = nullptr;
+		if (DeviceFault::g_stall_state_ctx.compare_exchange_strong(expected, this))
+			DeviceFault::g_stall_state.store(
+			    [](void* ctx, uint64_t waited, uint64_t reached, std::string& out) {
+				    static_cast<CommandScheduler*>(ctx)->DescribeStall(waited, reached, out);
+			    },
+			    std::memory_order_release);
+	}
+	if (t_recorder == nullptr) StallOrigen::Anota(m_master.CurrentTick(), __builtin_return_address(0));
 	Flush(submit);
 }
 
 void CommandScheduler::Flush(SubmitInfo& submit) {
+	if (t_recorder == nullptr) StallOrigen::Anota(m_master.CurrentTick(), __builtin_return_address(0));
 	Submit(submit);
 	BeginNext();
 }
@@ -1287,6 +1315,69 @@ void CommandScheduler::AddLaneWaits(SubmitInfo& submit) {
 	}
 	LaneSync::g_required[0] = LaneSync::g_required[1] = 0;
 	LaneSync::g_submits[m_lane].fetch_add(1, std::memory_order_relaxed);
+}
+
+// (cuelgue-025925, log 20261208-025925-814) 8 hilos del juego en WaitGuestReadbackGpu -> MasterSemaphore::Wait de marcas
+// 2509910..2509924 con la GPU parada en 2509899, el render sin trabajo y las entregas 2509900..2509903 anotadas (sin
+// esperas propias). Sin saber si la marca esperada llego a vkQueueSubmit ni que espera GPU no anotada la frenaba, no se
+// podia cerrar. Una linea por STALL (la primera ronda de cada espera): la marca esperada, la ultima asignada y la ultima
+// entregada por el grabador; si la esperada NO se envio, quien la abrio; y las esperas GPU fuera de las entregas.
+void CommandScheduler::DescribeStall(uint64_t waited, uint64_t reached, std::string& out) {
+	char buf[1024];
+	const uint64_t allocated = m_master.CurrentTick() - 1;
+	const uint64_t driver    = m_driver_tick.load(std::memory_order_acquire);
+	const char*    estado    = waited == 0 ? "?" : waited > allocated ? "AUN ABIERTA (CB sin cerrar: nadie la envia)"
+	                           : driver != 0 && waited > driver   ? "ASIGNADA PERO NO ENTREGADA a vkQueueSubmit (cola del grabador)"
+	                                                              : "ENTREGADA a la GPU (espera en la GPU)";
+	std::snprintf(buf, sizeof(buf),
+	              "  STALL estado: marca esperada %llu, GPU en %llu, ultima asignada %llu, ultima entregada %llu -> %s; "
+	              "CB abierto %s (%s), lane %d\n",
+	              static_cast<unsigned long long>(waited), static_cast<unsigned long long>(reached),
+	              static_cast<unsigned long long>(allocated), static_cast<unsigned long long>(driver), estado,
+	              m_command.IsInvalid() ? "no" : "si", m_flush_deferred ? "envio diferido pendiente" : "sin diferir", m_lane);
+	out += buf;
+	// Quien envio las marcas desde la primera sin acabar hasta la esperada (direcciones del exe: el .map de la build).
+	std::string origenes;
+	const uint64_t hasta = std::min<uint64_t>(waited != 0 ? waited : reached + 4, reached + 32);
+	for (uint64_t t = reached + 1; t <= hasta; ++t) {
+		const auto& n = StallOrigen::g_notas[t % StallOrigen::g_notas.size()];
+		if (n.tick.load(std::memory_order_acquire) != t) continue;
+		std::snprintf(buf, sizeof(buf), " %llu<-%llx", static_cast<unsigned long long>(t),
+		              static_cast<unsigned long long>(n.desde.load(std::memory_order_relaxed)));
+		origenes += buf;
+	}
+	out += "  STALL origen (marca<-llamador de Flush):" + (origenes.empty() ? std::string(" ninguna anotada") : origenes) + "\n";
+	// Esperas GPU que no salen en las entregas: WaitBeforeNextSubmit (ligados sparse de bufer), ligados de imagenes,
+	// subida-timeline (Kyty.Upload).
+	const auto valor = [this](VkSemaphore sem) -> long long {
+		if (sem == VK_NULL_HANDLE) return -1;
+		uint64_t v = 0;
+		return m_graphics.device.getSemaphoreCounterValue(vk::Semaphore(sem), &v) == vk::Result::eSuccess ? static_cast<long long>(v) : -2;
+	};
+	VkSemaphore    sparse      = VK_NULL_HANDLE;
+	const uint64_t sparse_sent = SparseTimelineSent(&sparse);
+	std::snprintf(buf, sizeof(buf),
+	              "  STALL esperas fuera de entregas: siguiente-espera %s >= %llu (ahora %lld); ligados sparse enviados %llu "
+	              "(timeline ahora %lld)",
+	              m_next_wait_semaphore ? "si" : "no", static_cast<unsigned long long>(m_next_wait_value),
+	              valor(static_cast<VkSemaphore>(m_next_wait_semaphore)), static_cast<unsigned long long>(sparse_sent), valor(sparse));
+	out += buf;
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+	const bool     usado  = AsyncUpload::g_used.load(std::memory_order_relaxed);
+	const uint64_t pushed = usado ? AsyncUpload::Get().Pushed() : 0;
+	const uint64_t done   = usado ? AsyncUpload::Get().Done() : 0;
+	uint64_t       senal  = 0;
+	if (SubidaTl::g_mutex.try_lock()) { // (sin colgarse aqui tambien)
+		senal = SubidaTl::g_signaled;
+		SubidaTl::g_mutex.unlock();
+	}
+	std::snprintf(buf, sizeof(buf),
+	              "; subidas: encoladas %llu hechas %llu, subida-timeline senalado %llu (semaforo ahora %lld, esperas GPU %llu)",
+	              static_cast<unsigned long long>(pushed), static_cast<unsigned long long>(done), static_cast<unsigned long long>(senal),
+	              valor(SubidaTl::g_sem), static_cast<unsigned long long>(SubidaTl::g_gpu_waits.load(std::memory_order_relaxed)));
+	out += buf;
+#endif
+	out += "\n";
 }
 
 } // namespace Libs::Graphics
