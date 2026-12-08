@@ -219,12 +219,126 @@ void Anota(Hilo& h, const uint64_t* w, uint64_t eb) {
 	}
 }
 
+
+// (carga-afin, 12-08) Estado del planificador de trabajos del juego durante el tiron (solo lecturas de memoria del juego,
+// cada una comprobada con VirtualQuery). Ghidra/objdump 01.007.000: q = [eboot+0x2ee6550], sch = q+8; sch+0xaa0 workers,
+// +0x4c mascara por defecto, +0xab0 + w*16 trabajo en curso del worker w, +0xe90 + w*8 ranura directa, +0xf08 grupos,
+// +0xf10 base (0x9220 cada uno): +0x91e0 + w*4 contador por worker, 15 colas de 0x820 (fondo +0x10, cima +0x18), lista de
+// esperas 0x85e0 (256 ranuras), lista global 0x79e0 (256). Trabajo: +0x10 funcion (o +0x50), +0xa8 contador esperado,
+// +0x118 banderas (8 = atado al worker que lo empieza, 0x83c352), +0x128 mascara de workers. Cargador: [0x2ef9da0] estado
+// de ProcessLoadingThreadLoop (1 hueco/cargas, 2 posproceso, 3 listas), [[0x2ef9418]] tope de cargas, [0x2ef9d88] bytes.
+uint64_t g_vq_b = 0, g_vq_e = 0;
+bool Legible(uint64_t a, uint64_t n) {
+	if (a < 0x10000 || a + n < a) return false;
+	if (a >= g_vq_b && a + n <= g_vq_e) return true;
+	MEMORY_BASIC_INFORMATION mbi {};
+	if (VirtualQuery(reinterpret_cast<const void*>(a), &mbi, sizeof(mbi)) == 0) return false;
+	if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+	const uint64_t b = reinterpret_cast<uint64_t>(mbi.BaseAddress), e = b + mbi.RegionSize;
+	if (a + n > e) return false;
+	g_vq_b = b, g_vq_e = e;
+	return true;
+}
+template <class T>
+bool Lee(uint64_t a, T* out) {
+	if (!Legible(a, sizeof(T))) return false;
+	*out = *reinterpret_cast<const volatile T*>(a);
+	return true;
+}
+uint64_t FuncionTrabajo(uint64_t j) {
+	uint64_t f = 0, o = 0;
+	if (Lee(j + 0x10, &f) && f != 0 && (f & 1) == 0) return f;
+	if (Lee(j + 0x50, &o) && o != 0 && (o & 1) == 0) return o;
+	return f;
+}
+std::string g_sched;     // ultima foto del tiron en curso
+std::string g_sched_ini; // primera foto del tiron en curso
+
+std::string FotoPlanificador(uint64_t eb) {
+	std::string s;
+	char        b[256], fn[96];
+	uint64_t    q = 0, sch = 0;
+	if (!Lee(eb + 0x2ee6550, &q) || !Lee(q + 8, &sch)) return " planificador ilegible";
+	uint64_t nw = 0, grupos = 0;
+	uint32_t ng = 0, defecto = 0, estado = 0;
+	(void)Lee(sch + 0xaa0, &nw), (void)Lee(sch + 0xf08, &ng), (void)Lee(sch + 0xf10, &grupos), (void)Lee(sch + 0x4c, &defecto);
+	if (nw > 32) nw = 32;
+	if (ng > 8) ng = 8;
+	uint64_t tope_p = 0, presupuesto = 0;
+	uint32_t tope = 0;
+	(void)Lee(eb + 0x2ef9da0, &estado), (void)Lee(eb + 0x2ef9418, &tope_p), (void)Lee(tope_p, &tope),
+	    (void)Lee(eb + 0x2ef9d88, &presupuesto);
+	std::snprintf(b, sizeof(b), " cargador estado %u tope %u presupuesto %llu MiB; %llu workers, mascara por defecto 0x%x; en curso:",
+	              estado, tope, static_cast<unsigned long long>(presupuesto >> 20), static_cast<unsigned long long>(nw), defecto);
+	s += b;
+	for (uint64_t w = 0; w < nw; ++w) {
+		uint64_t j = 0, directo = 0;
+		(void)Lee(sch + 0xab0 + w * 16, &j), (void)Lee(sch + 0xe90 + w * 8, &directo);
+		if (j == 0 && directo == 0) continue;
+		uint32_t flags = 0, mask = 0;
+		(void)Lee(j + 0x118, &flags), (void)Lee(j + 0x128, &mask);
+		Nombre(fn, sizeof(fn), j != 0 ? FuncionTrabajo(j) : 0, eb);
+		std::snprintf(b, sizeof(b), " w%llu=%s(f 0x%x m 0x%x)%s", static_cast<unsigned long long>(w), fn, flags, mask,
+		              directo != 0 ? "+directo" : "");
+		s += b;
+	}
+	for (uint32_t g = 0; g < ng; ++g) {
+		const uint64_t base = grupos + static_cast<uint64_t>(g) * 0x9220;
+		int64_t        cola = 0;
+		for (uint32_t d = 0; d < 15; ++d) {
+			int64_t fondo = 0, cima = 0;
+			if (Lee(base + d * 0x820 + 0x10, &fondo) && Lee(base + d * 0x820 + 0x18, &cima) && fondo > cima) cola += fondo - cima;
+		}
+		std::string cont;
+		int32_t     suma = 0;
+		for (uint64_t w = 0; w < nw; ++w) {
+			int32_t c = 0;
+			if (Lee(base + 0x91e0 + w * 4, &c) && c != 0) {
+				suma += c;
+				std::snprintf(b, sizeof(b), "%sw%llu:%d", cont.empty() ? "" : ",", static_cast<unsigned long long>(w), c);
+				cont += b;
+			}
+		}
+		uint32_t espera = 0, condicion = 0, atados = 0, global = 0;
+		std::string at;
+		for (uint32_t k = 0; k < 256; ++k) {
+			uint64_t j = 0, gj = 0;
+			if (Lee(base + 0x79e0 + k * 8, &gj) && gj != 0) ++global;
+			if (!Lee(base + 0x85e0 + k * 8, &j) || j == 0) continue;
+			++espera;
+			uint64_t ctr = 0;
+			uint32_t mask = 0;
+			if (Lee(j + 0xa8, &ctr) && ctr != 0) ++condicion;
+			if (Lee(j + 0x128, &mask) && mask != 0 && (mask & (mask - 1)) == 0) {
+				++atados;
+				if (atados <= 3) {
+					Nombre(fn, sizeof(fn), FuncionTrabajo(j), eb);
+					unsigned long idx = 0;
+					_BitScanForward(&idx, mask);
+					std::snprintf(b, sizeof(b), "%s%s->w%lu", at.empty() ? "" : ",", fn, idx);
+					at += b;
+				}
+			}
+		}
+		if (cola == 0 && suma == 0 && espera == 0 && global == 0) continue;
+		std::snprintf(b, sizeof(b), " | grupo %u: colas %lld, esperas %u (con contador %u, atadas a 1 worker %u%s%s%s), global %u, contadores %d [",
+		              g, static_cast<long long>(cola), espera, condicion, atados, atados != 0 ? ": " : "", at.c_str(), "", global,
+		              suma);
+		s += b;
+		s += cont;
+		s += "]";
+	}
+	return s;
+}
+
 void Limpia() {
 	const uint32_t n = g_n.load(std::memory_order_acquire);
 	for (uint32_t i = 0; i < n; ++i) {
 		Hilo& h  = g_hilos[i];
 		h.usadas = h.muestras = h.juego = h.emu = h.sis = h.otro = h.dormido = h.sin_sitio = 0;
 	}
+	g_sched.clear();
+	g_sched_ini.clear();
 }
 
 // Resumen de 60 s (solo el hilo muestreador)
@@ -324,6 +438,12 @@ void Informa(int64_t dur_ns, uint32_t abre, uint32_t cierra, unsigned long long 
 			line += buf;
 		}
 	}
+	if (!g_sched_ini.empty()) {
+		line += " || PLANIFICADOR al empezar el muestreo:";
+		line += g_sched_ini;
+		line += " || PLANIFICADOR ultima foto:";
+		line += g_sched;
+	}
 	line += "\n";
 	std::fputs(line.c_str(), stdout);
 	std::fflush(stdout);
@@ -411,6 +531,11 @@ void Muestreador() {
 					if (h.handle == 0) continue;
 					std::memset(w, 0, sizeof(w));
 					if (LocalPlatform::SampleThread(h.handle, h.lo, h.hi, w, Words)) Anota(h, w, eb);
+				}
+				// (carga-afin) foto del planificador: al empezar y cada 8 vueltas (solo lecturas, ~0,1 ms)
+				if (vueltas == 1 || (vueltas & 7) == 0) {
+					g_sched = FotoPlanificador(eb);
+					if (vueltas == 1) g_sched_ini = g_sched;
 				}
 			}
 		} else if (muestreando != 0 && abierto != muestreando) {

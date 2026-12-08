@@ -25,6 +25,7 @@
 #include "shader-gate.h"
 #include "slow-log.h"
 #include "soft-release.h"
+#include "apr-dircache.h" // (apr-dircache) KYTY_APR_DIRCACHE: tamanos desde un listado por directorio
 #include "veto-carga.h" // (veto-carga2) every map load lifts the old vetoes
 
 #include <algorithm>
@@ -335,7 +336,24 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 		const auto real_path = LibKernel::FileSystem::GetRealFilename(path);
 
 		// (One query for the kind and the size: the game resolves its ~250K paths at start-up.)
-		if (const auto found_info = Common::File::GetInfo(real_path); !found_info) {
+		// (apr-dircache) /app0: un listado por directorio en vez de una consulta por ruta (solo aciertos)
+		std::optional<Common::File::Info> found_info;
+		const bool juego = AprDirCache::On() && path.rfind("/app0/", 0) == 0;
+		if (juego) {
+			if (const auto e = AprDirCache::Find(real_path)) {
+				Common::File::Info fi {};
+				fi.is_file = e->is_file;
+				fi.size    = e->size;
+				found_info = fi;
+			}
+		}
+		if (!found_info) {
+			const auto t0 = std::chrono::steady_clock::now();
+			found_info    = Common::File::GetInfo(real_path);
+			AprDirCache::ConsultaHecha(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		}
+		if (juego) AprDirCache::Cuenta();
+		if (!found_info) {
 			info.result = LibKernel::KERNEL_ERROR_ENOENT;
 		} else if (!found_info->is_file) {
 			info.is_dir    = true;
