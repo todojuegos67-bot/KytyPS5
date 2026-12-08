@@ -1,12 +1,15 @@
 // "Demon's Souls" PC port: the menus' strings (ds-i18n.h). Columns: es (the key, as in the code), en, pt-BR, fr, it, de.
 #include "port/ds-i18n.h"
 
+#include "local/iconos-botones.h" // (iconos-xbox) the button names as Xbox's in the port's texts
+
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -707,6 +710,9 @@ const Row kRows[] = {
 	{{"Para enfermos de Souls. RTX 5080, RTX 5090 o superior: modo cinematico del juego a 4K y absolutamente todo al máximo (Ultra en todo, filtrado x16 y texturas nitidas). Los FPS dependen de la potencia de tu GPU y tu CPU.", "For Souls addicts. RTX 5080, RTX 5090 or better: the game's 4K cinematic mode and absolutely everything maxed (Ultra on everything, x16 filtering and sharp textures). FPS depends on how powerful your GPU and CPU are.", "Para viciados em Souls. RTX 5080, RTX 5090 ou superior: o modo cinematogr\xC3\xA1" "fico 4K do jogo e absolutamente tudo no m\xC3\xA1ximo (Ultra em tudo, filtragem x16 e texturas n\xC3\xADtidas). Os FPS dependem da pot\xC3\xAAncia da sua GPU e CPU.", "Pour les accros aux Souls. RTX 5080, RTX 5090 ou mieux : le mode cin\xC3\xA9ma 4K du jeu et absolument tout au maximum (Ultra partout, filtrage x16 et textures nettes). Les FPS d\xC3\xA9pendent de la puissance de votre GPU et de votre processeur.", "Per i fanatici dei Souls. RTX 5080, RTX 5090 o superiori: la modalit\xC3\xA0 cinematografica 4K del gioco e assolutamente tutto al massimo (Ultra ovunque, filtro x16 e texture nitide). Gli FPS dipendono dalla potenza di GPU e CPU.", "F\xC3\xBCr Souls-S\xC3\xBC" "chtige. RTX 5080, RTX 5090 oder besser: der 4K-Kinomodus des Spiels und absolut alles auf Maximum (\xC3\xBC" "berall Ultra, 16-fach-Filterung und scharfe Texturen). Die FPS h\xC3\xA4ngen von der Leistung deiner GPU und CPU ab."}},
 	{{"Para PCs modestos: 30 FPS reales con frame generation de AMD x2 (60 en pantalla), el juego a 900p reescalado con FSR (nitidez 50 %) y todos los gráficos en bajo (texturas, distancia, sombras, detalle, reflejos, objetos y nitidez). Al quitarlo vuelve todo a Máximo y a 1440p.", "For modest PCs: 30 real FPS with AMD frame generation x2 (60 on screen), the game at 900p upscaled with FSR (50 % sharpness) with every graphics option on low (textures, distance, shadows, detail, reflections, objects and sharpness). Unticking it puts everything back to Max and 1440p.", "Para PCs modestos: 30 FPS reais com gera\xC3\xA7\xC3\xA3o de quadros AMD x2 (60 na tela), o jogo em 900p ampliado com FSR (nitidez 50 %) e todas as op\xC3\xA7\xC3\xB5" "es gr\xC3\xA1" "ficas no baixo (texturas, dist\xC3\xA2ncia, sombras, detalhe, reflexos, objetos e nitidez). Desmarcar volta tudo ao M\xC3\xA1ximo e 1440p.", "Pour les PC modestes : 30 FPS r\xC3\xA9" "els avec la g\xC3\xA9n\xC3\xA9ration d'images AMD x2 (60 \xC3\xA0 l'\xC3\xA9" "cran), le jeu en 900p agrandi avec FSR (nettet\xC3\xA9 50 %) et toutes les options graphiques au minimum (textures, distance, ombres, d\xC3\xA9tail, reflets, objets et nettet\xC3\xA9). D\xC3\xA9" "cocher remet tout au Maximum et en 1440p.", "Per PC modesti: 30 FPS reali con generazione di fotogrammi AMD x2 (60 a schermo), il gioco a 900p ingrandito con FSR (nitidezza 50 %) e tutte le opzioni grafiche al minimo (texture, distanza, ombre, dettaglio, riflessi, oggetti e nitidezza). Togliendo la spunta torna tutto al Massimo e a 1440p.", "F\xC3\xBCr schw\xC3\xA4" "chere PCs: 30 echte FPS mit AMD-Bildgenerierung x2 (60 auf dem Bildschirm), das Spiel in 900p mit FSR hochskaliert (Sch\xC3\xA4rfe 50 %) und alle Grafikoptionen auf niedrig (Texturen, Sichtweite, Schatten, Details, Spiegelungen, Objekte und Sch\xC3\xA4rfe). Abw\xC3\xA4hlen setzt alles auf Maximum und 1440p zur\xC3\xBC" "ck."}},
 	{{"Idioma de este lanzador y de los textos del port en el juego. Autom\xC3\xA1tico: el de Windows.", "Language of this launcher and of the port's in-game texts. Automatic: Windows' language.", "Idioma deste launcher e dos textos do port no jogo. Autom\xC3\xA1tico: o idioma do Windows.", "Langue de ce lanceur et des textes du port en jeu. Automatique : la langue de Windows.", "Lingua di questo launcher e dei testi del port in gioco. Automatica: la lingua di Windows.", "Sprache dieses Launchers und der Texte des Ports im Spiel. Automatisch: die Windows-Sprache."}},
+	{{"Iconos de botones", "Button icons", "\xC3\x8D" "cones dos bot\xC3\xB5" "es", "Ic\xC3\xB4nes des boutons", "Icone dei tasti", "Tastensymbole"}}, // (iconos-xbox)
+	{{"Autom\xC3\xA1tico (seg\xC3\xBAn el mando)", "Automatic (by controller)", "Autom\xC3\xA1tico (pelo controle)", "Automatique (selon la manette)", "Automatico (in base al controller)", "Automatisch (je nach Controller)"}},
+	{{"S\xC3\xADmbolos de los botones en el juego y en los men\xC3\xBA" "s del port. Autom\xC3\xA1tico: Xbox (A, B, X, Y, LB, RB...) con un mando Xbox o XInput, PlayStation con DualSense o DualShock.", "Button symbols in the game and in the port's menus. Automatic: Xbox (A, B, X, Y, LB, RB...) with an Xbox or XInput controller, PlayStation with a DualSense or DualShock.", "S\xC3\xADmbolos dos bot\xC3\xB5" "es no jogo e nos menus do port. Autom\xC3\xA1tico: Xbox (A, B, X, Y, LB, RB...) com um controle Xbox ou XInput, PlayStation com DualSense ou DualShock.", "Symboles des boutons dans le jeu et dans les menus du port. Automatique : Xbox (A, B, X, Y, LB, RB...) avec une manette Xbox ou XInput, PlayStation avec une DualSense ou DualShock.", "Simboli dei tasti nel gioco e nei menu del port. Automatico: Xbox (A, B, X, Y, LB, RB...) con un controller Xbox o XInput, PlayStation con DualSense o DualShock.", "Tastensymbole im Spiel und in den Men\xC3\xBC" "s des Ports. Automatisch: Xbox (A, B, X, Y, LB, RB...) mit einem Xbox- oder XInput-Controller, PlayStation mit DualSense oder DualShock."}},
 	{{"Idioma del juego (textos y voces). Sigue al del men\xC3\xBA hasta que elijas otro.", "The game's language (texts and voices). It follows the menu's until you pick another one.", "O idioma do jogo (textos e vozes). Segue o do menu at\xC3\xA9 voc\xC3\xAA escolher outro.", "La langue du jeu (textes et voix). Elle suit celle du menu jusqu'\xC3\xA0 ce que vous en choisissiez une autre.", "La lingua del gioco (testi e voci). Segue quella del menu finch\xC3\xA9 non ne scegli un'altra.", "Die Sprache des Spiels (Texte und Stimmen). Sie folgt der des Men\xC3\xBCs, bis du eine andere w\xC3\xA4hlst."}},
 	{{"Con este Modo Souls la frame generation es fija: AMD x2.", "With this Souls mode the frame generation is fixed: AMD x2.", "Com este modo Souls a gera\xC3\xA7\xC3\xA3o de quadros \xC3\xA9 fixa: AMD x2.", "Avec ce mode Souls, la g\xC3\xA9n\xC3\xA9ration d'images est fixe : AMD x2.", "Con questa modalit\xC3\xA0 Souls la generazione di fotogrammi \xC3\xA8 fissa: AMD x2.", "Mit diesem Souls-Modus ist die Bildgenerierung fest: AMD x2."}},
 	{{"En los modos Souls ligero, equilibrado y low profile va siempre el nuestro en Ultra.", "The Souls Light, Balanced and low profile modes always use ours on Ultra.", "Os modos Souls Leve, Equilibrado e low profile usam sempre o nosso em Ultra.", "Les modes Souls L\xC3\xA9ger, \xC3\x89quilibr\xC3\xA9 et low profile utilisent toujours le n\xC3\xB4tre en Ultra.", "Le modalit\xC3\xA0 Souls Leggera, Bilanciata e low profile usano sempre il nostro su Ultra.", "Die Souls-Modi Leicht, Ausgewogen und Low Profile nutzen immer unseres auf Ultra."}},
@@ -1640,7 +1646,7 @@ void SetLanguage(const std::string& id) {
 
 const char* Language() { return kMenuLanguages[g_lang]; }
 
-const char* T(const char* es) {
+static const char* TText(const char* es) {
 	if (es == nullptr) return es;
 	if (g_lang == 0) { // (i18n) Spanish: the key itself; only the self-check looks it up
 		if (*es != '\0' && std::strncmp(es, "##", 2) != 0) {
@@ -1670,6 +1676,25 @@ const char* T(const char* es) {
 		return es;
 	}
 	return Text(row);
+}
+
+// (iconos-xbox) With Xbox buttons in use (settings.ini iconos_botones, or an Xbox / XInput pad with "Automatico"), the
+// PlayStation names in the texts become Xbox's (Cruz (A) -> A, Circulo -> B, L1 -> LB, OPTIONS -> MENU...): the same
+// style as the game's icons (local/iconos-botones.h). Only a text that changes is kept (by content, per thread).
+const char* T(const char* es) {
+	const char* t = TText(es);
+	if (t == nullptr || *t == '\0' || !ButtonIcons::UseXbox()) return t;
+	static thread_local std::unordered_map<std::string, std::string> xbox;
+	static thread_local std::unordered_map<std::string, bool>        same;
+	const std::string key(t);
+	if (auto it = xbox.find(key); it != xbox.end()) return it->second.c_str();
+	if (same.count(key) != 0) return t;
+	std::string out = ButtonIcons::XboxText(key);
+	if (out == key) {
+		if (same.size() < 20000) same.emplace(key, true);
+		return t;
+	}
+	return xbox.emplace(key, std::move(out)).first->second.c_str();
 }
 
 std::string DetectWindowsLanguage() {

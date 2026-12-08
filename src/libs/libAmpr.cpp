@@ -20,6 +20,7 @@
 #include "pvp-bots.h" // (pvp-bots1) KYTY_PVP_BOTS=1
 #include "niebla-multi.h" // (niebla2) the host-only light fogs: the game reads its scripts through AMPR
 #include "menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
+#include "iconos-botones.h" // (iconos-xbox) KYTY_BUTTON_ICONS: los iconos de botones al estilo Xbox
 #include "scene-tags.h"
 #include "subida-carga.h" // (subida-carga, KYTY_SUBIDA_CARGA)
 #include "shader-gate.h"
@@ -2325,6 +2326,11 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 // del disco no se toca. Con el randomizer apagado: una comparación de un bool estático por lectura.
 static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offset,
                                uint64_t destination, uint64_t size, uint64_t* bytes_read) {
+	// (iconos-xbox) ui/textures/buttonicons/_ps5/ps4_*.ctxr: the Xbox copy (same size and layout) when Xbox is in use.
+	if (host_path.find("buttonicons") != std::string::npos) {
+		if (const auto icon = ButtonIcons::RedirectRead(Common::PathFromUtf8(host_path)); !icon.empty())
+			return ReadHostFileToGuestRaw(Common::PathToString(icon), file_offset, destination, size, bytes_read);
+	}
 	// (menu-nativo-ui) KYTY_MENU_NATIVO=1: the Options page and its texts from the port's copies.
 	if (MenuNativoUi::g_on.load(std::memory_order_relaxed)) {
 		if (const auto ui = MenuNativoUi::RedirectRead(Common::PathFromUtf8(host_path)); !ui.empty())

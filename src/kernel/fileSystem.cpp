@@ -21,6 +21,7 @@
 #include "local/rando-msb.h" // (randomizer)
 #include "local/pvp-bots.h"  // (pvp-bots1) KYTY_PVP_BOTS=1
 #include "local/niebla-multi.h" // (niebla1) the host-only light fogs, passable online with the F3 summons
+#include "local/iconos-botones.h" // (iconos-xbox) los iconos de botones del juego al estilo Xbox
 #include "local/menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1: the port's rows in the game's Options
 #include "local/golpes.h"    // (golpes) KYTY_TECHO=1
 #include "local/soft-release.h"
@@ -637,6 +638,8 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 					open_name = std::move(copy);
 				} else if (auto args = Loader::GameArgs::RedirectRead(file->real_name); !args.empty()) {
 					open_name = std::move(args);
+				} else if (auto icon = ButtonIcons::RedirectRead(file->real_name); !icon.empty()) { // (iconos-xbox)
+					open_name = std::move(icon);
 				} else if (auto ui = MenuNativoUi::RedirectRead(file->real_name); !ui.empty()) { // (menu-nativo-ui)
 					open_name = std::move(ui);
 				} else if (RandoMsb::CrossOn()) { // (randomizer, fase 2: el MSB con enemigos de otros mundos)

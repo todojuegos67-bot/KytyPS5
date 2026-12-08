@@ -49,6 +49,7 @@
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/startupProgress.h"
+#include "local/iconos-botones.h" // (iconos-xbox) el tipo del mando para "Iconos de botones: Automatico"
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -527,6 +528,13 @@ static void GameEventFinger([[maybe_unused]] const EventFinger& f) {
 // A pad at a device index opened once and connected (a pad mapped late is opened by GenericJoystickAdded; its
 // "controller added", if one still comes, finds it open).
 static void OpenPadAt(int index) {
+	{ // (iconos-xbox) The last pad seen: PlayStation's (DualSense / DualShock) or another (XInput, Xbox...).
+		const auto type = SDL_GameControllerTypeForIndex(index);
+		if (type != SDL_CONTROLLER_TYPE_UNKNOWN || SDL_IsGameController(index) == SDL_TRUE)
+			ButtonIcons::g_pad_kind = type == SDL_CONTROLLER_TYPE_PS3 || type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5
+			                              ? ButtonIcons::kPs
+			                              : ButtonIcons::kXbox;
+	}
 	const SDL_JoystickID instance = SDL_JoystickGetDeviceInstanceID(index);
 	if (instance >= 0 && SDL_GameControllerFromInstanceID(instance) != nullptr) {
 		Controller::Connect(instance);
