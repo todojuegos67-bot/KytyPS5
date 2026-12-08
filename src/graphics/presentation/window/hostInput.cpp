@@ -33,6 +33,10 @@
 #include <string>
 #include <string_view>
 
+namespace Libs::LibKernel::Memory {
+bool NativeGuardedRead(void* destination, const void* guest, uint64_t size); // (kbm-menu) kernel/memory.h
+} // namespace Libs::LibKernel::Memory
+
 namespace Libs::Graphics {
 
 namespace {
@@ -1258,6 +1262,104 @@ void KbmLeftStick() {
 	                    std::clamp(value(s[2], s[3]), 0, 255));
 }
 
+// (kbm-menu) In the game's menus WASD (the keys of the left stick) and the arrow keys also press the d-pad.
+// [Ghidra, eboot 01.007.000] The game turns each pad read into a 64-bit mask (FUN_00b93240): the scePad buttons, plus
+// the left stick as four digital keys (bits 32-35: byte < 0x2b / > 0xd3, DAT_025110cc) and the right stick (36-39). Its
+// gamepad generator (FUN_00b92620) sets the actions bound to those keys (key -> mask table DAT_025110d0; the bindings
+// FUN_00b22170 via FUN_00b17830 {action, key, value, state 2 pressed / 6 held}): the UI's generic up/down/left/right
+// (actions 0x8e-0x95) take the d-pad (keys 0xc-0xf) AND the stick (keys 0x11-0x14), so the keyboard's full stick
+// (0 / 255) already reaches the generic lists. The archstone warp menu ("ArchstoneWarpMenu", opened by FUN_00214a70
+// through UIManager FUN_00de5da0, scenes Int_World_Selection / Int_Archstone_Selection, its UI in uiarchstonetravel.cgpr)
+// does not move with the stick: it reads the d-pad. So while a menu is up the WASD keys press the d-pad too (the stick
+// stays as it was), the game's own repeat (cp11_controls_repeatDelay 0.2 s / repeatInterval 0.067 s, FUN_0069aa40)
+// works on a held d-pad as on the pad. A menu is up when UIManager::HasOpenMenus (FUN_00de2750: byte +0x848 of
+// q[eboot+0x329b050], set by FUN_00de9400 when its menu stack [+0x1260, +0x1268) is not empty), as ds-menu-nativo.inc
+// reads it. Only a key pressed while a menu is up presses the d-pad (W held from the walk into a pop-up does not: the
+// d-pad switches spells / items in play). KYTY_KBM_MENU_DPAD=0: off.
+struct KbmMenuDpad {
+	bool                    on = [] {
+		const char* v = std::getenv("KYTY_KBM_MENU_DPAD");
+		return v == nullptr || v[0] != '0';
+	}();
+	bool                    menu = false;
+	int64_t                 next_ns = 0;
+	std::array<bool, 4>     wasd {};   // left, right, up, down (as stick_keys): pressed while a menu was up
+	std::array<bool, 4>     arrows {}; // the arrow keys, the same order
+	uint32_t                pressed = 0; // the d-pad buttons pressed here
+	std::string             scene;
+};
+KbmMenuDpad g_kbm_menu;
+constexpr std::array<uint32_t, 4> KBM_DPAD = {Controller::PAD_BUTTON_LEFT, Controller::PAD_BUTTON_RIGHT,
+                                              Controller::PAD_BUTTON_UP, Controller::PAD_BUTTON_DOWN};
+
+// The scene on top of the game's menu stack (FUN_00de5030 "Active Menu Stack Scenes": 0x18-byte entries, +0 the scene,
+// its name the C string at scene+4), for the log line only.
+std::string KbmMenuTopScene(uint64_t mgr) {
+	uint64_t b = 0, e = 0, scene = 0;
+	char     name[33] = {};
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(&b, reinterpret_cast<const void*>(mgr + 0x1260), 8) ||
+	    !Libs::LibKernel::Memory::NativeGuardedRead(&e, reinterpret_cast<const void*>(mgr + 0x1268), 8) || e <= b ||
+	    e - b > 0x18 * 64 || !Libs::LibKernel::Memory::NativeGuardedRead(&scene, reinterpret_cast<const void*>(e - 0x18), 8) ||
+	    scene < 0x10000 || !Libs::LibKernel::Memory::NativeGuardedRead(name, reinterpret_cast<const void*>(scene + 4), 32))
+		return {};
+	for (char& c: name)
+		if (c != 0 && (c < 32 || c > 126)) c = '?';
+	return name;
+}
+
+// UIManager::HasOpenMenus, read at most every 100 ms (`force`: now). Only once the game flips frames (its eboot is up).
+bool KbmMenuOpen(bool force) {
+	auto& m = g_kbm_menu;
+	if (!m.on || g_kbm.flips.load(std::memory_order_relaxed) == 0) return false;
+	const int64_t now = KbmNow();
+	if (!force && now < m.next_ns) return m.menu;
+	m.next_ns              = now + 100000000;
+	constexpr uint64_t ptr = 0x900000000ull + 0x329b050ull; // [G] the UIManager singleton
+	uint64_t           mgr = 0;
+	uint8_t            open = 0;
+	const bool menu = Libs::LibKernel::Memory::NativeGuardedRead(&mgr, reinterpret_cast<const void*>(ptr), 8) && mgr >= 0x10000 &&
+	                  (mgr & 7) == 0 && Libs::LibKernel::Memory::NativeGuardedRead(&open, reinterpret_cast<const void*>(mgr + 0x848), 1) &&
+	                  open == 1;
+	if (menu != m.menu) {
+		m.menu  = menu;
+		m.scene = menu ? KbmMenuTopScene(mgr) : std::string();
+		std::printf("[kbm-menu] menu del juego %s%s%s%s\n", menu ? "abierto" : "cerrado", menu ? " (escena '" : "", m.scene.c_str(),
+		            menu ? "'): W/A/S/D y flechas = cruceta" : ": W/A/S/D = moverse, cruceta en 1/2/Q/R");
+		std::fflush(stdout);
+	}
+	return m.menu;
+}
+
+// The d-pad as the menu keys want it now (a menu closed: everything released).
+void KbmMenuApply() {
+	auto&    m    = g_kbm_menu;
+	uint32_t want = 0;
+	if (!m.menu) m.wasd = {}, m.arrows = {};
+	for (std::size_t d = 0; d < 4; ++d)
+		if (m.wasd[d] || m.arrows[d]) want |= KBM_DPAD[d];
+	const uint32_t diff = want ^ m.pressed;
+	for (const auto b: KBM_DPAD)
+		if ((diff & b) != 0) SetButton(b, (want & b) != 0);
+	m.pressed = want;
+}
+
+// A WASD key (stick direction d: left, right, up, down) or an arrow key went down / up.
+void KbmMenuKey(std::size_t d, bool down, bool arrow) {
+	auto& m = g_kbm_menu;
+	if (!m.on || d >= 4) return;
+	const bool menu = KbmMenuOpen(down);
+	auto&      set  = arrow ? m.arrows : m.wasd;
+	set[d]          = down && menu;
+	KbmMenuApply();
+}
+
+// While the menu keys hold the d-pad: a menu that closed meanwhile releases it (checked at the next key / mouse event).
+void KbmMenuTick() {
+	if (g_kbm_menu.pressed == 0) return;
+	KbmMenuOpen(false);
+	KbmMenuApply();
+}
+
 void KbmControl(std::size_t control, bool down) {
 	if (control == KBM_WALK) {
 		g_kbm.walking = down;
@@ -1270,6 +1372,7 @@ void KbmControl(std::size_t control, bool down) {
 		const std::size_t i = (info.axis == Controller::Axis::LeftX ? 0 : 2) + (info.positive ? 1 : 0);
 		g_kbm.stick_keys[i] = down;
 		KbmLeftStick();
+		KbmMenuKey(i, down, false); // (kbm-menu)
 		return;
 	}
 	SetControl(control, down);
@@ -1497,11 +1600,13 @@ void HostInputFocus(bool focused) {
 	} else {
 		KbmCapture(false);
 		Controller::ResetInputState();
+		g_kbm_menu.wasd = {}, g_kbm_menu.arrows = {}, g_kbm_menu.pressed = 0; // (kbm-menu: the state was cleared)
 	}
 }
 
 bool HostInputMouseMotion(int dx, int dy) {
 	if (g_kbm.enabled) KbmApplyLive(); // (raton2)
+	if (g_kbm.enabled) KbmMenuTick();  // (kbm-menu)
 	if (!g_kbm.enabled && !g_kbm.mouse_only) return false;
 	// (11-09) Started straight into the game (menu_inicio=0, no launcher before it), the window can get its focus before
 	// keyboard and mouse is set up, so the focus capture never happened and the mouse did not turn the camera. The first
@@ -1566,8 +1671,14 @@ void HostInputKey(int key_code, bool down) {
 			if (down) KbmCapture(false);
 			return;
 		}
+		KbmMenuTick(); // (kbm-menu)
 		const auto* b = KbmFind(key == SDLK_ESCAPE ? SDLK_TAB : key, 0, false); // Esc, released: Options' key
-		if (b != nullptr) KbmControl(b->control, down);
+		if (b != nullptr) {
+			KbmControl(b->control, down);
+		} else if (key == SDLK_LEFT || key == SDLK_RIGHT || key == SDLK_UP || key == SDLK_DOWN) {
+			// (kbm-menu) The arrow keys (unless mapped): the d-pad in the game's menus, nothing in play.
+			KbmMenuKey(key == SDLK_LEFT ? 0 : key == SDLK_RIGHT ? 1 : key == SDLK_UP ? 2 : 3, down, true);
+		}
 		return;
 	}
 	const auto& map = GetInputMap();
