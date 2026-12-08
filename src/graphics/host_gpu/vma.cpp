@@ -1142,7 +1142,24 @@ bool QueueLate(GraphicContext* graphics, DestroyJob job) {
 	if (!LocalVulkanRecording::DeferredSubmitEnabled()) return false; // (otro hilo, sin grabador: como antes)
 	constexpr uint64_t Tope = uint64_t {256} << 20u;
 	const uint64_t     pendiente = EsperasRender::g_dif_pendientes_bytes.load(std::memory_order_relaxed);
-	bool               cabe      = pendiente + job.bytes <= Tope;
+	// (tope-vram) Log 20261208-231332-495 (8316407): 144 destrucciones dispersas "hechas en el render por el tope de VRAM"
+	// (83/19/31/11 por ventana de 5 s) con la VRAM al 44 % del presupuesto ([vram-drv] proceso 6636 / 15209 MiB): las
+	// rechazaba el tope fijo de 256 MiB pendientes (rafagas de 775-1612 retiradas por cambio de mundo, que se anotan antes
+	// de que Kyty.Record llegue a ellas). En el render, vkDestroyImage es directa: vacia el grabador -> [grabador-lento]
+	// "el hilo de render espero 6-22 ms" desde Wrapped_vkDestroyImage <- FinishSparseDestroy, 14 lineas = 156 ms, y las
+	// 29 muestras seguidas del tiron de 91.9 ms en Stream::Drain <- BeforeDirect. Lo que protege la VRAM es la segunda
+	// condicion (uso + pendiente + esta <= 90 % del presupuesto, que ya cuenta lo pendiente): basta ella.
+	// KYTY_DESTRUIR_TOPE_VRAM=1 por defecto (solo el 90 %); =0 como antes (tambien 256 MiB pendientes).
+	static const bool solo_vram = [] {
+		const char* v = std::getenv("KYTY_DESTRUIR_TOPE_VRAM");
+		const bool  r = !(v != nullptr && v[0] == '0');
+		std::printf("[destruir-diferido] KYTY_DESTRUIR_TOPE_VRAM=%d: %s\n", r ? 1 : 0,
+		            r ? "tope solo por la VRAM (uso + pendiente <= 90 %% del presupuesto), sin el de 256 MiB pendientes"
+		              : "como antes (256 MiB pendientes y 90 %% del presupuesto)");
+		std::fflush(stdout);
+		return r;
+	}();
+	bool               cabe      = solo_vram || pendiente + job.bytes <= Tope;
 	if (cabe && graphics != nullptr && job.bytes != 0) {
 		const uint64_t budget = graphics->GetTotalMemoryBudget(false);
 		cabe = budget != 0 && graphics->GetDeviceMemoryUsage() + pendiente + job.bytes <= budget / 10u * 9u;

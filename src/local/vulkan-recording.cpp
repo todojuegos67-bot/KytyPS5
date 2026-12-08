@@ -545,6 +545,23 @@ bool TejReplayPush(uint32_t id, const uint64_t* p, const uint64_t* e, VkCommandB
     fn(cb, point, layout, set, count, s.writes.data());
     return true;
 }
+// (drenar-directas) KYTY_DRENAR_DIRECTAS (por defecto 1; =0 como antes): consultas del dispositivo fisico, requisitos de
+// memoria y creacion de objetos nuevos (vkCreateImage/Buffer/ShaderModule/Pipelines...) sin vaciar el grabador. Log
+// 20261208-231332-495: 12 esperas del render de 4-18 ms (101 ms) en vkGetPhysicalDevice(Sparse)ImageFormatProperties
+// <- CreateSparseImage / Image::Image <- TexAnticipadaDrain; ningun paquete encolado puede nombrar un objeto aun no creado.
+inline bool SinVaciarDirectas() {
+    static const bool on = [] {
+        const char* v = std::getenv("KYTY_DRENAR_DIRECTAS");
+        const bool  r = !(v != nullptr && v[0] == '0');
+        std::printf("[drenar-directas] KYTY_DRENAR_DIRECTAS=%d: %s\n", r ? 1 : 0,
+                    r ? "consultas del dispositivo fisico, requisitos de memoria y vkCreate* de objetos nuevos sin vaciar el "
+                        "grabador (Kyty.Record)"
+                      : "como antes (vacian el grabador)");
+        std::fflush(stdout);
+        return r;
+    }();
+    return on;
+}
 #include "local-vulkan-recording.inc"
 } // namespace
 

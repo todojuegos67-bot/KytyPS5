@@ -59,6 +59,7 @@
 #include <memory>
 #include <mutex>
 #include <condition_variable>
+#include <bit>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -642,22 +643,62 @@ bool AllInSet(uint64_t begin, uint64_t end) {
 }
 // "out": the pages of [begin, end) leave the set (generations bumped first); true: one that was in it was written by
 // the emulator meanwhile (its write watch holds the emulator's bits: to be reset).
+// (guardian-rapido) Log 20261208-231332-495 (8316407): 106 muestras de los tirones con el RIP dentro de Leave (hilo del
+// juego 97 % emulador, dormido 1 %: CPU, no un cerrojo), <- HookFree <- CoalesceSpans <- UnmapBacking (84 seguidas en el
+// tiron de 160.5 ms). Antes una FindChunk (cerrojo compartido + hash) por cada 2 MiB del rango y dos RMW atomicos por
+// pagina: un rango de GiB de huecos libres eran cientos de miles de busquedas, dos veces por llamada. Ahora: si el rango
+// tiene mas trozos de 2 MiB que trozos hay en el mapa, se recorren los del mapa que caen dentro; y por trozo, una mascara
+// por palabra de 64 paginas (mismo resultado: fuera del conjunto, "ew" borrado, any = alguna dentro y escrita).
+std::atomic<uint64_t> g_leave_big {0};
+bool RapidoOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_GUARDIAN_RAPIDO");
+		const bool  r = !(v != nullptr && v[0] == '0');
+		std::printf("[guardian] KYTY_GUARDIAN_RAPIDO=%d: %s\n", r ? 1 : 0,
+		            r ? "unir marcadores libres sin recorrer el conjunto; salidas de rangos grandes solo por los trozos que existen"
+		              : "como antes");
+		std::fflush(stdout);
+		return r;
+	}();
+	return on;
+}
+void LeaveChunk(Chunk* c, uint64_t chunk, uint64_t begin, uint64_t end, bool& any) {
+	std::lock_guard lock(c->m);
+	c->gen.fetch_add(1, std::memory_order_acq_rel);
+	const uint64_t from = (std::max(begin, chunk << ChunkShift) >> 12u) & 511u;
+	const uint64_t to   = ((std::min(end, (chunk + 1) << ChunkShift) - 1) >> 12u) & 511u; // (inclusive)
+	uint64_t       out  = 0;
+	for (uint64_t w = from >> 6u; w <= to >> 6u; ++w) {
+		const uint64_t lo     = w == (from >> 6u) ? (from & 63u) : 0;
+		const uint64_t hi     = w == (to >> 6u) ? (to & 63u) : 63;
+		const uint64_t mask   = (hi == 63 ? ~uint64_t {0} : ((uint64_t {1} << (hi + 1)) - 1)) & ~((uint64_t {1} << lo) - 1);
+		const uint64_t was_in = c->bits[w].fetch_and(~mask, std::memory_order_acq_rel) & mask;
+		const uint64_t wrote  = c->ew[w].fetch_and(~mask, std::memory_order_acq_rel) & mask;
+		out += static_cast<uint64_t>(std::popcount(was_in));
+		if ((was_in & wrote) != 0) any = true;
+	}
+	if (out != 0) g_out_pages.fetch_add(out, std::memory_order_relaxed);
+}
 bool Leave(uint64_t begin, uint64_t end) {
 	bool any = false;
-	for (uint64_t chunk = begin >> ChunkShift; chunk <= ((end - 1) >> ChunkShift); ++chunk) {
+	if (end <= begin) return false;
+	const uint64_t first = begin >> ChunkShift, last = (end - 1) >> ChunkShift;
+	if (last - first >= 64 && RapidoOn()) {
+		std::shared_lock lock(g_map_mutex);
+		if (last - first + 1 > g_chunks.size()) { // (guardian-rapido) rango grande: solo los trozos que existen
+			g_leave_big.fetch_add(1, std::memory_order_relaxed);
+			std::vector<std::pair<uint64_t, Chunk*>> in_range;
+			for (const auto& [key, c]: g_chunks)
+				if (key >= first && key <= last) in_range.emplace_back(key, c);
+			lock.unlock(); // (los trozos nunca se liberan; uno creado despues no tiene paginas de antes de esta llamada)
+			for (const auto& [key, c]: in_range) LeaveChunk(c, key, begin, end, any);
+			return any;
+		}
+	}
+	for (uint64_t chunk = first; chunk <= last; ++chunk) {
 		Chunk* c = FindChunk(chunk << ChunkShift, false);
 		if (c == nullptr) continue;
-		std::lock_guard lock(c->m);
-		c->gen.fetch_add(1, std::memory_order_acq_rel);
-		const uint64_t from = std::max(begin, chunk << ChunkShift), to = std::min(end, (chunk + 1) << ChunkShift);
-		for (uint64_t page = from; page < to; page += 0x1000) {
-			const uint64_t i    = (page >> 12u) & 511u;
-			const uint64_t mask = uint64_t {1} << (i & 63u);
-			const bool was_in = (c->bits[i >> 6u].fetch_and(~mask, std::memory_order_acq_rel) & mask) != 0;
-			const bool wrote  = (c->ew[i >> 6u].fetch_and(~mask, std::memory_order_acq_rel) & mask) != 0;
-			if (was_in) g_out_pages.fetch_add(1, std::memory_order_relaxed);
-			if (was_in && wrote) any = true;
-		}
+		LeaveChunk(c, chunk, begin, end, any);
 	}
 	return any;
 }
@@ -824,10 +865,21 @@ LPVOID WINAPI HookAllocEx(HANDLE h, LPVOID a, SIZE_T s, DWORD t, DWORD p) {
 PVOID WINAPI HookAlloc2(HANDLE h, PVOID a, SIZE_T s, ULONG t, ULONG p, MEM_EXTENDED_PARAMETER* x, ULONG n) {
 	return Around(a, s, [&] { return g_alloc2(h, a, s, t, p, x, n); });
 }
+// (guardian-rapido) MEM_COALESCE_PLACEHOLDERS solo une marcadores LIBRES contiguos (falla si algo del rango no lo es): no
+// hay paginas comprometidas, ninguna cambia de estado ni puede estar en el conjunto (salieron al liberarse). Sin Leave
+// (CoalesceSpans <- UnmapBacking: rangos de GiB). KYTY_GUARDIAN_RAPIDO=0: como antes.
+std::atomic<uint64_t> g_unir_saltados {0};
+inline bool SoloUnir(DWORD t) {
+	if ((t & MEM_COALESCE_PLACEHOLDERS) == 0 || !RapidoOn()) return false;
+	g_unir_saltados.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
 BOOL WINAPI HookFree(LPVOID a, SIZE_T s, DWORD t) {
+	if (SoloUnir(t)) return g_free(a, s, t);
 	return Around(a, s, [&] { return g_free(a, s, t); });
 }
 BOOL WINAPI HookFreeEx(HANDLE h, LPVOID a, SIZE_T s, DWORD t) {
+	if (SoloUnir(t)) return g_free_ex(h, a, s, t);
 	return Around(a, s, [&] { return g_free_ex(h, a, s, t); });
 }
 PVOID WINAPI HookMap3(HANDLE f, HANDLE h, PVOID a, ULONG64 o, SIZE_T s, ULONG t, ULONG p, MEM_EXTENDED_PARAMETER* x, ULONG n) {
@@ -924,11 +976,12 @@ void Line() {
 	            "(syscall) %.0f/s, rechazadas %.0f/s, carreras perdidas %.0f/s | salidas: paginas %.0f/s, resets %.0f/s, "
 	            "reservas/liberaciones %.0f/s, vaciados %.0f/s | VERIFICA muestras %.0f/s, ESCRITURAS NO VISTAS %llu (total) | "
 	            "toma de la GPU (KYTY_GUARDIAN_TOMA): resets saltados %.0f/s, hechos %.0f/s, carreras %.0f/s; paginas del conjunto "
-	            "no dadas por escritas %.0f/s; resets al reservar encima %.0f/s\n",
+	            "no dadas por escritas %.0f/s; resets al reservar encima %.0f/s | KYTY_GUARDIAN_RAPIDO: uniones de marcadores sin recorrer "
+	            "%.0f/s, salidas de rangos grandes por el mapa %.0f/s\n",
 	            s, AbOn() ? 1 : 0, g_broken.load() ? " APAGADO POR VERIFICA" : "", r(g_skip_reset), r(g_skip_check), r(g_in_pages),
 	            r(g_in_checks), r(g_in_refused), r(g_lost_race), r(g_out_pages), r(g_out_resets), r(g_invalidations), r(g_clears),
 	            r(g_verify_samples), static_cast<unsigned long long>(g_verify_missed.load()), r(g_toma_skip), r(g_toma_reset),
-	            r(g_toma_race), r(g_filtered), r(g_alloc_resets));
+	            r(g_toma_race), r(g_filtered), r(g_alloc_resets), r(g_unir_saltados), r(g_leave_big));
 	std::fflush(stdout);
 }
 } // namespace Guardian

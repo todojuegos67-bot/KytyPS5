@@ -75,7 +75,29 @@ def generate(registry, header):
                       # resources are already destroyed.
                       'vkFreeMemory', 'vkAllocateMemory', 'vkMapMemory', 'vkMapMemory2', 'vkMapMemory2KHR', 'vkUnmapMemory',
                       'vkUnmapMemory2', 'vkUnmapMemory2KHR', 'vkBindImageMemory', 'vkBindImageMemory2',
-                      'vkBindImageMemory2KHR', 'vkBindBufferMemory', 'vkBindBufferMemory2', 'vkBindBufferMemory2KHR'}
+                      'vkBindImageMemory2KHR', 'vkBindBufferMemory', 'vkBindBufferMemory2', 'vkBindBufferMemory2KHR',
+                      # (drenar-directas) Log 20261208-231332-495 (8316407): [grabador-lento] "el hilo de render espero
+                      # 4-18 ms a vaciar Kyty.Record" desde Wrapped_vkGetPhysicalDeviceSparseImageFormatProperties (11 = 94 ms)
+                      # y vkGetPhysicalDeviceImageFormatProperties (CreateSparseImage / Image::Image <- InsertImage <-
+                      # TexAnticipadaDrain), y antes vkCreateBuffer / vkCreateShaderModule (TileManager::CreatePipeline).
+                      # Consultas del dispositivo fisico, requisitos de memoria y objetos NUEVOS: ningun paquete encolado
+                      # puede nombrarlos (un handle solo se reutiliza tras su destruccion, que va en orden en el flujo),
+                      # no tocan pools de comandos ni parametros sincronizados externamente. Al quitar la primera, la
+                      # espera pasaba a la siguiente (vkCreateImage, vkGetImage*MemoryRequirements): todas juntas.
+                      }
+    # (drenar-directas) Las nuevas, con interruptor KYTY_DRENAR_DIRECTAS (por defecto 1: sin vaciar; =0 como antes).
+    NEW_NO_DRAIN = {'vkCreateImage', 'vkCreateBuffer', 'vkCreateBufferView', 'vkCreateShaderModule',
+                      'vkCreatePipelineLayout', 'vkCreateGraphicsPipelines', 'vkCreateComputePipelines',
+                      'vkGetImageMemoryRequirements', 'vkGetImageMemoryRequirements2', 'vkGetImageMemoryRequirements2KHR',
+                      'vkGetBufferMemoryRequirements', 'vkGetBufferMemoryRequirements2', 'vkGetBufferMemoryRequirements2KHR',
+                      'vkGetImageSparseMemoryRequirements', 'vkGetImageSparseMemoryRequirements2',
+                      'vkGetImageSparseMemoryRequirements2KHR', 'vkGetDeviceBufferMemoryRequirements',
+                      'vkGetDeviceBufferMemoryRequirementsKHR', 'vkGetDeviceImageMemoryRequirements',
+                      'vkGetDeviceImageMemoryRequirementsKHR', 'vkGetDeviceImageSparseMemoryRequirements',
+                      'vkGetDeviceImageSparseMemoryRequirementsKHR', 'vkGetImageSubresourceLayout'}
+    def new_no_drain(name):
+        # (drenar-directas) Todo vkGetPhysicalDevice* / vkEnumerate*: capacidades del dispositivo fisico, sin estado.
+        return name in NEW_NO_DRAIN or name.startswith('vkGetPhysicalDevice') or name.startswith('vkEnumerate')
     # Live `tracem`: a GPU timestamp after each emulator-side work command (LiveTrace::VulkanMark);
     # the ids are the tags tools/local/live-trace.py marks prints by name.
     MARK_IDS = {'vkCmdDispatch': 1, 'vkCmdDispatchIndirect': 2, 'vkCmdDispatchBase': 3,
@@ -251,7 +273,9 @@ def generate(registry, header):
         # A progress query observes previously submitted work and neither
         # accesses a command pool nor executes commands still being recorded.
         # Preserve the real query; do not wait for our CPU recording queue.
-        if name not in NO_DRAIN_CALLS:
+        if new_no_drain(name) and name not in NO_DRAIN_CALLS:
+            declarations.append('    if (!SinVaciarDirectas()) BeforeDirect();')
+        elif name not in NO_DRAIN_CALLS:
             declarations.append('    BeforeDirect();')
         if mark:
             declarations.append(f'    original.{name}({", ".join(pnames)});')
