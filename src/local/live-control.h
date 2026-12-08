@@ -1460,6 +1460,7 @@ inline void Start() {
 	g_render_thread = LocalPlatform::CurrentThreadHandle();
 	g_render_tid.store(LocalPlatform::ThreadId());
 	LiveCensus::g_render = true;
+	EsperasRender::t_render = true; // (destruir-diferido: llamadas al driver medidas en el render)
 	LiveCounters::g_single_writer = true;
 	(void)LocalPlatform::CurrentThreadStack(&g_stack_low, &g_stack_high);
 	TironPila::RegistraHilo("render", LocalPlatform::ThreadId(), g_stack_low, g_stack_high); // (tiron-pila)

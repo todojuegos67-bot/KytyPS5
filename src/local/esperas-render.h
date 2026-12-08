@@ -53,6 +53,27 @@ inline std::atomic<uint64_t> g_sparse_us {0};
 inline std::atomic<int>      g_arranque_estado {0};
 inline std::atomic<uint64_t> g_arranque_hechos {0}, g_arranque_recetas {0}, g_arranque_ms {0};
 
+// (destruir-diferido) Llamadas al driver medidas: en el hilo de render (t_render) y en Kyty.Destruir (lo diferido).
+inline thread_local bool t_render = false; // (lo pone el hilo de render: live-control.h, junto a LiveCensus::g_render)
+enum Drv : int { DrvAsignar, DrvLiberar, DrvDestruirDispersa, DrvDestruirVma, DrvHilo, DrvN };
+inline std::atomic<uint64_t> g_drv_n[DrvN] {}, g_drv_us[DrvN] {}, g_drv_max[DrvN] {};
+inline std::atomic<uint64_t> g_dif_encoladas {0}, g_dif_rechazadas {0}, g_dif_pendientes_bytes {0};
+struct DrvScope {
+	int                                   k;
+	bool                                  on;
+	std::chrono::steady_clock::time_point t;
+	explicit DrvScope(int kind, bool force = false): k(kind), on(force || t_render), t(on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {}) {}
+	~DrvScope() {
+		if (!on) return;
+		const auto us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t).count());
+		g_drv_n[k].fetch_add(1, std::memory_order_relaxed);
+		g_drv_us[k].fetch_add(us, std::memory_order_relaxed);
+		for (uint64_t m = g_drv_max[k].load(std::memory_order_relaxed); us > m && !g_drv_max[k].compare_exchange_weak(m, us);) {}
+	}
+	DrvScope(const DrvScope&)            = delete;
+	DrvScope& operator=(const DrvScope&) = delete;
+};
+
 // Hilo de render (LiveControl::Flip). `waits_ns`: LiveCensus::g_waits_ns (gpu, lectura, descarga, compilacion, grabador);
 // `upload_us`: Raiz::g_up_wait_us; `draw_us`: LiveCounters AsyncDrawWaitUs.
 inline void Report(const int64_t* waits_ns, uint64_t upload_us, uint64_t draw_us) {
@@ -79,7 +100,16 @@ inline void Report(const int64_t* waits_ns, uint64_t upload_us, uint64_t draw_us
 		suma += cur[i] - prev[i];
 		total += cur[i];
 	}
-	if (suma == 0) return;
+	uint64_t drv_n[DrvN] {}, drv_us[DrvN] {}, drv_max[DrvN] {}, drv_total = 0;
+	for (int k = 0; k < DrvN; ++k) {
+		drv_n[k]   = g_drv_n[k].exchange(0, std::memory_order_relaxed);
+		drv_us[k]  = g_drv_us[k].exchange(0, std::memory_order_relaxed);
+		drv_max[k] = g_drv_max[k].exchange(0, std::memory_order_relaxed);
+		drv_total += drv_n[k];
+	}
+	const uint64_t dif_n = g_dif_encoladas.exchange(0, std::memory_order_relaxed);
+	const uint64_t dif_r = g_dif_rechazadas.exchange(0, std::memory_order_relaxed);
+	if (suma == 0 && drv_total == 0 && dif_n == 0 && dif_r == 0) return;
 	std::printf("[esperas-render] %.1f s: render parado esperando %.1f ms (%.1f ms/s) | por tipo, ms ahora (desde el inicio):",
 	            secs, static_cast<double>(suma) / 1000.0, static_cast<double>(suma) / 1000.0 / secs);
 	for (int i = 0; i < Tipos; ++i)
@@ -95,6 +125,16 @@ inline void Report(const int64_t* waits_ns, uint64_t upload_us, uint64_t draw_us
 	            static_cast<unsigned long long>(g_arranque_ms.load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(g_compute_boot_n.load(std::memory_order_relaxed)),
 	            static_cast<double>(g_compute_boot_us.load(std::memory_order_relaxed)) / 1000.0);
+	static const char* const drv_nombres[DrvN] = {"vkAllocateMemory", "vkFreeMemory", "vkDestroyImage(dispersa)",
+	                                              "vmaDestroyImage", "Kyty.Destruir (fuera del render)"};
+	std::printf("[esperas-render] driver en el render (%.1f s; n / ms / mayor ms):", secs);
+	for (int k = 0; k < DrvN; ++k)
+		std::printf(" %s %llu / %.1f / %.2f%s", drv_nombres[k], static_cast<unsigned long long>(drv_n[k]),
+		            static_cast<double>(drv_us[k]) / 1000.0, static_cast<double>(drv_max[k]) / 1000.0, k + 1 < DrvN ? ";" : "");
+	std::printf(" | destruccion diferida (KYTY_DESTRUIR_DIFERIDO): %llu enviadas al hilo, %llu hechas en el render por el tope "
+	            "de VRAM, %.1f MiB pendientes ahora\n",
+	            static_cast<unsigned long long>(dif_n), static_cast<unsigned long long>(dif_r),
+	            static_cast<double>(g_dif_pendientes_bytes.load(std::memory_order_relaxed)) / 1048576.0);
 	std::fflush(stdout);
 	for (int i = 0; i < Tipos; ++i) prev[i] = cur[i];
 	(void)total;

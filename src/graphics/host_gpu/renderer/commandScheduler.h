@@ -57,6 +57,9 @@ public:
 	void           AddLaneWaits(SubmitInfo& submit);
 	void           EnableLanes();
 	[[nodiscard]] int Lane() const noexcept { return m_lane; }
+	// (subida-presentador) The present thread's own scheduler (swapchain.cpp): its submits read the presenter's frame image,
+	// which the GPU thread's submits made (those wait for their uploads), never the upload worker's staging copies.
+	void SetPresenter() noexcept { m_presenter = true; }
 	// The next submission (of the open command buffer or any later one) waits on the GPU for `semaphore` (a timeline) to
 	// reach `value`: a queue operation the commands being recorded depend on (a sparse binding, Buffer::MakeResident).
 	void WaitBeforeNextSubmit(vk::Semaphore semaphore, uint64_t value);
@@ -219,6 +222,7 @@ private:
 	std::atomic<uint64_t>        m_driver_tick {0};
 	int                          m_lane  = 0;
 	bool                         m_lanes = false;
+	bool                         m_presenter = false; // (subida-presentador)
 	std::queue<PendingOperation> m_pending_operations;
 	std::queue<PendingOperation> m_priority_operations;
 	// Count of live entries in m_pending_operations, updated under

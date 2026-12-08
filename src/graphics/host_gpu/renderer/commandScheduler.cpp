@@ -58,6 +58,11 @@ volatile std::atomic<uint32_t> kyty_local_pending_drain_mode {0};
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_flush_defer {2};
 }
 
+// (subida-presentador) Entregas directas que ya no esperan en la CPU a las subidas: del presentador, y en la GPU.
+namespace SubidaPresentador {
+inline std::atomic<uint64_t> g_saltadas {0}, g_en_gpu {0};
+} // namespace SubidaPresentador
+
 namespace Libs::Graphics {
 
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
@@ -1123,7 +1128,9 @@ uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, S
 	if (GpuTiempo::On()) // (gpu-tiempo: marcas de fin, antes de cerrar los buffers)
 		for (const auto& entry: entries) GpuTiempo::Submit(static_cast<VkCommandBuffer>(entry.buffer), entry.ended);
 	// (P5) Los ligados de texturas nativas pendientes, en un solo vkQueueBindSparse; esta entrega los espera (abajo).
-	SparseFlushPendingBinds(m_graphics, *this);
+	// (subida-presentador) No en el presentador: sus entregas no leen texturas nativas y su espera (al hilo de ligados)
+	// paraba la presentacion; las entregas del hilo de render siguen esperandolos como siempre (su valor por planificador).
+	if (!m_presenter) SparseFlushPendingBinds(m_graphics, *this);
 	if (m_next_wait_semaphore != nullptr) {
 		if (submit.num_wait_semaphores < SubmitInfo::MaxSemaphores) {
 			submit.AddWait(m_next_wait_semaphore, m_next_wait_value);
@@ -1210,7 +1217,48 @@ uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, S
 		if (!entries[i].ended) EXIT_NOT_IMPLEMENTED(buffers[i].end() != vk::Result::eSuccess);
 	}
 	auto& graphics = m_graphics;
-	AsyncUpload::Drain();
+	// (subida-presentador, KYTY_SUBIDA_PRESENTADOR=1 por defecto; =0 como antes) Esta entrega directa (sin grabador: el hilo
+	// presentador, ver SetPresenter) esperaba en la CPU a TODAS las copias pendientes del trabajador de subida, que son del
+	// hilo de render. Log 20261208-215509-693 (6f80198), llegada a Boletaria: 537 MB subidos en un fotograma, la unica espera
+	// de Drain de esos 5 s 107 ms ("[upload] render thread drains that waited 1/s, 21.4 ms/s"; SLOW Frame upload_wait 106.1
+	// ms), y el desvio de sync-pronto en 0 imagenes porque no es el anillo de staging (StreamBuffer::Map) sino esta espera.
+	// El hilo de render nunca pasa por aqui con KYTY_DEFERRED_SUBMIT (sus entregas esperan a las copias en la GPU,
+	// subida-timeline). Ahora: el presentador no espera (no lee nada de esas copias); cualquier otra entrega directa espera
+	// en la GPU (el semaforo timeline de subida-timeline, si ya existe y hay hueco) en vez de en la CPU; si no, como antes.
+	{
+		static const bool presentador = [] {
+			const char* v = std::getenv("KYTY_SUBIDA_PRESENTADOR");
+			const bool  r = !(v != nullptr && v[0] == '0');
+			std::printf("[subida-presentador] KYTY_SUBIDA_PRESENTADOR=%d: %s\n", r ? 1 : 0,
+			            r ? "las entregas del presentador no esperan a las subidas del render; otras entregas directas esperan "
+			                "en la GPU"
+			              : "como antes (toda entrega directa espera en la CPU a todas las subidas)");
+			std::fflush(stdout);
+			return r;
+		}();
+		bool waited_on_gpu = false;
+		if (presentador && m_presenter) {
+			waited_on_gpu = true; // (nada que esperar)
+			SubidaPresentador::g_saltadas.fetch_add(1, std::memory_order_relaxed);
+		}
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+		else if (const uint64_t sequence = AsyncUpload::SubmitSequence();
+		         presentador && SubidaTl::On() && sequence != 0 && AsyncUpload::Get().Done() < sequence &&
+		         submit.num_wait_semaphores + 2 <= SubmitInfo::MaxSemaphores) {
+			VkSemaphore sem = VK_NULL_HANDLE;
+			{
+				const std::lock_guard lock(SubidaTl::g_mutex);
+				sem = SubidaTl::g_sem; // (solo si ya existe: Get() lo crea el hilo de render)
+			}
+			if (sem != VK_NULL_HANDLE) {
+				submit.AddWait(vk::Semaphore(sem), sequence, vk::PipelineStageFlagBits::eAllCommands);
+				waited_on_gpu = true;
+				SubidaPresentador::g_en_gpu.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+#endif
+		if (!waited_on_gpu) AsyncUpload::Drain();
+	}
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 	// (espera-hilos, 11-30) The direct submit below goes through the recording layer, which drains the worker first: done
 	// here, BEFORE the queue's lock, because the worker's deferred submits (ReplaySubmit) take that lock - a drain under it

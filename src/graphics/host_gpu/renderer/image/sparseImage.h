@@ -25,6 +25,10 @@ struct ImageInfo;
 
 // The image and all its video memory freed (GraphicContext::DeleteImage: the GPU is done with it).
 void DestroySparseImage(GraphicContext& graphics, VulkanImage& image);
+// (destruir-diferido) El final de DestroySparseImage (vkDestroyImage, su memoria al pool, contadores, delete): en el hilo
+// de render o en Kyty.Destruir (vma.cpp SparseFinishLater), con la imagen ya fuera de toda lista compartida.
+void FinishSparseDestroy(GraphicContext& graphics, SparseImageMemory* sparse, VkImage image);
+bool SparseFinishLater(GraphicContext& graphics, SparseImageMemory* sparse, VkImage image, uint64_t bytes); // (vma.cpp)
 
 // The layers of `image` whose guest slices [address + layer * stride, + stride) are committed now - minus
 // [gone_begin, gone_end), about to be unmapped - bound, the others unbound, for the layers whose slices meet

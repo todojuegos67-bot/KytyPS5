@@ -44,7 +44,11 @@
 #include "vram-store.h" // (mem1 etapa 2: the store's video memory added to the caches' cap)
 #include "vram-recursos.h" // (RECURSOS-JUSTOS)
 #include "gestor-memoria.h" // (GESTOR-MEM) arbitro unico de RAM y VRAM
-#include "local/vram-emu.h" // (VRAM-EMU) VRAM del emulador por dueno, linea [vram-emu]
+#include "local/vram-emu.h" // (VRAM-EMU)
+#include "local/esperas-render.h" // (destruir-diferido)
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+#include "vulkan-recording.h" // (destruir-diferido: en orden con lo grabado)
+#endif VRAM del emulador por dueno, linea [vram-emu]
 #if __has_include("tex-stream.h")
 #include "tex-stream.h" // (m2) limite de mips del juego
 #define KYTY_VMA_TEXSTREAM() TexStream::On()
@@ -170,7 +174,11 @@ VKAPI_ATTR VkResult VKAPI_CALL TaggedAllocateMemory(VkDevice device, const VkMem
 	std::unique_lock serial(g_tag_mutex, std::defer_lock);
 	if (tags) serial.lock(); // solo para medir el commit de esta llamada sola
 	const auto before = tags ? LocalPlatform::ProcessMemory().private_bytes : 0;
-	const auto result = g_real_allocate(device, info, callbacks, memory);
+	VkResult result;
+	{
+		EsperasRender::DrvScope medida(EsperasRender::DrvAsignar); // (destruir-diferido: tiempo en el render)
+		result = g_real_allocate(device, info, callbacks, memory);
+	}
 	const auto after  = tags ? LocalPlatform::ProcessMemory().private_bytes : 0;
 	if (result == VK_SUCCESS && memory != nullptr && *memory != VK_NULL_HANDLE && info != nullptr) {
 		const auto flags = info->memoryTypeIndex < g_memory_properties.memoryTypeCount
@@ -219,6 +227,7 @@ VKAPI_ATTR void VKAPI_CALL TaggedFreeMemory(VkDevice device, VkDeviceMemory memo
 			VramDrv::Add(entry.cat, entry.local, -entry.requested, -1);
 		}
 	}
+	EsperasRender::DrvScope medida(EsperasRender::DrvLiberar); // (destruir-diferido: tiempo en el render)
 	g_real_free(device, memory, callbacks);
 }
 
@@ -1027,6 +1036,8 @@ struct DestroyJob {
 	VkImage            image     = VK_NULL_HANDLE;
 	VmaAllocation      allocation = nullptr;
 	SparseImageMemory* sparse    = nullptr;
+	uint64_t           bytes     = 0;     // (destruir-diferido) VRAM que vuelve al acabar (tope de lo pendiente)
+	bool               finish    = false; // (destruir-diferido) dispersa: solo FinishSparseDestroy (el resto ya en el render)
 };
 std::mutex              g_destroy_mutex;
 std::condition_variable g_destroy_cv, g_destroy_done_cv;
@@ -1045,6 +1056,15 @@ bool DestruirHiloOn() {
 	return on;
 }
 void RunDestroy(DestroyJob& job) {
+	if (job.finish) { // (destruir-diferido)
+		{
+			EsperasRender::DrvScope medida(EsperasRender::DrvHilo, true);
+			if (job.sparse != nullptr) FinishSparseDestroy(*job.graphics, job.sparse, job.image);
+			else if (job.image != VK_NULL_HANDLE) vmaDestroyImage(job.allocator, job.image, job.allocation);
+		}
+		EsperasRender::g_dif_pendientes_bytes.fetch_sub(job.bytes, std::memory_order_relaxed);
+		return;
+	}
 	if (job.sparse != nullptr) {
 		VulkanImage image;
 		image.image  = vk::Image(job.image);
@@ -1072,6 +1092,81 @@ void DestroyThread() {
 		g_destroy_done_cv.notify_all();
 	}
 }
+// (destruir-diferido) Mete un trabajo en la cola de Kyty.Destruir (cualquier hilo).
+void PushDestroy(const DestroyJob& job) {
+	std::call_once(g_destroy_start, [] { std::thread(DestroyThread).detach(); });
+	{
+		std::lock_guard lock(g_destroy_mutex);
+		g_destroy_queue.push_back(job);
+		++g_destroy_queued;
+	}
+	g_destroy_cv.notify_one();
+}
+
+// (destruir-diferido, KYTY_DESTRUIR_DIFERIDO=1 por defecto; =0 como antes) Log 20261208-212937-050 (22aee5e), vuelta a
+// Boletaria (W9): 19-21 muestras del render en win32u.dll+0x5024 <- nvoglv64 (llamada al nucleo del driver), en los
+// fotogramas en que el recolector de texturas borra imagenes (TexNativa::RemoveOwned <- RunGarbageCollector, Image::~Image
+// <- EraseRetired) y el render en Stream::Drain <- BeforeDirect (vkDestroyImage es llamada directa: vacia antes el
+// grabador). Medido antes (20261125-021048): 40 % del render en vkDestroyImage de dispersas y 20-29 % en vmaDestroyImage ->
+// FreeVulkanMemory. KYTY_DESTRUIR_HILO (11-25) lo llevaba a otro hilo pero se apago: la VRAM pasaba del presupuesto (lo
+// destruido tarde no contaba como libre y se creaba mas). Aqui, distinto:
+//  - En orden con lo grabado: el trabajo va como paquete al flujo del grabador (EnqueueDeferred, sin vaciarlo), y al
+//    reproducirse (Kyty.Record, en orden: todo lo grabado antes ya esta enviado) solo se pasa a Kyty.Destruir.
+//  - Con tope: lo pendiente <= 256 MiB y uso de VRAM + pendiente + esta <= 90 % del presupuesto; si no, en el render
+//    como antes. DrainImageDestroys (los reintentos de crear, el recolector) vacia antes el flujo y lo espera todo.
+//  - Dispersas: lo que toca listas compartidas (pendientes de ligar, registro, vivas, compactacion) sigue en el render;
+//    solo vkDestroyImage y la devolucion de su memoria al pool van al hilo (sin aliasing: el pool la recibe despues).
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+void ReplayLateDestroy(std::span<const LocalVulkanRecording::Segment> segments, const vk::detail::DispatchLoaderDynamic&) {
+	DestroyJob job;
+	std::memcpy(&job, segments[0].data, sizeof(job));
+	PushDestroy(job);
+}
+#endif
+bool DiferidoOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_DESTRUIR_DIFERIDO");
+		const bool  r = !(v != nullptr && v[0] == '0');
+		std::printf("[destruir-diferido] KYTY_DESTRUIR_DIFERIDO=%d: %s\n", r ? 1 : 0,
+		            r ? "vkDestroyImage / vmaDestroyImage de imagenes retiradas en Kyty.Destruir, en orden con lo grabado, con "
+		                "tope de VRAM (256 MiB pendientes, 90 % del presupuesto)"
+		              : "como antes (en el hilo que las borra)");
+		std::fflush(stdout);
+		return r;
+	}();
+	return on;
+}
+bool QueueLate(GraphicContext* graphics, DestroyJob job) {
+	if (!DiferidoOn()) return false;
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+	if (!LocalVulkanRecording::DeferredSubmitEnabled()) return false; // (otro hilo, sin grabador: como antes)
+	constexpr uint64_t Tope = uint64_t {256} << 20u;
+	const uint64_t     pendiente = EsperasRender::g_dif_pendientes_bytes.load(std::memory_order_relaxed);
+	bool               cabe      = pendiente + job.bytes <= Tope;
+	if (cabe && graphics != nullptr && job.bytes != 0) {
+		const uint64_t budget = graphics->GetTotalMemoryBudget(false);
+		cabe = budget != 0 && graphics->GetDeviceMemoryUsage() + pendiente + job.bytes <= budget / 10u * 9u;
+	}
+	if (!cabe) {
+		EsperasRender::g_dif_rechazadas.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	job.finish = true;
+	EsperasRender::g_dif_pendientes_bytes.fetch_add(job.bytes, std::memory_order_relaxed);
+	const LocalVulkanRecording::Segment segments[] {{&job, sizeof(job)}};
+	if (!LocalVulkanRecording::EnqueueDeferred(ReplayLateDestroy, segments, false)) {
+		EsperasRender::g_dif_pendientes_bytes.fetch_sub(job.bytes, std::memory_order_relaxed);
+		return false;
+	}
+	EsperasRender::g_dif_encoladas.fetch_add(1, std::memory_order_relaxed);
+	return true;
+#else
+	(void)graphics;
+	(void)job;
+	return false;
+#endif
+}
+
 bool QueueDestroy(const DestroyJob& job) {
 	if (!DestruirHiloOn()) return false;
 	std::call_once(g_destroy_start, [] { std::thread(DestroyThread).detach(); });
@@ -1085,8 +1180,18 @@ bool QueueDestroy(const DestroyJob& job) {
 }
 } // namespace
 
+// (destruir-diferido) Para DestroySparseImage: el final de su destruccion (vkDestroyImage y memoria al pool) en Kyty.Destruir,
+// en orden con lo grabado y con el tope; false: hazlo ahi mismo.
+bool SparseFinishLater(GraphicContext& graphics, SparseImageMemory* sparse, VkImage image, uint64_t bytes) {
+	return QueueLate(&graphics, {.graphics = &graphics, .image = image, .sparse = sparse, .bytes = bytes});
+}
+
 // Waits until every image destruction queued so far is done (their memory is free).
 void DrainImageDestroys() {
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+	// (destruir-diferido) Lo que aun esta en el flujo del grabador de este hilo llega antes a la cola de Kyty.Destruir.
+	if (EsperasRender::g_dif_pendientes_bytes.load(std::memory_order_relaxed) != 0 || DiferidoOn()) LocalVulkanRecording::Drain();
+#endif
 	std::unique_lock lock(g_destroy_mutex);
 	const uint64_t target = g_destroy_queued;
 	g_destroy_done_cv.wait(lock, [&] { return g_destroy_done >= target; });
@@ -1226,6 +1331,10 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	// (ram1b, KYTY_RAM_NATIVE_TEX) A sparse image: no VMA allocation, never pooled; its layers' memory freed with it.
 	if (image.sparse != nullptr) {
+		if (!DestruirHiloOn()) { // (destruir-diferido: DestroySparseImage hace su parte en este hilo y difiere el resto)
+			DestroySparseImage(*this, image);
+			return;
+		}
 		if (QueueDestroy({.graphics = this, .image = static_cast<VkImage>(image.image), .sparse = image.sparse})) { // (DESTRUIR-HILO)
 			image.sparse     = nullptr;
 			image.image      = nullptr;
@@ -1257,8 +1366,15 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 		image.allocation = nullptr;
 		return;
 	}
-	if (!QueueDestroy({.allocator = allocator, .image = static_cast<VkImage>(image.image), .allocation = image.allocation})) // (DESTRUIR-HILO)
-		vmaDestroyImage(allocator, image.image, image.allocation);
+	if (!QueueDestroy({.allocator = allocator, .image = static_cast<VkImage>(image.image), .allocation = image.allocation})) { // (DESTRUIR-HILO)
+		VmaAllocationInfo allocation_info {};
+		vmaGetAllocationInfo(allocator, image.allocation, &allocation_info);
+		if (!QueueLate(this, {.allocator = allocator, .image = static_cast<VkImage>(image.image), .allocation = image.allocation,
+		                      .bytes = allocation_info.size})) { // (destruir-diferido)
+			EsperasRender::DrvScope medida(EsperasRender::DrvDestruirVma);
+			vmaDestroyImage(allocator, image.image, image.allocation);
+		}
+	}
 	image.image      = nullptr;
 	image.allocation = nullptr;
 }

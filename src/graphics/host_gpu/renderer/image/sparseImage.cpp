@@ -392,8 +392,7 @@ bool CreateSparseImage(GraphicContext& graphics, const vk::ImageCreateInfo& crea
 
 void DestroySparseImage(GraphicContext& graphics, VulkanImage& image) {
 	if (image.sparse == nullptr) return;
-	const auto native_device = static_cast<VkDevice>(graphics.device);
-	auto*      s             = image.sparse;
+	auto* s = image.sparse;
 	// (SPARSE-HILO) Si el hilo esta enviando ligados (quiza de esta imagen), se espera a que acabe el envio.
 	std::unique_lock<std::mutex> inflight_lock;
 	if (s->per_level && HiloOn()) inflight_lock = std::unique_lock<std::mutex>(g_inflight_mutex);
@@ -409,7 +408,28 @@ void DestroySparseImage(GraphicContext& graphics, VulkanImage& image) {
 		std::erase(g_todas, s);
 	}
 	if (s->per_level && s->moving.load(std::memory_order_relaxed) != 0) CompactarSoltarImagen(s); // (W14)
-	if (image.image != nullptr) VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyImage(native_device, static_cast<VkImage>(image.image), nullptr);
+	{ // (destruir-diferido) Fuera de la lista de vivas aqui (la pasada VRAM-PRES no la vuelve a tocar); sus retiradas, al final.
+		std::lock_guard live_lock(g_live_mutex);
+		if (s->in_live) std::erase(g_live, s);
+		s->in_live = false;
+	}
+	const VkImage vk_image = static_cast<VkImage>(image.image);
+	image.sparse     = nullptr;
+	image.image      = nullptr;
+	image.allocation = nullptr;
+	if (inflight_lock.owns_lock()) inflight_lock.unlock(); // (nada mas de esta imagen se envia: ya no esta pendiente)
+	// (destruir-diferido) vkDestroyImage y la devolucion de su memoria, en Kyty.Destruir en orden con lo grabado (tope de VRAM:
+	// lo que tiene ligado).
+	if (SparseFinishLater(graphics, s, vk_image, s->bound_bytes)) return;
+	FinishSparseDestroy(graphics, s, vk_image);
+}
+
+void FinishSparseDestroy(GraphicContext& graphics, SparseImageMemory* s, VkImage vk_image) {
+	const auto native_device = static_cast<VkDevice>(graphics.device);
+	if (vk_image != VK_NULL_HANDLE) {
+		EsperasRender::DrvScope medida(EsperasRender::DrvDestruirDispersa); // (destruir-diferido: solo cuenta en el render)
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyImage(native_device, vk_image, nullptr);
+	}
 	// (POOL-MUNDO) Los trozos de un array disperso (un pool de 2 GB son ~130 de 16 MiB, ~0,9 ms cada vkFreeMemory medido en
 	// [sparse-pool]) los libera el hilo de SPARSE-HILO, fuera del render: la GPU ya acabo con ellos (como antes, aqui).
 	for (auto chunk: s->chunks) FreeLater(native_device, chunk);
@@ -421,6 +441,7 @@ void DestroySparseImage(GraphicContext& graphics, VulkanImage& image) {
 	{ // (VRAM-PRES)
 		std::lock_guard live_lock(g_live_mutex);
 		if (s->in_live) std::erase(g_live, s);
+		s->in_live = false;
 		for (const auto& r: s->retired) {
 			GiveRange(native_device, r.memory, r.block, r.offset, r.bytes, r.type); // (SPARSE-POOL)
 			g_retired_bytes.fetch_sub(r.bytes, std::memory_order_relaxed);
@@ -443,9 +464,6 @@ void DestroySparseImage(GraphicContext& graphics, VulkanImage& image) {
 	counters.bound_bytes.fetch_sub(s->bound_bytes, std::memory_order_relaxed);
 	counters.chunk_bytes.fetch_sub(s->chunk_bytes, std::memory_order_relaxed);
 	delete s;
-	image.sparse     = nullptr;
-	image.image      = nullptr;
-	image.allocation = nullptr;
 }
 
 namespace {
