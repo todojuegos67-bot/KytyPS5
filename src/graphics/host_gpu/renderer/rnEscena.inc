@@ -97,6 +97,7 @@ struct Receta {
 	bool                           fetch_embedded = false;
 	int32_t                        vofs = -1, iofs = -1; // (indice de user data del VS)
 	uint32_t                       inst = 1, geoff = 0;
+	int32_t                        itype = -1; // (12-08e2) el tipo de indice con el que el emulador lo dibujo (0 16, 1 32 bits)
 	uint64_t                       align = 256, max_range = 0;
 	vk::Buffer                     null_buf;
 	// (solo el hilo de render) estados previos con los que se aprendio
@@ -132,6 +133,7 @@ struct Datos {
 	std::vector<const Adjunto*>        adj;
 	std::vector<Receta*>               recetas;
 	std::vector<uint64_t>              args; // (12-08d) argumentos indirectos (ANTES: que no sean de una imagen)
+	int32_t                            itype_her = -1; // (12-08e2) tipo de indice heredado que la lista dio por hecho
 	std::vector<std::array<uint64_t, 9>> huellas; // (=3)
 	std::vector<uint8_t>               huella_ok;
 	uint32_t                           draws = 0;
@@ -477,7 +479,7 @@ void RenderExecutor::RnEscenaFin() {
 // ======================================================================================================================
 // (3) ANTES
 // ======================================================================================================================
-bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p) {
+bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p, int32_t itype_cp) {
 	using namespace RnEsc;
 	RnEscenaFin();
 	RnEsc::g_rep_fot = RnEscena::g_fot.load(std::memory_order_relaxed);
@@ -515,6 +517,8 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p) {
 	if (buffer.IsInvalid() || Spec::Current() != nullptr || FrameCapture::Active() ||
 	    SkipShader::g_any.load(std::memory_order_relaxed))
 		return fallo(RnEscena::CAEnviar);
+	// (12-08e2) el tipo de indice heredado que la lista dio por hecho (los draws sin INDEX_TYPE en el ambito)
+	if (d->itype_her >= 0 && d->itype_her != itype_cp) return fallo(RnEscena::CAIndexTipo);
 	// estado previo
 	const uint64_t pre = RnEscenaPrehashAmbito(buffer, *p);
 	for (const auto* r: d->recetas) {
@@ -943,6 +947,7 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 		if (prog.info.instance_offset_sgpr >= ub) r->iofs = prog.info.instance_offset_sgpr - ub;
 	}
 	r->inst      = x.draw->instance_count;
+	r->itype     = x.index->type == vk::IndexType::eUint32 ? 1 : 0; // (8 bits: NvIndicesCpu, no llega aqui)
 	r->geoff     = buffer.GetUserConfig().GetIndexOffset();
 	r->align     = m_context.GetGraphics().StorageMinAlignment();
 	r->max_range = m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
@@ -1161,12 +1166,30 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		if (r == nullptr || r->clave != clave || r->forma != es->forma || r->n != es->n) RN_ESC_FALTA(RnEscena::CJSinReceta);
 		// ---- indices / argumentos ----
 		const auto idx_mal = [](RnEscena::IdxWhy w) { RnEscena::g_idx[w].fetch_add(1, std::memory_order_relaxed); };
-		if (d.itype != 0 && d.itype != 1) {
-			idx_mal(RnEscena::IwTipo);
+		// (12-08e2) El tipo de indice (INDEX_TYPE) es estado del procesador que NO se pone en el ambito GBuffer: la sombra lo
+		// pone a -1 al abrir la captura (render-nativo.h Shadow::Reset) y solo lo cambia un IT_INDEX_TYPE o VGT_INDEX_TYPE
+		// dentro (log 20261208-215509: "tipo" 24840 de los descartes de indices; NvIndicesCpu 0 = ninguno era de 8 bits). El
+		// emulador usa el que quedo de antes (m_index_type_and_size). Ahora: el de la receta (con el que el emulador lo
+		// dibujo al aprender); ANTES comprueba que el del procesador al llegar al tramo sea ese (si no, el tramo se traduce).
+		int32_t it = d.itype;
+		if (it < 0) {
+			it = r->itype;
+			if (it != 0 && it != 1) {
+				idx_mal(RnEscena::IwTipoOtro);
+				RN_ESC_HUECO(RnEscena::CJIndices);
+			}
+			if (dt->itype_her >= 0 && dt->itype_her != it) {
+				idx_mal(RnEscena::IwTipoMezcla);
+				RN_ESC_HUECO(RnEscena::CJIndices);
+			}
+			dt->itype_her = it;
+			idx_mal(RnEscena::IwTipoHeredado);
+		} else if (it != 0 && it != 1) {
+			idx_mal(it == 2 ? RnEscena::IwTipo8 : RnEscena::IwTipoOtro);
 			RN_ESC_HUECO(RnEscena::CJIndices);
 		}
-		const uint32_t      isz   = d.itype == 1 ? 4u : 2u;
-		const vk::IndexType itype = d.itype == 1 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
+		const uint32_t      isz   = it == 1 ? 4u : 2u;
+		const vk::IndexType itype = it == 1 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
 		uint64_t            iaddr = 0, ibytes = 0, aaddr = 0;
 		uint32_t            icount = 0;
 		if (d.op == P4::IT_DRAW_INDEX_OFFSET_2 && d.len >= 4 && d.idx_set) {
@@ -1261,9 +1284,22 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 					continue;
 				}
 				TextureBinding tb;
-				if (!ResolveTextureMt(prog.info.images[i], iv[i], tb) || !tb.image_id || tb.layout == vk::ImageLayout::eUndefined ||
-				    tb.desc.type == TextureCache::BindingType::Storage) {
-					RnEscena::g_img[RnEscena::ImResolver].fetch_add(1, std::memory_order_relaxed);
+				// (12-08e2) ResolveTextureMt solo encuentra lo que el CAMINO NORMAL del hilo de render publico (ResolveTexture ->
+				// DescMtPublishTexture, descriptors.cpp); el GBuffer fuera de APRENDER va por la tabla XPR (TryNativeXprDraws,
+				// table-xpr.inc no llama a ResolveTexture): sus T# nunca se publicaban -> "T# sin resolver" 10697 y el draw era
+				// un hueco que la tabla traducia sin publicar nada, para siempre. Ahora: (1) una entrada de otra epoca vale si
+				// nada se registro sobre sus paginas (anillo, como TryReuseSampledImage en modo paginas); (2) si no hay
+				// entrada, el hueco APRENDE (trozo de 1 draw por el camino normal: publica el T#) y el fotograma siguiente vale.
+				int why = 0;
+				if (!ResolveTextureMt(prog.info.images[i], iv[i], tb, true, &why)) {
+					static constexpr RnEscena::ImgWhy m[6] {RnEscena::ImImagenMal, RnEscena::ImNoMuestreada, RnEscena::ImSinEstado,
+					                                        RnEscena::ImSinEntrada, RnEscena::ImEpoca, RnEscena::ImImagenMal};
+					RnEscena::g_img[m[why >= 0 && why < 6 ? why : 0]].fetch_add(1, std::memory_order_relaxed);
+					if (why == 1) RN_ESC_HUECO(RnEscena::CJImagenes);
+					RN_ESC_FALTA(RnEscena::CJImagenes);
+				}
+				if (!tb.image_id || tb.layout == vk::ImageLayout::eUndefined || tb.desc.type == TextureCache::BindingType::Storage) {
+					RnEscena::g_img[RnEscena::ImNoUsable].fetch_add(1, std::memory_order_relaxed);
 					RN_ESC_HUECO(RnEscena::CJImagenes);
 				}
 				dt->tb_propias.push_back(tb);

@@ -3597,7 +3597,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			if (RnEscena::t_fin == nullptr && RnEscena::g_tramos_n.load(std::memory_order_relaxed) != 0) {
 				uint32_t esc_dw = 0;
 				if (auto* pase = RnEscena::Tomar(packet, remaining_dw, &esc_dw); pase != nullptr)
-					(void)m_renderer.GetRenderExecutor().RnEscenaInicio(CurrentBuffer(), pase);
+					(void)m_renderer.GetRenderExecutor().RnEscenaInicio(CurrentBuffer(), pase,
+					                                                    static_cast<int32_t>(m_index_type_and_size));
 			}
 			if ((packet_header >> 30u) == 3u && Pm4ClassOf(opcode) == LiveCensus::Pm4Draw) {
 				if (RnEscena::t_saltar != nullptr && KYTY_PM4_LEN(packet_header) <= remaining_dw) {

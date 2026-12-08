@@ -299,7 +299,8 @@ public:
 	// false: el tramo se traduce y aprende (o verifica). Fin: al llegar al paquete de cierre. Grabar: hilo del juego.
 	struct RnEscenaDraw; // (rnEscena.inc: lo que ExecutePreparedDraw sabe de un draw ya preparado)
 	void               RnEscenaIniciar();
-	[[nodiscard]] bool RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* pase);
+	// `itype_cp`: el tipo de indice del procesador al llegar al tramo (m_index_type_and_size: el heredado del ambito).
+	[[nodiscard]] bool RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* pase, int32_t itype_cp);
 	void               RnEscenaFin();
 	void               RnEscenaFotograma();
 	void               RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw& d);
@@ -326,8 +327,12 @@ public:
 	// (ResolveTexture / NativeSampler / NativeStorageBuffer) daria ahora; false = "fallo: resolver en el hilo de render".
 	// Con KYTY_CACHE_MT=2 la via normal las llama tambien y cuenta las DIFERENCIAS ([cache-mt] descriptores).
 	// Textura: solo muestreadas ya resueltas por el hilo de render a la misma epoca; `out.layout` = la de lectura.
+	// (12-08e) `paginas`: una entrada de otra epoca de resolucion vale si ninguna imagen se registro ni se quito sobre sus
+	// paginas desde entonces (el anillo sin cerrojo, como TryReuseSampledImage en modo paginas). `why` (opcional): 1 no
+	// muestreada, 2 sin estado, 3 sin entrada (nunca publicada o otro T# en su hueco), 4 epoca, 5 la imagen ya no vale.
 	[[nodiscard]] bool ResolveTextureMt(const ShaderRecompiler::IR::ImageResource&   resource,
-	                                    const ShaderRecompiler::IR::DescriptorValue& value, TextureBinding& out) const;
+	                                    const ShaderRecompiler::IR::DescriptorValue& value, TextureBinding& out,
+	                                    bool paginas = false, int* why = nullptr) const;
 	// Sampler `index` de `program` con las imagenes ya resueltas del draw (`images`, para el LOD bias / AF forzado).
 	[[nodiscard]] bool ResolveSamplerMt(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t index,
 	                                    const ShaderRecompiler::IR::DescriptorValue& value,

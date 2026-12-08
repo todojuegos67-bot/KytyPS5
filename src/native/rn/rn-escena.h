@@ -90,6 +90,8 @@ enum Cuenta : uint32_t {
 	// fotogramas); draws indirectos con los argumentos leidos por la CPU en el emulador (ahora validos: la lista los lee en
 	// la GPU como TryGpuIndirectDraw); argumentos que son de una imagen (ANTES)
 	CHuecosFalta, CHuecosUd, CTrozosAprender, CPRotaciones, CPIndCpu, CAArgsImagen,
+	// (12-08e) ANTES: el tipo de indice heredado (no puesto en el ambito) que la lista dio por hecho no es el del procesador
+	CAIndexTipo,
 	CN
 };
 inline std::atomic<uint64_t> g_c[CN] {};
@@ -127,11 +129,19 @@ inline std::atomic<uint64_t> g_kdif_casos {0};
 // (12-08e) Desglose de "indices" en el grabador: tipo de indice, sin direccion/tamano, bufer de indices (ninguno en la
 // pagina / no cubre el rango / desplazamiento sin alinear), bufer de argumentos (ninguno / no cubre), y los que se usan
 // con una lectura de vuelta pendiente (antes FindStorageBufferMt los rechazaba: indices / argumentos).
-enum IdxWhy : uint32_t { IwTipo, IwSinDir, IwIdxSinBufer, IwIdxFuera, IwIdxAlin, IwArgSinBufer, IwArgFuera, IwPendIdx, IwPendArg, IwN };
+// (12-08e2) "tipo": 8 bits / otro valor (huecos), heredado (no puesto en el ambito: ahora se graba con el de la receta y
+// ANTES lo comprueba con el del procesador), heredado con dos valores distintos en un tramo (hueco).
+enum IdxWhy : uint32_t {
+	IwTipo8, IwTipoOtro, IwTipoHeredado, IwTipoMezcla, IwSinDir, IwIdxSinBufer, IwIdxFuera, IwIdxAlin, IwArgSinBufer, IwArgFuera,
+	IwPendIdx, IwPendArg, IwN
+};
 inline std::atomic<uint64_t> g_idx[IwN] {};
 // (12-08e) Desglose de "imagenes": T# que no se resuelve, textura que es RT de la lista, una imagen en dos disposiciones
 // (textura / RT), y los que antes tiraban el trozo entero al final y ahora son un hueco en su draw.
-enum ImgWhy : uint32_t { ImResolver, ImRtLista, ImDosDisp, ImN };
+// (12-08e2) T# sin resolver por motivo (ResolveTextureMt): no muestreada, sin estado, sin entrada publicada (nunca la
+// resolvio el camino normal del hilo de render, o otro T# en su hueco), epoca (registros sobre sus paginas desde
+// entonces), la imagen ya no vale, y resuelta pero no utilizable (sin imagen / disposicion / almacenamiento).
+enum ImgWhy : uint32_t { ImNoMuestreada, ImSinEstado, ImSinEntrada, ImEpoca, ImImagenMal, ImNoUsable, ImRtLista, ImDosDisp, ImN };
 inline std::atomic<uint64_t> g_img[ImN] {};
 inline void                  Suma(Cuenta c, uint64_t n = 1) { g_c[c].fetch_add(n, std::memory_order_relaxed); }
 

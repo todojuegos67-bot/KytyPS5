@@ -1597,19 +1597,26 @@ void RenderExecutor::DescMtPublishTexture(uint64_t hash, const ShaderRecompiler:
 }
 
 bool RenderExecutor::ResolveTextureMt(const ShaderRecompiler::IR::ImageResource&   resource,
-                                      const ShaderRecompiler::IR::DescriptorValue& value, TextureBinding& out) const {
+                                      const ShaderRecompiler::IR::DescriptorValue& value, TextureBinding& out, bool paginas,
+                                      int* why) const {
+	const auto no = [why](int w) {
+		if (why != nullptr) *why = w;
+		return false;
+	};
 	if (CacheMt::Mode() == 0 || resource.written || resource.atomic || resource.depth_compare ||
 	    resource.resource_class != ShaderRecompiler::IR::ImageResourceClass::Sampled)
-		return false;
+		return no(1);
 	const auto*               state = m_desc_mt.load(std::memory_order_seq_cst);
 	const DescMtState::Reader reader(state);
-	if (state == nullptr) return false;
+	if (state == nullptr) return no(2);
 	const uint64_t hash = TextureResolveHash(resource, value);
 	const auto*    e    = state->tex[(hash ^ (hash >> 32u)) & 4095u].load(std::memory_order_seq_cst);
-	if (e == nullptr || !(e->value == value) || !(e->resource == resource)) return false;
+	if (e == nullptr || !(e->value == value) || !(e->resource == resource)) return no(3);
 	vk::ImageLayout layout = vk::ImageLayout::eUndefined;
-	if (m_context.GetTextureCache().PeekSampledImageMt(e->binding.image_id, e->binding.desc, e->epoch, layout) != 1)
-		return false;
+	if (const int r = m_context.GetTextureCache().PeekSampledImageMt(e->binding.image_id, e->binding.desc, e->epoch, layout,
+	                                                                 paginas);
+	    r != 1)
+		return no(r == 2 ? 4 : 5);
 	out        = e->binding;
 	out.layout = layout;
 	return true;

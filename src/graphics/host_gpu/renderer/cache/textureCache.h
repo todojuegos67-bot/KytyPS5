@@ -143,7 +143,10 @@ public:
 	// 1 = la imagen `id` sigue siendo la de `desc` a la MISMA epoca de resolucion `epoch` (sin recorrer paginas), no es
 	// destino de render ni force_general (su disposicion en el draw es la de lectura: `layout`); 0 = resolver en el hilo
 	// de render. El "tocar" (frame_accessed_last, LRU) lo hace el hilo de render al confirmar (TryReuseSampledImage).
-	[[nodiscard]] int PeekSampledImageMt(ImageId id, const ImageDesc& desc, uint64_t epoch, vk::ImageLayout& layout) const;
+	// (12-08e) `paginas`: con otra epoca vale si RingRegistrationsSince prueba que nada se registro ni quito sobre sus
+	// paginas desde `epoch` (como TryReuseSampledImage en modo paginas). 2 = fallo por la epoca (no 0).
+	[[nodiscard]] int PeekSampledImageMt(ImageId id, const ImageDesc& desc, uint64_t epoch, vk::ImageLayout& layout,
+	                                     bool paginas = false) const;
 	// (tej-libre) RegistrationsSince(address, size, epoch) contestado con el anillo m_reg_ring a la pagina de los sellos
 	// (ImageEpochTable::kPageBits), sin m_lock. `known` false: el anillo no llega o se reescribia.
 	[[nodiscard]] bool RingRegistrationsSince(uint64_t address, uint64_t size, uint64_t epoch, bool& known) const;

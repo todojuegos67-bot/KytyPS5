@@ -470,12 +470,17 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 			const uint64_t v = g_img[i].load(std::memory_order_relaxed);
 			dm2[i] = v - ant_m2[i], ant_m2[i] = v;
 		}
-		std::printf("[escena-nativa] 12-08e indices: tipo %llu, sin direccion %llu, bufer de indices: ninguno %llu, no cubre %llu, "
-		            "sin alinear %llu | argumentos: ninguno %llu, no cubre %llu | usados con lectura de vuelta pendiente: indices "
-		            "%llu, argumentos %llu | imagenes: T# sin resolver %llu, textura=RT de la lista %llu, dos disposiciones %llu\n",
-		            u(di2[IwTipo]), u(di2[IwSinDir]), u(di2[IwIdxSinBufer]), u(di2[IwIdxFuera]), u(di2[IwIdxAlin]),
-		            u(di2[IwArgSinBufer]), u(di2[IwArgFuera]), u(di2[IwPendIdx]), u(di2[IwPendArg]), u(dm2[ImResolver]),
-		            u(dm2[ImRtLista]), u(dm2[ImDosDisp]));
+		std::printf("[escena-nativa] 12-08e indices: tipo 8 bits %llu, tipo otro %llu, tipo heredado (grabado) %llu, heredado "
+		            "mezclado %llu, ANTES tipo distinto %llu, sin direccion %llu, bufer de indices: ninguno %llu, no cubre %llu, sin "
+		            "alinear %llu | argumentos: ninguno %llu, no cubre %llu | usados con lectura de vuelta pendiente: indices %llu, "
+		            "argumentos %llu\n",
+		            u(di2[IwTipo8]), u(di2[IwTipoOtro]), u(di2[IwTipoHeredado]), u(di2[IwTipoMezcla]), u(d[CAIndexTipo]),
+		            u(di2[IwSinDir]), u(di2[IwIdxSinBufer]), u(di2[IwIdxFuera]), u(di2[IwIdxAlin]), u(di2[IwArgSinBufer]),
+		            u(di2[IwArgFuera]), u(di2[IwPendIdx]), u(di2[IwPendArg]));
+		std::printf("[escena-nativa] 12-08e imagenes: T# sin resolver: no muestreada %llu, sin estado %llu, sin entrada %llu, "
+		            "epoca %llu, imagen ya no vale %llu, no usable %llu | textura=RT de la lista %llu, dos disposiciones %llu\n",
+		            u(dm2[ImNoMuestreada]), u(dm2[ImSinEstado]), u(dm2[ImSinEntrada]), u(dm2[ImEpoca]), u(dm2[ImImagenMal]),
+		            u(dm2[ImNoUsable]), u(dm2[ImRtLista]), u(dm2[ImDosDisp]));
 		std::printf("[escena-nativa] CLAVE inestable (estructura conocida, clave sin receta, contra la ultima clave de esa "
 		            "estructura): casos %llu | V# palabra 0 %llu, 1 %llu, 2 %llu, 3 %llu | T# 0 %llu, 1 %llu, 2 %llu, 3 %llu, 4 %llu, "
 		            "5 %llu, 6 %llu, 7 %llu | S# %llu | lectura fija/sin descriptor %llu | user data %llu\n",
