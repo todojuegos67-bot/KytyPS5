@@ -43,7 +43,12 @@ namespace {
 constexpr uint32_t MaxHilos    = 32;
 constexpr uint32_t MaxClaves   = 96;
 constexpr size_t   Words       = 12;   // pc y hasta 11 llamadores (SampleThread)
-constexpr uint32_t MaxDetalle  = 20;   // tirones con detalle por partida
+constexpr uint32_t MaxDetalle  = 60;   // tirones con detalle por partida
+// (tiron-reparto) Antes los 20 detalles se gastaban en los primeros segundos de la llegada al mapa (log 20261208-105551-217:
+// los 20 en 8 s) y los tirones de juego normal (40-80 ms, al moverse) nunca se muestreaban. Ahora: como mucho
+// MaxPorMinuto detalles por ventana de 60 s, y los fotogramas de >= MsCarga (pantallas de carga) no gastan detalle.
+constexpr uint32_t MaxPorMinuto = 4;
+constexpr double   MsCarga      = 250.0;
 constexpr uint32_t MaxVueltas  = 2000; // muestreo de un mismo fotograma: hasta ~2 s (pantallas de carga)
 constexpr uint64_t EbootSize   = 0x4000000ull;
 constexpr uint64_t EbootDefecto = 0x900000000ull; // (01.007.000, si el cargador no dio la base)
@@ -381,6 +386,14 @@ void Informa(int64_t dur_ns, uint32_t abre, uint32_t cierra, unsigned long long 
 	}
 	if (vueltas == 0) ++g_res.sin_muestras;
 	if (g_detalle_total >= MaxDetalle) return;
+	if (ms >= MsCarga) return; // (tiron-reparto) carga: solo cuenta en el resumen
+	{
+		static unsigned long long ventana_ms = 0;
+		static uint32_t           en_ventana = 0;
+		if (unix_ms >= ventana_ms + 60000) ventana_ms = unix_ms, en_ventana = 0;
+		if (en_ventana >= MaxPorMinuto) return;
+		++en_ventana;
+	}
 	++g_detalle_total;
 	++g_res.detalle;
 	const uint64_t eb = EbootBase();
