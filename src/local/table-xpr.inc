@@ -2533,6 +2533,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				    words4[2] != 0)
 					*writes = true;
 				RnFases::Vsharp(RnFases::BloqEscrito); // (render-nativo F6f)
+				if (CensoNativo::t_v >= 0) { const auto [cn_a, cn_s] = range_of(words4); CensoNativo::VVsharp(CensoNativo::VEscrito, cn_a, cn_s); } // (censo-nativo)
 				if (block_stats) ++LiveCensus::g_table_blocks[0];
 				BloquesSub::Timer sub_timer(BloquesSub::YWritten); // (bloques-sub)
 				if (Techo::On()) BloquesSub::Count(BloquesSub::NWritten);
@@ -2758,6 +2759,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			}
 			if (block_stats) ++LiveCensus::g_table_blocks[2];
 			RnFases::Vsharp(RnFases::BloqLeido); // (render-nativo F6f)
+			if (CensoNativo::t_v >= 0) { const auto [cn_a, cn_s] = range_of(words4); CensoNativo::VVsharp(CensoNativo::VLeido, cn_a, cn_s); } // (censo-nativo)
 			auto& held    = *entries[i].second;
 			bool  current = held.words == words4 && (held.special == 0 || held.special == table.special_generation);
 			// (bloques-esp) only image starts moved since it was resolved (no mapping move): it holds unless an image
@@ -2841,6 +2843,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			}
 			if (!current) {
 				RnFases::Vsharp(RnFases::BloqResolver); // (render-nativo F6f)
+				CensoNativo::VVsharp(CensoNativo::VResolver, 0, 0); // (censo-nativo)
 				LiveCensus::Scope resolve(LiveCensus::DrawPhase, 0x7ab1e, 5);
 				if (block_stats) ++LiveCensus::g_table_blocks[3];
 				if (sub_on) BloquesSub::Count(BloquesSub::NResolve), BloquesSub::Count(sub_why);
@@ -4071,6 +4074,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	if (Render5Flags::Capturing()) FrameGen::AfterDraw(buffer); // (frame generation's HUD-less image)
 	// As the normal path's: shaders that write buffers end the rendering, and a barrier orders their writes.
 	if (writes) {
+		const CensoNativo::SBarrera censo_barrera; // (censo-nativo: barreras en las cascadas de sombra)
 		m_context.GetCommandScheduler().EndRendering();
 		ShaderWriteBarrier(vk_buffer, vk::PipelineStageFlagBits::eVertexShader | vk::PipelineStageFlagBits::eFragmentShader);
 	}
@@ -5008,6 +5012,8 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1f, 3);
 	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
 	RnFases::Marca(RnFases::Set); // (render-nativo F6e)
+	const CensoNativo::VScope censo_vgeo; // (censo-nativo: cierra la medida del dispatch al salir)
+	if (CensoNativo::On()) CensoNativo::VEmpieza(cs.cs_regs.data_addr, pair.programs[0] != nullptr ? pair.programs[0]->shader_hash : 0);
 	std::array<vk::DeviceAddress, 2> blocks {};
 	bool                             storage_writes = false;
 	auto&                            cache          = m_context.GetBufferCache();
@@ -5026,6 +5032,7 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 		RnFases::BloquesEmpieza(); // (render-nativo F6f: bda hasta aqui)
 		blocks_made = TableBlocks(pair, user_data, blocks, &storage_writes);
 		RnFases::BloquesTermina(); // (render-nativo F6f)
+		CensoNativo::VBloquesFin(); // (censo-nativo)
 	}
 	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
 	if (!blocks_made) {

@@ -36,7 +36,8 @@ namespace SombrasCascadas {
 [[nodiscard]] inline bool On() {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_SOMBRAS_CASCADAS");
-		const bool  is = v != nullptr && v[0] == '1' && v[1] == '\0';
+		const char* c  = std::getenv("KYTY_CENSO_NATIVO"); // (censo-nativo: su parte de sombras usa este tramo)
+		const bool  is = (v != nullptr && v[0] == '1' && v[1] == '\0') || (c != nullptr && c[0] == '1' && c[1] == '\0');
 		if (is) {
 			std::printf("[sombras-cascadas] KYTY_SOMBRAS_CASCADAS=1: draws y ms del hilo de render por cascada del sol (orden de "
 			            "grabado 3, 2, 1, 0; 0 = la mas cercana). Solo mide.\n");

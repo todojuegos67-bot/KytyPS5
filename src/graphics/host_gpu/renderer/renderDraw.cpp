@@ -106,6 +106,7 @@
 #include <vector>
 #include <xxhash.h>
 #include "native/rn/rn-fases.h" // (render-nativo F6e: fases por dispatch en TableDispatch, solo medida)
+#include "local/censo-nativo.h" // (censo-nativo, KYTY_CENSO_NATIVO=1: [censo-vgeo], solo mide)
 #include "local/ab-interruptores.h" // (render-nativo F6g: KYTY_BLOQUES_JUNTOS_AB)
 
 // (arranque-ligero 2) pipelineCache.cpp: the graphics pipelines made before play.

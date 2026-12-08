@@ -75,6 +75,7 @@
 #include "local/cola1.h" // (cola1, KYTY_COLA1: que tiene delante el cull)
 #include "local/perfil.h"       // (KYTY_PERFIL)
 #include "local/ds-censo-escena.h" // (F5 pase 3, KYTY_NATIVO_PASE_ESCENA=2: censo por pase)
+#include "local/censo-nativo.h" // (censo-nativo, KYTY_CENSO_NATIVO=1: [censo-vgeo] y [censo-sombras-xpr], solo mide)
 #include "local/sombras-cascadas.h" // (sombras-lejanas, KYTY_SOMBRAS_CASCADAS=1: draws y ms por cascada del sol)
 #include "render1.h" // (render1 F0+F1)
 #include "local/normal-why.h" // (vg1)
@@ -4499,6 +4500,7 @@ uint32_t CommandProcessor::TryNativeXprDraws(std::span<const uint32_t> packets, 
 	LiveCounters::g_last_dispatch_shader = 0;
 	SyncStats::g_shader = 0;
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
+	CensoNativo::SScope censo_sombras(CensoNativo::On() && SombrasCascadas::t_state.cur >= 0); // (censo-nativo)
 	auto& executor = m_renderer.GetRenderExecutor();
 	if (Gancho2::Mode() != 0) Gancho2::Note(Gancho2::RCalls);
 	if ((FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed))) { // a recorded frame sees every draw on the normal path
@@ -4724,9 +4726,11 @@ uint32_t CommandProcessor::TryNativeXprDraws(std::span<const uint32_t> packets, 
 		Gancho2::g_draws += gap_draws;
 		Gancho2::g_packets += gap_skipped;
 		Gancho2::g_reason[G2::RGapsTaken] += gap_draws;
+		censo_sombras.Dibujado(count); // (censo-nativo)
 		return consumed;
 	};
 	CheckBuffer();
+	censo_sombras.Emite(); // (censo-nativo: lo de antes, registro de estado; lo de despues, emision)
 	const uint64_t element = m_index_type_and_size == 0 ? 2 : 4;
 	if (Parpadeo::On() && Spec::Current() == nullptr) // (parpadeo2)
 		ParpadeoNoteDraws({commands.data(), count}, uint64_t {m_index_buffer_size} * element, Parpadeo::PathNative);
@@ -5499,6 +5503,7 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 		CheckBuffer();
 		frame_num = m_renderer.GetGpu().GetFrameNum();
 		VgeoNativo::OnFrame(frame_num); // (w11)
+		CensoNativo::OnFrame(frame_num); // (censo-nativo; off: one load)
 		IndirectTabla::OnFrame(frame_num); // (indirect-tabla)
 		if (GraphicsRunDebugDumpEnabled()) {
 			static std::atomic<uint32_t> log_count {0};
@@ -6166,6 +6171,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 
 void CommandProcessor::Flip() {
 	if (!m_state_only && DsCensoEscena::Mode() != 0) DsCensoEscena::OnFlip(); // (F5 pase 3: [censo-escena] cada 5 s)
+	if (!m_state_only) CensoNativo::OnFlip(); // (censo-nativo: [censo-sombras-xpr] cada 5 s; off: one load)
 	if (!m_state_only) SombrasCascadas::OnFlip(); // (sombras-lejanas: [sombras-cascadas] cada 300 flips; off: one load)
 	if (!m_state_only && Spec::Current() == nullptr && Tej::Mode() != 0) Tej::OnRenderFlip(); // (tej F1c: latencia)
 	NativeFlipSync(GetGpuResources(), m_state_only);
