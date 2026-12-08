@@ -1,3 +1,4 @@
+#include "local/sync-pronto.h" // (sync-pronto, KYTY_SYNC_PRONTO)
 #include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: solo mide)
 #include "local/render-fases.h" // (render-fases, KYTY_RENDER_FASES)
 #include "local/medir-lotes.h" // (medir-lotes, KYTY_MEDIR_LOTES)
@@ -435,6 +436,9 @@ static void PrefetchNextDraw(const uint32_t* packet, uint32_t remaining_dw) {
 	}
 }
 
+// (sync-pronto) Ordenes ejecutadas por este hilo en ProcessCommands (ServeWhileWaiting las cuenta).
+static thread_local uint64_t t_served_commands = 0;
+
 void GuestGpu::ProcessCommands() {
 	EXIT_IF(!IsGpuThread());
 	// (par1fix, KYTY_PAR_QUEUES=1) The guest commands are the GPU thread's only: the ACB thread runs none (its walk's
@@ -461,6 +465,7 @@ void GuestGpu::ProcessCommands() {
 		LiveTrace::Event(LiveTrace::GuestCommand, 1, 0);
 		command();
 		LiveTrace::Event(LiveTrace::GuestCommand, 0, 0);
+		++t_served_commands; // (sync-pronto: las que atiende una espera)
 	}
 }
 
@@ -496,12 +501,29 @@ void GuestGpu::ServePendingCommands() {
 	}
 }
 
+// (sync-pronto, KYTY_SYNC_PRONTO) El hilo de render, parado en un punto equivalente a entre paquetes (local/sync-pronto.h:
+// un dispatch cuyo pipeline de compute compila, nada del dispatch grabado ni resuelto), ejecuta las ordenes sincronas
+// pendientes de los hilos del juego. Cuantas ejecuto (0: ninguna pendiente, no es el hilo de la GPU, o ya dentro).
+uint64_t GuestGpu::ServeWhileWaiting() {
+	if (!CommandsPending()) return 0; // (no es el hilo de la GPU, el ACB, dentro de una orden o del flip, o nada pendiente)
+	const uint64_t before = t_served_commands;
+	t_flip_serving        = true;
+	g_gpu_state->ProcessCommands();
+	t_flip_serving = false;
+	return t_served_commands - before;
+}
+
 void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 	EXIT_IF(!command);
 	if (IsGpuThread()) {
 		command();
 		return;
 	}
+	// (sync-pronto: la espera del hilo del juego, encolar -> hecha; solo medida, tambien con KYTY_SYNC_PRONTO=0)
+	struct SyncProntoMedida {
+		int64_t t0 = SyncPronto::NowNs();
+		~SyncProntoMedida() { SyncPronto::NoteSync(SyncPronto::NowNs() - t0); }
+	} sync_pronto_medida;
 	Juego3::Scope juego3_wait(Juego3::TagSendSync); // (juego3: the game thread waiting for the GPU thread's turn)
 	const Cadena::Espera cadena_sync(Cadena::KSync, __builtin_return_address(0)); // (paso-largo)
 	// The caller spins a while (~20 us, about the time a guest readback command waits for its turn and runs) before it

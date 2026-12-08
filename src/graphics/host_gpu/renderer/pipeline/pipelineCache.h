@@ -281,6 +281,8 @@ public:
 	[[nodiscard]] std::shared_ptr<const std::atomic<bool>> TableWaiting() const;
 	// When TryCreateGraphicsPipeline or TryCreateComputePipeline returned null: the completion of that compile.
 	[[nodiscard]] const std::shared_ptr<const std::atomic<bool>>& PipelineWaiting() const { return m_pipeline_waiting; }
+	// (sync-pronto) The workers drop the jobs still queued: a wait for one ends.
+	[[nodiscard]] bool Stopping() const noexcept { return m_stopping.load(std::memory_order_relaxed); }
 	// As TryCreateGraphicsPipeline: null while a worker compiles it; its layout takes allocated descriptor sets
 	// (native bindings, for table mode programs).
 	[[nodiscard]] Pipeline* TryCreateComputePipeline(const ShaderComputeInputInfo& input_info,

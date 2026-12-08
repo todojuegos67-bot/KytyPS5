@@ -26,6 +26,7 @@
 #include "f0-measure.h" // (f0: KYTY_F0)
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
 #include "local/tirones-gpu.h" // (tirones-gpu)
+#include "local/sync-pronto.h" // (sync-pronto, KYTY_SYNC_PRONTO)
 #include "local/cull-bits.h" // (cull-bits: KYTY_CULL_BITS / _AB)
 #include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: solo mide)
 #include "local/cull-flush.h" // (cull-flush: KYTY_CULL_FLUSH)
@@ -6837,10 +6838,56 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 	}
 	marks[2] = Clock::now();
 
-	auto [staging, stage_offset] = m_staging_buffer.Map(size, 16);
+	// (sync-pronto, KYTY_SYNC_PRONTO; local/sync-pronto.h) The ring first without waiting: where it would wait for the GPU
+	// (it wraps over a part a tick not complete yet used), a staging buffer of this image's own instead, released by
+	// ReleaseOverflowStaging (between submissions, after every copy recorded from it). Only on the GPU thread recording
+	// straight into the scheduler (DeferOperation), and under the live-memory cap (else the wait, as before).
+	uint8_t* staging      = nullptr;
+	uint64_t stage_offset = 0;
+	Buffer*  overflow     = nullptr;
+	if (SyncPronto::On() && GuestGpu::IsGpuThread() && m_scheduler.Active() && !AsyncUpload::t_worker &&
+	    !CommandScheduler::InDeferredOperation() && CommandScheduler::ThreadRecorder() == nullptr) {
+		std::tie(staging, stage_offset) = m_staging_buffer.Map(size, 16, false);
+		if (staging == nullptr && !m_staging_buffer.Mapped().empty() && SyncPronto::OverflowFits(size)) {
+			auto own = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Upload, 0,
+			                                    vk::BufferUsageFlagBits::eTransferSrc, size);
+			if (own->Mapped().size() >= size) {
+				staging      = own->Mapped().data();
+				stage_offset = 0;
+				overflow     = own.get();
+				SyncPronto::g_vivos_bytes.fetch_add(size, std::memory_order_relaxed);
+				SyncPronto::g_anillo_evitadas.fetch_add(1, std::memory_order_relaxed);
+				SyncPronto::g_anillo_bytes.fetch_add(size, std::memory_order_relaxed);
+				m_overflow_staging.push_back({std::move(own), size});
+				path = "staging-own";
+			}
+		}
+	}
+	if (staging == nullptr) std::tie(staging, stage_offset) = m_staging_buffer.Map(size, 16);
 	marks[3] = Clock::now();
 	if (TironesGpu::On()) // (tirones-gpu: el anillo de staging lleno, la espera de Map a la GPU)
 		TironesGpu::NoteMap(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(marks[3] - marks[2]).count()));
+	if (overflow != nullptr) {
+		if (refillable != nullptr) *refillable = false; // (not the ring: RefillImageStaging takes the ring's only)
+		if (kyty_local_async_upload_mode.load(std::memory_order_relaxed) >= 2 && UploadWorkerAllowed() &&
+		    overflow->IsCoherent()) {
+			// As the ring's async path below: the worker fills it before the submission that carries its copy.
+			if (!PushImageStagingCopies(staging, vaddr, size)) path = "staging-own-sparse";
+			AsyncUpload::Get().Kick();
+			LiveCounters::Add(LiveCounters::AsyncImageBytes, size);
+			return {overflow, 0};
+		}
+		const char* own_failure = "not-attempted";
+		ApplyImageProtects();
+		if (!Libs::LibKernel::Memory::TryReadBacking(vaddr, staging, size) &&
+		    !Libs::LibKernel::Memory::TryReadPrtBacking(vaddr, staging, size, &own_failure)) {
+			EXIT("BufferCache: failed to read mapped guest image backing (own staging): address=0x%016" PRIx64
+			     " size=0x%016" PRIx64 " prt_failure=%s\n",
+			     vaddr, size, own_failure);
+		}
+		if (!overflow->IsCoherent()) overflow->Flush(0, size);
+		return {overflow, 0};
+	}
 	// KYTY_ASYNC_UPLOAD=2: the upload worker fills the staging copy too (the image upload only
 	// records GPU work on it, and every submission waits for the copies pushed before it).
 	// (ww2: not with KYTY_NATIVE_MEMORY=1 and KYTY_WRITE_WATCH=1, as UploadCopies: the worker would read guest memory
@@ -6866,6 +6913,23 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 	}
 	m_staging_buffer.Commit();
 	return {&m_staging_buffer, stage_offset};
+}
+
+// (sync-pronto) The image staging buffers of their own (ObtainBufferForImage) handed to DeferOperation: only by the
+// collector (GpuResourceManager::RunCollectors, at the end of a submission or at a flip: between packets, after the
+// image upload that took each recorded its copy), so the tick they wait for is no earlier than that copy's (and its
+// submission waits for the upload worker's copies into them): freed once the GPU has finished reading them.
+void BufferCache::ReleaseOverflowStaging() {
+	if (m_overflow_staging.empty() || !m_scheduler.Active() || CommandScheduler::ThreadRecorder() != nullptr ||
+	    CommandScheduler::InDeferredOperation() || !GuestGpu::IsGpuThread())
+		return;
+	for (auto& entry: m_overflow_staging) {
+		m_scheduler.DeferOperation([owner = std::move(entry.buffer), bytes = entry.bytes]() mutable {
+			owner.reset();
+			SyncPronto::g_vivos_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+		});
+	}
+	m_overflow_staging.clear();
 }
 
 void BufferCache::ApplyImageProtects() {
@@ -7944,6 +8008,7 @@ void BufferCache::EndDefragmentation() {
 
 void BufferCache::RunGarbageCollector(bool collect) {
 	const Par2::Immediate par2_now; // (par2 fase 2: drena la LRU diferida; aqui dentro todo al momento)
+	ReleaseOverflowStaging(); // (sync-pronto)
 	Rascar1::AnotarFotograma(); // (rascar1: KYTY_SELLO_BDA, el ms de este fotograma para los sellos de uso BDA)
 	EraseRetired();
 	VramBufReport(); // (VRAM-BUF)

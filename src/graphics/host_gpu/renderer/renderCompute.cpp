@@ -1,3 +1,4 @@
+#include "local/sync-pronto.h" // (sync-pronto, KYTY_SYNC_PRONTO)
 #include "local/dispatch-camino.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h" // (TextureFormatSupported, sombras nativas)
 #include "local/cs-fondo.h" // (cs-fondo: KYTY_CS_FONDO)
@@ -1630,12 +1631,26 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 				async.total.made_here_us += static_cast<uint64_t>(spent);
 			} else {
 				if (!compiling) async.total.queued++;
+				// (sync-pronto, KYTY_SYNC_PRONTO; local/sync-pronto.h) While this dispatch waits for its pipeline the GPU
+				// thread runs the guest threads' queued commands (an unmap, a memcpy's invalidation, a fault's readback):
+				// nothing of the dispatch is recorded or resolved yet (its bindings, buffers and images come after, as
+				// between packets), and its RenderMutex is released meanwhile (the depth it has between packets).
+				uint64_t   served_here = 0;
+				const auto serve_guest = [&] {
+					if (!SyncPronto::On() || !GuestGpu::CommandsPending()) return;
+					const bool held = lock.has_value();
+					lock.reset();
+					served_here += GuestGpu::ServeWhileWaiting();
+					if (held) lock.emplace(m_context.GetMutex());
+				};
 				async_pipeline = cache.TryCreateComputePipelineAsync(input_info, compute_program, How::Queue);
 				if (async_pipeline == nullptr && async.waited_us < async.wait_budget_us) {
 					const auto waiting  = cache.PipelineWaiting();
 					const auto deadline = begin + std::chrono::microseconds(async.wait_budget_us - async.waited_us);
-					while (waiting != nullptr && !waiting->load(std::memory_order_acquire) && time_now() < deadline)
+					while (waiting != nullptr && !waiting->load(std::memory_order_acquire) && time_now() < deadline) {
+						serve_guest();
 						std::this_thread::yield();
+					}
 					const auto spent = us(time_now() - begin);
 					async.waited_us += spent;
 					async.total.waited_us += static_cast<uint64_t>(spent);
@@ -1649,10 +1664,23 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 					(void)first;
 					{
 						const auto held_begin = time_now();
+						// (sync-pronto) The worker's compile waited for here, the guest commands served meanwhile; Block
+						// then takes the finished pipeline in (or waits as before: nothing compiling, or stopping).
+						if (SyncPronto::On()) {
+							const auto waiting = cache.PipelineWaiting(); // (this program's job: the Find/Queue above)
+							while (waiting != nullptr && !waiting->load(std::memory_order_acquire) && !cache.Stopping()) {
+								serve_guest();
+								std::this_thread::yield();
+							}
+						}
 						async_pipeline        = cache.TryCreateComputePipelineAsync(input_info, compute_program, How::Block);
 						async.total.held++;
 						async.total.held_us += static_cast<uint64_t>(us(time_now() - held_begin));
 					}
+				}
+				if (served_here != 0) {
+					SyncPronto::g_comp_servidas.fetch_add(served_here, std::memory_order_relaxed);
+					SyncPronto::g_comp_esperas.fetch_add(1, std::memory_order_relaxed);
 				}
 				if (async_pipeline == nullptr) {
 					const auto skipped = ++async.total.skipped;

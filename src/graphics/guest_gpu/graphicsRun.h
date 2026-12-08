@@ -52,6 +52,9 @@ public:
 	// command), and running them (FlipQueue::Wait, its lock released).
 	[[nodiscard]] static bool CommandsPending() noexcept;
 	static void               ServePendingCommands();
+	// (sync-pronto, KYTY_SYNC_PRONTO) The GPU thread, stopped where nothing of the packet it translates is recorded or
+	// resolved yet (a dispatch whose compute pipeline compiles), runs the guest commands queued for it: how many.
+	static uint64_t           ServeWhileWaiting();
 	// (w20) Guest commands queued for the GPU thread (ProcessCommands has work): the PM4 walk's per-packet preamble asks
 	// this first (one relaxed-acquire load) and skips the call when nothing is queued.
 	[[nodiscard]] bool HasPendingCommands() const noexcept { return m_pending_commands.load(std::memory_order_acquire) != 0; }

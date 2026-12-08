@@ -683,6 +683,14 @@ private:
 	std::array<WriteMemo, 4096> m_write_memo {};
 	MemoryTracker                                     m_memory_tracker;
 	StreamBuffer                                      m_staging_buffer;
+	// (sync-pronto, KYTY_SYNC_PRONTO) Image staging buffers of their own, made where the ring would wait for the GPU
+	// (ObtainBufferForImage): handed to DeferOperation by ReleaseOverflowStaging.
+	struct OverflowStaging {
+		std::unique_ptr<Buffer> buffer;
+		uint64_t                bytes = 0;
+	};
+	std::vector<OverflowStaging> m_overflow_staging;
+	void                         ReleaseOverflowStaging();
 	// ObtainBufferForImage (KYTY_ASYNC_UPLOAD=2): the backing pieces of an image upload.
 	std::vector<std::pair<const uint8_t*, uint64_t>>  m_backing_pieces;
 	// The upload worker's copies of guest [vaddr, vaddr + size) to `staging`; false when it reads the mapped parts
