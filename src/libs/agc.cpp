@@ -4567,3 +4567,9 @@ int KYTY_SYSV_ABI AgcDriverUnknownU9ueyEhSkF4() {
 } // namespace Gen5Driver
 
 } // namespace Libs::Graphics
+
+// (12-08 recarga) Cambio de mundo / recarga de partida: el estado del cull nativo se vacia (CullNativo::ReiniciarMundo).
+// Global y sin cabeceras pesadas: lo llaman demonsSoulsWarp.cpp (cp11_gameLoad / loadLevel) y el Boss Rush.
+void CullNativoReiniciarMundo(const char* por) {
+	CullNativo::ReiniciarMundo(por);
+}

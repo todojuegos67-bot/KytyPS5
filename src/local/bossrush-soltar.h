@@ -30,3 +30,6 @@ inline void Llegado() {
 	if (On()) g_llegado.store(g_pedido.load(std::memory_order_acquire), std::memory_order_release);
 }
 } // namespace BossRushSoltar
+
+// (12-08 recarga) agc.cpp: vacia el estado del cull nativo al cambiar de mundo (CullNativo::ReiniciarMundo).
+void CullNativoReiniciarMundo(const char* por);

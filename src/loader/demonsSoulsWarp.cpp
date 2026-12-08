@@ -23,6 +23,8 @@
 #include <thread>
 #include <unordered_set>
 
+void CullNativoReiniciarMundo(const char* por); // (12-08 recarga) agc.cpp
+
 namespace Loader::DemonsSoulsWarp {
 
 namespace {
@@ -437,6 +439,9 @@ void GlideThread() {
 bool QueueCommand(std::string_view text) {
 #if defined(_WIN32)
 	if (text.empty() || !IsCommandBuild()) return false;
+	// (12-08 recarga) Una carga de partida / mapa: el cull nativo olvida el mundo anterior (sus direcciones se reutilizan).
+	if (text.find("gameLoad") != std::string_view::npos || text.find("loadLevel") != std::string_view::npos)
+		::CullNativoReiniciarMundo("comando de carga del juego");
 	std::lock_guard lock(g_command_mutex);
 	g_command = text;
 	g_command_pending.store(true, std::memory_order_release);

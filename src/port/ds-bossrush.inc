@@ -1790,6 +1790,7 @@ void TravelWorker(int b) {
 	            boss.name, MapUid(), ar.ent, c ? "encontrada" : "NO encontrada", hp, mx, bpos[0], bpos[1], bpos[2], me[0], me[1], me[2], Dist3(me, ar.sp),
 	            ar.spawn, c ? Dist3(me, bpos) : -1.0f);
 	BossRushSoltar::Llegado(); // (BOSSRUSH-SOLTAR) mundo nuevo cargado y dibujando: el render suelta el anterior
+	::CullNativoReiniciarMundo("Boss Rush: llegada a la arena (mundo nuevo)"); // (12-08 recarga)
 	std::fflush(stdout);
 	if (st != 0 || hp <= 0) return TravelFail(boss, c ? "el jefe ya está muerto en la arena" : "el jefe no está en la arena (entidad " + std::to_string(ar.ent) + ")");
 	// (brini) Every boss: at its fog door, the game's own crossing fired (CrossFog), under the Boss Rush's fog.
@@ -2019,6 +2020,43 @@ void Leave(const char* why) { // why: Spanish key
 	}).detach();
 }
 
+// (br-sin-recarga-muerte 12-08) GHIDRA: el Lua de muerte (global_event.lua SoloPlayDeath_2) llama a WarpNextStageKick, cuya
+// funcion nativa es FUN_00219c80 (registrada en FUN_002455c0 @0x256a58: lea 0x219c80 -> 0x27b4e98, nombre "WarpNextStageKick"
+// @0x2494bad): FUN_002f1110(1) (pide la recarga del mapa), y el ChrIns del jugador (+0x94 = FUN_00329b70 del evento 10000,
+// FUN_00431830 sobre +0x130). Log 20261208-032537: nuestra cp11_gameLoad salio a +6192 ms de la vida 0 y el Kick del juego a
+// +6211 ms: DOS cargas de mundo encima (la de muerte + la nuestra). Mientras dura la muerte en el Boss Rush, la entrada de
+// FUN_00219c80 pasa a "xor eax,eax ; ret" (31 c0 c3): la carga de muerte no se pide y la nuestra (cp11_gameLoad, que repone
+// vida, forma, banderas, mancha de sangre: "comprobacion") es la UNICA. Se quita al acabar la vuelta (bien o mal).
+std::atomic<bool> g_kick_bloq {false};
+bool KickBlock(bool on) {
+	static const uint8_t kOld[8] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0xbf, 0x01};
+	static const uint8_t kNew[8] = {0x31, 0xc0, 0xc3, 0xe5, 0x53, 0x50, 0xbf, 0x01};
+	auto*   p   = reinterpret_cast<volatile long long*>(kEb + 0x219c80);
+	uint8_t cur[8] {};
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(cur, reinterpret_cast<const void*>(kEb + 0x219c80), 8)) return false;
+	const uint8_t* from = on ? kOld : kNew;
+	const uint8_t* to   = on ? kNew : kOld;
+	if (std::memcmp(cur, to, 8) == 0) return g_kick_bloq = on, true;
+	if (std::memcmp(cur, from, 8) != 0) {
+		std::printf("[bossrush] recarga de muerte del juego: bytes distintos en FUN_00219c80: sin cambio\n");
+		std::fflush(stdout);
+		return false;
+	}
+	DWORD prev = 0;
+	if (VirtualProtect(const_cast<long long*>(p), 8, PAGE_EXECUTE_READWRITE, &prev) == 0) return false;
+	long long o = 0, n = 0;
+	std::memcpy(&o, from, 8);
+	std::memcpy(&n, to, 8);
+	const bool ok = InterlockedCompareExchange64(p, n, o) == o;
+	VirtualProtect(const_cast<long long*>(p), 8, prev, &prev);
+	FlushInstructionCache(GetCurrentProcess(), const_cast<long long*>(p), 8);
+	if (ok) g_kick_bloq = on;
+	std::printf("[bossrush] recarga de muerte del juego (WarpNextStageKick, FUN_00219c80): %s\n",
+	            !ok ? "NO cambiado" : on ? "ANULADA (muerte -> una sola carga, la nuestra)" : "devuelta a la normal");
+	std::fflush(stdout);
+	return ok;
+}
+
 // (br1carga) KYTY_BOSSRUSH_UNA_CARGA=1: the way back after a death with one load (ReturnWorker).
 bool UnaCarga() {
 	static const bool on = [] {
@@ -2110,6 +2148,7 @@ void ReturnWorker(std::string why) {
 	using namespace std::chrono_literals;
 	const auto fail = [&](const std::string& what) { // the safe path: the copy put back and the game closed
 		g_back_watch = 0; // (brvuelta)
+		if (g_kick_bloq.load()) KickBlock(false); // (br-sin-recarga-muerte)
 		std::printf("[bossrush] la vuelta en memoria NO es fiable (%s): via segura (copia restaurada y el juego se cierra)\n", what.c_str());
 		std::fflush(stdout);
 		g_phase = Phase::Active;
@@ -2121,8 +2160,13 @@ void ReturnWorker(std::string why) {
 	// forceReload is then the only load (logs 20261204-072128: two loading screens per death, 10403 and 10686).
 	// The checks after the load (comprobacion) stay: anything not matching takes the safe path as before.
 	if (UnaCarga() && g_leave_lost.load()) {
-		std::printf("[bossrush] vuelta: una sola carga (KYTY_BOSSRUSH_UNA_CARGA=1): sin esperar la recarga de muerte del juego\n");
+		// (br-sin-recarga-muerte) Comprobacion: ninguna otra carga en curso (el jugador en el mundo, la del juego anulada).
+		float pxyz[3] {}, pyaw = 0;
+		const bool en_mundo = Loader::DemonsSoulsWarp::PlayerPlace(pxyz, &pyaw);
+		std::printf("[bossrush] muerte -> vuelta directa: UNA sola carga (la nuestra); recarga de muerte del juego %s; otra carga en curso: %s\n",
+		            g_kick_bloq.load() ? "anulada" : "NO anulada (AVISO)", en_mundo ? "no" : "SI (el jugador no esta en el mundo: se espera a que termine)");
 		std::fflush(stdout);
+		if (!en_mundo && !WaitAlive(90)) return fail("otra carga en curso y el jugador no volvio en 90 s");
 	} else if (!WaitAlive(90)) return fail("el jugador no volvio a estar vivo en 90 s");
 	// 2. The game's own load of the state of entry, then its reload of that map at the saved place.
 	{
@@ -2158,6 +2202,8 @@ void ReturnWorker(std::string why) {
 	}
 	if (!back) return fail(gone ? "la carga no termino en 90 s" : "cp11_gameLoad no cargo nada");
 	if (!WaitAlive(30)) return fail("el jugador no aparecio tras la carga");
+	if (g_kick_bloq.load()) KickBlock(false); // (br-sin-recarga-muerte) la carga ya termino: el juego vuelve a lo normal
+	::CullNativoReiniciarMundo("Boss Rush: vuelta cargada (cp11_gameLoad terminado)"); // (12-08 recarga)
 	if (UnaCarga() && g_leave_lost.load()) {
 		std::printf("[bossrush] vuelta: una sola carga: jugador vivo tras cp11_gameLoad (si sale otra pantalla de carga despues, la recarga de muerte del juego no se anulo)\n");
 		std::fflush(stdout);
@@ -2541,12 +2587,16 @@ void Tick() {
 		} else {
 			if (death_at == Clock::time_point {} && chr != 0 && Rd32s(chr + 0x710) <= 0 && Rd32s(chr + 0x718) > 1) {
 				death_at = now;
+				if (UnaCarga()) KickBlock(true); // (br-sin-recarga-muerte) la carga de muerte del juego no se pide
 				watched  = DeathWatchStart(); // (brmuerte) our fog when the corpse has faded out (DeathStep, every game frame)
 				std::printf("[bossrush] muerte: vida 0 (se deja ver la muerte, \"HAS MUERTO\" y el cadaver desvaneciendose; %s)\n",
 				            watched ? "nuestra niebla cuando el cuerpo se desvanezca, antes de la niebla del juego" : "AVISO: vigilancia por fotograma no disponible: por tiempo");
 				std::fflush(stdout);
 			}
-			if (watched && death_at != Clock::time_point {} && chr != 0 && Rd32s(chr + 0x710) > 0 && place) death_at = event_at = {}, watched = false; // (alive again)
+			if (watched && death_at != Clock::time_point {} && chr != 0 && Rd32s(chr + 0x710) > 0 && place) {
+				death_at = event_at = {}, watched = false; // (alive again)
+				if (g_kick_bloq.load()) KickBlock(false); // (br-sin-recarga-muerte)
+			}
 			if (ev_up && event_at == Clock::time_point {} && death_at != Clock::time_point {}) { // (only with HP 0: 4047 is also
 				                                                                                    // set by other reloads, e.g. the archstone)
 				event_at = now;

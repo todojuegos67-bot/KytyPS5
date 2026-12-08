@@ -4078,4 +4078,42 @@ inline void Informe(uint64_t frames) {
 	std::fflush(stdout);
 }
 
+// (12-08 recarga) Cambio de mundo / recarga de partida (cp11_gameLoad del Boss Rush, la recarga de muerte, viajes): todo lo
+// aprendido del cull nativo apunta a objetos, tablas, registros y bufferes del mundo anterior (direcciones del juego que
+// la carga libera y reutiliza). Se vacia TODO y el modo nativo queda en la GPU 3 s (el vigia: los culls van por la ruta
+// normal) para volver a calentar con el mundo nuevo. Lo llama el hilo que pide la carga (agc.cpp: CullNativoReiniciarMundo).
+inline std::atomic<uint64_t> g_reinicios {0};
+inline void ReiniciarMundo(const char* por) {
+	g_vigia_gpu_hasta.store(AhoraNs() + 3'000'000'000, std::memory_order_release);
+	size_t n_est = 0, n_bl = 0;
+	{
+		std::unique_lock lock(g_estado_sm);
+		n_est = g_est.size(), n_bl = g_bloques.size();
+		g_est.clear();
+		g_est.shrink_to_fit(); // (memoria de verdad devuelta: hasta 2 M de entradas)
+		g_bloques.clear();
+		g_reg_de_par.clear();
+		g_por_reg.Vaciar();
+		g_por_par.Vaciar();
+	}
+	{ std::lock_guard l(g_e.m); g_e.por_dir.clear(); g_e.anterior.clear(); }
+	{ std::lock_guard l(g_trad_m); g_trad.clear(); }
+	{ std::lock_guard l(g_mat_m); g_mat.clear(); }
+	{ std::lock_guard l(g_hash_m); g_hash.clear(); }
+	{ std::lock_guard l(g_cam_m); g_cam.clear(); }
+	{ std::lock_guard l(g_hiz_m); g_hiz.clear(); }
+	{ std::lock_guard l(g_escritos_m); g_escritos.clear(); g_esc_ns.clear(); }
+	{ std::lock_guard l(g_salgpu_m); g_salgpu.clear(); }
+	{ std::lock_guard l(g_esclod_m); g_esclod.clear(); }
+	{ std::lock_guard l(g_recl_m); g_recl.clear(); }
+	{ std::lock_guard l(g_hizc.m); g_hizc.actual.store(nullptr, std::memory_order_release); } // (la HiZ del mundo anterior)
+	size_t n_cola = 0;
+	{ std::lock_guard l(g_cola.m); n_cola = g_cola.q.size(); g_cola.q.clear(); } // (muestras aun sin calcular: del mundo viejo)
+	const uint64_t k = g_reinicios.fetch_add(1, std::memory_order_relaxed) + 1;
+	std::printf("[cull-nativo] REINICIO por cambio de mundo (%s, n.o %llu): vaciado estado del LOD (%zu instancias, %zu objetos), "
+	            "mapas de salidas/traducciones/HiZ/camara/escritos, cola de la muestra (%zu); modo nativo en la GPU 3 s\n",
+	            por != nullptr ? por : "?", static_cast<unsigned long long>(k), n_est, n_bl, n_cola);
+	std::fflush(stdout);
+}
+
 } // namespace CullNativo
