@@ -524,6 +524,8 @@ bool SetRenderHeightLive(uint32_t height, uint32_t width) {
 		g_render = size;
 		if (g_lod_render_height != 0) g_lod_render_height = size.height;
 		ResVivoGc::Pedir(before.width, before.height, size.width, size.height); // (reescalado-vivo 3)
+		// (sombras19 + sombras-ajustes) [Ghidra FUN_0090a600 -> FUN_0090c430 -> FUN_00917c30] el juego rehace sus render
+		// targets en el proximo fotograma, kRTT_CascadedShadow incluido: RnSombras::CambioResolucion -> Evento(EvResolucion).
 		if (before.width != size.width || before.height != size.height) ::RnSombras::CambioResolucion(); // (sombras19)
 	}
 	std::printf("[menu-nativo] resolucion 3D: %ux%u -> %ux%u %s\n", before.width, before.height, size.width, size.height,

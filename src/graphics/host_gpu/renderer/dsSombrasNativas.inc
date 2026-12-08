@@ -1944,6 +1944,7 @@ struct RnsState {
 		uint64_t pixels = 0;
 		bool     busy = false;
 		uint32_t vs2 = 0; // (sombras16: draws VS2 de la lista comparada)
+		uint32_t ep  = 0; // (sombras-ajustes: epoca de eventos de la lista comparada; otra al leer el resultado: se tira)
 	} pend[RnsRing];
 	uint32_t next = 0;
 	// por cascada: la imagen del juego (aprendida en el punto de fin) y lo de esta instancia
@@ -1980,8 +1981,31 @@ struct RnsState {
 	bool     clear_pend[4] {};
 	uint64_t t_ini[4] {}, t_sus[4] {}; // (12-07i: steady_clock en ns)
 	uint64_t clear_meta[4] {}, clears[4] {}, clear_fallos[4] {};
+	uint32_t ev_visto = 0;      // (sombras-ajustes) RnSombras::g_ev_epoca ya aplicada aqui
+	bool     tamano_dicho = false;
 };
 RnsState g_rns;
+
+// (sombras-ajustes, hilo de render) Un evento (rn-sombras.h EvTipo): lo que este hilo aprendio de las cascadas se olvida
+// (imagen, direccion y capa: el juego puede haber rehecho kRTT_CascadedShadow; punto de inicio preparado; rachas; clear
+// pendiente) y el estado dinamico publicado para el hilo del juego se vuelve a aprender de los draws del emulador. Nada se
+// destruye ni se espera: las imagenes A/B y el bufer de mallas son fijos; lo que queda en vuelo lo tira su epoca.
+void RnsEvento() {
+	auto&          R  = g_rns;
+	const uint32_t ep = RnSombras::EvEpoca();
+	if (ep == R.ev_visto) return;
+	R.ev_visto = ep;
+	for (uint32_t c = 0; c < 4; ++c) {
+		R.img[c] = {}, R.addr[c] = 0, R.layer[c] = 0, R.begun[c] = false;
+		R.ok_run[c] = 0, R.mal_run[c] = 0, R.clear_pend[c] = false, R.t_ini[c] = 0, R.t_sus[c] = 0;
+		RnSombras::g_ok_seguidas[c].store(0, std::memory_order_relaxed);
+		RnSombras::g_dyn_seq[c].store(0, std::memory_order_release);
+		RnSombras::g_cara[c].store(0, std::memory_order_relaxed);
+		RnSombras::g_dyn_primero[c].seq.store(0, std::memory_order_release);
+		RnSombras::g_dyn_ord[c].store(0, std::memory_order_relaxed);
+	}
+	RnSombras::g_dyn_target.store(0xFFu, std::memory_order_relaxed);
+}
 
 // (12-07c, KYTY_RN_SOMBRAS_MALLAS_GPU=1; hilo de render con el candado de render, antes del de la cache de texturas,
 // fuera de un render pass) Copia GPU->GPU de los vertices de las mallas escritas por la GPU: de su VkBuffer en la cache
@@ -2299,6 +2323,7 @@ bool RnsInit(GraphicContext& g, vk::Format format, vk::Extent2D extent) {
 
 void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 	auto& R = g_rns;
+	RnsEvento();
 	for (size_t i = 0; i < R.mg_pend.size();) { // (12-07c) copias GPU->GPU de mallas terminadas
 		if (scheduler.IsFree(R.mg_pend[i].second)) {
 			RnSombras::MallaGpuLista(R.mg_pend[i].first, true);
@@ -2311,6 +2336,11 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 	for (auto& p: R.pend) {
 		if (!R.ready) break; // (la linea sale igual: los motivos de descarte se ven antes de tener imagenes)
 		if (!p.busy || !scheduler.IsFree(p.tick)) continue;
+		if (p.ep != RnSombras::EvEpoca()) { // (sombras-ajustes) de antes de un evento: no cuenta para validar ni para apagar
+			p.busy = false;
+			RnSombras::g_ev_cmp_viejas.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
 		const auto i = static_cast<uint32_t>(&p - R.pend);
 		vmaInvalidateAllocation(g.allocator, R.res_mem, VkDeviceSize {i} * DsNatResultStride, DsNatResultStride);
 		uint32_t r[8];
@@ -2422,7 +2452,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		RnSombras::g_ok_seguidas[c].store(static_cast<uint32_t>(std::min<uint64_t>(R.ok_run[c], 1u << 20u)), std::memory_order_relaxed);
 		if (!ok && RnSombras::g_proven[c].load(std::memory_order_relaxed)) RnSombras::g_proven[c].store(false);
 		// (12-03) 8 comparaciones seguidas (antes 30); un error en una comparacion de control la devuelve a la emulada.
-		if (R.ok_run[c] >= 8 && !RnSombras::g_proven[c].load(std::memory_order_relaxed)) RnSombras::g_proven[c].store(true);
+		if (R.ok_run[c] >= 8 && !RnSombras::g_proven[c].load(std::memory_order_relaxed) && p.ep == RnSombras::EvEpoca()) RnSombras::g_proven[c].store(true);
 		p.busy = false;
 	}
 	const auto now = std::chrono::steady_clock::now();
@@ -2615,11 +2645,12 @@ bool RenderExecutor::RnSombrasTexturas(CommandBuffer& buffer, const uint64_t* us
 // Antes de ejecutar la lista del punto / tramo de `packet`. false: no se puede ahora (la lista se descarta y el PM4 se
 // traduce como siempre).
 bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packet) {
-	uint32_t c = 0, tipo = 0, draws = 0;
+	uint32_t c = 0, tipo = 0, draws = 0, ep = 0;
 	uint64_t tex[RnSombras::TexW] {};
-	if (!RnSombras::Mirar(packet, false, &c, &tipo, &draws, tex)) return true; // (no es nuestro: otro pase)
+	if (!RnSombras::Mirar(packet, false, &c, &tipo, &draws, tex, nullptr, &ep)) return true; // (no es nuestro: otro pase)
 	auto& R = g_rns;
 	c &= 3u;
+	RnsEvento();
 	{ // (12-07i) medida del ahorro: el tramo emulado va de despues del inicio a antes del fin; el sustituido, de antes a despues
 		const uint64_t ahora = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
 		if (tipo == RnSombras::TFin && R.t_ini[c] != 0) {
@@ -2637,6 +2668,13 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 		R.why[c] = why;
 		return false;
 	};
+	// (sombras-ajustes) RED DE SEGURIDAD: una lista grabada antes de un evento (mundo, resolucion/reescalado, ajustes, mapa
+	// rehecho) no se usa: su destino, sus mallas, texturas o estado pueden ser los de antes. Este tramo lo dibuja el emulador.
+	if (ep != RnSombras::EvEpoca()) {
+		RnSombras::g_ev_viejas.fetch_add(1, std::memory_order_relaxed);
+		if (tipo == RnSombras::TFin) R.t_ini[c] = 0;
+		return no("lista de antes de un evento (mundo / resolucion / ajustes)");
+	}
 	// (F2c) Texturas: las pedidas por el hilo del juego se resuelven aqui (en cualquier punto); las que usa ESTA lista se
 	// vuelven a resolver (la vista tiene que ser la grabada) y pasan a lectura antes de ejecutarla.
 	const bool usa_tex = draws != 0 && tipo != RnSombras::TInicio && std::any_of(tex, tex + RnSombras::TexW, [](uint64_t w) { return w != 0; });
@@ -2695,6 +2733,14 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 		// (la imagen de la cascada: la del ultimo draw de profundidad, si es la de los registros)
 		const uint64_t z = regs.GetDepthRenderTarget().z_write_base_addr;
 		if (m_ds_last_depth_id && m_ds_last_depth_addr == z) {
+			if (R.addr[c] != 0 && z != 0 && z != R.addr[c]) { // (sombras-ajustes) el juego rehizo su mapa (otra memoria)
+				const uint32_t e0 = RnSombras::EvEpoca();
+				RnSombras::Evento(RnSombras::EvImagen, "otra direccion del mapa de sombras en el punto de fin");
+				if (RnSombras::EvEpoca() != e0) {
+					RnsEvento();
+					return no("el mapa de sombras del juego cambio de sitio (evento)");
+				}
+			}
 			R.img[c]   = m_ds_last_depth_id;
 			R.addr[c]  = z;
 			R.layer[c] = regs.GetDepthDepthView().slice_start;
@@ -2721,11 +2767,24 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 		// en otro sitio; la lista dibujaba en la vieja y el emulador se saltaba el tramo -> la capa de verdad sin esos draws.
 		// Ahora el destino del juego en este punto (DB_Z_WRITE_BASE + capa) tiene que ser el aprendido; si no, la cascada
 		// vuelve a aprender su imagen (punto de fin con comparacion) y este tramo lo dibuja el emulador.
-		if (regs.GetDepthRenderTarget().z_write_base_addr != R.addr[c] || regs.GetDepthDepthView().slice_start != R.layer[c]) {
-			RnSombras::g_emu_view[c].store(0, std::memory_order_release);
-			R.img[c] = {};
-			++R.destino_otro[c];
-			return no("el destino del juego no es la capa aprendida (render targets rehechos): se vuelve a aprender");
+		// (sombras-ajustes) [Ghidra FUN_00917c30: el cambio de 3D/reescalado rehace kRTT_CascadedShadow] y si la DIRECCION
+		// cambio, evento EvImagen: todo a "sin validar", epoca nueva (rn-sombras.cpp Evento). Con KYTY_RN_SOMBRAS_TRAMOS=0 el
+		// tramo empieza en la apertura del ambito, antes de que el juego ponga su destino: ahi no se puede mirar.
+		{
+			static const bool tramos = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_TRAMOS"); return v == nullptr || v[0] != '0'; }();
+			const uint64_t z  = regs.GetDepthRenderTarget().z_write_base_addr;
+			const uint32_t sl = regs.GetDepthDepthView().slice_start;
+			if (tramos && (z != R.addr[c] || sl != R.layer[c])) {
+				RnSombras::g_ev_destino_mal.fetch_add(1, std::memory_order_relaxed);
+				RnSombras::g_emu_view[c].store(0, std::memory_order_release);
+				++R.destino_otro[c];
+				if (z != 0 && R.addr[c] != 0 && z != R.addr[c]) {
+					RnSombras::Evento(RnSombras::EvImagen, "otra direccion del mapa de sombras en el DCB del tramo");
+					RnsEvento();
+				}
+				R.img[c] = {};
+				return no("el destino del juego no es la capa aprendida (render targets rehechos): se vuelve a aprender");
+			}
 		}
 		auto&    cache = m_context.GetTextureCache();
 		uint64_t meta_address = 0;
@@ -2768,6 +2827,12 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 			RnSombras::g_emu_view[c].store(0, std::memory_order_release); // (12-08b: que la proxima instancia la aprenda)
 			return no("la imagen de la cascada ya no esta");
 		}
+		if (image->backing.extent.width != R.extent.width || image->backing.extent.height != R.extent.height) {
+			// (sombras-ajustes) las listas dibujan con renderArea / viewport del tamano de RnsInit: otro tamano no se toca
+			RnSombras::g_ev_tamano_mal.fetch_add(1, std::memory_order_relaxed);
+			RnSombras::g_emu_view[c].store(0, std::memory_order_release);
+			return no("el mapa de sombras tiene otro tamano que el de las listas");
+		}
 		ImageViewInfo vi {};
 		vi.format      = image->backing.format;
 		vi.type        = vk::ImageViewType::e2D;
@@ -2808,11 +2873,11 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 
 // Despues de ejecutar la lista del punto / tramo de `packet` (en su sitio del DCB).
 void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* packet) {
-	uint32_t c = 0, tipo = 0, draws = 0, vs2 = 0;
-	if (!RnSombras::Mirar(packet, true, &c, &tipo, &draws, nullptr, &vs2)) return;
+	uint32_t c = 0, tipo = 0, draws = 0, vs2 = 0, ep = 0;
+	if (!RnSombras::Mirar(packet, true, &c, &tipo, &draws, nullptr, &vs2, &ep)) return;
 	auto& R = g_rns;
 	c &= 3u;
-	RnsPoll(m_context.GetCommandScheduler(), m_context.GetGraphics());
+	RnsPoll(m_context.GetCommandScheduler(), m_context.GetGraphics()); // (y RnsEvento)
 	if (tipo == RnSombras::TSustituir && R.t_sus[c] != 0) {
 		const uint64_t ahora = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
 		RnSombras::g_ns_sus[c].fetch_add(ahora - R.t_sus[c], std::memory_order_relaxed);
@@ -2837,6 +2902,12 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 			buffer.EndRendering();
 			RnsMallasGpu(m_context.GetBufferCache(), buffer.Handle(), m_context.GetCommandScheduler().CurrentTick());
 		}
+	}
+	// (sombras-ajustes) Un evento entre el antes y el despues de este punto: ni preparar A, ni comparar, ni aprender la vista
+	// (lo de un tramo ya ejecutado si se cuenta: se dibujo con lo validado en su momento y comprobado en el antes).
+	if (tipo != RnSombras::TSustituir && ep != RnSombras::EvEpoca()) {
+		R.begun[c] = false;
+		return;
 	}
 	if (tipo == RnSombras::TSustituir) {
 		if (R.clear_pend[c]) { // (12-07h) el clear ya esta hecho en la capa: la cache deja de tenerlo pendiente
@@ -2887,7 +2958,17 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 			return;
 		}
 		const vk::Extent2D extent {image->backing.extent.width, image->backing.extent.height};
-		if (!RnsInit(m_context.GetGraphics(), image->backing.format, extent)) return;
+		if (!RnsInit(m_context.GetGraphics(), image->backing.format, extent)) {
+			// (sombras-ajustes) [Ghidra FUN_00917c30: kRTT_CascadedShadow es siempre 1024x1024x4] Si algun dia el mapa tiene
+			// otro tamano que las imagenes A/B, esta cascada no se compara (no se valida: la dibuja el emulador).
+			if (R.ready && !R.tamano_dicho) {
+				R.tamano_dicho = true;
+				std::printf("[rn-sombras-evento] mapa de sombras de %ux%u y las listas son de %ux%u: esa cascada la dibuja el emulador\n",
+				            extent.width, extent.height, R.extent.width, R.extent.height);
+				std::fflush(stdout);
+			}
+			return;
+		}
 		buffer.EndRendering();
 		buffer.InvalidateGraphicsState();
 		const vk::CommandBuffer command = buffer.Handle();
@@ -3018,6 +3099,7 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 	p.c      = c;
 	p.draws  = draws;
 	p.vs2    = vs2;
+	p.ep     = ep;
 	p.pixels = uint64_t {R.extent.width} * R.extent.height;
 	p.busy   = true;
 	++R.next;

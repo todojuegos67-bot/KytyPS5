@@ -260,6 +260,32 @@ inline std::atomic<uint32_t> g_verif_listas[4] {}; // (12-08c) listas de control
 inline std::atomic<uint64_t> g_emu_view[4] {};
 inline std::atomic<bool>     g_proven[4] {};
 
+// ---- (sombras-ajustes) EVENTOS: lo que invalida lo que las sombras nativas guardan entre fotogramas ----
+// [Ghidra 01.007.000] Cambiar la resolucion 3D / el reescalado (SetRenderHeightLive -> renderer+0x3c) hace que FUN_0090a600
+// (cada fotograma desde FUN_009fe5b0) llame a FUN_0090c430 -> FUN_00917c30 "ViewSharedRenderTargets::Resize": con el bit
+// 0x10 de las banderas (0x80ffffff) vuelve a crear kRTT_CascadedShadow (FUN_00aa3940(.., 1024, 1024, 4 capas, fmt 3) y
+// FUN_00919fd0(.., 99, ..)): el mapa de sombras del sol se REHACE (otra memoria) aunque su tamano (param_2[7] = 0x400)
+// sea fijo. Los ajustes (menu F1 / menu del juego / lanzador en vivo) escriben el objeto de ajustes q[eboot+0x26d22f0]:
+// +0xa00 cascadas VirtualGeometry (FUN_00a13e60 / FUN_00a54c10), +0xd8..+0xec distancias y luz del sol (FUN_009e15c0 cada
+// fotograma: matrices de las cascadas), +0xc54 altura del LOD (FUN_00a11940: otras mallas), +0xc6c fundido
+// (FUN_00a1f600: otros parametros del PS), +0x91 / +0xf0 / +0x10c contacto / focos / ambiente, +0x968.. teselado.
+// Cada evento: vuelve todo a "sin validar" (las cascadas las dibuja el emulador y se comparan otra vez: 8 buenas seguidas),
+// sube la epoca (toda lista grabada antes NO se usa: la dibuja el emulador en su sitio), y el hilo de render olvida la
+// imagen, la vista y el estado dinamico aprendidos (RnsEvento). Durante un rato despues (EvControlNs) 1 de cada 16
+// instancias de una cascada ya validada sigue siendo de control (una mala la devuelve al emulador).
+enum EvTipo : uint32_t { EvMundo = 0, EvResolucion = 1, EvAjustes = 2, EvImagen = 3, EvTipos = 4 };
+inline constexpr const char* EvNombre[EvTipos] = {"cambio de mundo", "resolucion 3D / reescalado", "ajustes graficos",
+                                                  "mapa de sombras del juego rehecho"};
+inline std::atomic<uint32_t> g_ev_epoca {0};
+[[nodiscard]] inline uint32_t EvEpoca() { return g_ev_epoca.load(std::memory_order_seq_cst); }
+// (cualquier hilo) Invalida y rearma la verificacion; linea [rn-sombras-evento]. `detalle` puede ser temporal (se copia).
+void Evento(uint32_t tipo, const char* detalle);
+inline std::atomic<uint64_t> g_ev_ctrl_hasta[4] {};    // (ns de RnEnvio::AhoraNs: control 1/16 tras el evento hasta aqui)
+inline std::atomic<uint64_t> g_ev_viejas {0};          // (hilo de render) listas/puntos de una epoca anterior no usados
+inline std::atomic<uint64_t> g_ev_cmp_viejas {0};      // (hilo de render) comparaciones de una epoca anterior tiradas
+inline std::atomic<uint64_t> g_ev_destino_mal {0};     // (hilo de render) tramos con otro destino de profundidad en el DCB
+inline std::atomic<uint64_t> g_ev_tamano_mal {0};      // (hilo de render) tramos con el mapa de otro tamano que las listas
+
 // ---- puntos y tramos que el hilo de render tiene que acompanar (direccion del paquete -> que es) ----
 enum Tipo : uint32_t { TInicio = 0, TFin = 1, TSustituir = 2 };
 // (12-07j) Log 20261207-084427-401: "texturas resueltas 255" en todas las cascadas = la tabla de 256 LLENA (las entradas no
@@ -277,6 +303,7 @@ struct Punto {
 	uint64_t              tsc = 0; // (uno que nunca llego -DCB no recorrido- se reutiliza pasado ~1 s)
 	uint64_t              tex[TexW] {}; // (F2c) las texturas de g_tex que usa su lista (bit por entrada)
 	uint32_t              vs2 = 0;      // (sombras16) draws VS2 de su lista (la comparacion de control valida o veta el VS2)
+	uint32_t              ep  = 0;      // (sombras-ajustes) epoca de eventos al abrir su instancia (otra al ejecutar: no se usa)
 };
 constexpr uint32_t PuntosN = 512; // (12-08d: varios tramos por cascada)
 inline Punto       g_puntos[PuntosN];
@@ -284,7 +311,9 @@ inline std::atomic<uint32_t> g_puntos_n {0};
 [[nodiscard]] inline uint32_t PuntoSlot(uint64_t a) {
 	return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 55u);
 }
-inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, uint32_t draws, const uint64_t* tex = nullptr, uint32_t vs2 = 0) {
+inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, uint32_t draws, const uint64_t* tex = nullptr, uint32_t vs2 = 0,
+                      uint32_t ep = ~0u) {
+	if (ep == ~0u) ep = EvEpoca();
 	const auto a = reinterpret_cast<uint64_t>(paquete);
 	for (uint32_t k = 0, i = PuntoSlot(a); k < 8; ++k, i = (i + 1) & (PuntosN - 1)) {
 		uint64_t libre = 0;
@@ -297,6 +326,7 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 		g_puntos[i].cascada = cascada, g_puntos[i].tipo = tipo, g_puntos[i].draws = draws;
 		g_puntos[i].tsc = __rdtsc();
 		g_puntos[i].vs2 = vs2;
+		g_puntos[i].ep  = ep;
 		for (uint32_t k = 0; k < TexW; ++k) g_puntos[i].tex[k] = tex != nullptr ? tex[k] : 0;
 		if (!viejo) g_puntos_n.fetch_add(1, std::memory_order_relaxed);
 		g_puntos[i].key.store(a, std::memory_order_release);
@@ -306,7 +336,7 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 }
 // (hilo de render) El punto de `paquete`; `quitar`: se libera.
 [[nodiscard]] inline bool Mirar(const uint32_t* paquete, bool quitar, uint32_t* cascada, uint32_t* tipo, uint32_t* draws,
-                                uint64_t* tex = nullptr, uint32_t* vs2 = nullptr) {
+                                uint64_t* tex = nullptr, uint32_t* vs2 = nullptr, uint32_t* ep = nullptr) {
 	if (g_puntos_n.load(std::memory_order_relaxed) == 0) return false;
 	const auto a = reinterpret_cast<uint64_t>(paquete);
 	for (uint32_t k = 0, i = PuntoSlot(a); k < 8; ++k, i = (i + 1) & (PuntosN - 1)) {
@@ -314,6 +344,7 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 		if (p.key.load(std::memory_order_acquire) != a) continue;
 		*cascada = p.cascada, *tipo = p.tipo, *draws = p.draws;
 		if (vs2 != nullptr) *vs2 = p.vs2;
+		if (ep != nullptr) *ep = p.ep;
 		if (tex != nullptr)
 			for (uint32_t k = 0; k < TexW; ++k) tex[k] = p.tex[k];
 		if (quitar) {

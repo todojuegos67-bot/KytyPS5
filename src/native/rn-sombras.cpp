@@ -9,8 +9,11 @@
 #include "native/rn/rn-envio.h"
 #include "local/malla-nativa.h"
 #include "local/sombras-ab-real.h" // (12-08f: ahorro real CON/SIN)
+#include "local/port-live.h"       // (sombras-ajustes: texturas / filtrado del emulador, vigilados)
+#include "kernel/memory.h"         // (sombras-ajustes: NativeGuardedRead del objeto de ajustes)
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -175,6 +178,8 @@ struct Estado {
 	std::vector<RnVs2::Desc> vs2v;    // (sombras16) lo de cada draw VS2 (Dibujo::vs2)
 	bool                 vs2_control = false; // (sombras16) instancia de control para validar el VS2 (cascada ya validada)
 	bool                 ctl_esp     = false; // (sombras19) instancia de control espaciado (cascada validada, 1 cada 10 s)
+	uint32_t             ep = 0; // (sombras-ajustes) epoca de eventos al abrir (leida ANTES que g_proven / g_emu_view)
+	bool                 ev_control = false; // (sombras-ajustes) control tras un evento con la cascada ya validada (no cuenta para el tope)
 };
 Estado g_est[RenderNativo::MaxCaps];
 
@@ -300,6 +305,201 @@ struct Uso {
 void Pedir(const char* por, bool mundo); // (despues de Mallas)
 } // namespace Vac
 
+// ---- (sombras-ajustes) EVENTOS (rn-sombras.h: EvTipo). Lo que las sombras nativas guardan entre fotogramas y quien lo
+// invalida:
+//   hilo del juego: g_proven / g_emu_view / g_verif_listas / g_ok_seguidas / g_apagada (validacion y vista aprendida),
+//   firmas (g_firma_ok/pend), VS2 validado (g_vs2_proven y rachas), puntos/tramos registrados (g_puntos, con su epoca),
+//   cache de mallas y tabla de texturas (Vac: cambio de mundo; la vista de cada textura se vuelve a resolver en cada
+//   lista: RnSombrasTexturas), refrescos por paquete (g_rf_por_paquete: van con su punto);
+//   hilo de render (dsSombrasNativas.inc RnsEvento): imagen/direccion/capa de cada cascada (R.img/addr/layer), punto de
+//   inicio preparado (begun), rachas, clear pendiente, comparaciones en vuelo (Pend::ep), estado dinamico publicado
+//   (g_dyn / g_cara / g_dyn_primero: se vuelve a aprender de los draws del emulador).
+// Evento(): 1) todo a "sin validar" (el emulador dibuja y se compara de nuevo: 8 buenas seguidas), 2) sube la epoca (lo
+// grabado antes no se usa), 3) un rato de control 1/16 tras validar (g_ev_ctrl_hasta), 4) linea [rn-sombras-evento] y, al
+// volver a validar, otra con lo que tardo y cuantas instancias dibujo el emulador mientras.
+namespace Ev {
+std::mutex            g_mx;
+uint32_t              g_tipo = 0;
+char                  g_det[192] {};
+uint64_t              g_t0 = 0, g_inval_ns = 0;
+std::atomic<bool>     g_pend {false};
+std::atomic<uint64_t> g_inst[4] {}, g_emu[4] {}, g_n[EvTipos] {};
+constexpr uint64_t    kCtrlNs[EvTipos] = {60'000'000'000ull, 20'000'000'000ull, 20'000'000'000ull, 20'000'000'000ull};
+
+// (hilo del juego, OnOpen) Cierra el evento en curso cuando todas las cascadas vistas desde el estan validadas (o apagadas),
+// o a los 120 s.
+void Cerrar(uint64_t ahora) {
+	if (!g_pend.load(std::memory_order_acquire)) return;
+	static std::atomic<uint64_t> prox {0};
+	uint64_t                     p = prox.load(std::memory_order_relaxed);
+	if (ahora < p || !prox.compare_exchange_strong(p, ahora + 20'000'000ull)) return; // (como mucho cada 20 ms)
+	bool listo = true, alguna = false;
+	for (uint32_t c = 0; c < 4; ++c) {
+		if (g_inst[c].load(std::memory_order_relaxed) == 0) continue;
+		alguna = true;
+		if (!g_proven[c].load(std::memory_order_relaxed) && !g_apagada[c].load(std::memory_order_relaxed)) listo = false;
+	}
+	std::lock_guard lk(g_mx);
+	const bool tarde = ahora - g_t0 > 120'000'000'000ull;
+	if (!(alguna && listo) && !tarde) return;
+	if (!g_pend.exchange(false)) return;
+	// (revalidado: el control 1/16 sigue kCtrlNs desde AHORA, no desde el evento -una carga larga se lo comeria-)
+	if (alguna && listo)
+		for (uint32_t c = 0; c < 4; ++c) g_ev_ctrl_hasta[c].store(ahora + kCtrlNs[g_tipo], std::memory_order_relaxed);
+	const auto w = [](uint64_t x) { return static_cast<unsigned long long>(x); };
+	std::printf("[rn-sombras-evento] %s (%s): %s en %.1f ms | instancias desde el evento (al emulador / total): c0 %llu/%llu c1 %llu/%llu "
+	            "c2 %llu/%llu c3 %llu/%llu | validadas: c0 %s c1 %s c2 %s c3 %s | listas de antes del evento no usadas %llu, comparaciones "
+	            "de antes tiradas %llu, tramos con otro destino en el DCB %llu, con otro tamano %llu\n",
+	            EvNombre[g_tipo], g_det, !alguna ? "sin cascadas dibujadas desde el evento" : !listo ? "SIN REVALIDAR (sigue el emulador)" : "REVALIDADO",
+	            double(ahora - g_t0) / 1e6, w(g_emu[0].load()), w(g_inst[0].load()), w(g_emu[1].load()), w(g_inst[1].load()),
+	            w(g_emu[2].load()), w(g_inst[2].load()), w(g_emu[3].load()), w(g_inst[3].load()),
+	            g_proven[0].load() ? "SI" : g_apagada[0].load() ? "apagada" : "no", g_proven[1].load() ? "SI" : g_apagada[1].load() ? "apagada" : "no",
+	            g_proven[2].load() ? "SI" : g_apagada[2].load() ? "apagada" : "no", g_proven[3].load() ? "SI" : g_apagada[3].load() ? "apagada" : "no",
+	            w(g_ev_viejas.load()), w(g_ev_cmp_viejas.load()), w(g_ev_destino_mal.load()), w(g_ev_tamano_mal.load()));
+	std::fflush(stdout);
+}
+// (hilo del juego, OnOpen) Instancia de la cascada `c` con un evento en curso: nativa (sustituida) o al emulador.
+inline void Cuenta(uint32_t c, bool nativa) {
+	if (c >= 4 || !g_pend.load(std::memory_order_relaxed)) return;
+	g_inst[c].fetch_add(1, std::memory_order_relaxed);
+	if (!nativa) g_emu[c].fetch_add(1, std::memory_order_relaxed);
+}
+
+// (hilo del juego, OnOpen de la cascada 0, cada 250 ms) VIGILANCIA DE LOS AJUSTES: los huecos del objeto de ajustes del
+// juego que cambian lo que dibujan las cascadas (los escriben el menu F1, el menu del juego, el lanzador en vivo, el
+// propio juego al cargar zona, lod-3d-real) y los del emulador que cambian las texturas (PortLive). Cualquier cambio ->
+// Evento(EvAjustes). Un hueco que cambia mas de 6 veces en 10 s deja de vigilarse (no es un ajuste: lo mueve algo cada
+// fotograma) y se dice en el log.
+struct Hueco {
+	uint16_t    off, n;
+	const char* nombre;
+};
+constexpr uint64_t ConfigPointer = 0x900000000ull + 0x26d22f0ull; // eboot 01.007.000 [Ghidra] (= local/rtx1-convars.h)
+constexpr Hueco    kHuecos[] = {
+    {0xa00, 4, "r_virtualGeometryNumShadowCascades"}, {0xcd, 1, "r_enableCascadeShadows"},
+    {0xce, 1, "r_EnableOptimizedFrustumCulling"},    {0xd8, 4, "sunShadowMaxDistance"},
+    {0xdc, 4, "sunShadowCascadeDistance0"},          {0xe0, 4, "sunShadowCascadeDistance1"},
+    {0xe4, 4, "sunShadowCascadeDistance2"},          {0xe8, 4, "sunShadowCascadeDistance3"},
+    {0xec, 4, "sunShadowLightDistance"},             {0x91, 1, "r_contactShadowsEnabled"},
+    {0xf0, 1, "r_enableSpotShadows"},                {0x10c, 1, "r_enableAmbientShadowing"},
+    {0xc54, 4, "r_forceViewportHeightForPixelSizeCalc (LOD)"}, {0xc6c, 4, "r_fadeOutInstanceOverDistance"},
+    {0x968, 1, "r_tessellationEnable"},              {0x978, 4, "r_tessellationDisplacementScale"},
+    {0x988, 4, "r_tessellationDensity"},             {0x990, 4, "r_tessellationSmallestEdgeLength"},
+    {0x994, 4, "r_tessellationFadeOutStart"},        {0x998, 4, "r_tessellationFadeOutRange"},
+};
+constexpr uint32_t kN = sizeof(kHuecos) / sizeof(kHuecos[0]);
+constexpr uint32_t kBloque = 0xc80;
+void Vigilar(uint64_t ahora) {
+	static std::atomic<uint64_t> prox {0};
+	static std::atomic<bool>     ocupado {false};
+	uint64_t                     p = prox.load(std::memory_order_relaxed);
+	if (ahora < p || !prox.compare_exchange_strong(p, ahora + 250'000'000ull) || ocupado.exchange(true)) return;
+	struct Suelta {
+		~Suelta() { ocupado.store(false, std::memory_order_release); }
+	} suelta;
+	static uint64_t                      cfg_visto = 0;
+	static std::array<uint32_t, kN + 3>  antes {};
+	static bool                          hay = false;
+	static std::array<uint32_t, kN + 3>  cambios {};
+	static std::array<uint64_t, kN + 3>  ventana {};
+	static std::array<bool, kN + 3>      fuera {};
+	uint64_t cfg = 0;
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(&cfg, reinterpret_cast<const void*>(ConfigPointer), 8) || cfg < 0x10000) return;
+	static std::array<uint8_t, kBloque> b {};
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(b.data(), reinterpret_cast<const void*>(cfg), kBloque)) return;
+	std::array<uint32_t, kN + 3> ahora_v {};
+	for (uint32_t i = 0; i < kN; ++i) std::memcpy(&ahora_v[i], b.data() + kHuecos[i].off, kHuecos[i].n);
+	float af = PortLive::force_af.load(std::memory_order_relaxed);
+	std::memcpy(&ahora_v[kN], &af, 4);
+	ahora_v[kN + 1] = static_cast<uint32_t>(PortLive::tex_sharp.load(std::memory_order_relaxed));
+	ahora_v[kN + 2] = static_cast<uint32_t>(PortLive::tex_reduce.load(std::memory_order_relaxed));
+	if (!hay || cfg != cfg_visto) { // (la primera lectura, u otro objeto: solo se toma)
+		antes = ahora_v, cfg_visto = cfg, hay = true;
+		return;
+	}
+	char     det[192];
+	int      n = 0;
+	uint32_t distintos = 0;
+	for (uint32_t i = 0; i < kN + 3; ++i) {
+		if (ahora_v[i] == antes[i] || fuera[i]) continue;
+		const char* nombre = i < kN ? kHuecos[i].nombre : i == kN ? "filtrado anisotropico (emulador)" : i == kN + 1 ? "nitidez de texturas (emulador)" : "texturas (emulador)";
+		if (ahora - ventana[i] > 10'000'000'000ull) ventana[i] = ahora, cambios[i] = 0;
+		if (++cambios[i] > 6u) {
+			fuera[i] = true;
+			std::printf("[rn-sombras-evento] %s cambia mas de 6 veces en 10 s: no es un ajuste, deja de vigilarse\n", nombre);
+			std::fflush(stdout);
+			continue;
+		}
+		++distintos;
+		if (n < static_cast<int>(sizeof(det)) - 48) n += std::snprintf(det + n, sizeof(det) - static_cast<size_t>(n), "%s%s", distintos == 1 ? "" : ", ", nombre);
+	}
+	antes = ahora_v;
+	if (distintos != 0) Evento(EvAjustes, det);
+}
+} // namespace Ev
+
+void Evento(uint32_t tipo, const char* detalle) {
+	if (tipo >= EvTipos) tipo = EvAjustes;
+	if (Modo() == 0) return; // (sombras nativas apagadas: no hay nada guardado)
+	const uint64_t t0 = RnEnvio::AhoraNs();
+	if (tipo == EvImagen) { // (mas de 3 en 10 s: no es un mapa rehecho sino varios destinos; solo se rechaza y se reaprende)
+		static std::atomic<uint64_t> ini {0};
+		static std::atomic<uint32_t> n {0};
+		static std::atomic<bool>     dicho {false};
+		if (t0 - ini.load(std::memory_order_relaxed) > 10'000'000'000ull) ini.store(t0, std::memory_order_relaxed), n.store(0, std::memory_order_relaxed);
+		if (n.fetch_add(1, std::memory_order_relaxed) >= 3u) {
+			if (!dicho.exchange(true)) {
+				std::printf("[rn-sombras-evento] el destino de las cascadas cambia mas de 3 veces en 10 s: no se tratan como mapa rehecho (cada "
+				            "tramo con otro destino lo dibuja el emulador y la vista se vuelve a aprender)\n");
+				std::fflush(stdout);
+			}
+			return;
+		}
+	}
+	// 1) Todo a "sin validar" ANTES de subir la epoca (OnOpen lee la epoca y despues g_proven / g_emu_view: si ve la nueva,
+	// ve ya esto).
+	for (uint32_t c = 0; c < 4; ++c) {
+		g_proven[c].store(false, std::memory_order_seq_cst);
+		g_emu_view[c].store(0, std::memory_order_seq_cst);
+		g_verif_listas[c].store(0, std::memory_order_relaxed);
+		g_ok_seguidas[c].store(0, std::memory_order_relaxed);
+		g_firma_ok_visto[c].store(0, std::memory_order_relaxed);
+		for (auto& x: g_firma_ok[c]) x.store(0, std::memory_order_relaxed);
+		for (auto& x: g_firma_pend[c]) x.store(0, std::memory_order_relaxed);
+		g_vs2_proven[c].store(false, std::memory_order_relaxed);
+		g_vs2_ok_run[c].store(0, std::memory_order_relaxed);
+		g_vs2_mal_run[c].store(0, std::memory_order_relaxed);
+		g_reintento[c].fetch_add(1, std::memory_order_relaxed); // (el hilo de render pone sus rachas a cero)
+		// (apagada en lo de antes: se vuelve a probar ya, dentro del limite de reintentos de siempre)
+		if (g_apagada[c].load(std::memory_order_relaxed) && g_apagada_ns[c].load(std::memory_order_relaxed) != 0)
+			g_apagada_ns[c].store(t0 > 61'000'000'000ull ? t0 - 61'000'000'000ull : 1u, std::memory_order_relaxed);
+		g_ev_ctrl_hasta[c].store(t0 + Ev::kCtrlNs[tipo], std::memory_order_relaxed);
+	}
+	// 2) La epoca: toda lista / punto / comparacion de antes deja de valer (dsSombrasNativas.inc: RnSombrasAntes / RnsPoll).
+	const uint32_t ep = g_ev_epoca.fetch_add(1, std::memory_order_seq_cst) + 1u;
+	const uint64_t t1 = RnEnvio::AhoraNs();
+	Ev::g_n[tipo].fetch_add(1, std::memory_order_relaxed);
+	std::lock_guard lk(Ev::g_mx);
+	if (Ev::g_pend.load(std::memory_order_relaxed)) {
+		std::printf("[rn-sombras-evento] %s (%s): sin cerrar, le sigue otro evento a los %.1f ms\n", EvNombre[Ev::g_tipo], Ev::g_det,
+		            double(t0 - Ev::g_t0) / 1e6);
+	}
+	Ev::g_tipo = tipo;
+	std::snprintf(Ev::g_det, sizeof(Ev::g_det), "%s", detalle != nullptr ? detalle : "");
+	Ev::g_t0 = t0, Ev::g_inval_ns = t1 - t0;
+	for (uint32_t c = 0; c < 4; ++c) Ev::g_inst[c].store(0, std::memory_order_relaxed), Ev::g_emu[c].store(0, std::memory_order_relaxed);
+	Ev::g_pend.store(true, std::memory_order_release);
+	std::printf("[rn-sombras-evento] %s (%s): epoca %u; invalidado en %.1f us: validacion de las 4 cascadas (vuelven al emulador y se "
+	            "comparan otra vez: 8 buenas seguidas), vista e imagen aprendidas, estado dinamico, firmas, VS2 validado, apagadas (se "
+	            "reintentan ya); listas y comparaciones de antes no se usan; control 1/16 los %llu s siguientes%s | eventos: mundo %llu, "
+	            "resolucion %llu, ajustes %llu, mapa rehecho %llu\n",
+	            EvNombre[tipo], Ev::g_det, ep, double(t1 - t0) / 1e3, static_cast<unsigned long long>(Ev::kCtrlNs[tipo] / 1'000'000'000ull),
+	            tipo == EvMundo ? "; cache de mallas y tabla de texturas: vaciado pedido (rn-mallas, sin esperar a la GPU en ningun hilo)" : "",
+	            static_cast<unsigned long long>(Ev::g_n[0].load()), static_cast<unsigned long long>(Ev::g_n[1].load()),
+	            static_cast<unsigned long long>(Ev::g_n[2].load()), static_cast<unsigned long long>(Ev::g_n[3].load()));
+	std::fflush(stdout);
+}
+
 int Modo() {
 	const int m = g_modo.load(std::memory_order_relaxed);
 	return m < 0 ? LeerModo() : m;
@@ -324,6 +524,12 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 	if (c >= 4) return;
 	e.cascada = c;
 	Suma(c, CInstancias);
+	{ // (sombras-ajustes) ajustes vigilados (cascada 0, cada 250 ms) y cierre del evento en curso; la epoca ANTES que lo validado
+		const uint64_t ahora = RnEnvio::AhoraNs();
+		if (c == 0) Ev::Vigilar(ahora);
+		Ev::Cerrar(ahora);
+		e.ep = EvEpoca();
+	}
 	FirmaPromover(c);
 	{ // (12-08) linea [rn-sombras-firma] cada 10 s
 		static std::atomic<uint64_t> prox {0};
@@ -423,7 +629,7 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 				std::fflush(stdout);
 			}
 		}
-		if (g_apagada[c].load(std::memory_order_relaxed)) return Suma(c, CApagadas); // (imagen distinta: ni lista ni GPU)
+		if (g_apagada[c].load(std::memory_order_relaxed)) return Ev::Cuenta(c, false), Suma(c, CApagadas); // (imagen distinta: ni lista ni GPU)
 	}
 	// (12-03) Sustituida, pero 1 de cada 16 instancias sigue VERIFICANDO: un error la devuelve a la emulada (g_proven = false).
 	static std::atomic<uint32_t> n_sus[4] {};
@@ -486,13 +692,21 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 				            c, kVerifTope);
 				std::fflush(stdout);
 			}
-			if (g_apagada[c].load(std::memory_order_relaxed)) return Suma(c, CApagadas);
+			if (g_apagada[c].load(std::memory_order_relaxed)) return Ev::Cuenta(c, false), Suma(c, CApagadas);
 			e.sustituir = false;
 		}
+		// (sombras-ajustes) Tras un evento, ya validada otra vez: 1 de cada 16 instancias sigue siendo de control durante
+		// g_ev_ctrl_hasta (lo que se valido justo al cambiar -antes de que el juego rehaga su mapa o termine de cargar- se
+		// vuelve a comprobar; una mala la devuelve al emulador: dsSombrasNativas.inc RnsPoll).
+		static std::atomic<uint32_t> n_ev[4] {};
+		if (e.sustituir && !e.vs2_control && RnEnvio::AhoraNs() < g_ev_ctrl_hasta[c].load(std::memory_order_relaxed) &&
+		    (n_ev[c].fetch_add(1, std::memory_order_relaxed) & 15u) == 0)
+			e.sustituir = false, e.ev_control = true;
 	} else
 		e.sustituir = Modo() == 2 && g_proven[c].load(std::memory_order_acquire) &&
 		              (n_sus[c].fetch_add(1, std::memory_order_relaxed) & (g_ok_seguidas[c].load(std::memory_order_relaxed) >= 64u ? 127u : 15u)) != 0;
 	// (12-07i) con 64 comparaciones buenas seguidas el control pasa de 1 de cada 16 a 1 de cada 128 (un error lo devuelve a 16)
+	Ev::Cuenta(c, e.sustituir);
 	if (!e.sustituir) {
 		// VERIFICAR: un punto vacio al inicio del ambito (el hilo de render prepara ahi la imagen propia A[c]).
 		RnEnvio::Lista* l0 = RnEnvio::Abrir(nombre);
@@ -594,7 +808,7 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	if (e.l_inicio != nullptr && descrito) { // (el punto de inicio)
 		RnEnvio::Lista* l0 = e.l_inicio;
 		e.l_inicio         = nullptr;
-		if (!RnSombras::Registrar(packet, e.cascada, TInicio, 0)) {
+		if (!RnSombras::Registrar(packet, e.cascada, TInicio, 0, nullptr, 0, e.ep)) {
 			RnEnvio::Descartar(l0);
 			Suma(e.cascada, CSinLista);
 		} else if (!RnEnvio::AsociarPunto(l0, packet)) {
@@ -1373,13 +1587,10 @@ void Vac::Pedir(const char* por, bool mundo) {
 // de mallas y tabla de texturas vaciadas (como en un cambio de mundo, en el fotograma de la reconstruccion), y cada cascada
 // vuelve a aprender su capa y a VALIDARSE (8 comparaciones buenas seguidas con el emulador) antes de sustituir otra vez.
 void CambioResolucion() {
-	Vaciar("cambio de la resolucion 3D", true);
-	for (uint32_t c = 0; c < 4; ++c) {
-		g_emu_view[c].store(0, std::memory_order_release);
-		g_verif_listas[c].store(0, std::memory_order_relaxed);
-		g_reintento[c].fetch_add(1, std::memory_order_relaxed); // (el hilo de render pone sus rachas a 0)
-		g_proven[c].store(false, std::memory_order_release);
-	}
+	Vac::Pedir("cambio de la resolucion 3D", true); // (cache de mallas y tabla de texturas, como en un cambio de mundo)
+	// (sombras-ajustes) Evento: las 4 cascadas a "sin validar" (vista, imagen, rachas, firmas, VS2, estado dinamico) y epoca
+	// nueva: ninguna lista grabada antes del cambio se usa (dsSombrasNativas.inc RnSombrasAntes).
+	Evento(EvResolucion, "resolucion 3D / calidad del reescalado en vivo (SetRenderHeightLive)");
 	std::printf("[rn-sombras] resolucion 3D cambiada: cascadas a validar otra vez (8 comparaciones buenas seguidas) y cache de mallas / "
 	            "texturas vaciada\n");
 	std::fflush(stdout);
@@ -1387,6 +1598,7 @@ void CambioResolucion() {
 void Vaciar(const char* por, bool mundo) {
 	Vac::Pedir(por, mundo);
 	if (!mundo) return;
+	Evento(EvMundo, por); // (sombras-ajustes: todo lo aprendido del mundo anterior a "sin validar"; epoca nueva)
 	// (sombras17) Tras un cambio de mundo el VS2 vetado por no llegar a validarse (no por comparaciones malas) se vuelve a
 	// probar (hasta 3 veces por partida): con la cache vacia y el mundo nuevo puede que ya se compare.
 	for (uint32_t c = 0; c < 4; ++c) {
@@ -1713,7 +1925,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		RnEnvio::Lista* l2 = RnEnvio::Abrir("RenderShadowCascade (aprender)");
 		if (l2 == nullptr) return;
 		RnEnvio::Cerrar(l2);
-		if (!Registrar(cmd_fin, c, TFin, 0)) {
+		if (!Registrar(cmd_fin, c, TFin, 0, nullptr, 0, e.ep)) {
 			RnEnvio::Descartar(l2);
 			return;
 		}
@@ -2678,7 +2890,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		const uint32_t* ul  = e.dibujos[k1 - 1u].paquete;
 		const uint32_t* fin = tramos ? ul + (((ul[0] >> 16u) & 0x3fffu) + 2u) : cmd_fin;
 		const auto      dw  = static_cast<uint32_t>(fin - ini);
-		if (!Registrar(ini, c, TSustituir, hechos, tex_run, hechos_vs2)) {
+		if (!Registrar(ini, c, TSustituir, hechos, tex_run, hechos_vs2, e.ep)) {
 			if (nr == 0) return descartar(CSinLista);
 			RnEnvio::Descartar(lr);
 			Suma(c, CDescartadas);
@@ -2694,9 +2906,9 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		Suma(c, CVs2Sus, hechos_vs2);
 		Suma(c, CTramos);
 	} else {
-		if (!Registrar(cmd_fin, c, TFin, hechos, tex_run, hechos_vs2)) return descartar(CSinLista);
+		if (!Registrar(cmd_fin, c, TFin, hechos, tex_run, hechos_vs2, e.ep)) return descartar(CSinLista);
 		// (12-08c: tope de control; sombras16: las de control del VS2 con la cascada ya validada no cuentan)
-		if (Modo() == 2 && !VerificarOn() && !e.vs2_control && !e.ctl_esp) g_verif_listas[c].fetch_add(1, std::memory_order_relaxed);
+		if (Modo() == 2 && !VerificarOn() && !e.vs2_control && !e.ctl_esp && !e.ev_control) g_verif_listas[c].fetch_add(1, std::memory_order_relaxed);
 		if (MallasGpuRefresco() || !rf_run.empty()) RfGuardar(cmd_fin, std::move(rf_run));
 		if (!RnEnvio::AsociarPunto(lr, cmd_fin)) return Suma(c, CDescartadas);
 	}
