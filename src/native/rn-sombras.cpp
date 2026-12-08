@@ -282,9 +282,11 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 				const double   mu = nu > prev_n_sus[k] ? double(nsu - prev_ns_sus[k]) / 1e6 / double(nu - prev_n_sus[k]) : 0.0;
 				const double   tf = double(nu - prev_n_sus[k]) / nf;
 				std::printf("[sombras-cascadas] cascada %u: draws %llu, nativos sin traducir %llu = %.1f %% | indirectos en listas %llu, grabados "
-				            "%llu | hilo de render por tramo: emulado %.3f ms, nativo %.3f ms, tramos nativos/f %.2f -> ahorro %.3f ms/f\n",
+				            "%llu | hilo de render por tramo: emulado %.3f ms, nativo %.3f ms, tramos nativos/f %.2f -> ahorro %.3f ms/f | control: "
+				            "validada %s, listas de control %u, apagada %s, recortadas %llu\n",
 				            k, w(v - prev_v[k]), w(sd - prev_s[k]), v > prev_v[k] ? 100.0 * double(sd - prev_s[k]) / double(v - prev_v[k]) : 0.0,
-				            w(g_c[k][CIndDescritos].load()), w(g_c[k][CIndGrabados].load()), me, mu, tf, me > 0.0 && tf > 0.0 ? (me - mu) * tf : 0.0);
+				            w(g_c[k][CIndDescritos].load()), w(g_c[k][CIndGrabados].load()), me, mu, tf, me > 0.0 && tf > 0.0 ? (me - mu) * tf : 0.0,
+				            g_proven[k].load() ? "SI" : "no", g_verif_listas[k].load(), g_apagada[k].load() ? "SI" : "no", w(g_c[k][CRecortadas].load()));
 				prev_v[k] = v, prev_s[k] = sd, prev_ns_sus[k] = nsu, prev_n_sus[k] = nu;
 			}
 			prev_fot = fot;
@@ -294,10 +296,26 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 	if (g_apagada[c].load(std::memory_order_relaxed)) return Suma(c, CApagadas); // (imagen distinta: ni lista ni GPU)
 	// (12-03) Sustituida, pero 1 de cada 16 instancias sigue VERIFICANDO: un error la devuelve a la emulada (g_proven = false).
 	static std::atomic<uint32_t> n_sus[4] {};
-	if (Modo() == 2 && !VerificarOn())
-		// (12-08b) Sin control: sustituir siempre que la vista de la capa ya se conozca (si no, esta instancia la aprende).
-		e.sustituir = g_emu_view[c].load(std::memory_order_acquire) != 0;
-	else
+	if (Modo() == 2 && !VerificarOn()) {
+		// (12-08c, log 20261208-062049-166: "comparadas 1", validada no, firmas 0) CONTROL AUTOMATICO: cada cascada se compara
+		// con la capa del emulador las primeras veces (instancias de control) hasta 8 comparaciones buenas seguidas
+		// (g_proven, dsSombrasNativas.inc); desde ahi se SUSTITUYE siempre que se conozca la vista de su capa, sin control ni
+		// firmas. 8 malas seguidas la apagan (ya existia); y si tras kVerifTope listas de control no se valido, tambien se
+		// apaga: una cascada que no se va a sustituir no prepara nada (ni descripcion, ni mallas, ni listas).
+		constexpr uint32_t kVerifTope = 96;
+		const bool         probada    = g_proven[c].load(std::memory_order_acquire);
+		if (probada && g_emu_view[c].load(std::memory_order_acquire) != 0) {
+			e.sustituir = true;
+		} else {
+			if (!probada && g_verif_listas[c].load(std::memory_order_relaxed) >= kVerifTope && !g_apagada[c].exchange(true)) {
+				std::printf("[rn-sombras] cascada %u APAGADA: %u listas de control sin 8 comparaciones buenas seguidas (la dibuja el emulador, sin coste)\n",
+				            c, kVerifTope);
+				std::fflush(stdout);
+			}
+			if (g_apagada[c].load(std::memory_order_relaxed)) return Suma(c, CApagadas);
+			e.sustituir = false;
+		}
+	} else
 		e.sustituir = Modo() == 2 && g_proven[c].load(std::memory_order_acquire) &&
 		              (n_sus[c].fetch_add(1, std::memory_order_relaxed) & (g_ok_seguidas[c].load(std::memory_order_relaxed) >= 64u ? 127u : 15u)) != 0;
 	// (12-07i) con 64 comparaciones buenas seguidas el control pasa de 1 de cada 16 a 1 de cada 128 (un error lo devuelve a 16)
@@ -317,6 +335,12 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 	e.inicio = cmd_inicio + 8;
 	e.t0     = RnEnvio::AhoraNs();
 	e.activo = true;
+}
+
+bool Prepara(uint32_t cap) {
+	if (cap >= RenderNativo::MaxCaps) return false;
+	const Estado& e = g_est[cap];
+	return e.activo && e.corte == nullptr;
 }
 
 void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
@@ -571,6 +595,10 @@ inline void Hilo() {
 			lo = std::min(lo, v), hi = std::max(hi, v);
 		}
 		if (k.ind != 0 && lo <= hi) lo = 0; // (indirecto: el draw usa vertexOffset de los args, no -lo)
+		// (12-08c, log 20261208-062049-166: "indices fuera del V#" 11, para siempre) El IB de un indirecto lleva varias mallas /
+		// LOD: su maximo puede pasar del V#, pero el draw (vertice base + indices de los args) solo lee dentro del V# (fuera,
+		// el emulado lee 0). Se copian los vertices del V# entero y el enlace se limita a vbytes (robustez).
+		if (k.ind != 0 && lo <= hi && k.vbytes >= 12u && uint64_t {hi} * 12u + 12u > uint64_t {k.vbytes}) hi = k.vbytes / 12u - 1u;
 		const uint64_t vb  = uint64_t {hi - lo + 1u} * 12u;
 		const uint64_t a_v = (a_i + ib + 15u) & ~15ull;
 		const uint64_t uvb = k.uvbase != 0 ? uint64_t {hi - lo + 1u} * 8u : 0u;
@@ -922,6 +950,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		uint64_t t;
 		~Medida() { Suma(c, CGrabNs, RnEnvio::AhoraNs() - t); }
 	} medida {c, t_cierre};
+	bool       falta_malla = false; // (12-08c) alguna malla aun no lista (pedida / copia GPU->GPU pendiente)
 	const auto descartar = [&](Cuenta k) {
 		Suma(c, k);
 		Suma(c, CDescartadas);
@@ -931,7 +960,12 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		// fotograma siguiente) y deja de publicar su estado dinamico. Sin esto: sin imagen -> sin punto de inicio -> sin
 		// estado dinamico -> todas las listas descartadas (sin_estado_dinamico) para siempre. Un punto de fin con una lista
 		// vacia (0 draws: no se compara nada).
-		if (e.sustituir) return;
+		// (12-08c, log 20261208-062049-166: [rn-mallas] copias GPU->GPU pedidas 287, hechas 3; sin_malla 80551; listas 70 y
+		// quietas) Las copias de mallas de la GPU (RnsMallasGpu) y su fin (RnsPoll) solo corren en RnSombrasDespues, es decir,
+		// en un PUNTO de rn-sombras. En =2 sin control una instancia sustituible a la que le faltaba una malla se descartaba
+		// SIN punto: nadie vaciaba la cola -> mallas en estado 4 para siempre -> sin_malla -> nada sustituido (bloqueo). Con
+		// una malla pendiente se deja el punto vacio (0 draws, no compara) para que el hilo de render haga las copias.
+		if (e.sustituir && !falta_malla && k != CSinMalla) return;
 		RnEnvio::Lista* l2 = RnEnvio::Abrir("RenderShadowCascade (aprender)");
 		if (l2 == nullptr) return;
 		RnEnvio::Cerrar(l2);
@@ -1188,7 +1222,10 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		}
 		en.vb = en.ib = Mallas::g_buf;
 		en.vo = m->vo, en.io = m->io, en.voff = m->voff, en.first = 0;
-		if (dr.ind != 0) en.first = dr.istart; // (diagnostico; el draw indirecto toma el primer indice de los args)
+		if (dr.ind != 0) { // (diagnostico; el draw indirecto toma el primer indice de los args)
+			en.first = dr.istart;
+			en.vsz   = dr.vbytes; // (12-08c: los vertices del V#; fuera, robustez = 0 como el emulado)
+		}
 		if (dr.frag != 0) en.uvb = Mallas::g_buf, en.uvo = m->uvo;
 		return true;
 	};
@@ -1223,6 +1260,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			if (!subir(dr, enl[k])) {
 				enl[k] = {};
 				Suma(c, CSinMalla);
+				falta_malla = true;
 				continue;
 			}
 			tex_usadas[tn >> 6] |= 1ull << (tn & 63);
@@ -1243,6 +1281,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			if (!subir(dr, enl[k])) {
 				enl[k] = {};
 				Suma(c, CSinMalla);
+				falta_malla = true;
 				continue;
 			}
 			++listos;
@@ -1255,6 +1294,26 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		enl[k].io    = dr.ibase - ilo;
 		enl[k].first = dr.istart;
 		++listos;
+	}
+	// (12-08c) TRAMO HASTA EL PRIMER DRAW SIN MALLA. Antes una sola malla que faltara (pedida, copia pendiente, textura del PS
+	// sin resolver) tiraba la instancia ENTERA (log 20261208-062049-166: cascada 3, 60207 indirectos en listas y 140
+	// grabados). Ahora la lista (y su comparacion, o el tramo sustituido) acaba justo detras del ultimo draw listo antes del
+	// primero que falta; desde ahi dibuja el emulador, como con el corte de OnDraw (el punto cae tras un draw descrito,
+	// nunca en un indirecto).
+	{
+		size_t k0 = 0;
+		while (k0 < e.dibujos.size() && enl[k0].vb != VK_NULL_HANDLE) ++k0;
+		if (k0 != 0 && k0 < e.dibujos.size()) {
+			const uint32_t* p  = e.dibujos[k0 - 1u].paquete;
+			const uint32_t* tr = p + (((p[0] >> 16u) & 0x3fffu) + 2u);
+			if (tr > e.inicio && tr <= cmd_fin) {
+				cmd_fin = tr;
+				e.dibujos.resize(k0);
+				enl.resize(k0);
+				listos = static_cast<uint32_t>(k0);
+				Suma(c, CRecortadas);
+			}
+		}
 	}
 	// (12-08 sombras-ind) Los args de los indirectos: rangos contiguos (huecos < 4 KiB) -> un sitio del anillo y una copia
 	// GPU->GPU por rango en el punto de la lista (hilo de render); el sitio de cada draw = sitio del rango + (args - inicio).
@@ -1521,6 +1580,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		Suma(c, CTramos);
 	} else {
 		if (!Registrar(cmd_fin, c, TFin, hechos, tex_usadas)) return descartar(CSinLista);
+		if (Modo() == 2 && !VerificarOn()) g_verif_listas[c].fetch_add(1, std::memory_order_relaxed); // (12-08c: tope de control)
 		refresco.insert(refresco.end(), copias_args.begin(), copias_args.end());
 		if (MallasGpuRefresco() || !refresco.empty()) RfGuardar(cmd_fin, std::move(refresco));
 		if (!RnEnvio::AsociarPunto(l, cmd_fin)) return Suma(c, CDescartadas);

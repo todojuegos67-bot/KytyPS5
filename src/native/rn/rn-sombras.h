@@ -58,6 +58,9 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio);
 void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet);
 void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32_t* tras_raro);
 void OnAbort(uint32_t cap);
+// (12-08c) ¿Necesita la captura `cap` la descripcion de sus draws? Solo si su instancia se esta preparando (activa y antes
+// del corte). Si no (cascada apagada, sin lista, despues del corte) render-nativo no describe: cero coste.
+[[nodiscard]] bool Prepara(uint32_t cap);
 
 // ---- lo que publica el hilo de render para los hilos del juego ----
 struct Vk {
@@ -225,6 +228,7 @@ inline void PublicarDynPrimero(uint32_t c, uint32_t cull, uint32_t face, uint32_
 // (12-03, log 20261203-205912-171: iguales 0 %) Cascada apagada por el hilo de render: 8 comparaciones seguidas con menos
 // del 50 % de pixeles iguales (la imagen nativa esta mal: no se sigue grabando ni gastando GPU en ella esta partida).
 inline std::atomic<bool> g_apagada[4] {};
+inline std::atomic<uint32_t> g_verif_listas[4] {}; // (12-08c) listas de control grabadas en modo automatico (tope -> apagar)
 // SUSTITUIR: la vista de la capa de la imagen del juego de cada cascada (la del ultimo punto de fin) y si esta validada.
 inline std::atomic<uint64_t> g_emu_view[4] {};
 inline std::atomic<bool>     g_proven[4] {};
@@ -484,6 +488,7 @@ enum Cuenta : uint32_t {
 		CIndSinArgs,   // (12-08 sombras-ind) omitidos: sin sitio en el anillo de args
 		CDrawsVistos,  // (12-08 [sombras-cascadas]) todos los draws del ambito (descritos o no)
 		CDrawsSus,     // (12-08 [sombras-cascadas]) draws dentro de tramos sustituidos (nativos, sin traducir)
+		CRecortadas,   // (12-08c) listas acortadas hasta el primer draw sin malla (antes: descartadas enteras)
 	Cuentas
 };
 inline std::atomic<uint64_t> g_c[4][Cuentas] {};

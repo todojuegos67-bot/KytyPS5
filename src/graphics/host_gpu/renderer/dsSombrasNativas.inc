@@ -2617,22 +2617,9 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 		R.t_sus[c] = 0;
 	}
 	if (tipo == RnSombras::TInicio) R.t_ini[c] = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-	if (tipo == RnSombras::TSustituir) {
-		if (R.clear_pend[c]) { // (12-07h) el clear ya esta hecho en la capa: la cache deja de tenerlo pendiente
-			R.clear_pend[c] = false;
-			if (!m_context.GetTextureCache().TouchMeta(R.clear_meta[c], R.layer[c], false)) ++R.clear_fallos[c];
-		}
-		++R.sustituidas[c];
-		R.draws[c] += draws;
-		SombrasCascadas::NotaNativo(c, draws); // (12-08b: [sombras-cascadas] draws nativos por cascada)
-		return; // (la imagen queda en DepthAttachment con su seguimiento del emulador: el siguiente uso hace su Transit)
-	}
-	if (buffer.IsInvalid() || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active() ||
-	    SkipShader::g_any.load(std::memory_order_relaxed)) {
-		R.begun[c] = false;
-		return;
-	}
-	if (RnSombras::MallasGpuOn()) { // (12-07c) copias GPU->GPU de mallas pedidas por rn-mallas (con el candado de render)
+	// (12-08c) Tambien tras un tramo SUSTITUIDO: antes solo en los puntos de control/aprender, y en =2 sin control no habia
+	// ninguno -> la cola de copias de mallas no se vaciaba nunca (log 20261208-062049-166: pedidas 287, copiadas 3).
+	if (RnSombras::MallasGpuOn() && !buffer.IsInvalid()) { // (12-07c) copias GPU->GPU de mallas pedidas por rn-mallas (con el candado de render)
 		bool hay = false;
 		{
 			std::lock_guard lk(RnSombras::g_mg_mx);
@@ -2647,6 +2634,21 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 			buffer.EndRendering();
 			RnsMallasGpu(m_context.GetBufferCache(), buffer.Handle(), m_context.GetCommandScheduler().CurrentTick());
 		}
+	}
+	if (tipo == RnSombras::TSustituir) {
+		if (R.clear_pend[c]) { // (12-07h) el clear ya esta hecho en la capa: la cache deja de tenerlo pendiente
+			R.clear_pend[c] = false;
+			if (!m_context.GetTextureCache().TouchMeta(R.clear_meta[c], R.layer[c], false)) ++R.clear_fallos[c];
+		}
+		++R.sustituidas[c];
+		R.draws[c] += draws;
+		SombrasCascadas::NotaNativo(c, draws); // (12-08b: [sombras-cascadas] draws nativos por cascada)
+		return; // (la imagen queda en DepthAttachment con su seguimiento del emulador: el siguiente uso hace su Transit)
+	}
+	if (buffer.IsInvalid() || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active() ||
+	    SkipShader::g_any.load(std::memory_order_relaxed)) {
+		R.begun[c] = false;
+		return;
 	}
 	if (tipo == RnSombras::TInicio) {
 		R.begun[c] = false;

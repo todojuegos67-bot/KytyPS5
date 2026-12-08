@@ -704,6 +704,7 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio);
 void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet);
 void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32_t* tras_raro);
 void OnAbort(uint32_t cap);
+[[nodiscard]] bool Prepara(uint32_t cap);
 } // namespace RnSombras
 namespace RenderNativo {
 
@@ -1197,7 +1198,9 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 			if (s.HasSh(kSnapRegs[i])) r.snap[i] = s.sh[kSnapRegs[i]], r.snap_mask |= 1u << i;
 		r.snap_i32 = s.index32;
 	}
-	if (c.pass < MaxPasses && g_pass_shadow[c.pass]) {
+	// (12-08c, log 20261208-062049-166: 1,8 M indirectos descritos y 0 sustituidos) Solo se describe lo que rn-sombras va
+	// a usar: captura de sombras con su instancia preparandose (no apagada, antes del corte).
+	if (c.pass < MaxPasses && g_pass_shadow[c.pass] && c.sombras && RnSombras::Prepara(static_cast<uint32_t>(&c - g_caps))) {
 		const uint64_t td = __rdtsc();
 		r.desc            = Describe(c, packet, len, r);
 		Add(c.pass, CCicDescribe, __rdtsc() - td);
