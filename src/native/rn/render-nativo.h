@@ -1556,6 +1556,32 @@ inline void CopiaLineal(Cap& c, const uint32_t* /*b*/, uint32_t len) {
 	g_copias_lineales.fetch_add(1, std::memory_order_relaxed);
 }
 
+// (ESCENA NATIVA, 12-08b) Un paquete entre los draws del GBuffer que su lista no reproduce. Antes: ++esc_bloq y el pase
+// ENTERO fuera ("bloqueo" en todos los pases, log 20261208-093731: 14 desconocidos por ambito, 0x37/0x3c/0x46 del XPR).
+// Ahora el pase se CORTA ahi (RnEscena::OnCorte): el tramo de delante y el de detras son listas aparte y el paquete lo hace
+// el emulador en su sitio entre las dos. `terminal`: cambia estado que la sombra no sigue (nada mas del ambito sustituible).
+inline void EscCorte(Cap& c, const uint32_t* b, uint32_t len, RnEscena::Motivo m, bool terminal) {
+	++c.esc_bloq;
+	const auto i = static_cast<uint32_t>(&c - g_caps);
+	if (g_cap_esc[i]) RnEscena::OnCorte(i, b, b + len, m, terminal);
+}
+// (ESCENA NATIVA) Un paquete desconocido para la sombra: cortar (sin cambio de registros: memoria, esperas, eventos) o
+// terminal (lo demas). El emulador (CpOpWriteData) escribe TODO WRITE_DATA en memoria del juego: no toca registros.
+[[nodiscard]] inline bool EscCorteDesconocido(uint32_t op, RnEscena::Motivo* m) {
+	switch (op) {
+		case P::IT_WAIT_REG_MEM:
+		case P::IT_WAIT_REG_MEM_64: *m = RnEscena::MEspera; return true;
+		case P::IT_WRITE_DATA: *m = RnEscena::MEscritura; return true;
+		case P::IT_EVENT_WRITE:
+		case P::IT_EVENT_WRITE_EOP:
+		case P::IT_EVENT_WRITE_EOS:
+		case P::IT_RELEASE_MEM:
+		case P::IT_ACQUIRE_MEM:
+		case P::IT_PFP_SYNC_ME: *m = RnEscena::MEvento; return true;
+		default: *m = RnEscena::MOtro; return false;
+	}
+}
+
 // Lee [b, e) con el estado de la captura.
 inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 	Shadow& s = c.s;
@@ -1581,8 +1607,11 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 				if (r != P::R_ZERO) Add(c.pass, CPasos), c.tras_raro = b + len; // (RELEASE_MEM / ACQUIRE_MEM / ... del Agc: pasos)
 				// (ESCENA NATIVA) Las etiquetas, barreras de cache y marcas del perfilador pueden ir despues de los draws del
 				// pase; lo demas (escrituras del CP, DMA, estado de contexto, flip...) no.
-				if (r != P::R_ZERO && r != P::R_RELEASE_MEM && r != P::R_ACQUIRE_MEM && r != P::R_PUSH_MARKER && r != P::R_POP_MARKER)
-					++c.esc_bloq;
+				if (r != P::R_ZERO && r != P::R_RELEASE_MEM && r != P::R_ACQUIRE_MEM && r != P::R_PUSH_MARKER && r != P::R_POP_MARKER) {
+					// (R_WRITE_DATA / R_DMA_DATA: memoria, se corta; R_CONTEXT_STATE, R_DISPATCH_RESET, flip...: terminal)
+					const bool mem = r == P::R_WRITE_DATA || r == P::R_DMA_DATA;
+					EscCorte(c, b, len, mem ? RnEscena::MEscritura : RnEscena::MNopHle, !mem);
+				}
 				break;
 			}
 			case P::IT_SET_SH_REG:
@@ -1596,14 +1625,14 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 			case P::IT_SET_SH_REG_INDIRECT: {
 				const uint64_t tp = __rdtsc();
 				if (len != 5u || !PairsP(b, [&](uint32_t r, uint32_t v, const uint32_t* src) { s.SetShFrom(r, v, src, 2u); }))
-					Add(c.pass, CDesconocidos), c.tras_raro = b + len, ++c.esc_bloq;
+					Add(c.pass, CDesconocidos), c.tras_raro = b + len, EscCorte(c, b, len, RnEscena::MIndirecto, true);
 				Add(c.pass, CCicPairs, __rdtsc() - tp);
 				break;
 			}
 			case P::IT_SET_CONTEXT_REG_INDIRECT: {
 				const uint64_t tp = __rdtsc();
 				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetCx(r, v); }))
-					Add(c.pass, CDesconocidos), c.tras_raro = b + len, ++c.esc_bloq;
+					Add(c.pass, CDesconocidos), c.tras_raro = b + len, EscCorte(c, b, len, RnEscena::MIndirecto, true);
 				Add(c.pass, CCicPairs, __rdtsc() - tp);
 				break;
 			}
@@ -1632,7 +1661,8 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 					for (uint32_t i = 0; i < len - 2u; ++i) s.SetUc((b[1] & 0xffffu) + i, b[2u + i]); // (ESCENA NATIVA)
 				break;
 			case P::IT_SET_UCONFIG_REG_INDIRECT:
-				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetUc(r & 0xffffu, v); })) ++c.esc_bloq; // (ESCENA NATIVA)
+				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetUc(r & 0xffffu, v); }))
+					EscCorte(c, b, len, RnEscena::MIndirecto, true); // (ESCENA NATIVA)
 				break;
 			case P::IT_INDEX_TYPE: // (ESCENA NATIVA: como CommandProcessor::SetIndexType)
 				if (len >= 2u) {
@@ -1656,17 +1686,18 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 					s.copy_bytes[k]    = b[6] & 0x03ffffffu;
 					++s.ncopies;
 					c.tras_raro = b + len; // (F2b: una copia de la DCB no la reproduce la lista)
+					EscCorte(c, b, len, RnEscena::MDma, false); // (ESCENA NATIVA: memoria a memoria, en su sitio)
 				} else {
 					Add(c.pass, CPasos), c.tras_raro = b + len;
+					EscCorte(c, b, len, RnEscena::MDma, true); // (ESCENA NATIVA: otro destino / origen)
 				}
-				++c.esc_bloq; // (ESCENA NATIVA: una copia del CP en medio del pase)
 				break;
 			case P::IT_DISPATCH_DIRECT:
 				CopiaLineal(c, b, len); // (la copia de la vista de la cascada a la camara: dispatch de cs_memset32)
 				[[fallthrough]];
 			case P::IT_DISPATCH_INDIRECT:
 				Add(c.pass, CDispatches), c.tras_raro = b + len;
-				++c.esc_bloq; // (ESCENA NATIVA: un dispatch entre los draws del pase)
+				EscCorte(c, b, len, RnEscena::MDispatch, false); // (ESCENA NATIVA: un dispatch entre los draws, en su sitio)
 				EmitDispatch(c, b, len); // (F6: a la lista, VERIFICAR en el hilo de render)
 				break;
 			default:
@@ -1674,7 +1705,9 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 					Emit(c, b, len);
 				} else {
 					Add(c.pass, CDesconocidos), c.tras_raro = b + len;
-					++c.esc_bloq; // (ESCENA NATIVA)
+					RnEscena::Motivo m  = RnEscena::MOtro;
+					const bool       ct = EscCorteDesconocido(op, &m);
+					EscCorte(c, b, len, m, !ct); // (ESCENA NATIVA)
 					g_unknown_op[op].fetch_add(1, std::memory_order_relaxed);
 				}
 				break;
@@ -1759,7 +1792,7 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 		Add(c->pass, CCerradas);
 		if (c->sombras) RnSombras::OnClose(static_cast<uint32_t>(c - g_caps), cmd, c->raros, c->tras_raro); // (F2b: grabar y asociar)
 		if (g_cap_f3[c - g_caps]) RnPrepaso::OnClose(static_cast<uint32_t>(c - g_caps), cmd); // (F3b: grabar y asociar)
-		if (g_cap_esc[c - g_caps]) RnEscena::OnClose(static_cast<uint32_t>(c - g_caps), cmd, c->raros + c->esc_bloq); // (ESCENA NATIVA)
+		if (g_cap_esc[c - g_caps]) RnEscena::OnClose(static_cast<uint32_t>(c - g_caps), cmd, c->raros); // (ESCENA NATIVA; esc_bloq: tramos, OnCorte)
 		Close(c);
 		return;
 	}

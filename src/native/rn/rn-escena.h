@@ -26,7 +26,11 @@
 //      con SU user data (lee la memoria del juego: punteros nuevos, mismas palabras de estructura); buferes (copia de
 //      la memoria del juego al anillo de rn-envio para los pequenos de la CPU, o el VkBuffer de la cache), indices,
 //      argumentos indirectos (VkBuffer real), descriptores (set propio o push), y lo graba en un secundario de rn-envio.
-//      Un draw sin receta o que no se puede = el pase ENTERO vuelve al emulador (y ese fotograma aprende lo que falta).
+//      Un draw sin receta o que no se puede = el TRAMO entero vuelve al emulador (y ese fotograma aprende lo que falta).
+//      (12-08b) TRAMOS: el GBuffer lleva paquetes entre sus draws que una lista no puede adelantar (el XPR 0xab6080:
+//      WAIT_REG_MEM de la etiqueta del cull antes de cada tanda, WRITE_DATA de su etiqueta y EVENT_WRITE detras; log
+//      20261208-093731: 14 por ambito, todos los pases "bloqueo"). El pase se CORTA en cada uno (OnCorte): cada tramo es
+//      su propia lista y el paquete lo hace el emulador en su sitio entre dos tramos.
 //  (3) HILO DE RENDER, al llegar al inicio del tramo (graphicsRun.cpp): ANTES valida lo que la lista da por hecho
 //      (estado heredado igual que cuando se aprendieron las recetas, pipelines vivos, buferes sincronizados con su
 //      VkBuffer, texturas al dia y en su disposicion, RT con las mismas vistas) y ejecuta la lista; despues recorre el
@@ -73,11 +77,27 @@ enum Cuenta : uint32_t {
 	CNsJuego, CNsAntes, CNsEnviar,
 	// fotogramas
 	CFot,
+	// (12-08b) cortes: ambitos GBuffer, tramos cortados por un paquete que la lista no reproduce (el emulador lo hace en
+	// su sitio, entre dos listas), cortes terminales (lo de detras del ambito no es sustituible), draws de los ambitos
+	CAmbitos, CCortes, CCortesFin, CDJuego,
 	// =3 VERIFICAR: draws comparados, iguales, distintos por grupo
 	CVDraws, CVIguales, CVP, CVV, CVI, CVA, CVR, CVT, CVS, CVB, CVD, CVPerdidos,
 	CN
 };
 inline std::atomic<uint64_t> g_c[CN] {};
+// (12-08b) Por que se corta un pase (paquete de la DCB entre sus draws que la lista no reproduce).
+enum Motivo : uint32_t {
+	MEspera,    // WAIT_REG_MEM(_64): la espera de la etiqueta del cull antes de cada tanda del XPR (0xab6080)
+	MEscritura, // WRITE_DATA: la etiqueta del XPR tras su tanda (0x912960 -> 0x1d18830(cb, 0, 0x53, 2, ...))
+	MEvento,    // EVENT_WRITE(_EOP/_EOS), RELEASE_MEM / ACQUIRE_MEM reales, PFP_SYNC_ME
+	MDma,       // DMA_DATA
+	MDispatch,  // DISPATCH_DIRECT / DISPATCH_INDIRECT
+	MNopHle,    // NOP del HLE que no es etiqueta / barrera / marca (R_CONTEXT_STATE, R_DISPATCH_RESET, ...): terminal
+	MIndirecto, // SET_*_REG_INDIRECT que la sombra no pudo leer: terminal
+	MOtro,      // cualquier otro paquete: terminal
+	MN
+};
+inline std::atomic<uint64_t> g_mot[MN] {};
 inline void                  Suma(Cuenta c, uint64_t n = 1) { g_c[c].fetch_add(n, std::memory_order_relaxed); }
 
 [[nodiscard]] inline uint64_t Mezcla(uint64_t h, uint64_t v) {
@@ -115,8 +135,14 @@ struct Pase {
 };
 void OnOpen(uint32_t cap, const uint32_t* inicio);
 void OnDraw(uint32_t cap, const RenderNativo::Shadow& s, const uint32_t* packet, uint32_t len);
-void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t bloqueos);
+// `raros`: rotos / trozos (otro bloque) del ambito: nada del ambito es sustituible.
+void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros);
 void OnAbort(uint32_t cap);
+// (12-08b) Un paquete [fin, sigue) entre los draws del pase que la lista no reproduce (WAIT_REG_MEM, WRITE_DATA,
+// EVENT_WRITE... del XPR): el tramo de delante se cierra en `fin` (se graba al cerrarse el ambito, como siempre) y otro
+// empieza en `sigue`; el paquete lo hace el emulador EN SU SITIO entre las dos listas (el orden del juego se mantiene).
+// `terminal`: el paquete cambia estado que la sombra no sigue: lo de detras del ambito se traduce como siempre.
+void OnCorte(uint32_t cap, const uint32_t* fin, const uint32_t* sigue, Motivo m, bool terminal);
 
 // El grabador (renderer, rnEscena.inc): graba la lista del pase en el hilo del juego. false: el pase vuelve al
 // emulador (y aprende). `liberar`: los datos del grabador de un pase (cualquier hilo).
