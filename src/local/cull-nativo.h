@@ -47,6 +47,8 @@
 #include <functional>
 #include <memory>
 #include <condition_variable>
+#include <deque>
+#include <set>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
@@ -64,6 +66,12 @@
 #include "local/local-platform.h" // (paso 2d: hilos de fondo)
 #include "local/sim-cpus.h"       // (12-08 cull-rapido: hilos del grupo segun los hilos simulados)
 #include "local/scene-tags.h"     // (12-08 cull6: nombre del mapa en [cull-mixto], reinicio en cada mundo)
+
+#if defined(_WIN32)
+// (cull14) Prioridad del hilo del grupo que calcula un cull PRINCIPAL (normal) o solo cascadas (minima).
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread();
+extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void*, int);
+#endif
 
 namespace CullNativo {
 
@@ -1691,6 +1699,7 @@ struct Instantanea {
 	bool                                                       cascada = false;  // (cascadas) 0xa20750
 	bool                                                       verif   = false;  // (paso 3j) DCB de verificacion: FALTA REAL apaga
 	uint64_t                                                   lod_seq = 0;      // (paso 2c) LOD enviados antes que el
+	uint64_t                                                   seq     = 0;      // (cull14) orden de encolado (barrera de la etiqueta)
 	uint64_t                                                   s8_at = 0, s8_n = 0; // (cascadas) bufer del u16 +6, si es de la CPU
 	// (paso 2e) Tabla y CB del modo nativo en sitio (antes dos vectores por dispatch en el hilo de render).
 	uint64_t                 tab_at = 0, cb_at = 0;
@@ -2212,7 +2221,15 @@ struct Nat {
 	    fallo_escritura {0}, tibios_tarde {0}, aplazadas {0}, fallo_etiqueta {0}, etiq_ns {0}, asent_nativo_saltado {0},
 	    asent_nativo_vigilado {0}, casc_nativos {0}, casc_gpu {0}, lod_espera_ns {0}, lod_tarde {0}, intactos {0}, pisados {0},
 	    etiq_no[8] {}, etiq_eop_espera {0}, grupo_ns[4] {}, grupo_n[2] {}, hook_ns[2] {}, hook_n[2] {}, fase_ns[8] {}, pag_cache {0}, pag_comprobadas {0}, pag_vigiladas {0}, pag_poseidas {0};
-	std::vector<std::pair<uint64_t, uint64_t>> etiquetas; // (paso 2b) aplazadas: (direccion, valor), bajo m
+	// (cull14) Aplazadas: direccion, valor y su barrera (el ultimo cull nativo que el render salto antes de ella), bajo m.
+	struct Etiq {
+		uint64_t at, valor, barrera;
+	};
+	std::vector<Etiq> etiquetas;
+	// (cull14) Culls encolados y aun sin escribir (por orden), bajo m; hecho_hasta: todos los <= ya escritos.
+	uint64_t                seq_sig = 1;
+	std::set<uint64_t>      vivos;
+	std::atomic<uint64_t>   hecho_hasta {0}, barrera_ns {0}, barrera_n {0}, prio_cambios {0};
 	int64_t                                    etiq_t0 = 0; // (paso 2d) cuando se aplazo la primera pendiente (bajo m)
 	std::atomic<uint64_t>                      etiq_lat_ns {0}, etiq_lat_max {0}, eop_pendientes {0};
 	std::atomic<int64_t> pendientes {0};
@@ -2221,7 +2238,7 @@ struct Nat {
 	std::condition_variable cv;      // el render espera aqui a que no haya pendientes (AntesDeEtiqueta)
 	std::condition_variable cv_trabajo; // (paso 2e) los hilos del grupo esperan aqui trabajo
 	int                     dormidos = 0; // hilos del grupo esperando (bajo m)
-	std::vector<Instantanea> q;
+	std::deque<Instantanea>  q; // (cull14) FIFO: primero el mas antiguo (el que espera la etiqueta del render)
 	std::vector<std::thread> hilos;
 	bool                     arrancado = false;
 	// (cull10) Medida: hilos del grupo que trabajaron en la ventana (bits) y su CPU real (us), y culls hechos por quien
@@ -2229,6 +2246,22 @@ struct Nat {
 	std::atomic<uint64_t> activos_bits {0}, cpu_us {0}, ayudados {0};
 };
 inline Nat& g_nat = *new Nat;
+// (cull14) Barrera del render: el mayor seq de los culls nativos cuyo dispatch ya salto el render (TomarReclamo) o encolo
+// el mismo. Una etiqueta del XPR solo espera a esos, no a los que el juego ya encolo para pases / DCB posteriores.
+inline std::atomic<uint64_t> g_barrera {0};
+inline void SubirBarrera(uint64_t s) noexcept {
+	uint64_t b = g_barrera.load(std::memory_order_relaxed);
+	while (s > b && !g_barrera.compare_exchange_weak(b, s, std::memory_order_acq_rel)) {}
+}
+inline thread_local uint64_t t_ultimo_seq = 0; // (cull14) seq del ultimo cull encolado por este hilo
+// Bajo g_nat.m: asigna el seq y lo marca vivo.
+inline void Encolar(Instantanea&& ins) {
+	ins.seq = g_nat.seq_sig++;
+	g_nat.vivos.insert(ins.seq);
+	t_ultimo_seq = ins.seq;
+	g_nat.q.push_back(std::move(ins));
+}
+inline uint64_t HechoHastaBajoM() noexcept { return g_nat.vivos.empty() ? g_nat.seq_sig - 1 : *g_nat.vivos.begin() - 1; }
 // (vigia) Quien escribe las etiquetas aplazadas fuera del grupo de hilos (el vigia), puesto al arrancar el grupo.
 inline std::function<int(uint64_t, const void*, uint64_t)>& g_escribir_etiq = *new std::function<int(uint64_t, const void*, uint64_t)>;
 inline std::mutex& g_m_estado0 = *new std::mutex; // (vigia) el estado de registros del envio (DCB), visible para el volcado
@@ -2466,7 +2499,6 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 	std::lock_guard lock(g_nat.m);
 	if (g_nat.arrancado) return;
 	g_nat.arrancado = true;
-	g_nat.q.reserve(256);
 	// (paso 2d) 2 hilos por debajo de la prioridad normal (y fuera de KYTY_RENDER_CPUS): no compiten con el render ni con
 	// los hilos del juego (log 20261203-204042-517: +459 ms/s de CPU del proceso en la ventana D).
 	// (paso 3q) 3-4 hilos si hay nucleos (log 20261204-013857: 2 hilos al 65 % y el juego esperando la etiqueta ~2 ms/fot).
@@ -2486,43 +2518,55 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 	g_nat.n_hilos = n;
 	g_escribir_etiq = [escribir](uint64_t at, const void* d, uint64_t b) -> int { return escribir(at, d, b); };
 	// (cull10) Tras cada lote (grupo o ayudante): el ultimo escribe las etiquetas aplazadas.
-	static auto terminar = [escribir](size_t hechos) {
-		if (g_nat.pendientes.fetch_sub(static_cast<int64_t>(hechos), std::memory_order_acq_rel) != static_cast<int64_t>(hechos))
-			return; // (quedan otros: el ultimo escribe las etiquetas)
+	// (cull14) Tras cada lote (grupo o ayudante): fuera sus seq; se escriben las etiquetas aplazadas cuya barrera ya esta
+	// hecha (antes: solo cuando no quedaba NINGUN cull pendiente, tambien los encolados despues para otros pases).
+	static auto terminar = [escribir](const uint64_t* seqs, size_t hechos) {
 		std::lock_guard lock(g_nat.m);
-		if (g_nat.pendientes.load(std::memory_order_acquire) == 0) { // (otro cull pudo entrar entretanto: entonces lo hara el)
-			// (paso 2b) Las etiquetas del XPR aplazadas: escritas ahora, detras de los bits (el hilo de render no espero).
-			for (const auto& [at, valor]: g_nat.etiquetas) {
-				const int64_t t_et = AhoraNs();
-				if (escribir(at, &valor, 8) == 0) g_nat.fallo_etiqueta.fetch_add(1, std::memory_order_relaxed);
-				else if (g_nota_etiqueta != nullptr) g_nota_etiqueta(at, valor);
-				g_nat.etiq_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t_et), std::memory_order_relaxed);
-			}
-			if (!g_nat.etiquetas.empty() && g_nat.etiq_t0 != 0) {
-				const uint64_t lat = static_cast<uint64_t>(AhoraNs() - g_nat.etiq_t0);
-				g_nat.etiq_lat_ns.fetch_add(lat, std::memory_order_relaxed);
-				uint64_t m = g_nat.etiq_lat_max.load(std::memory_order_relaxed);
-				while (lat > m && !g_nat.etiq_lat_max.compare_exchange_weak(m, lat, std::memory_order_relaxed)) {}
-			}
-			g_nat.etiq_t0 = 0;
-			g_nat.etiquetas.clear();
+		for (size_t k = 0; k < hechos; ++k) g_nat.vivos.erase(seqs[k]);
+		g_nat.pendientes.fetch_sub(static_cast<int64_t>(hechos), std::memory_order_acq_rel);
+		const uint64_t hh = HechoHastaBajoM();
+		g_nat.hecho_hasta.store(hh, std::memory_order_release);
+		if (g_nat.etiquetas.empty()) {
 			g_nat.cv.notify_all();
+			return;
 		}
+		size_t quedan = 0;
+		for (size_t k = 0; k < g_nat.etiquetas.size(); ++k) {
+			const auto& e = g_nat.etiquetas[k];
+			if (e.barrera > hh) {
+				g_nat.etiquetas[quedan++] = e;
+				continue;
+			}
+			// (paso 2b) Las etiquetas del XPR aplazadas: escritas ahora, detras de los bits (el hilo de render no espero).
+			const int64_t t_et = AhoraNs();
+			if (escribir(e.at, &e.valor, 8) == 0) g_nat.fallo_etiqueta.fetch_add(1, std::memory_order_relaxed);
+			else if (g_nota_etiqueta != nullptr) g_nota_etiqueta(e.at, e.valor);
+			g_nat.etiq_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - t_et), std::memory_order_relaxed);
+		}
+		if (quedan != g_nat.etiquetas.size() && g_nat.etiq_t0 != 0) {
+			const uint64_t lat = static_cast<uint64_t>(AhoraNs() - g_nat.etiq_t0);
+			g_nat.etiq_lat_ns.fetch_add(lat, std::memory_order_relaxed);
+			uint64_t m = g_nat.etiq_lat_max.load(std::memory_order_relaxed);
+			while (lat > m && !g_nat.etiq_lat_max.compare_exchange_weak(m, lat, std::memory_order_relaxed)) {}
+			g_nat.etiq_t0 = quedan != 0 ? AhoraNs() : 0;
+		}
+		g_nat.etiquetas.resize(quedan);
+		g_nat.cv.notify_all();
 	};
 	// (cull10) El que espera la etiqueta hace un cull de la cola (true) en vez de dormir; false: cola vacia.
 	g_ayudar = [escribir, leer_crudo]() -> bool {
 		Instantanea ins;
 		{
 			std::lock_guard lock(g_nat.m);
-			if (g_nat.q.empty() || g_lod_hechos.load(std::memory_order_acquire) < g_nat.q.back().lod_seq) return false; // (sin esperar al LOD)
-			ins = std::move(g_nat.q.back());
-			g_nat.q.pop_back();
+			if (g_nat.q.empty() || g_lod_hechos.load(std::memory_order_acquire) < g_nat.q.front().lod_seq) return false; // (sin esperar al LOD)
+			ins = std::move(g_nat.q.front());
+			g_nat.q.pop_front();
 		}
 		const bool tib = t_tibio, fro = t_frontera;
 		HacerNativo(ins, escribir, leer_crudo);
 		t_tibio = tib, t_frontera = fro;
 		g_nat.ayudados.fetch_add(1, std::memory_order_relaxed);
-		terminar(1);
+		terminar(&ins.seq, 1);
 		return true;
 	};
 	for (unsigned i = 0; i < n; ++i)
@@ -2532,7 +2576,13 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 			// (cull10) Prioridad minima (Windows THREAD_PRIORITY_LOWEST; los JobWorkers del juego van a normal y les ganan
 			// siempre la CPU), fuera del nucleo del render.
 			LocalPlatform::ShaderWorkerOffCores(0);
+			// (cull14) Un lote con algun cull PRINCIPAL se calcula a prioridad normal (el render y el juego esperan su
+			// etiqueta: log 20261208-060019, 400-476 ms/5 s a prioridad minima); solo cascadas, a la minima.
+			// KYTY_CULL_NATIVO_PRIO_PRINCIPAL=0 lo deja todo a la minima.
+			static const bool prio_pri = [] { const char* e = std::getenv("KYTY_CULL_NATIVO_PRIO_PRINCIPAL"); return e == nullptr || e[0] != '0'; }();
+			bool normal = false;
 			std::vector<Instantanea> lote;
+			std::vector<uint64_t>    seqs;
 			for (;;) {
 				lote.clear();
 				{
@@ -2543,16 +2593,29 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 					const size_t parte = std::clamp<size_t>((g_nat.q.size() + g_nat.n_hilos - 1) / std::max(1u, g_nat.n_hilos), 1, 4);
 					if (g_nat.q.size() > parte && g_nat.dormidos > 0) g_nat.cv_trabajo.notify_one(); // (el resto para otro)
 					for (size_t k = 0; k < parte && !g_nat.q.empty(); ++k) {
-						lote.push_back(std::move(g_nat.q.back()));
-						g_nat.q.pop_back();
+						lote.push_back(std::move(g_nat.q.front()));
+						g_nat.q.pop_front();
 					}
 				}
 				if (lote.empty()) continue; // (cull10: el ayudante se lo llevo)
+#if defined(_WIN32)
+				if (prio_pri) {
+					bool pri = false;
+					for (const auto& l: lote) pri = pri || !l.cascada;
+					if (pri != normal) {
+						SetThreadPriority(GetCurrentThread(), pri ? 0 : -2); // (THREAD_PRIORITY_NORMAL / LOWEST)
+						normal = pri;
+						g_nat.prio_cambios.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+#endif
+				seqs.clear();
+				for (const auto& l: lote) seqs.push_back(l.seq);
 				const double c0 = LocalPlatform::CurrentThreadCpuMs();
 				for (auto& ins: lote) HacerNativo(ins, escribir, leer_crudo);
 				g_nat.cpu_us.fetch_add(static_cast<uint64_t>(std::max(0.0, LocalPlatform::CurrentThreadCpuMs() - c0) * 1000.0), std::memory_order_relaxed);
 				g_nat.activos_bits.fetch_or(uint64_t {1} << (i & 63u), std::memory_order_relaxed);
-				terminar(lote.size());
+				terminar(seqs.data(), seqs.size());
 			}
 		}).detach();
 }
@@ -2561,12 +2624,13 @@ inline void ArrancarGrupoLento(Escribir escribir, LeerCrudo leer_crudo) {
 // terminar, en vez de esperar en el hilo de render (0,47 ms/fot en el log 20261203-201555-900). False: no hay pendientes
 // (se escribe ya, como siempre).
 inline bool AplazarEtiqueta(uint64_t at, uint64_t valor) {
+	const uint64_t  barrera = g_barrera.load(std::memory_order_acquire);
 	std::lock_guard lock(g_nat.m);
-	if (g_nat.pendientes.load(std::memory_order_acquire) == 0) {
+	if (g_nat.pendientes.load(std::memory_order_acquire) == 0 || HechoHastaBajoM() >= barrera) { // (cull14: los suyos ya escritos)
 		NotaEtiqNo(ENoNada);
 		return false;
 	}
-	g_nat.etiquetas.emplace_back(at, valor);
+	g_nat.etiquetas.push_back({at, valor, barrera});
 	if (g_nat.etiq_t0 == 0) g_nat.etiq_t0 = AhoraNs();
 	g_nat.aplazadas.fetch_add(1, std::memory_order_relaxed);
 	return true;
@@ -2767,7 +2831,7 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 		std::lock_guard lock(g_nat.m);
 		g_nat.pendientes.fetch_add(1, std::memory_order_acq_rel);
 		NotaEnVuelo(ins.tab_at); // (cull9 a)
-		g_nat.q.push_back(std::move(ins));
+		Encolar(std::move(ins));
 		// (paso 2e) Despertar solo si hay un hilo del grupo dormido (un despertar cuesta ~1-2 us en el render).
 		if (g_nat.dormidos > 0) g_nat.cv_trabajo.notify_one();
 	}
@@ -2886,7 +2950,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 		std::lock_guard lock(g_nat.m);
 		g_nat.pendientes.fetch_add(1, std::memory_order_acq_rel);
 		NotaEnVuelo(ins.tab_at); // (cull9 a)
-		g_nat.q.push_back(std::move(ins));
+		Encolar(std::move(ins));
 		// (paso 2e) Despertar solo si hay un hilo del grupo dormido (un despertar cuesta ~1-2 us en el render).
 		if (g_nat.dormidos > 0) g_nat.cv_trabajo.notify_one();
 	}
@@ -3148,7 +3212,7 @@ inline void Vigia() {
 			if (lock.owns_lock() && !g_nat.etiquetas.empty() && g_nat.etiq_t0 != 0 && ahora - g_nat.etiq_t0 > tope && g_escribir_etiq) {
 				const size_t n  = g_nat.etiquetas.size();
 				const auto   ms = static_cast<long long>((ahora - g_nat.etiq_t0) / 1'000'000);
-				for (const auto& [at, valor]: g_nat.etiquetas) {
+				for (const auto& [at, valor, barrera_]: g_nat.etiquetas) {
 					if (g_escribir_etiq(at, &valor, 8) == 0) g_nat.fallo_etiqueta.fetch_add(1, std::memory_order_relaxed);
 					else if (g_nota_etiqueta != nullptr) g_nota_etiqueta(at, valor);
 				}
@@ -3222,21 +3286,28 @@ inline size_t Hueco(uint64_t a) noexcept { return static_cast<size_t>((a >> 4u) 
 // render corria tambien en la GPU (bits de la GPU encima de los de la CPU: la PISADA "memoria con menos bits" del log
 // 20261204-013857, sin ningun cull a la GPU decidido en el envio) y otro de la GPU saltado (bits viejos: parpadeo).
 inline std::mutex&                                g_recl_m = *new std::mutex;
-inline std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>>& g_recl = *new std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>>; // clave -> (tabla, cuenta)
+struct Recl {
+	uint64_t first = 0;  // tabla
+	uint32_t second = 0; // cuenta
+	uint64_t seq = 0;    // (cull14) mayor seq de sus culls nativos (barrera del render al saltarlo)
+};
+inline std::unordered_map<uint64_t, Recl>& g_recl = *new std::unordered_map<uint64_t, Recl>; // clave -> (tabla, cuenta, seq)
 inline std::atomic<uint64_t>                      g_recl_otro {0};
 inline uint64_t ClaveRecl(uint64_t ta, uint64_t sal0) noexcept { return ta * 0x9e3779b97f4a7c15ull ^ sal0; }
-inline void Reclamar(uint64_t ta, uint64_t sal0) {
+inline void Reclamar(uint64_t ta, uint64_t sal0, uint64_t seq = 0) {
 	std::lock_guard lock(g_recl_m);
 	if (g_recl.size() > 65536) g_recl.clear();
 	auto& e = g_recl[ClaveRecl(ta, sal0)];
 	e.first = ta;
 	++e.second;
+	e.seq = std::max(e.seq, seq);
 }
 [[nodiscard]] inline bool TomarReclamo(uint64_t ta, uint64_t sal0) {
 	if (ta == 0) return false;
 	std::lock_guard lock(g_recl_m);
 	const auto it = g_recl.find(ClaveRecl(ta, sal0));
 	if (it == g_recl.end() || it->second.first != ta) return false;
+	SubirBarrera(it->second.seq); // (cull14) la etiqueta que siga espera a este cull
 	if (--it->second.second == 0) g_recl.erase(it);
 	return true;
 }
@@ -3376,7 +3447,9 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						// de 3 hilos a prioridad minima (log 20261208-060019: 'espera en la etiqueta' 400-476 ms/5 s, calculo principal
 						// 3780/5 s, region_syncs 340->810/fot, 64 fps frente a 71 en c2ace87 con el principal en la GPU). Vuelve a la
 						// GPU como en c2ace87; las cascadas siguen nativas (mixto). KYTY_CULL_NATIVO_PRINCIPAL=1 lo devuelve a nativo.
-						static const bool principal_nat = [] { const char* e = std::getenv("KYTY_CULL_NATIVO_PRINCIPAL"); return e != nullptr && e[0] == '1'; }();
+						// (cull14) Otra vez nativo por defecto: cola FIFO, barrera por etiqueta y prioridad normal para el principal.
+						// KYTY_CULL_NATIVO_PRINCIPAL=0 lo manda a la GPU.
+						static const bool principal_nat = [] { const char* e = std::getenv("KYTY_CULL_NATIVO_PRINCIPAL"); return e == nullptr || e[0] != '0'; }();
 						if (!casc && !principal_nat) t_seco_motivo = NMuestra;
 						const bool puede = casc ? ConsumirCascada(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio)
 						                        : (principal_nat && ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio));
@@ -3533,7 +3606,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
 						g_env.ns_cons.fetch_add(static_cast<uint64_t>(AhoraNs() - tc0), std::memory_order_relaxed);
 						if (hecho) {
-							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0);
+							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0, t_ultimo_seq);
 							g_env.reclamados.fetch_add(1, std::memory_order_relaxed);
 							g_mixto.nativos.fetch_add(1, std::memory_order_relaxed);
 							CobNativos(1);
@@ -3568,7 +3641,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
 						g_env.ns_cons.fetch_add(static_cast<uint64_t>(AhoraNs() - tc0), std::memory_order_relaxed);
 						if (hecho) {
-							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0);
+							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0, t_ultimo_seq);
 							g_env.reclamados.fetch_add(1, std::memory_order_relaxed);
 							CobNativos(1);
 						} else {
@@ -3645,11 +3718,10 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 				}
 		} else if (!t_lote.empty()) {
 			const uint64_t seq = g_lod_enviados.load(std::memory_order_relaxed); // los LOD de este DCB ya en la cola
-			for (const auto& [ta_r, s0]: reclamos) Reclamar(ta_r, s0);
 			CobNativos(reclamos.size());
 			g_env.reclamados.fetch_add(reclamos.size(), std::memory_order_relaxed);
 			ArrancarGrupo(escribir, crudo);
-			std::lock_guard lock(g_nat.m);
+			std::unique_lock lock(g_nat.m);
 			for (auto& l: t_lote) {
 				l.ins.lod_seq = seq;
 				g_nat.nativos.fetch_add(1, std::memory_order_relaxed);
@@ -3657,9 +3729,11 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 				for (int k = 0; k < (l.casc ? 2 : 4); ++k) RegistrarNativa(l.ins.salidas[k]);
 				g_nat.pendientes.fetch_add(1, std::memory_order_acq_rel);
 				NotaEnVuelo(l.ins.tab_at); // (cull9 a)
-				g_nat.q.push_back(std::move(l.ins));
+				Encolar(std::move(l.ins));
 			}
 			if (g_nat.dormidos > 0) g_nat.cv_trabajo.notify_all();
+			lock.unlock();
+			for (const auto& [ta_r, s0]: reclamos) Reclamar(ta_r, s0, t_ultimo_seq); // (cull14) con la barrera del lote
 		}
 		t_lote.clear();
 	}
@@ -3741,6 +3815,7 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 	                         : ConsumirPrincipal(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio));
 	if (!hecho)
 		for (int k = 0; k < t_n_salidas; ++k) InvalidarPaginas(t_salidas[k], uint64_t {gx} * 4u);
+	else SubirBarrera(t_ultimo_seq); // (cull14) encolado por el propio render
 	return hecho;
 }
 // Antes de escribir una etiqueta (WRITE_DATA / fin de pipe) en el hilo que traduce: los culls nativos pendientes,
@@ -3751,17 +3826,20 @@ inline void AntesDeEtiqueta(bool fin_de_pipe = false) {
 		g_nat.eop_pendientes.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
+	// (cull14) Solo los culls que el render ya salto (barrera), no los encolados despues para otros pases.
+	const uint64_t barrera = g_barrera.load(std::memory_order_acquire);
+	if (g_nat.hecho_hasta.load(std::memory_order_acquire) >= barrera) return;
+	const auto    listo = [barrera] { return g_nat.pendientes.load(std::memory_order_acquire) == 0 || g_nat.hecho_hasta.load(std::memory_order_acquire) >= barrera; };
 	const int64_t t0 = AhoraNs();
 	// (cull10) Antes de dormir, ayuda: los culls que siguen en la cola los hace este hilo (sin esperar a que el grupo, a
-	// prioridad minima, consiga CPU). Con tope de 20 ms (luego espera como siempre, con el vigia).
+	// prioridad minima, consiga CPU). Con tope de 20 ms (luego espera como siempre, con el vigia). (cull14: FIFO, los suyos primero)
 	if (g_ayudar)
-		while (g_nat.pendientes.load(std::memory_order_acquire) != 0 && AhoraNs() - t0 < 20'000'000 && g_ayudar()) {}
+		while (!listo() && AhoraNs() - t0 < 20'000'000 && g_ayudar()) {}
 	std::unique_lock lock(g_nat.m);
 	// (vigia) Nunca sin tope: a los 100 ms la etiqueta se escribe igual (el juego no se queda esperando para siempre) y el
 	// modo nativo pasa 2 s a la GPU.
-	while (g_nat.pendientes.load(std::memory_order_acquire) != 0) {
-		if (g_nat.cv.wait_for(lock, std::chrono::milliseconds(50)) == std::cv_status::timeout &&
-		    g_nat.pendientes.load(std::memory_order_acquire) != 0) {
+	while (!listo()) {
+		if (g_nat.cv.wait_for(lock, std::chrono::milliseconds(50)) == std::cv_status::timeout && !listo()) {
 			std::printf("[cull-nativo-ab] AVISO: culls nativos sin terminar tras %lld ms en la etiqueta (%lld pendientes)\n",
 			            static_cast<long long>((AhoraNs() - t0) / 1'000'000), static_cast<long long>(g_nat.pendientes.load()));
 			std::fflush(stdout);
@@ -3776,6 +3854,7 @@ inline void AntesDeEtiqueta(bool fin_de_pipe = false) {
 	}
 	const uint64_t ns = static_cast<uint64_t>(AhoraNs() - t0);
 	g_nat.espera_ns.fetch_add(ns, std::memory_order_relaxed);
+	g_nat.barrera_ns.fetch_add(ns, std::memory_order_relaxed), g_nat.barrera_n.fetch_add(1, std::memory_order_relaxed);
 	uint64_t m = g_nat.espera_max_ns.load(std::memory_order_relaxed);
 	while (ns > m && !g_nat.espera_max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
 }
@@ -3988,6 +4067,13 @@ inline void InformeAb(double fot_total) {
 		            n0 ? c1 / 1e6 / static_cast<double>(n0) : 0.0, x(g_calc_ns[2]) / 1e6, x(g_calc_ns[0]) / 1e6, CpuAvx2() ? "AVX2" : "escalar",
 		            x(g_calc_ns[3]) / 1e6, x(g_calc_ns[1]) / 1e6,
 		            c2 / 1e6);
+		const double f14 = fot_total > 0 ? fot_total : 1.0;
+		std::printf("[cull14] principal %.3f ms/f (%.1f culls/f), cascadas %.3f ms/f | render esperando su barrera en la etiqueta %.2f ms / 5 s "
+		            "(%llu veces) | cambios de prioridad %llu | cola FIFO\n",
+		            c1 / 1e6 / f14, static_cast<double>(n0) / f14, c2 / 1e6 / f14,
+		            static_cast<double>(g_nat.barrera_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+		            static_cast<unsigned long long>(g_nat.barrera_n.exchange(0, std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_nat.prio_cambios.exchange(0, std::memory_order_relaxed)));
 	}
 	std::printf("[cull-nativo-ab] 5 s (%.0f fot): nativos %llu (grupo de hilos %.2f ms en total; espera en la etiqueta %.2f ms, la mayor %.2f ms; "
 	            "escritos %llu, esperando a la GPU %llu, FALLOS %llu, tibios tarde %llu) | a la GPU por: %s | ruta B vista %llu%s | esperas de "
