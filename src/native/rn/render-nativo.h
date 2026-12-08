@@ -103,6 +103,20 @@ inline void Norm(const char* in, char* out, size_t cap) {
 	out[n] = '\0';
 }
 
+// (POST/UI NATIVOS) Ghidra (projelf_par1, 01.007.000): 0xa14886 fotograma -> 0xa15b50 AllViewsRender -> 0x9eb6a0
+// ScopeBegin(0x999220, ctx, 0x15, "PostProcessing") { 0x9e8630 post (TemporalAA = PSSR), 0x9eb750 composicion,
+// 0x912bc0 } y 0xaad840 R::Hud: 0x00a00eb0 vista, ScopeBegin(ctx, 0x1a, "R::Hud" @0x241b094) y la lista de capas de la
+// UI (render+0x229740, 0x28 B por entrada: llamada virtual por capa). Ambos en las DCB de 0xa150fa (log 12-07: DCB#1
+// 1,72 ms/f 157 draws + 184 dispatches; DCB#0 1,41 ms/f 779 draws). Coste del hilo de render por draw (techo):
+// DRAW_INDEX_OFFSET_2 ~1,73 us, DRAW_INDEX_INDIRECT ~1,95 us.
+// =1 VERIFICAR (la imagen es la de siempre). =2 queda reservado para SUSTITUIR (aun no hecho: hace falta el grabador
+// generico de draws de rn-envio con los SPIR-V ya traducidos; ver informe).
+[[nodiscard]] inline int PostUiOn(const char* name) {
+	const char* e = std::getenv(name);
+	return (e != nullptr && e[0] >= '1' && e[0] <= '2') ? e[0] - '0' : 0;
+}
+constexpr double PuNsDraw = 1800.0; // ns del hilo de render por draw traducido (techo 12-07, media OFFSET_2/INDIRECT)
+constexpr double PuNsDisp = 2400.0; // ns por dispatch (ejecutor tabla 2435 ns)
 [[gnu::noinline]] inline int ReadMode() {
 	const char* v    = std::getenv("KYTY_RENDER_NATIVO");
 	const char* ab   = std::getenv("KYTY_CONVAR_AB");
@@ -115,10 +129,18 @@ inline void Norm(const char* in, char* out, size_t cap) {
 	const char* esc        = std::getenv("KYTY_ESCENA_NATIVA");
 	const bool  escena     = esc != nullptr && esc[0] >= '1' && esc[0] <= '9';
 	if (escena) m = 1;
+	// (POST/UI NATIVOS, 12-08) KYTY_POST_NATIVO=1 / KYTY_UI_NATIVA=1 (VERIFICAR; apagados por defecto): suman a la lista
+	// los ambitos "PostProcessing" (0x9eb6a0, cat 0x15) y "R::Hud" (0xaad840, cat 0x1a). Solos encienden la captura.
+	const bool post_on = PostUiOn("KYTY_POST_NATIVO"), ui_on = PostUiOn("KYTY_UI_NATIVA");
+	const bool solo_pu = m == 0 && (post_on || ui_on);
+	if (solo_pu) m = 1;
 	if (m != 0) {
 		const char* src = (list != nullptr && list[0] != '\0') ? list
+		                  : solo_pu                            ? ""
 		                  : escena                             ? "RenderShadowCascade,DepthPrePass,GBuffer"
 		                                                       : "RenderShadowCascade";
+		if (post_on && g_want_n < MaxNames) Norm("PostProcessing", g_want[g_want_n++], sizeof(g_want[0]));
+		if (ui_on && g_want_n < MaxNames) Norm("R::Hud", g_want[g_want_n++], sizeof(g_want[0]));
 		char        item[64];
 		size_t      k = 0;
 		for (const char* p = src;; ++p) {
@@ -191,6 +213,7 @@ inline std::atomic<uint32_t> g_pass_n {0};
 inline std::atomic_flag      g_pass_lock = ATOMIC_FLAG_INIT;
 inline bool                  g_pass_shadow[MaxPasses] {}; // (F2a) "RenderShadowCascade*": se describe cada draw
 inline uint8_t               g_pass_f3[MaxPasses] {};     // (F3a/F3b, rn-prepaso.h) 1 "DepthPrePass", 2 "GBuffer"
+inline uint8_t               g_pass_pu[MaxPasses] {};     // (POST/UI) 1 "PostProcessing", 2 "R::Hud"
 // El id del pase con ese nombre (puntero al eboot), o MaxPasses si no es uno pedido.
 [[nodiscard]] inline uint32_t PassOf(uint64_t name_ptr) {
 	const uint32_t n = g_pass_n.load(std::memory_order_acquire);
@@ -217,6 +240,7 @@ inline uint8_t               g_pass_f3[MaxPasses] {};     // (F3a/F3b, rn-prepas
 		std::memcpy(g_pass_name[id], raw, sizeof(raw));
 		g_pass_shadow[id] = std::strncmp(norm, "rendershadowcascade", 19) == 0;
 		g_pass_f3[id]     = std::strncmp(norm, "depthprepass", 12) == 0 ? 1 : std::strncmp(norm, "gbuffer", 7) == 0 ? 2 : 0;
+		g_pass_pu[id]     = std::strncmp(norm, "postprocessing", 14) == 0 ? 1 : std::strncmp(norm, "r::hud", 6) == 0 ? 2 : 0;
 		g_pass_ptr[id].store(name_ptr, std::memory_order_relaxed);
 		g_pass_n.store(id + 1, std::memory_order_release);
 	}
@@ -1501,6 +1525,20 @@ inline void MaybeReport() {
 		for (uint32_t f = 0; f < Fields; ++f)
 			std::printf(" %s=%llu", FieldNames[f], static_cast<unsigned long long>(g_herencia[p][f].load(std::memory_order_relaxed)));
 		std::printf("\n");
+		if (g_pass_pu[p] != 0 && d[CInstancias] != 0) {
+			// (POST/UI) lo que el hilo de render dejaria de traducir si este ambito pasa a nativo: draws y dispatches por
+			// instancia (= por fotograma) x el coste medido por paquete, solo la parte con VERIFICAR iguales.
+			const double ni = static_cast<double>(d[CInstancias]);
+			const double dr = static_cast<double>(d[CDraws]) / ni, di = static_cast<double>(d[CDispatches]) / ni;
+			const double ok = d[CVerificados] ? static_cast<double>(d[CIguales]) / static_cast<double>(d[CVerificados]) : 0.0;
+			const double ms = (dr * PuNsDraw + di * PuNsDisp) / 1.0e6;
+			std::printf("[%s] VERIFICAR %s: %.1f draws + %.1f dispatches por fotograma | iguales %.2f %% (%llu de %llu), "
+			            "distintos %llu, perdidos %llu, heredados ver arriba | ms/f traducidos hoy %.2f -> ahorrables ya "
+			            "verificados %.2f (estimado con el techo; SUSTITUIR aun no activo)\n",
+			            g_pass_pu[p] == 1 ? "post-nativo" : "ui-nativa", g_pass_name[p], dr, di, 100.0 * ok,
+			            static_cast<unsigned long long>(d[CIguales]), static_cast<unsigned long long>(d[CVerificados]),
+			            static_cast<unsigned long long>(d[CDistintos]), static_cast<unsigned long long>(d[CPerdidos]), ms, ms * ok);
+		}
 		RnF3::Report(p, g_pass_name[p]); // (F3)
 	}
 	bool any = false;
