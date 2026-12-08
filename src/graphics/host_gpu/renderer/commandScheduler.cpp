@@ -537,14 +537,14 @@ static void Flush(CommandScheduler& scheduler, CommandBuffer& command) {
 	pend.clear();
 	if (!copies.empty()) {
 		const vk::CommandBuffer cmd = command.Handle();
-		vk::MemoryBarrier       before {};
+		VulkanMemoryBarrier before {};
 		before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
 		before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
 		cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0,
 		                    nullptr, 0, nullptr);
 		for (size_t i = 0; i < copies.size(); ++i) cmd.copyBuffer(vk::Buffer(sources[i]), vk::Buffer(g.buffer), 1, &copies[i]);
 		// (After the copies: the host reads them; later writes of the arguments wait for the copies to read.)
-		vk::MemoryBarrier after {};
+		VulkanMemoryBarrier after {};
 		after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 		after.dstAccessMask = vk::AccessFlagBits::eHostRead;
 		cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
