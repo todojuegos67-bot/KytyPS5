@@ -4510,17 +4510,22 @@ void BufferCache::PublishReadbackMt(size_t slot) {
 // thread retires it first: DrainGuestReadback). The page table is read under the range's BcPar shard (shared);
 // the render thread takes it exclusively when it registers or removes a buffer (BcPar::WriteLocks: on with
 // KYTY_CACHE_MT). A hit is what FindBuffer returns: it has no other effect (its DrainGuestReadback is read only).
+bool BufferCache::ReadbackPendingMt(uint64_t vaddr, uint64_t size) const {
+	const uint32_t pending = m_mt_readbacks.load(std::memory_order_acquire);
+	if (pending == 0) return false;
+	const uint64_t end = vaddr + size;
+	for (uint32_t bits = pending; bits != 0; bits &= bits - 1) {
+		const auto slot = static_cast<size_t>(__builtin_ctz(bits));
+		if (vaddr < m_mt_readback_end[slot].load(std::memory_order_relaxed) &&
+		    m_mt_readback_begin[slot].load(std::memory_order_relaxed) < end)
+			return true;
+	}
+	return false;
+}
+
 BufferId BufferCache::FindBufferMt(uint64_t vaddr, uint64_t size) {
 	if (CacheMt::Mode() == 0 || vaddr == 0 || size == 0) return BufferId {};
-	if (const uint32_t pending = m_mt_readbacks.load(std::memory_order_acquire); pending != 0) {
-		const uint64_t end = vaddr + size;
-		for (uint32_t bits = pending; bits != 0; bits &= bits - 1) {
-			const auto slot = static_cast<size_t>(__builtin_ctz(bits));
-			if (vaddr < m_mt_readback_end[slot].load(std::memory_order_relaxed) &&
-			    m_mt_readback_begin[slot].load(std::memory_order_relaxed) < end)
-				return BufferId {};
-		}
-	}
+	if (ReadbackPendingMt(vaddr, size)) return BufferId {};
 	auto& shard = BcPar::g_shard[BcPar::ShardOf(vaddr)];
 	const std::shared_lock lock(shard);
 	const auto*    owner  = m_page_table.Find(vaddr >> PageTable::kPageBits);

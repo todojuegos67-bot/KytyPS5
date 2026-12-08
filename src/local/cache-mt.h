@@ -34,7 +34,7 @@ namespace CacheMt {
 		if (m != 1 && m != 2) m = 0;
 		if (m != 0) {
 			std::printf("[cache-mt] KYTY_CACHE_MT=%d (%s)\n", m,
-			            m == 1 ? "aciertos sin cerrojo: pipelines de compute y graficos, buferes (FindBufferMt)"
+			            m == 1 ? "aciertos sin cerrojo: pipelines de compute y graficos, buferes (FindBufferMt), texturas (FindImageMt)"
 			                   : "verificacion: busqueda sin cerrojo comparada con la del cerrojo");
 			std::fflush(stdout);
 		}
@@ -129,6 +129,36 @@ private:
 	std::vector<std::unique_ptr<Table>> m_tables; // (todas las publicadas; solo el escritor la toca)
 	size_t                              m_count = 0;
 };
+
+// Par (a, b) de un escritor a la vez (bajo el cerrojo del dueno) leido sin cerrojo desde cualquier hilo: contador de
+// secuencia (impar mientras se escribe); el lector no reintenta: si el par cambio mientras lo leia, falla (el que
+// llama lo resuelve por el camino con cerrojo). Todo atomico (sin carreras de datos para ThreadSanitizer).
+class SeqPair {
+public:
+	void Store(uint64_t a, uint64_t b) {
+		const uint32_t s = m_seq.load(std::memory_order_relaxed);
+		m_seq.store(s + 1, std::memory_order_relaxed);
+		m_a.store(a, std::memory_order_release); // (release: quien lee el valor nuevo ve la secuencia impar)
+		m_b.store(b, std::memory_order_release);
+		m_seq.store(s + 2, std::memory_order_release);
+	}
+	[[nodiscard]] bool Load(uint64_t& a, uint64_t& b) const {
+		const uint32_t s = m_seq.load(std::memory_order_acquire);
+		if ((s & 1u) != 0) return false;
+		a = m_a.load(std::memory_order_acquire);
+		b = m_b.load(std::memory_order_acquire);
+		return m_seq.load(std::memory_order_acquire) == s;
+	}
+
+private:
+	std::atomic<uint32_t> m_seq {0};
+	std::atomic<uint64_t> m_a {0}, m_b {0};
+};
+
+// (texturas) Epoca extra de la cache de imagenes: cambios de identidad que no pasan por RegisterImage/UnregisterImage
+// (estos ya suben TextureCache::m_resolution_epoch). Hoy: una imagen con memoria compartida que se vuelve "mala"
+// (Image::MemAliasBeforeUse, cualquier hilo; FindImage la libera en su proxima busqueda: rt-alias-mem-mala).
+inline std::atomic<uint64_t> g_image_extra_epoch {0};
 
 // Que cache cuenta cada linea [cache-mt].
 enum Kind : int { ComputePipelines = 0, GraphicsPipelines = 1, Buffers = 2, Images = 3, KindCount = 4 };

@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "speculation-state.h"
+#include "local/cache-mt.h"
 
 #include <array>
 #include <atomic>
@@ -77,6 +78,24 @@ public:
 	// `may_fail` (a sampled texture's lookup): no image when the GPU cannot make one (its memory full, or more layers or
 	// bytes than the format allows), an invalid id, and none tried again for that memory for a while.
 	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false, bool may_fail = false);
+	// (cache-mt, KYTY_CACHE_MT, texturas) El "resolver" de FindImage desde cualquier hilo y sin cerrojo: la imagen que la
+	// ultima busqueda de esta misma peticion (desc.info entera, tipo de enlace, exact_format) encontro de forma directa
+	// (sin crear, liberar, solapar ni vista de formato), mientras la epoca de imagenes (ImageMtEpoch) no haya cambiado,
+	// ninguna lectura de la GPU pendiente toque sus rangos y no sea VideoOut. id nulo = "resuelvelo en el render"
+	// (FindImage). No toca nada: el "tocar" (frame_accessed_last, LRU, sucios) es UseImageMt, en el hilo de render.
+	struct MtImageHit {
+		ImageId  id;
+		uint64_t epoch = 0;
+	};
+	[[nodiscard]] MtImageHit FindImageMt(const ImageDesc& desc, bool exact_format) const;
+	// Hilo que graba (como FindImage): con `hit` aun valido bajo el cerrojo (misma epoca, registrada, sin compartir ni
+	// memoria mala) hace lo mismo que el acierto de FindImage; si no, FindImage entero. Mismo resultado que FindImage.
+	[[nodiscard]] ImageId UseImageMt(ImageDesc& desc, bool exact_format, MtImageHit hit, bool may_fail = false);
+	// Sube con todo cambio del conjunto o la identidad de las imagenes registradas (ver ImageMtEpoch en el .cpp).
+	[[nodiscard]] uint64_t ImageMtEpoch() const {
+		return m_resolution_epoch.load(std::memory_order_acquire) +
+		       CacheMt::g_image_extra_epoch.load(std::memory_order_acquire);
+	}
 	// An image of exactly this guest texture is registered (what FindImage takes first; no lookup side effects).
 	[[nodiscard]] bool          HoldsImage(const ImageInfo& info);
 	// The layers of a one-level array a sampled view reads, `info` (slices one after another: descriptors.cpp
@@ -343,6 +362,23 @@ private:
 	// Resolution epoch of the last (un)registration per image page.
 	using ImageEpochTable = MultiLevelPageTable<uint64_t, 20, 40, 10>;
 
+	[[nodiscard]] ImageId FindImageImpl(ImageDesc& desc, bool exact_format, bool may_fail, MtImageHit hint);
+	// (cache-mt) Peticion -> ultima imagen hallada directamente y la epoca en que se hallo (SeqPair: id, epoca).
+	struct MtImageEntry {
+		ImageInfo         info;
+		BindingType       type         = BindingType::Texture;
+		bool              exact_format = false;
+		bool              page_mode    = false; // kyty_local_preparation_lookup_mode != 0
+		CacheMt::SeqPair  hit;
+	};
+	[[nodiscard]] static uint64_t MtImageKey(const ImageInfo& info, BindingType type, bool exact_format, bool page_mode);
+	[[nodiscard]] static bool     MtSameRequest(const MtImageEntry& e, const ImageInfo& info, BindingType type,
+	                                            bool exact_format, bool page_mode);
+	[[nodiscard]] bool            MtHitStillValidLocked(const ImageDesc& desc, MtImageHit hit);
+	void MtRecordLocked(const ImageDesc& desc, bool exact_format, bool page_mode, ImageId id, uint64_t epoch);
+	CacheMt::InsertOnlyIndex<MtImageEntry>        m_mt_images;
+	std::vector<std::unique_ptr<MtImageEntry>>    m_mt_image_entries; // (dueno de las entradas; nunca se borran)
+	static constexpr size_t                       MtImageMaxEntries = size_t {1} << 14u; // (~0,5 KiB cada una: <= ~8 MiB, solo con KYTY_CACHE_MT)
 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, bool may_fail = false);
 	// Room for an image that must exist, which the GPU could not make (InsertImage): the images freed. Caller holds m_lock.
 	size_t                    ReclaimImageMemory(uint64_t bytes, bool all);

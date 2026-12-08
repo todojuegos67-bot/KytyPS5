@@ -5076,6 +5076,14 @@ void TextureCache::HoldLayers(ImageInfo& info, uint32_t& first) {
 }
 
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, bool may_fail) {
+	return FindImageImpl(desc, exact_format, may_fail, CacheMt::Mode() != 0 ? FindImageMt(desc, exact_format) : MtImageHit {});
+}
+
+ImageId TextureCache::UseImageMt(ImageDesc& desc, bool exact_format, MtImageHit hit, bool may_fail) {
+	return FindImageImpl(desc, exact_format, may_fail, CacheMt::Mode() != 0 ? hit : MtImageHit {});
+}
+
+ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool may_fail, MtImageHit hint) {
 	const TejLinea::SiteScope site(TejLinea::SFindImage);
 	size_t         slow_candidates = 0;
 	SlowLog::Scope slow([&](double ms) {
@@ -5105,8 +5113,24 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, bool may_fai
 	{
 		std::scoped_lock lock {m_lock};
 		m_alias_insert = false;
+		// (cache-mt) La epoca al empezar: el acierto se guarda solo si nada la cambio hasta el final (busqueda pura).
+		const int      mt_mode   = CacheMt::Mode();
+		const uint64_t mt_epoch  = mt_mode != 0 ? ImageMtEpoch() : 0;
+		const bool     page_mode = kyty_local_preparation_lookup_mode.load(std::memory_order_relaxed) != 0;
+		if (mt_mode != 0) {
+			const bool usable = hint.id && hint.epoch == mt_epoch && MtHitStillValidLocked(desc, hint);
+			CacheMt::Note(usable, CacheMt::Images);
+			if (usable && mt_mode == 1) { // (lo mismo que el final de un acierto directo de abajo)
+				auto& image               = m_slot_images[hint.id];
+				image.frame_accessed_last = m_frame.load(std::memory_order_relaxed);
+				TouchImage(image);
+				return hint.id;
+			}
+		}
+		bool    mt_direct = false; // (hallada por SameBacking, sin vista de formato ni solape)
+		bool    mt_insert = false;
 		ImageIds candidates;
-		if (kyty_local_preparation_lookup_mode.load(std::memory_order_relaxed) != 0) {
+		if (page_mode) {
 			// Every exact match starts on the requested first page. Traversing
 			// that page preserves the original order (including the last match)
 			// without visiting and deduplicating the same owners on later pages.
@@ -5132,6 +5156,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, bool may_fai
 				}
 			}
 		}
+		mt_direct = static_cast<bool>(result);
 
 		int32_t view_mip   = -1;
 		int32_t view_layer = -1;
@@ -5154,6 +5179,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, bool may_fai
 				vista_formato = true;
 			}
 			if (vista_formato) {
+				mt_direct             = false;
 				desc.view_info.format = desc.info.pixel_format;
 				VistaFormato::Cuenta(m_slot_images[result]);
 			}
@@ -5164,6 +5190,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, bool may_fai
 				view_layer              = -1;
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
 				const auto  overlap     = ResolveOverlap(merged_info, desc.type, candidate, result);
+				mt_direct               = false;
 				if (overlap.image) {
 					result     = overlap.image;
 					view_mip   = overlap.mip;
@@ -5257,7 +5284,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, bool may_fai
 					Image::SetMemAliasHost(host, host != nullptr ? a - host->info.data.address : 0, true, a);
 				}
 			}
-			result = InsertImage(desc.info, may_fail);
+			mt_insert = true;
+			result    = InsertImage(desc.info, may_fail);
 			Image::SetShareSource(nullptr);
 			Image::SetMemAliasHost(nullptr, 0, false, 0);
 			if (result && dedup_hash != 0) result = TexDedupAlta(result, desc.info, dedup_hash, may_fail);
@@ -5324,8 +5352,102 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, bool may_fai
 		}
 		image.frame_accessed_last = m_frame.load(std::memory_order_relaxed);
 		TouchImage(image);
+		if (mt_mode != 0) {
+			// Modo 2: con la misma epoca que vio el resolver, su imagen debe ser la del cerrojo.
+			if (mt_mode == 2 && hint.id && hint.epoch == mt_epoch)
+				CacheMt::Check(m_slot_images.try_get(hint.id), &m_slot_images[result], CacheMt::Images);
+			if (mt_direct && !mt_insert && view_mip < 0 && view_layer < 0 && ImageMtEpoch() == mt_epoch)
+				MtRecordLocked(desc, exact_format, page_mode, result, mt_epoch);
+		}
 	}
 	return result;
+}
+
+// (cache-mt, texturas) La epoca (ImageMtEpoch = m_resolution_epoch + CacheMt::g_image_extra_epoch). Un acierto directo
+// de FindImage depende de: el conjunto de imagenes registradas sobre el rango (la tabla de paginas: solo la cambian
+// RegisterImage y UnregisterImage, que suben m_resolution_epoch; todo alta, baja, liberacion, alias, copy-on-write,
+// recreacion o reutilizacion pasa por ellas), la ImageInfo de cada una (no cambia mientras esta registrada: PrepareReuse
+// solo antes de RegisterImage) y estados que el resolver excluye o que suben la epoca extra (ver MtHitStillValidLocked).
+uint64_t TextureCache::MtImageKey(const ImageInfo& info, BindingType type, bool exact_format, bool page_mode) {
+	uint64_t h = info.data.address * 0x9e3779b97f4a7c15ull;
+	const auto mix = [&](uint64_t v) { h = (h ^ v) * 0xff51afd7ed558ccdull; h ^= h >> 31u; };
+	mix(info.data.size);
+	mix(static_cast<uint64_t>(info.pixel_format) | (static_cast<uint64_t>(info.guest_format) << 32u));
+	mix(info.extent.width | (static_cast<uint64_t>(info.extent.height) << 32u));
+	mix(info.extent.depth | (static_cast<uint64_t>(info.resources.levels) << 16u) |
+	    (static_cast<uint64_t>(info.resources.layers) << 32u));
+	mix(static_cast<uint64_t>(info.tile_mode) | (static_cast<uint64_t>(info.type) << 8u) |
+	    (static_cast<uint64_t>(type) << 16u) | (uint64_t {exact_format} << 24u) | (uint64_t {page_mode} << 25u));
+	mix(info.stencil.address ^ (info.stencil.size << 7u));
+	return h;
+}
+
+bool TextureCache::MtSameRequest(const MtImageEntry& e, const ImageInfo& info, BindingType type, bool exact_format,
+                                 bool page_mode) {
+	const auto& a = e.info;
+	return e.type == type && e.exact_format == exact_format && e.page_mode == page_mode && a.data == info.data &&
+	       a.stencil == info.stencil && a.metadata == info.metadata && a.htile_clear_mask == info.htile_clear_mask &&
+	       a.pixel_format == info.pixel_format && a.guest_format == info.guest_format && a.type == info.type &&
+	       a.extent == info.extent && a.resources == info.resources && a.pitch == info.pitch &&
+	       a.bytes_per_block == info.bytes_per_block && a.samples == info.samples && a.tile_mode == info.tile_mode &&
+	       a.bgra16 == info.bgra16 && a.mip_layout == info.mip_layout;
+}
+
+// Lo que el resolver no puede ver sin cerrojo, comprobado bajo m_lock antes de usar su imagen (todo lo que haria que
+// FindImage no la devolviera sin mas): sigue registrada con el mismo id (generacion), no comparte VkImage (tex-dedup-cow
+// depende de sus sucios), su memoria compartida no es mala (rt-alias-mem-mala), y un enlace de escritura no tiene alias
+// de textura que liberar (FreeGuestAliases).
+bool TextureCache::MtHitStillValidLocked(const ImageDesc& desc, MtImageHit hit) {
+	const auto* image = m_slot_images.try_get(hit.id);
+	return image != nullptr && image->registered && !image->SharedWithOthers() && !image->MemAliasBad() &&
+	       desc.type != BindingType::VideoOut && (m_guest_aliases == 0 || desc.type == BindingType::Texture) &&
+	       SameBacking(image->info, desc.info, false) && image->info.resources.Contains(desc.info.resources);
+}
+
+void TextureCache::MtRecordLocked(const ImageDesc& desc, bool exact_format, bool page_mode, ImageId id, uint64_t epoch) {
+	const auto& image = m_slot_images[id];
+	// (Lo que FindImage comprueba con estados que cambian sin subir la epoca: no se guarda.)
+	if (desc.type == BindingType::VideoOut || (m_guest_aliases != 0 && desc.type != BindingType::Texture) ||
+	    image.SharedWithOthers() || image.MemAliasBad() ||
+	    (desc.info.tile_mode == Prospero::TileMode::kDepth &&
+	     (desc.type == BindingType::Texture || desc.type == BindingType::Storage) &&
+	     (image.info.data.size != desc.info.data.size || !(image.info.resources == desc.info.resources))))
+		return;
+	const uint64_t key   = MtImageKey(desc.info, desc.type, exact_format, page_mode);
+	MtImageEntry*  entry = m_mt_images.Find(key);
+	if (entry == nullptr) {
+		if (m_mt_image_entries.size() >= MtImageMaxEntries) return;
+		auto made          = std::make_unique<MtImageEntry>();
+		made->info         = desc.info;
+		made->type         = desc.type;
+		made->exact_format = exact_format;
+		made->page_mode    = page_mode;
+		entry              = made.get();
+		m_mt_image_entries.push_back(std::move(made));
+		entry->hit.Store((uint64_t {id.generation} << 32u) | id.index, epoch); // (antes de publicarla)
+		m_mt_images.Insert(key, entry);
+		return;
+	}
+	if (!MtSameRequest(*entry, desc.info, desc.type, exact_format, page_mode)) return; // (choque de clave: sin atajo)
+	uint64_t packed = 0, held = 0;
+	if (entry->hit.Load(packed, held) && held == epoch && packed == ((uint64_t {id.generation} << 32u) | id.index)) return;
+	entry->hit.Store((uint64_t {id.generation} << 32u) | id.index, epoch);
+}
+
+TextureCache::MtImageHit TextureCache::FindImageMt(const ImageDesc& desc, bool exact_format) const {
+	if (CacheMt::Mode() == 0 || desc.info.data.Empty() || desc.type == BindingType::VideoOut) return {};
+	// (FindImage drena antes una lectura de la GPU pendiente en sus rangos: entonces lo hace el render.) Las escrituras
+	// de CPU pendientes (TakeImageCpuWrites) no hacen falta: PageManager::TakeCpuWrites ya no hace nada (el barrido de
+	// SweepCpuWrites invalida bajo m_lock, y lo que libera sube la epoca).
+	if (m_buffer_cache.ReadbackPendingMt(desc.info.data.address, desc.info.data.size)) return {};
+	if (desc.info.stencil.size != 0 && m_buffer_cache.ReadbackPendingMt(desc.info.stencil.address, desc.info.stencil.size))
+		return {};
+	const bool page_mode = kyty_local_preparation_lookup_mode.load(std::memory_order_relaxed) != 0;
+	const auto* entry    = m_mt_images.Find(MtImageKey(desc.info, desc.type, exact_format, page_mode));
+	if (entry == nullptr || !MtSameRequest(*entry, desc.info, desc.type, exact_format, page_mode)) return {};
+	uint64_t packed = 0, epoch = 0;
+	if (!entry->hit.Load(packed, epoch) || epoch != ImageMtEpoch()) return {};
+	return {ImageId {static_cast<uint32_t>(packed), static_cast<uint32_t>(packed >> 32u)}, epoch};
 }
 
 bool TextureCache::SameDccSurface(const Image& image, const ImageMetadataInfo& metadata) const {

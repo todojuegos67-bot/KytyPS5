@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "local/cache-mt.h" // (cache-mt: g_image_extra_epoch)
 #include "local/envio1.h"
 #include "local/fmt-amd.h"
 
@@ -353,6 +354,7 @@ void Image::MemAliasBeforeUse(vk::AccessFlags2 destination_access, VulkanImageSt
 	if (!pisada) return;
 	g_ma_reinicios.fetch_add(1, std::memory_order_relaxed);
 	if (!write && !mem_alias_mala.exchange(true, std::memory_order_acq_rel)) {
+		CacheMt::g_image_extra_epoch.fetch_add(1, std::memory_order_release); // (cache-mt: FindImage la libera ahora)
 		g_ma_malas.fetch_add(1, std::memory_order_relaxed);
 		{
 			std::lock_guard lock(g_ma_block_mutex);

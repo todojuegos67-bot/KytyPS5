@@ -121,6 +121,9 @@ public:
 	[[nodiscard]] BufferId RegisteredBufferShared(uint64_t vaddr, uint64_t size);
 	// (cache-mt, KYTY_CACHE_MT) FindBuffer's hit from any thread, or the null id: the caller then asks the render thread.
 	[[nodiscard]] BufferId FindBufferMt(uint64_t vaddr, uint64_t size);
+	// (cache-mt) Any thread: a guest readback still pending overlaps the range (FindBuffer/FindImage would drain it
+	// first: their hit is then the render thread's). False with KYTY_CACHE_MT=0 (nothing is published).
+	[[nodiscard]] bool ReadbackPendingMt(uint64_t vaddr, uint64_t size) const;
 	void                   EnsureBufferContents(uint64_t vaddr, uint64_t size);
 	// The start of each range shaders read through pointers held by a buffer with the guest's bytes (see the definition).
 	void                   EnsureBdaReadable(std::span<const GuestRange> ranges);
