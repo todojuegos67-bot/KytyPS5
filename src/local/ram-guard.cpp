@@ -223,6 +223,7 @@ uint32_t SimGrow(uint32_t n) {
 	const uint64_t now = before + ok * kSimChunk;
 	LocalPlatform::SetRamBallast(now);
 	g_ram_ballast = now;
+	MemGuard::NoteSimBallast(now);
 	if (ok != n) LocalPlatform::SimRamReapply(); // (the minimum back to what is locked)
 	g_sim_ballast_peak.store(std::max(g_sim_ballast_peak.load(std::memory_order_relaxed), now), std::memory_order_relaxed);
 	return ok;

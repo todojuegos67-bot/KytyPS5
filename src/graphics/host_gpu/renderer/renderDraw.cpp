@@ -2414,6 +2414,8 @@ bool RenderExecutor::TryDrawIndexRun(uint64_t submit_id, CommandBuffer& buffer,
 	    buffer.GetUserConfig().GetPrimType() != Prospero::PrimitiveType::kTriList ||
 	    buffer.GetRegisters().GetColorControl().mode > 1 ||
 	    buffer.GetRegisters().GetClipControl().clip_disable ||
+	    buffer.GetRegisters().GetRenderControl().copy_depth_to_color ||
+	    buffer.GetRegisters().GetRenderControl().copy_stencil_to_color ||
 	    !DrawHasValidVertexShader(buffer.GetShaders()))
 		return false;
 	DrawIndexRun run;
@@ -2767,7 +2769,7 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	}
 #endif
 
-	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer)) {
+	if (ConsumeMetadataColorOperation(buffer) || DepthToColorCopy(buffer) || DepthStencilCopy(buffer)) {
 		if (FrameCapture::Active()) FrameCapture::g_call.consumed = "metadata_or_depth_copy";
 		ResetBindings();
 		return true;
@@ -2944,7 +2946,7 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		return true;
 	}
 
-	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer)) {
+	if (ConsumeMetadataColorOperation(buffer) || DepthToColorCopy(buffer) || DepthStencilCopy(buffer)) {
 		if (FrameCapture::Active()) FrameCapture::g_call.consumed = "metadata_or_depth_copy";
 		ResetBindings();
 		return true;

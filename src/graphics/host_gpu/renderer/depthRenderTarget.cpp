@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -266,8 +268,15 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 		}
 		return;
 	}
-	if (rc.copy_depth_to_color || rc.copy_stencil_to_color || rc.copy_centroid ||
-	    rc.copy_sample != 0 || dc.zfunc > static_cast<uint8_t>(vk::CompareOp::eAlways) ||
+	if (rc.copy_depth_to_color || rc.copy_stencil_to_color) {
+		// (crash9) Never as an attachment: DepthToColorCopy consumes these draws before this point.
+		static std::atomic_bool logged = false;
+		if (!logged.exchange(true, std::memory_order_relaxed)) {
+			std::printf("[copia-prof-color] draw con COPY_DEPTH/STENCIL_TO_COLOR fuera de la copia: sin profundidad (aviso unico)\n");
+		}
+		return;
+	}
+	if (dc.zfunc > static_cast<uint8_t>(vk::CompareOp::eAlways) ||
 	    (!z.depth_view.depth_write_disable && z.z_write_base_addr != z.z_read_base_addr) ||
 	    (has_stencil && !z.depth_view.stencil_write_disable &&
 	     z.stencil_write_base_addr != z.stencil_read_base_addr)) {
@@ -393,6 +402,83 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
 	                  destination.backing.image, vk::ImageLayout::eTransferDstOptimal,
 	                  count, regions.data());
+	return true;
+}
+
+// (crash9) DB_RENDER_CONTROL.COPY_DEPTH_TO_COLOR / COPY_STENCIL_TO_COLOR: on the console the DB reads the bound depth
+// (or stencil) surface and writes it, instead of the pixel shader's export, into color target 0 over the draw's
+// pixels (AMD's "depth to color copy", used to get a plain, decompressed copy of the depth as a texture). The game
+// draws a full-target rect for it, so here it is the whole-surface copy of the depth image into the color image:
+// D32 -> R32 (same 4 bytes, through the device-local utility buffer: a depth aspect cannot be copied straight into a
+// color image) or D16 -> R16 (CopyD16). Anything else (stencil, MSAA, other sizes or formats) skips the draw with one
+// warning: never a fatal error. True: the draw was consumed.
+bool RenderExecutor::DepthToColorCopy(CommandBuffer& buffer) {
+	const auto& hw = buffer.GetRegisters();
+	const auto& rc = hw.GetRenderControl();
+	if (!rc.copy_depth_to_color && !rc.copy_stencil_to_color) {
+		return false;
+	}
+	static std::atomic<uint32_t> s_done {0};
+	static std::atomic<uint32_t> s_skipped {0};
+	const auto skip = [&](const char* why) {
+		const auto n = s_skipped.fetch_add(1, std::memory_order_relaxed);
+		if (n < 4) {
+			std::printf("[copia-prof-color] draw saltado (%s): depth=%d stencil=%d centroid=%d sample=%u (aviso %u de 4)\n",
+			            why, rc.copy_depth_to_color ? 1 : 0, rc.copy_stencil_to_color ? 1 : 0,
+			            rc.copy_centroid ? 1 : 0, static_cast<unsigned>(rc.copy_sample), n + 1);
+			std::fflush(stdout);
+		}
+		return true;
+	};
+	const auto& z = hw.GetDepthRenderTarget();
+	if (rc.copy_stencil_to_color) {
+		return skip("copia de stencil a color no soportada");
+	}
+	if (z.z_info.format == Prospero::DepthFormat::kInvalid || z.z_read_base_addr == 0) {
+		return skip("sin superficie de profundidad");
+	}
+	RenderColorInfo color {};
+	ResolveRenderColorTarget(buffer, color, 0, 0, true, true);
+	if (!color.image_id) {
+		return skip("sin destino de color");
+	}
+	auto       read_desc = MakeDepthTargetDesc(buffer, z);
+	auto&      cache     = m_context.GetTextureCache();
+	const auto depth_id  = cache.FindImage(read_desc, false, true);
+	if (!depth_id) {
+		return skip("profundidad no encontrada");
+	}
+	BindRenderTarget(depth_id);
+	cache.UpdateImage(depth_id);
+	cache.UpdateImage(color.image_id);
+	auto& depth = cache.GetImage(depth_id);
+	auto& dest  = cache.GetImage(color.image_id);
+	if (depth_id == color.image_id || dest.info.IsDepth() || !depth.info.IsDepth()) {
+		return skip("destino no es de color");
+	}
+	if (depth.backing.samples != 1 || dest.backing.samples != 1) {
+		return skip("MSAA");
+	}
+	if (depth.info.extent != dest.info.extent || depth.info.resources.layers != dest.info.resources.layers) {
+		return skip("tamanos distintos");
+	}
+	const auto transfer = DepthAspectTransferBytes(depth.backing.format);
+	const bool d16 = depth.info.bytes_per_block == 2 && dest.info.bytes_per_block == 2 && transfer == 4 &&
+	                 depth.info.resources.levels == 1 && dest.info.resources.levels == 1;
+	const bool same = !dest.info.IsBlock() && transfer != 0 && transfer == dest.info.bytes_per_block;
+	if (!d16 && !same) {
+		return skip("formatos de distinto tamano");
+	}
+	cache.MarkGpuWritten(color.image_id);
+	m_context.GetCommandScheduler().EndRendering();
+	cache.CopyImage(color.image_id, depth_id);
+	if (s_done.fetch_add(1, std::memory_order_relaxed) == 0) {
+		std::printf("[copia-prof-color] copia de profundidad a color hecha en la GPU: %ux%u, %u capas, formato vk %d -> %d (%s); "
+		            "primera vez, sin mas avisos\n",
+		            depth.info.extent.width, depth.info.extent.height, depth.info.resources.layers,
+		            static_cast<int>(depth.backing.format), static_cast<int>(dest.backing.format), d16 ? "D16->R16" : "por bufer");
+		std::fflush(stdout);
+	}
 	return true;
 }
 

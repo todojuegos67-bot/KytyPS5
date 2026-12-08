@@ -79,6 +79,8 @@ auto RetryOs(const char* what, uint64_t bytes, F&& alloc) -> decltype(alloc()) {
 // "process commit .. MiB, working set .. MiB; system RAM available .. of .. MiB; commit .. of .. MiB" (no allocation:
 // safe in crash reports).
 void FormatState(char* out, size_t size);
+// (crash9) The KYTY_SIMULATE_RAM_MB ballast held in this process (bytes): FormatState shows the game's real figures too.
+void NoteSimBallast(uint64_t bytes);
 void LogState(const char* label); // stdout, flushed
 // The system is nearly out (commit within 3% / 512 MiB of its limit, or under 256 MiB of RAM available).
 [[nodiscard]] bool SystemNearlyOut();

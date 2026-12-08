@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <mutex>
 #include <new>
@@ -57,6 +58,7 @@ std::atomic<int64_t>   g_last_pressure_ms {0};
 std::atomic<uint32_t>  g_passes_logged {0};
 std::atomic<bool>      g_box_shown {false};
 std::atomic<bool>      g_in_fatal {false};
+std::atomic<uint64_t>  g_sim_ballast {0}; // (crash9) ram-guard.cpp NoteSimBallast
 thread_local bool      t_guard_thread = false;
 
 int64_t NowMs() {
@@ -143,7 +145,7 @@ void RunPass(const char* reason) {
 	const uint64_t freed   = std::max(reported, dropped);
 	g_epoch.fetch_add(1, std::memory_order_acq_rel);
 	if (g_passes_logged.fetch_add(1, std::memory_order_relaxed) < 32) {
-		char state[256];
+		char state[384];
 		FormatState(state, sizeof(state));
 		std::printf("Memory guard: release pass (%s): %zu releasers, %llu MiB freed (%llu MiB reported) in %lld ms; %s\n",
 		            reason, list.size(), static_cast<unsigned long long>(dropped >> 20u),
@@ -346,7 +348,7 @@ bool ShouldRetry(const char* what, uint64_t bytes, int attempt) {
 	if (attempt >= MaxRetries) return false;
 	static std::atomic<uint32_t> logged {0};
 	if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
-		char state[256];
+		char state[384];
 		FormatState(state, sizeof(state));
 		std::printf("Memory guard: %s of %llu MiB failed for lack of memory (try %d of %d): releasing; %s\n",
 		            what != nullptr ? what : "an allocation", static_cast<unsigned long long>(bytes >> 20u), attempt + 1,
@@ -366,7 +368,7 @@ bool ShouldRetry(const char* what, uint64_t bytes, int attempt) {
 
 void FatalOutOfMemory(const char* what, uint64_t bytes) {
 	g_in_fatal.store(true);
-	char state[256];
+	char state[384];
 	FormatState(state, sizeof(state));
 	std::fprintf(stderr, "Memory guard: OUT OF MEMORY: %s (%llu MiB) still failed after %d release passes; %s\n",
 	             what != nullptr ? what : "an allocation", static_cast<unsigned long long>(bytes >> 20u), MaxRetries,
@@ -385,6 +387,10 @@ void FatalOutOfMemory(const char* what, uint64_t bytes) {
 	std::_Exit(3); // (EXIT does not return; this keeps [[noreturn]] honest under a recoverable scope's throw)
 }
 
+void NoteSimBallast(uint64_t bytes) {
+	g_sim_ballast.store(bytes, std::memory_order_relaxed);
+}
+
 void FormatState(char* out, size_t size) {
 	if (out == nullptr || size == 0) return;
 	const auto s = Query();
@@ -396,10 +402,21 @@ void FormatState(char* out, size_t size) {
 	              static_cast<unsigned long long>(s.ram_total >> 20u),
 	              static_cast<unsigned long long>(s.commit_total >> 20u),
 	              static_cast<unsigned long long>(s.commit_limit >> 20u));
+	// (crash9) With KYTY_SIMULATE_RAM_MB the process holds the simulation ballast (locked RAM): it is inside the commit and
+	// the working set above (log 20261208-062953-502: 80108 / 54243 MiB = 48640 of ballast + the game's real ~31 / ~5.6 GB).
+	if (const uint64_t ballast = g_sim_ballast.load(std::memory_order_relaxed); ballast != 0) {
+		const size_t used = std::strlen(out);
+		if (used < size) {
+			std::snprintf(out + used, size - used, "; de ello lastre de la simulacion de RAM %llu MiB (juego real: commit %llu, working set %llu MiB)",
+			              static_cast<unsigned long long>(ballast >> 20u),
+			              static_cast<unsigned long long>((s.process_commit > ballast ? s.process_commit - ballast : 0) >> 20u),
+			              static_cast<unsigned long long>((s.working_set > ballast ? s.working_set - ballast : 0) >> 20u));
+		}
+	}
 }
 
 void LogState(const char* label) {
-	char state[256];
+	char state[384];
 	FormatState(state, sizeof(state));
 	std::printf("Memory state (%s): %s\n", label != nullptr ? label : "", state);
 	std::fflush(stdout);

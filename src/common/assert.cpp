@@ -58,7 +58,7 @@ static void WriteFatalBacktrace() {
 static std::string BuildFatalReport(const char* title, std::string_view text, const char* file,
                                     int line) {
 	// The memory state too (16 GB PCs: a fatal error at the commit limit reads as RAM, not as a bug).
-	char memory[256];
+	char memory[384];
 	MemGuard::FormatState(memory, sizeof(memory));
 	return fmt::format("--- Build ---\n{}\n{}\n{} in {}:{}\n--- Memory ---\n{}\n", KYTY_BUILD_LABEL, title, text,
 	                   file, line, memory);
