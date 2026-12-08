@@ -1972,7 +1972,7 @@ inline auto&       g_hiz   = *new std::unordered_map<uint64_t, HizObj>;
 }
 struct Mixto {
 	std::atomic<uint64_t> dcbs {0}, nativos {0}, gpu {0}, gpu_no_puede {0}, gpu_pagina {0}, gpu_lod {0}, desfase {0};
-	std::atomic<uint64_t> no_por[16] {}, no_otro {0}, hiz_aceptados {0}, hiz_frac_milesimas {0}, hiz_sin_medir {0};
+	std::atomic<uint64_t> no_por[24] {}, no_otro {0}, hiz_aceptados {0}, hiz_frac_milesimas {0}, hiz_sin_medir {0};
 };
 inline Mixto g_mixto;
 [[nodiscard]] inline float HizMax() noexcept {
@@ -2025,12 +2025,53 @@ inline void LodFalloQuitar(uint64_t r, uint64_t p) {
 		if (const auto it = g_lodf.find(k); k != 0 && it != g_lodf.end() && t - it->second < 1'000'000'000ll) return true;
 	return false;
 }
-enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NGrandes, NHizDesc, NHizMucho, NLote, NLodInseguro, NVerif, NPisada, NN };
+enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NGrandes, NHizDesc, NHizMucho, NLote, NLodInseguro, NVerif, NPisada, NLento, NN };
 inline const char* const kMotNat[NN] = {"ruta B vista", "forma", "tabla", "CB", "trozos escritos por la GPU", "salidas con bytes de la GPU (o put-in)",
                                         "LOD frio/desconocido", "LOD del hilo aparte atrasado", "muestra de verificacion", "trozos de mas de 8 MiB",
                                         "objeto sin medir su HiZ", "la HiZ quita mucho en el objeto", "DCB con alguno a la GPU (todo o nada)",
                                         "LOD que puede diferir de la GPU (camara movida o en transicion)", "DCB de verificacion (1 de 64)",
-                                        "salida PISADA antes (por pagina, 30 s)"};
+                                        "salida PISADA antes (por pagina, 30 s)", "objeto lento antes (vigia por objeto, 2 s)"};
+// (cull9 a) Vigia POR OBJETO (antes global: todo el modo nativo a la GPU 2 s). Cuando una etiqueta espera > 30 ms, la
+// escritura del LOD en el render aborta / es lenta, o AntesDeEtiqueta llega a 100 ms, solo los objetos (tabla s12-13)
+// encolados en ese momento (o el del LOD) van a la GPU 2 s; el resto del DCB y de la escena sigue nativo.
+inline std::mutex& g_lento_m = *new std::mutex;
+inline auto&       g_lento   = *new std::unordered_map<uint64_t, int64_t>; // tabla -> hasta (AhoraNs)
+inline std::atomic<uint32_t> g_lento_n {0};
+inline std::atomic<uint64_t> g_lento_marcas {0};
+// Anillo de las tablas encoladas ultimamente (las "en vuelo" cuando dispara el vigia).
+inline std::atomic<uint64_t> g_vuelo_ta[64] {};
+inline std::atomic<int64_t>  g_vuelo_t[64] {};
+inline std::atomic<uint32_t> g_vuelo_i {0};
+inline void NotaEnVuelo(uint64_t ta) noexcept {
+	const uint32_t i = g_vuelo_i.fetch_add(1, std::memory_order_relaxed) & 63u;
+	g_vuelo_ta[i].store(ta, std::memory_order_relaxed), g_vuelo_t[i].store(AhoraNs(), std::memory_order_relaxed);
+}
+inline void MarcarLento(uint64_t ta, int64_t ms = 2000) {
+	if (ta < 0x10000) return;
+	std::lock_guard l(g_lento_m);
+	if (g_lento.size() > 4096) g_lento.clear();
+	g_lento[ta] = AhoraNs() + ms * 1'000'000ll;
+	g_lento_n.store(static_cast<uint32_t>(g_lento.size()), std::memory_order_relaxed);
+	g_lento_marcas.fetch_add(1, std::memory_order_relaxed);
+}
+// Los objetos encolados en los ultimos `ventana_ns` (los que hacian esperar).
+inline void MarcarLentosEnVuelo(int64_t ventana_ns) {
+	const int64_t t = AhoraNs();
+	for (uint32_t i = 0; i < 64; ++i) {
+		const uint64_t ta = g_vuelo_ta[i].load(std::memory_order_relaxed);
+		if (ta != 0 && t - g_vuelo_t[i].load(std::memory_order_relaxed) <= ventana_ns) MarcarLento(ta);
+	}
+}
+[[nodiscard]] inline bool ObjetoLento(uint64_t ta) {
+	if (g_lento_n.load(std::memory_order_relaxed) == 0) return false;
+	std::lock_guard l(g_lento_m);
+	const auto it = g_lento.find(ta);
+	if (it == g_lento.end()) return false;
+	if (AhoraNs() < it->second) return true;
+	g_lento.erase(it);
+	g_lento_n.store(static_cast<uint32_t>(g_lento.size()), std::memory_order_relaxed);
+	return false;
+}
 // (paso 2f) Pagina vigilada por la GPU (Memory::ReadFaults), puesto por renderCompute.cpp.
 inline bool (*g_vigilada)(uint64_t at, uint64_t n) = nullptr;
 // (paso 2f) Una salida PISADA (lo escrito por la CPU cambio antes de que el juego lo leyera) apaga el modo nativo para
@@ -2476,6 +2517,7 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 	{
 		// (La tabla la escribe la CPU al grabar: lectura directa, sin la comprobacion de GPU.)
 		if (tabla_at < 0x10000 || !crudo(tabla_at, ins.tab.data(), sizeof(t))) return no(NTabla);
+		if (ObjetoLento(tabla_at)) return no(NLento); // (cull9 a)
 		std::memcpy(t.data(), ins.tab.data(), sizeof(t));
 		ins.tab_at = tabla_at, ins.tab_n = sizeof(t);
 	}
@@ -2558,6 +2600,7 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 	{
 		std::lock_guard lock(g_nat.m);
 		g_nat.pendientes.fetch_add(1, std::memory_order_acq_rel);
+		NotaEnVuelo(ins.tab_at); // (cull9 a)
 		g_nat.q.push_back(std::move(ins));
 		// (paso 2e) Despertar solo si hay un hilo del grupo dormido (un despertar cuesta ~1-2 us en el render).
 		if (g_nat.dormidos > 0) g_nat.cv_trabajo.notify_one();
@@ -2588,6 +2631,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 	std::array<Vs, 8> t {};
 	{
 		if (tabla_at < 0x10000 || !crudo(tabla_at, ins.tab.data(), sizeof(t))) return no(NTabla);
+		if (ObjetoLento(tabla_at)) return no(NLento); // (cull9 a)
 		std::memcpy(t.data(), ins.tab.data(), sizeof(t));
 		ins.tab_at = tabla_at, ins.tab_n = sizeof(t);
 	}
@@ -2675,6 +2719,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 	{
 		std::lock_guard lock(g_nat.m);
 		g_nat.pendientes.fetch_add(1, std::memory_order_acq_rel);
+		NotaEnVuelo(ins.tab_at); // (cull9 a)
 		g_nat.q.push_back(std::move(ins));
 		// (paso 2e) Despertar solo si hay un hilo del grupo dormido (un despertar cuesta ~1-2 us en el render).
 		if (g_nat.dormidos > 0) g_nat.cv_trabajo.notify_one();
@@ -2708,6 +2753,15 @@ inline std::mutex&                                        g_esclod_m = *new std:
 inline std::unordered_map<uint64_t, EscrituraLod>&        g_esclod   = *new std::unordered_map<uint64_t, EscrituraLod>;
 inline std::atomic<uint64_t>                              g_esclod_ok {0}, g_esclod_falta {0}, g_lodu_espera_ns {0}, g_lodu_espera_tarde {0};
 [[nodiscard]] inline bool LodUnicoOn() noexcept { return Interruptor(g_slot_lod_unico, "KYTY_CULL_NATIVO_LOD_AB"); }
+// (cull9) Como elige el LOD el shader (replica Lod(), eboot 0xa1f290 / 0xa23020; tabla s12-13: +0 CB, +16 constantes de 0x2d0 B):
+//   tam = forz (g[188]) > 0 ? forz : esc (g[187]) * radio (A+60) / dist(A+48..56, camara g[180..182]);
+//   LOD = primer k < n_lod-1 (A+4 & 0xffff) con tam >= umbral k (A+16+4k); g[191] >= 0 lo fuerza; tope n_lod-1.
+//   Valor de vista v0 = cb9 * (1 - clamp((dist - radio*esc/w0) * 1/cb8)) (w0 = cb2 o A+8), comparado con 0,01 / 0,99.
+// (cull9 c) Por que falla el LOD del envio: la lectura que rechaza leer() (bytes escritos por la GPU / sin mapear).
+enum LodFalloPor : int { LFEspera, LFTabla, LFCb, LFConst, LFA, LFForma, LFN };
+inline const char* const kLodFalloPor[LFN] = {"espera a culls anteriores (20 ms)", "tabla (s12-13)", "CB (tabla+0)", "constantes (tabla+16)",
+                                              "A instancias (s0-3)", "forma / relleno R-P"};
+inline std::atomic<uint64_t> g_lodf_por[LFN] {};
 inline std::atomic<uint64_t> g_lodu_hechos {0}, g_lodu_fallos {0}, g_lodu_saltados {0}, g_lodu_inst {0}, g_lodu_ns {0}, g_lodu_lotes_rotos {0};
 [[nodiscard]] inline bool HizActiva() noexcept {
 	static const bool siempre = [] { const char* v = std::getenv("KYTY_CULL_NATIVO_HIZ"); return v != nullptr && v[0] == '1'; }();
@@ -2937,10 +2991,10 @@ inline void Vigia() {
 				g_nat.cv.notify_all();
 				g_vigia_etiquetas.fetch_add(n, std::memory_order_relaxed);
 				const uint64_t d = g_vigia_disparos.fetch_add(1, std::memory_order_relaxed);
-				g_vigia_gpu_hasta.store(ahora + 2'000'000'000, std::memory_order_release);
+				MarcarLentosEnVuelo(int64_t {ms} * 1'000'000 + 5'000'000); // (cull9 a) solo los objetos en vuelo, no todo
 				if (d < 50 || d % 100 == 0) {
 					std::printf("[cull-nativo-vigia] %zu etiqueta(s) aplazada(s) sin escribir tras %lld ms (pendientes %lld): escritas por el vigia; "
-					            "modo nativo a la GPU 2 s (disparos %llu)\n",
+					            "sus objetos en vuelo a la GPU 2 s, el resto sigue nativo (disparos %llu)\n",
 					            n, ms, static_cast<long long>(g_nat.pendientes.load()), static_cast<unsigned long long>(d + 1));
 					std::fflush(stdout);
 				}
@@ -2991,7 +3045,7 @@ inline void PaginasSalida(uint64_t ta, bool casc, uint32_t gx, Crudo&& crudo, st
 }
 // (paso 3h) DCB con culls: 100 % nativos frente a alguno en la GPU, y por que (el primero que no pudo, por MotNat).
 struct Lote {
-	std::atomic<uint64_t> limpios {0}, sucios {0}, rotos_2a {0}, ns_seco {0}, motivo[16] {}, verif_n {0}, verificados {0};
+	std::atomic<uint64_t> limpios {0}, sucios {0}, rotos_2a {0}, ns_seco {0}, motivo[NN + 1] {}, verif_n {0}, verificados {0};
 };
 inline Lote g_lote;
 inline thread_local bool t_en_envio = false;
@@ -3174,13 +3228,28 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					{
 						std::unique_lock lock(g_estado_sm);
 						g_fase_envio.store(4, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed); // (vigia)
-						ok = espera_ok && Lod(ud, p[0], leer, ptr);
+						int lf_paso = 0, lf_fallo = LFForma; // (cull9 c) lecturas de Lod() en orden: tabla, CB, constantes; luego A
+						const auto leer_c = [&](uint64_t at, void* out, uint64_t n) {
+							const bool r = leer(at, out, n);
+							if (!r && ++lf_paso <= 3) lf_fallo = lf_paso; else if (r) ++lf_paso;
+							return r;
+						};
+						const auto ptr_c = [&](uint64_t at, uint64_t n) -> const void* {
+							const void* r = ptr(at, n);
+							if (r == nullptr) lf_fallo = LFA;
+							return r;
+						};
+						ok = espera_ok && Lod(ud, p[0], leer_c, ptr_c);
+						if (!ok) {
+							const int lf = !espera_ok ? LFEspera : lf_fallo;
+							g_lodf_por[lf].fetch_add(1, std::memory_order_relaxed);
+						}
 						if (ok) {
 							Bloque& bl = g_bloques[Rv.Base()];
 							thread_local std::vector<uint8_t> wr, wp;
 							wr.assign(uint64_t {bl.n} * bl.rs, 0), wp.assign(uint64_t {bl.n} * bl.ps, 0);
 							// Lo que hay entre registros / pares (si el stride es mayor) se conserva: se lee primero.
-							if ((bl.rs != 32 && !crudo(Rv.Base(), wr.data(), wr.size())) || (bl.ps != 8 && !crudo(Pv.Base(), wp.data(), wp.size()))) ok = false;
+							if ((bl.rs != 32 && !crudo(Rv.Base(), wr.data(), wr.size())) || (bl.ps != 8 && !crudo(Pv.Base(), wp.data(), wp.size()))) ok = false, g_lodf_por[LFForma].fetch_add(1, std::memory_order_relaxed);
 							for (uint32_t i = 0; ok && i < bl.n; ++i) {
 								const Est& e = g_est[bl.primero + i];
 								std::memcpy(wr.data() + uint64_t {i} * bl.rs, e.rec, 32);
@@ -3380,6 +3449,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 				if (l.casc) g_nat.casc_nativos.fetch_add(1, std::memory_order_relaxed);
 				for (int k = 0; k < (l.casc ? 2 : 4); ++k) RegistrarNativa(l.ins.salidas[k]);
 				g_nat.pendientes.fetch_add(1, std::memory_order_acq_rel);
+				NotaEnVuelo(l.ins.tab_at); // (cull9 a)
 				g_nat.q.push_back(std::move(l.ins));
 			}
 			if (g_nat.dormidos > 0) g_nat.cv_trabajo.notify_all();
@@ -3427,8 +3497,9 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 				g_fase_render.store(0, std::memory_order_relaxed);
 				if (!w || dt >= 50'000'000) {
 					(w ? g_esclod_lentas : g_esclod_abortos).fetch_add(1, std::memory_order_relaxed);
-					g_vigia_gpu_hasta.store(AhoraNs() + 2'000'000'000, std::memory_order_release);
-					std::printf("[cull-nativo-vigia] escritura del LOD en el render %s (%.2f ms, %s): modo nativo a la GPU 2 s "
+					MarcarLento(ta); // (cull9 a) solo este objeto (antes todo el modo nativo)
+					LodFalloNota(e.r, e.p);
+					std::printf("[cull-nativo-vigia] escritura del LOD en el render %s (%.2f ms, %s): ese objeto a la GPU 2 s "
 					            "(abortadas %llu, lentas %llu)\n",
 					            w ? "LENTA" : "ABORTADA", static_cast<double>(dt) / 1e6,
 					            !inv ? "lectura de vuelta pendiente en esas paginas" : (w ? "hecha" : "escritura fallida"),
@@ -3485,8 +3556,8 @@ inline void AntesDeEtiqueta(bool fin_de_pipe = false) {
 			std::fflush(stdout);
 			if (AhoraNs() - t0 >= 100'000'000) {
 				g_vigia_antes.fetch_add(1, std::memory_order_relaxed);
-				g_vigia_gpu_hasta.store(AhoraNs() + 2'000'000'000, std::memory_order_release);
-				std::printf("[cull-nativo-vigia] la etiqueta del render no espera mas (100 ms): se escribe ya; modo nativo a la GPU 2 s\n");
+				MarcarLentosEnVuelo(AhoraNs() - t0 + 5'000'000); // (cull9 a) solo los objetos en vuelo
+				std::printf("[cull-nativo-vigia] la etiqueta del render no espera mas (100 ms): se escribe ya; sus objetos en vuelo a la GPU 2 s\n");
 				std::fflush(stdout);
 				break;
 			}
@@ -3585,6 +3656,10 @@ inline void InformeAb(double fot_total) {
 	            static_cast<unsigned long long>(x(g_lodu_fallos)), static_cast<unsigned long long>(x(g_lodu_saltados)),
 	            static_cast<unsigned long long>(x(g_lodu_lotes_rotos)), static_cast<unsigned long long>(x(g_esclod_ok)),
 	            static_cast<unsigned long long>(x(g_esclod_falta)), x(g_lodu_espera_ns) / 1e6, static_cast<unsigned long long>(x(g_lodu_espera_tarde)));
+	std::printf("[cull-nativo-ab] LOD fallido por lectura (cull9):");
+	for (int k = 0; k < LFN; ++k) std::printf(" %s %llu%s", kLodFalloPor[k], static_cast<unsigned long long>(g_lodf_por[k].load()), k + 1 < LFN ? "," : "\n");
+	std::printf("[cull-nativo-ab] lentos por objeto (cull9, vigia por objeto en vez de global 2 s): marcados %llu, culls a la GPU por eso %llu\n",
+	            static_cast<unsigned long long>(g_lento_marcas.load()), static_cast<unsigned long long>(g_nat.rech[NLento].load()));
 	std::printf("[cull-nativo-ab] traduccion en el envio por partes ms: LOD (copias para la replica) %.2f, cascadas %.2f, culls (muestra y salidas) "
 	            "%.2f, matriz de la HiZ en la CPU %.2f\n",
 	            x(g_env.ns_trad_k[0]) / 1e6, x(g_env.ns_trad_k[1]) / 1e6, x(g_env.ns_trad_k[2]) / 1e6, x(g_env.ns_trad_k[3]) / 1e6);
