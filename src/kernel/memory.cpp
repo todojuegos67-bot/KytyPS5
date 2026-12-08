@@ -1922,6 +1922,18 @@ void ReportGuestAccess(bool force);
 void ReportGuestAccess(bool force) {
 	static std::atomic<uint64_t> last {0};
 	if (g_virtual_ranges == nullptr) return;
+	// (suma-acceso, 12-08) Antes: en CADA sceKernelMapDirectMemory/MapFlexibleMemory se recorrian todos los rangos del
+	// juego (O(n), con el cerrojo de rangos tomado) solo para esta linea de diagnostico. n crece con cada carga de mundo
+	// (el juego trocea su memoria mas fina cada vez), asi que al VOLVER a un mundo los mapeos del streaming se hacian
+	// lentos: log 20261208-111729-334, tirones tras el 3er cambio de mundo con muestras en SumByAccess <-
+	// ReportGuestAccess <- KernelMapDirectMemory en los workers del juego. Ahora: como mucho un recorrido cada 5 s.
+	if (!force) {
+		static std::atomic<int64_t> next_ms {0};
+		const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		                           std::chrono::steady_clock::now().time_since_epoch()).count();
+		int64_t due = next_ms.load(std::memory_order_relaxed);
+		if (now_ms < due || !next_ms.compare_exchange_strong(due, now_ms + 5000, std::memory_order_relaxed)) return;
+	}
 	uint64_t sum[3];
 	g_virtual_ranges->SumByAccess(sum);
 	const uint64_t total = sum[0] + sum[1] + sum[2];
