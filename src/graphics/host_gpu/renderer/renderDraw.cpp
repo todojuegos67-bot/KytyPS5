@@ -15,6 +15,15 @@
 #include "local/ds-nativo-sombras.h" // (F5 pase 2, =3/=1: el estado dinamico de los draws de la cascada marcada)
 #include "native/rn/rn-sombras.h" // (RENDER-NATIVO F2b: el estado dinamico de la cascada para las listas del hilo del juego)
 #include "native/rn/rn-prepaso.h" // (RENDER-NATIVO F3b: lo mismo para la profundidad previa, por variante)
+#include "native/rn/rn-escena.h"     // (ESCENA NATIVA, KYTY_ESCENA_NATIVA=2/3: rnEscena.inc)
+#include "native/rn/rn-envio.h"      // (ESCENA NATIVA: listas, anillo y envio)
+#include "native/rn/render-nativo.h" // (ESCENA NATIVA: RenderNativo::Lee en el hilo del juego)
+#include "local/cache-mt.h"          // (ESCENA NATIVA: los aciertos *Mt)
+#include "graphics/host_gpu/renderer/pipeline/descriptorsMt.h" // (ESCENA NATIVA: descriptores en el hilo del juego)
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"     // (ESCENA NATIVA: la traza de la SRT)
+#include <deque>
+#include <tuple>
+#include <unordered_map>
 #include "local/f0-measure.h" // (f0: table-xpr.inc, KYTY_F0)
 #include "local/trad1.h" // (trad1: table-xpr.inc, KYTY_TRAD1)
 #include "local/trad1-prueba.h" // (trad1-prueba: table-xpr.inc, KYTY_TRAD1_PRUEBA)
@@ -1682,6 +1691,8 @@ static void BindStatsFrame(uint64_t frame) {
 	g_bind_stat_frames = g_bind_wait_us = g_bind_avoided = g_bind_tries = g_bind_ready = 0;
 }
 
+#include "graphics/host_gpu/renderer/rnEscena.inc" // (ESCENA NATIVA, KYTY_ESCENA_NATIVA=2/3: recetas, grabador, ANTES)
+
 bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
                                          const DrawCallInfo& draw, DrawRenderState& state,
                                          vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
@@ -1689,6 +1700,8 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
                                          bool primitive_restart_enable, bool log_pipeline_phase,
                                          bool set_bind_debug, bool set_auto_debug) {
 	LiveCounters::ScopedUs timed(LiveCounters::DrawUs);
+	if (RnEscena::g_ex.load(std::memory_order_relaxed) == nullptr && RnEscena::Modo() >= 2) [[unlikely]]
+		RnEscenaIniciar(); // (ESCENA NATIVA: el grabador, una vez)
 	auto& ucfg = buffer.GetUserConfig();
 	const bool mesh_active = state.vs_input_info.stage.program->stage == ShaderType::Mesh;
 	uint32_t   mesh_groups = 0;
@@ -2070,6 +2083,26 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		buffer.InvalidateGraphicsState();
 	}
 
+	// (ESCENA NATIVA, KYTY_ESCENA_NATIVA=2/3) Un draw del tramo GBuffer que se traduce: su receta (y, con =3, la comparacion
+	// con lo que grabo el hilo del juego). Fuera del tramo: una carga thread_local.
+	if (RnEscena::t_paquete != nullptr && RnEscena::t_pase != nullptr) [[unlikely]] {
+		RnEscenaDraw esc {};
+		esc.draw         = &draw;
+		esc.state        = &state;
+		esc.emit         = &emit;
+		esc.index_source = &index_source;
+		esc.pipeline     = &pipeline;
+		esc.vk_pipe      = BindPipelineHandle(pipeline);
+		esc.rendering    = &rendering;
+		esc.bindings     = &bindings;
+		esc.vertex       = &vertex_bindings;
+		esc.index        = &index_binding;
+		if (gpu_args.first != nullptr) esc.args_buf = gpu_args.first->Handle(), esc.args_off = gpu_args.second;
+		esc.feedback     = feedback_aspects;
+		esc.mesh         = mesh_active;
+		esc.flip         = flip_slot >= 0;
+		RnEscenaDrawHecho(buffer, esc);
+	}
 	LogDrawPhase(draw.name, "BeginRendering");
 	if (set_auto_debug) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x400u);

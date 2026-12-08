@@ -32,6 +32,8 @@ namespace CacheMt {
 		const char* v = std::getenv("KYTY_CACHE_MT");
 		int         m = v != nullptr ? std::atoi(v) : 0;
 		if (m != 1 && m != 2) m = 0;
+		// (ESCENA NATIVA, KYTY_ESCENA_NATIVA=2/3: el hilo del juego resuelve buferes/texturas/samplers con los aciertos *Mt)
+		if (const char* esc = std::getenv("KYTY_ESCENA_NATIVA"); m == 0 && esc != nullptr && (esc[0] == '2' || esc[0] == '3')) m = 1;
 		if (m != 0) {
 			std::printf("[cache-mt] KYTY_CACHE_MT=%d (%s)\n", m,
 			            m == 1 ? "aciertos sin cerrojo: pipelines de compute y graficos, buferes (FindBufferMt), texturas (FindImageMt)"

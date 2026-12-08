@@ -1464,6 +1464,8 @@ static void Flip(CommandScheduler& scheduler, bool state_only) {
 	if (RnEnvio::Modo() == 0 || state_only || Spec::Current() != nullptr || !GuestGpu::IsGpuThread()) return;
 	IniciarSiHace(scheduler);
 	RnEnvio::NuevoFotograma();
+	// (ESCENA NATIVA) recetas retiradas, tramos viejos, informe
+	if (void* ex = RnEscena::g_ex.load(std::memory_order_acquire); ex != nullptr && RnEscena::g_fotograma != nullptr) RnEscena::g_fotograma(ex);
 }
 } // namespace RnEnvioGlue
 
@@ -3498,6 +3500,41 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			execution.m_made_progress = true;
 			continue;
 		}
+		// (ESCENA NATIVA, KYTY_ESCENA_NATIVA=2/3; native/rn/rn-escena.h, renderer/rnEscena.inc) El tramo GBuffer que el hilo
+		// del juego grabo en Vulkan: al llegar a su primer paquete, ANTES + envio de su lista (los draws del tramo se saltan:
+		// solo se aplican sus registros, como techo-escena) o, si no se puede, traduccion normal que aprende las recetas.
+		if (rare && spec == nullptr && !m_state_only && GuestGpu::IsGpuThread() &&
+		    (RnEscena::t_fin != nullptr || RnEscena::g_tramos_n.load(std::memory_order_relaxed) != 0)) {
+			if (RnEscena::t_fin != nullptr && packet >= RnEscena::t_fin && packet <= RnEscena::t_fin + 4096)
+				m_renderer.GetRenderExecutor().RnEscenaFin();
+			if (RnEscena::t_fin == nullptr && RnEscena::g_tramos_n.load(std::memory_order_relaxed) != 0) {
+				uint32_t esc_dw = 0;
+				if (auto* pase = RnEscena::Tomar(packet, remaining_dw, &esc_dw); pase != nullptr)
+					(void)m_renderer.GetRenderExecutor().RnEscenaInicio(CurrentBuffer(), pase);
+			}
+			if ((packet_header >> 30u) == 3u && Pm4ClassOf(opcode) == LiveCensus::Pm4Draw) {
+				if (RnEscena::t_saltar != nullptr && KYTY_PM4_LEN(packet_header) <= remaining_dw) {
+					switch (opcode) { // (lo que el draw deja en el procesador fuera de la traduccion, como tej-cose)
+						case Pm4::IT_DRAW_INDIRECT:
+						case Pm4::IT_DRAW_INDEX_INDIRECT:
+						case Pm4::IT_DRAW_INDIRECT_MULTI:
+						case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI:
+							if (KYTY_PM4_LEN(packet_header) > 3) m_sh_ctx.SetStartInstanceUserSgpr(GsUserSgprAt(packet[3] & 0xffffu));
+							break;
+						default: m_sh_ctx.SetStartInstanceUserSgpr(-1); break;
+					}
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+					m_renderer.GetRenderExecutor().NativeXprForgetState();
+#endif
+					RnEscena::Suma(RnEscena::CDSaltados);
+					m_draw_run_skip = 0;
+					cursor.offset_dw += KYTY_PM4_LEN(packet_header);
+					execution.m_made_progress = true;
+					continue;
+				}
+				RnEscena::t_paquete = RnEscena::t_pase != nullptr ? packet : nullptr;
+			}
+		}
 		// (techo-escena, solo prueba) un draw del pase de escena: ni traducido ni grabado.
 		if (TechoEscena::t_skip && spec == nullptr && !m_state_only && Pm4ClassOf(opcode) == LiveCensus::Pm4Draw &&
 		    (packet_header >> 30u) == 3u && KYTY_PM4_LEN(packet_header) <= remaining_dw) {
@@ -3835,7 +3872,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			                       g_gpu_state != nullptr && GuestGpu::IsGpuThread() &&
 			                       !ParRender::Armed() && // (par-render)
 			                       !GraphicsRunDebugDumpEnabled() && !Render1::On() && Port1::Mode() == 0 &&
-			                       !FrameCapture::Active() && !XprCapture::Enabled();
+			                       !FrameCapture::Active() && !XprCapture::Enabled() &&
+			                       RnEscena::t_fin == nullptr; // (escena nativa: el tramo se recorre paquete a paquete)
 			cursor.offset_dw += Port2Marker(packet, remaining_dw, can_apply);
 			execution.m_made_progress = true;
 			continue;
@@ -4645,7 +4683,7 @@ uint32_t CommandProcessor::TryNativeXprDraws(std::span<const uint32_t> packets, 
 	CensoNativo::SScope censo_sombras(CensoNativo::On() && SombrasCascadas::t_state.cur >= 0); // (censo-nativo)
 	auto& executor = m_renderer.GetRenderExecutor();
 	if (Gancho2::Mode() != 0) Gancho2::Note(Gancho2::RCalls);
-	if ((FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed))) { // a recorded frame sees every draw on the normal path
+	if ((FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed) || RnEscena::t_pase != nullptr)) { // a recorded frame sees every draw on the normal path
 		Spec::Refuse("draw: captura");
 		executor.NativeXprForgetState();
 		if (Gancho2::Mode() != 0) Gancho2::Note(Gancho2::RExitEarly);
@@ -4935,7 +4973,7 @@ uint32_t CommandProcessor::TryNativeMultiDraw(std::span<const uint32_t> packet) 
 	// What CpOpDrawIndirectMulti takes, of a count the packet holds (not read from memory), the arguments one after
 	// another: the draws of as many DRAW_INDEX_INDIRECT (TryNativeXprDraws).
 	constexpr uint32_t max_draws = 64;
-	if ((FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed)) || packet.size() < 10 || ((packet[4] >> 30u) & 1u) != 0 || packet[5] == 0 ||
+	if ((FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed) || RnEscena::t_pase != nullptr) || packet.size() < 10 || ((packet[4] >> 30u) & 1u) != 0 || packet[5] == 0 ||
 	    packet[5] > max_draws || packet[8] != sizeof(DrawIndexedIndirectArgs) || (packet[9] & ~0x20u) != 2u ||
 	    m_index_type_and_size > 1 || !m_index_base_addr || !m_index_buffer_size || !m_draw_indirect_args_base_addr ||
 	    m_ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList)
@@ -4978,7 +5016,7 @@ uint32_t CommandProcessor::TryNativeDirectDraw(std::span<const uint32_t> packet)
 		executor.NativeXprForgetState();
 		return 0u;
 	};
-	if ((FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed)) || XprCapture::Enabled() || m_index_type_and_size > 1 ||
+	if ((FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed) || RnEscena::t_pase != nullptr) || XprCapture::Enabled() || m_index_type_and_size > 1 ||
 	    m_ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList)
 		return skip();
 	bool decal_table = false;
@@ -5028,7 +5066,7 @@ uint32_t CommandProcessor::TryNativeAutoDraw(std::span<const uint32_t> packet) {
 	// What CpOpDrawIndexAuto accepts and draws (no vertices: nothing), of a type drawn as it is.
 	const auto primitive = m_ucfg.GetPrimType();
 	if (packet.size() < 3 || packet[0] != 0xc0012d00u || (packet[2] & ~0x22u) != 0 || packet[1] == 0 ||
-	    (FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed)) || XprCapture::Enabled() ||
+	    (FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed) || RnEscena::t_pase != nullptr) || XprCapture::Enabled() ||
 	    (primitive != PrimitiveType::kTriList && primitive != PrimitiveType::kTriStrip))
 		return 0;
 	bool decal_table = false;
@@ -5074,7 +5112,7 @@ uint32_t CommandProcessor::TryNativeIndirectDraw(std::span<const uint32_t> packe
 	const auto primitive = m_ucfg.GetPrimType();
 	IndirectTabla::t_why = IndirectTabla::RForma;
 	if (packet.size() < 5 || packet[0] != 0xc0032400u || (packet[4] & ~0x20u) != 2u || m_draw_indirect_args_base_addr == 0 ||
-	    (FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed)) || XprCapture::Enabled() ||
+	    (FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed) || RnEscena::t_pase != nullptr) || XprCapture::Enabled() ||
 	    Render1::On() ||
 	    (primitive != PrimitiveType::kTriList && primitive != PrimitiveType::kTriStrip))
 		return 0;
@@ -5119,7 +5157,7 @@ uint32_t CommandProcessor::TryNativeIndirectDraw(std::span<const uint32_t> packe
 
 uint32_t CommandProcessor::TryDrawIndirectRun(std::span<const uint32_t> packets) {
 	constexpr uint32_t max_draws = 64;
-	if ((FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed))) return 0; // one record per draw while a frame is recorded
+	if ((FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed) || RnEscena::t_pase != nullptr)) return 0; // one record per draw while a frame is recorded
 	if (m_draw_run_skip) {
 		--m_draw_run_skip;
 		return 0;

@@ -108,6 +108,7 @@ struct Pase {
 	const uint32_t*    fin    = nullptr; // el RELEASE_MEM de cierre (no incluido)
 	uint64_t           seq    = 0;       // identidad (las notas por paquete la llevan)
 	bool               verificar = false;
+	bool               aprender  = true; // (el grabador fallo por algo que la traduccion ensena: recetas, estructuras...)
 	std::vector<DrawJ> draws;
 	void*              datos = nullptr;  // (el grabador del renderer: lista, comprobaciones, huellas)
 	uint64_t           t0 = 0;
@@ -300,6 +301,12 @@ private:
 inline thread_local const uint32_t* t_paquete = nullptr;
 inline thread_local Pase*           t_pase    = nullptr;
 inline thread_local uint64_t        t_prehash = 0;
+// Hilo de render: el tramo en curso. t_saltar: su lista ya se envio (los draws se saltan, los registros se aplican);
+// t_pase: se traduce (APRENDER / VERIFICAR). t_fin: el paquete de cierre (el RELEASE_MEM del ambito).
+inline thread_local Pase*           t_saltar = nullptr;
+inline thread_local const uint32_t* t_fin    = nullptr;
+// (renderer) Una vez por fotograma desde el flip del hilo de render (graphicsRun.cpp RnEnvioGlue::Flip).
+inline void (*g_fotograma)(void* ex) = nullptr;
 
 // Informe (rn-escena.cpp), cada 5 s desde el hilo de render.
 void Informe(uint32_t recetas, uint32_t estructuras);

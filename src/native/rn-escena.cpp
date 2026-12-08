@@ -68,6 +68,7 @@ Pase* Nuevo() {
 	p->inicio = p->fin = nullptr;
 	p->seq       = g_seq.fetch_add(1, std::memory_order_relaxed) + 1;
 	p->verificar = false;
+	p->aprender  = true;
 	p->draws.clear();
 	p->datos = nullptr;
 	p->t0    = RnEnvio::AhoraNs();

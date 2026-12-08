@@ -25,6 +25,9 @@
 namespace DsNativoSombras {
 struct NatSlot; // (ALFA-a: local/ds-nativo-sombras.h)
 } // namespace DsNativoSombras
+namespace RnEscena {
+struct Pase; // (ESCENA NATIVA: native/rn/rn-escena.h)
+} // namespace RnEscena
 
 namespace Libs::Graphics {
 
@@ -290,6 +293,17 @@ public:
 	// (RENDER-NATIVO F3b, KYTY_RN_PREPASO; rnPrepaso.inc) Lo mismo para la profundidad previa (DepthPrePass): VERIFICAR.
 	[[nodiscard]] bool RnPrepasoAntes(CommandBuffer& buffer, const uint32_t* packet);
 	void               RnPrepasoDespues(CommandBuffer& buffer, const uint32_t* packet);
+	// (ESCENA NATIVA, KYTY_ESCENA_NATIVA=2/3; rnEscena.inc) El GBuffer grabado en el hilo del juego con recetas del hilo de
+	// render. Iniciar: fija el grabador (hilo de render, una vez). Inicio: al llegar el recorrido del PM4 al primer paquete
+	// del tramo de un pase registrado (graphicsRun.cpp): ANTES + envio de la lista (true: los draws del tramo se saltan);
+	// false: el tramo se traduce y aprende (o verifica). Fin: al llegar al paquete de cierre. Grabar: hilo del juego.
+	struct RnEscenaDraw; // (rnEscena.inc: lo que ExecutePreparedDraw sabe de un draw ya preparado)
+	void               RnEscenaIniciar();
+	[[nodiscard]] bool RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* pase);
+	void               RnEscenaFin();
+	void               RnEscenaFotograma();
+	void               RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw& d);
+	[[nodiscard]] bool RnEscenaGrabar(RnEscena::Pase& pase);
 	// (B1) La imagen de profundidad del ultimo draw (ResolveRenderDepthTarget: la misma busqueda del draw) y su direccion.
 	ImageId  m_ds_last_depth_id {};
 	uint64_t m_ds_last_depth_addr = 0;

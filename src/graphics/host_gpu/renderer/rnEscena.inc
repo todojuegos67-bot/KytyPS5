@@ -1,0 +1,1250 @@
+// =====================================================================================================================
+// (ESCENA NATIVA, etapas 2 y 3; KYTY_ESCENA_NATIVA=2/3, APAGADO por defecto; native/rn/rn-escena.h) Incluido en
+// renderDraw.cpp justo antes de ExecutePreparedDraw (usa ResolvedDynamicState / EmitGraphicsDynamicParams /
+// UsesIndexedViewports / PreparedVertexBuffers / PreparedIndexBuffer de ese archivo).
+//
+//  (2a) HILO DE RENDER, APRENDER (RnEscenaDrawHecho, desde ExecutePreparedDraw con los recursos ya comprometidos): por
+//       cada draw del tramo GBuffer que se traduce, su nota (clave de ESTADO del hilo del juego) y:
+//        - ESTRUCTURA (por clave de estado, hasta 4 variantes): programas, la TRAZA lineal de la SRT de cada etapa
+//          (PipelineCache::TraceStage: lecturas estructurales con su base -par de user data o dos lecturas anteriores-,
+//          lecturas de datos al SRT aplanado, palabras de descriptor que alimentan), mascara de clave por lectura (las
+//          de puntero no cuentan; las de V#/T# sin los bits de direccion) y que user data cuenta (UserDataUse).
+//        - RECETA (por clave COMPLETA = estado + valores de la traza enmascarados + user data que no es puntero):
+//          pipeline (VkPipeline, layout, push o set), descriptores aprendidos (V#/T#/S#, vistas, samplers, shader data,
+//          SRT aplanado), entrada de vertices (solo sin buferes de vertices), RT (RenderState + imagenes), estado
+//          dinamico (ResolvedDynamicState), topologia/reinicio (en el pipeline), forma del draw.
+//  (2b) HILO DEL JUEGO, GRABAR (RnEscenaGrabar, g_grabar al cerrarse el ambito): por draw, la estructura de su clave de
+//       estado; la traza se repite con SU user data (RenderNativo::Lee: punteros nuevos, mismas palabras de estructura);
+//       clave completa -> receta; V# que cambian: FindStorageBufferMt (o, <= 4 KiB sin bufer registrado, copia al anillo
+//       de rn-envio); T#/S# que cambian: ResolveTextureMt / ResolveSamplerMt; SRT aplanado y shader data al anillo;
+//       descriptores con DescriptorSetBuilderMt (AppendNativeWrites, la misma disposicion que CommitBindings); indices y
+//       argumentos indirectos con su VkBuffer real (drawIndexedIndirect). Todo en un secundario de rn-envio. Un draw que
+//       no se puede: el pase ENTERO al emulador (la lista se descarta en el acto: sin doble coste).
+//  (3)  HILO DE RENDER, ANTES (RnEscenaInicio, graphicsRun.cpp al llegar al primer paquete del tramo): estado previo
+//       (hash, hasta 4 por receta), pipelines vivos (BindPipelineHandle), texturas (FindTexture si hay subida pendiente +
+//       transicion), RT (vivos, vista, sin clear de HTile/DCC pendiente, transicion), buferes (ObtainBuffer, con memo
+//       entre fotogramas: mismo VkBuffer y sin escritura de la CPU desde la ultima vez -> no se vuelve a pedir); barrera
+//       global; RnEnvio::Enviar. Despues el tramo se recorre aplicando solo registros y saltando draws.
+//  =3: 1 de cada KYTY_ESCENA_VERIFICAR_N pases no se sustituye: se traduce y cada draw se compara con lo que grabo el
+//       hilo del juego en 9 grupos (pipeline, vertices, indices, argumentos, RT, texturas, samplers, buferes, datos).
+// =====================================================================================================================
+
+namespace RnEsc {
+using Trace     = ShaderRecompiler::IR::SrtReadTrace;
+using Program   = ShaderRecompiler::IR::CompiledShaderInfo;
+using DescValue = ShaderRecompiler::IR::DescriptorValue;
+using BKind     = ShaderRecompiler::IR::DescriptorBindingKind;
+using RnEscena::Mezcla;
+
+constexpr uint64_t Mask48 = 0x0000ffffffffffffull;
+
+struct EtapaE {
+	const Program*                             program = nullptr;
+	std::vector<Trace::Read>                   lect;      // estructurales (valor aprendido)
+	std::vector<uint32_t>                      mascara;   // bits de cada lectura que van a la clave
+	std::vector<uint8_t>                       fija;      // 1: su valor tiene que ser el aprendido (direccion, computo...)
+	std::vector<std::pair<uint32_t, uint64_t>> datos;     // (palabra del SRT aplanado, direccion)
+	std::vector<Trace::Base>                   datos_base;
+	std::vector<Trace::Feed>                   feeds;
+	std::vector<std::pair<uint32_t, uint32_t>> flat_feeds;
+	std::vector<uint32_t>                      ud;        // user data aprendido
+	uint32_t                                   ud_clave = 0, ud_necesita = 0;
+	uint32_t                                   flat_words = 0;
+};
+struct Estructura {
+	uint64_t forma = 0;
+	uint32_t n     = 0;
+	EtapaE   e[2];
+};
+struct Grupo { // (inmutable: anadir = grupo nuevo)
+	uint32_t          n = 0;
+	const Estructura* e[4] {};
+};
+
+struct EtapaR {
+	const Program*                          program = nullptr;
+	std::vector<DescValue>                  buf_v, img_v, smp_v;
+	std::vector<PreparedBindings::BufferSource> buf_src;
+	std::vector<vk::DescriptorBufferInfo>   buf_view;
+	std::vector<uint32_t>                   buf_ajuste;
+	std::vector<TextureBinding>             img;
+	std::vector<vk::Sampler>                smp;
+	std::vector<uint32_t>                   shader_data, flat;
+	bool                                    flat_bind = false, sd_bind = false;
+};
+struct Adjunto {
+	ImageId                 id;
+	TextureCache::ImageDesc desc;
+	ImageSubresourceRange   rango;
+	vk::ImageLayout         layout = vk::ImageLayout::eUndefined;
+	vk::AccessFlags2        acceso;
+	vk::ImageView           vista = nullptr;
+	uint64_t                meta  = 0;
+	uint32_t                capa  = 0;
+};
+struct Receta {
+	uint64_t                       clave = 0, forma = 0;
+	const PipelineCache::Pipeline* pipe  = nullptr;
+	vk::Pipeline                   vk_pipe;
+	vk::PipelineLayout             layout;
+	ResolvedDynamicState           dyn;
+	bool                           feedback_on = false;
+	vk::ImageAspectFlags           feedback;
+	RenderState                    rendering;
+	std::vector<Adjunto>           adj;
+	uint32_t                       n = 0;
+	EtapaR                         e[2];
+	bool                           fetch_embedded = false;
+	int32_t                        vofs = -1, iofs = -1; // (indice de user data del VS)
+	uint32_t                       inst = 1, geoff = 0;
+	uint64_t                       align = 256, max_range = 0;
+	vk::Buffer                     null_buf;
+	// (solo el hilo de render) estados previos con los que se aprendio
+	uint64_t pre[4] {};
+	uint32_t pre_n = 0, pre_cur = 0;
+	void     NotaPre(uint64_t h) {
+		for (uint32_t i = 0; i < pre_n; ++i)
+			if (pre[i] == h) return;
+		if (pre_n < 4) pre[pre_n++] = h;
+		else pre[pre_cur++ % 4] = h;
+	}
+};
+
+// Lo que el grabador deja para ANTES / VERIFICAR (Pase::datos).
+struct Datos {
+	RnEnvio::Lista* lista   = nullptr;
+	bool            enviada = false;
+	std::vector<std::pair<const PipelineCache::Pipeline*, vk::Pipeline>> pipes;
+	struct Buf {
+		uint64_t   addr = 0, size = 0;
+		vk::Buffer h;
+		uint64_t   off = 0;
+		bool       operator<(const Buf& o) const { return addr != o.addr ? addr < o.addr : size < o.size; }
+		bool       operator==(const Buf& o) const { return addr == o.addr && size == o.size; }
+	};
+	std::vector<Buf> bufs;
+	struct Img {
+		ImageId               id;
+		const TextureBinding* tb = nullptr;
+	};
+	std::vector<Img>                   imgs;
+	std::deque<TextureBinding>         tb_propias;
+	std::vector<const Adjunto*>        adj;
+	std::vector<Receta*>               recetas;
+	std::vector<std::array<uint64_t, 9>> huellas; // (=3)
+	std::vector<uint8_t>               huella_ok;
+	uint32_t                           draws = 0;
+};
+
+// ---- tablas (un escritor: el hilo de render) ----
+inline RnEscena::Tabla g_estr(14);
+inline RnEscena::Tabla g_rec(16);
+struct Retiro {
+	uint64_t fot;
+	void (*fn)(const void*);
+	const void* p;
+};
+inline std::vector<Retiro> g_retiro; // (hilo de render)
+inline void Retirar(const void* p, void (*fn)(const void*)) {
+	if (p != nullptr) g_retiro.push_back({RnEscena::g_fot.load(std::memory_order_relaxed), fn, p});
+}
+inline void BorrarEstructura(const void* p) { delete static_cast<const Estructura*>(p); }
+inline void BorrarGrupo(const void* p) { delete static_cast<const Grupo*>(p); }
+inline void BorrarReceta(const void* p) { delete static_cast<const Receta*>(p); }
+
+// (cualquier hilo) libera los datos de un pase: la lista sin enviar se descarta.
+inline void LiberarDatos(void* p) {
+	auto* d = static_cast<Datos*>(p);
+	if (d == nullptr) return;
+	if (d->lista != nullptr && !d->enviada) RnEnvio::Descartar(d->lista);
+	delete d;
+}
+
+// ---- traza ----
+[[nodiscard]] inline uint64_t Par(uint32_t lo, uint32_t hi) { return (uint64_t {hi} << 32u | lo) & Mask48; }
+// La direccion de una lectura con la base nueva (ReadAddress: base alineada a 4 + desplazamiento que no depende de ella).
+[[nodiscard]] inline uint64_t Reubicar(uint64_t addr, uint64_t base_vieja, uint64_t base_nueva) {
+	return ((base_nueva & ~uint64_t {3}) + (addr - (base_vieja & ~uint64_t {3}))) & Mask48;
+}
+[[nodiscard]] inline bool Lee4(uint64_t addr, uint32_t* v) { return RenderNativo::Lee(addr, v, 4); }
+
+// Repite la traza de la etapa con el user data `ud` (e.ud.size() palabras). `vals`: los valores nuevos de las
+// estructurales. `flat` (opcional, e.flat_words): las palabras de datos (las demas no se tocan). false: una lectura no se
+// pudo hacer o una fija cambio de valor (otra variante / otro objeto).
+inline bool Retrazar(const EtapaE& e, const uint32_t* ud, uint32_t* vals, uint32_t* flat) {
+	const auto base_de = [&](const Trace::Base& b, uint64_t* vieja, uint64_t* nueva) {
+		if (b.root != Trace::NoRoot) {
+			const uint32_t k = b.root;
+			if (k + 1u >= e.ud.size()) return false;
+			*vieja = Par(e.ud[k], e.ud[k + 1u]);
+			*nueva = Par(ud[k], ud[k + 1u]);
+			return true;
+		}
+		if (b.low != Trace::NoBase && b.high != Trace::NoBase && b.low < e.lect.size() && b.high < e.lect.size()) {
+			*vieja = Par(e.lect[b.low].value, e.lect[b.high].value);
+			*nueva = Par(vals[b.low], vals[b.high]);
+			return true;
+		}
+		*vieja = *nueva = 0; // (sin base: direccion fija; las lecturas que la deciden son fijas)
+		return true;
+	};
+	for (size_t j = 0; j < e.lect.size(); ++j) {
+		const auto& r = e.lect[j];
+		uint64_t    vieja = 0, nueva = 0;
+		if (!base_de(r.base, &vieja, &nueva)) return false;
+		const uint64_t a = vieja == nueva ? r.address : Reubicar(r.address, vieja, nueva);
+		if (!Lee4(a, &vals[j])) return false;
+		if (e.fija[j] != 0 && vals[j] != r.value) return false;
+	}
+	if (flat != nullptr)
+		for (size_t i = 0; i < e.datos.size(); ++i) {
+			uint64_t vieja = 0, nueva = 0;
+			if (!base_de(e.datos_base[i], &vieja, &nueva)) return false;
+			const uint64_t a = vieja == nueva ? e.datos[i].second : Reubicar(e.datos[i].second, vieja, nueva);
+			if (e.datos[i].first >= e.flat_words || !Lee4(a, &flat[e.datos[i].first])) return false;
+		}
+	return true;
+}
+
+// La clave completa (la misma en los dos hilos). `exento`: user data del VS que el CP escribe (START_INST_LOC).
+[[nodiscard]] inline uint64_t Clave(uint64_t clave_estado, const Estructura& s, const uint32_t* const* vals,
+                                    const uint32_t* const* ud, int32_t exento) {
+	uint64_t k = Mezcla(clave_estado, s.forma);
+	for (uint32_t st = 0; st < s.n; ++st) {
+		const auto& e = s.e[st];
+		for (size_t j = 0; j < e.lect.size(); ++j)
+			if (e.mascara[j] != 0) k = Mezcla(k, (uint64_t {j} << 32u) | (vals[st][j] & e.mascara[j]));
+		uint32_t bits = e.ud_clave;
+		if (st == 0 && exento >= 0 && exento < 32) bits &= ~(1u << exento);
+		while (bits != 0) {
+			const uint32_t b = static_cast<uint32_t>(__builtin_ctz(bits));
+			bits &= bits - 1u;
+			if (b < e.ud.size()) k = Mezcla(k, (uint64_t {st} << 48u) | (uint64_t {b} << 40u) | ud[st][b]);
+		}
+	}
+	return k | 1u;
+}
+
+// El SGPR del VS que el CP escribe en un draw indirecto (START_INST_LOC), o -1.
+[[nodiscard]] inline int32_t Exento(const RnEscena::DrawJ& d) {
+	namespace P = Libs::Graphics::Pm4;
+	if (d.op != P::IT_DRAW_INDEX_INDIRECT || d.len < 4) return -1;
+	const uint32_t loc = d.pk[3] & 0xffffu;
+	const uint32_t id  = loc - P::SPI_SHADER_USER_DATA_GS_0;
+	return id < 32u ? static_cast<int32_t>(id) : -1;
+}
+
+// ---- huellas (=3) ----
+enum Grupo9 : uint32_t { GP, GV, GI, GA, GR, GT, GS, GB, GD, G9 };
+[[nodiscard]] inline uint64_t H(uint64_t h, uint64_t v) { return Mezcla(h, v); }
+template <typename T>
+[[nodiscard]] inline uint64_t Hv(T v) {
+	uint64_t r = 0;
+	static_assert(sizeof(T) <= 8);
+	std::memcpy(&r, &v, sizeof(T));
+	return r;
+}
+[[nodiscard]] inline uint64_t HuellaRT(const RenderState& r) {
+	uint64_t h = H(H(H(0x11, r.width), r.height), r.num_layers);
+	h          = H(h, r.num_color_attachments);
+	for (uint32_t i = 0; i < r.num_color_attachments; ++i)
+		h = H(H(h, Hv(static_cast<VkImageView>(r.color_attachments[i].image_view))), static_cast<uint64_t>(r.color_attachments[i].image_layout));
+	const auto& d = r.depth_stencil_attachment;
+	return H(H(H(h, Hv(static_cast<VkImageView>(d.image_view))), static_cast<uint64_t>(d.image_layout)),
+	         (d.has_depth ? 1u : 0u) | (d.has_stencil ? 2u : 0u));
+}
+inline void HuellaEtapa(uint64_t* g, const Program& program, std::span<const TextureBinding> imgs, std::span<const vk::Sampler> smps,
+                        std::span<const PreparedBindings::BufferSource> src, std::span<const uint32_t> flat,
+                        std::span<const uint32_t> sd) {
+	for (const auto& t: imgs) {
+		g[GT] = H(H(g[GT], Hv(static_cast<VkImageView>(t.image_view))), static_cast<uint64_t>(t.layout));
+		for (const auto v: t.mip_views) g[GT] = H(g[GT], Hv(static_cast<VkImageView>(v)));
+	}
+	for (const auto s: smps) g[GS] = H(g[GS], Hv(static_cast<VkSampler>(s)));
+	for (const auto& b: src) g[GB] = H(H(g[GB], b.address), b.size);
+	for (const auto w: flat) g[GD] = H(g[GD], w);
+	const auto&    l   = program.bindings;
+	const uint32_t mo0 = l.memory_offset_dword, mo1 = l.BufferWordDword(); // (desplazamientos: dependen del bufer elegido)
+	for (uint32_t i = 0; i < sd.size(); ++i)
+		if (i < mo0 || i >= mo1) g[GD] = H(g[GD], (uint64_t {i} << 32u) | sd[i]);
+}
+
+// ---- memo de buferes de ANTES (hilo de render) ----
+struct MemoBuf {
+	vk::Buffer h;
+	uint64_t   off = 0, epoca = ~0ull, fot = 0;
+};
+inline std::unordered_map<uint64_t, MemoBuf> g_memo;
+
+inline uint64_t g_rep_fot = 0;
+} // namespace RnEsc
+
+struct RenderExecutor::RnEscenaDraw {
+	const DrawCallInfo*           draw;
+	const DrawRenderState*        state;
+	const DrawEmitInfo*           emit;
+	const DrawIndexBufferSource*  index_source;
+	const PipelineCache::Pipeline* pipeline;
+	vk::Pipeline                  vk_pipe;
+	const RenderState*            rendering;
+	const GraphicsBindings*       bindings;
+	const PreparedVertexBuffers*  vertex;
+	const PreparedIndexBuffer*    index;
+	vk::Buffer                    args_buf;
+	uint64_t                      args_off = 0;
+	vk::ImageAspectFlags          feedback;
+	bool                          mesh = false, flip = false;
+};
+
+namespace {
+bool RnEscenaGrabarFn(void* ex, RnEscena::Pase& p) { return static_cast<RenderExecutor*>(ex)->RnEscenaGrabar(p); }
+void RnEscenaFotogramaFn(void* ex) { static_cast<RenderExecutor*>(ex)->RnEscenaFotograma(); }
+// Hash del estado heredado al llegar al tramo (lo que lo de delante dejo en los registros que el pase usa).
+uint64_t RnEscenaPrehash(const CommandBuffer& buffer) {
+	const auto& ctx = buffer.GetRegisters();
+	uint64_t    h   = RnEscena::Mezcla(0x9e11, ctx.GetDepthRenderTarget().z_write_base_addr);
+	h               = RnEscena::Mezcla(h, ctx.GetDepthRenderTarget().z_read_base_addr);
+	for (uint32_t i = 0; i < 8; ++i) h = RnEscena::Mezcla(h, ctx.GetRenderTarget(i).base.addr);
+	h = RnEscena::Mezcla(h, ctx.GetRenderTargetMask());
+	return RnEscena::Mezcla(h, ctx.GetShaderRegisters().m_cbShaderMask) | 1u;
+}
+} // namespace
+
+void RenderExecutor::RnEscenaIniciar() {
+	if (RnEscena::g_ex.load(std::memory_order_acquire) != nullptr || RnEscena::Modo() < 2) return;
+	if (CacheMt::Mode() == 0) {
+		static bool dicho = false;
+		if (!dicho) {
+			dicho = true;
+			std::printf("[escena-nativa] sin KYTY_CACHE_MT: no se graba nada (el hilo del juego necesita los aciertos *Mt)\n");
+			std::fflush(stdout);
+		}
+		return;
+	}
+	RnEscena::g_liberar_datos = RnEsc::LiberarDatos;
+	RnEscena::g_grabar        = RnEscenaGrabarFn;
+	RnEscena::g_fotograma     = RnEscenaFotogramaFn;
+	RnEscena::g_ex.store(this, std::memory_order_release);
+	std::printf("[escena-nativa] grabador listo (recetas en el hilo de render, listas en el hilo del juego)\n");
+	std::fflush(stdout);
+}
+
+void RenderExecutor::RnEscenaFotograma() {
+	const uint64_t fot = RnEscena::g_fot.fetch_add(1, std::memory_order_relaxed) + 1;
+	RnEscena::Suma(RnEscena::CFot);
+	RnEscena::BarrerTramos(fot);
+	if (RnEscena::t_fin != nullptr && RnEsc::g_rep_fot + 2 < fot) RnEscenaFin(); // (un tramo que nunca llego a su cierre)
+	auto& r = RnEsc::g_retiro;
+	size_t k = 0;
+	for (; k < r.size() && r[k].fot + 8 <= fot; ++k) r[k].fn(r[k].p);
+	if (k != 0) r.erase(r.begin(), r.begin() + static_cast<std::ptrdiff_t>(k));
+	if ((fot & 1023u) == 0) // (memo de buferes: fuera lo de hace mucho)
+		for (auto it = RnEsc::g_memo.begin(); it != RnEsc::g_memo.end();)
+			it = it->second.fot + 600 < fot ? RnEsc::g_memo.erase(it) : std::next(it);
+	RnEscena::Informe(RnEsc::g_rec.Tamano(), RnEsc::g_estr.Tamano());
+}
+
+void RenderExecutor::RnEscenaFin() {
+	if (RnEscena::t_saltar != nullptr) RnEscena::Liberar(RnEscena::t_saltar);
+	if (RnEscena::t_pase != nullptr) RnEscena::Liberar(RnEscena::t_pase);
+	RnEscena::t_saltar  = nullptr;
+	RnEscena::t_pase    = nullptr;
+	RnEscena::t_paquete = nullptr;
+	RnEscena::t_fin     = nullptr;
+}
+
+// ======================================================================================================================
+// (3) ANTES
+// ======================================================================================================================
+bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p) {
+	using namespace RnEsc;
+	RnEscenaFin();
+	RnEsc::g_rep_fot = RnEscena::g_fot.load(std::memory_order_relaxed);
+	auto*      d       = static_cast<Datos*>(p->datos);
+	// Aprender traduce el tramo por el camino normal (sin los caminos de tabla / XPR nativo, que no publican recetas):
+	// mas lento que hoy. Solo si sirve, y tras 16 fallos seguidos solo 1 de cada 16 pases.
+	static uint32_t seguidos = 0;
+	const auto      aprender = [&] {
+		if (d != nullptr && d->lista != nullptr && !d->enviada) {
+			RnEnvio::Descartar(d->lista);
+			d->lista = nullptr;
+		}
+		++seguidos;
+		if (!p->verificar && (!p->aprender || (seguidos > 16 && seguidos % 16 != 0))) {
+			RnEscena::Liberar(p); // (el tramo se traduce como siempre)
+			return false;
+		}
+		RnEscena::Suma(RnEscena::CAprender);
+		RnEscena::t_pase    = p;
+		RnEscena::t_fin     = p->fin;
+		RnEscena::t_prehash = RnEscenaPrehash(buffer);
+		return false;
+	};
+	if (p->verificar) {
+		RnEscena::Suma(RnEscena::CVerificados);
+		return aprender();
+	}
+	if (d == nullptr || d->lista == nullptr) return aprender();
+	const uint64_t t0    = RnEnvio::AhoraNs();
+	const auto     fallo = [&](RnEscena::Cuenta c) {
+		RnEscena::Suma(c);
+		RnEscena::Suma(RnEscena::CNsAntes, RnEnvio::AhoraNs() - t0);
+		return aprender();
+	};
+	if (buffer.IsInvalid() || Spec::Current() != nullptr || FrameCapture::Active() ||
+	    SkipShader::g_any.load(std::memory_order_relaxed))
+		return fallo(RnEscena::CAEnviar);
+	// estado previo
+	const uint64_t pre = RnEscenaPrehash(buffer);
+	for (const auto* r: d->recetas) {
+		bool ok = false;
+		for (uint32_t i = 0; i < r->pre_n; ++i) ok = ok || r->pre[i] == pre;
+		if (!ok) return fallo(RnEscena::CAPrehash);
+	}
+	// pipelines vivos (los mismos que se grabaron)
+	for (const auto& [pipe, vk_pipe]: d->pipes)
+		if (BindPipelineHandle(*pipe) != vk_pipe) return fallo(RnEscena::CAPipeline);
+	m_context.GetCommandScheduler().PopPendingOperations();
+	Envio1::NoteDispatch();
+	std::optional<Envio1::Scope> envio1_lock(std::in_place, Envio1::Lock);
+	RenderLockGuard              lock(m_context.GetMutex());
+	envio1_lock.reset();
+	auto& cache   = m_context.GetTextureCache();
+	auto& buffers = m_context.GetBufferCache();
+	// buferes: el contenido de la CPU subido (ObtainBuffer) y el mismo VkBuffer que se grabo; memo entre fotogramas
+	const uint64_t fot   = RnEscena::g_fot.load(std::memory_order_relaxed);
+	const uint64_t epoca = buffers.UnregisterEpoch();
+	for (const auto& b: d->bufs) {
+		const uint64_t k  = Mezcla(b.addr, b.size);
+		auto&          m  = g_memo[k];
+		const bool     ok = m.h == b.h && m.off == b.off && m.epoca == epoca && !buffers.IsRegionCpuDirty(b.addr, b.size);
+		if (!ok) {
+			const auto got = buffers.ObtainBuffer(b.addr, b.size, false);
+			if (got.first == nullptr || got.first->Handle() != b.h || got.second != b.off) {
+				m.epoca = ~0ull;
+				return fallo(RnEscena::CABufer);
+			}
+			m.h = b.h, m.off = b.off, m.epoca = buffers.UnregisterEpoch();
+		}
+		m.fot = fot;
+	}
+	if (buffers.UnregisterEpoch() != epoca) return fallo(RnEscena::CABufer); // (ObtainBuffer junto buferes: otros VkBuffer)
+	// (sin DsNatLock: FindTexture / IsMetaCleared / MarkGpuWritten toman m_lock; el hilo de render con RenderLockGuard)
+	// RT: vivos, con la vista grabada, sin clear de metadatos pendiente ni subida
+	for (const auto* a: d->adj) {
+		auto* im = cache.TryGetImage(a->id);
+		if (im == nullptr || im->backing.image == nullptr || !im->registered || im->binding.needs_rebind ||
+		    std::ranges::find(im->views, a->vista, &CachedImageView::view) == im->views.end() || TextureCache::RefreshPending(*im, a->desc))
+			return fallo(RnEscena::CART);
+		if (im->info.metadata.kind != ImageMetadataKind::None && cache.IsMetaCleared(im->info.metadata.range.address, a->capa))
+			return fallo(RnEscena::CART);
+	}
+	// texturas: vivas, con su vista; con subida pendiente, FindTexture (la misma vista o fuera)
+	for (const auto& t: d->imgs) {
+		auto* im = cache.TryGetImage(t.id);
+		if (im == nullptr || im->backing.image == nullptr || im->binding.needs_rebind) return fallo(RnEscena::CAImagen);
+		if (TextureCache::RefreshPending(*im, t.tb->desc)) {
+			if (cache.FindTexture(t.id, t.tb->desc) != t.tb->image_view) return fallo(RnEscena::CAImagen);
+		} else if (std::ranges::find(im->views, t.tb->image_view, &CachedImageView::view) == im->views.end()) {
+			return fallo(RnEscena::CAImagen);
+		}
+	}
+	// todo vale: transiciones en el primario, barrera global y la lista en su sitio
+	buffer.EndRendering();
+	const vk::CommandBuffer cmd = buffer.Handle();
+	for (const auto* a: d->adj) {
+		auto& im = cache.GetImage(a->id);
+		im.Transit(a->layout, a->acceso, a->rango, cmd);
+		cache.MarkGpuWritten(a->id);
+	}
+	for (const auto& t: d->imgs) {
+		auto&       im = cache.GetImage(t.id);
+		const auto& v  = t.tb->desc.view_info;
+		im.Transit(t.tb->layout, vk::AccessFlagBits2::eShaderRead,
+		           ImageSubresourceRange {v.base_level, v.level_count, v.base_layer, v.layer_count}, cmd);
+	}
+	vk::MemoryBarrier2 mb {};
+	mb.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	mb.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+	mb.dstStageMask  = vk::PipelineStageFlagBits2::eDrawIndirect | vk::PipelineStageFlagBits2::eIndexInput |
+	                  vk::PipelineStageFlagBits2::eVertexShader | vk::PipelineStageFlagBits2::eFragmentShader;
+	mb.dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eIndexRead |
+	                   vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eUniformRead;
+	vk::DependencyInfo dep {};
+	dep.memoryBarrierCount = 1;
+	dep.pMemoryBarriers    = &mb;
+	cmd.pipelineBarrier2(dep);
+	const uint64_t t1 = RnEnvio::AhoraNs();
+	RnEscena::Suma(RnEscena::CNsAntes, t1 - t0);
+	if (!RnEnvio::Enviar(d->lista)) { // (la lista no lleva esperas: no pasa)
+		RnEscena::Suma(RnEscena::CAEnviar);
+	}
+	d->enviada = true;
+	d->lista   = nullptr;
+	RnEscena::Suma(RnEscena::CNsEnviar, RnEnvio::AhoraNs() - t1);
+	RnEscena::Suma(RnEscena::CSustituidos);
+	RnEscena::Suma(RnEscena::CDNativos, d->draws);
+	RnEscena::t_saltar = p;
+	RnEscena::t_fin    = p->fin;
+	seguidos           = 0;
+	return true;
+}
+
+// ======================================================================================================================
+// (2a) APRENDER (y VERIFICAR) desde ExecutePreparedDraw
+// ======================================================================================================================
+void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw& x) {
+	using namespace RnEsc;
+	RnEscena::Pase* p      = RnEscena::t_pase;
+	const uint32_t* paq    = RnEscena::t_paquete;
+	RnEscena::t_paquete    = nullptr; // (una nota por paquete)
+	uint64_t clave_estado  = 0;
+	int32_t  idx           = -1;
+	if (p == nullptr || paq == nullptr) return;
+	if (!RnEscena::LeerNota(paq, p->seq, &clave_estado, &idx) || idx < 0 || static_cast<size_t>(idx) >= p->draws.size()) {
+		RnEscena::Suma(RnEscena::CPSinNota);
+		return;
+	}
+	const RnEscena::DrawJ& dj    = p->draws[static_cast<size_t>(idx)];
+	const auto&            st    = *x.state;
+	const auto&            bnd   = *x.bindings;
+	const uint32_t         n     = bnd.pixel.has_value() ? 2u : 1u;
+	const PreparedBindings* pb[2] {&bnd.vertex, bnd.pixel.has_value() ? &*bnd.pixel : nullptr};
+	// ---- =3: lo que hizo el emulador contra lo que grabo el hilo del juego ----
+	if (p->verificar && p->datos != nullptr) {
+		auto* d = static_cast<Datos*>(p->datos);
+		if (static_cast<size_t>(idx) < d->huellas.size() && d->huella_ok[static_cast<size_t>(idx)] != 0) {
+			uint64_t g[G9] {};
+			g[GP] = Hv(static_cast<VkPipeline>(x.vk_pipe));
+			g[GV] = H(0x5, x.vertex->count);
+			for (uint32_t i = 0; i < x.vertex->count; ++i)
+				g[GV] = H(H(g[GV], Hv(static_cast<VkBuffer>(x.vertex->buffers[i]))), x.vertex->offsets[i]);
+			const bool ind = x.emit->gpu_args != 0;
+			g[GI] = H(H(H(0x7, Hv(static_cast<VkBuffer>(x.index->buffer))), x.index->offset), static_cast<uint64_t>(x.index->type));
+			if (!ind)
+				g[GI] = H(H(H(H(g[GI], x.draw->index_count), x.draw->instance_count), static_cast<uint32_t>(x.emit->vertex_offset)),
+				          x.emit->first_instance);
+			g[GA] = ind ? H(H(H(0x9, Hv(static_cast<VkBuffer>(x.args_buf))), x.args_off), x.emit->gpu_args_count) : 0x9;
+			g[GR] = HuellaRT(*x.rendering);
+			for (uint32_t s = 0; s < n; ++s) {
+				const auto& prog = *pb[s]->runtime->program;
+				HuellaEtapa(g, prog, pb[s]->images, pb[s]->samplers, pb[s]->buffer_sources, pb[s]->runtime->resources.flattened_srt,
+				            pb[s]->shader_data);
+			}
+			const auto& j = d->huellas[static_cast<size_t>(idx)];
+			RnEscena::Suma(RnEscena::CVDraws);
+			bool igual = true;
+			for (uint32_t k = 0; k < G9; ++k)
+				if (g[k] != j[k]) {
+					igual = false;
+					RnEscena::Suma(static_cast<RnEscena::Cuenta>(RnEscena::CVP + k));
+				}
+			if (igual) RnEscena::Suma(RnEscena::CVIguales);
+			d->huella_ok[static_cast<size_t>(idx)] = 0;
+		} else {
+			RnEscena::Suma(RnEscena::CVPerdidos);
+		}
+	}
+	// ---- lo que una receta no puede llevar ----
+	const auto no_valida = [&] {
+		RnEscena::Suma(RnEscena::CPNoValida);
+	};
+	namespace P4 = Libs::Graphics::Pm4;
+	if (x.mesh || x.flip || !x.emit->direct_run.empty() || x.index_source->host_data != nullptr || x.vertex->count != 0 ||
+	    st.vs_input_info.buffers_num != 0 || !x.emit->indexed ||
+	    (dj.op != P4::IT_DRAW_INDEX_OFFSET_2 && dj.op != P4::IT_DRAW_INDEX_2 && dj.op != P4::IT_DRAW_INDEX_INDIRECT) ||
+	    (dj.op == P4::IT_DRAW_INDEX_INDIRECT) != (x.emit->gpu_args != 0) || (x.emit->gpu_args != 0 && x.emit->gpu_args_count != 1))
+		return no_valida();
+	const auto& rs = *x.rendering;
+	for (uint32_t i = 0; i < rs.num_color_attachments; ++i)
+		if (rs.color_attachments[i].is_clear) return no_valida();
+	if (rs.depth_stencil_attachment.depth_clear || rs.depth_stencil_attachment.stencil_clear ||
+	    rs.depth_stencil_attachment.image_layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT)
+		return no_valida();
+	for (uint32_t s = 0; s < n; ++s) {
+		const auto& b    = *pb[s];
+		const auto& prog = *b.runtime->program;
+		if (b.gds.buffer != nullptr || prog.bindings.table_block_dwords != 0 ||
+		    b.runtime->resources.uniform_fill.kind != ShaderRecompiler::IR::UniformFillKind::None)
+			return no_valida();
+		for (const auto& r: prog.info.buffers)
+			if (r.written || r.atomic) return no_valida();
+		for (const auto& t: b.images) {
+			if (!t.image_id || t.layout == vk::ImageLayout::eUndefined || t.desc.type == TextureCache::BindingType::Storage)
+				return no_valida();
+			if (st.depth_info.image_id && t.image_id == st.depth_info.image_id) return no_valida();
+			for (uint32_t i = 0; i < st.color_count; ++i)
+				if (t.image_id == st.color_info[i].image_id) return no_valida();
+		}
+	}
+	// ---- user data de cada etapa como lo tiene el hilo del juego ----
+	const int32_t   exento = Exento(dj);
+	const uint32_t* ud[2] {pb[0]->runtime->resources.user_data.data(), n == 2 ? pb[1]->runtime->resources.user_data.data() : nullptr};
+	thread_local std::vector<uint32_t> vals_t[2];
+	// ---- una estructura ya conocida da la clave completa sin trazar ----
+	const Estructura* es = nullptr;
+	uint64_t          clave = 0;
+	if (const auto* g = static_cast<const Grupo*>(g_estr.Buscar(clave_estado)); g != nullptr) {
+		for (uint32_t i = 0; i < g->n && es == nullptr; ++i) {
+			const Estructura* c = g->e[i];
+			if (c->n != n) continue;
+			bool ok = true;
+			for (uint32_t s = 0; s < n && ok; ++s) {
+				ok = c->e[s].program == pb[s]->runtime->program && c->e[s].ud.size() == pb[s]->runtime->resources.user_data.size();
+				if (ok) {
+					vals_t[s].resize(c->e[s].lect.size());
+					ok = Retrazar(c->e[s], ud[s], vals_t[s].data(), nullptr);
+				}
+			}
+			if (ok) es = c;
+		}
+	}
+	if (es != nullptr) {
+		const uint32_t* v[2] {vals_t[0].data(), vals_t[1].data()};
+		clave = Clave(clave_estado, *es, v, ud, exento);
+		if (auto* r = const_cast<Receta*>(static_cast<const Receta*>(g_rec.Buscar(clave))); r != nullptr && r->forma == es->forma) {
+			RnEscena::Suma(RnEscena::CPYaEstaba);
+			r->NotaPre(RnEscena::t_prehash);
+			return;
+		}
+	}
+	// ---- estructura nueva: la traza de verdad ----
+	std::unique_ptr<Estructura> nueva;
+	if (es == nullptr) {
+		nueva    = std::make_unique<Estructura>();
+		nueva->n = n;
+		uint64_t forma = 0x3c5;
+		auto&    pipes = m_context.GetPipelineCache();
+		const auto& sh  = buffer.GetShaders();
+		const auto& ctx = buffer.GetRegisters();
+		uint64_t    base[2] {};
+		{
+			ShaderVertexInputInfo vi;
+			ResetNativeVertexInput(vi);
+			base[0] = PrepareProgram(sh.GetVs(), ctx, buffer.GetUserConfig(), vi).Base();
+			if (n == 2) {
+				std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX> mapping {};
+				for (uint32_t i = 0; i < st.color_count; i++) mapping[st.color_info[i].target_slot] = st.color_info[i].export_mapping;
+				ShaderPixelInputInfo pi;
+				ResetNativeStageInput(pi);
+				base[1] = PrepareProgram(sh.GetPs(), ctx.GetShaderRegisters(), mapping, pi).Base();
+			}
+		}
+		for (uint32_t s = 0; s < n; ++s) {
+			auto&       e    = nueva->e[s];
+			const auto& prog = *pb[s]->runtime->program;
+			const auto& res  = pb[s]->runtime->resources;
+			Trace       tr;
+			if (!pipes.TraceStage(prog, res.user_data, base[s], tr) || tr.unrooted || tr.flat_words != res.flattened_srt.size() ||
+			    tr.data_bases.size() != tr.data.size()) {
+				RnEscena::Suma(RnEscena::CPTraza);
+				return;
+			}
+			e.program    = &prog;
+			e.lect       = tr.structural;
+			e.datos      = tr.data;
+			e.datos_base = tr.data_bases;
+			e.feeds      = tr.feeds;
+			e.flat_feeds = tr.flat_feeds;
+			e.ud         = res.user_data;
+			e.flat_words = static_cast<uint32_t>(tr.flat_words);
+			if (e.ud.size() > 32) {
+				RnEscena::Suma(RnEscena::CPTraza);
+				return;
+			}
+			// mascaras: lo que no es puntero cuenta; de un V#/T# sin los bits de direccion (se resuelven de nuevo)
+			const size_t nl = e.lect.size();
+			e.mascara.assign(nl, 0);
+			e.fija.assign(nl, 0);
+			std::vector<uint32_t> desc_keep(nl, 0);
+			std::vector<uint8_t>  con_feed(nl, 0);
+			for (const auto& f: e.feeds) {
+				if (f.read >= nl) continue;
+				uint32_t keep = ~0u;
+				if (f.kind == Trace::Kind::Buffer && f.dword == 0) keep = 0;
+				if (f.kind == Trace::Kind::Buffer && f.dword == 1) keep = 0xffff0000u;
+				if (f.kind == Trace::Kind::Image && f.dword == 0) keep = 0;
+				if (f.kind == Trace::Kind::Image && f.dword == 1) keep = ~0xffu;
+				desc_keep[f.read] |= keep;
+				con_feed[f.read] = 1;
+			}
+			for (size_t j = 0; j < nl; ++j) {
+				const uint8_t u = e.lect[j].use;
+				if ((u & (Trace::Address | Trace::Computed | Trace::Predicate)) != 0 ||
+				    ((u & Trace::Descriptor) != 0 && con_feed[j] == 0)) {
+					e.fija[j]    = 1;
+					e.mascara[j] = ~0u;
+				} else if ((u & Trace::Descriptor) != 0) {
+					e.mascara[j] = desc_keep[j];
+				} else if ((u & Trace::Pointer) == 0) {
+					e.fija[j]    = 1; // (solo al SRT: limpio o sin uso conocido)
+					e.mascara[j] = ~0u;
+				}
+				// (lecturas en el SRT aplanado que no son datos: su valor va al SRT; si no son fijas, se copian de vals)
+				forma = Mezcla(forma, (uint64_t {u} << 48u) ^ (uint64_t {e.lect[j].base.root} << 40u) ^ e.lect[j].base.low ^
+				                          (uint64_t {e.lect[j].base.high} << 20u) ^ (e.lect[j].clean ? 1ull << 63u : 0u));
+			}
+			// user data: lo que la SRT lee sin ser puntero va a la clave; lo que hace falta del draw
+			const auto     use  = pipes.UserDataUse(prog);
+			const uint32_t len  = static_cast<uint32_t>(e.ud.size());
+			const uint32_t todo = len >= 32 ? ~0u : (1u << len) - 1u;
+			uint32_t       ptr  = use.pointers | (use.pointers << 1u);
+			e.ud_clave          = use.read & ~ptr & todo;
+			uint32_t sd         = 0;
+			for (const auto reg: prog.bindings.user_data_registers)
+				if (reg >= prog.user_data_base && reg - prog.user_data_base < 32) sd |= 1u << (reg - prog.user_data_base);
+			for (const int32_t reg: {prog.info.vertex_offset_sgpr, prog.info.instance_offset_sgpr})
+				if (reg >= static_cast<int32_t>(prog.user_data_base) && reg - static_cast<int32_t>(prog.user_data_base) < 32)
+					sd |= 1u << (reg - static_cast<int32_t>(prog.user_data_base));
+			e.ud_necesita = (use.read | ptr | sd) & todo;
+			forma         = Mezcla(Mezcla(Mezcla(forma, reinterpret_cast<uint64_t>(&prog)), e.datos.size()), len);
+			for (const auto& f: e.feeds) forma = Mezcla(forma, (uint64_t {f.read} << 32u) ^ (uint64_t(f.kind) << 24u) ^ (f.index << 8u) ^ f.dword);
+			for (const auto& ff: e.flat_feeds) forma = Mezcla(forma, (uint64_t {ff.first} << 32u) | ff.second);
+			vals_t[s].resize(nl);
+			for (size_t j = 0; j < nl; ++j) vals_t[s][j] = e.lect[j].value;
+		}
+		nueva->forma = forma | 1u;
+		es           = nueva.get();
+		const uint32_t* v[2] {vals_t[0].data(), vals_t[1].data()};
+		clave = Clave(clave_estado, *es, v, ud, exento);
+	}
+	// ---- la receta ----
+	auto r       = std::make_unique<Receta>();
+	r->clave     = clave;
+	r->forma     = es->forma;
+	r->pipe      = x.pipeline;
+	r->vk_pipe   = x.vk_pipe;
+	r->layout    = x.pipeline->pipeline_layout;
+	r->dyn       = ResolveGraphicsDynamicParams(buffer, UsesIndexedViewports(st.vs_input_info), st.color_info, st.color_count, st.depth_info);
+	r->feedback_on = m_context.GetGraphics().attachment_feedback_loop_enabled;
+	r->feedback  = x.feedback;
+	r->rendering = rs;
+	r->n         = n;
+	auto& cache  = m_context.GetTextureCache();
+	for (uint32_t i = 0; i < st.color_count; ++i) {
+		const auto& c  = st.color_info[i];
+		auto*       im = cache.TryGetImage(c.image_id);
+		if (im == nullptr) return no_valida();
+		const auto& v = c.desc.view_info;
+		Adjunto     a;
+		a.id     = c.image_id;
+		a.desc   = c.desc;
+		a.rango  = ImageSubresourceRange {v.base_level, v.level_count, v.base_layer, v.layer_count};
+		a.layout = rs.color_attachments[i].image_layout;
+		a.acceso = im->binding.attachment_access;
+		a.vista  = rs.color_attachments[i].image_view;
+		a.capa   = v.base_layer;
+		r->adj.push_back(a);
+	}
+	if (st.depth_info.image_id) {
+		auto* im = cache.TryGetImage(st.depth_info.image_id);
+		if (im == nullptr) return no_valida();
+		const auto& v = st.depth_info.desc.view_info;
+		Adjunto     a;
+		a.id     = st.depth_info.image_id;
+		a.desc   = st.depth_info.desc;
+		a.rango  = ImageSubresourceRange {v.base_level, v.level_count, v.base_layer, v.layer_count};
+		a.layout = rs.depth_stencil_attachment.image_layout;
+		a.acceso = im->binding.attachment_access;
+		a.vista  = rs.depth_stencil_attachment.image_view;
+		a.capa   = v.base_layer;
+		r->adj.push_back(a);
+	}
+	const auto& vs   = st.vs_input_info;
+	r->fetch_embedded = vs.fetch_embedded;
+	{
+		const auto& prog = *vs.stage.program;
+		const auto  ub   = static_cast<int32_t>(prog.user_data_base);
+		if (prog.info.vertex_offset_sgpr >= ub) r->vofs = prog.info.vertex_offset_sgpr - ub;
+		if (prog.info.instance_offset_sgpr >= ub) r->iofs = prog.info.instance_offset_sgpr - ub;
+	}
+	r->inst      = x.draw->instance_count;
+	r->geoff     = buffer.GetUserConfig().GetIndexOffset();
+	r->align     = m_context.GetGraphics().StorageMinAlignment();
+	r->max_range = m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+	r->null_buf  = m_context.GetBufferCache().GetBuffer(NULL_BUFFER_ID).Handle();
+	for (uint32_t s = 0; s < n; ++s) {
+		auto&       e    = r->e[s];
+		const auto& b    = *pb[s];
+		const auto& res  = b.runtime->resources;
+		const auto& prog = *b.runtime->program;
+		e.program        = &prog;
+		e.buf_v          = res.buffers;
+		e.img_v          = res.images;
+		e.smp_v          = res.samplers;
+		e.buf_src        = b.buffer_sources;
+		e.buf_view       = b.buffers;
+		e.img            = b.images;
+		e.smp            = b.samplers;
+		e.shader_data    = b.shader_data;
+		e.flat           = res.flattened_srt;
+		e.flat_bind      = ShaderRecompiler::IR::FindBinding(prog.bindings, BKind::FlattenedSrt) != nullptr;
+		e.sd_bind        = ShaderRecompiler::IR::FindBinding(prog.bindings, BKind::ShaderData) != nullptr;
+		if (e.buf_src.size() != prog.info.buffers.size() || e.buf_view.size() != prog.info.buffers.size()) return no_valida();
+		e.buf_ajuste.resize(prog.info.buffers.size());
+		for (uint32_t i = 0; i < prog.info.buffers.size(); ++i) {
+			const uint32_t dw = prog.bindings.memory_offset_dword + i / 4u;
+			e.buf_ajuste[i]   = dw < e.shader_data.size() ? (e.shader_data[dw] >> ((i % 4u) * 8u)) & 0xffu : 0u;
+		}
+	}
+	r->NotaPre(RnEscena::t_prehash);
+	// ---- publicar (estructura y receta) ----
+	if (nueva != nullptr) {
+		const auto* viejo = static_cast<const Grupo*>(g_estr.Buscar(clave_estado));
+		auto        g     = std::make_unique<Grupo>();
+		if (viejo != nullptr) *g = *viejo;
+		const Estructura* fuera = nullptr;
+		if (g->n == 4) {
+			fuera = g->e[0];
+			std::memmove(&g->e[0], &g->e[1], 3 * sizeof(g->e[0]));
+			g->n = 3;
+		}
+		g->e[g->n++] = nueva.get();
+		bool        lleno = false;
+		const void* prev  = g_estr.Poner(clave_estado, g.get(), &lleno);
+		if (lleno) {
+			RnEscena::Suma(RnEscena::CPLlena);
+			return;
+		}
+		(void)nueva.release();
+		(void)g.release();
+		Retirar(prev, BorrarGrupo);
+		Retirar(fuera, BorrarEstructura);
+		RnEscena::Suma(RnEscena::CPEstructuras);
+	}
+	bool        lleno = false;
+	const void* prev  = g_rec.Poner(clave, r.get(), &lleno);
+	if (lleno) {
+		RnEscena::Suma(RnEscena::CPLlena);
+		return;
+	}
+	(void)r.release();
+	if (prev != nullptr) RnEscena::Suma(RnEscena::CPReemplazos);
+	Retirar(prev, BorrarReceta);
+	RnEscena::Suma(RnEscena::CPRecetas);
+}
+
+// ======================================================================================================================
+// (2b) GRABAR en el hilo del juego
+// ======================================================================================================================
+namespace RnEsc {
+// Los pools de descriptores del hilo: se reciclan cuando la GPU acabo las listas que los usaron (AlReciclar).
+// (Uno por hilo, en el monton y sin liberar: los avisos de reciclado pueden llegar despues de que el hilo acabe, y sus
+// pools no se destruyen mientras la GPU pueda usarlos.)
+struct Hilo {
+	std::unique_ptr<DescriptorSetBuilderMt> builder;
+	std::atomic<uint64_t>                   hecha {0};
+	uint64_t                                gen = 0;
+};
+inline thread_local Hilo* t_hilo = nullptr;
+struct Aviso {
+	Hilo*    h;
+	uint64_t gen;
+};
+inline void Reciclada(void* p) {
+	auto*    a    = static_cast<Aviso*>(p);
+	uint64_t prev = a->h->hecha.load(std::memory_order_relaxed);
+	while (a->gen > prev && !a->h->hecha.compare_exchange_weak(prev, a->gen, std::memory_order_relaxed)) {}
+	delete a;
+}
+} // namespace RnEsc
+
+bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
+	using namespace RnEsc;
+	namespace P4 = Libs::Graphics::Pm4;
+	if (CacheMt::Mode() == 0) return false;
+	auto& D  = RnEnvio::Vk();
+	auto  dt = std::make_unique<Datos>();
+	if (t_hilo == nullptr) t_hilo = new Hilo;
+	auto& h = *t_hilo;
+	if (h.builder == nullptr) h.builder = std::make_unique<DescriptorSetBuilderMt>(m_context);
+	h.builder->Recycle(h.hecha.load(std::memory_order_relaxed));
+	const uint64_t gen = ++h.gen;
+	RnEnvio::Lista* l  = RnEnvio::Abrir("GBuffer (escena nativa)");
+	if (l == nullptr) {
+		RnEscena::Suma(RnEscena::CJSinLista);
+		return false;
+	}
+	dt->lista = l;
+	RnEnvio::AlReciclar(l, Reciclada, new Aviso {&h, gen});
+	const VkCommandBuffer vcb = RnEnvio::Comandos(l);
+	if (vcb == VK_NULL_HANDLE) {
+		RnEscena::Suma(RnEscena::CJSinLista);
+		RnEnvio::Descartar(l);
+		return false;
+	}
+	const vk::CommandBuffer cb(vcb);
+	const bool              verif = p.verificar;
+	if (verif) {
+		dt->huellas.assign(p.draws.size(), {});
+		dt->huella_ok.assign(p.draws.size(), 0);
+	}
+	auto& buffers = m_context.GetBufferCache();
+	// estado de la grabacion
+	const RenderState*    rend_actual = nullptr;
+	vk::Pipeline          pipe_actual;
+	ResolvedDynamicState  held {};
+	bool                  held_ok = false;
+	bool                  fb_set  = false;
+	vk::ImageAspectFlags  fb_actual;
+	thread_local std::vector<uint32_t>        vals[2], flat[2], udv[2];
+	thread_local ShaderStageRuntime           rt[2];
+	thread_local PreparedBindings             prep[2];
+	thread_local std::vector<DescValue>       bv, iv, sv;
+	const auto fallo = [&](RnEscena::Cuenta c) {
+		RnEscena::Suma(c);
+		// (lo que la traduccion del tramo ensena: estructuras, recetas, buferes/texturas/samplers que el hilo de render
+		// resuelve y publica; lo demas -forma del draw, user data heredado, indices- no cambia aprendiendo)
+		p.aprender = c == RnEscena::CJSinEstructura || c == RnEscena::CJSinReceta || c == RnEscena::CJTraza ||
+		             c == RnEscena::CJImagenes || c == RnEscena::CJDescriptores || c == RnEscena::CJBuferes;
+		RnEnvio::Descartar(l);
+		dt->lista = nullptr;
+		return false;
+	};
+	const auto nota_buf = [&](uint64_t a, uint64_t s, vk::Buffer hb, uint64_t off) { dt->bufs.push_back({a, s, hb, off}); };
+	for (size_t di = 0; di < p.draws.size(); ++di) {
+		const auto& d = p.draws[di];
+		// (lo que el emulador no dibuja: DrawIndex sale sin hacer nada con 0 indices o 0 instancias)
+		if ((d.op == P4::IT_DRAW_INDEX_OFFSET_2 && d.len >= 4 && d.pk[3] == 0) || (d.op == P4::IT_DRAW_INDEX_2 && d.len >= 5 && d.pk[4] == 0) ||
+		    (d.op != P4::IT_DRAW_INDEX_INDIRECT && d.ninst_set && d.ninst == 0)) {
+			if (verif) dt->huella_ok[di] = 0;
+			continue;
+		}
+		// ---- estructura + traza con el user data del draw ----
+		const auto* g = static_cast<const Grupo*>(g_estr.Buscar(d.clave));
+		if (g == nullptr) return fallo(RnEscena::CJSinEstructura);
+		const int32_t     exento = Exento(d);
+		const Estructura* es     = nullptr;
+		for (uint32_t gi = 0; gi < g->n && es == nullptr; ++gi) {
+			const Estructura* c  = g->e[gi];
+			bool              ok = true;
+			for (uint32_t s = 0; s < c->n && ok; ++s) {
+				const auto&     e   = c->e[s];
+				const uint32_t  set = s == 0 ? d.ud_gs_set : d.ud_ps_set;
+				const uint32_t* src = s == 0 ? d.ud_gs : d.ud_ps;
+				uint32_t        nec = e.ud_necesita;
+				if (s == 0 && exento >= 0) nec &= ~(1u << exento);
+				if ((nec & ~set) != 0) {
+					ok = false;
+					RnEscena::Suma(RnEscena::CJUserData);
+					break;
+				}
+				udv[s].resize(e.ud.size());
+				for (uint32_t k = 0; k < e.ud.size(); ++k) udv[s][k] = (set >> k & 1u) != 0 ? src[k] : e.ud[k];
+				vals[s].resize(e.lect.size());
+				flat[s].resize(e.flat_words);
+				ok = Retrazar(e, udv[s].data(), vals[s].data(), flat[s].data());
+			}
+			if (ok) es = c;
+		}
+		if (es == nullptr) return fallo(RnEscena::CJTraza);
+		const uint32_t* vp[2] {vals[0].data(), vals[1].data()};
+		const uint32_t* up[2] {udv[0].data(), udv[1].data()};
+		const uint64_t  clave = Clave(d.clave, *es, vp, up, exento);
+		auto*           r     = const_cast<Receta*>(static_cast<const Receta*>(g_rec.Buscar(clave)));
+		if (r == nullptr || r->forma != es->forma || r->n != es->n) return fallo(RnEscena::CJSinReceta);
+		// ---- indices / argumentos ----
+		if (d.itype != 0 && d.itype != 1) return fallo(RnEscena::CJIndices);
+		const uint32_t      isz   = d.itype == 1 ? 4u : 2u;
+		const vk::IndexType itype = d.itype == 1 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
+		uint64_t            iaddr = 0, ibytes = 0, aaddr = 0;
+		uint32_t            icount = 0;
+		if (d.op == P4::IT_DRAW_INDEX_OFFSET_2 && d.len >= 4 && d.idx_set) {
+			iaddr  = d.idx + uint64_t {d.pk[2]} * isz;
+			icount = d.pk[3];
+			ibytes = uint64_t {icount} * isz;
+		} else if (d.op == P4::IT_DRAW_INDEX_2 && d.len >= 5) {
+			iaddr  = uint64_t {d.pk[2]} | uint64_t {d.pk[3]} << 32u;
+			icount = d.pk[4];
+			ibytes = uint64_t {icount} * isz;
+		} else if (d.op == P4::IT_DRAW_INDEX_INDIRECT && d.len >= 5 && d.idx_set && d.isize_set && d.args_set) {
+			iaddr  = d.idx;
+			ibytes = uint64_t {d.isize} * isz;
+			aaddr  = d.args + d.pk[1];
+			if ((aaddr & 3u) != 0) return fallo(RnEscena::CJDraw);
+		} else {
+			return fallo(RnEscena::CJDraw);
+		}
+		if (iaddr == 0 || ibytes == 0) return fallo(RnEscena::CJIndices);
+		vk::Buffer ib, ab;
+		uint64_t   ioff = 0, aoff = 0;
+		if (!buffers.FindStorageBufferMt(iaddr, ibytes, ib, ioff) || ioff % isz != 0) return fallo(RnEscena::CJIndices);
+		nota_buf(iaddr, ibytes, ib, ioff);
+		if (aaddr != 0) {
+			if (!buffers.FindStorageBufferMt(aaddr, 20, ab, aoff)) return fallo(RnEscena::CJIndices);
+			nota_buf(aaddr, 20, ab, aoff);
+		}
+		// ---- descriptores de cada etapa ----
+		std::array<const PreparedBindings*, 2> pr {};
+		for (uint32_t s = 0; s < r->n; ++s) {
+			const auto& er   = r->e[s];
+			const auto& ee   = es->e[s];
+			const auto& prog = *er.program;
+			if (ee.program != er.program) return fallo(RnEscena::CJSinReceta);
+			bv = er.buf_v, iv = er.img_v, sv = er.smp_v;
+			for (const auto& f: ee.feeds) {
+				auto* tgt = f.kind == Trace::Kind::Buffer ? &bv : f.kind == Trace::Kind::Image ? &iv : &sv;
+				if (f.index >= tgt->size() || f.dword >= 8 || f.read >= vals[s].size()) return fallo(RnEscena::CJTraza);
+				(*tgt)[f.index].dwords[f.dword] = vals[s][f.read];
+			}
+			auto& pb = prep[s];
+			rt[s].program = &prog;
+			pb.runtime    = &rt[s];
+			pb.buffer_sources.clear();
+			pb.buffers.clear();
+			pb.images.clear();
+			pb.samplers.clear();
+			pb.gds           = vk::DescriptorBufferInfo {nullptr, 0, VK_WHOLE_SIZE};
+			pb.flattened_srt = vk::DescriptorBufferInfo {};
+			pb.shader_data_buffer = vk::DescriptorBufferInfo {};
+			pb.shader_data   = er.shader_data;
+			const auto& lay  = prog.bindings;
+			// user data al shader data
+			for (size_t k = 0; k < lay.user_data_registers.size() && k < pb.shader_data.size(); ++k) {
+				const uint32_t reg = lay.user_data_registers[k];
+				if (reg >= prog.user_data_base && reg - prog.user_data_base < udv[s].size()) pb.shader_data[k] = udv[s][reg - prog.user_data_base];
+			}
+			if (lay.memory_offset_dword > pb.shader_data.size()) return fallo(RnEscena::CJDescriptores);
+			std::fill(pb.shader_data.begin() + lay.memory_offset_dword, pb.shader_data.end(), 0u);
+			// imagenes (antes: la LOD stats las lee de los T# nuevos)
+			for (uint32_t i = 0; i < iv.size(); ++i) {
+				if (iv[i] == er.img_v[i]) {
+					pb.images.push_back(er.img[i]);
+					dt->imgs.push_back({er.img[i].image_id, &er.img[i]});
+					continue;
+				}
+				TextureBinding tb;
+				if (!ResolveTextureMt(prog.info.images[i], iv[i], tb) || !tb.image_id || tb.layout == vk::ImageLayout::eUndefined ||
+				    tb.desc.type == TextureCache::BindingType::Storage)
+					return fallo(RnEscena::CJImagenes);
+				dt->tb_propias.push_back(tb);
+				dt->imgs.push_back({tb.image_id, &dt->tb_propias.back()});
+				pb.images.push_back(std::move(tb));
+			}
+			for (uint32_t i = 0; i < lay.lod_stats_count && i < iv.size(); ++i) {
+				const auto t = DecodeNativeDescriptor<ShaderTextureResource>(iv[i]);
+				pb.shader_data[lay.LodStatsDword() + i] =
+				    t.MipStatsCntEn() ? (0x80000000u | t.MipStatsCntId() | (uint32_t(t.BaseLevel()) << 8u) | (uint32_t(t.MinLodWarn5()) << 12u)) : 0u;
+			}
+			for (uint32_t i = 0; i < sv.size(); ++i) {
+				if (sv[i] == er.smp_v[i] && iv == er.img_v) {
+					pb.samplers.push_back(er.smp[i]);
+					continue;
+				}
+				vk::Sampler sm;
+				if (!ResolveSamplerMt(prog, i, sv[i], pb.images, sm) || !sm) return fallo(RnEscena::CJDescriptores);
+				pb.samplers.push_back(sm);
+			}
+			// buferes
+			for (uint32_t i = 0; i < bv.size(); ++i) {
+				const auto     vd   = DecodeNativeDescriptor<ShaderBufferResource>(bv[i]);
+				const uint64_t addr = vd.Base48();
+				const uint64_t req  = vd.Stride() != 0 ? uint64_t {vd.Stride()} * vd.NumRecords() : vd.NumRecords();
+				const uint64_t size = (addr == 0 || req == 0) ? 0 : Libs::LibKernel::Memory::ClampRangeSize(addr, req);
+				uint32_t       ajuste = 0;
+				vk::DescriptorBufferInfo view;
+				if (size == 0) {
+					view = {r->null_buf, 0, 16};
+					pb.buffer_sources.push_back({});
+				} else if (addr == er.buf_src[i].address && size == er.buf_src[i].size && er.buf_view[i].buffer) {
+					view   = er.buf_view[i];
+					ajuste = er.buf_ajuste[i];
+					nota_buf(addr, size, er.buf_view[i].buffer, er.buf_view[i].offset + ajuste);
+					pb.buffer_sources.push_back(er.buf_src[i]);
+				} else {
+					vk::Buffer hb;
+					uint64_t   off = 0;
+					if (size <= r->max_range && buffers.FindStorageBufferMt(addr, size, hb, off)) {
+						const uint64_t al = off - off % r->align;
+						if (off - al >= 256) return fallo(RnEscena::CJBuferes);
+						ajuste = static_cast<uint32_t>(off - al);
+						view   = {hb, al, size + ajuste};
+						nota_buf(addr, size, hb, off);
+					} else if (size <= 4096) { // (memoria de la CPU sin bufer registrado: copia al anillo)
+						const auto up = RnEnvio::Subir(l, size, r->align);
+						if (up.cpu == nullptr) return fallo(RnEscena::CJAnillo);
+						if (!RenderNativo::Lee(addr, up.cpu, size)) return fallo(RnEscena::CJBuferes);
+						view = {vk::Buffer(up.bufer), up.offset, size};
+					} else {
+						return fallo(RnEscena::CJBuferes);
+					}
+					pb.buffer_sources.push_back({addr, size, {}});
+				}
+				pb.buffers.push_back(view);
+				const uint32_t dw = lay.memory_offset_dword + i / 4u;
+				if (dw < pb.shader_data.size()) pb.shader_data[dw] |= ajuste << ((i % 4u) * 8u);
+			}
+			for (uint32_t i = 0; i < lay.buffer_word_count && i < bv.size(); ++i)
+				pb.shader_data[lay.BufferWordDword() + i] = ShaderRecompiler::IR::BufferDescriptorWord(bv[i]);
+			// SRT aplanado: lo aprendido + datos + palabras estructurales que van a el
+			auto& fl = flat[s];
+			if (fl.size() != er.flat.size()) return fallo(RnEscena::CJTraza);
+			{
+				thread_local std::vector<uint8_t> es_dato;
+				es_dato.assign(fl.size(), 0);
+				for (const auto& [fi, a]: ee.datos)
+					if (fi < es_dato.size()) es_dato[fi] = 1;
+				for (const auto& [ri, fi]: ee.flat_feeds)
+					if (fi < fl.size() && ri < vals[s].size()) fl[fi] = vals[s][ri], es_dato[fi] = 1;
+				for (size_t w = 0; w < fl.size(); ++w)
+					if (es_dato[w] == 0) fl[w] = er.flat[w];
+			}
+			if (er.flat_bind) {
+				if (fl.empty()) return fallo(RnEscena::CJDescriptores);
+				const auto up = RnEnvio::Subir(l, fl.size() * 4u, 256);
+				if (up.cpu == nullptr) return fallo(RnEscena::CJAnillo);
+				std::memcpy(up.cpu, fl.data(), fl.size() * 4u);
+				pb.flattened_srt = {vk::Buffer(up.bufer), up.offset, fl.size() * 4u};
+			}
+			if (er.sd_bind) {
+				if (pb.shader_data.empty()) return fallo(RnEscena::CJDescriptores);
+				const auto up = RnEnvio::Subir(l, pb.shader_data.size() * 4u, 256);
+				if (up.cpu == nullptr) return fallo(RnEscena::CJAnillo);
+				std::memcpy(up.cpu, pb.shader_data.data(), pb.shader_data.size() * 4u);
+				pb.shader_data_buffer = {vk::Buffer(up.bufer), up.offset, pb.shader_data.size() * 4u};
+			}
+			pr[s] = &pb;
+		}
+		DescriptorSetBuilderMt::Output out;
+		if (!h.builder->Build(vk::PipelineBindPoint::eGraphics, *r->pipe, std::span<const PreparedBindings* const>(pr.data(), r->n), gen,
+		                      out))
+			return fallo(RnEscena::CJDescriptores);
+		// ---- huella (=3) ----
+		if (verif) {
+			auto& hj = dt->huellas[di];
+			hj       = {};
+			hj[GP]   = Hv(static_cast<VkPipeline>(r->vk_pipe));
+			hj[GV]   = H(0x5, 0);
+			hj[GI]   = H(H(H(0x7, Hv(static_cast<VkBuffer>(ib))), ioff), static_cast<uint64_t>(itype));
+			if (aaddr == 0) {
+				const uint32_t inst = d.ninst_set ? d.ninst : r->inst;
+				const uint32_t ge   = d.geoff_set ? d.geoff : r->geoff;
+				const int32_t  vo   = ge != 0 || !r->fetch_embedded ? static_cast<int32_t>(ge)
+				                      : (r->vofs >= 0 && static_cast<size_t>(r->vofs) < udv[0].size() ? static_cast<int32_t>(udv[0][r->vofs]) : 0);
+				const uint32_t fi   = r->fetch_embedded && r->iofs >= 0 && static_cast<size_t>(r->iofs) < udv[0].size() ? udv[0][r->iofs] : 0u;
+				hj[GI]              = H(H(H(H(hj[GI], icount), inst), static_cast<uint32_t>(vo)), fi);
+			}
+			hj[GA] = aaddr != 0 ? H(H(H(0x9, Hv(static_cast<VkBuffer>(ab))), aoff), 1) : 0x9;
+			hj[GR] = HuellaRT(r->rendering);
+			for (uint32_t s = 0; s < r->n; ++s)
+				HuellaEtapa(hj.data(), *r->e[s].program, pr[s]->images, pr[s]->samplers, pr[s]->buffer_sources, flat[s], pr[s]->shader_data);
+			dt->huella_ok[di] = 1;
+		}
+		// ---- grabar ----
+		if (rend_actual == nullptr || !(*rend_actual == r->rendering)) {
+			if (rend_actual != nullptr) cb.endRendering(D);
+			const auto& rs = r->rendering;
+			std::array<vk::RenderingAttachmentInfo, RENDER_COLOR_ATTACHMENTS_MAX> col {};
+			for (uint32_t i = 0; i < rs.num_color_attachments; ++i) {
+				col[i].imageView   = rs.color_attachments[i].image_view;
+				col[i].imageLayout = rs.color_attachments[i].image_layout;
+				col[i].loadOp      = vk::AttachmentLoadOp::eLoad;
+				col[i].storeOp     = vk::AttachmentStoreOp::eStore;
+			}
+			const auto& ds = rs.depth_stencil_attachment;
+			const auto  store = [](vk::ImageLayout lay, bool depth) {
+				switch (lay) {
+					case vk::ImageLayout::eDepthStencilReadOnlyOptimal: return vk::AttachmentStoreOp::eNone;
+					case vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal:
+					case vk::ImageLayout::eDepthReadOnlyOptimal: return depth ? vk::AttachmentStoreOp::eNone : vk::AttachmentStoreOp::eStore;
+					case vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal:
+					case vk::ImageLayout::eStencilReadOnlyOptimal: return depth ? vk::AttachmentStoreOp::eStore : vk::AttachmentStoreOp::eNone;
+					default: return vk::AttachmentStoreOp::eStore;
+				}
+			};
+			vk::RenderingAttachmentInfo dep {}, sten {};
+			dep.imageView    = ds.image_view;
+			dep.imageLayout  = ds.image_layout;
+			dep.loadOp       = vk::AttachmentLoadOp::eLoad;
+			dep.storeOp      = store(ds.image_layout, true);
+			sten.imageView   = ds.image_view;
+			sten.imageLayout = ds.image_layout;
+			sten.loadOp      = vk::AttachmentLoadOp::eLoad;
+			sten.storeOp     = store(ds.image_layout, false);
+			vk::RenderingInfo info {};
+			info.renderArea.extent    = vk::Extent2D {rs.width, rs.height};
+			info.layerCount           = rs.num_layers;
+			info.colorAttachmentCount = rs.num_color_attachments;
+			info.pColorAttachments    = col.data();
+			info.pDepthAttachment     = ds.has_depth ? &dep : nullptr;
+			info.pStencilAttachment   = ds.has_stencil ? &sten : nullptr;
+			cb.beginRendering(info, D);
+			rend_actual = &r->rendering;
+			for (const auto& a: r->adj) {
+				bool ya = false;
+				for (const auto* o: dt->adj) ya = ya || (o->id == a.id && o->rango == a.rango);
+				if (!ya) {
+					for (const auto* o: dt->adj)
+						if (o->id == a.id && o->layout != a.layout) return fallo(RnEscena::CJImagenes); // (dos disposiciones)
+					dt->adj.push_back(&a);
+				}
+			}
+		}
+		if (pipe_actual != r->vk_pipe) held_ok = false;
+		EmitGraphicsDynamicParams(cb, r->dyn, held_ok ? &held : nullptr, D);
+		if (!held_ok) held = r->dyn, held_ok = true;
+		if (r->feedback_on && (!fb_set || fb_actual != r->feedback)) {
+			cb.setAttachmentFeedbackLoopEnableEXT(r->feedback, D);
+			fb_set = true, fb_actual = r->feedback;
+		}
+		if (pipe_actual != r->vk_pipe) {
+			cb.bindPipeline(vk::PipelineBindPoint::eGraphics, r->vk_pipe, D);
+			pipe_actual = r->vk_pipe;
+			dt->pipes.emplace_back(r->pipe, r->vk_pipe);
+		}
+		if (out.has_push_data)
+			cb.pushConstants(r->layout, out.push_stages, 0, sizeof(out.push_data), out.push_data.dwords.data(), D);
+		if (out.push) {
+			cb.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, r->layout, 0, static_cast<uint32_t>(out.writes.size()),
+			                        out.writes.data(), D);
+		} else if (out.set) {
+			cb.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, r->layout, 0, 1, &out.set, 0, nullptr, D);
+		}
+		cb.bindIndexBuffer(ib, ioff, itype, D);
+		if (aaddr != 0) {
+			cb.drawIndexedIndirect(ab, aoff, 1, 20, D);
+		} else {
+			const uint32_t inst = d.ninst_set ? d.ninst : r->inst;
+			const uint32_t ge   = d.geoff_set ? d.geoff : r->geoff;
+			const int32_t  vo   = ge != 0 || !r->fetch_embedded ? static_cast<int32_t>(ge)
+			                      : (r->vofs >= 0 && static_cast<size_t>(r->vofs) < udv[0].size() ? static_cast<int32_t>(udv[0][r->vofs]) : 0);
+			const uint32_t fi   = r->fetch_embedded && r->iofs >= 0 && static_cast<size_t>(r->iofs) < udv[0].size() ? udv[0][r->iofs] : 0u;
+			if (icount != 0 && inst != 0) cb.drawIndexed(icount, inst, 0, vo, fi, D);
+		}
+		if (dt->recetas.empty() || dt->recetas.back() != r) dt->recetas.push_back(r);
+		++dt->draws;
+	}
+	if (rend_actual != nullptr) cb.endRendering(D);
+	// sin repetir (ANTES valida cada cosa una vez): ordenar y quitar duplicados
+	std::sort(dt->recetas.begin(), dt->recetas.end());
+	dt->recetas.erase(std::unique(dt->recetas.begin(), dt->recetas.end()), dt->recetas.end());
+	std::sort(dt->pipes.begin(), dt->pipes.end());
+	dt->pipes.erase(std::unique(dt->pipes.begin(), dt->pipes.end()), dt->pipes.end());
+	for (size_t i = 1; i < dt->pipes.size(); ++i)
+		if (dt->pipes[i].first == dt->pipes[i - 1].first) return fallo(RnEscena::CJDraw); // (un pipeline con dos VkPipeline)
+	std::sort(dt->bufs.begin(), dt->bufs.end());
+	for (size_t i = 1; i < dt->bufs.size(); ++i)
+		if (dt->bufs[i] == dt->bufs[i - 1] && (dt->bufs[i].h != dt->bufs[i - 1].h || dt->bufs[i].off != dt->bufs[i - 1].off))
+			return fallo(RnEscena::CJBuferes);
+	dt->bufs.erase(std::unique(dt->bufs.begin(), dt->bufs.end()), dt->bufs.end());
+	{
+		const auto clave_img = [](const Datos::Img& t) {
+			return std::tuple {t.id.index, t.id.generation, static_cast<uint32_t>(t.tb->layout),
+			                   reinterpret_cast<uint64_t>(static_cast<VkImageView>(t.tb->image_view))};
+		};
+		std::sort(dt->imgs.begin(), dt->imgs.end(), [&](const Datos::Img& a, const Datos::Img& b) { return clave_img(a) < clave_img(b); });
+		dt->imgs.erase(std::unique(dt->imgs.begin(), dt->imgs.end(),
+		                           [&](const Datos::Img& a, const Datos::Img& b) { return clave_img(a) == clave_img(b); }),
+		               dt->imgs.end());
+		for (size_t i = 1; i < dt->imgs.size(); ++i) // (una imagen en dos disposiciones: transiciones a mitad de la lista)
+			if (dt->imgs[i].id == dt->imgs[i - 1].id && dt->imgs[i].tb->layout != dt->imgs[i - 1].tb->layout)
+				return fallo(RnEscena::CJImagenes);
+		// una textura que es RT de la lista: fuera (lectura y escritura en la misma instancia de render)
+		for (const auto& t: dt->imgs)
+			for (const auto* a: dt->adj)
+				if (t.id == a->id) return fallo(RnEscena::CJImagenes);
+	}
+	RnEnvio::Cerrar(l);
+	p.datos = dt.release();
+	return true;
+}
