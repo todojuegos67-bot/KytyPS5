@@ -22,9 +22,13 @@
 //       Then it is CHECKED against what was read at entry (map uid, event flags, souls, form; tendencies, bloodstain and
 //       the item count logged); only if it matches: the rewards, the marker done, the sandbox off (the game's next save
 //       writes the restored save). If anything does not match: the safe path of =1 (the copy put back, the game closes).
-// Opening: F3 (keyboard) without the online list; with the online F3 list open: B (keyboard) or R3 (pad; Square is voz1's mute);
-// offline pad: Back (Create) held + Square. Up / Down choose, Enter / Cross accept (twice to confirm entering),
-// Esc / F3 / Circle close.
+// Opening (br-atajo 08/12): F3 (keyboard) without the online list; with the online F3 list: its "Boss Rush" row (Enter /
+// Cross on it); pad, anywhere: Select (Back / Create / View) or the touch pad held + R3, both held for 1 s. Before: B
+// alone or R3 alone with the F3 list, and Back + Square: R3 is the game's lock-on, so locking on to an enemy opened the
+// panel and the next Cross (attack / confirm) went into it. Select / the touch pad still reach the game (window.cpp
+// select-tp: the touch-pad press, the toolbelt); only the R3 pressed while one of them is held is ours (no lock-on), and
+// the game never uses touch pad + R3 together. Up / Down choose, Enter / Cross accept (twice
+// to confirm entering; only in a panel the player opened himself, and not in its first 300 ms), Esc / F3 / Circle close.
 // Ghidra (eboot 01.007.000):
 //  - event flags: bits = *(0x27bf328) (getter FUN_002edd40); IsCompleteEvent (Lua proxy 0x213ab0) -> FUN_002a7550:
 //    flag < 0x4680 -> bit (flag & 7) of bits[flag >> 3]: a global area of 0x8d0 bytes. SetEventFlag (Lua proxy
@@ -87,7 +91,7 @@ int Mode() {
 		// KYTY_BOSSRUSH=0 turns it off, =1 the old way (sandbox; the game closes to come back).
 		const char* v = std::getenv("KYTY_BOSSRUSH");
 		const int   m = v == nullptr || v[0] == '\0' ? 2 : v[0] == '2' ? 2 : v[0] == '1' ? 1 : 0;
-		std::printf("[bossrush] modo %d%s\n", m, m == 0 ? " (apagado: KYTY_BOSSRUSH=0)" : " (fila Boss Rush en la lista F3; tecla B / mando R3)");
+		std::printf("[bossrush] modo %d%s\n", m, m == 0 ? " (apagado: KYTY_BOSSRUSH=0)" : " (abrir: fila Boss Rush de la lista F3, F3 sin lista online, o mando: mantener Select/panel tactil + R3 1 s; R3 y B solos ya NO abren)");
 		std::fflush(stdout);
 		return m;
 	}();
@@ -99,6 +103,12 @@ enum class Phase { Off, Entering, Active, Leaving, Return, Returning }; // (boss
 std::mutex                g_m;
 std::atomic<Phase>        g_phase {Phase::Off};
 std::atomic<bool>         g_panel {false};
+std::atomic<bool>         g_panel_user {false}; // (br-atajo) the panel was opened by the player (F3 / the F3 row / Select+R3)
+std::atomic<long long>    g_panel_at {0};       // (br-atajo) steady ms of that opening: Enter / Cross ignored for 300 ms
+std::atomic<long long>    g_combo_at {0};       // (br-atajo) steady ms when Back + R3 were both down (0: not held)
+std::atomic<int>          g_combo_pad {-1};     // its pad (SDL instance id)
+std::atomic<bool>         g_back_down {false}, g_r3_down {false}, g_r3_eaten {false};
+long long SteadyMs() { return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
 int                       g_sel     = 0;
 int                       g_confirm = -1; // the row waiting for a second Enter
 std::string               g_status;       // the panel's last line (Spanish key or a plain text)
@@ -2654,8 +2664,9 @@ void TickReturn() {
 		if (BR::Read(Root(), &m) && m.estado == "activo") { // (RecoverAtStart could not restore it: offered here)
 			done = true;
 			std::lock_guard lock(g_m);
-			g_mismatch = true;
-			g_panel    = true;
+			g_mismatch   = true;
+			g_panel_user = false; // (br-atajo) opened by us: Enter / Cross do nothing until the player opens it
+			g_panel      = true;
 			Say(I18n::T("AVISO: la partida sigue siendo la del Boss Rush (no se pudo restaurar al arrancar). Restaura la copia."));
 			return;
 		}
@@ -2686,8 +2697,9 @@ void TickReturn() {
 		std::lock_guard lock(g_m);
 		g_phase = Phase::Off;
 		if (diff > 0) {
-			g_mismatch = true;
-			g_panel    = true;
+			g_mismatch   = true;
+			g_panel_user = false; // (br-atajo) opened by us
+			g_panel      = true;
 			Say(I18n::T("AVISO: las banderas de la partida no coinciden con las de antes del Boss Rush. Puedes restaurar la copia."));
 		}
 	}
@@ -2800,9 +2812,17 @@ bool DeathWatchStart() { // (Tick, render thread) true: the watcher runs
 	return Inv::Post([w] { DeathStep(w); });
 }
 
+void Toggle(const char* how); // (br-atajo) below, with the panel's keys
 void Tick() {
 	if (!Enabled()) return;
 	using Clock = std::chrono::steady_clock;
+	{ // (br-atajo) Select/Create + R3 held 1 s (OnEvent keeps the state): open / close the panel once per hold
+		long long at = g_combo_at.load();
+		if (at > 0 && SteadyMs() - at >= 1000 && g_combo_at.compare_exchange_strong(at, -1) && !Carded()) {
+			Invocar::g_panel = false;
+			Toggle("mando: Select/panel tactil + R3 mantenidos 1 s");
+		}
+	}
 	// (brmuerte) the watcher's call (any frame, not 4 times a second): our fog over the faded corpse
 	if (g_death_go.exchange(false) && g_phase.load() == Phase::Active && Mode() == 2) {
 		g_leave_lost = true;
@@ -3169,7 +3189,13 @@ void Key(int dir, char act) {
 			}
 			g_confirm = -1;
 		}
-		if (act == 'c') g_panel = false, g_confirm = -1;
+		if (act == 'c') g_panel = false, g_panel_user = false, g_confirm = -1;
+		if (act == 'e' && (!g_panel_user.load() || SteadyMs() - g_panel_at.load() < 300)) { // (br-atajo) not opened by the player / just opened
+			std::printf("[bossrush] Intro/Cruz ignorado: %s\n", g_panel_user.load() ? "panel recien abierto (300 ms)" : "panel no abierto por el jugador (Circulo / Esc lo cierra)");
+			std::fflush(stdout);
+			Bump();
+			return;
+		}
 		if (act != 'e' || g_sel < 0 || g_sel >= n || rows[static_cast<size_t>(g_sel)].action < 0) {
 			Bump();
 			return;
@@ -3178,13 +3204,15 @@ void Key(int dir, char act) {
 	Choose(rows[static_cast<size_t>(g_sel)], g_sel);
 	Bump();
 }
-void Toggle() {
+void Toggle(const char* how) {
 	g_panel = !g_panel.load();
+	g_panel_user = g_panel.load();
+	g_panel_at   = SteadyMs();
 	{
 		std::lock_guard lock(g_m);
 		g_confirm = -1;
 		g_sel     = 0;
-		std::printf("[bossrush] panel %s\n", g_panel.load() ? "abierto" : "cerrado");
+		std::printf("[bossrush] panel %s (%s)\n", g_panel.load() ? "abierto" : "cerrado", how);
 		std::fflush(stdout);
 	}
 	Bump();
@@ -3199,10 +3227,9 @@ bool OnEvent(const SDL_Event& e) {
 	if (e.type == SDL_KEYDOWN) {
 		const auto k = e.key.keysym.sym;
 		if (!g_panel.load()) {
-			if (k == SDLK_F3 && !online_list && e.key.repeat == 0) return Toggle(), true;
-			if (k == SDLK_b && online_list && Invocar::g_panel.load() && e.key.repeat == 0) return Invocar::g_panel = false, Toggle(), true;
+			if (k == SDLK_F3 && !online_list && e.key.repeat == 0) return Toggle("F3"), true;
 			if ((k == SDLK_RETURN || k == SDLK_KP_ENTER) && online_list && e.key.repeat == 0 && Invocar::BossRowSelected()) // (bossrush3)
-				return Invocar::g_panel = false, Toggle(), true;
+				return Invocar::g_panel = false, Toggle("fila Boss Rush de la lista F3, Intro"), true;
 			return false;
 		}
 		switch (k) {
@@ -3219,14 +3246,30 @@ bool OnEvent(const SDL_Event& e) {
 			default: return false;
 		}
 	}
+	// (br-atajo) Select (Back / Create / View) or the touch pad + R3, both held: Tick opens / closes at 1 s. The R3
+	// pressed with the modifier held is ours (the game does not lock on), its release too; the modifier still goes to
+	// the game (select-tp: its touch-pad press).
+	if ((e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP) &&
+	    (e.cbutton.button == SDL_CONTROLLER_BUTTON_BACK || e.cbutton.button == SDL_CONTROLLER_BUTTON_TOUCHPAD ||
+	     e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK)) {
+		const bool down = e.type == SDL_CONTROLLERBUTTONDOWN;
+		const bool r3   = e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK;
+		(r3 ? g_r3_down : g_back_down) = down;
+		bool eat = false;
+		if (r3 && down && g_back_down.load()) g_r3_eaten = true, eat = true;
+		if (r3 && !down && g_r3_eaten.exchange(false)) eat = true;
+		if (g_back_down.load() && g_r3_down.load() && g_r3_eaten.load()) {
+			if (g_combo_at.load() == 0) g_combo_at = SteadyMs(), g_combo_pad = static_cast<int>(e.cbutton.which);
+		} else {
+			g_combo_at = 0;
+		}
+		if (eat) return true;
+		if (!r3) return false; // the modifier: the game's (touch pad)
+	}
 	if (e.type == SDL_CONTROLLERBUTTONDOWN) {
-		const auto          b   = e.cbutton.button;
-		SDL_GameController* pad = SDL_GameControllerFromInstanceID(e.cbutton.which);
+		const auto b = e.cbutton.button;
 		if (!g_panel.load()) {
-			if (b == SDL_CONTROLLER_BUTTON_RIGHTSTICK && online_list && Invocar::g_panel.load()) return Invocar::g_panel = false, Toggle(), true; // (Square is the voice's mute there)
-			if (b == SDL_CONTROLLER_BUTTON_A && online_list && Invocar::BossRowSelected()) return Invocar::g_panel = false, Toggle(), true; // (bossrush3)
-			if (b == SDL_CONTROLLER_BUTTON_X && !online_list && pad != nullptr && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK) == 1)
-				return Toggle(), true;
+			if (b == SDL_CONTROLLER_BUTTON_A && online_list && Invocar::BossRowSelected()) return Invocar::g_panel = false, Toggle("fila Boss Rush de la lista F3, Cruz"), true; // (bossrush3)
 			return false;
 		}
 		switch (b) {

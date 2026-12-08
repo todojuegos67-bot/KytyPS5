@@ -1544,7 +1544,7 @@ const Row kRows[] = {
 	{{"No se pudo llegar al jefe: ", "Could not reach the boss: ", "Não foi possível chegar ao chefe: ", "Impossible d'atteindre le boss : ", "Impossibile raggiungere il boss: ", "Boss nicht erreichbar: "}},
 	{{"No se pudo llegar al jefe.", "Could not reach the boss.", "Não foi possível chegar ao chefe.", "Impossible d'atteindre le boss.", "Impossibile raggiungere il boss.", "Boss nicht erreichbar."}},
 	{{"Boss Rush: elegir jefe", "Boss Rush: choose a boss", "Boss Rush: escolher chefe", "Boss Rush : choisir un boss", "Boss Rush: scegli un boss", "Boss Rush: Boss wählen"}}, // (bossrush3) the F3 row
-	{{"Boss Rush: tecla B · mando R3", "Boss Rush: B key · pad R3", "Boss Rush: tecla B · controle R3", "Boss Rush : touche B · manette R3", "Boss Rush: tasto B · controller R3", "Boss Rush: Taste B · Controller R3"}},
+	{{"Boss Rush: su fila de esta lista · mando: Select + R3 mantenidos 1 s", "Boss Rush: its row in this list · pad: hold Select + R3 for 1 s", "Boss Rush: sua linha nesta lista · controle: segure Select + R3 por 1 s", "Boss Rush : sa ligne dans cette liste · manette : maintenir Select + R3 1 s", "Boss Rush: la sua riga in questa lista · controller: tieni premuti Select + R3 per 1 s", "Boss Rush: seine Zeile in dieser Liste · Controller: Select + R3 1 s halten"}},
 };
 // clang-format on
 

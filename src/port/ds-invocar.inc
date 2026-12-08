@@ -1726,7 +1726,7 @@ void Draw(float width, float height) {
 		                            : I18n::T("Intro / Cruz (A): invitar · Izquierda / Derecha, L1 / R1: pestaña"), bs * 0.82f, gold);
 		add_help(I18n::T("Teclado: Arriba / Abajo elegir · Intro aceptar · Esc / F3 cerrar"), bs * 0.8f, dim);
 		add_help(I18n::T("Mando: START + Cruz (A) abrir / cerrar · Cruz (A) aceptar · Círculo (B) cerrar"), bs * 0.8f, dim);
-		if (BossRush::Enabled()) add_help(I18n::T("Boss Rush: tecla B · mando R3"), bs * 0.8f, gold); // (bossrush1)
+		if (BossRush::Enabled()) add_help(I18n::T("Boss Rush: su fila de esta lista · mando: Select + R3 mantenidos 1 s"), bs * 0.8f, gold); // (bossrush1)
 	}
 	add_help(I18n::T("Voz: silenciar / activar tu micro V / botón del micro / START + Cuadrado · M / Cuadrado (X) silenciar al jugador elegido"), bs * 0.8f, dim); // (voz2)
 	add_help(I18n::T("Volumen del juego / de las voces: Izquierda / Derecha (mando: cruceta izquierda / derecha) en su fila"), bs * 0.8f, dim); // (voz-vol)
@@ -1952,7 +1952,7 @@ void Draw(float width, float height) {
 		const float  hot = plate(idx, sel);
 		const ImVec2 c {p0.x + pad + 8 * unit, y + bs * 0.6f};
 		dl->AddNgonFilled(c, 7 * unit, DsStyle::C(SoulsUi::kGoldLight, a * 0.9f), 4); // a small gold diamond
-		const std::string t = std::string(I18n::T("Boss Rush: elegir jefe")) + " (B / R3)";
+		const std::string t = std::string(I18n::T("Boss Rush: elegir jefe")) + " (Intro / Cruz)";
 		SoulsUi::Ink(dl, SoulsUi::TextFor(t), bs, {p0.x + pad + 26 * unit, y}, sel ? DsStyle::C(SoulsUi::kGoldLight, a) : DsStyle::C(DsStyle::kBone, a * (0.85f + 0.15f * hot)), t);
 		y += row;
 	}
