@@ -1,0 +1,307 @@
+#pragma once
+// (ESCENA NATIVA, 12-08) KYTY_ESCENA_NATIVA=2 (APAGADO por defecto; =1 es el censo de la fase 0, imagen igual; =3 es
+// =2 + VERIFICAR 1 de cada KYTY_ESCENA_VERIFICAR_N pases). La escena principal ("GBuffer", RenderGBuffer 0xa05430)
+// grabada en Vulkan EN EL HILO DEL JUEGO que la graba (su job de 0xa04ed0), con "recetas" que publica el hilo de render;
+// el hilo de render ya no traduce sus draws: ejecuta la lista (un secundario) en el sitio del pase.
+//
+// Ghidra (projelf_par1, eboot 01.007.000; agentes anteriores, ver rn-depth-gbuffer.h / serie1.h):
+//  - 0xa05430 RenderGBuffer: ScopeBegin(0x999220, ctx, 6, "GBuffer") (cadena 0x24b27d3), SetRenderTargets 0x912080 desde
+//    params[7]+0xc58..0xca0, SetDepthStencil 0x911ab0(estado+0x298, 0x40), listas 6 y 5 de 0xab57d0 (DrawIndexOffset
+//    0x914360 -> 0x1d0b070), VirtualGeo 0xa57af0 x2, XPR 0xab6080(0x2b) (DRAW_INDEX_INDIRECT con argumentos e indices
+//    de la GPU; el hilo del juego espera la etiqueta del cull 0x8351b0 y lee sus bits 0xa1f290 ANTES de grabar).
+//    TODO el estado se pone DENTRO del ambito => la captura (render-nativo.h) lo ve en su DCB.
+//  - 0xa04ed0 RunFunctionAsRenderJob: cada pase un job con su DCB; 0xa18840 SubmitJob envia las DCB en orden.
+//  - Por draw, 0x9819d0 copia el puntero de 8 B de la tabla de recursos R al hueco de user data de cada etapa: los
+//    V#/T#/S# viven detras de ese puntero (la "traza" de la SRT de abajo los relee desde el puntero nuevo).
+//
+// QUE HACE (todo apagado sin KYTY_ESCENA_NATIVA>=2):
+//  (1) HILO DE RENDER, al traducir un GBuffer (APRENDER): por cada draw, una RECETA = lo que solo el hilo de render sabe:
+//      VkPipeline (+ layout, sets), programas y su TRAZA lineal de la SRT (PipelineCache::TraceStage: que palabras lee,
+//      desde que puntero de user data, cuales van a que descriptor), los descriptores resueltos (imagen/vista/
+//      disposicion, samplers), entrada de vertices, formato y vistas de los RT, estado dinamico, topologia. Clave =
+//      clave de ESTADO (la calcula el hilo del juego con los registros en bruto de su DCB: CX/UC/SH no user data
+//      puestos en el ambito, opcode) + los valores que la traza lee y no son punteros (un objeto). Tabla sin cerrojo
+//      (un escritor: el hilo de render; los viejos se liberan 8 fotogramas despues).
+//  (2) HILO DEL JUEGO, al cerrarse el ambito GBuffer: por cada draw, la receta por clave; la traza se vuelve a correr
+//      con SU user data (lee la memoria del juego: punteros nuevos, mismas palabras de estructura); buferes (copia de
+//      la memoria del juego al anillo de rn-envio para los pequenos de la CPU, o el VkBuffer de la cache), indices,
+//      argumentos indirectos (VkBuffer real), descriptores (set propio o push), y lo graba en un secundario de rn-envio.
+//      Un draw sin receta o que no se puede = el pase ENTERO vuelve al emulador (y ese fotograma aprende lo que falta).
+//  (3) HILO DE RENDER, al llegar al inicio del tramo (graphicsRun.cpp): ANTES valida lo que la lista da por hecho
+//      (estado heredado igual que cuando se aprendieron las recetas, pipelines vivos, buferes sincronizados con su
+//      VkBuffer, texturas al dia y en su disposicion, RT con las mismas vistas) y ejecuta la lista; despues recorre el
+//      tramo aplicando SOLO los registros (el estado que dejan para lo de detras) y salta los draws. Si algo no vale,
+//      la lista se descarta y el tramo se traduce como siempre.
+// Linea "[escena-nativa]" cada 5 s: pases, % sustituidos, recetas, motivos de descarte, draws nativos, ms/f del hilo
+// del juego (grabar) y del hilo de render (validar + enviar), ms/f de traduccion ahorrados. =3: "[escena-nativa-verif]".
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace RenderNativo {
+struct Shadow;
+}
+
+namespace RnEscena {
+
+// ---- interruptor (rn-escena.cpp) ----
+[[nodiscard]] int      Modo();       // 0 apagado (o 1, el censo de la fase 0), 2 sustituir, 3 sustituir + verificar
+[[nodiscard]] bool     Activo();     // modo >= 2 y rn-envio listo en hibrido
+[[nodiscard]] uint32_t VerificarN(); // =3: 1 de cada N pases se verifica (no se sustituye)
+
+// ---- cuentas ----
+enum Cuenta : uint32_t {
+	CPases,        // ambitos GBuffer cerrados
+	CSustituidos,  // listas ejecutadas en lugar del tramo
+	CAprender,     // tramos traducidos (sin lista o lista descartada): el hilo de render publica recetas
+	CVerificados,  // =3
+	// descartes en el hilo del juego
+	CJBloqueo, CJSinGrabador, CJSinLista, CJSinEstructura, CJSinReceta, CJTraza, CJUserData, CJVertices, CJIndices,
+	CJBuferes, CJImagenes, CJDescriptores, CJDraw, CJTramo, CJVacio, CJAnillo,
+	// descartes en el hilo de render (ANTES)
+	CAPrehash, CAPipeline, CABufer, CAImagen, CART, CAArgs, CAAnillo, CAEnviar,
+	// publicacion de recetas
+	CPRecetas, CPEstructuras, CPYaEstaba, CPSinNota, CPNoValida, CPTraza, CPReemplazos, CPLlena,
+	// draws
+	CDNativos, CDSaltados,
+	// tiempos (ns)
+	CNsJuego, CNsAntes, CNsEnviar,
+	// fotogramas
+	CFot,
+	// =3 VERIFICAR: draws comparados, iguales, distintos por grupo
+	CVDraws, CVIguales, CVP, CVV, CVI, CVA, CVR, CVT, CVS, CVB, CVD, CVPerdidos,
+	CN
+};
+inline std::atomic<uint64_t> g_c[CN] {};
+inline void                  Suma(Cuenta c, uint64_t n = 1) { g_c[c].fetch_add(n, std::memory_order_relaxed); }
+
+[[nodiscard]] inline uint64_t Mezcla(uint64_t h, uint64_t v) {
+	h ^= v + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
+	h *= 0xff51afd7ed558ccdull;
+	return h ^ (h >> 33u);
+}
+
+// ======================================================================================================================
+// Hilo del juego (render-nativo.h, captura del ambito GBuffer)
+// ======================================================================================================================
+// Un draw del pase, con lo que el hilo del juego sabe de el (registros en bruto de su DCB).
+struct DrawJ {
+	const uint32_t* paquete = nullptr;
+	uint32_t        len = 0, op = 0;
+	uint32_t        pk[5] {};      // las palabras del paquete (hasta 5)
+	uint64_t        clave = 0;     // clave de ESTADO
+	uint32_t        ud_gs[32] {}, ud_ps[32] {};
+	uint32_t        ud_gs_set = 0, ud_ps_set = 0;
+	uint64_t        idx = 0, args = 0;
+	bool            idx_set = false, args_set = false, ninst_set = false, isize_set = false, geoff_set = false;
+	int32_t         itype = -1;
+	uint32_t        ninst = 1, isize = 0, geoff = 0;
+};
+// Un pase (una instancia del ambito GBuffer). Del hilo del juego hasta Registrar; despues del hilo de render.
+struct Pase {
+	const uint32_t*    inicio = nullptr; // primer paquete tras el RELEASE_MEM de apertura
+	const uint32_t*    fin    = nullptr; // el RELEASE_MEM de cierre (no incluido)
+	uint64_t           seq    = 0;       // identidad (las notas por paquete la llevan)
+	bool               verificar = false;
+	std::vector<DrawJ> draws;
+	void*              datos = nullptr;  // (el grabador del renderer: lista, comprobaciones, huellas)
+	uint64_t           t0 = 0;
+};
+void OnOpen(uint32_t cap, const uint32_t* inicio);
+void OnDraw(uint32_t cap, const RenderNativo::Shadow& s, const uint32_t* packet, uint32_t len);
+void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t bloqueos);
+void OnAbort(uint32_t cap);
+
+// El grabador (renderer, rnEscena.inc): graba la lista del pase en el hilo del juego. false: el pase vuelve al
+// emulador (y aprende). `liberar`: los datos del grabador de un pase (cualquier hilo).
+inline std::atomic<void*> g_ex {nullptr};
+inline bool (*g_grabar)(void* ex, Pase& p) = nullptr;
+inline void (*g_liberar_datos)(void* datos) = nullptr;
+void Liberar(Pase* p); // (rn-escena.cpp) devuelve el pase a la reserva
+
+// ======================================================================================================================
+// Notas por paquete: el hilo del juego deja la clave de estado (y la huella para =3) de cada draw; el hilo de render la
+// lee al traducir ese paquete (APRENDER / VERIFICAR). Seqlock por hueco; `seq` = el pase (no vale una nota de otro).
+// ======================================================================================================================
+struct Nota {
+	std::atomic<uint64_t> paquete {0};
+	std::atomic<uint32_t> gen {0};
+	uint32_t              w0 = 0, w1 = 0;
+	uint64_t              clave = 0, seq = 0;
+	int32_t               idx   = -1; // indice del draw en el pase (huella de =3)
+};
+constexpr uint32_t NotasN = 1u << 14u;
+inline Nota        g_notas[NotasN];
+[[nodiscard]] inline uint32_t NotaSlot(const uint32_t* p) {
+	return static_cast<uint32_t>(((reinterpret_cast<uint64_t>(p) >> 2u) * 0x9E3779B97F4A7C15ull) >> 50u) & (NotasN - 1u);
+}
+inline void Anotar(const uint32_t* p, uint32_t len, uint64_t clave, uint64_t seq, int32_t idx) {
+	Nota&          n  = g_notas[NotaSlot(p)];
+	const uint32_t g0 = n.gen.load(std::memory_order_relaxed);
+	n.gen.store(g0 | 1u, std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_release);
+	n.w0    = p[0];
+	n.w1    = len > 1 ? p[1] : 0;
+	n.clave = clave;
+	n.seq   = seq;
+	n.idx   = idx;
+	n.paquete.store(reinterpret_cast<uint64_t>(p), std::memory_order_relaxed);
+	n.gen.store((g0 | 1u) + 1u, std::memory_order_release);
+}
+[[nodiscard]] inline bool LeerNota(const uint32_t* p, uint64_t seq, uint64_t* clave, int32_t* idx) {
+	const Nota& n = g_notas[NotaSlot(p)];
+	for (int t = 0; t < 3; ++t) {
+		const uint32_t g0 = n.gen.load(std::memory_order_acquire);
+		if ((g0 & 1u) != 0) continue;
+		if (n.paquete.load(std::memory_order_relaxed) != reinterpret_cast<uint64_t>(p)) return false;
+		const uint64_t c = n.clave, s = n.seq;
+		const int32_t  i = n.idx;
+		const uint32_t w0 = n.w0;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (n.gen.load(std::memory_order_relaxed) != g0) continue;
+		if (s != seq || w0 != p[0]) return false;
+		*clave = c;
+		*idx   = i;
+		return true;
+	}
+	return false;
+}
+
+// ======================================================================================================================
+// Tramos: el pase registrado por su primer paquete; el hilo de render lo toma al llegar ahi.
+// ======================================================================================================================
+struct Tramo {
+	std::atomic<uint64_t> clave {0}; // direccion del primer paquete; 0 libre, 1 ocupado
+	Pase*                 pase = nullptr;
+	uint32_t              dw = 0, w0 = 0, wfin = 0;
+	uint64_t              fot = 0;
+};
+constexpr uint32_t           TramosN = 256;
+inline Tramo                 g_tramos[TramosN];
+inline std::atomic<uint32_t> g_tramos_n {0};
+inline std::atomic<uint64_t> g_fot {0}; // fotograma del hilo de render (NuevoFotograma)
+[[nodiscard]] inline uint32_t TramoSlot(uint64_t a) { return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 56u); }
+// (hilo del juego) false: no cabe; el pase sigue siendo del que llama.
+[[nodiscard]] inline bool Registrar(Pase* p) {
+	if (p == nullptr || p->inicio == nullptr || p->fin == nullptr || p->fin <= p->inicio) return false;
+	const auto     a  = reinterpret_cast<uint64_t>(p->inicio);
+	const uint32_t dw = static_cast<uint32_t>(p->fin - p->inicio);
+	for (uint32_t k = 0, i = TramoSlot(a); k < 16; ++k, i = (i + 1) & (TramosN - 1)) {
+		uint64_t libre = 0;
+		if (!g_tramos[i].clave.compare_exchange_strong(libre, 1, std::memory_order_acquire)) continue;
+		Tramo& t = g_tramos[i];
+		t.pase   = p;
+		t.dw     = dw;
+		t.w0     = p->inicio[0];
+		t.wfin   = p->inicio[dw - 1];
+		t.fot    = g_fot.load(std::memory_order_relaxed);
+		g_tramos_n.fetch_add(1, std::memory_order_relaxed);
+		t.clave.store(a, std::memory_order_release);
+		return true;
+	}
+	return false;
+}
+// (hilo de render) El pase del tramo que empieza en `paquete` (con `quedan` palabras en su bloque); nulo: ninguno.
+[[nodiscard]] inline Pase* Tomar(const uint32_t* paquete, uint32_t quedan, uint32_t* dw_out) {
+	if (g_tramos_n.load(std::memory_order_relaxed) == 0) return nullptr;
+	const auto a = reinterpret_cast<uint64_t>(paquete);
+	for (uint32_t k = 0, i = TramoSlot(a); k < 16; ++k, i = (i + 1) & (TramosN - 1)) {
+		Tramo&   t = g_tramos[i];
+		uint64_t c = a;
+		if (t.clave.load(std::memory_order_relaxed) != a) continue;
+		if (!t.clave.compare_exchange_strong(c, 1, std::memory_order_acquire)) continue;
+		Pase*          p    = t.pase;
+		const uint32_t dw   = t.dw;
+		const bool     vale = dw <= quedan && dw != 0 && paquete[0] == t.w0 && paquete[dw - 1] == t.wfin;
+		t.pase              = nullptr;
+		g_tramos_n.fetch_sub(1, std::memory_order_relaxed);
+		t.clave.store(0, std::memory_order_release);
+		if (!vale) {
+			Suma(CJTramo);
+			Liberar(p);
+			return nullptr;
+		}
+		*dw_out = dw;
+		return p;
+	}
+	return nullptr;
+}
+// (hilo de render, cada fotograma) Tramos de hace mas de 2 fotogramas que nunca llegaron.
+inline void BarrerTramos(uint64_t fot) {
+	if (g_tramos_n.load(std::memory_order_relaxed) == 0) return;
+	for (auto& t: g_tramos) {
+		const uint64_t c = t.clave.load(std::memory_order_acquire);
+		if (c <= 1 || t.fot + 2 > fot) continue;
+		uint64_t esp = c;
+		if (!t.clave.compare_exchange_strong(esp, 1, std::memory_order_acquire)) continue;
+		Pase* p = t.pase;
+		t.pase  = nullptr;
+		g_tramos_n.fetch_sub(1, std::memory_order_relaxed);
+		t.clave.store(0, std::memory_order_release);
+		Liberar(p);
+	}
+}
+
+// ======================================================================================================================
+// Tablas sin cerrojo (un escritor: el hilo de render; lectores: cualquier hilo). clave -> objeto inmutable. Reemplazar
+// una clave retira el objeto viejo: se libera 8 fotogramas despues (ninguna lista vive tanto: BarrerTramos a los 2).
+// ======================================================================================================================
+class Tabla {
+public:
+	explicit Tabla(uint32_t log2) : m_mask((1u << log2) - 1u), m_k(new std::atomic<uint64_t>[1u << log2]),
+	                                m_v(new std::atomic<const void*>[1u << log2]) {
+		for (uint32_t i = 0; i <= m_mask; ++i) m_k[i].store(0, std::memory_order_relaxed), m_v[i].store(nullptr, std::memory_order_relaxed);
+	}
+	Tabla(const Tabla&)            = delete;
+	Tabla& operator=(const Tabla&) = delete;
+	[[nodiscard]] const void* Buscar(uint64_t k) const {
+		if (k == 0) return nullptr;
+		for (uint32_t i = Hash(k) & m_mask, n = 0; n < 64; i = (i + 1) & m_mask, ++n) {
+			const uint64_t c = m_k[i].load(std::memory_order_acquire);
+			if (c == k) return m_v[i].load(std::memory_order_acquire);
+			if (c == 0) return nullptr;
+		}
+		return nullptr;
+	}
+	// (solo el escritor) Pone `v` en `k`; devuelve el anterior (a retirar) o nulo. `lleno`: no cupo.
+	const void* Poner(uint64_t k, const void* v, bool* lleno) {
+		*lleno = false;
+		if (k == 0) return nullptr;
+		for (uint32_t i = Hash(k) & m_mask, n = 0; n < 64; i = (i + 1) & m_mask, ++n) {
+			const uint64_t c = m_k[i].load(std::memory_order_relaxed);
+			if (c == k) return m_v[i].exchange(v, std::memory_order_acq_rel);
+			if (c == 0) {
+				m_v[i].store(v, std::memory_order_release);
+				m_k[i].store(k, std::memory_order_release);
+				m_n.fetch_add(1, std::memory_order_relaxed);
+				return nullptr;
+			}
+		}
+		*lleno = true;
+		return nullptr;
+	}
+	[[nodiscard]] uint32_t Tamano() const { return m_n.load(std::memory_order_relaxed); }
+
+private:
+	[[nodiscard]] static uint32_t Hash(uint64_t k) { return static_cast<uint32_t>((k * 0x9E3779B97F4A7C15ull) >> 32u); }
+	uint32_t                                m_mask;
+	std::unique_ptr<std::atomic<uint64_t>[]>    m_k;
+	std::unique_ptr<std::atomic<const void*>[]> m_v;
+	std::atomic<uint32_t>                   m_n {0};
+};
+
+// Hilo de render: el estado del tramo GBuffer que se esta traduciendo (APRENDER / VERIFICAR): el paquete del draw en
+// curso y su pase (ExecutePreparedDraw lo consume).
+inline thread_local const uint32_t* t_paquete = nullptr;
+inline thread_local Pase*           t_pase    = nullptr;
+inline thread_local uint64_t        t_prehash = 0;
+
+// Informe (rn-escena.cpp), cada 5 s desde el hilo de render.
+void Informe(uint32_t recetas, uint32_t estructuras);
+
+} // namespace RnEscena

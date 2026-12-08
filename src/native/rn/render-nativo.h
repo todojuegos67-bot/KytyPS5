@@ -79,6 +79,7 @@
 #include "local/ab-interruptores.h"
 #include "native/rn/rn-depth-gbuffer.h" // (F3: estado de color/mezcla/MRT/viewport/depth-stencil por draw, RnF3)
 #include "native/rn/rn-prepaso.h" // (F3a/F3b: DepthPrePass descrito y grabado en el hilo del juego, RnPrepaso)
+#include "native/rn/rn-escena.h"  // (ESCENA NATIVA, KYTY_ESCENA_NATIVA=2/3: el GBuffer grabado en el hilo del juego)
 
 namespace RenderNativo {
 
@@ -129,6 +130,14 @@ constexpr double PuNsDisp = 2400.0; // ns por dispatch (ejecutor tabla 2435 ns)
 	const char* esc        = std::getenv("KYTY_ESCENA_NATIVA");
 	const bool  escena     = esc != nullptr && esc[0] >= '1' && esc[0] <= '9';
 	if (escena) m = 1;
+	// (ESCENA NATIVA =2/=3, rn-escena.h) Solo el GBuffer (y las cascadas si las sombras nativas estan puestas): sin el
+	// censo de DepthPrePass, que no se usa para sustituir.
+	const bool escena_sust = esc != nullptr && esc[0] >= '2' && esc[0] <= '9';
+	const bool sombras_on  = [] {
+		const char* a = std::getenv("KYTY_RN_SOMBRAS");
+		const char* b = std::getenv("KYTY_SOMBRAS_NATIVAS");
+		return (a != nullptr && a[0] >= '1' && a[0] <= '9') || (b != nullptr && b[0] == '1');
+	}();
 	// (POST/UI NATIVOS, 12-08) KYTY_POST_NATIVO=1 / KYTY_UI_NATIVA=1 (VERIFICAR; apagados por defecto): suman a la lista
 	// los ambitos "PostProcessing" (0x9eb6a0, cat 0x15) y "R::Hud" (0xaad840, cat 0x1a). Solos encienden la captura.
 	const bool post_on = PostUiOn("KYTY_POST_NATIVO"), ui_on = PostUiOn("KYTY_UI_NATIVA");
@@ -137,6 +146,7 @@ constexpr double PuNsDisp = 2400.0; // ns por dispatch (ejecutor tabla 2435 ns)
 	if (m != 0) {
 		const char* src = (list != nullptr && list[0] != '\0') ? list
 		                  : solo_pu                            ? ""
+		                  : escena_sust                        ? (sombras_on ? "RenderShadowCascade,GBuffer" : "GBuffer")
 		                  : escena                             ? "RenderShadowCascade,DepthPrePass,GBuffer"
 		                                                       : "RenderShadowCascade";
 		if (post_on && g_want_n < MaxNames) Norm("PostProcessing", g_want[g_want_n++], sizeof(g_want[0]));
@@ -707,6 +717,31 @@ struct Shadow {
 	static constexpr uint32_t Copies = 8;
 	uint64_t copy_src[Copies] {}, copy_dst[Copies] {};
 	uint32_t copy_bytes[Copies] {}, ncopies = 0;
+	// (ESCENA NATIVA, rn-escena.h) Lo que un draw lee fuera de SH/CX: UCONFIG 0x240..0x27f (tipo de primitiva, tipo de
+	// indice, GE_INDX_OFFSET, reinicio de primitiva...), y el estado del CP de NUM_INSTANCES / INDEX_TYPE /
+	// INDEX_BUFFER_SIZE. Y una version por espacio (sube con cada cambio de un registro que no es user data): la clave
+	// de estado de cada draw se rehace solo si algo cambio.
+	static constexpr uint32_t UcBase = 0x240u, UcN = 64u;
+	uint32_t uc[UcN] {};
+	uint64_t uc_set   = 0;
+	uint32_t ninst    = 1;
+	bool     ninst_set = false;
+	uint32_t isize    = 0;
+	bool     isize_set = false;
+	int32_t  itype    = -1; // (crudo: 0 16 bits, 1 32 bits, 2 8 bits; -1 sin poner)
+	uint32_t cx_ver = 0, sh_ver = 0, uc_ver = 0;
+	void     SetUc(uint32_t r, uint32_t v) {
+        if (r < UcBase || r >= UcBase + UcN) return;
+        const uint32_t i = r - UcBase;
+        if ((uc_set >> i & 1u) != 0 && uc[i] == v) return;
+        uc[i] = v;
+        uc_set |= 1ull << i;
+        ++uc_ver;
+        if (r == 0x243u) itype = static_cast<int32_t>(v & 3u);
+	}
+	[[nodiscard]] static bool ShUserData(uint32_t r) {
+		return (r >= 0x0cu && r <= 0x2bu) || (r >= 0x8cu && r <= 0xabu) || (r >= 0x10cu && r <= 0x12bu) || r >= 0x200u;
+	}
 	void     Reset() {
         std::memset(sh_set, 0, sizeof(sh_set));
         std::memset(cx_set, 0, sizeof(cx_set));
@@ -714,12 +749,18 @@ struct Shadow {
         idx_set = args_set = dargs_set = false;
         index32 = -1;
         ncopies = 0;
+        uc_set = 0;
+        ninst = 1, ninst_set = false;
+        isize = 0, isize_set = false;
+        itype = -1;
+        ++cx_ver, ++sh_ver, ++uc_ver;
         es_src = ps_src = nullptr;
         ud_gs0_src = ud_ps0_src = nullptr;
         es_kind = ps_kind = 0;
 	}
 	void SetSh(uint32_t r, uint32_t v) {
 		if (r >= P::SH_NUM) return;
+		if (!ShUserData(r) && (!HasSh(r) || sh[r] != v)) ++sh_ver;
 		sh[r] = v;
 		sh_set[r >> 6u] |= 1ull << (r & 63u);
 	}
@@ -738,6 +779,7 @@ struct Shadow {
 	}
 	void SetCx(uint32_t r, uint32_t v) {
 		if (r >= P::CX_NUM) return;
+		if (!HasCx(r) || cx[r] != v) ++cx_ver;
 		cx[r] = v;
 		cx_set[r >> 6u] |= 1ull << (r & 63u);
 	}
@@ -759,6 +801,7 @@ struct Cap {
 	uint32_t                 raros = 0;           // (F2b) rotos, trozos (otro bloque): nada del ambito es sustituible
 	const uint32_t*          tras_raro = nullptr; // (F2b) tras el ultimo paso / copia / dispatch / desconocido del ambito
 	bool                     sombras = false;     // (F2b) rn-sombras sigue esta captura
+	uint32_t                 esc_bloq = 0;        // (ESCENA NATIVA) paquetes que el escena nativa no puede dejar fuera de orden
 	Shadow                   s;
 };
 // Una captura abierta mas de ~0,3 s (1e9 ciclos TSC) no se cerro con su ambito (DCB enviada sin el, otra cosa): se
@@ -769,6 +812,7 @@ inline Cap                g_caps[MaxCaps];
 inline std::atomic<int>   g_open {0};
 inline std::atomic_flag   g_caps_lock = ATOMIC_FLAG_INIT;
 inline bool              g_cap_f3[MaxCaps] {}; // (F3a/F3b) rn-prepaso sigue esta captura (DepthPrePass / GBuffer)
+inline bool              g_cap_esc[MaxCaps] {}; // (ESCENA NATIVA) rn-escena sigue esta captura (GBuffer)
 
 [[nodiscard]] inline Cap* Find(const void* buf) {
 	if (g_open.load(std::memory_order_relaxed) == 0) return nullptr;
@@ -1123,6 +1167,7 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 	}
 	if (c.sombras) RnSombras::OnDraw(static_cast<uint32_t>(&c - g_caps), r, packet); // (F2b: a la lista de Vulkan del pase)
 	if (g_cap_f3[&c - g_caps]) RnPrepaso::OnDraw(static_cast<uint32_t>(&c - g_caps), s, packet, len); // (F3a/F3b)
+	if (g_cap_esc[&c - g_caps]) RnEscena::OnDraw(static_cast<uint32_t>(&c - g_caps), s, packet, len); // (ESCENA NATIVA)
 	std::atomic_thread_fence(std::memory_order_release);
 	r.key.store(reinterpret_cast<uint64_t>(packet), std::memory_order_relaxed);
 	r.gen.store((g0 | 1u) + 1u, std::memory_order_release);
@@ -1227,6 +1272,10 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 			case P::IT_NOP: {
 				const uint32_t r = (h >> 2u) & (P::R_NUM - 1u);
 				if (r != P::R_ZERO) Add(c.pass, CPasos), c.tras_raro = b + len; // (RELEASE_MEM / ACQUIRE_MEM / ... del Agc: pasos)
+				// (ESCENA NATIVA) Las etiquetas, barreras de cache y marcas del perfilador pueden ir despues de los draws del
+				// pase; lo demas (escrituras del CP, DMA, estado de contexto, flip...) no.
+				if (r != P::R_ZERO && r != P::R_RELEASE_MEM && r != P::R_ACQUIRE_MEM && r != P::R_PUSH_MARKER && r != P::R_POP_MARKER)
+					++c.esc_bloq;
 				break;
 			}
 			case P::IT_SET_SH_REG:
@@ -1240,13 +1289,14 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 			case P::IT_SET_SH_REG_INDIRECT: {
 				const uint64_t tp = __rdtsc();
 				if (len != 5u || !PairsP(b, [&](uint32_t r, uint32_t v, const uint32_t* src) { s.SetShFrom(r, v, src, 2u); }))
-					Add(c.pass, CDesconocidos), c.tras_raro = b + len;
+					Add(c.pass, CDesconocidos), c.tras_raro = b + len, ++c.esc_bloq;
 				Add(c.pass, CCicPairs, __rdtsc() - tp);
 				break;
 			}
 			case P::IT_SET_CONTEXT_REG_INDIRECT: {
 				const uint64_t tp = __rdtsc();
-				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetCx(r, v); })) Add(c.pass, CDesconocidos), c.tras_raro = b + len;
+				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetCx(r, v); }))
+					Add(c.pass, CDesconocidos), c.tras_raro = b + len, ++c.esc_bloq;
 				Add(c.pass, CCicPairs, __rdtsc() - tp);
 				break;
 			}
@@ -1267,6 +1317,28 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 				break;
 			case P::IT_SET_UCONFIG_REG_INDEX:
 				if (len == 3u && (b[1] & 0xffffu) == 0x243u) s.index32 = (b[2] & 3u) == 1u ? 1 : 0; // (VGT_INDEX_TYPE)
+				if (len >= 3u)
+					for (uint32_t i = 0; i < len - 2u; ++i) s.SetUc((b[1] & 0xffffu) + i, b[2u + i]); // (ESCENA NATIVA)
+				break;
+			case P::IT_SET_UCONFIG_REG:
+				if (len >= 3u)
+					for (uint32_t i = 0; i < len - 2u; ++i) s.SetUc((b[1] & 0xffffu) + i, b[2u + i]); // (ESCENA NATIVA)
+				break;
+			case P::IT_SET_UCONFIG_REG_INDIRECT:
+				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetUc(r & 0xffffu, v); })) ++c.esc_bloq; // (ESCENA NATIVA)
+				break;
+			case P::IT_INDEX_TYPE: // (ESCENA NATIVA: como CommandProcessor::SetIndexType)
+				if (len >= 2u) {
+					s.itype   = static_cast<int32_t>(b[1] & 3u);
+					s.index32 = (b[1] & 3u) == 1u ? 1 : 0;
+					++s.uc_ver;
+				}
+				break;
+			case P::IT_INDEX_BUFFER_SIZE:
+				if (len >= 2u) s.isize = b[1], s.isize_set = true;
+				break;
+			case P::IT_NUM_INSTANCES:
+				if (len >= 2u) s.ninst = b[1], s.ninst_set = true;
 				break;
 			case P::IT_DMA_DATA:
 				// (AgcDcbDmaData: src/dst de memoria = modo 0; la cuenta en los 26 bits bajos de la ultima palabra)
@@ -1280,17 +1352,14 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 				} else {
 					Add(c.pass, CPasos), c.tras_raro = b + len;
 				}
+				++c.esc_bloq; // (ESCENA NATIVA: una copia del CP en medio del pase)
 				break;
-			case P::IT_SET_UCONFIG_REG:
-			case P::IT_SET_UCONFIG_REG_INDIRECT:
-			case P::IT_INDEX_TYPE:
-			case P::IT_INDEX_BUFFER_SIZE:
-			case P::IT_NUM_INSTANCES: break;
 			case P::IT_DISPATCH_DIRECT:
 				CopiaLineal(c, b, len); // (la copia de la vista de la cascada a la camara: dispatch de cs_memset32)
 				[[fallthrough]];
 			case P::IT_DISPATCH_INDIRECT:
 				Add(c.pass, CDispatches), c.tras_raro = b + len;
+				++c.esc_bloq; // (ESCENA NATIVA: un dispatch entre los draws del pase)
 				EmitDispatch(c, b, len); // (F6: a la lista, VERIFICAR en el hilo de render)
 				break;
 			default:
@@ -1298,6 +1367,7 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 					Emit(c, b, len);
 				} else {
 					Add(c.pass, CDesconocidos), c.tras_raro = b + len;
+					++c.esc_bloq; // (ESCENA NATIVA)
 					g_unknown_op[op].fetch_add(1, std::memory_order_relaxed);
 				}
 				break;
@@ -1333,6 +1403,7 @@ inline void OnAlloc(const void* buf, const uint32_t* before, const uint32_t* ptr
 		Add(c->pass, CCaducadas);
 		if (c->sombras) RnSombras::OnAbort(static_cast<uint32_t>(c - g_caps));
 		if (g_cap_f3[c - g_caps]) RnPrepaso::OnAbort(static_cast<uint32_t>(c - g_caps));
+		if (g_cap_esc[c - g_caps]) RnEscena::OnAbort(static_cast<uint32_t>(c - g_caps));
 		Close(c);
 		return;
 	}
@@ -1364,6 +1435,7 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 		Add(c->pass, CCaducadas);
 		if (c->sombras) RnSombras::OnAbort(static_cast<uint32_t>(c - g_caps));
 		if (g_cap_f3[c - g_caps]) RnPrepaso::OnAbort(static_cast<uint32_t>(c - g_caps));
+		if (g_cap_esc[c - g_caps]) RnEscena::OnAbort(static_cast<uint32_t>(c - g_caps));
 		Close(c);
 		c = nullptr;
 	}
@@ -1380,6 +1452,7 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 		Add(c->pass, CCerradas);
 		if (c->sombras) RnSombras::OnClose(static_cast<uint32_t>(c - g_caps), cmd, c->raros, c->tras_raro); // (F2b: grabar y asociar)
 		if (g_cap_f3[c - g_caps]) RnPrepaso::OnClose(static_cast<uint32_t>(c - g_caps), cmd); // (F3b: grabar y asociar)
+		if (g_cap_esc[c - g_caps]) RnEscena::OnClose(static_cast<uint32_t>(c - g_caps), cmd, c->raros + c->esc_bloq); // (ESCENA NATIVA)
 		Close(c);
 		return;
 	}
@@ -1395,6 +1468,7 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 	c->opened_tsc = __rdtsc();
 	c->raros      = 0;
 	c->tras_raro  = nullptr;
+	c->esc_bloq   = 0;
 	c->s.Reset();
 	// (F2b) Una cascada de sombras con rn-sombras activo: su lista de Vulkan se abre con el ambito (rn-envio).
 	c->sombras = g_pass_shadow[pass] && RnSombras::Activo();
@@ -1402,6 +1476,9 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 	// (F3a/F3b) DepthPrePass / GBuffer con rn-prepaso activo: descripcion, inventario y lista de Vulkan del ambito.
 	g_cap_f3[c - g_caps] = g_pass_f3[pass] != 0 && RnPrepaso::Activo();
 	if (g_cap_f3[c - g_caps]) RnPrepaso::OnOpen(static_cast<uint32_t>(c - g_caps), g_pass_f3[pass] == 2, cmd);
+	// (ESCENA NATIVA, rn-escena.h) El GBuffer con KYTY_ESCENA_NATIVA=2/3: su lista de Vulkan se graba al cerrarse.
+	g_cap_esc[c - g_caps] = g_pass_f3[pass] == 2 && RnEscena::Activo();
+	if (g_cap_esc[c - g_caps]) RnEscena::OnOpen(static_cast<uint32_t>(c - g_caps), cmd + 8);
 	Add(pass, CInstancias);
 }
 
