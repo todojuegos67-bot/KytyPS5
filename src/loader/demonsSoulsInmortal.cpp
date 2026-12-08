@@ -938,10 +938,10 @@ bool Around(float radio, uint64_t* player_out, float pp[3], Near* out, int* n_ou
 		if (!(d <= radio)) continue;
 		if (*n_out < max) out[(*n_out)++] = {d, c};
 		else {
-			int far = 0;
+			int lejos = 0;
 			for (int k = 1; k < max; k++)
-				if (out[k].d > out[far].d) far = k;
-			if (d < out[far].d) out[far] = {d, c};
+				if (out[k].d > out[lejos].d) lejos = k;
+			if (d < out[lejos].d) out[lejos] = {d, c};
 		}
 	}
 	std::sort(out, out + *n_out, [](const Near& a, const Near& b) { return a.d < b.d; });
@@ -961,9 +961,9 @@ void Mark(std::string how) {
 	Clock(hora, sizeof(hora));
 	uint64_t pl = 0;
 	float    pp[3] {};
-	Near     near[24];
+	Near     cerca[24];
 	int      n  = 0;
-	const bool ok = Around(15.0f, &pl, pp, near, &n, 24);
+	const bool ok = Around(15.0f, &pl, pp, cerca, &n, 24);
 	uint8_t  g_nodead = 0, g_nodmg = 0, g_nohit = 0, g_noatk = 0, g_nomove = 0;
 	if (g_base != 0) {
 		Det::Gr(g_base + Det::kAllNoDead, &g_nodead);
@@ -981,9 +981,9 @@ void Mark(std::string how) {
 		            static_cast<double>(pp[1]), static_cast<double>(pp[2]), n, g_nodead, g_nodmg, g_nohit, g_noatk, g_nomove);
 		for (int i = 0; i < n; i++) {
 			Chr x;
-			Read(near[i].chr, &x);
+			Read(cerca[i].chr, &x);
 			char line[1600];
-			Describe(x, near[i].d, line, sizeof(line));
+			Describe(x, cerca[i].d, line, sizeof(line));
 			const bool vivo = x.hp > 0 && x.dead != 1;
 			if (vivo && SinColision(x) != nullptr) sin_hb++;
 			if (vivo && (NoGolpeable(x) != nullptr || SinDano(x) != nullptr)) inmunes++;
@@ -1058,17 +1058,17 @@ void Line(const char* why, const Chr& x, float d, Seen* s, uint64_t now) {
 void Caza(const Ev& e, uint64_t now) {
 	uint64_t pl = 0;
 	float    pp[3] {};
-	Near     near[24];
+	Near     cerca[24];
 	int      n = 0;
-	if (!Around(e.tipo == 0 ? 15.0f : 2.0f, &pl, pp, near, &n, 24)) return;
+	if (!Around(e.tipo == 0 ? 15.0f : 2.0f, &pl, pp, cerca, &n, 24)) return;
 	if (e.tipo == 0) {
 		for (int i = 0; i < n; i++) {
 			uint32_t h = 0;
-			if (!Det::Gr(near[i].chr + 8, &h) || h != e.handle) continue;
+			if (!Det::Gr(cerca[i].chr + 8, &h) || h != e.handle) continue;
 			Chr x;
-			Read(near[i].chr, &x);
+			Read(cerca[i].chr, &x);
 			Seen* s = SeenOf(x.chr, x.model, x.id, now);
-			Line("el arma del jugador lo TOCO y NINGUN golpe conto (ver [golpes] SIN DANO)", x, near[i].d, s, now);
+			Line("el arma del jugador lo TOCO y NINGUN golpe conto (ver [golpes] SIN DANO)", x, cerca[i].d, s, now);
 			return;
 		}
 		return;
@@ -1076,9 +1076,9 @@ void Caza(const Ev& e, uint64_t now) {
 	float place[3] {}, yaw = 0;
 	if (!Loader::DemonsSoulsWarp::PlayerPlace(place, &yaw)) return;
 	for (int i = 0; i < n; i++) {
-		if (near[i].d > 1.6f) break;
+		if (cerca[i].d > 1.6f) break;
 		Chr x;
-		Read(near[i].chr, &x);
+		Read(cerca[i].chr, &x);
 		if (x.player || x.hp < 1 || x.dead == 1 || !x.has_pos) continue;
 		// delante: el angulo entre la direccion de la cara (yaw, como DemonsSoulsWarp::PlayerPlace) y el enemigo
 		const float dx = x.pos[0] - pp[0], dz = x.pos[2] - pp[2];
@@ -1087,7 +1087,7 @@ void Caza(const Ev& e, uint64_t now) {
 		const float fx = -std::sin(yaw), fz = -std::cos(yaw); // yaw = atan2(-dx, -dz) mirando hacia (dx, dz) (demonsSoulsWarp.cpp Glide)
 		if ((dx * fx + dz * fz) / len < 0.64f) continue; // fuera de ±50°
 		Seen* s = SeenOf(x.chr, x.model, x.id, now);
-		Line("ataque del jugador SIN CONTACTO con un enemigo vivo pegado delante", x, near[i].d, s, now);
+		Line("ataque del jugador SIN CONTACTO con un enemigo vivo pegado delante", x, cerca[i].d, s, now);
 	}
 }
 
@@ -1096,14 +1096,14 @@ void Scan(uint64_t now) {
 	if (map != g_seen_map) g_seen_map = map, g_seen_n = 0; // mapa nuevo: todo de nuevo
 	uint64_t pl = 0;
 	float    pp[3] {};
-	Near     near[48];
+	Near     cerca[48];
 	int      n = 0;
-	if (!Around(15.0f, &pl, pp, near, &n, 48)) return;
+	if (!Around(15.0f, &pl, pp, cerca, &n, 48)) return;
 	int32_t php = 0;
 	if (!Det::Gr(pl + 0x710, &php) || php < 1) return; // jugador muerto / recargando el mundo
 	for (int i = 0; i < n; i++) {
 		Chr x;
-		Read(near[i].chr, &x);
+		Read(cerca[i].chr, &x);
 		if (x.player || x.hp < 1 || x.dead == 1 || x.start_dead != 0 || (x.f57e & 0x2000000u) != 0) continue;
 		Seen* s = SeenOf(x.chr, x.model, x.id, now);
 		// motivos: 0 sin colision; 1 no golpeable; 2 sin daño (con la IA encendida: un enemigo activo)
@@ -1119,7 +1119,7 @@ void Scan(uint64_t now) {
 			static const char* const why[3] {"enemigo vivo con la IA encendida y SIN HITBOX desde hace >= 4 s",
 			                                 "enemigo vivo con la IA encendida y NO GOLPEABLE desde hace >= 4 s",
 			                                 "enemigo vivo con la IA encendida y SIN DAÑO desde hace >= 4 s"};
-			Line(why[k], x, near[i].d, s, now);
+			Line(why[k], x, cerca[i].d, s, now);
 		}
 	}
 }
