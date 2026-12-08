@@ -208,6 +208,34 @@ inline TablaRot g_novalida(14, nullptr);
 // primer draw tras un clear, una textura que es RT, una disposicion de feedback): valor = fotograma + 1; caduca a los
 // 600 fotogramas (el grabador vuelve a intentarlo y, si sigue igual, APRENDER lo vuelve a apuntar).
 inline TablaRot g_novalida_pos(14, nullptr);
+// (12-08e3) T# y S# de la ESCENA, publicados por APRENDER (el hilo de render, con lo que acaba de resolver el camino
+// normal para ese draw). La tabla de desc-mt (4096 huecos directos, DescMtState::tex) la reescribe cualquier draw de
+// cualquier pase del fotograma que pase por ResolveTexture: un T# del GBuffer, que fuera de aprender va por la tabla XPR
+// (no publica), quedaba pisado antes de que el hilo del juego lo buscara (log 20261208-224034: "sin entrada" 25424 con
+// 1570 aprendidos cada 5 s). Esta tabla es solo de la escena: clave (recurso del programa, T#) -> imagen y vista.
+struct TexE {
+	ShaderRecompiler::IR::DescriptorValue value;
+	TextureBinding                        binding;
+	uint64_t                              epoch = 0;
+};
+inline void BorrarTexE(const void* p) { delete static_cast<const TexE*>(p); }
+inline TablaRot g_tex_esc(16, BorrarTexE);
+// S#: clave (programa, indice, S#, vistas de las imagenes del draw) -> vk::Sampler (los de la cache de samplers viven
+// toda la partida).
+inline TablaRot g_smp_esc(15, nullptr);
+[[nodiscard]] inline uint64_t ClaveTex(const ShaderRecompiler::IR::ImageResource& res, const DescValue& v) {
+	uint64_t k = Mezcla(0x7e5u, reinterpret_cast<uint64_t>(&res));
+	for (const auto w: v.dwords) k = Mezcla(k, w);
+	return k | 1u;
+}
+[[nodiscard]] inline uint64_t ClaveSmp(const Program& prog, uint32_t i, const DescValue& v, std::span<const TextureBinding> imgs) {
+	uint64_t k = Mezcla(Mezcla(0x5a3u, reinterpret_cast<uint64_t>(&prog)), i);
+	for (const auto w: v.dwords) k = Mezcla(k, w);
+	for (const auto& t: imgs) k = Mezcla(k, reinterpret_cast<uint64_t>(static_cast<VkImageView>(t.image_view)));
+	return k | 1u;
+}
+// Presupuesto de trozos de aprender por fotograma (hilo de render): el aprender de un draw va por el camino normal.
+inline uint32_t g_trozos_fot = 0;
 [[nodiscard]] inline uint64_t ClavePos(uint64_t clave_estado, int64_t idx) { return Mezcla(clave_estado, 0x9e5u + static_cast<uint64_t>(idx)) | 1u; }
 [[nodiscard]] inline bool EsHueco(uint64_t clave_estado, int64_t idx, bool* por_posicion) {
 	*por_posicion = false;
@@ -455,6 +483,7 @@ void RenderExecutor::RnEscenaIniciar() {
 void RenderExecutor::RnEscenaFotograma() {
 	const uint64_t fot = RnEscena::g_fot.fetch_add(1, std::memory_order_relaxed) + 1;
 	RnEscena::Suma(RnEscena::CFot);
+	RnEsc::g_trozos_fot = 0;
 	RnEscena::BarrerTramos(fot);
 	if (RnEscena::t_fin != nullptr && RnEsc::g_rep_fot + 2 < fot) RnEscenaFin(); // (un tramo que nunca llego a su cierre)
 	auto& r = RnEsc::g_retiro;
@@ -492,10 +521,24 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p, in
 			RnEnvio::Descartar(d->lista);
 			d->lista = nullptr;
 		}
-		++seguidos;
-		if (!p->verificar && (!p->aprender || (seguidos > 16 && seguidos % 16 != 0))) {
-			RnEscena::Liberar(p); // (el tramo se traduce como siempre)
-			return false;
+		// (12-08e3) Un trozo de aprender (1 draw sin lista): fuera del contador de fallos seguidos (antes, sin ningun tramo
+		// sustituido, solo 1 de cada 16 aprendia: log 20261208-224034, 1570 aprendidos de 25112 trozos cada 5 s), con
+		// un presupuesto de 256 draws por fotograma.
+		const bool trozo = d == nullptr && p->draws.size() == 1;
+		if (trozo && !p->verificar) {
+			if (RnEsc::g_trozos_fot >= 256) {
+				RnEscena::g_et[RnEscena::EtTrozoSinPresupuesto].fetch_add(1, std::memory_order_relaxed);
+				RnEscena::Liberar(p);
+				return false;
+			}
+			++RnEsc::g_trozos_fot;
+			RnEscena::g_et[RnEscena::EtTrozoHecho].fetch_add(1, std::memory_order_relaxed);
+		} else {
+			++seguidos;
+			if (!p->verificar && (!p->aprender || (seguidos > 16 && seguidos % 16 != 0))) {
+				RnEscena::Liberar(p); // (el tramo se traduce como siempre)
+				return false;
+			}
 		}
 		RnEscena::Suma(RnEscena::CAprender);
 		RnEscena::t_pase    = p;
@@ -751,6 +794,36 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 			if (st.depth_info.image_id && t.image_id == st.depth_info.image_id) return no_valida(RnEscena::NvImagenRt);
 			for (uint32_t i = 0; i < st.color_count; ++i)
 				if (t.image_id == st.color_info[i].image_id) return no_valida(RnEscena::NvImagenRt);
+		}
+	}
+	// (12-08e3) Publicar los T# y S# de este draw (lo que el camino normal acaba de resolver) en la tabla de la escena.
+	{
+		const uint64_t ep = m_context.GetTextureCache().ResolutionEpoch();
+		for (uint32_t s = 0; s < n; ++s) {
+			const auto& b    = *pb[s];
+			const auto& prog = *b.runtime->program;
+			const auto& res  = b.runtime->resources;
+			for (uint32_t i = 0; i < b.images.size() && i < res.images.size() && i < prog.info.images.size(); ++i) {
+				const auto& t = b.images[i];
+				if (!t.image_id || t.desc.type != TextureCache::BindingType::Texture) continue;
+				const uint64_t k   = ClaveTex(prog.info.images[i], res.images[i]);
+				const auto*    old = static_cast<const TexE*>(g_tex_esc.Buscar(k));
+				if (old != nullptr && old->value == res.images[i] && old->binding.image_id == t.image_id &&
+				    old->binding.image_view == t.image_view && old->epoch == ep)
+					continue;
+				bool        lleno = false;
+				const void* prev  = g_tex_esc.Poner(k, new TexE {res.images[i], t, ep}, &lleno);
+				Retirar(prev, BorrarTexE);
+				RnEscena::g_et[RnEscena::EtTexPub].fetch_add(1, std::memory_order_relaxed);
+			}
+			for (uint32_t i = 0; i < b.samplers.size() && i < res.samplers.size(); ++i) {
+				if (!b.samplers[i]) continue;
+				const uint64_t k = ClaveSmp(prog, i, res.samplers[i], b.images);
+				if (g_smp_esc.Buscar(k) == static_cast<const void*>(static_cast<VkSampler>(b.samplers[i]))) continue;
+				bool lleno = false;
+				(void)g_smp_esc.Poner(k, static_cast<const void*>(static_cast<VkSampler>(b.samplers[i])), &lleno);
+				RnEscena::g_et[RnEscena::EtSmpPub].fetch_add(1, std::memory_order_relaxed);
+			}
 		}
 	}
 	// ---- user data de cada etapa como lo tiene el hilo del juego ----
@@ -1274,7 +1347,9 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				const uint32_t reg = lay.user_data_registers[k];
 				if (reg >= prog.user_data_base && reg - prog.user_data_base < udv[s].size()) pb.shader_data[k] = udv[s][reg - prog.user_data_base];
 			}
-			if (lay.memory_offset_dword > pb.shader_data.size()) RN_ESC_HUECO(RnEscena::CJDescriptores);
+			if (lay.memory_offset_dword > pb.shader_data.size()) {
+				RnEscena::g_dw[RnEscena::DwMemOff].fetch_add(1, std::memory_order_relaxed); RN_ESC_HUECO(RnEscena::CJDescriptores);
+			}
 			std::fill(pb.shader_data.begin() + lay.memory_offset_dword, pb.shader_data.end(), 0u);
 			// imagenes (antes: la LOD stats las lee de los T# nuevos)
 			for (uint32_t i = 0; i < iv.size(); ++i) {
@@ -1291,7 +1366,20 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				// nada se registro sobre sus paginas (anillo, como TryReuseSampledImage en modo paginas); (2) si no hay
 				// entrada, el hueco APRENDE (trozo de 1 draw por el camino normal: publica el T#) y el fotograma siguiente vale.
 				int why = 0;
-				if (!ResolveTextureMt(prog.info.images[i], iv[i], tb, true, &why)) {
+				bool de_escena = false;
+				if (const auto* te = static_cast<const TexE*>(g_tex_esc.Buscar(ClaveTex(prog.info.images[i], iv[i])));
+				    te != nullptr && te->value == iv[i]) {
+					vk::ImageLayout lay = vk::ImageLayout::eUndefined;
+					if (m_context.GetTextureCache().PeekSampledImageMt(te->binding.image_id, te->binding.desc, te->epoch, lay, true) == 1) {
+						tb         = te->binding;
+						tb.layout  = lay;
+						de_escena  = true;
+						RnEscena::g_et[RnEscena::EtTexHit].fetch_add(1, std::memory_order_relaxed);
+					} else {
+						RnEscena::g_et[RnEscena::EtTexMal].fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+				if (!de_escena && !ResolveTextureMt(prog.info.images[i], iv[i], tb, true, &why)) {
 					static constexpr RnEscena::ImgWhy m[6] {RnEscena::ImImagenMal, RnEscena::ImNoMuestreada, RnEscena::ImSinEstado,
 					                                        RnEscena::ImSinEntrada, RnEscena::ImEpoca, RnEscena::ImImagenMal};
 					RnEscena::g_img[m[why >= 0 && why < 6 ? why : 0]].fetch_add(1, std::memory_order_relaxed);
@@ -1317,7 +1405,13 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 					continue;
 				}
 				vk::Sampler sm;
-				if (!ResolveSamplerMt(prog, i, sv[i], pb.images, sm) || !sm) RN_ESC_HUECO(RnEscena::CJDescriptores);
+				if (const void* e = g_smp_esc.Buscar(ClaveSmp(prog, i, sv[i], pb.images)); e != nullptr) {
+					sm = vk::Sampler(static_cast<VkSampler>(const_cast<void*>(e)));
+					RnEscena::g_et[RnEscena::EtSmpHit].fetch_add(1, std::memory_order_relaxed);
+				} else if (!ResolveSamplerMt(prog, i, sv[i], pb.images, sm) || !sm) {
+					RnEscena::g_dw[RnEscena::DwSampler].fetch_add(1, std::memory_order_relaxed);
+					RN_ESC_FALTA(RnEscena::CJDescriptores); // (el trozo de aprender publica el S#)
+				}
 				pb.samplers.push_back(sm);
 			}
 			// buferes
@@ -1339,18 +1433,27 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				} else {
 					vk::Buffer hb;
 					uint64_t   off = 0;
-					if (size <= r->max_range && buffers.FindStorageBufferMt(addr, size, hb, off)) {
+					// (12-08e3) como los indices: una lectura de vuelta pendiente no impide usar el VkBuffer (lo lee la GPU;
+					// lo que la CPU escribio lo sube ANTES con ObtainBuffer)
+					bool pend_b = false;
+					if (size <= r->max_range && buffers.FindGpuReadBufferMt(addr, size, hb, off, &pend_b) == 0) {
 						const uint64_t al = off - off % r->align;
-						if (off - al >= 256) RN_ESC_HUECO(RnEscena::CJBuferes);
+						if (off - al >= 256) {
+							RnEscena::g_dw[RnEscena::DwBufAlin].fetch_add(1, std::memory_order_relaxed); RN_ESC_HUECO(RnEscena::CJBuferes);
+						}
 						ajuste = static_cast<uint32_t>(off - al);
 						view   = {hb, al, size + ajuste};
 						nota_buf(addr, size, hb, off);
 					} else if (size <= 4096) { // (memoria de la CPU sin bufer registrado: copia al anillo)
 						const auto up = RnEnvio::Subir(l, size, r->align);
 						if (up.cpu == nullptr) return fallo(RnEscena::CJAnillo);
-						if (!RenderNativo::Lee(addr, up.cpu, size)) RN_ESC_HUECO(RnEscena::CJBuferes);
+						if (!RenderNativo::Lee(addr, up.cpu, size)) {
+							RnEscena::g_dw[RnEscena::DwBufLee].fetch_add(1, std::memory_order_relaxed); RN_ESC_HUECO(RnEscena::CJBuferes);
+						}
 						view = {vk::Buffer(up.bufer), up.offset, size};
 					} else {
+						if (size > r->max_range) RnEscena::g_dw[RnEscena::DwBufGrande].fetch_add(1, std::memory_order_relaxed);
+						else RnEscena::g_dw[RnEscena::DwBufSinReg].fetch_add(1, std::memory_order_relaxed);
 						RN_ESC_HUECO(RnEscena::CJBuferes);
 					}
 					pb.buffer_sources.push_back({addr, size, {}});
@@ -1375,14 +1478,20 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 					if (es_dato[w] == 0) fl[w] = er.flat[w];
 			}
 			if (er.flat_bind) {
-				if (fl.empty()) RN_ESC_HUECO(RnEscena::CJDescriptores);
+				if (fl.empty()) {
+					RnEscena::g_dw[RnEscena::DwFlat].fetch_add(1, std::memory_order_relaxed);
+					RN_ESC_HUECO(RnEscena::CJDescriptores);
+				}
 				const auto up = RnEnvio::Subir(l, fl.size() * 4u, 256);
 				if (up.cpu == nullptr) return fallo(RnEscena::CJAnillo);
 				std::memcpy(up.cpu, fl.data(), fl.size() * 4u);
 				pb.flattened_srt = {vk::Buffer(up.bufer), up.offset, fl.size() * 4u};
 			}
 			if (er.sd_bind) {
-				if (pb.shader_data.empty()) RN_ESC_HUECO(RnEscena::CJDescriptores);
+				if (pb.shader_data.empty()) {
+					RnEscena::g_dw[RnEscena::DwSd].fetch_add(1, std::memory_order_relaxed);
+					RN_ESC_HUECO(RnEscena::CJDescriptores);
+				}
 				const auto up = RnEnvio::Subir(l, pb.shader_data.size() * 4u, 256);
 				if (up.cpu == nullptr) return fallo(RnEscena::CJAnillo);
 				std::memcpy(up.cpu, pb.shader_data.data(), pb.shader_data.size() * 4u);
@@ -1392,8 +1501,10 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		}
 		DescriptorSetBuilderMt::Output out;
 		if (!h.builder->Build(vk::PipelineBindPoint::eGraphics, *r->pipe, std::span<const PreparedBindings* const>(pr.data(), r->n), gen,
-		                      out))
+		                      out)) {
+			RnEscena::g_dw[RnEscena::DwBuild].fetch_add(1, std::memory_order_relaxed);
 			RN_ESC_HUECO(RnEscena::CJDescriptores);
+		}
 		// ---- huella (=3) ----
 		if (verif) {
 			auto& hj = dt->huellas[di];

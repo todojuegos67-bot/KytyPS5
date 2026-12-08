@@ -143,6 +143,15 @@ inline std::atomic<uint64_t> g_idx[IwN] {};
 // entonces), la imagen ya no vale, y resuelta pero no utilizable (sin imagen / disposicion / almacenamiento).
 enum ImgWhy : uint32_t { ImNoMuestreada, ImSinEstado, ImSinEntrada, ImEpoca, ImImagenMal, ImNoUsable, ImRtLista, ImDosDisp, ImN };
 inline std::atomic<uint64_t> g_img[ImN] {};
+// (12-08e3) T# / S# de la tabla propia de la escena (la publica APRENDER): encontrados, encontrados pero la imagen ya no
+// vale; S# encontrados. Trozos de aprender: traducidos, sin presupuesto este fotograma.
+enum EscTex : uint32_t { EtTexHit, EtTexMal, EtSmpHit, EtTexPub, EtSmpPub, EtTrozoHecho, EtTrozoSinPresupuesto, EtN };
+inline std::atomic<uint64_t> g_et[EtN] {};
+// (12-08e3) "descriptores": desplazamiento de memoria fuera del shader data, sampler sin resolver, SRT aplanado vacio,
+// shader data vacio, Build (pool / disposicion). "buferes": desplazamiento >= 256 tras alinear, lectura de la CPU fallida
+// (copia al anillo), bufer > 4 KiB sin registrar, bufer de mas de maxStorageBufferRange.
+enum DescWhy : uint32_t { DwMemOff, DwSampler, DwFlat, DwSd, DwBuild, DwBufAlin, DwBufLee, DwBufSinReg, DwBufGrande, DwN };
+inline std::atomic<uint64_t> g_dw[DwN] {};
 inline void                  Suma(Cuenta c, uint64_t n = 1) { g_c[c].fetch_add(n, std::memory_order_relaxed); }
 
 [[nodiscard]] inline uint64_t Mezcla(uint64_t h, uint64_t v) {
