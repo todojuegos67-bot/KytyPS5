@@ -438,6 +438,9 @@ public:
 	}
 	// The buffers no binding used for a while go (RunGarbageCollector, once a flip).
 	void RetireStaleBuffers(uint64_t tick);
+	// (mundo-retiro, KYTY_MUNDO_RETIRO; local/mundo-retiro.h) Tras un cambio de mundo, los bufferes sin uso real desde el
+	// cambio se retiran poco a poco (RunGarbageCollector, una vez por flip); linea [mundo-retiro] cada 5 s.
+	void MundoRetiroPass(uint64_t tick);
 	// The buffers [vaddr, vaddr + size) holds whole go, after the guest unmapped it (GpuResourceManager::UnmapMemory).
 	void DeleteUnmappedBuffers(uint64_t vaddr, uint64_t size);
 	// Then a buffer the range holds in part, mapped in no more than half of it now, is cut to its mapped parts.

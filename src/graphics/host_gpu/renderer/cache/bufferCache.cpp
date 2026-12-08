@@ -145,6 +145,8 @@ uint64_t g_bufvram_evicted = 0, g_bufvram_evicted_bytes = 0, g_bufvram_dirty = 0
 #include "local/vram-emu.h" // (VRAM-EMU) sus asignaciones de VMA y CreateImage apuntadas con su dueno
 #include "local/vigila-viva.h" // (vigilancia-viva: KYTY_VIGILA_VIVA, diagnostico)
 #include "local/bda-acotada.h" // (bda-acotada: KYTY_BDA_ACOTADA)
+#include "local/mundo-retiro.h" // (mundo-retiro: KYTY_MUNDO_RETIRO)
+#include "local/prot-crece.h"  // (mundo-retiro: paginas vigiladas y ms de fallos en su linea)
 
 namespace Libs::Graphics {
 
@@ -1631,6 +1633,9 @@ bool BufferCache::TryGuestReadFromFeedback(uint64_t vaddr, uint64_t size, bool i
 
 void BufferCache::Register(BufferId id) {
 	ChangeRegister<true>(id);
+	// (mundo-retiro) Nacido ahora cuenta como usado ahora; uno movido o partido (Defragment, BufRamPass...) trae el sello
+	// de su origen.
+	if (m_slot_buffers[id].uso_tick == 0) m_slot_buffers[id].uso_tick = m_gc_tick;
 	// (Its allocation names it: a defragmentation pass's moves are allocations.)
 	if (m_graphics.game_buffer_pool != nullptr && m_slot_buffers[id].Allocation() != nullptr)
 		vmaSetAllocationUserData(m_graphics.allocator, m_slot_buffers[id].Allocation(),
@@ -1762,6 +1767,7 @@ void BufferCache::TouchBufferNow(const Buffer& buffer) {
 	if (!buffer.is_deleted) {
 		// (BDA-RETIRO) Todo uso real pasa por aqui; el recolector toca la LRU sin esto (RetireStaleBuffers).
 		if (buffer.bda_read) buffer.bda_use_ms = Rascar1::SelloMs(); // (rascar1: KYTY_SELLO_BDA, el ms del fotograma)
+		buffer.uso_tick = m_gc_tick; // (mundo-retiro: uso real)
 		m_lru_cache.Touch(buffer.lru_id, m_gc_tick);
 		if (buffer.lru_id < kBufGid) GestorMem::Tocar(g_buf_gid[buffer.lru_id].load(std::memory_order_relaxed)); // (M7)
 	}
@@ -4043,6 +4049,7 @@ void BufferCache::SplitUnmappedBuffers(uint64_t vaddr, uint64_t size) {
 			auto&      piece        = m_slot_buffers[ids[i]];
 			const auto [from, to]   = pieces[i];
 			piece.bda_read          = source.bda_read;
+			piece.uso_tick          = source.uso_tick; // (mundo-retiro: moverlo no es usarlo)
 			SetVulkanObjectNameF(m_graphics.device, piece.Handle(), "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", from,
 			                     to - from);
 			piece.CopyFrom(m_scheduler.Current(), source, from - begin, 0, to - from);
@@ -5320,8 +5327,10 @@ void BufferCache::EnsureBdaReadable(std::span<const GuestRange> ranges) {
 			if (held(page)) {
 				// (BDA-RETIRO) Una pagina con bufer ya registrado que la preparacion BDA lee: uso real de ese bufer.
 				if (const auto* owner_id = m_page_table.Find(page); owner_id != nullptr && *owner_id) {
-					if (auto* owner = m_slot_buffers.try_get(*owner_id); owner != nullptr && !owner->is_deleted && owner->bda_read)
-						BdaRetiro::Usado(*owner);
+					if (auto* owner = m_slot_buffers.try_get(*owner_id); owner != nullptr && !owner->is_deleted) {
+						if (owner->bda_read) BdaRetiro::Usado(*owner);
+						owner->uso_tick = m_gc_tick; // (mundo-retiro: la cabeza de una lectura BDA es uso real)
+					}
 				}
 				++page;
 				continue;
@@ -7551,8 +7560,10 @@ void BufferCache::RetireStaleBuffers(uint64_t tick) {
 		}
 		// (vigilancia-viva, KYTY_VIGILA_VIVA) El toque del recolector no es uso real: el sello bda_use_ms se queda como
 		// estaba (solo lo leen las lineas [bda-retiro] y [vigilancia-viva]; KYTY_BDA_RETIRO=1 va por la rama de arriba).
-		const int64_t vv_sello = buffer.bda_use_ms;
+		const int64_t  vv_sello = buffer.bda_use_ms;
+		const uint64_t mr_uso   = buffer.uso_tick; // (mundo-retiro) el toque del recolector no es uso real
 		TouchBuffer(buffer);
+		buffer.uso_tick = mr_uso;
 		if (buffer.bda_read && VigilaViva::On()) buffer.bda_use_ms = vv_sello;
 	}
 	if (stale.empty()) return;
@@ -7564,6 +7575,205 @@ void BufferCache::RetireStaleBuffers(uint64_t tick) {
 		DeleteBuffer(id);
 	}
 	LiveCounters::Add(LiveCounters::GcBufferDeletes, stale.size());
+}
+
+// (mundo-retiro, KYTY_MUNDO_RETIRO; local/mundo-retiro.h) Tras cada cambio de mundo, pasados GraciaMs y GraciaTicks, los
+// bufferes sin uso real desde el cambio (uso_tick < tick del cambio) se retiran unos pocos por flip: los limpios como un
+// estatico viejo (UntrackMemory + DeleteBuffer), los que tienen bytes de la GPU tras descargarlos a la memoria del juego
+// (lo mismo que RunGarbageCollector en nivel critico). Todos los que se quedaban para siempre (bda_read, escritos por la
+// GPU) y seguian vigilados y re-protegidos por la sincronia de region BDA sobre memoria que el mundo nuevo reutiliza.
+// Linea "[mundo-retiro]" al ver el cambio y cada 5 s.
+void BufferCache::MundoRetiroPass(uint64_t tick) {
+	const int modo = MundoRetiro::Modo();
+	if (modo == 0) return;
+	struct Estado {
+		uint32_t              visto        = 0;
+		uint64_t              cambio_tick  = 0;
+		int64_t               cambio_ms    = 0;
+		bool                  pendiente    = false;
+		std::vector<BufferId> candidatos;
+		size_t                pos          = 0;
+		int64_t               linea_ms     = 0;
+		uint64_t              win0 = 0, wr0 = 0, rd0 = 0, fault_us0 = 0, vp0 = 0, bda_f0 = 0, flips0 = 0;
+	};
+	static Estado e;
+	const int64_t ahora = BdaRetiro::AhoraMs();
+	// Censo (cada 5 s y en el cambio): bufferes vivos, los sin uso desde el ultimo cambio, sus bytes, bda_read y de la GPU.
+	const auto censo = [&](uint64_t desde, uint64_t* n, uint64_t* bytes, uint64_t* viejos, uint64_t* viejos_bytes,
+	                       uint64_t* viejos_gpu, uint64_t* viejos_bda) {
+		*n = *bytes = *viejos = *viejos_bytes = *viejos_gpu = *viejos_bda = 0;
+		m_slot_buffers.ForEach([&](auto id, const Buffer& b) {
+			if (id.index == NULL_BUFFER_ID.index || b.is_deleted.load(std::memory_order_relaxed) || b.Size() == 0) return;
+			++*n;
+			*bytes += b.Size();
+			if (b.uso_tick >= desde) return;
+			++*viejos;
+			*viejos_bytes += b.Size();
+			if (b.bda_read) *viejos_bda += b.Size();
+			else if (m_memory_tracker.IsRegionGpuModified(b.CpuAddress(), b.Size())) *viejos_gpu += b.Size();
+		});
+	};
+	const auto mib = [](uint64_t v) { return static_cast<unsigned long long>(v >> 20u); };
+	const uint32_t g = MundoRetiro::g_mundo.load(std::memory_order_acquire);
+	if (g != e.visto) {
+		// (El censo antes de mover el tick: lo que el mundo que se va no uso desde el cambio anterior.)
+		uint64_t n = 0, bytes = 0, viejos = 0, vb = 0, vg = 0, vbda = 0;
+		censo(e.cambio_tick, &n, &bytes, &viejos, &vb, &vg, &vbda);
+		const auto& c = MundoRetiro::g_mundo_actual;
+		std::printf("[mundo-retiro] cambio de mundo n.o %u (flip %llu): bufferes vigilados %llu (%llu MiB); del mundo que se va "
+		            "retirados %llu limpios (%llu MiB) + %llu con bytes de la GPU (%llu MiB, %llu MiB descargados), de ellos bda_read "
+		            "%llu (%llu MiB); se quedan sin uso desde el cambio anterior %llu (%llu MiB: bda_read %llu, con bytes de la GPU "
+		            "%llu); paginas vigiladas escritura %lld lectura %lld; en %lld s se retiran los que el mundo nuevo no use\n",
+		            g, static_cast<unsigned long long>(tick), static_cast<unsigned long long>(n), mib(bytes),
+		            static_cast<unsigned long long>(c.limpios), mib(c.limpios_bytes), static_cast<unsigned long long>(c.sucios),
+		            mib(c.sucios_bytes), mib(c.descargado), static_cast<unsigned long long>(c.bda), mib(c.bda_bytes),
+		            static_cast<unsigned long long>(viejos), mib(vb), mib(vbda), mib(vg),
+		            static_cast<long long>(ProtCrece::g_write_pages.load(std::memory_order_relaxed)),
+		            static_cast<long long>(ProtCrece::g_access_pages.load(std::memory_order_relaxed)),
+		            static_cast<long long>(MundoRetiro::GraciaMs / 1000));
+		std::fflush(stdout);
+		MundoRetiro::g_mundo_actual = {};
+		e.visto       = g;
+		e.cambio_tick = tick;
+		e.cambio_ms   = ahora;
+		e.pendiente   = true;
+		e.candidatos.clear();
+		e.pos = 0;
+	}
+	// La lista de candidatos, una vez pasada la gracia: lo que nadie uso desde el cambio.
+	if (e.pendiente && tick >= e.cambio_tick + MundoRetiro::GraciaTicks && ahora - e.cambio_ms >= MundoRetiro::GraciaMs) {
+		e.pendiente = false;
+		m_slot_buffers.ForEach([&](auto id, const Buffer& b) {
+			if (id.index == NULL_BUFFER_ID.index || b.is_deleted.load(std::memory_order_relaxed) || b.Size() == 0) return;
+			if (b.uso_tick >= e.cambio_tick || (modo == 2 && b.bda_read)) return;
+			e.candidatos.push_back(id);
+		});
+		e.pos = 0;
+		std::printf("[mundo-retiro] mundo n.o %u: %zu bufferes sin uso en %lld s desde el cambio; se retiran %u limpios y %u con "
+		            "bytes de la GPU (como mucho %llu MiB descargados) por fotograma\n",
+		            e.visto, e.candidatos.size(), static_cast<long long>((ahora - e.cambio_ms) / 1000), MundoRetiro::LimpiosPorFot,
+		            MundoRetiro::SuciosPorFot, mib(MundoRetiro::BytesGpuPorFot));
+		std::fflush(stdout);
+	}
+	if (e.pos < e.candidatos.size()) {
+		auto&                     c = MundoRetiro::g_mundo_actual;
+		uint32_t                  limpios = 0;
+		std::vector<BufferId>     sucios;
+		std::vector<DownloadCopy> copias;
+		uint64_t                  copia_bytes = 0;
+		bool                      drenado     = false;
+		for (; e.pos < e.candidatos.size() && limpios < MundoRetiro::LimpiosPorFot && sucios.size() < MundoRetiro::SuciosPorFot &&
+		       copia_bytes < MundoRetiro::BytesGpuPorFot;
+		     ++e.pos) {
+			const BufferId id     = e.candidatos[e.pos];
+			auto*          buffer = m_slot_buffers.try_get(id);
+			if (buffer == nullptr || buffer->is_deleted) continue;
+			if (buffer->uso_tick >= e.cambio_tick) { // (usado mientras esperaba su turno: se queda)
+				c.usados_despues++;
+				continue;
+			}
+			if (!drenado) { // (como el recolector: nada pendiente de leer de vuelta sobre lo que se borra)
+				DrainGuestReadback();
+				drenado = true;
+			}
+			const bool bda = buffer->bda_read;
+			m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer->CpuAddress(), buffer->Size(), "mundo-retiro");
+			if (m_memory_tracker.IsRegionGpuModified(buffer->CpuAddress(), buffer->Size())) {
+				m_memory_tracker.ForEachDownloadRange<false>(
+				    buffer->CpuAddress(), buffer->Size(),
+				    [&](uint64_t dirty_address, uint64_t dirty_size) noexcept {
+					    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, dirty_address, dirty_size, "mundo-retiro");
+				    },
+				    [&](uint64_t dirty_address, uint64_t dirty_size) noexcept {
+					    m_gpu_modified_ranges.ForEachIntersection(dirty_address, dirty_size, [&](RangeSet::Range range) {
+						    copias.push_back({buffer, range.address - buffer->CpuAddress(), range.address, range.size});
+						    copia_bytes += range.size;
+					    });
+				    });
+				sucios.push_back(id);
+				continue;
+			}
+			c.limpios++;
+			c.limpios_bytes += buffer->Size();
+			if (bda) c.bda++, c.bda_bytes += buffer->Size();
+			g_bufvram_evicted++;                        // (BUF-VRAM)
+			g_bufvram_evicted_bytes += buffer->Size(); // (BUF-VRAM)
+			m_memory_tracker.UntrackMemory(buffer->CpuAddress(), buffer->Size());
+			DeleteBuffer(id);
+			++limpios;
+		}
+		if (!sucios.empty()) {
+			if (!copias.empty()) DownloadBufferMemory(copias);
+			c.descargado += copia_bytes;
+			for (const auto id: sucios) {
+				auto& buffer = m_slot_buffers[id];
+				m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
+				if (m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size()) ||
+				    m_gpu_modified_ranges.Intersects(buffer.CpuAddress(), buffer.Size())) {
+					EXIT("BufferCache: mundo-retiro retained GPU ownership\n");
+				}
+				c.sucios++;
+				c.sucios_bytes += buffer.Size();
+				if (buffer.bda_read) c.bda++, c.bda_bytes += buffer.Size();
+				g_bufvram_dirty++;                       // (BUF-VRAM)
+				g_bufvram_dirty_bytes += buffer.Size(); // (BUF-VRAM)
+				m_memory_tracker.UntrackMemory(buffer.CpuAddress(), buffer.Size());
+				DeleteBuffer(id);
+			}
+		}
+		LiveCounters::Add(LiveCounters::GcBufferDeletes, limpios + sucios.size());
+		if (e.pos >= e.candidatos.size()) {
+			std::printf("[mundo-retiro] mundo n.o %u: retirada hecha en %lld s desde el cambio: %llu limpios (%llu MiB) + %llu con bytes "
+			            "de la GPU (%llu MiB, %llu MiB descargados), bda_read %llu (%llu MiB); usados antes de su turno (se quedan) %llu\n",
+			            e.visto, static_cast<long long>((ahora - e.cambio_ms) / 1000), static_cast<unsigned long long>(c.limpios),
+			            mib(c.limpios_bytes), static_cast<unsigned long long>(c.sucios), mib(c.sucios_bytes), mib(c.descargado),
+			            static_cast<unsigned long long>(c.bda), mib(c.bda_bytes), static_cast<unsigned long long>(c.usados_despues));
+			std::fflush(stdout);
+			e.candidatos.clear();
+			e.candidatos.shrink_to_fit();
+			e.pos = 0;
+		}
+	}
+	// Cada 5 s: lo vigilado, lo que sigue sin uso desde el cambio, fallos y su coste en los hilos del juego.
+	if (ahora - e.linea_ms >= 5000) {
+		const double   secs  = e.linea_ms == 0 ? 0.0 : static_cast<double>(ahora - e.linea_ms) / 1000.0;
+		const uint64_t win   = LiveCounters::Value(LiveCounters::WindowFault), wr = LiveCounters::Value(LiveCounters::WriteFault);
+		const uint64_t rd    = LiveCounters::Value(LiveCounters::ReadFault), bda_f = LiveCounters::Value(LiveCounters::BdaFaultPages);
+		const uint64_t fus   = ProtCrece::g_fault_us.load(std::memory_order_relaxed);
+		const uint64_t vp    = ProtCrece::g_vp_calls.load(std::memory_order_relaxed);
+		const uint64_t flips = tick;
+		if (secs > 0.0) {
+			uint64_t n = 0, bytes = 0, viejos = 0, vb = 0, vg = 0, vbda = 0;
+			censo(e.cambio_tick, &n, &bytes, &viejos, &vb, &vg, &vbda);
+			const double fot = flips > e.flips0 ? static_cast<double>(flips - e.flips0) : 1.0;
+			const auto&  c   = MundoRetiro::g_mundo_actual;
+			std::printf("[mundo-retiro] %.1f s, mundo n.o %u (%s): bufferes vigilados %llu (%llu MiB), sin uso desde el cambio %llu "
+			            "(%llu MiB: bda_read %llu, con bytes de la GPU %llu); retirados en este mundo %llu (%llu MiB); paginas "
+			            "vigiladas escritura %lld lectura %lld | fallos/s ventana %.0f escritura %.0f lectura %.0f (por fotograma "
+			            "%.0f / %.0f / %.1f) | liberaciones por fallo/hilo del juego %.1f ms/s | VirtualProtect %.0f/s | lecturas BDA "
+			            "sin bufer %.1f pag/s\n",
+			            secs, e.visto,
+			            e.pendiente ? "esperando la gracia" : e.pos < e.candidatos.size() ? "retirando" : "hecho",
+			            static_cast<unsigned long long>(n), mib(bytes), static_cast<unsigned long long>(viejos), mib(vb), mib(vbda),
+			            mib(vg), static_cast<unsigned long long>(c.limpios + c.sucios), mib(c.limpios_bytes + c.sucios_bytes),
+			            static_cast<long long>(ProtCrece::g_write_pages.load(std::memory_order_relaxed)),
+			            static_cast<long long>(ProtCrece::g_access_pages.load(std::memory_order_relaxed)),
+			            static_cast<double>(win - e.win0) / secs, static_cast<double>(wr - e.wr0) / secs,
+			            static_cast<double>(rd - e.rd0) / secs, static_cast<double>(win - e.win0) / fot,
+			            static_cast<double>(wr - e.wr0) / fot, static_cast<double>(rd - e.rd0) / fot,
+			            static_cast<double>(fus - e.fault_us0) / 1e3 / secs, static_cast<double>(vp - e.vp0) / secs,
+			            static_cast<double>(bda_f - e.bda_f0) / secs);
+			std::fflush(stdout);
+		}
+		e.linea_ms  = ahora;
+		e.win0      = win;
+		e.wr0       = wr;
+		e.rd0       = rd;
+		e.fault_us0 = fus;
+		e.vp0       = vp;
+		e.bda_f0    = bda_f;
+		e.flips0    = flips;
+	}
 }
 
 void BufferForceSystemMemory(bool on); // (BUF-RAM) streamBuffer.cpp
@@ -7675,6 +7885,7 @@ void BufferCache::BufRamPass(uint64_t tick) {
 		auto&       moved  = m_slot_buffers[moved_id];
 		const auto& source = m_slot_buffers[id];
 		moved.bda_read     = source.bda_read;
+		moved.uso_tick     = source.uso_tick; // (mundo-retiro: moverlo no es usarlo)
 		moved.IncreaseStreamScore(source.StreamScore());
 		if (to_ram) {
 			SetVulkanObjectNameF(m_graphics.device, moved.Handle(), "Kyty.GameBufferRam[guest=0x{:016x} size=0x{:x}]", begin, size);
@@ -7840,6 +8051,7 @@ bool BufferCache::MoveSpilledBufferBack() {
 	auto&       moved  = m_slot_buffers[moved_id];
 	const auto& source = m_slot_buffers[id];
 	moved.bda_read     = source.bda_read;
+	moved.uso_tick     = source.uso_tick; // (mundo-retiro: moverlo no es usarlo)
 	moved.IncreaseStreamScore(source.StreamScore());
 	SetVulkanObjectNameF(m_graphics.device, moved.Handle(), "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", begin,
 	                     size);
@@ -7989,6 +8201,7 @@ void BufferCache::Defragment(uint64_t tick) {
 		auto&       source = m_slot_buffers[id];
 		moved.AdoptAllocation(move.srcAllocation);
 		moved.bda_read = source.bda_read;
+		moved.uso_tick = source.uso_tick; // (mundo-retiro: moverlo no es usarlo)
 		moved.IncreaseStreamScore(source.StreamScore());
 		SetVulkanObjectNameF(m_graphics.device, moved.Handle(), "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", begin,
 		                     size);
@@ -8030,6 +8243,7 @@ void BufferCache::RunGarbageCollector(bool collect) {
 	VramBufReport(); // (VRAM-BUF)
 	const auto tick = m_gc_tick++;
 	RetireStaleBuffers(tick);
+	MundoRetiroPass(tick); // (mundo-retiro, KYTY_MUNDO_RETIRO)
 	// (vigilancia-viva, KYTY_VIGILA_VIVA=1; diagnostico) Cada 5 s: paginas vetadas y sin vigilancia, bufferes bda_read y su
 	// edad real, MB/fotograma subidos por causa, paginas re-vetadas por la sincronia de region. local/vigila-viva.h.
 	if (VigilaViva::On()) {

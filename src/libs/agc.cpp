@@ -1,5 +1,6 @@
 #include "local/cadena.h"
 #include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: solo mide)
+#include "local/mundo-retiro.h" // (mundo-retiro, KYTY_MUNDO_RETIRO)
 #include "libs/agc.h"
 
 #include "common/assert.h"
@@ -4609,6 +4610,9 @@ int KYTY_SYSV_ABI AgcDriverUnknownU9ueyEhSkF4() {
 void CullNativoReiniciarMundo(const char* por) {
 	// (volver-mundo) Los tamanos de lo que va por mapeo/rango/granulo, al dejar el mundo anterior (crece si algo se acumula).
 	Libs::LibKernel::Memory::ReportWorldStructures(por);
+	// (mundo-retiro, KYTY_MUNDO_RETIRO) Los bufferes de la cache sin uso desde aqui se retiran pasada la llegada
+	// (BufferCache::MundoRetiroPass, en el hilo de la GPU).
+	if (::MundoRetiro::Modo() != 0) ::MundoRetiro::NuevoMundo();
 	CullNativo::ReiniciarMundo(por);
 	// (sombras17) y la cache de mallas / tabla de texturas de las sombras nativas (claves por direccion del mundo anterior;
 	// llenas tras dos cargas: log 20261208-093731-159). Solo pide: el vaciado lo hace el hilo rn-mallas sin carreras con la GPU.

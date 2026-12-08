@@ -110,6 +110,9 @@ public:
 	// no lo toca: TouchBuffer del recolector no cuenta como uso (BufferCache::RetireStaleBuffers).
 	mutable int64_t bda_use_ms = 0; // (puesto por BufferCache::TouchBuffer, uso real; no por el recolector)
 	bool    bda_contado = false; // (BDA-RETIRO) ya mirado por el recolector una vez
+	// (mundo-retiro) m_gc_tick del recolector en el ultimo uso REAL (BufferCache::TouchBufferNow, el registro, la cabeza
+	// de una lectura BDA sobre el): el toque del recolector a los que guarda no lo cambia (RetireStaleBuffers).
+	mutable uint64_t uso_tick = 0;
 	// The command buffer (CommandScheduler::CommandSerial) that last recorded a copy or fill into it or an image's
 	// bytes (TextureCache::DownloadImageData): writes that need not synchronize their pages first (a shader's write
 	// does, BufferCache::ObtainBuffer). Uploads into it then stay in order in that buffer (UploadPrologue).

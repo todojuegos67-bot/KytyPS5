@@ -35,8 +35,22 @@ extern "C" {
 // Ghidra FUN_00bed650 in 01.007.000, loop at eboot+0xbed690) pauses each round and sleeps n microseconds only after
 // KYTY_TICKET_SPINS rounds (default 128, read at install: a short wait never sleeps, so no latency on big CPUs);
 // 0: the game's own loop. Port of crazyquark 60f49bff (Deck: 1% low 24.9 -> 27.8, worst frame 44 -> 37 ms).
+// (mundo-retiro 12-08) KYTY_ESPERAS: el tiempo de un trabajador del juego dormido aqui sin trabajo sale como
+// "ocio-trabajos" en "[esperas]"/"[pico-causa]" (antes caia en "expulsado o en un cerrojo sin gancho"). Definido en
+// local/f0-measure.cpp; sin KYTY_ESPERAS: un if de un bool estatico.
+namespace F0Measure {
+int64_t OcioInicio() noexcept;
+void    OcioFin(int64_t t0) noexcept;
+} // namespace F0Measure
+
 namespace Loader::DemonsSoulsIdle {
 namespace {
+struct OcioMedida {
+	int64_t t0 = F0Measure::OcioInicio();
+	~OcioMedida() {
+		if (t0 != 0) F0Measure::OcioFin(t0);
+	}
+};
 uint32_t TicketSpins() {
 	const auto spins = LiveSwitch::Find("ticket_spins", 128).load(std::memory_order_relaxed);
 	return spins < 1 ? 1u : spins > 1000000 ? 1000000u : static_cast<uint32_t>(spins);
@@ -51,6 +65,7 @@ std::atomic<int64_t>& TicketBackoffUs() {
 
 void KYTY_SYSV_ABI TicketBackoff() {
 	const Cadena::Espera cadena(Cadena::KTicket, nullptr); // (paso-largo)
+	const OcioMedida     ocio; // (mundo-retiro: ocio-trabajos)
 	if (const auto us = TicketBackoffUs().load(std::memory_order_relaxed); us > 0)
 		Common::Thread::SleepMicroWithoutSpinning(static_cast<uint32_t>(us));
 }
@@ -71,6 +86,7 @@ bool ColaVivaAntes() {
 
 void KYTY_SYSV_ABI WaitForWork() {
 	const Cadena::Espera cadena(Cadena::KOcio, nullptr); // (paso-largo)
+	const OcioMedida     ocio; // (mundo-retiro: ocio-trabajos)
 	if (ColaVivaAntes()) return;
 	OcioTrabajadores::Vuelta(50, SleepUs); // (ocio1) off: SleepUs(50), as before
 }
@@ -130,6 +146,7 @@ const BackoffAdapt& Adapt() {
 
 void KYTY_SYSV_ABI SpinBackoff(uint64_t last_activity_tsc) {
 	const Cadena::Espera cadena(Cadena::KJobs, nullptr); // (paso-largo)
+	const OcioMedida     ocio; // (mundo-retiro: ocio-trabajos)
 	auto us = kyty_local_spin_backoff_us.load(std::memory_order_relaxed);
 	if (const auto& a = Adapt(); a.on) {
 		const uint64_t now = TscNow();
