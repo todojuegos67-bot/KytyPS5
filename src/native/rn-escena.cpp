@@ -50,6 +50,7 @@ struct Est {
 	uint64_t           draws    = 0;     // draws del ambito (todos los tramos, tambien los de detras de un corte terminal)
 	bool               desborde = false; // (del tramo en curso)
 	bool               verificar = false, abierto = false;
+	uint64_t           ambito = 0;
 };
 Est g_est[RenderNativo::MaxCaps];
 
@@ -57,6 +58,7 @@ std::mutex          g_reserva_mx;
 std::vector<Pase*>  g_reserva;
 std::atomic<uint64_t> g_seq {0};
 std::atomic<uint32_t> g_verif_cont {0};
+std::atomic<uint64_t> g_ambito_seq {0};
 
 Pase* Nuevo() {
 	Pase* p = nullptr;
@@ -74,6 +76,8 @@ Pase* Nuevo() {
 	p->aprender  = true;
 	p->hueco     = -1;
 	p->idx_base  = 0;
+	p->hueco_aprender = false;
+	p->ambito         = 0;
 	p->draws.clear();
 	p->datos = nullptr;
 	p->t0    = RnEnvio::AhoraNs();
@@ -164,9 +168,11 @@ void OnOpen(uint32_t cap, const uint32_t* inicio) {
 	e.desborde  = false;
 	e.abierto   = true;
 	e.verificar = Modo() == 3 && (g_verif_cont.fetch_add(1, std::memory_order_relaxed) % VerificarN()) == 0;
+	e.ambito       = g_ambito_seq.fetch_add(1, std::memory_order_relaxed) + 1;
 	e.p            = Nuevo();
 	e.p->inicio    = inicio;
 	e.p->verificar = e.verificar; // (=3: todos los tramos del ambito)
+	e.p->ambito    = e.ambito;
 }
 
 void OnCorte(uint32_t cap, const uint32_t* fin, const uint32_t* sigue, Motivo m, bool terminal) {
@@ -183,6 +189,7 @@ void OnCorte(uint32_t cap, const uint32_t* fin, const uint32_t* sigue, Motivo m,
 	e.p            = Nuevo();
 	e.p->inicio    = sigue;
 	e.p->verificar = e.verificar;
+	e.p->ambito    = e.ambito;
 }
 
 void OnDraw(uint32_t cap, const Shadow& s, const uint32_t* packet, uint32_t len) {
@@ -270,7 +277,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros) {
 		while (p != nullptr) {
 			// (12-08c) El grabador para en un HUECO (un draw que la lista no puede llevar): lo grabado hasta ahi es un tramo,
 			// el draw lo traduce el emulador en su sitio y lo de detras es otro tramo (mismas notas: misma seq, idx_base).
-			p->hueco = -1;
+			p->hueco          = -1;
+			p->hueco_aprender = false;
 			if (ex == nullptr || g_grabar == nullptr) {
 				Suma(CJSinGrabador); // (se registra igual: el hilo de render aprende y fija el grabador)
 			} else {
@@ -289,7 +297,32 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros) {
 					resto->inicio    = tras;
 					resto->fin       = p->fin;
 					resto->verificar = p->verificar;
+					resto->ambito    = p->ambito;
 					resto->draws.assign(p->draws.begin() + static_cast<std::ptrdiff_t>(di) + 1, p->draws.end());
+					// (12-08d) el hilo de render salta el relleno de una palabra sin mirarlo (graphicsRun: 0x80000000 antes del
+					// punto de los tramos): el trozo empieza en el primer paquete de verdad, como OnDraw hace con el primero.
+					while (resto->inicio < resto->draws.front().paquete && *resto->inicio == 0x80000000u) ++resto->inicio;
+				}
+				// (12-08d) Un hueco por lo que falta (sin estructura / receta / traza): el draw va en su propio trozo de 1 draw
+				// SIN lista, que el hilo de render traduce APRENDIENDO (RnEscenaInicio sin datos -> aprender): la receta
+				// aparece y el fotograma siguiente el draw ya va en la lista. Antes (12-08c) el pase entero volvia al emulador en
+				// su primer draw sin receta (log 20261208-110402: "sin estructura" 1 + "sin receta" 4 por ambito = cada tramo,
+				// SUSTITUIDOS 0) y los demas draws del tramo nunca se intentaban.
+				if (p->hueco_aprender && piezas < 96) {
+					Pase* ap      = Nuevo();
+					ap->seq       = p->seq;
+					ap->idx_base  = p->idx_base + static_cast<int32_t>(di);
+					ap->inicio    = d.paquete;
+					ap->fin       = tras;
+					ap->verificar = false;
+					ap->aprender  = true;
+					ap->ambito    = p->ambito;
+					ap->draws.push_back(d);
+					if (Registrar(ap)) {
+						Suma(CTrozosAprender);
+					} else {
+						Liberar(ap);
+					}
 				}
 				p->fin = d.paquete;
 				p->draws.resize(di);
@@ -407,6 +440,32 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 	            static_cast<unsigned long long>(d[CABufer]), static_cast<unsigned long long>(d[CAImagen]),
 	            static_cast<unsigned long long>(d[CART]), static_cast<unsigned long long>(d[CAArgs]),
 	            static_cast<unsigned long long>(d[CAAnillo]), static_cast<unsigned long long>(d[CAEnviar]));
+	{
+		static uint64_t ant_f[FN] {}, ant_k[KdN] {}, ant_kc = 0;
+		uint64_t        df[FN], dk[KdN];
+		for (uint32_t i = 0; i < FN; ++i) {
+			const uint64_t v = g_forma[i].load(std::memory_order_relaxed);
+			df[i] = v - ant_f[i], ant_f[i] = v;
+		}
+		for (uint32_t i = 0; i < KdN; ++i) {
+			const uint64_t v = g_kdif[i].load(std::memory_order_relaxed);
+			dk[i] = v - ant_k[i], ant_k[i] = v;
+		}
+		const uint64_t kc = g_kdif_casos.load(std::memory_order_relaxed);
+		const uint64_t dkc = kc - ant_kc;
+		ant_kc             = kc;
+		const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+		std::printf("[escena-nativa] 12-08d: huecos por lo que falta %llu (trozos de aprender %llu), por user data heredado %llu, "
+		            "tablas rotadas %llu | forma: no indexado %llu, opcode %llu, varios argumentos %llu; indirectos con argumentos "
+		            "de la CPU (validos) %llu | ANTES argumentos de una imagen %llu\n",
+		            u(d[CHuecosFalta]), u(d[CTrozosAprender]), u(d[CHuecosUd]), u(d[CPRotaciones]), u(df[FNoIndexado]),
+		            u(df[FOpcode]), u(df[FVarios]), u(df[FIndCpu]), u(d[CAArgsImagen]));
+		std::printf("[escena-nativa] CLAVE inestable (estructura conocida, clave sin receta, contra la ultima clave de esa "
+		            "estructura): casos %llu | V# palabra 0 %llu, 1 %llu, 2 %llu, 3 %llu | T# 0 %llu, 1 %llu, 2 %llu, 3 %llu, 4 %llu, "
+		            "5 %llu, 6 %llu, 7 %llu | S# %llu | lectura fija/sin descriptor %llu | user data %llu\n",
+		            u(dkc), u(dk[KdV0]), u(dk[KdV1]), u(dk[KdV2]), u(dk[KdV3]), u(dk[KdT0]), u(dk[KdT1]), u(dk[KdT2]), u(dk[KdT3]),
+		            u(dk[KdT4]), u(dk[KdT5]), u(dk[KdT6]), u(dk[KdT7]), u(dk[KdS]), u(dk[KdFija]), u(dk[KdUd]));
+	}
 	if (Modo() == 3)
 		std::printf("[escena-nativa-verif] draws comparados %llu, IGUALES %llu (%.2f%%), sin huella %llu | distintos por grupo: "
 		            "pipeline %llu, vertices %llu, indices %llu, argumentos %llu, RT %llu, texturas %llu, samplers %llu, buferes %llu, "

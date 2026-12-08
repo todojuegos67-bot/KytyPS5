@@ -131,29 +131,12 @@ struct Datos {
 	std::deque<TextureBinding>         tb_propias;
 	std::vector<const Adjunto*>        adj;
 	std::vector<Receta*>               recetas;
+	std::vector<uint64_t>              args; // (12-08d) argumentos indirectos (ANTES: que no sean de una imagen)
 	std::vector<std::array<uint64_t, 9>> huellas; // (=3)
 	std::vector<uint8_t>               huella_ok;
 	uint32_t                           draws = 0;
 };
 
-// ---- tablas (un escritor: el hilo de render) ----
-inline RnEscena::Tabla g_estr(14);
-inline RnEscena::Tabla g_rec(16);
-// (12-08c) Claves de estado de draws que no pueden llevar receta (APRENDER: no valida): el grabador los deja como HUECO.
-inline RnEscena::Tabla g_novalida(14);
-// (12-08c) Lo mismo por POSICION (clave de estado + indice del draw en su tramo) para lo que depende del momento (el
-// primer draw tras un clear, una textura que es RT, una disposicion de feedback): valor = fotograma + 1; caduca a los
-// 600 fotogramas (el grabador vuelve a intentarlo y, si sigue igual, APRENDER lo vuelve a apuntar).
-inline RnEscena::Tabla g_novalida_pos(14);
-[[nodiscard]] inline uint64_t ClavePos(uint64_t clave_estado, int64_t idx) { return Mezcla(clave_estado, 0x9e5u + static_cast<uint64_t>(idx)) | 1u; }
-[[nodiscard]] inline bool EsHueco(uint64_t clave_estado, int64_t idx, bool* por_posicion) {
-	*por_posicion = false;
-	if (g_novalida.Buscar(clave_estado) != nullptr) return true;
-	const auto v = reinterpret_cast<uintptr_t>(g_novalida_pos.Buscar(ClavePos(clave_estado, idx)));
-	if (v == 0) return false;
-	*por_posicion = true;
-	return static_cast<uint64_t>(v) + 600u > RnEscena::g_fot.load(std::memory_order_relaxed);
-}
 struct Retiro {
 	uint64_t fot;
 	void (*fn)(const void*);
@@ -163,10 +146,75 @@ inline std::vector<Retiro> g_retiro; // (hilo de render)
 inline void Retirar(const void* p, void (*fn)(const void*)) {
 	if (p != nullptr) g_retiro.push_back({RnEscena::g_fot.load(std::memory_order_relaxed), fn, p});
 }
+
+// (12-08d) Una tabla que se VACIA al llenarse: el escritor (hilo de render) pone una tabla nueva vacia y la vieja, con lo
+// que tenga, se libera 8 fotogramas despues (los lectores del hilo del juego que la cargaron ya acabaron: ninguna lista
+// vive mas de 2 fotogramas). Antes la tabla de recetas se quedaba llena para siempre (log 20261208-110402: recetas
+// 65536, "tabla llena" ~11900 por ventana, nuevas 0): ninguna receta nueva se podia publicar.
+class TablaRot {
+public:
+	TablaRot(uint32_t log2, void (*borrar)(const void*)) : m_log2(log2), m_borrar(borrar), m_t(new RnEscena::Tabla(log2)) {}
+	TablaRot(const TablaRot&)            = delete;
+	TablaRot& operator=(const TablaRot&) = delete;
+	[[nodiscard]] const void* Buscar(uint64_t k) const { return m_t.load(std::memory_order_acquire)->Buscar(k); }
+	// (solo el escritor) como Tabla::Poner; a 3/4 (o llena) rota antes de poner.
+	const void* Poner(uint64_t k, const void* v, bool* lleno) {
+		auto* t = m_t.load(std::memory_order_relaxed);
+		if (t->Tamano() >= t->Capacidad() / 4u * 3u) t = Rotar();
+		const void* prev = t->Poner(k, v, lleno);
+		if (*lleno) { // (64 sondeos ocupados antes de 3/4: rota y lo pone en la nueva)
+			t    = Rotar();
+			prev = t->Poner(k, v, lleno);
+		}
+		return prev;
+	}
+	[[nodiscard]] uint32_t Tamano() const { return m_t.load(std::memory_order_relaxed)->Tamano(); }
+
+private:
+	struct Vieja {
+		RnEscena::Tabla* t;
+		void (*borrar)(const void*);
+	};
+	static void BorrarVieja(const void* p) {
+		const auto* v = static_cast<const Vieja*>(p);
+		if (v->borrar != nullptr) v->t->ParaCada(v->borrar);
+		delete v->t;
+		delete v;
+	}
+	RnEscena::Tabla* Rotar() {
+		auto* nueva = new RnEscena::Tabla(m_log2);
+		auto* vieja = m_t.exchange(nueva, std::memory_order_acq_rel);
+		Retirar(new Vieja {vieja, m_borrar}, BorrarVieja);
+		RnEscena::Suma(RnEscena::CPRotaciones);
+		return nueva;
+	}
+	uint32_t                      m_log2;
+	void (*m_borrar)(const void*);
+	std::atomic<RnEscena::Tabla*> m_t;
+};
 inline void BorrarEstructura(const void* p) { delete static_cast<const Estructura*>(p); }
 inline void BorrarGrupo(const void* p) { delete static_cast<const Grupo*>(p); }
 inline void BorrarReceta(const void* p) { delete static_cast<const Receta*>(p); }
 
+// ---- tablas (un escritor: el hilo de render) ----
+// (las estructuras no rotan: un grupo nuevo copia las estructuras del viejo; ~470 en una partida de 2 h, tabla de 16384)
+inline RnEscena::Tabla g_estr(14);
+inline TablaRot        g_rec(16, BorrarReceta);
+// (12-08c) Claves de estado de draws que no pueden llevar receta (APRENDER: no valida): el grabador los deja como HUECO.
+inline TablaRot g_novalida(14, nullptr);
+// (12-08c) Lo mismo por POSICION (clave de estado + indice del draw en su tramo) para lo que depende del momento (el
+// primer draw tras un clear, una textura que es RT, una disposicion de feedback): valor = fotograma + 1; caduca a los
+// 600 fotogramas (el grabador vuelve a intentarlo y, si sigue igual, APRENDER lo vuelve a apuntar).
+inline TablaRot g_novalida_pos(14, nullptr);
+[[nodiscard]] inline uint64_t ClavePos(uint64_t clave_estado, int64_t idx) { return Mezcla(clave_estado, 0x9e5u + static_cast<uint64_t>(idx)) | 1u; }
+[[nodiscard]] inline bool EsHueco(uint64_t clave_estado, int64_t idx, bool* por_posicion) {
+	*por_posicion = false;
+	if (g_novalida.Buscar(clave_estado) != nullptr) return true;
+	const auto v = reinterpret_cast<uintptr_t>(g_novalida_pos.Buscar(ClavePos(clave_estado, idx)));
+	if (v == 0) return false;
+	*por_posicion = true;
+	return static_cast<uint64_t>(v) + 600u > RnEscena::g_fot.load(std::memory_order_relaxed);
+}
 // (cualquier hilo) libera los datos de un pase: la lista sin enviar se descarta.
 inline void LiberarDatos(void* p) {
 	auto* d = static_cast<Datos*>(p);
@@ -292,6 +340,54 @@ struct MemoBuf {
 inline std::unordered_map<uint64_t, MemoBuf> g_memo;
 
 inline uint64_t g_rep_fot = 0;
+
+// ---- (12-08d) CLAVE INESTABLE (diagnostico, solo APRENDER en el hilo de render) ----
+// Por POSICION del draw en el pase (clave de estado + indice): la estructura y los valores de su clave la ultima vez. Si
+// la misma posicion vuelve con la misma estructura y otra clave, se cuenta que parte cambio (g_kdif): eso es lo que hace
+// que la receta del fotograma anterior no sirva (log 20261208-110402: ~4800 recetas nuevas cada 5 s, tabla llena).
+struct Ultima {
+	const Estructura*     es = nullptr;
+	std::vector<uint32_t> v[2], u[2];
+};
+inline std::unordered_map<uint64_t, Ultima> g_ultima;
+inline void NotaClave(uint64_t pos, const Estructura& es, const uint32_t* const* vals, const uint32_t* const* ud, int32_t exento,
+                      bool comparar) {
+	if (g_ultima.size() > 32768) g_ultima.clear();
+	auto& u = g_ultima[pos];
+	if (comparar && u.es == &es) {
+		uint32_t cats = 0;
+		for (uint32_t st = 0; st < es.n; ++st) {
+			const auto& e = es.e[st];
+			if (u.v[st].size() != e.lect.size() || u.u[st].size() != e.ud.size()) continue;
+			for (size_t j = 0; j < e.lect.size(); ++j) {
+				if (e.mascara[j] == 0 || ((vals[st][j] ^ u.v[st][j]) & e.mascara[j]) == 0) continue;
+				uint32_t cat = RnEscena::KdFija;
+				for (const auto& f: e.feeds) {
+					if (f.read != j) continue;
+					cat = f.kind == Trace::Kind::Buffer  ? RnEscena::KdV0 + std::min<uint32_t>(f.dword, 3u)
+					      : f.kind == Trace::Kind::Image ? RnEscena::KdT0 + std::min<uint32_t>(f.dword, 7u)
+					                                     : RnEscena::KdS;
+					break;
+				}
+				cats |= 1u << cat;
+			}
+			uint32_t bits = e.ud_clave;
+			if (st == 0 && exento >= 0 && exento < 32) bits &= ~(1u << exento);
+			for (uint32_t b = 0; b < e.ud.size() && b < 32; ++b)
+				if ((bits >> b & 1u) != 0 && ud[st][b] != u.u[st][b]) cats |= 1u << RnEscena::KdUd;
+		}
+		if (cats != 0) {
+			RnEscena::g_kdif_casos.fetch_add(1, std::memory_order_relaxed);
+			for (uint32_t c = 0; c < RnEscena::KdN; ++c)
+				if ((cats >> c & 1u) != 0) RnEscena::g_kdif[c].fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	u.es = &es;
+	for (uint32_t st = 0; st < es.n; ++st) {
+		u.v[st].assign(vals[st], vals[st] + es.e[st].lect.size());
+		u.u[st].assign(ud[st], ud[st] + es.e[st].ud.size());
+	}
+}
 } // namespace RnEsc
 
 struct RenderExecutor::RnEscenaDraw {
@@ -322,6 +418,16 @@ uint64_t RnEscenaPrehash(const CommandBuffer& buffer) {
 	for (uint32_t i = 0; i < 8; ++i) h = RnEscena::Mezcla(h, ctx.GetRenderTarget(i).base.addr);
 	h = RnEscena::Mezcla(h, ctx.GetRenderTargetMask());
 	return RnEscena::Mezcla(h, ctx.GetShaderRegisters().m_cbShaderMask) | 1u;
+}
+// (12-08d) El estado heredado UNA vez por ambito (al llegar al primer tramo o trozo suyo): con los huecos un ambito son
+// muchos trozos y cada uno empezaba con lo que dejo el draw de delante (m_cbShaderMask del PS del hueco...): la misma
+// receta veia un "estado previo" distinto en cada sitio (4 como mucho por receta) y ANTES fallaba. Lo que el ambito pone
+// dentro ya va en la clave de estado (registros puestos en el ambito).
+uint64_t RnEscenaPrehashAmbito(const CommandBuffer& buffer, const RnEscena::Pase& p) {
+	static thread_local uint64_t amb = 0, val = 0;
+	if (p.ambito == 0) return RnEscenaPrehash(buffer);
+	if (p.ambito != amb) amb = p.ambito, val = RnEscenaPrehash(buffer);
+	return val;
 }
 } // namespace
 
@@ -392,7 +498,7 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p) {
 		RnEscena::Suma(RnEscena::CAprender);
 		RnEscena::t_pase    = p;
 		RnEscena::t_fin     = p->fin;
-		RnEscena::t_prehash = RnEscenaPrehash(buffer);
+		RnEscena::t_prehash = RnEscenaPrehashAmbito(buffer, *p);
 		return false;
 	};
 	if (p->verificar) {
@@ -410,7 +516,7 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p) {
 	    SkipShader::g_any.load(std::memory_order_relaxed))
 		return fallo(RnEscena::CAEnviar);
 	// estado previo
-	const uint64_t pre = RnEscenaPrehash(buffer);
+	const uint64_t pre = RnEscenaPrehashAmbito(buffer, *p);
 	for (const auto* r: d->recetas) {
 		bool ok = false;
 		for (uint32_t i = 0; i < r->pre_n; ++i) ok = ok || r->pre[i] == pre;
@@ -444,6 +550,13 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p) {
 		m.fot = fot;
 	}
 	if (buffers.UnregisterEpoch() != epoca) return fallo(RnEscena::CABufer); // (ObtainBuffer junto buferes: otros VkBuffer)
+	// (12-08d) argumentos indirectos que una imagen escribio en la GPU: el emulador los lee de la imagen (SyncGpuCleanBacking
+	// en DrawIndirect; TryGpuIndirectDraw los rechaza por eso), el VkBuffer no los tiene: el tramo se traduce.
+	for (const uint64_t a: d->args)
+		if (cache.IsRegionGpuModified(a, 20)) {
+			RnEscena::Suma(RnEscena::CAArgsImagen);
+			return fallo(RnEscena::CAArgs);
+		}
 	// (sin DsNatLock: FindTexture / IsMetaCleared / MarkGpuWritten toman m_lock; el hilo de render con RenderLockGuard)
 	// RT: vivos, con la vista grabada, sin clear de metadatos pendiente ni subida
 	for (const auto* a: d->adj) {
@@ -536,12 +649,20 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 			g[GV] = H(0x5, x.vertex->count);
 			for (uint32_t i = 0; i < x.vertex->count; ++i)
 				g[GV] = H(H(g[GV], Hv(static_cast<VkBuffer>(x.vertex->buffers[i]))), x.vertex->offsets[i]);
-			const bool ind = x.emit->gpu_args != 0;
-			g[GI] = H(H(H(0x7, Hv(static_cast<VkBuffer>(x.index->buffer))), x.index->offset), static_cast<uint64_t>(x.index->type));
-			if (!ind)
+			// (12-08d) Un DRAW_INDEX_INDIRECT: la lista lee indices y argumentos en la GPU (drawIndexedIndirect sobre la base
+			// de indices y la direccion de los argumentos del paquete); el emulador, segun el momento, igual
+			// (TryGpuIndirectDraw) o con los argumentos leidos en la CPU (DrawIndirect: el bufer desde el primer indice y las
+			// cuentas). Las dos formas dibujan lo mismo con las mismas direcciones del juego: se compara solo el tipo de indice.
+			const bool ind_op = dj.op == Libs::Graphics::Pm4::IT_DRAW_INDEX_INDIRECT;
+			if (ind_op) {
+				g[GI] = H(0x7, static_cast<uint64_t>(x.index->type));
+				g[GA] = 0x9;
+			} else {
+				g[GI] = H(H(H(0x7, Hv(static_cast<VkBuffer>(x.index->buffer))), x.index->offset), static_cast<uint64_t>(x.index->type));
 				g[GI] = H(H(H(H(g[GI], x.draw->index_count), x.draw->instance_count), static_cast<uint32_t>(x.emit->vertex_offset)),
 				          x.emit->first_instance);
-			g[GA] = ind ? H(H(H(0x9, Hv(static_cast<VkBuffer>(x.args_buf))), x.args_off), x.emit->gpu_args_count) : 0x9;
+				g[GA] = 0x9;
+			}
 			g[GR] = HuellaRT(*x.rendering);
 			for (uint32_t s = 0; s < n; ++s) {
 				const auto& prog = *pb[s]->runtime->program;
@@ -585,9 +706,27 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 	if (!x.emit->direct_run.empty()) return no_valida(RnEscena::NvDirecto);
 	if (x.index_source->host_data != nullptr) return no_valida(RnEscena::NvIndicesCpu);
 	if (x.vertex->count != 0 || st.vs_input_info.buffers_num != 0) return no_valida(RnEscena::NvVertices);
-	if (!x.emit->indexed || (dj.op != P4::IT_DRAW_INDEX_OFFSET_2 && dj.op != P4::IT_DRAW_INDEX_2 && dj.op != P4::IT_DRAW_INDEX_INDIRECT) ||
-	    (dj.op == P4::IT_DRAW_INDEX_INDIRECT) != (x.emit->gpu_args != 0) || (x.emit->gpu_args != 0 && x.emit->gpu_args_count != 1))
-		return no_valida(RnEscena::NvForma);
+	// (12-08d) "forma": antes un DRAW_INDEX_INDIRECT valia solo si el emulador lo habia dibujado con los argumentos en la GPU
+	// (TryGpuIndirectDraw, gpu_args != 0). Cuando los argumentos no estan sucios de la GPU (HasGpuDirtyBytes falso: los
+	// escribio la CPU o ya se bajaron) DrawIndirect los lee en la CPU y llama a DrawIndex con las cuentas: gpu_args == 0 y
+	// el draw caia en "forma" (log 20261208-110402: forma 66845 = TODOS los no validos, XPR indirectos 82 % del GBuffer).
+	// La lista los lee en la GPU (drawIndexedIndirect sobre el VkBuffer de esa direccion, subido en ANTES por ObtainBuffer
+	// si la CPU lo escribio): lo mismo que TryGpuIndirectDraw. Solo un run de varios argumentos (gpu_args_count != 1) o un
+	// directo con argumentos no se pueden.
+	{
+		const bool ind_op = dj.op == P4::IT_DRAW_INDEX_INDIRECT;
+		const auto forma  = [&](RnEscena::Forma f) {
+			RnEscena::g_forma[f].fetch_add(1, std::memory_order_relaxed);
+			no_valida(RnEscena::NvForma);
+		};
+		if (!x.emit->indexed) return forma(RnEscena::FNoIndexado);
+		if (dj.op != P4::IT_DRAW_INDEX_OFFSET_2 && dj.op != P4::IT_DRAW_INDEX_2 && !ind_op) return forma(RnEscena::FOpcode);
+		if (x.emit->gpu_args != 0 && (!ind_op || x.emit->gpu_args_count != 1)) return forma(RnEscena::FVarios);
+		if (ind_op && x.emit->gpu_args == 0) {
+			RnEscena::g_forma[RnEscena::FIndCpu].fetch_add(1, std::memory_order_relaxed);
+			RnEscena::Suma(RnEscena::CPIndCpu);
+		}
+	}
 	const auto& rs = *x.rendering;
 	for (uint32_t i = 0; i < rs.num_color_attachments; ++i)
 		if (rs.color_attachments[i].is_clear) return no_valida(RnEscena::NvClear);
@@ -632,14 +771,18 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 			if (ok) es = c;
 		}
 	}
+	const uint64_t pos_diag = Mezcla(clave_estado, static_cast<uint64_t>(idx + p->idx_base));
 	if (es != nullptr) {
 		const uint32_t* v[2] {vals_t[0].data(), vals_t[1].data()};
 		clave = Clave(clave_estado, *es, v, ud, exento);
-		if (auto* r = const_cast<Receta*>(static_cast<const Receta*>(g_rec.Buscar(clave))); r != nullptr && r->forma == es->forma) {
+		if (auto* r = const_cast<Receta*>(static_cast<const Receta*>(g_rec.Buscar(clave)));
+		    r != nullptr && r->clave == clave && r->forma == es->forma) {
 			RnEscena::Suma(RnEscena::CPYaEstaba);
 			r->NotaPre(RnEscena::t_prehash);
+			NotaClave(pos_diag, *es, v, ud, exento, false);
 			return;
 		}
+		NotaClave(pos_diag, *es, v, ud, exento, true);
 	}
 	// ---- estructura nueva: la traza de verdad ----
 	std::unique_ptr<Estructura> nueva;
@@ -693,11 +836,19 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 			std::vector<uint8_t>  con_feed(nl, 0);
 			for (const auto& f: e.feeds) {
 				if (f.read >= nl) continue;
+				// (12-08d) A la clave van solo los bits de un descriptor que deciden la receta: lo que especializa el programa
+				// (ResourceSpecialization: V# paso, formato, seleccion de canales, base no alineada a 4; T# formato, tipo,
+				// niveles base/ultimo, seleccion de canales, profundidad) y lo que el grabador no vuelve a resolver. Lo demas
+				// el grabador lo resuelve otra vez por draw (V# direccion y NUM_RECORDS -> FindStorageBufferMt con el tamano
+				// nuevo; T# direccion, MIN_LOD, ancho/alto, matriz, metadatos, estadisticas de mip -> ResolveTextureMt y las
+				// palabras de LOD stats; antes MIN_LOD, ancho/alto, NUM_RECORDS y los metadatos iban a la clave: un valor
+				// que cambia de un fotograma a otro hacia una receta nueva cada vez).
 				uint32_t keep = ~0u;
-				if (f.kind == Trace::Kind::Buffer && f.dword == 0) keep = 0;
-				if (f.kind == Trace::Kind::Buffer && f.dword == 1) keep = 0xffff0000u;
-				if (f.kind == Trace::Kind::Image && f.dword == 0) keep = 0;
-				if (f.kind == Trace::Kind::Image && f.dword == 1) keep = ~0xffu;
+				if (f.kind == Trace::Kind::Buffer) {
+					keep = f.dword == 0 ? 0x3u : f.dword == 1 ? 0xffff0000u : f.dword == 2 ? 0u : ~0u;
+				} else if (f.kind == Trace::Kind::Image) {
+					keep = f.dword == 1 ? 0x1ff00000u : f.dword == 3 ? ~0u : f.dword == 4 ? 0x1fffu : 0u;
+				}
 				desc_keep[f.read] |= keep;
 				con_feed[f.read] = 1;
 			}
@@ -955,6 +1106,14 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		dt->imgs.erase(dt->imgs.begin() + static_cast<std::ptrdiff_t>(n_imgs), dt->imgs.end());                                   \
 		goto hueco_l;                                                                                                             \
 	} while (false)
+		// (12-08d) Lo que falta y la traduccion ensena (estructura, receta, traza): HUECO con trozo de aprender (OnClose
+		// registra ese draw solo, sin lista, y el hilo de render lo traduce aprendiendo) en vez de tirar el tramo entero.
+#define RN_ESC_FALTA(c)                                                                                                           \
+	do {                                                                                                                          \
+		RnEscena::Suma(RnEscena::CHuecosFalta);                                                                                   \
+		p.hueco_aprender = true;                                                                                                  \
+		RN_ESC_HUECO(c);                                                                                                          \
+	} while (false)
 		{
 			bool por_pos = false;
 			if (EsHueco(d.clave, static_cast<int64_t>(p.idx_base) + static_cast<int64_t>(di), &por_pos))
@@ -962,9 +1121,10 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		}
 		// ---- estructura + traza con el user data del draw ----
 		const auto* g = static_cast<const Grupo*>(g_estr.Buscar(d.clave));
-		if (g == nullptr) return fallo(RnEscena::CJSinEstructura);
+		if (g == nullptr) RN_ESC_FALTA(RnEscena::CJSinEstructura);
 		const int32_t     exento = Exento(d);
 		const Estructura* es     = nullptr;
+		bool              falta_ud = false;
 		for (uint32_t gi = 0; gi < g->n && es == nullptr; ++gi) {
 			const Estructura* c  = g->e[gi];
 			bool              ok = true;
@@ -975,8 +1135,8 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				uint32_t        nec = e.ud_necesita;
 				if (s == 0 && exento >= 0) nec &= ~(1u << exento);
 				if ((nec & ~set) != 0) {
-					ok = false;
-					RnEscena::Suma(RnEscena::CJUserData);
+					ok       = false;
+					falta_ud = true;
 					break;
 				}
 				udv[s].resize(e.ud.size());
@@ -987,12 +1147,18 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 			}
 			if (ok) es = c;
 		}
-		if (es == nullptr) return fallo(RnEscena::CJTraza);
+		if (es == nullptr) {
+			if (falta_ud) { // (user data heredado de antes del ambito: la traduccion no lo ensena; el draw lo hace el emulador)
+				RnEscena::Suma(RnEscena::CHuecosUd);
+				RN_ESC_HUECO(RnEscena::CJUserData);
+			}
+			RN_ESC_FALTA(RnEscena::CJTraza);
+		}
 		const uint32_t* vp[2] {vals[0].data(), vals[1].data()};
 		const uint32_t* up[2] {udv[0].data(), udv[1].data()};
 		const uint64_t  clave = Clave(d.clave, *es, vp, up, exento);
 		auto*           r     = const_cast<Receta*>(static_cast<const Receta*>(g_rec.Buscar(clave)));
-		if (r == nullptr || r->forma != es->forma || r->n != es->n) return fallo(RnEscena::CJSinReceta);
+		if (r == nullptr || r->clave != clave || r->forma != es->forma || r->n != es->n) RN_ESC_FALTA(RnEscena::CJSinReceta);
 		// ---- indices / argumentos ----
 		if (d.itype != 0 && d.itype != 1) RN_ESC_HUECO(RnEscena::CJIndices);
 		const uint32_t      isz   = d.itype == 1 ? 4u : 2u;
@@ -1030,11 +1196,11 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 			const auto& er   = r->e[s];
 			const auto& ee   = es->e[s];
 			const auto& prog = *er.program;
-			if (ee.program != er.program) return fallo(RnEscena::CJSinReceta);
+			if (ee.program != er.program) RN_ESC_FALTA(RnEscena::CJSinReceta);
 			bv = er.buf_v, iv = er.img_v, sv = er.smp_v;
 			for (const auto& f: ee.feeds) {
 				auto* tgt = f.kind == Trace::Kind::Buffer ? &bv : f.kind == Trace::Kind::Image ? &iv : &sv;
-				if (f.index >= tgt->size() || f.dword >= 8 || f.read >= vals[s].size()) return fallo(RnEscena::CJTraza);
+				if (f.index >= tgt->size() || f.dword >= 8 || f.read >= vals[s].size()) RN_ESC_FALTA(RnEscena::CJTraza);
 				(*tgt)[f.index].dwords[f.dword] = vals[s][f.read];
 			}
 			auto& pb = prep[s];
@@ -1128,7 +1294,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				pb.shader_data[lay.BufferWordDword() + i] = ShaderRecompiler::IR::BufferDescriptorWord(bv[i]);
 			// SRT aplanado: lo aprendido + datos + palabras estructurales que van a el
 			auto& fl = flat[s];
-			if (fl.size() != er.flat.size()) return fallo(RnEscena::CJTraza);
+			if (fl.size() != er.flat.size()) RN_ESC_FALTA(RnEscena::CJTraza);
 			{
 				thread_local std::vector<uint8_t> es_dato;
 				es_dato.assign(fl.size(), 0);
@@ -1165,7 +1331,8 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 			hj       = {};
 			hj[GP]   = Hv(static_cast<VkPipeline>(r->vk_pipe));
 			hj[GV]   = H(0x5, 0);
-			hj[GI]   = H(H(H(0x7, Hv(static_cast<VkBuffer>(ib))), ioff), static_cast<uint64_t>(itype));
+			hj[GI]   = aaddr != 0 ? H(0x7, static_cast<uint64_t>(itype)) // (12-08d: como en APRENDER, ver alli)
+			                      : H(H(H(0x7, Hv(static_cast<VkBuffer>(ib))), ioff), static_cast<uint64_t>(itype));
 			if (aaddr == 0) {
 				const uint32_t inst = d.ninst_set ? d.ninst : r->inst;
 				const uint32_t ge   = d.geoff_set ? d.geoff : r->geoff;
@@ -1174,7 +1341,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				const uint32_t fi   = r->fetch_embedded && r->iofs >= 0 && static_cast<size_t>(r->iofs) < udv[0].size() ? udv[0][r->iofs] : 0u;
 				hj[GI]              = H(H(H(H(hj[GI], icount), inst), static_cast<uint32_t>(vo)), fi);
 			}
-			hj[GA] = aaddr != 0 ? H(H(H(0x9, Hv(static_cast<VkBuffer>(ab))), aoff), 1) : 0x9;
+			hj[GA] = 0x9;
 			hj[GR] = HuellaRT(r->rendering);
 			for (uint32_t s = 0; s < r->n; ++s)
 				HuellaEtapa(hj.data(), *r->e[s].program, pr[s]->images, pr[s]->samplers, pr[s]->buffer_sources, flat[s], pr[s]->shader_data);
@@ -1262,8 +1429,10 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 			if (icount != 0 && inst != 0) cb.drawIndexed(icount, inst, 0, vo, fi, D);
 		}
 		if (dt->recetas.empty() || dt->recetas.back() != r) dt->recetas.push_back(r);
+		if (aaddr != 0) dt->args.push_back(aaddr);
 		++dt->draws;
 	}
+#undef RN_ESC_FALTA
 #undef RN_ESC_HUECO
 hueco_l:
 	if (p.hueco >= 0 && dt->draws == 0) { // (el hueco es el primero que se graba: nada delante; OnClose sigue detras)

@@ -85,6 +85,11 @@ enum Cuenta : uint32_t {
 	CHuecos, CHuecosNoValida, CHuecosCortos, CBarridos,
 	// =3 VERIFICAR: draws comparados, iguales, distintos por grupo
 	CVDraws, CVIguales, CVP, CVV, CVI, CVA, CVR, CVT, CVS, CVB, CVD, CVPerdidos,
+	// (12-08d) huecos por lo que falta (sin estructura / receta / traza: el draw se aprende en un trozo de 1 draw) y por
+	// user data heredado; trozos de aprender registrados; tablas rotadas (llenas: se vacian, lo viejo se libera a los 8
+	// fotogramas); draws indirectos con los argumentos leidos por la CPU en el emulador (ahora validos: la lista los lee en
+	// la GPU como TryGpuIndirectDraw); argumentos que son de una imagen (ANTES)
+	CHuecosFalta, CHuecosUd, CTrozosAprender, CPRotaciones, CPIndCpu, CAArgsImagen,
 	CN
 };
 inline std::atomic<uint64_t> g_c[CN] {};
@@ -109,6 +114,16 @@ enum NoValida : uint32_t {
 	NvImagen, NvImagenRt, NvN
 };
 inline std::atomic<uint64_t> g_nv[NvN] {};
+// (12-08d) Desglose de "forma": no indexado, opcode que la lista no hace, indirecto con varios argumentos (run), y los
+// indirectos que el emulador dibujo con los argumentos leidos en la CPU (desde 12-08d validos: no cuentan como forma).
+enum Forma : uint32_t { FNoIndexado, FOpcode, FVarios, FIndCpu, FN };
+inline std::atomic<uint64_t> g_forma[FN] {};
+// (12-08d) CLAVE INESTABLE: al aprender, una estructura conocida cuya clave completa no tiene receta; contra la ultima
+// clave de esa estructura, que parte cambio: V# palabra 0..3, T# palabra 0..7, S#, lectura fija / sin descriptor, user
+// data (no puntero). Para demostrar en el log que parte de la clave cambia cada fotograma.
+enum KDif : uint32_t { KdV0, KdV1, KdV2, KdV3, KdT0, KdT1, KdT2, KdT3, KdT4, KdT5, KdT6, KdT7, KdS, KdFija, KdUd, KdN };
+inline std::atomic<uint64_t> g_kdif[KdN] {};
+inline std::atomic<uint64_t> g_kdif_casos {0};
 inline void                  Suma(Cuenta c, uint64_t n = 1) { g_c[c].fetch_add(n, std::memory_order_relaxed); }
 
 [[nodiscard]] inline uint64_t Mezcla(uint64_t h, uint64_t v) {
@@ -142,6 +157,8 @@ struct Pase {
 	bool               aprender  = true; // (el grabador fallo por algo que la traduccion ensena: recetas, estructuras...)
 	int32_t            hueco     = -1;   // (12-08c) el grabador paro en este draw (hueco): lo de detras es otro tramo
 	int32_t            idx_base  = 0;    // (12-08c) indice de draws[0] en las notas (un trozo de un tramo partido)
+	bool               hueco_aprender = false; // (12-08d) el hueco es por algo que la traduccion ensena (receta / estructura)
+	uint64_t           ambito = 0;       // (12-08d) la instancia del ambito GBuffer (todos sus tramos y trozos)
 	std::vector<DrawJ> draws;
 	void*              datos = nullptr;  // (el grabador del renderer: lista, comprobaciones, huellas)
 	uint64_t           t0 = 0;
@@ -175,10 +192,12 @@ struct Nota {
 	uint64_t              clave = 0, seq = 0;
 	int32_t               idx   = -1; // indice del draw en el pase (huella de =3)
 };
-constexpr uint32_t NotasN = 1u << 14u;
+// (12-08d) 1 << 16 (antes 1 << 14): ~3200 draws del GBuffer por fotograma y el hilo del juego hasta 2 fotogramas por
+// delante pisaban notas que el hilo de render aun no habia leido (log 20261208-110402: "sin nota" ~58 por tramo).
+constexpr uint32_t NotasN = 1u << 16u;
 inline Nota        g_notas[NotasN];
 [[nodiscard]] inline uint32_t NotaSlot(const uint32_t* p) {
-	return static_cast<uint32_t>(((reinterpret_cast<uint64_t>(p) >> 2u) * 0x9E3779B97F4A7C15ull) >> 50u) & (NotasN - 1u);
+	return static_cast<uint32_t>(((reinterpret_cast<uint64_t>(p) >> 2u) * 0x9E3779B97F4A7C15ull) >> 48u) & (NotasN - 1u);
 }
 inline void Anotar(const uint32_t* p, uint32_t len, uint64_t clave, uint64_t seq, int32_t idx) {
 	Nota&          n  = g_notas[NotaSlot(p)];
@@ -221,11 +240,11 @@ struct Tramo {
 	uint32_t              dw = 0, w0 = 0, wfin = 0;
 	uint64_t              fot = 0;
 };
-constexpr uint32_t           TramosN = 1024; // (12-08c: tramos partidos por huecos y cortes)
+constexpr uint32_t           TramosN = 4096; // (12-08c: tramos partidos por huecos y cortes; 12-08d: y trozos de aprender)
 inline Tramo                 g_tramos[TramosN];
 inline std::atomic<uint32_t> g_tramos_n {0};
 inline std::atomic<uint64_t> g_fot {0}; // fotograma del hilo de render (NuevoFotograma)
-[[nodiscard]] inline uint32_t TramoSlot(uint64_t a) { return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 54u); }
+[[nodiscard]] inline uint32_t TramoSlot(uint64_t a) { return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 52u) & (TramosN - 1u); }
 // (hilo del juego) false: no cabe; el pase sigue siendo del que llama.
 [[nodiscard]] inline bool Registrar(Pase* p) {
 	if (p == nullptr || p->inicio == nullptr || p->fin == nullptr || p->fin <= p->inicio) return false;
@@ -327,6 +346,14 @@ public:
 		return nullptr;
 	}
 	[[nodiscard]] uint32_t Tamano() const { return m_n.load(std::memory_order_relaxed); }
+	[[nodiscard]] uint32_t Capacidad() const { return m_mask + 1u; }
+	// (solo el escritor, o cuando ya nadie la lee) cada valor puesto.
+	template <typename F>
+	void ParaCada(F&& f) const {
+		for (uint32_t i = 0; i <= m_mask; ++i)
+			if (m_k[i].load(std::memory_order_relaxed) != 0)
+				if (const void* v = m_v[i].load(std::memory_order_relaxed); v != nullptr) f(v);
+	}
 
 private:
 	[[nodiscard]] static uint32_t Hash(uint64_t k) { return static_cast<uint32_t>((k * 0x9E3779B97F4A7C15ull) >> 32u); }
