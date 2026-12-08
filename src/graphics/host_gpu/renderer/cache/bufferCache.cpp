@@ -28,6 +28,7 @@
 #include "local/tirones-gpu.h" // (tirones-gpu)
 #include "local/cull-bits.h" // (cull-bits: KYTY_CULL_BITS / _AB)
 #include "local/cull-flush.h" // (cull-flush: KYTY_CULL_FLUSH)
+#include "local/mask-flush.h" // (mask-flush: KYTY_MASK_FLUSH)
 #include "local/trad2.h" // (trad2: KYTY_TRAD2)
 #include "local/live-control.h" // (trad2: LiveControl::g_flips, the [trad2] line's frames)
 #include "raiz-wb-guard.h" // (crash-ba2b1f: KYTY_RAIZ_WB_GUARD)
@@ -533,6 +534,15 @@ std::shared_ptr<BufferCache::GuestReadback> BufferCache::BeginGuestReadback(
 		if (InflightWriteTick(page_begin, page_end, completed, true) >= m_scheduler.CurrentTick())
 			for (uint64_t g = page_begin >> GpuWriteGranuleBits; g <= (page_end - 1) >> GpuWriteGranuleBits; ++g) CullFlush::Heat(g);
 	}
+	// (mask-flush) The same for 0xadabb0's bit mask (its fault marks the thread), in its own table with a longer life
+	// (KYTY_MASK_FLUSH_EDAD): its writer comes 2+ frames after the slow read (local/mask-flush.h).
+	if (cull_bits && MaskFlush::t_mask && MaskFlush::On() && m_gpu_writes_on && m_gpu_writes_from != UINT64_MAX) {
+		const uint64_t page_begin = address & ~(TRACKER_PAGE_SIZE - 1);
+		const uint64_t page_end   = (address + size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+		const uint64_t completed  = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+		if (InflightWriteTick(page_begin, page_end, completed, true) >= m_scheduler.CurrentTick())
+			for (uint64_t g = page_begin >> GpuWriteGranuleBits; g <= (page_end - 1) >> GpuWriteGranuleBits; ++g) MaskFlush::Heat(g);
+	}
 	// KYTY_ASYNC_COMPUTE: the copy goes on the lane that wrote the bytes last (a culling result: the compute lane,
 	// not behind the graphics work queued on the other one).
 	const int lane_before = m_scheduler.Lane();
@@ -669,6 +679,13 @@ void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t caller) {
 		uint64_t best = UINT64_MAX;
 		for (auto g = vaddr >> GpuWriteGranuleBits; g <= (vaddr + size - 1) >> GpuWriteGranuleBits; ++g)
 			if (uint64_t age = 0; CullFlush::Hot(g, &age) && age < best) best = age;
+		// (mask-flush) The bit mask's granules (their own table and life).
+		if (MaskFlush::On())
+			for (auto g = vaddr >> GpuWriteGranuleBits; g <= (vaddr + size - 1) >> GpuWriteGranuleBits; ++g)
+				if (uint64_t age = 0; MaskFlush::Hot(g, &age)) {
+					if (age < best) best = age;
+					MaskFlush::g_pedidos.fetch_add(1, std::memory_order_relaxed);
+				}
 		if (best != UINT64_MAX) {
 			CullFlush::g_stamp_ctx = this;
 			CullFlush::g_stamp     = [](void* self) { static_cast<BufferCache*>(self)->StampGpuWrites(); };
@@ -4081,6 +4098,8 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			// (cull-bits) The copy's wait and its path, for the [cull-bits] line (the settle of the XPR bits collects them).
 			const auto cb0 = CullBits::Measuring() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 			CopyGuestReadback(request);
+			if (MaskFlush::t_mask) // (mask-flush: the bit mask's path, for the [mask-flush] line)
+				MaskFlush::t_path = request->early ? 3u : request->queue_value == 0 ? 1u : 2u;
 			if (CullBits::Measuring() && CullFlush::On())
 				CullFlush::NoteWait(request->early, request->queue_value == 0,
 				                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(

@@ -48,6 +48,7 @@
 #include "loader/x64InstructionEmulator.h"
 #include "live-trace.h"
 #include "local/juego3.h" // (juego3, KYTY_JUEGO3)
+#include "local/mask-flush.h" // (mask-flush: KYTY_MASK_FLUSH)
 #include "local/f0-measure.h" // (esperas2: the game thread's time in the fault handler, KYTY_ESPERAS)
 #include "local/live-census.h"
 #include "local/techo-faltas.h" // (techo-faltas, KYTY_TECHO: census of the game threads' faults)
@@ -872,6 +873,7 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		Juego3::Scope juego3_fault(Juego3::TagFault); // (juego3: the game thread's time in the fault handler)
 		const Cadena::FaltaScope cadena_falta(info->exception_address); // (paso-largo, KYTY_CADENA)
 		F0Measure::FaultScope esperas_fault(info->exception_address); // (esperas2, KYTY_ESPERAS)
+		const MaskFlush::FaultScope mask_fault(info->exception_address); // (mask-flush: 0xadabb0's bit mask read, KYTY_MASK_FLUSH)
 		using CoreAccess = Common::HostException::AccessViolationType;
 		using GpuAccess  = Libs::Graphics::PageFaultAccess;
 		GpuAccess access;
