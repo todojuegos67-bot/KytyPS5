@@ -64,6 +64,9 @@ void OnAbort(uint32_t cap);
 // (12-08c) ¿Necesita la captura `cap` la descripcion de sus draws? Solo si su instancia se esta preparando (activa y antes
 // del corte). Si no (cascada apagada, sin lista, despues del corte) render-nativo no describe: cero coste.
 [[nodiscard]] bool Prepara(uint32_t cap);
+// (sombras17) Vacia la cache de mallas y la tabla de texturas de las sombras (sin carreras con la GPU: rn-sombras.cpp Vac).
+// `mundo`: cambio de mundo (agc.cpp CullNativoReiniciarMundo); si no, por llena (como mucho cada 60 s).
+void Vaciar(const char* por, bool mundo);
 
 // ---- lo que publica el hilo de render para los hilos del juego ----
 struct Vk {
@@ -263,7 +266,10 @@ enum Tipo : uint32_t { TInicio = 0, TFin = 1, TSustituir = 2 };
 // se liberan); toda textura nueva despues -> BuscarTex -1 para siempre -> "omitidos sin textura" (c0 3964, c1 7658, c2
 // 4382) -> la lista no lleva esos draws: "cobertura que falta" en VERIFICAR y la instancia descartada en SUSTITUIR.
 // 2048 entradas (y 16 -> 64 sondeos).
-constexpr uint32_t TexN = 2048;
+// (sombras17, log 20261208-093731-159: "texturas resueltas 2048" en el primer minuto de Boletaria -LLENA- y "omitidos sin
+// textura" c2 918 K) 8192 entradas (la mascara por punto pasa de 256 a 1024 bytes; 512 puntos = 512 KiB), y se vacia con la
+// cache de mallas en cada cambio de mundo (rn-sombras.cpp Vac).
+constexpr uint32_t TexN = 8192;
 constexpr uint32_t TexW = TexN / 64u; // (palabras de 64 bits de la mascara de texturas de una lista)
 struct Punto {
 	std::atomic<uint64_t> key {0}; // 0 libre, 1 ocupado
@@ -333,6 +339,7 @@ struct Tex {
 };
 inline Tex           g_tex[TexN];
 inline std::atomic<uint32_t> g_tex_pedidas {0};
+inline std::atomic<uint64_t> g_tex_llena {0}; // (sombras17) BuscarTex sin hueco libre (64 sondeos ocupados): pide un vaciado
 [[nodiscard]] inline uint64_t TexClave(const uint32_t t[8], const uint32_t s[4], uint32_t dim = 2) {
 	uint64_t h = 0xcbf29ce484222325ull;
 	for (int i = 0; i < 8; ++i) h = (h ^ t[i]) * 0x100000001b3ull;
@@ -368,7 +375,7 @@ inline std::atomic<uint64_t> g_tex_rechazadas {0};
 		return -1;
 	}
 	const uint64_t k = TexClave(t, s, dim);
-	for (uint32_t n = 0, i = static_cast<uint32_t>(k >> 53u) & (TexN - 1); n < 64; ++n, i = (i + 1) & (TexN - 1)) {
+	for (uint32_t n = 0, i = static_cast<uint32_t>(k >> 40u) & (TexN - 1); n < 64; ++n, i = (i + 1) & (TexN - 1)) { // (sombras17: 13+ bits; >> 53 solo daba 2048 sitios)
 		Tex&     e = g_tex[i];
 		uint64_t c = e.clave.load(std::memory_order_acquire);
 		if (c == 0) {
@@ -390,6 +397,7 @@ inline std::atomic<uint64_t> g_tex_rechazadas {0};
 		mu    = e.muestreador.load(std::memory_order_relaxed);
 		return static_cast<int>(i);
 	}
+	g_tex_llena.fetch_add(1, std::memory_order_relaxed);
 	return -1;
 }
 
@@ -540,6 +548,8 @@ enum Cuenta : uint32_t {
 		CVs2SinTex,    // VS2 sin sus texturas del VS resueltas
 		CVs2Neg,       // VS2 con flujo de la camara (fd43f583, descompresion) e indices negativos en su IB: el emulador
 		CVs2Control,   // instancias de control para validar el VS2 (cascada ya validada)
+		CVs2Grande,    // (sombras17) VS2 con un flujo de > 16 MiB que no se pudo acotar a sus indices (args ilegibles, > 16 MiB aun)
+		CVaciando,     // (sombras17) instancias dibujadas por el emulador mientras se vacia la cache de mallas / texturas
 	Cuentas
 };
 inline std::atomic<uint64_t> g_c[4][Cuentas] {};
@@ -549,6 +559,10 @@ inline std::atomic<uint64_t> g_c[4][Cuentas] {};
 //   vetado (toda la partida en esa cascada; el resto sigue igual) tras 3 malas seguidas con VS2. Una mala con el VS2 ya
 //   validado lo devuelve a "sin validar" (vuelve a necesitar 8 buenas).
 inline std::atomic<bool>     g_vs2_proven[4] {}, g_vs2_veto[4] {};
+// (sombras17) por que se veto (1: 3 comparaciones malas seguidas, para toda la partida; 2: tope de instancias de control sin
+// validarse -se vuelve a probar tras un cambio de mundo, hasta 3 veces-), y el contador de control desde el ultimo reintento
+inline std::atomic<uint32_t> g_vs2_veto_por[4] {}, g_vs2_reintentos[4] {};
+inline std::atomic<uint64_t> g_vs2_control_base[4] {};
 inline std::atomic<uint32_t> g_vs2_ok_run[4] {}, g_vs2_mal_run[4] {};
 inline std::atomic<uint64_t> g_vs2_cmp_ok[4] {}, g_vs2_cmp_mal[4] {}, g_vs2_visto_fot[4] {};
 inline void Suma(uint32_t c, Cuenta k, uint64_t n = 1) {

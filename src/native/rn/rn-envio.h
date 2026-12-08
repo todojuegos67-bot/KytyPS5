@@ -321,7 +321,7 @@ struct PorFot {
 	VkCommandPool                pool = VK_NULL_HANDLE;
 	std::vector<VkCommandBuffer> cbs;      // reutilizados tras vkResetCommandPool
 	uint32_t                     usados = 0;
-	uint64_t                     sello  = 0; // fotograma del que envia con que se uso por ultima vez
+	std::atomic<uint64_t>        sello {0}; // fotograma del que envia con que se uso por ultima vez (sombras17: atomico, lo lee TodoHecho desde otro hilo)
 	std::atomic<uint32_t>        pendientes {0}; // listas de este trozo abiertas o sin enviar
 	std::atomic<uint64_t>        marca_gpu {0};  // la mayor marca de GPU de lo enviado desde aqui
 	uint64_t                     cursor = 0;     // anillo: bytes usados de este trozo
@@ -426,7 +426,7 @@ inline std::atomic<uint64_t> g_c_salv_trozo {0};
 	const uint32_t idx = static_cast<uint32_t>(fot % K);
 	PorFot&        f   = r.f[idx];
 	*idx_out           = idx;
-	if (f.sello != fot) {
+	if (f.sello.load(std::memory_order_relaxed) != fot) {
 		const uint64_t t0 = AhoraNs();
 		bool salv = false;
 		while (f.pendientes.load(std::memory_order_acquire) != 0) { // (listas de hace K fotogramas sin enviar: raro)
@@ -450,7 +450,7 @@ inline std::atomic<uint64_t> g_c_salv_trozo {0};
 		if (f.pool != VK_NULL_HANDLE) (void)D().vkResetCommandPool(g_dev.device, f.pool, 0);
 		f.usados = 0;
 		f.cursor = 0;
-		f.sello  = fot;
+		f.sello.store(fot, std::memory_order_release);
 	}
 	return f;
 }
@@ -805,6 +805,24 @@ inline void AlReciclar(Lista* l, void (*fn)(void*), void* p) {
 	PorFot&         f = l->ran->f[l->idx];
 	std::lock_guard lk(f.sueltas_mx);
 	f.sueltas.emplace_back(fn, p);
+}
+// (sombras17) ¿Ya no queda en la GPU nada grabado en los fotogramas <= `fot`? Cada trozo de cada ranura usado por ultima
+// vez en un fotograma <= fot: todas sus listas enviadas o descartadas (pendientes 0) y su marca de GPU completada; un trozo
+// ya reciclado para un fotograma posterior lo cumplio al reciclarse (Trozo espera lo mismo). No espera ni bloquea nada: se
+// pregunta otra vez mas tarde. Para soltar recursos compartidos por muchas listas (cache de mallas de rn-sombras) sin
+// depender de que el hilo dueno de cada ranura vuelva a grabar (AlReciclar solo llega al reciclar el trozo).
+[[nodiscard]] inline bool TodoHecho(uint64_t fot) {
+	const uint32_t n = std::min<uint32_t>(g_ran_n.load(std::memory_order_acquire), MaxRanuras);
+	for (uint32_t i = 0; i < n; ++i) {
+		Ranura& r = g_ran[i];
+		for (auto& f: r.f) {
+			const uint64_t s = f.sello.load(std::memory_order_acquire);
+			if (s == 0 || s > fot) continue;
+			if (f.pendientes.load(std::memory_order_acquire) != 0) return false;
+			if (!Completada(f.marca_gpu.load(std::memory_order_acquire))) return false;
+		}
+	}
+	return true;
 }
 // Una lista que NO se va a enviar (el pase volvio al camino de siempre a mitad): libera su trozo. Sus bufferes no se
 // ejecutan nunca; el pool se recicla igual.

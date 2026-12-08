@@ -4608,4 +4608,7 @@ int KYTY_SYSV_ABI AgcDriverUnknownU9ueyEhSkF4() {
 // Global y sin cabeceras pesadas: lo llaman demonsSoulsWarp.cpp (cp11_gameLoad / loadLevel) y el Boss Rush.
 void CullNativoReiniciarMundo(const char* por) {
 	CullNativo::ReiniciarMundo(por);
+	// (sombras17) y la cache de mallas / tabla de texturas de las sombras nativas (claves por direccion del mundo anterior;
+	// llenas tras dos cargas: log 20261208-093731-159). Solo pide: el vaciado lo hace el hilo rn-mallas sin carreras con la GPU.
+	::RnSombras::Vaciar(por, true);
 }

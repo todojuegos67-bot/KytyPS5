@@ -90,12 +90,32 @@ enum Motivo : uint32_t {
 	MVsharp,    // un V# ilegible
 	MStride,    // stride 0, base sin alinear o ADD_TID
 	MFormato,   // formato de flujo no soportado (o sus dst_sel)
-	MTamano,    // flujo de mas de 16 MiB o elemento mas grande que el stride
+	MTamano,    // (sombras17: solo) la fila de instancia no cabe en el UBO por draw (error de la tabla; nunca visto)
 	MFila,      // fila de instancia ilegible
 	MTsharp,    // T#/S# ilegibles
+	MGrande,    // (sombras17) flujo de mas de 16 MiB en un VS cuyos flujos no se leen por el indice de vertice (fd43f583)
 	MotivosN
 };
-inline constexpr const char* MotivoNombre[MotivosN] = {"ok", "puntero", "dato", "V#", "stride/alineacion", "formato", "tamano", "fila", "T#/S#"};
+inline constexpr const char* MotivoNombre[MotivosN] = {"ok", "puntero", "dato", "V#", "stride/alineacion", "formato", "tamano (fila)", "fila",
+                                                       "T#/S#", "flujo >16 MiB sin indice de vertice"};
+// (sombras17, log 20261208-093731-159: "no descritos por: tamano 40736" = TODOS los VS2 de las instancias de control de c2
+// y c3 -descritos 131656 / 194742 menos dejados al emulador 115216 / 170442 = 16440 + 24300-, "con PS nulo 0, con recorte
+// alfa 0": Describir no acepto ni uno -> ni una comparacion de control con VS2, ni una lista; y 1 de cada 8 instancias de
+// c2/c3 se quedaba sin sustituir para nada) MTamano salia por cuatro sitios que el emulador NO comprueba:
+//   - fila con stride < bytes leidos: buffer_load_dword* idxen del emulador = base + indice * stride + offset con solo
+//     `indice < registros` (rn_vs2_comun.glsl bdw/bfmt, igual): se leen los bytes de la fila tal cual;
+//   - flujo leido mas alla de su stride (dword con offset, o formato mas ancho que el stride): la copia llega hasta el ultimo
+//     byte que se puede leer del ultimo registro (Desc::ext), no solo registros x stride;
+//   - flujo de la camara (fd43f583, tabla de descompresion): no se copia nunca (registros 0, solo vale sin indices
+//     negativos): ni stride ni tamano importan;
+//   - flujo de mas de 16 MiB (V# de un bufer comun de vertices con todos sus registros): 62823ff6 / 7e272ed2 leen TODOS sus
+//     flujos con v5 = el indice de vertice (vs-62823ff6.se lineas 31/161/491/492, vs-7e272ed2.se 29/33/34: buffer_load_format
+//     ... v5 idxen): Desc::grande y OnClose copia solo [min, max] de los indices del draw (+ vertice base de los args), con el
+//     desplazamiento en el bufer de mallas corrido -min x stride (aritmetica de 32 bits del shader: da lo mismo).
+//     fd43f583 lee flujos con otros indices (v0/v4/v6/v14/v17/v18): ahi sigue sin copiarse (MGrande, el emulador).
+[[nodiscard]] inline bool FlujosPorVertice(uint32_t pi) {
+	return pi < ProgsN && (kProgs[pi].fnv == 0x62823ff67d74aee2ull || kProgs[pi].fnv == 0x7e272ed27b8eb7f0ull);
+}
 
 // Lo de un draw (hilo del juego -> OnDraw -> OnClose).
 struct Desc {
@@ -104,6 +124,8 @@ struct Desc {
 	uint32_t ubo[MaxUbo] {};
 	uint32_t vsh[MaxV][4] {}; // (V# de los flujos, por orden de la tabla; las filas no)
 	uint8_t  vol[MaxV] {};    // flujo con base en la camara: no se copia (registros 0); solo vale si no hay indices negativos
+	uint8_t  grande[MaxV] {}; // (sombras17) flujo de mas de MaxFlujo: OnClose copia solo los registros que tocan los indices
+	uint32_t ext[MaxV] {};    // (sombras17) bytes que se leen desde el principio de un registro (>= stride: lo que se copia del ultimo)
 	uint32_t tsh[MaxT][8] {}, ssh[MaxT][4] {};
 	uint8_t  dim[MaxT] {};
 };
@@ -176,29 +198,42 @@ template <typename Lee>
 		if (!leer(v.ptr, v.off, w, sizeof(w))) return motivo = MVsharp, false;
 		const uint64_t base   = (w[0] | uint64_t {w[1] & 0xffffu} << 32u);
 		const uint32_t stride = (w[1] >> 16u) & 0x3fffu, nrec = w[2];
+		if (v.fila == 0 && v.ptr == pr.cam) {
+			// (sombras17) flujo de la camara (fd43f583): no se copia nunca -OnClose deja sus registros a 0 y el draw solo va sin
+			// indices negativos, el unico camino que lo lee-: su stride, formato y tamano no importan.
+			std::memcpy(d.vsh[d.nv], w, sizeof(w));
+			d.vol[d.nv] = 1u, d.grande[d.nv] = 0u, d.ext[d.nv] = 0u;
+			d.ubo[v.ubo + 0] = 0, d.ubo[v.ubo + 1] = stride, d.ubo[v.ubo + 2] = nrec, d.ubo[v.ubo + 3] = w[3]; // (OnClose: 0 y 0)
+			++d.nv;
+			continue;
+		}
 		if (stride == 0 || (w[3] >> 23u & 1u) != 0 || (w[1] >> 31u & 1u) != 0) return motivo = MStride, false; // (stride, ADD_TID, swizzle)
 		if (v.fila != 0) {
 			const uint32_t idx = v.w0 != 0 ? (s10 & 0xffffu) : s10;
-			if (stride < v.bytes || v.bytes > 4u * (MaxUbo - v.ubo)) return motivo = MTamano, false;
-			if (idx < nrec) {
+			if (v.bytes > 4u * (MaxUbo - v.ubo)) return motivo = MTamano, false;
+			if (idx < nrec) { // (sombras17: con stride < bytes tambien: el emulador solo mira indice < registros)
 				if (!lee(base + uint64_t {idx} * stride, &d.ubo[v.ubo], v.bytes)) return motivo = MFila, false;
 			} // (fuera del V#: la fila a 0, como el buffer_load del emulador)
 			continue;
 		}
 		if ((base & 3u) != 0) return motivo = MStride, false;
-		if (v.bytes > stride) return motivo = MTamano, false;
+		uint32_t ext = stride > v.bytes ? stride : v.bytes; // (lo mas lejos que se lee desde el principio de un registro)
 		if (v.fmt != 0) {
 			const uint32_t f = (w[3] >> 12u) & 0x7fu, fb = FmtBytes(f);
 			if (fb == 0) return motivo = MFormato, false;
-			if (fb > stride) return motivo = MTamano, false;
+			ext = fb > ext ? fb : ext;
 			for (uint32_t o = 0; o < 4; ++o) {
 				const uint32_t sel = (w[3] >> (3u * o)) & 7u;
 				if (sel == 2u || sel == 3u) return motivo = MFormato, false;
 			}
 		}
-		if (uint64_t {nrec} * stride > MaxFlujo) return motivo = MTamano, false;
+		const uint64_t copia = nrec == 0 ? 0u : uint64_t {nrec - 1u} * stride + ext;
+		const bool     grande = copia > MaxFlujo;
+		if (grande && !FlujosPorVertice(pi)) return motivo = MGrande, false;
 		std::memcpy(d.vsh[d.nv], w, sizeof(w));
-		d.vol[d.nv] = v.ptr == pr.cam ? 1u : 0u;
+		d.vol[d.nv]    = 0u;
+		d.grande[d.nv] = grande ? 1u : 0u;
+		d.ext[d.nv]    = ext;
 		d.ubo[v.ubo + 0] = 0; // (desplazamiento en el bufer de mallas: OnClose)
 		d.ubo[v.ubo + 1] = stride;
 		d.ubo[v.ubo + 2] = nrec;
@@ -216,10 +251,19 @@ template <typename Lee>
 	motivo = MOk;
 	return true;
 }
-// La base y los bytes del flujo k (para la cache de mallas).
+// La base y los bytes del flujo k (para la cache de mallas): registros 0..n-1 enteros y del ultimo lo que se lee (ext).
 [[nodiscard]] inline uint64_t FlujoBase(const Desc& d, uint32_t k) { return d.vsh[k][0] | uint64_t {d.vsh[k][1] & 0xffffu} << 32u; }
+[[nodiscard]] inline uint32_t FlujoStride(const Desc& d, uint32_t k) { return (d.vsh[k][1] >> 16u) & 0x3fffu; }
 [[nodiscard]] inline uint64_t FlujoBytes(const Desc& d, uint32_t k) {
-	return uint64_t {d.vsh[k][2]} * ((d.vsh[k][1] >> 16u) & 0x3fffu);
+	const uint32_t nrec = d.vsh[k][2], stride = FlujoStride(d, k);
+	const uint32_t ext  = d.ext[k] > stride ? d.ext[k] : stride;
+	return nrec == 0 ? 0u : uint64_t {nrec - 1u} * stride + ext;
+}
+// (sombras17) Los bytes de los registros [lo, hi] del flujo k (hi < registros): lo que se copia de un flujo grande.
+[[nodiscard]] inline uint64_t FlujoBytesRango(const Desc& d, uint32_t k, uint32_t lo, uint32_t hi) {
+	const uint32_t stride = FlujoStride(d, k);
+	const uint32_t ext    = d.ext[k] > stride ? d.ext[k] : stride;
+	return hi < lo ? 0u : uint64_t {hi - lo} * stride + ext;
 }
 // El registro del flujo k en el UBO (el k-esimo Vsh de flujo de la tabla).
 [[nodiscard]] inline uint32_t FlujoUbo(const Desc& d, uint32_t k) {

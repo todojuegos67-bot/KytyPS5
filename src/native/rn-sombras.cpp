@@ -252,6 +252,40 @@ void FirmaPromover(uint32_t c) {
 }
 } // namespace
 
+// (sombras17) VACIADO de la cache de mallas (60 MiB, solo se anadia) y de la tabla de texturas (2048, no se liberaba).
+// Log 20261208-093731-159 (2bd06f9: Boletaria, Nexo, Boletaria): tras la 3a carga [rn-mallas] "listas 2644" quieta y "sin
+// sitio" 0 -> 1168, y "texturas resueltas 2048" (LLENA desde el primer minuto, "omitidos sin textura" c2 302 K -> 918 K):
+// cada malla / textura nueva = hueco ("sin malla/textura/args" c2 3,07 M, c1 2,12 M) -> la instancia se parte en > 24 tramos
+// ("tras el tope" c2 540 K -> 8,07 M, c1 10 -> 434 K, c3 162 -> 1,23 M) -> % nativo c0 70 -> 48, c1 84 -> 43, c2 80 -> 40,
+// c3 85 -> 44. En b244314 (log 092304-778) la tabla ya estaba llena y la cache empezaba a llenarse al final ("sin sitio 30").
+// Ademas, tras un cambio de mundo la cache guardaba mallas por DIRECCION del mundo anterior (la carga reutiliza la memoria).
+// Ahora se vacian las dos: en cada cambio de mundo (CullNativoReiniciarMundo) y si se llenan (como mucho cada 60 s).
+// Sin carreras con la GPU: (1) congelado: ningun OnClose nuevo usa la cache (los que estan dentro se esperan: g_en_uso);
+// (2) el hilo rn-mallas espera a que la GPU haya acabado TODO lo grabado hasta ese fotograma (RnEnvio::TodoHecho), a que no
+// quede ninguna copia GPU->GPU de malla en vuelo (estado 4) y 4 fotogramas / 100 ms mas (puntos rezagados); (3) vacia.
+// Mientras, las instancias las dibuja el emulador (con un punto vacio: el hilo de render sigue acabando las copias).
+namespace Vac {
+std::atomic<uint32_t>    g_pedido {0};   // 1: congelado (pedido un vaciado)
+std::atomic<int32_t>     g_en_uso {0};   // OnClose usando la cache ahora mismo
+std::atomic<uint64_t>    g_t0 {0};       // ns del pedido
+std::atomic<uint64_t>    g_ult {0};      // ns del ultimo vaciado hecho
+std::atomic<uint64_t>    g_hechos {0}, g_por_mundo {0}, g_por_llena {0}, g_ms_total {0};
+std::atomic<const char*> g_por {nullptr};
+std::atomic<uint64_t>    g_lleno_base {0}, g_tex_llena_base {0}; // (los contadores de "sin sitio" en el ultimo vaciado)
+// (hilo del juego, OnClose) Mientras exista, la cache se puede usar si `ok` (si no, hay un vaciado en marcha).
+struct Uso {
+	bool ok;
+	Uso() {
+		g_en_uso.fetch_add(1, std::memory_order_seq_cst);
+		ok = g_pedido.load(std::memory_order_seq_cst) == 0;
+	}
+	~Uso() { g_en_uso.fetch_sub(1, std::memory_order_seq_cst); }
+	Uso(const Uso&)            = delete;
+	Uso& operator=(const Uso&) = delete;
+};
+void Pedir(const char* por, bool mundo); // (despues de Mallas)
+} // namespace Vac
+
 int Modo() {
 	const int m = g_modo.load(std::memory_order_relaxed);
 	return m < 0 ? LeerModo() : m;
@@ -392,13 +426,32 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 			// (sombras16) Cascada ya validada y VS2 sin validar (ni vetado) con draws VS2 vistos en los ultimos ~4 s: 1 de cada
 			// 8 instancias es de CONTROL (compara con la capa del emulador sin tocar la imagen del juego) para validar el VS2;
 			// en las que se sustituyen, los VS2 los dibuja el emulador (huecos) hasta que este validado.
+			// (sombras17, log 20261208-093731-159: "instancias de control del VS2" c2 2630 / c3 3016 con "comparaciones de
+			// control con VS2: buenas 0, malas 0" y nunca vetado) Esas instancias no se sustituyen: si el VS2 no llega a
+			// compararse (Describir lo rechazaba entero: MTamano) eran 1 de cada 8 instancias de c2/c3 dibujadas por el
+			// emulador PARA SIEMPRE (el tope de 160 estaba detras de un return: no se alcanzaba nunca). Ahora: 1 de cada 4 (se
+			// valida antes: 8 buenas seguidas) y un tope AQUI de 64 instancias de control sin validarlo -> VS2 vetado en la
+			// cascada (lo dibuja el emulador como en b244314; se vuelve a probar tras un cambio de mundo, hasta 3 veces). Lo
+			// que cuesta como mucho: 64 instancias de la cascada sin sustituir, unos segundos, una vez.
+			constexpr uint64_t kVs2TopeControl = 64;
 			static std::atomic<uint32_t> n_vs2c[4] {};
 			const uint64_t fot = RnEnvio::g_fot.load(std::memory_order_relaxed), visto = g_vs2_visto_fot[c].load(std::memory_order_relaxed);
 			if (RnVs2::On() && !g_vs2_proven[c].load(std::memory_order_relaxed) && !g_vs2_veto[c].load(std::memory_order_relaxed) && visto != 0 &&
-			    fot + 1u - visto < 240u && (n_vs2c[c].fetch_add(1, std::memory_order_relaxed) & 7u) == 0) {
-				e.sustituir   = false;
-				e.vs2_control = true;
-				Suma(c, CVs2Control);
+			    fot + 1u - visto < 240u) {
+				if (g_c[c][CVs2Control].load(std::memory_order_relaxed) - g_vs2_control_base[c].load(std::memory_order_relaxed) >= kVs2TopeControl) {
+					if (!g_vs2_veto[c].exchange(true)) {
+						g_vs2_veto_por[c].store(2, std::memory_order_relaxed);
+						std::printf("[rn-sombras-vs2] cascada %u: VS2 VETADO (%llu instancias de control sin validarlo: buenas %llu, malas %llu; "
+						            "racha buena %u): lo dibuja el emulador; se vuelve a probar tras un cambio de mundo\n",
+						            c, static_cast<unsigned long long>(kVs2TopeControl), static_cast<unsigned long long>(g_vs2_cmp_ok[c].load()),
+						            static_cast<unsigned long long>(g_vs2_cmp_mal[c].load()), g_vs2_ok_run[c].load());
+						std::fflush(stdout);
+					}
+				} else if ((n_vs2c[c].fetch_add(1, std::memory_order_relaxed) & 3u) == 0) {
+					e.sustituir   = false;
+					e.vs2_control = true;
+					Suma(c, CVs2Control);
+				}
 			}
 		} else {
 			if (!probada && g_verif_listas[c].load(std::memory_order_relaxed) >= kVerifTope && !g_apagada[c].exchange(true)) {
@@ -679,6 +732,7 @@ struct Entrada {
 	uint32_t              intentos = 0;     // (solo el hilo rn-mallas)
 	uint64_t              gpu_va = 0, gpu_bytes = 0, gpu_dst = 0; // (12-07h: malla escrita por la GPU; se escriben antes de estado 4)
 	uint32_t              neg = 0; // (sombras16, crudo 2 de 32 bits: algun indice con el bit 31, v5 negativo en el VS)
+	uint32_t              lo = 0, hi = 0; // (sombras17, crudo 2: el menor y el mayor indice; lo > hi sin indices)
 };
 constexpr uint32_t   N = 1u << 15u;
 constexpr uint64_t   Bytes = 60ull << 20u; // (12-08: los ultimos 4 MiB del bufer de 64 son el anillo de args indirectos, RnSombras::ArgsOff)
@@ -710,13 +764,22 @@ inline std::atomic<uint64_t>   g_vs2_gpu {0}, g_vs2_bytes {0}; // (sombras16: co
 	return h;
 }
 
+inline bool VaciarSiSePuede(); // (sombras17, abajo; solo este hilo)
+
 inline void Hilo() {
 	std::vector<uint8_t> crudo;
 	for (;;) {
 		uint32_t i = 0;
 		{
 			std::unique_lock lk(g_mx);
-			g_cv.wait(lk, [] { return !g_cola.empty(); });
+			g_cv.wait(lk, [] { return !g_cola.empty() || Vac::g_pedido.load(std::memory_order_acquire) != 0; });
+			if (Vac::g_pedido.load(std::memory_order_acquire) != 0) {
+				// (sombras17) congelado: no se copia nada nuevo (sitio y copias GPU->GPU que se van a tirar); se vacia en
+				// cuanto se pueda
+				lk.unlock();
+				if (!VaciarSiSePuede()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				continue;
+			}
 			i = g_cola.back();
 			g_cola.pop_back();
 		}
@@ -766,15 +829,25 @@ inline void Hilo() {
 				continue;
 			}
 			e.neg = 0;
-			if (k.crudo == 2u && k.index32 != 0)
-				for (uint64_t j = 0; j + 4u <= n; j += 4u) {
-					uint32_t w;
-					std::memcpy(&w, g_cpu + a + j, 4);
-					if ((w >> 31u) != 0) {
-						e.neg = 1;
-						break;
+			e.lo = 1, e.hi = 0;
+			if (k.crudo == 2u) { // (sombras17: y el rango de indices -los flujos grandes se copian solo en ese rango-)
+				uint32_t lo = ~0u, hi = 0;
+				if (k.index32 != 0) {
+					for (uint64_t j = 0; j + 4u <= n; j += 4u) {
+						uint32_t w;
+						std::memcpy(&w, g_cpu + a + j, 4);
+						if ((w >> 31u) != 0) e.neg = 1;
+						lo = w < lo ? w : lo, hi = w > hi ? w : hi;
+					}
+				} else {
+					for (uint64_t j = 0; j + 2u <= n; j += 2u) {
+						uint16_t w;
+						std::memcpy(&w, g_cpu + a + j, 2);
+						lo = w < lo ? w : lo, hi = w > hi ? w : hi;
 					}
 				}
+				if (lo <= hi) e.lo = lo, e.hi = hi;
+			}
 			g_usado = a + n;
 			e.io = e.vo = a, e.uvo = 0, e.voff = 0;
 			g_vs2_bytes.fetch_add(n, std::memory_order_relaxed);
@@ -891,6 +964,87 @@ inline void Hilo() {
 	}
 }
 
+// (sombras17) El vaciado (ver Vac): solo el hilo rn-mallas (dueno de g_usado). true si se vacio.
+inline uint32_t g_vac_fase = 0; // 0 esperando a que ningun OnClose use la cache; 1 esperando a la GPU
+inline uint64_t g_vac_fot  = 0; // fotograma a partir del que nada nuevo usa la cache
+inline bool     g_vac_aviso = false;
+inline bool VaciarSiSePuede() {
+	const uint64_t ahora = RnEnvio::AhoraNs(), t0 = Vac::g_t0.load(std::memory_order_relaxed);
+	if (g_vac_fase == 0) {
+		if (Vac::g_en_uso.load(std::memory_order_seq_cst) != 0) return false;
+		g_vac_fot = RnEnvio::g_fot.load(std::memory_order_acquire);
+		{ // (copias GPU->GPU de mallas aun sin grabar: no se hacen; esas entradas se borran al vaciar)
+			std::lock_guard lk(RnSombras::g_mg_mx);
+			for (const auto& m: RnSombras::g_mg_cola)
+				if (m.entrada < N) g_e[m.entrada].estado.store(3, std::memory_order_release);
+			RnSombras::g_mg_cola.clear();
+		}
+		g_vac_fase  = 1;
+		g_vac_aviso = false;
+	}
+	// (las ya grabadas por el hilo de render acaban en RnsPoll -estado 4 -> 2/3-: que ninguna escriba sobre lo nuevo)
+	uint32_t en_vuelo = 0;
+	for (const auto& e: g_e) en_vuelo += e.estado.load(std::memory_order_acquire) == 4u ? 1u : 0u;
+	const uint64_t fot  = RnEnvio::g_fot.load(std::memory_order_acquire);
+	// (una lista abierta y nunca enviada ni descartada -fuga de otro pase- dejaria TodoHecho en false para siempre: pasados
+	// 120 fotogramas y 5 s desde el congelado, lo grabado antes ya no puede estar en la GPU -K = 3 en vuelo-; se sigue)
+	const bool     gpu  = RnEnvio::TodoHecho(g_vac_fot) || (fot >= g_vac_fot + 120u && ahora - t0 > 5'000'000'000ull);
+	if (en_vuelo != 0 || fot < g_vac_fot + 4u || ahora - t0 < 100'000'000ull || !gpu) {
+		if (!g_vac_aviso && ahora - t0 > 10'000'000'000ull) {
+			g_vac_aviso = true;
+			std::printf("[rn-sombras-vaciado] AVISO: vaciado pedido hace 10 s (%s) aun sin hacer: copias GPU->GPU de mallas en vuelo %u, "
+			            "fotogramas desde el congelado %lld, GPU acabada con lo de antes %s (mientras, las sombras las dibuja el emulador)\n",
+			            Vac::g_por.load() != nullptr ? Vac::g_por.load() : "?", en_vuelo, static_cast<long long>(fot - g_vac_fot), gpu ? "si" : "NO");
+			std::fflush(stdout);
+		}
+		return false;
+	}
+	uint32_t mallas = 0, texturas = 0;
+	for (auto& e: g_e) {
+		if (e.hk.load(std::memory_order_relaxed) != 0) ++mallas;
+		e.estado.store(0, std::memory_order_relaxed);
+		e.k = {};
+		e.io = e.vo = e.uvo = 0, e.voff = 0, e.motivo = 0, e.intentos = 0, e.neg = 0, e.lo = e.hi = 0;
+		e.gpu_va = e.gpu_bytes = e.gpu_dst = 0;
+		e.reintento_ms.store(0, std::memory_order_relaxed);
+		e.hk.store(0, std::memory_order_release);
+	}
+	{
+		std::lock_guard lk(g_mx);
+		g_cola.clear();
+	}
+	const uint64_t usado = g_usado;
+	g_usado = 0;
+	g_bytes.store(0, std::memory_order_relaxed);
+	for (auto& t: RnSombras::g_tex) {
+		if (t.clave.load(std::memory_order_relaxed) >= 2u) ++texturas;
+		t.clave.store(0, std::memory_order_relaxed);
+		t.estado.store(0, std::memory_order_relaxed);
+		t.vista.store(0, std::memory_order_relaxed);
+		t.muestreador.store(0, std::memory_order_release);
+	}
+	RnSombras::g_tex_pedidas.store(0, std::memory_order_release);
+	{
+		std::lock_guard lk(RnSombras::g_rf_mx);
+		RnSombras::g_rf_por_paquete.clear();
+	}
+	Vac::g_lleno_base.store(g_lleno.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	Vac::g_tex_llena_base.store(RnSombras::g_tex_llena.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	const uint64_t fin = RnEnvio::AhoraNs();
+	Vac::g_ult.store(fin, std::memory_order_relaxed);
+	Vac::g_hechos.fetch_add(1, std::memory_order_relaxed);
+	Vac::g_ms_total.fetch_add((fin - t0) / 1'000'000ull, std::memory_order_relaxed);
+	g_vac_fase = 0;
+	std::printf("[rn-sombras-vaciado] n.o %llu (%s): cache de mallas %llu entradas / %.1f MB y tabla de texturas %u entradas vaciadas "
+	            "en %.0f ms (%llu fotogramas con las sombras del emulador); se vuelven a pedir las que se usen\n",
+	            static_cast<unsigned long long>(Vac::g_hechos.load()), Vac::g_por.load() != nullptr ? Vac::g_por.load() : "?",
+	            static_cast<unsigned long long>(mallas), double(usado) / 1e6, texturas, double(fin - t0) / 1e6,
+	            static_cast<unsigned long long>(RnEnvio::g_fot.load() - g_vac_fot));
+	std::fflush(stdout);
+	Vac::g_pedido.store(0, std::memory_order_seq_cst);
+	return true;
+}
+
 inline void Iniciar() {
 	// (el bufer lo crea y publica el hilo de render; el hilo rn-mallas arranca cuando ya existe)
 	if (g_cpu != nullptr) return;
@@ -909,6 +1063,7 @@ inline void Iniciar() {
 	pedida = false;
 	Iniciar();
 	if (g_cpu == nullptr || g_buf == VK_NULL_HANDLE) return nullptr; // (sin bufer: ningun draw con handle nulo)
+	if (Vac::g_pedido.load(std::memory_order_acquire) != 0) return nullptr; // (sombras17: vaciado en marcha)
 	const uint64_t h = Hash(k);
 	const uint64_t hk = h | 1u;
 	for (uint32_t n = 0, i = static_cast<uint32_t>(h) & (N - 1u); n < 32; ++n, i = (i + 1u) & (N - 1u)) {
@@ -953,6 +1108,35 @@ inline void Iniciar() {
 	return nullptr;
 }
 } // namespace Mallas
+
+// (sombras17) Pide un vaciado (ver Vac). `mundo`: cambio de mundo (siempre); si no, por cache/tabla llena (OnClose: cada 60 s como
+// mucho). Sin la cache creada no hay nada que vaciar.
+void Vac::Pedir(const char* por, bool mundo) {
+	if (Mallas::g_cpu == nullptr) return;
+	const uint64_t ahora = RnEnvio::AhoraNs(), ult = g_ult.load(std::memory_order_relaxed);
+	if (!mundo && ult != 0 && ahora - ult < 30'000'000'000ull) return;
+	uint32_t libre = 0;
+	if (!g_pedido.compare_exchange_strong(libre, 1, std::memory_order_seq_cst)) return;
+	g_t0.store(ahora, std::memory_order_relaxed);
+	g_por.store(por, std::memory_order_relaxed);
+	(mundo ? g_por_mundo : g_por_llena).fetch_add(1, std::memory_order_relaxed);
+	{ std::lock_guard lk(Mallas::g_mx); } // (el hilo rn-mallas no se pierde el aviso entre mirar y esperar)
+	Mallas::g_cv.notify_one();
+}
+void Vaciar(const char* por, bool mundo) {
+	Vac::Pedir(por, mundo);
+	if (!mundo) return;
+	// (sombras17) Tras un cambio de mundo el VS2 vetado por no llegar a validarse (no por comparaciones malas) se vuelve a
+	// probar (hasta 3 veces por partida): con la cache vacia y el mundo nuevo puede que ya se compare.
+	for (uint32_t c = 0; c < 4; ++c) {
+		if (!g_vs2_veto[c].load(std::memory_order_relaxed) || g_vs2_veto_por[c].load(std::memory_order_relaxed) != 2u) continue;
+		if (g_vs2_reintentos[c].fetch_add(1, std::memory_order_relaxed) >= 3u) continue;
+		g_vs2_control_base[c].store(g_c[c][CVs2Control].load(std::memory_order_relaxed), std::memory_order_relaxed);
+		g_vs2_ok_run[c].store(0, std::memory_order_relaxed);
+		g_vs2_mal_run[c].store(0, std::memory_order_relaxed);
+		g_vs2_veto[c].store(false, std::memory_order_release);
+	}
+}
 
 // (12-07c, hilo de render) La copia GPU->GPU de los vertices de la entrada termino (ok) o no se pudo (sin bufer).
 void MallaGpuLista(uint32_t entrada, bool ok) {
@@ -1139,7 +1323,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			            static_cast<unsigned long long>(g_pos_formato_mal.load(std::memory_order_relaxed)));
 			{ // (sombras16) VS2: por cascada (acumulado) y por que no se describen
 				const auto w = [](uint64_t x) { return static_cast<unsigned long long>(x); };
-				char mot[256];
+				char mot[512];
 				int  n = 0;
 				for (uint32_t m = 1; m < RnVs2::MotivosN && n < static_cast<int>(sizeof(mot)) - 40; ++m)
 					n += std::snprintf(mot + n, sizeof(mot) - static_cast<size_t>(n), "%s%s %llu", m == 1 ? "" : ", ", RnVs2::MotivoNombre[m],
@@ -1152,12 +1336,21 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 				for (uint32_t k = 0; k < 4; ++k)
 					std::printf("[rn-sombras-vs2] cascada %u: VS2 %s%s (comparaciones de control con VS2: buenas %llu, malas %llu; racha buena %u, mala %u) | "
 					            "descritos %llu, dejados al emulador %llu, grabados %llu, en tramos sustituidos %llu | sin malla %llu, sin textura %llu, "
-					            "indices negativos (descompresion) %llu | instancias de control del VS2 %llu\n",
+					            "indices negativos (descompresion) %llu, flujo grande sin acotar %llu | instancias de control del VS2 %llu (tope 64 desde "
+					            "el ultimo reintento: %llu)\n",
 					            k, g_vs2_veto[k].load() ? "VETADO (lo dibuja el emulador)" : g_vs2_proven[k].load() ? "VALIDADO" : "sin validar",
-					            g_vs2_veto[k].load() ? "" : "", w(g_vs2_cmp_ok[k].load()), w(g_vs2_cmp_mal[k].load()), g_vs2_ok_run[k].load(),
+					            g_vs2_veto[k].load() ? (g_vs2_veto_por[k].load() == 1u ? " por comparaciones malas" : " por no validarse") : "",
+					            w(g_vs2_cmp_ok[k].load()), w(g_vs2_cmp_mal[k].load()), g_vs2_ok_run[k].load(),
 					            g_vs2_mal_run[k].load(), w(g_c[k][CVs2Vistos].load()), w(g_c[k][CVs2Fuera].load()), w(g_c[k][CVs2Grabados].load()),
 					            w(g_c[k][CVs2Sus].load()), w(g_c[k][CVs2SinMalla].load()), w(g_c[k][CVs2SinTex].load()), w(g_c[k][CVs2Neg].load()),
-					            w(g_c[k][CVs2Control].load()));
+					            w(g_c[k][CVs2Grande].load()), w(g_c[k][CVs2Control].load()),
+					            w(g_c[k][CVs2Control].load() - g_vs2_control_base[k].load()));
+				std::printf("[rn-sombras-vaciado] cache de mallas + tabla de texturas: vaciados %llu (cambio de mundo %llu, llenas %llu; %llu ms en "
+				            "total)%s | sin sitio: mallas %llu, texturas %llu | instancias dibujadas por el emulador mientras se vaciaba: c0 %llu c1 %llu "
+				            "c2 %llu c3 %llu\n",
+				            w(Vac::g_hechos.load()), w(Vac::g_por_mundo.load()), w(Vac::g_por_llena.load()), w(Vac::g_ms_total.load()),
+				            Vac::g_pedido.load() != 0 ? " (UNO EN MARCHA)" : "", w(Mallas::g_lleno.load()), w(g_tex_llena.load()),
+				            w(g_c[0][CVaciando].load()), w(g_c[1][CVaciando].load()), w(g_c[2][CVaciando].load()), w(g_c[3][CVaciando].load()));
 			}
 			std::fflush(stdout);
 		}
@@ -1472,6 +1665,21 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		if (dr.frag != 0) en.uvb = Mallas::g_buf, en.uvo = m->uvo;
 		return true;
 	};
+	// (sombras17) La cache de mallas y la tabla de texturas: llenas -> vaciado (cada 60 s como mucho; en cada cambio de mundo
+	// siempre, agc.cpp). Mientras se vacia, nadie las usa (Vac::Uso): esta instancia la dibuja el emulador, con un punto vacio
+	// para que el hilo de render siga acabando las copias de mallas en vuelo.
+	{
+		const uint64_t ll = Mallas::g_lleno.load(std::memory_order_relaxed), tl = g_tex_llena.load(std::memory_order_relaxed);
+		const bool     m_llena = ll - Vac::g_lleno_base.load(std::memory_order_relaxed) >= 64u;
+		if ((m_llena || tl - Vac::g_tex_llena_base.load(std::memory_order_relaxed) >= 4096u) &&
+		    RnEnvio::AhoraNs() - Vac::g_ult.load(std::memory_order_relaxed) > 60'000'000'000ull)
+			Vac::Pedir(m_llena ? "cache de mallas llena" : "tabla de texturas llena", false);
+	}
+	Vac::Uso uso_cache;
+	if (!uso_cache.ok) {
+		falta_malla = true;
+		return descartar(CVaciando);
+	}
 	std::vector<Enlace> enl(e.dibujos.size());
 	uint32_t            listos = 0;
 	uint64_t            tex_usadas[TexW] {};
@@ -1535,14 +1743,43 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 					vd.ubo[rec + 0] = 0, vd.ubo[rec + 2] = 0;
 					continue;
 				}
-				const uint64_t fb = RnVs2::FlujoBytes(vd, f);
+				uint64_t fb = RnVs2::FlujoBytes(vd, f);
 				if (fb == 0) { // (V# sin registros: todo fuera de rango, = 0)
 					vd.ubo[rec + 0] = 0;
 					continue;
 				}
+				uint64_t fbase = RnVs2::FlujoBase(vd, f);
+				uint32_t lo_rec = 0;
+				if (vd.grande[f] != 0) {
+					// (sombras17) Flujo de > 16 MiB (V# de un bufer comun con todos sus registros; solo 62823ff6 / 7e272ed2, que
+					// leen sus flujos por el indice de vertice): se copian solo los registros [min, max] de los indices del draw
+					// (+ vertice base de los args en los indirectos) y el desplazamiento del UBO se corre -min x stride.
+					int32_t    vbase   = 0;
+					const bool args_ok = dr.ind == 0 || RenderNativo::Lee(dr.args_addr + 12u, &vbase, 4);
+					const int64_t  lo = int64_t {mi->lo} + vbase, hi = int64_t {mi->hi} + vbase;
+					const uint32_t nrec = vd.vsh[f][2];
+					if (!args_ok || mi->lo > mi->hi || lo < 0) {
+						Suma(c, CVs2Grande);
+						falta = true;
+						break;
+					}
+					if (lo >= int64_t {nrec}) { // (todo fuera del V#: el shader no lee -indice >= registros-, = 0)
+						vd.ubo[rec + 0] = 0;
+						continue;
+					}
+					const auto hi2 = static_cast<uint32_t>(std::min<int64_t>(hi, int64_t {nrec} - 1));
+					fb = RnVs2::FlujoBytesRango(vd, f, static_cast<uint32_t>(lo), hi2);
+					if (fb == 0 || fb > RnVs2::MaxFlujo) {
+						Suma(c, CVs2Grande);
+						falta = true;
+						break;
+					}
+					lo_rec = static_cast<uint32_t>(lo);
+					fbase += uint64_t {lo_rec} * RnVs2::FlujoStride(vd, f);
+				}
 				Mallas::Clave kf {};
 				kf.crudo  = 1;
-				kf.vbase  = RnVs2::FlujoBase(vd, f);
+				kf.vbase  = fbase;
 				kf.vbytes = static_cast<uint32_t>(fb);
 				bool                   p2 = false;
 				const Mallas::Entrada* mf = Mallas::Buscar(kf, p2);
@@ -1551,7 +1788,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 					falta = true;
 					break;
 				}
-				vd.ubo[rec + 0] = static_cast<uint32_t>(mf->vo);
+				// (sombras17: con rango, corrido -min x stride; el shader suma indice x stride en 32 bits: mod 2^32 da lo mismo)
+				vd.ubo[rec + 0] = static_cast<uint32_t>(mf->vo - uint64_t {lo_rec} * RnVs2::FlujoStride(vd, f));
 			}
 			if (falta) {
 				enl[k] = {};
@@ -1705,13 +1943,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		size_t n2 = 0;
 		for (size_t k = 0; k < e.dibujos.size(); ++k) n2 += enl[k].vb != VK_NULL_HANDLE && e.dibujos[k].vs == 2 ? 1u : 0u;
 		if (n2 == 0 || listos != e.dibujos.size()) return descartar(COmitidos);
-		// (tope: 160 instancias de control sin validarlo -lista que no llega a comparar, o comparaciones sin VS2 que
-		// decidan- -> vetado en la cascada, para no gastar mas)
-		if (g_c[c][CVs2Control].load(std::memory_order_relaxed) > 160u && !g_vs2_proven[c].load(std::memory_order_relaxed) &&
-		    !g_vs2_veto[c].exchange(true)) {
-			std::printf("[rn-sombras-vs2] cascada %u: VS2 VETADO (160 instancias de control sin validarlo): lo dibuja el emulador\n", c);
-			std::fflush(stdout);
-		}
+		// (sombras17: el tope de instancias de control sin validar va en OnOpen; aqui no se llegaba)
 	}
 	if (!tramos && listos != e.dibujos.size()) sustituir = false;
 	if (e.sustituir && !sustituir) return descartar(COmitidos); // (sin tramos: la cascada validada, o entera o como siempre)

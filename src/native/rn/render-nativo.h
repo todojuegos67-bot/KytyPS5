@@ -823,6 +823,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32
 void OnAbort(uint32_t cap);
 [[nodiscard]] bool Prepara(uint32_t cap);
 [[nodiscard]] bool Vs2Quiere(uint32_t cap); // (sombras16: la instancia `cap` lleva VS2 -control del VS2 o VS2 validado-)
+void Vaciar(const char* por, bool mundo);   // (sombras17: vacia la cache de mallas / tabla de texturas; agc.cpp al cambiar de mundo)
 } // namespace RnSombras
 namespace RenderNativo {
 

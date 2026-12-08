@@ -55,6 +55,7 @@ static bool                LeeMem(uint64_t a, void* out, uint64_t n) {
 static uint8_t               g_cam[0x720];
 static uint32_t              g_ubo[64];
 static std::vector<uint32_t> g_mesh;
+static int                   g_rangos = 0; // (sombras17: flujos copiados con rango, RANGO=1)
 static float                 g_pos[4];
 static uint                  g_p0;
 
@@ -205,15 +206,32 @@ int main(int argc, char** argv) {
 				return 1;
 			}
 			g_mesh.assign(16, 0x12345678u);
+			// (sombras17) RANGO=1: cada flujo que no sea de la camara se copia como un flujo GRANDE de produccion (OnClose): solo
+			// los registros [min, max] de los indices de los carriles, con el desplazamiento corrido -min x stride (32 bits).
+			static const bool rango = [] { const char* v = std::getenv("RANGO"); return v != nullptr && v[0] == '1'; }();
+			uint32_t vlo = ~0u, vhi = 0;
+			for (const uint32_t v: vids) vlo = v < vlo ? v : vlo, vhi = v > vhi ? v : vhi;
 			for (uint32_t s = 0; s < d.nv; ++s) {
-				const uint64_t base = RnVs2::FlujoBase(d, s), bytes = RnVs2::FlujoBytes(d, s);
+				uint64_t       base = RnVs2::FlujoBase(d, s), bytes = RnVs2::FlujoBytes(d, s);
+				uint32_t       lo   = 0;
+				const uint32_t nrec = d.vsh[s][2];
+				if (rango && d.vol[s] == 0 && RnVs2::FlujosPorVertice(static_cast<uint32_t>(pi)) && vlo <= vhi && nrec != 0) {
+					if (vlo >= nrec) {
+						bytes = 0;
+					} else {
+						lo    = vlo;
+						bytes = RnVs2::FlujoBytesRango(d, s, vlo, vhi < nrec ? vhi : nrec - 1u);
+						base += uint64_t {lo} * RnVs2::FlujoStride(d, s);
+						++g_rangos;
+					}
+				}
 				const uint32_t off  = static_cast<uint32_t>(g_mesh.size() * 4u);
 				g_mesh.resize(g_mesh.size() + (bytes + 15u) / 16u * 4u + 4u, 0xcafef00du);
 				if (bytes != 0 && !LeeMem(base, reinterpret_cast<uint8_t*>(g_mesh.data()) + off, bytes)) {
 					std::printf("caso %d: flujo %u ilegible\n", casos, s);
 					return 1;
 				}
-				d.ubo[RnVs2::FlujoUbo(d, s)] = off;
+				d.ubo[RnVs2::FlujoUbo(d, s)] = static_cast<uint32_t>(off - uint64_t {lo} * RnVs2::FlujoStride(d, s));
 			}
 			std::memcpy(g_ubo, d.ubo, sizeof(g_ubo));
 			if (!LeeMem(cam_src, g_cam, 0x720)) return 1;
@@ -245,7 +263,7 @@ int main(int argc, char** argv) {
 			++lane;
 		}
 	}
-	std::printf("%s: %d casos, %d carriles: posicion distinta %d, param0 distinto %d (carriles con NaN en ambos %d)\n", h8.c_str(), casos, carriles, malos,
-	            malos_p0, nan_lanes);
+	std::printf("%s: %d casos, %d carriles: posicion distinta %d, param0 distinto %d (carriles con NaN en ambos %d; flujos con rango %d)\n", h8.c_str(), casos,
+	            carriles, malos, malos_p0, nan_lanes, g_rangos);
 	return malos == 0 && malos_p0 == 0 ? 0 : 1;
 }

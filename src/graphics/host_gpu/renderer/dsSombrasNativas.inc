@@ -2379,6 +2379,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 				RnSombras::g_vs2_proven[c].store(false, std::memory_order_relaxed);
 				const uint32_t mal = RnSombras::g_vs2_mal_run[c].fetch_add(1, std::memory_order_relaxed) + 1u;
 				if (mal >= 3u && !RnSombras::g_vs2_veto[c].exchange(true)) {
+					RnSombras::g_vs2_veto_por[c].store(1, std::memory_order_relaxed); // (sombras17: por comparaciones malas, para siempre)
 					std::printf("[rn-sombras-vs2] cascada %u: VS2 VETADO (3 comparaciones de control seguidas con draws VS2 distintas del "
 					            "emulador; ultima: iguales %u de %llu, nativo mas cerca %u px, emulado mas cerca %u px, %u draws VS2 de %u): "
 					            "los dibuja el emulador; el resto de la cascada sigue nativo\n",
