@@ -6083,7 +6083,10 @@ static void* MallaPrepare(GraphicContext* g, uint64_t bytes, const uint8_t* data
 	}
 	VkBufferCreateInfo info {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
 	info.size  = bytes;
-	info.usage = static_cast<VkBufferUsageFlags>(AllFlags);
+	// (12-08) Con BDA: el Buffer que lo envuelve (hilo de render) apunta su direccion de GPU en el registro de fallos de
+	// dispositivo (DeviceFault::NoteCreated/NoteDestroyed, streamBuffer.cpp); asi un "read invalid" muestra si cae en una
+	// malla viva o destruida. VMA ve el uso y reserva con VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT (asignador con BDA, vma.cpp).
+	info.usage = static_cast<VkBufferUsageFlags>(AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress);
 	const uint32_t families[] {g->queue_family, g->readback_family};
 	if (g->readback_family != static_cast<uint32_t>(-1)) { // (como Buffer::Buffer: los mismos requisitos)
 		info.sharingMode           = VK_SHARING_MODE_CONCURRENT;
@@ -6191,7 +6194,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainMallaNativa(uint64_t vaddr, uint
                 prologue = m_scheduler.UploadPrologue(0, UINT64_MAX);
                 if (!prologue) return nullptr;
             }
-            auto* buffer = new Buffer(m_graphics, m_scheduler, lo, AllFlags, bytes, p->alloc);
+            auto* buffer = new Buffer(m_graphics, m_scheduler, lo, AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, bytes,
+	                          p->alloc); // (12-08: con BDA, entra en el registro de fallos de dispositivo)
             if (p->staging != VK_NULL_HANDLE) {
                 const vk::BufferCopy region {0, 0, bytes};
                 prologue.copyBuffer(vk::Buffer(p->staging), buffer->Handle(), 1, &region);
@@ -6243,11 +6247,22 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			const std::lock_guard fl(fosa_mx);
 			for (void* dead: MallaNativa::TakeGraveyard()) // (mallas destruidas en 0xaa1d10: tras la GPU)
 				fosa.emplace_back(dead, fot_ahora);
-			while (!fosa.empty() && fot_ahora >= fosa.front().second + kFosaFot) {
-				void* dead = fosa.front().first;
-				if (!m_scheduler.Active()) break; // (fase 1j: se guarda hasta poder diferirlo)
-				fosa.pop_front();
-				std::unique_ptr<Buffer> gone(static_cast<Buffer*>(dead));
+			// (12-08, fosa por uso real) Cada VkBuffer muerto se destruye cuando NINGUNA lista nativa lo tiene fijado
+			// (MallaNativa::LeerListo lo fija; RnEnvio lo suelta al reciclar el trozo de la lista: enviada o descartada y la
+			// GPU pasada de su marca, el tick real del CB que la ejecuto) y se difiere al tick abierto AHORA: todo uso por
+			// draws traducidos (Lookup / ObtainMallaNativa, solo este hilo, antes de esta baja: Bury mueve `epoch` bajo el
+			// candado que TakeGraveyard toma) esta en un tick <= este, y DeferOperation espera a que la GPU lo complete. La
+			// cuenta de kFosaFot fotogramas traducidos queda solo como suelo adicional. Se recorre entera: uno fijado no
+			// bloquea a los de detras.
+			for (auto it = fosa.begin(); it != fosa.end() && m_scheduler.Active();) { // (fase 1j: sin planificador, se guarda)
+				if (fot_ahora < it->second + kFosaFot) break; // (en orden de llegada: los de detras son mas nuevos)
+				if (MallaNativa::Fijado(it->first)) {
+					MallaNativa::Get().fosa_pinned.fetch_add(1, std::memory_order_relaxed);
+					++it;
+					continue;
+				}
+				std::unique_ptr<Buffer> gone(static_cast<Buffer*>(it->first));
+				it = fosa.erase(it);
 				m_scheduler.DeferOperation([owner = std::move(gone)]() mutable { owner.reset(); });
 			}
 		}
@@ -6267,7 +6282,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                     prologue = m_scheduler.UploadPrologue(0, UINT64_MAX); // (antes de todo el bufer abierto)
                     if (!prologue) return nullptr;                        // (ahora no: el siguiente uso)
                 }
-                auto* buffer = new Buffer(m_graphics, m_scheduler, lo, AllFlags, bytes, p->alloc);
+                auto* buffer = new Buffer(m_graphics, m_scheduler, lo, AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, bytes,
+	                          p->alloc); // (12-08: con BDA, entra en el registro de fallos de dispositivo)
                 if (p->staging != VK_NULL_HANDLE) {
                     const vk::BufferCopy region {0, 0, bytes};
                     prologue.copyBuffer(vk::Buffer(p->staging), buffer->Handle(), 1, &region);

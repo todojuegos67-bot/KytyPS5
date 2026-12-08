@@ -324,6 +324,11 @@ struct PorFot {
 	std::atomic<uint32_t>        pendientes {0}; // listas de este trozo abiertas o sin enviar
 	std::atomic<uint64_t>        marca_gpu {0};  // la mayor marca de GPU de lo enviado desde aqui
 	uint64_t                     cursor = 0;     // anillo: bytes usados de este trozo
+	// (12-08) Lo que las listas de este trozo tomaron prestado (p. ej. VkBuffer de MALLA-NATIVA fijados por LeerListo): se
+	// devuelve al reciclar el trozo, con sus listas enviadas/descartadas y la GPU pasada de marca_gpu. Con cerrojo: una
+	// lista puede grabarse en un hilo distinto del dueno del trozo (rn-sombras cierra el ambito en otro hilo).
+	std::mutex                                       sueltas_mx;
+	std::vector<std::pair<void (*)(void*), void*>>   sueltas;
 };
 struct Ranura {
 	std::atomic<bool>     viva {false};
@@ -431,6 +436,14 @@ inline std::atomic<uint64_t> g_c_salv_trozo {0};
 			std::this_thread::yield();
 		}
 		EsperarGpu(f.marca_gpu.load(std::memory_order_acquire));
+		{ // (12-08) la GPU ya acabo todo lo de este trozo: lo prestado vuelve
+			std::vector<std::pair<void (*)(void*), void*>> v;
+			{
+				std::lock_guard lk(f.sueltas_mx);
+				v.swap(f.sueltas);
+			}
+			for (const auto& [fn, p]: v) fn(p);
+		}
 		const uint64_t dt = AhoraNs() - t0;
 		if (dt > 2000) Suma(CEsperaRecicNs, dt);
 		if (f.pool != VK_NULL_HANDLE) (void)D().vkResetCommandPool(g_dev.device, f.pool, 0);
@@ -779,6 +792,19 @@ inline void Cerrar(Lista* l) {
 }
 
 inline void Liberar(Lista* l);
+// (12-08) `fn(p)` se llamara cuando la GPU ya no pueda usar nada de la lista `l` (al reciclar su trozo: K fotogramas
+// despues, con la lista enviada o descartada y su marca de GPU completada). Sin lista/ranura: la lista no se puede
+// enviar nunca, se devuelve ya.
+inline void AlReciclar(Lista* l, void (*fn)(void*), void* p) {
+	if (fn == nullptr) return;
+	if (l == nullptr || l->ran == nullptr || l->idx >= K) {
+		fn(p);
+		return;
+	}
+	PorFot&         f = l->ran->f[l->idx];
+	std::lock_guard lk(f.sueltas_mx);
+	f.sueltas.emplace_back(fn, p);
+}
 // Una lista que NO se va a enviar (el pase volvio al camino de siempre a mitad): libera su trozo. Sus bufferes no se
 // ejecutan nunca; el pool se recicla igual.
 inline void Descartar(Lista* l) {

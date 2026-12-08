@@ -144,6 +144,12 @@
 //    en el hilo del juego, log 074401); solo comprueba.
 //  RAM esperada: 18.5-38.3 MB devueltos (logs 075201 / 074401).
 //
+// (12-08) Fosa por uso real: la baja de un VkBuffer ya no depende solo de contar fotogramas. LeerListo (listas nativas de
+// rn-sombras / rn-prepaso, grabadas en hilos del juego) lo FIJA y RnEnvio lo suelta al reciclar el trozo de la lista
+// (enviada o descartada y la GPU pasada de su marca); la fosa (BufferCache::ObtainBuffer) solo lo difiere sin fijaciones,
+// al tick abierto. Los VkBuffer de malla se crean con BDA y entran en el registro de fallos de dispositivo. Sigue
+// APAGADO por defecto: los tres crashes no prueban que la causa fuera esta (ver informe del commit).
+//
 // Linea "[malla-nativa]" cada 30 s.
 
 #include <algorithm>
@@ -387,6 +393,13 @@ struct Registry {
 	std::atomic<uint64_t> retries {0}, miss_budget {0}, budget_want {0}, budget_want_total {0}, in_reserve {0};
 	std::atomic<uint64_t> sig_checks {0}, sig_stale {0}, sig_off {0}; // (fase 1i)
 	std::atomic<uint64_t> served_past_end {0}, spec_skipped {0}, grave_kept {0}; // (fase 1j)
+	// (12-08, fosa por uso real) VkBuffer tomados por LeerListo para una lista nativa (rn-sombras / rn-prepaso, grabada en
+	// otro hilo y ejecutada mas tarde): cuenta de fijaciones por VkBuffer. La fosa no lo destruye mientras tenga alguna;
+	// cada una se suelta cuando el trozo de la lista se recicla, es decir, con la lista ya enviada (o descartada) y la
+	// GPU pasada de su marca (RnEnvio::Trozo: pendientes == 0 + EsperarGpu(marca_gpu)).
+	std::mutex                                           pin_mx;
+	std::unordered_map<void*, uint32_t>                  pins;
+	std::atomic<uint64_t> pins_total {0}, pins_live {0}, fosa_pinned {0};
 	// (base del eboot: los llamadores se dan como eboot+X)
 };
 
@@ -648,6 +661,8 @@ inline void OnCpuRead(uint64_t base) {
 // del bloque que contiene [vaddr, vaddr + size), o nullptr. Solo lectura con el candado compartido: ni prepara, ni
 // envuelve, ni firma (eso sigue en el hilo de render, Lookup); un bloque sin VkBuffer, fallido, liberado en RAM o mas
 // corto que el rango: nullptr (el pase no lo dibuja en nativo).
+// (12-08) Devuelve el VkBuffer FIJADO: quien lo use en una lista debe soltarlo con Soltar cuando la GPU haya acabado
+// (RnEnvio::AlReciclar(l, SoltarCb, gpu)); hasta entonces la fosa no lo destruye.
 inline void* LeerListo(uint64_t vaddr, uint64_t size, uint64_t* page_lo) {
 	auto& r = Get();
 	if (r.count.load(std::memory_order_relaxed) == 0 || vaddr < r.lo.load(std::memory_order_relaxed) ||
@@ -660,7 +675,32 @@ inline void* LeerListo(uint64_t vaddr, uint64_t size, uint64_t* page_lo) {
 	const auto& b = it->second;
 	if (vaddr >= b.end || vaddr + size > b.page_hi || b.failed || b.gpu == nullptr || b.reset_hi != 0) return nullptr;
 	*page_lo = b.page_lo;
+	{ // (12-08) Fijado bajo el candado compartido: ningun Bury (exclusivo) puede colarse entre leer b.gpu y fijarlo.
+		std::lock_guard p(r.pin_mx);
+		++r.pins[b.gpu];
+	}
+	r.pins_total.fetch_add(1, std::memory_order_relaxed);
+	r.pins_live.fetch_add(1, std::memory_order_relaxed);
 	return b.gpu;
+}
+
+// (12-08) Suelta una fijacion de LeerListo (cualquier hilo). Llamar SOLO cuando la GPU ya no puede usar ese VkBuffer por
+// esa lista (RnEnvio la suelta al reciclar el trozo de la lista) o si la lista no se va a enviar nunca.
+inline void Soltar(void* gpu) {
+	if (gpu == nullptr) return;
+	auto&           r = Get();
+	std::lock_guard p(r.pin_mx);
+	auto            it = r.pins.find(gpu);
+	if (it == r.pins.end()) return;
+	if (--it->second == 0) r.pins.erase(it);
+	r.pins_live.fetch_sub(1, std::memory_order_relaxed);
+}
+inline void SoltarCb(void* gpu) { Soltar(gpu); } // (puntero a funcion para RnEnvio::AlReciclar)
+// (12-08) La fosa: ¿alguna lista nativa aun puede usarlo?
+[[nodiscard]] inline bool Fijado(void* gpu) {
+	auto&           r = Get();
+	std::lock_guard p(r.pin_mx);
+	return r.pins.contains(gpu);
 }
 
 // (hilo de render) El bloque que contiene [vaddr, vaddr + size), con su VkBuffer, o nullptr (camino normal). Nunca crea
@@ -1209,6 +1249,10 @@ inline void Tick() {
 		            "usos en traduccion especulativa/grabador al camino normal %llu, VkBuffer de la fosa retenidos sin planificador %llu\n",
 		            static_cast<unsigned long long>(r.served_past_end.load()), static_cast<unsigned long long>(r.spec_skipped.load()),
 		            static_cast<unsigned long long>(r.grave_kept.load()));
+		std::printf("[malla-nativa] fosa por uso real (12-08): fijados por listas nativas %llu (vivos ahora %llu), VkBuffer muertos "
+		            "esperando a que su ultima lista acabe en la GPU (veces) %llu; con BDA y en el registro de fallos de dispositivo\n",
+		            static_cast<unsigned long long>(r.pins_total.load()), static_cast<unsigned long long>(r.pins_live.load()),
+		            static_cast<unsigned long long>(r.fosa_pinned.load()));
 		{
 			// (fase 1g) Los no servidos por motivo y los llamadores de CBuffer::Create (0x909460) de los huecos.
 			std::printf("[malla-nativa] no servidos: hueco %llu (origen conocido %llu), pasa del bloque %llu, bloque fallido %llu, "

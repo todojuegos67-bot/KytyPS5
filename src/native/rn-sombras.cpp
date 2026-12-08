@@ -1096,6 +1096,10 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		const uint32_t isz = dr.index32 != 0 ? 4u : 2u;
 		void* vg = MallaNativa::LeerListo(dr.vbase, dr.vbytes, &vlo);
 		void* ig = MallaNativa::LeerListo(dr.ibase, (uint64_t {dr.istart} + dr.icount) * isz, &ilo);
+		// (12-08) LeerListo los deja FIJADOS: la fosa de MALLA-NATIVA no los destruye hasta que el trozo de esta lista se
+		// recicle (lista enviada o descartada y GPU pasada de su marca). Se sueltan entonces, se usen o no.
+		if (vg != nullptr) RnEnvio::AlReciclar(l, &MallaNativa::SoltarCb, vg);
+		if (ig != nullptr) RnEnvio::AlReciclar(l, &MallaNativa::SoltarCb, ig);
 		enl[k]   = {};
 		if (vg == nullptr || ig == nullptr || (dr.vbase - vlo) % 4u != 0 || (dr.ibase - ilo) % isz != 0) {
 			if (!subir(dr, enl[k])) {
