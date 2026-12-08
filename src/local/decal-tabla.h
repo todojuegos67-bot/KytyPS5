@@ -26,7 +26,7 @@ namespace DecalTabla {
 inline bool On() {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_DECAL_TABLA");
-		const bool  is = v == nullptr || v[0] != '0';
+		const bool  is = v != nullptr && v[0] == '1'; // (estable) apagado por defecto hasta validarlo con un log
 		std::printf("[decal-tabla] KYTY_DECAL_TABLA=%d: %s\n", is ? 1 : 0,
 		            is ? "decals (mezcla + profundidad sin escritura) por la TABLA con estado y SRT evaluados en cada draw "
 		                 "(sin registro nativo, sin continuar tirada); si la tabla no lo toma, camino normal"

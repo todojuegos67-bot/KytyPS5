@@ -95,9 +95,9 @@ constexpr uint64_t HashCull = 0xf133d4a008c3259dull; // 01.007.000 (E:\dsdump)
 		// manejador generico de excepciones, no la causa. Sin PDB no se puede atar a una linea: sigue APAGADO.
 		// (04/12 08:38) APAGADO por defecto: se colgo tras volver de Boss Rush (log 20261204-082154-306) y otra vez
 		// con 1eafede75. Solo con KYTY_CULL_NATIVO=1 o en A/B.
-		const bool  on = !(v != nullptr && v[0] == '0'); // (cull8) ENCENDIDO por defecto; KYTY_CULL_NATIVO=0 lo apaga
-		std::printf(on ? "[cull-nativo] encendido por defecto (KYTY_CULL_NATIVO=0 lo apaga)\n"
-		               : "[cull-nativo] apagado (KYTY_CULL_NATIVO=0)\n");
+		const bool  on = v != nullptr && v[0] == '1'; // (estable) apagado por defecto hasta >=90 % validado; KYTY_CULL_NATIVO=1 lo enciende
+		std::printf(on ? "[cull-nativo] encendido (KYTY_CULL_NATIVO=1)\n"
+		               : "[cull-nativo] apagado por defecto (KYTY_CULL_NATIVO=1 lo enciende)\n");
 		std::fflush(stdout);
 		return on;
 	}();

@@ -151,7 +151,7 @@ namespace EtiqPropia {
 inline bool On() {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_ETIQ_PROPIA");
-		const bool  is = v == nullptr || v[0] != '0';
+		const bool  is = v != nullptr && v[0] == '1'; // (estable) apagado por defecto hasta validarlo con un log
 		std::printf("[etiq-propia] KYTY_ETIQ_PROPIA=%d: %s\n", is ? 1 : 0,
 		            is ? "la etiqueta de la barrera propia de la DCB (WRITE_DATA + WAIT_REG_MEM sobre ella, 0x912a00) va al "
 		                 "hilo de PROT-LOTE; el render no espera ahi"
