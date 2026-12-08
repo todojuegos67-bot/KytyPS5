@@ -507,7 +507,10 @@ struct ClearOriginScope {
 	return t_state;
 }
 
+// (decal-tabla 2) The last refusal's reason on this thread, speculating or not (the [decal-tabla] line's breakdown).
+inline thread_local const char* t_ultimo = nullptr;
 inline void Refuse(const char* why) noexcept {
+	t_ultimo = why;
 	if (t_state != nullptr && t_state->refused == nullptr) t_state->refused = why;
 }
 // The speculation stops at the packet (not a hole).

@@ -1477,9 +1477,16 @@ static bool EtiqLoteWait(const uint32_t* packet, uint32_t remaining_dw, uint32_t
 // (etiq-propia, local/etiq-lote.h EtiqPropia) The engine's own GPU barrier (0x912a00): the label of this WRITE_DATA lies in
 // the DCB's own memory (within 4 MB of the packet) and the next packet (NOPs passed over) is a WAIT_REG_MEM on it that its
 // value satisfies. Nothing but that wait reads it.
+// (etiq-propia 2, 12-08) Why it never matched (log 20261208-060704-451: 0/s): AgcDcbWaitRegMem (libs/agc.cpp) wraps the
+// WAIT_REG_MEM between two Agc internal data packets (SET_UCONFIG_REG R=1 to AGC_INTERNAL_DATA_REGISTER 0x342, begin
+// tag + address / end tag), so the packet after the WRITE_DATA is that SET_UCONFIG_REG, not the wait. Those markers
+// write no memory and wait for nothing: passed over like NOPs. (And the barrier of 0x912a00 itself - sel 0, flags 0 -
+// writes its label with RELEASE_MEM - 0x1d18830 -> 0x1d0a920 AgcCbReleaseMem 0x28 -, NOT WRITE_DATA: the WRITE_DATA
+// ones are 0x912890 / 0x912bc0 - 0x1d18830(cb, 3, 0x13, 2, label, 1): EVENT_WRITE 7, EVENT_WRITE 0x10, ACQUIRE_MEM,
+// WRITE_DATA 2 words dst 4 -, followed by AgcDcbWaitRegMem(cb, 0, 3|5, 1, 0, label, 1, mask, 400).)
 static bool EtiqPropiaPattern(const uint32_t* packet, uint32_t remaining_dw, uint32_t count, uint64_t dst, uint32_t size) {
 	const auto here = reinterpret_cast<uint64_t>(packet);
-	if ((dst > here ? dst - here : here - dst) >= (4ull << 20u)) return false;
+	if ((dst > here ? dst - here : here - dst) >= (4ull << 20u)) return EtiqPropia::Nota(EtiqPropia::RLejos), false;
 	uint32_t at = count + 2;
 	for (int hops = 0; hops < 8 && at < remaining_dw; ++hops) {
 		const uint32_t header = packet[at];
@@ -1487,14 +1494,20 @@ static bool EtiqPropiaPattern(const uint32_t* packet, uint32_t remaining_dw, uin
 			++at;
 			continue;
 		}
-		if ((header >> 30u) != 3u) return false;
+		if ((header >> 30u) != 3u) return EtiqPropia::Nota(EtiqPropia::ROtroPaquete), false;
 		const uint32_t op  = (header >> 8u) & 0xffu;
 		const uint32_t len = KYTY_PM4_LEN(header);
-		if (op == Pm4::IT_NOP) {
+		if (op == Pm4::IT_NOP && KYTY_PM4_R(header) == Pm4::R_ZERO) {
 			at += len;
 			continue;
 		}
-		if (op != Pm4::IT_WAIT_REG_MEM && op != Pm4::IT_WAIT_REG_MEM_64) return false;
+		if (op == Pm4::IT_SET_UCONFIG_REG && at + len <= remaining_dw &&
+		    Libs::Graphics::Gen5::AgcIsInternalDataPacket(header, packet + at + 1)) {
+			at += len;
+			continue;
+		}
+		if (op != Pm4::IT_WAIT_REG_MEM && op != Pm4::IT_WAIT_REG_MEM_64)
+			return EtiqPropia::Nota(EtiqPropia::ROtroPaquete), false;
 		// EtiqLoteWait's test on this label's value (t_etiq_last as the handler would set it; restored).
 		const auto saved_last  = t_etiq_last;
 		const auto saved_known = t_etiq_known;
@@ -1503,9 +1516,10 @@ static bool EtiqPropiaPattern(const uint32_t* packet, uint32_t remaining_dw, uin
 		const bool ok = EtiqLoteWait(packet + at, remaining_dw - at, op);
 		t_etiq_last   = saved_last;
 		t_etiq_known  = saved_known;
+		if (!ok) EtiqPropia::Nota(EtiqPropia::REspera);
 		return ok;
 	}
-	return false;
+	return EtiqPropia::Nota(EtiqPropia::ROtroPaquete), false;
 }
 
 static bool EtiqLoteWriteData(const uint32_t* packet, uint32_t remaining_dw, bool state_only, bool speculating) {

@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <utility>
 
 namespace DecalTabla {
 
@@ -52,6 +54,46 @@ struct Scope {
 // Medida: cada 5 s, draws tipo decal por segundo dibujados por la tabla y los que acabaron en el camino normal (la tabla
 // no los tomo: store, sin variante, compilando...). Dibujados por la tabla = lo que antes costaba el camino normal.
 inline std::atomic<uint64_t> g_tabla {0}, g_normal {0};
+// (decal-tabla 2) Why the table did not take a decal draw: the refusal's reason (TableTry / TableDraw, Spec::t_ultimo)
+// or the result (store / deferred), counted per reason; the 5 s line prints them, most first.
+struct Why {
+	std::atomic<const char*> what {nullptr};
+	std::atomic<uint64_t>    n {0};
+};
+inline Why g_why[24];
+inline void NoteWhy(const char* what) {
+	if (what == nullptr) what = "sin motivo";
+	for (auto& slot: g_why) {
+		const char* cur = slot.what.load(std::memory_order_relaxed);
+		if (cur == nullptr) {
+			const char* expected = nullptr;
+			if (slot.what.compare_exchange_strong(expected, what, std::memory_order_relaxed)) cur = what;
+			else cur = expected;
+		}
+		if (cur == what || std::strcmp(cur, what) == 0) {
+			slot.n.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+}
+inline void PrintWhy(double s) {
+	struct Item {
+		const char* what;
+		uint64_t    n;
+	};
+	Item items[24];
+	int  count = 0;
+	for (auto& slot: g_why) {
+		const char* what = slot.what.load(std::memory_order_relaxed);
+		if (what == nullptr) break;
+		const uint64_t n = slot.n.exchange(0, std::memory_order_relaxed);
+		if (n != 0) items[count++] = {what, n};
+	}
+	for (int i = 1; i < count; ++i)
+		for (int j = i; j > 0 && items[j].n > items[j - 1].n; --j) std::swap(items[j], items[j - 1]);
+	std::printf(" | por que no:");
+	for (int i = 0; i < count; ++i) std::printf(" '%s'=%.1f/s", items[i].what, static_cast<double>(items[i].n) / s);
+}
 inline void Note(bool drawn) {
 	(drawn ? g_tabla : g_normal).fetch_add(1, std::memory_order_relaxed);
 	static std::atomic<int64_t> last {0};
@@ -64,8 +106,10 @@ inline void Note(bool drawn) {
 	}
 	if (now - prev < 5000 || !last.compare_exchange_strong(prev, now)) return;
 	const double s = static_cast<double>(now - prev) / 1000.0;
-	std::printf("[decal-tabla] 5 s: draws decal por la tabla %.1f/s, al camino normal %.1f/s (tabla no los tomo)\n",
+	std::printf("[decal-tabla] 5 s: draws decal por la tabla %.1f/s, al camino normal %.1f/s (tabla no los tomo)",
 	            static_cast<double>(g_tabla.exchange(0)) / s, static_cast<double>(g_normal.exchange(0)) / s);
+	PrintWhy(s);
+	std::printf("\n");
 	std::fflush(stdout);
 }
 

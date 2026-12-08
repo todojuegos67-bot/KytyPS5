@@ -3710,12 +3710,19 @@ bool RenderExecutor::NativeXprTry(CommandBuffer& buffer, bool clean, std::span<c
 	stat_before.reset();
 	Tiron1::t_no_native_store = false; // (tiron1: TableTry sets it for a pair waiting for its store)
 	if (kyty_local_table_xpr_mode.load(std::memory_order_relaxed) != 0) {
+		if (DecalTabla::t_only_table) Spec::t_ultimo = nullptr;
 		const auto table = TableTry(buffer, commands, index_base, index_bytes, index_type, direct);
 		if (table == TableResult::Drawn) {
 			if (DecalTabla::t_only_table) DecalTabla::Note(true);
 			return true;
 		}
-		if (DecalTabla::t_only_table) DecalTabla::Note(false);
+		if (DecalTabla::t_only_table) {
+			DecalTabla::NoteWhy(table == TableResult::Store      ? "store (variante o estado nuevo)"
+			                    : table == TableResult::Deferred ? "esperando store/compilacion"
+			                    : Spec::t_ultimo != nullptr      ? Spec::t_ultimo
+			                                                     : "native sin motivo (store aplazado, indices, registro)");
+			DecalTabla::Note(false);
+		}
 		if (table == TableResult::Store) return LiveCounters::Add(LiveCounters::TableStores), false;
 		if (table == TableResult::Deferred) return false;
 	}

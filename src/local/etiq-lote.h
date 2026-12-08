@@ -139,8 +139,9 @@ inline void Informe() {
 // (etiq-propia, 12-08) KYTY_ETIQ_PROPIA (ENCENDIDO por defecto; =0 lo apaga): el mecanismo de etiq-lote SOLO para la
 // barrera propia de la GPU del motor, aunque KYTY_ETIQ_LOTE este apagado. Ghidra (eboot 01.007.000, vaddr = offset del
 // fichero - 0x4000): 0x912a00 saca la etiqueta del FINAL del trozo de la propia DCB (cb->fin -= 0x20, alineado a 8;
-// 0x912a32..0x912a3d), *etiqueta = 0 (0x912a82), WRITE_DATA 2 palabras valor 1 (0x1d18830(cb, 0, 0, 2, etiqueta, 1),
-// 0x912a9e) y, JUSTO DETRAS, WAIT_REG_MEM sobre ella (0x1d0b230(cb, 0, 5, 1, 0, etiqueta, 1, ~0, 0x190), 0x912ac5).
+// 0x912a32..0x912a3d), *etiqueta = 0 (0x912a82), etiqueta valor 1 (0x1d18830(cb, 0, 0, 2, etiqueta, 1), 0x912a9e:
+// con sel 0 / flags 0 es RELEASE_MEM 0x28 via 0x1d0a920, no WRITE_DATA; las de WRITE_DATA 2 palabras son las gemelas
+// 0x912890 / 0x912bc0, 0x1d18830(cb, 3, 0x13, 2, ...)) y, JUSTO DETRAS, WAIT_REG_MEM sobre ella (0x1d0b230(cb, 0, 5, 1, 0, etiqueta, 1, ~0, 0x190), 0x912ac5).
 // Nadie en la CPU del juego lee esa etiqueta (memoria de la DCB, solo la lee la espera de detras): que el hilo de
 // PROT-LOTE la escriba detras de sus protecciones no lo puede observar nadie; la espera se cumple con su valor.
 // Condiciones (todas): WRITE_DATA de 1-2 palabras; el siguiente paquete (saltando NOP) es un WAIT_REG_MEM sobre esa
@@ -162,6 +163,11 @@ inline bool On() {
 	return on;
 }
 inline std::atomic<uint64_t> g_patron {0}, g_aplazadas {0}, g_otras {0};
+// (etiq-propia 2) Por que una etiqueta de 1-2 palabras no es el patron: lejos de su paquete (no es memoria de la DCB),
+// detras viene otro paquete (no la espera), o la espera no es sobre ella / su valor no la cumple.
+enum Motivo : uint32_t { RLejos, ROtroPaquete, REspera, Motivos };
+inline std::atomic<uint64_t> g_motivo[Motivos] {};
+inline void Nota(Motivo m) { g_motivo[m].fetch_add(1, std::memory_order_relaxed); }
 inline void Line() {
 	static std::atomic<int64_t> last {0};
 	const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -174,9 +180,12 @@ inline void Line() {
 	if (now - prev < 5000 || !last.compare_exchange_strong(prev, now)) return;
 	const double sec = static_cast<double>(now - prev) / 1000.0;
 	std::printf("[etiq-propia] 5 s: WRITE_DATA con su espera detras %.0f/s, aplazadas al hilo aparte (sin espera del render) "
-	            "%.0f/s; otras etiquetas (vaciado como antes) %.0f/s\n",
+	            "%.0f/s; otras etiquetas (vaciado como antes) %.0f/s (de 1-2 palabras: lejos de la DCB %.0f/s, otro paquete "
+	            "detras %.0f/s, espera que no es suya %.0f/s)\n",
 	            static_cast<double>(g_patron.exchange(0)) / sec, static_cast<double>(g_aplazadas.exchange(0)) / sec,
-	            static_cast<double>(g_otras.exchange(0)) / sec);
+	            static_cast<double>(g_otras.exchange(0)) / sec, static_cast<double>(g_motivo[RLejos].exchange(0)) / sec,
+	            static_cast<double>(g_motivo[ROtroPaquete].exchange(0)) / sec,
+	            static_cast<double>(g_motivo[REspera].exchange(0)) / sec);
 	std::fflush(stdout);
 }
 } // namespace EtiqPropia
