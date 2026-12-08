@@ -5,9 +5,10 @@
 // sign (no stone, no effect) that the server gives only to that host; the host's emulator touches it through the game's
 // own functions (below, GameThreadTick): the game creates the session, invites, and the guest enters with its fog.
 // Included by ds-menu.cpp after ChatUi (uses its Toast, the account in g_saved and the overlay's fonts).
-// Keys: F3 list (always, also over the game's menu: the native panel moved to F4), Up/Down choose, Enter
+// (f3-solo) Opens ONLY by F3 (keyboard) or the pad's Select / touch pad + R3 held 1 s; never by itself (an invitation is a
+// toast; its Si/No card is inside the list). Keys: F3 list (always, also over the game's menu: the native panel moved to F4), Up/Down choose, Enter
 // invite, Supr cancel your invitation, Esc/F3 close. Notice: Left/Right + Enter, or S / N (pad: D-pad + A).
-// (mando1) Pad: START + X (Cross / A) opens / closes the list; D-pad / left stick choose, X accept, Triangle (Y)
+// (mando1) Pad: (f3-solo) Select / touch pad + R3 held 1 s opens / closes the list (START + Cross no more); D-pad / left stick choose, X accept, Triangle (Y)
 // withdraw, Circle (B) close.
 namespace Pvp { // (pvp1) ds-pvp.inc (included after ds-bossrush.inc)
 size_t      RowCount();
@@ -790,7 +791,7 @@ bool CupShowing() { // (ronda1)
 	std::lock_guard lock(g_m);
 	return g_cup_on || !g_cups.empty();
 }
-bool Visible() { return Enabled() && (g_panel.load() || Prompting() || Joining() || CupShowing() || Regalo::Showing() || Pvp::Showing()); }
+bool Visible() { return Enabled() && (g_panel.load() || Joining() || CupShowing() || Regalo::Showing() || Pvp::Showing()); }
 
 // (ronda1) The cup: gold, drawn (bowl, handles, stem, base, a star), with a glow behind.
 void DrawCup(ImDrawList* dl, ImVec2 c, float s, float glow) {
@@ -941,9 +942,12 @@ void Start() {
 						for (const auto& o: g_inbox) known = known || o.id == i.id;
 						if (!known) {
 							std::printf(i.invasion ? "[duelo] %s te desafia a un duelo (aviso en pantalla hasta que contestes)\n"
-							                       : "[invocar] %s te pide ayuda (aviso en pantalla hasta que contestes)\n", i.from.c_str());
+							                       : "[invocar] %s te pide ayuda (aviso no modal; se contesta abriendo la lista: F3 o Select+R3 1 s)\n", i.from.c_str());
 							std::lock_guard tl(ChatUi::g_cm);
 							ChatUi::Chime(false);
+							// (f3-solo) a toast that takes no input; the Si/No card is drawn (and takes the pad) only in the list
+							ChatUi::Toast(i.from, I18n::T(i.invasion ? "Te desafía a un duelo · F3 o Select + R3 (1 s) para contestar"
+							                                         : "Te pide ayuda · F3 o Select + R3 (1 s) para contestar"), true);
 						}
 					}
 					for (const auto& o: g_inbox)
@@ -1137,11 +1141,24 @@ bool VolumeKey(int dir) {
 	return true;
 }
 
-void TogglePanel() {
+// (f3-solo) The ONLY way the list opens (g_panel = true nowhere else): F3 on the keyboard, or the pad's Select / touch
+// pad + R3 held 1 s (BossRush::Tick -> PadToggle). Each opening / closing is logged with the path that did it. Before,
+// START + Cross (A) opened it too: both are the game's buttons (START its menu, Cross attack / use), so pressed together
+// while playing the list could appear without wanting it. g_m held.
+void TogglePanel(const char* how) {
 	g_panel = !g_panel.load();
 	g_sel   = 0;
-	std::printf("[invocar] lista %s\n", g_panel.load() ? "abierta" : "cerrada");
+	std::printf("[invocar] lista %s (por: %s)\n", g_panel.load() ? "abierta" : "cerrada", how);
 	std::fflush(stdout);
+}
+// (f3-solo) The pad's way (BossRush::Tick, after Select / touch pad + R3 held 1 s; that R3 never reached the game).
+void PadToggle(int pad) {
+	{
+		std::lock_guard lock(g_m);
+		TogglePanel("mando: Select/panel tactil + R3 mantenidos 1 s");
+		if (g_panel.load() && pad >= 0) StickRest(static_cast<SDL_JoystickID>(pad));
+	}
+	Bump();
 }
 
 // Window thread. true: the event is ours (it does not reach the game).
@@ -1178,7 +1195,8 @@ bool OnEvent(const SDL_Event& e) {
 	}
 	if (e.type == SDL_KEYDOWN) {
 		const auto k = e.key.keysym.sym;
-		if (prompt) { // the notice first: it stays until answered
+		if (prompt && g_panel.load()) { // the notice first (f3-solo: only inside the list the player opened; S / N / Enter are
+			                               // the game's keys too, so with the list closed they stay the game's)
 			if (e.key.repeat != 0 && (k == SDLK_s || k == SDLK_y || k == SDLK_n || k == SDLK_RETURN)) return true;
 			if (k == SDLK_s || k == SDLK_y) { Answer(true); Bump(); return true; }
 			if (k == SDLK_n) { Answer(false); Bump(); return true; }
@@ -1186,7 +1204,7 @@ bool OnEvent(const SDL_Event& e) {
 			if (k == SDLK_RETURN || k == SDLK_KP_ENTER) { Answer(g_choice == 0); Bump(); return true; }
 		}
 		if (k == SDLK_F3) {
-			if (e.key.repeat == 0) TogglePanel();
+			if (e.key.repeat == 0) TogglePanel("teclado F3");
 			Bump();
 			return true;
 		}
@@ -1231,15 +1249,7 @@ bool OnEvent(const SDL_Event& e) {
 			start_pad  = e.cbutton.which;
 			return true;
 		}
-		// the combo: START held (really held now: a release we never saw cannot leave it on) + X
-		if (b == SDL_CONTROLLER_BUTTON_A && start_held && start_down(e.cbutton.which)) {
-			start_used = true;
-			a_eaten    = true;
-			TogglePanel();
-			if (g_panel.load()) StickRest(e.cbutton.which);
-			Bump();
-			return true;
-		}
+		// (f3-solo) START + Cross no longer opens the list (both are the game's buttons): Select / touch pad + R3 held 1 s
 		// (voz2) START held + Square (X): my microphone Silenciado <-> Activo (neither reaches the game)
 		if (b == SDL_CONTROLLER_BUTTON_X && start_held && start_down(e.cbutton.which)) {
 			start_used = true;
@@ -1248,7 +1258,7 @@ bool OnEvent(const SDL_Event& e) {
 			return true;
 		}
 		if (start_held && !start_down(e.cbutton.which)) start_held = false; // (its release went elsewhere)
-		if (prompt) { // the notice: D-pad left / right move, X = the chosen one (Si first), Circle = No
+		if (prompt && g_panel.load()) { // the notice (f3-solo: only with the list open; closed, the pad is the game's): D-pad left / right move, X = the chosen one (Si first), Circle = No
 			switch (b) {
 				case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
 				case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: g_choice ^= 1; break;
@@ -1304,7 +1314,7 @@ bool OnEvent(const SDL_Event& e) {
 			x_talk = false;
 			return true;
 		}
-		if (g_panel.load() || prompt) {
+		if (g_panel.load()) { // (f3-solo) a pending notice alone takes nothing (the list is closed)
 			return b == SDL_CONTROLLER_BUTTON_A || b == SDL_CONTROLLER_BUTTON_B || b == SDL_CONTROLLER_BUTTON_X || b == SDL_CONTROLLER_BUTTON_Y ||
 			       b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN || b == SDL_CONTROLLER_BUTTON_DPAD_LEFT ||
 			       b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT || (g_panel.load() && (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER || b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER));
@@ -1536,7 +1546,8 @@ void Draw(float width, float height) {
 	auto*       dl   = ImGui::GetForegroundDrawList();
 	const ImU32 gold = DsStyle::C(DsStyle::kGoldHi, 1), dim = DsStyle::C(DsStyle::kBoneDim, 0.92f);
 	const float ts = std::round(30 * unit), bs = std::round(23 * unit), pad = std::round(24 * unit);
-	if (!g_inbox.empty()) { // the notice, centred: stays until answered
+	if (!g_inbox.empty() && g_panel.load()) { // the notice, centred: stays until answered (f3-solo: only inside the list
+		                                       // the player opened; closed, the invitation is a toast and the pad is the game's)
 		const On::Invitation& i     = g_inbox.front();
 		const std::string     title = i.from + (i.invasion ? I18n::T(" te desafía a un duelo.") : I18n::T(" te pide ayuda en su mundo."));
 		if (s_prompt_was != i.id + title) s_prompt_was = i.id + title, s_prompt_at = now_s;
@@ -1725,8 +1736,8 @@ void Draw(float width, float height) {
 		add_help(pvp_tab ? I18n::T("Intro / Cruz (A): crear sala, bot aleatorio o pedir entrar · Izquierda / Derecha, L1 / R1: pestaña") : g_mode.load() == 1 ? I18n::T("Intro / Cruz (A): desafiar a duelo · Izquierda / Derecha, L1 / R1: pestaña")
 		                            : I18n::T("Intro / Cruz (A): invitar · Izquierda / Derecha, L1 / R1: pestaña"), bs * 0.82f, gold);
 		add_help(I18n::T("Teclado: Arriba / Abajo elegir · Intro aceptar · Esc / F3 cerrar"), bs * 0.8f, dim);
-		add_help(I18n::T("Mando: START + Cruz (A) abrir / cerrar · Cruz (A) aceptar · Círculo (B) cerrar"), bs * 0.8f, dim);
-		if (BossRush::Enabled()) add_help(I18n::T("Boss Rush: su fila de esta lista · mando: Select + R3 mantenidos 1 s"), bs * 0.8f, gold); // (bossrush1)
+		add_help(I18n::T("Mando: Select + R3 mantenidos 1 s abrir / cerrar · Cruz (A) aceptar · Círculo (B) cerrar"), bs * 0.8f, dim); // (f3-solo)
+		if (BossRush::Enabled()) add_help(I18n::T("Boss Rush: su fila de esta lista"), bs * 0.8f, gold); // (bossrush1)
 	}
 	add_help(I18n::T("Voz: silenciar / activar tu micro V / botón del micro / START + Cuadrado · M / Cuadrado (X) silenciar al jugador elegido"), bs * 0.8f, dim); // (voz2)
 	add_help(I18n::T("Volumen del juego / de las voces: Izquierda / Derecha (mando: cruceta izquierda / derecha) en su fila"), bs * 0.8f, dim); // (voz-vol)

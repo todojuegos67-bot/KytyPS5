@@ -7192,7 +7192,7 @@ void DrawLauncher(float width, float height) {
 		// does not fit), only in the middle band (the logo on the left, the "Fork" line and the launcher's column on the
 		// right stay free); shrunk down to 60 % if needed, else hidden. The ONLINE card opens downwards, centred.
 		const char* krow_key[3]  = {"F1", "F2", "F3"};
-		const char* krow_text[3] = {I18n::T("Opciones dentro del juego"), I18n::T("Modo ventana"), I18n::T("o START + Cruz: invocar jugadores (online)")};
+		const char* krow_text[3] = {I18n::T("Opciones dentro del juego"), I18n::T("Modo ventana"), I18n::T("o Select + R3 (1 s): invocar jugadores (online)")};
 		const float band_l = std::max(width * 0.22f, margin), band_r = std::min(width * 0.78f, px - U(18));
 		const float band   = std::max(0.0f, band_r - band_l);
 		const auto  plate_w = [&](float sc, int i) {

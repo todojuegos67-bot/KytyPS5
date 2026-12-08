@@ -91,7 +91,7 @@ int Mode() {
 		// KYTY_BOSSRUSH=0 turns it off, =1 the old way (sandbox; the game closes to come back).
 		const char* v = std::getenv("KYTY_BOSSRUSH");
 		const int   m = v == nullptr || v[0] == '\0' ? 2 : v[0] == '2' ? 2 : v[0] == '1' ? 1 : 0;
-		std::printf("[bossrush] modo %d%s\n", m, m == 0 ? " (apagado: KYTY_BOSSRUSH=0)" : " (abrir: fila Boss Rush de la lista F3, F3 sin lista online, o mando: mantener Select/panel tactil + R3 1 s; R3 y B solos ya NO abren)");
+		std::printf("[bossrush] modo %d%s\n", m, m == 0 ? " (apagado: KYTY_BOSSRUSH=0)" : " (abrir: fila Boss Rush de la lista F3 [F3 o Select/panel tactil + R3 1 s]; sin lista online, F3 o Select+R3 1 s abren este panel; R3 y B solos ya NO abren)");
 		std::fflush(stdout);
 		return m;
 	}();
@@ -2663,11 +2663,15 @@ void TickReturn() {
 		loaded = true;
 		if (BR::Read(Root(), &m) && m.estado == "activo") { // (RecoverAtStart could not restore it: offered here)
 			done = true;
-			std::lock_guard lock(g_m);
-			g_mismatch   = true;
-			g_panel_user = false; // (br-atajo) opened by us: Enter / Cross do nothing until the player opens it
-			g_panel      = true;
-			Say(I18n::T("AVISO: la partida sigue siendo la del Boss Rush (no se pudo restaurar al arrancar). Restaura la copia."));
+			{
+				std::lock_guard lock(g_m);
+				g_mismatch = true; // (f3-solo) the panel is NOT opened by itself (it took the pad while playing): a toast
+				Say(I18n::T("AVISO: la partida sigue siendo la del Boss Rush (no se pudo restaurar al arrancar). Restaura la copia."));
+			}
+			std::printf("[bossrush] panel NO abierto solo: aviso no modal (abrelo con F3 / Select+R3 1 s)\n");
+			std::fflush(stdout);
+			std::lock_guard tl(ChatUi::g_cm); // (outside g_m)
+			ChatUi::Toast("Boss Rush", I18n::T("AVISO: la partida sigue siendo la del Boss Rush (no se pudo restaurar al arrancar). Restaura la copia."), false);
 			return;
 		}
 		if (m.estado != "restaurado") {
@@ -2697,11 +2701,14 @@ void TickReturn() {
 		std::lock_guard lock(g_m);
 		g_phase = Phase::Off;
 		if (diff > 0) {
-			g_mismatch   = true;
-			g_panel_user = false; // (br-atajo) opened by us
-			g_panel      = true;
+			g_mismatch = true; // (f3-solo) the panel is NOT opened by itself: a toast (the panel shows it when opened)
 			Say(I18n::T("AVISO: las banderas de la partida no coinciden con las de antes del Boss Rush. Puedes restaurar la copia."));
+			std::printf("[bossrush] panel NO abierto solo: aviso no modal (abrelo con F3 / Select+R3 1 s)\n");
 		}
+	}
+	if (diff > 0) { // (f3-solo) the toast, outside g_m
+		std::lock_guard tl(ChatUi::g_cm);
+		ChatUi::Toast("Boss Rush", I18n::T("AVISO: las banderas de la partida no coinciden con las de antes del Boss Rush. Puedes restaurar la copia."), false);
 	}
 	if (!m.dados && !m.derrotados.empty()) {
 		const BR::Marker copy = m;
@@ -2819,8 +2826,14 @@ void Tick() {
 	{ // (br-atajo) Select/Create + R3 held 1 s (OnEvent keeps the state): open / close the panel once per hold
 		long long at = g_combo_at.load();
 		if (at > 0 && SteadyMs() - at >= 1000 && g_combo_at.compare_exchange_strong(at, -1) && !Carded()) {
-			Invocar::g_panel = false;
-			Toggle("mando: Select/panel tactil + R3 mantenidos 1 s");
+			// (f3-solo) the pad's way to the F3 list too (as the F3 key): online, the list (Boss Rush is its row); offline,
+			// or with this panel already open, this panel (as before)
+			if (Invocar::Enabled() && !g_panel.load()) {
+				Invocar::PadToggle(g_combo_pad.load());
+			} else {
+				Invocar::g_panel = false;
+				Toggle("mando: Select/panel tactil + R3 mantenidos 1 s");
+			}
 		}
 	}
 	// (brmuerte) the watcher's call (any frame, not 4 times a second): our fog over the faded corpse
