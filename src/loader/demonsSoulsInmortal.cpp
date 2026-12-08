@@ -38,6 +38,7 @@ constexpr uint64_t Site = 0x32cf8a, Target = 0x32d630, Params = 0x27cf378, NoDam
 
 uint64_t         g_base = 0;
 std::atomic<int> g_lines {0};
+std::atomic<int> g_zero_cases {0}; // (golpe-origen) casos de golpe con daño 0 dichos (tope 16, aparte de g_lines)
 std::mutex       g_mutex;
 struct Seen {
 	uint64_t chr;
@@ -426,6 +427,75 @@ void BotHit(uint64_t chr, uint64_t hit, uint64_t r8) {
 	std::fflush(stdout);
 }
 
+// (golpe-origen, 08/12) De donde sale el ataque del golpe (hit+0/4/8). Ghidra 01.007.000:
+//   DmgIns_HitChr 0x3c8a10 arma el golpe en su pila con valores por defecto (ataque 0, escala 100/100, +0x160 = -1,
+//   +0x64 = 1.0) y copia encima la descripcion del ataque guardada en la DmgIns: hit+0x00.. = DmgIns+0x550.. (copiada en
+//   0x3c5713 por 0x3c56c0 al crear la DmgIns). Esa descripcion la llena FUN_006e2d10 (via FUN_006e3270 / FUN_006e2b50):
+//   +0x28 tipo, +0x30 AtkParam id, +0x34 clase (0 = AtkParam_Pc, tabla 5; 1 = AtkParam_Npc, tabla 6; FUN_006e2880:
+//   clase >= 2 o id < 0 = sin fila), +0x40/+0x44 armas (info+0x40/+0x48), y el ataque con FUN_002fa910 -> vtable+0x160
+//   del atacante (jugador 0x37baf0 -> FUN_002faba0). Caminos con ataque 0:
+//   1) atacante con tipo chr+0xa4 en {3,4,10,11}: 0x37baf0 sale sin escribir (se queda el 0 de la descripcion);
+//   2) sin fila de AtkParam: correccion fisica (fila+0x30) = 0 -> ataque 0;
+//   3) sin fila de EquipParamWeapon (tabla 0) del arma: base (fila+0x2c) = 0 -> ataque 0;
+//   4) la fila de AtkParam pone 0 a proposito (correcciones 0: p. ej. golpes de empuje/parada sin daño);
+//   5) fila+0x35 == 4 -> tipo 0x42 y ataque 1.0 (no es este caso).
+// Solo lectura con lecturas protegidas.
+uint64_t ParamRow(int table, int32_t id) {
+	if (id < 0 || table < 0 || table >= 0x1e) return 0;
+	const uint64_t repo = Det::Gp(g_base + 0x2832f50);
+	int32_t        n    = 0;
+	if (repo == 0 || !Det::Gr(repo + 0x10 + static_cast<uint64_t>(table) * 0x48, &n) || n < 1) return 0;
+	const uint64_t res = Det::Gp(repo + static_cast<uint64_t>(table) * 0x48 + 0x18);
+	const uint64_t tab = res != 0 ? Det::Gp(res + 0x38) : 0;
+	uint16_t       rows = 0;
+	if (tab == 0 || !Det::Gr(tab + 10, &rows)) return 0;
+	for (uint32_t r = 0; r < rows; r++) {
+		int32_t  rid = 0;
+		uint32_t off = 0;
+		if (!Det::Gr(tab + 0x30 + r * 0xc, &rid) || !Det::Gr(tab + 0x34 + r * 0xc, &off)) return 0;
+		if (rid == id) return tab + off;
+	}
+	return 0;
+}
+void ZeroOrigin(uint64_t hit, uint64_t attacker, uint64_t player) {
+	const int32_t atk_id = Rd<int32_t>(hit + 0x30), kind = Rd<int32_t>(hit + 0x34), w0 = Rd<int32_t>(hit + 0x40), w1 = Rd<int32_t>(hit + 0x44);
+	int32_t       atype = -1, amodel = -1;
+	Det::Gr(attacker + 0xa4, &atype);
+	Det::Gr(attacker + 0xa0, &amodel);
+	const uint64_t row = (kind >= 0 && kind < 2) ? ParamRow(5 + kind, atk_id) : 0;
+	uint16_t       a8 = 0, aa = 0, ac = 0;
+	float          c30 = 0, c34 = 0, c38 = 0;
+	uint8_t        b35 = 0, b36 = 0;
+	if (row != 0) {
+		Det::Gr(row + 8, &a8), Det::Gr(row + 0xa, &aa), Det::Gr(row + 0xc, &ac);
+		Det::Gr(row + 0x30, &c30), Det::Gr(row + 0x34, &c34), Det::Gr(row + 0x38, &c38);
+		Det::Gr(row + 0x35, &b35), Det::Gr(row + 0x36, &b36);
+	}
+	auto weapon = [](int32_t id, char* out, size_t n) {
+		const uint64_t r = ParamRow(0, id);
+		uint16_t       ph = 0, mg = 0;
+		if (r != 0) Det::Gr(r + 0x2c, &ph), Det::Gr(r + 0x2e, &mg);
+		if (id < 0) std::snprintf(out, n, "%d (ninguna)", id);
+		else if (r == 0) std::snprintf(out, n, "%d SIN FILA en EquipParamWeapon", id);
+		else std::snprintf(out, n, "%d base %u/%u", id, ph, mg);
+	};
+	char wa[96], wb[96];
+	weapon(w0, wa, sizeof(wa));
+	weapon(w1, wb, sizeof(wb));
+	const bool type_skip = atype == 3 || atype == 4 || atype == 10 || atype == 11;
+	const char* why = type_skip ? "1) tipo de atacante 3/4/10/11 (0x37baf0 no calcula)"
+	                  : (kind < 0 || kind >= 2 || atk_id < 0) ? "2) golpe sin AtkParam (id/clase no validos)"
+	                  : row == 0 ? "2) AtkParam SIN FILA en la tabla cargada"
+	                  : (w0 >= 0 && ParamRow(0, w0) == 0) ? "3) arma SIN FILA en EquipParamWeapon"
+	                  : (c30 == 0.0f && c34 == 0.0f && c38 == 0.0f) ? "4) la fila de AtkParam no da daño (correcciones 0: del juego)"
+	                  : "otro (ver valores)";
+	std::printf("[inmortal]   origen: atacante %s c%d tipo(+a4) %d | AtkParam_%s %d %s (base %u/%u/%u corr %.2f/%.2f/%.2f +35=%u +36=%u) | "
+	            "armas %s ; %s | +48=%d | causa probable: %s\n",
+	            attacker == player && player != 0 ? "JUGADOR" : "otro", amodel, atype, kind == 0 ? "Pc" : kind == 1 ? "Npc" : "?", atk_id,
+	            row != 0 ? "fila ok" : "SIN FILA", a8, aa, ac, static_cast<double>(c30), static_cast<double>(c34), static_cast<double>(c38), b35, b36,
+	            wa, wb, Rd<int32_t>(hit + 0x48), why);
+}
+
 void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t attacker) {
 	if (hit != 0 && IsBot(chr)) BotHit(chr, hit, r8); // (pvp-bots12; golpe0: same c/id, not only the address)
 	RememberHit(chr, attacker); // (nivel1)
@@ -435,9 +505,14 @@ void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t att
 		if (const uint64_t p = Rd<uint64_t>(g_base + Params); p != 0) pl = Rd<uint64_t>(p + 0x258);
 		Det::TrackHit(chr, attacker, pl, (r8 & 0xff) != 0 ? 0 : Rd<int32_t>(hit + 0x16c));
 	}
-	if (g_lines.load(std::memory_order_relaxed) >= 20 || chr == 0 || hit == 0) return;
+	if (chr == 0 || hit == 0) return;
 	const int32_t damage = Rd<int32_t>(hit + 0x16c);
 	const bool    nosub  = (r8 & 0xff) != 0;
+	if (damage >= 1 || nosub) {
+		if (g_lines.load(std::memory_order_relaxed) >= 20) return;
+	} else if (g_zero_cases.load(std::memory_order_relaxed) >= 16) {
+		return;
+	}
 	if (damage < 1 && !nosub) {
 		// (inmortal2) A hit whose computed damage (FUN_0032d090: FUN_002fa190 * *(*0x27c4520), then FUN_00204950, the
 		// per-entity damage rates of the event list at 0x27b27a0+0x110) is < 1 never subtracts HP: said once per chr
@@ -449,11 +524,13 @@ void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t att
 		if (const uint64_t m = Rd<uint64_t>(g_base + 0x27c4520); m != 0) mult = Rd<float>(m);
 		{
 			std::scoped_lock lock(g_mutex);
+			// (golpe-origen) una vez por (chr, AtkParam del golpe): el mismo enemigo con otro ataque sale otra vez
+			const uint32_t key = 0x80000000u | (Rd<uint32_t>(hit + 0x30) & 0x7fffffffu);
 			for (int i = 0; i < g_seen_count; i++)
-				if (g_seen[i].chr == chr && g_seen[i].key == 0x80000000u) return;
-			if (g_seen_count < 64) g_seen[g_seen_count++] = {chr, 0x80000000u};
+				if (g_seen[i].chr == chr && g_seen[i].key == key) return;
+			if (g_seen_count < 64) g_seen[g_seen_count++] = {chr, key};
 		}
-		if (g_lines.fetch_add(1) >= 20) return;
+		if (g_zero_cases.fetch_add(1) >= 16) return;
 		std::printf("[inmortal] golpe con daño 0: chr 0x%llx c%d id %d vida %d/%d daño %d multiplicador global %.3f\n",
 		            static_cast<unsigned long long>(chr), Rd<int32_t>(chr + 0xa0), Rd<int32_t>(chr + 0xac), Rd<int32_t>(chr + 0x710),
 		            Rd<int32_t>(chr + 0x718), damage, mult);
@@ -501,6 +578,7 @@ void KYTY_SYSV_ABI Observe(uint64_t chr, uint64_t hit, uint64_t r8, uint64_t att
 			            Rd<uint8_t>(hit + 0x154), Rd<uint8_t>(hit + 0x155), Rd<uint8_t>(hit + 0xfc), Rd<uint8_t>(hit + 0xfd), c181,
 			            Rd<int32_t>(hit + 0x17c), Rd<int32_t>(hit + 0x180), Rd<float>(hit + 0x164), Rd<float>(hit + 0x168), ab,
 			            Rd<int32_t>(hit + 0x64));
+			ZeroOrigin(hit, attacker, pl);
 			std::fflush(stdout);
 		}
 		return;
