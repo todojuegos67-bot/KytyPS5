@@ -190,6 +190,10 @@ void                   SetNativeWindowHook(native_window_hook_t hook);
 // (volver-mundo, 12-08) One "[volver-mundo]" line with the sizes of the per-mapping structures (called at each world
 // change: agc.cpp CullNativoReiniciarMundo).
 void                   ReportWorldStructures(const char* why);
+// (ram-crece, 12-08) At each world change (agc.cpp CullNativoReiniciarMundo): a "[ram-crece]" line with the process's RAM by
+// class (the game's mapped memory, its unmapped memory parked in its views, the emulator's by allocation size), and
+// KYTY_MUNDO_APARCADO_S seconds later the parked ranges' RAM given back (KYTY_MUNDO_APARCADO, on by default). Its own thread.
+void                   WorldRamChange(const char* why);
 // (anuncio1, KYTY_RAIZ_ANNOUNCE=1 with KYTY_RAIZ_VERIFY=1: the audit of the pages no protection watches) Native memory
 // only; no lock of the emulator's is taken (a plain ResetWriteWatch / GetWriteWatch: safe under a tracker region's
 // lock or a cache's). NativeAnnounceReset: the write-watch bits of [vaddr, vaddr + size) cleared, mapping by mapping (a

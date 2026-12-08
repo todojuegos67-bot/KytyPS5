@@ -49,6 +49,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -94,6 +95,13 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#endif
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+namespace Libs::Graphics {
+// (ram-crece: vma.cpp) The emulator's own Vulkan memory blocks by heap kind, bytes.
+bool RamLineVulkan(uint64_t* video_blocks, uint64_t* system_blocks, uint64_t* ballast);
+} // namespace Libs::Graphics
 #endif
 
 namespace Libs::LibKernel::Memory {
@@ -2011,6 +2019,316 @@ void ReportWorldStructures(const char* why) {
 	            u(views), u(parked), u(coverage), u(kept), u(shadows), u(chunks), reg ? "" : "(sin registro) ", u(reg_ranges),
 	            u(reg_granules), u(reg_cleared), u(reg_sweep_us), static_cast<long long>(us));
 	std::fflush(stdout);
+}
+
+// (ram-crece, 12-08) Log 20261208-221214-598 (75c7594): the emulator's private working set at the end of each visit to
+// Boletaria 12.9 -> 14.8 -> 15.5 GB (W1, W8, W15), never down. Its "Private residency" lines (KYTY_PRIVATE_RESIDENCY,
+// a sample per MiB) put the growth W1 -> W15 in allocations of under 1 MiB (in RAM 541 -> 2390 MiB, commit 1075 -> 4795,
+// 8.7K -> 27.7K allocations: the native guest views, 2.9K -> 21.9K mappings) and in the 1 GiB blocks nobody of the
+// emulator's names (driver / heap: 2531 -> 3554); that line cannot tell the game's live memory from the ranges it
+// unmapped (parked in their views, still committed) nor from the emulator's. One "[ram-crece]" line at each world
+// change - the state the last world left - with every committed private byte of the process in one class: the game's
+// mapped memory, the game's unmapped memory parked in its views, and the emulator's by allocation size (largest blocks
+// by address, so a driver heap or a cache is followed from one world to the next), and what changed since the previous
+// world change. A walk of the address space (VirtualQuery) and K32QueryWorkingSetEx, one sample per 128 KiB (at least
+// one per region), on a thread of its own at lowest priority, yielding between batches; no emulator lock but the
+// parked list's copy. KYTY_RAM_CRECE=0: no line.
+// KYTY_MUNDO_APARCADO (default 1; =0 off): KYTY_MUNDO_APARCADO_S seconds after the change (default 20: the load and
+// the arrival done), every parked range's RAM given back (GuestAddressSpace::ReleaseParked: MEM_RESET + trim, no
+// page-file write, pages still committed and writable), and a second line with what it gave and the classes after it.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+namespace RamCrece {
+enum Class { GuestLive, GuestParked, HostSmall, HostMid, HostBig, HostExec, ClassCount };
+struct Snap {
+	uint64_t ram[ClassCount] {}, commit[ClassCount] {};
+	uint64_t vk_system = 0, kernel_paged = 0, samples = 0, parked_ranges = 0, allocations = 0;
+	double   ms = 0.0;
+	std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> big; // emulator blocks >= 64 MiB: base -> (RAM, commit)
+	bool     ok = false;
+};
+
+static bool On() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_RAM_CRECE");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+static bool ReleaseOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MUNDO_APARCADO");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+static int DelayS() {
+	static const int s = [] {
+		const char* v = std::getenv("KYTY_MUNDO_APARCADO_S");
+		const int   n = v != nullptr && *v != '\0' ? std::atoi(v) : 20;
+		return std::clamp(n, 0, 600);
+	}();
+	return s;
+}
+
+static void Walk(Snap* out) {
+	const auto t0 = std::chrono::steady_clock::now();
+	if (g_guest_address_space == nullptr) return;
+	std::vector<std::pair<uint64_t, uint64_t>> owned, parked;
+	g_guest_address_space->OwnedSnapshot(&owned);
+	g_guest_address_space->ParkedSnapshot(&parked);
+	std::sort(owned.begin(), owned.end());
+	std::sort(parked.begin(), parked.end());
+	out->parked_ranges = parked.size();
+	struct Region {
+		uint64_t begin, size, base;
+		bool     exec;
+	};
+	std::vector<Region>                    regions;
+	std::unordered_map<uint64_t, uint64_t> alloc_commit; // allocation base -> its committed private bytes
+	regions.reserve(1u << 17u);
+	MEMORY_BASIC_INFORMATION info {};
+	for (uint64_t at = 0x10000; VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) == sizeof(info);) {
+		const uint64_t begin = reinterpret_cast<uint64_t>(info.BaseAddress);
+		const uint64_t size  = info.RegionSize;
+		if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && size != 0) {
+			const uint64_t base = reinterpret_cast<uint64_t>(info.AllocationBase);
+			const bool exec = (info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+			regions.push_back({begin, size, base, exec});
+			alloc_commit[base] += size;
+		}
+		const uint64_t next = begin + size;
+		if (next <= at) break;
+		at = next;
+	}
+	out->allocations = alloc_commit.size();
+	const auto in_owned = [&](uint64_t a) {
+		auto it = std::upper_bound(owned.begin(), owned.end(), std::pair<uint64_t, uint64_t> {a, UINT64_MAX});
+		if (it == owned.begin()) return false;
+		--it;
+		return a < it->first + it->second;
+	};
+	struct Sample {
+		uint64_t address, weight, base;
+		uint8_t  cls;
+	};
+	constexpr uint64_t  Stride = uint64_t {128} << 10u;
+	std::vector<Sample> samples;
+	samples.reserve(1u << 18u);
+	const auto add = [&](uint64_t b, uint64_t e, uint8_t cls, uint64_t base) {
+		out->commit[cls] += e - b;
+		for (uint64_t x = b; x < e; x += Stride) samples.push_back({x, std::min(Stride, e - x), base, cls});
+	};
+	for (const auto& r: regions) {
+		const uint64_t end = r.begin + r.size;
+		if (in_owned(r.begin)) {
+			// The parked ranges inside this region split it: parked parts and live parts.
+			uint64_t at = r.begin;
+			auto     it = std::upper_bound(parked.begin(), parked.end(), std::pair<uint64_t, uint64_t> {at, UINT64_MAX});
+			if (it != parked.begin()) --it;
+			for (; it != parked.end() && it->first < end && at < end; ++it) {
+				const uint64_t pb = std::max(at, it->first), pe = std::min(end, it->first + it->second);
+				if (pb >= pe) continue;
+				if (at < pb) add(at, pb, GuestLive, r.base);
+				add(pb, pe, GuestParked, r.base);
+				at = pe;
+			}
+			if (at < end) add(at, end, GuestLive, r.base);
+		} else {
+			const uint64_t commit = alloc_commit[r.base];
+			const uint8_t  cls    = r.exec                          ? HostExec
+			                        : commit < (uint64_t {1} << 20u)  ? HostSmall
+			                        : commit < (uint64_t {64} << 20u) ? HostMid
+			                                                          : HostBig;
+			add(r.begin, end, cls, r.base);
+		}
+	}
+	std::unordered_map<uint64_t, uint64_t>        big_ram;
+	std::vector<PSAPI_WORKING_SET_EX_INFORMATION> ws(4096);
+	for (size_t at = 0; at < samples.size(); at += ws.size()) {
+		const size_t n = std::min(ws.size(), samples.size() - at);
+		for (size_t i = 0; i < n; i++) {
+			ws[i]                = {};
+			ws[i].VirtualAddress = reinterpret_cast<PVOID>(samples[at + i].address);
+		}
+		if (K32QueryWorkingSetEx(GetCurrentProcess(), ws.data(), static_cast<DWORD>(n * sizeof(ws[0]))) == 0) return;
+		for (size_t i = 0; i < n; i++) {
+			if ((ws[i].VirtualAttributes.Flags & 1u) == 0) continue;
+			const Sample& s = samples[at + i];
+			out->ram[s.cls] += s.weight;
+			if (s.cls == HostBig) big_ram[s.base] += s.weight;
+		}
+		SwitchToThread();
+	}
+	out->samples = samples.size();
+	for (const auto& [base, commit]: alloc_commit)
+		if (commit >= (uint64_t {64} << 20u) && !in_owned(base)) {
+			const auto found = big_ram.find(base);
+			out->big.push_back({base, {found != big_ram.end() ? found->second : 0, commit}});
+		}
+	std::sort(out->big.begin(), out->big.end(), [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+	uint64_t video = 0, ballast = 0;
+	(void)Libs::Graphics::RamLineVulkan(&video, &out->vk_system, &ballast);
+	PERFORMANCE_INFORMATION perf {};
+	perf.cb = sizeof(perf);
+	if (GetPerformanceInfo(&perf, sizeof(perf)) != 0) out->kernel_paged = static_cast<uint64_t>(perf.KernelPaged) * perf.PageSize;
+	out->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	out->ok = true;
+}
+
+static unsigned long long Mib(uint64_t b) {
+	return static_cast<unsigned long long>(b >> 20u);
+}
+static long long Dmib(uint64_t now, uint64_t before) {
+	return (static_cast<long long>(now) - static_cast<long long>(before)) / (1 << 20);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 4, 5)))
+#endif
+static void Append(char* line, size_t cap, size_t* used, const char* format, ...) {
+	if (*used >= cap) return;
+	va_list args;
+	va_start(args, format);
+	const int n = std::vsnprintf(line + *used, cap - *used, format, args);
+	va_end(args);
+	if (n > 0) *used = std::min(cap, *used + static_cast<size_t>(n));
+}
+
+// One "[ram-crece]" line: `head` names the moment; `prev` (may be null) the line it is compared with.
+static void Print(const char* head, const Snap& s, const Snap* prev) {
+	if (!s.ok) {
+		std::printf("[ram-crece] %s: no medido (K32QueryWorkingSetEx fallo o sin espacio de direcciones)\n", head);
+		std::fflush(stdout);
+		return;
+	}
+	uint64_t ram = 0, commit = 0;
+	for (int c = 0; c < ClassCount; c++) ram += s.ram[c], commit += s.commit[c];
+	char   line[3072];
+	size_t used = 0;
+#define add(...) Append(line, sizeof(line), &used, __VA_ARGS__)
+	add("[ram-crece] %s, MiB en RAM (commit): privado %llu (%llu) = juego mapeado %llu (%llu) + juego desmapeado (aparcado en su vista, "
+	    "de nadie) %llu (%llu) en %llu rangos + emulador: bloques <1 MiB %llu (%llu) + 1-64 MiB %llu (%llu) + >=64 MiB %llu (%llu) "
+	    "+ codigo %llu (%llu); %llu asignaciones; aparte: Vulkan en RAM del sistema %llu, nucleo paginado de Windows %llu",
+	    head, Mib(ram), Mib(commit), Mib(s.ram[GuestLive]), Mib(s.commit[GuestLive]), Mib(s.ram[GuestParked]), Mib(s.commit[GuestParked]),
+	    static_cast<unsigned long long>(s.parked_ranges), Mib(s.ram[HostSmall]), Mib(s.commit[HostSmall]), Mib(s.ram[HostMid]),
+	    Mib(s.commit[HostMid]), Mib(s.ram[HostBig]), Mib(s.commit[HostBig]), Mib(s.ram[HostExec]), Mib(s.commit[HostExec]),
+	    static_cast<unsigned long long>(s.allocations), Mib(s.vk_system), Mib(s.kernel_paged));
+	if (prev != nullptr && prev->ok) {
+		uint64_t pram = 0;
+		for (int c = 0; c < ClassCount; c++) pram += prev->ram[c];
+		add(" | en RAM desde la linea anterior: privado %+lld = juego mapeado %+lld, aparcado %+lld, emulador <1 MiB %+lld, "
+		    "1-64 MiB %+lld, >=64 MiB %+lld, codigo %+lld; Vulkan %+lld, nucleo paginado %+lld",
+		    Dmib(ram, pram), Dmib(s.ram[GuestLive], prev->ram[GuestLive]), Dmib(s.ram[GuestParked], prev->ram[GuestParked]),
+		    Dmib(s.ram[HostSmall], prev->ram[HostSmall]), Dmib(s.ram[HostMid], prev->ram[HostMid]), Dmib(s.ram[HostBig], prev->ram[HostBig]),
+		    Dmib(s.ram[HostExec], prev->ram[HostExec]), Dmib(s.vk_system, prev->vk_system), Dmib(s.kernel_paged, prev->kernel_paged));
+	}
+	add(" | emulador >=64 MiB, mayores (RAM/commit, +RAM desde la linea anterior):");
+	for (size_t i = 0; i < s.big.size() && i < 8; i++) {
+		const auto& [base, rc] = s.big[i];
+		long long d = 0;
+		bool      seen = false;
+		if (prev != nullptr)
+			for (const auto& [pb, prc]: prev->big)
+				if (pb == base) {
+					d    = Dmib(rc.first, prc.first);
+					seen = true;
+					break;
+				}
+		add(" 0x%llx=%llu/%llu%s%+lld", static_cast<unsigned long long>(base), Mib(rc.first), Mib(rc.second), seen ? "" : "(nuevo)", d);
+	}
+	add(" | %llu muestras de 128 KiB, %.0f ms (KYTY_RAM_CRECE=0 la apaga)", static_cast<unsigned long long>(s.samples), s.ms);
+#undef add
+	std::printf("%s\n", line);
+	std::fflush(stdout);
+}
+
+struct Worker {
+	std::mutex              m;
+	std::condition_variable cv;
+	int                     asked = 0; // world changes asked
+	std::string             why;
+};
+static Worker& W() {
+	static auto* w = new Worker; // (never destroyed: its thread may outlive static destructors)
+	return *w;
+}
+
+static void Run() {
+	LocalPlatform::SetThreadName("Kyty.RamCrece");
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+	Worker& w    = W();
+	int     done = 0;
+	Snap    last; // the previous world change's line
+	for (;;) {
+		int         n = 0;
+		std::string why;
+		{
+			std::unique_lock lock(w.m);
+			w.cv.wait(lock, [&] { return w.asked != done; });
+			n   = w.asked;
+			why = w.why;
+		}
+		done = n;
+		Snap now;
+		if (On()) {
+			Walk(&now);
+			char head[256];
+			std::snprintf(head, sizeof(head), "cambio de mundo n.o %d (%s), lo que deja el mundo anterior", n, why.c_str());
+			Print(head, now, last.ok ? &last : nullptr);
+		}
+		if (!ReleaseOn() || g_guest_address_space == nullptr || !g_guest_address_space->IsNative()) {
+			if (now.ok) last = std::move(now);
+			continue;
+		}
+		// The load and the arrival first (what the game unmaps during the load is parked by then); a new world change
+		// meanwhile: released now, then that one.
+		{
+			std::unique_lock lock(w.m);
+			w.cv.wait_for(lock, std::chrono::seconds(DelayS()), [&] { return w.asked != done; });
+		}
+		GuestAddressSpace::ParkedRelease r;
+		g_guest_address_space->ReleaseParked(&r);
+		std::printf("[ram-crece] aparcado devuelto (KYTY_MUNDO_APARCADO=1, %d s tras el cambio n.o %d): %llu MiB que estaban en RAM devueltos, de "
+		            "%llu MiB desmapeados por el juego en %llu rangos (MEM_RESET y fuera del working set: sin escribir al disco, siguen "
+		            "comprometidos y escribibles); reset %llu MiB, rechazado %llu, saltado: arenas de la GPU %llu, ya no aparcado %llu; "
+		            "%llu trozos de 2 MiB mirados, %.1f ms, el mas largo retenido %.2f ms (=0 lo apaga)\n",
+		            DelayS(), n, Mib(r.resident), Mib(r.bytes), static_cast<unsigned long long>(r.ranges), Mib(r.reset), Mib(r.refused),
+		            Mib(r.pinned), Mib(r.gone), static_cast<unsigned long long>(r.chunks), r.ms, r.longest_ms);
+		std::fflush(stdout);
+		if (On()) {
+			Snap after;
+			Walk(&after);
+			char head[256];
+			std::snprintf(head, sizeof(head), "tras devolver lo aparcado (cambio n.o %d)", n);
+			Print(head, after, now.ok ? &now : nullptr);
+		}
+		if (now.ok) last = std::move(now);
+	}
+}
+} // namespace RamCrece
+#endif
+
+void WorldRamChange(const char* why) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (!RamCrece::On() && !RamCrece::ReleaseOn()) return;
+	static std::once_flag once;
+	std::call_once(once, [] {
+		std::printf("[ram-crece] KYTY_RAM_CRECE=%d (linea por cambio de mundo: RAM del juego mapeada / desmapeada y del emulador por "
+		            "tamano), KYTY_MUNDO_APARCADO=%d (RAM de lo que el juego desmapeo devuelta %d s tras cada cambio, sin disco)\n",
+		            RamCrece::On() ? 1 : 0, RamCrece::ReleaseOn() ? 1 : 0, RamCrece::DelayS());
+		std::fflush(stdout);
+		std::thread(RamCrece::Run).detach();
+	});
+	auto& w = RamCrece::W();
+	{
+		std::lock_guard lock(w.m);
+		w.asked++;
+		w.why = why != nullptr ? why : "?";
+	}
+	w.cv.notify_one();
+#else
+	(void)why;
+#endif
 }
 
 // The base address the PS5 kernel hands out for hint-less user mappings. Guest code can

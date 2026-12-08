@@ -4610,6 +4610,8 @@ int KYTY_SYSV_ABI AgcDriverUnknownU9ueyEhSkF4() {
 void CullNativoReiniciarMundo(const char* por) {
 	// (volver-mundo) Los tamanos de lo que va por mapeo/rango/granulo, al dejar el mundo anterior (crece si algo se acumula).
 	Libs::LibKernel::Memory::ReportWorldStructures(por);
+	// (ram-crece) La RAM por clase al dejar el mundo anterior, y lo que el juego desmapeo devuelto a Windows tras la llegada.
+	Libs::LibKernel::Memory::WorldRamChange(por);
 	// (mundo-retiro, KYTY_MUNDO_RETIRO) Los bufferes de la cache sin uso desde aqui se retiran pasada la llegada
 	// (BufferCache::MundoRetiroPass, en el hilo de la GPU).
 	if (::MundoRetiro::Modo() != 0) ::MundoRetiro::NuevoMundo();

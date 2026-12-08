@@ -2597,6 +2597,27 @@ public:
 #endif
 	}
 
+	// (ram-crece, 12-08) A copy of the parked ranges (start, size), for the "[ram-crece]" line and the world-change release.
+	void ParkedSnapshot(std::vector<std::pair<uint64_t, uint64_t>>* out) {
+		out->clear();
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		auto lock = MapReadLock();
+		out->reserve(m_parked.size());
+		for (const auto& [start, size]: m_parked) out->emplace_back(start, size);
+#endif
+	}
+	// (ram-crece) [vaddr, vaddr + size) lies wholly inside one parked range now (nothing of it mapped by the guest).
+	bool ParkedWhole(uint64_t vaddr, uint64_t size) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		auto       lock = MapReadLock();
+		const auto it   = FirstParkedUnlocked(vaddr, size);
+		return it != m_parked.end() && it->first <= vaddr && it->first + it->second >= vaddr + size;
+#else
+		(void)vaddr, (void)size;
+		return false;
+#endif
+	}
+
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_size; }
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	bool   m_on_demand = false;
@@ -5536,6 +5557,86 @@ public:
 			m_busy_done.notify_all();
 			at = next;
 		}
+	}
+
+	// (ram-crece, 12-08) The guest's reservations (start, size) and the parked ranges, copies (the "[ram-crece]" walk).
+	void OwnedSnapshot(std::vector<std::pair<uint64_t, uint64_t>>* out) const { *out = m_owned; } // (set once, at start)
+	void ParkedSnapshot(std::vector<std::pair<uint64_t, uint64_t>>* out) { m_backing->ParkedSnapshot(out); }
+
+	// (ram-crece, KYTY_MUNDO_APARCADO) The RAM of every parked range given back to Windows, with no page-file write: what
+	// the game unmapped and nobody maps again (native memory keeps it committed in its view - KYTY_NATIVE_PARK_DECOMMIT off:
+	// a late write of the emulator's there must not fault -). The trim at the unmap (Kyty.Trim, VirtualUnlock) sends its
+	// dirty pages to the page file, and every late write of the emulator's (GPU results written back, buffers retired with
+	// the GPU's bytes downloaded, offloaded textures restored, file reads queued before the unmap) brings them back into RAM
+	// for good: nothing trims a parked range a second time. Here, at each world change: MEM_RESET (no write to the pages,
+	// whatever their protection: ram8, the DiscardVirtualMemory crash) and VirtualUnlock (out of the working set; reset
+	// pages go to the free list, not to the page file). Pages stay committed and writable: a late write just works, a map
+	// there zeroes them anyway (AdoptParkedNative). Only the 2 MiB pieces with pages in RAM, each busy as TrimParked (no map
+	// or unmap of its page-table pages meanwhile), and only if the piece is still wholly parked once busy (a map over it waits for the
+	// busy flag: it cannot take it between the check and the reset). Arenas imported by the GPU are skipped (v15b).
+	struct ParkedRelease {
+		uint64_t ranges = 0, bytes = 0, resident = 0, reset = 0, refused = 0, pinned = 0, gone = 0, chunks = 0;
+		double   ms = 0.0, longest_ms = 0.0;
+	};
+	void ReleaseParked(ParkedRelease* out) {
+		const auto                                 t0 = std::chrono::steady_clock::now();
+		std::vector<std::pair<uint64_t, uint64_t>> parked;
+		m_backing->ParkedSnapshot(&parked);
+		// 2 MiB pieces, aligned to page-table pages (what a busy range holds back: the game's maps and the trackers'
+		// protection changes in those pages wait for it). A piece is looked at first without holding anything (its pages in
+		// RAM, K32QueryWorkingSetEx); one with none is left alone (no system call, nothing held back), one with some is
+		// made busy, checked still parked, reset and trimmed: ~0.25 ms at most.
+		constexpr uint64_t                            Piece = uint64_t {2} << 20u;
+		std::vector<PSAPI_WORKING_SET_EX_INFORMATION> ws(Piece >> 12u);
+		for (const auto& [vaddr, size]: parked) {
+			out->ranges++;
+			out->bytes += size;
+			for (uint64_t at = vaddr, end = vaddr + size; at < end;) {
+				const uint64_t next  = std::min(end, (at & ~(Piece - 1u)) + Piece);
+				const uint64_t n     = next - at;
+				const size_t   pages = static_cast<size_t>(n >> 12u);
+				out->chunks++;
+				if ((out->chunks & 63u) == 0) SwitchToThread(); // (the game's threads first)
+				uint64_t resident = 0;
+				for (size_t i = 0; i < pages; i++) {
+					ws[i]                = {};
+					ws[i].VirtualAddress = reinterpret_cast<PVOID>(at + (uint64_t {i} << 12u));
+				}
+				if (K32QueryWorkingSetEx(GetCurrentProcess(), ws.data(), static_cast<DWORD>(pages * sizeof(ws[0]))) != 0)
+					for (size_t i = 0; i < pages; i++)
+						if ((ws[i].VirtualAttributes.Flags & 1u) != 0) resident += 4096u;
+				if (resident == 0) {
+					at = next;
+					continue;
+				}
+				const auto c0 = std::chrono::steady_clock::now();
+				{
+					ExclusiveLock lock(m_mutex);
+					m_busy_done.wait(lock.Lock(), [&] { return !BusyUnlocked(at, n); });
+					m_busy.emplace_back(at, next);
+				}
+				if (::FrameNativo2::SkipPinned(at, n)) {
+					out->pinned += n;
+				} else if (!m_backing->ParkedWhole(at, n)) {
+					out->gone += n; // (mapped again, adopted or released since the snapshot)
+				} else if (VirtualAlloc(reinterpret_cast<void*>(at), n, MEM_RESET, PAGE_READWRITE) != nullptr) {
+					VirtualUnlock(reinterpret_cast<void*>(at), n); // (not locked: "fails" with ERROR_NOT_LOCKED, trims)
+					out->reset += n;
+					out->resident += resident;
+				} else {
+					out->refused += n;
+				}
+				{
+					ExclusiveLock lock(m_mutex);
+					EraseBusyUnlocked(at, next);
+				}
+				m_busy_done.notify_all();
+				out->longest_ms = std::max(out->longest_ms,
+				                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count());
+				at = next;
+			}
+		}
+		out->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 	}
 
 private:
