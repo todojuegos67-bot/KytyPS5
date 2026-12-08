@@ -1997,6 +1997,34 @@ inline void NotaHizObjeto(uint64_t objeto, uint64_t quita, uint64_t visibles_cpu
 	const auto      it = g_hiz.find(objeto);
 	return it == g_hiz.end() ? -1.0f : it->second.frac;
 }
+// (12-08 cull7) LOD que la CPU no pudo calcular en el envio (leer() rechaza: A/tabla/CB con bytes de la GPU): SOLO los culls
+// que leen el estado de ESE objeto (registro s8 o par tabla+0) van a la GPU; antes lod_fallo mandaba todos los culls del DCB
+// (log 20261208-051648: un objeto de 13-29 k instancias falla 1 vez/fot -> 0,0 nativos/fot en m06 y m01).
+inline std::mutex& g_lodf_m = *new std::mutex;
+inline auto&       g_lodf   = *new std::unordered_map<uint64_t, int64_t>; // registro o par -> ultimo fallo (AhoraNs)
+inline std::atomic<uint32_t> g_lodf_n {0};
+inline void LodFalloNota(uint64_t r, uint64_t p) {
+	std::lock_guard l(g_lodf_m);
+	if (g_lodf.size() > 4096) g_lodf.clear();
+	const int64_t t = AhoraNs();
+	g_lodf[r] = t, g_lodf[p] = t;
+	g_lodf_n.store(static_cast<uint32_t>(g_lodf.size()), std::memory_order_relaxed);
+}
+inline void LodFalloQuitar(uint64_t r, uint64_t p) {
+	if (g_lodf_n.load(std::memory_order_relaxed) == 0) return;
+	std::lock_guard l(g_lodf_m);
+	g_lodf.erase(r), g_lodf.erase(p);
+	g_lodf_n.store(static_cast<uint32_t>(g_lodf.size()), std::memory_order_relaxed);
+}
+// true = el LOD de este registro / par fallo en el ultimo segundo (su estado en la memoria del juego es el de la GPU).
+[[nodiscard]] inline bool LodFalloReciente(uint64_t a, uint64_t b) {
+	if (g_lodf_n.load(std::memory_order_relaxed) == 0) return false;
+	std::lock_guard l(g_lodf_m);
+	const int64_t t = AhoraNs();
+	for (const uint64_t k: {a, b})
+		if (const auto it = g_lodf.find(k); k != 0 && it != g_lodf.end() && t - it->second < 1'000'000'000ll) return true;
+	return false;
+}
 enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NGrandes, NHizDesc, NHizMucho, NLote, NLodInseguro, NVerif, NN };
 inline const char* const kMotNat[NN] = {"ruta B vista", "forma", "tabla", "CB", "trozos escritos por la GPU", "salidas con bytes de la GPU (o put-in)",
                                         "LOD frio/desconocido", "LOD del hilo aparte atrasado", "muestra de verificacion", "trozos de mas de 8 MiB",
@@ -2484,6 +2512,7 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 			         bp, bp == nullptr ? 0 : g_reg_de_par.count(s8v.Base()) ? g_reg_de_par.at(s8v.Base()) : reg.Base());
 			return no(NFrio);
 		}
+		if (LodFalloReciente(reg.Base(), s8_cpu ? 0 : s8v.Base())) return no(NLodInseguro); // (12-08 cull7) por objeto
 		if (!t_seco && !s8_cpu && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
 		if (!(AhoraNs() - it->second.unico_ns < 100'000'000ll || LodSeguro(reg.Base(), it->second.tol)) || // (paso 3k: la transicion ya no manda el DCB a la GPU: superconjunto por instancia)
 		    (bp != nullptr && bp != &it->second && !(AhoraNs() - bp->unico_ns < 100'000'000ll || LodSeguro(g_reg_de_par.at(s8v.Base()), bp->tol))))
@@ -2598,6 +2627,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 			         bp == nullptr ? 0 : g_reg_de_par.at(t[0].Base()));
 			return no(NFrio);
 		}
+		if (LodFalloReciente(reg.Base(), t[0].Base())) return no(NLodInseguro); // (12-08 cull7) por objeto
 		if (!t_seco && bp != &it->second) g_par_ajeno_ok.fetch_add(1, std::memory_order_relaxed);
 		// (paso 3j) Solo si su LOD no puede diferir del de la GPU: sin transicion y camara quieta e igual al traducir.
 		if (!(AhoraNs() - it->second.unico_ns < 100'000'000ll || LodSeguro(reg.Base(), it->second.tol)) || // (paso 3k)
@@ -3140,12 +3170,15 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					g_lodu_ns.fetch_add(static_cast<uint64_t>(AhoraNs() - tl0), std::memory_order_relaxed);
 					if (ok) {
 						lod_reclamos.emplace_back(ta, Pv.Base());
+						LodFalloQuitar(Rv.Base(), Pv.Base());
 						g_lodu_hechos.fetch_add(1, std::memory_order_relaxed);
 						MarcarVisto(ta);
 					} else {
 						// No se pudo: a la GPU como siempre (y su replica en el hilo aparte), y los culls de este DCB tambien.
 						g_lodu_fallos.fetch_add(1, std::memory_order_relaxed);
-						lod_fallo = true;
+						LodFalloNota(Rv.Base(), Pv.Base());
+						// (12-08 cull7) Con el mixto, los culls de este objeto los rechaza ConsumirX (LodFalloReciente); el resto sigue nativo.
+						lod_fallo = !mixto_dcb;
 						{
 							std::unique_lock lock(g_estado_sm);
 							if (const auto it = g_bloques.find(Rv.Base()); it != g_bloques.end()) it->second.unico_ns = 0; // vuelve a haber dos estados
@@ -3179,7 +3212,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 							if (mm >= 0 && mm < NN) g_mixto.no_por[mm].fetch_add(1, std::memory_order_relaxed);
 							else g_mixto.no_otro.fetch_add(1, std::memory_order_relaxed);
 						}
-						else if (lod_fallo) g_mixto.gpu_lod.fetch_add(1, std::memory_order_relaxed);
+						else if (lod_fallo) g_mixto.gpu_lod.fetch_add(1, std::memory_order_relaxed); // (solo sin el mixto: ver cull7)
 						else {
 							mx_pag.clear();
 							PaginasSalida(ta, casc, p[0], crudo, mx_pag);
@@ -4281,7 +4314,8 @@ inline void Informe(uint64_t frames) {
 // la carga libera y reutiliza). Se vacia TODO y el modo nativo queda en la GPU 3 s (el vigia: los culls van por la ruta
 // normal) para volver a calentar con el mundo nuevo. Lo llama el hilo que pide la carga (agc.cpp: CullNativoReiniciarMundo).
 inline void ReiniciarMundo(const char* por) {
-	g_vigia_gpu_hasta.store(AhoraNs() + 3'000'000'000, std::memory_order_release);
+	// (12-08 cull7) Sin los 3 s en la GPU: con el estado vacio cada objeto es FRIO y va a la GPU por objeto (NFrio) hasta
+	// kCaliente LOD; lo demas sigue nativo desde el primer fotograma del mapa nuevo.
 	size_t n_est = 0, n_bl = 0;
 	{
 		std::unique_lock lock(g_estado_sm);
@@ -4303,12 +4337,13 @@ inline void ReiniciarMundo(const char* por) {
 	{ std::lock_guard l(g_salgpu_m); g_salgpu.clear(); }
 	{ std::lock_guard l(g_esclod_m); g_esclod.clear(); }
 	{ std::lock_guard l(g_recl_m); g_recl.clear(); }
+	{ std::lock_guard l(g_lodf_m); g_lodf.clear(); g_lodf_n.store(0, std::memory_order_relaxed); }
 	{ std::lock_guard l(g_hizc.m); g_hizc.actual.store(nullptr, std::memory_order_release); } // (la HiZ del mundo anterior)
 	size_t n_cola = 0;
 	{ std::lock_guard l(g_cola.m); n_cola = g_cola.q.size(); g_cola.q.clear(); } // (muestras aun sin calcular: del mundo viejo)
 	const uint64_t k = g_reinicios.fetch_add(1, std::memory_order_relaxed) + 1;
 	std::printf("[cull-nativo] REINICIO por cambio de mundo (%s, n.o %llu): vaciado estado del LOD (%zu instancias, %zu objetos), "
-	            "mapas de salidas/traducciones/HiZ/camara/escritos, cola de la muestra (%zu); modo nativo en la GPU 3 s\n",
+	            "mapas de salidas/traducciones/HiZ/camara/escritos, cola de la muestra (%zu); cada objeto vuelve a nativo al calentar\n",
 	            por != nullptr ? por : "?", static_cast<unsigned long long>(k), n_est, n_bl, n_cola);
 	std::fflush(stdout);
 }
