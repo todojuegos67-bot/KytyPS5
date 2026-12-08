@@ -11,6 +11,11 @@
 //  2 TRAMADO DE LOD (bb2e200a, 5595b3bc; sin interruptor):
 //      e = |columna 0 de la instancia| (r0.x, r1.x, r2.x) ; ruido = image_sample(mismos T#/S#, (e*u)*2, (e*v)*2).x
 //      v_cmp_ge ruido, umbral -> descarta (umbral = bufer de lista PS[2]+0x20, elemento de la instancia, dword camara[0x6ac])
+//  2b (12-08f) SOLO TRAMADO DE LOD: 3d2033921df47dc2 (73) y 9697a2ad0e9761be (79), lo mismo que el bloque 2 sin fundido
+//    (UV en attr0.y e instancia en attr1.x: con los VS 256bc396 / 801ac7ec, que exportan param0 = (instancia, UV)).
+//  3b (12-08f) SOLO RECORTE ALFA (UV en attr0.x: con los VS 6eae0a36 / bdce6da3, param0 = UV): ead6f248 (44: T# [3]+0x40,
+//    umbral [3]+0x10, ESTRICTO, bit 8), 1082e110 (+0xa0, +0x24), 81857665 (+0x90, +0x18), 1ee6d470 (+0x40, +0x14),
+//    8e5cee2c (+0x50, +0x24) (49 dwords, v_cmp_ge); S# lista[5]+0x170.
 //  3 RECORTE ALFA (b8807462: T# lista[3]+0x280, umbral [3]+0x54 ; 8b353840: T# [3]+0x140, umbral [3]+0x34; S# lista[5]+0x170):
 //      a = image_sample(T#, S#, uv).x ; v_cmp_ge umbral, a -> descarta
 // Las muestras van todas arriba (en el PS original el exec vuelve al de cuadricula entera antes de cada image_sample: las
@@ -76,6 +81,7 @@ void main() {
 		mata = mata || n1 > t;
 	}
 	if ((flags & 2u) != 0u) mata = mata || n2 >= draw.f1.w;
-	if ((flags & 4u) != 0u) mata = mata || draw.f2.y >= a;
+	// (12-08f) bit 8: ead6f2482701774c compara ESTRICTO (v_cmp_gt umbral, a); los demas v_cmp_ge.
+	if ((flags & 4u) != 0u) mata = mata || ((flags & 8u) != 0u ? draw.f2.y > a : draw.f2.y >= a);
 	if (mata) discard;
 }

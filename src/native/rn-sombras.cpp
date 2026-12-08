@@ -8,6 +8,7 @@
 #include "native/rn/render-nativo.h"
 #include "native/rn/rn-envio.h"
 #include "local/malla-nativa.h"
+#include "local/sombras-ab-real.h" // (12-08f: ahorro real CON/SIN)
 
 #include <algorithm>
 #include <chrono>
@@ -304,15 +305,15 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 				const double   me = ne != 0 ? double(nse) / 1e6 / double(ne) : 0.0;
 				const double   mu = nu > prev_n_sus[k] ? double(nsu - prev_ns_sus[k]) / 1e6 / double(nu - prev_n_sus[k]) : 0.0;
 				const double   tf = double(nu - prev_n_sus[k]) / nf;
-				// (12-08e) AHORRO REAL del hilo de render. Antes: (ms por tramo emulado - ms por tramo nativo) x tramos/f; con
-				// varios tramos por instancia (12-08d) el "tramo emulado" medido es la cascada ENTERA (de su primer draw al
-				// corte, en las listas de control) y se multiplicaba por 11 tramos/f: 42,8 ms/f en c3 (imposible). Ahora:
-				// coste del emulador por DRAW (ms de los tramos de control / sus draws) x draws nativos por fotograma, menos lo
-				// que el hilo de render gasta en los tramos nativos por fotograma.
-				const double   ms_draw_emu = de != 0 ? double(nse) / 1e6 / double(de) : 0.0;
+				// (12-08f) El AHORRO ya no se estima: el de 12-08e (coste por draw de las listas de CONTROL x draws nativos/f)
+				// daba 1746 ms/f en c3 (log 20261208-081312-400: las listas de control emulan Y comparan con la capa nativa
+				// esperando a la GPU, 4,1 ms por tramo). Ahora sale de medir el hilo de render CON y SIN la cascada en la misma
+				// partida (local/sombras-ab-real.h, ventanas cortas en las que esa cascada la dibuja el emulador).
 				const double   nat_df      = double(sd - prev_s[k]) / nf;
 				const double   nat_msf     = double(nsu - prev_ns_sus[k]) / 1e6 / nf;
-				const double   ahorro      = std::max(0.0, ms_draw_emu * nat_df - nat_msf);
+				char           ab[320];
+				SombrasAbReal::Texto(k, ab, sizeof(ab));
+				(void)me, (void)de;
 				const uint32_t por = g_apagada_por[k].load(), veces = g_apagada_veces[k].load();
 				char           ap[200];
 				if (g_apagada[k].load())
@@ -325,13 +326,12 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 				else
 					std::snprintf(ap, sizeof(ap), "no");
 				std::printf("[sombras-cascadas] cascada %u: draws %llu, nativos sin traducir %llu = %.1f %% | indirectos en listas %llu, grabados "
-				            "%llu | hilo de render: emulado %.4f ms/draw (control: %.3f ms por tramo, %llu draws en %llu), nativo %.3f ms/f "
-				            "(%.3f ms por tramo, %.2f tramos/f, %.0f draws/f) -> ahorro %.3f ms/f | control: "
+				            "%llu | hilo de render: tramos nativos %.3f ms/f (%.3f ms por tramo, %.2f tramos/f, %.0f draws/f) | %s | control: "
 				            "validada %s, listas de control %u, apagada %s, recortadas %llu | TRAMOS (12-08d, %s): de mas %llu (%.2f por instancia); "
 				            "huecos (los dibuja el emulador): sin describir %llu, raro/bloque %llu, otra camara %llu, sin malla/textura/args %llu, "
 				            "indirecto pegado %llu, tras el tope %llu\n",
 				            k, w(v - prev_v[k]), w(sd - prev_s[k]), v > prev_v[k] ? 100.0 * double(sd - prev_s[k]) / double(v - prev_v[k]) : 0.0,
-				            w(g_c[k][CIndDescritos].load()), w(g_c[k][CIndGrabados].load()), ms_draw_emu, me, w(de), w(ne), nat_msf, mu, tf, nat_df, ahorro,
+				            w(g_c[k][CIndDescritos].load()), w(g_c[k][CIndGrabados].load()), nat_msf, mu, tf, nat_df, ab,
 				            g_proven[k].load() ? "SI" : "no", g_verif_listas[k].load(), ap, w(g_c[k][CRecortadas].load()),
 				            TramosOn() ? "SI" : "no", w(g_c[k][CTramosExtra].load()),
 				            g_c[k][CTramos].load() ? double(g_c[k][CTramosExtra].load()) / double(std::max<uint64_t>(1, g_c[k][CTramos].load() - g_c[k][CTramosExtra].load())) : 0.0,
@@ -339,10 +339,20 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 				            w(g_c[k][CHuecoPegado].load()), w(g_c[k][CHuecoTope].load()));
 				prev_v[k] = v, prev_s[k] = sd, prev_ns_sus[k] = nsu, prev_n_sus[k] = nu;
 			}
+			{
+				char ab[320];
+				SombrasAbReal::Texto(4, ab, sizeof(ab));
+				std::printf("[sombras-cascadas] LAS CUATRO (TOTAL, las cuatro al emulador a la vez): %s | ventanas SIN de esta partida: "
+				            "instancias dejadas al emulador c0 %llu c1 %llu c2 %llu c3 %llu\n",
+				            ab, w(g_c[0][CAbSin].load()), w(g_c[1][CAbSin].load()), w(g_c[2][CAbSin].load()), w(g_c[3][CAbSin].load()));
+			}
 			prev_fot = fot;
 			std::fflush(stdout);
 		}
 	}
+	// (12-08f) Ventana SIN del A/B del ahorro real (local/sombras-ab-real.h): esta instancia la dibuja el emulador entera,
+	// como una cascada no sustituida; no cuenta para validar ni apagar.
+	if (SombrasAbReal::Sin(c)) return Suma(c, CAbSin);
 	if (g_apagada[c].load(std::memory_order_relaxed)) {
 		// (12-08e) Reintento: a los 60 s de apagarse, hasta 4 veces por partida, la cascada vuelve a VERIFICAR (sin tocar la
 		// imagen del juego hasta 8 comparaciones buenas seguidas). Un apagado al cargar (log 074724-840: c2 en el Nexo)
@@ -523,6 +533,12 @@ void OnAbort(uint32_t cap) {
 	e.activo   = false;
 }
 
+// (12-08f) push[12] = 1 (bits): fila por cuaternion (bdce6da3), no las 3 filas de una matriz.
+[[nodiscard]] inline bool PushQuat(const float* push) {
+	uint32_t m = 0;
+	std::memcpy(&m, &push[12], 4);
+	return m == 1u;
+}
 // (12-03, log 20261203-205912-171: VERIFICAR iguales 0 %, "nativo mas cerca" en todo) Cada 5 s por cascada, el primer
 // draw instanciado de la lista transformado EN LA CPU con lo mismo que recibe gpu_rn_sombras.vert (filas, camara+0xc0 /
 // +0x1c0 del anillo): 3 vertices -> clip, NDC y pixel con el viewport; y la camara de origen frente al destino (lista[1],
@@ -553,7 +569,7 @@ void Diagnostico(uint32_t c, const E& e, const void* cam, const En* enl, const D
 	            d.depth_compare, d.bias_enable, d.bias_constant, d.bias_clamp, d.bias_slope, d.cull, d.face);
 	for (size_t k = 0; k < e.dibujos.size(); ++k) {
 		const auto& dr = e.dibujos[k];
-		if (dr.vs != 1 || enl[k].vb == VK_NULL_HANDLE) continue;
+		if (dr.vs != 1 || PushQuat(dr.push) || enl[k].vb == VK_NULL_HANDLE) continue; // (12-08f: el cuaternion no se transforma aqui)
 		const uint32_t isz = dr.index32 != 0 ? 4u : 2u;
 		uint32_t       idx[3] {};
 		for (uint32_t j = 0; j < 3 && j < dr.icount; ++j) {
@@ -894,7 +910,7 @@ void Culpable(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& 
 	for (size_t k = 0; k < e.dibujos.size(); ++k) {
 		const auto& dr = e.dibujos[k];
 		if (enl[k].vb == VK_NULL_HANDLE) continue;
-		if (dr.vs != 1) {
+		if (dr.vs != 1 || PushQuat(dr.push)) {
 			++no_inst;
 			continue;
 		}

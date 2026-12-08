@@ -517,6 +517,7 @@ enum Cuenta : uint32_t {
 		CHuecoMalla,   // draw descrito sin malla / textura / args listos este fotograma (pedidos al hilo rn-mallas)
 		CHuecoPegado,  // DRAW_INDEX_INDIRECT pegado a otro (el emulador los junta en una tanda: no puede abrir tramo)
 		CHuecoTope,    // draws tras el tope de tramos por instancia
+		CAbSin,        // (12-08f) instancias dejadas al emulador por una ventana SIN del A/B del ahorro real (sombras-ab-real.h)
 	Cuentas
 };
 inline std::atomic<uint64_t> g_c[4][Cuentas] {};
