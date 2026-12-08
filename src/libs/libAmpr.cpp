@@ -46,6 +46,8 @@
 #include <unordered_map>
 #include <vector>
 
+void CullNativoReiniciarMundo(const char* por); // (12-08 cull6) libs/agc.cpp, espacio global
+
 
 #ifdef min
 #undef min
@@ -1438,7 +1440,6 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
 
 // Demon's Souls loads a map: its .arealoadlist first (/map/m02_00_00_00/m02_00_00_00.arealoadlist). The map is the
 // scene the pipeline warmup makes the recorded pipelines of (local/scene-tags.h).
-void CullNativoReiniciarMundo(const char* por); // (12-08 cull6) libs/agc.cpp
 
 static void NoteSceneRead(const std::string& path) {
 	constexpr std::string_view Suffix = ".arealoadlist";
