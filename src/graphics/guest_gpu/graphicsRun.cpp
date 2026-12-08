@@ -3420,6 +3420,26 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 					m_renderer.GetRenderExecutor().RnSombrasDespues(CurrentBuffer(), packet); // (F2b)
 				if (RnPrepaso::g_puntos_n.load(std::memory_order_relaxed) != 0)
 					m_renderer.GetRenderExecutor().RnPrepasoDespues(CurrentBuffer(), packet); // (F3b)
+				// (crash10, 12-08, log 20261208-065119-787: Fatal "m_draw_indirect_args_base_addr == 0" en DrawIndirect con
+				// SOMBRAS_NATIVAS + MALLA_NATIVA) El tramo sustituido se saltaba ENTERO: su SET_BASE / INDEX_BASE / INDEX_*
+				// / NUM_INSTANCES / SET_*_REG no llegaban al CP y el draw indirecto de detras (lista recortada) los heredaba a 0.
+				// Ahora se aplican todos los paquetes de estado del tramo (los del carril de registros: sin memoria ni
+				// esperas) y solo se saltan los draws y lo demas (como la escena nativa).
+				for (uint32_t at = 0; at < rn_dw;) {
+					const uint32_t h = packet[at];
+					if (h == 0x80000000u || (h >> 30u) != 3u) {
+						++at;
+						continue;
+					}
+					const uint32_t len = KYTY_PM4_LEN(h);
+					if (len > rn_dw - at) break;
+					const uint32_t op = (h >> 8u) & 0xffu;
+					if (RegLaneOpcode(op) && g_cp_op_func[op] != nullptr) {
+						const uint32_t rest = remaining_dw - at;
+						g_cp_op_func[op](*this, h & ~1u, packet + at + 1, rest, rest);
+					}
+					at += len;
+				}
 				cursor.offset_dw += rn_dw;
 				execution.m_made_progress = true;
 				continue;
@@ -5515,7 +5535,12 @@ uint32_t CommandProcessor::Port2Marker(const uint32_t* packet, uint32_t remainin
 
 void CommandProcessor::DrawIndirect(uint32_t data_offset, uint32_t draw_initiator, bool indexed) {
 	EXIT_NOT_IMPLEMENTED((draw_initiator & ~0x20u) != 2u);
-	EXIT_NOT_IMPLEMENTED(m_draw_indirect_args_base_addr == 0);
+	if (m_draw_indirect_args_base_addr == 0) { // (crash10) sin base: se salta el draw con aviso (antes Fatal)
+		static std::atomic<uint32_t> avisos {0};
+		if (avisos.fetch_add(1, std::memory_order_relaxed) < 4)
+			printf("[crash10] draw indirecto sin SET_BASE (base 0): draw saltado (indexed=%d)\n", indexed ? 1 : 0);
+		return;
+	}
 
 	const auto* args_addr =
 	    reinterpret_cast<const void*>(m_draw_indirect_args_base_addr + data_offset);
@@ -5595,7 +5620,12 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
                                          uint32_t stride_in_bytes, uint32_t draw_initiator,
                                          bool indexed) {
 	EXIT_NOT_IMPLEMENTED((draw_initiator & ~0x20u) != 2u);
-	EXIT_NOT_IMPLEMENTED(m_draw_indirect_args_base_addr == 0);
+	if (m_draw_indirect_args_base_addr == 0) { // (crash10) sin base: se salta el draw con aviso (antes Fatal)
+		static std::atomic<uint32_t> avisos {0};
+		if (avisos.fetch_add(1, std::memory_order_relaxed) < 4)
+			printf("[crash10] draw indirecto sin SET_BASE (base 0): draw saltado (indexed=%d)\n", indexed ? 1 : 0);
+		return;
+	}
 
 	uint32_t draw_count = max_count_or_count;
 	if (count_addr != nullptr) {
