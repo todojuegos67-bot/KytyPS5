@@ -115,12 +115,26 @@ constexpr uint64_t HashCull = 0xf133d4a008c3259dull; // 01.007.000 (E:\dsdump)
 		// barata (1 de cada N enviado a la GPU y comparado) sigue en todas las ventanas.
 		const bool r = Defecto() || (v != nullptr && v[0] == '1') || (ab != nullptr && std::strstr(ab, "KYTY_CULL_NATIVO_AB") != nullptr) ||
 		               (ab != nullptr && std::strstr(ab, "KYTY_CULL_NATIVO_HIZ_AB") != nullptr); // (HiZ: captura / volcado)
-		if (r) {
+		if (r && !(v != nullptr && v[0] == '1') && Defecto()) {
+			// (12-08 b) Con KYTY_CULL_NATIVO=1 / KYTY_CULL_CPU=1 esto es solo el gancho del modo nativo, no la verificacion.
+			std::printf("[cull-nativo] gancho del modo nativo activo (verificacion completa solo con KYTY_CULL_CPU=2 o "
+			            "KYTY_CULL_NATIVO_VERIFICAR=1)\n");
+		} else if (r) {
 			std::printf("[cull-nativo] KYTY_CULL_NATIVO_VERIFICAR: encendido (solo mide: cull del XPR calculado en la CPU sin HiZ "
 			            "y comparado con la GPU; no cambia lo que se dibuja)\n");
 			std::fflush(stdout);
 		}
 		return r;
+	}();
+	return on;
+}
+
+// (12-08 b) Verificacion pedida a mano (KYTY_CULL_NATIVO_VERIFICAR=1 o KYTY_CULL_CPU=2), no solo el gancho del modo nativo.
+[[nodiscard]] inline bool VerificarExplicito() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CULL_NATIVO_VERIFICAR");
+		const char* c = std::getenv("KYTY_CULL_CPU");
+		return (v != nullptr && v[0] == '1') || (c != nullptr && c[0] == '2');
 	}();
 	return on;
 }
@@ -1858,8 +1872,26 @@ inline void RegistrarVolcado(uint64_t a) noexcept {
 // (paso 2b) Salidas que escribio la CPU (este fotograma o los anteriores): el asentado de 0xa1f290 no tiene nada que
 // traer de la GPU ahi (sin lectura de vuelta ni espera), salvo que la pagina este vigilada por otros bytes de la GPU.
 inline std::array<std::atomic<uint64_t>, 4096> g_nativas {};
+// (12-08 b) Cuando la CPU escribio cada salida nativa. Log 20261208-032537-732: una salida escrita por la CPU hace 501 ms
+// seguia marcada nativa (un cull de esa salida fue a la GPU por la ruta de la especulacion, que no pasaba por QuitarNativa):
+// el asentado se saltaba la lectura de vuelta y la red de PISADA apago el modo nativo para toda la partida (al principio:
+// linea 2025 de 40197), dejando solo la muestra de verificacion (1-1,5 ms/fot de CPU) y todo el cull en la GPU.
+// Ahora una marca de mas de KYTY_CULL_NATIVO_CADUCA_MS (100) ya no es nativa: vuelve al camino normal (seguro).
+inline std::array<std::atomic<int64_t>, 4096> g_nativas_ns {};
+inline std::atomic<uint64_t>                  g_nativas_caducas {0};
+[[nodiscard]] inline int64_t CaducaNs() noexcept {
+	static const int64_t r = [] {
+		const char* e = std::getenv("KYTY_CULL_NATIVO_CADUCA_MS");
+		const long  x = e != nullptr ? std::strtol(e, nullptr, 10) : 100;
+		return static_cast<int64_t>(x < 20 ? 20 : x > 2000 ? 2000 : x) * 1'000'000ll;
+	}();
+	return r;
+}
 inline void RegistrarNativa(uint64_t a) noexcept {
-	if (a >= 0x10000) g_nativas[(a >> 4u) * 0x9e3779b97f4a7c15ull >> 52u].store(a, std::memory_order_relaxed);
+	if (a < 0x10000) return;
+	const uint64_t i = (a >> 4u) * 0x9e3779b97f4a7c15ull >> 52u;
+	g_nativas_ns[i].store(AhoraNs(), std::memory_order_relaxed);
+	g_nativas[i].store(a, std::memory_order_relaxed);
 }
 inline void QuitarNativa(uint64_t a) noexcept {
 	auto&    e = g_nativas[(a >> 4u) * 0x9e3779b97f4a7c15ull >> 52u];
@@ -1867,7 +1899,23 @@ inline void QuitarNativa(uint64_t a) noexcept {
 	(void)e.compare_exchange_strong(v, 0, std::memory_order_relaxed);
 }
 [[nodiscard]] inline bool EsNativa(uint64_t a) noexcept {
-	return a >= 0x10000 && g_nativas[(a >> 4u) * 0x9e3779b97f4a7c15ull >> 52u].load(std::memory_order_relaxed) == a;
+	if (a < 0x10000) return false;
+	const uint64_t i = (a >> 4u) * 0x9e3779b97f4a7c15ull >> 52u;
+	if (g_nativas[i].load(std::memory_order_relaxed) != a) return false;
+	if (AhoraNs() - g_nativas_ns[i].load(std::memory_order_relaxed) > CaducaNs()) {
+		QuitarNativa(a);
+		g_nativas_caducas.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	return true;
+}
+// (12-08 b) Un cull que va a la GPU por una ruta sin el gancho (especulacion): sus 4 salidas dejan de ser nativas.
+template <typename Crudo>
+inline void QuitarSalidasCull(const uint32_t* sgpr, Crudo&& crudo) {
+	const uint64_t ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
+	uint32_t       tt[8 * 4] {};
+	if (ta < 0x10000 || !crudo(ta, tt, sizeof(tt))) return;
+	for (int k = 2; k < 6; ++k) QuitarNativa((tt[k * 4] | (uint64_t {tt[k * 4 + 1]} << 32u)) & 0xFFFFFFFFFFFFull);
 }
 inline void NotaSaltado(bool saltado) noexcept;
 // Por lado (0 = GPU como hoy, 1 = ventana nativa): asentados de 0xa1f290 con lectura de vuelta, su tiempo y el mayor.
@@ -2841,6 +2889,8 @@ template <typename Crudo, typename Vigilada, typename Ocupada, typename Escribir
 inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigilada, Ocupada ocupada, Escribir escribir, int cola = 0) {
 	ArrancarVigia(); // (vigia: una vez)
 	if (!Verificar() || dcb == nullptr) return;
+	// (12-08 b) Modo nativo apagado por una PISADA y sin verificacion pedida: nada que hacer (antes seguia la muestra).
+	if (g_pisado.load(std::memory_order_relaxed) && !VerificarExplicito()) return;
 	if (g_dirs[0].load(std::memory_order_relaxed) == 0 && g_dirs_casc[0].load(std::memory_order_relaxed) == 0 &&
 	    g_dirs_lod[0].load(std::memory_order_relaxed) == 0)
 		return; // (nada aprendido aun)
@@ -3313,11 +3363,12 @@ inline void InformeAb(double fot_total) {
 		const uint64_t h0 = x(g_nat.hook_ns[0]), h1 = x(g_nat.hook_ns[1]), n0 = x(g_nat.hook_n[0]), n1 = x(g_nat.hook_n[1]);
 		std::printf("[cull-nativo-ab] hilo de render: gancho del emulador en A %.3f ms (%llu dispatches), en D %.3f ms (%llu) en la ventana; "
 		            "Consumir por partes ms/fot: %s | etiquetas sin aplazar por: %s; esperas en fin de pipe %llu | grupo de hilos esperando "
-		            "al LOD %.2f ms (tarde %llu) | salidas nativas tras el asentado: intactas %llu, PISADAS %llu\n",
+		            "al LOD %.2f ms (tarde %llu) | salidas nativas tras el asentado: intactas %llu, PISADAS %llu, caducadas (>100 ms, al camino normal) %llu\n",
 		            h0 / 1e6, static_cast<unsigned long long>(n0), h1 / 1e6, static_cast<unsigned long long>(n1), fa.c_str(),
 		            et.empty() ? "nada" : et.c_str(), static_cast<unsigned long long>(x(g_nat.etiq_eop_espera)),
 		            x(g_nat.lod_espera_ns) / 1e6, static_cast<unsigned long long>(x(g_nat.lod_tarde)),
-		            static_cast<unsigned long long>(x(g_nat.intactos)), static_cast<unsigned long long>(x(g_nat.pisados)));
+		            static_cast<unsigned long long>(x(g_nat.intactos)), static_cast<unsigned long long>(x(g_nat.pisados)),
+		            static_cast<unsigned long long>(g_nativas_caducas.exchange(0, std::memory_order_relaxed)));
 	}
 	std::printf("[cull-nativo-ab] etiqueta aplazada -> escrita (lo que el juego la espera de mas): %.2f ms en total, la mayor %.2f ms | fin de "
 	            "pipe con culls pendientes (ya no se espera: la GPU no lee esos bits) %llu\n",
@@ -3369,6 +3420,10 @@ template <typename Leer, typename Crudo, typename HashDe>
 inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos_x, uint32_t gx, uint32_t gy,
                        uint32_t gz, uint64_t indirecto, Leer&& leer, Crudo&& crudo, HashDe&& hash_de) {
 	if (!Verificar()) return;
+	if (g_pisado.load(std::memory_order_relaxed) && !VerificarExplicito()) { // (12-08 b) sin muestra tras una PISADA
+		if (nsgpr >= 14 && EsCull(data_addr)) QuitarSalidasCull(sgpr, crudo);
+		return;
+	}
 	// (paso 3) Lo que ya vio el envio (LOD en cola, cull calculado o muestreado) no se vuelve a ver al traducir.
 	// (paso 3j) Al traducir un LOD: su camara (la que leera la GPU) frente a la del envio.
 	if (!t_en_envio && nsgpr >= 14 && EnLista(g_dirs_lod, data_addr)) {

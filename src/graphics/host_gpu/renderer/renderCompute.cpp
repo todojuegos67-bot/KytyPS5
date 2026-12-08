@@ -1037,7 +1037,16 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	auto& sh_ctx = buffer.GetShaders();
 	// (cull-nativo, KYTY_CULL_NATIVO_VERIFICAR=1; apagado: una lectura de un bool) El cull del XPR calculado en la CPU sin
 	// GPU (solo con entradas que la GPU no escribio), para compararlo con el de la GPU cuando el juego lo lee.
-	if (CullNativo::Verificar() && Spec::Current() != nullptr) CullNativo::NotaSpec(sh_ctx.GetCs().cs_regs.data_addr); // (v9)
+	if (CullNativo::Verificar() && Spec::Current() != nullptr) {
+		CullNativo::NotaSpec(sh_ctx.GetCs().cs_regs.data_addr); // (v9)
+		// (12-08 b) Un cull que va a la GPU por la especulacion: sus salidas ya no son de la CPU (antes seguian marcadas
+		// nativas, el asentado no traia los bits de la GPU y la red de PISADA apagaba el modo nativo).
+		const auto& cr = sh_ctx.GetCs();
+		if (cr.cs_regs.user_sgpr >= 14 && CullNativo::EsCull(cr.cs_regs.data_addr))
+			CullNativo::QuitarSalidasCull(cr.cs_user_sgpr.value, [](uint64_t at, void* out, uint64_t n) {
+				return Libs::LibKernel::Memory::TryReadBackingToHost(at, out, n);
+			});
+	}
 	if (CullNativo::Verificar() && Spec::Current() == nullptr) {
 		const int64_t   cn_t0 = CullNativo::AhoraNs(); // (paso 2c) coste del gancho en el hilo de render, por ventana
 		const auto&     cr = sh_ctx.GetCs();
