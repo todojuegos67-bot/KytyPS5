@@ -545,13 +545,13 @@ inline std::atomic<uint64_t> g_copias {0};
 	g_copias.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
-// (12-03, coste: ventana B +1,67 ms/fot) VERIFICAR compara 1 de cada N draws (KYTY_RENDER_NATIVO_CADA, 4 por defecto;
+// (12-03, coste: ventana B +1,67 ms/fot) VERIFICAR compara 1 de cada N draws (KYTY_RENDER_NATIVO_CADA, 64 por defecto desde el 08/12;
 // 1 = todos). La lista se construye entera igual.
 [[nodiscard]] inline uint32_t VerifCada() {
 	static const uint32_t n = [] {
 		const char* t = std::getenv("KYTY_RENDER_NATIVO_CADA");
-		const long  v = t != nullptr ? std::strtol(t, nullptr, 10) : 4;
-		return v >= 1 && v <= 1000 ? static_cast<uint32_t>(v) : 4u;
+		const long  v = t != nullptr ? std::strtol(t, nullptr, 10) : 64; // (08/12) 64 por defecto (antes 4): solo diagnostico, coste en el hilo de render
+		return v >= 1 && v <= 1000 ? static_cast<uint32_t>(v) : 64u;
 	}();
 	return n;
 }
