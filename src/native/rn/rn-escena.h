@@ -124,6 +124,15 @@ inline std::atomic<uint64_t> g_forma[FN] {};
 enum KDif : uint32_t { KdV0, KdV1, KdV2, KdV3, KdT0, KdT1, KdT2, KdT3, KdT4, KdT5, KdT6, KdT7, KdS, KdFija, KdUd, KdN };
 inline std::atomic<uint64_t> g_kdif[KdN] {};
 inline std::atomic<uint64_t> g_kdif_casos {0};
+// (12-08e) Desglose de "indices" en el grabador: tipo de indice, sin direccion/tamano, bufer de indices (ninguno en la
+// pagina / no cubre el rango / desplazamiento sin alinear), bufer de argumentos (ninguno / no cubre), y los que se usan
+// con una lectura de vuelta pendiente (antes FindStorageBufferMt los rechazaba: indices / argumentos).
+enum IdxWhy : uint32_t { IwTipo, IwSinDir, IwIdxSinBufer, IwIdxFuera, IwIdxAlin, IwArgSinBufer, IwArgFuera, IwPendIdx, IwPendArg, IwN };
+inline std::atomic<uint64_t> g_idx[IwN] {};
+// (12-08e) Desglose de "imagenes": T# que no se resuelve, textura que es RT de la lista, una imagen en dos disposiciones
+// (textura / RT), y los que antes tiraban el trozo entero al final y ahora son un hueco en su draw.
+enum ImgWhy : uint32_t { ImResolver, ImRtLista, ImDosDisp, ImN };
+inline std::atomic<uint64_t> g_img[ImN] {};
 inline void                  Suma(Cuenta c, uint64_t n = 1) { g_c[c].fetch_add(n, std::memory_order_relaxed); }
 
 [[nodiscard]] inline uint64_t Mezcla(uint64_t h, uint64_t v) {

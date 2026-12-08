@@ -460,6 +460,22 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 		            "de la CPU (validos) %llu | ANTES argumentos de una imagen %llu\n",
 		            u(d[CHuecosFalta]), u(d[CTrozosAprender]), u(d[CHuecosUd]), u(d[CPRotaciones]), u(df[FNoIndexado]),
 		            u(df[FOpcode]), u(df[FVarios]), u(df[FIndCpu]), u(d[CAArgsImagen]));
+		static uint64_t ant_i2[IwN] {}, ant_m2[ImN] {};
+		uint64_t        di2[IwN], dm2[ImN];
+		for (uint32_t i = 0; i < IwN; ++i) {
+			const uint64_t v = g_idx[i].load(std::memory_order_relaxed);
+			di2[i] = v - ant_i2[i], ant_i2[i] = v;
+		}
+		for (uint32_t i = 0; i < ImN; ++i) {
+			const uint64_t v = g_img[i].load(std::memory_order_relaxed);
+			dm2[i] = v - ant_m2[i], ant_m2[i] = v;
+		}
+		std::printf("[escena-nativa] 12-08e indices: tipo %llu, sin direccion %llu, bufer de indices: ninguno %llu, no cubre %llu, "
+		            "sin alinear %llu | argumentos: ninguno %llu, no cubre %llu | usados con lectura de vuelta pendiente: indices "
+		            "%llu, argumentos %llu | imagenes: T# sin resolver %llu, textura=RT de la lista %llu, dos disposiciones %llu\n",
+		            u(di2[IwTipo]), u(di2[IwSinDir]), u(di2[IwIdxSinBufer]), u(di2[IwIdxFuera]), u(di2[IwIdxAlin]),
+		            u(di2[IwArgSinBufer]), u(di2[IwArgFuera]), u(di2[IwPendIdx]), u(di2[IwPendArg]), u(dm2[ImResolver]),
+		            u(dm2[ImRtLista]), u(dm2[ImDosDisp]));
 		std::printf("[escena-nativa] CLAVE inestable (estructura conocida, clave sin receta, contra la ultima clave de esa "
 		            "estructura): casos %llu | V# palabra 0 %llu, 1 %llu, 2 %llu, 3 %llu | T# 0 %llu, 1 %llu, 2 %llu, 3 %llu, 4 %llu, "
 		            "5 %llu, 6 %llu, 7 %llu | S# %llu | lectura fija/sin descriptor %llu | user data %llu\n",

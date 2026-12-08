@@ -1160,7 +1160,11 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		auto*           r     = const_cast<Receta*>(static_cast<const Receta*>(g_rec.Buscar(clave)));
 		if (r == nullptr || r->clave != clave || r->forma != es->forma || r->n != es->n) RN_ESC_FALTA(RnEscena::CJSinReceta);
 		// ---- indices / argumentos ----
-		if (d.itype != 0 && d.itype != 1) RN_ESC_HUECO(RnEscena::CJIndices);
+		const auto idx_mal = [](RnEscena::IdxWhy w) { RnEscena::g_idx[w].fetch_add(1, std::memory_order_relaxed); };
+		if (d.itype != 0 && d.itype != 1) {
+			idx_mal(RnEscena::IwTipo);
+			RN_ESC_HUECO(RnEscena::CJIndices);
+		}
 		const uint32_t      isz   = d.itype == 1 ? 4u : 2u;
 		const vk::IndexType itype = d.itype == 1 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
 		uint64_t            iaddr = 0, ibytes = 0, aaddr = 0;
@@ -1181,15 +1185,42 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		} else {
 			RN_ESC_HUECO(RnEscena::CJDraw);
 		}
-		if (iaddr == 0 || ibytes == 0) RN_ESC_HUECO(RnEscena::CJIndices);
+		if (iaddr == 0 || ibytes == 0) {
+			idx_mal(RnEscena::IwSinDir);
+			RN_ESC_HUECO(RnEscena::CJIndices);
+		}
+		// (12-08e) Indices y argumentos solo los lee la GPU: el VkBuffer registrado que cubre el rango (el mismo que
+		// ObtainBuffer da al emulador: TryGpuIndirectDraw / la tabla XPR enlazan la base con INDEX_BUFFER_SIZE entero). Antes
+		// FindStorageBufferMt los rechazaba tambien con una LECTURA DE VUELTA pendiente en el rango (memoria que escribio la
+		// GPU -el cull del XPR escribe indices y argumentos- bajando a la memoria del juego): log 20261208-211203, "indices"
+		// 35128 de 37500 huecos, ~94 por ambito = los XPR. Para la GPU eso no importa: el VkBuffer ya tiene los datos; ANTES
+		// valida en el hilo de render con ObtainBuffer que sea el mismo VkBuffer y desplazamiento.
 		vk::Buffer ib, ab;
 		uint64_t   ioff = 0, aoff = 0;
-		if (!buffers.FindStorageBufferMt(iaddr, ibytes, ib, ioff) || ioff % isz != 0) RN_ESC_HUECO(RnEscena::CJIndices);
-		nota_buf(iaddr, ibytes, ib, ioff);
-		if (aaddr != 0) {
-			if (!buffers.FindStorageBufferMt(aaddr, 20, ab, aoff)) RN_ESC_HUECO(RnEscena::CJIndices);
-			nota_buf(aaddr, 20, ab, aoff);
+		{
+			bool      pend = false;
+			const int why  = buffers.FindGpuReadBufferMt(iaddr, ibytes, ib, ioff, &pend);
+			if (why != 0) {
+				idx_mal(why == 1 ? RnEscena::IwIdxSinBufer : RnEscena::IwIdxFuera);
+				RN_ESC_HUECO(RnEscena::CJIndices);
+			}
+			if (ioff % isz != 0) {
+				idx_mal(RnEscena::IwIdxAlin);
+				RN_ESC_HUECO(RnEscena::CJIndices);
+			}
+			if (pend) idx_mal(RnEscena::IwPendIdx);
 		}
+		if (aaddr != 0) {
+			bool      pend = false;
+			const int why  = buffers.FindGpuReadBufferMt(aaddr, 20, ab, aoff, &pend);
+			if (why != 0) {
+				idx_mal(why == 1 ? RnEscena::IwArgSinBufer : RnEscena::IwArgFuera);
+				RN_ESC_HUECO(RnEscena::CJIndices);
+			}
+			if (pend) idx_mal(RnEscena::IwPendArg);
+		}
+		nota_buf(iaddr, ibytes, ib, ioff);
+		if (aaddr != 0) nota_buf(aaddr, 20, ab, aoff);
 		// ---- descriptores de cada etapa ----
 		std::array<const PreparedBindings*, 2> pr {};
 		for (uint32_t s = 0; s < r->n; ++s) {
@@ -1231,8 +1262,10 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				}
 				TextureBinding tb;
 				if (!ResolveTextureMt(prog.info.images[i], iv[i], tb) || !tb.image_id || tb.layout == vk::ImageLayout::eUndefined ||
-				    tb.desc.type == TextureCache::BindingType::Storage)
+				    tb.desc.type == TextureCache::BindingType::Storage) {
+					RnEscena::g_img[RnEscena::ImResolver].fetch_add(1, std::memory_order_relaxed);
 					RN_ESC_HUECO(RnEscena::CJImagenes);
+				}
 				dt->tb_propias.push_back(tb);
 				dt->imgs.push_back({tb.image_id, &dt->tb_propias.back()});
 				pb.images.push_back(std::move(tb));
@@ -1346,6 +1379,27 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 			for (uint32_t s = 0; s < r->n; ++s)
 				HuellaEtapa(hj.data(), *r->e[s].program, pr[s]->images, pr[s]->samplers, pr[s]->buffer_sources, flat[s], pr[s]->shader_data);
 			dt->huella_ok[di] = 1;
+		}
+		// (12-08e) Lo que antes tiraba el trozo ENTERO al final (fallo CJImagenes: log 20261208-211203, 2 por ambito): una
+		// textura de este draw que es RT de la lista (o un RT suyo que ya se leyo como textura) o una imagen en dos
+		// disposiciones. Ahora es un HUECO en este draw, antes de grabar nada suyo: lo de delante sigue en la lista.
+		{
+			bool choca = false, dos = false;
+			for (size_t k = n_imgs; k < dt->imgs.size() && !choca && !dos; ++k) {
+				const auto& t = dt->imgs[k];
+				for (const auto* a: dt->adj) choca = choca || t.id == a->id;
+				for (const auto& a: r->adj) choca = choca || t.id == a.id;
+				for (size_t m = 0; m < k && !dos; ++m)
+					dos = dt->imgs[m].id == t.id && dt->imgs[m].tb->layout != t.tb->layout;
+			}
+			for (const auto& a: r->adj) {
+				for (size_t k = 0; k < n_imgs && !choca; ++k) choca = dt->imgs[k].id == a.id;
+				for (const auto* o: dt->adj) dos = dos || (o->id == a.id && o->layout != a.layout);
+			}
+			if (choca || dos) {
+				RnEscena::g_img[choca ? RnEscena::ImRtLista : RnEscena::ImDosDisp].fetch_add(1, std::memory_order_relaxed);
+				RN_ESC_HUECO(RnEscena::CJImagenes);
+			}
 		}
 		// ---- grabar ----
 		if (rend_actual == nullptr || !(*rend_actual == r->rendering)) {

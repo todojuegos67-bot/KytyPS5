@@ -125,6 +125,11 @@ public:
 	// shard lock (the buffer cannot be removed meanwhile). False: ask the render thread (ObtainBuffer). The contents are
 	// NOT synchronized here (ObtainBuffer's upload of pages the CPU wrote): see ResolveStorageBufferMt.
 	[[nodiscard]] bool FindStorageBufferMt(uint64_t vaddr, uint64_t size, vk::Buffer& handle, uint64_t& offset);
+	// (12-08e, escena nativa) Como FindStorageBufferMt para lo que SOLO lee la GPU (indices, argumentos indirectos): una
+	// lectura de vuelta pendiente (el contenido de la GPU bajando a la memoria del juego) no impide usar el VkBuffer, que
+	// ya tiene esos datos. 0: encontrado; 1: ninguna pagina con bufer; 2: el bufer de esa pagina no cubre el rango.
+	// `*pendiente`: habia una lectura de vuelta pendiente en el rango (FindStorageBufferMt habria fallado).
+	[[nodiscard]] int FindGpuReadBufferMt(uint64_t vaddr, uint64_t size, vk::Buffer& handle, uint64_t& offset, bool* pendiente);
 	// (cache-mt) Any thread: a guest readback still pending overlaps the range (FindBuffer/FindImage would drain it
 	// first: their hit is then the render thread's). False with KYTY_CACHE_MT=0 (nothing is published).
 	[[nodiscard]] bool ReadbackPendingMt(uint64_t vaddr, uint64_t size) const;

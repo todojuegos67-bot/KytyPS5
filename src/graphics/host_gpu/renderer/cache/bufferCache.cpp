@@ -4553,6 +4553,22 @@ bool BufferCache::FindStorageBufferMt(uint64_t vaddr, uint64_t size, vk::Buffer&
 	return handle != nullptr;
 }
 
+int BufferCache::FindGpuReadBufferMt(uint64_t vaddr, uint64_t size, vk::Buffer& handle, uint64_t& offset, bool* pendiente) {
+	*pendiente = false;
+	if (CacheMt::Mode() == 0 || vaddr == 0 || size == 0) return 1;
+	*pendiente = ReadbackPendingMt(vaddr, size);
+	auto& shard = BcPar::g_shard[BcPar::ShardOf(vaddr)];
+	const std::shared_lock lock(shard);
+	const auto*    owner  = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	const BufferId id     = owner != nullptr ? *owner : BufferId {};
+	const auto*    buffer = id ? m_slot_buffers.try_get(id) : nullptr;
+	if (buffer == nullptr || buffer->is_deleted) return 1;
+	if (!buffer->IsInBounds(vaddr, size)) return 2;
+	handle = buffer->Handle();
+	offset = buffer->Offset(vaddr);
+	return handle ? 0 : 1;
+}
+
 BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t size) {
 	static constexpr int      StreamLeapThreshold = 16;
 	static constexpr uint64_t StreamLeapSize      = CACHING_PAGESIZE * 128;
