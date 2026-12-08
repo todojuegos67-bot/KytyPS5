@@ -78,6 +78,12 @@ struct Vk {
 	std::atomic<uint64_t> mallas_buf {0};
 	std::atomic<uint8_t*> mallas_cpu {nullptr};
 	std::atomic<uint64_t> a_view[4] {};             // (VERIFICAR: la imagen propia de cada cascada)
+	// (sombras16) VS2 (rn-vs2.h): por programa, [0] solo profundidad, [1] con gpu_rn_sombras_ps.frag, [2]/[3] lo mismo sin
+	// recorte en Z; su layout: 0 camara (VS+FS), 1/2 ruido y alfa del PS (FS), 3 UBO por draw (VS), 4 bufer de mallas (VS,
+	// almacenamiento), 5..8 texturas del VS; 112 bytes de empuje (VS+FS, los del PS).
+	static constexpr uint32_t Vs2Max = 8;
+	std::atomic<uint64_t> vs2_pipe[Vs2Max][4] {};
+	std::atomic<uint64_t> vs2_layout {0};
 	std::atomic<uint32_t> ancho {0}, alto {0};
 };
 inline Vk g_vk;
@@ -264,6 +270,7 @@ struct Punto {
 	uint32_t              cascada = 0, tipo = 0, draws = 0;
 	uint64_t              tsc = 0; // (uno que nunca llego -DCB no recorrido- se reutiliza pasado ~1 s)
 	uint64_t              tex[TexW] {}; // (F2c) las texturas de g_tex que usa su lista (bit por entrada)
+	uint32_t              vs2 = 0;      // (sombras16) draws VS2 de su lista (la comparacion de control valida o veta el VS2)
 };
 constexpr uint32_t PuntosN = 512; // (12-08d: varios tramos por cascada)
 inline Punto       g_puntos[PuntosN];
@@ -271,7 +278,7 @@ inline std::atomic<uint32_t> g_puntos_n {0};
 [[nodiscard]] inline uint32_t PuntoSlot(uint64_t a) {
 	return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 55u);
 }
-inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, uint32_t draws, const uint64_t* tex = nullptr) {
+inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, uint32_t draws, const uint64_t* tex = nullptr, uint32_t vs2 = 0) {
 	const auto a = reinterpret_cast<uint64_t>(paquete);
 	for (uint32_t k = 0, i = PuntoSlot(a); k < 8; ++k, i = (i + 1) & (PuntosN - 1)) {
 		uint64_t libre = 0;
@@ -283,6 +290,7 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 		}
 		g_puntos[i].cascada = cascada, g_puntos[i].tipo = tipo, g_puntos[i].draws = draws;
 		g_puntos[i].tsc = __rdtsc();
+		g_puntos[i].vs2 = vs2;
 		for (uint32_t k = 0; k < TexW; ++k) g_puntos[i].tex[k] = tex != nullptr ? tex[k] : 0;
 		if (!viejo) g_puntos_n.fetch_add(1, std::memory_order_relaxed);
 		g_puntos[i].key.store(a, std::memory_order_release);
@@ -292,13 +300,14 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 }
 // (hilo de render) El punto de `paquete`; `quitar`: se libera.
 [[nodiscard]] inline bool Mirar(const uint32_t* paquete, bool quitar, uint32_t* cascada, uint32_t* tipo, uint32_t* draws,
-                                uint64_t* tex = nullptr) {
+                                uint64_t* tex = nullptr, uint32_t* vs2 = nullptr) {
 	if (g_puntos_n.load(std::memory_order_relaxed) == 0) return false;
 	const auto a = reinterpret_cast<uint64_t>(paquete);
 	for (uint32_t k = 0, i = PuntoSlot(a); k < 8; ++k, i = (i + 1) & (PuntosN - 1)) {
 		auto& p = g_puntos[i];
 		if (p.key.load(std::memory_order_acquire) != a) continue;
 		*cascada = p.cascada, *tipo = p.tipo, *draws = p.draws;
+		if (vs2 != nullptr) *vs2 = p.vs2;
 		if (tex != nullptr)
 			for (uint32_t k = 0; k < TexW; ++k) tex[k] = p.tex[k];
 		if (quitar) {
@@ -316,17 +325,19 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 // FindTexture + SamplerCache, como un draw) y la publica. Antes de ejecutar una lista, el hilo de render vuelve a
 // resolver las suyas (Punto::tex): si la vista ya no es la grabada, la lista se descarta; si es, Transit a lectura.
 struct Tex {
-	std::atomic<uint64_t> clave {0}; // 0 libre, 1 reservandose; si no, hash(T#, S#) | 2
+	std::atomic<uint64_t> clave {0}; // 0 libre, 1 reservandose; si no, hash(T#, S#, dimension) | 2
 	uint32_t              t[8] {}, s[4] {};
+	uint32_t              dim = 2;   // (sombras16) 2 o 3 (texturas 3D de los VS2)
 	std::atomic<uint32_t> estado {0}; // 0 nada, 1 pedida, 2 lista, 3 no se puede (nula, formato, ...)
 	std::atomic<uint64_t> vista {0}, muestreador {0};
 };
 inline Tex           g_tex[TexN];
 inline std::atomic<uint32_t> g_tex_pedidas {0};
-[[nodiscard]] inline uint64_t TexClave(const uint32_t t[8], const uint32_t s[4]) {
+[[nodiscard]] inline uint64_t TexClave(const uint32_t t[8], const uint32_t s[4], uint32_t dim = 2) {
 	uint64_t h = 0xcbf29ce484222325ull;
 	for (int i = 0; i < 8; ++i) h = (h ^ t[i]) * 0x100000001b3ull;
 	for (int i = 0; i < 4; ++i) h = (h ^ s[i]) * 0x100000001b3ull;
+	if (dim != 2) h = (h ^ dim) * 0x100000001b3ull; // (las 2D, la clave de siempre)
 	return h | 2u;
 }
 // (12-07, cierre Boss Rush 'unknown format: fmt = 0', log 20261207-105247-016) El T# lo lee el hilo del juego de la memoria
@@ -336,11 +347,12 @@ inline std::atomic<uint32_t> g_tex_pedidas {0};
 // de canal validos (TextureGetComponentMapping: 0, 1, 4..7), niveles en orden y tamano razonable. Lo que no: ni entra en la
 // tabla (el draw se omite: la lista vuelve al emulador).
 inline std::atomic<uint64_t> g_tex_rechazadas {0};
-[[nodiscard]] inline bool TexSana(const uint32_t t[8]) {
+[[nodiscard]] inline bool TexSana(const uint32_t t[8], uint32_t dim = 2) {
 	const uint64_t base = ((t[0] | uint64_t {t[1]} << 32u) & 0xFFFFFFFFFFull) << 8u;
 	if (base == 0) return false;
 	if (((t[1] >> 20u) & 0x1FFu) == 0) return false;      // formato
-	if (((t[3] >> 28u) & 0xFu) != 9u) return false;        // ImageType kColor2D
+	if (((t[3] >> 28u) & 0xFu) != (dim == 3 ? 10u : 9u)) return false; // ImageType kColor2D (kColor3D con dim 3: sombras16)
+	if (dim == 3 && (t[4] & 0x1FFFu) + 1u > 2048u) return false;       // (profundidad del 3D)
 	for (uint32_t i = 0; i < 4; ++i) {
 		const uint32_t sel = (t[3] >> (3u * i)) & 7u;
 		if (sel == 2u || sel == 3u) return false;           // CompSwizzle sin valor: EXIT en TextureGetComponentMapping
@@ -350,12 +362,12 @@ inline std::atomic<uint64_t> g_tex_rechazadas {0};
 	return w <= 8192u && h <= 8192u;
 }
 // (hilo del juego) La entrada de (T#, S#) si esta lista (vista, muestreador); -1 si no (queda pedida) o no se puede.
-[[nodiscard]] inline int BuscarTex(const uint32_t t[8], const uint32_t s[4], uint64_t& vista, uint64_t& mu) {
-	if (!TexSana(t) || ((s[0] >> 9u) & 7u) > 4u) { // (S#: MaxAnisoRatio > 4 hace EXIT en SamplerCache)
+[[nodiscard]] inline int BuscarTex(const uint32_t t[8], const uint32_t s[4], uint64_t& vista, uint64_t& mu, uint32_t dim = 2) {
+	if (!TexSana(t, dim) || ((s[0] >> 9u) & 7u) > 4u) { // (S#: MaxAnisoRatio > 4 hace EXIT en SamplerCache)
 		g_tex_rechazadas.fetch_add(1, std::memory_order_relaxed);
 		return -1;
 	}
-	const uint64_t k = TexClave(t, s);
+	const uint64_t k = TexClave(t, s, dim);
 	for (uint32_t n = 0, i = static_cast<uint32_t>(k >> 53u) & (TexN - 1); n < 64; ++n, i = (i + 1) & (TexN - 1)) {
 		Tex&     e = g_tex[i];
 		uint64_t c = e.clave.load(std::memory_order_acquire);
@@ -365,13 +377,14 @@ inline std::atomic<uint64_t> g_tex_rechazadas {0};
 			} else {
 				std::memcpy(e.t, t, sizeof(e.t));
 				std::memcpy(e.s, s, sizeof(e.s));
+				e.dim = dim;
 				e.estado.store(1, std::memory_order_relaxed);
 				e.clave.store(k, std::memory_order_release);
 				g_tex_pedidas.fetch_add(1, std::memory_order_release);
 				return -1;
 			}
 		}
-		if (c != k || std::memcmp(e.t, t, sizeof(e.t)) != 0 || std::memcmp(e.s, s, sizeof(e.s)) != 0) continue;
+		if (c != k || std::memcmp(e.t, t, sizeof(e.t)) != 0 || std::memcmp(e.s, s, sizeof(e.s)) != 0 || e.dim != dim) continue;
 		if (e.estado.load(std::memory_order_acquire) != 2) return -1;
 		vista = e.vista.load(std::memory_order_relaxed);
 		mu    = e.muestreador.load(std::memory_order_relaxed);
@@ -518,9 +531,26 @@ enum Cuenta : uint32_t {
 		CHuecoPegado,  // DRAW_INDEX_INDIRECT pegado a otro (el emulador los junta en una tanda: no puede abrir tramo)
 		CHuecoTope,    // draws tras el tope de tramos por instancia
 		CAbSin,        // (12-08f) instancias dejadas al emulador por una ventana SIN del A/B del ahorro real (sombras-ab-real.h)
+		// (sombras16) VS2
+		CVs2Vistos,    // draws VS2 descritos que llegan a OnDraw
+		CVs2Fuera,     // VS2 dejados al emulador: VS2 vetado en la cascada, o sin validar en una instancia que se sustituye
+		CVs2Grabados,  // VS2 grabados en una lista (control o tramo)
+		CVs2Sus,       // VS2 dentro de tramos sustituidos
+		CVs2SinMalla,  // VS2 sin sus flujos / indices en la cache de mallas este fotograma (pedidos)
+		CVs2SinTex,    // VS2 sin sus texturas del VS resueltas
+		CVs2Neg,       // VS2 con flujo de la camara (fd43f583, descompresion) e indices negativos en su IB: el emulador
+		CVs2Control,   // instancias de control para validar el VS2 (cascada ya validada)
 	Cuentas
 };
 inline std::atomic<uint64_t> g_c[4][Cuentas] {};
+// ---- (sombras16) validacion del VS2 por cascada (hilo de render: RnsPoll con las comparaciones de control cuya lista
+// llevaba draws VS2; esas comparaciones NO cuentan para apagar la cascada, solo para el VS2):
+//   validado tras 8 buenas seguidas con VS2 (desde ahi los VS2 van tambien en los tramos sustituidos);
+//   vetado (toda la partida en esa cascada; el resto sigue igual) tras 3 malas seguidas con VS2. Una mala con el VS2 ya
+//   validado lo devuelve a "sin validar" (vuelve a necesitar 8 buenas).
+inline std::atomic<bool>     g_vs2_proven[4] {}, g_vs2_veto[4] {};
+inline std::atomic<uint32_t> g_vs2_ok_run[4] {}, g_vs2_mal_run[4] {};
+inline std::atomic<uint64_t> g_vs2_cmp_ok[4] {}, g_vs2_cmp_mal[4] {}, g_vs2_visto_fot[4] {};
 inline void Suma(uint32_t c, Cuenta k, uint64_t n = 1) {
 	if (c < 4) g_c[c][k].fetch_add(n, std::memory_order_relaxed);
 }

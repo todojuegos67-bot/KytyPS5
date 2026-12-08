@@ -76,6 +76,7 @@ struct Dibujo {
 	uint64_t args_addr;
 	uint32_t corta;  // (12-08d TRAMOS) entre el draw descrito anterior y este hubo un hueco (draw del emulador o paquete raro)
 	uint32_t pegado; // (12-08d) DRAW_INDEX_INDIRECT justo detras de otro: el emulador los junta en una tanda (no abre tramo)
+	int32_t  vs2;    // (sombras16) VS2: su indice en Estado::vs2v (vs == 2); -1 si no
 };
 
 // (F2c) Media precision -> float (IEEE 754 binary16).
@@ -171,6 +172,8 @@ struct Estado {
 	RnEnvio::Lista*      lista  = nullptr;
 	uint64_t             t0     = 0;
 	std::vector<Dibujo>  dibujos;
+	std::vector<RnVs2::Desc> vs2v;    // (sombras16) lo de cada draw VS2 (Dibujo::vs2)
+	bool                 vs2_control = false; // (sombras16) instancia de control para validar el VS2 (cascada ya validada)
 };
 Estado g_est[RenderNativo::MaxCaps];
 
@@ -267,6 +270,7 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 	if (e.l_inicio != nullptr) RnEnvio::Descartar(e.l_inicio);
 	e = Estado {};
 	e.dibujos.reserve(512);
+	e.vs2v.reserve(64);
 	if (!Activo()) return;
 	const uint32_t c = CascadaDe(nombre);
 	if (c >= 4) return;
@@ -385,6 +389,17 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 		const bool         probada    = g_proven[c].load(std::memory_order_acquire);
 		if (probada && g_emu_view[c].load(std::memory_order_acquire) != 0) {
 			e.sustituir = true;
+			// (sombras16) Cascada ya validada y VS2 sin validar (ni vetado) con draws VS2 vistos en los ultimos ~4 s: 1 de cada
+			// 8 instancias es de CONTROL (compara con la capa del emulador sin tocar la imagen del juego) para validar el VS2;
+			// en las que se sustituyen, los VS2 los dibuja el emulador (huecos) hasta que este validado.
+			static std::atomic<uint32_t> n_vs2c[4] {};
+			const uint64_t fot = RnEnvio::g_fot.load(std::memory_order_relaxed), visto = g_vs2_visto_fot[c].load(std::memory_order_relaxed);
+			if (RnVs2::On() && !g_vs2_proven[c].load(std::memory_order_relaxed) && !g_vs2_veto[c].load(std::memory_order_relaxed) && visto != 0 &&
+			    fot + 1u - visto < 240u && (n_vs2c[c].fetch_add(1, std::memory_order_relaxed) & 7u) == 0) {
+				e.sustituir   = false;
+				e.vs2_control = true;
+				Suma(c, CVs2Control);
+			}
 		} else {
 			if (!probada && g_verif_listas[c].load(std::memory_order_relaxed) >= kVerifTope && !g_apagada[c].exchange(true)) {
 				Apagar(c, 2);
@@ -423,6 +438,20 @@ bool Prepara(uint32_t cap) {
 	return e.activo && e.corte == nullptr;
 }
 
+// (sombras16) Un VS2 en la instancia `cap`: anota que la cascada tiene VS2 (para las instancias de control del VS2) y dice si
+// esta instancia los lleva (no vetado y: de control del VS2, o VS2 ya validado). Si no, Describe no lee nada (hueco).
+bool Vs2Quiere(uint32_t cap) {
+	if (cap >= RenderNativo::MaxCaps) return false;
+	const Estado&  e = g_est[cap];
+	const uint32_t c = e.cascada;
+	if (!e.activo || c >= 4) return false;
+	g_vs2_visto_fot[c].store(RnEnvio::g_fot.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed); // (+1: 0 = nunca)
+	// (solo con la cascada validada: mientras se valida -o se vuelve a probar tras apagarse- los VS2 son huecos y sus
+	// comparaciones son las de la cascada)
+	return !g_vs2_veto[c].load(std::memory_order_relaxed) && g_proven[c].load(std::memory_order_relaxed) &&
+	       (e.vs2_control || g_vs2_proven[c].load(std::memory_order_relaxed));
+}
+
 void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	if (cap >= RenderNativo::MaxCaps) return;
 	Estado& e = g_est[cap];
@@ -433,8 +462,19 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	Suma(e.cascada, CDrawsVistos);
 	if (e.corte != nullptr) return; // (despues del corte: todo es del emulador)
 	const bool pos_ok   = PosFormato(r.vword3);
-	if (r.desc == RenderNativo::DOk && r.vstride == 12u && !pos_ok) g_pos_formato_mal.fetch_add(1, std::memory_order_relaxed);
-	bool       descrito = r.desc == RenderNativo::DOk && r.vstride == 12u && pos_ok;
+	if (r.desc == RenderNativo::DOk && r.vs != 2 && r.vstride == 12u && !pos_ok) g_pos_formato_mal.fetch_add(1, std::memory_order_relaxed);
+	// (sombras16) VS2: sin V# de posicion (el VS lee sus flujos). Va en la lista si su cascada no lo veto y: en una instancia
+	// de control del VS2 (OnOpen, cascada ya validada) o con el VS2 ya validado. En las demas (control de la cascada aun sin
+	// validar, o se sustituye sin VS2 validado) es un hueco: lo dibuja el emulador; asi el VS2 nunca retrasa ni apaga la
+	// validacion de la cascada.
+	bool       descrito = r.desc == RenderNativo::DOk && (r.vs == 2 || (r.vstride == 12u && pos_ok));
+	if (r.vs2 != 0) { // (VS2 descrito; o sin describir porque esta instancia no lo lleva: Vs2Quiere)
+		Suma(e.cascada, CVs2Vistos);
+		if (r.desc == RenderNativo::DVs2 && r.vs2_motivo == 0xffu) Suma(e.cascada, CVs2Fuera);
+	}
+	// (sombras16) En una instancia de control del VS2 la lista EMPIEZA en el primer VS2 descrito (lo de antes lo hace el
+	// emulador y ya esta en la capa que se copia a la imagen propia): asi cada comparacion de control lleva VS2.
+	if (e.vs2_control && e.primero == nullptr && !(descrito && r.vs == 2)) descrito = false;
 	const bool tramos   = e.sustituir && TramosOn();
 	const bool es_ind   = packet[0] == 0xc0032500u;
 	const bool pegado   = es_ind && e.prev_ind != nullptr && packet >= e.prev_ind + 5 && packet - (e.prev_ind + 5) <= 8;
@@ -510,6 +550,11 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	d.ind = r.ind, d.isize = r.isize, d.args_addr = r.args_addr;
 	d.corta  = tramos && e.hueco ? 1u : 0u;
 	d.pegado = pegado ? 1u : 0u;
+	d.vs2    = -1;
+	if (r.vs == 2) { // (sombras16: lo que Describe dejo en este hilo para este draw)
+		d.vs2 = static_cast<int32_t>(e.vs2v.size());
+		e.vs2v.push_back(RenderNativo::t_vs2);
+	}
 	e.hueco  = false;
 	if (d.ind != 0) Suma(e.cascada, CIndDescritos);
 	if (d.frag != 0) {
@@ -614,6 +659,9 @@ struct Clave {
 	uint64_t vbase, ibase, uvbase;
 	uint32_t istart, icount, index32, vbytes, uvstride, uvrecords, uvword3;
 	uint32_t ind; // (12-08 sombras-ind: IB entero; vertices desde el 0 -> voff = 0, el vertice base lo ponen los args)
+	// (sombras16) VS2: copia EN CRUDO de [vbase, vbase + vbytes): 1 un flujo de vertices (su V# entero), 2 los indices de un
+	// draw (index32 dice el tamano: con 32 bits se mira si hay indices negativos, el camino de descompresion de fd43f583).
+	uint32_t crudo;
 	bool     operator==(const Clave&) const = default;
 };
 struct Entrada {
@@ -630,6 +678,7 @@ struct Entrada {
 	std::atomic<int64_t>  reintento_ms {0}; // (0 = nunca; si no, instante steady en ms a partir del que se vuelve a pedir)
 	uint32_t              intentos = 0;     // (solo el hilo rn-mallas)
 	uint64_t              gpu_va = 0, gpu_bytes = 0, gpu_dst = 0; // (12-07h: malla escrita por la GPU; se escriben antes de estado 4)
+	uint32_t              neg = 0; // (sombras16, crudo 2 de 32 bits: algun indice con el bit 31, v5 negativo en el VS)
 };
 constexpr uint32_t   N = 1u << 15u;
 constexpr uint64_t   Bytes = 60ull << 20u; // (12-08: los ultimos 4 MiB del bufer de 64 son el anillo de args indirectos, RnSombras::ArgsOff)
@@ -651,11 +700,13 @@ inline std::atomic<uint64_t>   g_motivos[6] {};
 // streaming), [2] basura con region GPU, [3] basura con region limpia (formato/V# mal interpretado). Muestras: 4.
 inline std::atomic<uint64_t>   g_m1[4] {};
 inline std::atomic<uint32_t>   g_m1_muestras {0}; // (no se pueden: 0 otro/tamano, 1 vertices cero/basura, 2 UV, 3 lectura, 4 rango V#, 5 sin sitio)
+inline std::atomic<uint64_t>   g_vs2_gpu {0}, g_vs2_bytes {0}; // (sombras16: copias en crudo de regiones escritas por la GPU -> no; bytes copiados)
 
 [[nodiscard]] inline uint64_t Hash(const Clave& k) {
 	uint64_t h = 0xcbf29ce484222325ull;
 	const auto m = [&](uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
 	m(k.vbase), m(k.ibase), m(k.uvbase), m(k.istart), m(k.icount), m(k.index32), m(k.uvword3), m(k.ind);
+	if (k.crudo != 0) m(k.crudo), m(k.vbytes); // (sombras16; las de siempre, la clave de siempre)
 	return h;
 }
 
@@ -684,6 +735,55 @@ inline void Hilo() {
             g_fallos.fetch_add(1, std::memory_order_relaxed);
             e.estado.store(3, std::memory_order_release);
 		};
+		if (k.crudo != 0) {
+			// (sombras16, VS2) [vbase, vbase + vbytes) tal cual. Solo de regiones LIMPIAS (escritas por la CPU del juego: una
+			// escrita por la GPU puede estar vieja en el backing -> el VS2 la deja al emulador) y que no sean todo ceros (malla
+			// aun sin cargar: se vuelve a intentar).
+			const uint64_t a = (g_usado + 15u) & ~15ull, n = k.vbytes;
+			if (g_cpu == nullptr || n == 0 || n > RnVs2::MaxFlujo) {
+				falla(0);
+				continue;
+			}
+			if (a + n > Bytes) {
+				g_lleno.fetch_add(1, std::memory_order_relaxed);
+				falla(5);
+				continue;
+			}
+			if (!Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(k.vbase, g_cpu + a, n)) {
+				g_vs2_gpu.fetch_add(1, std::memory_order_relaxed);
+				falla(1);
+				continue;
+			}
+			bool cero = true;
+			for (uint64_t j = 0; j + 4u <= n && cero; j += 4u) {
+				uint32_t w;
+				std::memcpy(&w, g_cpu + a + j, 4);
+				cero = w == 0;
+			}
+			if (cero && k.crudo == 1u) {
+				g_m1[1].fetch_add(1, std::memory_order_relaxed);
+				falla(1);
+				continue;
+			}
+			e.neg = 0;
+			if (k.crudo == 2u && k.index32 != 0)
+				for (uint64_t j = 0; j + 4u <= n; j += 4u) {
+					uint32_t w;
+					std::memcpy(&w, g_cpu + a + j, 4);
+					if ((w >> 31u) != 0) {
+						e.neg = 1;
+						break;
+					}
+				}
+			g_usado = a + n;
+			e.io = e.vo = a, e.uvo = 0, e.voff = 0;
+			g_vs2_bytes.fetch_add(n, std::memory_order_relaxed);
+			g_listas.fetch_add(1, std::memory_order_relaxed);
+			if (e.intentos != 0) g_recuperadas.fetch_add(1, std::memory_order_relaxed);
+			g_bytes.store(g_usado, std::memory_order_relaxed);
+			e.estado.store(2, std::memory_order_release);
+			continue;
+		}
 		const uint32_t isz = k.index32 != 0 ? 4u : 2u;
 		const uint64_t ib  = uint64_t {k.icount} * isz;
 		if (g_cpu == nullptr || k.icount == 0 || k.icount > (1u << 20u)) {
@@ -1037,6 +1137,28 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			            static_cast<unsigned long long>(RnSombras::g_alias_usadas.load()), static_cast<unsigned long long>(RnSombras::g_alias_choque.load()));
 			std::printf("[rn-sombras-formato] draws de sombra con posicion que NO es 32_32_32 Float xyz (los hace el emulador, cortan la lista): %llu\n",
 			            static_cast<unsigned long long>(g_pos_formato_mal.load(std::memory_order_relaxed)));
+			{ // (sombras16) VS2: por cascada (acumulado) y por que no se describen
+				const auto w = [](uint64_t x) { return static_cast<unsigned long long>(x); };
+				char mot[256];
+				int  n = 0;
+				for (uint32_t m = 1; m < RnVs2::MotivosN && n < static_cast<int>(sizeof(mot)) - 40; ++m)
+					n += std::snprintf(mot + n, sizeof(mot) - static_cast<size_t>(n), "%s%s %llu", m == 1 ? "" : ", ", RnVs2::MotivoNombre[m],
+					                   w(RenderNativo::g_vs2_motivo[m].load(std::memory_order_relaxed)));
+				std::printf("[rn-sombras-vs2] VS2 (KYTY_RN_SOMBRAS_VS2=%s; 62823ff6 / 7e272ed2 / fd43f583 traducidos): no descritos por: %s | con PS nulo %llu, "
+				            "con recorte alfa %llu, PS que no va con VS2 %llu | cache de mallas en crudo: %.1f MB copiados, regiones escritas por la GPU "
+				            "rechazadas %llu\n",
+				            RnVs2::On() ? "1" : "0", mot, w(RenderNativo::g_vs2_ps[0].load()), w(RenderNativo::g_vs2_ps[1].load()),
+				            w(RenderNativo::g_vs2_ps[2].load()), double(Mallas::g_vs2_bytes.load()) / 1e6, w(Mallas::g_vs2_gpu.load()));
+				for (uint32_t k = 0; k < 4; ++k)
+					std::printf("[rn-sombras-vs2] cascada %u: VS2 %s%s (comparaciones de control con VS2: buenas %llu, malas %llu; racha buena %u, mala %u) | "
+					            "descritos %llu, dejados al emulador %llu, grabados %llu, en tramos sustituidos %llu | sin malla %llu, sin textura %llu, "
+					            "indices negativos (descompresion) %llu | instancias de control del VS2 %llu\n",
+					            k, g_vs2_veto[k].load() ? "VETADO (lo dibuja el emulador)" : g_vs2_proven[k].load() ? "VALIDADO" : "sin validar",
+					            g_vs2_veto[k].load() ? "" : "", w(g_vs2_cmp_ok[k].load()), w(g_vs2_cmp_mal[k].load()), g_vs2_ok_run[k].load(),
+					            g_vs2_mal_run[k].load(), w(g_c[k][CVs2Vistos].load()), w(g_c[k][CVs2Fuera].load()), w(g_c[k][CVs2Grabados].load()),
+					            w(g_c[k][CVs2Sus].load()), w(g_c[k][CVs2SinMalla].load()), w(g_c[k][CVs2SinTex].load()), w(g_c[k][CVs2Neg].load()),
+					            w(g_c[k][CVs2Control].load()));
+			}
 			std::fflush(stdout);
 		}
 	}
@@ -1208,6 +1330,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	const auto layout = static_cast<VkPipelineLayout>(reinterpret_cast<void*>(g_vk.layout.load(std::memory_order_acquire)));
 	const auto pipe_f = static_cast<VkPipeline>(reinterpret_cast<void*>((sin_zclip ? g_vk.pipeline_frag_nc : g_vk.pipeline_frag).load(std::memory_order_acquire)));
 	const auto lay_f  = static_cast<VkPipelineLayout>(reinterpret_cast<void*>(g_vk.layout_frag.load(std::memory_order_acquire)));
+	const auto vs2_lay = static_cast<VkPipelineLayout>(reinterpret_cast<void*>(g_vk.vs2_layout.load(std::memory_order_acquire))); // (sombras16)
 	const uint32_t ancho = g_vk.ancho.load(std::memory_order_relaxed), alto = g_vk.alto.load(std::memory_order_relaxed);
 	// Sustituir solo si el tramo es entero nuestro: empieza tras lo ultimo que la lista no reproduce (la copia de la
 	// camara de 0xa00eb0, etiquetas, ...), todos sus draws descritos, mismo bloque. Los draws de antes: el PM4.
@@ -1251,6 +1374,10 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		uint64_t     vista_n = 0, mu_n = 0, vista_a = 0, mu_a = 0; // (F2c: ruido y alfa)
 		int32_t      ti_n = -1, ti_a = -1; // (12-08d: sus entradas de g_tex, para la mascara de cada tramo)
 		int32_t      rf = -1, rango_args = -1; // (12-08d: su copia GPU->GPU de malla / su rango de args)
+		// (sombras16) VS2: texturas del VS (vista, muestreador, entrada de g_tex) y su pipeline
+		uint64_t     v2_vista[RnVs2::MaxT] {}, v2_mu[RnVs2::MaxT] {};
+		int32_t      v2_ti[RnVs2::MaxT] {-1, -1, -1, -1};
+		VkPipeline   v2_pipe = VK_NULL_HANDLE;
 	};
 	// (12-03, log 20261203-193606-127: sin_malla 43570, listas grabadas 0) MALLA-NATIVA solo tiene VkBuffer de los bloques
 	// que el hilo de render ya envolvio (y nada si esta apagada). Lo que no tenga: los indices del draw y SOLO los vertices
@@ -1355,6 +1482,100 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		if (tarde()) {
 			parte(CNsMallas);
 			return descartar(CTarde);
+		}
+		if (dr.vs == 2) {
+			// (sombras16) VS2: su pipeline (por programa; con el PS si descarta; sin recorte en Z si el emulador no recorta),
+			// las texturas del VS y del PS ya resueltas por el hilo de render, y sus mallas EN CRUDO en la cache de mallas (los
+			// indices del draw y cada flujo entero). Lo que falte: hueco (este fotograma lo dibuja el emulador; queda pedido).
+			enl[k] = {};
+			if (dr.vs2 < 0 || static_cast<size_t>(dr.vs2) >= e.vs2v.size() || vs2_lay == VK_NULL_HANDLE) continue;
+			RnVs2::Desc&   vd = e.vs2v[static_cast<size_t>(dr.vs2)];
+			const uint32_t pg = vd.prog;
+			if (pg >= RnVs2::ProgsN || pg >= Vk::Vs2Max) continue;
+			const auto pp = static_cast<VkPipeline>(reinterpret_cast<void*>(g_vk.vs2_pipe[pg][(dr.frag != 0 ? 1u : 0u) + (sin_zclip ? 2u : 0u)].load(std::memory_order_acquire)));
+			if (pp == VK_NULL_HANDLE) continue;
+			bool tex_ok = true;
+			for (uint32_t t = 0; t < vd.nt && tex_ok; ++t) {
+				enl[k].v2_ti[t] = BuscarTex(vd.tsh[t], vd.ssh[t], enl[k].v2_vista[t], enl[k].v2_mu[t], vd.dim[t]);
+				tex_ok = enl[k].v2_ti[t] >= 0;
+			}
+			if (tex_ok && dr.frag != 0) {
+				enl[k].ti_n = BuscarTex(dr.tn, dr.sn, enl[k].vista_n, enl[k].mu_n);
+				enl[k].ti_a = BuscarTex(dr.ta, dr.sa, enl[k].vista_a, enl[k].mu_a);
+				tex_ok      = enl[k].ti_n >= 0 && enl[k].ti_a >= 0;
+			}
+			if (!tex_ok) {
+				enl[k] = {};
+				++sin_tex;
+				Suma(c, CSinTextura);
+				Suma(c, CVs2SinTex);
+				continue;
+			}
+			const uint32_t isz = dr.index32 != 0 ? 4u : 2u;
+			Mallas::Clave  ki {};
+			ki.crudo   = 2;
+			ki.index32 = dr.index32;
+			ki.vbase   = dr.ibase + (dr.ind != 0 ? 0ull : uint64_t {dr.istart} * isz);
+			ki.vbytes  = (dr.ind != 0 ? dr.isize : dr.icount) * isz;
+			bool                   pedida = false, falta = false;
+			const Mallas::Entrada* mi     = ki.vbytes != 0 ? Mallas::Buscar(ki, pedida) : nullptr;
+			if (mi == nullptr) falta = true;
+			for (uint32_t f = 0; f < vd.nv && !falta; ++f) {
+				const uint32_t rec = RnVs2::FlujoUbo(vd, f);
+				if (vd.vol[f] != 0) {
+					// (flujo en la camara: la tabla de descompresion de fd43f583, que solo se lee con indices negativos; no se
+					// copia -registros 0- y el draw solo va si su IB no tiene ninguno; los indirectos, con el vertice base de los
+					// args de la CPU >= 0)
+					int32_t vb = 0;
+					if (mi->neg != 0 || (dr.ind != 0 && (!RenderNativo::Lee(dr.args_addr + 12u, &vb, 4) || vb < 0))) {
+						falta = true;
+						Suma(c, CVs2Neg);
+						break;
+					}
+					vd.ubo[rec + 0] = 0, vd.ubo[rec + 2] = 0;
+					continue;
+				}
+				const uint64_t fb = RnVs2::FlujoBytes(vd, f);
+				if (fb == 0) { // (V# sin registros: todo fuera de rango, = 0)
+					vd.ubo[rec + 0] = 0;
+					continue;
+				}
+				Mallas::Clave kf {};
+				kf.crudo  = 1;
+				kf.vbase  = RnVs2::FlujoBase(vd, f);
+				kf.vbytes = static_cast<uint32_t>(fb);
+				bool                   p2 = false;
+				const Mallas::Entrada* mf = Mallas::Buscar(kf, p2);
+				pedida                   = pedida || p2;
+				if (mf == nullptr) {
+					falta = true;
+					break;
+				}
+				vd.ubo[rec + 0] = static_cast<uint32_t>(mf->vo);
+			}
+			if (falta) {
+				enl[k] = {};
+				if (pedida) Suma(c, CSubidas);
+				Suma(c, CSinMalla);
+				Suma(c, CVs2SinMalla);
+				falta_malla = true;
+				continue;
+			}
+			enl[k].v2_pipe = pp;
+			for (uint32_t t = 0; t < RnVs2::MaxT; ++t) {
+				if (t >= vd.nt) enl[k].v2_ti[t] = -1;
+				else tex_usadas[enl[k].v2_ti[t] >> 6] |= 1ull << (enl[k].v2_ti[t] & 63);
+			}
+			if (dr.frag != 0) {
+				tex_usadas[enl[k].ti_n >> 6] |= 1ull << (enl[k].ti_n & 63);
+				tex_usadas[enl[k].ti_a >> 6] |= 1ull << (enl[k].ti_a & 63);
+			}
+			enl[k].vb = enl[k].ib = Mallas::g_buf;
+			enl[k].vo = 0, enl[k].io = mi->vo;
+			enl[k].first = dr.ind != 0 ? dr.istart : 0u; // (directo: el IB copiado empieza en su primer indice; vertice base 0)
+			enl[k].voff  = 0;
+			++listos;
+			continue;
 		}
 		if (dr.vs == 1 && pipe_i == VK_NULL_HANDLE) { // (sin el pipeline de los VS instanciados)
 			enl[k] = {};
@@ -1477,6 +1698,21 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		}
 	}
 	if (listos == 0) return descartar(sin_tex != 0 ? CSinTextura : CSinMalla);
+	if (e.vs2_control) {
+		// (sombras16) Una instancia de control del VS2 sin ningun VS2 en su lista, o con algun draw sin malla / textura aun
+		// (pedidos: van en fotogramas siguientes), no se compara: su resultado no diria nada del VS2 (o saldria "cobertura
+		// que falta"). La cascada ya esta validada y las de control del VS2 nunca cuentan para ella. La dibuja el emulador.
+		size_t n2 = 0;
+		for (size_t k = 0; k < e.dibujos.size(); ++k) n2 += enl[k].vb != VK_NULL_HANDLE && e.dibujos[k].vs == 2 ? 1u : 0u;
+		if (n2 == 0 || listos != e.dibujos.size()) return descartar(COmitidos);
+		// (tope: 160 instancias de control sin validarlo -lista que no llega a comparar, o comparaciones sin VS2 que
+		// decidan- -> vetado en la cascada, para no gastar mas)
+		if (g_c[c][CVs2Control].load(std::memory_order_relaxed) > 160u && !g_vs2_proven[c].load(std::memory_order_relaxed) &&
+		    !g_vs2_veto[c].exchange(true)) {
+			std::printf("[rn-sombras-vs2] cascada %u: VS2 VETADO (160 instancias de control sin validarlo): lo dibuja el emulador\n", c);
+			std::fflush(stdout);
+		}
+	}
 	if (!tramos && listos != e.dibujos.size()) sustituir = false;
 	if (e.sustituir && !sustituir) return descartar(COmitidos); // (sin tramos: la cascada validada, o entera o como siempre)
 	// (12-08d TRAMOS) Los tramos de esta instancia: [k0, k1) de draws seguidos con todo listo y sin hueco entre ellos. Un
@@ -1622,6 +1858,23 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		break;
 	}
 	std::memcpy(cam.cpu, cam_datos, 0x720);
+	// (sombras16) Los UBO por draw de los VS2 del tramo, de una vez (256 bytes cada uno: el alineamiento de UBO) ANTES de
+	// grabar: un tramo sustituido no puede quedarse sin un draw a medias.
+	uint32_t n_vs2 = 0;
+	for (size_t k = k0; k < k1; ++k)
+		if (enl[k].vb != VK_NULL_HANDLE && e.dibujos[k].vs == 2) ++n_vs2;
+	RnEnvio::Subida v2u {};
+	if (n_vs2 != 0) {
+		v2u = RnEnvio::Subir(lr, uint64_t {n_vs2} * 256u, 256);
+		if (v2u.cpu == nullptr) {
+			fallo(CSinVk);
+			break;
+		}
+		uint32_t j = 0;
+		for (size_t k = k0; k < k1; ++k)
+			if (enl[k].vb != VK_NULL_HANDLE && e.dibujos[k].vs == 2)
+				std::memcpy(static_cast<uint8_t*>(v2u.cpu) + 256u * j++, e.vs2v[static_cast<size_t>(e.dibujos[k].vs2)].ubo, sizeof(RnVs2::Desc::ubo));
+	}
 	VkCommandBuffer cb = RnEnvio::Comandos(lr);
 	if (cb == VK_NULL_HANDLE) {
 		fallo(CSinLista);
@@ -1666,20 +1919,93 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.face));
 	uint32_t hechos = 0, con_ps = 0;
 	uint64_t tex_puestas[4] {~0ull, ~0ull, ~0ull, ~0ull}; // (F2c: vista/muestreador de ruido y alfa empujados)
+	// (sombras16) VS2: pipeline ligado, texturas del VS empujadas (vista, muestreador), siguiente UBO, draws VS2 grabados
+	VkPipeline v2_pipe = VK_NULL_HANDLE;
+	uint64_t   v2_tex[2 * RnVs2::MaxT];
+	for (auto& t: v2_tex) t = ~0ull;
+	uint32_t v2_j = 0, hechos_vs2 = 0;
 	for (size_t k = k0; k < k1; ++k) {
 		if (enl[k].vb == VK_NULL_HANDLE) continue;
 		const auto& dr = e.dibujos[k];
 		if (enl[k].ti_n >= 0) tex_run[enl[k].ti_n >> 6] |= 1ull << (enl[k].ti_n & 63);
 		if (enl[k].ti_a >= 0) tex_run[enl[k].ti_a >> 6] |= 1ull << (enl[k].ti_a & 63);
+		for (const int32_t ti: enl[k].v2_ti) // (sombras16: las texturas del VS2, a lectura antes del tramo como las del PS)
+			if (ti >= 0) tex_run[ti >> 6] |= 1ull << (ti & 63);
 		if (enl[k].rf >= 0 && MallasGpuRefresco() &&
 		    std::none_of(rf_run.begin(), rf_run.end(), [&](const MallaGpu& x) { return x.entrada == refresco[size_t(enl[k].rf)].entrada; }))
 			rf_run.push_back(refresco[size_t(enl[k].rf)]);
 		if (enl[k].rango_args >= 0 && std::find(rangos_run.begin(), rangos_run.end(), enl[k].rango_args) == rangos_run.end())
 			rangos_run.push_back(enl[k].rango_args);
+		if (dr.vs == 2) {
+			// (sombras16) VS2: su layout (camara 0, ruido/alfa 1/2, UBO por draw 3, bufer de mallas 4, texturas del VS 5..)
+			if (ligado != 3u) {
+				ligado = 3u;
+				v2_pipe = VK_NULL_HANDLE;
+				for (auto& t: v2_tex) t = ~0ull;
+				for (auto& t: tex_puestas) t = ~0ull;
+				VkDescriptorBufferInfo mbi {Mallas::g_buf, 0, Mallas::Bytes};
+				VkWriteDescriptorSet   ws[2] {w, w};
+				ws[1].dstBinding     = 4;
+				ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+				ws[1].pBufferInfo    = &mbi;
+				D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vs2_lay, 0, 2, ws);
+			}
+			if (enl[k].v2_pipe != v2_pipe) {
+				v2_pipe = enl[k].v2_pipe;
+				D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, v2_pipe);
+			}
+			const RnVs2::Desc&     vd = e.vs2v[static_cast<size_t>(dr.vs2)];
+			const uint32_t         ub = (uint32_t {RnVs2::kProgs[vd.prog].ubo_dw} * 4u + 15u) & ~15u;
+			VkDescriptorBufferInfo ubi {v2u.bufer, v2u.offset + VkDeviceSize {256u} * v2_j++, ub};
+			VkWriteDescriptorSet   ws[1 + RnVs2::MaxT + 2] {};
+			VkDescriptorImageInfo  ii[RnVs2::MaxT + 2] {};
+			uint32_t               nw = 0;
+			ws[nw]             = w;
+			ws[nw].dstBinding  = 3;
+			ws[nw].pBufferInfo = &ubi;
+			++nw;
+			for (uint32_t t = 0; t < vd.nt; ++t) {
+				if (v2_tex[2 * t] == enl[k].v2_vista[t] && v2_tex[2 * t + 1] == enl[k].v2_mu[t]) continue;
+				v2_tex[2 * t] = enl[k].v2_vista[t], v2_tex[2 * t + 1] = enl[k].v2_mu[t];
+				ii[t].sampler      = reinterpret_cast<VkSampler>(enl[k].v2_mu[t]);
+				ii[t].imageView    = reinterpret_cast<VkImageView>(enl[k].v2_vista[t]);
+				ii[t].imageLayout  = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				ws[nw]             = w;
+				ws[nw].dstBinding  = 5u + t;
+				ws[nw].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+				ws[nw].pBufferInfo = nullptr;
+				ws[nw].pImageInfo  = &ii[t];
+				++nw;
+			}
+			if (dr.frag != 0 && (tex_puestas[0] != enl[k].vista_n || tex_puestas[1] != enl[k].mu_n || tex_puestas[2] != enl[k].vista_a ||
+			                     tex_puestas[3] != enl[k].mu_a)) {
+				tex_puestas[0] = enl[k].vista_n, tex_puestas[1] = enl[k].mu_n, tex_puestas[2] = enl[k].vista_a, tex_puestas[3] = enl[k].mu_a;
+				for (uint32_t j = 0; j < 2; ++j) {
+					VkDescriptorImageInfo& q = ii[RnVs2::MaxT + j];
+					q.sampler                = reinterpret_cast<VkSampler>(j == 0 ? enl[k].mu_n : enl[k].mu_a);
+					q.imageView              = reinterpret_cast<VkImageView>(j == 0 ? enl[k].vista_n : enl[k].vista_a);
+					q.imageLayout            = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+					ws[nw]                   = w;
+					ws[nw].dstBinding        = 1u + j;
+					ws[nw].descriptorType    = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+					ws[nw].pBufferInfo       = nullptr;
+					ws[nw].pImageInfo        = &q;
+					++nw;
+				}
+			}
+			D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vs2_lay, 0, nw, ws);
+			float pc[28];
+			std::memcpy(pc, dr.push, sizeof(dr.push));
+			std::memcpy(pc + 16, dr.fp, sizeof(dr.fp));
+			D.vkCmdPushConstants(cb, vs2_lay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), pc);
+			if (dr.frag != 0) ++con_ps;
+			++hechos_vs2;
+		} else {
 		const uint32_t quiero = dr.frag != 0 ? 2u : dr.vs;
 		if (quiero != ligado) {
 			// (0 y 1 comparten layout; 2 tiene el suyo: al cambiar de layout se vuelve a empujar el descriptor de la camara)
-			const bool otro_layout = (quiero == 2u) != (ligado == 2u);
+			// (sombras16: viniendo del VS2 -ligado 3-, otro layout siempre)
+			const bool otro_layout = (quiero == 2u) != (ligado == 2u) || ligado == 3u;
 			ligado = quiero;
 			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ligado == 2u ? pipe_f : ligado == 1u ? pipe_i : pipe);
 			if (otro_layout) {
@@ -1723,6 +2049,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			else D.vkCmdBindVertexBuffers(cb, 0, 1, &enl[k].vb, &enl[k].vo);
 			D.vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(dr.push), dr.push);
 		}
+		} // (sombras16: fin del camino de siempre; el VS2 va arriba)
 		if ((dr.ras_ok & 1u) == 0) Suma(c, CRasSinModo);
 		if ((dr.ras_ok & 2u) == 0) Suma(c, CRasSinSesgo);
 		if (const Ras x = ras_de(dr); !(x == ras_ahora)) {
@@ -1747,6 +2074,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	}
 
 	Suma(c, CFrag, con_ps);
+	Suma(c, CVs2Grabados, hechos_vs2);
 	D.vkCmdEndRendering(cb);
 	parte(CNsGrabar);
 	RnEnvio::Cerrar(lr);
@@ -1758,7 +2086,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		const uint32_t* ul  = e.dibujos[k1 - 1u].paquete;
 		const uint32_t* fin = tramos ? ul + (((ul[0] >> 16u) & 0x3fffu) + 2u) : cmd_fin;
 		const auto      dw  = static_cast<uint32_t>(fin - ini);
-		if (!Registrar(ini, c, TSustituir, hechos, tex_run)) {
+		if (!Registrar(ini, c, TSustituir, hechos, tex_run, hechos_vs2)) {
 			if (nr == 0) return descartar(CSinLista);
 			RnEnvio::Descartar(lr);
 			Suma(c, CDescartadas);
@@ -1771,10 +2099,12 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		}
 		Suma(c, CSustituibles);
 		Suma(c, CDrawsSus, hechos); // (los draws del tramo: la lista los hace, el traductor los salta)
+		Suma(c, CVs2Sus, hechos_vs2);
 		Suma(c, CTramos);
 	} else {
-		if (!Registrar(cmd_fin, c, TFin, hechos, tex_run)) return descartar(CSinLista);
-		if (Modo() == 2 && !VerificarOn()) g_verif_listas[c].fetch_add(1, std::memory_order_relaxed); // (12-08c: tope de control)
+		if (!Registrar(cmd_fin, c, TFin, hechos, tex_run, hechos_vs2)) return descartar(CSinLista);
+		// (12-08c: tope de control; sombras16: las de control del VS2 con la cascada ya validada no cuentan)
+		if (Modo() == 2 && !VerificarOn() && !e.vs2_control) g_verif_listas[c].fetch_add(1, std::memory_order_relaxed);
 		if (MallasGpuRefresco() || !rf_run.empty()) RfGuardar(cmd_fin, std::move(rf_run));
 		if (!RnEnvio::AsociarPunto(lr, cmd_fin)) return Suma(c, CDescartadas);
 	}

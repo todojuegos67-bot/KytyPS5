@@ -82,6 +82,7 @@
 #include "native/rn/rn-depth-gbuffer.h" // (F3: estado de color/mezcla/MRT/viewport/depth-stencil por draw, RnF3)
 #include "native/rn/rn-prepaso.h" // (F3a/F3b: DepthPrePass descrito y grabado en el hilo del juego, RnPrepaso)
 #include "native/rn/rn-escena.h"  // (ESCENA NATIVA, KYTY_ESCENA_NATIVA=2/3: el GBuffer grabado en el hilo del juego)
+#include "native/rn/rn-vs2.h"    // (sombras16: los VS "complejos" de las sombras traducidos, VS2)
 
 namespace RenderNativo {
 
@@ -287,7 +288,10 @@ struct Rec {
 	uint64_t t3_addr = 0;  // (12-07g) de donde se leyo t3 (lista[3]+0x14, VS no instanciado)
 	uint64_t obj_addr = 0; // (12-07d) de donde se leyo obj (memoria por fotograma del juego): para volver a leerlo al cerrar
 	float    t3[4] {};   // (tabla[3]+0x14: s36..s39)
-	uint32_t vs = 0;     // (F2a) 0: gpu_ds_sombras.vert (obj[12] + t3); 1: gpu_rn_sombras.vert (obj = filas r0, r1, r2)
+	uint32_t vs = 0;     // (F2a) 0: gpu_ds_sombras.vert (obj[12] + t3); 1: gpu_rn_sombras.vert (obj = filas r0, r1, r2); 2: VS2 (rn-vs2.h)
+	// (sombras16) VS2: el programa (indice de RnVs2::kProgs + 1; 0 no es VS2) y el motivo si no se pudo describir. Lo que
+	// el draw lee (UBO, V#, T#/S#) va en t_vs2 (hilo del juego: Describe -> RnSombras::OnDraw, el mismo hilo y seguidos).
+	uint32_t vs2 = 0, vs2_motivo = 0;
 	// (12-08 sombras-ind) DRAW_INDEX_INDIRECT de las cascadas (los XPR de 0xad92f0 -> 0x1d0b110 con ranura*20): ind = 1,
 	// args_addr = SET_BASE + desplazamiento (20 bytes: cuenta, instancias, primer indice, vertice base, primera instancia),
 	// isize = INDEX_BUFFER_SIZE (el IB entero se enlaza: el primer indice y la cuenta los pone la GPU al ejecutar).
@@ -362,12 +366,13 @@ enum Desc : uint32_t {
 	DPsPuesto,      // hay un PS desconocido (recorte / fundido sin recompilar)
 	DPsFundido,     // (12-03) PS de fundido conocido con su fundido ACTIVO (este objeto se esta fundiendo: puede descartar)
 	DPsSinDatos,    // (12-03) PS de fundido conocido sin poder leer su interruptor (lista del PS)
+	DVs2,           // (sombras16) VS2 que no se pudo describir (RnVs2::Motivo en Rec::vs2_motivo)
 	Descs
 };
 inline constexpr const char* DescNames[Descs] = {"-",           "COMPLETA",      "vs_otro",        "vs_ilegible",
                                                  "sin_tabla",   "tabla_ilegible", "no_indexado",   "sin_indices",
                                                  "sin_tipo_indice", "sin_camara",  "ps_puesto",    "ps_fundido_activo",
-                                                 "ps_sin_datos"};
+                                                 "ps_sin_datos",    "vs2_no"};
 // (12-03, log 20261203-103501-793: el 98 % de los draws indexados con VS conocido llevan PS) Los PS conocidos de las
 // sombras (materials/!cookedshaders/.../*.csdr, llvm-mc gfx1013):
 //  - 8c3e2137be9ee141 (3 dwords): `exp null ... done vm; s_endpgm`: no descarta nada = PS nulo.
@@ -703,12 +708,14 @@ inline std::atomic<uint64_t> g_copias {0};
 	return n;
 }
 
-[[nodiscard]] inline int IsShadowVs(uint64_t addr, uint64_t* hash = nullptr) { // 1 el de 121 dwords, 2 instanciado, 3 por cuaternion, 0 otro, -1 ilegible
+// (sombras16) 4 = VS2 (RnVs2::kProgs; `prog` su indice). KYTY_RN_SOMBRAS_VS2=0: como antes (vs_otro).
+[[nodiscard]] inline int IsShadowVs(uint64_t addr, uint64_t* hash = nullptr, int* prog = nullptr) { // 1 el de 121 dwords, 2 instanciado, 3 por cuaternion, 4 VS2, 0 otro, -1 ilegible
 	constexpr uint32_t   N = 256;
 	thread_local uint64_t seen[N] {};
 	thread_local int8_t   res[N] {};
 	thread_local uint64_t hs[N] {};
 	thread_local uint32_t ds[N] {};
+	thread_local int8_t   pg[N] {};
 	const uint32_t       i = static_cast<uint32_t>((addr >> 8u) * 0x9E3779B1u) % N;
 	if (seen[i] != addr || addr == 0) {
 		uint64_t h  = 0;
@@ -722,12 +729,18 @@ inline std::atomic<uint64_t> g_copias {0};
 			for (const auto& k: ShadowVsQuat)
 				if (nuevos && h == k.fnv && dw == k.dw) r = 3;
 		}
+		pg[i] = -1;
+		if (r == 0 && RnVs2::On()) {
+			const int p = RnVs2::ProgDe(h, dw);
+			if (p >= 0) r = 4, pg[i] = static_cast<int8_t>(p);
+		}
 		seen[i] = addr, res[i] = static_cast<int8_t>(r), hs[i] = h, ds[i] = dw;
 	}
 	// (12-07j) histograma de diagnostico: 1 de cada 16 draws con peso 16 (era un atomico compartido por draw y por hilo)
 	thread_local uint32_t muestra = 0;
 	if (res[i] >= 0 && (++muestra & 15u) == 0) NoteVs(hs[i], ds[i], addr, 16);
 	if (hash != nullptr) *hash = hs[i];
+	if (prog != nullptr) *prog = pg[i];
 	return res[i];
 }
 
@@ -809,6 +822,7 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet);
 void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros, const uint32_t* tras_raro);
 void OnAbort(uint32_t cap);
 [[nodiscard]] bool Prepara(uint32_t cap);
+[[nodiscard]] bool Vs2Quiere(uint32_t cap); // (sombras16: la instancia `cap` lleva VS2 -control del VS2 o VS2 validado-)
 } // namespace RnSombras
 namespace RenderNativo {
 
@@ -986,8 +1000,82 @@ inline std::atomic<uint64_t> g_frag[8] {};       // (F2c) draws COMPLETOS con PS
 // USER_DATA_GS_2, 2 args ilegibles, 3 instancias > 1, 4 descritos
 inline std::atomic<uint64_t> g_ind_why[5] {};
 
+// (sombras16) VS2: lo que el draw lee, para el hilo del juego (RnSombras::OnDraw lo copia en seguida, en este hilo).
+inline thread_local RnVs2::Desc t_vs2;
+inline std::atomic<uint64_t> g_vs2_motivo[RnVs2::MotivosN] {}; // (diagnostico: VS2 no descritos por motivo)
+inline std::atomic<uint64_t> g_vs2_ps[3] {};                    // (VS2 con PS nulo / con recorte alfa / PS que no se puede con VS2)
+// El resto de Describe para un VS2 (RnVs2::Describir con la tabla del programa). Solo con el PS nulo, con el fundido por
+// objeto APAGADO (el encendido ya salio arriba como DPsFundido) o con un PS de SOLO recorte alfa si el VS exporta la UV.
+[[nodiscard]] inline Desc DescribeVs2(const Cap& c, const uint32_t* packet, bool ind, const uint32_t* args, uint64_t list, const uint64_t* l, uint64_t cam,
+                                      uint32_t cam_bytes, uint32_t prog, PsClase ps_clase, const uint64_t* ps_l, VsLay vs_lay, Rec& r) {
+	const Shadow& s = c.s;
+	r.vs2         = prog + 1u;
+	// (sin leer nada si esta instancia no va a llevar VS2: VS2 vetado en la cascada, o sin validar y no es de control)
+	if (!RnSombras::Vs2Quiere(static_cast<uint32_t>(&c - g_caps))) {
+		r.vs2_motivo = 0xffu;
+		return DVs2;
+	}
+	// (el fundido por objeto con su interruptor a 0 no descarta: va como PS nulo; los que ademas recortan alfa siempre
+	// -b8807462, 66c88302, df28393c- necesitan la UV con el mundo - camara: no van con un VS2)
+	if (!(ps_clase == PsNulo || EsAlfaSolo(ps_clase) || (EsFundidoObjeto(ps_clase) && !EsAlfaObjeto(ps_clase)))) {
+		g_vs2_ps[2].fetch_add(1, std::memory_order_relaxed);
+		return DPsFundido;
+	}
+	if (cam == 0) return DSinCamara;
+	uint32_t s10  = 0;
+	r.s10_asumido = 1;
+	if (ind) {
+		s10 = args[4], r.s10_asumido = 0;
+	} else if (s.HasSh(P::SPI_SHADER_USER_DATA_GS_0 + 2u)) {
+		s10 = s.sh[P::SPI_SHADER_USER_DATA_GS_0 + 2u], r.s10_asumido = 0;
+	}
+	if (EsAlfaSolo(ps_clase)) {
+		if (vs_lay != LayUv) {
+			g_vs2_ps[2].fetch_add(1, std::memory_order_relaxed);
+			return DPsFundido;
+		}
+		const PsOffs po     = OffsDePs(ps_clase);
+		float        umbral = 0.0f;
+		if (!Lee(ps_l[3] + po.tex, r.ta, sizeof(r.ta)) || !Lee(ps_l[3] + po.umbral, &umbral, 4) || !Lee(ps_l[5] + 0x170, r.sa, sizeof(r.sa)))
+			return DPsSinDatos;
+		r.frag |= 4u;
+		if (ps_clase == PsAlfaSolo40Gt) r.frag |= 8u; // (ead6f248: v_cmp_gt, estricto)
+		r.fp[9] = umbral;
+	}
+	uint32_t motivo = 0;
+	if (!RnVs2::Describir(prog, [](uint64_t a, void* o, uint64_t n) { return Lee(a, o, n); }, list, cam, cam_bytes, s10, t_vs2, motivo)) {
+		r.vs2_motivo = motivo;
+		g_vs2_motivo[motivo < RnVs2::MotivosN ? motivo : 0].fetch_add(1, std::memory_order_relaxed);
+		return DVs2;
+	}
+	if (r.frag != 0) { // (el ruido del PS -T# camara+0xa00, del destino como en el camino de siempre- y su S#)
+		if (!Lee(ps_l[1] + 0xa00, r.tn, sizeof(r.tn)) || !Lee(ps_l[5] + 0xb0, r.sn, sizeof(r.sn))) return DPsSinDatos;
+		uint32_t bits = r.frag;
+		std::memcpy(&r.fp[10], &bits, 4);
+		g_frag[r.frag & 7u].fetch_add(1, std::memory_order_relaxed);
+	}
+	g_vs2_ps[r.frag != 0 ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+	r.vs        = 2;
+	r.vs2       = prog + 1u;
+	r.vbase     = 0, r.vstride = 0, r.vrecords = 0, r.vword3 = 0;
+	r.uvbase    = 0, r.uvstride = 0, r.uvrecords = 0, r.uvword3 = 0;
+	r.obj_addr  = 0, r.t3_addr = 0;
+	std::memset(r.obj, 0, sizeof(r.obj));
+	std::memset(r.t3, 0, sizeof(r.t3));
+	r.index32   = s.index32 > 0 ? 1u : 0u;
+	r.istart    = ind ? args[2] : packet[2]; // (AgcDcbDrawIndexOffset: [1] tamano max, [2] inicio, [3] cuenta)
+	r.icount    = ind ? args[0] : packet[3];
+	r.isize     = s.isize_set ? s.isize : 0u;
+	r.ibase     = s.idx;
+	r.cam_src   = cam;
+	r.cam_dst   = l[1];
+	if (ind) g_ind_why[4].fetch_add(1, std::memory_order_relaxed);
+	return DOk;
+}
+
 [[nodiscard]] inline Desc Describe(const Cap& c, const uint32_t* packet, uint32_t len, Rec& r) {
 	const Shadow& s = c.s;
+	r.vs2 = 0, r.vs2_motivo = 0; // (sombras16)
 	const uint32_t op = (packet[0] >> 8u) & 0xffu;
 	// (12-08 sombras-ind) Log 20261208-053425-995 [sombras-xpr-args], 768 muestras de las cascadas 0-3: instancias > 1 en 0,
 	// IB siempre el original (escrito por la CPU, dentro de INDEX_BUFFER_SIZE), s10 = 0 en la DCB y la fila = primera
@@ -1008,12 +1096,14 @@ inline std::atomic<uint64_t> g_ind_why[5] {};
 	r.ind = ind ? 1u : 0u;
 	if (!s.HasSh(P::SPI_SHADER_PGM_LO_ES) || !s.HasSh(P::SPI_SHADER_PGM_HI_ES)) return DVsOtro;
 	uint64_t  vs_hash = 0;
-	const int vs = IsShadowVs(Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_ES], s.sh[P::SPI_SHADER_PGM_HI_ES]), &vs_hash);
+	int       vs2_prog = -1;
+	const int vs = IsShadowVs(Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_ES], s.sh[P::SPI_SHADER_PGM_HI_ES]), &vs_hash, &vs2_prog);
 	if (vs < 0) return DVsIlegible;
 	if (vs == 0) return DVsOtro;
 	// (F2c) Los VS instanciados que exportan param0 (mundo - camara y UV: gpu_rn_sombras_uv.vert); 9c5f1fe2 no exporta nada.
 	// (12-08f) y que export lleva cada VS: el PS solo se hace en nativo si lee lo que su VS exporta (layout de LayDeVs).
-	const VsLay vs_lay = vs >= 2 ? LayDeVs(vs_hash) : LayNada;
+	// (sombras16) VS2: los que exportan param0 = la UV a 16 bits (62823ff6 / 7e272ed2) = LayUv; fd43f583 nada.
+	const VsLay vs_lay = vs == 4 ? (RnVs2::kProgs[vs2_prog].uv != 0 ? LayUv : LayNada) : vs >= 2 ? LayDeVs(vs_hash) : LayNada;
 	PsClase ps_clase = PsNulo;
 	if (s.HasSh(P::SPI_SHADER_PGM_LO_PS) && s.HasSh(P::SPI_SHADER_PGM_HI_PS)) {
 		const uint64_t ps = Shadow::Addr(s.sh[P::SPI_SHADER_PGM_LO_PS], s.sh[P::SPI_SHADER_PGM_HI_PS]);
@@ -1077,6 +1167,13 @@ inline std::atomic<uint64_t> g_ind_why[5] {};
 	uint64_t       l[4];
 	if (!Lee(list, l, sizeof(l))) return TablaMal(TwLista);
 	for (auto& x: l) x &= 0xffffffffffffull;
+	if (vs == 4) { // (sombras16: VS2, con su tabla; la camara como abajo)
+		uint64_t cam2 = 0;
+		uint32_t cam2_bytes = 0;
+		for (uint32_t k = 0; k < Shadow::Copies && k < s.ncopies; ++k)
+			if (s.copy_dst[k] == l[1] && s.copy_bytes[k] >= 0x720u) cam2 = s.copy_src[k], cam2_bytes = s.copy_bytes[k];
+		return DescribeVs2(c, packet, ind, args, list, l, cam2, cam2_bytes, static_cast<uint32_t>(vs2_prog), ps_clase, ps_l, vs_lay, r);
+	}
 	uint32_t v[4], o[4];
 	// (12-08f) el VS por cuaternion (bdce6da3) lee su V# de instancias en lista[2]+0x30
 	if (!Lee(l[0] + 0x10, v, sizeof(v)) || !Lee(l[2] + (vs == 3 ? 0x30u : 0x10u), o, sizeof(o))) return TablaMal(TwVs);
@@ -1363,6 +1460,7 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 	}
 	// (12-08c, log 20261208-062049-166: 1,8 M indirectos descritos y 0 sustituidos) Solo se describe lo que rn-sombras va
 	// a usar: captura de sombras con su instancia preparandose (no apagada, antes del corte).
+	r.vs2 = 0, r.vs2_motivo = 0; // (sombras16: el registro se reutiliza; sin Describe no es VS2)
 	if (c.pass < MaxPasses && g_pass_shadow[c.pass] && c.sombras && RnSombras::Prepara(static_cast<uint32_t>(&c - g_caps))) {
 		const uint64_t td = __rdtsc();
 		r.desc            = Describe(c, packet, len, r);

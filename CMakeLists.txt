@@ -993,7 +993,12 @@ set(gpu_blit_shader_sources
 	"${gpu_tiler_shader_dir}/gpu_rn_sombras.vert"
 	"${gpu_tiler_shader_dir}/gpu_rn_sombras_uv.vert"
 	"${gpu_tiler_shader_dir}/gpu_rn_sombras_ps.frag"
+	# (sombras16) VS2: los VS complejos de las sombras traducidos (tools/rn/vs2/gen.py); incluyen rn_vs2_*.glsl
+	"${gpu_tiler_shader_dir}/gpu_rn_vs2_62823ff6.vert"
+	"${gpu_tiler_shader_dir}/gpu_rn_vs2_7e272ed2.vert"
+	"${gpu_tiler_shader_dir}/gpu_rn_vs2_fd43f583.vert"
 )
+file(GLOB gpu_blit_shader_includes CONFIGURE_DEPENDS "${gpu_tiler_shader_dir}/rn_vs2_*.glsl")
 foreach(shader_source IN LISTS gpu_blit_shader_sources)
 	get_filename_component(shader_name "${shader_source}" NAME_WE)
 	set(shader_spv "${gpu_blit_generated_dir}/${shader_name}.spv")
@@ -1006,7 +1011,7 @@ foreach(shader_source IN LISTS gpu_blit_shader_sources)
 		        "-I${gpu_tiler_shader_dir}" -o "${shader_spv}" "${shader_source}"
 		COMMAND ${CMAKE_COMMAND} -DINPUT=${shader_spv} -DOUTPUT=${shader_header}
 		        -DSYMBOL=${shader_symbol} -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
-		DEPENDS "${shader_source}"
+		DEPENDS "${shader_source}" ${gpu_blit_shader_includes}
 		VERBATIM
 	)
 	list(APPEND gpu_blit_shader_headers "${shader_header}")
