@@ -132,6 +132,7 @@ public:
 	// A DRAW_INDEX_AUTO of a triangle list or strip as a table draw: the packet's dwords, or 0.
 	[[nodiscard]] uint32_t TryNativeAutoDraw(std::span<const uint32_t> packet);
 	[[nodiscard]] uint32_t TryNativeIndirectDraw(std::span<const uint32_t> packet); // (indirect-tabla, KYTY_INDIRECT_TABLA)
+	void CensoDcb0Draw(); // (censo-dcb0, KYTY_CENSO_DCB0=1: the draw's scope in DCB#0 a150fa)
 	// A DRAW_INDEX_INDIRECT_MULTI of a count it holds, as that many DRAW_INDEX_INDIRECT: the packet's dwords, or 0.
 	[[nodiscard]] uint32_t TryNativeMultiDraw(std::span<const uint32_t> packet);
 	uint32_t TryDrawIndirectRun(std::span<const uint32_t> packets);

@@ -81,6 +81,7 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h" // (sombras-xpr-args: Buffer::Handle)
 #include "render1.h" // (render1 F0+F1)
 #include "local/normal-why.h" // (vg1)
+#include "local/decal-tabla.h" // (decal-tabla)
 #include "local/techo-escena.h" // (techo-escena, KYTY_TECHO_ESCENA: solo prueba)
 #include "local/tej.h" // (tej, KYTY_TEJ F1 sombra: solo mide)
 #include "local/postnativo.h" // (postnativo, KYTY_POSTNATIVO: contador del tramo del postproceso)
@@ -1232,6 +1233,7 @@ struct EtiqLoteLabel {
 };
 static thread_local EtiqLoteLabel t_etiq_last;
 static thread_local EtiqLoteLabel t_etiq_known;
+static thread_local bool          t_etiq_propia = false; // (etiq-propia: this WRITE_DATA is the engine's own barrier)
 
 static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
 	MedirLotes::Break(); // (medir-lotes, KYTY_MEDIR_LOTES: corta el lote de draws; una carga si apagado)
@@ -1246,8 +1248,11 @@ static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
 			t_etiq_last = {.at = reinterpret_cast<uint64_t>(dst), .value = 0, .size = size};
 			std::memcpy(&t_etiq_last.value, src, size);
 			EtiqLote::Nota(EtiqLote::Aplazadas);
+			if (t_etiq_propia) EtiqPropia::g_aplazadas.fetch_add(1, std::memory_order_relaxed);
+			t_etiq_propia = false;
 			return;
 		}
+		t_etiq_propia = false;
 		EtiqLote::Nota(r == PageManager::LabelDefer::NothingPending ? EtiqLote::SinNada
 		               : r == PageManager::LabelDefer::Overlap      ? EtiqLote::RechSolape
 		                                                            : EtiqLote::RechOff);
@@ -1466,8 +1471,45 @@ static void Flip(CommandScheduler& scheduler, bool state_only) {
 // store goes to the protection worker, behind the no-access ranges (WriteGuestMemory, t_etiq_write). The conditions of
 // DeferLabelWrite (no speculation, record, recorder, KYTY_PAR_QUEUES; the GPU thread) and no native memory, no C5 label
 // pending there.
+static bool EtiqLoteWait(const uint32_t* packet, uint32_t remaining_dw, uint32_t opcode);
+// (etiq-propia, local/etiq-lote.h EtiqPropia) The engine's own GPU barrier (0x912a00): the label of this WRITE_DATA lies in
+// the DCB's own memory (within 4 MB of the packet) and the next packet (NOPs passed over) is a WAIT_REG_MEM on it that its
+// value satisfies. Nothing but that wait reads it.
+static bool EtiqPropiaPattern(const uint32_t* packet, uint32_t remaining_dw, uint32_t count, uint64_t dst, uint32_t size) {
+	const auto here = reinterpret_cast<uint64_t>(packet);
+	if ((dst > here ? dst - here : here - dst) >= (4ull << 20u)) return false;
+	uint32_t at = count + 2;
+	for (int hops = 0; hops < 8 && at < remaining_dw; ++hops) {
+		const uint32_t header = packet[at];
+		if ((header >> 30u) == 2u) { // (type-2 filler)
+			++at;
+			continue;
+		}
+		if ((header >> 30u) != 3u) return false;
+		const uint32_t op  = (header >> 8u) & 0xffu;
+		const uint32_t len = KYTY_PM4_LEN(header);
+		if (op == Pm4::IT_NOP) {
+			at += len;
+			continue;
+		}
+		if (op != Pm4::IT_WAIT_REG_MEM && op != Pm4::IT_WAIT_REG_MEM_64) return false;
+		// EtiqLoteWait's test on this label's value (t_etiq_last as the handler would set it; restored).
+		const auto saved_last  = t_etiq_last;
+		const auto saved_known = t_etiq_known;
+		t_etiq_last            = {.at = dst, .value = 0, .size = size};
+		std::memcpy(&t_etiq_last.value, &packet[4], size);
+		const bool ok = EtiqLoteWait(packet + at, remaining_dw - at, op);
+		t_etiq_last   = saved_last;
+		t_etiq_known  = saved_known;
+		return ok;
+	}
+	return false;
+}
+
 static bool EtiqLoteWriteData(const uint32_t* packet, uint32_t remaining_dw, bool state_only, bool speculating) {
-	if (!EtiqLote::On()) return false;
+	t_etiq_propia = false;
+	const bool lote = EtiqLote::On();
+	if (!lote && !EtiqPropia::On()) return false;
 	const uint32_t count = (packet[0] >> 16u) & 0x3fffu;
 	if (count < 3 || count > 4 || remaining_dw < count + 2) return false;
 	const uint32_t control = packet[1];
@@ -1477,6 +1519,18 @@ static bool EtiqLoteWriteData(const uint32_t* packet, uint32_t remaining_dw, boo
 	const uint64_t dst  = packet[2] | (static_cast<uint64_t>(packet[3]) << 32u);
 	const uint32_t size = one ? 4u : (count - 2) * 4u;
 	if (dst < 0x10000 || (dst & 3u) != 0) return false;
+	if (!lote) {
+		// (etiq-propia) Only the engine's own barrier; any other label flushes as before. (A 1-word write of several
+		// words, `one`, is not this pattern.)
+		if (one || size > 8 || !EtiqPropiaPattern(packet, remaining_dw, count, dst, size)) {
+			EtiqPropia::g_otras.fetch_add(1, std::memory_order_relaxed);
+			EtiqPropia::Line();
+			return false;
+		}
+		EtiqPropia::g_patron.fetch_add(1, std::memory_order_relaxed);
+		EtiqPropia::Line();
+		t_etiq_propia = true;
+	}
 	// (etiq-otros, 12-03) The refusals by motive ([etiq-lote] line). Log 20261203-023426-691: every label of side B was
 	// refused here by the native memory test alone (otros == etiquetas WRITE_DATA, 2 434 345): KYTY_NATIVE_MEMORY=1 is on by
 	// default, but in KYTY_WRITE_WATCH_MODE=protect (KYTY_RAIZ, the user's default) the write watchers protect read-only
@@ -1496,6 +1550,7 @@ static bool EtiqLoteWriteData(const uint32_t* packet, uint32_t remaining_dw, boo
 		motivo = EtiqLote::RechC5;
 	if (motivo != EtiqLote::Cuentas) {
 		EtiqLote::Nota(motivo);
+		t_etiq_propia = false;
 		return false;
 	}
 	return true;
@@ -3309,6 +3364,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		pm4_clock.Class(Pm4ClassOf(opcode));
 		pm4_clock.Key(packet_header); // (otros1)
 		CensoPm4::Packet(CensoPm4::KeyOf(packet_header)); // (w18)
+		if (CensoPm4::t_site == static_cast<int>(CensoPm4::Dcb0::Site) && Pm4ClassOf(opcode) == LiveCensus::Pm4Draw &&
+		    CensoPm4::Dcb0::On()) [[unlikely]] // (censo-dcb0, KYTY_CENSO_DCB0=1)
+			CensoDcb0Draw();
 		G1::WalkDecoded(Pm4ClassOf(opcode) == LiveCensus::Pm4Draw); // (g1 NP1, KYTY_G1_PROBE: one relaxed load when off)
 		// (rn-envio, KYTY_RN_ENVIO HIBRIDO; native/rn/rn-envio.h) Un tramo de este DCB que un pase nativo grabo entero en
 		// su hilo (AsociarTramo): su lista se ejecuta aqui, en su sitio, y el tramo se salta. Parada en un WAIT_REG_MEM no
@@ -3596,6 +3654,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 					pm4_clock.Class(Pm4ClassOf(op));
 					pm4_clock.Key(header); // (otros1)
 					CensoPm4::Packet(CensoPm4::KeyOf(header)); // (w18)
+					if (CensoPm4::t_site == static_cast<int>(CensoPm4::Dcb0::Site) && Pm4ClassOf(op) == LiveCensus::Pm4Draw &&
+					    CensoPm4::Dcb0::On()) [[unlikely]] // (censo-dcb0)
+						CensoDcb0Draw();
 				}
 				// (regs-rapido) An indirect block after the run's first packet: the preamble first, as the walk runs it
 				// before every such packet (never postponed for one: not a lane opcode for otros2 either).
@@ -3958,7 +4019,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		// (etiq-lote, KYTY_ETIQ_LOTE; local/etiq-lote.h) A label's WRITE_DATA and the WAIT_REG_MEM on it pass over the sync
 		// flush: the label goes to the protection worker behind the ranges (the guest sees it only after them).
 		bool etiq_skip = false;
-		if (!KeepsDeferredProtection(opcode) && EtiqLote::Modo() != 0) [[unlikely]] {
+		if (!KeepsDeferredProtection(opcode) && (EtiqLote::Modo() != 0 || EtiqPropia::On())) [[unlikely]] {
 			t_etiq_known = {};
 			t_etiq_write = false; // (a WRITE_DATA's whose handler did not store: nothing was written, nothing deferred)
 			if (opcode == Pm4::IT_WRITE_DATA) {
@@ -4533,8 +4594,15 @@ static bool DecalLikeDraw(const HW::Context& ctx) {
 }
 
 // The normal path takes the draw (KYTY_DECAL_SAFE): counted, the first ones and then every power of two printed.
-static bool DecalTakesNormalPath(const HW::Context& ctx) {
+// (decal-tabla, KYTY_DECAL_TABLA, on by default) A decal-like draw goes to the table only instead (`table_only` set:
+// the caller holds a DecalTabla::Scope; NativeXprTry evaluates its whole state and never uses a native record).
+static bool DecalTakesNormalPath(const HW::Context& ctx, bool* table_only = nullptr) {
+	if (table_only != nullptr) *table_only = false;
 	if (!DecalSafeOn() || !DecalLikeDraw(ctx)) return false;
+	if (table_only != nullptr && DecalTabla::On()) {
+		*table_only = true;
+		return false;
+	}
 	NormalWhy::t_why = NormalWhy::Decal; // (vg1)
 	static std::atomic<uint64_t> routed {0};
 	const uint64_t               n = routed.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -4560,6 +4628,12 @@ void CommandProcessor::ParpadeoNoteDraws(std::span<const uint64_t> args, uint64_
 	                  static_cast<Parpadeo::Path>(path));
 }
 
+// (censo-dcb0, local/censo-pm4.h Dcb0) The scope of a draw of DCB#0 a150fa: color target 0, depth, VS / PS.
+void CommandProcessor::CensoDcb0Draw() {
+	CensoPm4::Dcb0::Draw(m_ctx.GetRenderTarget(0).base.addr, m_ctx.GetDepthRenderTarget().z_write_base_addr,
+	                     m_sh_ctx.GetVs().es_regs.data_addr, m_sh_ctx.GetPs().ps_regs.data_addr);
+}
+
 uint32_t CommandProcessor::TryNativeXprDraws(std::span<const uint32_t> packets, bool clean) {
 	LiveCensus::Scope census(LiveCensus::NativeXpr, 0);
 	TrustedDepth::ClassClock class_clock(0); // (trust1, KYTY_RENDER_STATS: us per call by class)
@@ -4577,11 +4651,18 @@ uint32_t CommandProcessor::TryNativeXprDraws(std::span<const uint32_t> packets, 
 		if (Gancho2::Mode() != 0) Gancho2::Note(Gancho2::RExitEarly);
 		return 0;
 	}
-	if (DecalTakesNormalPath(m_ctx)) {
+	bool decal_table = false;
+	if (DecalTakesNormalPath(m_ctx, &decal_table)) {
 		Spec::Refuse("draw: decal");
 		executor.NativeXprForgetState();
 		if (Gancho2::Mode() != 0) Gancho2::Note(Gancho2::RExitEarly);
 		return 0;
+	}
+	// (decal-tabla) A decal: the table only, its state evaluated (not clean: no continued run), no gap runs.
+	const DecalTabla::Scope decal_scope(decal_table);
+	if (decal_table) {
+		clean = false;
+		executor.NativeXprForgetState();
 	}
 	if (packets.size() < 5 || (packets[4] & ~0x20u) != 2u || m_index_type_and_size > 1 ||
 	    !m_index_base_addr || !m_index_buffer_size || !m_draw_indirect_args_base_addr ||
@@ -4620,7 +4701,7 @@ uint32_t CommandProcessor::TryNativeXprDraws(std::span<const uint32_t> packets, 
 		else if (m_stop_at != nullptr) off = G2::ROffStop;
 		else if (XprCapture::Enabled()) off = G2::ROffCapture;
 		if (off != G2::Reasons) Gancho2::Note(off);
-		gap_runs = off == G2::Reasons;
+		gap_runs = off == G2::Reasons && !decal_table;
 	}
 	const auto same_draw = [&](const uint32_t* next) {
 		return next[0] == 0xc0032500u && next[2] == packets[2] && next[3] == packets[3] && next[4] == packets[4];
@@ -4859,7 +4940,9 @@ uint32_t CommandProcessor::TryNativeMultiDraw(std::span<const uint32_t> packet) 
 	    m_index_type_and_size > 1 || !m_index_base_addr || !m_index_buffer_size || !m_draw_indirect_args_base_addr ||
 	    m_ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList)
 		return skip();
-	if (DecalTakesNormalPath(m_ctx)) return Spec::Refuse("draw: decal"), skip();
+	bool decal_table = false;
+	if (DecalTakesNormalPath(m_ctx, &decal_table)) return Spec::Refuse("draw: decal"), skip();
+	const DecalTabla::Scope decal_scope(decal_table); // (decal-tabla: the table only, no continued run)
 	const uint32_t                  count = packet[5];
 	std::array<uint64_t, max_draws> commands; // the first `count` are written, only they are read
 	for (uint32_t i = 0; i < count; ++i)
@@ -4869,11 +4952,11 @@ uint32_t CommandProcessor::TryNativeMultiDraw(std::span<const uint32_t> packet) 
 	const auto     index_type = m_index_type_and_size == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
 	if (Parpadeo::On() && Spec::Current() == nullptr) // (parpadeo2)
 		ParpadeoNoteDraws({commands.data(), count}, uint64_t {m_index_buffer_size} * element, Parpadeo::PathMulti);
-	if (DrawStateObserver::g_shadow.last_clean &&
+	if (!decal_table && DrawStateObserver::g_shadow.last_clean &&
 	    executor.TableContinue(CurrentBuffer(), {commands.data(), count}, m_index_base_addr,
 	                           uint64_t {m_index_buffer_size} * element, index_type, nullptr))
 		return 10;
-	if (!executor.NativeXprTry(CurrentBuffer(), DrawStateObserver::g_shadow.last_clean, {commands.data(), count},
+	if (!executor.NativeXprTry(CurrentBuffer(), DrawStateObserver::g_shadow.last_clean && !decal_table, {commands.data(), count},
 	                           m_index_base_addr, uint64_t {m_index_buffer_size} * element, index_type))
 		return 0;
 	return 10;
@@ -4898,7 +4981,9 @@ uint32_t CommandProcessor::TryNativeDirectDraw(std::span<const uint32_t> packet)
 	if ((FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed)) || XprCapture::Enabled() || m_index_type_and_size > 1 ||
 	    m_ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList)
 		return skip();
-	if (DecalTakesNormalPath(m_ctx)) return Spec::Refuse("draw: decal"), skip();
+	bool decal_table = false;
+	if (DecalTakesNormalPath(m_ctx, &decal_table)) return Spec::Refuse("draw: decal"), skip();
+	const DecalTabla::Scope decal_scope(decal_table); // (decal-tabla: the table only, no continued run)
 	// What CpOpDrawIndex / CpOpDrawIndexOffset accept (anything else takes them).
 	const uint64_t element = m_index_type_and_size == 0 ? 2 : 4;
 	uint64_t       index_address = 0;
@@ -4921,10 +5006,10 @@ uint32_t CommandProcessor::TryNativeDirectDraw(std::span<const uint32_t> packet)
 	CheckBuffer();
 	const RenderExecutor::NativeXprDirectDraw draw {index_address, index_count, m_num_instances};
 	const auto index_type = m_index_type_and_size == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
-	if (DrawStateObserver::g_shadow.last_clean &&
+	if (!decal_table && DrawStateObserver::g_shadow.last_clean &&
 	    executor.TableContinue(CurrentBuffer(), {}, index_address, uint64_t {index_count} * element, index_type, &draw))
 		return size;
-	if (!executor.NativeXprTry(CurrentBuffer(), DrawStateObserver::g_shadow.last_clean, {}, index_address,
+	if (!executor.NativeXprTry(CurrentBuffer(), DrawStateObserver::g_shadow.last_clean && !decal_table, {}, index_address,
 	                           uint64_t {index_count} * element,
 	                           m_index_type_and_size == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32, &draw))
 		return 0;
@@ -4946,10 +5031,12 @@ uint32_t CommandProcessor::TryNativeAutoDraw(std::span<const uint32_t> packet) {
 	    (FrameCapture::Active() || SkipShader::g_any.load(std::memory_order_relaxed)) || XprCapture::Enabled() ||
 	    (primitive != PrimitiveType::kTriList && primitive != PrimitiveType::kTriStrip))
 		return 0;
-	if (DecalTakesNormalPath(m_ctx)) {
+	bool decal_table = false;
+	if (DecalTakesNormalPath(m_ctx, &decal_table)) {
 		m_renderer.GetRenderExecutor().NativeXprForgetState();
 		return 0;
 	}
+	const DecalTabla::Scope decal_scope(decal_table); // (decal-tabla: the table only; clean is false here already)
 	CheckBuffer();
 	// KYTY_RENDER_ASPECT: the HUD at its sides of the screen, unstretched (hud-anchor.h); a draw over several of its
 	// areas goes the normal way, drawn once for each.
@@ -4998,10 +5085,12 @@ uint32_t CommandProcessor::TryNativeIndirectDraw(std::span<const uint32_t> packe
 	    resources.GetTextureCache().IsRegionGpuModified(args, sizeof(DrawIndirectArgs)))
 		return 0;
 	IndirectTabla::t_why = IndirectTabla::RDecal;
-	if (DecalTakesNormalPath(m_ctx)) {
+	bool decal_table = false;
+	if (DecalTakesNormalPath(m_ctx, &decal_table)) {
 		m_renderer.GetRenderExecutor().NativeXprForgetState();
 		return 0;
 	}
+	const DecalTabla::Scope decal_scope(decal_table); // (decal-tabla: the table only; clean is false here already)
 	CheckBuffer();
 	// KYTY_RENDER_ASPECT: como DrawIndexAuto con los argumentos en la GPU (cuenta 1); varias areas van por el normal.
 	const auto hud = HudAnchor::Split(HudAnchor::Classify(m_ctx, m_sh_ctx.GetVs(), m_ucfg.GetIndexOffset(), 1));

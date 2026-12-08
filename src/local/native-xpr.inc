@@ -3697,6 +3697,12 @@ bool RenderExecutor::NativeXprTry(CommandBuffer& buffer, bool clean, std::span<c
 	if (Role() == 0) lock.emplace(m_context.GetMutex());
 	NativeXprCollect();
 
+	// (decal-tabla) A decal draw: its state key from the whole context and configuration (not the cache by change bits).
+	if (DecalTabla::t_only_table) {
+		clean = false;
+		cache.state_key_valid = false;
+		DrawStateObserver::g_shadow.key_changes |= 7u;
+	}
 	if (!clean || !cache.state_key_valid) {
 		cache.state_key       = NativeXprStateKey(buffer);
 		cache.state_key_valid = true;
@@ -3705,10 +3711,16 @@ bool RenderExecutor::NativeXprTry(CommandBuffer& buffer, bool clean, std::span<c
 	Tiron1::t_no_native_store = false; // (tiron1: TableTry sets it for a pair waiting for its store)
 	if (kyty_local_table_xpr_mode.load(std::memory_order_relaxed) != 0) {
 		const auto table = TableTry(buffer, commands, index_base, index_bytes, index_type, direct);
-		if (table == TableResult::Drawn) return true;
+		if (table == TableResult::Drawn) {
+			if (DecalTabla::t_only_table) DecalTabla::Note(true);
+			return true;
+		}
+		if (DecalTabla::t_only_table) DecalTabla::Note(false);
 		if (table == TableResult::Store) return LiveCounters::Add(LiveCounters::TableStores), false;
 		if (table == TableResult::Deferred) return false;
 	}
+	// (decal-tabla) Never a native record for a decal draw (keyed by n-th use, patching data words only): normal path.
+	if (DecalTabla::t_only_table) return false;
 	// A speculative translation draws only the table way (speculation-state.h), as does a draw of vertices.
 	if (Spec::Current() != nullptr) return Spec::Refuse("native record"), false;
 	if (!indexed) return false;

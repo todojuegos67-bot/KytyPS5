@@ -81,10 +81,99 @@ inline thread_local int      t_site = -1;
 inline thread_local uint32_t t_key  = KSlice;
 inline thread_local uint64_t t_last = 0;
 
+// ---- (censo-dcb0) KYTY_CENSO_DCB0=1 (apagado por defecto; con KYTY_CENSO_PM4=1 y KYTY_CENSO_DCB=1). Solo mide.
+// DCB#0 de 0xa150fa (bloque 3: AllViewsRender 0xa15b50 y sus hijos, R::Hud) no lleva marcadores del juego (el retail no
+// emite PUSH_MARKER), asi que cada draw se atribuye a su AMBITO = objetivo de color 0 + profundidad + par de shaders
+// (VS/PS) en el momento del draw: un cambio de objetivo es un pase (agua, colision, skinning, forward#3...). Linea
+// [censo-dcb0] cada 300 fotogramas: los 20 ambitos que mas cuestan (draws/f, us/f, us/draw, orden de su primer draw en
+// el fotograma) y el numero de pases (cambios de objetivo) por fotograma. Cuenta el tramo del paquete del draw entero
+// (lo mismo que [censo-pm4] por opcode). Apagado: una comparacion por draw del bloque 3.
+namespace Dcb0 {
+[[nodiscard]] inline bool On() {
+	static const bool on = [] {
+		const char* t = std::getenv("KYTY_CENSO_DCB0");
+		const bool  o = t != nullptr && t[0] == '1';
+		if (o) {
+			std::printf("[censo-dcb0] KYTY_CENSO_DCB0=1: draws de DCB#0 a150fa por ambito (objetivo + profundidad + VS/PS); "
+			            "necesita KYTY_CENSO_PM4=1 y KYTY_CENSO_DCB=1\n");
+			std::fflush(stdout);
+		}
+		return o;
+	}();
+	return on;
+}
+constexpr uint32_t Site = 3, Slots = 512;
+struct Bucket {
+	uint64_t rt = 0, z = 0, vs = 0, ps = 0, n = 0, cyc = 0;
+	uint32_t first = 0; // orden del primer draw en el fotograma (minimo visto)
+	bool     used  = false;
+};
+inline Bucket                 g_b[Slots];
+inline uint32_t               g_lost = 0, g_order = 0, g_passes = 0;
+inline uint64_t               g_last_rt = ~0ull, g_last_z = ~0ull;
+inline thread_local Bucket*   t_open = nullptr; // (el ambito del draw cuyo tramo esta abierto)
+// Un draw del bloque 3 empieza (su tramo lo abrio Packet): su ambito.
+inline void Draw(uint64_t rt, uint64_t z, uint64_t vs, uint64_t ps) {
+	if (rt != g_last_rt || z != g_last_z) {
+		++g_passes;
+		g_last_rt = rt;
+		g_last_z  = z;
+	}
+	const uint64_t h = (rt * 0x9E3779B97F4A7C15ull) ^ (z * 0xC2B2AE3D27D4EB4Full) ^ (vs * 0x165667B19E3779F9ull) ^ ps;
+	for (uint32_t i = 0; i < 16; ++i) {
+		auto& b = g_b[(h + i) & (Slots - 1)];
+		if (!b.used) b = {rt, z, vs, ps, 0, 0, g_order, true};
+		if (b.rt == rt && b.z == z && b.vs == vs && b.ps == ps) {
+			++b.n;
+			if (g_order < b.first) b.first = g_order;
+			++g_order;
+			t_open = &b;
+			return;
+		}
+	}
+	++g_lost;
+	t_open = nullptr;
+}
+inline void Frame() { g_order = 0, g_last_rt = ~0ull, g_last_z = ~0ull; }
+inline void Print(double f, double us_per_cycle) {
+	Bucket*  top[20] = {};
+	uint64_t total = 0, n = 0;
+	for (auto& b: g_b) {
+		if (!b.used) continue;
+		total += b.cyc;
+		n += b.n;
+		for (int k = 0; k < 20; ++k)
+			if (top[k] == nullptr || b.cyc > top[k]->cyc) {
+				for (int j = 19; j > k; --j) top[j] = top[j - 1];
+				top[k] = &b;
+				break;
+			}
+	}
+	std::printf("[censo-dcb0] DCB#0 a150fa: %.0f draws/f %.0f us/f, pases (cambios de objetivo) %.1f/f, ambitos perdidos %u |",
+	            static_cast<double>(n) / f, static_cast<double>(total) * us_per_cycle / f, static_cast<double>(g_passes) / f,
+	            g_lost);
+	for (int k = 0; k < 20 && top[k] != nullptr; ++k) {
+		const auto& b  = *top[k];
+		const double us = static_cast<double>(b.cyc) * us_per_cycle;
+		std::printf(" #%u RT 0x%llx Z 0x%llx VS 0x%llx PS 0x%llx: %.1f/f %.0f us/f (%.2f us/u) |", b.first,
+		            static_cast<unsigned long long>(b.rt), static_cast<unsigned long long>(b.z),
+		            static_cast<unsigned long long>(b.vs), static_cast<unsigned long long>(b.ps), static_cast<double>(b.n) / f,
+		            us / f, b.n != 0 ? us / static_cast<double>(b.n) : 0.0);
+	}
+	std::printf("\n");
+	for (auto& b: g_b) b = {};
+	g_lost = 0, g_passes = 0;
+}
+} // namespace Dcb0
+
 // Cierra el tramo abierto y abre `key`.
 inline void Mark(uint32_t key) {
 	if (t_site < 0) return;
 	const uint64_t now = __rdtsc();
+	if (Dcb0::t_open != nullptr) [[unlikely]] {
+		Dcb0::t_open->cyc += now - t_last;
+		Dcb0::t_open = nullptr;
+	}
 	g_cells[t_site][t_key].cyc.fetch_add(now - t_last, std::memory_order_relaxed);
 	t_last = now;
 	t_key  = key;
@@ -242,6 +331,7 @@ inline void PrintAll(const uint64_t* n, const uint64_t* c, double f, double us_p
 // Desde la frontera de frame (hilo GPU).
 inline void OnFrame() {
 	if (!On()) return;
+	if (Dcb0::On()) Dcb0::Frame(); // (censo-dcb0)
 	static uint32_t frames   = 0;
 	static uint64_t tsc0     = __rdtsc();
 	static auto     clock0   = std::chrono::steady_clock::now();
@@ -289,6 +379,7 @@ inline void OnFrame() {
 		}
 		std::printf("\n");
 	}
+	if (Dcb0::On()) Dcb0::Print(f, us_per_cycle); // (censo-dcb0)
 	if (Techo::On()) PrintAll(agg_n, agg_c, f, us_per_cycle);
 	std::fflush(stdout);
 	frames = 0;

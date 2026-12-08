@@ -28,6 +28,7 @@
 // Medida: linea "[etiq-lote]" cada 5 s (con el interruptor a 1 o en A/B): etiquetas aplazadas, esperas cumplidas sin
 // esperar, rechazos por motivo; y [convar-ab] RESUMEN da el veredicto (ms del render, p99, max).
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -134,3 +135,49 @@ inline void Informe() {
 }
 
 } // namespace EtiqLote
+
+// (etiq-propia, 12-08) KYTY_ETIQ_PROPIA (ENCENDIDO por defecto; =0 lo apaga): el mecanismo de etiq-lote SOLO para la
+// barrera propia de la GPU del motor, aunque KYTY_ETIQ_LOTE este apagado. Ghidra (eboot 01.007.000, vaddr = offset del
+// fichero - 0x4000): 0x912a00 saca la etiqueta del FINAL del trozo de la propia DCB (cb->fin -= 0x20, alineado a 8;
+// 0x912a32..0x912a3d), *etiqueta = 0 (0x912a82), WRITE_DATA 2 palabras valor 1 (0x1d18830(cb, 0, 0, 2, etiqueta, 1),
+// 0x912a9e) y, JUSTO DETRAS, WAIT_REG_MEM sobre ella (0x1d0b230(cb, 0, 5, 1, 0, etiqueta, 1, ~0, 0x190), 0x912ac5).
+// Nadie en la CPU del juego lee esa etiqueta (memoria de la DCB, solo la lee la espera de detras): que el hilo de
+// PROT-LOTE la escriba detras de sus protecciones no lo puede observar nadie; la espera se cumple con su valor.
+// Condiciones (todas): WRITE_DATA de 1-2 palabras; el siguiente paquete (saltando NOP) es un WAIT_REG_MEM sobre esa
+// misma direccion que el valor escrito cumple; la etiqueta esta a menos de 4 MB del propio paquete (memoria de la DCB);
+// y las de etiq-lote (sin especulacion, hilo de la GPU, sin solape con rangos pendientes / paginas vigiladas...). Si no,
+// como antes (vaciado sincrono). Linea [etiq-propia] cada 5 s.
+namespace EtiqPropia {
+inline bool On() {
+	static const bool on = [] {
+		const char* v  = std::getenv("KYTY_ETIQ_PROPIA");
+		const bool  is = v == nullptr || v[0] != '0';
+		std::printf("[etiq-propia] KYTY_ETIQ_PROPIA=%d: %s\n", is ? 1 : 0,
+		            is ? "la etiqueta de la barrera propia de la DCB (WRITE_DATA + WAIT_REG_MEM sobre ella, 0x912a00) va al "
+		                 "hilo de PROT-LOTE; el render no espera ahi"
+		               : "apagado (vaciado sincrono en cada WRITE_DATA, como antes)");
+		std::fflush(stdout);
+		return is;
+	}();
+	return on;
+}
+inline std::atomic<uint64_t> g_patron {0}, g_aplazadas {0}, g_otras {0};
+inline void Line() {
+	static std::atomic<int64_t> last {0};
+	const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch()).count();
+	int64_t prev = last.load(std::memory_order_relaxed);
+	if (prev == 0) {
+		last.compare_exchange_strong(prev, now);
+		return;
+	}
+	if (now - prev < 5000 || !last.compare_exchange_strong(prev, now)) return;
+	const double sec = static_cast<double>(now - prev) / 1000.0;
+	std::printf("[etiq-propia] 5 s: WRITE_DATA con su espera detras %.0f/s, aplazadas al hilo aparte (sin espera del render) "
+	            "%.0f/s; otras etiquetas (vaciado como antes) %.0f/s\n",
+	            static_cast<double>(g_patron.exchange(0)) / sec, static_cast<double>(g_aplazadas.exchange(0)) / sec,
+	            static_cast<double>(g_otras.exchange(0)) / sec);
+	std::fflush(stdout);
+}
+} // namespace EtiqPropia
+
