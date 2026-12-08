@@ -183,6 +183,14 @@ inline thread_local bool     t_verif_calc = false; // (paso 3n) calculo de un DC
 inline thread_local bool     t_tibio = false, t_frontera = false;
 inline thread_local bool     t_no_unico = false; // (paso 3v) algun estado leido no es de la fuente unica (LOD escrito por la CPU)
 inline thread_local bool     t_reciente = false; // (paso 3u) estado joven o con un cambio de LOD reciente: la GPU puede ir por detras // (hilo aparte: el estado del LOD leido estaba tibio / en frontera)
+// (cull13) Pista para TomarEstado (ver alli).
+inline thread_local int      t_pista_mapa = 0; // 0 sin pista, 1 registro, 2 par, 3 no es estado
+inline thread_local uint32_t t_pista_off  = 0;
+inline std::atomic<uint64_t> g_pista_falla {0};
+struct Pista {
+	Pista(int m, uint32_t o) noexcept { t_pista_mapa = m, t_pista_off = o; }
+	~Pista() { t_pista_mapa = 0; }
+};
 // (paso 3j) FNV-1a de 64 bits.
 inline uint64_t HashBytes(const void* d, uint64_t n) noexcept {
 	const auto* b = static_cast<const uint8_t*>(d);
@@ -870,8 +878,16 @@ template <typename Leer, typename Crudo>
 			t_reciente = false;
 			t_no_unico = false;
 			const int64_t tle = AhoraNs();
-			if (!Dword(lod, ii, 0, &l0, leer_lod) || !Dword(lod, ii, 4, &l1, leer_lod)) return Rech(RLod, MLodLeer);
-			if (!Dword(inst, ii, 24, &fundido, leer_inst) || !Dword(inst, ii, cb[3] << 2u, &valor, leer_inst)) return Rech(RInst, MInstLeer);
+			{ // (cull13) pista: par (s4) en +0/+4, registro (s8) en +24 y en el valor de vista
+				bool ok_l;
+				{ Pista p0(2, 0); ok_l = Dword(lod, ii, 0, &l0, leer_lod); }
+				if (ok_l) { Pista p1(2, 4); ok_l = Dword(lod, ii, 4, &l1, leer_lod); }
+				if (!ok_l) return Rech(RLod, MLodLeer);
+				bool ok_i;
+				{ Pista p2(1, 24); ok_i = Dword(inst, ii, 24, &fundido, leer_inst); }
+				if (ok_i) { Pista p3(1, cb[3] << 2u); ok_i = Dword(inst, ii, cb[3] << 2u, &valor, leer_inst); }
+				if (!ok_i) return Rech(RInst, MInstLeer);
+			}
 			g_calc_ns[3].fetch_add(static_cast<uint64_t>(AhoraNs() - tle), std::memory_order_relaxed);
 			ult_idx = ii;
 			fr      = t_frontera;
@@ -1309,7 +1325,34 @@ inline std::atomic<uint64_t> g_lod_disp {0}, g_lod_inst {0}, g_lod_ns {0}, g_lod
 }
 // (paso 3o) Al empezar cada calculo (con g_estado_sm tomado): la cache de EstVale no sobrevive entre calculos.
 inline void EstValeNuevo() noexcept { t_ev_ahora = 0, t_ev_key = ~0ull, t_ev_b = nullptr; }
+// (cull13) Pista del llamador: en que mapa y a que desplazamiento del registro/par cae la lectura (Calcular y
+// CalcularCascada lo saben: indice * stride + desplazamiento). Log 20261208-060019: "estado del LOD" 875 ms / 5 s en el
+// grupo (65 % del calculo principal) por probar hasta 8 + 2 claves en mapas de 64 K+ entradas (fallos de cache) en cada
+// dword. Con la pista: 1 sola busqueda; si falla, la busqueda completa de siempre. 3 = no es estado (A de la cascada).
+// (cull13: t_pista_mapa / Pista, arriba)
+inline bool TomarEstadoDe(const Est& e, const uint32_t* src, uint64_t o, void* out, uint64_t n) {
+	std::memcpy(out, reinterpret_cast<const uint8_t*>(src) + o, n);
+	if (e.edad < std::max(kTibio, e.ventana)) t_tibio = true;
+	if (e.frontera != 0xffffffffu && e.edad - e.frontera < e.ventana) t_frontera = true;
+	if (e.edad < std::max(kTibio, e.ventana) + 8u || (e.cambio != 0xffffffffu && e.edad - e.cambio < 2u * e.ventana + 8u)) t_reciente = true;
+	return true;
+}
 inline bool TomarEstado(uint64_t at, void* out, uint64_t n) {
+	if (t_pista_mapa == 3) return false;
+	if (t_pista_mapa == 1 || t_pista_mapa == 2) {
+		const bool     es_par = t_pista_mapa == 2;
+		const uint64_t o      = t_pista_off;
+		if (o + n <= (es_par ? 8u : 32u) && at >= o)
+			if (const uint32_t* i = (es_par ? g_por_par : g_por_reg).Buscar(at - o)) {
+				if (!EstVale(*i, at - o, es_par)) {
+					g_est_viejo.fetch_add(1, std::memory_order_relaxed);
+					return false;
+				}
+				const Est& e = g_est[*i];
+				return TomarEstadoDe(e, es_par ? e.par : e.rec, o, out, n);
+			}
+		g_pista_falla.fetch_add(1, std::memory_order_relaxed);
+	}
 	for (uint64_t o = 0; o + n <= 32u; o += 4u)
 		if (const uint32_t* i = g_por_reg.Buscar(at - o)) {
 			if (!EstVale(*i, at - o, false)) {
@@ -1566,6 +1609,12 @@ template <typename Leer>
 	td.assign(n_leer * tro.Stride() / 4u, 0);
 	if (n_leer != 0 && !leer(tro.Base(), td.data(), n_leer * tro.Stride())) return RTrozos;
 	const uint32_t sw = tro.Stride() / 4u;
+	// (cull13) Planos de todos los trozos de una vez (AVX2, igual bit a bit que Dentro()), como en el principal.
+	thread_local std::vector<uint8_t> cpre_d;
+	thread_local std::vector<int8_t>  cpre_p;
+	thread_local std::vector<float>   cpre_dp, cpre_dq;
+	cpre_d.resize(n_leer), cpre_p.resize(n_leer), cpre_dp.resize(n_leer), cpre_dq.resize(n_leer);
+	if (n_leer != 0) DentroLote(cb.data(), td.data(), sw, static_cast<uint32_t>(n_leer), cpre_d.data(), cpre_p.data(), cpre_dp.data(), cpre_dq.data());
 	uint64_t ult = ~uint64_t {0};
 	uint32_t u16 = 0, valor = 0;
 	bool     fr  = false;
@@ -1579,9 +1628,12 @@ template <typename Leer>
 		if (ii != ult) {
 			uint32_t d = 0;
 			t_frontera = false;
-			if (!Dword(s8, ii, 4, &d, leer)) return RLod; // (u16 en +6 = mitad alta del dword de +4)
+			bool ok_d; // (cull13) A no es estado (sin busquedas); el registro con pista
+			{ Pista p0(3, 0); ok_d = Dword(s8, ii, 4, &d, leer); }
+			if (!ok_d) return RLod; // (u16 en +6 = mitad alta del dword de +4)
 			u16 = d >> 16u;
-			if (!Dword(reg, ii, cb[3] << 2u, &valor, leer)) return RInst;
+			{ Pista p1(1, cb[3] << 2u); ok_d = Dword(reg, ii, cb[3] << 2u, &valor, leer); }
+			if (!ok_d) return RInst;
 			fr  = t_frontera;
 			ult = ii;
 		}
@@ -1590,9 +1642,9 @@ template <typename Leer>
 			r->motivo[i] = 4;
 			continue;
 		}
-		int plano = -1;
-		if (!Dentro(cb.data(), F(c[0]), F(c[1]), F(c[2]), F(c[3]), F(c[4]), F(c[5]), F(c[6]), F(c[7]), F(c[8]), F(c[9]), F(c[10]), F(c[11]),
-		            &plano, &r->dpq[2u * i], &r->dpq[2u * i + 1u])) {
+		const int plano = cpre_p[i];
+		r->dpq[2u * i] = cpre_dp[i], r->dpq[2u * i + 1u] = cpre_dq[i];
+		if (cpre_d[i] == 0) {
 			r->motivo[i] = static_cast<uint8_t>(10 + (plano < 0 ? 0 : plano));
 			continue;
 		}
@@ -3253,6 +3305,14 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	mx_puede.clear(), mx_pag_gpu.clear(), mx_mot.clear();
 	size_t mx_i = 0;
 	bool   mixto_dcb = false;
+	struct EstReg {
+		uint64_t pgm;
+		uint32_t hilos, ud[16];
+	};
+	thread_local std::vector<EstReg> est_seco; // (cull13) estado de registros de cada dispatch en la primera pasada
+	est_seco.clear();
+	size_t est_i      = 0;
+	bool   est_seco_ok = false;
 	std::function<void(const uint32_t*, uint32_t, int)> recorrer = [&](const uint32_t* b, uint32_t n, int prof) {
 		for (uint32_t i = 0; i < n;) {
 			const uint32_t h = b[i];
@@ -3279,7 +3339,16 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 			} else if (op == 0x15 && len >= 5) {
 				if (!fase_seco) g_env.dispatches.fetch_add(1, std::memory_order_relaxed);
 				const int64_t tt0 = AhoraNs();
-				g_env.tablas_leidas.fetch_add(tablas.size(), std::memory_order_relaxed);
+				// (cull13) Segunda pasada: el estado de registros de este dispatch ya salio de la primera (mismas tablas,
+				// mismo DCB): sin releer las tablas de la memoria del juego (log 20261208-060019: 78,9 ms / 5 s, la mitad
+				// repetida).
+				const bool de_seco = !fase_seco && est_seco_ok && est_i < est_seco.size();
+				if (de_seco) {
+					const EstReg& er = est_seco[est_i++];
+					pgm = er.pgm, hilos = er.hilos;
+					std::memcpy(ud, er.ud, sizeof(er.ud));
+					tablas.clear();
+				} else g_env.tablas_leidas.fetch_add(tablas.size(), std::memory_order_relaxed);
 				for (const auto& [at, m]: tablas) {
 					thread_local std::vector<uint32_t> pares;
 					pares.resize(uint64_t {m} * 2u);
@@ -3288,6 +3357,12 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 							if (pares[2 * k] != 0xffffffffu) reg(pares[2 * k], pares[2 * k + 1]);
 				}
 				tablas.clear();
+				if (fase_seco) {
+					EstReg er;
+					er.pgm = pgm, er.hilos = hilos;
+					std::memcpy(er.ud, ud, sizeof(er.ud));
+					est_seco.push_back(er);
+				}
 				g_env.ns_tablas.fetch_add(static_cast<uint64_t>(AhoraNs() - tt0), std::memory_order_relaxed);
 				const bool lod = EnLista(g_dirs_lod, pgm), cull = EsCull(pgm), casc = EsCasc(pgm);
 				const uint64_t ta = (ud[12] | (uint64_t {ud[13]} << 32u)) & 0xFFFFFFFFFFFFull;
@@ -3549,6 +3624,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 		t_lote.clear();
 		g_mixto.dcbs.fetch_add(1, std::memory_order_relaxed);
 	}
+	est_seco_ok = hacer_nativo_0, est_i = 0; // (cull13)
 	g_fase_envio.store(5, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed); // (vigia)
 	recorrer(dcb, dw, 0);
 	g_fase_envio.store(6, std::memory_order_relaxed), g_fase_envio_ns.store(AhoraNs(), std::memory_order_relaxed);
@@ -3767,6 +3843,20 @@ inline void InformeAb(double fot_total) {
 			            tt ? 100.0 * static_cast<double>(tn) / static_cast<double>(tt) : 0.0, static_cast<unsigned long long>(tn),
 			            static_cast<unsigned long long>(tt), static_cast<unsigned long long>(g_nat.pag_poseidas.exchange(0, std::memory_order_relaxed)),
 			            rr, ee, gg, rr + ee + gg);
+			// (cull13) Desglose del coste por fase (ms/fot, ultimos 5 s): grupo = estado del LOD (busquedas en los mapas),
+			// planos (AVX2), lectura de trozos, HiZ en la CPU, resto del principal, cascadas, copias de A; envio = tablas
+			// indirectas, primera pasada (en seco), LOD unico en la CPU, resto.
+			{
+				const auto ld = [&](const std::atomic<uint64_t>& a) { return static_cast<double>(a.load(std::memory_order_relaxed)) / 1e6 / f; };
+				const double lodst = ld(g_calc_ns[3]), pla = ld(g_calc_ns[0]), tro = ld(g_calc_ns[2]), hz = ld(g_calc_ns[1]);
+				const double pri = ld(g_nat.grupo_ns[1]), cas = ld(g_nat.grupo_ns[2]), cop = ld(g_nat.grupo_ns[0]);
+				const double tab = ld(g_env.ns_tablas), sec = ld(g_lote.ns_seco), lu = ld(g_lodu_ns);
+				std::printf("[cull-mixto] cull13 desglose ms/fot: GRUPO estado LOD %.3f, planos %.3f, trozos %.3f, HiZ CPU %.3f, resto principal %.3f, "
+				            "cascadas %.3f, copias A %.3f | ENVIO tablas %.3f, primera pasada %.3f, LOD unico %.3f, segunda pasada y resto %.3f | pista de estado fallida "
+				            "%llu (busqueda completa)\n",
+				            lodst, pla, tro, hz, std::max(0.0, pri - lodst - pla - tro - hz), cas, cop, tab, sec, lu, std::max(0.0, ee - sec - lu),
+				            static_cast<unsigned long long>(g_pista_falla.exchange(0, std::memory_order_relaxed)));
+			}
 		}
 		// (12-08 cull5) Por que no podian (motivo de cada cull de la primera pasada) y lo aceptado de la HiZ.
 		std::string des;
