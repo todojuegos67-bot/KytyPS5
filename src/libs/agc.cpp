@@ -4284,14 +4284,41 @@ static void CullNativoEnvio(const uint32_t* dcb, uint32_t dw, int cola = 0) {
 	namespace Mem = Libs::LibKernel::Memory;
 	if (CullNativo::g_poseer == nullptr) // (cull12) poseer una pagina de salida vieja de la GPU: su lectura de vuelta
 		CullNativo::g_poseer = [](uint64_t at, uint64_t n) { return Mem::TryReadbackRange(at, n); };
+	if (CullNativo::g_escribir_etiq_crudo == nullptr) // (cull16) las etiquetas aplazadas: como siempre (con la proteccion)
+		CullNativo::g_escribir_etiq_crudo = [](uint64_t at, const void* data, uint64_t n) -> int {
+			std::memcpy(reinterpret_cast<void*>(at), data, n);
+			return 1;
+		};
 	CullNativo::EnEnvio(
 	    dcb, dw, [](uint64_t at, void* out, uint64_t n) { return Mem::TryReadBackingToHost(at, out, n); },
 	    [](uint64_t at, uint64_t n) { return Mem::ReadFaults(at, n); },
 	    [](uint64_t at, uint64_t n) { return (Mem::RaizSettleRange(at, n, 2u, 2) & (Mem::RaizSettleBusy | Mem::RaizSettlePending)) != 0; },
 	    [](uint64_t at, const void* data, uint64_t n) -> int {
-		    // Escritura normal de la CPU en la memoria del juego: la proteccion y el seguimiento del emulador la ven.
+		    // (cull16) Los BITS de un cull nativo (grupo de hilos o el render ayudando). Antes un memcpy a secas: en una pagina con
+		    // bytes de la GPU (vigilada: sin acceso para la CPU) el fallo de pagina trae esos bytes de la GPU y ESPERA a que la GPU
+		    // acabe ese trabajo, que el hilo de render no envia porque esta en AntesDeEtiqueta esperando a ESTE cull: abrazo mortal
+		    // hasta el tope de 100 ms (log 20261208-065201-601: 15 "no espera mas (100 ms)", 1 pendiente cada vez, picos de 127-152 ms,
+		    // solo en ventanas con culls a la GPU en paginas vecinas). Ahora en esa pagina se escriben los bytes propios por el
+		    // backing, sin fallo y sin esperar (como el camino del render, TryWriteCpuBacking): la lectura de vuelta de la GPU es por
+		    // bytes y no los toca. Si la GPU escribio ESA salida despues de decidir (su resultado es mas nuevo) no se escribe.
+		    namespace Mem = Libs::LibKernel::Memory;
+		    // Un put-in en curso (bytes de la GPU guardados metiendose ahi) pisaria lo escrito por el backing: se espera a el
+		    // con la escritura normal (un put-in no depende del hilo de render).
+		    const bool putin = (Mem::RaizSettleRange(at, n, 2u, 2) & (Mem::RaizSettleBusy | Mem::RaizSettlePending)) != 0;
+		    if (!putin && Mem::ReadFaults(at, n)) {
+			    if (Mem::GpuDirtyBytesAnyThread(at, n)) {
+				    CullNativo::g_esc_gpu.fetch_add(1, std::memory_order_relaxed);
+				    return 0;
+			    }
+			    if (Mem::TryWriteCpuBacking(at, data, n)) {
+				    CullNativo::g_esc_backing.fetch_add(1, std::memory_order_relaxed);
+				    return 1;
+			    }
+		    }
+		    // Pagina sin bytes de la GPU: la escritura normal (a lo sumo un fallo de escritura vigilada, sin esperar a la GPU).
 		    std::memcpy(reinterpret_cast<void*>(at), data, n);
-		    return 1;
+		    (putin ? CullNativo::g_esc_espera : CullNativo::g_esc_normal).fetch_add(1, std::memory_order_relaxed);
+		    return putin ? 2 : 1;
 	    },
 	    cola);
 }

@@ -245,6 +245,9 @@ bool                   SyncGpuCleanBacking(uint64_t vaddr, uint64_t size);
 // A read of the range faults (a page the GPU wrote, its bytes read back when the GPU thread reads them): a thread
 // that is not the GPU thread must not read it.
 bool                   ReadFaults(uint64_t vaddr, uint64_t size);
+// (cull16) GPU-written bytes the buffer cache has not read back over [vaddr, vaddr + size), from any thread (under the
+// cache's lock for its GPU-written ranges): a CPU write there would be overwritten by their readback.
+bool                   GpuDirtyBytesAnyThread(uint64_t vaddr, uint64_t size);
 // The shader whose resources the GPU thread evaluates (KYTY_SYNC_LOG names it on a drain).
 extern thread_local uint64_t g_srt_shader_hash;
 bool                   IsUniqueGuestBackingRange(uint64_t vaddr, uint64_t size);
