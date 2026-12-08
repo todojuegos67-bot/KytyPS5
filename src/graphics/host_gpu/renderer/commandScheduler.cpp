@@ -16,6 +16,9 @@
 #endif
 #include "live-trace-gpu.h"
 #include "local/sombras-cascadas.h" // (sombras-lejanas, KYTY_SOMBRAS_CASCADAS=1)
+#include "local/sombras-xpr-medir.h" // (sombras-xpr-args, KYTY_SOMBRAS_XPR_MEDIR=1)
+#include "graphics/host_gpu/renderer/renderContext.h" // (sombras-xpr-args: BufferCache::UnregisterEpoch)
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "local-platform.h"
 #include "lane-sync.h"
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
@@ -26,6 +29,9 @@
 #include "local/rascar1.h" // (rascar1: KYTY_TIMELINE_RALO)
 
 #include <algorithm>
+#include <cstring>
+#include <string>
+#include <vector>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -425,11 +431,156 @@ void CommandScheduler::BeginRendering(const RenderState& state) {
 	Current().BeginRendering(state);
 }
 
+// (sombras-xpr-args, KYTY_SOMBRAS_XPR_MEDIR=1: local/sombras-xpr-medir.h) Outside the render pass just closed: the
+// sampled arguments copied to a host staging buffer (one barrier before and after), read by a deferred operation once
+// the GPU completed this submission. Nothing waits. Samples of another submission or of a reorganized buffer: dropped.
+namespace XprMedirVk {
+using ::SombrasXprMedir::Sample;
+using ::SombrasXprMedir::t_pendientes;
+using ::SombrasXprMedir::g_copiadas;
+using ::SombrasXprMedir::g_descartadas;
+struct Staging {
+	VkBuffer       buffer = VK_NULL_HANDLE;
+	VmaAllocation  memory = nullptr;
+	VmaAllocator   allocator = nullptr;
+	const uint8_t* mapped = nullptr;
+	uint32_t       next   = 0;
+	bool           tried  = false;
+};
+constexpr uint32_t StagingSlots = 1024, ArgBytes = 20, SlotBytes = 32;
+static Staging g_staging; // (render thread only)
+
+static void Print(const std::vector<Sample>& list, const std::vector<uint32_t>& slots, const uint8_t* mapped) {
+	std::string out;
+	char        line[768];
+	for (size_t i = 0; i < list.size(); ++i) {
+		const Sample& m = list[i];
+		int at = std::snprintf(line, sizeof(line),
+		                       "[sombras-xpr-args] r%u c%u #%u base 0x%llx ranura %u (desp 0x%x) args 0x%llx (gpu-escritos %d)",
+		                       m.ronda, m.cascada, m.n, static_cast<unsigned long long>(m.base), m.offset / ArgBytes, m.offset,
+		                       static_cast<unsigned long long>(m.args), m.args_gpu ? 1 : 0);
+		uint32_t a[5] {};
+		const bool leido = slots[i] != UINT32_MAX && mapped != nullptr;
+		if (leido) std::memcpy(a, mapped + uint64_t {slots[i]} * SlotBytes, ArgBytes);
+		const uint32_t isz = m.ib_type == 1 ? 4u : m.ib_type == 2 ? 1u : 2u;
+		if (leido)
+			at += std::snprintf(line + at, sizeof(line) - static_cast<size_t>(at),
+			                    " | GPU: %08x %08x %08x %08x %08x = indices %u inst %u primero %u bv %d inst0 %u",
+			                    a[0], a[1], a[2], a[3], a[4], a[0], a[1], a[2], static_cast<int32_t>(a[3]), a[4]);
+		else
+			at += std::snprintf(line + at, sizeof(line) - static_cast<size_t>(at), " | GPU: sin leer");
+		at += std::snprintf(line + at, sizeof(line) - static_cast<size_t>(at),
+		                    " | IB 0x%llx %u idx x%uB (%s, gpu-escrito %d) | s2 0x%08x s10 0x%08x | VS es 0x%llx gs 0x%llx",
+		                    static_cast<unsigned long long>(m.ib), m.ib_count, isz, m.ib_gpu ? "compactado" : "original",
+		                    m.ib_gpu ? 1 : 0, m.s2, m.s10, static_cast<unsigned long long>(m.es),
+		                    static_cast<unsigned long long>(m.gs));
+		if (leido)
+			std::snprintf(line + at, sizeof(line) - static_cast<size_t>(at), " | inst>1 %d dentro-IB %d\n", a[1] > 1 ? 1 : 0,
+			              m.ib_count != 0 && uint64_t {a[2]} + a[0] <= m.ib_count ? 1 : 0);
+		else
+			std::snprintf(line + at, sizeof(line) - static_cast<size_t>(at), "\n");
+		out += line;
+	}
+	if (!out.empty()) {
+		std::fputs(out.c_str(), stdout);
+		std::printf("[sombras-xpr-args] lote %zu (copiadas %llu, descartadas %llu)\n", list.size(),
+		            static_cast<unsigned long long>(g_copiadas.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_descartadas.load(std::memory_order_relaxed)));
+		std::fflush(stdout);
+	}
+}
+
+static void Flush(CommandScheduler& scheduler, CommandBuffer& command) {
+	auto& pend = t_pendientes;
+	if (pend.empty()) return;
+	Staging& g = g_staging;
+	if (!g.tried) {
+		g.tried = true;
+		VkBufferCreateInfo create {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		create.size  = uint64_t {StagingSlots} * SlotBytes;
+		create.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		VmaAllocationCreateInfo allocate {};
+		allocate.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+		allocate.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		VmaAllocationInfo info {};
+		auto&             graphics = scheduler.Graphics();
+		if (vmaCreateBuffer(graphics.allocator, &create, &allocate, &g.buffer, &g.memory, &info) == VK_SUCCESS) {
+			g.allocator = graphics.allocator;
+			g.mapped    = static_cast<const uint8_t*>(info.pMappedData);
+		} else {
+			g.buffer = VK_NULL_HANDLE;
+			std::printf("[sombras-xpr-args] no se pudo crear el bufer de staging: sin args leidos\n");
+		}
+	}
+	const uint64_t        tick  = scheduler.CurrentTick();
+	const uint64_t        epoch = scheduler.Context().GetBufferCache().UnregisterEpoch();
+	std::vector<Sample>   list;
+	std::vector<uint32_t> slots;
+	std::vector<vk::BufferCopy> copies;
+	std::vector<VkBuffer>       sources;
+	list.reserve(pend.size());
+	for (const Sample& m: pend) {
+		uint32_t slot = UINT32_MAX;
+		if (m.vk_buffer != 0 && g.buffer != VK_NULL_HANDLE) {
+			if (m.tick != tick || m.epoch != epoch) {
+				g_descartadas.fetch_add(1, std::memory_order_relaxed);
+				continue;
+			}
+			slot   = g.next;
+			g.next = (g.next + 1u) % StagingSlots;
+			copies.push_back(vk::BufferCopy {m.vk_offset, uint64_t {slot} * SlotBytes, ArgBytes});
+			sources.push_back(reinterpret_cast<VkBuffer>(m.vk_buffer));
+		}
+		list.push_back(m);
+		slots.push_back(slot);
+	}
+	pend.clear();
+	if (!copies.empty()) {
+		const vk::CommandBuffer cmd = command.Handle();
+		vk::MemoryBarrier       before {};
+		before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+		before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+		cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0,
+		                    nullptr, 0, nullptr);
+		for (size_t i = 0; i < copies.size(); ++i) cmd.copyBuffer(vk::Buffer(sources[i]), vk::Buffer(g.buffer), 1, &copies[i]);
+		// (After the copies: the host reads them; later writes of the arguments wait for the copies to read.)
+		vk::MemoryBarrier after {};
+		after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		after.dstAccessMask = vk::AccessFlagBits::eHostRead;
+		cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                    vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after, 0,
+		                    nullptr, 0, nullptr);
+		command.InvalidateGraphicsState();
+		g_copiadas.fetch_add(copies.size(), std::memory_order_relaxed);
+	}
+	if (list.empty()) return;
+	VmaAllocator  allocator = g.allocator;
+	VmaAllocation memory    = g.memory;
+	const uint8_t* mapped   = g.mapped;
+	scheduler.DeferOperation([list = std::move(list), slots = std::move(slots), allocator, memory, mapped] {
+		if (allocator != nullptr) (void)vmaInvalidateAllocation(allocator, memory, 0, VK_WHOLE_SIZE);
+		Print(list, slots, mapped);
+	});
+}
+} // namespace XprMedirVk
+
 void CommandScheduler::EndRendering() {
 	auto& command = t_recorder != nullptr ? *t_recorder->command : m_command;
 	if (Active() && !command.IsInvalid()) {
 		command.EndRendering();
 	}
+}
+
+// (sombras-xpr-args) CommandBuffer::EndRendering, with samples pending on this thread: copied only from the scheduler's
+// own open buffer (not a recorder's, not a side buffer such as frame generation's); otherwise dropped.
+void SombrasXprMedirAlCerrar(CommandBuffer& command) {
+	auto& scheduler = command.GetContext().GetCommandScheduler();
+	if (t_recorder == nullptr && scheduler.Active() && &scheduler.Current() == &command) {
+		XprMedirVk::Flush(scheduler, command);
+		return;
+	}
+	::SombrasXprMedir::g_descartadas.fetch_add(::SombrasXprMedir::t_pendientes.size(), std::memory_order_relaxed);
+	::SombrasXprMedir::t_pendientes.clear();
 }
 
 // (cuelgue-025925) Quien envio cada marca (las ultimas 256): la direccion de retorno del llamador de Flush, para el STALL

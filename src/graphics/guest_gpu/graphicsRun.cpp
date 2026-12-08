@@ -77,6 +77,8 @@
 #include "local/ds-censo-escena.h" // (F5 pase 3, KYTY_NATIVO_PASE_ESCENA=2: censo por pase)
 #include "local/censo-nativo.h" // (censo-nativo, KYTY_CENSO_NATIVO=1: [censo-vgeo] y [censo-sombras-xpr], solo mide)
 #include "local/sombras-cascadas.h" // (sombras-lejanas, KYTY_SOMBRAS_CASCADAS=1: draws y ms por cascada del sol)
+#include "local/sombras-xpr-medir.h" // (sombras-xpr-args, KYTY_SOMBRAS_XPR_MEDIR=1: args de los XPR de las cascadas)
+#include "graphics/host_gpu/renderer/cache/streamBuffer.h" // (sombras-xpr-args: Buffer::Handle)
 #include "render1.h" // (render1 F0+F1)
 #include "local/normal-why.h" // (vg1)
 #include "local/techo-escena.h" // (techo-escena, KYTY_TECHO_ESCENA: solo prueba)
@@ -3361,6 +3363,45 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				                              static_cast<uint32_t>(sz.y_max) + 1u);
 			} else if (pclass == LiveCensus::Pm4Dispatch) {
 				SombrasCascadas::OnDispatchPacket();
+			}
+		}
+		// (sombras-xpr-args, KYTY_SOMBRAS_XPR_MEDIR=1: local/sombras-xpr-medir.h) A sample of the cascades' indexed indirect
+		// draws: their state now, their arguments copied back when the render pass closes (no wait). Off: one static load.
+		if (opcode == Pm4::IT_DRAW_INDEX_INDIRECT && SombrasXprMedir::On() && spec == nullptr && !m_state_only &&
+		    GuestGpu::IsGpuThread() && SombrasCascadas::t_state.cur >= 0 && SombrasCascadas::t_state.cur < 4 &&
+		    remaining_dw >= 2 && m_draw_indirect_args_base_addr != 0) {
+			uint32_t ronda = 0, n = 0;
+			if (SombrasXprMedir::Toca(static_cast<uint32_t>(SombrasCascadas::t_state.cur), ronda, n)) {
+				SombrasXprMedir::Sample m {};
+				m.ronda    = ronda;
+				m.cascada  = static_cast<uint32_t>(SombrasCascadas::t_state.cur);
+				m.n        = n;
+				m.base     = m_draw_indirect_args_base_addr;
+				m.offset   = packet[1];
+				m.args     = m.base + m.offset;
+				m.ib       = m_index_base_addr;
+				m.ib_count = m_index_buffer_size;
+				m.ib_type  = m_index_type_and_size;
+				const auto& vs = m_sh_ctx.GetVs();
+				m.s2       = vs.gs_user_sgpr.value[2];
+				m.s10      = vs.gs_user_sgpr.value[10];
+				m.es       = vs.es_regs.data_addr;
+				m.gs       = vs.gs_regs.data_addr;
+				auto&          cache    = GetGpuResources().GetBufferCache();
+				const uint64_t ib_bytes = uint64_t {m.ib_count} * (m.ib_type == 1 ? 4u : m.ib_type == 2 ? 1u : 2u);
+				if (m.ib != 0 && ib_bytes != 0) m.ib_gpu = cache.HasGpuDirtyBytes(m.ib, ib_bytes);
+				if ((m.args & 3u) == 0 && GetGpuResources().IsMapped(m.args, 20)) {
+					m.args_gpu = cache.HasGpuDirtyBytes(m.args, 20);
+					// (The draw obtains this same range right after, whatever path takes it.)
+					const auto obtained = cache.ObtainBuffer(m.args, 20, false);
+					if (obtained.first != nullptr) {
+						m.vk_buffer = reinterpret_cast<uint64_t>(static_cast<VkBuffer>(obtained.first->Handle()));
+						m.vk_offset = obtained.second;
+						m.tick      = GetScheduler().CurrentTick();
+						m.epoch     = cache.UnregisterEpoch();
+					}
+				}
+				SombrasXprMedir::t_pendientes.push_back(m);
 			}
 		}
 		// (postnativo, KYTY_POSTNATIVO con KYTY_TECHO=1) draws / dispatches / user data del tramo PostProcessing del juego.

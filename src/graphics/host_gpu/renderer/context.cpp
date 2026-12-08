@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "local/tej-coser-sonda.h" // (tej-corte)
 #include "local/tej-gancho.h"      // (tej-end: clave del rendering)
+#include "local/sombras-xpr-medir.h" // (sombras-xpr-args, KYTY_SOMBRAS_XPR_MEDIR=1)
 namespace TejMismo { // (tej-mismo, KYTY_TEJ=4) ultimo rendering cerrado por este hilo
 inline thread_local Libs::Graphics::RenderState t_end_state {};
 inline thread_local bool                              t_end_valid = false;
@@ -316,6 +317,8 @@ void CommandBuffer::EndRendering() const {
 	++TejCoser::t_ends; // (tej-corte: TejGancho::Who ve si un gancho cerro el rendering)
 	m_rendering    = false;
 	m_render_state = {};
+	// (sombras-xpr-args, KYTY_SOMBRAS_XPR_MEDIR=1) Outside the pass now: the sampled arguments copied back. Off: one load.
+	if (SombrasXprMedir::On() && !SombrasXprMedir::t_pendientes.empty()) SombrasXprMedirAlCerrar(const_cast<CommandBuffer&>(*this));
 }
 
 void CommandBuffer::ResumeRendering(const RenderState& state) const {

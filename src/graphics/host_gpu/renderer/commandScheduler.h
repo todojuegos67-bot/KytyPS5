@@ -19,6 +19,10 @@
 
 namespace Libs::Graphics {
 
+// (sombras-xpr-args, KYTY_SOMBRAS_XPR_MEDIR=1; commandScheduler.cpp) The pending samples copied back as a pass closes.
+class CommandBuffer;
+void SombrasXprMedirAlCerrar(CommandBuffer& command);
+
 class CommandScheduler {
 public:
 	CommandScheduler(RenderContext& context, GraphicContext& graphics);
