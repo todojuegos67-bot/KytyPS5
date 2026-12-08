@@ -7106,6 +7106,106 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	dst->CopyInRun(command, *src, src_offset, dst_offset, size);
 }
 
+// (copia-lineal) KYTY_COPIA_DIRECTA (1 by default; =0 off): see CopyLinear in bufferCache.h.
+static bool CopiaDirectaOn() {
+	static const bool on = [] {
+		const char* v  = std::getenv("KYTY_COPIA_DIRECTA");
+		const bool  r  = v == nullptr || v[0] == '\0' || v[0] != '0';
+		std::printf("[copia-lineal] copia directa %s (KYTY_COPIA_DIRECTA=%d): destino escrito por la GPU y origen de la CPU -> "
+		            "los bytes del origen van directos al bufer del destino (sin registrar ni subir ni proteger el origen); "
+		            "linea [copia-lineal] cada 5 s\n",
+		            r ? "ENCENDIDA" : "apagada", r ? 1 : 0);
+		std::fflush(stdout);
+		return r;
+	}();
+	return on;
+}
+
+namespace {
+// (copia-lineal) Render thread only. Branches: 0 CPU (CopyGuestMemory), 1 GPU old (CopyBuffer GPU path), 2 GPU direct,
+// 3 speculative (journaled).
+struct CopiaLinealStats {
+	uint64_t n[4] {}, ns_copy[4] {}, ns_max[4] {}, bytes[4] {};
+	uint64_t ns_classify = 0, ns_feedback = 0, dst_gpu = 0, src_gpu = 0, src_img = 0, src_faults = 0, total = 0;
+	std::chrono::steady_clock::time_point start {};
+};
+CopiaLinealStats g_copia_lineal;
+} // namespace
+
+void BufferCache::CopyLinear(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size) {
+	using Clock   = std::chrono::steady_clock;
+	auto&      st = g_copia_lineal;
+	const auto t0 = Clock::now();
+	const auto ns = [](Clock::time_point a, Clock::time_point b) {
+		return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+	};
+	int branch = 0;
+	bool direct = false;
+	if (Spec::Current() != nullptr) {
+		branch = 3;
+	} else {
+		const bool dst_gpu = IsRegionGpuModified(dst_vaddr, size);
+		const bool src_gpu = IsRegionGpuModified(src_vaddr, size);
+		const bool src_img = !src_gpu && m_texture_cache.FindImageFromRange(src_vaddr, size);
+		st.dst_gpu += dst_gpu ? 1 : 0, st.src_gpu += src_gpu ? 1 : 0, st.src_img += src_img ? 1 : 0;
+		branch = dst_gpu || src_gpu || src_img ? 1 : 0;
+		// The direct path: only where CopyBuffer would take its GPU path for the destination alone. The source's bytes
+		// are the guest's (not GPU-written, no image over them) and readable without a fault: what ObtainBuffer would
+		// upload from it now, at record time, is what is written into the destination's buffer, in the same place in the
+		// command stream; the source is not registered, uploaded or write-protected for it.
+		if (branch == 1 && dst_gpu && !src_gpu && !src_img && CopiaDirectaOn()) {
+			if (Libs::LibKernel::Memory::ReadFaults(src_vaddr, size)) {
+				++st.src_faults;
+			} else {
+				direct = true;
+				branch = 2;
+			}
+		}
+	}
+	const auto t1 = Clock::now();
+	if (direct) {
+		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size, "copy");
+		const auto dst_id    = FindBuffer(dst_vaddr, size);
+		auto [dst, dst_offset] = ObtainBuffer(dst_vaddr, size, true, true, dst_id);
+		EXIT_IF(dst == nullptr);
+		(void)dst_offset;
+		WriteDataBuffer(*dst, dst_vaddr, reinterpret_cast<const void*>(src_vaddr), size);
+	} else {
+		CopyBuffer(dst_vaddr, src_vaddr, size, false, false);
+	}
+	const auto t2 = Clock::now();
+	ScheduleCopyFeedback(dst_vaddr, size);
+	const auto t3 = Clock::now();
+	const auto copy_ns = ns(t1, t2);
+	st.n[branch]++, st.ns_copy[branch] += copy_ns, st.bytes[branch] += size;
+	st.ns_max[branch] = std::max(st.ns_max[branch], copy_ns);
+	st.ns_classify += ns(t0, t1), st.ns_feedback += ns(t2, t3), st.total++;
+	if (st.start == Clock::time_point {}) st.start = t3;
+	if (t3 - st.start < std::chrono::seconds(5)) return;
+	const double secs = std::chrono::duration<double>(t3 - st.start).count();
+	const auto   avg  = [&](int b) { return st.n[b] ? static_cast<double>(st.ns_copy[b]) / 1e3 / static_cast<double>(st.n[b]) : 0.0; };
+	const double tot  = static_cast<double>(st.total);
+	std::printf("[copia-lineal] %.1f s: %llu copias (%.0f/s, %.0f KB de media) | rama CPU %llu (%.1f us, max %.1f) | GPU vieja %llu "
+	            "(%.1f us, max %.1f) | GPU directa %llu (%.1f us, max %.1f) | especulativa %llu (%.1f us) | fases us/copia: "
+	            "clasificar %.2f, copia %.2f, feedback %.2f | destino escrito por la GPU SI %llu / NO %llu; origen escrito por la "
+	            "GPU %llu, origen con imagen %llu, origen con fallos de lectura %llu | total %.3f ms/s en el hilo de render\n",
+	            secs, static_cast<unsigned long long>(st.total), tot / secs,
+	            tot > 0 ? static_cast<double>(st.bytes[0] + st.bytes[1] + st.bytes[2] + st.bytes[3]) / 1024.0 / tot : 0.0,
+	            static_cast<unsigned long long>(st.n[0]), avg(0), static_cast<double>(st.ns_max[0]) / 1e3,
+	            static_cast<unsigned long long>(st.n[1]), avg(1), static_cast<double>(st.ns_max[1]) / 1e3,
+	            static_cast<unsigned long long>(st.n[2]), avg(2), static_cast<double>(st.ns_max[2]) / 1e3,
+	            static_cast<unsigned long long>(st.n[3]), avg(3), tot > 0 ? static_cast<double>(st.ns_classify) / 1e3 / tot : 0.0,
+	            tot > 0 ? static_cast<double>(st.ns_copy[0] + st.ns_copy[1] + st.ns_copy[2] + st.ns_copy[3]) / 1e3 / tot : 0.0,
+	            tot > 0 ? static_cast<double>(st.ns_feedback) / 1e3 / tot : 0.0, static_cast<unsigned long long>(st.dst_gpu),
+	            static_cast<unsigned long long>(st.total - st.n[3] - st.dst_gpu), static_cast<unsigned long long>(st.src_gpu),
+	            static_cast<unsigned long long>(st.src_img), static_cast<unsigned long long>(st.src_faults),
+	            static_cast<double>(st.ns_classify + st.ns_copy[0] + st.ns_copy[1] + st.ns_copy[2] + st.ns_copy[3] + st.ns_feedback) /
+	                1e6 / secs);
+	std::fflush(stdout);
+	st = CopiaLinealStats {};
+	st.start = t3;
+}
+
 bool BufferCache::PrepareAliasesForCpuWrite(uint64_t vaddr, uint64_t size) {
 	// (Not in a speculative translation: the aliases' state changes here and now.)
 	if (Spec::Current() != nullptr) return false;

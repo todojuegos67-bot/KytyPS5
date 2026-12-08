@@ -198,6 +198,11 @@ public:
 	                bool src_gds);
 	// CopyBuffer's copy on the CPU: only the destination pages whose bytes differ are written.
 	void CopyGuestMemory(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size);
+	// (copia-lineal) The game's linear copy (cs_memset32 / ACB linear copy hook): CopyBuffer + ScheduleCopyFeedback, timed
+	// by branch for the [copia-lineal] line. With a GPU-written destination and a source whose bytes are the guest's
+	// (not GPU-written, no image over it), the source's bytes go straight into the destination's buffer through the
+	// staging ring (KYTY_COPIA_DIRECTA, 1 by default; =0 the old GPU copy: source registered, uploaded, copied).
+	void CopyLinear(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size);
 	// Before a CPU write of [vaddr, vaddr+size) through memory mapped at other addresses too (the aliases): false when
 	// an alias holds GPU-written bytes (a download of them would overwrite the write), else every alias is made
 	// CPU-dirty (as a write fault through it would), its images invalidated and its pending readbacks finished.

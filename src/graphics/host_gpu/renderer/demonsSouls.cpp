@@ -262,8 +262,7 @@ bool TryLinearCopy(const LinearCopyDispatch& dispatch, BufferCache& cache, uint3
 		NoteCopy(g_copy_stats.copies_aliased);
 	}
 	const F0Measure::LinearCopyScope f0_copy(copy->dst, copy->src, copy->bytes); // (f0)
-	cache.CopyBuffer(copy->dst, copy->src, copy->bytes, false, false);
-	cache.ScheduleCopyFeedback(copy->dst, copy->bytes);
+	cache.CopyLinear(copy->dst, copy->src, copy->bytes); // (copia-lineal: CopyBuffer + ScheduleCopyFeedback, medida)
 	NoteCopy(g_copy_stats.copies);
 	return true;
 }
@@ -382,8 +381,7 @@ bool TryLinearCopyRanges(BufferCache& cache, uint64_t dst, uint64_t src, uint32_
 		NoteCopy(g_copy_stats.copies_aliased);
 	}
 	const F0Measure::LinearCopyScope f0_copy(copy->dst, copy->src, copy->bytes); // (f0)
-	cache.CopyBuffer(copy->dst, copy->src, copy->bytes, false, false);
-	cache.ScheduleCopyFeedback(copy->dst, copy->bytes);
+	cache.CopyLinear(copy->dst, copy->src, copy->bytes); // (copia-lineal: CopyBuffer + ScheduleCopyFeedback, medida)
 	NoteCopy(g_copy_stats.copies);
 	return true;
 }
