@@ -255,6 +255,7 @@ inline std::atomic<uint64_t> g_apagada_ns[4] {};
 inline std::atomic<bool>     g_bloqueo[4] {}, g_bloqueo_sesion[4] {};
 inline std::atomic<uint32_t> g_fallos_val[4] {};
 inline std::atomic<bool>     g_reintento_ev[4] {}; // (lo pone Evento: una apagada puede volver a probar una vez)
+inline std::atomic<bool>     g_rev_bloqueo[4] {};  // (sombras23) ya volvio a nativo tras un fallo en este evento (solo una vez)
 inline void FalloValidada(uint32_t c) { // (hilo de render: comparacion mala con la cascada validada)
 	if (c >= 4) return;
 	const uint32_t n = g_fallos_val[c].fetch_add(1, std::memory_order_relaxed) + 1u;

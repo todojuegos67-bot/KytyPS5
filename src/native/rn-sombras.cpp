@@ -178,6 +178,7 @@ struct Estado {
 	std::vector<RnVs2::Desc> vs2v;    // (sombras16) lo de cada draw VS2 (Dibujo::vs2)
 	bool                 vs2_control = false; // (sombras16) instancia de control para validar el VS2 (cascada ya validada)
 	bool                 ctl_esp     = false; // (sombras19) instancia de control espaciado (cascada validada, 1 cada 10 s)
+	bool                 ctl_bloq    = false; // (sombras23) control de una cascada bloqueada: compara SIN mostrar (revalidar / CULPABLE)
 	uint32_t             ep = 0; // (sombras-ajustes) epoca de eventos al abrir (leida ANTES que g_proven / g_emu_view)
 	bool                 ev_control = false; // (sombras-ajustes) control tras un evento con la cascada ya validada (no cuenta para el tope)
 };
@@ -476,6 +477,7 @@ void Evento(uint32_t tipo, const char* detalle) {
 		g_vs2_mal_run[c].store(0, std::memory_order_relaxed);
 		g_reintento[c].fetch_add(1, std::memory_order_relaxed); // (el hilo de render pone sus rachas a cero)
 		g_bloqueo[c].store(false, std::memory_order_release); // (sombras22: fallo tras validada -> otra oportunidad tras el evento)
+		g_rev_bloqueo[c].store(false, std::memory_order_release); // (sombras23: la vuelta tras un fallo, otra vez disponible)
 		g_reintento_ev[c].store(true, std::memory_order_release);
 		// (apagada en lo de antes: se vuelve a probar ya, dentro del limite de reintentos de siempre)
 		if (g_apagada[c].load(std::memory_order_relaxed) && g_apagada_ns[c].load(std::memory_order_relaxed) != 0)
@@ -644,8 +646,18 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 	}
 	// (sombras22) Fallo despues de validada: el emulador hasta el proximo evento (o hasta reiniciar), sin controles (nada que
 	// comparar: no va a volver a nativo hasta entonces).
-	if (g_bloqueo[c].load(std::memory_order_acquire) || g_bloqueo_sesion[c].load(std::memory_order_acquire))
-		return Ev::Cuenta(c, false), Suma(c, CBloqueada);
+	// (sombras23, log 20261208-230932-695: tras la carga las 4 fallaron una vez y "SIN REVALIDAR en 120009 ms", 0 lineas
+	// [rn-sombras-culpable]; log 231332-495: nativas casi apagadas toda la partida) Bloqueada sin NINGUNA instancia de control
+	// no podia ni revalidarse ni dar el draw culpable. Ahora sigue comparando SIN MOSTRAR (la lista dibuja en la imagen propia
+	// A, la del juego es la del emulador: ningun salto): 1 de cada 4 instancias (bloqueada hasta el evento) o 1 de cada 32
+	// (bloqueada en la partida: solo diagnostico). Volver a nativo exige 32 buenas seguidas y solo una vez por evento
+	// (dsSombrasNativas.inc RnsPoll).
+	if (g_bloqueo[c].load(std::memory_order_acquire) || g_bloqueo_sesion[c].load(std::memory_order_acquire)) {
+		static std::atomic<uint32_t> n_bl[4] {};
+		const uint32_t mask = g_bloqueo_sesion[c].load(std::memory_order_relaxed) ? 31u : 3u;
+		if ((n_bl[c].fetch_add(1, std::memory_order_relaxed) & mask) != 0) return Ev::Cuenta(c, false), Suma(c, CBloqueada);
+		e.ctl_bloq = true;
+	}
 	// (12-03) Sustituida, pero 1 de cada 16 instancias sigue VERIFICANDO: un error la devuelve a la emulada (g_proven = false).
 	static std::atomic<uint32_t> n_sus[4] {};
 	if (Modo() == 2 && !VerificarOn()) {
@@ -668,7 +680,7 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 			else if (ahora >= pc && prox_ctl[c].compare_exchange_strong(pc, ahora + 10'000'000'000ull)) control_espaciado = true;
 		}
 		e.ctl_esp = control_espaciado;
-		if (probada && g_emu_view[c].load(std::memory_order_acquire) != 0 && !control_espaciado) {
+		if (probada && g_emu_view[c].load(std::memory_order_acquire) != 0 && !control_espaciado && !e.ctl_bloq) {
 			e.sustituir = true;
 			// (sombras16) Cascada ya validada y VS2 sin validar (ni vetado) con draws VS2 vistos en los ultimos ~4 s: 1 de cada
 			// 8 instancias es de CONTROL (compara con la capa del emulador sin tocar la imagen del juego) para validar el VS2;
@@ -2950,7 +2962,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	} else {
 		if (!Registrar(cmd_fin, c, TFin, hechos, tex_run, hechos_vs2, e.ep)) return descartar(CSinLista);
 		// (12-08c: tope de control; sombras16: las de control del VS2 con la cascada ya validada no cuentan)
-		if (Modo() == 2 && !VerificarOn() && !e.vs2_control && !e.ctl_esp && !e.ev_control) g_verif_listas[c].fetch_add(1, std::memory_order_relaxed);
+		if (Modo() == 2 && !VerificarOn() && !e.vs2_control && !e.ctl_esp && !e.ev_control && !e.ctl_bloq) g_verif_listas[c].fetch_add(1, std::memory_order_relaxed);
 		if (MallasGpuRefresco() || !rf_run.empty()) RfGuardar(cmd_fin, std::move(rf_run));
 		if (!RnEnvio::AsociarPunto(lr, cmd_fin)) return Suma(c, CDescartadas);
 	}

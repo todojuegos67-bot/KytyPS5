@@ -2352,7 +2352,10 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		// la cascada: para ver si es sesgo (diferencia ~ constante/pendiente), cara o geometria.
 		// (12-07n) Solo pixeles con B = 0 (el nativo dibuja donde el emulador no dibujo nada: log 20261207-103201-776, c0) y
 		// con la cascada que se compara: el hilo del juego busca el draw que lo cubre en la SIGUIENTE lista de esa cascada.
-		if (r[2] != 0 && r[6] != 0 && r[7] == 0) // (12-07g, CULPABLE) el primer pixel malo para el hilo del juego (r[6] = A con el bit 0 marcado)
+		// (sombras23, log 20261208-221214-598: los errores de c0/c2 son A-B 4e-5..3e-3 con B != 0 -geometria corrida, no de mas-:
+		// con "solo B = 0" CULPABLE no los veia nunca) Con KYTY_RN_SOMBRAS_CULPABLE=1, cualquier primer pixel malo.
+		static const bool culp_todo = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_CULPABLE"); return v != nullptr && v[0] == '1'; }();
+		if (r[2] != 0 && r[6] != 0 && (r[7] == 0 || culp_todo)) // (12-07g, CULPABLE) el primer pixel malo para el hilo del juego (r[6] = A con el bit 0 marcado)
 			RnSombras::g_px_mal[c].store(uint64_t {r[4]} | uint64_t {r[6] & ~1u} << 32u, std::memory_order_release);
 		if (r[2] != 0) {
 			static std::chrono::steady_clock::time_point prox[4] {};
@@ -2389,13 +2392,18 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			R.mal_run[c] = 0, R.ok_run[c] = 0;
 		}
 		const bool ok = r[2] == 0 && uint64_t {r[0]} * 1000u >= p.pixels * 999u;
+		// (sombras23, log 20261208-231332-495: de 10 fallos tras validar, 5 eran 1-6 px de 1 048 576 -A-B 8,9e-8 en c1, redondeo-;
+		// cada uno dejaba la cascada en el emulador hasta el proximo evento) MALA = mas del 0,01 % de pixeles con el nativo mas
+		// cerca (>= 105 px); por debajo y sin el 99,9 % de iguales: NEUTRA (ni suma racha buena ni quita la validacion).
+		const bool mala   = uint64_t {r[2]} * 10000u > p.pixels;
+		const bool neutra = !ok && !mala;
 		if (p.vs2 != 0) {
 			// (sombras16) Comparacion de una lista con draws VS2: valida o veta el VS2 de la cascada, y NO cuenta para apagar
 			// la cascada (lo que no es VS2 ya esta validado por las demas). 8 buenas seguidas -> VS2 validado (va tambien en
 			// los tramos sustituidos); 3 malas seguidas -> VS2 vetado en esta cascada toda la partida (lo dibuja el emulador).
 			// (solo cobertura que falta -emulado mas cerca, nativo nunca-: ni buena ni mala; mala = algun pixel con el
 			// nativo mas cerca, un error de verdad)
-			if (!ok && r[2] == 0) {
+			if (neutra) { // (sombras23: solo cobertura que falta o <= 0,01 % de pixeles: ni buena ni mala)
 				++R.compared[c];
 				p.busy = false;
 				continue;
@@ -2448,14 +2456,24 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		R.draws[c] += p.draws;
 		if (r[1] > R.max_err[c]) R.max_err[c] = r[1];
 		// Validada para SUSTITUIR: 30 comparaciones seguidas sin "nativo mas cerca" (error) y >= 99,9 % iguales.
-		R.ok_run[c]   = ok ? R.ok_run[c] + 1 : 0;
+		R.ok_run[c]   = ok ? R.ok_run[c] + 1 : neutra ? R.ok_run[c] : 0;
 		RnSombras::g_ok_seguidas[c].store(static_cast<uint32_t>(std::min<uint64_t>(R.ok_run[c], 1u << 20u)), std::memory_order_relaxed);
-		if (!ok && RnSombras::g_proven[c].exchange(false)) RnSombras::FalloValidada(c); // (sombras22: bloqueada hasta un evento)
+		if (mala && RnSombras::g_proven[c].exchange(false)) RnSombras::FalloValidada(c); // (sombras22: bloqueada hasta un evento)
 		// (12-03) 8 comparaciones seguidas (antes 30); un error en una comparacion de control la devuelve a la emulada.
 		// (sombras22) no se vuelve a validar si fallo despues de validada (hasta el proximo evento o, con 3 fallos, nunca)
 		if (R.ok_run[c] >= 8 && !RnSombras::g_proven[c].load(std::memory_order_relaxed) && p.ep == RnSombras::EvEpoca() &&
 		    !RnSombras::g_bloqueo[c].load(std::memory_order_acquire) && !RnSombras::g_bloqueo_sesion[c].load(std::memory_order_acquire))
 			RnSombras::g_proven[c].store(true);
+		// (sombras23) Bloqueada por un fallo (no en la partida): vuelve a nativo con 32 buenas seguidas, una sola vez por evento
+		// (comparadas sin mostrar: el juego ve el emulador hasta entonces; un solo cambio, no ida y vuelta)
+		if (R.ok_run[c] >= 32 && p.ep == RnSombras::EvEpoca() && RnSombras::g_bloqueo[c].load(std::memory_order_acquire) &&
+		    !RnSombras::g_bloqueo_sesion[c].load(std::memory_order_acquire) && !RnSombras::g_rev_bloqueo[c].exchange(true)) {
+			RnSombras::g_bloqueo[c].store(false, std::memory_order_release);
+			RnSombras::g_proven[c].store(true);
+			std::printf("[rn-sombras] cascada %u: 32 comparaciones buenas seguidas tras su fallo: vuelve a nativo (una vez por evento; otro "
+			            "fallo la deja en el emulador hasta el proximo)\n", c);
+			std::fflush(stdout);
+		}
 		p.busy = false;
 	}
 	const auto now = std::chrono::steady_clock::now();
