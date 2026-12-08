@@ -1932,6 +1932,7 @@ inline LadoAb g_lado[2];
 inline thread_local bool t_muestreado = false;
 // (paso 3h) Primera pasada del envio (en seco): solo decidir si el cull PODRIA ir a nativo, sin efectos; motivo si no.
 inline thread_local bool t_seco        = false;
+inline thread_local bool t_en_envio = false; // (cull12: arriba, lo mira SalidaLista)
 inline thread_local bool t_forzar_muestra = false; // (paso 3j) DCB de verificacion: muestrear todos sus culls
 inline thread_local int  t_seco_motivo = -1;
 inline void NotaAsentado(uint64_t bits_at, bool lectura, uint64_t us) noexcept {
@@ -1987,6 +1988,21 @@ struct Cobertura {
 	std::atomic<uint64_t> total {0}, nativos {0}, no_por[CN] {};
 };
 inline Cobertura g_cob;
+// (cull12) Lo mismo solo en los 10 s posteriores a cada carga (ReiniciarMundo), acumulado de la partida.
+inline std::atomic<int64_t>  g_carga_ns {-1};
+inline std::atomic<uint64_t> g_cob_tc_total {0}, g_cob_tc_nat {0};
+[[nodiscard]] inline bool TrasCarga() noexcept {
+	const int64_t c = g_carga_ns.load(std::memory_order_relaxed);
+	return c >= 0 && AhoraNs() - c < 10'000'000'000ll;
+}
+inline void CobTotal(uint64_t n) noexcept {
+	g_cob.total.fetch_add(n, std::memory_order_relaxed);
+	if (TrasCarga()) g_cob_tc_total.fetch_add(n, std::memory_order_relaxed);
+}
+inline void CobNativos(uint64_t n) noexcept {
+	g_cob.nativos.fetch_add(n, std::memory_order_relaxed);
+	if (TrasCarga()) g_cob_tc_nat.fetch_add(n, std::memory_order_relaxed);
+}
 [[nodiscard]] inline float HizMax() noexcept {
 	static const float v = [] {
 		const char* e = std::getenv("KYTY_CULL_NATIVO_HIZ_MAX");
@@ -2101,6 +2117,15 @@ inline void MarcarLentosEnVuelo(int64_t ventana_ns) {
 }
 // (paso 2f) Pagina vigilada por la GPU (Memory::ReadFaults), puesto por renderCompute.cpp.
 inline bool (*g_vigilada)(uint64_t at, uint64_t n) = nullptr;
+// (cull12) Poseer una pagina de salida (lectura de vuelta de lo que la GPU escribio ahi; agc.cpp: Mem::TryReadbackRange).
+inline bool (*g_poseer)(uint64_t at, uint64_t n) = nullptr;
+[[nodiscard]] inline int64_t PoseerMs() noexcept {
+	static const int64_t v = [] {
+		const char* e = std::getenv("KYTY_CULL_NATIVO_POSEER_MS");
+		return e != nullptr ? static_cast<int64_t>(std::atoll(e)) : int64_t {40};
+	}();
+	return v;
+}
 // (paso 2f) Una salida PISADA (lo escrito por la CPU cambio antes de que el juego lo leyera) apaga el modo nativo para
 // toda la partida: todo vuelve al camino de la GPU.
 inline std::atomic<bool> g_pisado {false}; // (cull8) ya no se pone: la PISADA es por pagina (ver MarcarPisada)
@@ -2134,7 +2159,7 @@ struct Nat {
 	std::atomic<uint64_t> nativos {0}, rech[NN] {}, calc_ns {0}, espera_ns {0}, espera_max_ns {0}, escritos {0}, escritos_lentos {0},
 	    fallo_escritura {0}, tibios_tarde {0}, aplazadas {0}, fallo_etiqueta {0}, etiq_ns {0}, asent_nativo_saltado {0},
 	    asent_nativo_vigilado {0}, casc_nativos {0}, casc_gpu {0}, lod_espera_ns {0}, lod_tarde {0}, intactos {0}, pisados {0},
-	    etiq_no[8] {}, etiq_eop_espera {0}, grupo_ns[4] {}, grupo_n[2] {}, hook_ns[2] {}, hook_n[2] {}, fase_ns[8] {}, pag_cache {0}, pag_comprobadas {0}, pag_vigiladas {0};
+	    etiq_no[8] {}, etiq_eop_espera {0}, grupo_ns[4] {}, grupo_n[2] {}, hook_ns[2] {}, hook_n[2] {}, fase_ns[8] {}, pag_cache {0}, pag_comprobadas {0}, pag_vigiladas {0}, pag_poseidas {0};
 	std::vector<std::pair<uint64_t, uint64_t>> etiquetas; // (paso 2b) aplazadas: (direccion, valor), bajo m
 	int64_t                                    etiq_t0 = 0; // (paso 2d) cuando se aplazo la primera pendiente (bajo m)
 	std::atomic<uint64_t>                      etiq_lat_ns {0}, etiq_lat_max {0}, eop_pendientes {0};
@@ -2198,8 +2223,26 @@ struct SalGpu {
 };
 inline std::mutex&                          g_salgpu_m = *new std::mutex;
 inline std::vector<SalGpu>&                 g_salgpu   = *new std::vector<SalGpu>;
+// (cull12) Ultima escritura de un cull en la GPU por pagina de 4 KiB (para poseer la pagina: SalidaLista).
+inline std::array<std::atomic<uint64_t>, 8192>& g_pag_gpu_p  = *new std::array<std::atomic<uint64_t>, 8192>;
+inline std::array<std::atomic<int64_t>, 8192>&  g_pag_gpu_ns = *new std::array<std::atomic<int64_t>, 8192>;
+inline void NotaPagGpu(uint64_t at, uint64_t n) noexcept {
+	if (at < 0x10000 || n == 0) return;
+	const int64_t ahora = AhoraNs();
+	for (uint64_t p = at >> 12u; p <= (at + n - 1u) >> 12u; ++p) {
+		const size_t i = (p * 0x9e3779b97f4a7c15ull) >> 51u;
+		g_pag_gpu_p[i].store(p, std::memory_order_relaxed);
+		g_pag_gpu_ns[i].store(ahora, std::memory_order_relaxed);
+	}
+}
+// -1: la pagina no la escribio un cull en la GPU que se sepa (otra cosa: copia, put-in...); si no, ns de la ultima.
+[[nodiscard]] inline int64_t PagGpuNs(uint64_t p) noexcept {
+	const size_t i = (p * 0x9e3779b97f4a7c15ull) >> 51u;
+	return g_pag_gpu_p[i].load(std::memory_order_relaxed) == p ? g_pag_gpu_ns[i].load(std::memory_order_relaxed) : -1;
+}
 inline void NotaSalGpu(uint64_t at, uint64_t n, bool casc, bool render = false) {
 	if (at < 0x10000 || n == 0) return;
+	NotaPagGpu(at, n);
 	std::lock_guard lock(g_salgpu_m);
 	if (g_salgpu.size() >= 8192) g_salgpu.erase(g_salgpu.begin(), g_salgpu.begin() + 4096);
 	g_salgpu.push_back({at, n, AhoraNs(), casc, render});
@@ -2499,8 +2542,23 @@ inline bool SalidaLista(uint64_t at, uint64_t n, Limpio&& limpio, Ocupada&& ocup
 	// por bytes vecinos de la GPU: la lectura de vuelta / put-in de esa pagina trajo bytes viejos encima de los de la CPU.
 	// Vuelve la regla de v2b: nunca en una pagina vigilada (se mira SIEMPRE, tambien con la cache: es barato).
 	if (g_vigilada != nullptr && g_vigilada(at, n)) {
-		g_nat.pag_vigiladas.fetch_add(1, std::memory_order_relaxed);
-		return false;
+		// (cull12) La pagina esta vigilada porque un cull de la GPU de un fotograma anterior escribio ahi (ese cull ahora
+		// va a nativo): la salida nativa POSEE la pagina. Solo si TODAS sus paginas las escribio por ultima vez un cull en
+		// la GPU hace >= KYTY_CULL_NATIVO_POSEER_MS (40: el juego ya espero esa GPU en 0xab6080, sin espera aqui): se traen
+		// sus bytes (la lectura de vuelta que haria un fallo de lectura) y la pagina deja de estar vigilada. Si la escribio
+		// otra cosa (copia/put-in del juego, otro dispatch) o es reciente: a la GPU como antes.
+		const int64_t ahora0 = AhoraNs();
+		bool          poseible = t_en_envio && g_poseer != nullptr && PoseerMs() > 0; // (solo el hilo del juego, en el envio)
+		for (uint64_t p = at >> 12u; poseible && p <= (at + n - 1u) >> 12u; ++p) {
+			const int64_t w = PagGpuNs(p);
+			if (w < 0 || ahora0 - w < PoseerMs() * 1'000'000ll) poseible = false;
+		}
+		const uint64_t pa = at & ~0xfffull, pn = ((at + n + 0xfffu) & ~0xfffull) - pa;
+		if (!poseible || !g_poseer(pa, pn) || g_vigilada(at, n)) {
+			g_nat.pag_vigiladas.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		g_nat.pag_poseidas.fetch_add(1, std::memory_order_relaxed);
 	}
 	const int64_t ahora = AhoraNs();
 	bool          todas = true;
@@ -3104,7 +3162,6 @@ struct Lote {
 	std::atomic<uint64_t> limpios {0}, sucios {0}, rotos_2a {0}, ns_seco {0}, motivo[NN + 1] {}, verif_n {0}, verificados {0};
 };
 inline Lote g_lote;
-inline thread_local bool t_en_envio = false;
 inline std::array<std::atomic<uint64_t>, 8192>& g_reclamos = *new std::array<std::atomic<uint64_t>, 8192>;
 inline std::array<std::atomic<uint64_t>, 8192>& g_vistos   = *new std::array<std::atomic<uint64_t>, 8192>;
 inline size_t Hueco(uint64_t a) noexcept { return static_cast<size_t>((a >> 4u) * 0x9e3779b97f4a7c15ull >> 51u); }
@@ -3356,7 +3413,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					g_env.ns_trad.fetch_add(static_cast<uint64_t>(AhoraNs() - ta0), std::memory_order_relaxed);
 					MarcarVisto(ta);
 					if (cull || casc) {
-						g_cob.total.fetch_add(1, std::memory_order_relaxed);
+						CobTotal(1);
 						if (!hacer_nativo) g_cob.no_por[CParado].fetch_add(1, std::memory_order_relaxed);
 					}
 					bool mx_nat = false;
@@ -3398,7 +3455,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0);
 							g_env.reclamados.fetch_add(1, std::memory_order_relaxed);
 							g_mixto.nativos.fetch_add(1, std::memory_order_relaxed);
-							g_cob.nativos.fetch_add(1, std::memory_order_relaxed);
+							CobNativos(1);
 						} else {
 							g_cob.no_por[CConsumir].fetch_add(1, std::memory_order_relaxed);
 							g_lote.rotos_2a.fetch_add(1, std::memory_order_relaxed);
@@ -3432,7 +3489,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						if (hecho) {
 							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0);
 							g_env.reclamados.fetch_add(1, std::memory_order_relaxed);
-							g_cob.nativos.fetch_add(1, std::memory_order_relaxed);
+							CobNativos(1);
 						} else {
 							g_cob.no_por[CConsumir].fetch_add(1, std::memory_order_relaxed);
 							g_lote.rotos_2a.fetch_add(1, std::memory_order_relaxed);
@@ -3507,7 +3564,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 		} else if (!t_lote.empty()) {
 			const uint64_t seq = g_lod_enviados.load(std::memory_order_relaxed); // los LOD de este DCB ya en la cola
 			for (const auto& [ta_r, s0]: reclamos) Reclamar(ta_r, s0);
-			g_cob.nativos.fetch_add(reclamos.size(), std::memory_order_relaxed);
+			CobNativos(reclamos.size());
 			g_env.reclamados.fetch_add(reclamos.size(), std::memory_order_relaxed);
 			ArrancarGrupo(escribir, crudo);
 			std::lock_guard lock(g_nat.m);
@@ -3691,6 +3748,19 @@ inline void InformeAb(double fot_total) {
 			            "medir saltadas (1 por objeto cada 2 s) %llu\n",
 			            static_cast<double>(ct) / f, static_cast<double>(cn) / f, ct ? 100.0 * static_cast<double>(cn) / static_cast<double>(ct) : 0.0,
 			            static_cast<double>(cno) / f, cp.empty() ? "ninguno" : cp.c_str(), static_cast<unsigned long long>(hm));
+			// (cull12) % nativo en los 10 s tras cada carga (acumulado), paginas de salida poseidas y coste del cull por fotograma
+			// (load, sin consumir: las otras lineas los vacian): render = gancho del emulador (A+D); juego = envio (EnEnvio);
+			// grupo = hilos del calculo nativo (prioridad minima).
+			const uint64_t tt = g_cob_tc_total.load(std::memory_order_relaxed), tn = g_cob_tc_nat.load(std::memory_order_relaxed);
+			const double   rr = static_cast<double>(g_nat.hook_ns[0].load(std::memory_order_relaxed) + g_nat.hook_ns[1].load(std::memory_order_relaxed)) / 1e6 / f;
+			const double   ee = static_cast<double>(g_env.ns.load(std::memory_order_relaxed)) / 1e6 / f;
+			const double   gg = static_cast<double>(g_nat.grupo_ns[0].load(std::memory_order_relaxed) + g_nat.grupo_ns[1].load(std::memory_order_relaxed) +
+			                                        g_nat.grupo_ns[2].load(std::memory_order_relaxed)) / 1e6 / f;
+			std::printf("[cull-mixto] tras carga (10 s, acumulado): %.1f %% nativo (%llu de %llu) | paginas de salida poseidas %llu | coste ms/fot: "
+			            "render %.3f, envio (juego) %.3f, grupo %.3f, CPU total %.3f\n",
+			            tt ? 100.0 * static_cast<double>(tn) / static_cast<double>(tt) : 0.0, static_cast<unsigned long long>(tn),
+			            static_cast<unsigned long long>(tt), static_cast<unsigned long long>(g_nat.pag_poseidas.exchange(0, std::memory_order_relaxed)),
+			            rr, ee, gg, rr + ee + gg);
 		}
 		// (12-08 cull5) Por que no podian (motivo de cada cull de la primera pasada) y lo aceptado de la HiZ.
 		std::string des;
@@ -3994,7 +4064,10 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 		const uint64_t    ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
 		std::array<Vs, 2> t2 {};
 		if (ta < 0x10000 || !crudo(ta, t2.data(), sizeof(t2)) || HizObjeto(t2[1].Base()) >= 0.0f) return;
-		if (HizAceptar() && !MuestraHizToca(t2[1].Base(), AhoraNs())) {
+		// (cull12) Con la HiZ aceptada (superconjunto) la muestra de un objeto sin HiZ medida ya NO va a la GPU por defecto:
+		// rompia el lote de su DCB (tras cada carga todos los objetos estan sin medir). KYTY_CULL_NATIVO_MUESTRA_HIZ=1 la vuelve.
+		static const bool muestra_hiz = [] { const char* e = std::getenv("KYTY_CULL_NATIVO_MUESTRA_HIZ"); return e != nullptr && e[0] == '1'; }();
+		if (HizAceptar() && (!muestra_hiz || !MuestraHizToca(t2[1].Base(), AhoraNs()))) {
 			g_hiz_muestra_saltadas.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
@@ -4546,6 +4619,7 @@ inline void ReiniciarMundo(const char* por) {
 	size_t n_cola = 0;
 	{ std::lock_guard l(g_cola.m); n_cola = g_cola.q.size(); g_cola.q.clear(); } // (muestras aun sin calcular: del mundo viejo)
 	const uint64_t k = g_reinicios.fetch_add(1, std::memory_order_relaxed) + 1;
+	g_carga_ns.store(AhoraNs(), std::memory_order_relaxed); // (cull12)
 	std::printf("[cull-nativo] REINICIO por cambio de mundo (%s, n.o %llu): vaciado estado del LOD (%zu instancias, %zu objetos), "
 	            "mapas de salidas/traducciones/HiZ/camara/escritos, cola de la muestra (%zu); cada objeto vuelve a nativo al calentar\n",
 	            por != nullptr ? por : "?", static_cast<unsigned long long>(k), n_est, n_bl, n_cola);

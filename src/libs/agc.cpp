@@ -4282,6 +4282,8 @@ static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
 static void CullNativoEnvio(const uint32_t* dcb, uint32_t dw, int cola = 0) {
 	if (!CullNativo::Verificar()) return;
 	namespace Mem = Libs::LibKernel::Memory;
+	if (CullNativo::g_poseer == nullptr) // (cull12) poseer una pagina de salida vieja de la GPU: su lectura de vuelta
+		CullNativo::g_poseer = [](uint64_t at, uint64_t n) { return Mem::TryReadbackRange(at, n); };
 	CullNativo::EnEnvio(
 	    dcb, dw, [](uint64_t at, void* out, uint64_t n) { return Mem::TryReadBackingToHost(at, out, n); },
 	    [](uint64_t at, uint64_t n) { return Mem::ReadFaults(at, n); },
