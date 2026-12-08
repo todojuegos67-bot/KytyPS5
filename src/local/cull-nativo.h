@@ -95,9 +95,9 @@ constexpr uint64_t HashCull = 0xf133d4a008c3259dull; // 01.007.000 (E:\dsdump)
 		// manejador generico de excepciones, no la causa. Sin PDB no se puede atar a una linea: sigue APAGADO.
 		// (04/12 08:38) APAGADO por defecto: se colgo tras volver de Boss Rush (log 20261204-082154-306) y otra vez
 		// con 1eafede75. Solo con KYTY_CULL_NATIVO=1 o en A/B.
-		const bool  on = v != nullptr && v[0] == '1';
-		std::printf(on ? "[cull-nativo] encendido (KYTY_CULL_NATIVO=1)\n"
-		               : "[cull-nativo] apagado por defecto (KYTY_CULL_NATIVO=1 lo enciende)\n");
+		const bool  on = !(v != nullptr && v[0] == '0'); // (cull8) ENCENDIDO por defecto; KYTY_CULL_NATIVO=0 lo apaga
+		std::printf(on ? "[cull-nativo] encendido por defecto (KYTY_CULL_NATIVO=0 lo apaga)\n"
+		               : "[cull-nativo] apagado (KYTY_CULL_NATIVO=0)\n");
 		std::fflush(stdout);
 		return on;
 	}();
@@ -1958,7 +1958,7 @@ inline auto&       g_hiz   = *new std::unordered_map<uint64_t, HizObj>;
 [[nodiscard]] inline bool MixtoOn() noexcept {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_CULL_NATIVO_MIXTO");
-		return v != nullptr && v[0] == '1';
+		return !(v != nullptr && v[0] == '0'); // (cull8) el mixto es el modo normal
 	}();
 	return on;
 }
@@ -2025,16 +2025,43 @@ inline void LodFalloQuitar(uint64_t r, uint64_t p) {
 		if (const auto it = g_lodf.find(k); k != 0 && it != g_lodf.end() && t - it->second < 1'000'000'000ll) return true;
 	return false;
 }
-enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NGrandes, NHizDesc, NHizMucho, NLote, NLodInseguro, NVerif, NN };
+enum MotNat : int { NRutaB, NForma, NTabla, NCb, NTrozos, NSalidas, NFrio, NLodAtrasado, NMuestra, NGrandes, NHizDesc, NHizMucho, NLote, NLodInseguro, NVerif, NPisada, NN };
 inline const char* const kMotNat[NN] = {"ruta B vista", "forma", "tabla", "CB", "trozos escritos por la GPU", "salidas con bytes de la GPU (o put-in)",
                                         "LOD frio/desconocido", "LOD del hilo aparte atrasado", "muestra de verificacion", "trozos de mas de 8 MiB",
                                         "objeto sin medir su HiZ", "la HiZ quita mucho en el objeto", "DCB con alguno a la GPU (todo o nada)",
-                                        "LOD que puede diferir de la GPU (camara movida o en transicion)", "DCB de verificacion (1 de 64)"};
+                                        "LOD que puede diferir de la GPU (camara movida o en transicion)", "DCB de verificacion (1 de 64)",
+                                        "salida PISADA antes (por pagina, 30 s)"};
 // (paso 2f) Pagina vigilada por la GPU (Memory::ReadFaults), puesto por renderCompute.cpp.
 inline bool (*g_vigilada)(uint64_t at, uint64_t n) = nullptr;
 // (paso 2f) Una salida PISADA (lo escrito por la CPU cambio antes de que el juego lo leyera) apaga el modo nativo para
 // toda la partida: todo vuelve al camino de la GPU.
-inline std::atomic<bool> g_pisado {false};
+inline std::atomic<bool> g_pisado {false}; // (cull8) ya no se pone: la PISADA es por pagina (ver MarcarPisada)
+// (cull8) PISADA / FALTA REAL por pagina de 4 KiB: solo esas paginas van a la GPU durante 30 s; el resto sigue nativo.
+inline std::mutex& g_pis_m = *new std::mutex;
+inline std::unordered_map<uint64_t, int64_t>& g_pis = *new std::unordered_map<uint64_t, int64_t>;
+inline std::atomic<uint64_t> g_pis_n {0}, g_pis_marcas {0};
+inline void MarcarPisada(uint64_t at, uint64_t n) {
+	if (at < 0x10000) return;
+	if (n == 0) n = 4;
+	const int64_t t = AhoraNs();
+	std::lock_guard l(g_pis_m);
+	for (uint64_t pg = at >> 12u; pg <= (at + n - 1u) >> 12u; ++pg) g_pis[pg] = t;
+	g_pis_n.store(g_pis.size(), std::memory_order_relaxed);
+	g_pis_marcas.fetch_add(1, std::memory_order_relaxed);
+}
+[[nodiscard]] inline bool PaginaPisada(uint64_t at, uint64_t n) {
+	if (g_pis_n.load(std::memory_order_relaxed) == 0 || at < 0x10000) return false;
+	if (n == 0) n = 4;
+	const int64_t t = AhoraNs();
+	std::lock_guard l(g_pis_m);
+	for (uint64_t pg = at >> 12u; pg <= (at + n - 1u) >> 12u; ++pg)
+		if (const auto it = g_pis.find(pg); it != g_pis.end()) {
+			if (t - it->second < 30'000'000'000ll) return true;
+			g_pis.erase(it);
+			g_pis_n.store(g_pis.size(), std::memory_order_relaxed);
+		}
+	return false;
+}
 struct Nat {
 	std::atomic<uint64_t> nativos {0}, rech[NN] {}, calc_ns {0}, espera_ns {0}, espera_max_ns {0}, escritos {0}, escritos_lentos {0},
 	    fallo_escritura {0}, tibios_tarde {0}, aplazadas {0}, fallo_etiqueta {0}, etiq_ns {0}, asent_nativo_saltado {0},
@@ -2122,8 +2149,9 @@ inline void ComprobarNativa(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego)
 	if (n == 0 || !leer_juego(at, g.data(), n)) return;
 	const bool igual = std::memcmp(g.data(), esc.data(), n) == 0;
 	(igual ? g_nat.intactos : g_nat.pisados).fetch_add(1, std::memory_order_relaxed);
-	if (!igual && !g_pisado.exchange(true)) {
-		std::printf("[cull-nativo-ab] salida PISADA: modo nativo APAGADO para toda la partida (todo a la GPU como siempre)\n");
+	if (!igual) MarcarPisada(at, n);
+	if (!igual && g_pis_marcas.load() <= 20) {
+		std::printf("[cull-nativo-ab] salida PISADA 0x%llx: solo sus paginas a la GPU 30 s (el resto sigue nativo)\n", static_cast<unsigned long long>(at));
 		std::fflush(stdout);
 	}
 	if (!igual) {
@@ -2470,6 +2498,7 @@ inline bool ConsumirCascada(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hilos
 	for (int k = 0; k < 2; ++k) {
 		ins.salidas[k] = t[k].Base();
 		if (ins.salidas[k] < 0x10000 || !SalidaLista(ins.salidas[k], uint64_t {gx} * 4u, limpio, ocupada)) return no(NSalidas);
+		if (PaginaPisada(ins.salidas[k], uint64_t {gx} * 4u)) return no(NPisada); // (cull8) por objeto/pagina
 	}
 	// El u16: bufer de la CPU (comprobado sin GPU, leido por el grupo de hilos) o el par del LOD nativo.
 	const uint64_t n8     = std::min<uint64_t>(s8v.Records(), (uint64_t {1} << 20u) / std::max<uint32_t>(1u, s8v.Stride())) * s8v.Stride();
@@ -2604,6 +2633,7 @@ inline bool ConsumirPrincipal(const uint32_t* sgpr, uint32_t nsgpr, uint32_t hil
 	for (int k = 0; k < 4; ++k) {
 		ins.salidas[k] = t[2 + k].Base();
 		if (ins.salidas[k] < 0x10000 || !SalidaLista(ins.salidas[k], uint64_t {gx} * 4u, limpio, ocupada)) return no(NSalidas);
+		if (PaginaPisada(ins.salidas[k], uint64_t {gx} * 4u)) return no(NPisada); // (cull8) por objeto/pagina
 	}
 	Fase(FSalidas);
 	// El LOD de su objeto: el hilo aparte al dia con lo traducido hasta aqui, y el objeto caliente.
@@ -4013,7 +4043,9 @@ inline void Comparar(uint64_t at, uint64_t bytes, LeerJuego&& leer_juego, Crudo&
 				const uint32_t i = w * 32u + static_cast<uint32_t>(std::countr_zero(f));
 				const bool real = !(i < r->frontera.size() && r->frontera[i]);
 				(real ? g_faltan_reales : g_faltan_frontera).fetch_add(1, std::memory_order_relaxed);
-				if (real && r->verif && r->completo && !g_pisado.exchange(true)) { // (paso 3j)
+				if (real && r->verif && r->completo) { // (paso 3j; cull8: por pagina, no global)
+					MarcarPisada(at, uint64_t {n} * 4u);
+					if (r->tabla != 0) MarcarPisada(r->tabla, 96);
 					std::printf("[cull-nativo-ab] FALTA REAL en un DCB de verificacion (dispatch %llu, salida %d, trozo %u): modo nativo APAGADO "
 					            "para toda la partida\n",
 					            static_cast<unsigned long long>(r->seq), k, i);
