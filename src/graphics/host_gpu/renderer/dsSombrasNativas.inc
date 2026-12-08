@@ -1960,6 +1960,7 @@ struct RnsState {
 	// (12-03) muestra del pixel central (A nativa, B emulada) de la ultima comparacion y racha de comparaciones malas
 	float    muestra_a[4] {}, muestra_b[4] {};
 	uint32_t mal_run[4] {};
+	uint32_t reintento_visto[4] {}; // (12-08e) RnSombras::g_reintento visto
 	// (12-07b) comparaciones con "nativo mas cerca" separadas por el mayor |A-B| de esos pixeles (resultado [5]):
 	// <= cota de sesgo (pendiente * 2^-16 + 2^-20: lo que mueve un sesgo de pendiente distinto en un triangulo normal)
 	// = sesgo/estado de rasterizado; mas = geometria (otra malla/LOD/fundido/cara). Solo informe: no toca la validacion.
@@ -2217,8 +2218,13 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			if (nmax <= cota) ++R.cmp_sesgo[c], R.px_sesgo[c] += r[2];
 			else ++R.cmp_geom[c], R.px_geom[c] += r[2];
 		}
+		if (const uint32_t ri = RnSombras::g_reintento[c].load(std::memory_order_relaxed); ri != R.reintento_visto[c]) {
+			R.reintento_visto[c] = ri; // (12-08e: la cascada se vuelve a probar: rachas desde cero)
+			R.mal_run[c] = 0, R.ok_run[c] = 0;
+		}
 		R.mal_run[c] = uint64_t {r[2]} * 100u > p.pixels ? R.mal_run[c] + 1u : 0u;
 		if (R.mal_run[c] >= 8 && !RnSombras::g_apagada[c].exchange(true)) {
+			RnSombras::Apagar(c, 1);
 			std::printf("[rn-sombras] cascada %u APAGADA: 8 comparaciones seguidas con el nativo mas cerca en mas del 1 %% de los pixeles (ultima: iguales %u de "
 			            "%llu, nativo mas cerca %u, emulado mas cerca %u; pixel central A %g B %g). Ver [rn-sombras-diag].\n",
 			            c, r[0], static_cast<unsigned long long>(p.pixels), r[2], r[3], double(R.muestra_a[c]), double(R.muestra_b[c]));
@@ -2435,6 +2441,7 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 		if (tipo == RnSombras::TFin && R.t_ini[c] != 0) {
 			RnSombras::g_ns_emu[c].fetch_add(ahora - R.t_ini[c], std::memory_order_relaxed);
 			RnSombras::g_n_emu[c].fetch_add(1, std::memory_order_relaxed);
+			RnSombras::g_draws_emu[c].fetch_add(draws, std::memory_order_relaxed);
 			R.t_ini[c] = 0;
 		}
 		if (tipo == RnSombras::TSustituir) R.t_sus[c] = ahora;

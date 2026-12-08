@@ -186,14 +186,15 @@ uint64_t NativeOffloadDrop(uint64_t vaddr, uint64_t size, uint64_t* refused);
 bool     NativeOffloadWrite(uint64_t vaddr, const void* data, uint64_t size);
 } // namespace Libs::LibKernel::Memory
 
+#include "local/nativas-on.h"
+
 namespace MallaNativa {
 
 inline bool On() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_MALLA_NATIVA");
-		return v != nullptr && v[0] == '1'; // (08/12 b) APAGADO por defecto: crash GPU (Device fault, read invalid 0x631a000 sin ningun bufer BDA que la contenga = coherente con un VkBuffer de malla, que se crea sin BDA y no entra en el registro de fallos) en el log 20261208-023813-458 (b067222, ~21 s en Boletaria) y device lost en 20261207-062550-310 y 073153-911, los tres con MALLA-NATIVA encendida. =1 lo enciende. Antes: (08/12) ENCENDIDO por defecto otra vez (lo pide el usuario; VRAM: [vram-emu] 'bufferCache propios' 20-48 MiB en 060114-173 y 194541-324; los 768 MiB de 'otros' son el anillo ReBAR, no esto); KYTY_MALLA_NATIVA=0 lo apaga. (mem28) estuvo APAGADO. Antes: (07/12) ENCENDIDO por defecto: probado por el usuario (log 20261207-060114-173: 99,8 % de mallas nativas, sin fallos graficos, reescritos tras soltar 0); KYTY_MALLA_NATIVA=0 lo apaga
-	}();
-	return on;
+	// (12-08e) local/nativas-on.h: ENCENDIDA por defecto en Demon's Souls desde el lanzador (KYTY_MALLA_NATIVA=0 la apaga);
+	// validada por el usuario (logs 20261208-072242-664 y -074724-840, sin cierres). Antes: (08/12 b) APAGADA por defecto por
+	// el crash de GPU del log 20261208-023813-458 (b067222) y los device lost de 20261207-062550-310 / 073153-911.
+	return NativasOn::Malla();
 }
 
 // (fase 1h) Reserva de VRAM para mallas: dentro de ella (VRAM de mallas + bloque <= reserva) un bloque se crea mientras

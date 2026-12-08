@@ -33,7 +33,7 @@ bool              g_ab      = false;
 	int         m  = (v != nullptr && (v[0] == '1' || v[0] == '2')) ? v[0] - '0' : 0;
 	// (12-08) KYTY_SOMBRAS_NATIVAS=1: el interruptor unico de la prueba = modo 2 (VERIFICAR hasta validar, luego SUSTITUIR
 	// con control 1/16..1/128 y firma por lista). Apagado por defecto.
-	if (const char* sn = std::getenv("KYTY_SOMBRAS_NATIVAS"); sn != nullptr && sn[0] == '1') m = 2;
+	if (NativasOn::Sombras()) m = 2; // (12-08e: encendidas por defecto desde el lanzador; =0 las apaga: local/nativas-on.h)
 	// (12-03) KYTY_RN_SOMBRAS_SUSTITUIR=1: modo 2 (SUSTITUIR en las cascadas validadas; las demas VERIFICAR)
 	if (const char* sv = std::getenv("KYTY_RN_SOMBRAS_SUSTITUIR"); sv != nullptr && sv[0] == '1' && (m != 0 || (ab != nullptr && std::strstr(ab, "KYTY_RN_SOMBRAS_AB") != nullptr))) m = 2;
 	g_ab           = ab != nullptr && std::strstr(ab, "KYTY_RN_SOMBRAS_AB") != nullptr;
@@ -300,17 +300,39 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 			for (uint32_t k = 0; k < 4; ++k) {
 				const uint64_t v = g_c[k][CDrawsVistos].load(), sd = g_c[k][CDrawsSus].load();
 				const uint64_t ne = g_n_emu[k].load(), nse = g_ns_emu[k].load(), nsu = g_ns_sus[k].load(), nu = g_n_sus[k].load();
+				const uint64_t de = g_draws_emu[k].load();
 				const double   me = ne != 0 ? double(nse) / 1e6 / double(ne) : 0.0;
 				const double   mu = nu > prev_n_sus[k] ? double(nsu - prev_ns_sus[k]) / 1e6 / double(nu - prev_n_sus[k]) : 0.0;
 				const double   tf = double(nu - prev_n_sus[k]) / nf;
+				// (12-08e) AHORRO REAL del hilo de render. Antes: (ms por tramo emulado - ms por tramo nativo) x tramos/f; con
+				// varios tramos por instancia (12-08d) el "tramo emulado" medido es la cascada ENTERA (de su primer draw al
+				// corte, en las listas de control) y se multiplicaba por 11 tramos/f: 42,8 ms/f en c3 (imposible). Ahora:
+				// coste del emulador por DRAW (ms de los tramos de control / sus draws) x draws nativos por fotograma, menos lo
+				// que el hilo de render gasta en los tramos nativos por fotograma.
+				const double   ms_draw_emu = de != 0 ? double(nse) / 1e6 / double(de) : 0.0;
+				const double   nat_df      = double(sd - prev_s[k]) / nf;
+				const double   nat_msf     = double(nsu - prev_ns_sus[k]) / 1e6 / nf;
+				const double   ahorro      = std::max(0.0, ms_draw_emu * nat_df - nat_msf);
+				const uint32_t por = g_apagada_por[k].load(), veces = g_apagada_veces[k].load();
+				char           ap[200];
+				if (g_apagada[k].load())
+					std::snprintf(ap, sizeof(ap), "SI (por %s; %u vez/veces; %s)",
+					              por == 1 ? "8 comparaciones malas seguidas: nativo mas cerca en >1 % px" : "tope de listas de control sin validar",
+					              veces, veces <= 4u ? "se vuelve a probar a los 60 s" : "ya no se reintenta");
+				else if (veces != 0)
+					std::snprintf(ap, sizeof(ap), "no (se apago %u vez/veces, la ultima por %s; reintentando)", veces,
+					              por == 1 ? "8 comparaciones malas" : "tope de control");
+				else
+					std::snprintf(ap, sizeof(ap), "no");
 				std::printf("[sombras-cascadas] cascada %u: draws %llu, nativos sin traducir %llu = %.1f %% | indirectos en listas %llu, grabados "
-				            "%llu | hilo de render por tramo: emulado %.3f ms, nativo %.3f ms, tramos nativos/f %.2f -> ahorro %.3f ms/f | control: "
+				            "%llu | hilo de render: emulado %.4f ms/draw (control: %.3f ms por tramo, %llu draws en %llu), nativo %.3f ms/f "
+				            "(%.3f ms por tramo, %.2f tramos/f, %.0f draws/f) -> ahorro %.3f ms/f | control: "
 				            "validada %s, listas de control %u, apagada %s, recortadas %llu | TRAMOS (12-08d, %s): de mas %llu (%.2f por instancia); "
 				            "huecos (los dibuja el emulador): sin describir %llu, raro/bloque %llu, otra camara %llu, sin malla/textura/args %llu, "
 				            "indirecto pegado %llu, tras el tope %llu\n",
 				            k, w(v - prev_v[k]), w(sd - prev_s[k]), v > prev_v[k] ? 100.0 * double(sd - prev_s[k]) / double(v - prev_v[k]) : 0.0,
-				            w(g_c[k][CIndDescritos].load()), w(g_c[k][CIndGrabados].load()), me, mu, tf, me > 0.0 && tf > 0.0 ? (me - mu) * tf : 0.0,
-				            g_proven[k].load() ? "SI" : "no", g_verif_listas[k].load(), g_apagada[k].load() ? "SI" : "no", w(g_c[k][CRecortadas].load()),
+				            w(g_c[k][CIndDescritos].load()), w(g_c[k][CIndGrabados].load()), ms_draw_emu, me, w(de), w(ne), nat_msf, mu, tf, nat_df, ahorro,
+				            g_proven[k].load() ? "SI" : "no", g_verif_listas[k].load(), ap, w(g_c[k][CRecortadas].load()),
 				            TramosOn() ? "SI" : "no", w(g_c[k][CTramosExtra].load()),
 				            g_c[k][CTramos].load() ? double(g_c[k][CTramosExtra].load()) / double(std::max<uint64_t>(1, g_c[k][CTramos].load() - g_c[k][CTramosExtra].load())) : 0.0,
 				            w(g_c[k][CHuecoDesc].load()), w(g_c[k][CHuecoRaro].load()), w(g_c[k][CHuecoCam].load()), w(g_c[k][CHuecoMalla].load()),
@@ -321,7 +343,26 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 			std::fflush(stdout);
 		}
 	}
-	if (g_apagada[c].load(std::memory_order_relaxed)) return Suma(c, CApagadas); // (imagen distinta: ni lista ni GPU)
+	if (g_apagada[c].load(std::memory_order_relaxed)) {
+		// (12-08e) Reintento: a los 60 s de apagarse, hasta 4 veces por partida, la cascada vuelve a VERIFICAR (sin tocar la
+		// imagen del juego hasta 8 comparaciones buenas seguidas). Un apagado al cargar (log 074724-840: c2 en el Nexo)
+		// ya no la deja fuera toda la partida; si sigue mal, se vuelve a apagar con su motivo.
+		const uint64_t ahora = RnEnvio::AhoraNs(), t = g_apagada_ns[c].load(std::memory_order_relaxed);
+		if (Modo() == 2 && !VerificarOn() && t != 0 && ahora - t > 60'000'000'000ull && g_apagada_veces[c].load(std::memory_order_relaxed) <= 4u) {
+			uint64_t esperado = t;
+			if (g_apagada_ns[c].compare_exchange_strong(esperado, 0, std::memory_order_relaxed)) {
+				g_verif_listas[c].store(0, std::memory_order_relaxed);
+				g_proven[c].store(false, std::memory_order_relaxed);
+				g_reintento[c].fetch_add(1, std::memory_order_relaxed);
+				g_apagada[c].store(false, std::memory_order_release);
+				std::printf("[rn-sombras] cascada %u: se vuelve a PROBAR (intento %u; se apago por %s): compara con el emulador "
+				            "sin tocar la imagen hasta 8 comparaciones buenas seguidas\n",
+				            c, g_apagada_veces[c].load(), g_apagada_por[c].load() == 1 ? "8 comparaciones malas seguidas" : "no validarse en las listas de control");
+				std::fflush(stdout);
+			}
+		}
+		if (g_apagada[c].load(std::memory_order_relaxed)) return Suma(c, CApagadas); // (imagen distinta: ni lista ni GPU)
+	}
 	// (12-03) Sustituida, pero 1 de cada 16 instancias sigue VERIFICANDO: un error la devuelve a la emulada (g_proven = false).
 	static std::atomic<uint32_t> n_sus[4] {};
 	if (Modo() == 2 && !VerificarOn()) {
@@ -336,6 +377,7 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 			e.sustituir = true;
 		} else {
 			if (!probada && g_verif_listas[c].load(std::memory_order_relaxed) >= kVerifTope && !g_apagada[c].exchange(true)) {
+				Apagar(c, 2);
 				std::printf("[rn-sombras] cascada %u APAGADA: %u listas de control sin 8 comparaciones buenas seguidas (la dibuja el emulador, sin coste)\n",
 				            c, kVerifTope);
 				std::fflush(stdout);

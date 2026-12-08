@@ -25,7 +25,10 @@
 // recompilado operacion por operacion en gpu_ds_sombras.vert (notas-sombras-nativas.md §3). Lo que no se describe (XPR,
 // VirtualGeo, particulas, skinning, recorte alfa) queda "omitido": en =1 sale como "emulado mas cerca" (cobertura que
 // falta), nunca como error; en =2 impide sustituir esa instancia.
+#include "local/nativas-on.h"
+
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -228,6 +231,21 @@ inline void PublicarDynPrimero(uint32_t c, uint32_t cull, uint32_t face, uint32_
 // (12-03, log 20261203-205912-171: iguales 0 %) Cascada apagada por el hilo de render: 8 comparaciones seguidas con menos
 // del 50 % de pixeles iguales (la imagen nativa esta mal: no se sigue grabando ni gastando GPU en ella esta partida).
 inline std::atomic<bool> g_apagada[4] {};
+// (12-08e, log 20261208-074724-840: la cascada 2 se apago al cargar el Nexo (m01) con 8 comparaciones malas y siguio
+// apagada TODA la partida -"draws 0" en Boletaria-) Por que se apago (0 nunca, 1 = 8 comparaciones seguidas con el nativo
+// mas cerca, 2 = tope de listas de control sin validar), cuantas veces y cuando (ns de RnEnvio::AhoraNs). El hilo del juego
+// la vuelve a PROBAR (solo comparando: la imagen del juego no cambia hasta 8 buenas seguidas) a los 60 s, hasta 4 veces
+// por partida; g_reintento sube en cada intento y el hilo de render pone a 0 sus rachas (mal_run / ok_run) al verlo.
+inline std::atomic<uint32_t> g_apagada_por[4] {}, g_apagada_veces[4] {}, g_reintento[4] {};
+inline std::atomic<uint64_t> g_apagada_ns[4] {};
+inline void Apagar(uint32_t c, uint32_t por) {
+	if (c >= 4) return;
+	const uint64_t ahora_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                                    std::chrono::steady_clock::now().time_since_epoch()).count()); // (= RnEnvio::AhoraNs)
+	g_apagada_por[c].store(por, std::memory_order_relaxed);
+	g_apagada_ns[c].store(ahora_ns, std::memory_order_relaxed);
+	g_apagada_veces[c].fetch_add(1, std::memory_order_relaxed);
+}
 inline std::atomic<uint32_t> g_verif_listas[4] {}; // (12-08c) listas de control grabadas en modo automatico (tope -> apagar)
 // SUSTITUIR: la vista de la capa de la imagen del juego de cada cascada (la del ultimo punto de fin) y si esta validada.
 inline std::atomic<uint64_t> g_emu_view[4] {};
@@ -398,10 +416,9 @@ struct MallaGpu {
 // Los MallaGpu de args llevan entrada = ArgsEntrada.
 [[nodiscard]] inline bool IndOn() { // (lo mismo que RenderNativo::SombrasIndOn, para el hilo de render)
 	static const bool on = [] {
-		const char* a = std::getenv("KYTY_SOMBRAS_NATIVAS");
 		const char* b = std::getenv("KYTY_RN_SOMBRAS_IND");
 		if (b != nullptr && b[0] == '0') return false;
-		return (a != nullptr && a[0] == '1') || (b != nullptr && b[0] == '1');
+		return NativasOn::Sombras() || (b != nullptr && b[0] == '1');
 	}();
 	return on;
 }
@@ -458,6 +475,9 @@ inline std::atomic<uint64_t>  g_alias_usadas {0}, g_alias_choque {0};
 inline std::atomic<uint32_t>  g_ok_seguidas[4] {};
 // (12-07i) Ahorro: ns del hilo de render por tramo emulado (de inicio a fin, al verificar) y por tramo sustituido.
 inline std::atomic<uint64_t>  g_ns_emu[4] {}, g_n_emu[4] {}, g_ns_sus[4] {}, g_n_sus[4] {};
+// (12-08e) draws de los tramos emulados medidos (los de su lista de control: del primer draw descrito al corte, todos
+// descritos): coste del emulador POR DRAW = g_ns_emu / g_draws_emu (el ahorro de [sombras-cascadas] sale de ahi).
+inline std::atomic<uint64_t>  g_draws_emu[4] {};
 inline std::mutex&            g_mg_mx   = *new std::mutex;
 inline std::vector<MallaGpu>& g_mg_cola = *new std::vector<MallaGpu>;
 inline std::atomic<uint64_t>  g_mg_pedidas {0}, g_mg_copiadas {0}, g_mg_sin_bufer {0};

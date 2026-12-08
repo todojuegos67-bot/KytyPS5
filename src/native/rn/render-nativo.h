@@ -72,7 +72,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <x86intrin.h>
+#include <vector>
 
+#include "local/nativas-on.h"
 #include "common/guardedCopy.h" // (12-07k: Lee directa)
 #include "graphics/guest_gpu/graphicsRun.h" // (12-07k: GuestGpu::IsTranslatingThread)
 #include "graphics/guest_gpu/pm4.h"
@@ -135,8 +137,7 @@ constexpr double PuNsDisp = 2400.0; // ns por dispatch (ejecutor tabla 2435 ns)
 	const bool escena_sust = esc != nullptr && esc[0] >= '2' && esc[0] <= '9';
 	const bool sombras_on  = [] {
 		const char* a = std::getenv("KYTY_RN_SOMBRAS");
-		const char* b = std::getenv("KYTY_SOMBRAS_NATIVAS");
-		return (a != nullptr && a[0] >= '1' && a[0] <= '9') || (b != nullptr && b[0] == '1');
+		return (a != nullptr && a[0] >= '1' && a[0] <= '9') || NativasOn::Sombras();
 	}();
 	// (POST/UI NATIVOS, 12-08) KYTY_POST_NATIVO=1 / KYTY_UI_NATIVA=1 (VERIFICAR; apagados por defecto): suman a la lista
 	// los ambitos "PostProcessing" (0x9eb6a0, cat 0x15) y "R::Hud" (0xaad840, cat 0x1a). Solos encienden la captura.
@@ -384,7 +385,36 @@ inline constexpr const char* DescNames[Descs] = {"-",           "COMPLETA",     
 // 8b353840 (136) = fundido + RECORTE ALFA de verdad (textura [3]+0x280 / [2]+0x140, umbral [3]+0x54 / [2]+0x34):
 // quedan desconocidos (hay que recompilarlos con su textura).
 enum PsClase : uint32_t { PsDesconocido = 0, PsNulo = 1, PsFundidoInstancia = 2, PsFundidoObjeto = 3, PsFundidoObjeto2C = 4,
-	                      PsFundidoMasLod = 5, PsFundidoMasLod2C = 6, PsAlfaObjeto = 7, PsAlfaInstancia = 8 };
+	                      PsFundidoMasLod = 5, PsFundidoMasLod2C = 6, PsAlfaObjeto = 7, PsAlfaInstancia = 8,
+	                      PsFundidoObjeto34 = 9, PsAlfaObjeto190 = 10, PsAlfaObjeto180 = 11, PsFundidoObjetoTope = 12 };
+// (12-08e, log 20261208-074724-840: ps_puesto c0 60636 / c1 142950; volcados enteros del log, llvm-mc -mcpu=gfx1013)
+//  - 7b39ef45baff6cf8 (118): el fundido por OBJETO con otros desplazamientos: interruptor [3]+0x2c (s_cmp_lg_u32 0; si
+//    es 0, s_cbranch_scc0 +103 -> pc 114 = s_mov exec; exp null: no descarta), centro [3]+0x10/+0x14/+0x18, lo/hi
+//    [3]+0x34/+0x38 (s_load_dwordx2 vcc, [3], 0x34), s/o de la UV [3]+0x44/+0x48. Mismas operaciones que c490792e.
+//  - 66c883024a4abe91 (134) / df28393c0f2dee25 (134): fundido por OBJETO de c490792e (interruptor [3]+0x28, lo/hi +0x2c,
+//    s/o +0x3c; si es 0, s_cbranch_scc0 +75 -> pc 111 = el bloque del alfa) MAS recorte alfa SIEMPRE: T# [3]+0x190
+//    (df28: +0x180), S# lista PS[5]+0x170, umbral [3]+0x68 (df28: +0x64): v_cmp_ge umbral, a -> descarta (= b8807462).
+//  - 35152e90bfc69c06 (130): el fundido de c490792e y ademas, haya o no fundido (pc 114), mata TODO el draw si
+//    [3]+0x54 >= 1.0 (v_cmp_le 1.0, x). Con x >= 1 el draw no deja nada: lo hace el emulador (no se describe).
+struct PsOffs {
+	uint32_t sw, rango, uv; // fundido por objeto: interruptor, lo/hi, s/o de la UV (en la lista del PS [3])
+	uint32_t tex, umbral;   // recorte alfa por objeto: T# y umbral en [3] (0: sin alfa)
+};
+[[nodiscard]] inline PsOffs OffsDePs(uint32_t c) {
+	switch (c) {
+		case PsFundidoObjeto2C: return {0x2cu, 0x30u, 0x40u, 0, 0};
+		case PsFundidoObjeto34: return {0x2cu, 0x34u, 0x44u, 0, 0};
+		case PsAlfaObjeto: return {0x28u, 0x2cu, 0x3cu, 0x280u, 0x54u};
+		case PsAlfaObjeto190: return {0x28u, 0x2cu, 0x3cu, 0x190u, 0x68u};
+		case PsAlfaObjeto180: return {0x28u, 0x2cu, 0x3cu, 0x180u, 0x64u};
+		default: return {0x28u, 0x2cu, 0x3cu, 0, 0}; // (PsFundidoObjeto, PsFundidoObjetoTope)
+	}
+}
+[[nodiscard]] inline bool EsFundidoObjeto(uint32_t c) {
+	return c == PsFundidoObjeto || c == PsFundidoObjeto2C || c == PsAlfaObjeto || c == PsFundidoObjeto34 || c == PsAlfaObjeto190 ||
+	       c == PsAlfaObjeto180 || c == PsFundidoObjetoTope;
+}
+[[nodiscard]] inline bool EsAlfaObjeto(uint32_t c) { return c == PsAlfaObjeto || c == PsAlfaObjeto190 || c == PsAlfaObjeto180; }
 // (F2c, 12-03, desensamblados: ver gpu_rn_sombras_ps.frag) 5595b3bc = bb2e200a con la UV del fundido en [3]+0x2c (bb2e:
 // +0x28); b8807462 (134) = fundido por OBJETO ([3]+0x28) + recorte alfa (T# [3]+0x280, umbral [3]+0x54); 8b353840 (136) =
 // fundido por INSTANCIA + recorte alfa (T# lista PS[3]+0x140, umbral [3]+0x34; no [2]); S# del alfa lista PS[5]+0x170.
@@ -397,6 +427,10 @@ enum PsClase : uint32_t { PsDesconocido = 0, PsNulo = 1, PsFundidoInstancia = 2,
 	if (h == 0x5595b3bc28256940ull && dw == 154) return PsFundidoMasLod2C;
 	if (h == 0xb88074623c07e164ull && dw == 134) return PsAlfaObjeto;
 	if (h == 0x8b353840aabdbc0bull && dw == 136) return PsAlfaInstancia;
+	if (h == 0x7b39ef45baff6cf8ull && dw == 118) return PsFundidoObjeto34;
+	if (h == 0x66c883024a4abe91ull && dw == 134) return PsAlfaObjeto190;
+	if (h == 0xdf28393c0f2dee25ull && dw == 134) return PsAlfaObjeto180;
+	if (h == 0x35152e90bfc69c06ull && dw == 130) return PsFundidoObjetoTope;
 	return PsDesconocido;
 }
 constexpr uint64_t ShadowVsFnv = 0x8dfa4189bc0b0195ull;
@@ -408,8 +442,14 @@ struct VsConocido {
 	uint64_t fnv;
 	uint32_t dw;
 };
+// (12-08e) 256bc396593a5d4d (83), 6eae0a36b904060b (82), 801ac7ec765c979a (91): sacados de pbr/00129e48, 555da789 y
+// e9cc1ef0/_ps5/bundledshaders_*.csdr (FNV hasta s_endpgm igual que el log): la MISMA posicion que 9c5f1fe2, operacion por
+// operacion (filas de lista[2]+0x10 por (s10 & 0xffff) + instancia, ((w + z*c) + y*b) + x*a sin fusionar, camara
+// +0xc0..+0xfc y +0x1c0); solo cambia lo que exportan en param0 (indice de instancia, UV a 16 bits, un byte de lista[0]+0x38):
+// sin rel (mundo - camara) no valen para gpu_rn_sombras_uv.vert (con un PS que descarta: el emulador).
 inline constexpr VsConocido ShadowVsInst[] = {
-    {0xe4c165dcd83b4abcull, 93}, {0x616745d3501f6db6ull, 95}, {0x9c5f1fe2d67ef309ull, 75}};
+    {0xe4c165dcd83b4abcull, 93}, {0x616745d3501f6db6ull, 95}, {0x9c5f1fe2d67ef309ull, 75},
+    {0x256bc396593a5d4dull, 83}, {0x6eae0a36b904060bull, 82}, {0x801ac7ec765c979aull, 91}};
 
 }  // namespace RenderNativo
 namespace Libs::LibKernel::Memory {
@@ -872,10 +912,9 @@ inline std::atomic<uint64_t> g_frag[8] {};       // (F2c) draws COMPLETOS con PS
 // describen (dibujados con vkCmdDrawIndexedIndirect y los 20 bytes de argumentos copiados GPU->GPU). Apagado: como antes.
 [[nodiscard]] inline bool SombrasIndOn() {
 	static const bool on = [] {
-		const char* a = std::getenv("KYTY_SOMBRAS_NATIVAS");
 		const char* b = std::getenv("KYTY_RN_SOMBRAS_IND");
 		if (b != nullptr && b[0] == '0') return false;
-		return (a != nullptr && a[0] == '1') || (b != nullptr && b[0] == '1');
+		return NativasOn::Sombras() || (b != nullptr && b[0] == '1');
 	}();
 	return on;
 }
@@ -942,15 +981,20 @@ inline std::atomic<uint64_t> g_ind_why[5] {};
 	const auto necesita_frag = [&]() { return !vs_uv; };
 	// Fundido por OBJETO (c490792e / b8807462: [3]+0x28; a6f0b136: [3]+0x2c): interruptor g; centro [3]+0x10..0x18; lo, hi
 	// = [3]+g+4, +8; UV: s, o = [3]+g+0x14, +0x18.
-	if (ps_clase == PsFundidoObjeto || ps_clase == PsFundidoObjeto2C || ps_clase == PsAlfaObjeto) {
-		const uint32_t go = ps_clase == PsFundidoObjeto2C ? 0x2cu : 0x28u;
-		uint32_t       g  = 0;
-		if (!Lee(ps_l[3] + go, &g, 4)) return DPsSinDatos;
+	if (EsFundidoObjeto(ps_clase)) {
+		const PsOffs po = OffsDePs(ps_clase);
+		uint32_t     g  = 0;
+		if (ps_clase == PsFundidoObjetoTope) { // (35152e90: [3]+0x54 >= 1 mata todo el draw: lo hace el emulador)
+			float x = 0.0f;
+			if (!Lee(ps_l[3] + 0x54u, &x, 4)) return DPsSinDatos;
+			if (1.0f <= x) return DPsFundido;
+		}
+		if (!Lee(ps_l[3] + po.sw, &g, 4)) return DPsSinDatos;
 		if (g != 0) {
 			if (necesita_frag()) return DPsFundido;
 			float centro[3], rango[2], uvp[2];
-			if (!Lee(ps_l[3] + 0x10, centro, sizeof(centro)) || !Lee(ps_l[3] + go + 4u, rango, sizeof(rango)) ||
-			    !Lee(ps_l[3] + go + 0x14u, uvp, sizeof(uvp)))
+			if (!Lee(ps_l[3] + 0x10, centro, sizeof(centro)) || !Lee(ps_l[3] + po.rango, rango, sizeof(rango)) ||
+			    !Lee(ps_l[3] + po.uv, uvp, sizeof(uvp)))
 				return DPsSinDatos;
 			r.frag |= 1u;
 			r.fp[0] = rango[0], r.fp[1] = rango[1], r.fp[2] = centro[0], r.fp[3] = centro[1];
@@ -1040,12 +1084,14 @@ inline std::atomic<uint64_t> g_ind_why[5] {};
 				}
 			}
 		}
-		if (ps_clase == PsAlfaObjeto || ps_clase == PsAlfaInstancia) {
-			// (b8807462: T# [3]+0x280, umbral [3]+0x54; 8b353840: T# [3]+0x140, umbral [3]+0x34; S# lista PS[5]+0x170)
+		if (EsAlfaObjeto(ps_clase) || ps_clase == PsAlfaInstancia) {
+			// (b8807462: T# [3]+0x280, umbral [3]+0x54; 66c88302 / df28393c: +0x190 / +0x180, +0x68 / +0x64; 8b353840: T#
+			// [3]+0x140, umbral [3]+0x34; S# lista PS[5]+0x170)
 			if (necesita_frag()) return DPsFundido;
-			const bool obj_ps = ps_clase == PsAlfaObjeto;
-			float      umbral = 0.0f;
-			if (!Lee(ps_l[3] + (obj_ps ? 0x280u : 0x140u), r.ta, sizeof(r.ta)) || !Lee(ps_l[3] + (obj_ps ? 0x54u : 0x34u), &umbral, 4) ||
+			const bool   obj_ps = EsAlfaObjeto(ps_clase);
+			const PsOffs po     = OffsDePs(ps_clase);
+			float        umbral = 0.0f;
+			if (!Lee(ps_l[3] + (obj_ps ? po.tex : 0x140u), r.ta, sizeof(r.ta)) || !Lee(ps_l[3] + (obj_ps ? po.umbral : 0x34u), &umbral, 4) ||
 			    !Lee(ps_l[5] + 0x170, r.sa, sizeof(r.sa)))
 				return DPsSinDatos;
 			r.frag |= 4u;
@@ -1690,6 +1736,37 @@ inline void MaybeReport() {
 				            static_cast<unsigned long long>(v.n.load(std::memory_order_relaxed)));
 			}
 			std::printf(" (esperado %016llx/%u)\n", static_cast<unsigned long long>(ShadowVsFnv), ShadowVsDw);
+			// (12-08e) El codigo ENTERO de los VS DESCONOCIDOS mas usados (p. ej. 62823ff67d74aee2, 917 dwords: el vs_otro
+			// de las cascadas 0/1, correlacion 0,98-1,00 en 20261208-074724-840), una vez cada uno, como los PS: para
+			// recompilarlos sin buscarlos en los .csdr. Se relee con Lee (copia comprobada) y se comprueba su hash.
+			static uint64_t vs_enteros[8] {};
+			for (uint32_t k = 0, hechos = 0; k < m && hechos < 8; ++k) {
+				const auto&    v = g_vs_vistos[idx[k]];
+				const uint64_t h = v.hash.load(std::memory_order_relaxed);
+				bool           conocido = h == ShadowVsFnv && v.dw == ShadowVsDw;
+				for (const auto& c: ShadowVsInst) conocido = conocido || (h == c.fnv && v.dw == c.dw);
+				if (conocido || v.dw == 0 || v.dw > 2048u) continue;
+				++hechos;
+				bool ya = false;
+				for (auto x: vs_enteros) ya = ya || x == h;
+				if (ya) continue;
+				std::vector<uint32_t> cod(v.dw);
+				if (!Lee(v.addr, cod.data(), 4ull * v.dw)) continue;
+				uint64_t hh = 0xcbf29ce484222325ull;
+				for (uint32_t w: cod)
+					for (uint32_t b = 0; b < 4; ++b) hh = (hh ^ ((w >> (8u * b)) & 0xffu)) * 0x100000001b3ull;
+				if (hh != h || cod.back() != 0xbf810000u) continue;
+				for (auto& x: vs_enteros)
+					if (x == 0) {
+						x = h;
+						break;
+					}
+				for (uint32_t i = 0; i < v.dw; i += 16) {
+					std::printf("[render-nativo] VS-ENTERO %016llx +%04x:", static_cast<unsigned long long>(h), i * 4u);
+					for (uint32_t j = i; j < i + 16 && j < v.dw; ++j) std::printf(" %08x", cod[j]);
+					std::printf("\n");
+				}
+			}
 			static uint64_t dumped[4] {};
 			for (uint32_t k = 0; k < m && k < 4; ++k) {
 				const auto& v = g_vs_vistos[idx[k]];

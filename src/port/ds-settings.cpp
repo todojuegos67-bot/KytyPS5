@@ -1633,7 +1633,20 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (08/12 c) APAGADAS por defecto otra vez: la mejor partida (013319-986, ed21f8e) iba SIN ellas (no hay ni una linea
 	// [rn-sombras-estado]): 12 % ventanas con picos, 195 picos, 10,2 ms; con ellas (025925-814, 032537-732) 17-23 %,
 	// 268-589 picos, 11,5-11,7 ms, y errores de geometria de millones de px por cascada. KYTY_SOMBRAS_NATIVAS=1 las enciende.
-	if (demons && std::getenv("KYTY_SOMBRAS_NATIVAS") != nullptr && std::getenv("KYTY_SOMBRAS_NATIVAS")[0] == '1') {
+	// (12-08e) ENCENDIDAS por defecto, sin cmd, junto con las MALLAS NATIVAS (lo pide el usuario: validadas en sus logs
+	// 20261208-072242-664 -viaje m02->m01->m06->m01->m02 sin cierres ni sombras raras- y 20261208-074724-840 -calidad,
+	// 9,5 ms/f-). KYTY_SOMBRAS_NATIVAS=0 / KYTY_MALLA_NATIVA=0 las apagan. El emulador las lee en un solo sitio
+	// (local/nativas-on.h): aqui se deja el valor puesto ("1" o el "0" del usuario) para que lo vea.
+	const auto apagada = [&env](const char* k) {
+		if (env.Has(k)) return env.Get(k).rfind('0', 0) == 0; // (un extra= del lanzador)
+		const char* v = std::getenv(k);
+		return v != nullptr && v[0] == '0';
+	};
+	if (demons) {
+		env.Default("KYTY_SOMBRAS_NATIVAS", apagada("KYTY_SOMBRAS_NATIVAS") ? "0" : "1");
+		env.Default("KYTY_MALLA_NATIVA", apagada("KYTY_MALLA_NATIVA") ? "0" : "1");
+	}
+	if (demons && !apagada("KYTY_SOMBRAS_NATIVAS")) {
 		env.Default("KYTY_RENDER_NATIVO", "1");
 		env.Default("KYTY_RN_ENVIO", "1");
 		env.Default("KYTY_RN_SOMBRAS", "1");
