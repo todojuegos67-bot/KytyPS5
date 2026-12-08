@@ -27,6 +27,7 @@
 #include <immintrin.h>
 #include <shared_mutex>
 
+#include "local/cache-mt.h" // (cache-mt: los lectores de FindBufferMt necesitan los cerrojos del escritor)
 #include "local/techo.h"
 #include "local/tej-lag.h"
 #include "local/tej-linea.h"
@@ -67,7 +68,8 @@ inline std::atomic<bool> g_ab_on {false};
 // Escritor (hilo GPU).
 [[nodiscard]] inline bool WriteLocks() {
 	const int m = Mode();
-	return m == 1 || (m == 2 && (SpecThreads() || g_ab_on.load(std::memory_order_relaxed))) || TejOn();
+	return m == 1 || (m == 2 && (SpecThreads() || g_ab_on.load(std::memory_order_relaxed))) || TejOn() ||
+	       CacheMt::Mode() != 0;
 }
 [[nodiscard]] inline bool SplitOn() {
 	const int m = Mode();

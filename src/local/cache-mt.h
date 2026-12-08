@@ -34,7 +34,7 @@ namespace CacheMt {
 		if (m != 1 && m != 2) m = 0;
 		if (m != 0) {
 			std::printf("[cache-mt] KYTY_CACHE_MT=%d (%s)\n", m,
-			            m == 1 ? "aciertos de pipelines de compute sin cerrojo"
+			            m == 1 ? "aciertos sin cerrojo: pipelines de compute y graficos, buferes (FindBufferMt)"
 			                   : "verificacion: busqueda sin cerrojo comparada con la del cerrojo");
 			std::fflush(stdout);
 		}
@@ -130,37 +130,43 @@ private:
 	size_t                              m_count = 0;
 };
 
-// Contadores por hilo; cada hilo imprime los suyos cada 2^18 busquedas (~1 linea cada pocos segundos en Boletaria).
+// Que cache cuenta cada linea [cache-mt].
+enum Kind : int { ComputePipelines = 0, GraphicsPipelines = 1, Buffers = 2, Images = 3, KindCount = 4 };
+inline const char* KindName(int k) {
+	static const char* const names[KindCount] = {"pipelines de compute", "pipelines graficos", "buferes", "texturas"};
+	return names[k];
+}
+
+// Contadores por hilo y cache; cada hilo imprime los de una cache cada 2^18 busquedas suyas.
 struct Stats {
 	uint64_t fast = 0, locked = 0, checked = 0, diffs = 0;
 };
-inline thread_local Stats t_stats;
+inline thread_local Stats t_stats[KindCount];
 inline std::atomic<uint64_t> g_diffs {0};
 
-inline void Note(bool fast) {
-	auto& s = t_stats;
+inline void Note(bool fast, int kind = ComputePipelines) {
+	auto& s = t_stats[kind];
 	(fast ? s.fast : s.locked)++;
 	if (((s.fast + s.locked) & ((1u << 18u) - 1u)) != 0) return;
 	const double total = static_cast<double>(s.fast + s.locked);
-	std::printf("[cache-mt] pipelines de compute: %llu busquedas, sin cerrojo %.1f %%, con cerrojo %llu | "
+	std::printf("[cache-mt] %s: %llu busquedas, sin cerrojo %.1f %%, con cerrojo %llu | "
 	            "verificadas %llu, DIFERENCIAS %llu (todas %llu)\n",
-	            static_cast<unsigned long long>(s.fast + s.locked), 100.0 * static_cast<double>(s.fast) / total,
-	            static_cast<unsigned long long>(s.locked), static_cast<unsigned long long>(s.checked),
-	            static_cast<unsigned long long>(s.diffs),
+	            KindName(kind), static_cast<unsigned long long>(s.fast + s.locked),
+	            100.0 * static_cast<double>(s.fast) / total, static_cast<unsigned long long>(s.locked),
+	            static_cast<unsigned long long>(s.checked), static_cast<unsigned long long>(s.diffs),
 	            static_cast<unsigned long long>(g_diffs.load(std::memory_order_relaxed)));
 	std::fflush(stdout);
 }
 
 // Modo 2: el resultado sin cerrojo (`fast`, null = no estaba) frente al del cerrojo (`locked`). Un acierto sin cerrojo
-// debe ser exactamente el puntero que devuelve el camino con cerrojo; un fallo sin cerrojo no es diferencia (el indice
-// se llena al primer acierto con cerrojo).
-inline void Check(const void* fast, const void* locked) {
-	auto& s = t_stats;
+// debe ser exactamente el puntero que devuelve el camino con cerrojo; un fallo sin cerrojo no es diferencia.
+inline void Check(const void* fast, const void* locked, int kind = ComputePipelines) {
+	auto& s = t_stats[kind];
 	s.checked++;
 	if (fast != nullptr && fast != locked) {
 		s.diffs++;
 		if (g_diffs.fetch_add(1, std::memory_order_relaxed) < 8)
-			std::printf("[cache-mt] DIFERENCIA: sin cerrojo %p, con cerrojo %p\n", fast, locked);
+			std::printf("[cache-mt] DIFERENCIA (%s): sin cerrojo %p, con cerrojo %p\n", KindName(kind), fast, locked);
 	}
 }
 

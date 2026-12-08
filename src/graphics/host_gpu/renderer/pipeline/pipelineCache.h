@@ -460,6 +460,16 @@ private:
 	CacheMt::InsertOnlyIndex<Pipeline> m_mt_compute;
 	[[nodiscard]] Pipeline* FindComputeFast(uint64_t id);
 	Pipeline*               ComputeLockedHit(uint64_t id, Pipeline* fast); // (under m_mutex, after PromoteOptimized)
+	// (cache-mt) Graphics pipelines: index by NativeGraphicsPipelineKeyHash, each entry with its full key (a collision
+	// keeps the first entry; the others always take the lock). Entries live until the cache is destroyed.
+	struct GraphicsHit {
+		GraphicsPipelineKey key;
+		Pipeline*           pipeline = nullptr;
+	};
+	CacheMt::InsertOnlyIndex<GraphicsHit>      m_mt_graphics;
+	std::vector<std::unique_ptr<GraphicsHit>>  m_mt_graphics_keys; // (under m_mutex)
+	Pipeline* FindGraphicsFast(const GraphicsPipelineKey& key, uint64_t hash);
+	void      GraphicsLockedHit(const GraphicsPipelineKey& key, Pipeline* found, uint64_t hash, Pipeline* fast); // (under m_mutex)
 	std::atomic<bool>         m_stopping {false};     // optimized builds not started yet are skipped
 	// Table mode pipelines' driver cache (InitializeDriverCache), saved by m_table_cache_saver once their compiles
 	// settle: the jobs queued or running, those done and when the last one finished (steady clock ticks).

@@ -3839,6 +3839,27 @@ PipelineCache::Pipeline* PipelineCache::ComputeLockedHit(uint64_t id, Pipeline* 
 	return found;
 }
 
+// (cache-mt) A graphics pipeline's lookup without m_mutex: the index by the key's hash gives a pipeline whose stored
+// key (m_mt_graphics_keys, immutable once published) must equal `key` entirely; a hash collision takes the lock.
+// Only where the locked lookup's PromoteOptimized would do nothing, as FindComputeFast.
+PipelineCache::Pipeline* PipelineCache::FindGraphicsFast(const GraphicsPipelineKey& key, uint64_t hash) {
+	if (CacheMt::Mode() == 0) return nullptr;
+	if (m_optimized_builds.load(std::memory_order_acquire) != m_promoted_pub.load(std::memory_order_acquire)) return nullptr;
+	const GraphicsHit* hit = m_mt_graphics.Find(hash);
+	return hit != nullptr && hit->key == key ? hit->pipeline : nullptr;
+}
+
+// (cache-mt) Under m_mutex after a locked lookup (`found`: its result, null = miss): indexes a hit and, in mode 2,
+// compares it with the lookup without m_mutex.
+void PipelineCache::GraphicsLockedHit(const GraphicsPipelineKey& key, Pipeline* found, uint64_t hash, Pipeline* fast) {
+	if (found != nullptr && m_mt_graphics.Find(hash) == nullptr) {
+		m_mt_graphics_keys.push_back(std::make_unique<GraphicsHit>(GraphicsHit {key, found}));
+		m_mt_graphics.Insert(hash, m_mt_graphics_keys.back().get());
+	}
+	if (CacheMt::Mode() == 2) CacheMt::Check(fast, found, CacheMt::GraphicsPipelines);
+	CacheMt::Note(fast != nullptr, CacheMt::GraphicsPipelines);
+}
+
 // A table mode pipeline's compile finished (the table cache saver waits for them to settle).
 void PipelineCache::TablePipelineDone() {
 	m_table_pipeline_last_done.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
@@ -6060,9 +6081,9 @@ PipelineCache::Pipeline* PipelineCache::CreateGraphicsPipelineImpl(
 	EXIT_IF(ps_active && !pixel_program);
 	const auto color_count = static_cast<uint32_t>(colors.size());
 
-	Common::LockGuard lock(m_mutex);
-	PromoteOptimized();
-	auto&             ctx = command.GetRegisters();
+	// (cache-mt) The key is built before m_mutex (it reads only the command's registers and the inputs), so a hit
+	// can be found without it; m_mutex and PromoteOptimized come right after, before any lookup, as before.
+	auto& ctx = command.GetRegisters();
 
 	const HW::ModeControl& mc = ctx.GetModeControl();
 
@@ -6187,10 +6208,19 @@ PipelineCache::Pipeline* PipelineCache::CreateGraphicsPipelineImpl(
 		EXIT_IF(attributes_num != static_cast<uint32_t>(vs_input_info.resources_num));
 	}
 
+	// (cache-mt) KYTY_CACHE_MT: a hit without m_mutex (index by the key's 64-bit hash, full key compared).
+	const uint64_t mt_hash = CacheMt::Mode() != 0 ? NativeGraphicsPipelineKeyHash {}(key) : 0;
+	Pipeline* const fast  = FindGraphicsFast(key, mt_hash);
+	if (fast != nullptr && CacheMt::Mode() == 1) return CacheMt::Note(true, CacheMt::GraphicsPipelines), fast;
+
+	Common::LockGuard lock(m_mutex);
+	PromoteOptimized();
+
 	const bool indexed = kyty_local_pipeline_index_mode.load(std::memory_order_relaxed) != 0;
 	if (indexed) {
 		if (auto found = m_native_graphics_pipelines.find(key);
 		    found != m_native_graphics_pipelines.end()) {
+			if (CacheMt::Mode() != 0) GraphicsLockedHit(key, found->second, mt_hash, fast);
 			return found->second;
 		}
 	}
@@ -6198,8 +6228,10 @@ PipelineCache::Pipeline* PipelineCache::CreateGraphicsPipelineImpl(
 		if (indexed) {
 			m_native_graphics_pipelines.emplace(key, iter->second.get());
 		}
+		if (CacheMt::Mode() != 0) GraphicsLockedHit(key, iter->second.get(), mt_hash, fast);
 		return iter->second.get();
 	}
+	if (CacheMt::Mode() != 0) GraphicsLockedHit(key, nullptr, mt_hash, fast);
 
 	if (async) {
 		if (auto pending = m_pending_graphics_pipelines.find(key);

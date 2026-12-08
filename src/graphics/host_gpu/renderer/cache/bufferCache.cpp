@@ -520,6 +520,7 @@ std::shared_ptr<BufferCache::GuestReadback> BufferCache::BeginGuestReadback(
 			LiveTrace::Event(LiveTrace::ReadbackTicks, address, size | request->tick << 32u);
 		m_guest_readbacks[slot] = request;
 		m_active_guest_readbacks |= 1u << slot;
+		PublishReadbackMt(slot); // (cache-mt)
 		MoveWrittenObtainEpoch();
 		LiveCounters::Add(LiveCounters::AsyncReadbacks);
 		return request;
@@ -571,6 +572,7 @@ std::shared_ptr<BufferCache::GuestReadback> BufferCache::BeginGuestReadback(
 	// Subsequent accesses to this window must retire this request before proceeding.
 	m_guest_readbacks[slot] = request;
 	m_active_guest_readbacks |= 1u << slot;
+	PublishReadbackMt(slot); // (cache-mt)
 	MoveWrittenObtainEpoch();
 	LiveCounters::Add(LiveCounters::AsyncReadbacks);
 	return request;
@@ -1068,6 +1070,7 @@ void BufferCache::FinishGuestReadback(size_t slot, bool detach) {
 		LiveCounters::Add(LiveCounters::ReadbackDetaches);
 		m_guest_readbacks[slot].reset();
 		m_active_guest_readbacks &= ~(1u << slot);
+		PublishReadbackMt(slot); // (cache-mt)
 		return;
 	}
 	if (!request->copied.load(std::memory_order_acquire)) {
@@ -1090,6 +1093,7 @@ void BufferCache::FinishGuestReadback(size_t slot, bool detach) {
 		m_memory_tracker.UnmarkRegionAsGpuModified(page.address, page.size);
 	m_guest_readbacks[slot].reset();
 	m_active_guest_readbacks &= ~(1u << slot);
+	PublishReadbackMt(slot); // (cache-mt)
 }
 
 // All metadata and mapped reads belong to the GPU thread. A slot is reused only
@@ -4476,11 +4480,53 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 		return Spec::Refuse("buffer registration"), NULL_BUFFER_ID;
 	}
 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	BufferId    hit {};
 	if (owner != nullptr && *owner) {
 		auto& buffer = m_slot_buffers[*owner];
-		if (buffer.IsInBounds(vaddr, size)) return *owner;
+		if (buffer.IsInBounds(vaddr, size)) hit = *owner;
 	}
+	if (CacheMt::Mode() == 2) { // (cache-mt) the lookup other threads use, compared with this one
+		const BufferId fast = FindBufferMt(vaddr, size);
+		CacheMt::Check(fast ? &m_slot_buffers[fast] : nullptr, hit ? &m_slot_buffers[hit] : nullptr, CacheMt::Buffers);
+		CacheMt::Note(static_cast<bool>(fast), CacheMt::Buffers);
+	}
+	if (hit) return hit;
 	return CreateBuffer(vaddr, size);
+}
+
+// (cache-mt) The render thread publishes each guest readback slot's window for FindBufferMt (it alone writes them).
+void BufferCache::PublishReadbackMt(size_t slot) {
+	if (CacheMt::Mode() == 0) return;
+	const auto& request = m_guest_readbacks[slot];
+	if (request) {
+		m_mt_readback_begin[slot].store(request->begin, std::memory_order_relaxed);
+		m_mt_readback_end[slot].store(request->begin + request->size, std::memory_order_relaxed);
+	}
+	m_mt_readbacks.store(m_active_guest_readbacks, std::memory_order_release);
+}
+
+// (cache-mt) FindBuffer's hit from any thread: the range's registered buffer, null when none is registered (the
+// render thread registers it: FindBuffer) or when a guest readback still pending overlaps the range (the render
+// thread retires it first: DrainGuestReadback). The page table is read under the range's BcPar shard (shared);
+// the render thread takes it exclusively when it registers or removes a buffer (BcPar::WriteLocks: on with
+// KYTY_CACHE_MT). A hit is what FindBuffer returns: it has no other effect (its DrainGuestReadback is read only).
+BufferId BufferCache::FindBufferMt(uint64_t vaddr, uint64_t size) {
+	if (CacheMt::Mode() == 0 || vaddr == 0 || size == 0) return BufferId {};
+	if (const uint32_t pending = m_mt_readbacks.load(std::memory_order_acquire); pending != 0) {
+		const uint64_t end = vaddr + size;
+		for (uint32_t bits = pending; bits != 0; bits &= bits - 1) {
+			const auto slot = static_cast<size_t>(__builtin_ctz(bits));
+			if (vaddr < m_mt_readback_end[slot].load(std::memory_order_relaxed) &&
+			    m_mt_readback_begin[slot].load(std::memory_order_relaxed) < end)
+				return BufferId {};
+		}
+	}
+	auto& shard = BcPar::g_shard[BcPar::ShardOf(vaddr)];
+	const std::shared_lock lock(shard);
+	const auto*    owner  = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	const BufferId id     = owner != nullptr ? *owner : BufferId {};
+	const auto*    buffer = id ? m_slot_buffers.try_get(id) : nullptr;
+	return buffer != nullptr && !buffer->is_deleted && buffer->IsInBounds(vaddr, size) ? id : BufferId {};
 }
 
 BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t size) {

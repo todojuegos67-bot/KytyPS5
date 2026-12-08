@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "local/buffercache-par.h" // (buffercache-par, KYTY_BC_PAR)
+#include "local/cache-mt.h"        // (cache-mt, KYTY_CACHE_MT)
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "speculation-state.h"
 
@@ -118,6 +119,8 @@ public:
 		return owner != nullptr && *owner && m_slot_buffers[*owner].IsInBounds(vaddr, size) ? *owner : BufferId {};
 	}
 	[[nodiscard]] BufferId RegisteredBufferShared(uint64_t vaddr, uint64_t size);
+	// (cache-mt, KYTY_CACHE_MT) FindBuffer's hit from any thread, or the null id: the caller then asks the render thread.
+	[[nodiscard]] BufferId FindBufferMt(uint64_t vaddr, uint64_t size);
 	void                   EnsureBufferContents(uint64_t vaddr, uint64_t size);
 	// The start of each range shaders read through pointers held by a buffer with the guest's bytes (see the definition).
 	void                   EnsureBdaReadable(std::span<const GuestRange> ranges);
@@ -538,6 +541,10 @@ private:
 	std::array<std::shared_ptr<GuestReadback>, GuestReadbackSlots> m_guest_readbacks {};
 	std::array<std::unique_ptr<Buffer>, GuestReadbackSlots> m_guest_downloads {};
 	uint32_t m_active_guest_readbacks = 0;
+	// (cache-mt) m_active_guest_readbacks and each slot's window as FindBufferMt reads them.
+	std::atomic<uint32_t> m_mt_readbacks {0};
+	std::array<std::atomic<uint64_t>, GuestReadbackSlots> m_mt_readback_begin {}, m_mt_readback_end {};
+	void PublishReadbackMt(size_t slot);
 	struct CopyFeedback;
 	void InvalidateCopyFeedback(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool TryReadCopyFeedback(Buffer& buffer, uint64_t vaddr, uint64_t size);
