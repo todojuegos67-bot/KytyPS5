@@ -1965,6 +1965,7 @@ struct RnsState {
 	vk::DescriptorSetLayout vs2_set = nullptr;
 	vk::PipelineLayout      vs2_layout = nullptr;
 	uint64_t tex_ok = 0, tex_mal = 0, tex_cambiada = 0, tex_transit = 0;
+	uint64_t destino_otro[4] {}; // (sombras19) tramos rechazados: el destino del juego no era la capa aprendida
 	// (12-03) muestra del pixel central (A nativa, B emulada) de la ultima comparacion y racha de comparaciones malas
 	float    muestra_a[4] {}, muestra_b[4] {};
 	uint32_t mal_run[4] {};
@@ -2437,7 +2438,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            "cerrar %.3f ms de media; el ambito del juego abierto %.3f ms de media; abandonadas por el tope %llu; por partes en ms/instancia: antes de los draws %.3f, mallas %.3f, comandos %.3f)%s, pixel "
 		            "central ultima comparacion A %g B %g, draws nativos %llu, omitidos %llu | VERIFICAR comparadas %llu: iguales %.3f %%, nativo mas cerca "
 		            "(ERROR) %llu px, emulado mas cerca (cobertura que falta) %llu px, error max %g | validada %s | "
-		            "SUSTITUIDAS %llu (tramos asociados %llu, rechazadas aqui %llu%s%s) | descartadas %llu: sin_malla %llu "
+		            "SUSTITUIDAS %llu (tramos asociados %llu, rechazadas aqui %llu -por destino distinto de la capa aprendida %llu-%s%s) | descartadas %llu: sin_malla %llu "
 		            "sin_estado_dinamico %llu sin_vulkan %llu sin_camara %llu sin_lista %llu | mallas subidas al anillo %llu "
 		            "(%.1f MB) | F2c draws con PS que descarta %llu, omitidos sin textura %llu, sin UV legible %llu, mallas con vertices a cero o invalidos %llu, cerradas en otro hilo %llu, cambios de rasterizado por draw %llu; texturas "
 		            "resueltas %llu, no resolubles %llu, cambiadas al ejecutar %llu, pasadas a lectura %llu\n",
@@ -2455,7 +2456,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            static_cast<unsigned long long>(R.nat_near[c]), static_cast<unsigned long long>(R.emu_near[c]), double(err),
 		            RnSombras::g_proven[c].load(std::memory_order_relaxed) ? "SI" : "no",
 		            static_cast<unsigned long long>(R.sustituidas[c]), v(RnSombras::CTramos),
-		            static_cast<unsigned long long>(R.rech[c]), R.why[c] != nullptr ? ", ultimo motivo: " : "",
+		            static_cast<unsigned long long>(R.rech[c]), static_cast<unsigned long long>(R.destino_otro[c]),
+		            R.why[c] != nullptr ? ", ultimo motivo: " : "",
 		            R.why[c] != nullptr ? R.why[c] : "", v(RnSombras::CDescartadas), v(RnSombras::CSinMalla),
 		            v(RnSombras::CSinDyn), v(RnSombras::CSinVk), v(RnSombras::CSinCamara), v(RnSombras::CSinLista),
 		            v(RnSombras::CSubidas), double(v(RnSombras::CSubidaBytes)) / 1e6, v(RnSombras::CFrag),
@@ -2713,6 +2715,18 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 		if (buffer.IsInvalid() || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active() ||
 		    SkipShader::g_any.load(std::memory_order_relaxed))
 			return no("no se puede ahora (especulacion, captura o buffer)");
+		// (sombras19, log 20261208-211203-913: errores en las sombras tras "resolucion 3D: 1920x1080 -> 1280x720 (el juego
+		// rehace sus render targets)") El tramo se dibujaba en la imagen APRENDIDA (R.img / R.addr / R.layer, del ultimo punto
+		// de fin) sin mirar si el draw del juego escribe ahi: con los render targets rehechos la capa de la cascada puede estar
+		// en otro sitio; la lista dibujaba en la vieja y el emulador se saltaba el tramo -> la capa de verdad sin esos draws.
+		// Ahora el destino del juego en este punto (DB_Z_WRITE_BASE + capa) tiene que ser el aprendido; si no, la cascada
+		// vuelve a aprender su imagen (punto de fin con comparacion) y este tramo lo dibuja el emulador.
+		if (regs.GetDepthRenderTarget().z_write_base_addr != R.addr[c] || regs.GetDepthDepthView().slice_start != R.layer[c]) {
+			RnSombras::g_emu_view[c].store(0, std::memory_order_release);
+			R.img[c] = {};
+			++R.destino_otro[c];
+			return no("el destino del juego no es la capa aprendida (render targets rehechos): se vuelve a aprender");
+		}
 		auto&    cache = m_context.GetTextureCache();
 		uint64_t meta_address = 0;
 		bool     meta_htile   = false, stencil_c = false;

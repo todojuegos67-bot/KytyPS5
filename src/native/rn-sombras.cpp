@@ -174,6 +174,7 @@ struct Estado {
 	std::vector<Dibujo>  dibujos;
 	std::vector<RnVs2::Desc> vs2v;    // (sombras16) lo de cada draw VS2 (Dibujo::vs2)
 	bool                 vs2_control = false; // (sombras16) instancia de control para validar el VS2 (cascada ya validada)
+	bool                 ctl_esp     = false; // (sombras19) instancia de control espaciado (cascada validada, 1 cada 10 s)
 };
 Estado g_est[RenderNativo::MaxCaps];
 
@@ -434,7 +435,19 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 		// apaga: una cascada que no se va a sustituir no prepara nada (ni descripcion, ni mallas, ni listas).
 		constexpr uint32_t kVerifTope = 96;
 		const bool         probada    = g_proven[c].load(std::memory_order_acquire);
-		if (probada && g_emu_view[c].load(std::memory_order_acquire) != 0) {
+		// (sombras19) Control ESPACIADO con la cascada validada: 1 instancia cada 10 s por cascada se compara con el emulador
+		// (antes, una vez validada no se comparaba nada mas: log 20261208-211203-913, "VERIFICAR comparadas" quieto y los errores
+		// tras rehacer el juego sus render targets sin verse). Una mala la devuelve a control hasta 8 buenas seguidas.
+		static std::atomic<uint64_t> prox_ctl[4] {};
+		bool control_espaciado = false;
+		if (probada) {
+			const uint64_t ahora = RnEnvio::AhoraNs();
+			uint64_t       pc    = prox_ctl[c].load(std::memory_order_relaxed);
+			if (pc == 0) prox_ctl[c].compare_exchange_strong(pc, ahora + 10'000'000'000ull);
+			else if (ahora >= pc && prox_ctl[c].compare_exchange_strong(pc, ahora + 10'000'000'000ull)) control_espaciado = true;
+		}
+		e.ctl_esp = control_espaciado;
+		if (probada && g_emu_view[c].load(std::memory_order_acquire) != 0 && !control_espaciado) {
 			e.sustituir = true;
 			// (sombras16) Cascada ya validada y VS2 sin validar (ni vetado) con draws VS2 vistos en los ultimos ~4 s: 1 de cada
 			// 8 instancias es de CONTROL (compara con la capa del emulador sin tocar la imagen del juego) para validar el VS2;
@@ -1354,6 +1367,22 @@ void Vac::Pedir(const char* por, bool mundo) {
 	(mundo ? g_por_mundo : g_por_llena).fetch_add(1, std::memory_order_relaxed);
 	{ std::lock_guard lk(Mallas::g_mx); } // (el hilo rn-mallas no se pierde el aviso entre mirar y esperar)
 	Mallas::g_cv.notify_one();
+}
+// (sombras19) La resolucion 3D cambio en vivo (demonsSoulsRenderSize.cpp SetRenderHeightLive: el juego rehace sus render
+// targets en el proximo fotograma; ResVivoGc libera los del tamano viejo). Todo lo aprendido de esas imagenes se olvida: cache
+// de mallas y tabla de texturas vaciadas (como en un cambio de mundo, en el fotograma de la reconstruccion), y cada cascada
+// vuelve a aprender su capa y a VALIDARSE (8 comparaciones buenas seguidas con el emulador) antes de sustituir otra vez.
+void CambioResolucion() {
+	Vaciar("cambio de la resolucion 3D", true);
+	for (uint32_t c = 0; c < 4; ++c) {
+		g_emu_view[c].store(0, std::memory_order_release);
+		g_verif_listas[c].store(0, std::memory_order_relaxed);
+		g_reintento[c].fetch_add(1, std::memory_order_relaxed); // (el hilo de render pone sus rachas a 0)
+		g_proven[c].store(false, std::memory_order_release);
+	}
+	std::printf("[rn-sombras] resolucion 3D cambiada: cascadas a validar otra vez (8 comparaciones buenas seguidas) y cache de mallas / "
+	            "texturas vaciada\n");
+	std::fflush(stdout);
 }
 void Vaciar(const char* por, bool mundo) {
 	Vac::Pedir(por, mundo);
@@ -2667,7 +2696,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	} else {
 		if (!Registrar(cmd_fin, c, TFin, hechos, tex_run, hechos_vs2)) return descartar(CSinLista);
 		// (12-08c: tope de control; sombras16: las de control del VS2 con la cascada ya validada no cuentan)
-		if (Modo() == 2 && !VerificarOn() && !e.vs2_control) g_verif_listas[c].fetch_add(1, std::memory_order_relaxed);
+		if (Modo() == 2 && !VerificarOn() && !e.vs2_control && !e.ctl_esp) g_verif_listas[c].fetch_add(1, std::memory_order_relaxed);
 		if (MallasGpuRefresco() || !rf_run.empty()) RfGuardar(cmd_fin, std::move(rf_run));
 		if (!RnEnvio::AsociarPunto(lr, cmd_fin)) return Suma(c, CDescartadas);
 	}

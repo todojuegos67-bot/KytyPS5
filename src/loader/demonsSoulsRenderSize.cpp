@@ -9,6 +9,10 @@
 #include "local/local-platform.h"
 #include "kernel/memory.h" // (menu-nativo-ui) SetRenderHeightLive
 #include "local/res-vivo-gc.h" // (reescalado-vivo 3) los RT del tamano viejo, liberados tras el cambio
+
+namespace RnSombras {
+void CambioResolucion(); // (sombras19) native/rn-sombras.cpp: las sombras nativas revalidan y vacian sus caches
+} // namespace RnSombras
 #include "graphics/guest_gpu/superResolution.h" // (pantalla-vivo) el tamano de salida del contexto PSML
 
 #include "common/virtualMemory.h" // (pantalla-vivo) Protect / FlushInstructionCache
@@ -520,6 +524,7 @@ bool SetRenderHeightLive(uint32_t height, uint32_t width) {
 		g_render = size;
 		if (g_lod_render_height != 0) g_lod_render_height = size.height;
 		ResVivoGc::Pedir(before.width, before.height, size.width, size.height); // (reescalado-vivo 3)
+		if (before.width != size.width || before.height != size.height) ::RnSombras::CambioResolucion(); // (sombras19)
 	}
 	std::printf("[menu-nativo] resolucion 3D: %ux%u -> %ux%u %s\n", before.width, before.height, size.width, size.height,
 	            ok ? "(el juego rehace sus render targets en el proximo fotograma)" : "NO aplicada (escritura rechazada)");

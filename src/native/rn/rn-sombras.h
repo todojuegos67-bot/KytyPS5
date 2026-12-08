@@ -269,7 +269,7 @@ enum Tipo : uint32_t { TInicio = 0, TFin = 1, TSustituir = 2 };
 // (sombras17, log 20261208-093731-159: "texturas resueltas 2048" en el primer minuto de Boletaria -LLENA- y "omitidos sin
 // textura" c2 918 K) 8192 entradas (la mascara por punto pasa de 256 a 1024 bytes; 512 puntos = 512 KiB), y se vacia con la
 // cache de mallas en cada cambio de mundo (rn-sombras.cpp Vac).
-constexpr uint32_t TexN = 8192;
+constexpr uint32_t TexN = 16384; // (sombras19, log 20261208-211203-913: con 8192 "sin sitio: texturas" 547 antes del cambio de resolucion y 4606 despues, 7234 resueltas: 64 sondeos llenos con la tabla al ~90 %)
 constexpr uint32_t TexW = TexN / 64u; // (palabras de 64 bits de la mascara de texturas de una lista)
 struct Punto {
 	std::atomic<uint64_t> key {0}; // 0 libre, 1 ocupado
