@@ -20,6 +20,9 @@ namespace Envio2 {
 
 inline uint32_t Mode() {
 	static const uint32_t mode = [] {
+		// (traduccion-mt) KYTY_TRADUCCION_MT=1: ACB en su propio hilo = KYTY_ENVIO3=1 (envio3.h). =2: verificacion.
+		const char* mt = std::getenv("KYTY_TRADUCCION_MT");
+		if (mt != nullptr && (mt[0] == '1' || mt[0] == '2') && mt[1] == '\0') return mt[0] == '1' ? 1u : 2u;
 		// (envio3: KYTY_ENVIO3=1/2 implies KYTY_ENVIO2 in the same mode, local/envio3.h.)
 		const char* value3 = std::getenv("KYTY_ENVIO3");
 		if (value3 != nullptr && (value3[0] == '1' || value3[0] == '2') && value3[1] == '\0') return value3[0] == '1' ? 1u : 2u;
@@ -106,6 +109,13 @@ inline double NoteFrame() {
 	            "nuevos); orden %s\n",
 	            Mode(), ms(gpu_ns), ms(acb2_ns), per(subs), per(handed), per(whole), per(fb[Busy]), per(fb[NotFirst]),
 	            per(fb[None]), per(fb[Partly]), per(fb[Blocked]), per(forced), ms(forced_n),
+	            order == 0 ? "ok" : "MAL");
+	// (traduccion-mt) Lo que la cola de computo (ACB) cuesta ahora al hilo de render (entrega, envio en orden, lo que
+	// cae a el) frente a lo que se traduce en Kyty.Acb2 a la vez; "neto fuera" = Acb2 - espera forzada del render.
+	std::printf("[traduccion-mt] hilo de render en ACB %.2f ms/f (espera forzada %.2f); traducido en otro hilo %.2f ms/f; "
+	            "neto fuera del render %.2f ms/f; en paralelo %.0f%% de %.1f envios/f; orden %s\n",
+	            ms(gpu_ns), ms(forced_n), ms(acb2_ns), ms(acb2_ns) - ms(forced_n),
+	            subs != 0 ? 100.0 * static_cast<double>(handed) / static_cast<double>(subs) : 0.0, per(subs),
 	            order == 0 ? "ok" : "MAL");
 	std::fflush(stdout);
 	return f;

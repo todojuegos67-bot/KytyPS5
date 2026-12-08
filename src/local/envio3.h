@@ -14,6 +14,8 @@ namespace Envio3 {
 
 inline uint32_t Mode() {
 	static const uint32_t mode = [] {
+		const char* mt = std::getenv("KYTY_TRADUCCION_MT"); // (traduccion-mt: = KYTY_ENVIO3)
+		if (mt != nullptr && (mt[0] == '1' || mt[0] == '2') && mt[1] == '\0') return mt[0] == '1' ? 1u : 2u;
 		const char* value = std::getenv("KYTY_ENVIO3");
 		if (value == nullptr || value[1] != '\0') return 0u;
 		return value[0] == '1' ? 1u : value[0] == '2' ? 2u : 0u;
