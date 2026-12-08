@@ -1630,7 +1630,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// "ambito del juego abierto" (~8 ms) es el job del propio juego (apertura->cierre, lo nuestro al cerrar 0.026 ms) y las
 	// esperas del juego en 0xa1f290 (cull) son iguales o peores sin ellas (211259/214547/221056, 12 hilos). Lo que si
 	// cuesta y se quita: VERIFICAR de render-nativo (solo diagnostico, hilo de render) pasa de 1 de cada 4 draws a 1 de 64.
-	if (demons && !(std::getenv("KYTY_SOMBRAS_NATIVAS") != nullptr && std::getenv("KYTY_SOMBRAS_NATIVAS")[0] == '0')) {
+	// (08/12 c) APAGADAS por defecto otra vez: la mejor partida (013319-986, ed21f8e) iba SIN ellas (no hay ni una linea
+	// [rn-sombras-estado]): 12 % ventanas con picos, 195 picos, 10,2 ms; con ellas (025925-814, 032537-732) 17-23 %,
+	// 268-589 picos, 11,5-11,7 ms, y errores de geometria de millones de px por cascada. KYTY_SOMBRAS_NATIVAS=1 las enciende.
+	if (demons && std::getenv("KYTY_SOMBRAS_NATIVAS") != nullptr && std::getenv("KYTY_SOMBRAS_NATIVAS")[0] == '1') {
 		env.Default("KYTY_RENDER_NATIVO", "1");
 		env.Default("KYTY_RN_ENVIO", "1");
 		env.Default("KYTY_RN_SOMBRAS", "1");

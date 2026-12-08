@@ -87,6 +87,10 @@ constexpr uint64_t HashCull = 0xf133d4a008c3259dull; // 01.007.000 (E:\dsdump)
 		// (12-08) KYTY_CULL_CPU=1 es el mismo interruptor (cull del XPRPreRender en la CPU, bits escritos en la memoria del
 		// juego); KYTY_CULL_CPU=2 = solo verificacion (ver Verificar()).
 		if (v == nullptr) { const char* c = std::getenv("KYTY_CULL_CPU"); if (c != nullptr && c[0] == '1') v = c; }
+		// (08/12 c) Crash con KYTY_CULL_CPU=1 (log 032537-732, 85be51b): AV leyendo 0x1c8 (puntero nulo + campo 0x1c8) con
+		// pc 0x7ffd47309248 FUERA del exe (DLL del sistema/driver; marcos del emulador 0x14168056a / 0x14146ce8b) y con la
+		// RAM del sistema casi agotada (1417 MiB libres, commit del proceso 82 GB). runtimeLinker.cpp:1076 es solo el
+		// manejador generico de excepciones, no la causa. Sin PDB no se puede atar a una linea: sigue APAGADO.
 		// (04/12 08:38) APAGADO por defecto: se colgo tras volver de Boss Rush (log 20261204-082154-306) y otra vez
 		// con 1eafede75. Solo con KYTY_CULL_NATIVO=1 o en A/B.
 		const bool  on = v != nullptr && v[0] == '1';

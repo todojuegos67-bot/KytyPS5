@@ -38,10 +38,12 @@ constexpr uint64_t kFnEnd     = 0xadad90;
 [[nodiscard]] inline bool On() noexcept {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_MASK_FLUSH");
-		const bool  r = !(v != nullptr && v[0] == '0' && v[1] == '\0');
-		std::printf("[mask-flush] %s\n", r ? "encendido por defecto (KYTY_MASK_FLUSH=0 lo apaga): el buffer con el escritor de la mascara "
+		// (08/12 c) APAGADO por defecto: en 025925-814/032537-732 solo 46-60 de ~330 lecturas/5 s salen rapidas por el envio
+		// anticipado (espera media 0,58-1,3 ms, igual que sin el) y una espera llego a 227,8 ms. =1 lo enciende.
+		const bool  r = (v != nullptr && v[0] == '1');
+		std::printf("[mask-flush] %s\n", r ? "encendido (KYTY_MASK_FLUSH=1): el buffer con el escritor de la mascara "
 		                                     "de 0xadabb0 se envia en el siguiente punto de envio; linea [mask-flush] cada 5 s"
-		                                   : "apagado (solo se mide: linea [mask-flush] cada 5 s)");
+		                                   : "apagado por defecto (KYTY_MASK_FLUSH=1 lo enciende; solo se mide: linea [mask-flush] cada 5 s)");
 		std::fflush(stdout);
 		return r;
 	}();
