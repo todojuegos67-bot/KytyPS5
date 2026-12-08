@@ -1975,6 +1975,18 @@ struct Mixto {
 	std::atomic<uint64_t> no_por[24] {}, no_otro {0}, hiz_aceptados {0}, hiz_frac_milesimas {0}, hiz_sin_medir {0};
 };
 inline Mixto g_mixto;
+// (cull11) Cobertura: TODOS los culls XPR (principal y cascadas) de la segunda pasada del envio, y por que no fueron nativos.
+// Antes solo se contaban los de los DCB mixtos: los DCB "100 % nativos" cuyo lote se rompia (muestra de la HiZ sin medir)
+// iban enteros a la GPU sin aparecer (log 20261208-053425: vuelta a m02 con 13006 rotos/5 s y "DCB mixtos 4-8").
+enum CobPor : int { CParado, CVerif, CLoteMuestra, CLoteLod, CLoteCambio, CMixtoNo, CMixtoPagina, CConsumir, CN };
+inline const char* const kCobPor[CN] = {"modo nativo parado (pisada/vigia/ventana)", "DCB de verificacion (1 de 64)",
+                                        "lote roto por la muestra (HiZ sin medir)", "lote roto por LOD fallido",
+                                        "lote roto (cambio entre pasadas)", "mixto: no podia", "mixto: pagina con uno de la GPU",
+                                        "calculo nativo fallido"};
+struct Cobertura {
+	std::atomic<uint64_t> total {0}, nativos {0}, no_por[CN] {};
+};
+inline Cobertura g_cob;
 [[nodiscard]] inline float HizMax() noexcept {
 	static const float v = [] {
 		const char* e = std::getenv("KYTY_CULL_NATIVO_HIZ_MAX");
@@ -1983,8 +1995,9 @@ inline Mixto g_mixto;
 	return v;
 }
 inline void NotaHizObjeto(uint64_t objeto, uint64_t quita, uint64_t visibles_cpu) {
-	if (objeto == 0 || visibles_cpu == 0) return;
-	const float     f = static_cast<float>(quita) / static_cast<float>(visibles_cpu);
+	if (objeto == 0) return;
+	// (cull11) Sin visibles en la CPU tampoco los hay en la GPU (FALTAN 0): medido con 0, no "sin medir" para siempre.
+	const float     f = visibles_cpu == 0 ? 0.0f : static_cast<float>(quita) / static_cast<float>(visibles_cpu);
 	std::lock_guard lock(g_hiz_m);
 	if (g_hiz.size() > 65536) g_hiz.clear();
 	auto& o = g_hiz[objeto];
@@ -1996,6 +2009,20 @@ inline void NotaHizObjeto(uint64_t objeto, uint64_t quita, uint64_t visibles_cpu
 	std::lock_guard lock(g_hiz_m);
 	const auto      it = g_hiz.find(objeto);
 	return it == g_hiz.end() ? -1.0f : it->second.frac;
+}
+// (cull11) En la ventana nativa, un objeto sin HiZ medida se muestreaba en CADA dispatch (va a la GPU y rompe el lote de su
+// DCB entero). Si nunca llega a medirse (sin culls comparables, o la CPU no ve nada) todos sus DCB iban a la GPU para siempre
+// (Nexo y vuelta a m02 tras la recarga). Con la HiZ aceptada como superconjunto basta una muestra por objeto cada 2 s.
+inline auto&                 g_hiz_muestra = *new std::unordered_map<uint64_t, int64_t>;
+inline std::atomic<uint64_t> g_hiz_muestra_saltadas {0};
+[[nodiscard]] inline bool MuestraHizToca(uint64_t objeto, int64_t ahora) {
+	std::lock_guard lock(g_hiz_m);
+	if (g_hiz_muestra.size() > 65536) g_hiz_muestra.clear();
+	auto [it, nuevo] = g_hiz_muestra.try_emplace(objeto, ahora);
+	if (nuevo) return true;
+	if (ahora - it->second < 2'000'000'000) return false;
+	it->second = ahora;
+	return true;
 }
 // (12-08 cull7) LOD que la CPU no pudo calcular en el envio (leer() rechaza: A/tabla/CB con bytes de la GPU): SOLO los culls
 // que leen el estado de ESE objeto (registro s8 o par tabla+0) van a la GPU; antes lod_fallo mandaba todos los culls del DCB
@@ -3328,14 +3355,19 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					g_env.ns_trad_k[3].fetch_add(static_cast<uint64_t>(AhoraNs() - ta1), std::memory_order_relaxed);
 					g_env.ns_trad.fetch_add(static_cast<uint64_t>(AhoraNs() - ta0), std::memory_order_relaxed);
 					MarcarVisto(ta);
+					if (cull || casc) {
+						g_cob.total.fetch_add(1, std::memory_order_relaxed);
+						if (!hacer_nativo) g_cob.no_por[CParado].fetch_add(1, std::memory_order_relaxed);
+					}
 					bool mx_nat = false;
 					if ((cull || casc) && mixto_dcb) {
 						// (12-08 mixto) Nativo solo si la primera pasada pudo, ningun LOD de este DCB fallo y ninguna de sus
 						// paginas de salida la escribe un cull de la GPU de este DCB. Si no, a la GPU (la rama de abajo).
 						const size_t i_mx = mx_i++;
-						if (i_mx >= mx_puede.size()) g_mixto.desfase.fetch_add(1, std::memory_order_relaxed);
+						if (i_mx >= mx_puede.size()) g_mixto.desfase.fetch_add(1, std::memory_order_relaxed), g_cob.no_por[CMixtoNo].fetch_add(1, std::memory_order_relaxed);
 						else if (mx_puede[i_mx] == 0) {
 							g_mixto.gpu_no_puede.fetch_add(1, std::memory_order_relaxed);
+							g_cob.no_por[CMixtoNo].fetch_add(1, std::memory_order_relaxed);
 							const int mm = i_mx < mx_mot.size() ? mx_mot[i_mx] : -1;
 							if (mm >= 0 && mm < NN) g_mixto.no_por[mm].fetch_add(1, std::memory_order_relaxed);
 							else g_mixto.no_otro.fetch_add(1, std::memory_order_relaxed);
@@ -3353,7 +3385,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 									}
 								if (choca) break;
 							}
-							if (choca) g_mixto.gpu_pagina.fetch_add(1, std::memory_order_relaxed);
+							if (choca) g_mixto.gpu_pagina.fetch_add(1, std::memory_order_relaxed), g_cob.no_por[CMixtoPagina].fetch_add(1, std::memory_order_relaxed);
 							else mx_nat = true;
 						}
 					}
@@ -3366,7 +3398,9 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0);
 							g_env.reclamados.fetch_add(1, std::memory_order_relaxed);
 							g_mixto.nativos.fetch_add(1, std::memory_order_relaxed);
+							g_cob.nativos.fetch_add(1, std::memory_order_relaxed);
 						} else {
+							g_cob.no_por[CConsumir].fetch_add(1, std::memory_order_relaxed);
 							g_lote.rotos_2a.fetch_add(1, std::memory_order_relaxed);
 							g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
 							g_mixto.gpu.fetch_add(1, std::memory_order_relaxed);
@@ -3378,6 +3412,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						}
 					} else if ((cull || casc) && hacer_nativo && (!todos || dcb_verif)) { // (paso 3h) el DCB entero a la GPU
 						if (mixto_dcb) g_mixto.gpu.fetch_add(1, std::memory_order_relaxed);
+						else g_cob.no_por[dcb_verif ? CVerif : CMixtoNo].fetch_add(1, std::memory_order_relaxed);
 						g_nat.rech[dcb_verif ? NVerif : NLote].fetch_add(1, std::memory_order_relaxed);
 						if (casc) g_nat.casc_gpu.fetch_add(1, std::memory_order_relaxed);
 						g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
@@ -3397,7 +3432,9 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						if (hecho) {
 							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0);
 							g_env.reclamados.fetch_add(1, std::memory_order_relaxed);
+							g_cob.nativos.fetch_add(1, std::memory_order_relaxed);
 						} else {
+							g_cob.no_por[CConsumir].fetch_add(1, std::memory_order_relaxed);
 							g_lote.rotos_2a.fetch_add(1, std::memory_order_relaxed);
 							g_env.no_reclamados.fetch_add(1, std::memory_order_relaxed);
 							for (int k = 0; k < t_n_salidas; ++k) {
@@ -3459,6 +3496,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 	if (usar_lote) {
 		if (lod_fallo) g_lodu_lotes_rotos.fetch_add(1, std::memory_order_relaxed);
 		if (lote_roto || lod_fallo || reclamos.size() != t_lote.size()) {
+			g_cob.no_por[lote_roto ? CLoteMuestra : lod_fallo ? CLoteLod : CLoteCambio].fetch_add(reclamos.size(), std::memory_order_relaxed);
 			g_lote.rotos_2a.fetch_add(t_lote.size(), std::memory_order_relaxed);
 			g_env.no_reclamados.fetch_add(t_lote.size(), std::memory_order_relaxed);
 			for (auto& l: t_lote)
@@ -3469,6 +3507,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 		} else if (!t_lote.empty()) {
 			const uint64_t seq = g_lod_enviados.load(std::memory_order_relaxed); // los LOD de este DCB ya en la cola
 			for (const auto& [ta_r, s0]: reclamos) Reclamar(ta_r, s0);
+			g_cob.nativos.fetch_add(reclamos.size(), std::memory_order_relaxed);
 			g_env.reclamados.fetch_add(reclamos.size(), std::memory_order_relaxed);
 			ArrancarGrupo(escribir, crudo);
 			std::lock_guard lock(g_nat.m);
@@ -3640,6 +3679,18 @@ inline void InformeAb(double fot_total) {
 			            mn + mg ? 100.0 * static_cast<double>(mn) / static_cast<double>(mn + mg) : 0.0, pm.fot, static_cast<double>(pm.nat) / fm,
 			            static_cast<double>(pm.gpu) / fm, pm.nat + pm.gpu ? 100.0 * static_cast<double>(pm.nat) / static_cast<double>(pm.nat + pm.gpu) : 0.0,
 			            static_cast<unsigned long long>(g_reinicios.load(std::memory_order_relaxed)));
+		}
+		// (cull11) Cobertura de TODOS los culls XPR (no solo los de DCB mixtos) y por que no fueron nativos.
+		{
+			const uint64_t ct = x(g_cob.total), cn = x(g_cob.nativos), hm = x(g_hiz_muestra_saltadas);
+			std::string    cp;
+			uint64_t       cno = 0;
+			for (int k = 0; k < CN; ++k)
+				if (const uint64_t c = x(g_cob.no_por[k]); c != 0) cno += c, cp += std::string(cp.empty() ? "" : ", ") + kCobPor[k] + " " + std::to_string(c);
+			std::printf("[cull-mixto] TODOS los culls XPR: %.1f/fot, nativos %.1f/fot (%.1f %%), NO nativos %.1f/fot por: %s | muestras de HiZ sin "
+			            "medir saltadas (1 por objeto cada 2 s) %llu\n",
+			            static_cast<double>(ct) / f, static_cast<double>(cn) / f, ct ? 100.0 * static_cast<double>(cn) / static_cast<double>(ct) : 0.0,
+			            static_cast<double>(cno) / f, cp.empty() ? "ninguno" : cp.c_str(), static_cast<unsigned long long>(hm));
 		}
 		// (12-08 cull5) Por que no podian (motivo de cada cull de la primera pasada) y lo aceptado de la HiZ.
 		std::string des;
@@ -3943,6 +3994,10 @@ inline void AlTraducir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr,
 		const uint64_t    ta = (sgpr[12] | (uint64_t {sgpr[13]} << 32u)) & 0xFFFFFFFFFFFFull;
 		std::array<Vs, 2> t2 {};
 		if (ta < 0x10000 || !crudo(ta, t2.data(), sizeof(t2)) || HizObjeto(t2[1].Base()) >= 0.0f) return;
+		if (HizAceptar() && !MuestraHizToca(t2[1].Base(), AhoraNs())) {
+			g_hiz_muestra_saltadas.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
 	} else if (g_muestreo.fetch_add(1, std::memory_order_relaxed) % Cada() != 0) return;
 	t_muestreado = true; // (este va a la GPU y se compara: el modo nativo no lo toma)
 	if (indirecto != 0 || hilos_x != 32 || gy != 1 || gz != 1) {
@@ -4481,7 +4536,7 @@ inline void ReiniciarMundo(const char* por) {
 	{ std::lock_guard l(g_mat_m); g_mat.clear(); }
 	{ std::lock_guard l(g_hash_m); g_hash.clear(); }
 	{ std::lock_guard l(g_cam_m); g_cam.clear(); }
-	{ std::lock_guard l(g_hiz_m); g_hiz.clear(); }
+	{ std::lock_guard l(g_hiz_m); g_hiz.clear(); g_hiz_muestra.clear(); }
 	{ std::lock_guard l(g_escritos_m); g_escritos.clear(); g_esc_ns.clear(); }
 	{ std::lock_guard l(g_salgpu_m); g_salgpu.clear(); }
 	{ std::lock_guard l(g_esclod_m); g_esclod.clear(); }
