@@ -96,7 +96,7 @@ uint32_t BytesFormato(uint32_t f) {
 		case 74: return 12;
 		case 77: return 16;
 		case 71: case 65: return 8;
-		case 56: return 4;
+		case 56: case 50: return 4;
 		default: return 0;
 	}
 }
@@ -197,7 +197,15 @@ void Sondear(CommandScheduler& scheduler, GraphicContext& g) {
 			const uint8_t* dd = r.rb_map + 3 * Estado::kTam + v * r.stride[1];
 			if (static_cast<uint64_t>(v) * r.stride[1] + BytesFormato(r.fmt[1]) <= r.bytes[1]) {
 				uint32_t m = 0;
-				if (r.fmt[1] == 56) {
+				if (r.fmt[1] == 50) { // (10_10_10_2: pasos de 10 bits en xyz, de 2 bits en w)
+					uint32_t wc = 0, wd = 0;
+					std::memcpy(&wc, c, 4), std::memcpy(&wd, dd, 4);
+					for (int k = 0; k < 3; ++k) {
+						const int x = static_cast<int>((wc >> (10 * k)) & 0x3ffu), y = static_cast<int>((wd >> (10 * k)) & 0x3ffu);
+						m = std::max<uint32_t>(m, static_cast<uint32_t>(std::abs(x - y)));
+					}
+					m = std::max<uint32_t>(m, static_cast<uint32_t>(std::abs(static_cast<int>(wc >> 30u) - static_cast<int>(wd >> 30u))));
+				} else if (r.fmt[1] == 56) {
 					for (int k = 0; k < 4; ++k) m = std::max<uint32_t>(m, static_cast<uint32_t>(std::abs(int {c[k]} - int {dd[k]})));
 				} else if (r.fmt[1] == 65) {
 					for (int k = 0; k < 4; ++k) {
@@ -321,7 +329,7 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 		if (!P::FormatoCarga(v[i].RawFormat()) || v[i].Stride() == 0) return rech(i);
 	const uint32_t fpos = v[5].RawFormat(), ftan = v[6].RawFormat();
 	if (!(fpos == 74 || fpos == 77 || fpos == 71)) return rech(5);
-	if (!(ftan == 56 || ftan == 65 || ftan == 71 || ftan == 77)) return rech(6);
+	if (!(ftan == 50 || ftan == 56 || ftan == 65 || ftan == 71 || ftan == 77)) return rech(6);
 	if (v[5].Stride() == 0) return rech(5);
 	if (v[6].Stride() == 0) return rech(6);
 	for (int i = 0; i < 7; ++i)

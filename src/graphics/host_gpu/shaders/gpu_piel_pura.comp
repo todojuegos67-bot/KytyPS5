@@ -133,9 +133,11 @@ vec4 hueso(uint h, uint r) {
 	return b2h.d[a >> 4u];
 }
 
-uint unorm_q(float x, float m) { return uint(clamp(x, 0.0, 1.0) * m + 0.5); }
+// float -> UNORM como la GPU: NaN -> 0, clamp 0..1, * (2^n-1), redondeo al mas cercano.
+uint unorm_q(float x, float m) { return isnan(x) ? 0u : uint(clamp(x, 0.0, 1.0) * m + 0.5); }
 
-// STORE_FORMAT con el formato del V# de salida (solo los admitidos en pielPura.inc: 74/77/71 posicion; 56/65/71/77 marco).
+// STORE_FORMAT con el formato del V# de salida (solo los admitidos en pielPura.inc: 74/77/71 posicion; 50/56/65/71/77 marco).
+// (En escritura el dst_sel no reordena: los componentes van x,y,z,w en el orden del formato; el juego usa 0xfac = identidad.)
 void store5(uint i, vec3 p) {
 	uvec4 vv = pc.v[5];
 	if (i >= vv.z) return;
@@ -156,7 +158,9 @@ void store6(uint i, vec4 q) {
 	if (i >= vv.z) return;
 	uint a = (vv.x + i * vv.y) >> 2u;
 	uint f = vv.w & 0x7fu;
-	if (f == 56u) {
+	if (f == 50u) { // 10_10_10_2 UNORM: x bits 0-9, y 10-19, z 20-29, w 30-31
+		b6.d[a] = unorm_q(q.x, 1023.0) | (unorm_q(q.y, 1023.0) << 10u) | (unorm_q(q.z, 1023.0) << 20u) | (unorm_q(q.w, 3.0) << 30u);
+	} else if (f == 56u) {
 		b6.d[a] = unorm_q(q.x, 255.0) | (unorm_q(q.y, 255.0) << 8u) | (unorm_q(q.z, 255.0) << 16u) | (unorm_q(q.w, 255.0) << 24u);
 	} else if (f == 65u) {
 		b6.d[a] = unorm_q(q.x, 65535.0) | (unorm_q(q.y, 65535.0) << 16u);
