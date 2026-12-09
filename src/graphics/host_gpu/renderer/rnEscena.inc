@@ -124,8 +124,10 @@ struct Datos {
 		vk::Buffer h;
 		uint64_t   off = 0;
 		bool       texel = false; // (12-08e4: ObtainBuffer con is_texel_buffer, como el emulador: sin MALLA-NATIVA)
-		bool       operator<(const Buf& o) const { return addr != o.addr ? addr < o.addr : size < o.size; }
-		bool       operator==(const Buf& o) const { return addr == o.addr && size == o.size; }
+		// (12-08e8) el mismo rango leido como bufer de texel y como SSBO / indices da dos VkBuffer legitimos (ObtainBuffer con
+		// is_texel_buffer no usa MALLA-NATIVA): son dos entradas, no un conflicto
+		bool operator<(const Buf& o) const { return addr != o.addr ? addr < o.addr : size != o.size ? size < o.size : texel < o.texel; }
+		bool operator==(const Buf& o) const { return addr == o.addr && size == o.size && texel == o.texel; }
 	};
 	std::vector<Buf> bufs;
 	struct Img {
@@ -1010,7 +1012,11 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 				if (f.kind == Trace::Kind::Buffer) {
 					keep = f.dword == 0 ? 0x3u : f.dword == 1 ? 0xffff0000u : f.dword == 2 ? 0u : ~0u;
 				} else if (f.kind == Trace::Kind::Image) {
-					keep = f.dword == 1 ? 0x1ff00000u : f.dword == 3 ? ~0u : f.dword == 4 ? 0x1fffu : 0u;
+					// (12-08e8) T# palabra 3 sin BASE_LEVEL [15:12] ni LAST_LEVEL [19:16]: para una imagen MUESTREADA la
+					// especializacion no los mira (ResourceMaterialization.cpp StorageMipCount: mip_count = 1 salvo
+					// ImageMipMode::DynamicStorage); los cambia el streaming de mips (log: "CLAVE inestable T# 3") y cada
+					// cambio era una receta nueva. La vista nueva la resuelve el grabador (tabla de la escena / aprender).
+					keep = f.dword == 1 ? 0x1ff00000u : f.dword == 3 ? ~0x000ff000u : f.dword == 4 ? 0x1fffu : 0u;
 				}
 				desc_keep[f.read] |= keep;
 				con_feed[f.read] = 1;
@@ -1784,8 +1790,10 @@ hueco_l:
 		if (dt->pipes[i].first == dt->pipes[i - 1].first) return fallo(RnEscena::CJDraw); // (un pipeline con dos VkPipeline)
 	std::sort(dt->bufs.begin(), dt->bufs.end());
 	for (size_t i = 1; i < dt->bufs.size(); ++i)
-		if (dt->bufs[i] == dt->bufs[i - 1] && (dt->bufs[i].h != dt->bufs[i - 1].h || dt->bufs[i].off != dt->bufs[i - 1].off))
+		if (dt->bufs[i] == dt->bufs[i - 1] && (dt->bufs[i].h != dt->bufs[i - 1].h || dt->bufs[i].off != dt->bufs[i - 1].off)) {
+			RnEscena::g_dw[RnEscena::DwBufDup].fetch_add(1, std::memory_order_relaxed);
 			return fallo(RnEscena::CJBuferes);
+		}
 	dt->bufs.erase(std::unique(dt->bufs.begin(), dt->bufs.end()), dt->bufs.end());
 	{
 		const auto clave_img = [](const Datos::Img& t) {

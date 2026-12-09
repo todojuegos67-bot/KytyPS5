@@ -557,10 +557,11 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 			std::printf("[escena-nativa] 12-08e3 tabla de la escena: T# encontrados %llu (imagen ya no vale %llu), S# encontrados "
 			            "%llu, publicados T# %llu S# %llu | trozos de aprender traducidos %llu, sin presupuesto %llu | "
 			            "descriptores: desplazamiento %llu, sampler %llu, SRT vacio %llu, shader data vacio %llu, Build %llu | "
-			            "buferes: sin alinear %llu, lectura CPU %llu, > 4 KiB sin registrar %llu, demasiado grande %llu\n",
+			            "buferes: sin alinear %llu, lectura CPU %llu, > 4 KiB sin registrar %llu, demasiado grande %llu, mismo rango con "
+			            "dos VkBuffer (trozo entero fuera) %llu\n",
 			            u(de[EtTexHit]), u(de[EtTexMal]), u(de[EtSmpHit]), u(de[EtTexPub]), u(de[EtSmpPub]), u(de[EtTrozoHecho]),
 			            u(de[EtTrozoSinPresupuesto]), u(dw[DwMemOff]), u(dw[DwSampler]), u(dw[DwFlat]), u(dw[DwSd]), u(dw[DwBuild]),
-			            u(dw[DwBufAlin]), u(dw[DwBufLee]), u(dw[DwBufSinReg]), u(dw[DwBufGrande]));
+			            u(dw[DwBufAlin]), u(dw[DwBufLee]), u(dw[DwBufSinReg]), u(dw[DwBufGrande]), u(dw[DwBufDup]));
 		}
 		std::printf("[escena-nativa] CLAVE inestable (estructura conocida, clave sin receta, contra la ultima clave de esa "
 		            "estructura): casos %llu | V# palabra 0 %llu, 1 %llu, 2 %llu, 3 %llu | T# 0 %llu, 1 %llu, 2 %llu, 3 %llu, 4 %llu, "
