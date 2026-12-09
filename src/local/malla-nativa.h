@@ -853,6 +853,29 @@ inline void* LeerListo(uint64_t vaddr, uint64_t size, uint64_t* page_lo) {
 	return b.gpu;
 }
 
+// (12-09e) Cualquier hilo (sombras nativas, hilo del job del juego): un bloque registrado sin VkBuffer, sin preparar y sin
+// pedir, al Preparer, como el primer Lookup. try_lock: si el registro esta ocupado no espera (se pide en el siguiente uso).
+inline void Pedir(uint64_t vaddr, uint64_t size) {
+	auto& r = Get();
+	if (!PurasOn() || r.count.load(std::memory_order_relaxed) == 0 || vaddr < r.lo.load(std::memory_order_relaxed) ||
+	    vaddr >= r.hi.load(std::memory_order_relaxed) || size == 0)
+		return;
+	std::unique_lock lock(r.mutex, std::try_to_lock);
+	if (!lock.owns_lock()) return;
+	auto it = r.blocks.upper_bound(vaddr);
+	if (it == r.blocks.begin()) return;
+	--it;
+	auto& b = it->second;
+	if (vaddr >= b.end || b.failed || b.gpu != nullptr || b.pending != nullptr || b.queued || b.budget_fails != 0) return;
+	b.queued = true;
+	r.requested.fetch_add(1, std::memory_order_relaxed);
+	{
+		std::lock_guard q(r.queue_mutex);
+		r.queue.emplace_back(it->first, b.gen);
+	}
+	r.queue_cv.notify_one();
+}
+
 // (12-08) Suelta una fijacion de LeerListo (cualquier hilo). Llamar SOLO cuando la GPU ya no puede usar ese VkBuffer por
 // esa lista (RnEnvio la suelta al reciclar el trozo de la lista) o si la lista no se va a enviar nunca.
 inline void Soltar(void* gpu) {

@@ -35,6 +35,17 @@ struct Vista {
 	return Buscar(MallaNativa::VsharpBase(s), n);
 }
 
+// (12-09e) Cualquier hilo, sin esperar: si [vaddr, vaddr+size) es de un bloque registrado aun sin VkBuffer ni en cola, lo
+// manda al Preparer (lee la RAM del juego a su VkBuffer propio; luego Adoptar lo envuelve y se reutiliza).
+inline void Pedir(uint64_t vaddr, uint64_t size) { MallaNativa::Pedir(vaddr, size); }
+inline void PedirRanura(uint64_t mesh, uint32_t slot) {
+	if (mesh == 0 || slot >= MallaNativa::SlotCount) return;
+	const uint64_t s     = mesh + MallaNativa::SlotFirst + slot * MallaNativa::SlotStride;
+	const uint32_t flags = *reinterpret_cast<const uint32_t*>(s + 0x18);
+	const uint32_t n     = *reinterpret_cast<const uint32_t*>(s + 0x20);
+	if ((flags & MallaNativa::ExternFlag) != 0 && n != 0) Pedir(MallaNativa::VsharpBase(s), n);
+}
+
 // Suelta la fijacion cuando la GPU ya no puede usarlo por esa lista (p. ej. RnEnvio::AlReciclar(l, &MallasPuras::SoltarCb, v.buffer)).
 inline void Soltar(void* buffer) { MallaNativa::Soltar(buffer); }
 inline void SoltarCb(void* buffer) { MallaNativa::Soltar(buffer); }

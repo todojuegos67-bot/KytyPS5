@@ -167,10 +167,24 @@ struct VsDesc {
 };
 VsDesc g_vsd[16];
 VsDesc g_psd[16]; // (12-09b) PS desconocidos (motivo PS): {FNV, dwords} -> draws
-void NotaDesc(VsDesc* t, uint64_t h, uint32_t dw) {
+// (12-09e) Codigo de cada PS desconocido, copiado UNA vez de la RAM del juego al verlo (el hash del volcado E:\dsdump es el
+// XXH3 del emulador, no este FNV: no casan). Se escribe al log una vez por hash para desensamblarlo (llvm-mc gfx1013).
+struct PsCod {
+	uint32_t              w[256] {};
+	std::atomic<uint32_t> listo {0}; // 0 vacio, 1 copiando, 2 listo, 3 escrito al log
+};
+PsCod g_psc[16];
+void NotaDesc(VsDesc* t, uint64_t h, uint32_t dw, uint64_t code = 0) {
 	for (VsDesc* p = t; p != t + 16; ++p) {
 		uint64_t cur = p->h.load(std::memory_order_relaxed);
-		if (cur == 0 && p->h.compare_exchange_strong(cur, h)) p->dw.store(dw, std::memory_order_relaxed), cur = h;
+		if (cur == 0 && p->h.compare_exchange_strong(cur, h)) {
+			p->dw.store(dw, std::memory_order_relaxed), cur = h;
+			if (t == g_psd && code != 0 && dw != 0 && dw <= 256u) {
+				PsCod& c = g_psc[p - t];
+				uint32_t z = 0;
+				if (c.listo.compare_exchange_strong(z, 1u)) c.listo.store(LeeN(c.w, code, 4ull * dw) ? 2u : 0u, std::memory_order_release);
+			}
+		}
 		if (cur == h) {
 			p->n.fetch_add(1, std::memory_order_relaxed);
 			return;
@@ -178,17 +192,19 @@ void NotaDesc(VsDesc* t, uint64_t h, uint32_t dw) {
 	}
 }
 void NotaVsDesc(uint64_t h, uint32_t dw) { NotaDesc(g_vsd, h, dw); }
-void NotaPsDesc(uint64_t h, uint32_t dw) { NotaDesc(g_psd, h, dw); }
-Clase ClaseDe(uint64_t shader, bool ps, uint64_t* hash_out = nullptr, uint32_t* dw_out = nullptr) {
+void NotaPsDesc(uint64_t h, uint32_t dw, uint64_t code) { NotaDesc(g_psd, h, dw, code); }
+Clase ClaseDe(uint64_t shader, bool ps, uint64_t* hash_out = nullptr, uint32_t* dw_out = nullptr, uint64_t* code_out = nullptr) {
 	if (shader == 0) return ps ? CPsNulo : CNo;
 	constexpr uint32_t N = 512;
 	thread_local uint64_t vistos[N] {};
 	thread_local int8_t   res[N] {};
 	thread_local uint64_t hs[N] {};
 	thread_local uint32_t dws[N] {};
+	thread_local uint64_t cds[N] {};
 	const uint32_t i = (static_cast<uint32_t>(((shader >> 4u) * 0x9E3779B1u) % (N / 2)) << 1u) | (ps ? 1u : 0u);
 	if (vistos[i] == shader) {
 		if (hash_out != nullptr) *hash_out = hs[i], *dw_out = dws[i];
+		if (code_out != nullptr) *code_out = cds[i];
 		return static_cast<Clase>(res[i]);
 	}
 	Clase    r = CNo;
@@ -227,8 +243,9 @@ Clase ClaseDe(uint64_t shader, bool ps, uint64_t* hash_out = nullptr, uint32_t* 
 			r = CPsFInst; // (fundido por INSTANCIA: dword +152 del elemento de (lista PS)[2]+0x10)
 		}
 	}
-	vistos[i] = shader, res[i] = r, hs[i] = h, dws[i] = dw;
+	vistos[i] = shader, res[i] = r, hs[i] = h, dws[i] = dw, cds[i] = code & M48;
 	if (hash_out != nullptr) *hash_out = h, *dw_out = dw;
+	if (code_out != nullptr) *code_out = code & M48;
 	return r;
 }
 
@@ -812,12 +829,12 @@ bool Anotar(Cas& s, uint64_t e) {
 	uint64_t vt = 0;
 	uint32_t v[4] {};
 	if (!Lee(vt, vtab + 0x58) || !LeeN(v, (vt & M48) + 0x10, sizeof(v))) return mal(MVert);
-	uint64_t    ph = 0;
+	uint64_t    ph = 0, pcode = 0;
 	uint32_t    pdw = 0;
-	const Clase cp = ClaseDe(ps, true, &ph, &pdw);
+	const Clase cp = ClaseDe(ps, true, &ph, &pdw, &pcode);
 	if (cp != CPsNulo) {
 		if (cp < CPsFObj28) {
-			NotaPsDesc(ph, pdw);
+			NotaPsDesc(ph, pdw, pcode);
 			k.ps_desconocido.fetch_add(1, std::memory_order_relaxed);
 			return mal(MPs);
 		}
@@ -916,6 +933,9 @@ bool Anotar(Cas& s, uint64_t e) {
 	uint64_t                 ibytes = 0;
 	const MallasPuras::Vista vi     = MallasPuras::BuscarRanura(cmesh, 0, &ibytes);
 	if (!vi) {
+		// (12-09e) el bloque existe (alta en 0xaa06a0) pero con KYTY_MALLAS_PURAS=1 solo va al Preparer en el primer Lookup
+		// del emulador: se pide ya desde aqui (lectura de la RAM del juego a su VkBuffer propio, en el Preparer).
+		MallasPuras::PedirRanura(cmesh, 0);
 		k.malla_ib.fetch_add(1, std::memory_order_relaxed);
 		return mal(MMalla);
 	}
@@ -930,6 +950,7 @@ bool Anotar(Cas& s, uint64_t e) {
 	if (modo_v == 0) {
 		const MallasPuras::Vista vv = MallasPuras::Buscar(vbase, vbytes); // (posicion estatica de la CMesh)
 		if (!vv) {
+			MallasPuras::Pedir(vbase, vbytes); // (12-09e) al Preparer ya, sin esperar al draw del emulador
 			k.malla_vb.fetch_add(1, std::memory_order_relaxed);
 			return mal(MMalla);
 		}
@@ -1141,6 +1162,14 @@ void Informe() {
 				                                        e.dw.load(), static_cast<unsigned long long>(e.n.load())));
 		std::printf("[sombras-puras] PS desconocidos (motivo PS, FNV hasta s_endpgm (dwords)=draws acumulados; buscar en E:\\dsdump):%s\n",
 		            at == 0 ? " ninguno" : vsl);
+		for (uint32_t q = 0; q < 16; ++q) { // (12-09e) codigo de cada PS desconocido, una vez
+			uint32_t dos = 2;
+			if (!g_psc[q].listo.compare_exchange_strong(dos, 3u, std::memory_order_acquire)) continue;
+			const uint32_t n = g_psd[q].dw.load();
+			std::printf("[sombras-puras] PS codigo %016llx (%u dwords):", static_cast<unsigned long long>(g_psd[q].h.load()), n);
+			for (uint32_t j = 0; j < n && j < 256u; ++j) std::printf(" %08x", g_psc[q].w[j]);
+			std::printf("\n");
+		}
 		std::printf("[sombras-puras] anillo de recientes (fuente de la cola 0xabe120, 4 x 16 MiB): entradas 0xb de posicion vistas %llu, "
 		            "subidas %llu (%.1f MiB), reusadas %llu, tramo lleno %llu%s\n",
 		            static_cast<unsigned long long>(g_an.cola_vistas.load()), static_cast<unsigned long long>(g_an.subidas.load()),
