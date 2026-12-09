@@ -10,7 +10,13 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#undef min
+#undef max
+#undef CreateWindow
 #endif
 #include "common/timer.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
