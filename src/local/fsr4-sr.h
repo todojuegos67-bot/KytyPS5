@@ -73,6 +73,10 @@ struct UpscaleDesc {
 };
 // Records the passes; false: nothing usable written (the caller stretches).
 bool Upscale(GraphicContext& graphics, const UpscaleDesc& desc);
+// (vram-reescalador) Frees the model's buffers and images (scratch, history, output, depth copy): another upscaler is
+// in use. No wait: the caller calls it only when the GPU is done with them (frames after its last use). Returns the
+// bytes given back (VRAM-EMU's FSR4 count); the next Upscale makes them again.
+uint64_t ReleaseResources(GraphicContext& graphics);
 
 } // namespace Libs::Graphics::Fsr4
 

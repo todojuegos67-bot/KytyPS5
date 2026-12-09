@@ -1197,6 +1197,43 @@ bool QueueDestroy(const DestroyJob& job) {
 }
 } // namespace
 
+// (vram-reescalador, 12-09) Log 20261209-100930-699: el pool de imagenes de 331 a 437 MiB tras los cambios en vivo de
+// reescalador / calidad: imagenes del tamano viejo (RT del juego, las de FSR 4) que ningun CreateImage vuelve a pedir y
+// que solo salian con presion de RAM. Aqui (ResVivoPass, textureCache.cpp, al acabar un cambio) se sueltan las que
+// llevan min_age_ms o mas en el pool, como mucho max_bytes por llamada (poco a poco); la destruccion va al hilo de
+// DESTRUIR-HILO si esta (sin coste en el render). Devuelve los bytes soltados.
+uint64_t ImagePoolTrim(uint64_t max_bytes, uint32_t min_age_ms) {
+	std::vector<PooledImage> taken;
+	uint64_t                 bytes     = 0;
+	VmaAllocator             allocator = nullptr;
+	{
+		EsperaHilos::Toma<std::mutex> lock(g_image_pool_mutex, "pool de imagenes (vma.cpp)"); // (espera-hilos)
+		allocator = g_report_allocator;
+		if (allocator == nullptr) return 0;
+		const auto old = std::chrono::steady_clock::now() - std::chrono::milliseconds(min_age_ms);
+		for (auto it = g_image_pool.begin(); it != g_image_pool.end() && bytes < max_bytes;) {
+			if (it->pooled_at > old) {
+				++it;
+				continue;
+			}
+			bytes += it->bytes;
+			taken.push_back(*it);
+			it = g_image_pool.erase(it);
+		}
+		g_image_pool_bytes -= std::min(g_image_pool_bytes, bytes);
+	}
+	for (const auto& pooled: taken) {
+		if (!QueueDestroy({.allocator = allocator, .image = pooled.image, .allocation = pooled.allocation}))
+			vmaDestroyImage(allocator, pooled.image, pooled.allocation);
+	}
+	return bytes;
+}
+uint64_t ImagePoolBytes() {
+	EsperaHilos::Toma<std::mutex> lock(g_image_pool_mutex, "pool de imagenes (vma.cpp)"); // (espera-hilos)
+	return g_image_pool_bytes;
+}
+
+
 // (destruir-diferido) Para DestroySparseImage: el final de su destruccion (vkDestroyImage y memoria al pool) en Kyty.Destruir,
 // en orden con lo grabado y con el tope; false: hazlo ahi mismo.
 bool SparseFinishLater(GraphicContext& graphics, SparseImageMemory* sparse, VkImage image, uint64_t bytes) {

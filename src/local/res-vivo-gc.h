@@ -30,7 +30,9 @@ inline bool On() {
 // Pedido del hilo del menu: (ancho << 32 | alto) antes y despues; el recolector lo recoge (generacion distinta).
 // (pantalla-vivo, 11-30) Dos canales: 0 = el 3D (Calidad del reescalado), 1 = el fotograma del juego tras el reescalador
 // (Resolucion de pantalla: su salida y lo que el juego procesa a ese tamano). Cada canal con sus tamanos y sus sustitutas.
-constexpr int kCanales = 2;
+// (vram-reescalador, 12-09) Canal 2: un cambio de reescalador sin cambio de tamano (PedirCambio): sin RT que buscar,
+// solo el pool de imagenes poco a poco y la linea [vram-cambio] (antes, pico, despues, liberado por tipo).
+constexpr int kCanales = 3;
 inline std::atomic<uint64_t> g_viejo[kCanales] {};
 inline std::atomic<uint64_t> g_nuevo[kCanales] {};
 inline std::atomic<uint64_t> g_pedido[kCanales] {}; // generacion: cambia en cada pedido
@@ -42,13 +44,23 @@ inline void Pedir(uint32_t ow, uint32_t oh, uint32_t nw, uint32_t nh, int canal 
 	g_pedido[canal].fetch_add(1, std::memory_order_release);
 }
 
+inline void PedirCambio() {
+	if (!On()) return;
+	g_viejo[2].store(1, std::memory_order_relaxed);
+	g_nuevo[2].store(2, std::memory_order_relaxed);
+	g_pedido[2].fetch_add(1, std::memory_order_release);
+}
+
 // k entero (1..16) con w x h = ceil(ow / k) x ceil(oh / k) (+-2 px); 0 si ninguno.
 inline uint32_t Divisor(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh) {
 	if (w == 0 || h == 0 || ow == 0 || oh == 0) return 0;
 	for (uint32_t k = 1; k <= 16; k++) {
 		const int64_t ew = (ow + k - 1) / k, eh = (oh + k - 1) / k;
 		const int64_t dw = static_cast<int64_t>(w) - ew, dh = static_cast<int64_t>(h) - eh;
-		if (dw >= -2 && dw <= 2 && dh >= -2 && dh <= 2) return k;
+		// (vram-reescalador, 12-09) Log 20261209-100930-699: 0 RT encontrados en cada cambio (856x480, 1704x960...): el
+		// juego alinea sus RT hacia arriba; se acepta de -2 px a la alineacion a 64 (+2), no solo +-2.
+		const int64_t aw = ((ew + 63) & ~int64_t {63}) - ew, ah = ((eh + 63) & ~int64_t {63}) - eh;
+		if (dw >= -2 && dw <= aw + 2 && dh >= -2 && dh <= ah + 2) return k;
 	}
 	return 0;
 }

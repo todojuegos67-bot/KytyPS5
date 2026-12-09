@@ -6,6 +6,7 @@
 #include "fsr3-fg.h"
 #include "xess-sr.h"
 #include "fsr4-sr.h"
+#include "res-vivo-gc.h" // (vram-reescalador)
 #include "hwrt-particles.h"
 #include "graphics/presentation/videoOut.h"
 #include <chrono>
@@ -10466,15 +10467,87 @@ void TakeLiveUpscaler() {
 	}
 	g_sr_kind.store(next, std::memory_order_relaxed);
 	g_sr_switch_reset = 2;
+	ResVivoGc::PedirCambio(); // (vram-reescalador) la linea [vram-cambio] de este cambio (textureCache.cpp ResVivoPass)
 	std::printf("[reescalado-vivo] reescalador %s -> %s desde este fotograma, historia reiniciada\n",
 	            before >= 0 && before <= 4 ? names[before] : "?", names[next]);
 	std::fflush(stdout);
 }
+// (vram-reescalador, 12-09) Log 20261209-100930-699 (DLSS -> FSR 4 -> XeSS -> DLSS en vivo): FSR4 seguia con 218 MiB
+// ([vram-emu]) ya de vuelta en DLSS, y el contexto de XeSS igual (nada los soltaba: solo se rehacian al cambiar de
+// tamano). Aqui, en cada llamada principal del reescalador (una por fotograma), el que dejo de usarse hace
+// IdleCalls llamadas se libera: para entonces la GPU acabo hace mucho los fotogramas que lo usaron (2-3 en vuelo), asi
+// que sin waitIdle ni tiron. Uno por llamada (poco a poco). Volver a el lo rehace como al cambiar de tamano.
+// KYTY_SR_RELEASE_IDLE=0: como antes.
+std::atomic<uint64_t> g_sr_freed_bytes {0};
+std::atomic<uint64_t> g_sr_freed_count {0};
+void ReleaseIdleUpscalers() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_SR_RELEASE_IDLE");
+		return v == nullptr || v[0] != '0';
+	}();
+	if (!on || g_graphics_ctx == nullptr) return;
+	constexpr uint64_t IdleCalls = 120;
+	static uint64_t    calls     = 0;
+	static uint64_t    last[5] {};
+	static bool        held[5] {};
+	static uint64_t    mid_last = 0;
+	++calls;
+	const int kind = g_sr_kind.load(std::memory_order_relaxed);
+	if (kind >= 0 && kind <= 4) last[kind] = calls, held[kind] = true;
+	if (kind == 2 || kind == 3) mid_last = calls;
+	const auto uso = [] { return g_graphics_ctx->CanReportMemoryUsage() ? g_graphics_ctx->GetDeviceMemoryUsage() : 0; };
+	const auto log = [](const char* name, uint64_t bytes, uint64_t before, uint64_t after) {
+		std::printf("[vram-reescalador] %s sin usar %llu fotogramas: liberado %llu MiB (VRAM del proceso %llu -> %llu MiB; "
+		            "KYTY_SR_RELEASE_IDLE=0 lo apaga)\n",
+		            name, static_cast<unsigned long long>(IdleCalls), static_cast<unsigned long long>(bytes >> 20u),
+		            static_cast<unsigned long long>(before >> 20u), static_cast<unsigned long long>(after >> 20u));
+		std::fflush(stdout);
+	};
+	if (kind != 4 && held[4] && calls > last[4] + IdleCalls) {
+		held[4]               = false;
+		const uint64_t before = uso();
+		const uint64_t bytes  = Fsr4::ReleaseResources(*g_graphics_ctx);
+		g_sr_freed_bytes.fetch_add(bytes, std::memory_order_relaxed);
+		g_sr_freed_count.fetch_add(1, std::memory_order_relaxed);
+		log("FSR 4", bytes, before, uso());
+		return;
+	}
+	if (kind != 2 && held[2] && calls > last[2] + IdleCalls) {
+		held[2]               = false;
+		const uint64_t before = uso();
+		if (Xess::ReleaseContext()) {
+			const uint64_t after = uso();
+			const uint64_t bytes = before > after ? before - after : 0;
+			g_sr_freed_bytes.fetch_add(bytes, std::memory_order_relaxed);
+			g_sr_freed_count.fetch_add(1, std::memory_order_relaxed);
+			log("XeSS (contexto)", bytes, before, after);
+		}
+		return;
+	}
+	// XeSS / FSR 3.1's output at the display's size: only theirs.
+	if (kind != 2 && kind != 3 && mid_last != 0 && calls > mid_last + IdleCalls && g_sr_mid.image.image != nullptr) {
+		mid_last              = 0;
+		const uint64_t before = uso();
+		const uint64_t bytes  = static_cast<uint64_t>(g_sr_mid.image.extent.width) * g_sr_mid.image.extent.height * 8u;
+		if (g_sr_mid.view != nullptr) g_graphics_ctx->device.destroyImageView(g_sr_mid.view, nullptr);
+		g_sr_mid.view = nullptr;
+		g_graphics_ctx->DeleteImage(g_sr_mid.image);
+		g_sr_mid.image.image = nullptr;
+		g_sr_freed_bytes.fetch_add(bytes, std::memory_order_relaxed);
+		g_sr_freed_count.fetch_add(1, std::memory_order_relaxed);
+		log("salida a tamano de pantalla de XeSS/FSR 3.1", bytes, before, uso());
+	}
+}
 } // namespace
+
+uint64_t UpscalerFreedBytes() {
+	return g_sr_freed_bytes.load(std::memory_order_relaxed);
+}
 
 bool Upscale(vk::CommandBuffer command, const UpscaleInputs& inputs_in) {
 	if (!SrMainConsumer(inputs_in)) return false; // (a secondary job: renderSuperResolution.cpp copies it)
 	TakeLiveUpscaler();
+	ReleaseIdleUpscalers(); // (vram-reescalador) el reescalador que se dejo de usar, cuando la GPU ya acabo con el
 	::Libs::Graphics::FrameGen::Rtx1::Tick(); // (rtx1: KYTY_RTX1_FOG / _AO / _SSR_OFF / _LOG; nothing when all are off)
 	// (The local passes' pipelines: PrewarmLocalPasses, from the first guest flip; here too in case none came first.)
 	if (inputs_in.graphics != nullptr) {

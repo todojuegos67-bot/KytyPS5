@@ -267,6 +267,10 @@ struct VulkanImage {
 enum VramSaverCounter { VramEvicted = 0, VramEvictedBytes, VramFallbackHost, VramFailed, VramRescued, VramCounterCount };
 void     VramSaverAdd(int counter, uint64_t value);
 uint64_t VramSaverGet(int counter);
+// (vram-reescalador) The image reuse pool: frees what has sat there min_age_ms or more, at most max_bytes a call
+// (vma.cpp); returns the bytes freed. ImagePoolBytes: what it holds now.
+uint64_t ImagePoolTrim(uint64_t max_bytes, uint32_t min_age_ms);
+uint64_t ImagePoolBytes();
 
 // Offline tools: the emulator's device without a window (vulkanWindow.cpp).
 bool CreateHeadlessGraphicContext(GraphicContext& graphic_ctx);

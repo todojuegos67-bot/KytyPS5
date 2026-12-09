@@ -50,6 +50,9 @@ struct UpscaleDesc {
 };
 // Color, depth and motion in SHADER_READ_ONLY_OPTIMAL, the output in GENERAL.
 bool Upscale(const UpscaleDesc& desc);
+// (vram-reescalador) Destroys the XeSS context (its history and internal images): another upscaler is in use. No wait:
+// called only when the GPU is done with it (frames after its last use); the next Upscale makes it again. true: freed.
+bool ReleaseContext();
 
 } // namespace Xess
 } // namespace Libs::Graphics

@@ -271,7 +271,21 @@ bool Upscale(const UpscaleDesc& desc) {
 	return true;
 }
 
+// (vram-reescalador) Ver xess-sr.h. Sin waitIdle: el que llama garantiza N fotogramas sin usarlo.
+bool ReleaseContext() {
+	if (g_context == nullptr || g_api.destroy_context == nullptr) return false;
+	g_api.destroy_context(g_context);
+	g_context = nullptr;
+	g_output  = {};
+	g_render  = {};
+	return true;
+}
+
 #else
+
+bool ReleaseContext() {
+	return false;
+}
 
 void AddDeviceExtensions(vk::Instance, vk::PhysicalDevice, const std::vector<vk::ExtensionProperties>&,
                          std::vector<const char*>&) {}

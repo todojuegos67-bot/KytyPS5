@@ -365,6 +365,7 @@ struct State {
 	Target                history, reprojected, recurrent, rcas_temp, out16, exposure, depth;
 	bool                  first = true;
 	uint64_t              frames = 0;
+	bool                  released = false; // (vram-reescalador) ReleaseResources: buffers and images given back
 } g;
 
 void DestroyPipe(vk::Device device, Pipe& p) {
@@ -531,6 +532,21 @@ bool CreateTarget(GraphicContext& graphics, Target& t, vk::Extent2D extent, vk::
 	return true;
 }
 
+// (vram-reescalador) The model's buffers (Build, and Upscale after ReleaseResources).
+bool CreateBuffers(GraphicContext& graphics, bool res2160) {
+	if (!CreateBuffer(graphics, g.scratch, res2160 ? Scratch2160 : Scratch1080, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+	    !CreateBuffer(graphics, g.init, std::max<vk::DeviceSize>(g.initializers.size(), 256), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+	    !CreateBuffer(graphics, g.weights, 1024, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
+	    !CreateBuffer(graphics, g.constants, 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || // (also fsr4-prep's stand-in exposure buffer)
+	    !CreateBuffer(graphics, g.rcas_constants, 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
+		std::printf("FSR 4: its buffers were not created (%.1f MB scratch): off (stretched)\n",
+		            static_cast<double>(res2160 ? Scratch2160 : Scratch1080) / 1e6);
+		std::fflush(stdout);
+		return false;
+	}
+	return true;
+}
+
 bool Build(GraphicContext& graphics, int preset, bool res2160) {
 	const auto device = graphics.device;
 	const auto start  = std::chrono::steady_clock::now();
@@ -575,16 +591,8 @@ bool Build(GraphicContext& graphics, int preset, bool res2160) {
 		sampler.minFilter = vk::Filter::eNearest;
 		if (device.createSampler(&sampler, nullptr, &g.nearest) != vk::Result::eSuccess) return false;
 	}
-	if (!CreateBuffer(graphics, g.scratch, res2160 ? Scratch2160 : Scratch1080, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
-	    !CreateBuffer(graphics, g.init, std::max<vk::DeviceSize>(g.initializers.size(), 256), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
-	    !CreateBuffer(graphics, g.weights, 1024, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
-	    !CreateBuffer(graphics, g.constants, 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || // (also fsr4-prep's stand-in exposure buffer)
-	    !CreateBuffer(graphics, g.rcas_constants, 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
-		std::printf("FSR 4: its buffers were not created (%.1f MB scratch): off (stretched)\n",
-		            static_cast<double>(res2160 ? Scratch2160 : Scratch1080) / 1e6);
-		std::fflush(stdout);
-		return false;
-	}
+	g.released = false;
+	if (!CreateBuffers(graphics, res2160)) return false;
 	g.uploaded = false;
 	g.preset   = preset;
 	g.res2160  = res2160;
@@ -920,6 +928,27 @@ bool Ready() {
 	return true;
 }
 
+// (vram-reescalador) Ver fsr4-sr.h. Sin waitIdle: el que llama garantiza que la GPU ya acabo (N fotogramas sin usarlo).
+uint64_t ReleaseResources(GraphicContext& graphics) {
+	if (g.released || (!g.built && g.size.width == 0 && g.render.width == 0)) return 0;
+	const uint64_t before = ::VramEmu::Bytes(::VramEmu::kFsr4);
+	for (Target* t: {&g.history, &g.reprojected, &g.recurrent, &g.rcas_temp, &g.out16, &g.exposure, &g.depth}) DestroyTarget(graphics, *t);
+	for (Buffer* b: {&g.scratch, &g.init, &g.weights, &g.constants, &g.rcas_constants}) {
+		if (b->buffer != VK_NULL_HANDLE) vmaDestroyBuffer(graphics.allocator, b->buffer, b->memory);
+		b->buffer = VK_NULL_HANDLE;
+		b->memory = VK_NULL_HANDLE;
+		b->size   = 0;
+	}
+	// (Pipelines and samplers stay: no VRAM to speak of, and coming back to FSR 4 needs no shader build.)
+	g.size     = {};
+	g.render   = {};
+	g.uploaded = false;
+	g.first    = true;
+	g.released = true;
+	const uint64_t after = ::VramEmu::Bytes(::VramEmu::kFsr4);
+	return before > after ? before - after : 0;
+}
+
 bool Upscale(GraphicContext& graphics, const UpscaleDesc& desc) {
 	if (!Ready() || g.failed || desc.command == nullptr || desc.color_view == nullptr || desc.depth_view == nullptr ||
 	    desc.motion_view == nullptr || desc.output_view == nullptr || desc.render.width == 0 || desc.upscale.width == 0)
@@ -967,6 +996,14 @@ bool Upscale(GraphicContext& graphics, const UpscaleDesc& desc) {
 			g.failed = true;
 			return false;
 		}
+	} else if (g.released) { // (vram-reescalador) back to FSR 4: its buffers again (pipelines kept), weights uploaded again
+		if (!CreateBuffers(graphics, res2160)) {
+			g.failed = true;
+			return false;
+		}
+		g.released = false;
+		g.uploaded = false;
+		g.first    = true;
 	}
 	// Our images at the aligned upscale size; the depth copy at the render size.
 	const auto sampled_storage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage;

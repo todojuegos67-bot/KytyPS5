@@ -1,6 +1,7 @@
 #include "local/iconos-botones.h" // (iconos-teclado) the button icons' textures, for the hot swap
 #include "local/techo-faltas.h" // (faltas2, KYTY_FALTAS_TEX)
 #include "local/res-vivo-gc.h" // (reescalado-vivo 3)
+#include "local/frame-gen.h" // (vram-reescalador: UpscalerFreedBytes)
 #include <atomic>
 #include <memory>
 #include <tuple>
@@ -9703,20 +9704,32 @@ void TextureCache::RntVerify() {
 }
 
 // (reescalado-vivo 3) Ver local/res-vivo-gc.h. Con m_lock tomado (RunGarbageCollector).
+// (vram-reescalador, 12-09) Log 20261209-100930-699 (build 8194aa8): en los 3 cambios de 3D en vivo "liberados 0 ... sin
+// sustituta 0": ningun RT viejo encontrado, y la cache de texturas de 2379 a 2827 MiB, el pool de imagenes de 331 a 437,
+// FSR4 218 MiB ya en DLSS. Ahora: (1) el tamano viejo con la alineacion del juego (Divisor, res-vivo-gc.h); (2) un RT
+// viejo cuya direccion ya ocupa una imagen del tamano nuevo del mismo formato, en uso, esta muerto (el juego rehizo ahi
+// el suyo) aunque algo lo haya tocado desde el cambio: se borra si no se toco en los ultimos 9 fotogramas (nunca en
+// mitad de un uso); (3) poco a poco: como mucho PasoBytes por pasada, pasadas a +10, +60, +180, +300 y +420; (4) del
+// +180 al +420, el pool de imagenes (lo de >= 2 s alli: tamanos que nadie pide ya) a 32 MiB por fotograma; (5) al +420
+// una linea [vram-cambio] con la VRAM antes, el pico y despues, lo liberado por tipo y lo que queda (con por que).
 void TextureCache::ResVivoPass(uint64_t tick) {
 	if (!ResVivoGc::On()) return;
 	struct Estado {
 		uint64_t gen = 0, t = 0, t0 = 0, nuevo = 0, antes = 0, pico = 0, n = 0, bytes = 0;
+		uint64_t pool_bytes = 0, sr0 = 0, quedan_n = 0, quedan_b = 0, tocadas_n = 0, tocadas_b = 0;
 		uint64_t viejos[4] {};
 		int      nv     = 0;
 		bool     activo = false;
 	};
+	constexpr uint64_t PasoBytes = uint64_t {192} << 20u; // por pasada (sin tirones: DeleteImage es diferido igualmente)
+	constexpr uint64_t Fin       = 420;
 	static Estado estados[ResVivoGc::kCanales];
 	const auto    uso = [&]() -> uint64_t { return m_graphics.CanReportMemoryUsage() ? m_graphics.GetDeviceMemoryUsage() : m_total_used_memory; };
-	// (pantalla-vivo) canal 0: el 3D; canal 1: el fotograma del juego tras el reescalador (Resolucion de pantalla).
+	// (pantalla-vivo) canal 0: el 3D; canal 1: el fotograma del juego tras el reescalador (Resolucion de pantalla);
+	// (vram-reescalador) canal 2: cambio de reescalador (sin RT que buscar).
 	for (int canal = 0; canal < ResVivoGc::kCanales; canal++) {
 	Estado& e = estados[canal];
-	const char* que = canal == 0 ? "RT" : "RT de salida";
+	const char* que = canal == 0 ? "RT" : canal == 1 ? "RT de salida" : "reescalador";
 	if (const uint64_t gen = ResVivoGc::g_pedido[canal].load(std::memory_order_acquire); gen != e.gen) {
 		// (cambios seguidos antes de acabar: los tamanos viejos de todos, la VRAM de antes del primero)
 		Estado sig;
@@ -9724,11 +9737,11 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 		sig.t     = tick;
 		sig.nuevo = ResVivoGc::g_nuevo[canal].load(std::memory_order_relaxed);
 		if (e.activo) {
-			sig.t0 = e.t0, sig.antes = e.antes, sig.pico = e.pico, sig.n = e.n, sig.bytes = e.bytes;
+			sig.t0 = e.t0, sig.antes = e.antes, sig.pico = e.pico, sig.n = e.n, sig.bytes = e.bytes, sig.pool_bytes = e.pool_bytes, sig.sr0 = e.sr0;
 			for (int i = 0; i < e.nv; i++)
 				if (e.viejos[i] != sig.nuevo && sig.nv < 4) sig.viejos[sig.nv++] = e.viejos[i];
 		} else {
-			sig.t0 = tick, sig.antes = uso(), sig.pico = sig.antes;
+			sig.t0 = tick, sig.antes = uso(), sig.pico = sig.antes, sig.sr0 = FrameGen::UpscalerFreedBytes();
 		}
 		if (const uint64_t v = ResVivoGc::g_viejo[canal].load(std::memory_order_relaxed); v != sig.nuevo) {
 			bool ya = false;
@@ -9742,7 +9755,9 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 	if (!e.activo) continue;
 	e.pico = std::max(e.pico, uso());
 	const uint64_t edad = tick - e.t;
-	if (edad != 10 && edad != 60 && edad != 180) continue;
+	// (4) El pool de imagenes, poco a poco.
+	if (edad >= 180 && edad < Fin) e.pool_bytes += ImagePoolTrim(uint64_t {32} << 20u, 2000);
+	if (canal != 2 && (edad == 10 || edad == 60 || edad == 180 || edad == 300 || edad == Fin)) {
 	const auto k_viejo = [&](uint32_t w, uint32_t h) -> uint32_t {
 		for (int i = 0; i < e.nv; i++)
 			if (const uint32_t k = ResVivoGc::Divisor(w, h, static_cast<uint32_t>(e.viejos[i] >> 32u), static_cast<uint32_t>(e.viejos[i])); k != 0) return k;
@@ -9750,9 +9765,11 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 	};
 	const auto ow = static_cast<uint32_t>(e.viejos[0] >> 32u), oh = static_cast<uint32_t>(e.viejos[0]);
 	const auto nw = static_cast<uint32_t>(e.nuevo >> 32u), nh = static_cast<uint32_t>(e.nuevo);
-	// Las sustitutas: (formato, k) de lo usado desde el cambio con el tamano nuevo / k.
+	// Las sustitutas: (formato, k) de lo usado desde el cambio con el tamano nuevo / k; y sus direcciones con formato.
 	std::vector<uint64_t> nuevas;
+	std::vector<std::pair<uint64_t, uint32_t>> nuevas_dir;
 	std::vector<ImageId>  viejas;
+	uint64_t tocadas_n = 0, tocadas_b = 0, sin_uso_antes = 0, nativas = 0;
 	m_lru_cache.ForEachItemBelow(UINT64_MAX, [&](ImageId id) {
 		const auto* im = m_slot_images.try_get(id);
 		if (im == nullptr || !im->registered || im->IsSparse() || im->usage.video_out) return false;
@@ -9761,34 +9778,49 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 		const uint32_t w = im->info.extent.width, h = im->info.extent.height;
 		if (w == h) return false; // (mapas de sombras)
 		const uint64_t usada = m_lru_cache.TickOf(im->lru_id);
+		const uint32_t k_n   = ResVivoGc::Divisor(w, h, nw, nh);
 		// En uso: tocada en los ultimos 9 fotogramas (las tablas tocan lo suyo cada 8, VramDrv::InUseTicks).
 		if (usada + 9 >= tick) {
-			if (const uint32_t k = ResVivoGc::Divisor(w, h, nw, nh); k != 0) nuevas.push_back(uint64_t {static_cast<uint32_t>(im->info.pixel_format)} << 8u | k);
+			if (k_n != 0) {
+				nuevas.push_back(uint64_t {static_cast<uint32_t>(im->info.pixel_format)} << 8u | k_n);
+				nuevas_dir.emplace_back(im->info.data.address, static_cast<uint32_t>(im->info.pixel_format));
+			}
+			if (k_n == 0 && k_viejo(w, h) != 0) tocadas_n++, tocadas_b += im->info.data.size;
 			return false;
 		}
-		// (congelado-11-30) Solo lo que NINGUNA vez se uso desde el cambio (lo que dice la cabecera de res-vivo-gc.h): antes
-		// bastaba con 9 fotogramas sin uso, y un RT que el juego pinta cada mas fotogramas se borraba en uso.
-		if (usada >= e.t) return false;
-		if (usada + 30 < e.t0) return false; // (no estaba en uso con el tamano viejo)
 		if (k_viejo(w, h) == 0) return false;
-		if (TexNativa::AnyOwned(im->info.data.address, im->info.data.End())) return false;
+		if (usada + 30 < e.t0) return sin_uso_antes++, false; // (no estaba en uso con el tamano viejo)
+		if (TexNativa::AnyOwned(im->info.data.address, im->info.data.End())) return nativas++, false;
+		// (congelado-11-30) Lo que NINGUNA vez se uso desde el cambio; (vram-reescalador) o, si no es del tamano nuevo,
+		// lo que no se toco en 9 fotogramas y cuya direccion ya es de una imagen nueva (mirado abajo).
+		if (usada >= e.t && k_n != 0) return false;
 		viejas.push_back(id);
 		return false;
 	});
-	uint64_t n = 0, bytes = 0, sin_sustituta = 0;
+	std::sort(nuevas_dir.begin(), nuevas_dir.end());
+	uint64_t n = 0, bytes = 0, sin_sustituta = 0, por_direccion = 0;
 	for (const auto id: viejas) {
 		auto* im = m_slot_images.try_get(id);
-		if (im == nullptr || !im->registered || m_lru_cache.TickOf(im->lru_id) + 9 >= tick || m_lru_cache.TickOf(im->lru_id) >= e.t) continue;
-		const uint32_t k = k_viejo(im->info.extent.width, im->info.extent.height);
-		if (std::find(nuevas.begin(), nuevas.end(), uint64_t {static_cast<uint32_t>(im->info.pixel_format)} << 8u | k) == nuevas.end()) {
+		if (im == nullptr || !im->registered || m_lru_cache.TickOf(im->lru_id) + 9 >= tick) continue;
+		const uint32_t k     = k_viejo(im->info.extent.width, im->info.extent.height);
+		const uint32_t fmt   = static_cast<uint32_t>(im->info.pixel_format);
+		const bool     misma = std::binary_search(nuevas_dir.begin(), nuevas_dir.end(), std::make_pair(im->info.data.address, fmt));
+		if (m_lru_cache.TickOf(im->lru_id) >= e.t) {
+			if (!misma) {
+				tocadas_n++, tocadas_b += im->info.data.size;
+				continue;
+			}
+			por_direccion++;
+		} else if (!misma && std::find(nuevas.begin(), nuevas.end(), uint64_t {fmt} << 8u | k) == nuevas.end()) {
 			sin_sustituta++;
 			continue;
 		}
+		if (bytes >= PasoBytes) continue; // (3) el resto en la pasada siguiente
 		if (n < 12) {
-			std::printf("[reescalado-vivo] %s viejo liberado 0x%llx %ux%u f%u %llu MiB (sin usar desde el cambio, sustituto %ux%u)\n",
-			            que, static_cast<unsigned long long>(im->info.data.address), im->info.extent.width, im->info.extent.height,
-			            static_cast<uint32_t>(im->info.pixel_format), static_cast<unsigned long long>(im->info.data.size >> 20u),
-			            (nw + k - 1) / k, (nh + k - 1) / k);
+			std::printf("[reescalado-vivo] %s viejo liberado 0x%llx %ux%u f%u %llu MiB (%s, sustituto %ux%u)\n", que,
+			            static_cast<unsigned long long>(im->info.data.address), im->info.extent.width, im->info.extent.height, fmt,
+			            static_cast<unsigned long long>(im->info.data.size >> 20u),
+			            misma ? "su direccion ya es de una imagen del tamano nuevo" : "sin usar desde el cambio", (nw + k - 1) / k, (nh + k - 1) / k);
 		}
 		n++;
 		bytes += im->info.data.size;
@@ -9799,15 +9831,43 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 	}
 	e.n += n;
 	e.bytes += bytes;
-	std::printf("[reescalado-vivo] VRAM (%s) %ux%u (%d tamano(s) viejo(s)) -> %ux%u, fotograma +%llu: liberados %llu del tamano viejo (%llu MiB; en total %llu, "
-	            "%llu MiB), sin sustituta (se quedan) %llu; VRAM antes %llu MiB, pico %llu, ahora %llu (presupuesto %llu)\n",
+	e.tocadas_n = tocadas_n, e.tocadas_b = tocadas_b, e.quedan_n = sin_sustituta, e.quedan_b = 0;
+	std::printf("[reescalado-vivo] VRAM (%s) %ux%u (%d tamano(s) viejo(s)) -> %ux%u, fotograma +%llu: liberados %llu del tamano viejo (%llu MiB, "
+	            "%llu por su direccion; en total %llu, %llu MiB), sin sustituta (se quedan) %llu; tocados desde el cambio (se quedan) %llu (%llu MiB), "
+	            "sin uso antes del cambio %llu, nativos %llu; VRAM antes %llu MiB, pico %llu, ahora %llu (presupuesto %llu)\n",
 	            que, ow, oh, e.nv, nw, nh, static_cast<unsigned long long>(edad), static_cast<unsigned long long>(n),
-	            static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(e.n),
+	            static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(por_direccion), static_cast<unsigned long long>(e.n),
 	            static_cast<unsigned long long>(e.bytes >> 20u), static_cast<unsigned long long>(sin_sustituta),
+	            static_cast<unsigned long long>(tocadas_n), static_cast<unsigned long long>(tocadas_b >> 20u),
+	            static_cast<unsigned long long>(sin_uso_antes), static_cast<unsigned long long>(nativas),
 	            static_cast<unsigned long long>(e.antes >> 20u), static_cast<unsigned long long>(e.pico >> 20u),
 	            static_cast<unsigned long long>(uso() >> 20u), static_cast<unsigned long long>(m_graphics.GetTotalMemoryBudget(false) >> 20u));
 	std::fflush(stdout);
-	if (edad == 180) e.activo = false;
+	}
+	if (edad != Fin) continue;
+	// (5) El resumen del cambio. Huecos: lo libre dentro de los bloques de VMA (todos), que VMA no devuelve al driver
+	// mientras el bloque tenga algo vivo (un bloque vacio si lo devuelve).
+	uint64_t huecos = 0;
+	if (m_graphics.allocator != nullptr) {
+		VmaTotalStatistics st {};
+		vmaCalculateStatistics(m_graphics.allocator, &st);
+		huecos = st.total.statistics.blockBytes - std::min(st.total.statistics.blockBytes, st.total.statistics.allocationBytes);
+	}
+	const uint64_t sr      = FrameGen::UpscalerFreedBytes();
+	const uint64_t sr_b    = sr > e.sr0 ? sr - e.sr0 : 0;
+	const uint64_t despues = uso();
+	std::printf("[vram-cambio] %s: VRAM antes %llu MiB, pico %llu, despues de liberar %llu (%+lld frente a antes); liberado: RT del "
+	            "tamano viejo %llu MiB (%llu), pool de imagenes %llu MiB, reescaladores sin uso %llu MiB; se quedan: pool de imagenes %llu MiB, "
+	            "RT viejos tocados desde el cambio %llu (%llu MiB), sin sustituta %llu, huecos libres en bloques de VMA %llu MiB\n",
+	            que, static_cast<unsigned long long>(e.antes >> 20u), static_cast<unsigned long long>(e.pico >> 20u),
+	            static_cast<unsigned long long>(despues >> 20u),
+	            static_cast<long long>(despues >> 20u) - static_cast<long long>(e.antes >> 20u), static_cast<unsigned long long>(e.bytes >> 20u),
+	            static_cast<unsigned long long>(e.n), static_cast<unsigned long long>(e.pool_bytes >> 20u),
+	            static_cast<unsigned long long>(sr_b >> 20u), static_cast<unsigned long long>(ImagePoolBytes() >> 20u),
+	            static_cast<unsigned long long>(e.tocadas_n), static_cast<unsigned long long>(e.tocadas_b >> 20u),
+	            static_cast<unsigned long long>(e.quedan_n), static_cast<unsigned long long>(huecos >> 20u));
+	std::fflush(stdout);
+	e.activo = false;
 	}
 }
 
