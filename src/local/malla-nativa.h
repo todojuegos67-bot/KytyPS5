@@ -199,6 +199,24 @@ inline bool On() {
 
 // (fase 1h) Reserva de VRAM para mallas: dentro de ella (VRAM de mallas + bloque <= reserva) un bloque se crea mientras
 // quepa bajo el presupuesto del driver (sin el 10 % de margen de las texturas). KYTY_MALLA_NATIVA_RESERVA_MB (256).
+// (MALLAS-PURAS, 12-09) KYTY_MALLAS_PURAS=1 (APAGADO por defecto; necesita KYTY_MALLA_NATIVA=1): cada bloque de malla se
+// prepara (lectura + VkBuffer propio + subida, hilo Preparer) EN CUANTO el juego la crea (vuelta de 0xaa06a0), no en el
+// primer uso de la GPU; el hilo de render solo lo envuelve (Adoptar, una vez por fotograma traducido, sin copia de CPU:
+// VRAM visible ya copiada o copia de GPU desde staging en el prologo). Asi LeerListo (sombras/escena nativas) lo tiene sin
+// que BufferCache lo haya visto nunca y el primer draw tampoco crea copia en la cache del emulador. Ver docs/mallas-nativas.md.
+inline bool PurasOn() {
+	static const bool on = [] {
+		const char* v   = std::getenv("KYTY_MALLAS_PURAS");
+		const bool  yes = v != nullptr && v[0] == '1' && On();
+		std::printf("[mallas-puras] KYTY_MALLAS_PURAS=%d (malla-nativa %d): %s\n", v != nullptr && v[0] == '1' ? 1 : 0, On() ? 1 : 0,
+		            yes ? "ENCENDIDO: mallas subidas a su VkBuffer al crearlas el juego (0xaa06a0), sin pasar por la cache"
+		                : "apagado (mallas preparadas en su primer uso de la GPU, como antes)");
+		std::fflush(stdout);
+		return yes;
+	}();
+	return on;
+}
+
 inline uint64_t ReserveBytes() {
 	static const uint64_t b = [] {
 		const char* v = std::getenv("KYTY_MALLA_NATIVA_RESERVA_MB");
@@ -401,6 +419,11 @@ struct Registry {
 	std::mutex                                           pin_mx;
 	std::unordered_map<void*, uint32_t>                  pins;
 	std::atomic<uint64_t> pins_total {0}, pins_live {0}, fosa_pinned {0};
+	// (MALLAS-PURAS) Encoladas al crear, envueltas por Adoptar, invalidadas (firma distinta: se re-preparan), busquedas de
+	// LeerListo acertadas/falladas y usos de draws que, aun con PURAS, fueron a la cache del emulador (copia duplicada).
+	std::mutex                                  adopt_mx;
+	std::deque<std::pair<uint64_t, uint64_t>>   adopt; // (inicio, gen) preparados por el Preparer, por envolver
+	std::atomic<uint64_t> p_enc {0}, p_adopt {0}, p_inval {0}, p_lr_ok {0}, p_lr_miss {0}, p_dup {0}, p_adopt_us {0};
 	// (base del eboot: los llamadores se dan como eboot+X)
 };
 
@@ -595,7 +618,16 @@ inline void OnBuild(uint64_t mesh) {
 		b.page_lo   = block & ~(Page - 1);
 		b.page_hi   = (end + Page - 1) & ~(Page - 1);
 		b.last_read = std::chrono::steady_clock::now();
+		if (PurasOn()) b.queued = true; // (MALLAS-PURAS: se prepara ya, no en el primer uso)
 		r.blocks.emplace(block, b); // (se prepara cuando la GPU lo pida: Lookup)
+		if (PurasOn()) {
+			{
+				std::lock_guard q(r.queue_mutex);
+				r.queue.emplace_back(block, b.gen);
+			}
+			r.queue_cv.notify_one();
+			r.p_enc.fetch_add(1, std::memory_order_relaxed);
+		}
 		r.ins_epoch.fetch_add(1, std::memory_order_release); // (MALLA-RAPIDA2: el alta solo invalida huecos cacheados)
 		r.by_owner[mesh].push_back(block);
 		r.count.store(r.blocks.size(), std::memory_order_relaxed);
@@ -674,7 +706,11 @@ inline void* LeerListo(uint64_t vaddr, uint64_t size, uint64_t* page_lo) {
 	if (it == r.blocks.begin()) return nullptr;
 	--it;
 	const auto& b = it->second;
-	if (vaddr >= b.end || vaddr + size > b.page_hi || b.failed || b.gpu == nullptr || b.reset_hi != 0) return nullptr;
+	if (vaddr >= b.end || vaddr + size > b.page_hi || b.failed || b.gpu == nullptr || b.reset_hi != 0) {
+		r.p_lr_miss.fetch_add(1, std::memory_order_relaxed);
+		return nullptr;
+	}
+	r.p_lr_ok.fetch_add(1, std::memory_order_relaxed);
 	*page_lo = b.page_lo;
 	{ // (12-08) Fijado bajo el candado compartido: ningun Bury (exclusivo) puede colarse entre leer b.gpu y fijarlo.
 		std::lock_guard p(r.pin_mx);
@@ -818,12 +854,21 @@ inline void* Lookup(uint64_t vaddr, uint64_t size, uint64_t* page_lo, Finish&& f
 				if (++wb.stale >= 2) { // (malla que la CPU reescribe: camino normal para siempre)
 					wb.failed = true;
 					r.sig_off.fetch_add(1, std::memory_order_relaxed);
+				} else if (PurasOn()) { // (MALLAS-PURAS: invalidada; se re-prepara con los bytes nuevos en el Preparer)
+					wb.queued = true;
+					{
+						std::lock_guard q(r.queue_mutex);
+						r.queue.emplace_back(start, gen);
+					}
+					r.queue_cv.notify_one();
+					r.p_inval.fetch_add(1, std::memory_order_relaxed);
 				}
 			}
 			return nullptr; // (este uso, por el camino normal: datos actuales)
 		}
 		if (b.pending == nullptr && b.queued) { // (el Preparer aun no llego: camino normal)
 			r.miss_preparing.fetch_add(1, std::memory_order_relaxed);
+			if (PurasOn()) r.p_dup.fetch_add(1, std::memory_order_relaxed);
 			return nullptr;
 		}
 		if (b.pending == nullptr && b.budget_fails != 0 && std::chrono::steady_clock::now() < b.retry_at) {
@@ -888,6 +933,69 @@ inline void* Lookup(uint64_t vaddr, uint64_t size, uint64_t* page_lo, Finish&& f
 }
 
 inline void MarkFailed(uint64_t start, uint64_t gen) noexcept;
+
+// (MALLAS-PURAS, hilo de render, una vez por fotograma traducido) Envuelve hasta `max` bloques que el Preparer dejo listos
+// al crearse la malla: lo mismo que el final de Lookup, sin esperar a que un draw los pida. `finish` es el de Lookup (sin
+// copia de CPU: VRAM visible ya copiada, o copia de GPU desde staging en el prologo de subidas). Uno que no se pueda
+// envolver ahora (sin prologo) vuelve a la cola para el fotograma siguiente.
+template <typename Finish>
+inline void Adoptar(uint32_t max, Finish&& finish) {
+	auto& r = Get();
+	if (!PurasOn()) return;
+	std::deque<std::pair<uint64_t, uint64_t>> lote;
+	{
+		std::lock_guard a(r.adopt_mx);
+		while (!r.adopt.empty() && lote.size() < max) {
+			lote.push_back(r.adopt.front());
+			r.adopt.pop_front();
+		}
+	}
+	if (lote.empty()) return;
+	const auto t0 = std::chrono::steady_clock::now();
+	std::deque<std::pair<uint64_t, uint64_t>> otra_vez;
+	{
+		std::unique_lock lock(r.mutex);
+		for (const auto& [start, gen]: lote) {
+			if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(1000)) { // (tope 1 ms por fotograma)
+				otra_vez.emplace_back(start, gen);
+				continue;
+			}
+			auto it = r.blocks.find(start);
+			if (it == r.blocks.end() || it->second.gen != gen) continue; // (destruida: OnFree/EraseLocked ya solto `pending`)
+			auto& b = it->second;
+			if (b.pending == nullptr || b.gpu != nullptr || b.failed) continue; // (ya envuelto por un draw)
+			uint8_t* mapped = nullptr;
+			bool     vram   = false;
+			void*    gpu    = finish(b.pending, b.page_lo, b.page_hi - b.page_lo, &mapped, &vram);
+			if (gpu == nullptr) {
+				otra_vez.emplace_back(start, gen);
+				continue;
+			}
+			b.pending = nullptr;
+			b.gpu     = gpu;
+			b.queued  = false;
+			NativoCubierto::MarcarCubierto(start, b.end - start, NativoCubierto::DMallas);
+			b.mapped = mapped;
+			b.vram   = vram;
+			b.idle_s = 0;
+			if (b.dkey != 0 && !r.dedup_by_key.contains(b.dkey)) {
+				r.dedup_by_key.emplace(b.dkey, gpu);
+				r.dedup_refs[gpu] = Shared {1, b.dkey, b.page_hi - b.page_lo, mapped, vram};
+			}
+			r.created.fetch_add(1, std::memory_order_relaxed);
+			r.created_bytes.fetch_add(b.page_hi - b.page_lo, std::memory_order_relaxed);
+			(vram ? r.vram_bytes : r.sys_bytes).fetch_add(b.page_hi - b.page_lo, std::memory_order_relaxed);
+			r.p_adopt.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	if (!otra_vez.empty()) {
+		std::lock_guard a(r.adopt_mx);
+		for (auto it = otra_vez.rbegin(); it != otra_vez.rend(); ++it) r.adopt.push_front(*it);
+	}
+	r.p_adopt_us.fetch_add(static_cast<uint64_t>(
+	                           std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
+	                       std::memory_order_relaxed);
+}
 
 // (fase 1h, recolector de texturas) Los bytes que las mallas no pudieron reservar desde la ultima pasada.
 inline uint64_t TakeBudgetWant() {
@@ -1014,6 +1122,10 @@ inline void PrepareOne(uint64_t start, uint64_t gen) {
 	});
 	b.uses    = 0;
 	r.prepared.fetch_add(1, std::memory_order_relaxed);
+	if (PurasOn()) {
+		std::lock_guard a(r.adopt_mx);
+		r.adopt.emplace_back(start, gen);
+	}
 }
 
 // Una excepcion en un hilo propio: aviso (las primeras 16) y el hilo sigue.
@@ -1064,7 +1176,7 @@ inline void StartPreparer() {
 			// (limite: 32 MiB por segundo)
 			auto now = std::chrono::steady_clock::now();
 			if (now - window >= std::chrono::seconds(1)) window = now, window_bytes = 0;
-			if (window_bytes > 0 && window_bytes + bytes > RateBytes) {
+			if (window_bytes > 0 && window_bytes + bytes > (PurasOn() ? RateBytes * 8 : RateBytes)) {
 				std::this_thread::sleep_until(window + std::chrono::seconds(1));
 				window = std::chrono::steady_clock::now(), window_bytes = 0;
 			}
@@ -1078,7 +1190,7 @@ inline void StartPreparer() {
 				Warn("Preparer", "?");
 				MarkFailed(job.first, job.second);
 			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			std::this_thread::sleep_for(PurasOn() ? std::chrono::microseconds(200) : std::chrono::microseconds(2000));
 		} catch (const std::exception& e) {
 			Warn("Preparer (cola)", e.what());
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1120,6 +1232,42 @@ inline void KeepGraveyard(void* gpu) {
 inline void Tick() {
 	auto&      r   = Get();
 	const auto now = std::chrono::steady_clock::now();
+	if (PurasOn()) { // (MALLAS-PURAS) linea cada 5 s
+		static auto t_puras = now;
+		if (now - t_puras >= std::chrono::seconds(5)) {
+			t_puras = now;
+			uint64_t vivos = 0, listos = 0, bytes = 0, pend = 0;
+			{
+				std::shared_lock lock(r.mutex);
+				for (const auto& [s, b]: r.blocks) {
+					vivos++;
+					if (b.gpu != nullptr) listos++, bytes += b.page_hi - b.page_lo;
+					else if (b.pending != nullptr || b.queued) pend++;
+				}
+			}
+			size_t cola = 0;
+			{
+				std::lock_guard q(r.queue_mutex);
+				cola = r.queue.size();
+			}
+			constexpr double MiBd = 1024.0 * 1024.0;
+			std::printf("[mallas-puras] mallas %llu (bloques vivos %llu, en VkBuffer %llu = %.1f MiB, por subir %llu, cola %zu); "
+			            "encoladas al crear %llu, subidas %llu, envueltas %llu (%.1f ms en el render), invalidadas %llu, liberadas "
+			            "%llu, fallidas %llu; busquedas nativas ok %llu / falladas %llu; usos de draw a la cache del emulador "
+			            "(duplicado) %llu; VRAM %.1f MiB, RAM de sistema %.1f MiB, RAM del juego devuelta %.1f MiB\n",
+			            static_cast<unsigned long long>(r.meshes.load() - r.freed.load()), static_cast<unsigned long long>(vivos),
+			            static_cast<unsigned long long>(listos), static_cast<double>(bytes) / MiBd,
+			            static_cast<unsigned long long>(pend), cola, static_cast<unsigned long long>(r.p_enc.load()),
+			            static_cast<unsigned long long>(r.prepared.load()), static_cast<unsigned long long>(r.p_adopt.load()),
+			            static_cast<double>(r.p_adopt_us.load()) / 1000.0, static_cast<unsigned long long>(r.p_inval.load()),
+			            static_cast<unsigned long long>(r.freed.load()), static_cast<unsigned long long>(r.failed.load()),
+			            static_cast<unsigned long long>(r.p_lr_ok.load()), static_cast<unsigned long long>(r.p_lr_miss.load()),
+			            static_cast<unsigned long long>(r.p_dup.load() + r.miss_first.load()),
+			            static_cast<double>(r.vram_bytes.load()) / MiBd, static_cast<double>(r.sys_bytes.load()) / MiBd,
+			            static_cast<double>(r.reset_bytes.load()) / MiBd);
+			std::fflush(stdout);
+		}
+	}
 	if (RamOn() && r.read_hooked.load(std::memory_order_acquire)) { // (sin los accesores enganchados, nada se suelta)
 		// Candidatos: con VkBuffer en VRAM, sin soltar, sin lecturas de CPU en 30 s, no modificados.
 		std::vector<std::pair<uint64_t, uint64_t>> cands; // (inicio, gen)

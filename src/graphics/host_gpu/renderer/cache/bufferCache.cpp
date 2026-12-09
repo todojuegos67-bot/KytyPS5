@@ -6353,9 +6353,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			},
 			                        [g](void* p) { MallaDiscard(g, p); });
 		}
-		uint64_t    page_lo = 0;
-		void* const native  = MallaNativa::Lookup(
-            vaddr, size, &page_lo, [this](void* opaque, uint64_t lo, uint64_t bytes, uint8_t** mapped, bool* vram) -> void* {
+		const auto envolver = [this](void* opaque, uint64_t lo, uint64_t bytes, uint8_t** mapped, bool* vram) -> void* {
                 auto*             p = static_cast<MallaPrep*>(opaque);
                 vk::CommandBuffer prologue {};
                 if (p->staging != VK_NULL_HANDLE) {
@@ -6376,7 +6374,18 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                 *vram   = true;
                 delete p;
                 return buffer;
-            });
+};
+		// (MALLAS-PURAS) Una vez por fotograma traducido: envuelve los bloques que el Preparer subio al crearse la malla,
+		// antes de que ningun draw los pida (la vista nativa los encuentra con LeerListo sin pasar por esta cache).
+		if (MallaNativa::PurasOn()) {
+			static uint64_t fot_adoptado = UINT64_MAX;
+			if (fot_adoptado != fot_ahora) {
+				fot_adoptado = fot_ahora;
+				MallaNativa::Adoptar(64, envolver); // (<= 64 y <= 1 ms por fotograma)
+			}
+		}
+		uint64_t    page_lo = 0;
+		void* const native  = MallaNativa::Lookup(vaddr, size, &page_lo, envolver);
 		if (native != nullptr) return {static_cast<Buffer*>(native), vaddr - page_lo};
 	}
 	// (FRAME-NATIVO2, KYTY_FRAME_NATIVO2=1) A read inside an imported DefaultTagg arena: its imported buffer, the guest's
