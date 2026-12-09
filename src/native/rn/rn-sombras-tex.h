@@ -4,7 +4,7 @@
 // del emulador:
 //  - Buscar (hilo del juego, SIN esperar: m_lock por try_lock): la VkImage VIVA que muestrea el T# (8 dwords) como la
 //    resolveria descriptors.cpp (ResolveTextureUncached / TextureViewInfo / SelectSampledColorView): la imagen registrada
-//    que EMPIEZA en Base40, 2D de 1 muestra, sin metadatos, del mismo formato del juego, ancho y alto; su formato de
+//    que EMPIEZA en Base40, 2D (o 3D -12-09p, viento en el VS-, con la misma profundidad) de 1 muestra, sin metadatos, del mismo formato del juego, ancho y alto; su formato de
 //    vista (TextureGetSurfaceFormatInfo, sin conversion en el shader), niveles BaseLevel..min(LastLevel, MaxMip) y el
 //    mapeo de componentes (TextureGetComponentMapping del DST_SEL). La deja FIJADA (pin): no se destruye (EraseRetired)
 //    hasta Soltar, asi al ejecutar la lista la VkImage existe siempre (si se desregistra entre medias, sigue viva).
@@ -39,6 +39,7 @@ struct Textura {
 	uint32_t nivel   = 0, niveles = 1;
 	uint8_t  mapeo[4] {};          // (VkComponentSwizzle r, g, b, a)
 	bool     lod_ok  = false;      // (la imagen pasa LodBiasImageReason: con un S# de escena, sampler con sesgo de LOD)
+	bool     vol     = false;      // (12-09p) T# kColor3D (texturas de viento de los VS 01e5b430 / 51962496): vista 3D
 };
 using FnBuscar    = bool (*)(void* tc, const uint32_t* t, Textura* out, uint32_t* fallo);
 using FnSoltar    = void (*)(void* tc, uint32_t id);

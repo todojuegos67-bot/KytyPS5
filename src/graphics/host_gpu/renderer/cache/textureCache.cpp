@@ -780,8 +780,12 @@ bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fa
 	const uint64_t address = d.Base40();
 	if (address == 0 || address >= TRACKER_ADDRESS_SIZE || !GuestRange {address, 1}.Valid()) return no(::SombrasTex::FNulo);
 	const auto tile = d.TileMode();
-	if (d.Type() != Prospero::ImageType::kColor2D || d.BaseArray5() != 0 || d.MetaCompress() || tile == Prospero::TileMode::kDepth)
+	// (12-09p) 3D: las texturas de viento de los VS 01e5b430 / 51962496 (sombras-puras); la imagen, volumen de la misma
+	// profundidad (ImageInfo del T#: extent.depth = Depth + 1)
+	const bool vol = d.Type() == Prospero::ImageType::kColor3D;
+	if ((d.Type() != Prospero::ImageType::kColor2D && !vol) || d.BaseArray5() != 0 || d.MetaCompress() || tile == Prospero::TileMode::kDepth)
 		return no(::SombrasTex::FTipo);
+	const uint32_t prof = vol ? static_cast<uint32_t>(d.Depth()) + 1u : 1u;
 	const uint32_t max_mip = d.MaxMip(), base = d.BaseLevel(), last = std::min<uint32_t>(d.LastLevel(), max_mip);
 	if (base > last) return no(::SombrasTex::FNiveles);
 	const auto format = d.Format();
@@ -802,7 +806,8 @@ bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fa
 		auto* im = m_slot_images.try_get(id);
 		if (im == nullptr || im->info.data.address != address || !im->registered || im->depth_id || im->CreateFailed() ||
 		    im->backing.image == nullptr || im->backing.sparse != nullptr || !GuestTexture(*im) || im->binding.needs_rebind ||
-		    im->binding.force_general || im->info.IsVolume() || im->info.guest_format != format ||
+		    im->binding.force_general || im->info.IsVolume() != vol || (vol && im->info.extent.depth != prof) ||
+		    im->info.guest_format != format ||
 		    im->info.extent.width != width || im->info.extent.height != height || im->info.resources.levels <= last ||
 		    im->info.tile_mode != tile)
 			continue;
@@ -823,7 +828,7 @@ bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fa
 		if (oi != nullptr && (oi->IsGpuModified() || oi->IsStencilModified())) gpu = true;
 	}
 	im = m_slot_images.try_get(elegida);
-	const bool lod_ok = im->info.IsBlock() && !im->info.IsDepth() && im->info.resources.layers <= 6u &&
+	const bool lod_ok = !vol && im->info.IsBlock() && !im->info.IsDepth() && im->info.resources.layers <= 6u &&
 	                    std::max(width, height) >= 512u && im->info.resources.levels >= 8u && !im->binding.is_target && !gpu;
 	{
 		std::lock_guard lk(m_nat_pin_mx);
@@ -840,6 +845,7 @@ bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fa
 	out->mapeo[2] = static_cast<uint8_t>(m.b);
 	out->mapeo[3] = static_cast<uint8_t>(m.a);
 	out->lod_ok   = lod_ok;
+	out->vol      = vol;
 	return true;
 }
 

@@ -41,6 +41,16 @@ def put64(d, off, v):
     d[off:off + 8] = struct.pack('<Q', v)
 
 
+def rot3(R, esc):
+    """rotacion aleatoria (cuaternio normalizado) por una escala: lo que lleva una instancia del juego"""
+    q = np.array([R.gauss(0, 1) for _ in range(4)]); q /= np.linalg.norm(q)
+    w, x, y, z = q
+    m = [[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+         [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+         [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]]
+    return [[float(c) * esc for c in r] + [0.0] for r in m]
+
+
 def vsharp(base, stride, nrec, fmt, sel=(4, 5, 6, 7)):
     w0 = base & 0xffffffff
     w1 = ((base >> 32) & 0xffff) | (stride << 16)
@@ -105,6 +115,16 @@ def build(h, R, variante):
             64: R.choice([(29, 4), (23, 4), (64, 8), (24, 4)]),
             128: R.choice([(56, 4), (74, 12), (65, 8)]), 112: R.choice([(56, 4), (71, 8), (77, 16), (65, 8)]),
             0: (20, 4)}
+    viento = h.startswith(('01e5', '5196'))
+    if viento:  # (12-09p) los flujos que leen los VS de viento (por como los usa el ISA, vs-01e5b430.se 30..63)
+        fmts = {16: (74, 12),  # posicion float
+                32: (56, 4),  # xyz * 255 -> indice (b0 | b1 << 8 | b2 << 16) de otro vertice; w -> log2|w|
+                64: (29, 4), 80: (23, 4),  # xy f16 y UV unorm (- 0.5)
+                128: (56, 4)}  # eje x 2 - 1, |xyz| <= 1 (el VS saca w = sqrt(2 - |xyz|^2))
+        b5 = blocks[5][1]  # constantes del viento (lista + 0x18): distancias > 0, intensidades moderadas
+        for o, (lo, hi) in {0x24: (0.0, 1.0), 0x30: (0.5, 3.0), 0x34: (0.5, 3.0), 0x38: (0.1, 2.0),
+                            0x50: (1.0, 30.0), 0x54: (0.0, 2.0), 0x58: (0.0, 2.0)}.items():
+            put32(b5, o, fbits(R.uniform(lo, hi)))
     tex_ids = {}
     s10 = R.randrange(0, 90)
     for v in T['vs']:
@@ -113,7 +133,7 @@ def build(h, R, variante):
         if pid == cam_ptr and off < 0x720:
             raise Exception('V# en la camara copiada')
         if v['kind'] == 'row':
-            stride = R.choice([48, 64]) if v['rowbytes'] <= 48 else 64
+            stride = R.choice([48, 64]) if v['rowbytes'] <= 48 else (96 if v['rowbytes'] <= 96 else 128)
             nrec = 100
             a, d = A.alloc(stride * nrec)
             for i in range(nrec):
@@ -127,6 +147,12 @@ def build(h, R, variante):
                 for k in range(11, stride // 4): put32(d, o + 4 * k, fbits(R.uniform(-1, 1)))
                 if h.startswith(('fd43', '4e6c', '7e27')):  # filas = matriz 3x4 float
                     for k in range(12): put32(d, o + 4 * k, fbits(R.uniform(-1, 1) if k % 4 != 3 else R.uniform(-2, 2)))
+                if h.startswith(('01e5', '5196')):  # (12-09p) fila = matriz 3x4 actual + la del fotograma anterior (+48)
+                    m = rot3(R, R.uniform(0.7, 1.3))
+                    t = [R.uniform(-2, 2) for _ in range(3)]
+                    for k in range(12): put32(d, o + 4 * k, fbits(m[k // 4][k % 4] if k % 4 != 3 else t[k // 4]))
+                    for k in range(12):  # anterior: la misma algo movida (el VS resta las dos posiciones)
+                        put32(d, o + 48 + 4 * k, fbits((m[k // 4][k % 4] if k % 4 != 3 else t[k // 4] + R.uniform(-0.05, 0.05))))
             w = vsharp(a, stride, nrec, 74)
         else:
             if pid == cam_ptr:  # (fd43: tabla de descompresion por indice negativo, en la camara)
@@ -143,6 +169,17 @@ def build(h, R, variante):
                 nrec = n_vtx
                 a, d = A.alloc(stride * nrec + 16)
                 fill_stream(R, d, fmt, nrec, stride, off)
+                if viento and off == 32:
+                    for i in range(nrec): d[i * 4:i * 4 + 3] = bytes([(i + R.randrange(1, n_vtx)) % n_vtx, 0, 0])  # (otro vertice: el pivote)
+                if viento and off == 128:
+                    for i in range(nrec):
+                        while True:
+                            q = [R.randrange(0, 256) for _ in range(3)]
+                            if sum((2 * c / 255 - 1) ** 2 for c in q) <= 1: break
+                        d[i * 4:i * 4 + 3] = bytes(q)
+                if viento and off == 64:
+                    for i in range(nrec):
+                        for k in range(2): d[i * 4 + 2 * k:i * 4 + 2 * k + 2] = struct.pack('<H', hbits(R.uniform(0, 1)))
                 if off == 0 and h.startswith(('fd43', '4e6c')):
                     for i in range(nrec): put32(d, i * 4, R.randrange(0, n_vtx))
                 sel = (4, 5, 6, 7) if R.random() < 0.7 else (4, 5, 6, 1)

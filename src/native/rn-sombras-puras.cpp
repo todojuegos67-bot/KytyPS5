@@ -629,13 +629,17 @@ bool IniciarVk() {
 #if defined(SOMBRAS_PURAS_VS2_SPV)
 	// (12-09k) VS2: el mismo estado que el de solo profundidad, sin entrada de vertices (el VS lee sus flujos de los SSBO)
 	if (g_vk.pipe != VK_NULL_HANDLE && RnVs2::On()) {
-		VkDescriptorSetLayoutBinding bv[2 + RnVs2::MaxV] {};
+		// (12-09p) texturas del VS (3D del viento de 01e5b430 / 51962496) en 4 + MaxV = 12.. (gen.py: texdp)
+		static_assert(4 + RnVs2::MaxV == 12, "gpu_rn_vs2p_*.vert: texturas del VS en 12 + k");
+		VkDescriptorSetLayoutBinding bv[2 + RnVs2::MaxV + RnVs2::MaxT] {};
 		bv[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
 		bv[1] = {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
 		for (uint32_t q = 0; q < RnVs2::MaxV; ++q) bv[2 + q] = {4 + q, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+		for (uint32_t q = 0; q < RnVs2::MaxT; ++q)
+			bv[2 + RnVs2::MaxV + q] = {12 + q, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
 		VkDescriptorSetLayoutCreateInfo sv {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
 		sv.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-		sv.bindingCount = 2 + RnVs2::MaxV;
+		sv.bindingCount = 2 + RnVs2::MaxV + RnVs2::MaxT;
 		sv.pBindings    = bv;
 		VkPipelineLayoutCreateInfo lv {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
 		lv.setLayoutCount = 1;
@@ -654,8 +658,8 @@ bool IniciarVk() {
 			VkPipelineVertexInputStateCreateInfo vin {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
 			for (uint32_t pi = 0; pi < RnVs2::ProgsN; ++pi) {
 				for (const Spv& x: spvs) {
-					// (los de texturas en el VS -3D, 01e5b430 / 51962496- no: el layout no tiene sus enlaces y SombrasTex no las da)
-					if (x.fnv != RnVs2::kProgs[pi].fnv || RnVs2::kProgs[pi].nt != 0) continue;
+					// (12-09p) tambien los de texturas 3D en el VS (01e5b430 / 51962496): enlaces 12 + k, SombrasTex da el 3D
+					if (x.fnv != RnVs2::kProgs[pi].fnv) continue;
 					VkShaderModuleCreateInfo mv {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
 					mv.codeSize       = x.bytes;
 					mv.pCode          = x.code;
@@ -982,6 +986,7 @@ struct Dib {
 	uint32_t     v2ubo[RnVs2::MaxUbo] {};
 	VkBuffer     v2b[RnVs2::MaxV] {};
 	VkDeviceSize v2o[RnVs2::MaxV] {};
+	int          v2t[RnVs2::MaxT] {-1, -1, -1, -1}; // (12-09p) texturas del VS: indices en Cas::tex (enlace 12 + k)
 };
 // (12-09h) Una textura (T# + S#) que muestrea algun draw de la cascada: buscada una vez por cascada, FIJADA en la cache
 // (SombrasTex::Buscar) hasta que la lista se recicla; su vista se crea al grabar.
@@ -1088,7 +1093,12 @@ constexpr uint32_t    kTexBusca  = 30; // (12-09k) cada cuantos fotogramas se re
 std::atomic<uint64_t> g_tex_reusada {0};
 // (12-09h) La textura (T# + S#) de un PS que muestrea: la ya fijada en esta cascada, o buscada y fijada ahora. -1: no se
 // puede (cada draw que la pide cuenta su motivo y va al juego).
-int TexCasDe(Cas& s, const uint32_t* t, const uint32_t* smp) {
+int TexCasDe(Cas& s, const uint32_t* t, const uint32_t* smp, bool vol = false) {
+	// (12-09p) la dimension la decide el que muestrea (PS: 2D; VS de viento: 3D): un T# de otro tipo no entra
+	if (((t[3] >> 28u) & 0xFu) != (vol ? 10u : 9u)) {
+		g_tex_fallo[SombrasTex::FTipo].fetch_add(1, std::memory_order_relaxed);
+		return -1;
+	}
 	for (size_t i = 0; i < s.tex.size(); ++i)
 		if (std::memcmp(s.tex[i].t, t, 32) == 0 && std::memcmp(s.tex[i].smp, smp, 16) == 0) return static_cast<int>(i);
 	uint64_t hm = 0xcbf29ce484222325ull;
@@ -1176,8 +1186,8 @@ int TexCasDe(Cas& s, const uint32_t* t, const uint32_t* smp) {
 //    indices + pesos de 16 bits); si no, a lo largo de la normal (lista[0]+0x70) con [4]+0x20/0x24/0x38/0x3c/0x78/0x7c; filas
 //    de la instancia lista[2]+0x10 (s10 & 0xffff) + instancia; camara +0xc0 / +0x1c0. 4e6c93aca34d7bbf (231): lo mismo
 //    sin el flujo +0x70 (desplazamiento con lista[0]+0x80 y [4]+0x30/0x34/0x40/0x44).
-//  01e5b430ffd4ec1d (613) / 51962496351ceb3e (610): viento (v_exp, 3D [3]+0xc00 / +0xbe0, S# [4]+0xc0): traducidos y
-//    compilados, pero sus texturas 3D no las da SombrasTex (solo 2D): al juego (contado).
+//  01e5b430ffd4ec1d (613) / 51962496351ceb3e (610): viento (v_exp, 3D [3]+0xc00 / +0xbe0, S# [4]+0xc0): (12-09p) probados
+//    bit a bit con casos realistas (0 NaN) y nativos; sus texturas 3D las da SombrasTex (vista 3D, enlaces 12 + k).
 // La lista del draw no existe en memoria en este camino: se arma con los valores de la tabla empaquetada de 0xab57d0 (mismas
 // reglas que la del PS) y Describir (native/rn/rn-vs2.h) la lee de ahi; la camara (< 0x720) de la vista de la cascada.
 enum V2Mot : uint32_t { V2Desc, V2Flujo, V2Malla, V2Tex3d, V2PsTex, V2Negativos, V2MotN };
@@ -1300,6 +1310,17 @@ bool Vs2Draw(Cas& s, int pi, uint32_t bits, uint64_t vt, uint64_t cmesh, uint64_
 		d.v2o[f]        = vv.offset & ~VkDeviceSize {255};
 		dv.ubo[rec + 0] = static_cast<uint32_t>(vv.offset - d.v2o[f]);
 		if (d.v2b[f] == VK_NULL_HANDLE) return false;
+	}
+	// (12-09p) texturas del VS (viento 01e5b430 / 51962496: 3D [3]+0xc00 / +0xbe0, S# [4]+0xc0): las mismas que lee el
+	// juego (T# / S# de la tabla del draw), fijadas en esta cascada como las de los PS; decision estable (TexCasDe reusa
+	// la ultima imagen viva). Sin ella, el draw entero al juego.
+	for (uint32_t k = 0; k < dv.nt && k < RnVs2::MaxT; ++k) {
+		const int ti = TexCasDe(s, dv.tsh[k], dv.ssh[k], RnVs2::kProgs[pi].t[k].dim == 3);
+		if (ti < 0) {
+			g_v2_mot[V2Tex3d].fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		d.v2t[k] = ti;
 	}
 	std::memcpy(d.v2ubo, dv.ubo, sizeof(d.v2ubo));
 	return true;
@@ -1457,17 +1478,14 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		// (12-09n) gpu_rn_vs2p_* + Vs2Draw PROBADOS bit a bit contra el interprete del frente de onda (tools/rn/vs2/probar.sh,
 		// MODO=P: un SSBO por flujo con el resto de desplazamiento de Vs2Draw, camara con registros 0, negativos y flujos
 		// grandes al juego): fd43f583 y 4e6c93ac, 0 carriles distintos. Encendidos por defecto; KYTY_SOMBRAS_PURAS_VS2=0 los apaga.
-		// (01e5b430 / 51962496 siguen al juego por "texturas 3D en el VS".)
+		// (12-09p) 01e5b430 / 51962496 tambien: casos realistas (filas = matriz 3x4 + la anterior, pivote, viento) sin NaN,
+		// 0 carriles distintos; texturas 3D por SombrasTex. "texturas 3D en el VS" = la textura aun no resuelta.
 		static const bool vs2_ok = [] {
 			const char* e = std::getenv("KYTY_SOMBRAS_PURAS_VS2");
 			return e == nullptr || e[0] != '0';
 		}();
 		v2 = vs2_ok && RnVs2::On() ? RnVs2::ProgDe(vh, vdw) : -1;
 		if (v2 >= 0 && (!VkListo() || g_vk.pipe_v2[v2] == VK_NULL_HANDLE)) v2 = -1;
-		if (v2 >= 0 && RnVs2::kProgs[v2].nt != 0) { // (01e5b430 / 51962496: texturas 3D en el VS; SombrasTex solo 2D)
-			g_v2_mot[V2Tex3d].fetch_add(1, std::memory_order_relaxed);
-			v2 = -1;
-		}
 		if (v2 < 0) {
 			NotaVsDesc(vh, vdw, vcode);
 			return mal(MVs);
@@ -1942,7 +1960,7 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 	for (TexCas& t: s.tex) {
 		VkImageViewCreateInfo ci {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
 		ci.image            = reinterpret_cast<VkImage>(t.x.imagen);
-		ci.viewType         = VK_IMAGE_VIEW_TYPE_2D;
+		ci.viewType         = t.x.vol ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D; // (12-09p: 3D del viento en el VS)
 		ci.format           = static_cast<VkFormat>(t.x.formato);
 		ci.components       = {static_cast<VkComponentSwizzle>(t.x.mapeo[0]), static_cast<VkComponentSwizzle>(t.x.mapeo[1]),
 		                       static_cast<VkComponentSwizzle>(t.x.mapeo[2]), static_cast<VkComponentSwizzle>(t.x.mapeo[3])};
@@ -2113,7 +2131,8 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		const uint32_t        ub = (uint32_t {RnVs2::kProgs[d.v2].ubo_dw} * 4u + 15u) & ~15u;
 		const RnEnvio::Subida su = v2s[v2i++];
 		VkDescriptorBufferInfo bi[2 + RnVs2::MaxV] {};
-		VkWriteDescriptorSet   wv[2 + RnVs2::MaxV] {};
+		VkDescriptorImageInfo  iv[RnVs2::MaxT] {};
+		VkWriteDescriptorSet   wv[2 + RnVs2::MaxV + RnVs2::MaxT] {};
 		bi[0] = cbi;
 		bi[1] = {su.bufer, su.offset, ub};
 		uint32_t nw = 0;
@@ -2127,6 +2146,16 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 			wv[nw].descriptorCount = 1;
 			wv[nw].descriptorType  = q < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 			wv[nw].pBufferInfo     = &bi[q];
+			++nw;
+		}
+		for (uint32_t k = 0; k < RnVs2::kProgs[d.v2].nt && k < RnVs2::MaxT; ++k) { // (12-09p) texturas del VS en 12 + k
+			const TexCas& xt       = s.tex[static_cast<size_t>(d.v2t[k])];
+			iv[k]                  = {reinterpret_cast<VkSampler>(xt.sampler), xt.vista, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+			wv[nw].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			wv[nw].dstBinding      = 12u + k;
+			wv[nw].descriptorCount = 1;
+			wv[nw].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			wv[nw].pImageInfo      = &iv[k];
 			++nw;
 		}
 		D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout_v2, 0, nw, wv);

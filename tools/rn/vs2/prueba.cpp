@@ -70,6 +70,8 @@ static vec4 TexFake(int k, const uint* bits, int n) {
 	for (int i = 0; i < n; ++i) h = (h ^ bits[i]) * 0x100000001b3ull;
 	float o[4];
 	for (int i = 0; i < 4; ++i) o[i] = float((SplitMix(h + 0x9E3779B97F4A7C15ull * uint64_t(i + 1)) >> 40u) & 0xffffffu) / 16777216.0f;
+	// (12-09p) 3D (viento): a = exponente (el VS hace exp2(255 a - 127)); como en la textura del juego, cerca de 127 / 255
+	if (n == 3) o[3] = (123.0f + o[3] * 8.0f) / 255.0f;
 	return vec4(o[0], o[1], o[2], o[3]);
 }
 

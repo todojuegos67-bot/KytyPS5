@@ -220,6 +220,7 @@ def tex_fake(k, coords_bits):
         z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xffffffffffffffff
         z = z ^ (z >> 31)
         out.append(f32((z >> 40) & 0xffffff) / f32(16777216.0))
+    if len(coords_bits) == 3: out[3] = f32(f32(f32(123.0) + f32(out[3] * f32(8.0))) / f32(255.0))  # (12-09p) igual que TexFake
     return out
 
 
