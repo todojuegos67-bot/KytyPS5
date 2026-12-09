@@ -1867,6 +1867,44 @@ void Vs2Volcado(uint32_t c, const Dibujo& dr, const RnVs2::Desc& vd, const Malla
 }
 
 // Al cerrarse el ambito: graba la lista (este hilo, su pool) y la asocia a su punto de fin (=1) o a su tramo (=2).
+// (sombras32, KYTY_RN_SOMBRAS_ESPERA_MALLA, ENCENDIDO; =0 lo apaga) Una malla en su primer uso (log 20261209-042715-090: los
+// 120 huecos, todos "malla no lista") se pidio a rn-mallas; en vez de dejar el draw al emulador ESTE fotograma, el hilo del
+// juego espera a que este lista como mucho 0,3 ms por malla y 0,5 ms por fotograma (por hilo); lo que pase del tope sigue
+// siendo hueco como antes.
+[[nodiscard]] const Mallas::Entrada* EsperarMalla(uint32_t c, const Mallas::Clave& k, uint32_t& gen) {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_ESPERA_MALLA"); return v == nullptr || v[0] != '0'; }();
+	if (!on || c >= 4) return nullptr;
+	thread_local uint64_t fot = ~0ull, gastado_ns = 0;
+	const uint64_t f = RnEnvio::g_fot.load(std::memory_order_relaxed);
+	if (f != fot) {
+		if (fot != ~0ull) {
+			uint64_t prev = g_esp_max_ns[c].load(std::memory_order_relaxed);
+			while (gastado_ns > prev && !g_esp_max_ns[c].compare_exchange_weak(prev, gastado_ns)) {}
+		}
+		fot = f, gastado_ns = 0;
+	}
+	if (gastado_ns >= 500000u) {
+		g_esp_tope[c].fetch_add(1, std::memory_order_relaxed);
+		return nullptr;
+	}
+	const auto t0 = std::chrono::steady_clock::now();
+	const uint64_t lim = std::min<uint64_t>(300000u, 500000u - gastado_ns);
+	const Mallas::Entrada* m = nullptr;
+	uint64_t ns = 0;
+	for (;;) {
+		bool pedida = false;
+		m  = Mallas::Buscar(k, pedida, &gen);
+		ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		if (m != nullptr || ns >= lim) break;
+		std::this_thread::yield();
+	}
+	gastado_ns += ns;
+	g_esp_n[c].fetch_add(1, std::memory_order_relaxed);
+	g_esp_ns[c].fetch_add(ns, std::memory_order_relaxed);
+	(m != nullptr ? g_esp_ok[c] : g_esp_no[c]).fetch_add(1, std::memory_order_relaxed);
+	return m;
+}
+
 void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const uint32_t* tras_raro) {
 	if (cap >= RenderNativo::MaxCaps) return;
 	Estado& e = g_est[cap];
@@ -2283,6 +2321,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		bool                  pedida = false;
 		uint32_t               m_gen = 0;
 		const Mallas::Entrada* m     = Mallas::Buscar(k, pedida, &m_gen);
+		if (m == nullptr) m = EsperarMalla(c, k, m_gen); // (sombras32: espera acotada a rn-mallas en vez de hueco)
 		// (12-07j) Draw DINAMICO: los mismos indices (ibase, inicio, cuenta) con otro V# base que la vez anterior (mallas que la
 		// GPU reescribe cada fotograma en un anillo: cada V# nuevo era una clave nueva -> pedida -> "sin_malla" ESE fotograma
 		// -> instancia descartada entera; log 20261207-084427-401: sin_malla c0 193, c1 504, c2 292, c3 317 con "mallas
@@ -2724,9 +2763,9 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			if (culp && dichos[c].fetch_add(1, std::memory_order_relaxed) < 30u) {
 				const Dibujo& dr = e.dibujos[k];
 				std::printf("[rn-sombras-hueco] cascada %u draw %zu de %zu: paquete %p vs %u frag %u V# 0x%llx indices 0x%llx (%u, inicio %u) "
-				            "ind %u | malla %s, textura n/a %d/%d\n",
+				            "ind %u vbytes %u (%.1f KiB) | malla %s, textura n/a %d/%d\n",
 				            c, k, e.dibujos.size(), static_cast<const void*>(dr.paquete), dr.vs, dr.frag, static_cast<unsigned long long>(dr.vbase),
-				            static_cast<unsigned long long>(dr.ibase), dr.icount, dr.istart, dr.ind, enl[k].vb == VK_NULL_HANDLE ? "no lista" : "si",
+				            static_cast<unsigned long long>(dr.ibase), dr.icount, dr.istart, dr.ind, dr.vbytes, static_cast<double>(dr.vbytes) / 1024.0, enl[k].vb == VK_NULL_HANDLE ? "no lista" : "si",
 				            enl[k].ti_n, enl[k].ti_a);
 				std::fflush(stdout);
 			}
