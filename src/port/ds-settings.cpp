@@ -2360,11 +2360,9 @@ bool Ps5Matches(const Settings& s, const Ps5Values& p) {
 	return s.ibl == p.ibl && s.tess == p.tess && s.texture_reduce == "0" &&
 	       s.quality == "standard" && s.shadows == "maximo" && s.shadows_far.empty() && s.draw_far.empty() && s.detail == "alto" &&
 	       s.reflections == "alto" && s.object_fade == "alto" && s.aa_sharp == "normal" && !s.af16 && s.texture_sharpness == "0" &&
-	       s.motion_blur && s.dof && s.vignette && s.bloom && s.eye_adapt && s.souls_mode == "ninguno" &&
-	       !s.rt_reflections && !s.rt_sun && !s.rt_fog && !s.rt_particles && !s.rt_metal && !s.rt_ao && !s.lens_flare &&
-	       z(s.rt_ss_refl) && z(s.rt_ssgi) && z(s.rt_shadows) && z(s.ao) && z(s.torch) && z(s.godrays) && z(s.rt_lamps) && z(s.motes) &&
-	       z(s.path_tracing) && z(s.refl_stable) && z(s.shadow_rtx) && z(s.ao_rtx) && z(s.smoke) && z(s.floor_stable) && z(s.rt_nuevo) &&
-	       z(s.shadow_edges) && z(s.corner_shadow) && z(s.dlss5);
+	       s.motion_blur && s.dof && s.vignette && s.bloom && s.eye_adapt &&
+	       !s.rt_reflections && z(s.rt_ss_refl) && !s.rt_particles && z(s.rt_lamps) && z(s.godrays) && z(s.ao) && z(s.torch) &&
+	       !s.lens_flare; // (modo-ps5 2) solo lo que el menu apaga al momento (LiveRtOff); el resto de extras, del jugador
 }
 } // namespace
 
@@ -2394,10 +2392,12 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 		s->af16              = false;      // the game's filtering
 		s->texture_sharpness = "0";        // normales (no LOD bias of the port)
 		s->motion_blur = s->dof = s->vignette = s->bloom = s->eye_adapt = true; // the game's post-processing, all on
-		s->souls_mode        = "ninguno";  // (a Souls mode fixes frame generation and its own fps)
-		RtAllOff(s);                       // no ray tracing / emulator passes
-		s->smoke = s->floor_stable = s->rt_nuevo = s->rt_refl_sharp = s->rt_refl_waves = s->shadow_edges = s->corner_shadow = "0";
-		s->dlss5 = "0";
+		// (modo-ps5 2) el Modo Souls es del jugador (como reescalado, 3D, FG y tope de FPS): no se toca, nada que reiniciar
+		// (modo-ps5 2) sin equivalente en la PS5 y apagados al momento (PortLive::rt_off, LiveRtOff bits 1 2 4 8 16 32):
+		// Reflejos RT, Antorchas, Luz volumetrica, Oclusion ambiental, Luz de antorchas RT, Destellos de lente. Lo que solo
+		// cambia al reiniciar (trazado de rayos completo, sombras / sol RT, extras del port) se queda como lo tenga el jugador.
+		s->rt_reflections = s->rt_particles = s->lens_flare = false;
+		s->rt_ss_refl = s->rt_lamps = s->godrays = s->ao = s->torch = "0";
 	}
 	const auto kv = [](const std::string& text) {
 		std::map<std::string, std::string> m;

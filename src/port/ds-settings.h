@@ -173,7 +173,7 @@ struct Settings {
 	// threads (the 4-core waits, a 4 GB video memory budget, Muy bajo, 30 fps with frame generation x2 fixed).
 	std::string calidad = "rendimiento";
 	// (modo-ps5) modo_ps5: personalizado, rendimiento (PS5 Rendimiento), calidad (PS5 Calidad). ApplyPs5Mode pone todos los
-	// ajustes con los valores de la PS5 en ese modo (3D y reescalado incluidos); Ps5ModeOf da "personalizado" en cuanto
+	// ajustes con los valores de la PS5 en ese modo; Ps5ModeOf da "personalizado" en cuanto
 	// cualquier ajuste suelto deja de coincidir (lo que se guarda en settings.ini y lo que muestran los menus).
 	std::string ps5_mode = "personalizado";
 	bool        equipo_modesto = false;

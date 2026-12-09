@@ -608,7 +608,7 @@ double g_res_worst = 0.0;
 NRow g_nrows[] = {
     {"APLICAR", "< APLICAR CAMBIOS > (pulsa izquierda/derecha)", "Pulsa izquierda o derecha en esta fila: aplica de una vez los cambios de esta pestaña, en el orden del lanzador. (Este menú del juego no deja hacer un botón de pulsar X: el juego no avisa al port de esa pulsación.)", kAplicar, 2, nullptr, nullptr, -1, 'a'},
     // (modo-ps5) First after APLICAR, so the rows applied after it (the player's own changes) win: then Personalizado.
-    {"MODOPS5", "Modo PS5", "PS5 Rendimiento: el modo rendimiento de la PS5 (iluminación y teselado medios). PS5 Calidad: su modo cinematográfico (iluminación completa, teselado alto). Pone los ajustes gráficos de la PS5 con tu reescalado, tu resolución 3D y tu tope de FPS. Al momento; quitar un Modo Souls al reiniciar. Si cambias cualquier ajuste suelto pasa a Personalizado.", kPs5Modes, kPs5ModeCount, &Settings::ps5_mode, nullptr, -1, 'v'},
+    {"MODOPS5", "Modo PS5", "Pone la gráfica de la PS5 (Rendimiento o Calidad). Reescalado, resolución y FPS siguen siendo los tuyos.", kPs5Modes, kPs5ModeCount, &Settings::ps5_mode, nullptr, -1, 'v'},
     {"PANTALLA", "Resolución de pantalla", "Resolución de salida en uso. Se cambia en el lanzador del juego (aquí solo se ve).", nullptr, 0, nullptr, nullptr, -1, 's'},
     {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
     {"MODELODLSS", "Modelo DLSS", "auto, K = DLSS 4, L y M = DLSS 4.5 (solo con DLSS). Al momento. SOLO IMAGEN (GPU): no sube FPS.", kDlssPresets, kDlssPresetCount, &Settings::dlss_preset, nullptr, -1, 'p'},
@@ -1243,17 +1243,27 @@ bool WriteRowInS(const char* id, int value) {
 	probe.id           = id;
 	probe.is_bool      = false;
 	const uint32_t key = MenuNativoUi::FnvUpper(MenuNativoUi::StoreKey(probe));
-	uint64_t       be[2] {};
-	if (!Libs::LibKernel::Memory::NativeGuardedRead(be, reinterpret_cast<const void*>(s + 0x40), 16)) return false;
+	uint64_t       be[3] {};
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(be, reinterpret_cast<const void*>(s + 0x40), 24)) return false;
+	const auto put = [](uint64_t at, const void* d, uint64_t n) {
+		return Libs::LibKernel::Memory::NativeMemoryEnabled() ? Libs::LibKernel::Memory::NativeOffloadWrite(at, d, n)
+		                                                      : Libs::LibKernel::Memory::TryWriteCpuBacking(at, d, n);
+	};
 	for (size_t i = 0; i < ti.size(); i++) {
 		if (ti[i].key != key) continue;
 		if (static_cast<int>(ti[i].value) == value) return true;
-		const uint64_t at = be[0] + i * 12 + 8;
-		const int32_t  v  = value;
-		return Libs::LibKernel::Memory::NativeMemoryEnabled() ? Libs::LibKernel::Memory::NativeOffloadWrite(at, &v, 4)
-		                                                      : Libs::LibKernel::Memory::TryWriteCpuBacking(at, &v, 4);
+		const int32_t v = value;
+		return put(be[0] + i * 12 + 8, &v, 4);
 	}
-	return false;
+	// (modo-ps5 2) The row is not in S yet (the game adds an entry only at the player's first change of it): the menu showed
+	// the value it was built with (DefaultValue = settings.ini at start), e.g. Detalle "Muy alto" after PS5 Calidad set alto.
+	// [Ghidra FUN_00c241f0: the int read walks S+0x40..S+0x48 in 12-byte {key, sub, value} looking for key and sub, else the
+	// DefaultValue; FUN_00bd0120: S+0x50 is the vector's capacity] The entry is appended in place while there is room
+	// (sub 0, the UISetting_int of the port's rows), value first, then the end pointer.
+	if (be[1] < be[0] || be[1] + 12 > be[2] || (be[1] - be[0]) % 12 != 0) return false;
+	const uint32_t e[3] {key, 0u, static_cast<uint32_t>(value)};
+	const uint64_t end = be[1] + 12;
+	return put(be[1], e, 12) && put(s + 0x48, &end, 8);
 }
 
 NRow* RowOf(char live) {
@@ -1449,7 +1459,8 @@ void NativeTick() {
 			continue;
 		}
 		r.pending = v;
-		std::printf("[menu-nativo] %s: %s elegido\n", r.id, name);
+		if (r.live == 'v') apply_due = true; // (modo-ps5 3) Modo PS5: al elegirlo, sin APLICAR (en la siguiente lectura de S)
+		std::printf("[menu-nativo] %s: %s elegido%s\n", r.id, name, r.live == 'v' ? " (se aplica solo)" : "");
 		std::fflush(stdout);
 	}
 	if (apply_now) {
@@ -1581,9 +1592,8 @@ void NativeTick() {
 				EmuApply(g_edit);                // filtering, texture sharpness, texture size
 				for (auto& o: g_nrows)           // the game's post-processing switches
 					if (o.live_bool >= 0 && o.flag != nullptr) g_bools[static_cast<size_t>(o.live_bool)].want = g_edit.*(o.flag) ? 1 : 0;
-				// (reescalado del jugador) ni reescalador, ni 3D, ni frame generation: los que tenga puestos el jugador.
-				const bool restart = g_rt.launched.souls_mode != "ninguno";
-				if (restart) notes.push_back(I18n::T("Modo PS5: quitar el Modo Souls se aplica al reiniciar"));
+				// (reescalado del jugador) ni reescalador, ni 3D, ni frame generation, ni tope de FPS, ni Modo Souls: los del jugador.
+				PortLive::rt_off = LiveRtOff(g_rt.launched, g_edit); // (modo-ps5 2) RT sin equivalente en PS5: apagado al momento
 				// The other rows of the menu show the new values (S written, not taken for the player's change).
 				for (auto& o: g_nrows) {
 					// (a row the player also moved in this press keeps its pending value: applied after this one, it wins)
@@ -1592,8 +1602,8 @@ void NativeTick() {
 					const bool ok   = WriteRowInS(o.id, want);
 					if (ok) o.last = want;
 				}
-				std::printf("[menu-nativo] MODOPS5 %s: convars y efectos al momento; reescalador, 3D, FG y tope de FPS los del jugador%s\n", mode.c_str(),
-				            restart ? "; Modo Souls quitado al reiniciar" : "");
+				std::printf("[menu-nativo] MODOPS5 %s: convars, efectos y filas al momento (rt_off=%d); reescalador, 3D, FG, tope de FPS y Modo Souls los del "
+				            "jugador; reinicio: nada\n", mode.c_str(), PortLive::rt_off.load());
 			} else {
 				std::printf("[menu-nativo] MODOPS5 personalizado: los ajustes se quedan como estan\n");
 			}
@@ -1693,6 +1703,10 @@ void NativeTick() {
 	}
 	if (apply_now) { // (menu-aplicar 3) the rows of the 3D show what is in use; the notice says what was done
 		if (res_changed) SyncQualityRow();
+		if (NRow* m = RowOf('v'); m != nullptr && m->pending < 0) { // (modo-ps5 2) Modo PS5 = Ps5ModeOf: Personalizado si algo difiere
+			const int want = NIndex(*m, g_edit);
+			if (WriteRowInS(m->id, want)) m->last = want;
+		}
 		// (pantalla 1) Always first: Pantalla WxH, 3D WxH and the upscaler (in use now; the next start's when the screen
 		// resolution was changed), then what this press changed.
 		if (notes.empty()) notes.push_back(I18n::T("Nada que aplicar: lo elegido ya está en uso."));
