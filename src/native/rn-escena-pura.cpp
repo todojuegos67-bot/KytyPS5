@@ -909,13 +909,35 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 }
 
 // Una entrada de la lista 5: true = descrita para el dibujo nativo. Solo lecturas de la RAM del juego.
-bool Anotar(const int64_t* rc, int32_t pase, const Pase& ps, uint64_t e, Dib& d, Fijadas& fj, MotivoN& m) {
+// Estado que 0xab57d0 arrastra entre entradas de la misma llamada [Ghidra]: rc[0x1a] solo lo escribe 0xa84ee0 si
+// mat+0x510 != 0 (*(u48)(mat+0x4e8)); rc[0x1f] solo 0xa2c160 si item[5] != 0 (*(u48)(item[5]+8)). Si no, el draw usa el
+// valor de la entrada anterior (o el de rc al entrar). Se sigue en orden para TODAS las entradas (nativas o no).
+struct Arrastre {
+	uint64_t r1a = 0, r1f = 0;
+	bool     ok1a = true, ok1f = true;
+	void Paso(uint64_t e) {
+		uint64_t item = 0, it[6] {}, mat = 0, x = 0;
+		int32_t  m510 = 0;
+		if (!Lee(item, e + 8) || !LeeN(it, item, sizeof(it))) return void(ok1a = ok1f = false);
+		if (it[5] != 0) {
+			if (Lee(x, it[5] + 8)) r1f = x & M48, ok1f = true;
+			else ok1f = false;
+		}
+		if (!Lee(mat, it[0] + 0x20) || !Lee(m510, mat + 0x510)) return void(ok1a = false);
+		if (m510 != 0) {
+			if (Lee(x, mat + 0x4e8)) r1a = x & M48, ok1a = true;
+			else ok1a = false;
+		}
+	}
+};
+
+bool Anotar(const int64_t* rc, int32_t pase, const Pase& ps, uint64_t e, Dib& d, Fijadas& fj, MotivoN& m, const Arrastre& ar) {
 	uint64_t item = 0, it[6] {};
 	int32_t  sub_i = 0;
 	uint32_t flags = 0;
 	m = NOtro;
 	if (!Lee(item, e + 8) || !LeeN(it, item, sizeof(it)) || !Lee(sub_i, e + 0x14) || !Lee(flags, e + 0x18)) return false;
-	const uint64_t obj = it[0], mesh = it[2], drw = it[4], ins = it[5];
+	const uint64_t obj = it[0], mesh = it[2], drw = it[4];
 	uint64_t       mat = 0, mflags = 0, subs = 0;
 	if (!Lee(mat, obj + 0x20) || !Lee(mflags, mesh + 0x198) || !Lee(subs, mesh + 0x130)) return false;
 	if ((mflags & 0x10u) != 0) return m = NPiel, false;
@@ -987,15 +1009,16 @@ bool Anotar(const int64_t* rc, int32_t pase, const Pase& ps, uint64_t e, Dib& d,
 		else if (b == 3) {
 			if (!Lee(x, mesh + 0xa8)) return m = NBits, false;
 		} else if (b == 4) {
-			int32_t m510 = 0;
-			if (!Lee(m510, mat + 0x510) || m510 == 0 || !Lee(x, mat + 0x4e8)) return m = NBits, false;
+			if (!ar.ok1a) return m = NBits, false;
+			x = ar.r1a; // (mat+0x4e8 si mat+0x510 != 0; si no, el arrastrado: 0xa84ee0)
 		} else if (b == 6) {
 			uint64_t p40 = 0, glob = 0;
 			if (!Lee(p40, sub + 0x40)) return m = NBits, false;
 			if (p40 == 0 && (!Lee(glob, kEb + kGlob) || !Lee(p40, glob + 0x580))) return m = NBits, false;
 			if (!Lee(x, p40 + 8)) return m = NBits, false;
 		} else if (b == 9) {
-			if (ins == 0 || !Lee(x, ins + 8)) return m = NBits, false;
+			if (!ar.ok1f) return m = NBits, false;
+			x = ar.r1f; // (item[5]+8 si item[5] != 0; si no, el arrastrado: 0xa2c160)
 		} else if (b == 2 || b == 5 || b == 7) {
 			// (ningun draw los toca: los del pase, ya en rc)
 		}
@@ -1414,10 +1437,13 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 	std::vector<char>    si(n, 0);
 	std::vector<Fijadas> fj(n);
 	uint64_t nat = 0;
+	Arrastre ar;
+	ar.r1a = static_cast<uint64_t>(rc[0x1a]) & M48, ar.r1f = static_cast<uint64_t>(rc[0x1f]) & M48;
 	for (uint64_t i = 0; i < n; ++i) {
 		MotivoN m = NOtro;
 		fj[i].b.clear();
-		if (Anotar(rc, pase, ps, b + i * 0x20, dib[i], fj[i], m)) {
+		ar.Paso(b + i * 0x20);
+		if (Anotar(rc, pase, ps, b + i * 0x20, dib[i], fj[i], m, ar)) {
 			si[i] = 1;
 			++nat;
 		} else {
