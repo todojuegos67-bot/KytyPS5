@@ -90,6 +90,7 @@ struct Estado {
 	uint64_t fase_ns[FCount] {}, fase_k = 0, fase_cont = 0;
 	uint64_t memo_lec = 0, memo_esc = 0, obtain_llamadas = 0, sin_leer = 0;
 	uint64_t ref_vacia = 0, ref_fallo = 0;
+	uint64_t signo_eq = 0; // (12-09h) marco con el signo del cuaternion cambiado y w ~ 0: misma rotacion
 };
 Estado g_s;
 
@@ -300,11 +301,26 @@ void Sondear(CommandScheduler& scheduler, GraphicContext& g) {
 				if (r.fmt[1] == 50) { // (10_10_10_2: pasos de 10 bits en xyz, de 2 bits en w)
 					uint32_t wc = 0, wd = 0;
 					std::memcpy(&wc, c, 4), std::memcpy(&wd, dd, 4);
+					uint32_t meq = 0; // (contra el negado: x' = 1023 - x)
+					float    lq  = 0.0f;
 					for (int k = 0; k < 3; ++k) {
 						const int x = static_cast<int>((wc >> (10 * k)) & 0x3ffu), y = static_cast<int>((wd >> (10 * k)) & 0x3ffu);
-						m = std::max<uint32_t>(m, static_cast<uint32_t>(std::abs(x - y)));
+						m   = std::max<uint32_t>(m, static_cast<uint32_t>(std::abs(x - y)));
+						meq = std::max<uint32_t>(meq, static_cast<uint32_t>(std::abs(x + y - 1023)));
+						const float q = 2.0f * (static_cast<float>(x) / 1023.0f) - 1.0f;
+						lq += q * q;
 					}
-					m = std::max<uint32_t>(m, static_cast<uint32_t>(std::abs(static_cast<int>(wc >> 30u) - static_cast<int>(wd >> 30u))));
+					const uint32_t mw = static_cast<uint32_t>(std::abs(static_cast<int>(wc >> 30u) - static_cast<int>(wd >> 30u)));
+					m = std::max<uint32_t>(m, mw);
+					// (12-09h) Signo equivalente: el marco se guarda como v = q.xyz/sqrt(1+w) y se lee (este mismo CS, entrada
+					// b4 del mismo formato) como q = (sqrt(2-L) v, 1-L), T/N = columnas de la matriz de q: CUADRATICA en q,
+					// igual para q y -q. Con w ~ 0 (L ~ 1, rama w2 == 0 de la ISA: se niega todo) el redondeo de una suma
+					// decide el signo; v y -v dan la misma matriz salvo O(4|1-L|). Los 4 [piel-pura-dif] del log
+					// 20261209-124112-177 eran eso: x+y = 1023 exacto en las tres componentes, w igual, |1-L| < 0.002.
+					if (m > 1 && meq <= 1 && mw == 0 && std::fabs(1.0f - lq) <= 4.0f / 1023.0f) {
+						++s.signo_eq;
+						m = 0;
+					}
 				} else if (r.fmt[1] == 56) {
 					for (int k = 0; k < 4; ++k) m = std::max<uint32_t>(m, static_cast<uint32_t>(std::abs(int {c[k]} - int {dd[k]})));
 				} else if (r.fmt[1] == 65) {
@@ -378,14 +394,15 @@ void Informe() {
 	auto& s = g_s;
 	std::printf("[piel-pura-nat] dispatches %llu: NATIVOS %llu (vertices %llu) | al emulador: tabla ud %llu, grupos %llu, formato "
 	            "%llu, alineacion %llu, sin VkBuffer %llu | verificacion: saltadas %llu, comparadas %llu, vertices %llu, "
-	            "DISTINTOS posicion %llu (err rel max %.2e) marco %llu (max %u pasos del formato: 10 bits en 10_10_10_2)\n",
+	            "DISTINTOS posicion %llu (err rel max %.2e) marco %llu (max %u pasos del formato: 10 bits en 10_10_10_2), signo equivalente %llu\n",
 	            static_cast<unsigned long long>(s.total), static_cast<unsigned long long>(s.n[MNativo]),
 	            static_cast<unsigned long long>(s.verts), static_cast<unsigned long long>(s.n[MUd]),
 	            static_cast<unsigned long long>(s.n[MGrupos]), static_cast<unsigned long long>(s.n[MFormato]),
 	            static_cast<unsigned long long>(s.n[MAlinea]), static_cast<unsigned long long>(s.n[MBufer]),
 	            static_cast<unsigned long long>(s.n[MVerifSaltado]), static_cast<unsigned long long>(s.comparadas),
 	            static_cast<unsigned long long>(s.vtot), static_cast<unsigned long long>(s.vdist_pos),
-	            static_cast<double>(s.max_pos), static_cast<unsigned long long>(s.vdist_tan), s.max_tan);
+	            static_cast<double>(s.max_pos), static_cast<unsigned long long>(s.vdist_tan), s.max_tan,
+	            static_cast<unsigned long long>(s.signo_eq));
 	std::printf("[piel-pura-nat] variante 10 V# (formas): nativos %llu (vertices %llu), sin push constants %llu\n",
 	            static_cast<unsigned long long>(s.nat_morph), static_cast<unsigned long long>(s.verts_morph),
 	            static_cast<unsigned long long>(s.n[MPush]));
@@ -602,13 +619,18 @@ std::pair<Buffer*, uint64_t> Obtener(BufferCache& cache, uint64_t base, uint64_t
 struct Cronofase {
 	bool                                  on;
 	std::chrono::steady_clock::time_point t;
+	uint64_t                              ns[FCount] {}; // (12-09h) solo se suma a g_s si el dispatch fue nativo
+	void Suma() {
+		for (int f = 0; f < FCount; ++f) g_s.fase_ns[f] += ns[f];
+		++g_s.fase_k;
+	}
 	explicit Cronofase(bool o): on(o) {
 		if (on) t = std::chrono::steady_clock::now();
 	}
 	void Fin(Fase f) {
 		if (!on) return;
 		const auto ahora = std::chrono::steady_clock::now();
-		g_s.fase_ns[f] += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(ahora - t).count());
+		ns[f] += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(ahora - t).count());
 		t = ahora;
 	}
 };
@@ -629,8 +651,8 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	if (!P::Init(g)) return no(P::MInit);
 	const bool  mide = (++s.fase_cont & 15u) == 0; // (fases: 1 de cada 16)
 	P::Cronofase crono(mide);
-	P::Sondear(context.GetCommandScheduler(), g); // (solo trabaja con ranuras de verificacion ocupadas y ya hechas)
 	const bool verif = P::Modo() == 3;
+	if (verif) P::Sondear(context.GetCommandScheduler(), g); // (12-09h: fuera de la verificacion no hay ranuras que sondear)
 	if (s.total % 600 == 0) P::Informe();
 	crono.Fin(P::FSondear);
 	const auto& cs = sh.GetCs();
@@ -697,7 +719,9 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	// (12-09b) Alineacion: solo lo que se ESCRIBE (b5/b6, palabras enteras) y lo que se lee por dwords crudos con
 	// desplazamiento libre (b7-b9) necesita 4. Las cargas con formato (b0,b1,b3,b4) y los huesos (b2, antes exigia 16:
 	// casi todos los 31287 "alineacion" del log 20261209-110856-191) se leen con rd32, que acepta cualquier byte.
-	for (int i: {5, 6, 7, 8, 9})
+	// (12-09h) b7/b9 ya no: la ISA los lee con S_BUFFER_LOAD / BUFFER_LOAD_DWORDX2 offen (bytes, sin stride) y el CS
+	// los lee con raw7/raw9 desplazando dos dwords cuando la base no va a 4 (log 20261209-124112-177: 205.431 por b9).
+	for (int i: {5, 6, 8})
 		if (i < nb && lee[i] && (v[i].Base48() | v[i].Stride()) % 4 != 0) {
 			++s.alinea_b[i];
 			return no(P::MAlinea);
@@ -728,6 +752,7 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 
 	// Buferes del emulador (BufferCache: misma VkBuffer, sin copia), como NativeStorageBuffer.
 	const uint64_t align = g.StorageMinAlignment();
+	static const uint64_t max_rango = g.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
 	vk::DescriptorBufferInfo info[11] {};
 	uint32_t                 pc[10 * 4 + 4] {};
 	const uint32_t           pc_bytes = static_cast<uint32_t>(nb * 16 + 16);
@@ -765,8 +790,8 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 		const uint64_t aligned = off - off % align;
 		const uint64_t adj     = off - aligned;
 		const uint64_t range   = std::min<uint64_t>(b->Size() - aligned, (adj + size + 15u) & ~uint64_t {3u});
-		if (range > g.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) return no(P::MBufer);
-		if (i >= 5 && adj % 4 != 0) {
+		if (range > max_rango) return no(P::MBufer);
+		if ((i == 5 || i == 6 || i == 8) && adj % 4 != 0) {
 			++s.alinea_b[i];
 			return no(P::MAlinea);
 		}
@@ -857,7 +882,7 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	// leen como vertex buffer en el ancla de la cascada (despues en la DCB), sin copia.
 	PielSombras::Alta(v[5].Base48(), context.FrameNumber() + 1u, alta_buf, alta_off, alta_bytes, v[5].Stride());
 	crono.Fin(P::FAlta);
-	if (mide) ++s.fase_k;
+	if (mide) crono.Suma(); // (12-09h) antes sumaba tambien las fases de los que acababan en el emulador (lista negra)
 	return true;
 }
 

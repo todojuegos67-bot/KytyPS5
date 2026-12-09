@@ -243,8 +243,20 @@ vec4 marco_salida(vec3 Tm, vec3 Nm, float cw) {
 
 #ifdef PIEL_MORPH
 // Lectura cruda de un dword en bytes (S_BUFFER_LOAD / offen: fuera de num_records en bytes -> 0).
-uint raw7(uint a) { uvec4 vv = pc.v[7]; return a + 4u <= vv.z ? b7.d[(vv.x + a) >> 2u] : 0u; }
-uint raw9(uint a) { uvec4 vv = pc.v[9]; return a + 4u <= vv.z ? b9.d[(vv.x + a) >> 2u] : 0u; }
+// (12-09h) Base sin alinear a 4 (la GPU lee dwords en cualquier byte): dos dwords desplazados. vv.x = desplazamiento en
+// bytes dentro del rango atado (el rango lleva +15 bytes de margen, ver pielPura.inc).
+uint raw7(uint a) {
+	uvec4 vv = pc.v[7];
+	if (a + 4u > vv.z) return 0u;
+	uint x = vv.x + a, s = (x & 3u) * 8u, lo = b7.d[x >> 2u];
+	return s == 0u ? lo : (lo >> s) | (((x >> 2u) + 1u < uint(b7.d.length()) ? b7.d[(x >> 2u) + 1u] : 0u) << (32u - s));
+}
+uint raw9(uint a) {
+	uvec4 vv = pc.v[9];
+	if (a + 4u > vv.z) return 0u;
+	uint x = vv.x + a, s = (x & 3u) * 8u, lo = b9.d[x >> 2u];
+	return s == 0u ? lo : (lo >> s) | (((x >> 2u) + 1u < uint(b9.d.length()) ? b9.d[(x >> 2u) + 1u] : 0u) << (32u - s));
+}
 uvec2 idx8(uint r) {
 	uvec4 vv = pc.v[8];
 	if (vv.y != 0u) {
