@@ -112,6 +112,7 @@ bool LeeN(void* out, uint64_t addr, uint64_t n) {
 constexpr uint64_t M48 = 0xffffffffffffull;
 
 // ---- contadores por cascada ----
+enum Parpadeo : uint32_t { PVieja, PSinSitio, PNP };
 enum Motivo : uint32_t { MPiel, MTeselado, MAnimada, MSkinGpu, MReciente, MCarga, MBits, MSinInst, MVs, MPs, MMalla, MVert, MInst, MIndice, MRas, MOtro, MotivosN };
 constexpr const char* kMotivo[MotivosN] = {"piel", "teselado", "animada", "skin_gpu", "reciente", "carga", "tabla", "sin_instancia", "VS", "PS", "sin_malla",
                                            "vertices", "instancia", "indices", "rasterizado", "otro"};
@@ -125,7 +126,8 @@ struct Cuenta {
 	std::atomic<uint64_t> anim_rec {0}, anim_rec_nat {0};     // (12-09b) reescritos por la cola 0xabe120 hace < kMargen fotogramas
 	std::atomic<uint64_t> anim_sin_fuente {0};                // (12-09b) recientes sin su entrada 0xb en la cola (o fuera de tope)
 	std::atomic<uint64_t> ps_fundido_activo {0}, ps_sin_datos {0}, ps_desconocido {0}, ps_sin_fundido {0};
-	std::atomic<uint64_t> indices_rango {0}, indices_vb {0}, indices_cuenta {0}; // (12-09b) motivo indices: fuera del IB nativo / V# no alineado
+	std::atomic<uint64_t> indices_rango {0}, indices_vb {0}, indices_cuenta {0}, indices_cero {0}, malla_ib {0}, malla_vb {0};
+	std::atomic<uint64_t> parpadeo[4] {}; // (12-09c) posibles parpadeos evitados por motivo (ver kParpadeo) // (12-09b) motivo indices: fuera del IB nativo / V# no alineado
 	std::atomic<uint64_t> bit_extra[10] {}; // (motivo tabla: bits de mat+0x3f4 fuera de 0x203)
 	std::atomic<uint64_t> motivo[MotivosN] {};
 	std::atomic<float>    slope {0}, cte {0};
@@ -414,8 +416,8 @@ struct Copias {
 Copias             g_cp;
 constexpr uint32_t kMargen     = 4;                      // (fotogramas: K=3 en vuelo + 1; el DMA ya esta en la RAM)
 constexpr uint64_t kCpTope     = uint64_t {192} << 20u;  // VRAM total de copias
-constexpr uint64_t kCpFotBytes = uint64_t {6} << 20u;    // subida maxima por fotograma (sin tirones)
-constexpr uint32_t kCpFotAltas = 48;
+constexpr uint64_t kCpFotBytes = uint64_t {12} << 20u;    // subida maxima por fotograma (sin tirones)
+constexpr uint32_t kCpFotAltas = 128;
 constexpr uint64_t kCpEdad     = 600;                    // fotogramas sin usar -> fuera
 
 void CopiaDestruir(Copia* c) {
@@ -438,7 +440,13 @@ void CopiaSoltar(void* p) { // (RnEnvio::AlReciclar: la GPU ya no la usa por esa
 	if (fuera) CopiaDestruir(c);
 }
 // Fijada (soltar con CopiaSoltar) o nullptr (al juego).
-Copia* CopiaDe(uint64_t base, uint64_t bytes, uint64_t dvd, uint32_t sello, uint64_t fot) {
+// (12-09c, PARPADEO) El destino de la copia en la RAM del juego NO es fiable: 0x9f8380 graba una copia lineal que el
+// emulador hace por la GPU (BufferCache::CopyLinear: rama GPU / directa con el destino escrito por la GPU) y sin
+// KYTY_COPY_FEEDBACK (0 por defecto) esos bytes nunca vuelven a la RAM: la copia "vieja" leida de ahi era una pose
+// antigua (sombra que salta entre la pose vieja nativa y la buena del juego). Ahora solo se sube desde la FUENTE (`src`,
+// la entrada 0xb de la cola de ESTE fotograma) y se reusa por (destino, sello) mientras el juego no la reescriba; sin
+// fuente y sin copia hecha: al juego. La Copia vive hasta que ninguna lista en vuelo la usa (fijas / AlReciclar).
+Copia* CopiaDe(uint64_t base, uint64_t bytes, uint64_t dvd, uint32_t sello, uint64_t fot, uint64_t src) {
 	{
 		std::lock_guard lk(g_cp.mx);
 		if (fot != g_cp.fot) {
@@ -459,9 +467,11 @@ Copia* CopiaDe(uint64_t base, uint64_t bytes, uint64_t dvd, uint32_t sello, uint
 				g_cp.aciertos.fetch_add(1, std::memory_order_relaxed);
 				return c;
 			}
+			if (src == 0) return nullptr; // (sin fuente: se conserva la que hay; este draw al juego)
 			CopiaRetirar(c); // (reescrita por el juego u otro objeto en esa memoria)
 			g_cp.por_base.erase(it);
 		}
+		if (src == 0) return nullptr;
 		if (RnEnvio::g_dev.allocator == nullptr || g_cp.vivos + bytes > kCpTope || g_cp.fot_bytes + bytes > kCpFotBytes ||
 		    g_cp.fot_altas >= kCpFotAltas) {
 			g_cp.sin_sitio.fetch_add(1, std::memory_order_relaxed);
@@ -481,7 +491,7 @@ Copia* CopiaDe(uint64_t base, uint64_t bytes, uint64_t dvd, uint32_t sello, uint
 	a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
 	VmaAllocationInfo info {};
 	bool ok = vmaCreateBuffer(RnEnvio::g_dev.allocator, &b, &a, &c->buf, &c->mem, &info) == VK_SUCCESS && info.pMappedData != nullptr &&
-	          LeeN(info.pMappedData, base, bytes) && vmaFlushAllocation(RnEnvio::g_dev.allocator, c->mem, 0, VK_WHOLE_SIZE) == VK_SUCCESS;
+	          LeeN(info.pMappedData, src, bytes) && vmaFlushAllocation(RnEnvio::g_dev.allocator, c->mem, 0, VK_WHOLE_SIZE) == VK_SUCCESS;
 	std::lock_guard lk(g_cp.mx);
 	if (ok && g_cp.por_base.contains(base)) ok = false; // (otro hilo la subio a la vez: esta fuera, ese draw al juego)
 	if (!ok) {
@@ -556,6 +566,15 @@ void EscanearCola(uint64_t fot) { // (con g_an.mx) las entradas 0xb de posicion 
 		g_an.fuente_b[sub] = bytes;
 		g_an.cola_vistas.fetch_add(1, std::memory_order_relaxed);
 	}
+}
+
+// (12-09c) La fuente de la posicion de `sub` en la cola de ESTE fotograma (0 si no esta o no cuadra con vbytes).
+uint64_t FuenteDe(uint64_t sub, uint64_t fot, uint64_t vbytes) {
+	std::lock_guard lk(g_an.mx);
+	EscanearCola(fot);
+	const auto it = g_an.fuente.find(sub);
+	if (it == g_an.fuente.end() || g_an.fuente_b[sub] < vbytes || g_an.fuente_b[sub] - vbytes >= 16) return 0;
+	return it->second;
 }
 
 // El VkBuffer y desplazamiento de la posicion de `sub` escrita en el fotograma `ult` (<= fot, ult + kMargen > fot).
@@ -878,16 +897,28 @@ bool Anotar(Cas& s, uint64_t e) {
 		return mal(MInst);
 	}
 	uint32_t iv1 = 0, m3e0 = 0;
-	if (!Lee(iv1, cmesh + 8 + 4) || !Lee(d.cuenta, drw + 0x38) || !Lee(d.inicio, drw + 0x3c) || d.cuenta == 0) {
+	if (!Lee(iv1, cmesh + 8 + 4) || !Lee(d.cuenta, drw + 0x38) || !Lee(d.inicio, drw + 0x3c)) {
 		g_c[s.c].indices_cuenta.fetch_add(1, std::memory_order_relaxed);
 		return mal(MIndice);
+	}
+	if (d.cuenta == 0) {
+		// [Ghidra 0xaba900 -> 0xac3580 -> 0x914360(ctx, 4, *(item[4]+0x38), *(item[4]+0x3c))]: con cuenta 0 el juego
+		// emite un DrawIndexOffset de 0 indices (nada en la profundidad). Nativo = no dibujar nada; lo demas de la
+		// entrada (estado del material) no deja rastro en la cascada. Lo que 0xab57d0 hace con el objeto, igual.
+		k.indices_cero.fetch_add(1, std::memory_order_relaxed);
+		*reinterpret_cast<volatile uint8_t*>(obj + 0x6d) = 1;
+		*reinterpret_cast<volatile uint8_t*>(obj + 0xa3) &= 0xfdu;
+		return true;
 	}
 	d.isz = (iv1 & 0x3fff0000u) == 0x40000u ? 4u : 2u;
 	if (!Lee(m3e0, mat + 0x3e0)) return mal(MOtro);
 	if (!Rasterizado(s, m3e0 == 2 ? 2u : m3e0 == 1 ? 1u : 0u, d)) return mal(MRas);
 	uint64_t                 ibytes = 0;
 	const MallasPuras::Vista vi     = MallasPuras::BuscarRanura(cmesh, 0, &ibytes);
-	if (!vi) return mal(MMalla);
+	if (!vi) {
+		k.malla_ib.fetch_add(1, std::memory_order_relaxed);
+		return mal(MMalla);
+	}
 	s.fijadas.push_back(vi.buffer);
 	if ((uint64_t {d.inicio} + d.cuenta) * d.isz > ibytes || vi.offset % d.isz != 0) {
 		g_c[s.c].indices_rango.fetch_add(1, std::memory_order_relaxed);
@@ -898,7 +929,10 @@ bool Anotar(Cas& s, uint64_t e) {
 	const uint64_t vbytes = uint64_t {v[2]} * 12u;
 	if (modo_v == 0) {
 		const MallasPuras::Vista vv = MallasPuras::Buscar(vbase, vbytes); // (posicion estatica de la CMesh)
-		if (!vv) return mal(MMalla);
+		if (!vv) {
+			k.malla_vb.fetch_add(1, std::memory_order_relaxed);
+			return mal(MMalla);
+		}
 		s.fijadas.push_back(vv.buffer);
 		if (vv.offset % 4 != 0) {
 			g_c[s.c].indices_vb.fetch_add(1, std::memory_order_relaxed);
@@ -906,15 +940,18 @@ bool Anotar(Cas& s, uint64_t e) {
 		}
 		d.vb = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vv.buffer));
 		d.vo = vv.offset;
-	} else if (modo_v == 1) { // (copia por fotograma quieta: su VkBuffer propio, desde el destino ya copiado en la RAM)
-		Copia* const cp2 = CopiaDe(vbase, vbytes, anim, sello, fot);
-		if (cp2 == nullptr) return mal(MMalla);
+	} else { // (12-09c) vieja o reciente: Copia propia subida desde la FUENTE de la cola (nunca del destino en la RAM)
+		const uint64_t src = sello == fot ? FuenteDe(sub, fot, vbytes) : 0;
+		Copia* const   cp2 = CopiaDe(vbase, vbytes, anim, sello, fot, src);
+		if (cp2 == nullptr) {
+			if (src != 0) k.parpadeo[PSinSitio].fetch_add(1, std::memory_order_relaxed);
+			k.anim_sin_fuente.fetch_add(1, std::memory_order_relaxed);
+			if (src == 0) k.parpadeo[PVieja].fetch_add(1, std::memory_order_relaxed);
+			return mal(MAnimada);
+		}
 		s.copias.push_back(cp2);
 		d.vb = cp2->buf;
 		d.vo = 0;
-	} else if (!AnilloDe(sub, sello, fot, vbytes, d.vb, d.vo)) { // (reciente: desde la fuente de la cola, en el anillo)
-		k.anim_sin_fuente.fetch_add(1, std::memory_order_relaxed);
-		return mal(MAnimada);
 	}
 	if (d.vb == VK_NULL_HANDLE || d.ib == VK_NULL_HANDLE) return mal(MMalla);
 	s.dib.push_back(d);
@@ -1035,6 +1072,12 @@ void Informe() {
 	for (int i = 0; i < 4; i++) {
 		const Cuenta&  q = g_c[i];
 		const double   L = q.llamadas.load() == 0 ? 1.0 : static_cast<double>(q.llamadas.load());
+		std::printf("[sombras-puras] cascada %d (12-09c) por pase: PARPADEO evitado: vieja sin copia de la fuente (antes leida del destino "
+		            "en la RAM, pose antigua) %.1f, fuente sin sitio %.1f | indices: cuenta 0 (nativo sin draw) %.1f | sin_malla: indices %.1f, "
+		            "vertices %.1f\n",
+		            i, static_cast<double>(q.parpadeo[PVieja].load()) / L, static_cast<double>(q.parpadeo[PSinSitio].load()) / L,
+		            static_cast<double>(q.indices_cero.load()) / L, static_cast<double>(q.malla_ib.load()) / L,
+		            static_cast<double>(q.malla_vb.load()) / L);
 		char           mot[800];
 		size_t         at = 0;
 		for (uint32_t m = 0; m < MotivosN && at < sizeof(mot); ++m)
