@@ -40,8 +40,8 @@ Demon's Souls 01.007.000 (VA del juego). Apagado por defecto; `KYTY_MALLAS_PURAS
 - Los draws del emulador (`BufferCache::ObtainBuffer`, solo lectura) resuelven esos rangos al mismo VkBuffer: nada se
   registra ni se vigila en la cache del emulador. Si un draw llega antes de que este listo, va por la cache (contado como
   "duplicado").
-- Invalidacion: firma de 3 ventanas cada 64 usos; distinta = se tira el VkBuffer y se re-prepara (2 veces: camino normal
-  para siempre). Ghidra dice que no hay escritor; el contador "invalidadas" lo comprueba en partida.
+- Sin vigilancia: ni firma ni proteccion. Alta en `0xaa06a0`, baja en `0xaa1d10`; Ghidra: ningun escritor de CPU entre
+  medias (lectores 0x909940/0x909970 no escriben en la CMesh). Flag 0x10 (CBuffer copiado) y skinning siguen fuera.
 - Liberacion: `0xaa1d10` -> fosa; se destruye cuando ninguna lista nativa lo tiene fijado y la GPU acabo.
 
 ## API (src/local/mallas-puras.h)

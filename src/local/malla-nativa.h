@@ -777,7 +777,7 @@ inline void* Lookup(uint64_t vaddr, uint64_t size, uint64_t* page_lo, Finish&& f
 	if (h.page == vpage && h.epoch == epoch) {
 		if (h.gpu != nullptr) {
 			if (vaddr >= h.start && vaddr < h.end && vaddr + size <= h.page_hi) {
-				if (++h.uses < SigEvery) {
+				if (PurasOn() || ++h.uses < SigEvery) { // (MALLAS-PURAS: sin firma)
 					*page_lo = h.page_lo;
 					r.served.fetch_add(1, std::memory_order_relaxed);
 					r.fast_hits.fetch_add(1, std::memory_order_relaxed);
@@ -822,7 +822,8 @@ inline void* Lookup(uint64_t vaddr, uint64_t size, uint64_t* page_lo, Finish&& f
 			if (vaddr + size > b.end) r.served_past_end.fetch_add(1, std::memory_order_relaxed); // (fase 1j, hip. 2)
 			const uint32_t add = 1u + carry;
 			carry              = 0;
-			if (std::atomic_ref<uint32_t>(const_cast<uint32_t&>(b.uses)).fetch_add(add) + add < SigEvery || b.reset_hi != 0) {
+			if (std::atomic_ref<uint32_t>(const_cast<uint32_t&>(b.uses)).fetch_add(add) + add < SigEvery || b.reset_hi != 0 ||
+			    PurasOn()) { // (MALLAS-PURAS: sin firma; Ghidra: ningun escritor de CPU tras 0xaa06a0, baja en 0xaa1d10)
 				*page_lo = b.page_lo;
 				r.served.fetch_add(1, std::memory_order_relaxed);
 				if (b.reset_hi == 0) h = Hit {it->first, b.end, b.page_lo, b.page_hi, epoch, ins, vpage, b.gpu, 0}; // (MALLA-RAPIDA2)
@@ -854,14 +855,6 @@ inline void* Lookup(uint64_t vaddr, uint64_t size, uint64_t* page_lo, Finish&& f
 				if (++wb.stale >= 2) { // (malla que la CPU reescribe: camino normal para siempre)
 					wb.failed = true;
 					r.sig_off.fetch_add(1, std::memory_order_relaxed);
-				} else if (PurasOn()) { // (MALLAS-PURAS: invalidada; se re-prepara con los bytes nuevos en el Preparer)
-					wb.queued = true;
-					{
-						std::lock_guard q(r.queue_mutex);
-						r.queue.emplace_back(start, gen);
-					}
-					r.queue_cv.notify_one();
-					r.p_inval.fetch_add(1, std::memory_order_relaxed);
 				}
 			}
 			return nullptr; // (este uso, por el camino normal: datos actuales)
