@@ -130,8 +130,13 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		arg("--pssr-upscaler");
 		arg(up->pssr_arg);
 		if (up->folder != nullptr) {
+			// DLSS's DLLs: dlss\ if it has nvngx_dlss.dll, else streamline\ (where they come with DLSS frame generation).
+			std::string folder = exe_dir + up->folder;
+			if (std::strcmp(up->id, "dlss") == 0 && !std::filesystem::exists(folder + "\\nvngx_dlss.dll") &&
+			    std::filesystem::exists(exe_dir + "streamline\\nvngx_dlss.dll"))
+				folder = exe_dir + "streamline";
 			arg(up->folder_arg);
-			arg(exe_dir + up->folder);
+			arg(folder);
 		}
 		if (std::strcmp(up->id, "dlss") == 0 && s.dlss_preset.size() == 1) {
 			arg("--dlss-preset");

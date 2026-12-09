@@ -187,6 +187,17 @@ int wmain(int argc, wchar_t* argv[]) {
 		for (const auto& n: plan.notes) log << "Nota: " << n << "\n";
 	}
 
+	// Everything the emulator prints (it has no console here) goes to wolverine.log next to the exe.
+	{
+		FILE* out = nullptr;
+		_wfreopen_s(&out, (exe_dir / L"wolverine.log").c_str(), L"w", stdout);
+		FILE* err = nullptr;
+		_wfreopen_s(&err, (exe_dir / L"wolverine.log").c_str(), L"a", stderr);
+		std::setvbuf(stdout, nullptr, _IONBF, 0);
+		std::setvbuf(stderr, nullptr, _IONBF, 0);
+		std::printf("Wolverine PC: arrancando el emulador\n");
+	}
+
 	Port::InstallInGameMenu(rt, settings);
 
 	std::vector<std::wstring> wide_args;
@@ -195,5 +206,7 @@ int wmain(int argc, wchar_t* argv[]) {
 	std::vector<wchar_t*> wide_argv;
 	for (auto& a: wide_args) wide_argv.push_back(a.data());
 	wide_argv.push_back(nullptr);
-	return KytyEmulatorWMain(static_cast<int>(wide_args.size()), wide_argv.data());
+	const int code = KytyEmulatorWMain(static_cast<int>(wide_args.size()), wide_argv.data());
+	std::printf("Wolverine PC: el emulador termino con codigo %d\n", code);
+	return code;
 }
