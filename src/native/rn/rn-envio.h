@@ -422,12 +422,17 @@ inline thread_local SueltaRanura t_suelta;
 inline std::atomic<uint64_t> g_c_salv_trozo {0};
 // El trozo del fotograma actual de la ranura; al cambiar de fotograma lo recicla (espera a que se hayan enviado sus
 // listas y a que la GPU las haya acabado: normalmente ya, K = 3 fotogramas despues).
-[[nodiscard]] inline PorFot& Trozo(Ranura& r, uint32_t* idx_out) {
+// sin_esperar (sombras puras): si el trozo aun tiene listas sin enviar o la GPU no acabo con el, nulo (sin esperar).
+[[nodiscard]] inline PorFot* TrozoSiListo(Ranura& r, uint32_t* idx_out, bool sin_esperar);
+[[nodiscard]] inline PorFot& Trozo(Ranura& r, uint32_t* idx_out) { return *TrozoSiListo(r, idx_out, false); }
+[[nodiscard]] inline PorFot* TrozoSiListo(Ranura& r, uint32_t* idx_out, bool sin_esperar) {
 	const uint64_t fot = g_fot.load(std::memory_order_acquire);
 	const uint32_t idx = static_cast<uint32_t>(fot % K);
 	PorFot&        f   = r.f[idx];
 	*idx_out           = idx;
 	if (f.sello.load(std::memory_order_relaxed) != fot) {
+		if (sin_esperar && (f.pendientes.load(std::memory_order_acquire) != 0 || !Completada(f.marca_gpu.load(std::memory_order_acquire))))
+			return nullptr;
 		const uint64_t t0 = AhoraNs();
 		bool salv = false;
 		while (f.pendientes.load(std::memory_order_acquire) != 0) { // (listas de hace K fotogramas sin enviar: raro)
@@ -453,7 +458,7 @@ inline std::atomic<uint64_t> g_c_salv_trozo {0};
 		f.cursor = 0;
 		f.sello.store(fot, std::memory_order_release);
 	}
-	return f;
+	return &f;
 }
 
 [[nodiscard]] inline VkCommandBuffer NuevoCb(PorFot& f, bool secundario) {
@@ -656,12 +661,14 @@ inline std::vector<Lista*> g_libres;
 
 // Abre una lista para el pase `nombre` (cadena estatica) en el hilo actual. Nulo: apagado o sin dispositivo (el pase
 // sigue por el camino de siempre).
-[[nodiscard]] inline Lista* Abrir(const char* nombre) {
+[[nodiscard]] inline Lista* Abrir(const char* nombre, bool sin_esperar = false) {
 	if (Modo() == 0 || !g_listo.load(std::memory_order_acquire)) return nullptr;
 	Ranura* r = MiRanura();
 	if (r == nullptr) return nullptr;
 	uint32_t idx = 0;
-	PorFot&  f   = Trozo(*r, &idx);
+	PorFot*  fp  = TrozoSiListo(*r, &idx, sin_esperar);
+	if (fp == nullptr) return nullptr; // (sin_esperar: el pase va por el camino de siempre)
+	PorFot&  f   = *fp;
 	Lista*   l   = nullptr;
 	{
 		std::lock_guard lk(g_libres_mx);

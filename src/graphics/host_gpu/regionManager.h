@@ -82,6 +82,15 @@ public:
 		m_seq.store(m_seq.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 		std::atomic_thread_fence(std::memory_order_release);
 	}
+	// (sombras-puras) Sin esperar: false si otro lo tiene (o este hilo ya lo tiene).
+	[[nodiscard]] bool try_lock() noexcept {
+		if (m_owner.load(std::memory_order_relaxed) == CurrentThread()) return false;
+		if (m_lock.test_and_set(std::memory_order_acquire)) return false;
+		m_owner.store(CurrentThread(), std::memory_order_relaxed);
+		m_seq.store(m_seq.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		return true;
+	}
 	void unlock() noexcept {
 		if (m_owner.load(std::memory_order_relaxed) != CurrentThread()) {
 			EXIT("region tracking lock released by non-owner\n");

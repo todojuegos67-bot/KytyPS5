@@ -600,7 +600,9 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 bool TextureCache::NatDestinoSombras(uint64_t address, void* out_v) {
 	auto* out = static_cast<::SombrasPurasDestino::Destino*>(out_v);
 	if (out == nullptr || !GuestRange {address, 1}.Valid()) return false;
-	std::scoped_lock lock {m_lock};
+	// (sin esperar nunca: lo llama un hilo del juego dentro de 0xa13e60; ocupado -> la cascada la dibuja el juego)
+	std::unique_lock lock {m_lock, std::try_to_lock};
+	if (!lock.owns_lock()) return false;
 	if (!MayStartAt(address) || !m_image_starts.contains(address)) return false;
 	for (const auto id: FindImagesInRegion(address, 1, false)) {
 		auto* im = m_slot_images.try_get(id);

@@ -359,7 +359,7 @@ bool Poner(Cas& s) {
 	if (s.roto) return false;
 	s.roto = true;
 	if (!IniciarVk()) return false;
-	s.l = RnEnvio::Abrir("sombras-puras");
+	s.l = RnEnvio::Abrir("sombras-puras", true); // (sin esperar nunca a un trozo ocupado: lo dibuja el juego)
 	if (s.l == nullptr) return false;
 	if (!Destino(s)) {
 		g_c[s.c].sin_destino.fetch_add(1, std::memory_order_relaxed);
