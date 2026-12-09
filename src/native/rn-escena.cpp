@@ -10,7 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace RnEscena {
@@ -252,69 +255,12 @@ void OnAbort(uint32_t cap) {
 	e.abierto = false;
 }
 
-void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros) {
-	if (cap >= RenderNativo::MaxCaps) return;
-	Est& e = g_est[cap];
-	if (!e.abierto) return;
-	e.abierto = false;
-	Suma(CAmbitos);
-	Suma(CDJuego, e.draws);
-	e.draws = 0;
-	if (raros != 0) { // (rotos / otro bloque: nada del ambito es sustituible, ni se aprende)
-		Suma(CJBloqueo);
-		Soltar(e);
-		return;
-	}
-	// (12-08e4) FRENO: si la escena lleva 256 ambitos sin sustituir ningun tramo, el hilo del juego graba 1 de cada 8 (los
-	// de =3 VERIFICAR siempre): lo demas lo traduce el emulador como siempre. Log 20261208-232218: 2,25 ms/f grabando listas
-	// que ANTES descartaba. Al primer tramo sustituido (ANTES) vuelve a grabarlos todos.
-	// (12-08e5) Por EXITO REAL: cada 256 ambitos, sustituidos / tramos registrados en esa ventana. Log 20261209-015105:
-	// el freno de 12-08e4 (cero sustituciones) no actuaba con 2 sustituciones y el hilo del juego gastaba 1,56 ms/f para
-	// un 2,4 %. Por debajo del 25 % se graba 1 de cada 8 ambitos (los de VERIFICAR siempre): sigue aprendiendo y midiendo.
-	{
-		static std::atomic<uint64_t> amb {0}, ant_sust {0}, ant_pases {0};
-		const uint64_t               n = amb.fetch_add(1, std::memory_order_relaxed) + 1;
-		if ((n & 255u) == 0) {
-			const uint64_t s  = g_c[CSustituidos].load(std::memory_order_relaxed);
-			const uint64_t pz = g_c[CPases].load(std::memory_order_relaxed);
-			const uint64_t ds = s - ant_sust.exchange(s, std::memory_order_relaxed);
-			const uint64_t dp = pz - ant_pases.exchange(pz, std::memory_order_relaxed);
-			// (los tramos de la ventana se cuentan solo en los ambitos grabados: con el freno puesto son 1 de cada 8)
-			const uint32_t pct = dp != 0 ? static_cast<uint32_t>(100u * ds / dp) : 0u;
-			g_freno_pct.store(pct, std::memory_order_relaxed);
-			// (12-08e6) El aprendizaje (texturas, recetas) sale de los ambitos que se graban: con el freno a 1/8 la tabla se
-			// llenaba 8 veces mas despacio (log 20261209-021746: 0,3 tramos por ambito). Mientras se aprende (trozos de
-			// aprender >= 1 por ambito) se graba todo, hasta 8 ventanas seguidas (~2000 ambitos); si los trozos vuelven a
-			// subir (escena nueva: x1,5 sobre la ventana anterior) se recargan las 8 ventanas.
-			static std::atomic<uint64_t> ant_trozos {0}, ant_tpa {0};
-			const uint64_t t   = g_c[CTrozosAprender].load(std::memory_order_relaxed);
-			const uint64_t dt  = t - ant_trozos.exchange(t, std::memory_order_relaxed);
-			const uint64_t tpa = dt * 100u / 256u; // (trozos por ambito x100)
-			const uint64_t prev = ant_tpa.exchange(tpa, std::memory_order_relaxed);
-			if (prev != 0 && tpa * 2u > prev * 3u) g_freno_aprende.store(8, std::memory_order_relaxed);
-			bool aprende = false;
-			if (tpa >= 100u && g_freno_aprende.load(std::memory_order_relaxed) > 0) {
-				g_freno_aprende.fetch_sub(1, std::memory_order_relaxed);
-				aprende = true;
-			}
-			g_freno_div.store(pct < 25u && !aprende ? 8u : 1u, std::memory_order_relaxed);
-		}
-		const uint32_t div = g_freno_div.load(std::memory_order_relaxed);
-		if (div > 1 && !e.verificar && (n % div) != 0) {
-			Suma(CJFreno);
-			Soltar(e);
-			return;
-		}
-	}
-	const uint64_t t0 = RnEnvio::AhoraNs();
-	CerrarTramo(e, cmd_fin);
-	if (e.hechos.empty()) {
-		Suma(CJVacio);
-		return;
-	}
+namespace {
+// (12-08e10) La grabacion de los tramos de un ambito (antes en OnClose, en el hilo del juego).
+void Procesar(std::vector<Pase*>& hechos) {
 	void*    ex     = g_ex.load(std::memory_order_acquire);
 	uint32_t piezas = 0;
-	for (Pase* p: e.hechos) {
+	for (Pase* p: hechos) {
 		while (p != nullptr) {
 			// (12-08c) El grabador para en un HUECO (un draw que la lista no puede llevar): lo grabado hasta ahi es un tramo,
 			// el draw lo traduce el emulador en su sitio y lo de detras es otro tramo (mismas notas: misma seq, idx_base).
@@ -386,6 +332,112 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros) {
 			p = resto;
 		}
 	}
+}
+
+std::mutex                       g_cola_mx;
+std::condition_variable          g_cola_cv;
+std::deque<std::vector<Pase*>>   g_cola;
+std::once_flag                   g_trab_once;
+void Trabajador() {
+	for (;;) {
+		std::vector<Pase*> lote;
+		{
+			std::unique_lock lk(g_cola_mx);
+			g_cola_cv.wait(lk, [] { return !g_cola.empty(); });
+			lote = std::move(g_cola.front());
+			g_cola.pop_front();
+		}
+		const uint64_t t0 = RnEnvio::AhoraNs();
+		Procesar(lote);
+		Suma(CTrabLotes);
+		Suma(CNsTrabajador, RnEnvio::AhoraNs() - t0);
+	}
+}
+void Encolar(std::vector<Pase*>&& hechos) {
+	std::call_once(g_trab_once, [] { std::thread(Trabajador).detach(); });
+	std::vector<Pase*> tirar;
+	{
+		std::lock_guard lk(g_cola_mx);
+		if (g_cola.size() >= 8) { // (el trabajador va 8 ambitos por detras: lo mas viejo ya no llegaria a tiempo)
+			tirar = std::move(g_cola.front());
+			g_cola.pop_front();
+		}
+		g_cola.push_back(std::move(hechos));
+	}
+	g_cola_cv.notify_one();
+	if (!tirar.empty()) {
+		Suma(CTrabTirados);
+		for (Pase* q: tirar) Liberar(q);
+	}
+}
+} // namespace
+
+void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros) {
+	if (cap >= RenderNativo::MaxCaps) return;
+	Est& e = g_est[cap];
+	if (!e.abierto) return;
+	e.abierto = false;
+	Suma(CAmbitos);
+	Suma(CDJuego, e.draws);
+	e.draws = 0;
+	if (raros != 0) { // (rotos / otro bloque: nada del ambito es sustituible, ni se aprende)
+		Suma(CJBloqueo);
+		Soltar(e);
+		return;
+	}
+	// (12-08e4) FRENO: si la escena lleva 256 ambitos sin sustituir ningun tramo, el hilo del juego graba 1 de cada 8 (los
+	// de =3 VERIFICAR siempre): lo demas lo traduce el emulador como siempre. Log 20261208-232218: 2,25 ms/f grabando listas
+	// que ANTES descartaba. Al primer tramo sustituido (ANTES) vuelve a grabarlos todos.
+	// (12-08e5) Por EXITO REAL: cada 256 ambitos, sustituidos / tramos registrados en esa ventana. Log 20261209-015105:
+	// el freno de 12-08e4 (cero sustituciones) no actuaba con 2 sustituciones y el hilo del juego gastaba 1,56 ms/f para
+	// un 2,4 %. Por debajo del 25 % se graba 1 de cada 8 ambitos (los de VERIFICAR siempre): sigue aprendiendo y midiendo.
+	{
+		static std::atomic<uint64_t> amb {0}, ant_sust {0}, ant_pases {0};
+		const uint64_t               n = amb.fetch_add(1, std::memory_order_relaxed) + 1;
+		if ((n & 255u) == 0) {
+			const uint64_t s  = g_c[CSustituidos].load(std::memory_order_relaxed);
+			const uint64_t pz = g_c[CPases].load(std::memory_order_relaxed);
+			const uint64_t ds = s - ant_sust.exchange(s, std::memory_order_relaxed);
+			const uint64_t dp = pz - ant_pases.exchange(pz, std::memory_order_relaxed);
+			// (los tramos de la ventana se cuentan solo en los ambitos grabados: con el freno puesto son 1 de cada 8)
+			const uint32_t pct = dp != 0 ? static_cast<uint32_t>(100u * ds / dp) : 0u;
+			g_freno_pct.store(pct, std::memory_order_relaxed);
+			// (12-08e6) El aprendizaje (texturas, recetas) sale de los ambitos que se graban: con el freno a 1/8 la tabla se
+			// llenaba 8 veces mas despacio (log 20261209-021746: 0,3 tramos por ambito). Mientras se aprende (trozos de
+			// aprender >= 1 por ambito) se graba todo, hasta 8 ventanas seguidas (~2000 ambitos); si los trozos vuelven a
+			// subir (escena nueva: x1,5 sobre la ventana anterior) se recargan las 8 ventanas.
+			static std::atomic<uint64_t> ant_trozos {0}, ant_tpa {0};
+			const uint64_t t   = g_c[CTrozosAprender].load(std::memory_order_relaxed);
+			const uint64_t dt  = t - ant_trozos.exchange(t, std::memory_order_relaxed);
+			const uint64_t tpa = dt * 100u / 256u; // (trozos por ambito x100)
+			const uint64_t prev = ant_tpa.exchange(tpa, std::memory_order_relaxed);
+			if (prev != 0 && tpa * 2u > prev * 3u) g_freno_aprende.store(8, std::memory_order_relaxed);
+			bool aprende = false;
+			if (tpa >= 100u && g_freno_aprende.load(std::memory_order_relaxed) > 0) {
+				g_freno_aprende.fetch_sub(1, std::memory_order_relaxed);
+				aprende = true;
+			}
+			g_freno_div.store(pct < 25u && !aprende ? 8u : 1u, std::memory_order_relaxed);
+		}
+		const uint32_t div = g_freno_div.load(std::memory_order_relaxed);
+		if (div > 1 && !e.verificar && (n % div) != 0) {
+			Suma(CJFreno);
+			Soltar(e);
+			return;
+		}
+	}
+	const uint64_t t0 = RnEnvio::AhoraNs();
+	CerrarTramo(e, cmd_fin);
+	if (e.hechos.empty()) {
+		Suma(CJVacio);
+		return;
+	}
+	// (12-08e10) La grabacion (traza, descriptores, lista de Vulkan, huecos, registro) va a un HILO TRABAJADOR de la escena:
+	// antes corria aqui, dentro del job del juego que graba el GBuffer (0xa04ed0 -> 0xab6080), y lo alargaba: log
+	// 20261209-031714, hilo del juego 4,35 ms/f y esperas "cull-0xa1f290" de 12-31 ms en [pico-causa] (los otros hilos
+	// esperan a ese job). Si el trabajador llega tarde, el hilo de render ya paso el tramo: se traduce como siempre
+	// (BarrerTramos lo recoge a los 2 fotogramas).
+	Encolar(std::move(e.hechos));
 	e.hechos.clear();
 	Suma(CNsJuego, RnEnvio::AhoraNs() - t0);
 }
@@ -521,6 +573,9 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 				const uint64_t v = g_gd[i].load(std::memory_order_relaxed);
 				dg[i] = v - ant_g[i], ant_g[i] = v;
 			}
+			std::printf("[escena-nativa] 12-08e10 trabajador de la escena: %.3f ms/f grabando (fuera del hilo del juego), lotes %llu, "
+			            "tirados por llegar tarde %llu\n",
+			            static_cast<double>(d[CNsTrabajador]) / fot / 1e6, u(d[CTrabLotes]), u(d[CTrabTirados]));
 			std::printf("[escena-nativa] 12-08e7: datos del SRT releidos en ANTES %llu (fallos %llu, CAMBIADOS desde el cierre del "
 			            "ambito %llu) | recetas verificadas IGUAL %llu, draws sin verificar al emulador (=3) %llu | T# destino/general "
 			            "(hueco sin aprender) %llu | ambitos en el tope de trozos %llu\n",
@@ -563,10 +618,10 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 			            "%llu, publicados T# %llu S# %llu | trozos de aprender traducidos %llu, sin presupuesto %llu | "
 			            "descriptores: desplazamiento %llu, sampler %llu, SRT vacio %llu, shader data vacio %llu, Build %llu | "
 			            "buferes: sin alinear %llu, lectura CPU %llu, > 4 KiB sin registrar %llu, demasiado grande %llu, mismo rango con "
-			            "dos VkBuffer (trozo entero fuera) %llu\n",
+			            "dos VkBuffer (trozo entero fuera) %llu, ninguno cubre el rango entero %llu\n",
 			            u(de[EtTexHit]), u(de[EtTexMal]), u(de[EtSmpHit]), u(de[EtTexPub]), u(de[EtSmpPub]), u(de[EtTrozoHecho]),
 			            u(de[EtTrozoSinPresupuesto]), u(dw[DwMemOff]), u(dw[DwSampler]), u(dw[DwFlat]), u(dw[DwSd]), u(dw[DwBuild]),
-			            u(dw[DwBufAlin]), u(dw[DwBufLee]), u(dw[DwBufSinReg]), u(dw[DwBufGrande]), u(dw[DwBufDup]));
+			            u(dw[DwBufAlin]), u(dw[DwBufLee]), u(dw[DwBufSinReg]), u(dw[DwBufGrande]), u(dw[DwBufDup]), u(dw[DwBufNoCubre]));
 		}
 		std::printf("[escena-nativa] CLAVE inestable (estructura conocida, clave sin receta, contra la ultima clave de esa "
 		            "estructura): casos %llu | V# palabra 0 %llu, 1 %llu, 2 %llu, 3 %llu | T# 0 %llu, 1 %llu, 2 %llu, 3 %llu, 4 %llu, "

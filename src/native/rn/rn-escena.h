@@ -104,6 +104,8 @@ enum Cuenta : uint32_t {
 	// (12-08e9) palabras releidas que CAMBIARON entre el cierre del ambito y ANTES (escritas despues de grabar); T# que
 	// son destino de render o generales (hueco sin aprender); ambitos que llegaron al tope de trozos
 	CAReleeCambio, CJTexDestino, CJTopeTrozos,
+	// (12-08e10) grabacion en el hilo trabajador de la escena: ns, lotes, lotes tirados (cola llena)
+	CNsTrabajador, CTrabLotes, CTrabTirados,
 	CN
 };
 inline std::atomic<uint64_t> g_c[CN] {};
@@ -162,7 +164,9 @@ inline std::atomic<uint64_t> g_et[EtN] {};
 // (12-08e3) "descriptores": desplazamiento de memoria fuera del shader data, sampler sin resolver, SRT aplanado vacio,
 // shader data vacio, Build (pool / disposicion). "buferes": desplazamiento >= 256 tras alinear, lectura de la CPU fallida
 // (copia al anillo), bufer > 4 KiB sin registrar, bufer de mas de maxStorageBufferRange.
-enum DescWhy : uint32_t { DwMemOff, DwSampler, DwFlat, DwSd, DwBuild, DwBufAlin, DwBufLee, DwBufSinReg, DwBufGrande, DwBufDup, DwN };
+enum DescWhy : uint32_t {
+	DwMemOff, DwSampler, DwFlat, DwSd, DwBuild, DwBufAlin, DwBufLee, DwBufSinReg, DwBufGrande, DwBufDup, DwBufNoCubre, DwN
+};
 inline std::atomic<uint64_t> g_amb_sin_sust {0}; // (12-08e4) ambitos cerrados desde el ultimo tramo sustituido
 // (12-08e5) freno por exito real: cada 256 ambitos, % de tramos registrados que ANTES sustituyo; < 25 % -> el hilo del
 // juego graba 1 de cada g_freno_div ambitos (8), si no todos.

@@ -1234,7 +1234,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		return false;
 	}
 	const vk::CommandBuffer cb(vcb);
-	const bool              verif = p.verificar;
+	bool                    verif = p.verificar;
 	if (verif) {
 		dt->huellas.assign(p.draws.size(), {});
 		dt->huella_ok.assign(p.draws.size(), 0);
@@ -1363,7 +1363,18 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		if (r == nullptr || r->clave != clave || r->forma != es->forma || r->n != es->n) RN_ESC_FALTA(RnEscena::CJSinReceta);
 		if (r->mala.load(std::memory_order_relaxed) && !verif) RN_ESC_HUECO(RnEscena::CJMala); // (12-08e6: =3 la vio distinta)
 		// (12-08e7) =3: una receta no va en una lista sustituida hasta que VERIFICAR haya visto un draw suyo IGUAL
-		if (!verif && RnEscena::Modo() == 3 && !r->buena.load(std::memory_order_relaxed)) RN_ESC_HUECO(RnEscena::CJSinVerificar);
+		// (12-08e10) Antes era un hueco (log 20261209-031714: 50028 draws "sin verificar" al emulador, 3 recetas verificadas
+		// por ventana: solo 1 de cada 16 ambitos verificaba). Ahora el TROZO pasa a VERIFICAR en el acto (huellas desde este
+		// draw): no se sustituye, el emulador lo traduce y cada draw se compara; la receta queda verificada al primer IGUAL.
+		if (!verif && RnEscena::Modo() == 3 && !r->buena.load(std::memory_order_relaxed)) {
+			RnEscena::Suma(RnEscena::CJSinVerificar);
+			verif       = true;
+			p.verificar = true;
+			dt->huellas.assign(p.draws.size(), {});
+			dt->huella_ok.assign(p.draws.size(), 0);
+			dt->vdat.assign(p.draws.size(), {});
+			dt->relee_draw.assign(p.draws.size(), {0u, 0u});
+		}
 		// ---- indices / argumentos ----
 		const auto idx_mal = [](RnEscena::IdxWhy w) { RnEscena::g_idx[w].fetch_add(1, std::memory_order_relaxed); };
 		// (12-08e2) El tipo de indice (INDEX_TYPE) es estado del procesador que NO se pone en el ambito GBuffer: la sombra lo
@@ -1562,20 +1573,18 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				if (size == 0) {
 					view = {r->null_buf, 0, 16};
 					pb.buffer_sources.push_back({});
-				} else if (addr == er.buf_src[i].address && size == er.buf_src[i].size && er.buf_view[i].buffer) {
-					view   = er.buf_view[i];
-					ajuste = er.buf_ajuste[i];
-					nota_buf(addr, size, er.buf_view[i].buffer, er.buf_view[i].offset + ajuste,
-				         i < prog.info.buffers.size() && prog.info.buffers[i].formatted);
-					pb.buffer_sources.push_back(er.buf_src[i]);
 				} else {
+					// (12-08e10) sin atajo por el VkBuffer aprendido (er.buf_view): podia ser de antes de una fusion o de la
+					// otra via (malla / cache) que la de hoy; ANTES lo rechazaba ("bufer" 2702 en 031714). Siempre la busqueda
+					// de ahora, como ObtainBuffer.
 					vk::Buffer hb;
 					uint64_t   off = 0;
 					// (12-08e3) como los indices: una lectura de vuelta pendiente no impide usar el VkBuffer (lo lee la GPU;
 					// lo que la CPU escribio lo sube ANTES con ObtainBuffer)
 					bool pend_b = false;
 					const bool texel_b = i < prog.info.buffers.size() && prog.info.buffers[i].formatted;
-					if (size <= r->max_range && buscar_gpu(addr, size, texel_b, hb, off, &pend_b) == 0) {
+					const int  bw      = size <= r->max_range ? buscar_gpu(addr, size, texel_b, hb, off, &pend_b) : 1;
+					if (bw == 0) {
 						const uint64_t al = off - off % r->align;
 						if (off - al >= 256) {
 							RnEscena::g_dw[RnEscena::DwBufAlin].fetch_add(1, std::memory_order_relaxed); RN_ESC_HUECO(RnEscena::CJBuferes);
@@ -1592,7 +1601,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 						view = {vk::Buffer(up.bufer), up.offset, size};
 					} else {
 						if (size > r->max_range) RnEscena::g_dw[RnEscena::DwBufGrande].fetch_add(1, std::memory_order_relaxed);
-						else RnEscena::g_dw[RnEscena::DwBufSinReg].fetch_add(1, std::memory_order_relaxed);
+						else RnEscena::g_dw[bw == 2 ? RnEscena::DwBufNoCubre : RnEscena::DwBufSinReg].fetch_add(1, std::memory_order_relaxed);
 						RN_ESC_HUECO(RnEscena::CJBuferes);
 					}
 					pb.buffer_sources.push_back({addr, size, {}});
