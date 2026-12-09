@@ -2,7 +2,9 @@
 #include "native/rn/rn-pre-dcb.h" // (sombras27)
 #include <atomic>
 #include <cstdint>
-extern std::atomic<uint64_t> g_kyty_pof_tras_alpha; // (sombras26, pm4Handlers.cpp: POLY_OFFSET tras DB_ALPHA_TO_MASK)
+extern std::atomic<uint64_t> g_kyty_pof_tras_alpha;
+extern std::atomic<uint64_t> g_kyty_ras_quien[7][3]; // (sombras29, pm4Handlers.cpp)
+extern std::atomic<uint64_t> g_kyty_ras_envio; // (sombras26, pm4Handlers.cpp: POLY_OFFSET tras DB_ALPHA_TO_MASK)
 // (RENDER-NATIVO F2b, 12-03) KYTY_RN_SOMBRAS=1|2 (APAGADO por defecto; "KYTY_RN_SOMBRAS_AB=1" en una ventana de
 // KYTY_CONVAR_AB lo enciende solo ahi). Las cascadas de sombras del sol GRABADAS EN VULKAN EN EL HILO DEL JUEGO que las
 // graba (el job de 0xa04ed0 de cada "RenderShadowCascade N"), con su propio pool (rn-envio.h), desde la lista nativa
@@ -186,6 +188,7 @@ inline std::atomic<uint64_t> g_pre_usadas[4] {}, g_pre_difiere[4][7] {};
 inline std::atomic<uint32_t> g_her[4][7] {};
 inline std::atomic<uint32_t> g_her_ok[4] {};
 inline std::atomic<uint64_t> g_her_usadas[4] {}, g_her_rech[4] {}, g_her_neutras[4] {}, g_her_reg_mal[4][7] {};
+inline std::atomic<uint64_t> g_her_inst[4] {}, g_her_cambios[4] {}, g_her_cambios_reg[4][7] {}; // (sombras29, opcion A)
 // La base con que se grabo cada lista (por su punto: tramo o fin) y los registros que sus draws toman de ella (bit i: algun
 // draw no trae el registro i). El hilo de render la compara con el contexto real antes de ejecutarla: distinta -> esa
 // instancia la dibuja el emulador (sin fallo, sin bloqueo); igual -> la lista dibuja lo que dibujaria la GPU.

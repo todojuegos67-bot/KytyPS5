@@ -64,6 +64,22 @@
 // (sombras26) registros PA_SU_POLY_OFFSET_* que llegan en un SET_CONTEXT_REG que empieza en DB_ALPHA_TO_MASK (fuera de
 // los namespaces: lo lee dsSombrasNativas.inc). KYTY_POF_TRAS_ALPHA=0: se tiran como antes (solo se cuentan).
 std::atomic<uint64_t> g_kyty_pof_tras_alpha {0};
+// (sombras29, KYTY_RN_SOMBRAS_CULPABLE=1) quien escribio por ultima vez PA_SU_POLY_OFFSET_* (0..5) / PA_SU_SC_MODE_CNTL (6):
+// [0] direccion (palabra del SET_CONTEXT_REG en la DCB, o el bloque de SET_CONTEXT_REG_INDIRECT), [1] tipo (1 directo,
+// 2 indirecto) | envio << 8, [2] valor. Lo imprime dsSombrasNativas.inc en el punto de inicio de cada cascada.
+std::atomic<uint64_t> g_kyty_ras_quien[7][3] {};
+std::atomic<uint64_t> g_kyty_ras_envio {0};
+static thread_local uint64_t t_ras_src = 0, t_ras_kind = 0;
+[[nodiscard]] static bool RasQuienOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_CULPABLE"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
+static void RasQuien(uint32_t i, uint32_t value) {
+	if (!RasQuienOn() || i >= 7) return;
+	g_kyty_ras_quien[i][0].store(t_ras_src, std::memory_order_relaxed);
+	g_kyty_ras_quien[i][1].store(t_ras_kind | g_kyty_ras_envio.load(std::memory_order_relaxed) << 8u, std::memory_order_relaxed);
+	g_kyty_ras_quien[i][2].store(value, std::memory_order_relaxed);
+}
 [[nodiscard]] static bool PofTrasAlphaOn() {
 	static const bool on = [] { const char* v = std::getenv("KYTY_POF_TRAS_ALPHA"); return v == nullptr || v[0] != '0'; }();
 	return on;
@@ -875,6 +891,7 @@ KYTY_HW_CTX_PARSER(HwCtxSetModeControl) {
 	EXIT_NOT_IMPLEMENTED(cmd_offset != Pm4::PA_SU_SC_MODE_CNTL);
 
 	cp.GetCtx().SetModeControl(DecodeModeControl(buffer[0]));
+	RasQuien(6, buffer[0]);
 
 	return 1;
 }
@@ -910,6 +927,8 @@ static void HwCtxSetPolyOffsetRegister(CommandProcessor& cp, uint32_t cmd_offset
 	}
 
 	cp.GetCtx().SetPolyOffset(offset);
+	if (cmd_offset >= Pm4::PA_SU_POLY_OFFSET_DB_FMT_CNTL && cmd_offset <= Pm4::PA_SU_POLY_OFFSET_BACK_OFFSET)
+		RasQuien(cmd_offset - Pm4::PA_SU_POLY_OFFSET_DB_FMT_CNTL, value);
 }
 
 KYTY_HW_CTX_PARSER(HwCtxSetPolyOffsetRegisters) {
@@ -2367,6 +2386,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 		EXIT("indirect CX registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
 	const auto indirect_address = reinterpret_cast<uint64_t>(indirect_buffer);
+	t_ras_src = indirect_address, t_ras_kind = 2; // (sombras29: el bloque)
 	G1State::Block g1_block(0u, cp, indirect_num_dw); // (g1, KYTY_G1_PROBE / KYTY_G1_STATE; native/state-cache.inc)
 	const bool     g1_applies = SyncCommandMemory(indirect_address, uint64_t {indirect_num_dw} * 8u, "IndirectCxRegs");
 	if (g1_block.Synced(indirect_buffer, g1_applies) || !g1_applies) return KYTY_PM4_LEN(cmd_id) - 1u;
@@ -2839,6 +2859,7 @@ KYTY_CP_OP_PARSER(CpOpSetContextReg) {
 	KYTY_PROFILER_FUNCTION();
 
 	auto cmd_offset = NormalizeRegisterOffset(buffer[0]);
+	t_ras_src = reinterpret_cast<uint64_t>(buffer), t_ras_kind = 1; // (sombras29: el paquete)
 
 	if (HwCtxTrySetFakeRegister(cmd_offset, buffer[1])) {
 		return 2;
@@ -3736,6 +3757,7 @@ void GraphicsInitJmpTablesCxIndirect() {
 
 	g_hw_ctx_indirect_func[Pm4::PA_SU_SC_MODE_CNTL] = [](KYTY_HW_CTX_INDIRECT_ARGS) {
 		cp.GetCtx().SetModeControl(DecodeModeControl(value));
+		RasQuien(6, value);
 	};
 
 	g_hw_ctx_indirect_func[Pm4::PA_SU_POLY_OFFSET_DB_FMT_CNTL] = [](KYTY_HW_CTX_INDIRECT_ARGS) {

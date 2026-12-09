@@ -828,6 +828,15 @@ void CommandProcessor::CopyStateFrom(const CommandProcessor& other, bool const_r
 }
 
 void CommandProcessor::ApplyContextStateOperation(ContextStateOperation operation) {
+	{ // (sombras29, KYTY_RN_SOMBRAS_CULPABLE=1) un Clear / Pop cambia el sesgo y el modo de golpe: tipo 3 + operacion
+		static const bool culp = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_CULPABLE"); return v != nullptr && v[0] == '1'; }();
+		if (culp && operation != ContextStateOperation::Push)
+			for (uint32_t i = 0; i < 7; ++i) {
+				g_kyty_ras_quien[i][0].store(static_cast<uint64_t>(operation), std::memory_order_relaxed);
+				g_kyty_ras_quien[i][1].store(3u, std::memory_order_relaxed);
+				g_kyty_ras_quien[i][2].store(0, std::memory_order_relaxed);
+			}
+	}
 	switch (operation) {
 		case ContextStateOperation::Clear: m_ctx.Reset(); break;
 		case ContextStateOperation::Push:

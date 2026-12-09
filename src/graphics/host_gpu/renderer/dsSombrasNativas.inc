@@ -2542,7 +2542,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 				            "heredados (base) %llu/%llu/%llu/%llu/%llu/%llu/%llu | POLY_OFFSET en paquetes de DB_ALPHA_TO_MASK (emulador, todas) %llu | "
 				            "BASE DE LA DCB (=PRE_DCB): listas %llu, distinta de la publicada fmt/clamp/escD/offD/escT/offT/modo %llu/%llu/%llu/%llu/%llu/%llu/%llu; "
 				            "todas: DCB leidas %llu (rotas %llu, %.1f us de media), conocidos %llu/%llu/%llu/%llu/%llu/%llu/%llu | HEREDADO DEL CONTEXTO (=HEREDADO): "
-				            "listas %llu, tramos dejados al emulador por base distinta %llu, controles sin comparar %llu, por registro %llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
+				            "listas %llu, tramos dejados al emulador por base distinta %llu, controles sin comparar %llu, por registro %llu/%llu/%llu/%llu/%llu/%llu/%llu | "
+				            "OPCION A: instancias %llu, con otra base que la anterior %llu (por registro %llu/%llu/%llu/%llu/%llu/%llu/%llu)\n",
 				            c, u(RnSombras::g_ras_cerrar[c][0]), u(RnSombras::g_ras_cerrar[c][1]), u(RnSombras::g_ras_vist[c]), u(RnSombras::g_ras_mal_pend[c]),
 				            u(RnSombras::g_ras_ahora_emu[c]), u(mp[0]), u(mp[1]), u(mp[2]), u(mp[3]), u(mp[4]), u(mp[5]), u(mp[6]), u(mb[0]), u(mb[1]), u(mb[2]),
 				            u(mb[3]), u(mb[4]), u(mb[5]), u(mb[6]), u(g_kyty_pof_tras_alpha), u(RnSombras::g_pre_usadas[c]),
@@ -2554,7 +2555,10 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 				            u(RnPreDcb::g_conocidos[4]), u(RnPreDcb::g_conocidos[5]), u(RnPreDcb::g_conocidos[6]), u(RnSombras::g_her_usadas[c]),
 				            u(RnSombras::g_her_rech[c]), u(RnSombras::g_her_neutras[c]), u(RnSombras::g_her_reg_mal[c][0]), u(RnSombras::g_her_reg_mal[c][1]),
 				            u(RnSombras::g_her_reg_mal[c][2]), u(RnSombras::g_her_reg_mal[c][3]), u(RnSombras::g_her_reg_mal[c][4]), u(RnSombras::g_her_reg_mal[c][5]),
-				            u(RnSombras::g_her_reg_mal[c][6]));
+				            u(RnSombras::g_her_reg_mal[c][6]), u(RnSombras::g_her_inst[c]), u(RnSombras::g_her_cambios[c]),
+				            u(RnSombras::g_her_cambios_reg[c][0]), u(RnSombras::g_her_cambios_reg[c][1]), u(RnSombras::g_her_cambios_reg[c][2]),
+				            u(RnSombras::g_her_cambios_reg[c][3]), u(RnSombras::g_her_cambios_reg[c][4]), u(RnSombras::g_her_cambios_reg[c][5]),
+				            u(RnSombras::g_her_cambios_reg[c][6]));
 			}
 			std::printf("[rn-sombras-clip] cascada %u: draws emulados %llu, sin recorte Z %llu, sin recorte %llu, cambios de sesgo entre draws %llu, listas nativas sin recorte Z (=ZCLIP) %llu, draws con el sesgo activado/quitado por su modo (=SESGO_DRAW) %llu, sin valores heredados %llu, POLY_OFFSET propio parcial mezclado (=POF_DRAW) %llu, T# basura rechazados %llu\n", c,
 			            static_cast<unsigned long long>(RnSombras::g_diag_draws[c].load()), static_cast<unsigned long long>(RnSombras::g_diag_sin_zclip[c].load()),
@@ -2748,7 +2752,45 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 			for (uint32_t i = 0; i < 7; ++i) R.her_ini[c][i] = cur[i];
 			R.her_ini_ok[c] = true;
 		};
-		if (tipo == RnSombras::TInicio) publica();
+		if (tipo == RnSombras::TInicio) {
+			// (sombras29, opcion A) cuantas instancias traen otra base que la anterior, por registro
+			RnSombras::g_her_inst[c].fetch_add(1, std::memory_order_relaxed);
+			if (RnSombras::g_her_ok[c].load(std::memory_order_relaxed) != 0) {
+				bool cambio = false;
+				for (uint32_t i = 0; i < 7; ++i)
+					if (((RnSombras::g_her[c][i].load(std::memory_order_relaxed) ^ cur[i]) & RnSombras::RasMascara(i)) != 0) {
+						RnSombras::g_her_cambios_reg[c][i].fetch_add(1, std::memory_order_relaxed);
+						cambio = true;
+					}
+				if (cambio) RnSombras::g_her_cambios[c].fetch_add(1, std::memory_order_relaxed);
+			}
+			// (sombras29, opcion B, KYTY_RN_SOMBRAS_CULPABLE=1) quien puso cada registro heredado: primeras 4 instancias por
+			// cascada y luego 1 de cada 500, y siempre que la base cambia
+			static const bool culp = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_CULPABLE"); return v != nullptr && v[0] == '1'; }();
+			static uint64_t   vistas[4] {};
+			bool cambia = RnSombras::g_her_ok[c].load(std::memory_order_relaxed) == 0;
+			for (uint32_t i = 0; i < 7 && !cambia; ++i)
+				cambia = ((RnSombras::g_her[c][i].load(std::memory_order_relaxed) ^ cur[i]) & RnSombras::RasMascara(i)) != 0;
+			const uint64_t n = vistas[c]++;
+			static uint32_t por_cambio[4] {};
+			if (culp && (n < 4 || n % 500 == 0 || (cambia && por_cambio[c]++ < 40))) {
+				static const char* nombre[7] {"fmt", "clamp", "escD", "offD", "escT", "offT", "modo"};
+				std::string t;
+				char        b[160];
+				for (uint32_t i = 0; i < 7; ++i) {
+					const uint64_t k = g_kyty_ras_quien[i][1].load(std::memory_order_relaxed);
+					std::snprintf(b, sizeof(b), " | %s %08x <- %s 0x%llx (valor %08llx)", nombre[i], cur[i],
+					              (k & 0xff) == 1 ? "SET_CONTEXT_REG en" : (k & 0xff) == 2 ? "bloque INDIRECT" : (k & 0xff) == 3 ? "R_CONTEXT_STATE (Clear 0 / Pop 2 / PushClear 3) op" : "nadie (defecto/otro camino)",
+					              static_cast<unsigned long long>(g_kyty_ras_quien[i][0].load(std::memory_order_relaxed)),
+					              static_cast<unsigned long long>(g_kyty_ras_quien[i][2].load(std::memory_order_relaxed)));
+					t += b;
+				}
+				std::printf("[rn-sombras-quien] cascada %u instancia %llu%s punto %p%s\n", c, static_cast<unsigned long long>(n),
+				            cambia ? " (BASE CAMBIA)" : "", static_cast<const void*>(packet), t.c_str());
+				std::fflush(stdout);
+			}
+			publica();
+		}
 		if ((tipo == RnSombras::TSustituir || tipo == RnSombras::TFin) && draws != 0) {
 			uint32_t   v[7] {}, usa = 0;
 			bool       primero = false;
