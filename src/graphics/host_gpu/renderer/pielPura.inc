@@ -78,7 +78,8 @@ bool FormatoCarga(uint32_t f) {
 		case 22: case 64: case 74: case 77: case 20: case 21: case 62: case 63: case 72: case 73: case 75: case 76:
 		case 13: case 29: case 71: case 7: case 23: case 65: case 8: case 24: case 66: case 11: case 27: case 69:
 		case 12: case 28: case 70: case 1: case 14: case 56: case 2: case 15: case 57: case 5: case 18: case 60:
-		case 6: case 19: case 61: case 3: case 16: case 58: case 9: case 25: case 67: return true;
+		case 6: case 19: case 61: case 3: case 16: case 58: case 9: case 25: case 67:
+		case 50: return true; // (50 = 10_10_10_2 UNORM: el marco tangente de entrada, b4)
 		default: return false;
 	}
 }
@@ -326,7 +327,9 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 	for (int i = 0; i < 7; ++i)
 		if (v[i].SwizzleEnabled() || v[i].AddTid()) return rech(i);
 	if ((v[5].Base48() | v[5].Stride() | v[6].Base48() | v[6].Stride()) % 4 != 0) return no(P::MAlinea);
-	if (v[2].Base48() % 16 != 0) return no(P::MAlinea);
+	// b2 (huesos): la ISA los lee RAW (BUFFER_LOAD_DWORDX4 idxen, pc 0xd8/0xe0/0xe8, desplazamientos 0/16/32): su
+	// formato y dst_sel no cuentan; solo base, stride (paso por hueso en bytes) y num_records. Se leen como float4.
+	if (v[2].Base48() % 16 != 0 || v[2].Stride() % 16 != 0) return no(P::MAlinea);
 	for (int i: {0, 1, 3, 4})
 		if ((v[i].Base48() % 2) != 0 || (v[i].Stride() % 2) != 0) return no(P::MAlinea);
 

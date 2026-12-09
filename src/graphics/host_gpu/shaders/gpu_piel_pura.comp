@@ -105,6 +105,7 @@ uvec4 decode(uint f, uint ds, uint w0, uint w1, uint w2, uint w3) {
 		case 3u: c.x = f2u(float(w0 & 0xffu)); break;                       // 8 uscaled
 		case 16u: c.xy = uvec2(f2u(float(w0 & 0xffu)), f2u(float((w0 >> 8u) & 0xffu))); break;
 		case 58u: c = uvec4(f2u(float(w0 & 0xffu)), f2u(float((w0 >> 8u) & 0xffu)), f2u(float((w0 >> 16u) & 0xffu)), f2u(float(w0 >> 24u))); break;
+		case 50u: c = uvec4(f2u(float(w0 & 0x3ffu) / 1023.0), f2u(float((w0 >> 10u) & 0x3ffu) / 1023.0), f2u(float((w0 >> 20u) & 0x3ffu) / 1023.0), f2u(float(w0 >> 30u) / 3.0)); break; // 10_10_10_2 unorm
 		case 9u: c.x = f2u(float(w0 & 0xffffu)); break;                     // 16 uscaled
 		case 25u: c.xy = uvec2(f2u(float(w0 & 0xffffu)), f2u(float(w0 >> 16u))); break;
 		case 67u: c = uvec4(f2u(float(w0 & 0xffffu)), f2u(float(w0 >> 16u)), f2u(float(w1 & 0xffffu)), f2u(float(w1 >> 16u))); break;
@@ -119,12 +120,16 @@ DEF_RD(1)
 DEF_RD(3)
 DEF_RD(4)
 
-// Fila r del hueso h: 3 float4 seguidos (paso 0x30) desde el desplazamiento del V# (alineado a 16 en pielPura.inc).
+// Fila r del hueso h: ISA pc 0xd8/0xe0/0xe8 BUFFER_LOAD_DWORDX4 idxen (RAW, sin formato) con desplazamientos 0/16/32:
+// direccion = base + h * stride + 16r; fuera de num_records (h >= z) -> 0. stride y base alineados a 16 (pielPura.inc).
 vec4 hueso(uint h, uint r) {
-	uvec4 vv  = pc.v[2];
-	uint  a   = vv.x + h * 48u + r * 16u;
-	uint  tam = vv.y != 0u ? vv.z * vv.y : vv.z;
-	if (a + 16u > tam + vv.x) return vec4(0.0);
+	uvec4 vv = pc.v[2];
+	if (vv.y != 0u) {
+		if (h >= vv.z) return vec4(0.0);
+		return b2h.d[(vv.x + h * vv.y + r * 16u) >> 4u];
+	}
+	uint a = vv.x + r * 16u;
+	if (a + 16u > vv.z + vv.x) return vec4(0.0);
 	return b2h.d[a >> 4u];
 }
 
