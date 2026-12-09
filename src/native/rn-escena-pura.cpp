@@ -370,6 +370,10 @@ struct CuentaN {
 	std::atomic<uint64_t> pases {0}, entradas {0}, nativos {0}, juego {0}, ns {0}, tramos {0}, tramos_mal {0}, sin_cero {0};
 	// (coste por fases, ns: lectura del pase, anotar entradas, grabar listas, asociar/registrar)
 	std::atomic<uint64_t> f_pase {0}, f_anotar {0}, f_grabar {0}, f_asociar {0};
+	// ("malla" por que: [0] indices, [1] flujo del VS; por MallaNativa::EstadoRango: 0 fuera de bloque, 1 rango mas largo
+	// que el bloque, 2 sin VkBuffer aun, 3 fallido/sin presupuesto, 4 liberado en RAM, 5 listo; [6] ranura sin extern/0 B,
+	// [7] flujo de mas de kMaxFlujoBytes)
+	std::atomic<uint64_t> malla[2][8] {};
 	std::atomic<uint64_t> motivo[MotivosNN] {};
 	std::atomic<uint64_t> verif_n {0}, verif_px {0}, verif_mal[7] {};
 	std::atomic<uint32_t> cb_reg0 {0}, cb_reg1 {0}, cb_val1 {0};
@@ -863,9 +867,10 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 			}
 		}
 		const uint64_t bytes = nrec == 0 ? 4u : (stride == 0 ? uint64_t {nrec} : uint64_t {nrec - 1u} * stride + ext);
-		if (bytes > kMaxFlujoBytes) return m = NMalla, false;
+		if (bytes > kMaxFlujoBytes) return g_n.malla[1][7].fetch_add(1, std::memory_order_relaxed), m = NMalla, false;
 		const MallasPuras::Vista vv = MallasPuras::Buscar(base, bytes);
 		if (!vv) {
+			g_n.malla[1][MallaNativa::EstadoRango(base, bytes)].fetch_add(1, std::memory_order_relaxed);
 			MallasPuras::Pedir(base, bytes);
 			return m = NMalla, false;
 		}
@@ -1034,6 +1039,13 @@ bool Anotar(const int64_t* rc, int32_t pase, const Pase& ps, uint64_t e, Dib& d,
 		uint64_t                 ibytes = 0;
 		const MallasPuras::Vista vi     = MallasPuras::BuscarRanura(cmesh, 0, &ibytes);
 		if (!vi) {
+			{
+				const uint64_t sl = cmesh + MallaNativa::SlotFirst;
+				uint32_t       fl = 0, nb = 0;
+				const uint32_t er = Lee(fl, sl + 0x18) && Lee(nb, sl + 0x20) && (fl & MallaNativa::ExternFlag) != 0 && nb != 0
+				                        ? MallaNativa::EstadoRango(MallaNativa::VsharpBase(sl), nb) : 6u;
+				g_n.malla[0][er].fetch_add(1, std::memory_order_relaxed);
+			}
 			MallasPuras::PedirRanura(cmesh, 0);
 			return m = NMalla, false;
 		}
@@ -1375,6 +1387,7 @@ void InformeN() {
 	for (uint32_t m = 0; m < MotivosNN && at < sizeof(mot); ++m)
 		if (q.motivo[m].load() != 0)
 			at += static_cast<size_t>(std::snprintf(mot + at, sizeof(mot) - at, " %s %.1f", kMotivoN[m], static_cast<double>(q.motivo[m].load()) / L));
+	const auto   MN  = [&q](int a, int c) { return static_cast<unsigned long long>(q.malla[a][c].load()); };
 	const double nat = static_cast<double>(q.nativos.load()) / L, us = static_cast<double>(q.ns.load()) / 1e3 / L;
 	std::printf("[escena-pura] DIBUJO lista 5 (pase 2) pases %llu | draws por pase %.1f: NATIVOS %.1f, al juego %.1f | motivo:%s | us del "
 	            "gancho por pase %.1f (%.2f por nativo) frente al emulador %.1f (nativos x 1.4 us) | tramos %llu, sin tramo (traducidos por "
@@ -1390,7 +1403,9 @@ void InformeN() {
 	            static_cast<double>(q.f_pase.load()) / 1e3 / L, static_cast<double>(q.f_anotar.load()) / 1e3 / L,
 	            static_cast<double>(q.f_grabar.load()) / 1e3 / L, static_cast<double>(q.f_asociar.load()) / 1e3 / L,
 	            q.tramos.load() + q.tramos_mal.load() == 0 ? 0.0
-	                : static_cast<double>(q.f_grabar.load() + q.f_asociar.load()) / 1e3 / static_cast<double>(q.tramos.load() + q.tramos_mal.load()));
+	                : static_cast<double>(q.f_grabar.load() + q.f_asociar.load()) / 1e3 / static_cast<double>(q.tramos.load() + q.tramos_mal.load()),
+	            MN(0, 0), MN(0, 1), MN(0, 2), MN(0, 3), MN(0, 4), MN(0, 5), MN(0, 6), MN(0, 7), MN(1, 0), MN(1, 1), MN(1, 2), MN(1, 3),
+	            MN(1, 4), MN(1, 5), MN(1, 6), MN(1, 7));
 	if (q.motivo[NDestino].load() != 0) {
 		char pa[256];
 		size_t pt = 0;
