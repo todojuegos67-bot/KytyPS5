@@ -107,12 +107,17 @@ bool LeeN(void* out, uint64_t addr, uint64_t n) {
 constexpr uint64_t M48 = 0xffffffffffffull;
 
 // ---- contadores por cascada ----
-enum Motivo : uint32_t { MPiel, MTeselado, MAnimada, MCarga, MBits, MVs, MPs, MMalla, MVert, MInst, MIndice, MRas, MOtro, MotivosN };
-constexpr const char* kMotivo[MotivosN] = {"piel", "teselado", "animada", "carga", "tabla", "VS", "PS", "sin_malla",
+enum Motivo : uint32_t { MPiel, MTeselado, MAnimada, MCarga, MBits, MSinInst, MVs, MPs, MMalla, MVert, MInst, MIndice, MRas, MOtro, MotivosN };
+constexpr const char* kMotivo[MotivosN] = {"piel", "teselado", "animada", "carga", "tabla", "sin_instancia", "VS", "PS", "sin_malla",
                                            "vertices", "instancia", "indices", "rasterizado", "otro"};
 struct Cuenta {
 	std::atomic<uint64_t> llamadas {0}, entradas {0}, nativos {0}, juego {0}, grab_ns {0}, listas {0}, sin_lista {0},
 	    anclas {0}, anclas_mal {0}, sin_destino {0};
+	// desglose del tiempo del gancho entero (grab_ns): clasificar (Anotar), emision del juego de las listas 0/1/3
+	// (0xab57d0 original), grabado Vulkan, devolver al juego; el resto es el resto de 0xa13e60 (vista, clear, otras listas)
+	std::atomic<uint64_t> anot_ns {0}, lista_ns {0}, vk_ns {0}, devolver_ns {0};
+	std::atomic<uint64_t> anim_vieja {0}, anim_vieja_nat {0}; // vertices por fotograma NO reescritos este fotograma ni el anterior
+	std::atomic<uint64_t> bit_extra[10] {}; // (motivo tabla: bits de mat+0x3f4 fuera de 0x203)
 	std::atomic<uint64_t> motivo[MotivosN] {};
 	std::atomic<float>    slope {0}, cte {0};
 };
@@ -425,10 +430,26 @@ bool Anotar(Cas& s, uint64_t e) {
 	const uint64_t sub = subs + static_cast<uint64_t>(sub_i) * 0x48;
 	uint64_t       anim = 0, part = 0, cmesh = 0;
 	if (sub_i < 0 || !Lee(anim, sub + 0x38) || !Lee(part, sub + 0x20) || !Lee(cmesh, part + 0x70) || cmesh == 0) return mal(MOtro);
+	// [Ghidra 0x9f80a0 / 0x9f8010] anim+0x1c / +0x20 = fotograma (rc[2]+0x78) de la ultima escritura de cada copia de los
+	// vertices por fotograma (escritas por 0x9f8380 con DMA desde la CPU, o por el compute 0x9f8930, cola 0xabe1fc). El
+	// juego usa la copia mas reciente aunque sea vieja: k = (+0x1c < +0x20), tabla en *(sub+0x30) + k*0x60 (+0x58); el
+	// bit 2 de k solo cuando la mas reciente es de ESTE fotograma. Solo es "animada" si se reescribio este fotograma o el
+	// anterior; si no, sus vertices estan quietos y se busca esa misma copia (si no es malla nativa: sin_malla).
+	uint64_t vtab = cmesh + 0x238;
+	bool     vieja = false;
 	if (anim != 0) {
-		uint32_t st[2] {};
+		uint32_t st[2] {}, fot = 0;
 		if (!LeeN(st, anim + 0x1c, 8)) return mal(MOtro);
-		if ((st[0] < st[1] ? st[1] : st[0]) != 0) return mal(MAnimada); // (0x9f80a0: vertices por fotograma)
+		const uint32_t ult = st[0] < st[1] ? st[1] : st[0];
+		if (ult != 0) {
+			if (!Lee(fot, static_cast<uint64_t>(s.rc[2]) + 0x78)) return mal(MOtro);
+			if (ult + 1u >= fot) return mal(MAnimada); // (reescrita este fotograma o el anterior: el juego)
+			uint64_t copias = 0;
+			if (!Lee(copias, sub + 0x30) || copias == 0) return mal(MOtro);
+			vtab  = copias + (st[0] < st[1] ? 0x60u : 0u);
+			vieja = true;
+			k.anim_vieja.fetch_add(1, std::memory_order_relaxed);
+		}
 	}
 	uint8_t est6c = 0;
 	int32_t est68 = 0;
@@ -436,7 +457,15 @@ bool Anotar(Cas& s, uint64_t e) {
 	// (sin llamar a codigo del juego: 0x8b13f0 podria esperar / correr otros jobs; si no se sabe ya cargado, al juego)
 	if (est6c != 0x0b && est68 == 0) return mal(MCarga);
 	uint32_t bits = 0;
-	if (!Lee(bits, mat + 0x3f4) || (bits & 0x3ffu) != 0x203u || ins == 0) return mal(MBits); // (lista[0] vert, [1] camara, [2] instancia)
+	// [Ghidra 0xab57d0] tabla de usuario = rc[0x16 + bit] por cada bit de mat+0x3f4; 0x203 = vertices, camara, instancia
+	// (rc[0x1f], que solo 0xa2c160 pone si item[5] != 0: sin instancia el juego usaria la del draw anterior).
+	if (!Lee(bits, mat + 0x3f4)) return mal(MOtro);
+	if ((bits & 0x3ffu) != 0x203u) {
+		for (uint32_t b = 0; b < 10; ++b)
+			if ((((bits ^ 0x203u) >> b) & 1u) != 0) k.bit_extra[b].fetch_add(1, std::memory_order_relaxed);
+		return mal(MBits);
+	}
+	if (ins == 0) return mal(MSinInst);
 	const uint64_t prog = mat + 0x78 + static_cast<uint64_t>(static_cast<uint32_t>(s.rc[0x27])) * 0x38;
 	uint64_t       vs = 0, ps = 0;
 	if (!Lee(vs, prog) || !Lee(ps, prog + 0x20)) return mal(MOtro);
@@ -445,7 +474,7 @@ bool Anotar(Cas& s, uint64_t e) {
 	if (ClaseDe(ps, true) != CPsNulo) return mal(MPs);
 	uint64_t vt = 0;
 	uint32_t v[4] {};
-	if (!Lee(vt, cmesh + 0x238 + 0x58) || !LeeN(v, (vt & M48) + 0x10, sizeof(v))) return mal(MVert);
+	if (!Lee(vt, vtab + 0x58) || !LeeN(v, (vt & M48) + 0x10, sizeof(v))) return mal(MVert);
 	const uint64_t vbase   = v[0] | (uint64_t {v[1] & 0xffffu} << 32u);
 	const uint32_t vstride = (v[1] >> 16u) & 0x3fffu;
 	if (vstride != 12 || ((v[3] >> 12u) & 0x7fu) != 74u || (v[3] & 0x1ffu) != (4u | 5u << 3u | 6u << 6u) || v[2] == 0) return mal(MVert);
@@ -483,6 +512,7 @@ bool Anotar(Cas& s, uint64_t e) {
 	if (d.vb == VK_NULL_HANDLE || d.ib == VK_NULL_HANDLE) return mal(MMalla);
 	d.vo = vv.offset, d.io = vi.offset;
 	s.dib.push_back(d);
+	if (vieja) k.anim_vieja_nat.fetch_add(1, std::memory_order_relaxed);
 	// lo que 0xab57d0 hace con el objeto de una entrada que dibuja (sin carga: decidido arriba)
 	*reinterpret_cast<volatile uint8_t*>(obj + 0x6d) = 1;
 	*reinterpret_cast<volatile uint8_t*>(obj + 0xa3) &= 0xfdu;
@@ -594,7 +624,7 @@ void Informe() {
 	for (int i = 0; i < 4; i++) {
 		const Cuenta&  q = g_c[i];
 		const double   L = q.llamadas.load() == 0 ? 1.0 : static_cast<double>(q.llamadas.load());
-		char           mot[512];
+		char           mot[640];
 		size_t         at = 0;
 		for (uint32_t m = 0; m < MotivosN && at < sizeof(mot); ++m)
 			at += static_cast<size_t>(std::snprintf(mot + at, sizeof(mot) - at, " %s %.1f", kMotivo[m], static_cast<double>(q.motivo[m].load()) / L));
@@ -607,6 +637,17 @@ void Informe() {
 		            static_cast<unsigned long long>(q.anclas.load()), static_cast<unsigned long long>(q.anclas_mal.load()),
 		            static_cast<unsigned long long>(q.sin_destino.load()), static_cast<unsigned long long>(q.sin_lista.load()),
 		            static_cast<double>(q.slope.load()), static_cast<double>(q.cte.load()), mot);
+		const double ms = 1e6 * L, tot = static_cast<double>(q.grab_ns.load()) / ms;
+		const double an = static_cast<double>(q.anot_ns.load()) / ms, li = static_cast<double>(q.lista_ns.load()) / ms;
+		const double vk = static_cast<double>(q.vk_ns.load()) / ms, de = static_cast<double>(q.devolver_ns.load()) / ms;
+		std::printf("[sombras-puras] cascada %d desglose ms por pase: total %.3f = clasificar (gancho) %.3f + emision del juego listas "
+		            "0/1/3 %.3f + grabado Vulkan (gancho) %.3f + devolver al juego %.3f + resto de 0xa13e60 (juego) %.3f | coste del "
+		            "gancho %.3f | animadas viejas (no reescritas en 2 fotogramas) %.1f por pase, nativas %.1f | tabla, bits de "
+		            "mat+0x3f4 distintos de 0x203: b0 %.1f b1 %.1f b2 %.1f b3 %.1f b4 %.1f b5 %.1f b6 %.1f b7 %.1f b8 %.1f b9 %.1f\n",
+		            i, tot, an, li, vk, de, tot - an - li - vk - de, an + vk, static_cast<double>(q.anim_vieja.load()) / L,
+		            static_cast<double>(q.anim_vieja_nat.load()) / L, q.bit_extra[0].load() / L, q.bit_extra[1].load() / L,
+		            q.bit_extra[2].load() / L, q.bit_extra[3].load() / L, q.bit_extra[4].load() / L, q.bit_extra[5].load() / L,
+		            q.bit_extra[6].load() / L, q.bit_extra[7].load() / L, q.bit_extra[8].load() / L, q.bit_extra[9].load() / L);
 	}
 	std::fflush(stdout);
 }
@@ -645,20 +686,28 @@ KYTY_SYSV_ABI uint64_t GanchoLista(uint64_t renderer, uint64_t cont, int64_t* rc
 	std::vector<uint8_t> resto;
 	auto&                grab = s.grabadas[lista == 3 ? 1 : 0];
 	uint64_t             nat  = 0;
+	const uint64_t       ta   = RnEnvio::AhoraNs();
 	for (uint64_t p = b; p < e; p += 0x20) {
 		auto&        dst = Anotar(s, p) ? (++nat, grab) : resto;
 		const size_t at  = dst.size();
 		dst.resize(at + 0x20);
 		std::memcpy(dst.data() + at, reinterpret_cast<const void*>(p), 0x20);
 	}
+	const uint64_t tb = RnEnvio::AhoraNs();
+	k.anot_ns.fetch_add(tb - ta, std::memory_order_relaxed);
 	k.nativos.fetch_add(nat, std::memory_order_relaxed);
 	k.juego.fetch_add(n - nat, std::memory_order_relaxed);
-	if (g_doble || nat == 0) return g_original_lista(renderer, cont, rc, lista, cascada);
+	if (g_doble || nat == 0) {
+		const uint64_t r = g_original_lista(renderer, cont, rc, lista, cascada);
+		k.lista_ns.fetch_add(RnEnvio::AhoraNs() - tb, std::memory_order_relaxed);
+		return r;
+	}
 	if (resto.empty()) return n; // (todas anotadas: el juego no emite nada de esta lista)
 	// Lo no cubierto lo emite el juego EN SU SITIO: la lista del contenedor apunta un momento a las que quedan (en orden).
 	be[0] = reinterpret_cast<uint64_t>(resto.data());
 	be[1] = be[0] + resto.size();
 	(void)g_original_lista(renderer, cont, rc, lista, cascada);
+	k.lista_ns.fetch_add(RnEnvio::AhoraNs() - tb, std::memory_order_relaxed);
 	be[0] = b, be[1] = e;
 	return n;
 }
@@ -711,7 +760,9 @@ KYTY_SYSV_ABI void Gancho(int64_t* rc) {
 	g_original(rc);
 	t_cas = s.prev;
 	if (!s.dib.empty() && !g_doble) {
+		const uint64_t  tv = RnEnvio::AhoraNs();
 		RnEnvio::Lista* l  = GrabarLista(s); // (Vulkan solo aqui, de un tiron)
+		k.vk_ns.fetch_add(RnEnvio::AhoraNs() - tv, std::memory_order_relaxed);
 		bool            ok = false;
 		if (l != nullptr) {
 			k.listas.fetch_add(1, std::memory_order_relaxed);
@@ -727,7 +778,9 @@ KYTY_SYSV_ABI void Gancho(int64_t* rc) {
 			k.anclas.fetch_add(1, std::memory_order_relaxed);
 		} else {
 			k.anclas_mal.fetch_add(1, std::memory_order_relaxed);
+			const uint64_t td = RnEnvio::AhoraNs();
 			DevolverAlJuego(s, rc, c);
+			k.devolver_ns.fetch_add(RnEnvio::AhoraNs() - td, std::memory_order_relaxed);
 		}
 	}
 	SoltarTodas(s); // (lo fijado que no paso a una lista)
