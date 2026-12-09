@@ -7,6 +7,7 @@
 
 #include "native/rn/render-nativo.h"
 #include "native/rn/rn-envio.h"
+#include "native/rn/rn-escritas-gpu.h" // (sombras24)
 #include "local/malla-nativa.h"
 #include "local/sombras-ab-real.h" // (12-08f: ahorro real CON/SIN)
 #include "local/port-live.h"       // (sombras-ajustes: texturas / filtrado del emulador, vigilados)
@@ -21,6 +22,8 @@
 #include <cstring>
 #include <vector>
 #include <condition_variable>
+#include <memory>
+#include <type_traits>
 #include <mutex>
 #include <thread>
 
@@ -1001,6 +1004,9 @@ struct Entrada {
 	uint32_t              neg = 0; // (sombras16, crudo 2 de 32 bits: algun indice con el bit 31, v5 negativo en el VS)
 	uint32_t              lo = 0, hi = 0; // (sombras17, crudo 2: el menor y el mayor indice; lo > hi sin indices)
 	std::atomic<uint8_t>  seg {0xff};     // (sombras18) segmento del bufer donde esta su sitio (0xff: sin sitio)
+	// (sombras24) sus bytes se copiaron de la GPU (region escrita por la GPU); gpu_va/gpu_bytes/gpu_dst ahora siempre (tambien
+	// las copiadas de la CPU): con ellos se recopia GPU->GPU si la GPU la reescribe en su sitio (RnEscritasGpu)
+	uint8_t               de_gpu = 0;
 	uint64_t              sitio = 0, tam = 0; // (sombras18) su sitio entero en el bufer (indices + vertices + UV / crudo)
 	std::atomic<uint32_t> uso {0};        // (sombras18) ultimo fotograma (bits bajos) en que Buscar la devolvio
 	std::atomic<uint32_t> mud {0};        // (sombras18) 1: mudandose (copia GPU->GPU de su sitio a mud_dst en vuelo)
@@ -1179,7 +1185,7 @@ inline void Hilo() {
 					e.neg = k.crudo == 2u && k.index32 != 0 ? 1u : 0u;
 					e.lo = 1, e.hi = 0;
 					e.io = e.vo = a, e.uvo = 0, e.voff = 0;
-					e.gpu_va = k.vbase, e.gpu_bytes = n, e.gpu_dst = a;
+					e.gpu_va = k.vbase, e.gpu_bytes = n, e.gpu_dst = a, e.de_gpu = 1;
 					e.estado.store(4, std::memory_order_release);
 					{
 						std::lock_guard lk(RnSombras::g_mg_mx);
@@ -1227,6 +1233,7 @@ inline void Hilo() {
 			}
 			g_usado += n;
 			e.io = e.vo = a, e.uvo = 0, e.voff = 0;
+			e.gpu_va = k.vbase, e.gpu_bytes = n, e.gpu_dst = a, e.de_gpu = 0; // (sombras24: recopiable si la GPU la reescribe)
 			g_vs2_bytes.fetch_add(n, std::memory_order_relaxed);
 			g_listas.fetch_add(1, std::memory_order_relaxed);
 			if (e.intentos != 0) g_recuperadas.fetch_add(1, std::memory_order_relaxed);
@@ -1333,8 +1340,9 @@ inline void Hilo() {
 		}
 		g_usado += r_u + uvb;
 		e.io = a_i, e.vo = a_v, e.uvo = a_u, e.voff = -static_cast<int32_t>(lo);
+		e.gpu_va = k.vbase + uint64_t {lo} * 12u, e.gpu_bytes = vb, e.gpu_dst = a_v; // (sombras24: tambien las de la CPU)
+		e.de_gpu = por_gpu ? 1u : 0u;
 		if (por_gpu) { // (los vertices los copia el hilo de render GPU->GPU en a_v; estado 4 hasta que acabe)
-			e.gpu_va = k.vbase + uint64_t {lo} * 12u, e.gpu_bytes = vb, e.gpu_dst = a_v;
 			e.estado.store(4, std::memory_order_release);
 			{
 				std::lock_guard lk(RnSombras::g_mg_mx);
@@ -1397,7 +1405,7 @@ inline bool VaciarSiSePuede() {
 		e.estado.store(0, std::memory_order_relaxed);
 		e.k = {};
 		e.io = e.vo = e.uvo = 0, e.voff = 0, e.motivo = 0, e.intentos = 0, e.neg = 0, e.lo = e.hi = 0, e.seg = 0xff;
-		e.sitio = e.tam = 0, e.mud_dst = 0, e.mud_seg = 0xff;
+		e.sitio = e.tam = 0, e.mud_dst = 0, e.mud_seg = 0xff, e.de_gpu = 0;
 		e.mud.store(0, std::memory_order_relaxed);
 		e.gen.fetch_add(2, std::memory_order_relaxed);
 		e.gpu_va = e.gpu_bytes = e.gpu_dst = 0;
@@ -1689,17 +1697,40 @@ template <typename Dr>
 // de mallas (visible por la CPU) y se saca el que cubre el centro del pixel con la mayor profundidad (op GEQUAL: el que
 // gana), con todo lo necesario para Ghidra.
 template <typename E, typename En, typename Dy>
+void CulpableNucleo(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& d, uint64_t obj);
+// (sombras24, log 20261209-013642-527: picos de 149-483 ms justo en las lineas [rn-sombras-culpable] -lineas 5024 / 5055,
+// 5228 / 5246, 7650 / 7654, 13691 / 13695-) La proyeccion en la CPU (hasta 200 K triangulos leyendo el bufer de mallas,
+// memoria de escritura combinada: lentisima de leer) iba en el hilo del juego. Ahora: copia de lo necesario (draws, enlaces,
+// camara, estado) y un hilo aparte; el hilo del juego solo copia (microsegundos).
+template <typename E, typename En, typename Dy>
 void Culpable(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& d) {
 	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_CULPABLE"); return v != nullptr && v[0] == '1'; }();
 	if (!on || c >= 4 || Mallas::g_cpu == nullptr) return;
-	// (12-07h, log 20261207-070348-399: con =1 el juego bajaba a ~5 fps: proyectar todo en el hilo del juego) Como mucho una
-	// vez cada 30 s por cascada y con tope de 200 K triangulos.
 	static std::atomic<uint64_t> prox[4] {};
+	static std::atomic<bool>     ocupado {false};
 	const uint64_t ahora = RnEnvio::AhoraNs();
 	uint64_t       pr    = prox[c].load(std::memory_order_relaxed);
-	if (ahora < pr || !prox[c].compare_exchange_strong(pr, ahora + 30000000000ull)) return;
+	if (ahora < pr || ocupado.load(std::memory_order_relaxed) || !prox[c].compare_exchange_strong(pr, ahora + 30000000000ull)) return;
 	const uint64_t obj = g_px_mal[c].exchange(0, std::memory_order_acq_rel);
-	if (obj == 0) return;
+	if (obj == 0 || ocupado.exchange(true)) return;
+	struct Copia {
+		std::remove_cv_t<std::remove_reference_t<decltype(e.dibujos)>> dibujos;
+		std::vector<En>                                               enl;
+		alignas(16) uint8_t                                           cam[0x720];
+		Dy                                                            d;
+	};
+	auto x = std::make_shared<Copia>();
+	x->dibujos = e.dibujos;
+	x->enl.assign(enl, enl + e.dibujos.size());
+	std::memcpy(x->cam, cam, sizeof(x->cam));
+	x->d = d;
+	std::thread([x, c, obj] {
+		CulpableNucleo(c, *x, x->cam, x->enl.data(), x->d, obj);
+		ocupado.store(false, std::memory_order_release);
+	}).detach();
+}
+template <typename E, typename En, typename Dy>
+void CulpableNucleo(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& d, uint64_t obj) {
 	const float px = float(obj & 0xffffu) + 0.5f, py = float((obj >> 16u) & 0xffffu) + 0.5f;
 	float       A  = 0;
 	{
@@ -1857,7 +1888,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			            "%llu, en cola %zu | no se pueden por motivo: tamano %llu, vertices a cero/basura %llu, UV %llu, lectura %llu, "
 			            "indices fuera del V# %llu, sin sitio %llu | REINTENTOS %llu, recuperadas %llu | motivo vertices: cero+GPU %llu, "
 			            "cero+limpia(streaming) %llu, basura+GPU %llu, basura+limpia(formato) %llu | lectura de vuelta de la GPU (=MALLAS_GPU, copia GPU->GPU) "
-			            "pedidas %llu copiadas %llu sin bufer en la cache %llu, recopiadas por fotograma (=2) %llu, mallas dinamicas %llu | ALIAS (draws dinamicos servidos con su V# de este fotograma) %llu, choques %llu\n",
+			            "pedidas %llu copiadas %llu sin bufer en la cache %llu, recopiadas por fotograma (=2) %llu, mallas dinamicas %llu, recopias por escritura de la GPU en su sitio (sombras24) %llu (escrituras apuntadas %llu) | ALIAS (draws dinamicos servidos con su V# de este fotograma) %llu, choques %llu\n",
 			            static_cast<unsigned long long>(Mallas::g_listas.load()), static_cast<unsigned long long>(Mallas::g_fallos.load()),
 			            double(Mallas::g_bytes.load()) / 1e6, static_cast<unsigned long long>(Mallas::Bytes >> 20u),
 			            static_cast<unsigned long long>(Mallas::g_lleno.load()), cola,
@@ -1868,7 +1899,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			            static_cast<unsigned long long>(Mallas::g_m1[0].load()), static_cast<unsigned long long>(Mallas::g_m1[1].load()),
 			            static_cast<unsigned long long>(Mallas::g_m1[2].load()), static_cast<unsigned long long>(Mallas::g_m1[3].load()),
 			            static_cast<unsigned long long>(RnSombras::g_mg_pedidas.load()), static_cast<unsigned long long>(RnSombras::g_mg_copiadas.load()),
-			            static_cast<unsigned long long>(RnSombras::g_mg_sin_bufer.load()), static_cast<unsigned long long>(RnSombras::g_rf_copias.load()), static_cast<unsigned long long>(RnSombras::g_rf_dinamicas.load()),
+			            static_cast<unsigned long long>(RnSombras::g_mg_sin_bufer.load()), static_cast<unsigned long long>(RnSombras::g_rf_copias.load()), static_cast<unsigned long long>(RnSombras::g_rf_dinamicas.load()), static_cast<unsigned long long>(RnSombras::g_rf_reescritas.load()), static_cast<unsigned long long>(RnEscritasGpu::g_notas.load()),
 			            static_cast<unsigned long long>(RnSombras::g_alias_usadas.load()), static_cast<unsigned long long>(RnSombras::g_alias_choque.load()));
 			std::printf("[rn-sombras-formato] draws de sombra con posicion que NO es 32_32_32 Float xyz (los hace el emulador, cortan la lista): %llu\n",
 			            static_cast<unsigned long long>(g_pos_formato_mal.load(std::memory_order_relaxed)));
@@ -2211,7 +2242,10 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			} else if (v.vbase.exchange(dr.vbase, std::memory_order_relaxed) != dr.vbase && v.dinamica.exchange(1, std::memory_order_relaxed) == 0) {
 				g_rf_dinamicas.fetch_add(1, std::memory_order_relaxed);
 			}
-			if (por_alias || v.dinamica.load(std::memory_order_relaxed) != 0) refresco.push_back({ie, va, m->gpu_bytes, m->gpu_dst}), empujado = true;
+			// (sombras24) o la GPU la escribio hace poco EN SU SITIO (mismo V#: skinning/animacion): recopia en el punto
+			const bool reescrita = RnEscritasGpu::Reciente(va, m->gpu_bytes);
+			if (reescrita) g_rf_reescritas.fetch_add(1, std::memory_order_relaxed);
+			if (por_alias || reescrita || v.dinamica.load(std::memory_order_relaxed) != 0) refresco.push_back({ie, va, m->gpu_bytes, m->gpu_dst}), empujado = true;
 			if (por_alias) g_alias_usadas.fetch_add(1, std::memory_order_relaxed);
 		}
 		en.vb = en.ib = Mallas::g_buf;
@@ -2383,7 +2417,8 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 					break;
 				}
 				const uint64_t mf_vo = mf->vo;
-				const MallaGpu mf_rf {static_cast<uint32_t>(mf - Mallas::g_e), mf->gpu_va, mf->gpu_bytes, mf->gpu_dst};
+				MallaGpu mf_rf {static_cast<uint32_t>(mf - Mallas::g_e), mf->gpu_va, mf->gpu_bytes, mf->gpu_dst};
+				if (mf->de_gpu == 0 && !RnEscritasGpu::Reciente(mf_rf.va, mf_rf.bytes)) mf_rf.bytes = 0; // (sombras24: de la CPU y quieta: sin recopia)
 				if (!Mallas::Sigue(mf, mf_gen)) { // (sombras18)
 					falta = true;
 					break;
@@ -2399,8 +2434,9 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 				vd.ubo[rec + 0] = static_cast<uint32_t>(mf_vo - uint64_t {lo_rec} * RnVs2::FlujoStride(vd, f));
 			}
 			const uint64_t mi_vo = mi != nullptr ? mi->vo : 0u;
-			const MallaGpu mi_rf = mi != nullptr ? MallaGpu {static_cast<uint32_t>(mi - Mallas::g_e), mi->gpu_va, mi->gpu_bytes, mi->gpu_dst}
-			                                     : MallaGpu {0, 0, 0, 0};
+			MallaGpu mi_rf = mi != nullptr ? MallaGpu {static_cast<uint32_t>(mi - Mallas::g_e), mi->gpu_va, mi->gpu_bytes, mi->gpu_dst}
+			                               : MallaGpu {0, 0, 0, 0};
+			if (mi != nullptr && mi->de_gpu == 0 && !RnEscritasGpu::Reciente(mi_rf.va, mi_rf.bytes)) mi_rf.bytes = 0; // (sombras24)
 			if (!falta && !Mallas::Sigue(mi, mi_gen)) falta = true; // (sombras18: el IB re-preparado mientras se leia)
 			if (!falta && mi_rf.bytes != 0) { // (sombras19: indices copiados de la GPU: recopia en el punto)
 				if (!MallasGpuRefresco()) falta = true;
@@ -2944,7 +2980,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		const uint32_t* ul  = e.dibujos[k1 - 1u].paquete;
 		const uint32_t* fin = tramos ? ul + (((ul[0] >> 16u) & 0x3fffu) + 2u) : cmd_fin;
 		const auto      dw  = static_cast<uint32_t>(fin - ini);
-		if (!Registrar(ini, c, TSustituir, hechos, tex_run, hechos_vs2, e.ep)) {
+		if (!Registrar(ini, c, TSustituir, hechos, tex_run, hechos_vs2, e.ep, e.cam, static_cast<uint8_t*>(cam.cpu))) {
 			if (nr == 0) return descartar(CSinLista);
 			RnEnvio::Descartar(lr);
 			Suma(c, CDescartadas);
@@ -2960,7 +2996,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		Suma(c, CVs2Sus, hechos_vs2);
 		Suma(c, CTramos);
 	} else {
-		if (!Registrar(cmd_fin, c, TFin, hechos, tex_run, hechos_vs2, e.ep)) return descartar(CSinLista);
+		if (!Registrar(cmd_fin, c, TFin, hechos, tex_run, hechos_vs2, e.ep, e.cam, static_cast<uint8_t*>(cam.cpu))) return descartar(CSinLista);
 		// (12-08c: tope de control; sombras16: las de control del VS2 con la cascada ya validada no cuentan)
 		if (Modo() == 2 && !VerificarOn() && !e.vs2_control && !e.ctl_esp && !e.ev_control && !e.ctl_bloq) g_verif_listas[c].fetch_add(1, std::memory_order_relaxed);
 		if (MallasGpuRefresco() || !rf_run.empty()) RfGuardar(cmd_fin, std::move(rf_run));

@@ -1967,6 +1967,7 @@ struct RnsState {
 	vk::PipelineLayout      vs2_layout = nullptr;
 	uint64_t tex_ok = 0, tex_mal = 0, tex_cambiada = 0, tex_transit = 0;
 	uint64_t destino_otro[4] {}; // (sombras19) tramos rechazados: el destino del juego no era la capa aprendida
+	uint64_t cam_mirada[4] {}, cam_cambiada[4] {}; // (sombras24) camara releida al ejecutar / distinta de la de cerrar (corregida)
 	// (12-03) muestra del pixel central (A nativa, B emulada) de la ultima comparacion y racha de comparaciones malas
 	float    muestra_a[4] {}, muestra_b[4] {};
 	uint32_t mal_run[4] {};
@@ -2489,7 +2490,7 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            "cerrar %.3f ms de media; el ambito del juego abierto %.3f ms de media; abandonadas por el tope %llu; por partes en ms/instancia: antes de los draws %.3f, mallas %.3f, comandos %.3f)%s, pixel "
 		            "central ultima comparacion A %g B %g, draws nativos %llu, omitidos %llu | VERIFICAR comparadas %llu: iguales %.3f %%, nativo mas cerca "
 		            "(ERROR) %llu px, emulado mas cerca (cobertura que falta) %llu px, error max %g | validada %s | "
-		            "SUSTITUIDAS %llu (tramos asociados %llu, rechazadas aqui %llu -por destino distinto de la capa aprendida %llu-%s%s) | descartadas %llu: sin_malla %llu "
+		            "SUSTITUIDAS %llu (tramos asociados %llu, rechazadas aqui %llu -por destino distinto de la capa aprendida %llu-%s%s) | camara al ejecutar (sombras24): distinta de la de cerrar %llu de %llu (corregida) | descartadas %llu: sin_malla %llu "
 		            "sin_estado_dinamico %llu sin_vulkan %llu sin_camara %llu sin_lista %llu | mallas subidas al anillo %llu "
 		            "(%.1f MB) | F2c draws con PS que descarta %llu, omitidos sin textura %llu, sin UV legible %llu, mallas con vertices a cero o invalidos %llu, cerradas en otro hilo %llu, cambios de rasterizado por draw %llu; texturas "
 		            "resueltas %llu, no resolubles %llu, cambiadas al ejecutar %llu, pasadas a lectura %llu\n",
@@ -2509,7 +2510,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 		            static_cast<unsigned long long>(R.sustituidas[c]), v(RnSombras::CTramos),
 		            static_cast<unsigned long long>(R.rech[c]), static_cast<unsigned long long>(R.destino_otro[c]),
 		            R.why[c] != nullptr ? ", ultimo motivo: " : "",
-		            R.why[c] != nullptr ? R.why[c] : "", v(RnSombras::CDescartadas), v(RnSombras::CSinMalla),
+		            R.why[c] != nullptr ? R.why[c] : "", static_cast<unsigned long long>(R.cam_cambiada[c]),
+		            static_cast<unsigned long long>(R.cam_mirada[c]), v(RnSombras::CDescartadas), v(RnSombras::CSinMalla),
 		            v(RnSombras::CSinDyn), v(RnSombras::CSinVk), v(RnSombras::CSinCamara), v(RnSombras::CSinLista),
 		            v(RnSombras::CSubidas), double(v(RnSombras::CSubidaBytes)) / 1e6, v(RnSombras::CFrag),
 		            v(RnSombras::CSinTextura), v(RnSombras::CSinUv), v(RnSombras::CVertCero), v(RnSombras::COtroHilo), v(RnSombras::CRasPorDraw), static_cast<unsigned long long>(R.tex_ok),
@@ -2668,7 +2670,9 @@ bool RenderExecutor::RnSombrasTexturas(CommandBuffer& buffer, const uint64_t* us
 bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packet) {
 	uint32_t c = 0, tipo = 0, draws = 0, ep = 0;
 	uint64_t tex[RnSombras::TexW] {};
-	if (!RnSombras::Mirar(packet, false, &c, &tipo, &draws, tex, nullptr, &ep)) return true; // (no es nuestro: otro pase)
+	uint64_t cam_src = 0;
+	uint8_t* cam_cpu = nullptr;
+	if (!RnSombras::Mirar(packet, false, &c, &tipo, &draws, tex, nullptr, &ep, &cam_src, &cam_cpu)) return true; // (no es nuestro: otro pase)
 	auto& R = g_rns;
 	c &= 3u;
 	RnsEvento();
@@ -2695,6 +2699,22 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 		RnSombras::g_ev_viejas.fetch_add(1, std::memory_order_relaxed);
 		if (tipo == RnSombras::TFin) R.t_ini[c] = 0;
 		return no("lista de antes de un evento (mundo / resolucion / ajustes)");
+	}
+	// (sombras24, log 20261209-013642-527: c0 "891215 px con el nativo mas cerca" con A-B 6,2e-5 casi en todo el mapa -la
+	// cascada entera corrida, no un objeto-, y el caso de c2 de 650208 px con 0,000391 en los logs de b244314 y 231332-495)
+	// La camara de la cascada la leia el hilo del juego al CERRAR el ambito; el emulador la copia (0x9131c0, copia de la vista
+	// a lista[1]) cuando recorre el DCB, justo antes de este punto. Aqui se vuelve a leer y, si cambio, la de la lista se
+	// corrige (anillo de subida visible por la CPU: la GPU aun no ha ejecutado la lista).
+	if (cam_cpu != nullptr && cam_src != 0 && draws != 0 && (tipo == RnSombras::TFin || tipo == RnSombras::TSustituir)) {
+		alignas(16) uint8_t ahora_cam[0x720];
+		if (Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(cam_src, ahora_cam, sizeof(ahora_cam)) ||
+		    Libs::LibKernel::Memory::TryReadBackingToHost(cam_src, ahora_cam, sizeof(ahora_cam))) {
+			if (std::memcmp(ahora_cam, cam_cpu, sizeof(ahora_cam)) != 0) {
+				std::memcpy(cam_cpu, ahora_cam, sizeof(ahora_cam));
+				++R.cam_cambiada[c];
+			}
+			++R.cam_mirada[c];
+		}
 	}
 	// (F2c) Texturas: las pedidas por el hilo del juego se resuelven aqui (en cualquier punto); las que usa ESTA lista se
 	// vuelven a resolver (la vista tiene que ser la grabada) y pasan a lectura antes de ejecutarla.

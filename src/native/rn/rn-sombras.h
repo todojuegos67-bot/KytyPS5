@@ -323,6 +323,10 @@ struct Punto {
 	uint64_t              tex[TexW] {}; // (F2c) las texturas de g_tex que usa su lista (bit por entrada)
 	uint32_t              vs2 = 0;      // (sombras16) draws VS2 de su lista (la comparacion de control valida o veta el VS2)
 	uint32_t              ep  = 0;      // (sombras-ajustes) epoca de eventos al abrir su instancia (otra al ejecutar: no se usa)
+	// (sombras24) la camara de su lista: de donde la copia el juego y donde esta la de la lista (anillo de subida, visible por la
+	// CPU): el hilo de render la vuelve a leer al ejecutar (lo que lee el emulador en ese punto) y la corrige si cambio
+	uint64_t              cam_src = 0;
+	uint8_t*              cam_cpu = nullptr;
 };
 constexpr uint32_t PuntosN = 512; // (12-08d: varios tramos por cascada)
 inline Punto       g_puntos[PuntosN];
@@ -331,7 +335,7 @@ inline std::atomic<uint32_t> g_puntos_n {0};
 	return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 55u);
 }
 inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, uint32_t draws, const uint64_t* tex = nullptr, uint32_t vs2 = 0,
-                      uint32_t ep = ~0u) {
+                      uint32_t ep = ~0u, uint64_t cam_src = 0, uint8_t* cam_cpu = nullptr) {
 	if (ep == ~0u) ep = EvEpoca();
 	const auto a = reinterpret_cast<uint64_t>(paquete);
 	for (uint32_t k = 0, i = PuntoSlot(a); k < 8; ++k, i = (i + 1) & (PuntosN - 1)) {
@@ -346,6 +350,7 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 		g_puntos[i].tsc = __rdtsc();
 		g_puntos[i].vs2 = vs2;
 		g_puntos[i].ep  = ep;
+		g_puntos[i].cam_src = cam_src, g_puntos[i].cam_cpu = cam_cpu;
 		for (uint32_t k = 0; k < TexW; ++k) g_puntos[i].tex[k] = tex != nullptr ? tex[k] : 0;
 		if (!viejo) g_puntos_n.fetch_add(1, std::memory_order_relaxed);
 		g_puntos[i].key.store(a, std::memory_order_release);
@@ -355,7 +360,8 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 }
 // (hilo de render) El punto de `paquete`; `quitar`: se libera.
 [[nodiscard]] inline bool Mirar(const uint32_t* paquete, bool quitar, uint32_t* cascada, uint32_t* tipo, uint32_t* draws,
-                                uint64_t* tex = nullptr, uint32_t* vs2 = nullptr, uint32_t* ep = nullptr) {
+                                uint64_t* tex = nullptr, uint32_t* vs2 = nullptr, uint32_t* ep = nullptr, uint64_t* cam_src = nullptr,
+                                uint8_t** cam_cpu = nullptr) {
 	if (g_puntos_n.load(std::memory_order_relaxed) == 0) return false;
 	const auto a = reinterpret_cast<uint64_t>(paquete);
 	for (uint32_t k = 0, i = PuntoSlot(a); k < 8; ++k, i = (i + 1) & (PuntosN - 1)) {
@@ -364,6 +370,8 @@ inline bool Registrar(const uint32_t* paquete, uint32_t cascada, uint32_t tipo, 
 		*cascada = p.cascada, *tipo = p.tipo, *draws = p.draws;
 		if (vs2 != nullptr) *vs2 = p.vs2;
 		if (ep != nullptr) *ep = p.ep;
+		if (cam_src != nullptr) *cam_src = p.cam_src;
+		if (cam_cpu != nullptr) *cam_cpu = p.cam_cpu;
 		if (tex != nullptr)
 			for (uint32_t k = 0; k < TexW; ++k) tex[k] = p.tex[k];
 		if (quitar) {
@@ -535,6 +543,7 @@ inline void RfGuardar(const uint32_t* paquete, std::vector<MallaGpu>&& v) {
 // cuenta) con un V# base distinto al de la vez anterior (doble bufer que la GPU reescribe, c3: 0x3b968fe60 / 0x3b96482a0).
 // Las escritas una vez (carga) se quedan con la primera copia.
 inline std::atomic<uint64_t>  g_rf_dinamicas {0};
+inline std::atomic<uint64_t>  g_rf_reescritas {0}; // (sombras24) mallas recopiadas por escritura reciente de la GPU en su sitio
 // (12-07j) Alias de mallas dinamicas (KYTY_RN_SOMBRAS_ALIAS, APAGADO por defecto hasta validar; =1 lo enciende, requiere MALLAS_GPU=2): draws
 // servidos con la entrada de los mismos indices y su V# de este fotograma; choques = misma entrada con dos V# en una lista.
 inline std::atomic<uint64_t>  g_alias_usadas {0}, g_alias_choque {0};

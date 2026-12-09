@@ -23,6 +23,7 @@
 #include "raiz.h" // (raiz2: KYTY_RAIZ)
 #include "parpadeo7.h" // (parpadeo7: KYTY_PARPADEO7)
 #include "local/juego3.h" // (juego3, KYTY_JUEGO3)
+#include "native/rn/rn-escritas-gpu.h" // (sombras24: escrituras de la GPU recientes para las sombras nativas)
 #include "f0-measure.h" // (f0: KYTY_F0)
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
 #include "local/tirones-gpu.h" // (tirones-gpu)
@@ -653,6 +654,7 @@ static void LogGpuWriteWatch(uint64_t vaddr, uint64_t size) {
 // into a guest buffer is noted: shader writes, uploads, image copies and buffer joins.
 void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t caller) {
 	Juego3::NoteWrite(vaddr, size); // (juego3: what a dispatch writes, by its shader; off: one load)
+	RnEscritasGpu::Nota(vaddr, size); // (sombras24: mallas que la GPU reescribe en su sitio -> recopia en las sombras nativas)
 	if (caller == 0 && SyncStats::Enabled()) caller = reinterpret_cast<uint64_t>(__builtin_return_address(0));
 	LogGpuWriteWatch(vaddr, size);
 	TraceGpuWrite(vaddr, size, m_scheduler.CurrentTick());
