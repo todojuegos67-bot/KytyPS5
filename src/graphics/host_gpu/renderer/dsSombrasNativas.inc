@@ -36,6 +36,36 @@
 	return v;
 }
 
+// (clear-valido, 12-09, log 20261209-051605-293) DB_DEPTH_CLEAR leido fuera del draw que limpia puede no ser de esta
+// cascada: tras la recarga de Boletaria la capa A se limpio con 9.46e19 / 1.02e17 / 2.79e20 (0x60a41341, 0x5bb5cc19,
+// 0x617218f3: no son profundidades) y la emulada era 0: las 1048576 px "nativo mas cerca" y la cascada apagada. Una
+// profundidad D32 de las sombras esta en [0,1]: fuera de ahi (o NaN) se usa el ultimo valor valido de esa capa (al
+// empezar, 0: el mapa de sombras es Z invertida, op 6 = GREATER_OR_EQUAL, y su clear es 0). KYTY_RN_CLEAR_VALIDO=0: como antes.
+inline std::atomic<uint64_t> g_clear_invalidos {0};
+[[nodiscard]] inline float DsNatClearValido(float v, uint32_t layer) {
+	static const bool on = [] { const char* t = std::getenv("KYTY_RN_CLEAR_VALIDO"); return !(t != nullptr && t[0] == '0'); }();
+	static std::atomic<uint32_t> ultimo[8] {};
+	auto& u = ultimo[layer & 7u];
+	if (!on) return v;
+	if (v >= 0.0f && v <= 1.0f) {
+		uint32_t b = 0;
+		std::memcpy(&b, &v, 4);
+		u.store(b, std::memory_order_relaxed);
+		return v;
+	}
+	if (g_clear_invalidos.fetch_add(1, std::memory_order_relaxed) < 4) {
+		uint32_t b = 0;
+		std::memcpy(&b, &v, 4);
+		std::printf("[rn-sombras] clear de la capa %u con DB_DEPTH_CLEAR %g (0x%08x) fuera de [0,1]: se usa el ultimo valido\n", layer,
+		            double(v), b);
+		std::fflush(stdout);
+	}
+	const uint32_t b = u.load(std::memory_order_relaxed);
+	float          r = 0;
+	std::memcpy(&r, &b, 4);
+	return r;
+}
+
 namespace Libs::Graphics {
 namespace {
 
@@ -737,7 +767,7 @@ DsNatClearInfo DsNatClearQuery(RenderContext& context, CommandBuffer& buffer, ui
 	if (!r.pending) return r;
 	const bool uniform = known && !htile_fill_clears_depth(fill) && htile_fill_depth_uniform(fill, stencil_compressed);
 	r.load_clear       = !known || htile_fill_clears_depth(fill) || uniform;
-	r.value            = uniform ? htile_fill_depth_value(fill, stencil_compressed) : buffer.GetRegisters().GetDepthClearValue();
+	r.value            = uniform ? htile_fill_depth_value(fill, stencil_compressed) : DsNatClearValido(buffer.GetRegisters().GetDepthClearValue(), layer);
 	return r;
 }
 
@@ -1707,7 +1737,7 @@ bool DsNatStart(RenderContext& context, CommandBuffer& buffer, int role, uint64_
 		// cascadas 0/1 solo 37 % / 17 % iguales, todos sus cubos con clear HTILE y "A = DB_DEPTH_CLEAR".)
 		const bool  sc      = image->info.metadata.stencil_compressed;
 		const bool  uniform = known && !htile_fill_clears_depth(fill) && htile_fill_depth_uniform(fill, sc);
-		const vk::ClearDepthStencilValue value {uniform ? htile_fill_depth_value(fill, sc) : buffer.GetRegisters().GetDepthClearValue(), 0};
+		const vk::ClearDepthStencilValue value {uniform ? htile_fill_depth_value(fill, sc) : DsNatClearValido(buffer.GetRegisters().GetDepthClearValue(), layer), 0};
 		const vk::ImageSubresourceRange  range {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1};
 		command.clearDepthStencilImage(vk::Image(s.a.image), vk::ImageLayout::eTransferDstOptimal, &value, 1, &range);
 	} else {
@@ -2460,6 +2490,20 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			continue;
 		}
 		R.mal_run[c] = uint64_t {r[2]} * 100u > p.pixels ? R.mal_run[c] + 1u : 0u;
+		// (entera-mal, 12-09, log 20261209-051605-293) Una comparacion ENTERA mal (>= 99 % de pixeles con el nativo mas cerca, o
+		// |A-B| > 1: A fuera de [0,1], p. ej. A 2.79e20 B 0) no es un detalle de sesgo: se apaga ya, sin esperar 8 (cada una
+		// eran ~90 ms de GPU: la racha de 8 fotogramas a 83-97 ms). KYTY_RN_ENTERA_MAL=0: como antes.
+		static const bool entera_on = [] { const char* v = std::getenv("KYTY_RN_ENTERA_MAL"); return !(v != nullptr && v[0] == '0'); }();
+		{
+			float nmax_e = 0;
+			std::memcpy(&nmax_e, &r[5], 4);
+			const bool entera = r[2] != 0 && (uint64_t {r[2]} * 100u >= p.pixels * 99u || !(nmax_e <= 1.0f));
+			if (entera_on && entera && R.mal_run[c] < 8) {
+				std::printf("[rn-sombras] cascada %u: comparacion ENTERA mal (nativo mas cerca %u de %llu px, mayor |A-B| %g): se apaga a la primera\n",
+				            c, r[2], static_cast<unsigned long long>(p.pixels), double(nmax_e));
+				R.mal_run[c] = 8;
+			}
+		}
 		if (R.mal_run[c] >= 8 && !RnSombras::g_apagada[c].exchange(true)) {
 			RnSombras::Apagar(c, 1);
 			std::printf("[rn-sombras] cascada %u APAGADA: 8 comparaciones seguidas con el nativo mas cerca en mas del 1 %% de los pixeles (ultima: iguales %u de "
@@ -3151,7 +3195,7 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 			             vk::AccessFlagBits2::eMemoryRead, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
 			const bool sc      = image->info.metadata.stencil_compressed;
 			const bool uniform = known && !htile_fill_clears_depth(fill) && htile_fill_depth_uniform(fill, sc);
-			const vk::ClearDepthStencilValue value {uniform ? htile_fill_depth_value(fill, sc) : buffer.GetRegisters().GetDepthClearValue(), 0};
+			const vk::ClearDepthStencilValue value {uniform ? htile_fill_depth_value(fill, sc) : DsNatClearValido(buffer.GetRegisters().GetDepthClearValue(), R.layer[c]), 0};
 			const vk::ImageSubresourceRange  range {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1};
 			command.clearDepthStencilImage(vk::Image(R.a[c].image), vk::ImageLayout::eTransferDstOptimal, &value, 1, &range);
 		} else {

@@ -436,7 +436,7 @@ void RenderExecutor::RnPrepasoDespues(CommandBuffer& buffer, const uint32_t* pac
 			           vk::AccessFlagBits2::eMemoryRead, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
 			const bool sc      = image->info.metadata.stencil_compressed;
 			const bool uniform = known && !htile_fill_clears_depth(fill) && htile_fill_depth_uniform(fill, sc);
-			const vk::ClearDepthStencilValue value {uniform ? htile_fill_depth_value(fill, sc) : buffer.GetRegisters().GetDepthClearValue(), 0};
+			const vk::ClearDepthStencilValue value {uniform ? htile_fill_depth_value(fill, sc) : DsNatClearValido(buffer.GetRegisters().GetDepthClearValue(), S.layer), 0};
 			const vk::ImageSubresourceRange  range {RppAspects(S.stencil), 0, 1, 0, 1};
 			command.clearDepthStencilImage(vk::Image(S.a.image), vk::ImageLayout::eTransferDstOptimal, &value, 1, &range);
 		} else {
