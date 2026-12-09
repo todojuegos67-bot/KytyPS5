@@ -225,13 +225,25 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	arg("--output-resolution");
 	arg(tv);
 	{
-		int rw = 3840, rh = 2160;
-		if (s.res3d == "1440") { rw = 2560; rh = 1440; }
-		else if (s.res3d == "1080") { rw = 1920; rh = 1080; }
-		else if (s.res3d == "720") { rw = 1280; rh = 720; }
+		// The graphics mode sets the TARGET resolution (Ultra / PS5 Calidad 4K, PS5 Rendimiento 1440p, Optimizado 1080p,
+		// PC bajos recursos 720p); the chosen upscaler draws below it by its quality, as any PC game
+		// (4K + Calidad -> 2560x1440 drawn, then up to 4K; only Nativa/DLAA draws at the target itself).
+		int tw = 3840, th = 2160;
+		if (s.res3d == "1440") { tw = 2560; th = 1440; }
+		else if (s.res3d == "1080") { tw = 1920; th = 1080; }
+		else if (s.res3d == "720") { tw = 1280; th = 720; }
+		const Upscaler* up_for_res = FindUpscaler(s.upscaler);
+		const bool      upscaling  = s.pro_mode && up_for_res->pssr_arg != nullptr && std::strcmp(up_for_res->id, "lineal") != 0;
+		double          factor     = 1.0;
+		if (upscaling) {
+			const std::string& q = s.upscale_quality;
+			factor = q == "native" ? 1.0 : q == "balanced" ? 0.58 : q == "performance" ? 0.5 : q == "ultraperf" ? 1.0 / 3.0 : 2.0 / 3.0;
+		}
+		const int rw = static_cast<int>(tw * factor + 0.5), rh = static_cast<int>(th * factor + 0.5);
 		env("KYTY_WOLV_RES3D_WH", std::to_string(rw) + "x" + std::to_string(rh)); // kernel/res3dGuard: fixes the game's DRS level
-		p.notes.push_back("resolucion 3D " + std::to_string(rw) + "x" + std::to_string(rh) + " (tele dicha al juego " + tv + "p) -> salida " +
-		                  std::to_string(w) + "x" + std::to_string(h) + " (reescalador)");
+		p.notes.push_back("objetivo " + std::to_string(tw) + "x" + std::to_string(th) + " (modo) -> dibuja " + std::to_string(rw) + "x" +
+		                  std::to_string(rh) + " (" + up_for_res->id + " " + (upscaling ? s.upscale_quality : std::string("sin reescalado")) +
+		                  ") -> tele dicha al juego " + tv + "p");
 	}
 	arg("--vblank-frequency");
 	arg(s.vblank == "60" ? "60" : "120");
@@ -260,7 +272,7 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 			arg(s.dlss_preset);
 		}
 		if (s.sharpness != "auto") env(kEnvSharpness, s.sharpness);
-		if (s.upscale_quality != "auto" && (std::strcmp(up->id, "xess") == 0 || std::strcmp(up->id, "fsr4") == 0))
+		if (s.upscale_quality != "auto")
 			env("KYTY_UPSCALE_QUALITY", s.upscale_quality);
 	} else if (s.pro_mode) {
 		arg("--trinity"); // Pro mode with the game's own output
