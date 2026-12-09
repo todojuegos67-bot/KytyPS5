@@ -713,6 +713,9 @@ private:
 public:
 	// (F5 pase 2, sombras nativas) The cache lock for DsNatStart (a free function of renderCompute.cpp).
 	[[nodiscard]] TrackingSpinLock& DsNatLock() noexcept { return m_lock; }
+	// (sombras-puras =2, native/rn/rn-sombras-puras.h) La imagen de profundidad (D32, 1 muestra, densa) registrada que
+	// EMPIEZA en `address`: VkImage, formato, tamano, capas y su VulkanImage. Cualquier hilo (toma m_lock).
+	bool NatDestinoSombras(uint64_t address, void* out);
 };
 
 } // namespace Libs::Graphics

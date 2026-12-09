@@ -93,6 +93,7 @@ std::atomic<uint64_t>& H1TexVmBytes() { // (H1, KYTY_H1_TEX_VM) bytes tomados po
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "soft-release.h"
 #include "ram-guard.h"
+#include "native/rn/rn-sombras-puras.h"
 
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_write_window_handoff_mode {0};
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_image_granules_mode {0};
@@ -589,12 +590,39 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 		                      "clean; nothing discarded)\n");
 	}
 #endif
+	// (sombras-puras =2) la busqueda por direccion del destino de las cascadas para el hilo del juego
+	::SombrasPurasDestino::g_fn.store([](void* tc, uint64_t a, ::SombrasPurasDestino::Destino* o) {
+		return static_cast<TextureCache*>(tc)->NatDestinoSombras(a, static_cast<void*>(o));
+	}, std::memory_order_relaxed);
+	::SombrasPurasDestino::g_tc.store(this, std::memory_order_release);
+}
+
+bool TextureCache::NatDestinoSombras(uint64_t address, void* out_v) {
+	auto* out = static_cast<::SombrasPurasDestino::Destino*>(out_v);
+	if (out == nullptr || !GuestRange {address, 1}.Valid()) return false;
+	std::scoped_lock lock {m_lock};
+	if (!MayStartAt(address) || !m_image_starts.contains(address)) return false;
+	for (const auto id: FindImagesInRegion(address, 1, false)) {
+		auto* im = m_slot_images.try_get(id);
+		if (im == nullptr || im->info.data.address != address || !im->info.IsDepth() || im->info.samples != 1 ||
+		    im->backing.image == nullptr || im->backing.sparse != nullptr || im->backing.format != vk::Format::eD32Sfloat)
+			continue;
+		out->emu     = &im->backing;
+		out->imagen  = reinterpret_cast<uint64_t>(static_cast<VkImage>(im->backing.image));
+		out->formato = static_cast<uint32_t>(im->backing.format);
+		out->ancho   = im->backing.extent.width;
+		out->alto    = im->backing.extent.height;
+		out->capas   = im->backing.layers;
+		return true;
+	}
+	return false;
 }
 
 void KytyTextureGcThresholds(uint64_t total_budget, uint64_t& trigger, uint64_t& pressure, uint64_t& critical) {
 	constexpr int64_t GiB       = 1024ll * 1024 * 1024;
 	const auto        budget    = static_cast<int64_t>(std::min<uint64_t>(total_budget, INT64_MAX));
 	const auto        threshold = std::min<int64_t>(budget, 8 * GiB);
+
 	pressure =
 	    static_cast<uint64_t>(std::max<int64_t>(std::min(budget - 6 * threshold / 10, budget - GiB), GiB + GiB / 2));
 	critical =

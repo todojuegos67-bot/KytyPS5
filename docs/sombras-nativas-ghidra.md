@@ -164,3 +164,17 @@ la fuente de los draws (estructuras del juego en vez del PM4).
   grabador nativo solo tiene que construir la tabla R (los mismos punteros) y usar el pipeline del programa
   `mat+0x78+pase*0x38`; el contenido de la transformada no hace falta descodificarlo en la CPU.
 - Teselado: 0xaba900 → 0xa2a150(inst[5]) si `banderas & 8` y no `[ctx+8] & 4`: queda al camino original.
+## 7. Modo 2 (KYTY_SOMBRAS_PURAS=2, native/rn-sombras-puras.cpp) — datos nuevos de Ghidra (12-09)
+
+- **Camara**: 0xa00eb0 rellena por CPU un bloque nuevo del monton del fotograma (0x9098d0 sobre `*(0x2f0a5f8)+0x650`) y al
+  final (0xa047de) 0x9131c0 lo copia al bufer fijo de la GPU (`*(0x2f0a5f8)+0x678/+0x67c`): **rc[0x20] = bloque CPU**
+  (0xa04801), **rc[0x17] = bufer fijo** (0xa0481f). El VS lee rc[0x17] (lista[1]); el nativo sube los 0x720 B de rc[0x20].
+- **Instancia**: 0xabc100 -> 0xa2c160: `rc[0x1f] = *(u48*)(item[5]+8)`; con `mat+0x3f4 & 0x3ff == 0x203` la tabla es
+  {rc[0x16] vertices, rc[0x17] camara, rc[0x1f] instancia} = lista[0..2] de gpu_rn_sombras.vert.
+- **Indices**: 0x9142c0(ctx, CMesh+8): base 48 bits, 32 bits si `(dword+4 & 0x3fff0000) == 0x40000`.
+- **Rasterizado**: 0x911900 escribe (registro DAT 0x27834f0, alto x [0x237e4e4]) y (DAT 0x27834f8, bajo) del bloque
+  ctx+0x1d8/+0x1e8/+0x1f8 (mat+0x3e0 = 0/1/2); el modo de 0x902350: bits 0/1 cull, 11/12 desplazamiento.
+- **Destino**: 0xa13650 pasa a 0x912080 el RT `rc[7]+0x758+(c+0x29)*0x50`; su [8] es el objeto de profundidad con sus
+  registros en +0x1dc..+0x264 (DB_Z_READ_BASE / _HI / DB_DEPTH_VIEW) -> la cache de texturas por direccion.
+- **0xab57d0**: el material solo se fija cuando cambia respecto a la entrada anterior (empieza en 0): quitar entradas de
+  la lista no rompe el estado de las que quedan.

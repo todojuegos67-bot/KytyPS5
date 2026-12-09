@@ -108,6 +108,7 @@ inline uint64_t          g_anillo_bytes  = 8ull << 20; // KYTY_RN_ENVIO_ANILLO_M
 	int         m  = (v != nullptr && v[0] == '1') ? 1 : 0;
 	g_ab           = ab != nullptr && std::strstr(ab, "KYTY_RN_ENVIO_AB") != nullptr;
 	if (m == 0 && g_ab) m = 1;
+	if (const char* sp = std::getenv("KYTY_SOMBRAS_PURAS"); m == 0 && sp != nullptr && sp[0] == '2') m = 1; // (sombras puras =2: sus listas)
 	if (const char* esc = std::getenv("KYTY_ESCENA_NATIVA"); m == 0 && esc != nullptr && esc[0] >= '1' && esc[0] <= '9') m = 1; // (escena nativa fase 0)
 	if (const char* h = std::getenv("KYTY_RN_ENVIO_HILOS"); h != nullptr && *h != '\0')
 		g_hilos_propios = static_cast<uint32_t>(std::clamp(std::strtol(h, nullptr, 10), 0L, 16L));
@@ -1124,6 +1125,7 @@ struct Tramo {
 	Lista*                l   = nullptr;
 	uint32_t              dw  = 0, w0 = 0, wfin = 0;
 	uint64_t              fot = 0;
+	bool                  ancla = false; // (sombras puras: punto en el cursor de la DCB, aun sin escribir: sin cotejo de palabras)
 };
 constexpr uint32_t           TramosN = 1024; // (12-08d: varios tramos por cascada de sombras)
 inline Tramo                 g_tramos[TramosN];
@@ -1134,7 +1136,7 @@ inline std::atomic<uint32_t> g_tramos_n {0};
 // contiguo en un bloque). false: no cabe en el registro (la lista se descarta; el tramo se traduce como siempre).
 // (F2b) dw == 0: un PUNTO: la lista se ejecuta justo antes del paquete `inicio` y ese paquete se traduce despues como
 // siempre (no se salta nada: para listas que ANADEN trabajo, p. ej. la verificacion de las sombras nativas).
-inline bool AsociarTramo(Lista* l, const uint32_t* inicio, uint32_t dw) {
+inline bool AsociarTramo(Lista* l, const uint32_t* inicio, uint32_t dw, bool ancla = false) {
 	if (l == nullptr) return false;
 	if (inicio == nullptr || !Hibrido()) {
 		Descartar(l);
@@ -1147,8 +1149,9 @@ inline bool AsociarTramo(Lista* l, const uint32_t* inicio, uint32_t dw) {
 		Tramo& t = g_tramos[i];
 		t.l      = l;
 		t.dw     = dw;
-		t.w0     = inicio[0];
-		t.wfin   = inicio[dw != 0 ? dw - 1 : 0];
+		t.ancla  = ancla && dw == 0;
+		t.w0     = t.ancla ? 0u : inicio[0];
+		t.wfin   = t.ancla ? 0u : inicio[dw != 0 ? dw - 1 : 0];
 		t.fot    = g_fot.load(std::memory_order_relaxed);
 		g_tramos_n.fetch_add(1, std::memory_order_relaxed);
 		t.clave.store(a, std::memory_order_release);
@@ -1160,6 +1163,9 @@ inline bool AsociarTramo(Lista* l, const uint32_t* inicio, uint32_t dw) {
 }
 // Un punto (dw = 0): ver AsociarTramo.
 inline bool AsociarPunto(Lista* l, const uint32_t* paquete) { return AsociarTramo(l, paquete, 0); }
+// (sombras puras =2) Un punto en `cursor`: la direccion donde el juego escribira su SIGUIENTE paquete (cursor_up de la DCB
+// al volver de 0xa13e60). Aun no hay palabras que cotejar: la lista se ejecuta antes del paquete que caiga ahi.
+inline bool AsociarAncla(Lista* l, const uint32_t* cursor) { return AsociarTramo(l, cursor, 0, true); }
 // (Hilo de render, en cada paquete mientras haya tramos: una carga relajada si no) La lista del tramo que empieza en
 // `paquete`, con `quedan` palabras en su bloque; nulo: ninguno (o no vale: se descarta y se traduce como siempre).
 [[nodiscard]] inline Lista* TomarTramo(const uint32_t* paquete, uint32_t quedan, uint32_t* dw_out) {
@@ -1172,7 +1178,8 @@ inline bool AsociarPunto(Lista* l, const uint32_t* paquete) { return AsociarTram
 		if (!t.clave.compare_exchange_strong(c, 1, std::memory_order_acquire)) continue;
 		Lista*         l    = t.l;
 		const uint32_t dw   = t.dw;
-		const bool     vale = dw <= quedan && quedan != 0 && paquete[0] == t.w0 && paquete[dw != 0 ? dw - 1 : 0] == t.wfin;
+		const bool     vale = t.ancla ? quedan != 0
+		                              : dw <= quedan && quedan != 0 && paquete[0] == t.w0 && paquete[dw != 0 ? dw - 1 : 0] == t.wfin;
 		t.l                 = nullptr;
 		g_tramos_n.fetch_sub(1, std::memory_order_relaxed);
 		t.clave.store(0, std::memory_order_release);
