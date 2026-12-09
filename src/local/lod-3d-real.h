@@ -54,7 +54,15 @@ inline void SetRequested(int level) { g_menu_request.store(level, std::memory_or
 [[nodiscard]] inline int Scale(int level) {
 	if (level <= 0) return level;
 	namespace R          = Loader::DemonsSoulsRenderSize;
-	const uint32_t h3d   = R::RenderHeightNow();
+	// (reescalado-vivo 10, el usuario: "aparecen las cosas de golpe" tras APLICAR) La altura 3D del ARRANQUE, no la de
+	// ahora: cambiar el reescalado en vivo no debe tocar la distancia de detalle de los modelos (popping). Al reiniciar
+	// se toma la 3D nueva, como el lanzador.
+	static std::atomic<uint32_t> boot_h3d {0};
+	uint32_t h3d = boot_h3d.load(std::memory_order_relaxed);
+	if (h3d == 0) {
+		h3d = R::RenderHeightNow();
+		boot_h3d.store(h3d, std::memory_order_relaxed);
+	}
 	uint32_t       frame = R::GameOutputHeight();
 	if (frame == 0) frame = Loader::DemonsSoulsSuperResolution::Active() ? R::OutputHeight : h3d;
 	if (h3d == 0 || frame == 0 || h3d >= frame) return level;

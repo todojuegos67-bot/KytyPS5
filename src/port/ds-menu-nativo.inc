@@ -1419,6 +1419,8 @@ void NativeTick() {
 		std::printf("[menu-nativo] APLICAR:%s\n", list.empty() ? " nada pendiente" : list.c_str());
 		std::fflush(stdout);
 	}
+	const std::string        apply_before = apply_now ? SettingsText(g_edit) : std::string(); // (reescalado-vivo 10)
+	const std::string        up_before    = apply_now ? UpscalerName() : std::string();
 	std::vector<std::string> notes; // (menu-aplicar 3) the notice on screen
 	const uint32_t           res_before_w = Loader::DemonsSoulsRenderSize::RenderWidthNow(), res_before_h = Loader::DemonsSoulsRenderSize::RenderHeightNow();
 	bool                     res_changed = false;
@@ -1477,10 +1479,17 @@ void NativeTick() {
 					size_note = hh;
 					g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
 				}
-			} else if (kind != 0 && path_ok && Loader::DemonsSoulsRenderSize::RenderHeightNow() > SrDisplayHeight()) {
-				// (a 3D above the output, which the TAA took: no upscaler takes it; the output's own height, with AA)
-				if (Loader::DemonsSoulsRenderSize::SetRenderHeightLive(SrDisplayHeight(), 0)) {
-					size_note = SrDisplayHeight();
+			} else if (path_ok) {
+				// (reescalado-vivo 10) FSR / XeSS: the launcher's 3D for the preset just saved (g_edit.res), as at start; before,
+				// the 3D stayed where it was (e.g. 1440 from "nativo": XeSS at ratio 1 while settings.ini said Calidad).
+				// Sin reescalador: the output's height (the TAA of the game at a reduced 3D was a blurry image).
+				double r2 = 1.0;
+				for (int i = 0; i < kResModeCount; i++)
+					if (g_edit.res == kResModes[i].id && kResModes[i].upscaler[0] != '\0') r2 = kResModes[i].value;
+				const uint32_t hh = kind == 0 ? SrDisplayHeight()
+				                              : static_cast<uint32_t>(LauncherRenderHeight(want, std::max(1.0, r2), static_cast<int>(SrDisplayHeight()), g_rt.pc.nvidia));
+				if (hh != 0 && hh != Loader::DemonsSoulsRenderSize::RenderHeightNow() && Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, 0)) {
+					size_note = hh;
 					g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
 				}
 			}
@@ -1610,6 +1619,28 @@ void NativeTick() {
 			head.push_back(I18n::T("Resolución de pantalla: se aplica al reiniciar"));
 		}
 		for (const auto& l: head) std::printf("[menu-nativo] en pantalla: %s\n", l.c_str());
+		{ // (reescalado-vivo 10) Una linea por APLICAR: que cambio de verdad, todos los ajustes antes -> despues.
+			const auto kv = [](const std::string& text) {
+				std::map<std::string, std::string> m;
+				std::istringstream                 in(text);
+				for (std::string l; std::getline(in, l);)
+					if (!l.empty() && l[0] != ';' && l[0] != '[')
+						if (const auto eq = l.find('='); eq != std::string::npos) m[l.substr(0, eq)] = l.substr(eq + 1);
+				return m;
+			};
+			const auto  a = kv(apply_before), b = kv(SettingsText(g_edit));
+			std::string diff;
+			for (const auto& [k, val]: b)
+				if (const auto it = a.find(k); it == a.end() || it->second != val) diff += " " + k + ": " + (it == a.end() ? "-" : it->second) + " -> " + val + ";";
+			const uint32_t ow = Loader::DemonsSoulsRenderSize::GameOutputWidth(), oh = Loader::DemonsSoulsRenderSize::GameOutputHeight();
+			const uint32_t nw = Loader::DemonsSoulsRenderSize::RenderWidthNow(), nh = Loader::DemonsSoulsRenderSize::RenderHeightNow();
+			std::printf("[aplicar-resumen] reescalador %s -> %s; 3D %ux%u -> %ux%u; salida %ux%u; ratio %.3f; recursos recreados: %s; "
+			            "LOD de modelos: sin cambio (el del arranque); reinicio: %s; ajustes cambiados:%s\n",
+			            up_before.c_str(), up.c_str(), res_before_w, res_before_h, nw, nh, ow, oh, nh != 0 ? static_cast<double>(oh) / nh : 0.0,
+			            res_changed ? "si (render targets del juego en el proximo fotograma, historia del reescalador reiniciada)" : "no",
+			            g_screen_pending.empty() ? "nada" : "resolucion de pantalla", diff.empty() ? " ninguno" : diff.c_str());
+			std::fflush(stdout);
+		}
 		notes.insert(notes.begin(), head.begin(), head.end());
 		Notice(I18n::T("Cambios aplicados"), notes);
 		std::printf("[menu-nativo] aviso en pantalla (%d s): %zu linea(s)\n", static_cast<int>(kNoticeSeconds), notes.size());
