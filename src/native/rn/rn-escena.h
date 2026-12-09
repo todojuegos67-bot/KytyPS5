@@ -98,6 +98,9 @@ enum Cuenta : uint32_t {
 	// (12-08e6) VERIFICAR: recetas marcadas malas (algun draw distinto del emulador) y draws suyos que el grabador deja al
 	// emulador (hueco: nunca se sustituyen)
 	CVMalas, CJMala,
+	// (12-08e7) ANTES: palabras de datos del SRT aplanado releidas al ejecutar (como el emulador al traducir); fallos al
+	// releer; draws de recetas aun sin una verificacion IGUAL (=3: no se sustituyen hasta tenerla); recetas verificadas
+	CARelee, CAReleeFallo, CJSinVerificar, CVBuenas,
 	CN
 };
 inline std::atomic<uint64_t> g_c[CN] {};

@@ -518,6 +518,9 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 				const uint64_t v = g_gd[i].load(std::memory_order_relaxed);
 				dg[i] = v - ant_g[i], ant_g[i] = v;
 			}
+			std::printf("[escena-nativa] 12-08e7: datos del SRT releidos en ANTES %llu (fallos %llu) | recetas verificadas IGUAL "
+			            "%llu, draws sin verificar al emulador (=3) %llu\n",
+			            u(d[CARelee]), u(d[CAReleeFallo]), u(d[CVBuenas]), u(d[CJSinVerificar]));
 			std::printf("[escena-nativa] 12-08e6 verif: recetas marcadas malas %llu, draws de recetas malas al emulador %llu | "
 			            "datos distintos por palabra: SRT aplanado %llu, shader data de user data %llu, LOD stats %llu, palabra de "
 			            "bufer %llu, otra %llu | freno: ventanas de aprendizaje que quedan %u\n",

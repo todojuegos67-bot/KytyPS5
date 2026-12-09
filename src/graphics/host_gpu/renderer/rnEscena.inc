@@ -100,6 +100,7 @@ struct Receta {
 	int32_t                        itype = -1; // (12-08e2) el tipo de indice con el que el emulador lo dibujo (0 16, 1 32 bits)
 	// (12-08e6) =3 VERIFICAR vio un draw suyo distinto del emulador: en adelante sus draws son huecos (nunca sustituidos)
 	mutable std::atomic<bool>      mala {false};
+	mutable std::atomic<bool>      buena {false}; // (12-08e7) =3 vio al menos un draw suyo IGUAL al emulador
 	uint64_t                       align = 256, max_range = 0;
 	vk::Buffer                     null_buf;
 	// (solo el hilo de render) estados previos con los que se aprendio
@@ -143,6 +144,15 @@ struct Datos {
 		std::vector<uint32_t> sd[2], fl[2];
 	};
 	std::vector<VDat>                  vdat;
+	// (12-08e7) Palabras de DATOS del SRT aplanado ya en el anillo, con su direccion en la memoria del juego: ANTES las
+	// vuelve a leer justo antes de ejecutar la lista (el emulador las lee al traducir el draw, en el hilo de render).
+	struct Relee {
+		uint32_t* dst;
+		uint64_t  addr;
+		uint32_t  st = 0, w = 0; // (=3: etapa y palabra, para releer en la copia de VERIFICAR sin tocar el anillo)
+	};
+	std::vector<Relee> relee;
+	std::vector<std::pair<uint32_t, uint32_t>> relee_draw; // (=3: tramo de relee de cada draw)
 	std::vector<uint8_t>               huella_ok;
 	uint32_t                           draws = 0;
 };
@@ -272,7 +282,7 @@ inline void LiberarDatos(void* p) {
 // Repite la traza de la etapa con el user data `ud` (e.ud.size() palabras). `vals`: los valores nuevos de las
 // estructurales. `flat` (opcional, e.flat_words): las palabras de datos (las demas no se tocan). false: una lectura no se
 // pudo hacer o una fija cambio de valor (otra variante / otro objeto).
-inline bool Retrazar(const EtapaE& e, const uint32_t* ud, uint32_t* vals, uint32_t* flat) {
+inline bool Retrazar(const EtapaE& e, const uint32_t* ud, uint32_t* vals, uint32_t* flat, uint64_t* dirs = nullptr) {
 	const auto base_de = [&](const Trace::Base& b, uint64_t* vieja, uint64_t* nueva) {
 		if (b.root != Trace::NoRoot) {
 			const uint32_t k = b.root;
@@ -303,6 +313,7 @@ inline bool Retrazar(const EtapaE& e, const uint32_t* ud, uint32_t* vals, uint32
 			if (!base_de(e.datos_base[i], &vieja, &nueva)) return false;
 			const uint64_t a = vieja == nueva ? e.datos[i].second : Reubicar(e.datos[i].second, vieja, nueva);
 			if (e.datos[i].first >= e.flat_words || !Lee4(a, &flat[e.datos[i].first])) return false;
+			if (dirs != nullptr) dirs[i] = a;
 		}
 	return true;
 }
@@ -665,6 +676,16 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p, in
 	dep.memoryBarrierCount = 1;
 	dep.pMemoryBarriers    = &mb;
 	cmd.pipelineBarrier2(dep);
+	// (12-08e7) Los datos del SRT aplanado (constantes por objeto que la tabla R del draw apunta: 0xad92f0 -> 0x9819d0
+	// pone el puntero (entrada & 0xffffff) << 2 + base del guion por draw; los valores detras los escribe la CPU) se
+	// leyeron al cerrar el ambito; el emulador los lee al traducir el draw. Log 20261209-023615: =3 "datos" distintos =
+	// "SRT aplanado" 30 de 30. Se releen aqui, en el hilo de render, justo antes de ejecutar la lista.
+	for (const auto& rl: d->relee)
+		if (!RenderNativo::Lee(rl.addr, rl.dst, 4)) {
+			RnEscena::Suma(RnEscena::CAReleeFallo);
+			return fallo(RnEscena::CAEnviar);
+		}
+	RnEscena::Suma(RnEscena::CARelee, d->relee.size());
 	const uint64_t t1 = RnEnvio::AhoraNs();
 	RnEscena::Suma(RnEscena::CNsAntes, t1 - t0);
 	if (!RnEnvio::Enviar(d->lista)) { // (la lista no lleva esperas: no pasa)
@@ -732,7 +753,24 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 				HuellaEtapa(g, prog, pb[s]->images, pb[s]->samplers, pb[s]->buffer_sources, pb[s]->runtime->resources.flattened_srt,
 				            pb[s]->shader_data, s == 0 ? Exento(dj) : -1);
 			}
-			const auto& j = d->huellas[static_cast<size_t>(idx)];
+			auto& j = d->huellas[static_cast<size_t>(idx)];
+			// (12-08e7) Lo grabado con los datos del SRT releidos AHORA (como ANTES antes de ejecutar): la huella de datos se
+			// rehace con ellos.
+			if (static_cast<size_t>(idx) < d->vdat.size() && static_cast<size_t>(idx) < d->relee_draw.size()) {
+				auto&      vd = d->vdat[static_cast<size_t>(idx)];
+				const auto [r0, r1] = d->relee_draw[static_cast<size_t>(idx)];
+				// (la lista de un pase de VERIFICAR ya se descarto: su anillo no se toca; se relee en la copia vd.fl)
+				for (uint32_t q = r0; q < r1 && q < d->relee.size(); ++q) {
+					const auto& rl = d->relee[q];
+					if (rl.st < 2 && rl.w < vd.fl[rl.st].size()) (void)RenderNativo::Lee(rl.addr, &vd.fl[rl.st][rl.w], 4);
+				}
+				if (vd.r != nullptr && r1 > r0) {
+					uint64_t g2[G9] {};
+					for (uint32_t s = 0; s < vd.r->n; ++s)
+						HuellaEtapa(g2, *vd.r->e[s].program, {}, {}, {}, vd.fl[s], vd.sd[s], s == 0 ? Exento(dj) : -1);
+					j[GD] = g2[GD];
+				}
+			}
 			RnEscena::Suma(RnEscena::CVDraws);
 			bool igual = true;
 			for (uint32_t k = 0; k < G9; ++k)
@@ -740,7 +778,13 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 					igual = false;
 					RnEscena::Suma(static_cast<RnEscena::Cuenta>(RnEscena::CVP + k));
 				}
-			if (igual) RnEscena::Suma(RnEscena::CVIguales);
+			if (igual) {
+				RnEscena::Suma(RnEscena::CVIguales);
+				if (static_cast<size_t>(idx) < d->vdat.size()) {
+					const auto* vr = d->vdat[static_cast<size_t>(idx)].r;
+					if (vr != nullptr && !vr->buena.exchange(true, std::memory_order_relaxed)) RnEscena::Suma(RnEscena::CVBuenas);
+				}
+			}
 			// (12-08e6) Distinto: la receta se marca mala (sus draws ya no van en ninguna lista) y, si son "datos", que palabra.
 			if (!igual && static_cast<size_t>(idx) < d->vdat.size()) {
 				const auto& vd = d->vdat[static_cast<size_t>(idx)];
@@ -1183,6 +1227,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		dt->huellas.assign(p.draws.size(), {});
 		dt->huella_ok.assign(p.draws.size(), 0);
 		dt->vdat.assign(p.draws.size(), {});
+		dt->relee_draw.assign(p.draws.size(), {0u, 0u});
 	}
 	auto& buffers = m_context.GetBufferCache();
 	// estado de la grabacion
@@ -1193,6 +1238,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 	bool                  fb_set  = false;
 	vk::ImageAspectFlags  fb_actual;
 	thread_local std::vector<uint32_t>        vals[2], flat[2], udv[2];
+	thread_local std::vector<uint64_t>        dirs_t[2];
 	thread_local ShaderStageRuntime           rt[2];
 	thread_local PreparedBindings             prep[2];
 	thread_local std::vector<DescValue>       bv, iv, sv;
@@ -1239,13 +1285,14 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		// (12-08c) HUECO: un draw que la lista no puede llevar (no valida al aprender, o indices / buferes / imagenes /
 		// descriptores / forma que no se resuelven aqui) para la grabacion: lo grabado hasta aqui es un tramo, este draw lo
 		// traduce el emulador en su sitio y lo de detras es otro tramo (rn-escena.cpp OnClose). Antes: el tramo ENTERO fuera.
-		const size_t n_bufs = dt->bufs.size(), n_imgs = dt->imgs.size();
+		const size_t n_bufs = dt->bufs.size(), n_imgs = dt->imgs.size(), n_relee = dt->relee.size();
 #define RN_ESC_HUECO(c)                                                                                                           \
 	do {                                                                                                                          \
 		RnEscena::Suma(c);                                                                                                        \
 		p.hueco = static_cast<int32_t>(di);                                                                                       \
 		dt->bufs.erase(dt->bufs.begin() + static_cast<std::ptrdiff_t>(n_bufs), dt->bufs.end());                                   \
 		dt->imgs.erase(dt->imgs.begin() + static_cast<std::ptrdiff_t>(n_imgs), dt->imgs.end());                                   \
+		dt->relee.resize(n_relee);                                                                                                \
 		goto hueco_l;                                                                                                             \
 	} while (false)
 		// (12-08d) Lo que falta y la traduccion ensena (estructura, receta, traza): HUECO con trozo de aprender (OnClose
@@ -1285,7 +1332,8 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				for (uint32_t k = 0; k < e.ud.size(); ++k) udv[s][k] = (set >> k & 1u) != 0 ? src[k] : e.ud[k];
 				vals[s].resize(e.lect.size());
 				flat[s].resize(e.flat_words);
-				ok = Retrazar(e, udv[s].data(), vals[s].data(), flat[s].data());
+				dirs_t[s].resize(e.datos.size());
+				ok = Retrazar(e, udv[s].data(), vals[s].data(), flat[s].data(), dirs_t[s].data());
 			}
 			if (ok) es = c;
 		}
@@ -1302,6 +1350,8 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		auto*           r     = const_cast<Receta*>(static_cast<const Receta*>(g_rec.Buscar(clave)));
 		if (r == nullptr || r->clave != clave || r->forma != es->forma || r->n != es->n) RN_ESC_FALTA(RnEscena::CJSinReceta);
 		if (r->mala.load(std::memory_order_relaxed) && !verif) RN_ESC_HUECO(RnEscena::CJMala); // (12-08e6: =3 la vio distinta)
+		// (12-08e7) =3: una receta no va en una lista sustituida hasta que VERIFICAR haya visto un draw suyo IGUAL
+		if (!verif && RnEscena::Modo() == 3 && !r->buena.load(std::memory_order_relaxed)) RN_ESC_HUECO(RnEscena::CJSinVerificar);
 		// ---- indices / argumentos ----
 		const auto idx_mal = [](RnEscena::IdxWhy w) { RnEscena::g_idx[w].fetch_add(1, std::memory_order_relaxed); };
 		// (12-08e2) El tipo de indice (INDEX_TYPE) es estado del procesador que NO se pone en el ambito GBuffer: la sombra lo
@@ -1560,6 +1610,9 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				if (up.cpu == nullptr) return fallo(RnEscena::CJAnillo);
 				std::memcpy(up.cpu, fl.data(), fl.size() * 4u);
 				pb.flattened_srt = {vk::Buffer(up.bufer), up.offset, fl.size() * 4u};
+				for (size_t q = 0; q < ee.datos.size() && q < dirs_t[s].size(); ++q)
+					if (ee.datos[q].first < fl.size())
+						dt->relee.push_back({static_cast<uint32_t*>(up.cpu) + ee.datos[q].first, dirs_t[s][q], s, ee.datos[q].first});
 			}
 			if (er.sd_bind) {
 				if (pb.shader_data.empty()) {
@@ -1604,6 +1657,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 			auto& vd = dt->vdat[di];
 			vd.r     = r;
 			for (uint32_t s = 0; s < r->n; ++s) vd.sd[s] = pr[s]->shader_data, vd.fl[s] = flat[s];
+			dt->relee_draw[di] = {static_cast<uint32_t>(n_relee), static_cast<uint32_t>(dt->relee.size())};
 		}
 		// (12-08e) Lo que antes tiraba el trozo ENTERO al final (fallo CJImagenes: log 20261208-211203, 2 por ambito): una
 		// textura de este draw que es RT de la lista (o un RT suyo que ya se leyo como textura) o una imagen en dos
