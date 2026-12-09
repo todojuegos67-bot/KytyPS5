@@ -156,6 +156,8 @@ inline uint64_t Row(uint64_t tab, int32_t id) {
 // of toughness (pvp-bots12: damage taken / factor, inmortal hook; its HP is never written) and of attack stats (CharaInit baseStr/Dex/Mag/Fai +12/+16/+20/+24, from which
 // the game computes an NPC player's attack rating), at most x2. Victory 0 = the bot as it was (factor 1).
 inline std::atomic<int> g_level {0};
+inline std::atomic<int> g_arch {-1}; // (pvp-bots17) the last bot's archetype (log)
+inline const char* ArchName(int a) { static const char* n[5] = {"fuerza", "destreza", "magia", "fe", "mixto"}; return a >= 0 && a < 5 ? n[a] : "?"; }
 inline float Strength() { return std::min(1.0f + 0.09f * static_cast<float>(std::max(g_level.load(), 0)), 2.0f); }
 // (pvp-bots10) What DressBot chose, read by the bar (ds-pvp.inc): the sex (1 = male, see below) for the name.
 inline std::atomic<int> g_sex {1};
@@ -226,9 +228,22 @@ inline void DressBot(int32_t row_id, const char* who) {
 	const uint64_t row = Row(ci, row_id);
 	static int last_cls = 0;
 	if (used.size() >= 10) used.clear();
-	int cls = 0;
-	do cls = 1000 + static_cast<int>(rng() % 10);
-	while (std::find(used.begin(), used.end(), cls) != used.end() || cls == last_cls); // (pvp-bots16) never the last bot's class
+	// (pvp-bots17) ARCHETYPE first (never the last bot's): it picks the class (its spells/AI), the weapons, the shield and
+	// how the base stats (CharaInit +12..+24 baseStr/Dex/Mag/Fai, from which the game computes the NPC player's attack
+	// rating) are spread. Classes (rows 1000..1009): 0 Soldado 1 Caballero 2 Cazador 3 Sacerdote 4 Mago 5 Errante
+	// 6 Barbaro 7 Ladron 8 Caballero del templo 9 Realeza.
+	static int last_arch = -1;
+	int        arch      = static_cast<int>(rng() % 5);
+	if (arch == last_arch) arch = (arch + 1 + static_cast<int>(rng() % 4)) % 5;
+	last_arch = arch;
+	g_arch    = arch;
+	static const std::vector<int> kArchCls[5] = {{1000, 1001, 1006}, {1002, 1005, 1007}, {1004, 1009}, {1003, 1008}, {1000, 1001, 1002, 1005, 1006, 1007}};
+	const auto&                   pool_cls = kArchCls[arch];
+	int                           cls      = 0;
+	for (int t = 0; t < 32; t++) {
+		cls = pool_cls[rng() % pool_cls.size()];
+		if (cls != last_cls && (std::find(used.begin(), used.end(), cls) == used.end() || t > 16)) break;
+	}
 	last_cls = cls;
 	used.push_back(cls);
 	const uint64_t src = Row(ci, cls);
@@ -251,8 +266,12 @@ inline void DressBot(int32_t row_id, const char* who) {
 	// (pvp-bots15) not the class's fixed set: each armour piece (+76 head, +80 body, +84 arms, +88 legs) from a random
 	// class, and a melee class's left hand (+68 shield) from another melee class, so two bots of one class still differ.
 	int armour_from[4];
+	// (pvp-bots17) a WHOLE set of one class of the archetype (a mage in a mage's robes, a strength bot in heavy armour),
+	// never loose pieces of different sets. The sex variant (_m_/_f_ parts) is chosen by the game itself from chr +0xba
+	// (FUN_00089160), so the same armour ids fit both sexes.
+	const int set_cls = pool_cls[rng() % pool_cls.size()];
 	for (int k = 0; k < 4; k++) {
-		armour_from[k] = 1000 + static_cast<int>(rng() % 10);
+		armour_from[k] = set_cls;
 		if (const uint64_t a = Row(ci, armour_from[k]); a != 0) W(76 + k * 4) = *reinterpret_cast<const int32_t*>(a + 76 + k * 4);
 	}
 	if (!(W(68) >= 90000 && W(68) < 91000) && !(W(60) >= 90000 && W(60) < 91000)) {
@@ -276,6 +295,29 @@ inline void DressBot(int32_t row_id, const char* who) {
 					break;
 				}
 			}
+		}
+	}
+	// (pvp-bots17) weapons coherent with the archetype (EquipParamWeapon ids of the game's own gift table,
+	// ds-regalos-tabla.inc): melee archetypes draw the right hand (and left hand) from their pool; casters keep their
+	// class catalyst/talisman and get a sidearm of their school in the right/left slot the goal does not cast with.
+	{
+		static const std::vector<int32_t> kStr = {50000, 50200, 50300, 50400, 60000, 60100, 60200, 60300, 20500, 20600, 80100, 80200, 60600};
+		static const std::vector<int32_t> kDex = {30000, 30100, 30300, 40000, 40100, 40200, 40300, 40400, 100100, 70000, 10200, 10000};
+		static const std::vector<int32_t> kMix = {20100, 20200, 20400, 21300, 20300, 70100, 50000, 80000, 60100, 20000};
+		static const std::vector<int32_t> kShield = {150000, 150100, 150200, 150300, 150500, 150800, 150900, 151000, 151300, 151400, 151500};
+		static const std::vector<int32_t> kOff = {10100, 10000, 10200, 100000};
+		static const std::vector<int32_t> kSide = {10000, 20000, 30000, 60000, 60100, 70000};
+		auto Pick = [&](const std::vector<int32_t>& v) { return v[rng() % v.size()]; };
+		auto Cat  = [](int32_t w) { return w >= 90000 && w < 91000; };
+		if (arch == 0 || arch == 1 || arch == 4) {
+			W(60) = Pick(arch == 0 ? kStr : arch == 1 ? kDex : kMix);
+			W(68) = arch == 1 && rng() % 2 ? Pick(kOff) : Pick(kShield);
+			if (W(64) > 0 && Cat(W(64))) W(64) = -1;
+			if (W(72) > 0 && Cat(W(72))) W(72) = -1;
+			weapon_from = 0;
+		} else {
+			for (int s2: {60, 68})
+				if (!Cat(W(s2))) W(s2) = s2 == 60 ? Pick(kSide) : (rng() % 2 ? Pick(kShield) : W(s2));
 		}
 	}
 	// the catalyst / talisman of the class (weapons 90000..90999), if any
@@ -328,7 +370,17 @@ inline void DressBot(int32_t row_id, const char* who) {
 	*reinterpret_cast<uint8_t*>(row + 270) = sex;
 	g_sex = sex;
 	const float k = Strength();
-	for (int i = 0; i < 4; i++) W(12 + i * 4) = static_cast<int32_t>(std::lround(static_cast<float>(og.stats[i]) * k));
+	// (pvp-bots17) the row's own total of base stats, spread by the archetype's weights (+-25 % per stat), then x Strength
+	{
+		static const float kW[5][4] = {{0.45f, 0.25f, 0.12f, 0.18f}, {0.25f, 0.45f, 0.12f, 0.18f}, {0.15f, 0.20f, 0.50f, 0.15f}, {0.22f, 0.15f, 0.13f, 0.50f}, {0.30f, 0.30f, 0.20f, 0.20f}};
+		float total = 0;
+		for (int i = 0; i < 4; i++) total += static_cast<float>(std::max(og.stats[i], 1));
+		total *= 0.85f + static_cast<float>(rng() % 31) / 100.0f; // 85..115 %
+		for (int i = 0; i < 4; i++) {
+			const float j = 0.75f + static_cast<float>(rng() % 51) / 100.0f;
+			W(12 + i * 4) = std::max<int32_t>(1, static_cast<int32_t>(std::lround(total * kW[arch][i] * j * k)));
+		}
+	}
 	static std::map<int32_t, int32_t> own_face; // the row's own face id (kept: the first one seen)
 	if (own_face.count(row_id) == 0) own_face[row_id] = *reinterpret_cast<const int32_t*>(row + 260);
 	const int32_t face = own_face[row_id];
@@ -357,9 +409,9 @@ inline void DressBot(int32_t row_id, const char* who) {
 	static const char* kClases[10] = {"Soldado", "Caballero", "Cazador", "Sacerdote", "Mago", "Errante", "Barbaro", "Ladron", "Caballero del templo", "Realeza"};
 	std::printf("[pvp-bot] semilla %016llx: arma derecha de la clase %d, armadura de las clases %d/%d/%d/%d (casco %d, cuerpo %d, brazos %d, piernas %d)\n", static_cast<unsigned long long>(seed), weapon_from,
 	            armour_from[0], armour_from[1], armour_from[2], armour_from[3], W(76), W(80), W(84), W(88));
-	std::printf("[pvp-bot] %s: fila CharaInit %d con la clase %d (%s: arma %d, izq %d, armadura %d), %s (IA %d), hechizos %d %d %d %d, objeto %d, sexo %s, "
+	std::printf("[pvp-bot] %s: arquetipo %s, fila CharaInit %d con la clase %d (%s: arma %d, izq %d, armadura %d), %s (IA %d), hechizos %d %d %d %d, objeto %d, sexo %s, "
 	            "fuerza x%.2f (victorias %d: fue/des/mag/fe %d/%d/%d/%d), %s\n",
-	            who, row_id, cls, kClases[cls - 1000], W(60), W(68), W(80), style, think, W(140), W(144), W(148), W(152), W(180), sex ? "hombre" : "mujer", k,
+	            who, ArchName(arch), row_id, cls, kClases[cls - 1000], W(60), W(68), W(80), style, think, W(140), W(144), W(148), W(152), W(180), sex ? "hombre" : "mujer", k,
 	            g_level.load(), W(12), W(16), W(20), W(24), desc);
 }
 

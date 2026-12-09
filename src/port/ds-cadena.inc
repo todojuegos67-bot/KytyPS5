@@ -52,7 +52,13 @@ bool Reachable(const PvpBots::Spec& s) {
 	const uint32_t need = s.need != 0 ? s.need : s.area == 2 ? 0u : 4096u;
 	if (need == 0) return true;
 	std::vector<uint8_t> f;
-	return BossRush::ReadFlags(&f) && BossRush::Bit(f, need) == 1;
+	// (pvp-bots17) the flags read failing (not yet loaded) used to leave only 1-1 in the route: retried before giving up
+	for (int t = 0; t < 10; t++) {
+		if (BossRush::ReadFlags(&f)) return BossRush::Bit(f, need) == 1;
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	std::printf("[cadena] banderas del juego ilegibles: %s fuera de la ruta\n", s.world);
+	return false;
 }
 void Travel(int spec_i) { // own thread
 	using namespace std::chrono_literals;
@@ -112,10 +118,13 @@ void Start() {
 	// the same numbers every run, which gave the same first world (and bot) each time.
 	const uint64_t seed = PvpBots::Reseed();
 	auto&          rng  = PvpBots::Rng();
+	// (pvp-bots17) never the same first scenario as the last run (when there are two or more)
+	static int last_first = -1;
 	for (int t = 0; t < 200; t++) {
 		std::shuffle(g_route.begin(), g_route.end(), rng);
-		if (!SameMapNext(g_route)) break;
+		if (!SameMapNext(g_route) && (g_route.size() < 2 || g_route.front() != last_first)) break;
 	}
+	if (!g_route.empty()) last_first = g_route.front();
 	std::printf("[pvp-bot] semilla de la partida %016llx, orden de escenarios:", static_cast<unsigned long long>(seed));
 	for (int r: g_route) std::printf(" %s", PvpBots::kSpecs[r].world);
 	std::printf("\n");
