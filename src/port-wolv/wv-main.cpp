@@ -192,6 +192,33 @@ void WvStartConsoleAndLog(const std::filesystem::path& log_path) {
 	std::printf("Wolverine PC: arrancando el emulador\n");
 }
 
+// ---- The port's default settings (por-defecto\) --------------------------------------------------------------------
+// What the release brings as its defaults, taken from the author's own setup (GUARDAR-AJUSTES-POR-DEFECTO.cmd):
+// por-defecto\settings.ini (the launcher's) and por-defecto\_SaveData\PPSA03671\<folder> (the game's own options:
+// i38-null-prefs\prefs.save and i38-slot1-settings-autosave\settings.save; options only, never a game's progress).
+// Copied only where the player has none yet: a player's own settings are never overwritten.
+void WvApplyDefaults(const std::filesystem::path& exe_dir) {
+	namespace fs = std::filesystem;
+	const fs::path  defaults = exe_dir / L"por-defecto";
+	std::error_code ec;
+	if (!fs::is_directory(defaults, ec)) return;
+	if (fs::exists(defaults / L"settings.ini", ec) && !fs::exists(exe_dir / L"settings.ini", ec)) {
+		fs::copy_file(defaults / L"settings.ini", exe_dir / L"settings.ini", ec);
+		std::printf("Wolverine PC: settings.ini por defecto del port %s\n", ec ? "NO copiado" : "copiado");
+	}
+	const fs::path saves = defaults / L"_SaveData" / L"PPSA03671";
+	if (!fs::is_directory(saves, ec)) return;
+	for (const auto& entry: fs::directory_iterator(saves, ec)) {
+		if (!entry.is_directory()) continue;
+		const fs::path target = exe_dir / L"_SaveData" / L"PPSA03671" / entry.path().filename();
+		if (fs::exists(target, ec)) continue; // the player already has these options
+		fs::create_directories(target.parent_path(), ec);
+		fs::copy(entry.path(), target, fs::copy_options::recursive, ec);
+		std::printf("Wolverine PC: opciones del juego por defecto (%s) %s\n", entry.path().filename().string().c_str(),
+		            ec ? "NO copiadas" : "copiadas");
+	}
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
@@ -200,6 +227,8 @@ int wmain(int argc, wchar_t* argv[]) {
 	const auto exe     = std::filesystem::path(module);
 	const auto exe_dir = exe.parent_path();
 	SetCurrentDirectoryW(exe_dir.c_str()); // caches and logs next to the exe
+
+	WvApplyDefaults(exe_dir); // before the launcher reads settings.ini
 
 	Port::Runtime rt;
 	rt.exe_dir     = WvUtf8(exe_dir.wstring()) + "\\";
