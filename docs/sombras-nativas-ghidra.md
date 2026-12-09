@@ -151,3 +151,16 @@ dibujando y, por draw, compara con lo que él descodificó del PM4 (mismo orden:
 cuando una cascada dé 100 % de coincidencias en N fotogramas se le quita al emulador. El dibujo Vulkan, los
 shaders VS2 y la caché de mallas del híbrido (`rn-sombras.cpp`, `rn-envio.h`) se reutilizan tal cual: cambia solo
 la fuente de los draws (estructuras del juego en vez del PM4).
+
+## 7. Transformada de instancia y tabla R (INVESTIGADO 12-09)
+
+- 0xab57d0 en 0xab5943: `R8 = [inst+0x28]` (= inst[5]) → 0xabc4b0 → 0xabc100(malla, rc, submalla `[e+0x14]`,
+  banderas `[e+0x18]`, inst[5]) → **0xa2c160**: `rc[0x1f] (rc+0xf8) = 48 bits de [inst[5]+8]` = dirección GPU de las
+  constantes de la instancia (transformada). Llega al shader por la ranura R bit 0x200 de `mat+0x3f4`.
+- Tabla R por draw (0xab57d0): array de punteros GPU `rc[0x16..0x1f]` filtrado por `mat+0x3f4`
+  (bit0 rc[0x16] vértices 0x9f80a0, bit1 rc[0x17] vista, …, bit9 rc[0x1f] instancia), y **0x9819d0** la escribe como
+  user-data de 2 dwords (`0x1d0edf0`/`0x1d0cfd0`) en cada etapa activa (bits 0-3 → etapa 2, bit4 → 1, bit5 → 0).
+  Consecuencia para el modo 2: el VS2 traducido que ya usa el híbrido lee lo mismo a través de esa tabla, así que el
+  grabador nativo solo tiene que construir la tabla R (los mismos punteros) y usar el pipeline del programa
+  `mat+0x78+pase*0x38`; el contenido de la transformada no hace falta descodificarlo en la CPU.
+- Teselado: 0xaba900 → 0xa2a150(inst[5]) si `banderas & 8` y no `[ctx+8] & 4`: queda al camino original.
