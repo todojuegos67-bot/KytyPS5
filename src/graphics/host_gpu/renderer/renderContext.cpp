@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "common/systemInfo.h"
 #include "graphics/host_gpu/timeline.h"
 #include "common/floorStats.h"
 #include "common/fpsLog.h"
@@ -789,14 +790,16 @@ void RenderContext::RunGarbageCollector() {
 		             "[mem-census] t=%.0f device %" PRIu64 "/%" PRIu64 " MB short %" PRIu64 " MB | textures %" PRIu64
 		             " MB (pinned %" PRIu64 ", %zu images, pressure at %" PRIu64 ", evictable %zu; gc freed %" PRIu64
 		             " / %" PRIu64 " MB, bindless %" PRIu64 ", written back %" PRIu64 ", trim runs %" PRIu64 " (backoffs %" PRIu64 ", GPU-written left %" PRIu64 ")"
-		             ") | buffers %" PRIu64 " MB (%zu) |%s | evictable %" PRIu64 " MB\n",
+		             ") | buffers %" PRIu64 " MB (%zu) |%s | evictable %" PRIu64 " MB | bda table %" PRIu64 " MB (%s)%s\n",
 		             std::chrono::duration<double>(now - start).count(), graphics.GetDeviceMemoryUsage() >> 20u,
 		             graphics.GetTotalMemoryBudget() >> 20u, graphics.MemoryShortfall() >> 20u,
 		             m_texture_cache.TotalUsedMemory() >> 20u, m_texture_cache.PinnedMemory() >> 20u,
 		             m_texture_cache.ImageCount(), m_texture_cache.PressureThreshold() >> 20u,
 		             m_texture_cache.EvictableCount(), gc.freed, gc.freed_mb, gc.bindless, gc.written_back, gc.trim_runs, gc.trim_backoffs, gc.trim_gpu_skipped,
 		             m_buffer_cache.TotalUsedMemory() >> 20u, m_buffer_cache.BufferCount(),
-		             graphics.DescribeDeviceMemory().c_str(), m_texture_cache.EvictableBytes() >> 20u);
+		             graphics.DescribeDeviceMemory().c_str(), m_texture_cache.EvictableBytes() >> 20u,
+		             m_buffer_cache.BdaTableCommittedBytes() >> 20u, m_buffer_cache.BdaTableSparse() ? "sparse" : "whole",
+		             Common::DescribeProcessMemory().c_str());
 		// v438zn: every third census (30 s), how much of the texture memory is in levels no view
 		// asks for (TextureCache::LevelCensus). KYTY_TEX_LEVELS=0 turns it off.
 		static const bool levels_on = [] {

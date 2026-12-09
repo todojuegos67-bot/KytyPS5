@@ -829,6 +829,32 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		std::fprintf(stderr, "[tex-sparse] KYTY_TEX_SPARSE=%u: sparse textures %s\n", TexSparseMode(),
 		             graphics.sparse_images ? "on" : "not possible on this device (as before)");
 	}
+	// KYTY_BDA_TABLE_SPARSE (default on; =0 as before): the guest address table (768 MB) as a sparse
+	// residency buffer with memory only for the parts a buffer's entries are written to. Needs the
+	// render queue to bind sparse memory and unbound parts to read as zero (residencyNonResidentStrict),
+	// which is what a cleared table holds.
+	if (BdaTableSparseWanted()) {
+		bool     sparse_queue = false;
+		uint32_t family_count = 0;
+		physical_device.getQueueFamilyProperties(&family_count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(family_count);
+		physical_device.getQueueFamilyProperties(&family_count, families.data());
+		sparse_queue = graphics.queue_family < family_count &&
+		               static_cast<bool>(families[graphics.queue_family].queueFlags & vk::QueueFlagBits::eSparseBinding);
+		const bool strict = properties2.properties.sparseProperties.residencyNonResidentStrict == VK_TRUE;
+		graphics.sparse_buffers = sparse_queue && strict && supported_features2.features.sparseBinding == VK_TRUE &&
+		                          supported_features2.features.sparseResidencyBuffer == VK_TRUE;
+		if (graphics.sparse_buffers) {
+			device_features.sparseBinding         = VK_TRUE;
+			device_features.sparseResidencyBuffer = VK_TRUE;
+		} else {
+			std::fprintf(stderr,
+			             "[bda-table] sparse: not possible on this device (sparseBinding=%d sparseResidencyBuffer=%d "
+			             "residencyNonResidentStrict=%d queue=%d): the whole table, as before\n",
+			             supported_features2.features.sparseBinding ? 1 : 0,
+			             supported_features2.features.sparseResidencyBuffer ? 1 : 0, strict ? 1 : 0, sparse_queue ? 1 : 0);
+		}
+	}
 #if !defined(__APPLE__)
 	device_features.depthBounds = VK_TRUE; // unsupported by MoltenVK
 	device_features.depthClamp  = VK_TRUE;

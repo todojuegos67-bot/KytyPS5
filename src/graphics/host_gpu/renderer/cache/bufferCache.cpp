@@ -440,6 +440,12 @@ void BufferCache::ClearBdaPageTableOnce() {
 		std::fprintf(stderr, "[bda-table] left as the device gave it (KYTY_BDA_TABLE_CLEAR=0)\n");
 		return;
 	}
+	if (m_bda_pagetable_buffer.IsSparse()) {
+		// No memory yet: every entry reads zero, and each part gets zeroed memory when bound.
+		std::fprintf(stderr, "[bda-table] sparse: %" PRIu64 " MB committed (no clear needed)\n",
+		             m_bda_pagetable_buffer.CommittedBytes() >> 20u);
+		return;
+	}
 	m_bda_pagetable_buffer.Fill(0, m_bda_pagetable_buffer.Size() & ~uint64_t {3}, 0);
 	std::fprintf(stderr, "[bda-table] guest address table cleared (%" PRIu64 " MB) at tick %" PRIu64 "\n",
 	             m_bda_pagetable_buffer.Size() >> 20u, m_scheduler.CurrentTick());
@@ -477,6 +483,7 @@ uint64_t BufferCache::EnsureResident(Buffer& buffer, uint64_t vaddr, uint64_t si
 		for (auto page = run_begin; page < run_end; page += CACHING_PAGESIZE) {
 			addresses.push_back(buffer.BufferDeviceAddress() + (page - buffer.CpuAddress()));
 		}
+		CommitBdaTable(PageIndex(run_begin) * sizeof(vk::DeviceAddress), addresses.size() * sizeof(vk::DeviceAddress));
 		WriteDataBuffer(m_bda_pagetable_buffer, PageIndex(run_begin) * sizeof(vk::DeviceAddress),
 		                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
 		// v438zt: this writer told neither check; an entry it wrote read as a mismatch later.
@@ -598,6 +605,7 @@ void BufferCache::ChangeRegister(BufferId id) {
 			}
 		}
 		if (!buffer.lazy_resident) {
+			CommitBdaTable(table_offset, addresses.size() * sizeof(vk::DeviceAddress));
 			WriteDataBuffer(m_bda_pagetable_buffer, table_offset,
 			                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
 		}
@@ -1510,6 +1518,38 @@ void BufferCache::DownloadBufferCopies(Buffer& buffer, std::vector<vk::BufferCop
 	}
 }
 
+// KYTY_BDA_TABLE_SPARSE (default on, =0 as before): the guest address table as a sparse buffer
+// when the device allows it (GraphicContext::sparse_buffers), else the whole table as before.
+static Buffer MakeBdaTable(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t size) {
+	vk::Buffer native      = nullptr;
+	uint64_t   granularity = 0;
+	uint32_t   type_bits   = 0;
+	if (BdaTableSparseWanted() && graphics.sparse_buffers) {
+		vk::BufferCreateInfo info {};
+		info.size  = size;
+		info.usage = AllFlags;
+		const std::array<uint32_t, 2> families {graphics.queue_family, graphics.transfer_family};
+		if (graphics.transfer_family != static_cast<uint32_t>(-1)) {
+			info.sharingMode           = vk::SharingMode::eConcurrent;
+			info.queueFamilyIndexCount = 2;
+			info.pQueueFamilyIndices   = families.data();
+		}
+		if (graphics.CreateSparseBuffer(info, native, granularity, type_bits)) {
+			std::fprintf(stderr, "[bda-table] sparse: 0 MB committed of %" PRIu64 " MB (granularity %" PRIu64 " KB)\n",
+			             size >> 20u, granularity >> 10u);
+			return Buffer(graphics, scheduler, native, size, granularity, type_bits, Buffer::SparseResidency {});
+		}
+		std::fprintf(stderr, "[bda-table] sparse: the device made no sparse buffer: the whole table, as before\n");
+	}
+	return Buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, size);
+}
+
+void BufferCache::CommitBdaTable(uint64_t offset, uint64_t size) {
+	if (m_bda_pagetable_buffer.IsSparse() && !m_bda_pagetable_buffer.MakeResident(offset, size)) {
+		EXIT("[bda-table] sparse: no device memory for table 0x%" PRIx64 "+0x%" PRIx64 "\n", offset, size);
+	}
+}
+
 // KYTY_STAGING_BUFFER_MB / KYTY_STREAM_BUFFER_MB: the upload rings' sizes (default 512 / 64). A ring
 // that wraps before the GPU has finished with its oldest part waits for it ([ring-wait]).
 static uint64_t RingMiB(const char* name, uint64_t fallback) {
@@ -1522,8 +1562,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
                          PageManager& page_manager, TextureCache& texture_cache)
     : m_graphics(graphics), m_scheduler(scheduler), m_fault_manager(graphics, scheduler, *this),
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
-      m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
-                             BDA_PAGETABLE_SIZE),
+      m_bda_pagetable_buffer(MakeBdaTable(graphics, scheduler, BDA_PAGETABLE_SIZE)),
       m_memory_tracker(page_manager),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, RingMiB("KYTY_STAGING_BUFFER_MB", 512)),
       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, RingMiB("KYTY_STREAM_BUFFER_MB", 64)),
@@ -3426,6 +3465,22 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 			     " for request 0x%016" PRIx64 "+%" PRIu64 "KB, absorbing %zu buffers, leap=%d\n",
 			     (overlap.end - overlap.begin) >> 20u, overlap.begin, vaddr, size >> 10u, absorbed,
 			     overlap.has_stream_leap ? 1 : 0);
+		}
+		// To wolverine.log (stderr): every mirror of 256 MB or more, with its guest range, to look the
+		// range up in Ghidra (capped at 200 lines).
+		static std::atomic<uint32_t> printed = 0;
+		if (printed.fetch_add(1) < 200) {
+			size_t absorbed = 0;
+			for (auto it = overlap.first; it != overlap.last; ++it) {
+				absorbed++;
+			}
+			std::fprintf(stderr,
+			             "[large-mirror] %" PRIu64 " MB guest 0x%016" PRIx64 "-0x%016" PRIx64 " (%s) for request 0x%016" PRIx64
+			             "+%" PRIu64 " KB, absorbing %zu buffers, leap=%d, tick %" PRIu64 "\n",
+			             (overlap.end - overlap.begin) >> 20u, overlap.begin, overlap.end,
+			             absorbed != 0 ? "joined" : "single", vaddr, size >> 10u, absorbed,
+			             overlap.has_stream_leap ? 1 : 0, m_scheduler.CurrentTick());
+			std::fflush(stderr);
 		}
 	}
 	const auto id = m_slot_buffers.insert(

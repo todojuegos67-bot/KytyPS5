@@ -866,7 +866,63 @@ void Buffer::ReleaseImport() noexcept {
 	m_device_address = 0;
 }
 
+Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::Buffer sparse_buffer, uint64_t size,
+               uint64_t granularity, uint32_t memory_type_bits, SparseResidency)
+    : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(MemoryUsage::DeviceLocal), m_buffer(sparse_buffer),
+      m_size(size), m_sparse_granularity(granularity), m_sparse_type_bits(memory_type_bits) {
+	EXIT_IF(sparse_buffer == nullptr || granularity == 0 || size == 0);
+	const auto chunk = std::max(kSparseChunk, granularity);
+	m_sparse_chunks.assign(static_cast<size_t>((size + chunk - 1) / chunk), false);
+}
+
+bool Buffer::MakeResident(uint64_t offset, uint64_t size) {
+	EXIT_IF(!IsSparse() || offset > m_size || size > m_size - offset);
+	if (size == 0) {
+		return true;
+	}
+	const auto chunk = std::max(kSparseChunk, m_sparse_granularity);
+	const auto first = offset / chunk;
+	const auto last  = (offset + size - 1) / chunk;
+	bool       ok    = true;
+	for (auto c = first; c <= last; c++) {
+		if (m_sparse_chunks[c]) {
+			continue;
+		}
+		// Runs of missing chunks bound at once.
+		auto e = c;
+		while (e + 1 <= last && !m_sparse_chunks[e + 1]) {
+			e++;
+		}
+		const auto begin = c * chunk;
+		auto       end   = std::min((e + 1) * chunk, m_size);
+		end              = (end + m_sparse_granularity - 1) / m_sparse_granularity * m_sparse_granularity;
+		if (m_graphics->BindSparseBufferZeroed(m_buffer, begin, end - begin, m_sparse_type_bits, m_sparse_granularity,
+		                                       m_sparse_allocations)) {
+			for (auto i = c; i <= e; i++) {
+				m_sparse_chunks[i] = true;
+			}
+			m_sparse_committed += end - begin;
+			std::fprintf(stderr, "[bda-table] sparse: +%" PRIu64 " KB at table 0x%" PRIx64 ", %" PRIu64 " MB committed\n",
+			             (end - begin) >> 10u, begin, m_sparse_committed >> 20u);
+		} else {
+			ok = false;
+		}
+		c = e;
+	}
+	return ok;
+}
+
 Buffer::~Buffer() {
+	if (IsSparse()) {
+		m_graphics->WaitSparseBinds();
+		if (m_buffer != nullptr) {
+			m_graphics->device.destroyBuffer(m_buffer, nullptr);
+		}
+		for (auto* allocation: m_sparse_allocations) {
+			vmaFreeMemory(m_graphics->allocator, allocation);
+		}
+		return;
+	}
 	if (m_buffer != nullptr) {
 		FaultMapForgetHandle(static_cast<VkBuffer>(m_buffer));
 	}

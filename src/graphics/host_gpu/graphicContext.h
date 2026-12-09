@@ -210,6 +210,17 @@ struct GraphicContext {
 	std::vector<vk::Fence> sparse_fences;
 	// The sparse features are enabled on the device (set at device creation).
 	bool sparse_images = false;
+	// KYTY_BDA_TABLE_SPARSE: sparseBinding + sparseResidencyBuffer enabled, unbound reads are zero.
+	bool sparse_buffers = false;
+	// A buffer with no memory (sparse residency): its memory alignment and allowed types.
+	[[nodiscard]] bool CreateSparseBuffer(const vk::BufferCreateInfo& info, vk::Buffer& buffer, uint64_t& granularity,
+	                                      uint32_t& memory_type_bits);
+	// Gives [offset, offset + size) of a sparse buffer zero-filled device memory (granularity-aligned).
+	// The memory is zeroed on the device before it is bound, so no reader ever sees anything but zero
+	// there before the caller's own writes; the bind's fence goes to sparse_fences (WaitSparseBinds).
+	[[nodiscard]] bool BindSparseBufferZeroed(vk::Buffer buffer, uint64_t offset, uint64_t size,
+	                                          uint32_t memory_type_bits, uint64_t granularity,
+	                                          std::vector<VmaAllocation>& allocations);
 	// v438zo [vma-frag]: per memory type, the blocks, what is allocated in them and the free space
 	// left inside them (how many free ranges, the largest). Walks the allocator: for the census only.
 	[[nodiscard]] std::string DescribeFragmentation() const;
@@ -295,6 +306,8 @@ struct SparseImageState {
 // KYTY_TEX_SPARSE_VERIFY=1: an exit where a view reaches a level without memory.
 [[nodiscard]] uint32_t TexSparseMode();
 void                   SetTexSparseDefault(uint32_t mode);
+// KYTY_BDA_TABLE_SPARSE: unset or not '0' = wanted (the device may still not allow it).
+[[nodiscard]] bool     BdaTableSparseWanted();
 [[nodiscard]] bool     TexSparseVerify();
 
 struct VulkanImage {

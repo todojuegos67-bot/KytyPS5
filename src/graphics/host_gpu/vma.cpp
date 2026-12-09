@@ -1142,6 +1142,183 @@ void GraphicContext::WaitSparseBinds() {
 	}
 }
 
+bool BdaTableSparseWanted() {
+	static const bool wanted = [] {
+		const char* value = std::getenv("KYTY_BDA_TABLE_SPARSE");
+		return value == nullptr || value[0] != '0';
+	}();
+	return wanted;
+}
+
+bool GraphicContext::CreateSparseBuffer(const vk::BufferCreateInfo& info, vk::Buffer& buffer, uint64_t& granularity,
+                                        uint32_t& memory_type_bits) {
+	buffer = nullptr;
+	if (!sparse_buffers || allocator == nullptr) {
+		return false;
+	}
+	auto create  = info;
+	create.flags |= vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
+	vk::Buffer native = nullptr;
+	if (device.createBuffer(&create, nullptr, &native) != vk::Result::eSuccess) {
+		return false;
+	}
+	vk::MemoryRequirements memory {};
+	device.getBufferMemoryRequirements(native, &memory);
+	if (memory.alignment == 0 || memory.memoryTypeBits == 0 || (memory.alignment & (memory.alignment - 1)) != 0) {
+		device.destroyBuffer(native, nullptr);
+		return false;
+	}
+	buffer           = native;
+	granularity      = memory.alignment;
+	memory_type_bits = memory.memoryTypeBits;
+	return true;
+}
+
+namespace {
+// The one-shot zero fills of BindSparseBufferZeroed, kept until their bind is done.
+struct SparseZeroFill {
+	vk::CommandPool pool      = nullptr;
+	vk::Buffer      alias     = nullptr;
+	vk::Semaphore   semaphore = nullptr;
+	vk::Fence       fence     = nullptr;
+};
+std::mutex                  g_zero_fill_mutex;
+std::vector<SparseZeroFill> g_zero_fills;
+
+void DestroyZeroFill(vk::Device device, const SparseZeroFill& fill) {
+	if (fill.fence) device.destroyFence(fill.fence, nullptr);
+	if (fill.semaphore) device.destroySemaphore(fill.semaphore, nullptr);
+	if (fill.alias) device.destroyBuffer(fill.alias, nullptr);
+	if (fill.pool) device.destroyCommandPool(fill.pool, nullptr);
+}
+} // namespace
+
+bool GraphicContext::BindSparseBufferZeroed(vk::Buffer buffer, uint64_t offset, uint64_t size,
+                                            uint32_t memory_type_bits, uint64_t granularity,
+                                            std::vector<VmaAllocation>& allocations) {
+	EXIT_IF(buffer == nullptr || granularity == 0 || size == 0 || offset % granularity != 0 || size % granularity != 0);
+	// Earlier fills: their binds are done once WaitSparseBinds returns (each bind waited its fill).
+	{
+		std::scoped_lock lock(g_zero_fill_mutex);
+		if (!g_zero_fills.empty()) {
+			WaitSparseBinds();
+			for (const auto& fill: g_zero_fills) {
+				(void)device.waitForFences(1, &fill.fence, VK_TRUE, UINT64_MAX);
+				DestroyZeroFill(device, fill);
+			}
+			g_zero_fills.clear();
+		}
+	}
+	SparseZeroFill fill {};
+	bool           ok = true;
+	// A plain buffer over the same memory, to zero it before the sparse buffer sees it.
+	vk::BufferCreateInfo alias_info {};
+	alias_info.size        = size;
+	alias_info.usage       = vk::BufferUsageFlagBits::eTransferDst;
+	alias_info.sharingMode = vk::SharingMode::eExclusive;
+	ok = device.createBuffer(&alias_info, nullptr, &fill.alias) == vk::Result::eSuccess;
+	vk::MemoryRequirements alias_memory {};
+	if (ok) {
+		device.getBufferMemoryRequirements(fill.alias, &alias_memory);
+		ok = (alias_memory.memoryTypeBits & memory_type_bits) != 0 && alias_memory.size <= size;
+	}
+	VmaAllocation     allocation = nullptr;
+	VmaAllocationInfo placed {};
+	if (ok) {
+		VmaAllocationCreateInfo alloc_info {};
+		alloc_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		VkMemoryRequirements requirements {};
+		requirements.size           = size;
+		requirements.alignment      = std::max<uint64_t>(granularity, alias_memory.alignment);
+		requirements.memoryTypeBits = memory_type_bits & alias_memory.memoryTypeBits;
+		ok = vmaAllocateMemory(allocator, &requirements, &alloc_info, &allocation, &placed) == VK_SUCCESS;
+	}
+	if (ok) {
+		ok = vmaBindBufferMemory(allocator, allocation, static_cast<VkBuffer>(fill.alias)) == VK_SUCCESS;
+	}
+	vk::CommandBuffer command = nullptr;
+	if (ok) {
+		vk::CommandPoolCreateInfo pool_info {};
+		pool_info.flags            = vk::CommandPoolCreateFlagBits::eTransient;
+		pool_info.queueFamilyIndex = queue_family;
+		ok = device.createCommandPool(&pool_info, nullptr, &fill.pool) == vk::Result::eSuccess;
+	}
+	if (ok) {
+		vk::CommandBufferAllocateInfo cb_info {};
+		cb_info.commandPool        = fill.pool;
+		cb_info.level              = vk::CommandBufferLevel::ePrimary;
+		cb_info.commandBufferCount = 1;
+		ok = device.allocateCommandBuffers(&cb_info, &command) == vk::Result::eSuccess;
+	}
+	if (ok) {
+		const vk::SemaphoreCreateInfo semaphore_info {};
+		const vk::FenceCreateInfo     fence_info {};
+		ok = device.createSemaphore(&semaphore_info, nullptr, &fill.semaphore) == vk::Result::eSuccess &&
+		     device.createFence(&fence_info, nullptr, &fill.fence) == vk::Result::eSuccess;
+	}
+	if (ok) {
+		vk::CommandBufferBeginInfo begin {};
+		begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+		ok          = command.begin(&begin) == vk::Result::eSuccess;
+		if (ok) {
+			command.fillBuffer(fill.alias, 0, size, 0);
+			// The zeros are made available before the semaphore signals (it covers all commands).
+			ok = command.end() == vk::Result::eSuccess;
+		}
+	}
+	vk::Fence bind_fence = nullptr;
+	if (ok) {
+		const vk::FenceCreateInfo fence_info {};
+		ok = device.createFence(&fence_info, nullptr, &bind_fence) == vk::Result::eSuccess;
+	}
+	if (ok) {
+		vk::SubmitInfo submit {};
+		submit.commandBufferCount   = 1;
+		submit.pCommandBuffers      = &command;
+		submit.signalSemaphoreCount = 1;
+		submit.pSignalSemaphores    = &fill.semaphore;
+		vk::SparseMemoryBind bind {};
+		bind.resourceOffset = offset;
+		bind.size           = size;
+		bind.memory         = placed.deviceMemory;
+		bind.memoryOffset   = placed.offset;
+		vk::SparseBufferMemoryBindInfo buffer_bind {};
+		buffer_bind.buffer    = buffer;
+		buffer_bind.bindCount = 1;
+		buffer_bind.pBinds    = &bind;
+		vk::BindSparseInfo bind_info {};
+		bind_info.waitSemaphoreCount = 1;
+		bind_info.pWaitSemaphores    = &fill.semaphore;
+		bind_info.bufferBindCount    = 1;
+		bind_info.pBufferBinds       = &buffer_bind;
+		Common::LockGuard lock(queue_mutex);
+		ok = queue.submit(1, &submit, fill.fence) == vk::Result::eSuccess;
+		if (ok) {
+			ok = queue.bindSparse(1, &bind_info, bind_fence) == vk::Result::eSuccess;
+			if (!ok) {
+				// The fill is on its way; let it finish before its resources go.
+				(void)device.waitForFences(1, &fill.fence, VK_TRUE, UINT64_MAX);
+			}
+		}
+	}
+	if (!ok) {
+		if (bind_fence) device.destroyFence(bind_fence, nullptr);
+		DestroyZeroFill(device, fill);
+		if (allocation != nullptr) vmaFreeMemory(allocator, allocation);
+		return false;
+	}
+	{
+		std::scoped_lock lock(sparse_fence_mutex);
+		sparse_fences.push_back(bind_fence); // every later submission waits for it (QueueSubmit)
+	}
+	{
+		std::scoped_lock lock(g_zero_fill_mutex);
+		g_zero_fills.push_back(fill);
+	}
+	allocations.push_back(allocation);
+	return true;
+}
+
 void GraphicContext::DeleteSparseImage(VulkanImage& image, SparseImageState& state) {
 	EXIT_IF(allocator == nullptr || !state.sparse || image.image == nullptr);
 	WaitSparseBinds(); // no bind of this image may still be on its way

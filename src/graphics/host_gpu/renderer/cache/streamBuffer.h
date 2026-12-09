@@ -45,8 +45,21 @@ public:
 	struct ImportHostMemory {};
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
 	       void* host_pointer, vk::BufferUsageFlags flags, uint64_t size, ImportHostMemory);
+	// KYTY_BDA_TABLE_SPARSE: adopts a sparse residency buffer made by GraphicContext::CreateSparseBuffer,
+	// with no memory yet; MakeResident gives parts of it zeroed memory.
+	struct SparseResidency {};
+	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::Buffer sparse_buffer, uint64_t size,
+	       uint64_t granularity, uint32_t memory_type_bits, SparseResidency);
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
+
+	[[nodiscard]] bool     IsSparse() const noexcept { return m_sparse_granularity != 0; }
+	// Bytes of the buffer with memory (sparse), or its size.
+	[[nodiscard]] uint64_t CommittedBytes() const noexcept { return IsSparse() ? m_sparse_committed : m_size; }
+	// Sparse only: [offset, offset + size) has zeroed memory before any command recorded after this
+	// runs (chunks of kSparseChunk). False if the device gave no memory.
+	bool MakeResident(uint64_t offset, uint64_t size);
+	static constexpr uint64_t kSparseChunk = uint64_t {1} << 20u;
 
 	[[nodiscard]] bool IsShared() const noexcept { return m_imported != VK_NULL_HANDLE; }
 	// Frees the import now (its host memory is about to go away); the GPU must be idle.
@@ -113,6 +126,11 @@ private:
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
 	std::span<uint8_t>            m_mapped;
+	uint64_t                      m_sparse_granularity = 0;
+	uint32_t                      m_sparse_type_bits   = 0;
+	uint64_t                      m_sparse_committed   = 0;
+	std::vector<bool>             m_sparse_chunks;
+	std::vector<VmaAllocation>    m_sparse_allocations;
 };
 
 class StreamBuffer final: public Buffer {

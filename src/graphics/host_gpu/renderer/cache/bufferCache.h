@@ -139,6 +139,11 @@ public:
 	// or binding, on the GPU thread (as the fault buffer's, FaultManager::GetFaultBuffer).
 	// KYTY_BDA_TABLE_CLEAR=0: not cleared, as before.
 	void ClearBdaPageTableOnce();
+	// KYTY_BDA_TABLE_SPARSE: bytes of the table with device memory (its size when not sparse).
+	[[nodiscard]] uint64_t BdaTableCommittedBytes() const noexcept { return m_bda_pagetable_buffer.CommittedBytes(); }
+	[[nodiscard]] bool     BdaTableSparse() const noexcept { return m_bda_pagetable_buffer.IsSparse(); }
+	// Sparse table: memory for [offset, offset + size) before entries are written there.
+	void CommitBdaTable(uint64_t offset, uint64_t size);
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
 	// GPU write bitmap (KYTY_WRITE_BITMAP=1, rework.md Phase 2 first step): one bit per 4 KiB
