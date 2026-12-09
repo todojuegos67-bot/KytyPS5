@@ -1028,6 +1028,13 @@ set(gpu_blit_shader_sources
 	"${gpu_tiler_shader_dir}/gpu_escena_vs_9bac8ec6.vert"
 	"${gpu_tiler_shader_dir}/gpu_escena_vs_9ded19b5.vert"
 	"${gpu_tiler_shader_dir}/gpu_escena_vs_bd5db1a6.vert"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_0fa76dcd.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_5ce352f6.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_8a91c798.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_d13d086f.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_vs_3d54893f.vert"
+	"${gpu_tiler_shader_dir}/gpu_escena_vs_701c81c7.vert"
+	"${gpu_tiler_shader_dir}/gpu_escena_vs_f19b3abe.vert"
 )
 file(GLOB gpu_blit_shader_includes CONFIGURE_DEPENDS "${gpu_tiler_shader_dir}/rn_vs2_*.glsl")
 list(APPEND gpu_blit_shader_includes "${gpu_tiler_shader_dir}/gpu_piel_pura.glsl")

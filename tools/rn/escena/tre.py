@@ -50,6 +50,7 @@ class TrE:
             s.start = 0
         s.skip = {}
         s.vccz = {}  # i -> destino: if uniforme (vcc de un v_cmp de dos escalares)
+        s.vccz_carril = set()  # vccz con condicion por carril: rama de la ola (emulador: AnyLane = Ballot != 0)
         for i, x in enumerate(I):
             if i < s.start: continue
             if x.op == 's_cbranch_execz':
@@ -65,7 +66,7 @@ class TrE:
                 for q in c.ops[1:]:
                     q2 = q.replace('-', '').replace('|', '')
                     r = reg(q2)
-                    if r and r[0] == 'v': raise Exception('vccz con condicion por carril %r' % c)
+                    if r and r[0] == 'v': s.vccz_carril.add(i)
                 for k2 in range(i + 1, t):
                     if I[k2].op.startswith('s_cbranch_vccz') or I[k2].op == 's_branch': raise Exception('vccz anidado %r' % I[k2])
                 s.vccz[i] = t
@@ -426,6 +427,13 @@ class TrE:
             for _ in range(cierres.get(i, 0)):
                 ind -= 1
                 w('\t' * ind + '}')
+            if i in s.vccz and i in s.vccz_carril:
+                # (Translate.cpp VccZero = !AnyLane(vcc); spirvEmitterFlow AnyLane = Ballot(vcc) != 0 en el subgrupo: la
+                # region se ejecuta en todos los carriles si alguno tiene vcc, con su exec sin cambiar)
+                w('\t' * ind + 'bool c%d = subgroupAny(m106); // %d: %s (por carril: de la ola, como el emulador)' % (i, i + 1, I[i].text))
+                w('\t' * ind + 'if (c%d) {' % i)
+                ind += 1
+                continue
             if i in s.vccz:
                 w('\t' * ind + 'bool c%d = m106; // %d: %s (uniforme: vcc de dos escalares)' % (i, i + 1, I[i].text))
                 w('\t' * ind + 'if (c%d) {' % i)

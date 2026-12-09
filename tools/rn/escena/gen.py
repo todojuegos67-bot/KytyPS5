@@ -118,6 +118,7 @@ cabecera = '''#version 450
 // desensamblado con llvm-mc --mcpu=gfx1013 y traducido operacion por operacion (tools/rn/escena/tre.py).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_vote : require
 %s
 // (como el emulador, spirvEmitterModule.cpp: SignedZeroInfNanPreserve 32)
 spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
