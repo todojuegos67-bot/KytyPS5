@@ -54,14 +54,23 @@
 #include "native/piel-pura-hecho.h"
 #include "native/rn/rn-envio.h"
 #include "native/rn/rn-sombras-puras.h"
+#include "native/rn/rn-sombras-tex.h"
 
 #if __has_include("gpu_blit_shaders/gpu_rn_sombras_spv.h")
 #include "gpu_blit_shaders/gpu_rn_sombras_spv.h"
 #define SOMBRAS_PURAS_SPV 1
 #endif
+// (12-09h) los PS de sombra que muestrean: el VS con mundo - camara y UV y el PS de fundido / LOD / alfa (los mismos SPV
+// del hibrido F2c, dsSombrasNativas.inc)
+#if __has_include("gpu_blit_shaders/gpu_rn_sombras_uv_spv.h") && __has_include("gpu_blit_shaders/gpu_rn_sombras_ps_spv.h")
+#include "gpu_blit_shaders/gpu_rn_sombras_ps_spv.h"
+#include "gpu_blit_shaders/gpu_rn_sombras_uv_spv.h"
+#define SOMBRAS_PURAS_TEX_SPV 1
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -141,6 +150,71 @@ Cuenta g_c[4];
 // (12-09b) PS de fundido por distancia (render-nativo.h ClaseDePs, desensamblados llvm-mc gfx1013): con su interruptor a 0
 // el PS no descarta nada (s_cbranch_scc0 / v_cmpx_ne_u32 + s_cbranch_execz al final: exp null sin kill) = solo profundidad.
 enum Clase : int8_t { CNo = 0, CMatriz = 1, CCuat = 2, CPsNulo = 3, CPsFObj28 = 4, CPsFObj2C = 5, CPsFTope = 6, CPsFInst = 7, CPsFTope2 = 8 };
+
+// ---- (12-09h) PS de sombra que MUESTREAN (llvm-mc --triple=amdgcn --mcpu=gfx1013 del codigo volcado en los logs
+// 20261209-111926-104 / 113849-693, lineas "PS codigo"). Lista del PS = la empaquetada del VS [Ghidra 0x9819d0]: [1] =
+// rc[0x17] (bufer de camara de la GPU), [2] = filas de la instancia / malla, [3] = constantes del material (mat+0x4e8), [5] =
+// el 6.o bit (S#). Lo que lee cada uno (y como lo replica gpu_rn_sombras_ps.frag):
+//  TA  (134 dwords, misma estructura que b8807462, solo cambian 2 desplazamientos): s_load_dword [3]+0x28 ; s_cmp_lg_u32 0 ;
+//      s_cbranch_scc0 75 (a 0: solo el recorte). Fundido: rel = attr0.x lo/hi, attr0.y lo (+ camara 0x2d0/0x2d4/0x2d8),
+//      centro [3]+0x10/0x14/0x18, lo/hi [3]+0x2c/0x30 (v_sub_sdwa ; v_rcp), uvf = [3]+0x3c * uv + camara[0x300] * [3]+0x40,
+//      ruido image_sample(T# [1]+0xa00, S# [5]+0xb0).x ; v_cmp_gt ruido, t -> descarta. Recorte: uv = attr0.y hi, attr0.z lo ;
+//      a = image_sample(T# [3]+tex, S# [5]+0x170, uv).x ; v_cmp_ge [3]+umbral, a -> descarta.
+//      b8807462 0x280/0x54, 91cb6489 0x260/0x54, df28393c 0x180/0x64, 0e7b26b5 0x1c0/0x54, e31decc3 0x1c0/0x64,
+//      90c6d0d1 0x210/0x54, 4fb5b63d 0x260/0x5c, 66c88302 0x190/0x68.
+//  TAm 4161e213 (137): TA con T# [3]+0x2c0 y v_mul_f32 0.5, [3]+0x5c ; v_cmp_le a, eso (= v_cmp_ge 0.5*umbral, a).
+//  TS  (49): solo recorte, uv = attr0.x: 8e5cee2c 0x50/0x24, 81857665 0x90/0x18, 1ee6d470 0x40/0x14, 1082e110 0xa0/0x24
+//      (render-nativo.h); TSg ead6f248 (44) 0x40/0x10 v_cmp_gt (estricto).
+//  TL  3d203392 (73) / 9697a2ad (79): solo tramado de LOD: instancia attr1.x, filas V# [2]+0x10 (+0, +16, +32: e =
+//      sqrt((x0^2 + x1^2) + x2^2)), umbral V# [2]+0x20 elemento de la instancia, dword camara[0x6ac] (v_lshlrev 2 ; offen),
+//      ruido(T# [1]+0xa00, S# [5]+0xb0) en ((e*u)*2, (e*v)*2) con uv = attr0.y ; v_cmp_ge ruido, umbral -> descarta.
+//  TLA 18cd27fb (87): TL + recorte [3]+0x40 / [3]+0x14 (S# [5]+0x170) combinados: v_cmp_lt ruido, umbral_lod ; v_cndmask
+//      a2 = vcc ? a : 0 ; v_cmp_ge [3]+0x14, a2 -> descarta.
+// Lo que exporta cada VS conocido en param0 (render-nativo.h LayDeVs): e4c165dc / 616745d3 = rel y UV (TA, TAm), 256bc396 /
+// 801ac7ec = (instancia, UV) (TL, TLA), 6eae0a36 / bdce6da3 = UV (TS). Otro par: al juego (motivo PS, "par VS/PS").
+// No van (su VS no es ninguno de estos: attr0.z/.w + attr1): bb2e200a / 3ceb3e22 / 5595b3bc (153-154), bf67d4b0 / bb5cc62f
+// (156), 70b66f5b / a749e7ae / 572e972a (168), 8b353840 (136): esperan las variantes de VS (lineas "VS codigo").
+enum LayVs : uint8_t { LNada = 0, LRelUv = 1, LIdxUv = 2, LUv = 3 };
+enum TipoTex : uint8_t { TA, TAm, TS, TSg, TL, TLA };
+struct PsTex {
+	uint64_t    h;
+	uint32_t    dw;
+	TipoTex     tipo;
+	uint16_t    tex, umbral;
+	const char* nombre;
+};
+constexpr PsTex kPsTex[] = {
+    {0xb88074623c07e164ull, 134, TA, 0x280, 0x54, "b8807462"}, {0x91cb6489222a7504ull, 134, TA, 0x260, 0x54, "91cb6489"},
+    {0xdf28393c0f2dee25ull, 134, TA, 0x180, 0x64, "df28393c"}, {0x0e7b26b54e5f59f5ull, 134, TA, 0x1c0, 0x54, "0e7b26b5"},
+    {0xe31decc35c889fe5ull, 134, TA, 0x1c0, 0x64, "e31decc3"}, {0x90c6d0d10ce36ff4ull, 134, TA, 0x210, 0x54, "90c6d0d1"},
+    {0x4fb5b63da2f19bfcull, 134, TA, 0x260, 0x5c, "4fb5b63d"}, {0x66c883024a4abe91ull, 134, TA, 0x190, 0x68, "66c88302"},
+    {0x4161e213be7a0cd2ull, 137, TAm, 0x2c0, 0x5c, "4161e213"}, {0x8e5cee2c8510450full, 49, TS, 0x50, 0x24, "8e5cee2c"},
+    {0x81857665af3942b3ull, 49, TS, 0x90, 0x18, "81857665"},   {0x1ee6d4706d3426cfull, 49, TS, 0x40, 0x14, "1ee6d470"},
+    {0x1082e1105cacffbfull, 49, TS, 0xa0, 0x24, "1082e110"},   {0xead6f2482701774cull, 44, TSg, 0x40, 0x10, "ead6f248"},
+    {0x3d2033921df47dc2ull, 73, TL, 0, 0, "3d203392"},         {0x9697a2ad0e9761beull, 79, TL, 0, 0, "9697a2ad"},
+    {0x18cd27fb87462cf1ull, 87, TLA, 0x40, 0x14, "18cd27fb"}};
+constexpr uint32_t kPsTexN = sizeof(kPsTex) / sizeof(kPsTex[0]);
+int TexDe(uint64_t h, uint32_t dw) {
+	for (uint32_t i = 0; i < kPsTexN; ++i)
+		if (kPsTex[i].h == h && kPsTex[i].dw == dw) return static_cast<int>(i);
+	return -1;
+}
+LayVs LayDe(uint64_t vh) {
+	switch (vh) {
+		case 0xe4c165dcd83b4abcull:
+		case 0x616745d3501f6db6ull: return LRelUv;
+		case 0x256bc396593a5d4dull:
+		case 0x801ac7ec765c979aull: return LIdxUv;
+		case 0x6eae0a36b904060bull:
+		case 0xbdce6da36e0d4c87ull: return LUv;
+		default: return LNada; // (12-09h) variantes de VS: aqui su export cuando haya su codigo ("VS codigo" del log)
+	}
+}
+LayVs LayDeTipo(TipoTex t) { return t == TA || t == TAm ? LRelUv : t == TL || t == TLA ? LIdxUv : LUv; }
+// Contadores globales (12-09h): NATIVOS por clase de PS (0 nulo / fundido apagado, 1 .. kPsTexN los que muestrean) y fallos.
+std::atomic<uint64_t> g_nat_clase[1 + kPsTexN] {};
+std::atomic<uint64_t> g_tex_fallo[SombrasTex::FallosN] {};
+std::atomic<uint64_t> g_tex_par {0}, g_tex_datos {0}, g_tex_uv {0}, g_tex_lod_sin {0}; // (par VS/PS, datos, UV, LOD > 1)
 bool ProgramHash(uint64_t addr, uint64_t& hash, uint32_t& dw) { // (FNV-1a hasta s_endpgm, como render-nativo.h)
 	hash = 0xcbf29ce484222325ull;
 	dw   = 0;
@@ -284,8 +358,29 @@ struct Vk {
 	VkPipelineLayout      layout = VK_NULL_HANDLE;
 	VkDescriptorSetLayout set    = VK_NULL_HANDLE;
 	VkPipeline            pipe   = VK_NULL_HANDLE;
+	// (12-09h) PS que muestrean: gpu_rn_sombras_uv.vert + gpu_rn_sombras_ps.frag; UBO de camara (VS+FS) + ruido + alfa
+	// (combined image sampler, empujados), 112 B de empuje (VS+FS); UV en el enlace 1 con su formato (uno por pipeline:
+	// R16G16 SFLOAT / UNORM / SNORM, R32G32 SFLOAT) y su paso dinamico (vkCmdBindVertexBuffers2).
+	VkPipelineLayout      layout_t = VK_NULL_HANDLE;
+	VkDescriptorSetLayout set_t    = VK_NULL_HANDLE;
+	VkPipeline            pipe_t[4] {};
 };
 Vk g_vk;
+// (formato del V# de la UV -> pipeline; como UvFormato de rn-sombras.cpp: DST_SEL x = X, y = Y) -1: no se sabe
+int UvPipe(uint32_t word3, uint32_t& bytes) {
+	if ((word3 & 0x3fu) != (4u | 5u << 3u)) return -1;
+	switch ((word3 >> 12u) & 0x7fu) {
+		case 29: bytes = 4; return 0;  // 16_16 Float
+		case 71: bytes = 8; return 0;  // 16_16_16_16 Float (x, y)
+		case 23: bytes = 4; return 1;  // 16_16 UNorm
+		case 24: bytes = 4; return 2;  // 16_16 SNorm
+		case 64: bytes = 8; return 3;  // 32_32 Float
+		case 74: bytes = 12; return 3; // 32_32_32 Float (x, y)
+		case 77: bytes = 16; return 3; // 32_32_32_32 Float (x, y)
+		default: return -1;
+	}
+}
+constexpr VkFormat kUvFmt[4] = {VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R32G32_SFLOAT};
 
 bool IniciarVk() {
 	std::lock_guard lk(g_vk.mx);
@@ -382,6 +477,72 @@ bool IniciarVk() {
 	const VkResult r = D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pc, nullptr, &g_vk.pipe);
 	D.vkDestroyShaderModule(dev, vs, nullptr);
 	if (r != VK_SUCCESS) g_vk.pipe = VK_NULL_HANDLE;
+#if defined(SOMBRAS_PURAS_TEX_SPV)
+	// (12-09h) los de los PS que muestrean: mismo estado, + PS, + la UV (enlace 1, paso dinamico)
+	if (g_vk.pipe != VK_NULL_HANDLE && D.vkCmdBindVertexBuffers2 != nullptr) {
+		const VkDescriptorSetLayoutBinding bt[3] = {
+		    {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+		    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+		    {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+		VkDescriptorSetLayoutCreateInfo st_i {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+		st_i.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+		st_i.bindingCount = 3;
+		st_i.pBindings    = bt;
+		VkPushConstantRange        prt {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 112};
+		VkPipelineLayoutCreateInfo lit {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+		lit.setLayoutCount         = 1;
+		lit.pSetLayouts            = &g_vk.set_t;
+		lit.pushConstantRangeCount = 1;
+		lit.pPushConstantRanges    = &prt;
+		VkShaderModule           vsu = VK_NULL_HANDLE, fsp = VK_NULL_HANDLE;
+		VkShaderModuleCreateInfo mu {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+		mu.codeSize = sizeof(GPU_RN_SOMBRAS_UV_SPV);
+		mu.pCode    = GPU_RN_SOMBRAS_UV_SPV;
+		VkShaderModuleCreateInfo mp {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+		mp.codeSize = sizeof(GPU_RN_SOMBRAS_PS_SPV);
+		mp.pCode    = GPU_RN_SOMBRAS_PS_SPV;
+		if (D.vkCreateDescriptorSetLayout(dev, &st_i, nullptr, &g_vk.set_t) == VK_SUCCESS &&
+		    D.vkCreatePipelineLayout(dev, &lit, nullptr, &g_vk.layout_t) == VK_SUCCESS &&
+		    D.vkCreateShaderModule(dev, &mu, nullptr, &vsu) == VK_SUCCESS && D.vkCreateShaderModule(dev, &mp, nullptr, &fsp) == VK_SUCCESS) {
+			VkPipelineShaderStageCreateInfo sts[2] {};
+			sts[0]        = st;
+			sts[0].module = vsu;
+			sts[1]        = st;
+			sts[1].stage  = VK_SHADER_STAGE_FRAGMENT_BIT;
+			sts[1].module = fsp;
+			const VkVertexInputBindingDescription vbt[2] = {{0, 12, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 4, VK_VERTEX_INPUT_RATE_VERTEX}};
+			VkVertexInputAttributeDescription     vat[2] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 1, VK_FORMAT_R16G16_SFLOAT, 0}};
+			VkPipelineVertexInputStateCreateInfo  vit {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+			vit.vertexBindingDescriptionCount   = 2;
+			vit.pVertexBindingDescriptions      = vbt;
+			vit.vertexAttributeDescriptionCount = 2;
+			vit.pVertexAttributeDescriptions    = vat;
+			const VkDynamicState dyt[] = {VK_DYNAMIC_STATE_VIEWPORT,          VK_DYNAMIC_STATE_SCISSOR,          VK_DYNAMIC_STATE_DEPTH_BIAS,
+			                              VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,  VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+			                              VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,   VK_DYNAMIC_STATE_CULL_MODE,         VK_DYNAMIC_STATE_FRONT_FACE,
+			                              VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
+			VkPipelineDynamicStateCreateInfo dyi {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+			dyi.dynamicStateCount = static_cast<uint32_t>(sizeof(dyt) / sizeof(dyt[0]));
+			dyi.pDynamicStates    = dyt;
+			VkGraphicsPipelineCreateInfo pt = pc;
+			pt.stageCount        = 2;
+			pt.pStages           = sts;
+			pt.pVertexInputState = &vit;
+			pt.pDynamicState     = &dyi;
+			pt.layout            = g_vk.layout_t;
+			for (uint32_t f = 0; f < 4; ++f) {
+				vat[1].format = kUvFmt[f];
+				if (D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pt, nullptr, &g_vk.pipe_t[f]) != VK_SUCCESS)
+					g_vk.pipe_t[f] = VK_NULL_HANDLE;
+			}
+		}
+		if (vsu != VK_NULL_HANDLE) D.vkDestroyShaderModule(dev, vsu, nullptr);
+		if (fsp != VK_NULL_HANDLE) D.vkDestroyShaderModule(dev, fsp, nullptr);
+	}
+	std::printf("[sombras-puras] (12-09h) pipelines de los PS que muestrean (uv.vert + ps.frag, UV f16/un16/sn16/f32): %s %s %s %s\n",
+	            g_vk.pipe_t[0] != VK_NULL_HANDLE ? "SI" : "NO", g_vk.pipe_t[1] != VK_NULL_HANDLE ? "SI" : "NO",
+	            g_vk.pipe_t[2] != VK_NULL_HANDLE ? "SI" : "NO", g_vk.pipe_t[3] != VK_NULL_HANDLE ? "SI" : "NO");
+#endif
 	std::printf("[sombras-puras] pipeline propio (gpu_rn_sombras.vert, D32, estado dinamico): %s\n", g_vk.pipe != VK_NULL_HANDLE ? "SI" : "NO");
 	std::fflush(stdout);
 	return g_vk.pipe != VK_NULL_HANDLE;
@@ -664,7 +825,22 @@ struct Dib {
 	uint32_t     cuenta = 0, inicio = 0, isz = 2;
 	uint32_t     cull = 0, cara = 0, bias = 0;
 	float        cte = 0, pend = 0;
-	float        push[16] {};
+	float        push[28] {}; // (r0, r1, r2, pad; con PS que muestrea ademas f0, f1, f2: gpu_rn_sombras_ps.frag)
+	// (12-09h) PS que muestrea: pipeline por formato de la UV (-1: el de solo profundidad), la UV (enlace 1) y las dos
+	// texturas (indices en Cas::tex: ruido en el enlace 1, alfa en el 2; sin una, la otra en los dos)
+	int          pipe_t = -1;
+	VkBuffer     uvb    = VK_NULL_HANDLE;
+	VkDeviceSize uvo = 0, uvs = 0;
+	int          t_ruido = -1, t_alfa = -1;
+	uint32_t     clase   = 0; // (0 nulo / fundido apagado; 1 + indice de kPsTex)
+};
+// (12-09h) Una textura (T# + S#) que muestrea algun draw de la cascada: buscada una vez por cascada, FIJADA en la cache
+// (SombrasTex::Buscar) hasta que la lista se recicla; su vista se crea al grabar.
+struct TexCas {
+	uint32_t            t[8] {}, smp[4] {};
+	SombrasTex::Textura x;
+	uint64_t            sampler = 0;
+	VkImageView         vista   = VK_NULL_HANDLE;
 };
 struct Cas {
 	int64_t*             rc = nullptr;
@@ -675,6 +851,9 @@ struct Cas {
 	std::vector<void*>   fijadas;     // (VkBuffer de MallasPuras fijados: se sueltan al reciclar la lista o ya si no hay lista)
 	std::vector<void*>   copias;      // (Copia fijadas: igual, con CopiaSoltar)
 	std::vector<uint64_t> pieles;     // (salidas del skinning nativo fijadas: PielSombras::Soltar)
+	std::vector<TexCas>  tex;         // (12-09h) texturas fijadas de los PS que muestrean (SombrasTex::Soltar)
+	bool                 tex_en_lista = false; // (las fijaciones ya pasaron a la lista: las suelta al reciclarse)
+	std::vector<std::pair<uint64_t, uint32_t>> tex_mal; // (T# + S# que no se pudieron: hash -> motivo)
 	std::vector<uint8_t> grabadas[2]; // (copias de las entradas grabadas: [0] listas 0/1 (pase 0), [1] lista 3 (pase 0xc))
 	Cas*                 prev = nullptr;
 };
@@ -730,6 +909,48 @@ bool Rasterizado(const Cas& s, uint32_t sel, Dib& d) {
 	g_c[s.c].slope.store(d.pend, std::memory_order_relaxed);
 	g_c[s.c].cte.store(desp, std::memory_order_relaxed);
 	return true;
+}
+
+// (12-09h) Los pipelines hechos (una vez, en el primer pase que los pide); true si el de solo profundidad existe.
+std::atomic<bool> g_vk_listo {false};
+bool VkListo() {
+	if (!g_vk_listo.load(std::memory_order_acquire)) {
+		(void)IniciarVk();
+		std::lock_guard lk(g_vk.mx);
+		if (!g_vk.hecho) return false;
+		g_vk_listo.store(true, std::memory_order_release);
+	}
+	return g_vk.pipe != VK_NULL_HANDLE;
+}
+// (12-09h) La textura (T# + S#) de un PS que muestrea: la ya fijada en esta cascada, o buscada y fijada ahora. -1: no se
+// puede (cada draw que la pide cuenta su motivo y va al juego).
+int TexCasDe(Cas& s, const uint32_t* t, const uint32_t* smp) {
+	for (size_t i = 0; i < s.tex.size(); ++i)
+		if (std::memcmp(s.tex[i].t, t, 32) == 0 && std::memcmp(s.tex[i].smp, smp, 16) == 0) return static_cast<int>(i);
+	uint64_t hm = 0xcbf29ce484222325ull;
+	for (uint32_t i = 0; i < 12; ++i) hm = (hm ^ (i < 8 ? t[i] : smp[i - 8])) * 0x100000001b3ull;
+	for (const auto& m: s.tex_mal)
+		if (m.first == hm) {
+			g_tex_fallo[m.second].fetch_add(1, std::memory_order_relaxed);
+			return -1;
+		}
+	TexCas tc;
+	std::memcpy(tc.t, t, 32);
+	std::memcpy(tc.smp, smp, 16);
+	uint32_t f = SombrasTex::FOcupada;
+	if (SombrasTex::Buscar(t, &tc.x, &f)) {
+		tc.sampler = SombrasTex::Sampler(smp, tc.x.lod_ok);
+		if (tc.sampler != 0) {
+			s.tex.push_back(tc);
+			return static_cast<int>(s.tex.size() - 1);
+		}
+		SombrasTex::Soltar(tc.x.id);
+		f = SombrasTex::FSampler;
+	}
+	if (f >= SombrasTex::FallosN) f = SombrasTex::FOcupada;
+	g_tex_fallo[f].fetch_add(1, std::memory_order_relaxed);
+	if (f != SombrasTex::FOcupada) s.tex_mal.emplace_back(hm, f); // (ocupada: el siguiente draw lo vuelve a intentar)
+	return -1;
 }
 
 // Una entrada: true = anotada para el dibujo nativo (el juego no la emite). Solo lecturas de la RAM del juego.
@@ -845,11 +1066,21 @@ bool Anotar(Cas& s, uint64_t e) {
 	uint64_t    ph = 0, pcode = 0;
 	uint32_t    pdw = 0;
 	const Clase cp = ClaseDe(ps, true, &ph, &pdw, &pcode);
+	int         tx = -1; // (12-09h) PS que muestrea: indice en kPsTex
+	uint64_t    pk[10] {};
+	uint32_t    np = 0;
 	if (cp != CPsNulo) {
 		if (cp < CPsFObj28) {
-			NotaPsDesc(ph, pdw, pcode);
-			k.ps_desconocido.fetch_add(1, std::memory_order_relaxed);
-			return mal(MPs);
+			tx = TexDe(ph, pdw);
+			if (tx < 0) {
+				NotaPsDesc(ph, pdw, pcode);
+				k.ps_desconocido.fetch_add(1, std::memory_order_relaxed);
+				return mal(MPs);
+			}
+			if (LayDe(vh) != LayDeTipo(kPsTex[tx].tipo)) { // (lo que el PS lee de param0 no es lo que exporta este VS)
+				g_tex_par.fetch_add(1, std::memory_order_relaxed);
+				return mal(MPs);
+			}
 		}
 		// [Ghidra 0x9819d0] la MISMA tabla empaquetada va a todas las etapas (FUN_01d0cfd0 por etapa, param_2 igual): la
 		// "lista del PS" es la del VS. Por cada bit de mat+0x3f4 su valor de rc, como lo deja 0xab57d0 para este draw:
@@ -857,9 +1088,8 @@ bool Anotar(Cas& s, uint64_t e) {
 		// mat+0x510 != 0 (0xa84ee0; si es 0, rc[0x1a] es el de otro draw: al juego), b6 = *(u48)(*(sub+0x40 o
 		// *(0x2f0a5f8)+0x580)+8) (0x9f80a0 -> 0x9f6c10), b9 = *(item[5]+8) (0xa2c160); b1 b2 b5 b7 b8 no los toca ningun
 		// draw (0xab57d0/0xabc4b0/0xa84ee0): los del pase, ya en rc.
-		uint64_t pk[10] {};
-		uint32_t np = 0;
-		for (uint32_t b = 0; b < 10 && np < 4; ++b) {
+		const uint32_t np_max = tx >= 0 ? 6u : 4u; // (12-09h: los que muestrean leen hasta [5], el S#)
+		for (uint32_t b = 0; b < 10 && np < np_max; ++b) {
 			if (((bits >> b) & 1u) == 0) continue;
 			uint64_t x = static_cast<uint64_t>(s.rc[0x16 + b]);
 			if (b == 0) x = vt;
@@ -881,8 +1111,10 @@ bool Anotar(Cas& s, uint64_t e) {
 			}
 			pk[np++] = x & M48;
 		}
-		bool activo = true;
-		if (cp == CPsFInst) {
+		bool activo = tx < 0;
+		if (tx >= 0) {
+			// (12-09h) PS que muestrea: sus datos al final (con la malla ya resuelta: lo que fija va a la lista)
+		} else if (cp == CPsFInst) {
 			// (render-nativo.h, 8db9a746: v_cmpx_ne_u32 0, +152 del elemento de la instancia en el V# de (lista PS)[2]+0x10;
 			// instancia = s10 + instance_id = 0, como las filas del VS aqui)
 			uint32_t pv[4] {}, g = 0;
@@ -908,7 +1140,7 @@ bool Anotar(Cas& s, uint64_t e) {
 			k.ps_fundido_activo.fetch_add(1, std::memory_order_relaxed);
 			return mal(MPs);
 		}
-		k.ps_sin_fundido.fetch_add(1, std::memory_order_relaxed);
+		if (tx < 0) k.ps_sin_fundido.fetch_add(1, std::memory_order_relaxed);
 	}
 	const uint64_t vbase   = v[0] | (uint64_t {v[1] & 0xffffu} << 32u);
 	const uint32_t vstride = (v[1] >> 16u) & 0x3fffu;
@@ -1009,6 +1241,102 @@ bool Anotar(Cas& s, uint64_t e) {
 		d.vo = 0;
 	}
 	if (d.vb == VK_NULL_HANDLE || d.ib == VK_NULL_HANDLE) return mal(MMalla);
+	if (tx >= 0) {
+		// (12-09h) Lo que el PS lee, como cada uno lo lee (ver kPsTex): [1] = pk[1] (bufer de camara de la GPU: el T# del
+		// ruido en +0xa00 lo escribe la CPU ahi), [2] = pk[2], [3] = pk[3], [5] = pk[5]; camara[0x6ac] del bloque de la
+		// vista (rc[0x20]: lo que la DCB copia a [1] antes de esta cascada). Instancia 0 (s10 = 0, como las filas del VS).
+		const PsTex& pt = kPsTex[tx];
+		const auto   sin_datos = [&]() {
+            g_tex_datos.fetch_add(1, std::memory_order_relaxed);
+            return mal(MPs);
+		};
+		if (np < 6) return sin_datos();
+		float    f[12] {};
+		uint32_t flags = 0;
+		bool     ruido = false, alfa = false;
+		if (pt.tipo == TA || pt.tipo == TAm) {
+			uint32_t g = 0;
+			if (!Lee(g, pk[3] + 0x28)) return sin_datos();
+			if (g != 0) { // (fundido por objeto encendido)
+				float centro[3] {}, rango[2] {}, uvp[2] {};
+				if (!LeeN(centro, pk[3] + 0x10, sizeof(centro)) || !LeeN(rango, pk[3] + 0x2c, sizeof(rango)) ||
+				    !LeeN(uvp, pk[3] + 0x3c, sizeof(uvp)))
+					return sin_datos();
+				flags |= 1u;
+				f[0] = rango[0], f[1] = rango[1], f[2] = centro[0], f[3] = centro[1], f[4] = centro[2], f[5] = uvp[0], f[6] = uvp[1];
+				ruido = true;
+			}
+		}
+		if (pt.tipo == TL || pt.tipo == TLA) {
+			uint32_t pv[8] {}, sel = 0;
+			float    umbral = 0.0f, c0[3] {};
+			if (!LeeN(pv, pk[2] + 0x10, sizeof(pv))) return sin_datos();
+			const uint64_t pbase = pv[0] | (uint64_t {pv[1] & 0xffffu} << 32u), b2 = pv[4] | (uint64_t {pv[5] & 0xffffu} << 32u);
+			const uint32_t pstride = (pv[1] >> 16u) & 0x3fffu, st2 = (pv[5] >> 16u) & 0x3fffu;
+			if (pstride < 36u || pv[2] == 0 || st2 == 0 || pv[6] == 0 || !Lee(sel, (static_cast<uint64_t>(s.rc[0x20]) & M48) + 0x6ac) ||
+			    4ull * sel + 4u > st2 || !Lee(umbral, b2 + 4ull * sel) || !Lee(c0[0], pbase) || !Lee(c0[1], pbase + 16u) ||
+			    !Lee(c0[2], pbase + 32u))
+				return sin_datos();
+			volatile float e2 = c0[0] * c0[0]; // (v_mul ; v_mac ; v_mac sin fusionar ; v_sqrt)
+			const float    e1 = c0[1] * c0[1];
+			e2                = e2 + e1;
+			const float e3    = c0[2] * c0[2];
+			e2                = e2 + e3;
+			f[7]              = umbral;
+			f[8]              = std::sqrt(static_cast<float>(e2));
+			if (pt.tipo == TLA) {
+				flags |= 16u, ruido = alfa = true;
+			} else if (umbral > 1.0f) {
+				g_tex_lod_sin.fetch_add(1, std::memory_order_relaxed); // (ruido UNORM <= 1 < umbral: no descarta nada)
+			} else {
+				flags |= 2u, ruido = true;
+			}
+		}
+		if (pt.tipo == TA || pt.tipo == TAm || pt.tipo == TS || pt.tipo == TSg) {
+			flags |= pt.tipo == TSg ? 12u : 4u;
+			alfa = true;
+		}
+		uint32_t tn[8] {}, sn[4] {}, ta[8] {}, sa[4] {};
+		if (alfa) {
+			float u = 0.0f;
+			if (!Lee(u, pk[3] + pt.umbral) || !LeeN(ta, pk[3] + pt.tex, sizeof(ta)) || !LeeN(sa, pk[5] + 0x170, sizeof(sa)))
+				return sin_datos();
+			f[9] = pt.tipo == TAm ? 0.5f * u : u; // (4161e213: v_mul_f32 0.5 ; v_cmp_le a, eso)
+		}
+		if (ruido && (!LeeN(tn, pk[1] + 0xa00, sizeof(tn)) || !LeeN(sn, pk[5] + 0xb0, sizeof(sn)))) return sin_datos();
+		std::memcpy(&f[10], &flags, 4);
+		if (flags != 0) {
+			uint32_t uvv[4] {}, eb = 0;
+			// (la transicion de la textura la hace el emulador en su primario: solo en hibrido)
+			if (!RnEnvio::Hibrido() || !VkListo() || !LeeN(uvv, (vt & M48) + 0x40, sizeof(uvv))) return sin_datos();
+			const int      pu  = UvPipe(uvv[3], eb);
+			const uint64_t uvb = uvv[0] | (uint64_t {uvv[1] & 0xffffu} << 32u);
+			const uint32_t uvs = (uvv[1] >> 16u) & 0x3fffu;
+			if (pu < 0 || g_vk.pipe_t[pu] == VK_NULL_HANDLE || uvs < eb || uvv[2] < v[2] || uvb == 0) {
+				g_tex_uv.fetch_add(1, std::memory_order_relaxed);
+				return mal(MPs);
+			}
+			const uint64_t           uvbytes = uint64_t {uvv[2] - 1u} * uvs + eb;
+			const MallasPuras::Vista vu      = MallasPuras::Buscar(uvb, uvbytes);
+			if (!vu) {
+				MallasPuras::Pedir(uvb, uvbytes);
+				k.malla_vb.fetch_add(1, std::memory_order_relaxed);
+				return mal(MMalla);
+			}
+			s.fijadas.push_back(vu.buffer);
+			if (vu.offset % 4 != 0) return mal(MIndice);
+			d.uvb = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vu.buffer));
+			d.uvo = vu.offset;
+			d.uvs = uvs;
+			if (d.uvb == VK_NULL_HANDLE) return mal(MMalla);
+			if (ruido && (d.t_ruido = TexCasDe(s, tn, sn)) < 0) return mal(MPs);
+			if (alfa && (d.t_alfa = TexCasDe(s, ta, sa)) < 0) return mal(MPs);
+			d.pipe_t = pu;
+			std::memcpy(&d.push[16], f, sizeof(f));
+			d.clase = 1u + static_cast<uint32_t>(tx);
+		}
+	}
+	g_nat_clase[d.clase].fetch_add(1, std::memory_order_relaxed);
 	s.dib.push_back(d);
 	if (modo_v == 1) k.anim_vieja_nat.fetch_add(1, std::memory_order_relaxed);
 	if (modo_v == 2) k.anim_rec_nat.fetch_add(1, std::memory_order_relaxed);
@@ -1025,8 +1353,12 @@ void SoltarTodas(Cas& s) {
 	s.copias.clear();
 	for (uint64_t c: s.pieles) PielSombras::Soltar(c);
 	s.pieles.clear();
+	if (!s.tex_en_lista)
+		for (const TexCas& t: s.tex) SombrasTex::Soltar(t.x.id);
+	s.tex.clear();
 }
 void PielSoltar(void* p) { PielSombras::Soltar(reinterpret_cast<uint64_t>(p)); }
+void TexSoltar(void* p) { SombrasTex::Soltar(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p))); }
 
 // Graba la lista ENTERA de un tiron (como el hibrido en OnClose). nullptr: no se pudo (nada grabado; lo dibuja el juego).
 RnEnvio::Lista* GrabarLista(Cas& s) {
@@ -1049,6 +1381,40 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 	s.copias.clear();
 	for (uint64_t c: s.pieles) RnEnvio::AlReciclar(l, &PielSoltar, reinterpret_cast<void*>(c));
 	s.pieles.clear();
+	// (12-09h) texturas de los PS que muestrean: su vista (como TextureViewInfo: 2D, capa 0, niveles del T#, mapeo del
+	// DST_SEL; destruida al reciclar la lista), su fijacion pasa a la lista y la transicion a SHADER_READ_ONLY la hace el
+	// emulador al ejecutar el tramo (Recurso::transito_emu, emu_tipo 1: la imagen fijada existe siempre).
+	for (TexCas& t: s.tex) {
+		VkImageViewCreateInfo ci {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+		ci.image            = reinterpret_cast<VkImage>(t.x.imagen);
+		ci.viewType         = VK_IMAGE_VIEW_TYPE_2D;
+		ci.format           = static_cast<VkFormat>(t.x.formato);
+		ci.components       = {static_cast<VkComponentSwizzle>(t.x.mapeo[0]), static_cast<VkComponentSwizzle>(t.x.mapeo[1]),
+		                       static_cast<VkComponentSwizzle>(t.x.mapeo[2]), static_cast<VkComponentSwizzle>(t.x.mapeo[3])};
+		ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, t.x.nivel, t.x.niveles, 0, 1};
+		if (RnEnvio::D().vkCreateImageView(RnEnvio::g_dev.device, &ci, nullptr, &t.vista) != VK_SUCCESS) {
+			t.vista = VK_NULL_HANDLE;
+			RnEnvio::Descartar(l); // (las vistas hechas se destruyen al reciclarla; las fijaciones las suelta SoltarTodas)
+			return nullptr;
+		}
+		RnEnvio::AlReciclar(l, &DestruirVista, reinterpret_cast<void*>(t.vista));
+	}
+	for (size_t i = 0; i < s.tex.size(); ++i) {
+		const TexCas& t = s.tex[i];
+		RnEnvio::AlReciclar(l, &TexSoltar, reinterpret_cast<void*>(static_cast<uintptr_t>(t.x.id)));
+		bool repetida = false; // (la misma imagen con otro sampler: una transicion)
+		for (size_t j = 0; j < i && !repetida; ++j) repetida = s.tex[j].x.id == t.x.id;
+		if (repetida) continue;
+		RnEnvio::Recurso r;
+		r.clave        = uint64_t {t.x.id} | (uint64_t {t.x.gen} << 32u);
+		r.imagen       = reinterpret_cast<VkImage>(t.x.imagen);
+		r.rango        = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+		r.uso          = RnEnvio::UsoMuestreo();
+		r.transito_emu = true;
+		r.emu_tipo     = 1;
+		RnEnvio::Usa(l, r);
+	}
+	s.tex_en_lista = true;
 	const VkImageView vista = VistaDe(l, dst.imagen, capa); // (VkResult comprobado dentro; destruida al reciclar la lista)
 	const RnEnvio::Subida cam = RnEnvio::Subir(l, 0x720, 256);
 	const uint64_t bloque = static_cast<uint64_t>(s.rc[0x20]) & M48; // [Ghidra 0xa04801: la vista de esta cascada]
@@ -1103,6 +1469,7 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 	D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout, 0, 1, &w);
 	uint64_t ras = ~0ull;
 	for (const Dib& d: s.dib) {
+		if (d.pipe_t >= 0) continue; // (12-09h: los que muestrean, despues: solo profundidad, el orden no cambia el resultado)
 		uint32_t ct = 0, pd = 0;
 		std::memcpy(&ct, &d.cte, 4);
 		std::memcpy(&pd, &d.pend, 4);
@@ -1117,6 +1484,51 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		D.vkCmdBindVertexBuffers(cb, 0, 1, &d.vb, &d.vo);
 		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 		D.vkCmdPushConstants(cb, g_vk.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, d.push);
+		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
+	}
+	// (12-09h) Los que muestrean (gpu_rn_sombras_uv.vert + gpu_rn_sombras_ps.frag). Profundidad con GREATER_OR_EQUAL y
+	// escritura: el valor final de cada texel es el maximo de lo que pasa, igual en cualquier orden.
+	int pipe_puesto = -1, tr_puesta = -2, ta_puesta = -2;
+	for (const Dib& d: s.dib) {
+		if (d.pipe_t < 0) continue;
+		if (d.pipe_t != pipe_puesto) {
+			pipe_puesto = d.pipe_t;
+			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_t[d.pipe_t]);
+		}
+		const int tr = d.t_ruido >= 0 ? d.t_ruido : d.t_alfa, ta = d.t_alfa >= 0 ? d.t_alfa : d.t_ruido;
+		if (tr != tr_puesta || ta != ta_puesta) {
+			tr_puesta = tr, ta_puesta = ta;
+			const TexCas&         xr = s.tex[static_cast<size_t>(tr)];
+			const TexCas&         xa = s.tex[static_cast<size_t>(ta)];
+			VkDescriptorImageInfo ii[2] {{reinterpret_cast<VkSampler>(xr.sampler), xr.vista, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+			                             {reinterpret_cast<VkSampler>(xa.sampler), xa.vista, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+			VkWriteDescriptorSet  wt[3] {};
+			wt[0]                 = w;
+			for (uint32_t q = 1; q < 3; ++q) {
+				wt[q].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+				wt[q].dstBinding      = q;
+				wt[q].descriptorCount = 1;
+				wt[q].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+				wt[q].pImageInfo      = &ii[q - 1];
+			}
+			D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout_t, 0, 3, wt);
+		}
+		uint32_t ct = 0, pd = 0;
+		std::memcpy(&ct, &d.cte, 4);
+		std::memcpy(&pd, &d.pend, 4);
+		const uint64_t r = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias} << 3u) ^ (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u);
+		if (r != ras) {
+			ras = r;
+			D.vkCmdSetCullMode(cb, d.cull);
+			D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
+			D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
+			D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+		}
+		const VkBuffer     bufs[2] = {d.vb, d.uvb};
+		const VkDeviceSize offs[2] = {d.vo, d.uvo}, pasos[2] = {12, d.uvs};
+		D.vkCmdBindVertexBuffers2(cb, 0, 2, bufs, offs, nullptr, pasos);
+		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+		D.vkCmdPushConstants(cb, g_vk.layout_t, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 112, d.push);
 		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
 	}
 	D.vkCmdEndRendering(cb);
@@ -1203,6 +1615,25 @@ void Informe() {
 			if (e.h.load() != 0 && at < sizeof(vsl) - 48)
 				at += static_cast<size_t>(std::snprintf(vsl + at, sizeof(vsl) - at, " %016llx(%u)=%llu", static_cast<unsigned long long>(e.h.load()),
 				                                        e.dw.load(), static_cast<unsigned long long>(e.n.load())));
+		{ // (12-09h) NATIVOS por clase de PS y fallos de los que muestrean
+			char   cl[1400] {};
+			size_t a2 = static_cast<size_t>(std::snprintf(cl, sizeof(cl), " nulo/fundido-apagado %llu",
+			                                              static_cast<unsigned long long>(g_nat_clase[0].load())));
+			for (uint32_t q = 0; q < kPsTexN && a2 < sizeof(cl) - 40; ++q)
+				a2 += static_cast<size_t>(std::snprintf(cl + a2, sizeof(cl) - a2, " %s %llu", kPsTex[q].nombre,
+				                                        static_cast<unsigned long long>(g_nat_clase[1 + q].load())));
+			std::printf("[sombras-puras] (12-09h) NATIVOS por clase de PS (draws acumulados):%s\n", cl);
+			a2 = 0, cl[0] = 0;
+			for (uint32_t q = 0; q < SombrasTex::FallosN && a2 < sizeof(cl) - 40; ++q)
+				a2 += static_cast<size_t>(std::snprintf(cl + a2, sizeof(cl) - a2, " %s %llu", SombrasTex::kFallo[q],
+				                                        static_cast<unsigned long long>(g_tex_fallo[q].load())));
+			std::printf("[sombras-puras] (12-09h) PS que muestrean, al juego (draws acumulados): textura no encontrada por motivo:%s | "
+			            "par VS/PS distinto %llu | sin datos %llu | UV (formato / tamano / sin pipeline) %llu | LOD sin tramado "
+			            "(umbral > 1, nativo sin PS) %llu | tramos sin imagen al ejecutar (todos los pases) %llu\n",
+			            cl, static_cast<unsigned long long>(g_tex_par.load()), static_cast<unsigned long long>(g_tex_datos.load()),
+			            static_cast<unsigned long long>(g_tex_uv.load()), static_cast<unsigned long long>(g_tex_lod_sin.load()),
+			            static_cast<unsigned long long>(RnEnvio::g_tramos_sin_transito.load(std::memory_order_relaxed)));
+		}
 		std::printf("[sombras-puras] PS desconocidos (motivo PS, FNV hasta s_endpgm (dwords)=draws acumulados; buscar en E:\\dsdump):%s\n",
 		            at == 0 ? " ninguno" : vsl);
 		for (uint32_t q = 0; q < 16; ++q) { // (12-09e) codigo de cada PS desconocido, una vez

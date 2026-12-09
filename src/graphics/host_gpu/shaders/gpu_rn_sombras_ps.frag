@@ -18,6 +18,11 @@
 //    8e5cee2c (+0x50, +0x24) (49 dwords, v_cmp_ge); S# lista[5]+0x170.
 //  3 RECORTE ALFA (b8807462: T# lista[3]+0x280, umbral [3]+0x54 ; 8b353840: T# [3]+0x140, umbral [3]+0x34; S# lista[5]+0x170):
 //      a = image_sample(T#, S#, uv).x ; v_cmp_ge umbral, a -> descarta
+//  4 (12-09h, sombras-puras) TRAMADO DE LOD + RECORTE ALFA COMBINADOS (18cd27fb87462cf1, 87 dwords; bit 16; con la UV de
+//    attr0.y e instancia attr1.x: VS 256bc396 / 801ac7ec): a = image_sample(T# [3]+0x40, S# [5]+0x170, uv).x ;
+//      n = ruido(e*u*2, e*v*2) ; v_cmp_lt n, umbral_lod ; v_cndmask a2 = vcc ? a : 0 ; v_cmp_ge umbral, a2 -> descarta
+//    (4161e213be7a0cd2, 137: el recorte de b8807462 con T# [3]+0x2c0 y v_cmp_le a, 0.5*[3]+0x5c = v_cmp_ge 0.5*umbral, a:
+//    el hilo del juego pasa el umbral ya multiplicado por 0.5, exacto)
 // Las muestras van todas arriba (en el PS original el exec vuelve al de cuadricula entera antes de cada image_sample: las
 // derivadas son las de los cuatro pixeles) y el descarte al final, como s_andn2 + exp ... vm.
 layout(location = 0) in vec3 rel;
@@ -83,5 +88,9 @@ void main() {
 	if ((flags & 2u) != 0u) mata = mata || n2 >= draw.f1.w;
 	// (12-08f) bit 8: ead6f2482701774c compara ESTRICTO (v_cmp_gt umbral, a); los demas v_cmp_ge.
 	if ((flags & 4u) != 0u) mata = mata || ((flags & 8u) != 0u ? draw.f2.y > a : draw.f2.y >= a);
+	if ((flags & 16u) != 0u) {
+		const float a2 = n2 < draw.f1.w ? a : 0.0;
+		mata = mata || draw.f2.y >= a2;
+	}
 	if (mata) discard;
 }

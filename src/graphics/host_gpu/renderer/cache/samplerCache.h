@@ -20,6 +20,7 @@ class SamplerCache {
 public:
 	explicit SamplerCache(GraphicContext& graphics): m_graphics(graphics) {
 		EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+		Publicar();
 	}
 	~SamplerCache();
 	KYTY_CLASS_NO_COPY(SamplerCache);
@@ -42,6 +43,8 @@ public:
 	struct Recent;
 
 private:
+	// (sombras-puras =2, native/rn/rn-sombras-tex.h) FindSamplerMt para el hilo del juego.
+	void              Publicar();
 	static SamplerKey MakeKey(const ShaderSamplerResource& r, bool& lod_bias, bool& no_force_af);
 
 	struct SamplerKeyHash {

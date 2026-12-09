@@ -720,6 +720,18 @@ public:
 	// (cualquier hilo, sin esperar: m_lock por try_lock) y su transicion en el hilo de render al ejecutar la limpieza.
 	bool NatLimpiezaBuscar(uint64_t address, bool depth, void* out);
 	bool NatLimpiezaTransitar(uint64_t address, uint64_t vk_image, uint32_t layout, uint64_t access, void* cmd);
+	// (sombras-puras =2, texturas: native/rn/rn-sombras-tex.h) La imagen muestreada de un T# (hilo del juego, try_lock),
+	// FIJADA hasta NatTexturaSoltar (EraseRetired no la destruye mientras); su transicion a SHADER_READ_ONLY al ejecutar.
+	bool NatTexturaBuscar(const uint32_t* t, void* out, uint32_t* fallo);
+	void NatTexturaSoltar(uint32_t id);
+	bool NatTexturaTransitar(uint32_t id, uint32_t gen, uint64_t vk_image, void* cmd);
+
+private:
+	std::mutex                             m_nat_pin_mx;
+	std::unordered_map<uint32_t, uint32_t> m_nat_pins; // (indice de ImageId -> fijaciones; con m_nat_pin_mx)
+	[[nodiscard]] bool                     NatFijada(uint32_t id);
+
+public:
 };
 
 } // namespace Libs::Graphics

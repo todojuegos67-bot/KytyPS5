@@ -96,6 +96,7 @@ std::atomic<uint64_t>& H1TexVmBytes() { // (H1, KYTY_H1_TEX_VM) bytes tomados po
 #include "ram-guard.h"
 #include "native/rn/rn-sombras-puras.h"
 #include "native/rn/rn-limpieza-pura.h" // (limpieza-pura)
+#include "native/rn/rn-sombras-tex.h"   // (sombras-puras: texturas de los PS de sombra)
 
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_write_window_handoff_mode {0};
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_image_granules_mode {0};
@@ -605,6 +606,16 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 		return static_cast<TextureCache*>(tc)->NatLimpiezaTransitar(a, im, l, ac, cmd);
 	}, std::memory_order_relaxed);
 	::LimpiezaPura::g_tc.store(this, std::memory_order_release);
+	// (sombras-puras =2) la imagen muestreada de un T# (fijada), su suelta y su transicion al ejecutar
+	::SombrasTex::g_buscar.store([](void* tc, const uint32_t* t, ::SombrasTex::Textura* o, uint32_t* f) {
+		return static_cast<TextureCache*>(tc)->NatTexturaBuscar(t, static_cast<void*>(o), f);
+	}, std::memory_order_relaxed);
+	::SombrasTex::g_soltar.store([](void* tc, uint32_t id) { static_cast<TextureCache*>(tc)->NatTexturaSoltar(id); },
+	                             std::memory_order_relaxed);
+	::SombrasTex::g_transitar.store([](void* tc, uint32_t id, uint32_t gen, uint64_t im, void* cmd) {
+		return static_cast<TextureCache*>(tc)->NatTexturaTransitar(id, gen, im, cmd);
+	}, std::memory_order_relaxed);
+	::SombrasTex::g_tc.store(this, std::memory_order_release);
 }
 
 bool TextureCache::NatLimpiezaBuscar(uint64_t address, bool depth, void* out_v) {
@@ -663,6 +674,113 @@ bool TextureCache::NatLimpiezaTransitar(uint64_t address, uint64_t vk_image, uin
 		return true;
 	}
 	return false;
+}
+
+bool TextureCache::NatFijada(uint32_t id) {
+	std::lock_guard lk(m_nat_pin_mx);
+	return m_nat_pins.contains(id);
+}
+
+void TextureCache::NatTexturaSoltar(uint32_t id) {
+	std::lock_guard lk(m_nat_pin_mx);
+	if (auto it = m_nat_pins.find(id); it != m_nat_pins.end() && --it->second == 0) m_nat_pins.erase(it);
+}
+
+// Como ResolveTextureUncached + TextureViewInfo + SelectSampledColorView (descriptors.cpp) para un T# 2D muestreado, sin
+// crear nada: solo una imagen que ya exista. Lo llama un hilo del juego dentro de 0xa13e60: ocupado -> el draw al juego.
+bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fallo) {
+	auto*      out = static_cast<::SombrasTex::Textura*>(out_v);
+	const auto no  = [fallo](uint32_t f) {
+		*fallo = f;
+		return false;
+	};
+	ShaderTextureResource d;
+	std::memcpy(d.fields, t, sizeof(d.fields));
+	const uint64_t address = d.Base40();
+	if (address == 0 || address >= TRACKER_ADDRESS_SIZE || !GuestRange {address, 1}.Valid()) return no(::SombrasTex::FNulo);
+	const auto tile = d.TileMode();
+	if (d.Type() != Prospero::ImageType::kColor2D || d.BaseArray5() != 0 || d.MetaCompress() || tile == Prospero::TileMode::kDepth)
+		return no(::SombrasTex::FTipo);
+	const uint32_t max_mip = d.MaxMip(), base = d.BaseLevel(), last = std::min<uint32_t>(d.LastLevel(), max_mip);
+	if (base > last) return no(::SombrasTex::FNiveles);
+	const auto format = d.Format();
+	if (!TextureFormatSupported(format)) return no(::SombrasTex::FConversion);
+	const auto surface = TextureGetSurfaceFormatInfo(format);
+	if (surface.conversion_format != Prospero::BufferFormat::kInvalid || surface.vk_format == vk::Format::eUndefined)
+		return no(::SombrasTex::FConversion);
+	if (!IsValidImageSwizzle(d.DstSelXYZW())) return no(::SombrasTex::FSwizzle);
+	const uint32_t width = static_cast<uint32_t>(d.Width5()) + 1u, height = static_cast<uint32_t>(d.Height5()) + 1u;
+	std::unique_lock lock {m_lock, std::try_to_lock};
+	if (!lock.owns_lock()) return no(::SombrasTex::FOcupada);
+	if (!MayStartAt(address) || !m_image_starts.contains(address)) return no(::SombrasTex::FSinImagen);
+	// La imagen VIVA muestreada (GuestTexture: solo la lee la GPU), del mismo formato, tamano y con los niveles de la vista.
+	// Varias (alias de otra forma): la de max_mip + 1 niveles y 1 capa; si aun hay mas de una, nada (el draw al juego).
+	ImageId elegida {};
+	int     prio = -1, empate = 0;
+	for (const auto id: FindImagesInRegion(address, 1, false)) {
+		auto* im = m_slot_images.try_get(id);
+		if (im == nullptr || im->info.data.address != address || !im->registered || im->depth_id || im->CreateFailed() ||
+		    im->backing.image == nullptr || im->backing.sparse != nullptr || !GuestTexture(*im) || im->binding.needs_rebind ||
+		    im->binding.force_general || im->info.IsVolume() || im->info.guest_format != format ||
+		    im->info.extent.width != width || im->info.extent.height != height || im->info.resources.levels <= last ||
+		    im->info.tile_mode != tile)
+			continue;
+		const int p = (im->info.resources.levels == max_mip + 1u ? 2 : 0) + (im->info.resources.layers == 1u ? 1 : 0);
+		if (p > prio) prio = p, elegida = id, empate = 0;
+		else if (p == prio) ++empate;
+	}
+	if (prio < 0) return no(::SombrasTex::FNoCasa);
+	if (empate != 0) return no(::SombrasTex::FAmbigua);
+	auto* im = m_slot_images.try_get(elegida);
+	if (im->backing.format != surface.vk_format) return no(::SombrasTex::FFormato);
+	const vk::ComponentMapping m = TextureGetComponentMapping(d.DstSelXYZW(), surface.host_to_storage);
+	// (LodBiasImageReason: 2D BC de 512+ y 8+ niveles que la GPU no escribio)
+	// (sin IsRegionGpuModified / HasGpuWrittenImageOverlap: toman m_lock, que ya esta tomado; su misma pregunta aqui)
+	bool gpu = false;
+	for (const auto o: FindImagesInRegion(address, im->info.data.size, false)) {
+		const auto* oi = m_slot_images.try_get(o);
+		if (oi != nullptr && (oi->IsGpuModified() || oi->IsStencilModified())) gpu = true;
+	}
+	im = m_slot_images.try_get(elegida);
+	const bool lod_ok = im->info.IsBlock() && !im->info.IsDepth() && im->info.resources.layers <= 6u &&
+	                    std::max(width, height) >= 512u && im->info.resources.levels >= 8u && !im->binding.is_target && !gpu;
+	{
+		std::lock_guard lk(m_nat_pin_mx);
+		++m_nat_pins[elegida.index];
+	}
+	out->imagen   = reinterpret_cast<uint64_t>(static_cast<VkImage>(im->backing.image));
+	out->id       = elegida.index;
+	out->gen      = elegida.generation;
+	out->formato  = static_cast<uint32_t>(surface.vk_format);
+	out->nivel    = base;
+	out->niveles  = last - base + 1u;
+	out->mapeo[0] = static_cast<uint8_t>(m.r);
+	out->mapeo[1] = static_cast<uint8_t>(m.g);
+	out->mapeo[2] = static_cast<uint8_t>(m.b);
+	out->mapeo[3] = static_cast<uint8_t>(m.a);
+	out->lod_ok   = lod_ok;
+	return true;
+}
+
+bool TextureCache::NatTexturaTransitar(uint32_t id_index, uint32_t gen, uint64_t vk_image, void* cmd) {
+	if (cmd == nullptr || vk_image == 0) return false;
+	std::scoped_lock lock {m_lock}; // (hilo de render: como NatLimpiezaTransitar)
+	const ImageId id {id_index, gen};
+	auto*         im = m_slot_images.try_get(id);
+	// (fijada: el hueco no se ha borrado ni reutilizado; aunque se haya desregistrado, su VkImage vive)
+	if (im == nullptr || im->backing.image == nullptr || reinterpret_cast<uint64_t>(static_cast<VkImage>(im->backing.image)) != vk_image)
+		return false;
+	if (im->registered) {
+		TrackImage(id);
+		if (im->IsBufferModified() || im->IsCpuDirty()) InitializeImage(id);
+		im = m_slot_images.try_get(id);
+		if (im == nullptr || im->backing.image == nullptr || reinterpret_cast<uint64_t>(static_cast<VkImage>(im->backing.image)) != vk_image)
+			return false;
+	}
+	m_scheduler.EndRendering();
+	im->Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderSampledRead, {},
+	            vk::CommandBuffer {static_cast<VkCommandBuffer>(cmd)});
+	return true;
 }
 
 bool TextureCache::NatDestinoSombras(uint64_t address, void* out_v) {
@@ -9104,6 +9222,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 void TextureCache::EraseRetired() {
 	std::erase_if(m_retired, [&](const auto& retired) {
 		if (!Spec::PacketsPassed(retired.second)) return false;
+		if (NatFijada(retired.first.index)) return false; // (sombras-puras: una lista nativa aun la muestrea)
 		if (const auto* gone = m_slot_images.try_get(retired.first)) RtNativo::Baja(gone->serial); // (RT-NATIVO)
 		m_slot_images.erase(retired.first);
 		m_erase_epoch.fetch_add(1, std::memory_order_release);

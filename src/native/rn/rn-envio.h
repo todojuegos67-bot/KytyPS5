@@ -185,6 +185,9 @@ struct Recurso {
 	// en vez de una barrera de aqui; `clave` = direccion del juego de la imagen. Si no puede (imagen ya destruida), el
 	// tramo que la declara NO se ejecuta (nunca una VkImage muerta).
 	bool                    transito_emu = false;
+	// (sombras-puras) con transito_emu: 0 = imagen por direccion (`clave`, limpieza-pura); 1 = textura FIJADA de la cache
+	// (sombras-tex: `clave` = ImageId, indice | generacion << 32) a SHADER_READ_ONLY.
+	uint8_t                 emu_tipo = 0;
 };
 
 // ======================================================================================================================

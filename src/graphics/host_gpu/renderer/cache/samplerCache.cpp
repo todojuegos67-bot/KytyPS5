@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
+#include "native/rn/rn-sombras-tex.h"
 
 #include "common/assert.h"
 
@@ -80,6 +81,7 @@ static float TextureLodBiasEnv() {
 }
 
 SamplerCache::~SamplerCache() {
+	if (::SombrasTex::g_sc.load(std::memory_order_acquire) == this) ::SombrasTex::g_sc.store(nullptr, std::memory_order_release);
 	for (const auto& [key, sampler]: m_samplers) {
 		(void)key;
 		m_graphics.device.destroySampler(sampler, nullptr);
@@ -145,6 +147,21 @@ struct SamplerCache::Recent {
 static thread_local std::array<SamplerCache::Recent, 64> t_recent_samplers {};
 
 // (desc-mt) GetSampler's hit from any thread; nullptr = not created yet (the render thread creates it: GetSampler).
+void SamplerCache::Publicar() {
+	// Como NativeSamplerDescriptor sin comparacion de profundidad ni filtrado puntual forzado (PS de sombras que muestrean
+	// color); sesgo de LOD como LodBiasForSampler (imagen que lo admite + S# de escena); AF forzado como sin KYTY_NIEBLA_FIX
+	// (imagen 2D que la GPU no escribe).
+	::SombrasTex::g_sampler.store([](void* sc, const uint32_t* w, bool lod_ok) -> uint64_t {
+		ShaderSamplerResource r;
+		std::memcpy(r.fields, w, sizeof(r.fields));
+		r.fields[0] &= ~(0x7u << 12u);
+		const bool lod_bias = lod_ok && TextureLodBias() != 0.0f && !LodBiasLegacyAll() && IsSceneSampler(r);
+		const vk::Sampler s = static_cast<SamplerCache*>(sc)->FindSamplerMt(r, lod_bias, false);
+		return reinterpret_cast<uint64_t>(static_cast<VkSampler>(s));
+	}, std::memory_order_relaxed);
+	::SombrasTex::g_sc.store(this, std::memory_order_release);
+}
+
 vk::Sampler SamplerCache::FindSamplerMt(const ShaderSamplerResource& r, bool lod_bias, bool no_force_af) {
 	const SamplerKey key  = MakeKey(r, lod_bias, no_force_af);
 	auto&            slot = t_recent_samplers[SamplerKeyHash {}(key) % t_recent_samplers.size()];
