@@ -61,6 +61,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -107,8 +108,8 @@ bool LeeN(void* out, uint64_t addr, uint64_t n) {
 constexpr uint64_t M48 = 0xffffffffffffull;
 
 // ---- contadores por cascada ----
-enum Motivo : uint32_t { MPiel, MTeselado, MAnimada, MCarga, MBits, MSinInst, MVs, MPs, MMalla, MVert, MInst, MIndice, MRas, MOtro, MotivosN };
-constexpr const char* kMotivo[MotivosN] = {"piel", "teselado", "animada", "carga", "tabla", "sin_instancia", "VS", "PS", "sin_malla",
+enum Motivo : uint32_t { MPiel, MTeselado, MAnimada, MSkinGpu, MReciente, MCarga, MBits, MSinInst, MVs, MPs, MMalla, MVert, MInst, MIndice, MRas, MOtro, MotivosN };
+constexpr const char* kMotivo[MotivosN] = {"piel", "teselado", "animada", "skin_gpu", "reciente", "carga", "tabla", "sin_instancia", "VS", "PS", "sin_malla",
                                            "vertices", "instancia", "indices", "rasterizado", "otro"};
 struct Cuenta {
 	std::atomic<uint64_t> llamadas {0}, entradas {0}, nativos {0}, juego {0}, grab_ns {0}, listas {0}, sin_lista {0},
@@ -327,6 +328,123 @@ VkImageView VistaDe(RnEnvio::Lista* l, uint64_t imagen, uint32_t capa) {
 	return vista;
 }
 
+// ---- copias de vertices por fotograma (DynamicVertexData) como vertex buffer propio ----
+// [Ghidra 0x9f70a0 DynamicVertexData::Init(CMesh, mascara, ObjectAllocatorHelper, BufferInfoStruct, char* mem)] Por cada
+// bit de la mascara un CBuffer (0x909460, flags 0x804) sobre `mem` (memoria del objeto de render, 0x9d8cc3), cuenta =
+// vertices de la CMesh (*CMesh), stride del BufferInfoStruct, alineado a 16. Solo hay DOS bufferes de posicion (A = el
+// del bit 1, B = el del bit 9); las 4 tablas de 0x60 B (DVD+0x28 + k*0x60: 11 punteros a CBuffer + en +0x58 la tabla de
+// V# de 0xb0 B) los cruzan: k=0 pos A, k=1 pos B, k=2 pos A / prev B, k=3 pos B / prev A. Viven lo que vive el objeto.
+// Escriben la posicion:
+//  - 0x9f8380 (cola de 0xabe120, tipo DMA): sube el sello de la copia vieja (+0x1c/+0x20 = fotograma) y 0x914b90 ->
+//    0x912e60 = DMA_DATA desde memoria de la CPU. En el emulador (CommandProcessor::DmaData -> BufferCache::CopyBuffer)
+//    una copia entre memoria que la GPU no escribio se hace EN LA RAM del juego (CopyGuestMemory): los bytes estan ahi.
+//  - 0x9f8930 / 0x9f8b30 (compute de skinning, desde 0xabe910 / 0xabebf0): solo los subs con su bit en la mascara
+//    *(mesh+0x150)+8 o +0xc (bt ecx, idx en 0xabeb43 / 0xabee43). Esos bytes solo existen en la GPU: siempre al juego.
+// Aqui: una copia "vieja" (su sello <= fotograma - kMargen, ya traducida por el hilo de render) y NO de compute se sube
+// UNA vez (RAM del juego -> VkBuffer propio, sin cache del emulador ni vigilancia) y se reusa mientras su sello no cambie.
+// El sello lo pone el propio juego al reescribir (0x9f8380): no hace falta comparar bytes.
+struct Copia {
+	uint64_t      base = 0, bytes = 0, dvd = 0, uso = 0;
+	uint32_t      sello = 0, fijas = 0;
+	bool          muerta = false;
+	VkBuffer      buf = VK_NULL_HANDLE;
+	VmaAllocation mem = nullptr;
+};
+struct Copias {
+	std::mutex                           mx;
+	std::unordered_map<uint64_t, Copia*> por_base;
+	uint64_t                             vivos = 0, fot = 0, fot_bytes = 0;
+	uint32_t                             fot_altas = 0;
+	std::atomic<uint64_t>                altas {0}, altas_bytes {0}, altas_ns {0}, aciertos {0}, sin_sitio {0}, fallos {0}, bajas {0};
+};
+Copias             g_cp;
+constexpr uint32_t kMargen     = 4;                      // (fotogramas: K=3 en vuelo + 1; el DMA ya esta en la RAM)
+constexpr uint64_t kCpTope     = uint64_t {192} << 20u;  // VRAM total de copias
+constexpr uint64_t kCpFotBytes = uint64_t {6} << 20u;    // subida maxima por fotograma (sin tirones)
+constexpr uint32_t kCpFotAltas = 48;
+constexpr uint64_t kCpEdad     = 600;                    // fotogramas sin usar -> fuera
+
+void CopiaDestruir(Copia* c) {
+	if (c->buf != VK_NULL_HANDLE && RnEnvio::g_dev.allocator != nullptr) vmaDestroyBuffer(RnEnvio::g_dev.allocator, c->buf, c->mem);
+	g_cp.bajas.fetch_add(1, std::memory_order_relaxed);
+	delete c;
+}
+void CopiaRetirar(Copia* c) { // (con g_cp.mx)
+	c->muerta = true;
+	g_cp.vivos -= c->bytes;
+	if (c->fijas == 0) CopiaDestruir(c);
+}
+void CopiaSoltar(void* p) { // (RnEnvio::AlReciclar: la GPU ya no la usa por esa lista)
+	auto* c = static_cast<Copia*>(p);
+	bool  fuera = false;
+	{
+		std::lock_guard lk(g_cp.mx);
+		fuera = --c->fijas == 0 && c->muerta;
+	}
+	if (fuera) CopiaDestruir(c);
+}
+// Fijada (soltar con CopiaSoltar) o nullptr (al juego).
+Copia* CopiaDe(uint64_t base, uint64_t bytes, uint64_t dvd, uint32_t sello, uint64_t fot) {
+	{
+		std::lock_guard lk(g_cp.mx);
+		if (fot != g_cp.fot) {
+			g_cp.fot = fot, g_cp.fot_bytes = 0, g_cp.fot_altas = 0;
+			for (auto it = g_cp.por_base.begin(); it != g_cp.por_base.end();) {
+				if (it->second->uso + kCpEdad < fot) {
+					CopiaRetirar(it->second);
+					it = g_cp.por_base.erase(it);
+				} else {
+					++it;
+				}
+			}
+		}
+		if (auto it = g_cp.por_base.find(base); it != g_cp.por_base.end()) {
+			Copia* c = it->second;
+			if (c->bytes == bytes && c->dvd == dvd && c->sello == sello) {
+				++c->fijas, c->uso = fot;
+				g_cp.aciertos.fetch_add(1, std::memory_order_relaxed);
+				return c;
+			}
+			CopiaRetirar(c); // (reescrita por el juego u otro objeto en esa memoria)
+			g_cp.por_base.erase(it);
+		}
+		if (RnEnvio::g_dev.allocator == nullptr || g_cp.vivos + bytes > kCpTope || g_cp.fot_bytes + bytes > kCpFotBytes ||
+		    g_cp.fot_altas >= kCpFotAltas) {
+			g_cp.sin_sitio.fetch_add(1, std::memory_order_relaxed);
+			return nullptr;
+		}
+		g_cp.vivos += bytes, g_cp.fot_bytes += bytes, ++g_cp.fot_altas;
+	}
+	const uint64_t t0 = RnEnvio::AhoraNs();
+	auto*          c  = new Copia;
+	c->base = base, c->bytes = bytes, c->dvd = dvd, c->sello = sello, c->uso = fot, c->fijas = 1;
+	VkBufferCreateInfo b {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+	b.size        = bytes;
+	b.usage       = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+	b.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VmaAllocationCreateInfo a {};
+	a.usage = VMA_MEMORY_USAGE_AUTO; // (VRAM visible si hay ReBAR; si no, RAM del sistema)
+	a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+	VmaAllocationInfo info {};
+	bool ok = vmaCreateBuffer(RnEnvio::g_dev.allocator, &b, &a, &c->buf, &c->mem, &info) == VK_SUCCESS && info.pMappedData != nullptr &&
+	          LeeN(info.pMappedData, base, bytes) && vmaFlushAllocation(RnEnvio::g_dev.allocator, c->mem, 0, VK_WHOLE_SIZE) == VK_SUCCESS;
+	std::lock_guard lk(g_cp.mx);
+	if (ok && g_cp.por_base.contains(base)) ok = false; // (otro hilo la subio a la vez: esta fuera, ese draw al juego)
+	if (!ok) {
+		g_cp.vivos -= bytes;
+		g_cp.fallos.fetch_add(1, std::memory_order_relaxed);
+		c->fijas = 0;
+		if (c->buf != VK_NULL_HANDLE) vmaDestroyBuffer(RnEnvio::g_dev.allocator, c->buf, c->mem);
+		delete c;
+		return nullptr;
+	}
+	g_cp.por_base.emplace(base, c);
+	g_cp.altas.fetch_add(1, std::memory_order_relaxed);
+	g_cp.altas_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	g_cp.altas_ns.fetch_add(RnEnvio::AhoraNs() - t0, std::memory_order_relaxed);
+	return c;
+}
+
 // ---- estado de la cascada en curso ----
 // (12-09, cierre en la niebla x3: logs 070739 / 071705 / 082244) ANTES: el estado era un thread_local que cada Gancho
 // ponia a cero, y la lista de Vulkan quedaba ABIERTA (BeginRendering) desde la primera entrada hasta la vuelta de
@@ -354,6 +472,7 @@ struct Cas {
 	uint64_t             t0 = 0;
 	std::vector<Dib>     dib;
 	std::vector<void*>   fijadas;     // (VkBuffer de MallasPuras fijados: se sueltan al reciclar la lista o ya si no hay lista)
+	std::vector<void*>   copias;      // (Copia fijadas: igual, con CopiaSoltar)
 	std::vector<uint8_t> grabadas[2]; // (copias de las entradas grabadas: [0] listas 0/1 (pase 0), [1] lista 3 (pase 0xc))
 	Cas*                 prev = nullptr;
 };
@@ -437,17 +556,29 @@ bool Anotar(Cas& s, uint64_t e) {
 	// anterior; si no, sus vertices estan quietos y se busca esa misma copia (si no es malla nativa: sin_malla).
 	uint64_t vtab = cmesh + 0x238;
 	bool     vieja = false;
+	uint32_t sello = 0, fot = 0;
 	if (anim != 0) {
-		uint32_t st[2] {}, fot = 0;
+		uint32_t st[2] {};
 		if (!LeeN(st, anim + 0x1c, 8)) return mal(MOtro);
 		const uint32_t ult = st[0] < st[1] ? st[1] : st[0];
 		if (ult != 0) {
 			if (!Lee(fot, static_cast<uint64_t>(s.rc[2]) + 0x78)) return mal(MOtro);
 			if (ult + 1u >= fot) return mal(MAnimada); // (reescrita este fotograma o el anterior: el juego)
+			// [Ghidra 0xabe8a0/0xabe910, 0xabeb80/0xabebf0] compute de skinning (0x9f8930 / 0x9f8b30) solo para los subs con
+			// su bit en *(mesh+0x150)+8 / +0xc: esos vertices solo existen en la GPU -> al juego.
+			uint64_t piel = 0;
+			if (!Lee(piel, mesh + 0x150)) return mal(MOtro);
+			if (piel != 0) {
+				uint32_t mk[2] {};
+				if (!LeeN(mk, piel + 8, 8)) return mal(MOtro);
+				if ((((mk[0] | mk[1]) >> (static_cast<uint32_t>(sub_i) & 31u)) & 1u) != 0) return mal(MSkinGpu);
+			}
+			if (ult + kMargen > fot) return mal(MReciente); // (su DMA puede no estar aun en la RAM: el juego)
 			uint64_t copias = 0;
 			if (!Lee(copias, sub + 0x30) || copias == 0) return mal(MOtro);
 			vtab  = copias + (st[0] < st[1] ? 0x60u : 0u);
 			vieja = true;
+			sello = ult;
 			k.anim_vieja.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
@@ -503,14 +634,26 @@ bool Anotar(Cas& s, uint64_t e) {
 	const MallasPuras::Vista vi     = MallasPuras::BuscarRanura(cmesh, 0, &ibytes);
 	if (!vi) return mal(MMalla);
 	s.fijadas.push_back(vi.buffer);
-	const MallasPuras::Vista vv = MallasPuras::Buscar(vbase, uint64_t {v[2]} * 12u);
-	if (!vv) return mal(MMalla);
-	s.fijadas.push_back(vv.buffer);
-	if ((uint64_t {d.inicio} + d.cuenta) * d.isz > ibytes || vi.offset % d.isz != 0 || vv.offset % 4 != 0) return mal(MIndice);
-	d.vb = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vv.buffer));
+	if ((uint64_t {d.inicio} + d.cuenta) * d.isz > ibytes || vi.offset % d.isz != 0) return mal(MIndice);
 	d.ib = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vi.buffer));
+	d.io = vi.offset;
+	const uint64_t           vbytes = uint64_t {v[2]} * 12u;
+	const MallasPuras::Vista vv     = MallasPuras::Buscar(vbase, vbytes); // (posicion estatica de la CMesh)
+	if (vv) {
+		s.fijadas.push_back(vv.buffer);
+		if (vv.offset % 4 != 0) return mal(MIndice);
+		d.vb = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vv.buffer));
+		d.vo = vv.offset;
+	} else if (vieja) { // (copia por fotograma quieta: su VkBuffer propio)
+		Copia* const cp = CopiaDe(vbase, vbytes, anim, sello, fot);
+		if (cp == nullptr) return mal(MMalla);
+		s.copias.push_back(cp);
+		d.vb = cp->buf;
+		d.vo = 0;
+	} else {
+		return mal(MMalla);
+	}
 	if (d.vb == VK_NULL_HANDLE || d.ib == VK_NULL_HANDLE) return mal(MMalla);
-	d.vo = vv.offset, d.io = vi.offset;
 	s.dib.push_back(d);
 	if (vieja) k.anim_vieja_nat.fetch_add(1, std::memory_order_relaxed);
 	// lo que 0xab57d0 hace con el objeto de una entrada que dibuja (sin carga: decidido arriba)
@@ -522,6 +665,8 @@ bool Anotar(Cas& s, uint64_t e) {
 void SoltarTodas(Cas& s) {
 	for (void* b: s.fijadas) MallasPuras::Soltar(b);
 	s.fijadas.clear();
+	for (void* c: s.copias) CopiaSoltar(c);
+	s.copias.clear();
 }
 
 // Graba la lista ENTERA de un tiron (como el hibrido en OnClose). nullptr: no se pudo (nada grabado; lo dibuja el juego).
@@ -541,6 +686,8 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 	// desde aqui lo fijado se suelta al reciclar la lista (tambien si se descarta)
 	for (void* b: s.fijadas) RnEnvio::AlReciclar(l, &MallasPuras::SoltarCb, b);
 	s.fijadas.clear();
+	for (void* c: s.copias) RnEnvio::AlReciclar(l, &CopiaSoltar, c);
+	s.copias.clear();
 	const VkImageView vista = VistaDe(l, dst.imagen, capa); // (VkResult comprobado dentro; destruida al reciclar la lista)
 	const RnEnvio::Subida cam = RnEnvio::Subir(l, 0x720, 256);
 	const uint64_t bloque = static_cast<uint64_t>(s.rc[0x20]) & M48; // [Ghidra 0xa04801: la vista de esta cascada]
@@ -624,7 +771,7 @@ void Informe() {
 	for (int i = 0; i < 4; i++) {
 		const Cuenta&  q = g_c[i];
 		const double   L = q.llamadas.load() == 0 ? 1.0 : static_cast<double>(q.llamadas.load());
-		char           mot[640];
+		char           mot[800];
 		size_t         at = 0;
 		for (uint32_t m = 0; m < MotivosN && at < sizeof(mot); ++m)
 			at += static_cast<size_t>(std::snprintf(mot + at, sizeof(mot) - at, " %s %.1f", kMotivo[m], static_cast<double>(q.motivo[m].load()) / L));
@@ -648,6 +795,22 @@ void Informe() {
 		            static_cast<double>(q.anim_vieja_nat.load()) / L, q.bit_extra[0].load() / L, q.bit_extra[1].load() / L,
 		            q.bit_extra[2].load() / L, q.bit_extra[3].load() / L, q.bit_extra[4].load() / L, q.bit_extra[5].load() / L,
 		            q.bit_extra[6].load() / L, q.bit_extra[7].load() / L, q.bit_extra[8].load() / L, q.bit_extra[9].load() / L);
+	}
+	{
+		uint64_t vivos = 0, n = 0;
+		{
+			std::lock_guard lk(g_cp.mx);
+			vivos = g_cp.vivos, n = g_cp.por_base.size();
+		}
+		const uint64_t al = g_cp.altas.load();
+		std::printf("[sombras-puras] copias por fotograma quietas (DynamicVertexData, VkBuffer propio): vivas %llu = %.1f MiB | "
+		            "subidas %llu (%.1f MiB, %.3f ms de media), reusadas %llu, sin sitio (tope/fotograma) %llu, fallidas %llu, "
+		            "bajas %llu\n",
+		            static_cast<unsigned long long>(n), static_cast<double>(vivos) / 1048576.0, static_cast<unsigned long long>(al),
+		            static_cast<double>(g_cp.altas_bytes.load()) / 1048576.0,
+		            al == 0 ? 0.0 : static_cast<double>(g_cp.altas_ns.load()) / 1e6 / static_cast<double>(al),
+		            static_cast<unsigned long long>(g_cp.aciertos.load()), static_cast<unsigned long long>(g_cp.sin_sitio.load()),
+		            static_cast<unsigned long long>(g_cp.fallos.load()), static_cast<unsigned long long>(g_cp.bajas.load()));
 	}
 	std::fflush(stdout);
 }
