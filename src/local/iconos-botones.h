@@ -86,11 +86,9 @@ inline int TargetStyle() {
 	const int f = Forced();
 	return f != 0 ? f : DeviceStyle();
 }
-// The style of the port's texts: the icons' (what the screen shows), else the target.
-inline int TextStyle() {
-	const int s = g_shown.load(std::memory_order_relaxed);
-	return s != 0 ? s : TargetStyle();
-}
+// The style of the port's texts (F1 / F3, online, avisos): the target at once (iconos-xbox2: it followed g_shown, which
+// stayed on the first style when the hot swap could not run, so the online menus kept the keyboard's / PS names).
+inline int TextStyle() { return TargetStyle(); }
 inline bool UseXbox() { return TextStyle() == kXbox; }
 
 namespace Detail {
@@ -862,7 +860,12 @@ inline void NoteImage(uint64_t address, uint64_t size) {
 inline void SwapNow() {
 	for (int round = 0; round < 8; round++) {
 		const int target = TargetStyle(), shown = g_shown.load();
-		if (g_write.load() == nullptr) return;
+		if (g_write.load() == nullptr) { // (iconos-xbox2) said once; the textures keep their style, the texts follow anyway
+			static std::atomic<bool> said {false};
+			if (!said.exchange(true)) std::printf("[iconos-botones] cambio en caliente imposible: sin escritor de memoria\n"), std::fflush(stdout);
+			g_shown = target;
+			return;
+		}
 		std::vector<std::pair<uint64_t, int>> todo;
 		{
 			std::scoped_lock lock(Detail::Mx());
@@ -894,7 +897,7 @@ inline void SwapNow() {
 inline std::atomic<bool> g_busy {false};
 // The swap thread, if none is running (it sees later changes in its loop).
 inline void Kick() {
-	if (!g_active.load() || g_shown.load() == 0 || g_busy.exchange(true)) return;
+	if (!g_active.load() || g_shown.load() == 0 || g_write.load() == nullptr || g_busy.exchange(true)) return; // (iconos-xbox2)
 	std::thread([] {
 		for (;;) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(120)); // a burst of input: one switch, not one per event

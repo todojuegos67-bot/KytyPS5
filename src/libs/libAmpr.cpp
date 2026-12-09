@@ -2323,6 +2323,17 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 	return OK;
 }
 
+// (iconos-xbox2) The hot swap's writer, set at start: before it was set only on the first icon read by AMPR, and with the
+// icons opened through the file system (fileSystem.cpp) it stayed null: no swap ever, the first style for good.
+static const bool g_button_icons_writer = [] {
+	ButtonIcons::g_write = [](uint64_t address, const uint8_t* data, uint64_t n) {
+		const bool prepared = LibKernel::Memory::PrepareHostOverwrite(address, n);
+		std::memcpy(reinterpret_cast<void*>(address), data, static_cast<size_t>(n));
+		LibKernel::Memory::FinishHostOverwrite(address, n, prepared);
+	};
+	return true;
+}();
+
 // (randomizer, fase 1) Un MSB de mapa leído entero desde el inicio se baraja en memoria (local/rando-msb.h); el archivo
 // del disco no se toca. Con el randomizer apagado: una comparación de un bool estático por lectura.
 static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offset,
@@ -2330,15 +2341,6 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
 	// (iconos-xbox) ui/textures/buttonicons/_ps5/ps4_*.ctxr: the port's copy (same size and layout) of the style in use.
 	// (iconos-teclado) A body read straight into its texture is noted (the hot swap rewrites it there).
 	if (host_path.find("buttonicons") != std::string::npos) {
-		static const bool writer = [] {
-			ButtonIcons::g_write = [](uint64_t address, const uint8_t* data, uint64_t n) {
-				const bool prepared = LibKernel::Memory::PrepareHostOverwrite(address, n);
-				std::memcpy(reinterpret_cast<void*>(address), data, static_cast<size_t>(n));
-				LibKernel::Memory::FinishHostOverwrite(address, n, prepared);
-			};
-			return true;
-		}();
-		(void)writer;
 		const auto real = Common::PathFromUtf8(host_path);
 		if (const auto icon = ButtonIcons::RedirectRead(real); !icon.empty()) {
 			const int r = ReadHostFileToGuestRaw(Common::PathToString(icon), file_offset, destination, size, bytes_read);

@@ -6,6 +6,7 @@
 // Drawn by the system overlay (src/graphics/presentation/systemOverlay.cpp) into the swapchain image, after the upscaler
 // and outside frame generation.
 
+#include "local/iconos-botones.h" // (iconos-xbox2) the button style of Ajustes / the last device
 #include "port/ds-port.h"
 #include "bossrush-soltar.h" // (BOSSRUSH-SOLTAR) used by ds-bossrush.inc
 #include <functional>
@@ -1031,8 +1032,10 @@ SDL_GameController* ActivePad() {
 }
 bool IsPlayStation(SDL_GameController* pad) {
 	if (pad == nullptr) return false;
-	const auto t = SDL_GameControllerGetType(pad);
-	return t == SDL_CONTROLLER_TYPE_PS3 || t == SDL_CONTROLLER_TYPE_PS4 || t == SDL_CONTROLLER_TYPE_PS5;
+	const auto t  = SDL_GameControllerGetType(pad);
+	const bool ps = t == SDL_CONTROLLER_TYPE_PS3 || t == SDL_CONTROLLER_TYPE_PS4 || t == SDL_CONTROLLER_TYPE_PS5;
+	if (ButtonIcons::g_pad_kind.load() == 0) ButtonIcons::g_pad_kind = ps ? ButtonIcons::kPs : ButtonIcons::kXbox; // (iconos-xbox2)
+	return ps;
 }
 
 // A button of your controller by its printed name: PlayStation's, else Xbox's (Xbox 360 / One, 8BitDo in X-input...).
@@ -1444,8 +1447,14 @@ bool Screen(Settings& s, ImVec2 o, ImVec2 size, float unit, bool page, bool* clo
 	Map             m       = Parse(s.pad_map);
 	bool            changed = false;
 	auto*           pad     = ActivePad();
-	const bool      ps      = pad == nullptr || IsPlayStation(pad);
-	const bool      xb_art  = pad != nullptr && !ps;
+	// (iconos-xbox2) The style of Ajustes > Iconos de botones first; in Automatico the pad here, else the last pad opened
+	// or used (local/iconos-botones.h): never PlayStation by default with an Xbox / XInput pad around.
+	const int       forced  = ButtonIcons::Forced();
+	const bool      ps      = forced == ButtonIcons::kPs     ? true
+	                          : forced == ButtonIcons::kXbox ? false
+	                          : pad != nullptr               ? IsPlayStation(pad)
+	                                                         : ButtonIcons::g_pad_kind.load() != ButtonIcons::kXbox;
+	const bool      xb_art  = !ps;
 	const double    now     = Anim::Now();
 	// Shown again after a pause (opened, or the page changed): its entrance plays again.
 	if (ImGui::GetFrameCount() != g_last_frame + 1) {
