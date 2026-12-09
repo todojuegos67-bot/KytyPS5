@@ -1355,7 +1355,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (Rendimiento 1440p -> 4K) sea cual sea la pantalla; la pantalla (screen_h) es la resolucion elegida y el presentador
 	// escala ese 4K a ella (downsampling en 1440p). Sin modo: como antes, el frame del juego a la salida elegida.
 	const int screen_h  = OutputHeight(s, pc);
-	const int res_out_h = demons && s.render3d > 0 ? 2160 : screen_h;
+	// (modo-grafico objetivo, 09/12, log 223126) La altura del modo es el OBJETIVO: la salida del reescalador y el frame del
+	// juego (su capa de interfaz y la imagen final siguen a 3840x2160: el juego compone el frame en ellas). La 3D =
+	// objetivo / ratio de la calidad del reescalador (DLSS Calidad 2160 -> 1440, Rendimiento 1440 -> 720...); nativo/DLAA = objetivo.
+	const int res_out_h = demons && s.render3d > 0 ? std::min(2160, s.render3d) : screen_h;
 	if (upscaler == "dlss" && pc.nvidia && ratio > 0) {
 		const double asked = ratio;
 		ratio              = LauncherRatio(upscaler, ratio, res_out_h, true);
@@ -1369,19 +1372,16 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	bool      fixed_limited = false;
 	const int fixed_3d      = Fixed3DAt(s, res_out_h, &fixed_limited);
 	if (fixed_3d > 0) {
-		if (!upscaler.empty()) {
-			const double asked = std::round(res_out_h / static_cast<double>(fixed_3d) * 10000.0) / 10000.0;
-			ratio              = LauncherRatio(upscaler, asked, res_out_h, pc.nvidia);
-		}
+		const int r3 = upscaler.empty() || ratio <= 0 ? fixed_3d : static_cast<int>(std::lround(res_out_h / ratio));
 		plan.notes.emplace_back("modo grafico " + s.ps5_mode + ": 3D fija " + std::to_string(s.render3d) +
 		                        (fixed_limited ? " limitada a la salida " + std::to_string(fixed_3d) : std::string()) + " de " +
 		                        std::to_string(res_out_h) + (upscaler.empty() ? ", TAA del juego" : ", reescalador " + upscaler));
-		std::printf("[modo-ps5] lanzador: 3D fija %d -> %d (frame del juego %d, pantalla %d%s), %s\n", s.render3d, fixed_3d, res_out_h, screen_h,
-		            fixed_limited ? ": por encima de 4K, a 2160" : "", upscaler.empty() ? "TAA del juego" : upscaler.c_str());
-		const int fw = static_cast<int>(std::lround(fixed_3d * 16.0 / 9.0 / 2.0)) * 2;
-		const int sw = static_cast<int>(std::lround(screen_h * 16.0 / 9.0 / 2.0)) * 2;
-		std::printf("[modo-ps5] 3D %dx%d -> reescalador %s -> frame juego 3840x2160 -> pantalla %dx%d\n", fw, fixed_3d,
-		            upscaler.empty() ? "TAA del juego" : (upscaler + (fixed_3d >= 2160 ? " (DLAA/AA nativo)" : "")).c_str(), sw, screen_h);
+		std::printf("[modo-ps5] lanzador: modo %s objetivo %d, calidad %s ratio %.4g -> 3D %d (pantalla %d, resolucion=%s%s)\n", s.ps5_mode.c_str(),
+		            res_out_h, res->id, ratio, r3, screen_h, s.fullscreen ? s.resolution.c_str() : "ventana", fixed_limited ? ", objetivo por encima de 4K: 2160" : "");
+		const auto w16 = [](int h) { return static_cast<int>(std::lround(h * 16.0 / 9.0 / 2.0)) * 2; };
+		std::printf("[modo-ps5] 3D %dx%d -> reescalador %s -> %dx%d (frame del juego) -> pantalla %dx%d\n", w16(r3), r3,
+		            upscaler.empty() ? "TAA del juego" : (upscaler + (r3 >= res_out_h ? " (DLAA/AA nativo)" : "")).c_str(), w16(res_out_h), res_out_h,
+		            w16(screen_h), screen_h);
 		std::fflush(stdout);
 	}
 

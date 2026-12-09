@@ -1471,6 +1471,15 @@ static void WindowCreate(WindowContext& context) {
 			            : wanted_h < desktop.h ? "below the desktop (KYTY_OUTPUT_SWITCH_DISPLAY=1 switches)"
 			                                   : "the display offers no mode of that height (DSR/VSR off?)",
 			            desktop.w, desktop.h);
+			// (modo-grafico, 09/12) The modes above the desktop the display offers (NVIDIA DSR / AMD VSR): the launcher's
+			// "Resolución" must be one of them for the game to switch the display to it (settings.ini resolucion=).
+			std::string above;
+			for (int i = 0; i < SDL_GetNumDisplayModes(display); ++i) {
+				SDL_DisplayMode m {};
+				if (SDL_GetDisplayMode(display, i, &m) == 0 && m.h > desktop.h && above.find(std::to_string(m.w) + "x" + std::to_string(m.h) + " ") == std::string::npos)
+					above += std::to_string(m.w) + "x" + std::to_string(m.h) + " ";
+			}
+			std::printf("Resolution: modes above the desktop (DSR/VSR): %s\n", above.empty() ? "none" : above.c_str());
 		}
 		std::fflush(stdout);
 	} else if (const char* mode = std::getenv("KYTY_DISPLAY_MODE"); mode != nullptr && fullscreen) {
