@@ -2714,7 +2714,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	// ve. KYTY_RN_SOMBRAS_SIN_HUECOS (ENCENDIDO; =0 lo apaga): en c2/c3 una instancia con algun hueco la dibuja ENTERA el
 	// emulador. Con CULPABLE se dice cada hueco (que draw y que le falta).
 	if (tramos) {
-		static const bool sin_huecos = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_SIN_HUECOS"); return v == nullptr || v[0] != '0'; }();
+		static const bool sin_huecos = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_SIN_HUECOS"); return v != nullptr && v[0] == '1'; }(); // (sombras31: APAGADO, log 042715: c2 698 / c3 568 instancias enteras al emulador -> c3 0,5 %)
 		static const bool culp       = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_CULPABLE"); return v != nullptr && v[0] == '1'; }();
 		static std::atomic<uint32_t> dichos[4] {};
 		uint32_t huecos = 0;
