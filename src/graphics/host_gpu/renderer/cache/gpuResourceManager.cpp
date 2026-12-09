@@ -1,3 +1,4 @@
+#include "local/mascara-cull.h" // (mascara-cull: KYTY_MASCARA_CULL)
 #include "local/render-fases.h" // (render-fases)
 #include "local/prot-crece.h" // (prot-crece)
 #include "local/veto-carga.h" // (veto-carga) KYTY_VETO_CARGA
@@ -592,6 +593,7 @@ void GpuResourceManager::PrefetchGuestReads(const std::vector<std::pair<uint64_t
 		} catch (...) {
 			UnificadaBits::Hecha(marca); // (never left unreached: the label would wait for the safeguard)
 		}
+		MascaraCull::Lanzada(marca); // (E1Land waits for this mark's copy only from now on: it is on its way)
 	}
 	Parpadeo7::g_c.gpu_us.fetch_add(
 	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()),

@@ -97,6 +97,7 @@
 #include "blackbox-run.h"
 #include "local/etiq-lote.h" // (etiq-lote, KYTY_ETIQ_LOTE)
 #include "local/unificada-etiq.h" // (E1, KYTY_UNIFICADA_ETIQ)
+#include "local/mascara-cull.h" // (mascara-cull, KYTY_MASCARA_CULL)
 #include "local/unificada-bits.h" // (E2, KYTY_UNIFICADA_BITS)
 #include "performance-switches.h"
 #include "speculation-state.h"
@@ -1010,6 +1011,7 @@ struct E1Label {
 	uint8_t  state = 0; // 0 GPU not done, 1 done (ready), 2 written
 	uint64_t marca = 0;      // (E2) the helper's mark the label waits for (its bits copied in first); 0: none
 	int64_t  t_ready_ns = 0; // (E2) when the GPU was done with it
+	bool     mascara    = false; // (mascara-cull) the decal culling mask's label (0xa08830), deferred by KYTY_MASCARA_CULL
 };
 struct E1Shadow {
 	uint32_t count = 0, size = 0;
@@ -1077,6 +1079,7 @@ static void E1WriteFront(int64_t old_ns, bool all, UnificadaEtiq::Cuenta forced_
 			} else {
 				UnificadaEtiq::Nota(all ? forced_as : UnificadaEtiq::Salvaguardas, r.lado);
 			}
+			if (r.mascara) MascaraCull::NotaEscrita(now - r.t_ns, bits_due || r.state != 1); // (mascara-cull)
 			r.state = 2;
 			todo.push_back(r);
 		}
@@ -1088,7 +1091,7 @@ static void E1WriteFront(int64_t old_ns, bool all, UnificadaEtiq::Cuenta forced_
 	if (g_e2_resources != nullptr && GuestGpu::IsGpuThread() &&
 	    std::any_of(todo.begin(), todo.end(), [](const E1Label& r) { return r.marca != 0; })) {
 		try {
-			UnificadaBits::Nota(UnificadaBits::Retiradas, 1, g_e2_resources->GetBufferCache().RetirarCopiadas());
+			UnificadaBits::Nota(UnificadaBits::Retiradas, 1, g_e2_resources->GetBufferCache().RetirarCopiadas(true));
 		} catch (...) {
 		}
 	}
@@ -1132,10 +1135,13 @@ static int E1ShadowRead(uint64_t at, uint32_t size, void* value) {
 // ready), send an open buffer a label has waited in for more than 1 ms, write the ready labels and, past the safeguard,
 // the old ones; with par-render armed (its workers read memory, not the shadow): all. The [unificada-etiq] line.
 static void E1Land() {
-	if (UnificadaEtiq::Modo() == 0) return;
+	// (mascara-cull) Its labels use E1 with KYTY_UNIFICADA_ETIQ off too: they are landed here while any is pending.
+	if (UnificadaEtiq::Modo() == 0 && !E1Pending()) return;
 	const int64_t now = UnificadaEtiq::NowNs();
-	UnificadaEtiq::Vuelta(LiveControl::g_flips.load(std::memory_order_relaxed), now);
-	UnificadaBits::Vuelta(LiveControl::g_flips.load(std::memory_order_relaxed), now); // (E2)
+	if (UnificadaEtiq::Modo() != 0) {
+		UnificadaEtiq::Vuelta(LiveControl::g_flips.load(std::memory_order_relaxed), now);
+		UnificadaBits::Vuelta(LiveControl::g_flips.load(std::memory_order_relaxed), now); // (E2)
+	}
 	if (!E1Pending() || g_deferred_labels.scheduler == nullptr) return;
 	auto& scheduler = *g_deferred_labels.scheduler;
 	if (ParRender::Armed()) {
@@ -1161,24 +1167,32 @@ static void E1Land() {
 	// (E2) The oldest label done on the GPU and held only for its bits: the helper copies them right after the GPU (tens of
 	// microseconds), so the render thread waits for that here, at most 0.3 ms, rather than leaving the label for its next
 	// turn (a whole submission's translation later). Counted as the render's cost of E2.
+	// (mascara-cull) Only a copy already on its way (its prefetch command has run: MascaraCull::g_lanzada): the command
+	// that begins it runs on this thread, so waiting for one not begun yet only lost the 0.3 ms.
 	uint64_t held = 0;
+	bool     held_mascara = false;
 	{
 		std::lock_guard lock(g_e1.mutex);
 		for (const auto& r: g_e1.records) {
 			if (r.state == 2) continue;
-			if (r.state == 1 && r.marca != 0 && !UnificadaBits::Lista(r.marca)) held = r.marca;
+			if (r.state == 1 && r.marca != 0 && !UnificadaBits::Lista(r.marca)) {
+				held         = r.marca;
+				held_mascara = r.mascara;
+			}
 			break;
 		}
 	}
-	if (held != 0) {
+	if (held != 0 && MascaraCull::g_lanzada.load(std::memory_order_acquire) >= held) {
 		const int64_t t0 = UnificadaEtiq::NowNs();
 		while (!UnificadaBits::Lista(held) && UnificadaEtiq::NowNs() - t0 < 300'000) std::this_thread::yield();
 		UnificadaBits::NotaEsperaRender(UnificadaEtiq::NowNs() - t0);
+		if (held_mascara) MascaraCull::g_spin_ns.fetch_add(static_cast<uint64_t>(UnificadaEtiq::NowNs() - t0), std::memory_order_relaxed);
 	}
 	E1WriteFront(UnificadaEtiq::g_max_ns, false, UnificadaEtiq::Salvaguardas);
 }
 
-static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* src, uint32_t size, bool allow_e1 = false) {
+static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* src, uint32_t size, bool allow_e1 = false,
+                            bool mascara = false) {
 	if (size == 0 || size > 8 || Spec::t_record != nullptr || Spec::Current() != nullptr || ParQueues::On() ||
 	    ParRender::Armed() || !GuestGpu::IsGpuThread() || // (par-render: con KYTY_SPECULATE, solo si puede haber trabajadores)
 	    CommandScheduler::ThreadRecorder() != nullptr || !scheduler.Active())
@@ -1189,8 +1203,9 @@ static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* 
 	// (E1) Written by the render thread when the GPU is done (E1Land), with a shadow for the command processor: while
 	// one is pending every deferred write goes this way (one order); C5's (priority thread) only with none pending.
 	const uint32_t e1_pending = g_e1.pending.load(std::memory_order_acquire);
+	// (mascara-cull) Its label always this way (E1 with its mark), whatever KYTY_UNIFICADA_ETIQ says.
 	if (e1_pending != 0 ||
-	    (allow_e1 && UnificadaEtiq::On() && g_deferred_labels.count.load(std::memory_order_acquire) == 0)) {
+	    ((mascara || (allow_e1 && UnificadaEtiq::On())) && g_deferred_labels.count.load(std::memory_order_acquire) == 0)) {
 		const int     lado = UnificadaEtiq::Lado();
 		const auto    tick = scheduler.CurrentTick();
 		uint64_t      seq  = 0;
@@ -1198,7 +1213,9 @@ static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* 
 			std::lock_guard lock(g_e1.mutex);
 			seq = g_e1.next_seq++;
 			g_e1.records.push_back({.seq = seq, .at = at, .value = value, .tick = tick, .t_ns = UnificadaEtiq::NowNs(),
-			                        .size = size, .lado = lado, .state = 0, .marca = allow_e1 ? std::exchange(t_e2_marca, 0) : 0});
+			                        .size = size, .lado = lado, .state = 0,
+			                        .marca   = (allow_e1 || mascara) ? std::exchange(t_e2_marca, 0) : 0,
+			                        .mascara = mascara});
 		}
 		auto& shadow = g_e1.shadow[at];
 		shadow.count += 1;
@@ -1228,6 +1245,7 @@ static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* 
 		});
 		return true;
 	}
+	if (mascara) return false; // (mascara-cull: only with its mark, through E1; else written now as before)
 	{
 		std::lock_guard lock(g_deferred_labels.mutex);
 		auto& entry  = g_deferred_labels.pending[at];
@@ -1735,6 +1753,44 @@ template void CommandProcessor::WaitRegMem<uint64_t>(uint32_t, const uint64_t*, 
 
 static void PrefetchXprBits(uint64_t label, GpuResourceManager& resources); // (lab1 p7b2, below)
 
+// (mascara-cull, KYTY_MASCARA_CULL; local/mascara-cull.h) The WRITE_DATA (a 64-bit 1) after the decal culling's dispatches
+// (0xa08830: 0xa20ce0 per group, then 0x912960 -> the label *(view+0x120)+0x200): the masks those dispatches wrote are
+// read back right behind them (one command for this thread, run between packets; the helper copies the bytes in when the
+// GPU is done) and the label is held by E1 until they are in guest memory - the PS5's order, the data then the label -.
+// The game waits for it in 0x8351b0 (helping with jobs) instead of faulting in 0xadac62. False: written now, as before.
+static bool MascaraAtLabel(void* dst, const uint32_t* src, CommandScheduler& scheduler, GpuResourceManager& resources) {
+	thread_local std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	if (!MascaraCull::TakePending(ranges)) return false;
+	MascaraCull::Informe();
+	if (g_gpu_state == nullptr || !scheduler.Active() || ParQueues::On() || ParRender::Armed() ||
+	    CommandScheduler::ThreadRecorder() != nullptr ||
+	    (g_deferred_labels.count.load(std::memory_order_acquire) != 0 && !E1Pending())) {
+		MascaraCull::g_inmediatas.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	Parpadeo7::JoinRanges(ranges);
+	uint64_t bytes = 0;
+	for (const auto& r: ranges) bytes += r.second;
+	g_e2_resources       = &resources;
+	const uint64_t marca = UnificadaBits::Pedir();
+	const int64_t  ns    = MascaraCull::NowNs();
+	if (!g_gpu_state->PostCommand([&resources, spans = ranges, ns, marca] { resources.PrefetchGuestReads(spans, ns, marca); })) {
+		UnificadaBits::Hecha(marca); // (the GPU thread stopping: nothing to wait for)
+		MascaraCull::g_inmediatas.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	t_e2_marca = marca;
+	if (!DeferLabelWrite(scheduler, dst, src, 8, false, true)) {
+		t_e2_marca = 0; // (its copy still goes: the game's read then finds the bytes in, or the copy on its way)
+		MascaraCull::g_inmediatas.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	MascaraCull::g_etiquetas.fetch_add(1, std::memory_order_relaxed);
+	MascaraCull::g_rangos.fetch_add(ranges.size(), std::memory_order_relaxed);
+	MascaraCull::g_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	return true;
+}
+
 void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num,
                                  uint32_t write_control) {
 	const uint32_t dst_sel = ((write_control >> 30u) & 0x1u) | ((write_control >> 7u) & 0x1eu);
@@ -1781,6 +1837,11 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 	if (Parpadeo7::On() && !m_state_only && !write_one_address && dw_num == 2 && src[0] == 1 && src[1] == 0 &&
 	    Spec::Current() == nullptr)
 		PrefetchXprBits(reinterpret_cast<uint64_t>(dst), GetGpuResources());
+	// (mascara-cull) The decal culling mask's label: held until the mask is in guest memory.
+	if (MascaraCull::On() && !m_state_only && !write_one_address && dw_num == 2 && src[0] == 1 && src[1] == 0 &&
+	    Spec::Current() == nullptr && Spec::t_record == nullptr && !t_etiq_write && GuestGpu::IsGpuThread() &&
+	    MascaraAtLabel(dst, src, GetScheduler(), GetGpuResources()))
+		return;
 
 	if (write_one_address) {
 		WriteGuestMemory(dst, src + dw_num - 1, sizeof(uint32_t));

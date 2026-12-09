@@ -58,6 +58,7 @@
 #include "live-counters.h"
 #include "p7-compat.h" // (p7, KYTY_P7: C1)
 #include "local/juego3.h" // (juego3, KYTY_JUEGO3)
+#include "local/mascara-cull.h" // (mascara-cull, KYTY_MASCARA_CULL)
 
 #include <algorithm>
 #include <cinttypes>
@@ -1039,6 +1040,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	m_context.GetCommandScheduler().PopPendingOperations();
 	auto& ctx    = buffer.GetRegisters();
 	auto& sh_ctx = buffer.GetShaders();
+	// (mascara-cull) Every path of this dispatch below (the table's included): its buffer writes are this shader's.
+	const MascaraCull::DispatchScope mascara_cs(sh_ctx.GetCs().cs_regs.data_addr);
 	// (cull-nativo, KYTY_CULL_NATIVO_VERIFICAR=1; apagado: una lectura de un bool) El cull del XPR calculado en la CPU sin
 	// GPU (solo con entradas que la GPU no escribio), para compararlo con el de la GPU cuando el juego lo lee.
 	if (CullNativo::Verificar() && Spec::Current() != nullptr) {

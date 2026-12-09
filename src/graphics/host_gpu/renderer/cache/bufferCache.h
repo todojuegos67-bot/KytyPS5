@@ -92,7 +92,7 @@ public:
 	void PrefetchMarca(uint64_t marca, bool flush);
 	// (E2, GPU thread, E1 before it writes a held label) The guest readbacks already copied in, retired now (their pages
 	// the CPU's), as the helper's posted retirement would later. Never waits. Returns how many.
-	uint32_t RetirarCopiadas();
+	uint32_t RetirarCopiadas(bool aplicar = false);
 	// (parpadeo7) The helper stopped (its queued copies made first); later prefetches begin nothing. Before the GPU thread
 	// stops (GuestGpu::Shutdown); again at destruction. Any thread but the GPU thread and the helper.
 	void StopPrefetchHelper();

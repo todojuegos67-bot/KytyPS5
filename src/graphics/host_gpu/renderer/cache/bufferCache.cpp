@@ -32,6 +32,7 @@
 #include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: solo mide)
 #include "local/cull-flush.h" // (cull-flush: KYTY_CULL_FLUSH)
 #include "local/mask-flush.h" // (mask-flush: KYTY_MASK_FLUSH)
+#include "local/mascara-cull.h" // (mascara-cull: KYTY_MASCARA_CULL)
 #include "local/trad2.h" // (trad2: KYTY_TRAD2)
 #include "local/live-control.h" // (trad2: LiveControl::g_flips, the [trad2] line's frames)
 #include "raiz-wb-guard.h" // (crash-ba2b1f: KYTY_RAIZ_WB_GUARD)
@@ -654,6 +655,8 @@ static void LogGpuWriteWatch(uint64_t vaddr, uint64_t size) {
 // into a guest buffer is noted: shader writes, uploads, image copies and buffer joins.
 void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t caller) {
 	Juego3::NoteWrite(vaddr, size); // (juego3: what a dispatch writes, by its shader; off: one load)
+	// (mascara-cull) What the dispatch being translated writes (the render thread's own translation only).
+	if (MascaraCull::t_cs != 0 && Spec::Current() == nullptr && GuestGpu::IsGpuThread()) MascaraCull::NoteWrite(vaddr, size);
 	RnEscritasGpu::Nota(vaddr, size); // (sombras24: mallas que la GPU reescribe en su sitio -> recopia en las sombras nativas)
 	if (caller == 0 && SyncStats::Enabled()) caller = reinterpret_cast<uint64_t>(__builtin_return_address(0));
 	LogGpuWriteWatch(vaddr, size);
@@ -4098,8 +4101,10 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		std::shared_ptr<GuestReadback> request;
 		auto& gpu = m_scheduler.Context().GetGpu();
 		bool  drained = false; // (pico-causa5: la orden drena la GPU en el render)
+		const bool mascara = MascaraCull::t_mascara; // (mascara-cull: a read of 0xadabb0's mask, its writer learned below)
 		gpu.SendCommandSync([&] {
 			Juego3::LearnReadback(vaddr, size); // (juego3: the range's writer, for the readback at the label)
+			if (mascara) MascaraCull::Aprender(vaddr);
 			if (TryGuestReadFromFeedback(vaddr, size, is_write)) return;
 			bool completed = false;
 			request = BeginGuestReadback(vaddr, size, &completed);
@@ -4184,7 +4189,8 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		return;
 	}
 	LiveCounters::Add(GuestGpu::IsGpuThread() ? LiveCounters::SyncReadsRender : LiveCounters::SyncReadsGuest);
-	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write] {
+	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, mascara = MascaraCull::t_mascara] {
+		if (mascara) MascaraCull::Aprender(vaddr); // (mascara-cull: as above)
 		ReadMemoryOnGpu(vaddr, size, is_write);
 	});
 	if (!GuestGpu::IsGpuThread() && F0Measure::WaitsOn()) F0Measure::TurnoASincrona(); // (pico-causa5)
@@ -4280,13 +4286,18 @@ void BufferCache::PrefetchMarca(uint64_t marca, bool flush) {
 }
 
 // (E2) GPU thread.
-uint32_t BufferCache::RetirarCopiadas() {
+// (mascara-cull) `aplicar`: the read releases of the retired pages applied here too (what the reader would do on its
+// first access: a cheap fault otherwise), so the game's read after the label does not fault at all.
+uint32_t BufferCache::RetirarCopiadas(bool aplicar) {
 	if (!m_active_guest_readbacks) return 0;
 	uint32_t n = 0;
 	for (size_t slot = 0; slot < GuestReadbackSlots; ++slot) {
 		const auto& request = m_guest_readbacks[slot];
 		if (!request || !request->copied.load(std::memory_order_acquire)) continue;
+		const auto retired = request;
 		FinishGuestReadback(slot);
+		if (aplicar && retired->state.load(std::memory_order_acquire) == GuestReadback::Copying)
+			for (const auto& page: retired->pages) PageManager::ApplyDeferredReleases(page.address, page.size);
 		++n;
 	}
 	return n;

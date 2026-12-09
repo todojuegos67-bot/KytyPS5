@@ -22,6 +22,7 @@
 // No cambia ningun byte: la regla de que bytes se copian y cuando es la de siempre (cull-bits: solo lo que es definitivo
 // cuando acaba el ultimo escritor); solo adelanta un envio que ya se iba a hacer.
 #include "local/cull-flush.h"
+#include "local/mascara-cull.h"
 
 #include <atomic>
 #include <chrono>
@@ -126,17 +127,23 @@ inline void Note(uint64_t ns) noexcept {
 // Ambito del fallo (runtimeLinker): marca el hilo y mide.
 struct FaultScope {
 	bool                                  on = false;
+	bool                                  mascara = false; // (mascara-cull) one of the mask's three reads
 	std::chrono::steady_clock::time_point t0;
 	explicit FaultScope(uint64_t rip) noexcept: on(IsMaskRip(rip)) {
 		if (!on) return;
 		t_mask = true;
+		mascara = MascaraCull::EsLecturaMascara(rip);
+		MascaraCull::t_mascara = mascara;
 		t_path = 0;
 		t0     = std::chrono::steady_clock::now();
 	}
 	~FaultScope() {
 		if (!on) return;
 		t_mask = false;
-		Note(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+		MascaraCull::t_mascara = false;
+		const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		if (mascara) MascaraCull::NotaFallo(ns); // (mascara-cull: los fallos que quedan, linea [mascara-cull])
+		Note(ns);
 	}
 	FaultScope(const FaultScope&)            = delete;
 	FaultScope& operator=(const FaultScope&) = delete;
