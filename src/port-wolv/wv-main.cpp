@@ -283,6 +283,8 @@ int wmain(int argc, wchar_t* argv[]) {
 
 	const Port::LaunchPlan plan = Port::BuildLaunch(settings, rt.pc, rt.exe_dir);
 	for (const auto& [k, v]: plan.env) WvSetEnv(k, v);
+	// Per-frame times for measuring (fps, 1 % low, hitches): wolverine-fps.txt next to the exe, one line a frame.
+	if (std::getenv("KYTY_FPSLOG") == nullptr) WvSetEnv("KYTY_FPSLOG", WvUtf8((exe_dir / L"wolverine-fps.txt").wstring()));
 	{
 		// What this start passed to the emulator (for the player and for us).
 		std::ofstream log(exe_dir / L"wolverine-arranque.txt", std::ios::trunc);
