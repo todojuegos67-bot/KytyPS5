@@ -155,6 +155,9 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		env(kEnvFgBackend, fg->backend);
 		env(kEnvFgCount, std::to_string(mult - 1));
 		if (std::strcmp(fg->id, "fsr") == 0) env("KYTY_FSR3_FG", "1");
+		// Frank's FSR frame generation runs inside its FSR 3.1 upscaler (the PSSR call): with another upscaler it stays off.
+		if (std::strcmp(fg->id, "fsr") == 0 && !(s.pro_mode && std::strcmp(up->id, "fsr") == 0))
+			p.notes.push_back("frame generation FSR: solo funciona con el reescalador FSR 3.1 y el modo PS5 Pro");
 	}
 
 	// Avanzado

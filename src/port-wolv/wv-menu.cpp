@@ -328,14 +328,16 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			const float w = bg_w * k, h = bg_h * k;
 			bgdl->AddImage(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<intptr_t>(bg))), ImVec2((size.x - w) * 0.5f, (size.y - h) * 0.5f),
 			               ImVec2((size.x + w) * 0.5f, (size.y + h) * 0.5f));
-			bgdl->AddRectFilledMultiColor(ImVec2(0, 0), size, Style::Col(Style::kBlack, 0.75f), Style::Col(Style::kBlack, 0.15f),
-			                              Style::Col(Style::kBlack, 0.15f), Style::Col(Style::kBlack, 0.75f));
+			// The image (fondo-wolverine.jpg) brings its own title on the left: darken only the right, where the menu goes.
+			bgdl->AddRectFilledMultiColor(ImVec2(size.x * 0.5f, 0), size, Style::Col(Style::kBlack, 0.0f), Style::Col(Style::kBlack, 0.70f),
+			                              Style::Col(Style::kBlack, 0.70f), Style::Col(Style::kBlack, 0.0f));
 		} else {
 			Style::DrawBackground(bgdl, ImVec2(0, 0), size);
 		}
 
-		// Title
+		// Title (only without a background image: fondo-wolverine.jpg already has it)
 		const float margin = size.x * 0.05f;
+		if (bg == nullptr) {
 		if (title_font != nullptr) ImGui::PushFont(title_font, Style::kFontTitleSize);
 		bgdl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(margin, size.y * 0.09f), Style::Col(Style::kAmber), Style::kTitle);
 		const float title_h = ImGui::GetFontSize();
@@ -343,11 +345,15 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		bgdl->AddRectFilled(ImVec2(margin, size.y * 0.09f + title_h + 6.0f), ImVec2(margin + size.x * 0.22f, size.y * 0.09f + title_h + 9.0f),
 		                    Style::Col(Style::kRed));
 		bgdl->AddText(ImVec2(margin, size.y * 0.09f + title_h + 16.0f), Style::Col(Style::kSteel), Style::kSubtitle);
+		}
+		// With the image the menu sits on the right (the dark side), away from the character and the title.
+		const float panel_w = std::max(300.0f, size.x * 0.26f);
+		const float main_x  = bg != nullptr ? size.x - margin - panel_w : margin;
 
 		const ImGuiWindowFlags panel = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings;
 		if (!options) {
-			ImGui::SetNextWindowPos(ImVec2(margin, size.y * 0.42f));
-			ImGui::SetNextWindowSize(ImVec2(std::max(300.0f, size.x * 0.26f), 0.0f));
+			ImGui::SetNextWindowPos(ImVec2(main_x, size.y * 0.42f));
+			ImGui::SetNextWindowSize(ImVec2(panel_w, 0.0f));
 			ImGui::SetNextWindowBgAlpha(0.0f);
 			ImGui::Begin("##main", nullptr, panel | ImGuiWindowFlags_NoBackground);
 			const ImVec2 bsize(-1.0f, 52.0f);
@@ -378,7 +384,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			ImGui::End();
 			// The PC, bottom right
 			std::string info = rt.pc.gpu + "  |  " + rt.pc.cpu;
-			bgdl->AddText(ImVec2(margin, size.y - 34.0f), Style::Col(Style::kTextDim), info.c_str());
+			bgdl->AddText(ImVec2(main_x, size.y - 34.0f), Style::Col(Style::kTextDim), info.c_str());
 		} else {
 			ImGui::SetNextWindowPos(ImVec2(margin, size.y * 0.30f));
 			ImGui::SetNextWindowSize(ImVec2(size.x - margin * 2.0f, size.y * 0.62f));
