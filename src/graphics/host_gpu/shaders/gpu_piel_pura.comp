@@ -1,0 +1,230 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+// (piel-pura modo 2, KYTY_PIEL_PURA=2; renderer/pielPura.inc) El CS de skinning del juego cs_4c68b8a405db2693
+// (CS 0x269d90e00, 7 V#) escrito a mano desde su ISA (cabecera de src/native/rn-piel-pura.cpp). Un hilo por vertice
+// (grupo de 64, como el original: i = grupo*64 + lane; sale si i >= nverts).
+// Los 7 buferes son la misma memoria de GPU del emulador (BufferCache, mismas VkBuffer), atados con el desplazamiento
+// alineado; pc.v[b] trae lo que dice el V# que el juego escribio en su RAM (ShaderBufferResource, igual que el emulador):
+//   x = desplazamiento en bytes dentro de lo atado, y = stride, z = num_records, w = formato (7 bits) | dst_sel << 8.
+// Las cargas BUFFER_LOAD_FORMAT se hacen con el formato del V# (ruta generica de abajo); fuera de num_records -> 0.
+// b: 0 indices (const+0x10), 1 pesos (const+0x30), 2 huesos (*(ud+8)+0x20, 3 float4 por hueso, paso 0x30),
+//    3 posicion de entrada (*(ud+0)+0x10), 4 marco tangente de entrada (*(ud+0)+0x80),
+//    5 posicion de salida (const+0x50, STORE_FORMAT_XYZ), 6 marco tangente de salida (const+0x70, STORE_FORMAT_XYZW).
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) buffer B0 { uint d[]; } b0;
+layout(std430, set = 0, binding = 1) buffer B1 { uint d[]; } b1;
+layout(std430, set = 0, binding = 2) readonly buffer B2 { vec4 d[]; } b2h; // (huesos: alineados a 16, ver pielPura.inc)
+layout(std430, set = 0, binding = 3) buffer B3 { uint d[]; } b3;
+layout(std430, set = 0, binding = 4) buffer B4 { uint d[]; } b4;
+layout(std430, set = 0, binding = 5) buffer B5 { uint d[]; } b5;
+layout(std430, set = 0, binding = 6) buffer B6 { uint d[]; } b6;
+
+layout(push_constant) uniform P {
+	uvec4 v[7];
+	uint  nverts;
+	uint  flags; // bit 0: indices en formato entero (raw); si no, flotante -> uint
+} pc;
+
+// Lectura de un dword en una direccion de bytes cualquiera (alineada a 1, 2 o 4).
+#define DEF_RD(N)                                                                                                    \
+	uint rd32_##N(uint a) {                                                                                         \
+		uint n  = uint(b##N.d.length());                                                                            \
+		uint k  = a >> 2u;                                                                                          \
+		uint lo = k < n ? b##N.d[k] : 0u;                                                                           \
+		uint s  = (a & 3u) * 8u;                                                                                    \
+		return s == 0u ? lo : ((lo >> s) | ((k + 1u < n ? b##N.d[k + 1u] : 0u) << (32u - s)));                     \
+	}                                                                                                               \
+	uvec4 fetch_##N(uint idx) {                                                                                     \
+		uvec4 r = uvec4(0u);                                                                                        \
+		uvec4 vv = pc.v[N];                                                                                         \
+		if (idx >= vv.z) return r;                                                                                  \
+		uint a = vv.x + idx * vv.y;                                                                                 \
+		uint w0 = rd32_##N(a), w1 = rd32_##N(a + 4u), w2 = rd32_##N(a + 8u), w3 = rd32_##N(a + 12u);               \
+		return decode(vv.w & 0x7fu, (vv.w >> 8u) & 0xfffu, w0, w1, w2, w3);                                        \
+	}
+
+float unorm8(uint x, uint s) { return float((x >> s) & 0xffu) / 255.0; }
+float snorm8(uint x, uint s) { return max(float(int(x << (24u - s)) >> 24) / 127.0, -1.0); }
+float unorm16(uint x, uint s) { return float((x >> s) & 0xffffu) / 65535.0; }
+float snorm16(uint x, uint s) { return max(float(int(x << (16u - s)) >> 16) / 32767.0, -1.0); }
+uint  sext8(uint x, uint s) { return uint(int(x << (24u - s)) >> 24); }
+uint  sext16(uint x, uint s) { return uint(int(x << (16u - s)) >> 16); }
+uint  f2u(float f) { return floatBitsToUint(f); }
+
+uint sel(uvec4 c, uint s, bool is_int) {
+	if (s == 4u) return c.x;
+	if (s == 5u) return c.y;
+	if (s == 6u) return c.z;
+	if (s == 7u) return c.w;
+	if (s == 1u) return is_int ? 1u : f2u(1.0);
+	return 0u;
+}
+
+// Como la unidad de texturas de RDNA2 con un V# de buffer (formato unificado de GFX10): bits de resultado por canal
+// (flotante -> bits del float; entero -> el entero), canales que faltan 0 y w = 1, luego dst_sel.
+uvec4 decode(uint f, uint ds, uint w0, uint w1, uint w2, uint w3) {
+	uvec4 c   = uvec4(0u, 0u, 0u, 0xffffffffu);
+	bool  ent = false;
+	switch (f) {
+		case 22u: c.x = w0; break;                                          // 32 float
+		case 64u: c.xy = uvec2(w0, w1); break;                              // 32_32 float
+		case 74u: c.xyz = uvec3(w0, w1, w2); break;                         // 32_32_32 float
+		case 77u: c = uvec4(w0, w1, w2, w3); break;                         // 32_32_32_32 float
+		case 20u: case 21u: c.x = w0; ent = true; break;                    // 32 uint/sint
+		case 62u: case 63u: c.xy = uvec2(w0, w1); ent = true; break;
+		case 72u: case 73u: c.xyz = uvec3(w0, w1, w2); ent = true; break;
+		case 75u: case 76u: c = uvec4(w0, w1, w2, w3); ent = true; break;
+		case 13u: c.x = f2u(unpackHalf2x16(w0).x); break;                   // 16 float
+		case 29u: c.xy = floatBitsToUint(unpackHalf2x16(w0)); break;
+		case 71u: c = floatBitsToUint(vec4(unpackHalf2x16(w0), unpackHalf2x16(w1))); break;
+		case 7u: c.x = f2u(unorm16(w0, 0u)); break;                         // 16 unorm
+		case 23u: c.xy = uvec2(f2u(unorm16(w0, 0u)), f2u(unorm16(w0, 16u))); break;
+		case 65u: c = uvec4(f2u(unorm16(w0, 0u)), f2u(unorm16(w0, 16u)), f2u(unorm16(w1, 0u)), f2u(unorm16(w1, 16u))); break;
+		case 8u: c.x = f2u(snorm16(w0, 0u)); break;                         // 16 snorm
+		case 24u: c.xy = uvec2(f2u(snorm16(w0, 0u)), f2u(snorm16(w0, 16u))); break;
+		case 66u: c = uvec4(f2u(snorm16(w0, 0u)), f2u(snorm16(w0, 16u)), f2u(snorm16(w1, 0u)), f2u(snorm16(w1, 16u))); break;
+		case 11u: c.x = w0 & 0xffffu; ent = true; break;                    // 16 uint
+		case 27u: c.xy = uvec2(w0 & 0xffffu, w0 >> 16u); ent = true; break;
+		case 69u: c = uvec4(w0 & 0xffffu, w0 >> 16u, w1 & 0xffffu, w1 >> 16u); ent = true; break;
+		case 12u: c.x = sext16(w0, 0u); ent = true; break;                  // 16 sint
+		case 28u: c.xy = uvec2(sext16(w0, 0u), sext16(w0, 16u)); ent = true; break;
+		case 70u: c = uvec4(sext16(w0, 0u), sext16(w0, 16u), sext16(w1, 0u), sext16(w1, 16u)); ent = true; break;
+		case 1u: c.x = f2u(unorm8(w0, 0u)); break;                          // 8 unorm
+		case 14u: c.xy = uvec2(f2u(unorm8(w0, 0u)), f2u(unorm8(w0, 8u))); break;
+		case 56u: c = uvec4(f2u(unorm8(w0, 0u)), f2u(unorm8(w0, 8u)), f2u(unorm8(w0, 16u)), f2u(unorm8(w0, 24u))); break;
+		case 2u: c.x = f2u(snorm8(w0, 0u)); break;                          // 8 snorm
+		case 15u: c.xy = uvec2(f2u(snorm8(w0, 0u)), f2u(snorm8(w0, 8u))); break;
+		case 57u: c = uvec4(f2u(snorm8(w0, 0u)), f2u(snorm8(w0, 8u)), f2u(snorm8(w0, 16u)), f2u(snorm8(w0, 24u))); break;
+		case 5u: c.x = w0 & 0xffu; ent = true; break;                       // 8 uint
+		case 18u: c.xy = uvec2(w0 & 0xffu, (w0 >> 8u) & 0xffu); ent = true; break;
+		case 60u: c = uvec4(w0 & 0xffu, (w0 >> 8u) & 0xffu, (w0 >> 16u) & 0xffu, w0 >> 24u); ent = true; break;
+		case 6u: c.x = sext8(w0, 0u); ent = true; break;                    // 8 sint
+		case 19u: c.xy = uvec2(sext8(w0, 0u), sext8(w0, 8u)); ent = true; break;
+		case 61u: c = uvec4(sext8(w0, 0u), sext8(w0, 8u), sext8(w0, 16u), sext8(w0, 24u)); ent = true; break;
+		case 3u: c.x = f2u(float(w0 & 0xffu)); break;                       // 8 uscaled
+		case 16u: c.xy = uvec2(f2u(float(w0 & 0xffu)), f2u(float((w0 >> 8u) & 0xffu))); break;
+		case 58u: c = uvec4(f2u(float(w0 & 0xffu)), f2u(float((w0 >> 8u) & 0xffu)), f2u(float((w0 >> 16u) & 0xffu)), f2u(float(w0 >> 24u))); break;
+		case 9u: c.x = f2u(float(w0 & 0xffffu)); break;                     // 16 uscaled
+		case 25u: c.xy = uvec2(f2u(float(w0 & 0xffffu)), f2u(float(w0 >> 16u))); break;
+		case 67u: c = uvec4(f2u(float(w0 & 0xffffu)), f2u(float(w0 >> 16u)), f2u(float(w1 & 0xffffu)), f2u(float(w1 >> 16u))); break;
+		default: break; // (formatos no listados: el lado C++ no despacha nativo; ver PielPuraFormatoCarga)
+	}
+	if (c.w == 0xffffffffu) c.w = ent ? 1u : f2u(1.0);
+	return uvec4(sel(c, ds & 7u, ent), sel(c, (ds >> 3u) & 7u, ent), sel(c, (ds >> 6u) & 7u, ent), sel(c, (ds >> 9u) & 7u, ent));
+}
+
+DEF_RD(0)
+DEF_RD(1)
+DEF_RD(3)
+DEF_RD(4)
+
+// Fila r del hueso h: 3 float4 seguidos (paso 0x30) desde el desplazamiento del V# (alineado a 16 en pielPura.inc).
+vec4 hueso(uint h, uint r) {
+	uvec4 vv  = pc.v[2];
+	uint  a   = vv.x + h * 48u + r * 16u;
+	uint  tam = vv.y != 0u ? vv.z * vv.y : vv.z;
+	if (a + 16u > tam + vv.x) return vec4(0.0);
+	return b2h.d[a >> 4u];
+}
+
+uint unorm_q(float x, float m) { return uint(clamp(x, 0.0, 1.0) * m + 0.5); }
+
+// STORE_FORMAT con el formato del V# de salida (solo los admitidos en pielPura.inc: 74/77/71 posicion; 56/65/71/77 marco).
+void store5(uint i, vec3 p) {
+	uvec4 vv = pc.v[5];
+	if (i >= vv.z) return;
+	uint a = (vv.x + i * vv.y) >> 2u;
+	uint f = vv.w & 0x7fu;
+	if (f == 74u || f == 77u) {
+		b5.d[a] = floatBitsToUint(p.x);
+		b5.d[a + 1u] = floatBitsToUint(p.y);
+		b5.d[a + 2u] = floatBitsToUint(p.z);
+	} else if (f == 71u) {
+		b5.d[a] = packHalf2x16(p.xy);
+		b5.d[a + 1u] = (b5.d[a + 1u] & 0xffff0000u) | (packHalf2x16(vec2(p.z, 0.0)) & 0xffffu);
+	}
+}
+
+void store6(uint i, vec4 q) {
+	uvec4 vv = pc.v[6];
+	if (i >= vv.z) return;
+	uint a = (vv.x + i * vv.y) >> 2u;
+	uint f = vv.w & 0x7fu;
+	if (f == 56u) {
+		b6.d[a] = unorm_q(q.x, 255.0) | (unorm_q(q.y, 255.0) << 8u) | (unorm_q(q.z, 255.0) << 16u) | (unorm_q(q.w, 255.0) << 24u);
+	} else if (f == 65u) {
+		b6.d[a] = unorm_q(q.x, 65535.0) | (unorm_q(q.y, 65535.0) << 16u);
+		b6.d[a + 1u] = unorm_q(q.z, 65535.0) | (unorm_q(q.w, 65535.0) << 16u);
+	} else if (f == 71u) {
+		b6.d[a] = packHalf2x16(q.xy);
+		b6.d[a + 1u] = packHalf2x16(q.zw);
+	} else if (f == 77u) {
+		b6.d[a] = floatBitsToUint(q.x);
+		b6.d[a + 1u] = floatBitsToUint(q.y);
+		b6.d[a + 2u] = floatBitsToUint(q.z);
+		b6.d[a + 3u] = floatBitsToUint(q.w);
+	}
+}
+
+mat3 quat_a_mat(vec4 q) {
+	float x = q.x, y = q.y, z = q.z, w = q.w;
+	return mat3(vec3(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)),
+	            vec3(2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)),
+	            vec3(2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)));
+}
+
+// Rama de traza (la de la ISA; el 0.5 es el omod x0.5).
+vec4 mat_a_quat(mat3 m) {
+	float t = m[0][0] + m[1][1] + m[2][2];
+	vec4  q;
+	if (t > 0.0) {
+		float s = 0.5 * inversesqrt(t + 1.0);
+		q = vec4((m[1][2] - m[2][1]) * s, (m[2][0] - m[0][2]) * s, (m[0][1] - m[1][0]) * s, 0.25 / s);
+	} else if (m[0][0] > m[1][1] && m[0][0] > m[2][2]) {
+		float s = 0.5 * inversesqrt(1.0 + m[0][0] - m[1][1] - m[2][2]);
+		q = vec4(0.25 / s, (m[1][0] + m[0][1]) * s, (m[2][0] + m[0][2]) * s, (m[1][2] - m[2][1]) * s);
+	} else if (m[1][1] > m[2][2]) {
+		float s = 0.5 * inversesqrt(1.0 + m[1][1] - m[0][0] - m[2][2]);
+		q = vec4((m[1][0] + m[0][1]) * s, 0.25 / s, (m[2][1] + m[1][2]) * s, (m[2][0] - m[0][2]) * s);
+	} else {
+		float s = 0.5 * inversesqrt(1.0 + m[2][2] - m[0][0] - m[1][1]);
+		q = vec4((m[2][0] + m[0][2]) * s, (m[2][1] + m[1][2]) * s, 0.25 / s, (m[0][1] - m[1][0]) * s);
+	}
+	return q;
+}
+
+void main() {
+	uint i = gl_GlobalInvocationID.x;
+	if (i >= pc.nverts) return;
+	uvec4 ib = fetch_0(i);
+	vec4  w  = uintBitsToFloat(fetch_1(i));
+	uvec4 h  = (pc.flags & 1u) != 0u ? ib : uvec4(uintBitsToFloat(ib));
+	vec4  r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0);
+	for (int k = 0; k < 4; ++k) {
+		r0 += w[k] * hueso(h[k], 0u);
+		r1 += w[k] * hueso(h[k], 1u);
+		r2 += w[k] * hueso(h[k], 2u);
+	}
+	vec4 p = vec4(uintBitsToFloat(fetch_3(i)).xyz, 1.0);
+	store5(i, vec3(dot(r0, p), dot(r1, p), dot(r2, p)));
+
+	// Marco tangente: cuaternion guardado 0.5q+0.5; w > 0.5 = signo (lateralidad de la bitangente).
+	vec4  c    = uintBitsToFloat(fetch_4(i));
+	vec4  v    = 2.0 * c - 1.0;
+	float sg   = c.w > 0.5 ? 1.0 : -1.0;
+	vec4  q    = vec4(v.xyz, abs(v.w)); // (la ISA normaliza con s = sqrt(2 - |v|^2); aqui inversesqrt de |q|^2)
+	q          = q * inversesqrt(max(dot(q, q), 1e-20));
+	mat3  tbn  = quat_a_mat(q);
+	mat3  m3   = mat3(r0.x, r1.x, r2.x, r0.y, r1.y, r2.y, r0.z, r1.z, r2.z); // (columnas = transpuesta de filas)
+	vec3  t    = m3 * tbn[0];
+	vec3  n    = m3 * tbn[2];
+	n          = n * inversesqrt(max(dot(n, n), 1e-20));
+	t          = t - n * dot(n, t);
+	t          = t * inversesqrt(max(dot(t, t), 1e-20));
+	vec3  bt   = cross(n, t);
+	vec4  qo   = mat_a_quat(mat3(t, bt, n));
+	if (qo.w < 0.0) qo = -qo;
+	qo.w       = sg * qo.w;
+	store6(i, clamp(0.5 * qo + 0.5, 0.0, 1.0));
+}

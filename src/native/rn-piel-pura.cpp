@@ -2,9 +2,10 @@
 // KYTY_PIEL_PURA: 0 (por defecto) = juego original, ningun gancho. 1 = LECTURA: gancho en 0xa16a00, recorre las mismas
 // listas del juego que el (objetos -> modelo -> mallas -> submallas) y cuenta por fotograma objetos, submallas y
 // dispatches de compute que el juego va a emitir, con los ms del pase en el hilo del juego; el juego emite igual.
-// =2 (DIBUJO) AUN NO EXISTE: se queda en LECTURA y lo dice en el log. El skinning nativo necesita el formato de las
-// matrices de huesos y de los vertices de entrada/salida de 0xabeb80/0xabe8a0 (pendiente de Ghidra), y no se activa
-// nada que pueda dar errores graficos.
+// =2 (NATIVO): este gancho NO se pone (el juego emite igual: st0/st1, firmas 0x912890/0x9151d0 y espera p[0x22]+0x20
+// intactas); el dispatch del CS de skinning cs_4c68b8a405db2693 se hace con un compute propio en el hilo de render, en
+// el punto del envio del juego (src/graphics/host_gpu/renderer/pielPura.inc, gpu_piel_pura.comp). Con
+// KYTY_PIEL_PURA_VERIFICAR=1 se ejecutan los dos y se comparan (linea [piel-pura-nat]).
 //
 // Ghidra (01.007.000, eboot base 0x900000000):
 //  - 0xa16a00 (thunk de 25 bytes): 48 89 fe / 48 8b 7f 08 / 48 85 ff / 74 05 / e9 -> 0xa18180 (ctx de compute ACB,
@@ -29,10 +30,10 @@
 //    saturado; w de entrada > 0.5 -> signo. BUFFER_STORE_FORMAT_XYZW al V# const+0x70.
 //  - CS 0x269d91700 = cs_abf2e4efdcec565c (10 buffers, 2 escritos): misma salida (const+0x50 / +0x70) con dos
 //    entradas mas (V# en const+0x30/+0x10 de *(ud+0x10) y una tabla extra en s10+0x10/+0x20): variante con mezcla.
-// Lo que falta para el modo 2 (por eso sigue en LECTURA): los formatos dfmt/nfmt de los 7 V# solo se conocen en
-// tiempo de ejecucion, y los buffers de salida viven en la cache de buffers del emulador, que los dibujos siguientes
-// leen en el mismo envio: un dispatch Vulkan propio fuera de la PM4 necesita orden y barrera con ese envio, y eso no
-// se puede validar sin compilar y medir en el PC.
+// Modo 2 (12-09): resuelto en el renderer. Formatos: los 7 V# se leen de la RAM del juego en cada dispatch (tabla ud de
+// 0x18 bytes en los user SGPR 0-1: [0] = *(ctx+0xb0), [1] = *(ctx+0xd0) (0xabeb80), [2] = *(ctx+0xd8) = la const de
+// 0x9f8b30/0x9f8930) y se decodifican con ShaderBufferResource; el shader propio carga con ese formato. Orden: el
+// compute propio va donde iba el DISPATCH del juego, en el mismo command buffer, con las barreras del camino normal.
 #include "kernel/memory.h"
 
 #include <atomic>
@@ -113,9 +114,9 @@ void Informe() {
 	const double L   = static_cast<double>(g_c.llamadas.load());
 	const double dis = static_cast<double>(g_c.dispatches.load()) / L;
 	std::printf("[piel-pura] modo %s: pases %llu | por pase: objetos %.1f, submallas %.1f, dispatches de skinning %.1f | "
-	            "NATIVOS 0.0, al juego %.1f (motivo: dibujo nativo aun no hecho) | ms por pase en el hilo del juego %.3f "
+	            "NATIVOS 0.0, al juego %.1f (lectura; el nativo es KYTY_PIEL_PURA=2) | ms por pase en el hilo del juego %.3f "
 	            "(lectura %.3f) | hilo de render estimado %.3f ms/pase (%.1f us/dispatch, dispatch-fases) | lecturas fallidas %llu\n",
-	            g_modo == 2 ? "DIBUJO pedido -> LECTURA" : "LECTURA", static_cast<unsigned long long>(g_c.llamadas.load()),
+	            "LECTURA", static_cast<unsigned long long>(g_c.llamadas.load()),
 	            static_cast<double>(g_c.objetos.load()) / L, static_cast<double>(g_c.submallas.load()) / L, dis, dis,
 	            static_cast<double>(g_c.ns.load()) / 1e6 / L, static_cast<double>(g_c.lect_ns.load()) / 1e6 / L,
 	            dis * kUsDispatch / 1000.0, kUsDispatch, static_cast<unsigned long long>(g_c.fallos.load()));
@@ -149,7 +150,13 @@ void Instalar() {
 	const char* v = std::getenv("KYTY_PIEL_PURA");
 	g_modo        = v == nullptr ? 0 : v[0] == '2' ? 2 : v[0] == '1' ? 1 : 0;
 	if (g_modo == 0) {
-		std::printf("[piel-pura] apagado (KYTY_PIEL_PURA=1 lectura; =2 dibujo nativo aun no hecho: queda en lectura)\n");
+		std::printf("[piel-pura] apagado (KYTY_PIEL_PURA=1 lectura; =2 skinning con compute propio en el renderer)\n");
+		return;
+	}
+	if (g_modo == 2) {
+		std::printf("[piel-pura] modo 2: sin gancho en el juego; el CS de skinning va con compute propio en el renderer "
+		            "(linea [piel-pura-nat])\n");
+		std::fflush(stdout);
 		return;
 	}
 	auto*   at = reinterpret_cast<uint8_t*>(kEb + kThunk);

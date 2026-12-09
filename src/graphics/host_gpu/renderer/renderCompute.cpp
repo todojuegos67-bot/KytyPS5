@@ -1029,6 +1029,8 @@ bool RenderExecutor::DsShadowCopyLayer(CommandBuffer& buffer, uint64_t address, 
 	return true;
 }
 
+#include "graphics/host_gpu/renderer/pielPura.inc" // (piel-pura modo 2: KYTY_PIEL_PURA=2, skinning con compute propio)
+
 void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint32_t thread_group_x, uint32_t thread_group_y,
                                     uint32_t thread_group_z, uint32_t mode,
@@ -1177,6 +1179,23 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 		if (CullNativo::EsCull(cr.cs_regs.data_addr) || CullNativo::EsCasc(cr.cs_regs.data_addr))
 			CullNativo::NotaHook(static_cast<uint64_t>(CullNativo::AhoraNs() - cn_t0));
+	}
+	// (piel-pura modo 2, KYTY_PIEL_PURA=2; pielPura.inc) El CS de skinning cs_4c68b8a405db2693 con el compute propio, en
+	// este punto del envio, sin la traduccion del emulador. Apagado: una lectura de un int estatico.
+	PielPuraNat::Pendiente piel_pend; // (solo verificacion: se copia tras el dispatch del juego, al salir)
+	if (PielPuraNat::Modo() != 0 && Role() == 0 && Spec::Current() == nullptr && indirect_args == 0 &&
+	    (mode & (1u << 5u)) == 0 && sh_ctx.GetCs().cs_regs.data_addr != 0 && ShaderAddressValid(sh_ctx.GetCs().cs_regs.data_addr) &&
+	    ShaderHashAt(sh_ctx.GetCs().cs_regs.data_addr) == PielPuraNat::kHash) {
+		bool hecho = false;
+		{
+			const RenderLockGuard piel_lock(m_context.GetMutex());
+			hecho = PielPuraDispatch(m_context, buffer, sh_ctx, thread_group_x, thread_group_y, thread_group_z, piel_pend);
+		}
+		ResetBindings(); // (lo atado por el compute propio no es del emulador; tambien en verificacion)
+		if (hecho) {
+			m_context.GetCommandScheduler().CompleteDispatch();
+			return;
+		}
 	}
 	// (w11, KYTY_NATIVO_VGEO) (w20) Every compute dispatch tries the table way FIRST, before the normal path's prologue
 	// (traces, census and counter scopes, Envio1, SkipShader paint, the null/valid shader checks): the normal path did the
