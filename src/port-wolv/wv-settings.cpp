@@ -258,9 +258,12 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		}
 		const int rw = static_cast<int>(tw * factor + 0.5), rh = static_cast<int>(th * factor + 0.5);
 		env("KYTY_WOLV_RES3D_WH", std::to_string(rw) + "x" + std::to_string(rh)); // kernel/res3dGuard: fixes the game's DRS level
+		// renderPssr: the upscaler's output is the target (not the game's display size, 1080p or 4K only), then
+		// scaled into the game's output so its HUD, drawn afterwards at the display size, stays sharp.
+		env("KYTY_WOLV_TARGET_WH", std::to_string(tw) + "x" + std::to_string(th));
 		p.notes.push_back("objetivo " + std::to_string(tw) + "x" + std::to_string(th) + " (modo) -> dibuja " + std::to_string(rw) + "x" +
 		                  std::to_string(rh) + " (" + up_for_res->id + " " + (upscaling ? s.upscale_quality : std::string("sin reescalado")) +
-		                  ") -> tele dicha al juego " + tv + "p");
+		                  ") -> reescalador " + std::to_string(tw) + "x" + std::to_string(th) + " -> tele dicha al juego " + tv + "p");
 	}
 	arg("--vblank-frequency");
 	arg(s.vblank == "60" ? "60" : "120");

@@ -15,13 +15,17 @@
 #include "graphics/host_gpu/renderer/upscaler/dlssg.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr4.h"
+#include "graphics/host_gpu/renderer/upscaler/ownImage.h"
 #include "graphics/host_gpu/renderer/upscaler/sharpen.h"
 #include "graphics/host_gpu/renderer/upscaler/xess.h"
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
+#include <string>
 
 namespace Libs::Graphics {
 namespace {
@@ -49,10 +53,121 @@ void MemoryBarrier(vk::CommandBuffer command) {
 	    vk::DependencyInfo {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
 }
 
+// KYTY_WOLV_TARGET_WH (wv-settings BuildLaunch, "WxH"): the graphics mode's target resolution. Wolverine creates its
+// Mfsr2 context at its display size (eboot FUN_03ec4100: *(0xbea3d64 + idx*0xe50), from the "TV" the emulator
+// declares: 1920x1080 or 3840x2160 only) and composes its HUD afterwards on that 4K/1080p back buffer. So the
+// upscaler writes into an image of the target size (its real output: 2560x1440 at PS5 Rendimiento), and that image
+// is then scaled (linear) into the game's output texture: the 3D has the target resolution and the HUD, drawn later
+// by the game at the display size, stays sharp. A target at or above the display size changes nothing.
+// Below the render size (720p: the game's lowest level is 1664x936) the upscaler runs 1:1 (anti-aliasing only) and
+// its image goes down to the target first, so the 3D is 1280x720 as asked.
+vk::Extent2D TargetSize() {
+	static const vk::Extent2D size = [] {
+		vk::Extent2D r {};
+		if (const char* v = std::getenv("KYTY_WOLV_TARGET_WH"); v != nullptr) {
+			unsigned w = 0, h = 0;
+			if (std::sscanf(v, "%ux%u", &w, &h) == 2 && w >= 320 && h >= 180 && w <= 7680 && h <= 4320) {
+				r = {w, h};
+			}
+		}
+		return r;
+	}();
+	return size;
+}
+
+struct TargetImages {
+	Upscaler::OwnImage upscaled; // the upscaler's output
+	Upscaler::OwnImage reduced;  // the target, when it is below the render size
+};
+TargetImages g_target;
+
+// Linear blit of a whole own image (layout: transfer source after it) into a region of `dst` (layout `dst_layout`).
+void BlitOwn(vk::CommandBuffer command, Upscaler::OwnImage& src, vk::Image dst, vk::ImageLayout dst_layout,
+             const VkImageSubresourceRange& dst_range, vk::Extent2D dst_extent) {
+	Upscaler::TransitionOwnImage(command, src, vk::ImageLayout::eTransferSrcOptimal);
+	vk::ImageBlit blit {};
+	blit.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	blit.dstSubresource = {vk::ImageAspectFlagBits::eColor, dst_range.baseMipLevel, dst_range.baseArrayLayer, 1};
+	blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(src.extent.width), static_cast<int32_t>(src.extent.height), 1};
+	blit.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(dst_extent.width), static_cast<int32_t>(dst_extent.height), 1};
+	command.blitImage(src.image, vk::ImageLayout::eTransferSrcOptimal, dst, dst_layout, 1, &blit, vk::Filter::eLinear);
+	Upscaler::FullBarrier(command);
+}
+
+void DestroyTargetImages(RenderContext& context) {
+	auto& graphics = context.GetGraphics();
+	Upscaler::DestroyOwnImage(graphics, g_target.upscaled);
+	Upscaler::DestroyOwnImage(graphics, g_target.reduced);
+}
+
+// The image the upscaler writes when the target is below the game's output (null: the game's output itself).
+Upscaler::OwnImage* TargetImage(RenderContext& m_context, vk::CommandBuffer command, vk::Extent2D render, vk::Extent2D output) {
+	const auto target = TargetSize();
+	if (target.width == 0 || (target.width >= output.width && target.height >= output.height)) {
+		return nullptr;
+	}
+	// The upscaler never goes below the render size (no upscaler takes a larger input). It only grows, so the
+	// game's dynamic resolution (1664x936 <-> 1792x1008) does not recreate it every few frames.
+	static vk::Extent2D grown {};
+	grown = {std::max(grown.width, render.width), std::max(grown.height, render.height)};
+	const vk::Extent2D up {std::max(target.width, grown.width), std::max(target.height, grown.height)};
+	const bool         reduce = up != target;
+	auto&              graphics = m_context.GetGraphics();
+	const auto         usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+	                   vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
+	                   vk::ImageUsageFlagBits::eColorAttachment;
+	const auto make = [&](Upscaler::OwnImage& image, vk::Extent2D extent) {
+		if (image.image != nullptr && image.extent == extent) return true;
+		if (image.image != nullptr) {
+			// Frames still in flight may use the old one.
+			m_context.GetCommandScheduler().DeferOperation(
+			    [&graphics, old = image]() mutable { Upscaler::DestroyOwnImage(graphics, old); });
+			image = {};
+		}
+		return Upscaler::CreateOwnImage(graphics, image, extent, vk::Format::eR16G16B16A16Sfloat, usage);
+	};
+	if (!make(g_target.upscaled, up) || (reduce && !make(g_target.reduced, target))) {
+		static bool said = false;
+		if (!said) {
+			said = true;
+			std::fprintf(stderr, "[res3d] objetivo %ux%u: la imagen propia no se pudo crear; el reescalador sale a %ux%u\n",
+			             target.width, target.height, output.width, output.height);
+		}
+		return nullptr;
+	}
+	static uint64_t last = 0;
+	const uint64_t  key  = (uint64_t(render.width) << 48u) ^ (uint64_t(render.height) << 32u) ^
+	                     (uint64_t(output.width) << 16u) ^ output.height;
+	if (key != last) {
+		last = key;
+		std::fprintf(stderr, "[res3d] objetivo %ux%u: dibuja %ux%u -> reescalador %ux%u%s -> pantalla %ux%u\n", target.width,
+		             target.height, render.width, render.height, up.width, up.height,
+		             reduce ? (std::string(" -> reducido a ") + std::to_string(target.width) + "x" + std::to_string(target.height)).c_str() : "",
+		             output.width, output.height);
+	}
+	Upscaler::TransitionOwnImage(command, g_target.upscaled, vk::ImageLayout::eGeneral);
+	return &g_target.upscaled;
+}
+
+// After the upscaler: its own image (to the target first, if reduced) into the game's output, linearly.
+void ResolveTargetImage(vk::CommandBuffer command, vk::Image output, const VkImageSubresourceRange& range,
+                        vk::Extent2D extent) {
+	Upscaler::OwnImage* from = &g_target.upscaled;
+	if (g_target.reduced.image != nullptr && g_target.reduced.extent == TargetSize() && g_target.upscaled.extent != TargetSize()) {
+		Upscaler::TransitionOwnImage(command, g_target.reduced, vk::ImageLayout::eTransferDstOptimal);
+		BlitOwn(command, g_target.upscaled, g_target.reduced.image, vk::ImageLayout::eTransferDstOptimal,
+		        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, g_target.reduced.extent);
+		from = &g_target.reduced;
+	}
+	BlitOwn(command, *from, output, vk::ImageLayout::eGeneral, range, extent);
+	Upscaler::TransitionOwnImage(command, g_target.upscaled, vk::ImageLayout::eGeneral);
+}
+
 } // namespace
 
 RenderExecutor::~RenderExecutor() {
 	m_upscaler_contexts.clear(); // each feature releases its upscaler's resources
+	DestroyTargetImages(m_context);
 	for (const auto& context: m_fsr_contexts) {
 		Fsr3::Destroy(context.fsr);
 	}
@@ -334,16 +449,35 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	if (have_inputs && (xess || fsr4 || dlss_sl)) {
 		MemoryBarrier(command);
 		NoteUnhookedCommands(command);
+		// The graphics mode's target below the game's output: the upscaler writes an image of the target size.
+		const Dlss::Resource game_output = shared_inputs.output;
+		Upscaler::OwnImage*  own         = TargetImage(m_context, command, {request.width, request.height},
+		                                               {game_output.width, game_output.height});
+		Dlss::Inputs         inputs      = shared_inputs;
+		if (own != nullptr) {
+			inputs.output = {.view       = static_cast<VkImageView>(own->view),
+			                 .image      = static_cast<VkImage>(own->image),
+			                 .range      = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+			                 .format     = static_cast<VkFormat>(own->format),
+			                 .width      = own->extent.width,
+			                 .height     = own->extent.height,
+			                 .read_write = 1};
+		}
 		const bool reset = (request.flags & Pssr::kReset) != 0;
-		const bool done  = dlss_sl ? Dlssg::SrUpscale(command, request, shared_inputs, reset)
-		                   : xess  ? Xess::Upscale(command, request, shared_inputs, reset)
-		                           : Fsr4::Upscale(m_context.GetGraphics(), command, request, shared_inputs, reset);
+		const bool done  = dlss_sl ? Dlssg::SrUpscale(command, request, inputs, reset)
+		                   : xess  ? Xess::Upscale(command, request, inputs, reset)
+		                           : Fsr4::Upscale(m_context.GetGraphics(), command, request, inputs, reset);
 		NoteUnhookedCommands(command);
 		MemoryBarrier(command);
 		if (done) {
 			if (xess || dlss_sl) {
 				// KYTY_UPSCALE_SHARPNESS (FSR 4 has its own RCAS).
-				Sharpen::Apply(m_context.GetGraphics(), command, shared_inputs.output);
+				Sharpen::Apply(m_context.GetGraphics(), command, inputs.output);
+				NoteUnhookedCommands(command);
+			}
+			if (own != nullptr) {
+				ResolveTargetImage(command, vk::Image(game_output.image), game_output.range,
+				                   {game_output.width, game_output.height});
 				NoteUnhookedCommands(command);
 			}
 			prepare_framegen();
@@ -454,9 +588,25 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 			               std::nullopt, command);
 			destination.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite,
 			                    std::nullopt, command);
+			Fsr3::Image          target_image = *upscaled;
+			Upscaler::OwnImage*  own          = TargetImage(m_context, command, {request.width, request.height},
+			                                                {upscaled->width, upscaled->height});
+			if (own != nullptr) {
+				target_image = {.image   = static_cast<VkImage>(own->image),
+				                .format  = static_cast<VkFormat>(own->format),
+				                .width   = own->extent.width,
+				                .height  = own->extent.height,
+				                .depth   = false,
+				                .stencil = false};
+			}
 			const Fsr3::Inputs inputs {*color, *depth, *motion, exposure ? &*exposure : nullptr,
-			                           *upscaled};
+			                           target_image};
 			if (UpscaleFsr(command, request, inputs)) {
+				if (own != nullptr) {
+					ResolveTargetImage(command, vk::Image(upscaled->image), {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+					                   {upscaled->width, upscaled->height});
+					NoteUnhookedCommands(command);
+				}
 				prepare_framegen();
 				ResetBindings();
 				return;
