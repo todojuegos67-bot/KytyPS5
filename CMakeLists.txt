@@ -1024,6 +1024,7 @@ set(gpu_blit_shader_sources
 	"${gpu_tiler_shader_dir}/gpu_escena_ps_9cb2f066.frag"
 	"${gpu_tiler_shader_dir}/gpu_escena_ps_a117a07b.frag"
 	"${gpu_tiler_shader_dir}/gpu_escena_ps_b1ece361.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_b5d856ab.frag"
 	"${gpu_tiler_shader_dir}/gpu_escena_ps_bdbb42aa.frag"
 	"${gpu_tiler_shader_dir}/gpu_escena_ps_befcd0c9.frag"
 	"${gpu_tiler_shader_dir}/gpu_escena_ps_c5d109b9.frag"

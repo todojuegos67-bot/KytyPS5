@@ -110,6 +110,7 @@ class TrE:
         base = 8 if s.stage == 'vs' else 0
         cur = {base: ('ptr', 0, 0), base + 1: ('ptr', 0, 1)}
         sdef_at = {}
+        s.copias = set()
         for i, x in enumerate(I):
             sdef_at[i] = dict(cur)
             if i < s.start: continue
@@ -132,6 +133,10 @@ class TrE:
                 s.ld[i] = dict(dst=d[1], n=d[2], ptr=pid, off=off, uses={})
                 for k in range(d[2]):
                     cur[d[1] + k] = ('ld', i, k)
+            elif x.op == 's_mov_b32' and reg(x.ops[1]) and reg(x.ops[1])[0] == 's' and cur.get(reg(x.ops[1])[1], ('x',))[0] == 'ld':
+                # copia de un dword cargado (p. ej. T# armado con s_mov desde dos s_load contiguos): misma direccion
+                cur[reg(x.ops[0])[1]] = cur[reg(x.ops[1])[1]]
+                s.copias.add(i)
             elif x.op in SALU_DATA:
                 d = reg(x.ops[0])
                 cur[d[1]] = ('alu', i, 0)
@@ -144,7 +149,7 @@ class TrE:
                 cur[d[1]] = ('mask', i, 0); cur[d[1] + 1] = ('mask', i, 1)
         s.sdef_at = sdef_at
         for i, x in enumerate(I):
-            if i < s.start: continue
+            if i < s.start or i in s.copias: continue
             for kind, r in s.sgpr_uses(x):
                 for k in range(r[2]):
                     dd = sdef_at[i].get(r[1] + k)
@@ -335,13 +340,18 @@ class TrE:
             assert dim, 'dimension %r' % x
             rt, rs = reg(x.ops[2]), reg(x.ops[3])
             dt, ds = s.sdef_at[i][rt[1]], s.sdef_at[i][rs[1]]
-            for k in range(8): assert s.sdef_at[i][rt[1] + k] == ('ld', dt[1], dt[2] + k), x
-            for k in range(4): assert s.sdef_at[i][rs[1] + k] == ('ld', ds[1], ds[2] + k), x
+            # T#/S# por direccion: dwords contiguos en memoria aunque vengan de varias cargas (como lee el emulador)
+            for k in range(8): assert s.dir_ld(s.sdef_at[i].get(rt[1] + k)) == s.dir_ld(dt, k), x
+            for k in range(4): assert s.dir_ld(s.sdef_at[i].get(rs[1] + k)) == s.dir_ld(ds, k), x
             tk = (s.ld[dt[1]]['ptr'], s.ld[dt[1]]['off'] + 4 * dt[2], s.ld[ds[1]]['ptr'], s.ld[ds[1]]['off'] + 4 * ds[2], dim)
             if tk not in tkey:
                 tkey[tk] = len(s.tex)
                 s.tex.append(tk)
             s.bl[i] = dict(tex=tkey[tk])
+
+    def dir_ld(s, d, k=0):
+        if not d or d[0] != 'ld': return None
+        return (s.ld[d[1]]['ptr'], s.ld[d[1]]['off'] + 4 * (d[2] + k))
 
     def load_dwords(s, x):
         op = x.op
@@ -489,6 +499,8 @@ class TrE:
             return []
         if op == 's_mov_b32' and o[0] == 'm0':
             return []
+        if i in s.copias:
+            return [cm + ' (copia de un dword cargado: se resuelve por direccion)']
         if op.startswith('s_load'):
             L = s.ld[i]
             lines = []

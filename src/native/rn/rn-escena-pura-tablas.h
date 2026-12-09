@@ -21,6 +21,7 @@
 #include "gpu_blit_shaders/gpu_escena_ps_9cb2f066_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_a117a07b_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_b1ece361_spv.h"
+#include "gpu_blit_shaders/gpu_escena_ps_b5d856ab_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_bdbb42aa_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_befcd0c9_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_c5d109b9_spv.h"
@@ -139,6 +140,11 @@ inline constexpr Ptr kP_ps_b1ece361[] = {{0, 0x28}, {0, 0x18}, {0, 0x8}};
 inline constexpr Dato kD_ps_b1ece361[] = {{2, 0x10, 0}, {3, 0x2a8, 1}, {3, 0x2ac, 2}};
 inline constexpr Vsh kV_ps_b1ece361[] = {{0, 0, 0, 0, 0, 0, 0, 0}};
 inline constexpr Tsh kT_ps_b1ece361[] = {{2, 0x40, 1, 0xb0, 2}, {2, 0x20, 1, 0xb0, 2}};
+// PS b5d856ab6804285b
+inline constexpr Ptr kP_ps_b5d856ab[] = {{0, 0x28}, {0, 0x18}, {0, 0x8}};
+inline constexpr Dato kD_ps_b5d856ab[] = {{2, 0x10, 0}, {2, 0x14, 1}, {2, 0x18, 2}, {3, 0x2a8, 3}, {3, 0x2ac, 4}};
+inline constexpr Vsh kV_ps_b5d856ab[] = {{0, 0, 0, 0, 0, 0, 0, 0}};
+inline constexpr Tsh kT_ps_b5d856ab[] = {{2, 0x40, 1, 0xb0, 2}, {2, 0x60, 1, 0x160, 2}, {2, 0x20, 1, 0xb0, 2}};
 // PS bdbb42aa8adcf8b3
 inline constexpr Ptr kP_ps_bdbb42aa[] = {{0, 0x28}, {0, 0x18}, {0, 0x8}};
 inline constexpr Dato kD_ps_bdbb42aa[] = {{3, 0x2a8, 0}, {3, 0x2ac, 1}};
@@ -265,6 +271,7 @@ inline constexpr Prog kProgs[] = {
     {0x9cb2f0666bb11bc3ull, 580, kP_ps_9cb2f066, 4, kD_ps_9cb2f066, 29, kV_ps_9cb2f066, 1, kT_ps_9cb2f066, 12, 64, 61, 0, SPV_(GPU_ESCENA_PS_9CB2F066_SPV), SPVB_(GPU_ESCENA_PS_9CB2F066_SPV), 0x3f}, // ps 9cb2f0666bb11bc3
     {0xa117a07b1ea0c651ull, 587, kP_ps_a117a07b, 4, kD_ps_a117a07b, 26, kV_ps_a117a07b, 1, kT_ps_a117a07b, 12, 60, 58, 0, SPV_(GPU_ESCENA_PS_A117A07B_SPV), SPVB_(GPU_ESCENA_PS_A117A07B_SPV), 0x3f}, // ps a117a07b1ea0c651
     {0xb1ece3612feb0188ull, 323, kP_ps_b1ece361, 3, kD_ps_b1ece361, 3, kV_ps_b1ece361, 0, kT_ps_b1ece361, 2, 4, 3, 0, SPV_(GPU_ESCENA_PS_B1ECE361_SPV), SPVB_(GPU_ESCENA_PS_B1ECE361_SPV), 0x1f}, // ps b1ece3612feb0188
+    {0xb5d856ab6804285bull, 337, kP_ps_b5d856ab, 3, kD_ps_b5d856ab, 5, kV_ps_b5d856ab, 0, kT_ps_b5d856ab, 3, 8, 5, 0, SPV_(GPU_ESCENA_PS_B5D856AB_SPV), SPVB_(GPU_ESCENA_PS_B5D856AB_SPV), 0x1f}, // ps b5d856ab6804285b
     {0xbdbb42aa8adcf8b3ull, 334, kP_ps_bdbb42aa, 3, kD_ps_bdbb42aa, 2, kV_ps_bdbb42aa, 0, kT_ps_bdbb42aa, 3, 4, 2, 0, SPV_(GPU_ESCENA_PS_BDBB42AA_SPV), SPVB_(GPU_ESCENA_PS_BDBB42AA_SPV), 0x1f}, // ps bdbb42aa8adcf8b3
     {0xbefcd0c98a006ddaull, 327, kP_ps_befcd0c9, 3, kD_ps_befcd0c9, 2, kV_ps_befcd0c9, 0, kT_ps_befcd0c9, 3, 4, 2, 0, SPV_(GPU_ESCENA_PS_BEFCD0C9_SPV), SPVB_(GPU_ESCENA_PS_BEFCD0C9_SPV), 0x1f}, // ps befcd0c98a006dda
     {0xc5d109b9c4fdd76aull, 1016, kP_ps_c5d109b9, 3, kD_ps_c5d109b9, 57, kV_ps_c5d109b9, 0, kT_ps_c5d109b9, 11, 60, 57, 0, SPV_(GPU_ESCENA_PS_C5D109B9_SPV), SPVB_(GPU_ESCENA_PS_C5D109B9_SPV), 0x1f}, // ps c5d109b9c4fdd76a
@@ -286,43 +293,44 @@ inline constexpr Prog kProgs[] = {
     {0xbd5db1a6f2fda561ull, 229, kP_vs_bd5db1a6, 4, kD_vs_bd5db1a6, 34, kV_vs_bd5db1a6, 5, kT_vs_bd5db1a6, 0, 80, 76, 4, SPV_(GPU_ESCENA_VS_BD5DB1A6_SPV), SPVB_(GPU_ESCENA_VS_BD5DB1A6_SPV), 0x0}, // vs bd5db1a6f2fda561
     {0xf19b3abebdceb91full, 263, kP_vs_f19b3abe, 4, kD_vs_f19b3abe, 34, kV_vs_f19b3abe, 7, kT_vs_f19b3abe, 0, 88, 84, 6, SPV_(GPU_ESCENA_VS_F19B3ABE_SPV), SPVB_(GPU_ESCENA_VS_F19B3ABE_SPV), 0x0}, // vs f19b3abebdceb91f
 };
-inline constexpr uint32_t ProgsN = 38;
+inline constexpr uint32_t ProgsN = 39;
 struct Par { uint64_t vs, ps; uint8_t vi, pi; };
 inline constexpr Par kPares[] = {
-    {0x02141df2d7095667ull, 0x3ab9aab6c6e453a8ull, 28, 4}, // b15b, 1697770 draws en el log
-    {0x02141df2d7095667ull, 0x7060f8c0688bc6cdull, 28, 10}, // b15b, 1287435 draws en el log
-    {0x02141df2d7095667ull, 0xbdbb42aa8adcf8b3ull, 28, 18}, // b35b, 810251 draws en el log
-    {0x6f21e0295b16db87ull, 0x693771979822e702ull, 32, 8}, // b35b, 695508 draws en el log
-    {0xbd5db1a6f2fda561ull, 0x8c1465c85a4e7707ull, 36, 13}, // b15b, 630623 draws en el log
-    {0x1ce3a015332382b6ull, 0xdd82a13689526371ull, 29, 23}, // b15b, 589246 draws en el log
-    {0x02141df2d7095667ull, 0x2d6edca10f0add46ull, 28, 2}, // b15b, 492681 draws en el log
-    {0x3d54893fd90d18eeull, 0x8a91c79862ab7cf9ull, 30, 12}, // b15b, 436180 draws en el log
-    {0x701c81c76d68a772ull, 0x8a91c79862ab7cf9ull, 33, 12}, // b15b, 429225 draws en el log
-    {0x02141df2d7095667ull, 0x81e7fa2d8b2d5cc3ull, 28, 11}, // b35b, 410331 draws en el log
-    {0x1ce3a015332382b6ull, 0x97ff5cd58c1114e1ull, 29, 14}, // b35b, 399628 draws en el log
-    {0x02141df2d7095667ull, 0x81e7fa2d8b2d5cc3ull, 28, 11}, // b15b, 384935 draws en el log
-    {0x02141df2d7095667ull, 0xe34eb189ce3af4c5ull, 28, 24}, // b15b, 254752 draws en el log
-    {0x1ce3a015332382b6ull, 0x97ff5cd58c1114e1ull, 29, 14}, // b15b, 233936 draws en el log
-    {0x1ce3a015332382b6ull, 0xbefcd0c98a006ddaull, 29, 19}, // b35b, 225096 draws en el log
-    {0x02141df2d7095667ull, 0xa117a07b1ea0c651ull, 28, 16}, // b15b, 197245 draws en el log
-    {0x1ce3a015332382b6ull, 0xec65ab85897233d0ull, 29, 26}, // b15b, 180683 draws en el log
-    {0x701c81c76d68a772ull, 0x0fa76dcdd446b76dull, 33, 1}, // b15b, 139017 draws en el log
-    {0x02141df2d7095667ull, 0x9cb2f0666bb11bc3ull, 28, 15}, // b15b, 117566 draws en el log
-    {0x1ce3a015332382b6ull, 0xbefcd0c98a006ddaull, 29, 19}, // b15b, 93712 draws en el log
-    {0x701c81c76d68a772ull, 0xd13d086f9764624cull, 33, 21}, // b15b, 90618 draws en el log
-    {0x1ce3a015332382b6ull, 0xb1ece3612feb0188ull, 29, 17}, // b15b, 65529 draws en el log
-    {0x1ce3a015332382b6ull, 0xec30e150854ffa60ull, 29, 25}, // b15b, 59074 draws en el log
-    {0x1ce3a015332382b6ull, 0x6149f4b7d4592cfeull, 29, 7}, // b15b, 58220 draws en el log
-    {0xf19b3abebdceb91full, 0x5ce352f6230a9c09ull, 37, 6}, // b15b, 54688 draws en el log
-    {0x9ded19b588540a3aull, 0xd648c07528912fffull, 35, 22}, // b15b, 29259 draws en el log
-    {0x1ce3a015332382b6ull, 0x339fb3e23b7f47c9ull, 29, 3}, // b15b, 28102 draws en el log
-    {0xf19b3abebdceb91full, 0x3fa7a31c4ecd9f62ull, 37, 5}, // b15b, 25570 draws en el log
-    {0xbd5db1a6f2fda561ull, 0xffbad51ea327aa8cull, 36, 27}, // b35b, 13080 draws en el log
-    {0x9bac8ec6d8970cabull, 0x6e9b9bdf94525063ull, 34, 9}, // b35b, 5693 draws en el log
-    {0x1ce3a015332382b6ull, 0x0c4ed83f78366139ull, 29, 0}, // b15b, 3356 draws en el log
-    {0x6155fbf8b60e3f9aull, 0xc5d109b9c4fdd76aull, 31, 20}, // b35b, 3174 draws en el log
+    {0x02141df2d7095667ull, 0x3ab9aab6c6e453a8ull, 29, 4}, // b15b, 1697770 draws en el log
+    {0x02141df2d7095667ull, 0x7060f8c0688bc6cdull, 29, 10}, // b15b, 1287435 draws en el log
+    {0x02141df2d7095667ull, 0xbdbb42aa8adcf8b3ull, 29, 19}, // b35b, 810251 draws en el log
+    {0x6f21e0295b16db87ull, 0x693771979822e702ull, 33, 8}, // b35b, 695508 draws en el log
+    {0xbd5db1a6f2fda561ull, 0x8c1465c85a4e7707ull, 37, 13}, // b15b, 630623 draws en el log
+    {0x1ce3a015332382b6ull, 0xdd82a13689526371ull, 30, 24}, // b15b, 589246 draws en el log
+    {0x02141df2d7095667ull, 0x2d6edca10f0add46ull, 29, 2}, // b15b, 492681 draws en el log
+    {0x3d54893fd90d18eeull, 0x8a91c79862ab7cf9ull, 31, 12}, // b15b, 436180 draws en el log
+    {0x701c81c76d68a772ull, 0x8a91c79862ab7cf9ull, 34, 12}, // b15b, 429225 draws en el log
+    {0x02141df2d7095667ull, 0x81e7fa2d8b2d5cc3ull, 29, 11}, // b35b, 410331 draws en el log
+    {0x1ce3a015332382b6ull, 0x97ff5cd58c1114e1ull, 30, 14}, // b35b, 399628 draws en el log
+    {0x02141df2d7095667ull, 0x81e7fa2d8b2d5cc3ull, 29, 11}, // b15b, 384935 draws en el log
+    {0x02141df2d7095667ull, 0xe34eb189ce3af4c5ull, 29, 25}, // b15b, 254752 draws en el log
+    {0x1ce3a015332382b6ull, 0x97ff5cd58c1114e1ull, 30, 14}, // b15b, 233936 draws en el log
+    {0x1ce3a015332382b6ull, 0xbefcd0c98a006ddaull, 30, 20}, // b35b, 225096 draws en el log
+    {0x02141df2d7095667ull, 0xa117a07b1ea0c651ull, 29, 16}, // b15b, 197245 draws en el log
+    {0x1ce3a015332382b6ull, 0xec65ab85897233d0ull, 30, 27}, // b15b, 180683 draws en el log
+    {0x1ce3a015332382b6ull, 0xb5d856ab6804285bull, 30, 18}, // b15b, 160156 draws en el log
+    {0x701c81c76d68a772ull, 0x0fa76dcdd446b76dull, 34, 1}, // b15b, 139017 draws en el log
+    {0x02141df2d7095667ull, 0x9cb2f0666bb11bc3ull, 29, 15}, // b15b, 117566 draws en el log
+    {0x1ce3a015332382b6ull, 0xbefcd0c98a006ddaull, 30, 20}, // b15b, 93712 draws en el log
+    {0x701c81c76d68a772ull, 0xd13d086f9764624cull, 34, 22}, // b15b, 90618 draws en el log
+    {0x1ce3a015332382b6ull, 0xb1ece3612feb0188ull, 30, 17}, // b15b, 65529 draws en el log
+    {0x1ce3a015332382b6ull, 0xec30e150854ffa60ull, 30, 26}, // b15b, 59074 draws en el log
+    {0x1ce3a015332382b6ull, 0x6149f4b7d4592cfeull, 30, 7}, // b15b, 58220 draws en el log
+    {0xf19b3abebdceb91full, 0x5ce352f6230a9c09ull, 38, 6}, // b15b, 54688 draws en el log
+    {0x9ded19b588540a3aull, 0xd648c07528912fffull, 36, 23}, // b15b, 29259 draws en el log
+    {0x1ce3a015332382b6ull, 0x339fb3e23b7f47c9ull, 30, 3}, // b15b, 28102 draws en el log
+    {0xf19b3abebdceb91full, 0x3fa7a31c4ecd9f62ull, 38, 5}, // b15b, 25570 draws en el log
+    {0xbd5db1a6f2fda561ull, 0xffbad51ea327aa8cull, 37, 28}, // b35b, 13080 draws en el log
+    {0x9bac8ec6d8970cabull, 0x6e9b9bdf94525063ull, 35, 9}, // b35b, 5693 draws en el log
+    {0x1ce3a015332382b6ull, 0x0c4ed83f78366139ull, 30, 0}, // b15b, 3356 draws en el log
+    {0x6155fbf8b60e3f9aull, 0xc5d109b9c4fdd76aull, 32, 21}, // b35b, 3174 draws en el log
 };
-inline constexpr uint32_t ParesN = 32;
+inline constexpr uint32_t ParesN = 33;
 #undef SPV_
 #undef SPVB_
 } // namespace EscenaPuraT
