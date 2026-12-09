@@ -682,11 +682,17 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p, in
 	// pone el puntero (entrada & 0xffffff) << 2 + base del guion por draw; los valores detras los escribe la CPU) se
 	// leyeron al cerrar el ambito; el emulador los lee al traducir el draw. Log 20261209-023615: =3 "datos" distintos =
 	// "SRT aplanado" 30 de 30. Se releen aqui, en el hilo de render, justo antes de ejecutar la lista.
-	for (const auto& rl: d->relee)
-		if (!RenderNativo::Lee(rl.addr, rl.dst, 4)) {
+	uint64_t cambios = 0;
+	for (const auto& rl: d->relee) {
+		uint32_t v = 0;
+		if (!RenderNativo::Lee(rl.addr, &v, 4)) {
 			RnEscena::Suma(RnEscena::CAReleeFallo);
 			return fallo(RnEscena::CAEnviar);
 		}
+		cambios += v != *rl.dst ? 1u : 0u;
+		*rl.dst = v;
+	}
+	RnEscena::Suma(RnEscena::CAReleeCambio, cambios);
 	RnEscena::Suma(RnEscena::CARelee, d->relee.size());
 	const uint64_t t1 = RnEnvio::AhoraNs();
 	RnEscena::Suma(RnEscena::CNsAntes, t1 - t0);
@@ -1498,6 +1504,9 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 					const int pk = m_context.GetTextureCache().PeekSampledImageMt(te->binding.image_id, te->binding.desc, te->epoch,
 					                                                              lay, true, true);
 					if (pk == 3) RnEscena::g_et[RnEscena::EtTexIdentidad].fetch_add(1, std::memory_order_relaxed);
+					// (12-08e9) destino de render / general: aprender no lo cambia (antes ~20000 "imagen ya no vale" por
+					// ventana volvian a aprender cada fotograma); el draw lo hace el emulador
+					if (pk == 4) RN_ESC_HUECO(RnEscena::CJTexDestino);
 					if (pk == 1 || pk == 3) {
 						tb         = te->binding;
 						tb.layout  = lay;

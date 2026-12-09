@@ -331,7 +331,10 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros) {
 				const auto     di = static_cast<size_t>(p->hueco);
 				const DrawJ&   d  = p->draws[di];
 				const uint32_t* tras = d.paquete + d.len;
-				if (++piezas < 96 && di + 1 < p->draws.size() && tras < p->fin) {
+				// (12-08e9) tope 384 (antes 96): log 20261209-023615, HUECOS ~100 por ambito = el tope; lo de detras del
+				// trozo 96 no se grababa (tramos 0,4 por ambito)
+				if (piezas == 383) Suma(CJTopeTrozos);
+				if (++piezas < 384 && di + 1 < p->draws.size() && tras < p->fin) {
 					resto            = Nuevo();
 					resto->seq       = p->seq;
 					resto->idx_base  = p->idx_base + static_cast<int32_t>(di) + 1;
@@ -349,7 +352,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros) {
 				// aparece y el fotograma siguiente el draw ya va en la lista. Antes (12-08c) el pase entero volvia al emulador en
 				// su primer draw sin receta (log 20261208-110402: "sin estructura" 1 + "sin receta" 4 por ambito = cada tramo,
 				// SUSTITUIDOS 0) y los demas draws del tramo nunca se intentaban.
-				if (p->hueco_aprender && piezas < 96) {
+				if (p->hueco_aprender && piezas < 384) {
 					Pase* ap      = Nuevo();
 					ap->seq       = p->seq;
 					ap->idx_base  = p->idx_base + static_cast<int32_t>(di);
@@ -518,9 +521,11 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 				const uint64_t v = g_gd[i].load(std::memory_order_relaxed);
 				dg[i] = v - ant_g[i], ant_g[i] = v;
 			}
-			std::printf("[escena-nativa] 12-08e7: datos del SRT releidos en ANTES %llu (fallos %llu) | recetas verificadas IGUAL "
-			            "%llu, draws sin verificar al emulador (=3) %llu\n",
-			            u(d[CARelee]), u(d[CAReleeFallo]), u(d[CVBuenas]), u(d[CJSinVerificar]));
+			std::printf("[escena-nativa] 12-08e7: datos del SRT releidos en ANTES %llu (fallos %llu, CAMBIADOS desde el cierre del "
+			            "ambito %llu) | recetas verificadas IGUAL %llu, draws sin verificar al emulador (=3) %llu | T# destino/general "
+			            "(hueco sin aprender) %llu | ambitos en el tope de trozos %llu\n",
+			            u(d[CARelee]), u(d[CAReleeFallo]), u(d[CAReleeCambio]), u(d[CVBuenas]), u(d[CJSinVerificar]),
+			            u(d[CJTexDestino]), u(d[CJTopeTrozos]));
 			std::printf("[escena-nativa] 12-08e6 verif: recetas marcadas malas %llu, draws de recetas malas al emulador %llu | "
 			            "datos distintos por palabra: SRT aplanado %llu, shader data de user data %llu, LOD stats %llu, palabra de "
 			            "bufer %llu, otra %llu | freno: ventanas de aprendizaje que quedan %u\n",

@@ -101,6 +101,9 @@ enum Cuenta : uint32_t {
 	// (12-08e7) ANTES: palabras de datos del SRT aplanado releidas al ejecutar (como el emulador al traducir); fallos al
 	// releer; draws de recetas aun sin una verificacion IGUAL (=3: no se sustituyen hasta tenerla); recetas verificadas
 	CARelee, CAReleeFallo, CJSinVerificar, CVBuenas,
+	// (12-08e9) palabras releidas que CAMBIARON entre el cierre del ambito y ANTES (escritas despues de grabar); T# que
+	// son destino de render o generales (hueco sin aprender); ambitos que llegaron al tope de trozos
+	CAReleeCambio, CJTexDestino, CJTopeTrozos,
 	CN
 };
 inline std::atomic<uint64_t> g_c[CN] {};

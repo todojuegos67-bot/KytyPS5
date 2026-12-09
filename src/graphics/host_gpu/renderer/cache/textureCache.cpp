@@ -5639,8 +5639,13 @@ int TextureCache::PeekSampledImageMt(ImageId id, const ImageDesc& desc, uint64_t
 	                SameBacking(image->info, desc.info, true) && image->info.resources == desc.info.resources;
 	std::atomic_thread_fence(std::memory_order_acquire);
 	if (!ok || !m_slot_images.is_allocated(id) || m_erase_epoch.load(std::memory_order_acquire) != erase0 ||
-	    m_resolution_epoch.load(std::memory_order_acquire) != current)
+	    m_resolution_epoch.load(std::memory_order_acquire) != current) {
+		// (12-08e9) 4: la misma imagen, pero es destino de render o va en disposicion general (no se muestrea como
+		// textura de solo lectura): no cambia aprendiendo
+		if (identidad && image != nullptr && image->registered && (image->binding.is_target || image->binding.force_general))
+			return 4;
 		return 0;
+	}
 	layout = vk::ImageLayout::eShaderReadOnlyOptimal; // (CommitBindings: imagen muestreada que no es destino ni general)
 	return por_identidad ? 3 : 1;
 }
