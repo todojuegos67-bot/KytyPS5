@@ -2347,9 +2347,10 @@ struct Ps5Values {
 	const char* res;  // the game's TAA: ps5-rendimiento (3D / 1.5) or nativo (3D = output)
 	const char* ibl;  // r_iblResolution: HalfResX (mitad) / Full (completa)
 	const char* tess; // medio = 8 / 0.04 / 12 / 3, alto = 18 / 0.02 / 15 / 3
+	const char* detail; // (modo-ps5 3) Alto = modo rendimiento de PS5, Muy alto = modo cine (calidad)
 	float       fps;  // TargetFramesPerSecond
 };
-constexpr Ps5Values kPs5[] = {{"rendimiento", "ps5-rendimiento", "mitad", "medio", 60.0f}, {"calidad", "nativo", "completa", "alto", 30.0f}};
+constexpr Ps5Values kPs5[] = {{"rendimiento", "ps5-rendimiento", "mitad", "medio", "alto", 60.0f}, {"calidad", "nativo", "completa", "alto", "muy-alto", 30.0f}};
 const Ps5Values* Ps5Find(const std::string& id) {
 	for (const auto& p: kPs5)
 		if (id == p.id) return &p;
@@ -2358,7 +2359,7 @@ const Ps5Values* Ps5Find(const std::string& id) {
 bool Ps5Matches(const Settings& s, const Ps5Values& p) {
 	const auto z = [](const std::string& v) { return v.empty() || v == "0"; };
 	return s.ibl == p.ibl && s.tess == p.tess && s.texture_reduce == "0" &&
-	       s.quality == "standard" && s.shadows == "maximo" && s.shadows_far.empty() && s.draw_far.empty() && s.detail == "alto" &&
+	       s.quality == "standard" && s.shadows == "maximo" && s.shadows_far.empty() && s.draw_far.empty() && s.detail == p.detail &&
 	       s.reflections == "alto" && s.object_fade == "alto" && s.aa_sharp == "normal" && !s.af16 && s.texture_sharpness == "0" &&
 	       s.motion_blur && s.dof && s.vignette && s.bloom && s.eye_adapt &&
 	       !s.rt_reflections && z(s.rt_ss_refl) && !s.rt_particles && z(s.rt_lamps) && z(s.godrays) && z(s.ao) && z(s.torch) &&
@@ -2385,7 +2386,7 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 		s->shadows           = "maximo";   // the game's 2 near cascades, spot / ambient / contact shadows on
 		s->shadows_far       = "";         // de serie: 60 / 250 m
 		s->draw_far          = "";         // de serie: 15 m
-		s->detail            = "alto";     // the game's own (no convar written; IBL / tessellation from the two above)
+		s->detail            = p->detail;     // the game's own (no convar written; IBL / tessellation from the two above)
 		s->reflections       = "alto";     // de serie (SSR without overrides)
 		s->object_fade       = "alto";     // de serie
 		s->aa_sharp          = "normal";   // de serie (the game's TAA sharpening)
