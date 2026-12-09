@@ -194,12 +194,6 @@ struct Vk {
 	VkPipelineLayout      layout = VK_NULL_HANDLE;
 	VkDescriptorSetLayout set    = VK_NULL_HANDLE;
 	VkPipeline            pipe   = VK_NULL_HANDLE;
-	struct VistaC {
-		uint64_t    imagen = 0;
-		uint32_t    capa   = 0;
-		VkImageView vista  = VK_NULL_HANDLE;
-	};
-	std::vector<VistaC> vistas;
 };
 Vk g_vk;
 
@@ -285,11 +279,16 @@ bool IniciarVk() {
 #endif
 }
 
-// La vista de la capa `capa` de la imagen del juego (una por imagen y capa; se guardan 64).
-VkImageView VistaDe(uint64_t imagen, uint32_t capa) {
-	std::lock_guard lk(g_vk.mx);
-	for (const auto& v: g_vk.vistas)
-		if (v.imagen == imagen && v.capa == capa) return v.vista;
+// La vista de la capa `capa` de la imagen del juego: UNA POR LISTA, destruida cuando la GPU acaba con esa lista
+// (AlReciclar). Antes se guardaban por VkImage: al cruzar la niebla la cache de texturas destruye el mapa y crea otro que
+// puede reutilizar el mismo handle -> vista de una imagen destruida -> el driver leia un objeto nulo (+0x130) al cerrar
+// el renderizado (log 20261209-070739-372, Gancho+0x44f).
+void DestruirVista(void* v) {
+	if (v != nullptr && RnEnvio::g_dev.device != VK_NULL_HANDLE)
+		RnEnvio::D().vkDestroyImageView(RnEnvio::g_dev.device, reinterpret_cast<VkImageView>(v), nullptr);
+}
+VkImageView VistaDe(RnEnvio::Lista* l, uint64_t imagen, uint32_t capa) {
+	if (l == nullptr || imagen == 0 || RnEnvio::g_dev.device == VK_NULL_HANDLE) return VK_NULL_HANDLE;
 	VkImageViewCreateInfo ci {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
 	ci.image            = reinterpret_cast<VkImage>(imagen);
 	ci.viewType         = VK_IMAGE_VIEW_TYPE_2D;
@@ -297,7 +296,7 @@ VkImageView VistaDe(uint64_t imagen, uint32_t capa) {
 	ci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, capa, 1};
 	VkImageView vista   = VK_NULL_HANDLE;
 	if (RnEnvio::D().vkCreateImageView(RnEnvio::g_dev.device, &ci, nullptr, &vista) != VK_SUCCESS) return VK_NULL_HANDLE;
-	g_vk.vistas.push_back({imagen, capa, vista});
+	RnEnvio::AlReciclar(l, &DestruirVista, reinterpret_cast<void*>(vista));
 	return vista;
 }
 
@@ -340,16 +339,13 @@ bool Destino(Cas& s) {
 	s.capa    = (vista & 0x7ffu) + (((vista >> 11u) & 3u) << 11u);
 	SombrasPurasDestino::Destino d;
 	if (!SombrasPurasDestino::Buscar(s.destino, &d) || s.capa >= d.capas || d.formato != static_cast<uint32_t>(VK_FORMAT_D32_SFLOAT)) return false;
-	s.vista = VistaDe(d.imagen, s.capa);
+	s.vista = VistaDe(s.l, d.imagen, s.capa);
 	s.ancho = d.ancho, s.alto = d.alto;
 	if (s.vista == VK_NULL_HANDLE) return false;
-	RnEnvio::Recurso rec;
-	rec.clave  = s.destino;
-	rec.imagen = reinterpret_cast<VkImage>(d.imagen);
-	rec.rango  = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, s.capa, 1};
-	rec.uso    = RnEnvio::UsoDepthEscritura();
-	rec.emu    = d.emu;
-	RnEnvio::Usa(s.l, rec);
+	// (sin RnEnvio::Usa: el VulkanImage del emulador puede destruirse al cambiar de mundo antes de que el render ejecute
+	// la lista -> no se guarda ningun puntero suyo. Como el hibrido: el mapa sigue en el layout de profundidad que dejo el
+	// emulador con el clear/draws de la cascada, y una barrera de memoria propia ordena sus escrituras con las nuestras.)
+	(void)d.emu;
 	return true;
 }
 
@@ -358,10 +354,10 @@ bool Poner(Cas& s) {
 	if (s.puesto) return true;
 	if (s.roto) return false;
 	s.roto = true;
-	if (!IniciarVk()) return false;
+	if (!IniciarVk() || g_vk.pipe == VK_NULL_HANDLE || g_vk.layout == VK_NULL_HANDLE) return false;
 	s.l = RnEnvio::Abrir("sombras-puras", true); // (sin esperar nunca a un trozo ocupado: lo dibuja el juego)
 	if (s.l == nullptr) return false;
-	if (!Destino(s)) {
+	if (!Destino(s) || s.vista == VK_NULL_HANDLE || s.ancho == 0 || s.alto == 0) {
 		g_c[s.c].sin_destino.fetch_add(1, std::memory_order_relaxed);
 		RnEnvio::Descartar(s.l);
 		s.l = nullptr;
@@ -376,6 +372,17 @@ bool Poner(Cas& s) {
 		return false;
 	}
 	const auto& D = RnEnvio::D();
+	{
+		VkMemoryBarrier2 mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+		mb.srcStageMask  = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+		mb.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+		mb.dstStageMask  = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+		mb.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		VkDependencyInfo di {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+		di.memoryBarrierCount = 1;
+		di.pMemoryBarriers    = &mb;
+		D.vkCmdPipelineBarrier2(s.cb, &di);
+	}
 	VkRenderingAttachmentInfo dep {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
 	dep.imageView   = s.vista;
 	dep.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -658,7 +665,7 @@ KYTY_SYSV_ABI void Gancho(int64_t* rc) {
 	Cuenta& k = g_c[c];
 	k.llamadas.fetch_add(1, std::memory_order_relaxed);
 	g_original(rc);
-	if (s.l != nullptr && s.puesto) {
+	if (s.l != nullptr && s.puesto && s.cb != VK_NULL_HANDLE) {
 		RnEnvio::D().vkCmdEndRendering(s.cb);
 		RnEnvio::Cerrar(s.l);
 		k.listas.fetch_add(1, std::memory_order_relaxed);
