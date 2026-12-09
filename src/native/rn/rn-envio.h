@@ -479,7 +479,7 @@ inline std::atomic<uint64_t> g_c_salv_trozo {0};
 	b.sType            = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	b.flags            = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	b.pInheritanceInfo = secundario ? &h : nullptr;
-	(void)D().vkBeginCommandBuffer(cb, &b);
+	if (D().vkBeginCommandBuffer(cb, &b) != VK_SUCCESS) return VK_NULL_HANDLE; // (sin grabar: el pase va por su camino)
 	return cb;
 }
 // (Un hibrido y un propio no se mezclan: el nivel lo decide el modo al arrancar; un cambio de modo vacia los pools en

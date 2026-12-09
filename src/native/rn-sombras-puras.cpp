@@ -322,26 +322,40 @@ VkImageView VistaDe(RnEnvio::Lista* l, uint64_t imagen, uint32_t capa) {
 	return vista;
 }
 
-// ---- estado de la cascada en curso (hilo que ejecuta 0xa13e60) ----
-struct Cas {
-	int64_t*             rc     = nullptr;
-	int                  c      = -1;
-	RnEnvio::Lista*      l      = nullptr;
-	bool                 puesto = false; // (BeginRendering y estado fijo grabados)
-	bool                 roto   = false; // (sin destino / Vulkan en esta cascada: todo al juego)
-	VkCommandBuffer      cb     = VK_NULL_HANDLE;
-	RnEnvio::Subida      cam {};
-	uint64_t             destino = 0;
-	uint32_t             ancho = 0, alto = 0, capa = 0;
-	VkImageView          vista   = VK_NULL_HANDLE;
-	uint32_t             ras_sel = ~0u;
-	uint64_t             t0      = 0;
-	std::vector<uint8_t> grabadas[2]; // (copias de las entradas grabadas: [0] listas 0/1 (pase 0), [1] lista 3 (pase 0xc))
+// ---- estado de la cascada en curso ----
+// (12-09, cierre en la niebla x3: logs 070739 / 071705 / 082244) ANTES: el estado era un thread_local que cada Gancho
+// ponia a cero, y la lista de Vulkan quedaba ABIERTA (BeginRendering) desde la primera entrada hasta la vuelta de
+// 0xa13e60, con codigo del juego en medio. El juego corre sus jobs en hilos BPE JobWorkerThread que, al esperar (carga
+// de un objeto en 0xab57d0, esperas de jobs), ejecutan OTROS jobs en el mismo hilo: otra cascada entraba en Gancho en el
+// mismo hilo, ponia el estado a cero / cerraba su lista, y al volver el primero hacia vkCmdEndRendering sobre un command
+// buffer que ya no estaba grabando -> el driver lee nulo+0x130 (pasa aunque no haya ningun draw: el BeginRendering ya se
+// habia grabado al abrir). El hibrido no falla porque graba TODO de una vez en OnClose (Comandos, BeginRendering, draws,
+// EndRendering y Cerrar seguidos, sin codigo del juego en medio) y su estado es por captura (g_est[cap]), no un
+// thread_local reiniciado. Ahora igual: el gancho de 0xab57d0 solo DECIDE y anota (ninguna llamada de Vulkan), el estado
+// es de cada llamada (en la pila, con una pila de punteros por hilo para las llamadas anidadas) y la lista se graba
+// entera al final de 0xa13e60, de un tiron; sin entradas nativas no se abre nada.
+struct Dib {
+	VkBuffer     vb = VK_NULL_HANDLE, ib = VK_NULL_HANDLE;
+	VkDeviceSize vo = 0, io = 0;
+	uint32_t     cuenta = 0, inicio = 0, isz = 2;
+	uint32_t     cull = 0, cara = 0, bias = 0;
+	float        cte = 0, pend = 0;
+	float        push[16] {};
 };
-thread_local Cas t_cas;
+struct Cas {
+	int64_t*             rc = nullptr;
+	int                  c  = -1;
+	bool                 no = false; // (algo no esta listo: nada nativo en esta cascada)
+	uint64_t             t0 = 0;
+	std::vector<Dib>     dib;
+	std::vector<void*>   fijadas;     // (VkBuffer de MallasPuras fijados: se sueltan al reciclar la lista o ya si no hay lista)
+	std::vector<uint8_t> grabadas[2]; // (copias de las entradas grabadas: [0] listas 0/1 (pase 0), [1] lista 3 (pase 0xc))
+	Cas*                 prev = nullptr;
+};
+thread_local Cas* t_cas = nullptr; // (la cascada en curso de este hilo; las anidadas se apilan por prev)
 
 // Destino de la cascada desde el RT que 0xa13650 pasa a 0x912080 [Ghidra 0xa13650 / 0x912080].
-bool Destino(Cas& s) {
+bool Destino(const Cas& s, SombrasPurasDestino::Destino& d, uint32_t& capa) {
 	uint64_t       robj = 0;
 	const uint64_t rt   = static_cast<uint64_t>(s.rc[7]) + 0x758 + static_cast<uint64_t>(s.c + 0x29) * 0x50;
 	if (!Lee(robj, rt + 8 * 8) || robj == 0) return false;
@@ -357,87 +371,14 @@ bool Destino(Cas& s) {
 		else if (r == 0x02) vista = v;
 	}
 	if (!hay_lo) return false;
-	s.destino = (lo << 8u) | (hi << 40u);
-	s.capa    = (vista & 0x7ffu) + (((vista >> 11u) & 3u) << 11u);
-	SombrasPurasDestino::Destino d;
-	if (!SombrasPurasDestino::Buscar(s.destino, &d) || s.capa >= d.capas || d.formato != static_cast<uint32_t>(VK_FORMAT_D32_SFLOAT)) return false;
-	s.vista = VistaDe(s.l, d.imagen, s.capa);
-	s.ancho = d.ancho, s.alto = d.alto;
-	if (s.vista == VK_NULL_HANDLE) return false;
-	// (sin RnEnvio::Usa: el VulkanImage del emulador puede destruirse al cambiar de mundo antes de que el render ejecute
-	// la lista -> no se guarda ningun puntero suyo. Como el hibrido: el mapa sigue en el layout de profundidad que dejo el
-	// emulador con el clear/draws de la cascada, y una barrera de memoria propia ordena sus escrituras con las nuestras.)
-	(void)d.emu;
-	return true;
-}
-
-// Abre la lista y graba lo fijo de la cascada (una vez, con la primera lista de entradas).
-bool Poner(Cas& s) {
-	if (s.puesto) return true;
-	if (s.roto) return false;
-	s.roto = true;
-	if (!IniciarVk() || g_vk.pipe == VK_NULL_HANDLE || g_vk.layout == VK_NULL_HANDLE) return false;
-	s.l = RnEnvio::Abrir("sombras-puras", true); // (sin esperar nunca a un trozo ocupado: lo dibuja el juego)
-	if (s.l == nullptr) return false;
-	if (!Destino(s) || s.vista == VK_NULL_HANDLE || s.ancho == 0 || s.alto == 0) {
-		g_c[s.c].sin_destino.fetch_add(1, std::memory_order_relaxed);
-		RnEnvio::Descartar(s.l);
-		s.l = nullptr;
-		return false;
-	}
-	s.cam = RnEnvio::Subir(s.l, 0x720, 256);
-	const uint64_t bloque = static_cast<uint64_t>(s.rc[0x20]) & M48; // [Ghidra 0xa04801: la vista de esta cascada]
-	s.cb = RnEnvio::Comandos(s.l);
-	if (s.cam.cpu == nullptr || s.cb == VK_NULL_HANDLE || !LeeN(s.cam.cpu, bloque, 0x720)) {
-		RnEnvio::Descartar(s.l);
-		s.l = nullptr;
-		return false;
-	}
-	const auto& D = RnEnvio::D();
-	{
-		VkMemoryBarrier2 mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-		mb.srcStageMask  = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-		mb.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-		mb.dstStageMask  = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-		mb.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-		VkDependencyInfo di {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-		di.memoryBarrierCount = 1;
-		di.pMemoryBarriers    = &mb;
-		D.vkCmdPipelineBarrier2(s.cb, &di);
-	}
-	VkRenderingAttachmentInfo dep {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-	dep.imageView   = s.vista;
-	dep.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	dep.loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD;
-	dep.storeOp     = VK_ATTACHMENT_STORE_OP_STORE;
-	VkRenderingInfo ri {VK_STRUCTURE_TYPE_RENDERING_INFO};
-	ri.renderArea.extent = {s.ancho, s.alto};
-	ri.layerCount        = 1;
-	ri.pDepthAttachment  = &dep;
-	D.vkCmdBeginRendering(s.cb, &ri);
-	D.vkCmdBindPipeline(s.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe);
-	const VkViewport vp {0.0f, static_cast<float>(s.alto), static_cast<float>(s.ancho), -static_cast<float>(s.alto), 0.0f, 1.0f};
-	const VkRect2D   sc {{0, 0}, {s.ancho, s.alto}};
-	D.vkCmdSetViewport(s.cb, 0, 1, &vp);
-	D.vkCmdSetScissor(s.cb, 0, 1, &sc);
-	D.vkCmdSetDepthTestEnable(s.cb, VK_TRUE);
-	D.vkCmdSetDepthWriteEnable(s.cb, VK_TRUE);
-	D.vkCmdSetDepthCompareOp(s.cb, VK_COMPARE_OP_GREATER_OR_EQUAL);
-	VkDescriptorBufferInfo cbi {s.cam.bufer, s.cam.offset, 0x720};
-	VkWriteDescriptorSet   w {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-	w.dstBinding      = 0;
-	w.descriptorCount = 1;
-	w.descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	w.pBufferInfo     = &cbi;
-	D.vkCmdPushDescriptorSetKHR(s.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout, 0, 1, &w);
-	s.puesto = true;
-	s.roto   = false;
-	return true;
+	const uint64_t dir = (lo << 8u) | (hi << 40u);
+	capa               = (vista & 0x7ffu) + (((vista >> 11u) & 3u) << 11u);
+	return SombrasPurasDestino::Buscar(dir, &d) && capa < d.capas && d.formato == static_cast<uint32_t>(VK_FORMAT_D32_SFLOAT) &&
+	       d.ancho != 0 && d.alto != 0 && d.imagen != 0;
 }
 
 // Rasterizado del material (bloque ctx+0x1d8/+0x1e8/+0x1f8 segun mat+0x3e0) [Ghidra 0xa84de0 / 0x911900 / 0x902350].
-bool Rasterizado(Cas& s, uint32_t sel) {
-	if (sel == s.ras_sel) return true;
+bool Rasterizado(const Cas& s, uint32_t sel, Dib& d) {
 	uint32_t       blk[4] {};
 	const uint64_t ctx = static_cast<uint64_t>(s.rc[0]);
 	uint32_t       p0 = 0, p1 = 0;
@@ -455,20 +396,18 @@ bool Rasterizado(Cas& s, uint32_t sel) {
 	else if (r0 == 0x2e1 && r1 == 0x2e0) desp = hi * k, escala = lo;
 	else return false;
 	const bool cf = (modo & 1u) != 0, cbk = (modo & 2u) != 0;
-	const bool bias = (((modo >> 11u) & 1u) != 0 && !cf) || (((modo >> 12u) & 1u) != 0 && !cbk);
-	const auto& D = RnEnvio::D();
-	D.vkCmdSetCullMode(s.cb, (cf ? VK_CULL_MODE_FRONT_BIT : 0u) | (cbk ? VK_CULL_MODE_BACK_BIT : 0u));
-	D.vkCmdSetFrontFace(s.cb, (modo & 4u) != 0 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
-	D.vkCmdSetDepthBiasEnable(s.cb, bias ? VK_TRUE : VK_FALSE);
-	D.vkCmdSetDepthBias(s.cb, desp, 0.0f, escala / 16.0f); // (D32 float: constante tal cual y escala / 16, como renderDraw.cpp)
-	g_c[s.c].slope.store(escala / 16.0f, std::memory_order_relaxed);
+	d.bias = ((((modo >> 11u) & 1u) != 0 && !cf) || (((modo >> 12u) & 1u) != 0 && !cbk)) ? 1u : 0u;
+	d.cull = (cf ? VK_CULL_MODE_FRONT_BIT : 0u) | (cbk ? VK_CULL_MODE_BACK_BIT : 0u);
+	d.cara = (modo & 4u) != 0 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	d.cte  = desp;
+	d.pend = escala / 16.0f; // (D32 float: constante tal cual y escala / 16, como renderDraw.cpp)
+	g_c[s.c].slope.store(d.pend, std::memory_order_relaxed);
 	g_c[s.c].cte.store(desp, std::memory_order_relaxed);
-	s.ras_sel = sel;
 	return true;
 }
 
-// Una entrada: true = grabada (el juego no la emite). Solo lecturas de la RAM del juego hasta decidir.
-bool Grabar(Cas& s, uint64_t e) {
+// Una entrada: true = anotada para el dibujo nativo (el juego no la emite). Solo lecturas de la RAM del juego.
+bool Anotar(Cas& s, uint64_t e) {
 	Cuenta&    k   = g_c[s.c];
 	const auto mal = [&](Motivo m) {
 		k.motivo[m].fetch_add(1, std::memory_order_relaxed);
@@ -494,7 +433,8 @@ bool Grabar(Cas& s, uint64_t e) {
 	uint8_t est6c = 0;
 	int32_t est68 = 0;
 	if (!Lee(est6c, obj + 0x6c) || !Lee(est68, obj + 0x68)) return mal(MOtro);
-	if (est6c != 0x0b && est68 == 0 && !reinterpret_cast<FnCarga>(kEb + kCarga)(obj)) return mal(MCarga); // (la carga la pide el juego)
+	// (sin llamar a codigo del juego: 0x8b13f0 podria esperar / correr otros jobs; si no se sabe ya cargado, al juego)
+	if (est6c != 0x0b && est68 == 0) return mal(MCarga);
 	uint32_t bits = 0;
 	if (!Lee(bits, mat + 0x3f4) || (bits & 0x3ffu) != 0x203u || ins == 0) return mal(MBits); // (lista[0] vert, [1] camara, [2] instancia)
 	const uint64_t prog = mat + 0x78 + static_cast<uint64_t>(static_cast<uint32_t>(s.rc[0x27])) * 0x38;
@@ -503,58 +443,145 @@ bool Grabar(Cas& s, uint64_t e) {
 	const Clase cv = ClaseDe(vs, false);
 	if (cv != CMatriz && cv != CCuat) return mal(MVs);
 	if (ClaseDe(ps, true) != CPsNulo) return mal(MPs);
-	// vertices: tabla *(CMesh+0x238+0x58), V# de posicion en +0x10 (32_32_32 float, stride 12)
 	uint64_t vt = 0;
 	uint32_t v[4] {};
 	if (!Lee(vt, cmesh + 0x238 + 0x58) || !LeeN(v, (vt & M48) + 0x10, sizeof(v))) return mal(MVert);
 	const uint64_t vbase   = v[0] | (uint64_t {v[1] & 0xffffu} << 32u);
 	const uint32_t vstride = (v[1] >> 16u) & 0x3fffu;
 	if (vstride != 12 || ((v[3] >> 12u) & 0x7fu) != 74u || (v[3] & 0x1ffu) != (4u | 5u << 3u | 6u << 6u) || v[2] == 0) return mal(MVert);
-	// instancia: rc[0x1f] = *(u48*)(item[5]+8) [0xa2c160]; V# +0x10 (filas 3x4) o +0x30 (cuaternion); elemento 0
 	uint64_t itab = 0;
 	uint32_t o[4] {};
 	if (!Lee(itab, ins + 8) || !LeeN(o, (itab & M48) + (cv == CCuat ? 0x30u : 0x10u), sizeof(o))) return mal(MInst);
 	const uint64_t obase = o[0] | (uint64_t {o[1] & 0xffffu} << 32u);
 	if (((o[1] >> 16u) & 0x3fffu) < (cv == CCuat ? 44u : 48u) || o[2] == 0) return mal(MInst);
-	float push[16] {};
+	Dib d;
 	if (cv == CCuat) {
 		uint32_t raw[11];
 		if (!LeeN(raw, obase, sizeof(raw))) return mal(MInst);
-		std::memcpy(&push[0], &raw[0], 12);
-		for (uint32_t q = 0; q < 3; ++q) push[4 + q] = HalfAFloat(raw[4 + q]), push[8 + q] = HalfAFloat(raw[8 + q]);
+		std::memcpy(&d.push[0], &raw[0], 12);
+		for (uint32_t q = 0; q < 3; ++q) d.push[4 + q] = HalfAFloat(raw[4 + q]), d.push[8 + q] = HalfAFloat(raw[8 + q]);
 		const uint32_t uno = 1; // (pad.x = 1: modo cuaternion de gpu_rn_sombras.vert)
-		std::memcpy(&push[12], &uno, 4);
-	} else if (!LeeN(push, obase, 48)) {
+		std::memcpy(&d.push[12], &uno, 4);
+	} else if (!LeeN(d.push, obase, 48)) {
 		return mal(MInst);
 	}
-	// indices: CMesh+8 [0x9142c0]; cuenta / inicio de item[4]+0x38 / +0x3c [0xac3580]
-	uint32_t iv1 = 0, cuenta = 0, inicio = 0;
-	if (!Lee(iv1, cmesh + 8 + 4) || !Lee(cuenta, drw + 0x38) || !Lee(inicio, drw + 0x3c) || cuenta == 0) return mal(MIndice);
-	const uint32_t isz    = (iv1 & 0x3fff0000u) == 0x40000u ? 4u : 2u;
-	uint32_t       m3e0   = 0;
+	uint32_t iv1 = 0, m3e0 = 0;
+	if (!Lee(iv1, cmesh + 8 + 4) || !Lee(d.cuenta, drw + 0x38) || !Lee(d.inicio, drw + 0x3c) || d.cuenta == 0) return mal(MIndice);
+	d.isz = (iv1 & 0x3fff0000u) == 0x40000u ? 4u : 2u;
 	if (!Lee(m3e0, mat + 0x3e0)) return mal(MOtro);
+	if (!Rasterizado(s, m3e0 == 2 ? 2u : m3e0 == 1 ? 1u : 0u, d)) return mal(MRas);
 	uint64_t                 ibytes = 0;
 	const MallasPuras::Vista vi     = MallasPuras::BuscarRanura(cmesh, 0, &ibytes);
 	if (!vi) return mal(MMalla);
-	RnEnvio::AlReciclar(s.l, &MallasPuras::SoltarCb, vi.buffer); // (fijada hasta que la GPU acabe con esta lista)
+	s.fijadas.push_back(vi.buffer);
 	const MallasPuras::Vista vv = MallasPuras::Buscar(vbase, uint64_t {v[2]} * 12u);
 	if (!vv) return mal(MMalla);
-	RnEnvio::AlReciclar(s.l, &MallasPuras::SoltarCb, vv.buffer);
-	if ((uint64_t {inicio} + cuenta) * isz > ibytes || vi.offset % isz != 0 || vv.offset % 4 != 0) return mal(MIndice);
-	if (!Rasterizado(s, m3e0 == 2 ? 2u : m3e0 == 1 ? 1u : 0u)) return mal(MRas);
-	const VkBuffer vb = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vv.buffer));
-	const VkBuffer ib = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vi.buffer));
-	if (vb == VK_NULL_HANDLE || ib == VK_NULL_HANDLE) return mal(MMalla);
-	const auto&        D  = RnEnvio::D();
-	const VkDeviceSize vo = vv.offset;
-	D.vkCmdBindVertexBuffers(s.cb, 0, 1, &vb, &vo);
-	D.vkCmdBindIndexBuffer(s.cb, ib, vi.offset, isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-	D.vkCmdPushConstants(s.cb, g_vk.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, push);
-	D.vkCmdDrawIndexed(s.cb, cuenta, 1, inicio, 0, 0);
+	s.fijadas.push_back(vv.buffer);
+	if ((uint64_t {d.inicio} + d.cuenta) * d.isz > ibytes || vi.offset % d.isz != 0 || vv.offset % 4 != 0) return mal(MIndice);
+	d.vb = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vv.buffer));
+	d.ib = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vi.buffer));
+	if (d.vb == VK_NULL_HANDLE || d.ib == VK_NULL_HANDLE) return mal(MMalla);
+	d.vo = vv.offset, d.io = vi.offset;
+	s.dib.push_back(d);
 	// lo que 0xab57d0 hace con el objeto de una entrada que dibuja (sin carga: decidido arriba)
 	*reinterpret_cast<volatile uint8_t*>(obj + 0x6d) = 1;
 	*reinterpret_cast<volatile uint8_t*>(obj + 0xa3) &= 0xfdu;
 	return true;
+}
+
+void SoltarTodas(Cas& s) {
+	for (void* b: s.fijadas) MallasPuras::Soltar(b);
+	s.fijadas.clear();
+}
+
+// Graba la lista ENTERA de un tiron (como el hibrido en OnClose). nullptr: no se pudo (nada grabado; lo dibuja el juego).
+RnEnvio::Lista* GrabarLista(Cas& s) {
+	if (s.dib.empty() || !IniciarVk() || g_vk.pipe == VK_NULL_HANDLE || g_vk.layout == VK_NULL_HANDLE) return nullptr;
+	SombrasPurasDestino::Destino dst;
+	uint32_t                     capa = 0;
+	if (!Destino(s, dst, capa)) {
+		g_c[s.c].sin_destino.fetch_add(1, std::memory_order_relaxed);
+		return nullptr;
+	}
+	RnEnvio::Lista* l = RnEnvio::Abrir("sombras-puras", true); // (sin esperar nunca a un trozo ocupado)
+	if (l == nullptr) {
+		g_c[s.c].sin_lista.fetch_add(1, std::memory_order_relaxed);
+		return nullptr;
+	}
+	// desde aqui lo fijado se suelta al reciclar la lista (tambien si se descarta)
+	for (void* b: s.fijadas) RnEnvio::AlReciclar(l, &MallasPuras::SoltarCb, b);
+	s.fijadas.clear();
+	const VkImageView vista = VistaDe(l, dst.imagen, capa); // (VkResult comprobado dentro; destruida al reciclar la lista)
+	const RnEnvio::Subida cam = RnEnvio::Subir(l, 0x720, 256);
+	const uint64_t bloque = static_cast<uint64_t>(s.rc[0x20]) & M48; // [Ghidra 0xa04801: la vista de esta cascada]
+	if (vista == VK_NULL_HANDLE || cam.cpu == nullptr || !LeeN(cam.cpu, bloque, 0x720)) {
+		RnEnvio::Descartar(l);
+		return nullptr;
+	}
+	const VkCommandBuffer cb = RnEnvio::Comandos(l); // (vkBeginCommandBuffer comprobado en NuevoCb: nulo si fallo)
+	if (cb == VK_NULL_HANDLE) {
+		RnEnvio::Descartar(l);
+		return nullptr;
+	}
+	const auto& D = RnEnvio::D();
+	{
+		VkMemoryBarrier2 mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+		mb.srcStageMask  = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+		mb.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+		mb.dstStageMask  = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+		mb.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		VkDependencyInfo di {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+		di.memoryBarrierCount = 1;
+		di.pMemoryBarriers    = &mb;
+		D.vkCmdPipelineBarrier2(cb, &di);
+	}
+	// (como rn-sombras.cpp 3071..3100: adjunto LOAD/STORE en DEPTH_ATTACHMENT, renderArea del mapa, 1 capa)
+	VkRenderingAttachmentInfo dep {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+	dep.imageView   = vista;
+	dep.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	dep.loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD;
+	dep.storeOp     = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingInfo ri {VK_STRUCTURE_TYPE_RENDERING_INFO};
+	ri.renderArea.extent = {dst.ancho, dst.alto};
+	ri.layerCount        = 1;
+	ri.pDepthAttachment  = &dep;
+	D.vkCmdBeginRendering(cb, &ri);
+	D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe);
+	const VkViewport vp {0.0f, static_cast<float>(dst.alto), static_cast<float>(dst.ancho), -static_cast<float>(dst.alto), 0.0f, 1.0f};
+	const VkRect2D   sc {{0, 0}, {dst.ancho, dst.alto}};
+	D.vkCmdSetViewport(cb, 0, 1, &vp);
+	D.vkCmdSetScissor(cb, 0, 1, &sc);
+	D.vkCmdSetDepthTestEnable(cb, VK_TRUE);
+	D.vkCmdSetDepthWriteEnable(cb, VK_TRUE);
+	D.vkCmdSetDepthCompareOp(cb, VK_COMPARE_OP_GREATER_OR_EQUAL);
+	VkDescriptorBufferInfo cbi {cam.bufer, cam.offset, 0x720};
+	VkWriteDescriptorSet   w {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+	w.dstBinding      = 0;
+	w.descriptorCount = 1;
+	w.descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	w.pBufferInfo     = &cbi;
+	D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout, 0, 1, &w);
+	uint64_t ras = ~0ull;
+	for (const Dib& d: s.dib) {
+		uint32_t ct = 0, pd = 0;
+		std::memcpy(&ct, &d.cte, 4);
+		std::memcpy(&pd, &d.pend, 4);
+		const uint64_t r = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias} << 3u) ^ (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u);
+		if (r != ras) {
+			ras = r;
+			D.vkCmdSetCullMode(cb, d.cull);
+			D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
+			D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
+			D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+		}
+		D.vkCmdBindVertexBuffers(cb, 0, 1, &d.vb, &d.vo);
+		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+		D.vkCmdPushConstants(cb, g_vk.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, d.push);
+		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
+	}
+	D.vkCmdEndRendering(cb);
+	RnEnvio::Cerrar(l);
+	return l;
 }
 
 int LeerModo() {
@@ -601,11 +628,12 @@ void Leer(const int64_t* rc) {
 	if (c == 0 && (k.llamadas.load() == 1 || k.llamadas.load() % 600 == 0)) Informe();
 }
 
-// ---- (=2) gancho de 0xab57d0 ----
+// ---- (=2) gancho de 0xab57d0: solo decide y anota; ninguna llamada de Vulkan aqui ----
 KYTY_SYSV_ABI uint64_t GanchoLista(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, int32_t cascada) {
-	Cas& s = t_cas;
-	if (s.rc != rc || rc == nullptr || (lista != 0 && lista != 1 && lista != 3) || cascada != s.c)
+	Cas* const sp = t_cas;
+	if (sp == nullptr || sp->rc != rc || rc == nullptr || sp->no || (lista != 0 && lista != 1 && lista != 3) || cascada != sp->c)
 		return g_original_lista(renderer, cont, rc, lista, cascada);
+	Cas&     s    = *sp;
 	uint32_t ctxf = 0;
 	if (!Lee(ctxf, static_cast<uint64_t>(rc[0]) + 8) || (ctxf & 4u) != 0) return g_original_lista(renderer, cont, rc, lista, cascada);
 	auto* const    be = reinterpret_cast<uint64_t*>(cont + 0x178 + static_cast<uint64_t>(lista) * 0x28);
@@ -614,17 +642,11 @@ KYTY_SYSV_ABI uint64_t GanchoLista(uint64_t renderer, uint64_t cont, int64_t* rc
 	Cuenta&        k = g_c[s.c];
 	const uint64_t n = (e - b) / 0x20;
 	k.entradas.fetch_add(n, std::memory_order_relaxed);
-	if (!Poner(s)) {
-		k.juego.fetch_add(n, std::memory_order_relaxed);
-		k.sin_lista.fetch_add(1, std::memory_order_relaxed);
-		return g_original_lista(renderer, cont, rc, lista, cascada);
-	}
-	thread_local std::vector<uint8_t> resto;
-	resto.clear();
-	auto&    grab = s.grabadas[lista == 3 ? 1 : 0];
-	uint64_t nat  = 0;
+	std::vector<uint8_t> resto;
+	auto&                grab = s.grabadas[lista == 3 ? 1 : 0];
+	uint64_t             nat  = 0;
 	for (uint64_t p = b; p < e; p += 0x20) {
-		auto&        dst = Grabar(s, p) ? (++nat, grab) : resto;
+		auto&        dst = Anotar(s, p) ? (++nat, grab) : resto;
 		const size_t at  = dst.size();
 		dst.resize(at + 0x20);
 		std::memcpy(dst.data() + at, reinterpret_cast<const void*>(p), 0x20);
@@ -632,7 +654,7 @@ KYTY_SYSV_ABI uint64_t GanchoLista(uint64_t renderer, uint64_t cont, int64_t* rc
 	k.nativos.fetch_add(nat, std::memory_order_relaxed);
 	k.juego.fetch_add(n - nat, std::memory_order_relaxed);
 	if (g_doble || nat == 0) return g_original_lista(renderer, cont, rc, lista, cascada);
-	if (resto.empty()) return n; // (todas grabadas: el juego no emite nada de esta lista)
+	if (resto.empty()) return n; // (todas anotadas: el juego no emite nada de esta lista)
 	// Lo no cubierto lo emite el juego EN SU SITIO: la lista del contenedor apunta un momento a las que quedan (en orden).
 	be[0] = reinterpret_cast<uint64_t>(resto.data());
 	be[1] = be[0] + resto.size();
@@ -681,34 +703,35 @@ KYTY_SYSV_ABI void Gancho(int64_t* rc) {
 		g_original(rc);
 		return;
 	}
-	Cas& s = t_cas;
-	s      = Cas {};
-	s.rc = rc, s.c = c, s.t0 = RnEnvio::AhoraNs();
+	Cas s; // (en la pila de ESTA llamada: un job anidado en el mismo hilo tiene la suya)
+	s.rc = rc, s.c = c, s.t0 = RnEnvio::AhoraNs(), s.prev = t_cas;
+	t_cas    = &s;
 	Cuenta& k = g_c[c];
 	k.llamadas.fetch_add(1, std::memory_order_relaxed);
 	g_original(rc);
-	if (s.l != nullptr && s.puesto && s.cb != VK_NULL_HANDLE) {
-		RnEnvio::D().vkCmdEndRendering(s.cb);
-		RnEnvio::Cerrar(s.l);
-		k.listas.fetch_add(1, std::memory_order_relaxed);
-		// ANCLA: donde el juego escribira su siguiente paquete. Si el bloque no tiene sitio para el (el juego saltaria a
-		// otro bloque y el ancla no se alcanzaria) las entradas grabadas las emite el juego aqui mismo.
-		auto*      cmd = reinterpret_cast<AgcCommandBuffer*>(*reinterpret_cast<uint64_t*>(rc[0]));
-		const bool cabe = cmd != nullptr && cmd->cursor_up != nullptr && cmd->cursor_down > cmd->cursor_up &&
-		                  static_cast<uint64_t>(cmd->cursor_down - cmd->cursor_up) > uint64_t {cmd->reserved_dw} + 1024u;
-		const bool ok = cabe && RnEnvio::AsociarAncla(s.l, cmd->cursor_up); // (si no, AsociarTramo ya la descarto)
-		if (!cabe) RnEnvio::Descartar(s.l);
+	t_cas = s.prev;
+	if (!s.dib.empty() && !g_doble) {
+		RnEnvio::Lista* l  = GrabarLista(s); // (Vulkan solo aqui, de un tiron)
+		bool            ok = false;
+		if (l != nullptr) {
+			k.listas.fetch_add(1, std::memory_order_relaxed);
+			// ANCLA: donde el juego escribira su siguiente paquete. Sin sitio en el bloque (el juego saltaria a otro y el
+			// ancla no se alcanzaria) la lista se descarta y lo anotado lo emite el juego aqui mismo.
+			auto*      cmd  = reinterpret_cast<AgcCommandBuffer*>(*reinterpret_cast<uint64_t*>(rc[0]));
+			const bool cabe = cmd != nullptr && cmd->cursor_up != nullptr && cmd->cursor_down > cmd->cursor_up &&
+			                  static_cast<uint64_t>(cmd->cursor_down - cmd->cursor_up) > uint64_t {cmd->reserved_dw} + 1024u;
+			ok = cabe && RnEnvio::AsociarAncla(l, cmd->cursor_up); // (si falla, AsociarTramo ya la descarto)
+			if (!cabe) RnEnvio::Descartar(l);
+		}
 		if (ok) {
 			k.anclas.fetch_add(1, std::memory_order_relaxed);
 		} else {
 			k.anclas_mal.fetch_add(1, std::memory_order_relaxed);
-			if (!g_doble) DevolverAlJuego(s, rc, c);
+			DevolverAlJuego(s, rc, c);
 		}
-	} else if (s.l != nullptr) {
-		RnEnvio::Descartar(s.l);
 	}
+	SoltarTodas(s); // (lo fijado que no paso a una lista)
 	k.grab_ns.fetch_add(RnEnvio::AhoraNs() - s.t0, std::memory_order_relaxed);
-	s = Cas {};
 	if (c == 0 && (k.llamadas.load() == 1 || k.llamadas.load() % 600 == 0)) Informe();
 }
 
