@@ -261,6 +261,33 @@ LayVs LayDeTipo(TipoTex t) { return t == TA || t == TAm ? LRelUv : t == TAi ? LI
 std::atomic<uint64_t> g_nat_clase[1 + kPsTexN] {};
 std::atomic<uint64_t> g_tex_fallo[SombrasTex::FallosN] {};
 std::atomic<uint64_t> g_tex_par {0}, g_tex_datos {0}, g_tex_uv {0}, g_tex_lod_sin {0}; // (par VS/PS, datos, UV, LOD > 1)
+// (12-09o) "par VS/PS distinto" en detalle: {VS, PS, via} -> draws (via 0: VS2 traducido + PS que muestrea; 1: VS conocido
+// cuyo param0 no es el que lee el PS). Al log, para hacer la variante de VS que falte o el enlace por semantica.
+struct ParDet {
+	std::atomic<uint64_t> k {0}, vh {0}, ph {0}, n {0};
+	std::atomic<uint32_t> via {0};
+};
+ParDet g_pardet[32];
+std::atomic<uint64_t> g_pardet_fuera {0};
+void NotaPar(uint64_t vh, uint64_t ph, uint32_t via) {
+	const uint64_t k = (vh ^ (ph * 0x9E3779B97F4A7C15ull) ^ via) | 1ull;
+	for (ParDet& p: g_pardet) {
+		uint64_t cur = p.k.load(std::memory_order_acquire);
+		if (cur == 0) {
+			uint64_t z = 0;
+			if (p.k.compare_exchange_strong(z, k)) {
+				p.vh.store(vh, std::memory_order_relaxed), p.ph.store(ph, std::memory_order_relaxed);
+				p.via.store(via, std::memory_order_relaxed);
+				cur = k;
+			} else cur = z;
+		}
+		if (cur == k) {
+			p.n.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+	g_pardet_fuera.fetch_add(1, std::memory_order_relaxed);
+}
 bool ProgramHash(uint64_t addr, uint64_t& hash, uint32_t& dw) { // (FNV-1a hasta s_endpgm, como render-nativo.h)
 	hash = 0xcbf29ce484222325ull;
 	dw   = 0;
@@ -1461,6 +1488,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			tx = TexDe(ph, pdw);
 			if (v2 >= 0 && tx >= 0) { // (12-09k) el VS2 de sombras-puras solo da la posicion: con un PS que muestrea, al juego
 				g_v2_mot[V2PsTex].fetch_add(1, std::memory_order_relaxed);
+				NotaPar(vh, ph, 0);
 				return malps(PmPar);
 			}
 			if (tx < 0) {
@@ -1470,6 +1498,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			}
 			if (LayDe(vh) != LayDeTipo(kPsTex[tx].tipo)) { // (lo que el PS lee de param0 no es lo que exporta este VS)
 				g_tex_par.fetch_add(1, std::memory_order_relaxed);
+				NotaPar(vh, ph, 1);
 				return malps(PmPar);
 			}
 		}
@@ -2232,6 +2261,24 @@ void Informe() {
 				std::printf("[sombras-puras] (12-09n) VS2 flujos de ranura alias (0x400) dados de alta como bloque: %llu | (12-09o) "
 				            "sin VkBuffer aun adelantados en su cola: %llu\n",
 				            static_cast<unsigned long long>(g_v2_alias.load()), static_cast<unsigned long long>(g_v2_urgente.load()));
+				{ // (12-09o) pares "par VS/PS distinto": VS, PS, via (0 VS2 + PS que muestrea, 1 param0 distinto), lo que exporta el
+				  // VS (LayDe) y lo que lee el PS (LayDeTipo), draws
+					std::string l;
+					char        t[160];
+					for (const ParDet& p: g_pardet) {
+						if (p.k.load() == 0) continue;
+						const uint64_t vh = p.vh.load(), ph = p.ph.load();
+						int            tx = -1;
+						for (uint32_t i = 0; i < kPsTexN && tx < 0; ++i)
+							if (kPsTex[i].h == ph) tx = static_cast<int>(i);
+						std::snprintf(t, sizeof(t), " | VS %016llx PS %016llx via %u exporta %u lee %d: %llu", static_cast<unsigned long long>(vh),
+						              static_cast<unsigned long long>(ph), p.via.load(), static_cast<unsigned>(LayDe(vh)),
+						              tx < 0 ? -1 : static_cast<int>(LayDeTipo(kPsTex[tx].tipo)), static_cast<unsigned long long>(p.n.load()));
+						l += t;
+					}
+					std::printf("[sombras-puras] (12-09o) par VS/PS distinto por par (fuera de tabla %llu)%s\n",
+					            static_cast<unsigned long long>(g_pardet_fuera.load()), l.c_str());
+				}
 			}
 			a2 = 0, cl[0] = 0;
 			for (uint32_t q = 0; q < SombrasTex::FallosN && a2 < sizeof(cl) - 40; ++q)
