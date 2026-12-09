@@ -98,6 +98,8 @@ struct Receta {
 	int32_t                        vofs = -1, iofs = -1; // (indice de user data del VS)
 	uint32_t                       inst = 1, geoff = 0;
 	int32_t                        itype = -1; // (12-08e2) el tipo de indice con el que el emulador lo dibujo (0 16, 1 32 bits)
+	// (12-08e6) =3 VERIFICAR vio un draw suyo distinto del emulador: en adelante sus draws son huecos (nunca sustituidos)
+	mutable std::atomic<bool>      mala {false};
 	uint64_t                       align = 256, max_range = 0;
 	vk::Buffer                     null_buf;
 	// (solo el hilo de render) estados previos con los que se aprendio
@@ -136,6 +138,11 @@ struct Datos {
 	std::vector<uint64_t>              args; // (12-08d) argumentos indirectos (ANTES: que no sean de una imagen)
 	int32_t                            itype_her = -1; // (12-08e2) tipo de indice heredado que la lista dio por hecho
 	std::vector<std::array<uint64_t, 9>> huellas; // (=3)
+	struct VDat { // (12-08e6, =3) lo grabado por draw para localizar una diferencia de "datos" y marcar la receta
+		const Receta*         r = nullptr;
+		std::vector<uint32_t> sd[2], fl[2];
+	};
+	std::vector<VDat>                  vdat;
 	std::vector<uint8_t>               huella_ok;
 	uint32_t                           draws = 0;
 };
@@ -347,9 +354,17 @@ template <typename T>
 	return H(H(H(h, Hv(static_cast<VkImageView>(d.image_view))), static_cast<uint64_t>(d.image_layout)),
 	         (d.has_depth ? 1u : 0u) | (d.has_stencil ? 2u : 0u));
 }
+// (12-08e6) `excl`: el user data (indice) del SGPR START_INST_LOC de un draw indirecto en el VS: Translate.cpp lo
+// sobrescribe al entrar con la instancia base (SetScalarReg(start_instance_sgpr, BaseInstance / draw(2))): su palabra
+// en el shader data no se lee. El emulador la deja con el registro heredado y el grabador con el aprendido: "datos"
+// distintos sin efecto en la imagen; fuera de la huella.
+[[nodiscard]] inline bool PalabraMuerta(const Program& program, uint32_t i, int32_t excl) {
+	const auto& l = program.bindings;
+	return excl >= 0 && i < l.user_data_registers.size() && l.user_data_registers[i] == program.user_data_base + static_cast<uint32_t>(excl);
+}
 inline void HuellaEtapa(uint64_t* g, const Program& program, std::span<const TextureBinding> imgs, std::span<const vk::Sampler> smps,
                         std::span<const PreparedBindings::BufferSource> src, std::span<const uint32_t> flat,
-                        std::span<const uint32_t> sd) {
+                        std::span<const uint32_t> sd, int32_t excl = -1) {
 	for (const auto& t: imgs) {
 		g[GT] = H(H(g[GT], Hv(static_cast<VkImageView>(t.image_view))), static_cast<uint64_t>(t.layout));
 		for (const auto v: t.mip_views) g[GT] = H(g[GT], Hv(static_cast<VkImageView>(v)));
@@ -360,7 +375,7 @@ inline void HuellaEtapa(uint64_t* g, const Program& program, std::span<const Tex
 	const auto&    l   = program.bindings;
 	const uint32_t mo0 = l.memory_offset_dword, mo1 = l.BufferWordDword(); // (desplazamientos: dependen del bufer elegido)
 	for (uint32_t i = 0; i < sd.size(); ++i)
-		if (i < mo0 || i >= mo1) g[GD] = H(g[GD], (uint64_t {i} << 32u) | sd[i]);
+		if ((i < mo0 || i >= mo1) && !PalabraMuerta(program, i, excl)) g[GD] = H(g[GD], (uint64_t {i} << 32u) | sd[i]);
 }
 
 // ---- memo de buferes de ANTES (hilo de render) ----
@@ -715,7 +730,7 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 			for (uint32_t s = 0; s < n; ++s) {
 				const auto& prog = *pb[s]->runtime->program;
 				HuellaEtapa(g, prog, pb[s]->images, pb[s]->samplers, pb[s]->buffer_sources, pb[s]->runtime->resources.flattened_srt,
-				            pb[s]->shader_data);
+				            pb[s]->shader_data, s == 0 ? Exento(dj) : -1);
 			}
 			const auto& j = d->huellas[static_cast<size_t>(idx)];
 			RnEscena::Suma(RnEscena::CVDraws);
@@ -726,6 +741,32 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 					RnEscena::Suma(static_cast<RnEscena::Cuenta>(RnEscena::CVP + k));
 				}
 			if (igual) RnEscena::Suma(RnEscena::CVIguales);
+			// (12-08e6) Distinto: la receta se marca mala (sus draws ya no van en ninguna lista) y, si son "datos", que palabra.
+			if (!igual && static_cast<size_t>(idx) < d->vdat.size()) {
+				const auto& vd = d->vdat[static_cast<size_t>(idx)];
+				if (vd.r != nullptr && !vd.r->mala.exchange(true, std::memory_order_relaxed)) RnEscena::Suma(RnEscena::CVMalas);
+				if (g[GD] != j[GD]) {
+					const int32_t excl = Exento(dj);
+					for (uint32_t s = 0; s < n; ++s) {
+						const auto& prog = *pb[s]->runtime->program;
+						const auto& fe   = pb[s]->runtime->resources.flattened_srt;
+						const auto& se   = pb[s]->shader_data;
+						bool        f_dif = fe.size() != vd.fl[s].size();
+						for (size_t w = 0; w < fe.size() && !f_dif; ++w) f_dif = fe[w] != vd.fl[s][w];
+						if (f_dif) RnEscena::g_gd[RnEscena::GdFlat].fetch_add(1, std::memory_order_relaxed);
+						const auto&    l   = prog.bindings;
+						const uint32_t mo0 = l.memory_offset_dword, mo1 = l.BufferWordDword();
+						for (uint32_t w = 0; w < se.size() && w < vd.sd[s].size(); ++w) {
+							if ((w >= mo0 && w < mo1) || se[w] == vd.sd[s][w] || PalabraMuerta(prog, w, s == 0 ? excl : -1)) continue;
+							RnEscena::GdWhy c = RnEscena::GdOtro;
+							if (w < l.user_data_registers.size()) c = RnEscena::GdUd;
+							else if (w >= l.LodStatsDword() && w < l.LodStatsDword() + l.lod_stats_count) c = RnEscena::GdLod;
+							else if (w >= l.BufferWordDword() && w < l.BufferWordDword() + l.buffer_word_count) c = RnEscena::GdBufWord;
+							RnEscena::g_gd[c].fetch_add(1, std::memory_order_relaxed);
+						}
+					}
+				}
+			}
 			d->huella_ok[static_cast<size_t>(idx)] = 0;
 		} else {
 			RnEscena::Suma(RnEscena::CVPerdidos);
@@ -1141,6 +1182,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 	if (verif) {
 		dt->huellas.assign(p.draws.size(), {});
 		dt->huella_ok.assign(p.draws.size(), 0);
+		dt->vdat.assign(p.draws.size(), {});
 	}
 	auto& buffers = m_context.GetBufferCache();
 	// estado de la grabacion
@@ -1259,6 +1301,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		const uint64_t  clave = Clave(d.clave, *es, vp, up, exento);
 		auto*           r     = const_cast<Receta*>(static_cast<const Receta*>(g_rec.Buscar(clave)));
 		if (r == nullptr || r->clave != clave || r->forma != es->forma || r->n != es->n) RN_ESC_FALTA(RnEscena::CJSinReceta);
+		if (r->mala.load(std::memory_order_relaxed) && !verif) RN_ESC_HUECO(RnEscena::CJMala); // (12-08e6: =3 la vio distinta)
 		// ---- indices / argumentos ----
 		const auto idx_mal = [](RnEscena::IdxWhy w) { RnEscena::g_idx[w].fetch_add(1, std::memory_order_relaxed); };
 		// (12-08e2) El tipo de indice (INDEX_TYPE) es estado del procesador que NO se pone en el ambito GBuffer: la sombra lo
@@ -1555,8 +1598,12 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 			hj[GA] = 0x9;
 			hj[GR] = HuellaRT(r->rendering);
 			for (uint32_t s = 0; s < r->n; ++s)
-				HuellaEtapa(hj.data(), *r->e[s].program, pr[s]->images, pr[s]->samplers, pr[s]->buffer_sources, flat[s], pr[s]->shader_data);
+				HuellaEtapa(hj.data(), *r->e[s].program, pr[s]->images, pr[s]->samplers, pr[s]->buffer_sources, flat[s], pr[s]->shader_data,
+				            s == 0 ? exento : -1);
 			dt->huella_ok[di] = 1;
+			auto& vd = dt->vdat[di];
+			vd.r     = r;
+			for (uint32_t s = 0; s < r->n; ++s) vd.sd[s] = pr[s]->shader_data, vd.fl[s] = flat[s];
 		}
 		// (12-08e) Lo que antes tiraba el trozo ENTERO al final (fallo CJImagenes: log 20261208-211203, 2 por ambito): una
 		// textura de este draw que es RT de la lista (o un RT suyo que ya se leyo como textura) o una imagen en dos

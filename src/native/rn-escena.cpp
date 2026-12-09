@@ -282,7 +282,22 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros) {
 			// (los tramos de la ventana se cuentan solo en los ambitos grabados: con el freno puesto son 1 de cada 8)
 			const uint32_t pct = dp != 0 ? static_cast<uint32_t>(100u * ds / dp) : 0u;
 			g_freno_pct.store(pct, std::memory_order_relaxed);
-			g_freno_div.store(pct < 25u ? 8u : 1u, std::memory_order_relaxed);
+			// (12-08e6) El aprendizaje (texturas, recetas) sale de los ambitos que se graban: con el freno a 1/8 la tabla se
+			// llenaba 8 veces mas despacio (log 20261209-021746: 0,3 tramos por ambito). Mientras se aprende (trozos de
+			// aprender >= 1 por ambito) se graba todo, hasta 8 ventanas seguidas (~2000 ambitos); si los trozos vuelven a
+			// subir (escena nueva: x1,5 sobre la ventana anterior) se recargan las 8 ventanas.
+			static std::atomic<uint64_t> ant_trozos {0}, ant_tpa {0};
+			const uint64_t t   = g_c[CTrozosAprender].load(std::memory_order_relaxed);
+			const uint64_t dt  = t - ant_trozos.exchange(t, std::memory_order_relaxed);
+			const uint64_t tpa = dt * 100u / 256u; // (trozos por ambito x100)
+			const uint64_t prev = ant_tpa.exchange(tpa, std::memory_order_relaxed);
+			if (prev != 0 && tpa * 2u > prev * 3u) g_freno_aprende.store(8, std::memory_order_relaxed);
+			bool aprende = false;
+			if (tpa >= 100u && g_freno_aprende.load(std::memory_order_relaxed) > 0) {
+				g_freno_aprende.fetch_sub(1, std::memory_order_relaxed);
+				aprende = true;
+			}
+			g_freno_div.store(pct < 25u && !aprende ? 8u : 1u, std::memory_order_relaxed);
 		}
 		const uint32_t div = g_freno_div.load(std::memory_order_relaxed);
 		if (div > 1 && !e.verificar && (n % div) != 0) {
@@ -495,6 +510,19 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 		for (uint32_t i = 0; i < ImN; ++i) {
 			const uint64_t v = g_img[i].load(std::memory_order_relaxed);
 			dm2[i] = v - ant_m2[i], ant_m2[i] = v;
+		}
+		{
+			static uint64_t ant_g[GdN] {};
+			uint64_t        dg[GdN];
+			for (uint32_t i = 0; i < GdN; ++i) {
+				const uint64_t v = g_gd[i].load(std::memory_order_relaxed);
+				dg[i] = v - ant_g[i], ant_g[i] = v;
+			}
+			std::printf("[escena-nativa] 12-08e6 verif: recetas marcadas malas %llu, draws de recetas malas al emulador %llu | "
+			            "datos distintos por palabra: SRT aplanado %llu, shader data de user data %llu, LOD stats %llu, palabra de "
+			            "bufer %llu, otra %llu | freno: ventanas de aprendizaje que quedan %u\n",
+			            u(d[CVMalas]), u(d[CJMala]), u(dg[GdFlat]), u(dg[GdUd]), u(dg[GdLod]), u(dg[GdBufWord]), u(dg[GdOtro]),
+			            g_freno_aprende.load(std::memory_order_relaxed));
 		}
 		std::printf("[escena-nativa] 12-08e4: indices/argumentos/buferes del VkBuffer de MALLA-NATIVA %llu | ambitos sin grabar "
 		            "por el freno %llu (exito de la ultima ventana %u %%, se graba 1 de cada %u) | T# validados por identidad %llu\n",

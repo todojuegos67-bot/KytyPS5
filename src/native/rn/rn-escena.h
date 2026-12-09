@@ -95,6 +95,9 @@ enum Cuenta : uint32_t {
 	// (12-08e4) indices / argumentos / buferes del VkBuffer de MALLA-NATIVA (el que ObtainBuffer da al emulador); ambitos
 	// que el hilo del juego no graba porque la escena no sustituye nada (freno: 1 de cada 8)
 	CJMalla, CJFreno,
+	// (12-08e6) VERIFICAR: recetas marcadas malas (algun draw distinto del emulador) y draws suyos que el grabador deja al
+	// emulador (hueco: nunca se sustituyen)
+	CVMalas, CJMala,
 	CN
 };
 inline std::atomic<uint64_t> g_c[CN] {};
@@ -159,6 +162,11 @@ inline std::atomic<uint64_t> g_amb_sin_sust {0}; // (12-08e4) ambitos cerrados d
 // juego graba 1 de cada g_freno_div ambitos (8), si no todos.
 inline std::atomic<uint32_t> g_freno_div {1};
 inline std::atomic<uint32_t> g_freno_pct {0};
+inline std::atomic<uint32_t> g_freno_aprende {8}; // (12-08e6) ventanas de aprendizaje que quedan sin freno
+// (12-08e6) "datos" distintos en VERIFICAR, por palabra: SRT aplanado, shader data de user data, de LOD stats, palabra
+// de bufer, otra.
+enum GdWhy : uint32_t { GdFlat, GdUd, GdLod, GdBufWord, GdOtro, GdN };
+inline std::atomic<uint64_t> g_gd[GdN] {};
 inline std::atomic<uint64_t> g_dw[DwN] {};
 inline void                  Suma(Cuenta c, uint64_t n = 1) { g_c[c].fetch_add(n, std::memory_order_relaxed); }
 
