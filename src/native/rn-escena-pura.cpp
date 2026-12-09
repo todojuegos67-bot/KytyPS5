@@ -154,6 +154,9 @@ struct Prog {
 	std::atomic<uint64_t> n {0};
 	std::atomic<uint32_t> listo {0}; // 0 vacio, 1 copiando, 2 listo, 3 escrito
 	uint32_t              w[kMaxCod] {};
+	// semanticas del sce::Agc::Shader (shader.h: +0x30 entradas, +0x38 salidas, +0x50 n entradas, +0x56 n salidas; 4 B
+	// cada una): el enlace PS <- VS de AgcCreateInterpolantMapping (static-seeds.cpp InterpolantMapping)
+	uint32_t ne = 0, ns = 0, se[32] {}, ss[32] {};
 };
 constexpr uint32_t kProgs = 48;
 Prog g_vs[kProgs], g_ps[kProgs];
@@ -164,14 +167,34 @@ struct Par {
 Par g_par[64];
 std::atomic<uint64_t> g_par_fuera {0}, g_prog_fuera {0};
 
-void NotaProg(Prog* t, uint64_t h, uint32_t dw, uint64_t code) {
+void Semanticas(Prog* p, uint64_t ranura) {
+	uint32_t cab[2] {};
+	uint64_t sh = 0, pe = 0, pss = 0;
+	uint32_t ne = 0;
+	uint16_t ns = 0;
+	if (ranura == 0 || !Lee(cab, ranura)) return;
+	if (cab[0] != 0x34333231u) {
+		if (!Lee(sh, ranura)) return;
+		sh &= M48;
+	} else {
+		sh = ranura;
+	}
+	if (!Lee(pe, sh + 0x30) || !Lee(pss, sh + 0x38) || !Lee(ne, sh + 0x50) || !Lee(ns, sh + 0x56)) return;
+	ne = std::min<uint32_t>(ne, 32u), ns = std::min<uint16_t>(ns, 32u);
+	if ((ne != 0 && !LeeN(p->se, pe & M48, 4ull * ne)) || (ns != 0 && !LeeN(p->ss, pss & M48, 4ull * ns))) return;
+	p->ne = ne, p->ns = ns;
+}
+
+void NotaProg(Prog* t, uint64_t h, uint32_t dw, uint64_t code, uint64_t ranura = 0) {
 	for (Prog* p = t; p != t + kProgs; ++p) {
 		uint64_t cur = p->h.load(std::memory_order_relaxed);
 		if (cur == 0 && p->h.compare_exchange_strong(cur, h)) {
 			p->dw.store(dw, std::memory_order_relaxed), cur = h;
 			uint32_t z = 0;
-			if (dw != 0 && dw <= kMaxCod && p->listo.compare_exchange_strong(z, 1u))
+			if (dw != 0 && dw <= kMaxCod && p->listo.compare_exchange_strong(z, 1u)) {
+				Semanticas(p, ranura);
 				p->listo.store(LeeN(p->w, code, 4ull * dw) ? 2u : 0u, std::memory_order_release);
+			}
 		}
 		if (cur == h) {
 			p->n.fetch_add(1, std::memory_order_relaxed);
@@ -271,6 +294,11 @@ void Informe() {
 			std::printf("[escena-pura] %s codigo %016llx (%u dwords):", e == 0 ? "VS" : "PS", static_cast<unsigned long long>(t[q].h.load()), n);
 			for (uint32_t j = 0; j < n && j < kMaxCod; ++j) std::printf(" %08x", t[q].w[j]);
 			std::printf("\n");
+			std::printf("[escena-pura] %s semanticas %016llx entradas %u:", e == 0 ? "VS" : "PS", static_cast<unsigned long long>(t[q].h.load()), t[q].ne);
+			for (uint32_t j = 0; j < t[q].ne; ++j) std::printf(" %08x", t[q].se[j]);
+			std::printf(" | salidas %u:", t[q].ns);
+			for (uint32_t j = 0; j < t[q].ns; ++j) std::printf(" %08x", t[q].ss[j]);
+			std::printf("\n");
 		}
 	}
 	{
@@ -310,8 +338,8 @@ void Clasificar(Cuenta& k, uint64_t e, int32_t pase) {
 	if (!Lee(vs, prog) || !Lee(ps, prog + 0x20) || !Programa(vs, vh, vdw, vc) || !Programa(ps, ph, pdw, pc) || !Lee(bits, mat + 0x3f4))
 		return mal(MPrograma);
 	k.candidatas.fetch_add(1, std::memory_order_relaxed);
-	NotaProg(g_vs, vh, vdw, vc);
-	NotaProg(g_ps, ph, pdw, pc);
+	NotaProg(g_vs, vh, vdw, vc, vs);
+	NotaProg(g_ps, ph, pdw, pc, ps);
 	NotaPar(vh, ph, bits & 0x3ffu);
 }
 
@@ -1608,7 +1636,7 @@ void PrepasoLeer(uint64_t cont, const int64_t* rc, int32_t lista, int32_t pase) 
 		uint64_t hp = 0, hg = 0, cp = 0, cg = 0;
 		uint32_t dp = 0, dg = 0;
 		if (!Programa(rp, hp, dp, cp) || !Programa(rg, hg, dg, cg)) continue;
-		if (hp != 0) NotaProg(g_vs, hp, dp, cp);
+		if (hp != 0) NotaProg(g_vs, hp, dp, cp, rp);
 		PrepasoNota(static_cast<uint32_t>(lista), hp, hg);
 	}
 	if (lista == 0 && (np == 1 || np % 600 == 0)) {

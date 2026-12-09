@@ -23,8 +23,12 @@ SH = os.path.join(REPO, 'src/graphics/host_gpu/shaders')
 
 # ---- codigo y pares del log
 cod = {}
+sem = {}  # (stage, h) -> (entradas, salidas): semanticas del sce::Agc::Shader (rn-escena-pura.cpp Semanticas)
 pares = []
 for line in open(LOG, errors='replace'):
+    m = re.search(r'\[escena-pura\] (VS|PS) semanticas ([0-9a-f]{16}) entradas \d+:([0-9a-f ]*)\| salidas \d+:([0-9a-f ]*)', line)
+    if m:
+        sem[(m.group(1).lower(), m.group(2))] = ([int(x, 16) for x in m.group(3).split()], [int(x, 16) for x in m.group(4).split()])
     m = re.search(r'\[escena-pura\] (VS|PS) codigo ([0-9a-f]{16}) \((\d+) dwords\): (.*)', line)
     if m:
         cod[(m.group(1).lower(), m.group(2))] = [int(x, 16) for x in m.group(4).split()]
@@ -69,9 +73,24 @@ def traducir(stage, h, row_attr=()):
     return progs[k]
 
 
+def enlace(vs, ps):
+    # AgcCreateInterpolantMapping (src/local/static-seeds.cpp InterpolantMapping): la entrada i del PS (attr i) lee el
+    # parametro ((salida del VS con la misma semantica, byte bajo) >> 8) & 0x1f. Sin semanticas en el log: ENLACE.
+    if ('vs', vs) not in sem or ('ps', ps) not in sem: return dict(ENLACE)
+    e = {}
+    for i, pw in enumerate(sem[('ps', ps)][0]):
+        for vw in sem[('vs', vs)][1]:
+            if (vw & 0xff) == (pw & 0xff):
+                e[i] = (vw >> 8) & 0x1f
+                break
+    return e
+
+
+enl_ps = {}
 admit = []
 rech = []
 for vs, ps, bits, n in pares:
+    ENL = enlace(vs, ps)
     if (('vs', vs) not in cod) or (('ps', ps) not in cod):
         rech.append((vs, ps, n, 'sin codigo en el log')); continue
     V = traducir('vs', vs)
@@ -79,7 +98,7 @@ for vs, ps, bits, n in pares:
         rech.append((vs, ps, n, 'VS: ' + V['err'])); continue
     tv = V['t']
     row = [(p, c, m) for (p, c, m) in tv.row_exports]
-    ra = [(a, c) for a, P in ENLACE.items() for (p, c, m) in row if P == p and a == 2]
+    ra = [(a, c) for a, P in ENL.items() for (p, c, m) in row if P == p and a == 2]
     P = traducir('ps', ps, ra)
     if P['err']:
         rech.append((vs, ps, n, 'PS: ' + P['err'])); continue
@@ -93,8 +112,8 @@ for vs, ps, bits, n in pares:
             vexp[pi] = [q != 'off' for q in srcs[:4]]
     bad = None
     for a, cs in tp.attr_use.items():
-        if a not in ENLACE: bad = 'attr%d sin enlace' % a; break
-        pp = ENLACE[a]
+        if a not in ENL: bad = 'attr%d sin enlace' % a; break
+        pp = ENL[a]
         for c in cs:
             if pp not in vexp or not vexp[pp][c]: bad = 'attr%d.%d no exportado por el VS' % (a, c)
     # PS con lectura de fila: el VS tiene que exportar el indice de fila en param1.x
@@ -104,8 +123,11 @@ for vs, ps, bits, n in pares:
     if len(tp.tex) > 16 or len(tv.streams) > 6 or tv.tex: bad = bad or 'recursos'
     if not tp.entradas_v() <= {0, 1, 2, 3, 4}: bad = bad or 'entradas del PS %r' % sorted(tp.entradas_v())
     # entradas del PS: solo baricentricas (v0/v1) y FragCoord x/y (v2/v3)
+    usados_ps = {a: ENL[a] for a in tp.attr_use if a in ENL}
+    if not bad and ps in enl_ps and enl_ps[ps] != usados_ps: bad = 'el mismo PS con otro enlace %r / %r' % (enl_ps[ps], usados_ps)
     if bad:
         rech.append((vs, ps, n, bad)); continue
+    enl_ps[ps] = usados_ps
     admit.append((vs, ps, bits, n, V, P, ra))
     if len(admit) >= MAX_PARES: break
 
@@ -161,10 +183,11 @@ void main() {
     if ('ps', ps) not in hechos:
         hechos.add(('ps', ps))
         open(os.path.join(SH, 'escena_ps_%s.glsl' % ps[:8]), 'w').write(P['body'])
-        usados = sorted(set(ENLACE[a] for a in tp.attr_use))
+        EP = enl_ps[ps]
+        usados = sorted(set(EP[a] for a in tp.attr_use))
         # (como ShaderInfoCollection.cpp del emulador: un parametro va por vertice si algun atributo suyo se lee con
         # v_interp_mov; si solo con v_interp_p2, es una entrada interpolada normal)
-        pv = sorted(set(ENLACE[a] for a, cs in tp.attr_use.items() if any(m in ('p0', 'p10', 'p20') for ms in cs.values() for m in ms)))
+        pv = sorted(set(EP[a] for a, cs in tp.attr_use.items() if any(m in ('p0', 'p10', 'p20') for ms in cs.values() for m in ms)))
         ins = '\n'.join(('layout(location = %d) pervertexEXT in vec4 i_p%d[3];' % (p, p)) if p in pv else
                         ('layout(location = %d) in vec4 s_p%d;' % (p, p)) for p in usados)
         tex = '\n'.join('layout(set = 0, binding = %d) uniform sampler%dD tx%d;' % (10 + k, t[4], k) for k, t in enumerate(tp.tex))
@@ -174,8 +197,8 @@ void main() {
         cases_v = []
         cases_s = []
         for a in sorted(tp.attr_use):
-            if ENLACE[a] in pv: cases_v.append('\tif (a == %d) return i_p%d[v][c];' % (a, ENLACE[a]))
-            else: cases_s.append('\tif (a == %d) return s_p%d[c];' % (a, ENLACE[a]))
+            if EP[a] in pv: cases_v.append('\tif (a == %d) return i_p%d[v][c];' % (a, EP[a]))
+            else: cases_s.append('\tif (a == %d) return s_p%d[c];' % (a, EP[a]))
         fmov = '''float aval(int a, int v, int c) {
 %s
 	return 0.0;
@@ -204,7 +227,7 @@ uint iattr(int a, int c) {
 	precise float s2 = aval(a, 2, c) * gl_BaryCoordEXT.z;
 	precise float r = s01 + s2;
 	return U(r);
-}''' % ('\n'.join(cases_v), '\n'.join(cases_s), ' || '.join('a == %d' % a for a in sorted(tp.attr_use) if ENLACE[a] in pv) or 'false',
+}''' % ('\n'.join(cases_v), '\n'.join(cases_s), ' || '.join('a == %d' % a for a in sorted(tp.attr_use) if EP[a] in pv) or 'false',
          ' || '.join('a == %d' % a for a in custom) or 'false', ' || '.join('a == %d' % a for a in flat) or 'false')
         outs = []
         conv = []
@@ -243,7 +266,7 @@ void main() {
 	esc_main();
 %s
 }
-''' % (ps, P['dw'], tp.ubo_dw, json.dumps(ENLACE), ins, tp.ubo_dw // 4, tex, '\n'.join(outs), fmov, ps[:8], '\n'.join(conv))
+''' % (ps, P['dw'], tp.ubo_dw, json.dumps(dict(sorted(EP.items()))), ins, tp.ubo_dw // 4, tex, '\n'.join(outs), fmov, ps[:8], '\n'.join(conv))
         open(os.path.join(SH, 'gpu_escena_ps_%s.frag' % ps[:8]), 'w').write(src)
 
 # ---- tabla C++
