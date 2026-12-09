@@ -508,7 +508,7 @@ void RenderExecutor::RnPrepasoDespues(CommandBuffer& buffer, const uint32_t* pac
 	RnPrepaso::Dyn d {};
 	const bool     less = RnPrepaso::LeerDyn(s, clave, d) &&
 	                  (d.depth_compare == VK_COMPARE_OP_LESS || d.depth_compare == VK_COMPARE_OP_LESS_OR_EQUAL);
-	const uint32_t size[4] {S.extent.width, S.extent.height, less ? 1u : 0u, 0u};
+	const uint32_t size[4] {S.extent.width, S.extent.height, (less ? 1u : 0u) | DsNatCmpViejo(), 0u};
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, R.cmp_pipeline);
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, R.cmp_layout, 0, static_cast<uint32_t>(writes.size()), writes.data());
 	command.pushConstants(R.cmp_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(size), size);

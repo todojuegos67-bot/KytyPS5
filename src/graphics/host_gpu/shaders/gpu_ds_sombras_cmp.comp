@@ -4,6 +4,13 @@
 // el error absoluto maximo (bits de un float positivo: el orden de los enteros es el de los valores) y de que lado
 // queda el pixel mas cercano (`less`: el test del juego guarda el menor). En un cubo parcial (entradas omitidas que
 // dibuja solo el juego) "emulado mas cerca" puede ser de una omitida; "nativo mas cerca" es siempre un error.
+//
+// (cmp-grupo, 12-09, log 20261209-051605-293) Antes cada pixel distinto hacia 3-4 atomicas GLOBALES sobre la MISMA
+// direccion (max_error, native_max, native_nearer y un atomicCompSwap en pad0). Con una cascada mala entera (1048576 de
+// 1048576 px "nativo mas cerca", A 2.79e20 B 0) eran ~4 M atomicas serializadas en la L2: los 8 fotogramas de esa
+// comparacion dieron GPU ocupada 89-94 ms ([gpu-pico], grupo "emulador"; normal 9 ms) y la racha de ~1 s a 83-97 ms.
+// Ahora se reduce en memoria compartida por grupo (256 px) y solo el hilo 0 del grupo toca el bufer: como mucho 7
+// atomicas globales por grupo (4096 grupos), mismos resultados. pc.less bit 1 = como antes (KYTY_RN_CMP_GRUPO=0).
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(set = 0, binding = 0) uniform sampler2D native_depth;
 layout(set = 0, binding = 1) uniform sampler2D emulated_depth;
@@ -19,14 +26,21 @@ layout(std430, set = 0, binding = 2) buffer Result {
 } result;
 layout(push_constant) uniform Params {
 	uvec2 size;
-	uint  less;
+	uint  less;  // bit 0: el test guarda el menor; bit 1: atomicas por pixel como antes (KYTY_RN_CMP_GRUPO=0)
 	float tol; // (KYTY_NATIVO_SOMBRAS_TOL; 0 = estricto, como antes)
 } pc;
 
 shared uint group_equal;
+shared uint g_max_error, g_native_nearer, g_emulated_nearer, g_native_small, g_native_max;
+shared uint g_first_a, g_first_b, g_first_xy; // (primer pixel con el nativo mas cerca del grupo, tol < 0)
 
 void main() {
-	if (gl_LocalInvocationIndex == 0u) group_equal = 0u;
+	bool viejo = (pc.less & 2u) != 0u;
+	if (gl_LocalInvocationIndex == 0u) {
+		group_equal = 0u;
+		g_max_error = 0u, g_native_nearer = 0u, g_emulated_nearer = 0u, g_native_small = 0u, g_native_max = 0u;
+		g_first_a = 0u, g_first_b = 0u, g_first_xy = 0u;
+	}
 	barrier();
 	uvec2 xy = gl_GlobalInvocationID.xy;
 	if (xy.x < pc.size.x && xy.y < pc.size.y) {
@@ -41,22 +55,50 @@ void main() {
 		if (a == b || d <= 1u) {
 			atomicAdd(group_equal, 1u);
 		} else {
-			atomicMax(result.max_error, floatBitsToUint(abs(a - b)));
-			bool native_nearer = pc.less != 0u ? a < b : a > b;
-			if (native_nearer) {
-				atomicMax(result.native_max, floatBitsToUint(abs(a - b)));
-				if (abs(a - b) <= pc.tol) atomicAdd(result.native_small, 1u);
-				else atomicAdd(result.native_nearer, 1u);
-				// (RENDER-NATIVO 12-04, tol < 0: diagnostico) el PRIMER pixel con el nativo mas cerca: A (pad0), B (pad1) y su
-				// posicion x | y << 16 (native_small, que con tol < 0 no se usa)
-				if (pc.tol < 0.0 && atomicCompSwap(result.pad0, 0u, floatBitsToUint(a) | 1u) == 0u) {
-					result.pad1         = floatBitsToUint(b);
-					result.native_small = xy.x | (xy.y << 16u);
+			uint       err           = floatBitsToUint(abs(a - b));
+			bool       native_nearer = (pc.less & 1u) != 0u ? a < b : a > b;
+			if (viejo) {
+				atomicMax(result.max_error, err);
+				if (native_nearer) {
+					atomicMax(result.native_max, err);
+					if (abs(a - b) <= pc.tol) atomicAdd(result.native_small, 1u);
+					else atomicAdd(result.native_nearer, 1u);
+					// (RENDER-NATIVO 12-04, tol < 0: diagnostico) el PRIMER pixel con el nativo mas cerca: A (pad0), B (pad1) y su
+					// posicion x | y << 16 (native_small, que con tol < 0 no se usa)
+					if (pc.tol < 0.0 && atomicCompSwap(result.pad0, 0u, floatBitsToUint(a) | 1u) == 0u) {
+						result.pad1         = floatBitsToUint(b);
+						result.native_small = xy.x | (xy.y << 16u);
+					}
 				}
+				else atomicAdd(result.emulated_nearer, 1u);
+			} else {
+				atomicMax(g_max_error, err);
+				if (native_nearer) {
+					atomicMax(g_native_max, err);
+					if (abs(a - b) <= pc.tol) atomicAdd(g_native_small, 1u);
+					else atomicAdd(g_native_nearer, 1u);
+					if (pc.tol < 0.0 && atomicCompSwap(g_first_a, 0u, floatBitsToUint(a) | 1u) == 0u) {
+						g_first_b  = floatBitsToUint(b);
+						g_first_xy = xy.x | (xy.y << 16u);
+					}
+				}
+				else atomicAdd(g_emulated_nearer, 1u);
 			}
-			else atomicAdd(result.emulated_nearer, 1u);
 		}
 	}
 	barrier();
-	if (gl_LocalInvocationIndex == 0u && group_equal != 0u) atomicAdd(result.equal, group_equal);
+	if (gl_LocalInvocationIndex == 0u) {
+		if (group_equal != 0u) atomicAdd(result.equal, group_equal);
+		if (!viejo) {
+			if (g_max_error != 0u) atomicMax(result.max_error, g_max_error);
+			if (g_native_nearer != 0u) atomicAdd(result.native_nearer, g_native_nearer);
+			if (g_emulated_nearer != 0u) atomicAdd(result.emulated_nearer, g_emulated_nearer);
+			if (pc.tol >= 0.0 && g_native_small != 0u) atomicAdd(result.native_small, g_native_small);
+			if (g_native_max != 0u) atomicMax(result.native_max, g_native_max);
+			if (pc.tol < 0.0 && g_first_a != 0u && atomicCompSwap(result.pad0, 0u, g_first_a) == 0u) {
+				result.pad1         = g_first_b;
+				result.native_small = g_first_xy;
+			}
+		}
+	}
 }

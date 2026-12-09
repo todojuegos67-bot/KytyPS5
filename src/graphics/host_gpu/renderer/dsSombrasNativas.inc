@@ -25,6 +25,17 @@
 #include "gpu_blit_shaders/gpu_rn_vs2_7e272ed2_spv.h"
 #include "gpu_blit_shaders/gpu_rn_vs2_fd43f583_spv.h" // (descompresion de geometria)
 
+// (cmp-grupo, 12-09) La comparacion A/B reduce por grupo en memoria compartida (gpu_ds_sombras_cmp.comp): una cascada mala
+// entera ya no son ~4 M atomicas globales en la misma direccion (log 20261209-051605-293: 8 fotogramas a 89-94 ms de GPU).
+// KYTY_RN_CMP_GRUPO=0: atomicas por pixel, como antes (bit 1 de pc.less).
+[[nodiscard]] inline uint32_t DsNatCmpViejo() {
+	static const uint32_t v = [] {
+		const char* t = std::getenv("KYTY_RN_CMP_GRUPO");
+		return t != nullptr && t[0] == '0' ? 2u : 0u;
+	}();
+	return v;
+}
+
 namespace Libs::Graphics {
 namespace {
 
@@ -1259,7 +1270,7 @@ bool DsNatWork(RenderContext& context, CommandBuffer& buffer, int role, uint32_t
 		uint32_t tol_bits = 0;
 		std::memcpy(&tol_bits, &tol, 4);
 		const uint32_t size[4] {s.extent.width, s.extent.height,
-		                        op == vk::CompareOp::eLess || op == vk::CompareOp::eLessOrEqual ? 1u : 0u, tol_bits};
+		                        (op == vk::CompareOp::eLess || op == vk::CompareOp::eLessOrEqual ? 1u : 0u) | DsNatCmpViejo(), tol_bits};
 		command.bindPipeline(vk::PipelineBindPoint::eCompute, s.cmp_pipeline);
 		command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, s.cmp_layout, 0, static_cast<uint32_t>(writes.size()),
 		                             writes.data());
@@ -3243,7 +3254,7 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 	const float    tol_diag = -1.0f; // (tol < 0: el compute guarda el primer pixel con "nativo mas cerca")
 	uint32_t       tol_bits = 0;
 	std::memcpy(&tol_bits, &tol_diag, 4);
-	const uint32_t size[4] {R.extent.width, R.extent.height, less ? 1u : 0u, tol_bits};
+	const uint32_t size[4] {R.extent.width, R.extent.height, (less ? 1u : 0u) | DsNatCmpViejo(), tol_bits};
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, s.cmp_pipeline);
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, s.cmp_layout, 0, static_cast<uint32_t>(writes.size()),
 	                             writes.data());
