@@ -588,15 +588,33 @@ bool Anotar(Cas& s, uint64_t e) {
 	// (sin llamar a codigo del juego: 0x8b13f0 podria esperar / correr otros jobs; si no se sabe ya cargado, al juego)
 	if (est6c != 0x0b && est68 == 0) return mal(MCarga);
 	uint32_t bits = 0;
-	// [Ghidra 0xab57d0] tabla de usuario = rc[0x16 + bit] por cada bit de mat+0x3f4; 0x203 = vertices, camara, instancia
-	// (rc[0x1f], que solo 0xa2c160 pone si item[5] != 0: sin instancia el juego usaria la del draw anterior).
+	// [Ghidra 0xab57d0] tabla de usuario = rc[0x16 + bit] EMPAQUETADA por cada bit de mat+0x3f4 (0x7f9cf0 popcount*8). Los
+	// VS conocidos leen lista[0] (vertices, rc[0x16]), lista[1] (camara, rc[0x17]) y lista[2]+0x10 (filas de la
+	// transformacion). lista[2] es el TERCER bit puesto: con 0x203 es b9 = rc[0x1f] (0xa2c160: *(item[5]+8), instancia); con
+	// los materiales de "tabla" (b0 b1 b3 b4 b6 b8 [b9]) es b3 = rc[0x19] = *(mesh+0xa8) ([Ghidra 0xabc4b0: R9 = mesh+0xa8 ->
+	// 0xabc100: rc[0x19] = *param_6]; 0xabc210 rellena ahi la matriz 3x4 de la malla desde mesh+0x38..+0x64). b4 = rc[0x1a]
+	// (0xa84ee0: mat+0x4e8, constantes del material), b6 = rc[0x1c] (0x9f80a0 -> 0x9f6c10: *(sub+0x40)+8), b8 = rc[0x1e]: no
+	// los lee el VS de posicion (el VS lo decide su hash abajo: si no es uno de los conocidos, al juego por "VS").
 	if (!Lee(bits, mat + 0x3f4)) return mal(MOtro);
-	if ((bits & 0x3ffu) != 0x203u) {
+	bits &= 0x3ffu;
+	uint32_t ter = 0, n = 0;
+	for (uint32_t b = 0; b < 10 && n < 3; ++b)
+		if (((bits >> b) & 1u) != 0) ter = b, ++n;
+	if ((bits & 3u) != 3u || n < 3 || (ter != 3u && ter != 9u)) {
 		for (uint32_t b = 0; b < 10; ++b)
 			if ((((bits ^ 0x203u) >> b) & 1u) != 0) k.bit_extra[b].fetch_add(1, std::memory_order_relaxed);
 		return mal(MBits);
 	}
-	if (ins == 0) return mal(MSinInst);
+	uint64_t itab = 0;
+	if (ter == 9u) {
+		if (ins == 0) return mal(MSinInst);
+		if (!Lee(itab, ins + 8)) return mal(MInst);
+	} else {
+		uint64_t r19 = 0;
+		if (!Lee(r19, mesh + 0xa8)) return mal(MInst);
+		itab = r19 & 0xffffffffffffull; // (uint6 como 0xabc100)
+	}
+	if ((itab & M48) == 0) return mal(MInst);
 	const uint64_t prog = mat + 0x78 + static_cast<uint64_t>(static_cast<uint32_t>(s.rc[0x27])) * 0x38;
 	uint64_t       vs = 0, ps = 0;
 	if (!Lee(vs, prog) || !Lee(ps, prog + 0x20)) return mal(MOtro);
@@ -609,9 +627,8 @@ bool Anotar(Cas& s, uint64_t e) {
 	const uint64_t vbase   = v[0] | (uint64_t {v[1] & 0xffffu} << 32u);
 	const uint32_t vstride = (v[1] >> 16u) & 0x3fffu;
 	if (vstride != 12 || ((v[3] >> 12u) & 0x7fu) != 74u || (v[3] & 0x1ffu) != (4u | 5u << 3u | 6u << 6u) || v[2] == 0) return mal(MVert);
-	uint64_t itab = 0;
 	uint32_t o[4] {};
-	if (!Lee(itab, ins + 8) || !LeeN(o, (itab & M48) + (cv == CCuat ? 0x30u : 0x10u), sizeof(o))) return mal(MInst);
+	if (!LeeN(o, (itab & M48) + (cv == CCuat ? 0x30u : 0x10u), sizeof(o))) return mal(MInst);
 	const uint64_t obase = o[0] | (uint64_t {o[1] & 0xffffu} << 32u);
 	if (((o[1] >> 16u) & 0x3fffu) < (cv == CCuat ? 44u : 48u) || o[2] == 0) return mal(MInst);
 	Dib d;
