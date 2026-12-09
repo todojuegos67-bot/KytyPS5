@@ -4,6 +4,7 @@
 // A PC port's in-game overlay (-DKYTY_WOLV_PORT=ON, src/port-wolv): its options menu and its own shader
 // progress panel, drawn by the system overlay. Null in the plain emulator: nothing changes for it.
 
+#include <atomic>
 #include <cstdint>
 
 union SDL_Event;
@@ -22,7 +23,14 @@ struct Hooks {
 	void (*draw)(float width, float height, bool precompile_panel) = nullptr;
 	// The port draws the shader progress itself (the emulator's own panel is not drawn).
 	bool replaces_precompile_panel = false;
+	// The port switches frame generation from its own menu: Frank's "F8 turns it on/off" note is not drawn.
+	bool replaces_frame_gen_hint = false;
 };
+
+// The game's last PSSR request (command processor, CpOpPssr): its render size, width << 16 | height, and how many
+// there were. Two relaxed stores per PSSR call; the port's metrics panel (F8) reads them once a second.
+inline std::atomic<uint32_t> g_pssr_size {0};
+inline std::atomic<uint64_t> g_pssr_count {0};
 
 inline const Hooks* g_hooks = nullptr;
 

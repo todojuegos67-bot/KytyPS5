@@ -531,6 +531,9 @@ void ShowFrameGenerationHint(bool on, int seconds) {
 // The frame generation hint is up: after a press of F8, or for 10 s once the startup preparation is
 // done (the title screen), when frame generation can run.
 static bool FrameGenHintVisible() {
+	if (PortHooks::g_hooks != nullptr && PortHooks::g_hooks->replaces_frame_gen_hint) {
+		return false; // the port's F1 menu switches it (its F8 is the metrics panel)
+	}
 	if (!Fsr3::FrameGen::Active()) {
 		return false;
 	}

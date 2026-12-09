@@ -78,9 +78,9 @@ const Row kRows[] = {
 	{{"Flechas / cruceta: moverse y cambiar   Q E / L1 R1: pestañas   Intro / X: aceptar   Esc / Círculo / F1: volver", "Arrows / D-pad: move and change   Q E / L1 R1: tabs   Enter / X: accept   Esc / Circle / F1: back", "Setas / D-pad: mover e mudar   Q E / L1 R1: separadores   Enter / X: aceitar   Esc / Círculo / F1: voltar", "Flèches / croix : bouger et changer   Q E / L1 R1 : onglets   Entrée / X : valider   Échap / Rond / F1 : retour", "Frecce / croce: muovi e cambia   Q E / L1 R1: schede   Invio / X: conferma   Esc / Cerchio / F1: indietro", "Pfeile / Steuerkreuz: bewegen und ändern   Q E / L1 R1: Reiter   Enter / X: übernehmen   Esc / Kreis / F1: zurück"}},
 	{{"Fotogramas mostrados por cada fotograma real.", "Frames shown for each real frame.", "Fotogramas mostrados por cada fotograma real.", "Images affichées pour chaque image réelle.", "Fotogrammi mostrati per ogni fotogramma reale.", "Angezeigte Bilder pro echtem Bild."}},
 	{{"Frame generation", "Frame generation", "Frame generation", "Frame generation", "Frame generation", "Frame Generation"}},
-	{{"Frame generation ahora (F8)", "Frame generation now (F8)", "Frame generation agora (F8)", "Frame generation maintenant (F8)", "Frame generation ora (F8)", "Frame Generation jetzt (F8)"}},
+	{{"Frame generation ahora", "Frame generation now", "Frame generation agora", "Frame generation maintenant", "Frame generation ora", "Frame Generation jetzt"}},
 	{{"Frecuencia de la consola", "Console refresh rate", "Frequência da consola", "Fréquence de la console", "Frequenza della console", "Konsolen-Bildrate"}},
-	{{"Genera fotogramas intermedios. En el juego, F8 la enciende y apaga.", "Generates in-between frames. In game, F8 turns it on and off.", "Gera fotogramas intermédios. No jogo, F8 liga e desliga.", "Génère des images intermédiaires. En jeu, F8 l'active ou la coupe.", "Genera fotogrammi intermedi. In gioco, F8 la accende e spegne.", "Erzeugt Zwischenbilder. Im Spiel schaltet F8 sie an und aus."}},
+	{{"Genera fotogramas intermedios. En el juego, el menú F1 la enciende y apaga.", "Generates in-between frames. In game, the F1 menu turns it on and off.", "Gera fotogramas intermédios. No jogo, o menu F1 liga e desliga.", "Génère des images intermédiaires. En jeu, le menu F1 l'active ou la coupe.", "Genera fotogrammi intermedi. In gioco, il menu F1 la accende e spegne.", "Erzeugt Zwischenbilder. Im Spiel schaltet das F1-Menü sie an und aus."}},
 	{{"Guardado en settings.ini", "Saved to settings.ini", "Guardado em settings.ini", "Enregistré dans settings.ini", "Salvato in settings.ini", "In settings.ini gespeichert"}},
 	{{"Guardado. Se aplica al reiniciar el juego.", "Saved. Applies when the game restarts.", "Guardado. Aplica-se ao reiniciar o jogo.", "Enregistré. S'applique au redémarrage du jeu.", "Salvato. Si applica al riavvio del gioco.", "Gespeichert. Gilt nach dem Neustart des Spiels."}},
 	{{"Idioma del juego", "Game language", "Idioma do jogo", "Langue du jeu", "Lingua del gioco", "Spielsprache"}},
@@ -185,6 +185,21 @@ const Row kRows[] = {
 	{{"Cuántos objetos rompibles proyectan sombra a la vez. Más bajo: más FPS en peleas.", "How many breakable objects cast shadows at once. Lower: more FPS in fights.", "Quantos objetos destrutíveis fazem sombra ao mesmo tempo. Mais baixo: mais FPS em lutas.", "Nombre d'objets destructibles qui projettent une ombre. Plus bas : plus de FPS en combat.", "Quanti oggetti distruttibili fanno ombra insieme. Più basso: più FPS nei combattimenti.", "Wie viele zerstörbare Objekte gleichzeitig Schatten werfen. Niedriger: mehr FPS im Kampf."}},
 	{{"Hasta dónde entran los objetos en el ray tracing del juego. Más alto: más reflejos, más GPU.", "How far objects enter the game's ray tracing. Higher: more reflections, more GPU.", "Até onde os objetos entram no ray tracing do jogo. Mais alto: mais reflexos, mais GPU.", "Portée des objets dans le ray tracing du jeu. Plus haut : plus de reflets, plus de GPU.", "Fin dove gli oggetti entrano nel ray tracing del gioco. Più alto: più riflessi, più GPU.", "Wie weit Objekte ins Raytracing des Spiels kommen. Höher: mehr Spiegelungen, mehr GPU."}},
 	{{"Hasta dónde entra el escenario en el ray tracing del juego. Más alto: más detalle, más GPU.", "How far scenery enters the game's ray tracing. Higher: more detail, more GPU.", "Até onde o cenário entra no ray tracing do jogo. Mais alto: mais detalhe, mais GPU.", "Portée du décor dans le ray tracing du jeu. Plus haut : plus de détail, plus de GPU.", "Fin dove lo scenario entra nel ray tracing del gioco. Più alto: più dettaglio, più GPU.", "Wie weit die Umgebung ins Raytracing des Spiels kommt. Höher: mehr Detail, mehr GPU."}},
+	// The metrics panel (F8)
+	{{"Métricas (F8)", "Metrics (F8)", "Métricas (F8)", "Statistiques (F8)", "Metriche (F8)", "Messwerte (F8)"}},
+	{{"Muestra u oculta el panel de métricas: FPS, frametime, CPU, GPU, RAM, VRAM y resolución.", "Shows or hides the metrics panel: FPS, frametime, CPU, GPU, RAM, VRAM and resolution.", "Mostra ou oculta o painel de métricas: FPS, frametime, CPU, GPU, RAM, VRAM e resolução.", "Affiche ou masque le panneau de statistiques : FPS, frametime, CPU, GPU, RAM, VRAM et résolution.", "Mostra o nasconde il pannello delle metriche: FPS, frametime, CPU, GPU, RAM, VRAM e risoluzione.", "Zeigt oder verbirgt die Messwerte: FPS, Frametime, CPU, GPU, RAM, VRAM und Auflösung."}},
+	{{"GPU reloj", "GPU clock", "GPU clock", "GPU fréq.", "GPU clock", "GPU-Takt"}},
+	{{"CPU reloj", "CPU clock", "CPU clock", "CPU fréq.", "CPU clock", "CPU-Takt"}},
+	{{"Escala", "Scaling", "Escala", "Échelle", "Scala", "Skalierung"}},
+	{{"Resol.", "Res.", "Resol.", "Résol.", "Risol.", "Aufl."}},
+	{{"Modelo", "Model", "Modelo", "Modèle", "Modello", "Modell"}},
+	{{"FG ahora", "FG now", "FG agora", "FG actuel", "FG ora", "FG jetzt"}},
+	{{"1 % bajo", "1 % low", "1 % baixo", "1 % bas", "1 % minimo", "1 % Tief"}},
+	{{"(sin nvidia-smi)", "(no nvidia-smi)", "(sem nvidia-smi)", "(pas de nvidia-smi)", "(senza nvidia-smi)", "(kein nvidia-smi)"}},
+	{{"Apagada (menú F1)", "Off (F1 menu)", "Desligada (menu F1)", "Coupée (menu F1)", "Spenta (menu F1)", "Aus (F1-Menü)"}},
+	{{"FPS %.0f  (real %.0f)", "FPS %.0f  (real %.0f)", "FPS %.0f  (real %.0f)", "FPS %.0f  (réel %.0f)", "FPS %.0f  (reali %.0f)", "FPS %.0f  (echt %.0f)"}},
+	{{"Cargando...", "Loading...", "A carregar...", "Chargement...", "Caricamento...", "Lädt..."}},
+	{{"frametime (ms)  40   verde media, naranja picos", "frametime (ms)  40   green mean, orange peaks", "frametime (ms)  40   verde média, laranja picos", "frametime (ms)  40   vert moyenne, orange pics", "frametime (ms)  40   verde media, arancione picchi", "Frametime (ms)  40   grün Mittel, orange Spitzen"}},
 };
 // clang-format on
 

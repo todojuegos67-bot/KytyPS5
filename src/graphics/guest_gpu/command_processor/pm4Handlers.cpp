@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/fpsLog.h"
+#include "common/portHooks.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -2036,6 +2037,9 @@ KYTY_CP_OP_PARSER(CpOpPssr) {
 	EXIT_NOT_IMPLEMENTED(packet_dw < Pssr::RequestDwords || packet_dw > dw);
 	Pssr::Request request {};
 	std::memcpy(&request, buffer, sizeof(request));
+	PortHooks::g_pssr_size.store((std::min(request.width, 0xffffu) << 16u) | std::min(request.height, 0xffffu),
+	                             std::memory_order_relaxed);
+	PortHooks::g_pssr_count.fetch_add(1, std::memory_order_relaxed);
 	cp.ProcessPssr(request);
 	return packet_dw;
 }

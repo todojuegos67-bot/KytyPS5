@@ -17,7 +17,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -25,6 +28,7 @@
 #include <iterator>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -33,14 +37,22 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+#include <dxgi1_4.h>
 #endif
 
 // Frank's frame generation switch (graphics/host_gpu/renderer/fsr3FrameGen.h; declared here to keep FidelityFX's
 // headers out of the port).
 namespace Libs::Graphics::Fsr3::FrameGen {
 bool Active();
+bool Enabled();
 bool Toggle();
+uint64_t Presents();
 } // namespace Libs::Graphics::Fsr3::FrameGen
+// DLSS Frame Generation runs (graphics/host_gpu/renderer/upscaler/dlssg.h).
+namespace Libs::Graphics::Dlssg {
+bool Active();
+} // namespace Libs::Graphics::Dlssg
 
 namespace Port {
 
@@ -202,7 +214,7 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 			if (!ok) name += std::string(" (") + T("solo NVIDIA") + ")";
 			techs.push_back({kFrameGenTechs[i].id, name, ok});
 		}
-		Row tech  = StrRow(T("Tecnología"), T("Genera fotogramas intermedios. En el juego, F8 la enciende y apaga."), techs, &s.framegen);
+		Row tech  = StrRow(T("Tecnología"), T("Genera fotogramas intermedios. En el juego, el menú F1 la enciende y apaga."), techs, &s.framegen);
 		tech.brand = true;
 		t.rows.push_back(tech);
 		const FrameGenTech* fg = FindFrameGen(s.framegen);
@@ -1438,6 +1450,7 @@ namespace {
 std::mutex            g_mutex;
 Runtime               g_rt;
 Settings              g_settings;
+Settings              g_launched; // as this run was launched (the metrics panel shows it; g_settings is the next run's)
 std::atomic<bool>     g_open {false};
 std::atomic<uint64_t> g_revision {1};
 std::atomic<uint64_t> g_open_ms {0}, g_close_ms {0}; // SDL_GetTicks of the last open / close
@@ -1469,17 +1482,443 @@ void SetOpen(bool open) {
 	Touch();
 }
 
+// ---- Métricas (F8): a panel at the top centre, over the game. The same rows, colours, sizes and 60 s frametime graph
+// as the metrics panel of the user's other port (Consolas Bold 15 / 16 / 34 / 10 px x S, S = screen height / 1080,
+// 1..2.5; no background). Sources, all of them this process's own or the driver's:
+//   FPS / Frame / 1 % bajo / graph: the time between the overlay's draws (one per game flip presented, Present()),
+//   FPS shown with frame generation: Frank's FSR swapchain presents (Fsr3::FrameGen::Presents) or real x multiplier
+//   (DLSS-G); GPU % / temperature / clock / VRAM: NVML (nvml.dll, what nvidia-smi reads), else DXGI's video memory
+//   (QueryVideoMemoryInfo, this process); CPU %: GetSystemTimes; CPU clock: "% Processor Performance" (pdh.dll) x the
+//   registry's ~MHz; RAM / commit: GlobalMemoryStatusEx; internal resolution: the game's last PSSR request
+//   (PortHooks::g_pssr_size), output: the swapchain; upscaler / quality / DLSS preset / frame generation: settings.
+// Closed: nothing at all (no thread until the first F8, the sampler sleeps, Draw returns at once).
+namespace MetricsPanel {
+const char* T_(const char* es) {
+	return I18n::T(es);
+}
+struct MRow {
+	std::string name, value;
+	ImU32       color;
+};
+constexpr ImU32 kGreen = IM_COL32(50, 205, 50, 255), kRed = IM_COL32(255, 0, 0, 255), kBlue = IM_COL32(0, 191, 255, 255),
+                kOrange = IM_COL32(255, 165, 0, 255), kWhite = IM_COL32(255, 255, 255, 255), kKhaki = IM_COL32(240, 230, 140, 255),
+                kGold = IM_COL32(255, 215, 0, 255), kName = IM_COL32(150, 150, 150, 255);
+std::mutex          g_pmutex;
+std::vector<MRow>   g_rows;
+std::string         g_fps_text;
+ImU32               g_fps_color = kWhite;
+std::vector<double> g_ft, g_ft_max;
+std::atomic<bool>   g_shown {false}, g_started {false};
+std::atomic<int>    g_out_w {0}, g_out_h {0};
+// The draws' times (present thread), taken by the sampler once a second.
+std::mutex          g_frames_mutex;
+std::vector<double> g_frame_ms;
+std::chrono::steady_clock::time_point g_last_draw {};
+ImFont*             g_font = nullptr;
+bool                g_font_tried = false;
+
+ImU32 UseColor(double used, double total) {
+	if (total <= 0) return kOrange;
+	const double f = used / total;
+	return f < 0.70 ? kGreen : f < 0.85 ? kGold : f < 0.95 ? kOrange : kRed;
+}
+std::string Fmt(const char* f, ...) {
+	char    text[256];
+	va_list args;
+	va_start(args, f);
+	std::vsnprintf(text, sizeof(text), f, args);
+	va_end(args);
+	return text;
+}
+
+#if defined(_WIN32)
+struct Nvml {
+	bool  ok  = false;
+	void* dev = nullptr;
+	int (*util)(void*, unsigned int*)            = nullptr; // nvmlDeviceGetUtilizationRates (gpu, memory)
+	int (*temp)(void*, int, unsigned int*)       = nullptr;
+	int (*clock)(void*, int, unsigned int*)      = nullptr;
+	int (*mem)(void*, unsigned long long*)       = nullptr; // nvmlDeviceGetMemoryInfo (total, free, used)
+	void Init() {
+		HMODULE m = LoadLibraryW(L"nvml.dll");
+		if (m == nullptr) {
+			wchar_t sys[MAX_PATH] = {};
+			GetSystemDirectoryW(sys, MAX_PATH);
+			m = LoadLibraryW((std::wstring(sys) + L"\\nvml.dll").c_str());
+		}
+		if (m == nullptr) return;
+		auto init = reinterpret_cast<int (*)()>(reinterpret_cast<void*>(GetProcAddress(m, "nvmlInit_v2")));
+		auto get  = reinterpret_cast<int (*)(unsigned int, void**)>(reinterpret_cast<void*>(GetProcAddress(m, "nvmlDeviceGetHandleByIndex_v2")));
+		util      = reinterpret_cast<int (*)(void*, unsigned int*)>(reinterpret_cast<void*>(GetProcAddress(m, "nvmlDeviceGetUtilizationRates")));
+		temp      = reinterpret_cast<int (*)(void*, int, unsigned int*)>(reinterpret_cast<void*>(GetProcAddress(m, "nvmlDeviceGetTemperature")));
+		clock     = reinterpret_cast<int (*)(void*, int, unsigned int*)>(reinterpret_cast<void*>(GetProcAddress(m, "nvmlDeviceGetClockInfo")));
+		mem       = reinterpret_cast<int (*)(void*, unsigned long long*)>(reinterpret_cast<void*>(GetProcAddress(m, "nvmlDeviceGetMemoryInfo")));
+		ok = init != nullptr && get != nullptr && util != nullptr && temp != nullptr && mem != nullptr && init() == 0 && get(0, &dev) == 0;
+	}
+};
+// The adapter with the most dedicated memory (as the launcher picks it): this process's video memory use.
+struct Dxgi {
+	IDXGIAdapter3* adapter = nullptr;
+	uint64_t       total   = 0;
+	void Init() {
+		IDXGIFactory1* factory = nullptr;
+		if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) return;
+		IDXGIAdapter1* a = nullptr;
+		for (UINT i = 0; factory->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+			DXGI_ADAPTER_DESC1 d {};
+			IDXGIAdapter3*     a3 = nullptr;
+			if (SUCCEEDED(a->GetDesc1(&d)) && (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 && d.DedicatedVideoMemory > total &&
+			    SUCCEEDED(a->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&a3)))) {
+				if (adapter != nullptr) adapter->Release();
+				adapter = a3;
+				total   = d.DedicatedVideoMemory;
+			}
+			a->Release();
+		}
+		factory->Release();
+	}
+	uint64_t Used() const {
+		DXGI_QUERY_VIDEO_MEMORY_INFO info {};
+		if (adapter == nullptr || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) return 0;
+		return info.CurrentUsage;
+	}
+};
+// "\Processor Information(_Total)\% Processor Performance" (pdh.dll by name) x the processor's ~MHz.
+struct CpuPerf {
+	void* query   = nullptr;
+	void* counter = nullptr;
+	long (*collect)(void*)                                      = nullptr;
+	long (*value)(void*, unsigned long, unsigned long*, void*) = nullptr;
+	int max_mhz = 0;
+	void Init() {
+		HKEY key = nullptr;
+		if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0, KEY_READ, &key) == ERROR_SUCCESS) {
+			DWORD mhz = 0, size = sizeof(mhz);
+			if (RegQueryValueExW(key, L"~MHz", nullptr, nullptr, reinterpret_cast<BYTE*>(&mhz), &size) == ERROR_SUCCESS) max_mhz = static_cast<int>(mhz);
+			RegCloseKey(key);
+		}
+		HMODULE m = LoadLibraryW(L"pdh.dll");
+		if (m == nullptr) return;
+		auto open = reinterpret_cast<long (*)(const wchar_t*, uintptr_t, void**)>(reinterpret_cast<void*>(GetProcAddress(m, "PdhOpenQueryW")));
+		auto add  = reinterpret_cast<long (*)(void*, const wchar_t*, uintptr_t, void**)>(reinterpret_cast<void*>(GetProcAddress(m, "PdhAddEnglishCounterW")));
+		collect   = reinterpret_cast<long (*)(void*)>(reinterpret_cast<void*>(GetProcAddress(m, "PdhCollectQueryData")));
+		value     = reinterpret_cast<long (*)(void*, unsigned long, unsigned long*, void*)>(reinterpret_cast<void*>(GetProcAddress(m, "PdhGetFormattedCounterValue")));
+		if (open == nullptr || add == nullptr || collect == nullptr || value == nullptr) return;
+		if (open(nullptr, 0, &query) != 0) return;
+		if (add(query, L"\\Processor Information(_Total)\\% Processor Performance", 0, &counter) != 0) counter = nullptr;
+		if (counter != nullptr) collect(query);
+	}
+	int Mhz() {
+		if (counter == nullptr || max_mhz <= 0) return 0;
+		struct {
+			unsigned long status;
+			double        value;
+		} v {};
+		collect(query);
+		if (value(counter, 0x200 /* PDH_FMT_DOUBLE */, nullptr, &v) != 0) return 0;
+		return static_cast<int>(std::lround(v.value * max_mhz / 100.0));
+	}
+};
+#endif
+
+template <class Entry>
+const char* LabelOf(const Entry* list, int count, const std::string& id) {
+	for (int i = 0; i < count; i++)
+		if (id == list[i].id) return T_(list[i].label);
+	return nullptr;
+}
+
+struct SamplerState {
+	uint64_t presents = 0;
+	std::chrono::steady_clock::time_point at {};
+	uint64_t pssr = 0;
+	uint64_t idle0 = 0, total0 = 0;
+	std::vector<double> ft, ftm;
+};
+
+void Sample(SamplerState& st, const Settings& s, const PcInfo& pc
+#if defined(_WIN32)
+            , Nvml& nv, Dxgi& dx, CpuPerf& cpu
+#endif
+) {
+	std::vector<MRow> rows;
+#if defined(_WIN32)
+	if (nv.ok) {
+		unsigned int       u[2] = {}, t = 0, clk = 0;
+		unsigned long long m[3] = {};
+		nv.util(nv.dev, u);
+		nv.temp(nv.dev, 0, &t);
+		if (nv.clock != nullptr) nv.clock(nv.dev, 0 /* graphics */, &clk);
+		nv.mem(nv.dev, m);
+		const double used = static_cast<double>(m[2] >> 20), total = static_cast<double>(m[0] >> 20);
+		rows.push_back({"GPU", Fmt("%3u %%   %u C", u[0], t), kOrange});
+		if (clk > 0) rows.push_back({"GPU reloj", Fmt("%4u MHz", clk), kOrange});
+		rows.push_back({"VRAM", Fmt("%.1f / %.0f GB", used / 1024.0, total / 1024.0), UseColor(used, total)});
+	} else {
+		rows.push_back({"GPU", T_("(sin nvidia-smi)"), kOrange});
+		if (dx.adapter != nullptr) {
+			const double used = static_cast<double>(dx.Used() >> 20), total = static_cast<double>(dx.total >> 20);
+			rows.push_back({"VRAM", Fmt("%.1f / %.0f GB", used / 1024.0, total / 1024.0), UseColor(used, total)});
+		}
+	}
+	{
+		FILETIME fi, fk, fu;
+		if (GetSystemTimes(&fi, &fk, &fu)) {
+			const auto     q    = [](FILETIME f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+			const uint64_t idle = q(fi), total = q(fk) + q(fu);
+			const double   busy = st.total0 != 0 && total > st.total0 ? 100.0 * (1.0 - static_cast<double>(idle - st.idle0) / static_cast<double>(total - st.total0)) : 0.0;
+			st.idle0 = idle, st.total0 = total;
+			rows.push_back({"CPU", Fmt("%3d %%", static_cast<int>(std::lround(std::clamp(busy, 0.0, 100.0)))), kOrange});
+		}
+		if (const int mhz = cpu.Mhz(); mhz > 0) rows.push_back({"CPU reloj", Fmt("%4d MHz", mhz), kOrange});
+		MEMORYSTATUSEX ms {};
+		ms.dwLength = sizeof(ms);
+		if (GlobalMemoryStatusEx(&ms)) {
+			const double gb    = 1024.0 * 1024.0 * 1024.0;
+			const double used  = static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / gb;
+			const double total = static_cast<double>(ms.ullTotalPhys) / gb;
+			rows.push_back({"RAM", Fmt("%.1f / %.0f GB", used, total), UseColor(used, total)});
+			const double climit = static_cast<double>(ms.ullTotalPageFile) / gb;
+			const double cused  = std::max(0.0, climit - static_cast<double>(ms.ullAvailPageFile) / gb);
+			if (climit > 0) rows.push_back({"Commit", Fmt("%.1f / %.0f GB", cused, climit), cused / climit > 0.90 ? kRed : UseColor(cused, climit)});
+		}
+	}
+#endif
+	(void)pc;
+	// The frames drawn since the last sample.
+	std::vector<double> frames;
+	{
+		std::scoped_lock lock(g_frames_mutex);
+		frames.swap(g_frame_ms);
+	}
+	const auto   now     = std::chrono::steady_clock::now();
+	const double elapsed = st.at == std::chrono::steady_clock::time_point {} ? 1.0 : std::chrono::duration<double>(now - st.at).count();
+	st.at                = now;
+	double mean = 0, max = 0, low1 = 0, real = 0;
+	if (!frames.empty()) {
+		double sum = 0;
+		for (double ms: frames) sum += ms, max = std::max(max, ms);
+		mean = sum / static_cast<double>(frames.size());
+		real = mean > 0 ? 1000.0 / mean : 0.0;
+		// 1 % low: the rate of the slowest 1 % of this second's frames (at least the slowest one).
+		std::vector<double> sorted = frames;
+		std::sort(sorted.begin(), sorted.end(), std::greater<>());
+		const size_t n = std::max<size_t>(1, sorted.size() / 100);
+		double       slow = 0;
+		for (size_t i = 0; i < n; i++) slow += sorted[i];
+		low1 = slow > 0 ? 1000.0 * static_cast<double>(n) / slow : 0.0;
+		st.ft.push_back(mean), st.ftm.push_back(max);
+		while (st.ft.size() > 60) st.ft.erase(st.ft.begin()), st.ftm.erase(st.ftm.begin());
+	}
+	if (mean > 0) {
+		rows.push_back({"Frame", Fmt("%.1f ms", mean), kOrange});
+		rows.push_back({"1 % bajo", Fmt("%.0f FPS", low1), low1 >= 0.8 * real ? kGreen : low1 >= 0.6 * real ? kGold : kRed});
+	}
+	// Escala / Resol. / Modelo: the launched upscaler and the game's own render size (its last PSSR request).
+	{
+		const char*    dot   = " \xC2\xB7 ";
+		const char*    arrow = "\xE2\x86\x92";
+		const uint64_t pssr  = PortHooks::g_pssr_count.load(std::memory_order_relaxed);
+		const bool     live  = pssr != st.pssr;
+		st.pssr              = pssr;
+		const uint32_t size  = PortHooks::g_pssr_size.load(std::memory_order_relaxed);
+		const int      in_w = static_cast<int>(size >> 16u), in_h = static_cast<int>(size & 0xffffu);
+		const int      out_w = g_out_w.load(), out_h = g_out_h.load();
+		const bool     pro   = s.pro_mode && s.upscaler != "nativo";
+		std::string    rk    = pro ? s.upscaler : std::string("nativo");
+		const char*    name  = LabelOf(kUpscalers, kUpscalerCount, rk);
+		const ImU32    col   = rk == "dlss" ? kGreen : rk == "fsr" || rk == "fsr4" ? kRed : rk == "xess" ? kBlue : kOrange;
+		std::string    mode;
+		if (pro && rk != "lineal") {
+			const char* q = LabelOf(kUpscaleQualities, kUpscaleQualityCount, s.upscale_quality);
+			if (q != nullptr) mode = q;
+		}
+		rows.push_back({"Escala", mode.empty() ? std::string(name != nullptr ? name : rk.c_str()) : std::string(name != nullptr ? name : rk.c_str()) + dot + mode, col});
+		if (pro && live && in_h > 0 && out_h > 0)
+			rows.push_back({"Resol.", Fmt("%dx%d %s %dx%d (x%.3g)", in_w, in_h, arrow, out_w, out_h, out_h / static_cast<double>(in_h)), col});
+		else if (out_h > 0)
+			rows.push_back({"Resol.", Fmt("%s %dx%d", arrow, out_w, out_h), col});
+		if (pro && rk == "dlss") {
+			const char* p = LabelOf(kDlssPresets, kDlssPresetCount, s.dlss_preset);
+			rows.push_back({"Modelo", p != nullptr ? p : s.dlss_preset, col});
+		}
+	}
+	// Frame generation: the launched technique and whether it runs now.
+	const bool  fsr_fg  = Libs::Graphics::Fsr3::FrameGen::Active();
+	const bool  dlss_fg = Libs::Graphics::Dlssg::Active();
+	const bool  fg_on   = (fsr_fg && Libs::Graphics::Fsr3::FrameGen::Enabled()) || dlss_fg;
+	const bool  fg_nv   = dlss_fg;
+	const ImU32 fg_col  = fg_nv ? kGreen : kRed;
+	const uint64_t presents = Libs::Graphics::Fsr3::FrameGen::Presents();
+	double shown = real;
+	int    mult  = 0;
+	if (fg_on && real > 0) {
+		if (fsr_fg && !dlss_fg && st.presents != 0 && presents > st.presents) shown = static_cast<double>(presents - st.presents) / elapsed;
+		else shown = real * std::max(2, s.framegen_mult);
+		mult = static_cast<int>(std::lround(shown / real));
+	}
+	st.presents = presents;
+	if (fsr_fg || dlss_fg || s.framegen != "no") {
+		const char* label = LabelOf(kFrameGenTechs, kFrameGenTechCount, s.framegen);
+		if (fg_on) {
+			rows.push_back({"FG", std::string(label != nullptr ? label : s.framegen.c_str()), fg_col});
+			if (mult > 1) rows.push_back({"FG ahora", Fmt("x%d", mult), fg_col});
+		} else rows.push_back({"FG", T_("Apagada (menú F1)"), kKhaki});
+	}
+	{
+		const char* gm = LabelOf(kGraphicsModes, kGraphicsModeCount, s.graphics_mode);
+		rows.push_back({"", gm != nullptr ? std::string(gm) : std::string(T_("Personalizado")), kKhaki});
+	}
+	std::scoped_lock lock(g_pmutex);
+	g_rows      = std::move(rows);
+	g_fps_text  = shown > 0 ? (fg_on && real > 0 ? Fmt(T_("FPS %.0f  (real %.0f)"), shown, real) : Fmt("FPS %.0f", shown)) : std::string();
+	g_fps_color = fg_on ? (fg_nv ? kGreen : kRed) : kWhite;
+	g_ft = st.ft, g_ft_max = st.ftm;
+}
+
+void Start(const Settings& s, const PcInfo& pc) {
+	if (g_started.exchange(true)) return;
+	std::thread([s, pc] {
+		SamplerState st;
+#if defined(_WIN32)
+		Nvml    nv;
+		Dxgi    dx;
+		CpuPerf cpu;
+		nv.Init();
+		if (!nv.ok) dx.Init();
+		cpu.Init();
+#endif
+		for (;;) {
+			if (g_shown.load(std::memory_order_relaxed)) {
+				Sample(st, s, pc
+#if defined(_WIN32)
+				       , nv, dx, cpu
+#endif
+				);
+			} else st.at = {}, st.presents = 0;
+			std::this_thread::sleep_for(std::chrono::seconds(1));
+		}
+	}).detach();
+}
+
+bool Shown() {
+	return g_shown.load(std::memory_order_relaxed);
+}
+
+void Toggle(const Settings& s, const PcInfo& pc) {
+	const bool on = !g_shown.load();
+	if (on) {
+		std::scoped_lock lock(g_frames_mutex);
+		g_frame_ms.clear();
+		g_last_draw = {};
+	}
+	g_shown = on;
+	if (on) Start(s, pc);
+}
+
+// Present thread, every overlay draw (one per game flip presented while the panel is shown): its interval.
+void CountFrame(float width, float height) {
+	g_out_w.store(static_cast<int>(width), std::memory_order_relaxed);
+	g_out_h.store(static_cast<int>(height), std::memory_order_relaxed);
+	const auto       now = std::chrono::steady_clock::now();
+	std::scoped_lock lock(g_frames_mutex);
+	if (g_last_draw != std::chrono::steady_clock::time_point {}) {
+		const double ms = std::chrono::duration<double, std::milli>(now - g_last_draw).count();
+		if (ms < 2000.0 && g_frame_ms.size() < 4096) g_frame_ms.push_back(ms); // a pause (menu, loading) is no frame
+	}
+	g_last_draw = now;
+}
+
+// Top-centre, 10 px x S from the top.
+void Draw(float width, float height) {
+	if (!g_shown.load(std::memory_order_relaxed)) return;
+	CountFrame(width, height);
+	if (!g_font_tried) {
+		g_font_tried         = true;
+		const char* names[]  = {"consolab.ttf", "consola.ttf"};
+		const std::string fp = WindowsFont(names, std::size(names));
+		if (!fp.empty()) g_font = ImGui::GetIO().Fonts->AddFontFromFileTTF(fp.c_str(), 15.0f);
+	}
+	const float S = std::clamp(height / 1080.0f, 1.0f, 2.5f);
+	ImFont*     f = g_font != nullptr ? g_font : ImGui::GetFont();
+	std::vector<MRow>   rows;
+	std::string         fps;
+	ImU32               fps_col;
+	std::vector<double> ft, ftm;
+	{
+		std::scoped_lock lock(g_pmutex);
+		rows = g_rows, fps = g_fps_text, fps_col = g_fps_color, ft = g_ft, ftm = g_ft_max;
+	}
+	if (rows.empty()) rows.push_back({"", T_("Cargando..."), kOrange});
+	const float row_px = std::round(15 * S), title_px = std::round(16 * S), fps_px = std::round(34 * S), small_px = std::round(10 * S);
+	const float pad = std::round(8 * S), row_h = std::ceil(row_px * 1.12f), title_h = std::ceil(title_px * 1.4f), fps_h = fps.empty() ? 0.0f : std::ceil(fps_px * 1.1f);
+	float       name_w = std::round(90 * S), val_w = std::round(230 * S), wide_w = 0;
+	for (const auto& r: rows) {
+		const float w = f->CalcTextSizeA(row_px, FLT_MAX, 0, r.value.c_str()).x;
+		if (!r.name.empty()) {
+			name_w = std::max(name_w, f->CalcTextSizeA(row_px, FLT_MAX, 0, T_(r.name.c_str())).x + std::round(10 * S));
+			val_w  = std::max(val_w, w);
+		} else wide_w = std::max(wide_w, w);
+	}
+	const float W       = std::min(std::max(name_w + val_w, wide_w) + 2 * pad, width * 0.4f);
+	const float graph_h = std::round(90 * S);
+	const float x0 = std::floor((width - W) * 0.5f), y0 = std::round(10 * S);
+	auto*       dl    = ImGui::GetForegroundDrawList();
+	const char* title = "MARVEL'S WOLVERINE";
+	const float tw    = f->CalcTextSizeA(title_px, FLT_MAX, 0, title).x;
+	dl->AddText(f, title_px, {std::floor(x0 + (W - tw) * 0.5f), y0 + pad}, kWhite, title);
+	float        y = y0 + pad + title_h;
+	const ImVec4 clip {x0, y0, x0 + W, y0 + 4000};
+	for (const auto& r: rows) {
+		if (!r.name.empty()) {
+			dl->AddText(f, row_px, {x0 + pad, y}, kName, T_(r.name.c_str()), nullptr, 0, &clip);
+			dl->AddText(f, row_px, {x0 + pad + name_w, y}, r.color, r.value.c_str(), nullptr, 0, &clip);
+		} else dl->AddText(f, row_px, {x0 + pad, y}, r.color, r.value.c_str(), nullptr, 0, &clip);
+		y += row_h;
+	}
+	if (!fps.empty()) {
+		dl->AddText(f, fps_px, {x0 + pad, y}, fps_col, fps.c_str());
+		y += fps_h;
+	}
+	y += pad;
+	// The frametime graph: 40 ms at the top, 8.3 / 16.7 / 33.3 lines, the peaks (orange) and the mean (green).
+	const float gy = y, gw = W, top = 40.0f;
+	for (float ms: {8.3f, 16.7f, 33.3f}) {
+		const float ly = gy + graph_h - ms / top * graph_h;
+		dl->AddLine({x0, ly}, {x0 + gw, ly}, IM_COL32(60, 60, 60, 255));
+	}
+	dl->AddText(f, small_px, {x0, gy}, IM_COL32(128, 128, 128, 255), T_("frametime (ms)  40   verde media, naranja picos"));
+	dl->AddText(f, small_px, {x0, gy + graph_h - 16.7f / top * graph_h - small_px}, IM_COL32(128, 128, 128, 255), "16.7");
+	const auto line = [&](const std::vector<double>& list, ImU32 col) {
+		if (list.size() < 2) return;
+		const float step = gw / 59.0f, xs = x0 + gw - static_cast<float>(list.size() - 1) * step;
+		for (size_t i = 1; i < list.size(); i++) {
+			const float y1 = gy + graph_h - std::min(static_cast<float>(list[i - 1]), top) / top * graph_h;
+			const float y2 = gy + graph_h - std::min(static_cast<float>(list[i]), top) / top * graph_h;
+			dl->AddLine({xs + static_cast<float>(i - 1) * step, y1}, {xs + static_cast<float>(i) * step, y2}, col, 2.0f * S);
+		}
+	};
+	line(ftm, IM_COL32(255, 150, 40, 255));
+	line(ft, IM_COL32(0, 255, 0, 255));
+}
+} // namespace MetricsPanel
+
 // Rows of the in-game menu: the shared options + the menu's own actions (last tab "Juego").
 std::vector<Tab> InGameTabs() {
 	std::vector<Tab> tabs = BuildTabs(g_settings, g_rt.pc, true);
 	Tab              game {T("Juego"), {}};
 	if (Libs::Graphics::Fsr3::FrameGen::Active()) {
 		Row fg;
-		fg.label  = T("Frame generation ahora (F8)");
+		fg.label  = T("Frame generation ahora");
 		fg.tip    = T("Enciende o apaga la frame generation al momento.");
 		fg.action = [] { Libs::Graphics::Fsr3::FrameGen::Toggle(); };
 		game.rows.push_back(fg);
 	}
+	Row metrics;
+	metrics.label  = T("Métricas (F8)");
+	metrics.tip    = T("Muestra u oculta el panel de métricas: FPS, frametime, CPU, GPU, RAM, VRAM y resolución.");
+	metrics.action = [] { MetricsPanel::Toggle(g_launched, g_rt.pc); };
+	game.rows.push_back(metrics);
 	Row back;
 	back.label  = T("Volver al juego");
 	back.action = [] { SetOpen(false); };
@@ -1594,6 +2033,13 @@ bool OnEvent(const SDL_Event& e) {
 		if (!e.key.repeat) SetOpen(!g_open.load());
 		return true;
 	}
+	// F8: the metrics panel (Frank's F8, frame generation on / off, is in this menu's "Juego" tab instead).
+	if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F8) {
+		if (!e.key.repeat) MetricsPanel::Toggle(g_launched, g_rt.pc);
+		Touch();
+		return true;
+	}
+	if (e.type == SDL_EVENT_KEY_UP && e.key.key == SDLK_F8) return true;
 	if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
 		const bool down = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
 		if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK) g_l3 = down;
@@ -1654,15 +2100,20 @@ bool Closing(uint64_t now) {
 	return !g_open.load(std::memory_order_relaxed) && now < g_close_ms.load(std::memory_order_relaxed) + kCloseMs;
 }
 
-bool Visible() {
+bool MenuVisible() {
 	return g_open.load(std::memory_order_relaxed) || Closing(SDL_GetTicks());
+}
+
+// The menu, or the metrics panel alone (the overlay then draws over every game frame; it does not re-present).
+bool Visible() {
+	return MenuVisible() || MetricsPanel::Shown();
 }
 
 // While open (or closing) the picture moves every frame (sparks, slides): a new revision per ~16 ms makes the overlay
 // redraw even when the game itself is not presenting. Closed: the plain counter (nothing changes).
 uint64_t Revision() {
 	const uint64_t r = g_revision.load(std::memory_order_relaxed);
-	if (!Visible()) return r;
+	if (!MenuVisible()) return r; // the metrics panel alone: redrawn with the game's own frames, no extra presents
 	return r + (SDL_GetTicks() / 16u) * 2u + 1u;
 }
 
@@ -1676,6 +2127,7 @@ float F1Anim(const std::string& key, float target, float speed, float dt) {
 
 void Draw(float width, float height, bool precompile_panel) {
 	if (precompile_panel) Precompile::DrawPanel(width, height);
+	MetricsPanel::Draw(width, height);
 	const uint64_t now  = SDL_GetTicks();
 	const bool     open = g_open.load();
 	if (!open && !Closing(now)) return; // closed: nothing at all
@@ -1880,7 +2332,7 @@ void Draw(float width, float height, bool precompile_panel) {
 	         pw - U(72));
 }
 
-const PortHooks::Hooks kHooks {OnEvent, Visible, Revision, Draw, true};
+const PortHooks::Hooks kHooks {OnEvent, Visible, Revision, Draw, true, true};
 
 } // namespace
 
@@ -1889,6 +2341,7 @@ void InstallInGameMenu(const Runtime& runtime, const Settings& launched) {
 		std::scoped_lock lock(g_mutex);
 		g_rt       = runtime;
 		g_settings = launched;
+		g_launched = launched;
 	}
 	PortHooks::g_hooks = &kHooks;
 }

@@ -38,7 +38,7 @@ const Upscaler kUpscalers[] = {
 const int kUpscalerCount = static_cast<int>(sizeof(kUpscalers) / sizeof(kUpscalers[0]));
 
 // Frame generation -> KYTY_FRAMEGEN_BACKEND=<backend>, KYTY_FRAMEGEN=<multiplier - 1> (generated frames per real one).
-// The FSR one also sets Frank v0.5.1's own switch (KYTY_FSR3_FG=1: on at start; F8 toggles it in game). "No": KYTY_FSR3_FG=0.
+// The FSR one also sets Frank v0.5.1's own switch (KYTY_FSR3_FG=1: on at start; toggled in game from the F1 menu, "Juego" tab; F8 is the metrics panel). "No": KYTY_FSR3_FG=0.
 const FrameGenTech kFrameGenTechs[] = {
     {"no", "Desactivada", nullptr, 0, false},
     {"dlss", "NVIDIA DLSS Frame Generation", "dlssg", 6, true},
