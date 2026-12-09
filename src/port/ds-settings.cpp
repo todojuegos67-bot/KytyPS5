@@ -1355,10 +1355,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (Rendimiento 1440p -> 4K) sea cual sea la pantalla; la pantalla (screen_h) es la resolucion elegida y el presentador
 	// escala ese 4K a ella (downsampling en 1440p). Sin modo: como antes, el frame del juego a la salida elegida.
 	const int screen_h  = OutputHeight(s, pc);
-	// (modo-grafico objetivo, 09/12, log 223126) La altura del modo es el OBJETIVO: la salida del reescalador y el frame del
-	// juego (su capa de interfaz y la imagen final siguen a 3840x2160: el juego compone el frame en ellas). La 3D =
-	// objetivo / ratio de la calidad del reescalador (DLSS Calidad 2160 -> 1440, Rendimiento 1440 -> 720...); nativo/DLAA = objetivo.
-	const int res_out_h = demons && s.render3d > 0 ? std::min(2160, s.render3d) : screen_h;
+	// (modo-grafico final, 09/12) La salida del reescalador es la pantalla elegida (4K por DSR); 3D = modo / ratio.
+	const int res_out_h = screen_h;
 	if (upscaler == "dlss" && pc.nvidia && ratio > 0) {
 		const double asked = ratio;
 		ratio              = LauncherRatio(upscaler, ratio, res_out_h, true);
@@ -1372,14 +1370,24 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	bool      fixed_limited = false;
 	const int fixed_3d      = Fixed3DAt(s, res_out_h, &fixed_limited);
 	if (fixed_3d > 0) {
+		// (modo-grafico final, 09/12) 3D = altura del modo / ratio de la calidad (DLAA/nativo: la del modo); la salida es la
+		// pantalla elegida. DLSS: la altura valida mas cercana (LauncherRatio), logueado si cambia.
+		if (!upscaler.empty() && ratio > 0) {
+			const double want3d = std::max(360.0, fixed_3d / std::max(1.0, res->value));
+			const double asked  = std::round(res_out_h / want3d * 10000.0) / 10000.0;
+			ratio               = LauncherRatio(upscaler, std::max(1.0, asked), res_out_h, pc.nvidia);
+			if (ratio != std::max(1.0, asked))
+				std::printf("[modo-ps5] lanzador: 3D %.0f fuera del rango de %s a salida %d -> la mas cercana que admite: %ld\n", want3d, upscaler.c_str(), res_out_h,
+				            std::lround(res_out_h / ratio));
+		}
 		const int r3 = upscaler.empty() || ratio <= 0 ? fixed_3d : static_cast<int>(std::lround(res_out_h / ratio));
 		plan.notes.emplace_back("modo grafico " + s.ps5_mode + ": 3D fija " + std::to_string(s.render3d) +
 		                        (fixed_limited ? " limitada a la salida " + std::to_string(fixed_3d) : std::string()) + " de " +
 		                        std::to_string(res_out_h) + (upscaler.empty() ? ", TAA del juego" : ", reescalador " + upscaler));
-		std::printf("[modo-ps5] lanzador: modo %s objetivo %d, calidad %s ratio %.4g -> 3D %d (pantalla %d, resolucion=%s%s)\n", s.ps5_mode.c_str(),
-		            res_out_h, res->id, ratio, r3, screen_h, s.fullscreen ? s.resolution.c_str() : "ventana", fixed_limited ? ", objetivo por encima de 4K: 2160" : "");
+		std::printf("[modo-ps5] lanzador: modo %s (%dp), salida %d, calidad %s ratio %.4g -> 3D %d (pantalla %d, resolucion=%s%s)\n", s.ps5_mode.c_str(),
+		            fixed_3d, res_out_h, res->id, ratio, r3, screen_h, s.fullscreen ? s.resolution.c_str() : "ventana", fixed_limited ? ", modo por encima de la salida: la salida" : "");
 		const auto w16 = [](int h) { return static_cast<int>(std::lround(h * 16.0 / 9.0 / 2.0)) * 2; };
-		std::printf("[modo-ps5] 3D %dx%d -> reescalador %s -> %dx%d (frame del juego) -> pantalla %dx%d\n", w16(r3), r3,
+		std::printf("[modo-ps5] 3D %dx%d -> reescalador %s -> %dx%d (salida) -> pantalla %dx%d\n", w16(r3), r3,
 		            upscaler.empty() ? "TAA del juego" : (upscaler + (r3 >= res_out_h ? " (DLAA/AA nativo)" : "")).c_str(), w16(res_out_h), res_out_h,
 		            w16(screen_h), screen_h);
 		std::fflush(stdout);
@@ -2398,10 +2406,11 @@ int Fixed3DAt(const Settings& s, int out_h, bool* limited) {
 	if (s.render3d <= 0) return 0;
 	// (modo-grafico 4k, 09/12) Sin recortar a la salida de pantalla: con modo grafico el frame del juego tras su
 	// reescalador es siempre 3840x2160 (ModeGameOutputHeight), asi que la 3D del modo (720-2160) nunca pasa de el.
-	(void)out_h;
-	if (s.render3d > 2160) {
+	// (modo-grafico techo) El modo es el techo de la 3D; nunca por encima de la salida (ni de 2160).
+	const int cap = std::min(2160, out_h > 0 ? out_h : 2160);
+	if (s.render3d > cap) {
 		if (limited != nullptr) *limited = true;
-		return 2160;
+		return cap;
 	}
 	return s.render3d;
 }

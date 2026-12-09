@@ -554,11 +554,9 @@ std::string              g_screen_pending; // (the resolution saved for the next
 const Choice kSrQuality[] = {{"1.0", "Nativa (AA)"}, {"1.3", "Ultra calidad"}, {"1.5", "Calidad"}, {"1.72", "Equilibrado"},
                              {"2.0", "Rendimiento"}, {"3.0", "Ultra rendimiento"}};
 uint32_t SrDisplayHeight();
-// (modo-grafico objetivo, 09/12, log 223126) With a graphics mode its height is the TARGET (the upscaler's output): the 3D
-// = target / the chosen quality's ratio (DLSS Calidad 2160 -> 1440, Rendimiento -> 1080, Ultra rendimiento -> 720,
-// DLAA / nativo -> 2160; PS5 Rendimiento 1440 + Calidad -> 960). Expressed at the output in use (SrDisplayHeight): when
-// the output could not follow the target live, the 3D is still target / ratio and the upscaler takes it to the output.
-// DLSS: the nearest height NGX takes at that output (LauncherRenderHeight). No mode: `fallback`.
+// (modo-grafico final, 09/12) With a graphics mode: 3D = the mode's height / the chosen quality's ratio (DLAA / native:
+// the mode's), the upscaler always from it to the output (the chosen screen, 4K by DSR). DLSS: the nearest height
+// NGX takes at that output (LauncherRenderHeight). No mode: `fallback`.
 uint32_t ModeRender3D(const std::string& up, double ratio, uint32_t fallback);
 uint32_t SrDisplayHeight() {
 	// (pantalla-vivo) the game's frame after its upscaler when the launcher set it (and as the menu changed it live)
@@ -583,8 +581,11 @@ uint32_t ModeRender3D(const std::string& up, double ratio, uint32_t fallback) {
 	const int target = std::min(2160, g_edit.render3d);
 	const int out    = static_cast<int>(SrDisplayHeight());
 	const double r   = up.empty() || up == "nativo" || ratio < 1.0 ? 1.0 : ratio;
-	int h = static_cast<int>(std::lround(target / r / 2.0)) * 2;
+	// (modo-grafico final) 3D = modo / ratio; DLSS: la altura valida mas cercana a esta salida (logueado si cambia)
+	const int want = static_cast<int>(std::lround(target / r / 2.0)) * 2;
+	int       h    = want;
 	if (up == "dlss" && out > 0 && h > 0) h = LauncherRenderHeight("dlss", static_cast<double>(out) / h, out, true);
+	if (h != want) std::printf("[modo-ps5] 3D %d fuera del rango de DLSS a salida %d -> %d\n", want, out, h);
 	return static_cast<uint32_t>(std::max(360, std::min(out > 0 ? out : 2160, h)));
 }
 // DLSS (Streamline) and a live 3D size: log 20261130-010116-240 (856x480 in no DLSS mode's range, 29-83 ms frames).
@@ -1825,7 +1826,7 @@ void NativeTick() {
 				uint32_t       w = 0, hh = 0;
 				// (reescalado-vivo 6) The launcher's 3D for that ratio (ds-settings.cpp LauncherRenderHeight), not NGX's table.
 				hh = static_cast<uint32_t>(LauncherRenderHeight("dlss", std::max(1.0, ratio), static_cast<int>(SrDisplayHeight()), true));
-				hh = ModeRender3D("dlss", ratio, hh); // (modo-grafico objetivo) objetivo del modo / ratio
+				hh = ModeRender3D("dlss", ratio, hh); // (modo-grafico final) modo / ratio
 				std::printf("[reescalado-vivo] DLSS como el lanzador: ratio %.2f, salida %u -> 3D %u\n", std::max(1.0, ratio), SrDisplayHeight(), hh);
 				// (pantalla 1) NGX's width for that height (856x480 was outside ultra performance's range: no DLSS).
 				if (uint32_t dw = 0, dh = 0; Libs::Graphics::FrameGen::DlssLiveRenderSize(std::max(1.0, ratio), &dw, &dh, Loader::DemonsSoulsRenderSize::GameOutputWidth(),
@@ -1843,7 +1844,7 @@ void NativeTick() {
 					if (g_edit.res == kResModes[i].id && kResModes[i].upscaler[0] != '\0') r2 = kResModes[i].value;
 				const uint32_t hh0 = kind == 0 ? SrDisplayHeight()
 				                               : static_cast<uint32_t>(LauncherRenderHeight(want, std::max(1.0, r2), static_cast<int>(SrDisplayHeight()), g_rt.pc.nvidia));
-				const uint32_t hh  = ModeRender3D(kind == 0 ? std::string() : want, kind == 0 ? 1.0 : r2, hh0); // (modo-grafico objetivo)
+				const uint32_t hh  = ModeRender3D(kind == 0 ? std::string() : want, kind == 0 ? 1.0 : r2, hh0); // (modo-grafico final)
 				if (hh != 0 && hh != Loader::DemonsSoulsRenderSize::RenderHeightNow() && Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, 0)) {
 					size_note = hh;
 					g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
@@ -1880,13 +1881,7 @@ void NativeTick() {
 					// reescalador sube a 3840x2160 (como el lanzador) si el arranque lo permite (SetOutputSizeLive llega hasta
 					// la altura del arranque); si no, en el proximo inicio (el lanzador ya lo pone a 2160 con modo).
 					namespace RS = Loader::DemonsSoulsRenderSize;
-					const char* why_out = nullptr;
-					const uint32_t target = static_cast<uint32_t>(std::min(2160, std::max(0, g_edit.render3d)));
-					if (target != 0 && RS::GameOutputHeight() != 0 && RS::GameOutputHeight() != target) {
-						why_out = RS::SetOutputSizeLive(target);
-						std::printf("[modo-ps5] salida del reescalador %u -> objetivo %u: %s\n", RS::GameOutputHeight(), target,
-						            why_out == nullptr ? "aplicado" : (std::string("NO (") + why_out + "): la 3D se ajusta igual; el objetivo exacto en el proximo inicio").c_str());
-					}
+					const char* why_out = ""; // (modo-grafico final) la salida es la pantalla elegida: no cambia
 					bool           lim = false;
 					const uint32_t out = SrDisplayHeight();
 					const int      f   = Fixed3DAt(g_edit, static_cast<int>(out), &lim);
@@ -1907,7 +1902,7 @@ void NativeTick() {
 					if (hh != 0) {
 						const auto sh = static_cast<int>(RS::g_swapchain_height.load());
 						const std::string fam = ResFamily(g_edit.res);
-						std::printf("[modo-ps5] 3D %ux%u -> reescalador %s -> %ux%u (frame del juego) -> pantalla %dx%d\n",
+						std::printf("[modo-ps5] 3D %ux%u -> reescalador %s -> %ux%u (salida) -> pantalla %dx%d\n",
 						            static_cast<uint32_t>(std::lround(hh * 16.0 / 9.0 / 2.0)) * 2u, hh,
 						            fam == "nativo" ? "TAA del juego" : (fam + (hh >= out ? " (DLAA/AA nativo)" : "")).c_str(),
 						            static_cast<uint32_t>(std::lround(out * 16.0 / 9.0 / 2.0)) * 2u, out,
@@ -1979,8 +1974,8 @@ void NativeTick() {
 			uint32_t          w = 0, hh = static_cast<uint32_t>(LauncherRenderHeight(up, ratio, static_cast<int>(SrDisplayHeight()), g_rt.pc.nvidia));
 			// (modo-grafico 3d) Con un modo puesto la calidad del reescalador no cambia la 3D: manda la del modo.
 			if (g_edit.render3d > 0) {
-				hh = ModeRender3D(up, ratio, hh); // (modo-grafico objetivo) objetivo del modo / ratio de esta calidad
-				std::printf("[modo-ps5] SRCALIDAD con modo %s: objetivo %d / ratio %.4g -> 3D %u\n", g_edit.ps5_mode.c_str(), g_edit.render3d, ratio, hh);
+				hh = ModeRender3D(up, ratio, hh); // (modo-grafico final) modo / ratio
+				std::printf("[modo-ps5] SRCALIDAD con modo %s: %d / ratio %.4g -> 3D %u\n", g_edit.ps5_mode.c_str(), g_edit.render3d, ratio, hh);
 			}
 			std::printf("[reescalado-vivo] SRCALIDAD %s como el lanzador (%s): salida %u -> 3D %u\n", r.choices[v].id, up.c_str(), SrDisplayHeight(), hh);
 			// (pantalla 1, log 20261130-060315-726) Ultra rendimiento with DLSS: 3D 480 of 1440, the game's aspect gave
