@@ -1505,7 +1505,95 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 	return n;
 }
 
+// ---- PREPASO de profundidad (LECTURA, KYTY_ESCENA_PURA=1) ----
+// GHIDRA 0xa0a370 / 0xa0a630 "DepthPrePass" (0x999220(.., 3, "DepthPrePass"); llamados desde 0xa090e0 como "RenderDepth",
+// antes de "RenderGBuffer" 0xa05430): 0x912080(ctx, params[7]+0xc08: 10 qwords), rasterizado como el G-buffer,
+// 0x911ab0(ctx, *(0x2f0a5f8)+0x218, 0xff); rc[0x27] = 1 -> 0xab57d0(.., 0, -1) y (.., 1, -1); VirtualGeo 0xa57af0;
+// rc[0x27] = 1 -> lista 2; rc[0x27] = 9 -> lista 3; VirtualGeo; rc[0x27] = 0xb -> lista 4. Es el pase que pone la
+// profundidad contra la que la lista 5 compara con ZFUNC EQUAL: para 0 pixeles distintos su VS (mat+0x78+pase*0x38) tiene
+// que dar la MISMA posicion que el VS de la lista 5 (mat+0x78+2*0x38). Aqui se cuenta, por lista, que VS de prepaso va con
+// que VS de G-buffer del mismo material, y se vuelca el codigo de esos VS (para traducirlos con tools/rn/escena).
+struct PreK {
+	std::atomic<uint64_t> k {0}, pre {0}, gb {0}, n {0};
+	std::atomic<uint32_t> lista {0};
+};
+PreK                  g_pre[64];
+std::atomic<uint64_t> g_pre_pases[5] {}, g_pre_ent[5] {}, g_pre_fuera {0};
+std::mutex            g_pre_mx;
+char                  g_pre_dest[2048] {};
+
+void PrepasoNota(uint32_t lista, uint64_t pre, uint64_t gb) {
+	const uint64_t k = (pre ^ ((gb << 23u) | (gb >> 41u)) ^ (uint64_t {lista} << 59u)) | 1u;
+	for (PreK& p: g_pre) {
+		uint64_t cur = p.k.load(std::memory_order_relaxed);
+		if (cur == 0 && p.k.compare_exchange_strong(cur, k)) p.pre.store(pre), p.gb.store(gb), p.lista.store(lista), cur = k;
+		if (cur == k) {
+			p.n.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+	g_pre_fuera.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PrepasoLeer(uint64_t cont, const int64_t* rc, int32_t lista, int32_t pase) {
+	const uint64_t np = g_pre_pases[lista].fetch_add(1, std::memory_order_relaxed) + 1;
+	uint64_t       be[2] {};
+	if (!Lee(be, cont + 0x178 + static_cast<uint64_t>(lista) * 0x28) || be[1] <= be[0] || (be[1] - be[0]) % 0x20 != 0 ||
+	    be[1] - be[0] > (1ull << 22u))
+		return;
+	g_pre_ent[lista].fetch_add((be[1] - be[0]) / 0x20, std::memory_order_relaxed);
+	for (uint64_t e = be[0]; e < be[1]; e += 0x20) {
+		uint64_t item = 0, obj = 0, mat = 0, rp = 0, rg = 0;
+		if (!Lee(item, e + 8) || !Lee(obj, item) || !Lee(mat, obj + 0x20)) continue;
+		const uint64_t base = mat + 0x78;
+		if (!Lee(rp, base + static_cast<uint64_t>(static_cast<uint32_t>(pase)) * 0x38) || !Lee(rg, base + 2 * 0x38)) continue;
+		uint64_t hp = 0, hg = 0, cp = 0, cg = 0;
+		uint32_t dp = 0, dg = 0;
+		if (!Programa(rp, hp, dp, cp) || !Programa(rg, hg, dg, cg)) continue;
+		if (hp != 0) NotaProg(g_vs, hp, dp, cp);
+		PrepasoNota(static_cast<uint32_t>(lista), hp, hg);
+	}
+	if (lista == 0 && (np == 1 || np % 600 == 0)) {
+		std::lock_guard lk(g_pre_mx);
+		uint64_t        t[10] {}, glob = 0;
+		uint32_t        ds[8] {};
+		size_t          at = 0;
+		if (LeeN(t, static_cast<uint64_t>(rc[7]) + 0xc08, sizeof(t)))
+			for (uint32_t i = 0; i < 10; ++i)
+				at += static_cast<size_t>(std::snprintf(g_pre_dest + at, sizeof(g_pre_dest) - at, " %llx", static_cast<unsigned long long>(t[i])));
+		if (Lee(glob, kEb + kGlob) && LeeN(ds, glob + 0x218, sizeof(ds)) && at < sizeof(g_pre_dest))
+			std::snprintf(g_pre_dest + at, sizeof(g_pre_dest) - at, " | estado prof (*(0x2f0a5f8)+0x218, ref 0xff): %08x %08x %08x %08x %08x %08x %08x %08x",
+			              ds[0], ds[1], ds[2], ds[3], ds[4], ds[5], ds[6], ds[7]);
+	}
+}
+
+void PrepasoInforme() {
+	struct P { uint64_t pre, gb, n; uint32_t l; };
+	P        v[64];
+	uint32_t n = 0;
+	for (const PreK& p: g_pre)
+		if (p.k.load() != 0) v[n++] = {p.pre.load(), p.gb.load(), p.n.load(), p.lista.load()};
+	std::sort(v, v + n, [](const P& a, const P& b) { return a.n > b.n; });
+	char   s[3072];
+	size_t at = 0;
+	for (uint32_t i = 0; i < n && at < sizeof(s) - 80; ++i)
+		at += static_cast<size_t>(std::snprintf(s + at, sizeof(s) - at, " L%u %016llx->%016llx=%llu", v[i].l, static_cast<unsigned long long>(v[i].pre),
+		                                        static_cast<unsigned long long>(v[i].gb), static_cast<unsigned long long>(v[i].n)));
+	const auto L = [](uint32_t l) { return g_pre_pases[l].load() == 0 ? 0.0 : static_cast<double>(g_pre_ent[l].load()) / static_cast<double>(g_pre_pases[l].load()); };
+	std::lock_guard lk(g_pre_mx);
+	std::printf("[escena-pura] PREPASO (DepthPrePass 0xa0a370) draws por pase L0 %.1f L1 %.1f L2 %.1f L3 %.1f L4 %.1f | VS prepaso -> VS G-buffer "
+	            "(mismo material):%s | fuera %llu | destinos params[7]+0xc08:%s\n",
+	            L(0), L(1), L(2), L(3), L(4), at == 0 ? " ninguno" : s, static_cast<unsigned long long>(g_pre_fuera.load()),
+	            g_pre_dest[0] != 0 ? g_pre_dest : " sin leer");
+	std::fflush(stdout);
+}
+
 KYTY_SYSV_ABI uint64_t GanchoLista(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, int32_t cascada) {
+	if (rc != nullptr && cascada == -1 && g_modo == 1 && lista >= 0 && lista <= 4) {
+		const int32_t pp = static_cast<int32_t>(rc[0x27]);
+		if (pp == 1 || pp == 9 || pp == 0xb) PrepasoLeer(cont, rc, lista, pp);
+		return g_original(renderer, cont, rc, lista, cascada);
+	}
 	if (rc == nullptr || cascada != -1 || (lista != 5 && lista != 6)) return g_original(renderer, cont, rc, lista, cascada);
 	const int32_t pase = static_cast<int32_t>(rc[0x27]);
 	if ((lista == 6 && pase != 3) || (lista == 5 && pase != 2)) return g_original(renderer, cont, rc, lista, cascada);
@@ -1525,7 +1613,7 @@ KYTY_SYSV_ABI uint64_t GanchoLista(uint64_t renderer, uint64_t cont, int64_t* rc
 	if (lista == 6 && (np == 1 || np % 600 == 0)) LeerDestinos(rc);
 	k.ns.fetch_add(AhoraNs() - t0, std::memory_order_relaxed);
 	const uint64_t r = g_original(renderer, cont, rc, lista, cascada);
-	if (lista == 5 && (np == 30 || np % 600 == 0)) Informe();
+	if (lista == 5 && (np == 30 || np % 600 == 0)) Informe(), PrepasoInforme();
 	return r;
 }
 
