@@ -117,6 +117,10 @@ static vec4 TexFake(int k, const uint* bits, int n) {
 		};                                                                                                               \
 		return vec2(one(h & 0xffffu), one(h >> 16u));                                                                    \
 	}                                                                                                                    \
+	inline void umulExtended(uint a, uint b, uint& hi, uint& lo) {                                                     \
+		const unsigned long long p = (unsigned long long)a * b;                                                              \
+		hi = uint(p >> 32), lo = uint(p);                                                                                    \
+	}                                                                                                                    \
 	inline uint bitfieldExtract(uint v, int o, int b) { return b == 32 ? (v >> o) : ((v >> o) & ((1u << b) - 1u)); }    \
 	inline int  bitfieldExtract(int v, int o, int b) { return b == 32 ? (v >> o) : int(uint(v << (32 - o - b))) >> (32 - b); } \
 	inline uint camu(int off) {                                                                                          \

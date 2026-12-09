@@ -3171,6 +3171,11 @@ static void RnSombrasRasVerify(const HW::Context& ctx, const uint32_t* packet, u
 		base.raw_modo = RnSombras::g_pre_base[c][6].load(std::memory_order_relaxed);
 		base.raw_ok   = 1;
 	}
+	if (RnSombras::HeredadoOn() && RnSombras::g_her_ok[c].load(std::memory_order_acquire) != 0) { // (sombras28: la del contexto)
+		for (uint32_t i = 0; i < 6; ++i) base.raw_pof[i] = RnSombras::g_her[c][i].load(std::memory_order_relaxed);
+		base.raw_modo = RnSombras::g_her[c][6].load(std::memory_order_relaxed);
+		base.raw_ok   = 1;
+	}
 	if (base.raw_ok == 0) return; // (aun sin base: arranque)
 	constexpr uint32_t kModo = 0x1807u;
 	uint32_t nat[7];

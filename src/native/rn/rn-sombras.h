@@ -179,6 +179,51 @@ inline std::atomic<uint64_t> g_px_mal_paq[4] {};
 // listas en que difiere de la base publicada; y la ultima base usada por cascada (para el diagnostico de CULPABLE).
 [[nodiscard]] inline bool PreDcbOn() { return RnPreDcb::On(); }
 inline std::atomic<uint64_t> g_pre_usadas[4] {}, g_pre_difiere[4][7] {};
+// (sombras28) El rasterizado HEREDADO de verdad: PA_SU_POLY_OFFSET_* (0..5) y PA_SU_SC_MODE_CNTL (6, bits 0/1/2/11/12) del
+// contexto del CP en el punto de inicio / tramo de la cascada (hilo de render, RnSombrasAntes), la ultima instancia. Es la
+// base de las listas siguientes (lo que la lista no pone en su ambito lo pone el contexto que trae la GPU: log
+// 20261209-035252-160, la DCB antes del ambito no los pone nunca -conocidos 0-).
+inline std::atomic<uint32_t> g_her[4][7] {};
+inline std::atomic<uint32_t> g_her_ok[4] {};
+inline std::atomic<uint64_t> g_her_usadas[4] {}, g_her_rech[4] {}, g_her_neutras[4] {}, g_her_reg_mal[4][7] {};
+// La base con que se grabo cada lista (por su punto: tramo o fin) y los registros que sus draws toman de ella (bit i: algun
+// draw no trae el registro i). El hilo de render la compara con el contexto real antes de ejecutarla: distinta -> esa
+// instancia la dibuja el emulador (sin fallo, sin bloqueo); igual -> la lista dibuja lo que dibujaria la GPU.
+struct BaseLista {
+	const uint32_t* paq = nullptr;
+	uint32_t        v[7] {};
+	uint32_t        usa = 0;
+	bool            primero = false; // (el primer punto de la instancia: su contexto es el heredado por todo el ambito)
+};
+inline std::mutex g_bl_mx;
+inline BaseLista  g_bl[4][64];
+inline uint32_t   g_bl_sig[4] {};
+inline void GuardarBase(uint32_t c, const uint32_t* paq, const uint32_t v[7], uint32_t usa, bool primero) {
+	if (c >= 4) return;
+	std::lock_guard lk(g_bl_mx);
+	BaseLista& b = g_bl[c][g_bl_sig[c]++ & 63u];
+	b.paq = paq, b.usa = usa, b.primero = primero;
+	for (uint32_t i = 0; i < 7; ++i) b.v[i] = v[i];
+}
+[[nodiscard]] inline bool TomarBase(uint32_t c, const uint32_t* paq, uint32_t v[7], uint32_t& usa, bool& primero) {
+	if (c >= 4) return false;
+	std::lock_guard lk(g_bl_mx);
+	for (auto& b: g_bl[c])
+		if (b.paq == paq) {
+			for (uint32_t i = 0; i < 7; ++i) v[i] = b.v[i];
+			usa     = b.usa;
+			primero = b.primero;
+			b.paq   = nullptr;
+			return true;
+		}
+	return false;
+}
+[[nodiscard]] inline uint32_t RasMascara(uint32_t i) { return i == 0 ? 0x1ffu : i == 6 ? 0x1807u : ~0u; }
+// KYTY_RN_SOMBRAS_HEREDADO (ENCENDIDO; =0 lo apaga)
+[[nodiscard]] inline bool HeredadoOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_HEREDADO"); return v == nullptr || v[0] != '0'; }();
+	return on;
+}
 inline std::atomic<uint32_t> g_pre_base[4][7] {}, g_pre_base_mask[4] {};
 // (sombras26) registros de rasterizado propios cuya palabra (DCB / bloque indirecto) cambio entre el paquete y el cierre
 inline std::atomic<uint64_t> g_ras_cerrar[4][2] {};

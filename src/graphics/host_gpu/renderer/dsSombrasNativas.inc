@@ -1981,6 +1981,8 @@ struct RnsState {
 	// (12-07h, KYTY_RN_SOMBRAS_CLEAR) clear HTILE hecho en nativo antes del tramo, pendiente de consumir en la cache
 	bool     clear_pend[4] {};
 	uint64_t t_ini[4] {}, t_sus[4] {}; // (12-07i: steady_clock en ns)
+	uint32_t her_ini[4][7] {};         // (sombras28) rasterizado del contexto en el punto de inicio de esta instancia
+	bool     her_ini_ok[4] {};
 	uint64_t clear_meta[4] {}, clears[4] {}, clear_fallos[4] {};
 	uint32_t ev_visto = 0;      // (sombras-ajustes) RnSombras::g_ev_epoca ya aplicada aqui
 	bool     tamano_dicho = false;
@@ -1997,6 +1999,7 @@ void RnsEvento() {
 	if (ep == R.ev_visto) return;
 	R.ev_visto = ep;
 	for (uint32_t c = 0; c < 4; ++c) {
+		R.her_ini_ok[c] = false; // (sombras28: el contexto se vuelve a tomar en el proximo punto)
 		R.img[c] = {}, R.addr[c] = 0, R.layer[c] = 0, R.begun[c] = false;
 		R.ok_run[c] = 0, R.mal_run[c] = 0, R.clear_pend[c] = false, R.t_ini[c] = 0, R.t_sus[c] = 0;
 		RnSombras::g_ok_seguidas[c].store(0, std::memory_order_relaxed);
@@ -2538,7 +2541,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 				            "(la palabra propia ya vale lo del emulador en %llu) | distintos propios fmt/clamp/escD/offD/escT/offT/modo %llu/%llu/%llu/%llu/%llu/%llu/%llu | "
 				            "heredados (base) %llu/%llu/%llu/%llu/%llu/%llu/%llu | POLY_OFFSET en paquetes de DB_ALPHA_TO_MASK (emulador, todas) %llu | "
 				            "BASE DE LA DCB (=PRE_DCB): listas %llu, distinta de la publicada fmt/clamp/escD/offD/escT/offT/modo %llu/%llu/%llu/%llu/%llu/%llu/%llu; "
-				            "todas: DCB leidas %llu (rotas %llu, %.1f us de media), conocidos %llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
+				            "todas: DCB leidas %llu (rotas %llu, %.1f us de media), conocidos %llu/%llu/%llu/%llu/%llu/%llu/%llu | HEREDADO DEL CONTEXTO (=HEREDADO): "
+				            "listas %llu, tramos dejados al emulador por base distinta %llu, controles sin comparar %llu, por registro %llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
 				            c, u(RnSombras::g_ras_cerrar[c][0]), u(RnSombras::g_ras_cerrar[c][1]), u(RnSombras::g_ras_vist[c]), u(RnSombras::g_ras_mal_pend[c]),
 				            u(RnSombras::g_ras_ahora_emu[c]), u(mp[0]), u(mp[1]), u(mp[2]), u(mp[3]), u(mp[4]), u(mp[5]), u(mp[6]), u(mb[0]), u(mb[1]), u(mb[2]),
 				            u(mb[3]), u(mb[4]), u(mb[5]), u(mb[6]), u(g_kyty_pof_tras_alpha), u(RnSombras::g_pre_usadas[c]),
@@ -2547,7 +2551,10 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 				            u(RnPreDcb::g_rotas),
 				            RnPreDcb::g_listas.load() != 0 ? static_cast<double>(RnPreDcb::g_ciclos.load()) / static_cast<double>(RnPreDcb::g_listas.load()) / 3000.0 : 0.0,
 				            u(RnPreDcb::g_conocidos[0]), u(RnPreDcb::g_conocidos[1]), u(RnPreDcb::g_conocidos[2]), u(RnPreDcb::g_conocidos[3]),
-				            u(RnPreDcb::g_conocidos[4]), u(RnPreDcb::g_conocidos[5]), u(RnPreDcb::g_conocidos[6]));
+				            u(RnPreDcb::g_conocidos[4]), u(RnPreDcb::g_conocidos[5]), u(RnPreDcb::g_conocidos[6]), u(RnSombras::g_her_usadas[c]),
+				            u(RnSombras::g_her_rech[c]), u(RnSombras::g_her_neutras[c]), u(RnSombras::g_her_reg_mal[c][0]), u(RnSombras::g_her_reg_mal[c][1]),
+				            u(RnSombras::g_her_reg_mal[c][2]), u(RnSombras::g_her_reg_mal[c][3]), u(RnSombras::g_her_reg_mal[c][4]), u(RnSombras::g_her_reg_mal[c][5]),
+				            u(RnSombras::g_her_reg_mal[c][6]));
 			}
 			std::printf("[rn-sombras-clip] cascada %u: draws emulados %llu, sin recorte Z %llu, sin recorte %llu, cambios de sesgo entre draws %llu, listas nativas sin recorte Z (=ZCLIP) %llu, draws con el sesgo activado/quitado por su modo (=SESGO_DRAW) %llu, sin valores heredados %llu, POLY_OFFSET propio parcial mezclado (=POF_DRAW) %llu, T# basura rechazados %llu\n", c,
 			            static_cast<unsigned long long>(RnSombras::g_diag_draws[c].load()), static_cast<unsigned long long>(RnSombras::g_diag_sin_zclip[c].load()),
@@ -2720,6 +2727,52 @@ bool RenderExecutor::RnSombrasAntes(CommandBuffer& buffer, const uint32_t* packe
 		RnSombras::g_ev_viejas.fetch_add(1, std::memory_order_relaxed);
 		if (tipo == RnSombras::TFin) R.t_ini[c] = 0;
 		return no("lista de antes de un evento (mundo / resolucion / ajustes)");
+	}
+	// (sombras28) El rasterizado que la cascada HEREDA es el contexto del CP en su punto (lo que la GPU usaria para los draws
+	// que no ponen su sesgo / modo): se publica como base de las listas siguientes, y una lista solo se ejecuta si la base
+	// con que se grabo es la del contexto de ahora en los registros que sus draws heredan. Si no (el jugador cambio algo, otra
+	// zona...), esa instancia la dibuja el emulador -mismo resultado, sin fallo ni bloqueo- y la siguiente ya lleva la base
+	// nueva. Ni una lista dibuja con otro sesgo que el de la GPU, ni la cascada cae al emulador por ello.
+	if (RnSombras::HeredadoOn()) {
+		const auto& rg = buffer.GetRegisters();
+		const auto& mc = rg.GetModeControl();
+		const auto& po = rg.GetPolyOffset();
+		const uint32_t cur[7] {static_cast<uint32_t>(static_cast<uint8_t>(po.neg_num_db_bits)) | (po.db_is_float_fmt ? 1u << 8u : 0u),
+		                       std::bit_cast<uint32_t>(po.clamp), std::bit_cast<uint32_t>(po.front_scale), std::bit_cast<uint32_t>(po.front_offset),
+		                       std::bit_cast<uint32_t>(po.back_scale), std::bit_cast<uint32_t>(po.back_offset),
+		                       (mc.cull_front ? 1u : 0u) | (mc.cull_back ? 2u : 0u) | (mc.face ? 4u : 0u) | (mc.poly_offset_front_enable ? 1u << 11u : 0u) |
+		                           (mc.poly_offset_back_enable ? 1u << 12u : 0u)};
+		const auto publica = [&] { // (solo en el PRIMER punto de la instancia: en un tramo posterior el contexto ya lleva lo del ambito)
+			for (uint32_t i = 0; i < 7; ++i) RnSombras::g_her[c][i].store(cur[i], std::memory_order_relaxed);
+			RnSombras::g_her_ok[c].store(1u, std::memory_order_release);
+			for (uint32_t i = 0; i < 7; ++i) R.her_ini[c][i] = cur[i];
+			R.her_ini_ok[c] = true;
+		};
+		if (tipo == RnSombras::TInicio) publica();
+		if ((tipo == RnSombras::TSustituir || tipo == RnSombras::TFin) && draws != 0) {
+			uint32_t   v[7] {}, usa = 0;
+			bool       primero = false;
+			const bool hay     = RnSombras::TomarBase(c, packet, v, usa, primero);
+			if (tipo == RnSombras::TSustituir && primero) publica();
+			const uint32_t* ref = tipo == RnSombras::TSustituir ? cur : R.her_ini_ok[c] ? R.her_ini[c] : nullptr;
+			if (tipo == RnSombras::TFin) R.her_ini_ok[c] = false;
+			if (hay && ref != nullptr) {
+				uint32_t mal = 0;
+				for (uint32_t i = 0; i < 7; ++i)
+					if ((usa >> i & 1u) != 0 && ((v[i] ^ ref[i]) & RnSombras::RasMascara(i)) != 0) mal |= 1u << i;
+				if (mal != 0) {
+					for (uint32_t i = 0; i < 7; ++i)
+						if ((mal >> i & 1u) != 0) RnSombras::g_her_reg_mal[c][i].fetch_add(1, std::memory_order_relaxed);
+					if (tipo == RnSombras::TSustituir) {
+						RnSombras::g_her_rech[c].fetch_add(1, std::memory_order_relaxed);
+						return no("rasterizado heredado distinto del de la lista (esta instancia la dibuja el emulador)");
+					}
+					RnSombras::g_her_neutras[c].fetch_add(1, std::memory_order_relaxed);
+					R.t_ini[c] = 0;
+					return no("rasterizado heredado distinto del de la lista (control sin comparar)");
+				}
+			}
+		}
 	}
 	// (sombras25, log 20261209-020304-526: "camara al ejecutar: distinta de la de cerrar 0 de 46287") La relectura de la camara
 	// de sombras24 no cambio nada nunca: descartada (la camara de cerrar es la que ve el emulador) y quitado su coste.

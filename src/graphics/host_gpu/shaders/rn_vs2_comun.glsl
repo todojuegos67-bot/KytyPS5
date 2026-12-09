@@ -254,9 +254,14 @@ uint fmt_comp(uint f, uint a, uint c) { // el componente c del elemento en el by
 bool en_v(uint stride, uint nrec, uint idx, uint rel) { // rel: byte de la palabra dentro del registro
 	if (stride == 0u) return (rel & ~3u) + 4u <= nrec;
 	if (idx >= nrec) return false;
-	if (nrec > 0xffffffffu / stride) return true; // (flujo enorme: sin cuenta en 32 bits; dentro si indice < registros)
+	// (sombras28) sin division: "nrec x stride no cabe en 32 bits" con umulExtended (log 20261209-035252-160: los 10
+	// pipelines VS2 "NVVM compilation failed: 3" desde sombras21; la division 0xffffffff / stride y el componente calculado
+	// fuera de su rama eran lo nuevo)
+	uint hi, lo;
+	umulExtended(nrec, stride, hi, lo);
+	if (hi != 0u) return true; // (flujo enorme: sin cuenta en 32 bits; dentro si indice < registros)
 	uint a = idx * stride + rel;
-	return (a & ~3u) + 4u <= nrec * stride;
+	return (a & ~3u) + 4u <= lo;
 }
 
 uvec4 bfmt(int rec, uint idx, uint off) {
@@ -270,10 +275,12 @@ uvec4 bfmt(int rec, uint idx, uint off) {
 	for (uint o = 0u; o < 4u; o++) {
 		uint sel = (w3 >> (3u * o)) & 7u;
 		uint v   = 0u;
-		uint cc  = (sel - 4u) % n;
-		uint rel = off + (fmt_empaquetado(f) ? 0u : fmt_boff(f, cc) / 8u); // (la palabra del componente)
 		if (sel == 1u) v = one;
-		else if (sel >= 4u && en_v(stride, nrec, idx, rel)) v = fmt_comp(f, a, cc);
+		else if (sel >= 4u) { // (el componente solo en su rama, como antes de sombras21)
+			uint cc  = (sel - 4u) % n;
+			uint rel = off + (fmt_empaquetado(f) ? 0u : fmt_boff(f, cc) / 8u); // (la palabra del componente)
+			if (en_v(stride, nrec, idx, rel)) v = fmt_comp(f, a, cc);
+		}
 		if (o == 0u) r0 = v;
 		else if (o == 1u) r1 = v;
 		else if (o == 2u) r2 = v;
