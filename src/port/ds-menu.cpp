@@ -3803,6 +3803,11 @@ void Draw(float width, float height) {
 					break;
 				}
 				case 2: { // Calidad grafica (the launcher's group, in its order)
+					{ // (modo-ps5) the PS5's two modes: every setting at once (Ps5ModeOf: Personalizado once any differs)
+						std::string ps5 = Ps5ModeOf(s);
+						if (ChoiceRow("Modo PS5", true, kPs5Modes, kPs5ModeCount, ps5, "PS5 Rendimiento: lo que usa la PS5 en su modo rendimiento (3D a la salida / 1,5 -1440p de 4K- con el TAA del juego, 60 FPS, iluminación media y teselado medio). PS5 Calidad: su modo cinematográfico (3D nativo con el TAA del juego, 30 FPS, iluminación completa y teselado alto). Pone todos los ajustes, también la resolución 3D y el reescalado; sin ray tracing ni extras del port. Si cambias cualquier ajuste suelto pasa a Personalizado. Se aplica al reiniciar el juego (en el menú del juego, al momento)."))
+							ApplyPs5Mode(&s, ps5, g_start_mode ? "lanzador" : "menu F2");
+					}
 					ChoiceRow("Texturas", true, kTextureReduce, kTextureReduceCount, s.texture_reduce, "Tamaño de las texturas: Medio = la mitad, Bajo = un cuarto. Lo que más VRAM ahorra.");
 					ChoiceRow("Distancia de dibujado cercana", true, kQualities, kQualityCount, s.quality, "Distancia de dibujado cercana: el detalle de los modelos (LOD). A menos nivel pasan antes a modelos más simples. Más FPS si va justo el procesador. Lo lejano: Distancia de dibujado lejana.");
 					ChoiceRow("Distancia de dibujado lejana", true, kFarLevels, kFarLevelCount, s.draw_far, "Distancia de dibujado lejana: cuánto tardan en desaparecer los objetos lejanos (franja de fundido). De serie = la del juego (15 m). Extremo 60, Ultra 35, Alto 15, Medio 10, Bajo 6: menos objetos lejanos, más FPS. No cambia el detalle de cerca. Manda sobre Desvanecimiento.");
@@ -5015,6 +5020,11 @@ void LauncherVolume(Settings& s) {
 
 void LauncherQuality(Settings& s) {
 	BoxBegin("Calidad gráfica");
+	{ // (modo-ps5) PS5 Rendimiento / PS5 Calidad: every setting (3D and upscaling too); Personalizado once any differs
+		std::string ps5 = Ps5ModeOf(s);
+		if (LChoice("Modo PS5", kPs5Modes, kPs5ModeCount, ps5, "PS5 Rendimiento: lo que usa la PS5 en su modo rendimiento (3D a la salida / 1,5 -1440p de 4K- con el TAA del juego, 60 FPS, iluminación media y teselado medio). PS5 Calidad: su modo cinematográfico (3D nativo con el TAA del juego, 30 FPS, iluminación completa y teselado alto). Pone todos los ajustes, también la resolución 3D y el reescalado; sin ray tracing ni extras del port. Si cambias cualquier ajuste suelto pasa a Personalizado. Se aplica al reiniciar el juego (en el menú del juego, al momento)."))
+			ApplyPs5Mode(&s, ps5, "lanzador");
+	}
 	LChoice("Texturas", kTextureReduce, kTextureReduceCount, s.texture_reduce, "Tamaño de las texturas: Medio = la mitad, Bajo = un cuarto. Lo que más VRAM ahorra.");
 	LChoice("Distancia cercana", kQualities, kQualityCount, s.quality, "Distancia de dibujado cercana: el detalle de los modelos (LOD). A menos nivel pasan antes a modelos más simples. Más FPS si va justo el procesador. Lo lejano: Distancia de dibujado lejana.");
 	LChoice("Distancia lejana", kFarLevels, kFarLevelCount, s.draw_far, "Distancia de dibujado lejana: cuánto tardan en desaparecer los objetos lejanos (franja de fundido). De serie = la del juego (15 m). Extremo 60, Ultra 35, Alto 15, Medio 10, Bajo 6: menos objetos lejanos, más FPS. No cambia el detalle de cerca. Manda sobre Desvanecimiento.");

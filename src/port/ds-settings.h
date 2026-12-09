@@ -172,6 +172,10 @@ struct Settings {
 	// launcher's general quality list (ApplyQualityPreset). equipo_modesto: graphics of 4 GB and CPUs of 4 cores / 8
 	// threads (the 4-core waits, a 4 GB video memory budget, Muy bajo, 30 fps with frame generation x2 fixed).
 	std::string calidad = "rendimiento";
+	// (modo-ps5) modo_ps5: personalizado, rendimiento (PS5 Rendimiento), calidad (PS5 Calidad). ApplyPs5Mode pone todos los
+	// ajustes con los valores de la PS5 en ese modo (3D y reescalado incluidos); Ps5ModeOf da "personalizado" en cuanto
+	// cualquier ajuste suelto deja de coincidir (lo que se guarda en settings.ini y lo que muestran los menus).
+	std::string ps5_mode = "personalizado";
 	bool        equipo_modesto = false;
 	[[nodiscard]] bool SimActive() const { return sim_cpu != "real" || sim_ram != "real" || simulate_vram6 || sim_cpu_vieja; }
 	bool        all_ccds = false;
@@ -385,6 +389,17 @@ void ApplyPreset(Settings* settings, const std::string& preset); // ligero, maxi
 extern const Choice kCalidades[];
 extern const int    kCalidadCount;
 void ApplyQualityPreset(Settings* settings, const std::string& level);
+// (modo-ps5) The PS5's own two modes, from the game (FUN_0090a600's display-mode table, renderconfig_ps5_perf / _high):
+// Rendimiento = display mode 3 (3D 2560x1440 for a 3840x2160 output, ratio 1.5, the game's TAA upsample, 60 fps, IBL
+// HalfResX, tessellation 8 / 0.04 / 12 / 3); Calidad = display mode 4 (3D = output, TAA, 30 fps, IBL Full, tessellation
+// 18 / 0.02 / 15 / 3). Both: 2 cascades, the game's own shadows / LOD / reflections / fade / AA, no emulator extras.
+extern const Choice kPs5Modes[];
+extern const int    kPs5ModeCount;
+// Sets every field of that mode (mode "personalizado": only ps5_mode) and logs "[aplicar-resumen]" with the preset and
+// every value before -> after. where: who applied it (lanzador, F2, menu del juego), for the log.
+void        ApplyPs5Mode(Settings* settings, const std::string& mode, const char* where);
+std::string Ps5ModeOf(const Settings& settings);   // "rendimiento" / "calidad" while every field matches, else "personalizado"
+int         Ps5RenderHeight(const std::string& mode, int out_h); // the PS5's 3D height for that mode at this output
 // (10-26) Choosing any Souls mode: every ray tracing row to No.
 void RtAllOff(Settings* settings);
 // Souls ligero / equilibrado / PC low profile: frame generation fixed at AMD x2, the game at 30 / 45 / 30.
