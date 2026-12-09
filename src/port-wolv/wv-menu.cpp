@@ -1,5 +1,6 @@
 // Marvel's Wolverine PC port: the launcher before the game and the in-game options menu (F1), both built from the
 // same option rows (BuildTabs), so they offer exactly the same settings.
+#include "kernel/gameSettingsGuard.h"
 #include "common/portHooks.h"
 #include "port-wolv/wv-i18n.h"
 #include "port-wolv/wv-port.h"
@@ -1953,6 +1954,7 @@ enum class Nav { None, Up, Down, Left, Right, TabPrev, TabNext, Accept, Close };
 
 void Saved() {
 	SaveSettings(g_rt.ini_path, g_settings);
+	::Kernel::GameSettingsGuard::SetTargets(GameSettingsSpec(g_settings)); // Imagen: into the game's memory now
 	g_flash    = T("Guardado. Se aplica al reiniciar el juego.");
 	g_flash_ms = SDL_GetTicks();
 }

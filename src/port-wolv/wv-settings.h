@@ -168,6 +168,7 @@ int         LevelIndex(const std::string& id); // -1: unknown
 // the block. Restore: removes the block, the file exactly as before (deleted if the port created it). Both false
 // with a message in *error (read-only file, invalid folder...). RestoreAtExit: the last applied folder, once.
 bool ApplyGameCommandLine(const Settings& settings, std::string* error);
+std::string GameSettingsSpec(const Settings& settings); // KYTY_GAME_SETTINGS
 bool RestoreGameCommandLine(const std::string& game, std::string* error, bool* had_block = nullptr);
 void RestoreAtExit();
 

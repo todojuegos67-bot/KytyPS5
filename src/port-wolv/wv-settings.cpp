@@ -168,11 +168,25 @@ std::string ConsoleLanguageFromWindows() {
 const Choice kYesNo[] = {{"0", "No"}, {"1", "Sí"}};
 const int    kYesNoCount = 2;
 
+// The Imagen rows as "Seccion.Campo=valor;..." (KYTY_GAME_SETTINGS): the emulator writes them into the game's memory
+// and keeps them there (kernel/gameSettingsGuard.cpp), whatever the game's modes or PerfSpecs set.
+std::string GameSettingsSpec(const Settings& s) {
+	std::string out;
+	for (int i = 0; i < kImageRowCount; i++) {
+		int lv = LevelIndex(s.image[i]);
+		if (lv < 0) lv = 1;
+		for (const char* f: kImageRows[i].fields)
+			if (f != nullptr) out += std::string(out.empty() ? "" : ";") + f + "=" + kImageRows[i].values[lv];
+	}
+	return out;
+}
+
 LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& exe_dir) {
 	LaunchPlan p;
 	auto arg = [&](const std::string& a) { p.args.push_back(a); };
 	auto env = [&](const std::string& k, const std::string& v) { p.env.emplace_back(k, v); };
 
+	env("KYTY_GAME_SETTINGS", GameSettingsSpec(s));
 	arg("--game");
 	arg(s.game);
 	arg("--console-language");

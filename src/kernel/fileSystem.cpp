@@ -453,6 +453,17 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 	     "\t mode = %04" PRIx16 "\n",
 	     path, flags_u, mode);
 
+	// Wolverine port: does the game open commandline.txt / pkg_settings.set, and from where (the Imagen values).
+	if (std::strstr(path, "commandline.txt") != nullptr || std::strstr(path, "pkg_settings.set") != nullptr) {
+		static std::atomic<int> cl_lines {0};
+		if (cl_lines.fetch_add(1) < 20) {
+			std::error_code ec;
+			const auto      real = GetRealFilename(path);
+			std::fprintf(stderr, "[ajustes-juego] el juego abre %s -> %s (%s)\n", path, real.string().c_str(),
+			             std::filesystem::exists(real, ec) ? "existe" : "NO existe");
+		}
+	}
+
 	bool append    = (flags_u & 0x0008u) != 0;
 	bool fsync     = (flags_u & 0x0080u) != 0;
 	bool sync      = (flags_u & 0x0080u) != 0;
