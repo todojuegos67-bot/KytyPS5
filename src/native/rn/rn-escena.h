@@ -106,6 +106,10 @@ enum Cuenta : uint32_t {
 	CAReleeCambio, CJTexDestino, CJTopeTrozos,
 	// (12-08e10) grabacion en el hilo trabajador de la escena: ns, lotes, lotes tirados (cola llena)
 	CNsTrabajador, CTrabLotes, CTrabTirados,
+	// (12-08e11) descriptores y SRT aplanado evaluados con el plan del emulador en el grabador: draws, fallos de la
+	// evaluacion, palabras de descriptor que cambiaron respecto a la reconstruccion por traza (la causa de "sin entrada");
+	// "sin receta" por motivo: ninguna receta con esa clave, otra clave en el hueco, otra forma/etapas, otro programa
+	CPlanEval, CPlanFallo, CPlanCorrige, CSrNinguna, CSrOtraClave, CSrForma, CSrPrograma,
 	CN
 };
 inline std::atomic<uint64_t> g_c[CN] {};

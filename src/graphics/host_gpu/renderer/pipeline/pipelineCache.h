@@ -27,6 +27,10 @@
 #include <unordered_set>
 #include <vector>
 
+namespace Libs::Graphics::ShaderRecompiler::IR {
+struct LinearSrtPlan;
+} // namespace Libs::Graphics::ShaderRecompiler::IR
+
 namespace Libs::Graphics {
 
 struct GraphicContext;
@@ -321,6 +325,10 @@ public:
 	[[nodiscard]] bool TraceStage(const ShaderRecompiler::IR::CompiledShaderInfo& program,
 	                              std::span<const uint32_t> user_data, uint64_t shader_base,
 	                              ShaderRecompiler::IR::SrtReadTrace& trace);
+	// (12-08e11, escena nativa) El plan lineal de la SRT del programa (el mismo que evalua el emulador), compartido: vive
+	// aunque el plan del programa salga de la memoria. Nulo sin plan lineal.
+	[[nodiscard]] std::shared_ptr<const ShaderRecompiler::IR::LinearSrtPlan> LinearPlan(
+	    const ShaderRecompiler::IR::CompiledShaderInfo& program);
 	// How its SRT evaluation uses user data (ShaderRecompiler::IR::UserDataUse).
 	[[nodiscard]] ShaderRecompiler::IR::SrtUserDataUse UserDataUse(const ShaderRecompiler::IR::CompiledShaderInfo& program);
 

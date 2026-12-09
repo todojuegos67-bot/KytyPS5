@@ -3,6 +3,13 @@
 // graphics/host_gpu/renderer/rnEscena.inc) y su registro como tramo para el hilo de render. Ver native/rn/rn-escena.h.
 #include "native/rn/rn-escena.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "native/rn/render-nativo.h"
 #include "native/rn/rn-envio.h"
 
@@ -339,6 +346,11 @@ std::condition_variable          g_cola_cv;
 std::deque<std::vector<Pase*>>   g_cola;
 std::once_flag                   g_trab_once;
 void Trabajador() {
+	// (12-08e11) Por debajo de los JobWorkers del juego (prioridad normal): con 12 hilos el trabajador de la escena no les
+	// quita CPU; si se retrasa, sus tramos los traduce el emulador (la cola tira lo de hace 8 ambitos: "tirados").
+#ifdef _WIN32
+	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
 	for (;;) {
 		std::vector<Pase*> lote;
 		{
@@ -573,6 +585,11 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 				const uint64_t v = g_gd[i].load(std::memory_order_relaxed);
 				dg[i] = v - ant_g[i], ant_g[i] = v;
 			}
+			std::printf("[escena-nativa] 12-08e11: plan de la SRT evaluado en el grabador %llu (fallos %llu, palabras de descriptor "
+			            "corregidas respecto a la traza %llu) | sin receta: ninguna %llu, otra clave en su hueco %llu, otra forma %llu, "
+			            "otro programa %llu\n",
+			            u(d[CPlanEval]), u(d[CPlanFallo]), u(d[CPlanCorrige]), u(d[CSrNinguna]), u(d[CSrOtraClave]), u(d[CSrForma]),
+			            u(d[CSrPrograma]));
 			std::printf("[escena-nativa] 12-08e10 trabajador de la escena: %.3f ms/f grabando (fuera del hilo del juego), lotes %llu, "
 			            "tirados por llegar tarde %llu\n",
 			            static_cast<double>(d[CNsTrabajador]) / fot / 1e6, u(d[CTrabLotes]), u(d[CTrabTirados]));

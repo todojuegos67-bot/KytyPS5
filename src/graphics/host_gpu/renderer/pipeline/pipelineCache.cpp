@@ -5940,6 +5940,16 @@ bool PipelineCache::TraceStage(const ShaderRecompiler::IR::CompiledShaderInfo& p
 	return ShaderRecompiler::IR::TraceLinearSrtReads(found->second.first->resource_plan, runtime, trace);
 }
 
+std::shared_ptr<const ShaderRecompiler::IR::LinearSrtPlan> PipelineCache::LinearPlan(
+    const ShaderRecompiler::IR::CompiledShaderInfo& program) {
+	Common::LockGuard lock(m_mutex);
+	auto&             cache = *m_program_cache;
+	const auto        found = FindProgramSource(cache, program);
+	if (found == cache.by_program.end()) return {};
+	cache.EnsurePlan(*found->second.first);
+	return found->second.first->resource_plan.linear_srt;
+}
+
 ShaderRecompiler::IR::SrtUserDataUse PipelineCache::UserDataUse(const ShaderRecompiler::IR::CompiledShaderInfo& program) {
 	Common::LockGuard lock(m_mutex);
 	auto&             cache = *m_program_cache;

@@ -50,6 +50,7 @@ struct EtapaE {
 	std::vector<uint32_t>                      ud;        // user data aprendido
 	uint32_t                                   ud_clave = 0, ud_necesita = 0;
 	uint32_t                                   flat_words = 0;
+	uint64_t                                   base = 0; // (12-08e11) shader_base de la SRT (PrepareProgram(...).Base())
 };
 struct Estructura {
 	uint64_t forma = 0;
@@ -71,6 +72,10 @@ struct EtapaR {
 	std::vector<vk::Sampler>                smp;
 	std::vector<uint32_t>                   shader_data, flat;
 	bool                                    flat_bind = false, sd_bind = false;
+	// (12-08e11) El plan lineal de la SRT que evalua el emulador (shared_ptr: vive aunque el programa saque su plan de la
+	// memoria). El grabador lo evalua con el user data del draw: los descriptores y el SRT aplanado salen IGUAL que en el
+	// emulador, no reconstruidos desde la traza (que solo sigue las palabras copiadas de una lectura).
+	std::shared_ptr<const ShaderRecompiler::IR::LinearSrtPlan> plan;
 };
 struct Adjunto {
 	ImageId                 id;
@@ -280,6 +285,20 @@ inline void LiberarDatos(void* p) {
 	return ((base_nueva & ~uint64_t {3}) + (addr - (base_vieja & ~uint64_t {3}))) & Mask48;
 }
 [[nodiscard]] inline bool Lee4(uint64_t addr, uint32_t* v) { return RenderNativo::Lee(addr, v, 4); }
+// (12-08e11) Lectores del plan de la SRT en el grabador (como ReadShaderRawGuestMemory / ReadShaderMemorySpan del
+// emulador: la pagina nula y lo de fuera de la memoria del juego leen 0; lo demas, la memoria del juego).
+inline bool LeeSrt(void*, uint64_t a, uint32_t* v) {
+	if (a < 0x10000u || a >= (uint64_t {1} << 40u)) {
+		*v = 0;
+		return true;
+	}
+	return RenderNativo::Lee(a, v, 4);
+}
+inline bool SyncSrt(void*, uint64_t, uint64_t) { return true; }
+inline bool SpanSrt(void*, uint64_t a, uint32_t* v, uint32_t n, bool clean) {
+	return n >= 2 && n <= (clean ? 1024u : 16u) && a >= 0x10000u && a + uint64_t {n} * 4u <= (uint64_t {1} << 40u) &&
+	       RenderNativo::Lee(a, v, uint64_t {n} * 4u);
+}
 
 // Repite la traza de la etapa con el user data `ud` (e.ud.size() palabras). `vals`: los valores nuevos de las
 // estructurales. `flat` (opcional, e.flat_words): las palabras de datos (las demas no se tocan). false: una lectura no se
@@ -995,6 +1014,7 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 			e.flat_feeds = tr.flat_feeds;
 			e.ud         = res.user_data;
 			e.flat_words = static_cast<uint32_t>(tr.flat_words);
+			e.base       = base[s];
 			if (e.ud.size() > 32) {
 				RnEscena::Suma(RnEscena::CPTraza);
 				return;
@@ -1140,6 +1160,11 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 		e.flat           = res.flattened_srt;
 		e.flat_bind      = ShaderRecompiler::IR::FindBinding(prog.bindings, BKind::FlattenedSrt) != nullptr;
 		e.sd_bind        = ShaderRecompiler::IR::FindBinding(prog.bindings, BKind::ShaderData) != nullptr;
+		if (auto lp = m_context.GetPipelineCache().LinearPlan(prog);
+		    lp != nullptr && lp->control_variants.empty() && lp->function != nullptr &&
+		    lp->descriptor_sizes.size() == prog.info.buffers.size() + prog.info.images.size() + prog.info.samplers.size() &&
+		    lp->flat_words.size() == e.flat.size())
+			e.plan = std::move(lp);
 		if (e.buf_src.size() != prog.info.buffers.size() || e.buf_view.size() != prog.info.buffers.size()) { RnEscena::Suma(RnEscena::CPNoValida); return; }
 		e.buf_ajuste.resize(prog.info.buffers.size());
 		for (uint32_t i = 0; i < prog.info.buffers.size(); ++i) {
@@ -1360,7 +1385,10 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 		const uint32_t* up[2] {udv[0].data(), udv[1].data()};
 		const uint64_t  clave = Clave(d.clave, *es, vp, up, exento);
 		auto*           r     = const_cast<Receta*>(static_cast<const Receta*>(g_rec.Buscar(clave)));
-		if (r == nullptr || r->clave != clave || r->forma != es->forma || r->n != es->n) RN_ESC_FALTA(RnEscena::CJSinReceta);
+		if (r == nullptr || r->clave != clave || r->forma != es->forma || r->n != es->n) {
+			RnEscena::Suma(r == nullptr ? RnEscena::CSrNinguna : r->clave != clave ? RnEscena::CSrOtraClave : RnEscena::CSrForma);
+			RN_ESC_FALTA(RnEscena::CJSinReceta);
+		}
 		if (r->mala.load(std::memory_order_relaxed) && !verif) RN_ESC_HUECO(RnEscena::CJMala); // (12-08e6: =3 la vio distinta)
 		// (12-08e7) =3: una receta no va en una lista sustituida hasta que VERIFICAR haya visto un draw suyo IGUAL
 		// (12-08e10) Antes era un hueco (log 20261209-031714: 50028 draws "sin verificar" al emulador, 3 recetas verificadas
@@ -1461,12 +1489,58 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 			const auto& er   = r->e[s];
 			const auto& ee   = es->e[s];
 			const auto& prog = *er.program;
-			if (ee.program != er.program) RN_ESC_FALTA(RnEscena::CJSinReceta);
+			if (ee.program != er.program) {
+				RnEscena::Suma(RnEscena::CSrPrograma);
+				RN_ESC_FALTA(RnEscena::CJSinReceta);
+			}
 			bv = er.buf_v, iv = er.img_v, sv = er.smp_v;
 			for (const auto& f: ee.feeds) {
 				auto* tgt = f.kind == Trace::Kind::Buffer ? &bv : f.kind == Trace::Kind::Image ? &iv : &sv;
 				if (f.index >= tgt->size() || f.dword >= 8 || f.read >= vals[s].size()) RN_ESC_FALTA(RnEscena::CJTraza);
 				(*tgt)[f.index].dwords[f.dword] = vals[s][f.read];
+			}
+			// (12-08e11) El plan del emulador evaluado aqui: cada palabra de descriptor que el plan calcula (no solo las
+			// copiadas de una lectura: las de user data, constantes, calculadas) sale como en MaterializeResources. Antes
+			// esas palabras se quedaban con el valor APRENDIDO: un T# de otro objeto con esas palabras distintas no estaba en
+			// la tabla de la escena (publicada con el valor del emulador) -> "sin entrada" 13255 en 031714 para siempre.
+			bool plan_ok = false;
+			if (er.plan != nullptr) {
+				using LP = ShaderRecompiler::IR::LinearSrtPlan;
+				const LP& lp = *er.plan;
+				const ShaderRecompiler::IR::SrtRuntime srt {
+				    .user_data                  = std::span<const uint32_t>(udv[s].data(), udv[s].size()),
+				    .shader_base                = ee.base,
+				    .read_memory                = LeeSrt,
+				    .read_specialization_memory = LeeSrt,
+				    .sync_memory                = SyncSrt,
+				    .try_read_memory_span       = SpanSrt,
+				};
+				thread_local std::vector<uint64_t> pv;
+				pv.assign(lp.nodes.size(), 0);
+				if (!lp.function(&srt, pv.data())) {
+					RnEscena::Suma(RnEscena::CPlanFallo);
+					RN_ESC_FALTA(RnEscena::CJTraza);
+				}
+				const size_t nb = bv.size(), ni = iv.size();
+				size_t       word = 0;
+				uint64_t     corr = 0;
+				for (size_t src = 0; src < lp.descriptor_sizes.size(); ++src)
+					for (uint32_t dw = 0; dw < lp.descriptor_sizes[src]; ++dw, ++word) {
+						if (word >= lp.descriptor_words.size()) break;
+						const uint32_t node = lp.descriptor_words[word];
+						if (node == UINT32_MAX || node >= pv.size() || dw >= 8) continue;
+						DescValue* t = src < nb ? &bv[src] : src < nb + ni ? &iv[src - nb] : (src - nb - ni < sv.size() ? &sv[src - nb - ni] : nullptr);
+						if (t == nullptr) continue;
+						const auto v = static_cast<uint32_t>(pv[node]);
+						corr += t->dwords[dw] != v ? 1u : 0u;
+						t->dwords[dw] = v;
+					}
+				auto& flp = flat[s];
+				for (size_t w = 0; w < lp.flat_words.size() && w < flp.size(); ++w)
+					if (lp.flat_words[w] != UINT32_MAX && lp.flat_words[w] < pv.size()) flp[w] = static_cast<uint32_t>(pv[lp.flat_words[w]]);
+				RnEscena::Suma(RnEscena::CPlanEval);
+				RnEscena::Suma(RnEscena::CPlanCorrige, corr);
+				plan_ok = true;
 			}
 			auto& pb = prep[s];
 			rt[s].program = &prog;
@@ -1622,8 +1696,9 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 					if (fi < es_dato.size()) es_dato[fi] = 1;
 				for (const auto& [ri, fi]: ee.flat_feeds)
 					if (fi < fl.size() && ri < vals[s].size()) fl[fi] = vals[s][ri], es_dato[fi] = 1;
-				for (size_t w = 0; w < fl.size(); ++w)
-					if (es_dato[w] == 0) fl[w] = er.flat[w];
+				if (!plan_ok) // (con el plan, cada palabra ya es la del emulador; los datos los relee ANTES)
+					for (size_t w = 0; w < fl.size(); ++w)
+						if (es_dato[w] == 0) fl[w] = er.flat[w];
 			}
 			if (er.flat_bind) {
 				if (fl.empty()) {
