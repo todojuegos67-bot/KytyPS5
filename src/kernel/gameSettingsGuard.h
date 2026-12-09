@@ -11,6 +11,8 @@
 // type+0x18 u16 field count, +0x58 u32 field crcs, +0x68 u8 kinds (08 float, 06 int32, 02 uint32), +0x88 u32 offsets.
 // CRC: start 0xedb88320, table at 0x07e1e0d0 (read from the game itself).
 // KYTY_GAME_SETTINGS="Render.Campo=valor;...": the values. KYTY_GAME_SETTINGS_GUARD=0: only check and log, never write.
+// KYTY_WOLV_UNCAP=1: the game's frame pacer kept at mode 0 (no fps cap; addresses in the .cpp), log [fps].
+// KYTY_WOLV_PLAYER="61=1;79=0;...": the game's player options (PlayerSettings 0x0a917ea8) kept at these values.
 namespace Kernel::GameSettingsGuard {
 
 void OnModuleLoaded(const char* name, uint64_t base);

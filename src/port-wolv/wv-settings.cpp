@@ -187,6 +187,22 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	auto env = [&](const std::string& k, const std::string& v) { p.env.emplace_back(k, v); };
 
 	env("KYTY_GAME_SETTINGS", GameSettingsSpec(s));
+	// The game's own modes off: the launcher decides (kernel/gameSettingsGuard.cpp, Ghidra notes there).
+	// FPS unlocked in every mode: the game's frame pacer to mode 0 (no 30/40/60 cap, no GPU wait) and its flip rate
+	// ignored (videoOut.cpp). KYTY_WOLV_UNCAP=0 set before starting goes back to the game's caps.
+	{
+		const char* u = std::getenv("KYTY_WOLV_UNCAP");
+		const bool  uncap = u == nullptr || u[0] != '0';
+		env("KYTY_WOLV_UNCAP", uncap ? "1" : "0");
+		p.notes.push_back(uncap ? "FPS desbloqueados (sin tope del juego ni del emulador)" : "FPS con los topes del juego (KYTY_WOLV_UNCAP=0)");
+	}
+	// Player options of the game (index in its table 0x09a46580): 61 PerfSpecType = Fidelity (1, the base values) or
+	// Performance (2) by the launcher's mode; 79 PowerSaver, 81 120 Hz, 85 VRR off (their fps/resolution changes are the
+	// launcher's); 80 AdvancedRayTracing (PS5 Pro option) = modo PS5 Pro.
+	{
+		const bool perf = s.graphics_mode == "ps5-rendimiento" || s.graphics_mode == "optimizado" || s.graphics_mode == "bajos-recursos";
+		env("KYTY_WOLV_PLAYER", std::string("61=") + (perf ? "2" : "1") + ";79=0;80=" + (s.pro_mode ? "1" : "0") + ";81=0;85=0");
+	}
 	arg("--game");
 	arg(s.game);
 	arg("--console-language");

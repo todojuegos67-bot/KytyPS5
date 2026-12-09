@@ -1511,6 +1511,25 @@ KYTY_SYSV_ABI int VideoOutSetFlipRate(int handle, int rate) {
 		return VIDEO_OUT_ERROR_INVALID_VALUE;
 	}
 
+	// Wolverine port (KYTY_WOLV_UNCAP=1, set by its launcher; =0 goes back): FPS unlocked. The game asks for a flip
+	// rate from its frame pacer (FUN_03f611d0 = Present(rate): SetFlipRate when the rate changes, then the flip; the
+	// rate is its swap interval DAT_0beab014, from the frame mode 0x0beaafe8: 30/40/60...). Here a rate N shows a flip
+	// only every N+1 vblanks (IsFlipDueLocked), so it is the emulator-side cap: kept at 0 (every flip goes out, and
+	// with KYTY_FLIP_IMMEDIATE, on by default, without waiting for the vblank). The game's own pacing is switched off
+	// by GameSettingsGuard (frame mode 0).
+	static const bool uncap = [] {
+		const char* e = std::getenv("KYTY_WOLV_UNCAP");
+		return e != nullptr && e[0] == '1';
+	}();
+	if (uncap && rate != 0) {
+		static std::atomic<int> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+			std::fprintf(stderr, "[fps] el juego pide flip rate %d (1 de cada %d vblanks): ignorado, 0 (KYTY_WOLV_UNCAP=1)\n", rate,
+			             rate + 1);
+		}
+		rate = 0;
+	}
+
 	Common::LockGuard lock(ctx->mutex);
 	ctx->flip_rate = rate;
 
