@@ -2709,7 +2709,32 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		size_t k0, k1;
 	};
 	std::vector<Run> runs;
+	// (sombras30, parpadeo del edificio del fondo -c3/c2-, log 20261209-041340-082) Con huecos (draws sin malla / textura /
+	// args este fotograma) el mismo objeto sale un fotograma de la lista y otro del emulador: en las cascadas lejanas eso se
+	// ve. KYTY_RN_SOMBRAS_SIN_HUECOS (ENCENDIDO; =0 lo apaga): en c2/c3 una instancia con algun hueco la dibuja ENTERA el
+	// emulador. Con CULPABLE se dice cada hueco (que draw y que le falta).
 	if (tramos) {
+		static const bool sin_huecos = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_SIN_HUECOS"); return v == nullptr || v[0] != '0'; }();
+		static const bool culp       = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_CULPABLE"); return v != nullptr && v[0] == '1'; }();
+		static std::atomic<uint32_t> dichos[4] {};
+		uint32_t huecos = 0;
+		for (size_t k = 0; k < e.dibujos.size(); ++k) {
+			if (enl[k].vb != VK_NULL_HANDLE) continue;
+			++huecos;
+			if (culp && dichos[c].fetch_add(1, std::memory_order_relaxed) < 30u) {
+				const Dibujo& dr = e.dibujos[k];
+				std::printf("[rn-sombras-hueco] cascada %u draw %zu de %zu: paquete %p vs %u frag %u V# 0x%llx indices 0x%llx (%u, inicio %u) "
+				            "ind %u | malla %s, textura n/a %d/%d\n",
+				            c, k, e.dibujos.size(), static_cast<const void*>(dr.paquete), dr.vs, dr.frag, static_cast<unsigned long long>(dr.vbase),
+				            static_cast<unsigned long long>(dr.ibase), dr.icount, dr.istart, dr.ind, enl[k].vb == VK_NULL_HANDLE ? "no lista" : "si",
+				            enl[k].ti_n, enl[k].ti_a);
+				std::fflush(stdout);
+			}
+		}
+		if (huecos != 0 && sin_huecos && c >= 2) {
+			g_inst_con_huecos[c].fetch_add(1, std::memory_order_relaxed);
+			return descartar(COmitidos);
+		}
 		const size_t n = e.dibujos.size();
 		for (size_t k = 0; k < n;) {
 			if (enl[k].vb == VK_NULL_HANDLE) {
