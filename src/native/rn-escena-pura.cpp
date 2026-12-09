@@ -935,6 +935,7 @@ struct Anim {
 	uint64_t sub = 0, fr = 0;
 	uint32_t sello = 0, fot = 0, n = 0;
 	bool     skin = false;
+	bool     sin_plazo = false; // (skinning por la seleccion de 0xabbc90: sin recalculo este fotograma, sin plazo)
 	R        r[11];
 	[[nodiscard]] int Toca(uint64_t b, uint64_t bytes) const {
 		for (uint32_t i = 0; i < n; ++i)
@@ -997,7 +998,7 @@ bool FlujoAnim(const Anim& an, int ri, uint64_t base, uint64_t bytes, Flujo& f, 
 		VkBuffer     b = VK_NULL_HANDLE;
 		VkDeviceSize o = 0;
 		uint64_t     ficha = 0;
-		if (!PielSombras::Buscar(base, an.fr, bytes, b, o, ficha, kPielVentana)) return g_an.sin_skin.fetch_add(1, std::memory_order_relaxed), false;
+		if (!PielSombras::Buscar(base, an.fr, bytes, b, o, ficha, an.sin_plazo ? ~uint64_t {0} >> 1u : kPielVentana)) return g_an.sin_skin.fetch_add(1, std::memory_order_relaxed), false;
 		fj.pieles.push_back(ficha);
 		PielPuraHechoInfo pi;
 		if (r.pos && PielPuraHecho(r.base, &pi) && pi.fotograma != 0 && pi.nverts != 0 && pi.nverts < r.nrec) // (dispatch con menos vertices)
@@ -1223,6 +1224,19 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 					uint32_t mk[2] {};
 					if (!LeeN(mk, piel + 8, 8)) return m = NAnimada, false;
 					an.skin = (((mk[0] | mk[1]) >> (static_cast<uint32_t>(sub_i) & 31u)) & 1u) != 0;
+					// [Ghidra 0xabbbf0 / 0xabbc90, como sombras-puras 12-09p] la mascara solo marca las que se RECALCULAN este
+					// fotograma; las de skinning son siempre las de la seleccion (con *(mesh+0x150) != 0). Entre recalculos la
+					// copia k solo la escribe ese compute: la pose sigue en el VkBuffer de su ultimo dispatch (sin plazo).
+					uint64_t piel0 = 0;
+					uint32_t m198  = 0;
+					uint8_t  b14b = 0, b17c = 0, b17d = 0;
+					float    f174 = 1.0f;
+					if (!an.skin && Lee(piel0, piel) && piel0 != 0 && Lee(m198, mesh + 0x198) && Lee(b14b, mesh + 0x14b) &&
+					    Lee(b17c, mesh + 0x17c) && Lee(b17d, mesh + 0x17d) && Lee(f174, mesh + 0x174)) {
+						const uint32_t sel = ((m198 >> 13u) & 1u) | (1u << (b14b & 31u)) | (1u << (b17c & 31u)) |
+						                     (!(f174 == 1.0f) ? (1u << (b17d & 31u)) : 0u); // (!=, o NaN: como 0xabbc90)
+						if (((sel >> (static_cast<uint32_t>(sub_i) & 31u)) & 1u) != 0) an.skin = an.sin_plazo = true;
+					}
 				}
 				for (uint32_t i = 0; i < an.n && !an.skin; ++i)
 					if (an.r[i].pos) an.skin = PielSombras::Conocida(an.r[i].base, an.r[i].bytes); // (salida de skinning sin bit)
