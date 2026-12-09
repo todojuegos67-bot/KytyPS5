@@ -13,6 +13,9 @@
 // KYTY_GAME_SETTINGS="Render.Campo=valor;...": the values. KYTY_GAME_SETTINGS_GUARD=0: only check and log, never write.
 // KYTY_WOLV_UNCAP=1: the game's frame pacer kept at mode 0 (no fps cap; addresses in the .cpp), log [fps].
 // KYTY_WOLV_PLAYER="61=1;79=0;...": the game's player options (PlayerSettings 0x0a917ea8) kept at these values.
+// "RT.ApagarTodo=1" in KYTY_GAME_SETTINGS (launcher: ray_tracing=0 with KYTY_WOLV_RT_OFF_ALL=1): the game's whole ray
+// tracing off through its global view settings 0x0beab428 (addresses in the .cpp); "=0" puts the game's values back. Log [rt].
+// Bool fields (kind 0x0f) are written as one byte.
 namespace Kernel::GameSettingsGuard {
 
 void OnModuleLoaded(const char* name, uint64_t base);

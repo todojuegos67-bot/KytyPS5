@@ -212,6 +212,11 @@ std::string ConsoleLanguageFromWindows() {
 const Choice kYesNo[] = {{"0", "No"}, {"1", "Sí"}};
 const int    kYesNoCount = 2;
 
+static bool RtOffAll() {
+	const char* e = std::getenv("KYTY_WOLV_RT_OFF_ALL");
+	return e == nullptr || e[0] != '0';
+}
+
 // The Imagen rows as "Seccion.Campo=valor;..." (KYTY_GAME_SETTINGS): the emulator writes them into the game's memory
 // and keeps them there (kernel/gameSettingsGuard.cpp), whatever the game's modes or PerfSpecs set.
 std::string GameSettingsSpec(const Settings& s) {
@@ -222,6 +227,15 @@ std::string GameSettingsSpec(const Settings& s) {
 		for (const char* f: kImageRows[i].fields)
 			if (f != nullptr) out += std::string(out.empty() ? "" : ";") + f + "=" + kImageRows[i].values[lv];
 	}
+	// Ray tracing = No takes the game's whole RT out (KYTY_WOLV_RT_OFF_ALL, default 1; 0 = only option 80 as before):
+	// "RT.ApagarTodo" = the RT enables of the game's global view settings (kernel/gameSettingsGuard.cpp, Ghidra notes
+	// there: no BVH/TLAS, no RT reflections/shadows/AO/GI dispatch; SSR, SSAO and shadow maps of the game instead) and the
+	// RayTracingSettings switches that keep the models out of the BVH.
+	if (RtOffAll()) {
+		const char* v = s.raytracing ? "0" : "1";
+		out += std::string(out.empty() ? "" : ";") + "RT.ApagarTodo=" + v + ";RayTracingSettings.DisableModelInstancesBase=" + v +
+		       ";RayTracingSettings.DisableModelInstances=" + v;
+	}
 	return out;
 }
 
@@ -231,6 +245,10 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	auto env = [&](const std::string& k, const std::string& v) { p.env.emplace_back(k, v); };
 
 	env("KYTY_GAME_SETTINGS", GameSettingsSpec(s));
+	env("KYTY_WOLV_RT_OFF_ALL", RtOffAll() ? "1" : "0"); // with ray_tracing=0: the game's whole RT off (gameSettingsGuard.cpp)
+	if (!s.raytracing)
+		p.notes.push_back(RtOffAll() ? "Ray tracing apagado entero: sin BVH ni pases RT (SSR, SSAO y mapas de sombras del juego)"
+		                             : "Ray tracing: solo la opcion 80 del juego (KYTY_WOLV_RT_OFF_ALL=0)");
 	// The game's own modes off: the launcher decides (kernel/gameSettingsGuard.cpp, Ghidra notes there).
 	// FPS unlocked in every mode: the game's frame pacer to mode 0 (no 30/40/60 cap, no GPU wait) and its flip rate
 	// ignored (videoOut.cpp). KYTY_WOLV_UNCAP=0 set before starting goes back to the game's caps.

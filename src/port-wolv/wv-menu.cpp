@@ -176,7 +176,7 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		                [&s] { s.graphics_mode = ModeOf(s); });
 		r3.restart = in_game;
 		t.rows.push_back(r3);
-		Row rt = BoolRow(T("Ray tracing"), T("Reflejos y efectos con ray tracing del juego. Apagado: más FPS."), &s.raytracing);
+		Row rt = BoolRow(T("Ray tracing"), T("Ray tracing del juego. No: lo quita entero (reflejos, sombras, AO y BVH); usa SSR y sombras normales."), &s.raytracing);
 		rt.restart = in_game;
 		t.rows.push_back(rt);
 		tabs.push_back(std::move(t));

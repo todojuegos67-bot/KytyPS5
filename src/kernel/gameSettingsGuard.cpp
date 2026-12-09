@@ -141,6 +141,97 @@ constexpr PerfSpecField kPerfSpecFields[] = {
     {"WeatherParticlesDensityMultiplier", 0x0a917ea8 + 0x138, 0x08},
 };
 
+uint8_t BoolValue(const std::string& v);
+
+// ---- Ray tracing off, whole (KYTY_WOLV_RT_OFF_ALL; target "RT.ApagarTodo=1" in KYTY_GAME_SETTINGS) ----
+// Ghidra (eboot PPSA03671 v01.001.005, image base 0). The game's RT is not a config field: there is no enable in
+// RayTracingSettings/RTAOSettings (only budgets/distances) and the RaytracingEnabled/EnableSSR/EnableRayTracing names
+// are editor viewport schemas. It is the global view settings 0x0beab428 (0x6a0 bytes, built by the static initializer
+// FUN_03f332c0 -> FUN_03f32de0, which sets the RT enables to 1). Every scene submit FUN_03fb02b0 copies it into the frame
+// packet (memcpy 0x6a0 at 0x3fb1711) -> FUN_03f13e20 memcpy 0x1360 into the render copy 0x0bea2940 (same offsets).
+// When a view brings its own settings (view+0x2bd8) the global is saved to 0x0bec3ac8 and the RT enables (+0x3d0,
+// +0x421, +0x44e, +0x464, +0x501) are put back from that copy every frame (0x3fb0451..0x3fb0493): so they are also
+// written there. "Does the scene need ray tracing" (game 0x0251b9fe, 0x02541207, 0x03a41268, 0x03b2816f; render
+// 0x03effb82, 0x03cdda92, 0x03ee37f1, 0x04113f56 ...): !(+0x3f3) && !(+0x0e5) && (+0x421 | +0x464 | +0x44e | +0x3d0):
+// false -> no BVH/instances for the models, RayTracingUpdate (FUN_03ee7640) does not mark the TLAS ready (0x0bea339e),
+// and the RT jobs (render job table 0x0be9f900: RayTracingSetResources 0x3ee71e0, RayTracingReflections 0x3ee8390,
+// RayTracingUpdate 0x3ee7640, RayTracingLateBVHRefit 0x3ee8280, RayTracingFinal 0x3ee89b0, RtShadow 0x3d23a20,
+// GenerateRTAO 0x3cdda70, BlendedRayTracing 0x3d18700) return at their first test. Substitutes of the game itself:
+// ScreenSpaceReflection (0x3d18650) only skips SSR when RT reflections run (+0x421 and TLAS ready), else it does SSR;
+// AO falls to the SSAO/XeGTAO jobs; shadows stay on shadow maps (RtShadow skips while +0x3ef != 0, the constructor
+// default). +0x0e5 is reset to 0 by the game on every PlayerSettings apply (FUN_02407440, 0x2407925): kept by the loop.
+struct RtField {
+	uint16_t    off;
+	uint8_t     value;  // value when RT is off
+	bool        backup; // also in the saved copy 0x0bec3ac8
+	const char* name;
+};
+constexpr uint64_t kViewSettings = 0x0beab428, kViewSettingsSaved = 0x0bec3ac8;
+constexpr RtField  kRtFields[] = {
+    {0x0e5, 1, false, "SinRayTracing (vista +0x0e5)"},
+    {0x3f3, 1, false, "SinRayTracing2 (vista +0x3f3)"},
+    {0x3d0, 0, true, "RTAO (+0x3d0; GenerateRTAO 0x3cdda70)"},
+    {0x421, 0, true, "ReflejosRT (+0x421; SSR 0x3d18650 en su lugar)"},
+    {0x44e, 0, true, "EfectoRT +0x44e"},
+    {0x464, 0, true, "EfectoRT +0x464"},
+    {0x501, 0, true, "EfectoRT +0x501"},
+    {0x3ef, 1, false, "SombrasRT apagadas (+0x3ef; RtShadow 0x3d23a20 salta)"},
+};
+constexpr size_t kRtCount = sizeof(kRtFields) / sizeof(kRtFields[0]);
+int      g_rt_off = -1; // -1 not asked, 1 off, 0 back to the game's values
+uint8_t  g_rt_orig[kRtCount][2] {};
+bool     g_rt_saved = false;
+uint32_t g_rt_fixes = 0;
+
+// "RT.ApagarTodo=1/0" is not a section of the game: taken out of the targets.
+void TakeRt(std::vector<Target>* v) {
+	for (auto it = v->begin(); it != v->end();) {
+		if (it->name == "RT.ApagarTodo") {
+			g_rt_off = BoolValue(it->value);
+			it       = v->erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+void ImposeRt(double t, bool enforce, bool snapshot) {
+	if (g_rt_off < 0) return;
+	const uint64_t g = g_base + kViewSettings, b = g_base + kViewSettingsSaved;
+	if (!g_rt_saved) {
+		for (size_t i = 0; i < kRtCount; i++) {
+			Get(g + kRtFields[i].off, &g_rt_orig[i][0]);
+			Get(b + kRtFields[i].off, &g_rt_orig[i][1]);
+		}
+		g_rt_saved = true;
+	}
+	std::string changed, all;
+	for (size_t i = 0; i < kRtCount; i++) {
+		const auto&   f    = kRtFields[i];
+		const uint8_t want = g_rt_off == 1 ? f.value : g_rt_orig[i][0];
+		uint8_t       now  = 0;
+		if (!Get(g + f.off, &now)) continue;
+		char item[128];
+		std::snprintf(item, sizeof(item), "%s%s=%u", all.empty() ? "" : "; ", f.name, want);
+		all += item;
+		if (now != want && enforce) {
+			Write(g + f.off, &want, 1);
+			std::snprintf(item, sizeof(item), "%s%s=%u (era %u)", changed.empty() ? "" : "; ", f.name, want, now);
+			changed += item;
+		}
+		if (f.backup && enforce) {
+			const uint8_t wb  = g_rt_off == 1 ? f.value : g_rt_orig[i][1];
+			uint8_t       nb  = 0;
+			if (Get(b + f.off, &nb) && nb != wb) Write(b + f.off, &wb, 1);
+		}
+	}
+	if (snapshot)
+		std::fprintf(stderr, "[rt] %s: %s (t=%.0f)\n", g_rt_off == 1 ? "apagado (entero, KYTY_WOLV_RT_OFF_ALL=1)" : "encendido (valores del juego)", all.c_str(), t);
+	if (!changed.empty() && (g_rt_fixes++ < 20 || (g_rt_fixes & 1023) == 0))
+		std::fprintf(stderr, "[rt] t=%.1f %s: %s (vez %u)\n", t, g_rt_off == 1 ? "apagado" : "devuelto al juego", changed.c_str(), g_rt_fixes);
+	if (g_rt_off == 0 && changed.empty()) g_rt_off = -1; // back to the game's values: stop touching them
+}
+
 // Section and field through the game's own tables (as FUN_03a147b0 does).
 bool Resolve(Target* t) {
 	const size_t dot = t->name.find('.');
@@ -184,11 +275,16 @@ bool Resolve(Target* t) {
 	return false;
 }
 
-bool IsFloat(const Target& t) { return t.kind == 0x08 || (t.kind != 0x06 && t.kind != 0x02 && t.value.find('.') != std::string::npos); }
+bool IsFloat(const Target& t) { return t.kind == 0x08 || (t.kind != 0x06 && t.kind != 0x02 && t.kind != 0x0f && t.value.find('.') != std::string::npos); }
+bool IsBool(const Target& t) { return t.kind == 0x0f; } // one byte in the game's structs: never write 4 (it would clear the next fields)
+uint8_t BoolValue(const std::string& v) { return (v == "true" || v == "si" || std::strtoll(v.c_str(), nullptr, 10) != 0) ? 1 : 0; }
 
 std::string Now(const Target& t) {
 	char b[64] = "?";
-	if (IsFloat(t)) {
+	if (IsBool(t)) {
+		uint8_t u = 0;
+		if (Get(t.addr, &u)) std::snprintf(b, sizeof(b), "%u", u);
+	} else if (IsFloat(t)) {
 		float f = 0;
 		if (Get(t.addr, &f)) std::snprintf(b, sizeof(b), "%g", static_cast<double>(f));
 	} else {
@@ -199,6 +295,10 @@ std::string Now(const Target& t) {
 }
 
 bool Matches(const Target& t) {
+	if (IsBool(t)) {
+		uint8_t u = 0;
+		return Get(t.addr, &u) && u == BoolValue(t.value);
+	}
 	if (IsFloat(t)) {
 		float f = 0;
 		return Get(t.addr, &f) && std::fabs(f - std::strtof(t.value.c_str(), nullptr)) < 1e-4f;
@@ -208,6 +308,10 @@ bool Matches(const Target& t) {
 }
 
 bool Impose(const Target& t) {
+	if (IsBool(t)) {
+		const uint8_t u = BoolValue(t.value);
+		return Write(t.addr, &u, 1);
+	}
 	if (IsFloat(t)) {
 		const float f = std::strtof(t.value.c_str(), nullptr);
 		return Write(t.addr, &f, 4);
@@ -339,6 +443,7 @@ void Loop() {
 		{
 			std::lock_guard lock(g_mutex);
 			ImposeModes(t, enforce, snapshot);
+			ImposeRt(t, enforce, snapshot);
 			for (auto& x: g_targets) {
 				if (!x.resolved && !x.failed) {
 					x.resolved = g_crc_ok && Resolve(&x);
@@ -372,6 +477,7 @@ void Loop() {
 void SetTargets(const std::string& spec) {
 	auto            v = Parse(spec);
 	std::lock_guard lock(g_mutex);
+	TakeRt(&v);
 	g_targets = std::move(v);
 	std::fprintf(stderr, "[ajustes-juego] valores nuevos del menú: %s\n", spec.c_str());
 }
@@ -386,6 +492,7 @@ void OnModuleLoaded(const char* name, uint64_t base) {
 	{
 		std::lock_guard lock(g_mutex);
 		if (spec != nullptr) g_targets = Parse(spec);
+		TakeRt(&g_targets);
 		g_uncap = uncap != nullptr && uncap[0] == '1';
 		if (player != nullptr)
 			for (const auto& x: Parse(player)) {
