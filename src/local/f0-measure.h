@@ -63,21 +63,46 @@ void EsperasFault(int64_t ns, uint64_t rip) noexcept;
 // (pico-causa4) A write-window fault's time and its wait for the image lock (textureCache), counted per game frame for
 // the game's job threads ("[pico-causa]" lines). Call only with KYTY_ESPERAS on.
 void EsperasVentana(uint64_t total_ns, uint64_t lock_ns) noexcept;
+
+// (pico-causa5, 12-09) Fases de las lecturas de vuelta de un hilo del juego (BufferCache::ReadMemory y el
+// SendCommandSync de cualquier orden suya), acumuladas por hilo; un fallo de acceso y un asentado del cull 0xa1f290
+// toman la diferencia de antes a despues. Turno: el hilo del juego esperando a que el hilo de render ejecute su orden
+// (TurnoRender: el render traducia al encolarla; TurnoEspera: el render estaba en una espera a la GPU / lectura / descarga
+// / compilacion / grabador). Sincrona: la orden drena la GPU en el render (ReadMemoryOnGpu). Cola / Tick: la copia de la
+// lectura espera a la GPU por la cola de transferencia (solo el tick del escritor) o por el tick grafico (detras de lo
+// traducido). Copia: escribir los bytes. Liberar: las liberaciones diferidas aplicadas por el hilo. Solo con KYTY_ESPERAS.
+enum FaseRb : int { RbTurnoRender, RbTurnoEspera, RbSincrona, RbCola, RbTick, RbCopia, RbLiberar, RbFases };
+struct FasesRb {
+	int64_t ns[RbFases] {};
+};
+void        FasesRbFoto(FasesRb* out) noexcept;             // las del hilo, hasta ahora
+void        NotaFaseRb(int fase, int64_t ns) noexcept;      // (hilo del juego)
+[[nodiscard]] uint32_t TurnoEstado() noexcept;              // al encolar: lo que hacia el render (0 traducir, 1+ su espera)
+void        NotaTurno(int64_t ns, uint32_t estado) noexcept; // (hilo del juego, al acabar su SendCommandSync)
+void        TurnoASincrona() noexcept; // el ultimo turno fue una orden que drena la GPU en el render: pasa a RbSincrona
+// Un asentado del cull (0xa1f290) acabado: sus fases (diferencia de dos fotos) a la suma del fotograma ([pico-causa]).
+void        NotaCullFases(const FasesRb& antes) noexcept;
+// Un fallo de acceso acabado (hilo del juego): su tiempo, direccion, tipo, sitio y fases (el mayor del fotograma).
+void        EsperasFault2(int64_t ns, uint64_t rip, uint64_t vaddr, bool write, uint64_t rsp, const FasesRb& antes) noexcept;
+
 class FaultScope {
 public:
-	explicit FaultScope(uint64_t rip) noexcept {
+	explicit FaultScope(uint64_t rip, uint64_t vaddr = 0, bool write = false, uint64_t rsp = 0) noexcept {
 		if (!WaitsOn()) return;
-		m_rip = rip, m_t0 = WaitNowNsFault();
+		m_rip = rip, m_vaddr = vaddr, m_rsp = rsp, m_write = write, m_t0 = WaitNowNsFault();
+		if (m_t0 != 0) FasesRbFoto(&m_antes);
 	}
 	~FaultScope() {
-		if (m_t0 != 0) EsperasFault(WaitNowNsFault() - m_t0, m_rip);
+		if (m_t0 != 0) EsperasFault2(WaitNowNsFault() - m_t0, m_rip, m_vaddr, m_write, m_rsp, m_antes);
 	}
 	FaultScope(const FaultScope&)            = delete;
 	FaultScope& operator=(const FaultScope&) = delete;
 
 private:
-	uint64_t m_rip = 0;
-	int64_t  m_t0  = 0;
+	uint64_t m_rip = 0, m_vaddr = 0, m_rsp = 0;
+	bool     m_write = false;
+	int64_t  m_t0    = 0;
+	FasesRb  m_antes;
 };
 
 // ---- GPU timestamps (command scheduler; any scheduler, the thread that records it) ----

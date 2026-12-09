@@ -872,7 +872,9 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 	if (info->type == Common::HostException::ExceptionType::AccessViolation) {
 		Juego3::Scope juego3_fault(Juego3::TagFault); // (juego3: the game thread's time in the fault handler)
 		const Cadena::FaltaScope cadena_falta(info->exception_address); // (paso-largo, KYTY_CADENA)
-		F0Measure::FaultScope esperas_fault(info->exception_address); // (esperas2, KYTY_ESPERAS)
+		// (esperas2, KYTY_ESPERAS; pico-causa5: y su direccion, tipo y pila para el mayor del fotograma)
+		F0Measure::FaultScope esperas_fault(info->exception_address, info->access_violation_vaddr,
+		                                    info->access_violation_type == Common::HostException::AccessViolationType::Write, info->rsp);
 		const MaskFlush::FaultScope mask_fault(info->exception_address); // (mask-flush: 0xadabb0's bit mask read, KYTY_MASK_FLUSH)
 		using CoreAccess = Common::HostException::AccessViolationType;
 		using GpuAccess  = Libs::Graphics::PageFaultAccess;

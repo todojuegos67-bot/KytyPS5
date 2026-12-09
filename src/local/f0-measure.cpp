@@ -6,6 +6,7 @@
 #include "loader/demonsSoulsMemMap.h"
 #include "local/live-trace-gpu.h"
 #include "local/local-platform.h"
+#include "local/blackbox.h" // (pico-causa5: lo que hace el render al encolar una orden)
 
 #include <algorithm>
 #include <array>
@@ -1524,8 +1525,60 @@ void EspAtomicMax(std::atomic<uint64_t>& a, uint64_t v) {
 	}
 }
 // "fallos de ventana n X ms (por cerrojo de imagenes n Y ms), el mayor Z ms; fallos de pagina (todos los hilos) n W ms"
+// (pico-causa5, 12-09) Fases de las lecturas de vuelta por hilo (f0-measure.h FaseRb), la suma de las del cull por
+// fotograma (todos los hilos) y el mayor fallo de acceso del fotograma con su direccion, tipo, sitio y fases.
+// Log 20261209-014059-417: "fallos de acceso ... (el mayor 53.50 ms)" sin saber que fallo era ni donde esperaba.
+thread_local FasesRb  t_rb;
+thread_local uint32_t t_rb_estado = 0; // lo que hacia el render al encolar la ultima orden con el render en una espera
+std::atomic<int64_t>  g_esp_cull_fase[RbFases] {};
+struct BigFault {
+	int64_t  ns = 0;
+	uint64_t rip = 0, vaddr = 0, eboot_ret = 0;
+	bool     write = false;
+	uint32_t estado = 0;
+	int64_t  fases[RbFases] {};
+};
+std::atomic<int64_t> g_bigf_ns {0}; // el mayor del fotograma (para no tomar el cerrojo con los pequenos)
+std::atomic_flag     g_bigf_lock = ATOMIC_FLAG_INIT;
+BigFault             g_bigf;
+const char* const    RbNombre[RbFases] = {"turno del render (traducia)", "turno del render (en espera)", "drenado sincrono",
+                                          "GPU por la cola de transferencia", "GPU por el tick grafico", "escribir", "liberar"};
+const char* const    RenderEspera[6]   = {"traducia", "esperaba a la GPU", "esperaba una lectura", "esperaba una descarga",
+                                          "compilaba", "esperaba al grabador"};
+// "eboot+0x..." o, en codigo del host (un memcpy del emulador para el juego), "host 0x... <- eboot+0x..." (la primera
+// direccion del eboot en lo alto de la pila).
+void EspFaultSite(char* out, size_t size, uint64_t rip, uint64_t eboot_ret) {
+	if (rip >= 0x900000000ull && rip < 0x904000000ull) {
+		std::snprintf(out, size, "eboot+0x%llx", static_cast<unsigned long long>(rip - 0x900000000ull));
+		return;
+	}
+	if (eboot_ret != 0)
+		std::snprintf(out, size, "host 0x%llx <- eboot+0x%llx", static_cast<unsigned long long>(rip),
+		              static_cast<unsigned long long>(eboot_ret - 0x900000000ull));
+	else
+		std::snprintf(out, size, "host 0x%llx", static_cast<unsigned long long>(rip));
+}
+size_t EspFases(char* out, size_t size, const int64_t* fases, int64_t total) {
+	size_t  u   = 0;
+	int64_t sum = 0;
+	for (int f = 0; f < RbFases && u < size; ++f) {
+		sum += fases[f];
+		if (fases[f] < 50000) continue; // (0,05 ms)
+		const int w = std::snprintf(out + u, size - u, "%s%s %.1f", u == 0 ? "" : ", ", RbNombre[f], static_cast<double>(fases[f]) / 1e6);
+		if (w <= 0) break;
+		u += static_cast<size_t>(w);
+	}
+	if (u < size) {
+		const int w = std::snprintf(out + u, size - u, "%sresto %.1f", u == 0 ? "" : ", ",
+		                            static_cast<double>(std::max<int64_t>(0, total - sum)) / 1e6);
+		if (w > 0) u += static_cast<size_t>(w);
+	}
+	return u;
+}
 void EspFaultsAll(char* out, size_t size) {
-	std::snprintf(out, size,
+	size_t used = 0;
+	{
+		const int w = std::snprintf(out, size,
 	              "fallos de ventana (todos los hilos del juego) %llu, %.1f ms (por el cerrojo de imagenes %llu, esperando "
 	              "el cerrojo %.1f ms, la mayor espera %.2f ms), el mayor %.2f ms; fallos de acceso en total %llu, %.1f ms "
 	              "(el mayor %.2f ms)",
@@ -1538,7 +1591,31 @@ void EspFaultsAll(char* out, size_t size) {
 	              static_cast<unsigned long long>(g_esp_allf_n.load(std::memory_order_relaxed)),
 	              static_cast<double>(g_esp_allf_ns.load(std::memory_order_relaxed)) / 1e6,
 	              static_cast<double>(g_esp_allf_max.load(std::memory_order_relaxed)) / 1e6);
+		if (w > 0) used = std::min(size - 1, static_cast<size_t>(w));
+	}
+	// (pico-causa5) el cull del fotograma por fases (suma de todos los hilos)
+	if (const uint32_t n = g_esp_all_n[9].load(std::memory_order_relaxed); n != 0 && used + 64 < size) {
+		int64_t fases[RbFases] {};
+		for (int f = 0; f < RbFases; ++f) fases[f] = g_esp_cull_fase[f].load(std::memory_order_relaxed);
+		const int w = std::snprintf(out + used, size - used, " | cull-0xa1f290 por fases (ms, suma de hilos, %u asentados): ", n);
+		if (w > 0) used += static_cast<size_t>(w);
+		if (used < size) used += EspFases(out + used, size - used, fases, g_esp_all_ns[9].load(std::memory_order_relaxed));
+	}
+	// (pico-causa5) el mayor fallo de acceso: que era y en que espero
+	if (g_bigf_ns.load(std::memory_order_relaxed) >= 2000000 && used + 64 < size) { // (2 ms o mas)
+		while (g_bigf_lock.test_and_set(std::memory_order_acquire)) {}
+		const BigFault b = g_bigf;
+		g_bigf_lock.clear(std::memory_order_release);
+		char site[96];
+		EspFaultSite(site, sizeof(site), b.rip, b.eboot_ret);
+		const int w = std::snprintf(out + used, size - used, " | el mayor fallo %.2f ms: %s de 0x%llx desde %s (render al encolar: %s); fases ms: ",
+		                            static_cast<double>(b.ns) / 1e6, b.write ? "ESCRITURA" : "LECTURA",
+		                            static_cast<unsigned long long>(b.vaddr), site, RenderEspera[b.estado < 6 ? b.estado : 0]);
+		if (w > 0) used += static_cast<size_t>(w);
+		if (used < size) used += EspFases(out + used, size - used, b.fases, b.ns);
+	}
 }
+
 thread_local EspState* t_esp = nullptr;
 EspState& Esp() {
 	if (t_esp == nullptr) {
@@ -1832,7 +1909,7 @@ void EsperasSuspend(bool entering) noexcept {
 				if (w <= 0) break;
 				au += static_cast<size_t>(w);
 			}
-			char fall[420] = {};
+			char fall[1400] = {};
 			EspFaultsAll(fall, sizeof(fall)); // (pico-causa4)
 			std::printf("[pico-causa] fotograma del juego %.1f ms (unix_ms %llu): lo abrio el hilo %u y lo cierra el hilo %u "
 			            "(hilos de trabajo rotan); esperas de TODOS los hilos del juego en este fotograma (ms suma, n): %s; "
@@ -1923,7 +2000,7 @@ void EsperasSuspend(bool entering) noexcept {
 				parts[np++] = Part {"expulsado/cerrojo-sin-gancho", std::max(0.0, build_ms - cpu_ms - waits_ms)};
 			}
 			std::sort(parts, parts + np, [](const Part& x, const Part& y) { return x.ms > y.ms; });
-			char fall[420] = {};
+			char fall[1400] = {};
 			EspFaultsAll(fall, sizeof(fall)); // (pico-causa4)
 			std::printf("[pico-causa] fotograma del juego %.1f ms (unix_ms %llu): 1) %s %.1f ms 2) %s %.1f ms 3) %s %.1f ms%s%s | %s\n",
 			            build_ms, UnixMs(), np > 0 ? parts[0].name : "-", np > 0 ? parts[0].ms : 0.0,
@@ -1951,6 +2028,11 @@ void EsperasSuspend(bool entering) noexcept {
 	g_esp_allf_ns.store(0, std::memory_order_relaxed);
 	g_esp_win_ns.store(0, std::memory_order_relaxed);
 	g_esp_win_lock_ns.store(0, std::memory_order_relaxed);
+	for (auto& v: g_esp_cull_fase) v.store(0, std::memory_order_relaxed); // (pico-causa5)
+	while (g_bigf_lock.test_and_set(std::memory_order_acquire)) {}
+	g_bigf.ns = 0;
+	g_bigf_ns.store(0, std::memory_order_relaxed);
+	g_bigf_lock.clear(std::memory_order_release);
 	g_esp_any_exit_ns.store(now, std::memory_order_relaxed);
 	g_esp_any_exit_idx.store(e.idx, std::memory_order_relaxed);
 }
@@ -1979,6 +2061,65 @@ bool WaitTimed() noexcept {
 	// (esperas2) KYTY_ESPERAS: any thread with its own state (it calls sceAgcSuspendPoint); f0: the game thread
 	if (WaitsOn() && t_esp != nullptr) return true;
 	return g_s != nullptr && g_game_thread.load(std::memory_order_relaxed) == ThisThreadKey();
+}
+// (pico-causa5) see f0-measure.h FaseRb.
+void FasesRbFoto(FasesRb* out) noexcept {
+	*out = t_rb;
+}
+void NotaFaseRb(int fase, int64_t ns) noexcept {
+	if (fase >= 0 && fase < RbFases && ns > 0) t_rb.ns[fase] += ns;
+}
+uint32_t TurnoEstado() noexcept {
+	const uint32_t w = Blackbox::g_render_wait.load(std::memory_order_relaxed); // (0 traducia; 1 + LiveCensus::Wait)
+	return w < 6 ? w : 0;
+}
+thread_local int     t_rb_ultimo     = -1; // (el cubo y el tiempo del ultimo turno, para TurnoASincrona)
+thread_local int64_t t_rb_ultimo_ns  = 0;
+void NotaTurno(int64_t ns, uint32_t estado) noexcept {
+	if (ns <= 0) return;
+	if (estado != 0) {
+		t_rb.ns[RbTurnoEspera] += ns;
+		t_rb_estado = estado;
+		t_rb_ultimo = RbTurnoEspera;
+	} else {
+		t_rb.ns[RbTurnoRender] += ns;
+		t_rb_ultimo = RbTurnoRender;
+	}
+	t_rb_ultimo_ns = ns;
+}
+void TurnoASincrona() noexcept {
+	if (t_rb_ultimo < 0) return;
+	t_rb.ns[t_rb_ultimo] -= t_rb_ultimo_ns;
+	t_rb.ns[RbSincrona] += t_rb_ultimo_ns;
+	t_rb_ultimo = -1, t_rb_ultimo_ns = 0;
+}
+void NotaCullFases(const FasesRb& antes) noexcept {
+	if (t_esp == nullptr) return;
+	for (int f = 0; f < RbFases; ++f)
+		if (const int64_t d = t_rb.ns[f] - antes.ns[f]; d > 0) g_esp_cull_fase[f].fetch_add(d, std::memory_order_relaxed);
+}
+void EsperasFault2(int64_t ns, uint64_t rip, uint64_t vaddr, bool write, uint64_t rsp, const FasesRb& antes) noexcept {
+	if (t_esp == nullptr) return;
+	EsperasFaultNote(ns, rip);
+	if (ns < 2000000 || ns <= g_bigf_ns.load(std::memory_order_relaxed)) return; // (solo el mayor, de 2 ms o mas)
+	BigFault b;
+	b.ns = ns, b.rip = rip, b.vaddr = vaddr, b.write = write;
+	for (int f = 0; f < RbFases; ++f) b.fases[f] = std::max<int64_t>(0, t_rb.ns[f] - antes.ns[f]);
+	b.estado = b.fases[RbTurnoEspera] > b.fases[RbTurnoRender] ? t_rb_estado : 0;
+	if (!(rip >= 0x900000000ull && rip < 0x904000000ull) && rsp != 0) // (host: la primera direccion del eboot en la pila)
+		for (int i = 0; i < 16; ++i) {
+			const uint64_t v = reinterpret_cast<const uint64_t*>(rsp)[i];
+			if (v >= 0x900000000ull && v < 0x904000000ull) {
+				b.eboot_ret = v;
+				break;
+			}
+		}
+	while (g_bigf_lock.test_and_set(std::memory_order_acquire)) {}
+	if (ns > g_bigf.ns || g_bigf_ns.load(std::memory_order_relaxed) == 0) {
+		g_bigf = b;
+		g_bigf_ns.store(ns, std::memory_order_relaxed);
+	}
+	g_bigf_lock.clear(std::memory_order_release);
 }
 void EsperasFault(int64_t ns, uint64_t rip) noexcept {
 	if (t_esp != nullptr) EsperasFaultNote(ns, rip);

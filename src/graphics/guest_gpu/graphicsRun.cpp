@@ -520,9 +520,16 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 		return;
 	}
 	// (sync-pronto: la espera del hilo del juego, encolar -> hecha; solo medida, tambien con KYTY_SYNC_PRONTO=0)
+	// (pico-causa5, KYTY_ESPERAS) y la misma espera a las fases de lectura del hilo: turno con el render traduciendo o en
+	// una espera suya (lo que hacia al encolarla).
 	struct SyncProntoMedida {
-		int64_t t0 = SyncPronto::NowNs();
-		~SyncProntoMedida() { SyncPronto::NoteSync(SyncPronto::NowNs() - t0); }
+		int64_t  t0     = SyncPronto::NowNs();
+		uint32_t estado = F0Measure::WaitsOn() ? F0Measure::TurnoEstado() : 0;
+		~SyncProntoMedida() {
+			const int64_t ns = SyncPronto::NowNs() - t0;
+			SyncPronto::NoteSync(ns);
+			if (F0Measure::WaitsOn()) F0Measure::NotaTurno(ns, estado);
+		}
 	} sync_pronto_medida;
 	Juego3::Scope juego3_wait(Juego3::TagSendSync); // (juego3: the game thread waiting for the GPU thread's turn)
 	const Cadena::Espera cadena_sync(Cadena::KSync, __builtin_return_address(0)); // (paso-largo)

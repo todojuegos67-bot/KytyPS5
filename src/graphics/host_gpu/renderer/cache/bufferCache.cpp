@@ -4097,6 +4097,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	if ((!is_write || async_write) && !GuestGpu::IsGpuThread() && GuestReadbacksEnabled()) {
 		std::shared_ptr<GuestReadback> request;
 		auto& gpu = m_scheduler.Context().GetGpu();
+		bool  drained = false; // (pico-causa5: la orden drena la GPU en el render)
 		gpu.SendCommandSync([&] {
 			Juego3::LearnReadback(vaddr, size); // (juego3: the range's writer, for the readback at the label)
 			if (TryGuestReadFromFeedback(vaddr, size, is_write)) return;
@@ -4104,9 +4105,12 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			request = BeginGuestReadback(vaddr, size, &completed);
 			if (!request && (is_write || !completed)) {
 				LiveCounters::Add(LiveCounters::SyncReadsGuest);
+				drained = true;
 				ReadMemoryOnGpu(vaddr, size, is_write);
 			}
 		});
+		const bool fases_rb = F0Measure::WaitsOn(); // (pico-causa5, KYTY_ESPERAS)
+		if (fases_rb && drained) F0Measure::TurnoASincrona();
 		std::optional<AplicarReves::Tramo> tramo; // (aplicar-reves: hasta el return, el ultimo ApplyDeferredReleases incluido)
 		if (!request) CullBits::NoteReadback(CullBits::PNone, 0);
 		if (request) {
@@ -4114,7 +4118,16 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			const auto cb0 = CullBits::Measuring() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 			{
 				const MedirCull::EsperaGpu medir_cull; // (medir-cull: la espera a la GPU de un asentado 0xa1f290; apagado: un bool)
+				const auto c0 = fases_rb ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 				CopyGuestReadback(request);
+				if (fases_rb) { // (pico-causa5) la GPU (cola de transferencia o tick grafico) y la escritura de los bytes
+					const int64_t total =
+					    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - c0).count();
+					const int64_t copia = std::min<int64_t>(
+					    total, static_cast<int64_t>(request->fases_us[RbCompartida::FEscribe].load(std::memory_order_relaxed)) * 1000);
+					F0Measure::NotaFaseRb(F0Measure::RbCopia, copia);
+					F0Measure::NotaFaseRb(request->queue_value != 0 ? F0Measure::RbCola : F0Measure::RbTick, total - copia);
+				}
 			}
 			if (MaskFlush::t_mask) // (mask-flush: the bit mask's path, for the [mask-flush] line)
 				MaskFlush::t_path = request->early ? 3u : request->queue_value == 0 ? 1u : 2u;
@@ -4148,6 +4161,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			// (aplicar-reves, KYTY_APLICAR_REVES / _AB) Encendido: de atras hacia delante (los rangos al reves y, dentro,
 			// los granulos al reves: PageManager::ApplyDeferredRange); el hilo de liberacion va hacia delante con los mismos.
 			tramo.emplace();
+			const auto l0 = fases_rb ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {}; // (pico-causa5)
 			if (tramo->modo != 0) {
 				for (auto it = request->pages.rbegin(); it != request->pages.rend(); ++it)
 					PageManager::ApplyDeferredReleases(it->address, it->size);
@@ -4155,16 +4169,25 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 				for (const auto& page: request->pages) PageManager::ApplyDeferredReleases(page.address, page.size);
 			}
 			if (r0 != 0) FaltasReciclado::g_rb_release.fetch_add(__rdtsc() - r0, std::memory_order_relaxed);
+			if (fases_rb)
+				F0Measure::NotaFaseRb(F0Measure::RbLiberar, std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                                                std::chrono::steady_clock::now() - l0)
+				                                                .count());
 		}
 		const uint64_t r1 = FaltasReciclado::t_medir ? __rdtsc() : 0; // (sync3)
+		const auto     l1 = fases_rb ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {}; // (pico-causa5)
 		PageManager::ApplyDeferredReleases(vaddr, size); // (raiz8: the bytes this read is for, whatever path released them)
 		if (r1 != 0) FaltasReciclado::g_rb_release.fetch_add(__rdtsc() - r1, std::memory_order_relaxed);
+		if (fases_rb)
+			F0Measure::NotaFaseRb(F0Measure::RbLiberar,
+			                      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - l1).count());
 		return;
 	}
 	LiveCounters::Add(GuestGpu::IsGpuThread() ? LiveCounters::SyncReadsRender : LiveCounters::SyncReadsGuest);
 	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write] {
 		ReadMemoryOnGpu(vaddr, size, is_write);
 	});
+	if (!GuestGpu::IsGpuThread() && F0Measure::WaitsOn()) F0Measure::TurnoASincrona(); // (pico-causa5)
 	if (!GuestGpu::IsGpuThread()) PageManager::ApplyDeferredReleases(vaddr, size); // (raiz8: as above)
 }
 

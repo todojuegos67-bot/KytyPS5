@@ -2138,6 +2138,14 @@ uint32_t SettleChunkBitsFix(uint64_t bits_at, uint64_t mask2_at, uint64_t bytes,
 	const Cadena::Espera cadena_bits(Cadena::KBits, reinterpret_cast<const void*>(uintptr_t {0x900a1f290ull})); // (paso-largo)
 	const MedirCull::Asentado medir_cull; // (medir-cull, KYTY_MEDIR_CULL=1: entrada/salida del asentado; apagado: un bool)
 	const auto start  = std::chrono::steady_clock::now();
+	// (pico-causa5, KYTY_ESPERAS) Las fases de las lecturas de este asentado (turno del render, GPU, copia, liberar) a la
+	// suma del cull del fotograma de [pico-causa].
+	struct FasesCull {
+		bool                 on = F0Measure::WaitsOn();
+		F0Measure::FasesRb   antes;
+		FasesCull() { if (on) F0Measure::FasesRbFoto(&antes); }
+		~FasesCull() { if (on) F0Measure::NotaCullFases(antes); }
+	} fases_cull;
 	CullBits::SettleBegin(); // (cull-bits)
 	// (paso 2b, KYTY_CULL_NATIVO_AB) Bits que escribio la CPU (cull nativo) en paginas sin vigilar y sin bytes de la GPU
 	// pendientes: no hay nada que traer ni esperar; el asentado se salta. Si no, como siempre (contado).
