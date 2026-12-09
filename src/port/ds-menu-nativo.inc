@@ -1459,8 +1459,8 @@ void NativeTick() {
 			continue;
 		}
 		r.pending = v;
-		if (r.live == 'v') apply_due = true; // (modo-ps5 3) Modo PS5: al elegirlo, sin APLICAR (en la siguiente lectura de S)
-		std::printf("[menu-nativo] %s: %s elegido%s\n", r.id, name, r.live == 'v' ? " (se aplica solo)" : "");
+		// (modo-ps5 4) Modo PS5: pendiente como las demas filas; se aplica (y reescribe las filas) al pulsar APLICAR CAMBIOS
+		std::printf("[menu-nativo] %s: %s elegido%s\n", r.id, name, r.live == 'v' ? " (pendiente: se aplica con APLICAR CAMBIOS)" : "");
 		std::fflush(stdout);
 	}
 	if (apply_now) {
@@ -1602,7 +1602,7 @@ void NativeTick() {
 					const bool ok   = WriteRowInS(o.id, want);
 					if (ok) o.last = want;
 				}
-				std::printf("[menu-nativo] MODOPS5 %s: convars, efectos y filas al momento (rt_off=%d); reescalador, 3D, FG, tope de FPS y Modo Souls los del "
+				std::printf("[menu-nativo] MODOPS5 %s: convars, efectos y filas con APLICAR (rt_off=%d); reescalador, 3D, FG, tope de FPS y Modo Souls los del "
 				            "jugador; reinicio: nada\n", mode.c_str(), PortLive::rt_off.load());
 			} else {
 				std::printf("[menu-nativo] MODOPS5 personalizado: los ajustes se quedan como estan\n");
