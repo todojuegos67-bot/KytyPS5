@@ -537,6 +537,13 @@ struct Lista {
 	bool                  fusionada  = false;
 	uint64_t              t_envio_ns = 0;
 	uint32_t              garantia   = 0; // (12-09m) draws que el juego ya NO emite: si la lista no se ejecuta, se pierden
+	// (escena-pura 10) VARIOS TRAMOS EN UNA LISTA: cortes[i] = primer paso DESPUES del segmento i (Segmento). Cada segmento
+	// se asocia a su sitio de la DCB (AsociarTramos) y el hilo de render ejecuta SOLO sus pasos al llegar ahi (TomarTramo
+	// fija [siguiente, hasta)). La lista vuelve a la reserva cuando todos sus segmentos se ejecutaron o se soltaron.
+	std::vector<uint32_t> cortes;
+	uint32_t              hasta      = ~0u;
+	bool                  segmentada = false;
+	std::atomic<uint32_t> seg_pend {0};
 };
 // (12-09m) DRAWS PERDIDOS: listas con garantia (el juego dejo de emitir esos draws) que no se ejecutaron entera (descartada
 // tras el ancla, tramo rechazado/viejo, recurso que no se pudo transitar). Tiene que ser 0; quien pone la garantia lo
@@ -710,6 +717,10 @@ inline std::vector<Lista*> g_libres;
 	l->rec_pend   = 0;
 	l->garantia   = 0;
 	l->siguiente  = 0;
+	l->cortes.clear();
+	l->hasta      = ~0u;
+	l->segmentada = false;
+	l->seg_pend.store(0, std::memory_order_relaxed);
 	l->fusionada  = false;
 	l->t_envio_ns = 0;
 	l->abierto    = VK_NULL_HANDLE;
@@ -824,6 +835,15 @@ inline void Cerrar(Lista* l) {
 	l->estado.store(1, std::memory_order_release);
 }
 
+// (escena-pura 10) Cierra el segmento en curso de la lista: lo grabado desde el corte anterior es el segmento N (devuelve
+// N). El siguiente Comandos(l) abre un buffer nuevo (cada segmento se ejecuta en su sitio de la DCB).
+inline uint32_t Segmento(Lista* l) {
+	if (l == nullptr) return 0;
+	CerrarTramo(l);
+	l->cortes.push_back(static_cast<uint32_t>(l->pasos.size()));
+	return static_cast<uint32_t>(l->cortes.size() - 1);
+}
+
 inline void Liberar(Lista* l);
 // (12-08) `fn(p)` se llamara cuando la GPU ya no pueda usar nada de la lista `l` (al reciclar su trozo: K fotogramas
 // despues, con la lista enviada o descartada y su marca de GPU completada). Sin lista/ranura: la lista no se puede
@@ -858,8 +878,10 @@ inline void AlReciclar(Lista* l, void (*fn)(void*), void* p) {
 }
 // Una lista que NO se va a enviar (el pase volvio al camino de siempre a mitad): libera su trozo. Sus bufferes no se
 // ejecutan nunca; el pool se recicla igual.
+inline void SoltarSeg(Lista* l);
 inline void Descartar(Lista* l) {
 	if (l == nullptr) return;
+	if (l->segmentada) return SoltarSeg(l); // (un segmento que no se ejecuta: el emulador traduce su PM4; los demas siguen)
 	Perdida(l);
 	CerrarTramo(l);
 	l->estado.store(2, std::memory_order_relaxed);
@@ -1082,7 +1104,8 @@ inline bool Enviar(Lista* l) {
 		l->fusionada = true;
 	}
 	// 3) sus pasos en orden (desde donde se quedo)
-	for (; l->siguiente < l->pasos.size(); ++l->siguiente) {
+	const uint32_t fin_pasos = std::min<uint32_t>(l->hasta, static_cast<uint32_t>(l->pasos.size()));
+	for (; l->siguiente < fin_pasos; ++l->siguiente) {
 		const Paso& p = l->pasos[l->siguiente];
 		switch (p.tipo) {
 			case TipoPaso::Comandos:
@@ -1148,6 +1171,11 @@ inline bool Enviar(Lista* l) {
 	const uint64_t m = MarcaEjecutado();
 	uint64_t prev = f.marca_gpu.load(std::memory_order_relaxed);
 	while (m > prev && !f.marca_gpu.compare_exchange_weak(prev, m, std::memory_order_acq_rel)) {}
+	if (l->segmentada) { // (un segmento hecho; la lista se libera con el ultimo)
+		Suma(CEnviarNs, AhoraNs() - t0);
+		SoltarSeg(l);
+		return true;
+	}
 	l->garantia = 0;
 	l->estado.store(2, std::memory_order_relaxed);
 	Liberar(l);
@@ -1171,11 +1199,43 @@ struct Tramo {
 	uint32_t              dw  = 0, w0 = 0, wfin = 0;
 	uint64_t              fot = 0;
 	bool                  ancla = false; // (sombras puras: punto en el cursor de la DCB, aun sin escribir: sin cotejo de palabras)
+	uint32_t              seg   = ~0u;   // (escena-pura 10) segmento de una lista con varios; ~0u: la lista entera
 };
 constexpr uint32_t           TramosN = 1024; // (12-08d: varios tramos por cascada de sombras)
 inline Tramo                 g_tramos[TramosN];
 inline std::atomic<uint32_t> g_tramos_n {0};
 [[nodiscard]] inline uint32_t TramoSlot(uint64_t a) { return static_cast<uint32_t>(((a >> 2u) * 0x9E3779B97F4A7C15ull) >> 54u); }
+
+// Alta de un tramo en el registro (sin descartar nada si no cabe).
+inline bool RegistrarTramo(Lista* l, const uint32_t* inicio, uint32_t dw, bool ancla, uint32_t seg) {
+	const auto a = reinterpret_cast<uint64_t>(inicio);
+	for (uint32_t k = 0, i = TramoSlot(a); k < 16; ++k, i = (i + 1) & (TramosN - 1)) {
+		uint64_t libre = 0;
+		if (!g_tramos[i].clave.compare_exchange_strong(libre, 1, std::memory_order_acquire)) continue;
+		Tramo& t = g_tramos[i];
+		t.l      = l;
+		t.dw     = dw;
+		t.ancla  = ancla && dw == 0;
+		t.seg    = seg;
+		t.w0     = t.ancla ? 0u : inicio[0];
+		t.wfin   = t.ancla ? 0u : inicio[dw != 0 ? dw - 1 : 0];
+		t.fot    = g_fot.load(std::memory_order_relaxed);
+		g_tramos_n.fetch_add(1, std::memory_order_relaxed);
+		t.clave.store(a, std::memory_order_release);
+		return true;
+	}
+	return false;
+}
+// (escena-pura 10) Un segmento de una lista con varios ya ejecutado o soltado: con el ultimo, la lista vuelve a la reserva
+// (su marca de GPU ya la subio cada segmento ejecutado en Enviar). Cualquier hilo.
+inline void SoltarSeg(Lista* l) {
+	if (l->seg_pend.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+	l->garantia   = 0;
+	l->segmentada = false;
+	l->estado.store(2, std::memory_order_relaxed);
+	Liberar(l);
+	Suma(CListas);
+}
 
 // (Hilo del juego, tras Cerrar) La lista `l` sustituye al tramo de `dw` palabras que empieza en `inicio` (en su DCB,
 // contiguo en un bloque). false: no cabe en el registro (la lista se descarta; el tramo se traduce como siempre).
@@ -1188,25 +1248,42 @@ inline bool AsociarTramo(Lista* l, const uint32_t* inicio, uint32_t dw, bool anc
 		Descartar(l);
 		return false;
 	}
-	const auto a = reinterpret_cast<uint64_t>(inicio);
-	for (uint32_t k = 0, i = TramoSlot(a); k < 16; ++k, i = (i + 1) & (TramosN - 1)) {
-		uint64_t libre = 0;
-		if (!g_tramos[i].clave.compare_exchange_strong(libre, 1, std::memory_order_acquire)) continue;
-		Tramo& t = g_tramos[i];
-		t.l      = l;
-		t.dw     = dw;
-		t.ancla  = ancla && dw == 0;
-		t.w0     = t.ancla ? 0u : inicio[0];
-		t.wfin   = t.ancla ? 0u : inicio[dw != 0 ? dw - 1 : 0];
-		t.fot    = g_fot.load(std::memory_order_relaxed);
-		g_tramos_n.fetch_add(1, std::memory_order_relaxed);
-		t.clave.store(a, std::memory_order_release);
-		return true;
-	}
+	if (RegistrarTramo(l, inicio, dw, ancla, ~0u)) return true;
 	Suma(CTramosRech);
 	l->garantia = 0; // (idem)
 	Descartar(l);
 	return false;
+}
+// (escena-pura 10) VARIOS TRAMOS de una sola lista (ya Cerrar-ada, con n == cortes.size() segmentos): el segmento i
+// sustituye al tramo [s[i].inicio, +s[i].dw) de la DCB. Se ejecutan en el orden de la DCB, cada uno en su sitio, sin
+// reordenar nada. ok[i]: asociado (si no, el emulador traduce ese tramo como siempre). Devuelve cuantos se asociaron;
+// con 0 la lista ya se devolvio. La lista se libera sola cuando el ultimo segmento se ejecuta o se suelta.
+struct TramoDcb {
+	const uint32_t* inicio = nullptr;
+	uint32_t        dw     = 0;
+};
+inline uint32_t AsociarTramos(Lista* l, const TramoDcb* s, uint32_t n, bool* ok) {
+	for (uint32_t i = 0; i < n; ++i) ok[i] = false;
+	if (l == nullptr) return 0;
+	if (!Hibrido() || n == 0 || n != l->cortes.size()) {
+		l->garantia = 0;
+		Descartar(l);
+		return 0;
+	}
+	l->segmentada = true;
+	l->seg_pend.store(n + 1u, std::memory_order_release); // (+1: guarda de este hilo mientras asocia)
+	uint32_t hechos = 0;
+	for (uint32_t i = 0; i < n; ++i) {
+		if (s[i].inicio != nullptr && s[i].dw != 0 && RegistrarTramo(l, s[i].inicio, s[i].dw, false, i)) {
+			ok[i] = true;
+			++hechos;
+		} else {
+			Suma(CTramosRech);
+			(void)l->seg_pend.fetch_sub(1, std::memory_order_acq_rel); // (nunca el ultimo: queda la guarda)
+		}
+	}
+	SoltarSeg(l); // (la guarda)
+	return hechos;
 }
 // Un punto (dw = 0): ver AsociarTramo.
 inline bool AsociarPunto(Lista* l, const uint32_t* paquete) { return AsociarTramo(l, paquete, 0); }
@@ -1225,6 +1302,7 @@ inline bool AsociarAncla(Lista* l, const uint32_t* cursor) { return AsociarTramo
 		if (!t.clave.compare_exchange_strong(c, 1, std::memory_order_acquire)) continue;
 		Lista*         l    = t.l;
 		const uint32_t dw   = t.dw;
+		const uint32_t seg  = t.seg;
 		const bool     vale = t.ancla ? quedan != 0
 		                              : dw <= quedan && quedan != 0 && paquete[0] == t.w0 && paquete[dw != 0 ? dw - 1 : 0] == t.wfin;
 		t.l                 = nullptr;
@@ -1236,6 +1314,10 @@ inline bool AsociarAncla(Lista* l, const uint32_t* cursor) { return AsociarTramo
 			return nullptr;
 		}
 		Suma(CTramosDcb);
+		if (seg != ~0u && seg < l->cortes.size()) { // (solo los pasos de ese segmento)
+			l->siguiente = seg == 0 ? 0u : l->cortes[seg - 1];
+			l->hasta     = l->cortes[seg];
+		}
 		*dw_out = dw;
 		return l;
 	}

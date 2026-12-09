@@ -460,6 +460,7 @@ struct CuentaN {
 	std::atomic<uint64_t> pases {0}, entradas {0}, nativos {0}, juego {0}, ns {0}, tramos {0}, tramos_mal {0}, sin_cero {0};
 	// (coste por fases, ns: lectura del pase, anotar entradas, grabar listas, asociar/registrar)
 	std::atomic<uint64_t> f_pase {0}, f_anotar {0}, f_grabar {0}, f_asociar {0};
+	std::atomic<uint64_t> listas {0}; // (10) listas de Vulkan (una por pase con varias corridas: un segmento por corrida)
 	// ("malla" por que: [0] indices, [1] flujo del VS; por MallaNativa::EstadoRango: 0 fuera de bloque, 1 rango mas largo
 	// que el bloque, 2 sin VkBuffer aun, 3 fallido/sin presupuesto, 4 liberado en RAM, 5 listo; [6] ranura sin extern/0 B,
 	// [7] flujo de mas de kMaxFlujoBytes)
@@ -1500,31 +1501,44 @@ void Destinos(const Pase& p, EscenaPuraReg::Info& in) {
 	                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
 }
 
-// Graba los draws [ini, fin) en una lista nueva. nullptr: no se pudo (nada grabado: el emulador traduce su PM4).
-RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Verif* verif) {
+// (lista nueva) Fijaciones de la entrada a la lista: se sueltan cuando la GPU acabo con ella (AlReciclar).
+RnEnvio::Lista* AbrirLista(Fijadas& fj) {
 	RnEnvio::Lista* l = RnEnvio::Abrir("escena-pura", true);
 	if (l == nullptr) return nullptr;
 	for (void* b: fj.b) RnEnvio::AlReciclar(l, &MallasPuras::SoltarCb, b);
 	fj.b.clear();
 	for (uint64_t c: fj.pieles) RnEnvio::AlReciclar(l, &PielSoltarCb, reinterpret_cast<void*>(c)); // (cuando la GPU acabo)
 	fj.pieles.clear();
-	const auto&       D  = RnEnvio::D();
-	const VkImageView cv[6] = {Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 0, VK_IMAGE_ASPECT_COLOR_BIT),
-	                           Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 1, VK_IMAGE_ASPECT_COLOR_BIT),
-	                           Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 2, VK_IMAGE_ASPECT_COLOR_BIT),
-	                           Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 3, VK_IMAGE_ASPECT_COLOR_BIT),
-	                           Vista(l, p.rt[1].imagen, static_cast<VkFormat>(p.rt[1].formato), 0, VK_IMAGE_ASPECT_COLOR_BIT),
-	                           Vista(l, p.rt[2].imagen, static_cast<VkFormat>(p.rt[2].formato), 0, VK_IMAGE_ASPECT_COLOR_BIT)};
-	const bool        sten = p.prof.formato == VK_FORMAT_D32_SFLOAT_S8_UINT;
-	const VkImageView dv   = Vista(l, p.prof.imagen, static_cast<VkFormat>(p.prof.formato), 0,
-	                               VK_IMAGE_ASPECT_DEPTH_BIT | (sten ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u));
+	return l;
+}
+// Las vistas de los destinos del pase (una vez por lista: valen para todos sus segmentos).
+struct Vistas {
+	VkImageView cv[6] {};
+	VkImageView dv   = VK_NULL_HANDLE;
+	bool        sten = false;
+};
+bool CrearVistas(RnEnvio::Lista* l, const Pase& p, Vistas& v) {
+	v.cv[0] = Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 0, VK_IMAGE_ASPECT_COLOR_BIT);
+	v.cv[1] = Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 1, VK_IMAGE_ASPECT_COLOR_BIT);
+	v.cv[2] = Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 2, VK_IMAGE_ASPECT_COLOR_BIT);
+	v.cv[3] = Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 3, VK_IMAGE_ASPECT_COLOR_BIT);
+	v.cv[4] = Vista(l, p.rt[1].imagen, static_cast<VkFormat>(p.rt[1].formato), 0, VK_IMAGE_ASPECT_COLOR_BIT);
+	v.cv[5] = Vista(l, p.rt[2].imagen, static_cast<VkFormat>(p.rt[2].formato), 0, VK_IMAGE_ASPECT_COLOR_BIT);
+	v.sten  = p.prof.formato == VK_FORMAT_D32_SFLOAT_S8_UINT;
+	v.dv    = Vista(l, p.prof.imagen, static_cast<VkFormat>(p.prof.formato), 0, VK_IMAGE_ASPECT_DEPTH_BIT | (v.sten ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u));
+	bool ok = v.dv != VK_NULL_HANDLE;
+	for (VkImageView x: v.cv) ok = ok && x != VK_NULL_HANDLE;
+	return ok;
+}
+// Graba los draws [dib, dib + n) en el tramo de comandos en curso de `l` (barrera, BeginRendering ... EndRendering). Cada
+// segmento es un buffer propio: estado (pipeline, descriptores, dinamico) desde cero. false: la lista no vale (descartarla).
+bool GrabarDraws(RnEnvio::Lista* l, const Pase& p, const Vistas& vs, const Dib* dib, size_t n) {
+	const auto&        D    = RnEnvio::D();
+	const VkImageView* cv   = vs.cv;
+	const VkImageView  dv   = vs.dv;
+	const bool         sten = vs.sten;
 	const VkCommandBuffer cb = RnEnvio::Comandos(l);
-	bool                  ok = cb != VK_NULL_HANDLE && dv != VK_NULL_HANDLE;
-	for (VkImageView v: cv) ok = ok && v != VK_NULL_HANDLE;
-	if (!ok) {
-		RnEnvio::Descartar(l);
-		return nullptr;
-	}
+	if (cb == VK_NULL_HANDLE) return false;
 	{
 		VkMemoryBarrier2 mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
 		mb.srcStageMask  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
@@ -1600,8 +1614,7 @@ RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Ver
 		const RnEnvio::Subida su = RnEnvio::Subir(l, 4u * (uint64_t {d.nuv} + 64u + d.nup), 256);
 		if (su.cpu == nullptr) {
 			D.vkCmdEndRendering(cb);
-			RnEnvio::Descartar(l);
-			return nullptr;
+			return false;
 		}
 		const VkDeviceSize ov = (4u * uint64_t {d.nuv} + 255u) & ~VkDeviceSize {255};
 		std::memcpy(su.cpu, d.uv, 4u * d.nuv);
@@ -1615,8 +1628,7 @@ RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Ver
 			const RnEnvio::Subida sv = RnEnvio::Subir(l, d.fl[k].n, 256);
 			if (sv.cpu == nullptr || !LeeN(sv.cpu, d.fl[k].src, d.fl[k].n)) {
 				D.vkCmdEndRendering(cb);
-				RnEnvio::Descartar(l);
-				return nullptr;
+				return false;
 			}
 			bi[2 + k] = {sv.bufer, sv.offset, d.fl[k].n};
 		}
@@ -1660,14 +1672,53 @@ RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Ver
 		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
 	}
 	D.vkCmdEndRendering(cb);
+	return true;
+}
+
+// Graba los draws [ini, fin) en una lista nueva. nullptr: no se pudo (nada grabado: el emulador traduce su PM4).
+RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Verif* verif) {
+	RnEnvio::Lista* l = AbrirLista(fj);
+	if (l == nullptr) return nullptr;
+	Vistas vs;
+	if (!CrearVistas(l, p, vs) || !GrabarDraws(l, p, vs, dib, n)) {
+		RnEnvio::Descartar(l);
+		return nullptr;
+	}
 	if (verif != nullptr) {
-		CopiarMuestras(cb, p, verif->b[0]);
+		CopiarMuestras(RnEnvio::Comandos(l), p, verif->b[0]);
 		verif->refs.fetch_add(1, std::memory_order_acq_rel);
 		RnEnvio::AlReciclar(l, &VerifComparar, verif);
 	}
 	RnEnvio::Cerrar(l);
 	return l;
 }
+
+// (10) VARIOS TRAMOS EN UNA LISTA: las corridas nativas del pase (separadas por entradas que emite el juego) en UNA lista
+// con un segmento por corrida (RnEnvio::Segmento), cada uno asociado a su sitio de la DCB (AsociarTramos). Una sola
+// Abrir / juego de vistas / pool por pase en vez de uno por corrida. nullptr: no se pudo (todas al emulador, que ya las
+// tiene emitidas).
+struct Corrida {
+	uint64_t  i = 0, j = 0;
+	uint32_t* ini = nullptr;
+	uint32_t  dw  = 0;
+};
+RnEnvio::Lista* GrabarVarios(const Pase& p, const Dib* dib, const std::vector<Corrida>& cor, Fijadas& fj) {
+	RnEnvio::Lista* l = AbrirLista(fj);
+	if (l == nullptr) return nullptr;
+	Vistas vs;
+	bool   ok = CrearVistas(l, p, vs);
+	for (size_t c = 0; ok && c < cor.size(); ++c) {
+		ok = GrabarDraws(l, p, vs, dib + cor[c].i, cor[c].j - cor[c].i);
+		(void)RnEnvio::Segmento(l);
+	}
+	if (!ok) {
+		RnEnvio::Descartar(l);
+		return nullptr;
+	}
+	RnEnvio::Cerrar(l);
+	return l;
+}
+
 
 // (verificacion) La lista B: detras de lo que el emulador dibujo del mismo tramo, copia las mismas muestras.
 RnEnvio::Lista* GrabarCopia(const Pase& p, Verif* v) {
@@ -1733,6 +1784,12 @@ void InformeN() {
 	}
 	{
 		const auto A = [](const std::atomic<uint64_t>& x) { return static_cast<unsigned long long>(x.load()); };
+		const double nn = static_cast<double>(q.nativos.load());
+		std::printf("[escena-pura] (10) VARIOS TRAMOS POR LISTA: listas por pase %.2f, tramos por lista %.2f | grabar+asociar por draw "
+		            "nativo %.3f us (objetivo < 1.4)\n",
+		            static_cast<double>(q.listas.load()) / L,
+		            q.listas.load() == 0 ? 0.0 : static_cast<double>(q.tramos.load() + q.tramos_mal.load()) / static_cast<double>(q.listas.load()),
+		            nn == 0 ? 0.0 : static_cast<double>(q.f_grabar.load() + q.f_asociar.load()) / 1e3 / nn);
 		std::printf("[escena-pura] (6) ANIMADAS flujos por fotograma: skinning GPU %llu, fuente de la cola %llu (%.1f KB/pase) | al juego: "
 		            "skinning sin salida %llu, sin fuente %llu (cola %s), otro flujo %llu | retenidas %llu, caidas %llu | tabla k = "
 		            "estatica %llu\n",
@@ -1806,6 +1863,7 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 	uint64_t t_grabar = 0, t_asociar = 0;
 	const bool verif = g_verif_on && np % g_verif_n == 0;
 	uint64_t   hechos = 0, t_juego = 0; // (ns de la emision del juego: no son coste del gancho)
+	std::vector<Corrida> cor;           // (10) corridas nativas de este pase: UNA lista con un segmento por corrida
 	for (uint64_t i = 0; i < n;) {
 		uint64_t j = i;
 		while (j < n && si[j] == si[i]) ++j;
@@ -1824,11 +1882,17 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 		t_juego += AhoraNs() - tj;
 		uint32_t* const fin = cmd->cursor_up;
 		// tramo contiguo en el mismo bloque de la DCB (si el juego salto de bloque, lo traduce el emulador)
+		const bool cabe = ini != nullptr && fin > ini && cmd->bottom == fondo && static_cast<uint64_t>(fin - ini) < (1ull << 20u);
+		if (cabe && !verif) { // (10) se graba al final, con las demas corridas del pase, en la misma lista
+			cor.push_back({i, j, ini, static_cast<uint32_t>(fin - ini)});
+			i = j;
+			continue;
+		}
 		bool asociado = false;
-		if (ini != nullptr && fin > ini && cmd->bottom == fondo && static_cast<uint64_t>(fin - ini) < (1ull << 20u)) {
+		if (cabe) {
 			Fijadas todo;
 			for (uint64_t k = i; k < j; ++k) todo.Mover(fj[k]);
-			Verif* v = verif ? VerifNueva() : nullptr;
+			Verif* v = VerifNueva();
 			if (v != nullptr) {
 				v->ancho = ps.ancho, v->alto = ps.alto;
 				for (uint64_t k = i; k < j; ++k) v->pares[dib[k].par >> 6u] |= uint64_t {1} << (dib[k].par & 63u);
@@ -1879,6 +1943,46 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 			g_n.tramos_mal.fetch_add(1, std::memory_order_relaxed);
 		}
 		i = j;
+	}
+	if (!cor.empty()) {
+		// (10) UNA lista para todas las corridas del pase; cada segmento se ejecuta en su sitio de la DCB y salta su tramo,
+		// en el orden de la DCB (nada se reordena). Un segmento que no se asocie o que no valga al llegar (EscenaPuraAntes)
+		// lo traduce el emulador como siempre: los demas siguen.
+		Fijadas todo;
+		for (const Corrida& c: cor)
+			for (uint64_t k = c.i; k < c.j; ++k) todo.Mover(fj[k]);
+		const uint64_t  tg = AhoraNs();
+		RnEnvio::Lista* l  = GrabarVarios(ps, dib.data(), cor, todo);
+		SoltarMallas(todo);
+		const uint64_t ta = AhoraNs();
+		t_grabar += ta - tg;
+		if (l != nullptr) {
+			std::vector<RnEnvio::TramoDcb> sd(cor.size());
+			std::unique_ptr<bool[]>        ok(new bool[cor.size()]);
+			for (size_t c = 0; c < cor.size(); ++c) {
+				auto in = std::make_unique<EscenaPuraReg::Info>();
+				in->tex.assign(RnSombras::TexW, 0);
+				for (uint64_t k = cor[c].i; k < cor[c].j; ++k)
+					for (uint32_t t = 0; t < dib[k].ntx; ++t) in->tex[dib[k].txi[t] >> 6u] |= uint64_t {1} << (dib[k].txi[t] & 63u);
+				Destinos(ps, *in);
+				EscenaPuraReg::Registrar(cor[c].ini, std::move(in)); // (antes de asociar: el hilo de render la mira al llegar)
+				sd[c].inicio = cor[c].ini, sd[c].dw = cor[c].dw;
+			}
+			(void)RnEnvio::AsociarTramos(l, sd.data(), static_cast<uint32_t>(cor.size()), ok.get());
+			for (size_t c = 0; c < cor.size(); ++c) {
+				if (ok[c]) {
+					g_n.tramos.fetch_add(1, std::memory_order_relaxed);
+					hechos += cor[c].j - cor[c].i;
+				} else {
+					EscenaPuraReg::Quitar(cor[c].ini);
+					g_n.tramos_mal.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+		} else {
+			g_n.tramos_mal.fetch_add(cor.size(), std::memory_order_relaxed);
+		}
+		g_n.listas.fetch_add(1, std::memory_order_relaxed);
+		t_asociar += AhoraNs() - ta;
 	}
 	be[0] = b, be[1] = e;
 	g_n.nativos.fetch_add(hechos, std::memory_order_relaxed);
