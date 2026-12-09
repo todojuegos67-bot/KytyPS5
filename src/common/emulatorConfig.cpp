@@ -61,6 +61,18 @@ uint32_t GetControllerVibrationIntensity() {
 	return g_config->controller_vibration_intensity;
 }
 
+void SetControllerSpeakerVolume(uint32_t v) {
+	if (g_config != nullptr) {
+		g_config->controller_speaker_volume = v > 100 ? 100 : v;
+	}
+}
+
+void SetControllerVibrationIntensity(uint32_t v) {
+	if (g_config != nullptr) {
+		g_config->controller_vibration_intensity = v > 100 ? 100 : v;
+	}
+}
+
 PresentMode GetPresentMode() {
 	return g_config->present_mode;
 }

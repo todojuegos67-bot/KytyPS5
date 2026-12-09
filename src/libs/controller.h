@@ -79,6 +79,12 @@ enum class Setting { SpeakerVolume, VibrationIntensity, TriggerEffectIntensity }
 
 void  CycleSetting(Setting setting);
 float GetSettingScale(Setting setting);
+// The game's pad-vibration audio port as SDL rumble when no DualSense plays it (RMS of the actuators, 0..1).
+void RumbleFromHaptics(float left, float right);
+// "[vibracion]" log on the first use of a source: 0 DualSense haptics, 1 haptics as rumble, 2 scePadSetVibration.
+void LogVibrationSource(int source);
+// After the vibration intensity changed (F1 menu): the motors at the new scale now.
+void ReapplyVibration();
 
 int KYTY_SYSV_ABI PadInit();
 int KYTY_SYSV_ABI PadOpen(int user_id, int type, int index, const void* param);

@@ -1,6 +1,8 @@
 // Marvel's Wolverine PC port: the launcher before the game and the in-game options menu (F1), both built from the
 // same option rows (BuildTabs), so they offer exactly the same settings.
 #include "kernel/gameSettingsGuard.h"
+#include "common/emulatorConfig.h"
+#include "libs/controller.h"
 #include "common/portHooks.h"
 #include "port-wolv/wv-i18n.h"
 #include "port-wolv/wv-port.h"
@@ -2019,6 +2021,10 @@ enum class Nav { None, Up, Down, Left, Right, TabPrev, TabNext, Accept, Close };
 void Saved() {
 	SaveSettings(g_rt.ini_path, g_settings);
 	::Kernel::GameSettingsGuard::SetTargets(GameSettingsSpec(g_settings)); // Imagen: into the game's memory now
+	// Mandos: vibration and pad speaker at once (the rumble / haptics read the config on every buffer).
+	Config::SetControllerVibrationIntensity(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.vibration.c_str()), 0, 100)));
+	Config::SetControllerSpeakerVolume(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.pad_volume.c_str()), 0, 100)));
+	Libs::Controller::ReapplyVibration();
 	g_flash    = T("Guardado. Se aplica al reiniciar el juego.");
 	g_flash_ms = SDL_GetTicks();
 }

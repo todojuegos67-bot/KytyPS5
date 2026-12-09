@@ -14,6 +14,7 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <magic_enum.hpp>
@@ -597,6 +598,28 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 			    gain);
 			controller_uses_bluetooth =
 			    Controller::DualSenseHaptics::UsesBluetooth(port.haptics);
+		}
+		if (controller_queued_us != 0 && port.type == AUDIO_OUT_PORT_TYPE_VIBRATION) {
+			Controller::LogVibrationSource(0);
+		}
+		if (controller_queued_us == 0 && port.type == AUDIO_OUT_PORT_TYPE_VIBRATION &&
+		    params[i].data != nullptr && port.samples_num > 0 && port.channels_num > 0) {
+			// No DualSense played the actuators (Xbox / generic pad, or no DualSense audio endpoint): their loudness
+			// drives the rumble motors (Controller::RumbleFromHaptics; the vibration setting scales it there).
+			const int    ch = port.channels_num;
+			const bool   fl = FormatIsFloat(port.format);
+			double       sum[2] {0.0, 0.0};
+			const size_t n  = port.samples_num;
+			for (size_t k = 0; k < n; k++) {
+				for (int c = 0; c < std::min(ch, 2); c++) {
+					const double v = fl ? static_cast<const float*>(params[i].data)[k * ch + c]
+					                    : static_cast<const int16_t*>(params[i].data)[k * ch + c] / 32768.0;
+					sum[c] += v * v;
+				}
+			}
+			const float l = static_cast<float>(std::sqrt(sum[0] / n) * port.volume[0] / 32768.0);
+			const float r = ch > 1 ? static_cast<float>(std::sqrt(sum[1] / n) * port.volume[1] / 32768.0) : l;
+			Controller::RumbleFromHaptics(l, r);
 		}
 		if (controller_queued_us == 0) {
 			// No DualSense took it (e.g. it was unplugged); a pad speaker port plays on the main

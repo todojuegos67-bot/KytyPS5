@@ -97,6 +97,9 @@ const std::string& GetAudioInputDevice();
 const std::optional<ControllerColor>& GetControllerColor();
 uint32_t GetControllerSpeakerVolume();
 uint32_t GetControllerVibrationIntensity();
+// The port's F1 menu: live changes (0..100, clamped).
+void     SetControllerSpeakerVolume(uint32_t v);
+void     SetControllerVibrationIntensity(uint32_t v);
 PresentMode GetPresentMode();
 int32_t GetGpuIndex();
 bool     FullscreenEnabled();

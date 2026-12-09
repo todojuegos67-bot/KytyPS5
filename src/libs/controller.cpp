@@ -18,6 +18,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include <vector>
 
 namespace Libs::Controller {
@@ -114,11 +117,15 @@ public:
 	void ResetInputState();
 	void ReleaseHostPads();
 	void GetConnectionInfo(bool* flag, int* count);
-	void SetVibration(uint8_t large_motor, uint8_t small_motor);
+	void SetVibration(uint8_t large_motor, uint8_t small_motor, uint32_t duration_ms = RUMBLE_DURATION_MS);
 	int  GetActiveControllerId();
 	void SetLightBar(uint8_t r, uint8_t g, uint8_t b);
 	bool SetTriggerEffect(const PadTriggerEffectParam& param);
 	void  CycleSetting(Setting setting);
+	void  ReapplyVibration() {
+		Common::LockGuard lock(m_mutex);
+		ApplyVibration();
+	}
 	float GetSettingScale(Setting setting) const;
 	void ReadState(ControllerState* state, bool* flag, int* count);
 	int  ReadStates(ControllerState* states, int states_num, bool* flag, int* count);
@@ -667,10 +674,10 @@ void GameController::ReleaseHostPads() {
 	CheckActive();
 }
 
-void GameController::SetVibration(uint8_t large_motor, uint8_t small_motor) {
+void GameController::SetVibration(uint8_t large_motor, uint8_t small_motor, uint32_t duration_ms) {
 	Common::LockGuard lock(m_mutex);
 	m_vibration       = {large_motor, small_motor};
-	m_vibration_until = SDL_GetTicks() + RUMBLE_DURATION_MS;
+	m_vibration_until = SDL_GetTicks() + duration_ms;
 	ApplyVibration();
 }
 
@@ -1041,6 +1048,82 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 	return ret_num;
 }
 
+// Wolverine (Ghidra, eboot): it imports no scePadSetVibration (NID yFVnOdGxvZY absent); its only pad output is
+// scePadSetTriggerEffect (2JgFB2n9oUM) and the DualSense haptics as audio: sceAudioOut2PortCreate (JK2wamZPzwM) at
+// 0x4b9a9 with port_type 6 (pad vibration), data_format 0x200 (float stereo), 48000 Hz, fed by sceAudioOut2ContextPush.
+// DualSenseHaptics::Queue plays that only on a DualSense with its audio endpoint (USB) or Bluetooth HID; anything else
+// (an Xbox / generic pad, a DualSense whose endpoint Windows does not expose) stayed still. Here the actuators'
+// loudness (RMS per channel: left -> large motor, right -> small motor) drives the SDL rumble motors instead, scaled by
+// the vibration setting (launcher / F1 "vibracion", through ApplyVibration). KYTY_WOLV_RUMBLE=0 turns it off.
+bool HapticRumbleEnabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_WOLV_RUMBLE");
+		return v == nullptr || *v != '0';
+	}();
+	return on;
+}
+
+void LogVibrationSource(int source) {
+	static std::atomic<uint32_t> logged {0};
+	const uint32_t               bit = 1u << source;
+	if ((logged.fetch_or(bit, std::memory_order_relaxed) & bit) != 0) {
+		return;
+	}
+	static const char* const NAMES[] = {
+	    "hapticos del juego (puerto de audio PAD vibracion) tocados en los actuadores del DualSense",
+	    "hapticos del juego convertidos a rumble SDL (motores grande/pequeno; mando sin audio DualSense)",
+	    "scePadSetVibration del juego (rumble SDL)"};
+	std::printf("[vibracion] primer uso: %s; intensidad %u %%%s\n", NAMES[source],
+	            Config::GetControllerVibrationIntensity(),
+	            source == 1 && !HapticRumbleEnabled() ? " (KYTY_WOLV_RUMBLE=0: apagado)" : "");
+	std::fflush(stdout);
+}
+
+void RumbleFromHaptics(float left, float right) {
+	if (g_controller == nullptr || !HapticRumbleEnabled()) {
+		return;
+	}
+	static const float gain = [] {
+		const char* v = std::getenv("KYTY_HAPTIC_RUMBLE_GAIN");
+		const float g = v != nullptr ? static_cast<float>(std::atof(v)) : 4.0f;
+		return g > 0.0f ? g : 4.0f;
+	}();
+	const auto to_motor = [](float x) {
+		x *= gain;
+		if (!std::isfinite(x) || x < 0.02f) {
+			return 0; // noise floor: still
+		}
+		return static_cast<int>(std::min(x, 1.0f) * 255.0f + 0.5f);
+	};
+	const int large = to_motor(left);
+	const int small = to_motor(right);
+	// Called from the audio thread per buffer (~10 ms): send only on a real change, or every 100 ms while it plays
+	// (the motors get a 300 ms lifetime, so they stop by themselves if the game stops pushing the port).
+	static std::mutex mutex;
+	std::lock_guard   lock(mutex);
+	static int        last_large = 0, last_small = 0;
+	static uint64_t   last_sent  = 0;
+	const uint64_t    now        = SDL_GetTicks();
+	const bool        changed    = std::abs(large - last_large) > 6 || std::abs(small - last_small) > 6 ||
+	                     ((large == 0) != (last_large == 0)) || ((small == 0) != (last_small == 0));
+	if (!changed && (large == 0 && small == 0 || now - last_sent < 100)) {
+		return;
+	}
+	last_large = large;
+	last_small = small;
+	last_sent  = now;
+	if (large != 0 || small != 0) {
+		LogVibrationSource(1);
+	}
+	g_controller->SetVibration(static_cast<uint8_t>(large), static_cast<uint8_t>(small), 300);
+}
+
+void ReapplyVibration() {
+	if (g_controller != nullptr) {
+		g_controller->ReapplyVibration();
+	}
+}
+
 int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 	PRINT_NAME();
 
@@ -1055,6 +1138,7 @@ int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 	     "\t small_motor = %d\n",
 	     static_cast<int>(param->large_motor), static_cast<int>(param->small_motor));
 
+	LogVibrationSource(2);
 	g_controller->SetVibration(param->large_motor, param->small_motor);
 
 	return OK;
