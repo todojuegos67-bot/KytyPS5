@@ -340,6 +340,36 @@ class Wave:
             elif op == 's_andn2_b64':
                 a = mask_of(o[1]); b = mask_of(o[2])
                 exec_ = a & ~b
+            elif op in ('s_and_b32', 's_or_b32', 's_xor_b32', 's_lshr_b32', 's_lshl_b32', 's_add_u32', 's_sub_u32', 's_mul_i32',
+                        's_andn2_b32', 's_bfe_u32', 's_sub_i32'):  # (12-09n: escalares de 32 bits de 01e5b430 / 51962496)
+                d = reg(o[0])
+                def sv(q):
+                    r = reg(q)
+                    return S[r[1]] if r else const_bits(q)
+                a, b = sv(o[1]), sv(o[2])
+                if op == 's_and_b32': r_ = a & b
+                elif op == 's_or_b32': r_ = a | b
+                elif op == 's_xor_b32': r_ = a ^ b
+                elif op == 's_andn2_b32': r_ = a & ~b
+                elif op == 's_lshr_b32': r_ = a >> (b & 31)
+                elif op == 's_lshl_b32': r_ = a << (b & 31)
+                elif op == 's_add_u32': r_ = a + b
+                elif op in ('s_sub_u32', 's_sub_i32'): r_ = a - b
+                elif op == 's_mul_i32': r_ = a * b
+                else: r_ = (a >> (b & 31)) & ((1 << ((b >> 16) & 0x7f)) - 1) if ((b >> 16) & 0x7f) < 32 else a >> (b & 31)
+                if op == 's_add_u32': scc = r_ > 0xffffffff
+                elif op == 's_sub_u32': scc = b > a
+                elif op == 's_sub_i32': scc = False  # (desbordamiento con signo: no se usa)
+                elif op != 's_mul_i32': scc = (r_ & 0xffffffff) != 0
+                S[d[1]] = r_ & 0xffffffff
+                sl_addr.pop(d[1], None)
+            elif op == 's_cbranch_scc1':
+                if scc: nxt = branch_target(I, i)
+            elif op == 's_cmp_eq_u32' or op == 's_cmp_lg_u32':
+                def sv2(q):
+                    r = reg(q)
+                    return S[r[1]] if r else const_bits(q)
+                scc = (sv2(o[0]) == sv2(o[1])) == (op == 's_cmp_eq_u32')
             elif op == 's_bitcmp1_b32':
                 scc = ((S[reg(o[0])[1]] >> int(o[1])) & 1) == 1
             elif op == 'exp':
@@ -508,6 +538,11 @@ class Wave:
                     elif op.startswith('v_cvt_pkrtz_f16_f32'):
                         a, b = vf(o[1]), vf(o[2])
                         r = np.array([rtz16(a[l]) | (rtz16(b[l]) << 16) for l in range(N)], dtype=np.uint32); isf = False
+                    elif op.startswith('v_cvt_u32_f32'):  # (12-09n) NaN -> 0, satura a [0, 2^32-1], trunca
+                        a = vf(o[1]).astype(np.float64)
+                        r = np.where(np.isnan(a), 0, np.clip(np.trunc(np.nan_to_num(a, nan=0.0)), 0, 4294967295)).astype(np.uint64).astype(np.uint32); isf = False
+                    elif op == 'v_lshl_or_b32':  # (12-09n)
+                        r = (((vu(o[1]).astype(np.uint64) << (vu(o[2]) & 31).astype(np.uint64)) & 0xffffffff).astype(np.uint32) | vu(o[3])).astype(np.uint32); isf = False
                     elif op.startswith('v_mov_b32'):
                         r = vu(o[1]); isf = False
                     elif op.startswith('v_cndmask_b32'):

@@ -380,7 +380,16 @@ int main(int argc, char** argv) {
 					            got[1], got[2], got[3], e[0], e[1], e[2], e[3]);
 				++malos;
 			}
-			if (!g_modo_p && g_p0 != e[4]) { // (los vs2p solo dan la posicion)
+			// (12-09n) param0 = dos f16 (pkrtz): un NaN con NaN, igual que en la posicion (el signo lo pone la FPU)
+			const auto nan16 = [](uint32_t h) { return (h & 0x7c00u) == 0x7c00u && (h & 0x3ffu) != 0; };
+			const auto igual16 = [&](uint32_t a, uint32_t b) {
+				for (int q = 0; q < 2; ++q) {
+					const uint32_t x = (a >> (16 * q)) & 0xffffu, y = (b >> (16 * q)) & 0xffffu;
+					if (x != y && !(nan16(x) && nan16(y))) return false;
+				}
+				return true;
+			};
+			if (!g_modo_p && !igual16(g_p0, e[4])) { // (los vs2p solo dan la posicion)
 				if (malos_p0 < 10) std::printf("caso %d carril %d: p0 %08x esperado %08x\n", casos, lane, g_p0, e[4]);
 				++malos_p0;
 			}
