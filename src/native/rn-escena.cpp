@@ -268,9 +268,24 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros) {
 	// (12-08e4) FRENO: si la escena lleva 256 ambitos sin sustituir ningun tramo, el hilo del juego graba 1 de cada 8 (los
 	// de =3 VERIFICAR siempre): lo demas lo traduce el emulador como siempre. Log 20261208-232218: 2,25 ms/f grabando listas
 	// que ANTES descartaba. Al primer tramo sustituido (ANTES) vuelve a grabarlos todos.
+	// (12-08e5) Por EXITO REAL: cada 256 ambitos, sustituidos / tramos registrados en esa ventana. Log 20261209-015105:
+	// el freno de 12-08e4 (cero sustituciones) no actuaba con 2 sustituciones y el hilo del juego gastaba 1,56 ms/f para
+	// un 2,4 %. Por debajo del 25 % se graba 1 de cada 8 ambitos (los de VERIFICAR siempre): sigue aprendiendo y midiendo.
 	{
-		const uint64_t sin = g_amb_sin_sust.fetch_add(1, std::memory_order_relaxed) + 1;
-		if (sin > 256 && !e.verificar && (sin % 8u) != 0) {
+		static std::atomic<uint64_t> amb {0}, ant_sust {0}, ant_pases {0};
+		const uint64_t               n = amb.fetch_add(1, std::memory_order_relaxed) + 1;
+		if ((n & 255u) == 0) {
+			const uint64_t s  = g_c[CSustituidos].load(std::memory_order_relaxed);
+			const uint64_t pz = g_c[CPases].load(std::memory_order_relaxed);
+			const uint64_t ds = s - ant_sust.exchange(s, std::memory_order_relaxed);
+			const uint64_t dp = pz - ant_pases.exchange(pz, std::memory_order_relaxed);
+			// (los tramos de la ventana se cuentan solo en los ambitos grabados: con el freno puesto son 1 de cada 8)
+			const uint32_t pct = dp != 0 ? static_cast<uint32_t>(100u * ds / dp) : 0u;
+			g_freno_pct.store(pct, std::memory_order_relaxed);
+			g_freno_div.store(pct < 25u ? 8u : 1u, std::memory_order_relaxed);
+		}
+		const uint32_t div = g_freno_div.load(std::memory_order_relaxed);
+		if (div > 1 && !e.verificar && (n % div) != 0) {
 			Suma(CJFreno);
 			Soltar(e);
 			return;
@@ -482,8 +497,10 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 			dm2[i] = v - ant_m2[i], ant_m2[i] = v;
 		}
 		std::printf("[escena-nativa] 12-08e4: indices/argumentos/buferes del VkBuffer de MALLA-NATIVA %llu | ambitos sin grabar "
-		            "por el freno (la escena no sustituye) %llu\n",
-		            u(d[CJMalla]), u(d[CJFreno]));
+		            "por el freno %llu (exito de la ultima ventana %u %%, se graba 1 de cada %u) | T# validados por identidad %llu\n",
+		            u(d[CJMalla]), u(d[CJFreno]), g_freno_pct.load(std::memory_order_relaxed),
+		            g_freno_div.load(std::memory_order_relaxed),
+		            u(g_et[EtTexIdentidad].load(std::memory_order_relaxed)));
 		std::printf("[escena-nativa] 12-08e indices: tipo 8 bits %llu, tipo otro %llu, tipo heredado (grabado) %llu, heredado "
 		            "mezclado %llu, ANTES tipo distinto %llu, sin direccion %llu, bufer de indices: ninguno %llu, no cubre %llu, sin "
 		            "alinear %llu | argumentos: ninguno %llu, no cubre %llu | usados con lectura de vuelta pendiente: indices %llu, "

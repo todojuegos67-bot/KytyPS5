@@ -5616,17 +5616,21 @@ int TextureCache::TryReuseSampledImageLibre(ImageId id, const ImageDesc& desc, u
 // (desc-mt) Como TryReuseSampledImageLibre pero sin especulacion ni escrituras: epoca exacta, slot vivo antes y despues
 // (las dos epocas iguales = no estaba a medio borrar ni a medio registrar).
 int TextureCache::PeekSampledImageMt(ImageId id, const ImageDesc& desc, uint64_t epoch, vk::ImageLayout& layout,
-                                     bool paginas) const {
+                                     bool paginas, bool identidad) const {
 	if (epoch == 0 || desc.type != BindingType::Texture || desc.info.data.Empty() || desc.info.IsDepth() ||
 	    desc.info.HasMetadata() || desc.info.HasStencil() || desc.info.tile_mode == Prospero::TileMode::kDepth)
 		return 0;
 	const uint64_t erase0  = m_erase_epoch.load(std::memory_order_acquire);
 	const uint64_t current = m_resolution_epoch.load(std::memory_order_acquire);
+	bool por_identidad = false;
 	if (epoch != current) {
 		if (!paginas) return 2;
 		bool       known = false;
 		const bool over  = RingRegistrationsSince(desc.info.data.address, desc.info.data.size, epoch, known);
-		if (!known || over) return 2;
+		if (!known || over) {
+			if (!identidad) return 2;
+			por_identidad = true;
+		}
 	}
 	const auto* image = m_slot_images.try_get(id);
 	const bool  ok    = image != nullptr && image->registered && !image->depth_id && !image->binding.needs_rebind &&
@@ -5638,7 +5642,7 @@ int TextureCache::PeekSampledImageMt(ImageId id, const ImageDesc& desc, uint64_t
 	    m_resolution_epoch.load(std::memory_order_acquire) != current)
 		return 0;
 	layout = vk::ImageLayout::eShaderReadOnlyOptimal; // (CommitBindings: imagen muestreada que no es destino ni general)
-	return 1;
+	return por_identidad ? 3 : 1;
 }
 
 bool TextureCache::TryReuseSampledImage(ImageId id, const ImageDesc& desc, uint64_t& epoch) {

@@ -145,8 +145,11 @@ public:
 	// de render. El "tocar" (frame_accessed_last, LRU) lo hace el hilo de render al confirmar (TryReuseSampledImage).
 	// (12-08e) `paginas`: con otra epoca vale si RingRegistrationsSince prueba que nada se registro ni quito sobre sus
 	// paginas desde `epoch` (como TryReuseSampledImage en modo paginas). 2 = fallo por la epoca (no 0).
+	// (12-08e5) `identidad`: si las paginas no lo prueban (el anillo ya no llega a esa epoca o hubo registros en esas
+	// paginas), vale igual si la imagen sigue registrada con el mismo respaldo y recursos, sin re-enlazar ni ser destino
+	// (lo que IsSampledImageCurrent mira para las cachés de la tabla XPR, sin cerrojo ni efectos); devuelve 3.
 	[[nodiscard]] int PeekSampledImageMt(ImageId id, const ImageDesc& desc, uint64_t epoch, vk::ImageLayout& layout,
-	                                     bool paginas = false) const;
+	                                     bool paginas = false, bool identidad = false) const;
 	// (tej-libre) RegistrationsSince(address, size, epoch) contestado con el anillo m_reg_ring a la pagina de los sellos
 	// (ImageEpochTable::kPageBits), sin m_lock. `known` false: el anillo no llega o se reescribia.
 	[[nodiscard]] bool RingRegistrationsSince(uint64_t address, uint64_t size, uint64_t epoch, bool& known) const;

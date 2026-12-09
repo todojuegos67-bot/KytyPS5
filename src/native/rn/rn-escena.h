@@ -148,13 +148,17 @@ enum ImgWhy : uint32_t { ImNoMuestreada, ImSinEstado, ImSinEntrada, ImEpoca, ImI
 inline std::atomic<uint64_t> g_img[ImN] {};
 // (12-08e3) T# / S# de la tabla propia de la escena (la publica APRENDER): encontrados, encontrados pero la imagen ya no
 // vale; S# encontrados. Trozos de aprender: traducidos, sin presupuesto este fotograma.
-enum EscTex : uint32_t { EtTexHit, EtTexMal, EtSmpHit, EtTexPub, EtSmpPub, EtTrozoHecho, EtTrozoSinPresupuesto, EtN };
+enum EscTex : uint32_t { EtTexHit, EtTexMal, EtSmpHit, EtTexPub, EtSmpPub, EtTrozoHecho, EtTrozoSinPresupuesto, EtTexIdentidad, EtN };
 inline std::atomic<uint64_t> g_et[EtN] {};
 // (12-08e3) "descriptores": desplazamiento de memoria fuera del shader data, sampler sin resolver, SRT aplanado vacio,
 // shader data vacio, Build (pool / disposicion). "buferes": desplazamiento >= 256 tras alinear, lectura de la CPU fallida
 // (copia al anillo), bufer > 4 KiB sin registrar, bufer de mas de maxStorageBufferRange.
 enum DescWhy : uint32_t { DwMemOff, DwSampler, DwFlat, DwSd, DwBuild, DwBufAlin, DwBufLee, DwBufSinReg, DwBufGrande, DwN };
 inline std::atomic<uint64_t> g_amb_sin_sust {0}; // (12-08e4) ambitos cerrados desde el ultimo tramo sustituido
+// (12-08e5) freno por exito real: cada 256 ambitos, % de tramos registrados que ANTES sustituyo; < 25 % -> el hilo del
+// juego graba 1 de cada g_freno_div ambitos (8), si no todos.
+inline std::atomic<uint32_t> g_freno_div {1};
+inline std::atomic<uint32_t> g_freno_pct {0};
 inline std::atomic<uint64_t> g_dw[DwN] {};
 inline void                  Suma(Cuenta c, uint64_t n = 1) { g_c[c].fetch_add(n, std::memory_order_relaxed); }
 

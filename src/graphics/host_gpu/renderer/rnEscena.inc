@@ -659,7 +659,6 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p, in
 	d->lista   = nullptr;
 	RnEscena::Suma(RnEscena::CNsEnviar, RnEnvio::AhoraNs() - t1);
 	RnEscena::Suma(RnEscena::CSustituidos);
-	RnEscena::g_amb_sin_sust.store(0, std::memory_order_relaxed);
 	RnEscena::Suma(RnEscena::CDNativos, d->draws);
 	RnEscena::t_saltar = p;
 	RnEscena::t_fin    = p->fin;
@@ -1393,7 +1392,14 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				if (const auto* te = static_cast<const TexE*>(g_tex_esc.Buscar(ClaveTex(prog.info.images[i], iv[i])));
 				    te != nullptr && te->value == iv[i]) {
 					vk::ImageLayout lay = vk::ImageLayout::eUndefined;
-					if (m_context.GetTextureCache().PeekSampledImageMt(te->binding.image_id, te->binding.desc, te->epoch, lay, true) == 1) {
+					// (12-08e5) antes solo con la prueba de paginas: con el streaming el anillo de registros (8192) no llegaba a
+					// la epoca de la entrada o tocaba sus paginas y la entrada "ya no valia" (log 20261209-015105: 20515 de
+					// 91639) aunque la imagen fuera la misma; ahora tambien por identidad (registrada, mismo respaldo y
+					// recursos, sin re-enlazar ni ser destino), como las cachés de la tabla XPR (IsSampledImageCurrent).
+					const int pk = m_context.GetTextureCache().PeekSampledImageMt(te->binding.image_id, te->binding.desc, te->epoch,
+					                                                              lay, true, true);
+					if (pk == 3) RnEscena::g_et[RnEscena::EtTexIdentidad].fetch_add(1, std::memory_order_relaxed);
+					if (pk == 1 || pk == 3) {
 						tb         = te->binding;
 						tb.layout  = lay;
 						de_escena  = true;
