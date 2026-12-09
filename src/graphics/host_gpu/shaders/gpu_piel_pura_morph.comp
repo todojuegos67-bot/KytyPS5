@@ -1,0 +1,5 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+// (piel-pura) CS de skinning con mezcla de formas cs_abf2e4efdcec565c (10 V#); cuerpo en gpu_piel_pura.glsl
+#define PIEL_MORPH 1
+#include "gpu_piel_pura.glsl"

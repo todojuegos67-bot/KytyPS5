@@ -1,0 +1,28 @@
+// (piel-pura, 12-09) API "skinning nativo hecho" para las sombras (rn-sombras-puras.cpp y quien lo necesite).
+// La implementa src/graphics/host_gpu/renderer/pielPura.inc (KYTY_PIEL_PURA=2).
+//
+// Que es: cada dispatch de skinning del juego (cs_4c68b8a405db2693, 7 V#, y cs_abf2e4efdcec565c, 10 V# con mezcla de
+// formas) que el renderer hace con su compute PROPIO (no el emulador) se apunta aqui con la base de su salida de
+// POSICION, que es la base48 del V# en const+0x50 = *(submalla+0x38)+0x30 (+k*0x60), es decir, el bufer de vertices
+// ya deformado que leen los draws de esa submalla. La del marco tangente es const+0x70 (*(sub+0x38)+0x68).
+//
+// Uso desde las sombras:
+//   PielPuraHechoInfo i;
+//   if (PielPuraHecho(base_pos, &i) && i.fotograma == PielPuraFotogramaRender()) -> esta submalla ya tiene su skinning
+//   nativo del fotograma en curso del render: la sombra puede leer esa salida sin pedir nada al juego.
+// Los dispatches que siguen yendo al emulador (o el 1/64 muestreado con KYTY_PIEL_PURA_VERIFICAR=1) NO se apuntan.
+// Sin candados: escribe solo el hilo de render (atomicos); se puede leer desde cualquier hilo. fotograma = numero de
+// fotograma del render + 1 (0 = nunca). Tabla de 8192 entradas, las de hace > 8 fotogramas se reutilizan.
+#pragma once
+#include <cstdint>
+
+struct PielPuraHechoInfo {
+	uint64_t fotograma = 0; // (FrameNumber() del render + 1 en que se hizo el ultimo dispatch nativo)
+	uint64_t base_tan  = 0; // (base48 de la salida del marco tangente, const+0x70)
+	uint32_t nverts    = 0;
+};
+
+// true si la submalla cuya salida de posicion empieza en base_pos_salida tuvo skinning nativo (alguna vez reciente).
+bool PielPuraHecho(uint64_t base_pos_salida, PielPuraHechoInfo* out);
+// Fotograma actual del render (+1), el mismo reloj que PielPuraHechoInfo::fotograma.
+uint64_t PielPuraFotogramaRender();

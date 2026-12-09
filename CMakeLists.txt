@@ -994,12 +994,14 @@ set(gpu_blit_shader_sources
 	"${gpu_tiler_shader_dir}/gpu_rn_sombras_uv.vert"
 	"${gpu_tiler_shader_dir}/gpu_rn_sombras_ps.frag"
 	"${gpu_tiler_shader_dir}/gpu_piel_pura.comp" # (piel-pura modo 2: el CS de skinning cs_4c68b8a405db2693 propio)
+	"${gpu_tiler_shader_dir}/gpu_piel_pura_morph.comp" # (piel-pura: variante de 10 V# cs_abf2e4efdcec565c)
 	# (sombras16) VS2: los VS complejos de las sombras traducidos (tools/rn/vs2/gen.py); incluyen rn_vs2_*.glsl
 	"${gpu_tiler_shader_dir}/gpu_rn_vs2_62823ff6.vert"
 	"${gpu_tiler_shader_dir}/gpu_rn_vs2_7e272ed2.vert"
 	"${gpu_tiler_shader_dir}/gpu_rn_vs2_fd43f583.vert"
 )
 file(GLOB gpu_blit_shader_includes CONFIGURE_DEPENDS "${gpu_tiler_shader_dir}/rn_vs2_*.glsl")
+list(APPEND gpu_blit_shader_includes "${gpu_tiler_shader_dir}/gpu_piel_pura.glsl")
 foreach(shader_source IN LISTS gpu_blit_shader_sources)
 	get_filename_component(shader_name "${shader_source}" NAME_WE)
 	set(shader_spv "${gpu_blit_generated_dir}/${shader_name}.spv")

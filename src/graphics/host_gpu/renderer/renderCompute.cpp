@@ -1185,11 +1185,13 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	PielPuraNat::Pendiente piel_pend; // (solo verificacion: se copia tras el dispatch del juego, al salir)
 	if (PielPuraNat::Modo() != 0 && Role() == 0 && Spec::Current() == nullptr && indirect_args == 0 &&
 	    (mode & (1u << 5u)) == 0 && sh_ctx.GetCs().cs_regs.data_addr != 0 && ShaderAddressValid(sh_ctx.GetCs().cs_regs.data_addr) &&
-	    ShaderHashAt(sh_ctx.GetCs().cs_regs.data_addr) == PielPuraNat::kHash) {
+	    (ShaderHashAt(sh_ctx.GetCs().cs_regs.data_addr) == PielPuraNat::kHash ||
+	     ShaderHashAt(sh_ctx.GetCs().cs_regs.data_addr) == PielPuraNat::kHash2)) {
 		bool hecho = false;
 		{
+			const bool morph = ShaderHashAt(sh_ctx.GetCs().cs_regs.data_addr) == PielPuraNat::kHash2;
 			const RenderLockGuard piel_lock(m_context.GetMutex());
-			hecho = PielPuraDispatch(m_context, buffer, sh_ctx, thread_group_x, thread_group_y, thread_group_z, piel_pend);
+			hecho = PielPuraDispatch(m_context, buffer, sh_ctx, thread_group_x, thread_group_y, thread_group_z, morph, piel_pend);
 		}
 		ResetBindings(); // (lo atado por el compute propio no es del emulador; tambien en verificacion)
 		if (hecho) {
