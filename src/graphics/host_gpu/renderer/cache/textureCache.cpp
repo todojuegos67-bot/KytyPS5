@@ -613,6 +613,8 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 	}, std::memory_order_relaxed);
 	::SombrasTex::g_soltar.store([](void* tc, uint32_t id) { static_cast<TextureCache*>(tc)->NatTexturaSoltar(id); },
 	                             std::memory_order_relaxed);
+	::SombrasTex::g_refijar.store([](void* tc, uint32_t id) { return static_cast<TextureCache*>(tc)->NatTexturaRefijar(id); },
+	                              std::memory_order_relaxed);
 	::SombrasTex::g_transitar.store([](void* tc, uint32_t id, uint32_t gen, uint64_t im, void* cmd) {
 		return static_cast<TextureCache*>(tc)->NatTexturaTransitar(id, gen, im, cmd);
 	}, std::memory_order_relaxed);
@@ -718,6 +720,14 @@ bool TextureCache::NatLimpiezaTransitar(uint64_t address, uint64_t vk_image, uin
 		return true;
 	}
 	return false;
+}
+
+bool TextureCache::NatTexturaRefijar(uint32_t id) {
+	std::lock_guard lk(m_nat_pin_mx);
+	const auto      it = m_nat_pins.find(id);
+	if (it == m_nat_pins.end() || it->second == 0) return false;
+	++it->second;
+	return true;
 }
 
 bool TextureCache::NatFijada(uint32_t id) {

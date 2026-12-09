@@ -922,6 +922,19 @@ bool VkListo() {
 	}
 	return g_vk.pipe != VK_NULL_HANDLE;
 }
+// (12-09i) La ultima imagen resuelta por T# + S# (hash), para reusarla si m_lock esta ocupado (ver TexCasDe).
+struct TexUlt {
+	SombrasTex::Textura x;
+	uint64_t            sampler = 0;
+	uint32_t            fot     = 0;
+};
+struct TexUlts {
+	std::mutex                           mx;
+	std::unordered_map<uint64_t, TexUlt> m;
+};
+TexUlts               g_tex_ult;
+constexpr uint32_t    kTexUltFot = 4; // (K=3 en vuelo + 1: aun fijada por alguna lista)
+std::atomic<uint64_t> g_tex_reusada {0};
 // (12-09h) La textura (T# + S#) de un PS que muestrea: la ya fijada en esta cascada, o buscada y fijada ahora. -1: no se
 // puede (cada draw que la pide cuenta su motivo y va al juego).
 int TexCasDe(Cas& s, const uint32_t* t, const uint32_t* smp) {
@@ -938,14 +951,38 @@ int TexCasDe(Cas& s, const uint32_t* t, const uint32_t* smp) {
 	std::memcpy(tc.t, t, 32);
 	std::memcpy(tc.smp, smp, 16);
 	uint32_t f = SombrasTex::FOcupada;
+	uint32_t fot = 0;
+	(void)Lee(fot, static_cast<uint64_t>(s.rc[2]) + 0x78);
 	if (SombrasTex::Buscar(t, &tc.x, &f)) {
 		tc.sampler = SombrasTex::Sampler(smp, tc.x.lod_ok);
 		if (tc.sampler != 0) {
+			{
+				std::lock_guard lk(g_tex_ult.mx);
+				g_tex_ult.m[hm] = TexUlt {tc.x, tc.sampler, fot};
+			}
 			s.tex.push_back(tc);
 			return static_cast<int>(s.tex.size() - 1);
 		}
 		SombrasTex::Soltar(tc.x.id);
 		f = SombrasTex::FSampler;
+	}
+	if (f == SombrasTex::FOcupada && fot != 0) {
+		// (12-09i, PARPADEO) m_lock ocupado: la MISMA imagen ya resuelta para este T# + S# hace <= kTexUltFot fotogramas,
+		// si sigue fijada por una lista en vuelo (su VkImage vive; Transitar comprueba al ejecutar que es la misma). Asi
+		// un draw que iba en nativo no salta al juego un fotograma por una espera ajena.
+		TexUlt u;
+		bool   hay = false;
+		{
+			std::lock_guard lk(g_tex_ult.mx);
+			if (const auto it = g_tex_ult.m.find(hm); it != g_tex_ult.m.end() && it->second.fot + kTexUltFot >= fot) u = it->second, hay = true;
+		}
+		if (hay && SombrasTex::Refijar(u.x.id)) {
+			tc.x       = u.x;
+			tc.sampler = u.sampler;
+			s.tex.push_back(tc);
+			g_tex_reusada.fetch_add(1, std::memory_order_relaxed);
+			return static_cast<int>(s.tex.size() - 1);
+		}
 	}
 	if (f >= SombrasTex::FallosN) f = SombrasTex::FOcupada;
 	g_tex_fallo[f].fetch_add(1, std::memory_order_relaxed);
@@ -953,10 +990,12 @@ int TexCasDe(Cas& s, const uint32_t* t, const uint32_t* smp) {
 	return -1;
 }
 
+thread_local Motivo t_mot = MOtro; // (12-09i) motivo del ultimo "al juego" de AnotarDraw en este hilo
 // Una entrada: true = anotada para el dibujo nativo (el juego no la emite). Solo lecturas de la RAM del juego.
-bool Anotar(Cas& s, uint64_t e) {
+bool AnotarDraw(Cas& s, uint64_t e) {
 	Cuenta&    k   = g_c[s.c];
 	const auto mal = [&](Motivo m) {
+		t_mot = m;
 		k.motivo[m].fetch_add(1, std::memory_order_relaxed);
 		return false;
 	};
@@ -1346,6 +1385,67 @@ bool Anotar(Cas& s, uint64_t e) {
 	return true;
 }
 
+// ---- (12-09i, PARPADEO) decision ESTABLE por draw entre fotogramas ----
+// Un mismo draw (objeto, malla, submalla, cascada) que un fotograma va en nativo y el siguiente al juego (o al reves)
+// parpadea: los dos caminos no dan exactamente los mismos texeles de profundidad. Si un draw que iba en nativo cae al
+// juego, se queda en el juego kPegajoso fotogramas seguidos (el doble en cada recaida, hasta kPegajosoMax), en vez de
+// alternar a saltos. Contador de ALTERNANCIAS por motivo (cambios respecto al fotograma anterior) para el log.
+struct Estab {
+	uint32_t fot = 0, juego_hasta = 0;
+	uint8_t  caidas = 0;
+	bool     nat    = false;
+};
+struct Estabs {
+	std::mutex                          mx;
+	std::unordered_map<uint64_t, Estab> m;
+	uint32_t                            poda = 0;
+	std::atomic<uint64_t>               alt[MotivosN + 1] {}; // ([MotivosN] = de juego a nativo)
+	std::atomic<uint64_t>               retenidos {0}, caidas {0};
+};
+Estabs             g_es;
+constexpr uint32_t kPegajoso    = 30;
+constexpr uint32_t kPegajosoMax = 960;
+
+bool Anotar(Cas& s, uint64_t e) {
+	uint64_t item = 0, it[3] {};
+	int32_t  sub_i = 0;
+	uint32_t fot   = 0;
+	if (!Lee(item, e + 8) || !LeeN(it, item, sizeof(it)) || !Lee(sub_i, e + 0x14) || !Lee(fot, static_cast<uint64_t>(s.rc[2]) + 0x78) || fot == 0)
+		return AnotarDraw(s, e);
+	uint64_t clave = 0xcbf29ce484222325ull;
+	for (const uint64_t x: {it[0], it[2], static_cast<uint64_t>(static_cast<uint32_t>(sub_i)), static_cast<uint64_t>(s.c)})
+		clave = (clave ^ x) * 0x100000001b3ull;
+	Estab ant;
+	{
+		std::lock_guard lk(g_es.mx);
+		if (fot >= g_es.poda + 600u || fot < g_es.poda) {
+			g_es.poda = fot;
+			for (auto i = g_es.m.begin(); i != g_es.m.end();) i = (i->second.fot + 600u < fot || i->second.fot > fot) ? g_es.m.erase(i) : std::next(i);
+		}
+		auto& st = g_es.m[clave];
+		ant      = st;
+		if (st.juego_hasta > fot) { // (retenido en el juego: sin alternar)
+			st.fot = fot, st.nat = false;
+			g_es.retenidos.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+	}
+	t_mot          = MOtro;
+	const bool nat = AnotarDraw(s, e);
+	const bool seguido = ant.fot != 0 && ant.fot != fot && ant.fot + 1u >= fot;
+	std::lock_guard lk(g_es.mx);
+	Estab&          st = g_es.m[clave];
+	if (seguido && ant.nat != nat) g_es.alt[nat ? MotivosN : t_mot].fetch_add(1, std::memory_order_relaxed);
+	if (!nat && st.nat && st.fot + 1u >= fot) { // (caida desde nativo: al juego varios fotogramas seguidos)
+		st.caidas = static_cast<uint8_t>(st.caidas < 5 ? st.caidas + 1 : 5);
+		const uint32_t n = kPegajoso << (st.caidas - 1u);
+		st.juego_hasta = fot + (n < kPegajosoMax ? n : kPegajosoMax);
+		g_es.caidas.fetch_add(1, std::memory_order_relaxed);
+	}
+	st.fot = fot, st.nat = nat;
+	return nat;
+}
+
 void SoltarTodas(Cas& s) {
 	for (void* b: s.fijadas) MallasPuras::Soltar(b);
 	s.fijadas.clear();
@@ -1633,6 +1733,17 @@ void Informe() {
 			            cl, static_cast<unsigned long long>(g_tex_par.load()), static_cast<unsigned long long>(g_tex_datos.load()),
 			            static_cast<unsigned long long>(g_tex_uv.load()), static_cast<unsigned long long>(g_tex_lod_sin.load()),
 			            static_cast<unsigned long long>(RnEnvio::g_tramos_sin_transito.load(std::memory_order_relaxed)));
+		}
+		{ // (12-09i) ALTERNANCIAS nativo <-> juego del mismo draw entre fotogramas seguidos (acumuladas, todas las cascadas)
+			char   al[900] {};
+			size_t a3 = 0;
+			for (uint32_t m = 0; m < MotivosN && a3 < sizeof(al) - 40; ++m)
+				a3 += static_cast<size_t>(std::snprintf(al + a3, sizeof(al) - a3, " %s %llu", kMotivo[m],
+				                                        static_cast<unsigned long long>(g_es.alt[m].load())));
+			std::printf("[sombras-puras] (12-09i) ALTERNANCIAS (draws que cambian respecto al fotograma anterior): a nativo %llu | al juego "
+			            "por motivo:%s | caidas retenidas en el juego %llu (draws retenidos %llu) | textura ocupada reusada %llu\n",
+			            static_cast<unsigned long long>(g_es.alt[MotivosN].load()), al, static_cast<unsigned long long>(g_es.caidas.load()),
+			            static_cast<unsigned long long>(g_es.retenidos.load()), static_cast<unsigned long long>(g_tex_reusada.load()));
 		}
 		std::printf("[sombras-puras] PS desconocidos (motivo PS, FNV hasta s_endpgm (dwords)=draws acumulados; buscar en E:\\dsdump):%s\n",
 		            at == 0 ? " ninguno" : vsl);

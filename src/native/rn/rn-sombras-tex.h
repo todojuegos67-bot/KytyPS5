@@ -42,10 +42,12 @@ struct Textura {
 };
 using FnBuscar    = bool (*)(void* tc, const uint32_t* t, Textura* out, uint32_t* fallo);
 using FnSoltar    = void (*)(void* tc, uint32_t id);
+using FnRefijar   = bool (*)(void* tc, uint32_t id);
 using FnTransitar = bool (*)(void* tc, uint32_t id, uint32_t gen, uint64_t imagen, void* cmd);
 using FnSampler   = uint64_t (*)(void* sc, const uint32_t* s, bool lod_ok);
 inline std::atomic<FnBuscar>    g_buscar {nullptr};
 inline std::atomic<FnSoltar>    g_soltar {nullptr};
+inline std::atomic<FnRefijar>   g_refijar {nullptr};
 inline std::atomic<FnTransitar> g_transitar {nullptr};
 inline std::atomic<void*>       g_tc {nullptr};
 inline std::atomic<FnSampler>   g_sampler {nullptr};
@@ -63,6 +65,12 @@ inline void Soltar(uint32_t id) {
 	const FnSoltar f  = g_soltar.load(std::memory_order_acquire);
 	void*          tc = g_tc.load(std::memory_order_acquire);
 	if (f != nullptr && tc != nullptr) f(tc, id);
+}
+// (parpadeo 12-09i) Una fijacion mas de una imagen que SIGUE fijada (por una lista en vuelo): sin m_lock, nunca espera.
+[[nodiscard]] inline bool Refijar(uint32_t id) {
+	const FnRefijar f  = g_refijar.load(std::memory_order_acquire);
+	void*           tc = g_tc.load(std::memory_order_acquire);
+	return f != nullptr && tc != nullptr && f(tc, id);
 }
 [[nodiscard]] inline bool Transitar(uint32_t id, uint32_t gen, uint64_t imagen, void* cmd) {
 	const FnTransitar f  = g_transitar.load(std::memory_order_acquire);

@@ -724,6 +724,7 @@ public:
 	// FIJADA hasta NatTexturaSoltar (EraseRetired no la destruye mientras); su transicion a SHADER_READ_ONLY al ejecutar.
 	bool NatTexturaBuscar(const uint32_t* t, void* out, uint32_t* fallo);
 	void NatTexturaSoltar(uint32_t id);
+	bool NatTexturaRefijar(uint32_t id); // (una fijacion mas solo si sigue fijada: sin m_lock)
 	bool NatTexturaTransitar(uint32_t id, uint32_t gen, uint64_t vk_image, void* cmd);
 
 private:
