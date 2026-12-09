@@ -49,6 +49,7 @@ void Install(); // (etapa1b) descriptors.cpp: ganchos de KYTY_TEX_ANTICIPADA al 
 } // namespace Libs::Graphics::TexAntEarly
 
 namespace SombrasPuras { void Instalar(); } // (native/rn-sombras-puras.cpp)
+namespace PielPura { void Instalar(); } // (native/rn-piel-pura.cpp)
 
 namespace Loader::DemonsSoulsCopy {
 namespace {
@@ -1140,7 +1141,10 @@ void Install(Program* program) {
 	InstallNativoSombrasHook(program); // (F5 pase 2) eboot.bin only; KYTY_NATIVO_PASE_SOMBRAS=2 (mide), off by default
 	if (program != nullptr && program->file_name.filename() == "eboot.bin" && Libs::Graphics::DemonsSouls::IsSupportedGame() &&
 	    program->base_vaddr == 0x900000000ull)
+	{
 		SombrasPuras::Instalar(); // (sombras-puras) KYTY_SOMBRAS_PURAS=1|2, off by default: los ganchos antes de que el juego corra
+		PielPura::Instalar(); // (piel-pura) KYTY_PIEL_PURA=1, off by default: lectura del skinning 0xa16a00
+	}
 	InstallRetardoJuego(program); // (causa-juego) eboot.bin only; KYTY_RETARDO_AB=1, off by default (prueba de causalidad)
 	InstallEsperaLote(program); // (espera-lote) eboot.bin only; KYTY_ESPERA_LOTE (on by default, =0 off) / KYTY_ESPERA_LOTE_AB
 #if defined(__x86_64__) || defined(_M_X64)
