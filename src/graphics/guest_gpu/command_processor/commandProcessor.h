@@ -125,6 +125,12 @@ public:
 	void ParpadeoNoteDraws(std::span<const uint64_t> args, uint64_t index_bytes, uint32_t path);
 	void DrawIndexOffset(uint32_t index_offset, uint32_t index_count);
 	bool DrawIndexAuto(DrawAutoArgs args);
+	// (compute-puro, KYTY_COMPUTE_PURO=1) Un DISPATCH_DIRECT (`packet`, `dw` dwords por delante) del CS de argumentos
+	// indirectos cs_fe938d3a2d22b5c2 y los que le siguen (solo SET_SH_REG de COMPUTE_USER_DATA entre ellos, aplicados con
+	// `sh`) en un lote nativo: dwords consumidos, 0 = camino normal. ComputePuroTras: tras el dispatch normal (verificacion).
+	using ComputePuroSh = uint32_t (*)(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
+	[[nodiscard]] uint32_t ComputePuroRun(const uint32_t* packet, uint32_t dw, uint32_t mode, ComputePuroSh sh);
+	void                   ComputePuroTras();
 	// Native XPR draws (kyty_local_native_xpr_mode): packets consumed, 0 = normal path.
 	[[nodiscard]] uint32_t TryNativeXprDraws(std::span<const uint32_t> packets, bool clean);
 	// A DRAW_INDEX_2 / DRAW_INDEX_OFFSET_2 from a native record: the packet's dwords, or 0.
@@ -211,6 +217,7 @@ private:
 	uint32_t            m_chunk_every = 0, m_chunk_work = 0, m_chunk_last_opcode = 0;
 	bool                m_at_boundary = false, m_stop_reached = false;
 	const Pm4Execution* m_stop_at = nullptr;
+	bool                m_cpuro_saltar = false; // (compute-puro: el siguiente dispatch va al camino normal)
 	template <typename T>
 	void WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_write_dest, uint32_t eop_event_type,
 	                      uint32_t cache_action, uint32_t event_index, uint32_t event_write_source,

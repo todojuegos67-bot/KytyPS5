@@ -1,0 +1,51 @@
+#version 450
+// (compute-puro, KYTY_COMPUTE_PURO=1) El CS cs_fe938d3a2d22b5c2 (0x269ec7300, ~344 dispatches de 1 grupo por fotograma)
+// replicado, con N dispatches del juego seguidos en UN solo dispatch propio: un hilo por dispatch del juego.
+// ISA (E:\dsdump\cs_fe938d3a2d22b5c2.rdna2), constantes p del juego (const de 0x50 B, Ghidra 0xa92f36):
+//   s6  = p[3] != 0 ? min(p[3], A[p[1]]) : 1          (pc 0x10..0x50, A = V# p+0x30, S_BUFFER_LOAD_DWORD idx*4)
+//   cnt = min(p[2], B[p[0]])                          (pc 0x54..0x84, B = V# p+0x20)
+//   s2  = s6 * cnt                                    (S_MUL_I32: 32 bits bajos)
+//   O[0] = max(1, (s2 + 63) >> 6), O[1] = 1, O[2] = 1, O[3] = s2, O[4] = s6   (V# p+0x40, BUFFER_STORE_FORMAT_X)
+// (S_TRAP si p[4] != 0 y s2 == 0: el juego escribe siempre p[4] = 0; el emulador no hace nada con S_TRAP.)
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer BufB { uint b[]; };
+layout(std430, binding = 1) readonly buffer BufA { uint a[]; };
+layout(std430, binding = 2) buffer BufO { uint o[]; };
+// Por dispatch del juego: r[2i] = (p0, p1, p2, p3); r[2i+1] = (elemento 0 de O en uints, paso en uints, num_records, -)
+layout(std430, binding = 3) readonly buffer Reg { uvec4 r[]; };
+layout(push_constant) uniform Pc {
+	uint n;       // dispatches del juego en este lote
+	uint primero; // primer registro (para lanzar por partes si hay solapes)
+	uint b_off;   // B: uint de su base dentro del rango atado
+	uint b_bytes; // B: bytes del V# (fuera de rango: 0, como la carga escalar)
+	uint a_off;
+	uint a_bytes;
+} pc;
+
+uint LeeB(uint idx) {
+	const uint off = idx * 4u;
+	return (off < pc.b_bytes && pc.b_bytes - off >= 4u) ? b[pc.b_off + idx] : 0u;
+}
+uint LeeA(uint idx) {
+	const uint off = idx * 4u;
+	return (off < pc.a_bytes && pc.a_bytes - off >= 4u) ? a[pc.a_off + idx] : 0u;
+}
+
+void main() {
+	const uint i = gl_GlobalInvocationID.x;
+	if (i >= pc.n) return;
+	const uint  k = pc.primero + i;
+	const uvec4 p = r[2u * k];
+	const uvec4 q = r[2u * k + 1u];
+	uint s6 = 1u;
+	if (p.w != 0u) s6 = min(p.w, LeeA(p.y));
+	const uint cnt = min(p.z, LeeB(p.x));
+	const uint s2  = s6 * cnt;
+	const uint gx  = max(1u, (s2 + 63u) >> 6u);
+	const uint base = q.x, st = q.y, nr = q.z;
+	if (nr > 0u) o[base] = gx;
+	if (nr > 2u) o[base + 2u * st] = 1u;
+	if (nr > 3u) o[base + 3u * st] = s2;
+	if (nr > 4u) o[base + 4u * st] = s6;
+	if (nr > 1u) o[base + st] = 1u;
+}

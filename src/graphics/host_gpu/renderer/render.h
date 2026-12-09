@@ -244,6 +244,16 @@ public:
 	void DispatchDirect(uint64_t submit_id, CommandBuffer& buffer, uint32_t thread_group_x,
 	                    uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
 	                    uint64_t indirect_args = 0);
+	// (compute-puro, KYTY_COMPUTE_PURO=1; computePuro.inc) El CS de argumentos indirectos cs_fe938d3a2d22b5c2 en
+	// nativo y en lote. ComputePuroEs: ese CS y el modo encendido. ComputePuroAnadir: un dispatch del juego (tabla ud en
+	// `ud`) comprobado y apuntado al lote (false: va por el camino normal; el lote pendiente se lanza antes).
+	// ComputePuroLanzar: el lote pendiente, un solo dispatch propio, en este punto del envio.
+	[[nodiscard]] bool ComputePuroEs(uint64_t cs_addr);
+	[[nodiscard]] bool ComputePuroAnadir(CommandBuffer& buffer, uint64_t ud);
+	void               ComputePuroLanzar(CommandBuffer& buffer, bool contar = true);
+	// (verificacion, KYTY_COMPUTE_PURO_VERIFICAR=1) Tras el dispatch del emulador de una muestra: copia para comparar.
+	void               ComputePuroTras(CommandBuffer& buffer);
+	void               ComputePuroCorte(uint32_t opcode); // (el paquete que corto el lote, para el log)
 	// A state pass's direct dispatch (Spec::t_record): the copy the linear copy shader makes (journaled, as a speculation's
 	// CopyBuffer journals it; one on GPU-written memory: its destination written) or the surface a compute clear clears
 	// (predicted), as the catalog knows them.

@@ -6037,6 +6037,57 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 	}*/
 }
 
+// (compute-puro, KYTY_COMPUTE_PURO=1; renderer/computePuro.inc) Ghidra FUN_00a92f36: el juego emite este CS en un bucle
+// por subobjeto (paso 0x170): por cada uno, la tabla ud en COMPUTE_USER_DATA_0/1 (0x1d0cfd0) y un DISPATCH 1x1x1
+// (0x1d0a900); entradas comunes de solo lectura y una salida propia por dispatch. Aqui se juntan los seguidos.
+uint32_t CommandProcessor::ComputePuroRun(const uint32_t* packet, uint32_t dw, uint32_t mode, ComputePuroSh sh) {
+	if (std::exchange(m_cpuro_saltar, false)) return 0;
+	if (m_state_only || m_stop_at != nullptr || m_chunk_every != 0 || Spec::Current() != nullptr) return 0;
+	auto& ex = m_renderer.GetComputeRenderExecutor();
+	if (!ex.ComputePuroEs(m_sh_ctx.GetCs().cs_regs.data_addr) || m_sh_ctx.GetCs().cs_regs.user_sgpr < 2) return 0;
+	CheckBuffer();
+	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+	const auto ud = [&] {
+		const auto& v = m_sh_ctx.GetCs().cs_user_sgpr.value;
+		return v[0] | (static_cast<uint64_t>(v[1]) << 32u);
+	};
+	if (!ex.ComputePuroAnadir(CurrentBuffer(), ud())) {
+		ex.ComputePuroLanzar(CurrentBuffer());
+		return 0;
+	}
+	uint32_t pos = KYTY_PM4_LEN(packet[0]);
+	while (pos < dw) {
+		const uint32_t h   = packet[pos];
+		const uint32_t op  = (h >> 8u) & 0xffu;
+		const uint32_t len = KYTY_PM4_LEN(h);
+		if ((h >> 30u) != 3u || pos + len > dw) {
+			ex.ComputePuroCorte(0xffu);
+			break;
+		}
+		if (op == Pm4::IT_SET_SH_REG && len >= 3u && packet[pos + 1] >= Pm4::COMPUTE_USER_DATA_0 &&
+		    packet[pos + 1] + (len - 2u) <= Pm4::COMPUTE_USER_DATA_0 + 16u) {
+			(void)sh(*this, h & ~1u, packet + pos + 1, dw - pos, dw); // (el manejador normal: el estado queda igual)
+			pos += len;
+			continue;
+		}
+		if (op == Pm4::IT_DISPATCH_DIRECT && len == 5u && packet[pos + 1] == 1u && packet[pos + 2] == 1u &&
+		    packet[pos + 3] == 1u && packet[pos + 4] == mode) {
+			if (!ex.ComputePuroAnadir(CurrentBuffer(), ud())) {
+				m_cpuro_saltar = true; // (este, por el camino normal: el bucle de paquetes lo procesa a continuacion)
+				break;
+			}
+			pos += len;
+			continue;
+		}
+		ex.ComputePuroCorte(op);
+		break;
+	}
+	ex.ComputePuroLanzar(CurrentBuffer());
+	return pos;
+}
+
+void CommandProcessor::ComputePuroTras() { m_renderer.GetComputeRenderExecutor().ComputePuroTras(CurrentBuffer()); }
+
 void CommandProcessor::DispatchIndirect(uint32_t data_offset, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(m_dispatch_indirect_args_base_addr == 0);
 	DispatchIndirectAddress(m_dispatch_indirect_args_base_addr + data_offset, mode);

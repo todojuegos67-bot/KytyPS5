@@ -995,6 +995,7 @@ set(gpu_blit_shader_sources
 	"${gpu_tiler_shader_dir}/gpu_rn_sombras_ps.frag"
 	"${gpu_tiler_shader_dir}/gpu_piel_pura.comp" # (piel-pura modo 2: el CS de skinning cs_4c68b8a405db2693 propio)
 	"${gpu_tiler_shader_dir}/gpu_piel_pura_morph.comp" # (piel-pura: variante de 10 V# cs_abf2e4efdcec565c)
+	"${gpu_tiler_shader_dir}/gpu_compute_puro_args.comp" # (compute-puro: cs_fe938d3a2d22b5c2, argumentos indirectos en lote)
 	# (sombras16) VS2: los VS complejos de las sombras traducidos (tools/rn/vs2/gen.py); incluyen rn_vs2_*.glsl
 	"${gpu_tiler_shader_dir}/gpu_rn_vs2_62823ff6.vert"
 	"${gpu_tiler_shader_dir}/gpu_rn_vs2_7e272ed2.vert"

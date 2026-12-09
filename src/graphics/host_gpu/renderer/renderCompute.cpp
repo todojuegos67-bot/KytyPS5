@@ -1032,6 +1032,7 @@ bool RenderExecutor::DsShadowCopyLayer(CommandBuffer& buffer, uint64_t address, 
 }
 
 #include "graphics/host_gpu/renderer/pielPura.inc" // (piel-pura modo 2: KYTY_PIEL_PURA=2, skinning con compute propio)
+#include "graphics/host_gpu/renderer/computePuro.inc" // (compute-puro: KYTY_COMPUTE_PURO=1, compute general en nativo por CS)
 
 void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint32_t thread_group_x, uint32_t thread_group_y,
