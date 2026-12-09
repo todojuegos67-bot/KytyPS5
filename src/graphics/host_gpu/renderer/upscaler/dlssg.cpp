@@ -198,6 +198,14 @@ void Init() {
 			if (dir.empty() && std::filesystem::exists(folder / "sl.interposer.dll", error)) dir = folder;
 		}
 	}
+	std::printf("[dlss] 1/6 Init: SR=%d FG=%d, carpeta Streamline=%s\n", g_sr_wanted ? 1 : 0, g_fg_wanted ? 1 : 0,
+	            dir.empty() ? "(no encontrada)" : dir.string().c_str());
+	for (const char* name: {"vulkan-1.dll", "dxgi.dll", "d3d11.dll", "d3d12.dll", "nvapi64.dll", "nvoglv64.dll", "RTSSVkLayer64.dll",
+	                        "we-graphics-hook64.dll", "RTSSHooks64.dll", "sl.interposer.dll"}) {
+		// Demon's Souls: Streamline must be the first graphics in its process (the launcher relaunches the game).
+		if (GetModuleHandleA(name) != nullptr) std::printf("[dlss] AVISO: %s ya estaba cargado antes de Streamline\n", name);
+	}
+	std::fflush(stdout);
 	if (dir.empty()) {
 		std::printf("Streamline: NVIDIA's Streamline runtime (sl.interposer.dll) was not found (--streamline-dir): %s\n",
 		            g_sr_wanted ? "DLSS off (PSSR scales linearly), DLSS-G off" : "frame generation off");
@@ -206,6 +214,9 @@ void Init() {
 	}
 	const auto interposer = dir / "sl.interposer.dll";
 	HMODULE    module     = LoadLibraryW(interposer.c_str());
+	std::printf("[dlss] 2/6 LoadLibrary sl.interposer.dll: %s (error %lu)\n", module != nullptr ? "ok" : "FALLO",
+	            module != nullptr ? 0ul : GetLastError());
+	std::fflush(stdout);
 	if (module == nullptr) {
 		std::printf("Streamline: cannot load %s: DLSS and DLSS-G off (PSSR scales linearly)\n", interposer.string().c_str());
 		std::fflush(stdout);
@@ -236,7 +247,17 @@ void Init() {
 	features.push_back(sl::kFeatureDLSS_G);
 	features.push_back(sl::kFeatureReflex);
 	features.push_back(sl::kFeaturePCL);
+	// KYTY_FRAMEGEN_FEATURES=dlssg,reflex,pcl (Demon's Souls' diagnostic subset of the frame generation set).
+	if (const char* list = std::getenv("KYTY_FRAMEGEN_FEATURES"); list != nullptr) {
+		const std::string text = list;
+		features.clear();
+		if (text.find("dlssg") != std::string::npos) features.push_back(sl::kFeatureDLSS_G);
+		if (text.find("reflex") != std::string::npos) features.push_back(sl::kFeatureReflex);
+		if (text.find("pcl") != std::string::npos) features.push_back(sl::kFeaturePCL);
+	}
 	if (g_sr_wanted) features.push_back(sl::kFeatureDLSS);
+	std::printf("[dlss] 3/6 slInit: %u plugins pedidos\n", static_cast<unsigned>(features.size()));
+	std::fflush(stdout);
 	sl::Preferences preferences {};
 	preferences.showConsole        = false;
 	preferences.logLevel           = std::getenv("KYTY_FRAMEGEN_VERBOSE") ? sl::LogLevel::eVerbose : sl::LogLevel::eDefault;
@@ -253,6 +274,7 @@ void Init() {
 	preferences.projectId         = "6a3f1d5e-4b7c-4f2a-9d8e-1c2b3a4d5e6f";
 	preferences.renderAPI         = sl::RenderAPI::eVulkan;
 	if (const auto result = g_api.init(preferences, sl::kSDKVersion); result != sl::Result::eOk) {
+		std::printf("[dlss] FALLO slInit (%d)\n", static_cast<int>(result));
 		std::printf("Streamline: slInit failed (%d): DLSS and DLSS-G off (PSSR scales linearly)\n", static_cast<int>(result));
 		std::fflush(stdout);
 		return;
@@ -264,6 +286,7 @@ void Init() {
 	std::printf("Streamline: slInit ok, plugins:%s; Vulkan loader for SDL = %s\n",
 	            g_sr_wanted ? " dlssg reflex pcl dlss" : " dlssg reflex pcl", interposer.string().c_str());
 	g_loaded = true;
+	std::printf("[dlss] 4/6 slInit ok; SDL_VULKAN_LIBRARY = sl.interposer.dll (siguiente: ventana, vkCreateInstance/vkCreateDevice)\n");
 	std::printf("Streamline loaded from %s:%s%s\n", dir.string().c_str(), g_sr_wanted ? " DLSS super resolution" : "",
 	            g_fg_wanted ? (" DLSS-G x" + std::to_string(g_generate + 1)).c_str() : "");
 	std::fflush(stdout);
@@ -275,6 +298,8 @@ bool Requested() {
 
 void OnDevice(GraphicContext& graphics) {
 	if (!g_loaded) return;
+	std::printf("[dlss] 5/6 OnDevice: dispositivo Vulkan creado bajo Streamline\n");
+	std::fflush(stdout);
 	sl::AdapterInfo adapter {};
 	adapter.vkPhysicalDevice = static_cast<VkPhysicalDevice>(graphics.physical_device);
 	if (g_sr_wanted) {
@@ -284,8 +309,10 @@ void OnDevice(GraphicContext& graphics) {
 		    FeatureFunction(sl::kFeatureDLSS, "slDLSSSetOptions", g_api.dlss_set_options)) {
 			FeatureFunction(sl::kFeatureDLSS, "slDLSSGetOptimalSettings", g_api.dlss_get_optimal_settings);
 			g_sr_ready = true;
+			std::printf("[dlss] 6/6 DLSS SR listo\n");
 			std::printf("DLSS: super resolution through Streamline ready (PSSR's inputs)\n");
 		} else {
+			std::printf("[dlss] FALLO 6/6: DLSS SR no disponible en este dispositivo\n");
 			std::printf("DLSS: super resolution is not supported on this device through Streamline: PSSR scales linearly\n");
 		}
 		std::fflush(stdout);

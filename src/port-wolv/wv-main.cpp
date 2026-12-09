@@ -338,14 +338,56 @@ int wmain(int argc, wchar_t* argv[]) {
 		if (!Port::RestoreGameCommandLine(settings.game, &err, &had)) Port::LogAjuste("commandline.txt: bloque viejo NO quitado: " + err);
 	}
 
-	bool direct = settings.skip_launcher;
-	for (int i = 1; i < argc; i++)
+	bool direct      = settings.skip_launcher;
+	bool sl_relaunch = false; // this process is the fresh one started for Streamline (below)
+	for (int i = 1; i < argc; i++) {
 		if (std::wcscmp(argv[i], L"--directo") == 0) direct = true;
+		if (std::wcscmp(argv[i], L"--sl-relanzado") == 0) sl_relaunch = true;
+	}
+	bool launcher_shown = false;
 	if (!direct || !WvIsGame(settings.game)) {
+		launcher_shown = true;
 		if (!Port::RunLauncher(rt, &settings)) return 0;
 	}
 	if (!WvIsGame(settings.game)) return 1;
 	Port::SaveSettings(rt.ini_path, settings);
+	{
+		// [dlss] Demon's Souls' ds-main.cpp (ds-pc-port29/38): Streamline (sl.interposer as the Vulkan loader, its nvapi
+		// redirect, Reflex, NGX) must be the FIRST graphics in its process. The launcher's SDL renderer (SDL_CreateRenderer:
+		// D3D11/D3D12 + NVIDIA's driver + every overlay that hooks D3D, RivaTuner's we-graphics-hook64.dll included) has
+		// already loaded here, and Streamline then closed the process (DS: a silent end; Wolverine: 0xC0000005 in
+		// we-graphics-hook64.dll under sl.interposer). As DS does: the game in a fresh process, no launcher in it.
+		// KYTY_WOLV_SL_RELAUNCH=0 keeps the game in this process (comparison only).
+		const Port::LaunchPlan probe = Port::BuildLaunch(settings, rt.pc, rt.exe_dir);
+		const char*            why   = nullptr;
+		for (const auto& [k, v]: probe.env)
+			if (k == "KYTY_FRAMEGEN_BACKEND" && v == "dlssg") why = "DLSS frame generation (Streamline)";
+		for (size_t i = 0; why == nullptr && i + 1 < probe.args.size(); i++)
+			if (probe.args[i] == "--pssr-upscaler" && probe.args[i + 1] == "DLSS") why = "DLSS (Streamline)";
+		const char* sw = std::getenv("KYTY_WOLV_SL_RELAUNCH");
+		const bool  relaunch_on = !(sw != nullptr && sw[0] == '0');
+		{
+			std::ofstream log(exe_dir / L"wolverine-dlss.txt", std::ios::app);
+			log << "[dlss] " << (sl_relaunch ? "proceso nuevo (--sl-relanzado)" : "proceso inicial") << ": lanzador "
+			    << (launcher_shown ? "mostrado" : "no mostrado") << ", Streamline " << (why != nullptr ? why : "no")
+			    << ", KYTY_WOLV_SL_RELAUNCH=" << (relaunch_on ? "1" : "0") << "\n";
+		}
+		if (why != nullptr && launcher_shown && relaunch_on && !sl_relaunch) {
+			std::wstring        command = L"\"" + exe.wstring() + L"\" --directo --sl-relanzado";
+			STARTUPINFOW        si {};
+			PROCESS_INFORMATION pi {};
+			si.cb = sizeof(si);
+			if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, exe_dir.c_str(), &si, &pi)) {
+				CloseHandle(pi.hThread);
+				CloseHandle(pi.hProcess);
+				std::ofstream log(exe_dir / L"wolverine-dlss.txt", std::ios::app);
+				log << "[dlss] " << why << ": el juego arranca en un proceso nuevo sin lanzador (como Demon's Souls)\n";
+				return 0;
+			}
+			std::ofstream log(exe_dir / L"wolverine-dlss.txt", std::ios::app);
+			log << "[dlss] FALLO CreateProcess (" << GetLastError() << "): el juego sigue en este proceso\n";
+		}
+	}
 	{
 		// Imagen: the game reads its commandline.txt at start; the block goes away again when the emulator ends.
 		std::string err;
