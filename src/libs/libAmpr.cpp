@@ -20,7 +20,8 @@
 #include "pvp-bots.h" // (pvp-bots1) KYTY_PVP_BOTS=1
 #include "niebla-multi.h" // (niebla2) the host-only light fogs: the game reads its scripts through AMPR
 #include "menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
-#include "iconos-botones.h" // (iconos-xbox) KYTY_BUTTON_ICONS: los iconos de botones al estilo Xbox
+#include "iconos-botones.h"
+#include "tex-directa.h" // (iconos-nativas) a native texture's icon goes up like the game's chunks // (iconos-xbox) KYTY_BUTTON_ICONS: los iconos de botones al estilo Xbox
 #include "mando-xbox.h"     // (mando-xbox) el dibujo del mando de Ajustes > Controles al estilo Xbox
 #include "scene-tags.h"
 #include "subida-carga.h" // (subida-carga, KYTY_SUBIDA_CARGA)
@@ -2326,10 +2327,33 @@ static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_of
 // (iconos-xbox2) The hot swap's writer, set at start: before it was set only on the first icon read by AMPR, and with the
 // icons opened through the file system (fileSystem.cpp) it stayed null: no swap ever, the first style for good.
 static const bool g_button_icons_writer = [] {
-	ButtonIcons::g_write = [](uint64_t address, const uint8_t* data, uint64_t n) {
-		const bool prepared = LibKernel::Memory::PrepareHostOverwrite(address, n);
-		std::memcpy(reinterpret_cast<void*>(address), data, static_cast<size_t>(n));
-		LibKernel::Memory::FinishHostOverwrite(address, n, prepared);
+	// (iconos-nativas) A native texture (KYTY_TEX_NATIVA) lives only in the GPU: its bytes go up the same way as the game's
+	// streaming chunks (TexDirecta::NativeChunkCopy, the upload ring, one 64 KiB block at a time: the mip tail, then
+	// mip 0). What that path does not take (no image, ring full, not native) is written to the RAM as before
+	// (PrepareHostOverwrite / FinishHostOverwrite: the texture cache drops its copy and uploads it again).
+	ButtonIcons::g_write = [](uint64_t address, const uint8_t* data, uint64_t n, uint64_t base) {
+		const bool native = base != 0 && TexNativa::IsNative(base);
+		for (uint64_t at = 0; at < n;) {
+			const uint64_t piece = std::min<uint64_t>(0x10000u, n - at);
+			bool           gpu   = false;
+			if (native) {
+				const int      saved_in = TexDirecta::tl_in_chunk;
+				const uint64_t saved_b = TexDirecta::tl_chunk_base, saved_t = TexDirecta::tl_chunk_tex;
+				TexDirecta::tl_in_chunk   = 1;
+				TexDirecta::tl_chunk_base = base;
+				TexDirecta::tl_chunk_tex  = 0; // no urgent creation from this thread
+				gpu = TexDirecta::NativeChunkCopy(reinterpret_cast<void*>(address + at), data + at, static_cast<size_t>(piece));
+				TexDirecta::tl_in_chunk   = saved_in;
+				TexDirecta::tl_chunk_base = saved_b;
+				TexDirecta::tl_chunk_tex  = saved_t;
+			}
+			if (!gpu) {
+				const bool prepared = LibKernel::Memory::PrepareHostOverwrite(address + at, piece);
+				std::memcpy(reinterpret_cast<void*>(address + at), data + at, static_cast<size_t>(piece));
+				LibKernel::Memory::FinishHostOverwrite(address + at, piece, prepared);
+			}
+			at += piece;
+		}
 	};
 	return true;
 }();

@@ -732,6 +732,7 @@ struct State {
 	std::map<std::string, std::filesystem::path> files; // name -> the copy served at load
 	std::map<uint64_t, std::pair<int, int>>    where; // guest address of an icon's texture -> its index, the style there
 	std::map<int, std::vector<uint8_t>>        bodies; // (style << 8 | index) -> its 128 KiB (the hot swaps')
+	std::map<uint64_t, uint64_t>               bases; // (iconos-nativas) icon address -> its CTexture's T# base (0: none known)
 };
 inline State& St() {
 	static State s;
@@ -770,7 +771,8 @@ inline const char* StyleName(int s) { return s == kXbox ? "Xbox" : s == kKbm ? "
 } // namespace Detail
 
 // The emulator's host write of guest memory (libAmpr.cpp: PrepareHostOverwrite, the bytes, FinishHostOverwrite).
-inline std::atomic<void (*)(uint64_t address, const uint8_t* data, uint64_t size)> g_write {nullptr};
+// (iconos-nativas) `base`: the CTexture's T# base when known (a native texture's bytes go to the GPU, not to the RAM).
+inline std::atomic<void (*)(uint64_t address, const uint8_t* data, uint64_t size, uint64_t base)> g_write {nullptr};
 
 // A read of one of the game's button icons: the path of the port's copy (empty: read the game's own file).
 inline std::filesystem::path RedirectRead(const std::filesystem::path& real) {
@@ -829,12 +831,13 @@ inline void Kick();
 // the 128 KiB body from file offset 65 to a 64 KiB-aligned address: CTexture's memory, FUN_007f9cf0 align 0x10000);
 // (2) TextureCache::RegisterImage of a 128 KiB image whose bytes carry our mark (the body copied from the stream's
 // buffer). An icon there in another style than the screen's (first shown after a switch) is rewritten at once.
-inline void Note(uint64_t address, int index, int style) {
+inline void Note(uint64_t address, int index, int style, uint64_t base = 0) {
 	bool stale = false;
 	{
 		std::scoped_lock lock(Detail::Mx());
 		auto&            w = Detail::St().where[address];
 		w                  = {index, style};
+		if (base != 0 || Detail::St().bases.count(address) == 0) Detail::St().bases[address] = base;
 		stale              = style != g_shown.load();
 	}
 	if (stale) Kick();
@@ -856,6 +859,19 @@ inline void NoteImage(uint64_t address, uint64_t size) {
 	Note(address, p[4], p[5]);
 }
 
+// (iconos-nativas) [Ghidra] The game reads each ps4_*.ctxr whole (AprRead offset 0, log 20261209-092946-330) into a
+// stream buffer and CTexture::SetCurrentStreamingChunk (0x901330) copies the body with the memcpy at 0x901459 into the
+// texture (VirtualMemo, 64 KiB aligned). With KYTY_TEX_NATIVA (on by default) that copy goes straight to the GPU and
+// never reaches the RAM (demonsSoulsCopy.cpp, TexDirecta::NativeChunkCopy): NoteRead (offset 65) and NoteImage (the
+// mark read in the RAM) saw nothing -> "0 iconos reescritos". Here the copy's SOURCE carries the mark.
+inline void NoteCopy(const void* destination, const void* source, uint64_t size, uint64_t base) {
+	const auto d = reinterpret_cast<uint64_t>(destination);
+	if ((d & 0xffffu) != 0 || size < 6 || source == nullptr || !g_active.load(std::memory_order_relaxed)) return;
+	const auto* p = static_cast<const uint8_t*>(source);
+	if (std::memcmp(p, Detail::kMark, 4) != 0 || p[4] >= Detail::Names().size() || p[5] > 3) return;
+	Note(d, p[4], p[5], base);
+}
+
 // The icons in guest memory rewritten in the style the last device asks for (a thread of its own).
 inline void SwapNow() {
 	for (int round = 0; round < 8; round++) {
@@ -867,10 +883,12 @@ inline void SwapNow() {
 			return;
 		}
 		std::vector<std::pair<uint64_t, int>> todo;
+		std::map<uint64_t, uint64_t>          bases;
 		{
 			std::scoped_lock lock(Detail::Mx());
 			for (const auto& [address, w]: Detail::St().where)
 				if (w.second != target) todo.emplace_back(address, w.first);
+			bases = Detail::St().bases;
 		}
 		if (todo.empty() && target == shown) return;
 		const auto t0 = std::chrono::steady_clock::now();
@@ -882,7 +900,7 @@ inline void SwapNow() {
 			auto& b = Detail::St().bodies[target << 8 | index];
 			if (b.empty()) b = Detail::Body(index, target);
 			if (!b.empty()) {
-				g_write.load()(address, b.data(), static_cast<uint64_t>(Detail::kData));
+				g_write.load()(address, b.data(), static_cast<uint64_t>(Detail::kData), bases.count(address) != 0 ? bases[address] : 0);
 				written++;
 			}
 			std::scoped_lock wl(Detail::Mx()); // (one that cannot be drawn is not tried again)

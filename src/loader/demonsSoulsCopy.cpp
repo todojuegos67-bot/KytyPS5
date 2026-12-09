@@ -13,6 +13,7 @@
 #include "loader/demonsSoulsPortR.h" // (port-r, KYTY_PORT_R)
 #include "loader/demonsSoulsWriteAudit.h"
 #include "loader/runtimeLinker.h"
+#include "local/iconos-botones.h" // (iconos-nativas) the hot swap finds the icons' textures
 #include "local/tex-directa.h" // (etapa2.1b) KYTY_TEX_DIRECTA: el memcpy real del juego pasa por CoherentMove
 #include "render1.h" // (render1)
 #include "f5p1-techo.h" // (f5p1 techo, KYTY_F5P1_TECHO)
@@ -100,6 +101,8 @@ void* KYTY_SYSV_ABI     CoherentMove(void* destination, const void* source, size
 	// (etapa2.1b) KYTY_TEX_DIRECTA: el memcpy de eboot+0x901459 va por el stub PLT (eboot+0x1e73d00) al memcpy del
 	// libc.prx del juego, cuyo cuerpo sustituye este CoherentMove: LibcInternal::memcpy (libC.cpp) no lo ve nunca.
 	// (N2+N3) KYTY_TEX_NATIVA: un trozo de textura nativa va directo a la GPU y NO se escribe en la RAM emulada.
+	// (iconos-nativas) A button icon's body (our mark in the source): its address, for the hot swap (local/iconos-botones.h).
+	::ButtonIcons::NoteCopy(destination, source, size, ::TexDirecta::tl_in_chunk > 0 ? ::TexDirecta::tl_chunk_base : 0);
 	if (::TexDirecta::NativeChunkCopy(destination, source, size)) return destination;
 	::TexDirecta::OnMemcpy(destination, source, size);
 	// (audit1) KYTY_DS_WRITE_AUDIT: the copy this thread makes, known to the audit until it returns (one load when off).
