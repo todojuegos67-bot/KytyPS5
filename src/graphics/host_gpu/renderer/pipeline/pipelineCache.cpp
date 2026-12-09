@@ -8551,7 +8551,13 @@ void ZeroCompileNote(ZeroCompileEvent event, uint64_t hash, double ms) {
 	int64_t    expected = 0;
 	(void)g_zero_start.compare_exchange_strong(expected, now);
 	g_zero_counts[static_cast<size_t>(event)].fetch_add(1, std::memory_order_relaxed);
-	if (g_zero_logged.fetch_add(1, std::memory_order_relaxed) < 300) {
+	// (port Wolverine) Every compile during play is logged (KYTY_ZERO_LOG_MAX=n caps it; default: no cap), so the
+	// "zero compiles in play" goal is checked line by line in the log.
+	static const uint64_t log_max = [] {
+		const char* value = std::getenv("KYTY_ZERO_LOG_MAX");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) : ~0ull;
+	}();
+	if (g_zero_logged.fetch_add(1, std::memory_order_relaxed) < log_max) {
 		std::fprintf(stderr, "[zero-compile] %s %016llx %.1f ms\n", ZeroName(event),
 		             static_cast<unsigned long long>(hash), ms);
 	}
@@ -8568,6 +8574,13 @@ void ZeroCompileReport(const char* when) {
 		             static_cast<unsigned long long>(g_zero_counts[i].load()));
 	}
 	std::fprintf(stderr, "\n");
+	// (port Wolverine) The one number to check: shaders translated + pipelines/libraries compiled during play (after the
+	// startup precompile wait). Skipped draws and slow (>5 ms) hits are not compiles and are not counted.
+	const uint64_t in_play = g_zero_counts[static_cast<size_t>(ZeroCompileEvent::Translation)].load() +
+	                         g_zero_counts[static_cast<size_t>(ZeroCompileEvent::LibraryMiss)].load() +
+	                         g_zero_counts[static_cast<size_t>(ZeroCompileEvent::ComputeMiss)].load() +
+	                         g_zero_counts[static_cast<size_t>(ZeroCompileEvent::PipelineMiss)].load();
+	std::fprintf(stderr, "[zero-compile] compilados en partida: %llu (%s)\n", static_cast<unsigned long long>(in_play), when);
 	std::fflush(stderr);
 }
 
