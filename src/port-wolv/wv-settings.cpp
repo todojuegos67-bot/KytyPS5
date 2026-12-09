@@ -8,6 +8,7 @@
 #endif
 #include <windows.h>
 #endif
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -31,7 +32,15 @@ static const std::pair<const char*, const char*> kFixedEnv[] = {
     {"KYTY_PIPELINE_CACHE_ANY_REVISION", "1"},
     {"KYTY_WOLV_RES3D_EXACT", "1"}, // Resolucion 3D exacta: tabla DRS reescrita con el WxH pedido (res3dGuard.cpp)
     {"KYTY_READY_PANEL_SECONDS", "6"}, // "Shaders listos" goes away 6 s after the precompile ends
+    // GPU hang (ErrorDeviceLost, build 965edcf, wolverine-1.log): the first unfinished tick held the material draws of mesh
+    // shader c8202066634a4c62; of their pixel shaders only 35bc2895dbbfa229 has an unbounded loop (noise octaves,
+    // "for (i = 0; i < u32(material_cb[s31 * 16 + 0x184]); i++)"): a bad float there loops ~4e9 times per pixel -> TDR.
+    // The loop guard caps that shader's loop-exit decisions per invocation (legit runs: <= 32 light bits + a few
+    // octaves) and logs "[loop-guard] shader 35bc2895dbbfa229 tripped" if it ever happens. KYTY_WOLV_LOOP_GUARD=0 removes it.
 };
+// The shaders guarded when KYTY_WOLV_LOOP_GUARD=1 (KYTY_LOOP_GUARD_HASHES / KYTY_LOOP_GUARD_LIMIT, LoopGuard.h).
+static const char* const kLoopGuardHashes = "35bc2895dbbfa229";
+static const char* const kLoopGuardLimit  = "65536/35bc2895dbbfa229:256";
 
 // Reescalador -> --trinity --pssr-upscaler <v> (+ --dlss-folder / --fsr-folder <exe>\<folder>).
 // "XeSS" and "FSR4" are the values the wolv-upscalers branch adds to Config::PssrUpscaler.
@@ -249,6 +258,13 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	arg("--skip-shaders");
 	arg(kSkipShaders);
 	for (const auto& [k, v]: kFixedEnv) env(k, v);
+	{
+		const char* guard = std::getenv("KYTY_WOLV_LOOP_GUARD");
+		if ((guard == nullptr || guard[0] != '0') && std::getenv("KYTY_LOOP_GUARD_HASHES") == nullptr) {
+			env("KYTY_LOOP_GUARD_HASHES", kLoopGuardHashes);
+			env("KYTY_LOOP_GUARD_LIMIT", kLoopGuardLimit);
+		}
+	}
 
 	// Pantalla
 	if (s.fullscreen) arg("--fullscreen");
@@ -298,6 +314,18 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		p.notes.push_back("objetivo " + std::to_string(tw) + "x" + std::to_string(th) + " (modo) -> dibuja " + std::to_string(rw) + "x" +
 		                  std::to_string(rh) + " (" + up_for_res->id + " " + (upscaling ? s.upscale_quality : std::string("sin reescalado")) +
 		                  ") -> reescalador " + std::to_string(tw) + "x" + std::to_string(th) + " -> tele dicha al juego " + tv + "p");
+	}
+	// Mandos: vibracion scales the rumble and the DualSense haptics (controller.cpp GetSettingScale), volumen_mando the
+	// DualSense speaker. Before 12-10 neither reached the emulator.
+	{
+		const auto pct = [](const std::string& v, int def) {
+			const int n = std::atoi(v.c_str());
+			return std::to_string(v.empty() ? def : std::clamp(n, 0, 100));
+		};
+		arg("--controller-vibration");
+		arg(pct(s.vibration, 100));
+		arg("--controller-volume");
+		arg(pct(s.pad_volume, 50));
 	}
 	arg("--vblank-frequency");
 	arg(s.vblank == "60" ? "60" : "120");

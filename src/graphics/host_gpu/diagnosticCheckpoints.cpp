@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/aftermath.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageHistory.h"
+#include "graphics/shader/recompiler/ir/LoopGuard.h"
 
 
 #include <array>
@@ -379,9 +380,20 @@ void DumpHangWork(uint64_t first_incomplete, uint64_t waited) {
 	std::fprintf(stderr, "[gpu-hang] first unfinished tick %" PRIu64 " (waited %" PRIu64 "): %zu distinct draws/dispatches\n",
 	             first_incomplete, waited, entries.size());
 	for (size_t i = 0; i < entries.size() && i < 60; i++) {
-		std::fprintf(stderr, "[gpu-hang]   work %c %016" PRIx64 " %016" PRIx64 " x%u\n", entries[i].kind,
-		             entries[i].a, entries[i].b, entries[i].count);
+		// Which of the two shaders runs with a loop guard (KYTY_LOOP_GUARD_HASHES): a hang in a draw whose
+		// shaders are all unguarded can be an unbounded guest loop; the guarded ones cannot loop forever.
+		const bool guard_a = Libs::Graphics::ShaderRecompiler::IR::LoopGuardApplies(entries[i].a);
+		const bool guard_b = Libs::Graphics::ShaderRecompiler::IR::LoopGuardApplies(entries[i].b);
+		std::fprintf(stderr, "[gpu-hang]   work %c %016" PRIx64 " %016" PRIx64 " x%u%s\n", entries[i].kind,
+		             entries[i].a, entries[i].b, entries[i].count,
+		             guard_a && guard_b ? " (loop guard: both)"
+		             : guard_a          ? " (loop guard: first)"
+		             : guard_b          ? " (loop guard: second)"
+		                                : "");
 	}
+	std::fprintf(stderr,
+	             "[gpu-hang] D = vertex/mesh shader + pixel shader, C = compute shader + its data; an unguarded shader "
+	             "with a data-driven loop is capped with KYTY_LOOP_GUARD_HASHES=<hash> KYTY_LOOP_GUARD_LIMIT=<hash>:<n>\n");
 	if (TickWorkDetail()) {
 		// Every draw of the unfinished tick with what it bound: the fault report's destroyed
 		// image (img=) is either among these views or the draw reached it some other way.
