@@ -2146,6 +2146,50 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 			g_ras_heredado_no.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
+	// (sombras27) La base de rasterizado heredada: la que la propia DCB del juego puso antes del ambito
+	// (RenderNativo::PreEscanear al abrirlo); lo que la DCB no puso, la publicada. Ver render-nativo.h.
+	if (PreDcbOn() && cap < RenderNativo::MaxCaps && RenderNativo::g_caps[cap].pre_mask != 0) {
+		const auto&    cp   = RenderNativo::g_caps[cap];
+		const uint32_t pm   = cp.pre_mask;
+		uint32_t       p[6];
+		uint32_t       modo = d.raw_ok != 0 ? d.raw_modo : 0u;
+		for (uint32_t i = 0; i < 6; ++i) p[i] = d.raw_pof[i];
+		for (uint32_t i = 0; i < 7; ++i) {
+			if ((pm >> i & 1u) == 0) continue;
+			const uint32_t nuevo = i < 6 ? cp.pre_ras[i] : (cp.pre_ras[6] & 0x1807u);
+			const uint32_t viejo = i < 6 ? p[i] : (modo & 0x1807u);
+			if (d.raw_ok == 0 || nuevo != viejo) g_pre_difiere[c][i].fetch_add(1, std::memory_order_relaxed);
+			if (i < 6) p[i] = nuevo;
+			else modo = nuevo;
+		}
+		if ((pm & 0x40u) == 0 && d.raw_ok == 0) {
+			// (sin el modo de la DCB ni el publicado: cull / cara del estado resuelto)
+			modo = ((d.cull & VK_CULL_MODE_FRONT_BIT) != 0 ? 1u : 0u) | ((d.cull & VK_CULL_MODE_BACK_BIT) != 0 ? 2u : 0u) |
+			       (d.face == VK_FRONT_FACE_CLOCKWISE ? 4u : 0u) | (d.bias_enable != 0 ? 0x1800u : 0u);
+		}
+		d.raw_ok = 1, d.raw_modo = modo;
+		for (uint32_t i = 0; i < 6; ++i) d.raw_pof[i] = p[i];
+		// el estado resuelto de la base, como renderDraw.cpp (ResolveGraphicsDynamicParams) con estos registros
+		const bool cf = (modo & 1u) != 0, cbk = (modo & 2u) != 0;
+		d.cull = (cf ? uint32_t {VK_CULL_MODE_FRONT_BIT} : 0u) | (cbk ? uint32_t {VK_CULL_MODE_BACK_BIT} : 0u);
+		d.face = (modo & 4u) != 0 ? uint32_t {VK_FRONT_FACE_CLOCKWISE} : uint32_t {VK_FRONT_FACE_COUNTER_CLOCKWISE};
+		const bool uf = (modo >> 11u & 1u) != 0 && !cf, ub = (modo >> 12u & 1u) != 0 && !cbk;
+		d.bias_enable = uf || ub ? 1u : 0u;
+		if (d.bias_enable != 0) {
+			float f[6];
+			std::memcpy(f, p, sizeof(f));
+			const int8_t neg  = static_cast<int8_t>(p[0] & 0xffu);
+			const bool   flot = (p[0] >> 8u & 1u) != 0;
+			const float  off  = uf ? f[3] : f[5];
+			d.bias_constant = flot ? off : std::ldexp(off, 24 + neg);
+			d.bias_clamp    = f[1];
+			d.bias_slope    = (uf ? f[2] : f[4]) / 16.0f;
+		}
+		g_pre_usadas[c].fetch_add(1, std::memory_order_relaxed);
+		for (uint32_t i = 0; i < 6; ++i) g_pre_base[c][i].store(p[i], std::memory_order_relaxed);
+		g_pre_base[c][6].store(modo, std::memory_order_relaxed);
+		g_pre_base_mask[c].store(1u, std::memory_order_release);
+	}
 	// (12-07m) Sin recorte en Z si el emulador no recorta (ZCLIP desactivado en los draws de la cascada): variantes _nc.
 	const bool sin_zclip = ZclipOn() && d.zclip == 0;
 	if (sin_zclip) g_listas_sin_zclip[c].fetch_add(1, std::memory_order_relaxed);

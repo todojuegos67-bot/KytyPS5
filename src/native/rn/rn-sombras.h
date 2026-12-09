@@ -1,4 +1,5 @@
 #pragma once
+#include "native/rn/rn-pre-dcb.h" // (sombras27)
 #include <atomic>
 #include <cstdint>
 extern std::atomic<uint64_t> g_kyty_pof_tras_alpha; // (sombras26, pm4Handlers.cpp: POLY_OFFSET tras DB_ALPHA_TO_MASK)
@@ -173,6 +174,12 @@ inline std::atomic<uint64_t> g_releer[4][3] {};
 inline std::atomic<uint64_t> g_releer_frag[4] {};
 inline std::atomic<uint64_t> g_releer_t3[4] {}; // (12-07g, =RELEER: t3 (VS no instanciado) cambiado al cerrar)
 inline std::atomic<uint64_t> g_px_mal_paq[4] {};
+// (sombras27, KYTY_RN_SOMBRAS_PRE_DCB, ENCENDIDO; =0 lo apaga) rasterizado heredado leido de la DCB antes del ambito
+// (RenderNativo::PreEscanear) en vez del estado publicado por el emulador. Contadores: listas que lo usan; por registro,
+// listas en que difiere de la base publicada; y la ultima base usada por cascada (para el diagnostico de CULPABLE).
+[[nodiscard]] inline bool PreDcbOn() { return RnPreDcb::On(); }
+inline std::atomic<uint64_t> g_pre_usadas[4] {}, g_pre_difiere[4][7] {};
+inline std::atomic<uint32_t> g_pre_base[4][7] {}, g_pre_base_mask[4] {};
 // (sombras26) registros de rasterizado propios cuya palabra (DCB / bloque indirecto) cambio entre el paquete y el cierre
 inline std::atomic<uint64_t> g_ras_cerrar[4][2] {};
 // (sombras26, KYTY_RN_SOMBRAS_CULPABLE=1, hilo de render) el sesgo / modo de cada draw de la cascada frente al del emulador

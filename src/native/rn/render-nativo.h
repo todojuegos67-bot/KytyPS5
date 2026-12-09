@@ -62,6 +62,7 @@
 //    (mismo Slot y clave que Rec), escrita por RnF3::Capture al final de Emit; RnF3::Lookup(slot, packet, out) en el
 //    hilo de render / el que envia; RnF3::Verify (rn-depth-gbuffer-verificar.h) la compara con el PM4. Un ejemplo de
 //    DIFERENCIA de F3 va con field == Fields y slot = campo F3 * 100 + indice.
+#include "native/rn/rn-pre-dcb.h" // (sombras27)
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -957,6 +958,11 @@ struct Cap {
 	};
 	EscPila                  esc_pila {};
 	bool                     esc_pila_llena = false;
+	// (sombras27) Rasterizado HEREDADO por el ambito, leido de la propia DCB del juego antes del ambito ([bottom del
+	// CommandBuffer, paquete de apertura)): PA_SU_POLY_OFFSET_* (0..5) y PA_SU_SC_MODE_CNTL (6); bit i de pre_mask = conocido.
+	uint32_t                 pre_ras[7] {};
+	uint32_t                 pre_mask = 0;
+	uint32_t                 pre_estado = 0; // 0 sin mirar, 1 leida entera, 2 paquete roto / indirecto ilegible (lo conocido vale)
 };
 // Una captura abierta mas de ~0,3 s (1e9 ciclos TSC) no se cerro con su ambito (DCB enviada sin el, otra cosa): se
 // suelta sin mas (sus draws ya escritos quedan en la tabla; los que faltan salen como perdidos).
@@ -1865,6 +1871,102 @@ inline void OnAlloc(const void* buf, const uint32_t* before, const uint32_t* ptr
 	if (draw) ScanTo(*c, ptr);
 }
 // AgcCbReleaseMem (ya escrito en `cmd`, 8 palabras): ambitos del perfilador.
+// (sombras27, log 20261209-030929-226: [rn-sombras-ras] c2 "pendiente distinta" 1.044.861 draws, TODOS en los registros
+// HEREDADOS -escala delante- y 0 en los propios) Los PA_SU_POLY_OFFSET_* / PA_SU_SC_MODE_CNTL que el ambito no pone los puso
+// el juego ANTES del ambito en la misma DCB. La base que se usaba era el estado publicado por el primer draw del emulador
+// que pasa por renderDraw tras el punto de inicio (g_dyn_primero): en c2 casi ningun draw pasa por ahi (733 de millones:
+// van por las tablas) y ese "primero" podia ser de otra cascada (g_dyn_target sigue puesto tras el tramo sustituido / el
+// fin sin comparar): c2 heredaba la pendiente -2 de c3 en vez de su -7,5. Ahora: se lee la DCB desde su principio
+// (CommandBuffer::bottom, Agc escribe hacia arriba) hasta el ambito, con la misma semantica que el emulador
+// (SET_CONTEXT_REG, SET_CONTEXT_REG_INDIRECT, R_CONTEXT_STATE Clear/Push/Pop/PushClear, CLEAR_STATE: valores por defecto
+// de HW::Context). Lo que la DCB no pone antes del ambito sigue saliendo de la base publicada.
+inline void PreEscanear(Cap& c, const void* buf, const uint32_t* cmd) {
+	c.pre_mask = 0, c.pre_estado = 0;
+	if (buf == nullptr || cmd == nullptr) return;
+	const uint64_t t0 = __rdtsc();
+	const uint32_t* b = *reinterpret_cast<const uint32_t* const*>(buf); // (CommandBuffer::bottom)
+	if (b == nullptr || b > cmd || cmd - b > (64ll << 20)) return;
+	constexpr uint32_t kDef[7] {0x1e9u, 0, 0, 0, 0, 0, 0}; // (HW::PolyOffset / HW::ModeControl por defecto: neg -23, float)
+	// (sin picos) Las cascadas siguientes de la misma DCB siguen donde se quedo la anterior: la DCB se lee una vez.
+	struct Memo {
+		const void*     buf = nullptr;
+		const uint32_t* bottom = nullptr;
+		const uint32_t* pos = nullptr;
+		uint32_t        v[7] {}, m = 0, gv[7] {}, gm = 0;
+		bool            guardado = false, roto = false;
+		uint64_t        tsc = 0;
+	};
+	thread_local Memo memo;
+	// (la misma DCB en el mismo fotograma: menos de ~5 ms desde la cascada anterior; si no, desde el principio)
+	if (memo.buf != buf || memo.bottom != b || memo.pos == nullptr || memo.pos > cmd || memo.roto || t0 - memo.tsc > 15000000ull)
+		memo = Memo {buf, b, b};
+	memo.tsc = t0;
+	uint32_t(&v)[7] = memo.v;
+	uint32_t(&gv)[7] = memo.gv;
+	uint32_t& m = memo.m;
+	uint32_t& gm = memo.gm;
+	bool&     guardado = memo.guardado;
+	bool&     roto = memo.roto;
+	b = memo.pos;
+	const auto pon = [&](uint32_t r, uint32_t x) {
+		const uint32_t i = r >= P::PA_SU_POLY_OFFSET_DB_FMT_CNTL && r <= P::PA_SU_POLY_OFFSET_DB_FMT_CNTL + 5u ? r - P::PA_SU_POLY_OFFSET_DB_FMT_CNTL
+		                   : r == P::PA_SU_SC_MODE_CNTL                                                    ? 6u
+		                                                                                                   : 7u;
+		if (i < 7u) v[i] = x, m |= 1u << i;
+	};
+	const auto limpia = [&] {
+		for (uint32_t i = 0; i < 7; ++i) v[i] = kDef[i];
+		m = 0x7fu;
+	};
+	while (b < cmd) {
+		const uint32_t h = *b;
+		if (h == 0x80000000u) {
+			++b;
+			continue;
+		}
+		if ((h >> 30u) != 3u) {
+			roto = true;
+			break;
+		}
+		const uint32_t len = ((h >> 16u) & 0x3fffu) + 2u;
+		if (len > static_cast<uint64_t>(cmd - b)) {
+			roto = true;
+			break;
+		}
+		const uint32_t op = (h >> 8u) & 0xffu;
+		if (op == P::IT_SET_CONTEXT_REG && len >= 3u) {
+			const uint32_t r0 = b[1] & ~0x70000000u;
+			if (r0 <= P::PA_SU_POLY_OFFSET_DB_FMT_CNTL + 5u && r0 + (len - 2u) > P::PA_SU_SC_MODE_CNTL)
+				for (uint32_t i = 0; i < len - 2u; ++i) pon(r0 + i, b[2u + i]);
+		} else if (op == P::IT_SET_CONTEXT_REG_INDIRECT) {
+			if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t x) { pon(r, x); })) roto = true;
+		} else if (op == P::IT_CLEAR_STATE) {
+			limpia();
+		} else if (op == P::IT_NOP && ((h >> 2u) & (P::R_NUM - 1u)) == P::R_CONTEXT_STATE && len >= 2u) {
+			switch (b[1]) {
+				case 0: limpia(); break;
+				case 1: std::memcpy(gv, v, sizeof(v)), gm = m, guardado = true; break;
+				case 2:
+					if (guardado) std::memcpy(v, gv, sizeof(v)), m = gm, guardado = false;
+					else m = 0, roto = true; // (Pop sin Push en la DCB: el contexto viene de antes)
+					break;
+				case 3: std::memcpy(gv, v, sizeof(v)), gm = m, guardado = true, limpia(); break;
+				default: roto = true; break;
+			}
+		}
+		b += len;
+	}
+	memo.pos = b;
+	std::memcpy(c.pre_ras, v, sizeof(v));
+	c.pre_mask   = m;
+	c.pre_estado = roto ? 2u : 1u;
+	RnPreDcb::g_listas.fetch_add(1, std::memory_order_relaxed);
+	if (roto) RnPreDcb::g_rotas.fetch_add(1, std::memory_order_relaxed);
+	for (uint32_t i = 0; i < 7; ++i)
+		if ((m >> i & 1u) != 0) RnPreDcb::g_conocidos[i].fetch_add(1, std::memory_order_relaxed);
+	RnPreDcb::g_ciclos.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+}
+
 inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address, uint32_t action, uint32_t data_sel) {
 	if (data_sel != 3u || (action & 0x3fu) != 0x28u || address < 0x30) return;
 	if (!Capturing() && g_open.load(std::memory_order_relaxed) == 0) return;
@@ -1915,6 +2017,8 @@ inline void OnReleaseMem(const void* buf, const uint32_t* cmd, uint64_t address,
 	c->s.Reset();
 	// (F2b) Una cascada de sombras con rn-sombras activo: su lista de Vulkan se abre con el ambito (rn-envio).
 	c->sombras = g_pass_shadow[pass] && RnSombras::Activo();
+	c->pre_mask = 0, c->pre_estado = 0;
+	if (c->sombras && RnPreDcb::On()) PreEscanear(*c, buf, cmd); // (sombras27: rasterizado heredado de la propia DCB)
 	if (c->sombras) RnSombras::OnOpen(static_cast<uint32_t>(c - g_caps), g_pass_name[pass], cmd);
 	// (F3a/F3b) DepthPrePass / GBuffer con rn-prepaso activo: descripcion, inventario y lista de Vulkan del ambito.
 	g_cap_f3[c - g_caps] = g_pass_f3[pass] != 0 && RnPrepaso::Activo();

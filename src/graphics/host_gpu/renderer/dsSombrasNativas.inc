@@ -2536,10 +2536,18 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 				const auto& mb = RnSombras::g_ras_mal_base[c];
 				std::printf("[rn-sombras-ras] cascada %u: cambiados al cerrar (DCB %llu, indirecto %llu) | CULPABLE: draws mirados %llu, pendiente distinta %llu "
 				            "(la palabra propia ya vale lo del emulador en %llu) | distintos propios fmt/clamp/escD/offD/escT/offT/modo %llu/%llu/%llu/%llu/%llu/%llu/%llu | "
-				            "heredados (base) %llu/%llu/%llu/%llu/%llu/%llu/%llu | POLY_OFFSET en paquetes de DB_ALPHA_TO_MASK (emulador, todas) %llu\n",
+				            "heredados (base) %llu/%llu/%llu/%llu/%llu/%llu/%llu | POLY_OFFSET en paquetes de DB_ALPHA_TO_MASK (emulador, todas) %llu | "
+				            "BASE DE LA DCB (=PRE_DCB): listas %llu, distinta de la publicada fmt/clamp/escD/offD/escT/offT/modo %llu/%llu/%llu/%llu/%llu/%llu/%llu; "
+				            "todas: DCB leidas %llu (rotas %llu, %.1f us de media), conocidos %llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
 				            c, u(RnSombras::g_ras_cerrar[c][0]), u(RnSombras::g_ras_cerrar[c][1]), u(RnSombras::g_ras_vist[c]), u(RnSombras::g_ras_mal_pend[c]),
 				            u(RnSombras::g_ras_ahora_emu[c]), u(mp[0]), u(mp[1]), u(mp[2]), u(mp[3]), u(mp[4]), u(mp[5]), u(mp[6]), u(mb[0]), u(mb[1]), u(mb[2]),
-				            u(mb[3]), u(mb[4]), u(mb[5]), u(mb[6]), u(g_kyty_pof_tras_alpha));
+				            u(mb[3]), u(mb[4]), u(mb[5]), u(mb[6]), u(g_kyty_pof_tras_alpha), u(RnSombras::g_pre_usadas[c]),
+				            u(RnSombras::g_pre_difiere[c][0]), u(RnSombras::g_pre_difiere[c][1]), u(RnSombras::g_pre_difiere[c][2]), u(RnSombras::g_pre_difiere[c][3]),
+				            u(RnSombras::g_pre_difiere[c][4]), u(RnSombras::g_pre_difiere[c][5]), u(RnSombras::g_pre_difiere[c][6]), u(RnPreDcb::g_listas),
+				            u(RnPreDcb::g_rotas),
+				            RnPreDcb::g_listas.load() != 0 ? static_cast<double>(RnPreDcb::g_ciclos.load()) / static_cast<double>(RnPreDcb::g_listas.load()) / 3000.0 : 0.0,
+				            u(RnPreDcb::g_conocidos[0]), u(RnPreDcb::g_conocidos[1]), u(RnPreDcb::g_conocidos[2]), u(RnPreDcb::g_conocidos[3]),
+				            u(RnPreDcb::g_conocidos[4]), u(RnPreDcb::g_conocidos[5]), u(RnPreDcb::g_conocidos[6]));
 			}
 			std::printf("[rn-sombras-clip] cascada %u: draws emulados %llu, sin recorte Z %llu, sin recorte %llu, cambios de sesgo entre draws %llu, listas nativas sin recorte Z (=ZCLIP) %llu, draws con el sesgo activado/quitado por su modo (=SESGO_DRAW) %llu, sin valores heredados %llu, POLY_OFFSET propio parcial mezclado (=POF_DRAW) %llu, T# basura rechazados %llu\n", c,
 			            static_cast<unsigned long long>(RnSombras::g_diag_draws[c].load()), static_cast<unsigned long long>(RnSombras::g_diag_sin_zclip[c].load()),
@@ -2944,6 +2952,11 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 			RnsMallasGpu(m_context.GetBufferCache(), buffer.Handle(), m_context.GetCommandScheduler().CurrentTick());
 		}
 	}
+	// (sombras27) En una instancia SUSTITUIDA el emulador no hace los draws del tramo: el "primer draw" que publicaria la base
+	// heredada (renderDraw, PublicarDynPrimero) seria uno de DESPUES del tramo -la cola del ambito u otro pase, con
+	// g_dyn_target aun en esta cascada- y ensuciaba la base de las siguientes listas (una cascada validada empezaba a fallar
+	// sus controles: c1 en el log 20261209-030929-226). Se queda la base de la ultima instancia que el emulador si dibujo.
+	if (tipo == RnSombras::TSustituir) RnSombras::g_dyn_ord[c].store(1, std::memory_order_relaxed);
 	// (sombras-ajustes) Un evento entre el antes y el despues de este punto: ni preparar A, ni comparar, ni aprender la vista
 	// (lo de un tramo ya ejecutado si se cuenta: se dibujo con lo validado en su momento y comprobado en el antes).
 	if (tipo != RnSombras::TSustituir && ep != RnSombras::EvEpoca()) {

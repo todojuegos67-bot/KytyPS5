@@ -3166,6 +3166,12 @@ static void RnSombrasRasVerify(const HW::Context& ctx, const uint32_t* packet, u
 		float    bc = 0, bcl = 0, bs = 0;
 		(void)RnSombras::LeerDynPrimero(c, cu, fa, be, bc, bcl, bs, &base);
 	}
+	if (RnSombras::PreDcbOn() && RnSombras::g_pre_base_mask[c].load(std::memory_order_acquire) != 0) { // (sombras27: la de la DCB)
+		for (uint32_t i = 0; i < 6; ++i) base.raw_pof[i] = RnSombras::g_pre_base[c][i].load(std::memory_order_relaxed);
+		base.raw_modo = RnSombras::g_pre_base[c][6].load(std::memory_order_relaxed);
+		base.raw_ok   = 1;
+	}
+	if (base.raw_ok == 0) return; // (aun sin base: arranque)
 	constexpr uint32_t kModo = 0x1807u;
 	uint32_t nat[7];
 	bool     propio[7];
@@ -3190,7 +3196,7 @@ static void RnSombrasRasVerify(const HW::Context& ctx, const uint32_t* packet, u
 	};
 	const float pn = pend(nat), pe = pend(emu);
 	if (pn == pe) return;
-	RnSombras::g_ras_mal_pend[c].fetch_add(1, std::memory_order_relaxed);
+	const uint64_t n_mal = RnSombras::g_ras_mal_pend[c].fetch_add(1, std::memory_order_relaxed);
 	uint32_t ahora[7] {};
 	bool     ahora_emu = false;
 	for (uint32_t i = 0; i < 7; ++i)
@@ -3199,7 +3205,7 @@ static void RnSombrasRasVerify(const HW::Context& ctx, const uint32_t* packet, u
 			ahora_emu = true;
 	if (ahora_emu) RnSombras::g_ras_ahora_emu[c].fetch_add(1, std::memory_order_relaxed);
 	static std::atomic<uint32_t> ejemplos[4] {};
-	if (!distinto || ejemplos[c].fetch_add(1, std::memory_order_relaxed) >= 12u) return;
+	if (!distinto || n_mal % 20000u != 0u || ejemplos[c].fetch_add(1, std::memory_order_relaxed) >= 12u) return; // (repartidos)
 	char t[7][96];
 	for (uint32_t i = 0; i < 7; ++i)
 		std::snprintf(t[i], sizeof(t[i]), "%s %08x/%08x (%s, ahora %08x)", propio[i] ? "propio" : "base", nat[i], emu[i],
