@@ -359,8 +359,25 @@ void Trabajador() {
 			lote = std::move(g_cola.front());
 			g_cola.pop_front();
 		}
+		// (12-09b) PRESUPUESTO por fotograma (KYTY_ESCENA_TRAB_US, 1000 us por defecto). Log 20261209-042715: 10,4 ms/f de
+		// CPU grabando para un 11,5 % sustituido; con 12 hilos eso se lo quita al juego (25 FPS). Pasado el presupuesto, el
+		// lote no se graba: sus tramos no se registran y el hilo de render los traduce como siempre (como el freno).
+		static const uint64_t presupuesto = [] {
+			const char* v = std::getenv("KYTY_ESCENA_TRAB_US");
+			const long  n = v != nullptr ? std::strtol(v, nullptr, 10) : 1000;
+			return static_cast<uint64_t>(n > 0 ? n : 1000) * 1000u;
+		}();
+		static uint64_t fot_gasto = ~0ull, gasto = 0;
+		const uint64_t  fot_ahora = g_fot.load(std::memory_order_relaxed);
+		if (fot_ahora != fot_gasto) fot_gasto = fot_ahora, gasto = 0;
+		if (gasto >= presupuesto) {
+			Suma(CTrabPresupuesto);
+			for (Pase* q: lote) Liberar(q);
+			continue;
+		}
 		const uint64_t t0 = RnEnvio::AhoraNs();
 		Procesar(lote);
+		gasto += RnEnvio::AhoraNs() - t0;
 		Suma(CTrabLotes);
 		Suma(CNsTrabajador, RnEnvio::AhoraNs() - t0);
 	}
@@ -594,8 +611,10 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 			            u(d[CPlanEval]), u(d[CPlanFallo]), u(d[CPlanCorrige]), u(d[CSrNinguna]), u(d[CSrOtraClave]), u(d[CSrForma]),
 			            u(d[CSrPrograma]));
 			std::printf("[escena-nativa] 12-08e10 trabajador de la escena: %.3f ms/f grabando (fuera del hilo del juego), lotes %llu, "
-			            "tirados por llegar tarde %llu\n",
-			            static_cast<double>(d[CNsTrabajador]) / fot / 1e6, u(d[CTrabLotes]), u(d[CTrabTirados]));
+			            "tirados por llegar tarde %llu, sin grabar por presupuesto %llu | trozos de aprender inutiles %llu, "
+			            "VERIFICAR fuera de presupuesto %llu\n",
+			            static_cast<double>(d[CNsTrabajador]) / fot / 1e6, u(d[CTrabLotes]), u(d[CTrabTirados]),
+			            u(d[CTrabPresupuesto]), u(d[CTrozoInutil]), u(d[CVerifPresupuesto]));
 			std::printf("[escena-nativa] 12-08e7: datos del SRT releidos en ANTES %llu (fallos %llu, CAMBIADOS desde el cierre del "
 			            "ambito %llu) | recetas verificadas IGUAL %llu, draws sin verificar al emulador (=3) %llu | T# destino/general "
 			            "(hueco sin aprender) %llu | ambitos en el tope de trozos %llu\n",

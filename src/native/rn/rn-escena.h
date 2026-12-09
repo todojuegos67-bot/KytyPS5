@@ -110,6 +110,10 @@ enum Cuenta : uint32_t {
 	// evaluacion, palabras de descriptor que cambiaron respecto a la reconstruccion por traza (la causa de "sin entrada");
 	// "sin receta" por motivo: ninguna receta con esa clave, otra clave en el hueco, otra forma/etapas, otro programa
 	CPlanEval, CPlanFallo, CPlanCorrige, CSrNinguna, CSrOtraClave, CSrForma, CSrPrograma,
+	// (12-09b) coste: lotes que el trabajador no graba por pasar de su presupuesto por fotograma (se traducen como siempre);
+	// trozos de aprender que no ensenaron nada (receta ya estaba, nada publicado: esa posicion pasa a hueco sin aprender);
+	// tramos de VERIFICAR (=3) que pasan del presupuesto por fotograma (se traducen por el camino rapido, sin comparar)
+	CTrabPresupuesto, CTrozoInutil, CVerifPresupuesto,
 	CN
 };
 inline std::atomic<uint64_t> g_c[CN] {};

@@ -323,6 +323,7 @@ inline void VolcarSinEntrada(const Program& prog, uint32_t i, const DescValue& v
 
 // Presupuesto de trozos de aprender por fotograma (hilo de render): el aprender de un draw va por el camino normal.
 inline uint32_t g_trozos_fot = 0;
+inline uint32_t g_verif_fot  = 0; // (12-09b) tramos de VERIFICAR traducidos este fotograma
 [[nodiscard]] inline uint64_t ClavePos(uint64_t clave_estado, int64_t idx) { return Mezcla(clave_estado, 0x9e5u + static_cast<uint64_t>(idx)) | 1u; }
 [[nodiscard]] inline bool EsHueco(uint64_t clave_estado, int64_t idx, bool* por_posicion) {
 	*por_posicion = false;
@@ -594,6 +595,7 @@ void RenderExecutor::RnEscenaFotograma() {
 	const uint64_t fot = RnEscena::g_fot.fetch_add(1, std::memory_order_relaxed) + 1;
 	RnEscena::Suma(RnEscena::CFot);
 	RnEsc::g_trozos_fot = 0;
+	RnEsc::g_verif_fot  = 0;
 	RnEscena::BarrerTramos(fot);
 	if (RnEscena::t_fin != nullptr && RnEsc::g_rep_fot + 2 < fot) RnEscenaFin(); // (un tramo que nunca llego a su cierre)
 	auto& r = RnEsc::g_retiro;
@@ -636,7 +638,9 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p, in
 		// un presupuesto de 256 draws por fotograma.
 		const bool trozo = d == nullptr && p->draws.size() == 1;
 		if (trozo && !p->verificar) {
-			if (RnEsc::g_trozos_fot >= 256) {
+			// (12-09b) 64 por fotograma (antes 256): log 20261209-042715, ~145 trozos/f por el camino lento (draw.pipeline
+			// 10-17 ms en SLOW Frame) para 7 recetas nuevas en 5 s; los inutiles ya no vuelven (RnEscenaDrawHecho).
+			if (RnEsc::g_trozos_fot >= 64) {
 				RnEscena::g_et[RnEscena::EtTrozoSinPresupuesto].fetch_add(1, std::memory_order_relaxed);
 				RnEscena::Liberar(p);
 				return false;
@@ -657,6 +661,18 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p, in
 		return false;
 	};
 	if (p->verificar) {
+		// (12-09b) =3: cada tramo de VERIFICAR se traduce por el camino lento (sin tabla XPR); log 20261209-042715, ~10,5
+		// por fotograma. Como mucho 4 por fotograma; el resto por el camino rapido, sin comparar (no se sustituye).
+		if (RnEsc::g_verif_fot >= 4) {
+			RnEscena::Suma(RnEscena::CVerifPresupuesto);
+			if (d != nullptr && d->lista != nullptr && !d->enviada) {
+				RnEnvio::Descartar(d->lista);
+				d->lista = nullptr;
+			}
+			RnEscena::Liberar(p);
+			return false;
+		}
+		++RnEsc::g_verif_fot;
 		RnEscena::Suma(RnEscena::CVerificados);
 		return aprender();
 	}
@@ -971,6 +987,7 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 				if (t.image_id == st.color_info[i].image_id) return no_valida(RnEscena::NvImagenRt);
 		}
 	}
+	uint32_t publicado = 0; // (12-09b) T#/S# nuevos que este draw publico
 	// (12-08e3) Publicar los T# y S# de este draw (lo que el camino normal acaba de resolver) en la tabla de la escena.
 	{
 		const uint64_t ep = m_context.GetTextureCache().ResolutionEpoch();
@@ -993,6 +1010,7 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 				PonerCopia(g_tex_dir, Mezcla(reinterpret_cast<uint64_t>(&prog.info.images[i]), DirT(res.images[i])), copia);
 				PonerCopia(g_tex_res, Mezcla(0x7e7u, reinterpret_cast<uint64_t>(&prog.info.images[i])), copia);
 				RnEscena::g_et[RnEscena::EtTexPub].fetch_add(1, std::memory_order_relaxed);
+				++publicado;
 			}
 			for (uint32_t i = 0; i < b.samplers.size() && i < res.samplers.size(); ++i) {
 				if (!b.samplers[i]) continue;
@@ -1001,6 +1019,7 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 				bool lleno = false;
 				(void)g_smp_esc.Poner(k, static_cast<const void*>(static_cast<VkSampler>(b.samplers[i])), &lleno);
 				RnEscena::g_et[RnEscena::EtSmpPub].fetch_add(1, std::memory_order_relaxed);
+				++publicado;
 			}
 		}
 	}
@@ -1035,6 +1054,16 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 			RnEscena::Suma(RnEscena::CPYaEstaba);
 			r->NotaPre(RnEscena::t_prehash);
 			NotaClave(pos_diag, *es, v, ud, exento, false);
+			// (12-09b) Un trozo de aprender que no enseno nada (receta ya publicada, ningun T#/S# nuevo): el fotograma
+			// siguiente el grabador fallaria igual y volveria a pedir el camino lento (log 20261209-042715: 138280 "ya
+			// estaban" para 7 nuevas). Esa posicion pasa a HUECO sin aprender (g_novalida_pos, caduca a los 600
+			// fotogramas): el emulador la traduce por su camino rapido.
+			if (p->datos == nullptr && p->draws.size() == 1 && !p->verificar && publicado == 0) {
+				bool            lleno = false;
+				const uintptr_t f     = static_cast<uintptr_t>(RnEscena::g_fot.load(std::memory_order_relaxed)) + 1u;
+				(void)g_novalida_pos.Poner(ClavePos(clave_estado, static_cast<int64_t>(idx) + p->idx_base), reinterpret_cast<const void*>(f), &lleno);
+				RnEscena::Suma(RnEscena::CTrozoInutil);
+			}
 			return;
 		}
 		NotaClave(pos_diag, *es, v, ud, exento, true);
