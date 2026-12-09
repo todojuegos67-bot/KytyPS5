@@ -568,8 +568,30 @@ inline void Restore(Registry& r, uint64_t start, Block& b, bool write_back = tru
 inline void StartWorker();
 
 // (hilo del juego, al volver de CBuffer::Create 0x909460) Apunta el origen del V# (diagnostico, fase 1g).
+// (12-09c, diagnostico KYTY_MALLA_NATIVA_DIAG=1) Pesos por creador de CBuffer::Create 0x909460 (Ghidra):
+//  0: MeshFactory 0xac0410 (bit 0x10: objeto de 0x78 con CBuffer copiado, llamada 0xac12af; flags 0)
+//  1: 0xabb2d0 (+0xa8 0x60x1 y +0xd0 0xa0x1, flags 4)
+//  2: piel 0x9f3cf0 (+0x58/+0x80: fmt 0x1d, 0x30 * n(+0xf8) = matrices de huesos; +0xa8/+0xd0: 4 * n(+0xfa); flags 4 =
+//     escritos por la GPU; doble bufer que 0xabeb80 elige por paridad; baja: destructor 0x9f39f0, 4 x 0x9093c0)
+struct PesoCreador {
+	std::atomic<uint64_t> n {0}, bytes {0};
+};
+inline PesoCreador g_peso[3];
+inline int GrupoCreador(uint64_t rva) {
+	if (rva >= 0xac0410 && rva < 0xac1460) return 0;
+	if (rva >= 0xabb2d0 && rva < 0xabb3a0) return 1;
+	if (rva >= 0x9f3cf0 && rva < 0x9f3e60) return 2;
+	return -1;
+}
+
 inline void OnCBufferCreate(uint64_t slot, uint64_t return_address) {
 	if (slot == 0) return;
+	if (const uint64_t eb0 = Get().eboot.load(std::memory_order_relaxed); return_address >= eb0) {
+		if (const int g = GrupoCreador(return_address - eb0); g >= 0) {
+			g_peso[g].n.fetch_add(1, std::memory_order_relaxed);
+			g_peso[g].bytes.fetch_add(*reinterpret_cast<const uint32_t*>(slot + 0x20), std::memory_order_relaxed);
+		}
+	}
 	const uint64_t base = VsharpBase(slot);
 	if (base == 0) return;
 	const uint64_t flags = *reinterpret_cast<const uint32_t*>(slot + 0x18);
@@ -1258,6 +1280,30 @@ inline void KeepGraveyard(void* gpu) {
 inline void Tick() {
 	auto&      r   = Get();
 	const auto now = std::chrono::steady_clock::now();
+	if (Diag()) { // (12-09c) pesos por creador, cada 5 s
+		static auto t_peso = now;
+		if (now - t_peso >= std::chrono::seconds(5)) {
+			t_peso = now;
+			uint64_t usos[3] {};
+			const uint64_t eb = r.eboot.load(std::memory_order_relaxed);
+			auto* t = Callers();
+			for (uint64_t i = 0; i < CallerSlots; i++) {
+				const uint64_t c = t[i].caller.load(std::memory_order_relaxed);
+				if (c == 0) continue;
+				if (const int g = GrupoCreador(c - 1); g >= 0) {
+					usos[g] += t[i].uses.load(std::memory_order_relaxed);
+				}
+			}
+			const char* nom[3] {"flag0x10 0xac0410", "0xabb2d0", "piel 0x9f3cf0"};
+			std::printf("[mallas-pesos]");
+			for (int g = 0; g < 3; g++)
+				std::printf(" %s: creados %llu (%.1f MiB acumulados), usos GPU %llu;", nom[g],
+				            static_cast<unsigned long long>(g_peso[g].n.load()),
+				            static_cast<double>(g_peso[g].bytes.load()) / (1024.0 * 1024.0), static_cast<unsigned long long>(usos[g]));
+			std::printf("\n");
+			std::fflush(stdout);
+		}
+	}
 	if (PurasOn()) { // (MALLAS-PURAS) linea cada 5 s
 		static auto t_puras = now;
 		if (now - t_puras >= std::chrono::seconds(5)) {
