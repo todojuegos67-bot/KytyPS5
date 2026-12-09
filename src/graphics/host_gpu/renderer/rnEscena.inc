@@ -245,6 +245,16 @@ struct TexE {
 };
 inline void BorrarTexE(const void* p) { delete static_cast<const TexE*>(p); }
 inline TablaRot g_tex_esc(16, BorrarTexE);
+// (12-08e12, diagnostico de "sin entrada") Copias de lo publicado por (recurso, direccion base del T#) y por recurso solo
+// (la ultima): para volcar, junto al T# buscado, la entrada publicada mas parecida y que palabras difieren.
+inline TablaRot g_tex_dir(15, BorrarTexE);
+inline TablaRot g_tex_res(13, BorrarTexE);
+[[nodiscard]] inline uint64_t DirT(const DescValue& v) { return (uint64_t {v.dwords[0]} | (uint64_t {v.dwords[1] & 0xffu} << 32u)) << 8u; }
+inline void PonerCopia(TablaRot& t, uint64_t k, const TexE& e) {
+	bool        lleno = false;
+	const void* prev  = t.Poner(k | 1u, new TexE(e), &lleno);
+	Retirar(prev, BorrarTexE);
+}
 // S#: clave (programa, indice, S#, vistas de las imagenes del draw) -> vk::Sampler (los de la cache de samplers viven
 // toda la partida).
 inline TablaRot g_smp_esc(15, nullptr);
@@ -259,6 +269,42 @@ inline TablaRot g_smp_esc(15, nullptr);
 	for (const auto& t: imgs) k = Mezcla(k, reinterpret_cast<uint64_t>(static_cast<VkImageView>(t.image_view)));
 	return k | 1u;
 }
+// (12-08e12) Volcado de "sin entrada": 20 por cada 5 s. El T# buscado, la entrada publicada del mismo recurso y la misma
+// direccion (si hay), la ultima del mismo recurso, y la mascara de palabras que difieren.
+inline void VolcarSinEntrada(const Program& prog, uint32_t i, const DescValue& v, int pk) {
+	static std::atomic<uint64_t> ventana {0};
+	static std::atomic<uint32_t> n {0};
+	const uint64_t               w = RnEnvio::AhoraNs() / 5000000000ull;
+	if (ventana.exchange(w, std::memory_order_relaxed) != w) n.store(0, std::memory_order_relaxed);
+	if (n.fetch_add(1, std::memory_order_relaxed) >= 20) return;
+	const auto& res  = prog.info.images[i];
+	const auto  dif  = [&](const TexE* e) {
+        uint32_t m = 0;
+        if (e != nullptr)
+            for (uint32_t k = 0; k < 8; ++k) m |= (e->value.dwords[k] != v.dwords[k] ? 1u : 0u) << k;
+        return m;
+	};
+	const auto* por_dir = static_cast<const TexE*>(g_tex_dir.Buscar(Mezcla(reinterpret_cast<uint64_t>(&res), DirT(v)) | 1u));
+	const auto* por_res = static_cast<const TexE*>(g_tex_res.Buscar(Mezcla(0x7e7u, reinterpret_cast<uint64_t>(&res)) | 1u));
+	char        b[3][96];
+	const auto  hex = [](char* o, const DescValue* d) {
+        if (d == nullptr) {
+            std::snprintf(o, 96, "(ninguna)");
+            return;
+        }
+        std::snprintf(o, 96, "%08x %08x %08x %08x %08x %08x %08x %08x", d->dwords[0], d->dwords[1], d->dwords[2], d->dwords[3],
+                      d->dwords[4], d->dwords[5], d->dwords[6], d->dwords[7]);
+	};
+	hex(b[0], &v);
+	hex(b[1], por_dir != nullptr ? &por_dir->value : nullptr);
+	hex(b[2], por_res != nullptr ? &por_res->value : nullptr);
+	std::printf("[escena-tex] sin entrada: prog %p img %u (escena: %s) | buscado %s | misma direccion %s dif %02x | ultima del "
+	            "recurso %s dif %02x\n",
+	            static_cast<const void*>(&prog), i,
+	            pk == -1 ? "sin entrada" : pk == -2 ? "otro T# en su hueco" : pk == 0 ? "imagen ya no vale" : "otra", b[0], b[1],
+	            dif(por_dir), b[2], dif(por_res));
+}
+
 // Presupuesto de trozos de aprender por fotograma (hilo de render): el aprender de un draw va por el camino normal.
 inline uint32_t g_trozos_fot = 0;
 [[nodiscard]] inline uint64_t ClavePos(uint64_t clave_estado, int64_t idx) { return Mezcla(clave_estado, 0x9e5u + static_cast<uint64_t>(idx)) | 1u; }
@@ -927,6 +973,9 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 				bool        lleno = false;
 				const void* prev  = g_tex_esc.Poner(k, new TexE {res.images[i], t, ep}, &lleno);
 				Retirar(prev, BorrarTexE);
+				const TexE copia {res.images[i], t, ep};
+				PonerCopia(g_tex_dir, Mezcla(reinterpret_cast<uint64_t>(&prog.info.images[i]), DirT(res.images[i])), copia);
+				PonerCopia(g_tex_res, Mezcla(0x7e7u, reinterpret_cast<uint64_t>(&prog.info.images[i])), copia);
 				RnEscena::g_et[RnEscena::EtTexPub].fetch_add(1, std::memory_order_relaxed);
 			}
 			for (uint32_t i = 0; i < b.samplers.size() && i < res.samplers.size(); ++i) {
@@ -1579,8 +1628,10 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				// entrada, el hueco APRENDE (trozo de 1 draw por el camino normal: publica el T#) y el fotograma siguiente vale.
 				int why = 0;
 				bool de_escena = false;
-				if (const auto* te = static_cast<const TexE*>(g_tex_esc.Buscar(ClaveTex(prog.info.images[i], iv[i])));
-				    te != nullptr && te->value == iv[i]) {
+				int  pk_diag   = -1; // (-1 sin entrada en la tabla de la escena, -2 otro T# en su hueco, si no lo que dio Peek)
+				const auto* te_diag = static_cast<const TexE*>(g_tex_esc.Buscar(ClaveTex(prog.info.images[i], iv[i])));
+				if (te_diag != nullptr && !(te_diag->value == iv[i])) pk_diag = -2;
+				if (const auto* te = te_diag; te != nullptr && te->value == iv[i]) {
 					vk::ImageLayout lay = vk::ImageLayout::eUndefined;
 					// (12-08e5) antes solo con la prueba de paginas: con el streaming el anillo de registros (8192) no llegaba a
 					// la epoca de la entrada o tocaba sus paginas y la entrada "ya no valia" (log 20261209-015105: 20515 de
@@ -1588,6 +1639,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 					// recursos, sin re-enlazar ni ser destino), como las cachés de la tabla XPR (IsSampledImageCurrent).
 					const int pk = m_context.GetTextureCache().PeekSampledImageMt(te->binding.image_id, te->binding.desc, te->epoch,
 					                                                              lay, true, true);
+					pk_diag = pk;
 					if (pk == 3) RnEscena::g_et[RnEscena::EtTexIdentidad].fetch_add(1, std::memory_order_relaxed);
 					// (12-08e9) destino de render / general: aprender no lo cambia (antes ~20000 "imagen ya no vale" por
 					// ventana volvian a aprender cada fotograma); el draw lo hace el emulador
@@ -1605,6 +1657,7 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 					static constexpr RnEscena::ImgWhy m[6] {RnEscena::ImImagenMal, RnEscena::ImNoMuestreada, RnEscena::ImSinEstado,
 					                                        RnEscena::ImSinEntrada, RnEscena::ImEpoca, RnEscena::ImImagenMal};
 					RnEscena::g_img[m[why >= 0 && why < 6 ? why : 0]].fetch_add(1, std::memory_order_relaxed);
+					if (why == 3) VolcarSinEntrada(prog, i, iv[i], pk_diag);
 					if (why == 1) RN_ESC_HUECO(RnEscena::CJImagenes);
 					RN_ESC_FALTA(RnEscena::CJImagenes);
 				}

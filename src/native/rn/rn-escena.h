@@ -176,7 +176,7 @@ inline std::atomic<uint64_t> g_amb_sin_sust {0}; // (12-08e4) ambitos cerrados d
 // juego graba 1 de cada g_freno_div ambitos (8), si no todos.
 inline std::atomic<uint32_t> g_freno_div {1};
 inline std::atomic<uint32_t> g_freno_pct {0};
-inline std::atomic<uint32_t> g_freno_aprende {8}; // (12-08e6) ventanas de aprendizaje que quedan sin freno
+inline std::atomic<uint32_t> g_freno_aprende {2}; // (12-08e6) ventanas de aprendizaje que quedan sin freno
 // (12-08e6) "datos" distintos en VERIFICAR, por palabra: SRT aplanado, shader data de user data, de LOD stats, palabra
 // de bufer, otra.
 enum GdWhy : uint32_t { GdFlat, GdUd, GdLod, GdBufWord, GdOtro, GdN };

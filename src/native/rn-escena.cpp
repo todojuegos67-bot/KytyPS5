@@ -423,16 +423,19 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin, uint32_t raros) {
 			const uint64_t dt  = t - ant_trozos.exchange(t, std::memory_order_relaxed);
 			const uint64_t tpa = dt * 100u / 256u; // (trozos por ambito x100)
 			const uint64_t prev = ant_tpa.exchange(tpa, std::memory_order_relaxed);
-			if (prev != 0 && tpa * 2u > prev * 3u) g_freno_aprende.store(8, std::memory_order_relaxed);
+			if (prev != 0 && tpa * 2u > prev * 3u) g_freno_aprende.store(2, std::memory_order_relaxed);
 			bool aprende = false;
 			if (tpa >= 100u && g_freno_aprende.load(std::memory_order_relaxed) > 0) {
 				g_freno_aprende.fetch_sub(1, std::memory_order_relaxed);
 				aprende = true;
 			}
-			g_freno_div.store(pct < 25u && !aprende ? 8u : 1u, std::memory_order_relaxed);
+			// (12-08e12) Log 20261209-035605: el trabajador gastaba 1,9 ms/f de CPU sustituyendo el 1,7 % y el juego perdia FPS.
+			// Con exito < 25 % se graba 1 de cada 32 ambitos (tambien los de VERIFICAR: sin sustituir no hace falta verificar),
+			// y el aprendizaje sin freno dura 2 ventanas (antes 8).
+			g_freno_div.store(pct < 25u && !aprende ? 32u : 1u, std::memory_order_relaxed);
 		}
 		const uint32_t div = g_freno_div.load(std::memory_order_relaxed);
-		if (div > 1 && !e.verificar && (n % div) != 0) {
+		if (div > 1 && (n % div) != 0) {
 			Suma(CJFreno);
 			Soltar(e);
 			return;
