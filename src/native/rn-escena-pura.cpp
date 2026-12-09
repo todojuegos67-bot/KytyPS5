@@ -368,6 +368,8 @@ constexpr const char* kMotivoN[MotivosNN] = {"piel", "teselado", "animada", "car
                                              "destino", "estado_prof", "sin_lista", "otro", "verificado_distinto"};
 struct CuentaN {
 	std::atomic<uint64_t> pases {0}, entradas {0}, nativos {0}, juego {0}, ns {0}, tramos {0}, tramos_mal {0}, sin_cero {0};
+	// (coste por fases, ns: lectura del pase, anotar entradas, grabar listas, asociar/registrar)
+	std::atomic<uint64_t> f_pase {0}, f_anotar {0}, f_grabar {0}, f_asociar {0};
 	std::atomic<uint64_t> motivo[MotivosNN] {};
 	std::atomic<uint64_t> verif_n {0}, verif_px {0}, verif_mal[7] {};
 	std::atomic<uint32_t> cb_reg0 {0}, cb_reg1 {0}, cb_val1 {0};
@@ -1384,7 +1386,11 @@ void InformeN() {
 	            static_cast<unsigned long long>(g_vk.creados.load()), static_cast<unsigned long long>(g_vk.fallidos.load()),
 	            q.cb_reg0.load(), q.cb_reg1.load(), q.cb_val1.load(),
 	            static_cast<unsigned long long>(EscenaPuraReg::g_antes_ok.load()), static_cast<unsigned long long>(EscenaPuraReg::g_antes_tex.load()),
-	            static_cast<unsigned long long>(EscenaPuraReg::g_antes_dst.load()), static_cast<unsigned long long>(EscenaPuraReg::g_antes_ahora.load()));
+	            static_cast<unsigned long long>(EscenaPuraReg::g_antes_dst.load()), static_cast<unsigned long long>(EscenaPuraReg::g_antes_ahora.load()),
+	            static_cast<double>(q.f_pase.load()) / 1e3 / L, static_cast<double>(q.f_anotar.load()) / 1e3 / L,
+	            static_cast<double>(q.f_grabar.load()) / 1e3 / L, static_cast<double>(q.f_asociar.load()) / 1e3 / L,
+	            q.tramos.load() + q.tramos_mal.load() == 0 ? 0.0
+	                : static_cast<double>(q.f_grabar.load() + q.f_asociar.load()) / 1e3 / static_cast<double>(q.tramos.load() + q.tramos_mal.load()));
 	if (q.motivo[NDestino].load() != 0) {
 		char pa[256];
 		size_t pt = 0;
@@ -1423,7 +1429,10 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 	auto*    cmd  = reinterpret_cast<AgcCommandBuffer*>(*reinterpret_cast<uint64_t*>(rc[0]));
 	Pase     ps;
 	MotivoN  mp = NOtro;
-	if (!Lee(ctxf, static_cast<uint64_t>(rc[0]) + 8) || (ctxf & 4u) != 0 || cmd == nullptr || !LeerPase(rc, ps, mp)) {
+	const bool pase_ok = Lee(ctxf, static_cast<uint64_t>(rc[0]) + 8) && (ctxf & 4u) == 0 && cmd != nullptr && LeerPase(rc, ps, mp);
+	const uint64_t t1 = AhoraNs();
+	g_n.f_pase.fetch_add(t1 - t0, std::memory_order_relaxed);
+	if (!pase_ok) {
 		g_n.motivo[mp].fetch_add(n, std::memory_order_relaxed);
 		g_n.juego.fetch_add(n, std::memory_order_relaxed);
 		const uint64_t r = g_original(renderer, cont, rc, lista, cascada);
@@ -1451,6 +1460,9 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 			SoltarMallas(fj[i]);
 		}
 	}
+	const uint64_t t2 = AhoraNs();
+	g_n.f_anotar.fetch_add(t2 - t1, std::memory_order_relaxed);
+	uint64_t t_grabar = 0, t_asociar = 0;
 	const bool verif = g_verif_on && np % g_verif_n == 0;
 	uint64_t   hechos = 0, t_juego = 0; // (ns de la emision del juego: no son coste del gancho)
 	for (uint64_t i = 0; i < n;) {
@@ -1480,8 +1492,11 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 				v->ancho = ps.ancho, v->alto = ps.alto;
 				for (uint64_t k = i; k < j; ++k) v->pares[dib[k].par >> 6u] |= uint64_t {1} << (dib[k].par & 63u);
 			}
+			const uint64_t tg = AhoraNs();
 			RnEnvio::Lista* l = Grabar(ps, dib.data() + i, j - i, todo, v);
 			SoltarMallas(todo);
+			const uint64_t ta = AhoraNs();
+			t_grabar += ta - tg;
 			if (l != nullptr) {
 				auto in = std::make_unique<EscenaPuraReg::Info>();
 				in->tex.assign(RnSombras::TexW, 0);
@@ -1513,6 +1528,7 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 				v->refs.store(1);
 				VerifComparar(v);
 			}
+			t_asociar += AhoraNs() - ta;
 		}
 		for (uint64_t k = i; k < j; ++k) SoltarMallas(fj[k]);
 		if (asociado) {
@@ -1527,6 +1543,7 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 	g_n.nativos.fetch_add(hechos, std::memory_order_relaxed);
 	g_n.juego.fetch_add(n - hechos, std::memory_order_relaxed);
 	g_n.ns.fetch_add(AhoraNs() - t0 - t_juego, std::memory_order_relaxed);
+	g_n.f_grabar.fetch_add(t_grabar, std::memory_order_relaxed), g_n.f_asociar.fetch_add(t_asociar, std::memory_order_relaxed);
 	if (np == 30 || np % 600 == 0) InformeN();
 	return n;
 }
