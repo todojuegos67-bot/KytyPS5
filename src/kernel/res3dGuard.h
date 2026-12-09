@@ -17,6 +17,9 @@
 //  - FUN_03f3e2f0 (each view, every frame): render size = level set +0x1c608 (short w, h) -> viewport; that set's
 //    colour target (+0x45d0, size at +0x479c) is what FUN_03ec4720 hands to libPsml Mfsr2 GetDispatchPackets
 //    (x,y,width,height at +0x34..+0x40 of its parameters; PLT 0x05f21e70 via thunk 0x8e0).
+// KYTY_WOLV_RES3D_EXACT=1 (default from wv-settings): before the renderer builds its level sets, every entry of the
+// table is rewritten with the asked WxH, so that exact size is rendered (the game aligns render targets to 8 and caps
+// them at its output target, FUN_03f042a0). Log "[res3d] exacta WxH (tabla nivel ... reescrita)".
 // KYTY_WOLV_RES3D_WH=WxH: the level of that size (or the nearest one) is fixed with the game's own "fixed" path, so
 // its DRS no longer moves it. Log lines "[res3d] ...".
 namespace Kernel::Res3dGuard {

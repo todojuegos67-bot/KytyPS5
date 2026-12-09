@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
 
 #if defined(_WIN32)
@@ -73,10 +74,64 @@ void SetSize(int level, int* w, int* h) {
 	}
 }
 
+bool ExactOn() {
+	const char* e = std::getenv("KYTY_WOLV_RES3D_EXACT");
+	return e == nullptr || std::strcmp(e, "0") != 0;
+}
+
+// Exact size: every level of the DRS table [0x0beab038] gets the asked WxH (budgets kept), so whatever level the
+// game is on renders at that size. Ghidra: FUN_03f02760 (init, view 0) and FUN_03f03e60 (each later view) build the
+// level sets from this table; FUN_03f042a0 clamps each level to its parent (level 0 -> full target 0x0be82e30,
+// level n -> level n-1: vpminsd on +0x1c608) and aligns to 8 ((x+7)&~7, consts 0x077e5c44 / 0x077e782c), so all
+// levels equal is the only layout the clamp keeps intact. FUN_0469cc90 / FUN_04a57540 read the fixed level's w,h
+// as an upper bound: same value. Must land before the sets are built (DAT_0be9f540 == 0).
+bool RewriteTable(int count) {
+	bool changed = false;
+	for (int i = 0; i < count; i++) {
+		const uint64_t e = kLevelTable + i * 0x14ull;
+		if (Get<int>(e) != g_w || Get<int>(e + 4) != g_h) {
+			Set<int>(e, g_w);
+			Set<int>(e + 4, g_h);
+			changed = true;
+		}
+	}
+	return changed;
+}
+
 void Loop() {
 	const auto start = std::chrono::steady_clock::now();
 	auto       secs  = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
 	int        count = 0;
+	const bool exact = ExactOn();
+	if (exact) {
+		// Wait for the game to fill the table (from its config), then overwrite it before the renderer reads it.
+		for (;;) {
+			count = Get<int>(kLevelCount);
+			bool full = count >= 2 && count <= 12;
+			for (int i = 0; full && i < count; i++)
+				full = Get<int>(kLevelTable + i * 0x14ull) > 0 && Get<int>(kLevelTable + i * 0x14ull + 4) > 0;
+			if (full) break;
+			std::this_thread::sleep_for(std::chrono::microseconds(500));
+		}
+		std::string list;
+		for (int i = 0; i < count; i++) {
+			char b[32];
+			std::snprintf(b, sizeof(b), "%s%d=%dx%d", i ? " " : "", i, Get<int>(kLevelTable + i * 0x14ull),
+			              Get<int>(kLevelTable + i * 0x14ull + 4));
+			list += b;
+		}
+		const bool late = Get<uint8_t>(kSetsOn) == 1;
+		RewriteTable(count);
+		std::fprintf(stderr, "[res3d] t=%.1f exacta %dx%d (tabla nivel 0-%d reescrita; original: %s)%s\n", secs(), g_w, g_h, count - 1,
+		             list.c_str(),
+		             late ? " AVISO: el juego ya habia creado los destinos de la vista 0; solo las vistas nuevas usaran el tamano exacto"
+		                  : "");
+		// Keep it written (a config reload could restore it) until the renderer has built its level sets.
+		while (!(Get<uint8_t>(kSetsOn) == 1 && Get<uint64_t>(kSetsBase) != 0)) {
+			if (RewriteTable(count)) std::fprintf(stderr, "[res3d] t=%.1f el juego reescribio la tabla; repuesta %dx%d\n", secs(), g_w, g_h);
+			std::this_thread::sleep_for(std::chrono::microseconds(500));
+		}
+	}
 	// Wait for the renderer to allocate its per-level render targets (FUN_03f02760).
 	for (;;) {
 		count = Get<int>(kLevelCount);
@@ -101,8 +156,11 @@ void Loop() {
 	}
 	int ww = 0, wh = 0;
 	SetSize(want, &ww, &wh);
+	const char* note = (ww == g_w && wh == g_h) ? ""
+	                   : exact ? " (el juego alinea los destinos a multiplos de 8 o lo limita a la salida: pide WxH multiplo de 8)"
+	                           : " (el mas cercano: el juego no tiene ese tamano)";
 	std::fprintf(stderr, "[res3d] t=%.1f niveles de resolucion dinamica del juego: %s; pedido %dx%d -> nivel %d (%dx%d)%s\n", secs(),
-	             list.c_str(), g_w, g_h, want, ww, wh, (ww == g_w && wh == g_h) ? "" : " (el mas cercano: el juego no tiene ese tamano)");
+	             list.c_str(), g_w, g_h, want, ww, wh, note);
 	int    last_level = -2;
 	int    fixes      = 0;
 	for (;;) {
@@ -124,6 +182,7 @@ void Loop() {
 		if (want > off + Get<int>(cnt) - 1) Set<int>(cnt, want - off + 1);
 		Set<int>(kBias, want - off - Get<int>(def));
 		Set<uint8_t>(kFixed, 1);
+		if (exact) RewriteTable(count); // later views (FUN_03f03e60) read it again
 		const int level = Get<int>(kLevel);
 		if (level != last_level) {
 			int w = 0, h = 0;

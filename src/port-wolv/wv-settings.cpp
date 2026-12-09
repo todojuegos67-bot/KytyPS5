@@ -29,6 +29,7 @@ static const char* const kSkipShaders = "bad108e74fb72e9f,4e7f2c6bb9b158a1,8bfd2
 static const std::pair<const char*, const char*> kFixedEnv[] = {
     {"KYTY_LABELS_AFTER_GPU", "1"},
     {"KYTY_PIPELINE_CACHE_ANY_REVISION", "1"},
+    {"KYTY_WOLV_RES3D_EXACT", "1"}, // Resolucion 3D exacta: tabla DRS reescrita con el WxH pedido (res3dGuard.cpp)
     {"KYTY_READY_PANEL_SECONDS", "6"}, // "Shaders listos" goes away 6 s after the precompile ends
 };
 
