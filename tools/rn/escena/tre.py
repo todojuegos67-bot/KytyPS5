@@ -635,18 +635,23 @@ class TrE:
         s0, s1 = x.mod('src0_sel'), x.mod('src1_sel')
         e = None
         pre = []
+        # (exactitud) LAS MISMAS reglas de fusion que el emulador (que pinta el PREPASO de profundidad contra el que este pase
+        # compara con ZFUNC EQUAL): v_mul/v_add/v_sub sin NoContraction (OpFMul/OpFAdd, spirvEmitterAlu.cpp:589-591: el driver
+        # puede fusionarlos igual que alli); v_mac/v_mad (y v_fmac_f32, que su decodificador lee como V_MAC_F32:
+        # VectorAluOps.cpp:68 {0x2b, V_MAC_F32}) producto y suma con NoContraction (FPMad32, spirvEmitterAlu.cpp:604-610);
+        # v_fma_f32 / v_fma_mix fusionados (GlslFma).
         if op.startswith('v_mul_f32'):
-            pre = ['precise float r0 = %s * %s;' % (F(o[1], s0), F(o[2], s1))]; e = 'r0'
+            pre = ['float r0 = %s * %s;' % (F(o[1], s0), F(o[2], s1))]; e = 'r0'
         elif op.startswith('v_add_f32'):
-            pre = ['precise float r0 = %s + %s;' % (F(o[1], s0), F(o[2], s1))]; e = 'r0'
+            pre = ['float r0 = %s + %s;' % (F(o[1], s0), F(o[2], s1))]; e = 'r0'
         elif op.startswith('v_sub_f32'):
-            pre = ['precise float r0 = %s - %s;' % (F(o[1], s0), F(o[2], s1))]; e = 'r0'
+            pre = ['float r0 = %s - %s;' % (F(o[1], s0), F(o[2], s1))]; e = 'r0'
         elif op.startswith('v_subrev_f32'):
-            pre = ['precise float r0 = %s - %s;' % (F(o[2], s1), F(o[1], s0))]; e = 'r0'
+            pre = ['float r0 = %s - %s;' % (F(o[2], s1), F(o[1], s0))]; e = 'r0'
         elif op.startswith('v_mac_f32'):
             pre = ['precise float r0 = %s * %s;' % (F(o[1]), F(o[2])), 'precise float r1 = r0 + F(v%d);' % D]; e = 'r1'
         elif op.startswith('v_fmac_f32'):
-            pre = ['float r0 = fma(%s, %s, F(v%d));' % (F(o[1]), F(o[2]), D)]; e = 'r0'
+            pre = ['precise float r0 = %s * %s;' % (F(o[1]), F(o[2])), 'precise float r1 = r0 + F(v%d);' % D]; e = 'r1'
         elif op in ('v_mad_f32', 'v_madak_f32', 'v_madmk_f32'):
             pre = ['precise float r0 = %s * %s;' % (F(o[1]), F(o[2])), 'precise float r1 = r0 + %s;' % F(o[3])]; e = 'r1'
         elif op == 'v_fma_f32':
