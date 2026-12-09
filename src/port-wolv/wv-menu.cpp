@@ -153,7 +153,7 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		std::vector<Item> modes;
 		for (int i = 0; i < kGraphicsModeCount; i++) modes.push_back({kGraphicsModes[i].id, T(kGraphicsModes[i].label), true});
 		modes.push_back({"personalizado", T("Personalizado"), false});
-		Row mode = StrRow(T("Modo gráfico"), T("Pone las 12 filas de Imagen de una vez. No toca reescalado, resoluciones, FPS ni frame generation."), modes,
+		Row mode = StrRow(T("Modo gráfico"), T("Pone las filas de Imagen y la resolución 3D de una vez. No toca el reescalador, FPS ni frame generation."), modes,
 		                  &s.graphics_mode);
 		mode.set     = [&s](const std::string& v) { ApplyGraphicsMode(&s, v); };
 		mode.get     = [&s] { return ModeOf(s); };
@@ -167,6 +167,10 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 			r.restart = in_game;
 			t.rows.push_back(r);
 		}
+		Row r3 = StrRow(T("Resolución 3D"), T("La resolución a la que dibuja el juego. El reescalador la lleva a tu pantalla."), Items(kRes3d, kRes3dCount), &s.res3d,
+		                [&s] { s.graphics_mode = ModeOf(s); });
+		r3.restart = in_game;
+		t.rows.push_back(r3);
 		tabs.push_back(std::move(t));
 	}
 	// Reescalado
@@ -276,6 +280,10 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 			r.action = la->reset;
 			t.rows.push_back(r);
 		}
+		Row r3 = StrRow(T("Resolución 3D"), T("La resolución a la que dibuja el juego. El reescalador la lleva a tu pantalla."), Items(kRes3d, kRes3dCount), &s.res3d,
+		                [&s] { s.graphics_mode = ModeOf(s); });
+		r3.restart = in_game;
+		t.rows.push_back(r3);
 		tabs.push_back(std::move(t));
 	}
 	(void)in_game;

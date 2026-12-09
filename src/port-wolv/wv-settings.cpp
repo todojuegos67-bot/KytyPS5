@@ -108,11 +108,11 @@ const ImageRow    kImageRows[kImageRowCount] = {
 };
 
 const GraphicsMode kGraphicsModes[] = {
-    {"ultra", "Ultra", 0},
-    {"ps5-calidad", "PS5 Calidad", 1},
-    {"ps5-rendimiento", "PS5 Rendimiento", 2},
-    {"optimizado", "Optimizado", 3},
-    {"bajos-recursos", "PC bajos recursos", 4},
+    {"ultra", "Ultra", 0, "2160"},
+    {"ps5-calidad", "PS5 Calidad", 1, "2160"},
+    {"ps5-rendimiento", "PS5 Rendimiento", 2, "1440"},
+    {"optimizado", "Optimizado", 3, "1080"},
+    {"bajos-recursos", "PC bajos recursos", 4, "720"},
 };
 const int kGraphicsModeCount = static_cast<int>(sizeof(kGraphicsModes) / sizeof(kGraphicsModes[0]));
 
@@ -128,6 +128,8 @@ const Choice kPresentModes[] = {{"Mailbox", "No (recomendado)"}, {"Fifo", "Sí"}
 const int    kPresentModeCount = 3;
 const Choice kWindowSizes[] = {{"1280x720", "1280 x 720"}, {"1600x900", "1600 x 900"}, {"1920x1080", "1920 x 1080"}, {"2560x1440", "2560 x 1440"}, {"3840x2160", "3840 x 2160"}};
 const int    kWindowSizeCount = 5;
+const Choice kRes3d[]     = {{"2160", "4K (3840 x 2160)"}, {"1440", "1440p (2560 x 1440)"}, {"1080", "1080p (1920 x 1080)"}, {"720", "720p (1280 x 720)"}};
+const int    kRes3dCount = 4;
 const Choice kOutputRes[] = {{"auto", "Automática"}, {"2160", "4K (2160p)"}, {"1080", "1080p"}};
 const int    kOutputResCount = 3;
 const Choice kVblank[] = {{"120", "120 Hz"}, {"60", "60 Hz"}};
@@ -199,9 +201,22 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	if (s.hide_cursor) arg("--hide-cursor");
 
 	// Graficos
-	if (s.output_res == "1080" || s.output_res == "2160") {
-		arg("--output-resolution");
-		arg(s.output_res);
+	// Resolucion 3D -> the TV resolution the game is told (VideoOutGetOutputStatus, FUN_03f60e40 reads it every frame
+	// into its video-out state +0x60). That is the only input the game takes for its render / PSSR size: the
+	// `-framebuffer` switch (FUN_03bd8a30 -> DAT_0beab444) is written but read nowhere, and its config has no
+	// resolution / DRS field (all_defaults.txt). 4K / 1440p -> 2160p TV, 1080p / 720p -> 1080p TV.
+	// resolucion_salida (Pantalla) set by hand still wins.
+	std::string tv = s.output_res;
+	if (tv != "1080" && tv != "2160") tv = (s.res3d == "1080" || s.res3d == "720") ? "1080" : "2160";
+	arg("--output-resolution");
+	arg(tv);
+	{
+		int rw = 3840, rh = 2160;
+		if (s.res3d == "1440") { rw = 2560; rh = 1440; }
+		else if (s.res3d == "1080") { rw = 1920; rh = 1080; }
+		else if (s.res3d == "720") { rw = 1280; rh = 720; }
+		p.notes.push_back("resolucion 3D " + std::to_string(rw) + "x" + std::to_string(rh) + " (tele dicha al juego " + tv + "p) -> salida " +
+		                  std::to_string(w) + "x" + std::to_string(h) + " (reescalador)");
 	}
 	arg("--vblank-frequency");
 	arg(s.vblank == "60" ? "60" : "120");
@@ -296,12 +311,13 @@ void ApplyGraphicsMode(Settings* s, const std::string& id) {
 	}
 	s->graphics_mode = m->id;
 	for (auto& v: s->image) v = kLevelIds[m->level];
+	s->res3d = m->res3d;
 }
 std::string ModeOf(const Settings& s) {
 	for (const auto& m: kGraphicsModes) {
 		bool all = true;
 		for (const auto& v: s.image) all = all && v == kLevelIds[m.level];
-		if (all) return m.id;
+		if (all && s.res3d == m.res3d) return m.id;
 	}
 	return "personalizado";
 }
@@ -363,6 +379,11 @@ bool LoadSettings(const std::string& path, Settings* s) {
 		str(kImageRows[i].key, &lv);
 		if (LevelIndex(lv) >= 0) s->image[i] = lv;
 	}
+	{
+		std::string r;
+		str("resolucion_3d", &r);
+		if (r == "2160" || r == "1440" || r == "1080" || r == "720") s->res3d = r;
+	}
 	if (s->graphics_mode != "personalizado" && FindGraphicsMode(s->graphics_mode) == nullptr) s->graphics_mode = "personalizado";
 	if (s->graphics_mode != ModeOf(*s)) s->graphics_mode = ModeOf(*s);
 	boolean("modo_ps5_pro", &s->pro_mode);
@@ -394,6 +415,7 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	o << "[Graficos]\nmodo_grafico=" << s.graphics_mode << "\nmodo_ps5_pro=" << b(s.pro_mode) << "\nresolucion_salida=" << s.output_res
 	  << "\nvblank=" << s.vblank << "\n";
 	o << "[Imagen]\n";
+	o << "resolucion_3d=" << s.res3d << "\n";
 	for (int i = 0; i < kImageRowCount; i++) o << kImageRows[i].key << "=" << s.image[i] << "\n";
 	o << "[Reescalado]\nreescalador=" << s.upscaler << "\ncalidad_reescalado=" << s.upscale_quality << "\ndlss_preset=" << s.dlss_preset << "\nnitidez=" << s.sharpness << "\n";
 	o << "[FrameGeneration]\nframegen=" << s.framegen << "\nframegen_multiplicador=" << s.framegen_mult << "\n";
