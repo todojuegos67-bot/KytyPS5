@@ -96,6 +96,7 @@ const Row kRows[] = {
 	{{"La fuerza de la vibración.", "How strong the vibration is.", "A força da vibração.", "La force de la vibration.", "La forza della vibrazione.", "Die Stärke der Vibration."}},
 	{{"La nitidez del reescalador.", "The upscaler's sharpness.", "A nitidez do upscaler.", "La netteté de l'upscaler.", "La nitidezza dell'upscaler.", "Die Schärfe des Upscalers."}},
 	{{"La resolución de tele que se le dice al juego.", "The TV resolution the game is told.", "A resolução de TV que se diz ao jogo.", "La résolution TV annoncée au jeu.", "La risoluzione TV comunicata al gioco.", "Die TV-Auflösung, die das Spiel gemeldet bekommt."}},
+	{{"Buscando los shaders en los archivos del juego", "Finding the shaders in the game files", "A procurar os shaders nos ficheiros do jogo", "Recherche des shaders dans les fichiers du jeu", "Ricerca degli shader nei file del gioco", "Shader werden in den Spieldateien gesucht"}},
 	{{"Leyendo la caché de shaders", "Reading the shader cache", "A ler a cache de shaders", "Lecture du cache de shaders", "Lettura della cache degli shader", "Shader-Cache wird gelesen"}},
 	{{"Lista", "List", "Lista", "Liste", "Elenco", "Liste"}},
 	{{"Los ajustes de Imagen no se aplicarán en esta partida.", "The Image settings will not apply this session.", "As definições de Imagem não se aplicam nesta sessão.", "Les réglages Image ne s'appliqueront pas cette fois.", "Le impostazioni Immagine non verranno applicate stavolta.", "Die Bild-Einstellungen gelten diesmal nicht."}},

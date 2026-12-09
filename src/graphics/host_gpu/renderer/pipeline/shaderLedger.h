@@ -126,6 +126,9 @@ public:
 	// They stay in the file (another build may use them) but no longer count in "Shaders N".
 	void SetUnusable(uint64_t count);
 
+	// The folder of ledger.bin (and of the shipped list.bin / list.hints).
+	[[nodiscard]] std::filesystem::path Directory() const { return m_path.parent_path(); }
+
 	[[nodiscard]] uint64_t SourceCount() const { return m_source_count; }
 	[[nodiscard]] uint64_t PermutationCount() const { return m_permutation_count; }
 

@@ -22,7 +22,8 @@ void DrawPanel(float width, float height) {
 	const char* what  = nullptr;
 	uint32_t    done  = 0, total = 0;
 	if (p.importing.load(std::memory_order_relaxed)) {
-		what  = T("Leyendo la caché de shaders");
+		what  = p.reading_game.load(std::memory_order_relaxed) ? T("Buscando los shaders en los archivos del juego")
+		                                                         : T("Leyendo la caché de shaders");
 		done  = p.import_done.load(std::memory_order_relaxed);
 		total = p.import_total.load(std::memory_order_relaxed);
 	} else if (p.active.load(std::memory_order_relaxed)) {

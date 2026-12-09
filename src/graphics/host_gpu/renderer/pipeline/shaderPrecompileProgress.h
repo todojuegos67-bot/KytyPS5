@@ -21,6 +21,8 @@ struct ShaderPrecompileProgress {
 	std::atomic<bool>     importing {false};
 	std::atomic<uint32_t> import_done {0};
 	std::atomic<uint32_t> import_total {0};
+	// While `importing`: the shader list hints are being completed from the game's files (shaderListHints.h).
+	std::atomic<bool>     reading_game {false};
 	// Recipes in the shader ledger now (sources + permutations; kept current as the game records
 	// new ones), and that number when this session's replay started: the title bar and the panel
 	// show "Shaders N (+M new)" for the whole session.

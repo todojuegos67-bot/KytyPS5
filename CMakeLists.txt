@@ -1271,6 +1271,11 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/fsr4_shaders" DESTINATION .)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/Streamline-MIT.txt" DESTINATION LICENSES)
 
 install(TARGETS kyty_emulator DESTINATION .)
+# Wolverine: the shipped shader list without the game's code (shaderListHints.h). The emulator completes it from the
+# player's game files into _ShaderList/PPSA03671/list.bin at the first start, then precompiles every shader in it.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/local/wolv-seeds/PPSA03671/list.hints")
+	install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/local/wolv-seeds/PPSA03671/list.hints" DESTINATION _ShaderList/PPSA03671)
+endif()
 if(KYTY_BUILD_LAUNCHER)
 	add_subdirectory("${KYTY_SOURCE_DIR}/launcher" "${CMAKE_CURRENT_BINARY_DIR}/launcher")
 

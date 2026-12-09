@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderDiskCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderLedger.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderListHints.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderLedgerImport.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompileProgress.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -107,6 +108,10 @@ void LogSkip(const char* why, const char* stage, uint64_t hash, int line) {
 	             stage, static_cast<unsigned long long>(hash), line);
 }
 } // namespace
+
+namespace Libs::LibKernel::FileSystem {
+std::filesystem::path GetRealFilename(const std::string& mounted_file_name); // kernel/fileSystem.h
+} // namespace Libs::LibKernel::FileSystem
 
 namespace Libs::Graphics {
 
@@ -4935,6 +4940,27 @@ struct PipelineCache::ProgramCache {
 		// a counter (their recipes are in the ledger); nothing is deleted.
 		const char* prune_value = std::getenv("KYTY_SHADER_CACHE_PRUNE");
 		const bool  prune       = prune_value != nullptr && prune_value[0] == '1';
+		{
+			// Shader list hints (shaderListHints.h): KYTY_MAKE_SHADER_HINTS=1 writes list.hints from the played
+			// ledgers; then, once per list.hints, list.bin is made from it and the game's own files, and read
+			// before the replay (the shipped list of every shader, without the game's code in the release).
+			const auto directory = ledger->Directory();
+			if (const char* value = std::getenv("KYTY_MAKE_SHADER_HINTS"); value != nullptr && value[0] == '1') {
+				ShaderLedger::Hints::Make(directory);
+			}
+			progress.import_done.store(0);
+			progress.import_total.store(0);
+			progress.reading_game.store(true, std::memory_order_release);
+			progress.importing.store(true, std::memory_order_release);
+			progress.active.store(true, std::memory_order_release);
+			const auto game = Libs::LibKernel::FileSystem::GetRealFilename("/app0/eboot.bin").parent_path();
+			if (ShaderLedger::Hints::Prepare(directory, game, precompile_stop, progress.import_done,
+			                                 progress.import_total)) {
+				ledger->Reload();
+			}
+			progress.importing.store(false, std::memory_order_release);
+			progress.reading_game.store(false, std::memory_order_release);
+		}
 		if (ImportWanted()) {
 			progress.import_done.store(0);
 			progress.import_total.store(0);
