@@ -9,6 +9,9 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "common/timer.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
 #include "graphics/host_gpu/aftermath.h"
@@ -92,6 +95,15 @@ vk::PhysicalDeviceVulkan13Features WindowContext::RequiredVulkan13Features() noe
 	features.dynamicRendering = VK_TRUE;
 	features.synchronization2 = VK_TRUE;
 	return features;
+}
+
+// Whether Streamline's interposer is the Vulkan loader (for the instance/device step log).
+static bool StreamlineLoaderLoaded() {
+#ifdef _WIN32
+	return GetModuleHandleA("sl.interposer.dll") != nullptr;
+#else
+	return false;
+#endif
 }
 
 static bool HasExtension(const std::vector<vk::ExtensionProperties>& extensions, const char* name) {
@@ -1262,7 +1274,27 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 
 	vk::Device device = nullptr;
 
+	// Step log (stderr, flushed): if the driver or Streamline's interposer closes the process inside vkCreateDevice,
+	// the last lines name the loader, every extension and the pNext chain's structures in order.
+	{
+		const bool loader = StreamlineLoaderLoaded();
+		std::fprintf(stderr, "[device] vkCreateDevice: loader %s, %u queue infos, %u extensions:\n",
+		             loader ? "sl.interposer.dll (Streamline)" : "vulkan-1.dll", create_info.queueCreateInfoCount,
+		             create_info.enabledExtensionCount);
+		for (uint32_t i = 0; i < create_info.enabledExtensionCount; i++) {
+			std::fprintf(stderr, "[device]   ext %s\n", create_info.ppEnabledExtensionNames[i]);
+		}
+		int index = 0;
+		for (const auto* next = static_cast<const VkBaseInStructure*>(create_info.pNext); next != nullptr; next = next->pNext) {
+			std::fprintf(stderr, "[device]   pNext[%d] %s (%d)\n", index++,
+			             vk::to_string(static_cast<vk::StructureType>(next->sType)).c_str(), static_cast<int>(next->sType));
+		}
+		std::fprintf(stderr, "[device] vkCreateDevice: calling\n");
+		std::fflush(stderr);
+	}
 	auto result = physical_device.createDevice(&create_info, nullptr, &device);
+	std::fprintf(stderr, "[device] vkCreateDevice: returned %s\n", vk::to_string(result).c_str());
+	std::fflush(stderr);
 	if (result != vk::Result::eSuccess) {
 		LOGF("vkCreateDevice failed: %s\n", vk::to_string(result).c_str());
 		return nullptr;
@@ -1600,7 +1632,24 @@ void WindowContext::CreateVulkan() {
 	inst_info.ppEnabledLayerNames =
 	    (r.enable_validation_layers ? r.required_layers.data() : nullptr);
 
+	{
+		std::fprintf(stderr, "[instance] vkCreateInstance: loader %s, %u extensions, %u layers:\n",
+		             StreamlineLoaderLoaded() ? "sl.interposer.dll (Streamline)" : "vulkan-1.dll",
+		             inst_info.enabledExtensionCount, inst_info.enabledLayerCount);
+		for (uint32_t i = 0; i < inst_info.enabledExtensionCount; i++) {
+			std::fprintf(stderr, "[instance]   ext %s\n", inst_info.ppEnabledExtensionNames[i]);
+		}
+		for (uint32_t i = 0; i < inst_info.enabledLayerCount; i++) {
+			std::fprintf(stderr, "[instance]   layer %s\n", inst_info.ppEnabledLayerNames[i]);
+		}
+		for (const auto* next = static_cast<const VkBaseInStructure*>(inst_info.pNext); next != nullptr; next = next->pNext) {
+			std::fprintf(stderr, "[instance]   pNext %s\n", vk::to_string(static_cast<vk::StructureType>(next->sType)).c_str());
+		}
+		std::fflush(stderr);
+	}
 	const vk::Result result = vk::createInstance(&inst_info, nullptr, &graphic_ctx.instance);
+	std::fprintf(stderr, "[instance] vkCreateInstance: returned %s\n", vk::to_string(result).c_str());
+	std::fflush(stderr);
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eErrorIncompatibleDriver:

@@ -229,12 +229,14 @@ void Init() {
 	// The features asked for: DLSS (super resolution) and/or DLSS-G with Reflex and PCL (as Demon's Souls' frame-gen.cpp).
 	static std::vector<sl::Feature> features;
 	features.clear();
+	// The frame generation set (DLSS-G, Reflex, PCL) is loaded whenever Streamline is, even for DLSS super resolution
+	// alone (DLSS-G then stays off: OnDevice returns before enabling it). Demon's Souls' frame-gen.cpp found it: "with
+	// only the DLSS plugin the emulator closed as the Vulkan device was made (logs 005353, 013603), with the frame
+	// generation set it ran" - the same 0xC0000005 inside vkCreateDevice seen here with DLSS alone (RTX 5080).
+	features.push_back(sl::kFeatureDLSS_G);
+	features.push_back(sl::kFeatureReflex);
+	features.push_back(sl::kFeaturePCL);
 	if (g_sr_wanted) features.push_back(sl::kFeatureDLSS);
-	if (g_fg_wanted) {
-		features.push_back(sl::kFeatureDLSS_G);
-		features.push_back(sl::kFeatureReflex);
-		features.push_back(sl::kFeaturePCL);
-	}
 	sl::Preferences preferences {};
 	preferences.showConsole        = false;
 	preferences.logLevel           = std::getenv("KYTY_FRAMEGEN_VERBOSE") ? sl::LogLevel::eVerbose : sl::LogLevel::eDefault;
@@ -259,6 +261,8 @@ void Init() {
 	// which adds what DLSS-G needs.
 	SetEnvironmentVariableW(L"SDL_VULKAN_LIBRARY", interposer.c_str());
 	_putenv_s("SDL_VULKAN_LIBRARY", interposer.string().c_str());
+	std::printf("Streamline: slInit ok, plugins:%s; Vulkan loader for SDL = %s\n",
+	            g_sr_wanted ? " dlssg reflex pcl dlss" : " dlssg reflex pcl", interposer.string().c_str());
 	g_loaded = true;
 	std::printf("Streamline loaded from %s:%s%s\n", dir.string().c_str(), g_sr_wanted ? " DLSS super resolution" : "",
 	            g_fg_wanted ? (" DLSS-G x" + std::to_string(g_generate + 1)).c_str() : "");
