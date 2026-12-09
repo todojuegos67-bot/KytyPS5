@@ -147,19 +147,51 @@ bool ProgramHash(uint64_t addr, uint64_t& hash, uint32_t& dw) { // (FNV-1a hasta
 	}
 	return false;
 }
-Clase ClaseDe(uint64_t shader, bool ps) {
+// VS desconocidos (motivo "VS"): {FNV, dwords} -> draws, para la linea del log (buscar el .csdr / E:\\dsdump)
+struct VsDesc {
+	std::atomic<uint64_t> h {0};
+	std::atomic<uint32_t> dw {0};
+	std::atomic<uint64_t> n {0};
+};
+VsDesc g_vsd[16];
+void NotaVsDesc(uint64_t h, uint32_t dw) {
+	for (auto& e: g_vsd) {
+		uint64_t cur = e.h.load(std::memory_order_relaxed);
+		if (cur == 0 && e.h.compare_exchange_strong(cur, h)) e.dw.store(dw, std::memory_order_relaxed), cur = h;
+		if (cur == h) {
+			e.n.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+}
+Clase ClaseDe(uint64_t shader, bool ps, uint64_t* hash_out = nullptr, uint32_t* dw_out = nullptr) {
 	if (shader == 0) return ps ? CPsNulo : CNo;
 	constexpr uint32_t N = 512;
 	thread_local uint64_t vistos[N] {};
 	thread_local int8_t   res[N] {};
+	thread_local uint64_t hs[N] {};
+	thread_local uint32_t dws[N] {};
 	const uint32_t i = (static_cast<uint32_t>(((shader >> 4u) * 0x9E3779B1u) % (N / 2)) << 1u) | (ps ? 1u : 0u);
-	if (vistos[i] == shader) return static_cast<Clase>(res[i]);
+	if (vistos[i] == shader) {
+		if (hash_out != nullptr) *hash_out = hs[i], *dw_out = dws[i];
+		return static_cast<Clase>(res[i]);
+	}
 	Clase    r = CNo;
 	uint32_t cab[2] {};
 	uint64_t code = 0, h = 0;
 	uint32_t dw = 0;
+	// [Ghidra 0xa84de0 -> 0x914200] la ranura del material (mat+0x78+rc[0x27]*0x38, [0] VS / [4] PS) NO es el
+	// sce::Agc::Shader: 0x914200 recibe esa ranura y pasa *ranura a 0x1d108a0 (ctx+0x1d0 = *ranura). Se lee una vez mas.
+	// (si la ranura ya apuntara a la cabecera "1234", se usa tal cual)
+	uint64_t sh = 0;
+	if (!Lee(cab, shader) || cab[0] != 0x34333231u) {
+		if (!Lee(sh, shader)) sh = 0;
+		sh &= M48;
+	} else {
+		sh = shader;
+	}
 	// cabecera Agc: "1234", version 0x18; codigo en +0x10 (graphics/shader/shader.h Shader)
-	if (Lee(cab, shader) && cab[0] == 0x34333231u && cab[1] == 0x18u && Lee(code, shader + 0x10) && ProgramHash(code & M48, h, dw)) {
+	if (Lee(cab, sh) && cab[0] == 0x34333231u && cab[1] == 0x18u && Lee(code, sh + 0x10) && ProgramHash(code & M48, h, dw)) {
 		if (!ps) {
 			// (render-nativo.h ShadowVsInst / ShadowVsQuat: la misma posicion que gpu_rn_sombras.vert)
 			static constexpr struct { uint64_t h; uint32_t dw; } kMat[] = {
@@ -172,7 +204,8 @@ Clase ClaseDe(uint64_t shader, bool ps) {
 			r = CPsNulo; // (PS que no descarta: solo profundidad)
 		}
 	}
-	vistos[i] = shader, res[i] = r;
+	vistos[i] = shader, res[i] = r, hs[i] = h, dws[i] = dw;
+	if (hash_out != nullptr) *hash_out = h, *dw_out = dw;
 	return r;
 }
 
@@ -618,8 +651,13 @@ bool Anotar(Cas& s, uint64_t e) {
 	const uint64_t prog = mat + 0x78 + static_cast<uint64_t>(static_cast<uint32_t>(s.rc[0x27])) * 0x38;
 	uint64_t       vs = 0, ps = 0;
 	if (!Lee(vs, prog) || !Lee(ps, prog + 0x20)) return mal(MOtro);
-	const Clase cv = ClaseDe(vs, false);
-	if (cv != CMatriz && cv != CCuat) return mal(MVs);
+	uint64_t    vh = 0;
+	uint32_t    vdw = 0;
+	const Clase cv = ClaseDe(vs, false, &vh, &vdw);
+	if (cv != CMatriz && cv != CCuat) {
+		NotaVsDesc(vh, vdw);
+		return mal(MVs);
+	}
 	if (ClaseDe(ps, true) != CPsNulo) return mal(MPs);
 	uint64_t vt = 0;
 	uint32_t v[4] {};
@@ -828,6 +866,14 @@ void Informe() {
 		            al == 0 ? 0.0 : static_cast<double>(g_cp.altas_ns.load()) / 1e6 / static_cast<double>(al),
 		            static_cast<unsigned long long>(g_cp.aciertos.load()), static_cast<unsigned long long>(g_cp.sin_sitio.load()),
 		            static_cast<unsigned long long>(g_cp.fallos.load()), static_cast<unsigned long long>(g_cp.bajas.load()));
+		char     vsl[640] {};
+		size_t   at = 0;
+		for (const auto& e: g_vsd)
+			if (e.h.load() != 0 && at < sizeof(vsl) - 48)
+				at += static_cast<size_t>(std::snprintf(vsl + at, sizeof(vsl) - at, " %016llx(%u)=%llu", static_cast<unsigned long long>(e.h.load()),
+				                                        e.dw.load(), static_cast<unsigned long long>(e.n.load())));
+		std::printf("[sombras-puras] VS desconocidos (motivo VS, FNV hasta s_endpgm (dwords)=draws acumulados; 0 = ranura ilegible):%s\n",
+		            at == 0 ? " ninguno" : vsl);
 	}
 	std::fflush(stdout);
 }
