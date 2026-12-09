@@ -445,6 +445,8 @@ set(gpu_blit_shader_sources
 	"${gpu_tiler_shader_dir}/gpu_blit_color_to_ms_depth.frag"
 	"${gpu_tiler_shader_dir}/gpu_video_out_overlay.frag"
 	"${gpu_tiler_shader_dir}/gpu_pssr_linear.comp"
+	"${gpu_tiler_shader_dir}/fsr4_prep.comp"
+	"${gpu_tiler_shader_dir}/upscale_sharpen.comp"
 )
 foreach(shader_source IN LISTS gpu_blit_shader_sources)
 	get_filename_component(shader_name "${shader_source}" NAME_WE)
@@ -1190,6 +1192,41 @@ if(APPLE)
 			$<TARGET_FILE:kyty_emulator>
 		COMMENT "Codesign kyty_emulator with JIT entitlements (macOS)")
 endif()
+
+# wolv-upscalers (src/graphics/host_gpu/renderer/upscaler/upscaleOptions.h), located as the earlier port did:
+# Intel XeSS SR (xess.cpp): the XeSS SDK's headers when fetched beside the build (_Build/deps/xess); libxess.dll is
+# loaded at run time from next to the emulator.
+set(KYTY_XESS_SDK "${CMAKE_CURRENT_SOURCE_DIR}/_Build/deps/xess" CACHE PATH "Intel XeSS SDK (inc/xess/xess_vk.h)")
+if (WIN32 AND EXISTS "${KYTY_XESS_SDK}/inc/xess/xess_vk.h")
+	set_property(SOURCE "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/xess.cpp" APPEND PROPERTY
+	             INCLUDE_DIRECTORIES "${KYTY_XESS_SDK}/inc")
+	set_property(SOURCE "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/xess.cpp" APPEND PROPERTY
+	             COMPILE_DEFINITIONS KYTY_XESS=1)
+	message(STATUS "XeSS SDK: ${KYTY_XESS_SDK}")
+else()
+	message(STATUS "XeSS SDK not found (${KYTY_XESS_SDK}/inc/xess/xess_vk.h): --pssr-upscaler xess stays linear")
+endif()
+# DLSS Frame Generation (dlssg.cpp): the NVIDIA Streamline SDK when unpacked under _Build/deps (never part of the
+# repository). Its DLLs are loaded at run time (--streamline-dir).
+if (WIN32)
+	set(KYTY_STREAMLINE_SDK "${CMAKE_CURRENT_SOURCE_DIR}/_Build/deps/streamline/sdk" CACHE PATH
+	    "NVIDIA Streamline SDK (include/sl.h) for KYTY_FRAMEGEN_BACKEND=dlssg")
+	if (EXISTS "${KYTY_STREAMLINE_SDK}/include/sl.h")
+		set_property(SOURCE "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlssg.cpp" APPEND PROPERTY
+		             INCLUDE_DIRECTORIES "${KYTY_STREAMLINE_SDK}/include")
+		set_property(SOURCE "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlssg.cpp" APPEND PROPERTY
+		             COMPILE_DEFINITIONS KYTY_FRAMEGEN_STREAMLINE=1)
+		message(STATUS "Streamline SDK: ${KYTY_STREAMLINE_SDK}")
+	else()
+		message(STATUS "Streamline SDK not found (${KYTY_STREAMLINE_SDK}/include/sl.h): DLSS-G off in this build")
+	endif()
+endif()
+# AMD FSR 4 (fsr4.cpp): the model's SPIR-V, weights and manifests (MIT, fsr4_shaders/LICENSE-FSR4-v07.txt) next to the
+# emulator, read at run time.
+add_custom_command(TARGET kyty_emulator POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory
+	"${CMAKE_CURRENT_SOURCE_DIR}/fsr4_shaders" $<TARGET_FILE_DIR:kyty_emulator>/fsr4_shaders)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/fsr4_shaders" DESTINATION .)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/Streamline-MIT.txt" DESTINATION LICENSES)
 
 install(TARGETS kyty_emulator DESTINATION .)
 if(KYTY_BUILD_LAUNCHER)

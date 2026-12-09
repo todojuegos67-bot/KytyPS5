@@ -38,3 +38,8 @@ Kyty's additions and changes:
 - `sdk/src/backends/vk/FrameInterpolationSwapchain/FrameInterpolationSwapchainVK.cpp`, `queuePresent`: a present that
   acquired no image (out of date while the window is minimised) also signals `presentSemaphore`, as the presenter
   thread does; else `waitForPresents` waits forever at the next frame generation switch (marked "Kyty:").
+
+Multi frame generation (wolv-upscalers, `KYTY_FRAMEGEN=n` with `KYTY_FRAMEGEN_BACKEND=fsr`): the frame interpolation
+GPU headers, `ffx_frameinterpolation.{h,cpp}`, its private constants and the frame interpolation swapchain carry the
+earlier port's `ffx-sdk-v1.1.4-mfg.patch` (marked "Kyty MFG"): frame k of N generated at t = (k + 1) / (N + 1), the
+swapchain reading `KYTY_FSR3_FG_FRAMES` (1..3) when it is made. Its `ffx-api` and HLSL hunks do not apply here (not kept).

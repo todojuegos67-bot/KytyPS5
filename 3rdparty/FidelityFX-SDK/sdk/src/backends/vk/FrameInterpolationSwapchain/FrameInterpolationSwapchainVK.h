@@ -113,10 +113,13 @@ typedef struct PacingData
     uint64_t numFramesSentForPresentationBase;
     uint32_t numFramesToPresent;
     UINT64   currentFrameID;
+    uint64_t kytyPresentId;  // Kyty Reflex: the real frame's VkPresentIdKHR (0 none), from the game's present
 
     typedef enum FrameType
     {
         Interpolated_1,
+        Interpolated_2,  // Kyty multi frame generation: second generated frame (x3), presented after Interpolated_1
+        Interpolated_3,  // Kyty multi frame generation: third generated frame (x4), presented after Interpolated_2
         Real,
         Count
     } FrameType;
@@ -157,7 +160,7 @@ enum class FGSwapchainCompositionMode
 
 struct FrameinterpolationPresentInfo
 {
-    VulkanCommandPool<3, 8> commandPool; // at most 3 families: game, asyncCompute, present
+    VulkanCommandPool<3, 32> commandPool; // at most 3 families: game, asyncCompute, present (Kyty: 8 -> 32, MFG and a shared family)
 
     PacingData scheduledInterpolations;
     PacingData scheduledPresents;
@@ -244,6 +247,9 @@ public:  // vulkan functions reimplementation
 
     uint64_t getLastPresentCount();
 
+    // Kyty Reflex: the driver swapchain this one presents to (for VK_NV_low_latency2's sleep mode and markers).
+    VkSwapchainKHR kytyRealSwapchain() const { return presentInfo.realSwapchain; }
+
 public:
     void            setFrameGenerationConfig(FfxFrameGenerationConfig const* config);
     void            setFramePacingTuning(const FfxSwapchainFramePacingTuning* framePacingTuning);
@@ -276,7 +282,7 @@ private:
     VkResult queuePresentNonInterpolated(VkCommands* pCommands, uint32_t imageIndex, SubmissionSemaphores& semaphoresToWait);
 
     void     dispatchInterpolationCommands(uint32_t              currentBackBufferIndex,
-                                           FfxResource*          pInterpolatedFrame,
+                                           FfxResource*          pInterpolatedFrames,
                                            FfxResource*          pRealFrame,
                                            SubmissionSemaphores& semaphoresToWait);
     void     discardOutstandingInterpolationCommandLists();
@@ -316,7 +322,8 @@ private:
     
     uint32_t            gameBufferCount                                                             = 0;
     ReplacementResource replacementSwapBuffers[FFX_FRAME_INTERPOLATION_SWAP_CHAIN_MAX_BUFFER_COUNT] = {};
-    ReplacementResource interpolationOutputs[2]                                                     = {};
+    ReplacementResource interpolationOutputs[6]                                                     = {};  // Kyty MFG: [slot * 3 + generated frame index]
+    uint32_t            numGeneratedFrames                                                          = 1;   // Kyty MFG: KYTY_FSR3_FG_FRAMES (1, 2 or 3)
     ReplacementResource uiReplacementBuffer                                                         = {};
     uint32_t            replacementSwapBufferIndex                                                  = 0;
     uint32_t            interpolationBufferIndex                                                    = 0;
@@ -335,6 +342,7 @@ private:
     bool drawDebugPacingLines           = false;
 
     UINT64        currentFrameID = 0;
+    uint64_t      kytyPendingPresentId = 0;  // Kyty Reflex: VkPresentIdKHR of the game's present being handled
 
     LARGE_INTEGER lastTimestamp = {};
     LARGE_INTEGER currTimestamp = {};

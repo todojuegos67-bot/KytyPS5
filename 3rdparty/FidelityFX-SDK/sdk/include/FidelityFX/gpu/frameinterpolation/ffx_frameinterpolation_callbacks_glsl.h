@@ -65,11 +65,24 @@
 
         FfxFloat32x2    minMaxLuminance;
         FfxFloat32      fTanHalfFOV;
-        FfxInt32        _pad1;
+        FfxFloat32      interpolationFactor;
 
         FfxFloat32x2    fJitter;
         FfxFloat32x2    fMotionVectorScale;
     } cbFI;
+
+    // Kyty MFG: interpolated time t (0 = previous frame, 1 = current frame); stock FSR 3.1 is always 0.5
+    FfxFloat32 InterpolationFactor()
+    {
+        return cbFI.interpolationFactor;
+    }
+
+    // Vector fields store the offset from the interpolated pixel towards the current frame, (1 - t) * motion vector.
+    // The offset towards the previous frame is that vector times t / (1 - t), exactly 1 at t = 0.5.
+    FfxFloat32 PreviousVectorScale()
+    {
+        return InterpolationFactor() / (1.0f - InterpolationFactor());
+    }
 
     FfxFloat32x2 Jitter()
     {

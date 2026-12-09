@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/barrierMerge.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
+#include "graphics/host_gpu/renderer/upscaler/dlssg.h"
 #include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "graphics/host_gpu/timeline.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -1409,8 +1410,13 @@ Swapchain::Status Swapchain::Present() {
 		// Not under queue_mutex: the swapchain's submissions to the queue take it themselves.
 		result = Fsr3::FrameGen::Present(m_window.graphic_ctx.queue, present);
 	} else {
-		Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
-		result = m_window.graphic_ctx.queue.presentKHR(&present);
+		// DLSS-G (KYTY_FRAMEGEN_BACKEND=dlssg): Streamline's present hook generates frames from the tags set here.
+		Libs::Graphics::Dlssg::BeforePresent(m_extent, m_format, static_cast<uint32_t>(m_images.size()), m_game_rect);
+		{
+			Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
+			result = m_window.graphic_ctx.queue.presentKHR(&present);
+		}
+		Libs::Graphics::Dlssg::AfterPresent();
 	}
 	switch (result) {
 		case vk::Result::eSuccess: break;

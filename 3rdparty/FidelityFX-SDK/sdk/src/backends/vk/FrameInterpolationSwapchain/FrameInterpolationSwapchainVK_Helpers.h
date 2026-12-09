@@ -29,6 +29,7 @@
 
 #include <Windows.h>
 #include <synchapi.h>
+#include <cstdio>
 
 
 void waitForPerformanceCount(const int64_t targetCount);
@@ -251,6 +252,13 @@ public:
         return queue.submit(VK_NULL_HANDLE, semaphore, availableSemaphoreValue);
     }
 
+    // Kyty: the timeline value this list's last submission signals (to wait for it with the pool unlocked).
+    void waitTarget(VkSemaphore& outSemaphore, uint64_t& outValue)
+    {
+        outSemaphore = semaphore;
+        outValue     = availableSemaphoreValue;
+    }
+
     bool available()
     {
         uint64_t value = 0;
@@ -323,17 +331,69 @@ public:
         FFX_ASSERT(familyIndex < NumFamilies);
 
         VkCommands* pCommands = nullptr;
-        
-        for (size_t idx = 0; idx < Capacity && (pCommands == nullptr); idx++)
+
+        // Kyty: never hand out a null list. The stock pool returned nullptr when all of a family's lists were still in
+        // flight (FFX_ASSERT is compiled out in release) and occupy() then wrote to address 0x38: the crash in
+        // vkQueuePresentFFX minutes into play with frame generation x2..x4 (the game, interpolation, composition and
+        // present queues share one queue family, so one ring of lists, and multi frame generation records 2-3x as many
+        // per real frame). Capacity is larger now; when even that is exhausted the caller waits, without holding the
+        // pool's lock (the list waited for may depend on a submission of another thread that also takes a list).
+        for (uint32_t attempt = 0; pCommands == nullptr; attempt++)
         {
-            auto& cmds = buffer[familyIndex][idx];
-            if (cmds.verify(device, queue.familyIndex) && cmds.available())
+            VkCommands* pBusy     = nullptr;
+            uint64_t    busyValue = 0;
+            VkSemaphore busySem   = VK_NULL_HANDLE;
+            for (size_t idx = 0; idx < Capacity && (pCommands == nullptr); idx++)
             {
-                pCommands = &cmds;
+                auto& cmds = buffer[familyIndex][idx];
+                if (!cmds.verify(device, queue.familyIndex))
+                    continue;
+                if (cmds.available())
+                    pCommands = &cmds;
+                else if (pBusy == nullptr)
+                {
+                    pBusy = &cmds;
+                    cmds.waitTarget(busySem, busyValue);
+                }
             }
+            if (pCommands != nullptr || pBusy == nullptr)
+                break;
+
+            LeaveCriticalSection(&criticalSection);
+            if (attempt == 0 || (attempt % 1000) == 0)
+            {
+                static volatile LONG logged = 0;
+                if (InterlockedIncrement(&logged) <= 8)
+                {
+                    char text[192];
+                    snprintf(text, sizeof(text), "FFX FI swapchain: all %u command lists of queue family %u in flight (%s): waiting (attempt %u)\n",
+                             uint32_t(Capacity), queue.familyIndex, name != nullptr ? name : "?", attempt);
+                    OutputDebugStringA(text);
+                    fputs(text, stdout);
+                    fflush(stdout);
+                }
+            }
+            if (busySem != VK_NULL_HANDLE)
+            {
+                VkSemaphoreWaitInfo waitInfo = {};
+                waitInfo.sType               = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+                waitInfo.semaphoreCount      = 1;
+                waitInfo.pSemaphores         = &busySem;
+                waitInfo.pValues             = &busyValue;
+                vkWaitSemaphores(device, &waitInfo, 1000000ull);  // 1 ms, then scan again
+            }
+            else
+            {
+                Sleep(1);
+            }
+            EnterCriticalSection(&criticalSection);
         }
 
-        FFX_ASSERT(pCommands);
+        if (pCommands == nullptr)
+        {
+            // no list could be created at all (out of memory): the first one, whatever its state (better than null)
+            pCommands = &buffer[familyIndex][0];
+        }
 
         pCommands->occupy(queue, name);
 

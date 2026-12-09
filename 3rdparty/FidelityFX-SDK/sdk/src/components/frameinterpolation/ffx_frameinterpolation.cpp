@@ -999,6 +999,10 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
     contextPrivate->renderDescription.upscaleSize               = params->displaySize;
     setupDeviceDepthToViewSpaceDepthParams(contextPrivate, renderDesc, &contextPrivate->constants);
 
+    // Kyty multi frame generation: frame k of N is interpolated at t = (k + 1) / (N + 1); N <= 1 is the stock midpoint
+    const uint32_t numInterpolatedFrames = (params->numInterpolatedFrames > 1) ? (params->numInterpolatedFrames < 4u ? params->numInterpolatedFrames : 4u) : 1u;
+    contextPrivate->constants.interpolationFactor = (numInterpolatedFrames > 1) ? (1.0f / float(numInterpolatedFrames + 1)) : 0.5f;
+
     contextPrivate->contextDescription.backendInterface.fpStageConstantBufferDataFunc(
         &contextPrivate->contextDescription.backendInterface,
         &contextPrivate->constants,
@@ -1088,7 +1092,24 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
     const bool bExecutePreparationPasses = (false == contextPrivate->constants.Reset);
 
     // Schedule work for the interpolation command list
+    for (uint32_t interpolatedFrameIndex = 0; interpolatedFrameIndex < numInterpolatedFrames; ++interpolatedFrameIndex)
     {
+        if (interpolatedFrameIndex > 0)
+        {
+            // Kyty MFG: next generated frame, same inputs, later time and its own output image
+            contextPrivate->constants.interpolationFactor = float(interpolatedFrameIndex + 1) / float(numInterpolatedFrames + 1);
+            contextPrivate->contextDescription.backendInterface.fpStageConstantBufferDataFunc(
+                &contextPrivate->contextDescription.backendInterface,
+                &contextPrivate->constants,
+                sizeof(contextPrivate->constants),
+                &contextPrivate->constantBuffers[FFX_FRAMEINTERPOLATION_CONSTANTBUFFER_IDENTIFIER]);
+            contextPrivate->contextDescription.backendInterface.fpRegisterResource(&contextPrivate->contextDescription.backendInterface,
+                                                                                   &params->additionalOutputs[interpolatedFrameIndex - 1],
+                                                                                   contextPrivate->effectContextId,
+                                                                                   &contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OUTPUT]);
+            contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OUTPUT] = contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OUTPUT];
+        }
+
         FfxResourceInternal aliasableResources[] = {
             contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_RECONSTRUCTED_DEPTH_INTERPOLATED_FRAME],
             contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_GAME_MOTION_VECTOR_FIELD_X],
@@ -1194,7 +1215,9 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
             scheduleDispatchGameVectorFieldInpaintingPyramid();
             scheduleDispatch(contextPrivate, &contextPrivate->pipelineDebugView, displayDispatchSizeX, displayDispatchSizeY);
         }
+    }
 
+    {
         // store current buffer
         {
             FfxGpuJobDescription copyJobs[] = { {FFX_GPU_JOB_COPY} };

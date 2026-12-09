@@ -119,7 +119,14 @@ static void PrintUsage() {
 	::printf("  --trinity                            Enable experimental PS5 Pro mode for\n"
 	         "                                       supported titles. Default: off.\n");
 	::printf("  --pssr-upscaler <value>              With --trinity, upscale PSSR with Linear,\n"
-	         "                                       DLSS, or FSR. Default: Linear.\n");
+	         "                                       DLSS, FSR (3.1), XeSS or FSR4. Default: Linear.\n");
+	::printf("  --upscale-quality <value>            auto, native, quality, balanced, performance,\n"
+	         "                                       ultraperf (XeSS / FSR 4 model). Default: auto.\n");
+	::printf("  --upscale-sharpness <0..1>           Sharpening after DLSS / XeSS, RCAS for FSR 4.\n");
+	::printf("  --framegen <n>                       Generated frames per real frame (0 off).\n"
+	         "                                       dlssg: 1-5, fsr: 1-3. Default: 0.\n");
+	::printf("  --framegen-backend <fsr|dlssg>       Frame generation backend. Default: fsr.\n");
+	::printf("  --streamline-dir <folder>            NVIDIA Streamline runtime (DLSS-G).\n");
 	::printf("  --dlss-folder <folder>               DLSS model folder.\n");
 	::printf("  --dlss-preset <A-O>                  DLSS preset. Default: the model's own.\n");
 	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows).\n");
@@ -449,6 +456,20 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid PSSR upscaler: %s\n", value.c_str());
 				return false;
 			}
+		} else if (arg == "--upscale-quality" || arg == "--upscale-sharpness" || arg == "--framegen" ||
+		           arg == "--framegen-backend" || arg == "--streamline-dir") {
+			// Upscaler and frame generation options (upscaler/upscaleOptions.h): put in the environment, which the
+			// renderer reads once.
+			const char* name = arg == "--upscale-quality"     ? "KYTY_UPSCALE_QUALITY"
+			                   : arg == "--upscale-sharpness" ? "KYTY_UPSCALE_SHARPNESS"
+			                   : arg == "--framegen"          ? "KYTY_FRAMEGEN"
+			                   : arg == "--framegen-backend"  ? "KYTY_FRAMEGEN_BACKEND"
+			                                                  : "KYTY_STREAMLINE_DIR";
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			_putenv_s(name, value.c_str());
+#else
+			setenv(name, value.c_str(), 1);
+#endif
 		} else if (arg == "--dlss-folder") {
 			Config::MutableProOptions().dlss_folder = Common::PathFromUtf8(value);
 		} else if (arg == "--dlss-preset") {

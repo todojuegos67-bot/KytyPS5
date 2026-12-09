@@ -9,7 +9,9 @@
 // change no shader translation, so they must not re-key the cache.
 namespace Config {
 
-enum class PssrUpscaler { Linear, DLSS, FSR };
+// FSR is FSR 3.1 (built-in, or AMD's DLLs with --fsr-folder); XeSS is Intel XeSS SR (libxess.dll); FSR4 is AMD FSR 4
+// (INT8 model in fsr4_shaders/). See graphics/host_gpu/renderer/upscaler/upscaleOptions.h.
+enum class PssrUpscaler { Linear, DLSS, FSR, XeSS, FSR4 };
 
 struct ProOptions {
 	bool                  pro_enabled   = false;
