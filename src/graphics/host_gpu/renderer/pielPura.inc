@@ -918,7 +918,11 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	P::MarcaHecho(v[5].Base48(), v[6].Base48(), context.FrameNumber() + 1u, nverts); // (+1: 0 = nunca)
 	// (12-09f, local/piel-sombras.h) el VkBuffer de la cache que este compute acaba de escribir (posicion): las sombras lo
 	// leen como vertex buffer en el ancla de la cascada (despues en la DCB), sin copia.
-	PielSombras::Alta(v[5].Base48(), context.FrameNumber() + 1u, alta_buf, alta_off, alta_bytes, v[5].Stride());
+	// (12-09n) el RANGO que el dispatch ESCRIBE de verdad (nverts registros), no el del V#: con la busqueda por rango
+	// (12-09l) una sombra con base dentro de la salida pasaba el control de bytes aunque sus vertices quedaran por encima
+	// de nverts (la comprobacion de nverts de sombras-puras va por la base exacta y no la veia): pose de otro fotograma.
+	const uint64_t escritos = uint64_t {nverts} * v[5].Stride();
+	PielSombras::Alta(v[5].Base48(), context.FrameNumber() + 1u, alta_buf, alta_off, escritos < alta_bytes ? escritos : alta_bytes, v[5].Stride());
 	crono.Fin(P::FAlta);
 	if (mide) crono.Suma(); // (12-09h) antes sumaba tambien las fases de los que acababan en el emulador (lista negra)
 	return true;
