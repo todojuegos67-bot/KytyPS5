@@ -874,6 +874,41 @@ inline uint32_t EstadoRango(uint64_t vaddr, uint64_t size) {
 	return 5;
 }
 
+// (12-09o) Cualquier hilo (sombras-puras). Un bloque "sin VkBuffer aun" (EstadoRango 2) que piden las sombras pasa al
+// PRINCIPIO de su cola: de la de Adoptar (ya preparado: el render lo envuelve en el fotograma siguiente aunque haya mas de
+// 64 en cola) o de la del Preparer (aun sin leer). Sin copia ni lectura extra: solo cambia el orden. true si lo movio.
+inline bool Urgente(uint64_t vaddr) {
+	auto& r = Get();
+	if (!PurasOn() || vaddr == 0) return false;
+	uint64_t start = 0, gen = 0;
+	{
+		std::shared_lock lock(r.mutex);
+		auto             it = r.blocks.upper_bound(vaddr);
+		if (it == r.blocks.begin()) return false;
+		--it;
+		if (vaddr >= it->second.end || it->second.gpu != nullptr || it->second.failed) return false;
+		start = it->first, gen = it->second.gen;
+	}
+	const auto mover = [&](std::deque<std::pair<uint64_t, uint64_t>>& q) {
+		for (auto e = q.begin(); e != q.end(); ++e)
+			if (e->first == start && e->second == gen) {
+				if (e != q.begin()) {
+					const auto v = *e;
+					q.erase(e);
+					q.push_front(v);
+				}
+				return true;
+			}
+		return false;
+	};
+	{
+		std::lock_guard a(r.adopt_mx);
+		if (mover(r.adopt)) return true;
+	}
+	std::lock_guard q(r.queue_mutex);
+	return mover(r.queue);
+}
+
 // (12-09n) Cualquier hilo (sombras-puras, VS2). [Ghidra 0xaa06a0, bucle de ranuras 0x28..0x2c8] una ranura sin datos
 // propios COPIA el V# de otro CBuffer y marca flags |= 0x400 (AliasFlag); OnBuild/BlockEnd no la cuentan, asi que su rango
 // queda "fuera de bloque" (EstadoRango 0) aunque la tabla de V# de la malla (cmesh+0x290, copia de las ranuras 0..10)

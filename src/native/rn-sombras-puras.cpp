@@ -1190,6 +1190,7 @@ bool SinNegativos(uint64_t cmesh, uint32_t inicio, uint32_t cuenta) {
 // (12-09l) "flujo sin VkBuffer" por flujo (0..3) y por estado de MallaNativa::EstadoRango (0 fuera de bloque, 1 mas
 // largo, 2 sin VkBuffer aun, 3 fallido, 4 liberado, 5 listo)
 std::atomic<uint64_t> g_v2_sinbuf[4][6] {};
+std::atomic<uint64_t> g_v2_urgente {0}; // (12-09o) bloques "sin VkBuffer aun" adelantados en su cola
 std::atomic<uint64_t> g_v2_alias {0}; // (12-09n) flujos de ranura alias (0x400) dados de alta como bloque
 bool Vs2Draw(Cas& s, int pi, uint32_t bits, uint64_t vt, uint64_t cmesh, uint64_t mesh, uint64_t mat, uint64_t sub, uint64_t itab, Dib& d) {
 	// la tabla empaquetada: por cada bit de mat+0x3f4 su valor (las mismas reglas que la lista del PS, [Ghidra 0xab57d0])
@@ -1253,7 +1254,10 @@ bool Vs2Draw(Cas& s, int pi, uint32_t bits, uint64_t vt, uint64_t cmesh, uint64_
 			// propios llevan el V# de otro CBuffer con flags |= 0x400, que OnBuild no registra. Se da de alta como bloque
 			// de la malla (va al Preparer ya; con VkBuffer en los fotogramas siguientes, como cualquier malla).
 			if (er == 0 && MallaNativa::RegistrarAlias(cmesh, base, fb)) g_v2_alias.fetch_add(1, std::memory_order_relaxed);
-			else MallasPuras::Pedir(base, fb);
+			else if (er == 2) { // (12-09o) ya en cola (Preparer o Adoptar): delante de los demas, para el fotograma siguiente
+				if (MallaNativa::Urgente(base)) g_v2_urgente.fetch_add(1, std::memory_order_relaxed);
+				else MallasPuras::Pedir(base, fb);
+			} else MallasPuras::Pedir(base, fb);
 			g_v2_mot[V2Malla].fetch_add(1, std::memory_order_relaxed);
 			g_v2_sinbuf[f < 4 ? f : 3][er].fetch_add(1, std::memory_order_relaxed);
 			return false;
@@ -2225,8 +2229,9 @@ void Informe() {
 	            static_cast<unsigned long long>(g_v2_sinbuf[f][4].load()), static_cast<unsigned long long>(g_v2_sinbuf[f][5].load())
 				            V2SB(0), V2SB(1), V2SB(2), V2SB(3));
 #undef V2SB
-				std::printf("[sombras-puras] (12-09n) VS2 flujos de ranura alias (0x400) dados de alta como bloque: %llu\n",
-				            static_cast<unsigned long long>(g_v2_alias.load()));
+				std::printf("[sombras-puras] (12-09n) VS2 flujos de ranura alias (0x400) dados de alta como bloque: %llu | (12-09o) "
+				            "sin VkBuffer aun adelantados en su cola: %llu\n",
+				            static_cast<unsigned long long>(g_v2_alias.load()), static_cast<unsigned long long>(g_v2_urgente.load()));
 			}
 			a2 = 0, cl[0] = 0;
 			for (uint32_t q = 0; q < SombrasTex::FallosN && a2 < sizeof(cl) - 40; ++q)
