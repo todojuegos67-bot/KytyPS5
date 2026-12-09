@@ -1,6 +1,7 @@
 #include "graphics/presentation/systemOverlay.h"
 
 #include "common/gameStarted.h"
+#include "common/portHooks.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
 
 #include <SDL3/SDL.h>
@@ -582,8 +583,12 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const bool  compiling    = precompile && (progress.active.load(std::memory_order_relaxed) ||
 	                                          progress.pipelines_active.load(std::memory_order_relaxed) ||
 	                                          progress.gpl_warm_active.load(std::memory_order_relaxed));
-	return {core.active || dialog.active || system.active || trophy_active || precompile || fg_hint,
-	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
+	const auto* port      = PortHooks::g_hooks;
+	const bool  port_menu = port != nullptr && port->visible != nullptr && port->visible();
+	const uint64_t port_revision =
+	    port != nullptr && port->revision != nullptr ? (port->revision() << 32u) : 0u;
+	return {core.active || dialog.active || system.active || trophy_active || precompile || fg_hint || port_menu,
+	        port_revision + core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
 	            (fg_hint ? 0x04000000u + (g_fg_hint_on.load(std::memory_order_relaxed) ? 0x08000000u : 0u) : 0u) +
 	            static_cast<uint32_t>(progress.skip_state.load(std::memory_order_relaxed)) * 0x01000000u +
 	            (progress.skip_offered.load(std::memory_order_relaxed) ? 0x02000000u : 0u) +
@@ -600,6 +605,9 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 }
 
 bool ProcessSystemOverlayInput(const SDL_Event& event) {
+	if (PortHooks::g_hooks != nullptr && PortHooks::g_hooks->event != nullptr && PortHooks::g_hooks->event(event)) {
+		return true;
+	}
 	RetryVisibilityWakeup();
 	if (event.type == g_visibility_event.load(std::memory_order_acquire)) {
 		VisibilityUpdate update {};
@@ -1399,8 +1407,10 @@ struct SystemOverlay::Impl {
 		const auto now = Clock::now();
 		const bool precompile_panel = PrecompilePanelVisible();
 		const bool fg_hint          = FrameGenHintVisible();
+		const auto* port      = PortHooks::g_hooks;
+		const bool  port_menu = port != nullptr && port->visible != nullptr && port->visible();
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
-		    !precompile_panel && !fg_hint) {
+		    !precompile_panel && !fg_hint && !port_menu) {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
@@ -1443,8 +1453,12 @@ struct SystemOverlay::Impl {
 			}
 		}
 		DrawTrophyNotification(frame_extent, now);
-		if (precompile_panel) {
+		if (precompile_panel && (port == nullptr || !port->replaces_precompile_panel)) {
 			DrawPrecompilePanel(frame_extent);
+		}
+		if (port != nullptr && port->draw != nullptr) {
+			port->draw(static_cast<float>(frame_extent.width), static_cast<float>(frame_extent.height),
+			           precompile_panel);
 		}
 		if (fg_hint) {
 			DrawFrameGenHint(frame_extent, precompile_panel);
