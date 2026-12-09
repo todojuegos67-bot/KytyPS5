@@ -4,9 +4,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 
 namespace Port {
@@ -47,19 +49,70 @@ static const char* const kEnvFgBackend = "KYTY_FRAMEGEN_BACKEND";
 static const char* const kEnvFgCount   = "KYTY_FRAMEGEN";
 static const char* const kEnvSharpness = "KYTY_UPSCALE_SHARPNESS";
 
-// Graphics modes. Frank v0.5.1 has no per-effect quality settings: a mode can only set PS5 Pro mode (--trinity), the
-// output resolution the game is told (--output-resolution) and the vblank (--vblank-frequency). So only three modes:
-//   Ultra (PS5 Pro)   : --trinity, 2160, 120 Hz (the game's Pro path + the chosen upscaler)
-//   PS5 Calidad       : base PS5, 2160, 120 Hz (Frank's defaults)
-//   PC bajos recursos : base PS5, 1080, 60 Hz (the game is told a 1080p TV)
-// "PS5 Rendimiento" and "Optimizado" have nothing real behind them in Frank (the game's own fidelity / performance
-// choice is in its own menu), so they are not offered.
+// ---- Imagen (commandline.txt of the game folder) ----
+// Source (Ghidra, eboot PPSA03671 v01.001.005; /home/claude/wolv/INFORME-AJUSTES.md, all_defaults.txt):
+//  - FUN_0397cba0 reads <game>/commandline.txt; FUN_039dc500 (at start only) applies each `{ Seccion.Campo=valor }`
+//    through FUN_03a147b0 (section and field looked up by CRC32).
+//  - Defaults from the setter FUN_043f4710. Rows 1, 2 and 9 have the game's own Fidelity / Performance values
+//    (ImpostorHQDistScaleFidelity 1 / ...Performance 0.5, HibernateInstRadiusFactor 140 / ...60Hz 100,
+//    LocalLightSSSPerfModeOffset "Perf mode will subtract 0.25"): Alto = Fidelity, Medio = Performance.
+//  - The other rows: Alto and Medio = the game's default value; Ultra, Bajo and Minimo are our proposal.
+//  - Types (all_defaults.txt): 08 float (written with a decimal point), 06 int32 / 02 uint32 (whole numbers):
+//    GeometryStreamingBudget uint32, ModelGeomLodStreamInstPercent and MaxInstDestructableShadowCast int32, the rest float.
+// Levels:             Ultra      Alto (PS5 Calidad)  Medio (PS5 Rendimiento)  Bajo (Optimizado)  Minimo (bajos recursos)
+const char* const kLevelIds[kLevelCount]   = {"ultra", "alto", "medio", "bajo", "minimo"};
+const char* const kLevelNames[kLevelCount] = {"Ultra", "Alto", "Medio", "Bajo", "Mínimo"};
+const ImageRow    kImageRows[kImageRowCount] = {
+    {"dist_modelos_lejanos", "Distancia de modelos lejanos", "Hasta dónde se ven en alta calidad los modelos lejanos. Más alto: más detalle a lo lejos.",
+     {"Render.ImpostorHQDistScaleFidelity", "Render.ImpostorHQDistScalePerformance"},
+     {"1.5", "1.0", "0.5", "0.4", "0.25"}, {"x1.5", "x1", "x0.5", "x0.4", "x0.25"}},
+    {"radio_objetos", "Radio de objetos visibles", "Radio alrededor de la cámara en el que se dibujan objetos. Más alto: más objetos, más CPU.",
+     {"Render.HibernateInstRadiusFactor", "Render.HibernateInstRadiusFactor60Hz"},
+     {"180.0", "140.0", "100.0", "85.0", "60.0"}, {"180", "140", "100", "85", "60"}},
+    {"distancia_dibujado", "Distancia de dibujado", "Distancia máxima de los objetos cercanos. Más baja: más FPS si el procesador va justo.",
+     {"Render.HibernateInstDrawDistance", nullptr},
+     {"2048.0", "1536.0", "1536.0", "1280.0", "1024.0"}, {"2048", "1536", "1536", "1280", "1024"}},
+    {"distancia_lejana", "Distancia de dibujado lejana", "Distancia máxima de los objetos lejanos. Más baja: menos objetos a lo lejos, más FPS.",
+     {"Render.HibernateInstLongDrawDistance", nullptr},
+     {"6144.0", "5120.0", "5120.0", "4096.0", "3072.0"}, {"6144", "5120", "5120", "4096", "3072"}},
+    {"memoria_geometria", "Memoria de geometría", "Memoria para cargar modelos detallados. Más: menos cambios de detalle a la vista, más RAM.",
+     {"Render.GeometryStreamingBudget", nullptr},
+     {"536870912", "369098752", "369098752", "369098752", "268435456"}, {"512 MB", "352 MB", "352 MB", "352 MB", "256 MB"}},
+    {"detalle_geometria", "Detalle de geometría cargado", "Cuánto detalle de los modelos se carga. Más alto: más nítido de cerca, más memoria.",
+     {"Render.ModelGeomLodStreamInstPercent", nullptr},
+     {"75", "50", "50", "45", "35"}, {"75 %", "50 %", "50 %", "45 %", "35 %"}},
+    {"desvanecido_objetos", "Desvanecido de objetos", "Distancia a la que los objetos pequeños se desvanecen. Más alto: aparecen menos de golpe.",
+     {"Render.ModelAutoFadeReferenceDistance", nullptr},
+     {"400.0", "320.0", "320.0", "280.0", "220.0"}, {"400", "320", "320", "280", "220"}},
+    {"desvanecido_personajes", "Desvanecido de personajes", "Distancia a la que los personajes lejanos se desvanecen. Más alto: se ven más lejos.",
+     {"Render.ModelCharacterAutoFadeDistance", nullptr},
+     {"260.0", "200.0", "200.0", "170.0", "130.0"}, {"260", "200", "200", "170", "130"}},
+    {"sombras_contacto", "Sombras de contacto de luces", "Sombras finas de las luces cercanas. Más bajo: menos alcance, más FPS en la GPU.",
+     {"Render.LocalLightSSSPerfModeOffset", nullptr},
+     {"0.0", "0.0", "-0.25", "-0.35", "-0.5"}, {"0", "0", "-0.25", "-0.35", "-0.5"}},
+    {"sombras_rompibles", "Sombras de objetos rompibles", "Cuántos objetos rompibles proyectan sombra a la vez. Más bajo: más FPS en peleas.",
+     {"Render.MaxInstDestructableShadowCast", nullptr},
+     {"32", "16", "16", "12", "8"}, {"32", "16", "16", "12", "8"}},
+    {"alcance_rt_objetos", "Alcance RT de objetos", "Hasta dónde entran los objetos en el ray tracing del juego. Más alto: más reflejos, más GPU.",
+     {"RayTracingSettings.ModelRadiusScale", nullptr},
+     {"450.0", "300.0", "300.0", "250.0", "200.0"}, {"450", "300", "300", "250", "200"}},
+    {"alcance_rt_escenario", "Alcance RT del escenario", "Hasta dónde entra el escenario en el ray tracing del juego. Más alto: más detalle, más GPU.",
+     {"RayTracingSettings.HibernateRadiusScale", nullptr},
+     {"750.0", "500.0", "500.0", "400.0", "300.0"}, {"750", "500", "500", "400", "300"}},
+};
+
 const GraphicsMode kGraphicsModes[] = {
-    {"ultra", "Ultra (modo PS5 Pro)", true, "2160", 120},
-    {"ps5-calidad", "PS5 Calidad", false, "2160", 120},
-    {"bajos-recursos", "PC de bajos recursos", false, "1080", 60},
+    {"ultra", "Ultra", 0},
+    {"ps5-calidad", "PS5 Calidad", 1},
+    {"ps5-rendimiento", "PS5 Rendimiento", 2},
+    {"optimizado", "Optimizado", 3},
+    {"bajos-recursos", "PC bajos recursos", 4},
 };
 const int kGraphicsModeCount = static_cast<int>(sizeof(kGraphicsModes) / sizeof(kGraphicsModes[0]));
+
+const Choice kUpscaleQualities[] = {{"auto", "Automática"}, {"native", "Nativa (AA)"}, {"quality", "Calidad"}, {"balanced", "Equilibrada"},
+                                    {"performance", "Rendimiento"}, {"ultraperf", "Ultra rendimiento"}};
+const int    kUpscaleQualityCount = 6;
 
 const Choice kDlssPresets[] = {{"auto", "Automático"}, {"E", "E (CNN)"}, {"F", "F (CNN)"}, {"J", "J (Transformer)"}, {"K", "K (Transformer)"}};
 const int    kDlssPresetCount = 5;
@@ -143,6 +196,8 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 			arg(s.dlss_preset);
 		}
 		if (s.sharpness != "auto") env(kEnvSharpness, s.sharpness);
+		if (s.upscale_quality != "auto" && (std::strcmp(up->id, "xess") == 0 || std::strcmp(up->id, "fsr4") == 0))
+			env("KYTY_UPSCALE_QUALITY", s.upscale_quality);
 	} else if (s.pro_mode) {
 		arg("--trinity"); // Pro mode with the game's own output
 	}
@@ -194,6 +249,11 @@ const GraphicsMode* FindGraphicsMode(const std::string& id) {
 		if (id == m.id) return &m;
 	return nullptr;
 }
+int LevelIndex(const std::string& id) {
+	for (int i = 0; i < kLevelCount; i++)
+		if (id == kLevelIds[i]) return i;
+	return -1;
+}
 void ApplyGraphicsMode(Settings* s, const std::string& id) {
 	const GraphicsMode* m = FindGraphicsMode(id);
 	if (m == nullptr) {
@@ -201,13 +261,14 @@ void ApplyGraphicsMode(Settings* s, const std::string& id) {
 		return;
 	}
 	s->graphics_mode = m->id;
-	s->pro_mode      = m->pro;
-	s->output_res    = m->output_res;
-	s->vblank        = std::to_string(m->vblank);
+	for (auto& v: s->image) v = kLevelIds[m->level];
 }
 std::string ModeOf(const Settings& s) {
-	for (const auto& m: kGraphicsModes)
-		if (s.pro_mode == m.pro && s.output_res == m.output_res && s.vblank == std::to_string(m.vblank)) return m.id;
+	for (const auto& m: kGraphicsModes) {
+		bool all = true;
+		for (const auto& v: s.image) all = all && v == kLevelIds[m.level];
+		if (all) return m.id;
+	}
 	return "personalizado";
 }
 bool UpscalerAvailable(const Upscaler& u, const PcInfo& pc) {
@@ -260,10 +321,21 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("sincronizacion", &s->present_mode);
 	boolean("ocultar_cursor", &s->hide_cursor);
 	str("modo_grafico", &s->graphics_mode);
+	if (s->graphics_mode == "ultra" || s->graphics_mode == "ps5-calidad" || s->graphics_mode == "ps5-rendimiento" ||
+	    s->graphics_mode == "optimizado" || s->graphics_mode == "bajos-recursos")
+		ApplyGraphicsMode(s, s->graphics_mode); // (the rows below, when saved, win)
+	for (int i = 0; i < kImageRowCount; i++) {
+		std::string lv;
+		str(kImageRows[i].key, &lv);
+		if (LevelIndex(lv) >= 0) s->image[i] = lv;
+	}
+	if (s->graphics_mode != "personalizado" && FindGraphicsMode(s->graphics_mode) == nullptr) s->graphics_mode = "personalizado";
+	if (s->graphics_mode != ModeOf(*s)) s->graphics_mode = ModeOf(*s);
 	boolean("modo_ps5_pro", &s->pro_mode);
 	str("resolucion_salida", &s->output_res);
 	str("vblank", &s->vblank);
 	str("reescalador", &s->upscaler);
+	str("calidad_reescalado", &s->upscale_quality);
 	str("dlss_preset", &s->dlss_preset);
 	str("nitidez", &s->sharpness);
 	str("framegen", &s->framegen);
@@ -287,7 +359,9 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	  << "\nsincronizacion=" << s.present_mode << "\nocultar_cursor=" << b(s.hide_cursor) << "\n";
 	o << "[Graficos]\nmodo_grafico=" << s.graphics_mode << "\nmodo_ps5_pro=" << b(s.pro_mode) << "\nresolucion_salida=" << s.output_res
 	  << "\nvblank=" << s.vblank << "\n";
-	o << "[Reescalado]\nreescalador=" << s.upscaler << "\ndlss_preset=" << s.dlss_preset << "\nnitidez=" << s.sharpness << "\n";
+	o << "[Imagen]\n";
+	for (int i = 0; i < kImageRowCount; i++) o << kImageRows[i].key << "=" << s.image[i] << "\n";
+	o << "[Reescalado]\nreescalador=" << s.upscaler << "\ncalidad_reescalado=" << s.upscale_quality << "\ndlss_preset=" << s.dlss_preset << "\nnitidez=" << s.sharpness << "\n";
 	o << "[FrameGeneration]\nframegen=" << s.framegen << "\nframegen_multiplicador=" << s.framegen_mult << "\n";
 	o << "[Mandos]\nvibracion=" << s.vibration << "\nvolumen_mando=" << s.pad_volume << "\n";
 	o << "[Avanzado]\nextra=" << s.extra << "\nargumentos_extra=" << s.extra_args << "\n";
@@ -303,6 +377,171 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	std::error_code ec;
 	std::filesystem::rename(tmp, target, ec);
 	return !ec;
+}
+
+// ---- commandline.txt of the game folder ----
+
+namespace {
+
+constexpr const char* kBlockBegin = "# >>> Wolverine PC (no editar)";
+constexpr const char* kBlockEnd   = "# <<< Wolverine PC";
+constexpr const char* kTagSep     = " (salto)"; // the port added a line break before the block
+constexpr const char* kTagNew     = " (nuevo)"; // the port created commandline.txt
+
+std::filesystem::path U8(const std::string& p) {
+	return std::filesystem::path(reinterpret_cast<const char8_t*>(p.c_str()));
+}
+
+bool ReadAll(const std::filesystem::path& p, std::string* out) {
+	std::ifstream in(p, std::ios::binary);
+	if (!in) return false;
+	std::ostringstream o;
+	o << in.rdbuf();
+	*out = o.str();
+	return true;
+}
+
+bool WriteAll(const std::filesystem::path& p, const std::string& data, std::string* error) {
+	std::error_code ec;
+	const auto      st = std::filesystem::status(p, ec);
+	if (!ec && std::filesystem::exists(st) && (st.permissions() & std::filesystem::perms::owner_write) == std::filesystem::perms::none) {
+		*error = "archivo de solo lectura|" + std::string(reinterpret_cast<const char*>(p.u8string().c_str()));
+		return false;
+	}
+	std::ofstream out(p, std::ios::binary | std::ios::trunc);
+	if (out) out << data;
+	if (!out) {
+		*error = "no se pudo escribir (¿solo lectura o sin permiso?)|" + std::string(reinterpret_cast<const char*>(p.u8string().c_str()));
+		return false;
+	}
+	return true;
+}
+
+// Splits text into what is outside the port's block (*base) and whether a block was there; *created: the block says
+// the port created the file.
+bool StripBlock(const std::string& text, std::string* base, bool* created) {
+	*created     = false;
+	const auto b = text.find(kBlockBegin);
+	if (b == std::string::npos) {
+		*base = text;
+		return false;
+	}
+	const auto e = text.find(kBlockEnd, b);
+	size_t     end = text.size();
+	std::string tag;
+	if (e != std::string::npos) {
+		const auto nl = text.find('\n', e);
+		end           = nl == std::string::npos ? text.size() : nl + 1;
+		tag           = text.substr(e, end - e);
+	}
+	size_t start = b;
+	if (tag.find(kTagSep) != std::string::npos) {
+		if (start >= 2 && text.compare(start - 2, 2, "\r\n") == 0) start -= 2;
+		else if (start >= 1 && text[start - 1] == '\n') start -= 1;
+	}
+	*created = tag.find(kTagNew) != std::string::npos;
+	*base    = text.substr(0, start) + text.substr(end);
+	return true;
+}
+
+std::string g_applied_game;
+std::string g_log_path;
+
+} // namespace
+
+bool ApplyGameCommandLine(const Settings& s, std::string* error) {
+	std::error_code ec;
+	const auto      dir = U8(s.game);
+	if (s.game.empty() || !std::filesystem::is_directory(dir, ec)) {
+		*error = "la carpeta del juego no es válida (o es un .zar)|" + s.game;
+		return false;
+	}
+	const auto  file = dir / "commandline.txt";
+	const auto  orig = dir / "commandline.txt.wolverinepc-orig";
+	std::string cur, base;
+	bool        existed = ReadAll(file, &cur);
+	bool        created = false;
+	if (existed && StripBlock(cur, &base, &created) && created && base.empty()) existed = false; // an old block of ours
+	if (!existed) base.clear();
+	if (existed && !std::filesystem::exists(orig, ec)) {
+		std::string err;
+		if (!WriteAll(orig, base, &err)) {
+			*error = err;
+			return false;
+		}
+	}
+	const bool  sep = !base.empty() && base.back() != '\n';
+	std::string block = sep ? "\r\n" : "";
+	block += std::string(kBlockBegin) + "\r\n";
+	for (int i = 0; i < kImageRowCount; i++) {
+		const ImageRow& r  = kImageRows[i];
+		int             lv = LevelIndex(s.image[i]);
+		if (lv < 0) lv = 1;
+		for (const char* f: r.fields)
+			if (f != nullptr) block += std::string("{ ") + f + "=" + r.values[lv] + " }\r\n";
+	}
+	block += std::string(kBlockEnd) + (!existed ? kTagNew : (sep ? kTagSep : "")) + "\r\n";
+	if (!WriteAll(file, base + block, error)) return false;
+	g_applied_game = s.game;
+	LogAjuste("commandline.txt: ajustes de Imagen escritos en " + std::string(reinterpret_cast<const char*>(file.u8string().c_str())) + " (modo " +
+	          ModeOf(s) + ")");
+	return true;
+}
+
+bool RestoreGameCommandLine(const std::string& game, std::string* error, bool* had_block) {
+	if (had_block != nullptr) *had_block = false;
+	std::error_code ec;
+	const auto      dir = U8(game);
+	if (game.empty() || !std::filesystem::is_directory(dir, ec)) return true; // nothing of ours there
+	const auto  file = dir / "commandline.txt";
+	std::string cur, base;
+	bool        created = false;
+	if (!ReadAll(file, &cur) || !StripBlock(cur, &base, &created)) return true;
+	if (had_block != nullptr) *had_block = true;
+	if (created && base.empty()) {
+		std::filesystem::remove(file, ec);
+		if (ec) {
+			*error = "no se pudo borrar|" + std::string(reinterpret_cast<const char*>(file.u8string().c_str())) + " (" + ec.message() + ")";
+			return false;
+		}
+	} else if (!WriteAll(file, base, error)) {
+		return false;
+	}
+	LogAjuste("commandline.txt: restaurado como el original en " + game);
+	return true;
+}
+
+void RestoreAtExit() {
+	static std::mutex m;
+	std::scoped_lock  lock(m);
+	if (g_applied_game.empty()) return;
+	std::string err;
+	if (!RestoreGameCommandLine(g_applied_game, &err)) LogAjuste("commandline.txt: NO se pudo restaurar: " + err);
+	g_applied_game.clear();
+}
+
+void SetAjustesLogDir(const std::string& exe_dir) {
+	g_log_path = exe_dir + "wolverine-ajustes.log";
+}
+
+void LogAjuste(const std::string& text) {
+	std::string line = text;
+	if (const auto bar = line.find('|'); bar != std::string::npos) line.replace(bar, 1, ": ");
+	std::printf("[ajustes] %s\n", line.c_str());
+	std::fflush(stdout);
+	if (g_log_path.empty()) return;
+	std::ofstream out(U8(g_log_path), std::ios::binary | std::ios::app);
+	if (!out) return;
+	char       stamp[32] = "";
+	const auto t         = std::time(nullptr);
+	std::tm    tm {};
+#if defined(_WIN32)
+	const bool ok = localtime_s(&tm, &t) == 0;
+#else
+	const bool ok = localtime_r(&t, &tm) != nullptr;
+#endif
+	if (ok) std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm);
+	out << stamp << "  " << line << "\r\n";
 }
 
 } // namespace Port

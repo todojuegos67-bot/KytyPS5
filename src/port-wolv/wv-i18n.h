@@ -8,7 +8,7 @@
 
 namespace Port::I18n {
 
-extern const char* const kMenuLanguages[];     // ids: es, en
+extern const char* const kMenuLanguages[];     // ids: es, en, pt, fr, it, de
 extern const char* const kMenuLanguageNames[];
 extern const int         kMenuLanguageCount;
 

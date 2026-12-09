@@ -7,6 +7,7 @@
 #include "port-wolv/wv-style.h"
 
 #include "imgui.h"
+#include "imgui_internal.h" // SetKeyOwner: a row keeps left / right while it has the focus
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
 #include "stb_image.h" // the implementation is window.cpp's
@@ -46,7 +47,9 @@ namespace Port {
 using I18n::T;
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The option rows
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The option rows (the launcher and the F1 menu build the same ones)
 // ---------------------------------------------------------------------------------------------------------------------
 
 namespace {
@@ -66,6 +69,9 @@ struct Row {
 	std::function<void()>                   action;     // action rows
 	bool                                    enabled = true;
 	const char*                             note    = ""; // why it is off (shown dimmed under the label)
+	bool                                    restart = false; // F1: "se aplica al reiniciar el juego" under the label
+	bool                                    brand   = false; // values in the makers' colours (DLSS / XeSS / FSR)
+	std::string                             value;           // action rows: the text shown on the right
 };
 
 struct Tab {
@@ -105,33 +111,50 @@ Row BoolRow(const char* label, const char* tip, bool* field, std::function<void(
 	return r;
 }
 
-std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc) {
-	std::vector<Tab> tabs;
-	auto             remode = [&s] { s.graphics_mode = ModeOf(s); };
+int IndexOf(const Row& r) {
+	const std::string v = r.get ? r.get() : std::string();
+	for (size_t i = 0; i < r.items.size(); i++)
+		if (r.items[i].id == v) return static_cast<int>(i);
+	return 0;
+}
 
-	// Pantalla
+std::string ItemLabel(const Row& r, const std::string& id) {
+	for (const auto& it: r.items)
+		if (it.id == id) return it.label;
+	return id;
+}
+
+// Actions of the launcher's Ajustes (nullptr in the game).
+struct LauncherActions {
+	std::function<void()> pick_folder;
+	std::function<void()> reset;
+	std::string           folder_text;
+};
+
+// `in_game`: the F1 menu (Imagen rows say they apply at the next start; no folder / reset rows).
+std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const LauncherActions* la = nullptr) {
+	std::vector<Tab> tabs;
+
+	// Imagen: the graphics mode and the game's own settings (commandline.txt)
 	{
-		Tab t {T("Pantalla"), {}};
-		t.rows.push_back(BoolRow(T("Pantalla completa"), T("Ventana sin bordes a pantalla completa. F11 o Alt+Intro la cambian en el juego."), &s.fullscreen));
-		t.rows.push_back(StrRow(T("Tamaño de la ventana"), T("El tamaño en modo ventana."), Items(kWindowSizes, kWindowSizeCount), &s.window_size));
-		t.rows.push_back(StrRow(T("Sincronización vertical"), T("Sí: sin cortes de imagen, algo más de retraso. Sin límite: el menor retraso, con cortes."),
-		                        Items(kPresentModes, kPresentModeCount), &s.present_mode));
-		t.rows.push_back(BoolRow(T("Ocultar el cursor"), T("Oculta el cursor del ratón tras 2 segundos quieto."), &s.hide_cursor));
-		tabs.push_back(std::move(t));
-	}
-	// Graficos
-	{
-		Tab               t {T("Gráficos"), {}};
+		Tab               t {T("Imagen"), {}};
 		std::vector<Item> modes;
 		for (int i = 0; i < kGraphicsModeCount; i++) modes.push_back({kGraphicsModes[i].id, T(kGraphicsModes[i].label), true});
 		modes.push_back({"personalizado", T("Personalizado"), false});
-		Row mode = StrRow(T("Modo gráfico"), T("Ultra: modo PS5 Pro con reescalador. PS5 Calidad: la PS5 normal en 4K. PC de bajos recursos: el juego cree que la tele es 1080p y va a 60 Hz."),
-		                  modes, &s.graphics_mode);
-		mode.set = [&s](const std::string& v) { ApplyGraphicsMode(&s, v); };
+		Row mode = StrRow(T("Modo gráfico"), T("Pone las 12 filas de Imagen de una vez. No toca reescalado, resoluciones, FPS ni frame generation."), modes,
+		                  &s.graphics_mode);
+		mode.set     = [&s](const std::string& v) { ApplyGraphicsMode(&s, v); };
+		mode.get     = [&s] { return ModeOf(s); };
+		mode.restart = in_game;
 		t.rows.push_back(mode);
-		t.rows.push_back(BoolRow(T("Modo PS5 Pro"), T("El juego usa su modo PS5 Pro (PSSR). Necesario para los reescaladores."), &s.pro_mode, remode));
-		t.rows.push_back(StrRow(T("Resolución de salida del juego"), T("La resolución de tele que se le dice al juego."), Items(kOutputRes, kOutputResCount), &s.output_res, remode));
-		t.rows.push_back(StrRow(T("Frecuencia de la consola"), T("La frecuencia vblank de la PS5 virtual."), Items(kVblank, kVblankCount), &s.vblank, remode));
+		for (int i = 0; i < kImageRowCount; i++) {
+			std::vector<Item> lv;
+			for (int k = 0; k < kLevelCount; k++)
+				lv.push_back({kLevelIds[k], std::string(T(kLevelNames[k])) + "  \xC2\xB7  " + kImageRows[i].shown[k], true});
+			Row r     = StrRow(T(kImageRows[i].label), T(kImageRows[i].tip), lv, &s.image[i], [&s] { s.graphics_mode = ModeOf(s); });
+			r.restart = in_game;
+			t.rows.push_back(r);
+		}
 		tabs.push_back(std::move(t));
 	}
 	// Reescalado
@@ -139,15 +162,23 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc) {
 		Tab               t {T("Reescalado"), {}};
 		std::vector<Item> ups;
 		for (int i = 0; i < kUpscalerCount; i++) {
-			const bool ok    = UpscalerAvailable(kUpscalers[i], pc);
+			const bool  ok   = UpscalerAvailable(kUpscalers[i], pc);
 			std::string name = T(kUpscalers[i].label);
 			if (!ok) name += std::string(" (") + T("solo NVIDIA") + ")";
 			ups.push_back({kUpscalers[i].id, name, ok});
 		}
-		Row up     = StrRow(T("Reescalador"), T("Sustituye al PSSR del juego. Solo con el modo PS5 Pro activado."), ups, &s.upscaler);
+		Row up     = StrRow(T("Reescalador"), T("Sustituye al PSSR del juego. Solo con el Modo PS5 Pro (sección Pantalla)."), ups, &s.upscaler);
 		up.enabled = s.pro_mode;
+		up.brand   = true;
 		if (!up.enabled) up.note = T("Requiere el Modo PS5 Pro");
 		t.rows.push_back(up);
+		const bool q_ok = s.pro_mode && (s.upscaler == "xess" || s.upscaler == "fsr4");
+		Row q = StrRow(T("Calidad del reescalado"), T("Resolución 3D de XeSS y FSR 4. Rendimiento: más FPS, menos nitidez."), Items(kUpscaleQualities, kUpscaleQualityCount),
+		               &s.upscale_quality);
+		q.enabled = q_ok;
+		if (!s.pro_mode) q.note = T("Requiere el Modo PS5 Pro");
+		else if (!q_ok) q.note = T("Solo con XeSS o FSR 4");
+		t.rows.push_back(q);
 		Row preset     = StrRow(T("Preset de DLSS"), T("El modelo de DLSS. Automático: el del propio DLSS."), Items(kDlssPresets, kDlssPresetCount), &s.dlss_preset);
 		preset.enabled = s.pro_mode && s.upscaler == "dlss" && pc.nvidia;
 		if (!pc.nvidia) preset.note = T("Solo gráficas NVIDIA");
@@ -171,7 +202,9 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc) {
 			if (!ok) name += std::string(" (") + T("solo NVIDIA") + ")";
 			techs.push_back({kFrameGenTechs[i].id, name, ok});
 		}
-		t.rows.push_back(StrRow(T("Tecnología"), T("Genera fotogramas intermedios. En el juego, F8 la enciende y apaga."), techs, &s.framegen));
+		Row tech  = StrRow(T("Tecnología"), T("Genera fotogramas intermedios. En el juego, F8 la enciende y apaga."), techs, &s.framegen);
+		tech.brand = true;
+		t.rows.push_back(tech);
 		const FrameGenTech* fg = FindFrameGen(s.framegen);
 		std::vector<Item>   mults;
 		for (int m = 2; m <= std::max(2, fg->max_mult); m++) mults.push_back({std::to_string(m), "x" + std::to_string(m), true});
@@ -186,32 +219,71 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc) {
 		t.rows.push_back(mult);
 		tabs.push_back(std::move(t));
 	}
-	// Controles
+	// Pantalla
 	{
-		Tab t {T("Controles"), {}};
+		Tab t {T("Pantalla"), {}};
+		t.rows.push_back(BoolRow(T("Pantalla completa"), T("Ventana sin bordes a pantalla completa. F11 o Alt+Intro la cambian en el juego."), &s.fullscreen));
+		t.rows.push_back(StrRow(T("Resolución de la ventana"), T("El tamaño en modo ventana."), Items(kWindowSizes, kWindowSizeCount), &s.window_size));
+		t.rows.push_back(StrRow(T("Sincronización vertical"), T("Sí: sin cortes de imagen, algo más de retraso. Sin límite: el menor retraso, con cortes."),
+		                        Items(kPresentModes, kPresentModeCount), &s.present_mode));
+		t.rows.push_back(BoolRow(T("Ocultar el cursor"), T("Oculta el cursor del ratón tras 2 segundos quieto."), &s.hide_cursor));
+		t.rows.push_back(BoolRow(T("Modo PS5 Pro"), T("El juego usa su modo PS5 Pro (PSSR). Necesario para los reescaladores."), &s.pro_mode));
+		t.rows.push_back(StrRow(T("Resolución de salida del juego"), T("La resolución de tele que se le dice al juego."), Items(kOutputRes, kOutputResCount), &s.output_res));
+		t.rows.push_back(StrRow(T("Frecuencia de la consola"), T("La frecuencia vblank de la PS5 virtual."), Items(kVblank, kVblankCount), &s.vblank));
+		tabs.push_back(std::move(t));
+	}
+	// Mandos
+	{
+		Tab t {T("Mandos"), {}};
 		t.rows.push_back(StrRow(T("Vibración del mando"), T("La fuerza de la vibración."), Items(kPercent, kPercentCount), &s.vibration));
 		t.rows.push_back(StrRow(T("Volumen del altavoz del mando"), T("El altavoz del DualSense."), Items(kPercent, kPercentCount), &s.pad_volume));
 		tabs.push_back(std::move(t));
 	}
-	// Idioma
+	// Ajustes
 	{
-		Tab               t {T("Idioma"), {}};
+		Tab t {T("Ajustes"), {}};
+		if (la != nullptr && la->pick_folder) {
+			Row f;
+			f.label  = T("Carpeta del juego");
+			f.tip    = T("La carpeta con eboot.bin. Pide confirmación antes de cambiarla.");
+			f.action = la->pick_folder;
+			f.value  = la->folder_text;
+			t.rows.push_back(f);
+		}
+		t.rows.push_back(StrRow(T("Idioma del juego"), T("El idioma de la consola: textos y voces del juego."), Items(kGameLanguages, kGameLanguageCount), &s.game_language));
 		std::vector<Item> langs;
 		for (int i = 0; i < I18n::kMenuLanguageCount; i++) langs.push_back({I18n::kMenuLanguages[i], I18n::kMenuLanguageNames[i], true});
 		Row menu = StrRow(T("Idioma del menú"), T("El idioma de este menú."), langs, &s.menu_language, [&s] { I18n::SetLanguage(s.menu_language); });
 		menu.get = [&s] { return s.menu_language.empty() ? std::string(I18n::Language()) : s.menu_language; };
 		t.rows.push_back(menu);
-		t.rows.push_back(StrRow(T("Idioma del juego"), T("El idioma de la consola: textos y voces del juego."), Items(kGameLanguages, kGameLanguageCount), &s.game_language));
+		t.rows.push_back(BoolRow(T("Saltar el lanzador"), T("Wolverine.exe va directo al juego. Para volver: saltar_lanzador=0 en settings.ini."), &s.skip_launcher));
+		if (la != nullptr && la->reset) {
+			Row r;
+			r.label  = T("Restablecer ajustes");
+			r.tip    = T("Todo como recién instalado, salvo la carpeta del juego y el idioma del menú. Pide confirmación.");
+			r.action = la->reset;
+			t.rows.push_back(r);
+		}
 		tabs.push_back(std::move(t));
 	}
-	return tabs;
-}
+	(void)in_game;
 
-int IndexOf(const Row& r) {
-	const std::string v = r.get ? r.get() : std::string();
-	for (size_t i = 0; i < r.items.size(); i++)
-		if (r.items[i].id == v) return static_cast<int>(i);
-	return 0;
+	// Every change: one line in wolverine-ajustes.log (and stdout), "seccion > fila: antes -> despues".
+	for (auto& t: tabs) {
+		for (auto& r: t.rows) {
+			if (!r.set) continue;
+			auto        inner = r.set;
+			const Row   view  = r; // its get and items (the settings outlive the frame)
+			std::string where = std::string(t.name) + " > " + r.label;
+			r.set             = [inner, view, where](const std::string& v) {
+                const std::string before = view.get();
+                inner(v);
+                const std::string after = view.get();
+                if (before != after) LogAjuste(where + ": " + ItemLabel(view, before) + " -> " + ItemLabel(view, after));
+			};
+		}
+	}
+	return tabs;
 }
 
 // The next enabled item (dir -1 / +1), wrapping.
@@ -284,7 +356,6 @@ float g_unit  = 1.0f;  // 1 at 1080p
 float g_time  = 0.0f;  // seconds
 float g_dt    = 1.0f / 60.0f;
 float g_alpha = 1.0f;  // the whole screen's fade (multiplies every color)
-bool  g_last_focus = false; // the last Toggle / Dropdown has the keyboard / pad focus
 
 float U(float v) {
 	return v * g_unit;
@@ -388,84 +459,179 @@ bool MenuButton(const char* label, ImVec2 at, ImVec2 size, bool primary, float e
 	return clicked;
 }
 
-// A labelled toggle (Sí / No): a steel slot whose amber knob slides; the check is drawn as it turns on.
-bool Toggle(Row& r, ImVec2 at, ImVec2 size, float a) {
-	const bool on = r.get && r.get() == "1";
-	ImGui::SetCursorScreenPos(at);
-	ImGui::BeginDisabled(!r.enabled);
-	const bool clicked = ImGui::InvisibleButton("##tg", size);
-	const bool hot     = r.enabled && (ImGui::IsItemHovered() || ImGui::IsItemFocused());
-	g_last_focus       = ImGui::IsItemFocused();
-	ImGui::EndDisabled();
-	const ImGuiID id = ImGui::GetItemID();
-	const float   h  = Anim(id, hot ? 1.0f : 0.0f);
-	const float   k  = Anim(id + 1, on ? 1.0f : 0.0f, 16.0f);
-	const float   al = a * (r.enabled ? 1.0f : 0.4f);
-	ImDrawList*   dl = ImGui::GetWindowDrawList();
-	const float   tw = size.y * 1.9f;
-	const ImVec2  t0 {at.x + size.x - tw, at.y}, t1 {at.x + size.x, at.y + size.y};
-	Style::ChamferFill(dl, t0, t1, U(6), C(Mix(ImVec4(0.09f, 0.09f, 0.10f, 1.0f), ImVec4(0.35f, 0.25f, 0.03f, 1.0f), k), al));
-	Style::ChamferStroke(dl, t0, t1, U(6), C(Mix(Style::kSteelDark, Style::kAmber, std::max(h, k * 0.7f)), al), std::max(1.0f, U(1.5f)));
-	const float  kn = size.y - U(8);
-	const float  kx = Style::Lerp(t0.x + U(4), t1.x - U(4) - kn, EaseOut(k));
-	const ImVec2 k0 {kx, t0.y + U(4)}, k1 {kx + kn, t1.y - U(4)};
-	Style::ChamferFill(dl, k0, k1, U(4), C(Mix(Style::kSteel, Style::kAmber, k), al));
-	Check(dl, ImVec2((k0.x + k1.x) * 0.5f, (k0.y + k1.y) * 0.5f), kn * 0.26f, k, C(Style::kBlack, al), std::max(1.5f, U(2.4f)));
-	const char*  txt = T(on ? "Sí" : "No");
-	const float  fs  = Px(19);
-	const ImVec2 ts  = TextSize(g_fonts.semi, fs, txt);
-	Text(dl, g_fonts.semi, fs, ImVec2(t0.x - U(14) - ts.x, at.y + (size.y - ts.y) * 0.5f), C(on ? Style::kAmber : Style::kTextDim, al), txt);
-	if (clicked && r.enabled) {
-		r.set(on ? "0" : "1");
-		return true;
-	}
-	return false;
+// ---- Curves (the Demon's Souls launcher's: EaseOut cubic for focus and values, EaseOutQuint for entries and lists,
+// EaseIn for exits, Ease (smoothstep) for slow fades) ----
+float EaseOutQuint(float t) {
+	t             = Style::Clamp01(t);
+	const float u = 1.0f - t;
+	return 1.0f - u * u * u * u * u;
+}
+float EaseIn(float t) {
+	t = Style::Clamp01(t);
+	return t * t * t;
+}
+float Ease(float t) {
+	t = Style::Clamp01(t);
+	return t * t * (3.0f - 2.0f * t);
 }
 
-// A drop-down (every option with several values): the field shows the value and a chevron; clicking it (or Cross /
-// Enter on it) unfolds the list from the field down (or up when there is no room), the highlight slides to the hovered
-// value, the chosen one carries a check. Unavailable values are dimmed and cannot be picked.
-bool Dropdown(Row& r, ImVec2 at, ImVec2 size, float a) {
-	bool      changed = false;
-	const int cur     = IndexOf(r);
-	ImGui::SetCursorScreenPos(at);
-	ImGui::BeginDisabled(!r.enabled);
-	const bool clicked = ImGui::InvisibleButton("##dd", size);
-	const bool hot     = r.enabled && (ImGui::IsItemHovered() || ImGui::IsItemFocused());
-	g_last_focus       = ImGui::IsItemFocused();
-	ImGui::EndDisabled();
-	const ImGuiID id      = ImGui::GetItemID();
-	const ImGuiID pop_id  = ImGui::GetID("##ddpop");
-	static float  open_t  = 0.0f; // one list open at a time
-	if (clicked && r.enabled && !r.items.empty()) {
-		ImGui::OpenPopup("##ddpop");
-		open_t = g_time;
-	}
-	const bool  open = ImGui::IsPopupOpen("##ddpop");
-	const float h    = Anim(id, hot || open ? 1.0f : 0.0f);
-	const float o    = Anim(pop_id, open ? 1.0f : 0.0f, 18.0f);
-	const float al   = a * (r.enabled ? 1.0f : 0.4f);
-	ImDrawList* dl   = ImGui::GetWindowDrawList();
-	const ImVec2 p1 {at.x + size.x, at.y + size.y};
-	Style::ChamferFill(dl, at, p1, U(8), C(Mix(ImVec4(0.055f, 0.057f, 0.065f, 0.95f), ImVec4(0.13f, 0.115f, 0.08f, 0.97f), h), al));
-	Style::ChamferStroke(dl, at, p1, U(8), C(Mix(Style::kSteelDark, Style::kAmber, h), al), std::max(1.0f, U(1.5f)));
-	dl->AddRectFilled(ImVec2(at.x, at.y + U(8)), ImVec2(at.x + U(3), p1.y), C(Mix(Style::kSteelDark, Style::kRed, h), al));
-	if (h > 0.02f) Style::Glint(dl, ImVec2(at.x + U(8), p1.y), ImVec2(p1.x - U(8), p1.y), std::fmod(g_time * 0.6f, 1.0f), h * al * 0.8f, std::max(1.0f, U(1.4f)));
-	const float  fs = Px(19);
-	const char*  v  = r.items.empty() ? "" : r.items[cur].label.c_str();
-	const ImVec2 ts = TextSize(g_fonts.semi, fs, v);
-	dl->PushClipRect(at, ImVec2(p1.x - U(36), p1.y), true);
-	Text(dl, g_fonts.semi, fs, ImVec2(at.x + U(16), at.y + (size.y - ts.y) * 0.5f), C(Mix(Style::kText, ImVec4(1.0f, 0.92f, 0.70f, 1.0f), h), al), v);
-	dl->PopClipRect();
-	Chevron(dl, ImVec2(p1.x - U(20), at.y + size.y * 0.5f), U(6), o, C(Mix(Style::kTextDim, Style::kAmber, h), al), std::max(1.5f, U(2.2f)));
+// The makers' colours in the upscaler / frame generation lists: NVIDIA / DLSS green, Intel / XeSS blue, AMD / FSR red,
+// the game's own output grey.
+ImVec4 BrandColor(const std::string& text, const ImVec4& other) {
+	const auto has = [&](const char* k) { return text.find(k) != std::string::npos; };
+	if (has("NVIDIA") || has("DLSS")) return {0.46f, 0.73f, 0.0f, 1.0f};
+	if (has("Intel") || has("XeSS")) return {0.27f, 0.63f, 1.0f, 1.0f};
+	if (has("AMD") || has("FSR")) return {0.93f, 0.27f, 0.27f, 1.0f};
+	if (has("juego") || has("game") || has("jogo") || has("jeu") || has("gioco") || has("Spiel")) return {0.70f, 0.70f, 0.70f, 1.0f};
+	return other;
+}
 
-	// The list
-	const float ih    = U(40);
-	const float full  = ih * static_cast<float>(r.items.size()) + U(12);
-	const float below = ImGui::GetIO().DisplaySize.y - p1.y - U(10);
-	const bool  up    = below < full && at.y - U(4) > below;
-	const float t     = EaseOut((g_time - open_t) / 0.22f);
-	const float hcur  = std::max(1.0f, full * t);
+// ---- The button glyphs of the last device used (keyboard / mouse, Xbox pad, PlayStation pad) ----
+enum class Device { Keyboard, Xbox, PlayStation };
+Device g_device = Device::Keyboard;
+enum class Btn { Accept, Back, SecPrev, SecNext, Change };
+
+float KeyCap(ImDrawList* dl, ImVec2 at, float h, const char* text, float a) {
+	const float  fs = std::round(h * 0.52f);
+	const ImVec2 ts = TextSize(g_fonts.semi, fs, text);
+	const float  w  = std::max(h, ts.x + h * 0.6f);
+	Style::ChamferFill(dl, at, ImVec2(at.x + w, at.y + h), h * 0.18f, C(ImVec4(0.09f, 0.09f, 0.10f, 0.95f), a));
+	Style::ChamferStroke(dl, at, ImVec2(at.x + w, at.y + h), h * 0.18f, C(Style::kSteel, a), std::max(1.0f, U(1.2f)));
+	Text(dl, g_fonts.semi, fs, ImVec2(at.x + (w - ts.x) * 0.5f, at.y + (h - ts.y) * 0.5f), C(Style::kText, a), text);
+	return w;
+}
+
+// Draws the glyph with its left edge at `at` (h tall); returns its width.
+float Glyph(ImDrawList* dl, Btn b, ImVec2 at, float h, float a) {
+	const float  r = h * 0.5f;
+	const ImVec2 c {at.x + r, at.y + r};
+	const float  th = std::max(1.5f, h * 0.09f);
+	if (b == Btn::Change) {
+		// left / right: two small caps (keyboard) or the D-pad's sides (pads)
+		if (g_device == Device::Keyboard) {
+			float w = KeyCap(dl, at, h, " ", a);
+			dl->AddTriangleFilled(ImVec2(at.x + w * 0.32f, c.y), ImVec2(at.x + w * 0.62f, c.y - h * 0.2f), ImVec2(at.x + w * 0.62f, c.y + h * 0.2f), C(Style::kAmber, a));
+			const float x = at.x + w + U(4);
+			const float w2 = KeyCap(dl, ImVec2(x, at.y), h, " ", a);
+			dl->AddTriangleFilled(ImVec2(x + w2 * 0.68f, c.y), ImVec2(x + w2 * 0.38f, c.y - h * 0.2f), ImVec2(x + w2 * 0.38f, c.y + h * 0.2f), C(Style::kAmber, a));
+			return w + U(4) + w2;
+		}
+		const float s = h * 0.30f;
+		dl->AddRectFilled(ImVec2(c.x - s * 0.5f, at.y), ImVec2(c.x + s * 0.5f, at.y + h), C(Style::kSteel, a), U(2));
+		dl->AddRectFilled(ImVec2(at.x, c.y - s * 0.5f), ImVec2(at.x + h, c.y + s * 0.5f), C(Style::kSteel, a), U(2));
+		dl->AddRectFilled(ImVec2(at.x, c.y - s * 0.5f), ImVec2(at.x + s, c.y + s * 0.5f), C(Style::kAmber, a), U(2));
+		dl->AddRectFilled(ImVec2(at.x + h - s, c.y - s * 0.5f), ImVec2(at.x + h, c.y + s * 0.5f), C(Style::kAmber, a), U(2));
+		return h;
+	}
+	if (g_device == Device::Keyboard) {
+		const char* t = b == Btn::Accept ? T("Intro") : b == Btn::Back ? "Esc" : b == Btn::SecPrev ? "Q" : "E";
+		return KeyCap(dl, at, h, t, a);
+	}
+	if (b == Btn::SecPrev || b == Btn::SecNext) {
+		const char* t = g_device == Device::Xbox ? (b == Btn::SecPrev ? "LB" : "RB") : (b == Btn::SecPrev ? "L1" : "R1");
+		const float fs = std::round(h * 0.50f);
+		const ImVec2 ts = TextSize(g_fonts.semi, fs, t);
+		const float  w  = ts.x + h * 0.7f;
+		dl->AddRectFilled(at, ImVec2(at.x + w, at.y + h), C(ImVec4(0.10f, 0.10f, 0.11f, 0.95f), a), h * 0.45f);
+		dl->AddRect(at, ImVec2(at.x + w, at.y + h), C(Style::kSteel, a), h * 0.45f, 0, std::max(1.0f, U(1.2f)));
+		Text(dl, g_fonts.semi, fs, ImVec2(at.x + (w - ts.x) * 0.5f, at.y + (h - ts.y) * 0.5f), C(Style::kText, a), t);
+		return w;
+	}
+	dl->AddCircleFilled(c, r, C(ImVec4(0.08f, 0.08f, 0.09f, 0.95f), a), 24);
+	if (g_device == Device::Xbox) {
+		const ImVec4 col = b == Btn::Accept ? ImVec4(0.40f, 0.75f, 0.25f, 1.0f) : ImVec4(0.90f, 0.25f, 0.22f, 1.0f);
+		dl->AddCircle(c, r - th * 0.5f, C(col, a), 24, th);
+		const char*  t  = b == Btn::Accept ? "A" : "B";
+		const float  fs = std::round(h * 0.58f);
+		const ImVec2 ts = TextSize(g_fonts.semi, fs, t);
+		Text(dl, g_fonts.semi, fs, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), C(col, a), t);
+	} else {
+		dl->AddCircle(c, r - th * 0.5f, C(Style::kSteel, a), 24, th);
+		const float s = r * 0.42f;
+		if (b == Btn::Accept) {
+			const ImU32 col = C(ImVec4(0.50f, 0.65f, 1.0f, 1.0f), a);
+			dl->AddLine(ImVec2(c.x - s, c.y - s), ImVec2(c.x + s, c.y + s), col, th);
+			dl->AddLine(ImVec2(c.x + s, c.y - s), ImVec2(c.x - s, c.y + s), col, th);
+		} else {
+			dl->AddCircle(c, s, C(ImVec4(1.0f, 0.40f, 0.42f, 1.0f), a), 20, th);
+		}
+	}
+	return h;
+}
+
+// A hint (glyph + text) from x; returns the next x.
+float Hint(ImDrawList* dl, std::initializer_list<Btn> btns, const char* text, ImVec2 at, float a) {
+	const float h = U(26);
+	float       x = at.x;
+	for (Btn b: btns) x += Glyph(dl, b, ImVec2(x, at.y), h, a) + U(4);
+	const float  fs = Px(16);
+	const ImVec2 ts = TextSize(g_fonts.text, fs, text);
+	Text(dl, g_fonts.text, fs, ImVec2(x + U(4), at.y + (h - ts.y) * 0.5f), C(Style::kTextDim, a), text);
+	return x + U(4) + ts.x + U(26);
+}
+
+// ---- A section's icon (code-drawn, nothing from the game) ----
+void SectionIcon(ImDrawList* dl, int i, ImVec2 c, float s, ImU32 col) {
+	const float t = std::max(1.2f, s * 0.09f), h = s * 0.5f;
+	switch (i) {
+		case 0: // Imagen: a frame with a mountain
+			dl->AddRect(ImVec2(c.x - h, c.y - h * 0.75f), ImVec2(c.x + h, c.y + h * 0.75f), col, U(2), 0, t);
+			dl->AddTriangleFilled(ImVec2(c.x - h * 0.7f, c.y + h * 0.55f), ImVec2(c.x - h * 0.1f, c.y - h * 0.25f), ImVec2(c.x + h * 0.5f, c.y + h * 0.55f), col);
+			dl->AddCircleFilled(ImVec2(c.x + h * 0.45f, c.y - h * 0.35f), h * 0.16f, col);
+			break;
+		case 1: // Reescalado: a small square growing into a big one
+			dl->AddRect(ImVec2(c.x - h, c.y - h), ImVec2(c.x + h, c.y + h), col, U(2), 0, t);
+			dl->AddRectFilled(ImVec2(c.x - h * 0.75f, c.y + h * 0.05f), ImVec2(c.x - h * 0.05f, c.y + h * 0.75f), col);
+			dl->AddLine(ImVec2(c.x + h * 0.05f, c.y - h * 0.05f), ImVec2(c.x + h * 0.65f, c.y - h * 0.65f), col, t);
+			dl->AddTriangleFilled(ImVec2(c.x + h * 0.75f, c.y - h * 0.75f), ImVec2(c.x + h * 0.25f, c.y - h * 0.7f), ImVec2(c.x + h * 0.7f, c.y - h * 0.25f), col);
+			break;
+		case 2: // Frame generation: frames one behind the other
+			for (int k = 2; k >= 0; k--) {
+				const float o = (k - 1) * h * 0.35f;
+				dl->AddRectFilled(ImVec2(c.x - h * 0.6f + o, c.y - h * 0.6f - o), ImVec2(c.x + h * 0.6f + o, c.y + h * 0.6f - o), IM_COL32(12, 12, 14, 255));
+				dl->AddRect(ImVec2(c.x - h * 0.6f + o, c.y - h * 0.6f - o), ImVec2(c.x + h * 0.6f + o, c.y + h * 0.6f - o), col, U(1.5f), 0, t);
+			}
+			break;
+		case 3: // Pantalla: a monitor
+			dl->AddRect(ImVec2(c.x - h, c.y - h * 0.7f), ImVec2(c.x + h, c.y + h * 0.4f), col, U(2), 0, t);
+			dl->AddLine(ImVec2(c.x, c.y + h * 0.4f), ImVec2(c.x, c.y + h * 0.75f), col, t);
+			dl->AddLine(ImVec2(c.x - h * 0.45f, c.y + h * 0.8f), ImVec2(c.x + h * 0.45f, c.y + h * 0.8f), col, t);
+			break;
+		case 4: // Mandos: a pad
+			dl->AddRect(ImVec2(c.x - h, c.y - h * 0.5f), ImVec2(c.x + h, c.y + h * 0.55f), col, h * 0.45f, 0, t);
+			dl->AddLine(ImVec2(c.x - h * 0.6f, c.y), ImVec2(c.x - h * 0.2f, c.y), col, t);
+			dl->AddLine(ImVec2(c.x - h * 0.4f, c.y - h * 0.2f), ImVec2(c.x - h * 0.4f, c.y + h * 0.2f), col, t);
+			dl->AddCircleFilled(ImVec2(c.x + h * 0.45f, c.y - h * 0.08f), h * 0.12f, col);
+			dl->AddCircleFilled(ImVec2(c.x + h * 0.25f, c.y + h * 0.15f), h * 0.12f, col);
+			break;
+		default: // Ajustes: a gear
+			for (int k = 0; k < 8; k++) {
+				const float an = k * 3.14159265f / 4.0f;
+				dl->AddLine(ImVec2(c.x + std::cos(an) * h * 0.55f, c.y + std::sin(an) * h * 0.55f), ImVec2(c.x + std::cos(an) * h * 0.95f, c.y + std::sin(an) * h * 0.95f), col,
+				            t * 1.6f);
+			}
+			dl->AddCircle(c, h * 0.6f, col, 20, t);
+			dl->AddCircle(c, h * 0.22f, col, 12, t);
+			break;
+	}
+}
+
+// ---- The drop-down list of a row: unfolds from the value (down, or up without room; EaseOutQuint), the highlight
+// slides to the hovered / focused value, the chosen one carries a check; brand: the makers' colours. ----
+float g_list_t = 0.0f; // when the open list opened (one at a time)
+
+bool ListPopup(Row& r, ImVec2 at, ImVec2 size, float a) {
+	bool         changed = false;
+	const int    cur     = IndexOf(r);
+	const ImVec2 p1 {at.x + size.x, at.y + size.y};
+	const float  ih    = U(40);
+	const float  full  = ih * static_cast<float>(r.items.size()) + U(12);
+	const float  below = ImGui::GetIO().DisplaySize.y - p1.y - U(10);
+	const bool   up    = below < full && at.y - U(4) > below;
+	const float  room  = std::max(ih + U(12), up ? at.y - U(14) : below);
+	const float  shown = std::min(full, room);
+	const float  t     = EaseOutQuint((g_time - g_list_t) / 0.26f);
+	const float  hcur  = std::max(1.0f, shown * t);
 	ImGui::SetNextWindowPos(up ? ImVec2(at.x, at.y - U(4) - hcur) : ImVec2(at.x, p1.y + U(4)));
 	ImGui::SetNextWindowSize(ImVec2(size.x, hcur));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -473,48 +639,191 @@ bool Dropdown(Row& r, ImVec2 at, ImVec2 size, float a) {
 	ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 0.0f);
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
 	ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0, 0, 0, 0));
-	if (ImGui::BeginPopup("##ddpop", ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings)) {
+	if (ImGui::BeginPopup("##ddpop", ImGuiWindowFlags_NoSavedSettings | (full > shown ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoScrollbar))) {
 		ImDrawList*  pdl = ImGui::GetWindowDrawList();
 		const ImVec2 w0  = ImGui::GetWindowPos();
 		const ImVec2 w1 {w0.x + size.x, w0.y + hcur};
+		pdl->PushClipRectFullScreen();
 		pdl->AddRectFilled(ImVec2(w0.x + U(6), w0.y + U(8)), ImVec2(w1.x + U(6), w1.y + U(8)), C(Style::kBlack, 0.45f * t)); // shadow
 		Style::ChamferFill(pdl, w0, w1, U(8), C(ImVec4(0.05f, 0.052f, 0.06f, 0.98f), t));
 		Style::ChamferStroke(pdl, w0, w1, U(8), C(Style::kAmberDim, t), std::max(1.0f, U(1.5f)));
+		pdl->PopClipRect();
 		float        mark_target = -1.0f;
-		const ImVec2 list0 {w0.x, up ? w1.y - full + U(6) : w0.y + U(6)};
+		const float  sy          = ImGui::GetScrollY();
+		const ImVec2 list0 {w0.x, w0.y + U(6) - sy};
 		for (int i = 0; i < static_cast<int>(r.items.size()); i++) {
 			const Item&  it = r.items[i];
 			const ImVec2 i0 {list0.x + U(6), list0.y + ih * static_cast<float>(i)};
 			ImGui::PushID(i);
 			ImGui::SetCursorScreenPos(i0);
 			ImGui::BeginDisabled(!it.enabled);
-			if (ImGui::InvisibleButton("##it", ImVec2(size.x - U(12), ih)) && it.enabled) {
-				r.set(it.id);
-				changed = true;
+			if (ImGui::InvisibleButton("##it", ImVec2(size.x - U(12) - (full > shown ? ImGui::GetStyle().ScrollbarSize : 0.0f), ih)) && it.enabled) {
+				if (i != cur) {
+					r.set(it.id);
+					changed = true;
+				}
 				ImGui::CloseCurrentPopup();
 			}
-			if (i == cur && ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+			if (i == cur && ImGui::IsWindowAppearing()) {
+				ImGui::SetItemDefaultFocus();
+				ImGui::SetScrollHereY(0.5f);
+			}
 			const bool ih_hot = it.enabled && (ImGui::IsItemHovered() || ImGui::IsItemFocused());
 			ImGui::EndDisabled();
 			if (ih_hot) mark_target = i0.y;
 			ImGui::PopID();
-			const float ia = t * Style::Clamp01((g_time - open_t) / 0.22f * static_cast<float>(r.items.size()) - static_cast<float>(i) * 0.6f + 1.0f);
-			const ImVec4 tc = !it.enabled ? Style::kDisabled : (i == cur ? Style::kAmber : Style::kText);
-			const ImVec2 its = TextSize(g_fonts.semi, Px(18), it.label.c_str());
+			const float  ia = t * Style::Clamp01((g_time - g_list_t) / 0.26f * static_cast<float>(r.items.size()) - static_cast<float>(i) * 0.6f + 1.0f);
+			const ImVec4 base = r.brand ? BrandColor(it.label, Style::kText) : Style::kText;
+			const ImVec4 tc   = !it.enabled ? Style::kDisabled : (i == cur ? (r.brand ? base : Style::kAmber) : base);
+			const ImVec2 its  = TextSize(g_fonts.semi, Px(18), it.label.c_str());
 			Text(pdl, g_fonts.semi, Px(18), ImVec2(i0.x + U(16) + (1.0f - ia) * U(14), i0.y + (ih - its.y) * 0.5f), C(tc, ia), it.label.c_str());
 			if (i == cur) Check(pdl, ImVec2(w1.x - U(26), i0.y + ih * 0.5f), U(7), 1.0f, C(Style::kAmber, ia), std::max(1.5f, U(2.2f)));
 		}
-		// the sliding highlight (behind the texts: drawn on a channel below them is not needed, it is translucent)
-		const ImGuiID mk = ImGui::GetID("##mark");
 		if (mark_target >= 0.0f) {
-			const float y = Anim(mk, mark_target, 22.0f);
+			const float y = Anim(ImGui::GetID("##mark"), mark_target, 22.0f);
 			pdl->AddRectFilled(ImVec2(w0.x + U(6), y), ImVec2(w1.x - U(6), y + ih), C(Style::kAmber, 0.13f * t));
 			pdl->AddRectFilled(ImVec2(w0.x + U(6), y + U(6)), ImVec2(w0.x + U(9), y + ih - U(6)), C(Style::kRed, t));
 		}
+		ImGui::SetCursorScreenPos(ImVec2(list0.x, list0.y + full - U(6)));
+		ImGui::Dummy(ImVec2(1, 0));
 		ImGui::EndPopup();
 	}
 	ImGui::PopStyleColor();
 	ImGui::PopStyleVar(4);
+	return changed;
+}
+
+// ---- A row (the Demon's Souls launcher's LChoice / SelectorRow): the name on the left, on the right the value between
+// two arrows. Left / right (keys, D-pad, a click on an arrow) change it; a click / Cross / Enter opens the list (Sí / No
+// rows flip). The focus underline grows from the centre (EaseOut), a changed value slides in from its side (180 ms).
+// Returns true when the value changed. *hot: hovered or focused (the help box shows it). ----
+struct RowAnim {
+	int   last = -1;
+	float t    = -10.0f;
+	int   dir  = 0;
+};
+std::unordered_map<ImGuiID, RowAnim> g_row_anim;
+
+bool ValueRow(Row& r, ImVec2 at, float w, float a, bool focus_me, bool* hot) {
+	const bool has_note = !r.enabled && r.note[0] != '\0';
+	const float rh      = U(has_note ? 68 : 56);
+	ImGui::PushID(r.label);
+	ImGui::SetCursorScreenPos(at);
+	if (focus_me) ImGui::SetKeyboardFocusHere();
+	ImGui::BeginDisabled(!r.enabled);
+	const bool    clicked = ImGui::InvisibleButton("##row", ImVec2(w, rh));
+	const ImGuiID id      = ImGui::GetItemID();
+	const bool    focused = r.enabled && ImGui::IsItemFocused();
+	const bool    hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+	ImGui::EndDisabled();
+	*hot = focused || hovered;
+	const float  vw = std::min(U(360), w * 0.46f);
+	const ImVec2 v0 {at.x + w - vw - U(12), at.y + U(8)}, v1 {at.x + w - U(12), at.y + rh - U(8)};
+	const bool   list_row = !r.items.empty() && !IsBool(r);
+	int          step     = 0;
+	bool         changed  = false;
+	if (focused && !r.items.empty()) {
+		for (ImGuiKey k: {ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickLeft,
+		                  ImGuiKey_GamepadLStickRight})
+			ImGui::SetKeyOwner(k, id);
+		if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft)) step = -1;
+		if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight)) step = +1;
+	}
+	if (clicked && r.enabled) {
+		const float mx = ImGui::GetIO().MousePos.x;
+		const bool  by_mouse = ImGui::IsMouseReleased(ImGuiMouseButton_Left);
+		if (r.action) r.action();
+		else if (by_mouse && !r.items.empty() && mx >= v0.x && mx < v0.x + U(34)) step = -1;
+		else if (by_mouse && !r.items.empty() && mx > v1.x - U(34) && mx <= v1.x) step = +1;
+		else if (IsBool(r)) step = +1;
+		else if (list_row && r.items.size() > 1) {
+			ImGui::OpenPopup("##ddpop");
+			g_list_t = g_time;
+		}
+	}
+	if (step != 0 && r.enabled) {
+		const std::string before = r.get();
+		Step(r, step);
+		changed = r.get() != before;
+	}
+
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	const bool  open = ImGui::IsPopupOpen("##ddpop");
+	const float h    = Anim(id, *hot || open ? 1.0f : 0.0f, 12.0f);
+	const float fv   = EaseOut(h);
+	const float al   = a * (r.enabled ? 1.0f : 0.45f);
+	if (h > 0.01f) {
+		dl->AddRectFilledMultiColor(at, ImVec2(at.x + w, at.y + rh), C(Style::kAmber, 0.10f * h * a), C(Style::kAmber, 0.0f), C(Style::kAmber, 0.0f),
+		                            C(Style::kAmber, 0.10f * h * a));
+		dl->AddRectFilled(at, ImVec2(at.x + U(3), at.y + rh), C(Style::kRed, h * a));
+		// the underline grows from the centre, a bright point at its middle
+		const float cx = at.x + w * 0.5f, hw = w * 0.5f * fv, by = at.y + rh;
+		dl->AddRectFilledMultiColor(ImVec2(cx - hw, by - U(2)), ImVec2(cx, by), C(Style::kAmber, 0.0f), C(Style::kAmber, a), C(Style::kAmber, a), C(Style::kAmber, 0.0f));
+		dl->AddRectFilledMultiColor(ImVec2(cx, by - U(2)), ImVec2(cx + hw, by), C(Style::kAmber, a), C(Style::kAmber, 0.0f), C(Style::kAmber, 0.0f), C(Style::kAmber, a));
+		dl->AddCircleFilled(ImVec2(cx, by - U(1)), U(2.5f) * fv, C(ImVec4(1.0f, 0.95f, 0.75f, 1.0f), a * fv), 10);
+	} else {
+		dl->AddLine(ImVec2(at.x, at.y + rh), ImVec2(at.x + w, at.y + rh), C(Style::kSteelDark, 0.45f * a), 1.0f);
+	}
+	// the name (shrunk down to 72 % when a language makes it longer than its room, then clipped)
+	{
+		const float  room = v0.x - U(16) - (at.x + U(24));
+		const float  fs0  = Px(20);
+		const float  tw   = TextSize(g_fonts.semi, fs0, r.label).x;
+		const float  fs   = tw > room && room > 0 ? std::round(fs0 * std::max(0.72f, room / tw)) : fs0;
+		const ImVec2 ts   = TextSize(g_fonts.semi, fs, r.label);
+		const bool   sub  = has_note || r.restart;
+		const float  ty   = sub ? at.y + rh * 0.5f - ts.y + U(3) : at.y + (rh - ts.y) * 0.5f;
+		const float  lx   = at.x + U(24) + h * U(4);
+		dl->PushClipRect(at, ImVec2(v0.x - U(12), at.y + rh), true);
+		Text(dl, g_fonts.semi, fs, ImVec2(lx, ty), C(r.enabled ? Mix(Style::kText, ImVec4(1.0f, 0.93f, 0.75f, 1.0f), h) : Style::kDisabled, a), r.label);
+		if (has_note) Text(dl, g_fonts.text, Px(14), ImVec2(lx, ty + ts.y + U(1)), C(Mix(Style::kRed, Style::kAmber, 0.35f), 0.9f * a), r.note);
+		else if (r.restart) Text(dl, g_fonts.text, Px(14), ImVec2(lx, ty + ts.y + U(1)), C(Style::kSteel, 0.9f * a), T("Se aplica al reiniciar el juego"));
+		dl->PopClipRect();
+	}
+	// the value box
+	Style::ChamferFill(dl, v0, v1, U(7), C(Mix(ImVec4(0.055f, 0.057f, 0.065f, 0.90f), ImVec4(0.13f, 0.115f, 0.08f, 0.95f), h), al));
+	Style::ChamferStroke(dl, v0, v1, U(7), C(Mix(Style::kSteelDark, Style::kAmber, h), al), std::max(1.0f, U(1.3f)));
+	if (r.action) {
+		dl->PushClipRect(v0, ImVec2(v1.x - U(30), v1.y), true);
+		const float  fs = Px(16);
+		const ImVec2 ts = TextSize(g_fonts.text, fs, r.value.c_str());
+		Text(dl, g_fonts.text, fs, ImVec2(std::min(v0.x + U(14), v1.x - U(34) - ts.x), (v0.y + v1.y - ts.y) * 0.5f), C(Style::kTextDim, al), r.value.c_str());
+		dl->PopClipRect();
+		const float cx = v1.x - U(16), cy = (v0.y + v1.y) * 0.5f;
+		dl->PathLineTo(ImVec2(cx - U(4), cy - U(7)));
+		dl->PathLineTo(ImVec2(cx + U(3), cy));
+		dl->PathLineTo(ImVec2(cx - U(4), cy + U(7)));
+		dl->PathStroke(C(Mix(Style::kTextDim, Style::kAmber, h), al), 0, std::max(1.5f, U(2.2f)));
+	} else if (!r.items.empty()) {
+		const int cur = IndexOf(r);
+		RowAnim&  ra  = g_row_anim[id];
+		if (ra.last != cur) {
+			if (ra.last >= 0) {
+				ra.dir = cur > ra.last ? 1 : -1;
+				ra.t   = g_time;
+			}
+			ra.last = cur;
+		}
+		const float  vk    = EaseOut((g_time - ra.t) / 0.18f);
+		const float  shift = (1.0f - vk) * U(18) * static_cast<float>(ra.dir);
+		std::string  text  = IsBool(r) ? std::string(T(cur == 1 ? "Sí" : "No")) : r.items[cur].label;
+		const ImVec4 base  = r.brand ? BrandColor(text, Mix(Style::kText, Style::kAmber, h)) : (IsBool(r) && cur == 1 ? Style::kAmber : Mix(Style::kText, Style::kAmber, h));
+		const float  fs    = Px(18);
+		dl->PushClipRect(ImVec2(v0.x + U(30), v0.y), ImVec2(v1.x - U(30), v1.y), true);
+		const ImVec2 ts = TextSize(g_fonts.semi, fs, text.c_str());
+		Text(dl, g_fonts.semi, fs, ImVec2((v0.x + v1.x - ts.x) * 0.5f + shift, (v0.y + v1.y - ts.y) * 0.5f), C(base, al * (0.25f + 0.75f * vk)), text.c_str());
+		dl->PopClipRect();
+		// the arrows (they breathe while the row has the focus)
+		const float b  = focused ? (0.5f + 0.5f * std::sin(g_time * 5.0f)) * U(2) : 0.0f;
+		const float cy = (v0.y + v1.y) * 0.5f, s = U(6);
+		const ImU32 ac = C(Mix(Style::kSteel, Style::kAmber, h), al);
+		dl->AddTriangleFilled(ImVec2(v0.x + U(10) - b, cy), ImVec2(v0.x + U(10) + s - b, cy - s), ImVec2(v0.x + U(10) + s - b, cy + s), ac);
+		dl->AddTriangleFilled(ImVec2(v1.x - U(10) + b, cy), ImVec2(v1.x - U(10) - s + b, cy - s), ImVec2(v1.x - U(10) - s + b, cy + s), ac);
+		if (list_row && ListPopup(r, v0, ImVec2(v1.x - v0.x, v1.y - v0.y), a)) changed = true;
+	}
+	ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + rh));
+	ImGui::Dummy(ImVec2(w, 0.0f));
+	ImGui::PopID();
 	return changed;
 }
 
@@ -530,53 +839,8 @@ namespace {
 
 enum class Screen { Main, Options, Loading, Leaving };
 
-// One options row of the launcher: label (+ a dimmed note when it does not apply), the control on the right.
-// Returns true when the value changed.
-bool LauncherRow(Row& r, ImVec2 at, float w, float a, const char** tip) {
-	using namespace Ui;
-	const bool  has_note = !r.enabled && r.note[0] != '\0';
-	const float rh       = U(has_note ? 70 : 60);
-	ImGui::PushID(r.label);
-	ImDrawList* dl    = ImGui::GetWindowDrawList();
-	const bool  hover = ImGui::IsMouseHoveringRect(at, ImVec2(at.x + w, at.y + rh));
-	// the control first (its focus lights the row)
-	const ImVec2 cs {std::min(U(340), w * 0.48f), U(42)};
-	const ImVec2 cp {at.x + w - cs.x - U(10), at.y + (rh - cs.y) * 0.5f};
-	bool         changed = false;
-	// background highlight (drawn under the control: split channels)
-	dl->ChannelsSplit(2);
-	dl->ChannelsSetCurrent(1);
-	if (IsBool(r)) changed = Toggle(r, cp, ImVec2(cs.x, U(36)), a);
-	else changed = Dropdown(r, cp, cs, a);
-	const bool focus = g_last_focus;
-	dl->ChannelsSetCurrent(0);
-	const float h = Anim(ImGui::GetID("##row"), hover || focus ? 1.0f : 0.0f, 12.0f);
-	if (h > 0.01f) {
-		dl->AddRectFilledMultiColor(at, ImVec2(at.x + w, at.y + rh), C(Style::kAmber, 0.10f * h * a), C(Style::kAmber, 0.0f), C(Style::kAmber, 0.0f),
-		                            C(Style::kAmber, 0.10f * h * a));
-		dl->AddRectFilled(at, ImVec2(at.x + U(3), at.y + rh), C(Style::kRed, h * a));
-		// small claw marks next to the label
-		Style::ClawSlash(dl, ImVec2(at.x + U(12), at.y + U(10)), ImVec2(0.35f, 1.0f), rh - U(20), U(4), U(1.2f), h, C(Style::kAmber, 0.5f * a));
-	}
-	dl->AddLine(ImVec2(at.x, at.y + rh), ImVec2(at.x + w, at.y + rh), C(Style::kSteelDark, 0.45f * a), 1.0f);
-	dl->ChannelsMerge();
-	const float  fs = Px(20);
-	const ImVec2 ts = TextSize(g_fonts.semi, fs, r.label);
-	const float  ty = has_note ? at.y + rh * 0.5f - ts.y + U(2) : at.y + (rh - ts.y) * 0.5f;
-	const float  lx = at.x + U(30) + h * U(4);
-	dl->PushClipRect(at, ImVec2(cp.x - U(10), at.y + rh), true);
-	Text(dl, g_fonts.semi, fs, ImVec2(lx, ty), C(r.enabled ? Mix(Style::kText, ImVec4(1.0f, 0.93f, 0.75f, 1.0f), h) : Style::kDisabled, a), r.label);
-	if (has_note) Text(dl, g_fonts.text, Px(15), ImVec2(lx, ty + ts.y + U(2)), C(Mix(Style::kRed, Style::kAmber, 0.35f), 0.85f * a), r.note);
-	dl->PopClipRect();
-	if ((hover || focus) && r.tip[0] != '\0') *tip = r.tip;
-	ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + rh));
-	ImGui::Dummy(ImVec2(w, 0.0f));
-	ImGui::PopID();
-	return changed;
-}
-
-// A small steel button (Elegir carpeta..., VOLVER).
-bool SmallButton(const char* label, ImVec2 at, ImVec2 size, float a) {
+// A small steel button (Elegir carpeta..., VOLVER, the modals' buttons). Text after "##" is only the id.
+bool SmallButton(const char* label, ImVec2 at, ImVec2 size, float a, bool primary = false) {
 	using namespace Ui;
 	ImGui::SetCursorScreenPos(at);
 	const bool  clicked = ImGui::InvisibleButton(label, size);
@@ -584,15 +848,102 @@ bool SmallButton(const char* label, ImVec2 at, ImVec2 size, float a) {
 	const float h       = Anim(ImGui::GetItemID(), hot ? 1.0f : 0.0f);
 	ImDrawList* dl      = ImGui::GetWindowDrawList();
 	const ImVec2 p0 {at.x - h * U(4), at.y}, p1 {at.x + size.x + h * U(4), at.y + size.y};
-	Style::ChamferFill(dl, p0, p1, U(8), C(Mix(ImVec4(0.08f, 0.08f, 0.09f, 0.95f), Style::kAmber, h), a));
-	Style::ChamferStroke(dl, p0, p1, U(8), C(Mix(Style::kSteel, Style::kAmber, h), a), std::max(1.0f, U(1.5f)));
+	const ImVec4 fill = primary ? Mix(Style::kAmberDim, Style::kAmber, h) : Mix(ImVec4(0.08f, 0.08f, 0.09f, 0.95f), Style::kAmber, h);
+	Style::ChamferFill(dl, p0, p1, U(8), C(fill, a));
+	Style::ChamferStroke(dl, p0, p1, U(8), C(Mix(primary ? Style::kAmber : Style::kSteel, Style::kAmber, h), a), std::max(1.0f, U(1.5f)));
+	dl->AddRectFilled(ImVec2(p0.x, p0.y + U(8)), ImVec2(p0.x + U(3) + h * U(2), p1.y), C(Style::kRed, a));
 	const float  fs = Px(19);
-	const char*  t  = label;
 	const char*  hh = std::strstr(label, "##");
-	std::string  shown(t, hh != nullptr ? static_cast<size_t>(hh - t) : std::strlen(t));
+	std::string  shown(label, hh != nullptr ? static_cast<size_t>(hh - label) : std::strlen(label));
 	const ImVec2 ts = TextSize(g_fonts.title, fs, shown.c_str());
-	Text(dl, g_fonts.title, fs, ImVec2((p0.x + p1.x - ts.x) * 0.5f, (p0.y + p1.y - ts.y) * 0.5f), C(Mix(Style::kText, Style::kBlack, h), a), shown.c_str());
+	Text(dl, g_fonts.title, fs, ImVec2((p0.x + p1.x - ts.x) * 0.5f, (p0.y + p1.y - ts.y) * 0.5f), C(primary ? Style::kBlack : Mix(Style::kText, Style::kBlack, h), a),
+	     shown.c_str());
 	return clicked;
+}
+
+// ---- Modals: warnings and confirmations (BeginPopupModal). Keyboard / pad: the focus starts on Cancelar (on Aceptar
+// when there is only one button); Esc / Circle / B cancel. ----
+struct Modal {
+	bool                  want = false;
+	std::string           title, text, ok, cancel;
+	std::function<void()> on_ok;
+	float                 t = 0.0f;
+};
+Modal g_modal;
+
+void Ask(const std::string& title, const std::string& text, const std::string& ok, const std::string& cancel, std::function<void()> on_ok) {
+	g_modal.want   = true;
+	g_modal.title  = title;
+	g_modal.text   = text;
+	g_modal.ok     = ok;
+	g_modal.cancel = cancel;
+	g_modal.on_ok  = std::move(on_ok);
+}
+
+void DrawModal(ImVec2 display) {
+	using namespace Ui;
+	if (g_modal.want && !ImGui::IsPopupOpen("##modal")) {
+		ImGui::OpenPopup("##modal");
+		g_modal.want = false;
+		g_modal.t    = g_time;
+	}
+	if (!ImGui::IsPopupOpen("##modal")) return;
+	const float k    = EaseOutQuint((g_time - g_modal.t) / 0.28f);
+	const float mw   = std::min(display.x * 0.86f, U(760));
+	const float wrap = mw - U(64);
+	const float tfs = Px(30), bfs = Px(18);
+	const float th   = F(g_fonts.title)->CalcTextSizeA(tfs, FLT_MAX, wrap, g_modal.title.c_str()).y;
+	const float bh   = F(g_fonts.text)->CalcTextSizeA(bfs, FLT_MAX, wrap, g_modal.text.c_str()).y;
+	const float mh   = U(30) + th + U(16) + bh + U(28) + U(46) + U(28);
+	ImGui::SetNextWindowPos(ImVec2((display.x - mw) * 0.5f, (display.y - mh) * 0.5f + (1.0f - k) * U(30)));
+	ImGui::SetNextWindowSize(ImVec2(mw, mh));
+	ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0, 0, 0, 0));
+	ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0, 0, 0, 0.62f * k));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+	ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
+	int answer = 0;
+	if (ImGui::BeginPopupModal("##modal", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
+		const float  pa = g_alpha;
+		g_alpha         = k;
+		ImDrawList*  dl = ImGui::GetWindowDrawList();
+		const ImVec2 p0 = ImGui::GetWindowPos(), p1 {p0.x + mw, p0.y + mh};
+		Style::SteelPanel(dl, p0, p1, k, g_unit);
+		dl->AddRectFilled(ImVec2(p0.x + U(12), p0.y), ImVec2(p1.x - U(12), p0.y + U(3)), C(Style::kRed));
+		Style::ClawSlash(dl, ImVec2(p1.x - U(70), p0.y + U(14)), ImVec2(0.4f, 1.0f), U(46), U(8), U(2.0f), EaseOut((g_time - g_modal.t - 0.1f) / 0.4f),
+		                 C(Style::kAmber, 0.6f));
+		Text(dl, g_fonts.title, tfs, ImVec2(p0.x + U(32), p0.y + U(26)), C(Style::kAmber), g_modal.title.c_str(), wrap);
+		Text(dl, g_fonts.text, bfs, ImVec2(p0.x + U(32), p0.y + U(26) + th + U(16)), C(Style::kText), g_modal.text.c_str(), wrap);
+		const ImVec2 bs {U(250), U(46)};
+		const float  by = p1.y - U(28) - bs.y;
+		const bool   two = !g_modal.cancel.empty();
+		const float  ox  = two ? p1.x - U(32) - bs.x * 2.0f - U(16) : p1.x - U(32) - bs.x;
+		if (SmallButton((g_modal.ok + "##m_ok").c_str(), ImVec2(ox, by), bs, k, true)) answer = 1;
+		if (!two && ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+		if (two) {
+			if (SmallButton((g_modal.cancel + "##m_cancel").c_str(), ImVec2(ox + bs.x + U(16), by), bs, k)) answer = -1;
+			if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+		}
+		if (!ImGui::IsWindowAppearing() && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))) answer = -1;
+		if (answer != 0) ImGui::CloseCurrentPopup();
+		g_alpha = pa;
+		ImGui::EndPopup();
+	}
+	ImGui::PopStyleVar(2);
+	ImGui::PopStyleColor(2);
+	if (answer == 1 && g_modal.on_ok) {
+		auto f        = std::move(g_modal.on_ok);
+		g_modal.on_ok = {};
+		f();
+	} else if (answer != 0) {
+		g_modal.on_ok = {};
+	}
+}
+
+// "frase|detalle" (wv-settings' errors): the phrase translated, the detail as is.
+std::string ErrText(const std::string& e) {
+	const auto bar = e.find('|');
+	if (bar == std::string::npos) return T(e.c_str());
+	return std::string(T(e.substr(0, bar).c_str())) + ":\n" + e.substr(bar + 1);
 }
 
 } // namespace
@@ -636,7 +987,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 	ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
 	ImGui_ImplSDLRenderer3_Init(renderer);
 
-	// The optional background image the player puts next to the exe.
+	// The background image the player puts next to the exe (fondo-wolverine.jpg, with its own title on the left).
 	SDL_Texture* bg = nullptr;
 	int          bg_w = 0, bg_h = 0;
 	{
@@ -655,11 +1006,14 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 	bool        play = false, running = true, fullscreen = false;
 	Screen      screen = Screen::Main, next = Screen::Main;
 	float       enter_t = 0.0f, leave_t = -1.0f, load_t = 0.0f, exit_t = -1.0f;
-	int         section = 0;
+	int         section = 0, section_dir = 1;
 	float       section_t = 0.0f;
+	bool        focus_first = false;
 	bool        popup_prev = false;
-	std::string notice;
-	float       notice_t = 0.0f;
+	std::string help_title, help_text;
+	float       help_t = -10.0f;
+	std::string flash;
+	float       flash_t = -10.0f;
 	const Uint64 t0      = SDL_GetPerformanceCounter();
 	Uint64       last    = t0;
 	const double freq    = static_cast<double>(SDL_GetPerformanceFrequency());
@@ -668,18 +1022,61 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		next    = to;
 		leave_t = Ui::g_time;
 	};
-	auto try_play = [&] {
-		if (!rt.is_game(s.game) && rt.pick_folder) {
-			const std::string f = rt.pick_folder();
-			if (!f.empty()) s.game = f;
-		}
-		if (rt.is_game(s.game)) {
-			SaveSettings(rt.ini_path, s);
-			go(Screen::Loading);
+	// Every change is saved at once (no Aplicar button).
+	auto save = [&] {
+		if (SaveSettings(rt.ini_path, s)) {
+			flash   = T("Guardado en settings.ini");
+			flash_t = Ui::g_time;
 		} else {
-			notice   = T("Elige la carpeta del juego (la que tiene eboot.bin).");
-			notice_t = Ui::g_time;
+			LogAjuste("settings.ini: NO se pudo guardar en " + rt.ini_path);
+			Ask(T("No se pudo guardar"), std::string(T("No se pudo escribir settings.ini (¿carpeta de solo lectura?):")) + "\n" + rt.ini_path, T("Aceptar"), "", {});
 		}
+	};
+	auto choose_folder = [&] {
+		if (!rt.pick_folder) return;
+		const std::string f = rt.pick_folder();
+		if (f.empty()) return;
+		if (!rt.is_game(f)) {
+			LogAjuste("Ajustes > Carpeta del juego: rechazada (sin eboot.bin): " + f);
+			Ask(T("Carpeta no válida"), std::string(T("Esa carpeta no tiene eboot.bin. Elige la carpeta del juego.")) + "\n" + f, T("Aceptar"), "", {});
+			return;
+		}
+		LogAjuste("Ajustes > Carpeta del juego: " + (s.game.empty() ? std::string("(ninguna)") : s.game) + " -> " + f);
+		s.game = f;
+		save();
+	};
+	LauncherActions la;
+	la.pick_folder = [&] {
+		Ask(T("Cambiar la carpeta del juego"),
+		    std::string(T("¿Elegir otra carpeta del juego? La actual:")) + "\n" + (s.game.empty() ? std::string(T("(sin elegir)")) : s.game),
+		    T("Elegir carpeta..."), T("Cancelar"), [&] { choose_folder(); });
+	};
+	la.reset = [&] {
+		Ask(T("Restablecer ajustes"), T("Todos los ajustes vuelven a los de serie, salvo la carpeta del juego y el idioma del menú."), T("Restablecer"),
+		    T("Cancelar"), [&] {
+			    Settings d;
+			    d.game          = s.game;
+			    d.menu_language = s.menu_language;
+			    LogAjuste("Ajustes > Restablecer ajustes: modo " + ModeOf(s) + " -> " + ModeOf(d) + ", todo a los valores de serie");
+			    s = d;
+			    save();
+		    });
+	};
+	auto try_play = [&] {
+		if (!rt.is_game(s.game)) {
+			Ask(T("Falta la carpeta del juego"), T("Elige la carpeta del juego (la que tiene eboot.bin)."), T("Elegir carpeta..."), T("Cancelar"),
+			    [&] { choose_folder(); });
+			return;
+		}
+		save();
+		std::string err;
+		if (!ApplyGameCommandLine(s, &err)) {
+			LogAjuste("commandline.txt: NO se pudo escribir: " + err);
+			Ask(T("No se pudo escribir commandline.txt"), std::string(T("Los ajustes de Imagen no se aplicarán en esta partida.")) + "\n" + ErrText(err),
+			    T("Jugar igualmente"), T("Cancelar"), [&] { go(Screen::Loading); });
+			return;
+		}
+		go(Screen::Loading);
 	};
 
 	while (running) {
@@ -690,6 +1087,13 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT) != 0))) {
 				fullscreen = !fullscreen;
 				SDL_SetWindowFullscreen(window, fullscreen);
+			}
+			// the last device used: its button glyphs in the hints
+			if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) Ui::g_device = Ui::Device::Keyboard;
+			if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && std::abs(e.gaxis.value) > 16000)) {
+				const SDL_JoystickID which = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ? e.gbutton.which : e.gaxis.which;
+				const SDL_GamepadType type = SDL_GetGamepadTypeForID(which);
+				Ui::g_device = type == SDL_GAMEPAD_TYPE_PS3 || type == SDL_GAMEPAD_TYPE_PS4 || type == SDL_GAMEPAD_TYPE_PS5 ? Ui::Device::PlayStation : Ui::Device::Xbox;
 			}
 		}
 		if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
@@ -712,63 +1116,63 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		using Ui::Px;
 		using Ui::C;
 
-		// ---- screen transitions: the old one fades and slides out (0.18 s), the new one in (0.32 s)
-		float screen_a = EaseOut((Ui::g_time - enter_t) / 0.32f);
+		// ---- screen transitions: the old one leaves (EaseIn, 0.18 s), the new one enters (EaseOutQuint, 0.36 s)
+		float screen_a = Ui::EaseOutQuint((Ui::g_time - enter_t) / 0.36f);
 		if (leave_t >= 0.0f) {
 			const float k = (Ui::g_time - leave_t) / 0.18f;
-			screen_a      = 1.0f - Style::EaseOut(k);
+			screen_a      = 1.0f - Ui::EaseIn(k);
 			if (k >= 1.0f) {
 				screen  = next;
 				enter_t = Ui::g_time;
 				leave_t = -1.0f;
 				if (screen == Screen::Loading) load_t = Ui::g_time;
-				if (screen == Screen::Options) section_t = Ui::g_time;
+				if (screen == Screen::Options) {
+					section_t   = Ui::g_time;
+					focus_first = true;
+				}
 				screen_a = 0.0f;
 				ImGui::SetWindowFocus(nullptr);
 			}
 		}
 		const float slide = (1.0f - screen_a) * U(46);
 
-		// ---- background
+		// ---- background: the image whole in height (its title on the left stays in view), darkened only on the right
 		ImDrawList* bgdl = ImGui::GetBackgroundDrawList();
 		if (bg != nullptr) {
-			// Cover: the image fills the window, cropped to keep its shape; a very slow push-in (Ken Burns) keeps it alive.
 			const float sx = size.x / static_cast<float>(bg_w), sy = size.y / static_cast<float>(bg_h);
 			const float k  = std::max(sx, sy) * (1.02f + 0.015f * std::sin(Ui::g_time * 0.08f));
 			const float w = bg_w * k, h = bg_h * k;
 			bgdl->AddImage(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<intptr_t>(bg))), ImVec2((size.x - w) * 0.5f, (size.y - h) * 0.5f),
 			               ImVec2((size.x + w) * 0.5f, (size.y + h) * 0.5f));
-			// The image (fondo-wolverine.jpg) brings its own title on the left: darken only the right, where the menu goes.
-			const float dark = screen == Screen::Options ? 0.82f : 0.70f;
-			bgdl->AddRectFilledMultiColor(ImVec2(size.x * 0.40f, 0), size, Style::Col(Style::kBlack, 0.0f), Style::Col(Style::kBlack, dark),
+			const float dark = Ui::Anim("##bgdark", screen == Screen::Options ? 0.86f : 0.70f, 6.0f);
+			bgdl->AddRectFilledMultiColor(ImVec2(size.x * 0.42f, 0), size, Style::Col(Style::kBlack, 0.0f), Style::Col(Style::kBlack, dark),
 			                              Style::Col(Style::kBlack, dark), Style::Col(Style::kBlack, 0.0f));
-			bgdl->AddRectFilledMultiColor(ImVec2(0, size.y * 0.75f), size, Style::Col(Style::kBlack, 0.0f), Style::Col(Style::kBlack, 0.0f),
-			                              Style::Col(Style::kBlack, 0.6f), Style::Col(Style::kBlack, 0.6f));
+			bgdl->AddRectFilledMultiColor(ImVec2(0, size.y * 0.78f), size, Style::Col(Style::kBlack, 0.0f), Style::Col(Style::kBlack, 0.0f),
+			                              Style::Col(Style::kBlack, 0.55f), Style::Col(Style::kBlack, 0.55f));
 		} else {
 			Style::DrawBackgroundAnimated(bgdl, ImVec2(0, 0), size, Ui::g_time);
 		}
 		const float load_k = screen == Screen::Loading ? Style::Clamp01((Ui::g_time - load_t) / 1.2f) : 0.0f;
-		Style::Sparks(bgdl, ImVec2(size.x * (bg != nullptr ? 0.45f : 0.0f), 0), size, 1.0f, Ui::g_time, Ui::g_unit,
-		              screen == Screen::Loading ? 60 : 30, 55);
+		Style::Sparks(bgdl, ImVec2(size.x * (bg != nullptr ? 0.48f : 0.0f), 0), size, 1.0f, Ui::g_time, Ui::g_unit, screen == Screen::Loading ? 60 : 30, 55);
 
-		// ---- title (only without a background image: fondo-wolverine.jpg already has it)
-		const float margin = size.x * 0.045f;
+		// ---- title (only without the image: fondo-wolverine.jpg already has it)
+		const float margin = size.x * 0.035f;
 		if (bg == nullptr) {
 			const float  fs = Px(78);
 			const float  ty = size.y * 0.10f;
-			const float  ta = Style::EaseOut(Ui::g_time / 0.9f);
+			const float  ta = EaseOut(Ui::g_time / 0.9f);
 			Ui::ShadowText(bgdl, Ui::g_fonts.title, fs, ImVec2(margin - (1.0f - ta) * U(30), ty), Style::kAmber, ta, Style::kTitle);
 			const ImVec2 ts = Ui::TextSize(Ui::g_fonts.title, fs, Style::kTitle);
-			const float  ul = Style::EaseOut((Ui::g_time - 0.3f) / 0.7f);
+			const float  ul = EaseOut((Ui::g_time - 0.3f) / 0.7f);
 			bgdl->AddRectFilled(ImVec2(margin, ty + ts.y + U(6)), ImVec2(margin + ts.x * 0.55f * ul, ty + ts.y + U(10)), Style::Col(Style::kRed));
 			Style::ClawSlash(bgdl, ImVec2(margin + ts.x * 0.80f, ty - U(10)), ImVec2(0.42f, 1.0f), ts.y * 1.5f, U(16), U(3.5f),
-			                 Style::EaseOut((Ui::g_time - 0.6f) / 0.5f), Style::Col(Style::kRed, 0.85f));
+			                 EaseOut((Ui::g_time - 0.6f) / 0.5f), Style::Col(Style::kRed, 0.85f));
 			Ui::Text(bgdl, Ui::g_fonts.title, Px(30), ImVec2(margin, ty + ts.y + U(18)), Style::Col(Style::kSteel, ul), Style::kSubtitle);
 		}
 
 		const ImGuiWindowFlags panel = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
 		                               ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoBringToFrontOnFocus;
-		const bool popup_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+		const bool popup_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) || g_modal.want;
 		const bool back = !popup_open && !popup_prev &&
 		                  (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false));
 
@@ -782,25 +1186,29 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			ImGui::SetNextWindowPos(ImVec2(0, 0));
 			ImGui::SetNextWindowSize(size);
 			ImGui::Begin("##main", nullptr, panel);
-			float hot_y = -1.0f;
-			const float st = Ui::g_time - enter_t;
+			float       hot_y = -1.0f;
+			const float st    = Ui::g_time - enter_t;
 			if (Ui::MenuButton(T("JUGAR"), ImVec2(col_x, col_y), ImVec2(col_w, btn_h * 1.15f), true, (st - 0.00f) / 0.45f, &hot_y)) try_play();
 			if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
 			if (Ui::MenuButton(T("OPCIONES"), ImVec2(col_x, col_y + btn_h * 1.15f + gap), ImVec2(col_w, btn_h), false, (st - 0.07f) / 0.45f, &hot_y))
 				go(Screen::Options);
 			if (Ui::MenuButton(T("SALIR"), ImVec2(col_x, col_y + btn_h * 2.15f + gap * 2.0f), ImVec2(col_w, btn_h), false, (st - 0.14f) / 0.45f, &hot_y))
 				go(Screen::Leaving);
-			// the selector: an amber notch left of the column that slides to the hot button
 			ImDrawList* dl = ImGui::GetWindowDrawList();
 			const float sy = Ui::Anim("##selector", hot_y >= 0.0f ? hot_y : col_y + btn_h * 0.575f, 16.0f);
 			const float sa = Ui::Anim("##selector_a", hot_y >= 0.0f ? 1.0f : 0.0f, 10.0f) * screen_a;
 			const float sx = col_x - U(34);
 			dl->AddTriangleFilled(ImVec2(sx, sy - U(10)), ImVec2(sx + U(12), sy), ImVec2(sx, sy + U(10)), Style::Col(Style::kAmber, sa));
 			dl->AddTriangleFilled(ImVec2(sx - U(10), sy - U(10)), ImVec2(sx + U(2), sy), ImVec2(sx - U(10), sy + U(10)), Style::Col(Style::kRed, sa * 0.8f));
-			// the notice (game folder missing), fading after 6 s
-			if (!notice.empty()) {
-				const float na = screen_a * (1.0f - Style::Clamp01((Ui::g_time - notice_t - 6.0f) / 0.6f));
-				Ui::Text(dl, Ui::g_fonts.semi, Px(17), ImVec2(col_x, col_y + btn_h * 3.15f + gap * 3.0f), C(Style::kRed, na), notice.c_str(), col_w);
+			// the mode and the hints under the buttons
+			{
+				const float hy = col_y + btn_h * 3.15f + gap * 3.0f;
+				const std::string mode = std::string(T("Modo gráfico")) + ": " +
+				                         (FindGraphicsMode(ModeOf(s)) != nullptr ? T(FindGraphicsMode(ModeOf(s))->label) : T("Personalizado"));
+				Ui::Text(dl, Ui::g_fonts.semi, Px(17), ImVec2(col_x, hy), C(Style::kAmber, 0.9f), mode.c_str());
+				float x = col_x;
+				x       = Ui::Hint(dl, {Ui::Btn::Accept}, T("Elegir"), ImVec2(x, hy + U(34)), screen_a);
+				Ui::Hint(dl, {Ui::Btn::Back}, T("Salir"), ImVec2(x, hy + U(34)), screen_a);
 			}
 			// the PC and the game folder, bottom right, in a small steel tag
 			{
@@ -823,131 +1231,151 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			ImGui::End();
 			if (back) go(Screen::Leaving);
 		} else if (screen == Screen::Options) {
-			// The options panel: on the right with the image (its dark side), wider without it.
-			const float  px0 = bg != nullptr ? size.x * 0.40f : size.x * 0.30f;
-			const ImVec2 p0 {px0 + slide, size.y * 0.07f}, p1 {size.x - margin + slide, size.y * 0.93f};
+			// The panel on the right (the image's title and character on the left stay in view): sections on its left,
+			// rows on its right, the help box at the bottom.
+			const float  pw = std::min(size.x * 0.56f, U(1120));
+			const ImVec2 p0 {size.x - margin - pw + slide, size.y * 0.05f}, p1 {size.x - margin + slide, size.y * 0.95f};
 			ImGui::SetNextWindowPos(p0);
 			ImGui::SetNextWindowSize(ImVec2(p1.x - p0.x, p1.y - p0.y));
 			ImGui::Begin("##options", nullptr, panel);
 			ImDrawList* dl = ImGui::GetWindowDrawList();
 			Style::SteelPanel(dl, p0, p1, screen_a, Ui::g_unit);
 			// header
-			const float  hfs = Px(38);
-			Ui::ShadowText(dl, Ui::g_fonts.title, hfs, ImVec2(p0.x + U(32), p0.y + U(24)), Style::kAmber, screen_a, T("OPCIONES"));
+			const float  hfs = Px(36);
+			Ui::ShadowText(dl, Ui::g_fonts.title, hfs, ImVec2(p0.x + U(32), p0.y + U(22)), Style::kAmber, screen_a, T("OPCIONES"));
 			const ImVec2 hts = Ui::TextSize(Ui::g_fonts.title, hfs, T("OPCIONES"));
-			const float  ul  = Style::EaseOut((Ui::g_time - enter_t - 0.1f) / 0.5f);
-			dl->AddRectFilled(ImVec2(p0.x + U(32), p0.y + U(28) + hts.y), ImVec2(p0.x + U(32) + hts.x * ul, p0.y + U(31) + hts.y), C(Style::kRed));
-			Style::ClawSlash(dl, ImVec2(p0.x + U(46) + hts.x, p0.y + U(18)), ImVec2(0.4f, 1.0f), hts.y * 1.2f, U(9), U(2.2f),
-			                 Style::EaseOut((Ui::g_time - enter_t - 0.3f) / 0.4f), C(Style::kAmber, 0.7f));
-			// sections (left) and rows (right)
-			std::vector<Tab> tabs = BuildTabs(s, rt.pc);
-			const int        nsec = static_cast<int>(tabs.size()) + 1; // + Juego
-			const float      top  = p0.y + U(54) + hts.y;
-			const float      bot  = p1.y - U(74);
-			const float      sw   = std::clamp((p1.x - p0.x) * 0.27f, U(190), U(300));
-			const float      sh   = U(50);
-			float            sel_y = top;
+			const float  ul  = EaseOut((Ui::g_time - enter_t - 0.1f) / 0.5f);
+			dl->AddRectFilled(ImVec2(p0.x + U(32), p0.y + U(26) + hts.y), ImVec2(p0.x + U(32) + hts.x * ul, p0.y + U(29) + hts.y), C(Style::kRed));
+			Style::ClawSlash(dl, ImVec2(p0.x + U(46) + hts.x, p0.y + U(16)), ImVec2(0.4f, 1.0f), hts.y * 1.2f, U(9), U(2.2f),
+			                 EaseOut((Ui::g_time - enter_t - 0.3f) / 0.4f), C(Style::kAmber, 0.7f));
+			{ // "Guardado en settings.ini", fading after 2 s
+				const float age = Ui::g_time - flash_t;
+				const float fa  = Ui::Ease(age / 0.15f) * (1.0f - Ui::Ease((age - 2.0f) / 0.5f)) * screen_a;
+				if (fa > 0.0f && !flash.empty()) {
+					const ImVec2 fs = Ui::TextSize(Ui::g_fonts.semi, Px(16), flash.c_str());
+					Ui::Text(dl, Ui::g_fonts.semi, Px(16), ImVec2(p1.x - U(32) - fs.x, p0.y + U(34)), C(Style::kAmber, fa), flash.c_str());
+				}
+			}
+			la.folder_text = s.game.empty() ? std::string(T("(sin elegir)")) : s.game;
+			std::vector<Tab> tabs = BuildTabs(s, rt.pc, false, &la);
+			const int        nsec = static_cast<int>(tabs.size());
+			section               = std::clamp(section, 0, nsec - 1);
+			const float top  = p0.y + U(50) + hts.y;
+			const float help_h = U(104);
+			const float foot = p1.y - U(62);
+			const float bot  = foot - help_h - U(14);
+			const float sw   = std::clamp((p1.x - p0.x) * 0.25f, U(200), U(270));
+			const float sh   = U(52);
+			auto change_section = [&](int to, bool by_keys) {
+				if (to == section) return;
+				section_dir = to > section ? 1 : -1;
+				section     = to;
+				section_t   = Ui::g_time;
+				focus_first = by_keys;
+			};
+			// sections (left): the mouse clicks them, LB / RB, L1 / R1, Q / E, PageUp / PageDown switch them
+			float sel_y = top;
+			ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
 			for (int i = 0; i < nsec; i++) {
-				const char* name = i < nsec - 1 ? tabs[i].name : T("Juego");
+				const char* name = tabs[i].name;
 				const float y    = top + sh * static_cast<float>(i);
 				ImGui::PushID(i);
 				ImGui::SetCursorScreenPos(ImVec2(p0.x + U(18), y));
-				if (ImGui::InvisibleButton("##sec", ImVec2(sw - U(18), sh)) && section != i) {
-					section   = i;
-					section_t = Ui::g_time;
-				}
-				if (i == section && ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
-				const bool  hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+				if (ImGui::InvisibleButton("##sec", ImVec2(sw - U(18), sh))) change_section(i, false);
+				const bool  hot = ImGui::IsItemHovered();
 				const float h   = Ui::Anim(ImGui::GetItemID(), hot ? 1.0f : 0.0f);
 				ImGui::PopID();
 				if (i == section) sel_y = y;
-				const float ea = Style::EaseOut((Ui::g_time - enter_t - 0.04f * i) / 0.3f);
+				const float  ea = Ui::EaseOutQuint((Ui::g_time - enter_t - 0.04f * i) / 0.36f);
 				const ImVec4 tc = i == section ? Style::kAmber : Mix(Style::kTextDim, Style::kText, h);
-				const float  fs = Px(20);
-				const ImVec2 ts = Ui::TextSize(Ui::g_fonts.semi, fs, name);
+				const float  fs = Px(19);
+				const float  ix = p0.x + U(46) + h * U(5) - (1.0f - ea) * U(20);
+				Ui::SectionIcon(dl, i, ImVec2(ix, y + sh * 0.5f), U(20), C(tc, ea));
 				dl->PushClipRect(ImVec2(p0.x, y), ImVec2(p0.x + sw, y + sh), true);
-				Ui::Text(dl, Ui::g_fonts.semi, fs, ImVec2(p0.x + U(40) + h * U(6) - (1.0f - ea) * U(20), y + (sh - ts.y) * 0.5f), C(tc, ea), name);
+				const ImVec2 ts = Ui::TextSize(Ui::g_fonts.semi, fs, name);
+				Ui::Text(dl, Ui::g_fonts.semi, fs, ImVec2(ix + U(24), y + (sh - ts.y) * 0.5f), C(tc, ea), name);
 				dl->PopClipRect();
 			}
-			// the sliding section marker
-			{
+			ImGui::PopItemFlag();
+			{ // the section marker slides (EaseOut through Anim)
 				const float y = Ui::Anim("##secmark", sel_y, 18.0f);
 				dl->AddRectFilledMultiColor(ImVec2(p0.x + U(18), y + U(4)), ImVec2(p0.x + sw, y + sh - U(4)), C(Style::kAmber, 0.20f), C(Style::kAmber, 0.0f),
 				                            C(Style::kAmber, 0.0f), C(Style::kAmber, 0.20f));
 				dl->AddRectFilled(ImVec2(p0.x + U(18), y + U(8)), ImVec2(p0.x + U(23), y + sh - U(8)), C(Style::kRed));
 			}
 			dl->AddLine(ImVec2(p0.x + sw + U(8), top), ImVec2(p0.x + sw + U(8), bot), C(Style::kSteelDark, 0.8f), 1.0f);
-			// section switch with LB / RB, PageUp / PageDown
 			if (!popup_open) {
-				if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_PageUp, false)) {
-					section   = (section + nsec - 1) % nsec;
-					section_t = Ui::g_time;
-				}
-				if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_PageDown, false)) {
-					section   = (section + 1) % nsec;
-					section_t = Ui::g_time;
-				}
+				if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_PageUp, false) || ImGui::IsKeyPressed(ImGuiKey_Q, false))
+					change_section((section + nsec - 1) % nsec, true);
+				if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_PageDown, false) || ImGui::IsKeyPressed(ImGuiKey_E, false))
+					change_section((section + 1) % nsec, true);
 			}
-			// rows: they come in one after another when the section changes
-			const char*  tip = nullptr;
-			const ImVec2 r0 {p0.x + sw + U(28), top};
-			const float  rw = p1.x - U(28) - r0.x;
+			// rows (right): they come in one after another from the side of the new section (EaseOutQuint)
+			const ImVec2 r0 {p0.x + sw + U(24), top};
+			const float  rw = p1.x - U(24) - r0.x;
 			ImGui::SetCursorScreenPos(r0);
-			ImGui::BeginChild("##rows", ImVec2(rw, bot - top), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+			bool        changed = false;
+			const Row*  hot_row = nullptr;
+			ImGui::BeginChild("##rows", ImVec2(rw, bot - top), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
 			{
 				float       y  = ImGui::GetCursorScreenPos().y;
 				const float x  = ImGui::GetCursorScreenPos().x;
 				const float sk = Ui::g_time - section_t;
-				if (section < nsec - 1) {
-					auto& rows = tabs[section].rows;
-					for (int i = 0; i < static_cast<int>(rows.size()); i++) {
-						const float ra = screen_a * Style::EaseOut((sk - 0.05f * i) / 0.28f);
-						const float ox = (1.0f - ra) * U(28);
-						LauncherRow(rows[i], ImVec2(x + ox, y), rw - U(14), ra, &tip);
-						y = ImGui::GetCursorScreenPos().y;
-					}
-				} else {
-					// Juego: the game folder and the launcher skip
-					const float ra = screen_a * Style::EaseOut(sk / 0.28f);
-					ImDrawList* cdl = ImGui::GetWindowDrawList();
-					Ui::Text(cdl, Ui::g_fonts.semi, Px(20), ImVec2(x + U(30), y + U(14)), C(Style::kText, ra), T("Carpeta del juego"));
-					const bool ok = rt.is_game(s.game);
-					Ui::Text(cdl, Ui::g_fonts.text, Px(16), ImVec2(x + U(30), y + U(46)), C(ok ? Style::kTextDim : Style::kRed, ra),
-					         s.game.empty() ? T("(sin elegir)") : s.game.c_str(), rw - U(60));
-					y += U(46) + Px(16) * 2.6f;
-					if (SmallButton(T("Elegir carpeta..."), ImVec2(x + U(30), y), ImVec2(U(240), U(42)), ra) && rt.pick_folder) {
-						const std::string f = rt.pick_folder();
-						if (!f.empty()) s.game = f;
-					}
-					if (ImGui::IsItemHovered() || ImGui::IsItemFocused()) tip = T("Carpeta del juego (la que tiene eboot.bin)");
-					y += U(62);
-					Row skip = BoolRow(T("Ir directo al juego la próxima vez (sin lanzador)"), T("Para volver al lanzador: borra saltar_lanzador en settings.ini."),
-					                   &s.skip_launcher);
-					LauncherRow(skip, ImVec2(x, y), rw - U(14), ra, &tip);
+				const float cw = ImGui::GetContentRegionAvail().x;
+				auto&       rows = tabs[section].rows;
+				bool        want_focus = focus_first && !popup_open;
+				for (int i = 0; i < static_cast<int>(rows.size()); i++) {
+					const float ra = screen_a * Ui::EaseOutQuint((sk - 0.035f * i) / 0.32f);
+					const float ox = (1.0f - ra) * U(36) * static_cast<float>(section_dir);
+					bool        hot = false;
+					const bool  me  = want_focus && rows[i].enabled;
+					if (me) want_focus = false;
+					if (Ui::ValueRow(rows[i], ImVec2(x + ox, y), cw - U(4), ra, me, &hot)) changed = true;
+					if (hot) hot_row = &rows[i];
+					y = ImGui::GetCursorScreenPos().y;
 				}
+				focus_first = false;
 			}
 			ImGui::EndChild();
-			// the description of the hovered / focused row, bottom of the panel
+			if (changed) save();
+			// the help box: the title and the explanation of the row under the mouse / with the focus (eased in)
 			{
-				const float ta = Ui::Anim("##tip_a", tip != nullptr ? 1.0f : 0.0f, 10.0f);
-				static std::string last_tip;
-				if (tip != nullptr) last_tip = tip;
-				dl->AddLine(ImVec2(p0.x + U(24), bot + U(8)), ImVec2(p1.x - U(24), bot + U(8)), C(Style::kSteelDark), 1.0f);
-				if (!last_tip.empty())
-					Ui::Text(dl, Ui::g_fonts.text, Px(16), ImVec2(p0.x + U(32), bot + U(18)), C(Style::kTextDim, ta), last_tip.c_str(), p1.x - p0.x - U(330));
+				if (hot_row != nullptr && (help_title != hot_row->label || help_text != hot_row->tip)) {
+					help_title = hot_row->label;
+					help_text  = hot_row->tip;
+					help_t     = Ui::g_time;
+				}
+				const ImVec2 b0 {p0.x + U(24), bot + U(8)}, b1 {p1.x - U(24), bot + U(8) + help_h};
+				Style::ChamferFill(dl, b0, b1, U(8), C(ImVec4(0.03f, 0.03f, 0.035f, 0.80f)));
+				Style::ChamferStroke(dl, b0, b1, U(8), C(Style::kSteelDark), 1.0f);
+				dl->AddRectFilled(ImVec2(b0.x, b0.y + U(8)), ImVec2(b0.x + U(3), b1.y - U(8)), C(Style::kAmber, 0.8f));
+				const float ha = Ui::EaseOut((Ui::g_time - help_t) / 0.22f);
+				const float oy = (1.0f - ha) * U(8);
+				if (help_title.empty()) {
+					Ui::Text(dl, Ui::g_fonts.text, Px(16), ImVec2(b0.x + U(20), b0.y + U(16)), C(Style::kTextDim), T("Pasa por una fila para ver qué hace."));
+				} else {
+					Ui::Text(dl, Ui::g_fonts.semi, Px(19), ImVec2(b0.x + U(20), b0.y + U(12) + oy), C(Style::kAmber, ha), help_title.c_str());
+					Ui::Text(dl, Ui::g_fonts.text, Px(16), ImVec2(b0.x + U(20), b0.y + U(44) + oy), C(Style::kText, ha), help_text.c_str(), b1.x - b0.x - U(40));
+				}
 			}
-			if (SmallButton(T("GUARDAR Y VOLVER"), ImVec2(p1.x - U(32) - U(270), p1.y - U(58)), ImVec2(U(270), U(42)), screen_a) || back) {
-				SaveSettings(rt.ini_path, s);
-				go(Screen::Main);
+			// the footer: the buttons of the device in use, VOLVER
+			{
+				float x = p0.x + U(28);
+				const float y = foot + U(18);
+				x = Ui::Hint(dl, {Ui::Btn::Change}, T("Cambiar"), ImVec2(x, y), screen_a);
+				x = Ui::Hint(dl, {Ui::Btn::Accept}, T("Lista"), ImVec2(x, y), screen_a);
+				x = Ui::Hint(dl, {Ui::Btn::SecPrev, Ui::Btn::SecNext}, T("Sección"), ImVec2(x, y), screen_a);
+				Ui::Hint(dl, {Ui::Btn::Back}, T("Volver"), ImVec2(x, y), screen_a);
 			}
+			if (SmallButton(T("VOLVER"), ImVec2(p1.x - U(32) - U(220), foot + U(10)), ImVec2(U(220), U(42)), screen_a) || back) go(Screen::Main);
 			ImGui::End();
 		} else if (screen == Screen::Loading || screen == Screen::Leaving) {
 			// JUGAR: the loading bar fills (1.2 s), then the window fades to black and the game starts. SALIR: only the fade.
 			ImDrawList* dl = ImGui::GetForegroundDrawList();
 			if (screen == Screen::Loading) {
-				const float  bw = std::clamp(size.x * 0.30f, U(380), U(620));
-				const float  bx = size.x - margin - bw, by = size.y * 0.80f;
-				const float  fill = Style::EaseInOut(load_k);
+				const float bw = std::clamp(size.x * 0.30f, U(380), U(620));
+				const float bx = size.x - margin - bw, by = size.y * 0.80f;
+				const float fill = Style::EaseInOut(load_k);
 				Ui::ShadowText(dl, Ui::g_fonts.title, Px(28), ImVec2(bx, by - Px(28) - U(16)), Style::kAmber, screen_a, T("CARGANDO"));
 				dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + U(6)), C(Style::kSteelDark, 0.9f));
 				dl->AddRectFilledMultiColor(ImVec2(bx, by), ImVec2(bx + bw * fill, by + U(6)), C(Style::kRed), C(Style::kAmber), C(Style::kAmber), C(Style::kRed));
@@ -958,14 +1386,16 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 				exit_t = Ui::g_time;
 			}
 		}
+		Ui::g_alpha = 1.0f;
+		DrawModal(size);
 		popup_prev = popup_open;
 
 		// fade in at start, fade to black on the way out
 		{
-			float black = 1.0f - Style::EaseOut(Ui::g_time / 0.6f);
+			float black = 1.0f - EaseOut(Ui::g_time / 0.6f);
 			if (exit_t >= 0.0f) {
 				const float k = (Ui::g_time - exit_t) / 0.35f;
-				black         = std::max(black, Style::Clamp01(k));
+				black         = std::max(black, Ui::EaseIn(k));
 				if (k >= 1.0f) {
 					play    = screen == Screen::Loading;
 					running = false;
@@ -985,7 +1415,9 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 	ImGui_ImplSDL3_Shutdown();
 	ImGui::DestroyContext(ctx);
 	Ui::g_anim.clear();
+	Ui::g_row_anim.clear();
 	Ui::g_fonts = {};
+	g_modal     = {};
 	if (bg != nullptr) SDL_DestroyTexture(bg);
 	SDL_DestroyRenderer(renderer);
 	SDL_DestroyWindow(window);
@@ -1039,7 +1471,7 @@ void SetOpen(bool open) {
 
 // Rows of the in-game menu: the shared options + the menu's own actions (last tab "Juego").
 std::vector<Tab> InGameTabs() {
-	std::vector<Tab> tabs = BuildTabs(g_settings, g_rt.pc);
+	std::vector<Tab> tabs = BuildTabs(g_settings, g_rt.pc, true);
 	Tab              game {T("Juego"), {}};
 	if (Libs::Graphics::Fsr3::FrameGen::Active()) {
 		Row fg;
@@ -1059,6 +1491,7 @@ std::vector<Tab> InGameTabs() {
 			g_quit_armed = true;
 			return;
 		}
+		RestoreAtExit(); // commandline.txt as the original before the process goes
 #if defined(_WIN32)
 		TerminateProcess(GetCurrentProcess(), 0);
 #else
@@ -1346,14 +1779,15 @@ void Draw(float width, float height, bool precompile_panel) {
 		const bool  sel = i == g_row;
 		const float ra  = k * EaseOut((tab_age - 0.04f * i) / 0.25f);
 		const float ox  = (1.0f - ra) * U(24);
-		const bool  has_note = !r.enabled && r.note[0] != '\0';
+		const bool  has_note = (!r.enabled && r.note[0] != '\0') || r.restart;
+		const char* note_text = !r.enabled && r.note[0] != '\0' ? r.note : T("Se aplica al reiniciar el juego");
 		const ImVec4 col = !r.enabled ? Style::kDisabled : (sel ? ImVec4(1.0f, 0.93f, 0.75f, 1.0f) : Style::kText);
 		const float  fs  = Px(20);
 		const ImVec2 ts  = Ui::TextSize(g_f1_fonts.semi, fs, r.label);
 		const float  ly  = has_note ? y + rh * 0.5f - ts.y + U(3) : y + (rh - ts.y) * 0.5f;
 		dl->PushClipRect(ImVec2(rx, y), ImVec2(r.items.empty() ? rx + rw : rx + rw - vw - U(20), y + rh), true);
 		Ui::Text(dl, g_f1_fonts.semi, fs, ImVec2(rx + U(32) + ox + (sel ? U(4) : 0.0f), ly), C(col, ra), r.label);
-		if (has_note) Ui::Text(dl, g_f1_fonts.text, Px(15), ImVec2(rx + U(32) + ox, ly + ts.y + U(1)), C(Mix(Style::kRed, Style::kAmber, 0.35f), 0.85f * ra), r.note);
+		if (has_note) Ui::Text(dl, g_f1_fonts.text, Px(15), ImVec2(rx + U(32) + ox, ly + ts.y + U(1)), C(r.restart && r.enabled ? Style::kSteel : Mix(Style::kRed, Style::kAmber, 0.35f), 0.85f * ra), note_text);
 		dl->PopClipRect();
 		if (!r.items.empty()) {
 			// the value as a drop-down field; on the selected row, arrows say left / right change it

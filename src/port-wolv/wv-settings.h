@@ -42,13 +42,29 @@ struct FrameGenTech {
 extern const FrameGenTech kFrameGenTechs[];
 extern const int          kFrameGenTechCount;
 
-// Graphics modes: only presets that map to real Frank options (see wv-settings.cpp).
+// ---- Imagen: the game's own settings, written to the game folder's commandline.txt before it starts ----
+// The game (FUN_039dc500, at start only) applies every `{ Seccion.Campo=valor }` line of <game>/commandline.txt.
+// Five levels per row; the "Modo grafico" presets set every row to one level.
+constexpr int kLevelCount = 5;
+extern const char* const kLevelIds[kLevelCount];    // ultra, alto, medio, bajo, minimo
+extern const char* const kLevelNames[kLevelCount];  // Ultra, Alto, Medio, Bajo, Minimo
+struct ImageRow {
+	const char* key;                  // settings.ini
+	const char* label;                // Spanish (wv-i18n translates it)
+	const char* tip;                  // <= 110 characters
+	const char* fields[2];            // Seccion.Campo (the second: nullptr or the same value written to it too)
+	const char* values[kLevelCount];  // as written in commandline.txt (float: with a decimal point; integer: without)
+	const char* shown[kLevelCount];   // as shown in the menu
+};
+extern const ImageRow kImageRows[];
+constexpr int         kImageRowCount = 12;
+
+// Graphics modes ("Modo grafico"): every Imagen row at one level. They never touch the upscaler, its quality, the
+// 3D / screen resolution, the FPS cap or frame generation.
 struct GraphicsMode {
 	const char* id;
 	const char* label;
-	bool        pro;            // PS5 Pro mode (--trinity)
-	const char* output_res;     // --output-resolution
-	int         vblank;         // --vblank-frequency
+	int         level; // index in kLevelIds
 };
 extern const GraphicsMode kGraphicsModes[];
 extern const int          kGraphicsModeCount;
@@ -69,6 +85,8 @@ extern const Choice kPercent[];
 extern const int    kPercentCount;
 extern const Choice kGameLanguages[]; // id = PS5 console language number
 extern const int    kGameLanguageCount;
+extern const Choice kUpscaleQualities[]; // KYTY_UPSCALE_QUALITY (XeSS / FSR 4)
+extern const int    kUpscaleQualityCount;
 extern const Choice kYesNo[];
 extern const int    kYesNoCount;
 
@@ -85,11 +103,13 @@ struct Settings {
 	bool        hide_cursor  = true;     // ocultar_cursor: --hide-cursor
 	// [Graficos]
 	std::string graphics_mode = "ps5-calidad"; // modo_grafico (kGraphicsModes) or "personalizado"
+	std::string image[kImageRowCount] = {"alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto"}; // kImageRows[i].key
 	bool        pro_mode      = false;   // modo_ps5_pro: --trinity
 	std::string output_res    = "auto";  // resolucion_salida: --output-resolution
 	std::string vblank        = "120";   // vblank: --vblank-frequency
 	// [Reescalado]
 	std::string upscaler    = "lineal";  // reescalador (kUpscalers)
+	std::string upscale_quality = "auto"; // calidad_reescalado: KYTY_UPSCALE_QUALITY
 	std::string dlss_preset = "auto";    // dlss_preset: --dlss-preset
 	std::string sharpness   = "auto";    // nitidez: KYTY_UPSCALE_SHARPNESS
 	// [FrameGeneration]
@@ -132,9 +152,23 @@ LaunchPlan BuildLaunch(const Settings& settings, const PcInfo& pc, const std::st
 const Upscaler*     FindUpscaler(const std::string& id);
 const FrameGenTech* FindFrameGen(const std::string& id);
 const GraphicsMode* FindGraphicsMode(const std::string& id); // nullptr: personalizado
-// The mode applied to the settings; ModeOf: the mode the settings match ("personalizado" when none).
+// The mode applied to the settings (every Imagen row at its level); ModeOf: the mode the rows match
+// ("personalizado" when none).
 void        ApplyGraphicsMode(Settings* settings, const std::string& id);
 std::string ModeOf(const Settings& settings);
+int         LevelIndex(const std::string& id); // -1: unknown
+
+// commandline.txt of the game folder: the Imagen rows as a marked block ("# >>> Wolverine PC (no editar)" ...
+// "# <<< Wolverine PC"). Apply: removes an old block, keeps commandline.txt.wolverinepc-orig the first time, writes
+// the block. Restore: removes the block, the file exactly as before (deleted if the port created it). Both false
+// with a message in *error (read-only file, invalid folder...). RestoreAtExit: the last applied folder, once.
+bool ApplyGameCommandLine(const Settings& settings, std::string* error);
+bool RestoreGameCommandLine(const std::string& game, std::string* error, bool* had_block = nullptr);
+void RestoreAtExit();
+
+// wolverine-ajustes.log next to the exe (and stdout): one line per mode / setting change, "antes -> despues".
+void SetAjustesLogDir(const std::string& exe_dir);
+void LogAjuste(const std::string& line);
 // Available on this PC (the NVIDIA-only ones on NVIDIA).
 bool UpscalerAvailable(const Upscaler& u, const PcInfo& pc);
 bool FrameGenAvailable(const FrameGenTech& f, const PcInfo& pc);

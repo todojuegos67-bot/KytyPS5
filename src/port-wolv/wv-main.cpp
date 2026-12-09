@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <iterator>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -207,6 +208,7 @@ int wmain(int argc, wchar_t* argv[]) {
 	rt.pick_folder = WvPickFolder;
 	rt.pc          = WvDetectPc();
 
+	Port::SetAjustesLogDir(rt.exe_dir);
 	Port::Settings settings;
 	const bool     had_ini = Port::LoadSettings(rt.ini_path, &settings);
 	if (!had_ini && !rt.pc.nvidia && settings.upscaler == "dlss") settings.upscaler = "fsr";
@@ -222,6 +224,13 @@ int wmain(int argc, wchar_t* argv[]) {
 		}
 	}
 
+	{
+		// A block left in commandline.txt by a start that did not end cleanly: out first (the file as the original).
+		std::string err;
+		bool        had = false;
+		if (!Port::RestoreGameCommandLine(settings.game, &err, &had)) Port::LogAjuste("commandline.txt: bloque viejo NO quitado: " + err);
+	}
+
 	bool direct = settings.skip_launcher;
 	for (int i = 1; i < argc; i++)
 		if (std::wcscmp(argv[i], L"--directo") == 0) direct = true;
@@ -230,6 +239,18 @@ int wmain(int argc, wchar_t* argv[]) {
 	}
 	if (!WvIsGame(settings.game)) return 1;
 	Port::SaveSettings(rt.ini_path, settings);
+	{
+		// Imagen: the game reads its commandline.txt at start; the block goes away again when the emulator ends.
+		std::string err;
+		if (!Port::ApplyGameCommandLine(settings, &err)) Port::LogAjuste("commandline.txt: NO se aplicaron los ajustes de Imagen: " + err);
+		std::atexit(Port::RestoreAtExit);
+		SetConsoleCtrlHandler(
+		    [](DWORD) -> BOOL {
+			    Port::RestoreAtExit();
+			    return FALSE;
+		    },
+		    TRUE);
+	}
 
 	const Port::LaunchPlan plan = Port::BuildLaunch(settings, rt.pc, rt.exe_dir);
 	for (const auto& [k, v]: plan.env) WvSetEnv(k, v);
@@ -260,6 +281,7 @@ int wmain(int argc, wchar_t* argv[]) {
 	wide_argv.push_back(nullptr);
 	const int code = KytyEmulatorWMain(static_cast<int>(wide_args.size()), wide_argv.data());
 	std::printf("Wolverine PC: el emulador termino con codigo %d\n", code);
+	Port::RestoreAtExit();
 	std::fflush(stdout);
 	Sleep(300); // the pipe thread copies the last lines before the process ends
 	return code;
