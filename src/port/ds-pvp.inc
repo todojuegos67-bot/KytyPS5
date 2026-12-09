@@ -326,6 +326,67 @@ void Choose(size_t i) {
 	std::fflush(stdout);
 }
 
+// (pvp-sitio1) After the archstone warp (map loaded): the player moved to an open site of this map at random (local/
+// pvp-bots.h kOpenSites, from the MSBs) and the bot 4.5 m from him, both facing each other. Own thread (waits).
+// Ghidra 01.007.000: the map scripts' Warp(entity, point) FUN_00216190 -> FUN_001f9a80 takes the LOCAL PLAYER (entity
+// 10000) as *(ChrInsMan *(0x27cf378) + 600) - BossRush::PlayerChr's +0x258 - and calls ChrCtrl::Warp_forEvent
+// FUN_0038ad10(*(chr+0x38), pos, ang, 0, keep) then sets chr +0x57e |= 4; the same two steps here, on the game thread,
+// only when no warp of the game's own is pending (ctrl +0xfc). The body moves next frame by the game's ChrCtrl update
+// (FUN_00385000 -> FUN_000e3ab0(body, +0x100)): its physics / floor are the game's. The follow camera turned to the bot
+// (BossRush::FaceWrite, the game's own movw at 0x7963a0). KYTY_PVP_SITIO_ABIERTO=0: nothing (the old spots).
+void SitioAbierto() {
+	using namespace std::chrono_literals;
+	PvpBots::g_open_site = -1;
+	const PvpBots::Spec* spec = BotSpec();
+	if (!PvpBots::SitioAbiertoOn() || spec == nullptr) return;
+	const int i = PvpBots::PickOpenSite(spec->map);
+	if (i < 0) {
+		std::printf("[pvp-sitio] %s (%s): sin sitio abierto en los datos, el bot junto a la llegada (como antes)\n", spec->world, spec->map);
+		std::fflush(stdout);
+		return;
+	}
+	const auto& s = PvpBots::kOpenSites[i];
+	float       me[3] {}, yaw = 0;
+	for (int t = 0; t < 100 && !Loader::DemonsSoulsWarp::PlayerPlace(me, &yaw); t++) std::this_thread::sleep_for(100ms);
+	const float face = std::atan2(s.bot[0] - s.player[0], s.bot[2] - s.player[2]); // the player faces the bot
+	auto        done = std::make_shared<std::atomic<int>>(0);
+	for (int t = 0; t < 20 && done->load() != 1; t++) {
+		done->store(0);
+		Inv::Post([done, face, px = s.player[0], py = s.player[1] + 0.2f, pz = s.player[2]] {
+			const uint64_t chr = BossRush::PlayerChr(), ctrl = chr ? BossRush::Rd64(chr + 0x38) : 0;
+			uint8_t        pending = 1;
+			if (ctrl == 0 || !BossRush::Gr(ctrl + 0xfc, &pending, 1) || pending != 0) return done->store(2);
+			const float p[3] = {px, py, pz};
+			if (!BossRush::WarpForEvent(ctrl, p, BossRush::BodyYaw(face))) return done->store(3);
+			*reinterpret_cast<volatile uint8_t*>(chr + 0x57e) |= 4u; // (as FUN_001f9a80)
+			BossRush::FaceOut fo;
+			BossRush::FaceWrite(face, false, &fo);
+			done->store(1);
+		});
+		for (int w = 0; w < 30 && done->load() == 0; w++) std::this_thread::sleep_for(100ms);
+		if (done->load() == 3) break;
+		if (done->load() != 1) std::this_thread::sleep_for(500ms);
+	}
+	if (done->load() != 1) {
+		std::printf("[pvp-sitio] %s: no se pudo mover al jugador (%s), el bot junto a la llegada (como antes)\n", spec->world,
+		            done->load() == 3 ? "Warp_forEvent 0x38ad10 con bytes distintos" : "warp del juego pendiente / sin personaje");
+		std::fflush(stdout);
+		return;
+	}
+	PvpBots::g_open_site = i;
+	PvpBots::g_open_gen.fetch_add(1);
+	std::this_thread::sleep_for(1500ms);
+	float now[3] {};
+	const bool  ok = Loader::DemonsSoulsWarp::PlayerPlace(now, &yaw);
+	const float dx = s.bot[0] - s.player[0], dz = s.bot[2] - s.player[2];
+	const float moved = ok ? std::sqrt((now[0] - s.player[0]) * (now[0] - s.player[0]) + (now[2] - s.player[2]) * (now[2] - s.player[2])) : -1.0f;
+	std::printf("[pvp-sitio] %s: sitio abierto %d (%s, parte %s): jugador de %.1f %.1f %.1f a %.1f %.1f %.1f (ahora %.1f %.1f %.1f, a %.1f m del sitio), bot a %.1f %.1f %.1f, "
+	            "distancia %.1f m, mirandose\n",
+	            spec->world, i, s.map, s.part, me[0], me[1], me[2], s.player[0], s.player[1], s.player[2], now[0], now[1], now[2], moved, s.bot[0], s.bot[1], s.bot[2],
+	            std::sqrt(dx * dx + dz * dz));
+	std::fflush(stdout);
+}
+
 // Host: the travel to the scenario, then the sala opens (or closes if the travel failed). Own thread.
 void Travel(int area, int sect, int spawn, std::string zone) {
 	using namespace std::chrono_literals;
@@ -335,6 +396,7 @@ void Travel(int area, int sect, int spawn, std::string zone) {
 	bool ok = Inv::Ready() && BossRush::GameWarp(area, sect, spawn) && BossRush::WaitLoad();
 	if (ok) std::this_thread::sleep_for(3s); // standing there (as Boss Rush after a load)
 	ok = ok && (BossRush::MapUid() >> 24u) == static_cast<uint32_t>(area);
+	if (ok && BotsAvailable() && g_bots_on.load()) SitioAbierto(); // (pvp-sitio1) the sala with the bot
 	std::printf("[pvp] viaje al escenario %s: %s (mapa 0x%08x)\n", zone.c_str(), ok ? "hecho, la sala se abre" : "FALLO, la sala se cierra", BossRush::MapUid());
 	std::fflush(stdout);
 	{
@@ -733,13 +795,17 @@ void Draw(float width, float height) {
 			static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(10);
 			static int  warps = 0;
 			if (!g_bot_ready.load() && warps >= 3) warps = 0; // (pvp-bots7) a new load: placed again
+			static int gen = 0;
+			if (const int g = PvpBots::g_open_gen.load(); g != gen) gen = g, warps = 0, last = std::chrono::steady_clock::now() - std::chrono::seconds(10); // (pvp-sitio1) a new open site: placed there now
 			if (std::chrono::steady_clock::now() - last > std::chrono::seconds(5)) {
 				last = std::chrono::steady_clock::now();
 				const uint64_t ctrl = BossRush::Rd64(c + 0x38), body = ctrl ? BossRush::Rd64(ctrl + 0x20) : 0;
 				float          pos[3] {}, me[3] {}, myaw = 0;
 				const bool     have = body != 0 && BossRush::Gr(body + 0x20, pos, 12);
 				const bool     mine = Loader::DemonsSoulsWarp::PlayerPlace(me, &myaw);
-				const float    spot[3] = {spec->pos[0], spec->pos[1], spec->pos[2]};
+				const int      osi  = PvpBots::g_open_site.load(); // (pvp-sitio1) the open site's bot spot, if one is in use
+				const PvpBots::OpenSite* os = osi >= 0 && osi < PvpBots::kOpenSiteCount && std::strcmp(PvpBots::kOpenSites[osi].map, spec->map) == 0 ? &PvpBots::kOpenSites[osi] : nullptr;
+				const float    spot[3] = {os ? os->bot[0] : spec->pos[0], os ? os->bot[1] + 0.2f : spec->pos[1], os ? os->bot[2] : spec->pos[2]};
 				const float    d = have ? std::sqrt((pos[0] - spot[0]) * (pos[0] - spot[0]) + (pos[1] - spot[1]) * (pos[1] - spot[1]) + (pos[2] - spot[2]) * (pos[2] - spot[2])) : -1.0f;
 				const float    dp = have && mine ? std::sqrt((pos[0] - me[0]) * (pos[0] - me[0]) + (pos[2] - me[2]) * (pos[2] - me[2])) : -1.0f;
 				std::printf("[pvp-bot] %s: posicion %.1f %.1f %.1f, a %.1f m del sitio y %.1f m de ti, vida %d/%d, tipo chr %d, mapa 0x%08x\n", name.c_str(), pos[0], pos[1],
@@ -783,7 +849,7 @@ void Draw(float width, float height) {
 					// every ChrCtrl: param_2[1] the chr, param_2[4] its body) moves the body (FUN_000e3ab0(body, +0x100)) and
 					// clears +0xfc. Facing: forward = minus the Z column of the ChrCtrl matrix (FUN_00329fd0 -> FUN_00388e50), so
 					// the body yaw to write is atan2(dx, dz) toward the player + pi (BossRush::BodyYaw), about Y (angles[1]).
-					const float face = mine ? std::atan2(me[0] - spot[0], me[2] - spot[2]) : 0.0f;
+					const float face = os ? std::atan2(os->player[0] - spot[0], os->player[2] - spot[2]) : mine ? std::atan2(me[0] - spot[0], me[2] - spot[2]) : 0.0f; // (pvp-sitio1) facing the player's site
 					Inv::Post([ctrl, face, sx = spot[0], sy = spot[1], sz = spot[2]] {
 						const float sp[3] = {sx, sy, sz};
 						const bool  ok    = BossRush::WarpForEvent(ctrl, sp, BossRush::BodyYaw(face));

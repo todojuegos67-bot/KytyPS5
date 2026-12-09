@@ -76,6 +76,7 @@ void Travel(int spec_i) { // own thread
 	std::printf("[cadena] viaje a %s: WarpNextStage(%d,%d,0,0,%d) del juego: %s (mapa 0x%08x)\n", s.world, s.area, s.block, s.ev, ok ? "hecho" : "FALLO",
 	            BossRush::MapUid());
 	std::fflush(stdout);
+	if (ok) Pvp::SitioAbierto(); // (pvp-sitio1) to an open place of this map, the bot 4.5 m away
 	g_travel = false;
 }
 void LeaveToNexus() { // own thread
@@ -87,6 +88,7 @@ void LeaveToNexus() { // own thread
 	}
 	g_travel = true;
 	PvpBots::g_target = -1; // (pvp-bots11)
+	PvpBots::g_open_site = -1; // (pvp-sitio1)
 	std::this_thread::sleep_for(1500ms);
 	const bool ok = Loader::DemonsSoulsWarp::QueueCommand("+cp11_loadLevel 0 1 forceReload=true unlockArchstones=false") && BossRush::WaitLoad();
 	std::this_thread::sleep_for(1500ms);

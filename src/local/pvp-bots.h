@@ -102,6 +102,48 @@ constexpr Spec kSpecs[] = {
      {"proxy:IsCompleteEvent( 842 ) == false", nullptr}, {"true", nullptr}, 997, 5770},
 };
 constexpr int kSpecCount = static_cast<int>(sizeof(kSpecs) / sizeof(kSpecs[0]));
+// (pvp-sitio1) OPEN SITES: after the archstone warp the player is moved to an open place of the same map chosen at random
+// and the bot is put 4.5 m from him, both facing each other (ds-pvp.inc Pvp::SitioAbierto). KYTY_PVP_SITIO_ABIERTO=0:
+// the old way (the bot about 5 m from the archstone arrival). Data: the game's MSBs (dvdroot/map/mapstudio), read with
+// the same layout as rando-msb.h: candidates = enemy parts (type 2, model c2xxx/c3xxx/c4xxx) with a valid collision
+// (CollOk: typedata +0x1C names a type-5 part) and no boss part (c5xxx/c6xxx) within 40 m; scored by openness: sectors
+// (of 8 around) holding parts of types 1/2/4 at 4..20 m and the same height (|dy| < 0.8 m), their count, minus objects
+// (type 1) within 3.5 m and parts 2.5..8 m above within 4 m (a roof / ledge). The best ones, >= 15 m apart. The bot's
+// spot: 4.5 m from the site toward the nearest same-height part at >= 4.5 m ("toward"), i.e. between two floor points of
+// that height (its y interpolated). Both raised 0.2 m (as kSpecs). The player's spot is the enemy's own spot: that enemy
+// stands there when the map loads (accepted: the site is open, not empty).
+//  m03_02 (4-3): left out: its 8 Storm King parts c5031_0000..7 (collision -1) cover the whole beach (every candidate
+//  within 40 m), the c3071 rays' beach at y -6 is his arena.
+struct OpenSite {
+	const char* map;    // MSB file name (kSpecs::map)
+	const char* part;   // the enemy part whose spot it is
+	const char* toward; // the part the bot's spot is taken toward
+	float       player[3], bot[3];
+};
+constexpr OpenSite kOpenSites[] = {
+    {"m02_00_00_00", "c2000_0050", "o2400_0009", {-36.95f, 51.40f, 20.70f}, {-41.27f, 51.36f, 21.95f}},       // part 640, coll h0023B0, toward at 5.0 m; 15 parts / 6 sectors
+    {"m02_00_00_00", "c2010_0010", "o2402_0040", {-106.63f, 67.96f, -55.96f}, {-103.49f, 67.51f, -52.73f}},   // part 671, coll h0012B0, 4.8 m; 13 / 5
+    {"m02_00_00_00", "c2010_0020", "c2010_0017", {-43.00f, 59.40f, -18.00f}, {-45.26f, 59.52f, -21.89f}},     // part 678, coll h0021B0, 10.4 m; 19 / 4
+    {"m02_00_00_00", "c2010_0005", "o2401_0003", {-61.29f, 36.04f, -62.02f}, {-63.27f, 36.02f, -66.06f}},     // part 666, coll h0010B0, 8.4 m; 12 / 5
+    {"m03_01_00_00", "c4021_0004", "o3440_1007", {-26.37f, 105.54f, -369.00f}, {-30.53f, 105.60f, -367.29f}}, // part 448, coll h0001B1, 4.6 m; 22 / 6
+    {"m03_01_00_00", "c4021_0014", "o3471_1006", {4.37f, 114.58f, -401.15f}, {2.46f, 114.81f, -405.22f}},     // part 458, coll h0011B1, 4.8 m; 14 / 3
+    {"m03_01_00_00", "c4021_0015", "o3432_1015", {26.10f, 105.53f, -406.00f}, {26.37f, 105.58f, -410.49f}},   // part 459, coll h0025B1, 5.4 m; 19 / 3
+    {"m05_01_00_00", "c3080_0031", "c3080_0030", {201.27f, -29.84f, -141.42f}, {200.52f, -29.84f, -136.99f}}, // part 763, coll h0010B1, 6.1 m; 38 / 8
+    {"m05_01_00_00", "c3070_0014", "c3070_0013", {210.14f, -28.96f, -300.07f}, {205.65f, -28.98f, -299.79f}}, // part 683, coll h0020B1, 6.9 m; 28 / 7
+    {"m05_01_00_00", "c3080_0005", "o5700_1040", {144.83f, -29.84f, -152.92f}, {147.77f, -29.27f, -156.32f}}, // part 737, coll h0008B1, 5.5 m; 36 / 7
+    {"m05_01_00_00", "c3080_0009", "o5164_1010", {223.73f, -29.84f, -86.85f}, {225.34f, -29.87f, -82.65f}},   // part 741, coll h0011B1, 5.1 m; 19 / 7
+    {"m06_01_00_00", "c3100_0005", "c3133_0005", {310.09f, -74.09f, -26.80f}, {311.68f, -74.22f, -31.01f}},   // part 754, coll h0010B1, 4.6 m; 45 / 7
+    {"m06_01_00_00", "c3100_0002", "c3100_0003", {122.66f, -83.30f, 28.21f}, {126.55f, -83.30f, 25.95f}},     // part 751, coll h1506B1, 4.7 m; 16 / 5
+    {"m06_01_00_00", "c2110_0028", "c2110_0029", {155.03f, 0.00f, 58.93f}, {158.33f, 0.00f, 61.99f}},         // part 739, coll h0005B1, 4.7 m; 11 / 5
+    {"m06_01_00_00", "c3130_0006", "o6272_1100", {227.32f, -79.30f, 80.89f}, {226.74f, -79.20f, 76.43f}},     // part 788, coll h0015B1, 4.8 m; 74 / 7
+};
+constexpr int kOpenSiteCount = static_cast<int>(sizeof(kOpenSites) / sizeof(kOpenSites[0]));
+inline std::atomic<int> g_open_site {-1}; // the site in use (-1: none, the bot goes to its kSpecs spot)
+inline std::atomic<int> g_open_gen {0};   // bumped at each new site (the bot's warp counter restarts)
+inline bool SitioAbiertoOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_PVP_SITIO_ABIERTO"); return v == nullptr || v[0] != '0'; }();
+	return on;
+}
 // (pvp-bots11) The spot the chain travels to (index into kSpecs; -1: none). Two spots can share a map (1-1 / 1-2,
 // 4-1 / 4-2): the MSB part is placed at this one's spot when its map loads, and the bar finds this one.
 inline std::atomic<int> g_target {-1};
@@ -211,6 +253,17 @@ inline uint64_t Reseed() {
 	const uint64_t seed = (static_cast<uint64_t>(v[0]) << 32u) | v[1];
 	Rng().seed(seed);
 	return seed;
+}
+// (pvp-sitio1) A random open site of this map, never the one used last (when the map has another). -1: none.
+inline int PickOpenSite(const char* map) {
+	static int last = -1;
+	std::vector<int> c;
+	for (int i = 0; i < kOpenSiteCount; i++)
+		if (std::strcmp(kOpenSites[i].map, map) == 0 && i != last) c.push_back(i);
+	if (c.empty() && last >= 0 && std::strcmp(kOpenSites[last].map, map) == 0) c.push_back(last);
+	if (c.empty()) return -1;
+	last = c[std::uniform_int_distribution<size_t>(0, c.size() - 1)(Rng())];
+	return last;
 }
 struct Orig {
 	int32_t stats[4], think, w[4];
