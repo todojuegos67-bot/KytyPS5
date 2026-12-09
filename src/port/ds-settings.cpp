@@ -1658,6 +1658,9 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		                   (sn != nullptr && sn[0] == '1');
 		env.Default("KYTY_SOMBRAS_NATIVAS", sn_on ? "1" : "0");
 		env.Default("KYTY_MALLA_NATIVA", apagada("KYTY_MALLA_NATIVA") ? "0" : "1");
+		// (mallas-puras-on, 09/12) Mallas nativas puras ENCENDIDAS por defecto (aprobado por el usuario: logs 054711/061111,
+		// VRAM 9,7 frente a 10,3 GB y 0 tirones jugando). KYTY_MALLAS_PURAS=0 las apaga; sin malla nativa no hacen nada.
+		env.Default("KYTY_MALLAS_PURAS", (apagada("KYTY_MALLAS_PURAS") || apagada("KYTY_MALLA_NATIVA")) ? "0" : "1");
 	}
 	if (demons && !apagada("KYTY_SOMBRAS_NATIVAS") && (env.Has("KYTY_SOMBRAS_NATIVAS") ? env.Get("KYTY_SOMBRAS_NATIVAS").rfind('1', 0) == 0 : false)) {
 		env.Default("KYTY_RENDER_NATIVO", "1");
