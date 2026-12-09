@@ -313,6 +313,18 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 			p.notes.push_back("frame generation FSR: solo funciona con el reescalador FSR 3.1 y el modo PS5 Pro");
 	}
 
+	// Streamline (DLSS / DLSS frame generation) + third-party overlays that hook Vulkan (RivaTuner/RTSS layer,
+	// capture hooks such as we-graphics-hook64.dll) crash inside vkCreateDevice (log 2026-12-10: the crash was in
+	// we-graphics-hook64.dll called from RTSSVkLayer64.dll under sl.interposer.dll). With Streamline the port turns
+	// the implicit Vulkan layers off for its own process only (KYTY_KEEP_VK_LAYERS=1 keeps them).
+	const bool uses_streamline = (s.pro_mode && std::strcmp(up->id, "dlss") == 0) || (fg->backend != nullptr && std::strcmp(fg->backend, "dlssg") == 0);
+	const char* keep_layers    = std::getenv("KYTY_KEEP_VK_LAYERS");
+	if (uses_streamline && !(keep_layers != nullptr && keep_layers[0] == '1')) {
+		env("VK_LOADER_LAYERS_DISABLE", "~implicit~");
+		env("DISABLE_RTSS_LAYER", "1");
+		p.notes.push_back("DLSS (Streamline): capas Vulkan de terceros (RivaTuner, capturadores) desactivadas para este juego");
+	}
+
 	// Avanzado
 	std::stringstream extra(s.extra);
 	std::string       item;
