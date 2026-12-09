@@ -1135,6 +1135,8 @@ if (KYTY_WOLV_PORT AND WIN32)
 		"${kyty_wolv_dir}/wv-settings.cpp"
 		"${kyty_wolv_dir}/wv-i18n.cpp"
 		"${kyty_wolv_dir}/wv-precompile.cpp"
+		"${kyty_wolv_dir}/wv-shaderprep.cpp"
+		"${kyty_wolv_dir}/wv-shaderprep.h"
 		"${kyty_wolv_dir}/wv-port.h"
 		"${kyty_wolv_dir}/wv-settings.h"
 		"${kyty_wolv_dir}/wv-i18n.h"

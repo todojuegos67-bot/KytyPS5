@@ -28,6 +28,18 @@ struct Row {
 
 // clang-format off
 const Row kRows[] = {
+	{{"Precompilar shaders", "Precompile shaders", "Pré-compilar shaders", "Précompiler les shaders", "Precompila shader", "Shader vorkompilieren"}},
+	{{"Precompilar", "Precompile", "Pré-compilar", "Précompiler", "Precompila", "Vorkompilieren"}},
+	{{"Detener", "Stop", "Parar", "Arrêter", "Ferma", "Anhalten"}},
+	{{"Shaders listos", "Shaders ready", "Shaders prontos", "Shaders prêts", "Shader pronti", "Shader bereit"}},
+	{{"Shaders sin precompilar", "Shaders not precompiled", "Shaders não pré-compilados", "Shaders non précompilés", "Shader non precompilati", "Shader nicht vorkompiliert"}},
+	{{"Precompilación detenida: lo hecho se guarda", "Precompile stopped: what is done is kept", "Pré-compilação parada: o que foi feito fica guardado", "Précompilation arrêtée : ce qui est fait est gardé", "Precompilazione fermata: il lavoro fatto resta", "Vorkompilierung angehalten: Erledigtes bleibt erhalten"}},
+	{{"Precompilando shaders (%d de 4, %s): %u de %u", "Precompiling shaders (%d of 4, %s): %u of %u", "Pré-compilando shaders (%d de 4, %s): %u de %u", "Précompilation des shaders (%d sur 4, %s) : %u sur %u", "Precompilazione shader (%d di 4, %s): %u di %u", "Shader werden vorkompiliert (%d von 4, %s): %u von %u"}},
+	{{"Leyendo el juego", "Reading the game", "Lendo o jogo", "Lecture du jeu", "Lettura del gioco", "Spiel wird gelesen"}},
+	{{"Shaders", "Shaders", "Shaders", "Shaders", "Shader", "Shader"}},
+	{{"Pipelines", "Pipelines", "Pipelines", "Pipelines", "Pipeline", "Pipelines"}},
+	{{"Librerías", "Libraries", "Bibliotecas", "Bibliothèques", "Librerie", "Bibliotheken"}},
+	{{"Prepara los shaders del juego para tu tarjeta gráfica y su driver (sin tirones al jugar). Se hace solo al abrir el lanzador si hay algo nuevo; con esto, otra vez. Puedes jugar mientras: al pulsar JUGAR se guarda lo hecho y el juego termina el resto en su pantalla de carga.", "Prepares the game's shaders for your graphics card and its driver (no stutter while playing). It runs by itself when the launcher opens and something is new; this runs it again. You can play meanwhile: PLAY keeps what is done and the game finishes the rest on its loading screen.", "Prepara os shaders do jogo para a tua placa gráfica e o seu driver (sem engasgos ao jogar). Faz-se sozinho ao abrir o lançador se houver algo novo; com isto, outra vez. Podes jogar entretanto: ao carregar em JOGAR guarda-se o feito e o jogo termina o resto no seu ecrã de carregamento.", "Prépare les shaders du jeu pour ta carte graphique et son pilote (pas de saccades en jeu). Cela se fait tout seul à l'ouverture du lanceur s'il y a du nouveau ; ceci le relance. Tu peux jouer pendant ce temps : JOUER garde ce qui est fait et le jeu termine le reste sur son écran de chargement.", "Prepara gli shader del gioco per la tua scheda video e il suo driver (niente scatti in gioco). Parte da solo all'apertura del launcher se c'è qualcosa di nuovo; questo lo rilancia. Puoi giocare intanto: GIOCA conserva il lavoro fatto e il gioco finisce il resto nella sua schermata di caricamento.", "Bereitet die Shader des Spiels für deine Grafikkarte und ihren Treiber vor (kein Ruckeln beim Spielen). Läuft von selbst, wenn der Launcher startet und etwas neu ist; hiermit erneut. Du kannst währenddessen spielen: SPIELEN behält das Erledigte, das Spiel macht den Rest im Ladebildschirm."}},
 	{{"(sin elegir)", "(not chosen)", "(não escolhida)", "(non choisi)", "(non scelta)", "(nicht gewählt)"}},
 	{{"Aceptar", "OK", "OK", "OK", "OK", "OK"}},
 	{{"Ajustes", "Settings", "Definições", "Réglages", "Impostazioni", "Einstellungen"}},

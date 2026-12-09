@@ -159,9 +159,9 @@ LONG WINAPI WvCrashFilter(EXCEPTION_POINTERS* info) {
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
-void WvStartConsoleAndLog(const std::filesystem::path& log_path) {
+void WvStartConsoleAndLog(const std::filesystem::path& log_path, bool console = true) {
 	g_wv_log = CreateFileW(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (AllocConsole() != 0) {
+	if (console && AllocConsole() != 0) {
 		SetConsoleTitleW(L"Wolverine PC - consola");
 		SetConsoleOutputCP(CP_UTF8);
 		g_wv_con = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -251,6 +251,37 @@ int wmain(int argc, wchar_t* argv[]) {
 				break;
 			}
 		}
+	}
+
+	// Wolverine.exe --precompilar: the launcher's shader precompile (wv-shaderprep.cpp) in a process of its own, under
+	// this same exe (the driver keys its pipeline cache by the exe's name and path, so the game finds what it made): the
+	// emulator with the game's settings, its window hidden, no sound, no commandline.txt change, the F1 menu not
+	// installed; Frank prepares the shader list, replays the ledger, builds the recipes and libraries, writes the
+	// progress to precompilar-estado.txt and quits once done or when precompilar-estado.txt.stop appears (graphicsRun.cpp
+	// KYTY_PRECOMPILE_ONLY). Its log: logs\precompilar.log (wolverine.log and the last runs' logs are left alone).
+	for (int i = 1; i < argc; i++) {
+		if (std::wcscmp(argv[i], L"--precompilar") != 0) continue;
+		if (!WvIsGame(settings.game)) return 2;
+		const Port::LaunchPlan plan = Port::BuildLaunch(settings, rt.pc, rt.exe_dir);
+		for (const auto& [k, v]: plan.env) WvSetEnv(k, v);
+		WvSetEnv("KYTY_PRECOMPILE_ONLY", WvUtf8((exe_dir / L"precompilar-estado.txt").wstring()));
+		WvSetEnv("KYTY_PRECOMPILE_WAIT", "1");
+		WvSetEnv("SDL_AUDIO_DRIVER", "dummy"); // the game boots behind it: never heard
+		std::error_code ec;
+		std::filesystem::create_directories(exe_dir / L"logs", ec);
+		WvStartConsoleAndLog(exe_dir / L"logs" / L"precompilar.log", false); // no console window either
+		std::printf("Wolverine PC: precompilar (sin juego en pantalla):");
+		for (const auto& a: plan.args) std::printf(" %s", a.c_str());
+		std::printf("\n");
+		std::vector<std::wstring> wide_args {exe.wstring()};
+		for (const auto& a: plan.args) wide_args.push_back(WvWide(a));
+		std::vector<wchar_t*> wide_argv;
+		for (auto& a: wide_args) wide_argv.push_back(a.data());
+		wide_argv.push_back(nullptr);
+		const int code = KytyEmulatorWMain(static_cast<int>(wide_args.size()), wide_argv.data());
+		std::fflush(stdout);
+		Sleep(300);
+		return code;
 	}
 
 	{

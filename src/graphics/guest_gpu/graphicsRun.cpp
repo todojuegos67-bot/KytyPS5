@@ -62,6 +62,8 @@
 #include <utility>
 #include <vector>
 
+#include <SDL3/SDL_events.h>
+
 namespace Libs::Graphics {
 
 // renderContext.cpp: the CPU epoch of the submission the GPU thread is running (PrepareBda).
@@ -1553,6 +1555,62 @@ static void ReportSrtDeferStats() {
 // the GPU thread runs the game's first command: everything known is built before gameplay instead
 // of the first time it is drawn (Mac 11-02; the overlay shows the progress meanwhile).
 // KYTY_PRECOMPILE_WAIT=0: the game starts at once, as before.
+//
+// KYTY_PRECOMPILE_ONLY=<status file> (the Wolverine port's launcher, Wolverine.exe --precompilar): a run that only
+// precompiles. Its window is hidden (window.cpp), it always waits (libraries too), it writes its progress to the file
+// ("<phase> <done> <total>" a line, phase 1 game files, 2 shaders, 3 pipelines, 4 libraries; then "terminado" or
+// "detenido"), stops when "<status file>.stop" appears, and then quits through the window's quit event (WindowRun saves
+// the driver and shader caches, PipelineCache::Save). The game never runs a GPU command in it.
+static const char* PrecompileOnlyStatus() {
+	static const char* path = [] {
+		const char* value = std::getenv("KYTY_PRECOMPILE_ONLY");
+		return value != nullptr && value[0] != '\0' ? value : static_cast<const char*>(nullptr);
+	}();
+	return path;
+}
+
+static void PrecompileOnlyWrite(const char* text) {
+	const char* path = PrecompileOnlyStatus();
+	if (path == nullptr) {
+		return;
+	}
+	const std::string tmp = std::string(path) + ".tmp";
+	if (FILE* f = std::fopen(tmp.c_str(), "w"); f != nullptr) {
+		std::fputs(text, f);
+		std::fclose(f);
+		std::error_code ec;
+		std::filesystem::rename(tmp, path, ec); // whole lines for the launcher (it reads it 4 times a second)
+	}
+}
+
+static void PrecompileOnlyProgress(ShaderPrecompileProgress& p) {
+	int      phase = 4;
+	uint32_t done = p.gpl_warm_done.load(), total = p.gpl_warm_total.load();
+	if (p.importing.load(std::memory_order_acquire)) {
+		phase = 1, done = p.import_done.load(), total = p.import_total.load();
+	} else if (p.active.load(std::memory_order_acquire) || p.finished_at.load(std::memory_order_acquire) == 0) {
+		phase = 2, done = p.done.load(), total = p.total.load();
+	} else if (p.pipelines_known.load(std::memory_order_acquire) && !p.pipelines_finished.load(std::memory_order_acquire)) {
+		phase = 3, done = p.pipelines_done.load(), total = p.pipelines_total.load();
+	}
+	char line[96];
+	std::snprintf(line, sizeof(line), "%d %u %u\n", phase, done, total);
+	PrecompileOnlyWrite(line);
+}
+
+// The precompile-only run's end: the result for the launcher, the window's quit (its loop saves the caches and the
+// process quits), and this GPU thread never runs a command of the game.
+[[noreturn]] static void PrecompileOnlyQuit(bool stopped) {
+	PrecompileOnlyWrite(stopped ? "detenido\n" : "terminado\n");
+	LOGF("GPU: precompile-only run %s; quitting (the caches are saved)\n", stopped ? "stopped" : "finished");
+	SDL_Event quit {};
+	quit.type = SDL_EVENT_QUIT;
+	SDL_PushEvent(&quit);
+	for (;;) {
+		std::this_thread::sleep_for(std::chrono::seconds(1));
+	}
+}
+
 static void WaitForStartupPrecompile() {
 	struct Done { // play starts when this returns, by any path (zero-compile accounting)
 		~Done() { GetShaderPrecompileProgress().startup_wait_done.store(true, std::memory_order_release); }
@@ -1561,7 +1619,8 @@ static void WaitForStartupPrecompile() {
 		const char* value = std::getenv("KYTY_PRECOMPILE_WAIT");
 		return !(value != nullptr && value[0] == '0');
 	}();
-	if (!wait) {
+	const char* only = PrecompileOnlyStatus();
+	if (!wait && only == nullptr) {
 		return;
 	}
 	auto&      progress = GetShaderPrecompileProgress();
@@ -1586,9 +1645,13 @@ static void WaitForStartupPrecompile() {
 		    !progress.pipelines_finished.load(std::memory_order_acquire)) {
 			return true;
 		}
-		return wait_libraries && finished_at != 0 && !progress.gpl_warm_finished.load(std::memory_order_acquire);
+		return (wait_libraries || only != nullptr) && finished_at != 0 &&
+		       !progress.gpl_warm_finished.load(std::memory_order_acquire);
 	};
 	if (!busy()) {
+		if (only != nullptr) {
+			PrecompileOnlyQuit(false);
+		}
 		return;
 	}
 	LOGF("GPU: waiting for the startup shader and pipeline precompile (KYTY_PRECOMPILE_WAIT=0: don't)\n");
@@ -1604,7 +1667,20 @@ static void WaitForStartupPrecompile() {
 	// stop waiting only after 10 minutes without progress (it was a fixed 30 minutes).
 	auto last_count    = ~uint64_t {0};
 	auto last_progress = std::chrono::steady_clock::now();
+	const std::string only_stop = only != nullptr ? std::string(only) + ".stop" : std::string();
+	auto              only_next = std::chrono::steady_clock::now();
+	bool              only_stopped = false;
 	while (busy()) {
+		if (only != nullptr && std::chrono::steady_clock::now() >= only_next) {
+			only_next = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+			PrecompileOnlyProgress(progress);
+			std::error_code ec;
+			if (std::filesystem::exists(only_stop, ec)) {
+				LOGF("GPU: precompile-only run stopped by the launcher (JUGAR or Detener)\n");
+				only_stopped = true;
+				break;
+			}
+		}
 		if (progress.skip_state.load(std::memory_order_acquire) == 2) {
 			// The player skipped (Esc, then Y): the rest is made in the background during play.
 			progress.skipped.store(true, std::memory_order_release);
@@ -1631,6 +1707,9 @@ static void WaitForStartupPrecompile() {
 	     progress.pipelines_done.load(), progress.pipelines_total.load(), progress.gpl_warm_done.load(),
 	     progress.gpl_warm_total.load());
 	std::fprintf(stderr, "[precompile-wait] %.1f s\n", seconds);
+	if (only != nullptr) {
+		PrecompileOnlyQuit(only_stopped || busy()); // busy: 10 minutes without progress
+	}
 }
 
 uint32_t GuestGpu::RoleOf(uint32_t queue_id) noexcept {

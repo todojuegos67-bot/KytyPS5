@@ -4,6 +4,7 @@
 #include "common/portHooks.h"
 #include "port-wolv/wv-i18n.h"
 #include "port-wolv/wv-port.h"
+#include "port-wolv/wv-shaderprep.h"
 #include "port-wolv/wv-settings.h"
 #include "port-wolv/wv-style.h"
 
@@ -141,6 +142,7 @@ std::string ItemLabel(const Row& r, const std::string& id) {
 struct LauncherActions {
 	std::function<void()> pick_folder;
 	std::function<void()> reset;
+	std::function<void()> precompile; // Precompilar shaders (wv-shaderprep.h)
 	std::string           folder_text;
 };
 
@@ -273,6 +275,13 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		Row menu = StrRow(T("Idioma del menú"), T("El idioma de este menú."), langs, &s.menu_language, [&s] { I18n::SetLanguage(s.menu_language); });
 		menu.get = [&s] { return s.menu_language.empty() ? std::string(I18n::Language()) : s.menu_language; };
 		t.rows.push_back(menu);
+		if (la != nullptr && la->precompile) {
+			Row r;
+			r.label  = T("Precompilar shaders");
+			r.tip    = T("Prepara los shaders del juego para tu tarjeta gráfica y su driver (sin tirones al jugar). Se hace solo al abrir el lanzador si hay algo nuevo; con esto, otra vez. Puedes jugar mientras: al pulsar JUGAR se guarda lo hecho y el juego termina el resto en su pantalla de carga.");
+			r.action = la->precompile;
+			t.rows.push_back(r);
+		}
 		t.rows.push_back(BoolRow(T("Saltar el lanzador"), T("Wolverine.exe va directo al juego. Para volver: saltar_lanzador=0 en settings.ini."), &s.skip_launcher));
 		if (la != nullptr && la->reset) {
 			Row r;
@@ -1083,6 +1092,16 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			    save();
 		    });
 	};
+	la.precompile = [&] {
+		if (!rt.is_game(s.game)) {
+			Ask(T("Falta la carpeta del juego"), T("Elige la carpeta del juego (la que tiene eboot.bin)."), T("Elegir carpeta..."), T("Cancelar"),
+			    [&] { choose_folder(); });
+			return;
+		}
+		ShaderPrep::Start(s.game);
+		LogAjuste("Ajustes > Precompilar shaders: iniciado");
+	};
+	ShaderPrep::Init(rt.exe_dir, rt.is_game(s.game) ? s.game : std::string());
 	auto try_play = [&] {
 		if (!rt.is_game(s.game)) {
 			Ask(T("Falta la carpeta del juego"), T("Elige la carpeta del juego (la que tiene eboot.bin)."), T("Elegir carpeta..."), T("Cancelar"),
@@ -1090,6 +1109,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			return;
 		}
 		save();
+		ShaderPrep::RequestStop(); // it saves what it made and quits during the loading bar (waited for at the end)
 		std::string err;
 		if (!ApplyGameCommandLine(s, &err)) {
 			LogAjuste("commandline.txt: NO se pudo escribir: " + err);
@@ -1248,6 +1268,44 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 				dl->AddCircleFilled(ImVec2(b0.x + U(19), b0.y + U(10) + lh * 2.5f), U(4), C(ok ? Style::kAmber : Style::kRed));
 				Ui::Text(dl, Ui::g_fonts.semi, fs, ImVec2(b0.x + U(30), b0.y + U(10) + lh * 2.0f), C(ok ? Style::kAmber : Style::kRed), l3);
 				dl->PopClipRect();
+			}
+			// the shaders' precompile (wv-shaderprep.h), above the PC tag: its state, its bar and its button
+			{
+				const auto  v  = ShaderPrep::State();
+				const float fs = Px(15), lh = fs * 1.35f;
+				const float bh = lh + U(52);
+				const float tag_h = lh * 3.0f + U(20);
+				const ImVec2 b0 {col_x, size.y - U(36) - tag_h - U(12) - bh}, b1 {col_x + col_w, size.y - U(36) - tag_h - U(12)};
+				Style::ChamferFill(dl, b0, b1, U(8), C(ImVec4(0.04f, 0.04f, 0.045f, 0.75f)));
+				Style::ChamferStroke(dl, b0, b1, U(8), C(Style::kSteelDark), 1.0f);
+				char line[160];
+				if (v.running) {
+					static const char* const kPhase[] = {"", "Leyendo el juego", "Shaders", "Pipelines", "Librerías"};
+					std::snprintf(line, sizeof(line), T("Precompilando shaders (%d de 4, %s): %u de %u"), v.phase < 1 ? 1 : v.phase,
+					              T(kPhase[v.phase < 1 || v.phase > 4 ? 1 : v.phase]), v.done, v.total);
+				} else {
+					std::snprintf(line, sizeof(line), "%s",
+					              v.ready ? T("Shaders listos") : v.stopped ? T("Precompilación detenida: lo hecho se guarda") : T("Shaders sin precompilar"));
+				}
+				const bool good = v.ready && !v.running;
+				dl->PushClipRect(b0, ImVec2(b1.x - U(8), b1.y), true);
+				Ui::Text(dl, Ui::g_fonts.semi, fs, ImVec2(b0.x + U(14), b0.y + U(10)), C(good ? Style::kAmber : Style::kText, 0.9f), line);
+				dl->PopClipRect();
+				const float by = b0.y + U(10) + lh + U(10);
+				const float bw = col_w - U(14) * 2 - U(150) - U(10);
+				const float fill = v.running ? v.progress : (good ? 1.0f : 0.0f);
+				dl->AddRectFilled(ImVec2(b0.x + U(14), by + U(10)), ImVec2(b0.x + U(14) + bw, by + U(16)), C(Style::kSteelDark, 0.9f));
+				dl->AddRectFilledMultiColor(ImVec2(b0.x + U(14), by + U(10)), ImVec2(b0.x + U(14) + bw * fill, by + U(16)), C(Style::kRed), C(Style::kAmber),
+				                            C(Style::kAmber), C(Style::kRed));
+				const char* label = v.running ? T("Detener") : T("Precompilar");
+				if (SmallButton((std::string(label) + "##shaderprep").c_str(), ImVec2(b1.x - U(14) - U(150), by), ImVec2(U(150), U(28)), screen_a)) {
+					if (v.running) {
+						ShaderPrep::RequestStop();
+						LogAjuste("Precompilar shaders: detenido");
+					} else {
+						la.precompile();
+					}
+				}
 			}
 			ImGui::End();
 			if (back) go(Screen::Leaving);
@@ -1432,6 +1490,9 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		SDL_RenderPresent(renderer);
 	}
 
+	// JUGAR or SALIR: the precompile saves what it made and quits (asked at JUGAR, here at the latest); the game must not
+	// open its caches while it still writes them. Killed after 60 s (what it saved before is kept).
+	ShaderPrep::Stop(60000);
 	ImGui_ImplSDLRenderer3_Shutdown();
 	ImGui_ImplSDL3_Shutdown();
 	ImGui::DestroyContext(ctx);

@@ -867,6 +867,10 @@ static void WindowCreate(WindowContext& context) {
 
 uint32_t WindowContext::InitialWindowFlags(bool fullscreen) noexcept {
 	auto flags = static_cast<uint32_t>(SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+	// A precompile-only run (KYTY_PRECOMPILE_ONLY, graphicsRun.cpp): no window on screen, never full screen.
+	if (const char* only = std::getenv("KYTY_PRECOMPILE_ONLY"); only != nullptr && only[0] != '\0') {
+		return flags | static_cast<uint32_t>(SDL_WINDOW_HIDDEN);
+	}
 	if (fullscreen) {
 		flags |= static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN);
 	}
