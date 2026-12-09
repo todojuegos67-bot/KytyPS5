@@ -258,7 +258,23 @@ inline void PonerCopia(TablaRot& t, uint64_t k, const TexE& e) {
 // S#: clave (programa, indice, S#, vistas de las imagenes del draw) -> vk::Sampler (los de la cache de samplers viven
 // toda la partida).
 inline TablaRot g_smp_esc(15, nullptr);
-[[nodiscard]] inline uint64_t ClaveTex(const ShaderRecompiler::IR::ImageResource& res, const DescValue& v) {
+// (12-09) El T# por IMAGEN: sin MIP_STATS_CNT_EN (palabra 5 bit 25) ni MIP_STATS_CNT_ID (palabra 6 bits 0-7). Log
+// 20261209-041340 ([escena-tex], 272 "sin entrada"): con la misma direccion la entrada publicada difiere solo en la
+// palabra 6 (187) o en la 5 y la 6 (65) = esos dos campos (el contador de estadisticas de mip que el juego cambia por
+// draw). En el emulador solo los usa la palabra LOD stats del shader data (descriptors.cpp 2420, table-xpr.inc 1754),
+// que el grabador ya calcula con el T# nuevo; la imagen, la vista y la disposicion no dependen de ellos (las
+// comprobaciones de codificacion de profundidad/almacenamiento, que si miran las palabras 5/6 enteras, no son del camino
+// de texturas muestreadas de color que publica esta tabla). BASE/LAST_LEVEL (palabra 3) SI cambian la vista: siguen
+// en la clave.
+[[nodiscard]] inline DescValue TexImagen(DescValue v) {
+	if (v.dword_count >= 8) {
+		v.dwords[5] &= ~(1u << 25u);
+		v.dwords[6] &= ~0xffu;
+	}
+	return v;
+}
+[[nodiscard]] inline uint64_t ClaveTex(const ShaderRecompiler::IR::ImageResource& res, const DescValue& v0) {
+	const DescValue v = TexImagen(v0);
 	uint64_t k = Mezcla(0x7e5u, reinterpret_cast<uint64_t>(&res));
 	for (const auto w: v.dwords) k = Mezcla(k, w);
 	return k | 1u;
@@ -967,7 +983,7 @@ void RenderExecutor::RnEscenaDrawHecho(CommandBuffer& buffer, const RnEscenaDraw
 				if (!t.image_id || t.desc.type != TextureCache::BindingType::Texture) continue;
 				const uint64_t k   = ClaveTex(prog.info.images[i], res.images[i]);
 				const auto*    old = static_cast<const TexE*>(g_tex_esc.Buscar(k));
-				if (old != nullptr && old->value == res.images[i] && old->binding.image_id == t.image_id &&
+				if (old != nullptr && TexImagen(old->value) == TexImagen(res.images[i]) && old->binding.image_id == t.image_id &&
 				    old->binding.image_view == t.image_view && old->epoch == ep)
 					continue;
 				bool        lleno = false;
@@ -1630,8 +1646,8 @@ bool RenderExecutor::RnEscenaGrabar(RnEscena::Pase& p) {
 				bool de_escena = false;
 				int  pk_diag   = -1; // (-1 sin entrada en la tabla de la escena, -2 otro T# en su hueco, si no lo que dio Peek)
 				const auto* te_diag = static_cast<const TexE*>(g_tex_esc.Buscar(ClaveTex(prog.info.images[i], iv[i])));
-				if (te_diag != nullptr && !(te_diag->value == iv[i])) pk_diag = -2;
-				if (const auto* te = te_diag; te != nullptr && te->value == iv[i]) {
+				if (te_diag != nullptr && !(TexImagen(te_diag->value) == TexImagen(iv[i]))) pk_diag = -2;
+				if (const auto* te = te_diag; te != nullptr && TexImagen(te->value) == TexImagen(iv[i])) {
 					vk::ImageLayout lay = vk::ImageLayout::eUndefined;
 					// (12-08e5) antes solo con la prueba de paginas: con el streaming el anillo de registros (8192) no llegaba a
 					// la epoca de la entrada o tocaba sus paginas y la entrada "ya no valia" (log 20261209-015105: 20515 de
