@@ -360,6 +360,19 @@ struct CommandBuffer {
 	}
 };
 
+// (sombras-puras =2) Un paquete NOP (R_ZERO) de `n` palabras en la DCB `cb` del juego (CommandBuffer del Agc): la marca
+// donde rn-sombras ejecuta los draws de sombra que el juego ya no emite. Por AllocateDW (crece como cualquier paquete).
+// Nulo si no hay sitio. n >= 2; body = n - 1 palabras tras la cabecera.
+uint32_t* SombrasPurasMarca(void* cb, const uint32_t* body, uint32_t n) {
+	if (cb == nullptr || n < 2u || n > 64u) return nullptr;
+	auto*     buf = static_cast<CommandBuffer*>(cb);
+	uint32_t* p   = buf->AllocateDW(n);
+	if (p == nullptr) return nullptr;
+	p[0] = 0xC0000000u | ((n - 2u) << 16u) | (0x10u << 8u); // KYTY_PM4(n, IT_NOP, R_ZERO)
+	for (uint32_t i = 1; i < n; ++i) p[i] = body[i - 1u];
+	return p;
+}
+
 struct Label {
 	volatile uint64_t m_value;
 	uint64_t          m_reserved[3];

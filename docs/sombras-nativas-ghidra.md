@@ -164,3 +164,26 @@ la fuente de los draws (estructuras del juego en vez del PM4).
   grabador nativo solo tiene que construir la tabla R (los mismos punteros) y usar el pipeline del programa
   `mat+0x78+pase*0x38`; el contenido de la transformada no hace falta descodificarlo en la CPU.
 - Teselado: 0xaba900 → 0xa2a150(inst[5]) si `banderas & 8` y no `[ctx+8] & 4`: queda al camino original.
+
+## 8. Modo 2 (KYTY_SOMBRAS_PURAS=2): listas 0/1/3 que el juego NO emite
+
+Ghidra (12-09): **0xab57d0**`(p1, cont, rc, lista, cascada)` recorre el vector `cont+0x178+lista*0x28` {begin, end}
+(entradas de 0x20) y solo lee begin/end; por entrada: si el objeto no está residente (`obj+0x6c != 0xb`,
+`0x8b13f0(obj) == 0`, `obj+0x68 == 0`) pide su carga por vtable; `obj+0x6d = 1`, `obj+0xa3 &= ~2`; material
+0xa84ee0 (solo si cambia), malla 0xabc4b0(inst[2], rc, sub, flags, inst[5]), tabla R por `mat+0x3f4` (0x9819d0),
+draw 0xaba900. Prólogo 0xab57d0..0xab57e3 (20 bytes, sin relativas). La DCB es `**rc[0]` (CommandBuffer del Agc).
+
+Diseño (rn-sombras-puras.cpp + rn-sombras.cpp `Puras*`):
+1. Gancho en 0xab57d0, solo dentro de 0xa13e60 (mismo `rc`) y listas 0/1/3. Por entrada lee inst, malla, submalla,
+   banderas, material, `r1f = [inst[5]+8] & 2^48-1`, `r17 = rc[0x17]`.
+2. `RnSombras::PurasInyectar`: si la captura de la cascada (render-nativo) es de una instancia que el híbrido SUSTITUYE
+   por tramos, cada entrada con plantilla estable y malla ya lista (MALLA-NATIVA o caché de rn-sombras) es nativa:
+   se escribe una marca NOP R_ZERO de 6 palabras ("SPUR") en la DCB y esos draws entran en la captura con
+   `paquete = marca`; OnClose los graba con el código/pipelines del híbrido como un tramo que sustituye la marca.
+3. El juego emite las demás en su sitio, detrás de la marca (con su lado: +0x6d/+0xa3 en las nativas). VG, piel
+   (no residente o sin plantilla), XPR, teselado: el juego, mismo orden.
+4. Plantilla (aprendida del PM4 de las que emite el juego, 1 pase de cada 8 entrada a entrada con su rango de DCB):
+   V#/IB/inicio/cuenta/VS/rasterizado del draw + `filas = r1f + obj_off`, `t3 = r1f + t3_off`, `cámara = r17 + cam_off`.
+   Usable tras 3 emisiones iguales. No aprendibles (siempre el juego): VS2, PS que descarta, indirectos, cuaternión.
+5. Desarrollo: `KYTY_SOMBRAS_PURAS_COMPARA=1` vuelca 64 emparejamientos juego/PM4 (`[sombras-puras-cmp]`).
+   Contadores: `[sombras-puras] cascada N (modo 2)` y `[sombras-puras-2]` (nativas, al juego por motivo, HUECOS).

@@ -4,6 +4,7 @@
 // graphics/host_gpu/renderer/dsSombrasNativas.inc (reutiliza DsNatInit: pipeline de gpu_ds_sombras.vert y compute de
 // comparacion).
 #include "native/rn/rn-sombras.h"
+#include "native/rn/rn-sombras-puras.h" // (sombras-puras =2)
 
 #include "native/rn/render-nativo.h"
 #include "native/rn/rn-envio.h"
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <unordered_map>
 #include <condition_variable>
 #include <memory>
 #include <type_traits>
@@ -28,6 +30,7 @@
 #include <thread>
 
 namespace SombrasPuras { void Instalar(); } // (rn-sombras-puras.cpp)
+namespace Libs::Graphics::Gen5 { uint32_t* SombrasPurasMarca(void* cb, const uint32_t* body, uint32_t n); } // (agc.cpp)
 namespace RnSombras {
 
 namespace {
@@ -86,6 +89,7 @@ struct Dibujo {
 	uint32_t corta;  // (12-08d TRAMOS) entre el draw descrito anterior y este hubo un hueco (draw del emulador o paquete raro)
 	uint32_t pegado; // (12-08d) DRAW_INDEX_INDIRECT justo detras de otro: el emulador los junta en una tanda (no abre tramo)
 	int32_t  vs2;    // (sombras16) VS2: su indice en Estado::vs2v (vs == 2); -1 si no
+	uint32_t puras;  // (sombras-puras =2) 1: draw que el juego NO emitio (lo pone el gancho de 0xab57d0); paquete = su marca NOP
 };
 
 // (F2c) Media precision -> float (IEEE 754 binary16).
@@ -187,6 +191,7 @@ struct Estado {
 	bool                 ctl_bloq    = false; // (sombras23) control de una cascada bloqueada: compara SIN mostrar (revalidar / CULPABLE)
 	uint32_t             ep = 0; // (sombras-ajustes) epoca de eventos al abrir (leida ANTES que g_proven / g_emu_view)
 	bool                 ev_control = false; // (sombras-ajustes) control tras un evento con la cascada ya validada (no cuenta para el tope)
+	uint32_t             puras = 0; // (sombras-puras =2) draws que el juego no emitio: esta instancia no se puede abandonar
 };
 Estado g_est[RenderNativo::MaxCaps];
 
@@ -264,6 +269,10 @@ void FirmaPromover(uint32_t c) {
 	return c;
 }
 } // namespace
+
+// (sombras-puras =2; definidas al final del archivo)
+void PurasAprender(Estado& e, const Dibujo& d, const RenderNativo::Rec& r);
+void PurasHueco(uint32_t c, uint64_t n = 1);
 
 // (sombras17) VACIADO de la cache de mallas (60 MiB, solo se anadia) y de la tabla de texturas (2048, no se liberaba).
 // Log 20261208-093731-159 (2bd06f9: Boletaria, Nexo, Boletaria): tras la 3a carga [rn-mallas] "listas 2644" quieta y "sin
@@ -530,6 +539,7 @@ void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
 	SombrasPuras::Instalar(); // (sombras-puras: una vez; KYTY_SOMBRAS_PURAS=0 no toca nada)
 	if (cap >= RenderNativo::MaxCaps) return;
 	Estado& e = g_est[cap];
+	if (e.activo && e.puras != 0) PurasHueco(e.cascada, e.puras); // (sombras-puras: una captura anterior sin cierre con draws que el juego no emitio)
 	if (e.lista != nullptr) RnEnvio::Descartar(e.lista); // (una captura anterior sin cierre)
 	if (e.l_inicio != nullptr) RnEnvio::Descartar(e.l_inicio);
 	e = Estado {};
@@ -885,6 +895,7 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	}
 	e.hueco  = false;
 	if (d.ind != 0) Suma(e.cascada, CIndDescritos);
+	d.puras = 0;
 	if (d.frag != 0) {
 		std::memcpy(d.fp, r.fp, sizeof(d.fp));
 		std::memcpy(d.tn, r.tn, sizeof(d.tn));
@@ -894,11 +905,13 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 		d.uvbase = r.uvbase, d.uvstride = r.uvstride, d.uvrecords = r.uvrecords, d.uvword3 = r.uvword3;
 	}
 	e.dibujos.push_back(d);
+	PurasAprender(e, d, r); // (sombras-puras: el draw del PM4 que corresponde a una entrada del juego -> plantilla)
 }
 
 void OnAbort(uint32_t cap) {
 	if (cap >= RenderNativo::MaxCaps) return;
 	Estado& e = g_est[cap];
+	if (e.puras != 0) PurasHueco(e.cascada, e.puras), e.puras = 0; // (sombras-puras)
 	if (e.lista != nullptr) RnEnvio::Descartar(e.lista);
 	if (e.l_inicio != nullptr) RnEnvio::Descartar(e.l_inicio);
 	e.lista    = nullptr;
@@ -2128,7 +2141,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	static std::atomic<uint32_t> n_inst[4] {};
 	// (12-03, log 20261203-221021-391: las sin tope costaban hasta 27 ms) 1 de cada 128, con tope x3 (no ilimitado).
 	const bool sin_tope = (n_inst[c].fetch_add(1, std::memory_order_relaxed) & 127u) == 0;
-	const auto tarde = [&] { return RnEnvio::AhoraNs() - t_cierre > (sin_tope ? 3u : 1u) * tope_ns; };
+	const auto tarde = [&] { return e.puras == 0 && RnEnvio::AhoraNs() - t_cierre > (sin_tope ? 3u : 1u) * tope_ns; };
 	// Medida por partes (ns): antes de los draws, mallas (Lee + anillo), grabar, cerrar/asociar.
 	uint64_t t_parte = t_cierre;
 	const auto parte = [&](Cuenta k) {
@@ -2144,6 +2157,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	bool       falta_malla = false; // (12-08c) alguna malla aun no lista (pedida / copia GPU->GPU pendiente)
 	const auto descartar = [&](Cuenta k) {
 		Suma(c, k);
+		if (e.puras != 0) PurasHueco(c, e.puras); // (sombras-puras: draws que el juego no emitio y no se dibujan: se cuentan)
 		Suma(c, CDescartadas);
 		RnEnvio::Descartar(l);
 		// (12-03, log 20261203-120006-237: F2b no grabo nada) Aunque esta instancia no se grabe, en VERIFICAR el hilo de
@@ -2897,6 +2911,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 		for (size_t k = 0; k < n;) {
 			if (enl[k].vb == VK_NULL_HANDLE) {
 				Suma(c, CHuecoMalla);
+				if (e.dibujos[k].puras != 0) PurasHueco(c); // (el juego no lo emitio: un draw sin dibujar este fotograma)
 				++k;
 				continue;
 			}
@@ -2905,9 +2920,10 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 				++k;
 				continue;
 			}
-			if (runs.size() >= kMaxTramos) {
-				Suma(c, CHuecoTope, n - k);
-				break;
+			if (runs.size() >= kMaxTramos && e.dibujos[k].puras == 0) { // (sombras-puras: los del gancho nunca se quedan fuera)
+				Suma(c, CHuecoTope);
+				++k;
+				continue;
 			}
 			size_t j = k + 1;
 			while (j < n && enl[j].vb != VK_NULL_HANDLE && e.dibujos[j].corta == 0) ++j;
@@ -3303,6 +3319,268 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	}
 	Suma(c, COmitidos, e.omitidos + (e.dibujos.size() - hechos_tot));
 	Suma(c, CGrabadas);
+}
+
+// ======================================================================================================================
+// (sombras-puras =2, KYTY_SOMBRAS_PURAS=2) Draws de las listas 0/1/3 de cada cascada que el JUEGO NO EMITE: el gancho de
+// 0xab57d0 (rn-sombras-puras.cpp) pregunta aqui cuales se dibujan nativas, escribe una marca NOP en la DCB en su sitio y
+// estos draws entran en la captura de la cascada como un tramo que sustituye a la marca (OnClose los graba con el mismo
+// codigo, pipelines, mallas y rasterizado que el hibrido). Lo que falte (sin plantilla, sin malla lista, VS2, PS que
+// descarta, indirectos) lo emite el juego en su sitio y de ahi se aprende (PurasAprender).
+//
+// PLANTILLA por draw estable (malla, submalla, banderas, material, cascada, lista): lo que el hibrido describio del PM4 de
+// ese draw (V#, IB, inicio/cuenta, VS, rasterizado, registros) + donde estan sus datos por instancia RELATIVOS a la tabla R
+// del juego: filas = rc[0x1f] + obj_off (rc[0x1f] = [inst[5]+8], Ghidra 0xabc100 -> 0xa2c160), t3 = rc[0x1f] + t3_off,
+// camara = rc[0x17] + cam_off. Se usa cuando 3 emisiones seguidas del juego dieron lo mismo (si no, el juego la sigue
+// emitiendo: nunca hueco). Las filas se leen de la memoria del juego en el momento (la de este fotograma).
+// ======================================================================================================================
+namespace {
+struct Plantilla {
+	Dibujo   d {};
+	int64_t  obj_off = 0, t3_off = 0, cam_off = 0, dst_off = 0;
+	uint32_t ok = 0;
+};
+std::mutex                              g_pl_mx;
+std::unordered_map<uint64_t, Plantilla> g_pl;
+std::atomic<uint64_t>                   g_pl_aprendidas {0}, g_pl_cambios {0}, g_pl_rechazos[6] {}; // (vs2, frag, ind, sin filas, sin r1f, cuaternion)
+std::atomic<uint64_t>                   g_pu_nat[4] {}, g_pu_juego[4] {}, g_pu_hueco[4] {}, g_pu_sinpl[4] {}, g_pu_sinmalla[4] {},
+    g_pu_otra_cam[4] {}, g_pu_no_sus[4] {}, g_pu_lectura[4] {}, g_pu_marcas[4] {};
+std::atomic<uint32_t>                   g_pu_cmp {0}; // (KYTY_SOMBRAS_PURAS_COMPARA: lineas volcadas)
+
+struct Rango {
+	const void*     cb = nullptr;
+	const uint32_t* lo = nullptr;
+	const uint32_t* hi = nullptr;
+	PurasEnt        e {};
+};
+constexpr uint32_t        kRangos = 256;
+thread_local Rango        t_rangos[kRangos];
+thread_local uint32_t     t_rango_n = 0;
+
+[[nodiscard]] bool CompararOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_PURAS_COMPARA"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
+[[nodiscard]] bool PurasModo2() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_PURAS"); return v != nullptr && v[0] == '2'; }();
+	return on;
+}
+[[nodiscard]] bool IgualPlantilla(const Plantilla& a, const Plantilla& b) {
+	const Dibujo &x = a.d, &y = b.d;
+	return x.vbase == y.vbase && x.ibase == y.ibase && x.vbytes == y.vbytes && x.icount == y.icount && x.istart == y.istart &&
+	       x.index32 == y.index32 && x.vs == y.vs && x.ras_ok == y.ras_ok && x.ras_modo == y.ras_modo && x.ras_pof_mask == y.ras_pof_mask &&
+	       std::memcmp(x.ras_pof, y.ras_pof, sizeof(x.ras_pof)) == 0 && std::memcmp(x.snap, y.snap, 4 * sizeof(x.snap[0])) == 0 &&
+	       a.obj_off == b.obj_off && a.t3_off == b.t3_off && a.cam_off == b.cam_off && a.dst_off == b.dst_off;
+}
+} // namespace
+
+void PurasRango(const void* cb, const uint32_t* lo, const uint32_t* hi, const PurasEnt& e) {
+	if (lo == nullptr || hi <= lo) return;
+	Rango& r = t_rangos[t_rango_n++ % kRangos];
+	r.cb = cb, r.lo = lo, r.hi = hi, r.e = e;
+}
+
+void PurasHueco(uint32_t c, uint64_t n) {
+	if (c < 4) g_pu_hueco[c].fetch_add(n, std::memory_order_relaxed);
+}
+
+// (OnDraw, hilo que escribe la DCB) Un draw descrito del PM4: si cae en el rango de una entrada que el juego acaba de
+// emitir, se compara/guarda su plantilla. Sin modo 2 no hace nada (ni busca).
+void PurasAprender(Estado& e, const Dibujo& d, const RenderNativo::Rec& r) {
+	if (!PurasModo2() || t_rango_n == 0) return;
+	const Rango* hit = nullptr;
+	const uint32_t n = std::min(t_rango_n, kRangos);
+	for (uint32_t k = 0; k < n; ++k) {
+		const Rango& x = t_rangos[(t_rango_n - 1u - k) % kRangos];
+		if (d.paquete >= x.lo && d.paquete < x.hi) {
+			hit = &x;
+			break;
+		}
+	}
+	if (hit == nullptr || hit->e.cascada != e.cascada) return;
+	const PurasEnt& en = hit->e;
+	if (CompararOn() && g_pu_cmp.fetch_add(1, std::memory_order_relaxed) < 64u) {
+		// (desarrollo) lo que el gancho lee del juego frente a lo que el hibrido saco del PM4 del mismo draw
+		std::printf("[sombras-puras-cmp] c%u l%u | juego: inst %llx malla %llx sub %u flags %x mat %llx r1f %llx r17 %llx | PM4: vs %u "
+		            "V# %llx (%u B) IB %llx inicio %u cuenta %u i32 %u filas %llx t3 %llx camara %llx->%llx frag %u ind %u vs2 %d | "
+		            "filas-r1f %lld camara-r17 %lld\n",
+		            en.cascada, en.lista, (unsigned long long)en.inst, (unsigned long long)en.mesh, en.sub, en.flags,
+		            (unsigned long long)en.mat, (unsigned long long)en.r1f, (unsigned long long)en.r17, d.vs, (unsigned long long)d.vbase,
+		            d.vbytes, (unsigned long long)d.ibase, d.istart, d.icount, d.index32, (unsigned long long)d.obj_addr,
+		            (unsigned long long)d.t3_addr, (unsigned long long)d.cam_src, (unsigned long long)d.cam_dst, d.frag, d.ind, d.vs2,
+		            (long long)(d.obj_addr - en.r1f), (long long)(d.cam_src - en.r17));
+		std::fflush(stdout);
+	}
+	int mot = -1;
+	if (d.vs2 >= 0 || r.vs2 != 0) mot = 0;
+	else if (d.frag != 0) mot = 1;
+	else if (d.ind != 0) mot = 2;
+	else if (d.obj_addr == 0) mot = d.push[12] != 0.0f ? 5 : 3;
+	else if (en.r1f == 0 || en.r17 == 0) mot = 4;
+	else if (d.vs == 0 && d.t3_addr == 0) mot = 3;
+	if (mot >= 0) return (void)g_pl_rechazos[mot].fetch_add(1, std::memory_order_relaxed);
+	Plantilla p {};
+	p.d          = d;
+	p.d.paquete  = nullptr;
+	p.d.puras    = 0;
+	p.d.corta    = 0;
+	p.d.pegado   = 0;
+	for (auto& x: p.d.ras_src) x = nullptr;
+	p.obj_off = static_cast<int64_t>(d.obj_addr - en.r1f);
+	p.t3_off  = d.vs == 0 ? static_cast<int64_t>(d.t3_addr - en.r1f) : 0;
+	p.cam_off = static_cast<int64_t>(d.cam_src - en.r17);
+	p.dst_off = static_cast<int64_t>(d.cam_dst - en.r17);
+	const uint64_t clave = PurasClave(en);
+	std::lock_guard lk(g_pl_mx);
+	auto [it, nueva] = g_pl.try_emplace(clave, p);
+	if (nueva) {
+		it->second.ok = 1;
+		g_pl_aprendidas.fetch_add(1, std::memory_order_relaxed);
+	} else if (IgualPlantilla(it->second, p)) {
+		if (it->second.ok < 1000000u) ++it->second.ok;
+	} else {
+		p.ok       = 1;
+		it->second = p;
+		g_pl_cambios.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+uint32_t PurasInyectar(void* cb, uint32_t c, const PurasEnt* ents, uint32_t n, bool* nativa) {
+	for (uint32_t i = 0; i < n; ++i) nativa[i] = false;
+	if (c >= 4 || n == 0 || cb == nullptr || !PurasModo2() || Modo() != 2 || !Activo()) return 0;
+	RenderNativo::Cap* cp = RenderNativo::Find(cb);
+	if (cp == nullptr || !cp->sombras) return g_pu_no_sus[c].fetch_add(n, std::memory_order_relaxed), 0u;
+	const auto cap = static_cast<uint32_t>(cp - RenderNativo::g_caps);
+	Estado&    e   = g_est[cap];
+	// Solo en una instancia que el hibrido va a SUSTITUIR por tramos (las de control las dibuja el juego entero: nada que
+	// comparar se pierde) y con todo lo que OnClose necesita ya puesto: si no, el juego las emite.
+	Dyn dy {};
+	if (!e.activo || !e.sustituir || !TramosOn() || e.cascada != c || e.corte != nullptr || e.lista == nullptr ||
+	    Vac::g_pedido.load(std::memory_order_acquire) != 0 || g_emu_view[c].load(std::memory_order_acquire) == 0 ||
+	    g_vk.pipeline.load(std::memory_order_acquire) == 0 || g_vk.layout.load(std::memory_order_acquire) == 0 || !LeerDyn(c, dy))
+		return g_pu_no_sus[c].fetch_add(n, std::memory_order_relaxed), 0u;
+	const bool hay_inst = g_vk.pipeline_inst.load(std::memory_order_acquire) != 0;
+	thread_local std::vector<Dibujo> nuevos;
+	nuevos.clear();
+	uint64_t cam = 0, dst = 0;
+	for (uint32_t i = 0; i < n; ++i) {
+		const PurasEnt& en = ents[i];
+		if (en.inst == 0 || en.mesh == 0) { // (lectura mala o malla no residente: el juego)
+			g_pu_sinpl[c].fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		Plantilla       p {};
+		{
+			std::lock_guard lk(g_pl_mx);
+			const auto      it = g_pl.find(PurasClave(en));
+			if (it == g_pl.end() || it->second.ok < 3u) {
+				g_pu_sinpl[c].fetch_add(1, std::memory_order_relaxed);
+				continue;
+			}
+			p = it->second;
+		}
+		if (p.d.vs == 1 && !hay_inst) {
+			g_pu_sinpl[c].fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		const uint64_t mi_cam = en.r17 + static_cast<uint64_t>(p.cam_off);
+		const uint64_t ref    = cam != 0 ? cam : e.cam;
+		if (ref != 0 && mi_cam != ref) { // (otra camara en la misma instancia: OnClose no la mezcla)
+			g_pu_otra_cam[c].fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		Dibujo d   = p.d;
+		d.obj_addr = en.r1f + static_cast<uint64_t>(p.obj_off);
+		if (!RenderNativo::Lee(d.obj_addr, d.push, 12 * sizeof(float))) {
+			g_pu_lectura[c].fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		if (d.vs == 0) {
+			d.t3_addr = en.r1f + static_cast<uint64_t>(p.t3_off);
+			if (!RenderNativo::Lee(d.t3_addr, d.push + 12, 4 * sizeof(float))) {
+				g_pu_lectura[c].fetch_add(1, std::memory_order_relaxed);
+				continue;
+			}
+		}
+		// La malla tiene que estar lista YA (MALLA-NATIVA o la cache de rn-sombras): si no, la emite el juego.
+		bool lista = false;
+		{
+			const uint32_t isz = d.index32 != 0 ? 4u : 2u;
+			uint64_t       vlo = 0, ilo = 0;
+			void*          vg  = MallaNativa::LeerListo(d.vbase, d.vbytes, &vlo);
+			void*          ig  = MallaNativa::LeerListo(d.ibase, (uint64_t {d.istart} + d.icount) * isz, &ilo);
+			lista              = vg != nullptr && ig != nullptr && (d.vbase - vlo) % 4u == 0 && (d.ibase - ilo) % isz == 0;
+			if (vg != nullptr) MallaNativa::Soltar(vg);
+			if (ig != nullptr) MallaNativa::Soltar(ig);
+			if (!lista) {
+				Mallas::Clave k {};
+				k.vbase = d.vbase, k.ibase = d.ibase, k.istart = d.istart, k.icount = d.icount, k.index32 = d.index32, k.vbytes = d.vbytes;
+				bool pedida = false;
+				uint32_t gen = 0;
+				const Mallas::Entrada* m = Mallas::Buscar(k, pedida, &gen, nullptr, Acepta4());
+				lista = m != nullptr && m->estado.load(std::memory_order_acquire) == 2u;
+			}
+		}
+		if (!lista) {
+			g_pu_sinmalla[c].fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		cam = mi_cam;
+		dst = en.r17 + static_cast<uint64_t>(p.dst_off);
+		d.cam_src = mi_cam, d.cam_dst = dst;
+		d.puras   = 1;
+		d.vs2     = -1;
+		nuevos.push_back(d);
+		nativa[i] = true;
+	}
+	if (nuevos.empty()) return 0;
+	// Lo anterior de la DCB a la captura (orden de e.dibujos = orden de los paquetes), luego la marca en su sitio.
+	const uint32_t* cursor = reinterpret_cast<uint32_t* const*>(cb)[2]; // (CommandBuffer::cursor_up)
+	RenderNativo::ScanTo(*cp, cursor);
+	static std::atomic<uint32_t> seq {0};
+	const uint32_t cuerpo[5] = {0x52555053u /* "SPUR" */, c, static_cast<uint32_t>(nuevos.size()), seq.fetch_add(1, std::memory_order_relaxed), 0u};
+	const uint32_t* marca = Libs::Graphics::Gen5::SombrasPurasMarca(cb, cuerpo, 6);
+	if (marca == nullptr || !e.activo || e.corte != nullptr) {
+		for (uint32_t i = 0; i < n; ++i) nativa[i] = false;
+		g_pu_no_sus[c].fetch_add(n, std::memory_order_relaxed);
+		return 0;
+	}
+	if (e.cam == 0) e.cam = cam, e.cam_dst = dst;
+	for (size_t k = 0; k < nuevos.size(); ++k) {
+		nuevos[k].paquete = marca;
+		nuevos[k].corta   = k == 0 ? 1u : 0u;
+		e.dibujos.push_back(nuevos[k]);
+	}
+	if (e.primero == nullptr) e.primero = marca, e.inicio = marca;
+	e.tras_ultimo = marca + 6;
+	e.hueco       = true; // (lo siguiente del PM4 abre otro tramo)
+	e.prev_ind    = nullptr;
+	e.puras += static_cast<uint32_t>(nuevos.size());
+	g_pu_marcas[c].fetch_add(1, std::memory_order_relaxed);
+	g_pu_nat[c].fetch_add(nuevos.size(), std::memory_order_relaxed);
+	g_pu_juego[c].fetch_add(n - nuevos.size(), std::memory_order_relaxed);
+	return static_cast<uint32_t>(nuevos.size());
+}
+
+void PurasInforme() {
+	const auto w = [](uint64_t x) { return static_cast<unsigned long long>(x); };
+	size_t np = 0, nu = 0;
+	{
+		std::lock_guard lk(g_pl_mx);
+		np = g_pl.size();
+		for (const auto& [k, p]: g_pl) nu += p.ok >= 3u ? 1u : 0u;
+	}
+	std::printf("[sombras-puras-2] plantillas %zu (usables %zu), aprendidas %llu, cambiadas %llu | no aprendibles (las emite siempre el juego): "
+	            "VS2 %llu, PS que descarta %llu, indirecto %llu, sin filas %llu, sin R %llu, cuaternion %llu\n",
+	            np, nu, w(g_pl_aprendidas.load()), w(g_pl_cambios.load()), w(g_pl_rechazos[0].load()), w(g_pl_rechazos[1].load()),
+	            w(g_pl_rechazos[2].load()), w(g_pl_rechazos[3].load()), w(g_pl_rechazos[4].load()), w(g_pl_rechazos[5].load()));
+	for (uint32_t c = 0; c < 4; ++c)
+		std::printf("[sombras-puras-2] cascada %u: draws NATIVOS (el juego no los emite) %llu en %llu marcas | al juego %llu (sin plantilla %llu, "
+		            "sin malla lista %llu, otra camara %llu, lectura %llu, instancia no sustituible %llu) | HUECOS (nativos no dibujados) %llu\n",
+		            c, w(g_pu_nat[c].load()), w(g_pu_marcas[c].load()), w(g_pu_juego[c].load() + g_pu_no_sus[c].load()), w(g_pu_sinpl[c].load()),
+		            w(g_pu_sinmalla[c].load()), w(g_pu_otra_cam[c].load()), w(g_pu_lectura[c].load()), w(g_pu_no_sus[c].load()),
+		            w(g_pu_hueco[c].load()));
+	std::fflush(stdout);
 }
 
 } // namespace RnSombras
