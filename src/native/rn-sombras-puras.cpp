@@ -50,6 +50,8 @@
 // profundidad (si no estan, "sin destino": todo al juego).
 #include "kernel/memory.h"
 #include "local/mallas-puras.h"
+#include "local/piel-sombras.h"
+#include "native/piel-pura-hecho.h"
 #include "native/rn/rn-envio.h"
 #include "native/rn/rn-sombras-puras.h"
 
@@ -556,6 +558,11 @@ struct Anillo {
 Anillo             g_an;
 constexpr uint64_t kAnTramo = uint64_t {16} << 20u; // por fotograma (4 tramos = 64 MiB, solo si se usa)
 
+// (12-09f, log 20261209-103526-572: "entradas 0xb vistas 0" en toda la partida) [Ghidra] la cola no es unica: 0xaab5d0
+// recorre ranuras de 0x58 B en ren+0x228ed0+i*0x58 (vector en +0x28/+0x30) y 0xaa79e0 traslada bloques 0x228dxx ->
+// 0x228exx: cuando corren las cascadas la ranura que leyo 0xabe120 (+0x228ef8) ya esta vaciada/rotada. Pendiente: leer la
+// ranura correcta (sin coger la del fotograma siguiente). Hasta entonces las "viejas sin copia" siguen al juego (sin pose
+// antigua: sin parpadeo).
 void EscanearCola(uint64_t fot) { // (con g_an.mx) las entradas 0xb de posicion de la cola de ESTE fotograma
 	if (g_an.fot_cola == fot) return;
 	g_an.fot_cola = fot;
@@ -669,6 +676,7 @@ struct Cas {
 	std::vector<Dib>     dib;
 	std::vector<void*>   fijadas;     // (VkBuffer de MallasPuras fijados: se sueltan al reciclar la lista o ya si no hay lista)
 	std::vector<void*>   copias;      // (Copia fijadas: igual, con CopiaSoltar)
+	std::vector<uint64_t> pieles;     // (salidas del skinning nativo fijadas: PielSombras::Soltar)
 	std::vector<uint8_t> grabadas[2]; // (copias de las entradas grabadas: [0] listas 0/1 (pase 0), [1] lista 3 (pase 0xc))
 	Cas*                 prev = nullptr;
 };
@@ -752,7 +760,9 @@ bool Anotar(Cas& s, uint64_t e) {
 	// ahora: skinning de GPU (solo existe en la GPU) -> al juego; vieja (ult + kMargen <= fot: el emulador ya hizo la copia
 	// en la RAM) -> CopiaDe; reciente -> la FUENTE de su entrada 0xb de la cola (AnilloDe). Y despues todo lo demas.
 	uint64_t vtab = cmesh + 0x238;
-	int      modo_v = 0; // 0 estatica (MallasPuras), 1 vieja (CopiaDe del destino), 2 reciente (anillo desde la fuente)
+	int      modo_v = 0; // 0 estatica (MallasPuras), 1 vieja (CopiaDe del destino), 2 reciente (anillo desde la fuente),
+	                     // 3 skinning de GPU hecho en NATIVO este fotograma (salida de piel-sombras.h)
+	uint32_t piel_k = 0;
 	uint32_t sello = 0, fot = 0;
 	if (anim != 0) {
 		uint32_t st[2] {};
@@ -767,14 +777,18 @@ bool Anotar(Cas& s, uint64_t e) {
 			if (piel != 0) {
 				uint32_t mk[2] {};
 				if (!LeeN(mk, piel + 8, 8)) return mal(MOtro);
-				if ((((mk[0] | mk[1]) >> (static_cast<uint32_t>(sub_i) & 31u)) & 1u) != 0) return mal(MSkinGpu);
+				if ((((mk[0] | mk[1]) >> (static_cast<uint32_t>(sub_i) & 31u)) & 1u) != 0) modo_v = 3;
 			}
-			if (ult > fot) return mal(MAnimada); // (sello de otro contador: al juego)
+			if (ult > fot) return mal(modo_v == 3 ? MSkinGpu : MAnimada); // (sello de otro contador: al juego)
 			uint64_t copias = 0;
 			if (!Lee(copias, sub + 0x30) || copias == 0) return mal(MOtro);
-			vtab  = copias + (st[0] < st[1] ? 0x60u : 0u);
-			sello = ult;
-			if (ult + kMargen <= fot) {
+			vtab   = copias + (st[0] < st[1] ? 0x60u : 0u);
+			piel_k = st[0] < st[1] ? 1u : 0u;
+			sello  = ult;
+			if (modo_v == 3) {
+				// (skinning) la salida nativa del compute de ESTE fotograma (0x9f8930 sube el sello a fot al encolarlo)
+				if (ult != fot) return mal(MSkinGpu);
+			} else if (ult + kMargen <= fot) {
 				modo_v = 1;
 				k.anim_vieja.fetch_add(1, std::memory_order_relaxed);
 			} else {
@@ -961,6 +975,20 @@ bool Anotar(Cas& s, uint64_t e) {
 		}
 		d.vb = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vv.buffer));
 		d.vo = vv.offset;
+	} else if (modo_v == 3) { // (skinning nativo de este fotograma: piel-sombras.h; si no hubo Alta, al juego)
+		// Gate 1 (native/piel-pura-hecho.h, 71a30a437): la submalla (clave = base48 del V# de posicion de salida = vbase)
+		// tuvo su skinning en el compute PROPIO en el ultimo fotograma del render o en el actual. Gate 2 (local/piel-sombras.h):
+		// el skinning publico en ESTE fotograma del juego el VkBuffer estable que su dispatch escribe; ese dispatch va en la
+		// DCB antes del ancla de la cascada (0xabe120 antes de 0xa13e60) y la barrera compute -> vertex esta al abrir la
+		// lista. Sin los dos: al juego (nunca la pose de otro fotograma: sin parpadeo).
+		PielPuraHechoInfo pi;
+		const uint64_t    fr    = PielPuraFotogramaRender();
+		uint64_t          clave = 0;
+		if (!PielPuraHecho(vbase, &pi) || pi.fotograma == 0 || pi.fotograma + 1 < fr || pi.nverts < v[2] ||
+		    !PielSombras::Buscar(sub, piel_k, fot, vbytes, d.vb, d.vo, clave))
+			return mal(MSkinGpu);
+		s.pieles.push_back(clave);
+		if (d.vo % 4 != 0) return mal(MIndice);
 	} else { // (12-09c) vieja o reciente: Copia propia subida desde la FUENTE de la cola (nunca del destino en la RAM)
 		const uint64_t src = sello == fot ? FuenteDe(sub, fot, vbytes) : 0;
 		Copia* const   cp2 = CopiaDe(vbase, vbytes, anim, sello, fot, src);
@@ -989,7 +1017,10 @@ void SoltarTodas(Cas& s) {
 	s.fijadas.clear();
 	for (void* c: s.copias) CopiaSoltar(c);
 	s.copias.clear();
+	for (uint64_t c: s.pieles) PielSombras::Soltar(c);
+	s.pieles.clear();
 }
+void PielSoltar(void* p) { PielSombras::Soltar(reinterpret_cast<uint64_t>(p)); }
 
 // Graba la lista ENTERA de un tiron (como el hibrido en OnClose). nullptr: no se pudo (nada grabado; lo dibuja el juego).
 RnEnvio::Lista* GrabarLista(Cas& s) {
@@ -1010,6 +1041,8 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 	s.fijadas.clear();
 	for (void* c: s.copias) RnEnvio::AlReciclar(l, &CopiaSoltar, c);
 	s.copias.clear();
+	for (uint64_t c: s.pieles) RnEnvio::AlReciclar(l, &PielSoltar, reinterpret_cast<void*>(c));
+	s.pieles.clear();
 	const VkImageView vista = VistaDe(l, dst.imagen, capa); // (VkResult comprobado dentro; destruida al reciclar la lista)
 	const RnEnvio::Subida cam = RnEnvio::Subir(l, 0x720, 256);
 	const uint64_t bloque = static_cast<uint64_t>(s.rc[0x20]) & M48; // [Ghidra 0xa04801: la vista de esta cascada]
@@ -1025,10 +1058,12 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 	const auto& D = RnEnvio::D();
 	{
 		VkMemoryBarrier2 mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-		mb.srcStageMask  = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-		mb.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-		mb.dstStageMask  = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-		mb.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		// (+ compute de skinning nativo -> lectura de vertices: piel-sombras.h)
+		mb.srcStageMask  = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+		                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		mb.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+		mb.dstStageMask  = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+		mb.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
 		VkDependencyInfo di {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
 		di.memoryBarrierCount = 1;
 		di.pMemoryBarriers    = &mb;
