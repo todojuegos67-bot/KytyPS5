@@ -3473,6 +3473,15 @@ void ResolutionRow(Settings& s) {
 		ids.emplace_back(z);
 		labels.emplace_back(ResLabel(z));
 	}
+	// (modo-grafico 4k, 09/12) Every other 16:9 mode the monitor offers, DSR / VSR ones included (5120x2880, 3200x1800...).
+	for (int i = 0; s.fullscreen && i < SDL_GetNumDisplayModes(0); ++i) {
+		SDL_DisplayMode m {};
+		if (SDL_GetDisplayMode(0, i, &m) != 0 || m.h < 720 || m.w * 9 != m.h * 16) continue;
+		const std::string z = std::to_string(m.w) + "x" + std::to_string(m.h);
+		if (std::find(ids.begin(), ids.end(), z) != ids.end()) continue;
+		ids.push_back(z);
+		labels.push_back(ResLabel(z) + (g_rt.pc.screen_h > 0 && m.h > g_rt.pc.screen_h ? " DSR/VSR" : ""));
+	}
 	std::string value = s.fullscreen ? s.resolution : std::to_string(s.width) + "x" + std::to_string(s.height);
 	if (std::find(ids.begin(), ids.end(), value) == ids.end()) {
 		ids.push_back(value);

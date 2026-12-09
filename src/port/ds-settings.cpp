@@ -1351,7 +1351,11 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (ds-pc-port12, the emulator launcher's Resolve-Res of res-1029) The chosen resolution is the game's output, the upscaler's
 	// and the swapchain's; the 3D = output / the upscaler's ratio. DLSS takes the 3D between half the output and the output, or
 	// exactly a third (ultra performance), at least 360 lines (720 at 4K): else the nearest valid one below.
-	const int res_out_h = OutputHeight(s, pc);
+	// (modo-grafico 4k, 09/12) Con modo grafico el frame del juego tras su reescalador es 3840x2160 como en la PS5
+	// (Rendimiento 1440p -> 4K) sea cual sea la pantalla; la pantalla (screen_h) es la resolucion elegida y el presentador
+	// escala ese 4K a ella (downsampling en 1440p). Sin modo: como antes, el frame del juego a la salida elegida.
+	const int screen_h  = OutputHeight(s, pc);
+	const int res_out_h = demons && s.render3d > 0 ? 2160 : screen_h;
 	if (upscaler == "dlss" && pc.nvidia && ratio > 0) {
 		const double asked = ratio;
 		ratio              = LauncherRatio(upscaler, ratio, res_out_h, true);
@@ -1372,8 +1376,13 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		plan.notes.emplace_back("modo grafico " + s.ps5_mode + ": 3D fija " + std::to_string(s.render3d) +
 		                        (fixed_limited ? " limitada a la salida " + std::to_string(fixed_3d) : std::string()) + " de " +
 		                        std::to_string(res_out_h) + (upscaler.empty() ? ", TAA del juego" : ", reescalador " + upscaler));
-		std::printf("[modo-ps5] lanzador: 3D fija %d -> %d (salida %d%s), %s\n", s.render3d, fixed_3d, res_out_h,
-		            fixed_limited ? ": mayor que la salida, limitada a ella" : "", upscaler.empty() ? "TAA del juego" : upscaler.c_str());
+		std::printf("[modo-ps5] lanzador: 3D fija %d -> %d (frame del juego %d, pantalla %d%s), %s\n", s.render3d, fixed_3d, res_out_h, screen_h,
+		            fixed_limited ? ": por encima de 4K, a 2160" : "", upscaler.empty() ? "TAA del juego" : upscaler.c_str());
+		const int fw = static_cast<int>(std::lround(fixed_3d * 16.0 / 9.0 / 2.0)) * 2;
+		const int sw = static_cast<int>(std::lround(screen_h * 16.0 / 9.0 / 2.0)) * 2;
+		std::printf("[modo-ps5] 3D %dx%d -> reescalador %s -> frame juego 3840x2160 -> pantalla %dx%d\n", fw, fixed_3d,
+		            upscaler.empty() ? "TAA del juego" : (upscaler + (fixed_3d >= 2160 ? " (DLAA/AA nativo)" : "")).c_str(), sw, screen_h);
+		std::fflush(stdout);
 	}
 
 	// Launcher-souls.ps1 Start-Game's -Set switches, in its order.
@@ -1736,6 +1745,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (ds-pc-port12, Launcher-souls.ps1 of ds-pacefix-1029) The output resolution and the height the upscalers work from.
 	if (demons) {
 		env.Set("KYTY_OUTPUT_HEIGHT", std::to_string(res_out_h));
+		env.Set("KYTY_SCREEN_HEIGHT", std::to_string(screen_h)); // (modo-grafico 4k) la pantalla elegida (window.cpp)
 		env.Set("KYTY_DISPLAY_HEIGHT", std::to_string(res_out_h));
 		env.Set("KYTY_RES_UPSCALER", upscaler.empty() ? std::string("none") : std::string(res->id));
 	}
@@ -2386,9 +2396,12 @@ int Ps5Fixed3D(const std::string& mode) {
 int Fixed3DAt(const Settings& s, int out_h, bool* limited) {
 	if (limited != nullptr) *limited = false;
 	if (s.render3d <= 0) return 0;
-	if (out_h > 0 && s.render3d > out_h) {
+	// (modo-grafico 4k, 09/12) Sin recortar a la salida de pantalla: con modo grafico el frame del juego tras su
+	// reescalador es siempre 3840x2160 (ModeGameOutputHeight), asi que la 3D del modo (720-2160) nunca pasa de el.
+	(void)out_h;
+	if (s.render3d > 2160) {
 		if (limited != nullptr) *limited = true;
-		return out_h;
+		return 2160;
 	}
 	return s.render3d;
 }

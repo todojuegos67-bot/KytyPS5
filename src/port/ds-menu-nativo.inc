@@ -1403,6 +1403,36 @@ int Write(uint32_t key, int value) {
 	}
 	return written;
 }
+
+// (modo-grafico filas, 09/12) Log 20261209-220012-713: "MODELODLSS ?->?(!)": 20 rows in no widget list and not in S (its
+// int vector full: no room to append in place), so they kept showing their DefaultValue. As SetValue FUN_00fca030 does
+// (append when the key is not in the list), the entry {key, value} is appended in place to the list of the port page's
+// data source(s) - those whose list already holds a key of the port's rows - while its capacity (+0x128) has room. No
+// allocation (data only). Returns the lists appended to.
+int Append(uint32_t key, int value, const std::vector<uint32_t>& page_keys) {
+	const auto put = [](uint64_t at, const void* d, uint64_t n) {
+		return Libs::LibKernel::Memory::NativeMemoryEnabled() ? Libs::LibKernel::Memory::NativeOffloadWrite(at, d, n)
+		                                                      : Libs::LibKernel::Memory::TryWriteCpuBacking(at, d, n);
+	};
+	int done = 0;
+	for (const uint64_t ds: g_found) {
+		uint64_t v[3] {};
+		if (!IsDataSource(ds) || !R(ds + 0x118, v, 24) || v[1] < v[0] || v[2] < v[1] || (v[1] - v[0]) % 8 != 0 || (v[1] - v[0]) / 8 > 4096) continue;
+		std::vector<uint32_t> l((v[1] - v[0]) / 4);
+		if (l.empty() || !R(v[0], l.data(), l.size() * 4)) continue;
+		bool page = false, has = false;
+		for (size_t i = 0; i + 1 < l.size(); i += 2) {
+			if (l[i] == key) has = true;
+			for (const uint32_t k: page_keys)
+				if (l[i] == k) page = true;
+		}
+		if (!page || has || v[1] + 8 > v[2]) continue;
+		const uint32_t e[2] {key, static_cast<uint32_t>(value)};
+		const uint64_t end = v[1] + 8;
+		if (put(v[1], e, 8) && put(ds + 0x120, &end, 8)) done++;
+	}
+	return done;
+}
 } // namespace Widget
 
 // (modo-grafico) What a row shows: its widget list's value, else S's entry {key, 0xffffffff}, else -1 (DefaultValue).
@@ -1420,7 +1450,11 @@ int ShownValue(const char* id) {
 // own list (Widget::Write, read first). True when either took it.
 bool WriteRowInS(const char* id, int value) {
 	const bool in_s = WriteRowInSOnly(id, value);
-	return Widget::Write(RowKey(id), value) > 0 || in_s;
+	if (Widget::Write(RowKey(id), value) > 0 || in_s) return true;
+	// (modo-grafico filas, 09/12) In no list and S full: appended to the port page's widget list, as the game's SetValue.
+	std::vector<uint32_t> keys;
+	for (const auto& o: g_nrows) keys.push_back(RowKey(o.id));
+	return Widget::Append(RowKey(id), value, keys) > 0;
 }
 
 // (modo-grafico) The data sources of the page, found again (the page's objects are made when it opens).
@@ -1828,7 +1862,16 @@ void NativeTick() {
 					const bool ok   = WriteRowInS(o.id, want);
 					if (ok) o.last = want;
 				}
-				{ // (modo-grafico 3d) la 3D fija del modo, en vivo; por encima de la salida, la salida (el reescalador no la acepta)
+				{ // (modo-grafico 4k, 09/12) la 3D fija del modo, en vivo, sin recortarla a la pantalla: el frame del juego tras su
+					// reescalador sube a 3840x2160 (como el lanzador) si el arranque lo permite (SetOutputSizeLive llega hasta
+					// la altura del arranque); si no, en el proximo inicio (el lanzador ya lo pone a 2160 con modo).
+					namespace RS = Loader::DemonsSoulsRenderSize;
+					const char* why_out = nullptr;
+					if (RS::GameOutputHeight() != 0 && RS::GameOutputHeight() < 2160) {
+						why_out = RS::SetOutputSizeLive(2160);
+						std::printf("[modo-ps5] frame del juego %u -> 2160: %s\n", RS::GameOutputHeight(),
+						            why_out == nullptr ? "aplicado" : (std::string("NO (") + why_out + "): 4K en el proximo inicio").c_str());
+					}
 					bool           lim = false;
 					const uint32_t out = SrDisplayHeight();
 					const int      f   = Fixed3DAt(g_edit, static_cast<int>(out), &lim);
@@ -1839,10 +1882,19 @@ void NativeTick() {
 						if (uint32_t dw = 0, dh = 0; Libs::Graphics::FrameGen::DlssLiveRenderSize(static_cast<double>(out) / hh, &dw, &dh, Loader::DemonsSoulsRenderSize::GameOutputWidth(),
 						                                                                          Loader::DemonsSoulsRenderSize::GameOutputHeight()) && dh == hh) w = dw;
 					}
-					const bool ok = hh != 0 && hh != r0 && Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, w);
+					const bool ok = hh != 0 && (hh != r0 || why_out == nullptr) && Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, w);
 					if (ok) g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now(), res_changed = true;
 					std::printf("[modo-ps5] MODOPS5 %s: 3D fija %d, salida %u -> 3D %u -> %u%s (%s)\n", mode.c_str(), g_edit.render3d, out, r0, hh,
-					            lim ? ": mayor que la salida, limitada a ella" : "", hh == 0 ? "el modo no fija 3D" : hh == r0 ? "ya en uso" : ok ? "aplicada" : "NO aplicada");
+					            lim ? ": por encima de 4K, a 2160" : "", hh == 0 ? "el modo no fija 3D" : ok ? "aplicada" : hh == r0 ? "ya en uso" : "NO aplicada");
+					if (hh != 0) {
+						const auto sh = static_cast<int>(RS::g_swapchain_height.load());
+						const std::string fam = ResFamily(g_edit.res);
+						std::printf("[modo-ps5] 3D %ux%u -> reescalador %s -> frame juego %ux%u -> pantalla %dx%d\n",
+						            static_cast<uint32_t>(std::lround(hh * 16.0 / 9.0 / 2.0)) * 2u, hh,
+						            fam == "nativo" ? "TAA del juego" : (fam + (hh >= out ? " (DLAA/AA nativo)" : "")).c_str(),
+						            static_cast<uint32_t>(std::lround(out * 16.0 / 9.0 / 2.0)) * 2u, out,
+						            static_cast<int>(std::lround(sh * 16.0 / 9.0 / 2.0)) * 2, sh);
+					}
 				}
 				std::printf("[menu-nativo] MODOPS5 %s: convars, efectos, 3D del modo y filas con APLICAR (rt_off=%d); reescalador, FG, tope de FPS y Modo Souls los del "
 				            "jugador; reinicio: nada\n", mode.c_str(), PortLive::rt_off.load());

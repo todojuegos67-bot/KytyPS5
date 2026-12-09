@@ -1295,8 +1295,17 @@ void WindowContext::Run() {
 // desktop's refresh rate when the display has it at that size (else its highest), so the swapchain is made at it and
 // the display (or the GPU's scaler) fills the panel with it. False with no such mode (4K on a 1440 monitor without DSR
 // or VSR) or the desktop already at that height: the desktop's own size, as before.
+// (modo-grafico 4k, 09/12) KYTY_SCREEN_HEIGHT: the screen the player chose in the launcher (the game's frame,
+// KYTY_OUTPUT_HEIGHT, is 2160 with a graphics mode whatever the screen). Unset: KYTY_OUTPUT_HEIGHT as before.
+static int ScreenHeightWanted() {
+	if (const char* v = std::getenv("KYTY_SCREEN_HEIGHT"); v != nullptr && *v != '\0') {
+		const int h = std::atoi(v);
+		if (h >= 360 && h <= 4320) return h;
+	}
+	return static_cast<int>(Loader::DemonsSoulsRenderSize::RequestedOutputHeight());
+}
 static bool OutputDisplayMode(int display, SDL_DisplayMode& out) {
-	const auto      height = static_cast<int>(Loader::DemonsSoulsRenderSize::RequestedOutputHeight());
+	const auto      height = ScreenHeightWanted();
 	SDL_DisplayMode desktop {};
 	if (height == 0 || SDL_GetDesktopDisplayMode(display, &desktop) != 0 || desktop.h <= 0 || desktop.h == height) return false;
 	const double aspect = static_cast<double>(desktop.w) / desktop.h;
@@ -1432,7 +1441,13 @@ static void WindowCreate(WindowContext& context) {
 		const int       display = std::max(0, SDL_GetWindowDisplayIndex(context.window));
 		SDL_DisplayMode mode {}, desktop {};
 		SDL_GetDesktopDisplayMode(display, &desktop);
-		if (switch_display && OutputDisplayMode(display, mode)) {
+		// (modo-grafico 4k, 09/12) A screen above the desktop's (3840x2160 through NVIDIA DSR / AMD VSR on a 1440p
+		// desktop) is switched to by default, as any PC game does: the swapchain is then really 3840x2160. Below the
+		// desktop's, only with KYTY_OUTPUT_SWITCH_DISPLAY=1 (11-21: the desktop came out enlarged).
+		const int  wanted_h = ScreenHeightWanted();
+		const bool up       = wanted_h > desktop.h && !(std::getenv("KYTY_OUTPUT_SWITCH_DISPLAY") != nullptr &&
+		                                         std::getenv("KYTY_OUTPUT_SWITCH_DISPLAY")[0] == '0');
+		if ((switch_display || up) && OutputDisplayMode(display, mode)) {
 			// (Not minimized when another window - the metrics overlay, the launcher - takes the focus: the display
 			// stays at that mode with the game behind it, as with the desktop's full screen.)
 			SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
@@ -1441,21 +1456,20 @@ static void WindowCreate(WindowContext& context) {
 				context.graphic_ctx.screen_width  = static_cast<uint32_t>(mode.w);
 				context.graphic_ctx.screen_height = static_cast<uint32_t>(mode.h);
 				std::printf("Resolution: full screen at %dx%d, %d Hz (the display switched from the desktop's %dx%d for "
-				            "KYTY_OUTPUT_HEIGHT=%u; the swapchain is made at it)\n",
-				            mode.w, mode.h, mode.refresh_rate, desktop.w, desktop.h,
-				            Loader::DemonsSoulsRenderSize::RequestedOutputHeight());
+				            "the screen chosen, %d; the swapchain is made at it)\n",
+				            mode.w, mode.h, mode.refresh_rate, desktop.w, desktop.h, wanted_h);
 			} else {
 				std::printf("Resolution: the display could not switch to %dx%d (%s): full screen at the desktop's %dx%d\n",
 				            mode.w, mode.h, SDL_GetError(), desktop.w, desktop.h);
 				SDL_SetWindowFullscreen(context.window, static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN_DESKTOP));
 			}
 		} else {
-			std::printf("Resolution: KYTY_OUTPUT_HEIGHT=%u: %s; full screen at the desktop's %dx%d (the presenter scales "
+			std::printf("Resolution: screen %d (game frame %u): %s; full screen at the desktop's %dx%d (the presenter scales "
 			            "the game's frames to it)\n",
-			            Loader::DemonsSoulsRenderSize::RequestedOutputHeight(),
-			            desktop.h == static_cast<int>(Loader::DemonsSoulsRenderSize::RequestedOutputHeight())
-			                ? "the desktop is at that height"
-			                : "the display offers no mode of that height",
+			            wanted_h, Loader::DemonsSoulsRenderSize::RequestedOutputHeight(),
+			            desktop.h == wanted_h ? "the desktop is at that height"
+			            : wanted_h < desktop.h ? "below the desktop (KYTY_OUTPUT_SWITCH_DISPLAY=1 switches)"
+			                                   : "the display offers no mode of that height (DSR/VSR off?)",
 			            desktop.w, desktop.h);
 		}
 		std::fflush(stdout);
