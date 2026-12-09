@@ -18,6 +18,7 @@ void CambioResolucion(); // (sombras19) native/rn-sombras.cpp: las sombras nativ
 #include "common/virtualMemory.h" // (pantalla-vivo) Protect / FlushInstructionCache
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -403,6 +404,82 @@ static void InstallRenderSize(Program* program) {
 // 3840x2160 the video settings' setter, constructor and size query store in every mode's record (the size of the
 // upscaler's image and of the processing after it). The record's output - the interface layer and the flip image,
 // laid out for 3840x2160 - is kept: the game's composite scales the smaller frame into it (as the PS5's own 1440 3D).
+// (pantalla-vivo 3) KYTY_PANTALLA_VIVO=1: what the game makes ONCE is made at the largest output the live menu offers
+// (the display's height, at most 2160), the size in use stays the launcher's. [Ghidra 01.007.000]
+// - SuperResolution::InitContext FUN_00a528c0(ctx, 3840, 2160) from FUN_00a521a0 <- FUN_009e49c0 (once): its immediates
+//   at the maximum; the PSML packets and the mip bias take the size in use from g_output_live (libPsml.cpp).
+// - FUN_0090ab90(renderer, desc) fills the render target descriptor: desc[1..2] the 3D, desc[3..4] the fixed pair (the
+//   query's immediate), desc[5..6] the mode's output. Its callers: FUN_009fe5b0 and FUN_0097cdb0 (every frame / every
+//   mode change) and the two constructors that keep what they make: FUN_00bd0eb0 (call at 0xbd0f9f; desc[1..4] / 4 ->
+//   FUN_0091d370 + FUN_0091d090 in the pool _DAT_02f0acf8 -> this[0x48], this[0x49]) and FUN_00dedb80 (call at
+//   0xdedc59; FUN_0091d090 -> this[0x498]). Only those two calls see the maximum in desc[3..4] (hook on FUN_0090ab90 by
+//   its return address); the per-frame callers see the size in use, as the four renderer targets FUN_0090c430 remakes.
+static uint32_t g_max_output_width = 0, g_max_output_height = 0;
+namespace PantallaMax {
+#ifndef KYTY_SYSV_ABI
+#define KYTY_SYSV_ABI __attribute__((sysv_abi))
+#endif
+constexpr uint64_t kEb = 0x900000000ull, kQuery = 0x90ab90, kRetBloom = 0xbd0f9f + 5, kRetFull = 0xdedc59 + 5;
+using Fn = void(KYTY_SYSV_ABI*)(uint64_t, uint32_t*);
+static Fn                    g_original = nullptr;
+static std::atomic<uint32_t> g_hits {0};
+// The prologue's first 12 bytes (mov r8d,[rdi+0x3c]; mov edx,[rdi+0x40]; xor eax,eax; dec r8d): no RIP-relative, no
+// jump; the trampoline returns to 0x90ab9c through r11 (rax already holds the function's 0 there).
+constexpr uint8_t kPrologue[12] {0x44, 0x8b, 0x47, 0x3c, 0x8b, 0x57, 0x40, 0x31, 0xc0, 0x41, 0xff, 0xc8};
+static KYTY_SYSV_ABI void Hook(uint64_t renderer, uint32_t* desc) {
+	g_original(renderer, desc);
+	const auto ret = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+	if ((ret == kEb + kRetBloom || ret == kEb + kRetFull) && desc != nullptr && g_max_output_height != 0) {
+		desc[3] = g_max_output_width, desc[4] = g_max_output_height;
+		g_hits.fetch_add(1, std::memory_order_relaxed);
+		std::printf("[pantalla-vivo] %s crea sus render targets a la salida maxima %ux%u (una vez)\n",
+		            ret == kEb + kRetBloom ? "FUN_00bd0eb0 (1/4, this[0x48]/[0x49])" : "FUN_00dedb80 (this[0x498])",
+		            g_max_output_width, g_max_output_height);
+		std::fflush(stdout);
+	}
+}
+static bool Install() {
+	namespace VM = Common::VirtualMemory;
+	auto* site = reinterpret_cast<uint8_t*>(kEb + kQuery);
+	const auto* b = reinterpret_cast<const uint8_t*>(kEb + 0xbd0f9f);
+	const auto* f = reinterpret_cast<const uint8_t*>(kEb + 0xdedc59);
+	const auto  target = [](const uint8_t* call) {
+		int32_t rel = 0;
+		std::memcpy(&rel, call + 1, 4);
+		return reinterpret_cast<uint64_t>(call) + 5 + static_cast<int64_t>(rel);
+	};
+	if (std::memcmp(site, kPrologue, sizeof(kPrologue)) != 0 || b[0] != 0xe8 || f[0] != 0xe8 || target(b) != kEb + kQuery ||
+	    target(f) != kEb + kQuery)
+		return false;
+	const uint64_t t = VM::Alloc(0, 64, VM::Mode::ExecuteReadWrite);
+	if (t == 0) return false;
+	auto*          tr   = reinterpret_cast<uint8_t*>(t);
+	const uint64_t back = kEb + kQuery + sizeof(kPrologue);
+	std::memcpy(tr, kPrologue, sizeof(kPrologue));
+	tr[12] = 0x49, tr[13] = 0xbb; // movabs r11, back; jmp r11
+	std::memcpy(tr + 14, &back, 8);
+	tr[22] = 0x41, tr[23] = 0xff, tr[24] = 0xe3;
+	(void)VM::FlushInstructionCache(t, 64);
+	g_original = reinterpret_cast<Fn>(t);
+	uint8_t        patch[12];
+	const uint64_t dest = reinterpret_cast<uint64_t>(&Hook);
+	patch[0] = 0x48, patch[1] = 0xb8; // movabs rax, Hook; jmp rax
+	std::memcpy(patch + 2, &dest, 8);
+	patch[10] = 0xff, patch[11] = 0xe0;
+	VM::Mode old = VM::Mode::ExecuteRead;
+	if (!VM::Protect(kEb + kQuery, sizeof(patch), VM::Mode::ExecuteReadWrite, &old)) return false;
+	std::memcpy(site, patch, sizeof(patch));
+	(void)VM::Protect(kEb + kQuery, sizeof(patch), old);
+	(void)VM::FlushInstructionCache(kEb + kQuery, sizeof(patch));
+	return true;
+}
+} // namespace PantallaMax
+
+static bool PantallaVivoOn() {
+	const char* on = std::getenv("KYTY_PANTALLA_VIVO");
+	return on != nullptr && std::strcmp(on, "1") == 0;
+}
+
 static void InstallOutputSize(Program* program) {
 	const uint32_t height = RequestedOutputHeight();
 	const uint32_t width  = RequestedOutputWidth();
@@ -430,8 +507,27 @@ static void InstallOutputSize(Program* program) {
 		return;
 	}
 	// mov esi, width; mov edx, height (InitContext's arguments).
-	std::memcpy(reinterpret_cast<void*>(contexts[0] + 1), &width, sizeof(width));
-	std::memcpy(reinterpret_cast<void*>(contexts[0] + 6), &height, sizeof(height));
+	// (pantalla-vivo 3) the largest the live menu offers: the display's height (its 16:9 width), at most 2160.
+	uint32_t max_h = height, max_w = width;
+	if (PantallaVivoOn()) {
+		const uint32_t display_h = std::min(LocalPlatform::DisplayHeight(nullptr), OutputHeight);
+		if (display_h > height) {
+			const uint32_t w = static_cast<uint32_t>(std::lround(display_h * 16.0 / 9.0 / 2.0)) * 2u;
+			if (PantallaMax::Install()) {
+				max_h = display_h, max_w = w;
+				g_max_output_width = w, g_max_output_height = display_h;
+				Libs::Graphics::SuperResolution::g_output_live.store(static_cast<uint64_t>(width) << 32u | height,
+				                                                     std::memory_order_relaxed);
+				std::printf("[pantalla-vivo] maximo en vivo %ux%u (pantalla): contexto del reescalador (FUN_00a528c0) y los RT "
+				            "de FUN_00bd0eb0 / FUN_00dedb80 a ese tamano; en uso %ux%u\n",
+				            w, display_h, width, height);
+			} else {
+				std::printf("[pantalla-vivo] FUN_0090ab90 / sus llamadas con otros bytes: maximo en vivo = la del arranque\n");
+			}
+		}
+	}
+	std::memcpy(reinterpret_cast<void*>(contexts[0] + 1), &max_w, sizeof(max_w));
+	std::memcpy(reinterpret_cast<void*>(contexts[0] + 6), &max_h, sizeof(max_h));
 	// The three mov r64, height << 32 | width.
 	const uint64_t pair = static_cast<uint64_t>(height) << 32u | width;
 	std::memcpy(reinterpret_cast<void*>(setter[0] + 6), &pair, sizeof(pair));
@@ -564,7 +660,7 @@ const char* SetOutputSizeLive(uint32_t height) {
 	// and the objects FUN_00b93c50's constructor builds from the size query (FUN_00bd0eb0's quarter-size targets,
 	// FUN_00dedb80). Below the size they were made for they still hold it; above it they would be written past: a bigger
 	// frame than the one the game started with waits for the next start.
-	if (height == 0 || height > BootOutputHeight()) return "mayor que la del arranque (lo que el juego hizo una vez al arrancar es de ese tamano)";
+	if (height == 0 || height > BootOutputHeight()) return "mayor que el maximo (lo que el juego hizo una vez al arrancar es de ese tamano: la pantalla, o la del arranque)";
 	if (height < 360) return "menor de 360";
 	const uint32_t width = static_cast<uint32_t>(std::lround(height * 16.0 / 9.0 / 2.0)) * 2u;
 	const uint32_t ow = g_game_output_width != 0 ? g_game_output_width : OutputWidth;
@@ -596,7 +692,8 @@ void Install(Program* program) {
 	FindLive(program); // (menu-nativo-ui; nothing without KYTY_MENU_NATIVO=1)
 	InstallRenderSize(program);
 	InstallOutputSize(program);
-	g_boot_output_height = g_game_output_height != 0 ? g_game_output_height : OutputHeight; // (pantalla-vivo)
+	g_boot_output_height = g_max_output_height != 0 ? g_max_output_height // (pantalla-vivo 3) the hook's maximum
+	                       : g_game_output_height != 0 ? g_game_output_height : OutputHeight; // (pantalla-vivo)
 	// The start-up summary: what the launcher asked for and what the game, the upscaler and the swapchain make.
 	const bool  trinity = DemonsSoulsSuperResolution::Active();
 	const auto  render  = g_render.height != 0 ? g_render

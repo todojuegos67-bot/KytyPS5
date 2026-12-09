@@ -1086,7 +1086,7 @@ void InstallNative() {
 			for (size_t i = 0; i < g_screen_ids.size(); i++) g_screen_choices.push_back({g_screen_ids[i].c_str(), g_screen_labels[i].c_str()});
 			for (auto& r: g_nrows)
 				if (r.live == 's') r.choices = g_screen_choices.empty() ? nullptr : g_screen_choices.data(), r.count = static_cast<int>(g_screen_choices.size());
-			std::printf("[pantalla-vivo] Resolucion de pantalla: EN VIVO (KYTY_PANTALLA_VIVO=1), %zu opciones de 360 a %u (la del arranque), en uso %s\n",
+			std::printf("[pantalla-vivo] Resolucion de pantalla: EN VIVO (KYTY_PANTALLA_VIVO=1), %zu opciones de 360 a %u (el maximo: la pantalla con pantalla-vivo 3, si no la del arranque), en uso %s\n",
 			            g_screen_choices.size(), boot, in_use.c_str());
 		} else {
 			std::string label = in_use;
