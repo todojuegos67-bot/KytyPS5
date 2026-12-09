@@ -1,4 +1,5 @@
 #include "local/obtain-rapido.h"
+#include "local/piel-sombras.h" // (12-09f: salidas de skinning leidas por las sombras nativas)
 #include "local/faltas-reciclado.h" // (sync3)
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "local/envio1.h"
@@ -1795,6 +1796,7 @@ void BufferCache::DeleteBuffer(BufferId id) {
 			g_bufram.pop_back();
 		}
 	}
+	PielSombras::Muere(static_cast<VkBuffer>(buffer->Handle())); // (12-09f: ninguna sombra nueva lo coge)
 	Unregister(id);
 	// KYTY_READBACK_QUEUE: a copy on the transfer queue may still read it after the graphics timeline
 	// passes (it waits on that timeline only for the bytes' last writer). Freed then, its memory was
@@ -8138,6 +8140,8 @@ void BufferCache::EraseRetired() {
 	const Par2::Immediate par2_now; // (par2 fase 2: drena la LRU diferida; aqui dentro todo al momento)
 	std::erase_if(m_retired, [&](const auto& retired) {
 		if (!Spec::PacketsPassed(retired.second)) return false;
+		// (12-09f) una lista de sombras nativas en vuelo aun lo lee como vertex buffer: se destruye en otra pasada.
+		if (PielSombras::Fijado(static_cast<VkBuffer>(m_slot_buffers[retired.first].Handle()))) return false;
 		// (A defragmentation move's new buffer destroyed before its pass ended: the pass frees the moved allocation, or,
 		// ending on the worker thread, Defragment once it ended. Defragment.)
 		for (const auto& move: m_defrag_moves) {
@@ -8172,7 +8176,7 @@ bool BufferCache::MoveSpilledBufferBack() {
 		const auto& buffer = m_slot_buffers[spilled];
 		if (!buffer.bda_read && m_lru_cache.TickOf(buffer.lru_id) + InUseTicks < m_gc_tick) continue;
 		needed += buffer.Size();
-		if (!fits && buffer.Size() + Headroom <= room) {
+		if (!fits && buffer.Size() + Headroom <= room && !PielSombras::Usado(static_cast<VkBuffer>(buffer.Handle()))) {
 			id   = spilled;
 			fits = true;
 		}
@@ -8324,6 +8328,12 @@ void BufferCache::Defragment(uint64_t tick) {
 		const auto id  = BufferId {static_cast<uint32_t>(key >> 32u), static_cast<uint32_t>(key)};
 		auto*      old = key != 0 ? m_slot_buffers.try_get(id) : nullptr;
 		if (old == nullptr || old->Allocation() != move.srcAllocation) {
+			move.operation = VMA_DEFRAGMENTATION_MOVE_OPERATION_IGNORE;
+			timed.ignored++;
+			m_defrag_ignored++;
+			continue;
+		}
+		if (PielSombras::Usado(static_cast<VkBuffer>(old->Handle()))) { // (12-09f: lo leen / leeran las sombras nativas)
 			move.operation = VMA_DEFRAGMENTATION_MOVE_OPERATION_IGNORE;
 			timed.ignored++;
 			m_defrag_ignored++;

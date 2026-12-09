@@ -560,9 +560,18 @@ constexpr uint64_t kAnTramo = uint64_t {16} << 20u; // por fotograma (4 tramos =
 
 // (12-09f, log 20261209-103526-572: "entradas 0xb vistas 0" en toda la partida) [Ghidra] la cola no es unica: 0xaab5d0
 // recorre ranuras de 0x58 B en ren+0x228ed0+i*0x58 (vector en +0x28/+0x30) y 0xaa79e0 traslada bloques 0x228dxx ->
-// 0x228exx: cuando corren las cascadas la ranura que leyo 0xabe120 (+0x228ef8) ya esta vaciada/rotada. Pendiente: leer la
-// ranura correcta (sin coger la del fotograma siguiente). Hasta entonces las "viejas sin copia" siguen al juego (sin pose
-// antigua: sin parpadeo).
+// 0x228exx: cuando corren las cascadas la ranura que leyo 0xabe120 (+0x228ef8) ya esta vaciada/rotada.
+// (12-09f) [Ghidra] Son 20 colas de 0x58 B (ren+0x228ed0+i*0x58): +0x00/+0x08/+0x10 vector de ENTRADA (0x9f3060 empuja,
+// candado en +0x50; 0xabe040/0xabdf80/... -> cola 0), +0x28/+0x30 vector de CONSUMO (0xabe120 lo recorre). El intercambio
+// esta al final de 0xaad610 (codigo en 0xaad77f, igual que 0xaab800): consumo <- entrada, y la entrada pasa a reusar el
+// array del consumo viejo con fin = inicio (la CUENTA de lo procesado se pierde y el array se pisa con los empujes nuevos).
+// 0xaad610 lo llama 0x9fe5b0 (paso de fotograma del bucle principal, desde 0x97d320 / 0xb26030), no la cadena
+// 0xa14886 -> 0xa16a20 -> 0xabe120 de las cascadas: corre en paralelo con los jobs de render, por eso al llegar las
+// cascadas el consumo ya es el del fotograma siguiente. La FUENTE no queda en ningun sitio estable: 0x9f8380 la mete en un
+// V# en la pila (0x909460) y 0x914b90 la graba en la DCB (compute de copia). Leer la cola aqui no es seguro (cuenta
+// perdida, array pisado en otro hilo): las "viejas sin copia" siguen al juego (sin pose antigua: sin parpadeo). Via
+// correcta pendiente: la misma que skin_gpu (piel-sombras.h): el destino de esa copia en la cache, registrado por el hilo
+// de render al ejecutar la copia, que en la GPU va antes del ancla.
 void EscanearCola(uint64_t fot) { // (con g_an.mx) las entradas 0xb de posicion de la cola de ESTE fotograma
 	if (g_an.fot_cola == fot) return;
 	g_an.fot_cola = fot;
@@ -762,7 +771,6 @@ bool Anotar(Cas& s, uint64_t e) {
 	uint64_t vtab = cmesh + 0x238;
 	int      modo_v = 0; // 0 estatica (MallasPuras), 1 vieja (CopiaDe del destino), 2 reciente (anillo desde la fuente),
 	                     // 3 skinning de GPU hecho en NATIVO este fotograma (salida de piel-sombras.h)
-	uint32_t piel_k = 0;
 	uint32_t sello = 0, fot = 0;
 	if (anim != 0) {
 		uint32_t st[2] {};
@@ -783,7 +791,6 @@ bool Anotar(Cas& s, uint64_t e) {
 			uint64_t copias = 0;
 			if (!Lee(copias, sub + 0x30) || copias == 0) return mal(MOtro);
 			vtab   = copias + (st[0] < st[1] ? 0x60u : 0u);
-			piel_k = st[0] < st[1] ? 1u : 0u;
 			sello  = ult;
 			if (modo_v == 3) {
 				// (skinning) la salida nativa del compute de ESTE fotograma (0x9f8930 sube el sello a fot al encolarlo)
@@ -984,8 +991,10 @@ bool Anotar(Cas& s, uint64_t e) {
 		PielPuraHechoInfo pi;
 		const uint64_t    fr    = PielPuraFotogramaRender();
 		uint64_t          clave = 0;
+		// (12-09f) Gate 2 = el VkBuffer REAL de la cache donde el compute escribe (via b de piel-sombras.h, sin copia); el
+		// sello == fot de arriba asegura que el compute de ESTE fotograma esta encolado antes del ancla.
 		if (!PielPuraHecho(vbase, &pi) || pi.fotograma == 0 || pi.fotograma + 1 < fr || pi.nverts < v[2] ||
-		    !PielSombras::Buscar(sub, piel_k, fot, vbytes, d.vb, d.vo, clave))
+		    !PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave))
 			return mal(MSkinGpu);
 		s.pieles.push_back(clave);
 		if (d.vo % 4 != 0) return mal(MIndice);
@@ -1140,13 +1149,15 @@ void Informe() {
 			at += static_cast<size_t>(std::snprintf(mot + at, sizeof(mot) - at, " %s %.1f", kMotivo[m], static_cast<double>(q.motivo[m].load()) / L));
 		std::printf("[sombras-puras] cascada %d: pases %llu | draws de listas 0/1/3 por pase: NATIVOS %.1f, al juego %.1f (de %.1f) | "
 		            "ms por pase (gancho entero) %.3f | listas %llu, anclas %llu, sin ancla (devueltas al juego) %llu, sin destino %llu, "
-		            "sin lista %llu | sesgo pendiente %.3f constante %.3f | al juego por motivo y pase:%s\n",
+		            "sin lista %llu | sesgo pendiente %.3f constante %.3f | skin_gpu: bufer sustituido en vuelo %llu | al juego por "
+		            "motivo y pase:%s\n",
 		            i, static_cast<unsigned long long>(q.llamadas.load()), static_cast<double>(q.nativos.load()) / L,
 		            static_cast<double>(q.juego.load()) / L, static_cast<double>(q.entradas.load()) / L,
 		            static_cast<double>(q.grab_ns.load()) / 1e6 / L, static_cast<unsigned long long>(q.listas.load()),
 		            static_cast<unsigned long long>(q.anclas.load()), static_cast<unsigned long long>(q.anclas_mal.load()),
 		            static_cast<unsigned long long>(q.sin_destino.load()), static_cast<unsigned long long>(q.sin_lista.load()),
-		            static_cast<double>(q.slope.load()), static_cast<double>(q.cte.load()), mot);
+		            static_cast<double>(q.slope.load()), static_cast<double>(q.cte.load()),
+		            static_cast<unsigned long long>(PielSombras::G().sustituidos.load(std::memory_order_relaxed)), mot);
 		const double ms = 1e6 * L, tot = static_cast<double>(q.grab_ns.load()) / ms;
 		const double an = static_cast<double>(q.anot_ns.load()) / ms, li = static_cast<double>(q.lista_ns.load()) / ms;
 		const double vk = static_cast<double>(q.vk_ns.load()) / ms, de = static_cast<double>(q.devolver_ns.load()) / ms;

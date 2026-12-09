@@ -22,6 +22,7 @@
 #include "gpu_blit_shaders/gpu_piel_pura_spv.h"
 #include "gpu_blit_shaders/gpu_piel_pura_morph_spv.h"
 #include "native/piel-pura-hecho.h"
+#include "local/piel-sombras.h"
 
 namespace PielPuraNat {
 
@@ -436,6 +437,9 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 			if (!x.busy) r = &x;
 	const bool muestra = r != nullptr;
 	buffer.EndRendering(); // (como el camino normal antes de PrepareBindings: las subidas no van dentro de un pase)
+	VkBuffer     alta_buf   = VK_NULL_HANDLE; // (piel-sombras: el destino REAL de la posicion, para las sombras)
+	VkDeviceSize alta_off   = 0;
+	uint64_t     alta_bytes = 0;
 	for (int i = 0; i < nb; ++i) {
 		const uint64_t size  = v[i].Stride() != 0 ? uint64_t {v[i].NumRecords()} * v[i].Stride() : v[i].NumRecords();
 		const uint64_t base  = v[i].Base48();
@@ -451,6 +455,7 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 		if (i == 2 && adj % 16 != 0) return no(P::MAlinea);
 		if (i >= 7 && adj % 4 != 0) return no(P::MAlinea);
 		info[i] = {b->Handle(), aligned, range};
+		if (i == 5) alta_buf = static_cast<VkBuffer>(b->Handle()), alta_off = off, alta_bytes = size; // (piel-sombras)
 		pc[i * 4 + 0] = static_cast<uint32_t>(adj);
 		pc[i * 4 + 1] = v[i].Stride();
 		pc[i * 4 + 2] = (i == 7 || i == 9) ? static_cast<uint32_t>(std::min<uint64_t>(size, 0xffffffffu)) : v[i].NumRecords(); // (b7/b9 crudos: bytes)
@@ -519,5 +524,8 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 	// (API para las sombras, native/piel-pura-hecho.h: esta submalla, por la base de su salida de posicion, quedo hecha
 	// en nativo en este fotograma.)
 	P::MarcaHecho(v[5].Base48(), v[6].Base48(), context.FrameNumber() + 1u, nverts); // (+1: 0 = nunca)
+	// (12-09f, local/piel-sombras.h) el VkBuffer de la cache que este compute acaba de escribir (posicion): las sombras lo
+	// leen como vertex buffer en el ancla de la cascada (despues en la DCB), sin copia.
+	PielSombras::Alta(v[5].Base48(), context.FrameNumber() + 1u, alta_buf, alta_off, alta_bytes, v[5].Stride());
 	return true;
 }

@@ -6,21 +6,27 @@
 // (sub+0x30 + k*0x60, tabla de V# en +0x58, posicion en +0x10) y queda en la DCB ANTES del ancla de la cascada.
 //
 // ORDEN: las sombras graban su lista en el hilo del juego (al volver de 0xa13e60) y la ejecutan en el ancla de la DCB; el
-// skinning nativo se ejecuta cuando el emulador procesa esa DCB, es decir DESPUES de grabar las sombras pero ANTES del
-// ancla en la GPU (mismo orden de la DCB). Por eso la sombra no puede esperar a "skinning hecho este fotograma" en la CPU:
-// enlaza el DESTINO FIJO que el skinning nativo escribira para esa (submalla, copia k). Contrato para el skinning:
-//  1) Por cada (submalla, k) que haga en nativo, un VkBuffer propio ESTABLE (vive mientras viva la submalla; si cambia, se
-//     da de baja con Baja() y se espera a que no quede ninguna lista en vuelo: fijas == 0) con la posicion en float3
-//     (stride 12, mismo orden de vertices que el V# del juego).
-//  2) Alta(sub, k, ...) en el hilo del juego, al encolar su dispatch nativo de ESE fotograma (antes que 0xa13e60), con
-//     `fot` = *(rc[2]+0x78) del fotograma (el mismo sello que 0x9f8930 deja en anim+0x1c/+0x20).
-//  3) El dispatch nativo termina con una barrera COMPUTE_SHADER write -> VERTEX_ATTRIBUTE_INPUT read (las sombras la
-//     ponen tambien al abrir su lista).
-//  4) Si ese fotograma el skinning de la submalla vuelve al emulador, NO se llama Alta: la sombra va al juego (sin pose
-//     vieja, sin parpadeo).
-// Sombras: Buscar(sub, k, fot, bytes) -> solo si hubo Alta en ESE fotograma; fija la entrada hasta Soltar (AlReciclar).
+// skinning nativo se ejecuta cuando el emulador procesa esa DCB, DESPUES de grabar las sombras pero ANTES del ancla en la
+// GPU (mismo orden de la DCB, barrera compute -> vertex de e69242027 al abrir la lista).
+//
+// (12-09f) VIA ELEGIDA (b): sin bufer propio ni segunda escritura. El destino del compute de skinning es el bufer REAL de
+// la cache (ObtainBuffer de la base48 del V# de posicion = *(sub+0x30)+k*0x60 -> tabla +0x58 -> V# +0x10). Esa direccion
+// es fija por (submalla, k) mientras viva la submalla (doble copia k = 0/1 que alterna), y el bufer de la cache que la
+// cubre tambien, salvo que la cache lo borre/sustituya (DeleteBuffer: GC, JoinOverlap, defrag, spill). La sombra lee como
+// vertex buffer la salida del compute de ESTE fotograma en ese mismo VkBuffer: no hay copia.
+//  - Clave: base48 de la salida de posicion (identifica (sub, k); la misma de native/piel-pura-hecho.h).
+//  - Alta (hilo de render, tras cada dispatch nativo): VkBuffer + offset de la cache para esa base.
+//  - "Este fotograma": la sombra exige en el hilo del juego sello == fot (0x9f8930 encolo el compute de (sub, k) en ESTE
+//    fotograma, antes del ancla) y aqui que el skinning nativo de esa base sea del fotograma de render actual o el
+//    anterior (el compute nativo de este fotograma aun no se ha procesado cuando se graba la sombra).
+//  - Ciclo de vida: BufferCache::DeleteBuffer llama a Muere(handle): ninguna sombra nueva lo coge. Las listas en vuelo lo
+//    tienen fijado (Fijar/Soltar por handle, soltado en AlReciclar cuando la GPU acabo con la lista) y EraseRetired NO
+//    destruye un VkBuffer fijado (Fijado(handle)): nunca un bufer liberado. Defrag y spill no mueven un bufer fijado.
+//  - Pose de otro fotograma: solo si la cache sustituye el bufer entre la grabacion y el ancla (JoinOverlap del mismo
+//    rango); Muere cuenta esos casos en `sustituidos` (log) para verlo.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
@@ -36,53 +42,95 @@ struct Salida {
 	VkDeviceSize offset = 0;
 	uint64_t     bytes  = 0;
 	uint32_t     stride = 12;
-	uint32_t     fot    = 0; // fotograma del ultimo dispatch nativo encolado
-	uint32_t     fijas  = 0;
+	uint64_t     fot    = 0; // fotograma de render (+1) del ultimo dispatch nativo
 };
 
 struct Tabla {
-	std::mutex                         mx;
-	std::unordered_map<uint64_t, Salida> t; // clave = sub ^ (k << 60)
+	std::mutex                             mx;
+	std::unordered_map<uint64_t, Salida>   t;     // base48 de la salida de posicion -> salida
+	std::unordered_map<uint64_t, uint32_t> fijas; // VkBuffer -> listas de sombras en vuelo que lo leen
+	std::unordered_map<uint64_t, uint32_t> usos;  // VkBuffer -> entradas de t que lo usan (Muere rapido)
+	std::atomic<uint64_t>                  sustituidos {0};
+	std::atomic<bool>                      hay_fijas {false};
 };
 inline Tabla& G() {
 	static Tabla g;
 	return g;
 }
-inline uint64_t Clave(uint64_t sub, uint32_t k) { return (sub & 0x0fffffffffffffffull) | (uint64_t {k & 3u} << 60u); }
+inline uint64_t H(VkBuffer b) { return reinterpret_cast<uint64_t>(b); }
+inline void     QuitaUso(Tabla& g, VkBuffer b) {
+	if (auto u = g.usos.find(H(b)); u != g.usos.end() && --u->second == 0) g.usos.erase(u);
+}
 
-// (skinning nativo) dispatch encolado este fotograma para (sub, k) con salida en buf+offset.
-inline void Alta(uint64_t sub, uint32_t k, uint32_t fot, VkBuffer buf, VkDeviceSize offset, uint64_t bytes, uint32_t stride = 12) {
-	std::lock_guard lk(G().mx);
-	Salida& s = G().t[Clave(sub, k)];
-	s.buf = buf, s.offset = offset, s.bytes = bytes, s.stride = stride, s.fot = fot;
-}
-// (skinning nativo) la salida deja de existir. false: aun fijada por listas en vuelo (reintentar al reciclar).
-inline bool Baja(uint64_t sub, uint32_t k) {
-	std::lock_guard lk(G().mx);
-	auto it = G().t.find(Clave(sub, k));
-	if (it == G().t.end()) return true;
-	if (it->second.fijas != 0) {
-		it->second.fot = 0; // (ya no se entrega a nadie)
-		return false;
+// (skinning nativo, hilo de render) la salida de posicion `base` quedo escrita por el compute nativo en buf+offset.
+inline void Alta(uint64_t base, uint64_t fot, VkBuffer buf, VkDeviceSize offset, uint64_t bytes, uint32_t stride) {
+	Tabla&          g = G();
+	std::lock_guard lk(g.mx);
+	Salida&         s = g.t[base];
+	if (s.buf != buf) {
+		if (s.buf != VK_NULL_HANDLE) QuitaUso(g, s.buf);
+		++g.usos[H(buf)];
 	}
-	G().t.erase(it);
-	return true;
+	s.buf = buf, s.offset = offset, s.bytes = bytes, s.stride = stride, s.fot = fot;
+	if (g.t.size() > 32768) { // (submallas que ya no se dibujan: fuera las de hace > 64 fotogramas)
+		for (auto it = g.t.begin(); it != g.t.end();) {
+			if (it->second.fot + 64 < fot) {
+				QuitaUso(g, it->second.buf);
+				it = g.t.erase(it);
+			} else {
+				++it;
+			}
+		}
+	}
 }
-// (sombras) la salida nativa de (sub, k) de ESTE fotograma, fijada. Soltar con Soltar(clave).
-inline bool Buscar(uint64_t sub, uint32_t k, uint32_t fot, uint64_t bytes, VkBuffer& b, VkDeviceSize& o, uint64_t& clave) {
-	std::lock_guard lk(G().mx);
-	clave   = Clave(sub, k);
-	auto it = G().t.find(clave);
-	if (it == G().t.end() || fot == 0 || it->second.fot != fot || it->second.stride != 12 || it->second.bytes < bytes ||
-	    it->second.buf == VK_NULL_HANDLE)
+// (BufferCache::DeleteBuffer, hilo de render) el VkBuffer deja de ser el de su rango: nadie mas lo coge.
+inline void Muere(VkBuffer buf) {
+	Tabla&          g = G();
+	std::lock_guard lk(g.mx);
+	if (g.usos.find(H(buf)) == g.usos.end()) return;
+	g.usos.erase(H(buf));
+	for (auto it = g.t.begin(); it != g.t.end();) {
+		if (it->second.buf == buf) {
+			it = g.t.erase(it);
+		} else {
+			++it;
+		}
+	}
+	if (g.fijas.find(H(buf)) != g.fijas.end()) g.sustituidos.fetch_add(1, std::memory_order_relaxed);
+}
+// (BufferCache: EraseRetired / defrag / spill) true: una lista de sombras en vuelo aun lo lee; no destruir ni mover.
+inline bool Fijado(VkBuffer buf) {
+	Tabla& g = G();
+	if (!g.hay_fijas.load(std::memory_order_acquire)) return false;
+	std::lock_guard lk(g.mx);
+	return g.fijas.find(H(buf)) != g.fijas.end();
+}
+// (BufferCache: defrag / spill) true: salida de skinning que las sombras leen (o fijada): no moverla de VkBuffer, que el
+// compute del fotograma siguiente escribiria en el nuevo y una lista ya grabada leeria el viejo (pose de otro fotograma).
+inline bool Usado(VkBuffer buf) {
+	Tabla&          g = G();
+	std::lock_guard lk(g.mx);
+	return g.usos.find(H(buf)) != g.usos.end() || g.fijas.find(H(buf)) != g.fijas.end();
+}
+// (sombras, hilo del juego) la salida nativa de `base` si es del fotograma de render `fr` o el anterior; fija el VkBuffer.
+// `ficha` para Soltar.
+inline bool Buscar(uint64_t base, uint64_t fr, uint64_t bytes, VkBuffer& b, VkDeviceSize& o, uint64_t& ficha) {
+	Tabla&          g = G();
+	std::lock_guard lk(g.mx);
+	auto            it = g.t.find(base);
+	if (it == g.t.end() || it->second.fot == 0 || it->second.fot + 1 < fr || it->second.stride != 12 ||
+	    it->second.bytes < bytes || it->second.buf == VK_NULL_HANDLE || it->second.offset % 4 != 0)
 		return false;
-	++it->second.fijas;
-	b = it->second.buf, o = it->second.offset;
+	b = it->second.buf, o = it->second.offset, ficha = H(b);
+	++g.fijas[ficha];
+	g.hay_fijas.store(true, std::memory_order_release);
 	return true;
 }
-inline void Soltar(uint64_t clave) {
-	std::lock_guard lk(G().mx);
-	if (auto it = G().t.find(clave); it != G().t.end() && it->second.fijas != 0) --it->second.fijas;
+inline void Soltar(uint64_t ficha) {
+	Tabla&          g = G();
+	std::lock_guard lk(g.mx);
+	if (auto it = g.fijas.find(ficha); it != g.fijas.end() && --it->second == 0) g.fijas.erase(it);
+	if (g.fijas.empty()) g.hay_fijas.store(false, std::memory_order_release);
 }
 
 } // namespace PielSombras
