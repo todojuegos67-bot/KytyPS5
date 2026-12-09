@@ -1184,14 +1184,15 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	// (piel-pura modo 2, KYTY_PIEL_PURA=2; pielPura.inc) El CS de skinning cs_4c68b8a405db2693 con el compute propio, en
 	// este punto del envio, sin la traduccion del emulador. Apagado: una lectura de un int estatico.
+	PielPuraNat::TiempoEmu piel_t_emu; // (12-09b: coste del camino del emulador para estos CS, hasta el final)
 	PielPuraNat::Pendiente piel_pend; // (solo verificacion: se copia tras el dispatch del juego, al salir)
+	uint64_t               piel_hash = 0;
 	if (PielPuraNat::Modo() != 0 && Role() == 0 && Spec::Current() == nullptr && indirect_args == 0 &&
 	    (mode & (1u << 5u)) == 0 && sh_ctx.GetCs().cs_regs.data_addr != 0 && ShaderAddressValid(sh_ctx.GetCs().cs_regs.data_addr) &&
-	    (ShaderHashAt(sh_ctx.GetCs().cs_regs.data_addr) == PielPuraNat::kHash ||
-	     ShaderHashAt(sh_ctx.GetCs().cs_regs.data_addr) == PielPuraNat::kHash2)) {
+	    ((piel_hash = ShaderHashAt(sh_ctx.GetCs().cs_regs.data_addr)) == PielPuraNat::kHash || piel_hash == PielPuraNat::kHash2)) {
 		bool hecho = false;
 		{
-			const bool morph = ShaderHashAt(sh_ctx.GetCs().cs_regs.data_addr) == PielPuraNat::kHash2;
+			const bool morph = piel_hash == PielPuraNat::kHash2;
 			const RenderLockGuard piel_lock(m_context.GetMutex());
 			hecho = PielPuraDispatch(m_context, buffer, sh_ctx, thread_group_x, thread_group_y, thread_group_z, morph, piel_pend);
 		}
@@ -1200,6 +1201,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			m_context.GetCommandScheduler().CompleteDispatch();
 			return;
 		}
+		piel_t_emu.on = !piel_pend.r; // (las muestras de verificacion no cuentan: llevan las dos cosas)
+		piel_t_emu.t0 = std::chrono::steady_clock::now();
 	}
 	// (w11, KYTY_NATIVO_VGEO) (w20) Every compute dispatch tries the table way FIRST, before the normal path's prologue
 	// (traces, census and counter scopes, Envio1, SkipShader paint, the null/valid shader checks): the normal path did the

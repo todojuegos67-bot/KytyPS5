@@ -12,7 +12,7 @@ layout(local_size_x = 64) in;
 
 layout(std430, set = 0, binding = 0) buffer B0 { uint d[]; } b0;
 layout(std430, set = 0, binding = 1) buffer B1 { uint d[]; } b1;
-layout(std430, set = 0, binding = 2) readonly buffer B2 { vec4 d[]; } b2h; // (huesos: alineados a 16, ver pielPura.inc)
+layout(std430, set = 0, binding = 2) readonly buffer B2 { uint d[]; } b2; // (huesos: dwords; base/stride solo alineados a 4)
 layout(std430, set = 0, binding = 3) buffer B3 { uint d[]; } b3;
 layout(std430, set = 0, binding = 4) buffer B4 { uint d[]; } b4;
 layout(std430, set = 0, binding = 5) buffer B5 { uint d[]; } b5;
@@ -28,12 +28,16 @@ layout(std430, set = 0, binding = 9) readonly buffer B9 { uint d[]; } b9;
 #else
 #define PIEL_NV 7
 #endif
+// (12-09b) Alarma: una palabra por clave de formatos (pc.slot); se pone a 1 si una posicion sale NaN/Inf. El lado C++
+// mete esa clave en la lista negra (al emulador el resto de la sesion). Binding = PIEL_NV.
+layout(std430, set = 0, binding = PIEL_NV) buffer BA { uint d[]; } alarma;
 
 layout(push_constant) uniform P {
 	uvec4 v[PIEL_NV];
 	uint  nverts;
 	uint  flags;  // (sin uso: la ISA usa el indice crudo)
 	uint  nmorph; // (solo variante de 10 V#)
+	uint  slot;   // (palabra de alarma de esta clave)
 } pc;
 
 // Lectura de un dword en una direccion de bytes cualquiera (alineada a 1, 2 o 4).
@@ -62,13 +66,23 @@ uint  sext8(uint x, uint s) { return uint(int(x << (24u - s)) >> 24); }
 uint  sext16(uint x, uint s) { return uint(int(x << (16u - s)) >> 16); }
 uint  f2u(float f) { return floatBitsToUint(f); }
 
-uint sel(uvec4 c, uint s, bool is_int) {
-	if (s == 4u) return c.x;
-	if (s == 5u) return c.y;
-	if (s == 6u) return c.z;
-	if (s == 7u) return c.w;
+// dst_sel como el emulador (recompiler/BufferFormat.h ResolveFormattedSource, la referencia de la verificacion):
+// 4..7 = componente (s-4) % numero de componentes del formato; 1 = uno; resto 0.
+uint sel(uvec4 c, uint s, bool is_int, uint nc) {
 	if (s == 1u) return is_int ? 1u : f2u(1.0);
-	return 0u;
+	if (s < 4u || s > 7u || nc == 0u) return 0u;
+	uint k = (s - 4u) % nc;
+	return k == 0u ? c.x : k == 1u ? c.y : k == 2u ? c.z : c.w;
+}
+uint ncomp(uint f) {
+	switch (f) {
+		case 1u: case 2u: case 3u: case 5u: case 6u: case 7u: case 8u: case 9u: case 11u: case 12u: case 13u:
+		case 20u: case 21u: case 22u: return 1u;
+		case 14u: case 15u: case 16u: case 18u: case 19u: case 23u: case 24u: case 25u: case 27u: case 28u: case 29u:
+		case 62u: case 63u: case 64u: return 2u;
+		case 72u: case 73u: case 74u: return 3u;
+		default: return 4u;
+	}
 }
 
 // Como la unidad de texturas de RDNA2 con un V# de buffer (formato unificado de GFX10): bits de resultado por canal
@@ -122,25 +136,38 @@ uvec4 decode(uint f, uint ds, uint w0, uint w1, uint w2, uint w3) {
 		default: break; // (formatos no listados: el lado C++ no despacha nativo; ver PielPuraFormatoCarga)
 	}
 	if (c.w == 0xffffffffu) c.w = ent ? 1u : f2u(1.0);
-	return uvec4(sel(c, ds & 7u, ent), sel(c, (ds >> 3u) & 7u, ent), sel(c, (ds >> 6u) & 7u, ent), sel(c, (ds >> 9u) & 7u, ent));
+	uint nc = ncomp(f);
+	return uvec4(sel(c, ds & 7u, ent, nc), sel(c, (ds >> 3u) & 7u, ent, nc), sel(c, (ds >> 6u) & 7u, ent, nc),
+	             sel(c, (ds >> 9u) & 7u, ent, nc));
 }
 
 DEF_RD(0)
 DEF_RD(1)
+DEF_RD(2)
 DEF_RD(3)
 DEF_RD(4)
 
-// Fila r del hueso h: ISA pc 0xd8/0xe0/0xe8 BUFFER_LOAD_DWORDX4 idxen (RAW, sin formato) con desplazamientos 0/16/32:
-// direccion = base + h * stride + 16r; fuera de num_records (h >= z) -> 0. stride y base alineados a 16 (pielPura.inc).
+// Fila r del hueso h: ISA pc 0xd8/0xe0/0xe8 (10 V#: 0x3a0/0x3a8/0x3b0) BUFFER_LOAD_DWORDX4 idxen (RAW) desplazamientos
+// 0/16/32: direccion = base + h * stride + 16r. Limites como el emulador (byte exacto sobre stride*num_records, cada
+// dword por separado) y como la GPU con idxen (h >= num_records -> 0): una fila fuera da 0, nunca memoria ajena.
 vec4 hueso(uint h, uint r) {
 	uvec4 vv = pc.v[2];
+	uint  rel;
+	uint  lim;
 	if (vv.y != 0u) {
 		if (h >= vv.z) return vec4(0.0);
-		return b2h.d[(vv.x + h * vv.y + r * 16u) >> 4u];
+		rel = h * vv.y + r * 16u;
+		lim = vv.z * vv.y;
+	} else {
+		rel = r * 16u;
+		lim = vv.z;
 	}
-	uint a = vv.x + r * 16u;
-	if (a + 16u > vv.z + vv.x) return vec4(0.0);
-	return b2h.d[a >> 4u];
+	uvec4 o = uvec4(0u);
+	if (rel + 4u <= lim) o.x = rd32_2(vv.x + rel);
+	if (rel + 8u <= lim) o.y = rd32_2(vv.x + rel + 4u);
+	if (rel + 12u <= lim) o.z = rd32_2(vv.x + rel + 8u);
+	if (rel + 16u <= lim) o.w = rd32_2(vv.x + rel + 12u);
+	return uintBitsToFloat(o);
 }
 
 // float -> UNORM como la GPU: NaN -> 0, clamp 0..1, * (2^n-1), redondeo al mas cercano.
@@ -190,6 +217,9 @@ void store6(uint i, vec4 q) {
 // b = n x t normalizado, t' = b x n normalizado, cuaternion de [t' b n] por la diagonal (omod x0.5), signos con
 // V_AND_OR_B32 0x80000000 (x de b.z-n.y, y de n.x-t'.z, z de t'.y-b.x), w == 0 -> se niega, salida q.xyz/sqrt(1+w),
 // 0.5x+0.5 saturado; w = (c.w > 0.5) ? 1 : 0.
+// V_MAX_F32 0, x de la GPU: con NaN devuelve el otro operando (0). V_MAD .clamp: NaN -> 0.
+float gmax0(float x) { return x > 0.0 ? x : 0.0; }
+float sat(float x) { return x > 0.0 ? min(x, 1.0) : 0.0; }
 vec4 marco_salida(vec3 Tm, vec3 Nm, float cw) {
 	vec3 t  = Tm * inversesqrt(dot(Tm, Tm));
 	vec3 n  = Nm * inversesqrt(dot(Nm, Nm));
@@ -197,10 +227,10 @@ vec4 marco_salida(vec3 Tm, vec3 Nm, float cw) {
 	bq      = bq * inversesqrt(dot(bq, bq));
 	vec3 tq = cross(bq, n);
 	tq      = tq * inversesqrt(dot(tq, tq));
-	float w2 = sqrt(max(0.0, (bq.y + n.z) + (tq.x + 1.0)));
-	float ax = 0.5 * sqrt(max(0.0, (-n.z - bq.y) + (tq.x + 1.0)));
-	float ay = 0.5 * sqrt(max(0.0, (bq.y - n.z) + (1.0 - tq.x)));
-	float az = 0.5 * sqrt(max(0.0, (n.z - bq.y) + (1.0 - tq.x)));
+	float w2 = sqrt(gmax0((bq.y + n.z) + (tq.x + 1.0)));
+	float ax = 0.5 * sqrt(gmax0((-n.z - bq.y) + (tq.x + 1.0)));
+	float ay = 0.5 * sqrt(gmax0((bq.y - n.z) + (1.0 - tq.x)));
+	float az = 0.5 * sqrt(gmax0((n.z - bq.y) + (1.0 - tq.x)));
 	bool  wpos = 0.0 < w2;
 	float aw   = 0.5 * w2;
 	float ox = uintBitsToFloat((floatBitsToUint(bq.z - n.y) & 0x80000000u) | floatBitsToUint(ax));
@@ -208,8 +238,7 @@ vec4 marco_salida(vec3 Tm, vec3 Nm, float cw) {
 	float oz = uintBitsToFloat((floatBitsToUint(tq.y - bq.x) & 0x80000000u) | floatBitsToUint(az));
 	if (!wpos) { aw = -aw; ox = -ox; oy = -oy; oz = -oz; }
 	float k = inversesqrt(1.0 + aw);
-	return vec4(clamp(0.5 * (k * ox) + 0.5, 0.0, 1.0), clamp(0.5 * (k * oy) + 0.5, 0.0, 1.0),
-	            clamp(0.5 * (k * oz) + 0.5, 0.0, 1.0), cw > 0.5 ? 1.0 : 0.0);
+	return vec4(sat(0.5 * (k * ox) + 0.5), sat(0.5 * (k * oy) + 0.5), sat(0.5 * (k * oz) + 0.5), cw > 0.5 ? 1.0 : 0.0);
 }
 
 #ifdef PIEL_MORPH
@@ -236,7 +265,7 @@ void main() {
 	// Cuaternion de entrada: v = 2c.xyz-1, L = |v|^2, q = (sqrt(2-L) v, 1-L); T = columna 0, N = columna 2.
 	float vx = 2.0 * c.x - 1.0, vy = 2.0 * c.y - 1.0, vz = 2.0 * c.z - 1.0;
 	float L  = vx * vx + vy * vy + vz * vz;
-	float sq = sqrt(2.0 - L);
+	float sq = (2.0 - L) >= 0.0 ? sqrt(2.0 - L) : uintBitsToFloat(0x7fc00000u); // (V_SQRT_F32 de negativo: NaN)
 	float qa = sq * vx, qb = sq * vy, qc = sq * vz, qw = 1.0 - L;
 	vec3 T = vec3(1.0 - 2.0 * qb * qb - 2.0 * qc * qc, 2.0 * qw * qc + 2.0 * qa * qb, 2.0 * qa * qc - 2.0 * qw * qb);
 	vec3 N = vec3(2.0 * qw * qb + 2.0 * qa * qc, 2.0 * qb * qc - 2.0 * qw * qa, 1.0 - 2.0 * qa * qa - 2.0 * qb * qb);
@@ -282,8 +311,15 @@ void main() {
 		r2 += w[k] * hueso(h[k], 2u);
 	}
 	// Posicion: w + z*pz + y*py + x*px (orden de la ISA)
-	store5(i, vec3(r0.x * P3.x + (r0.y * P3.y + (r0.z * P3.z + r0.w)), r1.x * P3.x + (r1.y * P3.y + (r1.z * P3.z + r1.w)),
-	               r2.x * P3.x + (r2.y * P3.y + (r2.z * P3.z + r2.w))));
+	vec3 pos = vec3(r0.x * P3.x + (r0.y * P3.y + (r0.z * P3.z + r0.w)), r1.x * P3.x + (r1.y * P3.y + (r1.z * P3.z + r1.w)),
+	                r2.x * P3.x + (r2.y * P3.y + (r2.z * P3.z + r2.w)));
+	// (12-09b) Proteccion: una posicion NaN/Inf no se escribe (queda la del fotograma anterior: sin basura que envenene
+	// vectores de movimiento/TAA) y se avisa al C++, que manda esta clave al emulador el resto de la sesion.
+	if (any(isnan(pos)) || any(isinf(pos))) {
+		atomicOr(alarma.d[pc.slot], 1u);
+	} else {
+		store5(i, pos);
+	}
 	vec3 Tm = vec3(dot(r0.xyz, T), dot(r1.xyz, T), dot(r2.xyz, T));
 	vec3 Nm = vec3(dot(r0.xyz, N), dot(r1.xyz, N), dot(r2.xyz, N));
 	store6(i, marco_salida(Tm, Nm, c.w));

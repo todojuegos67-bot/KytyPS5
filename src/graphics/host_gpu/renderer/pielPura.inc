@@ -29,9 +29,15 @@ namespace PielPuraNat {
 constexpr uint64_t kHash  = 0x4c68b8a405db2693ull; // (cs_4c68b8a405db2693: la variante de 7 V#)
 constexpr uint64_t kHash2 = 0xabf2e4efdcec565cull; // (cs_abf2e4efdcec565c: 10 V#, con mezcla de formas)
 
-enum Motivo { MNativo, MUd, MGrupos, MFormato, MAlinea, MBufer, MVerifSaltado, MPush, MCount };
+enum Motivo { MNativo, MUd, MGrupos, MFormato, MAlinea, MBufer, MVerifSaltado, MPush, MNegro, MSlots, MCount };
 const char* const kMotivo[MCount] = {"nativo", "tabla ud ilegible", "grupos != (nverts+63)/64", "formato no admitido",
-                                     "alineacion", "sin VkBuffer", "verificacion saltada", "push constants < 172 (10 V#)"};
+                                     "alineacion", "sin VkBuffer", "verificacion saltada", "push constants < 176 (10 V#)",
+                                     "lista negra", "tabla de claves llena"};
+// (12-09b) Clave de formatos de un dispatch: variante + palabra 3 del V# (formato, dst_sel, OOB) y stride de b0-b6.
+// Cada clave tiene una palabra de alarma en la GPU (posicion NaN/Inf) y una marca de lista negra en el host: una clave
+// con una diferencia en la verificacion o con alarma va al emulador el resto de la sesion.
+constexpr uint32_t kSlots = 1024;
+constexpr uint32_t kMuestras = 66; // (vertices muestreados por dispatch verificado: 0, paso, 2 paso...)
 
 struct Estado {
 	bool                    init = false, roto = false;
@@ -51,6 +57,10 @@ struct Estado {
 		bool          busy = false;
 		uint32_t      nverts = 0, stride[2] {}, fmt[2] {};
 		uint64_t      off[2] {}, bytes[2] {};
+		// (diagnostico del primer vertice distinto)
+		uint32_t      slot = 0, nb = 7, vs[10][4] {};
+		uint8_t       crudo[kMuestras][32] {}; // (indices 16 B + pesos 16 B de la RAM del juego, por muestra)
+		bool          crudo_ok[kMuestras] {};
 	};
 	static constexpr uint64_t kTam = 512u * 1024u; // (por salida; scratch: 2 salidas; readback: 2 x (juego + nativo))
 	Ranura   r[4];
@@ -58,6 +68,16 @@ struct Estado {
 	uint64_t comparadas = 0, vdist_pos = 0, vdist_tan = 0, vtot = 0;
 	float    max_pos = 0.0f;
 	uint32_t max_tan = 0;
+	// (12-09b) claves, alarma y lista negra
+	std::unordered_map<uint64_t, uint32_t> slots;
+	uint8_t                                negro[kSlots] {};
+	uint32_t                               nslots = 0, negros = 0, alarmas = 0, detalles = 0;
+	VkBuffer                               alarma = VK_NULL_HANDLE;
+	VmaAllocation                          alarma_mem = nullptr;
+	volatile uint32_t*                     alarma_map = nullptr;
+	uint64_t                               alinea_b[10] {};
+	// (12-09b) coste en el hilo de render: nativo frente al emulador para estos dos CS
+	uint64_t ns_nat = 0, k_nat = 0, ns_emu = 0, k_emu = 0;
 };
 Estado g_s;
 
@@ -112,11 +132,11 @@ bool Init(GraphicContext& g) {
 	s.init = true;
 	s.roto = true;
 	const auto crea = [&](int k, uint32_t nb, uint32_t push_bytes, const uint32_t* spv, size_t spv_bytes) {
-		std::array<vk::DescriptorSetLayoutBinding, 10> b {};
-		for (uint32_t i = 0; i < nb; ++i) b[i] = {i, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr};
+		std::array<vk::DescriptorSetLayoutBinding, 11> b {};
+		for (uint32_t i = 0; i <= nb; ++i) /* (+1: la alarma en binding nb) */ b[i] = {i, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr};
 		vk::DescriptorSetLayoutCreateInfo set {};
 		set.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
-		set.bindingCount = nb;
+		set.bindingCount = nb + 1;
 		set.pBindings    = b.data();
 		if (g.device.createDescriptorSetLayout(&set, nullptr, &s.set[k]) != vk::Result::eSuccess) return false;
 		const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eCompute, 0, push_bytes};
@@ -140,11 +160,26 @@ bool Init(GraphicContext& g) {
 		g.device.destroyShaderModule(m, nullptr);
 		return made == vk::Result::eSuccess;
 	};
-	// (push: uvec4 v[N] + nverts + flags + nmorph)
-	if (!crea(0, 7, 7 * 16 + 12, GPU_PIEL_PURA_SPV, sizeof(GPU_PIEL_PURA_SPV))) return false;
-	if (g.GetPhysicalDeviceProperties().limits.maxPushConstantsSize >= 10 * 16 + 12 &&
-	    !crea(1, 10, 10 * 16 + 12, GPU_PIEL_PURA_MORPH_SPV, sizeof(GPU_PIEL_PURA_MORPH_SPV)))
+	// (push: uvec4 v[N] + nverts + flags + nmorph + slot)
+	if (!crea(0, 7, 7 * 16 + 16, GPU_PIEL_PURA_SPV, sizeof(GPU_PIEL_PURA_SPV))) return false;
+	if (g.GetPhysicalDeviceProperties().limits.maxPushConstantsSize < 10 * 16 + 16 ||
+	    !crea(1, 10, 10 * 16 + 16, GPU_PIEL_PURA_MORPH_SPV, sizeof(GPU_PIEL_PURA_MORPH_SPV)))
 		s.pipe[1] = nullptr; // (sin la variante: esa va al emulador, motivo "push constants")
+	{ // (12-09b) alarma: una palabra por clave, visible y coherente para el host (se lee sin invalidar)
+		VkBufferCreateInfo c {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		c.size        = kSlots * 4u;
+		c.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		c.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		VmaAllocationCreateInfo a {};
+		a.usage         = VMA_MEMORY_USAGE_AUTO;
+		a.flags         = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+		a.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+		VmaAllocationInfo info {};
+		if (vmaCreateBuffer(g.allocator, &c, &a, &s.alarma, &s.alarma_mem, &info) != VK_SUCCESS || info.pMappedData == nullptr)
+			return false;
+		s.alarma_map = static_cast<volatile uint32_t*>(info.pMappedData);
+		for (uint32_t i = 0; i < kSlots; ++i) s.alarma_map[i] = 0;
+	}
 	if (Modo() == 3) {
 		for (auto& r: s.r) {
 			VkBufferCreateInfo c {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -190,8 +225,10 @@ void Sondear(CommandScheduler& scheduler, GraphicContext& g) {
 		++s.comparadas;
 		// (Muestreo: 64 vertices repartidos por dispatch; coste en el hilo de render de microsegundos.)
 		const uint32_t paso = r.nverts > 64 ? r.nverts / 64 : 1;
+		bool           dist = false;
 		for (uint32_t v = 0; v < r.nverts; v += paso) {
 			++s.vtot;
+			bool vd = false;
 			// Posicion
 			const uint8_t* a = r.rb_map + v * r.stride[0];
 			const uint8_t* b = r.rb_map + Estado::kTam + v * r.stride[0];
@@ -203,7 +240,7 @@ void Sondear(CommandScheduler& scheduler, GraphicContext& g) {
 					const float e = std::fabs(x - y);
 					d = std::max(d, std::isnan(e) ? 1e30f : e / std::max(1.0f, std::fabs(x)));
 				}
-				if (d > 1e-3f) ++s.vdist_pos;
+				if (d > 1e-3f) ++s.vdist_pos, vd = true;
 				s.max_pos = std::max(s.max_pos, d);
 			}
 			// Marco tangente (en pasos del formato: 8 bits -> 1 = 1/255)
@@ -233,9 +270,57 @@ void Sondear(CommandScheduler& scheduler, GraphicContext& g) {
 						m = std::max<uint32_t>(m, static_cast<uint32_t>(std::min(255.0f, std::fabs(x - y) * 255.0f)));
 					}
 				}
-				if (m > 1) ++s.vdist_tan;
+				if (m > 1) ++s.vdist_tan, vd = true;
 				s.max_tan = std::max(s.max_tan, m);
 			}
+			if (vd && !dist) {
+				dist = true;
+				if (s.detalles < 40) { // (primer vertice distinto del dispatch; 40 lineas como mucho por sesion)
+					++s.detalles;
+					const uint32_t k = std::min(v / paso, kMuestras - 1);
+					std::string    l;
+					char           t[256];
+					std::snprintf(t, sizeof(t), "[piel-pura-dif] vertice %u de nverts %u, variante %u V#, clave %u |", v, r.nverts, r.nb, r.slot);
+					l += t;
+					for (uint32_t b = 0; b < r.nb; ++b) {
+						ShaderBufferResource x;
+						std::memcpy(x.fields, r.vs[b], 16);
+						std::snprintf(t, sizeof(t), " b%u fmt %u st %u nr %u sel 0x%03x oob %u;", b, x.RawFormat(), x.Stride(), x.NumRecords(),
+						              x.DstSelXYZW(), x.OutOfBounds());
+						l += t;
+					}
+					uint32_t ci[4] {}, cw[4] {};
+					if (r.crudo_ok[k]) std::memcpy(ci, r.crudo[k], 16), std::memcpy(cw, r.crudo[k] + 16, 16);
+					std::snprintf(t, sizeof(t), " | huesos nr %u | crudo%s idx %08x %08x %08x %08x pesos %08x %08x %08x %08x", r.vs[2][2],
+					              r.crudo_ok[k] ? "" : " (ilegible)", ci[0], ci[1], ci[2], ci[3], cw[0], cw[1], cw[2], cw[3]);
+					l += t;
+					uint32_t pj[3] {}, pn[3] {}, mj[4] {}, mn[4] {};
+					const uint8_t* a = r.rb_map + v * r.stride[0];
+					const uint8_t* b = r.rb_map + Estado::kTam + v * r.stride[0];
+					const uint8_t* c = r.rb_map + 2 * Estado::kTam + v * r.stride[1];
+					const uint8_t* e = r.rb_map + 3 * Estado::kTam + v * r.stride[1];
+					std::memcpy(pj, a, r.fmt[0] == 71 ? 6 : 12), std::memcpy(pn, b, r.fmt[0] == 71 ? 6 : 12);
+					const uint32_t mb = std::min<uint32_t>(16, BytesFormato(r.fmt[1]));
+					std::memcpy(mj, c, mb), std::memcpy(mn, e, mb);
+					bool nan = false;
+					if (r.fmt[0] != 71)
+						for (int q = 0; q < 3; ++q) nan |= !std::isfinite(F32(b + q * 4)) || !std::isfinite(F32(a + q * 4));
+					std::snprintf(t, sizeof(t), " | pos juego %g %g %g nativo %g %g %g%s", r.fmt[0] == 71 ? 0.0 : F32(a), r.fmt[0] == 71 ? 0.0 : F32(a + 4),
+					              r.fmt[0] == 71 ? 0.0 : F32(a + 8), r.fmt[0] == 71 ? 0.0 : F32(b), r.fmt[0] == 71 ? 0.0 : F32(b + 4),
+					              r.fmt[0] == 71 ? 0.0 : F32(b + 8), nan ? " NaN/Inf" : "");
+					l += t;
+					std::snprintf(t, sizeof(t), " (crudo %08x %08x %08x / %08x %08x %08x) | marco juego %08x %08x nativo %08x %08x\n", pj[0], pj[1],
+					              pj[2], pn[0], pn[1], pn[2], mj[0], mj[1], mn[0], mn[1]);
+					l += t;
+					std::fputs(l.c_str(), stdout);
+				}
+			}
+		}
+		// (12-09b) Diferencia en esta clave de formatos: al emulador el resto de la sesion (nunca mas negro por ella).
+		if (dist && r.slot < kSlots && s.negro[r.slot] == 0) {
+			s.negro[r.slot] = 1;
+			++s.negros;
+			std::printf("[piel-pura-nat] clave %u a la LISTA NEGRA (diferencia en la verificacion): al emulador el resto de la sesion\n", r.slot);
 		}
 	}
 }
@@ -255,6 +340,19 @@ void Informe() {
 	std::printf("[piel-pura-nat] variante 10 V# (formas): nativos %llu (vertices %llu), sin push constants %llu\n",
 	            static_cast<unsigned long long>(s.nat_morph), static_cast<unsigned long long>(s.verts_morph),
 	            static_cast<unsigned long long>(s.n[MPush]));
+	std::printf("[piel-pura-nat] claves %u, en lista negra %u (alarmas NaN/Inf %u), dispatches por lista negra %llu | alineacion por "
+	            "bufer b0-b9: %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu | hilo de render: nativo %.2f us/dispatch (%llu), "
+	            "emulador %.2f us/dispatch (%llu)\n",
+	            s.nslots, s.negros, s.alarmas, static_cast<unsigned long long>(s.n[MNegro] + s.n[MSlots]),
+	            static_cast<unsigned long long>(s.alinea_b[0]), static_cast<unsigned long long>(s.alinea_b[1]),
+	            static_cast<unsigned long long>(s.alinea_b[2]), static_cast<unsigned long long>(s.alinea_b[3]),
+	            static_cast<unsigned long long>(s.alinea_b[4]), static_cast<unsigned long long>(s.alinea_b[5]),
+	            static_cast<unsigned long long>(s.alinea_b[6]), static_cast<unsigned long long>(s.alinea_b[7]),
+	            static_cast<unsigned long long>(s.alinea_b[8]), static_cast<unsigned long long>(s.alinea_b[9]),
+	            s.k_nat != 0 ? static_cast<double>(s.ns_nat) / 1000.0 / static_cast<double>(s.k_nat) : 0.0,
+	            static_cast<unsigned long long>(s.k_nat),
+	            s.k_emu != 0 ? static_cast<double>(s.ns_emu) / 1000.0 / static_cast<double>(s.k_emu) : 0.0,
+	            static_cast<unsigned long long>(s.k_emu));
 	if (s.n[MFormato] != 0)
 		std::printf("[piel-pura-nat] ultimo V# rechazado por formato: b%u fmt %u stride %u dst_sel 0x%03x swz/addtid %u\n", s.rech_i,
 		            s.rech_f, s.rech_st, s.rech_sel, s.rech_flags);
@@ -356,8 +454,8 @@ bool PielPuraHecho(uint64_t base_pos_salida, PielPuraHechoInfo* out) {
 
 // Hilo de render (Role 0, sin especulacion), con el candado de render tomado. true: despachado en nativo (el dispatch
 // del juego no se hace). En verificacion devuelve false y deja `pend` para copiar las dos salidas tras el del juego.
-bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::Shader& sh, uint32_t gx, uint32_t gy,
-                      uint32_t gz, bool morph, PielPuraNat::Pendiente& pend) {
+static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, const HW::Shader& sh, uint32_t gx, uint32_t gy,
+                                 uint32_t gz, bool morph, PielPuraNat::Pendiente& pend) {
 	namespace P = PielPuraNat;
 	auto& s     = P::g_s;
 	auto& g     = context.GetGraphics();
@@ -414,20 +512,43 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 	if (v[6].Stride() == 0) return rech(6);
 	for (int i = 0; i < nb; ++i)
 		if (v[i].SwizzleEnabled() || v[i].AddTid()) return rech(i);
-	for (int i = 7; i < nb; ++i)
-		if ((v[i].Base48() | v[i].Stride()) % 4 != 0) return no(P::MAlinea);
-	if ((v[5].Base48() | v[5].Stride() | v[6].Base48() | v[6].Stride()) % 4 != 0) return no(P::MAlinea);
-	// b2 (huesos): la ISA los lee RAW (BUFFER_LOAD_DWORDX4 idxen, pc 0xd8/0xe0/0xe8, desplazamientos 0/16/32): su
-	// formato y dst_sel no cuentan; solo base, stride (paso por hueso en bytes) y num_records. Se leen como float4.
-	if (v[2].Base48() % 16 != 0 || v[2].Stride() % 16 != 0) return no(P::MAlinea);
-	for (int i: {0, 1, 3, 4})
-		if ((v[i].Base48() % 2) != 0 || (v[i].Stride() % 2) != 0) return no(P::MAlinea);
+	// (12-09b) Alineacion: solo lo que se ESCRIBE (b5/b6, palabras enteras) y lo que se lee por dwords crudos con
+	// desplazamiento libre (b7-b9) necesita 4. Las cargas con formato (b0,b1,b3,b4) y los huesos (b2, antes exigia 16:
+	// casi todos los 31287 "alineacion" del log 20261209-110856-191) se leen con rd32, que acepta cualquier byte.
+	for (int i: {5, 6, 7, 8, 9})
+		if (i < nb && (v[i].Base48() | v[i].Stride()) % 4 != 0) {
+			++s.alinea_b[i];
+			return no(P::MAlinea);
+		}
+	// (12-09b) Clave de formatos -> ranura de alarma / lista negra.
+	uint64_t key = morph ? 0x9e3779b97f4a7c15ull : 0x2545f4914f6cdd1dull;
+	for (int i = 0; i < 7; ++i) {
+		key = (key ^ (i == 2 ? 0u : v[i].fields[3])) * 0x100000001b3ull;
+		key = (key ^ v[i].Stride()) * 0x100000001b3ull;
+	}
+	uint32_t slot = 0;
+	if (const auto it = s.slots.find(key); it != s.slots.end()) {
+		slot = it->second;
+	} else {
+		if (s.nslots >= P::kSlots) return no(P::MSlots);
+		slot = s.nslots++;
+		s.slots.emplace(key, slot);
+	}
+	if (s.negro[slot] != 0) return no(P::MNegro);
+	if (s.alarma_map[slot] != 0) {
+		s.negro[slot] = 1, ++s.negros, ++s.alarmas;
+		std::printf("[piel-pura-nat] clave %u a la LISTA NEGRA (posicion NaN/Inf en el nativo; no se escribio): al emulador el "
+		            "resto de la sesion | b0 fmt %u st %u, b1 fmt %u st %u, b2 st %u nr %u, b3 fmt %u, b4 fmt %u, b5 fmt %u, b6 fmt %u\n",
+		            slot, v[0].RawFormat(), v[0].Stride(), v[1].RawFormat(), v[1].Stride(), v[2].Stride(), v[2].NumRecords(),
+		            v[3].RawFormat(), v[4].RawFormat(), fpos, ftan);
+		return no(P::MNegro);
+	}
 
 	// Buferes del emulador (BufferCache: misma VkBuffer, sin copia), como NativeStorageBuffer.
 	const uint64_t align = g.StorageMinAlignment();
-	vk::DescriptorBufferInfo info[10] {};
-	uint32_t                 pc[10 * 4 + 3] {};
-	const uint32_t           pc_bytes = static_cast<uint32_t>(nb * 16 + 12);
+	vk::DescriptorBufferInfo info[11] {};
+	uint32_t                 pc[10 * 4 + 4] {};
+	const uint32_t           pc_bytes = static_cast<uint32_t>(nb * 16 + 16);
 	auto&                    cache = context.GetBufferCache();
 	// Verificacion por MUESTREO: 1 de cada 64 dispatches (si hay ranura libre) va a buferes propios y se compara con
 	// el del juego; todos los demas van en NATIVO a los buferes reales (cuentan como NATIVOS).
@@ -452,8 +573,10 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 		const uint64_t adj     = off - aligned;
 		const uint64_t range   = std::min<uint64_t>(b->Size() - aligned, (adj + size + 15u) & ~uint64_t {3u});
 		if (range > g.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) return no(P::MBufer);
-		if (i == 2 && adj % 16 != 0) return no(P::MAlinea);
-		if (i >= 7 && adj % 4 != 0) return no(P::MAlinea);
+		if (i >= 5 && adj % 4 != 0) {
+			++s.alinea_b[i];
+			return no(P::MAlinea);
+		}
 		info[i] = {b->Handle(), aligned, range};
 		if (i == 5) alta_buf = static_cast<VkBuffer>(b->Handle()), alta_off = off, alta_bytes = size; // (piel-sombras)
 		pc[i * 4 + 0] = static_cast<uint32_t>(adj);
@@ -464,6 +587,8 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 	pc[nb * 4 + 0] = nverts;
 	pc[nb * 4 + 1] = P::FormatoEntero(v[0].RawFormat()) ? 1u : 0u;
 	pc[nb * 4 + 2] = nmorph;
+	pc[nb * 4 + 3] = slot;
+	info[nb]       = {vk::Buffer(s.alarma), 0, P::kSlots * 4u};
 
 	// Verificacion: las salidas a buferes propios (mismo desplazamiento), el juego despacha igual despues.
 	if (muestra) {
@@ -479,6 +604,20 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 		r->stride[0] = v[5].Stride(), r->stride[1] = v[6].Stride();
 		r->fmt[0] = fpos, r->fmt[1] = ftan;
 		r->nverts = nverts;
+		r->slot = slot, r->nb = static_cast<uint32_t>(nb);
+		for (int i = 0; i < nb; ++i) std::memcpy(r->vs[i], v[i].fields, 16);
+		{ // (indices y pesos crudos de los vertices que se comparan, de la RAM del juego)
+			const uint32_t paso = nverts > 64 ? nverts / 64 : 1;
+			for (uint32_t k = 0; k < P::kMuestras; ++k) {
+				const uint64_t vi = uint64_t {k} * paso;
+				r->crudo_ok[k]    = false;
+				if (vi >= nverts) continue;
+				r->crudo_ok[k] = Libs::LibKernel::Memory::NativeGuardedRead(
+				                     r->crudo[k], reinterpret_cast<const void*>(v[0].Base48() + vi * v[0].Stride()), 16) &&
+				                 Libs::LibKernel::Memory::NativeGuardedRead(
+				                     r->crudo[k] + 16, reinterpret_cast<const void*>(v[1].Base48() + vi * v[1].Stride()), 16);
+			}
+		}
 		// (Las lecturas de la comparacion empiezan en el elemento 0: rb[..] guarda desde `adj`.)
 		r->off[0] = pc[20], r->off[1] = pc[24];
 		r->bytes[0] = b5 - pc[20], r->bytes[1] = b6 - pc[24];
@@ -491,20 +630,16 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 		pend.r   = r;
 	}
 
-	auto cmd = buffer.Handle();
-	// Antes: lo escrito antes en el envio (subidas, draws que leian la salida anterior) frente a este compute.
-	ShaderWriteHazardBarrier(cmd, vk::PipelineStageFlagBits::eComputeShader);
-	vk::MemoryBarrier2 mb {};
-	mb.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	mb.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead;
-	mb.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
-	mb.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
-	vk::DependencyInfo dep {};
-	dep.memoryBarrierCount = 1;
-	dep.pMemoryBarriers    = &mb;
-	cmd.pipelineBarrier2(dep);
-	std::array<vk::WriteDescriptorSet, 10> w {};
-	for (uint32_t i = 0; i < static_cast<uint32_t>(nb); ++i) {
+	// (12-09b, coste) Barreras como el camino del emulador para estos CS: dentro de una cadena de computes (otro
+	// dispatch justo antes, DemonsSouls::ComputeChains) no hay barrera entre uno y otro, la de acceso se deja pendiente
+	// (ContinueComputeChain) y la pone el siguiente que no sea de la cadena. Antes: 3 barreras por dispatch (una de ellas
+	// AllCommands->compute de lectura y escritura), ~1300/fotograma: la GPU no solapaba nada (fotograma 9.5 -> 12-19 ms).
+	const bool chains   = DemonsSouls::ComputeChains(morph ? P::kHash2 : P::kHash) && !muestra;
+	const bool continua = chains && buffer.ComputeChainPending();
+	auto       cmd      = continua ? buffer.ChainHandle() : buffer.Handle();
+	if (!continua) ShaderWriteHazardBarrier(cmd, vk::PipelineStageFlagBits::eComputeShader);
+	std::array<vk::WriteDescriptorSet, 11> w {};
+	for (uint32_t i = 0; i <= static_cast<uint32_t>(nb); ++i) {
 		w[i].dstBinding      = i;
 		w[i].descriptorCount = 1;
 		w[i].descriptorType  = vk::DescriptorType::eStorageBuffer;
@@ -512,11 +647,14 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 	}
 	const int k = morph ? 1 : 0;
 	cmd.bindPipeline(vk::PipelineBindPoint::eCompute, s.pipe[k]);
-	cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, s.layout[k], 0, static_cast<uint32_t>(nb), w.data());
+	cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, s.layout[k], 0, static_cast<uint32_t>(nb) + 1u, w.data());
 	cmd.pushConstants(s.layout[k], vk::ShaderStageFlagBits::eCompute, 0, pc_bytes, pc);
 	cmd.dispatch(gx, 1, 1);
 	// Despues: igual que el camino normal tras un dispatch (los draws del mismo envio leen la salida).
-	ShaderAccessBarrier(cmd, vk::PipelineStageFlagBits::eComputeShader);
+	if (chains)
+		buffer.ContinueComputeChain();
+	else
+		ShaderAccessBarrier(cmd, vk::PipelineStageFlagBits::eComputeShader);
 	if (muestra) return false;
 	++s.n[P::MNativo];
 	s.verts += nverts;
@@ -529,3 +667,28 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 	PielSombras::Alta(v[5].Base48(), context.FrameNumber() + 1u, alta_buf, alta_off, alta_bytes, v[5].Stride());
 	return true;
 }
+
+// (12-09b) Medida del coste en el hilo de render (us por dispatch nativo; el del emulador lo mide renderCompute.cpp).
+bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::Shader& sh, uint32_t gx, uint32_t gy,
+                      uint32_t gz, bool morph, PielPuraNat::Pendiente& pend) {
+	const auto t0 = std::chrono::steady_clock::now();
+	const bool r  = PielPuraDispatchImpl(context, buffer, sh, gx, gy, gz, morph, pend);
+	if (r) {
+		PielPuraNat::g_s.ns_nat += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		++PielPuraNat::g_s.k_nat;
+	}
+	return r;
+}
+namespace PielPuraNat {
+// Dispatch de estos CS que acaba yendo por el emulador: su coste hasta el final de DispatchDirect.
+struct TiempoEmu {
+	bool                                  on = false;
+	std::chrono::steady_clock::time_point t0 {};
+	~TiempoEmu() {
+		if (!on) return;
+		g_s.ns_emu += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		++g_s.k_emu;
+	}
+};
+} // namespace PielPuraNat
