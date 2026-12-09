@@ -29,10 +29,13 @@ namespace PielPuraNat {
 constexpr uint64_t kHash  = 0x4c68b8a405db2693ull; // (cs_4c68b8a405db2693: la variante de 7 V#)
 constexpr uint64_t kHash2 = 0xabf2e4efdcec565cull; // (cs_abf2e4efdcec565c: 10 V#, con mezcla de formas)
 
-enum Motivo { MNativo, MUd, MGrupos, MFormato, MAlinea, MBufer, MVerifSaltado, MPush, MNegro, MSlots, MCount };
+enum Motivo { MNativo, MUd, MGrupos, MFormato, MAlinea, MBufer, MVerifSaltado, MPush, MNegro, MSlots, MInit, MCount };
 const char* const kMotivo[MCount] = {"nativo", "tabla ud ilegible", "grupos != (nverts+63)/64", "formato no admitido",
                                      "alineacion", "sin VkBuffer", "verificacion saltada", "push constants < 176 (10 V#)",
-                                     "lista negra", "tabla de claves llena"};
+                                     "lista negra", "tabla de claves llena", "pipelines compilandose (hilo aparte)"};
+// (12-09g, coste) Fases del camino nativo en el hilo de render (medidas 1 de cada 16 dispatches nativos).
+enum Fase { FSondear, FLeer, FObtain, FInval, FGrabar, FAlta, FCount };
+const char* const kFase[FCount] = {"sondear", "leer V#", "ObtainBuffer", "invalidar texturas", "grabar", "alta/hecho"};
 // (12-09b) Clave de formatos de un dispatch: variante + palabra 3 del V# (formato, dst_sel, OOB) y stride de b0-b6.
 // Cada clave tiene una palabra de alarma en la GPU (posicion NaN/Inf) y una marca de lista negra en el host: una clave
 // con una diferencia en la verificacion o con alarma va al emulador el resto de la sesion.
@@ -40,6 +43,11 @@ constexpr uint32_t kSlots = 1024;
 constexpr uint32_t kMuestras = 66; // (vertices muestreados por dispatch verificado: 0, paso, 2 paso...)
 
 struct Estado {
+	// (12-09g) 0 sin empezar, 1 compilandose en un hilo aparte, 2 listo, 3 roto. Antes Init iba DENTRO del primer
+	// dispatch nativo del hilo de render: ~340 ms de una vez (log 20261209-113849-693: 545 dispatches x 616.82 us, y luego
+	// cada dispatch nuevo solo sumaba ~3 us): un tiron y la media "616 us/dispatch" engañosa.
+	std::atomic<int>        init_estado {0};
+	double                  init_ms = 0.0;
 	bool                    init = false, roto = false;
 	vk::DescriptorSetLayout set[2] {};    // [0] = 7 V#, [1] = 10 V# (mezcla de formas)
 	vk::PipelineLayout      layout[2] {};
@@ -78,6 +86,10 @@ struct Estado {
 	uint64_t                               alinea_b[10] {};
 	// (12-09b) coste en el hilo de render: nativo frente al emulador para estos dos CS
 	uint64_t ns_nat = 0, k_nat = 0, ns_emu = 0, k_emu = 0;
+	// (12-09g) fases (muestreo 1/16), memo de ObtainBuffer y verificacion con referencia sin escribir
+	uint64_t fase_ns[FCount] {}, fase_k = 0, fase_cont = 0;
+	uint64_t memo_lec = 0, memo_esc = 0, obtain_llamadas = 0, sin_leer = 0;
+	uint64_t ref_vacia = 0, ref_fallo = 0;
 };
 Estado g_s;
 
@@ -126,7 +138,31 @@ uint32_t BytesFormato(uint32_t f) {
 	}
 }
 
+bool InitSync(GraphicContext& g);
+// (12-09g) Los pipelines se crean en un hilo aparte la primera vez; mientras tanto estos CS van por el emulador (motivo
+// "pipelines compilandose"). El hilo de render nunca espera al compilador del driver.
 bool Init(GraphicContext& g) {
+	auto&     s = g_s;
+	const int e = s.init_estado.load(std::memory_order_acquire);
+	if (e == 2) return true;
+	if (e == 0) {
+		int cero = 0;
+		if (s.init_estado.compare_exchange_strong(cero, 1, std::memory_order_acq_rel)) {
+			std::thread([&g] {
+				auto&      st = g_s;
+				const auto t0 = std::chrono::steady_clock::now();
+				const bool ok = InitSync(g);
+				st.init_ms    = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+				std::printf("[piel-pura-nat] pipelines %s en %.1f ms (hilo aparte, sin parar el render)\n", ok ? "listos" : "ROTOS",
+				            st.init_ms);
+				std::fflush(stdout);
+				st.init_estado.store(ok ? 2 : 3, std::memory_order_release);
+			}).detach();
+		}
+	}
+	return false;
+}
+bool InitSync(GraphicContext& g) {
 	auto& s = g_s;
 	if (s.init) return !s.roto;
 	s.init = true;
@@ -227,6 +263,19 @@ void Sondear(CommandScheduler& scheduler, GraphicContext& g) {
 		const uint32_t paso = r.nverts > 64 ? r.nverts / 64 : 1;
 		bool           dist = false;
 		for (uint32_t v = 0; v < r.nverts; v += paso) {
+			// (12-09g) Referencia sin escribir: posicion del juego con sus bytes a 0 (log 20261209-113849-693, claves 0 y 2:
+			// "pos juego 0 0 0" contra un nativo normal, y el marco del juego igual al nativo en la clave 0). Un vertice
+			// skinneado no sale en (0,0,0) exacto: es la copia de un rango que el dispatch del juego aun no habia escrito.
+			// No cuenta como diferencia (ni lleva a la lista negra); se cuenta aparte ("ref sin escribir").
+			if (static_cast<uint64_t>(v) * r.stride[0] + 6 <= r.bytes[0]) {
+				const uint8_t* a0   = r.rb_map + v * r.stride[0];
+				bool           cero = true;
+				for (uint32_t q = 0; q < (r.fmt[0] == 71 ? 6u : 12u); ++q) cero &= a0[q] == 0;
+				if (cero) {
+					++s.ref_vacia;
+					continue;
+				}
+			}
 			++s.vtot;
 			bool vd = false;
 			// Posicion
@@ -353,6 +402,26 @@ void Informe() {
 	            static_cast<unsigned long long>(s.k_nat),
 	            s.k_emu != 0 ? static_cast<double>(s.ns_emu) / 1000.0 / static_cast<double>(s.k_emu) : 0.0,
 	            static_cast<unsigned long long>(s.k_emu));
+	{ // (12-09g) coste por fases del camino nativo y lo que hizo la memo; verificacion sin referencia
+		std::string l = "[piel-pura-nat] fases (us/dispatch nativo, 1 de cada 16):";
+		double      tot = 0.0;
+		for (int f = 0; f < FCount; ++f) {
+			const double us = s.fase_k != 0 ? static_cast<double>(s.fase_ns[f]) / 1000.0 / static_cast<double>(s.fase_k) : 0.0;
+			tot += us;
+			char t[64];
+			std::snprintf(t, sizeof(t), " %s %.2f", kFase[f], us);
+			l += t;
+		}
+		char t[512];
+		std::snprintf(t, sizeof(t), " | total %.2f | ObtainBuffer: llamadas %llu, memo lectura %llu, memo escritura %llu, V# no leidos %llu | "
+		              "pipelines %.1f ms (al emulador mientras: %llu) | verificacion: ref sin escribir %llu vertices, sin bufer %llu\n",
+		              tot, static_cast<unsigned long long>(s.obtain_llamadas), static_cast<unsigned long long>(s.memo_lec),
+		              static_cast<unsigned long long>(s.memo_esc), static_cast<unsigned long long>(s.sin_leer), s.init_ms,
+		              static_cast<unsigned long long>(s.n[MInit]), static_cast<unsigned long long>(s.ref_vacia),
+		              static_cast<unsigned long long>(s.ref_fallo));
+		l += t;
+		std::fputs(l.c_str(), stdout);
+	}
 	if (s.n[MFormato] != 0)
 		std::printf("[piel-pura-nat] ultimo V# rechazado por formato: b%u fmt %u stride %u dst_sel 0x%03x swz/addtid %u\n", s.rech_i,
 		            s.rech_f, s.rech_st, s.rech_sel, s.rech_flags);
@@ -364,11 +433,26 @@ struct Pendiente {
 	RenderContext*   ctx  = nullptr;
 	CommandBuffer*   buf  = nullptr;
 	Estado::Ranura*  r    = nullptr;
-	vk::Buffer       real[2] {};
-	uint64_t         real_off[2] {};
+	uint64_t         base[2] {}, size[2] {}; // (rangos del juego de las dos salidas: V# b5/b6 enteros)
 	~Pendiente() {
 		if (r == nullptr) return;
 		const RenderLockGuard lock(ctx->GetMutex()); // (el del dispatch ya se solto: Pendiente se declara antes)
+		// (12-09g) La referencia del juego se busca AHORA, despues de su DISPATCH, y como ESCRITA: el mismo bufer que su
+		// dispatch acaba de escribir (antes se pedia antes del dispatch y como lectura: MALLA-NATIVA/FRAME-NATIVO2 dan
+		// para una lectura OTRO VkBuffer, y una union del rango por la escritura del juego deja el viejo atras -> la copia
+		// leia ceros: "pos juego 0 0 0", claves 0 y 2 a la lista negra sin razon).
+		vk::Buffer real[2] {};
+		uint64_t   real_off[2] {};
+		for (int k = 0; k < 2; ++k) {
+			auto [b, off] = ctx->GetBufferCache().ObtainBuffer(base[k], size[k], true, false);
+			if (b == nullptr || off + r->bytes[k] > b->Size()) {
+				++g_s.ref_fallo;
+				r->busy = false; // (sin referencia: esta muestra no se compara)
+				return;
+			}
+			real[k]     = b->Handle();
+			real_off[k] = off; // (el elemento 0 del V#: lo mismo que el nativo escribe en scratch + r->off[k])
+		}
 		// (Despues del DISPATCH del juego, en el mismo envio: su salida y la nativa a la memoria de lectura.)
 		auto       cmd = buf->Handle();
 		vk::MemoryBarrier2 mb {};
@@ -452,6 +536,84 @@ bool PielPuraHecho(uint64_t base_pos_salida, PielPuraHechoInfo* out) {
 	return false;
 }
 
+namespace PielPuraNat {
+// (12-09g, coste) Memo de ObtainBuffer por rango, con las MISMAS pruebas que la tabla del emulador usa para no repetirlo
+// (table-xpr.inc: V# de solo lectura "held" y escritos por trad1): el camino del emulador para estos CS costaba 1.77
+// us/dispatch porque no repite ObtainBuffer; el nativo lo llamaba 7-10 veces por dispatch (~3 us).
+//  - lectura: mismo bufer vivo (TouchLiveBuffer: el LRU como ObtainBuffer), ningun bufer registrado/quitado en sus
+//    regiones desde entonces, y la CPU no escribio el rango (epoca de sus regiones igual, o rango limpio como range_clean).
+//  - escritura: Trad1RenoteWritten (lo que ObtainBuffer hace con un rango ya escrito: politica, vaciado de lecturas de
+//    vuelta, LRU, notas de escritura de la GPU) si la cobertura de la GPU de sus regiones no se movio.
+struct Memo {
+	uint64_t base = 0, size = 0;
+	bool     write = false;
+	Buffer*  buf = nullptr;
+	BufferId id {};
+	uint64_t off = 0, reg = 0, cpu = 0, cov = 0;
+};
+constexpr uint32_t kMemoN = 4096; // (potencia de 2; ~10 rangos por dispatch, ~1300 dispatches por fotograma)
+Memo               g_memo[kMemoN];
+inline Memo&       MemoDe(uint64_t base, uint64_t size, bool write) {
+	return g_memo[static_cast<uint32_t>(((base ^ (size << 40u) ^ (write ? 0x5bd1e995ull : 0ull)) * 0x9E3779B97F4A7C15ull) >> 52u) & (kMemoN - 1u)];
+}
+std::pair<Buffer*, uint64_t> Obtener(BufferCache& cache, uint64_t base, uint64_t size, bool write) {
+	auto& s = g_s;
+	if (write) cache.Trad1EnableCoverage(); // (una vez: sin el sello por region no hay prueba de cobertura)
+	auto& m = MemoDe(base, size, write);
+	if (m.buf != nullptr && m.base == base && m.size == size && m.write == write) {
+		bool reg_ok = m.reg == cache.RegistrationEpoch();
+		if (!reg_ok && !cache.RegisteredSince(base, size, m.reg)) reg_ok = true, m.reg = cache.RegistrationEpoch();
+		if (reg_ok) {
+			if (!write) {
+				if (cache.TouchLiveBuffer(m.id, m.buf->Handle(), base, size)) {
+					const uint64_t e = cache.CpuModificationEpoch(base, size);
+					bool           limpio = e != 0 && e == m.cpu;
+					if (!limpio) {
+						limpio = !cache.IsRegionCpuModified(base, size);
+						for (auto rg = base / TRACKER_REGION_SIZE; limpio && rg <= (base + size - 1) / TRACKER_REGION_SIZE; ++rg)
+							limpio = !cache.DeferredProtectionPending(rg * TRACKER_REGION_SIZE);
+						if (limpio) m.cpu = e;
+					}
+					if (limpio) {
+						++s.memo_lec;
+						return {m.buf, m.off};
+					}
+				}
+			} else if (cache.GetBufferIfLive(m.id) == m.buf &&
+			           cache.Trad1RenoteWritten(m.id, m.buf, base, size, cache.RegistrationEpoch(), m.cov)) {
+				++s.memo_esc;
+				return {m.buf, m.off};
+			}
+		}
+	}
+	++s.obtain_llamadas;
+	m.buf     = nullptr;
+	auto [b, off] = cache.ObtainBuffer(base, size, write, false);
+	if (b == nullptr) return {b, off};
+	// (Solo un bufer registrado de la cache: MALLA-NATIVA / FRAME-NATIVO2 / anillo no se memorizan.)
+	const BufferId id = cache.RegisteredBuffer(base, size);
+	if (cache.GetBufferIfLive(id) == b) {
+		const uint64_t e = cache.CpuModificationEpoch(base, size);
+		if (write || e != 0) m = {base, size, write, b, id, off, cache.RegistrationEpoch(), e, cache.GpuCoverageEpoch()};
+	}
+	return {b, off};
+}
+// Tiempo de una fase (solo en los dispatches muestreados).
+struct Cronofase {
+	bool                                  on;
+	std::chrono::steady_clock::time_point t;
+	explicit Cronofase(bool o): on(o) {
+		if (on) t = std::chrono::steady_clock::now();
+	}
+	void Fin(Fase f) {
+		if (!on) return;
+		const auto ahora = std::chrono::steady_clock::now();
+		g_s.fase_ns[f] += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(ahora - t).count());
+		t = ahora;
+	}
+};
+} // namespace PielPuraNat
+
 // Hilo de render (Role 0, sin especulacion), con el candado de render tomado. true: despachado en nativo (el dispatch
 // del juego no se hace). En verificacion devuelve false y deja `pend` para copiar las dos salidas tras el del juego.
 static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, const HW::Shader& sh, uint32_t gx, uint32_t gy,
@@ -459,16 +621,19 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	namespace P = PielPuraNat;
 	auto& s     = P::g_s;
 	auto& g     = context.GetGraphics();
-	if (!P::Init(g)) return false;
-	P::Sondear(context.GetCommandScheduler(), g);
-	const bool verif = P::Modo() == 3;
 	++s.total;
-	if (s.total % 600 == 0) P::Informe();
-	const auto& cs = sh.GetCs();
-	const auto  no = [&](P::Motivo m) {
+	const auto no = [&](P::Motivo m) {
 		++s.n[m];
 		return false;
 	};
+	if (!P::Init(g)) return no(P::MInit);
+	const bool  mide = (++s.fase_cont & 15u) == 0; // (fases: 1 de cada 16)
+	P::Cronofase crono(mide);
+	P::Sondear(context.GetCommandScheduler(), g); // (solo trabaja con ranuras de verificacion ocupadas y ya hechas)
+	const bool verif = P::Modo() == 3;
+	if (s.total % 600 == 0) P::Informe();
+	crono.Fin(P::FSondear);
+	const auto& cs = sh.GetCs();
 	// Tabla ud: el puntero en los 2 primeros user SGPR (0x1d0cfd0(.., &tabla, 2)).
 	if (cs.cs_regs.user_sgpr < 2) return no(P::MUd);
 	const uint64_t ud = (cs.cs_user_sgpr.value[0] | (uint64_t {cs.cs_user_sgpr.value[1]} << 32u)) & 0xFFFFFFFFFFFFull;
@@ -476,28 +641,45 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	if (ud == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(t, reinterpret_cast<const void*>(ud), sizeof(t)))
 		return no(P::MUd);
 	for (auto& x: t) x &= 0xFFFFFFFFFFFFull;
-	uint32_t nverts = 0;
+	// (12-09g) Tres lecturas de bloque en vez de 9-12 sueltas (cada NativeGuardedRead toma su boleto de raiz11):
+	// const t[2] +0x00..+0x7f (nverts b0 b1 b8 b9 b5 b6), *(ud+0) +0x10..+0x8f (b3 b4), *(ud+8) +0x00..+0x2f (nmorph b7 b2).
+	alignas(16) uint8_t c2[0x80], c0[0x80], c1[0x30];
 	if (t[0] == 0 || t[1] == 0 || t[2] == 0 ||
-	    !Libs::LibKernel::Memory::NativeGuardedRead(&nverts, reinterpret_cast<const void*>(t[2]), 4))
+	    !Libs::LibKernel::Memory::NativeGuardedRead(c2, reinterpret_cast<const void*>(t[2]), sizeof(c2)) ||
+	    !Libs::LibKernel::Memory::NativeGuardedRead(c0, reinterpret_cast<const void*>(t[0] + 0x10), sizeof(c0)) ||
+	    !Libs::LibKernel::Memory::NativeGuardedRead(c1, reinterpret_cast<const void*>(t[1]), sizeof(c1)))
 		return no(P::MUd);
+	uint32_t nverts = 0;
+	std::memcpy(&nverts, c2, 4);
 	if (gy != 1 || gz != 1 || gx != (nverts + 63u) / 64u || nverts == 0) return no(P::MGrupos);
 	// Los 7 V# en el orden de gpu_piel_pura.comp (b0..b6).
 	// (ISA cs_4c68b8a405db2693 pc 0x30: S_LOAD_DWORDX8 s4, const+0x10 -> V# de indices en +0x10 y de pesos en +0x20,
 	// los dos BUFFER_LOAD_FORMAT_XYZW de pc 0x3c/0x44. Antes se leia +0x30: otro V#, rechazado siempre por formato.)
 	// Variante de 10 V# (cs_abf2e4efdcec565c, ISA en E:\dsdump): b7 = V# *(ud+8)+0x10 (lista de formas, pc 0x80/0x160),
 	// b8 = V# const+0x30 (mascaras, pc 0x88/0x178), b9 = V# const+0x40 (deltas, pc 0x1d0); nmorph = dword *(ud+8)+4 (pc 0x78).
-	const int      nb     = morph ? 10 : 7;
-	const uint64_t at[10] = {t[2] + 0x10, t[2] + 0x20, t[1] + 0x20, t[0] + 0x10, t[0] + 0x80,
-	                         t[2] + 0x50, t[2] + 0x70, t[1] + 0x10, t[2] + 0x30, t[2] + 0x40};
-	uint32_t       nmorph = 0;
-	if (morph) {
-		if (s.pipe[1] == nullptr) return no(P::MPush);
-		if (!Libs::LibKernel::Memory::NativeGuardedRead(&nmorph, reinterpret_cast<const void*>(t[1] + 4), 4) || nmorph > 4096u)
-			return no(P::MUd);
-	}
+	const int nb     = morph ? 10 : 7;
+	uint32_t  nmorph = 0;
+	if (morph && s.pipe[1] == nullptr) return no(P::MPush);
 	ShaderBufferResource v[10];
-	for (int i = 0; i < nb; ++i)
-		if (!Libs::LibKernel::Memory::NativeGuardedRead(v[i].fields, reinterpret_cast<const void*>(at[i]), 16)) return no(P::MUd);
+	const uint8_t* const at[10] = {c2 + 0x10, c2 + 0x20, c1 + 0x20, c0 + 0x00, c0 + 0x70,
+	                               c2 + 0x50, c2 + 0x70, c1 + 0x10, c2 + 0x30, c2 + 0x40};
+	for (int i = 0; i < nb; ++i) std::memcpy(v[i].fields, at[i], 16);
+	if (morph) {
+		std::memcpy(&nmorph, c1 + 4, 4);
+		if (nmorph > 4096u) return no(P::MUd);
+	}
+	// (12-09g, alineacion) Variante de 10 V#: b7 solo se lee si nmorph > 0; b8 (mascaras) y b9 (deltas) solo si hay una
+	// mascara con bits: con b8 de stride 0 y < 8 bytes (el V# vacio del juego: "st 0 nr 4 oob 3", log 20261209-113849-693,
+	// los 41.061 "alineacion" eran todos de b9) idx8 da d.y = 0 siempre y b9 NUNCA se lee (pc 0x88/0x178 de la ISA:
+	// mascara 0 -> salta los deltas). Esos V# no se atan (bufer de alarma, num_records 0) ni rechazan por alineacion.
+	bool lee[10] = {true, true, true, true, true, true, true, true, true, true};
+	if (morph) {
+		const bool sin_mascaras = nmorph == 0 || (v[8].Stride() == 0 ? v[8].NumRecords() < 8u : v[8].NumRecords() == 0u);
+		lee[7] = nmorph != 0;
+		lee[8] = nmorph != 0 && !sin_mascaras;
+		lee[9] = lee[8];
+	}
+	crono.Fin(P::FLeer);
 	const auto rech = [&](int i) {
 		s.rech_i = static_cast<uint32_t>(i), s.rech_f = v[i].RawFormat(), s.rech_st = v[i].Stride();
 		s.rech_sel = v[i].DstSelXYZW(), s.rech_flags = (v[i].SwizzleEnabled() ? 1u : 0u) | (v[i].AddTid() ? 2u : 0u);
@@ -516,7 +698,7 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	// desplazamiento libre (b7-b9) necesita 4. Las cargas con formato (b0,b1,b3,b4) y los huesos (b2, antes exigia 16:
 	// casi todos los 31287 "alineacion" del log 20261209-110856-191) se leen con rd32, que acepta cualquier byte.
 	for (int i: {5, 6, 7, 8, 9})
-		if (i < nb && (v[i].Base48() | v[i].Stride()) % 4 != 0) {
+		if (i < nb && lee[i] && (v[i].Base48() | v[i].Stride()) % 4 != 0) {
 			++s.alinea_b[i];
 			return no(P::MAlinea);
 		}
@@ -562,13 +744,24 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	VkDeviceSize alta_off   = 0;
 	uint64_t     alta_bytes = 0;
 	for (int i = 0; i < nb; ++i) {
+		if (!lee[i]) { // (no lo lee la ISA en este dispatch: nada atado de la cache, num_records 0)
+			++s.sin_leer;
+			info[i] = {vk::Buffer(s.alarma), 0, P::kSlots * 4u};
+			pc[i * 4 + 0] = pc[i * 4 + 1] = pc[i * 4 + 2] = 0;
+			pc[i * 4 + 3] = v[i].RawFormat() | (v[i].DstSelXYZW() << 8u);
+			continue;
+		}
 		const uint64_t size  = v[i].Stride() != 0 ? uint64_t {v[i].NumRecords()} * v[i].Stride() : v[i].NumRecords();
 		const uint64_t base  = v[i].Base48();
 		const bool     write = i >= 5 && !muestra;
 		if (base == 0 || size == 0) return no(P::MBufer);
-		auto [b, off] = cache.ObtainBuffer(base, size, write, false);
+		auto [b, off] = P::Obtener(cache, base, size, write);
 		if (b == nullptr) return no(P::MBufer);
-		if (write) context.GetTextureCache().InvalidateMemoryFromGPU(base, size, "storage-buffer"); // (como NativeStorageBuffer)
+		if (write) {
+			crono.Fin(P::FObtain);
+			context.GetTextureCache().InvalidateMemoryFromGPU(base, size, "storage-buffer"); // (como NativeStorageBuffer)
+			crono.Fin(P::FInval);
+		}
 		const uint64_t aligned = off - off % align;
 		const uint64_t adj     = off - aligned;
 		const uint64_t range   = std::min<uint64_t>(b->Size() - aligned, (adj + size + 15u) & ~uint64_t {3u});
@@ -589,6 +782,7 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	pc[nb * 4 + 2] = nmorph;
 	pc[nb * 4 + 3] = slot;
 	info[nb]       = {vk::Buffer(s.alarma), 0, P::kSlots * 4u};
+	crono.Fin(P::FObtain);
 
 	// Verificacion: las salidas a buferes propios (mismo desplazamiento), el juego despacha igual despues.
 	if (muestra) {
@@ -597,10 +791,8 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 			++s.n[P::MVerifSaltado];
 			return false;
 		}
-		pend.real[0]     = info[5].buffer;
-		pend.real[1]     = info[6].buffer;
-		pend.real_off[0] = info[5].offset;
-		pend.real_off[1] = info[6].offset;
+		for (int k = 0; k < 2; ++k)
+			pend.base[k] = v[5 + k].Base48(), pend.size[k] = uint64_t {v[5 + k].NumRecords()} * v[5 + k].Stride();
 		r->stride[0] = v[5].Stride(), r->stride[1] = v[6].Stride();
 		r->fmt[0] = fpos, r->fmt[1] = ftan;
 		r->nverts = nverts;
@@ -621,8 +813,6 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 		// (Las lecturas de la comparacion empiezan en el elemento 0: rb[..] guarda desde `adj`.)
 		r->off[0] = pc[20], r->off[1] = pc[24];
 		r->bytes[0] = b5 - pc[20], r->bytes[1] = b6 - pc[24];
-		pend.real_off[0] += pc[20];
-		pend.real_off[1] += pc[24];
 		info[5] = {vk::Buffer(r->scratch), 0, P::Estado::kTam};
 		info[6] = {vk::Buffer(r->scratch), P::Estado::kTam, P::Estado::kTam};
 		pend.ctx = &context;
@@ -655,6 +845,7 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 		buffer.ContinueComputeChain();
 	else
 		ShaderAccessBarrier(cmd, vk::PipelineStageFlagBits::eComputeShader);
+	crono.Fin(P::FGrabar);
 	if (muestra) return false;
 	++s.n[P::MNativo];
 	s.verts += nverts;
@@ -665,6 +856,8 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	// (12-09f, local/piel-sombras.h) el VkBuffer de la cache que este compute acaba de escribir (posicion): las sombras lo
 	// leen como vertex buffer en el ancla de la cascada (despues en la DCB), sin copia.
 	PielSombras::Alta(v[5].Base48(), context.FrameNumber() + 1u, alta_buf, alta_off, alta_bytes, v[5].Stride());
+	crono.Fin(P::FAlta);
+	if (mide) ++s.fase_k;
 	return true;
 }
 
