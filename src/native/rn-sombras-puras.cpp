@@ -19,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
+#include <thread>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -79,11 +81,13 @@ void Leer(const int64_t* rc) {
 			int32_t  idx  = 0;
 			uint64_t ip[6] {};
 			if (!Lee(inst, e + 8) || !Lee(idx, e + 0x14) || !Lee(ip, inst)) { k.malas.fetch_add(1); continue; }
+			// [Ghidra 0xab57d0 -> 0xaba900(inst) -> 0xac3580(inst[4]) -> 0x914360(cuenta [inst[4]+0x38], inicio [+0x3c])]:
+			// la cuenta de indices es del registro de draw inst[4], no de la submalla (12-09: el log de lectura daba basura).
 			const uint64_t mesh = ip[2];
-			uint64_t       subs = 0, mflags = 0;
-			uint32_t       cnt  = 0;
-			if (!Lee(subs, mesh + 0x130) || !Lee(mflags, mesh + 0x198) ||
-			    !Lee(cnt, subs + static_cast<uint64_t>(idx) * 0x48 + 0x38)) {
+			uint64_t       mflags = 0;
+			uint32_t       cnt    = 0;
+			(void)idx;
+			if (!Lee(mflags, mesh + 0x198) || !Lee(cnt, ip[4] + 0x38)) {
 				k.malas.fetch_add(1);
 				continue;
 			}
@@ -121,6 +125,28 @@ KYTY_SYSV_ABI void Gancho(int64_t* rc) {
 	g_original(rc); // (modo 1: el juego dibuja igual)
 }
 
+} // namespace
+
+void Instalar();
+namespace {
+// (12-09) Independiente de las sombras hibridas: un hilo espera (cada 500 ms, hasta 30 min) a que el eboot este en
+// memoria con el prologo esperado de 0xa13e60 y pone el gancho. Con KYTY_SOMBRAS_PURAS=0 no arranca.
+struct Arranque {
+	Arranque() {
+		if (LeerModo() == 0) return;
+		std::thread([] {
+			for (int i = 0; i < 3600; i++) {
+				uint8_t cur[15] {};
+				if (Libs::LibKernel::Memory::NativeGuardedRead(cur, reinterpret_cast<const void*>(kEb + kDibujo), 15) &&
+				    std::memcmp(cur, kPrologo, 15) == 0) {
+					Instalar();
+					return;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(500));
+			}
+		}).detach();
+	}
+} g_arranque;
 } // namespace
 
 // Se llama desde el hilo del juego (RnSombras::OnOpen) cuando el juego ya esta cargado. Una sola vez.
