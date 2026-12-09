@@ -169,6 +169,7 @@ inline std::atomic<uint64_t> g_ras_heredado {0}, g_ras_heredado_no {0};
 inline std::atomic<uint64_t> g_releer[4][3] {};
 inline std::atomic<uint64_t> g_releer_frag[4] {};
 inline std::atomic<uint64_t> g_releer_t3[4] {}; // (12-07g, =RELEER: t3 (VS no instanciado) cambiado al cerrar)
+inline std::atomic<uint64_t> g_px_mal_paq[4] {}; // (sombras25) el paquete del punto de fin de la lista de ese pixel malo
 inline std::atomic<uint64_t> g_px_mal[4] {};    // (12-07g, CULPABLE: x | y << 16 | bits de A << 32 del primer pixel malo) // (12-07e, =RELEER 2: draws cuyo PS que descarta (fundido/LOD/alfa) cambio al cerrar)
 inline std::atomic<uint64_t> g_base_distinta[4] {}, g_base_sesgo_distinto[4] {}; // (12-07d, =RAS_DRAW: listas cuya base heredada difiere de la del ultimo draw / en el sesgo)
 // (12-07d) Muestra para saber si las filas de los objetos cambian entre que se graba la lista (hilo del juego, cierre) y

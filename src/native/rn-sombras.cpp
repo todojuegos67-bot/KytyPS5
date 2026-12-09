@@ -1698,32 +1698,55 @@ template <typename Dr>
 // gana), con todo lo necesario para Ghidra.
 template <typename E, typename En, typename Dy>
 void CulpableNucleo(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& d, uint64_t obj);
+std::atomic<uint64_t> g_culp_sin_lista {0}; // (sombras25) pixel malo de una lista de la que ya no hay copia
 // (sombras24, log 20261209-013642-527: picos de 149-483 ms justo en las lineas [rn-sombras-culpable] -lineas 5024 / 5055,
 // 5228 / 5246, 7650 / 7654, 13691 / 13695-) La proyeccion en la CPU (hasta 200 K triangulos leyendo el bufer de mallas,
 // memoria de escritura combinada: lentisima de leer) iba en el hilo del juego. Ahora: copia de lo necesario (draws, enlaces,
 // camara, estado) y un hilo aparte; el hilo del juego solo copia (microsegundos).
+// (sombras25, log 20261209-020304-526: casi todas las lineas "triangulos que lo cubren 0") El pixel malo era de la lista
+// COMPARADA, pero se buscaba en la lista de la instancia siguiente (otro fotograma: otra pose / otra camara). Ahora cada lista
+// de control (punto de fin `fin`) deja una copia (draws, enlaces, camara, estado) en un anillo de 16 por cascada, el hilo de
+// render dice de que punto era el pixel (g_px_mal_paq) y se proyecta en ESA lista, en un hilo aparte.
 template <typename E, typename En, typename Dy>
-void Culpable(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& d) {
+void Culpable(uint32_t c, const E& e, const void* cam, const En* enl, const Dy& d, const uint32_t* fin, bool control) {
 	static const bool on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_CULPABLE"); return v != nullptr && v[0] == '1'; }();
 	if (!on || c >= 4 || Mallas::g_cpu == nullptr) return;
-	static std::atomic<uint64_t> prox[4] {};
-	static std::atomic<bool>     ocupado {false};
-	const uint64_t ahora = RnEnvio::AhoraNs();
-	uint64_t       pr    = prox[c].load(std::memory_order_relaxed);
-	if (ahora < pr || ocupado.load(std::memory_order_relaxed) || !prox[c].compare_exchange_strong(pr, ahora + 30000000000ull)) return;
-	const uint64_t obj = g_px_mal[c].exchange(0, std::memory_order_acq_rel);
-	if (obj == 0 || ocupado.exchange(true)) return;
 	struct Copia {
+		uint64_t                                                      paquete = 0;
 		std::remove_cv_t<std::remove_reference_t<decltype(e.dibujos)>> dibujos;
 		std::vector<En>                                               enl;
 		alignas(16) uint8_t                                           cam[0x720];
 		Dy                                                            d;
 	};
-	auto x = std::make_shared<Copia>();
-	x->dibujos = e.dibujos;
-	x->enl.assign(enl, enl + e.dibujos.size());
-	std::memcpy(x->cam, cam, sizeof(x->cam));
-	x->d = d;
+	static std::mutex                     mx;
+	static std::shared_ptr<Copia>         anillo[4][16];
+	static uint32_t                       sig[4] {};
+	if (control) {
+		auto x     = std::make_shared<Copia>();
+		x->paquete = reinterpret_cast<uint64_t>(fin);
+		x->dibujos = e.dibujos;
+		x->enl.assign(enl, enl + e.dibujos.size());
+		std::memcpy(x->cam, cam, sizeof(x->cam));
+		x->d = d;
+		std::lock_guard lk(mx);
+		anillo[c][sig[c]++ & 15u] = std::move(x);
+	}
+	static std::atomic<bool> ocupado {false};
+	if (g_px_mal[c].load(std::memory_order_relaxed) == 0 || ocupado.load(std::memory_order_relaxed)) return;
+	const uint64_t paq = g_px_mal_paq[c].load(std::memory_order_relaxed);
+	const uint64_t obj = g_px_mal[c].exchange(0, std::memory_order_acq_rel);
+	if (obj == 0) return;
+	std::shared_ptr<Copia> x;
+	{
+		std::lock_guard lk(mx);
+		for (auto& a: anillo[c])
+			if (a != nullptr && a->paquete == paq) x = a;
+	}
+	if (x == nullptr) {
+		g_culp_sin_lista.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	if (ocupado.exchange(true)) return;
 	std::thread([x, c, obj] {
 		CulpableNucleo(c, *x, x->cam, x->enl.data(), x->d, obj);
 		ocupado.store(false, std::memory_order_release);
@@ -2645,7 +2668,7 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	parte(CNsMallas);
 	if (tarde()) return descartar(CTarde);
 	if (VerificarOn()) Diagnostico(c, e, cam_datos, enl.data(), d); // (12-08b: diagnostico solo con el control)
-	Culpable(c, e, cam_datos, enl.data(), d);
+	Culpable(c, e, cam_datos, enl.data(), d, cmd_fin, true); // toda lista: tambien las sustituidas se comparan
 	const auto&     D  = RnEnvio::Vk();
 	// (12-03, crash 470bfb676 en RnEnvio::Comandos <- OnClose, escritura en nulo+0x35d0 dentro del driver) El pool de la lista
 	// es el de la ranura del hilo que la ABRIO (OnOpen); si el ambito se cierra en OTRO hilo del juego, grabar aqui usaria
