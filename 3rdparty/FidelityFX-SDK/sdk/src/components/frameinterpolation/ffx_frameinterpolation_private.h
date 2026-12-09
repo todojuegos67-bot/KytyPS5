@@ -76,7 +76,7 @@ typedef struct FrameInterpolationConstants
 
     float    minMaxLuminance[2];
     float    fTanHalfFOV;
-    float   _pad1;
+    float   interpolationFactor; // Kyty MFG: was _pad1, 0.5 = midpoint
 
     float   jitter[2];
     float   motionVectorScale[2];

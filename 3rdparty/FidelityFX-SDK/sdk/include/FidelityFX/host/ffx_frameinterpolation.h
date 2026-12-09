@@ -279,6 +279,11 @@ typedef struct FfxFrameInterpolationDispatchDescription {
     FfxResource                         reconstructedPrevDepth;             ///< The reconstructed depth buffer data
 
     FfxResource                         distortionField;                    ///< A resource containing distortion offset data used when distortion post effects are enabled.
+
+    // Kyty multi frame generation: when numInterpolatedFrames > 1, frame k (0-based) is generated at t = (k + 1) / (numInterpolatedFrames + 1)
+    // into output (k == 0) or additionalOutputs[k - 1]. 0 or 1 keeps the stock single frame at t = 0.5.
+    uint32_t                            numInterpolatedFrames;
+    FfxResource                         additionalOutputs[3];
 } FfxFrameInterpolationDispatchDescription;
 
 FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext* context, const FfxFrameInterpolationDispatchDescription* params);

@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include "FrameInterpolationSwapchainVK.h"
 #include "FrameInterpolationSwapchainVK_UiComposition.h"
 #include "FrameInterpolationSwapchainVK_DebugPacing.h"
@@ -760,11 +761,77 @@ FfxErrorCode ffxFrameInterpolationSwapchainGetGpuMemoryUsageVK(FfxSwapchain game
 //////////////////////////////////////////////
 /// Present
 //////////////////////////////////////////////
-VkResult presentToSwapChain(FrameinterpolationPresentInfo* pPresenter, uint32_t imageIndex, uint32_t semaphoreIndex = 0)
+// Kyty Reflex (VK_NV_low_latency2, declared here: the build's Vulkan headers may predate it). The emulator passes its
+// frame index as the game present's VkPresentIdKHR; the real frame's present to the driver swapchain carries it, between
+// PRESENT_START and PRESENT_END markers. Generated frames have none.
+namespace
+{
+struct KytySetLatencyMarkerInfoNV
+{
+    VkStructureType sType;
+    const void*     pNext;
+    uint64_t        presentID;
+    int32_t         marker;
+};
+typedef void(VKAPI_PTR* KytyPfnSetLatencyMarkerNV)(VkDevice, VkSwapchainKHR, const KytySetLatencyMarkerInfoNV*);
+constexpr VkStructureType kKytySetLatencyMarkerInfoNV      = static_cast<VkStructureType>(1000505002);
+constexpr VkStructureType kKytySwapchainLatencyCreateInfoNV = static_cast<VkStructureType>(1000505007);
+struct KytySwapchainLatencyCreateInfoNV
+{
+    VkStructureType sType;
+    const void*     pNext;
+    VkBool32        latencyModeEnable;
+};
+
+void kytyLatencyMarker(FrameinterpolationPresentInfo* pPresenter, uint64_t presentId, int32_t marker)
+{
+    static KytyPfnSetLatencyMarkerNV fn     = nullptr;
+    static bool                      looked = false;
+    if (!looked)
+    {
+        fn     = reinterpret_cast<KytyPfnSetLatencyMarkerNV>(vkGetDeviceProcAddr(pPresenter->device, "vkSetLatencyMarkerNV"));
+        looked = true;
+    }
+    if (fn == nullptr)
+        return;
+    KytySetLatencyMarkerInfoNV info = {kKytySetLatencyMarkerInfoNV, nullptr, presentId, marker};
+    fn(pPresenter->device, pPresenter->realSwapchain, &info);
+}
+
+uint64_t kytyPresentIdOf(const VkPresentInfoKHR* pPresentInfo)
+{
+    for (const VkBaseInStructure* p = reinterpret_cast<const VkBaseInStructure*>(pPresentInfo->pNext); p != nullptr; p = p->pNext)
+    {
+        if (p->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR)
+        {
+            const VkPresentIdKHR* id = reinterpret_cast<const VkPresentIdKHR*>(p);
+            return id->swapchainCount > 0 && id->pPresentIds != nullptr ? id->pPresentIds[0] : 0;
+        }
+    }
+    return 0;
+}
+}  // namespace
+
+// Kyty Reflex: the driver swapchain behind a frame interpolation swapchain (null: none).
+extern "C" __declspec(dllexport) VkSwapchainKHR kytyFfxGetRealSwapchainVK(VkSwapchainKHR swapchain)
+{
+    FrameInterpolationSwapChainVK* pSwapChainVK = reinterpret_cast<FrameInterpolationSwapChainVK*>(swapchain);
+    return pSwapChainVK != nullptr ? pSwapChainVK->kytyRealSwapchain() : VK_NULL_HANDLE;
+}
+
+VkResult presentToSwapChain(FrameinterpolationPresentInfo* pPresenter, uint32_t imageIndex, uint32_t semaphoreIndex = 0, uint64_t kytyPresentId = 0)
 {
     VkPresentInfoKHR presentInfoKHR   = {};
     presentInfoKHR.sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     presentInfoKHR.pNext              = nullptr;
+    VkPresentIdKHR kytyId             = {};
+    if (kytyPresentId != 0)
+    {
+        kytyId.sType          = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
+        kytyId.swapchainCount = 1;
+        kytyId.pPresentIds    = &kytyPresentId;
+        presentInfoKHR.pNext  = &kytyId;
+    }
     presentInfoKHR.waitSemaphoreCount = 1;
     presentInfoKHR.pWaitSemaphores    = &pPresenter->frameRenderedSemaphores[semaphoreIndex];
     presentInfoKHR.swapchainCount     = 1;
@@ -773,7 +840,11 @@ VkResult presentToSwapChain(FrameinterpolationPresentInfo* pPresenter, uint32_t 
     presentInfoKHR.pResults           = nullptr;  // Optional
 
     EnterCriticalSection(&pPresenter->swapchainCriticalSection);
+    if (kytyPresentId != 0)
+        kytyLatencyMarker(pPresenter, kytyPresentId, 4);  // VK_LATENCY_MARKER_PRESENT_START_NV
     VkResult res = vkQueuePresentKHR(pPresenter->presentQueue.queue, &presentInfoKHR);
+    if (kytyPresentId != 0)
+        kytyLatencyMarker(pPresenter, kytyPresentId, 5);  // VK_LATENCY_MARKER_PRESENT_END_NV
     LeaveCriticalSection(&pPresenter->swapchainCriticalSection);
 
     ++(pPresenter->realPresentCount);
@@ -847,7 +918,7 @@ VkResult compositeSwapChainFrame(FrameinterpolationPresentInfo* pPresenter,
         ImageBarrierHelper preCallbackBarriers;
         if (pPresenter->interpolationQueue.familyIndex != compositionQueue.familyIndex)
         {
-            if (frameType == PacingData::FrameType::Interpolated_1)
+            if (frameType != PacingData::FrameType::Real)
             {
                 // this is the interpolation buffer
                 preCallbackBarriers.add(static_cast<VkImage>(frameInfo.resource.resource),
@@ -1051,7 +1122,7 @@ DWORD WINAPI copyAndPresent_presenterThread(LPVOID pParam)
                                 waitForPerformanceCount(previousPresentQpc + frameInfo.presentQpcDelta);
                                 QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&previousPresentQpc));
 
-                                res = presentToSwapChain(presenter, imageIndex, imageIndex);
+                                res = presentToSwapChain(presenter, imageIndex, imageIndex, frameType == PacingData::FrameType::Real ? entry.kytyPresentId : 0);
                                 // VK_SUBOPTIMAL_KHR & VK_ERROR_OUT_OF_DATE_KHR: the swapchain has been recreated
                                 FFX_ASSERT_MESSAGE_FORMAT(res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_OUT_OF_DATE_KHR,
                                                           "presentToSwapChain failed with error %d",
@@ -1163,7 +1234,7 @@ DWORD WINAPI composeAndPresent_presenterThread(LPVOID pParam)
                                 waitForPerformanceCount(previousPresentQpc + frameInfo.presentQpcDelta);
                                 QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&previousPresentQpc));
 
-                                res = presentToSwapChain(presenter, realSwapchainImageIndex);
+                                res = presentToSwapChain(presenter, realSwapchainImageIndex, 0, frameType == PacingData::FrameType::Real ? entry.kytyPresentId : 0);
                                 // VK_SUBOPTIMAL_KHR & VK_ERROR_OUT_OF_DATE_KHR: the swapchain has been recreated
                                 FFX_ASSERT_MESSAGE_FORMAT(res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_OUT_OF_DATE_KHR,
                                                           "presentToSwapChain failed with error %d",
@@ -1225,6 +1296,23 @@ DWORD WINAPI interpolationThread(LPVOID param)
             SimpleMovingAverage<10, double> frameTime{};
             int64_t previousQpc = 0;
 
+            // Kyty: KYTY_FSR3_PACING_FLOOR_US (set by the emulator: the display's refresh period, KYTY_FSR3_PACING_FLOOR=0 off):
+            // no present spaced closer than it, whatever the current multiplier (KYTY_FSR3_FG_ACTIVE). Below it a present
+            // reaches a G-SYNC display above its maximum refresh, the VRR ceiling (V-Sync takes over: held or torn frames).
+            int64_t qpcPacingFloor = 0;
+            {
+                char  floorEnv[32] = {};
+                DWORD floorLen     = GetEnvironmentVariableA("KYTY_FSR3_PACING_FLOOR_US", floorEnv, sizeof(floorEnv));
+                if (floorLen > 0 && floorLen < sizeof(floorEnv))
+                {
+                    int64_t qpcFrequencyFloor = 0;
+                    QueryPerformanceFrequency(reinterpret_cast<LARGE_INTEGER*>(&qpcFrequencyFloor));
+                    const double floorUs = atof(floorEnv);
+                    if (floorUs > 0.0 && floorUs < 100000.0)
+                        qpcPacingFloor = int64_t(double(qpcFrequencyFloor) * floorUs / 1000000.0);
+                }
+            }
+
             while (!presenter->shutdown)
             {
                 WaitForSingleObject(presenter->presentEvent, INFINITE);
@@ -1265,9 +1353,15 @@ DWORD WINAPI interpolationThread(LPVOID param)
 
                     // set presentation time: reduce based on variance and subract safety margin so we don't lock on a framerate lower than necessary
                     int64_t qpcSafetyMargin         = int64_t(qpcFrequency * presenter->safetyMarginInSec);
-                    const int64_t conservativeAvg   = int64_t(frameTime.getAverage() * 0.5 - frameTime.getVariance() * presenter->varianceFactor);
-                    const int64_t deltaToUse        = conservativeAvg > qpcSafetyMargin ? (conservativeAvg - qpcSafetyMargin) : 0;
+                    // Kyty MFG: with N generated frames per real frame, presents are spaced 1 / (N + 1) of the real frame time
+                    const uint32_t numGenerated     = entry.frames[PacingData::FrameType::Interpolated_3].doPresent ? 3 : entry.frames[PacingData::FrameType::Interpolated_2].doPresent ? 2 : 1;
+                    const double   pacingFraction   = (numGenerated > 1) ? (1.0 / double(numGenerated + 1)) : 0.5;
+                    const int64_t conservativeAvg   = int64_t(frameTime.getAverage() * pacingFraction - frameTime.getVariance() * presenter->varianceFactor);
+                    int64_t       deltaToUse        = conservativeAvg > qpcSafetyMargin ? (conservativeAvg - qpcSafetyMargin) : 0;
+                    deltaToUse                      = deltaToUse < qpcPacingFloor ? qpcPacingFloor : deltaToUse;  // Kyty: refresh period floor
                     entry.frames[PacingData::FrameType::Interpolated_1].presentQpcDelta = deltaToUse;
+                    entry.frames[PacingData::FrameType::Interpolated_2].presentQpcDelta = deltaToUse;
+                    entry.frames[PacingData::FrameType::Interpolated_3].presentQpcDelta = deltaToUse;
                     entry.frames[PacingData::FrameType::Real].presentQpcDelta           = deltaToUse;
 
                     // schedule presents
@@ -1363,6 +1457,7 @@ struct SwapchainCreationInfo
     VkSwapchainCounterCreateInfoEXT          swapchainCounter;
     VkSwapchainDisplayNativeHdrCreateInfoAMD swapchainDisplayNativeHdr;
     VkSwapchainPresentModesCreateInfoEXT     swapchainPresentModes;
+    KytySwapchainLatencyCreateInfoNV         kytySwapchainLatency;  // Kyty Reflex
 };
 
 #define FFX_USE_PNEXT_AS_IS(name, type) \
@@ -1409,6 +1504,11 @@ VkResult getRealSwapchainCreateInfo(const VkSwapchainCreateInfoKHR* pCreateInfo,
             break;
         case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT:
             FFX_USE_PNEXT_AS_IS(swapchainPresentModes, VkSwapchainPresentModesCreateInfoEXT);
+            break;
+        case kKytySwapchainLatencyCreateInfoNV:  // Kyty Reflex: the real swapchain made with latency mode
+            realSwapchainCreateInfo.kytySwapchainLatency       = *reinterpret_cast<const KytySwapchainLatencyCreateInfoNV*>(pCurrent);
+            realSwapchainCreateInfo.kytySwapchainLatency.pNext = realSwapchainCreateInfo.swapchain.pNext;
+            realSwapchainCreateInfo.swapchain.pNext            = &realSwapchainCreateInfo.kytySwapchainLatency;
             break;
         default:
             FFX_ASSERT_MESSAGE_FORMAT(false, "Swapchain creation structure extension %d not supported", pCurrent->sType);
@@ -1689,8 +1789,18 @@ VkResult FrameInterpolationSwapChainVK::init(const VkSwapchainCreateInfoKHR* pCr
     }
     // No need to set the layout of the images as vulkan API states that a presentable image starts out at an undefined layout.
 
+    // Kyty MFG: KYTY_FSR3_FG_FRAMES=2 or 3 generates two (x3) or three (x4) frames per real frame; anything else keeps the stock single frame (x2)
+    {
+        char     framesEnv[16] = {};
+        DWORD    framesLen     = GetEnvironmentVariableA("KYTY_FSR3_FG_FRAMES", framesEnv, sizeof(framesEnv));
+        const int framesValue  = (framesLen > 0 && framesLen < sizeof(framesEnv)) ? atoi(framesEnv) : 1;
+        numGeneratedFrames     = framesValue >= 3 ? 3 : framesValue == 2 ? 2 : 1;
+    }
+
     for (uint32_t i = 0; i < _countof(interpolationOutputs); ++i)
     {
+        if ((i % 3) >= numGeneratedFrames)
+            continue;  // second / third generated frame images of each slot only for x3 / x4
         res = createImage(interpolationOutputs[i],
                           info,
                           presentInfo.realSwapchainImageDescription.format,
@@ -1943,18 +2053,19 @@ bool FrameInterpolationSwapChainVK::waitForPresents()
 
 FfxResource FrameInterpolationSwapChainVK::interpolationOutput(int index)
 {
-    index = interpolationBufferIndex;
+    index = interpolationBufferIndex * 3 + ((index > 0 && uint32_t(index) < numGeneratedFrames) ? index : 0);
 
     FfxResourceDescription interpolateDesc = interpolationOutputs[index].description;
     return ffxGetResourceVK(interpolationOutputs[index].image, interpolateDesc, nullptr, FFX_RESOURCE_STATE_UNORDERED_ACCESS);
 }
 
 void FrameInterpolationSwapChainVK::dispatchInterpolationCommands(uint32_t              currentBackBufferIndex,
-                                                                  FfxResource*          pInterpolatedFrame,
+                                                                  FfxResource*          pInterpolatedFrames,
                                                                   FfxResource*          pRealFrame,
                                                                   SubmissionSemaphores& semaphoresToWait)
 {
-    FFX_ASSERT(pInterpolatedFrame);
+    FFX_ASSERT(pInterpolatedFrames);
+    FfxResource* pInterpolatedFrame = &pInterpolatedFrames[0];
     FFX_ASSERT(pRealFrame);
 
     VkImage                currentBackBuffer      = replacementSwapBuffers[currentBackBufferIndex].image;
@@ -1963,16 +2074,27 @@ void FrameInterpolationSwapChainVK::dispatchInterpolationCommands(uint32_t      
 
     *pRealFrame = backbuffer;
 
+    // Kyty MFG: generated frames this present (registered command lists only support one)
+    // (KYTY_FSR3_FG_ACTIVE, set by the emulator at run time: generated frames this present, 1..numGeneratedFrames; dynamic multiplier)
+    const uint32_t numFrames = (registeredInterpolationCommandLists[currentBackBufferIndex] != nullptr) ? 1 : [this] { char v[8] = {}; const DWORD n = GetEnvironmentVariableA("KYTY_FSR3_FG_ACTIVE", v, sizeof(v)); const uint32_t a = (n > 0 && n < sizeof(v)) ? uint32_t(atoi(v)) : numGeneratedFrames; return a < 1u ? 1u : (a > numGeneratedFrames ? numGeneratedFrames : a); }();
+
     // interpolation queue must wait for output resource to become available
+    // (Kyty MFG: wait for the latest release among the slot's generated frame images)
+    uint64_t outputAvailabilityValue = 0;
+    for (uint32_t k = 0; k < numFrames; ++k)
+    {
+        const uint64_t value    = interpolationOutputs[interpolationBufferIndex * 3 + k].availabilitySemaphoreValue;
+        outputAvailabilityValue = value > outputAvailabilityValue ? value : outputAvailabilityValue;
+    }
     if (presentInfo.compositionMode == FGSwapchainCompositionMode::eComposeOnPresentQueue)
     {
         // in those cases, interpolation output is available after composition
-        semaphoresToWait.add(presentInfo.compositionSemaphore, interpolationOutputs[interpolationBufferIndex].availabilitySemaphoreValue);
+        semaphoresToWait.add(presentInfo.compositionSemaphore, outputAvailabilityValue);
     }
     else if (presentInfo.compositionMode == FGSwapchainCompositionMode::eComposeOnGameQueue)
     {
         // when there is a copy on the present queue from the present thread, the interpolation output will be available when the present semaphore is signaled
-        semaphoresToWait.add(presentInfo.presentSemaphore, interpolationOutputs[interpolationBufferIndex].availabilitySemaphoreValue);
+        semaphoresToWait.add(presentInfo.presentSemaphore, outputAvailabilityValue);
     }
 
     // check necessary transitions
@@ -1989,8 +2111,11 @@ void FrameInterpolationSwapChainVK::dispatchInterpolationCommands(uint32_t      
     }
 
     // interpolation texture previous content doesn't matter here so we can use an undefined source layout
-    preInterpolationBarriers.add(
-        interpolationOutputs[interpolationBufferIndex].image, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    for (uint32_t k = 0; k < numFrames; ++k)
+    {
+        preInterpolationBarriers.add(
+            interpolationOutputs[interpolationBufferIndex * 3 + k].image, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    }
     
     auto pRegisteredCommandList = registeredInterpolationCommandLists[currentBackBufferIndex];
     if (pRegisteredCommandList != nullptr)
@@ -2027,14 +2152,18 @@ void FrameInterpolationSwapChainVK::dispatchInterpolationCommands(uint32_t      
         FfxResource interpolatedResource = interpolationOutput();
         VkImage     interpolatedImage    = static_cast<VkImage>(interpolatedResource.resource);
 
-        FFX_ASSERT_MESSAGE(interpolationOutputs[interpolationBufferIndex].image == interpolatedImage, "Error when querying interpolation output");
+        FFX_ASSERT_MESSAGE(interpolationOutputs[interpolationBufferIndex * 3].image == interpolatedImage, "Error when querying interpolation output");
 
         FfxFrameGenerationDispatchDescription desc{};
         desc.commandList                = ffxGetCommandListVK(interpolationCommandBuffer);
         desc.outputs[0]                 = interpolatedResource;
         desc.presentColor               = backbuffer;
         desc.reset                      = frameInterpolationResetCondition;
-        desc.numInterpolatedFrames      = 1;
+        desc.numInterpolatedFrames      = numFrames;
+        for (uint32_t k = 1; k < numFrames; ++k)
+        {
+            desc.outputs[k] = interpolationOutput(int(k));
+        }
         desc.backBufferTransferFunction = static_cast<FfxBackbufferTransferFunction>(backBufferTransferFunction);
         desc.minMaxLuminance[0]         = minLuminance;
         desc.minMaxLuminance[1]         = maxLuminance;
@@ -2063,13 +2192,16 @@ void FrameInterpolationSwapChainVK::dispatchInterpolationCommands(uint32_t      
             if (presentInfo.interpolationQueue.familyIndex != compositionQueueFamily)
             {
                 // interpolation output queue family ownership transfer
-                postInterpolationBarriers.add(interpolatedImage,
-                                              InterpolationBufferTransferState.accessMask,
-                                              InterpolationBufferTransferState.accessMask,
-                                              InterpolationBufferTransferState.layout,
-                                              InterpolationBufferTransferState.layout,
-                                              presentInfo.interpolationQueue.familyIndex,
-                                              compositionQueueFamily);
+                for (uint32_t k = 0; k < numFrames; ++k)
+                {
+                    postInterpolationBarriers.add(interpolationOutputs[interpolationBufferIndex * 3 + k].image,
+                                                  InterpolationBufferTransferState.accessMask,
+                                                  InterpolationBufferTransferState.accessMask,
+                                                  InterpolationBufferTransferState.layout,
+                                                  InterpolationBufferTransferState.layout,
+                                                  presentInfo.interpolationQueue.familyIndex,
+                                                  compositionQueueFamily);
+                }
 
                 // backbuffer queue family ownership transfer
                 if (!presentInterpolatedOnly)
@@ -2100,6 +2232,10 @@ void FrameInterpolationSwapChainVK::dispatchInterpolationCommands(uint32_t      
         {
             frameInterpolationResetCondition = false;
             *pInterpolatedFrame              = interpolationOutput();
+            for (uint32_t k = 1; k < desc.numInterpolatedFrames; ++k)
+            {
+                pInterpolatedFrames[k] = interpolationOutput(int(k));
+            }
         }
     }
 }
@@ -2175,9 +2311,10 @@ VkResult FrameInterpolationSwapChainVK::presentInterpolated(const VkPresentInfoK
     SubmissionSemaphores ToWaitInterpolationQueue;
     ToWaitInterpolationQueue.add(presentInfo.gameSemaphore, gameSemaphoreValue);
 
-    FfxResource interpolatedFrame{}, realFrame{};
+    FfxResource interpolatedFrames[3]{}, realFrame{};
     dispatchInterpolationCommands(
-        currentBackBufferIndex, &interpolatedFrame, &realFrame, ToWaitInterpolationQueue);
+        currentBackBufferIndex, interpolatedFrames, &realFrame, ToWaitInterpolationQueue);
+    const FfxResource& interpolatedFrame = interpolatedFrames[0];
 
     EnterCriticalSection(&presentInfo.scheduledFrameCriticalSection);
 
@@ -2198,6 +2335,7 @@ VkResult FrameInterpolationSwapChainVK::presentInterpolated(const VkPresentInfoK
     entry.gameSemaphoreValue               = gameSemaphoreValue;
     entry.usePremulAlphaComposite          = (presentInfo.uiCompositionFlags & FFX_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA) != 0;
     entry.currentFrameID                   = currentFrameID;
+    entry.kytyPresentId                    = kytyPendingPresentId;
 
     // interpolated
     PacingData::FrameInfo& fiInterpolated = entry.frames[PacingData::FrameType::Interpolated_1];
@@ -2207,6 +2345,26 @@ VkResult FrameInterpolationSwapChainVK::presentInterpolated(const VkPresentInfoK
         fiInterpolated.resource                             = interpolatedFrame;
         fiInterpolated.interpolationCompletedSemaphoreValue = interpolationSemaphoreValue;
         fiInterpolated.presentIndex                         = ++framesSentForPresentation;
+    }
+
+    // Kyty MFG: second generated frame (t = 2/3), presented between the first one and the real frame
+    PacingData::FrameInfo& fiInterpolated2 = entry.frames[PacingData::FrameType::Interpolated_2];
+    if (interpolatedFrames[1].resource != nullptr)
+    {
+        fiInterpolated2.doPresent                            = true;
+        fiInterpolated2.resource                             = interpolatedFrames[1];
+        fiInterpolated2.interpolationCompletedSemaphoreValue = interpolationSemaphoreValue;
+        fiInterpolated2.presentIndex                         = ++framesSentForPresentation;
+    }
+
+    // Kyty MFG: third generated frame (t = 3/4, x4), presented between the second one and the real frame
+    PacingData::FrameInfo& fiInterpolated3 = entry.frames[PacingData::FrameType::Interpolated_3];
+    if (interpolatedFrames[2].resource != nullptr)
+    {
+        fiInterpolated3.doPresent                            = true;
+        fiInterpolated3.resource                             = interpolatedFrames[2];
+        fiInterpolated3.interpolationCompletedSemaphoreValue = interpolationSemaphoreValue;
+        fiInterpolated3.presentIndex                         = ++framesSentForPresentation;
     }
 
     // real
@@ -2225,7 +2383,15 @@ VkResult FrameInterpolationSwapChainVK::presentInterpolated(const VkPresentInfoK
     entry.replacementBufferSemaphoreSignal = framesSentForPresentation;
     entry.numFramesToPresent               = static_cast<uint32_t>(framesSentForPresentation - entry.numFramesSentForPresentationBase);
 
-    interpolationOutputs[interpolationBufferIndex].availabilitySemaphoreValue = entry.numFramesSentForPresentationBase + fiInterpolated.doPresent;
+    interpolationOutputs[interpolationBufferIndex * 3].availabilitySemaphoreValue = entry.numFramesSentForPresentationBase + fiInterpolated.doPresent;
+    if (fiInterpolated2.doPresent)
+    {
+        interpolationOutputs[interpolationBufferIndex * 3 + 1].availabilitySemaphoreValue = fiInterpolated2.presentIndex;
+    }
+    if (fiInterpolated3.doPresent)
+    {
+        interpolationOutputs[interpolationBufferIndex * 3 + 2].availabilitySemaphoreValue = fiInterpolated3.presentIndex;
+    }
 
     if (presentInfo.compositionMode == FGSwapchainCompositionMode::eComposeOnGameQueue)
     {
@@ -2284,7 +2450,7 @@ VkResult FrameInterpolationSwapChainVK::queuePresentNonInterpolated(VkCommands* 
 
     pCommands->execute(semaphoresToWait, semaphoresToSignal);
 
-    VkResult presentRes = presentToSwapChain(&presentInfo, imageIndex, imageIndex);
+    VkResult presentRes = presentToSwapChain(&presentInfo, imageIndex, imageIndex, kytyPendingPresentId);
     FFX_ASSERT_MESSAGE_FORMAT(presentRes == VK_SUCCESS || presentRes == VK_SUBOPTIMAL_KHR || presentRes == VK_ERROR_OUT_OF_DATE_KHR,
                               "[queuePresentNonInterpolated] present failed with error %d",
                               presentRes);
@@ -2553,7 +2719,7 @@ VkResult FrameInterpolationSwapChainVK::presentNonInterpolatedWithUiCompositionO
         FFX_ASSERT_MESSAGE_FORMAT(res == VK_SUCCESS, "[queuePresentNonInterpolated] queue family ownership transfer to present queue failed with error %d", res);
     }
 
-    VkResult presentRes = presentToSwapChain(&presentInfo, imageIndex, imageIndex);
+    VkResult presentRes = presentToSwapChain(&presentInfo, imageIndex, imageIndex, kytyPendingPresentId);
     FFX_ASSERT_MESSAGE_FORMAT(presentRes == VK_SUCCESS || presentRes == VK_SUBOPTIMAL_KHR || presentRes == VK_ERROR_OUT_OF_DATE_KHR,
                               "[queuePresentNonInterpolated] present failed with error %d",
                               presentRes);
@@ -2595,6 +2761,7 @@ VkResult FrameInterpolationSwapChainVK::queuePresent(VkQueue queue, const VkPres
 
     VkResult res = VK_SUCCESS;
 
+    kytyPendingPresentId = kytyPresentIdOf(pPresentInfo);  // Kyty Reflex
     setFrameGenerationConfig(&nextFrameGenerationConfig);
 
     EnterCriticalSection(&criticalSection);
@@ -2646,7 +2813,7 @@ VkResult FrameInterpolationSwapChainVK::queuePresent(VkQueue queue, const VkPres
         presentQueueWait.add(presentInfo.gameSemaphore, gameSemaphoreValue);
 
         // fails 
-        FFX_ASSERT_MESSAGE(pPresentInfo->pNext == nullptr, "VkPresentInfoKHR::pNext not yet supported.");
+        // (Kyty Reflex: a VkPresentIdKHR may be chained; read in queuePresent.)
 
         uint32_t imageIndex = 0;
         VkSemaphore acquireSemaphore = VK_NULL_HANDLE;
@@ -2701,7 +2868,7 @@ VkResult FrameInterpolationSwapChainVK::queuePresent(VkQueue queue, const VkPres
     // Unregister any potential command list
     registeredInterpolationCommandLists[currentBackBufferIndex] = nullptr;
     presentCount++;
-    interpolationBufferIndex = presentCount % _countof(interpolationOutputs);
+    interpolationBufferIndex = presentCount % 2;  // Kyty MFG: two slots (outputs are [slot * 3 + generated frame])
 
     // update active backbuffer and block when no buffer is available
     replacementSwapBufferIndex = presentCount % gameBufferCount;

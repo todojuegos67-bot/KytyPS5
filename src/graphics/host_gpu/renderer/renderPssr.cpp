@@ -12,7 +12,11 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/upscaler/dlssg.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
+#include "graphics/host_gpu/renderer/upscaler/fsr4.h"
+#include "graphics/host_gpu/renderer/upscaler/sharpen.h"
+#include "graphics/host_gpu/renderer/upscaler/xess.h"
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
@@ -231,7 +235,12 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	const bool dlss = Upscaler::Enabled() && Dlss::Accepts(request);
 	const bool fsr  = !Upscaler::Enabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::FSR &&
 	                 Fsr3::Accepts(request);
-	if ((dlss || fsr) && parameters.output_channels[0] == 0 &&
+	// wolv-upscalers: XeSS and FSR 4 on the same PSSR inputs; DLSS-G copies PSSR's depth and motion for the present.
+	const bool temporal = (request.flags & Pssr::kSpatialOnly) == 0;
+	const bool xess  = temporal && Config::GetPssrUpscaler() == Config::PssrUpscaler::XeSS && Xess::Ready();
+	const bool fsr4  = temporal && Config::GetPssrUpscaler() == Config::PssrUpscaler::FSR4 && Fsr4::Ready();
+	const bool dlssg = temporal && Dlssg::Active();
+	if ((dlss || fsr || xess || fsr4 || dlssg) && parameters.output_channels[0] == 0 &&
 	    parameters.output_channels[1] == 1 && parameters.output_channels[2] == 2) {
 		for (size_t i = 0; i < dlss_words.size(); ++i) {
 			ShaderTextureResource descriptor {};
@@ -277,6 +286,66 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	               command);
 	destination.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite,
 	                    range(destination_view), command);
+	// The PSSR inputs as upscalers take them (DLSS's resource description, shared by XeSS, FSR 4 and DLSS-G).
+	const auto shared_resource = [&](const TextureBinding& binding, bool write) {
+		const auto& image  = cache.GetImage(binding.image_id);
+		const auto& view   = binding.desc.view_info;
+		const auto  extent = MipExtentOf(binding.desc.info, view.base_level);
+		const bool  depth  = image.info.IsDepth();
+		const auto  aspect = depth ? vk::ImageAspectFlagBits::eDepth : view.aspect;
+		return Dlss::Resource {
+		    .view       = static_cast<VkImageView>(binding.image_view),
+		    .image      = static_cast<VkImage>(image.backing.image),
+		    .range      = {static_cast<VkImageAspectFlags>(aspect), view.base_level, 1, view.base_layer, 1},
+		    .format     = static_cast<VkFormat>(depth ? image.backing.format : view.format),
+		    .width      = extent.width,
+		    .height     = extent.height,
+		    .read_write = write};
+	};
+	const bool have_inputs = dlss_bindings[0].has_value() && dlss_bindings[1].has_value();
+	if (have_inputs && (xess || fsr4 || dlssg)) {
+		for (const auto& binding: dlss_bindings) {
+			if (binding) {
+				cache.GetImage(binding->image_id)
+				    .Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead,
+				             range(binding->desc.view_info), command);
+			}
+		}
+	}
+	Dlss::Resource shared_exposure = dlss_bindings[2] ? shared_resource(*dlss_bindings[2], false) : Dlss::Resource {};
+	Dlss::Inputs   shared_inputs {};
+	if (have_inputs) {
+		shared_inputs = {shared_resource(input, false), shared_resource(*dlss_bindings[0], false),
+		                 shared_resource(*dlss_bindings[1], false), dlss_bindings[2] ? &shared_exposure : nullptr,
+		                 shared_resource(output, true)};
+	}
+	// DLSS-G's copies of this frame's depth and motion (after the upscale, whichever ran).
+	const auto prepare_framegen = [&] {
+		if (dlssg && have_inputs) {
+			NoteUnhookedCommands(command);
+			Dlssg::Prepare(m_context.GetGraphics(), command, request, shared_inputs, (request.flags & Pssr::kReset) != 0);
+			NoteUnhookedCommands(command);
+		}
+	};
+	if (have_inputs && (xess || fsr4)) {
+		MemoryBarrier(command);
+		NoteUnhookedCommands(command);
+		const bool reset = (request.flags & Pssr::kReset) != 0;
+		const bool done  = xess ? Xess::Upscale(command, request, shared_inputs, reset)
+		                        : Fsr4::Upscale(m_context.GetGraphics(), command, request, shared_inputs, reset);
+		NoteUnhookedCommands(command);
+		MemoryBarrier(command);
+		if (done) {
+			if (xess) {
+				// KYTY_UPSCALE_SHARPNESS (FSR 4 has its own RCAS).
+				Sharpen::Apply(m_context.GetGraphics(), command, shared_inputs.output);
+				NoteUnhookedCommands(command);
+			}
+			prepare_framegen();
+			ResetBindings();
+			return;
+		}
+	}
 	if (dlss_bindings[0] && dlss) {
 		// Whether a binding is a whole one-level, one-layer image, unswizzled in its channels.
 		const auto raw = [&](const TextureBinding& binding, uint32_t channels) {
@@ -328,6 +397,12 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		                        raw(*dlss_bindings[0], 1) && raw(*dlss_bindings[1], 2) &&
 		                        (!dlss_bindings[2] || raw(*dlss_bindings[2], 1)) && raw(output, 3));
 		if (readable && Upscale(command, request, inputs)) {
+			// KYTY_UPSCALE_SHARPNESS after DLSS (not after AMD's DLLs: FSR has its own RCAS).
+			if (!Fsr::Enabled()) {
+				Sharpen::Apply(m_context.GetGraphics(), command, inputs.output);
+				NoteUnhookedCommands(command);
+			}
+			prepare_framegen();
 			ResetBindings();
 			return;
 		}
@@ -377,6 +452,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 			const Fsr3::Inputs inputs {*color, *depth, *motion, exposure ? &*exposure : nullptr,
 			                           *upscaled};
 			if (UpscaleFsr(command, request, inputs)) {
+				prepare_framegen();
 				ResetBindings();
 				return;
 			}
@@ -436,6 +512,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	command.dispatch((parameters.output_size[0] + 7) / 8,
 	                 (parameters.output_size[1] + 7) / 8, 1);
 	ShaderAccessBarrier(command, vk::PipelineStageFlagBits::eComputeShader);
+	prepare_framegen(); // DLSS-G also over linear PSSR
 	ResetBindings();
 }
 

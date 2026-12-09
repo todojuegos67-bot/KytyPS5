@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/upscaler/dlssg.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
 #include "graphics/presentation/window.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompileProgress.h"
@@ -818,6 +819,8 @@ static void WindowCreate(WindowContext& context) {
 		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
 	}
 #endif
+	// KYTY_FRAMEGEN_BACKEND=dlssg: Streamline's interposer becomes the Vulkan loader SDL loads (before the window).
+	Libs::Graphics::Dlssg::Init();
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
 		EXIT("%s\n", SDL_GetError());
 	}

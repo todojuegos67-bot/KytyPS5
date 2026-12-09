@@ -363,7 +363,7 @@ void LoadInpaintedGameFieldMv(FfxFloat32x2 fUv, out VectorFieldEntry vfElement)
     }
 
     vfElement.bNegOutside = !IsUvInside(fUv - vfElement.fMotionVector);
-    vfElement.bPosOutside = !IsUvInside(fUv + vfElement.fMotionVector);
+    vfElement.bPosOutside = !IsUvInside(fUv + vfElement.fMotionVector * PreviousVectorScale());
     vfElement.fVelocity   = length(vfElement.fMotionVector);
 }
 #endif
@@ -410,7 +410,7 @@ void SampleOpticalFlowMotionVectorField(FfxFloat32x2 fUv, out VectorFieldEntry v
     }
 
     vfElement.bNegOutside = !IsUvInside(fUv - vfElement.fMotionVector);
-    vfElement.bPosOutside = !IsUvInside(fUv + vfElement.fMotionVector);
+    vfElement.bPosOutside = !IsUvInside(fUv + vfElement.fMotionVector * PreviousVectorScale());
     vfElement.fVelocity   = length(vfElement.fMotionVector);
 }
 #endif

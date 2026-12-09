@@ -7,6 +7,7 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/upscaler/upscaleOptions.h"
 
 #include <bit> // FidelityFX's ffx_util.h calls std::popcount without it
 #include <FidelityFX/host/backends/vk/ffx_vk.h>
@@ -21,6 +22,7 @@
 #include <mutex>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -279,6 +281,12 @@ FfxErrorCode Generate(const FfxFrameGenerationDispatchDescription* desc, void* /
 	fi.currentBackBuffer               = desc->presentColor;
 	fi.currentBackBuffer_HUDLess       = hudless;
 	fi.output                          = desc->outputs[0];
+	// Multi frame generation (KYTY_FRAMEGEN=n with KYTY_FRAMEGEN_BACKEND=fsr; 3rdparty/FidelityFX-SDK patched as the
+	// earlier port's tools/local/fsr3-mfg): the swapchain asks for n frames, frame k at t = (k + 1) / (n + 1).
+	fi.numInterpolatedFrames = desc->numInterpolatedFrames;
+	for (uint32_t k = 1; k < desc->numInterpolatedFrames && k < 4; ++k) {
+		fi.additionalOutputs[k - 1] = desc->outputs[k];
+	}
 	fi.interpolationRect               = desc->interpolationRect;
 	fi.opticalFlowVector               = Shared(c, 6);
 	fi.opticalFlowSceneChangeDetection = Shared(c, 7);
@@ -397,6 +405,14 @@ bool Requested() {
 	// switched off at start (F8 turns it on while playing; KYTY_FSR3_FG=1 starts with it on). In Pro
 	// mode it still needs KYTY_FSR3_FG=1 and takes PSSR's inputs (FSR 3.1 upscaling PSSR).
 	static const bool requested = [] {
+		// KYTY_FRAMEGEN=n with KYTY_FRAMEGEN_BACKEND=fsr (the default backend): FSR 3 FG with n generated frames (x2..x4).
+		// The patched FidelityFX swapchain reads KYTY_FSR3_FG_FRAMES when it is made.
+		if (UpscaleOptions::Backend() == UpscaleOptions::FrameGenBackend::Fsr) {
+			const std::string frames = std::to_string(UpscaleOptions::Generated());
+			_putenv_s("KYTY_FSR3_FG_FRAMES", frames.c_str());
+			_putenv_s("KYTY_FSR3_FG", "1");
+			LOGF("FSR 3 frame generation: KYTY_FRAMEGEN=%s (x%d)\n", frames.c_str(), UpscaleOptions::Generated() + 1);
+		}
 		const char* value = std::getenv("KYTY_FSR3_FG");
 		if (value != nullptr && std::string_view(value) == "0") {
 			return false;

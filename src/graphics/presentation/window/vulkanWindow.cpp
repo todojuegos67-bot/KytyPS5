@@ -21,6 +21,10 @@
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
+#include "graphics/host_gpu/renderer/upscaler/dlssg.h"
+#include "graphics/host_gpu/renderer/upscaler/fsr4.h"
+#include "graphics/host_gpu/renderer/upscaler/sharpen.h"
+#include "graphics/host_gpu/renderer/upscaler/xess.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -1200,6 +1204,11 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	create_info.queueCreateInfoCount    = static_cast<uint32_t>(queue_infos.size());
 	create_info.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
 	create_info.ppEnabledExtensionNames = device_extensions.data();
+	// --pssr-upscaler fsr4 / xess: their features (int8/int16/float16, integer dot product, compute derivatives,
+	// mutable descriptors), turned on only where the device has them and only when that upscaler is chosen.
+	create_info.pNext = Fsr4::ChainDeviceFeatures(physical_device, device_extensions, features12, features13,
+	                                              device_features, const_cast<void*>(create_info.pNext));
+	create_info.pNext = Xess::ChainDeviceFeatures(device_extensions, const_cast<void*>(create_info.pNext));
 	create_info.pEnabledFeatures        = &device_features;
 
 	// v438w: the device's configuration, on stderr in every log. The driver neither serves nor
@@ -1794,6 +1803,10 @@ void WindowContext::CreateVulkan() {
 		}
 		// The device extensions DLSS asks for (none unless a DLSS model was loaded).
 		Dlss::AppendExtensions(device_extensions, available_extensions, true);
+		// --pssr-upscaler xess / fsr4: what XeSS and the FSR 4 model ask of the device (nothing otherwise).
+		Xess::AddDeviceExtensions(graphic_ctx.instance, graphic_ctx.physical_device, available_extensions,
+		                          device_extensions);
+		Fsr4::AddDeviceExtensions(available_extensions, device_extensions);
 	}
 
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, device_extensions, surface);
@@ -1823,6 +1836,9 @@ void WindowContext::CreateVulkan() {
 	if (!graphic_ctx.CreateAllocator()) {
 		EXIT("Could not create Vulkan memory allocator");
 	}
+
+	Xess::OnDevice(graphic_ctx.instance, graphic_ctx.physical_device, graphic_ctx.device);
+	Dlssg::OnDevice(graphic_ctx);
 
 	render_context = std::make_unique<RenderContext>(graphic_ctx);
 	LibKernel::Memory::InstallGpuResources(render_context.get());
@@ -1855,6 +1871,10 @@ WindowContext::~WindowContext() {
 	render_context.reset();
 	Fsr::Shutdown();
 	Dlss::Shutdown();
+	Xess::Shutdown();
+	Fsr4::Shutdown(graphic_ctx);
+	Sharpen::Shutdown(graphic_ctx);
+	Dlssg::Shutdown(graphic_ctx);
 
 	if (graphic_ctx.device != nullptr) {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
