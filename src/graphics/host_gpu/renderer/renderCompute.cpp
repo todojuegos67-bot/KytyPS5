@@ -85,6 +85,8 @@ extern volatile std::atomic<uint32_t> kyty_local_fill_clear_mode; // (textureCac
 #include "local/onda-dump-gpu.inc" // (onda4: KYTY_ONDA_DUMP, F12 image sequence)
 #include "local/sombras-cascadas.h" // (12-08b: draws nativos de rn-sombras por cascada)
 
+#include "native/piel-pura-hecho.h" // (enlace) en ambito global antes del namespace: pielPura.inc la incluye dentro
+
 namespace Libs::Graphics {
 
 // KYTY_DISPATCH_TIMING=<hash>[,<hash>...] (or ;): the GPU time of those programs' normal-path dispatches, from

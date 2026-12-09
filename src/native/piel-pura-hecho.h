@@ -22,7 +22,13 @@ struct PielPuraHechoInfo {
 	uint32_t nverts    = 0;
 };
 
+// (enlace) Definidas en pielPura.inc, que se incluye dentro de namespace Libs::Graphics (renderCompute.cpp): se
+// declaran ahi y se traen al ambito global para quien las usa sin calificar.
+namespace Libs::Graphics {
 // true si la submalla cuya salida de posicion empieza en base_pos_salida tuvo skinning nativo (alguna vez reciente).
 bool PielPuraHecho(uint64_t base_pos_salida, PielPuraHechoInfo* out);
 // Fotograma actual del render (+1), el mismo reloj que PielPuraHechoInfo::fotograma.
 uint64_t PielPuraFotogramaRender();
+} // namespace Libs::Graphics
+using Libs::Graphics::PielPuraFotogramaRender;
+using Libs::Graphics::PielPuraHecho;

@@ -21,7 +21,7 @@
 // alineacion, tabla ilegible, grupos distintos) va al camino del emulador y se cuenta por motivo.
 #include "gpu_blit_shaders/gpu_piel_pura_spv.h"
 #include "gpu_blit_shaders/gpu_piel_pura_morph_spv.h"
-#include "native/piel-pura-hecho.h"
+#include "native/piel-pura-hecho.h" // (ya incluida en ambito global por renderCompute.cpp: pragma once)
 #include "local/piel-sombras.h"
 
 namespace PielPuraNat {
