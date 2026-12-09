@@ -391,18 +391,35 @@ uint32_t VkStencilOpDe(uint32_t op, bool& ok) {
 	}
 }
 
+// Primer fallo por destino (una vez por partida): paso (1 area 0, 2 tamanos distintos, 10 RT0..3, 11 RT4, 12 RT5, 13
+// profundidad), lo que se buscaba y lo que hay en la cache en esa direccion. Y la cuenta por paso de busqueda.
+std::atomic<uint64_t> g_fallo_paso[16] {};
+std::atomic<bool>     g_fallo_dicho {false};
+char                  g_fallo_txt[640] {};
+void Fallo(MotivoN m, uint32_t paso, uint64_t dir, uint32_t w, uint32_t h, const EscenaPuraReg::Imagen* im) {
+	(void)m;
+	g_fallo_paso[paso & 15u].fetch_add(1, std::memory_order_relaxed);
+	if (g_fallo_dicho.exchange(true, std::memory_order_acq_rel)) return;
+	static const char* const kF[] = {"ok", "cache ocupada", "sin imagen que empiece ahi", "ninguna imagen", "sin uso de adjunto",
+	                                 "formato", "capas", "tamano"};
+	std::snprintf(g_fallo_txt, sizeof(g_fallo_txt), "paso %u: busca dir 0x%llx %s formato %u capas %u area %ux%u -> %s | en la cache: %s", paso,
+	              static_cast<unsigned long long>(dir), paso == 13 ? "PROFUNDIDAD (D32/D32S8)" : "color", im != nullptr ? im->pide_formato : 0u,
+	              im != nullptr ? im->pide_capas : 0u, w, h, im != nullptr && im->fallo < EscenaPuraReg::BFallosN ? kF[im->fallo] : "registros",
+	              im != nullptr && im->diag[0] != 0 ? im->diag : "nada");
+}
+
 // Los destinos de params[7]+0xc58 [Ghidra 0xa05430 / 0x912080] y el estado de profundidad [0x911ab0]. false: al juego.
 bool LeerPase(const int64_t* rc, Pase& p, MotivoN& m) {
 	m = NDestino;
 	uint64_t t[10] {};
-	if (!LeeN(t, static_cast<uint64_t>(rc[7]) + 0xc58, sizeof(t))) return false;
+	if (!LeeN(t, static_cast<uint64_t>(rc[7]) + 0xc58, sizeof(t))) return Fallo(m, 3, 0, 0, 0, nullptr), false;
 	const uint32_t off = (t[9] & 1u) != 0 ? 0x15cu : 0xdcu;
 	struct Rt { uint64_t dir; uint32_t vista, info, ancho, alto; };
 	Rt rt[6] {};
 	for (uint32_t i = 0; i < 6; ++i) {
 		uint8_t b62 = 0;
 		uint32_t r[34] {};
-		if (t[i] == 0 || !Lee(b62, t[i] + 0x62) || (b62 | 2u) != 3u || !LeeN(r, t[i] + off, sizeof(r))) return false;
+		if (t[i] == 0 || !Lee(b62, t[i] + 0x62) || (b62 | 2u) != 3u || !LeeN(r, t[i] + off, sizeof(r))) return Fallo(m, 4, t[i], i, 0, nullptr), false;
 		uint64_t lo = 0, hi = 0;
 		for (uint32_t k = 0; k < 17; ++k) {
 			const uint32_t g = r[2 * k] & 0xffffu, v = r[2 * k + 1];
@@ -416,19 +433,19 @@ bool LeerPase(const int64_t* rc, Pase& p, MotivoN& m) {
 	}
 	for (uint32_t i = 6; i < 8; ++i) {
 		uint8_t b62 = 0;
-		if (t[i] != 0 && Lee(b62, t[i] + 0x62) && (b62 | 2u) == 3u) return false; // (RT6/RT7 puestos: otro G-buffer)
+		if (t[i] != 0 && Lee(b62, t[i] + 0x62) && (b62 | 2u) == 3u) return Fallo(m, 5, t[i], i, 0, nullptr), false; // (RT6/RT7 puestos: otro G-buffer)
 	}
 	// RT0..3: una imagen, capas 0..3, COLOR_32 UINT; RT4 16_16 FLOAT; RT5 16_16_16_16 FLOAT (FORMAT [6:2], NUMBER_TYPE [10:8])
 	const auto fmt = [](uint32_t info) { return ((info >> 2u) & 0x1fu) | (((info >> 8u) & 7u) << 8u); };
 	for (uint32_t i = 0; i < 4; ++i)
-		if (rt[i].dir != rt[0].dir || (rt[i].vista & 0x7ffu) != i || fmt(rt[i].info) != (4u | 4u << 8u)) return false;
-	if (fmt(rt[4].info) != (5u | 7u << 8u) || fmt(rt[5].info) != (0xcu | 7u << 8u)) return false;
-	if (rt[0].dir == 0 || rt[4].dir == 0 || rt[5].dir == 0) return false;
+		if (rt[i].dir != rt[0].dir || (rt[i].vista & 0x7ffu) != i || fmt(rt[i].info) != (4u | 4u << 8u)) return Fallo(m, 6, rt[i].dir, rt[i].vista, rt[i].info, nullptr), false;
+	if (fmt(rt[4].info) != (5u | 7u << 8u) || fmt(rt[5].info) != (0xcu | 7u << 8u)) return Fallo(m, 6, rt[4].dir, rt[4].info, rt[5].info, nullptr), false;
+	if (rt[0].dir == 0 || rt[4].dir == 0 || rt[5].dir == 0) return Fallo(m, 6, 0, 0, 0, nullptr), false;
 	p.dir[0] = rt[0].dir, p.dir[1] = rt[4].dir, p.dir[2] = rt[5].dir;
 	// profundidad: pares {registro, valor} en +0x1dc (Z_INFO 0x10, STENCIL_INFO 0x11, Z_READ_BASE 0x12 / _HI 0x1a)
-	if (t[8] == 0) return false;
+	if (t[8] == 0) return Fallo(m, 7, 0, 0, 0, nullptr), false;
 	uint32_t r[34] {};
-	if (!LeeN(r, t[8] + 0x1dc, sizeof(r))) return false;
+	if (!LeeN(r, t[8] + 0x1dc, sizeof(r))) return Fallo(m, 7, t[8], 0, 0, nullptr), false;
 	uint64_t zlo = 0, zhi = 0;
 	uint32_t zinfo = 0, sinfo = 0;
 	for (uint32_t k = 0; k < 17; ++k) {
@@ -439,18 +456,20 @@ bool LeerPase(const int64_t* rc, Pase& p, MotivoN& m) {
 		else if (g == 0x11) sinfo = v;
 	}
 	p.dir_prof = (zlo << 8u) | (zhi << 40u);
-	if (p.dir_prof == 0 || (zinfo & 3u) != 3u) return false; // (Z_32_FLOAT)
-	// imagenes del emulador
-	for (uint32_t i = 0; i < 3; ++i)
-		if (!EscenaPuraReg::Buscar(p.dir[i], false, &p.rt[i])) return false;
-	if (!EscenaPuraReg::Buscar(p.dir_prof, true, &p.prof)) return false;
-	if (p.rt[0].formato != VK_FORMAT_R32_UINT || p.rt[0].capas < 4 || p.rt[1].formato != VK_FORMAT_R16G16_SFLOAT ||
-	    p.rt[2].formato != VK_FORMAT_R16G16B16A16_SFLOAT)
-		return false;
-	p.ancho = p.rt[0].ancho, p.alto = p.rt[0].alto;
-	for (uint32_t i = 1; i < 3; ++i)
-		if (p.rt[i].ancho != p.ancho || p.rt[i].alto != p.alto) return false;
-	if (p.prof.ancho != p.ancho || p.prof.alto != p.alto) return false;
+	if (p.dir_prof == 0 || (zinfo & 3u) != 3u) return Fallo(m, 8, p.dir_prof, zinfo, sinfo, nullptr), false; // (Z_32_FLOAT)
+	// imagenes del emulador: lo que pide el pase sale de sus registros (formato de CB_COLORn_INFO, capas de CB_COLORn_VIEW de
+	// RT3 -SLICE_MAX 3: las 4 vistas por capa son una imagen array-, area de ATTRIB2 = la resolucion 3D de ese momento)
+	p.ancho = rt[0].ancho, p.alto = rt[0].alto;
+	if (p.ancho == 0 || p.alto == 0) return Fallo(m, 1, 0, 0, 0, nullptr), false;
+	for (uint32_t i = 1; i < 6; ++i)
+		if (rt[i].ancho != p.ancho || rt[i].alto != p.alto) return Fallo(m, 2, rt[i].dir, rt[i].ancho, rt[i].alto, nullptr), false;
+	const uint32_t pide[3] = {VK_FORMAT_R32_UINT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT};
+	for (uint32_t i = 0; i < 3; ++i) {
+		p.rt[i].pide_formato = pide[i], p.rt[i].pide_capas = i == 0 ? 4u : 1u, p.rt[i].pide_ancho = p.ancho, p.rt[i].pide_alto = p.alto;
+		if (!EscenaPuraReg::Buscar(p.dir[i], false, &p.rt[i])) return Fallo(m, 10 + i, p.dir[i], p.ancho, p.alto, &p.rt[i]), false;
+	}
+	p.prof.pide_ancho = p.ancho, p.prof.pide_alto = p.alto;
+	if (!EscenaPuraReg::Buscar(p.dir_prof, true, &p.prof)) return Fallo(m, 13, p.dir_prof, p.ancho, p.alto, &p.prof), false;
 	// estado de profundidad [0x911ab0]
 	m = NEstado;
 	uint64_t glob = 0;
@@ -1279,6 +1298,15 @@ void InformeN() {
 	            q.cb_reg0.load(), q.cb_reg1.load(), q.cb_val1.load(),
 	            static_cast<unsigned long long>(EscenaPuraReg::g_antes_ok.load()), static_cast<unsigned long long>(EscenaPuraReg::g_antes_tex.load()),
 	            static_cast<unsigned long long>(EscenaPuraReg::g_antes_dst.load()), static_cast<unsigned long long>(EscenaPuraReg::g_antes_ahora.load()));
+	if (q.motivo[NDestino].load() != 0) {
+		char pa[256];
+		size_t pt = 0;
+		for (uint32_t k = 0; k < 16 && pt < sizeof(pa); ++k)
+			if (g_fallo_paso[k].load() != 0)
+				pt += static_cast<size_t>(std::snprintf(pa + pt, sizeof(pa) - pt, " %u=%llu", k, static_cast<unsigned long long>(g_fallo_paso[k].load())));
+		std::printf("[escena-pura] DESTINO pases fallidos por paso (1-2 area, 3-8 registros, 10 RT0..3, 11 RT4, 12 RT5, 13 profundidad):%s | primero: %s\n",
+		            pt == 0 ? " ninguno" : pa, g_fallo_dicho.load() ? g_fallo_txt : "-");
+	}
 	if (g_verif_on)
 		std::printf("[escena-pura] VERIFICAR comparaciones %llu (%llu pixeles por destino): DISTINTOS RT0 %llu RT1 %llu RT2 %llu RT3 %llu RT4 %llu "
 		            "RT5 %llu\n",

@@ -24,7 +24,15 @@ namespace EscenaPuraReg {
 struct Imagen {
 	uint64_t imagen  = 0; // (VkImage)
 	uint32_t formato = 0, ancho = 0, alto = 0, capas = 0, mips = 0;
+	// (entrada) lo que pide el pase, de sus registros: formato de Vulkan (0: profundidad D32 o D32S8), capas minimas (las
+	// vistas por capa del G-buffer -RT0..3, SLICE_START 0..3- son UNA imagen array de 4) y el area de dibujo (ATTRIB2 / la
+	// resolucion 3D de ese momento: la imagen tiene que cubrirla). 0 = sin exigir.
+	uint32_t pide_formato = 0, pide_capas = 0, pide_ancho = 0, pide_alto = 0;
+	// (salida si no se encuentra) motivo (FalloBusca) y lo mas parecido que hay en la cache en esa direccion
+	uint32_t fallo = 0;
+	char     diag[256] {};
 };
+enum FalloBusca : uint32_t { BOk = 0, BOcupada, BSinInicio, BNada, BSinAdjunto, BFormato, BCapas, BTamano, BFallosN };
 using FnBuscar = bool (*)(void* tc, uint64_t direccion, bool profundidad, Imagen* out);
 inline std::atomic<FnBuscar> g_buscar {nullptr};
 inline std::atomic<void*>    g_tc {nullptr};

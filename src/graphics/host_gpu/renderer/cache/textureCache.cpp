@@ -628,30 +628,57 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 
 bool TextureCache::NatEscenaBuscar(uint64_t address, bool depth, void* out_v) {
 	auto* out = static_cast<::EscenaPuraReg::Imagen*>(out_v);
-	if (out == nullptr || !GuestRange {address, 1}.Valid()) return false;
-	// (lo llama un hilo del juego dentro de 0xab57d0: ocupado -> la lista la traduce el emulador)
-	std::unique_lock lock {m_lock, std::try_to_lock};
-	if (!lock.owns_lock()) return false;
-	if (!MayStartAt(address) || !m_image_starts.contains(address)) return false;
-	// Como NatLimpiezaBuscar, con la profundidad D32 o D32S8 (el G-buffer escribe stencil) y el uso de adjunto exigido. Mas de
-	// una candidata (ambigua) -> nada (la lista la traduce el emulador).
-	Image* elegida = nullptr;
+	if (out == nullptr) return false;
+	out->fallo   = ::EscenaPuraReg::BNada;
+	out->diag[0] = 0;
+	if (!GuestRange {address, 1}.Valid()) return false;
+	// (lo llama un hilo del juego dentro de 0xab57d0: el hilo de render suelta m_lock en microsegundos; unos intentos
+	// acotados, nunca una espera bloqueante -el hilo de render puede esperar a este hilo-. Ocupado -> al emulador)
+	std::unique_lock lock {m_lock, std::defer_lock};
+	for (uint32_t k = 0; k < 256 && !lock.try_lock(); ++k) _mm_pause();
+	if (!lock.owns_lock()) return out->fallo = ::EscenaPuraReg::BOcupada, false;
+	if (!MayStartAt(address) || !m_image_starts.contains(address)) return out->fallo = ::EscenaPuraReg::BSinInicio, false;
+	const auto fmt_ok = [&](vk::Format f) {
+		if (depth) return f == vk::Format::eD32Sfloat || f == vk::Format::eD32SfloatS8Uint;
+		return out->pide_formato == 0 || static_cast<uint32_t>(f) == out->pide_formato;
+	};
+	// La imagen VIVA del destino: registrada, sin depth_id (no es un alias de stencil), creada, densa, de 1 muestra, 2D, con
+	// uso de adjunto, del formato pedido, con las capas pedidas (las 4 vistas por capa de RT0..3 son UNA imagen array) y que
+	// cubra el area de dibujo (la resolucion 3D, la que sea). Varias validas (una recreacion aun registrada): la que es destino
+	// ahora, si no la ultima usada -la que el emulador ataria-.
+	Image*   elegida = nullptr;
+	uint32_t peor    = ::EscenaPuraReg::BNada; // (el filtro mas lejano que alguna paso: el motivo)
+	size_t   at      = 0;
+	const auto diag  = [&](const Image& im) {
+		if (at >= sizeof(out->diag) - 8) return;
+		const int n = std::snprintf(out->diag + at, sizeof(out->diag) - at, "%s[f%u c%u %ux%u r%d z%d u%x%s]", at == 0 ? "" : " ",
+		                            static_cast<uint32_t>(im.backing.format), im.backing.layers, im.backing.extent.width,
+		                            im.backing.extent.height, im.registered ? 1 : 0, im.depth_id ? 1 : 0,
+		                            static_cast<uint32_t>(im.backing.usage), im.binding.is_target ? " T" : "");
+		if (n > 0) at = std::min(sizeof(out->diag) - 1, at + static_cast<size_t>(n));
+	};
 	for (const auto id: FindImagesInRegion(address, 1, false)) {
 		auto* im = m_slot_images.try_get(id);
-		if (im == nullptr || im->info.data.address != address || !im->registered || im->depth_id || im->CreateFailed() ||
-		    im->info.samples != 1 || im->info.IsVolume() || im->backing.image == nullptr || im->backing.sparse != nullptr ||
-		    im->info.IsDepth() != depth)
+		if (im == nullptr || im->info.data.address != address) continue;
+		diag(*im);
+		if (!im->registered || im->depth_id || im->CreateFailed() || im->info.samples != 1 || im->info.IsVolume() ||
+		    im->backing.image == nullptr || im->backing.sparse != nullptr || im->info.IsDepth() != depth)
 			continue;
-		if (depth ? (!im->usage.depth_target ||
-		             (im->backing.format != vk::Format::eD32Sfloat && im->backing.format != vk::Format::eD32SfloatS8Uint) ||
-		             !(im->backing.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment))
-		          : (!im->usage.render_target || im->depth_array_alias ||
-		             !(im->backing.usage & vk::ImageUsageFlagBits::eColorAttachment)))
+		peor = std::max<uint32_t>(peor, ::EscenaPuraReg::BSinAdjunto);
+		if (!(im->backing.usage & (depth ? vk::ImageUsageFlagBits::eDepthStencilAttachment : vk::ImageUsageFlagBits::eColorAttachment)))
 			continue;
-		if (elegida != nullptr) return false;
-		elegida = im;
+		peor = std::max<uint32_t>(peor, ::EscenaPuraReg::BFormato);
+		if (!fmt_ok(im->backing.format)) continue;
+		peor = std::max<uint32_t>(peor, ::EscenaPuraReg::BCapas);
+		if (im->backing.layers < std::max(out->pide_capas, 1u)) continue;
+		peor = std::max<uint32_t>(peor, ::EscenaPuraReg::BTamano);
+		if (im->backing.extent.width < out->pide_ancho || im->backing.extent.height < out->pide_alto) continue;
+		if (elegida == nullptr || (im->binding.is_target && !elegida->binding.is_target) ||
+		    (im->binding.is_target == elegida->binding.is_target && im->frame_accessed_last > elegida->frame_accessed_last))
+			elegida = im;
 	}
-	if (elegida == nullptr) return false;
+	if (elegida == nullptr) return out->fallo = peor, false;
+	out->fallo   = ::EscenaPuraReg::BOk;
 	out->imagen  = reinterpret_cast<uint64_t>(static_cast<VkImage>(elegida->backing.image));
 	out->formato = static_cast<uint32_t>(elegida->backing.format);
 	out->ancho   = elegida->backing.extent.width;
