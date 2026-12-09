@@ -22,6 +22,8 @@
 #include <intrin.h>
 #include <shobjidl.h>
 
+#include <io.h>
+#include <fcntl.h>
 #include <cstdio>
 #include <cwchar>
 #include <iterator>
@@ -133,6 +135,57 @@ void WvSetEnv(const std::string& key, const std::string& value) {
 	_wputenv_s(WvWide(key).c_str(), WvWide(value).c_str());
 }
 
+
+// ---- Console + wolverine.log (nothing lost) -------------------------------------------------------------------------
+HANDLE g_wv_log = INVALID_HANDLE_VALUE;
+HANDLE g_wv_con = INVALID_HANDLE_VALUE;
+
+void WvWriteBoth(const char* data, DWORD n) {
+	DWORD w = 0;
+	if (g_wv_log != INVALID_HANDLE_VALUE) WriteFile(g_wv_log, data, n, &w, nullptr);
+	if (g_wv_con != INVALID_HANDLE_VALUE) WriteFile(g_wv_con, data, n, &w, nullptr);
+}
+
+LONG WINAPI WvCrashFilter(EXCEPTION_POINTERS* info) {
+	char line[256];
+	const int n = std::snprintf(line, sizeof(line), "\nWolverine PC: CIERRE INESPERADO codigo 0x%08lX en 0x%p\n",
+	                            info->ExceptionRecord->ExceptionCode, info->ExceptionRecord->ExceptionAddress);
+	std::fflush(stdout);
+	std::fflush(stderr);
+	Sleep(200); // let the pipe thread copy what was already printed
+	if (n > 0) WvWriteBoth(line, static_cast<DWORD>(n));
+	if (g_wv_log != INVALID_HANDLE_VALUE) FlushFileBuffers(g_wv_log);
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void WvStartConsoleAndLog(const std::filesystem::path& log_path) {
+	g_wv_log = CreateFileW(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (AllocConsole() != 0) {
+		SetConsoleTitleW(L"Wolverine PC - consola");
+		SetConsoleOutputCP(CP_UTF8);
+		g_wv_con = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+	}
+	HANDLE read_end = nullptr, write_end = nullptr;
+	SECURITY_ATTRIBUTES sa {sizeof(sa), nullptr, TRUE};
+	if (CreatePipe(&read_end, &write_end, &sa, 1 << 20) == 0) return;
+	SetStdHandle(STD_OUTPUT_HANDLE, write_end);
+	SetStdHandle(STD_ERROR_HANDLE, write_end);
+	const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(write_end), _O_TEXT);
+	if (fd >= 0) {
+		_dup2(fd, _fileno(stdout));
+		_dup2(fd, _fileno(stderr));
+	}
+	std::setvbuf(stdout, nullptr, _IONBF, 0);
+	std::setvbuf(stderr, nullptr, _IONBF, 0);
+	std::thread([read_end] {
+		char  buf[8192];
+		DWORD n = 0;
+		while (ReadFile(read_end, buf, sizeof(buf), &n, nullptr) != 0 && n > 0) WvWriteBoth(buf, n);
+	}).detach();
+	SetUnhandledExceptionFilter(WvCrashFilter);
+	std::printf("Wolverine PC: arrancando el emulador\n");
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
@@ -187,16 +240,10 @@ int wmain(int argc, wchar_t* argv[]) {
 		for (const auto& n: plan.notes) log << "Nota: " << n << "\n";
 	}
 
-	// Everything the emulator prints (it has no console here) goes to wolverine.log next to the exe.
-	{
-		FILE* out = nullptr;
-		_wfreopen_s(&out, (exe_dir / L"wolverine.log").c_str(), L"w", stdout);
-		FILE* err = nullptr;
-		_wfreopen_s(&err, (exe_dir / L"wolverine.log").c_str(), L"a", stderr);
-		std::setvbuf(stdout, nullptr, _IONBF, 0);
-		std::setvbuf(stderr, nullptr, _IONBF, 0);
-		std::printf("Wolverine PC: arrancando el emulador\n");
-	}
+	// The game's console: everything the emulator prints shows in a console window AND is saved, whole, in
+	// wolverine.log next to the exe (nothing lost: the CRT and Win32 stdout/stderr go to one pipe, a thread copies
+	// every byte to both). A crash also leaves its code and address in the log.
+	WvStartConsoleAndLog(exe_dir / L"wolverine.log");
 
 	Port::InstallInGameMenu(rt, settings);
 
@@ -208,5 +255,7 @@ int wmain(int argc, wchar_t* argv[]) {
 	wide_argv.push_back(nullptr);
 	const int code = KytyEmulatorWMain(static_cast<int>(wide_args.size()), wide_argv.data());
 	std::printf("Wolverine PC: el emulador termino con codigo %d\n", code);
+	std::fflush(stdout);
+	Sleep(300); // the pipe thread copies the last lines before the process ends
 	return code;
 }
