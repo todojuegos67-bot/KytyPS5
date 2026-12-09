@@ -1120,7 +1120,46 @@ if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
 	endif()
 endif()
 
-add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
+# -DKYTY_WOLV_PORT=ON (Windows): kyty_emulator built as the Marvel's Wolverine PC port (src/port-wolv): Wolverine.exe,
+# a Windows program without a console, with its launcher, settings.ini and the in-game F1 menu. Off: as before.
+option(KYTY_WOLV_PORT "Build kyty_emulator as Wolverine.exe, the Marvel's Wolverine PC port (Windows)" OFF)
+set(kyty_emulator_main "${KYTY_SOURCE_DIR}/main.cpp")
+if (KYTY_WOLV_PORT AND WIN32)
+	enable_language(RC)
+	set(kyty_wolv_dir "${KYTY_SOURCE_DIR}/port-wolv")
+	set(kyty_emulator_main
+		"${kyty_wolv_dir}/wv-main.cpp"
+		"${kyty_wolv_dir}/wv-menu.cpp"
+		"${kyty_wolv_dir}/wv-settings.cpp"
+		"${kyty_wolv_dir}/wv-i18n.cpp"
+		"${kyty_wolv_dir}/wv-precompile.cpp"
+		"${kyty_wolv_dir}/wv-port.h"
+		"${kyty_wolv_dir}/wv-settings.h"
+		"${kyty_wolv_dir}/wv-i18n.h"
+		"${kyty_wolv_dir}/wv-style.h"
+		"${kyty_wolv_dir}/wv-port.rc"
+		"${KYTY_THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdl3.cpp"
+		"${KYTY_THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdlrenderer3.cpp")
+	set_source_files_properties(
+		"${KYTY_THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdl3.cpp"
+		"${KYTY_THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdlrenderer3.cpp"
+		PROPERTIES COMPILE_OPTIONS "/W0")
+	set_property(SOURCE "${kyty_wolv_dir}/wv-port.rc" APPEND PROPERTY INCLUDE_DIRECTORIES "${kyty_wolv_dir}")
+	message(STATUS "Building the Marvel's Wolverine PC port (KYTY_WOLV_PORT): Wolverine.exe")
+endif()
+add_executable(kyty_emulator ${kyty_emulator_main} ${kyty_emulator_src})
+if (KYTY_WOLV_PORT AND WIN32)
+	set_target_properties(kyty_emulator PROPERTIES WIN32_EXECUTABLE ON OUTPUT_NAME "Wolverine")
+	target_compile_definitions(kyty_emulator PRIVATE KYTY_WOLV_PORT=1)
+	target_include_directories(kyty_emulator PRIVATE "${KYTY_THIRD_PARTY_DIR}/imgui" "${KYTY_THIRD_PARTY_DIR}/imgui/backends")
+	if (MSVC)
+		# A Windows program with the emulator's wmain (wv-main.cpp): no console window.
+		target_link_options(kyty_emulator PRIVATE "/ENTRY:wmainCRTStartup" "/MANIFEST:NO")
+	endif()
+	target_link_libraries(kyty_emulator ole32 oleaut32 shell32 uuid gdi32 user32 dxgi)
+	# "cmake --build . --target Wolverine" builds it too.
+	add_custom_target(Wolverine DEPENDS kyty_emulator)
+endif()
 configure_macos_guest_address_space(kyty_emulator)
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")
