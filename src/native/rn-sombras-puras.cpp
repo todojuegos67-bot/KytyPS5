@@ -5,6 +5,10 @@
 // Vulkan propia (shader propio gpu_rn_sombras.vert, mallas de MallasPuras, camara y filas leidas de la RAM del juego)
 // y el juego NO las emite; lo demas lo emite el juego en su sitio (contado por motivo). Sin comparaciones ni vigilancia.
 // KYTY_SOMBRAS_PURAS_DOBLE=1 (solo desarrollo, apagado): el juego emite tambien lo grabado (para ver si lo nativo sobra).
+// (12-09b, log 20261209-095037-774: NATIVOS 0 en las 4 cascadas) Lo que las tumbaba: las viejas pasaban del sello al PS y
+// caian en "PS" (fundido por distancia, casi siempre APAGADO: sin descarte); las recientes salian en "animada" antes de nada.
+// Ahora: PS de fundido con su interruptor a 0 = solo profundidad (lista del PS = la del VS, Ghidra 0x9819d0), y las
+// recientes desde la FUENTE de su entrada 0xb de la cola 0xabe120 (anillo propio; ver AnilloDe).
 //
 // GANCHOS (aprobados por el usuario el 12-09):
 //  - entrada de FUN_00a13e60 (dibujo de una cascada; RenderShadowCascade 0xa13650 en 0xa136f0, ya con el RT de la cascada
@@ -118,6 +122,10 @@ struct Cuenta {
 	// (0xab57d0 original), grabado Vulkan, devolver al juego; el resto es el resto de 0xa13e60 (vista, clear, otras listas)
 	std::atomic<uint64_t> anot_ns {0}, lista_ns {0}, vk_ns {0}, devolver_ns {0};
 	std::atomic<uint64_t> anim_vieja {0}, anim_vieja_nat {0}; // vertices por fotograma NO reescritos este fotograma ni el anterior
+	std::atomic<uint64_t> anim_rec {0}, anim_rec_nat {0};     // (12-09b) reescritos por la cola 0xabe120 hace < kMargen fotogramas
+	std::atomic<uint64_t> anim_sin_fuente {0};                // (12-09b) recientes sin su entrada 0xb en la cola (o fuera de tope)
+	std::atomic<uint64_t> ps_fundido_activo {0}, ps_sin_datos {0}, ps_desconocido {0}, ps_sin_fundido {0};
+	std::atomic<uint64_t> indices_rango {0}, indices_vb {0}, indices_cuenta {0}; // (12-09b) motivo indices: fuera del IB nativo / V# no alineado
 	std::atomic<uint64_t> bit_extra[10] {}; // (motivo tabla: bits de mat+0x3f4 fuera de 0x203)
 	std::atomic<uint64_t> motivo[MotivosN] {};
 	std::atomic<float>    slope {0}, cte {0};
@@ -125,7 +133,9 @@ struct Cuenta {
 Cuenta g_c[4];
 
 // ---- clasificacion de programas por direccion del sce::Agc::Shader (cabecera leida una vez por direccion) ----
-enum Clase : int8_t { CNo = 0, CMatriz = 1, CCuat = 2, CPsNulo = 3 };
+// (12-09b) PS de fundido por distancia (render-nativo.h ClaseDePs, desensamblados llvm-mc gfx1013): con su interruptor a 0
+// el PS no descarta nada (s_cbranch_scc0 / v_cmpx_ne_u32 + s_cbranch_execz al final: exp null sin kill) = solo profundidad.
+enum Clase : int8_t { CNo = 0, CMatriz = 1, CCuat = 2, CPsNulo = 3, CPsFObj28 = 4, CPsFObj2C = 5, CPsFTope = 6, CPsFInst = 7 };
 bool ProgramHash(uint64_t addr, uint64_t& hash, uint32_t& dw) { // (FNV-1a hasta s_endpgm, como render-nativo.h)
 	hash = 0xcbf29ce484222325ull;
 	dw   = 0;
@@ -154,16 +164,19 @@ struct VsDesc {
 	std::atomic<uint64_t> n {0};
 };
 VsDesc g_vsd[16];
-void NotaVsDesc(uint64_t h, uint32_t dw) {
-	for (auto& e: g_vsd) {
-		uint64_t cur = e.h.load(std::memory_order_relaxed);
-		if (cur == 0 && e.h.compare_exchange_strong(cur, h)) e.dw.store(dw, std::memory_order_relaxed), cur = h;
+VsDesc g_psd[16]; // (12-09b) PS desconocidos (motivo PS): {FNV, dwords} -> draws
+void NotaDesc(VsDesc* t, uint64_t h, uint32_t dw) {
+	for (VsDesc* p = t; p != t + 16; ++p) {
+		uint64_t cur = p->h.load(std::memory_order_relaxed);
+		if (cur == 0 && p->h.compare_exchange_strong(cur, h)) p->dw.store(dw, std::memory_order_relaxed), cur = h;
 		if (cur == h) {
-			e.n.fetch_add(1, std::memory_order_relaxed);
+			p->n.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 	}
 }
+void NotaVsDesc(uint64_t h, uint32_t dw) { NotaDesc(g_vsd, h, dw); }
+void NotaPsDesc(uint64_t h, uint32_t dw) { NotaDesc(g_psd, h, dw); }
 Clase ClaseDe(uint64_t shader, bool ps, uint64_t* hash_out = nullptr, uint32_t* dw_out = nullptr) {
 	if (shader == 0) return ps ? CPsNulo : CNo;
 	constexpr uint32_t N = 512;
@@ -202,6 +215,14 @@ Clase ClaseDe(uint64_t shader, bool ps, uint64_t* hash_out = nullptr, uint32_t* 
 			if (h == 0xbdce6da36e0d4c87ull && dw == 142) r = CCuat;
 		} else if (h == 0x8c3e2137be9ee141ull && dw == 3) {
 			r = CPsNulo; // (PS que no descarta: solo profundidad)
+		} else if (h == 0xc490792e53f3dbacull && dw == 118) {
+			r = CPsFObj28; // (fundido por OBJETO: interruptor (lista PS)[3]+0x28)
+		} else if ((h == 0xa6f0b1369dcd5a88ull && dw == 118) || (h == 0x7b39ef45baff6cf8ull && dw == 118)) {
+			r = CPsFObj2C; // (a6f0b136 / 7b39ef45: interruptor [3]+0x2c)
+		} else if (h == 0x35152e90bfc69c06ull && dw == 130) {
+			r = CPsFTope; // (interruptor [3]+0x28 y ademas mata TODO el draw si [3]+0x54 >= 1.0)
+		} else if ((h == 0x8db9a74651efd128ull || h == 0xf792fc4fcf3ba99cull) && dw == 121) {
+			r = CPsFInst; // (fundido por INSTANCIA: dword +152 del elemento de (lista PS)[2]+0x10)
 		}
 	}
 	vistos[i] = shader, res[i] = r, hs[i] = h, dws[i] = dw;
@@ -478,6 +499,112 @@ Copia* CopiaDe(uint64_t base, uint64_t bytes, uint64_t dvd, uint32_t sello, uint
 	return c;
 }
 
+// ---- (12-09b) vertices por fotograma RECIENTES: desde la FUENTE de la copia del juego, en un anillo propio ----
+// [Ghidra] Orden en el mismo fotograma y el mismo hilo: FUN_00a14730 llama en 0xa14cd0 a 0xa16a20, que llama a 0xabe120
+// (la cola de 0x2f662a8+0x228ef8..+0x228f00) ANTES de 0xa14d98 -> 0xa15b50 -> 0xa15d15 0xa0eb80 (los jobs de las cascadas:
+// 0xa11220 -> 0xa13650 -> 0xa13e60). Entrada de tipo 0xb de la cola [0xabe1fc]: +8 malla, +0x10 FUENTE (memoria de la CPU
+// escrita por el juego), +0x1c bytes, +0x20 submalla, +0x21 ranura -> 0x9f8380(malla+0x130+sub*0x48, ctx, ranura, fuente,
+// bytes): con ranura 1 (posicion: V# +0x10 de la tabla +0x58) sube el sello (+0x1c/+0x20 = fotograma) de la copia vieja y
+// 0x914b90 -> 0x912e60 graba un COMPUTE de copia lineal (0x1d0d740 fuente, 0x1d0d840 destino, 0x1d0a900 (n+63)/64 grupos),
+// no un DMA: el destino solo se escribe cuando el emulador procesa la DCB (TryLinearCopyRanges), despues de grabar aqui.
+// Por eso NO se lee el destino: se leen los mismos bytes de la FUENTE (ya escritos por la CPU al encolar) y se suben UNA
+// vez por (submalla, fotograma) al anillo propio, solo lo que se dibuja; las cascadas del mismo fotograma la reusan, y los
+// fotogramas siguientes (la copia de ese fotograma sigue siendo la que usa el juego) tambien mientras dure su tramo.
+struct TramoAnillo {
+	uint64_t                               fot = ~0ull, usado = 0;
+	VkBuffer                               buf = VK_NULL_HANDLE;
+	VmaAllocation                          mem = nullptr;
+	uint8_t*                               cpu = nullptr;
+	std::unordered_map<uint64_t, uint64_t> pos; // submalla -> desplazamiento en el tramo
+};
+struct Anillo {
+	std::mutex                             mx;
+	TramoAnillo                            t[kMargen];
+	bool                                   sin_vk = false;
+	uint64_t                               fot_cola = ~0ull;
+	std::unordered_map<uint64_t, uint64_t> fuente; // submalla -> direccion de la fuente (sus bytes en fuente_b)
+	std::unordered_map<uint64_t, uint32_t> fuente_b;
+	std::atomic<uint64_t>                  cola_vistas {0}, subidas {0}, bytes {0}, reusadas {0}, llenos {0};
+};
+Anillo             g_an;
+constexpr uint64_t kAnTramo = uint64_t {16} << 20u; // por fotograma (4 tramos = 64 MiB, solo si se usa)
+
+void EscanearCola(uint64_t fot) { // (con g_an.mx) las entradas 0xb de posicion de la cola de ESTE fotograma
+	if (g_an.fot_cola == fot) return;
+	g_an.fot_cola = fot;
+	g_an.fuente.clear();
+	g_an.fuente_b.clear();
+	uint64_t ren = 0, be[2] {};
+	if (!Lee(ren, kEb + kRenderer) || ren == 0 || !LeeN(be, ren + 0x228ef8, sizeof(be)) || be[1] <= be[0] || (be[1] - be[0]) % 8 != 0 ||
+	    be[1] - be[0] > (uint64_t {1} << 20u))
+		return;
+	std::vector<uint64_t> ps((be[1] - be[0]) / 8);
+	if (!LeeN(ps.data(), be[0], be[1] - be[0])) return;
+	for (uint64_t q: ps) {
+		uint8_t en[0x28] {};
+		if (q == 0 || !LeeN(en, q, sizeof(en))) continue;
+		uint32_t tipo = 0, bytes = 0;
+		uint64_t malla = 0, src = 0, subs = 0;
+		std::memcpy(&tipo, en, 4);
+		if (tipo != 0xb || en[0x21] != 1) continue;
+		std::memcpy(&malla, en + 8, 8);
+		std::memcpy(&src, en + 0x10, 8);
+		std::memcpy(&bytes, en + 0x1c, 4);
+		if (malla == 0 || src == 0 || bytes == 0 || !Lee(subs, malla + 0x130) || subs == 0) continue;
+		const uint64_t sub = subs + uint64_t {en[0x20]} * 0x48;
+		g_an.fuente[sub]   = src; // (la ultima de la cola si hubiera dos)
+		g_an.fuente_b[sub] = bytes;
+		g_an.cola_vistas.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+// El VkBuffer y desplazamiento de la posicion de `sub` escrita en el fotograma `ult` (<= fot, ult + kMargen > fot).
+bool AnilloDe(uint64_t sub, uint32_t ult, uint64_t fot, uint64_t vbytes, VkBuffer& b, VkDeviceSize& o) {
+	std::lock_guard lk(g_an.mx);
+	TramoAnillo&    t = g_an.t[ult % kMargen];
+	if (t.fot == ult) {
+		if (auto it = t.pos.find(sub); it != t.pos.end()) {
+			b = t.buf, o = it->second;
+			g_an.reusadas.fetch_add(1, std::memory_order_relaxed);
+			return true;
+		}
+	}
+	if (ult != fot) return false; // (solo se sube en su propio fotograma: la fuente es la de su cola)
+	EscanearCola(fot);
+	const auto it = g_an.fuente.find(sub);
+	if (it == g_an.fuente.end() || g_an.fuente_b[sub] < vbytes || g_an.fuente_b[sub] - vbytes >= 16) return false;
+	if (t.buf == VK_NULL_HANDLE) {
+		if (g_an.sin_vk || RnEnvio::g_dev.allocator == nullptr) return false;
+		VkBufferCreateInfo bi {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		bi.size        = kAnTramo;
+		bi.usage       = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+		bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		VmaAllocationCreateInfo a {};
+		a.usage = VMA_MEMORY_USAGE_AUTO;
+		a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		VmaAllocationInfo info {};
+		if (vmaCreateBuffer(RnEnvio::g_dev.allocator, &bi, &a, &t.buf, &t.mem, &info) != VK_SUCCESS || info.pMappedData == nullptr) {
+			if (t.buf != VK_NULL_HANDLE) vmaDestroyBuffer(RnEnvio::g_dev.allocator, t.buf, t.mem);
+			t.buf = VK_NULL_HANDLE, t.mem = nullptr, g_an.sin_vk = true;
+			return false;
+		}
+		t.cpu = static_cast<uint8_t*>(info.pMappedData);
+	}
+	if (t.fot != fot) t.fot = fot, t.usado = 0, t.pos.clear(); // (tramo de hace kMargen fotogramas: la GPU ya acabo con el)
+	const uint64_t ini = (t.usado + 15u) & ~uint64_t {15};
+	if (ini + vbytes > kAnTramo) {
+		g_an.llenos.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	if (!LeeN(t.cpu + ini, it->second, vbytes) || vmaFlushAllocation(RnEnvio::g_dev.allocator, t.mem, ini, vbytes) != VK_SUCCESS) return false;
+	t.usado = ini + vbytes;
+	t.pos.emplace(sub, ini);
+	g_an.subidas.fetch_add(1, std::memory_order_relaxed);
+	g_an.bytes.fetch_add(vbytes, std::memory_order_relaxed);
+	b = t.buf, o = ini;
+	return true;
+}
+
 // ---- estado de la cascada en curso ----
 // (12-09, cierre en la niebla x3: logs 070739 / 071705 / 082244) ANTES: el estado era un thread_local que cada Gancho
 // ponia a cero, y la lista de Vulkan quedaba ABIERTA (BeginRendering) desde la primera entrada hasta la vuelta de
@@ -582,13 +709,14 @@ bool Anotar(Cas& s, uint64_t e) {
 	const uint64_t sub = subs + static_cast<uint64_t>(sub_i) * 0x48;
 	uint64_t       anim = 0, part = 0, cmesh = 0;
 	if (sub_i < 0 || !Lee(anim, sub + 0x38) || !Lee(part, sub + 0x20) || !Lee(cmesh, part + 0x70) || cmesh == 0) return mal(MOtro);
-	// [Ghidra 0x9f80a0 / 0x9f8010] anim+0x1c / +0x20 = fotograma (rc[2]+0x78) de la ultima escritura de cada copia de los
-	// vertices por fotograma (escritas por 0x9f8380 con DMA desde la CPU, o por el compute 0x9f8930, cola 0xabe1fc). El
-	// juego usa la copia mas reciente aunque sea vieja: k = (+0x1c < +0x20), tabla en *(sub+0x30) + k*0x60 (+0x58); el
-	// bit 2 de k solo cuando la mas reciente es de ESTE fotograma. Solo es "animada" si se reescribio este fotograma o el
-	// anterior; si no, sus vertices estan quietos y se busca esa misma copia (si no es malla nativa: sin_malla).
+	// [Ghidra 0x9f80a0 / 0x9f8380] anim+0x1c / +0x20 = fotograma (rc[2]+0x78) de la ultima escritura de cada copia de los
+	// vertices por fotograma. El juego usa la copia mas reciente: k = (+0x1c < +0x20), tabla en *(sub+0x30) + k*0x60 (+0x58;
+	// el bit 2 de k solo cambia "prev", la posicion de k|2 es la de k). (12-09b) ORDEN de comprobaciones: antes "reescrita
+	// en 2 fotogramas" salia ANTES de mirar el skinning, el VS y el PS, y las viejas llegaban al PS (fundido) y caian ahi;
+	// ahora: skinning de GPU (solo existe en la GPU) -> al juego; vieja (ult + kMargen <= fot: el emulador ya hizo la copia
+	// en la RAM) -> CopiaDe; reciente -> la FUENTE de su entrada 0xb de la cola (AnilloDe). Y despues todo lo demas.
 	uint64_t vtab = cmesh + 0x238;
-	bool     vieja = false;
+	int      modo_v = 0; // 0 estatica (MallasPuras), 1 vieja (CopiaDe del destino), 2 reciente (anillo desde la fuente)
 	uint32_t sello = 0, fot = 0;
 	if (anim != 0) {
 		uint32_t st[2] {};
@@ -596,7 +724,6 @@ bool Anotar(Cas& s, uint64_t e) {
 		const uint32_t ult = st[0] < st[1] ? st[1] : st[0];
 		if (ult != 0) {
 			if (!Lee(fot, static_cast<uint64_t>(s.rc[2]) + 0x78)) return mal(MOtro);
-			if (ult + 1u >= fot) return mal(MAnimada); // (reescrita este fotograma o el anterior: el juego)
 			// [Ghidra 0xabe8a0/0xabe910, 0xabeb80/0xabebf0] compute de skinning (0x9f8930 / 0x9f8b30) solo para los subs con
 			// su bit en *(mesh+0x150)+8 / +0xc: esos vertices solo existen en la GPU -> al juego.
 			uint64_t piel = 0;
@@ -606,13 +733,18 @@ bool Anotar(Cas& s, uint64_t e) {
 				if (!LeeN(mk, piel + 8, 8)) return mal(MOtro);
 				if ((((mk[0] | mk[1]) >> (static_cast<uint32_t>(sub_i) & 31u)) & 1u) != 0) return mal(MSkinGpu);
 			}
-			if (ult + kMargen > fot) return mal(MReciente); // (su DMA puede no estar aun en la RAM: el juego)
+			if (ult > fot) return mal(MAnimada); // (sello de otro contador: al juego)
 			uint64_t copias = 0;
 			if (!Lee(copias, sub + 0x30) || copias == 0) return mal(MOtro);
 			vtab  = copias + (st[0] < st[1] ? 0x60u : 0u);
-			vieja = true;
 			sello = ult;
-			k.anim_vieja.fetch_add(1, std::memory_order_relaxed);
+			if (ult + kMargen <= fot) {
+				modo_v = 1;
+				k.anim_vieja.fetch_add(1, std::memory_order_relaxed);
+			} else {
+				modo_v = 2;
+				k.anim_rec.fetch_add(1, std::memory_order_relaxed);
+			}
 		}
 	}
 	uint8_t est6c = 0;
@@ -658,10 +790,75 @@ bool Anotar(Cas& s, uint64_t e) {
 		NotaVsDesc(vh, vdw);
 		return mal(MVs);
 	}
-	if (ClaseDe(ps, true) != CPsNulo) return mal(MPs);
 	uint64_t vt = 0;
 	uint32_t v[4] {};
 	if (!Lee(vt, vtab + 0x58) || !LeeN(v, (vt & M48) + 0x10, sizeof(v))) return mal(MVert);
+	uint64_t    ph = 0;
+	uint32_t    pdw = 0;
+	const Clase cp = ClaseDe(ps, true, &ph, &pdw);
+	if (cp != CPsNulo) {
+		if (cp < CPsFObj28) {
+			NotaPsDesc(ph, pdw);
+			k.ps_desconocido.fetch_add(1, std::memory_order_relaxed);
+			return mal(MPs);
+		}
+		// [Ghidra 0x9819d0] la MISMA tabla empaquetada va a todas las etapas (FUN_01d0cfd0 por etapa, param_2 igual): la
+		// "lista del PS" es la del VS. Por cada bit de mat+0x3f4 su valor de rc, como lo deja 0xab57d0 para este draw:
+		// b0 = la tabla de vertices (0x9f80a0: *(vtab+0x58)), b3 = *(mesh+0xa8) (0xabc100), b4 = *(u48)(mat+0x4e8) si
+		// mat+0x510 != 0 (0xa84ee0; si es 0, rc[0x1a] es el de otro draw: al juego), b6 = *(u48)(*(sub+0x40 o
+		// *(0x2f0a5f8)+0x580)+8) (0x9f80a0 -> 0x9f6c10), b9 = *(item[5]+8) (0xa2c160); b1 b2 b5 b7 b8 no los toca ningun
+		// draw (0xab57d0/0xabc4b0/0xa84ee0): los del pase, ya en rc.
+		uint64_t pk[10] {};
+		uint32_t np = 0;
+		for (uint32_t b = 0; b < 10 && np < 4; ++b) {
+			if (((bits >> b) & 1u) == 0) continue;
+			uint64_t x = static_cast<uint64_t>(s.rc[0x16 + b]);
+			if (b == 0) x = vt;
+			else if (b == 3) {
+				if (!Lee(x, mesh + 0xa8)) return mal(MPs);
+			} else if (b == 4) {
+				int32_t m510 = 0;
+				if (!Lee(m510, mat + 0x510) || m510 == 0 || !Lee(x, mat + 0x4e8)) {
+					k.ps_sin_datos.fetch_add(1, std::memory_order_relaxed);
+					return mal(MPs);
+				}
+			} else if (b == 6) {
+				uint64_t p40 = 0, glob = 0;
+				if (!Lee(p40, sub + 0x40)) return mal(MPs);
+				if (p40 == 0 && (!Lee(glob, kEb + 0x2f0a5f8) || !Lee(p40, glob + 0x580))) return mal(MPs);
+				if (!Lee(x, p40 + 8)) return mal(MPs);
+			} else if (b == 9) {
+				x = itab;
+			}
+			pk[np++] = x & M48;
+		}
+		bool activo = true;
+		if (cp == CPsFInst) {
+			// (render-nativo.h, 8db9a746: v_cmpx_ne_u32 0, +152 del elemento de la instancia en el V# de (lista PS)[2]+0x10;
+			// instancia = s10 + instance_id = 0, como las filas del VS aqui)
+			uint32_t pv[4] {}, g = 0;
+			if (np < 3 || !LeeN(pv, pk[2] + 0x10, sizeof(pv)) || ((pv[1] >> 16u) & 0x3fffu) < 156u || pv[2] == 0 ||
+			    !Lee(g, (pv[0] | (uint64_t {pv[1] & 0xffffu} << 32u)) + 152u)) {
+				k.ps_sin_datos.fetch_add(1, std::memory_order_relaxed);
+				return mal(MPs);
+			}
+			activo = g != 0;
+		} else {
+			// (c490792e / 35152e90: s_cmp_lg_u32 0, [3]+0x28; a6f0b136 / 7b39ef45: [3]+0x2c; 35152e90 ademas v_cmp_le 1.0, [3]+0x54)
+			uint32_t g = 0;
+			float    tope = 0.0f;
+			if (np < 4 || !Lee(g, pk[3] + (cp == CPsFObj2C ? 0x2cu : 0x28u)) || (cp == CPsFTope && !Lee(tope, pk[3] + 0x54u))) {
+				k.ps_sin_datos.fetch_add(1, std::memory_order_relaxed);
+				return mal(MPs);
+			}
+			activo = g != 0 || (cp == CPsFTope && 1.0f <= tope);
+		}
+		if (activo) {
+			k.ps_fundido_activo.fetch_add(1, std::memory_order_relaxed);
+			return mal(MPs);
+		}
+		k.ps_sin_fundido.fetch_add(1, std::memory_order_relaxed);
+	}
 	const uint64_t vbase   = v[0] | (uint64_t {v[1] & 0xffffu} << 32u);
 	const uint32_t vstride = (v[1] >> 16u) & 0x3fffu;
 	if (vstride != 12 || ((v[3] >> 12u) & 0x7fu) != 74u || (v[3] & 0x1ffu) != (4u | 5u << 3u | 6u << 6u) || v[2] == 0) return mal(MVert);
@@ -681,7 +878,10 @@ bool Anotar(Cas& s, uint64_t e) {
 		return mal(MInst);
 	}
 	uint32_t iv1 = 0, m3e0 = 0;
-	if (!Lee(iv1, cmesh + 8 + 4) || !Lee(d.cuenta, drw + 0x38) || !Lee(d.inicio, drw + 0x3c) || d.cuenta == 0) return mal(MIndice);
+	if (!Lee(iv1, cmesh + 8 + 4) || !Lee(d.cuenta, drw + 0x38) || !Lee(d.inicio, drw + 0x3c) || d.cuenta == 0) {
+		g_c[s.c].indices_cuenta.fetch_add(1, std::memory_order_relaxed);
+		return mal(MIndice);
+	}
 	d.isz = (iv1 & 0x3fff0000u) == 0x40000u ? 4u : 2u;
 	if (!Lee(m3e0, mat + 0x3e0)) return mal(MOtro);
 	if (!Rasterizado(s, m3e0 == 2 ? 2u : m3e0 == 1 ? 1u : 0u, d)) return mal(MRas);
@@ -689,28 +889,37 @@ bool Anotar(Cas& s, uint64_t e) {
 	const MallasPuras::Vista vi     = MallasPuras::BuscarRanura(cmesh, 0, &ibytes);
 	if (!vi) return mal(MMalla);
 	s.fijadas.push_back(vi.buffer);
-	if ((uint64_t {d.inicio} + d.cuenta) * d.isz > ibytes || vi.offset % d.isz != 0) return mal(MIndice);
+	if ((uint64_t {d.inicio} + d.cuenta) * d.isz > ibytes || vi.offset % d.isz != 0) {
+		g_c[s.c].indices_rango.fetch_add(1, std::memory_order_relaxed);
+		return mal(MIndice);
+	}
 	d.ib = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vi.buffer));
 	d.io = vi.offset;
-	const uint64_t           vbytes = uint64_t {v[2]} * 12u;
-	const MallasPuras::Vista vv     = MallasPuras::Buscar(vbase, vbytes); // (posicion estatica de la CMesh)
-	if (vv) {
+	const uint64_t vbytes = uint64_t {v[2]} * 12u;
+	if (modo_v == 0) {
+		const MallasPuras::Vista vv = MallasPuras::Buscar(vbase, vbytes); // (posicion estatica de la CMesh)
+		if (!vv) return mal(MMalla);
 		s.fijadas.push_back(vv.buffer);
-		if (vv.offset % 4 != 0) return mal(MIndice);
+		if (vv.offset % 4 != 0) {
+			g_c[s.c].indices_vb.fetch_add(1, std::memory_order_relaxed);
+			return mal(MIndice);
+		}
 		d.vb = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vv.buffer));
 		d.vo = vv.offset;
-	} else if (vieja) { // (copia por fotograma quieta: su VkBuffer propio)
-		Copia* const cp = CopiaDe(vbase, vbytes, anim, sello, fot);
-		if (cp == nullptr) return mal(MMalla);
-		s.copias.push_back(cp);
-		d.vb = cp->buf;
+	} else if (modo_v == 1) { // (copia por fotograma quieta: su VkBuffer propio, desde el destino ya copiado en la RAM)
+		Copia* const cp2 = CopiaDe(vbase, vbytes, anim, sello, fot);
+		if (cp2 == nullptr) return mal(MMalla);
+		s.copias.push_back(cp2);
+		d.vb = cp2->buf;
 		d.vo = 0;
-	} else {
-		return mal(MMalla);
+	} else if (!AnilloDe(sub, sello, fot, vbytes, d.vb, d.vo)) { // (reciente: desde la fuente de la cola, en el anillo)
+		k.anim_sin_fuente.fetch_add(1, std::memory_order_relaxed);
+		return mal(MAnimada);
 	}
 	if (d.vb == VK_NULL_HANDLE || d.ib == VK_NULL_HANDLE) return mal(MMalla);
 	s.dib.push_back(d);
-	if (vieja) k.anim_vieja_nat.fetch_add(1, std::memory_order_relaxed);
+	if (modo_v == 1) k.anim_vieja_nat.fetch_add(1, std::memory_order_relaxed);
+	if (modo_v == 2) k.anim_rec_nat.fetch_add(1, std::memory_order_relaxed);
 	// lo que 0xab57d0 hace con el objeto de una entrada que dibuja (sin carga: decidido arriba)
 	*reinterpret_cast<volatile uint8_t*>(obj + 0x6d) = 1;
 	*reinterpret_cast<volatile uint8_t*>(obj + 0xa3) &= 0xfdu;
@@ -850,6 +1059,14 @@ void Informe() {
 		            static_cast<double>(q.anim_vieja_nat.load()) / L, q.bit_extra[0].load() / L, q.bit_extra[1].load() / L,
 		            q.bit_extra[2].load() / L, q.bit_extra[3].load() / L, q.bit_extra[4].load() / L, q.bit_extra[5].load() / L,
 		            q.bit_extra[6].load() / L, q.bit_extra[7].load() / L, q.bit_extra[8].load() / L, q.bit_extra[9].load() / L);
+		std::printf("[sombras-puras] cascada %d (12-09b) por pase: animadas recientes %.1f, nativas %.1f (sin fuente en la cola 0xb %.1f) | "
+		            "PS: nulo o fundido APAGADO (nativo) %.1f, fundido ACTIVO %.1f, sin datos %.1f, desconocido %.1f | indices: cuenta "
+		            "%.1f, fuera del IB %.1f, V# sin alinear %.1f\n",
+		            i, static_cast<double>(q.anim_rec.load()) / L, static_cast<double>(q.anim_rec_nat.load()) / L,
+		            static_cast<double>(q.anim_sin_fuente.load()) / L, static_cast<double>(q.ps_sin_fundido.load()) / L,
+		            static_cast<double>(q.ps_fundido_activo.load()) / L, static_cast<double>(q.ps_sin_datos.load()) / L,
+		            static_cast<double>(q.ps_desconocido.load()) / L, static_cast<double>(q.indices_cuenta.load()) / L,
+		            static_cast<double>(q.indices_rango.load()) / L, static_cast<double>(q.indices_vb.load()) / L);
 	}
 	{
 		uint64_t vivos = 0, n = 0;
@@ -874,6 +1091,18 @@ void Informe() {
 				                                        e.dw.load(), static_cast<unsigned long long>(e.n.load())));
 		std::printf("[sombras-puras] VS desconocidos (motivo VS, FNV hasta s_endpgm (dwords)=draws acumulados; 0 = ranura ilegible):%s\n",
 		            at == 0 ? " ninguno" : vsl);
+		at = 0, vsl[0] = 0;
+		for (const auto& e: g_psd)
+			if (e.h.load() != 0 && at < sizeof(vsl) - 48)
+				at += static_cast<size_t>(std::snprintf(vsl + at, sizeof(vsl) - at, " %016llx(%u)=%llu", static_cast<unsigned long long>(e.h.load()),
+				                                        e.dw.load(), static_cast<unsigned long long>(e.n.load())));
+		std::printf("[sombras-puras] PS desconocidos (motivo PS, FNV hasta s_endpgm (dwords)=draws acumulados; buscar en E:\\dsdump):%s\n",
+		            at == 0 ? " ninguno" : vsl);
+		std::printf("[sombras-puras] anillo de recientes (fuente de la cola 0xabe120, 4 x 16 MiB): entradas 0xb de posicion vistas %llu, "
+		            "subidas %llu (%.1f MiB), reusadas %llu, tramo lleno %llu%s\n",
+		            static_cast<unsigned long long>(g_an.cola_vistas.load()), static_cast<unsigned long long>(g_an.subidas.load()),
+		            static_cast<double>(g_an.bytes.load()) / 1048576.0, static_cast<unsigned long long>(g_an.reusadas.load()),
+		            static_cast<unsigned long long>(g_an.llenos.load()), g_an.sin_vk ? " | SIN VkBuffer" : "");
 	}
 	std::fflush(stdout);
 }
