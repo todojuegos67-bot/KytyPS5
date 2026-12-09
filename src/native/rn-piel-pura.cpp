@@ -18,6 +18,21 @@
 //    (0x1d0a900 -> AgcCbDispatch) con los huesos del objeto (p[6] = *(o+0xe8)+0xdc0, p[8..10] = +0xdc8/+0xdd0).
 // El gancho sustituye el thunk entero (12 bytes movabs/jmp) y llama a los dos cuerpos como el: sin trampolin.
 // Linea "[piel-pura]" cada 600 llamadas.
+//
+// SHADERS (volcado KYTY_SHADER_DUMP en E:\\dsdump, 12-09; el hash sale del log "Table: CS <dir> (<hash>)"):
+//  - CS 0x269d90e00 = cs_4c68b8a405db2693 (7 buffers, 2 escritos). Hilo i = grupo*64 + lane; sale si i >= nverts
+//    (dword 0 de la constante en *(ud+0x10)). Indices y pesos: V# en const+0x10 y const+0x30 (BUFFER_LOAD_FORMAT_XYZW,
+//    formato del V#). 4 influencias: M += w_k * hueso[idx_k], hueso = 3 float4 (filas, paso 0x30) del V# en
+//    *(ud+8)+0x20. Posicion: V# en *(ud+0)+0x10 (XYZ) -> fila_r . (p,1) -> BUFFER_STORE_FORMAT_XYZ al V# const+0x50.
+//    Marco tangente: V# en *(ud+0)+0x80 (XYZW): v = 2c-1, s = sqrt(2-|v|^2), cuaternion -> matriz 3x3, se gira con la
+//    3x3 de M, se reortonormaliza (rsq/cruces), vuelve a cuaternion (rama de traza, omod x0.5) y sale 0.5q+0.5
+//    saturado; w de entrada > 0.5 -> signo. BUFFER_STORE_FORMAT_XYZW al V# const+0x70.
+//  - CS 0x269d91700 = cs_abf2e4efdcec565c (10 buffers, 2 escritos): misma salida (const+0x50 / +0x70) con dos
+//    entradas mas (V# en const+0x30/+0x10 de *(ud+0x10) y una tabla extra en s10+0x10/+0x20): variante con mezcla.
+// Lo que falta para el modo 2 (por eso sigue en LECTURA): los formatos dfmt/nfmt de los 7 V# solo se conocen en
+// tiempo de ejecucion, y los buffers de salida viven en la cache de buffers del emulador, que los dibujos siguientes
+// leen en el mismo envio: un dispatch Vulkan propio fuera de la PM4 necesita orden y barrera con ese envio, y eso no
+// se puede validar sin compilar y medir en el PC.
 #include "kernel/memory.h"
 
 #include <atomic>
