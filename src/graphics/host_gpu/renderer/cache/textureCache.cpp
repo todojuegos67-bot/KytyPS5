@@ -604,20 +604,27 @@ bool TextureCache::NatDestinoSombras(uint64_t address, void* out_v) {
 	std::unique_lock lock {m_lock, std::try_to_lock};
 	if (!lock.owns_lock()) return false;
 	if (!MayStartAt(address) || !m_image_starts.contains(address)) return false;
+	// Solo la imagen VIVA del mapa: registrada, sin depth_id (no es un alias), creada, densa, D32 de 1 muestra, usada
+	// como destino de profundidad y con uso de adjunto. Si hay mas de una candidata (ambigua) -> nada (lo dibuja el juego).
+	Image* elegida = nullptr;
 	for (const auto id: FindImagesInRegion(address, 1, false)) {
 		auto* im = m_slot_images.try_get(id);
-		if (im == nullptr || im->info.data.address != address || !im->info.IsDepth() || im->info.samples != 1 ||
-		    im->backing.image == nullptr || im->backing.sparse != nullptr || im->backing.format != vk::Format::eD32Sfloat)
+		if (im == nullptr || im->info.data.address != address || !im->registered || im->depth_id || im->CreateFailed() ||
+		    !im->info.IsDepth() || im->info.samples != 1 || !im->usage.depth_target || im->backing.image == nullptr ||
+		    im->backing.sparse != nullptr || im->backing.format != vk::Format::eD32Sfloat ||
+		    !(im->backing.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment))
 			continue;
-		out->emu     = &im->backing;
-		out->imagen  = reinterpret_cast<uint64_t>(static_cast<VkImage>(im->backing.image));
-		out->formato = static_cast<uint32_t>(im->backing.format);
-		out->ancho   = im->backing.extent.width;
-		out->alto    = im->backing.extent.height;
-		out->capas   = im->backing.layers;
-		return true;
+		if (elegida != nullptr) return false;
+		elegida = im;
 	}
-	return false;
+	if (elegida == nullptr) return false;
+	out->emu     = &elegida->backing;
+	out->imagen  = reinterpret_cast<uint64_t>(static_cast<VkImage>(elegida->backing.image));
+	out->formato = static_cast<uint32_t>(elegida->backing.format);
+	out->ancho   = elegida->backing.extent.width;
+	out->alto    = elegida->backing.extent.height;
+	out->capas   = elegida->backing.layers;
+	return true;
 }
 
 void KytyTextureGcThresholds(uint64_t total_budget, uint64_t& trigger, uint64_t& pressure, uint64_t& critical) {

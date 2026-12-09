@@ -205,6 +205,28 @@ bool IniciarVk() {
 	const auto&    D   = RnEnvio::D();
 	if (dev == VK_NULL_HANDLE) return false; // (rn-envio aun sin iniciar: otra vez en el siguiente pase)
 	g_vk.hecho = true;
+	// Cada funcion de Vulkan que se usa, por el MISMO dispatcher con que se graba (RnEnvio::D()): si falta una (extension
+	// no cargada), nada nativo: todo al juego.
+	const void* const fns[] = {
+	    reinterpret_cast<const void*>(D.vkCreateDescriptorSetLayout), reinterpret_cast<const void*>(D.vkCreatePipelineLayout),
+	    reinterpret_cast<const void*>(D.vkCreateShaderModule),        reinterpret_cast<const void*>(D.vkDestroyShaderModule),
+	    reinterpret_cast<const void*>(D.vkCreateGraphicsPipelines),   reinterpret_cast<const void*>(D.vkCreateImageView),
+	    reinterpret_cast<const void*>(D.vkDestroyImageView),          reinterpret_cast<const void*>(D.vkCmdBeginRendering),
+	    reinterpret_cast<const void*>(D.vkCmdEndRendering),           reinterpret_cast<const void*>(D.vkCmdBindPipeline),
+	    reinterpret_cast<const void*>(D.vkCmdSetViewport),            reinterpret_cast<const void*>(D.vkCmdSetScissor),
+	    reinterpret_cast<const void*>(D.vkCmdSetDepthTestEnable),     reinterpret_cast<const void*>(D.vkCmdSetDepthWriteEnable),
+	    reinterpret_cast<const void*>(D.vkCmdSetDepthCompareOp),      reinterpret_cast<const void*>(D.vkCmdSetCullMode),
+	    reinterpret_cast<const void*>(D.vkCmdSetFrontFace),           reinterpret_cast<const void*>(D.vkCmdSetDepthBiasEnable),
+	    reinterpret_cast<const void*>(D.vkCmdSetDepthBias),           reinterpret_cast<const void*>(D.vkCmdPushDescriptorSetKHR),
+	    reinterpret_cast<const void*>(D.vkCmdBindVertexBuffers),     reinterpret_cast<const void*>(D.vkCmdBindIndexBuffer),
+	    reinterpret_cast<const void*>(D.vkCmdPushConstants),          reinterpret_cast<const void*>(D.vkCmdDrawIndexed),
+	    reinterpret_cast<const void*>(D.vkCmdPipelineBarrier2)};
+	for (size_t i = 0; i < sizeof(fns) / sizeof(fns[0]); ++i)
+		if (fns[i] == nullptr) {
+			std::printf("[sombras-puras] funcion de Vulkan %zu sin cargar en el dispatcher: todo al juego\n", i);
+			std::fflush(stdout);
+			return false;
+		}
 	VkDescriptorSetLayoutBinding b {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
 	VkDescriptorSetLayoutCreateInfo si {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
 	si.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
