@@ -1651,10 +1651,15 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		return v != nullptr && v[0] == '0';
 	};
 	if (demons) {
-		env.Default("KYTY_SOMBRAS_NATIVAS", apagada("KYTY_SOMBRAS_NATIVAS") ? "0" : "1");
+		// (sombras-off, 09/12) Sombras nativas APAGADAS por defecto: tras recargar un mundo una cascada podia salir rota
+		// (log 20261209-051605-293). Solo con KYTY_SOMBRAS_NATIVAS=1 puesto a mano.
+		const char* sn = std::getenv("KYTY_SOMBRAS_NATIVAS");
+		const bool sn_on = (env.Has("KYTY_SOMBRAS_NATIVAS") && env.Get("KYTY_SOMBRAS_NATIVAS").rfind('1', 0) == 0) ||
+		                   (sn != nullptr && sn[0] == '1');
+		env.Default("KYTY_SOMBRAS_NATIVAS", sn_on ? "1" : "0");
 		env.Default("KYTY_MALLA_NATIVA", apagada("KYTY_MALLA_NATIVA") ? "0" : "1");
 	}
-	if (demons && !apagada("KYTY_SOMBRAS_NATIVAS")) {
+	if (demons && !apagada("KYTY_SOMBRAS_NATIVAS") && (env.Has("KYTY_SOMBRAS_NATIVAS") ? env.Get("KYTY_SOMBRAS_NATIVAS").rfind('1', 0) == 0 : false)) {
 		env.Default("KYTY_RENDER_NATIVO", "1");
 		env.Default("KYTY_RN_ENVIO", "1");
 		env.Default("KYTY_RN_SOMBRAS", "1");
