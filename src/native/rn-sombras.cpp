@@ -27,6 +27,7 @@
 #include <mutex>
 #include <thread>
 
+namespace SombrasPuras { void Instalar(); } // (rn-sombras-puras.cpp)
 namespace RnSombras {
 
 namespace {
@@ -526,6 +527,7 @@ bool Activo() {
 }
 
 void OnOpen(uint32_t cap, const char* nombre, const uint32_t* cmd_inicio) {
+	SombrasPuras::Instalar(); // (sombras-puras: una vez; KYTY_SOMBRAS_PURAS=0 no toca nada)
 	if (cap >= RenderNativo::MaxCaps) return;
 	Estado& e = g_est[cap];
 	if (e.lista != nullptr) RnEnvio::Descartar(e.lista); // (una captura anterior sin cierre)
