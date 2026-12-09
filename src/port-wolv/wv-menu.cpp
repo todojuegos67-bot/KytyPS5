@@ -191,12 +191,12 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		up.brand   = true;
 		if (!up.enabled) up.note = T("Requiere el Modo PS5 Pro");
 		t.rows.push_back(up);
-		const bool q_ok = s.pro_mode && (s.upscaler == "xess" || s.upscaler == "fsr4");
-		Row q = StrRow(T("Calidad del reescalado"), T("Resolución 3D de XeSS y FSR 4. Rendimiento: más FPS, menos nitidez."), Items(kUpscaleQualities, kUpscaleQualityCount),
+		const bool q_ok = s.pro_mode && s.upscaler != "lineal" && s.upscaler != "nativo";
+		Row q = StrRow(T("Calidad del reescalado"), T("Resolución a la que dibuja el juego bajo la del modo. Rendimiento: más FPS, menos nitidez."), Items(kUpscaleQualities, kUpscaleQualityCount),
 		               &s.upscale_quality);
 		q.enabled = q_ok;
 		if (!s.pro_mode) q.note = T("Requiere el Modo PS5 Pro");
-		else if (!q_ok) q.note = T("Solo con XeSS o FSR 4");
+		else if (!q_ok) q.note = T("Elige un reescalador");
 		t.rows.push_back(q);
 		Row preset     = StrRow(T("Preset de DLSS"), T("El modelo de DLSS. Automático: el del propio DLSS."), Items(kDlssPresets, kDlssPresetCount), &s.dlss_preset);
 		preset.enabled = s.pro_mode && s.upscaler == "dlss" && pc.nvidia;
