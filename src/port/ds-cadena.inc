@@ -131,6 +131,11 @@ void Start() {
 	g_route_i = 0;
 	std::printf("[cadena] BOT ALEATORIO empieza: %zu mundos con bot, orden:", g_route.size());
 	for (int r: g_route) std::printf(" %s", PvpBots::kSpecs[r].world);
+	{ // (pvp-bots18) the Phalanx (flag 4096) gates the other worlds' archstones: shown in the log, nothing changes
+		std::vector<uint8_t> f;
+		const int            ph = BossRush::ReadFlags(&f) ? BossRush::Bit(f, 4096) : -1;
+		std::printf(" [Falange %s]", ph == 1 ? "muerta: mundos abiertos" : ph == 0 ? "VIVA: solo Boletaria 1-1" : "bandera ilegible");
+	}
 	std::printf("%s\n", g_route.size() < 2 ? " (sin la Falange muerta solo hay Boletaria 1-1; cada piedra intermedia se abre con su jefe)" : "");
 	std::fflush(stdout);
 	if (!g_route.empty()) std::thread(Travel, g_route[0]).detach();
