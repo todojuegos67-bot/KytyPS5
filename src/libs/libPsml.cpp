@@ -749,6 +749,22 @@ int KYTY_SYSV_ABI GetDispatchPackets(const Context* context, const CommandSpace*
 		space->cmd[0] = KYTY_PM4(space->dwords, Pm4::IT_NOP, Pm4::R_ZERO);
 		return error;
 	}
+	// KYTY_WOLV_RES3D (on unless "0"): Wolverine's real upscaler path (Mfsr2, eboot FUN_03ec4720). One line when the
+	// render size the game asks for or the output (context = the game's display size) changes.
+	{
+		static const bool log_res = [] {
+			const char* v = std::getenv("KYTY_WOLV_RES3D");
+			return v == nullptr || v[0] != '0';
+		}();
+		static uint64_t last = 0;
+		const uint64_t  key  = (uint64_t(params->width) << 48u) ^ (uint64_t(params->height) << 32u) ^
+		                    (uint64_t(context->width) << 16u) ^ context->height;
+		if (log_res && key != last) {
+			last = key;
+			std::fprintf(stderr, "[res3d] Mfsr2: el juego dibuja %ux%u (en %u,%u) -> salida del reescalador %ux%u\n", params->width,
+			             params->height, params->x, params->y, context->width, context->height);
+		}
+	}
 	constexpr uint32_t DILATED_MOTION = 1u << 2;
 	// Reverse depth and auto exposure are bits 0 and 1.
 	uint32_t flags = params->flags & (Pssr::kReverseDepth | Pssr::kAutoExposure);

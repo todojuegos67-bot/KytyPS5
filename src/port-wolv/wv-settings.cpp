@@ -229,6 +229,7 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		if (s.res3d == "1440") { rw = 2560; rh = 1440; }
 		else if (s.res3d == "1080") { rw = 1920; rh = 1080; }
 		else if (s.res3d == "720") { rw = 1280; rh = 720; }
+		env("KYTY_WOLV_RES3D_WH", std::to_string(rw) + "x" + std::to_string(rh)); // kernel/res3dGuard: fixes the game's DRS level
 		p.notes.push_back("resolucion 3D " + std::to_string(rw) + "x" + std::to_string(rh) + " (tele dicha al juego " + tv + "p) -> salida " +
 		                  std::to_string(w) + "x" + std::to_string(h) + " (reescalador)");
 	}

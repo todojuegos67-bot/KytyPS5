@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "kernel/gameSettingsGuard.h"
+#include "kernel/res3dGuard.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
@@ -259,6 +260,7 @@ static void NoteModuleRange(uint64_t base, uint64_t size, const std::string& nam
 	std::printf("[module] %s at 0x%016llx size 0x%llx\n", range.name, static_cast<unsigned long long>(base),
 	            static_cast<unsigned long long>(size));
 	Kernel::GameSettingsGuard::OnModuleLoaded(range.name, base); // Wolverine port: launcher's Imagen values (KYTY_GAME_SETTINGS)
+	Kernel::Res3dGuard::OnModuleLoaded(range.name, base); // Wolverine port: Resolucion 3D fixed over the game's DRS (KYTY_WOLV_RES3D_WH)
 }
 
 // "name+0xoffset" for an address inside a loaded program, or an empty string.
