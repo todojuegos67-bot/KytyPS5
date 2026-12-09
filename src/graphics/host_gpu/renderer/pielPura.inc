@@ -254,7 +254,7 @@ struct Pendiente {
 		cmd.pipelineBarrier2(dep);
 		for (int k = 0; k < 2; ++k) {
 			const vk::BufferCopy juego {real_off[k], uint64_t {2u * k} * Estado::kTam, r->bytes[k]};
-			const vk::BufferCopy nat {r->off[k] + uint64_t {k} * Estado::kTam, uint64_t {2u * k + 1u} * Estado::kTam, r->bytes[k]};
+			const vk::BufferCopy nat {r->off[k] + static_cast<uint64_t>(k) * Estado::kTam, uint64_t {2u * k + 1u} * Estado::kTam, r->bytes[k]};
 			cmd.copyBuffer(real[k], vk::Buffer(r->rb), 1, &juego);
 			cmd.copyBuffer(vk::Buffer(r->scratch), vk::Buffer(r->rb), 1, &nat);
 		}
