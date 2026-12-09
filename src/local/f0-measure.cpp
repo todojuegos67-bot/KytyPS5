@@ -1730,20 +1730,89 @@ int PilaModo() {
 bool PilaOn() {
 	return PilaModo() != 0;
 }
-// (pico-rip) La primera direccion de retorno del eboot en los 512 bytes de lo alto de la pila (0 si ninguna o ilegible).
-uint64_t PilaPrimeraEboot(uint64_t rsp) {
-	uint64_t pila[64] {};
-	SIZE_T   leidos = 0;
-	if (rsp == 0 || ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(rsp), pila, sizeof(pila), &leidos) == 0)
-		leidos = 0;
-	if (leidos == 0 && rsp != 0 &&
+// (pico-rip2, 12-09) Log 20261209-031211-064: el 93 % de las muestras de CPU caian en ntdll.dll+0x160404 / +0x160ed4 /
+// +0x163fd4 (la vuelta de un syscall: el hilo esta en el nucleo) y la "1a dir. del eboot" era a menudo un DATO (0x2ee3980:
+// el cerrojo del monton). Ahora: el nombre del syscall (la exportacion de ntdll con la mayor direccion <= RIP), la primera
+// direccion de CODIGO del eboot (segmento ejecutable 0x0-0x1e7848b, Ghidra), el primer DATO del eboot (el cerrojo o el
+// objeto) y la primera direccion del exe del emulador (se resuelve con el .map) en 1 KiB de lo alto de la pila.
+struct PilaPilaInfo {
+	uint64_t eboot_code = 0, eboot_data = 0, exe = 0;
+};
+void PilaExeRange(uint64_t* lo, uint64_t* hi) {
+	static uint64_t b = 0, e = 0;
+	static const bool init = [] {
+		MODULEINFO mi {};
+		if (GetModuleInformation(GetCurrentProcess(), GetModuleHandleA(nullptr), &mi, sizeof(mi)) != 0) {
+			b = reinterpret_cast<uint64_t>(mi.lpBaseOfDll);
+			e = b + mi.SizeOfImage;
+		}
+		return true;
+	}();
+	(void)init;
+	*lo = b, *hi = e;
+}
+PilaPilaInfo PilaPila(uint64_t rsp) {
+	PilaPilaInfo r;
+	uint64_t     pila[128] {};
+	SIZE_T       leidos = 0;
+	if (rsp == 0) return r;
+	if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(rsp), pila, sizeof(pila), &leidos) == 0 &&
+	    ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(rsp), pila, 256, &leidos) == 0 &&
 	    ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(rsp), pila, 64, &leidos) == 0)
-		return 0;
-	for (size_t i = 0; i < leidos / 8; ++i)
-		if (pila[i] >= 0x900000000ull && pila[i] < 0x904000000ull) return pila[i];
-	return 0;
+		return r;
+	uint64_t lo = 0, hi = 0;
+	PilaExeRange(&lo, &hi);
+	for (size_t i = 0; i < leidos / 8; ++i) {
+		const uint64_t v = pila[i];
+		if (v >= 0x900000000ull && v < 0x901e7848cull) {
+			if (r.eboot_code == 0) r.eboot_code = v;
+		} else if (v >= 0x901e7c000ull && v < 0x904000000ull) {
+			if (r.eboot_data == 0) r.eboot_data = v;
+		} else if (v >= lo && v < hi) {
+			if (r.exe == 0) r.exe = v;
+		}
+	}
+	return r;
+}
+// El nombre de la exportacion de ntdll con la mayor direccion <= a (los stubs Nt*/Zw* son exportaciones).
+const char* PilaNtdll(uint64_t a) {
+	struct Exp {
+		uint64_t    addr;
+		const char* name;
+	};
+	static std::vector<Exp> exps;
+	static uint64_t         base = 0, fin = 0;
+	static const bool       init = [] {
+		HMODULE m = GetModuleHandleA("ntdll.dll");
+		if (m == nullptr) return true;
+		base           = reinterpret_cast<uint64_t>(m);
+		const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
+		const auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<uint64_t>(dos->e_lfanew));
+		fin             = base + nt->OptionalHeader.SizeOfImage;
+		const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+		if (dir.VirtualAddress == 0) return true;
+		const auto* ed    = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
+		const auto* names = reinterpret_cast<const DWORD*>(base + ed->AddressOfNames);
+		const auto* ords  = reinterpret_cast<const WORD*>(base + ed->AddressOfNameOrdinals);
+		const auto* funcs = reinterpret_cast<const DWORD*>(base + ed->AddressOfFunctions);
+		exps.reserve(ed->NumberOfNames);
+		for (DWORD i = 0; i < ed->NumberOfNames; ++i)
+			exps.push_back({base + funcs[ords[i]], reinterpret_cast<const char*>(base + names[i])});
+		std::sort(exps.begin(), exps.end(), [](const Exp& x, const Exp& y) { return x.addr < y.addr; });
+		return true;
+	}();
+	(void)init;
+	if (a < base || a >= fin || exps.empty()) return nullptr;
+	auto it = std::upper_bound(exps.begin(), exps.end(), a, [](uint64_t v, const Exp& e) { return v < e.addr; });
+	if (it == exps.begin()) return nullptr;
+	--it;
+	return a - it->addr < 0x400 ? it->name : nullptr;
 }
 void PilaName(char* out, size_t size, uint64_t a) {
+	if (const char* nt = PilaNtdll(a); nt != nullptr) { // (pico-rip2)
+		std::snprintf(out, size, "ntdll!%s", nt);
+		return;
+	}
 	if (a >= 0x900000000ull && a < 0x904000000ull) {
 		std::snprintf(out, size, "eboot+0x%llx", static_cast<unsigned long long>(a - 0x900000000ull));
 		return;
@@ -1788,6 +1857,7 @@ void PilaThread() {
 	struct Key {
 		uint64_t a[3]; // first caller outside the system DLLs, its caller, the innermost RIP
 		uint32_t n;
+		uint64_t exe = 0, dato = 0; // (pico-rip2, modo 2) la 1a direccion del exe y el 1er dato del eboot en la pila
 	};
 	std::vector<Key> keys[3]; // (pico-rip: 2 = hilos con CPU nueva en un fotograma que ya pasa del umbral)
 	keys[0].reserve(2048), keys[1].reserve(2048), keys[2].reserve(2048);
@@ -1827,12 +1897,12 @@ void PilaThread() {
 			uint64_t fr[8] {c.Rip};
 			int      nf = 1;
 			if (sin_desenrollar) { // (pico-rip) RIP y la primera direccion del eboot en la pila; nada de desenrollar
-				const uint64_t eb = PilaPrimeraEboot(c.Rsp);
-				Key k {{c.Rip, eb, c.Rip}, 1};
+				const PilaPilaInfo pi = PilaPila(c.Rsp); // (pico-rip2)
+				Key k {{c.Rip, pi.eboot_code, c.Rip}, 1, pi.exe, pi.eboot_data};
 				++samples[g];
 				bool found = false;
 				for (auto& x: keys[g])
-					if (x.a[0] == k.a[0] && x.a[1] == k.a[1]) {
+					if (x.a[0] == k.a[0] && x.a[1] == k.a[1] && x.exe == k.exe && x.dato == k.dato) {
 						x.n++, found = true;
 						break;
 					}
@@ -1866,17 +1936,24 @@ void PilaThread() {
 		for (int g = 0; g < 3; ++g) {
 			if (looked[g] == 0) continue;
 			std::sort(keys[g].begin(), keys[g].end(), [](const Key& x, const Key& y) { return x.n > y.n; });
-			char   top[2400] = {};
+			char   top[4000] = {};
 			size_t u         = 0;
-			for (size_t i = 0; i < keys[g].size() && i < (g == 2 ? 8u : 5u) && u < sizeof(top); ++i) {
-				char a0[96], a1[96], a2[96];
+			for (size_t i = 0; i < keys[g].size() && i < (g == 2 ? 12u : 5u) && u < sizeof(top); ++i) {
+				char a0[96], a1[96], a2[96], ex[96] = "-", da[48] = "-";
 				PilaName(a0, sizeof(a0), keys[g][i].a[0]);
 				PilaName(a1, sizeof(a1), keys[g][i].a[1]);
 				PilaName(a2, sizeof(a2), keys[g][i].a[2]);
-				const int w = std::snprintf(top + u, sizeof(top) - u, " | %u (%.0f %%) %s <- %s [en %s]", keys[g][i].n,
-				                            100.0 * keys[g][i].n / static_cast<double>(samples[g]),
-				                            keys[g][i].a[0] != 0 ? a0 : "(sin marco fuera del sistema)",
-				                            keys[g][i].a[1] != 0 ? a1 : "-", a2);
+				if (keys[g][i].exe != 0) PilaName(ex, sizeof(ex), keys[g][i].exe);
+				if (keys[g][i].dato != 0)
+					std::snprintf(da, sizeof(da), "eboot+0x%llx", static_cast<unsigned long long>(keys[g][i].dato - 0x900000000ull));
+				const int w = sin_desenrollar
+				                  ? std::snprintf(top + u, sizeof(top) - u, " | %u (%.0f %%) %s <- codigo %s, emu %s, dato %s",
+				                                  keys[g][i].n, 100.0 * keys[g][i].n / static_cast<double>(samples[g]), a0,
+				                                  keys[g][i].a[1] != 0 ? a1 : "-", ex, da)
+				                  : std::snprintf(top + u, sizeof(top) - u, " | %u (%.0f %%) %s <- %s [en %s]", keys[g][i].n,
+				                                  100.0 * keys[g][i].n / static_cast<double>(samples[g]),
+				                                  keys[g][i].a[0] != 0 ? a0 : "(sin marco fuera del sistema)",
+				                                  keys[g][i].a[1] != 0 ? a1 : "-", a2);
 				if (w <= 0) break;
 				u += static_cast<size_t>(w);
 			}
@@ -1884,7 +1961,7 @@ void PilaThread() {
 			            "%u muestras; quien espera (llamador <- su llamador [RIP])%s\n",
 			            g == 0   ? "CAMINO (hilo que abrio el fotograma)"
 			            : g == 1 ? "otros JobWorkers"
-			                     : "CPU de los JobWorkers en fotogramas del juego por encima del umbral (RIP <- 1a dir. del eboot en la pila)",
+			                     : "CPU de los JobWorkers en fotogramas del juego por encima del umbral (RIP o syscall <- 1er codigo del eboot, 1a dir. del emulador y 1er dato del eboot en la pila)",
 			            looked[g], skipped_wait[g],
 			            samples[g], u == 0 ? " -" : top);
 			keys[g].clear();
