@@ -1399,6 +1399,11 @@ const Row kRows[] = {
 	// (modo-ps5)
 	{{"Modo PS5", "PS5 mode", "Modo PS5", "Mode PS5", "Modalità PS5", "PS5-Modus"}},
 	{{"PS5 Rendimiento", "PS5 Performance", "PS5 Desempenho", "PS5 Performance", "PS5 Prestazioni", "PS5 Leistung"}},
+	{{"Ultra 2160p", "Ultra 2160p", "Ultra 2160p", "Ultra 2160p", "Ultra 2160p", "Ultra 2160p"}},
+	{{"PS5 Calidad 2160p", "PS5 Quality 2160p", "PS5 Qualidade 2160p", "PS5 Qualit\xC3\xA9 2160p", "PS5 Qualit\xC3\xA0 2160p", "PS5 Qualit\xC3\xA4t 2160p"}},
+	{{"PS5 Rendimiento 1440p", "PS5 Performance 1440p", "PS5 Desempenho 1440p", "PS5 Performance 1440p", "PS5 Prestazioni 1440p", "PS5 Leistung 1440p"}},
+	{{"Optimizado 1080p", "Optimized 1080p", "Otimizado 1080p", "Optimis\xC3\xA9 1080p", "Ottimizzato 1080p", "Optimiert 1080p"}},
+	{{"PC bajos recursos 720p", "Low-end PC 720p", "PC de poucos recursos 720p", "PC modeste 720p", "PC poco potente 720p", "Schwacher PC 720p"}},
 	{{"PS5 Calidad", "PS5 Quality", "PS5 Qualidade", "PS5 Qualité", "PS5 Qualità", "PS5 Qualität"}},
 	{{"PS5 Rendimiento (TAA del juego, 3D / 1,5)", "PS5 Performance (game's TAA, 3D / 1.5)", "PS5 Desempenho (TAA do jogo, 3D / 1,5)", "PS5 Performance (TAA du jeu, 3D / 1,5)", "PS5 Prestazioni (TAA del gioco, 3D / 1,5)", "PS5 Leistung (TAA des Spiels, 3D / 1,5)"}},
 	{{"Modo PS5: quitar el Modo Souls y su frame generation fija se aplica al reiniciar", "PS5 mode: removing the Souls mode and its fixed frame generation applies after a restart", "Modo PS5: remover o Modo Souls e sua frame generation fixa vale ao reiniciar", "Mode PS5 : retirer le mode Souls et sa frame generation fixe s'applique au redémarrage", "Modalità PS5: togliere la modalità Souls e la sua frame generation fissa vale al riavvio", "PS5-Modus: Souls-Modus und feste Frame Generation entfernen gilt nach Neustart"}},

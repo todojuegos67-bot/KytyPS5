@@ -1356,7 +1356,9 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// escala ese 4K a ella (downsampling en 1440p). Sin modo: como antes, el frame del juego a la salida elegida.
 	const int screen_h  = OutputHeight(s, pc);
 	// (modo-grafico final, 09/12) La salida del reescalador es la pantalla elegida (4K por DSR); 3D = modo / ratio.
-	const int res_out_h = screen_h;
+	// (modo-grafico base, 10/12) Salida del reescalador = la base del modo (2160/1440/1080/720); el presentador la escala a la pantalla. Calidad con pantalla 1440
+	// sube a 3840x2160 y el presentador lo baja a la pantalla (DSR interno).
+	const int res_out_h = demons && s.render3d > 0 ? std::min(2160, s.render3d) : screen_h;
 	if (upscaler == "dlss" && pc.nvidia && ratio > 0) {
 		const double asked = ratio;
 		ratio              = LauncherRatio(upscaler, ratio, res_out_h, true);
@@ -1384,8 +1386,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		plan.notes.emplace_back("modo grafico " + s.ps5_mode + ": 3D fija " + std::to_string(s.render3d) +
 		                        (fixed_limited ? " limitada a la salida " + std::to_string(fixed_3d) : std::string()) + " de " +
 		                        std::to_string(res_out_h) + (upscaler.empty() ? ", TAA del juego" : ", reescalador " + upscaler));
-		std::printf("[modo-ps5] lanzador: modo %s (%dp), salida %d, calidad %s ratio %.4g -> 3D %d (pantalla %d, resolucion=%s%s)\n", s.ps5_mode.c_str(),
-		            fixed_3d, res_out_h, res->id, ratio, r3, screen_h, s.fullscreen ? s.resolution.c_str() : "ventana", fixed_limited ? ", modo por encima de la salida: la salida" : "");
+		std::printf("[modo-ps5] lanzador: modo %s (%s), salida %d, calidad %s ratio %.4g -> 3D %d (pantalla %d, resolucion=%s%s)\n", s.ps5_mode.c_str(),
+		            fixed_3d >= 2160 ? "4K" : (std::to_string(fixed_3d) + "p").c_str(), res_out_h, res->id, ratio, r3, screen_h, s.fullscreen ? s.resolution.c_str() : "ventana", fixed_limited ? ", base por encima de 4K: 2160" : "");
 		const auto w16 = [](int h) { return static_cast<int>(std::lround(h * 16.0 / 9.0 / 2.0)) * 2; };
 		std::printf("[modo-ps5] 3D %dx%d -> reescalador %s -> %dx%d (salida) -> pantalla %dx%d\n", w16(r3), r3,
 		            upscaler.empty() ? "TAA del juego" : (upscaler + (r3 >= res_out_h ? " (DLAA/AA nativo)" : "")).c_str(), w16(res_out_h), res_out_h,
@@ -1753,7 +1755,11 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (ds-pc-port12, Launcher-souls.ps1 of ds-pacefix-1029) The output resolution and the height the upscalers work from.
 	if (demons) {
 		env.Set("KYTY_OUTPUT_HEIGHT", std::to_string(res_out_h));
-		env.Set("KYTY_SCREEN_HEIGHT", std::to_string(screen_h)); // (modo-grafico 4k) la pantalla elegida (window.cpp)
+		env.Set("KYTY_SCREEN_HEIGHT", std::to_string(screen_h));
+		// (modo-grafico vivo, 10/12) Cambiar modo / calidad en el juego cambia la salida del reescalador al momento
+		// (SetOutputSizeLive): encendido por defecto (KYTY_PANTALLA_VIVO=0 a mano lo apaga); con modo, maximo 2160.
+		if (const char* pv = std::getenv("KYTY_PANTALLA_VIVO"); !(pv != nullptr && pv[0] == '0') && !env.Has("KYTY_PANTALLA_VIVO")) env.Set("KYTY_PANTALLA_VIVO", "1");
+		if (s.render3d > 0) env.Set("KYTY_OUTPUT_MAX_HEIGHT", "2160"); // (modo-grafico 4k) la pantalla elegida (window.cpp)
 		env.Set("KYTY_DISPLAY_HEIGHT", std::to_string(res_out_h));
 		env.Set("KYTY_RES_UPSCALER", upscaler.empty() ? std::string("none") : std::string(res->id));
 	}
@@ -2384,8 +2390,9 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 // 250 / 2.6 / 8 / 24 / 100 / 900 read through CascadedShadows 0xa11220): in the port, every level "de serie".
 // (modo-grafico) Modo grafico: Personalizado + 5 modos (las dos de la PS5 y tres del port). Cada uno fija la 3D (Ps5Fixed3D); ninguno toca reescalador,
 // salida, FPS, FG ni Modo Souls.
-const Choice kPs5Modes[] = {{"personalizado", "Personalizado"}, {"ultra", "Ultra"}, {"calidad", "PS5 Calidad"}, {"rendimiento", "PS5 Rendimiento"},
-                            {"optimizado", "Optimizado"}, {"bajos-recursos", "PC bajos recursos"}};
+// (modo-grafico base, 10/12) Cada modo muestra su base (la salida del reescalador): 3D = base / ratio de la calidad.
+const Choice kPs5Modes[] = {{"personalizado", "Personalizado"}, {"ultra", "Ultra 2160p"}, {"calidad", "PS5 Calidad 2160p"}, {"rendimiento", "PS5 Rendimiento 1440p"},
+                            {"optimizado", "Optimizado 1080p"}, {"bajos-recursos", "PC bajos recursos 720p"}};
 const int    kPs5ModeCount = 6;
 
 int Ps5RenderHeight(const std::string& mode, int out_h) {
@@ -2406,8 +2413,9 @@ int Fixed3DAt(const Settings& s, int out_h, bool* limited) {
 	if (s.render3d <= 0) return 0;
 	// (modo-grafico 4k, 09/12) Sin recortar a la salida de pantalla: con modo grafico el frame del juego tras su
 	// reescalador es siempre 3840x2160 (ModeGameOutputHeight), asi que la 3D del modo (720-2160) nunca pasa de el.
-	// (modo-grafico techo) El modo es el techo de la 3D; nunca por encima de la salida (ni de 2160).
-	const int cap = std::min(2160, out_h > 0 ? out_h : 2160);
+	// (modo-grafico base, 10/12) La base del modo es SIEMPRE la suya (nunca recortada a la pantalla); como mucho 2160.
+	(void)out_h;
+	const int cap = 2160;
 	if (s.render3d > cap) {
 		if (limited != nullptr) *limited = true;
 		return cap;
