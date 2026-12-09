@@ -9,7 +9,7 @@
 // The zones the host can reach: Boletaria (1-1) always; the other four worlds once the Phalanx is dead (flag 4096,
 // BossRush::kBosses[0]: the Nexus opens the other archstones then).
 // Included by ds-menu.cpp after ds-bossrush.inc. Logs [pvp].
-namespace Cadena { void QueueBotDead(const std::string& name); void QueueSiteBroken(const char* why); void Start(); extern std::atomic<bool> g_active; } // (cadena1) ds-cadena.inc
+namespace Cadena { void QueueBotDead(const std::string& name); void QueueSiteBroken(const char* why); void Start(); extern std::atomic<bool> g_active, g_travel; extern float g_fog; } // (cadena1) ds-cadena.inc
 #include "local/pvp-bots.h" // (pvp-bots8) the bots' specs (maps, parts, entities, spots)
 // (tendencia1) The port's modes (Bot aleatorio, Contrarreloj, Sala PVP) play inside the player's own save: a death in
 // body form there moved the world / character tendency to black, and so the normal game changed (4-1: Satsuki la Negra,
@@ -234,6 +234,18 @@ void BotSet(bool on) {
 		if (!on) g_bot_ready = false;
 	});
 }
+// (pvp-sitio2) Only the bot's AI on / off: the game's EnableLogic FUN_001fa530(man, entity, on) (script table, as
+// BotSet). Off: drawn, with collision, standing, but no thinking (no attack) - the entrance hold.
+std::atomic<bool> g_bot_hold {false};
+void BotLogic(bool on) {
+	const int ent = BotEnt();
+	if (ent < 0) return;
+	Loader::DemonsSoulsInventory::Post([on, ent] {
+		using F = uint64_t(KYTY_SYSV_ABI*)(uint64_t man, int id, int b);
+		const uint64_t man = BossRush::Rd64(BossRush::kEb + 0x27b27a0);
+		if (man != 0) reinterpret_cast<F>(BossRush::kEb + 0x1fa530)(man, ent, on ? 1 : 0);
+	});
+}
 // (pvp2) The cards: one per prize given, 3.2 s each, in a queue.
 struct Card {
 	std::string name;
@@ -326,6 +338,120 @@ void Choose(size_t i) {
 	std::fflush(stdout);
 }
 
+// (pvp-sitio2) Log: the bot "far away" / "lost" / "not there". Cause (code reading): the bot's spot was a fixed point
+// stored per site (s.bot), applied only when the bot was > 10 m from it and at most 3 times; if the player's own warp
+// went elsewhere (refused while a game warp was pending, or the floor moved him) the bot was put at the stored spot,
+// far from where the player really is, and once its AI walked away (back toward its MSB home, the archstone spot) it was
+// never brought back. Now: the spot is computed from the player's REAL position (PvpBots::NearSpot, 4.5 m), the game's
+// Warp_forEvent 0x38ad10 on the bot's ChrCtrl, BotSet (activated), and 2 s later the real distance and height are
+// checked: 3..6.5 m and |dy| < 1.5 m = on the player's floor (the game's physics put it there: same floor, so the
+// same navigation area within 4.5 m); else the next of 9 directions; all 9 bad -> another site of the list (own
+// thread). While fighting: > 14 m from the player for 8 s = "te ha perdido": placed again (up to 6 per combat).
+void SitioAbierto();
+void PlaceNear(uint64_t c, const std::string& name, const PvpBots::Spec* spec, int hp) {
+	using clk = std::chrono::steady_clock;
+	static uint64_t   cur_c = 0;
+	static int        gen = -1, k = 0, replaced = 0, state = 0; // state 0: to place, 1: checking, 2: placed
+	static clk::time_point at {}, far_since {};
+	static float      want[3] {};
+	static bool       lost = false, moving_site = false;
+	const int         g = PvpBots::g_open_gen.load();
+	static int        moves = 0; // site changes for this bot (at most 3)
+	if (c != cur_c) moves = 0;
+	if (c != cur_c || g != gen) cur_c = c, gen = g, k = 0, replaced = 0, state = 0, lost = false, at = clk::now();
+	if (moving_site) return;
+	const uint64_t ctrl = BossRush::Rd64(c + 0x38), body = ctrl ? BossRush::Rd64(ctrl + 0x20) : 0;
+	float          pos[3] {}, me[3] {}, myaw = 0;
+	if (body == 0 || !BossRush::Gr(body + 0x20, pos, 12) || !Loader::DemonsSoulsWarp::PlayerPlace(me, &myaw)) return;
+	const float dist = std::sqrt((pos[0] - me[0]) * (pos[0] - me[0]) + (pos[2] - me[2]) * (pos[2] - me[2])), dy = pos[1] - me[1];
+	const int   osi  = PvpBots::g_open_site.load();
+	const PvpBots::OpenSite* os = osi >= 0 && osi < PvpBots::kOpenSiteCount && std::strcmp(PvpBots::kOpenSites[osi].map, spec->map) == 0 ? &PvpBots::kOpenSites[osi] : nullptr;
+	if (state == 0) {
+		if (clk::now() - at < std::chrono::milliseconds(800)) return; // the player settled after his warp / the load
+		uint8_t pend = 1;
+		if (ctrl == 0 || !BossRush::Gr(ctrl + 0xfc, &pend, 1) || pend != 0) return; // a game warp pending on the bot
+		if (k >= PvpBots::kNearDirs) {
+			if (moves >= 3 || os == nullptr) { // no (more) list sites: keep the last direction, logged
+				std::printf("[pvp-sitio] %s: ningun punto valido a 4.5 m de ti (9 direcciones), se queda a %.1f m\n", name.c_str(), dist);
+				std::fflush(stdout);
+				state = 2;
+				return;
+			}
+			std::printf("[pvp-sitio] %s: ningun punto valido a 4.5 m de ti en el sitio %d (9 direcciones): otro sitio de la lista\n", name.c_str(), osi);
+			std::fflush(stdout);
+			moving_site = true;
+			moves++;
+			std::thread([] { SitioAbierto(); moving_site = false; }).detach();
+			return;
+		}
+		// the player's facing: forward = minus the ChrCtrl Z column (BossRush::BodyYaw is +pi), so his yaw toward is myaw + pi
+		const float fy = myaw + 3.14159265f;
+		PvpBots::NearSpot(me, fy, os, k, want);
+		const float face = std::atan2(me[0] - want[0], me[2] - want[2]); // the bot faces the player
+		Inv::Post([ctrl, face, wx = want[0], wy = want[1], wz = want[2]] {
+			const float sp[3] = {wx, wy, wz};
+			BossRush::WarpForEvent(ctrl, sp, BossRush::BodyYaw(face));
+		});
+		BotSet(true);
+		BotLogic(false); // (posted after BotSet: the game thread runs them in order) quiet until the entrance ends
+		g_bot_hold = true;
+		state = 1, at = clk::now();
+		std::printf("[pvp-sitio] %s: aparece a 4.5 m de ti (direccion %d/9) en %.1f %.1f %.1f, tu en %.1f %.1f %.1f\n", name.c_str(), k + 1, want[0], want[1], want[2], me[0], me[1],
+		            me[2]);
+		std::fflush(stdout);
+		return;
+	}
+	if (state == 1) {
+		static bool said0 = false;
+		const auto  el    = clk::now() - at;
+		if (el >= std::chrono::milliseconds(300) && !said0) {
+			said0 = true;
+			std::printf("[pvp-sitio] %s: al aparecer, distancia real %.1f m (dy %.1f)\n", name.c_str(), dist, dy);
+			std::fflush(stdout);
+		}
+		if (el < std::chrono::seconds(2)) return;
+		said0 = false;
+		const bool good = dist >= 3.0f && dist <= 6.5f && std::fabs(dy) < 1.5f;
+		std::printf("[pvp-sitio] %s: 2 s despues, distancia real %.1f m, dy %.1f: %s\n", name.c_str(), dist, dy, good ? "VALIDO (aparecio)" : "NO valido, otra direccion");
+		std::fflush(stdout);
+		if (good) state = 2, lost = false, at = clk::now();
+		else k++, state = 0, at = clk::now() - std::chrono::seconds(1);
+		return;
+	}
+	if (g_bot_hold.load()) { // the entrance: the chain's fog gone (or none: the sala), then 2 s more, then its AI
+		static clk::time_point clear {};
+		static bool            was_clear = false;
+		const bool             fog = Cadena::g_travel.load() || Cadena::g_fog > 0.001f;
+		if (fog || !was_clear) {
+			was_clear = !fog;
+			clear     = clk::now();
+			return;
+		}
+		if (clk::now() - clear < std::chrono::seconds(2)) return;
+		was_clear = false;
+		g_bot_hold = false;
+		BotLogic(true);
+		std::printf("[pvp-sitio] %s: entrada terminada (niebla fuera + 2 s): IA ACTIVADA a %.1f m de ti\n", name.c_str(), dist);
+		std::fflush(stdout);
+		return;
+	}
+	if (hp <= 0) return;
+	if (dist > 14.0f || std::fabs(dy) > 4.0f) {
+		if (!lost) lost = true, far_since = clk::now();
+		else if (clk::now() - far_since > std::chrono::seconds(8)) {
+			lost = false;
+			if (replaced < 6) {
+				replaced++;
+				std::printf("[pvp-sitio] %s te ha perdido (%.1f m, dy %.1f, mas de 8 s): se coloca otra vez a 4.5 m (%d/6)\n", name.c_str(), dist, dy, replaced);
+				k = 0, state = 0, at = clk::now() - std::chrono::seconds(1);
+			} else
+				std::printf("[pvp-sitio] %s te ha perdido (%.1f m) y ya se recoloco 6 veces\n", name.c_str(), dist);
+			std::fflush(stdout);
+		}
+	} else
+		lost = false;
+}
+
 // (pvp-sitio1) After the archstone warp (map loaded): the player moved to an open site of this map at random (local/
 // pvp-bots.h kOpenSites, from the MSBs) and the bot 4.5 m from him, both facing each other. Own thread (waits).
 // Ghidra 01.007.000: the map scripts' Warp(entity, point) FUN_00216190 -> FUN_001f9a80 takes the LOCAL PLAYER (entity
@@ -339,7 +465,9 @@ void SitioAbierto() {
 	PvpBots::g_open_site = -1;
 	const PvpBots::Spec* spec = BotSpec();
 	if (!PvpBots::SitioAbiertoOn() || spec == nullptr) return;
-	const int i = PvpBots::PickOpenSite(spec->map);
+	const uint64_t seed = PvpBots::Reseed(); // (pvp-sitio2) logged with the site
+	const int      i    = PvpBots::PickOpenSite(spec->map);
+	std::printf("[pvp-sitio] semilla %016llx: sitio %d de %s\n", static_cast<unsigned long long>(seed), i, spec->map);
 	if (i < 0) {
 		std::printf("[pvp-sitio] %s (%s): sin sitio abierto en los datos, el bot junto a la llegada (como antes)\n", spec->world, spec->map);
 		std::fflush(stdout);
@@ -374,7 +502,7 @@ void SitioAbierto() {
 		return;
 	}
 	PvpBots::g_open_site = i;
-	PvpBots::g_open_gen.fetch_add(1);
+	PvpBots::g_open_gen.fetch_add(1); // (pvp-sitio2) PlaceNear puts the bot 4.5 m from where the player really is
 	std::this_thread::sleep_for(1500ms);
 	float now[3] {};
 	const bool  ok = Loader::DemonsSoulsWarp::PlayerPlace(now, &yaw);
@@ -416,7 +544,7 @@ int PickWeapon(int tier) {
 			ids.push_back(g.id);
 	if (ids.empty() && tier > 2) return PickWeapon(tier - 1); // all of them owned: one of the tier below
 	if (ids.empty()) return 0;
-	static std::mt19937 rng {std::random_device {}()};
+	auto& rng = PvpBots::Rng(); // (pvp-sitio2) MinGW random_device alone is deterministic
 	return ids[std::uniform_int_distribution<size_t>(0, ids.size() - 1)(rng)];
 }
 void GiveItems() {
@@ -459,7 +587,7 @@ void OwePrize(int kills, int souls, int grass, int grass_qty) {
 			std::vector<int> pure;
 			for (const auto& g: kGifts)
 				if (g.tier == 4 && g.kind == 'G' && g.id >= 2003 && g.id <= 2050) pure.push_back(g.id);
-			static std::mt19937 rng {std::random_device {}()};
+			auto& rng = PvpBots::Rng(); // (pvp-sitio2) MinGW random_device alone is deterministic
 			id = pure.empty() ? 2003 : pure[std::uniform_int_distribution<size_t>(0, pure.size() - 1)(rng)];
 		}
 		g_items_owed.push_back({'G', id, p.stone_qty, p.stone < 0 ? 2 : 1});
@@ -797,6 +925,7 @@ void Draw(float width, float height) {
 			if (!g_bot_ready.load() && warps >= 3) warps = 0; // (pvp-bots7) a new load: placed again
 			static int gen = 0;
 			if (const int g = PvpBots::g_open_gen.load(); g != gen) gen = g, warps = 0, last = std::chrono::steady_clock::now() - std::chrono::seconds(10); // (pvp-sitio1) a new open site: placed there now
+			if (PvpBots::SitioAbiertoOn()) PlaceNear(c, name, spec, hp); // (pvp-sitio2) always 4.5 m from the player, checked
 			if (std::chrono::steady_clock::now() - last > std::chrono::seconds(5)) {
 				last = std::chrono::steady_clock::now();
 				const uint64_t ctrl = BossRush::Rd64(c + 0x38), body = ctrl ? BossRush::Rd64(ctrl + 0x20) : 0;
@@ -821,7 +950,7 @@ void Draw(float width, float height) {
 					static int      tries = 0;
 					static bool     ok    = false;
 					if (chk_c != c) chk_c = c, ok = false, tries = 0, lp[0] = lp[1] = lp[2] = 1e9f;
-					if (have && g_bot_ready.load() && !ok) {
+					if (have && g_bot_ready.load() && !ok && !g_bot_hold.load()) { // (pvp-sitio2) not during the entrance hold
 						const float mv = std::sqrt((pos[0] - lp[0]) * (pos[0] - lp[0]) + (pos[1] - lp[1]) * (pos[1] - lp[1]) + (pos[2] - lp[2]) * (pos[2] - lp[2]));
 						const bool  first = lp[0] > 1e8f;
 						if (!first && (mv > 0.3f || hp < mx)) {
@@ -840,7 +969,7 @@ void Draw(float width, float height) {
 						lp[0] = pos[0], lp[1] = pos[1], lp[2] = pos[2];
 					}
 				}
-				if (have && mine && (d > 10.0f || !g_bot_ready.load()) && warps < 3) { // (pvp-bots12) only with the player in the world (Latria: done in the loading screen, then undone by the map init); 10 m: it walks; at 4 m it was warped and reactivated 3 times // (pvp-bots8) also when placed but not yet activated
+				if (!PvpBots::SitioAbiertoOn() && have && mine && (d > 10.0f || !g_bot_ready.load()) && warps < 3) { // (pvp-sitio2) off: the old way; on: PlaceNear below // (pvp-bots12) only with the player in the world (Latria: done in the loading screen, then undone by the map init); 10 m: it walks; at 4 m it was warped and reactivated 3 times // (pvp-bots8) also when placed but not yet activated
 					warps++;
 					// (pvp-bots4) Ghidra 01.007.000: the game's own ChrCtrl::Warp_forEvent FUN_0038ad10 (ctrl, pos, ang, interp,
 					// keep_speed), the one the map scripts' Warp(entity, point) uses for ANY character (Lua Warp FUN_00216190 ->

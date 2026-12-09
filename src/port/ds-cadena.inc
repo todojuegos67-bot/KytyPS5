@@ -184,10 +184,10 @@ void OnBotDead(const std::string& name) {
 			std::vector<int> pure;
 			for (const auto& g: kGifts)
 				if (g.tier == 4 && g.kind == 'G' && g.id >= 2003 && g.id <= 2050) pure.push_back(g.id);
-			id = pure.empty() ? 2003 : pure[std::random_device {}() % pure.size()];
+			id = pure.empty() ? 2003 : pure[PvpBots::Rng()() % pure.size()];
 		}
 		Pvp::g_items_owed.push_back({it.kind, id, it.qty, it.rarity});
-		if (g_n >= 8) Pvp::g_items_owed.push_back({'G', 2003 + static_cast<int>(std::random_device {}() % 4) * 3, 1, 2}); // + a pure stone
+		if (g_n >= 8) Pvp::g_items_owed.push_back({'G', 2003 + static_cast<int>(PvpBots::Rng()() % 4) * 3, 1, 2}); // + a pure stone
 	}
 	{
 		std::lock_guard rl(Regalo::g_m);

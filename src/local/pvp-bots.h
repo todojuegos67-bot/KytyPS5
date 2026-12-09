@@ -237,11 +237,19 @@ inline std::atomic<int> g_sex {1};
 // knife 1013 or Firebomb 1014: EquipParamGoods).
 // (pvp-bots15) One generator for every bot choice, seeded per run AND per bot: random_device mixed with the steady
 // clock, a run counter and an address (ASLR), so no two runs or bots share a seed. Seed() returns the bot's seed (log).
-inline std::mt19937_64& Rng() {
+inline std::mt19937_64& RngRaw() {
 	static std::mt19937_64 r;
 	return r;
 }
+inline uint64_t         Reseed();
+inline std::mt19937_64& Rng() {
+	static std::mt19937_64& r = RngRaw();
+	static const bool      seeded = (Reseed(), true); // (pvp-sitio2) never the default seed 5489 (the sala's first site was
+	(void)seeded;                                       // picked before any Reseed: the same site every boot)
+	return r;
+}
 inline uint64_t Reseed() {
+	std::mt19937_64& r = RngRaw();
 	static std::atomic<uint64_t> counter {0};
 	std::random_device rd;
 	const uint64_t t = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -251,19 +259,44 @@ inline uint64_t Reseed() {
 	uint32_t       v[2];
 	sq.generate(v, v + 2);
 	const uint64_t seed = (static_cast<uint64_t>(v[0]) << 32u) | v[1];
-	Rng().seed(seed);
+	r.seed(seed);
 	return seed;
 }
-// (pvp-sitio1) A random open site of this map, never the one used last (when the map has another). -1: none.
+// (pvp-sitio2) A random open site of this map, from a bag: no site repeats until every site of the map was used
+// (then the bag refills, never starting with the last one). -1: none.
 inline int PickOpenSite(const char* map) {
-	static int last = -1;
-	std::vector<int> c;
+	static int              last = -1;
+	static std::vector<int> used;
+	std::vector<int>        all, c;
 	for (int i = 0; i < kOpenSiteCount; i++)
-		if (std::strcmp(kOpenSites[i].map, map) == 0 && i != last) c.push_back(i);
-	if (c.empty() && last >= 0 && std::strcmp(kOpenSites[last].map, map) == 0) c.push_back(last);
-	if (c.empty()) return -1;
+		if (std::strcmp(kOpenSites[i].map, map) == 0) all.push_back(i);
+	if (all.empty()) return -1;
+	for (int i: all)
+		if (std::find(used.begin(), used.end(), i) == used.end()) c.push_back(i);
+	if (c.empty()) {
+		for (int i: all) used.erase(std::remove(used.begin(), used.end(), i), used.end());
+		for (int i: all)
+			if (i != last || all.size() == 1) c.push_back(i);
+	}
 	last = c[std::uniform_int_distribution<size_t>(0, c.size() - 1)(Rng())];
+	used.push_back(last);
 	return last;
+}
+// (pvp-sitio2) The bot is placed from the player's REAL position (read after his warp), not from the site's stored
+// spot: 4.5 m along a direction, his height + 0.2 m. Direction k: 0 = toward the site's "toward" part (a same-height
+// floor point of the MSB), 1 = the player's facing, then +-45, +-90, +-135, 180 deg from that facing. A spot counts
+// as valid when, 2 s after the game's warp, the bot stands 3..6.5 m from the player and within 1.5 m of his height
+// (on floor, not fallen / pushed into a wall); else the next direction.
+constexpr int   kNearDirs = 9;
+constexpr float kNearDist = 4.5f;
+inline void NearSpot(const float me[3], float face_yaw, const OpenSite* os, int k, float out[3]) {
+	float a = face_yaw;
+	if (k == 0 && os != nullptr) a = std::atan2(os->bot[0] - os->player[0], os->bot[2] - os->player[2]);
+	else if (k >= 2) {
+		static constexpr float kOff[] = {0.785f, -0.785f, 1.571f, -1.571f, 2.356f, -2.356f, 3.1416f};
+		a = face_yaw + kOff[std::min(k - 2, 6)];
+	}
+	out[0] = me[0] + kNearDist * std::sin(a), out[1] = me[1] + 0.2f, out[2] = me[2] + kNearDist * std::cos(a);
 }
 struct Orig {
 	int32_t stats[4], think, w[4];
@@ -504,7 +537,12 @@ inline std::string EpicName(bool male) {
 		const char* e = kE[rng() % ne][male ? 0 : 1];
 		n += (e[0] == ',' ? "" : " ");
 		n += e;
-		if (n.size() <= 34 || tries > 20) return n;
+		static std::vector<std::string> last; // (pvp-sitio2) none of the last 8 names again
+		if ((n.size() <= 34 && std::find(last.begin(), last.end(), n) == last.end()) || tries > 40) {
+			last.push_back(n);
+			if (last.size() > 8) last.erase(last.begin());
+			return n;
+		}
 	}
 }
 
