@@ -28,6 +28,9 @@
 #include "common/guardedCopy.h"
 #include "kernel/memory.h"
 #include "local/mallas-puras.h"
+#include "local/piel-sombras.h"
+#include "native/piel-pura-hecho.h"
+#include "native/rn/rn-cola-fuentes.h"
 #include "native/rn/rn-envio.h"
 #include "native/rn/rn-escena-pura-tablas.h"
 #include "native/rn/rn-escena-pura.h"
@@ -42,8 +45,10 @@
 #include <cstring>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -833,6 +838,7 @@ struct Tex {
 struct Flujo {
 	VkBuffer     b = VK_NULL_HANDLE;
 	VkDeviceSize o = 0, n = 0;
+	uint64_t     src = 0; // (6, animada de CPU) fuente de la cola 0xabe120: se sube al anillo de la lista al grabar (b nulo)
 };
 struct Dib {
 	uint8_t      par = 0;
@@ -848,6 +854,8 @@ struct Dib {
 	uint8_t      nfl = 0, nflp = 0, ntx = 0;
 	Tex          tx[kMaxTex];
 	uint16_t     txi[kMaxTex]; // (su entrada en RnSombras::g_tex: el hilo de render la vuelve a resolver antes de ejecutar)
+	uint64_t     anim_clave = 0; // (6) submalla animada seguida por la retencion (0: no)
+	uint32_t     anim_fot   = 0;
 };
 
 // Rasterizado del material (bloque ctx+0x1d8/+0x1e8/+0x1f8 segun mat+0x3e0) [Ghidra 0xa84de0 / 0x911900 / 0x902350]
@@ -892,9 +900,125 @@ uint32_t FmtBytes(uint32_t f) {
 // (lo que 0xab57d0 empaqueta para este draw). s10 = 0 (una instancia; fila = elemento 0, como sombras-puras).
 struct Fijadas {
 	std::vector<void*> b; // (VkBuffer de MallasPuras fijados)
+	// (6) salidas del skinning de GPU fijadas (PielSombras::Soltar) y copias propias de la cola vivas hasta grabar
+	std::vector<uint64_t>                              pieles;
+	std::vector<std::shared_ptr<std::vector<uint8_t>>> holds;
+	void Mover(Fijadas& o) {
+		b.insert(b.end(), o.b.begin(), o.b.end()), o.b.clear();
+		pieles.insert(pieles.end(), o.pieles.begin(), o.pieles.end()), o.pieles.clear();
+		for (auto& h: o.holds) holds.push_back(std::move(h));
+		o.holds.clear();
+	}
 };
+
+// ---- (6) ANIMADAS: vertices por fotograma de la submalla ----
+// [Ghidra 0x9f80a0(sub, rc)] la tabla de V# del draw (rc+0xb0 = rc[0x16] = b0 de la tabla de usuario):
+//   anim = *(sub+0x38); b = (anim+0x1c < anim+0x20); ult = anim[0x1c + 4b]; ult == 0 -> estatica *(cmesh+0x238+0x58);
+//   si no k = b | 2 * (n != 0 && ult == fot && *(i32)(X+0x150+n) != fot && anim[0x1c + 4(b^1)] == fot - 1) con
+//   X = *(sub+0x28), n = *(i32)(X+0x120), fot = *(rc[2]+0x78); tabla = *(*(sub+0x30) + k*0x60 + 0x58).
+// Sus V# que difieren de la estatica son los flujos por fotograma (posicion en +0x10; con k|2 tambien la "anterior").
+// Cada flujo del VS que cae en uno de esos rangos se resuelve SIN el emulador o el draw va al juego:
+//  - skinning de GPU (mascara *(mesh+0x150)+8/+0xc o salida conocida): el VkBuffer que escribe el compute de skinning
+//    (piel-sombras.h, busqueda por RANGO como skin_gpu en rn-sombras-puras.cpp). Ese compute esta en la DCB ANTES de la
+//    lista 5/6 (0xabe120 -> 0xa16a68 antes del G-buffer) y la lista abre con la barrera COMPUTE/SHADER_STORAGE_WRITE ->
+//    VERTEX_ATTRIBUTE_READ/SHADER_READ: compute -> barrera -> draw en el mismo fotograma, la misma pose que el juego.
+//  - copia por fotograma desde la CPU (0x9f8380, DMA_DATA): la FUENTE de su entrada 0xb de la cola 0xabe120
+//    (rn-cola-fuentes.h), subida al anillo de la lista al grabar (los mismos bytes que el DMA deja en el destino).
+//  - lo demas (tangentes de skinning, "anterior" de CPU, sin fuente): al juego, con RETENCION continua (sin alternar).
+constexpr uint64_t kPielVentana = 120; // (fotogramas de render: solo acota entradas muy viejas; la validez la da Muere)
+struct Anim {
+	struct R {
+		uint64_t base = 0, bytes = 0;
+		uint32_t nrec = 0;
+		bool     pos  = false;
+	};
+	uint64_t sub = 0, fr = 0;
+	uint32_t sello = 0, fot = 0, n = 0;
+	bool     skin = false;
+	R        r[11];
+	[[nodiscard]] int Toca(uint64_t b, uint64_t bytes) const {
+		for (uint32_t i = 0; i < n; ++i)
+			if (b < r[i].base + r[i].bytes && r[i].base < b + bytes) return static_cast<int>(i);
+		return -1;
+	}
+};
+struct CuentaAnim {
+	std::atomic<uint64_t> skin {0}, cpu {0}, cpu_bytes {0}, sin_skin {0}, sin_fuente {0}, otro_flujo {0}, retenidas {0}, caidas {0},
+	    estaticas {0};
+};
+CuentaAnim g_an;
+// (6) retencion: una submalla que cae de nativo al juego por la POSE se queda en el juego 8, 16, ... 4096 fotogramas
+// (se dobla en cada recaida, como skin_gpu en rn-sombras-puras): nunca alterna fotograma a fotograma.
+struct EstAnim {
+	uint32_t fot = 0, juego_hasta = 0;
+	uint8_t  caidas = 0;
+	bool     nat    = false;
+};
+struct Retencion {
+	std::mutex                            mx;
+	std::unordered_map<uint64_t, EstAnim> m;
+	uint32_t                              poda = 0;
+};
+Retencion g_ret;
+uint64_t  ClaveAnim(uint64_t obj, uint64_t mesh, int32_t sub_i, int32_t lista) {
+    uint64_t c = 0xcbf29ce484222325ull;
+    for (const uint64_t x: {obj, mesh, static_cast<uint64_t>(static_cast<uint32_t>(sub_i)), static_cast<uint64_t>(static_cast<uint32_t>(lista))})
+        c = (c ^ x) * 0x100000001b3ull;
+    return c;
+}
+bool Retenida(uint64_t clave, uint32_t fot) {
+	std::lock_guard lk(g_ret.mx);
+	if (fot >= g_ret.poda + 600u || fot < g_ret.poda) {
+		g_ret.poda = fot;
+		for (auto i = g_ret.m.begin(); i != g_ret.m.end();)
+			i = (i->second.fot + 600u < fot && i->second.juego_hasta < fot) || i->second.fot > fot ? g_ret.m.erase(i) : std::next(i);
+	}
+	const auto it = g_ret.m.find(clave);
+	if (it == g_ret.m.end() || it->second.juego_hasta <= fot) return false;
+	it->second.fot = fot, it->second.nat = false;
+	g_an.retenidas.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+void NotaAnim(uint64_t clave, uint32_t fot, bool nat, bool por_pose) {
+	std::lock_guard lk(g_ret.mx);
+	EstAnim&        st = g_ret.m[clave];
+	if (!nat && por_pose && st.nat && st.fot + 1u >= fot) {
+		st.caidas         = static_cast<uint8_t>(st.caidas < 255 ? st.caidas + 1 : 255);
+		st.juego_hasta    = fot + (8u << std::min<uint32_t>(st.caidas - 1u, 9u));
+		g_an.caidas.fetch_add(1, std::memory_order_relaxed);
+	}
+	st.fot = fot, st.nat = nat;
+}
+// Un flujo [base, base+bytes) dentro del rango por fotograma r[ri]: su VkBuffer (skinning) o su fuente (CPU).
+bool FlujoAnim(const Anim& an, int ri, uint64_t base, uint64_t bytes, Flujo& f, Fijadas& fj) {
+	const Anim::R& r = an.r[ri];
+	if (base < r.base || base + bytes > r.base + r.bytes) return g_an.otro_flujo.fetch_add(1, std::memory_order_relaxed), false;
+	if (an.skin) {
+		VkBuffer     b = VK_NULL_HANDLE;
+		VkDeviceSize o = 0;
+		uint64_t     ficha = 0;
+		if (!PielSombras::Buscar(base, an.fr, bytes, b, o, ficha, kPielVentana)) return g_an.sin_skin.fetch_add(1, std::memory_order_relaxed), false;
+		fj.pieles.push_back(ficha);
+		PielPuraHechoInfo pi;
+		if (r.pos && PielPuraHecho(r.base, &pi) && pi.fotograma != 0 && pi.nverts != 0 && pi.nverts < r.nrec) // (dispatch con menos vertices)
+			return g_an.sin_skin.fetch_add(1, std::memory_order_relaxed), false;
+		if (o % 4 != 0) return g_an.sin_skin.fetch_add(1, std::memory_order_relaxed), false;
+		f.b = b, f.o = o, f.n = bytes, f.src = 0;
+		g_an.skin.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+	if (!r.pos) return g_an.otro_flujo.fetch_add(1, std::memory_order_relaxed), false;
+	std::shared_ptr<std::vector<uint8_t>> hold;
+	const uint64_t src = RnColaFuentes::FuenteCola(an.sub, an.sello, an.fot, r.bytes, hold);
+	if (src == 0) return g_an.sin_fuente.fetch_add(1, std::memory_order_relaxed), false;
+	if (hold) fj.holds.push_back(std::move(hold));
+	f.b = VK_NULL_HANDLE, f.o = 0, f.n = bytes, f.src = src + (base - r.base);
+	g_an.cpu.fetch_add(1, std::memory_order_relaxed);
+	g_an.cpu_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	return true;
+}
 bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, uint32_t* ubo, uint16_t& nubo, Dib& d, bool vs,
-               Fijadas& fj, MotivoN& m) {
+               Fijadas& fj, MotivoN& m, const Anim* an) {
 	if (pr.np > 12 || pr.ubo_dw > kMaxUbo || pr.nt > kMaxTex || pr.flujos > kMaxFlujos) return m = NOtro, false;
 	uint64_t ptr[13] {};
 	const auto leer = [&](uint32_t p, uint32_t off, void* out, uint32_t n) -> bool {
@@ -953,6 +1077,18 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 			}
 		}
 		const uint64_t bytes = nrec == 0 ? 4u : (stride == 0 ? uint64_t {nrec} : uint64_t {nrec - 1u} * stride + ext);
+		if (const int ri = an != nullptr ? an->Toca(base, bytes) : -1; ri >= 0) { // (6) flujo por fotograma
+			Flujo f;
+			if (!vs || !FlujoAnim(*an, ri, base, bytes, f, fj)) return m = NAnimada, false;
+			const VkDeviceSize al = f.o & ~VkDeviceSize {255};
+			d.fl[v.flujo] = {f.b, al, (f.o - al) + bytes, f.src};
+			d.nfl          = std::max<uint8_t>(d.nfl, static_cast<uint8_t>(v.flujo + 1u));
+			ubo[v.ubo + 0] = static_cast<uint32_t>(f.o - al); // (fuente de CPU: 0, el anillo va alineado a 256)
+			ubo[v.ubo + 1] = stride;
+			ubo[v.ubo + 2] = nrec;
+			ubo[v.ubo + 3] = w[3];
+			continue;
+		}
 		if (bytes > kMaxFlujoBytes) return g_n.malla[1][7].fetch_add(1, std::memory_order_relaxed), m = NMalla, false;
 		const MallasPuras::Vista vv = MallasPuras::Buscar(base, bytes);
 		if (!vv) {
@@ -1025,7 +1161,7 @@ struct Arrastre {
 	}
 };
 
-bool Anotar(const int64_t* rc, int32_t pase, const Pase& ps, uint64_t e, Dib& d, Fijadas& fj, MotivoN& m, const Arrastre& ar) {
+bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint64_t e, Dib& d, Fijadas& fj, MotivoN& m, const Arrastre& ar) {
 	uint64_t item = 0, it[6] {};
 	int32_t  sub_i = 0;
 	uint32_t flags = 0;
@@ -1040,10 +1176,58 @@ bool Anotar(const int64_t* rc, int32_t pase, const Pase& ps, uint64_t e, Dib& d,
 	const uint64_t sub = subs + static_cast<uint64_t>(sub_i) * 0x48;
 	uint64_t       anim = 0, part = 0, cmesh = 0;
 	if (!Lee(anim, sub + 0x38) || !Lee(part, sub + 0x20) || !Lee(cmesh, part + 0x70) || cmesh == 0) return false;
+	uint64_t vtab = cmesh + 0x238; // (tabla de V# del draw: 0x9f80a0)
+	Anim     an;
+	bool     hay_an = false;
 	if (anim != 0) {
 		uint32_t st[2] {};
 		if (!LeeN(st, anim + 0x1c, 8)) return false;
-		if ((st[0] | st[1]) != 0) return m = NAnimada, false; // (vertices por fotograma: 0x9f80a0)
+		const uint32_t b = st[0] < st[1] ? 1u : 0u, ult = st[b];
+		if (ult != 0) { // (vertices por fotograma: 0x9f80a0)
+			uint32_t fot = 0;
+			if (!Lee(fot, static_cast<uint64_t>(rc[2]) + 0x78) || fot == 0) return m = NAnimada, false;
+			const uint64_t clave = ClaveAnim(obj, mesh, sub_i, lista);
+			if (Retenida(clave, fot)) return m = NAnimada, false;
+			d.anim_clave = clave, d.anim_fot = fot;
+			if (ult > fot) return m = NAnimada, false; // (sello de otro contador)
+			uint64_t x28 = 0, copias = 0;
+			int32_t  n120 = 0;
+			if (!Lee(x28, sub + 0x28) || !Lee(n120, x28 + 0x120) || !Lee(copias, sub + 0x30) || copias == 0) return m = NAnimada, false;
+			uint32_t k = b;
+			if (n120 != 0 && ult == fot) {
+				int32_t x150 = 0;
+				if (!Lee(x150, x28 + 0x150 + static_cast<uint64_t>(static_cast<int64_t>(n120)))) return m = NAnimada, false;
+				if (static_cast<uint32_t>(x150) != fot && st[b ^ 1u] == fot - 1u) k |= 2u;
+			}
+			vtab = copias + uint64_t {k} * 0x60u;
+			// flujos por fotograma: V# de la tabla k distintos de los de la estatica
+			uint64_t ta = 0, te = 0;
+			uint32_t va[44] {}, ve[44] {};
+			if (!Lee(ta, vtab + 0x58) || !Lee(te, cmesh + 0x238 + 0x58) || !LeeN(va, ta & M48, sizeof(va)) || !LeeN(ve, te & M48, sizeof(ve)))
+				return m = NAnimada, false;
+			an.sub = sub, an.sello = ult, an.fot = fot, an.fr = PielPuraFotogramaRender();
+			for (uint32_t i = 0; i < 11; ++i) {
+				const uint32_t* x  = va + 4u * i;
+				const uint64_t  bx = x[0] | uint64_t {x[1] & 0xffffu} << 32u, be = ve[4u * i] | uint64_t {ve[4u * i + 1u] & 0xffffu} << 32u;
+				if (bx == be || bx == 0 || x[2] == 0) continue;
+				const uint32_t str = (x[1] >> 16u) & 0x3fffu;
+				an.r[an.n++]       = {bx, str == 0 ? uint64_t {x[2]} : uint64_t {x[2]} * str, x[2], i == 1};
+			}
+			if (an.n == 0) {
+				g_an.estaticas.fetch_add(1, std::memory_order_relaxed); // (la tabla k no cambia ningun flujo: como estatica)
+			} else {
+				hay_an = true;
+				uint64_t piel = 0;
+				if (!Lee(piel, mesh + 0x150)) return m = NAnimada, false;
+				if (piel != 0) {
+					uint32_t mk[2] {};
+					if (!LeeN(mk, piel + 8, 8)) return m = NAnimada, false;
+					an.skin = (((mk[0] | mk[1]) >> (static_cast<uint32_t>(sub_i) & 31u)) & 1u) != 0;
+				}
+				for (uint32_t i = 0; i < an.n && !an.skin; ++i)
+					if (an.r[i].pos) an.skin = PielSombras::Conocida(an.r[i].base, an.r[i].bytes); // (salida de skinning sin bit)
+			}
+		}
 	}
 	uint8_t est6c = 0;
 	int32_t est68 = 0;
@@ -1094,7 +1278,7 @@ bool Anotar(const int64_t* rc, int32_t pase, const Pase& ps, uint64_t e, Dib& d,
 	uint64_t       pk[10] {};
 	uint32_t       npk = 0;
 	uint64_t       vt = 0;
-	if (!Lee(vt, cmesh + 0x238 + 0x58)) return m = NBits, false;
+	if (!Lee(vt, vtab + 0x58)) return m = NBits, false;
 	bits &= 0x3ffu;
 	for (uint32_t b = 0; b < 10; ++b) {
 		if (((bits >> b) & 1u) == 0) continue;
@@ -1142,8 +1326,8 @@ bool Anotar(const int64_t* rc, int32_t pase, const Pase& ps, uint64_t e, Dib& d,
 		d.io = vi.offset;
 		if (d.ib == VK_NULL_HANDLE) return m = NMalla, false;
 	}
-	if (!Describir(PV, pk, npk, d.uv, d.nuv, d, true, fj, m)) return false;
-	if (!Describir(PP, pk, npk, d.up, d.nup, d, false, fj, m)) return false;
+	if (!Describir(PV, pk, npk, d.uv, d.nuv, d, true, fj, m, hay_an ? &an : nullptr)) return false;
+	if (!Describir(PP, pk, npk, d.up, d.nup, d, false, fj, m, hay_an ? &an : nullptr)) return false;
 	d.pipe = Pipeline(par, wmask, ps);
 	if (d.pipe == VK_NULL_HANDLE) return m = NPipeline, false;
 	return true;
@@ -1288,7 +1472,11 @@ Verif* VerifNueva() {
 void SoltarMallas(Fijadas& fj) {
 	for (void* b: fj.b) MallasPuras::Soltar(b);
 	fj.b.clear();
+	for (uint64_t c: fj.pieles) PielSombras::Soltar(c);
+	fj.pieles.clear();
+	fj.holds.clear();
 }
+void PielSoltarCb(void* p) { PielSombras::Soltar(reinterpret_cast<uint64_t>(p)); }
 
 // Los destinos que la lista deja como adjuntos (el hilo de render los transita antes de ejecutarla, EscenaPuraAntes).
 void Destinos(const Pase& p, EscenaPuraReg::Info& in) {
@@ -1304,6 +1492,8 @@ RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Ver
 	if (l == nullptr) return nullptr;
 	for (void* b: fj.b) RnEnvio::AlReciclar(l, &MallasPuras::SoltarCb, b);
 	fj.b.clear();
+	for (uint64_t c: fj.pieles) RnEnvio::AlReciclar(l, &PielSoltarCb, reinterpret_cast<void*>(c)); // (cuando la GPU acabo)
+	fj.pieles.clear();
 	const auto&       D  = RnEnvio::D();
 	const VkImageView cv[6] = {Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 0, VK_IMAGE_ASPECT_COLOR_BIT),
 	                           Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 1, VK_IMAGE_ASPECT_COLOR_BIT),
@@ -1329,10 +1519,12 @@ RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Ver
 		                   VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
 		mb.dstStageMask  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
 		                  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-		                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+		                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+		                  VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT; // (6: salida del skinning de este fotograma)
 		mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
 		                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-		                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT;
+		                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |
+		                   VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
 		VkDependencyInfo di {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
 		di.memoryBarrierCount = 1;
 		di.pMemoryBarriers    = &mb;
@@ -1402,7 +1594,18 @@ RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Ver
 		std::memcpy(static_cast<uint8_t*>(su.cpu) + ov, d.up, 4u * d.nup);
 		bi[0] = {su.bufer, su.offset, std::max<VkDeviceSize>(16, 4u * d.nuv)};
 		bi[1] = {su.bufer, su.offset + ov, std::max<VkDeviceSize>(16, 4u * d.nup)};
-		for (uint32_t k = 0; k < d.nfl; ++k) bi[2 + k] = {d.fl[k].b, d.fl[k].o, d.fl[k].n};
+		for (uint32_t k = 0; k < d.nfl; ++k) {
+			bi[2 + k] = {d.fl[k].b, d.fl[k].o, d.fl[k].n};
+			if (d.fl[k].src == 0) continue;
+			// (6) animada de CPU: los bytes de la fuente de la cola de este fotograma al anillo (lo que el DMA deja en el destino)
+			const RnEnvio::Subida sv = RnEnvio::Subir(l, d.fl[k].n, 256);
+			if (sv.cpu == nullptr || !LeeN(sv.cpu, d.fl[k].src, d.fl[k].n)) {
+				D.vkCmdEndRendering(cb);
+				RnEnvio::Descartar(l);
+				return nullptr;
+			}
+			bi[2 + k] = {sv.bufer, sv.offset, d.fl[k].n};
+		}
 		for (uint32_t k = 0; k < d.ntx; ++k) ii[k] = {d.tx[k].mu, d.tx[k].vista, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 		for (uint32_t k = 0; k < d.nflp; ++k) bp[k] = {d.flp[k].b, d.flp[k].o, d.flp[k].n};
 		VkWriteDescriptorSet w[2 + kMaxFlujos + kMaxTex + kMaxFlujos] {};
@@ -1514,6 +1717,15 @@ void InformeN() {
 		            "reusados del pase anterior (cache ocupada) %llu | primero: %s\n",
 		            pt == 0 ? " ninguno" : pa, static_cast<unsigned long long>(g_reusados.load()), g_fallo_dicho.load() ? g_fallo_txt : "-");
 	}
+	{
+		const auto A = [](const std::atomic<uint64_t>& x) { return static_cast<unsigned long long>(x.load()); };
+		std::printf("[escena-pura] (6) ANIMADAS flujos por fotograma: skinning GPU %llu, fuente de la cola %llu (%.1f KB/pase) | al juego: "
+		            "skinning sin salida %llu, sin fuente %llu (cola %s), otro flujo %llu | retenidas %llu, caidas %llu | tabla k = "
+		            "estatica %llu\n",
+		            A(g_an.skin), A(g_an.cpu), static_cast<double>(g_an.cpu_bytes.load()) / 1024.0 / L, A(g_an.sin_skin), A(g_an.sin_fuente),
+		            RnColaFuentes::g_fuente.load() != nullptr ? "viva" : "SIN PUBLICAR", A(g_an.otro_flujo), A(g_an.retenidas),
+		            A(g_an.caidas), A(g_an.estaticas));
+	}
 	if (g_verif_on)
 		std::printf("[escena-pura] VERIFICAR comparaciones %llu (%llu pixeles por destino): DISTINTOS RT0 %llu RT1 %llu RT2 %llu RT3 %llu RT4 %llu "
 		            "RT5 %llu | lista negra %016llx%016llx | primer distinto: %s\n",
@@ -1565,7 +1777,9 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 		MotivoN m = NOtro;
 		fj[i].b.clear();
 		ar.Paso(b + i * 0x20);
-		if (Anotar(rc, pase, ps, b + i * 0x20, dib[i], fj[i], m, ar)) {
+		const bool ok = Anotar(rc, pase, lista, ps, b + i * 0x20, dib[i], fj[i], m, ar);
+		if (dib[i].anim_clave != 0) NotaAnim(dib[i].anim_clave, dib[i].anim_fot, ok, m == NAnimada);
+		if (ok) {
 			si[i] = 1;
 			++nat;
 		} else {
@@ -1599,7 +1813,7 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 		bool asociado = false;
 		if (ini != nullptr && fin > ini && cmd->bottom == fondo && static_cast<uint64_t>(fin - ini) < (1ull << 20u)) {
 			Fijadas todo;
-			for (uint64_t k = i; k < j; ++k) todo.b.insert(todo.b.end(), fj[k].b.begin(), fj[k].b.end()), fj[k].b.clear();
+			for (uint64_t k = i; k < j; ++k) todo.Mover(fj[k]);
 			Verif* v = verif ? VerifNueva() : nullptr;
 			if (v != nullptr) {
 				v->ancho = ps.ancho, v->alto = ps.alto;
