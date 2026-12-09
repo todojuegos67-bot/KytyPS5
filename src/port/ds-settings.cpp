@@ -618,7 +618,7 @@ std::string SettingsText(const Settings& s) {
 	  << "; Pruebas: CPU vieja de 4 nucleos / 8 hilos (CCD sin V-Cache, EcoQoS + 70 % del tiempo; KYTY_SIM_CPU_VIEJA_PCT)\n"
 	  << "sim_cpu_vieja=" << b(s.sim_cpu_vieja) << "\n"
 	  << "calidad_general=" << s.calidad << "\n"
-	  << "; Modo PS5: personalizado, rendimiento (PS5 Rendimiento: 3D 1440p de 4K, 60 FPS), calidad (PS5 Calidad: 3D nativo, 30 FPS)\n"
+	  << "; Modo PS5: personalizado, rendimiento (PS5 Rendimiento: 3D 1440p de 4K), calidad (PS5 Calidad: 3D nativo); sin tope de FPS\n"
 	  << "modo_ps5=" << Ps5ModeOf(s) << "\n"
 	  << "equipo_modesto=" << b(s.equipo_modesto) << "\n"
 	  << "sim_ram=" << s.sim_ram << "\n"
@@ -2357,7 +2357,7 @@ const Ps5Values* Ps5Find(const std::string& id) {
 }
 bool Ps5Matches(const Settings& s, const Ps5Values& p) {
 	const auto z = [](const std::string& v) { return v.empty() || v == "0"; };
-	return s.res == p.res && s.ibl == p.ibl && s.tess == p.tess && s.fps_cap == p.fps && s.texture_reduce == "0" &&
+	return s.res == p.res && s.ibl == p.ibl && s.tess == p.tess && s.texture_reduce == "0" &&
 	       s.quality == "standard" && s.shadows == "maximo" && s.shadows_far.empty() && s.draw_far.empty() && s.detail == "alto" &&
 	       s.reflections == "alto" && s.object_fade == "alto" && s.aa_sharp == "normal" && !s.af16 && s.texture_sharpness == "0" &&
 	       s.motion_blur && s.dof && s.vignette && s.bloom && s.eye_adapt && s.framegen == "sin-fg" && s.souls_mode == "ninguno" &&
@@ -2381,7 +2381,7 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 		s->res               = p->res;
 		s->ibl               = p->ibl;
 		s->tess              = p->tess;
-		s->fps_cap           = p->fps;
+		// (sin tope) el Modo PS5 no toca el tope de FPS: sin limite, el que tenga el jugador
 		s->texture_reduce    = "0";        // Máximo: the game's own textures
 		s->quality           = "standard"; // Máximo: the game's LOD (r_forceViewportHeightForPixelSizeCalc not written)
 		s->shadows           = "maximo";   // the game's 2 near cascades, spot / ambient / contact shadows on
@@ -2413,8 +2413,8 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 	for (const auto& [k, val]: b)
 		if (const auto it = a.find(k); it == a.end() || it->second != val) diff += " " + k + ": " + (it == a.end() ? "-" : it->second) + " -> " + val + ";";
 	std::printf("[aplicar-resumen] preset modo PS5 %s -> %s (%s); 3D a %s; valores antes -> despues:%s\n", was.c_str(), mode.c_str(), where,
-	            mode == "rendimiento" ? "salida / 1,5 (TAA del juego, como 2560x1440 de 3840x2160), 60 FPS"
-	            : mode == "calidad"   ? "la salida (TAA del juego, nativo), 30 FPS"
+	            mode == "rendimiento" ? "salida / 1,5 (TAA del juego, como 2560x1440 de 3840x2160), sin tope de FPS"
+	            : mode == "calidad"   ? "la salida (TAA del juego, nativo), sin tope de FPS"
 	                                  : "sin cambio",
 	            diff.empty() ? " ninguno" : diff.c_str());
 	std::fflush(stdout);
