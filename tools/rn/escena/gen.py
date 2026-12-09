@@ -29,6 +29,7 @@ pares = []
 _suma = {}
 for _log in LOGS:
     _ult = []
+    _ult6 = []
     for line in open(_log, errors='replace'):
         m = re.search(r'\[escena-pura\] (VS|PS) semanticas ([0-9a-f]{16}) entradas \d+:([0-9a-f ]*)\| salidas \d+:([0-9a-f ]*)', line)
         if m:
@@ -39,7 +40,11 @@ for _log in LOGS:
         m = re.search(r'\[escena-pura\] pares VS/PS de los CANDIDATOS.*?:\s+(.*) \| fuera', line)
         if m:
             _ult = [(a, b, int(bits, 16), int(n)) for a, b, bits, n in re.findall(r'([0-9a-f]{16})/([0-9a-f]{16})\(b([0-9a-f]+)\)=(\d+)', m.group(1))]
-    for a, b, bits, n in _ult:  # (la ultima linea de cada log es la acumulada de su partida)
+        # (lista 6: todas sus entradas, n = total; [e/p/a/t] = estatica/piel/animada/teselado; el DIBUJO decide por entrada)
+        m = re.search(r'\[escena-pura\] pares VS/PS de la LISTA 6.*?\]\):\s+(.*) \| fuera', line)
+        if m:
+            _ult6 = [(a, b, int(bits, 16), int(n)) for a, b, bits, n in re.findall(r'([0-9a-f]{16})/([0-9a-f]{16})\(b([0-9a-f]+)\)=(\d+)', m.group(1))]
+    for a, b, bits, n in _ult + _ult6:  # (la ultima linea de cada log es la acumulada de su partida)
         k = (a, b, bits)
         _suma[k] = _suma.get(k, 0) + n
 pares = sorted([(a, b, bits, n) for (a, b, bits), n in _suma.items()], key=lambda x: -x[3])

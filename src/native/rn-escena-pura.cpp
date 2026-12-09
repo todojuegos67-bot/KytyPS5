@@ -68,6 +68,7 @@ constexpr uint64_t M48       = 0xffffffffffffull;
 using OriginalLista = uint64_t(KYTY_SYSV_ABI*)(uint64_t, uint64_t, int64_t*, int32_t, int32_t);
 OriginalLista g_original = nullptr;
 int           g_modo     = 0;
+bool          g_l6       = false; // (KYTY_ESCENA_PURA_L6=1 con =2: la lista 6 (pase 3) por el MISMO camino que la 5; cuentas juntas)
 
 // (coste) Estructuras de CPU del juego (item/obj/mesh/mat...): copia protegida directa (rep movsb, sin ticket ni contador
 // compartido); solo si una pagina no se deja leer, la lectura completa. Los datos de las tablas (Describir) van por LeeG.
@@ -158,7 +159,7 @@ struct Prog {
 	// cada una): el enlace PS <- VS de AgcCreateInterpolantMapping (static-seeds.cpp InterpolantMapping)
 	uint32_t ne = 0, ns = 0, se[32] {}, ss[32] {};
 };
-constexpr uint32_t kProgs = 48;
+constexpr uint32_t kProgs = 96; // (12-09: 96, la lista 6 entera -animada y piel- vuelca tambien su codigo)
 Prog g_vs[kProgs], g_ps[kProgs];
 struct Par {
 	std::atomic<uint64_t> k {0}; // (vs ^ rotl(ps)) | 1
@@ -166,6 +167,29 @@ struct Par {
 };
 Par g_par[64];
 std::atomic<uint64_t> g_par_fuera {0}, g_prog_fuera {0};
+// (lista 6) pares de TODAS sus entradas, con su clase: la 6 es casi entera animada/piel, y gen.py necesita su codigo
+// aunque no sea candidata (el DIBUJO nativo de la 6 usa el mismo camino que la 5: Anotar decide entrada por entrada).
+enum Clase6 : uint32_t { C6Estatica = 0, C6Piel, C6Animada, C6Teselado, C6N };
+constexpr const char* kClase6 = "epat";
+struct Par6 {
+	std::atomic<uint64_t> k {0};
+	std::atomic<uint64_t> vs {0}, ps {0}, bits {0}, n[C6N] {};
+};
+Par6 g_par6[64];
+std::atomic<uint64_t> g_par6_fuera {0};
+void NotaPar6(uint64_t vs, uint64_t ps, uint32_t bits, uint32_t c) {
+	const uint64_t k = (vs ^ ((ps << 17u) | (ps >> 47u))) | 1u;
+	for (Par6& p: g_par6) {
+		uint64_t cur = p.k.load(std::memory_order_relaxed);
+		if (cur == 0 && p.k.compare_exchange_strong(cur, k)) p.vs.store(vs), p.ps.store(ps), p.bits.store(bits), cur = k;
+		if (cur == k) {
+			p.n[c].fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+	g_par6_fuera.fetch_add(1, std::memory_order_relaxed);
+}
+
 
 void Semanticas(Prog* p, uint64_t ranura) {
 	uint32_t cab[2] {};
@@ -285,6 +309,30 @@ void Informe() {
 		                                        static_cast<unsigned long long>(ps[i].n)));
 	std::printf("[escena-pura] pares VS/PS de los CANDIDATOS (acumulado, mas repetidos; b = bits de mat+0x3f4): %s | fuera de tabla %llu\n",
 	            at == 0 ? "ninguno" : s, static_cast<unsigned long long>(g_par_fuera.load()));
+	{ // (lista 6, todas sus entradas: n = e estatica / p piel / a animada / t teselado; mismo formato que la 5 + clases)
+		struct Q { uint64_t vs, ps, bits, n[C6N], t; };
+		Q        q6[64];
+		uint32_t n6 = 0;
+		for (const Par6& p: g_par6) {
+			if (p.k.load() == 0) continue;
+			Q& q = q6[n6++];
+			q    = {p.vs.load(), p.ps.load(), p.bits.load(), {}, 0};
+			for (uint32_t c = 0; c < C6N; ++c) q.n[c] = p.n[c].load(), q.t += q.n[c];
+		}
+		std::sort(q6, q6 + n6, [](const Q& x, const Q& y) { return x.t > y.t; });
+		char   s6[4096];
+		size_t a6 = 0;
+		for (uint32_t i = 0; i < n6 && i < 48 && a6 < sizeof(s6) - 128; ++i) {
+			a6 += static_cast<size_t>(std::snprintf(s6 + a6, sizeof(s6) - a6, " %016llx/%016llx(b%03llx)=%llu[", static_cast<unsigned long long>(q6[i].vs),
+			                                        static_cast<unsigned long long>(q6[i].ps), static_cast<unsigned long long>(q6[i].bits),
+			                                        static_cast<unsigned long long>(q6[i].t)));
+			for (uint32_t c = 0; c < C6N; ++c)
+				if (q6[i].n[c] != 0) a6 += static_cast<size_t>(std::snprintf(s6 + a6, sizeof(s6) - a6, "%c%llu", kClase6[c], static_cast<unsigned long long>(q6[i].n[c])));
+			a6 += static_cast<size_t>(std::snprintf(s6 + a6, sizeof(s6) - a6, "]"));
+		}
+		std::printf("[escena-pura] pares VS/PS de la LISTA 6 (acumulado, todas las entradas; [e estatica p piel a animada t teselado]): %s | fuera de tabla %llu\n",
+		            n6 == 0 ? "ninguno" : s6, static_cast<unsigned long long>(g_par6_fuera.load()));
+	}
 	for (int e = 0; e < 2; ++e) {
 		Prog* t = e == 0 ? g_vs : g_ps;
 		for (uint32_t q = 0; q < kProgs; ++q) {
@@ -310,7 +358,7 @@ void Informe() {
 }
 
 // Una entrada de 0x20 B: candidata o motivo. Solo lecturas de la RAM del juego.
-void Clasificar(Cuenta& k, uint64_t e, int32_t pase) {
+void Clasificar(Cuenta& k, uint64_t e, int32_t pase, bool l6) {
 	const auto mal = [&](Motivo m) { k.motivo[m].fetch_add(1, std::memory_order_relaxed); };
 	uint64_t   item = 0, it[6] {};
 	int32_t    sub_i = 0;
@@ -319,27 +367,36 @@ void Clasificar(Cuenta& k, uint64_t e, int32_t pase) {
 	const uint64_t obj = it[0], mesh = it[2];
 	uint64_t       mat = 0, mflags = 0, subs = 0;
 	if (!Lee(mat, obj + 0x20) || !Lee(mflags, mesh + 0x198) || !Lee(subs, mesh + 0x130)) return mal(MOtro);
-	if ((mflags & 0x10u) != 0) return mal(MPiel);  // (0xabc100 -> 0x9a15a0)
-	if ((flags & 8u) != 0) return mal(MTeselado);  // (0xaba900 -> 0xa2a150)
+	Motivo   no  = MotivosN; // (MotivosN = candidata)
+	uint32_t c6  = C6Estatica;
 	uint64_t anim = 0;
-	if (sub_i < 0 || !Lee(anim, subs + static_cast<uint64_t>(sub_i) * 0x48 + 0x38)) return mal(MOtro);
-	if (anim != 0) {
+	if ((mflags & 0x10u) != 0) no = MPiel, c6 = C6Piel;            // (0xabc100 -> 0x9a15a0)
+	else if ((flags & 8u) != 0) no = MTeselado, c6 = C6Teselado;   // (0xaba900 -> 0xa2a150)
+	else if (sub_i < 0 || !Lee(anim, subs + static_cast<uint64_t>(sub_i) * 0x48 + 0x38)) return mal(MOtro);
+	else if (anim != 0) {
 		uint32_t st[2] {};
 		if (!LeeN(st, anim + 0x1c, 8)) return mal(MOtro);
-		if ((st[0] | st[1]) != 0) return mal(MAnimada); // (vertices por fotograma: 0x9f80a0)
+		if ((st[0] | st[1]) != 0) no = MAnimada, c6 = C6Animada; // (vertices por fotograma: 0x9f80a0)
 	}
+	if (no != MotivosN && !l6) return mal(no);
+	const uint64_t prog = mat + 0x78 + static_cast<uint64_t>(static_cast<uint32_t>(pase)) * 0x38;
+	uint64_t       vs = 0, ps = 0, vh = 0, ph = 0, vc = 0, pc = 0;
+	uint32_t       vdw = 0, pdw = 0, bits = 0;
+	const bool     prog_ok =
+	    Lee(vs, prog) && Lee(ps, prog + 0x20) && Programa(vs, vh, vdw, vc) && Programa(ps, ph, pdw, pc) && Lee(bits, mat + 0x3f4);
+	if (l6 && prog_ok) { // (codigo y par de toda entrada de la lista 6, candidata o no)
+		NotaProg(g_vs, vh, vdw, vc, vs);
+		NotaProg(g_ps, ph, pdw, pc, ps);
+		NotaPar6(vh, ph, bits & 0x3ffu, c6);
+	}
+	if (no != MotivosN) return mal(no);
 	uint8_t est6c = 0;
 	int32_t est68 = 0;
 	if (!Lee(est6c, obj + 0x6c) || !Lee(est68, obj + 0x68)) return mal(MOtro);
 	if (est6c != 0x0b && est68 == 0) return mal(MCarga);
-	const uint64_t prog = mat + 0x78 + static_cast<uint64_t>(static_cast<uint32_t>(pase)) * 0x38;
-	uint64_t       vs = 0, ps = 0, vh = 0, ph = 0, vc = 0, pc = 0;
-	uint32_t       vdw = 0, pdw = 0, bits = 0;
-	if (!Lee(vs, prog) || !Lee(ps, prog + 0x20) || !Programa(vs, vh, vdw, vc) || !Programa(ps, ph, pdw, pc) || !Lee(bits, mat + 0x3f4))
-		return mal(MPrograma);
+	if (!prog_ok) return mal(MPrograma);
 	k.candidatas.fetch_add(1, std::memory_order_relaxed);
-	NotaProg(g_vs, vh, vdw, vc, vs);
-	NotaProg(g_ps, ph, pdw, pc, ps);
+	if (!l6) NotaProg(g_vs, vh, vdw, vc, vs), NotaProg(g_ps, ph, pdw, pc, ps);
 	NotaPar(vh, ph, bits & 0x3ffu);
 }
 
@@ -1697,7 +1754,7 @@ KYTY_SYSV_ABI uint64_t GanchoLista(uint64_t renderer, uint64_t cont, int64_t* rc
 	const int32_t pase = static_cast<int32_t>(rc[0x27]);
 	if ((lista == 6 && pase != 3) || (lista == 5 && pase != 2)) return g_original(renderer, cont, rc, lista, cascada);
 	if (g_modo == 2) { // (DIBUJO NATIVO: la lista 5; la 6 -animada casi entera- la emite el juego sin mirar)
-		if (lista == 5) return Dibujar(renderer, cont, rc, lista, cascada);
+		if (lista == 5 || g_l6) return Dibujar(renderer, cont, rc, lista, cascada);
 		return g_original(renderer, cont, rc, lista, cascada);
 	}
 	const uint64_t t0 = AhoraNs();
@@ -1707,7 +1764,7 @@ KYTY_SYSV_ABI uint64_t GanchoLista(uint64_t renderer, uint64_t cont, int64_t* rc
 	if (Lee(be, cont + 0x178 + static_cast<uint64_t>(lista) * 0x28) && be[1] > be[0] && (be[1] - be[0]) % 0x20 == 0 &&
 	    be[1] - be[0] <= (1ull << 22u)) {
 		k.entradas.fetch_add((be[1] - be[0]) / 0x20, std::memory_order_relaxed);
-		for (uint64_t p = be[0]; p < be[1]; p += 0x20) Clasificar(k, p, pase);
+		for (uint64_t p = be[0]; p < be[1]; p += 0x20) Clasificar(k, p, pase, lista == 6);
 	}
 	if (lista == 6 && (np == 1 || np % 600 == 0)) LeerDestinos(rc);
 	k.ns.fetch_add(AhoraNs() - t0, std::memory_order_relaxed);
@@ -1765,10 +1822,12 @@ void Instalar() {
 		std::fflush(stdout);
 		return;
 	}
+	if (const char* l6 = std::getenv("KYTY_ESCENA_PURA_L6"); g_modo == 2 && l6 != nullptr && l6[0] == '1') g_l6 = true;
 	if (const char* vv = std::getenv("KYTY_ESCENA_PURA_VERIFICAR"); g_modo == 2 && vv != nullptr && std::atoi(vv) > 0)
 		g_verif_on = true, g_verif_n = static_cast<uint32_t>(std::atoi(vv));
-	std::printf("[escena-pura] gancho PUESTO en FUN_00ab57d0 (G-buffer listas 6/5, pases 3/2): %s%s\n",
+	std::printf("[escena-pura] gancho PUESTO en FUN_00ab57d0 (G-buffer listas 6/5, pases 3/2): %s%s%s\n",
 	            g_modo == 2 ? "DIBUJO NATIVO de la lista 5 (pares traducidos en Vulkan propio; lo demas lo traduce el emulador)" : "LECTURA",
+	            g_l6 ? " + LISTA 6 (pase 3) por el mismo camino (entrada por entrada: piel/animada al juego hasta tener su skinning)" : "",
 	            g_verif_on ? "; VERIFICAR (desarrollo): 1 de cada N pases lo dibuja tambien el emulador y se comparan 64 pixeles por destino" : "");
 	std::fflush(stdout);
 }
