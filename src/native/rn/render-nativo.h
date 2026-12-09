@@ -737,7 +737,7 @@ inline std::atomic<uint64_t> g_copias {0};
 		pg[i] = -1;
 		if (r == 0 && RnVs2::On()) {
 			const int p = RnVs2::ProgDe(h, dw);
-			if (p >= 0) r = 4, pg[i] = static_cast<int8_t>(p);
+			if (p >= 0 && RnVs2::EnHibrido(p)) r = 4, pg[i] = static_cast<int8_t>(p); // (12-09k: los nuevos solo en sombras-puras)
 		}
 		seen[i] = addr, res[i] = static_cast<int8_t>(r), hs[i] = h, ds[i] = dw;
 	}

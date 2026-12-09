@@ -10,7 +10,7 @@ O=${TMPDIR:-/tmp}/vs2-prueba
 mkdir -p "$O"
 python3 -I -B "$D/gen.py" "$R" "$D"
 clang++ -std=c++20 -O1 -ffp-contract=off -I"$R/src" -I"$R/src/graphics/host_gpu/shaders" "$D/prueba.cpp" -o "$O/prueba"
-for h in 62823ff67d74aee2 7e272ed27b8eb7f0 fd43f5833e2ec699; do
+for h in 62823ff67d74aee2 7e272ed27b8eb7f0 fd43f5833e2ec699 4e6c93aca34d7bbf; do
 	python3 -I -B "$D/casos.py" $h ${CASOS:-60} "$O"
 	"$O/prueba" "$O/casos-${h:0:8}.txt" ${h:0:8}
 done

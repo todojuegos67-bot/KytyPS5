@@ -1000,6 +1000,11 @@ set(gpu_blit_shader_sources
 	"${gpu_tiler_shader_dir}/gpu_rn_vs2_62823ff6.vert"
 	"${gpu_tiler_shader_dir}/gpu_rn_vs2_7e272ed2.vert"
 	"${gpu_tiler_shader_dir}/gpu_rn_vs2_fd43f583.vert"
+	# (12-09k) sombras-puras: los VS2 con un SSBO por flujo (VkBuffer de MallasPuras)
+	"${gpu_tiler_shader_dir}/gpu_rn_vs2p_fd43f583.vert"
+	"${gpu_tiler_shader_dir}/gpu_rn_vs2p_4e6c93ac.vert"
+	"${gpu_tiler_shader_dir}/gpu_rn_vs2p_01e5b430.vert"
+	"${gpu_tiler_shader_dir}/gpu_rn_vs2p_51962496.vert"
 	# (escena-pura =2) los VS/PS del G-buffer traducidos (tools/rn/escena/gen.py); incluyen escena_*.glsl
 	"${gpu_tiler_shader_dir}/gpu_escena_ps_2d6edca1.frag"
 	"${gpu_tiler_shader_dir}/gpu_escena_ps_3ab9aab6.frag"

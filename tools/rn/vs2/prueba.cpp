@@ -161,6 +161,12 @@ SHIM
 VS2_OUT
 #include "rn_vs2_fd43f583.glsl"
 } // namespace Pfd43f583
+namespace P4e6c93ac { // (12-09k)
+SHIM
+#include "rn_vs2_comun.glsl"
+VS2_OUT
+#include "rn_vs2_4e6c93ac.glsl"
+} // namespace P4e6c93ac
 
 int main(int argc, char** argv) {
 	if (argc < 3) return 2;
@@ -171,7 +177,7 @@ int main(int argc, char** argv) {
 		std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(RnVs2::kProgs[i].fnv));
 		if (h8 == std::string(b).substr(0, 8)) pi = static_cast<int>(i);
 	}
-	void (*vs)(uint) = h8 == "62823ff6" ? P62823ff6::vs2_main : h8 == "7e272ed2" ? P7e272ed2::vs2_main : Pfd43f583::vs2_main;
+	void (*vs)(uint) = h8 == "62823ff6" ? P62823ff6::vs2_main : h8 == "7e272ed2" ? P7e272ed2::vs2_main : h8 == "4e6c93ac" ? P4e6c93ac::vs2_main : Pfd43f583::vs2_main;
 	std::ifstream f(argv[1]);
 	std::string   line;
 	uint64_t      lista = 0, cam_src = 0;

@@ -83,6 +83,13 @@ static_assert(sizeof(kProgs) / sizeof(kProgs[0]) == ProgsN, "tabla");
 	return -1;
 }
 
+// (12-09k) Los que usa el hibrido (rn-sombras / dsSombrasNativas: solo tiene pipeline de estos tres); los demas de la tabla
+// son solo de sombras-puras (gpu_rn_vs2p_*.vert).
+[[nodiscard]] inline bool EnHibrido(int pi) {
+	if (pi < 0 || static_cast<uint32_t>(pi) >= ProgsN) return false;
+	const uint64_t f = kProgs[pi].fnv;
+	return f == 0x62823ff67d74aee2ull || f == 0x7e272ed27b8eb7f0ull || f == 0xfd43f5833e2ec699ull;
+}
 enum Motivo : uint32_t {
 	MOk,
 	MPuntero,   // un puntero ilegible o nulo

@@ -94,6 +94,14 @@ uint f32tof16rtz(float f) {
 	return (e == 255u ? special : f2) & 0xffffu;
 }
 
+// (12-09k) v_cvt_u32_f32 como Convert.cpp ConvertF32ToU32Saturated: NaN o <= 0 -> 0; >= 2^32 -> 0xffffffff; trunc
+uint cvt_u32_f32_e(float x) {
+	bool  hi = x >= 4294967296.0;
+	float sl = (nan_b(floatBitsToUint(x)) || x <= 0.0) ? 0.0 : trunc(x);
+	float sf = hi ? 4294967040.0 : sl;
+	return hi ? 0xffffffffu : uint(sf);
+}
+
 uint pkrtz(float a, float b) { return f32tof16rtz(a) | (f32tof16rtz(b) << 16u); }
 
 bool class_e(float x, uint mask) {
@@ -265,6 +273,9 @@ bool en_v(uint stride, uint nrec, uint idx, uint rel) { // rel: byte de la palab
 }
 
 uvec4 bfmt(int rec, uint idx, uint off) {
+#ifdef VS2_FLUJOS
+	vs2_flujo = rec; // (12-09k, sombras-puras: meshw lee el SSBO de este flujo)
+#endif
 	uint mo = ubo(rec), stride = ubo(rec + 1), nrec = ubo(rec + 2), w3 = ubo(rec + 3);
 	uint f  = (w3 >> 12u) & 0x7fu;
 	uint t  = fmt_tipo(f);
@@ -290,6 +301,9 @@ uvec4 bfmt(int rec, uint idx, uint off) {
 }
 
 uint bdw(int rec, uint idx, uint off) {
+#ifdef VS2_FLUJOS
+	vs2_flujo = rec;
+#endif
 	uint mo = ubo(rec), stride = ubo(rec + 1), nrec = ubo(rec + 2);
 	return en_v(stride, nrec, idx, off) ? meshw((mo + idx * stride + off) >> 2u) : 0u;
 }

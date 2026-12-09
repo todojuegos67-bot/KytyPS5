@@ -42,9 +42,15 @@ class Tr:
         s.skip = {}   # execz: i -> destino (no-op)
         s.ifs = {}    # scc0 en i: (then_ini, then_fin(excl, el s_branch), else_ini, else_fin)
         s.branch_of_if = set()
+        s.neg = set()
         for i, x in enumerate(I):
             if x.op == 's_cbranch_execz':
                 s.skip[i] = branch_target(I, i)
+            elif x.op == 's_cbranch_scc1':
+                # (12-09k) if uniforme sin else: el bloque [i+1, destino) se ejecuta con scc == 0
+                t = branch_target(I, i)
+                s.ifs[i] = (i + 1, t, t, t)
+                s.neg.add(i)
             elif x.op == 's_cbranch_scc0':
                 t = branch_target(I, i)
                 assert I[t - 1].op == 's_branch', 'scc0 sin s_branch antes del destino'
@@ -56,7 +62,7 @@ class Tr:
         for i, x in enumerate(I):
             if x.op == 's_branch':
                 assert any(i == v[1] for v in s.ifs.values()), 's_branch suelto %r' % x
-            if x.op.startswith('s_cbranch') and x.op not in ('s_cbranch_execz', 's_cbranch_scc0'):
+            if x.op.startswith('s_cbranch') and x.op not in ('s_cbranch_execz', 's_cbranch_scc0', 's_cbranch_scc1'):
                 raise Exception('rama no soportada %r' % x)
         # brazo de cada instruccion (para dominancia): lista de (if, 'then'/'else')
         s.arm = [()] * len(I)
@@ -76,7 +82,7 @@ class Tr:
             for k in range(i + 1, t):
                 x = I[k]
                 if x.op.startswith('s_') and not (x.op.startswith('s_load') or x.op in ('s_waitcnt', 's_mov_b32', 's_bitcmp1_b32',
-                                                                                     's_cbranch_scc0', 's_branch', 's_cbranch_execz')):
+                                                                                     's_cbranch_scc0', 's_cbranch_scc1', 's_branch', 's_cbranch_execz', 's_cmp_lg_u32', 's_cmp_eq_u32')):
                     raise Exception('region execz %d->%d con SALU %r' % (i + 1, t + 1, x))
                 if x.op == 's_mov_b32':
                     # dato escalar redefinido en la region: tiene que estar muerto o recargado despues (se comprueba en usos)
@@ -114,7 +120,7 @@ class Tr:
                 s.ld[i] = dict(dst=d[1], n=d[2], ptr=pid, off=off, uses={})
                 for k in range(d[2]):
                     cur[d[1] + k] = ('ld', i, k)
-            elif x.op == 's_mov_b32':
+            elif x.op == 's_mov_b32' or (x.op in ('s_and_b32', 's_or_b32') and i >= s.start):
                 d = reg(x.ops[0])
                 cur[d[1]] = ('mov', i, 0)
             else:
@@ -164,7 +170,11 @@ class Tr:
         """(tipo, reg) de los SGPR que la instruccion LEE como datos / descriptores"""
         out = []
         op = x.op
-        if op.startswith('s_load') or op in ('s_waitcnt', 's_endpgm', 's_branch', 's_cbranch_execz', 's_cbranch_scc0', 's_nop',
+        if op in ('s_cmp_lg_u32', 's_cmp_eq_u32'):
+            for q in x.ops[:2]:
+                if q.startswith('s'): out.append(('data', reg(q)))
+            return out
+        if op.startswith('s_load') or op in ('s_waitcnt', 's_endpgm', 's_branch', 's_cbranch_execz', 's_cbranch_scc0', 's_cbranch_scc1', 's_nop',
                                              's_inst_prefetch', 's_sendmsg'):
             return out
         if op.startswith('buffer_load'):
@@ -176,6 +186,10 @@ class Tr:
             return out
         if op == 's_bitcmp1_b32':
             out.append(('data', reg(x.ops[0])))
+            return out
+        if op in ('s_and_b32', 's_or_b32'):
+            for q in x.ops[1:3]:
+                if q.startswith('s'): out.append(('data', reg(q)))
             return out
         if op in ('s_mov_b64', 's_and_saveexec_b64', 's_andn2_b64', 's_mov_b32'):
             return out  # (mascaras / literales)
@@ -350,7 +364,12 @@ class Tr:
         w('\tv5 = vid;')
         w('\tv8 = 0u;')
         w('\ts10 = ubo(%d);' % s.ubo_s10)
-        w('\tuint p0 = 0u;')
+        s.multi = any(x.op == 'exp' and (x.ops[0].startswith('param1') or (x.ops[0].startswith('param0') and x.ops[1:4] != ['off', 'off', 'off']))
+                      for x in I)
+        if s.multi:
+            w('\tuvec4 p0v = uvec4(0u), p1v = uvec4(0u);')
+        else:
+            w('\tuint p0 = 0u;')
         w('\tvec4 pos = vec4(0.0, 0.0, 0.0, 1.0);')
         ind = 1
         ends = {}
@@ -368,13 +387,13 @@ class Tr:
                     w('\t' * ind + '}')
             x = I[i]
             for line in s.ins_glsl(i, x):
-                if line == '{IF}':
-                    w('\t' * ind + 'if (scc) {')
+                if line in ('{IF}', '{IFN}'):
+                    w('\t' * ind + ('if (scc) {' if line == '{IF}' else 'if (!scc) {'))
                     ind += 1
                     continue
                 w('\t' * ind + line)
         assert ind == 1
-        w('\tvs2_out(pos, p0);')
+        w('\tvs2_out4(pos, p0v, p1v);' if s.multi else '\tvs2_out(pos, p0);')
         w('}')
         return '\n'.join(L) + '\n'
 
@@ -406,6 +425,11 @@ class Tr:
             return []
         if op == 's_cbranch_scc0':
             return [cm, '{IF}']
+        if op == 's_cbranch_scc1':
+            return [cm, '{IFN}']
+        if op in ('s_cmp_lg_u32', 's_cmp_eq_u32'):
+            a, b = s.usrc(x.ops[0]), s.usrc(x.ops[1])
+            return ['scc = (%s %s %s); %s' % (a, '!=' if op == 's_cmp_lg_u32' else '==', b, cm)]
         if op.startswith('s_load'):
             L = s.ld[i]
             lines = []
@@ -423,6 +447,10 @@ class Tr:
             d = reg(o[0]); c = const_bits(o[1])
             assert c is not None
             return ['%s = 0x%08xu; %s' % (s.sname(d[1]), c, cm)]
+        if op in ('s_and_b32', 's_or_b32'):
+            d = reg(o[0])
+            a, b = s.usrc(o[1]), s.usrc(o[2])
+            return ['%s = %s %s %s; scc = %s != 0u; %s' % (s.sname(d[1]), a, '&' if op == 's_and_b32' else '|', b, s.sname(d[1]), cm)]
         if op == 's_mov_b64':
             d, a = reg(o[0]), reg(o[1])
             dn = 'ex' if d[1] == 126 else 'm%d' % d[1]
@@ -443,9 +471,12 @@ class Tr:
             o = [tgt, first] + o[1:]
             if tgt == 'pos0':
                 return ['pos = vec4(%s, %s, %s, %s); %s' % tuple([s.fsrc(q) for q in o[1:5]] + [cm])]
-            if tgt == 'param0':
-                assert o[2:] == ['off', 'off', 'off']
+            if tgt == 'param0' and o[2:] == ['off', 'off', 'off'] and not s.multi:
                 return ['p0 = %s; %s' % (s.usrc(o[1]), cm)]
+            if tgt in ('param0', 'param1'):
+                # (12-09k) export de 4 componentes (01e5b430 / 51962496: pk de rel y UV, instancia): p0v / p1v
+                cs = ['0u' if q == 'off' else s.usrc(q) for q in o[1:5]]
+                return ['p%sv = uvec4(%s); %s' % (tgt[-1], ', '.join(cs), cm)]
             raise Exception('exp %r' % x)
         if op.startswith('buffer_load'):
             b = s.bl[i]
@@ -574,6 +605,11 @@ class Tr:
         elif re.match(r'v_cvt_f32_ubyte(\d)', op):
             k = int(re.match(r'v_cvt_f32_ubyte(\d)', op).group(1))
             e = 'float((%s >> %du) & 0xffu)' % (s.usrc(o[1]), 8 * k)
+        elif op.startswith('v_cvt_u32_f32'):
+            # (12-09k) Convert.cpp V_CVT_U32_F32: NaN o <= 0 -> 0, >= 2^32 -> 0xffffffff, si no trunc
+            return ['if (ex) v%d = cvt_u32_f32_e(%s); %s' % (D, F(o[1]), cm)]
+        elif op.startswith('v_lshl_or_b32'):
+            return ['if (ex) v%d = (%s << (%s & 31u)) | %s; %s' % (D, s.usrc(o[1]), s.usrc(o[2]), s.usrc(o[3]), cm)]
         elif op.startswith('v_cvt_pkrtz_f16_f32'):
             return ['if (ex) v%d = pkrtz(%s, %s); %s' % (D, F(o[1]), F(o[2]), cm)]
         elif op.startswith('v_mov_b32'):

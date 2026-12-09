@@ -125,7 +125,7 @@ def build(h, R, variante):
                 put32(d, o + 28, R.randrange(1 << 32))
                 for k in range(3): put32(d, o + 32 + 4 * k, hbits(R.uniform(0.5, 1.5)) | (R.randrange(1 << 16) << 16))
                 for k in range(11, stride // 4): put32(d, o + 4 * k, fbits(R.uniform(-1, 1)))
-                if h.startswith('fd43') or h.startswith('7e27'):  # filas = matriz 3x4 float
+                if h.startswith(('fd43', '4e6c', '7e27')):  # filas = matriz 3x4 float
                     for k in range(12): put32(d, o + 4 * k, fbits(R.uniform(-1, 1) if k % 4 != 3 else R.uniform(-2, 2)))
             w = vsharp(a, stride, nrec, 74)
         else:
@@ -139,11 +139,11 @@ def build(h, R, variante):
                 w = vsharp(a, stride, nrec, 20)
             else:
                 fmt, stride = fmts.get(off, (56, 4))
-                if off == 0 and h.startswith('fd43'): fmt, stride = 20, 4  # (indices del triangulo: 32 UInt)
+                if off == 0 and h.startswith(('fd43', '4e6c')): fmt, stride = 20, 4  # (indices del triangulo: 32 UInt)
                 nrec = n_vtx
                 a, d = A.alloc(stride * nrec + 16)
                 fill_stream(R, d, fmt, nrec, stride, off)
-                if off == 0 and h.startswith('fd43'):
+                if off == 0 and h.startswith(('fd43', '4e6c')):
                     for i in range(nrec): put32(d, i * 4, R.randrange(0, n_vtx))
                 sel = (4, 5, 6, 7) if R.random() < 0.7 else (4, 5, 6, 1)
                 w = vsharp(a, stride, nrec, fmt, sel)
@@ -163,7 +163,7 @@ def build(h, R, variante):
             if b[0] == ca: b[1][0:0x720] = CS
     vids = [R.randrange(0, n_vtx) for _ in range(64)]
     for l in (5, 37): vids[l] = n_vtx + R.randrange(0, 8)  # (dos fuera del V#)
-    if h.startswith('fd43'):
+    if h.startswith(('fd43', '4e6c')):
         for l in range(0, 64, 3): vids[l] = 0x80000000 | R.randrange(0, 70)  # (camino de indice negativo)
     return A, lista, cam_src, s10, vids, mem_gpu, tex_ids
 

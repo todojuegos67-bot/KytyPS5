@@ -435,5 +435,396 @@
   "ubo_s10": 40,
   "dw": 234,
   "lay": null
+ },
+ {
+  "name": "4e6c93aca34d7bbf",
+  "ptrs": [
+   [
+    0,
+    8
+   ],
+   [
+    0,
+    0
+   ],
+   [
+    0,
+    16
+   ],
+   [
+    0,
+    24
+   ]
+  ],
+  "cam_ptr": 1,
+  "data": [
+   [
+    4,
+    64,
+    0
+   ],
+   [
+    4,
+    68,
+    1
+   ],
+   [
+    4,
+    48,
+    2
+   ],
+   [
+    4,
+    52,
+    3
+   ]
+  ],
+  "vs": [
+   {
+    "ptr": 1,
+    "off": 3152,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 16,
+    "rowbytes": 0,
+    "maxb": 12,
+    "fmt": false
+   },
+   {
+    "ptr": 2,
+    "off": 0,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 20,
+    "rowbytes": 0,
+    "maxb": 0,
+    "fmt": true
+   },
+   {
+    "ptr": 3,
+    "off": 16,
+    "kind": "row",
+    "mode": "w0",
+    "ubo": 4,
+    "rowbytes": 48,
+    "maxb": 0,
+    "fmt": false
+   },
+   {
+    "ptr": 2,
+    "off": 16,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 24,
+    "rowbytes": 0,
+    "maxb": 0,
+    "fmt": true
+   },
+   {
+    "ptr": 2,
+    "off": 128,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 28,
+    "rowbytes": 0,
+    "maxb": 0,
+    "fmt": true
+   }
+  ],
+  "tex": [],
+  "ubo_dw": 36,
+  "ubo_s10": 32,
+  "dw": 231,
+  "lay": null
+ },
+ {
+  "name": "01e5b430ffd4ec1d",
+  "ptrs": [
+   [
+    0,
+    0
+   ],
+   [
+    0,
+    16
+   ],
+   [
+    0,
+    8
+   ],
+   [
+    0,
+    40
+   ],
+   [
+    0,
+    24
+   ]
+  ],
+  "cam_ptr": 3,
+  "data": [
+   [
+    5,
+    80,
+    0
+   ],
+   [
+    5,
+    84,
+    1
+   ],
+   [
+    5,
+    56,
+    2
+   ],
+   [
+    5,
+    88,
+    3
+   ],
+   [
+    5,
+    48,
+    4
+   ],
+   [
+    5,
+    52,
+    5
+   ],
+   [
+    5,
+    36,
+    6
+   ]
+  ],
+  "vs": [
+   {
+    "ptr": 1,
+    "off": 32,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 32,
+    "rowbytes": 0,
+    "maxb": 0,
+    "fmt": true
+   },
+   {
+    "ptr": 1,
+    "off": 128,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 36,
+    "rowbytes": 0,
+    "maxb": 0,
+    "fmt": true
+   },
+   {
+    "ptr": 2,
+    "off": 16,
+    "kind": "row",
+    "mode": "w0",
+    "ubo": 7,
+    "rowbytes": 96,
+    "maxb": 0,
+    "fmt": false
+   },
+   {
+    "ptr": 1,
+    "off": 16,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 40,
+    "rowbytes": 0,
+    "maxb": 0,
+    "fmt": true
+   },
+   {
+    "ptr": 1,
+    "off": 64,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 44,
+    "rowbytes": 0,
+    "maxb": 0,
+    "fmt": true
+   },
+   {
+    "ptr": 1,
+    "off": 80,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 48,
+    "rowbytes": 0,
+    "maxb": 0,
+    "fmt": true
+   }
+  ],
+  "tex": [
+   [
+    3,
+    3072,
+    4,
+    192,
+    3
+   ],
+   [
+    3,
+    3040,
+    4,
+    192,
+    3
+   ]
+  ],
+  "ubo_dw": 56,
+  "ubo_s10": 52,
+  "dw": 613,
+  "lay": "m"
+ },
+ {
+  "name": "51962496351ceb3e",
+  "ptrs": [
+   [
+    0,
+    0
+   ],
+   [
+    0,
+    16
+   ],
+   [
+    0,
+    8
+   ],
+   [
+    0,
+    40
+   ],
+   [
+    0,
+    24
+   ]
+  ],
+  "cam_ptr": 3,
+  "data": [
+   [
+    5,
+    80,
+    0
+   ],
+   [
+    5,
+    84,
+    1
+   ],
+   [
+    5,
+    56,
+    2
+   ],
+   [
+    5,
+    88,
+    3
+   ],
+   [
+    5,
+    48,
+    4
+   ],
+   [
+    5,
+    52,
+    5
+   ],
+   [
+    5,
+    36,
+    6
+   ]
+  ],
+  "vs": [
+   {
+    "ptr": 1,
+    "off": 32,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 32,
+    "rowbytes": 0,
+    "maxb": 0,
+    "fmt": true
+   },
+   {
+    "ptr": 1,
+    "off": 128,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 36,
+    "rowbytes": 0,
+    "maxb": 0,
+    "fmt": true
+   },
+   {
+    "ptr": 2,
+    "off": 16,
+    "kind": "row",
+    "mode": "w0",
+    "ubo": 7,
+    "rowbytes": 96,
+    "maxb": 0,
+    "fmt": false
+   },
+   {
+    "ptr": 1,
+    "off": 16,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 40,
+    "rowbytes": 0,
+    "maxb": 0,
+    "fmt": true
+   },
+   {
+    "ptr": 1,
+    "off": 64,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 44,
+    "rowbytes": 0,
+    "maxb": 0,
+    "fmt": true
+   },
+   {
+    "ptr": 1,
+    "off": 80,
+    "kind": "stream",
+    "mode": null,
+    "ubo": 48,
+    "rowbytes": 0,
+    "maxb": 0,
+    "fmt": true
+   }
+  ],
+  "tex": [
+   [
+    3,
+    3072,
+    4,
+    192,
+    3
+   ],
+   [
+    3,
+    3040,
+    4,
+    192,
+    3
+   ]
+  ],
+  "ubo_dw": 56,
+  "ubo_s10": 52,
+  "dw": 610,
+  "lay": "m"
  }
 ]

@@ -55,6 +55,7 @@
 #include "native/rn/rn-envio.h"
 #include "native/rn/rn-sombras-puras.h"
 #include "native/rn/rn-sombras-tex.h"
+#include "native/rn/rn-vs2.h"
 
 #if __has_include("gpu_blit_shaders/gpu_rn_sombras_spv.h")
 #include "gpu_blit_shaders/gpu_rn_sombras_spv.h"
@@ -66,6 +67,15 @@
 #include "gpu_blit_shaders/gpu_rn_sombras_ps_spv.h"
 #include "gpu_blit_shaders/gpu_rn_sombras_uv_spv.h"
 #define SOMBRAS_PURAS_TEX_SPV 1
+#endif
+// (12-09k) VS2 de sombras-puras (tools/rn/vs2/gen.py: gpu_rn_vs2p_*.vert, un SSBO por flujo)
+#if __has_include("gpu_blit_shaders/gpu_rn_vs2p_fd43f583_spv.h") && __has_include("gpu_blit_shaders/gpu_rn_vs2p_4e6c93ac_spv.h") && \
+    __has_include("gpu_blit_shaders/gpu_rn_vs2p_01e5b430_spv.h") && __has_include("gpu_blit_shaders/gpu_rn_vs2p_51962496_spv.h")
+#include "gpu_blit_shaders/gpu_rn_vs2p_01e5b430_spv.h"
+#include "gpu_blit_shaders/gpu_rn_vs2p_4e6c93ac_spv.h"
+#include "gpu_blit_shaders/gpu_rn_vs2p_51962496_spv.h"
+#include "gpu_blit_shaders/gpu_rn_vs2p_fd43f583_spv.h"
+#define SOMBRAS_PURAS_VS2_SPV 1
 #endif
 
 #include <algorithm>
@@ -183,8 +193,18 @@ enum Clase : int8_t { CNo = 0, CMatriz = 1, CCuat = 2, CPsNulo = 3, CPsFObj28 = 
 // 801ac7ec = (instancia, UV) (TL, TLA), 6eae0a36 / bdce6da3 = UV (TS). Otro par: al juego (motivo PS, "par VS/PS").
 // No van (su VS no es ninguno de estos: attr0.z/.w + attr1): bb2e200a / 3ceb3e22 / 5595b3bc (153-154), bf67d4b0 / bb5cc62f
 // (156), 70b66f5b / a749e7ae / 572e972a (168), 8b353840 (136): esperan las variantes de VS (lineas "VS codigo").
-enum LayVs : uint8_t { LNada = 0, LRelUv = 1, LIdxUv = 2, LUv = 3 };
-enum TipoTex : uint8_t { TA, TAm, TS, TSg, TL, TLA };
+// (12-09k) TAi = 8b353840aabdbc0b (136, llvm-mc gfx1013 del "PS codigo" del log 20261209-130829-348): fundido por INSTANCIA +
+// recorte. inst = attr1.x (flat); buffer_load_dword [2]+0x10 V#, +152 ; v_cmpx_ne_u32 0 (a 0: sin fundido, solo recorte).
+// Fundido: rel = attr0.y lo/hi, attr0.z lo (+ camara 0x2d0/0x2d4/0x2d8); lo/hi = +128/+132, centro +136/+140/+144 de la
+// fila (dwordx4 +128 y dword +144); uvf = [3]+0x28 * uv + camara[0x300] * [3]+0x2c (v_mul_f32_sdwa ; v_mad / v_mac) con
+// uv = (attr0.z hi, attr0.w lo); ruido image_sample(T# [1]+0xa00, S# [5]+0xb0).x ; v_cmp_gt ruido, t -> descarta. Recorte:
+// a = image_sample(T# [3]+0x140, S# [5]+0x170, uv).x ; v_cmp_ge [3]+0x34, a -> descarta. = TA con los datos del fundido
+// en la fila de la instancia (como 8db9a746): gpu_rn_sombras_ps.frag bits 1 y 4, sin cambios.
+// LIRelUv: param0 = (instancia, pk(rel x, rel y), pk(rel z, u), pk(v, u2.x)) (+ param1 = pk(u2.y, 0)) de 4898d9a2e7a51604
+// (llvm-mc del log 130829: v_subrev camara 0x2d0/0x2d4/0x2d8, UV buffer_load_format_xy de lista[0]+0x40). El PS mapea por
+// semantica (AgcCreateInterpolantMapping): attr0.yzw y attr1.x (la instancia, flat) salen los dos de param0.
+enum LayVs : uint8_t { LNada = 0, LRelUv = 1, LIdxUv = 2, LUv = 3, LIRelUv = 4 };
+enum TipoTex : uint8_t { TA, TAm, TS, TSg, TL, TLA, TAi };
 struct PsTex {
 	uint64_t    h;
 	uint32_t    dw;
@@ -201,7 +221,7 @@ constexpr PsTex kPsTex[] = {
     {0x81857665af3942b3ull, 49, TS, 0x90, 0x18, "81857665"},   {0x1ee6d4706d3426cfull, 49, TS, 0x40, 0x14, "1ee6d470"},
     {0x1082e1105cacffbfull, 49, TS, 0xa0, 0x24, "1082e110"},   {0xead6f2482701774cull, 44, TSg, 0x40, 0x10, "ead6f248"},
     {0x3d2033921df47dc2ull, 73, TL, 0, 0, "3d203392"},         {0x9697a2ad0e9761beull, 79, TL, 0, 0, "9697a2ad"},
-    {0x18cd27fb87462cf1ull, 87, TLA, 0x40, 0x14, "18cd27fb"}};
+    {0x18cd27fb87462cf1ull, 87, TLA, 0x40, 0x14, "18cd27fb"}, {0x8b353840aabdbc0bull, 136, TAi, 0x140, 0x34, "8b353840"}};
 constexpr uint32_t kPsTexN = sizeof(kPsTex) / sizeof(kPsTex[0]);
 int TexDe(uint64_t h, uint32_t dw) {
 	for (uint32_t i = 0; i < kPsTexN; ++i)
@@ -211,15 +231,18 @@ int TexDe(uint64_t h, uint32_t dw) {
 LayVs LayDe(uint64_t vh) {
 	switch (vh) {
 		case 0xe4c165dcd83b4abcull:
-		case 0x616745d3501f6db6ull: return LRelUv;
+		case 0x616745d3501f6db6ull:
+		case 0x0e82b5e2d42d908bull: return LRelUv; // (12-09k: 0e82b5e2 param0 = pk(rel x,y), pk(rel z, u), pk(v, u2.x), pk(u2.y, 0), UV +0x40)
+		case 0x4898d9a2e7a51604ull: return LIRelUv;
 		case 0x256bc396593a5d4dull:
-		case 0x801ac7ec765c979aull: return LIdxUv;
+		case 0x801ac7ec765c979aull:
+		case 0xb25135658f777dccull: return LIdxUv; // (12-09k: b2513565 param0 = (instancia, pk(UV +0x40), pk(UV +0x50)))
 		case 0x6eae0a36b904060bull:
 		case 0xbdce6da36e0d4c87ull: return LUv;
 		default: return LNada; // (12-09h) variantes de VS: aqui su export cuando haya su codigo ("VS codigo" del log)
 	}
 }
-LayVs LayDeTipo(TipoTex t) { return t == TA || t == TAm ? LRelUv : t == TL || t == TLA ? LIdxUv : LUv; }
+LayVs LayDeTipo(TipoTex t) { return t == TA || t == TAm ? LRelUv : t == TAi ? LIRelUv : t == TL || t == TLA ? LIdxUv : LUv; }
 // Contadores globales (12-09h): NATIVOS por clase de PS (0 nulo / fundido apagado, 1 .. kPsTexN los que muestrean) y fallos.
 std::atomic<uint64_t> g_nat_clase[1 + kPsTexN] {};
 std::atomic<uint64_t> g_tex_fallo[SombrasTex::FallosN] {};
@@ -379,6 +402,10 @@ struct Vk {
 	VkPipelineLayout      layout_t = VK_NULL_HANDLE;
 	VkDescriptorSetLayout set_t    = VK_NULL_HANDLE;
 	VkPipeline            pipe_t[4] {};
+	// (12-09k) VS2: camara (0) + UBO por draw (3) + un SSBO por flujo (4..4+MaxV-1), solo VS; un pipeline por programa
+	VkPipelineLayout      layout_v2 = VK_NULL_HANDLE;
+	VkDescriptorSetLayout set_v2    = VK_NULL_HANDLE;
+	VkPipeline            pipe_v2[RnVs2::ProgsN] {};
 };
 Vk g_vk;
 // (formato del V# de la UV -> pipeline; como UvFormato de rn-sombras.cpp: DST_SEL x = X, y = Y) -1: no se sabe
@@ -557,6 +584,63 @@ bool IniciarVk() {
 	std::printf("[sombras-puras] (12-09h) pipelines de los PS que muestrean (uv.vert + ps.frag, UV f16/un16/sn16/f32): %s %s %s %s\n",
 	            g_vk.pipe_t[0] != VK_NULL_HANDLE ? "SI" : "NO", g_vk.pipe_t[1] != VK_NULL_HANDLE ? "SI" : "NO",
 	            g_vk.pipe_t[2] != VK_NULL_HANDLE ? "SI" : "NO", g_vk.pipe_t[3] != VK_NULL_HANDLE ? "SI" : "NO");
+#endif
+#if defined(SOMBRAS_PURAS_VS2_SPV)
+	// (12-09k) VS2: el mismo estado que el de solo profundidad, sin entrada de vertices (el VS lee sus flujos de los SSBO)
+	if (g_vk.pipe != VK_NULL_HANDLE && RnVs2::On()) {
+		VkDescriptorSetLayoutBinding bv[2 + RnVs2::MaxV] {};
+		bv[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+		bv[1] = {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+		for (uint32_t q = 0; q < RnVs2::MaxV; ++q) bv[2 + q] = {4 + q, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+		VkDescriptorSetLayoutCreateInfo sv {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+		sv.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+		sv.bindingCount = 2 + RnVs2::MaxV;
+		sv.pBindings    = bv;
+		VkPipelineLayoutCreateInfo lv {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+		lv.setLayoutCount = 1;
+		lv.pSetLayouts    = &g_vk.set_v2;
+		if (D.vkCreateDescriptorSetLayout(dev, &sv, nullptr, &g_vk.set_v2) == VK_SUCCESS &&
+		    D.vkCreatePipelineLayout(dev, &lv, nullptr, &g_vk.layout_v2) == VK_SUCCESS) {
+			struct Spv {
+				uint64_t        fnv;
+				const uint32_t* code;
+				size_t          bytes;
+			};
+			const Spv spvs[] = {{0xfd43f5833e2ec699ull, GPU_RN_VS2P_FD43F583_SPV, sizeof(GPU_RN_VS2P_FD43F583_SPV)},
+			                    {0x4e6c93aca34d7bbfull, GPU_RN_VS2P_4E6C93AC_SPV, sizeof(GPU_RN_VS2P_4E6C93AC_SPV)},
+			                    {0x01e5b430ffd4ec1dull, GPU_RN_VS2P_01E5B430_SPV, sizeof(GPU_RN_VS2P_01E5B430_SPV)},
+			                    {0x51962496351ceb3eull, GPU_RN_VS2P_51962496_SPV, sizeof(GPU_RN_VS2P_51962496_SPV)}};
+			VkPipelineVertexInputStateCreateInfo vin {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+			for (uint32_t pi = 0; pi < RnVs2::ProgsN; ++pi) {
+				for (const Spv& x: spvs) {
+					// (los de texturas en el VS -3D, 01e5b430 / 51962496- no: el layout no tiene sus enlaces y SombrasTex no las da)
+					if (x.fnv != RnVs2::kProgs[pi].fnv || RnVs2::kProgs[pi].nt != 0) continue;
+					VkShaderModuleCreateInfo mv {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+					mv.codeSize       = x.bytes;
+					mv.pCode          = x.code;
+					VkShaderModule m2 = VK_NULL_HANDLE;
+					if (D.vkCreateShaderModule(dev, &mv, nullptr, &m2) != VK_SUCCESS) continue;
+					VkPipelineShaderStageCreateInfo s2 = st;
+					s2.module                          = m2;
+					VkGraphicsPipelineCreateInfo p2    = pc;
+					p2.pStages                         = &s2;
+					p2.pVertexInputState               = &vin;
+					p2.layout                          = g_vk.layout_v2;
+					if (D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &p2, nullptr, &g_vk.pipe_v2[pi]) != VK_SUCCESS)
+						g_vk.pipe_v2[pi] = VK_NULL_HANDLE;
+					D.vkDestroyShaderModule(dev, m2, nullptr);
+				}
+			}
+		}
+	}
+	{
+		char   pl[256] {};
+		size_t a = 0;
+		for (uint32_t pi = 0; pi < RnVs2::ProgsN && a < sizeof(pl) - 32; ++pi)
+			a += static_cast<size_t>(std::snprintf(pl + a, sizeof(pl) - a, " %016llx %s", static_cast<unsigned long long>(RnVs2::kProgs[pi].fnv),
+			                                       g_vk.pipe_v2[pi] != VK_NULL_HANDLE ? "SI" : "NO"));
+		std::printf("[sombras-puras] (12-09k) pipelines VS2 (gpu_rn_vs2p_*.vert):%s\n", pl);
+	}
 #endif
 	std::printf("[sombras-puras] pipeline propio (gpu_rn_sombras.vert, D32, estado dinamico): %s\n", g_vk.pipe != VK_NULL_HANDLE ? "SI" : "NO");
 	std::fflush(stdout);
@@ -851,6 +935,12 @@ struct Dib {
 	VkDeviceSize uvo = 0, uvs = 0;
 	int          t_ruido = -1, t_alfa = -1;
 	uint32_t     clase   = 0; // (0 nulo / fundido apagado; 1 + indice de kPsTex)
+	// (12-09k) VS2: programa (-1: no), UBO por draw y un SSBO por flujo (VkBuffer de MallasPuras o la camara si no se lee)
+	int          v2 = -1;
+	uint8_t      v2n = 0;
+	uint32_t     v2ubo[RnVs2::MaxUbo] {};
+	VkBuffer     v2b[RnVs2::MaxV] {};
+	VkDeviceSize v2o[RnVs2::MaxV] {};
 };
 // (12-09h) Una textura (T# + S#) que muestrea algun draw de la cascada: buscada una vez por cascada, FIJADA en la cache
 // (SombrasTex::Buscar) hasta que la lista se recicla; su vista se crea al grabar.
@@ -945,6 +1035,7 @@ struct TexUlt {
 	SombrasTex::Textura x;
 	uint64_t            sampler = 0;
 	uint32_t            fot     = 0;
+	uint32_t            res     = 0; // (12-09k) fotograma de la ultima busqueda real que la encontro
 };
 struct TexUlts {
 	std::mutex                           mx;
@@ -952,6 +1043,7 @@ struct TexUlts {
 };
 TexUlts               g_tex_ult;
 constexpr uint32_t    kTexUltFot = 4; // (K=3 en vuelo + 1: aun fijada por alguna lista)
+constexpr uint32_t    kTexBusca  = 30; // (12-09k) cada cuantos fotogramas se rehace la busqueda aunque la ultima siga viva
 std::atomic<uint64_t> g_tex_reusada {0};
 // (12-09h) La textura (T# + S#) de un PS que muestrea: la ya fijada en esta cascada, o buscada y fijada ahora. -1: no se
 // puede (cada draw que la pide cuenta su motivo y va al juego).
@@ -971,12 +1063,36 @@ int TexCasDe(Cas& s, const uint32_t* t, const uint32_t* smp) {
 	uint32_t f = SombrasTex::FOcupada;
 	uint32_t fot = 0;
 	(void)Lee(fot, static_cast<uint64_t>(s.rc[2]) + 0x78);
+	// (12-09k, PARPADEO) decision ESTABLE: si este T# + S# ya se resolvio hace <= kTexUltFot fotogramas y su imagen sigue
+	// fijada (viva), se usa esa SIEMPRE, sin volver a buscar (antes: solo si m_lock estaba ocupado; una busqueda que fallaba
+	// por no-casa / sin-imagen / ambigua a ratos mandaba el draw al juego un fotograma y volvia: parpadeo).
+	if (fot != 0) {
+		TexUlt u;
+		bool   hay = false;
+		{
+			std::lock_guard lk(g_tex_ult.mx);
+			if (const auto it = g_tex_ult.m.find(hm); it != g_tex_ult.m.end() && it->second.fot + kTexUltFot >= fot && it->second.fot <= fot &&
+			    it->second.res + kTexBusca > fot) // (cada kTexBusca fotogramas se vuelve a buscar: imagen nueva en esa direccion)
+				u = it->second, hay = true;
+		}
+		if (hay && SombrasTex::Refijar(u.x.id)) {
+			tc.x       = u.x;
+			tc.sampler = u.sampler;
+			{
+				std::lock_guard lk(g_tex_ult.mx);
+				g_tex_ult.m[hm].fot = fot; // (sigue viva: el plazo corre desde este uso)
+			}
+			s.tex.push_back(tc);
+			g_tex_reusada.fetch_add(1, std::memory_order_relaxed);
+			return static_cast<int>(s.tex.size() - 1);
+		}
+	}
 	if (SombrasTex::Buscar(t, &tc.x, &f)) {
 		tc.sampler = SombrasTex::Sampler(smp, tc.x.lod_ok);
 		if (tc.sampler != 0) {
 			{
 				std::lock_guard lk(g_tex_ult.mx);
-				g_tex_ult.m[hm] = TexUlt {tc.x, tc.sampler, fot};
+				g_tex_ult.m[hm] = TexUlt {tc.x, tc.sampler, fot, fot};
 			}
 			s.tex.push_back(tc);
 			return static_cast<int>(s.tex.size() - 1);
@@ -984,7 +1100,8 @@ int TexCasDe(Cas& s, const uint32_t* t, const uint32_t* smp) {
 		SombrasTex::Soltar(tc.x.id);
 		f = SombrasTex::FSampler;
 	}
-	if (f == SombrasTex::FOcupada && fot != 0) {
+	if (fot != 0 && f != SombrasTex::FNulo && f != SombrasTex::FTipo) {
+		// (12-09k) cualquier fallo pasajero de la busqueda (ocupada, sin-imagen, no-casa, ambigua...), no solo ocupada
 		// (12-09i, PARPADEO) m_lock ocupado: la MISMA imagen ya resuelta para este T# + S# hace <= kTexUltFot fotogramas,
 		// si sigue fijada por una lista en vuelo (su VkImage vive; Transitar comprueba al ejecutar que es la misma). Asi
 		// un draw que iba en nativo no salta al juego un fotograma por una espera ajena.
@@ -998,6 +1115,10 @@ int TexCasDe(Cas& s, const uint32_t* t, const uint32_t* smp) {
 			tc.x       = u.x;
 			tc.sampler = u.sampler;
 			s.tex.push_back(tc);
+			{
+				std::lock_guard lk(g_tex_ult.mx);
+				g_tex_ult.m[hm].fot = fot;
+			}
 			g_tex_reusada.fetch_add(1, std::memory_order_relaxed);
 			return static_cast<int>(s.tex.size() - 1);
 		}
@@ -1008,7 +1129,134 @@ int TexCasDe(Cas& s, const uint32_t* t, const uint32_t* smp) {
 	return -1;
 }
 
+// ---- (12-09k) VS2 en sombras-puras: los VS "complejos" traducidos operacion por operacion (tools/rn/vs2/tr.py, llvm-mc
+// gfx1013 de las lineas "VS codigo" del log 20261209-130829-348) con su pipeline propio (gpu_rn_vs2p_*.vert):
+//  fd43f5833e2ec699 (234): v5 < 0 -> triangulo interpolado de la tabla lista[1]+0xc50 (dwordx3 por v5 & 0x7fffffff: tres
+//    indices + pesos de 16 bits); si no, a lo largo de la normal (lista[0]+0x70) con [4]+0x20/0x24/0x38/0x3c/0x78/0x7c; filas
+//    de la instancia lista[2]+0x10 (s10 & 0xffff) + instancia; camara +0xc0 / +0x1c0. 4e6c93aca34d7bbf (231): lo mismo
+//    sin el flujo +0x70 (desplazamiento con lista[0]+0x80 y [4]+0x30/0x34/0x40/0x44).
+//  01e5b430ffd4ec1d (613) / 51962496351ceb3e (610): viento (v_exp, 3D [3]+0xc00 / +0xbe0, S# [4]+0xc0): traducidos y
+//    compilados, pero sus texturas 3D no las da SombrasTex (solo 2D): al juego (contado).
+// La lista del draw no existe en memoria en este camino: se arma con los valores de la tabla empaquetada de 0xab57d0 (mismas
+// reglas que la del PS) y Describir (native/rn/rn-vs2.h) la lee de ahi; la camara (< 0x720) de la vista de la cascada.
+enum V2Mot : uint32_t { V2Desc, V2Flujo, V2Malla, V2Tex3d, V2PsTex, V2Negativos, V2MotN };
+constexpr const char* kV2Mot[V2MotN] = {"descripcion", "flujo grande / sin alinear", "flujo sin VkBuffer", "texturas 3D en el VS",
+                                        "PS que muestrea", "indices negativos (tabla de la camara)"};
+std::atomic<uint64_t> g_v2_mot[V2MotN] {};
+std::atomic<uint64_t> g_v2_desc_mot[RnVs2::MotivosN] {};
+VsDesc                g_nat_vs[16]; // (12-09k) NATIVOS por VS nuevo (hash -> draws)
+constexpr uint64_t    kListaFalsa = 0x7ff0'0000'0000ull; // (direccion que no es de la RAM del juego: la lista armada)
+
+// indices de 32 bits: ninguno con el bit 31 (v5 < 0) en [inicio, inicio + cuenta) de la ranura 0 de la CMesh. Resultado
+// guardado por (cmesh, inicio, cuenta): los indices de una CMesh estatica no cambian.
+bool SinNegativos(uint64_t cmesh, uint32_t inicio, uint32_t cuenta) {
+	static std::mutex                             mx;
+	static std::unordered_map<uint64_t, uint8_t> memo;
+	uint64_t                                      k = 0xcbf29ce484222325ull;
+	for (const uint64_t x: {cmesh, uint64_t {inicio}, uint64_t {cuenta}}) k = (k ^ x) * 0x100000001b3ull;
+	{
+		std::lock_guard lk(mx);
+		if (const auto it = memo.find(k); it != memo.end()) return it->second != 0;
+	}
+	const uint64_t sl = cmesh + MallaNativa::SlotFirst; // (ranura 0: V# en +0, como BuscarRanura)
+	const uint64_t ib = MallaNativa::VsharpBase(sl);
+	bool           ok = ib != 0 && cuenta <= (1u << 22u);
+	std::vector<uint32_t> buf;
+	if (ok) {
+		buf.resize(cuenta);
+		ok = LeeN(buf.data(), ib + uint64_t {inicio} * 4u, uint64_t {cuenta} * 4u);
+		for (uint32_t i = 0; ok && i < cuenta; ++i) ok = (buf[i] & 0x80000000u) == 0;
+	}
+	std::lock_guard lk(mx);
+	if (memo.size() > 65536) memo.clear();
+	memo[k] = ok ? 1u : 0u;
+	return ok;
+}
+
+bool Vs2Draw(Cas& s, int pi, uint32_t bits, uint64_t vt, uint64_t mesh, uint64_t mat, uint64_t sub, uint64_t itab, Dib& d) {
+	// la tabla empaquetada: por cada bit de mat+0x3f4 su valor (las mismas reglas que la lista del PS, [Ghidra 0xab57d0])
+	uint64_t pk[10] {};
+	uint32_t np = 0;
+	for (uint32_t b = 0; b < 10; ++b) {
+		if (((bits >> b) & 1u) == 0) continue;
+		uint64_t x = static_cast<uint64_t>(s.rc[0x16 + b]);
+		if (b == 0) x = vt;
+		else if (b == 3) {
+			if (!Lee(x, mesh + 0xa8)) return false;
+		} else if (b == 4) {
+			int32_t m510 = 0;
+			if (!Lee(m510, mat + 0x510) || m510 == 0 || !Lee(x, mat + 0x4e8)) return false;
+		} else if (b == 6) {
+			uint64_t p40 = 0, glob = 0;
+			if (!Lee(p40, sub + 0x40)) return false;
+			if (p40 == 0 && (!Lee(glob, kEb + 0x2f0a5f8) || !Lee(p40, glob + 0x580))) return false;
+			if (!Lee(x, p40 + 8)) return false;
+		} else if (b == 9) {
+			x = itab;
+		}
+		pk[np++] = x & M48;
+	}
+	const auto lee = [&](uint64_t a, void* o, uint64_t n) -> bool {
+		if (a >= kListaFalsa && a < kListaFalsa + 8u * 10u) {
+			const uint64_t off = a - kListaFalsa;
+			if (off + n > 8u * np) return false;
+			std::memcpy(o, reinterpret_cast<const uint8_t*>(pk) + off, n);
+			return true;
+		}
+		return LeeN(o, a, n);
+	};
+	RnVs2::Desc& dv  = *[] { thread_local auto* x = new RnVs2::Desc; return x; }();
+	uint32_t     mot = 0;
+	const uint64_t cam_src = static_cast<uint64_t>(s.rc[0x20]) & M48; // [Ghidra 0xa04801: la vista de esta cascada]
+	if (!RnVs2::Describir(static_cast<uint32_t>(pi), lee, kListaFalsa, cam_src, 0x720u, 0u, dv, mot)) {
+		g_v2_mot[V2Desc].fetch_add(1, std::memory_order_relaxed);
+		g_v2_desc_mot[mot < RnVs2::MotivosN ? mot : 0].fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	d.v2  = pi;
+	d.v2n = dv.nv;
+	for (uint32_t f = 0; f < dv.nv; ++f) {
+		const uint32_t rec = RnVs2::FlujoUbo(dv, f);
+		if (dv.vol[f] != 0) { // (tabla de la camara: no se liga; registros 0 = fuera, solo sin indices negativos)
+			dv.ubo[rec + 0] = 0, dv.ubo[rec + 2] = 0;
+			d.v2b[f] = VK_NULL_HANDLE; // (al grabar: el UBO de la camara en su sitio)
+			continue;
+		}
+		const uint64_t fb = RnVs2::FlujoBytes(dv, f), base = RnVs2::FlujoBase(dv, f);
+		if (dv.grande[f] != 0 || fb == 0 || fb > RnVs2::MaxFlujo) {
+			g_v2_mot[V2Flujo].fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		const MallasPuras::Vista vv = MallasPuras::Buscar(base, fb);
+		if (!vv) {
+			MallasPuras::Pedir(base, fb);
+			g_v2_mot[V2Malla].fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		s.fijadas.push_back(vv.buffer);
+		if (vv.offset % 4 != 0) {
+			g_v2_mot[V2Flujo].fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		// (el SSBO se liga en un desplazamiento alineado a 256 -minStorageBufferOffsetAlignment <= 256-; el resto, en bytes,
+		// es el desplazamiento del flujo en su registro, como el del bufer de mallas del hibrido)
+		d.v2b[f]        = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vv.buffer));
+		d.v2o[f]        = vv.offset & ~VkDeviceSize {255};
+		dv.ubo[rec + 0] = static_cast<uint32_t>(vv.offset - d.v2o[f]);
+		if (d.v2b[f] == VK_NULL_HANDLE) return false;
+	}
+	std::memcpy(d.v2ubo, dv.ubo, sizeof(d.v2ubo));
+	return true;
+}
+
 thread_local Motivo t_mot = MOtro; // (12-09i) motivo del ultimo "al juego" de AnotarDraw en este hilo
+// (12-09k) PS: por que cae al juego (para las ALTERNANCIAS de PS por hash y por motivo)
+enum PsMot : uint32_t { PmFundido, PmDatos, PmDesconocido, PmPar, PmTextura, PmUv, PmOtro, PsMotN };
+constexpr const char* kPsMot[PsMotN] = {"fundido activo", "sin datos", "desconocido", "par VS/PS", "textura", "UV", "otro"};
+thread_local PsMot    t_psmot = PmOtro;
+thread_local uint64_t t_psh   = 0;
+std::atomic<uint64_t> g_alt_ps[PsMotN] {};
+VsDesc                g_alt_psh[16]; // (hash del PS -> alternancias)
 // Una entrada: true = anotada para el dibujo nativo (el juego no la emite). Solo lecturas de la RAM del juego.
 bool AnotarDraw(Cas& s, uint64_t e) {
 	Cuenta&    k   = g_c[s.c];
@@ -1017,6 +1265,11 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		k.motivo[m].fetch_add(1, std::memory_order_relaxed);
 		return false;
 	};
+	const auto malps = [&](PsMot pm) {
+		t_psmot = pm;
+		return mal(MPs);
+	};
+	t_psmot = PmOtro, t_psh = 0;
 	uint64_t item = 0, it[6] {};
 	int32_t  sub_i = 0;
 	uint32_t flags = 0;
@@ -1118,9 +1371,18 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	uint64_t    vh = 0, vcode = 0;
 	uint32_t    vdw = 0;
 	const Clase cv = ClaseDe(vs, false, &vh, &vdw, &vcode);
+	int         v2 = -1; // (12-09k) VS2: programa traducido (rn-vs2-tablas.h) con su pipeline propio, sin texturas en el VS
 	if (cv != CMatriz && cv != CCuat) {
-		NotaVsDesc(vh, vdw, vcode);
-		return mal(MVs);
+		v2 = RnVs2::On() ? RnVs2::ProgDe(vh, vdw) : -1;
+		if (v2 >= 0 && (!VkListo() || g_vk.pipe_v2[v2] == VK_NULL_HANDLE)) v2 = -1;
+		if (v2 >= 0 && RnVs2::kProgs[v2].nt != 0) { // (01e5b430 / 51962496: texturas 3D en el VS; SombrasTex solo 2D)
+			g_v2_mot[V2Tex3d].fetch_add(1, std::memory_order_relaxed);
+			v2 = -1;
+		}
+		if (v2 < 0) {
+			NotaVsDesc(vh, vdw, vcode);
+			return mal(MVs);
+		}
 	}
 	uint64_t vt = 0;
 	uint32_t v[4] {};
@@ -1128,20 +1390,25 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	uint64_t    ph = 0, pcode = 0;
 	uint32_t    pdw = 0;
 	const Clase cp = ClaseDe(ps, true, &ph, &pdw, &pcode);
+	t_psh          = ph;
 	int         tx = -1; // (12-09h) PS que muestrea: indice en kPsTex
 	uint64_t    pk[10] {};
 	uint32_t    np = 0;
 	if (cp != CPsNulo) {
 		if (cp < CPsFObj28) {
 			tx = TexDe(ph, pdw);
+			if (v2 >= 0 && tx >= 0) { // (12-09k) el VS2 de sombras-puras solo da la posicion: con un PS que muestrea, al juego
+				g_v2_mot[V2PsTex].fetch_add(1, std::memory_order_relaxed);
+				return malps(PmPar);
+			}
 			if (tx < 0) {
 				NotaPsDesc(ph, pdw, pcode);
 				k.ps_desconocido.fetch_add(1, std::memory_order_relaxed);
-				return mal(MPs);
+				return malps(PmDesconocido);
 			}
 			if (LayDe(vh) != LayDeTipo(kPsTex[tx].tipo)) { // (lo que el PS lee de param0 no es lo que exporta este VS)
 				g_tex_par.fetch_add(1, std::memory_order_relaxed);
-				return mal(MPs);
+				return malps(PmPar);
 			}
 		}
 		// [Ghidra 0x9819d0] la MISMA tabla empaquetada va a todas las etapas (FUN_01d0cfd0 por etapa, param_2 igual): la
@@ -1161,7 +1428,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 				int32_t m510 = 0;
 				if (!Lee(m510, mat + 0x510) || m510 == 0 || !Lee(x, mat + 0x4e8)) {
 					k.ps_sin_datos.fetch_add(1, std::memory_order_relaxed);
-					return mal(MPs);
+					return malps(PmDatos);
 				}
 			} else if (b == 6) {
 				uint64_t p40 = 0, glob = 0;
@@ -1183,7 +1450,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			if (np < 3 || !LeeN(pv, pk[2] + 0x10, sizeof(pv)) || ((pv[1] >> 16u) & 0x3fffu) < 156u || pv[2] == 0 ||
 			    !Lee(g, (pv[0] | (uint64_t {pv[1] & 0xffffu} << 32u)) + 152u)) {
 				k.ps_sin_datos.fetch_add(1, std::memory_order_relaxed);
-				return mal(MPs);
+				return malps(PmDatos);
 			}
 			activo = g != 0;
 		} else {
@@ -1194,25 +1461,35 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			if (np < 4 || !Lee(g, pk[3] + (cp == CPsFObj2C ? 0x2cu : 0x28u)) ||
 			    (con_tope && !Lee(tope, pk[3] + (cp == CPsFTope2 ? 0x5cu : 0x54u)))) {
 				k.ps_sin_datos.fetch_add(1, std::memory_order_relaxed);
-				return mal(MPs);
+				return malps(PmDatos);
 			}
 			activo = g != 0 || (cp == CPsFTope && 1.0f <= tope) || (cp == CPsFTope2 && tope >= 2.0f); // (todo muerto: al juego)
 		}
 		if (activo) {
 			k.ps_fundido_activo.fetch_add(1, std::memory_order_relaxed);
-			return mal(MPs);
+			return malps(PmFundido);
 		}
 		if (tx < 0) k.ps_sin_fundido.fetch_add(1, std::memory_order_relaxed);
 	}
 	const uint64_t vbase   = v[0] | (uint64_t {v[1] & 0xffffu} << 32u);
 	const uint32_t vstride = (v[1] >> 16u) & 0x3fffu;
-	if (vstride != 12 || ((v[3] >> 12u) & 0x7fu) != 74u || (v[3] & 0x1ffu) != (4u | 5u << 3u | 6u << 6u) || v[2] == 0) return mal(MVert);
-	uint32_t o[4] {};
-	if (!LeeN(o, (itab & M48) + (cv == CCuat ? 0x30u : 0x10u), sizeof(o))) return mal(MInst);
-	const uint64_t obase = o[0] | (uint64_t {o[1] & 0xffffu} << 32u);
-	if (((o[1] >> 16u) & 0x3fffu) < (cv == CCuat ? 44u : 48u) || o[2] == 0) return mal(MInst);
 	Dib d;
-	if (cv == CCuat) {
+	if (v2 >= 0) {
+		// (12-09k) VS2: sus flujos (lista[0] = la tabla de vertices ESTATICA, la camara, la fila de la instancia) los describe
+		// la tabla del traductor; solo la malla estatica (las animadas leen otra tabla: al juego como antes, por su motivo)
+		if (modo_v != 0) return mal(modo_v == 3 ? MSkinGpu : MAnimada);
+		if (!Vs2Draw(s, v2, bits, vt, mesh, mat, sub, itab, d)) return mal(MVs);
+	} else if (vstride != 12 || ((v[3] >> 12u) & 0x7fu) != 74u || (v[3] & 0x1ffu) != (4u | 5u << 3u | 6u << 6u) || v[2] == 0) return mal(MVert);
+	uint32_t o[4] {};
+	if (v2 >= 0) {
+		// (VS2: las filas de la instancia ya van en su UBO por draw)
+	} else if (!LeeN(o, (itab & M48) + (cv == CCuat ? 0x30u : 0x10u), sizeof(o))) {
+		return mal(MInst);
+	}
+	const uint64_t obase = o[0] | (uint64_t {o[1] & 0xffffu} << 32u);
+	if (v2 < 0 && (((o[1] >> 16u) & 0x3fffu) < (cv == CCuat ? 44u : 48u) || o[2] == 0)) return mal(MInst);
+	if (v2 >= 0) {
+	} else if (cv == CCuat) {
 		uint32_t raw[11];
 		if (!LeeN(raw, obase, sizeof(raw))) return mal(MInst);
 		std::memcpy(&d.push[0], &raw[0], 12);
@@ -1263,7 +1540,16 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		modo_v = 3;
 		g_skin_nat_por_tabla.fetch_add(1, std::memory_order_relaxed);
 	}
-	if (modo_v == 0) {
+	if (v2 >= 0) {
+		// (12-09k) VS2: sin vertex buffer; indices negativos (32 bits) leen la tabla de la camara, que no se liga: al juego
+		if (RnVs2::kProgs[v2].cam != 0xff && d.isz == 4 && !SinNegativos(cmesh, d.inicio, d.cuenta)) {
+			g_v2_mot[V2Negativos].fetch_add(1, std::memory_order_relaxed);
+			return mal(MVs);
+		}
+		for (uint32_t f = 0; f < d.v2n; ++f) // (un VkBuffer no nulo solo para el control de abajo: el VS2 no liga vertex buffer)
+			if (d.v2b[f] != VK_NULL_HANDLE) d.vb = d.v2b[f];
+		if (d.vb == VK_NULL_HANDLE) return mal(MMalla);
+	} else if (modo_v == 0) {
 		const MallasPuras::Vista vv = MallasPuras::Buscar(vbase, vbytes); // (posicion estatica de la CMesh)
 		if (!vv) {
 			MallasPuras::Pedir(vbase, vbytes); // (12-09e) al Preparer ya, sin esperar al draw del emulador
@@ -1329,7 +1615,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		const PsTex& pt = kPsTex[tx];
 		const auto   sin_datos = [&]() {
             g_tex_datos.fetch_add(1, std::memory_order_relaxed);
-            return mal(MPs);
+            return malps(PmDatos);
 		};
 		if (np < 6) return sin_datos();
 		float    f[12] {};
@@ -1345,6 +1631,20 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 					return sin_datos();
 				flags |= 1u;
 				f[0] = rango[0], f[1] = rango[1], f[2] = centro[0], f[3] = centro[1], f[4] = centro[2], f[5] = uvp[0], f[6] = uvp[1];
+				ruido = true;
+			}
+		}
+		if (pt.tipo == TAi) {
+			// (12-09k) fila de la instancia 0 (s10 = 0, como las filas del VS): V# de [2]+0x10, +128..+152
+			uint32_t pv[4] {}, g = 0;
+			if (!LeeN(pv, pk[2] + 0x10, sizeof(pv)) || ((pv[1] >> 16u) & 0x3fffu) < 156u || pv[2] == 0) return sin_datos();
+			const uint64_t fila = pv[0] | (uint64_t {pv[1] & 0xffffu} << 32u);
+			if (!Lee(g, fila + 152u)) return sin_datos();
+			if (g != 0) {
+				float r5[5] {}, uvp[2] {};
+				if (!LeeN(r5, fila + 128u, sizeof(r5)) || !LeeN(uvp, pk[3] + 0x28, sizeof(uvp))) return sin_datos();
+				flags |= 1u;
+				f[0] = r5[0], f[1] = r5[1], f[2] = r5[2], f[3] = r5[3], f[4] = r5[4], f[5] = uvp[0], f[6] = uvp[1];
 				ruido = true;
 			}
 		}
@@ -1373,7 +1673,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 				flags |= 2u, ruido = true;
 			}
 		}
-		if (pt.tipo == TA || pt.tipo == TAm || pt.tipo == TS || pt.tipo == TSg) {
+		if (pt.tipo == TA || pt.tipo == TAm || pt.tipo == TAi || pt.tipo == TS || pt.tipo == TSg) {
 			flags |= pt.tipo == TSg ? 12u : 4u;
 			alfa = true;
 		}
@@ -1395,7 +1695,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			const uint32_t uvs = (uvv[1] >> 16u) & 0x3fffu;
 			if (pu < 0 || g_vk.pipe_t[pu] == VK_NULL_HANDLE || uvs < eb || uvv[2] < v[2] || uvb == 0) {
 				g_tex_uv.fetch_add(1, std::memory_order_relaxed);
-				return mal(MPs);
+				return malps(PmUv);
 			}
 			const uint64_t           uvbytes = uint64_t {uvv[2] - 1u} * uvs + eb;
 			const MallasPuras::Vista vu      = MallasPuras::Buscar(uvb, uvbytes);
@@ -1410,14 +1710,15 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			d.uvo = vu.offset;
 			d.uvs = uvs;
 			if (d.uvb == VK_NULL_HANDLE) return mal(MMalla);
-			if (ruido && (d.t_ruido = TexCasDe(s, tn, sn)) < 0) return mal(MPs);
-			if (alfa && (d.t_alfa = TexCasDe(s, ta, sa)) < 0) return mal(MPs);
+			if (ruido && (d.t_ruido = TexCasDe(s, tn, sn)) < 0) return malps(PmTextura);
+			if (alfa && (d.t_alfa = TexCasDe(s, ta, sa)) < 0) return malps(PmTextura);
 			d.pipe_t = pu;
 			std::memcpy(&d.push[16], f, sizeof(f));
 			d.clase = 1u + static_cast<uint32_t>(tx);
 		}
 	}
 	g_nat_clase[d.clase].fetch_add(1, std::memory_order_relaxed);
+	if (v2 >= 0 || vh == 0x0e82b5e2d42d908bull || vh == 0x4898d9a2e7a51604ull || vh == 0xb25135658f777dccull) NotaDesc(g_nat_vs, vh, vdw); // (12-09k)
 	s.dib.push_back(d);
 	if (modo_v == 1) k.anim_vieja_nat.fetch_add(1, std::memory_order_relaxed);
 	if (modo_v == 2) k.anim_rec_nat.fetch_add(1, std::memory_order_relaxed);
@@ -1451,7 +1752,7 @@ Estabs             g_es;
 // cuya causa es la POSE (animada: fuente de otro fotograma; skin_gpu: salida no localizable), 8 fotogramas fijos, sin
 // doblar. Las caidas transitorias (textura ocupada, malla aun subiendose, PS/VS, carga...) no retienen.
 constexpr uint32_t kPegajoso = 8;
-inline bool        Retiene(Motivo m) { return m == MAnimada || m == MSkinGpu; }
+inline bool        Retiene(Motivo m) { return m == MAnimada || m == MSkinGpu || m == MPs; } // (12-09k: + PS, 8 fijos)
 
 bool Anotar(Cas& s, uint64_t e) {
 	uint64_t item = 0, it[3] {};
@@ -1482,7 +1783,13 @@ bool Anotar(Cas& s, uint64_t e) {
 	const bool seguido = ant.fot != 0 && ant.fot != fot && ant.fot + 1u >= fot;
 	std::lock_guard lk(g_es.mx);
 	Estab&          st = g_es.m[clave];
-	if (seguido && ant.nat != nat) g_es.alt[nat ? MotivosN : t_mot].fetch_add(1, std::memory_order_relaxed);
+	if (seguido && ant.nat != nat) {
+		g_es.alt[nat ? MotivosN : t_mot].fetch_add(1, std::memory_order_relaxed);
+		if (!nat && t_mot == MPs) { // (12-09k) alternancias de PS por motivo y por hash
+			g_alt_ps[t_psmot].fetch_add(1, std::memory_order_relaxed);
+			NotaDesc(g_alt_psh, t_psh, 0);
+		}
+	}
 	if (!nat && st.nat && st.fot + 1u >= fot && Retiene(t_mot)) { // (caida desde nativo por la pose: al juego 8 fotogramas)
 		st.caidas = static_cast<uint8_t>(st.caidas < 255 ? st.caidas + 1 : 255);
 		st.juego_hasta = fot + kPegajoso;
@@ -1568,6 +1875,21 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		RnEnvio::Descartar(l);
 		return nullptr;
 	}
+	// (12-09k) los UBO por draw de los VS2, antes de grabar nada: sin sitio, la lista entera se descarta (todo al juego;
+	// nunca un draw que el juego no emite sin dibujar)
+	thread_local std::vector<RnEnvio::Subida> v2s;
+	v2s.clear();
+	for (const Dib& d: s.dib) {
+		if (d.v2 < 0) continue;
+		const uint32_t        ub = (uint32_t {RnVs2::kProgs[d.v2].ubo_dw} * 4u + 15u) & ~15u;
+		const RnEnvio::Subida su = RnEnvio::Subir(l, ub, 256);
+		if (su.cpu == nullptr) {
+			RnEnvio::Descartar(l);
+			return nullptr;
+		}
+		std::memcpy(su.cpu, d.v2ubo, ub);
+		v2s.push_back(su);
+	}
 	const VkCommandBuffer cb = RnEnvio::Comandos(l); // (vkBeginCommandBuffer comprobado en NuevoCb: nulo si fallo)
 	if (cb == VK_NULL_HANDLE) {
 		RnEnvio::Descartar(l);
@@ -1615,7 +1937,7 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 	D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout, 0, 1, &w);
 	uint64_t ras = ~0ull;
 	for (const Dib& d: s.dib) {
-		if (d.pipe_t >= 0) continue; // (12-09h: los que muestrean, despues: solo profundidad, el orden no cambia el resultado)
+		if (d.pipe_t >= 0 || d.v2 >= 0) continue; // (12-09h: los que muestrean, despues: solo profundidad, el orden no cambia el resultado)
 		uint32_t ct = 0, pd = 0;
 		std::memcpy(&ct, &d.cte, 4);
 		std::memcpy(&pd, &d.pend, 4);
@@ -1636,7 +1958,7 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 	// escritura: el valor final de cada texel es el maximo de lo que pasa, igual en cualquier orden.
 	int pipe_puesto = -1, tr_puesta = -2, ta_puesta = -2;
 	for (const Dib& d: s.dib) {
-		if (d.pipe_t < 0) continue;
+		if (d.pipe_t < 0 || d.v2 >= 0) continue;
 		if (d.pipe_t != pipe_puesto) {
 			pipe_puesto = d.pipe_t;
 			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_t[d.pipe_t]);
@@ -1675,6 +1997,49 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		D.vkCmdBindVertexBuffers2(cb, 0, 2, bufs, offs, nullptr, pasos);
 		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 		D.vkCmdPushConstants(cb, g_vk.layout_t, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 112, d.push);
+		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
+	}
+	// (12-09k) VS2: su pipeline, camara + UBO por draw + un SSBO por flujo (la camara en los que no se leen: registros 0)
+	int    v2_puesto = -1;
+	size_t v2i       = 0;
+	for (const Dib& d: s.dib) {
+		if (d.v2 < 0) continue;
+		if (d.v2 != v2_puesto) {
+			v2_puesto = d.v2;
+			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_v2[d.v2]);
+		}
+		const uint32_t        ub = (uint32_t {RnVs2::kProgs[d.v2].ubo_dw} * 4u + 15u) & ~15u;
+		const RnEnvio::Subida su = v2s[v2i++];
+		VkDescriptorBufferInfo bi[2 + RnVs2::MaxV] {};
+		VkWriteDescriptorSet   wv[2 + RnVs2::MaxV] {};
+		bi[0] = cbi;
+		bi[1] = {su.bufer, su.offset, ub};
+		uint32_t nw = 0;
+		for (uint32_t q = 0; q < 2u + d.v2n; ++q) {
+			if (q >= 2) {
+				const uint32_t f = q - 2;
+				bi[q]            = d.v2b[f] != VK_NULL_HANDLE ? VkDescriptorBufferInfo {d.v2b[f], d.v2o[f], VK_WHOLE_SIZE} : cbi;
+			}
+			wv[nw].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			wv[nw].dstBinding      = q == 0 ? 0u : q == 1 ? 3u : 4u + (q - 2u);
+			wv[nw].descriptorCount = 1;
+			wv[nw].descriptorType  = q < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			wv[nw].pBufferInfo     = &bi[q];
+			++nw;
+		}
+		D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout_v2, 0, nw, wv);
+		uint32_t ct = 0, pd = 0;
+		std::memcpy(&ct, &d.cte, 4);
+		std::memcpy(&pd, &d.pend, 4);
+		const uint64_t r = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias} << 3u) ^ (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u);
+		if (r != ras) {
+			ras = r;
+			D.vkCmdSetCullMode(cb, d.cull);
+			D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
+			D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
+			D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+		}
+		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
 	}
 	D.vkCmdEndRendering(cb);
@@ -1769,6 +2134,21 @@ void Informe() {
 				a2 += static_cast<size_t>(std::snprintf(cl + a2, sizeof(cl) - a2, " %s %llu", kPsTex[q].nombre,
 				                                        static_cast<unsigned long long>(g_nat_clase[1 + q].load())));
 			std::printf("[sombras-puras] (12-09h) NATIVOS por clase de PS (draws acumulados):%s\n", cl);
+			{ // (12-09k) NATIVOS por VS nuevo (variantes con UV y VS2) y por que un VS2 va al juego
+				char   nv[900] {};
+				size_t a6 = 0;
+				for (const auto& e: g_nat_vs)
+					if (e.h.load() != 0 && a6 < sizeof(nv) - 48)
+						a6 += static_cast<size_t>(std::snprintf(nv + a6, sizeof(nv) - a6, " %016llx(%u)=%llu", static_cast<unsigned long long>(e.h.load()),
+						                                        e.dw.load(), static_cast<unsigned long long>(e.n.load())));
+				a6 += static_cast<size_t>(std::snprintf(nv + a6, sizeof(nv) - a6, " | VS2 al juego:"));
+				for (uint32_t m = 0; m < V2MotN && a6 < sizeof(nv) - 60; ++m)
+					a6 += static_cast<size_t>(std::snprintf(nv + a6, sizeof(nv) - a6, " %s %llu", kV2Mot[m], static_cast<unsigned long long>(g_v2_mot[m].load())));
+				for (uint32_t m = 1; m < RnVs2::MotivosN && a6 < sizeof(nv) - 60; ++m)
+					a6 += static_cast<size_t>(std::snprintf(nv + a6, sizeof(nv) - a6, "%s%s %llu", m == 1 ? " (descripcion: " : ", ", RnVs2::MotivoNombre[m],
+					                                        static_cast<unsigned long long>(g_v2_desc_mot[m].load())));
+				std::printf("[sombras-puras] (12-09k) NATIVOS por VS nuevo (draws acumulados):%s)\n", a6 == 0 ? " ninguno" : nv);
+			}
 			a2 = 0, cl[0] = 0;
 			for (uint32_t q = 0; q < SombrasTex::FallosN && a2 < sizeof(cl) - 40; ++q)
 				a2 += static_cast<size_t>(std::snprintf(cl + a2, sizeof(cl) - a2, " %s %llu", SombrasTex::kFallo[q],

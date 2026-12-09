@@ -48,6 +48,11 @@ void vs2_out(vec4 p, uint p0) {
 	rel         = vec3(0.0);
 	uv          = vec2(f16tof32(p0 & 0xffffu), f16tof32(p0 >> 16u));
 }
+void vs2_out4(vec4 p, uvec4 p0v, uvec4 p1v) { // (12-09k: solo la posicion; sin PS que lea sus params)
+	gl_Position = p;
+	rel         = vec3(0.0);
+	uv          = vec2(0.0);
+}
 
 #include "rn_vs2_62823ff6.glsl"
 
