@@ -2414,6 +2414,14 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 	std::printf("[aplicar-resumen] preset modo PS5 %s -> %s (%s); 3D a %s; valores antes -> despues:%s\n", was.c_str(), mode.c_str(), where,
 	            "el reescalador y la 3D del jugador (sin cambio), sin tope de FPS",
 	            diff.empty() ? " ninguno" : diff.c_str());
+	// (modo-ps5 3) Lo elegido tiene que quedar elegido: Ps5ModeOf vuelve a casar con el modo, o el menu lo pintaria Personalizado.
+	const std::string now = Ps5ModeOf(*s);
+	std::printf("[modo-ps5] %s: elegido %s -> Ps5ModeOf=%s (%s); detalle=%s reflejos=%s sombras=%s distancia=%s ibl=%s teselado=%s\n", where,
+	            mode.c_str(), now.c_str(), now == mode ? "ok, se queda elegido" : "NO casa: se veria Personalizado", s->detail.c_str(),
+	            s->reflections.c_str(), s->shadows.c_str(), s->quality.c_str(), s->ibl.c_str(), s->tess.c_str());
+	if (Ps5Find(mode) != nullptr && s->souls_mode != "ninguno")
+		std::printf("[modo-ps5] conflicto: Modo Souls %s puesto; los graficos son los del modo PS5 %s (manda sobre los del Modo Souls), "
+		            "FPS y frame generation siguen siendo los del Modo Souls\n", s->souls_mode.c_str(), mode.c_str());
 	std::fflush(stdout);
 }
 

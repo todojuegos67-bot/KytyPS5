@@ -1266,6 +1266,33 @@ bool WriteRowInS(const char* id, int value) {
 	return put(be[1], e, 12) && put(s + 0x48, &end, 8);
 }
 
+// (modo-ps5 5) Al elegir PS5 Rendimiento / Calidad las demas filas pasan en ese momento (S escrito, mismo fotograma) a los
+// valores del modo y quedan pendientes como si el jugador las hubiera movido; APLICAR aplica el modo (y ellas, ya en uso, se
+// saltan). Personalizado: las filas vuelven a lo que hay en uso, sin pendientes.
+void PreviewPs5Rows(const NRow& self, const std::string& mode) {
+	Settings view = g_edit;
+	const bool ps5 = mode != "personalizado";
+	if (ps5) {
+		view.ps5_mode = mode;
+		ApplyPs5Mode(&view, mode, "menu del juego (vista previa, se aplica con APLICAR)");
+	}
+	int moved = 0, unwritten = 0;
+	for (auto& o: g_nrows) {
+		if (&o == &self || o.live == 'a' || o.live == 's' || o.live == 'q' || o.live == 'v' || (o.choices == nullptr && o.flag == nullptr)) continue;
+		const int want = NIndex(o, ps5 ? view : g_edit);
+		const int used = NIndex(o, g_edit);
+		if (!ps5 && o.pending < 0) continue; // (Personalizado: solo se deshace lo que puso la vista previa)
+		if (WriteRowInS(o.id, want)) o.last = want;
+		else unwritten++;
+		o.pending = ps5 && want != used ? want : -1;
+		if (want != used) moved++;
+	}
+	std::printf("[menu-nativo] MODOPS5 %s: %d filas cambiadas al momento en el menu%s%s\n", mode.c_str(), moved,
+	            ps5 ? " (pendientes: el juego las usa al pulsar APLICAR CAMBIOS)" : " (vuelven a lo que hay en uso)",
+	            unwritten != 0 ? (", " + std::to_string(unwritten) + " sin escribir en S").c_str() : "");
+	std::fflush(stdout);
+}
+
 NRow* RowOf(char live) {
 	for (auto& r: g_nrows)
 		if (r.live == live) return &r;
@@ -1459,6 +1486,7 @@ void NativeTick() {
 			continue;
 		}
 		r.pending = v;
+		if (r.live == 'v') PreviewPs5Rows(r, r.choices[v].id);
 		// (modo-ps5 4) Modo PS5: pendiente como las demas filas; se aplica (y reescribe las filas) al pulsar APLICAR CAMBIOS
 		std::printf("[menu-nativo] %s: %s elegido%s\n", r.id, name, r.live == 'v' ? " (pendiente: se aplica con APLICAR CAMBIOS)" : "");
 		std::fflush(stdout);

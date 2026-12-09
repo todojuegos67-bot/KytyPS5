@@ -3805,8 +3805,11 @@ void Draw(float width, float height) {
 				case 2: { // Calidad grafica (the launcher's group, in its order)
 					{ // (modo-ps5) the PS5's two modes: every setting at once (Ps5ModeOf: Personalizado once any differs)
 						std::string ps5 = Ps5ModeOf(s);
-						if (ChoiceRow("Modo PS5", true, kPs5Modes, kPs5ModeCount, ps5, "Pone la gráfica de la PS5 (Rendimiento o Calidad). Reescalado, resolución y FPS siguen siendo los tuyos."))
-							ApplyPs5Mode(&s, ps5, g_start_mode ? "lanzador" : "menu F2");
+						if (ChoiceRow("Modo PS5", true, kPs5Modes, kPs5ModeCount, ps5, "Pone la gráfica de la PS5 (Rendimiento o Calidad). Reescalado, resolución y FPS siguen siendo los tuyos.")) {
+							std::printf("[modo-ps5] %s: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", g_start_mode ? "lanzador" : "menu F2", ps5.c_str(),
+							            Ps5ModeOf(s).c_str(), s.detail.c_str(), s.reflections.c_str());
+							ApplyPs5Mode(&s, ps5, g_start_mode ? "lanzador" : "menu F2"); // (las filas de abajo se pintan despues: ya con los valores nuevos)
+						}
 					}
 					ChoiceRow("Texturas", true, kTextureReduce, kTextureReduceCount, s.texture_reduce, "Tamaño de las texturas: Medio = la mitad, Bajo = un cuarto. Lo que más VRAM ahorra.");
 					ChoiceRow("Distancia de dibujado cercana", true, kQualities, kQualityCount, s.quality, "Distancia de dibujado cercana: el detalle de los modelos (LOD). A menos nivel pasan antes a modelos más simples. Más FPS si va justo el procesador. Lo lejano: Distancia de dibujado lejana.");
@@ -5022,8 +5025,11 @@ void LauncherQuality(Settings& s) {
 	BoxBegin("Calidad gráfica");
 	{ // (modo-ps5) PS5 Rendimiento / PS5 Calidad: every setting (3D and upscaling too); Personalizado once any differs
 		std::string ps5 = Ps5ModeOf(s);
-		if (LChoice("Modo PS5", kPs5Modes, kPs5ModeCount, ps5, "Pone la gráfica de la PS5 (Rendimiento o Calidad). Reescalado, resolución y FPS siguen siendo los tuyos."))
-			ApplyPs5Mode(&s, ps5, "lanzador");
+		if (LChoice("Modo PS5", kPs5Modes, kPs5ModeCount, ps5, "Pone la gráfica de la PS5 (Rendimiento o Calidad). Reescalado, resolución y FPS siguen siendo los tuyos.")) {
+			std::printf("[modo-ps5] lanzador: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", ps5.c_str(), Ps5ModeOf(s).c_str(),
+			            s.detail.c_str(), s.reflections.c_str());
+			ApplyPs5Mode(&s, ps5, "lanzador"); // (las filas de abajo se pintan despues: ya con los valores nuevos)
+		}
 	}
 	LChoice("Texturas", kTextureReduce, kTextureReduceCount, s.texture_reduce, "Tamaño de las texturas: Medio = la mitad, Bajo = un cuarto. Lo que más VRAM ahorra.");
 	LChoice("Distancia cercana", kQualities, kQualityCount, s.quality, "Distancia de dibujado cercana: el detalle de los modelos (LOD). A menos nivel pasan antes a modelos más simples. Más FPS si va justo el procesador. Lo lejano: Distancia de dibujado lejana.");
