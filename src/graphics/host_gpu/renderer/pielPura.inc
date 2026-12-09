@@ -9,7 +9,8 @@
 //
 // De donde sale cada dato (Ghidra 01.007.000):
 //  - 0x9f8b30 (DCB) / 0x9f8930 (ACB): const de 0x80 bytes = 0x909890(G+0x790): [0] = nverts (*parte), +0x10 V# de
-//    parte+0x1c0 (int 0x70) = INDICES, +0x20 V# parte+0x1e8 (int 0x7a), +0x30 V# *(obj+0xf8)+0x10 = PESOS,
+//    parte+0x1c0 (int 0x70) = INDICES, +0x20 V# parte+0x1e8 (int 0x7a) = PESOS (lo que lee
+//    la ISA: S_LOAD_DWORDX8 en const+0x10), +0x30 V# *(obj+0xf8)+0x10 (no lo usa este CS),
 //    +0x40 V# *(obj+0xf8)+0x38, +0x50/+0x60/+0x70 V# de *(sub+0x38)+0x30/+0x40/+0x68 (+k*0x60) = SALIDAS (pos +0x50,
 //    marco +0x70). El V# entero (16 bytes) se copia tal cual: base, stride, num_records, dst_sel y formato son del juego.
 //  - Tabla ud de 0x18 bytes (0x7f9cf0): [0] = *(ctx+0xb0) (pos +0x10, marco +0x80), [1] = *(ctx+0xd0) (const de
@@ -35,6 +36,7 @@ struct Estado {
 	vk::Pipeline            pipe {};
 	uint64_t                n[MCount] {};
 	uint64_t                total = 0, verts = 0;
+	uint32_t                rech_i = 0xffu, rech_f = 0, rech_st = 0, rech_sel = 0, rech_flags = 0; // (ultimo V# rechazado)
 	// Verificacion
 	struct Ranura {
 		VkBuffer      scratch = VK_NULL_HANDLE, rb = VK_NULL_HANDLE;
@@ -227,6 +229,9 @@ void Informe() {
 	            static_cast<unsigned long long>(s.n[MVerifSaltado]), static_cast<unsigned long long>(s.comparadas),
 	            static_cast<unsigned long long>(s.vtot), static_cast<unsigned long long>(s.vdist_pos),
 	            static_cast<double>(s.max_pos), static_cast<unsigned long long>(s.vdist_tan), s.max_tan);
+	if (s.n[MFormato] != 0)
+		std::printf("[piel-pura-nat] ultimo V# rechazado por formato: b%u fmt %u stride %u dst_sel 0x%03x swz/addtid %u\n", s.rech_i,
+		            s.rech_f, s.rech_st, s.rech_sel, s.rech_flags);
 	std::fflush(stdout);
 }
 
@@ -300,17 +305,26 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 		return no(P::MUd);
 	if (gy != 1 || gz != 1 || gx != (nverts + 63u) / 64u || nverts == 0) return no(P::MGrupos);
 	// Los 7 V# en el orden de gpu_piel_pura.comp (b0..b6).
-	const uint64_t at[7] = {t[2] + 0x10, t[2] + 0x30, t[1] + 0x20, t[0] + 0x10, t[0] + 0x80, t[2] + 0x50, t[2] + 0x70};
+	// (ISA cs_4c68b8a405db2693 pc 0x30: S_LOAD_DWORDX8 s4, const+0x10 -> V# de indices en +0x10 y de pesos en +0x20,
+	// los dos BUFFER_LOAD_FORMAT_XYZW de pc 0x3c/0x44. Antes se leia +0x30: otro V#, rechazado siempre por formato.)
+	const uint64_t at[7] = {t[2] + 0x10, t[2] + 0x20, t[1] + 0x20, t[0] + 0x10, t[0] + 0x80, t[2] + 0x50, t[2] + 0x70};
 	ShaderBufferResource v[7];
 	for (int i = 0; i < 7; ++i)
 		if (!Libs::LibKernel::Memory::NativeGuardedRead(v[i].fields, reinterpret_cast<const void*>(at[i]), 16)) return no(P::MUd);
+	const auto rech = [&](int i) {
+		s.rech_i = static_cast<uint32_t>(i), s.rech_f = v[i].RawFormat(), s.rech_st = v[i].Stride();
+		s.rech_sel = v[i].DstSelXYZW(), s.rech_flags = (v[i].SwizzleEnabled() ? 1u : 0u) | (v[i].AddTid() ? 2u : 0u);
+		return no(P::MFormato);
+	};
 	for (int i: {0, 1, 3, 4})
-		if (!P::FormatoCarga(v[i].RawFormat()) || v[i].Stride() == 0) return no(P::MFormato);
+		if (!P::FormatoCarga(v[i].RawFormat()) || v[i].Stride() == 0) return rech(i);
 	const uint32_t fpos = v[5].RawFormat(), ftan = v[6].RawFormat();
-	if (!(fpos == 74 || fpos == 77 || fpos == 71) || !(ftan == 56 || ftan == 65 || ftan == 71 || ftan == 77)) return no(P::MFormato);
-	if (v[5].Stride() == 0 || v[6].Stride() == 0 || v[5].SwizzleEnabled() || v[6].SwizzleEnabled()) return no(P::MFormato);
+	if (!(fpos == 74 || fpos == 77 || fpos == 71)) return rech(5);
+	if (!(ftan == 56 || ftan == 65 || ftan == 71 || ftan == 77)) return rech(6);
+	if (v[5].Stride() == 0) return rech(5);
+	if (v[6].Stride() == 0) return rech(6);
 	for (int i = 0; i < 7; ++i)
-		if (v[i].SwizzleEnabled() || v[i].AddTid()) return no(P::MFormato);
+		if (v[i].SwizzleEnabled() || v[i].AddTid()) return rech(i);
 	if ((v[5].Base48() | v[5].Stride() | v[6].Base48() | v[6].Stride()) % 4 != 0) return no(P::MAlinea);
 	if (v[2].Base48() % 16 != 0) return no(P::MAlinea);
 	for (int i: {0, 1, 3, 4})

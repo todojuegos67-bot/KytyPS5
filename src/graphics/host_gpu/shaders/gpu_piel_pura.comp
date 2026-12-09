@@ -7,7 +7,7 @@
 // alineado; pc.v[b] trae lo que dice el V# que el juego escribio en su RAM (ShaderBufferResource, igual que el emulador):
 //   x = desplazamiento en bytes dentro de lo atado, y = stride, z = num_records, w = formato (7 bits) | dst_sel << 8.
 // Las cargas BUFFER_LOAD_FORMAT se hacen con el formato del V# (ruta generica de abajo); fuera de num_records -> 0.
-// b: 0 indices (const+0x10), 1 pesos (const+0x30), 2 huesos (*(ud+8)+0x20, 3 float4 por hueso, paso 0x30),
+// b: 0 indices (const+0x10), 1 pesos (const+0x20), 2 huesos (*(ud+8)+0x20, 3 float4 por hueso, paso 0x30),
 //    3 posicion de entrada (*(ud+0)+0x10), 4 marco tangente de entrada (*(ud+0)+0x80),
 //    5 posicion de salida (const+0x50, STORE_FORMAT_XYZ), 6 marco tangente de salida (const+0x70, STORE_FORMAT_XYZW).
 layout(local_size_x = 64) in;

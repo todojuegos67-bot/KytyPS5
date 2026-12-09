@@ -22,7 +22,7 @@
 //
 // SHADERS (volcado KYTY_SHADER_DUMP en E:\\dsdump, 12-09; el hash sale del log "Table: CS <dir> (<hash>)"):
 //  - CS 0x269d90e00 = cs_4c68b8a405db2693 (7 buffers, 2 escritos). Hilo i = grupo*64 + lane; sale si i >= nverts
-//    (dword 0 de la constante en *(ud+0x10)). Indices y pesos: V# en const+0x10 y const+0x30 (BUFFER_LOAD_FORMAT_XYZW,
+//    (dword 0 de la constante en *(ud+0x10)). Indices y pesos: V# en const+0x10 y const+0x20 (S_LOAD_DWORDX8; BUFFER_LOAD_FORMAT_XYZW,
 //    formato del V#). 4 influencias: M += w_k * hueso[idx_k], hueso = 3 float4 (filas, paso 0x30) del V# en
 //    *(ud+8)+0x20. Posicion: V# en *(ud+0)+0x10 (XYZ) -> fila_r . (p,1) -> BUFFER_STORE_FORMAT_XYZ al V# const+0x50.
 //    Marco tangente: V# en *(ud+0)+0x80 (XYZW): v = 2c-1, s = sqrt(2-|v|^2), cuaternion -> matriz 3x3, se gira con la
