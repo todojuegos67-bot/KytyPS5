@@ -29,6 +29,15 @@ struct Row {
 
 // clang-format off
 const Row kRows[] = {
+	{"Requiere el Modo PS5 Pro", "Needs PS5 Pro mode"},
+	{"Solo gráficas NVIDIA", "NVIDIA GPUs only"},
+	{"Solo con el reescalador NVIDIA DLSS", "Only with the NVIDIA DLSS upscaler"},
+	{"Elige un reescalador", "Choose an upscaler"},
+	{"Elige una tecnología primero", "Choose a technology first"},
+	{"Juego encontrado", "Game found"},
+	{"Carpeta del juego sin elegir", "Game folder not chosen"},
+	{"CARGANDO", "LOADING"},
+	{"Arriba / abajo: elegir   Intro / X: aceptar   Esc / Círculo: cerrar la lista", "Up / down: choose   Enter / Cross: accept   Esc / Circle: close the list"},
 	{"(sin elegir)", "(not chosen)"},
 	{"Carpeta del juego", "Game folder"},
 	{"Carpeta del juego (la que tiene eboot.bin)", "Game folder (the one with eboot.bin)"},
