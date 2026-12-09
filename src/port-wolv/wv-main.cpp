@@ -300,7 +300,27 @@ int wmain(int argc, wchar_t* argv[]) {
 	// The game's console: everything the emulator prints shows in a console window AND is saved, whole, in
 	// wolverine.log next to the exe (nothing lost: the CRT and Win32 stdout/stderr go to one pipe, a thread copies
 	// every byte to both). A crash also leaves its code and address in the log.
+	// Keep the last runs' logs (a crash with one upscaler is not lost when the next run starts):
+	// wolverine.log = this run, logs\wolverine-1.log = the one before ... logs\wolverine-9.log.
+	{
+		namespace fs = std::filesystem;
+		std::error_code ec;
+		const fs::path  dir = exe_dir / L"logs";
+		fs::create_directories(dir, ec);
+		fs::remove(dir / L"wolverine-9.log", ec);
+		for (int i = 8; i >= 1; i--)
+			fs::rename(dir / (L"wolverine-" + std::to_wstring(i) + L".log"), dir / (L"wolverine-" + std::to_wstring(i + 1) + L".log"), ec);
+		fs::rename(exe_dir / L"wolverine.log", dir / L"wolverine-1.log", ec);
+	}
 	WvStartConsoleAndLog(exe_dir / L"wolverine.log");
+	{
+		// What this run uses, at the top of its own log.
+		std::printf("Wolverine PC: argumentos:");
+		for (const auto& a: plan.args) std::printf(" %s", a.c_str());
+		std::printf("\nWolverine PC: variables:");
+		for (const auto& [k, v]: plan.env) std::printf(" %s=%s", k.c_str(), v.c_str());
+		std::printf("\n");
+	}
 
 	Port::InstallInGameMenu(rt, settings);
 
