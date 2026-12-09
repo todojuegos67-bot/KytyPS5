@@ -106,6 +106,39 @@ const ImageRow    kImageRows[kImageRowCount] = {
     {"alcance_rt_escenario", "Alcance RT del escenario", "Hasta dónde entra el escenario en el ray tracing del juego. Más alto: más detalle, más GPU.",
      {"RayTracingSettings.HibernateRadiusScale", nullptr},
      {"750.0", "500.0", "500.0", "400.0", "300.0"}, {"750", "500", "500", "400", "300"}},
+    // ---- PerfSpec: the values the game itself changes between Fidelity and Performance ----
+    // configs/system/system_PerfSpecs.config (asset 0x813f05645a095881, d/0/config +10238940, 628 bytes, DAT1 51bbb8a5):
+    //  kPS5_30 (Fidelity) sets nothing (every field at its default), kPS5_60 (Performance) only GeometryLodScaleMultiplier=0.75.
+    // Defaults (Ghidra FUN_02aadb00, per-field reset of the PerfSpec type): every multiplier 1.0, CsmLodCountBias 0, clouds on.
+    // FUN_02407440 copies the chosen spec to: 0x0beab5a8 Geometry / 0x0beab5ac General LOD (read by ~35 render sites, live),
+    // PlayerSettings 0x0a917ea8 +0x118 Csm bias, +0x11c shadow dist, +0x120 vol. fog, +0x130/+0x134/+0x138 weather; FUN_024058a0
+    // (hook 0x0bdfa5b8, called by the atmosphere blend FUN_03ebe330) multiplies the atmosphere settings by them.
+    // "PerfSpec.X" is not a commandline.txt section: kernel/gameSettingsGuard.cpp writes these addresses directly.
+    // Alto = Fidelity, Medio = Performance (the game's values); Ultra, Bajo, Minimo: our proposal.
+    {"lod_geometria", "Nivel de detalle de geometría", "Distancia a la que los modelos bajan de detalle. Lo que cambia el juego entre sus modos.",
+     {"PerfSpec.GeometryLodScaleMultiplier", nullptr},
+     {"1.5", "1.0", "0.75", "0.65", "0.5"}, {"x1.5", "x1", "x0.75", "x0.65", "x0.5"}},
+    {"lod_general", "Nivel de detalle general", "Detalle a distancia de todo lo que no es geometría (efectos, vegetación...). Más alto: más GPU.",
+     {"PerfSpec.GeneralLodScaleMultiplier", nullptr},
+     {"1.5", "1.0", "1.0", "0.85", "0.6"}, {"x1.5", "x1", "x1", "x0.85", "x0.6"}},
+    {"cascadas_sombras", "Cascadas de sombras", "Cascadas de sombras del sol que se quitan. 0: todas (máximo del juego). Más: más FPS.",
+     {"PerfSpec.CsmLodCountBias", nullptr},
+     {"0", "0", "0", "1", "2"}, {"-0", "-0", "-0", "-1", "-2"}},
+    {"distancia_sombras", "Distancia de sombras", "Hasta dónde se dibujan las sombras. Más alto: sombras más lejos, más GPU.",
+     {"PerfSpec.ShadowDrawDistMultiplier", nullptr},
+     {"1.5", "1.0", "1.0", "0.85", "0.6"}, {"x1.5", "x1", "x1", "x0.85", "x0.6"}},
+    {"niebla_volumetrica", "Distancia de niebla volumétrica", "Alcance de la niebla y los haces de luz. Más alto: más profundidad, más GPU.",
+     {"PerfSpec.VolumetricFarDistanceMultiplier", nullptr},
+     {"1.5", "1.0", "1.0", "0.85", "0.6"}, {"x1.5", "x1", "x1", "x0.85", "x0.6"}},
+    {"salpicaduras_lluvia", "Salpicaduras de lluvia", "Distancia de las salpicaduras sobre superficies mojadas. Más alto: más efectos.",
+     {"PerfSpec.WeatherVFXSplashRangeMultiplier", nullptr},
+     {"1.5", "1.0", "1.0", "0.85", "0.6"}, {"x1.5", "x1", "x1", "x0.85", "x0.6"}},
+    {"distancia_clima", "Distancia de partículas de clima", "Hasta dónde se ven lluvia y nieve. Más alto: clima más lejos, más GPU.",
+     {"PerfSpec.WeatherParticlesMaxDrawDistanceMultiplier", nullptr},
+     {"1.5", "1.0", "1.0", "0.85", "0.6"}, {"x1.5", "x1", "x1", "x0.85", "x0.6"}},
+    {"densidad_clima", "Densidad de partículas de clima", "Cantidad de gotas y copos. Más alto: lluvia y nieve más densas, más GPU.",
+     {"PerfSpec.WeatherParticlesDensityMultiplier", nullptr},
+     {"1.25", "1.0", "1.0", "0.85", "0.5"}, {"x1.25", "x1", "x1", "x0.85", "x0.5"}},
 };
 
 const GraphicsMode kGraphicsModes[] = {
@@ -594,7 +627,8 @@ bool ApplyGameCommandLine(const Settings& s, std::string* error) {
 		int             lv = LevelIndex(s.image[i]);
 		if (lv < 0) lv = 1;
 		for (const char* f: r.fields)
-			if (f != nullptr) block += std::string("{ ") + f + "=" + r.values[lv] + " }\r\n";
+			if (f != nullptr && std::strncmp(f, "PerfSpec.", 9) != 0) // PerfSpec.*: only in memory (gameSettingsGuard)
+				block += std::string("{ ") + f + "=" + r.values[lv] + " }\r\n";
 	}
 	block += std::string(kBlockEnd) + (!existed ? kTagNew : (sep ? kTagSep : "")) + "\r\n";
 	if (!WriteAll(file, base + block, error)) return false;

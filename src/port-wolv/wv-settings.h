@@ -57,7 +57,7 @@ struct ImageRow {
 	const char* shown[kLevelCount];   // as shown in the menu
 };
 extern const ImageRow kImageRows[];
-constexpr int         kImageRowCount = 12;
+constexpr int         kImageRowCount = 20;
 
 // Graphics modes ("Modo grafico"): every Imagen row at one level plus the 3D resolution (Ultra / PS5 Calidad 4K,
 // PS5 Rendimiento 1440p, Optimizado 1080p, PC bajos recursos 720p). They never touch the upscaler, its quality, the
@@ -107,7 +107,8 @@ struct Settings {
 	bool        hide_cursor  = true;     // ocultar_cursor: --hide-cursor
 	// [Graficos]
 	std::string graphics_mode = "ps5-calidad"; // modo_grafico (kGraphicsModes) or "personalizado"
-	std::string image[kImageRowCount] = {"alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto"}; // kImageRows[i].key
+	std::string image[kImageRowCount] = {"alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto",
+	                                     "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto"}; // kImageRows[i].key
 	std::string res3d         = "2160";  // resolucion_3d ([Imagen]): set by the mode, own row in Personalizado
 	bool        pro_mode      = false;   // modo_ps5_pro: --trinity
 	bool        raytracing    = true;    // ray_tracing: the game's option 80 (VisualAdvancedRayTracingEnabled)

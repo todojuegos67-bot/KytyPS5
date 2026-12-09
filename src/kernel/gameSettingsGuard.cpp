@@ -117,10 +117,43 @@ std::vector<Target> Parse(const std::string& spec) {
 	return v;
 }
 
+// "PerfSpec.X": the PerfSpec values the game applies (Ghidra, eboot PPSA03671 v01.001.005).
+//  configs/system/system_PerfSpecs.config: kPS5_30 (Fidelity) = defaults, kPS5_60 (Performance) = GeometryLod 0.75.
+//  PerfSpec type (schema crc 0x7981b10, types 0x7981b4c, offsets 0x7981bc0; defaults FUN_02aadb00): +0x8 Spec,
+//  +0xc GeometryLod, +0x10 GeneralLod, +0x14 CsmLodCountBias (int), +0x18 ShadowDrawDist, +0x1c VolumetricFar,
+//  +0x20 WeatherSplash, +0x24 WeatherMaxDrawDist, +0x28 WeatherDensity, +0x2c..0x2f clouds (bool), +0x30/+0x34 env probe.
+//  FUN_02407440 (PlayerSettings apply) copies the spec of DAT_0bf74ed0 to the addresses below; the LOD pair is read by the
+//  renderer every frame (vmulss [0x0beab5a8/ac], ~35 sites), the rest by FUN_024058a0 (hook 0x0bdfa5b8) that the
+//  atmosphere blend FUN_03ebe330 calls: CSM count -= bias (if count > bias + 1), shadow / fog / weather *= multiplier.
+struct PerfSpecField {
+	const char* name;
+	uint64_t    addr;
+	uint8_t     kind;
+};
+constexpr PerfSpecField kPerfSpecFields[] = {
+    {"GeometryLodScaleMultiplier", 0x0beab5a8, 0x08},
+    {"GeneralLodScaleMultiplier", 0x0beab5ac, 0x08},
+    {"CsmLodCountBias", 0x0a917ea8 + 0x118, 0x06},
+    {"ShadowDrawDistMultiplier", 0x0a917ea8 + 0x11c, 0x08},
+    {"VolumetricFarDistanceMultiplier", 0x0a917ea8 + 0x120, 0x08},
+    {"WeatherVFXSplashRangeMultiplier", 0x0a917ea8 + 0x130, 0x08},
+    {"WeatherParticlesMaxDrawDistanceMultiplier", 0x0a917ea8 + 0x134, 0x08},
+    {"WeatherParticlesDensityMultiplier", 0x0a917ea8 + 0x138, 0x08},
+};
+
 // Section and field through the game's own tables (as FUN_03a147b0 does).
 bool Resolve(Target* t) {
 	const size_t dot = t->name.find('.');
 	if (dot == std::string::npos) return false;
+	if (t->name.compare(0, dot, "PerfSpec") == 0) {
+		for (const auto& f: kPerfSpecFields)
+			if (t->name.compare(dot + 1, std::string::npos, f.name) == 0) {
+				t->addr = g_base + f.addr;
+				t->kind = f.kind;
+				return true;
+			}
+		return false;
+	}
 	uint32_t count = 0;
 	uint64_t arr   = 0;
 	if (!Get(g_base + kRegCount, &count) || !Get(g_base + kRegArray, &arr) || count == 0 || arr == 0) return false;
