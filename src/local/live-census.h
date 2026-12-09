@@ -59,8 +59,8 @@ inline constexpr const char* DispatchPhaseNames[Phases] = {"program", "consume",
                                                            "rebind_buffers", "rebind_images", "commit", "barrier", "table", "linear_copy",
                                                            "lock", "p13", "p14", "p15"};
 inline constexpr const char* DrawPhaseNames[Phases] = {"start", "color_target", "depth_target", "programs", "bindings",
-                                                       "vertex_buffers", "pipeline", "begin_rendering", "complete", "p9",
-                                                       "p10", "p11", "p12", "p13", "p14", "p15"};
+                                                       "vertex_buffers", "pipeline", "begin_rendering", "complete", "pipe_try",
+                                                       "pipe_wait", "p11", "p12", "p13", "p14", "p15"};
 inline constexpr const char* KindNames[Kinds] = {"dispatch", "draw", "xpr", "dispatch_phase", "gpu_wait_c", "readback_wait_c",
                                                  "sync_download", "programs", "gather", "queue_run", "srt", "command_sync",
                                                  "draw_phase", "barrier", "guest_command", "submission"};

@@ -1825,6 +1825,9 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	// KYTY_ASYNC_DRAW_PIPELINES: the pipeline before anything is recorded, so a draw whose pipeline
 	// is still compiling can be dropped (nothing of it reached the command buffer yet).
+	// (bindings-desglose) draw.bindings was the descriptors plus the pipeline lookup and its wait: the lookup and
+	// the compile request are draw.pipe_try, the spin on a compiling pipeline draw.pipe_wait (SLOW Frame line).
+	LiveCensus::MarkDrawPhase(9);
 	PipelineCache::Pipeline* async_pipeline = nullptr;
 	// Full-screen passes (a triangle or a quad: fog, lighting, post effects) keep the blocking compile:
 	// skipping one leaves its render target stale for later passes (visible glitches), and they are
@@ -1900,6 +1903,7 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		if (async_pipeline == nullptr && waited < AsyncDrawWait() && BindNoSpin() && g_bind_spin_blocked) {
 			++g_bind_avoided;
 		} else if (async_pipeline == nullptr && waited < AsyncDrawWait()) {
+			LiveCensus::MarkDrawPhase(10);
 			const auto waiting  = cache.PipelineWaiting();
 			const auto start    = std::chrono::steady_clock::now();
 			const auto deadline = start + (AsyncDrawWait() - waited);
@@ -1911,6 +1915,7 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			waited += spent;
 			LiveCounters::Add(LiveCounters::AsyncDrawWaitUs, static_cast<uint64_t>(spent.count()));
 			g_bind_wait_us += static_cast<uint64_t>(spent.count());
+			LiveCensus::MarkDrawPhase(9);
 			async_pipeline = try_create();
 			if (async_pipeline == nullptr) g_bind_spin_blocked = true;
 		}
@@ -1922,6 +1927,7 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}();
 		if (async_pipeline == nullptr && ligero_sin_saltos) {
 			// (The worker already has it: waited for, not compiled twice. Bounded: past 2 s, the blocking compile.)
+			LiveCensus::MarkDrawPhase(10);
 			const auto waiting  = cache.PipelineWaiting();
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
 			while (waiting != nullptr && !waiting->load(std::memory_order_acquire) &&
