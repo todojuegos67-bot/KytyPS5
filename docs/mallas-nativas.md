@@ -87,3 +87,12 @@ fueron a la cache del emulador (duplicado), VRAM / RAM de sistema / RAM del jueg
   _PipelineCache/local/mallas-historial.bin: la 1.a visita de un mapa en una sesion nueva tambien lo usa si ya se vio antes.
   Solo lo dibujado: VRAM ~ la de =1 (43 MiB), no el gigabyte de =2.
 - HIPOTESIS a validar en el log: tirones de la llegada al Nexo <= 10; "encoladas al crear por historial" vs "dibujadas luego".
+
+## 12-09d (log 20261209-061111-262, Boletaria -> Nexo -> Boletaria)
+- "dibujadas luego 0" era un fallo de la MEDIDA: las encoladas por historial ya tienen VkBuffer (Adoptar) en su primer
+  draw y Lookup las devuelve por el camino compartido, antes de donde se contaban. Ahora se cuentan ahi. El historial si
+  actua: 1659 encoladas al crear y 2005 envueltas en 4.9 ms en total.
+- "en el sitio la mayor 2.05 ms" con tope 0.5 ms: PrepareOne reserva con VMA (vkAllocateMemory en el render hasta 1.89 ms
+  en ese log) y toma el candado exclusivo; no se puede acotar antes. En el sitio queda APAGADO (KYTY_MALLAS_SITIO=1).
+- Picos: 196.9 ms = fotograma de llegada (545 MB de subidas, gpu_wait 92.9 ms; sin PURAS el mismo fotograma 147 ms con
+  540 MB); 114.9 ms = pantalla de carga (idle 43 ms, cpu 15 ms). Ninguno es de mallas (MiB de mallas: 51 en total).

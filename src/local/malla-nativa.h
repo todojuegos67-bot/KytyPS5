@@ -213,7 +213,7 @@ inline bool PurasOn() {
 		const bool  yes = v != nullptr && (v[0] == '1' || v[0] == '2') && On();
 		std::printf("[mallas-puras] KYTY_MALLAS_PURAS=%c (malla-nativa %d): %s\n", v != nullptr ? v[0] : '0', On() ? 1 : 0,
 		            yes ? (v[0] == '2' ? "ENCENDIDO (=2): mallas subidas a su VkBuffer al crearlas el juego (0xaa06a0)"
-		                               : "ENCENDIDO: cada malla a su VkBuffer en su PRIMER uso, preparada en el sitio (sin cache del emulador)")
+		                               : "ENCENDIDO: cada malla a su VkBuffer en su PRIMER uso (Preparer; en el sitio solo con KYTY_MALLAS_SITIO=1)")
 		                : "apagado (mallas preparadas en su primer uso de la GPU, como antes)");
 		std::fflush(stdout);
 		return yes;
@@ -245,6 +245,19 @@ inline bool HistorialOn() {
 			std::printf("[mallas-puras] historial (KYTY_MALLAS_HISTORIAL=%c): %s\n", v != nullptr ? v[0] : '1',
 			            yes ? "ENCENDIDO: mallas ya dibujadas antes se preparan en el Preparer al crearlas" : "apagado");
 		return yes;
+	}();
+	return on;
+}
+
+// (12-09d) Preparacion en el sitio (hilo de render, primer uso): APAGADA por defecto (KYTY_MALLAS_SITIO=1 la enciende).
+// Log 20261209-061111-262: la mayor 2.05 ms pese al tope de 0.5 ms/16 ms: PrepareOne reserva con VMA (vkAllocateMemory en
+// el render hasta 1.89 ms en ese log) y toma el candado exclusivo del registro (alta/baja del hilo del juego): su coste no
+// se puede acotar antes de hacerlo. Sin ella el primer uso va al Preparer (ese uso, por la cache del emulador, como sin
+// PURAS) y el render solo envuelve (Adoptar: 2005 en 4.9 ms en ese log).
+inline bool SitioOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MALLAS_SITIO");
+		return v != nullptr && v[0] == '1';
 	}();
 	return on;
 }
@@ -938,6 +951,10 @@ inline void* Lookup(uint64_t vaddr, uint64_t size, uint64_t* page_lo, Finish&& f
 			return nullptr;
 		}
 		if (b.gpu != nullptr) {
+			// (12-09d) Las encoladas por historial ya tienen VkBuffer (Adoptar) en su primer draw: se cuentan aqui (antes
+			// solo en el camino exclusivo, al que nunca llegan: "dibujadas luego 0" en el log 061111).
+			if (b.hist && !std::atomic_ref<bool>(const_cast<bool&>(b.drawn)).exchange(true, std::memory_order_relaxed))
+				r.p_hist_drawn.fetch_add(1, std::memory_order_relaxed);
 			// (fase 1i) Cada SigEvery usos: la firma sigue siendo la del VkBuffer? (Lookup: solo el hilo de render)
 			if (vaddr + size > b.end) r.served_past_end.fetch_add(1, std::memory_order_relaxed); // (fase 1j, hip. 2)
 			const uint32_t add = 1u + carry;
@@ -1011,7 +1028,7 @@ inline void* Lookup(uint64_t vaddr, uint64_t size, uint64_t* page_lo, Finish&& f
 		// (primer uso por la GPU: al Preparer; este uso, por el camino normal)
 		// (MALLAS-PURAS=1) Preparada AQUI (lectura del bloque, VRAM visible + memcpy) con tope de 1 ms de cada 16 ms: este uso
 		// ya sale por su VkBuffer y la cache del emulador no hace su copia. Pasado el tope, al Preparer (contado).
-		if (!b.queued && b.budget_fails == 0 && PurasOn() && !PurasAnticipado()) {
+		if (!b.queued && b.budget_fails == 0 && PurasOn() && !PurasAnticipado() && SitioOn()) {
 			thread_local auto    ventana = std::chrono::steady_clock::now();
 			thread_local int64_t gastado = 0;
 			const auto           t0      = std::chrono::steady_clock::now();
