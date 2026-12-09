@@ -145,6 +145,15 @@ struct Cuenta {
 	std::atomic<float>    slope {0}, cte {0};
 };
 Cuenta g_c[4];
+// (12-09j) skin_gpu: desglose de por que una submalla con skinning de GPU va al juego (todas las cascadas, draws acumulados)
+enum SkinMot : uint32_t { SkSelloOtro, SkTabla, SkBytes, SkNverts, SkAlinea, SkVieja, SkinMotN };
+constexpr const char* kSkinMot[SkinMotN] = {"sello de otro contador", "sin salida en piel-sombras", "salida corta", "menos vertices",
+                                            "sin alinear", "salida vieja"};
+std::atomic<uint64_t> g_skin_mot[SkinMotN] {};
+std::atomic<uint64_t> g_skin_nat_sello_viejo {0}, g_skin_nat_por_tabla {0}; // (nativas: sin dispatch este fotograma / sin bit de mascara)
+constexpr uint64_t    kPielVentana = 120; // (fotogramas de render: solo acota entradas muy viejas; la validez la da Muere)
+// (12-09j) animada: por que FuenteDe no tiene la fuente (todas las cascadas)
+std::atomic<uint64_t> g_fu_nunca {0}, g_fu_otro_fot {0}, g_fu_bytes {0};
 
 // ---- clasificacion de programas por direccion del sce::Agc::Shader (cabecera leida una vez por direccion) ----
 // (12-09b) PS de fundido por distancia (render-nativo.h ClaseDePs, desensamblados llvm-mc gfx1013): con su interruptor a 0
@@ -305,7 +314,13 @@ Clase ClaseDe(uint64_t shader, bool ps, uint64_t* hash_out = nullptr, uint32_t* 
 			// (render-nativo.h ShadowVsInst / ShadowVsQuat: la misma posicion que gpu_rn_sombras.vert)
 			static constexpr struct { uint64_t h; uint32_t dw; } kMat[] = {
 			    {0xe4c165dcd83b4abcull, 93}, {0x616745d3501f6db6ull, 95}, {0x9c5f1fe2d67ef309ull, 75},
-			    {0x256bc396593a5d4dull, 83}, {0x6eae0a36b904060bull, 82}, {0x801ac7ec765c979aull, 91}};
+			    {0x256bc396593a5d4dull, 83}, {0x6eae0a36b904060bull, 82}, {0x801ac7ec765c979aull, 91},
+			    // (12-09j) variantes de los "VS codigo" del log 20261209-130829-348 (llvm-mc gfx1013): misma posicion que
+			    // gpu_rn_sombras.vert operacion por operacion (instancia (s10 & 0xffff) + instance_id en el V# de lista[2]+0x10,
+			    // filas +0/+16/+32, posicion lista[0]+0x10 xyz; mundo ((w + z*c) + y*b) + x*a; camara +0xc0 y +0x1c0 con v_mad/
+			    // v_mac sin fusionar). Solo cambia lo que exportan en param0/param1 (UV de +0x40/+0x50), que el PS nulo o de
+			    // fundido apagado no lee; con un PS que muestrea, LayDe = LNada -> al juego por "par VS/PS".
+			    {0x0e82b5e2d42d908bull, 98}, {0x4898d9a2e7a51604ull, 100}, {0xb25135658f777dccull, 88}};
 			for (const auto& k: kMat)
 				if (h == k.h && dw == k.dw) r = CMatriz;
 			if (h == 0xbdce6da36e0d4c87ull && dw == 142) r = CCuat;
@@ -802,6 +817,9 @@ uint64_t FuenteDe(uint64_t sub, uint32_t sello, uint32_t fot, uint64_t vbytes, s
 			return it->second.src;
 		}
 	}
+	if (it == g_fu.por_sub.end()) g_fu_nunca.fetch_add(1, std::memory_order_relaxed); // (12-09j) nunca vista en la cola
+	else if (it->second.fot != sello) g_fu_otro_fot.fetch_add(1, std::memory_order_relaxed);
+	else g_fu_bytes.fetch_add(1, std::memory_order_relaxed);
 	g_fu.quiero[sub] = fot;
 	g_fu.faltan.fetch_add(1, std::memory_order_relaxed);
 	return 0;
@@ -1038,14 +1056,19 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 				if (!LeeN(mk, piel + 8, 8)) return mal(MOtro);
 				if ((((mk[0] | mk[1]) >> (static_cast<uint32_t>(sub_i) & 31u)) & 1u) != 0) modo_v = 3;
 			}
-			if (ult > fot) return mal(modo_v == 3 ? MSkinGpu : MAnimada); // (sello de otro contador: al juego)
+			if (ult > fot) { // (sello de otro contador: al juego)
+				if (modo_v == 3) g_skin_mot[SkSelloOtro].fetch_add(1, std::memory_order_relaxed);
+				return mal(modo_v == 3 ? MSkinGpu : MAnimada);
+			}
 			uint64_t copias = 0;
 			if (!Lee(copias, sub + 0x30) || copias == 0) return mal(MOtro);
 			vtab   = copias + (st[0] < st[1] ? 0x60u : 0u);
 			sello  = ult;
 			if (modo_v == 3) {
-				// (skinning) la salida nativa del compute de ESTE fotograma (0x9f8930 sube el sello a fot al encolarlo)
-				if (ult != fot) return mal(MSkinGpu);
+				// (12-09j) ult < fot: este fotograma NO se encolo el compute de esta submalla; la copia k mas reciente (la que
+				// tambien lee el draw del juego: mismo k de arriba) tiene la pose de `ult`, en el MISMO VkBuffer de la cache que
+				// escribio su ultimo dispatch. Leerla da exactamente lo que dibuja el juego: nativo (antes al juego = alternaba).
+				if (ult != fot) g_skin_nat_sello_viejo.fetch_add(1, std::memory_order_relaxed);
 			} else if (ult + kMargen <= fot) {
 				modo_v = 1;
 				k.anim_vieja.fetch_add(1, std::memory_order_relaxed);
@@ -1233,6 +1256,13 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	d.ib = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vi.buffer));
 	d.io = vi.offset;
 	const uint64_t vbytes = uint64_t {v[2]} * 12u;
+	if ((modo_v == 1 || modo_v == 2) && PielSombras::Conocida(vbase)) {
+		// (12-09j) "animada" cuya posicion es la SALIDA de un compute de skinning (piel-sombras la conoce por su base): sus
+		// vertices solo existen en la GPU (0xabe120 no tiene entrada 0xb para ella: por eso FuenteDe nunca la tenia, log
+		// 130829: copias 0, servidas 0, pedidas 267467). La mascara *(mesh+0x150)+8/+0xc no la marca; se trata como skinning.
+		modo_v = 3;
+		g_skin_nat_por_tabla.fetch_add(1, std::memory_order_relaxed);
+	}
 	if (modo_v == 0) {
 		const MallasPuras::Vista vv = MallasPuras::Buscar(vbase, vbytes); // (posicion estatica de la CMesh)
 		if (!vv) {
@@ -1253,16 +1283,28 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		// el skinning publico en ESTE fotograma del juego el VkBuffer estable que su dispatch escribe; ese dispatch va en la
 		// DCB antes del ancla de la cascada (0xabe120 antes de 0xa13e60) y la barrera compute -> vertex esta al abrir la
 		// lista. Sin los dos: al juego (nunca la pose de otro fotograma: sin parpadeo).
-		PielPuraHechoInfo pi;
-		const uint64_t    fr    = PielPuraFotogramaRender();
-		uint64_t          clave = 0;
-		// (12-09f) Gate 2 = el VkBuffer REAL de la cache donde el compute escribe (via b de piel-sombras.h, sin copia); el
-		// sello == fot de arriba asegura que el compute de ESTE fotograma esta encolado antes del ancla.
-		if (!PielPuraHecho(vbase, &pi) || pi.fotograma == 0 || pi.fotograma + 1 < fr || pi.nverts < v[2] ||
-		    !PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave))
+		// (12-09j) PUERTA NUEVA. Antes: PielPuraHecho(vbase).fotograma + 1 >= fr y Buscar con el mismo plazo. Fallaba por el
+		// k: la base es la de la copia k (0x9f8380: k alterna 0/1 cada fotograma), asi que su ultimo dispatch fue hace DOS
+		// fotogramas del juego, y el hilo de render va 0..2 fotogramas por detras del hilo del juego que graba la sombra:
+		// fot_alta + 1 < fr casi la mitad de las veces -> al juego un fotograma si y otro no (las 311 alternancias skin_gpu).
+		// Lo que de verdad asegura el resultado del juego: la sombra lee como vertex buffer el MISMO VkBuffer de la cache en
+		// el que el compute de ESTE fotograma (en la DCB antes del ancla; barrera compute -> vertex al abrir la lista)
+		// escribe la pose; mientras la cache no lo sustituya (Muere lo saca de la tabla), sea nativo o del emulador el
+		// dispatch, la sombra ve la misma pose que el draw del juego. El plazo solo acota entradas muy viejas (kPielVentana).
+		const uint64_t   fr    = PielPuraFotogramaRender();
+		uint64_t         clave = 0;
+		PielSombras::Por por   = PielSombras::Por::Ok;
+		if (!PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, kPielVentana, &por)) {
+			const SkinMot sm = por == PielSombras::Por::Bytes ? SkBytes : por == PielSombras::Por::Vieja ? SkVieja : por == PielSombras::Por::Alinea ? SkAlinea : SkTabla;
+			g_skin_mot[sm].fetch_add(1, std::memory_order_relaxed);
 			return mal(MSkinGpu);
+		}
 		s.pieles.push_back(clave);
-		if (d.vo % 4 != 0) return mal(MIndice);
+		PielPuraHechoInfo pi;
+		if (PielPuraHecho(vbase, &pi) && pi.fotograma != 0 && pi.nverts != 0 && pi.nverts < v[2]) { // (dispatch con menos vertices)
+			g_skin_mot[SkNverts].fetch_add(1, std::memory_order_relaxed);
+			return mal(MSkinGpu);
+		}
 	} else { // (12-09c) vieja o reciente: Copia propia subida desde la FUENTE de la cola (nunca del destino en la RAM)
 		// (12-09g) la fuente del fotograma `sello` anotada en GanchoCola (viva si es de este fotograma, o la copia propia
 		// hecha entonces si una cascada la habia pedido); nunca el destino
@@ -1403,8 +1445,13 @@ struct Estabs {
 	std::atomic<uint64_t>               retenidos {0}, caidas {0};
 };
 Estabs             g_es;
-constexpr uint32_t kPegajoso    = 30;
-constexpr uint32_t kPegajosoMax = 960;
+// (12-09j) RETENCION CORTA y solo donde el resultado puede ser distinto. Log 130829: 30..960 fotogramas doblando en cada
+// recaida dejaban 269.856 draws retenidos en el juego. El parpadeo venia de alternar con resultados DISTINTOS (pose de otro
+// fotograma); si el nativo da lo mismo que el juego (posicion exacta, mismo PS), alternar no se ve. Retienen solo las caidas
+// cuya causa es la POSE (animada: fuente de otro fotograma; skin_gpu: salida no localizable), 8 fotogramas fijos, sin
+// doblar. Las caidas transitorias (textura ocupada, malla aun subiendose, PS/VS, carga...) no retienen.
+constexpr uint32_t kPegajoso = 8;
+inline bool        Retiene(Motivo m) { return m == MAnimada || m == MSkinGpu; }
 
 bool Anotar(Cas& s, uint64_t e) {
 	uint64_t item = 0, it[3] {};
@@ -1436,10 +1483,9 @@ bool Anotar(Cas& s, uint64_t e) {
 	std::lock_guard lk(g_es.mx);
 	Estab&          st = g_es.m[clave];
 	if (seguido && ant.nat != nat) g_es.alt[nat ? MotivosN : t_mot].fetch_add(1, std::memory_order_relaxed);
-	if (!nat && st.nat && st.fot + 1u >= fot) { // (caida desde nativo: al juego varios fotogramas seguidos)
-		st.caidas = static_cast<uint8_t>(st.caidas < 5 ? st.caidas + 1 : 5);
-		const uint32_t n = kPegajoso << (st.caidas - 1u);
-		st.juego_hasta = fot + (n < kPegajosoMax ? n : kPegajosoMax);
+	if (!nat && st.nat && st.fot + 1u >= fot && Retiene(t_mot)) { // (caida desde nativo por la pose: al juego 8 fotogramas)
+		st.caidas = static_cast<uint8_t>(st.caidas < 255 ? st.caidas + 1 : 255);
+		st.juego_hasta = fot + kPegajoso;
 		g_es.caidas.fetch_add(1, std::memory_order_relaxed);
 	}
 	st.fot = fot, st.nat = nat;
@@ -1771,6 +1817,18 @@ void Informe() {
 		            static_cast<unsigned long long>(g_fu.sin_sitio.load()), static_cast<double>(g_fu.copia_vivos) / 1048576.0,
 		            static_cast<unsigned long long>(g_fu.servidas_copia.load()), static_cast<unsigned long long>(g_fu.servidas_vivas.load()),
 		            static_cast<unsigned long long>(g_fu.faltan.load()));
+		std::printf("[sombras-puras] (12-09j) animada sin fuente: submalla nunca vista en la cola %llu, vista con otro fotograma %llu, "
+		            "bytes distintos %llu | animadas que eran salida de skinning (a nativo por piel-sombras) %llu\n",
+		            static_cast<unsigned long long>(g_fu_nunca.load()), static_cast<unsigned long long>(g_fu_otro_fot.load()),
+		            static_cast<unsigned long long>(g_fu_bytes.load()), static_cast<unsigned long long>(g_skin_nat_por_tabla.load()));
+		char   sk[400] {};
+		size_t a4 = 0;
+		for (uint32_t m = 0; m < SkinMotN && a4 < sizeof(sk) - 60; ++m)
+			a4 += static_cast<size_t>(std::snprintf(sk + a4, sizeof(sk) - a4, " %s %llu |", kSkinMot[m], static_cast<unsigned long long>(g_skin_mot[m].load())));
+		std::printf("[sombras-puras] (12-09j) skin_gpu al juego por motivo (draws acumulados):%s nativas sin dispatch este fotograma (misma "
+		            "pose que el juego) %llu | sustituidos en vuelo %llu\n",
+		            sk, static_cast<unsigned long long>(g_skin_nat_sello_viejo.load()),
+		            static_cast<unsigned long long>(PielSombras::G().sustituidos.load(std::memory_order_relaxed)));
 	}
 	std::fflush(stdout);
 }

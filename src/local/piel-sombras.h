@@ -112,19 +112,32 @@ inline bool Usado(VkBuffer buf) {
 	std::lock_guard lk(g.mx);
 	return g.usos.find(H(buf)) != g.usos.end() || g.fijas.find(H(buf)) != g.fijas.end();
 }
-// (sombras, hilo del juego) la salida nativa de `base` si es del fotograma de render `fr` o el anterior; fija el VkBuffer.
-// `ficha` para Soltar.
-inline bool Buscar(uint64_t base, uint64_t fr, uint64_t bytes, VkBuffer& b, VkDeviceSize& o, uint64_t& ficha) {
+// (sombras, hilo del juego) la salida de `base` (VkBuffer de la cache que escribe su compute de skinning); fija el VkBuffer.
+// `ficha` para Soltar. (12-09j) `ventana`: fotogramas de render que puede tener el ultimo Alta (antes 1: fallaba por el k
+// que alterna y el desfase juego/render; lo que asegura la pose es que el VkBuffer siga siendo el del rango: Muere).
+enum class Por : uint8_t { Ok, Tabla, Vieja, Bytes, Alinea };
+inline bool Buscar(uint64_t base, uint64_t fr, uint64_t bytes, VkBuffer& b, VkDeviceSize& o, uint64_t& ficha, uint64_t ventana = 1,
+                   Por* por = nullptr) {
 	Tabla&          g = G();
 	std::lock_guard lk(g.mx);
 	auto            it = g.t.find(base);
-	if (it == g.t.end() || it->second.fot == 0 || it->second.fot + 1 < fr || it->second.stride != 12 ||
-	    it->second.bytes < bytes || it->second.buf == VK_NULL_HANDLE || it->second.offset % 4 != 0)
-		return false;
+	Por             r  = Por::Ok;
+	if (it == g.t.end() || it->second.fot == 0 || it->second.buf == VK_NULL_HANDLE || it->second.stride != 12) r = Por::Tabla;
+	else if (it->second.fot + ventana < fr) r = Por::Vieja;
+	else if (it->second.bytes < bytes) r = Por::Bytes;
+	else if (it->second.offset % 4 != 0) r = Por::Alinea;
+	if (por != nullptr) *por = r;
+	if (r != Por::Ok) return false;
 	b = it->second.buf, o = it->second.offset, ficha = H(b);
 	++g.fijas[ficha];
 	g.hay_fijas.store(true, std::memory_order_release);
 	return true;
+}
+// (12-09j) true si `base` es salida de un compute de skinning conocida (para clasificar submallas sin bit de mascara).
+inline bool Conocida(uint64_t base) {
+	Tabla&          g = G();
+	std::lock_guard lk(g.mx);
+	return g.t.find(base) != g.t.end();
 }
 inline void Soltar(uint64_t ficha) {
 	Tabla&          g = G();
