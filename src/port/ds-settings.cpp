@@ -77,8 +77,8 @@ const Choice kDlssPresets[] = {{"auto", "DLSS auto"}, {"K", "DLSS 4 (K)"}, {"L",
 const int    kDlssPresetCount = 4;
 const Choice kQualities[] = {{"ultra", "Ultra"}, {"standard", "Máximo"}, {"high", "Alto"}, {"low", "Medio"}, {"optimizado", "Optimizado"}, {"lowest", "Bajo"}}; // draw distance (LOD)
 const int    kQualityCount = 6;
-const Choice kTextureReduce[] = {{"0", "Máximo"}, {"h", "Alto"}, {"1", "Medio"}, {"o", "Optimizado"}, {"2", "Bajo"}};
-const int    kTextureReduceCount = 5;
+const Choice kTextureReduce[] = {{"completo", "Ultra (completas)"}, {"0", "Máximo"}, {"h", "Alto"}, {"1", "Medio"}, {"o", "Optimizado"}, {"2", "Bajo"}};
+const int    kTextureReduceCount = 6; // (modo-grafico) "completo": enteras de verdad (KYTY_TEXTURE_REDUCE=0, sin el paso a "h")
 const Choice kShadows[] = {{"maximo", "Máximo"}, {"alto", "Alto"}, {"medio", "Medio"}, {"optimizado", "Optimizado"}, {"bajo", "Bajo"}, {"muy-bajo", "Muy bajo"}};
 const int    kShadowCount = 6;
 // (sombras-muy-bajo) [Ghidra] Sombras "Muy bajo": RenderShadowCascade FUN_00a13e60 calls the VirtualGeometry shadow
@@ -337,8 +337,13 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	// (sim-equipo) The test module; the old switch counts as VRAM 8 GB. Bad values: "real".
 	str("sim_cpu", s->sim_cpu);
 	str("calidad_general", s->calidad);
-	str("modo_ps5", s->ps5_mode); // (modo-ps5)
-	if (s->ps5_mode != "rendimiento" && s->ps5_mode != "calidad") s->ps5_mode = "personalizado";
+	str("modo_ps5", s->ps5_mode);     // (modo-ps5) the old key, still read
+	str("modo_grafico", s->ps5_mode); // (modo-grafico) the new one wins
+	{
+		bool known = false;
+		for (int i = 0; i < kPs5ModeCount; i++) known = known || s->ps5_mode == kPs5Modes[i].id;
+		if (!known) s->ps5_mode = "personalizado";
+	}
 	boo("equipo_modesto", s->equipo_modesto);
 	s->equipo_modesto = false; // ("Equipo modesto" quitado del lanzador: un valor guardado ya no lo enciende)
 	str("sim_ram", s->sim_ram);
@@ -619,7 +624,7 @@ std::string SettingsText(const Settings& s) {
 	  << "sim_cpu_vieja=" << b(s.sim_cpu_vieja) << "\n"
 	  << "calidad_general=" << s.calidad << "\n"
 	  << "; Modo PS5: personalizado, rendimiento (PS5 Rendimiento: 3D 1440p de 4K), calidad (PS5 Calidad: 3D nativo); sin tope de FPS\n"
-	  << "modo_ps5=" << Ps5ModeOf(s) << "\n"
+	  << "modo_grafico=" << Ps5ModeOf(s) << "\n"
 	  << "equipo_modesto=" << b(s.equipo_modesto) << "\n"
 	  << "sim_ram=" << s.sim_ram << "\n"
 	  << "simular_vram_6gb=" << b(s.simulate_vram6) << "\n"
@@ -1757,7 +1762,13 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	}
 	// (11-11) "Maximo" runs as "Alto" (one level left out of the >= 2048 textures): whole streamed textures still showed
 	// the Nexus floor / candle glitch on cards of 12 GB and more.
-	env.Set("KYTY_TEXTURE_REDUCE", texture == "1" || texture == "2" || texture == "o" ? texture : "h");
+	// (modo-grafico) "completo" (Ultra): enteras de verdad, KYTY_TEXTURE_REDUCE=0 sin capar (puede volver el fallo del Nexo).
+	{
+		const char* tr = texture == "1" || texture == "2" || texture == "o" ? texture.c_str() : texture == "completo" ? "0" : "h";
+		env.Set("KYTY_TEXTURE_REDUCE", tr);
+		std::printf("[texturas] KYTY_TEXTURE_REDUCE=%s (texturas=%s)\n", tr, texture.c_str());
+		std::fflush(stdout);
+	}
 	env.Default("KYTY_UNMAP_PROTECT_SKIP", "1");
 	env.Set("KYTY_DRIVER_CACHE_KEY", DriverCacheKey(s));
 	env.Set("KYTY_SHADER_WARMUP_ONLY", "");
@@ -2330,8 +2341,11 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 // r_Wants4K WantsHigh (mode 3), TargetFramesPerSecond 60; renderconfig_ps5_high.txt: cascades 2, IBL Full, 18 / 0.02 /
 // 15 / 3, WantsSuperHigh (mode 4), 30. Everything else is the render-config's own init (FUN_00944bc0; sun cascades
 // 250 / 2.6 / 8 / 24 / 100 / 900 read through CascadedShadows 0xa11220): in the port, every level "de serie".
-const Choice kPs5Modes[] = {{"personalizado", "Personalizado"}, {"rendimiento", "PS5 Rendimiento"}, {"calidad", "PS5 Calidad"}};
-const int    kPs5ModeCount = 3;
+// (modo-grafico) Modo grafico: Personalizado + 5 modos (las dos de la PS5 y tres del port). Ninguno toca reescalador, 3D,
+// salida, FPS, FG ni Modo Souls.
+const Choice kPs5Modes[] = {{"personalizado", "Personalizado"}, {"ultra", "Ultra"}, {"calidad", "PS5 Calidad"}, {"rendimiento", "PS5 Rendimiento"},
+                            {"optimizado", "Optimizado"}, {"bajos-recursos", "PC bajos recursos"}};
+const int    kPs5ModeCount = 6;
 
 int Ps5RenderHeight(const std::string& mode, int out_h) {
 	if (out_h <= 0) out_h = 2160;
@@ -2341,16 +2355,22 @@ int Ps5RenderHeight(const std::string& mode, int out_h) {
 }
 
 namespace {
-// The fields each mode sets: one table for ApplyPs5Mode and for Ps5ModeOf (what is set is what is compared).
+// The fields each mode sets: one table for ApplyPs5Mode and for Ps5ModeOf (what is set is what is compared). Ids of
+// kTextureReduce, kShadows, kShadowFarLevels, kQualities, kFarLevels, kDetails, kReflections (also the fade's), kIbl, kTess.
 struct Ps5Values {
 	const char* id;
-	const char* res;  // the game's TAA: ps5-rendimiento (3D / 1.5) or nativo (3D = output)
-	const char* ibl;  // r_iblResolution: HalfResX (mitad) / Full (completa)
-	const char* tess; // medio = 8 / 0.04 / 12 / 3, alto = 18 / 0.02 / 15 / 3
-	const char* detail; // (modo-ps5 3) Alto = modo rendimiento de PS5, Muy alto = modo cine (calidad)
-	float       fps;  // TargetFramesPerSecond
+	const char* tex, *shadows, *shadows_far, *quality, *draw_far, *detail, *reflections, *ibl, *tess, *fade;
+	bool        blur_dof; // desenfoque de movimiento y profundidad de campo (bloom, vineta y adaptacion siempre encendidos)
+	bool        ultra;    // Ultra: ademas filtrado x16 y texturas nitidas ("1": por textura, sin la niebla; "2" afila tambien la niebla)
+	bool        ps5;      // PS5 Calidad / Rendimiento: ademas lo de la PS5 (AA, filtrado y los extras sin equivalente apagados)
 };
-constexpr Ps5Values kPs5[] = {{"rendimiento", "ps5-rendimiento", "mitad", "medio", "alto", 60.0f}, {"calidad", "nativo", "completa", "alto", "muy-alto", 30.0f}};
+constexpr Ps5Values kPs5[] = {
+    {"ultra", "completo", "maximo", "extremo", "ultra", "extremo", "ultra", "ultra", "completa", "extremo", "ultra", true, true, false},
+    {"calidad", "0", "maximo", "", "standard", "", "muy-alto", "alto", "completa", "alto", "alto", true, false, true},
+    {"rendimiento", "0", "maximo", "", "standard", "", "alto", "alto", "mitad", "medio", "alto", true, false, true},
+    {"optimizado", "h", "maximo", "medio", "high", "medio", "normal", "normal", "mitad", "bajo", "normal", true, false, false},
+    {"bajos-recursos", "1", "bajo", "bajo", "low", "bajo", "bajo", "bajo", "baja", "no", "bajo", false, false, false},
+};
 const Ps5Values* Ps5Find(const std::string& id) {
 	for (const auto& p: kPs5)
 		if (id == p.id) return &p;
@@ -2358,12 +2378,14 @@ const Ps5Values* Ps5Find(const std::string& id) {
 }
 bool Ps5Matches(const Settings& s, const Ps5Values& p) {
 	const auto z = [](const std::string& v) { return v.empty() || v == "0"; };
-	return s.ibl == p.ibl && s.tess == p.tess && s.texture_reduce == "0" &&
-	       s.quality == "standard" && s.shadows == "maximo" && s.shadows_far.empty() && s.draw_far.empty() && s.detail == p.detail &&
-	       s.reflections == "alto" && s.object_fade == "alto" && s.aa_sharp == "normal" && !s.af16 && s.texture_sharpness == "0" &&
-	       s.motion_blur && s.dof && s.vignette && s.bloom && s.eye_adapt &&
-	       !s.rt_reflections && z(s.rt_ss_refl) && !s.rt_particles && z(s.rt_lamps) && z(s.godrays) && z(s.ao) && z(s.torch) &&
-	       !s.lens_flare; // (modo-ps5 2) solo lo que el menu apaga al momento (LiveRtOff); el resto de extras, del jugador
+	const bool base = s.ibl == p.ibl && s.tess == p.tess && s.texture_reduce == p.tex && s.quality == p.quality && s.shadows == p.shadows &&
+	                  s.shadows_far == p.shadows_far && s.draw_far == p.draw_far && s.detail == p.detail && s.reflections == p.reflections &&
+	                  s.object_fade == p.fade && s.motion_blur == p.blur_dof && s.dof == p.blur_dof && s.vignette && s.bloom && s.eye_adapt;
+	if (!base) return false;
+	if (p.ultra) return s.af16 && s.texture_sharpness == "1" && s.aa_sharp == "alto";
+	if (!p.ps5) return true;
+	return s.aa_sharp == "normal" && !s.af16 && s.texture_sharpness == "0" && !s.rt_reflections && z(s.rt_ss_refl) && !s.rt_particles &&
+	       z(s.rt_lamps) && z(s.godrays) && z(s.ao) && z(s.torch) && !s.lens_flare; // (modo-ps5 2) solo lo que el menu apaga al momento (LiveRtOff)
 }
 } // namespace
 
@@ -2377,28 +2399,29 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 	const std::string was    = Ps5ModeOf(*s);
 	s->ps5_mode              = mode;
 	if (const Ps5Values* p = Ps5Find(mode); p != nullptr) {
-		// (reescalado del jugador) el Modo PS5 no toca el reescalador ni la resolucion 3D: se usa el que tenga puesto
-		s->ibl               = p->ibl;
-		s->tess              = p->tess;
-		// (sin tope) el Modo PS5 no toca el tope de FPS: sin limite, el que tenga el jugador
-		s->texture_reduce    = "0";        // Máximo: the game's own textures
-		s->quality           = "standard"; // Máximo: the game's LOD (r_forceViewportHeightForPixelSizeCalc not written)
-		s->shadows           = "maximo";   // the game's 2 near cascades, spot / ambient / contact shadows on
-		s->shadows_far       = "";         // de serie: 60 / 250 m
-		s->draw_far          = "";         // de serie: 15 m
-		s->detail            = p->detail;     // the game's own (no convar written; IBL / tessellation from the two above)
-		s->reflections       = "alto";     // de serie (SSR without overrides)
-		s->object_fade       = "alto";     // de serie
-		s->aa_sharp          = "normal";   // de serie (the game's TAA sharpening)
-		s->af16              = false;      // the game's filtering
-		s->texture_sharpness = "0";        // normales (no LOD bias of the port)
-		s->motion_blur = s->dof = s->vignette = s->bloom = s->eye_adapt = true; // the game's post-processing, all on
-		// (modo-ps5 2) el Modo Souls es del jugador (como reescalado, 3D, FG y tope de FPS): no se toca, nada que reiniciar
-		// (modo-ps5 2) sin equivalente en la PS5 y apagados al momento (PortLive::rt_off, LiveRtOff bits 1 2 4 8 16 32):
-		// Reflejos RT, Antorchas, Luz volumetrica, Oclusion ambiental, Luz de antorchas RT, Destellos de lente. Lo que solo
-		// cambia al reiniciar (trazado de rayos completo, sombras / sol RT, extras del port) se queda como lo tenga el jugador.
-		s->rt_reflections = s->rt_particles = s->lens_flare = false;
-		s->rt_ss_refl = s->rt_lamps = s->godrays = s->ao = s->torch = "0";
+		// (reescalado del jugador) el modo grafico no toca reescalador, 3D, salida, FPS, FG ni Modo Souls
+		s->texture_reduce = p->tex;
+		s->shadows        = p->shadows;
+		s->shadows_far    = p->shadows_far;
+		s->quality        = p->quality;
+		s->draw_far       = p->draw_far;
+		s->detail         = p->detail;
+		s->reflections    = p->reflections;
+		s->ibl            = p->ibl;
+		s->tess           = p->tess;
+		s->object_fade    = p->fade;
+		s->motion_blur = s->dof = p->blur_dof;
+		s->vignette = s->bloom = s->eye_adapt = true;
+		if (p->ultra) s->af16 = true, s->texture_sharpness = "1", s->aa_sharp = "alto"; // (Nitidez AA "alto": "ultra" da halos en bordes)
+		if (p->ps5) {
+			s->aa_sharp          = "normal"; // de serie (the game's TAA sharpening)
+			s->af16              = false;    // the game's filtering
+			s->texture_sharpness = "0";      // normales (no LOD bias of the port)
+			// (modo-ps5 2) sin equivalente en la PS5 y apagados al momento (PortLive::rt_off, LiveRtOff): solo en los modos PS5;
+			// en Ultra, Optimizado y PC bajos recursos los extras se quedan como los tenga el jugador.
+			s->rt_reflections = s->rt_particles = s->lens_flare = false;
+			s->rt_ss_refl = s->rt_lamps = s->godrays = s->ao = s->torch = "0";
+		}
 	}
 	const auto kv = [](const std::string& text) {
 		std::map<std::string, std::string> m;
@@ -2412,7 +2435,7 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 	std::string diff;
 	for (const auto& [k, val]: b)
 		if (const auto it = a.find(k); it == a.end() || it->second != val) diff += " " + k + ": " + (it == a.end() ? "-" : it->second) + " -> " + val + ";";
-	std::printf("[aplicar-resumen] preset modo PS5 %s -> %s (%s); 3D a %s; valores antes -> despues:%s\n", was.c_str(), mode.c_str(), where,
+	std::printf("[aplicar-resumen] preset modo grafico %s -> %s (%s); 3D a %s; valores antes -> despues:%s\n", was.c_str(), mode.c_str(), where,
 	            "el reescalador y la 3D del jugador (sin cambio), sin tope de FPS",
 	            diff.empty() ? " ninguno" : diff.c_str());
 	// (modo-ps5 3) Lo elegido tiene que quedar elegido: Ps5ModeOf vuelve a casar con el modo, o el menu lo pintaria Personalizado.

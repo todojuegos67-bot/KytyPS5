@@ -79,6 +79,7 @@ namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint3
 #include <cstdarg>
 #include <regex>
 #include <atomic>
+#include <unordered_set> // (modo-grafico) Widget::Scan
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -3805,7 +3806,7 @@ void Draw(float width, float height) {
 				case 2: { // Calidad grafica (the launcher's group, in its order)
 					{ // (modo-ps5) the PS5's two modes: every setting at once (Ps5ModeOf: Personalizado once any differs)
 						std::string ps5 = Ps5ModeOf(s);
-						if (ChoiceRow("Modo PS5", true, kPs5Modes, kPs5ModeCount, ps5, "Pone la gráfica de la PS5 (Rendimiento o Calidad). Reescalado, resolución y FPS siguen siendo los tuyos.")) {
+						if (ChoiceRow("Modo gráfico", true, kPs5Modes, kPs5ModeCount, ps5, "Ajustes gráficos de una vez. Reescalado, 3D, FPS y frame generation siguen siendo los tuyos.")) {
 							std::printf("[modo-ps5] %s: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", g_start_mode ? "lanzador" : "menu F2", ps5.c_str(),
 							            Ps5ModeOf(s).c_str(), s.detail.c_str(), s.reflections.c_str());
 							ApplyPs5Mode(&s, ps5, g_start_mode ? "lanzador" : "menu F2"); // (las filas de abajo se pintan despues: ya con los valores nuevos)
@@ -5025,7 +5026,7 @@ void LauncherQuality(Settings& s) {
 	BoxBegin("Calidad gráfica");
 	{ // (modo-ps5) PS5 Rendimiento / PS5 Calidad: every setting (3D and upscaling too); Personalizado once any differs
 		std::string ps5 = Ps5ModeOf(s);
-		if (LChoice("Modo PS5", kPs5Modes, kPs5ModeCount, ps5, "Pone la gráfica de la PS5 (Rendimiento o Calidad). Reescalado, resolución y FPS siguen siendo los tuyos.")) {
+		if (LChoice("Modo gráfico", kPs5Modes, kPs5ModeCount, ps5, "Ajustes gráficos de una vez. Reescalado, 3D, FPS y frame generation siguen siendo los tuyos.")) {
 			std::printf("[modo-ps5] lanzador: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", ps5.c_str(), Ps5ModeOf(s).c_str(),
 			            s.detail.c_str(), s.reflections.c_str());
 			ApplyPs5Mode(&s, ps5, "lanzador"); // (las filas de abajo se pintan despues: ya con los valores nuevos)

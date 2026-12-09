@@ -50,6 +50,7 @@ bool Enabled() {
 
 std::atomic<bool> g_game_menu {false}; // UIManager::HasOpenMenus
 std::atomic<bool> g_shown {false};     // the panel has the focus
+std::atomic<int>  g_widget_sync {0};   // (modo-grafico) pending tries of WidgetSync (the Options page just opened)
 std::atomic<bool> g_options {false};   // (menu-nativo2) the game's Options scene is on top of its menu stack
 std::string       g_top_name;          // (Tick's thread only)
 std::mutex        g_in_mutex;
@@ -210,6 +211,7 @@ void Tick() {
 	const bool options = menu && !top.empty() && IsOptionsName(top);
 	if (g_options.exchange(options) != options) {
 		if (!options) Show(false); // (the game left Options: the focus goes back with it)
+		if (options) g_widget_sync.store(8); // (modo-grafico) al abrir Opciones: los widgets a lo guardado (8 intentos de 250 ms)
 		Bump();
 	}
 	if (g_game_menu.exchange(menu) != menu) {
@@ -608,7 +610,7 @@ double g_res_worst = 0.0;
 NRow g_nrows[] = {
     {"APLICAR", "< APLICAR CAMBIOS > (pulsa izquierda/derecha)", "Pulsa izquierda o derecha en esta fila: aplica de una vez los cambios de esta pestaña, en el orden del lanzador. (Este menú del juego no deja hacer un botón de pulsar X: el juego no avisa al port de esa pulsación.)", kAplicar, 2, nullptr, nullptr, -1, 'a'},
     // (modo-ps5) First after APLICAR, so the rows applied after it (the player's own changes) win: then Personalizado.
-    {"MODOPS5", "Modo PS5", "Pone la gráfica de la PS5 (Rendimiento o Calidad). Reescalado, resolución y FPS siguen siendo los tuyos.", kPs5Modes, kPs5ModeCount, &Settings::ps5_mode, nullptr, -1, 'v'},
+    {"MODOPS5", "Modo gráfico", "Ajustes gráficos de una vez. Reescalado, 3D, FPS y frame generation siguen siendo los tuyos.", kPs5Modes, kPs5ModeCount, &Settings::ps5_mode, nullptr, -1, 'v'},
     {"PANTALLA", "Resolución de pantalla", "Resolución de salida en uso. Se cambia en el lanzador del juego (aquí solo se ve).", nullptr, 0, nullptr, nullptr, -1, 's'},
     {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
     {"MODELODLSS", "Modelo DLSS", "auto, K = DLSS 4, L y M = DLSS 4.5 (solo con DLSS). Al momento. SOLO IMAGEN (GPU): no sube FPS.", kDlssPresets, kDlssPresetCount, &Settings::dlss_preset, nullptr, -1, 'p'},
@@ -982,7 +984,7 @@ void EmuApply(const Settings& s) {
 	PortLive::tex_sharp = s.texture_sharpness == "2" ? 2 : s.texture_sharpness == "1" ? 1 : 0;
 	// (Maximo runs as Alto, as BuildLaunch's KYTY_TEXTURE_REDUCE: 0 -> h)
 	const std::string& t = s.texture_reduce;
-	PortLive::tex_reduce = t == "1" ? 2 : t == "o" ? 3 : t == "2" ? 4 : 1;
+	PortLive::tex_reduce = t == "completo" ? 0 : t == "1" ? 2 : t == "o" ? 3 : t == "2" ? 4 : 1; // (modo-grafico) completo: enteras
 	std::printf("[menu-nativo] emulador en vivo: filtrado anisotropico %s (PortLive::force_af=%.0f), nitidez de texturas %d "
 	            "(PortLive::tex_sharp), texturas %s (PortLive::tex_reduce=%d: niveles quitados de las grandes BC; nativas: vista)\n",
 	            s.af16 ? "x16" : "del juego", static_cast<double>(PortLive::force_af.load()), PortLive::tex_sharp.load(), t.c_str(),
@@ -1235,35 +1237,211 @@ void DrawNotice(float width, float height) {
 // the one whose key and sub match, else the row's default] - the row's value is read from S, so writing the entry is
 // what the row shows (at its next evaluation: the page drawn again / the row moved over). Only an entry already in S is
 // written (the game adds one at the row's first change; S's vector is never grown here). Data only, no code of the game.
-bool WriteRowInS(const char* id, int value) {
+uint32_t RowKey(const char* id) {
+	MenuNativoUi::Row probe;
+	probe.id      = id;
+	probe.is_bool = false;
+	return MenuNativoUi::FnvUpper(MenuNativoUi::StoreKey(probe));
+}
+
+bool WriteRowInSOnly(const char* id, int value) {
 	const uint64_t                   s = MenuNativoUi::Store();
 	std::vector<MenuNativoUi::Entry> ti;
 	if (s == 0 || !MenuNativoUi::Table(s, 0x40, &ti)) return false;
-	MenuNativoUi::Row probe;
-	probe.id           = id;
-	probe.is_bool      = false;
-	const uint32_t key = MenuNativoUi::FnvUpper(MenuNativoUi::StoreKey(probe));
+	const uint32_t key = RowKey(id);
 	uint64_t       be[3] {};
 	if (!Libs::LibKernel::Memory::NativeGuardedRead(be, reinterpret_cast<const void*>(s + 0x40), 24)) return false;
 	const auto put = [](uint64_t at, const void* d, uint64_t n) {
 		return Libs::LibKernel::Memory::NativeMemoryEnabled() ? Libs::LibKernel::Memory::NativeOffloadWrite(at, d, n)
 		                                                      : Libs::LibKernel::Memory::TryWriteCpuBacking(at, d, n);
 	};
+	// (modo-grafico) [Ghidra] The row's read FUN_00c241f0 matches {key, sub}: sub = FUN_00dd4680() = 0xffffffff (returns -1)
+	// unless the UISetting_int has a SubKey evaluator (CIEUISetting_int::ApplyProperties FUN_00c24340: 0x709828bc ->
+	// +0x18); the port's rows carry none (class id 0). The game writes its entries with that same sub (FUN_00fa5e60 ->
+	// FUN_000562a0(S, key, value, {FUN_00dd4680(), 0})). Before, the port appended sub 0: never matched, so the row kept
+	// showing its DefaultValue. Every entry of the key is written now, with sub 0xffffffff.
+	bool found = false, ok = true;
 	for (size_t i = 0; i < ti.size(); i++) {
 		if (ti[i].key != key) continue;
-		if (static_cast<int>(ti[i].value) == value) return true;
-		const int32_t v = value;
-		return put(be[0] + i * 12 + 8, &v, 4);
+		found                = true;
+		const uint32_t e[2] {0xffffffffu, static_cast<uint32_t>(value)};
+		if (ti[i].sub == e[0] && static_cast<int>(ti[i].value) == value) continue;
+		ok = put(be[0] + i * 12 + 4, e, 8) && ok;
 	}
-	// (modo-ps5 2) The row is not in S yet (the game adds an entry only at the player's first change of it): the menu showed
-	// the value it was built with (DefaultValue = settings.ini at start), e.g. Detalle "Muy alto" after PS5 Calidad set alto.
-	// [Ghidra FUN_00c241f0: the int read walks S+0x40..S+0x48 in 12-byte {key, sub, value} looking for key and sub, else the
-	// DefaultValue; FUN_00bd0120: S+0x50 is the vector's capacity] The entry is appended in place while there is room
-	// (sub 0, the UISetting_int of the port's rows), value first, then the end pointer.
+	if (found) return ok;
+	// The row is not in S yet (the game adds an entry only at the player's first change of it). [Ghidra FUN_00bd0120: S+0x50
+	// is the vector's capacity] The entry is appended in place while there is room, value first, then the end pointer.
 	if (be[1] < be[0] || be[1] + 12 > be[2] || (be[1] - be[0]) % 12 != 0) return false;
-	const uint32_t e[3] {key, 0u, static_cast<uint32_t>(value)};
+	const uint32_t e[3] {key, 0xffffffffu, static_cast<uint32_t>(value)};
 	const uint64_t end = be[1] + 12;
 	return put(be[1], e, 12) && put(s + 0x48, &end, 8);
+}
+
+// (modo-grafico) The value each row of the game's Options page SHOWS. [Ghidra, eboot 01.007.000]
+// CCPLdrUIBehaviorIntegerDataSource (ApplyProperties FUN_00fc9310: entries at desc+0xa0, 0x78 bytes each) is the widget's
+// data. Its runtime object (vtable 0x25ef948, second vtable 0x25efa80 at +0xe0; destructor FUN_00fc9a60) has desc at
+// +0x110 and its OWN value list at [+0x118, +0x120), capacity +0x128: 8-byte {u32 key, i32 value}.
+//  - GetValue FUN_00fc9dd0 (query 0x329dfe8, handler FUN_00fc9fc0; GetText FUN_00fc9b30 for the option's text, asked by
+//    SettingsItemConfig FUN_00fa53a0): the value of that list for the key FIRST; only if the key is not there, the
+//    UISetting_int (FUN_00c241f0: S, else DefaultValue). So a row the player has moved once shows its list value and never
+//    S again: writing S did not change what was seen (MODOPS5 "2 filas cambiadas" with nothing changing on screen).
+//  - SetValue FUN_00fca030 (event 0x2791b56, the player's left / right): the value clamped to [min, max] is written in
+//    place in that list, or appended when it differs from the current one.
+//  - FUN_00fca3f0 (event 0x329c188, back to defaults) rewrites the list's values in place and sends nothing: the page
+//    reads them again when it draws (GetText per draw), so a value written in that list is what is drawn next.
+// Here: as FUN_00fca030 does, the value written in place in the list (no allocation; a key not in it: S, read then). Found through the world: the vector of worlds [eboot+0x2f09eb0, +0x2f09eb8) (FUN_008d6ad0 pushes each), the
+// one whose +0xa155f0 is S; its GameObject map (FUN_008d8e40: tree at +0x204070, root +0x204080, nodes {child, child,
+// .., GUID at +0x20, object at +0x40}); each object's message dispatcher *(obj+0x228) (FUN_00e0ca40: buckets
+// *(D+0x6810), count *(u32*)(D+0x6818), entries {id, handlers begin, end, .., next at +0x338}, handlers 0x60 bytes
+// holding the component's pointer (FUN_00fca4e0 registers {component, method})). Data only: no code of the game runs.
+namespace Widget {
+constexpr uint64_t kEb = 0x900000000ull, kVt = kEb + 0x25ef948ull, kVt2 = kEb + 0x25efa80ull;
+constexpr uint64_t kWorldsBegin = kEb + 0x2f09eb0ull;
+
+bool R(uint64_t at, void* out, uint64_t n) {
+	return at >= 0x10000 && Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(at), n);
+}
+uint64_t Q(uint64_t at) {
+	uint64_t v = 0;
+	return R(at, &v, 8) ? v : 0;
+}
+bool IsDataSource(uint64_t p) {
+	return p >= 0x10000 && (p & 7) == 0 && Q(p) == kVt && Q(p + 0xe0) == kVt2;
+}
+
+std::vector<uint64_t> g_found; // the data sources of the last scan
+
+// Every IntegerDataSource of the world of S.
+std::vector<uint64_t> Scan() {
+	std::vector<uint64_t> out;
+	const uint64_t        s = MenuNativoUi::Store();
+	if (s == 0) return out;
+	uint64_t wv[2] {};
+	if (!R(kWorldsBegin, wv, 16) || wv[1] < wv[0] || (wv[1] - wv[0]) / 8 > 64) return out;
+	uint64_t world = 0;
+	for (uint64_t a = wv[0]; a < wv[1]; a += 8)
+		if (const uint64_t w = Q(a); w != 0 && Q(w + 0xa155f0) == s) world = w;
+	if (world == 0) return out;
+	const uint64_t header = world + 0x204070;
+	std::unordered_set<uint64_t> dispatchers, seen;
+	std::vector<uint64_t>        stack {Q(world + 0x204080)};
+	size_t                       nodes = 0;
+	while (!stack.empty() && nodes < 400000) {
+		const uint64_t n = stack.back();
+		stack.pop_back();
+		if (n < 0x10000 || n == header || !seen.insert(n).second) continue;
+		uint64_t f[9] {};
+		if (!R(n, f, sizeof(f))) continue;
+		nodes++;
+		stack.push_back(f[0]);
+		stack.push_back(f[1]);
+		const uint64_t obj = f[8];
+		if (IsDataSource(obj)) out.push_back(obj);
+		if (const uint64_t d = Q(obj + 0x228); d >= 0x10000) dispatchers.insert(d);
+	}
+	std::unordered_set<uint64_t> got(out.begin(), out.end());
+	for (const uint64_t d: dispatchers) {
+		if (dispatchers.size() > 4096) break;
+		const uint64_t b = Q(d + 0x6810);
+		uint32_t       n = 0;
+		if (b < 0x10000 || !R(d + 0x6818, &n, 4) || n == 0 || n > (1u << 16)) continue;
+		std::vector<uint64_t> buckets(n);
+		if (!R(b, buckets.data(), n * 8ull)) continue;
+		for (uint64_t e: buckets) {
+			for (int chain = 0; e >= 0x10000 && chain < 256; chain++) {
+				uint64_t he[3] {};
+				if (!R(e, he, sizeof(he))) break;
+				if (he[2] > he[1] && (he[2] - he[1]) / 0x60 <= 4096) {
+					std::vector<uint64_t> h((he[2] - he[1]) / 8);
+					if (R(he[1], h.data(), h.size() * 8))
+						for (uint64_t q: h)
+							if (got.count(q) == 0 && IsDataSource(q)) got.insert(q), out.push_back(q);
+				}
+				e = Q(e + 0x67 * 8);
+			}
+		}
+	}
+	return out;
+}
+
+// The value the widgets show for the key, from their own list (-1: not in any list, the row shows S / DefaultValue).
+int Shown(uint32_t key) {
+	for (const uint64_t ds: g_found) {
+		uint64_t v[2] {};
+		if (!IsDataSource(ds) || !R(ds + 0x118, v, 16) || v[1] < v[0] || (v[1] - v[0]) / 8 > 4096) continue;
+		std::vector<uint32_t> l((v[1] - v[0]) / 4);
+		if (!l.empty() && R(v[0], l.data(), l.size() * 4))
+			for (size_t i = 0; i + 1 < l.size(); i += 2)
+				if (l[i] == key) return static_cast<int>(l[i + 1]);
+	}
+	return -1;
+}
+
+// The value written in place in every widget list that has the key (as FUN_00fca030). A row not in any list shows S
+// (FUN_00c241f0), written by WriteRowInS. Returns the lists written.
+int Write(uint32_t key, int value) {
+	const auto put = [](uint64_t at, const void* d, uint64_t n) {
+		return Libs::LibKernel::Memory::NativeMemoryEnabled() ? Libs::LibKernel::Memory::NativeOffloadWrite(at, d, n)
+		                                                      : Libs::LibKernel::Memory::TryWriteCpuBacking(at, d, n);
+	};
+	int written = 0;
+	for (const uint64_t ds: g_found) {
+		uint64_t v[2] {};
+		if (!IsDataSource(ds) || !R(ds + 0x118, v, 16) || v[1] < v[0] || (v[1] - v[0]) / 8 > 4096) continue;
+		std::vector<uint32_t> l((v[1] - v[0]) / 4);
+		if (!l.empty() && !R(v[0], l.data(), l.size() * 4)) continue;
+		for (size_t i = 0; i + 1 < l.size(); i += 2)
+			if (l[i] == key) {
+				const int32_t x = value;
+				if (static_cast<int>(l[i + 1]) == value || put(v[0] + i * 4 + 4, &x, 4)) written++;
+			}
+	}
+	return written;
+}
+} // namespace Widget
+
+// (modo-grafico) What a row shows: its widget list's value, else S's entry {key, 0xffffffff}, else -1 (DefaultValue).
+int ShownValue(const char* id) {
+	const uint32_t key = RowKey(id);
+	if (const int w = Widget::Shown(key); w >= 0) return w;
+	std::vector<MenuNativoUi::Entry> ti;
+	if (const uint64_t s = MenuNativoUi::Store(); s != 0 && MenuNativoUi::Table(s, 0x40, &ti))
+		for (const auto& e: ti)
+			if (e.key == key && e.sub == 0xffffffffu) return static_cast<int>(e.value);
+	return -1;
+}
+
+// (modo-grafico) A row set to value where it is SEEN: S (read when the row is not in its widget's list) and the widget's
+// own list (Widget::Write, read first). True when either took it.
+bool WriteRowInS(const char* id, int value) {
+	const bool in_s = WriteRowInSOnly(id, value);
+	return Widget::Write(RowKey(id), value) > 0 || in_s;
+}
+
+// (modo-grafico) The data sources of the page, found again (the page's objects are made when it opens).
+void RescanWidgets() {
+	Widget::g_found = Widget::Scan();
+}
+
+// (modo-grafico) Options just opened: every row shows what is saved (g_edit / settings.ini), or its pending value.
+bool WidgetSync() {
+	RescanWidgets();
+	if (Widget::g_found.empty()) return false;
+	std::string line;
+	int         fixed = 0;
+	for (auto& o: g_nrows) {
+		if (o.live == 'a' || (o.choices == nullptr && o.flag == nullptr)) continue;
+		const int want = o.pending >= 0 ? o.pending : NIndex(o, g_edit);
+		const int was  = ShownValue(o.id);
+		if (was == want) continue;
+		if (WriteRowInS(o.id, want)) o.last = want;
+		fixed++;
+		line += " " + std::string(o.id) + " " + std::to_string(was) + "->" + std::to_string(ShownValue(o.id)) + ";";
+	}
+	std::printf("[menu-nativo] Opciones abiertas: %zu widgets de valor (IntegerDataSource); %d filas puestas a lo guardado:%s\n",
+	            Widget::g_found.size(), fixed, line.empty() ? " ninguna (ya casaban)" : line.c_str());
+	std::fflush(stdout);
+	return true;
 }
 
 // (modo-ps5 5) Al elegir PS5 Rendimiento / Calidad las demas filas pasan en ese momento (S escrito, mismo fotograma) a los
@@ -1276,17 +1454,24 @@ void PreviewPs5Rows(const NRow& self, const std::string& mode) {
 		view.ps5_mode = mode;
 		ApplyPs5Mode(&view, mode, "menu del juego (vista previa, se aplica con APLICAR)");
 	}
-	int moved = 0, unwritten = 0;
+	RescanWidgets();
+	int         moved = 0, unwritten = 0;
+	std::string shown;
 	for (auto& o: g_nrows) {
 		if (&o == &self || o.live == 'a' || o.live == 's' || o.live == 'q' || o.live == 'v' || (o.choices == nullptr && o.flag == nullptr)) continue;
 		const int want = NIndex(o, ps5 ? view : g_edit);
 		const int used = NIndex(o, g_edit);
 		if (!ps5 && o.pending < 0) continue; // (Personalizado: solo se deshace lo que puso la vista previa)
+		const int before = ShownValue(o.id);
 		if (WriteRowInS(o.id, want)) o.last = want;
 		else unwritten++;
+		const int after = ShownValue(o.id);
 		o.pending = ps5 && want != used ? want : -1;
 		if (want != used) moved++;
+		const auto lab = [&](int v) { return v < 0 ? std::string("?") : o.choices != nullptr && v < o.count ? std::string(o.choices[v].id) : std::to_string(v); };
+		shown += " " + std::string(o.id) + " " + lab(before) + "->" + lab(after) + (after == want ? "" : "(!)") + ";";
 	}
+	std::printf("[menu-nativo] MODOGRAFICO %s: mostrado antes->despues (widget, %zu fuentes):%s\n", mode.c_str(), Widget::g_found.size(), shown.c_str());
 	std::printf("[menu-nativo] MODOPS5 %s: %d filas cambiadas al momento en el menu%s%s\n", mode.c_str(), moved,
 	            ps5 ? " (pendientes: el juego las usa al pulsar APLICAR CAMBIOS)" : " (vuelven a lo que hay en uso)",
 	            unwritten != 0 ? (", " + std::to_string(unwritten) + " sin escribir en S").c_str() : "");
@@ -1362,6 +1547,8 @@ void NativeTick() {
 		}
 		return;
 	}
+	if (const int left = g_widget_sync.load(); left > 0) // (modo-grafico) Options just opened: the rows to what is saved
+		g_widget_sync.store(WidgetSync() ? 0 : left - 1);
 	TakeBootSnapshot(); // (pantalla 1) the game's own convar values, once the game runs (S exists), before the port writes any
 	std::vector<MenuNativoUi::Entry> tb, tf, ti;
 	if (!MenuNativoUi::Table(s, 0x18, &tb) || !MenuNativoUi::Table(s, 0x40, &ti) || !MenuNativoUi::Table(s, 0x90, &tf)) {

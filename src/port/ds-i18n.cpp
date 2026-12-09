@@ -1391,6 +1391,11 @@ const Row kRows[] = {
 	{{"Nada que aplicar: lo elegido ya está en uso.", "Nothing to apply: what you chose is already in use.", "Nada a aplicar: o escolhido já está em uso.", "Rien à appliquer : le choix est déjà en service.", "Niente da applicare: la scelta è già in uso.", "Nichts zu übernehmen: die Auswahl ist schon aktiv."}},
 	{{" (NO aplicado)", " (NOT applied)", " (NÃO aplicado)", " (NON appliqué)", " (NON applicato)", " (NICHT übernommen)"}},
 	{{"TAA del juego", "The game's TAA", "TAA do jogo", "TAA du jeu", "TAA del gioco", "TAA des Spiels"}},
+	// (modo-grafico)
+	{{"Modo gráfico", "Graphics mode", "Modo gráfico", "Mode graphique", "Modalità grafica", "Grafikmodus"}},
+	{{"PC bajos recursos", "Low-end PC", "PC de poucos recursos", "PC modeste", "PC poco potente", "Schwacher PC"}},
+	{{"Ultra (completas)", "Ultra (full)", "Ultra (completas)", "Ultra (complètes)", "Ultra (complete)", "Ultra (vollständig)"}},
+	{{"Ajustes gráficos de una vez. Reescalado, 3D, FPS y frame generation siguen siendo los tuyos.", "All graphics settings at once. Upscaling, 3D, FPS and frame generation stay yours.", "Todos os gráficos de uma vez. Upscaling, 3D, FPS e frame generation continuam seus.", "Tous les graphismes d'un coup. Mise à l'échelle, 3D, FPS et frame generation restent les vôtres.", "Tutta la grafica in un colpo. Upscaling, 3D, FPS e frame generation restano tuoi.", "Alle Grafikoptionen auf einmal. Upscaling, 3D, FPS und Frame Generation bleiben deine."}},
 	// (modo-ps5)
 	{{"Modo PS5", "PS5 mode", "Modo PS5", "Mode PS5", "Modalità PS5", "PS5-Modus"}},
 	{{"PS5 Rendimiento", "PS5 Performance", "PS5 Desempenho", "PS5 Performance", "PS5 Prestazioni", "PS5 Leistung"}},
