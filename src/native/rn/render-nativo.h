@@ -312,6 +312,10 @@ struct Rec {
 	uint32_t ras_ok = 0, ras_modo = 0;
 	uint32_t ras_pof[6] {};
 	uint32_t ras_pof_mask = 0; // (12-07n) registros POLY_OFFSET propios de este draw (bit i: DB_FMT_CNTL + i), aunque falten otros
+	// (sombras26) La palabra de memoria de la que salio cada uno (0..5: PA_SU_POLY_OFFSET_*, 6: PA_SU_SC_MODE_CNTL) y su tipo
+	// (1: SET_CONTEXT_REG en la DCB, 2: bloque de SET_CONTEXT_REG_INDIRECT): para releerla al cerrar y al ejecutar.
+	const uint32_t* ras_src[7] {};
+	uint8_t         ras_kind[7] {};
 	// (diagnostico 12-03, log 20261203-092534-604: prog_es/prog_ps DISTINTOS) De donde salio el programa ES / PS: la palabra
 	// de memoria (en la DCB para SET_SH_REG directo, en el bloque del juego para SET_SH_REG_INDIRECT) y su tipo.
 	const uint32_t* es_src = nullptr;
@@ -888,6 +892,8 @@ struct Shadow {
         es_src = ps_src = nullptr;
         ud_gs0_src = ud_ps0_src = nullptr;
         es_kind = ps_kind = 0;
+        for (auto& x: ras_src) x = nullptr;
+        for (auto& x: ras_kind) x = 0;
 	}
 	void SetSh(uint32_t r, uint32_t v) {
 		if (r >= P::SH_NUM) return;
@@ -900,6 +906,14 @@ struct Shadow {
 	const uint32_t* ps_src = nullptr;
 	uint32_t        es_kind = 0, ps_kind = 0;
 	const uint32_t* ud_gs0_src = nullptr; // (la palabra de USER_DATA_GS_0 / PS_0: registro de otro fotograma al verificar)
+	const uint32_t* ras_src[7] {};        // (sombras26) fuente de PA_SU_POLY_OFFSET_* (0..5) y PA_SU_SC_MODE_CNTL (6)
+	uint8_t         ras_kind[7] {};
+	void            NotaRas(uint32_t r, const uint32_t* src, uint8_t kind) {
+        const uint32_t i = r >= P::PA_SU_POLY_OFFSET_DB_FMT_CNTL && r <= P::PA_SU_POLY_OFFSET_DB_FMT_CNTL + 5u ? r - P::PA_SU_POLY_OFFSET_DB_FMT_CNTL
+                           : r == P::PA_SU_SC_MODE_CNTL                                                    ? 6u
+                                                                                                           : 7u;
+        if (i < 7u) ras_src[i] = src, ras_kind[i] = kind;
+	}
 	const uint32_t* ud_ps0_src = nullptr;
 	void            SetShFrom(uint32_t r, uint32_t v, const uint32_t* src, uint32_t kind) {
         SetSh(r, v);
@@ -1454,6 +1468,7 @@ inline void Emit(Cap& c, const uint32_t* packet, uint32_t len) {
 	r.es_src = s.es_src, r.ps_src = s.ps_src, r.es_kind = s.es_kind, r.ps_kind = s.ps_kind;
 	r.ud_gs0_src = s.ud_gs0_src, r.ud_ps0_src = s.ud_ps0_src;
 	r.ras_ok = 0;
+	for (uint32_t i = 0; i < 7; ++i) r.ras_src[i] = s.ras_src[i], r.ras_kind[i] = s.ras_kind[i]; // (sombras26)
 	if (s.HasCx(P::PA_SU_SC_MODE_CNTL)) r.ras_ok |= 1u, r.ras_modo = s.cx[P::PA_SU_SC_MODE_CNTL];
 	{
 		bool todos = true;
@@ -1704,7 +1719,10 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 				break;
 			case P::IT_SET_CONTEXT_REG:
 				if (len >= 3u)
-					for (uint32_t i = 0; i < len - 2u; ++i) s.SetCx((b[1] & ~0x70000000u) + i, b[2u + i]);
+					for (uint32_t i = 0; i < len - 2u; ++i) {
+						s.SetCx((b[1] & ~0x70000000u) + i, b[2u + i]);
+						s.NotaRas((b[1] & ~0x70000000u) + i, b + 2u + i, 1u);
+					}
 				break;
 			case P::IT_SET_SH_REG_INDIRECT: {
 				const uint64_t tp = __rdtsc();
@@ -1715,7 +1733,7 @@ inline void ScanRange(Cap& c, const uint32_t* b, const uint32_t* e) {
 			}
 			case P::IT_SET_CONTEXT_REG_INDIRECT: {
 				const uint64_t tp = __rdtsc();
-				if (len != 5u || !Pairs(b, [&](uint32_t r, uint32_t v) { s.SetCx(r, v); }, g_cap_esc[&c - g_caps]))
+				if (len != 5u || !PairsP(b, [&](uint32_t r, uint32_t v, const uint32_t* src) { s.SetCx(r, v), s.NotaRas(r, src, 2u); }, g_cap_esc[&c - g_caps]))
 					Add(c.pass, CDesconocidos), c.tras_raro = b + len, EscCorte(c, b, len, RnEscena::MIndirecto, true), EscIndMotivo(c, b, len);
 				Add(c.pass, CCicPairs, __rdtsc() - tp);
 				break;

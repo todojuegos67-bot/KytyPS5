@@ -61,6 +61,14 @@
 	    [[maybe_unused]] uint32_t num_dw
 #define KYTY_CP_OP_PARSER(f) uint32_t f(KYTY_CP_OP_PARSER_ARGS)
 
+// (sombras26) registros PA_SU_POLY_OFFSET_* que llegan en un SET_CONTEXT_REG que empieza en DB_ALPHA_TO_MASK (fuera de
+// los namespaces: lo lee dsSombrasNativas.inc). KYTY_POF_TRAS_ALPHA=0: se tiran como antes (solo se cuentan).
+std::atomic<uint64_t> g_kyty_pof_tras_alpha {0};
+[[nodiscard]] static bool PofTrasAlphaOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_POF_TRAS_ALPHA"); return v == nullptr || v[0] != '0'; }();
+	return on;
+}
+
 namespace Libs::Graphics {
 
 namespace {
@@ -520,13 +528,24 @@ KYTY_HW_CTX_PARSER(HwCtxSetPointState) {
 	return num_values;
 }
 
+static void HwCtxSetPolyOffsetRegister(CommandProcessor& cp, uint32_t cmd_offset, uint32_t value);
+
 KYTY_HW_CTX_PARSER(HwCtxSetAlphaToMask) {
 	auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
 
 	for (uint32_t i = 0; i < num_values; i++) {
 		if (cmd_offset + i == Pm4::DB_ALPHA_TO_MASK) {
 			cp.GetCtx().SetAlphaToMask(buffer[i]);
+		} else if (cmd_offset + i >= Pm4::PA_SU_POLY_OFFSET_DB_FMT_CNTL && cmd_offset + i <= Pm4::PA_SU_POLY_OFFSET_BACK_OFFSET &&
+		           PofTrasAlphaOn()) {
+			// (sombras26) Un SET_CONTEXT_REG que empieza en DB_ALPHA_TO_MASK (0x2DC) y sigue por PA_SU_POLY_OFFSET_* (0x2DE..0x2E3):
+			// la GPU pone todos los registros del paquete; antes los de sesgo se tiraban aqui (el sesgo seguia con el valor
+			// anterior). La lista nativa (render-nativo.h, IT_SET_CONTEXT_REG) si los aplica: c2 salia con otra pendiente.
+			HwCtxSetPolyOffsetRegister(cp, cmd_offset + i, buffer[i]);
+			g_kyty_pof_tras_alpha.fetch_add(1, std::memory_order_relaxed);
 		} else {
+			if (cmd_offset + i >= Pm4::PA_SU_POLY_OFFSET_DB_FMT_CNTL && cmd_offset + i <= Pm4::PA_SU_POLY_OFFSET_BACK_OFFSET)
+				g_kyty_pof_tras_alpha.fetch_add(1, std::memory_order_relaxed);
 			HwCtxIgnoreAlphaToMaskRegister(buffer[i]);
 		}
 	}

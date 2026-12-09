@@ -1,4 +1,7 @@
 #pragma once
+#include <atomic>
+#include <cstdint>
+extern std::atomic<uint64_t> g_kyty_pof_tras_alpha; // (sombras26, pm4Handlers.cpp: POLY_OFFSET tras DB_ALPHA_TO_MASK)
 // (RENDER-NATIVO F2b, 12-03) KYTY_RN_SOMBRAS=1|2 (APAGADO por defecto; "KYTY_RN_SOMBRAS_AB=1" en una ventana de
 // KYTY_CONVAR_AB lo enciende solo ahi). Las cascadas de sombras del sol GRABADAS EN VULKAN EN EL HILO DEL JUEGO que las
 // graba (el job de 0xa04ed0 de cada "RenderShadowCascade N"), con su propio pool (rn-envio.h), desde la lista nativa
@@ -169,7 +172,11 @@ inline std::atomic<uint64_t> g_ras_heredado {0}, g_ras_heredado_no {0};
 inline std::atomic<uint64_t> g_releer[4][3] {};
 inline std::atomic<uint64_t> g_releer_frag[4] {};
 inline std::atomic<uint64_t> g_releer_t3[4] {}; // (12-07g, =RELEER: t3 (VS no instanciado) cambiado al cerrar)
-inline std::atomic<uint64_t> g_px_mal_paq[4] {}; // (sombras25) el paquete del punto de fin de la lista de ese pixel malo
+inline std::atomic<uint64_t> g_px_mal_paq[4] {};
+// (sombras26) registros de rasterizado propios cuya palabra (DCB / bloque indirecto) cambio entre el paquete y el cierre
+inline std::atomic<uint64_t> g_ras_cerrar[4][2] {};
+// (sombras26, KYTY_RN_SOMBRAS_CULPABLE=1, hilo de render) el sesgo / modo de cada draw de la cascada frente al del emulador
+inline std::atomic<uint64_t> g_ras_vist[4] {}, g_ras_mal_propio[4][7] {}, g_ras_mal_base[4][7] {}, g_ras_mal_pend[4] {}, g_ras_ahora_emu[4] {}; // (sombras25) el paquete del punto de fin de la lista de ese pixel malo
 inline std::atomic<uint64_t> g_px_mal[4] {};    // (12-07g, CULPABLE: x | y << 16 | bits de A << 32 del primer pixel malo) // (12-07e, =RELEER 2: draws cuyo PS que descarta (fundido/LOD/alfa) cambio al cerrar)
 inline std::atomic<uint64_t> g_base_distinta[4] {}, g_base_sesgo_distinto[4] {}; // (12-07d, =RAS_DRAW: listas cuya base heredada difiere de la del ultimo draw / en el sesgo)
 // (12-07d) Muestra para saber si las filas de los objetos cambian entre que se graba la lista (hilo del juego, cierre) y

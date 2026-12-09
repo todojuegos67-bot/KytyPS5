@@ -72,6 +72,8 @@ struct Dibujo {
 	int32_t  snap_i32;
 	uint64_t cam_src, cam_dst;
 	uint32_t ras_ok, ras_modo, ras_pof[6], ras_pof_mask; // (12-03: rasterizado de este draw; ver RenderNativo::Rec)
+	const uint32_t* ras_src[7]; // (sombras26) de donde salio cada registro de rasterizado (RenderNativo::Rec)
+	uint8_t         ras_kind[7];
 	// (F2c) PS que descarta (gpu_rn_sombras_ps.frag): ver RenderNativo::Rec
 	uint32_t frag;
 	float    fp[12];
@@ -863,6 +865,7 @@ void OnDraw(uint32_t cap, const RenderNativo::Rec& r, const uint32_t* packet) {
 	d.vs      = r.vs;
 	d.ras_ok  = r.ras_ok, d.ras_modo = r.ras_modo, d.ras_pof_mask = r.ras_pof_mask;
 	std::memcpy(d.ras_pof, r.ras_pof, sizeof(d.ras_pof));
+	for (uint32_t i = 0; i < 7; ++i) d.ras_src[i] = r.ras_src[i], d.ras_kind[i] = r.ras_kind[i];
 	std::memcpy(d.push, r.obj, sizeof(r.obj));
 	d.obj_addr = r.obj_addr;
 	d.t3_addr  = r.t3_addr;
@@ -2110,6 +2113,25 @@ void OnClose(uint32_t cap, const uint32_t* cmd_fin_ambito, uint32_t raros, const
 	if (e.mezcla_camara || e.cam == 0) return descartar(CSinCamara);
 	Dyn d {};
 	if (!LeerDyn(c, d)) return descartar(CSinDyn);
+	// (sombras26, log 20261209-023229-015) c2: el sesgo de pendiente del emulador es 3,75 veces el nativo (-7,5 frente a -2:
+	// A - z y B - z del mismo triangulo, CULPABLE) en los draws que fallan. Los registros de rasterizado de cada draw se
+	// leyeron al pasar por su paquete; al cerrar el ambito se vuelven a leer de su palabra (DCB o bloque indirecto): lo que
+	// el juego haya escrito despues es lo que leera el CP. Se cuenta siempre; KYTY_RN_SOMBRAS_RAS_RELEER=0 no lo aplica.
+	{
+		static const bool aplica = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_RAS_RELEER"); return v == nullptr || v[0] != '0'; }();
+		for (auto& dr: e.dibujos) {
+			for (uint32_t i = 0; i < 7; ++i) {
+				const bool propio = i < 6 ? (dr.ras_pof_mask >> i & 1u) != 0 : (dr.ras_ok & 1u) != 0;
+				if (!propio || dr.ras_src[i] == nullptr) continue;
+				uint32_t w = 0;
+				if (!RenderNativo::Lee(reinterpret_cast<uint64_t>(dr.ras_src[i]), &w, 4)) continue;
+				uint32_t& v = i < 6 ? dr.ras_pof[i] : dr.ras_modo;
+				if (w == v) continue;
+				g_ras_cerrar[c][dr.ras_kind[i] == 2u ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+				if (aplica) v = w;
+			}
+		}
+	}
 	if (RasDrawOn()) { // (12-07c) base = estado heredado por la cascada (primer draw), no el del ultimo draw
 		uint32_t cu = 0, fa = 0, be = 0;
 		float    bc = 0, bcl = 0, bs = 0;

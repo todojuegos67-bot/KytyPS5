@@ -3138,12 +3138,87 @@ static bool SpeculationTakes(uint32_t opcode, uint32_t header) {
 	}
 }
 
+// (sombras26, KYTY_RN_SOMBRAS_CULPABLE=1, solo diagnostico) Cada draw de una cascada de sombras: el rasterizado que la
+// lista nativa le dio (registros propios del draw; los demas, la base heredada) frente al que resuelve el emulador ahora
+// (HW::Context). Log 20261209-023229-015: en c2 el sesgo de pendiente del emulador es 3,75 veces el nativo (-7,5 / -2).
+// Dice que registro difiere, si era propio o heredado, de donde salio (DCB / bloque indirecto) y cuanto vale AHORA esa
+// palabra: si ya vale lo del emulador, el juego la escribio despues de que la lista la leyera.
+static void RnSombrasRasVerify(const HW::Context& ctx, const uint32_t* packet, uint32_t len) {
+	using namespace RenderNativo;
+	Rec       r;
+	const int got = Lookup(packet, len, r);
+	if (got != 1 || r.pass >= MaxPasses || !g_pass_shadow[r.pass]) return;
+	uint32_t c = 0xFFu;
+	for (const char* p = g_pass_name[r.pass]; *p != '\0'; ++p)
+		if (*p >= '0' && *p <= '9') c = static_cast<uint32_t>(*p - '0');
+	if (c >= 4) return;
+	const auto& mc = ctx.GetModeControl();
+	const auto& po = ctx.GetPolyOffset();
+	uint32_t    emu[7] {static_cast<uint32_t>(static_cast<uint8_t>(po.neg_num_db_bits)) | (po.db_is_float_fmt ? 1u << 8u : 0u),
+	                    std::bit_cast<uint32_t>(po.clamp), std::bit_cast<uint32_t>(po.front_scale), std::bit_cast<uint32_t>(po.front_offset),
+	                    std::bit_cast<uint32_t>(po.back_scale), std::bit_cast<uint32_t>(po.back_offset),
+	                    (mc.cull_front ? 1u : 0u) | (mc.cull_back ? 2u : 0u) | (mc.face ? 4u : 0u) | (mc.poly_offset_front_enable ? 1u << 11u : 0u) |
+	                        (mc.poly_offset_back_enable ? 1u << 12u : 0u)};
+	RnSombras::Dyn base {};
+	(void)RnSombras::LeerDyn(c, base);
+	if (RnSombras::RasDrawOn()) {
+		uint32_t cu = 0, fa = 0, be = 0;
+		float    bc = 0, bcl = 0, bs = 0;
+		(void)RnSombras::LeerDynPrimero(c, cu, fa, be, bc, bcl, bs, &base);
+	}
+	constexpr uint32_t kModo = 0x1807u;
+	uint32_t nat[7];
+	bool     propio[7];
+	for (uint32_t i = 0; i < 6; ++i) {
+		propio[i] = (r.ras_pof_mask >> i & 1u) != 0;
+		nat[i]    = propio[i] ? r.ras_pof[i] : base.raw_pof[i];
+	}
+	propio[6] = (r.ras_ok & 1u) != 0;
+	nat[6]    = propio[6] ? r.ras_modo : base.raw_modo;
+	RnSombras::g_ras_vist[c].fetch_add(1, std::memory_order_relaxed);
+	bool distinto = false;
+	for (uint32_t i = 0; i < 7; ++i) {
+		const uint32_t m = i == 0 ? 0x1ffu : i == 6 ? kModo : ~0u;
+		if (((nat[i] ^ emu[i]) & m) == 0) continue;
+		distinto = true;
+		(propio[i] ? RnSombras::g_ras_mal_propio : RnSombras::g_ras_mal_base)[c][i].fetch_add(1, std::memory_order_relaxed);
+	}
+	const auto pend = [](const uint32_t* x) {
+		const bool cf = (x[6] & 1u) != 0, cb = (x[6] & 2u) != 0;
+		const bool uf = (x[6] >> 11u & 1u) != 0 && !cf, ub = (x[6] >> 12u & 1u) != 0 && !cb;
+		return !uf && !ub ? 0.0f : std::bit_cast<float>(uf ? x[2] : x[4]) / 16.0f;
+	};
+	const float pn = pend(nat), pe = pend(emu);
+	if (pn == pe) return;
+	RnSombras::g_ras_mal_pend[c].fetch_add(1, std::memory_order_relaxed);
+	uint32_t ahora[7] {};
+	bool     ahora_emu = false;
+	for (uint32_t i = 0; i < 7; ++i)
+		if (propio[i] && r.ras_src[i] != nullptr && Lee(reinterpret_cast<uint64_t>(r.ras_src[i]), &ahora[i], 4) && ahora[i] == emu[i] &&
+		    ahora[i] != nat[i])
+			ahora_emu = true;
+	if (ahora_emu) RnSombras::g_ras_ahora_emu[c].fetch_add(1, std::memory_order_relaxed);
+	static std::atomic<uint32_t> ejemplos[4] {};
+	if (!distinto || ejemplos[c].fetch_add(1, std::memory_order_relaxed) >= 12u) return;
+	char t[7][96];
+	for (uint32_t i = 0; i < 7; ++i)
+		std::snprintf(t[i], sizeof(t[i]), "%s %08x/%08x (%s, ahora %08x)", propio[i] ? "propio" : "base", nat[i], emu[i],
+		              r.ras_kind[i] == 1 ? "DCB" : r.ras_kind[i] == 2 ? "indirecto" : "-", ahora[i]);
+	std::printf("[rn-sombras-ras] cascada %u paquete %p PGM ES 0x%llx: pendiente nativa %g emulador %g | lista/emulador: fmt %s | clamp %s | "
+	            "escala delante %s | offset delante %s | escala detras %s | offset detras %s | modo %s\n",
+	            c, static_cast<const void*>(packet), static_cast<unsigned long long>(r.es), static_cast<double>(pn), static_cast<double>(pe),
+	            t[0], t[1], t[2], t[3], t[4], t[5], t[6]);
+	std::fflush(stdout);
+}
+
 // (render-nativo fase 1, KYTY_RENDER_NATIVO; native/rn/render-nativo.h) VERIFICAR: the draw packet `packet` (opcode
 // `opcode`, `len` dwords) is about to run with this state; if the game thread's list of its pass has a record for it,
 // every field the list set is compared with the emulator's. Nothing is changed.
 static void RenderNativoVerify(const HW::Context& ctx, const HW::Shader& sh, uint64_t index_base, uint64_t args_base,
                                uint32_t index_type, const uint32_t* packet, uint32_t len) {
 	using namespace RenderNativo;
+	static const bool ras_diag = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_CULPABLE"); return v != nullptr && v[0] == '1'; }();
+	if (ras_diag) RnSombrasRasVerify(ctx, packet, len); // (sombras26: todos los draws de las cascadas, solo con CULPABLE)
 	static thread_local uint32_t muestra = 0; // (1 de cada VerifCada(): el coste de la ventana B)
 	if (++muestra < VerifCada()) return;
 	muestra = 0;

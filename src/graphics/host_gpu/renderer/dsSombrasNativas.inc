@@ -2530,6 +2530,17 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 			cand(R.px_geom[c], "geometria (nativo mas cerca por mas que el sesgo: otra malla/LOD/fundido/cara)");
 			cand(R.px_sesgo[c], "sesgo/rasterizado (nativo mas cerca por <= cota de sesgo)");
 			cand(cob, "cobertura que falta (draws que la lista no lleva)");
+			{ // (sombras26) registros de rasterizado: releidos al cerrar; y con CULPABLE, frente al emulador draw a draw
+				const auto u = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
+				const auto& mp = RnSombras::g_ras_mal_propio[c];
+				const auto& mb = RnSombras::g_ras_mal_base[c];
+				std::printf("[rn-sombras-ras] cascada %u: cambiados al cerrar (DCB %llu, indirecto %llu) | CULPABLE: draws mirados %llu, pendiente distinta %llu "
+				            "(la palabra propia ya vale lo del emulador en %llu) | distintos propios fmt/clamp/escD/offD/escT/offT/modo %llu/%llu/%llu/%llu/%llu/%llu/%llu | "
+				            "heredados (base) %llu/%llu/%llu/%llu/%llu/%llu/%llu | POLY_OFFSET en paquetes de DB_ALPHA_TO_MASK (emulador, todas) %llu\n",
+				            c, u(RnSombras::g_ras_cerrar[c][0]), u(RnSombras::g_ras_cerrar[c][1]), u(RnSombras::g_ras_vist[c]), u(RnSombras::g_ras_mal_pend[c]),
+				            u(RnSombras::g_ras_ahora_emu[c]), u(mp[0]), u(mp[1]), u(mp[2]), u(mp[3]), u(mp[4]), u(mp[5]), u(mp[6]), u(mb[0]), u(mb[1]), u(mb[2]),
+				            u(mb[3]), u(mb[4]), u(mb[5]), u(mb[6]), u(g_kyty_pof_tras_alpha));
+			}
 			std::printf("[rn-sombras-clip] cascada %u: draws emulados %llu, sin recorte Z %llu, sin recorte %llu, cambios de sesgo entre draws %llu, listas nativas sin recorte Z (=ZCLIP) %llu, draws con el sesgo activado/quitado por su modo (=SESGO_DRAW) %llu, sin valores heredados %llu, POLY_OFFSET propio parcial mezclado (=POF_DRAW) %llu, T# basura rechazados %llu\n", c,
 			            static_cast<unsigned long long>(RnSombras::g_diag_draws[c].load()), static_cast<unsigned long long>(RnSombras::g_diag_sin_zclip[c].load()),
 			            static_cast<unsigned long long>(RnSombras::g_diag_sin_clip[c].load()), static_cast<unsigned long long>(RnSombras::g_diag_bias_cambios[c].load()), static_cast<unsigned long long>(RnSombras::g_listas_sin_zclip[c].load()),
