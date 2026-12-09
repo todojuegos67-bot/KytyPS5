@@ -176,6 +176,9 @@ struct Settings {
 	// ajustes con los valores de la PS5 en ese modo; Ps5ModeOf da "personalizado" en cuanto
 	// cualquier ajuste suelto deja de coincidir (lo que se guarda en settings.ini y lo que muestran los menus).
 	std::string ps5_mode = "personalizado";
+	// (modo-ps5 3d) resolucion_3d_fija: la 3D fija del modo grafico (Ultra/Calidad 2160, Rendimiento 1440, Optimizado 1080, bajos 720; 0 = la de la calidad del
+	// reescalador). El reescalador sigue siendo el del jugador: trabaja de esta 3D a la salida (si es igual, de AA nativo).
+	int         render3d = 0;
 	bool        equipo_modesto = false;
 	[[nodiscard]] bool SimActive() const { return sim_cpu != "real" || sim_ram != "real" || simulate_vram6 || sim_cpu_vieja; }
 	bool        all_ccds = false;
@@ -400,6 +403,14 @@ extern const int    kPs5ModeCount;
 void        ApplyPs5Mode(Settings* settings, const std::string& mode, const char* where);
 std::string Ps5ModeOf(const Settings& settings);   // "rendimiento" / "calidad" while every field matches, else "personalizado"
 int         Ps5RenderHeight(const std::string& mode, int out_h); // the PS5's 3D height for that mode at this output
+// (modo-grafico 3d) La 3D fija del modo: ultra/calidad 2160, rendimiento 1440, optimizado 1080, bajos-recursos 720, otro 0.
+int         Ps5Fixed3D(const std::string& mode);
+// La 3D fija en uso a esta salida (0: ninguna). Por encima de la salida se limita a la salida (los reescaladores no
+// aceptan una entrada mayor que su salida); *limited dice si se limito.
+int         Fixed3DAt(const Settings& settings, int out_h, bool* limited = nullptr);
+// El jugador cambio el Reescalado (old_res -> settings->res): reescalador y calidad no tocan la 3D del modo; una altura 3D
+// propia (juego-*, ps5-rendimiento) es la 3D a mano (quita la 3D fija: el modo pasa a Personalizado).
+void        Res3DChosen(Settings* settings, const std::string& old_res, const char* where);
 // (10-26) Choosing any Souls mode: every ray tracing row to No.
 void RtAllOff(Settings* settings);
 // Souls ligero / equilibrado / PC low profile: frame generation fixed at AMD x2, the game at 30 / 45 / 30.

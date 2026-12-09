@@ -3735,9 +3735,11 @@ void Draw(float width, float height) {
 						if (std::strcmp(kResModes[i].upscaler, "fsr4") == 0 && out_h / kResModes[i].value < 359 && s.res != kResModes[i].id) continue;
 						shown.push_back(kResModes[i]);
 					}
+					const std::string res_was = s.res; // (modo-grafico 3d)
 					ComboRow("Reescalado", true, static_cast<int>(shown.size()), shown.data(), s.res, [](const ResMode& m) { return m.id; },
 					         [](const ResMode& m) { return m.label; },
 					         "Reescalado: dibuja el 3D a menos resolución y lo sube a la de la pantalla (más fps). DLSS: NVIDIA RTX. XeSS, FSR 3.1 y FSR 4: todas las gráficas (FSR 4: modelo de AMD con INT8, RTX 20 / RX 6000 o más nuevas; el 3D a 360 lineas como mínimo).");
+					Res3DChosen(&s, res_was, g_start_mode ? "lanzador" : "menu F2");
 					ImGui::BeginDisabled(!nvidia);
 					ChoiceRow("Preset DLSS", true, kDlssPresets, kDlssPresetCount, s.dlss_preset,
 					          "Modelo de DLSS: auto (el de NVIDIA), K = DLSS 4, L y M = DLSS 4.5 (más nitidos, algo más lentos)");
@@ -3806,7 +3808,7 @@ void Draw(float width, float height) {
 				case 2: { // Calidad grafica (the launcher's group, in its order)
 					{ // (modo-ps5) the PS5's two modes: every setting at once (Ps5ModeOf: Personalizado once any differs)
 						std::string ps5 = Ps5ModeOf(s);
-						if (ChoiceRow("Modo gráfico", true, kPs5Modes, kPs5ModeCount, ps5, "Ajustes gráficos de una vez. Reescalado, 3D, FPS y frame generation siguen siendo los tuyos.")) {
+						if (ChoiceRow("Modo gráfico", true, kPs5Modes, kPs5ModeCount, ps5, "Ultra y PS5 Calidad: 3D 4K. Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.")) {
 							std::printf("[modo-ps5] %s: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", g_start_mode ? "lanzador" : "menu F2", ps5.c_str(),
 							            Ps5ModeOf(s).c_str(), s.detail.c_str(), s.reflections.c_str());
 							ApplyPs5Mode(&s, ps5, g_start_mode ? "lanzador" : "menu F2"); // (las filas de abajo se pintan despues: ya con los valores nuevos)
@@ -4961,10 +4963,12 @@ void LauncherImage(Settings& s) {
 			if (std::strcmp(kResModes[i].upscaler, "fsr4") == 0 && out_h / kResModes[i].value < 359 && s.res != kResModes[i].id) continue;
 			shown.push_back(kResModes[i]);
 		}
+		const std::string res_was = s.res; // (modo-grafico 3d)
 		LRow("Reescalado", static_cast<int>(shown.size()), shown.data(), s.res, [](const ResMode& m) { return m.id; },
 		     [](const ResMode& m) { return m.label; },
 		     "Reescalado: dibuja el 3D a menos resolución y lo sube a la de la pantalla (más fps). DLSS: NVIDIA RTX. XeSS, FSR 3.1 y FSR 4: todas las gráficas (FSR 4: modelo de AMD con INT8, RTX 20 / RX 6000 o más nuevas; el 3D a 360 lineas como mínimo).",
 		     146, 260, true);
+		Res3DChosen(&s, res_was, "lanzador");
 	}
 	ImGui::BeginDisabled(!nvidia);
 	LChoice("Preset DLSS", kDlssPresets, kDlssPresetCount, s.dlss_preset,
@@ -5026,7 +5030,7 @@ void LauncherQuality(Settings& s) {
 	BoxBegin("Calidad gráfica");
 	{ // (modo-ps5) PS5 Rendimiento / PS5 Calidad: every setting (3D and upscaling too); Personalizado once any differs
 		std::string ps5 = Ps5ModeOf(s);
-		if (LChoice("Modo gráfico", kPs5Modes, kPs5ModeCount, ps5, "Ajustes gráficos de una vez. Reescalado, 3D, FPS y frame generation siguen siendo los tuyos.")) {
+		if (LChoice("Modo gráfico", kPs5Modes, kPs5ModeCount, ps5, "Ultra y PS5 Calidad: 3D 4K. Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.")) {
 			std::printf("[modo-ps5] lanzador: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", ps5.c_str(), Ps5ModeOf(s).c_str(),
 			            s.detail.c_str(), s.reflections.c_str());
 			ApplyPs5Mode(&s, ps5, "lanzador"); // (las filas de abajo se pintan despues: ya con los valores nuevos)

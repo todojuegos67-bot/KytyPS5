@@ -339,6 +339,10 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("calidad_general", s->calidad);
 	str("modo_ps5", s->ps5_mode);     // (modo-ps5) the old key, still read
 	str("modo_grafico", s->ps5_mode); // (modo-grafico) the new one wins
+	if (auto it = v.find("resolucion_3d_fija"); it != v.end()) { // (modo-ps5 3d) 0, o 720-2160
+		const int h = std::atoi(it->second.c_str());
+		s->render3d = h >= 720 && h <= 2160 ? h : 0;
+	}
 	{
 		bool known = false;
 		for (int i = 0; i < kPs5ModeCount; i++) known = known || s->ps5_mode == kPs5Modes[i].id;
@@ -623,8 +627,10 @@ std::string SettingsText(const Settings& s) {
 	  << "; Pruebas: CPU vieja de 4 nucleos / 8 hilos (CCD sin V-Cache, EcoQoS + 70 % del tiempo; KYTY_SIM_CPU_VIEJA_PCT)\n"
 	  << "sim_cpu_vieja=" << b(s.sim_cpu_vieja) << "\n"
 	  << "calidad_general=" << s.calidad << "\n"
-	  << "; Modo PS5: personalizado, rendimiento (PS5 Rendimiento: 3D 1440p de 4K), calidad (PS5 Calidad: 3D nativo); sin tope de FPS\n"
+	  << "; Modo PS5: personalizado, rendimiento (PS5 Rendimiento: 3D 1440p fija), calidad (PS5 Calidad: 3D 4K fija); sin tope de FPS\n"
 	  << "modo_grafico=" << Ps5ModeOf(s) << "\n"
+	  << "; 3D fija de los modos PS5 (Ultra/Calidad 2160, Rendimiento 1440, Optimizado 1080, bajos recursos 720; 0 = la de la calidad del reescalador)\n"
+	  << "resolucion_3d_fija=" << s.render3d << "\n"
 	  << "equipo_modesto=" << b(s.equipo_modesto) << "\n"
 	  << "sim_ram=" << s.sim_ram << "\n"
 	  << "simular_vram_6gb=" << b(s.simulate_vram6) << "\n"
@@ -1353,6 +1359,22 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 			plan.notes.emplace_back("DLSS: the 3D at " + std::to_string(LauncherRenderHeight(upscaler, asked, res_out_h, true)) + " lines");
 	}
 	if (std::strcmp(res->id, "fsr-900") == 0 && pc.screen_h > 0) ratio = std::max(1.0, std::round(pc.screen_h / 900.0 * 10000.0) / 10000.0);
+	// (modo-grafico 3d) Con un modo grafico la 3D es la del modo, no la de la calidad del reescalador: el reescalador del
+	// jugador sube de ella a la salida (3D = salida: hace de AA nativo). Por encima de la salida, la salida (ningun
+	// reescalador acepta una entrada mayor que su salida; los recursos del juego llegan a 3840x2160).
+	bool      fixed_limited = false;
+	const int fixed_3d      = Fixed3DAt(s, res_out_h, &fixed_limited);
+	if (fixed_3d > 0) {
+		if (!upscaler.empty()) {
+			const double asked = std::round(res_out_h / static_cast<double>(fixed_3d) * 10000.0) / 10000.0;
+			ratio              = LauncherRatio(upscaler, asked, res_out_h, pc.nvidia);
+		}
+		plan.notes.emplace_back("modo grafico " + s.ps5_mode + ": 3D fija " + std::to_string(s.render3d) +
+		                        (fixed_limited ? " limitada a la salida " + std::to_string(fixed_3d) : std::string()) + " de " +
+		                        std::to_string(res_out_h) + (upscaler.empty() ? ", TAA del juego" : ", reescalador " + upscaler));
+		std::printf("[modo-ps5] lanzador: 3D fija %d -> %d (salida %d%s), %s\n", s.render3d, fixed_3d, res_out_h,
+		            fixed_limited ? ": mayor que la salida, limitada a ella" : "", upscaler.empty() ? "TAA del juego" : upscaler.c_str());
+	}
 
 	// Launcher-souls.ps1 Start-Game's -Set switches, in its order.
 	EnvList sets;
@@ -1694,9 +1716,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	if (upscaler.empty()) {
 		// (modo-ps5) PS5 Rendimiento: the game's TAA from the PS5's 3D for this output (out / 1.5, as display mode 3).
 		const bool ps5r  = std::strcmp(res->id, "ps5-rendimiento") == 0;
-		const bool juego = ps5r ? Ps5RenderHeight("rendimiento", res_out_h) < res_out_h
-		                        : std::strncmp(res->id, "juego-", 6) == 0 && res->value < res_out_h;
-		const int  rh    = ps5r ? Ps5RenderHeight("rendimiento", res_out_h) : juego ? static_cast<int>(res->value) : res_out_h;
+		const bool juego = fixed_3d > 0 ? fixed_3d < res_out_h
+		                 : ps5r          ? Ps5RenderHeight("rendimiento", res_out_h) < res_out_h
+		                                 : std::strncmp(res->id, "juego-", 6) == 0 && res->value < res_out_h;
+		const int  rh    = fixed_3d > 0 ? fixed_3d : ps5r ? Ps5RenderHeight("rendimiento", res_out_h) : juego ? static_cast<int>(res->value) : res_out_h;
 		if (ps5r) plan.notes.emplace_back("modo PS5 Rendimiento: TAA del juego, 3D " + std::to_string(rh) + " de " + std::to_string(res_out_h));
 		if (juego || rh != 1440 || demons) env.Set("KYTY_RENDER_HEIGHT", std::to_string(rh)); // (-RenderHeight)
 		if (demons) {
@@ -2341,7 +2364,7 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 // r_Wants4K WantsHigh (mode 3), TargetFramesPerSecond 60; renderconfig_ps5_high.txt: cascades 2, IBL Full, 18 / 0.02 /
 // 15 / 3, WantsSuperHigh (mode 4), 30. Everything else is the render-config's own init (FUN_00944bc0; sun cascades
 // 250 / 2.6 / 8 / 24 / 100 / 900 read through CascadedShadows 0xa11220): in the port, every level "de serie".
-// (modo-grafico) Modo grafico: Personalizado + 5 modos (las dos de la PS5 y tres del port). Ninguno toca reescalador, 3D,
+// (modo-grafico) Modo grafico: Personalizado + 5 modos (las dos de la PS5 y tres del port). Cada uno fija la 3D (Ps5Fixed3D); ninguno toca reescalador,
 // salida, FPS, FG ni Modo Souls.
 const Choice kPs5Modes[] = {{"personalizado", "Personalizado"}, {"ultra", "Ultra"}, {"calidad", "PS5 Calidad"}, {"rendimiento", "PS5 Rendimiento"},
                             {"optimizado", "Optimizado"}, {"bajos-recursos", "PC bajos recursos"}};
@@ -2352,6 +2375,38 @@ int Ps5RenderHeight(const std::string& mode, int out_h) {
 	if (mode != "rendimiento") return out_h; // (Calidad: display mode 4, the 3D at the output's size)
 	// 2160 / 1.5 = 1440 (display mode 3); the game's render size takes 720 lines at least (demonsSoulsRenderSize.cpp).
 	return std::clamp(static_cast<int>(std::lround(out_h / 1.5)), std::min(720, out_h), out_h);
+}
+
+int Ps5Fixed3D(const std::string& mode) {
+	// (modo-grafico 3d, el usuario) Ultra 4K (nunca por debajo de PS5 Calidad), Calidad 4K, Rendimiento 1440, Optimizado 1080,
+	// PC bajos recursos 720. Los recursos del juego estan hechos para 3840x2160 (MaxRenderHeight): 2160 es el techo.
+	return mode == "ultra" || mode == "calidad" ? 2160 : mode == "rendimiento" ? 1440 : mode == "optimizado" ? 1080 : mode == "bajos-recursos" ? 720 : 0;
+}
+
+int Fixed3DAt(const Settings& s, int out_h, bool* limited) {
+	if (limited != nullptr) *limited = false;
+	if (s.render3d <= 0) return 0;
+	if (out_h > 0 && s.render3d > out_h) {
+		if (limited != nullptr) *limited = true;
+		return out_h;
+	}
+	return s.render3d;
+}
+
+void Res3DChosen(Settings* s, const std::string& old_res, const char* where) {
+	if (s->res == old_res || s->render3d <= 0) return;
+	// La calidad del reescalador NO cambia la 3D del modo (el reescalador solo sube de la 3D a la salida); elegir una altura
+	// 3D propia (los modos "juego-*" sin reescalador, "ps5-rendimiento") es la 3D a mano: el modo pasa a Personalizado.
+	const bool by_hand = std::strncmp(s->res.c_str(), "juego-", 6) == 0 || s->res == "ps5-rendimiento";
+	if (by_hand) {
+		std::printf("[modo-ps5] %s: reescalado %s -> %s = 3D a mano: 3D fija %d -> 0 (modo grafico -> Personalizado)\n", where,
+		            old_res.c_str(), s->res.c_str(), s->render3d);
+		s->render3d = 0;
+	} else {
+		std::printf("[modo-ps5] %s: reescalador %s -> %s; la 3D del modo (%dp) se queda, el reescalador sube de ella a la salida\n", where,
+		            old_res.c_str(), s->res.c_str(), s->render3d);
+	}
+	std::fflush(stdout);
 }
 
 namespace {
@@ -2397,6 +2452,7 @@ std::string Ps5ModeOf(const Settings& s) {
 void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 	const std::string before = SettingsText(*s);
 	const std::string was    = Ps5ModeOf(*s);
+	const int         r3d_was = s->render3d;
 	s->ps5_mode              = mode;
 	if (const Ps5Values* p = Ps5Find(mode); p != nullptr) {
 		// (reescalado del jugador) el modo grafico no toca reescalador, 3D, salida, FPS, FG ni Modo Souls
@@ -2422,6 +2478,7 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 			s->rt_reflections = s->rt_particles = s->lens_flare = false;
 			s->rt_ss_refl = s->rt_lamps = s->godrays = s->ao = s->torch = "0";
 		}
+		s->render3d = Ps5Fixed3D(mode); // (modo-grafico 3d) la 3D fija del modo; el reescalador sigue siendo el del jugador
 	}
 	const auto kv = [](const std::string& text) {
 		std::map<std::string, std::string> m;
@@ -2435,8 +2492,9 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 	std::string diff;
 	for (const auto& [k, val]: b)
 		if (const auto it = a.find(k); it == a.end() || it->second != val) diff += " " + k + ": " + (it == a.end() ? "-" : it->second) + " -> " + val + ";";
-	std::printf("[aplicar-resumen] preset modo grafico %s -> %s (%s); 3D a %s; valores antes -> despues:%s\n", was.c_str(), mode.c_str(), where,
-	            "el reescalador y la 3D del jugador (sin cambio), sin tope de FPS",
+	const auto r3d = [](int h) { return h > 0 ? std::to_string(h) + "p fija" : std::string("la de la calidad del reescalador"); };
+	std::printf("[aplicar-resumen] preset modo grafico %s -> %s (%s); 3D %s -> %s; reescalador del jugador (sin cambio), sin tope de FPS; "
+	            "valores antes -> despues:%s\n", was.c_str(), mode.c_str(), where, r3d(r3d_was).c_str(), r3d(s->render3d).c_str(),
 	            diff.empty() ? " ninguno" : diff.c_str());
 	// (modo-ps5 3) Lo elegido tiene que quedar elegido: Ps5ModeOf vuelve a casar con el modo, o el menu lo pintaria Personalizado.
 	const std::string now = Ps5ModeOf(*s);
