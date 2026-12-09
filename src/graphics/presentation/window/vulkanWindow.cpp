@@ -1253,6 +1253,13 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	create_info.pNext = Fsr4::ChainDeviceFeatures(physical_device, device_extensions, features12, features13,
 	                                              device_features, const_cast<void*>(create_info.pNext));
 	create_info.pNext = Xess::ChainDeviceFeatures(device_extensions, const_cast<void*>(create_info.pNext));
+	// (Streamline: the present-id extension added for Reflex's VK_NV_low_latency2 with its feature on, as Demon's Souls.)
+	vk::PhysicalDevicePresentIdFeaturesKHR present_id_enable {};
+	if (HasExtension(device_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME)) {
+		present_id_enable.presentId = VK_TRUE;
+		present_id_enable.pNext     = const_cast<void*>(create_info.pNext);
+		create_info.pNext           = &present_id_enable;
+	}
 	create_info.pEnabledFeatures        = &device_features;
 
 	// v438w: the device's configuration, on stderr in every log. The driver neither serves nor
@@ -1558,20 +1565,31 @@ void WindowContext::CreateVulkan() {
 	EXIT_IF(graphic_ctx.device != nullptr);
 	EXIT_IF(surface != nullptr);
 
+	const auto step = [](const char* text) {
+		std::fprintf(stderr, "[init] %s\n", text);
+		std::fflush(stderr);
+	};
+	step("SDL_Vulkan_GetVkGetInstanceProcAddr: calling");
 	auto get_instance_proc_addr =
 	    reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
 	if (get_instance_proc_addr == nullptr) {
 		EXIT("Could not load Vulkan: %s\n", SDL_GetError());
 	}
+	step(StreamlineLoaderLoaded() ? "vkGetInstanceProcAddr: returned (sl.interposer.dll loaded)"
+	                              : "vkGetInstanceProcAddr: returned (vulkan-1.dll)");
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(get_instance_proc_addr);
+	step("Vulkan dispatcher: ready; Dlss::Load / Fsr::Load: calling");
 
 	Dlss::Load();
 	Fsr::Load();
 
+	step("SDL_Vulkan_GetInstanceExtensions + vkEnumerateInstanceExtensionProperties: calling");
 	VulkanExtensions r;
 	VulkanGetExtensions(r);
+	step("instance extensions: returned; vkEnumerateInstanceVersion: calling");
 	Dlss::AppendExtensions(r.required_extensions, r.available_extensions, false);
 	VulkanCheckInstanceVersion();
+	step("vkEnumerateInstanceVersion: returned");
 
 	vk::ApplicationInfo app_info {};
 	app_info.pApplicationName   = "Kyty";
@@ -1816,8 +1834,18 @@ void WindowContext::CreateVulkan() {
 				}
 			}
 		}
-		if (HasExtension(available_extensions, VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME)) {
+		// Under Streamline's interposer (--pssr-upscaler DLSS / DLSS-G) the device is made as Demon's Souls makes it
+		// (origin/tj/tirones-gpu vulkanWindow.cpp), which never enables VK_NV_device_diagnostics_config: left out there.
+		if (!StreamlineLoaderLoaded() && HasExtension(available_extensions, VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME);
+		}
+		// Streamline enables VK_NV_low_latency2 (Reflex) whichever plugins it loads, without the present-id extension it
+		// requires: the driver then closes the process inside vkCreateDevice (0xC0000005, RTX 5080, wolverine-2.log after
+		// "[device] vkCreateDevice: calling"). Demon's Souls' fix, the same: "DLSS super resolution alone too ... the device
+		// without present-id closed the emulator as it was made" - VK_KHR_present_id and its presentId feature.
+		if (StreamlineLoaderLoaded() && HasExtension(available_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
+		    !HasExtension(device_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME)) {
+			device_extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
 		}
 		for (const auto* extension: {VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
 		                             VK_KHR_MAINTENANCE_8_EXTENSION_NAME,

@@ -155,6 +155,53 @@ LONG WINAPI WvCrashFilter(EXCEPTION_POINTERS* info) {
 	std::fflush(stderr);
 	Sleep(200); // let the pipe thread copy what was already printed
 	if (n > 0) WvWriteBoth(line, static_cast<DWORD>(n));
+	// The module that holds an address and the offset in it (no dbghelp: the loader's own lists).
+	const auto where = [](DWORD64 address, char* out, size_t size) {
+		HMODULE module = nullptr;
+		char    path[MAX_PATH] {};
+		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		                       reinterpret_cast<LPCSTR>(address), &module) != 0 &&
+		    module != nullptr && GetModuleFileNameA(module, path, MAX_PATH) != 0) {
+			const char* name = std::strrchr(path, '\\');
+			std::snprintf(out, size, "%s+0x%llX", name != nullptr ? name + 1 : path,
+			              static_cast<unsigned long long>(address - reinterpret_cast<DWORD64>(module)));
+		} else {
+			std::snprintf(out, size, "(sin modulo)");
+		}
+	};
+	char module_text[MAX_PATH + 32];
+	const auto fault = reinterpret_cast<DWORD64>(info->ExceptionRecord->ExceptionAddress);
+	where(fault, module_text, sizeof(module_text));
+	int m = std::snprintf(line, sizeof(line), "Wolverine PC: modulo del cierre: %s\n", module_text);
+	if (m > 0) WvWriteBoth(line, static_cast<DWORD>(m));
+	if (info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && info->ExceptionRecord->NumberParameters >= 2) {
+		m = std::snprintf(line, sizeof(line), "Wolverine PC: acceso %s en 0x%llX\n",
+		                  info->ExceptionRecord->ExceptionInformation[0] == 0   ? "de lectura"
+		                  : info->ExceptionRecord->ExceptionInformation[0] == 1 ? "de escritura"
+		                                                                        : "de ejecucion",
+		                  static_cast<unsigned long long>(info->ExceptionRecord->ExceptionInformation[1]));
+		if (m > 0) WvWriteBoth(line, static_cast<DWORD>(m));
+	}
+	// The faulting thread's stack, 16 frames, unwound from the exception's own context (x64 unwind tables).
+	CONTEXT context = *info->ContextRecord;
+	for (int frame = 0; frame < 16 && context.Rip != 0; frame++) {
+		where(context.Rip, module_text, sizeof(module_text));
+		m = std::snprintf(line, sizeof(line), "Wolverine PC: pila[%02d] 0x%016llX %s\n", frame,
+		                  static_cast<unsigned long long>(context.Rip), module_text);
+		if (m > 0) WvWriteBoth(line, static_cast<DWORD>(m));
+		DWORD64 image_base = 0;
+		PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &image_base, nullptr);
+		if (function == nullptr) {
+			// A leaf function: the return address is on top of the stack.
+			if (IsBadReadPtr(reinterpret_cast<const void*>(context.Rsp), sizeof(DWORD64)) != 0) break;
+			context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+			context.Rsp += sizeof(DWORD64);
+			continue;
+		}
+		PVOID   handler_data = nullptr;
+		DWORD64 frame_base   = 0;
+		RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, context.Rip, function, &context, &handler_data, &frame_base, nullptr);
+	}
 	if (g_wv_log != INVALID_HANDLE_VALUE) FlushFileBuffers(g_wv_log);
 	return EXCEPTION_CONTINUE_SEARCH;
 }

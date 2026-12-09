@@ -820,10 +820,16 @@ static void WindowCreate(WindowContext& context) {
 	}
 #endif
 	// KYTY_FRAMEGEN_BACKEND=dlssg: Streamline's interposer becomes the Vulkan loader SDL loads (before the window).
+	std::fprintf(stderr, "[init] Streamline (Dlssg::Init): calling\n");
+	std::fflush(stderr);
 	Libs::Graphics::Dlssg::Init();
+	std::fprintf(stderr, "[init] Streamline: returned; SDL_InitSubSystem(video, gamepad): calling\n");
+	std::fflush(stderr);
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
 		EXIT("%s\n", SDL_GetError());
 	}
+	std::fprintf(stderr, "[init] SDL_InitSubSystem: returned\n");
+	std::fflush(stderr);
 
 	LOGF("WindowCreate(): width = %d, height = %d\n", width, height);
 
@@ -853,7 +859,11 @@ static void WindowCreate(WindowContext& context) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_BORDERLESS);
 	}
 #endif
+	std::fprintf(stderr, "[init] SDL_CreateWindow (Vulkan; SDL loads the Vulkan loader here): calling\n");
+	std::fflush(stderr);
 	context.window = SDL_CreateWindow(KYTY_SDL_WINDOW_CAPTION, width, height, window_flags);
+	std::fprintf(stderr, "[init] SDL_CreateWindow: returned %s\n", context.window != nullptr ? "a window" : "null");
+	std::fflush(stderr);
 
 	if (context.window == nullptr) {
 		EXIT("%s\n", SDL_GetError());
