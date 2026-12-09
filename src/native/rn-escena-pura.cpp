@@ -25,6 +25,7 @@
 // GANCHO (chained): entrada de 0xab57d0. Si sus bytes son los originales, trampolin propio (12 bytes, como sombras-puras);
 // si ya hay un "movabs rax, X; jmp rax" (gancho de sombras-puras puesto antes), se encadena: el original es X. Solo mira
 // las llamadas (lista 6, pase 3) y (lista 5, pase 2) con cascada -1; todo lo demas pasa tal cual.
+#include "common/guardedCopy.h"
 #include "kernel/memory.h"
 #include "local/mallas-puras.h"
 #include "native/rn/rn-envio.h"
@@ -68,11 +69,18 @@ using OriginalLista = uint64_t(KYTY_SYSV_ABI*)(uint64_t, uint64_t, int64_t*, int
 OriginalLista g_original = nullptr;
 int           g_modo     = 0;
 
+// (coste) Estructuras de CPU del juego (item/obj/mesh/mat...): copia protegida directa (rep movsb, sin ticket ni contador
+// compartido); solo si una pagina no se deja leer, la lectura completa. Los datos de las tablas (Describir) van por LeeG.
+bool LeeN(void* out, uint64_t addr, uint64_t n) {
+	if (addr == 0) return false;
+	if (Common::GuardedCopy(out, reinterpret_cast<const void*>(addr), n) == 0) return true;
+	return Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
+}
 template <class T>
 bool Lee(T& out, uint64_t addr) {
-	return addr != 0 && Libs::LibKernel::Memory::NativeGuardedRead(&out, reinterpret_cast<const void*>(addr), sizeof(T));
+	return LeeN(&out, addr, sizeof(T));
 }
-bool LeeN(void* out, uint64_t addr, uint64_t n) {
+bool LeeG(void* out, uint64_t addr, uint64_t n) {
 	return addr != 0 && Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
 }
 uint64_t AhoraNs() {
@@ -353,11 +361,11 @@ uint32_t g_verif_n = 0;
 // ---- motivos de "al juego" en el dibujo nativo ----
 enum MotivoN : uint32_t {
 	NPiel, NTeselado, NAnimada, NCarga, NPrograma, NPar, NBits, NDatos, NCb, NRas, NVsharp, NMalla, NTextura, NIndices,
-	NPipeline, NDestino, NEstado, NSinLista, NOtro, MotivosNN
+	NPipeline, NDestino, NEstado, NSinLista, NOtro, NDistinto, MotivosNN
 };
 constexpr const char* kMotivoN[MotivosNN] = {"piel", "teselado", "animada", "carga", "programa", "par_sin_traducir", "tabla",
                                              "datos", "cb_mezcla", "rasterizado", "V#", "malla", "textura", "indices", "pipeline",
-                                             "destino", "estado_prof", "sin_lista", "otro"};
+                                             "destino", "estado_prof", "sin_lista", "otro", "verificado_distinto"};
 struct CuentaN {
 	std::atomic<uint64_t> pases {0}, entradas {0}, nativos {0}, juego {0}, ns {0}, tramos {0}, tramos_mal {0}, sin_cero {0};
 	std::atomic<uint64_t> motivo[MotivosNN] {};
@@ -365,6 +373,11 @@ struct CuentaN {
 	std::atomic<uint32_t> cb_reg0 {0}, cb_reg1 {0}, cb_val1 {0};
 };
 CuentaN g_n;
+// (verificacion) Lista negra por par: un tramo cuyas muestras nativas salen distintas de las del emulador manda TODOS sus
+// pares al juego durante la sesion (nunca un pixel distinto mas de 1 de cada N pases con la verificacion puesta).
+std::atomic<uint64_t> g_negra[4] {};
+std::atomic<bool>     g_dif_dicho {false};
+char                  g_dif_txt[512] {};
 
 // ---- estado del pase (destinos y profundidad) ----
 struct Pase {
@@ -406,6 +419,34 @@ void Fallo(MotivoN m, uint32_t paso, uint64_t dir, uint32_t w, uint32_t h, const
 	              static_cast<unsigned long long>(dir), paso == 13 ? "PROFUNDIDAD (D32/D32S8)" : "color", im != nullptr ? im->pide_formato : 0u,
 	              im != nullptr ? im->pide_capas : 0u, w, h, im != nullptr && im->fallo < EscenaPuraReg::BFallosN ? kF[im->fallo] : "registros",
 	              im != nullptr && im->diag[0] != 0 ? im->diag : "nada");
+}
+
+// (destino) Ultimo destino resuelto por ranura (RT0..3, RT4, RT5, profundidad). Si la cache del emulador esta ocupada
+// (try_lock agotado) se reutiliza el del pase anterior con la misma direccion y lo mismo pedido: el hilo de render lo vuelve
+// a comprobar antes de ejecutar (EscenaPuraAntes -> NatLimpiezaTransitar: misma VkImage en esa direccion; si no, al
+// emulador). Como sombras con Refijar.
+struct Ultimo {
+	uint64_t              dir = 0;
+	EscenaPuraReg::Imagen im;
+};
+std::mutex& g_ult_mx = *new std::mutex;
+Ultimo      g_ult[4];
+std::atomic<uint64_t> g_reusados {0};
+bool BuscarR(uint32_t slot, uint64_t dir, bool z, EscenaPuraReg::Imagen* im) {
+	if (EscenaPuraReg::Buscar(dir, z, im)) {
+		std::lock_guard lk(g_ult_mx);
+		g_ult[slot].dir = dir, g_ult[slot].im = *im;
+		return true;
+	}
+	if (im->fallo != EscenaPuraReg::BOcupada) return false;
+	std::lock_guard lk(g_ult_mx);
+	const Ultimo& u = g_ult[slot];
+	if (u.dir != dir || u.im.imagen == 0 || u.im.pide_formato != im->pide_formato || u.im.pide_capas != im->pide_capas ||
+	    u.im.pide_ancho != im->pide_ancho || u.im.pide_alto != im->pide_alto)
+		return false;
+	*im = u.im;
+	g_reusados.fetch_add(1, std::memory_order_relaxed);
+	return true;
 }
 
 // Los destinos de params[7]+0xc58 [Ghidra 0xa05430 / 0x912080] y el estado de profundidad [0x911ab0]. false: al juego.
@@ -466,10 +507,10 @@ bool LeerPase(const int64_t* rc, Pase& p, MotivoN& m) {
 	const uint32_t pide[3] = {VK_FORMAT_R32_UINT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT};
 	for (uint32_t i = 0; i < 3; ++i) {
 		p.rt[i].pide_formato = pide[i], p.rt[i].pide_capas = i == 0 ? 4u : 1u, p.rt[i].pide_ancho = p.ancho, p.rt[i].pide_alto = p.alto;
-		if (!EscenaPuraReg::Buscar(p.dir[i], false, &p.rt[i])) return Fallo(m, 10 + i, p.dir[i], p.ancho, p.alto, &p.rt[i]), false;
+		if (!BuscarR(i, p.dir[i], false, &p.rt[i])) return Fallo(m, 10 + i, p.dir[i], p.ancho, p.alto, &p.rt[i]), false;
 	}
 	p.prof.pide_ancho = p.ancho, p.prof.pide_alto = p.alto;
-	if (!EscenaPuraReg::Buscar(p.dir_prof, true, &p.prof)) return Fallo(m, 13, p.dir_prof, p.ancho, p.alto, &p.prof), false;
+	if (!BuscarR(3, p.dir_prof, true, &p.prof)) return Fallo(m, 13, p.dir_prof, p.ancho, p.alto, &p.prof), false;
 	// estado de profundidad [0x911ab0]
 	m = NEstado;
 	uint64_t glob = 0;
@@ -694,8 +735,8 @@ VkPipeline Pipeline(uint32_t par, uint32_t wmask, const Pase& p) {
 
 // ---- un draw descrito ----
 struct Tex {
-	VkImageView vista = VK_NULL_HANDLE;
-	VkSampler   mu    = VK_NULL_HANDLE;
+	VkImageView vista; // (sin inicializar: solo se leen las ntx primeras, escritas en Describir)
+	VkSampler   mu;
 };
 struct Flujo {
 	VkBuffer     b = VK_NULL_HANDLE;
@@ -709,12 +750,12 @@ struct Dib {
 	uint32_t     cuenta = 0, inicio = 0, isz = 2;
 	uint32_t     cull = 0, cara = 0, bias = 0;
 	float        cte = 0, pend = 0;
-	uint32_t     uv[kMaxUbo] {}, up[kMaxUbo] {};
+	uint32_t     uv[kMaxUbo], up[kMaxUbo]; // (sin ceros por entrada: Describir escribe las nuv/nup primeras)
 	uint16_t     nuv = 0, nup = 0;
 	Flujo        fl[kMaxFlujos] {};
 	uint8_t      nfl = 0, ntx = 0;
-	Tex          tx[kMaxTex] {};
-	uint16_t     txi[kMaxTex] {}; // (su entrada en RnSombras::g_tex: el hilo de render la vuelve a resolver antes de ejecutar)
+	Tex          tx[kMaxTex];
+	uint16_t     txi[kMaxTex]; // (su entrada en RnSombras::g_tex: el hilo de render la vuelve a resolver antes de ejecutar)
 };
 
 // Rasterizado del material (bloque ctx+0x1d8/+0x1e8/+0x1f8 segun mat+0x3e0) [Ghidra 0xa84de0 / 0x911900 / 0x902350]
@@ -770,7 +811,7 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 			std::memcpy(out, reinterpret_cast<const uint8_t*>(pk) + off, n);
 			return true;
 		}
-		return LeeN(out, ptr[p] + off, n);
+		return LeeG(out, ptr[p] + off, n);
 	};
 	for (uint32_t k = 0; k < pr.np; ++k) {
 		uint64_t v = 0;
@@ -805,7 +846,7 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		if ((w[3] >> 23u & 1u) != 0 || (w[1] >> 31u & 1u) != 0) return m = NVsharp, false; // (ADD_TID / swizzle)
 		if (v.fila != 0) {
 			if (v.ubo + (v.bytes + 3u) / 4u > pr.ubo_dw) return m = NOtro, false;
-			if (nrec > 0 && !LeeN(&ubo[v.ubo], base, v.bytes)) return m = NVsharp, false; // (fila 0; fuera del V#: a 0)
+			if (nrec > 0 && !LeeG(&ubo[v.ubo], base, v.bytes)) return m = NVsharp, false; // (fila 0; fuera del V#: a 0)
 			continue;
 		}
 		if (!vs || v.flujo >= kMaxFlujos || (base & 3u) != 0) return m = NVsharp, false;
@@ -905,6 +946,7 @@ bool Anotar(const int64_t* rc, int32_t pase, const Pase& ps, uint64_t e, Dib& d,
 	const auto& PV = EscenaPuraT::kProgs[EscenaPuraT::kPares[par].vi];
 	const auto& PP = EscenaPuraT::kProgs[EscenaPuraT::kPares[par].pi];
 	if (PV.dw != vdw || PP.dw != pdw) return m = NPar, false;
+	if (((g_negra[par >> 6u].load(std::memory_order_relaxed) >> (par & 63u)) & 1u) != 0) return m = NDistinto, false;
 	d.par = static_cast<uint8_t>(par);
 	// CB del material [Ghidra 0xa84de0 -> 0x9113a0(ctx, mat+0x4b8)]: sin mezcla y el registro de DAT_02783000 conocido
 	int32_t m3e4 = 0, m3d8 = 0, m3e0 = 0;
@@ -1008,6 +1050,8 @@ struct Verif {
 	void*                 cpu[2] {};
 	std::atomic<int>      refs {0};    // (listas que la usan: la ultima en reciclarse compara y la suelta)
 	std::atomic<bool>     b_ok {false}; // (la lista B se asocio: hay copia del emulador)
+	uint32_t              ancho = 0, alto = 0;
+	uint64_t              pares[4] {}; // (pares VS/PS del tramo)
 };
 constexpr VkDeviceSize kVerifBytes = kMuestras * (5 * 4 + 8);
 void CopiarMuestras(VkCommandBuffer cb, const Pase& p, VkBuffer dst) {
@@ -1064,11 +1108,31 @@ void VerifComparar(void* p) {
 		const auto* x = static_cast<const uint8_t*>(v->cpu[0]);
 		const auto* y = static_cast<const uint8_t*>(v->cpu[1]);
 		VkDeviceSize at = 0;
+		bool         mal = false;
 		for (uint32_t i = 0; i < 6; ++i) {
 			const uint32_t bpp = i == 5 ? 8u : 4u;
 			for (uint32_t k = 0; k < kMuestras; ++k, at += bpp)
-				if (std::memcmp(x + at, y + at, bpp) != 0) g_n.verif_mal[i].fetch_add(1, std::memory_order_relaxed);
+				if (std::memcmp(x + at, y + at, bpp) != 0) {
+					g_n.verif_mal[i].fetch_add(1, std::memory_order_relaxed);
+					mal = true;
+					if (!g_dif_dicho.exchange(true, std::memory_order_acq_rel)) {
+						uint64_t a = 0, b = 0;
+						std::memcpy(&a, x + at, bpp);
+						std::memcpy(&b, y + at, bpp);
+						size_t t = static_cast<size_t>(std::snprintf(
+						    g_dif_txt, sizeof(g_dif_txt), "RT%u x %u y %u (de %ux%u): nativo 0x%llx, juego 0x%llx | pares del tramo:", i,
+						    (k % 8u) * v->ancho / 8u + v->ancho / 16u, (k / 8u) * v->alto / 8u + v->alto / 16u, v->ancho, v->alto,
+						    static_cast<unsigned long long>(a), static_cast<unsigned long long>(b)));
+						for (uint32_t q = 0; q < EscenaPuraT::ParesN && t < sizeof(g_dif_txt) - 40; ++q)
+							if (((v->pares[q >> 6u] >> (q & 63u)) & 1u) != 0)
+								t += static_cast<size_t>(std::snprintf(g_dif_txt + t, sizeof(g_dif_txt) - t, " %u(VS %016llx PS %016llx)", q,
+								                                       static_cast<unsigned long long>(EscenaPuraT::kPares[q].vs),
+								                                       static_cast<unsigned long long>(EscenaPuraT::kPares[q].ps)));
+					}
+				}
 		}
+		if (mal)
+			for (uint32_t w = 0; w < 4; ++w) g_negra[w].fetch_or(v->pares[w], std::memory_order_relaxed);
 		g_n.verif_px.fetch_add(kMuestras, std::memory_order_relaxed);
 		g_n.verif_n.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -1304,16 +1368,19 @@ void InformeN() {
 		for (uint32_t k = 0; k < 16 && pt < sizeof(pa); ++k)
 			if (g_fallo_paso[k].load() != 0)
 				pt += static_cast<size_t>(std::snprintf(pa + pt, sizeof(pa) - pt, " %u=%llu", k, static_cast<unsigned long long>(g_fallo_paso[k].load())));
-		std::printf("[escena-pura] DESTINO pases fallidos por paso (1-2 area, 3-8 registros, 10 RT0..3, 11 RT4, 12 RT5, 13 profundidad):%s | primero: %s\n",
-		            pt == 0 ? " ninguno" : pa, g_fallo_dicho.load() ? g_fallo_txt : "-");
+		std::printf("[escena-pura] DESTINO pases fallidos por paso (1-2 area, 3-8 registros, 10 RT0..3, 11 RT4, 12 RT5, 13 profundidad):%s | "
+		            "reusados del pase anterior (cache ocupada) %llu | primero: %s\n",
+		            pt == 0 ? " ninguno" : pa, static_cast<unsigned long long>(g_reusados.load()), g_fallo_dicho.load() ? g_fallo_txt : "-");
 	}
 	if (g_verif_on)
 		std::printf("[escena-pura] VERIFICAR comparaciones %llu (%llu pixeles por destino): DISTINTOS RT0 %llu RT1 %llu RT2 %llu RT3 %llu RT4 %llu "
-		            "RT5 %llu\n",
+		            "RT5 %llu | lista negra %016llx%016llx | primer distinto: %s\n",
 		            static_cast<unsigned long long>(q.verif_n.load()), static_cast<unsigned long long>(q.verif_px.load()),
 		            static_cast<unsigned long long>(q.verif_mal[0].load()), static_cast<unsigned long long>(q.verif_mal[1].load()),
 		            static_cast<unsigned long long>(q.verif_mal[2].load()), static_cast<unsigned long long>(q.verif_mal[3].load()),
-		            static_cast<unsigned long long>(q.verif_mal[4].load()), static_cast<unsigned long long>(q.verif_mal[5].load()));
+		            static_cast<unsigned long long>(q.verif_mal[4].load()), static_cast<unsigned long long>(q.verif_mal[5].load()),
+		            static_cast<unsigned long long>(g_negra[1].load()), static_cast<unsigned long long>(g_negra[0].load()),
+		            g_dif_dicho.load() ? g_dif_txt : "-");
 	std::fflush(stdout);
 }
 
@@ -1383,6 +1450,10 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 			Fijadas todo;
 			for (uint64_t k = i; k < j; ++k) todo.b.insert(todo.b.end(), fj[k].b.begin(), fj[k].b.end()), fj[k].b.clear();
 			Verif* v = verif ? VerifNueva() : nullptr;
+			if (v != nullptr) {
+				v->ancho = ps.ancho, v->alto = ps.alto;
+				for (uint64_t k = i; k < j; ++k) v->pares[dib[k].par >> 6u] |= uint64_t {1} << (dib[k].par & 63u);
+			}
 			RnEnvio::Lista* l = Grabar(ps, dib.data() + i, j - i, todo, v);
 			SoltarMallas(todo);
 			if (l != nullptr) {
