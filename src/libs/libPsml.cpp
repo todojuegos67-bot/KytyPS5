@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <memory>
@@ -403,6 +405,23 @@ int KYTY_SYSV_ABI Dispatch(const void* context, const CommandSpace* space,
 	if (uint32_t(output.Width5()) + 1 != record.width ||
 	    uint32_t(output.Height5()) + 1 != record.height) {
 		return INVALID_OUTPUT_TEXTURE;
+	}
+	// KYTY_WOLV_RES3D (on unless "0"): one line when the game's render size, its render texture (the dynamic
+	// resolution ceiling) or the PSSR output changes. Read-only: the game's sizes are not changed here.
+	{
+		static const bool log_res = [] {
+			const char* v = std::getenv("KYTY_WOLV_RES3D");
+			return v == nullptr || v[0] != '0';
+		}();
+		static uint64_t last = 0;
+		const uint64_t  key  = (uint64_t(params->width) << 48u) ^ (uint64_t(params->height) << 32u) ^
+		                    (uint64_t(input_width) << 16u) ^ input_height ^ (uint64_t(record.width) << 24u) ^ record.height;
+		if (log_res && key != last) {
+			last = key;
+			std::fprintf(stderr, "[res3d] juego pide %ux%u (textura de render %ux%u); PSSR entrada %ux%u salida %ux%u\n",
+			             params->width, params->height, input_width, input_height, params->width, params->height,
+			             record.width, record.height);
+		}
 	}
 	// Reverse depth and auto exposure are bits 15 and 16.
 	uint32_t flags = (params->flags >> 15) & (Pssr::kReverseDepth | Pssr::kAutoExposure);
