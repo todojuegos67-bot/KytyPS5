@@ -1147,6 +1147,9 @@ if (KYTY_WOLV_PORT AND WIN32)
 		"${KYTY_THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdlrenderer3.cpp"
 		PROPERTIES COMPILE_OPTIONS "/W0")
 	set_property(SOURCE "${kyty_wolv_dir}/wv-port.rc" APPEND PROPERTY INCLUDE_DIRECTORIES "${kyty_wolv_dir}")
+	# The resource compiler does not track the icon/manifest: rebuild the .rc when they change (new icon in the exe).
+	set_property(SOURCE "${kyty_wolv_dir}/wv-port.rc" APPEND PROPERTY OBJECT_DEPENDS
+	             "${kyty_wolv_dir}/wolverine.ico" "${kyty_wolv_dir}/wv-port.manifest")
 	message(STATUS "Building the Marvel's Wolverine PC port (KYTY_WOLV_PORT): Wolverine.exe")
 endif()
 add_executable(kyty_emulator ${kyty_emulator_main} ${kyty_emulator_src})
