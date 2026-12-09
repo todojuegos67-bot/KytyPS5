@@ -572,6 +572,15 @@ static bool PrecompilePanelVisible() {
 	// (-1: always shown, 0: never).
 	// v0.5 FG (Mac 11-24: "stay all the way until the player loads a save or starts a new game"):
 	// the summary stays on the title screen until then (Common::GameStarted).
+	// Wolverine port: KYTY_READY_PANEL_SECONDS=n hides "Shaders ready" n seconds after it finished (the game's
+	// "started" signal never comes in Wolverine, so the box stayed for the whole session).
+	static const double ready_seconds = [] {
+		const char* v = std::getenv("KYTY_READY_PANEL_SECONDS");
+		return (v != nullptr && v[0] != '\0') ? std::atof(v) : -1.0;
+	}();
+	if (ready_seconds >= 0.0 && progress.SecondsSinceFinish() >= ready_seconds) {
+		return false;
+	}
 	return !Common::GameStarted::Started();
 }
 
