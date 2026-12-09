@@ -110,6 +110,7 @@ struct Settings {
 	std::string image[kImageRowCount] = {"alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto"}; // kImageRows[i].key
 	std::string res3d         = "2160";  // resolucion_3d ([Imagen]): set by the mode, own row in Personalizado
 	bool        pro_mode      = false;   // modo_ps5_pro: --trinity
+	bool        raytracing    = true;    // ray_tracing: the game's option 80 (VisualAdvancedRayTracingEnabled)
 	std::string output_res    = "auto";  // resolucion_salida: --output-resolution
 	std::string vblank        = "120";   // vblank: --vblank-frequency
 	// [Reescalado]

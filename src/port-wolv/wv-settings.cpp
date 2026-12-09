@@ -202,7 +202,7 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	// launcher's); 80 AdvancedRayTracing (PS5 Pro option) = modo PS5 Pro.
 	{
 		const bool perf = s.graphics_mode == "ps5-rendimiento" || s.graphics_mode == "optimizado" || s.graphics_mode == "bajos-recursos";
-		env("KYTY_WOLV_PLAYER", std::string("61=") + (perf ? "2" : "1") + ";79=0;80=" + (s.pro_mode ? "1" : "0") + ";81=0;85=0");
+		env("KYTY_WOLV_PLAYER", std::string("61=") + (perf ? "2" : "1") + ";79=0;80=" + (s.raytracing ? "1" : "0") + ";81=0;85=0");
 	}
 	arg("--game");
 	arg(s.game);
@@ -431,6 +431,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	if (s->graphics_mode != "personalizado" && FindGraphicsMode(s->graphics_mode) == nullptr) s->graphics_mode = "personalizado";
 	if (s->graphics_mode != ModeOf(*s)) s->graphics_mode = ModeOf(*s);
 	boolean("modo_ps5_pro", &s->pro_mode);
+	boolean("ray_tracing", &s->raytracing);
 	str("resolucion_salida", &s->output_res);
 	str("vblank", &s->vblank);
 	str("reescalador", &s->upscaler);
@@ -456,7 +457,7 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	  << "\nsaltar_lanzador=" << b(s.skip_launcher) << "\n";
 	o << "[Pantalla]\npantalla_completa=" << b(s.fullscreen) << "\ntamano_ventana=" << s.window_size
 	  << "\nsincronizacion=" << s.present_mode << "\nocultar_cursor=" << b(s.hide_cursor) << "\n";
-	o << "[Graficos]\nmodo_grafico=" << s.graphics_mode << "\nmodo_ps5_pro=" << b(s.pro_mode) << "\nresolucion_salida=" << s.output_res
+	o << "[Graficos]\nmodo_grafico=" << s.graphics_mode << "\nmodo_ps5_pro=" << b(s.pro_mode) << "\nray_tracing=" << b(s.raytracing) << "\nresolucion_salida=" << s.output_res
 	  << "\nvblank=" << s.vblank << "\n";
 	o << "[Imagen]\n";
 	o << "resolucion_3d=" << s.res3d << "\n";
