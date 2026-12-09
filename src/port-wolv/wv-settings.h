@@ -93,7 +93,7 @@ extern const int    kYesNoCount;
 struct Settings {
 	// [Juego]
 	std::string game;                  // carpeta_juego: the folder with eboot.bin (or a .zar)
-	std::string game_language = "3";   // idioma_juego: --console-language (3 = Espanol)
+	std::string game_language = "auto"; // idioma_juego: --console-language (auto: the Windows language)
 	std::string menu_language;         // idioma_menu: es, en (empty: the Windows language)
 	bool        skip_launcher = false; // saltar_lanzador: Wolverine.exe goes straight to the game
 	// [Pantalla]

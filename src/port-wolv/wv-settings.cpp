@@ -2,6 +2,12 @@
 #include "port-wolv/wv-settings.h"
 
 #include <cstdio>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -128,9 +134,35 @@ const Choice kVblank[] = {{"120", "120 Hz"}, {"60", "60 Hz"}};
 const int    kVblankCount = 2;
 const Choice kPercent[] = {{"0", "0 %"}, {"25", "25 %"}, {"50", "50 %"}, {"75", "75 %"}, {"100", "100 %"}};
 const int    kPercentCount = 5;
-const Choice kGameLanguages[] = {{"3", "Español (España)"}, {"20", "Español (Latinoamérica)"}, {"1", "English (US)"}, {"18", "English (UK)"},
+const Choice kGameLanguages[] = {{"auto", "Automático (idioma de Windows)"}, {"3", "Español (España)"}, {"20", "Español (Latinoamérica)"}, {"1", "English (US)"}, {"18", "English (UK)"},
                                  {"2", "Français"}, {"4", "Deutsch"}, {"5", "Italiano"}, {"17", "Português (Brasil)"}, {"7", "Português (Portugal)"}};
-const int    kGameLanguageCount = 9;
+const int    kGameLanguageCount = 10;
+
+// idioma_juego=auto (the default): the console language that matches the player's Windows language.
+std::string ConsoleLanguageFromWindows() {
+#if defined(_WIN32)
+	const LANGID id = GetUserDefaultUILanguage();
+	switch (PRIMARYLANGID(id)) {
+		case LANG_SPANISH: return SUBLANGID(id) == SUBLANG_SPANISH || SUBLANGID(id) == SUBLANG_SPANISH_MODERN ? "3" : "20";
+		case LANG_ENGLISH: return SUBLANGID(id) == SUBLANG_ENGLISH_US ? "1" : "18";
+		case LANG_FRENCH: return SUBLANGID(id) == SUBLANG_FRENCH_CANADIAN ? "22" : "2";
+		case LANG_GERMAN: return "4";
+		case LANG_ITALIAN: return "5";
+		case LANG_DUTCH: return "6";
+		case LANG_PORTUGUESE: return SUBLANGID(id) == SUBLANG_PORTUGUESE_BRAZILIAN ? "17" : "7";
+		case LANG_RUSSIAN: return "8";
+		case LANG_KOREAN: return "9";
+		case LANG_CHINESE: return SUBLANGID(id) == SUBLANG_CHINESE_SIMPLIFIED ? "11" : "10";
+		case LANG_JAPANESE: return "0";
+		case LANG_POLISH: return "16";
+		case LANG_TURKISH: return "19";
+		case LANG_ARABIC: return "21";
+		default: return "1";
+	}
+#else
+	return "1";
+#endif
+}
 const Choice kYesNo[] = {{"0", "No"}, {"1", "Sí"}};
 const int    kYesNoCount = 2;
 
@@ -142,7 +174,9 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	arg("--game");
 	arg(s.game);
 	arg("--console-language");
-	arg(s.game_language.empty() ? "3" : s.game_language);
+	const std::string console_language =
+	    (s.game_language.empty() || s.game_language == "auto") ? ConsoleLanguageFromWindows() : s.game_language;
+	arg(console_language);
 	for (const char* a: kFixedArgs) arg(a);
 	if (pc.amd_cpu) arg("--amd-cpu");
 	arg("--skip-shaders");
