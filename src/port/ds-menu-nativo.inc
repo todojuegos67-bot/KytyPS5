@@ -996,6 +996,20 @@ int ChoiceHeight(const NRow& r, int i, const Settings& s) {
 }
 // (pantalla 1) The launcher's value of Resolución de pantalla (ResolutionChoices' ids).
 std::string ScreenValue(const Settings& s) { return s.fullscreen ? s.resolution : std::to_string(s.width) + "x" + std::to_string(s.height); }
+// (pantalla-vivo 2) KYTY_PANTALLA_VIVO=1: Resolucion de pantalla en vivo (DemonsSoulsRenderSize::SetOutputSizeLive).
+bool PantallaVivo() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PANTALLA_VIVO");
+		return v != nullptr && std::strcmp(v, "1") == 0;
+	}();
+	return on;
+}
+// The height of a Resolucion de pantalla id ("escritorio": the monitor's; "WxH"); 0 unknown.
+uint32_t ScreenHeightOf(const std::string& id) {
+	if (id == "escritorio") return g_rt.pc.screen_h > 0 ? static_cast<uint32_t>(g_rt.pc.screen_h) : 0u;
+	int w = 0, h = 0;
+	return std::sscanf(id.c_str(), "%dx%d", &w, &h) == 2 && h > 0 ? static_cast<uint32_t>(h) : 0u;
+}
 
 int NIndex(const NRow& r, const Settings& s) {
 	if (r.choices == nullptr) return r.flag != nullptr && (s.*(r.flag)) ? 1 : 0;
@@ -1048,18 +1062,36 @@ void InstallNative() {
 		ResolutionChoices(g_edit, &g_screen_ids, &g_screen_labels);
 		g_screen_choices.clear();
 		for (size_t i = 0; i < g_screen_ids.size(); i++) g_screen_choices.push_back({g_screen_ids[i].c_str(), g_screen_labels[i].c_str()});
-		// (menu-simple, 11-30, el usuario) Bloqueada: se ve la que esta en uso (una sola opcion: el juego no deja moverla) y
-		// se cambia en el lanzador. Nada de cambio en vivo del tamano de salida.
+		// (pantalla-vivo 2) KYTY_PANTALLA_VIVO=1: la lista de la pantalla en vivo, de 360 a la altura del arranque (lo que el
+		// juego hizo UNA vez al arrancar es de ese tamano: [Ghidra] FUN_00bd0eb0 / FUN_00dedb80 piden FUN_0090ab90 en sus
+		// constructores y nadie los rehace). Sin el: BLOQUEADA en la que esta en uso (se cambia en el lanzador).
 		const std::string in_use = ScreenValue(g_rt.launched);
-		std::string       label  = in_use;
-		for (size_t i = 0; i < g_screen_ids.size(); i++)
-			if (g_screen_ids[i] == in_use) label = g_screen_labels[i];
-		g_screen_ids    = {in_use}; // (the one choice; the vectors are not touched again, so the c_str stay valid)
-		g_screen_labels = {label};
-		g_screen_choices.assign(1, Choice {g_screen_ids[0].c_str(), g_screen_labels[0].c_str()});
-		for (auto& r: g_nrows)
-			if (r.live == 's') r.choices = g_screen_choices.empty() ? nullptr : g_screen_choices.data(), r.count = g_screen_choices.empty() ? 0 : 1;
-		std::printf("[menu-nativo] Resolucion de pantalla: BLOQUEADA en la que esta en uso (%s; se cambia en el lanzador)\n", in_use.c_str());
+		if (PantallaVivo()) {
+			std::vector<std::string> ids, labels;
+			const uint32_t           boot = Loader::DemonsSoulsRenderSize::BootOutputHeight();
+			for (size_t i = 0; i < g_screen_ids.size(); i++) {
+				const uint32_t h = ScreenHeightOf(g_screen_ids[i]);
+				if (g_screen_ids[i] == in_use || (h >= 360 && h <= boot)) ids.push_back(g_screen_ids[i]), labels.push_back(g_screen_labels[i]);
+			}
+			g_screen_ids = ids, g_screen_labels = labels;
+			g_screen_choices.clear();
+			for (size_t i = 0; i < g_screen_ids.size(); i++) g_screen_choices.push_back({g_screen_ids[i].c_str(), g_screen_labels[i].c_str()});
+			for (auto& r: g_nrows)
+				if (r.live == 's') r.choices = g_screen_choices.empty() ? nullptr : g_screen_choices.data(), r.count = static_cast<int>(g_screen_choices.size());
+			std::printf("[pantalla-vivo] Resolucion de pantalla: EN VIVO (KYTY_PANTALLA_VIVO=1), %zu opciones de 360 a %u (la del arranque), en uso %s\n",
+			            g_screen_choices.size(), boot, in_use.c_str());
+		} else {
+			std::string label = in_use;
+			for (size_t i = 0; i < g_screen_ids.size(); i++)
+				if (g_screen_ids[i] == in_use) label = g_screen_labels[i];
+			g_screen_ids    = {in_use}; // (the one choice; the vectors are not touched again, so the c_str stay valid)
+			g_screen_labels = {label};
+			g_screen_choices.assign(1, Choice {g_screen_ids[0].c_str(), g_screen_labels[0].c_str()});
+			for (auto& r: g_nrows)
+				if (r.live == 's') r.choices = g_screen_choices.empty() ? nullptr : g_screen_choices.data(), r.count = g_screen_choices.empty() ? 0 : 1;
+			std::printf("[menu-nativo] Resolucion de pantalla: BLOQUEADA en la que esta en uso (%s; se cambia en el lanzador; "
+			            "KYTY_PANTALLA_VIVO=1 la cambia en vivo hasta la del arranque)\n", in_use.c_str());
+		}
 		std::fflush(stdout);
 	}
 	for (auto& r: g_nrows) { // (reescalado-vivo 3) las opciones de Frame generation segun lo lanzado
@@ -1434,9 +1466,40 @@ void NativeTick() {
 			std::fflush(stdout);
 			continue;
 		}
-		if (r.live == 's') { // (menu-simple, 11-30) Resolución de pantalla: bloqueada (se cambia en el lanzador); nada que aplicar
-			std::printf("[menu-nativo] PANTALLA: bloqueada (se cambia en el lanzador); nada aplicado\n");
+		if (r.live == 's' && !PantallaVivo()) { // (menu-simple, 11-30) Resolución de pantalla: bloqueada (se cambia en el lanzador)
+			std::printf("[menu-nativo] PANTALLA: bloqueada (se cambia en el lanzador; KYTY_PANTALLA_VIVO=1 en vivo); nada aplicado\n");
 			std::fflush(stdout);
+			continue;
+		}
+		if (r.live == 's') { // (pantalla-vivo 2) en vivo, de 360 a la altura del arranque
+			namespace RS = Loader::DemonsSoulsRenderSize;
+			const uint32_t h      = ScreenHeightOf(r.choices[v].id);
+			const uint32_t ow     = RS::GameOutputWidth(), oh = RS::GameOutputHeight();
+			const uint32_t r3d    = RS::RenderHeightNow();
+			const uint64_t vram0  = GestorMem::Uso(GestorMem::Vram);
+			const char*    why    = h != 0 ? RS::SetOutputSizeLive(h) : "altura desconocida";
+			bool           ok     = why == nullptr;
+			// The game rebuilds its frame targets only on a mode change (renderer+0x3c): SetRenderHeightLive makes it stale,
+			// with the 3D kept at the same ratio of the new output (the Calidad in use).
+			uint32_t hh = 0;
+			if (ok && oh != 0 && RS::GameOutputHeight() != oh) {
+				hh = static_cast<uint32_t>(std::lround(static_cast<double>(r3d) * RS::GameOutputHeight() / oh / 2.0)) * 2u;
+				ok = RS::SetRenderHeightLive(hh, 0);
+				if (ok) g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now(), res_changed = true;
+			}
+			if (ok && !g_rt.launched.fullscreen) (void)Libs::Graphics::WindowRequestSize(RS::GameOutputWidth(), RS::GameOutputHeight());
+			if (ok && !g_rt.launched.fullscreen) g_edit.width = static_cast<int>(RS::GameOutputWidth()), g_edit.height = static_cast<int>(RS::GameOutputHeight());
+			else if (ok) g_edit.resolution = r.choices[v].id;
+			std::printf("[pantalla-vivo] PANTALLA %s: salida %ux%u -> %ux%u, 3D %u -> %u, %s; recreado: render targets del juego en su "
+			            "sitio (FUN_0090a600 -> FUN_0090c430 -> FUN_00917c30/FUN_009168e0), contexto del reescalador (g_output_live), "
+			            "%s; VRAM antes %llu MiB (despues: linea [reescalado-vivo] del recolector, canal 1)\n",
+			            r.choices[v].id, ow, oh, RS::GameOutputWidth(), RS::GameOutputHeight(), r3d, hh != 0 ? hh : r3d,
+			            ok ? "aplicado" : (why != nullptr ? why : "NO aplicado"),
+			            g_rt.launched.fullscreen ? "swapchain sigue a la pantalla (el presentador escala)" : "ventana y swapchain al tamano nuevo",
+			            static_cast<unsigned long long>(vram0 / (1024ull * 1024ull)));
+			std::fflush(stdout);
+			if (!ok) notes.push_back(I18n::T(r.es) + std::string(": ") + I18n::T("NO aplicado"));
+			else notes.push_back(I18n::T(r.es) + std::string(": ") + r.choices[v].label);
 			continue;
 		}
 		if (r.choices != nullptr) notes.push_back(I18n::T(r.es) + std::string(": ") + I18n::T(r.choices[v].label));

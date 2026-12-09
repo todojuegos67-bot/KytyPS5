@@ -46,6 +46,7 @@ namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint3
 #include "local/rando-trofeos.h"         // (nivel1) the zone bosses' flags (kFlagsPtr)
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window.h" // (pantalla-vivo) WindowRequestSize
+#include "local/gestor-memoria.h" // (pantalla-vivo 2) la VRAM antes del cambio de pantalla
 #include "libs/trophy.h"
 
 #if defined(_WIN32)
