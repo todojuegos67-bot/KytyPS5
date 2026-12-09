@@ -110,6 +110,8 @@ inline uint64_t          g_anillo_bytes  = 8ull << 20; // KYTY_RN_ENVIO_ANILLO_M
 	if (m == 0 && g_ab) m = 1;
 	if (const char* sp = std::getenv("KYTY_SOMBRAS_PURAS"); m == 0 && sp != nullptr && sp[0] == '2') m = 1; // (sombras puras =2: sus listas)
 	if (const char* esc = std::getenv("KYTY_ESCENA_NATIVA"); m == 0 && esc != nullptr && esc[0] >= '1' && esc[0] <= '9') m = 1; // (escena nativa fase 0)
+	for (const char* lp: {"KYTY_LIMPIEZA_Z_PURA", "KYTY_LIMPIEZA_COLOR_PURA"}) // (limpieza-pura: sus listas)
+		if (const char* v2 = std::getenv(lp); m == 0 && v2 != nullptr && v2[0] == '1') m = 1;
 	if (const char* h = std::getenv("KYTY_RN_ENVIO_HILOS"); h != nullptr && *h != '\0')
 		g_hilos_propios = static_cast<uint32_t>(std::clamp(std::strtol(h, nullptr, 10), 0L, 16L));
 	if (const char* a = std::getenv("KYTY_RN_ENVIO_ANILLO_MB"); a != nullptr && *a != '\0')
@@ -179,6 +181,10 @@ struct Recurso {
 	bool                    con_salida = false;
 	Uso                     salida;
 	void*                   emu = nullptr; // (hibrido) el VulkanImage del emulador: su `state` lleva el layout entre pases
+	// (limpieza-pura) La transicion la hace el EMULADOR (Ganchos::transitar, su maquina de estados, tambien por subrecurso)
+	// en vez de una barrera de aqui; `clave` = direccion del juego de la imagen. Si no puede (imagen ya destruida), el
+	// tramo que la declara NO se ejecuta (nunca una VkImage muerta).
+	bool                    transito_emu = false;
 };
 
 // ======================================================================================================================
@@ -210,6 +216,8 @@ struct Ganchos {
 	// traductor). Devuelve false si no lo conoce (se usa el seguimiento propio). Nulos: seguimiento propio.
 	bool (*leer_estado)(void* u, const Recurso& r, Uso* out)      = nullptr;
 	void (*fijar_estado)(void* u, const Recurso& r, const Uso* in) = nullptr;
+	// (limpieza-pura) Recurso::transito_emu: transicion de la imagen al layout/acceso de r.uso en el primario del emulador.
+	bool (*transitar)(void* u, const Recurso& r) = nullptr;
 	// PROPIO: cerrojo de la cola (GraphicContext::queue_mutex) y semaforos extra del envio (p. ej. MasterSemaphore).
 	void (*cola)(void* u, bool bloquear)                                                    = nullptr;
 	uint32_t (*semaforos)(void* u, VkSemaphoreSubmitInfo* esperas, VkSemaphoreSubmitInfo* senal) = nullptr; // (bits 0-7 esperas, 8-15 senales)
@@ -940,9 +948,12 @@ inline void Ejecutar(VkCommandBuffer cb) {
 	Suma(CTramos);
 }
 
+inline std::atomic<uint64_t> g_tramos_sin_transito {0}; // (limpieza-pura) tramos no ejecutados: su imagen ya no estaba
 // Las barreras que necesita un tramo segun lo que declara (y el estado de cada recurso que dejo lo de delante).
-inline void Barreras(const Lista* l, const Paso& p) {
-	if (p.rec_n == 0) return;
+// false: un recurso con transito_emu no se pudo transitar (el tramo no se ejecuta).
+inline bool Barreras(const Lista* l, const Paso& p) {
+	if (p.rec_n == 0) return true;
+	bool ok = true;
 	VkImageMemoryBarrier2 img[32];
 	uint32_t              ni = 0;
 	VkMemoryBarrier2      mem {};
@@ -950,6 +961,10 @@ inline void Barreras(const Lista* l, const Paso& p) {
 	bool hay_mem = false;
 	for (uint32_t k = 0; k < p.rec_n; ++k) {
 		const Recurso& r = l->recursos[p.rec_ini + k];
+		if (r.transito_emu) {
+			if (g_g.transitar == nullptr || !g_g.transitar(g_g.u, r)) ok = false;
+			continue;
+		}
 		Uso            prev {};
 		Uso*           seg = nullptr;
 		if (g_g.leer_estado == nullptr || !g_g.leer_estado(g_g.u, r, &prev)) {
@@ -991,7 +1006,7 @@ inline void Barreras(const Lista* l, const Paso& p) {
 		if (seg != nullptr) *seg = nuevo;
 		if (g_g.fijar_estado != nullptr) g_g.fijar_estado(g_g.u, r, &nuevo);
 	}
-	if (ni == 0 && !hay_mem) return;
+	if (ni == 0 && !hay_mem) return ok;
 	VkDependencyInfo d {};
 	d.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
 	d.memoryBarrierCount      = hay_mem ? 1u : 0u;
@@ -1001,20 +1016,21 @@ inline void Barreras(const Lista* l, const Paso& p) {
 	Suma(CBarreras, ni + (hay_mem ? 1u : 0u));
 	if (Hibrido() && g_g.barrera != nullptr) {
 		g_g.barrera(g_g.u, &d);
-		return;
+		return ok;
 	}
 	// buffer de barreras del que envia (su propia ranura: pool por fotograma como cualquier otro hilo)
 	Ranura* yo = MiRanura();
-	if (yo == nullptr) return;
+	if (yo == nullptr) return ok;
 	uint32_t        idx = 0;
 	PorFot&         f   = Trozo(*yo, &idx);
 	VkCommandBuffer cb  = NuevoCb(f, Hibrido());
-	if (cb == VK_NULL_HANDLE) return;
+	if (cb == VK_NULL_HANDLE) return ok;
 	D().vkCmdPipelineBarrier2(cb, &d);
 	(void)D().vkEndCommandBuffer(cb);
 	Ejecutar(cb);
 	f.marca_gpu.store(std::max(f.marca_gpu.load(std::memory_order_relaxed), MarcaEjecutado()), std::memory_order_release);
 	Suma(CBarrerasCb);
+	return ok;
 }
 
 inline void InformeSiToca();
@@ -1053,8 +1069,8 @@ inline bool Enviar(Lista* l) {
 		const Paso& p = l->pasos[l->siguiente];
 		switch (p.tipo) {
 			case TipoPaso::Comandos:
-				Barreras(l, p);
-				Ejecutar(p.cb);
+				if (Barreras(l, p)) Ejecutar(p.cb);
+				else g_tramos_sin_transito.fetch_add(1, std::memory_order_relaxed);
 				break;
 			case TipoPaso::Etiqueta:
 				Suma(CEtiquetas);

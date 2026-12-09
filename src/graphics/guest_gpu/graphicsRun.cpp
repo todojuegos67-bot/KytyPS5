@@ -57,6 +57,7 @@
 #include "native/rn/render-nativo.h" // (render-nativo fase 1, KYTY_RENDER_NATIVO: VERIFICAR)
 #include "native/rn/rn-sombras.h" // (F2b, KYTY_RN_SOMBRAS)
 #include "native/rn/rn-depth-gbuffer-verificar.h" // (render-nativo F3: estado de color/mezcla/MRT/viewport/depth-stencil)
+#include "native/rn/rn-limpieza-pura.h" // (limpieza-pura: la transicion de su imagen)
 #include "native/rn/rn-envio.h" // (rn-envio, KYTY_RN_ENVIO: listas nativas enviadas en el sitio de su tramo de DCB)
 #include "native/verify-gpu.h" // (f5b, KYTY_NATIVE_PASSES ..:2)
 #include "native/g1-probe.h" // (g1, KYTY_G1_PROBE / KYTY_G1_STATE)
@@ -1495,6 +1496,14 @@ static void FijarEstado(void*, const RnEnvio::Recurso& r, const RnEnvio::Uso* in
 	img->state.access_mask = static_cast<vk::AccessFlags2>(in->acceso);
 	img->state.layout      = static_cast<vk::ImageLayout>(in->layout);
 }
+// (limpieza-pura) La transicion de la imagen de una limpieza nativa con la maquina de estados del emulador, en su primario.
+static bool Transitar(void* u, const RnEnvio::Recurso& r) {
+	auto& scheduler = *static_cast<CommandScheduler*>(u);
+	scheduler.EndRendering();
+	return LimpiezaPura::Transitar(r.clave, reinterpret_cast<uint64_t>(r.imagen), static_cast<uint32_t>(r.uso.layout),
+	                               static_cast<uint64_t>(r.uso.acceso),
+	                               static_cast<void*>(static_cast<VkCommandBuffer>(scheduler.Current().Handle())));
+}
 // Una vez, en el hilo de render (CommandProcessor::Flip), con el dispositivo del emulador.
 static void IniciarSiHace(CommandScheduler& scheduler) {
 	if (RnEnvio::Modo() == 0 || RnEnvio::g_listo.load(std::memory_order_relaxed)) return;
@@ -1516,6 +1525,7 @@ static void IniciarSiHace(CommandScheduler& scheduler) {
 	h.esperar_gpu  = EsperarGpu;
 	h.leer_estado  = LeerEstado;
 	h.fijar_estado = FijarEstado;
+	h.transitar    = Transitar;
 	RnEnvio::Iniciar(d, h);
 }
 static void Flip(CommandScheduler& scheduler, bool state_only) {

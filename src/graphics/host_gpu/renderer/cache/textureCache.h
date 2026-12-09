@@ -716,6 +716,10 @@ public:
 	// (sombras-puras =2, native/rn/rn-sombras-puras.h) La imagen de profundidad (D32, 1 muestra, densa) registrada que
 	// EMPIEZA en `address`: VkImage, formato, tamano, capas y su VulkanImage. Cualquier hilo (toma m_lock).
 	bool NatDestinoSombras(uint64_t address, void* out);
+	// (limpieza-pura, native/rn/rn-limpieza-pura.h) La imagen VIVA (color RT o profundidad D32) que empieza en `address`
+	// (cualquier hilo, sin esperar: m_lock por try_lock) y su transicion en el hilo de render al ejecutar la limpieza.
+	bool NatLimpiezaBuscar(uint64_t address, bool depth, void* out);
+	bool NatLimpiezaTransitar(uint64_t address, uint64_t vk_image, uint32_t layout, uint64_t access, void* cmd);
 };
 
 } // namespace Libs::Graphics

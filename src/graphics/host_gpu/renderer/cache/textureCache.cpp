@@ -95,6 +95,7 @@ std::atomic<uint64_t>& H1TexVmBytes() { // (H1, KYTY_H1_TEX_VM) bytes tomados po
 #include "soft-release.h"
 #include "ram-guard.h"
 #include "native/rn/rn-sombras-puras.h"
+#include "native/rn/rn-limpieza-pura.h" // (limpieza-pura)
 
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_write_window_handoff_mode {0};
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_image_granules_mode {0};
@@ -596,6 +597,72 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 		return static_cast<TextureCache*>(tc)->NatDestinoSombras(a, static_cast<void*>(o));
 	}, std::memory_order_relaxed);
 	::SombrasPurasDestino::g_tc.store(this, std::memory_order_release);
+	// (limpieza-pura) la imagen de una limpieza del juego por direccion, y su transicion al ejecutarla
+	::LimpiezaPura::g_buscar.store([](void* tc, uint64_t a, bool z, ::LimpiezaPura::Imagen* o) {
+		return static_cast<TextureCache*>(tc)->NatLimpiezaBuscar(a, z, static_cast<void*>(o));
+	}, std::memory_order_relaxed);
+	::LimpiezaPura::g_transitar.store([](void* tc, uint64_t a, uint64_t im, uint32_t l, uint64_t ac, void* cmd) {
+		return static_cast<TextureCache*>(tc)->NatLimpiezaTransitar(a, im, l, ac, cmd);
+	}, std::memory_order_relaxed);
+	::LimpiezaPura::g_tc.store(this, std::memory_order_release);
+}
+
+bool TextureCache::NatLimpiezaBuscar(uint64_t address, bool depth, void* out_v) {
+	auto* out = static_cast<::LimpiezaPura::Imagen*>(out_v);
+	if (out == nullptr || !GuestRange {address, 1}.Valid()) return false;
+	// (lo llama un hilo del juego dentro de su funcion de limpieza: ocupado -> la limpieza la hace el juego)
+	std::unique_lock lock {m_lock, std::try_to_lock};
+	if (!lock.owns_lock()) return false;
+	if (!MayStartAt(address) || !m_image_starts.contains(address)) return false;
+	// Solo la imagen VIVA: registrada, sin depth_id (no es un alias de stencil), creada, densa, de 1 muestra, 2D, usada como
+	// destino (RT / profundidad). Mas de una candidata (ambigua) -> nada (la limpieza la hace el juego).
+	Image* elegida = nullptr;
+	for (const auto id: FindImagesInRegion(address, 1, false)) {
+		auto* im = m_slot_images.try_get(id);
+		if (im == nullptr || im->info.data.address != address || !im->registered || im->depth_id || im->CreateFailed() ||
+		    im->info.samples != 1 || im->info.IsVolume() || im->backing.image == nullptr || im->backing.sparse != nullptr ||
+		    im->info.IsDepth() != depth)
+			continue;
+		if (depth ? (!im->usage.depth_target || im->backing.format != vk::Format::eD32Sfloat ||
+		             !(im->backing.usage & vk::ImageUsageFlagBits::eTransferDst))
+		          : (!im->usage.render_target || im->depth_array_alias || !(im->backing.usage & vk::ImageUsageFlagBits::eTransferDst)))
+			continue;
+		if (elegida != nullptr) return false;
+		elegida = im;
+	}
+	if (elegida == nullptr) return false;
+	out->imagen  = reinterpret_cast<uint64_t>(static_cast<VkImage>(elegida->backing.image));
+	out->formato = static_cast<uint32_t>(elegida->backing.format);
+	out->ancho   = elegida->backing.extent.width;
+	out->alto    = elegida->backing.extent.height;
+	out->capas   = elegida->backing.layers;
+	out->mips    = elegida->backing.mip_levels;
+	return true;
+}
+
+bool TextureCache::NatLimpiezaTransitar(uint64_t address, uint64_t vk_image, uint32_t layout, uint64_t access, void* cmd) {
+	if (cmd == nullptr || vk_image == 0 || !GuestRange {address, 1}.Valid()) return false;
+	std::scoped_lock lock {m_lock}; // (hilo de render: como ClearImageFromBuffer)
+	if (!MayStartAt(address) || !m_image_starts.contains(address)) return false;
+	for (const auto id: FindImagesInRegion(address, 1, false)) {
+		auto* im = m_slot_images.try_get(id);
+		if (im == nullptr || im->info.data.address != address || im->depth_id || im->backing.image == nullptr ||
+		    reinterpret_cast<uint64_t>(static_cast<VkImage>(im->backing.image)) != vk_image)
+			continue;
+		// (como ClearImage con un rango parcial) datos de la CPU aun sin subir: primero la subida
+		TrackImage(id);
+		if (im->IsBufferModified() || im->IsCpuDirty()) InitializeImage(id);
+		im = m_slot_images.try_get(id);
+		if (im == nullptr || im->backing.image == nullptr || im->IsBufferModified() || im->IsCpuDirty() ||
+		    reinterpret_cast<uint64_t>(static_cast<VkImage>(im->backing.image)) != vk_image)
+			return false;
+		m_scheduler.EndRendering();
+		im->Transit(static_cast<vk::ImageLayout>(layout), static_cast<vk::AccessFlags2>(access), {},
+		            vk::CommandBuffer {static_cast<VkCommandBuffer>(cmd)});
+		CommitGpuWrite(*im);
+		return true;
+	}
+	return false;
 }
 
 bool TextureCache::NatDestinoSombras(uint64_t address, void* out_v) {
