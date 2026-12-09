@@ -175,6 +175,7 @@ constexpr const char* kSkinMot[SkinMotN] = {"sello de otro contador", "sin salid
                                             "sin alinear", "salida vieja"};
 std::atomic<uint64_t> g_skin_mot[SkinMotN] {};
 std::atomic<uint64_t> g_skin_nat_sello_viejo {0}, g_skin_nat_por_tabla {0}; // (nativas: sin dispatch este fotograma / sin bit de mascara)
+std::atomic<uint64_t> g_skin_por_sel {0}; // (12-09p) animadas que son submallas de skinning por la seleccion de 0xabbc90
 constexpr uint64_t    kPielVentana = 120; // (fotogramas de render: solo acota entradas muy viejas; la validez la da Muere)
 // (12-09j) animada: por que FuenteDe no tiene la fuente (todas las cascadas)
 std::atomic<uint64_t> g_fu_nunca {0}, g_fu_otro_fot {0}, g_fu_bytes {0};
@@ -1392,6 +1393,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	// ahora: skinning de GPU (solo existe en la GPU) -> al juego; vieja (ult + kMargen <= fot: el emulador ya hizo la copia
 	// en la RAM) -> CopiaDe; reciente -> la FUENTE de su entrada 0xb de la cola (AnilloDe). Y despues todo lo demas.
 	uint64_t vtab = cmesh + 0x238;
+	bool     piel_sel = false; // (12-09p) submalla de skinning por la seleccion de 0xabbc90 (sin recalculo este fotograma)
 	int      modo_v = 0; // 0 estatica (MallasPuras), 1 vieja (CopiaDe del destino), 2 reciente (anillo desde la fuente),
 	                     // 3 skinning de GPU hecho en NATIVO este fotograma (salida de piel-sombras.h)
 	uint32_t sello = 0, fot = 0, kcop = 0;
@@ -1409,6 +1411,27 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 				uint32_t mk[2] {};
 				if (!LeeN(mk, piel + 8, 8)) return mal(MOtro);
 				if ((((mk[0] | mk[1]) >> (static_cast<uint32_t>(sub_i) & 31u)) & 1u) != 0) modo_v = 3;
+				// (12-09p) [Ghidra 0xabbbf0 / 0xabbc90] La mascara +8 / +0xc solo marca las submallas que se RECALCULAN en este
+				// fotograma (0xabbc90 pone el bit solo si el sello < objetivo). Las de skinning son siempre las mismas:
+				// sel = (mesh+0x198 >> 13 & 1) | 1 << mesh+0x14b | 1 << mesh+0x17c | (mesh+0x174 != 1.0f ? 1 << mesh+0x17d : 0)
+				// (solo con *(mesh+0x150) != 0, 0xabbbf0). Su copia k la escribe UNICAMENTE el compute 0x9f8930 / 0x9f8b30
+				// (0x9f8380 / DMA de la cola solo para las submallas con entrada 0xb; 0x9f8500 / entrada 0xc escribe la ranura
+				// +0x40, no la posicion): entre dos recalculos el sello no cambia y la pose sigue en el VkBuffer de su ultimo
+				// dispatch. Eran las animadas sin fuente, nunca vistas en la cola (436.356 draws): al camino de skinning.
+				uint64_t piel0 = 0;
+				uint32_t m198 = 0;
+				uint8_t  b14b = 0, b17c = 0, b17d = 0;
+				float    f174 = 1.0f;
+				if (modo_v != 3 && Lee(piel0, piel) && piel0 != 0 && Lee(m198, mesh + 0x198) && Lee(b14b, mesh + 0x14b) &&
+				    Lee(b17c, mesh + 0x17c) && Lee(b17d, mesh + 0x17d) && Lee(f174, mesh + 0x174)) {
+					const uint32_t sel = ((m198 >> 13u) & 1u) | (1u << (b14b & 31u)) | (1u << (b17c & 31u)) |
+					                     (!(f174 == 1.0f) ? (1u << (b17d & 31u)) : 0u); // (!=, o NaN: como 0xabbc90)
+					if (((sel >> (static_cast<uint32_t>(sub_i) & 31u)) & 1u) != 0) {
+						modo_v   = 3;
+						piel_sel = true;
+						g_skin_por_sel.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
 			}
 			if (ult > fot) { // (sello de otro contador: al juego)
 				if (modo_v == 3) g_skin_mot[SkSelloOtro].fetch_add(1, std::memory_order_relaxed);
@@ -1693,7 +1716,9 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		const uint64_t   fr    = PielPuraFotogramaRender();
 		uint64_t         clave = 0;
 		PielSombras::Por por   = PielSombras::Por::Ok;
-		if (!PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, kPielVentana, &por)) {
+		// (12-09p) piel_sel: la copia k no se reescribe hasta el proximo recalculo; el ultimo Alta de esa base es el de su
+		// ultimo dispatch y el VkBuffer vale mientras no Muera: sin plazo (si no, al juego tras 120 fotogramas quieta = alterna)
+		if (!PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, piel_sel ? ~uint64_t {0} >> 1u : kPielVentana, &por)) {
 			const SkinMot sm = por == PielSombras::Por::Bytes ? SkBytes : por == PielSombras::Por::Vieja ? SkVieja : por == PielSombras::Por::Alinea ? SkAlinea : SkTabla;
 			g_skin_mot[sm].fetch_add(1, std::memory_order_relaxed);
 			if (sm == SkTabla) MuestraClave(vbase, vbytes, anim, kcop, fr);
@@ -2362,9 +2387,11 @@ void Informe() {
 		            static_cast<unsigned long long>(g_fu.servidas_copia.load()), static_cast<unsigned long long>(g_fu.servidas_vivas.load()),
 		            static_cast<unsigned long long>(g_fu.faltan.load()));
 		std::printf("[sombras-puras] (12-09j) animada sin fuente: submalla nunca vista en la cola %llu, vista con otro fotograma %llu, "
-		            "bytes distintos %llu | animadas que eran salida de skinning (a nativo por piel-sombras) %llu\n",
+		            "bytes distintos %llu | animadas que eran salida de skinning (a nativo por piel-sombras) %llu | (12-09p) de "
+		            "skinning por la seleccion de 0xabbc90 %llu\n",
 		            static_cast<unsigned long long>(g_fu_nunca.load()), static_cast<unsigned long long>(g_fu_otro_fot.load()),
-		            static_cast<unsigned long long>(g_fu_bytes.load()), static_cast<unsigned long long>(g_skin_nat_por_tabla.load()));
+		            static_cast<unsigned long long>(g_fu_bytes.load()), static_cast<unsigned long long>(g_skin_nat_por_tabla.load()),
+		            static_cast<unsigned long long>(g_skin_por_sel.load()));
 		char   sk[400] {};
 		size_t a4 = 0;
 		for (uint32_t m = 0; m < SkinMotN && a4 < sizeof(sk) - 60; ++m)
