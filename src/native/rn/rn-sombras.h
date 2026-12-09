@@ -189,6 +189,7 @@ inline std::atomic<uint32_t> g_her[4][7] {};
 inline std::atomic<uint32_t> g_her_ok[4] {};
 inline std::atomic<uint64_t> g_her_usadas[4] {}, g_her_rech[4] {}, g_her_neutras[4] {}, g_her_reg_mal[4][7] {};
 inline std::atomic<uint64_t> g_inst_con_huecos[4] {};
+inline std::atomic<uint64_t> g_sit_n[4] {}, g_sit_ok[4] {}, g_sit_bytes[4] {}, g_sit_ns[4] {}; // (sombras32b) copias en el sitio
 inline std::atomic<uint64_t> g_esp_n[4] {}, g_esp_ns[4] {}, g_esp_ok[4] {}, g_esp_no[4] {}, g_esp_tope[4] {}, g_esp_max_ns[4] {}; // (sombras32) // (sombras30) instancias de c2/c3 dejadas enteras al emulador por un hueco
 inline std::atomic<uint64_t> g_her_inst[4] {}, g_her_cambios[4] {}, g_her_cambios_reg[4][7] {}; // (sombras29, opcion A)
 // La base con que se grabo cada lista (por su punto: tramo o fin) y los registros que sus draws toman de ella (bit i: algun

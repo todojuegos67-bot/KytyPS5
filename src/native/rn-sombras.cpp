@@ -1109,6 +1109,236 @@ inline uint64_t Reservar(uint64_t n, uint8_t& seg) {
 inline bool VaciarSiSePuede(); // (sombras17, abajo; solo este hilo)
 inline void RetirarPaso();     // (sombras18, abajo; solo este hilo)
 
+// (sombras32) Prepara la entrada i (copia a su sitio del bufer). La llaman el hilo rn-mallas y, para las mallas pequenas en su
+// primer uso, el hilo del juego (Sitio, abajo). Siempre con g_prep_mx: el sitio (Reservar: g_seg/g_seg_off/g_usado), la
+// retirada y el vaciado son de quien lo tiene; i ya salio de g_cola (nadie mas la prepara).
+inline std::mutex& g_prep_mx = *new std::mutex;
+inline void Preparar(uint32_t i, std::vector<uint8_t>& crudo, std::vector<uint8_t>& indices) {
+	Entrada&     e = g_e[i];
+	const Clave& k = e.k;
+	e.gen.fetch_add(2, std::memory_order_acq_rel); // (sombras18: antes de tocar sus campos)
+	const auto   falla = [&](uint32_t m) {
+            e.motivo = m;
+            int64_t cuando = 0;
+            const int64_t ahora_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            if ((m == 1u || m == 3u) && e.intentos < 6u) {
+            ++e.intentos;
+            cuando = ahora_ms + 2000 * int64_t {e.intentos};
+            } else if (m == 5u) {
+            cuando = ahora_ms + 100; // (sombras18: sin sitio AHORA -el segmento siguiente aun se retira-: otra vez en 100 ms)
+            }
+            e.seg = 0xff;
+            e.reintento_ms.store(cuando, std::memory_order_relaxed);
+            g_motivos[m < 6 ? m : 0].fetch_add(1, std::memory_order_relaxed);
+            g_fallos.fetch_add(1, std::memory_order_relaxed);
+            e.estado.store(3, std::memory_order_release);
+	};
+	if (k.crudo != 0) {
+		// (sombras16, VS2) [vbase, vbase + vbytes) tal cual. Solo de regiones LIMPIAS (escritas por la CPU del juego: una
+		// escrita por la GPU puede estar vieja en el backing -> el VS2 la deja al emulador) y que no sean todo ceros (malla
+		// aun sin cargar: se vuelve a intentar).
+		const uint64_t n = k.vbytes;
+		if (g_cpu == nullptr || n == 0 || n > RnVs2::MaxFlujo) {
+			falla(0);
+			return;
+		}
+		uint8_t        seg = 0xff;
+		const uint64_t a   = Reservar(n, seg);
+		if (a == ~0ull) {
+			falla(0);
+			return;
+		}
+		if (a == ~1ull) {
+			g_lleno.fetch_add(1, std::memory_order_relaxed);
+			falla(5);
+			return;
+		}
+		if (!Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(k.vbase, g_cpu + a, n)) {
+			g_vs2_gpu.fetch_add(1, std::memory_order_relaxed);
+			// (sombras18, log 20261208-111729-334: "cache de mallas en crudo 0.0 MB copiados", "regiones escritas por la GPU
+			// rechazadas 3", VS2 "sin malla" 234 y 0 comparaciones: los indices / flujos de los VS2 de las listas de control
+			// estan en regiones que escribio la GPU -subidas por DMA/copia de la GPU-: el backing no vale y se rechazaban
+			// para siempre -falla(1), 6 reintentos-. Como las mallas de siempre con MALLAS_GPU: copia GPU->GPU desde la
+			// cache de buferes del emulador en el hilo de render, estado 4 hasta que acaba.) Sin poder leer los indices en
+			// la CPU: rango desconocido (los flujos grandes no van) y, con 32 bits, "puede haber negativos" (el camino de
+			// la camara de fd43f583 no va): lo seguro.
+			if (RnSombras::MallasGpuOn()) {
+				e.seg = seg, e.sitio = a, e.tam = n;
+				e.neg = k.crudo == 2u && k.index32 != 0 ? 1u : 0u;
+				e.lo = 1, e.hi = 0;
+				e.io = e.vo = a, e.uvo = 0, e.voff = 0;
+				e.gpu_va = k.vbase, e.gpu_bytes = n, e.gpu_dst = a, e.de_gpu = 1;
+				e.estado.store(4, std::memory_order_release);
+				{
+					std::lock_guard lk(RnSombras::g_mg_mx);
+					RnSombras::g_mg_cola.push_back({i, k.vbase, n, a});
+				}
+				RnSombras::g_mg_pedidas.fetch_add(1, std::memory_order_relaxed);
+				g_vs2_porgpu.fetch_add(1, std::memory_order_relaxed);
+				g_vs2_bytes.fetch_add(n, std::memory_order_relaxed);
+				return;
+			}
+			falla(1);
+			return;
+		}
+		e.seg = seg, e.sitio = a, e.tam = n;
+		bool cero = true;
+		for (uint64_t j = 0; j + 4u <= n && cero; j += 4u) {
+			uint32_t w;
+			std::memcpy(&w, g_cpu + a + j, 4);
+			cero = w == 0;
+		}
+		if (cero && k.crudo == 1u) {
+			g_m1[1].fetch_add(1, std::memory_order_relaxed);
+			falla(1);
+			return;
+		}
+		e.neg = 0;
+		e.lo = 1, e.hi = 0;
+		if (k.crudo == 2u) { // (sombras17: y el rango de indices -los flujos grandes se copian solo en ese rango-)
+			uint32_t lo = ~0u, hi = 0;
+			if (k.index32 != 0) {
+				for (uint64_t j = 0; j + 4u <= n; j += 4u) {
+					uint32_t w;
+					std::memcpy(&w, g_cpu + a + j, 4);
+					if ((w >> 31u) != 0) e.neg = 1;
+					lo = w < lo ? w : lo, hi = w > hi ? w : hi;
+				}
+			} else {
+				for (uint64_t j = 0; j + 2u <= n; j += 2u) {
+					uint16_t w;
+					std::memcpy(&w, g_cpu + a + j, 2);
+					lo = w < lo ? w : lo, hi = w > hi ? w : hi;
+				}
+			}
+			if (lo <= hi) e.lo = lo, e.hi = hi;
+		}
+		g_usado += n;
+		e.io = e.vo = a, e.uvo = 0, e.voff = 0;
+		e.gpu_va = k.vbase, e.gpu_bytes = n, e.gpu_dst = a, e.de_gpu = 0; // (sombras24: recopiable si la GPU la reescribe)
+		g_vs2_bytes.fetch_add(n, std::memory_order_relaxed);
+		g_listas.fetch_add(1, std::memory_order_relaxed);
+		if (e.intentos != 0) g_recuperadas.fetch_add(1, std::memory_order_relaxed);
+		g_bytes.store(BytesEnUso(), std::memory_order_relaxed);
+		e.estado.store(2, std::memory_order_release);
+		return;
+	}
+	const uint32_t isz = k.index32 != 0 ? 4u : 2u;
+	const uint64_t ib  = uint64_t {k.icount} * isz;
+	if (g_cpu == nullptr || k.icount == 0 || k.icount > (1u << 20u)) {
+		falla(0);
+		return;
+	}
+	// (sombras18) los indices primero a un bufer propio: el sitio (indices + vertices + UV, contiguo) se reserva cuando
+	// se sabe el total
+	indices.resize(ib);
+	if (!RenderNativo::Lee(k.ibase + uint64_t {k.istart} * isz, indices.data(), ib)) {
+		falla(3);
+		return;
+	}
+	uint32_t lo = ~0u, hi = 0;
+	for (uint32_t j = 0; j < k.icount; ++j) {
+		const uint32_t v = isz == 4u ? reinterpret_cast<const uint32_t*>(indices.data())[j]
+		                             : reinterpret_cast<const uint16_t*>(indices.data())[j];
+		lo = std::min(lo, v), hi = std::max(hi, v);
+	}
+	if (k.ind != 0 && lo <= hi) lo = 0; // (indirecto: el draw usa vertexOffset de los args, no -lo)
+	// (12-08c, log 20261208-062049-166: "indices fuera del V#" 11, para siempre) El IB de un indirecto lleva varias mallas /
+	// LOD: su maximo puede pasar del V#, pero el draw (vertice base + indices de los args) solo lee dentro del V# (fuera,
+	// el emulado lee 0). Se copian los vertices del V# entero y el enlace se limita a vbytes (robustez).
+	if (k.ind != 0 && lo <= hi && k.vbytes >= 12u && uint64_t {hi} * 12u + 12u > uint64_t {k.vbytes}) hi = k.vbytes / 12u - 1u;
+	const uint64_t vb  = uint64_t {hi - lo + 1u} * 12u;
+	const uint64_t uvb = k.uvbase != 0 ? uint64_t {hi - lo + 1u} * 8u : 0u;
+	if (lo > hi || uint64_t {hi} * 12u + 12u > uint64_t {k.vbytes} || vb > (16ull << 20u)) {
+		falla(4u);
+		return;
+	}
+	const uint64_t r_v = (ib + 15u) & ~15ull, r_u = (r_v + vb + 15u) & ~15ull; // (relativos al sitio)
+	uint8_t        seg = 0xff;
+	const uint64_t a_i = Reservar(r_u + uvb, seg);
+	if (a_i == ~0ull) {
+		falla(0);
+		return;
+	}
+	if (a_i == ~1ull) {
+		g_lleno.fetch_add(1, std::memory_order_relaxed);
+		falla(5);
+		return;
+	}
+	e.seg = seg, e.sitio = a_i, e.tam = r_u + uvb;
+	std::memcpy(g_cpu + a_i, indices.data(), ib);
+	const uint64_t a_v = a_i + r_v, a_u = a_i + r_u;
+	bool v_gpu = false; // (la copia limpia fallo: region marcada como escrita por la GPU)
+	if (!Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(k.vbase + uint64_t {lo} * 12u, g_cpu + a_v, vb)) {
+		v_gpu = true;
+		if (!RenderNativo::Lee(k.vbase + uint64_t {lo} * 12u, g_cpu + a_v, vb)) {
+			falla(3);
+			return;
+		}
+	}
+	// (12-07c) Region de vertices escrita por la GPU: el backing puede estar a cero, con basura o VIEJO aunque parezca
+	// valido (geometria de otro momento). Con KYTY_RN_SOMBRAS_MALLAS_GPU=1 se copia SIEMPRE desde la GPU.
+	const bool por_gpu = v_gpu && RnSombras::MallasGpuOn();
+	if (!por_gpu) { // (vertices a cero = escritos por la GPU; no finitos o > 1e5 = basura: no se dibujan)
+		const auto* q = reinterpret_cast<const uint32_t*>(g_cpu + a_v);
+		const auto* f = reinterpret_cast<const float*>(g_cpu + a_v);
+		bool        cero = true, basura = false;
+		for (uint64_t j = 0; j < vb / 4u; ++j) cero = cero && (q[j] & 0x7fffffffu) == 0, basura = basura || !(std::fabs(f[j]) < 1.0e5f);
+		if (cero || basura) {
+			const uint32_t sub = (cero ? 0u : 2u) + (v_gpu ? 0u : 1u);
+			g_m1[sub].fetch_add(1, std::memory_order_relaxed);
+			if (g_m1_muestras.fetch_add(1, std::memory_order_relaxed) < 4u) {
+				uint64_t j0 = 0;
+				while (j0 < vb / 4u && std::fabs(f[j0]) < 1.0e5f && (q[j0] & 0x7fffffffu) == 0) ++j0;
+				std::printf("[rn-mallas-m1] %s, region %s: V# base 0x%llx vbytes %u, indices %u (inicio %u, %s) rango %u..%u, primer "
+				            "float raro [%llu] = %g (0x%08x), primeros %g %g %g\n",
+				            cero ? "todo a cero" : "basura", v_gpu ? "ESCRITA POR LA GPU" : "limpia",
+				            static_cast<unsigned long long>(k.vbase), k.vbytes, k.icount, k.istart, k.index32 != 0 ? "32 bits" : "16 bits",
+				            lo, hi, static_cast<unsigned long long>(j0), j0 < vb / 4u ? f[j0] : 0.0f, j0 < vb / 4u ? q[j0] : 0u,
+				            f[0], vb >= 8u ? f[1] : 0.0f, vb >= 12u ? f[2] : 0.0f);
+				std::fflush(stdout);
+			}
+			falla(1);
+			return;
+		}
+	}
+	if (uvb != 0) {
+		uint32_t eb = 0;
+		if (!UvFormato(k.uvword3, eb) || k.uvstride < eb) {
+			falla(2);
+			return;
+		}
+		auto*          out   = reinterpret_cast<float*>(g_cpu + a_u);
+		const uint32_t hasta = std::min(hi + 1u, k.uvrecords);
+		std::memset(out, 0, uvb);
+		if (hasta > lo) {
+			crudo.resize(uint64_t {hasta - lo - 1u} * k.uvstride + eb);
+			if (!RenderNativo::Lee(k.uvbase + uint64_t {lo} * k.uvstride, crudo.data(), crudo.size())) {
+				falla(2);
+				return;
+			}
+			for (uint32_t j = 0; j < hasta - lo; ++j) UvLeer(k.uvword3, crudo.data() + uint64_t {j} * k.uvstride, out[2 * j], out[2 * j + 1]);
+		}
+	}
+	g_usado += r_u + uvb;
+	e.io = a_i, e.vo = a_v, e.uvo = a_u, e.voff = -static_cast<int32_t>(lo);
+	e.gpu_va = k.vbase + uint64_t {lo} * 12u, e.gpu_bytes = vb, e.gpu_dst = a_v; // (sombras24: tambien las de la CPU)
+	e.de_gpu = por_gpu ? 1u : 0u;
+	if (por_gpu) { // (los vertices los copia el hilo de render GPU->GPU en a_v; estado 4 hasta que acabe)
+		e.estado.store(4, std::memory_order_release);
+		{
+			std::lock_guard lk(RnSombras::g_mg_mx);
+			RnSombras::g_mg_cola.push_back({i, k.vbase + uint64_t {lo} * 12u, vb, a_v});
+		}
+		RnSombras::g_mg_pedidas.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	g_listas.fetch_add(1, std::memory_order_relaxed);
+	if (e.intentos != 0) g_recuperadas.fetch_add(1, std::memory_order_relaxed);
+	g_bytes.store(BytesEnUso(), std::memory_order_relaxed);
+	e.estado.store(2, std::memory_order_release);
+}
+
 inline void Hilo() {
 	std::vector<uint8_t> crudo, indices;
 	for (;;) {
@@ -1119,7 +1349,11 @@ inline void Hilo() {
 			if (g_ret_fase != 0) {
 				g_cv.wait_for(lk, std::chrono::milliseconds(5), hay);
 				lk.unlock();
-				RetirarPaso(); // (sombras18: sin esperar; se mira otra vez en 5 ms o con la siguiente peticion)
+				{
+					std::lock_guard pl(g_prep_mx); // (sombras32)
+					RetirarPaso();
+				}
+				(void)0; // (sombras18: sin esperar; se mira otra vez en 5 ms o con la siguiente peticion)
 				lk.lock();
 				if (!hay()) continue;
 			} else {
@@ -1129,235 +1363,19 @@ inline void Hilo() {
 				// (sombras17) congelado: no se copia nada nuevo (sitio y copias GPU->GPU que se van a tirar); se vacia en
 				// cuanto se pueda
 				lk.unlock();
-				if (!VaciarSiSePuede()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				bool hecho = false;
+				{
+					std::lock_guard pl(g_prep_mx); // (sombras32)
+					hecho = VaciarSiSePuede();
+				}
+				if (!hecho) std::this_thread::sleep_for(std::chrono::milliseconds(5));
 				continue;
 			}
 			i = g_cola.back();
 			g_cola.pop_back();
 		}
-		Entrada&     e = g_e[i];
-		const Clave& k = e.k;
-		e.gen.fetch_add(2, std::memory_order_acq_rel); // (sombras18: antes de tocar sus campos)
-		const auto   falla = [&](uint32_t m) {
-            e.motivo = m;
-            int64_t cuando = 0;
-            const int64_t ahora_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            if ((m == 1u || m == 3u) && e.intentos < 6u) {
-	            ++e.intentos;
-	            cuando = ahora_ms + 2000 * int64_t {e.intentos};
-            } else if (m == 5u) {
-	            cuando = ahora_ms + 100; // (sombras18: sin sitio AHORA -el segmento siguiente aun se retira-: otra vez en 100 ms)
-            }
-            e.seg = 0xff;
-            e.reintento_ms.store(cuando, std::memory_order_relaxed);
-            g_motivos[m < 6 ? m : 0].fetch_add(1, std::memory_order_relaxed);
-            g_fallos.fetch_add(1, std::memory_order_relaxed);
-            e.estado.store(3, std::memory_order_release);
-		};
-		if (k.crudo != 0) {
-			// (sombras16, VS2) [vbase, vbase + vbytes) tal cual. Solo de regiones LIMPIAS (escritas por la CPU del juego: una
-			// escrita por la GPU puede estar vieja en el backing -> el VS2 la deja al emulador) y que no sean todo ceros (malla
-			// aun sin cargar: se vuelve a intentar).
-			const uint64_t n = k.vbytes;
-			if (g_cpu == nullptr || n == 0 || n > RnVs2::MaxFlujo) {
-				falla(0);
-				continue;
-			}
-			uint8_t        seg = 0xff;
-			const uint64_t a   = Reservar(n, seg);
-			if (a == ~0ull) {
-				falla(0);
-				continue;
-			}
-			if (a == ~1ull) {
-				g_lleno.fetch_add(1, std::memory_order_relaxed);
-				falla(5);
-				continue;
-			}
-			if (!Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(k.vbase, g_cpu + a, n)) {
-				g_vs2_gpu.fetch_add(1, std::memory_order_relaxed);
-				// (sombras18, log 20261208-111729-334: "cache de mallas en crudo 0.0 MB copiados", "regiones escritas por la GPU
-				// rechazadas 3", VS2 "sin malla" 234 y 0 comparaciones: los indices / flujos de los VS2 de las listas de control
-				// estan en regiones que escribio la GPU -subidas por DMA/copia de la GPU-: el backing no vale y se rechazaban
-				// para siempre -falla(1), 6 reintentos-. Como las mallas de siempre con MALLAS_GPU: copia GPU->GPU desde la
-				// cache de buferes del emulador en el hilo de render, estado 4 hasta que acaba.) Sin poder leer los indices en
-				// la CPU: rango desconocido (los flujos grandes no van) y, con 32 bits, "puede haber negativos" (el camino de
-				// la camara de fd43f583 no va): lo seguro.
-				if (RnSombras::MallasGpuOn()) {
-					e.seg = seg, e.sitio = a, e.tam = n;
-					e.neg = k.crudo == 2u && k.index32 != 0 ? 1u : 0u;
-					e.lo = 1, e.hi = 0;
-					e.io = e.vo = a, e.uvo = 0, e.voff = 0;
-					e.gpu_va = k.vbase, e.gpu_bytes = n, e.gpu_dst = a, e.de_gpu = 1;
-					e.estado.store(4, std::memory_order_release);
-					{
-						std::lock_guard lk(RnSombras::g_mg_mx);
-						RnSombras::g_mg_cola.push_back({i, k.vbase, n, a});
-					}
-					RnSombras::g_mg_pedidas.fetch_add(1, std::memory_order_relaxed);
-					g_vs2_porgpu.fetch_add(1, std::memory_order_relaxed);
-					g_vs2_bytes.fetch_add(n, std::memory_order_relaxed);
-					continue;
-				}
-				falla(1);
-				continue;
-			}
-			e.seg = seg, e.sitio = a, e.tam = n;
-			bool cero = true;
-			for (uint64_t j = 0; j + 4u <= n && cero; j += 4u) {
-				uint32_t w;
-				std::memcpy(&w, g_cpu + a + j, 4);
-				cero = w == 0;
-			}
-			if (cero && k.crudo == 1u) {
-				g_m1[1].fetch_add(1, std::memory_order_relaxed);
-				falla(1);
-				continue;
-			}
-			e.neg = 0;
-			e.lo = 1, e.hi = 0;
-			if (k.crudo == 2u) { // (sombras17: y el rango de indices -los flujos grandes se copian solo en ese rango-)
-				uint32_t lo = ~0u, hi = 0;
-				if (k.index32 != 0) {
-					for (uint64_t j = 0; j + 4u <= n; j += 4u) {
-						uint32_t w;
-						std::memcpy(&w, g_cpu + a + j, 4);
-						if ((w >> 31u) != 0) e.neg = 1;
-						lo = w < lo ? w : lo, hi = w > hi ? w : hi;
-					}
-				} else {
-					for (uint64_t j = 0; j + 2u <= n; j += 2u) {
-						uint16_t w;
-						std::memcpy(&w, g_cpu + a + j, 2);
-						lo = w < lo ? w : lo, hi = w > hi ? w : hi;
-					}
-				}
-				if (lo <= hi) e.lo = lo, e.hi = hi;
-			}
-			g_usado += n;
-			e.io = e.vo = a, e.uvo = 0, e.voff = 0;
-			e.gpu_va = k.vbase, e.gpu_bytes = n, e.gpu_dst = a, e.de_gpu = 0; // (sombras24: recopiable si la GPU la reescribe)
-			g_vs2_bytes.fetch_add(n, std::memory_order_relaxed);
-			g_listas.fetch_add(1, std::memory_order_relaxed);
-			if (e.intentos != 0) g_recuperadas.fetch_add(1, std::memory_order_relaxed);
-			g_bytes.store(BytesEnUso(), std::memory_order_relaxed);
-			e.estado.store(2, std::memory_order_release);
-			continue;
-		}
-		const uint32_t isz = k.index32 != 0 ? 4u : 2u;
-		const uint64_t ib  = uint64_t {k.icount} * isz;
-		if (g_cpu == nullptr || k.icount == 0 || k.icount > (1u << 20u)) {
-			falla(0);
-			continue;
-		}
-		// (sombras18) los indices primero a un bufer propio: el sitio (indices + vertices + UV, contiguo) se reserva cuando
-		// se sabe el total
-		indices.resize(ib);
-		if (!RenderNativo::Lee(k.ibase + uint64_t {k.istart} * isz, indices.data(), ib)) {
-			falla(3);
-			continue;
-		}
-		uint32_t lo = ~0u, hi = 0;
-		for (uint32_t j = 0; j < k.icount; ++j) {
-			const uint32_t v = isz == 4u ? reinterpret_cast<const uint32_t*>(indices.data())[j]
-			                             : reinterpret_cast<const uint16_t*>(indices.data())[j];
-			lo = std::min(lo, v), hi = std::max(hi, v);
-		}
-		if (k.ind != 0 && lo <= hi) lo = 0; // (indirecto: el draw usa vertexOffset de los args, no -lo)
-		// (12-08c, log 20261208-062049-166: "indices fuera del V#" 11, para siempre) El IB de un indirecto lleva varias mallas /
-		// LOD: su maximo puede pasar del V#, pero el draw (vertice base + indices de los args) solo lee dentro del V# (fuera,
-		// el emulado lee 0). Se copian los vertices del V# entero y el enlace se limita a vbytes (robustez).
-		if (k.ind != 0 && lo <= hi && k.vbytes >= 12u && uint64_t {hi} * 12u + 12u > uint64_t {k.vbytes}) hi = k.vbytes / 12u - 1u;
-		const uint64_t vb  = uint64_t {hi - lo + 1u} * 12u;
-		const uint64_t uvb = k.uvbase != 0 ? uint64_t {hi - lo + 1u} * 8u : 0u;
-		if (lo > hi || uint64_t {hi} * 12u + 12u > uint64_t {k.vbytes} || vb > (16ull << 20u)) {
-			falla(4u);
-			continue;
-		}
-		const uint64_t r_v = (ib + 15u) & ~15ull, r_u = (r_v + vb + 15u) & ~15ull; // (relativos al sitio)
-		uint8_t        seg = 0xff;
-		const uint64_t a_i = Reservar(r_u + uvb, seg);
-		if (a_i == ~0ull) {
-			falla(0);
-			continue;
-		}
-		if (a_i == ~1ull) {
-			g_lleno.fetch_add(1, std::memory_order_relaxed);
-			falla(5);
-			continue;
-		}
-		e.seg = seg, e.sitio = a_i, e.tam = r_u + uvb;
-		std::memcpy(g_cpu + a_i, indices.data(), ib);
-		const uint64_t a_v = a_i + r_v, a_u = a_i + r_u;
-		bool v_gpu = false; // (la copia limpia fallo: region marcada como escrita por la GPU)
-		if (!Libs::LibKernel::Memory::TryReadGpuCleanBackingToHost(k.vbase + uint64_t {lo} * 12u, g_cpu + a_v, vb)) {
-			v_gpu = true;
-			if (!RenderNativo::Lee(k.vbase + uint64_t {lo} * 12u, g_cpu + a_v, vb)) {
-				falla(3);
-				continue;
-			}
-		}
-		// (12-07c) Region de vertices escrita por la GPU: el backing puede estar a cero, con basura o VIEJO aunque parezca
-		// valido (geometria de otro momento). Con KYTY_RN_SOMBRAS_MALLAS_GPU=1 se copia SIEMPRE desde la GPU.
-		const bool por_gpu = v_gpu && RnSombras::MallasGpuOn();
-		if (!por_gpu) { // (vertices a cero = escritos por la GPU; no finitos o > 1e5 = basura: no se dibujan)
-			const auto* q = reinterpret_cast<const uint32_t*>(g_cpu + a_v);
-			const auto* f = reinterpret_cast<const float*>(g_cpu + a_v);
-			bool        cero = true, basura = false;
-			for (uint64_t j = 0; j < vb / 4u; ++j) cero = cero && (q[j] & 0x7fffffffu) == 0, basura = basura || !(std::fabs(f[j]) < 1.0e5f);
-			if (cero || basura) {
-				const uint32_t sub = (cero ? 0u : 2u) + (v_gpu ? 0u : 1u);
-				g_m1[sub].fetch_add(1, std::memory_order_relaxed);
-				if (g_m1_muestras.fetch_add(1, std::memory_order_relaxed) < 4u) {
-					uint64_t j0 = 0;
-					while (j0 < vb / 4u && std::fabs(f[j0]) < 1.0e5f && (q[j0] & 0x7fffffffu) == 0) ++j0;
-					std::printf("[rn-mallas-m1] %s, region %s: V# base 0x%llx vbytes %u, indices %u (inicio %u, %s) rango %u..%u, primer "
-					            "float raro [%llu] = %g (0x%08x), primeros %g %g %g\n",
-					            cero ? "todo a cero" : "basura", v_gpu ? "ESCRITA POR LA GPU" : "limpia",
-					            static_cast<unsigned long long>(k.vbase), k.vbytes, k.icount, k.istart, k.index32 != 0 ? "32 bits" : "16 bits",
-					            lo, hi, static_cast<unsigned long long>(j0), j0 < vb / 4u ? f[j0] : 0.0f, j0 < vb / 4u ? q[j0] : 0u,
-					            f[0], vb >= 8u ? f[1] : 0.0f, vb >= 12u ? f[2] : 0.0f);
-					std::fflush(stdout);
-				}
-				falla(1);
-				continue;
-			}
-		}
-		if (uvb != 0) {
-			uint32_t eb = 0;
-			if (!UvFormato(k.uvword3, eb) || k.uvstride < eb) {
-				falla(2);
-				continue;
-			}
-			auto*          out   = reinterpret_cast<float*>(g_cpu + a_u);
-			const uint32_t hasta = std::min(hi + 1u, k.uvrecords);
-			std::memset(out, 0, uvb);
-			if (hasta > lo) {
-				crudo.resize(uint64_t {hasta - lo - 1u} * k.uvstride + eb);
-				if (!RenderNativo::Lee(k.uvbase + uint64_t {lo} * k.uvstride, crudo.data(), crudo.size())) {
-					falla(2);
-					continue;
-				}
-				for (uint32_t j = 0; j < hasta - lo; ++j) UvLeer(k.uvword3, crudo.data() + uint64_t {j} * k.uvstride, out[2 * j], out[2 * j + 1]);
-			}
-		}
-		g_usado += r_u + uvb;
-		e.io = a_i, e.vo = a_v, e.uvo = a_u, e.voff = -static_cast<int32_t>(lo);
-		e.gpu_va = k.vbase + uint64_t {lo} * 12u, e.gpu_bytes = vb, e.gpu_dst = a_v; // (sombras24: tambien las de la CPU)
-		e.de_gpu = por_gpu ? 1u : 0u;
-		if (por_gpu) { // (los vertices los copia el hilo de render GPU->GPU en a_v; estado 4 hasta que acabe)
-			e.estado.store(4, std::memory_order_release);
-			{
-				std::lock_guard lk(RnSombras::g_mg_mx);
-				RnSombras::g_mg_cola.push_back({i, k.vbase + uint64_t {lo} * 12u, vb, a_v});
-			}
-			RnSombras::g_mg_pedidas.fetch_add(1, std::memory_order_relaxed);
-			continue;
-		}
-		g_listas.fetch_add(1, std::memory_order_relaxed);
-		if (e.intentos != 0) g_recuperadas.fetch_add(1, std::memory_order_relaxed);
-		g_bytes.store(BytesEnUso(), std::memory_order_relaxed);
-		e.estado.store(2, std::memory_order_release);
+		std::lock_guard pl(g_prep_mx);
+		Preparar(i, crudo, indices);
 	}
 }
 
@@ -1530,7 +1548,8 @@ inline void Iniciar() {
 }
 
 // (hilo del juego) La malla de `k` si ya esta en el bufer; si no, la pide. Sin leer memoria del juego.
-[[nodiscard]] inline const Entrada* Buscar(const Clave& k, bool& pedida, uint32_t* gen = nullptr) {
+[[nodiscard]] inline const Entrada* Buscar(const Clave& k, bool& pedida, uint32_t* gen = nullptr, uint32_t* pend = nullptr) {
+	if (pend != nullptr) *pend = ~0u; // (sombras32: la entrada pedida -estado 1-, para Sitio)
 	pedida = false;
 	Iniciar();
 	if (g_cpu == nullptr || g_buf == VK_NULL_HANDLE) return nullptr; // (sin bufer: ningun draw con handle nulo)
@@ -1552,6 +1571,7 @@ inline void Iniciar() {
 				}
 				g_cv.notify_one();
 				pedida = true;
+				if (pend != nullptr) *pend = i;
 				return nullptr;
 			}
 		}
@@ -1575,9 +1595,11 @@ inline void Iniciar() {
 				g_cv.notify_one();
 				g_repedidas.fetch_add(1, std::memory_order_relaxed);
 				pedida = true;
+				if (pend != nullptr) *pend = static_cast<uint32_t>(&e - g_e);
 			}
 			return nullptr;
 		}
+		if (st == 1 && e.k == k && pend != nullptr) *pend = static_cast<uint32_t>(&e - g_e); // (sombras32: aun en cola)
 		if (st == 3 && e.k == k) { // (12-07) fallo que puede ser temporal: se vuelve a pedir cuando toca
 			const int64_t r = e.reintento_ms.load(std::memory_order_relaxed);
 			if (r != 0 && std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() >= r) {
@@ -1590,6 +1612,7 @@ inline void Iniciar() {
 					g_cv.notify_one();
 					g_reintentos.fetch_add(1, std::memory_order_relaxed);
 					pedida = true;
+					if (pend != nullptr) *pend = static_cast<uint32_t>(&e - g_e);
 				}
 			}
 		}
@@ -1603,6 +1626,51 @@ inline void Iniciar() {
 	if (e == nullptr) return false;
 	const uint32_t st = e->estado.load(std::memory_order_acquire);
 	return (gen & 1u) == 0 && (st == 2u || st == 5u) && e->gen.load(std::memory_order_acquire) == gen; // (5: retirada despues; su sitio sigue protegido)
+}
+// (sombras32b) Copia EN EL SITIO desde el hilo del juego de la entrada i (estado 1, aun en g_cola) si su malla es pequena
+// (<= 256 KiB estimados): la misma Preparar que rn-mallas, con g_prep_mx (try_lock: si rn-mallas esta preparando otra, no se
+// espera aqui -lo cubre la espera-). Si no se copia, se pone la primera de la cola (rn-mallas saca por detras). bytes: los
+// estimados; true si se preparo (estado 2, 3 o 4).
+constexpr uint64_t SitioMax = 256u << 10u;
+[[nodiscard]] inline uint64_t Estimar(const Clave& k) {
+	if (k.crudo != 0) return k.vbytes;
+	const uint64_t ib = uint64_t {k.icount} * (k.index32 != 0 ? 4u : 2u);
+	return ib + k.vbytes + (k.uvbase != 0 ? uint64_t {k.vbytes} / 12u * 8u : 0u);
+}
+[[nodiscard]] inline bool Sitio(uint32_t i, uint64_t& bytes) {
+	bytes = 0;
+	if (i >= N || g_cpu == nullptr) return false;
+	Entrada& e = g_e[i];
+	if (e.estado.load(std::memory_order_acquire) != 1u) return false;
+	bytes = Estimar(e.k);
+	const auto priorizar = [i] {
+		std::lock_guard lk(g_mx);
+		const auto it = std::find(g_cola.begin(), g_cola.end(), i);
+		if (it != g_cola.end() && it + 1 != g_cola.end()) {
+			g_cola.erase(it);
+			g_cola.push_back(i);
+		}
+	};
+	if (bytes == 0 || bytes > SitioMax) {
+		priorizar();
+		return false;
+	}
+	std::unique_lock pl(g_prep_mx, std::try_to_lock);
+	if (!pl.owns_lock()) {
+		priorizar();
+		return false;
+	}
+	if (Vac::g_pedido.load(std::memory_order_acquire) != 0) return false; // (vaciado en marcha: nada nuevo)
+	{
+		std::lock_guard lk(g_mx);
+		const auto it = std::find(g_cola.begin(), g_cola.end(), i);
+		if (it == g_cola.end()) return false; // (ya la saco rn-mallas: la prepara el, tras soltar g_prep_mx)
+		g_cola.erase(it);
+	}
+	thread_local std::vector<uint8_t> crudo, indices;
+	Preparar(i, crudo, indices);
+	if (indices.capacity() > (1u << 20u)) std::vector<uint8_t>().swap(indices);
+	return true;
 }
 } // namespace Mallas
 
@@ -1888,9 +1956,37 @@ void Vs2Volcado(uint32_t c, const Dibujo& dr, const RnVs2::Desc& vd, const Malla
 		return nullptr;
 	}
 	const auto t0 = std::chrono::steady_clock::now();
-	const uint64_t lim = std::min<uint64_t>(300000u, 500000u - gastado_ns);
 	const Mallas::Entrada* m = nullptr;
 	uint64_t ns = 0;
+	// (sombras32b, KYTY_RN_SOMBRAS_MALLA_SITIO, ENCENDIDO; =0 lo apaga) Primero, si es pequena (<= 256 KiB), se copia aqui
+	// mismo con la preparacion de rn-mallas (Mallas::Sitio); si no, se prioriza en su cola y se espera como antes.
+	static const bool sitio_on = [] { const char* v = std::getenv("KYTY_RN_SOMBRAS_MALLA_SITIO"); return v == nullptr || v[0] != '0'; }();
+	if (sitio_on) {
+		bool     pedida = false;
+		uint32_t pend   = ~0u;
+		m = Mallas::Buscar(k, pedida, &gen, &pend);
+		uint64_t bytes = 0;
+		if (m == nullptr && pend != ~0u && Mallas::Sitio(pend, bytes)) {
+			m = Mallas::Buscar(k, pedida, &gen);
+			const uint64_t sn = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+			g_sit_n[c].fetch_add(1, std::memory_order_relaxed);
+			g_sit_bytes[c].fetch_add(bytes, std::memory_order_relaxed);
+			g_sit_ns[c].fetch_add(sn, std::memory_order_relaxed);
+			if (m != nullptr) g_sit_ok[c].fetch_add(1, std::memory_order_relaxed);
+		}
+		if (m != nullptr) {
+			const uint64_t sn = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+			gastado_ns += sn;
+			return m;
+		}
+	}
+	ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+	if (gastado_ns + ns >= 500000u) {
+		gastado_ns += ns;
+		g_esp_tope[c].fetch_add(1, std::memory_order_relaxed);
+		return nullptr;
+	}
+	const uint64_t lim = std::min<uint64_t>(300000u, 500000u - gastado_ns);
 	for (;;) {
 		bool pedida = false;
 		m  = Mallas::Buscar(k, pedida, &gen);

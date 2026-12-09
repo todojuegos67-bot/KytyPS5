@@ -2545,7 +2545,8 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 				            "listas %llu, tramos dejados al emulador por base distinta %llu, controles sin comparar %llu, por registro %llu/%llu/%llu/%llu/%llu/%llu/%llu | "
 				            "OPCION A: instancias %llu, con otra base que la anterior %llu (por registro %llu/%llu/%llu/%llu/%llu/%llu/%llu) | "
 				            "SIN_HUECOS: instancias enteras al emulador por un hueco %llu | ESPERA_MALLA: esperas %llu (%.3f ms en total), huecos evitados %llu, "
-				            "siguen hueco %llu, sin presupuesto del fotograma %llu, mayor coste por fotograma %.3f ms\n",
+				            "siguen hueco %llu, sin presupuesto del fotograma %llu, mayor coste por fotograma %.3f ms | MALLA_SITIO: copiadas en el sitio %llu "
+				            "(%.1f KiB, %.3f ms), huecos evitados asi %llu\n",
 				            c, u(RnSombras::g_ras_cerrar[c][0]), u(RnSombras::g_ras_cerrar[c][1]), u(RnSombras::g_ras_vist[c]), u(RnSombras::g_ras_mal_pend[c]),
 				            u(RnSombras::g_ras_ahora_emu[c]), u(mp[0]), u(mp[1]), u(mp[2]), u(mp[3]), u(mp[4]), u(mp[5]), u(mp[6]), u(mb[0]), u(mb[1]), u(mb[2]),
 				            u(mb[3]), u(mb[4]), u(mb[5]), u(mb[6]), u(g_kyty_pof_tras_alpha), u(RnSombras::g_pre_usadas[c]),
@@ -2561,7 +2562,9 @@ void RnsPoll(CommandScheduler& scheduler, GraphicContext& g) {
 				            u(RnSombras::g_her_cambios_reg[c][0]), u(RnSombras::g_her_cambios_reg[c][1]), u(RnSombras::g_her_cambios_reg[c][2]),
 				            u(RnSombras::g_her_cambios_reg[c][3]), u(RnSombras::g_her_cambios_reg[c][4]), u(RnSombras::g_her_cambios_reg[c][5]),
 				            u(RnSombras::g_her_cambios_reg[c][6]), u(RnSombras::g_inst_con_huecos[c]), u(RnSombras::g_esp_n[c]), static_cast<double>(RnSombras::g_esp_ns[c].load()) / 1e6,
-				            u(RnSombras::g_esp_ok[c]), u(RnSombras::g_esp_no[c]), u(RnSombras::g_esp_tope[c]), static_cast<double>(RnSombras::g_esp_max_ns[c].load()) / 1e6);
+				            u(RnSombras::g_esp_ok[c]), u(RnSombras::g_esp_no[c]), u(RnSombras::g_esp_tope[c]), static_cast<double>(RnSombras::g_esp_max_ns[c].load()) / 1e6,
+				            u(RnSombras::g_sit_n[c]), static_cast<double>(RnSombras::g_sit_bytes[c].load()) / 1024.0,
+				            static_cast<double>(RnSombras::g_sit_ns[c].load()) / 1e6, u(RnSombras::g_sit_ok[c]));
 			}
 			std::printf("[rn-sombras-clip] cascada %u: draws emulados %llu, sin recorte Z %llu, sin recorte %llu, cambios de sesgo entre draws %llu, listas nativas sin recorte Z (=ZCLIP) %llu, draws con el sesgo activado/quitado por su modo (=SESGO_DRAW) %llu, sin valores heredados %llu, POLY_OFFSET propio parcial mezclado (=POF_DRAW) %llu, T# basura rechazados %llu\n", c,
 			            static_cast<unsigned long long>(RnSombras::g_diag_draws[c].load()), static_cast<unsigned long long>(RnSombras::g_diag_sin_zclip[c].load()),
