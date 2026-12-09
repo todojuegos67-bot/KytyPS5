@@ -5,7 +5,7 @@
 // la salida detras de la misma barrera que pone el camino normal tras un dispatch (ShaderAccessBarrier).
 //
 // KYTY_PIEL_PURA=2 lo enciende (apagado por defecto). KYTY_PIEL_PURA_VERIFICAR=1: el nativo escribe en buferes propios,
-// el juego despacha como siempre y se comparan las dos salidas (1 de cada 8 dispatches): linea [piel-pura-nat].
+// el juego despacha como siempre y se comparan las dos salidas (1 de cada 64 dispatches, 64 vertices repartidos; el resto en nativo): linea [piel-pura-nat].
 //
 // De donde sale cada dato (Ghidra 01.007.000):
 //  - 0x9f8b30 (DCB) / 0x9f8930 (ACB): const de 0x80 bytes = 0x909890(G+0x790): [0] = nverts (*parte), +0x10 V# de
@@ -176,7 +176,9 @@ void Sondear(CommandScheduler& scheduler, GraphicContext& g) {
 		r.busy = false;
 		vmaInvalidateAllocation(g.allocator, r.rb_mem, 0, VK_WHOLE_SIZE);
 		++s.comparadas;
-		for (uint32_t v = 0; v < r.nverts; ++v) {
+		// (Muestreo: 64 vertices repartidos por dispatch; coste en el hilo de render de microsegundos.)
+		const uint32_t paso = r.nverts > 64 ? r.nverts / 64 : 1;
+		for (uint32_t v = 0; v < r.nverts; v += paso) {
 			++s.vtot;
 			// Posicion
 			const uint8_t* a = r.rb_map + v * r.stride[0];
@@ -230,7 +232,7 @@ void Informe() {
 	auto& s = g_s;
 	std::printf("[piel-pura-nat] dispatches %llu: NATIVOS %llu (vertices %llu) | al emulador: tabla ud %llu, grupos %llu, formato "
 	            "%llu, alineacion %llu, sin VkBuffer %llu | verificacion: saltadas %llu, comparadas %llu, vertices %llu, "
-	            "DISTINTOS posicion %llu (err rel max %.2e) marco %llu (max %u pasos de 8 bits)\n",
+	            "DISTINTOS posicion %llu (err rel max %.2e) marco %llu (max %u pasos del formato: 10 bits en 10_10_10_2)\n",
 	            static_cast<unsigned long long>(s.total), static_cast<unsigned long long>(s.n[MNativo]),
 	            static_cast<unsigned long long>(s.verts), static_cast<unsigned long long>(s.n[MUd]),
 	            static_cast<unsigned long long>(s.n[MGrupos]), static_cast<unsigned long long>(s.n[MFormato]),
@@ -346,11 +348,18 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 	vk::DescriptorBufferInfo info[7] {};
 	uint32_t                 pc[7 * 4 + 2] {};
 	auto&                    cache = context.GetBufferCache();
+	// Verificacion por MUESTREO: 1 de cada 64 dispatches (si hay ranura libre) va a buferes propios y se compara con
+	// el del juego; todos los demas van en NATIVO a los buferes reales (cuentan como NATIVOS).
+	P::Estado::Ranura* r = nullptr;
+	if (verif && (++s.cada & 63u) == 0)
+		for (auto& x: s.r)
+			if (!x.busy) r = &x;
+	const bool muestra = r != nullptr;
 	buffer.EndRendering(); // (como el camino normal antes de PrepareBindings: las subidas no van dentro de un pase)
 	for (int i = 0; i < 7; ++i) {
 		const uint64_t size  = v[i].Stride() != 0 ? uint64_t {v[i].NumRecords()} * v[i].Stride() : v[i].NumRecords();
 		const uint64_t base  = v[i].Base48();
-		const bool     write = i >= 5 && !verif;
+		const bool     write = i >= 5 && !muestra;
 		if (base == 0 || size == 0) return no(P::MBufer);
 		auto [b, off] = cache.ObtainBuffer(base, size, write, false);
 		if (b == nullptr) return no(P::MBufer);
@@ -370,13 +379,9 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 	pc[29] = P::FormatoEntero(v[0].RawFormat()) ? 1u : 0u;
 
 	// Verificacion: las salidas a buferes propios (mismo desplazamiento), el juego despacha igual despues.
-	if (verif) {
-		P::Estado::Ranura* r = nullptr;
-		if ((++s.cada & 7u) == 0)
-			for (auto& x: s.r)
-				if (!x.busy) r = &x;
+	if (muestra) {
 		const uint64_t b5 = pc[20] + uint64_t {nverts} * v[5].Stride(), b6 = pc[24] + uint64_t {nverts} * v[6].Stride();
-		if (r == nullptr || b5 > P::Estado::kTam || b6 > P::Estado::kTam) {
+		if (b5 > P::Estado::kTam || b6 > P::Estado::kTam) { // (no cabe: al emulador, sin escritura nativa)
 			++s.n[P::MVerifSaltado];
 			return false;
 		}
@@ -424,7 +429,7 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 	cmd.dispatch(gx, 1, 1);
 	// Despues: igual que el camino normal tras un dispatch (los draws del mismo envio leen la salida).
 	ShaderAccessBarrier(cmd, vk::PipelineStageFlagBits::eComputeShader);
-	if (verif) return false;
+	if (muestra) return false;
 	++s.n[P::MNativo];
 	s.verts += nverts;
 	return true;
