@@ -29,10 +29,27 @@ namespace PielPuraNat {
 constexpr uint64_t kHash  = 0x4c68b8a405db2693ull; // (cs_4c68b8a405db2693: la variante de 7 V#)
 constexpr uint64_t kHash2 = 0xabf2e4efdcec565cull; // (cs_abf2e4efdcec565c: 10 V#, con mezcla de formas)
 
-enum Motivo { MNativo, MUd, MGrupos, MFormato, MAlinea, MBufer, MVerifSaltado, MPush, MNegro, MSlots, MInit, MCount };
+enum Motivo { MNativo, MUd, MGrupos, MFormato, MAlinea, MBufer, MVerifSaltado, MPush, MNegro, MSlots, MInit, MCalienta, MCount };
 const char* const kMotivo[MCount] = {"nativo", "tabla ud ilegible", "grupos != (nverts+63)/64", "formato no admitido",
                                      "alineacion", "sin VkBuffer", "verificacion saltada", "push constants < 176 (10 V#)",
-                                     "lista negra", "tabla de claves llena", "pipelines compilandose (hilo aparte)"};
+                                     "lista negra", "tabla de claves llena", "pipelines compilandose (hilo aparte)", "submalla nueva (calentando)"};
+// (12-09i) Submallas vistas por la base de sus dos salidas: las 2 primeras veces (en fotogramas distintos) al emulador.
+struct Vista {
+	uint64_t pos = 0, tan = 0, fot = 0;
+	uint32_t veces = 0;
+};
+constexpr uint32_t kVistasN = 8192;
+inline Vista       g_vistas[kVistasN];
+inline bool        Caliente(uint64_t pos, uint64_t tan, uint64_t fot) {
+	auto& e = g_vistas[static_cast<uint32_t>(((pos ^ (tan << 7u)) * 0x9E3779B97F4A7C15ull) >> 51u) & (kVistasN - 1u)];
+	if (e.pos != pos || e.tan != tan) {
+		e = {pos, tan, fot, 1u}; // (nueva o sustituida: empieza de nuevo)
+		return false;
+	}
+	if (e.veces > 2u) return true;
+	if (e.fot != fot) e.fot = fot, ++e.veces; // (fotogramas 1 y 2 al emulador; desde el 3.o, nativo)
+	return false;
+}
 // (12-09g, coste) Fases del camino nativo en el hilo de render (medidas 1 de cada 16 dispatches nativos).
 enum Fase { FSondear, FLeer, FObtain, FInval, FGrabar, FAlta, FCount };
 const char* const kFase[FCount] = {"sondear", "leer V#", "ObtainBuffer", "invalidar texturas", "grabar", "alta/hecho"};
@@ -750,6 +767,10 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 		return no(P::MNegro);
 	}
 
+	// (12-09i, NEGRO al entrar un personaje) Submalla nueva: sus primeros fotogramas van al emulador, que establece y
+	// marca el rango de salida en la cache (registro, subida, escrito por la GPU); despues, nativo.
+	if (!P::Caliente(v[5].Base48(), v[6].Base48(), context.FrameNumber())) return no(P::MCalienta);
+
 	// Buferes del emulador (BufferCache: misma VkBuffer, sin copia), como NativeStorageBuffer.
 	const uint64_t align = g.StorageMinAlignment();
 	static const uint64_t max_rango = g.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
@@ -765,6 +786,8 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 			if (!x.busy) r = &x;
 	const bool muestra = r != nullptr;
 	buffer.EndRendering(); // (como el camino normal antes de PrepareBindings: las subidas no van dentro de un pase)
+	std::array<P7::ChainAccess, 16> acc {};
+	size_t                          nacc = 0;
 	VkBuffer     alta_buf   = VK_NULL_HANDLE; // (piel-sombras: el destino REAL de la posicion, para las sombras)
 	VkDeviceSize alta_off   = 0;
 	uint64_t     alta_bytes = 0;
@@ -778,10 +801,14 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 		}
 		const uint64_t size  = v[i].Stride() != 0 ? uint64_t {v[i].NumRecords()} * v[i].Stride() : v[i].NumRecords();
 		const uint64_t base  = v[i].Base48();
-		const bool     write = i >= 5 && !muestra;
+		// (12-09i, NEGRO) Solo b5/b6 se ESCRIBEN. Antes i >= 5 marcaba tambien b7-b9 (formas, mascaras y deltas de la
+		// variante de 10 V#: ENTRADAS) como escritos por la GPU: la cache dejaba de subir lo que la CPU del juego escribe
+		// ahi (personaje nuevo en escena) y el CS leia datos viejos o ceros. La verificacion no lo veia (muestra: sin escritura).
+		const bool     write = (i == 5 || i == 6) && !muestra;
 		if (base == 0 || size == 0) return no(P::MBufer);
 		auto [b, off] = P::Obtener(cache, base, size, write);
 		if (b == nullptr) return no(P::MBufer);
+		if (nacc < acc.size()) acc[nacc++] = {.begin = base, .end = base + size, .read = !write, .write = write, .atomic = false};
 		if (write) {
 			crono.Fin(P::FObtain);
 			context.GetTextureCache().InvalidateMemoryFromGPU(base, size, "storage-buffer"); // (como NativeStorageBuffer)
@@ -853,6 +880,17 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	const bool continua = chains && buffer.ComputeChainPending();
 	auto       cmd      = continua ? buffer.ChainHandle() : buffer.Handle();
 	if (!continua) ShaderWriteHazardBarrier(cmd, vk::PipelineStageFlagBits::eComputeShader);
+	if (chains && P7::Tracking()) { // (12-09i) como el emulador: el nativo entra en el seguimiento de la cadena
+		const auto haz = P7::ChainStep(&buffer, continua, 0, acc.data(), nacc, false);
+		if (haz != 0 && P7::ChainPrecise()) {
+			VulkanMemoryBarrier hb {};
+			hb.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+			hb.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+			cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eComputeShader,
+			                    vk::DependencyFlags {}, 1, &hb, 0, nullptr, 0, nullptr);
+			P7::Add(P7::ChainBarriers);
+		}
+	}
 	std::array<vk::WriteDescriptorSet, 11> w {};
 	for (uint32_t i = 0; i <= static_cast<uint32_t>(nb); ++i) {
 		w[i].dstBinding      = i;
