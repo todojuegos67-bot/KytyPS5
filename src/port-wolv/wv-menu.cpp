@@ -1712,7 +1712,6 @@ void Sample(SamplerState& st, const Settings& s, const PcInfo& pc
 	}
 	if (mean > 0) {
 		rows.push_back({"Frame", Fmt("%.1f ms", mean), kOrange});
-		rows.push_back({"1 % bajo", Fmt("%.0f FPS", low1), low1 >= 0.8 * real ? kGreen : low1 >= 0.6 * real ? kGold : kRed});
 	}
 	// Escala / Resol. / Modelo: the launched upscaler and the game's own render size (its last PSSR request).
 	{
