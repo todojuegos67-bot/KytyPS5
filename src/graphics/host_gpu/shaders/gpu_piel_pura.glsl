@@ -261,7 +261,7 @@ void main() {
 	uint i = gl_GlobalInvocationID.x;
 	if (i >= pc.nverts) return;
 	vec4  c  = uintBitsToFloat(fetch_4(i));
-	vec3  P3 = uintBitsToFloat(fetch_3(i)).xyz;
+	precise vec3 P3 = uintBitsToFloat(fetch_3(i)).xyz;
 	// Cuaternion de entrada: v = 2c.xyz-1, L = |v|^2, q = (sqrt(2-L) v, 1-L); T = columna 0, N = columna 2.
 	float vx = 2.0 * c.x - 1.0, vy = 2.0 * c.y - 1.0, vz = 2.0 * c.z - 1.0;
 	float L  = vx * vx + vy * vy + vz * vz;
@@ -274,7 +274,14 @@ void main() {
 	// + i/32; (d0,d1) = mascaras[fila]; si el bit i&31 de d1: rango = popcount(d1 bajo i&31), tam = d0 > 0x7fffffff ? 12 : 8,
 	// peso = u16(s21)*0x38800080 - 2; (e0,e1) = deltas[(d0<<2) + rango*tam]; e = 2^(e0>>27 - 15);
 	// P += (campo9 * e/255 - e) * peso (bits 0/9/18 de e0); N += (campo10 * 0x3b804020 - 2) * peso (bits 0/10/20 de e1).
-	vec3 B0 = cross(N, T);
+	// (12-09c) Todo en 'precise' (NoContraction): la ISA usa V_MAD/V_MAC_F32 sin fusion (producto redondeado y luego
+	// suma); si el driver fusiona en FMA cambia 1 ulp, y con w ~ 0 eso invierte el signo del cuaternion de salida.
+	// Mapa de registros (pc 0xc4-0x144): v12/v19/v13 = N.x/N.y/N.z, v10/v8/v16 = T.x/T.y/T.z, B0 = v15/v14/v17.
+	precise vec3 Nf = N;
+	precise vec3 B0;
+	B0.x = Nf.y * T.z - T.y * Nf.z; // v15 = v19*v16; v15 += v8*-v13
+	B0.y = Nf.z * T.x - T.z * Nf.x; // v14 = v13*v10; v14 += v16*-v12
+	B0.z = Nf.x * T.y - T.x * Nf.y; // v17 = v12*v8;  v17 += v10*-v19
 	uint grupos = (pc.nverts + 31u) >> 5u;
 	uint bit    = 1u << (i & 31u);
 	for (uint m = 0u; m < pc.nmorph; ++m) {
@@ -283,23 +290,37 @@ void main() {
 		if ((d.y & bit) == 0u) continue;
 		uint  tam  = d.x > 0x7fffffffu ? 12u : 8u;
 		uint  rng  = uint(bitCount(d.y & (bit - 1u)));
-		float wt   = float(s21 & 0xffffu) * uintBitsToFloat(0x38800080u) - 2.0;
+		precise float wt = float(s21 & 0xffffu) * uintBitsToFloat(0x38800080u) - 2.0; // pc 0x1b8 V_MAD
 		uint  a    = (d.x << 2u) + rng * tam;
 		uint  e0   = raw9(a), e1 = raw9(a + 4u);
-		float e    = exp2(float(e0 >> 27u) - 15.0);
-		float sc   = uintBitsToFloat(0x3b808081u) * e;
+		precise float e  = exp2(float(e0 >> 27u) - 15.0);
+		precise float sc = uintBitsToFloat(0x3b808081u) * e;
 		float K    = uintBitsToFloat(0x3b804020u);
-		N.y += (float((e1 >> 10u) & 0x3ffu) * K - 2.0) * wt;
-		N.x += (float(e1 & 0x3ffu) * K - 2.0) * wt;
-		N.z += (float((e1 >> 20u) & 0x3ffu) * K - 2.0) * wt;
-		P3.x += (float(e0 & 0x1ffu) * sc - e) * wt;
-		P3.y += (float((e0 >> 9u) & 0x1ffu) * sc - e) * wt;
-		P3.z += (float((e0 >> 18u) & 0x1ffu) * sc - e) * wt;
+		precise float dx = float(e1 & 0x3ffu) * K - 2.0;          // v10 (bits 0)  -> v12 = N.x
+		precise float dy = float((e1 >> 10u) & 0x3ffu) * K - 2.0; // v11 (bits 10) -> v19 = N.y
+		precise float dz = float((e1 >> 20u) & 0x3ffu) * K - 2.0; // v8  (bits 20) -> v13 = N.z
+		Nf.y = Nf.y + dy * wt;
+		Nf.x = Nf.x + dx * wt;
+		Nf.z = Nf.z + dz * wt;
+		precise float px = float(e0 & 0x1ffu) * sc - e;
+		precise float py = float((e0 >> 9u) & 0x1ffu) * sc - e;
+		precise float pz = float((e0 >> 18u) & 0x1ffu) * sc - e;
+		P3.x = P3.x + px * wt;
+		P3.y = P3.y + py * wt;
+		P3.z = P3.z + pz * wt;
 	}
-	// pc 0x2a0-0x354: n = normalize(N), t = normalize(B0 x n)
-	N = N * inversesqrt(dot(N, N));
-	T = cross(B0, N);
-	T = T * inversesqrt(dot(T, T));
+	// pc 0x2a0-0x354: L = (Nx*Nx + Ny*Ny) + Nz*Nz; n = N*rsq; t = B0 x n con L = (tx*tx + ty*ty) + tz*tz.
+	precise float ln = (Nf.x * Nf.x + Nf.y * Nf.y) + Nf.z * Nf.z;
+	precise float rn = inversesqrt(ln);
+	precise vec3 nn = vec3(rn * Nf.x, rn * Nf.y, rn * Nf.z);
+	precise vec3 tt;
+	tt.x = B0.y * nn.z - nn.y * B0.z; // v12 = v14*v40; v12 += v38*-v17
+	tt.y = B0.z * nn.x - nn.z * B0.x; // v18 = v17*v37; v18 += v40*-v15
+	tt.z = B0.x * nn.y - nn.x * B0.y; // v13 = v15*v38; v13 += v37*-v14
+	precise float lt = (tt.x * tt.x + tt.y * tt.y) + tt.z * tt.z; // v15 = x*x; += y*y; += z*z
+	precise float rt = inversesqrt(lt);
+	N = nn;
+	T = vec3(rt * tt.x, rt * tt.y, rt * tt.z);
 #endif
 	// Huesos (7 V# pc 0x90-0x128 / 10 V# pc 0x358-0x3f0): indice = registro crudo, 4 influencias, filas +0/+16/+32.
 	uvec4 h  = fetch_0(i);
