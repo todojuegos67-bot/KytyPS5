@@ -167,7 +167,10 @@ enum ImgWhy : uint32_t { ImNoMuestreada, ImSinEstado, ImSinEntrada, ImEpoca, ImI
 inline std::atomic<uint64_t> g_img[ImN] {};
 // (12-08e3) T# / S# de la tabla propia de la escena (la publica APRENDER): encontrados, encontrados pero la imagen ya no
 // vale; S# encontrados. Trozos de aprender: traducidos, sin presupuesto este fotograma.
-enum EscTex : uint32_t { EtTexHit, EtTexMal, EtSmpHit, EtTexPub, EtSmpPub, EtTrozoHecho, EtTrozoSinPresupuesto, EtTexIdentidad, EtN };
+enum EscTex : uint32_t { EtTexHit, EtTexMal, EtSmpHit, EtTexPub, EtSmpPub, EtTrozoHecho, EtTrozoSinPresupuesto, EtTexIdentidad,
+                         // (12-09c) ANTES "bufer" por que: ObtainBuffer nulo, otro VkBuffer (grabado de la malla / ahora de la cache
+                         // o al reves), mismo VkBuffer y otro desplazamiento, epoca de la cache movida al validar; ns perdidos en ANTES fallidos
+                         EtBufNulo, EtBufOtroVkMalla, EtBufOtroVkCache, EtBufOtroOff, EtBufEpoca, EtNsAntesFallo, EtN };
 inline std::atomic<uint64_t> g_et[EtN] {};
 // (12-08e3) "descriptores": desplazamiento de memoria fuera del shader data, sampler sin resolver, SRT aplanado vacio,
 // shader data vacio, Build (pool / disposicion). "buferes": desplazamiento >= 256 tras alinear, lectura de la CPU fallida

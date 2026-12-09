@@ -681,6 +681,7 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p, in
 	const auto     fallo = [&](RnEscena::Cuenta c) {
 		RnEscena::Suma(c);
 		RnEscena::Suma(RnEscena::CNsAntes, RnEnvio::AhoraNs() - t0);
+		RnEscena::g_et[RnEscena::EtNsAntesFallo].fetch_add(RnEnvio::AhoraNs() - t0, std::memory_order_relaxed);
 		return aprender();
 	};
 	if (buffer.IsInvalid() || Spec::Current() != nullptr || FrameCapture::Active() ||
@@ -715,6 +716,15 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p, in
 		if (!ok) {
 			const auto got = buffers.ObtainBuffer(b.addr, b.size, false, b.texel);
 			if (got.first == nullptr || got.first->Handle() != b.h || got.second != b.off) {
+				// (12-09c) desglose: la malla (LeerListo en el grabador) y la cache (FindGpuReadBufferMt) dan otro VkBuffer
+				uint64_t lo_m = 0;
+				void*    gm   = (got.first != nullptr && got.first->Handle() != b.h) ? MallaNativa::LeerListo(b.addr, b.size, &lo_m) : nullptr;
+				if (gm != nullptr) MallaNativa::Soltar(gm);
+				RnEscena::g_et[got.first == nullptr                  ? RnEscena::EtBufNulo
+				               : got.first->Handle() == b.h          ? RnEscena::EtBufOtroOff
+				               : gm == static_cast<void*>(got.first) ? RnEscena::EtBufOtroVkMalla
+				                                                     : RnEscena::EtBufOtroVkCache]
+				    .fetch_add(1, std::memory_order_relaxed);
 				m.epoca = ~0ull;
 				return fallo(RnEscena::CABufer);
 			}
@@ -722,7 +732,10 @@ bool RenderExecutor::RnEscenaInicio(CommandBuffer& buffer, RnEscena::Pase* p, in
 		}
 		m.fot = fot;
 	}
-	if (buffers.UnregisterEpoch() != epoca) return fallo(RnEscena::CABufer); // (ObtainBuffer junto buferes: otros VkBuffer)
+	if (buffers.UnregisterEpoch() != epoca) {
+		RnEscena::g_et[RnEscena::EtBufEpoca].fetch_add(1, std::memory_order_relaxed);
+		return fallo(RnEscena::CABufer); // (ObtainBuffer junto buferes: otros VkBuffer)
+	} // (ObtainBuffer junto buferes: otros VkBuffer)
 	// (12-08d) argumentos indirectos que una imagen escribio en la GPU: el emulador los lee de la imagen (SyncGpuCleanBacking
 	// en DrawIndirect; TryGpuIndirectDraw los rechaza por eso), el VkBuffer no los tiene: el tramo se traduce.
 	for (const uint64_t a: d->args)

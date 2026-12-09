@@ -661,6 +661,11 @@ void Informe(uint32_t recetas, uint32_t estructuras) {
 			            u(de[EtTexHit]), u(de[EtTexMal]), u(de[EtSmpHit]), u(de[EtTexPub]), u(de[EtSmpPub]), u(de[EtTrozoHecho]),
 			            u(de[EtTrozoSinPresupuesto]), u(dw[DwMemOff]), u(dw[DwSampler]), u(dw[DwFlat]), u(dw[DwSd]), u(dw[DwBuild]),
 			            u(dw[DwBufAlin]), u(dw[DwBufLee]), u(dw[DwBufSinReg]), u(dw[DwBufGrande]), u(dw[DwBufDup]), u(dw[DwBufNoCubre]));
+			const double fot2 = d[CFot] != 0 ? static_cast<double>(d[CFot]) : 1.0;
+			std::printf("[escena-nativa] 12-09c ANTES bufer: ObtainBuffer nulo %llu, otro VkBuffer (hoy la malla) %llu, otro VkBuffer "
+			            "(hoy la cache) %llu, otro desplazamiento %llu, epoca movida %llu | ANTES en tramos fallidos %.3f ms/f de %.3f\n",
+			            u(de[EtBufNulo]), u(de[EtBufOtroVkMalla]), u(de[EtBufOtroVkCache]), u(de[EtBufOtroOff]), u(de[EtBufEpoca]),
+			            static_cast<double>(de[EtNsAntesFallo]) / fot2 / 1e6, static_cast<double>(d[CNsAntes]) / fot2 / 1e6);
 		}
 		std::printf("[escena-nativa] CLAVE inestable (estructura conocida, clave sin receta, contra la ultima clave de esa "
 		            "estructura): casos %llu | V# palabra 0 %llu, 1 %llu, 2 %llu, 3 %llu | T# 0 %llu, 1 %llu, 2 %llu, 3 %llu, 4 %llu, "
