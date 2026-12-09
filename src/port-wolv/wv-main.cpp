@@ -170,6 +170,11 @@ void WvStartConsoleAndLog(const std::filesystem::path& log_path) {
 	if (CreatePipe(&read_end, &write_end, &sa, 1 << 20) == 0) return;
 	SetStdHandle(STD_OUTPUT_HANDLE, write_end);
 	SetStdHandle(STD_ERROR_HANDLE, write_end);
+	// A GUI exe starts with stdout/stderr not attached to any file (fd -2): give them a real one first, or the
+	// redirection below fails and the first printf of the emulator crashes inside the C runtime.
+	FILE* dummy = nullptr;
+	freopen_s(&dummy, "NUL", "w", stdout);
+	freopen_s(&dummy, "NUL", "w", stderr);
 	const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(write_end), _O_TEXT);
 	if (fd >= 0) {
 		_dup2(fd, _fileno(stdout));
