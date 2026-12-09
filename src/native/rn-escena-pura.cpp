@@ -577,7 +577,7 @@ bool LeerPase(const int64_t* rc, Pase& p, MotivoN& m) {
 }
 
 // ---- Vulkan propio: layout comun (descriptores empujados) y un pipeline por par, creados en un hilo propio ----
-//  0 UBO del VS, 1 UBO del PS, 2..7 flujos del VS (SSBO), 10..25 texturas del PS (imagen + muestreador).
+//  0 UBO del VS, 1 UBO del PS, 2..7 flujos del VS (SSBO), 10..25 texturas del PS (imagen + muestreador), 26..31 flujos del PS.
 struct Vk {
 	std::mutex            mx;
 	bool                  hecho = false, ok = false;
@@ -625,6 +625,7 @@ bool IniciarVk() {
 	for (uint32_t k = 0; k < kMaxFlujos; ++k) b.push_back({2 + k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr});
 	for (uint32_t k = 0; k < kMaxTex; ++k)
 		b.push_back({10 + k, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
+	for (uint32_t k = 0; k < kMaxFlujos; ++k) b.push_back({26 + k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
 	VkDescriptorSetLayoutCreateInfo si {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
 	si.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
 	si.bindingCount = static_cast<uint32_t>(b.size());
@@ -786,8 +787,8 @@ struct Dib {
 	float        cte = 0, pend = 0;
 	uint32_t     uv[kMaxUbo], up[kMaxUbo]; // (sin ceros por entrada: Describir escribe las nuv/nup primeras)
 	uint16_t     nuv = 0, nup = 0;
-	Flujo        fl[kMaxFlujos] {};
-	uint8_t      nfl = 0, ntx = 0;
+	Flujo        fl[kMaxFlujos] {}, flp[kMaxFlujos] {}; // (flujos del VS / del PS)
+	uint8_t      nfl = 0, nflp = 0, ntx = 0;
 	Tex          tx[kMaxTex];
 	uint16_t     txi[kMaxTex]; // (su entrada en RnSombras::g_tex: el hilo de render la vuelve a resolver antes de ejecutar)
 };
@@ -883,7 +884,7 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 			if (nrec > 0 && !LeeG(&ubo[v.ubo], base, v.bytes)) return m = NVsharp, false; // (fila 0; fuera del V#: a 0)
 			continue;
 		}
-		if (!vs || v.flujo >= kMaxFlujos || (base & 3u) != 0) return m = NVsharp, false;
+		if (v.flujo >= kMaxFlujos || (base & 3u) != 0) return m = NVsharp, false;
 		uint32_t ext = std::max<uint32_t>(stride, v.bytes);
 		if (v.fmt != 0) {
 			const uint32_t f = (w[3] >> 12u) & 0x7fu, fb = FmtBytes(f);
@@ -904,8 +905,9 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		}
 		fj.b.push_back(vv.buffer);
 		const VkDeviceSize al = vv.offset & ~VkDeviceSize {255};
-		d.fl[v.flujo] = {reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vv.buffer)), al, (vv.offset - al) + bytes};
-		d.nfl = std::max<uint8_t>(d.nfl, static_cast<uint8_t>(v.flujo + 1u));
+		(vs ? d.fl : d.flp)[v.flujo] = {reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vv.buffer)), al, (vv.offset - al) + bytes};
+		uint8_t& nf = vs ? d.nfl : d.nflp;
+		nf          = std::max<uint8_t>(nf, static_cast<uint8_t>(v.flujo + 1u));
 		ubo[v.ubo + 0] = static_cast<uint32_t>(vv.offset - al);
 		ubo[v.ubo + 1] = stride;
 		ubo[v.ubo + 2] = nrec;
@@ -1308,9 +1310,9 @@ RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Ver
 	VkPipeline pipe = VK_NULL_HANDLE;
 	uint64_t   ras  = ~0ull;
 	// lo ultimo empujado por enlace (los descriptores empujados se conservan entre draws: solo se empuja lo que cambia)
-	VkDescriptorBufferInfo bi[2 + kMaxFlujos] {};
+	VkDescriptorBufferInfo bi[2 + kMaxFlujos] {}, bp[kMaxFlujos] {};
 	VkDescriptorImageInfo  ii[kMaxTex] {};
-	VkDescriptorBufferInfo prev_b[2 + kMaxFlujos] {};
+	VkDescriptorBufferInfo prev_b[2 + kMaxFlujos] {}, prev_p[kMaxFlujos] {};
 	VkDescriptorImageInfo  prev_i[kMaxTex] {};
 	bool                   hay_prev = false;
 	for (size_t q = 0; q < n; ++q) {
@@ -1345,7 +1347,8 @@ RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Ver
 		bi[1] = {su.bufer, su.offset + ov, std::max<VkDeviceSize>(16, 4u * d.nup)};
 		for (uint32_t k = 0; k < d.nfl; ++k) bi[2 + k] = {d.fl[k].b, d.fl[k].o, d.fl[k].n};
 		for (uint32_t k = 0; k < d.ntx; ++k) ii[k] = {d.tx[k].mu, d.tx[k].vista, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-		VkWriteDescriptorSet w[2 + kMaxFlujos + kMaxTex] {};
+		for (uint32_t k = 0; k < d.nflp; ++k) bp[k] = {d.flp[k].b, d.flp[k].o, d.flp[k].n};
+		VkWriteDescriptorSet w[2 + kMaxFlujos + kMaxTex + kMaxFlujos] {};
 		uint32_t             nw = 0;
 		for (uint32_t k = 0; k < 2u + d.nfl; ++k) {
 			if (hay_prev && k >= 2 && prev_b[k].buffer == bi[k].buffer && prev_b[k].offset == bi[k].offset && prev_b[k].range == bi[k].range) continue;
@@ -1355,6 +1358,16 @@ RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Ver
 			w[nw].descriptorType  = k < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 			w[nw].pBufferInfo     = &bi[k];
 			prev_b[k]             = bi[k];
+			++nw;
+		}
+		for (uint32_t k = 0; k < d.nflp; ++k) {
+			if (hay_prev && prev_p[k].buffer == bp[k].buffer && prev_p[k].offset == bp[k].offset && prev_p[k].range == bp[k].range) continue;
+			w[nw]                 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+			w[nw].dstBinding      = 26 + k;
+			w[nw].descriptorCount = 1;
+			w[nw].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			w[nw].pBufferInfo     = &bp[k];
+			prev_p[k]             = bp[k];
 			++nw;
 		}
 		for (uint32_t k = 0; k < d.ntx; ++k) {

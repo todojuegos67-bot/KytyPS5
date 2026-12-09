@@ -1,5 +1,5 @@
 #version 450
-// GENERADO por tools/rn/escena/gen.py (NO EDITAR A MANO) desde el codigo volcado por KYTY_ESCENA_PURA=1 (log 20261209-113849-693.out.log),
+// GENERADO por tools/rn/escena/gen.py (NO EDITAR A MANO) desde el codigo volcado por KYTY_ESCENA_PURA=1 (log 20261209-113849-693.out.log,20261209-202452-679.out.log,20261209-204827-290.out.log,20261209-111926-104.out.log,20261209-130829-348.out.log,20261209-132025-404.out.log,20261209-124112-177.out.log),
 // desensamblado con llvm-mc --mcpu=gfx1013 y traducido operacion por operacion (tools/rn/escena/tre.py).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_spirv_intrinsics : require
@@ -7,7 +7,7 @@
 #extension GL_EXT_fragment_shader_barycentric : require
 // (como el emulador, spirvEmitterModule.cpp: SignedZeroInfNanPreserve 32)
 spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
-// PS 0fa76dcdd446b76d (865 dwords). Recursos: 1 UBO por draw (60 dwords), 10.. texturas (T#/S# del juego -> VkImageView + VkSampler).
+// PS 0fa76dcdd446b76d (865 dwords). Recursos: 1 UBO por draw (60 dwords), 26.. flujos (SSBO), 10.. texturas (T#/S# del juego -> VkImageView + VkSampler).
 // Entradas: param0..2 del VS por vertice (pervertexEXT), enlace attr -> param {"0": 0, "1": 1, "2": 1, "3": 2}. Salidas: MRT0..3 R32_UINT, MRT4 RG16F,
 // MRT5 RGBA16F (exp compr: medias f16 empaquetadas; registros CB_COLORn_INFO del log).
 layout(location = 0) in vec4 s_p0;
@@ -31,9 +31,10 @@ layout(location = 2) out uint o2;
 layout(location = 3) out uint o3;
 layout(location = 4) out vec2 o4;
 layout(location = 5) out vec4 o5;
+
 uint ubo(int i) { return dr.u[i >> 2][i & 3]; }
 uint g_ms = 0u;
-uint meshw(uint i) { return 0u; }
+uint meshw(uint i) {  return 0u; }
 uvec4 mrt0, mrt1, mrt2, mrt3, mrt4, mrt5;
 vec4  pos;
 uvec4 par[4];

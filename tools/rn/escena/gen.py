@@ -14,10 +14,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tre import TrE
 
 REPO = sys.argv[1]
-LOG = sys.argv[2]
+LOGS = sys.argv[2].split(',')  # (uno o varios logs separados por comas: codigo y semanticas unidos, draws sumados)
+LOG = ','.join(os.path.basename(x) for x in LOGS)
 WORK = sys.argv[3] if len(sys.argv) > 3 else '/tmp/escena-se'
 ENLACE = {0: 0, 1: 1, 2: 1, 3: 2}
-MAX_PARES = 24
+MAX_PARES = 48
 os.makedirs(WORK, exist_ok=True)
 SH = os.path.join(REPO, 'src/graphics/host_gpu/shaders')
 
@@ -25,16 +26,23 @@ SH = os.path.join(REPO, 'src/graphics/host_gpu/shaders')
 cod = {}
 sem = {}  # (stage, h) -> (entradas, salidas): semanticas del sce::Agc::Shader (rn-escena-pura.cpp Semanticas)
 pares = []
-for line in open(LOG, errors='replace'):
-    m = re.search(r'\[escena-pura\] (VS|PS) semanticas ([0-9a-f]{16}) entradas \d+:([0-9a-f ]*)\| salidas \d+:([0-9a-f ]*)', line)
-    if m:
-        sem[(m.group(1).lower(), m.group(2))] = ([int(x, 16) for x in m.group(3).split()], [int(x, 16) for x in m.group(4).split()])
-    m = re.search(r'\[escena-pura\] (VS|PS) codigo ([0-9a-f]{16}) \((\d+) dwords\): (.*)', line)
-    if m:
-        cod[(m.group(1).lower(), m.group(2))] = [int(x, 16) for x in m.group(4).split()]
-    m = re.search(r'\[escena-pura\] pares VS/PS de los CANDIDATOS.*?:\s+(.*) \| fuera', line)
-    if m:
-        pares = [(a, b, int(bits, 16), int(n)) for a, b, bits, n in re.findall(r'([0-9a-f]{16})/([0-9a-f]{16})\(b([0-9a-f]+)\)=(\d+)', m.group(1))]
+_suma = {}
+for _log in LOGS:
+    _ult = []
+    for line in open(_log, errors='replace'):
+        m = re.search(r'\[escena-pura\] (VS|PS) semanticas ([0-9a-f]{16}) entradas \d+:([0-9a-f ]*)\| salidas \d+:([0-9a-f ]*)', line)
+        if m:
+            sem[(m.group(1).lower(), m.group(2))] = ([int(x, 16) for x in m.group(3).split()], [int(x, 16) for x in m.group(4).split()])
+        m = re.search(r'\[escena-pura\] (VS|PS) codigo ([0-9a-f]{16}) \((\d+) dwords\): ([0-9a-f ]*)$', line.rstrip('\r\n'))
+        if m:
+            cod[(m.group(1).lower(), m.group(2))] = [int(x, 16) for x in m.group(4).split()]
+        m = re.search(r'\[escena-pura\] pares VS/PS de los CANDIDATOS.*?:\s+(.*) \| fuera', line)
+        if m:
+            _ult = [(a, b, int(bits, 16), int(n)) for a, b, bits, n in re.findall(r'([0-9a-f]{16})/([0-9a-f]{16})\(b([0-9a-f]+)\)=(\d+)', m.group(1))]
+    for a, b, bits, n in _ult:  # (la ultima linea de cada log es la acumulada de su partida)
+        k = (a, b, bits)
+        _suma[k] = _suma.get(k, 0) + n
+pares = sorted([(a, b, bits, n) for (a, b, bits), n in _suma.items()], key=lambda x: -x[3])
 assert pares, 'sin pares en el log'
 
 
@@ -118,9 +126,8 @@ for vs, ps, bits, n in pares:
             if pp not in vexp or not vexp[pp][c]: bad = 'attr%d.%d no exportado por el VS' % (a, c)
     # PS con lectura de fila: el VS tiene que exportar el indice de fila en param1.x
     if any(v['kind'] == 'row' for v in tp.vs) and not ra: bad = 'fila sin indice del VS'
-    if any(v['kind'] == 'stream' for v in tp.vs): bad = 'PS con flujo'
     if set(tp.mrts) - set(range(6)): bad = 'MRT fuera de 0..5'
-    if len(tp.tex) > 16 or len(tv.streams) > 6 or tv.tex: bad = bad or 'recursos'
+    if len(tp.tex) > 16 or len(tv.streams) > 6 or len(tp.streams) > 6 or tv.tex: bad = bad or 'recursos'
     if not tp.entradas_v() <= {0, 1, 2, 3, 4}: bad = bad or 'entradas del PS %r' % sorted(tp.entradas_v())
     # entradas del PS: solo baricentricas (v0/v1) y FragCoord x/y (v2/v3)
     usados_ps = {a: ENL[a] for a in tp.attr_use if a in ENL}
@@ -154,7 +161,7 @@ for vs, ps, bits, n, V, P, ra in admit:
         outs = '\n'.join('layout(location = %d) out vec4 o_p%d;' % (p, p) for p in sorted(tv.params))
         ss = '\n'.join('layout(std430, set = 0, binding = %d) readonly buffer M%d { uint w[]; } m%d;' % (2 + k, k, k) for k in range(len(tv.streams)))
         mw = ' '.join('if (g_ms == %du) return m%d.w[i];' % (k, k) for k in range(len(tv.streams)))
-        src = cabecera % (os.path.basename(LOG), '') + '''// VS %s (%d dwords). Recursos (rn-escena-pura.cpp): 0 UBO por draw (%d dwords: datos escalares, fila de la instancia,
+        src = cabecera % (LOG, '') + '''// VS %s (%d dwords). Recursos (rn-escena-pura.cpp): 0 UBO por draw (%d dwords: datos escalares, fila de la instancia,
 // registros de los flujos, s10), 2.. flujos de vertices (VkBuffer de MallasPuras, palabras). Sin atributos de vertice: v5 =
 // gl_VertexIndex (indice del IB), v8 = 0 (una instancia), s10 = 0.
 %s
@@ -243,7 +250,10 @@ uint iattr(int a, int c) {
                 conv.append('\to5 = vec4(unpackHalf2x16(mrt5.x), unpackHalf2x16(mrt5.y));')
             else:
                 raise Exception('MRT %d con formato inesperado en %s' % (t, ps))
-        src = cabecera % (os.path.basename(LOG), '#extension GL_EXT_fragment_shader_barycentric : require') + '''// PS %s (%d dwords). Recursos: 1 UBO por draw (%d dwords), 10.. texturas (T#/S# del juego -> VkImageView + VkSampler).
+        # flujos del PS (SSBO 26.., VkBuffer de MallasPuras como los del VS; p. ej. 43169f2c: tabla indexada por un atributo plano)
+        pss = '\n'.join('layout(std430, set = 0, binding = %d) readonly buffer P%d { uint w[]; } m%d;' % (26 + k, k, k) for k in range(len(tp.streams)))
+        pmw = ' '.join('if (g_ms == %du) return m%d.w[i];' % (k, k) for k in range(len(tp.streams)))
+        src = cabecera % (LOG, '#extension GL_EXT_fragment_shader_barycentric : require') + '''// PS %s (%d dwords). Recursos: 1 UBO por draw (%d dwords), 26.. flujos (SSBO), 10.. texturas (T#/S# del juego -> VkImageView + VkSampler).
 // Entradas: param0..2 del VS por vertice (pervertexEXT), enlace attr -> param %s. Salidas: MRT0..3 R32_UINT, MRT4 RG16F,
 // MRT5 RGBA16F (exp compr: medias f16 empaquetadas; registros CB_COLORn_INFO del log).
 %s
@@ -252,9 +262,10 @@ layout(std140, set = 0, binding = 1) uniform Dp {
 } dr;
 %s
 %s
+%s
 uint ubo(int i) { return dr.u[i >> 2][i & 3]; }
 uint g_ms = 0u;
-uint meshw(uint i) { return 0u; }
+uint meshw(uint i) { %s return 0u; }
 uvec4 mrt0, mrt1, mrt2, mrt3, mrt4, mrt5;
 vec4  pos;
 uvec4 par[4];
@@ -266,7 +277,7 @@ void main() {
 	esc_main();
 %s
 }
-''' % (ps, P['dw'], tp.ubo_dw, json.dumps(dict(sorted(EP.items()))), ins, tp.ubo_dw // 4, tex, '\n'.join(outs), fmov, ps[:8], '\n'.join(conv))
+''' % (ps, P['dw'], tp.ubo_dw, json.dumps(dict(sorted(EP.items()))), ins, tp.ubo_dw // 4, tex, '\n'.join(outs), pss, pmw, fmov, ps[:8], '\n'.join(conv))
         open(os.path.join(SH, 'gpu_escena_ps_%s.frag' % ps[:8]), 'w').write(src)
 
 # ---- tabla C++
@@ -287,7 +298,7 @@ def tab(T, nm):
     L.append('inline constexpr Tsh kT_%s[] = {%s};' % (nm, ', '.join('{%d, 0x%x, %d, 0x%x, %d}' % tuple(t) for t in T['tex']) or '{0, 0, 0, 0, 0}'))
     return L, len(T['ptrs']), len(T['data']), len(T['vs']), len(T['tex']), sidx
 
-L = ['#pragma once', '// GENERADO por tools/rn/escena/gen.py (NO EDITAR A MANO) desde el log %s.' % os.path.basename(LOG),
+L = ['#pragma once', '// GENERADO por tools/rn/escena/gen.py (NO EDITAR A MANO) desde el log %s.' % LOG,
      '// Por programa: punteros (0 = la tabla de usuario del draw), datos al UBO, V# (fila / flujo), T#/S#. Ver rn-escena-pura.cpp.',
      '#include <cstdint>', '#if __has_include("gpu_blit_shaders/gpu_escena_vs_%s_spv.h")' % admit[0][0][:8]]
 inc = []
