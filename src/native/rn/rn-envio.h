@@ -536,7 +536,18 @@ struct Lista {
 	uint32_t              siguiente  = 0;     // (el que envia) primer paso sin ejecutar: Enviar se reanuda aqui
 	bool                  fusionada  = false;
 	uint64_t              t_envio_ns = 0;
+	uint32_t              garantia   = 0; // (12-09m) draws que el juego ya NO emite: si la lista no se ejecuta, se pierden
 };
+// (12-09m) DRAWS PERDIDOS: listas con garantia (el juego dejo de emitir esos draws) que no se ejecutaron entera (descartada
+// tras el ancla, tramo rechazado/viejo, recurso que no se pudo transitar). Tiene que ser 0; quien pone la garantia lo
+// lee y, si sube, devuelve todo al juego.
+inline std::atomic<uint64_t> g_draws_perdidos {0}, g_listas_perdidas {0};
+inline void Perdida(Lista* l) {
+	if (l == nullptr || l->garantia == 0) return;
+	g_draws_perdidos.fetch_add(l->garantia, std::memory_order_relaxed);
+	g_listas_perdidas.fetch_add(1, std::memory_order_relaxed);
+	l->garantia = 0;
+}
 
 class Cache {
 public:
@@ -697,6 +708,7 @@ inline std::vector<Lista*> g_libres;
 	l->recursos.clear();
 	l->altas.clear();
 	l->rec_pend   = 0;
+	l->garantia   = 0;
 	l->siguiente  = 0;
 	l->fusionada  = false;
 	l->t_envio_ns = 0;
@@ -848,6 +860,7 @@ inline void AlReciclar(Lista* l, void (*fn)(void*), void* p) {
 // ejecutan nunca; el pool se recicla igual.
 inline void Descartar(Lista* l) {
 	if (l == nullptr) return;
+	Perdida(l);
 	CerrarTramo(l);
 	l->estado.store(2, std::memory_order_relaxed);
 	Liberar(l);
@@ -1073,8 +1086,12 @@ inline bool Enviar(Lista* l) {
 		const Paso& p = l->pasos[l->siguiente];
 		switch (p.tipo) {
 			case TipoPaso::Comandos:
-				if (Barreras(l, p)) Ejecutar(p.cb);
-				else g_tramos_sin_transito.fetch_add(1, std::memory_order_relaxed);
+				if (Barreras(l, p)) {
+					Ejecutar(p.cb);
+				} else {
+					g_tramos_sin_transito.fetch_add(1, std::memory_order_relaxed);
+					Perdida(l); // (12-09m: un tramo sin ejecutar de una lista con garantia)
+				}
 				break;
 			case TipoPaso::Etiqueta:
 				Suma(CEtiquetas);
@@ -1131,6 +1148,7 @@ inline bool Enviar(Lista* l) {
 	const uint64_t m = MarcaEjecutado();
 	uint64_t prev = f.marca_gpu.load(std::memory_order_relaxed);
 	while (m > prev && !f.marca_gpu.compare_exchange_weak(prev, m, std::memory_order_acq_rel)) {}
+	l->garantia = 0;
 	l->estado.store(2, std::memory_order_relaxed);
 	Liberar(l);
 	Suma(CListas);
@@ -1166,6 +1184,7 @@ inline std::atomic<uint32_t> g_tramos_n {0};
 inline bool AsociarTramo(Lista* l, const uint32_t* inicio, uint32_t dw, bool ancla = false) {
 	if (l == nullptr) return false;
 	if (inicio == nullptr || !Hibrido()) {
+		l->garantia = 0; // (el llamador devuelve sus draws al juego: no se pierden)
 		Descartar(l);
 		return false;
 	}
@@ -1185,6 +1204,7 @@ inline bool AsociarTramo(Lista* l, const uint32_t* inicio, uint32_t dw, bool anc
 		return true;
 	}
 	Suma(CTramosRech);
+	l->garantia = 0; // (idem)
 	Descartar(l);
 	return false;
 }

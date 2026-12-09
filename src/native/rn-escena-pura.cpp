@@ -323,8 +323,8 @@ void Clasificar(Cuenta& k, uint64_t e, int32_t pase) {
 //    0xa84ee0 (SOLO si cambia respecto a la entrada anterior de ESTA llamada: partir la lista en tramos no pierde nada, cada
 //    llamada vuelve a poner el primero); 0xabc4b0(item[2], rc, e+0x14, e+0x18, item[5]); tabla de usuario EMPAQUETADA
 //    (0x7f9cf0(popcount(mat+0x3f4) * 8)): por cada bit b de mat+0x3f4, en orden, rc[0x16 + b] -> 0x9819d0 (los dos dwords de
-//    usuario = el puntero a la tabla, a todas las etapas); draw 0xaba900 -> 0xac3580 -> 0x914360(ctx, 4, item[4]+0x38 cuenta,
-//    item[4]+0x3c inicio) (DrawIndexOffset).
+//    usuario = el puntero a la tabla, a todas las etapas); draw 0xaba900 -> 0xac3580 -> 0x914360(ctx, 4, item[4]+0x38 inicio,
+//    item[4]+0x3c cuenta; 12-09m: antes al reves) (DrawIndexOffset).
 //  0xa84de0 (material): 0x914200 programas (mat+0x78+pase*0x38: [0] VS, [4] PS); CB: mat+0x3e4 == 7 -> bloque global
 //    (*(0x2f0a5f8)+0x28/+0x40), mat+0x3d8 == 7 -> 0x9116d0(*(0x2f0a5f8)+0xfc), si no 0x9113a0(ctx, mat+0x4b8): el valor alto
 //    de *(u64)(mat+0x4b8) a los 8 registros de DAT_027832d0+k (CB_BLENDk_CONTROL) y *(u32)(mat+0x4c0) al de DAT_02783000;
@@ -1003,7 +1003,7 @@ bool Anotar(const int64_t* rc, int32_t pase, const Pase& ps, uint64_t e, Dib& d,
 	}
 	// indices [Ghidra 0xaba900 -> 0x914360; 0xaa1e20: 32 bits si (dword +4 & 0x3fff0000) == 0x40000]
 	uint32_t iv1 = 0;
-	if (!Lee(iv1, cmesh + 8 + 4) || !Lee(d.cuenta, drw + 0x38) || !Lee(d.inicio, drw + 0x3c)) return m = NIndices, false;
+	if (!Lee(iv1, cmesh + 8 + 4) || !Lee(d.inicio, drw + 0x38) || !Lee(d.cuenta, drw + 0x3c)) return m = NIndices, false;
 	d.isz = (iv1 & 0x3fff0000u) == 0x40000u ? 4u : 2u;
 	if (d.cuenta != 0) {
 		uint64_t                 ibytes = 0;

@@ -32,7 +32,7 @@
 //  0x9f80a0: anim = sub+0x38; si anim y max(anim+0x1c, +0x20) != 0 -> vertices por fotograma (sub+0x30 + k*0x60); si no,
 //            CMesh+0x238 (CMesh = *(*(sub+0x20)+0x70)); rc[0x16] = *(eso+0x58) (tabla: V# de posicion en +0x10).
 //  0xaba900: (flags & 8) && !(ctx+8 & 4) -> teselado 0xa2a150; si no 0xac3580(item[4]) -> 0x914360(ctx, 4, cuenta
-//            item[4]+0x38, inicio item[4]+0x3c) (DrawIndexOffset).
+//            item[4]+0x3c, inicio item[4]+0x38) (DrawIndexOffset(cb, offset, count); 12-09m: antes al reves).
 //  0xa84de0: programa = mat+0x78+rc[0x27]*0x38: [0] VS (sce::Agc::Shader: "1234", v0x18, codigo en +0x10), [4] PS
 //            (0x914200 -> 0x1d108a0); rasterizado 0x911900(ctx, ctx+0x1d8 / +0x1e8 / +0x1f8 segun mat+0x3e0 0 / 1 / 2).
 //  0xa13e60: esos tres bloques los hace 0x902350(sesgo rc[0x14], .., k = 0 / 1 / 2): {registro, modo} (bits 0/1 cull
@@ -123,6 +123,20 @@ Original      g_original       = nullptr;
 OriginalLista g_original_lista = nullptr;
 int           g_modo           = 0;
 bool          g_doble          = false;
+// (12-09m) RESPALDO: algun draw que el juego no emitio no llego a dibujarse en nativo (RnEnvio::g_draws_perdidos). Desde ese
+// momento todas las cascadas las dibuja el juego entero (lectura), para que ninguna sombra vuelva a faltar.
+std::atomic<bool> g_respaldo {false};
+inline bool Respaldo() {
+	if (g_respaldo.load(std::memory_order_relaxed)) return true;
+	if (RnEnvio::g_draws_perdidos.load(std::memory_order_relaxed) == 0) return false;
+	if (!g_respaldo.exchange(true)) {
+		std::printf("[sombras-puras] (12-09m) DRAWS PERDIDOS %llu (listas %llu): RESPALDO AUTOMATICO, todas las sombras las dibuja el juego\n",
+		            static_cast<unsigned long long>(RnEnvio::g_draws_perdidos.load()),
+		            static_cast<unsigned long long>(RnEnvio::g_listas_perdidas.load()));
+		std::fflush(stdout);
+	}
+	return true;
+}
 
 template <class T>
 bool Lee(T& out, uint64_t addr) {
@@ -1402,7 +1416,13 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	const Clase cv = ClaseDe(vs, false, &vh, &vdw, &vcode);
 	int         v2 = -1; // (12-09k) VS2: programa traducido (rn-vs2-tablas.h) con su pipeline propio, sin texturas en el VS
 	if (cv != CMatriz && cv != CCuat) {
-		v2 = RnVs2::On() ? RnVs2::ProgDe(vh, vdw) : -1;
+		// (12-09m) Los gpu_rn_vs2p_* (un SSBO por flujo) y su Vs2Draw NO estan probados bit a bit (tools/rn/vs2/probar.sh
+		// prueba los gpu_rn_vs2_* del hibrido): apagados hasta probarlos; KYTY_SOMBRAS_PURAS_VS2=1 solo para desarrollo.
+		static const bool vs2_ok = [] {
+			const char* e = std::getenv("KYTY_SOMBRAS_PURAS_VS2");
+			return e != nullptr && e[0] == '1';
+		}();
+		v2 = vs2_ok && RnVs2::On() ? RnVs2::ProgDe(vh, vdw) : -1;
 		if (v2 >= 0 && (!VkListo() || g_vk.pipe_v2[v2] == VK_NULL_HANDLE)) v2 = -1;
 		if (v2 >= 0 && RnVs2::kProgs[v2].nt != 0) { // (01e5b430 / 51962496: texturas 3D en el VS; SombrasTex solo 2D)
 			g_v2_mot[V2Tex3d].fetch_add(1, std::memory_order_relaxed);
@@ -1529,12 +1549,16 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		return mal(MInst);
 	}
 	uint32_t iv1 = 0, m3e0 = 0;
-	if (!Lee(iv1, cmesh + 8 + 4) || !Lee(d.cuenta, drw + 0x38) || !Lee(d.inicio, drw + 0x3c)) {
+	// (12-09m) ORDEN CORREGIDO: [Ghidra 0x914360] esi = +0x38 -> 0x1d0b070 (stub de sceAgcDcbDrawIndexOffset, ranura
+	// 0x26d4008) segundo argumento = index_offset, edx = +0x3c tercero = index_count (agc.cpp: PM4 [2] offset, [3] count).
+	// Antes se leia al reves: las submallas con inicio 0 salian como "cuenta 0" (sin dibujar: SOMBRA QUE FALTA) y las
+	// demas dibujaban otro rango de indices (SOMBRA MAL).
+	if (!Lee(iv1, cmesh + 8 + 4) || !Lee(d.inicio, drw + 0x38) || !Lee(d.cuenta, drw + 0x3c)) {
 		g_c[s.c].indices_cuenta.fetch_add(1, std::memory_order_relaxed);
 		return mal(MIndice);
 	}
 	if (d.cuenta == 0) {
-		// [Ghidra 0xaba900 -> 0xac3580 -> 0x914360(ctx, 4, *(item[4]+0x38), *(item[4]+0x3c))]: con cuenta 0 el juego
+		// [Ghidra 0xaba900 -> 0xac3580 -> 0x914360(ctx, 4, inicio *(item[4]+0x38), cuenta *(item[4]+0x3c))]: con cuenta 0 el juego
 		// emite un DrawIndexOffset de 0 indices (nada en la profundidad). Nativo = no dibujar nada; lo demas de la
 		// entrada (estado del material) no deja rastro en la cascada. Lo que 0xab57d0 hace con el objeto, igual.
 		k.indices_cero.fetch_add(1, std::memory_order_relaxed);
@@ -2204,6 +2228,10 @@ void Informe() {
 			            static_cast<unsigned long long>(g_tex_uv.load()), static_cast<unsigned long long>(g_tex_lod_sin.load()),
 			            static_cast<unsigned long long>(RnEnvio::g_tramos_sin_transito.load(std::memory_order_relaxed)));
 		}
+		std::printf("[sombras-puras] (12-09m) DRAWS PERDIDOS (el juego no los emitio y el nativo no los dibujo; tiene que ser 0) %llu en %llu "
+		            "listas%s\n",
+		            static_cast<unsigned long long>(RnEnvio::g_draws_perdidos.load()), static_cast<unsigned long long>(RnEnvio::g_listas_perdidas.load()),
+		            g_respaldo.load() ? " | RESPALDO AUTOMATICO ACTIVO: todo al juego" : "");
 		{ // (12-09i) ALTERNANCIAS nativo <-> juego del mismo draw entre fotogramas seguidos (acumuladas, todas las cascadas)
 			char   al[900] {};
 			size_t a3 = 0;
@@ -2348,7 +2376,7 @@ void DevolverAlJuego(Cas& s, int64_t* rc, int c) {
 }
 
 KYTY_SYSV_ABI void Gancho(int64_t* rc) {
-	if (g_modo != 2 || g_original_lista == nullptr) {
+	if (g_modo != 2 || g_original_lista == nullptr || Respaldo()) {
 		Leer(rc);
 		g_original(rc);
 		return;
@@ -2377,7 +2405,9 @@ KYTY_SYSV_ABI void Gancho(int64_t* rc) {
 			auto*      cmd  = reinterpret_cast<AgcCommandBuffer*>(*reinterpret_cast<uint64_t*>(rc[0]));
 			const bool cabe = cmd != nullptr && cmd->cursor_up != nullptr && cmd->cursor_down > cmd->cursor_up &&
 			                  static_cast<uint64_t>(cmd->cursor_down - cmd->cursor_up) > uint64_t {cmd->reserved_dw} + 1024u;
-			ok = cabe && RnEnvio::AsociarAncla(l, cmd->cursor_up); // (si falla, AsociarTramo ya la descarto)
+			l->garantia = static_cast<uint32_t>(s.dib.size()); // (12-09m: el juego no los emite; si no se ejecutan, perdidos)
+			ok = cabe && RnEnvio::AsociarAncla(l, cmd->cursor_up); // (si falla, AsociarTramo ya la descarto, sin perdida)
+			if (!cabe) l->garantia = 0;
 			if (!cabe) RnEnvio::Descartar(l);
 		}
 		if (ok) {
