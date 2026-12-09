@@ -3805,7 +3805,7 @@ void Draw(float width, float height) {
 				case 2: { // Calidad grafica (the launcher's group, in its order)
 					{ // (modo-ps5) the PS5's two modes: every setting at once (Ps5ModeOf: Personalizado once any differs)
 						std::string ps5 = Ps5ModeOf(s);
-						if (ChoiceRow("Modo PS5", true, kPs5Modes, kPs5ModeCount, ps5, "PS5 Rendimiento: lo que usa la PS5 en su modo rendimiento (3D a la salida / 1,5 -1440p de 4K- con el TAA del juego, iluminación media y teselado medio). PS5 Calidad: su modo cinematográfico (3D nativo con el TAA del juego, iluminación completa y teselado alto). Pone todos los ajustes, también la resolución 3D y el reescalado; sin ray tracing ni extras del port. Si cambias cualquier ajuste suelto pasa a Personalizado. Se aplica al reiniciar el juego (en el menú del juego, al momento)."))
+						if (ChoiceRow("Modo PS5", true, kPs5Modes, kPs5ModeCount, ps5, "PS5 Rendimiento: lo que usa la PS5 en su modo rendimiento (iluminación media y teselado medio). PS5 Calidad: su modo cinematográfico (iluminación completa y teselado alto). Pone los ajustes gráficos de la PS5 con el reescalado, la resolución 3D y el tope de FPS que tengas puestos; sin ray tracing ni extras del port. Si cambias cualquier ajuste suelto pasa a Personalizado. Se aplica al reiniciar el juego (en el menú del juego, al momento)."))
 							ApplyPs5Mode(&s, ps5, g_start_mode ? "lanzador" : "menu F2");
 					}
 					ChoiceRow("Texturas", true, kTextureReduce, kTextureReduceCount, s.texture_reduce, "Tamaño de las texturas: Medio = la mitad, Bajo = un cuarto. Lo que más VRAM ahorra.");
@@ -5022,7 +5022,7 @@ void LauncherQuality(Settings& s) {
 	BoxBegin("Calidad gráfica");
 	{ // (modo-ps5) PS5 Rendimiento / PS5 Calidad: every setting (3D and upscaling too); Personalizado once any differs
 		std::string ps5 = Ps5ModeOf(s);
-		if (LChoice("Modo PS5", kPs5Modes, kPs5ModeCount, ps5, "PS5 Rendimiento: lo que usa la PS5 en su modo rendimiento (3D a la salida / 1,5 -1440p de 4K- con el TAA del juego, iluminación media y teselado medio). PS5 Calidad: su modo cinematográfico (3D nativo con el TAA del juego, iluminación completa y teselado alto). Pone todos los ajustes, también la resolución 3D y el reescalado; sin ray tracing ni extras del port. Si cambias cualquier ajuste suelto pasa a Personalizado. Se aplica al reiniciar el juego (en el menú del juego, al momento)."))
+		if (LChoice("Modo PS5", kPs5Modes, kPs5ModeCount, ps5, "PS5 Rendimiento: lo que usa la PS5 en su modo rendimiento (iluminación media y teselado medio). PS5 Calidad: su modo cinematográfico (iluminación completa y teselado alto). Pone los ajustes gráficos de la PS5 con el reescalado, la resolución 3D y el tope de FPS que tengas puestos; sin ray tracing ni extras del port. Si cambias cualquier ajuste suelto pasa a Personalizado. Se aplica al reiniciar el juego (en el menú del juego, al momento)."))
 			ApplyPs5Mode(&s, ps5, "lanzador");
 	}
 	LChoice("Texturas", kTextureReduce, kTextureReduceCount, s.texture_reduce, "Tamaño de las texturas: Medio = la mitad, Bajo = un cuarto. Lo que más VRAM ahorra.");

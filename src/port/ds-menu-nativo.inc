@@ -608,7 +608,7 @@ double g_res_worst = 0.0;
 NRow g_nrows[] = {
     {"APLICAR", "< APLICAR CAMBIOS > (pulsa izquierda/derecha)", "Pulsa izquierda o derecha en esta fila: aplica de una vez los cambios de esta pestaña, en el orden del lanzador. (Este menú del juego no deja hacer un botón de pulsar X: el juego no avisa al port de esa pulsación.)", kAplicar, 2, nullptr, nullptr, -1, 'a'},
     // (modo-ps5) First after APLICAR, so the rows applied after it (the player's own changes) win: then Personalizado.
-    {"MODOPS5", "Modo PS5", "PS5 Rendimiento: el modo rendimiento de la PS5 (3D a la salida / 1,5 con el TAA del juego). PS5 Calidad: su modo cinematográfico (3D nativo con el TAA del juego). Pone todos los ajustes, también la resolución 3D y el reescalado. Al momento; el tope de FPS solo con G-Sync, y quitar un Modo Souls al reiniciar. Si cambias cualquier ajuste suelto pasa a Personalizado.", kPs5Modes, kPs5ModeCount, &Settings::ps5_mode, nullptr, -1, 'v'},
+    {"MODOPS5", "Modo PS5", "PS5 Rendimiento: el modo rendimiento de la PS5 (iluminación y teselado medios). PS5 Calidad: su modo cinematográfico (iluminación completa, teselado alto). Pone los ajustes gráficos de la PS5 con tu reescalado, tu resolución 3D y tu tope de FPS. Al momento; quitar un Modo Souls al reiniciar. Si cambias cualquier ajuste suelto pasa a Personalizado.", kPs5Modes, kPs5ModeCount, &Settings::ps5_mode, nullptr, -1, 'v'},
     {"PANTALLA", "Resolución de pantalla", "Resolución de salida en uso. Se cambia en el lanzador del juego (aquí solo se ve).", nullptr, 0, nullptr, nullptr, -1, 's'},
     {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
     {"MODELODLSS", "Modelo DLSS", "auto, K = DLSS 4, L y M = DLSS 4.5 (solo con DLSS). Al momento. SOLO IMAGEN (GPU): no sube FPS.", kDlssPresets, kDlssPresetCount, &Settings::dlss_preset, nullptr, -1, 'p'},
@@ -1581,21 +1581,9 @@ void NativeTick() {
 				EmuApply(g_edit);                // filtering, texture sharpness, texture size
 				for (auto& o: g_nrows)           // the game's post-processing switches
 					if (o.live_bool >= 0 && o.flag != nullptr) g_bools[static_cast<size_t>(o.live_bool)].want = g_edit.*(o.flag) ? 1 : 0;
-				// The 3D: the game's TAA (no upscaler) at the PS5's height for this output (display mode 3: / 1.5; 4: native).
-				const uint32_t hh      = static_cast<uint32_t>(Ps5RenderHeight(mode, static_cast<int>(SrDisplayHeight())));
-				const bool     path_ok = Loader::DemonsSoulsSuperResolution::SetGameUpscaler(false);
-				const bool     size_ok = hh == Loader::DemonsSoulsRenderSize::RenderHeightNow() || Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, 0);
-				if (path_ok || size_ok) {
-					res_changed = true;
-					up_name     = I18n::T("TAA del juego");
-					g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
-				}
-				if (!path_ok || !size_ok) notes.back() += I18n::T(" (NO aplicado)");
-				// Frame generation off (the PS5 has none), live when it was launched and is not fixed.
-				const bool fg_live = !FgFija() && FgLaunched() != "sin-fg";
-				if (fg_live) Libs::Graphics::FrameGen::SetFrameGenUserOff(true);
-				const bool restart = FgFija() || g_rt.launched.souls_mode != "ninguno";
-				if (restart) notes.push_back(I18n::T("Modo PS5: quitar el Modo Souls y su frame generation fija se aplica al reiniciar"));
+				// (reescalado del jugador) ni reescalador, ni 3D, ni frame generation: los que tenga puestos el jugador.
+				const bool restart = g_rt.launched.souls_mode != "ninguno";
+				if (restart) notes.push_back(I18n::T("Modo PS5: quitar el Modo Souls se aplica al reiniciar"));
 				// The other rows of the menu show the new values (S written, not taken for the player's change).
 				for (auto& o: g_nrows) {
 					// (a row the player also moved in this press keeps its pending value: applied after this one, it wins)
@@ -1604,10 +1592,7 @@ void NativeTick() {
 					const bool ok   = WriteRowInS(o.id, want);
 					if (ok) o.last = want;
 				}
-				std::printf("[menu-nativo] MODOPS5 %s: TAA del juego %s, 3D %u (salida %u) %s, convars y efectos al momento, FG %s, "
-				            "tope de FPS %.0f (con G-Sync)%s\n",
-				            mode.c_str(), path_ok ? "puesto" : "NO puesto", hh, SrDisplayHeight(), size_ok ? "aplicado" : "NO aplicado",
-				            fg_live ? "apagada al momento" : FgFija() ? "fija (al reiniciar)" : "ya apagada", static_cast<double>(g_edit.fps_cap),
+				std::printf("[menu-nativo] MODOPS5 %s: convars y efectos al momento; reescalador, 3D, FG y tope de FPS los del jugador%s\n", mode.c_str(),
 				            restart ? "; Modo Souls quitado al reiniciar" : "");
 			} else {
 				std::printf("[menu-nativo] MODOPS5 personalizado: los ajustes se quedan como estan\n");

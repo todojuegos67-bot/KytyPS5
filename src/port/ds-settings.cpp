@@ -2357,10 +2357,10 @@ const Ps5Values* Ps5Find(const std::string& id) {
 }
 bool Ps5Matches(const Settings& s, const Ps5Values& p) {
 	const auto z = [](const std::string& v) { return v.empty() || v == "0"; };
-	return s.res == p.res && s.ibl == p.ibl && s.tess == p.tess && s.texture_reduce == "0" &&
+	return s.ibl == p.ibl && s.tess == p.tess && s.texture_reduce == "0" &&
 	       s.quality == "standard" && s.shadows == "maximo" && s.shadows_far.empty() && s.draw_far.empty() && s.detail == "alto" &&
 	       s.reflections == "alto" && s.object_fade == "alto" && s.aa_sharp == "normal" && !s.af16 && s.texture_sharpness == "0" &&
-	       s.motion_blur && s.dof && s.vignette && s.bloom && s.eye_adapt && s.framegen == "sin-fg" && s.souls_mode == "ninguno" &&
+	       s.motion_blur && s.dof && s.vignette && s.bloom && s.eye_adapt && s.souls_mode == "ninguno" &&
 	       !s.rt_reflections && !s.rt_sun && !s.rt_fog && !s.rt_particles && !s.rt_metal && !s.rt_ao && !s.lens_flare &&
 	       z(s.rt_ss_refl) && z(s.rt_ssgi) && z(s.rt_shadows) && z(s.ao) && z(s.torch) && z(s.godrays) && z(s.rt_lamps) && z(s.motes) &&
 	       z(s.path_tracing) && z(s.refl_stable) && z(s.shadow_rtx) && z(s.ao_rtx) && z(s.smoke) && z(s.floor_stable) && z(s.rt_nuevo) &&
@@ -2378,7 +2378,7 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 	const std::string was    = Ps5ModeOf(*s);
 	s->ps5_mode              = mode;
 	if (const Ps5Values* p = Ps5Find(mode); p != nullptr) {
-		s->res               = p->res;
+		// (reescalado del jugador) el Modo PS5 no toca el reescalador ni la resolucion 3D: se usa el que tenga puesto
 		s->ibl               = p->ibl;
 		s->tess              = p->tess;
 		// (sin tope) el Modo PS5 no toca el tope de FPS: sin limite, el que tenga el jugador
@@ -2394,7 +2394,6 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 		s->af16              = false;      // the game's filtering
 		s->texture_sharpness = "0";        // normales (no LOD bias of the port)
 		s->motion_blur = s->dof = s->vignette = s->bloom = s->eye_adapt = true; // the game's post-processing, all on
-		s->framegen          = "sin-fg";   // the PS5 has none
 		s->souls_mode        = "ninguno";  // (a Souls mode fixes frame generation and its own fps)
 		RtAllOff(s);                       // no ray tracing / emulator passes
 		s->smoke = s->floor_stable = s->rt_nuevo = s->rt_refl_sharp = s->rt_refl_waves = s->shadow_edges = s->corner_shadow = "0";
@@ -2413,9 +2412,7 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 	for (const auto& [k, val]: b)
 		if (const auto it = a.find(k); it == a.end() || it->second != val) diff += " " + k + ": " + (it == a.end() ? "-" : it->second) + " -> " + val + ";";
 	std::printf("[aplicar-resumen] preset modo PS5 %s -> %s (%s); 3D a %s; valores antes -> despues:%s\n", was.c_str(), mode.c_str(), where,
-	            mode == "rendimiento" ? "salida / 1,5 (TAA del juego, como 2560x1440 de 3840x2160), sin tope de FPS"
-	            : mode == "calidad"   ? "la salida (TAA del juego, nativo), sin tope de FPS"
-	                                  : "sin cambio",
+	            "el reescalador y la 3D del jugador (sin cambio), sin tope de FPS",
 	            diff.empty() ? " ninguno" : diff.c_str());
 	std::fflush(stdout);
 }
