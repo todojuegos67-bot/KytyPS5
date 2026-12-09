@@ -66,6 +66,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -139,7 +140,7 @@ Cuenta g_c[4];
 // ---- clasificacion de programas por direccion del sce::Agc::Shader (cabecera leida una vez por direccion) ----
 // (12-09b) PS de fundido por distancia (render-nativo.h ClaseDePs, desensamblados llvm-mc gfx1013): con su interruptor a 0
 // el PS no descarta nada (s_cbranch_scc0 / v_cmpx_ne_u32 + s_cbranch_execz al final: exp null sin kill) = solo profundidad.
-enum Clase : int8_t { CNo = 0, CMatriz = 1, CCuat = 2, CPsNulo = 3, CPsFObj28 = 4, CPsFObj2C = 5, CPsFTope = 6, CPsFInst = 7 };
+enum Clase : int8_t { CNo = 0, CMatriz = 1, CCuat = 2, CPsNulo = 3, CPsFObj28 = 4, CPsFObj2C = 5, CPsFTope = 6, CPsFInst = 7, CPsFTope2 = 8 };
 bool ProgramHash(uint64_t addr, uint64_t& hash, uint32_t& dw) { // (FNV-1a hasta s_endpgm, como render-nativo.h)
 	hash = 0xcbf29ce484222325ull;
 	dw   = 0;
@@ -172,17 +173,18 @@ VsDesc g_psd[16]; // (12-09b) PS desconocidos (motivo PS): {FNV, dwords} -> draw
 // (12-09e) Codigo de cada PS desconocido, copiado UNA vez de la RAM del juego al verlo (el hash del volcado E:\dsdump es el
 // XXH3 del emulador, no este FNV: no casan). Se escribe al log una vez por hash para desensamblarlo (llvm-mc gfx1013).
 struct PsCod {
-	uint32_t              w[256] {};
+	uint32_t              w[1024] {}; // (12-09g: 1024 para los VS de hasta ~613 dwords)
 	std::atomic<uint32_t> listo {0}; // 0 vacio, 1 copiando, 2 listo, 3 escrito al log
 };
 PsCod g_psc[16];
+PsCod g_vsc[16]; // (12-09g) lo mismo para los VS desconocidos: sin su codigo no hay variante que hacer
 void NotaDesc(VsDesc* t, uint64_t h, uint32_t dw, uint64_t code = 0) {
 	for (VsDesc* p = t; p != t + 16; ++p) {
 		uint64_t cur = p->h.load(std::memory_order_relaxed);
 		if (cur == 0 && p->h.compare_exchange_strong(cur, h)) {
 			p->dw.store(dw, std::memory_order_relaxed), cur = h;
-			if (t == g_psd && code != 0 && dw != 0 && dw <= 256u) {
-				PsCod& c = g_psc[p - t];
+			if (code != 0 && dw != 0 && dw <= 1024u) {
+				PsCod& c = (t == g_psd ? g_psc : g_vsc)[p - t];
 				uint32_t z = 0;
 				if (c.listo.compare_exchange_strong(z, 1u)) c.listo.store(LeeN(c.w, code, 4ull * dw) ? 2u : 0u, std::memory_order_release);
 			}
@@ -193,7 +195,7 @@ void NotaDesc(VsDesc* t, uint64_t h, uint32_t dw, uint64_t code = 0) {
 		}
 	}
 }
-void NotaVsDesc(uint64_t h, uint32_t dw) { NotaDesc(g_vsd, h, dw); }
+void NotaVsDesc(uint64_t h, uint32_t dw, uint64_t code) { NotaDesc(g_vsd, h, dw, code); }
 void NotaPsDesc(uint64_t h, uint32_t dw, uint64_t code) { NotaDesc(g_psd, h, dw, code); }
 Clase ClaseDe(uint64_t shader, bool ps, uint64_t* hash_out = nullptr, uint32_t* dw_out = nullptr, uint64_t* code_out = nullptr) {
 	if (shader == 0) return ps ? CPsNulo : CNo;
@@ -235,12 +237,19 @@ Clase ClaseDe(uint64_t shader, bool ps, uint64_t* hash_out = nullptr, uint32_t* 
 			if (h == 0xbdce6da36e0d4c87ull && dw == 142) r = CCuat;
 		} else if (h == 0x8c3e2137be9ee141ull && dw == 3) {
 			r = CPsNulo; // (PS que no descarta: solo profundidad)
-		} else if (h == 0xc490792e53f3dbacull && dw == 118) {
-			r = CPsFObj28; // (fundido por OBJETO: interruptor (lista PS)[3]+0x28)
+		} else if ((h == 0xc490792e53f3dbacull || h == 0x7273dd4b0a1a7aacull) && dw == 118) {
+			// (fundido por OBJETO: interruptor (lista PS)[3]+0x28). (12-09g) 7273dd4b (log 20261209-113849-693, llvm-mc gfx1013):
+			// dw 9 s_cmp_lg_u32 0, [3]+0x28 ; dw 10 s_cbranch_scc0 103 -> dw 114 s_mov_b64 exec, s[14:15] (exec de entrada) ;
+			// exp null ... done vm: con el interruptor a 0 no mata nada = solo profundidad, como c490792e.
+			r = CPsFObj28;
 		} else if ((h == 0xa6f0b1369dcd5a88ull && dw == 118) || (h == 0x7b39ef45baff6cf8ull && dw == 118)) {
 			r = CPsFObj2C; // (a6f0b136 / 7b39ef45: interruptor [3]+0x2c)
 		} else if (h == 0x35152e90bfc69c06ull && dw == 130) {
 			r = CPsFTope; // (interruptor [3]+0x28 y ademas mata TODO el draw si [3]+0x54 >= 1.0)
+		} else if (h == 0xf9d6f59c2700e099ull && dw == 130) {
+			// (12-09g) f9d6f59c (llvm-mc gfx1013): interruptor [3]+0x28 (dw 9/10: a 0 salta a dw 114) y ahi s_load_dword
+			// [3]+0x5c ; v_cmp_ge_f32 vcc, x, 2.0 ; s_andn2 exec -> mata TODO el draw si [3]+0x5c >= 2.0; si no, exp null sin matar.
+			r = CPsFTope2;
 		} else if ((h == 0x8db9a74651efd128ull || h == 0xf792fc4fcf3ba99cull) && dw == 121) {
 			r = CPsFInst; // (fundido por INSTANCIA: dword +152 del elemento de (lista PS)[2]+0x10)
 		}
@@ -465,7 +474,8 @@ void CopiaSoltar(void* p) { // (RnEnvio::AlReciclar: la GPU ya no la usa por esa
 // antigua (sombra que salta entre la pose vieja nativa y la buena del juego). Ahora solo se sube desde la FUENTE (`src`,
 // la entrada 0xb de la cola de ESTE fotograma) y se reusa por (destino, sello) mientras el juego no la reescriba; sin
 // fuente y sin copia hecha: al juego. La Copia vive hasta que ninguna lista en vuelo la usa (fijas / AlReciclar).
-Copia* CopiaDe(uint64_t base, uint64_t bytes, uint64_t dvd, uint32_t sello, uint64_t fot, uint64_t src) {
+// (12-09g) src_propia: `src` es memoria propia (copia hecha en GanchoCola), no del juego: memcpy en vez de LeeN.
+Copia* CopiaDe(uint64_t base, uint64_t bytes, uint64_t dvd, uint32_t sello, uint64_t fot, uint64_t src, bool src_propia = false) {
 	{
 		std::lock_guard lk(g_cp.mx);
 		if (fot != g_cp.fot) {
@@ -510,7 +520,8 @@ Copia* CopiaDe(uint64_t base, uint64_t bytes, uint64_t dvd, uint32_t sello, uint
 	a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
 	VmaAllocationInfo info {};
 	bool ok = vmaCreateBuffer(RnEnvio::g_dev.allocator, &b, &a, &c->buf, &c->mem, &info) == VK_SUCCESS && info.pMappedData != nullptr &&
-	          LeeN(info.pMappedData, src, bytes) && vmaFlushAllocation(RnEnvio::g_dev.allocator, c->mem, 0, VK_WHOLE_SIZE) == VK_SUCCESS;
+	          (src_propia ? (std::memcpy(info.pMappedData, reinterpret_cast<const void*>(src), bytes), true) : LeeN(info.pMappedData, src, bytes)) &&
+	          vmaFlushAllocation(RnEnvio::g_dev.allocator, c->mem, 0, VK_WHOLE_SIZE) == VK_SUCCESS;
 	std::lock_guard lk(g_cp.mx);
 	if (ok && g_cp.por_base.contains(base)) ok = false; // (otro hilo la subio a la vez: esta fuera, ese draw al juego)
 	if (!ok) {
@@ -528,133 +539,111 @@ Copia* CopiaDe(uint64_t base, uint64_t bytes, uint64_t dvd, uint32_t sello, uint
 	return c;
 }
 
-// ---- (12-09b) vertices por fotograma RECIENTES: desde la FUENTE de la copia del juego, en un anillo propio ----
-// [Ghidra] Orden en el mismo fotograma y el mismo hilo: FUN_00a14730 llama en 0xa14cd0 a 0xa16a20, que llama a 0xabe120
-// (la cola de 0x2f662a8+0x228ef8..+0x228f00) ANTES de 0xa14d98 -> 0xa15b50 -> 0xa15d15 0xa0eb80 (los jobs de las cascadas:
-// 0xa11220 -> 0xa13650 -> 0xa13e60). Entrada de tipo 0xb de la cola [0xabe1fc]: +8 malla, +0x10 FUENTE (memoria de la CPU
-// escrita por el juego), +0x1c bytes, +0x20 submalla, +0x21 ranura -> 0x9f8380(malla+0x130+sub*0x48, ctx, ranura, fuente,
-// bytes): con ranura 1 (posicion: V# +0x10 de la tabla +0x58) sube el sello (+0x1c/+0x20 = fotograma) de la copia vieja y
-// 0x914b90 -> 0x912e60 graba un COMPUTE de copia lineal (0x1d0d740 fuente, 0x1d0d840 destino, 0x1d0a900 (n+63)/64 grupos),
-// no un DMA: el destino solo se escribe cuando el emulador procesa la DCB (TryLinearCopyRanges), despues de grabar aqui.
-// Por eso NO se lee el destino: se leen los mismos bytes de la FUENTE (ya escritos por la CPU al encolar) y se suben UNA
-// vez por (submalla, fotograma) al anillo propio, solo lo que se dibuja; las cascadas del mismo fotograma la reusan, y los
-// fotogramas siguientes (la copia de ese fotograma sigue siendo la que usa el juego) tambien mientras dure su tramo.
-struct TramoAnillo {
-	uint64_t                               fot = ~0ull, usado = 0;
-	VkBuffer                               buf = VK_NULL_HANDLE;
-	VmaAllocation                          mem = nullptr;
-	uint8_t*                               cpu = nullptr;
-	std::unordered_map<uint64_t, uint64_t> pos; // submalla -> desplazamiento en el tramo
+// ---- (12-09g) FUENTES de los vertices por fotograma: anotadas en la ENTRADA de 0xabe120, cuando la cola esta viva ----
+// [Ghidra 0xabe120 (bytes del eboot 01.007.000)] 55 / 48 89 e5 / 41 57 / 41 56 / 41 55 / 41 54 / 53 / 48 83 ec 28 /
+// 48 8d 05 <rel32> (lea rax, 0x2f662a8) / 4c 8b 28 (r13 = renderer) / 49 8b 9d f8 8e 22 00 (rbx = ren+0x228ef8) /
+// 4d 8b 9d 00 8f 22 00 (r11 = ren+0x228f00). UN argumento: rdi = contexto; *(rdi+0x10)+0x78 = fotograma (0xabe152..
+// 0xabe16f: [rbp-0x2c], el mismo sello que 0x9f8380 pone en anim+0x1c/+0x20). Llamada unica desde 0xa16a68 (dentro de
+// 0xa16a20, antes de las cascadas del mismo fotograma). Recorre punteros de 8 B; entrada tipo 0xb [0xabe1fc]: +8 malla,
+// +0x10 FUENTE, +0x1c bytes, +0x20 submalla, +0x21 ranura (1 = posicion).
+// Antes (12-09b..f) se leia la cola desde las cascadas: para entonces 0x9fe5b0 -> 0xaad610 ya la habia rotado (vistas 0).
+// Ahora el gancho la lee en su sitio (12 bytes de prologo, sin direcciones relativas; el trampolin vuelve a 0xabe12c) y
+// anota por submalla {fotograma, fuente, bytes}. Para las submallas que una cascada pidio y no tenia (QuiereFuente), los
+// bytes se copian AQUI a memoria propia: la fuente del juego solo vive su fotograma, y una copia "vieja" (sello de hace
+// >= kMargen fotogramas) necesita los bytes del fotograma en que se escribio. Asi ninguna sombra lee el destino.
+constexpr uint64_t kCola        = 0xabe120;
+constexpr uint8_t  kColaCod[34] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28,
+                                   0x48, 0x8d, 0x05, 0x70, 0x81, 0x4a, 0x02, 0x4c, 0x8b, 0x28, 0x49, 0x8b, 0x9d, 0xf8, 0x8e, 0x22, 0x00};
+constexpr size_t   kColaMov     = 12;
+using OriginalCola              = uint64_t(KYTY_SYSV_ABI*)(uint64_t);
+OriginalCola g_original_cola    = nullptr;
+
+struct Fuente {
+	uint32_t                              fot = 0, bytes = 0;
+	uint64_t                              src = 0;
+	std::shared_ptr<std::vector<uint8_t>> copia; // (solo si alguien la quiso: bytes del fotograma `fot`)
 };
-struct Anillo {
+struct Fuentes {
 	std::mutex                             mx;
-	TramoAnillo                            t[kMargen];
-	bool                                   sin_vk = false;
-	uint64_t                               fot_cola = ~0ull;
-	std::unordered_map<uint64_t, uint64_t> fuente; // submalla -> direccion de la fuente (sus bytes en fuente_b)
-	std::unordered_map<uint64_t, uint32_t> fuente_b;
-	std::atomic<uint64_t>                  cola_vistas {0}, subidas {0}, bytes {0}, reusadas {0}, llenos {0};
+	std::unordered_map<uint64_t, Fuente>   por_sub;
+	std::unordered_map<uint64_t, uint32_t> quiero; // submalla -> fotograma en que se pidio
+	uint64_t                               copia_vivos = 0;
+	std::atomic<uint64_t>                  vistas {0}, copiadas {0}, copiadas_bytes {0}, sin_sitio {0}, servidas_copia {0}, servidas_vivas {0},
+	    faltan {0};
 };
-Anillo             g_an;
-constexpr uint64_t kAnTramo = uint64_t {16} << 20u; // por fotograma (4 tramos = 64 MiB, solo si se usa)
+Fuentes            g_fu;
+constexpr uint64_t kFuFotBytes  = uint64_t {8} << 20u;  // copia maxima por fotograma en el gancho
+constexpr uint64_t kFuTope      = uint64_t {96} << 20u; // copias propias vivas
+constexpr uint32_t kFuQuieroFot = 600;                  // una peticion caduca a los 600 fotogramas
 
-// (12-09f, log 20261209-103526-572: "entradas 0xb vistas 0" en toda la partida) [Ghidra] la cola no es unica: 0xaab5d0
-// recorre ranuras de 0x58 B en ren+0x228ed0+i*0x58 (vector en +0x28/+0x30) y 0xaa79e0 traslada bloques 0x228dxx ->
-// 0x228exx: cuando corren las cascadas la ranura que leyo 0xabe120 (+0x228ef8) ya esta vaciada/rotada.
-// (12-09f) [Ghidra] Son 20 colas de 0x58 B (ren+0x228ed0+i*0x58): +0x00/+0x08/+0x10 vector de ENTRADA (0x9f3060 empuja,
-// candado en +0x50; 0xabe040/0xabdf80/... -> cola 0), +0x28/+0x30 vector de CONSUMO (0xabe120 lo recorre). El intercambio
-// esta al final de 0xaad610 (codigo en 0xaad77f, igual que 0xaab800): consumo <- entrada, y la entrada pasa a reusar el
-// array del consumo viejo con fin = inicio (la CUENTA de lo procesado se pierde y el array se pisa con los empujes nuevos).
-// 0xaad610 lo llama 0x9fe5b0 (paso de fotograma del bucle principal, desde 0x97d320 / 0xb26030), no la cadena
-// 0xa14886 -> 0xa16a20 -> 0xabe120 de las cascadas: corre en paralelo con los jobs de render, por eso al llegar las
-// cascadas el consumo ya es el del fotograma siguiente. La FUENTE no queda en ningun sitio estable: 0x9f8380 la mete en un
-// V# en la pila (0x909460) y 0x914b90 la graba en la DCB (compute de copia). Leer la cola aqui no es seguro (cuenta
-// perdida, array pisado en otro hilo): las "viejas sin copia" siguen al juego (sin pose antigua: sin parpadeo). Via
-// correcta pendiente: la misma que skin_gpu (piel-sombras.h): el destino de esa copia en la cache, registrado por el hilo
-// de render al ejecutar la copia, que en la GPU va antes del ancla.
-void EscanearCola(uint64_t fot) { // (con g_an.mx) las entradas 0xb de posicion de la cola de ESTE fotograma
-	if (g_an.fot_cola == fot) return;
-	g_an.fot_cola = fot;
-	g_an.fuente.clear();
-	g_an.fuente_b.clear();
-	uint64_t ren = 0, be[2] {};
-	if (!Lee(ren, kEb + kRenderer) || ren == 0 || !LeeN(be, ren + 0x228ef8, sizeof(be)) || be[1] <= be[0] || (be[1] - be[0]) % 8 != 0 ||
-	    be[1] - be[0] > (uint64_t {1} << 20u))
-		return;
-	std::vector<uint64_t> ps((be[1] - be[0]) / 8);
-	if (!LeeN(ps.data(), be[0], be[1] - be[0])) return;
-	for (uint64_t q: ps) {
-		uint8_t en[0x28] {};
-		if (q == 0 || !LeeN(en, q, sizeof(en))) continue;
-		uint32_t tipo = 0, bytes = 0;
-		uint64_t malla = 0, src = 0, subs = 0;
-		std::memcpy(&tipo, en, 4);
-		if (tipo != 0xb || en[0x21] != 1) continue;
-		std::memcpy(&malla, en + 8, 8);
-		std::memcpy(&src, en + 0x10, 8);
-		std::memcpy(&bytes, en + 0x1c, 4);
-		if (malla == 0 || src == 0 || bytes == 0 || !Lee(subs, malla + 0x130) || subs == 0) continue;
-		const uint64_t sub = subs + uint64_t {en[0x20]} * 0x48;
-		g_an.fuente[sub]   = src; // (la ultima de la cola si hubiera dos)
-		g_an.fuente_b[sub] = bytes;
-		g_an.cola_vistas.fetch_add(1, std::memory_order_relaxed);
-	}
-}
-
-// (12-09c) La fuente de la posicion de `sub` en la cola de ESTE fotograma (0 si no esta o no cuadra con vbytes).
-uint64_t FuenteDe(uint64_t sub, uint64_t fot, uint64_t vbytes) {
-	std::lock_guard lk(g_an.mx);
-	EscanearCola(fot);
-	const auto it = g_an.fuente.find(sub);
-	if (it == g_an.fuente.end() || g_an.fuente_b[sub] < vbytes || g_an.fuente_b[sub] - vbytes >= 16) return 0;
-	return it->second;
-}
-
-// El VkBuffer y desplazamiento de la posicion de `sub` escrita en el fotograma `ult` (<= fot, ult + kMargen > fot).
-bool AnilloDe(uint64_t sub, uint32_t ult, uint64_t fot, uint64_t vbytes, VkBuffer& b, VkDeviceSize& o) {
-	std::lock_guard lk(g_an.mx);
-	TramoAnillo&    t = g_an.t[ult % kMargen];
-	if (t.fot == ult) {
-		if (auto it = t.pos.find(sub); it != t.pos.end()) {
-			b = t.buf, o = it->second;
-			g_an.reusadas.fetch_add(1, std::memory_order_relaxed);
-			return true;
+uint64_t KYTY_SYSV_ABI GanchoCola(uint64_t ctx) {
+	uint64_t rc2 = 0, ren = 0, be[2] {};
+	uint32_t fot = 0;
+	if (Lee(rc2, ctx + 0x10) && Lee(fot, rc2 + 0x78) && Lee(ren, kEb + kRenderer) && ren != 0 && LeeN(be, ren + 0x228ef8, sizeof(be)) &&
+	    be[1] > be[0] && (be[1] - be[0]) % 8 == 0 && be[1] - be[0] <= (uint64_t {1} << 20u)) {
+		std::vector<uint64_t> ps((be[1] - be[0]) / 8);
+		if (LeeN(ps.data(), be[0], be[1] - be[0])) {
+			std::lock_guard lk(g_fu.mx);
+			uint64_t        fot_bytes = 0;
+			for (uint64_t q: ps) {
+				uint8_t en[0x28] {};
+				if (q == 0 || !LeeN(en, q, sizeof(en))) continue;
+				uint32_t tipo = 0, bytes = 0;
+				uint64_t malla = 0, src = 0, subs = 0;
+				std::memcpy(&tipo, en, 4);
+				if (tipo != 0xb || en[0x21] != 1) continue;
+				std::memcpy(&malla, en + 8, 8);
+				std::memcpy(&src, en + 0x10, 8);
+				std::memcpy(&bytes, en + 0x1c, 4);
+				if (malla == 0 || src == 0 || bytes == 0 || !Lee(subs, malla + 0x130) || subs == 0) continue;
+				const uint64_t sub = subs + uint64_t {en[0x20]} * 0x48;
+				Fuente&        f   = g_fu.por_sub[sub];
+				if (f.copia) g_fu.copia_vivos -= f.copia->size(), f.copia.reset();
+				f.fot = fot, f.bytes = bytes, f.src = src;
+				g_fu.vistas.fetch_add(1, std::memory_order_relaxed);
+				const auto w = g_fu.quiero.find(sub);
+				if (w == g_fu.quiero.end()) continue;
+				if (w->second + kFuQuieroFot < fot) {
+					g_fu.quiero.erase(w);
+					continue;
+				}
+				if (fot_bytes + bytes > kFuFotBytes || g_fu.copia_vivos + bytes > kFuTope) {
+					g_fu.sin_sitio.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				auto c = std::make_shared<std::vector<uint8_t>>(bytes);
+				if (!LeeN(c->data(), src, bytes)) continue;
+				f.copia = std::move(c);
+				fot_bytes += bytes, g_fu.copia_vivos += bytes;
+				g_fu.copiadas.fetch_add(1, std::memory_order_relaxed);
+				g_fu.copiadas_bytes.fetch_add(bytes, std::memory_order_relaxed);
+			}
 		}
 	}
-	if (ult != fot) return false; // (solo se sube en su propio fotograma: la fuente es la de su cola)
-	EscanearCola(fot);
-	const auto it = g_an.fuente.find(sub);
-	if (it == g_an.fuente.end() || g_an.fuente_b[sub] < vbytes || g_an.fuente_b[sub] - vbytes >= 16) return false;
-	if (t.buf == VK_NULL_HANDLE) {
-		if (g_an.sin_vk || RnEnvio::g_dev.allocator == nullptr) return false;
-		VkBufferCreateInfo bi {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-		bi.size        = kAnTramo;
-		bi.usage       = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-		bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-		VmaAllocationCreateInfo a {};
-		a.usage = VMA_MEMORY_USAGE_AUTO;
-		a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-		VmaAllocationInfo info {};
-		if (vmaCreateBuffer(RnEnvio::g_dev.allocator, &bi, &a, &t.buf, &t.mem, &info) != VK_SUCCESS || info.pMappedData == nullptr) {
-			if (t.buf != VK_NULL_HANDLE) vmaDestroyBuffer(RnEnvio::g_dev.allocator, t.buf, t.mem);
-			t.buf = VK_NULL_HANDLE, t.mem = nullptr, g_an.sin_vk = true;
-			return false;
+	return g_original_cola(ctx);
+}
+
+// La fuente de la posicion de `sub` escrita en el fotograma `sello` (0 si no se tiene: se pide para la proxima vez que
+// el juego la escriba). `hold` mantiene viva la copia propia mientras CopiaDe la lee. `fot` = fotograma de la cascada:
+// la fuente del juego solo se usa en su propio fotograma (despues puede estar reutilizada).
+uint64_t FuenteDe(uint64_t sub, uint32_t sello, uint32_t fot, uint64_t vbytes, std::shared_ptr<std::vector<uint8_t>>& hold) {
+	if (g_original_cola == nullptr || sello == 0) return 0;
+	std::lock_guard lk(g_fu.mx);
+	const auto      it = g_fu.por_sub.find(sub);
+	if (it != g_fu.por_sub.end() && it->second.fot == sello && it->second.bytes >= vbytes && it->second.bytes - vbytes < 16) {
+		if (it->second.copia) {
+			hold = it->second.copia;
+			g_fu.servidas_copia.fetch_add(1, std::memory_order_relaxed);
+			return reinterpret_cast<uint64_t>(hold->data());
 		}
-		t.cpu = static_cast<uint8_t*>(info.pMappedData);
+		if (sello == fot) {
+			g_fu.servidas_vivas.fetch_add(1, std::memory_order_relaxed);
+			return it->second.src;
+		}
 	}
-	if (t.fot != fot) t.fot = fot, t.usado = 0, t.pos.clear(); // (tramo de hace kMargen fotogramas: la GPU ya acabo con el)
-	const uint64_t ini = (t.usado + 15u) & ~uint64_t {15};
-	if (ini + vbytes > kAnTramo) {
-		g_an.llenos.fetch_add(1, std::memory_order_relaxed);
-		return false;
-	}
-	if (!LeeN(t.cpu + ini, it->second, vbytes) || vmaFlushAllocation(RnEnvio::g_dev.allocator, t.mem, ini, vbytes) != VK_SUCCESS) return false;
-	t.usado = ini + vbytes;
-	t.pos.emplace(sub, ini);
-	g_an.subidas.fetch_add(1, std::memory_order_relaxed);
-	g_an.bytes.fetch_add(vbytes, std::memory_order_relaxed);
-	b = t.buf, o = ini;
-	return true;
+	g_fu.quiero[sub] = fot;
+	g_fu.faltan.fetch_add(1, std::memory_order_relaxed);
+	return 0;
 }
 
 // ---- estado de la cascada en curso ----
@@ -757,7 +746,9 @@ bool Anotar(Cas& s, uint64_t e) {
 	const uint64_t obj = it[0], mesh = it[2], drw = it[4], ins = it[5];
 	uint64_t       mat = 0, mflags = 0, subs = 0;
 	if (!Lee(mat, obj + 0x20) || !Lee(mflags, mesh + 0x198) || !Lee(subs, mesh + 0x130)) return mal(MOtro);
-	if ((mflags & 0x10u) != 0) return mal(MPiel);   // (0xabc100 -> 0x9a15a0)
+	// (12-09g) mesh+0x198 bit 4 ya NO manda al juego: [Ghidra 0xabc136..0xabc14a -> 0x9a15a0] solo hace
+	// rc[0x1d] = rc[0x21] (mov rax, [rsi+0x108]; mov [rsi+0xe8], rax; ret): ni vertices ni indices ni programa. rc[0x1d]
+	// es el bit 7 de mat+0x3f4 en la tabla de usuario; si el material lo usa, va al juego abajo (MPiel).
 	if ((flags & 8u) != 0) return mal(MTeselado);   // (0xaba900: 0xa2a150; 0xabc100: sin indices propios)
 	const uint64_t sub = subs + static_cast<uint64_t>(sub_i) * 0x48;
 	uint64_t       anim = 0, part = 0, cmesh = 0;
@@ -819,6 +810,7 @@ bool Anotar(Cas& s, uint64_t e) {
 	// los lee el VS de posicion (el VS lo decide su hash abajo: si no es uno de los conocidos, al juego por "VS").
 	if (!Lee(bits, mat + 0x3f4)) return mal(MOtro);
 	bits &= 0x3ffu;
+	if ((mflags & 0x10u) != 0 && (bits & 0x80u) != 0) return mal(MPiel); // (rc[0x1d] sustituido por 0x9a15a0)
 	uint32_t ter = 0, n = 0;
 	for (uint32_t b = 0; b < 10 && n < 3; ++b)
 		if (((bits >> b) & 1u) != 0) ter = b, ++n;
@@ -840,11 +832,11 @@ bool Anotar(Cas& s, uint64_t e) {
 	const uint64_t prog = mat + 0x78 + static_cast<uint64_t>(static_cast<uint32_t>(s.rc[0x27])) * 0x38;
 	uint64_t       vs = 0, ps = 0;
 	if (!Lee(vs, prog) || !Lee(ps, prog + 0x20)) return mal(MOtro);
-	uint64_t    vh = 0;
+	uint64_t    vh = 0, vcode = 0;
 	uint32_t    vdw = 0;
-	const Clase cv = ClaseDe(vs, false, &vh, &vdw);
+	const Clase cv = ClaseDe(vs, false, &vh, &vdw, &vcode);
 	if (cv != CMatriz && cv != CCuat) {
-		NotaVsDesc(vh, vdw);
+		NotaVsDesc(vh, vdw, vcode);
 		return mal(MVs);
 	}
 	uint64_t vt = 0;
@@ -904,11 +896,13 @@ bool Anotar(Cas& s, uint64_t e) {
 			// (c490792e / 35152e90: s_cmp_lg_u32 0, [3]+0x28; a6f0b136 / 7b39ef45: [3]+0x2c; 35152e90 ademas v_cmp_le 1.0, [3]+0x54)
 			uint32_t g = 0;
 			float    tope = 0.0f;
-			if (np < 4 || !Lee(g, pk[3] + (cp == CPsFObj2C ? 0x2cu : 0x28u)) || (cp == CPsFTope && !Lee(tope, pk[3] + 0x54u))) {
+			const bool con_tope = cp == CPsFTope || cp == CPsFTope2;
+			if (np < 4 || !Lee(g, pk[3] + (cp == CPsFObj2C ? 0x2cu : 0x28u)) ||
+			    (con_tope && !Lee(tope, pk[3] + (cp == CPsFTope2 ? 0x5cu : 0x54u)))) {
 				k.ps_sin_datos.fetch_add(1, std::memory_order_relaxed);
 				return mal(MPs);
 			}
-			activo = g != 0 || (cp == CPsFTope && 1.0f <= tope);
+			activo = g != 0 || (cp == CPsFTope && 1.0f <= tope) || (cp == CPsFTope2 && tope >= 2.0f); // (todo muerto: al juego)
 		}
 		if (activo) {
 			k.ps_fundido_activo.fetch_add(1, std::memory_order_relaxed);
@@ -999,8 +993,11 @@ bool Anotar(Cas& s, uint64_t e) {
 		s.pieles.push_back(clave);
 		if (d.vo % 4 != 0) return mal(MIndice);
 	} else { // (12-09c) vieja o reciente: Copia propia subida desde la FUENTE de la cola (nunca del destino en la RAM)
-		const uint64_t src = sello == fot ? FuenteDe(sub, fot, vbytes) : 0;
-		Copia* const   cp2 = CopiaDe(vbase, vbytes, anim, sello, fot, src);
+		// (12-09g) la fuente del fotograma `sello` anotada en GanchoCola (viva si es de este fotograma, o la copia propia
+		// hecha entonces si una cascada la habia pedido); nunca el destino
+		std::shared_ptr<std::vector<uint8_t>> hold;
+		const uint64_t src = FuenteDe(sub, sello, fot, vbytes, hold);
+		Copia* const   cp2 = CopiaDe(vbase, vbytes, anim, sello, fot, src, hold != nullptr);
 		if (cp2 == nullptr) {
 			if (src != 0) k.parpadeo[PSinSitio].fetch_add(1, std::memory_order_relaxed);
 			k.anim_sin_fuente.fetch_add(1, std::memory_order_relaxed);
@@ -1213,14 +1210,25 @@ void Informe() {
 			if (!g_psc[q].listo.compare_exchange_strong(dos, 3u, std::memory_order_acquire)) continue;
 			const uint32_t n = g_psd[q].dw.load();
 			std::printf("[sombras-puras] PS codigo %016llx (%u dwords):", static_cast<unsigned long long>(g_psd[q].h.load()), n);
-			for (uint32_t j = 0; j < n && j < 256u; ++j) std::printf(" %08x", g_psc[q].w[j]);
+			for (uint32_t j = 0; j < n && j < 1024u; ++j) std::printf(" %08x", g_psc[q].w[j]);
 			std::printf("\n");
 		}
-		std::printf("[sombras-puras] anillo de recientes (fuente de la cola 0xabe120, 4 x 16 MiB): entradas 0xb de posicion vistas %llu, "
-		            "subidas %llu (%.1f MiB), reusadas %llu, tramo lleno %llu%s\n",
-		            static_cast<unsigned long long>(g_an.cola_vistas.load()), static_cast<unsigned long long>(g_an.subidas.load()),
-		            static_cast<double>(g_an.bytes.load()) / 1048576.0, static_cast<unsigned long long>(g_an.reusadas.load()),
-		            static_cast<unsigned long long>(g_an.llenos.load()), g_an.sin_vk ? " | SIN VkBuffer" : "");
+		for (uint32_t q = 0; q < 16; ++q) { // (12-09g) codigo de cada VS desconocido, una vez (para hacer sus variantes)
+			uint32_t dos = 2;
+			if (!g_vsc[q].listo.compare_exchange_strong(dos, 3u, std::memory_order_acquire)) continue;
+			const uint32_t n = g_vsd[q].dw.load();
+			std::printf("[sombras-puras] VS codigo %016llx (%u dwords):", static_cast<unsigned long long>(g_vsd[q].h.load()), n);
+			for (uint32_t j = 0; j < n && j < 1024u; ++j) std::printf(" %08x", g_vsc[q].w[j]);
+			std::printf("\n");
+		}
+		std::printf("[sombras-puras] (12-09g) fuentes de la cola 0xabe120 (gancho en su entrada%s): entradas 0xb de posicion %llu, "
+		            "copias propias %llu (%.1f MiB, sin sitio %llu, vivas %.1f MiB) | servidas: copia propia %llu, fuente viva %llu, "
+		            "faltaban (pedidas) %llu\n",
+		            g_original_cola != nullptr ? "" : ": NO PUESTO", static_cast<unsigned long long>(g_fu.vistas.load()),
+		            static_cast<unsigned long long>(g_fu.copiadas.load()), static_cast<double>(g_fu.copiadas_bytes.load()) / 1048576.0,
+		            static_cast<unsigned long long>(g_fu.sin_sitio.load()), static_cast<double>(g_fu.copia_vivos) / 1048576.0,
+		            static_cast<unsigned long long>(g_fu.servidas_copia.load()), static_cast<unsigned long long>(g_fu.servidas_vivas.load()),
+		            static_cast<unsigned long long>(g_fu.faltan.load()));
 	}
 	std::fflush(stdout);
 }
@@ -1413,6 +1421,13 @@ void Instalar() {
 			std::printf("[sombras-puras] 0xab57d0: bytes distintos (otro gancho ahi: KYTY_NATIVO_PASE_SOMBRAS / PORT_R?): =2 queda en LECTURA\n");
 			g_modo = 1;
 		}
+	}
+	if (g_modo == 2) { // (12-09g) la cola 0xabe120 leida en su entrada: fuentes de los vertices por fotograma
+		void* tc = nullptr;
+		if (Parchear(kCola, kColaCod, sizeof(kColaCod), kColaMov, reinterpret_cast<void*>(&GanchoCola), &tc))
+			g_original_cola = reinterpret_cast<OriginalCola>(tc);
+		else
+			std::printf("[sombras-puras] 0xabe120: bytes distintos (otro gancho ahi?): sin fuentes, las animadas siguen al juego\n");
 	}
 	void* t = nullptr;
 	if (!Parchear(kDibujo, kPrologo, sizeof(kPrologo), sizeof(kPrologo), reinterpret_cast<void*>(&Gancho), &t)) {
