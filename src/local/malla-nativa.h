@@ -207,12 +207,23 @@ inline bool On() {
 inline bool PurasOn() {
 	static const bool on = [] {
 		const char* v   = std::getenv("KYTY_MALLAS_PURAS");
-		const bool  yes = v != nullptr && v[0] == '1' && On();
-		std::printf("[mallas-puras] KYTY_MALLAS_PURAS=%d (malla-nativa %d): %s\n", v != nullptr && v[0] == '1' ? 1 : 0, On() ? 1 : 0,
-		            yes ? "ENCENDIDO: mallas subidas a su VkBuffer al crearlas el juego (0xaa06a0), sin pasar por la cache"
+		const bool  yes = v != nullptr && (v[0] == '1' || v[0] == '2') && On();
+		std::printf("[mallas-puras] KYTY_MALLAS_PURAS=%c (malla-nativa %d): %s\n", v != nullptr ? v[0] : '0', On() ? 1 : 0,
+		            yes ? (v[0] == '2' ? "ENCENDIDO (=2): mallas subidas a su VkBuffer al crearlas el juego (0xaa06a0)"
+		                               : "ENCENDIDO: cada malla a su VkBuffer en su PRIMER uso, preparada en el sitio (sin cache del emulador)")
 		                : "apagado (mallas preparadas en su primer uso de la GPU, como antes)");
 		std::fflush(stdout);
 		return yes;
+	}();
+	return on;
+}
+
+// (MALLAS-PURAS, 12-09b) =2: subida anticipada al crear (log 20261209-053505-528: 1087 MiB en VkBuffer frente a ~70 MB que se
+// dibujan en el log sin PURAS 045741: >90 % no se dibuja). =1: en su primer uso, preparado en el sitio (sin cache).
+inline bool PurasAnticipado() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MALLAS_PURAS");
+		return PurasOn() && v != nullptr && v[0] == '2';
 	}();
 	return on;
 }
@@ -423,6 +434,7 @@ struct Registry {
 	// LeerListo acertadas/falladas y usos de draws que, aun con PURAS, fueron a la cache del emulador (copia duplicada).
 	std::mutex                                  adopt_mx;
 	std::deque<std::pair<uint64_t, uint64_t>>   adopt; // (inicio, gen) preparados por el Preparer, por envolver
+	std::atomic<uint64_t> p_sitio {0}, p_sitio_us {0}, p_sitio_tope {0}; // (=1: preparadas en el sitio en el primer uso)
 	std::atomic<uint64_t> p_enc {0}, p_adopt {0}, p_inval {0}, p_lr_ok {0}, p_lr_miss {0}, p_dup {0}, p_adopt_us {0};
 	// (base del eboot: los llamadores se dan como eboot+X)
 };
@@ -618,9 +630,9 @@ inline void OnBuild(uint64_t mesh) {
 		b.page_lo   = block & ~(Page - 1);
 		b.page_hi   = (end + Page - 1) & ~(Page - 1);
 		b.last_read = std::chrono::steady_clock::now();
-		if (PurasOn()) b.queued = true; // (MALLAS-PURAS: se prepara ya, no en el primer uso)
+		if (PurasAnticipado()) b.queued = true; // (MALLAS-PURAS=2: se prepara ya, no en el primer uso)
 		r.blocks.emplace(block, b); // (se prepara cuando la GPU lo pida: Lookup)
-		if (PurasOn()) {
+		if (PurasAnticipado()) {
 			{
 				std::lock_guard q(r.queue_mutex);
 				r.queue.emplace_back(block, b.gen);
@@ -743,6 +755,7 @@ inline void SoltarCb(void* gpu) { Soltar(gpu); } // (puntero a funcion para RnEn
 // (hilo de render) El bloque que contiene [vaddr, vaddr + size), con su VkBuffer, o nullptr (camino normal). Nunca crea
 // ni sube nada aqui: `finish(pending, plo, bytes, &mapped, &vram)` solo envuelve lo que el hilo Preparer dejo listo
 // (devuelve nullptr si aun no puede: se reintenta en el siguiente uso, sin coste).
+inline void PrepareOne(uint64_t start, uint64_t gen);
 template <typename Finish>
 inline void* Lookup(uint64_t vaddr, uint64_t size, uint64_t* page_lo, Finish&& finish) {
 	auto& r = Get();
@@ -881,6 +894,26 @@ inline void* Lookup(uint64_t vaddr, uint64_t size, uint64_t* page_lo, Finish&& f
 	}
 	if (b.pending == nullptr) {
 		// (primer uso por la GPU: al Preparer; este uso, por el camino normal)
+		// (MALLAS-PURAS=1) Preparada AQUI (lectura del bloque, VRAM visible + memcpy) con tope de 1 ms de cada 16 ms: este uso
+		// ya sale por su VkBuffer y la cache del emulador no hace su copia. Pasado el tope, al Preparer (contado).
+		if (!b.queued && b.budget_fails == 0 && PurasOn() && !PurasAnticipado()) {
+			thread_local auto    ventana = std::chrono::steady_clock::now();
+			thread_local int64_t gastado = 0;
+			const auto           t0      = std::chrono::steady_clock::now();
+			if (t0 - ventana >= std::chrono::milliseconds(16)) ventana = t0, gastado = 0;
+			if (gastado < 1000) {
+				const uint64_t start = it->first, gen = b.gen;
+				b.queued             = true;
+				lock.unlock();
+				PrepareOne(start, gen);
+				const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+				gastado += us;
+				r.p_sitio.fetch_add(1, std::memory_order_relaxed);
+				r.p_sitio_us.fetch_add(static_cast<uint64_t>(us), std::memory_order_relaxed);
+				return Lookup(vaddr, size, page_lo, finish); // (con `pending` listo: se envuelve ya)
+			}
+			r.p_sitio_tope.fetch_add(1, std::memory_order_relaxed);
+		}
 		if (!b.queued) {
 			if (b.budget_fails != 0) {
 				if (std::chrono::steady_clock::now() < b.retry_at) return nullptr;
@@ -1246,7 +1279,7 @@ inline void Tick() {
 			constexpr double MiBd = 1024.0 * 1024.0;
 			std::printf("[mallas-puras] mallas %llu (bloques vivos %llu, en VkBuffer %llu = %.1f MiB, por subir %llu, cola %zu); "
 			            "encoladas al crear %llu, subidas %llu, envueltas %llu (%.1f ms en el render), invalidadas %llu, liberadas "
-			            "%llu, fallidas %llu; busquedas nativas ok %llu / falladas %llu; usos de draw a la cache del emulador "
+			            "%llu, fallidas %llu; preparadas en el sitio %llu (%.1f ms; tope %llu); busquedas nativas ok %llu / falladas %llu; usos de draw a la cache del emulador "
 			            "(duplicado) %llu; VRAM %.1f MiB, RAM de sistema %.1f MiB, RAM del juego devuelta %.1f MiB\n",
 			            static_cast<unsigned long long>(r.meshes.load() - r.freed.load()), static_cast<unsigned long long>(vivos),
 			            static_cast<unsigned long long>(listos), static_cast<double>(bytes) / MiBd,
@@ -1254,6 +1287,8 @@ inline void Tick() {
 			            static_cast<unsigned long long>(r.prepared.load()), static_cast<unsigned long long>(r.p_adopt.load()),
 			            static_cast<double>(r.p_adopt_us.load()) / 1000.0, static_cast<unsigned long long>(r.p_inval.load()),
 			            static_cast<unsigned long long>(r.freed.load()), static_cast<unsigned long long>(r.failed.load()),
+			            static_cast<unsigned long long>(r.p_sitio.load()), static_cast<double>(r.p_sitio_us.load()) / 1000.0,
+			            static_cast<unsigned long long>(r.p_sitio_tope.load()),
 			            static_cast<unsigned long long>(r.p_lr_ok.load()), static_cast<unsigned long long>(r.p_lr_miss.load()),
 			            static_cast<unsigned long long>(r.p_dup.load() + r.miss_first.load()),
 			            static_cast<double>(r.vram_bytes.load()) / MiBd, static_cast<double>(r.sys_bytes.load()) / MiBd,

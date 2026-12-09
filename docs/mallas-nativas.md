@@ -29,7 +29,15 @@ Demon's Souls 01.007.000 (VA del juego). Apagado por defecto; `KYTY_MALLAS_PURAS
   (`0x909890` arena por fotograma; `0x913190`, `0x9f8b30`). La GPU escribe esas salidas cada fotograma: NO son mallas
   puras y quedan fuera (BONI/BONW de la CMesh, las entradas, si son estaticas y entran).
 
-## Diseno (implementado)
+## Modos (12-09b)
+
+- `KYTY_MALLAS_PURAS=1` (por defecto del modo): cada bloque a su VkBuffer en su PRIMER uso por la GPU, preparado en el
+  sitio (lectura + VRAM visible + memcpy, tope 1 ms de cada 16 ms); ese uso ya sale por el VkBuffer y la cache del
+  emulador no copia nada. Pasado el tope, al Preparer (ese uso por la cache, contado como duplicado).
+- `KYTY_MALLAS_PURAS=2`: subida anticipada al crear (abajo). Log 20261209-053505-528: 1087 MiB en VkBuffer frente a
+  ~70 MB que se dibujan (log sin PURAS 045741): >90 % no se dibuja; y 119429 usos llegaron antes de estar listos.
+
+## Diseno (=2, anticipado)
 
 - Registro: el de `MallaNativa` (src/local/malla-nativa.h): un bloque por malla+0x298 y malla+0x2a0, [bloque, fin del
   ultimo V# propio). Alta al volver de `0xaa06a0` (OnBuild), baja en `0xaa1d10` antes del destructor (OnFree).
