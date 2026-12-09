@@ -300,6 +300,10 @@ public:
 	// (F2c) Las texturas de los PS que descartan (RnSombras::g_tex): resuelve las pedidas; con `usadas` (bit por entrada),
 	// comprueba las de la lista y las pasa a lectura. false: alguna cambio o no se puede (descartar la lista).
 	[[nodiscard]] bool RnSombrasTexturas(CommandBuffer& buffer, const uint64_t* usadas);
+	// (escena-pura =2, native/rn/rn-escena-pura.h; dsSombrasNativas.inc) Antes de ejecutar una lista del G-buffer nativo:
+	// 1 no es suya, 2 lista, 0 descartar (el emulador traduce el tramo). Servir: texturas pedidas por el hilo del juego.
+	[[nodiscard]] int EscenaPuraAntes(CommandBuffer& buffer, const uint32_t* packet);
+	void              EscenaPuraServir(CommandBuffer& buffer);
 	// (RENDER-NATIVO F3b, KYTY_RN_PREPASO; rnPrepaso.inc) Lo mismo para la profundidad previa (DepthPrePass): VERIFICAR.
 	[[nodiscard]] bool RnPrepasoAntes(CommandBuffer& buffer, const uint32_t* packet);
 	void               RnPrepasoDespues(CommandBuffer& buffer, const uint32_t* packet);

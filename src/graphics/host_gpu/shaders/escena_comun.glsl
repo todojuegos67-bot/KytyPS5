@@ -1,0 +1,37 @@
+// (escena-pura =2) Funciones de los VS/PS del G-buffer traducidos (tools/rn/escena/tre.py) que no estan en
+// rn_vs2_comun.glsl, escritas como las hace el traductor del emulador (frontend/translate/Convert.cpp):
+//   v_cvt_u32_f32 / v_cvt_i32_f32: ConvertF32To{U,I}32Saturated (NaN y <= 0 -> 0, >= tope -> tope, si no trunc);
+//   v_cvt_pk_u8_f32: el byte (src1 & 3) de src2 = ConvertF32ToU32Saturated(src0, 255, 255, 255) (TRUNCA, como el emulador);
+//   v_cvt_pknorm_u16_f32: packUnorm2x16 (PackUnorm2x16 del emulador).
+uint cvt_u32(float v) {
+	bool  nan_  = isnan(v);
+	bool  low   = v <= 0.0;
+	bool  high  = v >= 4294967296.0;
+	float t     = trunc(v);
+	float safe  = (nan_ || low) ? 0.0 : t;
+	safe        = high ? 4294967040.0 : safe;
+	return high ? 0xffffffffu : uint(safe);
+}
+uint cvt_i32(float v) {
+	bool  nan_ = isnan(v);
+	bool  low  = v <= -2147483648.0;
+	bool  high = v >= 2147483648.0;
+	float t    = trunc(v);
+	float safe = nan_ ? 0.0 : (low ? -2147483648.0 : t);
+	safe       = high ? 2147483520.0 : safe;
+	uint r     = uint(int(safe));
+	r          = low ? 0x80000000u : r;
+	return high ? 0x7fffffffu : r;
+}
+uint cvt_pk_u8(float v, uint sel, uint base) {
+	bool  nan_ = isnan(v);
+	bool  low  = v <= 0.0;
+	bool  high = v >= 255.0;
+	float t    = trunc(v);
+	float safe = (nan_ || low) ? 0.0 : t;
+	safe       = high ? 255.0 : safe;
+	uint  b    = high ? 255u : uint(safe);
+	uint  sh   = (sel & 3u) << 3u;
+	return (base & ~(0xffu << sh)) | (b << sh);
+}
+uint pknorm_u16(float a, float b) { return packUnorm2x16(vec2(a, b)); }

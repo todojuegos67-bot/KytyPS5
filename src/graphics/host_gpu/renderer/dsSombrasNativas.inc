@@ -1966,6 +1966,7 @@ void RenderExecutor::DsNatAlfaProbe(CommandBuffer& buffer, const DsNativoSombras
 // RnEnvio::Enviar del punto o tramo que la cascada asocio.
 // =====================================================================================================================
 #include "native/rn/rn-sombras.h"
+#include "native/rn/rn-escena-pura.h" // (escena-pura =2: el registro de sus listas)
 #include "native/rn/rn-vs2.h" // (sombras16: los programas VS2 y su tabla)
 
 namespace Libs::Graphics {
@@ -3321,6 +3322,42 @@ void RenderExecutor::RnSombrasDespues(CommandBuffer& buffer, const uint32_t* pac
 	p.pixels = uint64_t {R.extent.width} * R.extent.height;
 	p.busy   = true;
 	++R.next;
+}
+
+// (escena-pura =2, native/rn-escena-pura.cpp) Antes de ejecutar una lista del G-buffer nativo en su tramo: 1 = no es suya;
+// 2 = lista; 0 = no se puede ahora (se descarta y el emulador traduce el PM4 del tramo: el juego lo emitio). Las texturas
+// tienen que seguir siendo la vista y el muestreador grabados (RnSombrasTexturas: las vuelve a resolver y las pasa a
+// lectura); los destinos pasan a adjunto con la maquina de estados del emulador (TextureCache::NatLimpiezaTransitar).
+int RenderExecutor::EscenaPuraAntes(CommandBuffer& buffer, const uint32_t* packet) {
+	auto in = EscenaPuraReg::Tomar(packet);
+	if (!in) return 1;
+	if (buffer.IsInvalid() || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active() ||
+	    SkipShader::g_any.load(std::memory_order_relaxed)) {
+		EscenaPuraReg::g_antes_ahora.fetch_add(1, std::memory_order_relaxed);
+		return 0;
+	}
+	const bool usa_tex = std::any_of(in->tex.begin(), in->tex.end(), [](uint64_t w) { return w != 0; });
+	if (!RnSombrasTexturas(buffer, usa_tex ? in->tex.data() : nullptr)) {
+		EscenaPuraReg::g_antes_tex.fetch_add(1, std::memory_order_relaxed);
+		return 0;
+	}
+	auto& cache = m_context.GetTextureCache();
+	for (uint32_t k = 0; k < in->ndst; ++k) {
+		const auto& d = in->dst[k];
+		if (!cache.NatLimpiezaTransitar(d.dir, d.imagen, d.layout, d.acceso, static_cast<void*>(static_cast<VkCommandBuffer>(buffer.Handle())))) {
+			EscenaPuraReg::g_antes_dst.fetch_add(1, std::memory_order_relaxed);
+			return 0;
+		}
+	}
+	EscenaPuraReg::g_antes_ok.fetch_add(1, std::memory_order_relaxed);
+	return 2;
+}
+// (escena-pura =2) Texturas pedidas por el hilo del juego (RnSombras::BuscarTex) sin lista que las resuelva: aqui.
+void RenderExecutor::EscenaPuraServir(CommandBuffer& buffer) {
+	if (buffer.IsInvalid() || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active() ||
+	    SkipShader::g_any.load(std::memory_order_relaxed))
+		return;
+	if (RnSombras::g_tex_pedidas.load(std::memory_order_acquire) != 0) (void)RnSombrasTexturas(buffer, nullptr);
 }
 
 } // namespace Libs::Graphics

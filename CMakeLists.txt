@@ -1000,9 +1000,34 @@ set(gpu_blit_shader_sources
 	"${gpu_tiler_shader_dir}/gpu_rn_vs2_62823ff6.vert"
 	"${gpu_tiler_shader_dir}/gpu_rn_vs2_7e272ed2.vert"
 	"${gpu_tiler_shader_dir}/gpu_rn_vs2_fd43f583.vert"
+	# (escena-pura =2) los VS/PS del G-buffer traducidos (tools/rn/escena/gen.py); incluyen escena_*.glsl
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_2d6edca1.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_3ab9aab6.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_6149f4b7.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_69377197.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_6e9b9bdf.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_7060f8c0.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_81e7fa2d.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_8c1465c8.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_97ff5cd5.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_a117a07b.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_bdbb42aa.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_befcd0c9.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_d648c075.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_dd82a136.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_e34eb189.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_ps_ec30e150.frag"
+	"${gpu_tiler_shader_dir}/gpu_escena_vs_02141df2.vert"
+	"${gpu_tiler_shader_dir}/gpu_escena_vs_1ce3a015.vert"
+	"${gpu_tiler_shader_dir}/gpu_escena_vs_6f21e029.vert"
+	"${gpu_tiler_shader_dir}/gpu_escena_vs_9bac8ec6.vert"
+	"${gpu_tiler_shader_dir}/gpu_escena_vs_9ded19b5.vert"
+	"${gpu_tiler_shader_dir}/gpu_escena_vs_bd5db1a6.vert"
 )
 file(GLOB gpu_blit_shader_includes CONFIGURE_DEPENDS "${gpu_tiler_shader_dir}/rn_vs2_*.glsl")
 list(APPEND gpu_blit_shader_includes "${gpu_tiler_shader_dir}/gpu_piel_pura.glsl")
+file(GLOB gpu_escena_shader_includes CONFIGURE_DEPENDS "${gpu_tiler_shader_dir}/escena_*.glsl")
+list(APPEND gpu_blit_shader_includes ${gpu_escena_shader_includes} "${gpu_tiler_shader_dir}/rn_vs2_comun.glsl")
 foreach(shader_source IN LISTS gpu_blit_shader_sources)
 	get_filename_component(shader_name "${shader_source}" NAME_WE)
 	set(shader_spv "${gpu_blit_generated_dir}/${shader_name}.spv")

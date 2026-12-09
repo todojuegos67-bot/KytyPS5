@@ -3,8 +3,11 @@
 // programas (VS/PS) mas repetidos con su codigo (para traducirlos a GLSL exacto con llvm-mc gfx1013) y los destinos
 // (MRT + profundidad + estado de profundidad). La imagen no cambia: el juego emite todo como siempre.
 //
-// KYTY_ESCENA_PURA: 0 (por defecto) = nada, ningun gancho. 1 = LECTURA. 2 = (aun sin dibujo nativo: se queda en LECTURA y
-// lo dice en el log; el dibujo llega cuando esten traducidos los PS del G-buffer con los datos de esta lectura).
+// KYTY_ESCENA_PURA: 0 (por defecto) = nada, ningun gancho. 1 = LECTURA. 2 = DIBUJO NATIVO de la lista 5 (pase 2): los pares
+// VS/PS traducidos (tools/rn/escena/gen.py -> rn-escena-pura-tablas.h, shaders gpu_escena_*) se graban en Vulkan propio en el
+// hilo del juego y el emulador NO traduce su PM4 (tramo de rn-envio); lo demas lo traduce como siempre. Ver "DIBUJO NATIVO".
+// KYTY_ESCENA_PURA_VERIFICAR=N (desarrollo, APAGADO): 1 de cada N pases el emulador dibuja TAMBIEN lo nativo despues y se
+// comparan 64 pixeles de cada destino del G-buffer (nativo contra emulador): linea "[escena-pura] VERIFICAR".
 //
 // GHIDRA (eboot 01.007.000, proyecto ds):
 //  0xa05430 RenderGBuffer (llamado desde 0xa090e0 en 0xa097d8 / 0xa09835 / 0xa0984e):
@@ -23,6 +26,11 @@
 // si ya hay un "movabs rax, X; jmp rax" (gancho de sombras-puras puesto antes), se encadena: el original es X. Solo mira
 // las llamadas (lista 6, pase 3) y (lista 5, pase 2) con cascada -1; todo lo demas pasa tal cual.
 #include "kernel/memory.h"
+#include "local/mallas-puras.h"
+#include "native/rn/rn-envio.h"
+#include "native/rn/rn-escena-pura-tablas.h"
+#include "native/rn/rn-escena-pura.h"
+#include "native/rn/rn-sombras.h"
 
 #include <algorithm>
 #include <atomic>
@@ -31,7 +39,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
+#include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -295,10 +307,1113 @@ void Clasificar(Cuenta& k, uint64_t e, int32_t pase) {
 	NotaPar(vh, ph, bits & 0x3ffu);
 }
 
+// =====================================================================================================================
+// DIBUJO NATIVO (KYTY_ESCENA_PURA=2): la lista 5 (pase 2) del G-buffer.
+//
+// GHIDRA (eboot 01.007.000) de lo que se usa aqui, ademas de lo de arriba:
+//  0xab57d0: por entrada: carga (obj+0x6c/0x68, 0x8b13f0), obj+0x6d = 1, obj+0xa3 &= ~2; material = obj+0x20 ->
+//    0xa84ee0 (SOLO si cambia respecto a la entrada anterior de ESTA llamada: partir la lista en tramos no pierde nada, cada
+//    llamada vuelve a poner el primero); 0xabc4b0(item[2], rc, e+0x14, e+0x18, item[5]); tabla de usuario EMPAQUETADA
+//    (0x7f9cf0(popcount(mat+0x3f4) * 8)): por cada bit b de mat+0x3f4, en orden, rc[0x16 + b] -> 0x9819d0 (los dos dwords de
+//    usuario = el puntero a la tabla, a todas las etapas); draw 0xaba900 -> 0xac3580 -> 0x914360(ctx, 4, item[4]+0x38 cuenta,
+//    item[4]+0x3c inicio) (DrawIndexOffset).
+//  0xa84de0 (material): 0x914200 programas (mat+0x78+pase*0x38: [0] VS, [4] PS); CB: mat+0x3e4 == 7 -> bloque global
+//    (*(0x2f0a5f8)+0x28/+0x40), mat+0x3d8 == 7 -> 0x9116d0(*(0x2f0a5f8)+0xfc), si no 0x9113a0(ctx, mat+0x4b8): el valor alto
+//    de *(u64)(mat+0x4b8) a los 8 registros de DAT_027832d0+k (CB_BLENDk_CONTROL) y *(u32)(mat+0x4c0) al de DAT_02783000;
+//    rasterizado 0x911900(ctx, ctx+0x1d8/+0x1e8/+0x1f8 segun mat+0x3e0) (como rn-sombras-puras.cpp Rasterizado).
+//  0xa05430 RenderGBuffer: 0x912080(ctx, params[7]+0xc58: 8 RT + profundidad) y 0x911ab0(ctx, *(0x2f0a5f8)+0x298, 0x40):
+//    4 pares {registro, valor}: DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK(_BF) con el byte bajo = 0x40
+//    (STENCILTESTVAL) y OPVAL = 1 (0x911ab0: (ref & 0xff) + 0x1000000 + (valor & 0xffff00)). Log 20261209-113849-693:
+//    0x200 = 0x007007a3 (stencil on, Z on, Z SIN escritura, ZFUNC EQUAL: la profundidad la puso el prepaso), 0x10b =
+//    0x00030030 (ZPASS = REPLACE_TEST en las dos caras), mascaras 0xff.
+//  Destinos (log): RT0..3 = la MISMA imagen (CB_COLOR_BASE 0x02858e00) capas 0..3 (CB_COLOR_VIEW), R32_UINT (INFO 0x50410:
+//    FORMAT 4 COLOR_32, NUMBER_TYPE 4 UINT); RT4 0x02820b00 R16G16 FLOAT (0x40714); RT5 0x027ce000 R16G16B16A16 FLOAT
+//    (0x10040730); 1920x1080 (ATTRIB2 0x01dfc437); profundidad DB_Z_READ_BASE 0x027fab00, Z_32_FLOAT + stencil 8.
+// =====================================================================================================================
+
+constexpr uint32_t kRefStencil = 0x40; // (0xa05430 -> 0x911ab0(ctx, *(0x2f0a5f8)+0x298, 0x40))
+constexpr uint64_t kDatBlend = 0x27832d0, kDatCbB = 0x2783000;     // (0x9113a0)
+constexpr uint64_t kDatPar0  = 0x27834f0, kDatPar1 = 0x27834f8, kDatK = 0x237e4e4; // (0x911900)
+constexpr uint32_t kMaxUbo = 128, kMaxFlujos = 6, kMaxTex = 16;
+constexpr uint64_t kMaxFlujoBytes = uint64_t {16} << 20u;
+
+struct AgcCommandBuffer { // (sce::Agc::CommandBuffer, como demonsSoulsCopy.cpp)
+	uint32_t* bottom;
+	uint32_t* top;
+	uint32_t* cursor_up;
+	uint32_t* cursor_down;
+	void*     callback;
+	void*     user_data;
+	uint32_t  reserved_dw;
+};
+
+bool g_verif_on = false;
+uint32_t g_verif_n = 0;
+
+// ---- motivos de "al juego" en el dibujo nativo ----
+enum MotivoN : uint32_t {
+	NPiel, NTeselado, NAnimada, NCarga, NPrograma, NPar, NBits, NDatos, NCb, NRas, NVsharp, NMalla, NTextura, NIndices,
+	NPipeline, NDestino, NEstado, NSinLista, NOtro, MotivosNN
+};
+constexpr const char* kMotivoN[MotivosNN] = {"piel", "teselado", "animada", "carga", "programa", "par_sin_traducir", "tabla",
+                                             "datos", "cb_mezcla", "rasterizado", "V#", "malla", "textura", "indices", "pipeline",
+                                             "destino", "estado_prof", "sin_lista", "otro"};
+struct CuentaN {
+	std::atomic<uint64_t> pases {0}, entradas {0}, nativos {0}, juego {0}, ns {0}, tramos {0}, tramos_mal {0}, sin_cero {0};
+	std::atomic<uint64_t> motivo[MotivosNN] {};
+	std::atomic<uint64_t> verif_n {0}, verif_px {0}, verif_mal[7] {};
+	std::atomic<uint32_t> cb_reg0 {0}, cb_reg1 {0}, cb_val1 {0};
+};
+CuentaN g_n;
+
+// ---- estado del pase (destinos y profundidad) ----
+struct Pase {
+	EscenaPuraReg::Imagen rt[3], prof; // [0] RT0..3 (capas 0..3), [1] RT4, [2] RT5
+	uint64_t              dir[3] {}, dir_prof = 0;
+	uint32_t              ancho = 0, alto = 0;
+	// profundidad / stencil (VkCompareOp / VkStencilOp)
+	uint32_t zfunc = 0, sten_on = 0, sfunc[2] {}, sfail[2] {}, szpass[2] {}, szfail[2] {}, smask = 0xff, swmask = 0xff;
+	uint32_t z_on = 0, z_wr = 0;
+	uint64_t clave = 0; // (formatos + estado: los pipelines se crean con esto)
+};
+
+uint32_t VkStencilOpDe(uint32_t op, bool& ok) {
+	switch (op) {
+		case 0: return VK_STENCIL_OP_KEEP;
+		case 1: return VK_STENCIL_OP_ZERO;
+		case 3: return VK_STENCIL_OP_REPLACE; // (REPLACE_TEST: con STENCILTESTVAL = la referencia)
+		case 5: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+		case 6: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+		case 7: return VK_STENCIL_OP_INVERT;
+		case 8: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+		case 9: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+		default: ok = false; return VK_STENCIL_OP_KEEP; // (ONES, REPLACE_OP con OPVAL, AND/OR/XOR...: no hay equivalente aqui)
+	}
+}
+
+// Los destinos de params[7]+0xc58 [Ghidra 0xa05430 / 0x912080] y el estado de profundidad [0x911ab0]. false: al juego.
+bool LeerPase(const int64_t* rc, Pase& p, MotivoN& m) {
+	m = NDestino;
+	uint64_t t[10] {};
+	if (!LeeN(t, static_cast<uint64_t>(rc[7]) + 0xc58, sizeof(t))) return false;
+	const uint32_t off = (t[9] & 1u) != 0 ? 0x15cu : 0xdcu;
+	struct Rt { uint64_t dir; uint32_t vista, info, ancho, alto; };
+	Rt rt[6] {};
+	for (uint32_t i = 0; i < 6; ++i) {
+		uint8_t b62 = 0;
+		uint32_t r[34] {};
+		if (t[i] == 0 || !Lee(b62, t[i] + 0x62) || (b62 | 2u) != 3u || !LeeN(r, t[i] + off, sizeof(r))) return false;
+		uint64_t lo = 0, hi = 0;
+		for (uint32_t k = 0; k < 17; ++k) {
+			const uint32_t g = r[2 * k] & 0xffffu, v = r[2 * k + 1];
+			if (g == 0x318) lo = v;
+			else if (g == 0x390) hi = v & 0xffu;
+			else if (g == 0x31b) rt[i].vista = v;
+			else if (g == 0x31c) rt[i].info = v;
+			else if (g == 0x3b0) rt[i].ancho = ((v >> 14u) & 0x3fffu) + 1u, rt[i].alto = (v & 0x3fffu) + 1u;
+		}
+		rt[i].dir = (lo << 8u) | (hi << 40u);
+	}
+	for (uint32_t i = 6; i < 8; ++i) {
+		uint8_t b62 = 0;
+		if (t[i] != 0 && Lee(b62, t[i] + 0x62) && (b62 | 2u) == 3u) return false; // (RT6/RT7 puestos: otro G-buffer)
+	}
+	// RT0..3: una imagen, capas 0..3, COLOR_32 UINT; RT4 16_16 FLOAT; RT5 16_16_16_16 FLOAT (FORMAT [6:2], NUMBER_TYPE [10:8])
+	const auto fmt = [](uint32_t info) { return ((info >> 2u) & 0x1fu) | (((info >> 8u) & 7u) << 8u); };
+	for (uint32_t i = 0; i < 4; ++i)
+		if (rt[i].dir != rt[0].dir || (rt[i].vista & 0x7ffu) != i || fmt(rt[i].info) != (4u | 4u << 8u)) return false;
+	if (fmt(rt[4].info) != (5u | 7u << 8u) || fmt(rt[5].info) != (0xcu | 7u << 8u)) return false;
+	if (rt[0].dir == 0 || rt[4].dir == 0 || rt[5].dir == 0) return false;
+	p.dir[0] = rt[0].dir, p.dir[1] = rt[4].dir, p.dir[2] = rt[5].dir;
+	// profundidad: pares {registro, valor} en +0x1dc (Z_INFO 0x10, STENCIL_INFO 0x11, Z_READ_BASE 0x12 / _HI 0x1a)
+	if (t[8] == 0) return false;
+	uint32_t r[34] {};
+	if (!LeeN(r, t[8] + 0x1dc, sizeof(r))) return false;
+	uint64_t zlo = 0, zhi = 0;
+	uint32_t zinfo = 0, sinfo = 0;
+	for (uint32_t k = 0; k < 17; ++k) {
+		const uint32_t g = r[2 * k] & 0x3ffu, v = r[2 * k + 1];
+		if (g == 0x12) zlo = v;
+		else if (g == 0x1a) zhi = v & 0xffu;
+		else if (g == 0x10) zinfo = v;
+		else if (g == 0x11) sinfo = v;
+	}
+	p.dir_prof = (zlo << 8u) | (zhi << 40u);
+	if (p.dir_prof == 0 || (zinfo & 3u) != 3u) return false; // (Z_32_FLOAT)
+	// imagenes del emulador
+	for (uint32_t i = 0; i < 3; ++i)
+		if (!EscenaPuraReg::Buscar(p.dir[i], false, &p.rt[i])) return false;
+	if (!EscenaPuraReg::Buscar(p.dir_prof, true, &p.prof)) return false;
+	if (p.rt[0].formato != VK_FORMAT_R32_UINT || p.rt[0].capas < 4 || p.rt[1].formato != VK_FORMAT_R16G16_SFLOAT ||
+	    p.rt[2].formato != VK_FORMAT_R16G16B16A16_SFLOAT)
+		return false;
+	p.ancho = p.rt[0].ancho, p.alto = p.rt[0].alto;
+	for (uint32_t i = 1; i < 3; ++i)
+		if (p.rt[i].ancho != p.ancho || p.rt[i].alto != p.alto) return false;
+	if (p.prof.ancho != p.ancho || p.prof.alto != p.alto) return false;
+	// estado de profundidad [0x911ab0]
+	m = NEstado;
+	uint64_t glob = 0;
+	uint32_t ds[8] {};
+	if (!Lee(glob, kEb + kGlob) || !LeeN(ds, glob + 0x298, sizeof(ds))) return false;
+	uint32_t dc = 0, sc = 0, srm = 0;
+	bool     hay[3] {};
+	for (uint32_t k = 0; k < 4; ++k) {
+		const uint32_t g = ds[2 * k] & 0x3ffu, v = ds[2 * k + 1];
+		if (g == 0x200) dc = v, hay[0] = true;
+		else if (g == 0x10b) sc = v, hay[1] = true;
+		else if (g == 0x10c) srm = (kRefStencil & 0xffu) + 0x1000000u + (v & 0xffff00u), hay[2] = true;
+	}
+	if (!hay[0] || !hay[1] || !hay[2]) return false;
+	if (((dc >> 3u) & 1u) != 0) return false; // (DEPTH_BOUNDS)
+	p.sten_on = dc & 1u, p.z_on = (dc >> 1u) & 1u, p.z_wr = (dc >> 2u) & 1u, p.zfunc = (dc >> 4u) & 7u;
+	const bool bf = ((dc >> 7u) & 1u) != 0;
+	p.sfunc[0] = (dc >> 8u) & 7u, p.sfunc[1] = bf ? (dc >> 20u) & 7u : p.sfunc[0];
+	bool ok = true;
+	p.sfail[0]  = VkStencilOpDe(sc & 0xfu, ok), p.szpass[0] = VkStencilOpDe((sc >> 4u) & 0xfu, ok), p.szfail[0] = VkStencilOpDe((sc >> 8u) & 0xfu, ok);
+	p.sfail[1]  = bf ? VkStencilOpDe((sc >> 12u) & 0xfu, ok) : p.sfail[0];
+	p.szpass[1] = bf ? VkStencilOpDe((sc >> 16u) & 0xfu, ok) : p.szpass[0];
+	p.szfail[1] = bf ? VkStencilOpDe((sc >> 20u) & 0xfu, ok) : p.szfail[0];
+	p.smask = (srm >> 8u) & 0xffu, p.swmask = (srm >> 16u) & 0xffu;
+	if (!ok) return false;
+	if (p.sten_on != 0 && p.prof.formato != VK_FORMAT_D32_SFLOAT_S8_UINT) return false; // (stencil en otra imagen: al juego)
+	p.clave = (uint64_t {p.prof.formato} << 48u) ^ (uint64_t {dc} << 16u) ^ (uint64_t {sc} * 0x9E3779B1u) ^ srm;
+	m = NOtro;
+	return true;
+}
+
+// ---- Vulkan propio: layout comun (descriptores empujados) y un pipeline por par, creados en un hilo propio ----
+//  0 UBO del VS, 1 UBO del PS, 2..7 flujos del VS (SSBO), 10..25 texturas del PS (imagen + muestreador).
+struct Vk {
+	std::mutex            mx;
+	bool                  hecho = false, ok = false;
+	VkDescriptorSetLayout set    = VK_NULL_HANDLE;
+	VkPipelineLayout      layout = VK_NULL_HANDLE;
+	// pipelines: clave (par, mascara de escritura, estado del pase) -> pipeline (0 pidiendose, 1 fallido)
+	std::mutex                              pmx;
+	std::vector<std::pair<uint64_t, uint64_t>> pipes;
+	std::deque<std::pair<uint64_t, Pase>>   cola;
+	std::condition_variable                 cv;
+	std::thread                             hilo;
+	std::atomic<uint64_t>                   creados {0}, fallidos {0};
+};
+Vk& g_vk = *new Vk;
+
+bool IniciarVk() {
+	std::lock_guard lk(g_vk.mx);
+	if (g_vk.hecho) return g_vk.ok;
+#if defined(ESCENA_PURA_SPV)
+	const VkDevice dev = RnEnvio::g_dev.device;
+	const auto&    D   = RnEnvio::D();
+	if (dev == VK_NULL_HANDLE) return false;
+	g_vk.hecho = true;
+	const void* const fns[] = {
+	    reinterpret_cast<const void*>(D.vkCreateDescriptorSetLayout), reinterpret_cast<const void*>(D.vkCreatePipelineLayout),
+	    reinterpret_cast<const void*>(D.vkCreateShaderModule),        reinterpret_cast<const void*>(D.vkDestroyShaderModule),
+	    reinterpret_cast<const void*>(D.vkCreateGraphicsPipelines),   reinterpret_cast<const void*>(D.vkCreateImageView),
+	    reinterpret_cast<const void*>(D.vkDestroyImageView),          reinterpret_cast<const void*>(D.vkCmdBeginRendering),
+	    reinterpret_cast<const void*>(D.vkCmdEndRendering),           reinterpret_cast<const void*>(D.vkCmdBindPipeline),
+	    reinterpret_cast<const void*>(D.vkCmdSetViewport),            reinterpret_cast<const void*>(D.vkCmdSetScissor),
+	    reinterpret_cast<const void*>(D.vkCmdSetCullMode),            reinterpret_cast<const void*>(D.vkCmdSetFrontFace),
+	    reinterpret_cast<const void*>(D.vkCmdSetDepthBiasEnable),     reinterpret_cast<const void*>(D.vkCmdSetDepthBias),
+	    reinterpret_cast<const void*>(D.vkCmdPushDescriptorSetKHR),   reinterpret_cast<const void*>(D.vkCmdBindIndexBuffer),
+	    reinterpret_cast<const void*>(D.vkCmdDrawIndexed),            reinterpret_cast<const void*>(D.vkCmdPipelineBarrier2),
+	    reinterpret_cast<const void*>(D.vkCmdCopyImageToBuffer)};
+	for (size_t i = 0; i < sizeof(fns) / sizeof(fns[0]); ++i)
+		if (fns[i] == nullptr) {
+			std::printf("[escena-pura] funcion de Vulkan %zu sin cargar en el dispatcher: todo al juego\n", i);
+			std::fflush(stdout);
+			return false;
+		}
+	std::vector<VkDescriptorSetLayoutBinding> b;
+	b.push_back({0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr});
+	b.push_back({1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
+	for (uint32_t k = 0; k < kMaxFlujos; ++k) b.push_back({2 + k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr});
+	for (uint32_t k = 0; k < kMaxTex; ++k)
+		b.push_back({10 + k, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
+	VkDescriptorSetLayoutCreateInfo si {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+	si.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+	si.bindingCount = static_cast<uint32_t>(b.size());
+	si.pBindings    = b.data();
+	if (D.vkCreateDescriptorSetLayout(dev, &si, nullptr, &g_vk.set) != VK_SUCCESS) return false;
+	VkPipelineLayoutCreateInfo li {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+	li.setLayoutCount = 1;
+	li.pSetLayouts    = &g_vk.set;
+	if (D.vkCreatePipelineLayout(dev, &li, nullptr, &g_vk.layout) != VK_SUCCESS) return false;
+	g_vk.ok = true;
+	std::printf("[escena-pura] Vulkan propio listo (%u programas, %u pares traducidos)\n", EscenaPuraT::ProgsN, EscenaPuraT::ParesN);
+	std::fflush(stdout);
+	return true;
+#else
+	g_vk.hecho = true;
+	return false;
+#endif
+}
+
+// Clave de pipeline: par (8 bits), mascara de escritura de los 6 destinos (24 bits), estado del pase (hash).
+uint64_t ClavePipe(uint32_t par, uint32_t wmask, uint64_t pase) { return ((pase * 0x9E3779B97F4A7C15ull) & ~0xffffffffull) | (uint64_t {wmask} << 8u) | par; }
+
+VkPipeline CrearPipeline(uint32_t par, uint32_t wmask, const Pase& p) {
+	const VkDevice dev = RnEnvio::g_dev.device;
+	const auto&    D   = RnEnvio::D();
+	const auto&    vs  = EscenaPuraT::kProgs[EscenaPuraT::kPares[par].vi];
+	const auto&    ps  = EscenaPuraT::kProgs[EscenaPuraT::kPares[par].pi];
+	if (vs.spv == nullptr || ps.spv == nullptr) return VK_NULL_HANDLE;
+	VkShaderModule           m[2] {};
+	VkShaderModuleCreateInfo mi {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+	mi.codeSize = vs.spv_bytes;
+	mi.pCode    = vs.spv;
+	if (D.vkCreateShaderModule(dev, &mi, nullptr, &m[0]) != VK_SUCCESS) return VK_NULL_HANDLE;
+	mi.codeSize = ps.spv_bytes;
+	mi.pCode    = ps.spv;
+	if (D.vkCreateShaderModule(dev, &mi, nullptr, &m[1]) != VK_SUCCESS) {
+		D.vkDestroyShaderModule(dev, m[0], nullptr);
+		return VK_NULL_HANDLE;
+	}
+	VkPipelineShaderStageCreateInfo st[2] {};
+	for (uint32_t i = 0; i < 2; ++i) {
+		st[i].sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		st[i].stage  = i == 0 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+		st[i].module = m[i];
+		st[i].pName  = "main";
+	}
+	VkPipelineVertexInputStateCreateInfo   vi {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+	VkPipelineInputAssemblyStateCreateInfo ia {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	VkPipelineViewportStateCreateInfo vp {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+	vp.viewportCount = 1;
+	vp.scissorCount  = 1;
+	VkPipelineRasterizationStateCreateInfo rs {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+	rs.polygonMode = VK_POLYGON_MODE_FILL;
+	rs.lineWidth   = 1.0f;
+	VkPipelineMultisampleStateCreateInfo ms {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+	ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+	VkPipelineDepthStencilStateCreateInfo ds {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+	ds.depthTestEnable   = p.z_on != 0 ? VK_TRUE : VK_FALSE;
+	ds.depthWriteEnable  = p.z_wr != 0 ? VK_TRUE : VK_FALSE;
+	ds.depthCompareOp    = static_cast<VkCompareOp>(p.zfunc);
+	ds.stencilTestEnable = p.sten_on != 0 ? VK_TRUE : VK_FALSE;
+	VkStencilOpState* so[2] = {&ds.front, &ds.back};
+	for (uint32_t f = 0; f < 2; ++f) {
+		so[f]->failOp      = static_cast<VkStencilOp>(p.sfail[f]);
+		so[f]->passOp      = static_cast<VkStencilOp>(p.szpass[f]);
+		so[f]->depthFailOp = static_cast<VkStencilOp>(p.szfail[f]);
+		so[f]->compareOp   = static_cast<VkCompareOp>(p.sfunc[f]);
+		so[f]->compareMask = p.smask;
+		so[f]->writeMask   = p.swmask;
+		so[f]->reference   = kRefStencil;
+	}
+	VkPipelineColorBlendAttachmentState at[6] {};
+	for (uint32_t i = 0; i < 6; ++i) at[i].colorWriteMask = (wmask >> (4u * i)) & 0xfu;
+	VkPipelineColorBlendStateCreateInfo cbs {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+	cbs.attachmentCount = 6;
+	cbs.pAttachments    = at;
+	const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS,
+	                              VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE};
+	VkPipelineDynamicStateCreateInfo dy {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+	dy.dynamicStateCount = static_cast<uint32_t>(sizeof(dyn) / sizeof(dyn[0]));
+	dy.pDynamicStates    = dyn;
+	const VkFormat colores[6] = {VK_FORMAT_R32_UINT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_UINT,
+	                             static_cast<VkFormat>(p.rt[1].formato), static_cast<VkFormat>(p.rt[2].formato)};
+	VkPipelineRenderingCreateInfo rend {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+	rend.colorAttachmentCount    = 6;
+	rend.pColorAttachmentFormats = colores;
+	rend.depthAttachmentFormat   = static_cast<VkFormat>(p.prof.formato);
+	rend.stencilAttachmentFormat = p.prof.formato == VK_FORMAT_D32_SFLOAT_S8_UINT ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_UNDEFINED;
+	VkGraphicsPipelineCreateInfo pc {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+	pc.pNext               = &rend;
+	pc.stageCount          = 2;
+	pc.pStages             = st;
+	pc.pVertexInputState   = &vi;
+	pc.pInputAssemblyState = &ia;
+	pc.pViewportState      = &vp;
+	pc.pRasterizationState = &rs;
+	pc.pMultisampleState   = &ms;
+	pc.pDepthStencilState  = &ds;
+	pc.pColorBlendState    = &cbs;
+	pc.pDynamicState       = &dy;
+	pc.layout              = g_vk.layout;
+	VkPipeline     pipe = VK_NULL_HANDLE;
+	const VkResult r    = D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pc, nullptr, &pipe);
+	D.vkDestroyShaderModule(dev, m[0], nullptr);
+	D.vkDestroyShaderModule(dev, m[1], nullptr);
+	return r == VK_SUCCESS ? pipe : VK_NULL_HANDLE;
+}
+
+// Hilo propio de creacion de pipelines (nunca en el hilo del juego: sin tirones). Hasta que esta, ese par va al juego.
+void HiloPipes() {
+	for (;;) {
+		std::pair<uint64_t, Pase> t;
+		{
+			std::unique_lock lk(g_vk.pmx);
+			g_vk.cv.wait(lk, [] { return !g_vk.cola.empty(); });
+			t = g_vk.cola.front();
+			g_vk.cola.pop_front();
+		}
+		const VkPipeline pp = CrearPipeline(static_cast<uint32_t>(t.first & 0xffu), static_cast<uint32_t>((t.first >> 8u) & 0xffffffu), t.second);
+		(pp != VK_NULL_HANDLE ? g_vk.creados : g_vk.fallidos).fetch_add(1, std::memory_order_relaxed);
+		std::lock_guard lk(g_vk.pmx);
+		for (auto& e: g_vk.pipes)
+			if (e.first == t.first) e.second = pp != VK_NULL_HANDLE ? reinterpret_cast<uint64_t>(pp) : 1u;
+	}
+}
+// El pipeline listo (o nulo: pedido / fallido).
+VkPipeline Pipeline(uint32_t par, uint32_t wmask, const Pase& p) {
+	const uint64_t k = ClavePipe(par, wmask, p.clave);
+	std::lock_guard lk(g_vk.pmx);
+	for (const auto& e: g_vk.pipes)
+		if (e.first == k) return e.second > 1u ? reinterpret_cast<VkPipeline>(e.second) : VK_NULL_HANDLE;
+	g_vk.pipes.push_back({k, 0});
+	g_vk.cola.push_back({k, p});
+	if (!g_vk.hilo.joinable()) {
+		g_vk.hilo = std::thread(HiloPipes);
+		g_vk.hilo.detach();
+	}
+	g_vk.cv.notify_one();
+	return VK_NULL_HANDLE;
+}
+
+// ---- un draw descrito ----
+struct Tex {
+	VkImageView vista = VK_NULL_HANDLE;
+	VkSampler   mu    = VK_NULL_HANDLE;
+};
+struct Flujo {
+	VkBuffer     b = VK_NULL_HANDLE;
+	VkDeviceSize o = 0, n = 0;
+};
+struct Dib {
+	uint8_t      par = 0;
+	VkPipeline   pipe = VK_NULL_HANDLE;
+	VkBuffer     ib = VK_NULL_HANDLE;
+	VkDeviceSize io = 0;
+	uint32_t     cuenta = 0, inicio = 0, isz = 2;
+	uint32_t     cull = 0, cara = 0, bias = 0;
+	float        cte = 0, pend = 0;
+	uint32_t     uv[kMaxUbo] {}, up[kMaxUbo] {};
+	uint16_t     nuv = 0, nup = 0;
+	Flujo        fl[kMaxFlujos] {};
+	uint8_t      nfl = 0, ntx = 0;
+	Tex          tx[kMaxTex] {};
+	uint16_t     txi[kMaxTex] {}; // (su entrada en RnSombras::g_tex: el hilo de render la vuelve a resolver antes de ejecutar)
+};
+
+// Rasterizado del material (bloque ctx+0x1d8/+0x1e8/+0x1f8 segun mat+0x3e0) [Ghidra 0xa84de0 / 0x911900 / 0x902350]
+// (igual que rn-sombras-puras.cpp; la constante y la pendiente del sesgo como renderDraw.cpp para formatos float).
+bool Rasterizado(const int64_t* rc, uint32_t sel, Dib& d) {
+	uint32_t       blk[4] {};
+	const uint64_t ctx = static_cast<uint64_t>(rc[0]);
+	uint32_t       p0 = 0, p1 = 0;
+	float          k  = 0;
+	if (!LeeN(blk, ctx + 0x1d8 + 0x10ull * sel, sizeof(blk)) || !Lee(p0, kEb + kDatPar0) || !Lee(p1, kEb + kDatPar1) || !Lee(k, kEb + kDatK))
+		return false;
+	const uint32_t modo = blk[1];
+	float          lo = 0, hi = 0;
+	std::memcpy(&lo, &blk[2], 4);
+	std::memcpy(&hi, &blk[3], 4);
+	float          escala = 0, desp = 0;
+	const uint32_t r0 = p0 & 0x3ffu, r1 = p1 & 0x3ffu;
+	if (r0 == 0x2e0 && r1 == 0x2e1) escala = hi * k, desp = lo;
+	else if (r0 == 0x2e1 && r1 == 0x2e0) desp = hi * k, escala = lo;
+	else return false;
+	const bool cf = (modo & 1u) != 0, cbk = (modo & 2u) != 0;
+	d.bias = ((((modo >> 11u) & 1u) != 0 && !cf) || (((modo >> 12u) & 1u) != 0 && !cbk)) ? 1u : 0u;
+	d.cull = (cf ? VK_CULL_MODE_FRONT_BIT : 0u) | (cbk ? VK_CULL_MODE_BACK_BIT : 0u);
+	d.cara = (modo & 4u) != 0 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	d.cte  = desp;
+	d.pend = escala / 16.0f;
+	return true;
+}
+
+// Formatos de bufer: bytes de un elemento (como RnVs2::FmtBytes).
+uint32_t FmtBytes(uint32_t f) {
+	if (f == 0 || f > 77) return 0;
+	if (f <= 6) return 1;
+	if (f <= 19) return 2;
+	if (f <= 61) return 4;
+	if (f <= 71) return 8;
+	if (f <= 74) return 12;
+	return 16;
+}
+
+// Lo que un programa (VS o PS) lee de memoria por su tabla (rn-escena-pura-tablas.h), con la tabla de usuario LOCAL `pk`
+// (lo que 0xab57d0 empaqueta para este draw). s10 = 0 (una instancia; fila = elemento 0, como sombras-puras).
+struct Fijadas {
+	std::vector<void*> b; // (VkBuffer de MallasPuras fijados)
+};
+bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, uint32_t* ubo, uint16_t& nubo, Dib& d, bool vs,
+               Fijadas& fj, MotivoN& m) {
+	if (pr.np > 12 || pr.ubo_dw > kMaxUbo || pr.nt > kMaxTex || pr.flujos > kMaxFlujos) return m = NOtro, false;
+	uint64_t ptr[13] {};
+	const auto leer = [&](uint32_t p, uint32_t off, void* out, uint32_t n) -> bool {
+		if (p == 0) {
+			if (off + n > npk * 8u) return false;
+			std::memcpy(out, reinterpret_cast<const uint8_t*>(pk) + off, n);
+			return true;
+		}
+		return LeeN(out, ptr[p] + off, n);
+	};
+	for (uint32_t k = 0; k < pr.np; ++k) {
+		uint64_t v = 0;
+		if (pr.p[k].base > k || !leer(pr.p[k].base, pr.p[k].off, &v, 8) || (v & M48) == 0) return m = NDatos, false;
+		ptr[k + 1] = v & M48;
+	}
+	nubo = pr.ubo_dw;
+	std::memset(ubo, 0, 4u * pr.ubo_dw);
+	// datos escalares: un tramo por puntero (como RnVs2::Describir)
+	for (uint32_t p = 0; p <= pr.np; ++p) {
+		uint32_t lo = ~0u, hi = 0;
+		for (uint32_t k = 0; k < pr.nd; ++k)
+			if (pr.d[k].ptr == p) lo = std::min<uint32_t>(lo, pr.d[k].off), hi = std::max<uint32_t>(hi, pr.d[k].off + 4u);
+		if (lo > hi) continue;
+		uint32_t buf[512];
+		if (hi - lo > sizeof(buf)) {
+			for (uint32_t k = 0; k < pr.nd; ++k)
+				if (pr.d[k].ptr == p && !leer(p, pr.d[k].off, &ubo[pr.d[k].ubo], 4)) return m = NDatos, false;
+			continue;
+		}
+		if (!leer(p, lo, buf, hi - lo)) return m = NDatos, false;
+		for (uint32_t k = 0; k < pr.nd; ++k)
+			if (pr.d[k].ptr == p) std::memcpy(&ubo[pr.d[k].ubo], reinterpret_cast<const uint8_t*>(buf) + (pr.d[k].off - lo), 4);
+	}
+	// V#: fila de la instancia al UBO; flujo -> VkBuffer de MallasPuras (SSBO) y su registro en el UBO
+	for (uint32_t k = 0; k < pr.nv; ++k) {
+		const auto& v = pr.v[k];
+		uint32_t    w[4];
+		if (!leer(v.ptr, v.off, w, sizeof(w))) return m = NVsharp, false;
+		const uint64_t base   = (w[0] | uint64_t {w[1] & 0xffffu} << 32u);
+		const uint32_t stride = (w[1] >> 16u) & 0x3fffu, nrec = w[2];
+		if ((w[3] >> 23u & 1u) != 0 || (w[1] >> 31u & 1u) != 0) return m = NVsharp, false; // (ADD_TID / swizzle)
+		if (v.fila != 0) {
+			if (v.ubo + (v.bytes + 3u) / 4u > pr.ubo_dw) return m = NOtro, false;
+			if (nrec > 0 && !LeeN(&ubo[v.ubo], base, v.bytes)) return m = NVsharp, false; // (fila 0; fuera del V#: a 0)
+			continue;
+		}
+		if (!vs || v.flujo >= kMaxFlujos || (base & 3u) != 0) return m = NVsharp, false;
+		uint32_t ext = std::max<uint32_t>(stride, v.bytes);
+		if (v.fmt != 0) {
+			const uint32_t f = (w[3] >> 12u) & 0x7fu, fb = FmtBytes(f);
+			if (fb == 0) return m = NVsharp, false;
+			ext = std::max(ext, fb);
+			for (uint32_t o = 0; o < 4; ++o) {
+				const uint32_t sel = (w[3] >> (3u * o)) & 7u;
+				if (sel == 2u || sel == 3u) return m = NVsharp, false;
+			}
+		}
+		const uint64_t bytes = nrec == 0 ? 4u : (stride == 0 ? uint64_t {nrec} : uint64_t {nrec - 1u} * stride + ext);
+		if (bytes > kMaxFlujoBytes) return m = NMalla, false;
+		const MallasPuras::Vista vv = MallasPuras::Buscar(base, bytes);
+		if (!vv) {
+			MallasPuras::Pedir(base, bytes);
+			return m = NMalla, false;
+		}
+		fj.b.push_back(vv.buffer);
+		const VkDeviceSize al = vv.offset & ~VkDeviceSize {255};
+		d.fl[v.flujo] = {reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vv.buffer)), al, (vv.offset - al) + bytes};
+		d.nfl = std::max<uint8_t>(d.nfl, static_cast<uint8_t>(v.flujo + 1u));
+		ubo[v.ubo + 0] = static_cast<uint32_t>(vv.offset - al);
+		ubo[v.ubo + 1] = stride;
+		ubo[v.ubo + 2] = nrec;
+		ubo[v.ubo + 3] = w[3];
+	}
+	ubo[pr.ubo_s10] = 0; // (s10: una instancia, elemento 0)
+	// T#/S# -> vista + muestreador de la cache de texturas (servicio de RnSombras::g_tex: el hilo de render las resuelve)
+	// (una lectura por puntero: los T#/S# de un material estan juntos en su tabla)
+	uint8_t  tb[13][1024];
+	uint32_t tlo[13], thi[13];
+	for (uint32_t p = 0; p <= pr.np; ++p) tlo[p] = ~0u, thi[p] = 0;
+	for (uint32_t k = 0; k < pr.nt; ++k) {
+		const auto& t = pr.t[k];
+		tlo[t.tptr] = std::min<uint32_t>(tlo[t.tptr], t.toff), thi[t.tptr] = std::max<uint32_t>(thi[t.tptr], t.toff + 32u);
+		tlo[t.sptr] = std::min<uint32_t>(tlo[t.sptr], t.soff), thi[t.sptr] = std::max<uint32_t>(thi[t.sptr], t.soff + 16u);
+	}
+	for (uint32_t p = 0; p <= pr.np; ++p)
+		if (tlo[p] < thi[p] && (thi[p] - tlo[p] > sizeof(tb[p]) || !leer(p, tlo[p], tb[p], thi[p] - tlo[p]))) return m = NTextura, false;
+	for (uint32_t k = 0; k < pr.nt; ++k) {
+		const auto& t = pr.t[k];
+		uint32_t    tw[8], sw[4];
+		if (t.dim != 2) return m = NTextura, false;
+		std::memcpy(tw, tb[t.tptr] + (t.toff - tlo[t.tptr]), sizeof(tw));
+		std::memcpy(sw, tb[t.sptr] + (t.soff - tlo[t.sptr]), sizeof(sw));
+		uint64_t vista = 0, mu = 0;
+		const int i = RnSombras::BuscarTex(tw, sw, vista, mu, 2);
+		if (i < 0 || vista == 0 || mu == 0) {
+			EscenaPuraReg::g_servir.store(1, std::memory_order_release);
+			return m = NTextura, false;
+		}
+		d.tx[k]  = {reinterpret_cast<VkImageView>(vista), reinterpret_cast<VkSampler>(mu)};
+		d.txi[k] = static_cast<uint16_t>(i);
+		d.ntx    = static_cast<uint8_t>(k + 1u);
+	}
+	return true;
+}
+
+// Una entrada de la lista 5: true = descrita para el dibujo nativo. Solo lecturas de la RAM del juego.
+bool Anotar(const int64_t* rc, int32_t pase, const Pase& ps, uint64_t e, Dib& d, Fijadas& fj, MotivoN& m) {
+	uint64_t item = 0, it[6] {};
+	int32_t  sub_i = 0;
+	uint32_t flags = 0;
+	m = NOtro;
+	if (!Lee(item, e + 8) || !LeeN(it, item, sizeof(it)) || !Lee(sub_i, e + 0x14) || !Lee(flags, e + 0x18)) return false;
+	const uint64_t obj = it[0], mesh = it[2], drw = it[4], ins = it[5];
+	uint64_t       mat = 0, mflags = 0, subs = 0;
+	if (!Lee(mat, obj + 0x20) || !Lee(mflags, mesh + 0x198) || !Lee(subs, mesh + 0x130)) return false;
+	if ((mflags & 0x10u) != 0) return m = NPiel, false;
+	if ((flags & 8u) != 0) return m = NTeselado, false;
+	if (sub_i < 0) return false;
+	const uint64_t sub = subs + static_cast<uint64_t>(sub_i) * 0x48;
+	uint64_t       anim = 0, part = 0, cmesh = 0;
+	if (!Lee(anim, sub + 0x38) || !Lee(part, sub + 0x20) || !Lee(cmesh, part + 0x70) || cmesh == 0) return false;
+	if (anim != 0) {
+		uint32_t st[2] {};
+		if (!LeeN(st, anim + 0x1c, 8)) return false;
+		if ((st[0] | st[1]) != 0) return m = NAnimada, false; // (vertices por fotograma: 0x9f80a0)
+	}
+	uint8_t est6c = 0;
+	int32_t est68 = 0;
+	if (!Lee(est6c, obj + 0x6c) || !Lee(est68, obj + 0x68)) return false;
+	if (est6c != 0x0b && est68 == 0) return m = NCarga, false;
+	// programas -> par traducido
+	const uint64_t prog = mat + 0x78 + static_cast<uint64_t>(static_cast<uint32_t>(pase)) * 0x38;
+	uint64_t       vs = 0, psh = 0, vh = 0, ph = 0, vc = 0, pc = 0;
+	uint32_t       vdw = 0, pdw = 0, bits = 0;
+	if (!Lee(vs, prog) || !Lee(psh, prog + 0x20) || !Programa(vs, vh, vdw, vc) || !Programa(psh, ph, pdw, pc) || !Lee(bits, mat + 0x3f4))
+		return m = NPrograma, false;
+	uint32_t par = EscenaPuraT::ParesN;
+	for (uint32_t i = 0; i < EscenaPuraT::ParesN; ++i)
+		if (EscenaPuraT::kPares[i].vs == vh && EscenaPuraT::kPares[i].ps == ph) par = i;
+	if (par == EscenaPuraT::ParesN) return m = NPar, false;
+	const auto& PV = EscenaPuraT::kProgs[EscenaPuraT::kPares[par].vi];
+	const auto& PP = EscenaPuraT::kProgs[EscenaPuraT::kPares[par].pi];
+	if (PV.dw != vdw || PP.dw != pdw) return m = NPar, false;
+	d.par = static_cast<uint8_t>(par);
+	// CB del material [Ghidra 0xa84de0 -> 0x9113a0(ctx, mat+0x4b8)]: sin mezcla y el registro de DAT_02783000 conocido
+	int32_t m3e4 = 0, m3d8 = 0, m3e0 = 0;
+	if (!Lee(m3e4, mat + 0x3e4) || !Lee(m3d8, mat + 0x3d8) || !Lee(m3e0, mat + 0x3e0)) return false;
+	if (m3e4 == 7 || m3d8 == 7) return m = NCb, false;
+	uint64_t cb0 = 0;
+	uint32_t cb1 = 0, rb = 0, rc1 = 0;
+	if (!Lee(cb0, mat + 0x4b8) || !Lee(cb1, mat + 0x4c0) || !Lee(rb, kEb + kDatBlend) || !Lee(rc1, kEb + kDatCbB)) return m = NCb, false;
+	g_n.cb_reg0.store(rb, std::memory_order_relaxed), g_n.cb_reg1.store(rc1, std::memory_order_relaxed), g_n.cb_val1.store(cb1, std::memory_order_relaxed);
+	const uint32_t blend = static_cast<uint32_t>(cb0 >> 32u);
+	if (((rb & 0x3ffu) < 0x1e0u || (rb & 0x3ffu) > 0x1e7u) || ((blend >> 30u) & 1u) != 0) return m = NCb, false; // (CB_BLENDk_CONTROL.ENABLE)
+	uint32_t wmask = 0;
+	{
+		uint32_t exp = 0; // (lo que exporta el PS: su mascara de MRT en la tabla)
+		for (uint32_t t = 0; t < 6; ++t)
+			if (((PP.mrt >> t) & 1u) != 0) exp |= (t < 4 ? 0x1u : t == 4 ? 0x3u : 0xfu) << (4u * t);
+		const uint32_t r = rc1 & 0x3ffu;
+		if (r == 0x8e) { // CB_TARGET_MASK: nibble por destino
+			wmask = exp & cb1;
+		} else if (r == 0x202) { // CB_COLOR_CONTROL: MODE normal y ROP3 copia
+			if (((cb1 >> 4u) & 7u) != 1u || ((cb1 >> 16u) & 0xffu) != 0xccu) return m = NCb, false;
+			wmask = exp;
+		} else {
+			return m = NCb, false;
+		}
+	}
+	if (!Rasterizado(rc, m3e0 == 2 ? 2u : m3e0 == 1 ? 1u : 0u, d)) return m = NRas, false;
+	// tabla de usuario empaquetada [Ghidra 0xab57d0 + 0xabc4b0/0x9f80a0/0xa2c160/0xa84ee0 como rn-sombras-puras.cpp]
+	uint64_t       pk[10] {};
+	uint32_t       npk = 0;
+	uint64_t       vt = 0;
+	if (!Lee(vt, cmesh + 0x238 + 0x58)) return m = NBits, false;
+	bits &= 0x3ffu;
+	for (uint32_t b = 0; b < 10; ++b) {
+		if (((bits >> b) & 1u) == 0) continue;
+		uint64_t x = static_cast<uint64_t>(rc[0x16 + b]);
+		if (b == 0) x = vt;
+		else if (b == 3) {
+			if (!Lee(x, mesh + 0xa8)) return m = NBits, false;
+		} else if (b == 4) {
+			int32_t m510 = 0;
+			if (!Lee(m510, mat + 0x510) || m510 == 0 || !Lee(x, mat + 0x4e8)) return m = NBits, false;
+		} else if (b == 6) {
+			uint64_t p40 = 0, glob = 0;
+			if (!Lee(p40, sub + 0x40)) return m = NBits, false;
+			if (p40 == 0 && (!Lee(glob, kEb + kGlob) || !Lee(p40, glob + 0x580))) return m = NBits, false;
+			if (!Lee(x, p40 + 8)) return m = NBits, false;
+		} else if (b == 9) {
+			if (ins == 0 || !Lee(x, ins + 8)) return m = NBits, false;
+		} else if (b == 2 || b == 5 || b == 7) {
+			// (ningun draw los toca: los del pase, ya en rc)
+		}
+		pk[npk++] = x & M48;
+	}
+	// indices [Ghidra 0xaba900 -> 0x914360; 0xaa1e20: 32 bits si (dword +4 & 0x3fff0000) == 0x40000]
+	uint32_t iv1 = 0;
+	if (!Lee(iv1, cmesh + 8 + 4) || !Lee(d.cuenta, drw + 0x38) || !Lee(d.inicio, drw + 0x3c)) return m = NIndices, false;
+	d.isz = (iv1 & 0x3fff0000u) == 0x40000u ? 4u : 2u;
+	if (d.cuenta != 0) {
+		uint64_t                 ibytes = 0;
+		const MallasPuras::Vista vi     = MallasPuras::BuscarRanura(cmesh, 0, &ibytes);
+		if (!vi) {
+			MallasPuras::PedirRanura(cmesh, 0);
+			return m = NMalla, false;
+		}
+		fj.b.push_back(vi.buffer);
+		if ((uint64_t {d.inicio} + d.cuenta) * d.isz > ibytes || vi.offset % d.isz != 0) return m = NIndices, false;
+		d.ib = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vi.buffer));
+		d.io = vi.offset;
+		if (d.ib == VK_NULL_HANDLE) return m = NMalla, false;
+	}
+	if (!Describir(PV, pk, npk, d.uv, d.nuv, d, true, fj, m)) return false;
+	if (!Describir(PP, pk, npk, d.up, d.nup, d, false, fj, m)) return false;
+	d.pipe = Pipeline(par, wmask, ps);
+	if (d.pipe == VK_NULL_HANDLE) return m = NPipeline, false;
+	return true;
+}
+
+// ---- grabacion de un tramo (lista de rn-envio) ----
+void DestruirVista(void* v) {
+	if (v != nullptr && RnEnvio::g_dev.device != VK_NULL_HANDLE)
+		RnEnvio::D().vkDestroyImageView(RnEnvio::g_dev.device, reinterpret_cast<VkImageView>(v), nullptr);
+}
+VkImageView Vista(RnEnvio::Lista* l, uint64_t imagen, VkFormat f, uint32_t capa, VkImageAspectFlags asp) {
+	VkImageViewCreateInfo ci {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+	ci.image            = reinterpret_cast<VkImage>(imagen);
+	ci.viewType         = VK_IMAGE_VIEW_TYPE_2D;
+	ci.format           = f;
+	ci.subresourceRange = {asp, 0, 1, capa, 1};
+	VkImageView v       = VK_NULL_HANDLE;
+	if (RnEnvio::D().vkCreateImageView(RnEnvio::g_dev.device, &ci, nullptr, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
+	RnEnvio::AlReciclar(l, &DestruirVista, reinterpret_cast<void*>(v));
+	return v;
+}
+
+// (verificacion de desarrollo) muestras de los 6 destinos: 64 pixeles en rejilla, 4 bytes (RT0..3, RT4) / 8 bytes (RT5)
+constexpr uint32_t kMuestras = 64;
+struct Verif {
+	VkBuffer              b[2] {};
+	VmaAllocation         a[2] {};
+	void*                 cpu[2] {};
+	std::atomic<int>      refs {0};    // (listas que la usan: la ultima en reciclarse compara y la suelta)
+	std::atomic<bool>     b_ok {false}; // (la lista B se asocio: hay copia del emulador)
+};
+constexpr VkDeviceSize kVerifBytes = kMuestras * (5 * 4 + 8);
+void CopiarMuestras(VkCommandBuffer cb, const Pase& p, VkBuffer dst) {
+	const auto& D = RnEnvio::D();
+	VkImageMemoryBarrier2 ib[3] {};
+	for (uint32_t i = 0; i < 3; ++i) {
+		ib[i].sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+		ib[i].srcStageMask        = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+		ib[i].srcAccessMask       = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+		ib[i].dstStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+		ib[i].dstAccessMask       = VK_ACCESS_2_TRANSFER_READ_BIT;
+		ib[i].oldLayout           = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		ib[i].newLayout           = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		ib[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		ib[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		ib[i].image               = reinterpret_cast<VkImage>(p.rt[i].imagen);
+		ib[i].subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, i == 0 ? 4u : 1u};
+	}
+	VkDependencyInfo di {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+	di.imageMemoryBarrierCount = 3;
+	di.pImageMemoryBarriers    = ib;
+	D.vkCmdPipelineBarrier2(cb, &di);
+	VkBufferImageCopy rg[kMuestras];
+	VkDeviceSize      at = 0;
+	for (uint32_t i = 0; i < 6; ++i) {
+		const uint32_t img = i < 4 ? 0u : i - 3u, bpp = i == 5 ? 8u : 4u;
+		for (uint32_t k = 0; k < kMuestras; ++k) {
+			VkBufferImageCopy& r = rg[k];
+			r                    = {};
+			r.bufferOffset       = at;
+			r.imageSubresource   = {VK_IMAGE_ASPECT_COLOR_BIT, 0, i < 4 ? i : 0u, 1};
+			r.imageOffset        = {static_cast<int32_t>((k % 8u) * p.ancho / 8u + p.ancho / 16u), static_cast<int32_t>((k / 8u) * p.alto / 8u + p.alto / 16u), 0};
+			r.imageExtent        = {1, 1, 1};
+			at += bpp;
+		}
+		D.vkCmdCopyImageToBuffer(cb, reinterpret_cast<VkImage>(p.rt[img].imagen), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, kMuestras, rg);
+	}
+	for (uint32_t i = 0; i < 3; ++i) {
+		std::swap(ib[i].oldLayout, ib[i].newLayout);
+		ib[i].srcStageMask  = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+		ib[i].srcAccessMask = VK_ACCESS_2_NONE;
+		ib[i].dstStageMask  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+		ib[i].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+	}
+	D.vkCmdPipelineBarrier2(cb, &di);
+}
+void VerifComparar(void* p) {
+	auto* v = static_cast<Verif*>(p);
+	if (v->refs.fetch_sub(1, std::memory_order_acq_rel) > 1) return;
+	auto  al = RnEnvio::g_dev.allocator;
+	if (v->b_ok.load(std::memory_order_acquire) && v->cpu[0] != nullptr && v->cpu[1] != nullptr) {
+		(void)vmaInvalidateAllocation(al, v->a[0], 0, VK_WHOLE_SIZE);
+		(void)vmaInvalidateAllocation(al, v->a[1], 0, VK_WHOLE_SIZE);
+		const auto* x = static_cast<const uint8_t*>(v->cpu[0]);
+		const auto* y = static_cast<const uint8_t*>(v->cpu[1]);
+		VkDeviceSize at = 0;
+		for (uint32_t i = 0; i < 6; ++i) {
+			const uint32_t bpp = i == 5 ? 8u : 4u;
+			for (uint32_t k = 0; k < kMuestras; ++k, at += bpp)
+				if (std::memcmp(x + at, y + at, bpp) != 0) g_n.verif_mal[i].fetch_add(1, std::memory_order_relaxed);
+		}
+		g_n.verif_px.fetch_add(kMuestras, std::memory_order_relaxed);
+		g_n.verif_n.fetch_add(1, std::memory_order_relaxed);
+	}
+	for (uint32_t i = 0; i < 2; ++i)
+		if (v->b[i] != VK_NULL_HANDLE) vmaDestroyBuffer(al, v->b[i], v->a[i]);
+	delete v;
+}
+Verif* VerifNueva() {
+	auto* v = new Verif;
+	for (uint32_t i = 0; i < 2; ++i) {
+		VkBufferCreateInfo b {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		b.size  = kVerifBytes;
+		b.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		VmaAllocationCreateInfo a {};
+		a.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+		a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		VmaAllocationInfo info {};
+		if (vmaCreateBuffer(RnEnvio::g_dev.allocator, &b, &a, &v->b[i], &v->a[i], &info) != VK_SUCCESS) {
+			v->b[i] = VK_NULL_HANDLE;
+			v->refs.store(1);
+			VerifComparar(v);
+			return nullptr;
+		}
+		v->cpu[i] = info.pMappedData;
+	}
+	return v;
+}
+
+void SoltarMallas(Fijadas& fj) {
+	for (void* b: fj.b) MallasPuras::Soltar(b);
+	fj.b.clear();
+}
+
+// Los destinos que la lista deja como adjuntos (el hilo de render los transita antes de ejecutarla, EscenaPuraAntes).
+void Destinos(const Pase& p, EscenaPuraReg::Info& in) {
+	const uint64_t ac = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+	for (uint32_t i = 0; i < 3; ++i) in.dst[in.ndst++] = {p.dir[i], p.rt[i].imagen, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, ac};
+	in.dst[in.ndst++] = {p.dir_prof, p.prof.imagen, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+	                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+}
+
+// Graba los draws [ini, fin) en una lista nueva. nullptr: no se pudo (nada grabado: el emulador traduce su PM4).
+RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Verif* verif) {
+	RnEnvio::Lista* l = RnEnvio::Abrir("escena-pura", true);
+	if (l == nullptr) return nullptr;
+	for (void* b: fj.b) RnEnvio::AlReciclar(l, &MallasPuras::SoltarCb, b);
+	fj.b.clear();
+	const auto&       D  = RnEnvio::D();
+	const VkImageView cv[6] = {Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 0, VK_IMAGE_ASPECT_COLOR_BIT),
+	                           Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 1, VK_IMAGE_ASPECT_COLOR_BIT),
+	                           Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 2, VK_IMAGE_ASPECT_COLOR_BIT),
+	                           Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 3, VK_IMAGE_ASPECT_COLOR_BIT),
+	                           Vista(l, p.rt[1].imagen, static_cast<VkFormat>(p.rt[1].formato), 0, VK_IMAGE_ASPECT_COLOR_BIT),
+	                           Vista(l, p.rt[2].imagen, static_cast<VkFormat>(p.rt[2].formato), 0, VK_IMAGE_ASPECT_COLOR_BIT)};
+	const bool        sten = p.prof.formato == VK_FORMAT_D32_SFLOAT_S8_UINT;
+	const VkImageView dv   = Vista(l, p.prof.imagen, static_cast<VkFormat>(p.prof.formato), 0,
+	                               VK_IMAGE_ASPECT_DEPTH_BIT | (sten ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u));
+	const VkCommandBuffer cb = RnEnvio::Comandos(l);
+	bool                  ok = cb != VK_NULL_HANDLE && dv != VK_NULL_HANDLE;
+	for (VkImageView v: cv) ok = ok && v != VK_NULL_HANDLE;
+	if (!ok) {
+		RnEnvio::Descartar(l);
+		return nullptr;
+	}
+	{
+		VkMemoryBarrier2 mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+		mb.srcStageMask  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+		                  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+		                   VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+		mb.dstStageMask  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+		                  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+		                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+		mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+		                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+		                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT;
+		VkDependencyInfo di {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+		di.memoryBarrierCount = 1;
+		di.pMemoryBarriers    = &mb;
+		D.vkCmdPipelineBarrier2(cb, &di);
+	}
+	VkRenderingAttachmentInfo ca[6] {};
+	for (uint32_t i = 0; i < 6; ++i) {
+		ca[i].sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+		ca[i].imageView   = cv[i];
+		ca[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		ca[i].loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD;
+		ca[i].storeOp     = VK_ATTACHMENT_STORE_OP_STORE;
+	}
+	VkRenderingAttachmentInfo dep {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+	dep.imageView   = dv;
+	dep.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	dep.loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD;
+	dep.storeOp     = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingInfo ri {VK_STRUCTURE_TYPE_RENDERING_INFO};
+	ri.renderArea.extent    = {p.ancho, p.alto};
+	ri.layerCount           = 1;
+	ri.colorAttachmentCount = 6;
+	ri.pColorAttachments    = ca;
+	ri.pDepthAttachment     = &dep;
+	ri.pStencilAttachment   = sten ? &dep : nullptr;
+	D.vkCmdBeginRendering(cb, &ri);
+	// (viewport del juego: 0..ancho x 0..alto con la y hacia abajo, como renderDraw.cpp: y = yoffset - yscale, alto = 2 * yscale)
+	const VkViewport vp {0.0f, static_cast<float>(p.alto), static_cast<float>(p.ancho), -static_cast<float>(p.alto), 0.0f, 1.0f};
+	const VkRect2D   sc {{0, 0}, {p.ancho, p.alto}};
+	D.vkCmdSetViewport(cb, 0, 1, &vp);
+	D.vkCmdSetScissor(cb, 0, 1, &sc);
+	VkPipeline pipe = VK_NULL_HANDLE;
+	uint64_t   ras  = ~0ull;
+	// lo ultimo empujado por enlace (los descriptores empujados se conservan entre draws: solo se empuja lo que cambia)
+	VkDescriptorBufferInfo bi[2 + kMaxFlujos] {};
+	VkDescriptorImageInfo  ii[kMaxTex] {};
+	VkDescriptorBufferInfo prev_b[2 + kMaxFlujos] {};
+	VkDescriptorImageInfo  prev_i[kMaxTex] {};
+	bool                   hay_prev = false;
+	for (size_t q = 0; q < n; ++q) {
+		const Dib& d = dib[q];
+		if (d.cuenta == 0) continue; // (DrawIndexOffset de 0 indices: nada que dibujar)
+		if (d.pipe != pipe) {
+			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipe);
+			pipe     = d.pipe;
+			hay_prev = false; // (otro pipeline: se empuja todo otra vez)
+		}
+		uint32_t ct = 0, pd = 0;
+		std::memcpy(&ct, &d.cte, 4);
+		std::memcpy(&pd, &d.pend, 4);
+		const uint64_t r = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias} << 3u) ^ (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u);
+		if (r != ras) {
+			ras = r;
+			D.vkCmdSetCullMode(cb, d.cull);
+			D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
+			D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
+			D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+		}
+		const RnEnvio::Subida su = RnEnvio::Subir(l, 4u * (uint64_t {d.nuv} + 64u + d.nup), 256);
+		if (su.cpu == nullptr) {
+			D.vkCmdEndRendering(cb);
+			RnEnvio::Descartar(l);
+			return nullptr;
+		}
+		const VkDeviceSize ov = (4u * uint64_t {d.nuv} + 255u) & ~VkDeviceSize {255};
+		std::memcpy(su.cpu, d.uv, 4u * d.nuv);
+		std::memcpy(static_cast<uint8_t*>(su.cpu) + ov, d.up, 4u * d.nup);
+		bi[0] = {su.bufer, su.offset, std::max<VkDeviceSize>(16, 4u * d.nuv)};
+		bi[1] = {su.bufer, su.offset + ov, std::max<VkDeviceSize>(16, 4u * d.nup)};
+		for (uint32_t k = 0; k < d.nfl; ++k) bi[2 + k] = {d.fl[k].b, d.fl[k].o, d.fl[k].n};
+		for (uint32_t k = 0; k < d.ntx; ++k) ii[k] = {d.tx[k].mu, d.tx[k].vista, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+		VkWriteDescriptorSet w[2 + kMaxFlujos + kMaxTex] {};
+		uint32_t             nw = 0;
+		for (uint32_t k = 0; k < 2u + d.nfl; ++k) {
+			if (hay_prev && k >= 2 && prev_b[k].buffer == bi[k].buffer && prev_b[k].offset == bi[k].offset && prev_b[k].range == bi[k].range) continue;
+			w[nw]                 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+			w[nw].dstBinding      = k;
+			w[nw].descriptorCount = 1;
+			w[nw].descriptorType  = k < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			w[nw].pBufferInfo     = &bi[k];
+			prev_b[k]             = bi[k];
+			++nw;
+		}
+		for (uint32_t k = 0; k < d.ntx; ++k) {
+			if (hay_prev && prev_i[k].imageView == ii[k].imageView && prev_i[k].sampler == ii[k].sampler) continue;
+			w[nw]                 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+			w[nw].dstBinding      = 10 + k;
+			w[nw].descriptorCount = 1;
+			w[nw].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			w[nw].pImageInfo      = &ii[k];
+			prev_i[k]             = ii[k];
+			++nw;
+		}
+		hay_prev = true;
+		D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout, 0, nw, w);
+		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
+	}
+	D.vkCmdEndRendering(cb);
+	if (verif != nullptr) {
+		CopiarMuestras(cb, p, verif->b[0]);
+		verif->refs.fetch_add(1, std::memory_order_acq_rel);
+		RnEnvio::AlReciclar(l, &VerifComparar, verif);
+	}
+	RnEnvio::Cerrar(l);
+	return l;
+}
+
+// (verificacion) La lista B: detras de lo que el emulador dibujo del mismo tramo, copia las mismas muestras.
+RnEnvio::Lista* GrabarCopia(const Pase& p, Verif* v) {
+	RnEnvio::Lista* l = RnEnvio::Abrir("escena-pura", true);
+	if (l == nullptr) return nullptr;
+	const VkCommandBuffer cb = RnEnvio::Comandos(l);
+	if (cb == VK_NULL_HANDLE) {
+		RnEnvio::Descartar(l);
+		return nullptr;
+	}
+	VkMemoryBarrier2 mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+	mb.srcStageMask  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+	mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+	mb.dstStageMask  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+	mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
+	VkDependencyInfo di {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+	di.memoryBarrierCount = 1;
+	di.pMemoryBarriers    = &mb;
+	RnEnvio::D().vkCmdPipelineBarrier2(cb, &di);
+	CopiarMuestras(cb, p, v->b[1]);
+	v->refs.fetch_add(1, std::memory_order_acq_rel);
+	RnEnvio::AlReciclar(l, &VerifComparar, v);
+	RnEnvio::Cerrar(l);
+	return l;
+}
+
+void InformeN() {
+	const CuentaN& q = g_n;
+	const double   L = q.pases.load() == 0 ? 1.0 : static_cast<double>(q.pases.load());
+	char           mot[900];
+	size_t         at = 0;
+	for (uint32_t m = 0; m < MotivosNN && at < sizeof(mot); ++m)
+		if (q.motivo[m].load() != 0)
+			at += static_cast<size_t>(std::snprintf(mot + at, sizeof(mot) - at, " %s %.1f", kMotivoN[m], static_cast<double>(q.motivo[m].load()) / L));
+	const double nat = static_cast<double>(q.nativos.load()) / L, us = static_cast<double>(q.ns.load()) / 1e3 / L;
+	std::printf("[escena-pura] DIBUJO lista 5 (pase 2) pases %llu | draws por pase %.1f: NATIVOS %.1f, al juego %.1f | motivo:%s | us del "
+	            "gancho por pase %.1f (%.2f por nativo) frente al emulador %.1f (nativos x 1.4 us) | tramos %llu, sin tramo (traducidos por "
+	            "el emulador) %llu | pipelines %llu (fallidos %llu) | CB regs 0x%x/0x%x val 0x%x | antes: ok %llu, textura %llu, destino %llu, "
+	            "ahora no %llu\n",
+	            static_cast<unsigned long long>(q.pases.load()), static_cast<double>(q.entradas.load()) / L, nat,
+	            static_cast<double>(q.juego.load()) / L, at == 0 ? " ninguno" : mot, us, nat > 0 ? us / nat : 0.0, nat * 1.4,
+	            static_cast<unsigned long long>(q.tramos.load()), static_cast<unsigned long long>(q.tramos_mal.load()),
+	            static_cast<unsigned long long>(g_vk.creados.load()), static_cast<unsigned long long>(g_vk.fallidos.load()),
+	            q.cb_reg0.load(), q.cb_reg1.load(), q.cb_val1.load(),
+	            static_cast<unsigned long long>(EscenaPuraReg::g_antes_ok.load()), static_cast<unsigned long long>(EscenaPuraReg::g_antes_tex.load()),
+	            static_cast<unsigned long long>(EscenaPuraReg::g_antes_dst.load()), static_cast<unsigned long long>(EscenaPuraReg::g_antes_ahora.load()));
+	if (g_verif_on)
+		std::printf("[escena-pura] VERIFICAR comparaciones %llu (%llu pixeles por destino): DISTINTOS RT0 %llu RT1 %llu RT2 %llu RT3 %llu RT4 %llu "
+		            "RT5 %llu\n",
+		            static_cast<unsigned long long>(q.verif_n.load()), static_cast<unsigned long long>(q.verif_px.load()),
+		            static_cast<unsigned long long>(q.verif_mal[0].load()), static_cast<unsigned long long>(q.verif_mal[1].load()),
+		            static_cast<unsigned long long>(q.verif_mal[2].load()), static_cast<unsigned long long>(q.verif_mal[3].load()),
+		            static_cast<unsigned long long>(q.verif_mal[4].load()), static_cast<unsigned long long>(q.verif_mal[5].load()));
+	std::fflush(stdout);
+}
+
+// La lista 5 en nativo. El juego emite la lista en TRAMOS seguidos (mismo orden de entradas): los de entradas descritas
+// tienen su lista de Vulkan asociada a su sitio de la DCB (rn-envio AsociarTramo): el hilo de render la ejecuta ahi y NO
+// traduce ese PM4; si en ese momento algo no vale (EscenaPuraAntes) o la lista no se pudo asociar, el emulador traduce el
+// PM4 como siempre (el juego lo emitio igual): nunca un hueco ni un fotograma sin esos draws.
+uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, int32_t cascada) {
+	const uint64_t t0 = AhoraNs();
+	auto* const    be = reinterpret_cast<uint64_t*>(cont + 0x178 + static_cast<uint64_t>(lista) * 0x28);
+	const uint64_t b = be[0], e = be[1];
+	if (e <= b || (e - b) % 0x20 != 0 || (e - b) > (1ull << 22u) || !IniciarVk()) return g_original(renderer, cont, rc, lista, cascada);
+	const uint64_t n  = (e - b) / 0x20;
+	const uint64_t np = g_n.pases.fetch_add(1, std::memory_order_relaxed) + 1;
+	g_n.entradas.fetch_add(n, std::memory_order_relaxed);
+	uint32_t ctxf = 0;
+	auto*    cmd  = reinterpret_cast<AgcCommandBuffer*>(*reinterpret_cast<uint64_t*>(rc[0]));
+	Pase     ps;
+	MotivoN  mp = NOtro;
+	if (!Lee(ctxf, static_cast<uint64_t>(rc[0]) + 8) || (ctxf & 4u) != 0 || cmd == nullptr || !LeerPase(rc, ps, mp)) {
+		g_n.motivo[mp].fetch_add(n, std::memory_order_relaxed);
+		g_n.juego.fetch_add(n, std::memory_order_relaxed);
+		const uint64_t r = g_original(renderer, cont, rc, lista, cascada);
+		if (np == 30 || np % 600 == 0) InformeN();
+		return r;
+	}
+	const int32_t pase = static_cast<int32_t>(rc[0x27]);
+	// (locales, no thread_local: un job del juego anidado en este hilo -espera de carga dentro de 0xab57d0- puede volver a
+	// entrar aqui, como en sombras-puras)
+	std::vector<Dib>     dib(n);
+	std::vector<char>    si(n, 0);
+	std::vector<Fijadas> fj(n);
+	uint64_t nat = 0;
+	for (uint64_t i = 0; i < n; ++i) {
+		MotivoN m = NOtro;
+		fj[i].b.clear();
+		if (Anotar(rc, pase, ps, b + i * 0x20, dib[i], fj[i], m)) {
+			si[i] = 1;
+			++nat;
+		} else {
+			g_n.motivo[m].fetch_add(1, std::memory_order_relaxed);
+			SoltarMallas(fj[i]);
+		}
+	}
+	const bool verif = g_verif_on && np % g_verif_n == 0;
+	uint64_t   hechos = 0, t_juego = 0; // (ns de la emision del juego: no son coste del gancho)
+	for (uint64_t i = 0; i < n;) {
+		uint64_t j = i;
+		while (j < n && si[j] == si[i]) ++j;
+		be[0] = b + i * 0x20, be[1] = b + j * 0x20;
+		if (si[i] == 0 || nat == 0) {
+			const uint64_t tj = AhoraNs();
+			(void)g_original(renderer, cont, rc, lista, cascada);
+			t_juego += AhoraNs() - tj;
+			i = j;
+			continue;
+		}
+		uint32_t* const ini   = cmd->cursor_up;
+		uint32_t* const fondo = cmd->bottom;
+		const uint64_t  tj    = AhoraNs();
+		(void)g_original(renderer, cont, rc, lista, cascada);
+		t_juego += AhoraNs() - tj;
+		uint32_t* const fin = cmd->cursor_up;
+		// tramo contiguo en el mismo bloque de la DCB (si el juego salto de bloque, lo traduce el emulador)
+		bool asociado = false;
+		if (ini != nullptr && fin > ini && cmd->bottom == fondo && static_cast<uint64_t>(fin - ini) < (1ull << 20u)) {
+			Fijadas todo;
+			for (uint64_t k = i; k < j; ++k) todo.b.insert(todo.b.end(), fj[k].b.begin(), fj[k].b.end()), fj[k].b.clear();
+			Verif* v = verif ? VerifNueva() : nullptr;
+			RnEnvio::Lista* l = Grabar(ps, dib.data() + i, j - i, todo, v);
+			SoltarMallas(todo);
+			if (l != nullptr) {
+				auto in = std::make_unique<EscenaPuraReg::Info>();
+				in->tex.assign(RnSombras::TexW, 0);
+				for (uint64_t k = i; k < j; ++k)
+					for (uint32_t t = 0; t < dib[k].ntx; ++t) in->tex[dib[k].txi[t] >> 6u] |= uint64_t {1} << (dib[k].txi[t] & 63u);
+				Destinos(ps, *in);
+				const uint32_t dw = static_cast<uint32_t>(fin - ini);
+				if (v == nullptr) {
+					EscenaPuraReg::Registrar(ini, std::move(in));
+					asociado = RnEnvio::AsociarTramo(l, ini, dw);
+					if (!asociado) EscenaPuraReg::Quitar(ini);
+				} else {
+					// (verificacion) A antes del tramo (el emulador lo dibuja despues, encima: la imagen es la suya), B en el
+					// cursor de detras: copia lo del emulador. Se comparan al reciclar B.
+					auto in2 = std::make_unique<EscenaPuraReg::Info>();
+					Destinos(ps, *in2);
+					EscenaPuraReg::Registrar(ini, std::move(in));
+					const bool a = RnEnvio::AsociarPunto(l, ini);
+					if (!a) EscenaPuraReg::Quitar(ini);
+					RnEnvio::Lista* l2 = a ? GrabarCopia(ps, v) : nullptr;
+					if (l2 != nullptr) {
+						EscenaPuraReg::Registrar(fin, std::move(in2));
+						if (RnEnvio::AsociarAncla(l2, fin)) v->b_ok.store(true, std::memory_order_release);
+						else EscenaPuraReg::Quitar(fin);
+					}
+					asociado = false; // (lo dibuja tambien el emulador)
+				}
+			} else if (v != nullptr) {
+				v->refs.store(1);
+				VerifComparar(v);
+			}
+		}
+		for (uint64_t k = i; k < j; ++k) SoltarMallas(fj[k]);
+		if (asociado) {
+			g_n.tramos.fetch_add(1, std::memory_order_relaxed);
+			hechos += j - i;
+		} else {
+			g_n.tramos_mal.fetch_add(1, std::memory_order_relaxed);
+		}
+		i = j;
+	}
+	be[0] = b, be[1] = e;
+	g_n.nativos.fetch_add(hechos, std::memory_order_relaxed);
+	g_n.juego.fetch_add(n - hechos, std::memory_order_relaxed);
+	g_n.ns.fetch_add(AhoraNs() - t0 - t_juego, std::memory_order_relaxed);
+	if (np == 30 || np % 600 == 0) InformeN();
+	return n;
+}
+
 KYTY_SYSV_ABI uint64_t GanchoLista(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, int32_t cascada) {
 	if (rc == nullptr || cascada != -1 || (lista != 5 && lista != 6)) return g_original(renderer, cont, rc, lista, cascada);
 	const int32_t pase = static_cast<int32_t>(rc[0x27]);
 	if ((lista == 6 && pase != 3) || (lista == 5 && pase != 2)) return g_original(renderer, cont, rc, lista, cascada);
+	if (g_modo == 2) { // (DIBUJO NATIVO: la lista 5; la 6 -animada casi entera- la emite el juego sin mirar)
+		if (lista == 5) return Dibujar(renderer, cont, rc, lista, cascada);
+		return g_original(renderer, cont, rc, lista, cascada);
+	}
 	const uint64_t t0 = AhoraNs();
 	Cuenta&        k  = g_c[lista == 6 ? 0 : 1];
 	const uint64_t np = k.pases.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -364,8 +1479,11 @@ void Instalar() {
 		std::fflush(stdout);
 		return;
 	}
-	std::printf("[escena-pura] gancho PUESTO en FUN_00ab57d0 (G-buffer listas 6/5, pases 3/2): LECTURA%s\n",
-	            g_modo == 2 ? " (=2 aun sin dibujo nativo: queda en lectura)" : "");
+	if (const char* vv = std::getenv("KYTY_ESCENA_PURA_VERIFICAR"); g_modo == 2 && vv != nullptr && std::atoi(vv) > 0)
+		g_verif_on = true, g_verif_n = static_cast<uint32_t>(std::atoi(vv));
+	std::printf("[escena-pura] gancho PUESTO en FUN_00ab57d0 (G-buffer listas 6/5, pases 3/2): %s%s\n",
+	            g_modo == 2 ? "DIBUJO NATIVO de la lista 5 (pares traducidos en Vulkan propio; lo demas lo traduce el emulador)" : "LECTURA",
+	            g_verif_on ? "; VERIFICAR (desarrollo): 1 de cada N pases lo dibuja tambien el emulador y se comparan 64 pixeles por destino" : "");
 	std::fflush(stdout);
 }
 

@@ -732,6 +732,9 @@ private:
 	[[nodiscard]] bool                     NatFijada(uint32_t id);
 
 public:
+	// (escena-pura =2, native/rn/rn-escena-pura.h) La imagen VIVA de un destino del G-buffer que empieza en `address`: color
+	// (RT, 1 muestra, densa, con uso de adjunto) o profundidad (D32 o D32S8). Cualquier hilo, sin esperar (try_lock).
+	bool NatEscenaBuscar(uint64_t address, bool depth, void* out);
 };
 
 } // namespace Libs::Graphics

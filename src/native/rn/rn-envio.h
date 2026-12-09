@@ -109,6 +109,7 @@ inline uint64_t          g_anillo_bytes  = 8ull << 20; // KYTY_RN_ENVIO_ANILLO_M
 	g_ab           = ab != nullptr && std::strstr(ab, "KYTY_RN_ENVIO_AB") != nullptr;
 	if (m == 0 && g_ab) m = 1;
 	if (const char* sp = std::getenv("KYTY_SOMBRAS_PURAS"); m == 0 && sp != nullptr && sp[0] == '2') m = 1; // (sombras puras =2: sus listas)
+	if (const char* ep = std::getenv("KYTY_ESCENA_PURA"); m == 0 && ep != nullptr && ep[0] == '2') m = 1;    // (escena pura =2: sus listas)
 	if (const char* esc = std::getenv("KYTY_ESCENA_NATIVA"); m == 0 && esc != nullptr && esc[0] >= '1' && esc[0] <= '9') m = 1; // (escena nativa fase 0)
 	for (const char* lp: {"KYTY_LIMPIEZA_Z_PURA", "KYTY_LIMPIEZA_COLOR_PURA"}) // (limpieza-pura: sus listas)
 		if (const char* v2 = std::getenv(lp); m == 0 && v2 != nullptr && v2[0] == '1') m = 1;

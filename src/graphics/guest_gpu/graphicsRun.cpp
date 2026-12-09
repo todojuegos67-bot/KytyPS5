@@ -59,6 +59,7 @@
 #include "native/rn/rn-depth-gbuffer-verificar.h" // (render-nativo F3: estado de color/mezcla/MRT/viewport/depth-stencil)
 #include "native/rn/rn-limpieza-pura.h" // (limpieza-pura: la transicion de su imagen)
 #include "native/rn/rn-sombras-tex.h"   // (sombras-puras: la de sus texturas)
+#include "native/rn/rn-escena-pura.h" // (escena-pura =2: el registro de sus listas)
 #include "native/rn/rn-envio.h" // (rn-envio, KYTY_RN_ENVIO: listas nativas enviadas en el sitio de su tramo de DCB)
 #include "native/verify-gpu.h" // (f5b, KYTY_NATIVE_PASSES ..:2)
 #include "native/g1-probe.h" // (g1, KYTY_G1_PROBE / KYTY_G1_STATE)
@@ -3618,6 +3619,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		// (rn-envio, KYTY_RN_ENVIO HIBRIDO; native/rn/rn-envio.h) Un tramo de este DCB que un pase nativo grabo entero en
 		// su hilo (AsociarTramo): su lista se ejecuta aqui, en su sitio, y el tramo se salta. Parada en un WAIT_REG_MEM no
 		// cumplido: se suspende como el PM4 y se reanuda en este mismo paquete (m_rn_lista). Sin tramos: una carga relajada.
+		// (escena-pura =2) Texturas que el hilo del juego pidio para el G-buffer nativo: se resuelven aqui (una carga relajada si no).
+		if (rare && spec == nullptr && !m_state_only && EscenaPuraReg::g_servir.load(std::memory_order_relaxed) != 0 &&
+		    GuestGpu::IsGpuThread()) {
+			EscenaPuraReg::g_servir.store(0, std::memory_order_relaxed);
+			m_renderer.GetRenderExecutor().EscenaPuraServir(CurrentBuffer());
+		}
 		if (rare && spec == nullptr && !m_state_only &&
 		    (m_rn_lista != nullptr || RnEnvio::g_tramos_n.load(std::memory_order_relaxed) != 0) && GuestGpu::IsGpuThread()) {
 			uint32_t rn_dw = m_rn_dw;
@@ -3634,6 +3641,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			// (F3b, KYTY_RN_PREPASO) Lo mismo para la profundidad previa (DepthPrePass).
 			if (rn != nullptr && rn_nueva && RnPrepaso::g_puntos_n.load(std::memory_order_relaxed) != 0 &&
 			    !m_renderer.GetRenderExecutor().RnPrepasoAntes(CurrentBuffer(), packet)) {
+				RnEnvio::Descartar(rn);
+				rn = nullptr;
+			}
+			// (escena-pura =2) Una lista del G-buffer nativo: texturas y destinos al dia antes de ejecutarla; si no, el PM4.
+			if (rn != nullptr && rn_nueva && EscenaPuraReg::g_n.load(std::memory_order_relaxed) != 0 &&
+			    m_renderer.GetRenderExecutor().EscenaPuraAntes(CurrentBuffer(), packet) == 0) {
 				RnEnvio::Descartar(rn);
 				rn = nullptr;
 			}

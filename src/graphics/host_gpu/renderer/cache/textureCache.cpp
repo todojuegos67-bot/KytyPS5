@@ -97,6 +97,7 @@ std::atomic<uint64_t>& H1TexVmBytes() { // (H1, KYTY_H1_TEX_VM) bytes tomados po
 #include "native/rn/rn-sombras-puras.h"
 #include "native/rn/rn-limpieza-pura.h" // (limpieza-pura)
 #include "native/rn/rn-sombras-tex.h"   // (sombras-puras: texturas de los PS de sombra)
+#include "native/rn/rn-escena-pura.h"   // (escena-pura =2)
 
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_write_window_handoff_mode {0};
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_image_granules_mode {0};
@@ -616,6 +617,46 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 		return static_cast<TextureCache*>(tc)->NatTexturaTransitar(id, gen, im, cmd);
 	}, std::memory_order_relaxed);
 	::SombrasTex::g_tc.store(this, std::memory_order_release);
+	// (escena-pura =2) los destinos del G-buffer por direccion para el hilo del juego
+	::EscenaPuraReg::g_buscar.store([](void* tc, uint64_t a, bool z, ::EscenaPuraReg::Imagen* o) {
+		return static_cast<TextureCache*>(tc)->NatEscenaBuscar(a, z, static_cast<void*>(o));
+	}, std::memory_order_relaxed);
+	::EscenaPuraReg::g_tc.store(this, std::memory_order_release);
+}
+
+bool TextureCache::NatEscenaBuscar(uint64_t address, bool depth, void* out_v) {
+	auto* out = static_cast<::EscenaPuraReg::Imagen*>(out_v);
+	if (out == nullptr || !GuestRange {address, 1}.Valid()) return false;
+	// (lo llama un hilo del juego dentro de 0xab57d0: ocupado -> la lista la traduce el emulador)
+	std::unique_lock lock {m_lock, std::try_to_lock};
+	if (!lock.owns_lock()) return false;
+	if (!MayStartAt(address) || !m_image_starts.contains(address)) return false;
+	// Como NatLimpiezaBuscar, con la profundidad D32 o D32S8 (el G-buffer escribe stencil) y el uso de adjunto exigido. Mas de
+	// una candidata (ambigua) -> nada (la lista la traduce el emulador).
+	Image* elegida = nullptr;
+	for (const auto id: FindImagesInRegion(address, 1, false)) {
+		auto* im = m_slot_images.try_get(id);
+		if (im == nullptr || im->info.data.address != address || !im->registered || im->depth_id || im->CreateFailed() ||
+		    im->info.samples != 1 || im->info.IsVolume() || im->backing.image == nullptr || im->backing.sparse != nullptr ||
+		    im->info.IsDepth() != depth)
+			continue;
+		if (depth ? (!im->usage.depth_target ||
+		             (im->backing.format != vk::Format::eD32Sfloat && im->backing.format != vk::Format::eD32SfloatS8Uint) ||
+		             !(im->backing.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment))
+		          : (!im->usage.render_target || im->depth_array_alias ||
+		             !(im->backing.usage & vk::ImageUsageFlagBits::eColorAttachment)))
+			continue;
+		if (elegida != nullptr) return false;
+		elegida = im;
+	}
+	if (elegida == nullptr) return false;
+	out->imagen  = reinterpret_cast<uint64_t>(static_cast<VkImage>(elegida->backing.image));
+	out->formato = static_cast<uint32_t>(elegida->backing.format);
+	out->ancho   = elegida->backing.extent.width;
+	out->alto    = elegida->backing.extent.height;
+	out->capas   = elegida->backing.layers;
+	out->mips    = elegida->backing.mip_levels;
+	return true;
 }
 
 bool TextureCache::NatLimpiezaBuscar(uint64_t address, bool depth, void* out_v) {
@@ -670,7 +711,10 @@ bool TextureCache::NatLimpiezaTransitar(uint64_t address, uint64_t vk_image, uin
 		m_scheduler.EndRendering();
 		im->Transit(static_cast<vk::ImageLayout>(layout), static_cast<vk::AccessFlags2>(access), {},
 		            vk::CommandBuffer {static_cast<VkCommandBuffer>(cmd)});
-		CommitGpuWrite(*im);
+		// (escena-pura: tambien para destinos que se leen; solo un acceso de escritura marca la escritura de la GPU)
+		constexpr uint64_t escribe = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+		                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+		if ((access & escribe) != 0) CommitGpuWrite(*im);
 		return true;
 	}
 	return false;
