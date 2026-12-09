@@ -52,7 +52,34 @@ constexpr int64_t  GraciaMs        = 20000; // tras el cambio (la carga y la lle
 constexpr uint64_t GraciaTicks     = 600;   // y al menos estos fotogramas
 constexpr uint32_t LimpiosPorFot   = 32;    // bufferes sin bytes de la GPU borrados por fotograma
 constexpr uint32_t SuciosPorFot    = 8;     // con bytes de la GPU (descarga + borrado) por fotograma
-constexpr uint64_t BytesGpuPorFot  = uint64_t {4} << 20u; // bytes descargados por fotograma como mucho
+constexpr uint64_t BytesGpuPorFot  = uint64_t {4} << 20u; // bytes descargados por fotograma como mucho (antes de mundo-retiro2)
+
+// (mundo-retiro2, 12-09) KYTY_MUNDO_RETIRO_TROZOS (ENCENDIDO por defecto; =0 como antes). El tope de bytes por fotograma
+// se miraba ANTES de cada bufer: un bufer escrito por la GPU de 100 MiB se descargaba entero en un fotograma. Logs
+// 20261209-023615-230 y 021125-633: el fotograma de la retirada (20 s tras el cambio de mundo) es el unico pico jugando
+// de esos logs y su coste sigue a los MiB descargados: n.o 1 109 MiB -> render cpu=63.3 y 55.6 ms (pico del juego 65.6 /
+// 57.8 ms), n.o 2 64 MiB -> cpu=49.5 ms (pico 49.9), n.o 3 23 MiB y n.o 4 6 MiB repartidos -> ningun fotograma lento.
+// Ahora: el bufer sucio se descarga por ventanas alineadas a 64 KiB, cada fotograma hasta KYTY_MUNDO_RETIRO_KIB
+// (1024 por defecto: ~0,5-0,7 ms del render por fotograma con el coste medido de ~0,5-0,75 ms/MiB), se desmarca cada
+// ventana tras su descarga y el bufer se borra al acabar (si la GPU volvio a escribirlo, se repasa o se queda).
+inline bool Trozos() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MUNDO_RETIRO_TROZOS");
+		return !(v != nullptr && v[0] == '0');
+	}();
+	return on;
+}
+inline uint64_t BytesPorFot() {
+	static const uint64_t b = [] {
+		if (!Trozos()) return BytesGpuPorFot;
+		const char* v = std::getenv("KYTY_MUNDO_RETIRO_KIB");
+		long        k = v != nullptr && v[0] != '\0' ? std::strtol(v, nullptr, 10) : 1024;
+		if (k < 64) k = 64;
+		if (k > 65536) k = 65536;
+		return static_cast<uint64_t>(k) << 10u;
+	}();
+	return b;
+}
 
 inline std::atomic<uint32_t> g_mundo {0};
 // Desde el hilo que pide la carga del mapa (agc.cpp CullNativoReiniciarMundo).

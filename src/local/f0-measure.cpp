@@ -1712,14 +1712,36 @@ PilaSlot             g_pila[kPilaMax];
 std::atomic<int>     g_pila_n {0};
 std::mutex           g_pila_reg;
 thread_local bool    t_pila_reg = false;
-bool PilaOn() {
-	static const bool on = [] {
-		// (12-07) APAGADO por defecto: cerro el juego (acceso invalido en PilaThread al desenrollar la pila de un hilo ya
-		// reanudado, log 20261207-192208-531). Solo con KYTY_PICO_PILA=1.
+// (pico-rip, 12-09) Modo del muestreador: 0 apagado; 1 el de antes (desenrolla la pila: cerro el juego, solo a mano);
+// 2 (por defecto con KYTY_ESPERAS) SIN desenrollar: solo RIP y la primera direccion del eboot en la pila (leida con
+// ReadProcessMemory, que no falla aunque la pagina no se pueda leer), y ademas los hilos CON CPU nueva en fotogramas del
+// juego de mas del umbral de [pico-causa]: logs 20261209-023615/021125, los picos "cierra: CPU sin desglose" (fotograma
+// abierto y cerrado por hilos distintos) y la rafaga de 49-141 ms antes del viaje (render ocioso, esperas casi nulas)
+// no dicen en que gasta la CPU el juego. Coste: nada sin KYTY_ESPERAS; con el, un hilo que mira cada ~1 ms el contador
+// de ciclos de los JobWorkers y solo suspende (~20 us) durante un fotograma que ya pasa del umbral. KYTY_PICO_PILA=0 lo apaga.
+int PilaModo() {
+	static const int modo = [] {
 		const char* v = std::getenv("KYTY_PICO_PILA");
-		return v != nullptr && v[0] == '1';
+		if (v == nullptr || v[0] == '\0') return 2;
+		return v[0] == '1' ? 1 : v[0] == '0' ? 0 : 2;
 	}();
-	return on;
+	return modo;
+}
+bool PilaOn() {
+	return PilaModo() != 0;
+}
+// (pico-rip) La primera direccion de retorno del eboot en los 512 bytes de lo alto de la pila (0 si ninguna o ilegible).
+uint64_t PilaPrimeraEboot(uint64_t rsp) {
+	uint64_t pila[64] {};
+	SIZE_T   leidos = 0;
+	if (rsp == 0 || ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(rsp), pila, sizeof(pila), &leidos) == 0)
+		leidos = 0;
+	if (leidos == 0 && rsp != 0 &&
+	    ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(rsp), pila, 64, &leidos) == 0)
+		return 0;
+	for (size_t i = 0; i < leidos / 8; ++i)
+		if (pila[i] >= 0x900000000ull && pila[i] < 0x904000000ull) return pila[i];
+	return 0;
 }
 void PilaName(char* out, size_t size, uint64_t a) {
 	if (a >= 0x900000000ull && a < 0x904000000ull) {
@@ -1767,9 +1789,10 @@ void PilaThread() {
 		uint64_t a[3]; // first caller outside the system DLLs, its caller, the innermost RIP
 		uint32_t n;
 	};
-	std::vector<Key> keys[2];
-	keys[0].reserve(2048), keys[1].reserve(2048);
-	uint32_t samples[2] {}, skipped_wait[2] {}, looked[2] {};
+	std::vector<Key> keys[3]; // (pico-rip: 2 = hilos con CPU nueva en un fotograma que ya pasa del umbral)
+	keys[0].reserve(2048), keys[1].reserve(2048), keys[2].reserve(2048);
+	uint32_t samples[3] {}, skipped_wait[3] {}, looked[3] {};
+	const bool sin_desenrollar = PilaModo() == 2;
 	int64_t  since = NowNs();
 	for (;;) {
 		Sleep(1);
@@ -1783,11 +1806,14 @@ void PilaThread() {
 			ULONG64 cy = 0;
 			if (QueryThreadCycleTime(s.h, &cy) == 0) continue;
 			const bool stalled = s.have && cy == s.last_cycles;
+			const bool busy    = s.have && cy != s.last_cycles;
 			s.last_cycles = cy, s.have = true;
-			if (!slow || !stalled) continue;
-			const int g = s.idx == owner ? 0 : 1;
+			// (pico-rip) los que ganan CPU en un fotograma que ya pasa del umbral de [pico-causa]
+			const bool cpu_pico = sin_desenrollar && busy && start != 0 && now - start > g_esp_thr_ns;
+			if (!(slow && stalled) && !cpu_pico) continue;
+			const int g = cpu_pico ? 2 : s.idx == owner ? 0 : 1;
 			++looked[g];
-			if (*static_cast<const volatile int*>(s.depth) != 0) {
+			if (g != 2 && *static_cast<const volatile int*>(s.depth) != 0) {
 				++skipped_wait[g];
 				continue;
 			}
@@ -1800,6 +1826,19 @@ void PilaThread() {
 			if (ok == 0) continue;
 			uint64_t fr[8] {c.Rip};
 			int      nf = 1;
+			if (sin_desenrollar) { // (pico-rip) RIP y la primera direccion del eboot en la pila; nada de desenrollar
+				const uint64_t eb = PilaPrimeraEboot(c.Rsp);
+				Key k {{c.Rip, eb, c.Rip}, 1};
+				++samples[g];
+				bool found = false;
+				for (auto& x: keys[g])
+					if (x.a[0] == k.a[0] && x.a[1] == k.a[1]) {
+						x.n++, found = true;
+						break;
+					}
+				if (!found && keys[g].size() < 2048) keys[g].push_back(k);
+				continue;
+			}
 			// after the resume: stack reads only; a wrong frame just gives a wrong caller
 			for (; nf < 8; ++nf) {
 				DWORD64 base = 0;
@@ -1824,12 +1863,12 @@ void PilaThread() {
 			if (!found && keys[g].size() < 2048) keys[g].push_back(k);
 		}
 		if (now - since < 5000000000ll) continue;
-		for (int g = 0; g < 2; ++g) {
+		for (int g = 0; g < 3; ++g) {
 			if (looked[g] == 0) continue;
 			std::sort(keys[g].begin(), keys[g].end(), [](const Key& x, const Key& y) { return x.n > y.n; });
-			char   top[1400] = {};
+			char   top[2400] = {};
 			size_t u         = 0;
-			for (size_t i = 0; i < keys[g].size() && i < 5 && u < sizeof(top); ++i) {
+			for (size_t i = 0; i < keys[g].size() && i < (g == 2 ? 8u : 5u) && u < sizeof(top); ++i) {
 				char a0[96], a1[96], a2[96];
 				PilaName(a0, sizeof(a0), keys[g][i].a[0]);
 				PilaName(a1, sizeof(a1), keys[g][i].a[1]);
@@ -1843,7 +1882,10 @@ void PilaThread() {
 			}
 			std::printf("[pico-pila] 5 s, %s: sin CPU nueva en fotogramas > 5 ms: %u miradas (~1 ms), %u en espera enganchada, "
 			            "%u muestras; quien espera (llamador <- su llamador [RIP])%s\n",
-			            g == 0 ? "CAMINO (hilo que abrio el fotograma)" : "otros JobWorkers", looked[g], skipped_wait[g],
+			            g == 0   ? "CAMINO (hilo que abrio el fotograma)"
+			            : g == 1 ? "otros JobWorkers"
+			                     : "CPU de los JobWorkers en fotogramas del juego por encima del umbral (RIP <- 1a dir. del eboot en la pila)",
+			            looked[g], skipped_wait[g],
 			            samples[g], u == 0 ? " -" : top);
 			keys[g].clear();
 			samples[g] = skipped_wait[g] = looked[g] = 0;

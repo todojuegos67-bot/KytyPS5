@@ -7630,6 +7630,14 @@ void BufferCache::MundoRetiroPass(uint64_t tick) {
 		std::vector<BufferId> candidatos;
 		size_t                pos          = 0;
 		int64_t               linea_ms     = 0;
+		// (mundo-retiro2) el bufer con bytes de la GPU que se esta descargando por trozos y por donde va
+		BufferId              trozo_id {};
+		uint64_t              trozo_pos    = 0;
+		uint32_t              trozo_vueltas = 0;
+		bool                  trozo_activo = false;
+		// (mundo-retiro2) coste de la retirada en el hilo de render: fotogramas, el mayor y lo descargado en el
+		double                coste_ms = 0.0, coste_max_ms = 0.0;
+		uint64_t              coste_fot = 0, coste_max_bytes = 0;
 		uint64_t              win0 = 0, wr0 = 0, rd0 = 0, fault_us0 = 0, vp0 = 0, bda_f0 = 0, flips0 = 0;
 	};
 	static Estado e;
@@ -7675,6 +7683,9 @@ void BufferCache::MundoRetiroPass(uint64_t tick) {
 		e.pendiente   = true;
 		e.candidatos.clear();
 		e.pos = 0;
+		e.trozo_activo = false; // (mundo-retiro2: lo que quedaba del anterior se queda vigilado, como antes)
+		e.coste_ms = e.coste_max_ms = 0.0;
+		e.coste_fot = e.coste_max_bytes = 0;
 	}
 	// La lista de candidatos, una vez pasada la gracia: lo que nadie uso desde el cambio.
 	if (e.pendiente && tick >= e.cambio_tick + MundoRetiro::GraciaTicks && ahora - e.cambio_ms >= MundoRetiro::GraciaMs) {
@@ -7691,15 +7702,75 @@ void BufferCache::MundoRetiroPass(uint64_t tick) {
 		            MundoRetiro::SuciosPorFot, mib(MundoRetiro::BytesGpuPorFot));
 		std::fflush(stdout);
 	}
-	if (e.pos < e.candidatos.size()) {
+	if (e.pos < e.candidatos.size() || e.trozo_activo) {
+		const auto                t_pase = std::chrono::steady_clock::now(); // (mundo-retiro2: coste por fotograma)
 		auto&                     c = MundoRetiro::g_mundo_actual;
 		uint32_t                  limpios = 0;
-		std::vector<BufferId>     sucios;
+		bool                      drenado = false;
+		const bool                trozos  = MundoRetiro::Trozos();
+		const uint64_t            tope    = MundoRetiro::BytesPorFot();
+		// (mundo-retiro2) Ventanas de un bufer sucio descargadas este fotograma: tras la descarga se desmarcan; si con ella
+		// el bufer queda entero, se borra.
+		struct Ventana {
+			BufferId id;
+			uint64_t address, size;
+			bool     ultima;
+		};
+		std::vector<Ventana>      ventanas;
 		std::vector<DownloadCopy> copias;
 		uint64_t                  copia_bytes = 0;
-		bool                      drenado     = false;
-		for (; e.pos < e.candidatos.size() && limpios < MundoRetiro::LimpiosPorFot && sucios.size() < MundoRetiro::SuciosPorFot &&
-		       copia_bytes < MundoRetiro::BytesGpuPorFot;
+		uint32_t                  sucios_fot  = 0;
+		const auto drenar = [&] {
+			if (!drenado) { // (como el recolector: nada pendiente de leer de vuelta sobre lo que se borra)
+				DrainGuestReadback();
+				drenado = true;
+			}
+		};
+		// Las copias de [address, address+size) de un bufer: lo que la GPU escribio y el juego no tiene.
+		const auto copias_de = [&](Buffer* buffer, uint64_t address, uint64_t size) {
+			m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, address, size, "mundo-retiro");
+			m_memory_tracker.ForEachDownloadRange<false>(
+			    address, size,
+			    [&](uint64_t dirty_address, uint64_t dirty_size) noexcept {
+				    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, dirty_address, dirty_size, "mundo-retiro");
+			    },
+			    [&](uint64_t dirty_address, uint64_t dirty_size) noexcept {
+				    m_gpu_modified_ranges.ForEachIntersection(dirty_address, dirty_size, [&](RangeSet::Range range) {
+					    copias.push_back({buffer, range.address - buffer->CpuAddress(), range.address, range.size});
+					    copia_bytes += range.size;
+				    });
+			    });
+		};
+		// (mundo-retiro2) El bufer en curso: ventanas alineadas a 64 KiB (paginas enteras en una sola ventana) hasta el tope
+		// de bytes descargados del fotograma (y como mucho 16 veces el tope recorrido, para los dispersos).
+		const auto seguir_trozo = [&] {
+			auto* buffer = m_slot_buffers.try_get(e.trozo_id);
+			if (buffer == nullptr || buffer->is_deleted) {
+				e.trozo_activo = false;
+				return;
+			}
+			if (buffer->uso_tick >= e.cambio_tick) { // (usado mientras se descargaba: se queda; lo descargado ya es del juego)
+				c.usados_despues++;
+				e.trozo_activo = false;
+				return;
+			}
+			drenar();
+			const uint64_t base = buffer->CpuAddress(), fin = base + buffer->Size();
+			uint64_t       recorrido = 0;
+			while (e.trozo_pos < buffer->Size() && copia_bytes < tope && recorrido < tope * 16) {
+				const uint64_t desde = base + e.trozo_pos;
+				uint64_t       hasta = (desde + tope + 0xffffu) & ~uint64_t {0xffff};
+				if (hasta > fin || hasta <= desde) hasta = fin;
+				copias_de(buffer, desde, hasta - desde);
+				recorrido += hasta - desde;
+				e.trozo_pos = hasta - base;
+				ventanas.push_back({e.trozo_id, desde, hasta - desde, e.trozo_pos >= buffer->Size()});
+			}
+			if (e.trozo_pos >= buffer->Size()) e.trozo_activo = false; // (se borra tras la descarga de este fotograma)
+		};
+		if (e.trozo_activo) seguir_trozo();
+		for (; !e.trozo_activo && e.pos < e.candidatos.size() && limpios < MundoRetiro::LimpiosPorFot &&
+		       sucios_fot < MundoRetiro::SuciosPorFot && copia_bytes < tope;
 		     ++e.pos) {
 			const BufferId id     = e.candidatos[e.pos];
 			auto*          buffer = m_slot_buffers.try_get(id);
@@ -7708,25 +7779,27 @@ void BufferCache::MundoRetiroPass(uint64_t tick) {
 				c.usados_despues++;
 				continue;
 			}
-			if (!drenado) { // (como el recolector: nada pendiente de leer de vuelta sobre lo que se borra)
-				DrainGuestReadback();
-				drenado = true;
-			}
+			drenar();
 			const bool bda = buffer->bda_read;
 			m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer->CpuAddress(), buffer->Size(), "mundo-retiro");
 			if (m_memory_tracker.IsRegionGpuModified(buffer->CpuAddress(), buffer->Size())) {
-				m_memory_tracker.ForEachDownloadRange<false>(
-				    buffer->CpuAddress(), buffer->Size(),
-				    [&](uint64_t dirty_address, uint64_t dirty_size) noexcept {
-					    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, dirty_address, dirty_size, "mundo-retiro");
-				    },
-				    [&](uint64_t dirty_address, uint64_t dirty_size) noexcept {
-					    m_gpu_modified_ranges.ForEachIntersection(dirty_address, dirty_size, [&](RangeSet::Range range) {
-						    copias.push_back({buffer, range.address - buffer->CpuAddress(), range.address, range.size});
-						    copia_bytes += range.size;
-					    });
-				    });
-				sucios.push_back(id);
+				++sucios_fot;
+				if (trozos) {
+					// (mundo-retiro2) Por trozos: el tope de bytes por fotograma se cumple aunque el bufer sea grande (logs
+					// 20261209-023615/021125: 109 y 64 MiB de un fotograma -> 49-63 ms del render).
+					e.trozo_id      = id;
+					e.trozo_pos     = 0;
+					e.trozo_vueltas = 0;
+					e.trozo_activo  = true;
+					seguir_trozo();
+					if (e.trozo_activo) {
+						++e.pos; // (sigue el proximo fotograma; el bucle no avanza mas este)
+						break;
+					}
+					continue;
+				}
+				copias_de(buffer, buffer->CpuAddress(), buffer->Size());
+				ventanas.push_back({id, buffer->CpuAddress(), buffer->Size(), true});
 				continue;
 			}
 			c.limpios++;
@@ -7738,36 +7811,63 @@ void BufferCache::MundoRetiroPass(uint64_t tick) {
 			DeleteBuffer(id);
 			++limpios;
 		}
-		if (!sucios.empty()) {
+		if (!ventanas.empty()) {
 			if (!copias.empty()) DownloadBufferMemory(copias);
 			c.descargado += copia_bytes;
-			for (const auto id: sucios) {
-				auto& buffer = m_slot_buffers[id];
-				m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
-				if (m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size()) ||
-				    m_gpu_modified_ranges.Intersects(buffer.CpuAddress(), buffer.Size())) {
-					EXIT("BufferCache: mundo-retiro retained GPU ownership\n");
+			for (const auto& v: ventanas) {
+				auto* buffer = m_slot_buffers.try_get(v.id);
+				if (buffer == nullptr || buffer->is_deleted) continue;
+				m_memory_tracker.UnmarkRegionAsGpuModified(v.address, v.size);
+				if (!v.ultima) continue;
+				if (m_memory_tracker.IsRegionGpuModified(buffer->CpuAddress(), buffer->Size()) ||
+				    m_gpu_modified_ranges.Intersects(buffer->CpuAddress(), buffer->Size())) {
+					// (mundo-retiro2) Por trozos, la GPU pudo escribir otra vez una ventana ya descargada (por otro bufer
+					// sobre la misma memoria): se repasa desde el principio (2 vueltas) o se queda, nunca se borra con bytes
+					// de la GPU. Entero (KYTY_MUNDO_RETIRO_TROZOS=0) es imposible, como antes.
+					if (!trozos) EXIT("BufferCache: mundo-retiro retained GPU ownership\n");
+					if (!e.trozo_activo && e.trozo_id == v.id && ++e.trozo_vueltas <= 2) {
+						e.trozo_id     = v.id;
+						e.trozo_pos    = 0;
+						e.trozo_activo = true;
+					} else {
+						c.usados_despues++;
+					}
+					continue;
 				}
 				c.sucios++;
-				c.sucios_bytes += buffer.Size();
-				if (buffer.bda_read) c.bda++, c.bda_bytes += buffer.Size();
-				g_bufvram_dirty++;                       // (BUF-VRAM)
-				g_bufvram_dirty_bytes += buffer.Size(); // (BUF-VRAM)
-				m_memory_tracker.UntrackMemory(buffer.CpuAddress(), buffer.Size());
-				DeleteBuffer(id);
+				c.sucios_bytes += buffer->Size();
+				if (buffer->bda_read) c.bda++, c.bda_bytes += buffer->Size();
+				g_bufvram_dirty++;                        // (BUF-VRAM)
+				g_bufvram_dirty_bytes += buffer->Size(); // (BUF-VRAM)
+				m_memory_tracker.UntrackMemory(buffer->CpuAddress(), buffer->Size());
+				DeleteBuffer(v.id);
+				++limpios; // (borrados este fotograma, para el contador)
 			}
 		}
-		LiveCounters::Add(LiveCounters::GcBufferDeletes, limpios + sucios.size());
-		if (e.pos >= e.candidatos.size()) {
+		LiveCounters::Add(LiveCounters::GcBufferDeletes, limpios);
+		{
+			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pase).count();
+			e.coste_ms += ms;
+			e.coste_fot++;
+			if (ms > e.coste_max_ms) e.coste_max_ms = ms, e.coste_max_bytes = copia_bytes;
+		}
+		if (e.pos >= e.candidatos.size() && !e.trozo_activo) {
 			std::printf("[mundo-retiro] mundo n.o %u: retirada hecha en %lld s desde el cambio: %llu limpios (%llu MiB) + %llu con bytes "
-			            "de la GPU (%llu MiB, %llu MiB descargados), bda_read %llu (%llu MiB); usados antes de su turno (se quedan) %llu\n",
+			            "de la GPU (%llu MiB, %llu MiB descargados), bda_read %llu (%llu MiB); usados antes de su turno (se quedan) %llu | "
+			            "coste en el render: %llu fotogramas, %.1f ms en total, el mayor %.2f ms (%.2f MiB descargados en el); por "
+			            "trozos %s, tope %llu KiB por fotograma (KYTY_MUNDO_RETIRO_TROZOS=0: como antes)\n",
 			            e.visto, static_cast<long long>((ahora - e.cambio_ms) / 1000), static_cast<unsigned long long>(c.limpios),
 			            mib(c.limpios_bytes), static_cast<unsigned long long>(c.sucios), mib(c.sucios_bytes), mib(c.descargado),
-			            static_cast<unsigned long long>(c.bda), mib(c.bda_bytes), static_cast<unsigned long long>(c.usados_despues));
+			            static_cast<unsigned long long>(c.bda), mib(c.bda_bytes), static_cast<unsigned long long>(c.usados_despues),
+			            static_cast<unsigned long long>(e.coste_fot), e.coste_ms, e.coste_max_ms,
+			            static_cast<double>(e.coste_max_bytes) / 1048576.0, trozos ? "SI" : "no",
+			            static_cast<unsigned long long>(tope >> 10u));
 			std::fflush(stdout);
 			e.candidatos.clear();
 			e.candidatos.shrink_to_fit();
-			e.pos = 0;
+			e.pos       = 0;
+			e.coste_ms  = e.coste_max_ms = 0.0;
+			e.coste_fot = e.coste_max_bytes = 0;
 		}
 	}
 	// Cada 5 s: lo vigilado, lo que sigue sin uso desde el cambio, fallos y su coste en los hilos del juego.
