@@ -86,6 +86,8 @@ extern volatile std::atomic<uint32_t> kyty_local_fill_clear_mode; // (textureCac
 #include "local/sombras-cascadas.h" // (12-08b: draws nativos de rn-sombras por cascada)
 
 #include "native/piel-pura-hecho.h" // (enlace) en ambito global antes del namespace: pielPura.inc la incluye dentro
+#include "local/piel-sombras.h"      // (12-09m) en ambito global: pielPura.inc la incluia dentro de Libs::Graphics y su tabla
+                                    // (static de G()) era OTRA que la que leen las sombras: registradas 0, skin_gpu NATIVAS 0
 
 namespace Libs::Graphics {
 
