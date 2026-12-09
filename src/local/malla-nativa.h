@@ -163,6 +163,8 @@
 #include <deque>
 #include <memory>
 #include <exception>
+#include <filesystem>
+#include <string>
 #include <functional>
 #include <map>
 #include <initializer_list>
@@ -170,6 +172,7 @@
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "buf-mem.h"         // (BUF-MEM: dedup y streaming de mallas)
@@ -224,6 +227,24 @@ inline bool PurasAnticipado() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_MALLAS_PURAS");
 		return PurasOn() && v != nullptr && v[0] == '2';
+	}();
+	return on;
+}
+
+// (MALLAS-PURAS, 12-09c) Historial (con =1; KYTY_MALLAS_HISTORIAL=0 lo apaga). Log 20261209-054711-926: tras la 2.a carga
+// 21 tirones >25 ms (3 sin PURAS) con 324 mallas preparadas en el sitio y 333 por encima del tope (8577 usos de draw a la
+// cache del emulador mientras esperaban): el primer uso cuesta en el hilo de render justo en la llegada. Ahora cada malla
+// dibujada deja su clave de contenido (tamano + tres ventanas de 64 B, la firma de siempre) en un registro; al crearla
+// el juego otra vez (0xaa06a0, visita siguiente del mapa) con la misma clave, va YA al hilo Preparer (pantalla de carga:
+// el render ocioso) y el render solo la envuelve (Adoptar). Solo lo que se dibujo: sin el gigabyte de =2.
+inline bool HistorialOn() {
+	static const bool on = [] {
+		const char* v   = std::getenv("KYTY_MALLAS_HISTORIAL");
+		const bool  yes = PurasOn() && !PurasAnticipado() && !(v != nullptr && v[0] == '0');
+		if (PurasOn())
+			std::printf("[mallas-puras] historial (KYTY_MALLAS_HISTORIAL=%c): %s\n", v != nullptr ? v[0] : '1',
+			            yes ? "ENCENDIDO: mallas ya dibujadas antes se preparan en el Preparer al crearlas" : "apagado");
+		return yes;
 	}();
 	return on;
 }
@@ -336,6 +357,22 @@ inline uint64_t Fnv(const uint8_t* p, uint64_t n, uint64_t h = 0xcbf29ce48422232
 	for (uint64_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
 	return h;
 }
+
+// (12-09c) Clave de contenido de [start, end) leida de la memoria del juego: 3 ventanas de 64 B + tamano (0: ilegible).
+inline uint64_t HistKey(uint64_t start, uint64_t end) {
+	if (end <= start) return 0;
+	const uint64_t len = end - start;
+	uint64_t       h   = 0;
+	uint8_t        w[64];
+	const uint64_t n = std::min<uint64_t>(sizeof(w), len);
+	h                = 0xcbf29ce484222325ull;
+	for (const uint64_t off: {uint64_t {0}, (len - n) / 2 & ~uint64_t {3}, len - n}) {
+		if (!ReadGuest(start + off, w, n)) return 0;
+		h = Fnv(w, n, h);
+	}
+	h ^= len * 0x9e3779b97f4a7c15ull;
+	return h != 0 ? h : 1;
+}
 // (fase 1j) Firma de tres ventanas del bloque [0, len): primeros, del medio y ultimos SigBytes. `read(off, dst, n)`.
 template <typename Read>
 inline bool SigOf(uint64_t len, uint64_t* out, Read&& read) {
@@ -367,6 +404,7 @@ struct Block {
 	uint32_t uses = 0, stale = 0;  // (fase 1i: usos servidos desde la ultima comprobacion; firmas distintas)
 	uint64_t dkey = 0;             // (BUF-MEM) clave de contenido: hash de TODAS sus paginas y su tamano (0: sin calcular)
 	uint32_t seen_uses = 0, idle_s = 0; // (BUF-MEM) segundos seguidos sin usos de la GPU (streaming fuera de VRAM)
+	bool     hist = false, drawn = false; // (12-09c) encolada por historial / ya anotada en el historial
 };
 
 // (BUF-MEM) Deduplicacion: bloques con las mismas paginas (mismo hash y tamano) comparten un VkBuffer, con cuenta de
@@ -435,6 +473,9 @@ struct Registry {
 	std::mutex                                  adopt_mx;
 	std::deque<std::pair<uint64_t, uint64_t>>   adopt; // (inicio, gen) preparados por el Preparer, por envolver
 	std::atomic<uint64_t> p_sitio {0}, p_sitio_us {0}, p_sitio_tope {0}; // (=1: preparadas en el sitio en el primer uso)
+	std::mutex                   hist_mx; // (12-09c) historial: claves de contenido de mallas dibujadas
+	std::unordered_set<uint64_t> hist;
+	std::atomic<uint64_t>        p_hist {0}, p_hist_drawn {0}, p_sitio_max {0}, hist_saved {0};
 	std::atomic<uint64_t> p_enc {0}, p_adopt {0}, p_inval {0}, p_lr_ok {0}, p_lr_miss {0}, p_dup {0}, p_adopt_us {0};
 	// (base del eboot: los llamadores se dan como eboot+X)
 };
@@ -461,6 +502,41 @@ inline uint64_t OriginHash(uint64_t base) { return ((base >> 4u) * 0x9e3779b97f4
 inline Registry& Get() {
 	static auto* r = new Registry(); // (nunca se destruye)
 	return *r;
+}
+
+// (12-09c) El historial se guarda en disco (claves de 8 B): la primera visita de un mapa en una sesion nueva tambien lo
+// aprovecha (log 054711: la 2.a carga fue la primera visita al Nexo).
+inline const char* HistPath() { return "_PipelineCache/local/mallas-historial.bin"; }
+inline void HistLoad() {
+	static std::once_flag once;
+	std::call_once(once, [] {
+		auto&  r = Get();
+		size_t n = 0;
+		if (FILE* f = std::fopen(HistPath(), "rb")) {
+			uint64_t k = 0;
+			std::lock_guard hl(r.hist_mx);
+			while (r.hist.size() < 400000 && std::fread(&k, sizeof(k), 1, f) == 1) r.hist.insert(k), n++;
+			std::fclose(f);
+		}
+		std::printf("[mallas-puras] historial: %zu mallas dibujadas en sesiones anteriores (%s)\n", n, HistPath());
+		std::fflush(stdout);
+	});
+}
+inline void HistSave() {
+	auto&                 r = Get();
+	std::vector<uint64_t> keys;
+	{
+		std::lock_guard hl(r.hist_mx);
+		keys.assign(r.hist.begin(), r.hist.end());
+	}
+	std::error_code e;
+	std::filesystem::create_directories(std::filesystem::path(HistPath()).parent_path(), e);
+	const std::string tmp = std::string(HistPath()) + ".tmp";
+	if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+		const bool ok = std::fwrite(keys.data(), sizeof(uint64_t), keys.size(), f) == keys.size();
+		std::fclose(f);
+		if (ok) std::filesystem::rename(tmp, HistPath(), e);
+	}
 }
 
 // (BUF-MEM, con mutex exclusivo) Suelta la referencia del bloque a su VkBuffer y descuenta sus bytes: a la fosa solo con
@@ -627,6 +703,7 @@ inline void OnBuild(uint64_t mesh) {
 	if (mesh == 0) return;
 	auto& r = Get();
 	r.meshes.fetch_add(1, std::memory_order_relaxed);
+	if (HistorialOn()) HistLoad();
 	std::lock_guard ram(r.ram_mutex);
 	const uint64_t vblock = ReadU64(mesh + VertexBlock), iblock = ReadU64(mesh + IndexBlock);
 	for (const uint64_t off: {VertexBlock, IndexBlock}) {
@@ -653,14 +730,22 @@ inline void OnBuild(uint64_t mesh) {
 		b.page_hi   = (end + Page - 1) & ~(Page - 1);
 		b.last_read = std::chrono::steady_clock::now();
 		if (PurasAnticipado()) b.queued = true; // (MALLAS-PURAS=2: se prepara ya, no en el primer uso)
+		if (HistorialOn()) { // (12-09c) dibujada en una visita anterior: al Preparer ya (datos completos al volver de 0xaa06a0)
+			if (const uint64_t k = HistKey(block, end); k != 0) {
+				std::lock_guard hl(r.hist_mx);
+				b.hist = r.hist.contains(k);
+			}
+			if (b.hist) b.queued = true;
+		}
 		r.blocks.emplace(block, b); // (se prepara cuando la GPU lo pida: Lookup)
-		if (PurasAnticipado()) {
+		if (PurasAnticipado() || b.hist) {
+			
 			{
 				std::lock_guard q(r.queue_mutex);
 				r.queue.emplace_back(block, b.gen);
 			}
 			r.queue_cv.notify_one();
-			r.p_enc.fetch_add(1, std::memory_order_relaxed);
+			(b.hist ? r.p_hist : r.p_enc).fetch_add(1, std::memory_order_relaxed);
 		}
 		r.ins_epoch.fetch_add(1, std::memory_order_release); // (MALLA-RAPIDA2: el alta solo invalida huecos cacheados)
 		r.by_owner[mesh].push_back(block);
@@ -914,6 +999,14 @@ inline void* Lookup(uint64_t vaddr, uint64_t size, uint64_t* page_lo, Finish&& f
 		*page_lo = b.page_lo;
 		return b.gpu;
 	}
+	if (!b.drawn && HistorialOn()) { // (12-09c) anotada en el historial en su primer uso por la GPU
+		b.drawn = true;
+		if (b.hist) r.p_hist_drawn.fetch_add(1, std::memory_order_relaxed);
+		if (const uint64_t k = HistKey(it->first, b.end); k != 0) {
+			std::lock_guard hl(r.hist_mx);
+			if (r.hist.size() < 400000) r.hist.insert(k);
+		}
+	}
 	if (b.pending == nullptr) {
 		// (primer uso por la GPU: al Preparer; este uso, por el camino normal)
 		// (MALLAS-PURAS=1) Preparada AQUI (lectura del bloque, VRAM visible + memcpy) con tope de 1 ms de cada 16 ms: este uso
@@ -923,7 +1016,9 @@ inline void* Lookup(uint64_t vaddr, uint64_t size, uint64_t* page_lo, Finish&& f
 			thread_local int64_t gastado = 0;
 			const auto           t0      = std::chrono::steady_clock::now();
 			if (t0 - ventana >= std::chrono::milliseconds(16)) ventana = t0, gastado = 0;
-			if (gastado < 1000) {
+			// (12-09c) Solo bloques pequenos (<= 256 KiB) y 0.5 ms de cada 16 ms: el tope se miraba ANTES de preparar y un
+			// bloque grande lo pasaba entero en un fotograma. Los demas, al Preparer (este uso, por el camino normal).
+			if (gastado < 500 && b.page_hi - b.page_lo <= (uint64_t {256} << 10u)) {
 				const uint64_t start = it->first, gen = b.gen;
 				b.queued             = true;
 				lock.unlock();
@@ -931,6 +1026,7 @@ inline void* Lookup(uint64_t vaddr, uint64_t size, uint64_t* page_lo, Finish&& f
 				const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
 				gastado += us;
 				r.p_sitio.fetch_add(1, std::memory_order_relaxed);
+				if (us > static_cast<int64_t>(r.p_sitio_max.load(std::memory_order_relaxed))) r.p_sitio_max.store(static_cast<uint64_t>(us), std::memory_order_relaxed);
 				r.p_sitio_us.fetch_add(static_cast<uint64_t>(us), std::memory_order_relaxed);
 				return Lookup(vaddr, size, page_lo, finish); // (con `pending` listo: se envuelve ya)
 			}
@@ -1340,6 +1436,18 @@ inline void Tick() {
 			            static_cast<double>(r.vram_bytes.load()) / MiBd, static_cast<double>(r.sys_bytes.load()) / MiBd,
 			            static_cast<double>(r.reset_bytes.load()) / MiBd);
 			std::fflush(stdout);
+			if (HistorialOn()) {
+				size_t hn = 0;
+				{
+					std::lock_guard hl(r.hist_mx);
+					hn = r.hist.size();
+				}
+				if (hn != r.hist_saved.load(std::memory_order_relaxed)) HistSave(), r.hist_saved.store(hn, std::memory_order_relaxed);
+				std::printf("[mallas-puras] historial: %zu claves; encoladas al crear por historial %llu (dibujadas luego %llu); en el sitio la mayor %.2f ms\n", hn,
+				            static_cast<unsigned long long>(r.p_hist.load()), static_cast<unsigned long long>(r.p_hist_drawn.load()),
+				            static_cast<double>(r.p_sitio_max.load()) / 1000.0);
+				std::fflush(stdout);
+			}
 		}
 	}
 	if (RamOn() && r.read_hooked.load(std::memory_order_acquire)) { // (sin los accesores enganchados, nada se suelta)

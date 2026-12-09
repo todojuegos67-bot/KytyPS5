@@ -75,3 +75,15 @@ fueron a la cache del emulador (duplicado), VRAM / RAM de sistema / RAM del jueg
   (malla-nativa fase 1c: ~la mitad de ~46000 en una partida), hasta su `0xaa1d10`. Lo dira la linea.
 - Cache del emulador: 0 bytes por malla servida (no se registra). RAM del juego: el bloque sigue en la RAM emulada (es
   memoria del juego); `KYTY_MALLA_NATIVA_RAM=1` la devuelve (MEM_RESET) como antes.
+
+## 12-09c: historial de mallas dibujadas + tope del sitio por bloque (KYTY_MALLAS_PURAS=1)
+- DATOS (log 20261209-054711-926, 2.a carga = primera llegada al Nexo): 21 tirones >25 ms (max 91 ms) frente a ~10 sin PURAS
+  (log 031211); 324 preparadas en el sitio y 333 por encima del tope, 8577 usos de draw a la cache del emulador esperando.
+- El tope de 1 ms/16 ms se miraba ANTES de preparar: un bloque grande lo pasaba entero en ese fotograma. Ahora en el sitio
+  solo bloques <= 256 KiB y 0.5 ms de cada 16 ms; el resto al Preparer. La linea nueva da la mayor preparacion en el sitio.
+- Historial (KYTY_MALLAS_HISTORIAL=0 lo apaga): en su primer uso cada malla deja su clave de contenido (tamano + 3 ventanas
+  de 64 B leidas de la memoria del juego, una vez; sin vigilancia). Al crearla el juego de nuevo (vuelta de 0xaa06a0) con
+  esa clave va ya al Preparer (pantalla de carga) y el render solo la envuelve (Adoptar). Se guarda en
+  _PipelineCache/local/mallas-historial.bin: la 1.a visita de un mapa en una sesion nueva tambien lo usa si ya se vio antes.
+  Solo lo dibujado: VRAM ~ la de =1 (43 MiB), no el gigabyte de =2.
+- HIPOTESIS a validar en el log: tirones de la llegada al Nexo <= 10; "encoladas al crear por historial" vs "dibujadas luego".
