@@ -418,6 +418,7 @@ struct Block {
 	uint64_t dkey = 0;             // (BUF-MEM) clave de contenido: hash de TODAS sus paginas y su tamano (0: sin calcular)
 	uint32_t seen_uses = 0, idle_s = 0; // (BUF-MEM) segundos seguidos sin usos de la GPU (streaming fuera de VRAM)
 	bool     hist = false, drawn = false; // (12-09c) encolada por historial / ya anotada en el historial
+	bool     alias = false; // (12-09n) ranura 0x400 de la malla (datos de otro CBuffer): su RAM no se suelta nunca
 };
 
 // (BUF-MEM) Deduplicacion: bloques con las mismas paginas (mismo hash y tamano) comparten un VkBuffer, con cuenta de
@@ -871,6 +872,56 @@ inline uint32_t EstadoRango(uint64_t vaddr, uint64_t size) {
 	if (b.reset_hi != 0) return 4;
 	if (b.gpu == nullptr) return 2;
 	return 5;
+}
+
+// (12-09n) Cualquier hilo (sombras-puras, VS2). [Ghidra 0xaa06a0, bucle de ranuras 0x28..0x2c8] una ranura sin datos
+// propios COPIA el V# de otro CBuffer y marca flags |= 0x400 (AliasFlag); OnBuild/BlockEnd no la cuentan, asi que su rango
+// queda "fuera de bloque" (EstadoRango 0) aunque la tabla de V# de la malla (cmesh+0x290, copia de las ranuras 0..10)
+// lo use. Si [vaddr, vaddr+size) es EXACTAMENTE el de una ranura 0x800|0x400 de `mesh` y no pisa ningun bloque, se da de
+// alta como bloque propio de la malla (OnFree(mesh) lo quita) y va ya al Preparer. Su RAM no se suelta (alias = true):
+// los datos son de otro objeto. Devuelve true si lo dio de alta.
+inline bool RegistrarAlias(uint64_t mesh, uint64_t vaddr, uint64_t size) {
+	auto& r = Get();
+	if (!PurasOn() || mesh == 0 || vaddr == 0 || size == 0 || size > MaxBlock) return false;
+	bool ranura = false;
+	for (uint64_t i = 0; i < SlotCount && !ranura; i++) {
+		const uint64_t slot  = mesh + SlotFirst + i * SlotStride;
+		const uint32_t flags = *reinterpret_cast<const uint32_t*>(slot + 0x18);
+		const uint32_t n     = *reinterpret_cast<const uint32_t*>(slot + 0x20);
+		ranura = (flags & (ExternFlag | AliasFlag)) == (ExternFlag | AliasFlag) && VsharpBase(slot) == vaddr && size <= n;
+	}
+	if (!ranura) return false;
+	const uint64_t   end = vaddr + size;
+	std::unique_lock ram(r.ram_mutex, std::try_to_lock);
+	if (!ram.owns_lock()) return false;
+	std::unique_lock lock(r.mutex);
+	auto             it = r.blocks.upper_bound(vaddr);
+	if (it != r.blocks.begin() && std::prev(it)->second.end > vaddr) return false; // (ya cubierto o solapado: no se toca)
+	if (it != r.blocks.end() && it->first < end) return false;
+	Block b;
+	b.end       = end;
+	b.owner     = mesh;
+	b.gen       = r.gen.fetch_add(1, std::memory_order_relaxed) + 1;
+	b.page_lo   = vaddr & ~(Page - 1);
+	b.page_hi   = (end + Page - 1) & ~(Page - 1);
+	b.last_read = std::chrono::steady_clock::now();
+	b.queued    = true;
+	b.alias     = true;
+	r.blocks.emplace(vaddr, b);
+	{
+		std::lock_guard q(r.queue_mutex);
+		r.queue.emplace_back(vaddr, b.gen);
+	}
+	r.queue_cv.notify_one();
+	r.requested.fetch_add(1, std::memory_order_relaxed);
+	r.ins_epoch.fetch_add(1, std::memory_order_release);
+	r.by_owner[mesh].push_back(vaddr);
+	r.count.store(r.blocks.size(), std::memory_order_relaxed);
+	if (vaddr < r.lo.load(std::memory_order_relaxed)) r.lo.store(vaddr, std::memory_order_relaxed);
+	if (end > r.hi.load(std::memory_order_relaxed)) r.hi.store(end, std::memory_order_relaxed);
+	lock.unlock();
+	StartWorker();
+	return true;
 }
 
 // (12-09e) Cualquier hilo (sombras nativas, hilo del job del juego): un bloque registrado sin VkBuffer, sin preparar y sin
@@ -1535,7 +1586,7 @@ inline void Tick() {
 			{
 				std::shared_lock lock(r.mutex);
 				auto             it = r.blocks.find(s);
-				if (it == r.blocks.end() || it->second.gen != gen || it->second.reset_hi != 0 || it->second.read_by_cpu ||
+				if (it == r.blocks.end() || it->second.gen != gen || it->second.reset_hi != 0 || it->second.read_by_cpu || it->second.alias ||
 				    it->second.stale != 0 || it->second.gpu == nullptr || now - it->second.last_read < std::chrono::seconds(IdleSeconds))
 					continue;
 				end = it->second.end, hash = it->second.hash;

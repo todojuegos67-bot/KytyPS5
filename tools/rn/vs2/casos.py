@@ -163,7 +163,8 @@ def build(h, R, variante):
             if b[0] == ca: b[1][0:0x720] = CS
     vids = [R.randrange(0, n_vtx) for _ in range(64)]
     for l in (5, 37): vids[l] = n_vtx + R.randrange(0, 8)  # (dos fuera del V#)
-    if h.startswith(('fd43', '4e6c')):
+    # (12-09n) los casos impares sin indices negativos: los que sombras-puras dibuja (Vs2Draw manda al juego los que tienen)
+    if h.startswith(('fd43', '4e6c')) and variante % 2 == 0:
         for l in range(0, 64, 3): vids[l] = 0x80000000 | R.randrange(0, 70)  # (camino de indice negativo)
     return A, lista, cam_src, s10, vids, mem_gpu, tex_ids
 

@@ -1190,7 +1190,8 @@ bool SinNegativos(uint64_t cmesh, uint32_t inicio, uint32_t cuenta) {
 // (12-09l) "flujo sin VkBuffer" por flujo (0..3) y por estado de MallaNativa::EstadoRango (0 fuera de bloque, 1 mas
 // largo, 2 sin VkBuffer aun, 3 fallido, 4 liberado, 5 listo)
 std::atomic<uint64_t> g_v2_sinbuf[4][6] {};
-bool Vs2Draw(Cas& s, int pi, uint32_t bits, uint64_t vt, uint64_t mesh, uint64_t mat, uint64_t sub, uint64_t itab, Dib& d) {
+std::atomic<uint64_t> g_v2_alias {0}; // (12-09n) flujos de ranura alias (0x400) dados de alta como bloque
+bool Vs2Draw(Cas& s, int pi, uint32_t bits, uint64_t vt, uint64_t cmesh, uint64_t mesh, uint64_t mat, uint64_t sub, uint64_t itab, Dib& d) {
 	// la tabla empaquetada: por cada bit de mat+0x3f4 su valor (las mismas reglas que la lista del PS, [Ghidra 0xab57d0])
 	uint64_t pk[10] {};
 	uint32_t np = 0;
@@ -1246,9 +1247,15 @@ bool Vs2Draw(Cas& s, int pi, uint32_t bits, uint64_t vt, uint64_t mesh, uint64_t
 		}
 		const MallasPuras::Vista vv = MallasPuras::Buscar(base, fb);
 		if (!vv) {
-			MallasPuras::Pedir(base, fb);
+			const uint32_t er = MallaNativa::EstadoRango(base, fb);
+			// (12-09n) "fuera de bloque" (f3+, 38.850 en el log 204827): [Ghidra 0xaa06a0] la tabla de V# cmesh+0x290 copia
+			// las ranuras 0..10 de la malla (entrada k = ranura k; +0x70 / +0x80 = ranuras 7 / 8) y las ranuras sin datos
+			// propios llevan el V# de otro CBuffer con flags |= 0x400, que OnBuild no registra. Se da de alta como bloque
+			// de la malla (va al Preparer ya; con VkBuffer en los fotogramas siguientes, como cualquier malla).
+			if (er == 0 && MallaNativa::RegistrarAlias(cmesh, base, fb)) g_v2_alias.fetch_add(1, std::memory_order_relaxed);
+			else MallasPuras::Pedir(base, fb);
 			g_v2_mot[V2Malla].fetch_add(1, std::memory_order_relaxed);
-			g_v2_sinbuf[f < 4 ? f : 3][MallaNativa::EstadoRango(base, fb)].fetch_add(1, std::memory_order_relaxed);
+			g_v2_sinbuf[f < 4 ? f : 3][er].fetch_add(1, std::memory_order_relaxed);
 			return false;
 		}
 		s.fijadas.push_back(vv.buffer);
@@ -1416,11 +1423,13 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	const Clase cv = ClaseDe(vs, false, &vh, &vdw, &vcode);
 	int         v2 = -1; // (12-09k) VS2: programa traducido (rn-vs2-tablas.h) con su pipeline propio, sin texturas en el VS
 	if (cv != CMatriz && cv != CCuat) {
-		// (12-09m) Los gpu_rn_vs2p_* (un SSBO por flujo) y su Vs2Draw NO estan probados bit a bit (tools/rn/vs2/probar.sh
-		// prueba los gpu_rn_vs2_* del hibrido): apagados hasta probarlos; KYTY_SOMBRAS_PURAS_VS2=1 solo para desarrollo.
+		// (12-09n) gpu_rn_vs2p_* + Vs2Draw PROBADOS bit a bit contra el interprete del frente de onda (tools/rn/vs2/probar.sh,
+		// MODO=P: un SSBO por flujo con el resto de desplazamiento de Vs2Draw, camara con registros 0, negativos y flujos
+		// grandes al juego): fd43f583 y 4e6c93ac, 0 carriles distintos. Encendidos por defecto; KYTY_SOMBRAS_PURAS_VS2=0 los apaga.
+		// (01e5b430 / 51962496 siguen al juego por "texturas 3D en el VS".)
 		static const bool vs2_ok = [] {
 			const char* e = std::getenv("KYTY_SOMBRAS_PURAS_VS2");
-			return e != nullptr && e[0] == '1';
+			return e == nullptr || e[0] != '0';
 		}();
 		v2 = vs2_ok && RnVs2::On() ? RnVs2::ProgDe(vh, vdw) : -1;
 		if (v2 >= 0 && (!VkListo() || g_vk.pipe_v2[v2] == VK_NULL_HANDLE)) v2 = -1;
@@ -1527,7 +1536,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		// (12-09k) VS2: sus flujos (lista[0] = la tabla de vertices ESTATICA, la camara, la fila de la instancia) los describe
 		// la tabla del traductor; solo la malla estatica (las animadas leen otra tabla: al juego como antes, por su motivo)
 		if (modo_v != 0) return mal(modo_v == 3 ? MSkinGpu : MAnimada);
-		if (!Vs2Draw(s, v2, bits, vt, mesh, mat, sub, itab, d)) return mal(MVs);
+		if (!Vs2Draw(s, v2, bits, vt, cmesh, mesh, mat, sub, itab, d)) return mal(MVs);
 	} else if (vstride != 12 || ((v[3] >> 12u) & 0x7fu) != 74u || (v[3] & 0x1ffu) != (4u | 5u << 3u | 6u << 6u) || v[2] == 0) return mal(MVert);
 	uint32_t o[4] {};
 	if (v2 >= 0) {
@@ -2216,6 +2225,8 @@ void Informe() {
 	            static_cast<unsigned long long>(g_v2_sinbuf[f][4].load()), static_cast<unsigned long long>(g_v2_sinbuf[f][5].load())
 				            V2SB(0), V2SB(1), V2SB(2), V2SB(3));
 #undef V2SB
+				std::printf("[sombras-puras] (12-09n) VS2 flujos de ranura alias (0x400) dados de alta como bloque: %llu\n",
+				            static_cast<unsigned long long>(g_v2_alias.load()));
 			}
 			a2 = 0, cl[0] = 0;
 			for (uint32_t q = 0; q < SombrasTex::FallosN && a2 < sizeof(cl) - 40; ++q)

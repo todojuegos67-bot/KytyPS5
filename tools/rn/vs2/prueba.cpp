@@ -35,6 +35,7 @@ struct vec4 {
 struct uvec4 {
 	uint v[4];
 	uvec4(uint a, uint b, uint c, uint d): v {a, b, c, d} {}
+	explicit uvec4(uint a): v {a, a, a, a} {}
 	uint operator[](int i) const { return v[i]; }
 };
 
@@ -70,6 +71,19 @@ static vec4 TexFake(int k, const uint* bits, int n) {
 	float o[4];
 	for (int i = 0; i < 4; ++i) o[i] = float((SplitMix(h + 0x9E3779B97F4A7C15ull * uint64_t(i + 1)) >> 40u) & 0xffffffu) / 16777216.0f;
 	return vec4(o[0], o[1], o[2], o[3]);
+}
+
+// (12-09n) modo P (sombras-puras, gpu_rn_vs2p_*): un SSBO por flujo, como Vs2Draw. vs2_flujo = registro del flujo
+// (lo pone rn_vs2_comun.glsl con VS2_FLUJOS); g_pmap[registro] = indice del SSBO (el mismo orden que FlujoUbo y que gen.py).
+static bool                               g_modo_p = false;
+static int                                vs2_flujo = 0;
+static int                                g_pmap[64];
+static std::vector<std::vector<uint32_t>> g_fl;
+static uint MeshW(uint i) {
+	if (!g_modo_p) return i < g_mesh.size() ? g_mesh[i] : 0xdeadbeefu;
+	const int k = vs2_flujo >= 0 && vs2_flujo < 64 ? g_pmap[vs2_flujo] : -1;
+	if (k < 0 || k >= static_cast<int>(g_fl.size())) return 0xbadf1d0u; // (registro sin SSBO: en la GPU, 0 u otro flujo)
+	return i < g_fl[k].size() ? g_fl[k][i] : 0xdeadbeefu;
 }
 
 // ---- lo que da el shader GLSL (aqui, de la CPU)
@@ -129,18 +143,24 @@ static vec4 TexFake(int k, const uint* bits, int n) {
 		return x;                                                                                                        \
 	}                                                                                                                    \
 	inline uint ubo(int i) { return g_ubo[i]; }                                                                          \
-	inline uint meshw(uint i) { return i < g_mesh.size() ? g_mesh[i] : 0xdeadbeefu; }                                   \
+	inline uint meshw(uint i) { return MeshW(i); }                                                                       \
 	inline vec4 tex0(vec3 c) { uint b[3] {floatBitsToUint(c[0]), floatBitsToUint(c[1]), floatBitsToUint(c[2])}; return TexFake(0, b, 3); } \
 	inline vec4 tex1(vec3 c) { uint b[3] {floatBitsToUint(c[0]), floatBitsToUint(c[1]), floatBitsToUint(c[2])}; return TexFake(1, b, 3); } \
 	inline vec4 tex2(vec3 c) { uint b[3] {floatBitsToUint(c[0]), floatBitsToUint(c[1]), floatBitsToUint(c[2])}; return TexFake(2, b, 3); } \
 	inline vec4 tex2(vec2 c) { uint b[2] {floatBitsToUint(c[0]), floatBitsToUint(c[1])}; return TexFake(2, b, 2); }  \
 	inline vec4 tex3(vec2 c) { uint b[2] {floatBitsToUint(c[0]), floatBitsToUint(c[1])}; return TexFake(3, b, 2); }  \
-	void vs2_out(vec4 p, uint p0);
+	void vs2_out(vec4 p, uint p0);                                                                                       \
+	void vs2_out4(vec4 p, uvec4 p0v, uvec4 p1v);
 
 #define VS2_OUT                                                                                                          \
 	void vs2_out(vec4 p, uint p0) {                                                                                      \
 		for (int i = 0; i < 4; ++i) g_pos[i] = p[i];                                                                     \
 		g_p0 = p0;                                                                                                       \
+	}                                                                                                                    \
+	void vs2_out4(vec4 p, uvec4 p0v, uvec4 p1v) {                                                                        \
+		for (int i = 0; i < 4; ++i) g_pos[i] = p[i];                                                                     \
+		g_p0 = p0v[0];                                                                                                   \
+		(void)p1v;                                                                                                       \
 	}
 
 namespace P62823ff6 {
@@ -168,6 +188,46 @@ VS2_OUT
 #include "rn_vs2_4e6c93ac.glsl"
 } // namespace P4e6c93ac
 
+namespace P01e5b430 { // (12-09n)
+SHIM
+#include "rn_vs2_comun.glsl"
+VS2_OUT
+#include "rn_vs2_01e5b430.glsl"
+} // namespace P01e5b430
+namespace P51962496 { // (12-09n)
+SHIM
+#include "rn_vs2_comun.glsl"
+VS2_OUT
+#include "rn_vs2_51962496.glsl"
+} // namespace P51962496
+// (12-09n) los mismos cuerpos con VS2_FLUJOS (lo que compila gpu_rn_vs2p_*.vert): meshw por flujo
+#define VS2_FLUJOS 1
+namespace Qfd43f583 {
+SHIM
+#include "rn_vs2_comun.glsl"
+VS2_OUT
+#include "rn_vs2_fd43f583.glsl"
+} // namespace Qfd43f583
+namespace Q4e6c93ac {
+SHIM
+#include "rn_vs2_comun.glsl"
+VS2_OUT
+#include "rn_vs2_4e6c93ac.glsl"
+} // namespace Q4e6c93ac
+namespace Q01e5b430 {
+SHIM
+#include "rn_vs2_comun.glsl"
+VS2_OUT
+#include "rn_vs2_01e5b430.glsl"
+} // namespace Q01e5b430
+namespace Q51962496 {
+SHIM
+#include "rn_vs2_comun.glsl"
+VS2_OUT
+#include "rn_vs2_51962496.glsl"
+} // namespace Q51962496
+#undef VS2_FLUJOS
+
 int main(int argc, char** argv) {
 	if (argc < 3) return 2;
 	const std::string h8 = argv[2];
@@ -177,7 +237,18 @@ int main(int argc, char** argv) {
 		std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(RnVs2::kProgs[i].fnv));
 		if (h8 == std::string(b).substr(0, 8)) pi = static_cast<int>(i);
 	}
-	void (*vs)(uint) = h8 == "62823ff6" ? P62823ff6::vs2_main : h8 == "7e272ed2" ? P7e272ed2::vs2_main : h8 == "4e6c93ac" ? P4e6c93ac::vs2_main : Pfd43f583::vs2_main;
+	// (12-09n) MODO=P: gpu_rn_vs2p_* con los registros y SSBO que pone Vs2Draw (rn-sombras-puras.cpp)
+	g_modo_p = [] { const char* v = std::getenv("MODO"); return v != nullptr && v[0] == 'P'; }();
+	void (*vs)(uint) = nullptr;
+	if (g_modo_p)
+		vs = h8 == "4e6c93ac" ? Q4e6c93ac::vs2_main : h8 == "01e5b430" ? Q01e5b430::vs2_main : h8 == "51962496" ? Q51962496::vs2_main
+		   : h8 == "fd43f583" ? Qfd43f583::vs2_main : nullptr;
+	else
+		vs = h8 == "62823ff6" ? P62823ff6::vs2_main : h8 == "7e272ed2" ? P7e272ed2::vs2_main : h8 == "4e6c93ac" ? P4e6c93ac::vs2_main
+		   : h8 == "01e5b430" ? P01e5b430::vs2_main : h8 == "51962496" ? P51962496::vs2_main : h8 == "fd43f583" ? Pfd43f583::vs2_main : nullptr;
+	if (vs == nullptr || pi < 0) return 2;
+	int saltados = 0; // (MODO=P: casos que Vs2Draw manda al juego -indices negativos, flujo grande-: no se comparan)
+	bool saltar = false;
 	std::ifstream f(argv[1]);
 	std::string   line;
 	uint64_t      lista = 0, cam_src = 0;
@@ -215,6 +286,45 @@ int main(int argc, char** argv) {
 				std::printf("caso %d: Describir fallo, motivo %s\n", casos, RnVs2::MotivoNombre[motivo]);
 				return 1;
 			}
+			saltar = false;
+			if (g_modo_p) {
+				// lo mismo que Vs2Draw + AnotarDraw: camara con registros 0 (sin SSBO propio), negativos al juego, flujos
+				// grandes al juego, y cada flujo en su VkBuffer con un resto de desplazamiento (vv.offset - alineado a 256)
+				bool neg = false;
+				for (const uint32_t v: vids) neg = neg || (v & 0x80000000u) != 0;
+				if (RnVs2::kProgs[pi].cam != 0xff && neg) saltar = true;
+				std::fill(std::begin(g_pmap), std::end(g_pmap), -1);
+				g_fl.assign(d.nv, {});
+				for (uint32_t f = 0; f < d.nv && !saltar; ++f) {
+					const uint32_t rec = RnVs2::FlujoUbo(d, f);
+					g_pmap[rec] = static_cast<int>(f);
+					if (d.vol[f] != 0) {
+						d.ubo[rec + 0] = 0, d.ubo[rec + 2] = 0;
+						g_fl[f].assign(0x720 / 4, 0x7fc0dead); // (la camara ligada como SSBO: no se lee con nrec 0)
+						continue;
+					}
+					const uint64_t fb = RnVs2::FlujoBytes(d, f);
+					if (d.grande[f] != 0 || fb == 0 || fb > RnVs2::MaxFlujo) {
+						saltar = true;
+						break;
+					}
+					const uint32_t resto = ((static_cast<uint32_t>(casos) * 52u + f * 20u) & 0xffu) & ~3u;
+					g_fl[f].assign(resto / 4u, 0x0badc0deu);
+					g_fl[f].resize(resto / 4u + (fb + 3u) / 4u, 0u);
+					if (!LeeMem(RnVs2::FlujoBase(d, f), reinterpret_cast<uint8_t*>(g_fl[f].data()) + resto, fb)) {
+						std::printf("caso %d: flujo %u ilegible\n", casos, f);
+						return 1;
+					}
+					g_fl[f].resize(g_fl[f].size() + 64u, 0xcafef00du); // (lo que siga en el VkBuffer: otra malla)
+					d.ubo[rec + 0] = resto;
+				}
+				if (saltar) ++saltados;
+				std::memcpy(g_ubo, d.ubo, sizeof(g_ubo));
+				if (!LeeMem(cam_src, g_cam, 0x720)) return 1;
+				lane  = 0;
+				listo = true;
+				continue;
+			}
 			g_mesh.assign(16, 0x12345678u);
 			// (sombras17) RANGO=1: cada flujo que no sea de la camara se copia como un flujo GRANDE de produccion (OnClose): solo
 			// los registros [min, max] de los indices de los carriles, con el desplazamiento corrido -min x stride (32 bits).
@@ -251,6 +361,10 @@ int main(int argc, char** argv) {
 			if (!listo) return 1;
 			uint32_t e[5];
 			is >> std::hex >> e[0] >> e[1] >> e[2] >> e[3] >> e[4];
+			if (saltar) {
+				++lane;
+				continue;
+			}
 			vs(vids[lane]);
 			uint32_t got[4];
 			std::memcpy(got, g_pos, 16);
@@ -266,14 +380,14 @@ int main(int argc, char** argv) {
 					            got[1], got[2], got[3], e[0], e[1], e[2], e[3]);
 				++malos;
 			}
-			if (g_p0 != e[4]) {
+			if (!g_modo_p && g_p0 != e[4]) { // (los vs2p solo dan la posicion)
 				if (malos_p0 < 10) std::printf("caso %d carril %d: p0 %08x esperado %08x\n", casos, lane, g_p0, e[4]);
 				++malos_p0;
 			}
 			++lane;
 		}
 	}
-	std::printf("%s: %d casos, %d carriles: posicion distinta %d, param0 distinto %d (carriles con NaN en ambos %d; flujos con rango %d)\n", h8.c_str(), casos,
-	            carriles, malos, malos_p0, nan_lanes, g_rangos);
+	std::printf("%s%s: %d casos (%d al juego), %d carriles: posicion distinta %d, param0 distinto %d (carriles con NaN en ambos %d; flujos con rango %d)\n",
+	            g_modo_p ? "vs2p " : "", h8.c_str(), casos, saltados, carriles, malos, malos_p0, nan_lanes, g_rangos);
 	return malos == 0 && malos_p0 == 0 ? 0 : 1;
 }
