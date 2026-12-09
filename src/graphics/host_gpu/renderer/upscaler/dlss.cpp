@@ -228,6 +228,16 @@ void Load() {
 	if (!Config::Ps5ProEnabled() || Config::GetPssrUpscaler() != Config::PssrUpscaler::DLSS) {
 		return;
 	}
+	// Port (wolv-port-v1): --pssr-upscaler DLSS goes through NVIDIA Streamline (dlssg.cpp: Dlssg::SrUpscale, the same
+	// interposer and plugins as Demon's Souls), not this direct NGX path: loading the driver's _nvngx.dll here and
+	// adding its 3 device extensions crashed the driver (0xC0000005 right after "[device] configuration: 30
+	// extensions", RTX 5080) under Streamline's interposer. So nothing is loaded: AppendExtensions and Init do nothing,
+	// Capabilities() stays null and Upscaler::Enabled() is FSR's only.
+	Log::WriteToConsoleAndLog("DLSS: Frank's direct NGX path is off in the port; DLSS super resolution goes through "
+	                          "Streamline (dlssg.cpp)\n");
+	if (Config::Ps5ProEnabled()) {
+		return;
+	}
 	if (Config::GetDlssFolder().empty()) {
 		Warn("no model folder is set");
 		return;

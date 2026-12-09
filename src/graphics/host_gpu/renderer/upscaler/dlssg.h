@@ -33,6 +33,14 @@ void Init();
 void OnDevice(GraphicContext& graphics);
 [[nodiscard]] bool Active();
 
+// DLSS super resolution (--trinity --pssr-upscaler DLSS) through the same Streamline (sl::kFeatureDLSS, slDLSSSetOptions,
+// slEvaluateFeature), as Demon's Souls' frame-gen.cpp; it replaces Frank's direct NGX (dlss.cpp), which crashed in the
+// driver on vkCreateDevice with its 3 extra extensions. Inputs: PSSR's (renderPssr.cpp), all in GENERAL.
+// --dlss-preset, KYTY_UPSCALE_QUALITY (auto by the ratio); KYTY_UPSCALE_SHARPNESS is the caller's (Sharpen::Apply).
+[[nodiscard]] bool SrReady();
+// Records the upscale into `command`; false: not done (the caller scales linearly).
+bool SrUpscale(vk::CommandBuffer command, const Pssr::Request& request, const Dlss::Inputs& inputs, bool reset);
+
 // Renderer, at the PSSR dispatch (after the upscale, same command buffer): copies of PSSR's depth and motion vectors
 // (their render rectangle) for the frame's present. Depth and motion in GENERAL.
 void Prepare(GraphicContext& graphics, vk::CommandBuffer command, const Pssr::Request& request, const Dlss::Inputs& inputs,

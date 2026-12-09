@@ -240,7 +240,11 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	const bool xess  = temporal && Config::GetPssrUpscaler() == Config::PssrUpscaler::XeSS && Xess::Ready();
 	const bool fsr4  = temporal && Config::GetPssrUpscaler() == Config::PssrUpscaler::FSR4 && Fsr4::Ready();
 	const bool dlssg = temporal && Dlssg::Active();
-	if ((dlss || fsr || xess || fsr4 || dlssg) && parameters.output_channels[0] == 0 &&
+	// --pssr-upscaler DLSS: DLSS super resolution through NVIDIA Streamline (dlssg.cpp, as Demon's Souls), with the same
+	// shared inputs as XeSS / FSR 4. Frank's direct NGX path (dlss.cpp, `dlss` above) is no longer loaded in the port:
+	// its 3 device extensions crashed the driver at vkCreateDevice (RTX 5080), and Streamline's interposer is the loader.
+	const bool dlss_sl = temporal && Config::GetPssrUpscaler() == Config::PssrUpscaler::DLSS && Dlssg::SrReady();
+	if ((dlss || fsr || xess || fsr4 || dlssg || dlss_sl) && parameters.output_channels[0] == 0 &&
 	    parameters.output_channels[1] == 1 && parameters.output_channels[2] == 2) {
 		for (size_t i = 0; i < dlss_words.size(); ++i) {
 			ShaderTextureResource descriptor {};
@@ -303,7 +307,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		    .read_write = write};
 	};
 	const bool have_inputs = dlss_bindings[0].has_value() && dlss_bindings[1].has_value();
-	if (have_inputs && (xess || fsr4 || dlssg)) {
+	if (have_inputs && (xess || fsr4 || dlssg || dlss_sl)) {
 		for (const auto& binding: dlss_bindings) {
 			if (binding) {
 				cache.GetImage(binding->image_id)
@@ -327,16 +331,17 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 			NoteUnhookedCommands(command);
 		}
 	};
-	if (have_inputs && (xess || fsr4)) {
+	if (have_inputs && (xess || fsr4 || dlss_sl)) {
 		MemoryBarrier(command);
 		NoteUnhookedCommands(command);
 		const bool reset = (request.flags & Pssr::kReset) != 0;
-		const bool done  = xess ? Xess::Upscale(command, request, shared_inputs, reset)
-		                        : Fsr4::Upscale(m_context.GetGraphics(), command, request, shared_inputs, reset);
+		const bool done  = dlss_sl ? Dlssg::SrUpscale(command, request, shared_inputs, reset)
+		                   : xess  ? Xess::Upscale(command, request, shared_inputs, reset)
+		                           : Fsr4::Upscale(m_context.GetGraphics(), command, request, shared_inputs, reset);
 		NoteUnhookedCommands(command);
 		MemoryBarrier(command);
 		if (done) {
-			if (xess) {
+			if (xess || dlss_sl) {
 				// KYTY_UPSCALE_SHARPNESS (FSR 4 has its own RCAS).
 				Sharpen::Apply(m_context.GetGraphics(), command, shared_inputs.output);
 				NoteUnhookedCommands(command);

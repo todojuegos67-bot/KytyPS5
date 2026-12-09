@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/upscaler/dlssg.h"
 
 #include "common/logging/log.h"
+#include "common/proConfig.h"
 #include "graphics/host_gpu/renderer/upscaler/ownImage.h"
 #include "graphics/host_gpu/renderer/upscaler/upscaleOptions.h"
 
@@ -25,6 +26,7 @@
 #undef max
 #include <sl.h>
 #include <sl_consts.h>
+#include <sl_dlss.h>
 #include <sl_dlss_g.h>
 #include <sl_pcl.h>
 #include <sl_reflex.h>
@@ -50,10 +52,17 @@ struct Api {
 	PFun_slReflexSetOptions*   reflex_set_options   = nullptr;
 	PFun_slReflexSleep*        reflex_sleep         = nullptr;
 	PFun_slPCLSetMarker*       pcl_set_marker       = nullptr;
+	// DLSS super resolution (--pssr-upscaler DLSS), the same Streamline instance.
+	PFun_slEvaluateFeature*         evaluate                  = nullptr;
+	PFun_slDLSSSetOptions*          dlss_set_options          = nullptr;
+	PFun_slDLSSGetOptimalSettings*  dlss_get_optimal_settings = nullptr;
 };
 Api  g_api;
 bool g_loaded = false; // slInit done
 bool g_active = false; // the device supports DLSS-G
+bool g_fg_wanted = false; // KYTY_FRAMEGEN_BACKEND=dlssg
+bool g_sr_wanted = false; // --trinity --pssr-upscaler DLSS
+bool g_sr_ready  = false; // the device supports DLSS super resolution through Streamline
 int  g_generate = 0;   // generated frames per real one
 
 // PSSR's depth and motion, copied per frame (a ring: the present reads the latest while the next frame's are made).
@@ -163,8 +172,12 @@ sl::Constants MakeConstants(const Slot* slot) {
 } // namespace
 
 void Init() {
-	if (UpscaleOptions::Backend() != UpscaleOptions::FrameGenBackend::Dlssg) return;
-	g_generate = UpscaleOptions::Generated();
+	// One Streamline for both: DLSS-G (KYTY_FRAMEGEN_BACKEND=dlssg) and DLSS super resolution (--trinity
+	// --pssr-upscaler DLSS, which no longer goes through Frank's direct NGX: see dlss.cpp).
+	g_fg_wanted = UpscaleOptions::Backend() == UpscaleOptions::FrameGenBackend::Dlssg;
+	g_sr_wanted = Config::Ps5ProEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::DLSS;
+	if (!g_fg_wanted && !g_sr_wanted) return;
+	g_generate = g_fg_wanted ? UpscaleOptions::Generated() : 0;
 	// NVIDIA's Streamline runtime, which no release ships (the user's own copy, the SDK's bin\x64): KYTY_STREAMLINE_DIR
 	// (--streamline-dir), else a "streamline" folder next to the emulator, else the SDK unpacked beside the build
 	// (_Build\deps\streamline\sdk). A folder may be the SDK's own (its bin\x64 is taken).
@@ -186,14 +199,15 @@ void Init() {
 		}
 	}
 	if (dir.empty()) {
-		std::printf("DLSS-G: NVIDIA's Streamline runtime was not found (--streamline-dir): frame generation off\n");
+		std::printf("Streamline: NVIDIA's Streamline runtime (sl.interposer.dll) was not found (--streamline-dir): %s\n",
+		            g_sr_wanted ? "DLSS off (PSSR scales linearly), DLSS-G off" : "frame generation off");
 		std::fflush(stdout);
 		return;
 	}
 	const auto interposer = dir / "sl.interposer.dll";
 	HMODULE    module     = LoadLibraryW(interposer.c_str());
 	if (module == nullptr) {
-		std::printf("DLSS-G: cannot load %s: frame generation off\n", interposer.string().c_str());
+		std::printf("Streamline: cannot load %s: DLSS and DLSS-G off (PSSR scales linearly)\n", interposer.string().c_str());
 		std::fflush(stdout);
 		return;
 	}
@@ -205,14 +219,22 @@ void Init() {
 	    !load(g_api.is_feature_supported, "slIsFeatureSupported") || !load(g_api.is_feature_loaded, "slIsFeatureLoaded") ||
 	    !load(g_api.get_feature_function, "slGetFeatureFunction") ||
 	    !load(g_api.get_new_frame_token, "slGetNewFrameToken") || !load(g_api.set_constants, "slSetConstants") ||
-	    !load(g_api.set_tag_for_frame, "slSetTagForFrame")) {
-		std::printf("DLSS-G: sl.interposer.dll lacks an entry point: frame generation off\n");
+	    !load(g_api.set_tag_for_frame, "slSetTagForFrame") || !load(g_api.evaluate, "slEvaluateFeature")) {
+		std::printf("Streamline: sl.interposer.dll lacks an entry point: DLSS and DLSS-G off (PSSR scales linearly)\n");
 		std::fflush(stdout);
 		return;
 	}
 	static const std::wstring    plugin_dir = dir.wstring();
 	static const wchar_t*        plugin_paths[] {plugin_dir.c_str()};
-	static const std::array      features {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
+	// The features asked for: DLSS (super resolution) and/or DLSS-G with Reflex and PCL (as Demon's Souls' frame-gen.cpp).
+	static std::vector<sl::Feature> features;
+	features.clear();
+	if (g_sr_wanted) features.push_back(sl::kFeatureDLSS);
+	if (g_fg_wanted) {
+		features.push_back(sl::kFeatureDLSS_G);
+		features.push_back(sl::kFeatureReflex);
+		features.push_back(sl::kFeaturePCL);
+	}
 	sl::Preferences preferences {};
 	preferences.showConsole        = false;
 	preferences.logLevel           = std::getenv("KYTY_FRAMEGEN_VERBOSE") ? sl::LogLevel::eVerbose : sl::LogLevel::eDefault;
@@ -229,7 +251,7 @@ void Init() {
 	preferences.projectId         = "6a3f1d5e-4b7c-4f2a-9d8e-1c2b3a4d5e6f";
 	preferences.renderAPI         = sl::RenderAPI::eVulkan;
 	if (const auto result = g_api.init(preferences, sl::kSDKVersion); result != sl::Result::eOk) {
-		std::printf("DLSS-G: slInit failed (%d): frame generation off\n", static_cast<int>(result));
+		std::printf("Streamline: slInit failed (%d): DLSS and DLSS-G off (PSSR scales linearly)\n", static_cast<int>(result));
 		std::fflush(stdout);
 		return;
 	}
@@ -238,20 +260,34 @@ void Init() {
 	SetEnvironmentVariableW(L"SDL_VULKAN_LIBRARY", interposer.c_str());
 	_putenv_s("SDL_VULKAN_LIBRARY", interposer.string().c_str());
 	g_loaded = true;
-	std::printf("DLSS-G: Streamline loaded from %s, %d generated frame(s) per real frame (x%d)\n", dir.string().c_str(),
-	            g_generate, g_generate + 1);
+	std::printf("Streamline loaded from %s:%s%s\n", dir.string().c_str(), g_sr_wanted ? " DLSS super resolution" : "",
+	            g_fg_wanted ? (" DLSS-G x" + std::to_string(g_generate + 1)).c_str() : "");
 	std::fflush(stdout);
 }
 
 bool Requested() {
-	return g_loaded;
+	return g_loaded && g_fg_wanted;
 }
 
 void OnDevice(GraphicContext& graphics) {
 	if (!g_loaded) return;
 	sl::AdapterInfo adapter {};
 	adapter.vkPhysicalDevice = static_cast<VkPhysicalDevice>(graphics.physical_device);
-	bool loaded              = false;
+	if (g_sr_wanted) {
+		bool dlss_loaded = false;
+		if (g_api.is_feature_supported(sl::kFeatureDLSS, adapter) == sl::Result::eOk &&
+		    g_api.is_feature_loaded(sl::kFeatureDLSS, dlss_loaded) == sl::Result::eOk && dlss_loaded &&
+		    FeatureFunction(sl::kFeatureDLSS, "slDLSSSetOptions", g_api.dlss_set_options)) {
+			FeatureFunction(sl::kFeatureDLSS, "slDLSSGetOptimalSettings", g_api.dlss_get_optimal_settings);
+			g_sr_ready = true;
+			std::printf("DLSS: super resolution through Streamline ready (PSSR's inputs)\n");
+		} else {
+			std::printf("DLSS: super resolution is not supported on this device through Streamline: PSSR scales linearly\n");
+		}
+		std::fflush(stdout);
+	}
+	if (!g_fg_wanted) return;
+	bool loaded = false;
 	if (g_api.is_feature_supported(sl::kFeatureDLSS_G, adapter) != sl::Result::eOk ||
 	    g_api.is_feature_loaded(sl::kFeatureDLSS_G, loaded) != sl::Result::eOk || !loaded) {
 		std::printf("DLSS-G: not supported on this device: frame generation off\n");
@@ -284,6 +320,180 @@ void OnDevice(GraphicContext& graphics) {
 
 bool Active() {
 	return g_active;
+}
+
+bool SrReady() {
+	return g_sr_ready;
+}
+
+namespace {
+
+// --upscale-quality (KYTY_UPSCALE_QUALITY) to Streamline's mode; auto (and a mode whose render range does not hold the
+// game's PSSR size) by the ratio, as Demon's Souls (NGX refuses ultra quality: 1.3x goes to quality).
+sl::DLSSMode SrMode(vk::Extent2D render, vk::Extent2D output) {
+	const double ratio = render.height != 0 ? static_cast<double>(output.height) / render.height : 1.0;
+	const sl::DLSSMode by_ratio = ratio < 1.05  ? sl::DLSSMode::eDLAA
+	                              : ratio < 1.6  ? sl::DLSSMode::eMaxQuality
+	                              : ratio < 1.85 ? sl::DLSSMode::eBalanced
+	                              : ratio < 2.5  ? sl::DLSSMode::eMaxPerformance
+	                                             : sl::DLSSMode::eUltraPerformance;
+	sl::DLSSMode wanted = by_ratio;
+	switch (UpscaleOptions::Quality()) {
+		case 0: wanted = sl::DLSSMode::eDLAA; break;
+		case 1: wanted = sl::DLSSMode::eMaxQuality; break;
+		case 2: wanted = sl::DLSSMode::eBalanced; break;
+		case 3: wanted = sl::DLSSMode::eMaxPerformance; break;
+		case 4: wanted = sl::DLSSMode::eUltraPerformance; break;
+		default: return by_ratio;
+	}
+	if (wanted == by_ratio) return wanted;
+	bool fits = false;
+	if (wanted == sl::DLSSMode::eDLAA) {
+		fits = render == output;
+	} else if (g_api.dlss_get_optimal_settings != nullptr) {
+		sl::DLSSOptions probe {};
+		probe.mode         = wanted;
+		probe.outputWidth  = output.width;
+		probe.outputHeight = output.height;
+		sl::DLSSOptimalSettings settings {};
+		fits = g_api.dlss_get_optimal_settings(probe, settings) == sl::Result::eOk && settings.renderWidthMin != 0 &&
+		       render.width >= settings.renderWidthMin && render.width <= settings.renderWidthMax &&
+		       render.height >= settings.renderHeightMin && render.height <= settings.renderHeightMax;
+	}
+	if (!fits) {
+		static bool told = false;
+		if (!told) {
+			told = true;
+			std::printf("DLSS: the chosen quality mode does not take the game's render size %ux%u (to %ux%u): the mode "
+			            "follows the ratio\n", render.width, render.height, output.width, output.height);
+			std::fflush(stdout);
+		}
+		return by_ratio;
+	}
+	return wanted;
+}
+
+sl::Resource SrResource(const Dlss::Resource& r, bool output) {
+	sl::Resource resource(sl::ResourceType::eTex2d, r.image, nullptr, r.view, static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL));
+	resource.width        = r.width;
+	resource.height       = r.height;
+	resource.nativeFormat = static_cast<uint32_t>(r.format);
+	resource.mipLevels    = 1;
+	resource.arrayLayers  = 1;
+	resource.flags        = 0;
+	resource.usage        = static_cast<uint32_t>(output ? (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+	                                                     : VK_IMAGE_USAGE_SAMPLED_BIT);
+	return resource;
+}
+
+} // namespace
+
+bool SrUpscale(vk::CommandBuffer command, const Pssr::Request& request, const Dlss::Inputs& inputs, bool reset) {
+	if (!g_sr_ready || inputs.depth.image == VK_NULL_HANDLE || inputs.motion.image == VK_NULL_HANDLE ||
+	    inputs.color.image == VK_NULL_HANDLE || inputs.output.image == VK_NULL_HANDLE || request.width == 0 ||
+	    request.height == 0) {
+		return false;
+	}
+	// Viewport 1 (DLSS-G has 0), as Demon's Souls.
+	const sl::ViewportHandle viewport {1u};
+	const vk::Extent2D       render {request.width, request.height};
+	const vk::Extent2D       output {inputs.output.width, inputs.output.height};
+	const bool               auto_exposure = (request.flags & Pssr::kAutoExposure) != 0 || inputs.exposure == nullptr;
+	const float              pre_exposure  = request.pre_exposure > 0.0f ? request.pre_exposure : 1.0f;
+	static vk::Extent2D      set_render {}, set_output {};
+	static bool              set_auto     = false;
+	static float             set_exposure = 0.0f;
+	static int               fresh        = 0;
+	bool                     size_changed = set_render != render || set_output != output;
+	if (size_changed || set_auto != auto_exposure || set_exposure != pre_exposure) {
+		sl::DLSSOptions options {};
+		options.mode            = SrMode(render, output);
+		options.outputWidth     = output.width;
+		options.outputHeight    = output.height;
+		options.colorBuffersHDR = sl::Boolean::eTrue;
+		options.useAutoExposure = auto_exposure ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+		options.preExposure     = pre_exposure;
+		// --dlss-preset <A-O> (main.cpp: letter - 'A' + 1, the same numbering as sl::DLSSPreset); 0: NVIDIA's own.
+		const uint32_t preset_value = Config::GetDlssPreset();
+		const auto     preset = preset_value < static_cast<uint32_t>(sl::DLSSPreset::eCount) ? static_cast<sl::DLSSPreset>(preset_value)
+		                                                                                    : sl::DLSSPreset::eDefault;
+		options.dlaaPreset = options.qualityPreset = options.balancedPreset = options.performancePreset =
+		    options.ultraPerformancePreset = options.ultraQualityPreset = preset;
+		if (const auto result = g_api.dlss_set_options(viewport, options); result != sl::Result::eOk) {
+			std::printf("DLSS: slDLSSSetOptions failed (%d): off, PSSR scales linearly\n", static_cast<int>(result));
+			std::fflush(stdout);
+			g_sr_ready = false;
+			return false;
+		}
+		if (size_changed) {
+			// A new size: the history is another image (Streamline's guidance: reset), two frames as in Demon's Souls.
+			fresh = 2;
+			std::printf("DLSS: %ux%u -> %ux%u, mode %u, preset %u, %s exposure (Streamline)\n", render.width, render.height,
+			            output.width, output.height, static_cast<uint32_t>(options.mode), static_cast<uint32_t>(preset),
+			            auto_exposure ? "auto" : "game's");
+			std::fflush(stdout);
+		}
+		set_render   = render;
+		set_output   = output;
+		set_auto     = auto_exposure;
+		set_exposure = pre_exposure;
+	}
+	static uint32_t index = 0;
+	++index;
+	sl::FrameToken* token = nullptr;
+	if (g_api.get_new_frame_token(token, &index) != sl::Result::eOk || token == nullptr) return false;
+	// PSSR's camera: its jitter (render pixels) and motion_scale (vectors * scale = render pixels to the previous frame,
+	// NGX's MV.Scale in Frank's dlss.cpp), normalized to the render size for Streamline; reverse depth from its flags.
+	Slot slot {};
+	slot.render        = render;
+	slot.jitter[0]     = request.jitter[0];
+	slot.jitter[1]     = request.jitter[1];
+	slot.mv_scale[0]   = request.motion_scale[0];
+	slot.mv_scale[1]   = request.motion_scale[1];
+	slot.reverse_depth = (request.flags & Pssr::kReverseDepth) != 0;
+	slot.reset         = reset || fresh > 0;
+	if (fresh > 0) --fresh;
+	const sl::Constants constants = MakeConstants(&slot);
+	if (g_api.set_constants(constants, *token, viewport) != sl::Result::eOk) return false;
+	auto in_color  = SrResource(inputs.color, false);
+	auto in_depth  = SrResource(inputs.depth, false);
+	auto in_motion = SrResource(inputs.motion, false);
+	auto out_color = SrResource(inputs.output, true);
+	sl::Resource exposure {};
+	// sl::Extent is {top, left, width, height}: PSSR's render rectangle in its inputs.
+	const sl::Extent render_extent {request.y, request.x, render.width, render.height};
+	const sl::Extent output_extent {0, 0, output.width, output.height};
+	std::vector<sl::ResourceTag> tags {
+	    sl::ResourceTag(&in_color, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilEvaluate, &render_extent),
+	    sl::ResourceTag(&in_depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilEvaluate, &render_extent),
+	    sl::ResourceTag(&in_motion, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilEvaluate, &render_extent),
+	    sl::ResourceTag(&out_color, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilEvaluate, &output_extent),
+	};
+	if (!auto_exposure) {
+		exposure = SrResource(*inputs.exposure, false);
+		tags.emplace_back(&exposure, sl::kBufferTypeExposure, sl::ResourceLifecycle::eValidUntilEvaluate, nullptr);
+	}
+	auto* cmd = reinterpret_cast<sl::CommandBuffer*>(static_cast<VkCommandBuffer>(command));
+	if (g_api.set_tag_for_frame(*token, viewport, tags.data(), static_cast<uint32_t>(tags.size()), cmd) != sl::Result::eOk) {
+		return false;
+	}
+	const sl::BaseStructure* evaluate_inputs[] {&viewport};
+	static uint32_t          failures = 0;
+	if (const auto result = g_api.evaluate(sl::kFeatureDLSS, *token, evaluate_inputs, 1, cmd); result != sl::Result::eOk) {
+		if (failures < 4) {
+			std::printf("DLSS: slEvaluateFeature failed (%d)\n", static_cast<int>(result));
+			std::fflush(stdout);
+		}
+		// Each failed evaluate tries to create NGX's feature again (slow): off after 30 in a row.
+		if (++failures >= 30) {
+			std::printf("DLSS: keeps failing: off, PSSR scales linearly\n");
+			std::fflush(stdout);
+			g_sr_ready = false;
+		}
+		return false;
+	}
+	failures = 0;
+	return true;
 }
 
 void Prepare(GraphicContext& graphics, vk::CommandBuffer command, const Pssr::Request& request, const Dlss::Inputs& inputs,
@@ -447,7 +657,8 @@ void Shutdown(GraphicContext& graphics) {
 		Upscaler::DestroyOwnImage(graphics, slot.depth);
 		Upscaler::DestroyOwnImage(graphics, slot.motion);
 	}
-	g_active = false;
+	g_active   = false;
+	g_sr_ready = false;
 }
 
 #else
@@ -457,12 +668,22 @@ void Init() {
 		std::printf("DLSS-G: this build has no Streamline support (KYTY_STREAMLINE_SDK): frame generation off\n");
 		std::fflush(stdout);
 	}
+	if (Config::Ps5ProEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::DLSS) {
+		std::printf("DLSS: this build has no Streamline support (KYTY_STREAMLINE_SDK): PSSR scales linearly\n");
+		std::fflush(stdout);
+	}
 }
 bool Requested() {
 	return false;
 }
 void OnDevice(GraphicContext&) {}
 bool Active() {
+	return false;
+}
+bool SrReady() {
+	return false;
+}
+bool SrUpscale(vk::CommandBuffer, const Pssr::Request&, const Dlss::Inputs&, bool) {
 	return false;
 }
 void Prepare(GraphicContext&, vk::CommandBuffer, const Pssr::Request&, const Dlss::Inputs&, bool) {}
