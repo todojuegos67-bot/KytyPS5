@@ -853,6 +853,26 @@ inline void* LeerListo(uint64_t vaddr, uint64_t size, uint64_t* page_lo) {
 	return b.gpu;
 }
 
+// (12-09l, diagnostico) Por que LeerListo no da VkBuffer: 0 fuera de todo bloque, 1 rango mas largo que el bloque,
+// 2 bloque sin VkBuffer aun (pendiente / en cola / sin pedir), 3 fallido o sin presupuesto, 4 liberado en la RAM, 5 listo.
+inline uint32_t EstadoRango(uint64_t vaddr, uint64_t size) {
+	auto& r = Get();
+	if (r.count.load(std::memory_order_relaxed) == 0 || vaddr < r.lo.load(std::memory_order_relaxed) ||
+	    vaddr >= r.hi.load(std::memory_order_relaxed) || size == 0)
+		return 0;
+	std::shared_lock lock(r.mutex);
+	auto             it = r.blocks.upper_bound(vaddr);
+	if (it == r.blocks.begin()) return 0;
+	--it;
+	const auto& b = it->second;
+	if (vaddr >= b.end) return 0;
+	if (vaddr + size > b.page_hi) return 1;
+	if (b.failed || b.budget_fails != 0) return 3;
+	if (b.reset_hi != 0) return 4;
+	if (b.gpu == nullptr) return 2;
+	return 5;
+}
+
 // (12-09e) Cualquier hilo (sombras nativas, hilo del job del juego): un bloque registrado sin VkBuffer, sin preparar y sin
 // pedir, al Preparer, como el primer Lookup. try_lock: si el registro esta ocupado no espera (se pide en el siguiente uso).
 inline void Pedir(uint64_t vaddr, uint64_t size) {

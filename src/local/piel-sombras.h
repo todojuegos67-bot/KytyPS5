@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <map>
 #include <unordered_map>
 
 #if !defined(VK_NULL_HANDLE)
@@ -47,7 +48,7 @@ struct Salida {
 
 struct Tabla {
 	std::mutex                             mx;
-	std::unordered_map<uint64_t, Salida>   t;     // base48 de la salida de posicion -> salida
+	std::map<uint64_t, Salida>             t;     // base48 de la salida de posicion -> salida (12-09l: ordenada, busqueda por RANGO)
 	std::unordered_map<uint64_t, uint32_t> fijas; // VkBuffer -> listas de sombras en vuelo que lo leen
 	std::unordered_map<uint64_t, uint32_t> usos;  // VkBuffer -> entradas de t que lo usan (Muere rapido)
 	std::atomic<uint64_t>                  sustituidos {0};
@@ -66,6 +67,23 @@ inline void     QuitaUso(Tabla& g, VkBuffer b) {
 inline void Alta(uint64_t base, uint64_t fot, VkBuffer buf, VkDeviceSize offset, uint64_t bytes, uint32_t stride) {
 	Tabla&          g = G();
 	std::lock_guard lk(g.mx);
+	// (12-09l) entradas de OTRA base que pisan este rango: alias viejos de la misma memoria; fuera (la busqueda por rango
+	// solo mira la anterior a la base pedida y no debe dar un VkBuffer de otra escritura)
+	for (auto it = g.t.lower_bound(base); it != g.t.end() && it->first < base + bytes;) {
+		if (it->first == base) {
+			++it;
+			continue;
+		}
+		QuitaUso(g, it->second.buf);
+		it = g.t.erase(it);
+	}
+	if (auto it = g.t.lower_bound(base); it != g.t.begin()) {
+		--it;
+		if (it->first + it->second.bytes > base) {
+			QuitaUso(g, it->second.buf);
+			g.t.erase(it);
+		}
+	}
 	Salida&         s = g.t[base];
 	if (s.buf != buf) {
 		if (s.buf != VK_NULL_HANDLE) QuitaUso(g, s.buf);
@@ -116,28 +134,52 @@ inline bool Usado(VkBuffer buf) {
 // `ficha` para Soltar. (12-09j) `ventana`: fotogramas de render que puede tener el ultimo Alta (antes 1: fallaba por el k
 // que alterna y el desfase juego/render; lo que asegura la pose es que el VkBuffer siga siendo el del rango: Muere).
 enum class Por : uint8_t { Ok, Tabla, Vieja, Bytes, Alinea };
+// (12-09l) CLAVE NORMALIZADA: la sombra lee el V# de la tabla del draw (*(sub+0x30)+k*0x60 -> +0x58 -> +0x10, Ghidra
+// 0x9f80a0) y el compute escribe el V# de *(sub+0x38)+0x30+k*0x60 (Ghidra 0x9f8930): son dos estructuras distintas y su
+// base48 puede no ser la misma aunque el rango de memoria si lo sea (log 20261209-202452: 1.552.724 "sin salida" con el
+// skinning 93 % nativo). Se busca la salida cuyo RANGO [base, base+bytes) CONTIENE [vbase, vbase+bytes): mismas
+// direcciones de la GPU = mismo VkBuffer y la misma pose que lee el draw del juego; offset = el de la salida + desfase.
+inline std::map<uint64_t, Salida>::iterator Contiene(Tabla& g, uint64_t base, uint64_t bytes) {
+	auto it = g.t.upper_bound(base);
+	if (it == g.t.begin()) return g.t.end();
+	--it;
+	if (base - it->first + bytes <= it->second.bytes) return it;
+	if (it->first == base) return it; // (misma base, salida corta: Por::Bytes)
+	return g.t.end();
+}
 inline bool Buscar(uint64_t base, uint64_t fr, uint64_t bytes, VkBuffer& b, VkDeviceSize& o, uint64_t& ficha, uint64_t ventana = 1,
                    Por* por = nullptr) {
 	Tabla&          g = G();
 	std::lock_guard lk(g.mx);
-	auto            it = g.t.find(base);
+	auto            it = Contiene(g, base, bytes);
 	Por             r  = Por::Ok;
+	const uint64_t  d  = it != g.t.end() ? base - it->first : 0;
 	if (it == g.t.end() || it->second.fot == 0 || it->second.buf == VK_NULL_HANDLE || it->second.stride != 12) r = Por::Tabla;
 	else if (it->second.fot + ventana < fr) r = Por::Vieja;
-	else if (it->second.bytes < bytes) r = Por::Bytes;
-	else if (it->second.offset % 4 != 0) r = Por::Alinea;
+	else if (it->second.bytes < d + bytes) r = Por::Bytes;
+	else if ((it->second.offset + d) % 4 != 0) r = Por::Alinea;
 	if (por != nullptr) *por = r;
 	if (r != Por::Ok) return false;
-	b = it->second.buf, o = it->second.offset, ficha = H(b);
+	b = it->second.buf, o = it->second.offset + d, ficha = H(b);
 	++g.fijas[ficha];
 	g.hay_fijas.store(true, std::memory_order_release);
 	return true;
 }
 // (12-09j) true si `base` es salida de un compute de skinning conocida (para clasificar submallas sin bit de mascara).
-inline bool Conocida(uint64_t base) {
+// (12-09l) por rango, como Buscar.
+inline bool Conocida(uint64_t base, uint64_t bytes = 12) {
 	Tabla&          g = G();
 	std::lock_guard lk(g.mx);
-	return g.t.find(base) != g.t.end();
+	return Contiene(g, base, bytes) != g.t.end();
+}
+// (12-09l, diagnostico) las salidas registradas mas cercanas por debajo y por encima de `base` (0 si no hay).
+inline void Cercanas(uint64_t base, uint64_t& lo, uint64_t& lo_bytes, uint64_t& lo_fot, uint64_t& hi, uint64_t& hi_fot, size_t& n) {
+	Tabla&          g = G();
+	std::lock_guard lk(g.mx);
+	lo = lo_bytes = lo_fot = hi = hi_fot = 0, n = g.t.size();
+	auto it = g.t.upper_bound(base);
+	if (it != g.t.end()) hi = it->first, hi_fot = it->second.fot;
+	if (it != g.t.begin()) --it, lo = it->first, lo_bytes = it->second.bytes, lo_fot = it->second.fot;
 }
 inline void Soltar(uint64_t ficha) {
 	Tabla&          g = G();

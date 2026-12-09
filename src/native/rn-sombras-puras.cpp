@@ -1173,6 +1173,9 @@ bool SinNegativos(uint64_t cmesh, uint32_t inicio, uint32_t cuenta) {
 	return ok;
 }
 
+// (12-09l) "flujo sin VkBuffer" por flujo (0..3) y por estado de MallaNativa::EstadoRango (0 fuera de bloque, 1 mas
+// largo, 2 sin VkBuffer aun, 3 fallido, 4 liberado, 5 listo)
+std::atomic<uint64_t> g_v2_sinbuf[4][6] {};
 bool Vs2Draw(Cas& s, int pi, uint32_t bits, uint64_t vt, uint64_t mesh, uint64_t mat, uint64_t sub, uint64_t itab, Dib& d) {
 	// la tabla empaquetada: por cada bit de mat+0x3f4 su valor (las mismas reglas que la lista del PS, [Ghidra 0xab57d0])
 	uint64_t pk[10] {};
@@ -1231,6 +1234,7 @@ bool Vs2Draw(Cas& s, int pi, uint32_t bits, uint64_t vt, uint64_t mesh, uint64_t
 		if (!vv) {
 			MallasPuras::Pedir(base, fb);
 			g_v2_mot[V2Malla].fetch_add(1, std::memory_order_relaxed);
+			g_v2_sinbuf[f < 4 ? f : 3][MallaNativa::EstadoRango(base, fb)].fetch_add(1, std::memory_order_relaxed);
 			return false;
 		}
 		s.fijadas.push_back(vv.buffer);
@@ -1257,6 +1261,30 @@ thread_local PsMot    t_psmot = PmOtro;
 thread_local uint64_t t_psh   = 0;
 std::atomic<uint64_t> g_alt_ps[PsMotN] {};
 VsDesc                g_alt_psh[16]; // (hash del PS -> alternancias)
+// (12-09l, diagnostico de la CLAVE) Las primeras 24 sombras skin_gpu sin salida: la base que busca la sombra (V# de la
+// tabla del draw, Ghidra 0x9f80a0), las bases que escribe el compute para k y k^1 (V# de *(anim+0x30+k*0x60), Ghidra
+// 0x9f8930: lo que registra Alta) y las salidas registradas mas cercanas. Para ver el desfase en el log.
+std::atomic<uint32_t> g_muestra_clave {0};
+std::atomic<uint64_t> g_skin_nat_ok {0};
+void MuestraClave(uint64_t vbase, uint64_t vbytes, uint64_t anim, uint32_t k, uint64_t fr) {
+	if (g_muestra_clave.fetch_add(1, std::memory_order_relaxed) >= 24) return;
+	uint64_t ck[2] {};
+	for (uint32_t i = 0; i < 2; ++i) {
+		uint64_t pv = 0;
+		uint32_t vv[2] {};
+		if (anim != 0 && Lee(pv, anim + 0x30 + uint64_t {k ^ i} * 0x60u) && pv != 0 && LeeN(vv, pv & M48, sizeof(vv)))
+			ck[i] = vv[0] | (uint64_t {vv[1] & 0xffffu} << 32u);
+	}
+	uint64_t lo = 0, lob = 0, lof = 0, hi = 0, hif = 0;
+	size_t   n = 0;
+	PielSombras::Cercanas(vbase, lo, lob, lof, hi, hif, n);
+	std::printf("[sombras-puras] (12-09l) clave skin_gpu: busca %012llx (%llu B) k=%u | compute k %012llx k^1 %012llx | registradas %zu: "
+	            "debajo %012llx (%llu B, fot %llu, desfase %lld) encima %012llx (fot %llu) | fot render %llu\n",
+	            static_cast<unsigned long long>(vbase), static_cast<unsigned long long>(vbytes), k, static_cast<unsigned long long>(ck[0]),
+	            static_cast<unsigned long long>(ck[1]), n, static_cast<unsigned long long>(lo), static_cast<unsigned long long>(lob),
+	            static_cast<unsigned long long>(lof), lo != 0 ? static_cast<long long>(vbase - lo) : 0LL, static_cast<unsigned long long>(hi),
+	            static_cast<unsigned long long>(hif), static_cast<unsigned long long>(fr));
+}
 // Una entrada: true = anotada para el dibujo nativo (el juego no la emite). Solo lecturas de la RAM del juego.
 bool AnotarDraw(Cas& s, uint64_t e) {
 	Cuenta&    k   = g_c[s.c];
@@ -1293,7 +1321,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	uint64_t vtab = cmesh + 0x238;
 	int      modo_v = 0; // 0 estatica (MallasPuras), 1 vieja (CopiaDe del destino), 2 reciente (anillo desde la fuente),
 	                     // 3 skinning de GPU hecho en NATIVO este fotograma (salida de piel-sombras.h)
-	uint32_t sello = 0, fot = 0;
+	uint32_t sello = 0, fot = 0, kcop = 0;
 	if (anim != 0) {
 		uint32_t st[2] {};
 		if (!LeeN(st, anim + 0x1c, 8)) return mal(MOtro);
@@ -1315,7 +1343,8 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			}
 			uint64_t copias = 0;
 			if (!Lee(copias, sub + 0x30) || copias == 0) return mal(MOtro);
-			vtab   = copias + (st[0] < st[1] ? 0x60u : 0u);
+			kcop   = st[0] < st[1] ? 1u : 0u;
+			vtab   = copias + kcop * 0x60u;
 			sello  = ult;
 			if (modo_v == 3) {
 				// (12-09j) ult < fot: este fotograma NO se encolo el compute de esta submalla; la copia k mas reciente (la que
@@ -1533,7 +1562,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	d.ib = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vi.buffer));
 	d.io = vi.offset;
 	const uint64_t vbytes = uint64_t {v[2]} * 12u;
-	if ((modo_v == 1 || modo_v == 2) && PielSombras::Conocida(vbase)) {
+	if ((modo_v == 1 || modo_v == 2) && PielSombras::Conocida(vbase, uint64_t {v[2]} * 12u)) {
 		// (12-09j) "animada" cuya posicion es la SALIDA de un compute de skinning (piel-sombras la conoce por su base): sus
 		// vertices solo existen en la GPU (0xabe120 no tiene entrada 0xb para ella: por eso FuenteDe nunca la tenia, log
 		// 130829: copias 0, servidas 0, pedidas 267467). La mascara *(mesh+0x150)+8/+0xc no la marca; se trata como skinning.
@@ -1583,8 +1612,10 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		if (!PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, kPielVentana, &por)) {
 			const SkinMot sm = por == PielSombras::Por::Bytes ? SkBytes : por == PielSombras::Por::Vieja ? SkVieja : por == PielSombras::Por::Alinea ? SkAlinea : SkTabla;
 			g_skin_mot[sm].fetch_add(1, std::memory_order_relaxed);
+			if (sm == SkTabla) MuestraClave(vbase, vbytes, anim, kcop, fr);
 			return mal(MSkinGpu);
 		}
+		g_skin_nat_ok.fetch_add(1, std::memory_order_relaxed);
 		s.pieles.push_back(clave);
 		PielPuraHechoInfo pi;
 		if (PielPuraHecho(vbase, &pi) && pi.fotograma != 0 && pi.nverts != 0 && pi.nverts < v[2]) { // (dispatch con menos vertices)
@@ -1792,7 +1823,12 @@ bool Anotar(Cas& s, uint64_t e) {
 	}
 	if (!nat && st.nat && st.fot + 1u >= fot && Retiene(t_mot)) { // (caida desde nativo por la pose: al juego 8 fotogramas)
 		st.caidas = static_cast<uint8_t>(st.caidas < 255 ? st.caidas + 1 : 255);
-		st.juego_hasta = fot + kPegajoso;
+		// (12-09l) POSE (skin_gpu / animada): retencion CONTINUA. 8 fijos dejaban un reintento cada 9 fotogramas y cada
+		// reintento fallido era un parpadeo (log 202452: 4237 alternancias skin_gpu, 256 animada). Ahora se dobla en cada
+		// recaida (8, 16, 32 ... 4096 fotogramas): la submalla que cae a menudo se queda en el juego, sin alternar; la que
+		// cayo una vez vuelve a nativo en 8. El PS sigue con 8 fijos.
+		const uint32_t sh = t_mot == MPs ? 0u : std::min<uint32_t>(st.caidas - 1u, 9u);
+		st.juego_hasta    = fot + (kPegajoso << sh);
 		g_es.caidas.fetch_add(1, std::memory_order_relaxed);
 	}
 	st.fot = fot, st.nat = nat;
@@ -2148,6 +2184,14 @@ void Informe() {
 					a6 += static_cast<size_t>(std::snprintf(nv + a6, sizeof(nv) - a6, "%s%s %llu", m == 1 ? " (descripcion: " : ", ", RnVs2::MotivoNombre[m],
 					                                        static_cast<unsigned long long>(g_v2_desc_mot[m].load())));
 				std::printf("[sombras-puras] (12-09k) NATIVOS por VS nuevo (draws acumulados):%s)\n", a6 == 0 ? " ninguno" : nv);
+				std::printf("[sombras-puras] (12-09l) VS2 flujo sin VkBuffer por flujo [fuera de bloque / mas largo / sin VkBuffer aun / "
+				            "fallido / liberado / listo]: f0 %llu/%llu/%llu/%llu/%llu/%llu f1 %llu/%llu/%llu/%llu/%llu/%llu f2 "
+				            "%llu/%llu/%llu/%llu/%llu/%llu f3+ %llu/%llu/%llu/%llu/%llu/%llu\n",
+#define V2SB(f) static_cast<unsigned long long>(g_v2_sinbuf[f][0].load()), static_cast<unsigned long long>(g_v2_sinbuf[f][1].load()), \
+	            static_cast<unsigned long long>(g_v2_sinbuf[f][2].load()), static_cast<unsigned long long>(g_v2_sinbuf[f][3].load()), \
+	            static_cast<unsigned long long>(g_v2_sinbuf[f][4].load()), static_cast<unsigned long long>(g_v2_sinbuf[f][5].load())
+				            V2SB(0), V2SB(1), V2SB(2), V2SB(3));
+#undef V2SB
 			}
 			a2 = 0, cl[0] = 0;
 			for (uint32_t q = 0; q < SombrasTex::FallosN && a2 < sizeof(cl) - 40; ++q)
@@ -2206,9 +2250,10 @@ void Informe() {
 		for (uint32_t m = 0; m < SkinMotN && a4 < sizeof(sk) - 60; ++m)
 			a4 += static_cast<size_t>(std::snprintf(sk + a4, sizeof(sk) - a4, " %s %llu |", kSkinMot[m], static_cast<unsigned long long>(g_skin_mot[m].load())));
 		std::printf("[sombras-puras] (12-09j) skin_gpu al juego por motivo (draws acumulados):%s nativas sin dispatch este fotograma (misma "
-		            "pose que el juego) %llu | sustituidos en vuelo %llu\n",
+		            "pose que el juego) %llu | sustituidos en vuelo %llu | (12-09l) skin_gpu NATIVAS %llu\n",
 		            sk, static_cast<unsigned long long>(g_skin_nat_sello_viejo.load()),
-		            static_cast<unsigned long long>(PielSombras::G().sustituidos.load(std::memory_order_relaxed)));
+		            static_cast<unsigned long long>(PielSombras::G().sustituidos.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_skin_nat_ok.load()));
 	}
 	std::fflush(stdout);
 }
