@@ -369,13 +369,24 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		else if (s.res3d == "1080") { tw = 1920; th = 1080; }
 		else if (s.res3d == "720") { tw = 1280; th = 720; }
 		const Upscaler* up_for_res = FindUpscaler(s.upscaler);
-		const bool      upscaling  = s.pro_mode && up_for_res->pssr_arg != nullptr && std::strcmp(up_for_res->id, "lineal") != 0;
+		if (!UpscalerAvailable(*up_for_res, pc)) up_for_res = FindUpscaler("lineal");
+		const bool      upscaling  = UpscalerUsesPro(up_for_res->id);
 		double          factor     = 1.0;
 		if (upscaling) {
 			const std::string& q = s.upscale_quality;
 			factor = q == "native" ? 1.0 : q == "balanced" ? 0.58 : q == "performance" ? 0.5 : q == "ultraperf" ? 1.0 / 3.0 : 2.0 / 3.0;
 		}
-		const int rw = static_cast<int>(tw * factor + 0.5), rh = static_cast<int>(th * factor + 0.5);
+		int rw = static_cast<int>(tw * factor + 0.5), rh = static_cast<int>(th * factor + 0.5);
+		// Real upscalers need the game's Pro path (Ghidra: FUN_03ec4100 only makes the Mfsr2 context when 0xad13be5 = 1,
+		// set from sceKernelGetOperationMode == 3). In Pro the heap RenderGpuWcLarge (0xbeb0830) runs out with the 3D at
+		// 3840x2160 ("Coherent PPR Backend Large" NULL at 0x382e42c -> ud2 0x382e8fd); 2560x1440 is proven safe.
+		if (upscaling && (rw > kProMax3dW || rh > kProMax3dH)) {
+			const double k = std::min(kProMax3dW / static_cast<double>(rw), kProMax3dH / static_cast<double>(rh));
+			rw = static_cast<int>(rw * k + 0.5);
+			rh = static_cast<int>(rh * k + 0.5);
+			p.notes.push_back(std::string("[pro] reescalador ") + up_for_res->id + ": 3D limitada a " + std::to_string(rw) + "x" +
+			                  std::to_string(rh) + " para no agotar RenderGpuWcLarge");
+		}
 		env("KYTY_WOLV_RES3D_WH", std::to_string(rw) + "x" + std::to_string(rh)); // kernel/res3dGuard: fixes the game's DRS level
 		// renderPssr: the upscaler's output is the target (not the game's display size, 1080p or 4K only), then
 		// scaled into the game's output so its HUD, drawn afterwards at the display size, stays sharp.
@@ -417,7 +428,9 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		p.notes.push_back(std::string("reescalador ") + up->id + " no disponible en esta grafica: PSSR lineal");
 		up = FindUpscaler("lineal");
 	}
-	if (s.pro_mode && up->pssr_arg != nullptr) {
+	// Only a real upscaler (DLSS / FSR 3.1 / FSR 4 / XeSS) runs the game in its Pro path; nativo / lineal: base mode.
+	if (UpscalerUsesPro(up->id)) {
+		p.notes.push_back(std::string("reescalador ") + up->id + ": ruta Mfsr2 del juego (--trinity --pssr-upscaler " + up->pssr_arg + ")");
 		arg("--trinity");
 		arg("--pssr-upscaler");
 		arg(up->pssr_arg);
@@ -437,8 +450,8 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		if (s.sharpness != "auto") env(kEnvSharpness, s.sharpness);
 		if (s.upscale_quality != "auto")
 			env("KYTY_UPSCALE_QUALITY", s.upscale_quality);
-	} else if (s.pro_mode) {
-		arg("--trinity"); // Pro mode with the game's own output
+	} else {
+		p.notes.push_back(std::string("reescalador ") + up->id + ": modo base, salida propia del juego (sin --trinity)");
 	}
 
 	// Frame generation
@@ -455,15 +468,15 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		env(kEnvFgCount, std::to_string(mult - 1));
 		if (std::strcmp(fg->id, "fsr") == 0) env("KYTY_FSR3_FG", "1");
 		// Frank's FSR frame generation runs inside its FSR 3.1 upscaler (the PSSR call): with another upscaler it stays off.
-		if (std::strcmp(fg->id, "fsr") == 0 && !(s.pro_mode && std::strcmp(up->id, "fsr") == 0))
-			p.notes.push_back("frame generation FSR: solo funciona con el reescalador FSR 3.1 y el modo PS5 Pro");
+		if (std::strcmp(fg->id, "fsr") == 0 && std::strcmp(up->id, "fsr") != 0)
+			p.notes.push_back("frame generation FSR: solo funciona con el reescalador FSR 3.1");
 	}
 
 	// Streamline (DLSS / DLSS frame generation) + third-party overlays that hook Vulkan (RivaTuner/RTSS layer,
 	// capture hooks such as we-graphics-hook64.dll) crash inside vkCreateDevice (log 2026-12-10: the crash was in
 	// we-graphics-hook64.dll called from RTSSVkLayer64.dll under sl.interposer.dll). With Streamline the port turns
 	// the implicit Vulkan layers off for its own process only (KYTY_KEEP_VK_LAYERS=1 keeps them).
-	const bool uses_streamline = (s.pro_mode && std::strcmp(up->id, "dlss") == 0) || (fg->backend != nullptr && std::strcmp(fg->backend, "dlssg") == 0);
+	const bool uses_streamline = std::strcmp(up->id, "dlss") == 0 || (fg->backend != nullptr && std::strcmp(fg->backend, "dlssg") == 0);
 	const char* keep_layers    = std::getenv("KYTY_KEEP_VK_LAYERS");
 	if (uses_streamline && !(keep_layers != nullptr && keep_layers[0] == '1')) {
 		env("VK_LOADER_LAYERS_DISABLE", "~implicit~");
@@ -523,6 +536,11 @@ std::string ModeOf(const Settings& s) {
 	}
 	return "personalizado";
 }
+bool UpscalerUsesPro(const char* id) {
+	return id != nullptr && (std::strcmp(id, "dlss") == 0 || std::strcmp(id, "fsr") == 0 || std::strcmp(id, "fsr4") == 0 ||
+	                         std::strcmp(id, "xess") == 0);
+}
+
 bool UpscalerAvailable(const Upscaler& u, const PcInfo& pc) {
 	return !u.nvidia_only || pc.nvidia;
 }
@@ -589,7 +607,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	}
 	if (s->graphics_mode != "personalizado" && FindGraphicsMode(s->graphics_mode) == nullptr) s->graphics_mode = "personalizado";
 	if (s->graphics_mode != ModeOf(*s)) s->graphics_mode = ModeOf(*s);
-	boolean("modo_ps5_pro", &s->pro_mode);
+	// modo_ps5_pro (old settings.ini): ignored, the upscaler decides.
 	boolean("ray_tracing", &s->raytracing);
 	str("resolucion_salida", &s->output_res);
 	str("resolucion_interna", &s->internal_res);
@@ -618,7 +636,7 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	  << "\nsaltar_lanzador=" << b(s.skip_launcher) << "\nsaltar_intro=" << b(s.skip_intro) << "\n";
 	o << "[Pantalla]\npantalla_completa=" << b(s.fullscreen) << "\ntamano_ventana=" << s.window_size
 	  << "\nsincronizacion=" << s.present_mode << "\nocultar_cursor=" << b(s.hide_cursor) << "\n";
-	o << "[Graficos]\nmodo_grafico=" << s.graphics_mode << "\nmodo_ps5_pro=" << b(s.pro_mode) << "\nray_tracing=" << b(s.raytracing) << "\nresolucion_salida=" << s.output_res
+	o << "[Graficos]\nmodo_grafico=" << s.graphics_mode << "\nray_tracing=" << b(s.raytracing) << "\nresolucion_salida=" << s.output_res
 	  << "\nvblank=" << s.vblank << "\n";
 	o << "[Imagen]\n";
 	o << "resolucion_3d=" << s.res3d << "\n";

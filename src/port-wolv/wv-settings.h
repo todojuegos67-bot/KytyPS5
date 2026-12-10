@@ -113,7 +113,6 @@ struct Settings {
 	std::string image[kImageRowCount] = {"alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto",
 	                                     "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto"}; // kImageRows[i].key
 	std::string res3d         = "2160";  // resolucion_3d ([Imagen]): set by the mode, own row in Personalizado
-	bool        pro_mode      = false;   // modo_ps5_pro: --trinity
 	bool        raytracing    = true;    // ray_tracing: the game's option 80 (VisualAdvancedRayTracingEnabled)
 	std::string output_res    = "auto";  // resolucion_salida: --output-resolution
 	std::string internal_res  = "auto";  // resolucion_interna ([Imagen]): the game's display buffers (KYTY_WOLV_DISPLAY_WH); auto = the mode's target
@@ -183,6 +182,12 @@ void SetAjustesLogDir(const std::string& exe_dir);
 void LogAjuste(const std::string& line);
 // Available on this PC (the NVIDIA-only ones on NVIDIA).
 bool UpscalerAvailable(const Upscaler& u, const PcInfo& pc);
+// DLSS / FSR 3.1 / FSR 4 / XeSS: launched with --trinity --pssr-upscaler (the game's Mfsr2 call exists only in its Pro path).
+bool UpscalerUsesPro(const char* id);
+inline bool UpscalerUsesPro(const std::string& id) { return UpscalerUsesPro(id.c_str()); }
+// 3D size cap with a real upscaler: in Pro the game's RenderGpuWcLarge heap runs out at 3840x2160 (2560x1440 proven safe).
+constexpr int kProMax3dW = 2560;
+constexpr int kProMax3dH = 1440;
 bool FrameGenAvailable(const FrameGenTech& f, const PcInfo& pc);
 
 } // namespace Port

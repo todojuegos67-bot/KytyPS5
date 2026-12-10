@@ -199,28 +199,23 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 			if (!ok) name += std::string(" (") + T("solo NVIDIA") + ")";
 			ups.push_back({kUpscalers[i].id, name, ok});
 		}
-		Row up     = StrRow(T("Reescalador"), T("Sustituye al PSSR del juego. Solo con el Modo PS5 Pro (sección Pantalla)."), ups, &s.upscaler);
-		up.enabled = s.pro_mode;
+		Row up     = StrRow(T("Reescalador"), T("Sustituye al reescalador del juego."), ups, &s.upscaler);
 		up.brand   = true;
-		if (!up.enabled) up.note = T("Requiere el Modo PS5 Pro");
 		t.rows.push_back(up);
-		const bool q_ok = s.pro_mode && s.upscaler != "lineal" && s.upscaler != "nativo";
+		const bool q_ok = UpscalerUsesPro(s.upscaler);
 		Row q = StrRow(T("Calidad del reescalado"), T("Resolución a la que dibuja el juego bajo la del modo. Rendimiento: más FPS, menos nitidez."), Items(kUpscaleQualities, kUpscaleQualityCount),
 		               &s.upscale_quality);
 		q.enabled = q_ok;
-		if (!s.pro_mode) q.note = T("Requiere el Modo PS5 Pro");
-		else if (!q_ok) q.note = T("Elige un reescalador");
+		if (!q_ok) q.note = T("Elige un reescalador");
 		t.rows.push_back(q);
 		Row preset     = StrRow(T("Preset de DLSS"), T("El modelo de DLSS. Automático: el del propio DLSS."), Items(kDlssPresets, kDlssPresetCount), &s.dlss_preset);
-		preset.enabled = s.pro_mode && s.upscaler == "dlss" && pc.nvidia;
+		preset.enabled = s.upscaler == "dlss" && pc.nvidia;
 		if (!pc.nvidia) preset.note = T("Solo gráficas NVIDIA");
-		else if (!s.pro_mode) preset.note = T("Requiere el Modo PS5 Pro");
 		else if (s.upscaler != "dlss") preset.note = T("Solo con el reescalador NVIDIA DLSS");
 		t.rows.push_back(preset);
 		Row sharp     = StrRow(T("Nitidez"), T("La nitidez del reescalador."), Items(kSharpness, kSharpnessCount), &s.sharpness);
-		sharp.enabled = s.pro_mode && FindUpscaler(s.upscaler)->pssr_arg != nullptr;
-		if (!s.pro_mode) sharp.note = T("Requiere el Modo PS5 Pro");
-		else if (!sharp.enabled) sharp.note = T("Elige un reescalador");
+		sharp.enabled = UpscalerUsesPro(s.upscaler);
+		if (!sharp.enabled) sharp.note = T("Elige un reescalador");
 		t.rows.push_back(sharp);
 		tabs.push_back(std::move(t));
 	}
@@ -259,7 +254,6 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		t.rows.push_back(StrRow(T("Sincronización vertical"), T("Sí: sin cortes de imagen, algo más de retraso. Sin límite: el menor retraso, con cortes."),
 		                        Items(kPresentModes, kPresentModeCount), &s.present_mode));
 		t.rows.push_back(BoolRow(T("Ocultar el cursor"), T("Oculta el cursor del ratón tras 2 segundos quieto."), &s.hide_cursor));
-		t.rows.push_back(BoolRow(T("Modo PS5 Pro"), T("Modo PS5 Pro del juego (PSSR), para los reescaladores. Aviso: puede cerrar el juego al arrancar."), &s.pro_mode));
 		t.rows.push_back(StrRow(T("Resolución de salida del juego"), T("La resolución de tele que se le dice al juego."), Items(kOutputRes, kOutputResCount), &s.output_res));
 		t.rows.push_back(StrRow(T("Frecuencia de la consola"), T("La frecuencia vblank de la PS5 virtual."), Items(kVblank, kVblankCount), &s.vblank));
 		tabs.push_back(std::move(t));
@@ -1815,7 +1809,7 @@ void Sample(SamplerState& st, const Settings& s, const PcInfo& pc
 		const uint32_t size  = PortHooks::g_pssr_size.load(std::memory_order_relaxed);
 		const int      in_w = static_cast<int>(size >> 16u), in_h = static_cast<int>(size & 0xffffu);
 		const int      out_w = g_out_w.load(), out_h = g_out_h.load();
-		const bool     pro   = s.pro_mode && s.upscaler != "nativo";
+		const bool     pro   = UpscalerUsesPro(s.upscaler);
 		std::string    rk    = pro ? s.upscaler : std::string("nativo");
 		const char*    name  = LabelOf(kUpscalers, kUpscalerCount, rk);
 		const ImU32    col   = rk == "dlss" ? kGreen : rk == "fsr" || rk == "fsr4" ? kRed : rk == "xess" ? kBlue : kOrange;
