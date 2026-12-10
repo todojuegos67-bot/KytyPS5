@@ -3410,6 +3410,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                                             : vk::ShaderStageFlagBits::eMeshEXT |
 		                                                   vk::ShaderStageFlagBits::eFragment,
 		                        0, sizeof(draw_data), draw_data);
+		m_draw_push.push_valid = false; // KYTY_DRAW_PUSH_DELTA: constants pushed outside CommitBindings
 	} else {
 		CommitIndexBuffer(buffer, vk_buffer, index_binding);
 	}
@@ -3906,6 +3907,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 					                                             : vk::ShaderStageFlagBits::eMeshEXT |
 					                                                   vk::ShaderStageFlagBits::eFragment,
 					                        base_offset, sizeof(groups_done), &groups_done);
+					m_draw_push.push_valid = false; // KYTY_DRAW_PUSH_DELTA: constants pushed outside CommitBindings
 				}
 				vk_buffer.drawMeshTasksEXT(groups, draw.instance_count, 1);
 				groups_done += groups;
@@ -4905,6 +4907,7 @@ bool RenderExecutor::ReplayIndirectDraw(uint64_t submit_id, CommandBuffer& buffe
 	// The commit's stages (a linked pipeline's push range names every graphics stage).
 	const auto mesh_push_stages = m_last_commit.push_stages;
 	vk_buffer.pushConstants(base.layout, mesh_push_stages, 0, sizeof(draw_data), draw_data);
+	m_draw_push.push_valid = false; // KYTY_DRAW_PUSH_DELTA: constants pushed outside CommitBindings
 	vk_buffer.drawMeshTasksIndirectEXT(consumed->buffer, consumed->offset, 1, 16u);
 	NoteTickWork(scheduler.CurrentTick(), 'D', base.vs_shader_hash,
 	             base.ps_shader_hash);
@@ -5029,6 +5032,7 @@ bool RenderExecutor::ReplayMultiDraw(uint64_t submit_id, CommandBuffer& buffer,
 	// The commit's stages (a linked pipeline's push range names every graphics stage).
 	const auto mesh_push_stages = m_last_commit.push_stages;
 	vk_buffer.pushConstants(base.layout, mesh_push_stages, 0, sizeof(draw_data), draw_data);
+	m_draw_push.push_valid = false; // KYTY_DRAW_PUSH_DELTA: constants pushed outside CommitBindings
 	NoteTickWork(scheduler.CurrentTick(), 'D', base.vs_shader_hash, base.ps_shader_hash);
 	const uint32_t mesh_groups = (primitives - 1u) / base.mesh.primitives_per_group + 1u;
 	constexpr auto base_offset =
@@ -5043,6 +5047,7 @@ bool RenderExecutor::ReplayMultiDraw(uint64_t submit_id, CommandBuffer& buffer,
 		if (groups_done != 0) {
 			vk_buffer.pushConstants(base.layout, mesh_push_stages, base_offset, sizeof(groups_done),
 			                        &groups_done);
+			m_draw_push.push_valid = false; // KYTY_DRAW_PUSH_DELTA: constants pushed outside CommitBindings
 		}
 		vk_buffer.drawMeshTasksEXT(groups, instance_count, 1);
 		groups_done += groups;

@@ -5514,9 +5514,37 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		// callable stages.
 		push_stages = pipeline.push_stages;
 	}
+	// KYTY_DRAW_PUSH_DELTA: a draw whose bind point still holds what the previous draw of this command
+	// buffer left under the same layout (DrawPushDeltaKept) pushes only what differs.
+	const bool draw_delta_eligible = pipeline_bind_point == vk::PipelineBindPoint::eGraphics &&
+	                                 DrawPushDeltaEnabled() && pipeline.uses_push_descriptors &&
+	                                 pipeline.ps_set_layout == nullptr && !pipeline.independent_sets &&
+	                                 !pipeline.ray_tracing;
+	const bool draw_delta_kept = draw_delta_eligible && DrawPushDeltaKept(pipeline.pipeline_layout);
+	if (pipeline_bind_point == vk::PipelineBindPoint::eGraphics && !draw_delta_eligible) {
+		InvalidateDrawPushDelta();
+	}
 	if (has_push_data) {
-		vk_buffer.pushConstants(pipeline.pipeline_layout, push_stages, 0, sizeof(push_data),
-		                        push_data.dwords.data());
+		static_assert(sizeof(m_draw_push.push_dwords) == sizeof(push_data.dwords));
+		const bool same_push = draw_delta_kept && m_draw_push.push_valid && m_draw_push.push_stages == push_stages &&
+		                       std::memcmp(m_draw_push.push_dwords.data(), push_data.dwords.data(),
+		                                   sizeof(push_data.dwords)) == 0;
+		if (!same_push) {
+			vk_buffer.pushConstants(pipeline.pipeline_layout, push_stages, 0, sizeof(push_data),
+			                        push_data.dwords.data());
+		}
+		if (draw_delta_eligible) {
+			m_draw_push.push_dwords = push_data.dwords;
+			m_draw_push.push_stages = push_stages;
+			m_draw_push.push_valid  = true;
+		}
+	} else if (draw_delta_eligible && !draw_delta_kept) {
+		m_draw_push.push_valid = false;
+	}
+	if (draw_delta_eligible && !draw_delta_kept) {
+		// Another layout or command buffer: nothing the base holds applies any more.
+		m_draw_push.writes_valid = m_draw_push.bindless_valid = false;
+		if (!has_push_data) m_draw_push.push_valid = false;
 	}
 	static_assert(sizeof(m_last_commit.push_dwords) == sizeof(push_data.dwords));
 	m_last_commit.bind_point            = pipeline_bind_point;
@@ -5532,6 +5560,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		m_last_commit.push_dwords = push_data.dwords;
 	}
 
+	if (m_descriptor_writes.empty() && draw_delta_eligible && !draw_delta_kept) {
+		m_draw_push.writes_valid = false;
+	}
 	if (!m_descriptor_writes.empty()) {
 		EXIT_IF(pipeline.descriptor_set_layout == nullptr);
 		if (RenderStats::MultiDrawProbeEnabled()) {
@@ -5575,7 +5606,13 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			                std::span(m_descriptor_writes.data() + m_last_commit.pre_writes,
 			                          m_descriptor_writes.size() - m_last_commit.pre_writes));
 		} else if (pipeline.uses_push_descriptors) {
+			if (draw_delta_eligible) {
+				m_delta_push = draw_delta_kept;
+			}
 			PushDescriptorsDelta(vk_buffer, pipeline_bind_point, pipeline.pipeline_layout);
+			if (pipeline_bind_point == vk::PipelineBindPoint::eGraphics && !draw_delta_eligible) {
+				InvalidateDrawPushDelta();
+			}
 		} else {
 			if (pipeline_bind_point != vk::PipelineBindPoint::eGraphics) {
 				m_dispatch_delta.writes_valid = false; // a bound set, not pushed descriptors
@@ -5596,8 +5633,23 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	if (pipeline.uses_bindless) {
 		const auto set = m_context.GetGraphics().bindless_set;
 		EXIT_IF(set == nullptr);
-		vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout,
-		                             pipeline.bindless_set, 1, &set, 0, nullptr);
+		const bool same_bindless = draw_delta_kept && m_draw_push.bindless_valid &&
+		                           m_draw_push.bindless_set == set &&
+		                           m_draw_push.bindless_index == pipeline.bindless_set;
+		if (!same_bindless) {
+			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout,
+			                             pipeline.bindless_set, 1, &set, 0, nullptr);
+		}
+		if (draw_delta_eligible) {
+			m_draw_push.bindless_set   = set;
+			m_draw_push.bindless_index = pipeline.bindless_set;
+			m_draw_push.bindless_valid = true;
+		}
+	} else if (draw_delta_eligible) {
+		m_draw_push.bindless_valid = false;
+	}
+	if (draw_delta_eligible) {
+		MarkDrawPushDelta(pipeline.pipeline_layout);
 	}
 	if (pipeline.independent_sets) {
 		// KYTY_GPL: a set the stages leave empty is still bound (an empty set; its layout is
@@ -5665,7 +5717,9 @@ void RenderExecutor::PushDescriptorsDelta(const CommandRecorder& recorder, vk::P
 	const auto count = static_cast<uint32_t>(m_descriptor_writes.size());
 	m_delta_writes   = count;
 	m_delta_pushed   = count;
-	if (bind_point != vk::PipelineBindPoint::eCompute || !DispatchDeltaEnabled()) {
+	// KYTY_DRAW_PUSH_DELTA: the graphics bind point keeps its own base (m_draw_push).
+	const bool graphics_delta = bind_point == vk::PipelineBindPoint::eGraphics && DrawPushDeltaEnabled();
+	if (!graphics_delta && (bind_point != vk::PipelineBindPoint::eCompute || !DispatchDeltaEnabled())) {
 		if (bind_point != vk::PipelineBindPoint::eGraphics) {
 			m_dispatch_delta.writes_valid = false;
 		}
@@ -5713,9 +5767,15 @@ void RenderExecutor::PushDescriptorsDelta(const CommandRecorder& recorder, vk::P
 			}
 		}
 	}
-	auto& base   = m_dispatch_delta;
-	bool  pushed = false;
-	if (delta && comparable && base.writes_valid && base.layout == layout && base.write_count == count &&
+	bool&                  base_valid  = graphics_delta ? m_draw_push.writes_valid : m_dispatch_delta.writes_valid;
+	vk::PipelineLayout&    base_layout = graphics_delta ? m_draw_push.layout : m_dispatch_delta.layout;
+	size_t&                base_count  = graphics_delta ? m_draw_push.write_count : m_dispatch_delta.write_count;
+	std::vector<uint64_t>& base_writes = graphics_delta ? m_draw_push.writes : m_dispatch_delta.writes;
+	struct {
+		std::vector<uint64_t>& writes;
+	} base {base_writes};
+	bool pushed = false;
+	if (delta && comparable && base_valid && base_layout == layout && base_count == count &&
 	    base.writes.size() == flat.size()) {
 		m_delta_changed.clear();
 		size_t at     = 0;
@@ -5743,9 +5803,39 @@ void RenderExecutor::PushDescriptorsDelta(const CommandRecorder& recorder, vk::P
 		recorder.pushDescriptorSetKHR(bind_point, layout, 0, count, m_descriptor_writes.data());
 	}
 	base.writes.swap(flat);
-	base.layout       = layout;
-	base.write_count  = count;
-	base.writes_valid = comparable;
+	base_layout = layout;
+	base_count  = count;
+	base_valid  = comparable;
+}
+
+// KYTY_DRAW_PUSH_DELTA (default on; =0 off): a draw pushes only the push descriptors that differ from
+// what the previous draw pushed under the same pipeline layout in the same command buffer, skips the
+// push constants when they are byte-identical, and does not bind the bindless set again. As the
+// dispatch delta (v445b): push descriptors and push constants stay as they are until pushed again
+// or a pipeline with an incompatible layout is bound; every graphics bind goes through a draw's
+// CommitBindings, which updates or drops the base. Raw recordings (Handle(), DrainRecording) move
+// the scheduler's state serial; a new command buffer moves the tick and the command serial.
+bool DrawPushDeltaEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DRAW_PUSH_DELTA");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+bool RenderExecutor::DrawPushDeltaKept(vk::PipelineLayout layout) const {
+	const auto& scheduler = m_context.GetCommandScheduler();
+	const auto& base      = m_draw_push;
+	return scheduler.Threaded() && base.layout == layout && layout && base.tick == scheduler.CurrentTick() &&
+	       base.command_serial == scheduler.CommandSerial() && base.state_serial == scheduler.ComputeStateSerial();
+}
+
+void RenderExecutor::MarkDrawPushDelta(vk::PipelineLayout layout) {
+	const auto& scheduler    = m_context.GetCommandScheduler();
+	m_draw_push.layout         = layout;
+	m_draw_push.tick           = scheduler.CurrentTick();
+	m_draw_push.command_serial = scheduler.CommandSerial();
+	m_draw_push.state_serial   = scheduler.ComputeStateSerial();
 }
 
 bool RenderExecutor::RecommitShaderData(CommandBuffer& buffer, std::span<const uint32_t> data) {
@@ -5755,6 +5845,7 @@ bool RenderExecutor::RecommitShaderData(CommandBuffer& buffer, std::span<const u
 	}
 	auto&      scheduler = m_context.GetCommandScheduler();
 	const auto tick      = scheduler.CurrentTick();
+	InvalidateDrawPushDelta(); // pushes and binds at the graphics bind point outside a draw's commit
 	vk::DescriptorBufferInfo uploaded;
 	if (commit.stage0_data_slot >= 0) {
 		uploaded = NativeUploadShaderData(m_context, data);

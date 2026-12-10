@@ -190,6 +190,7 @@ private:
 // v445b (renderCompute.cpp): KYTY_DISPATCH_DELTA=0 turns the dispatch delta path off;
 // KYTY_DISPATCH_DELTA_VERIFY=1 also runs the full path and compares.
 [[nodiscard]] bool DispatchDeltaEnabled();
+[[nodiscard]] bool DrawPushDeltaEnabled(); // KYTY_DRAW_PUSH_DELTA (descriptors.cpp)
 [[nodiscard]] bool DispatchDeltaVerify();
 namespace Pssr {
 struct Request;
@@ -433,6 +434,26 @@ private:
 		std::vector<uint64_t> writes;
 	};
 	DispatchDelta        m_dispatch_delta;
+	// KYTY_DRAW_PUSH_DELTA (descriptors.cpp, CommitBindings): what the last draw left on the graphics
+	// bind point of this command buffer: its push descriptors of set 0 (m_draw_push.writes, flattened
+	// as DispatchDelta's), its push constants and whether it bound the bindless set. Valid while the
+	// tick, the command buffer and the scheduler's state serial (bumped by any raw recording) stand
+	// and nothing else recorded at the graphics bind point (RecommitShaderData, set-based commits).
+	struct DrawPushDelta {
+		bool                  writes_valid = false, push_valid = false, bindless_valid = false;
+		uint64_t              tick = 0, command_serial = 0, state_serial = 0;
+		vk::PipelineLayout    layout;
+		size_t                write_count = 0;
+		std::vector<uint64_t> writes;
+		vk::ShaderStageFlags  push_stages;
+		std::array<uint32_t, 64> push_dwords {};
+		uint32_t              bindless_index = 0;
+		vk::DescriptorSet     bindless_set;
+	};
+	DrawPushDelta m_draw_push;
+	bool          DrawPushDeltaKept(vk::PipelineLayout layout) const;
+	void          MarkDrawPushDelta(vk::PipelineLayout layout);
+	void          InvalidateDrawPushDelta() { m_draw_push.writes_valid = m_draw_push.push_valid = m_draw_push.bindless_valid = false; }
 	const DispatchDelta* m_delta_reuse = nullptr; // set around RebindBuffers: slots may come from it
 	bool                 m_delta_push  = false;   // set around CommitBindings: push only what differs
 	uint32_t             m_delta_reused = 0, m_delta_pushed = 0, m_delta_writes = 0; // the last rebind's and commit's
