@@ -626,74 +626,109 @@ void Loop() {
 //  0x09d251d8 (vtable 0x09105828): generic Update FUN_04904f40 = state machine on byte this+0x14 (1..5, set by
 //  FUN_04b8cc60), state 2 queues the movie path (slot +0x88 FUN_0229f560 -> BootSequence.movie) into the fullscreen movie
 //  player 0x0c140218 (busy flag 0x0c140248 = 1, path 0x0c140258); it has no skip pair of its own.
-//  So the skip is now the player's own press: while 0x09d251d8 is the live boot object (vtable checked) and the movie
-//  player is busy, the emulator presses Cross+Options (80 ms every 300 ms) through every pad read; it stops at once when
-//  the player goes idle or the object reaches state 4 (movie done), never in a game (GameStarted), at most 90 s. The v2
-//  write of 0x09d25608+0xd is removed: it would skip the in-game story movies. Diagnostic dump every second for the first 60 s: [intro] t=...
-constexpr uint64_t kIntroMode = 0x09d25608, kIntroSkipCb = 0x0229fd10, kIntroCbPair = 0x0a1aa510;
+//  v4 (log of 73906d6: "estado 3 -> 4 ... saltado" but the user still sees both logos): Cross+Options does nothing for
+//  this movie and boot state 4 is NOT "movie done". Ghidra:
+//  - Boot Update FUN_04904f40 (jump table 0x08e11cf8 on this+0x14): 1 = queue the movie (slot +0x88 -> player queue,
+//    0x04905329) -> 2; 2 = wait this+0x8 ready, slot +0x68 -> 3; 3 = slot +0x70 ok -> slot +0x78 -> 4 (0x0490530e);
+//    4 = slot +0x80 FUN_0229f420 (profile/system check, not the movie) -> 0x04905133 -> FUN_04b8cc60(6) = final;
+//    5 = wait player idle (0x0c140248 == 0) -> final 6. The boot object never looks at the movie end.
+//  - Fullscreen player 0x0c140218, update FUN_049049e0 (called first by every boot Update), state dword +0x30
+//    (0x0c140248, it is the player state, not a busy flag; jump table 0x08e11cd4): 1 open file -> 2 load -> 3 create movie
+//    entity FUN_03e0b650 (index word +0x34 = 0x0c14024c) -> 5 wait entity ready -> 6 PLAYING; state 6 (0x04904c7d)
+//    ends when the movie entity byte [*(0x0b0b7c20) + idx*0x1a0 + 0x170] is 7 (Bink stream ended) or 2 (stopped) -> 7
+//    release (FUN_03e09bf0, buffer free) -> 8 next queued movie (ring +0x48, count +0xc8) or 9 -> 0 idle.
+//  - The game's own movie skip FUN_0229fea0 does exactly `mov byte [r15+rbx+0x170],2` (0x0229ff4d) on that table.
+//  So the cut: while the player plays BootSequence (state 6, path BootSequence, entity valid, before any game), write 2
+//  to the entity byte +0x170 once per movie, as the game's skip does; the player then releases it and goes idle by
+//  itself. "saltado" only when the player is idle (state 0) and the boot object reached its final state (6) or left.
+//  No button press any more.
+constexpr uint64_t kIntroMode = 0x09d25608, kIntroCbPair = 0x0a1aa510;
 constexpr uint64_t kModeCur = 0x09d251a8, kModeReq = 0x09d251b0;
-constexpr uint64_t kBootObj = 0x09d251d8, kBootVtbl = 0x09105828, kMoviePlayerBusy = 0x0c140248, kMoviePlayerPath = 0x0c140258;
-constexpr uint32_t kSkipButtons = 0x00004000 /* Cross */ | 0x00000008 /* Options */;
+constexpr uint64_t kBootObj = 0x09d251d8, kBootVtbl = 0x09105828, kMoviePlayerState = 0x0c140248,
+                   kMoviePlayerEnt = 0x0c14024c, kMoviePlayerPath = 0x0c140258, kMovieEntTable = 0x0b0b7c20;
 
 void IntroLoop() {
 	const auto start = std::chrono::steady_clock::now();
 	auto       secs  = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
 	std::fprintf(stderr, "[intro] hilo de saltar intro en marcha (juego en 0x%llx)\n", (unsigned long long)g_base);
-	double   next_dump = 0, movie_at = -1;
-	uint32_t presses = 0;
-	bool     pressing = false;
-	uint8_t  state_at = 0, last_state = 0;
+	double   next_dump = 0, movie_at = -1, cut_at = -1;
+	uint32_t cuts = 0;
+	uint16_t cut_ent = 0xffff;
+	int32_t  last_ps = -1;
+	uint8_t  last_state = 0;
 	for (;;) {
 		const double t = secs();
-		uint64_t pair[2] {}, vt = 0, path = 0;
-		int32_t  mode = -1, req = -1, busy = 0;
-		uint8_t  state = 0, skipb = 0;
+		uint64_t pair[2] {}, vt = 0, path = 0, table = 0;
+		int32_t  mode = -1, req = -1, ps = 0;
+		uint16_t ent = 0xffff;
+		uint8_t  state = 0, skipb = 0, ent_st = 0xff;
 		const bool rd = Read(g_base + kIntroCbPair, pair, sizeof(pair));
 		Get(g_base + kModeCur, &mode);
 		Get(g_base + kModeReq, &req);
 		Get(g_base + kBootObj, &vt);
 		Get(g_base + kBootObj + 0x14, &state);
-		Get(g_base + kMoviePlayerBusy, &busy);
+		Get(g_base + kMoviePlayerState, &ps);
+		Get(g_base + kMoviePlayerEnt, &ent);
 		Get(g_base + kMoviePlayerPath, &path);
+		Get(g_base + kMovieEntTable, &table);
 		Get(g_base + kIntroMode + 0xd, &skipb);
+		const uint64_t ent_addr = (table > 0x10000 && ent != 0xffff) ? table + uint64_t(ent) * 0x1a0 + 0x170 : 0;
+		if (ent_addr != 0) Get(ent_addr, &ent_st);
 		char name[64] {};
 		if (path > 0x10000) Read(path, name, sizeof(name) - 1);
+		const bool boot_obj = vt == g_base + kBootVtbl;
+		const bool is_boot  = std::strstr(name, "BootSequence") != nullptr;
 		if (t >= next_dump && t < 60) {
 			next_dump = t + 1.0;
 			std::fprintf(stderr,
 			             "[intro] t=%.1f lectura %s par {0x%llx, 0x%llx} modo %d pedido %d | arranque: vtable %s estado %u | "
-			             "reproductor de video ocupado %d \"%s\" | byte salto %u | pulsaciones %u\n",
+			             "reproductor estado %d entidad %u (estado entidad %u) \"%s\" | byte salto %u | cortes %u\n",
 			             t, rd ? "ok" : "FALLO", (unsigned long long)pair[0], (unsigned long long)pair[1], mode, req,
-			             vt == g_base + kBootVtbl ? "ok" : "no", state, busy, name, skipb, presses);
+			             boot_obj ? "ok" : "no", state, ps, ent, ent_st, name, skipb, cuts);
 		}
-		// (a) the boot movie: the player's press.
-		const bool boot_live = vt == g_base + kBootVtbl && busy != 0 && std::strstr(name, "BootSequence") != nullptr &&
-		                       !Common::GameStarted::Started();
-		if (boot_live && movie_at < 0) {
+		if (movie_at < 0 && boot_obj && ps != 0 && is_boot && !Common::GameStarted::Started()) {
 			movie_at = t;
-			state_at = last_state = state;
-			std::fprintf(stderr, "[intro] t=%.1f video de arranque en marcha (%s, estado %u): se pulsa Cruz+Options\n", t, name, state);
+			std::fprintf(stderr, "[intro] t=%.1f video de arranque en cola (%s): arranque estado %u, reproductor estado %d\n", t, name,
+			             state, ps);
 		}
 		if (movie_at >= 0) {
-			if (state != last_state) {
-				std::fprintf(stderr, "[intro] t=%.1f estado del video de arranque %u -> %u (reproductor %d)\n", t, last_state, state, busy);
+			if (ps != last_ps || state != last_state) {
+				std::fprintf(stderr, "[intro] t=%.1f arranque estado %u, reproductor estado %d, entidad %u estado %u \"%s\"\n", t, state, ps,
+				             ent, ent_st, name);
+				last_ps    = ps;
 				last_state = state;
 			}
-			if (!boot_live || state >= 4) {
-				Libs::Controller::InjectButtons(0);
-				std::fprintf(stderr, "[intro] saltado: video de arranque terminado en %.1f s (estado %u -> %u, reproductor %d, %u pulsaciones)\n",
-				             t - movie_at, state_at, state, busy, presses);
+			// Cut: player state 6 (playing), BootSequence, entity still playing (not 2 = stopped / 7 = ended), once per entity.
+			if (ps == 6 && is_boot && ent_addr != 0 && ent != cut_ent && ent_st != 2 && ent_st != 7 &&
+			    !Common::GameStarted::Started() && cuts < 4) {
+				const uint8_t two = 2;
+				const bool    ok  = Write(ent_addr, &two, 1);
+				cuts++;
+				cut_ent = ent;
+				cut_at  = t;
+				std::fprintf(stderr,
+				             "[intro] t=%.1f corte: entidad de video %u [0x%llx] estado %u -> 2 (como el salto del juego 0x0229ff4d) %s\n", t,
+				             ent, (unsigned long long)ent_addr, ent_st, ok ? "escrito" : "FALLO al escribir");
+			}
+			const bool idle = ps == 0;
+			if (cuts > 0 && idle && (state == 6 || !boot_obj)) {
+				std::fprintf(stderr, "[intro] saltado: reproductor libre y arranque en estado final %u (%.1f s tras el corte, %u corte(s))\n",
+				             state, t - cut_at, cuts);
 				return;
 			}
-			if (t - movie_at > 90) {
-				Libs::Controller::InjectButtons(0);
-				std::fprintf(stderr, "[intro] el video de arranque no se dejo saltar en 90 s (%u pulsaciones): se deja seguir\n", presses);
+			if (cuts > 0 && t - cut_at > 15) {
+				std::fprintf(stderr, "[intro] tras el corte el reproductor no quedo libre en 15 s (reproductor %d, arranque %u): se deja seguir\n",
+				             ps, state);
 				return;
 			}
-			const bool on = std::fmod(t - movie_at, 0.3) < 0.08;
-			if (on && !pressing) presses++;
-			pressing = on;
-			Libs::Controller::InjectButtons(on ? kSkipButtons : 0);
+			if (cuts == 0 && (idle || !boot_obj) && t - movie_at > 2) {
+				std::fprintf(stderr, "[intro] el video de arranque acabo solo sin corte (reproductor %d, arranque %u)\n", ps, state);
+				return;
+			}
+			if (t - movie_at > 120) {
+				std::fprintf(stderr, "[intro] el video de arranque sigue a los 120 s (reproductor %d, %u cortes): se deja seguir\n", ps, cuts);
+				return;
+			}
 		}
 		if (movie_at < 0 && t > 600) {
 			std::fprintf(stderr, "[intro] el video de arranque no aparecio en 10 min: nada que saltar\n");
