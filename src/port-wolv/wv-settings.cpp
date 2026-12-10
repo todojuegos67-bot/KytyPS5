@@ -220,13 +220,25 @@ static int RtOffLevel() {
 }
 static bool RtOffAll() { return RtOffLevel() != 0; }
 
+// Test switch for the black 3D image (every mode but Ultra): KYTY_WOLV_ULTRA_ROWS = "todo" or row keys separated by commas
+// (e.g. memoria_geometria,detalle_geometria) -> those rows take the Ultra value whatever the mode (memory and commandline.txt).
+static int RowLevel(const Settings& s, int i) {
+	int lv = LevelIndex(s.image[i]);
+	if (lv < 0) lv = 1;
+	const char* e = std::getenv("KYTY_WOLV_ULTRA_ROWS");
+	if (e != nullptr && *e != 0) {
+		const std::string list = std::string(",") + e + ",", key = std::string(",") + kImageRows[i].key + ",";
+		if (list == ",todo," || list.find(key) != std::string::npos) lv = 0;
+	}
+	return lv;
+}
+
 // The Imagen rows as "Seccion.Campo=valor;..." (KYTY_GAME_SETTINGS): the emulator writes them into the game's memory
 // and keeps them there (kernel/gameSettingsGuard.cpp), whatever the game's modes or PerfSpecs set.
 std::string GameSettingsSpec(const Settings& s) {
 	std::string out;
 	for (int i = 0; i < kImageRowCount; i++) {
-		int lv = LevelIndex(s.image[i]);
-		if (lv < 0) lv = 1;
+		const int lv = RowLevel(s, i);
 		for (const char* f: kImageRows[i].fields)
 			if (f != nullptr) out += std::string(out.empty() ? "" : ";") + f + "=" + kImageRows[i].values[lv];
 	}
@@ -680,8 +692,7 @@ bool ApplyGameCommandLine(const Settings& s, std::string* error) {
 	block += std::string(kBlockBegin) + "\r\n";
 	for (int i = 0; i < kImageRowCount; i++) {
 		const ImageRow& r  = kImageRows[i];
-		int             lv = LevelIndex(s.image[i]);
-		if (lv < 0) lv = 1;
+		const int       lv = RowLevel(s, i);
 		for (const char* f: r.fields)
 			if (f != nullptr && std::strncmp(f, "PerfSpec.", 9) != 0 && // PerfSpec.*: only in memory (gameSettingsGuard)
 			    !(std::getenv("KYTY_WOLV_GAME_SETTINGS") != nullptr && std::getenv("KYTY_WOLV_GAME_SETTINGS")[0] == '0'))
