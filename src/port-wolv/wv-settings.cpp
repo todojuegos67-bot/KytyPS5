@@ -76,7 +76,7 @@ static const char* const kEnvSharpness = "KYTY_UPSCALE_SHARPNESS";
 //  - The other rows: Alto and Medio = the game's default value; Ultra, Bajo and Minimo are our proposal.
 //  - Types (all_defaults.txt): 08 float (written with a decimal point), 06 int32 / 02 uint32 (whole numbers):
 //    GeometryStreamingBudget uint32, ModelGeomLodStreamInstPercent and MaxInstDestructableShadowCast int32, the rest float.
-// Levels:             Ultra      Alto (PS5 Calidad)  Medio (PS5 Rendimiento)  Bajo (Optimizado)  Minimo (bajos recursos)
+// Levels:             Ultra      Alto (PS5 Calidad)  Medio (PS5 Rendimiento)  Bajo (Optimizado)  Minimo (modo Bajo)
 static const char* const kRtQualityImpostor[kLevelCount] = {"1024.0", "1024.0", "768.0", "512.0", "384.0"};
 const char* const kLevelIds[kLevelCount]   = {"ultra", "alto", "medio", "bajo", "minimo"};
 const char* const kLevelNames[kLevelCount] = {"Ultra", "Alto", "Medio", "Bajo", "Mínimo"};
@@ -156,14 +156,38 @@ const ImageRow    kImageRows[kImageRowCount] = {
     {"densidad_clima", "Densidad de partículas de clima", "Cantidad de gotas y copos. Más alto: lluvia y nieve más densas, más GPU.",
      {"PerfSpec.WeatherParticlesDensityMultiplier", nullptr},
      {"1.25", "1.0", "1.0", "0.85", "0.5"}, {"x1.25", "x1", "x1", "x0.85", "x0.5"}},
+    // ---- Texturas / materiales y otros costes (Optimizado / Bajo) ----
+    // No commandline field sets texture resolution, mip bias or a texture budget (render_schema.txt: only
+    // Render.TextureStreamingEnabled; -reducedtextureheap is an argv switch, FUN_03bd8a30 -> DAT_0bf6c1f1/DAT_0ae11a99,
+    // effect not confirmed: not used). The texture-driven material detail is MaterialLodSettings (type at 0x0bf71210,
+    // +0x0 TessellationDist float 10, +0x4 DisplacementDist float 20): distance up to which the material height maps are
+    // tessellated / displaced. Lower = fewer pixels with displacement; only a distance, nothing goes black.
+    {"detalle_materiales", "Detalle de materiales", "Distancia con relieve en suelos y paredes (texturas con desplazamiento). Más bajo: más FPS.",
+     {"MaterialLodSettings.DisplacementDist", nullptr},
+     {"30.0", "20.0", "20.0", "14.0", "10.0"}, {"30", "20", "20", "14", "10"}},
+    {"teselado", "Teselado de materiales", "Distancia con teselado de superficies. Más bajo: menos geometría generada, más FPS en la GPU.",
+     {"MaterialLodSettings.TessellationDist", nullptr},
+     {"15.0", "10.0", "10.0", "7.0", "5.0"}, {"15", "10", "10", "7", "5"}},
+    // RayTracingSettings +0x1c SkinningBaseDistance float 56: distance up to which skinned characters are re-skinned into
+    // the BVH every frame (Late Skinning pass, 2.1 ms in [pass-cost]). Only characters; the BVH minimums
+    // (ModelRadiusScale 300 / HibernateRadiusScale 500) are untouched.
+    {"rt_personajes", "RT de personajes", "Hasta dónde los personajes animados entran en el ray tracing. Más bajo: menos coste de animación, más FPS.",
+     {"RayTracingSettings.SkinningBaseDistance", nullptr},
+     {"72.0", "56.0", "56.0", "44.0", "36.0"}, {"72", "56", "56", "44", "36"}},
+    // Render.VFXLightingSamples int32 6: lighting samples of the particle effects (never 0).
+    {"luz_efectos", "Iluminación de efectos", "Muestras de luz de las partículas (humo, chispas). Más bajo: más FPS en peleas.",
+     {"Render.VFXLightingSamples", nullptr},
+     {"8", "6", "6", "4", "3"}, {"8", "6", "6", "4", "3"}},
 };
 
 const GraphicsMode kGraphicsModes[] = {
     {"ultra", "Ultra", 0, "2160"},
     {"ps5-calidad", "PS5 Calidad", 1, "2160"},
     {"ps5-rendimiento", "PS5 Rendimiento", 2, "1440"},
-    // "Optimizado" (1080) and "PC bajos recursos" (720) removed: the user's logs showed no gain over PS5 Rendimiento
-    // (the port is limited by the emulator, not by the 3D resolution). Old settings.ini values map to PS5 Rendimiento.
+    // Optimizado / Bajo (recreated): level Bajo / Minimo of every row (values below PS5 Rendimiento only where safe:
+    // RT reach never below 300/500, LOD/shadows/fog/materials lower) + 1080p / 720p.
+    {"optimizado", "Optimizado", 3, "1080"},
+    {"bajo", "Bajo", 4, "720"},
 };
 const int kGraphicsModeCount = static_cast<int>(sizeof(kGraphicsModes) / sizeof(kGraphicsModes[0]));
 
@@ -307,7 +331,7 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	// launcher's); 80 AdvancedRayTracing (PS5 Pro option) = modo PS5 Pro; 12 Audio3DEnabled (the menu's experimental
 	// 3D audio) always off: a new game puts the profile defaults back (on), the guard puts it back to 0 every 200 ms.
 	{
-		const bool perf = s.graphics_mode == "ps5-rendimiento" || s.graphics_mode == "optimizado" || s.graphics_mode == "bajos-recursos";
+		const bool perf = s.graphics_mode == "ps5-rendimiento" || s.graphics_mode == "optimizado" || s.graphics_mode == "bajo";
 		env("KYTY_WOLV_PLAYER", std::string("51=0;61=") + (perf ? "2" : "1") + ";79=0;80=" + (s.raytracing ? "1" : "0") + ";81=0;85=0");
 	}
 	arg("--game");
@@ -598,9 +622,9 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("sincronizacion", &s->present_mode);
 	boolean("ocultar_cursor", &s->hide_cursor);
 	str("modo_grafico", &s->graphics_mode);
-	if (s->graphics_mode == "optimizado" || s->graphics_mode == "bajos-recursos") s->graphics_mode = "ps5-rendimiento";
+	if (s->graphics_mode == "bajos-recursos") s->graphics_mode = "bajo"; // old name
 	if (s->graphics_mode == "ultra" || s->graphics_mode == "ps5-calidad" || s->graphics_mode == "ps5-rendimiento" ||
-	    s->graphics_mode == "optimizado" || s->graphics_mode == "bajos-recursos")
+	    s->graphics_mode == "optimizado" || s->graphics_mode == "bajo")
 		ApplyGraphicsMode(s, s->graphics_mode); // (the rows below, when saved, win)
 	for (int i = 0; i < kImageRowCount; i++) {
 		std::string lv;
