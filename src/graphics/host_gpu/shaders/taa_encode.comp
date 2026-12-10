@@ -1,32 +1,33 @@
 #version 450
-// taa-upscale (renderPssr.cpp, Wolverine base mode): the game's TAA writes its output in 10:10:10:2 UNORM, encoded (its
-// colour input is linear HDR). The upscaler's own RGBA16F image (linear) is encoded in place with the curve measured
-// from the game's own TAA (TaaEncode calibration: its history against its colour input), then blitted into the
-// game's output. mode: 0 = power (e = (k x)^(1/p)), 1 = Reinhard per channel (e = k x / (1 + k x)),
-// 2 = Reinhard on the max channel (e = k x / (1 + k max(x))). swap: the measured channel order is B, G, R.
+// taa-upscale (renderPssr.cpp, Wolverine base mode): the game's TAA (shader cebf890817d204f6, slot 0x169) writes its
+// output in 10:10:10:2 UNORM. Its end, disassembled (gfx10): the resolved linear colour x (its input's units) is
+//   y = x * 0.21960 * cb[0xc4]          (v_mul vcc_lo=0x3e60ded3 * s14, s14 = s_buffer_load cb 0xc4: exposure, per frame)
+//   e = sqrt(y / (y + 1.001))           (v_madak .. 0x3f8020c5, v_rcp, v_mul, v_sqrt)
+// plus a +-1/256 blue-noise dither, image_store dmask 0x7: R, G, B in order, alpha NOT written (kept).
+// Here the upscaler's linear RGBA16F image is encoded in place with that formula (no dither) and its alpha is set to
+// the game's output's current alpha (copied to `alpha_words` before: A2x10 words, alpha in bits 30..31), so the blit
+// that follows writes RGB and leaves A as it was.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0, rgba16f) uniform image2D img;
+layout(std430, binding = 1) readonly buffer Alpha {
+	uint alpha_words[];
+};
 layout(push_constant) uniform Push {
-	uint  mode;
-	uint  swap;
-	float k;
-	float p;
-	uvec2 size;
+	float k;      // 0.21960 * cb[0xc4]
+	uint  has_alpha;
+	uvec2 size;   // own image
+	uvec2 out_size; // game's output (alpha_words layout)
 } push;
 
 void main() {
 	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 	if (q.x >= int(push.size.x) || q.y >= int(push.size.y)) return;
-	vec3 x = max(imageLoad(img, q).rgb, vec3(0.0)) * push.k;
-	vec3 e;
-	if (push.mode == 1u) {
-		e = x / (1.0 + x);
-	} else if (push.mode == 2u) {
-		e = x / (1.0 + max(x.r, max(x.g, x.b)));
-	} else {
-		e = pow(x, vec3(1.0 / push.p));
+	vec3 y = max(imageLoad(img, q).rgb, vec3(0.0)) * push.k;
+	vec3 e = clamp(sqrt(y / (y + 1.001)), vec3(0.0), vec3(1.0));
+	float a = 1.0;
+	if (push.has_alpha != 0u) {
+		uvec2 o = min(uvec2(q) * push.out_size / push.size, push.out_size - 1u);
+		a = float(alpha_words[o.y * push.out_size.x + o.x] >> 30u) / 3.0;
 	}
-	e = clamp(e, vec3(0.0), vec3(1.0));
-	if (push.swap != 0u) e = e.bgr;
-	imageStore(img, q, vec4(e, 1.0));
+	imageStore(img, q, vec4(e, a));
 }

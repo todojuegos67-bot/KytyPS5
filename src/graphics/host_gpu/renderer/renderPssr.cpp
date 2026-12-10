@@ -91,135 +91,29 @@ vk::Extent2D TargetSize() {
 }
 
 // ---- taa-upscale: the game's TAA output in 10:10:10:2 UNORM (Wolverine base mode, log taa-afa2297) ----
-// The base-mode TAA (FUN_03ec6e00, slot 0x169) writes its output (UAV0, set+0x13990+0x40) and keeps it as next frame's
-// history (SRV1) in k10_10_10_2UNorm, render-target tiling, while its colour input (SRV0 set+0x4668) is linear HDR
-// k11_11_10Float (texel probes: 0.0005..0.4). So the shader encodes the colour into 10 bits; the pass after it (slot
-// 0x16a) decodes it. The shader's code is in the game's data (not in eboot: no AGC header there hashes to it), so the
-// curve is measured instead: while it is unknown the game's TAA runs, and its history (its previous output) is
-// compared texel by texel with its colour input (TaaEncodeSample); power curves, Reinhard and max-channel Reinhard,
-// each with an exposure scale, are fitted (median). Once one fits, the upscaler writes linear RGBA16F into its own
-// image, taa_encode.comp encodes it with that curve and a blit writes the game's output.
+// The base-mode TAA (FUN_03ec6e00, slot 0x169, shader cebf890817d204f6) writes its output (UAV0, set+0x13990+0x40) in
+// k10_10_10_2UNorm and keeps it as next frame's history, while its colour input (user SGPRs s0..s7) is linear HDR
+// k11_11_10Float. Its code (dumped from the game, disassembled as gfx10) ends with:
+//   s14 = s_buffer_load cb(table+0xf0) +0xc4         the constants (0xe0 bytes, below): exposure of this frame
+//   v1  = 0x3e60ded3 (0.21960) * s14
+//   x   = c / (s18 * (1 - c))                          back from its internal space c = s18 x / (1 + s18 x), s18 = cb+0xa8
+//   y   = x * v1;  e = sqrt(y / (y + 0x3f8020c5 = 1.001))
+//   e  += dither (noise texture, +-1/256);  image_store dmask:0x7 (R, G, B; the alpha is never written)
+// and its history is read back with the inverse and the previous exposure (cb+0xc8 / 0.2196). So the encoding is
+// exact and per frame: taa_encode.comp applies it with this frame's cb+0xc4 (read in TryTaaUpscale), and keeps the
+// output's alpha (copied before), so the blit into the game's output leaves A as the game would.
 namespace TaaEncode {
-std::atomic<int> g_state {0}; // 0 measuring, 1 measured, 2 not measurable (the game's TAA stays)
-struct Curve {
-	uint32_t mode = 0, swap = 0; // mode 0 power, 1 Reinhard, 2 max-channel Reinhard; swap: B, G, R
-	float    k = 1.0f, p = 1.0f;
-	float    err = 0.0f;
-	uint32_t samples = 0;
-} g_curve;
-bool Ready() {
+std::atomic<float>    g_k {0.0f};      // 0.21960 * cb[0xc4] of the dispatch being replaced
+constexpr float       kExposureScale = 0.21960f; // 0x3e60ded3
+bool Enabled() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_WOLV_TAA_ENCODE");
-		return v != nullptr && std::atoi(v) != 0;
+		return v == nullptr || std::atoi(v) != 0; // on by default; KYTY_WOLV_TAA_ENCODE=0 leaves the game's TAA
 	}();
-	return on && g_state.load(std::memory_order_acquire) == 1;
+	return on;
 }
-bool Enabled() {
-	const char* v = std::getenv("KYTY_WOLV_TAA_ENCODE");
-	return v != nullptr && std::atoi(v) != 0;
-}
-
-constexpr uint32_t kGrid = 16; // 256 points
-struct SampleState {
-	VkBuffer                              buffer  = VK_NULL_HANDLE;
-	VmaAllocation                         memory  = VK_NULL_HANDLE;
-	void*                                 mapped  = nullptr;
-	vk::Format                            formats[2] {};
-	bool                                  pending = false;
-	std::chrono::steady_clock::time_point last {};
-	uint32_t                              tries = 0;
-} g_sample;
-
-float Uf(uint32_t x, int mb) {
-	const uint32_t e = x >> mb, m = x & ((1u << mb) - 1);
-	return e == 0 ? std::ldexp(static_cast<float>(m), -14 - mb)
-	       : e == 31 ? 65504.0f
-	                 : std::ldexp(1.0f + m / static_cast<float>(1u << mb), static_cast<int>(e) - 15);
-}
-bool Decode(vk::Format f, uint32_t v, float out[3]) {
-	switch (f) {
-		case vk::Format::eB10G11R11UfloatPack32:
-			out[0] = Uf(v & 0x7ff, 6), out[1] = Uf((v >> 11) & 0x7ff, 6), out[2] = Uf(v >> 22, 5);
-			return true;
-		case vk::Format::eA2B10G10R10UnormPack32:
-			out[0] = (v & 1023) / 1023.0f, out[1] = ((v >> 10) & 1023) / 1023.0f, out[2] = ((v >> 20) & 1023) / 1023.0f;
-			return true;
-		case vk::Format::eA2R10G10B10UnormPack32:
-			out[2] = (v & 1023) / 1023.0f, out[1] = ((v >> 10) & 1023) / 1023.0f, out[0] = ((v >> 20) & 1023) / 1023.0f;
-			return true;
-		default: return false;
-	}
-}
-bool Is4ByteKnown(vk::Format f) {
-	float t[3];
-	return Decode(f, 0, t);
-}
-
-float Median(std::vector<float>& v) {
-	std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
-	return v[v.size() / 2];
-}
-
-// The texels of the last sample: x linear colour, e the game's encoded output. Sets g_state 1 when a curve fits.
-void Fit() {
-	const auto* words = static_cast<const uint32_t*>(g_sample.mapped);
-	const uint32_t n  = kGrid * kGrid;
-	std::vector<std::array<float, 3>> xs, es;
-	for (uint32_t i = 0; i < n; ++i) {
-		std::array<float, 3> x {}, e {};
-		if (!Decode(g_sample.formats[0], words[i], x.data()) || !Decode(g_sample.formats[1], words[n + i], e.data())) return;
-		xs.push_back(x);
-		es.push_back(e);
-	}
-	struct Cand {
-		uint32_t mode;
-		float    p;
-	};
-	const Cand cands[] = {{0, 1.0f}, {0, 1.5f}, {0, 2.0f}, {0, 2.2f}, {0, 2.4f}, {0, 3.0f}, {0, 4.0f}, {1, 0.0f}, {2, 0.0f}};
-	Curve best {};
-	best.err = 1e9f;
-	for (uint32_t swap = 0; swap < 2; ++swap) {
-		for (const auto& c: cands) {
-			std::vector<float> r;
-			for (size_t i = 0; i < xs.size(); ++i) {
-				const float* x = xs[i].data();
-				float        e[3] = {es[i][swap ? 2 : 0], es[i][1], es[i][swap ? 0 : 2]};
-				const float  emax = std::max(e[0], std::max(e[1], e[2]));
-				for (int ch = 0; ch < 3; ++ch) {
-					if (x[ch] < 1e-4f || e[ch] < 0.004f || e[ch] > 0.996f) continue;
-					float inv = 0.0f;
-					if (c.mode == 0) inv = std::pow(e[ch], c.p);
-					else if (c.mode == 1) inv = e[ch] / (1.0f - e[ch]);
-					else inv = e[ch] / std::max(1.0f - emax, 1e-3f);
-					r.push_back(inv / x[ch]);
-				}
-			}
-			if (r.size() < 60) continue;
-			const float k = Median(r);
-			if (!(k > 0.0f) || !std::isfinite(k)) continue;
-			std::vector<float> d;
-			d.reserve(r.size());
-			for (const float v: r) d.push_back(std::fabs(v / k - 1.0f));
-			const float err = Median(d);
-			if (err < best.err) {
-				best = {c.mode, swap, k, c.p, err, static_cast<uint32_t>(r.size())};
-			}
-		}
-	}
-	static const char* names[] = {"potencia", "Reinhard", "Reinhard (canal maximo)"};
-	if (best.err < 0.12f) {
-		g_curve = best;
-		g_state.store(1, std::memory_order_release);
-		std::fprintf(stderr, "[taa-upscale] codificacion de la salida 10:10:10:2 medida (muestra %u): %s p %.2f, escala %.4g, orden %s, "
-		             "error mediano %.1f%% en %u canales -> el reescalador escribe la salida del juego\n",
-		             g_sample.tries, names[best.mode], static_cast<double>(best.p), static_cast<double>(best.k),
-		             best.swap ? "BGR" : "RGB", static_cast<double>(best.err) * 100.0, best.samples);
-	} else {
-		std::fprintf(stderr, "[taa-upscale] codificacion 10:10:10:2 (muestra %u): ninguna curva encaja (mejor %s p %.2f escala %.4g, "
-		             "error %.1f%%, %u canales); se repite\n",
-		             g_sample.tries, best.err < 1e8f ? names[best.mode] : "-", static_cast<double>(best.p),
-		             static_cast<double>(best.k), static_cast<double>(best.err) * 100.0, best.samples);
-	}
+bool Ready() {
+	return Enabled();
 }
 
 struct EncodePipeline {
@@ -229,21 +123,38 @@ struct EncodePipeline {
 	bool                    failed     = false;
 } g_pipe;
 struct EncodePush {
-	uint32_t mode, swap;
-	float    k, p;
+	float    k;
+	uint32_t has_alpha;
 	uint32_t size[2];
+	uint32_t out_size[2];
 };
+// The game's output's words (its alpha), copied before the encode. Grown when needed; a replaced buffer is kept
+// (frames in flight may still read it; only on a resolution change).
+struct AlphaBuffer {
+	VkBuffer                                         buffer = VK_NULL_HANDLE;
+	VmaAllocation                                    memory = VK_NULL_HANDLE;
+	VkDeviceSize                                     size   = 0;
+	std::vector<std::pair<VkBuffer, VmaAllocation>> retired;
+} g_alpha;
 
-// taa_encode.comp over a whole own image (RGBA16F), in place; layout General after it.
-bool Encode(GraphicContext& graphics, vk::CommandBuffer command, Upscaler::OwnImage& image) {
+bool AlphaWords(vk::Format f) {
+	return f == vk::Format::eA2B10G10R10UnormPack32 || f == vk::Format::eA2R10G10B10UnormPack32;
+}
+
+// taa_encode.comp over a whole own image (RGBA16F), in place; layout General after it. `output` (layout General,
+// `output_format`, `range`, `extent`) is the game's output: its alpha goes into the own image's alpha.
+bool Encode(GraphicContext& graphics, vk::CommandBuffer command, Upscaler::OwnImage& image, vk::Image output,
+            vk::Format output_format, const VkImageSubresourceRange& range, vk::Extent2D extent) {
 	if (g_pipe.failed) return false;
 	const auto device = graphics.device;
 	if (g_pipe.pipeline == nullptr) {
-		const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute};
-		vk::DescriptorSetLayoutCreateInfo    set_info {};
+		const vk::DescriptorSetLayoutBinding bindings[2] = {
+		    {0, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
+		    {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute}};
+		vk::DescriptorSetLayoutCreateInfo set_info {};
 		set_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
-		set_info.bindingCount = 1;
-		set_info.pBindings    = &binding;
+		set_info.bindingCount = 2;
+		set_info.pBindings    = bindings;
 		const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0, sizeof(EncodePush)};
 		vk::PipelineLayoutCreateInfo layout_info {};
 		layout_info.setLayoutCount         = 1;
@@ -272,16 +183,69 @@ bool Encode(GraphicContext& graphics, vk::CommandBuffer command, Upscaler::OwnIm
 			return false;
 		}
 	}
+	// The output's alpha: its words copied to a buffer (A2x10 formats: alpha in bits 30..31).
+	const bool         alpha_ok = AlphaWords(output_format) && extent.width != 0 && extent.height != 0;
+	const VkDeviceSize need     = VkDeviceSize {extent.width} * extent.height * 4u;
+	if (alpha_ok && need > g_alpha.size) {
+		if (g_alpha.buffer != VK_NULL_HANDLE) g_alpha.retired.emplace_back(g_alpha.buffer, g_alpha.memory);
+		g_alpha.buffer = VK_NULL_HANDLE;
+		g_alpha.size   = 0;
+		VkBufferCreateInfo create {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		create.size  = need;
+		create.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		VmaAllocationCreateInfo alloc {};
+		alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+		if (vmaCreateBuffer(graphics.allocator, &create, &alloc, &g_alpha.buffer, &g_alpha.memory, nullptr) == VK_SUCCESS) {
+			g_alpha.size = need;
+		} else {
+			g_alpha.buffer = VK_NULL_HANDLE;
+		}
+	}
+	const bool has_alpha = alpha_ok && g_alpha.buffer != VK_NULL_HANDLE;
+	static bool said = false;
+	if (!said) {
+		said = true;
+		std::fprintf(stderr, "[taa-upscale] codificacion exacta del TAA (sqrt(y/(y+1.001)), y = x*0.2196*cb[0xc4] por fotograma), "
+		             "salida %s %ux%u, alfa %s\n", vk::to_string(output_format).c_str(), extent.width, extent.height,
+		             has_alpha ? "conservado" : "no se puede conservar (formato): 1");
+	}
+	if (has_alpha) {
+		Upscaler::FullBarrier(command);
+		vk::BufferImageCopy copy {};
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, range.baseMipLevel, range.baseArrayLayer, 1};
+		copy.imageExtent      = vk::Extent3D {extent.width, extent.height, 1};
+		command.copyImageToBuffer(output, vk::ImageLayout::eGeneral, vk::Buffer(g_alpha.buffer), 1, &copy);
+		Upscaler::FullBarrier(command);
+	}
 	Upscaler::TransitionOwnImage(command, image, vk::ImageLayout::eGeneral);
-	const vk::DescriptorImageInfo info {nullptr, image.view, vk::ImageLayout::eGeneral};
-	vk::WriteDescriptorSet        write {};
-	write.dstBinding      = 0;
-	write.descriptorCount = 1;
-	write.descriptorType  = vk::DescriptorType::eStorageImage;
-	write.pImageInfo      = &info;
-	const EncodePush push {g_curve.mode, g_curve.swap, g_curve.k, g_curve.p, {image.extent.width, image.extent.height}};
+	const vk::DescriptorImageInfo  info {nullptr, image.view, vk::ImageLayout::eGeneral};
+	// Without alpha the buffer binding still needs a buffer: any (the shader does not read it); none -> no encode.
+	if (!has_alpha && g_alpha.buffer == VK_NULL_HANDLE) {
+		VkBufferCreateInfo create {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		create.size  = 256;
+		create.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		VmaAllocationCreateInfo alloc {};
+		alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+		if (vmaCreateBuffer(graphics.allocator, &create, &alloc, &g_alpha.buffer, &g_alpha.memory, nullptr) != VK_SUCCESS) {
+			g_alpha.buffer = VK_NULL_HANDLE;
+			return false;
+		}
+		g_alpha.size = 256;
+	}
+	const vk::DescriptorBufferInfo buf {vk::Buffer(g_alpha.buffer), 0, VK_WHOLE_SIZE};
+	vk::WriteDescriptorSet         writes[2] {};
+	writes[0].dstBinding      = 0;
+	writes[0].descriptorCount = 1;
+	writes[0].descriptorType  = vk::DescriptorType::eStorageImage;
+	writes[0].pImageInfo      = &info;
+	writes[1].dstBinding      = 1;
+	writes[1].descriptorCount = 1;
+	writes[1].descriptorType  = vk::DescriptorType::eStorageBuffer;
+	writes[1].pBufferInfo     = &buf;
+	const EncodePush push {g_k.load(std::memory_order_relaxed), has_alpha ? 1u : 0u, {image.extent.width, image.extent.height},
+	                       {extent.width, extent.height}};
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, g_pipe.pipeline);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, g_pipe.layout, 0, 1, &write);
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, g_pipe.layout, 0, 2, writes);
 	command.pushConstants(g_pipe.layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
 	command.dispatch((image.extent.width + 7) / 8, (image.extent.height + 7) / 8, 1);
 	Upscaler::FullBarrier(command);
@@ -521,7 +485,7 @@ bool ResolveTargetImage(GraphicContext& graphics, vk::CommandBuffer command, vk:
 	static bool       ok      = true;
 	// taa-upscale's 10:10:10:2 output without a graphics-mode target: its own linear image, encoded, then blitted.
 	if (own == &TaaEncode::g_output) {
-		if (!BlitDstOk(graphics, output_format) || !TaaEncode::Encode(graphics, command, *own)) return false;
+		if (!BlitDstOk(graphics, output_format) || !TaaEncode::Encode(graphics, command, *own, output, output_format, range, extent)) return false;
 		BlitOwn(command, *own, output, vk::ImageLayout::eGeneral, range, extent);
 		Upscaler::TransitionOwnImage(command, *own, vk::ImageLayout::eGeneral);
 		return true;
@@ -539,13 +503,13 @@ bool ResolveTargetImage(GraphicContext& graphics, vk::CommandBuffer command, vk:
 		             ok ? "ok (blit lineal)" : "fallo (formato sin BLIT_DST o entero): el reescalador sale a la salida del juego");
 	}
 	if (!ok) return false;
-	if (encode && !reduce && !TaaEncode::Encode(graphics, command, g_target.upscaled)) return false;
+	if (encode && !reduce && !TaaEncode::Encode(graphics, command, g_target.upscaled, output, output_format, range, extent)) return false;
 	if (reduce) {
 		Upscaler::TransitionOwnImage(command, g_target.reduced, vk::ImageLayout::eTransferDstOptimal);
 		BlitOwn(command, g_target.upscaled, g_target.reduced.image, vk::ImageLayout::eTransferDstOptimal,
 		        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, g_target.reduced.extent);
 		from = &g_target.reduced;
-		if (encode && !TaaEncode::Encode(graphics, command, g_target.reduced)) return false;
+		if (encode && !TaaEncode::Encode(graphics, command, g_target.reduced, output, output_format, range, extent)) return false;
 	}
 	BlitOwn(command, *from, output, vk::ImageLayout::eGeneral, range, extent);
 	Upscaler::TransitionOwnImage(command, g_target.upscaled, vk::ImageLayout::eGeneral);
@@ -569,7 +533,7 @@ bool TaaOutputOk(const ShaderTextureResource& d) {
 	const auto f = d.Format();
 	const auto t = d.TileMode();
 	if (f == Prospero::BufferFormat::k11_11_10Float && t == Prospero::TileMode::kStandard256B) return true;
-	// taa-upscale's 10:10:10:2 output (render-target tiling), once its encoding is measured: through an own image.
+	// taa-upscale's 10:10:10:2 output (render-target tiling): through an own image, encoded exactly (TaaEncode).
 	if (f == Prospero::BufferFormat::k10_10_10_2UNorm && TaaEncode::Ready() &&
 	    (t == Prospero::TileMode::kRenderTarget || t == Prospero::TileMode::kStandard256B ||
 	     t == Prospero::TileMode::kStandard4KB || t == Prospero::TileMode::kStandard64KB))
@@ -1318,113 +1282,6 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	ResetBindings();
 }
 
-void RenderExecutor::TaaEncodeSample(CommandBuffer& buffer, const uint32_t* color_words, const uint32_t* history_words,
-                                     uint32_t width, uint32_t height) {
-	using namespace TaaEncode;
-	if (g_state.load(std::memory_order_acquire) != 0 || buffer.IsInvalid()) return;
-	const auto now = std::chrono::steady_clock::now();
-	// One sample a second: the previous one's copies are long finished when it is read.
-	if (g_sample.tries != 0 && now - g_sample.last < std::chrono::seconds(1)) return;
-	g_sample.last = now;
-	m_context.GetCommandScheduler().PopPendingOperations();
-	Common::LockGuard lock(m_context.GetMutex());
-	auto& graphics = m_context.GetGraphics();
-	if (g_sample.pending && g_sample.mapped != nullptr) {
-		g_sample.pending = false;
-		vmaInvalidateAllocation(graphics.allocator, g_sample.memory, 0, VK_WHOLE_SIZE);
-		Fit();
-		if (g_state.load(std::memory_order_acquire) != 0) return;
-	}
-	if (++g_sample.tries > 30) {
-		g_state.store(2, std::memory_order_release);
-		std::fprintf(stderr, "[taa-upscale] codificacion 10:10:10:2: sin curva tras 30 muestras -> TAA del juego\n");
-		return;
-	}
-	constexpr uint32_t n = kGrid * kGrid;
-	if (g_sample.buffer == VK_NULL_HANDLE) {
-		VkBufferCreateInfo create {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-		create.size  = 2 * n * sizeof(uint32_t);
-		create.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-		VmaAllocationCreateInfo alloc {};
-		alloc.usage = VMA_MEMORY_USAGE_AUTO;
-		alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-		VmaAllocationInfo info {};
-		if (vmaCreateBuffer(graphics.allocator, &create, &alloc, &g_sample.buffer, &g_sample.memory, &info) != VK_SUCCESS) {
-			g_sample.buffer = VK_NULL_HANDLE;
-			g_state.store(2, std::memory_order_release);
-			return;
-		}
-		g_sample.mapped = info.pMappedData;
-	}
-	const auto resolve = [&](const uint32_t* words) {
-		ShaderRecompiler::IR::ImageResource resource {};
-		resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
-		resource.numeric_class  = Prospero::TextureNumericClass::Float;
-		resource.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
-		resource.read           = true;
-		ShaderRecompiler::IR::DescriptorValue value {};
-		std::copy_n(words, 8, value.dwords.begin());
-		value.dword_count = 8;
-		{
-			ShaderTextureResource d {};
-			std::copy_n(words, 8, d.fields);
-			resource.numeric_class = Prospero::SampledTextureNumericClass(d.Format());
-		}
-		auto binding = ResolveTexture(resource, value);
-		binding.desc.view_info.level_count = 1;
-		binding.desc.view_info.min_lod     = 0;
-		BindImage(binding.image_id, false);
-		return binding;
-	};
-	auto  color   = resolve(color_words);
-	auto  history = resolve(history_words);
-	auto& cache   = m_context.GetTextureCache();
-	auto& ci      = cache.GetImage(color.image_id);
-	auto& hi      = cache.GetImage(history.image_id);
-	g_sample.formats[0] = ci.backing.format;
-	g_sample.formats[1] = hi.backing.format;
-	if (!Is4ByteKnown(ci.backing.format) || !Is4ByteKnown(hi.backing.format) || ci.info.IsDepth() || hi.info.IsDepth()) {
-		g_state.store(2, std::memory_order_release);
-		std::fprintf(stderr, "[taa-upscale] codificacion 10:10:10:2: formatos %s / %s sin lectura -> TAA del juego\n",
-		             vk::to_string(ci.backing.format).c_str(), vk::to_string(hi.backing.format).c_str());
-		ResetBindings();
-		return;
-	}
-	buffer.EndRendering();
-	const auto command = buffer.Handle();
-	ci.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eTransferRead, std::nullopt, command);
-	hi.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eTransferRead, std::nullopt, command);
-	const uint32_t cw = std::min(width, ci.backing.extent.width), ch = std::min(height, ci.backing.extent.height);
-	const uint32_t hw = hi.backing.extent.width, hh = hi.backing.extent.height;
-	std::vector<vk::BufferImageCopy> cc, hc;
-	for (uint32_t j = 0; j < kGrid; ++j) {
-		for (uint32_t i = 0; i < kGrid; ++i) {
-			// The middle 80 % of the screen (no edge effects), the same point in both images.
-			const float u = 0.1f + 0.8f * (static_cast<float>(i) + 0.5f) / kGrid;
-			const float v = 0.1f + 0.8f * (static_cast<float>(j) + 0.5f) / kGrid;
-			vk::BufferImageCopy copy {};
-			copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
-			copy.imageExtent      = vk::Extent3D {1, 1, 1};
-			copy.bufferOffset     = (j * kGrid + i) * sizeof(uint32_t);
-			copy.imageOffset      = vk::Offset3D {static_cast<int32_t>(u * cw), static_cast<int32_t>(v * ch), 0};
-			cc.push_back(copy);
-			copy.bufferOffset = (n + j * kGrid + i) * sizeof(uint32_t);
-			copy.imageOffset  = vk::Offset3D {static_cast<int32_t>(u * hw), static_cast<int32_t>(v * hh), 0};
-			hc.push_back(copy);
-		}
-	}
-	command.copyImageToBuffer(ci.backing.image, vk::ImageLayout::eGeneral, vk::Buffer(g_sample.buffer),
-	                          static_cast<uint32_t>(cc.size()), cc.data());
-	command.copyImageToBuffer(hi.backing.image, vk::ImageLayout::eGeneral, vk::Buffer(g_sample.buffer),
-	                          static_cast<uint32_t>(hc.size()), hc.data());
-	Upscaler::FullBarrier(command);
-	NoteUnhookedCommands(command);
-	g_sample.pending = true;
-	if (g_sample.tries == 1)
-		std::fprintf(stderr, "[taa-upscale] midiendo la codificacion de la salida 10:10:10:2: color %s %ux%u, historial %s %ux%u\n",
-		             vk::to_string(ci.backing.format).c_str(), cw, ch, vk::to_string(hi.backing.format).c_str(), hw, hh);
-	ResetBindings();
-}
 
 bool RenderExecutor::TryTaaUpscale(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs_regs,
                                    const ShaderComputeInputInfo& input_info) {
@@ -1524,14 +1381,6 @@ bool RenderExecutor::TryTaaUpscale(CommandBuffer& buffer, const HW::ComputeShade
 	// binds the null texture: zero motion (ProcessPssr makes the image of zeros).
 	const ShaderRecompiler::IR::DescriptorValue* color = color_in->v, *depth = depth_in->v,
 	                                            *motion = motion_in != nullptr ? motion_in->v : nullptr;
-	// The history (SRV1): the game's previous output, output-sized, in the output's format.
-	const In* history_in = nullptr;
-	for (const auto& r: reads) {
-		if (r.w == out_w && r.h == out_d.Height5() + 1u && r.d.Format() == out_d.Format() && r.d.Base40() != out_d.Base40()) {
-			history_in = &r;
-			break;
-		}
-	}
 	// 3D size: the level set's [set+0x479c] only when that set is this dispatch's (its colour is our SRV0).
 	int16_t wh[2] {};
 	{
@@ -1551,7 +1400,7 @@ bool RenderExecutor::TryTaaUpscale(CommandBuffer& buffer, const HW::ComputeShade
 	std::copy_n(color->dwords.data(), 8, in_d.fields);
 	std::copy_n(output->dwords.data(), 8, out_d.fields);
 	if (!Pssr::IsColorFormat(in_d.Format())) return fail("formato de color no soportado");
-	// 10:10:10:2 output (base mode): encoded by the game; measured first (TaaEncode), then written through an own image.
+	// 10:10:10:2 output (base mode): encoded by the game (exact formula, TaaEncode), written through an own image.
 	if (out_d.Format() == Prospero::BufferFormat::k10_10_10_2UNorm) {
 		if (!TaaEncode::Enabled()) return fail("salida 10:10:10:2 codificada (KYTY_WOLV_TAA_ENCODE=0)");
 		const auto up = Config::GetPssrUpscaler();
@@ -1560,16 +1409,20 @@ bool RenderExecutor::TryTaaUpscale(CommandBuffer& buffer, const HW::ComputeShade
 		                 (up == Config::PssrUpscaler::FSR4 && Fsr4::Ready()) ||
 		                 (up == Config::PssrUpscaler::FSR && !Upscaler::Enabled());
 		if (!can) return fail("salida 10:10:10:2: el reescalador elegido no esta listo");
-		const int st = TaaEncode::g_state.load(std::memory_order_acquire);
-		if (st == 2) return fail("salida 10:10:10:2: su codificacion no se pudo medir");
-		if (st == 0) {
-			if (history_in == nullptr) return fail_dump("salida 10:10:10:2: sin historial para medir la codificacion");
-			int16_t rwh[2] {};
-			std::memcpy(rwh, wh, sizeof(rwh));
-			TaaEncodeSample(buffer, color->dwords.data(), history_in->v->dwords.data(),
-			                rwh[0] > 0 ? static_cast<uint32_t>(rwh[0]) : color_in->w, rwh[1] > 0 ? static_cast<uint32_t>(rwh[1]) : color_in->h);
-			return fail("salida 10:10:10:2: midiendo la codificacion del TAA del juego");
+		// This frame's exposure: the constants (0xe0 bytes, table+0xf0) +0xc4 (the shader's s14, see TaaEncode).
+		float exposure = 0.0f;
+		for (const auto& b: resources.buffers) {
+			if (b.dword_count < 4) continue;
+			const auto d = DecodeNativeDescriptor<ShaderBufferResource>(b);
+			if (d.GetSize() == 0xe0 && Taa::At(d.Base48() + 0xc4, &exposure)) break;
 		}
+		if (!(exposure > 0.0f) || !std::isfinite(exposure)) return fail("salida 10:10:10:2: sin exposicion (constantes +0xc4)");
+		TaaEncode::g_k.store(exposure * TaaEncode::kExposureScale, std::memory_order_relaxed);
+		static uint32_t exposure_logs = 0;
+		if (exposure_logs < 8 || (exposure_logs % 600) == 0)
+			Taa::Log("codificacion 10:10:10:2: exposicion cb+0xc4 = %.4g (k %.4g)\n", static_cast<double>(exposure),
+			         static_cast<double>(exposure * TaaEncode::kExposureScale));
+		exposure_logs++;
 	}
 	if (!TaaOutputOk(out_d) || out_d.BaseLevel() != 0 || out_d.LastLevel() != 0 || out_d.MaxMip() != 0 ||
 	    out_d.BaseArray5() != 0 || out_d.Depth() != 0)
