@@ -3846,7 +3846,7 @@ void Draw(float width, float height) {
 					{ // (modo-ps5) the PS5's two modes: every setting at once (Ps5ModeOf: Personalizado once any differs)
 						Ps5TrackEdits(&s, g_start_mode ? "lanzador" : "menu F2");
 						std::string ps5 = Ps5ModeOf(s);
-						if (ChoiceRow("Modo gráfico", true, kPs5Modes, kPs5ModeCount, ps5, "Al elegirlo pone la resolución: Extremo y PS5 Calidad 4K, Ultra y Rendimiento 1440p, Optimizado y bajos recursos 1080p. Luego puedes cambiarla.")) {
+						if (ChoiceRow("Modo gráfico", true, kPs5Modes, kPs5ModeCount, ps5, "Al elegirlo pone la resolución: 4K Extremo y PS5 Calidad; 1440p Ultra, Rendimiento, Optimizado y Souls equilibrado; 1080p el resto. Puedes bajarla.")) {
 							std::printf("[modo-ps5] %s: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", g_start_mode ? "lanzador" : "menu F2", ps5.c_str(),
 							            Ps5ModeOf(s).c_str(), s.detail.c_str(), s.reflections.c_str());
 							ApplyPs5Mode(&s, ps5, g_start_mode ? "lanzador" : "menu F2"); // (las filas de abajo se pintan despues: ya con los valores nuevos)
@@ -5087,7 +5087,7 @@ void LauncherQuality(Settings& s) {
 		}
 		const bool  souls_in = s.souls_mode == "ligero" || s.souls_mode == "equilibrado" || s.souls_mode == "sin-tirones";
 		std::string ps5      = souls_in ? "souls:" + s.souls_mode : Ps5ModeOf(s);
-		if (LChoice("Modo gráfico", modes.data(), static_cast<int>(modes.size()), ps5, "Al elegirlo pone la resolución: Extremo y PS5 Calidad 4K, Ultra y Rendimiento 1440p, Optimizado y bajos recursos 1080p. Luego puedes cambiarla.")) {
+		if (LChoice("Modo gráfico", modes.data(), static_cast<int>(modes.size()), ps5, "Al elegirlo pone la resolución: 4K Extremo y PS5 Calidad; 1440p Ultra, Rendimiento, Optimizado y Souls equilibrado; 1080p el resto. Puedes bajarla.")) {
 			std::printf("[modo-ps5] lanzador: fila Modo grafico -> %s (antes %s / souls %s, detalle %s, reflejos %s)\n", ps5.c_str(),
 			            Ps5ModeOf(s).c_str(), s.souls_mode.c_str(), s.detail.c_str(), s.reflections.c_str());
 			if (ps5.rfind("souls:", 0) == 0) {
@@ -5095,6 +5095,7 @@ void LauncherQuality(Settings& s) {
 				ApplyPreset(&s, id);
 				s.souls_mode = id;
 				s.ps5_mode   = "personalizado";
+				ApplyModeResolution(&s, ps5); // (12-10 f) 1920x1080 por defecto (o la mayor 16:9 por debajo, con aviso)
 			} else {
 				if (s.souls_mode != "ninguno") { // (como al quitar la casilla: vuelta a Maximo y FPS / FG libres)
 					ApplyPreset(&s, "ninguno");

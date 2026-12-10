@@ -432,9 +432,10 @@ void TestLaunch() {
 			CHECK(Port::Ps5ModeOf(x) == m.id);
 			// (12-10 e) resolucion por defecto al elegir el modo en el lanzador; ApplyPs5Mode no toca la salida
 			CHECK(x.resolution == scr);
-			CHECK(Port::Ps5DefaultResolution(m.id) == (m.h == 2160 ? "3840x2160" : m.h == 1440 ? "2560x1440" : "1920x1080"));
+			CHECK(Port::Ps5DefaultResolution(m.id) == (m.h == 2160 ? "3840x2160" : m.h == 1440 || std::string(m.id) == "optimizado" ? "2560x1440" : "1920x1080"));
 			// (12-10 c) Optimizado / PC bajos recursos: sin resolucion propia (3D 0, salida = la pantalla del jugador), sin cifra en el nombre
-			const int want = m.h != 0 ? m.h : (std::string(scr) == "3840x2160" ? 2160 : 1440);
+			// (12-10 f) tope: Optimizado 1440, PC bajos recursos 1080 (pantalla 4K / DSR no los sube)
+			const int want = m.h != 0 ? m.h : std::string(m.id) == "bajos-recursos" ? 1080 : 1440;
 			CHECK(Port::Ps5RenderHeight(m.id, 2160) == (m.h != 0 ? m.h : 2160));
 			if (m.h == 0) CHECK(Port::Ps5BaseResolution(m.id).empty() && Port::Ps5ModeLabel(m.id).find("0p") == std::string::npos);
 			p = Port::BuildLaunch(x, "PPSA01341", pc);
@@ -445,6 +446,52 @@ void TestLaunch() {
 			EnvOf(p, "KYTY_RENDER_HEIGHT", &has);
 			if (has) CHECK(std::atoi(EnvOf(p, "KYTY_RENDER_HEIGHT").c_str()) <= want);
 		}
+	}
+	// (12-10 f/g, el usuario) Tabla de salida por modo: 4K solo Extremo / PS5 Calidad; 1440 Ultra, Rendimiento, Optimizado y
+	// Souls equilibrado; 1080 PC bajos recursos, Souls ligero y Optimizado 16 GB / 8 GB. Con una 3D fija vieja (2160 de
+	// Extremo), pantalla 4K / DSR y resolucion guardada 3840x2160: nada los sube. Una mas baja elegida se respeta.
+	{
+		struct S { const char* id; int h; };
+		for (const S m: {S {"ligero", 1080}, S {"sin-tirones", 1080}, S {"equilibrado", 1440}}) {
+			CHECK(Port::Ps5DefaultResolution(std::string("souls:") + m.id) == (m.h == 1080 ? "1920x1080" : "2560x1440"));
+			for (const char* up: {"dlss-calidad", "fsr4-calidad", "nativo"}) {
+				Port::Settings x = s;
+				x.render3d = 2160, x.ps5_mode = "extremo";
+				Port::ApplyPreset(&x, m.id);
+				x.souls_mode = m.id, x.ps5_mode = "personalizado", x.res = up;
+				CHECK(x.render3d == 0 && x.fullscreen && x.resolution == (m.h == 1080 ? "1920x1080" : "2560x1440"));
+				Port::PcInfo big = pc;
+				big.nvidia = true, big.screen_h = 2160;
+				for (int stale: {0, 2160}) {
+					x.render3d = stale;
+					Port::Settings y = x;
+					y.resolution = "3840x2160"; // guardada arriba: el tope la baja
+					Port::CapModeResolution(&y);
+					CHECK(y.resolution == x.resolution);
+					for (const Port::Settings* z: {&x, &y}) {
+						p = Port::BuildLaunch(*z, "PPSA01341", big);
+						CHECK(EnvOf(p, "KYTY_OUTPUT_HEIGHT") == std::to_string(m.h));
+						CHECK(EnvOf(p, "KYTY_DISPLAY_HEIGHT") == std::to_string(m.h));
+						CHECK(EnvOf(p, "KYTY_SCREEN_HEIGHT") == std::to_string(m.h));
+						EnvOf(p, "KYTY_RENDER_HEIGHT", &has);
+						if (has) CHECK(std::atoi(EnvOf(p, "KYTY_RENDER_HEIGHT").c_str()) <= m.h);
+					}
+				}
+				x.resolution = "1280x720"; // el jugador la baja: se respeta
+				p = Port::BuildLaunch(x, "PPSA01341", big);
+				CHECK(EnvOf(p, "KYTY_OUTPUT_HEIGHT") == "720");
+			}
+		}
+		const std::string path = (std::filesystem::temp_directory_path() / "kyty-modo-f.ini").string();
+		{
+			std::ofstream f(path);
+			f << "[x]\nmodo_souls=ligero\nmodo_grafico=personalizado\nresolucion_3d_fija=2160\npantalla_completa=1\nresolucion=3840x2160\n";
+		}
+		Port::Settings y;
+		CHECK(Port::LoadSettings(path, &y));
+		CHECK(y.souls_mode == "ligero" && y.render3d == 0);
+		if (y.fullscreen) CHECK(y.resolution == "1920x1080");
+		std::filesystem::remove(path);
 	}
 	// (12-10 c) settings.ini viejo: Optimizado con 1080 / PC bajos recursos con 720 guardados -> 3D 0 (no se fuerza)
 	for (const char* m: {"optimizado", "bajos-recursos"}) {

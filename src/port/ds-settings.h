@@ -408,6 +408,9 @@ void Ps5TrackEdits(Settings* settings, const char* where);   // "rendimiento" / 
 int         Ps5RenderHeight(const std::string& mode, int out_h); // the PS5's 3D height for that mode at this output
 // (modo-grafico 3d) La 3D fija del modo: ultra/calidad 2160, rendimiento 1440, optimizado 1080, bajos-recursos 720, otro 0.
 int         Ps5Fixed3D(const std::string& mode);
+int         ModeMaxOutputHeight(const Settings& s); // (12-10 f) tope de salida del modo (0 = sin tope: Extremo / Calidad / Personalizado)
+void        CapModeResolution(Settings* s);         // (12-10 f) baja la resolucion guardada al tope del modo
+bool        SoulsOwnResolution(const std::string& souls_mode); // (12-10 f) modo Souls: 1080p por defecto, sin 3D fija
 std::string Ps5DefaultResolution(const std::string& mode); // (12-10 e) salida por defecto al elegir el modo en el lanzador
 std::string Ps5PickResolution(const std::string& want, const std::vector<std::string>& modes); // la pedida o la mayor disponible
 // (modo-grafico pantalla, 12-10) La resolucion base del Modo grafico ("3840x2160", "2560x1440", "1920x1080", "1280x720");

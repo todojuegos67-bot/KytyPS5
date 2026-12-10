@@ -552,6 +552,13 @@ bool LoadSettings(const std::string& path, Settings* s) {
 		for (int i = 0; i < kSoulsModeCount; i++) known = known || s->souls_mode == kSoulsModes[i].id;
 		if (!known) s->souls_mode = "ninguno";
 	}
+	// (12-10 f, el usuario: "Souls ligero / Optimizado 16 GB / 8 GB no estan a 1080p, mucho mas arriba") Los modos Souls
+	// dejan modo grafico Personalizado, y Personalizado conservaba la resolucion_3d_fija del ultimo modo (2160 de Extremo,
+	// 1440 de Ultra): la salida del reescalador subia a esa. En un modo Souls no hay 3D fija: la salida es la del jugador.
+	if (SoulsOwnResolution(s->souls_mode) && s->render3d != 0) {
+		std::printf("[modo-souls] settings.ini: modo Souls %s: 3D fija guardada %d -> 0 (salida = la resolucion del jugador)\n", s->souls_mode.c_str(), s->render3d);
+		s->render3d = 0;
+	}
 	// (ds-pc-port9) Path tracing, Sombras RT and the 16 GB RAM / 8 GB GPU simulations are gone: always off.
 	s->ao             = "0";
 	s->rt_shadows     = "0";
@@ -562,6 +569,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	s->rt_lamps       = "0";
 	s->rt_particles   = false;
 	// (11-11) the 16 GB RAM / 8 GB GPU simulations are back as Opciones de desarrollador in the launcher.
+	CapModeResolution(s); // (12-10 f) una resolucion guardada por encima del tope del modo baja a el
 	return true;
 }
 
@@ -1368,9 +1376,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (10-27) DLSS in Souls ligero / PC low profile: DLSS outputs 4K inside and only takes 2160 / an exact ratio (1440, 1256,
 	// 1080, 720): any DLSS quality there renders at 720 (DLAA at 1080 stays).
 	if (upscaler == "dlss" && pc.nvidia && (s.souls_mode == "ligero" || s.souls_mode == "ligero-plus" || s.souls_mode == "low")) {
-		int mode_w = 0, mode_h = 0;
-		const bool mode = s.fullscreen && std::sscanf(s.resolution.c_str(), "%dx%d", &mode_w, &mode_h) == 2 && mode_h > 0;
-		const int out_h = mode ? mode_h : s.fullscreen && pc.screen_h > 0 ? pc.screen_h : (s.height > 0 ? s.height : 1440);
+		const int out_h = OutputHeight(s, pc); // (12-10 f) con el tope del modo (1080): nunca por encima
 		if (!(out_h == 1080 && ratio == 1.0)) ratio = std::round(out_h / 720.0 * 10000.0) / 10000.0;
 	}
 	// (ds-pc-port12, the emulator launcher's Resolve-Res of res-1029) The chosen resolution is the game's output, the upscaler's
@@ -1383,7 +1389,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (modo-grafico final, 09/12) La salida del reescalador es la pantalla elegida (4K por DSR); 3D = modo / ratio.
 	// (modo-grafico base, 10/12) Salida del reescalador = la base del modo (2160/1440/1080/720); el presentador la escala a la pantalla. Calidad con pantalla 1440
 	// sube a 3840x2160 y el presentador lo baja a la pantalla (DSR interno).
-	const int res_out_h = demons && s.render3d > 0 ? std::min(2160, s.render3d) : screen_h;
+	// (12-10 f) Modo Souls: nunca la 3D fija de un modo grafico (salida = la pantalla elegida, 1080 por defecto).
+	const int res_out_h = demons && s.render3d > 0 && !SoulsOwnResolution(s.souls_mode) ? std::min(2160, s.render3d) : screen_h;
 	if (upscaler == "dlss" && pc.nvidia && ratio > 0) {
 		const double asked = ratio;
 		ratio              = LauncherRatio(upscaler, ratio, res_out_h, true);
@@ -1395,7 +1402,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// jugador sube de ella a la salida (3D = salida: hace de AA nativo). Por encima de la salida, la salida (ningun
 	// reescalador acepta una entrada mayor que su salida; los recursos del juego llegan a 3840x2160).
 	bool      fixed_limited = false;
-	const int fixed_3d      = Fixed3DAt(s, res_out_h, &fixed_limited);
+	const int fixed_3d      = SoulsOwnResolution(s.souls_mode) ? 0 : Fixed3DAt(s, res_out_h, &fixed_limited);
 	if (fixed_3d > 0) {
 		// (modo-grafico final, 09/12) 3D = altura del modo / ratio de la calidad (DLAA/nativo: la del modo); la salida es la
 		// pantalla elegida. DLSS: la altura valida mas cercana (LauncherRatio), logueado si cambia.
@@ -1815,6 +1822,9 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// (12-10 b) Una linea con todo lo que sale de verdad: modo, 3D, salida del reescalador, modo del juego y pantalla.
 		const int r3d_log = fixed_3d > 0 ? (upscaler.empty() || ratio <= 0 ? fixed_3d : static_cast<int>(std::lround(res_out_h / ratio)))
 		                                 : (upscaler.empty() ? res_out_h : static_cast<int>(std::lround(res_out_h / std::max(1.0, ratio))));
+		if (SoulsOwnResolution(s.souls_mode))
+			std::printf("[modo-souls] arranque: modo Souls %s | salida (reescalador y pantalla/swapchain) %d | 3D %d (%s) | resolucion elegida %s\n",
+			            s.souls_mode.c_str(), res_out_h, r3d_log, upscaler.empty() ? "TAA del juego" : res->id, s.fullscreen ? s.resolution.c_str() : "ventana");
 		std::printf("[modo-arranque] modo %s | 3D %d | salida del reescalador %d (%s) | modo del juego: rendimiento (KYTY_DS_FORCE_MODE=performance, "
 		            "nunca display mode 4) | pantalla/swapchain %d\n",
 		            s.ps5_mode.c_str(), r3d_log, res_out_h, upscaler.empty() ? "TAA del juego" : upscaler.c_str(), screen_h);
@@ -2464,11 +2474,18 @@ std::string Ps5ModeLabel(const std::string& mode) { // (modo-grafico manda) el n
 	return {};
 }
 
+bool SoulsOwnResolution(const std::string& souls_mode) {
+	return souls_mode == "ligero" || souls_mode == "ligero-plus" || souls_mode == "equilibrado" || souls_mode == "sin-tirones" || souls_mode == "low";
+}
+
 std::string Ps5DefaultResolution(const std::string& mode) {
 	// (12-10 e, el usuario) Resolucion de salida que pone el lanzador AL ELEGIR el modo (despues el jugador la cambia y se respeta)
 	if (mode == "extremo" || mode == "calidad") return "3840x2160";
 	if (mode == "ultra-1440" || mode == "rendimiento") return "2560x1440";
-	if (mode == "optimizado" || mode == "bajos-recursos") return "1920x1080";
+	if (mode == "optimizado") return "2560x1440"; // (12-10 f, el usuario) Optimizado 1440p
+	if (mode == "bajos-recursos") return "1920x1080";
+	if (mode == "souls:equilibrado") return "2560x1440"; // (12-10 g) Souls equilibrado 1440p
+	if (mode.rfind("souls:", 0) == 0 && SoulsOwnResolution(mode.substr(6))) return "1920x1080"; // (12-10 f) Souls ligero / Optimizado 16 GB / 8 GB
 	return {};
 }
 
@@ -2781,8 +2798,14 @@ void ApplyPreset(Settings* s, const std::string& preset) {
 	} else {
 		max();
 	}
-	// (11-12) Equilibrado, Ultra and Extremo: 1440p by default (changeable by hand afterwards).
-	if (preset == "equilibrado" || preset == "ultra" || preset == "extremo") {
+	// (11-12) Ultra and Extremo: 1440p by default (changeable by hand afterwards).
+	// (12-10 f/g, el usuario) Souls ligero / Optimizado 16 GB / 8 GB 1080p, Souls equilibrado 1440p, por defecto; sin 3D fija de modo grafico.
+	if (SoulsOwnResolution(preset)) {
+		s->fullscreen = true;
+		s->resolution = preset == "equilibrado" ? "2560x1440" : "1920x1080";
+		s->render3d   = 0;
+	}
+	if (preset == "ultra" || preset == "extremo") {
 		s->fullscreen = true;
 		s->resolution = "2560x1440";
 	}
@@ -2826,9 +2849,33 @@ void ApplyPreset(Settings* s, const std::string& preset) {
 }
 
 
+int ModeMaxOutputHeight(const Settings& s) {
+	// (12-10 f, el usuario: "lo UNICO que va a 4K es Extremo y PS5 Calidad") Tope de salida de cada modo: nada (resolucion
+	// guardada, escritorio 4K / DSR, KYTY_OUTPUT_MAX_HEIGHT, logica Souls / DLSS) los sube; por debajo, la del jugador.
+	if (s.souls_mode == "equilibrado") return 1440; // (12-10 g, el usuario) Souls equilibrado 1440p
+	if (SoulsOwnResolution(s.souls_mode)) return 1080;
+	if (s.ps5_mode == "bajos-recursos") return 1080;
+	if (s.ps5_mode == "optimizado" || s.ps5_mode == "ultra-1440" || s.ps5_mode == "rendimiento") return 1440;
+	return 0;
+}
+
+void CapModeResolution(Settings* s) {
+	const int cap = ModeMaxOutputHeight(*s);
+	if (cap <= 0) return;
+	const std::string to = cap == 1080 ? "1920x1080" : "2560x1440";
+	int w = 0, h = 0;
+	if (s->fullscreen && (std::sscanf(s->resolution.c_str(), "%dx%d", &w, &h) != 2 || h > cap)) {
+		std::printf("[modo-resolucion] modo %s: resolucion %s por encima del tope del modo -> %s\n",
+		            SoulsOwnResolution(s->souls_mode) ? ("souls " + s->souls_mode).c_str() : s->ps5_mode.c_str(), s->resolution.c_str(), to.c_str());
+		s->resolution = to;
+	}
+	if (s->height > cap) s->width = cap == 1080 ? 1920 : 2560, s->height = cap;
+}
+
 int OutputHeight(const Settings& s, const PcInfo& pc) {
 	int out_h = s.fullscreen && pc.screen_h > 0 ? pc.screen_h : (s.height > 0 ? s.height : 1440);
 	if (int w = 0, h = 0; s.fullscreen && std::sscanf(s.resolution.c_str(), "%dx%d", &w, &h) == 2 && h > 0) out_h = h;
+	if (const int cap = ModeMaxOutputHeight(s); cap > 0) out_h = std::min(out_h, cap); // (12-10 f)
 	return out_h;
 }
 
