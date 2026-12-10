@@ -110,13 +110,13 @@ struct Curve {
 bool Ready() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_WOLV_TAA_ENCODE");
-		return v == nullptr || std::atoi(v) != 0;
+		return v != nullptr && std::atoi(v) != 0;
 	}();
 	return on && g_state.load(std::memory_order_acquire) == 1;
 }
 bool Enabled() {
 	const char* v = std::getenv("KYTY_WOLV_TAA_ENCODE");
-	return v == nullptr || std::atoi(v) != 0;
+	return v != nullptr && std::atoi(v) != 0;
 }
 
 constexpr uint32_t kGrid = 16; // 256 points
@@ -464,7 +464,7 @@ void ProbeTexels(GraphicContext& graphics, vk::CommandBuffer command, const std:
                  const std::array<vk::Format, 3>& formats) {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_RES3D_PROBE");
-		return v == nullptr || std::atoi(v) != 0;
+		return v != nullptr && std::atoi(v) != 0;
 	}();
 	if (!on) return;
 	const double now = static_cast<double>(std::clock()) / CLOCKS_PER_SEC; // CPU time: only spacing
