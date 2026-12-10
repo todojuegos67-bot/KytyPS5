@@ -326,6 +326,31 @@ uint64_t FaultGranuleFromEnv() {
 	return bytes >= 4096 && (bytes & (bytes - 1)) == 0 ? bytes : 0;
 }
 const uint64_t g_fault_granule = FaultGranuleFromEnv();
+// KYTY_WOLV_RING_GRANULE_KB (Wolverine; default 64, 0 = off, power of two >= 4): the fault granule
+// only inside the game's per-frame ring 0x12c0000000-0x12c8000000 (KYTY_WOLV_RING_NATIVE_RANGE),
+// used when that ring could not go native (driver without VK_EXT_map_memory_placed).
+// Ghidra: the ring allocator FUN_03f0aac0 / FUN_03f103e0 hands the ring out linearly; the main
+// writer, game+3dc951d (Late Skinning, FUN_03d27540 caller), stores 64 bytes a step (vmovups
+// [rdi+rsi] .. +0x30, add rsi,0x40) straight through it, and the GPU tail is a separate label
+// (FUN_03f0a8c0: [rbx+0x18] vtable+0x38). jugar-1ba1a53: 110-121k write faults/s, ~80 % in this
+// ring (fault-pcs: 3dc951d 48k/s): one page per fault. With 64 KB, one fault per 16 pages.
+// Pages holding GPU-written bytes keep the single page (same check as KYTY_FAULT_GRANULE_KB).
+uint64_t RingGranuleFromEnv() {
+	const char*    value = std::getenv("KYTY_WOLV_RING_GRANULE_KB");
+	const uint64_t bytes = (value != nullptr ? std::strtoull(value, nullptr, 10) : 64) << 10u;
+	return bytes >= 4096 && (bytes & (bytes - 1)) == 0 ? bytes : 0;
+}
+const uint64_t g_ring_granule = RingGranuleFromEnv();
+std::pair<uint64_t, uint64_t> RingRangeFromEnv() {
+	std::pair<uint64_t, uint64_t> r {0x12c0000000ull, 0x12c8000000ull};
+	if (const char* s = std::getenv("KYTY_WOLV_RING_NATIVE_RANGE"); s != nullptr) {
+		char* end = nullptr;
+		r.first   = std::strtoull(s, &end, 16);
+		r.second  = (end != nullptr && *end == '-') ? std::strtoull(end + 1, nullptr, 16) : r.first;
+	}
+	return r;
+}
+const std::pair<uint64_t, uint64_t> g_ring_range = RingRangeFromEnv();
 } // namespace
 
 bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
@@ -367,12 +392,16 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		// bindless table still take only the page.
 		uint64_t vaddr = fault_vaddr;
 		uint64_t size  = fault_size;
-		if (g_fault_granule != 0) {
-			const uint64_t base = fault_vaddr & ~(g_fault_granule - 1);
-			if (IsMapped(base, g_fault_granule) &&
-			    !m_buffer_cache.IsRegionGpuModified(base, g_fault_granule)) {
+		uint64_t granule = g_fault_granule;
+		if (granule == 0 && g_ring_granule != 0 && fault_vaddr >= g_ring_range.first &&
+		    fault_vaddr < g_ring_range.second) {
+			granule = g_ring_granule;
+		}
+		if (granule != 0) {
+			const uint64_t base = fault_vaddr & ~(granule - 1);
+			if (IsMapped(base, granule) && !m_buffer_cache.IsRegionGpuModified(base, granule)) {
 				vaddr = base;
-				size  = g_fault_granule;
+				size  = granule;
 			}
 		}
 		m_buffer_cache.InvalidateMemory(vaddr, size);
