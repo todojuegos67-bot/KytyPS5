@@ -3962,6 +3962,133 @@ void BufferCache::CommitSparse(Buffer& buffer, uint64_t vaddr, uint64_t size) {
 	}
 }
 
+// KYTY_SPARSE_WRITE_HINT (default 1; 0 = as before). Wolverine's RT pass CS 2ea3957af2daf690
+// binds its whole 2736 MB GPU heap (0x1210000000) as written, which committed all of it. Its code:
+//   v7 = tgid.x*32 + tid; rec = v7>>8; lane = v7&0xff
+//   buffer_load_dword v2, rec, s[8:11] offset:20    ; record table (user SGPR 8-11)
+//   idx = (v2>>4) + lane
+//   buffer_store_format_xyzw ..., idx, V#[s[12:13]+0x30]   ; the heap (lines 29/63/76/904)
+// Every record writes heap elements [f20>>4, +256) (all three paths store there; an out-of-range
+// record reads 0 and writes [0,256)). The flat stores go to the scratch aperture, not the heap.
+// So the bytes written are known from the record table at bind time: only those are committed.
+// The table must not be GPU-written (then the guest bytes are what the GPU reads); otherwise, or
+// if anything cannot be read, the whole binding is committed as before.
+struct SparseWriteHint {
+	bool                                       active = false;
+	uint64_t                                   lo = 0, hi = 0; // the heap V#'s range
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;         // [from, to), sorted, joined
+};
+static thread_local SparseWriteHint g_sparse_hint;
+static std::atomic<uint64_t>        g_sparse_hint_used {0}, g_sparse_hint_refused {0};
+
+static bool SparseWriteHintEnabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_SPARSE_WRITE_HINT");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+
+void BufferCache::ClearSparseWriteHint() {
+	g_sparse_hint.active = false;
+	g_sparse_hint.ranges.clear();
+}
+
+void BufferCache::PrepareSparseWriteHint(uint64_t shader_hash, const uint32_t* user_sgpr, uint32_t sgpr_count,
+                                         uint32_t groups_x, uint32_t threads_x) {
+	ClearSparseWriteHint();
+	if (shader_hash != 0x2ea3957af2daf690ull || !SparseWriteHintEnabled() || BufferSparseBytes() == 0 ||
+	    sgpr_count < 14 || groups_x == 0 || threads_x == 0 || threads_x > 32) {
+		return;
+	}
+	auto refuse = [](const char* why) {
+		if (g_sparse_hint_refused.fetch_add(1, std::memory_order_relaxed) < 8) {
+			std::fprintf(stderr, "[buf-sparse-hint] CS 2ea3957af2daf690: whole binding committed (%s)\n", why);
+		}
+	};
+	// Record table V# (s[8:11]).
+	const uint64_t rec_base = (uint64_t {user_sgpr[8]} | (uint64_t {user_sgpr[9] & 0xffffu} << 32u));
+	const uint32_t rec_stride  = (user_sgpr[9] >> 16u) & 0x3fffu;
+	const uint32_t rec_records = user_sgpr[10];
+	// Heap V# at s[12:13] + 0x30.
+	const uint64_t table = (uint64_t {user_sgpr[12]} | (uint64_t {user_sgpr[13] & 0xffffu} << 32u));
+	uint32_t       heap[4] {};
+	if (table == 0 || !Libs::LibKernel::Memory::TryReadBacking(table + 0x30, heap, sizeof(heap))) {
+		return refuse("heap V# not readable");
+	}
+	const uint64_t heap_base   = (uint64_t {heap[0]} | (uint64_t {heap[1] & 0xffffu} << 32u));
+	const uint64_t heap_stride = (heap[1] >> 16u) & 0x3fffu;
+	const uint64_t heap_size   = heap_stride * heap[2];
+	if (rec_base == 0 || rec_stride < 32 || heap_stride == 0 || heap_size == 0) {
+		return refuse("descriptor shape");
+	}
+	const uint64_t last_thread = uint64_t {groups_x - 1u} * 32u + (threads_x - 1u);
+	const uint64_t used        = (last_thread >> 8u) + 1u;
+	const uint64_t readable    = std::min<uint64_t>(used, rec_records);
+	if (readable > (1u << 20u)) {
+		return refuse("record count");
+	}
+	if (readable != 0 && IsRegionGpuModified(rec_base, readable * rec_stride)) {
+		return refuse("record table GPU-written");
+	}
+	std::vector<uint8_t> records(readable * rec_stride);
+	if (readable != 0 && !Libs::LibKernel::Memory::TryReadBacking(rec_base, records.data(), records.size())) {
+		return refuse("record table not readable");
+	}
+	auto& ranges = g_sparse_hint.ranges;
+	auto  add    = [&](uint64_t first_element) {
+        const uint64_t from = heap_base + first_element * heap_stride;
+        const uint64_t to   = from + 256u * heap_stride;
+        ranges.emplace_back(from, to);
+	};
+	for (uint64_t r = 0; r < readable; r++) {
+		uint32_t f20 = 0;
+		std::memcpy(&f20, records.data() + r * rec_stride + 20, sizeof(f20));
+		add(f20 >> 4u);
+	}
+	if (used > readable) {
+		add(0); // out-of-range records read 0
+	}
+	std::sort(ranges.begin(), ranges.end());
+	size_t out = 0;
+	for (const auto& range: ranges) {
+		if (out != 0 && range.first <= ranges[out - 1].second) {
+			ranges[out - 1].second = std::max(ranges[out - 1].second, range.second);
+		} else {
+			ranges[out++] = range;
+		}
+	}
+	ranges.resize(out);
+	g_sparse_hint.lo     = heap_base;
+	g_sparse_hint.hi     = heap_base + heap_size;
+	g_sparse_hint.active = true;
+	const auto n = g_sparse_hint_used.fetch_add(1, std::memory_order_relaxed);
+	if (n < 4 || (n & (n - 1)) == 0) {
+		uint64_t bytes = 0;
+		for (const auto& range: ranges) bytes += range.second - range.first;
+		std::fprintf(stderr,
+		             "[buf-sparse-hint] CS 2ea3957af2daf690 #%llu: %llu records, heap 0x%016llx+%llu MB, writes %zu ranges %llu KB\n",
+		             static_cast<unsigned long long>(n + 1), static_cast<unsigned long long>(used),
+		             static_cast<unsigned long long>(heap_base), static_cast<unsigned long long>(heap_size >> 20u),
+		             ranges.size(), static_cast<unsigned long long>(bytes >> 10u));
+	}
+}
+
+// A written binding of a sparse buffer: with a hint covering the binding, only the bytes the
+// dispatch writes get memory.
+static bool CommitSparseHinted(BufferCache& cache, Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	const auto& hint = g_sparse_hint;
+	if (!hint.active || vaddr < hint.lo || vaddr + size > hint.hi) {
+		return false;
+	}
+	for (const auto& [from, to]: hint.ranges) {
+		const auto lo = std::max(from, vaddr);
+		const auto hi = std::min(to, vaddr + size);
+		if (lo < hi) cache.CommitSparse(buffer, lo, hi - lo);
+	}
+	return true;
+}
+
 // KYTY_SYNC_BIG_MEMO: what the big-range memo did, every 2 s ([sync-big]): binds of ranges of at
 // least KYTY_SYNC_BIG_MEMO_MB, those it answered (hit), those walked and their time (walk+upload).
 struct BigSyncStats {
@@ -4035,7 +4162,9 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	const bool sparse = buffer.IsSparse();
 	if (sparse && (is_written || size <= 64ull * MiB)) {
 		// GPU writes need memory under them; small bindings are what shaders also reach by pointer.
-		CommitSparse(buffer, vaddr, size);
+		if (!is_written || !CommitSparseHinted(*this, buffer, vaddr, size)) {
+			CommitSparse(buffer, vaddr, size);
+		}
 	}
 	SyncSite* site = nullptr;
 	if (SyncSitesEnabled()) {

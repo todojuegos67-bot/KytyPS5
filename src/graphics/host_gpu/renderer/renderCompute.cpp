@@ -2004,6 +2004,15 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 	FindBuffers(bindings);
 	LogCsWatch(program.shader_hash, thread_group_x, thread_group_y, thread_group_z, bindings,
 	           cs_regs.cs_user_sgpr.value, cs_regs.cs_user_sgpr.count);
+	// KYTY_SPARSE_WRITE_HINT: the heap bytes this dispatch really writes (BufferCache).
+	struct SparseHintScope {
+		~SparseHintScope() { BufferCache::ClearSparseWriteHint(); }
+	} sparse_hint_scope_;
+	if (!use_thread_dimensions) {
+		m_context.GetBufferCache().PrepareSparseWriteHint(program.shader_hash, cs_regs.cs_user_sgpr.value,
+		                                                  cs_regs.cs_user_sgpr.count, thread_group_x,
+		                                                  input_info.threads_num[0]);
+	}
 	if (program.info.uses_dma) {
 		KYTY_PROFILER_BLOCK("Dispatch::PrepareBda");
 		m_context.PrepareBda();

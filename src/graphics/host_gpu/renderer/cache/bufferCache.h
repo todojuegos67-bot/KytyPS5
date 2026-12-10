@@ -101,6 +101,11 @@ public:
 	static uint64_t BufferSparseBytes();
 	static uint64_t SparseZeroSkippedBytes();
 	void            CommitSparse(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	// KYTY_SPARSE_WRITE_HINT: the guest bytes a known dispatch really writes in a sparse buffer it
+	// binds whole as written (Wolverine RT CS 2ea3957af2daf690); set before its bind, cleared after.
+	void            PrepareSparseWriteHint(uint64_t shader_hash, const uint32_t* user_sgpr, uint32_t sgpr_count,
+	                                       uint32_t groups_x, uint32_t threads_x);
+	static void     ClearSparseWriteHint();
 	[[nodiscard]] size_t   BufferCount() const noexcept { return m_slot_buffers.size(); }
 	// v0.5b: true when [vaddr, vaddr+size) overlaps a live host zone without fitting inside it
 	// (KYTY_ZONE_CROSS_SNAPSHOT=0: always false).
