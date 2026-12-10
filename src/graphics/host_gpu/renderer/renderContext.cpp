@@ -906,10 +906,12 @@ void RenderContext::RunGarbageCollector() {
 			             static_cast<unsigned long long>(BufferCache::SparseZeroSkippedBytes() >> 20u));
 		}
 		// v438zn: every third census (30 s), how much of the texture memory is in levels no view
-		// asks for (TextureCache::LevelCensus). KYTY_TEX_LEVELS=0 turns it off.
+		// asks for (TextureCache::LevelCensus). Off by default (KYTY_TEX_LEVELS=1 turns it on): these
+		// walks run on the GPU thread and cost ~100 ms every 30 s (medir-todo-2: [long-frame] 122-140 ms
+		// at t=220.1, 250.1, 280.1, 310.1, exactly the census_count%3==0 ticks).
 		static const bool levels_on = [] {
 			const char* value = std::getenv("KYTY_TEX_LEVELS");
-			return value == nullptr || value[0] != '0';
+			return value != nullptr && value[0] == '1';
 		}();
 		static uint32_t census_count = 0;
 		if (levels_on && census_count++ % 3 == 0) {
