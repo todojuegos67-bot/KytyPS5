@@ -505,6 +505,31 @@ void TestLaunch() {
 		CHECK(y.ps5_mode == m && y.render3d == 0);
 		std::filesystem::remove(path);
 	}
+	// (12-10, el usuario) Souls ligero / equilibrado / Optimizado 16 GB / 8 GB, Optimizado y PC bajos recursos: Distancia de
+	// dibujado lejana Ultra; el fundido que llega al juego (el ultimo r_fadeOutInstanceOverDistance) es 35.
+	{
+		const auto last_fade = [](const Port::Settings& z) {
+			const std::string c = Port::LevelConvarsMain(z);
+			const auto        at = c.rfind("r_fadeOutInstanceOverDistance=");
+			return at == std::string::npos ? std::string() : c.substr(at + 30, c.find(';', at) == std::string::npos ? std::string::npos : c.find(';', at) - at - 30);
+		};
+		for (const char* m: {"ligero", "ligero-plus", "equilibrado", "sin-tirones"}) {
+			Port::Settings z;
+			Port::ApplyPreset(&z, m);
+			CHECK(z.draw_far == "ultra");
+			CHECK(last_fade(z) == "35");
+		}
+		for (const char* m: {"optimizado", "bajos-recursos"}) {
+			Port::Settings z;
+			Port::ApplyPs5Mode(&z, m, "test");
+			CHECK(z.draw_far == "ultra");
+			CHECK(last_fade(z) == "35");
+		}
+		Port::Settings z; // el jugador la cambia a mano despues: se respeta
+		Port::ApplyPreset(&z, "ligero");
+		z.draw_far = "medio";
+		CHECK(last_fade(z) == "10");
+	}
 	// No DLSS on an AMD card.
 	Port::PcInfo amd;
 	amd.gpu    = "AMD Radeon RX 9070 XT";

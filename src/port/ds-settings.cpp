@@ -2574,8 +2574,8 @@ constexpr Ps5Values kPs5[] = {
     {"ultra-1440", "0", "maximo", "", "standard", "", "muy-alto", "alto", "completa", "alto", "alto", true, true, false},
     {"calidad", "0", "maximo", "", "standard", "", "muy-alto", "alto", "completa", "alto", "alto", true, false, true},
     {"rendimiento", "0", "maximo", "", "standard", "", "alto", "alto", "mitad", "medio", "alto", true, false, true},
-    {"optimizado", "h", "maximo", "medio", "high", "medio", "normal", "normal", "mitad", "bajo", "normal", true, false, false},
-    {"bajos-recursos", "1", "bajo", "bajo", "low", "bajo", "bajo", "bajo", "baja", "no", "bajo", false, false, false},
+    {"optimizado", "h", "maximo", "medio", "high", "ultra", "normal", "normal", "mitad", "bajo", "normal", true, false, false},
+    {"bajos-recursos", "1", "bajo", "bajo", "low", "ultra", "bajo", "bajo", "baja", "no", "bajo", false, false, false},
 };
 const Ps5Values* Ps5Find(const std::string& id) {
 	for (const auto& p: kPs5)
@@ -2813,6 +2813,9 @@ void ApplyPreset(Settings* s, const std::string& preset) {
 		s->resolution = preset == "equilibrado" ? "2560x1440" : "1920x1080";
 		s->render3d   = 0;
 	}
+	// (12-10, el usuario) Souls ligero / equilibrado / Optimizado 16 GB / 8 GB: Distancia de dibujado lejana Ultra (fundido 35):
+	// con la baja los objetos lejanos aparecian/desaparecian en el fundido (el parpadeo). Manda sobre Desvanecimiento.
+	if (preset == "ligero" || preset == "ligero-plus" || preset == "equilibrado" || preset == "sin-tirones") s->draw_far = "ultra";
 	if (preset == "ultra" || preset == "extremo") {
 		s->fullscreen = true;
 		s->resolution = "2560x1440";
