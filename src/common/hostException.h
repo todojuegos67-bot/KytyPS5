@@ -39,6 +39,10 @@ using Handler = bool (*)(const ExceptionInfo&);
 
 bool InstallHandler(Handler handler);
 
+// KYTY_READBACK_CAUSE: the instruction address of this thread's last access violation (the game's
+// code that touched a watched page), read once: TakeLastFaultPc returns it and clears it (0: none).
+[[nodiscard]] uint64_t TakeLastFaultPc() noexcept;
+
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 bool InitializeThreadSignalStack();
 #endif

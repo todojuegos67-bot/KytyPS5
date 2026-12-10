@@ -151,8 +151,10 @@ PFN_vkCmdPipelineBarrier2 g_barrier2_khr = nullptr;
 
 bool CoalesceConfigured() {
 	static const bool configured = [] {
+		// On by default (Wolverine, render thread): back-to-back barriers become one
+		// vkCmdPipelineBarrier2. KYTY_BARRIER_COALESCE=0: off.
 		const char* value = std::getenv("KYTY_BARRIER_COALESCE");
-		const bool  wanted = (value != nullptr && value[0] == '1') ||
+		const bool  wanted = (value == nullptr || value[0] != '0') ||
 		                     (SyncToggle::PeriodSeconds() != 0 &&
 		                      (SyncToggle::ModeMask() & SyncToggle::ModeBarrierCoalesce) != 0);
 		return wanted && !BarrierSinkEnabled();
@@ -205,6 +207,25 @@ void RecordGroup(PendingGroup& group) {
 	memory.dstAccessMask = group.dst_access;
 	VkDependencyInfo info {};
 	info.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+	// Execution/memory chaining: barrier B of the group could rely on barrier A before it (A's dst
+	// scope reaching B's src). As one barrier that chain is gone, so every member carries the whole
+	// group's scopes: a superset of the dependencies the separate barriers made.
+	for (uint32_t i = 0; i < group.image_count && group.calls > 1; i++) {
+		auto& image = group.images[i];
+		image.srcStageMask |= group.src_stage;
+		image.srcAccessMask |= group.src_access;
+		image.dstStageMask |= group.dst_stage;
+		image.dstAccessMask |= group.dst_access;
+	}
+	if (group.calls > 1 && group.image_count != 0) {
+		for (uint32_t i = 0; i < group.image_count; i++) {
+			memory.srcStageMask |= group.images[i].srcStageMask;
+			memory.dstStageMask |= group.images[i].dstStageMask;
+		}
+		memory.srcStageMask |= group.src_stage;
+		memory.dstStageMask |= group.dst_stage;
+		group.has_memory = group.has_memory || memory.srcStageMask != 0;
+	}
 	info.memoryBarrierCount      = group.has_memory ? 1u : 0u;
 	info.pMemoryBarriers         = group.has_memory ? &memory : nullptr;
 	info.imageMemoryBarrierCount = group.image_count;
@@ -571,6 +592,18 @@ void InstallBarrierMerge() {
 	KYTY_MERGE_HOOK(69, vkCmdSetEvent2KHR);
 	KYTY_MERGE_HOOK(70, vkCmdResetEvent2KHR);
 	KYTY_MERGE_HOOK(71, vkCmdWaitEvents2KHR);
+	// Ray tracing (Wolverine's RT passes): work like a dispatch; a held-back barrier goes first.
+	KYTY_MERGE_HOOK(72, vkCmdTraceRaysKHR);
+	KYTY_MERGE_HOOK(73, vkCmdTraceRaysIndirectKHR);
+	KYTY_MERGE_HOOK(74, vkCmdTraceRaysIndirect2KHR);
+	KYTY_MERGE_HOOK(75, vkCmdBuildAccelerationStructuresKHR);
+	KYTY_MERGE_HOOK(76, vkCmdBuildAccelerationStructuresIndirectKHR);
+	KYTY_MERGE_HOOK(77, vkCmdCopyAccelerationStructureKHR);
+	KYTY_MERGE_HOOK(78, vkCmdWriteAccelerationStructuresPropertiesKHR);
+	KYTY_MERGE_HOOK(79, vkCmdDrawMultiEXT);
+	KYTY_MERGE_HOOK(80, vkCmdDrawMultiIndexedEXT);
+	KYTY_MERGE_HOOK(81, vkCmdCopyMemoryToAccelerationStructureKHR);
+	KYTY_MERGE_HOOK(82, vkCmdCopyAccelerationStructureToMemoryKHR);
 #undef KYTY_MERGE_HOOK
 	std::fprintf(stderr, "[barrier-merge] barriers behind a full barrier are left out%s\n",
 	             SyncToggle::PeriodSeconds() != 0 ? " (in the toggle's on windows)" : "");

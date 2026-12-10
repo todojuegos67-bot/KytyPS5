@@ -282,7 +282,9 @@ static void ReportFloor() {
 	             // upload-ring wraps; rec: recording thread busy ms/s; drain: threads blocked on the
 	             // recording thread, ms/s / blocking waits (part of proc); lag: command buffers handed
 	             // off and not finished by the GPU, mean over the second's samples (compare with cb/f).
-	             "gwait=%.0f/%llu ring=%.0f rec=%.0f drain=%.0f/%llu lag=%.1f\n",
+	             "gwait=%.0f/%llu ring=%.0f rec=%.0f drain=%.0f/%llu lag=%.1f "
+	             // Per presented frame: GPU thread busy (proc) and recording thread busy (rec), in ms.
+	             "render-ms/f: gpu-thread=%.2f rec-thread=%.2f syncwalk=%.2f\n",
 	             std::chrono::duration<double>(now - run_start).count(), flips / elapsed, worst_ms,
 	             d[0] * ms, d[1] * ms, d[2] * ms, d[3] * ms, d[4] * ms, d[5] / elapsed / 1000.0,
 	             static_cast<double>(d[6]) / elapsed / 1e9, d[7] / elapsed, d[8] * ms, d[9] / elapsed,
@@ -293,7 +295,10 @@ static void ReportFloor() {
 	             flips != 0 ? static_cast<double>(d[22]) / flips : 0.0, flips != 0 ? static_cast<double>(d[23]) / flips : 0.0,
 	             d[24] * ms, static_cast<unsigned long long>(d[25]), d[26] * ms, d[27] * ms, d[28] * ms,
 	             static_cast<unsigned long long>(d[29]),
-	             d[31] != 0 ? static_cast<double>(d[30]) / static_cast<double>(d[31]) : 0.0);
+	             d[31] != 0 ? static_cast<double>(d[30]) / static_cast<double>(d[31]) : 0.0,
+	             flips != 0 ? static_cast<double>(d[1]) * 1e-6 / flips : 0.0,
+	             flips != 0 ? static_cast<double>(d[27]) * 1e-6 / flips : 0.0,
+	             flips != 0 ? static_cast<double>(d[8]) * 1e-6 / flips : 0.0);
 	if (frame_times_on && !frame_times.empty()) {
 		std::string line;
 		line.reserve(frame_times.size() * 6u + 24u);

@@ -14,8 +14,10 @@ namespace Common::FloorStats {
 
 [[nodiscard]] inline bool Enabled() {
 	static const bool enabled = [] {
+		// On by default since the Wolverine render-thread work (the per-frame ms of the GPU thread
+		// and the recording thread are its measure); KYTY_FLOOR_LOG=0: off.
 		const char* value = std::getenv("KYTY_FLOOR_LOG");
-		return value != nullptr && value[0] != '0';
+		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
 }

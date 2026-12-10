@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "common/hostException.h"
 #include "graphics/host_gpu/renderer/reuseProbe.h"
 #include "common/floorStats.h"
 #include "common/fpsLog.h"
@@ -1844,6 +1845,7 @@ struct ReadbackCauseSample {
 	uint64_t writer_era   = 0;
 	uint8_t  writer_stage = 0;
 	uint8_t  writer_flags = 0; // CauseTracked, CauseLarge, CauseBitmapTick
+	uint64_t guest_pc     = 0; // the game instruction whose fault asked for the readback (0: not a fault)
 	int      bit_before     = -1; // the page's live write-bitmap bit at the step (-1: none)
 	bool     written_before = false;
 	bool     pending_before = false;
@@ -1865,6 +1867,14 @@ struct ReadbackCauseState {
 	uint64_t               overflow = 0;
 	ReadbackCauseSample    last_download;
 	std::map<std::string, CauseAggregate> causes;
+	// [readback-cause-pc]: per game instruction (fault address), readbacks asked and main-queue waits.
+	struct PcEntry {
+		uint64_t readbacks = 0, waits = 0;
+		double   wait_ms = 0.0, max_ms = 0.0;
+		uint64_t last_vaddr = 0;
+	};
+	std::unordered_map<uint64_t, PcEntry> by_pc;
+	uint64_t readbacks = 0, readbacks_no_pc = 0;
 	uint64_t               n = 0, cls[6] {}, by_reason[8] {};
 	double                 ms = 0.0, cls_ms[6] {}, by_reason_ms[8] {};
 };
@@ -2300,6 +2310,20 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	    SyncToggle::FfCleanConfigured() || ExactRangesLog() || BitmapCleanAny() ||
 	    (SyncToggle::PeriodSeconds() != 0 && (SyncToggle::ModeMask() & SyncToggle::ModeFastFinish) != 0);
 	const bool cause_on    = ReadbackCauseEnabled() && async;
+	// [readback-cause-pc]: which game instruction asked for this readback (the fault that led here
+	// on this thread; taken once, so a readback that no fault started counts as "no fault").
+	const uint64_t cause_pc = ReadbackCauseEnabled() && !from_gpu_thread ? Common::HostException::TakeLastFaultPc() : 0;
+	if (ReadbackCauseEnabled() && !from_gpu_thread) {
+		std::lock_guard lock(g_cause.mutex);
+		g_cause.readbacks++;
+		if (cause_pc == 0) {
+			g_cause.readbacks_no_pc++;
+		} else {
+			auto& e = g_cause.by_pc[cause_pc];
+			e.readbacks++;
+			e.last_vaddr = vaddr;
+		}
+	}
 	bool       verify_step = false;
 	bool       verify_from_clean_read = false;
 	if (t_ff_verify_first) {
@@ -2316,7 +2340,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		std::chrono::steady_clock::time_point exec_begin;
 		m_scheduler.Context().GetGpu().SendCommandSync(
 		    [this, vaddr, size, is_write, from_gpu_thread, async, &wait_tick, &rm_reason,
-		     &exec_begin, &cause, cause_on, verify_step, verify_from_clean_read] {
+		     &exec_begin, &cause, cause_on, cause_pc, verify_step, verify_from_clean_read] {
 			    exec_begin  = std::chrono::steady_clock::now();
 			    t_rm_reason = 0;
 			    if (!v445s_report) [[likely]] {
@@ -2343,6 +2367,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			    if (cause.valid) {
 				    cause.is_write   = is_write;
 				    cause.wait_tick  = wait_tick;
+				    cause.guest_pc   = cause_pc;
 				    if (cause.reason == 5) {
 					    std::lock_guard lock(g_cause.mutex);
 					    g_cause.last_download = cause;
@@ -3873,7 +3898,13 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	} memo_store {slot, &buffer, vaddr, size, is_written, key_a, key_b, per_region};
 	// Timing every call cost ~2 % of the GPU thread (two performance-counter reads); SyncStats
 	// times the tracker walk only with KYTY_SYNC_STATS=1.
-	static const bool timed = std::getenv("KYTY_SYNC_STATS") != nullptr;
+	static const bool path_stats = std::getenv("KYTY_SYNC_STATS") != nullptr;
+	// [sync-stats] walk_total: it read 0.0 ms unless KYTY_SYNC_STATS was set (the timer only ran
+	// then). Now 1 sync in 16 per thread is timed and counted x16 (two clock reads per 16 syncs),
+	// so the line always says the tracker walk + upload time; KYTY_SYNC_STATS times every sync.
+	static thread_local uint32_t t_walk_sample = 0;
+	const bool                   sampled       = path_stats || (++t_walk_sample & 15u) == 0;
+	const bool                   timed         = sampled;
 	Common::Timer               walk_timer;
 	if (timed) {
 		walk_timer.Start();
@@ -3936,7 +3967,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 			window.Start();
 		}
 	}
-	RecordSync(size, is_written, static_cast<bool>(source), timed ? walk_timer.GetTimeS() : 0.0);
+	RecordSync(size, is_written, static_cast<bool>(source),
+	           timed ? walk_timer.GetTimeS() * (path_stats ? 1.0 : 16.0) : 0.0);
 	if (site != nullptr) {
 		site->ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 		                                             std::chrono::steady_clock::now() - site_start)
@@ -5535,6 +5567,12 @@ void BufferCache::ResolveReadbackCause(const ReadbackCauseSample& sample) {
 	entry.writer_behind +=
 	    sample.has_writer && sample.writer_tick > sample.known_tick ? sample.writer_tick - sample.known_tick : 0;
 	entry.cls[cls]++;
+	if (sample.guest_pc != 0) {
+		auto& pc = g_cause.by_pc[sample.guest_pc];
+		pc.waits++;
+		pc.wait_ms += sample.wait_ms;
+		pc.max_ms = std::max(pc.max_ms, sample.wait_ms);
+	}
 	g_cause.n++;
 	g_cause.ms += sample.wait_ms;
 	g_cause.cls[cls]++;
@@ -5581,6 +5619,28 @@ static void ReportReadbackCause(double seconds) {
 		             static_cast<double>(e.writer_behind) / count, key.c_str(), u(e.cls[CauseFalseRange]),
 		             u(e.cls[CauseFalseBitmap]), u(e.cls[CauseReal]), u(e.cls[CauseBefore]), u(e.cls[CauseUnknown]),
 		             u(e.cls[CauseNoWriter]));
+	}
+	{
+		// [readback-cause-pc]: the game instructions (host address of the recompiled/guest code that
+		// faulted; look it up in Ghidra) that ask for readbacks, by main-queue wait ms, then count.
+		std::vector<std::pair<uint64_t, ReadbackCauseState::PcEntry>> pcs(c.by_pc.begin(), c.by_pc.end());
+		std::sort(pcs.begin(), pcs.end(), [](const auto& a, const auto& b) {
+			return a.second.wait_ms != b.second.wait_ms ? a.second.wait_ms > b.second.wait_ms
+			                                            : a.second.readbacks > b.second.readbacks;
+		});
+		std::fprintf(stderr, "[readback-cause-pc] %.1fs: %llu readbacks (%.0f/s) from %zu game instructions, %llu without a fault\n",
+		             seconds, u(c.readbacks), static_cast<double>(c.readbacks) / std::max(seconds, 0.001), pcs.size(),
+		             u(c.readbacks_no_pc));
+		for (size_t i = 0; i < pcs.size() && i < top; i++) {
+			const auto& [pc, e] = pcs[i];
+			std::fprintf(stderr,
+			             "[readback-cause-pc]   #%zu pc 0x%012llx: %llu readbacks (%.0f/s), %llu waits %.1f ms (max %.1f) "
+			             "| last address 0x%012llx\n",
+			             i + 1, u(pc), u(e.readbacks), static_cast<double>(e.readbacks) / std::max(seconds, 0.001),
+			             u(e.waits), e.wait_ms, e.max_ms, u(e.last_vaddr));
+		}
+		c.by_pc.clear();
+		c.readbacks = c.readbacks_no_pc = 0;
 	}
 	c.causes.clear();
 	c.n = c.overflow = 0;

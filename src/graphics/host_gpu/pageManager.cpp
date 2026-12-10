@@ -33,6 +33,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #undef min
 #undef max
 #else
@@ -1446,6 +1447,29 @@ void FaultCensus::Report(void* context, Describe describe) {
 	              total, total - writes, writes, take(census->gpu_dirty), take(census->cpu_clean), take(census->untracked),
 	              take(census->gpu_thread), merged.size(), take(census->dropped));
 	text += line;
+	{
+		// Emulator protection faults (above) against every page fault of the process (the OS's
+		// count: soft faults, paging from disk/standby and these protection faults together), so
+		// the rest is ordinary paging.
+		double os_faults = -1.0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		static uint64_t          last_os = 0;
+		PROCESS_MEMORY_COUNTERS  pmc {};
+		if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)) != 0) {
+			const uint64_t now_os = pmc.PageFaultCount;
+			if (last_os != 0 && now_os >= last_os) os_faults = static_cast<double>(now_os - last_os) / s;
+			last_os = now_os;
+		}
+#endif
+		if (os_faults >= 0.0) {
+			std::snprintf(line, sizeof(line),
+			              "[fault-census]   page faults/s: process total %.0f | emulator protection %.0f (%.1f%%) | "
+			              "rest (OS paging, soft and hard) %.0f\n",
+			              os_faults, total, os_faults > 0.0 ? 100.0 * total / os_faults : 0.0,
+			              std::max(0.0, os_faults - total));
+			text += line;
+		}
+	}
 	{
 		std::vector<std::pair<uint32_t, std::array<uint64_t, 2>>> threads(by_thread.begin(), by_thread.end());
 		std::sort(threads.begin(), threads.end(), [](const auto& a, const auto& b) {

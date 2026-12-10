@@ -28,6 +28,14 @@
 
 namespace Common::HostException {
 
+static thread_local uint64_t t_last_fault_pc = 0;
+uint64_t TakeLastFaultPc() noexcept {
+	const uint64_t pc = t_last_fault_pc;
+	t_last_fault_pc   = 0;
+	return pc;
+}
+
+
 #if !defined(__APPLE__)
 
 static std::atomic<Handler> g_handler {nullptr};
@@ -187,6 +195,7 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 			default: info.access_violation_type = AccessViolationType::Unknown; break;
 		}
 		info.access_violation_vaddr = exception_record->ExceptionInformation[1];
+		t_last_fault_pc             = info.exception_address;
 	} else if (exception_record->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
 		info.type = ExceptionType::IllegalInstruction;
 	} else {
