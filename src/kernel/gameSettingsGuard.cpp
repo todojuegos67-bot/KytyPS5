@@ -652,7 +652,7 @@ void IntroLoop() {
 	auto       secs  = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
 	std::fprintf(stderr, "[intro] hilo de saltar intro en marcha (juego en 0x%llx)\n", (unsigned long long)g_base);
 	double   next_dump = 0, movie_at = -1, cut_at = -1;
-	uint32_t cuts = 0;
+	uint32_t cuts = 0, precuts = 0;
 	uint16_t cut_ent = 0xffff;
 	int32_t  last_ps = -1;
 	uint8_t  last_state = 0;
@@ -686,6 +686,34 @@ void IntroLoop() {
 			             t, rd ? "ok" : "FALLO", (unsigned long long)pair[0], (unsigned long long)pair[1], mode, req,
 			             boot_obj ? "ok" : "no", state, ps, ent, ent_st, name, skipb, cuts);
 		}
+		// v5 pre-cut (Ghidra): the boot Update queues the movie at 0x04905329: if the player is idle (state 0/8) it writes the
+		// path 0x0c140258 and state 1 directly (0x04905348), else it pushes into the ring +0x48 (count 0x0c1402e0) and state 8
+		// (0x04904c40) pops it into +0x40 and sets state 1. State 1 (0x04904a08) is the first thing that touches resources
+		// (path hash, file request via [obj+0x20]->vtbl+0x30 at 0x04904dbd -> state 2). Before it runs nothing is reserved: no
+		// file, no buffer (+0x28 is allocated in state 2 at 0x04904bbb), no movie entity (FUN_03e0b650 in state 3/4). State 8
+		// with an empty ring goes 9 (0x04904dd0) -> 0 idle (0x04904bdd) without touching entity or buffer. So: atomically
+		// 1 -> 8 for BootSequence; if the game thread already ran state 1 the exchange fails (state is 2) and the v4 cut below
+		// (entity byte +0x170 = 2) remains as the fallback, now also in state 5 (entity created, before PLAYING 6).
+		if (ps == 1 && is_boot && !Common::GameStarted::Started() && precuts < 8) {
+#if defined(_WIN32)
+			const LONG prev =
+			    InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(g_base + kMoviePlayerState), 8, 1);
+#else
+			const int32_t prev = __sync_val_compare_and_swap(reinterpret_cast<volatile int32_t*>(g_base + kMoviePlayerState), 1, 8);
+#endif
+			if (prev == 1) {
+				precuts++;
+				if (cut_at < 0) cut_at = t;
+				if (movie_at < 0) movie_at = t;
+				std::fprintf(stderr,
+				             "[intro] t=%.2f precorte: reproductor estado 1 -> 8 con \"%s\" antes de abrir el archivo (sin entidad, "
+				             "sin bufer, 0 fotogramas); arranque estado %u\n",
+				             t, name, state);
+				continue;
+			}
+			std::fprintf(stderr, "[intro] t=%.2f precorte tarde: el juego ya paso el estado 1 (ahora %d), queda el corte de respaldo\n",
+			             t, (int)prev);
+		}
 		if (movie_at < 0 && boot_obj && ps != 0 && is_boot && !Common::GameStarted::Started()) {
 			movie_at = t;
 			std::fprintf(stderr, "[intro] t=%.1f video de arranque en cola (%s): arranque estado %u, reproductor estado %d\n", t, name,
@@ -699,29 +727,32 @@ void IntroLoop() {
 				last_state = state;
 			}
 			// Cut: player state 6 (playing), BootSequence, entity still playing (not 2 = stopped / 7 = ended), once per entity.
-			if (ps == 6 && is_boot && ent_addr != 0 && ent != cut_ent && ent_st != 2 && ent_st != 7 &&
-			    !Common::GameStarted::Started() && cuts < 4) {
+			if ((ps == 5 || ps == 6) && is_boot && ent_addr != 0 && ent_st != 2 && ent_st != 7 &&
+			    !Common::GameStarted::Started() && cuts < 8) {
 				const uint8_t two = 2;
 				const bool    ok  = Write(ent_addr, &two, 1);
 				cuts++;
 				cut_ent = ent;
 				cut_at  = t;
 				std::fprintf(stderr,
-				             "[intro] t=%.1f corte: entidad de video %u [0x%llx] estado %u -> 2 (como el salto del juego 0x0229ff4d) %s\n", t,
+				             "[intro] t=%.1f corte de respaldo (reproductor estado %d): entidad de video %u [0x%llx] estado %u -> 2 (como el salto del juego 0x0229ff4d) %s\n", t, ps,
 				             ent, (unsigned long long)ent_addr, ent_st, ok ? "escrito" : "FALLO al escribir");
 			}
 			const bool idle = ps == 0;
-			if (cuts > 0 && idle && (state == 6 || !boot_obj)) {
-				std::fprintf(stderr, "[intro] saltado: reproductor libre y arranque en estado final %u (%.1f s tras el corte, %u corte(s))\n",
-				             state, t - cut_at, cuts);
+			const uint32_t all = cuts + precuts;
+			if (all > 0 && idle && (state == 6 || !boot_obj)) {
+				std::fprintf(stderr,
+				             "[intro] saltado: reproductor libre y arranque en estado final %u (%.1f s tras el corte, %u precorte(s) sin "
+				             "fotogramas, %u corte(s) de respaldo)\n",
+				             state, t - cut_at, precuts, cuts);
 				return;
 			}
-			if (cuts > 0 && t - cut_at > 15) {
+			if (all > 0 && t - cut_at > 15) {
 				std::fprintf(stderr, "[intro] tras el corte el reproductor no quedo libre en 15 s (reproductor %d, arranque %u): se deja seguir\n",
 				             ps, state);
 				return;
 			}
-			if (cuts == 0 && (idle || !boot_obj) && t - movie_at > 2) {
+			if (all == 0 && (idle || !boot_obj) && t - movie_at > 2) {
 				std::fprintf(stderr, "[intro] el video de arranque acabo solo sin corte (reproductor %d, arranque %u)\n", ps, state);
 				return;
 			}
@@ -734,7 +765,12 @@ void IntroLoop() {
 			std::fprintf(stderr, "[intro] el video de arranque no aparecio en 10 min: nada que saltar\n");
 			return;
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(movie_at >= 0 ? 16 : 50));
+		// State 1 lives one game frame: while the boot object is live and no game started, poll without sleeping (yield) so
+		// the 1 -> 8 exchange lands before the game thread runs state 1; bounded to the first 60 s.
+		if (boot_obj && !Common::GameStarted::Started() && t < 60)
+			std::this_thread::yield();
+		else
+			std::this_thread::sleep_for(std::chrono::milliseconds(movie_at >= 0 ? 16 : 50));
 	}
 }
 
