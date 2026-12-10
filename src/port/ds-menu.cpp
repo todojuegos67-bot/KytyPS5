@@ -3457,6 +3457,31 @@ bool MonitorHasMode(const char* id) {
 	return false;
 }
 
+// (12-10 e, el usuario) Al ELEGIR un modo en el lanzador: la Resolucion de salida por defecto del modo (Extremo / PS5
+// Calidad 3840x2160, Ultra / Rendimiento 2560x1440, Optimizado / PC bajos recursos 1920x1080). Si la pantalla no la ofrece
+// (4K sin DSR/VSR), la mayor 16:9 que tenga. Solo al elegir: despues el jugador la cambia y se respeta.
+std::string g_mode_res_note;
+void ApplyModeResolution(Settings* s, const std::string& mode) {
+	const std::string want = Ps5DefaultResolution(mode);
+	if (want.empty()) return;
+	std::vector<std::string> modes;
+	for (int i = 0; i < SDL_GetNumDisplayModes(0); ++i) {
+		SDL_DisplayMode m {};
+		if (SDL_GetDisplayMode(0, i, &m) == 0) modes.push_back(std::to_string(m.w) + "x" + std::to_string(m.h));
+	}
+	const std::string got = s->fullscreen ? Ps5PickResolution(want, modes) : want;
+	const std::string was = s->fullscreen ? s->resolution : std::to_string(s->width) + "x" + std::to_string(s->height);
+	if (s->fullscreen) {
+		s->resolution = got;
+	} else if (int w = 0, h = 0; std::sscanf(got.c_str(), "%dx%d", &w, &h) == 2) {
+		s->width = w, s->height = h;
+	}
+	g_mode_res_note = got != want ? want + " " + I18n::T("no disponible en tu pantalla (sin DSR/VSR): puesta") + " " + got : std::string();
+	std::printf("[modo-resolucion] modo %s: resolucion por defecto %s, pedida %s -> puesta %s%s\n", mode.c_str(), was.c_str(), want.c_str(),
+	            got.c_str(), got != want ? " (la pantalla no ofrece la pedida: la mayor disponible)" : "");
+	std::fflush(stdout);
+}
+
 // (10-28) Resolucion (F2 > Gráficos > Imagen): full screen, the desktop's or a monitor mode; window, its size.
 void ResolutionRow(Settings& s) {
 	static const char* sizes[] = {"1280x720", "1600x900", "1920x1080", "2560x1080", "2560x1440", "3440x1440", "3840x1600", "3840x2160"};
@@ -3821,10 +3846,11 @@ void Draw(float width, float height) {
 					{ // (modo-ps5) the PS5's two modes: every setting at once (Ps5ModeOf: Personalizado once any differs)
 						Ps5TrackEdits(&s, g_start_mode ? "lanzador" : "menu F2");
 						std::string ps5 = Ps5ModeOf(s);
-						if (ChoiceRow("Modo gráfico", true, kPs5Modes, kPs5ModeCount, ps5, "Extremo y PS5 Calidad: 4K. Ultra y Rendimiento: 1440p. Optimizado y bajos recursos: tu resolución. Con APLICAR CAMBIOS.")) {
+						if (ChoiceRow("Modo gráfico", true, kPs5Modes, kPs5ModeCount, ps5, "Al elegirlo pone la resolución: Extremo y PS5 Calidad 4K, Ultra y Rendimiento 1440p, Optimizado y bajos recursos 1080p. Luego puedes cambiarla.")) {
 							std::printf("[modo-ps5] %s: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", g_start_mode ? "lanzador" : "menu F2", ps5.c_str(),
 							            Ps5ModeOf(s).c_str(), s.detail.c_str(), s.reflections.c_str());
 							ApplyPs5Mode(&s, ps5, g_start_mode ? "lanzador" : "menu F2"); // (las filas de abajo se pintan despues: ya con los valores nuevos)
+							if (g_start_mode) ApplyModeResolution(&s, ps5);
 						}
 					}
 					ChoiceRow("Texturas", true, kTextureReduce, kTextureReduceCount, s.texture_reduce, "Tamaño de las texturas: Medio = la mitad, Bajo = un cuarto. Lo que más VRAM ahorra.");
@@ -5061,7 +5087,7 @@ void LauncherQuality(Settings& s) {
 		}
 		const bool  souls_in = s.souls_mode == "ligero" || s.souls_mode == "equilibrado" || s.souls_mode == "sin-tirones";
 		std::string ps5      = souls_in ? "souls:" + s.souls_mode : Ps5ModeOf(s);
-		if (LChoice("Modo gráfico", modes.data(), static_cast<int>(modes.size()), ps5, "Extremo y PS5 Calidad: 4K. Ultra y Rendimiento: 1440p. Optimizado y bajos recursos: tu resolución. Con APLICAR CAMBIOS.")) {
+		if (LChoice("Modo gráfico", modes.data(), static_cast<int>(modes.size()), ps5, "Al elegirlo pone la resolución: Extremo y PS5 Calidad 4K, Ultra y Rendimiento 1440p, Optimizado y bajos recursos 1080p. Luego puedes cambiarla.")) {
 			std::printf("[modo-ps5] lanzador: fila Modo grafico -> %s (antes %s / souls %s, detalle %s, reflejos %s)\n", ps5.c_str(),
 			            Ps5ModeOf(s).c_str(), s.souls_mode.c_str(), s.detail.c_str(), s.reflections.c_str());
 			if (ps5.rfind("souls:", 0) == 0) {
@@ -5075,7 +5101,14 @@ void LauncherQuality(Settings& s) {
 					s.souls_mode = "ninguno";
 				}
 				ApplyPs5Mode(&s, ps5, "lanzador"); // (las filas de abajo se pintan despues: ya con los valores nuevos)
+				ApplyModeResolution(&s, ps5);
 			}
+		}
+		if (!g_mode_res_note.empty()) { // (12-10 e) la pantalla no tiene la resolucion del modo: se dice
+			const float y = RowY();
+			ImGui::SetCursorScreenPos({g_lbox.at.x + U(14), y + U(4)});
+			ImGui::TextColored(kGoldL, "%s", g_mode_res_note.c_str());
+			RowEnd(y, 28);
 		}
 		if (FixedFg(s)) {
 			const float y = RowY();

@@ -2410,8 +2410,9 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 	s->bloom = s->vignette = s->eye_adapt = true;
 	s->motion_blur = s->dof = p->effects;
 	if (level == "ultra") s->vignette = false; // (11-30 / 12-01, el usuario) Ultra: viñeta quitada
-	// (12-10, el usuario) en TODOS los presets: desenfoque de movimiento, filtrado x16 y texturas extra nitidas siempre
-	s->motion_blur = true, s->af16 = true, s->texture_sharpness = "2";
+	// (12-10, el usuario) en TODOS los presets: filtrado x16 y texturas extra nitidas siempre; desenfoque de movimiento
+	// APAGADO por defecto (12-10 d, el usuario: "no lo quiero tildado"; el jugador puede encenderlo a mano)
+	s->motion_blur = false, s->af16 = true, s->texture_sharpness = "2";
 	if (level == "extremo") s->vignette = false; // (12-01, el usuario) Extremo: viñeta quitada (profundidad de campo y adaptación de la vista puestas, IBL Alta, Teselado Extremo)
 	s->game_settings = "gs_spot=1"; // (as every preset: the game's settings at their defaults, torch shadows off)
 	// (11-30, el usuario) La calidad general NO toca el reescalador (DLSS/FSR/XeSS) ni su calidad ni la resolucion 3D:
@@ -2461,6 +2462,32 @@ std::string Ps5ModeLabel(const std::string& mode) { // (modo-grafico manda) el n
 	for (int i = 1; i < kPs5ModeCount; i++)
 		if (mode == kPs5Modes[i].id) return kPs5Modes[i].label;
 	return {};
+}
+
+std::string Ps5DefaultResolution(const std::string& mode) {
+	// (12-10 e, el usuario) Resolucion de salida que pone el lanzador AL ELEGIR el modo (despues el jugador la cambia y se respeta)
+	if (mode == "extremo" || mode == "calidad") return "3840x2160";
+	if (mode == "ultra-1440" || mode == "rendimiento") return "2560x1440";
+	if (mode == "optimizado" || mode == "bajos-recursos") return "1920x1080";
+	return {};
+}
+
+std::string Ps5PickResolution(const std::string& want, const std::vector<std::string>& modes) {
+	// La pedida si la pantalla la ofrece (DSR/VSR incluidos); si no, la mayor 16:9 disponible por debajo; si no hay
+	// ninguna por debajo, la mayor disponible. Lista vacia (sin datos del monitor): la pedida.
+	int ww = 0, wh = 0;
+	if (want.empty() || modes.empty() || std::sscanf(want.c_str(), "%dx%d", &ww, &wh) != 2) return want;
+	std::string below, any;
+	int         bh = 0, ah = 0;
+	for (const auto& m: modes) {
+		int w = 0, h = 0;
+		if (std::sscanf(m.c_str(), "%dx%d", &w, &h) != 2) continue;
+		if (w == ww && h == wh) return want;
+		if (w * 9 != h * 16) continue;
+		if (h <= wh && h > bh) bh = h, below = m;
+		if (h > ah) ah = h, any = m;
+	}
+	return !below.empty() ? below : !any.empty() ? any : want;
 }
 
 std::string Ps5BaseResolution(const std::string& mode) {
@@ -2534,8 +2561,8 @@ bool Ps5Matches(const Settings& s, const Ps5Values& p) {
 	const auto z = [](const std::string& v) { return v.empty() || v == "0"; };
 	const bool base = s.ibl == p.ibl && s.tess == p.tess && s.texture_reduce == p.tex && s.quality == p.quality && s.shadows == p.shadows &&
 	                  s.shadows_far == p.shadows_far && s.draw_far == p.draw_far && s.detail == p.detail && s.reflections == p.reflections &&
-	                  s.object_fade == p.fade && s.motion_blur && s.dof == p.blur_dof && s.vignette && s.bloom && s.eye_adapt &&
-	                  s.af16 && s.texture_sharpness == "2"; // (12-10, el usuario) en todos los modos: desenfoque, x16, extra nitidas
+	                  s.object_fade == p.fade && s.dof == p.blur_dof && s.vignette && s.bloom && s.eye_adapt &&
+	                  s.af16 && s.texture_sharpness == "2"; // (12-10, el usuario) en todos los modos: x16, extra nitidas (el desenfoque lo elige el jugador)
 	if (!base) return false;
 	if (p.ultra) return s.aa_sharp == "alto";
 	if (!p.ps5) return true;
@@ -2560,7 +2587,7 @@ std::string Ps5QualitySig(const Settings& s) {
 	                            &s.reflections, &s.object_fade, &s.texture_sharpness, &s.aa_sharp, &s.rt_ss_refl, &s.rt_lamps, &s.godrays,
 	                            &s.ao, &s.torch})
 		g += *v + "|";
-	for (const bool b: {s.motion_blur, s.dof, s.vignette, s.bloom, s.eye_adapt, s.af16, s.rt_reflections, s.rt_particles, s.lens_flare})
+	for (const bool b: {s.dof, s.vignette, s.bloom, s.eye_adapt, s.af16, s.rt_reflections, s.rt_particles, s.lens_flare})
 		g += b ? '1' : '0';
 	return g;
 }
@@ -2606,8 +2633,8 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 		s->tess           = p->tess;
 		s->object_fade    = p->fade;
 		s->dof         = p->blur_dof;
-		// (12-10, el usuario) en TODOS los modos: desenfoque de movimiento, filtrado x16 y texturas extra nitidas siempre
-		s->motion_blur = true, s->af16 = true, s->texture_sharpness = "2";
+		// (12-10, el usuario) en TODOS los modos: filtrado x16 y texturas extra nitidas siempre; desenfoque APAGADO (12-10 d)
+		s->motion_blur = false, s->af16 = true, s->texture_sharpness = "2";
 		s->vignette = s->bloom = s->eye_adapt = true;
 		if (p->ultra) s->aa_sharp = "alto"; // (Nitidez AA "alto": "ultra" da halos en bordes)
 		if (p->ps5) {
@@ -2657,7 +2684,7 @@ void ApplyPreset(Settings* s, const std::string& preset) {
 		s->object_fade    = "alto";
 		s->reflections    = "alto";
 	};
-	const auto post_on = [&]() { s->motion_blur = s->dof = s->vignette = s->bloom = s->eye_adapt = true; };
+	const auto post_on = [&]() { s->motion_blur = false, s->dof = s->vignette = s->bloom = s->eye_adapt = true; };
 	s->rt_light          = "0"; // (10-26) gone
 	s->ambient_occlusion = "0";
 	s->game_settings = "gs_spot=1"; // (11-28) en todos los modos: ajustes del juego predeterminados, sombras de antorchas No
@@ -2991,7 +3018,8 @@ std::vector<std::string> Optimize(const PcInfo& pc, Settings* s) {
 	s->quality        = cpu >= 85 ? "standard" : cpu >= 70 ? "high" : "low"; // draw distance: the CPU
 	s->af16           = gpu >= 18;
 	s->texture_sharpness = "1";
-	s->motion_blur = s->dof = s->vignette = s->bloom = s->eye_adapt = true;
+	s->dof = s->vignette = s->bloom = s->eye_adapt = true;
+	s->motion_blur = false; // (12-10 d) desenfoque apagado por defecto
 	s->pure_game = false;
 	// The RAM (16 GB or less: the launcher's 16 GB profile; textures and distance at most Alto).
 	s->ram16_boost = false; // (11-13) option removed

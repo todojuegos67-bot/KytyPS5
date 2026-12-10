@@ -407,6 +407,13 @@ void TestLaunch() {
 			CHECK(EnvOf(p, "KYTY_FLIP_FPS") == (std::string(mode) == "equilibrado" ? "45" : "30"));
 		}
 	}
+	// (12-10 e) La resolucion pedida o, sin ella (4K sin DSR), la mayor 16:9 por debajo
+	CHECK(Port::Ps5PickResolution("3840x2160", {"1920x1080", "2560x1440", "3840x2160"}) == "3840x2160");
+	CHECK(Port::Ps5PickResolution("3840x2160", {"1280x720", "1920x1080", "2560x1440", "3440x1440"}) == "2560x1440");
+	CHECK(Port::Ps5PickResolution("1920x1080", {"1280x720", "2560x1440"}) == "1280x720");
+	CHECK(Port::Ps5PickResolution("1920x1080", {}) == "1920x1080");
+	CHECK(Port::Ps5DefaultResolution("personalizado").empty());
+	CHECK(!Port::Settings {}.motion_blur);
 	// (12-10 b) Cada Modo grafico: 3D y salida del reescalador, con pantalla 1440 y con DSR 4K; Ultra 1440p y PS5 Rendimiento
 	// nunca a 2160, aunque el settings.ini traiga una 3D vieja de 2160.
 	for (const char* scr: {"2560x1440", "3840x2160"}) {
@@ -419,6 +426,13 @@ void TestLaunch() {
 			Port::ApplyPs5Mode(&x, m.id, "test");
 			CHECK(x.render3d == m.h);
 			CHECK(Port::Ps5Fixed3D(m.id) == m.h);
+			CHECK(!x.motion_blur && x.af16 && x.texture_sharpness == "2"); // (12-10 d) desenfoque apagado en todos los modos
+			CHECK(Port::Ps5ModeOf(x) == m.id);
+			x.motion_blur = true; // el jugador lo enciende: se respeta y el modo sigue siendo el mismo
+			CHECK(Port::Ps5ModeOf(x) == m.id);
+			// (12-10 e) resolucion por defecto al elegir el modo en el lanzador; ApplyPs5Mode no toca la salida
+			CHECK(x.resolution == scr);
+			CHECK(Port::Ps5DefaultResolution(m.id) == (m.h == 2160 ? "3840x2160" : m.h == 1440 ? "2560x1440" : "1920x1080"));
 			// (12-10 c) Optimizado / PC bajos recursos: sin resolucion propia (3D 0, salida = la pantalla del jugador), sin cifra en el nombre
 			const int want = m.h != 0 ? m.h : (std::string(scr) == "3840x2160" ? 2160 : 1440);
 			CHECK(Port::Ps5RenderHeight(m.id, 2160) == (m.h != 0 ? m.h : 2160));
