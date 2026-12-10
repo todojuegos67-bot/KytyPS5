@@ -66,6 +66,10 @@ inline void InformeFases() {
 }
 
 inline void Informe() {
+	// (12-10) El reloj solo 1 de cada 256 llamadas: antes steady_clock::now() (QPC) en cada dispatch, ~1.500/fot en el
+	// hilo de render (parte de "resto" en [dispatch-fases]). La linea sigue saliendo cada ~5 s (127.000 dispatches/s).
+	static uint32_t llamadas = 0;
+	if ((++llamadas & 255u) != 0) return;
 	const uint64_t ahora = static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 	if (g_ultimo_ms == 0) g_ultimo_ms = ahora;
