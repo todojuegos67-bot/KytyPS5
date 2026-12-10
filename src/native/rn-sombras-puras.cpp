@@ -103,6 +103,11 @@
 
 // (12-10zc) PielPuraObtenerSalida desde el hilo del juego: APAGADO por defecto (crash 20261210-100838-930: ObtainBuffer ->
 // CreateBuffer -> Buffer::CopyFrom graba en el command buffer del render desde otro hilo). KYTY_SOMBRAS_OBTENER=1 lo enciende.
+// (12-10ze) Diferidas al hilo de render (12-10zd): KYTY_SOMBRAS_TARDE=0 las apaga (vuelve a fijar al juego) sin compilar.
+static bool SombrasTardeOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_TARDE"); return v == nullptr || v[0] != '0'; }();
+	return on;
+}
 [[maybe_unused]] static bool SombrasObtenerOn() {
 	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_OBTENER"); return v != nullptr && v[0] == '1'; }();
 	return on;
@@ -3100,8 +3105,3 @@ void Instalar() {
 }
 
 } // namespace SombrasPuras
-// (12-10ze) Diferidas al hilo de render (12-10zd): KYTY_SOMBRAS_TARDE=0 las apaga (vuelve a fijar al juego) sin compilar.
-static bool SombrasTardeOn() {
-	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_TARDE"); return v == nullptr || v[0] != '0'; }();
-	return on;
-}
