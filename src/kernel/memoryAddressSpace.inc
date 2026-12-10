@@ -1849,9 +1849,11 @@ private:
 	// 0x80_0000_0000 and 64 GiB right above it stay free until the device is made (ReleaseFrameGenAddressHole).
 	// KYTY_RESERVE_CEILING=<hex> overrides the ceiling (0 = none).
 	static bool StreamlineWanted() {
-		if (Config::Ps5ProEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::DLSS) return true;
+		// Same condition Dlssg::Init uses to load sl.interposer (dlssg.cpp): NOT tied to --trinity, so the TAA-upscale
+		// path in PS5 base mode (KYTY_WOLV_UPSCALE_TAA, d61bf58) also gets the ceiling and the hole.
+		if (Config::UpscalersEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::DLSS) return true;
 		const char* backend = std::getenv("KYTY_FRAMEGEN_BACKEND");
-		return backend != nullptr && std::strcmp(backend, "dlssg") == 0;
+		return backend != nullptr && (std::strcmp(backend, "dlssg") == 0 || std::strcmp(backend, "dlss") == 0);
 	}
 
 public:
