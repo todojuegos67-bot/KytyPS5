@@ -751,7 +751,11 @@ static bool ShareWriteFaultsEnabled() {
 static uint64_t ShareWriteMaxBytes() {
 	static const uint64_t bytes = [] {
 		const char* value = std::getenv("KYTY_SHARE_WRITE_MAX_KB");
-		return (value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {4096}) * 1024u;
+		// 32 MB: medir-todo-3 (b2288ca) showed the buffer behind the 0x3d9a453 waits is
+		// 0x11aedb0000+0x13b0000 (19.7 MB, the cache buffer around the dispatch
+		// f2f81fa4e946c837's <64K bindings), which the old 4 MB cap refused without a word.
+		// Larger heaps (98 MB 0x11a8b30000, the 2.7 GB sparse 0x1210000000) stay out.
+		return (value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {32768}) * 1024u;
 	}();
 	return bytes;
 }
@@ -764,6 +768,15 @@ bool BufferCache::VoteShared(BufferId id, bool is_write) {
 	const auto begin = old.CpuAddress();
 	const auto size  = old.Size();
 	const bool write_vote = is_write && ShareWriteFaultsEnabled() && size <= ShareWriteMaxBytes();
+	if (is_write && ShareWriteFaultsEnabled() && !old.IsShared() && !write_vote) {
+		// Once per buffer: why a game write to GPU-written pages cannot share it.
+		static std::unordered_set<uint64_t> told; // GPU thread only (ReadMemoryStep)
+		if (told.insert(begin).second && told.size() < 64u) {
+			std::fprintf(stderr, "[share-write] 0x%llx+%llu KB: too big to share (max %llu KB)\n",
+			             static_cast<unsigned long long>(begin), static_cast<unsigned long long>(size >> 10u),
+			             static_cast<unsigned long long>(ShareWriteMaxBytes() >> 10u));
+		}
+	}
 	if (old.IsShared() || (size > SharedBufferMaxBytes() && !write_vote) || begin % 4096u != 0 ||
 	    size % 4096u != 0) {
 		return false;
