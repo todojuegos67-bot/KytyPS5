@@ -162,8 +162,8 @@ const GraphicsMode kGraphicsModes[] = {
     {"ultra", "Ultra", 0, "2160"},
     {"ps5-calidad", "PS5 Calidad", 1, "2160"},
     {"ps5-rendimiento", "PS5 Rendimiento", 2, "1440"},
-    {"optimizado", "Optimizado", 3, "1080"},
-    {"bajos-recursos", "PC bajos recursos", 4, "720"},
+    // "Optimizado" (1080) and "PC bajos recursos" (720) removed: the user's logs showed no gain over PS5 Rendimiento
+    // (the port is limited by the emulator, not by the 3D resolution). Old settings.ini values map to PS5 Rendimiento.
 };
 const int kGraphicsModeCount = static_cast<int>(sizeof(kGraphicsModes) / sizeof(kGraphicsModes[0]));
 
@@ -592,6 +592,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("sincronizacion", &s->present_mode);
 	boolean("ocultar_cursor", &s->hide_cursor);
 	str("modo_grafico", &s->graphics_mode);
+	if (s->graphics_mode == "optimizado" || s->graphics_mode == "bajos-recursos") s->graphics_mode = "ps5-rendimiento";
 	if (s->graphics_mode == "ultra" || s->graphics_mode == "ps5-calidad" || s->graphics_mode == "ps5-rendimiento" ||
 	    s->graphics_mode == "optimizado" || s->graphics_mode == "bajos-recursos")
 		ApplyGraphicsMode(s, s->graphics_mode); // (the rows below, when saved, win)
