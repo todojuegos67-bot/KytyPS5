@@ -670,7 +670,7 @@ void IntroLoop() {
 	//    the pre-cut stays optional (KYTY_WOLV_SKIP_INTRO_PRECUT=1). The log lists every live movie entity for 60 s (state,
 	//    flags, frame/frames, fps) to see which entity draws the title background.
 	const char* pce       = std::getenv("KYTY_WOLV_SKIP_INTRO_PRECUT");
-	const bool  precut_on = pce != nullptr && pce[0] == '1';
+	const bool  precut_on = pce == nullptr || pce[0] != '0'; // default ON: the state-5 cut does not stick (the game rewrites the entity state; log 80364d4 showed the video playing 860 frames)
 	std::fprintf(stderr, "[intro] modo: %s\n", precut_on ? "precorte 1->8 (KYTY_WOLV_SKIP_INTRO_PRECUT=1)" : "corte de la entidad al crearse (estado 5)");
 	double next_ents = 0;
 	bool   done      = false; // after "saltado" keep listing the movie entities until t = 60 s (title background)
