@@ -1208,6 +1208,42 @@ struct TexUlts {
 };
 TexUlts               g_tex_ult;
 thread_local bool t_era_nat = false; // (12-10z) el draw en curso fue nativo en el fotograma anterior (espera acotada)
+// (12-10za) ESPERA CORTA para motivos PASAJEROS (skin_gpu sin salida aun publicada, malla aun subiendose) de un draw que
+// ya era nativo: en vez de fijarlo al juego para siempre se reintenta la busqueda hasta kEspNs (yield, sin candados
+// tomados), como la espera del cerrojo y la de la textura ocupada. Cupo por fotograma (kEspCupo esperas, todas las
+// cascadas) para que nunca sume mas de ~2 ms al hilo del juego: sin tirones.
+thread_local uint32_t t_fot = 0;
+constexpr uint32_t    kEspCupo = 4;
+constexpr uint64_t    kEspNs   = 500000u;
+std::atomic<uint64_t> g_esp_cupo {0};      // (fotograma << 8) | esperas usadas
+std::atomic<uint64_t> g_esp_skin[2] {};    // [0] conseguida, [1] no
+std::atomic<uint64_t> g_esp_malla[2] {};
+std::atomic<uint64_t> g_esp_sin_cupo {0};
+std::atomic<uint64_t> g_malla_era_nat[6] {}; // (diagnostico) sin_malla de un draw que era nativo, por MallaNativa::EstadoRango
+bool TomaCupo() {
+	uint64_t v = g_esp_cupo.load(std::memory_order_relaxed);
+	for (;;) {
+		const bool mismo = (v >> 8u) == t_fot;
+		if (mismo && (v & 0xffu) >= kEspCupo) {
+			g_esp_sin_cupo.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		const uint64_t nv = mismo ? v + 1u : (uint64_t {t_fot} << 8u) | 1u;
+		if (g_esp_cupo.compare_exchange_weak(v, nv, std::memory_order_relaxed)) return true;
+	}
+}
+template <class F>
+auto Reintenta(F f, std::atomic<uint64_t>* cuenta) -> decltype(f()) {
+	auto r = f();
+	if (static_cast<bool>(r) || !t_era_nat || !TomaCupo()) return r;
+	const uint64_t fin = RnEnvio::AhoraNs() + kEspNs;
+	do {
+		std::this_thread::yield();
+		r = f();
+	} while (!static_cast<bool>(r) && RnEnvio::AhoraNs() < fin);
+	cuenta[static_cast<bool>(r) ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+	return r;
+}
 constexpr uint32_t    kTexUltFot = 4; // (K=3 en vuelo + 1: aun fijada por alguna lista)
 constexpr uint32_t    kTexBusca  = 30; // (12-09k) cada cuantos fotogramas se rehace la busqueda aunque la ultima siga viva
 std::atomic<uint64_t> g_tex_reusada {0};
@@ -1798,8 +1834,9 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	if (!Lee(m3e0, mat + 0x3e0)) return mal(MOtro);
 	if (!Rasterizado(s, m3e0 == 2 ? 2u : m3e0 == 1 ? 1u : 0u, d)) return mal(MRas);
 	uint64_t                 ibytes = 0;
-	const MallasPuras::Vista vi     = MallasPuras::BuscarRanura(cmesh, 0, &ibytes);
+	const MallasPuras::Vista vi     = Reintenta([&] { return MallasPuras::BuscarRanura(cmesh, 0, &ibytes); }, g_esp_malla);
 	if (!vi) {
+		if (t_era_nat) g_malla_era_nat[5].fetch_add(1, std::memory_order_relaxed);
 		// (12-09e) el bloque existe (alta en 0xaa06a0) pero con KYTY_MALLAS_PURAS=1 solo va al Preparer en el primer Lookup
 		// del emulador: se pide ya desde aqui (lectura de la RAM del juego a su VkBuffer propio, en el Preparer).
 		MallasPuras::PedirRanura(cmesh, 0);
@@ -1831,8 +1868,9 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			if (d.v2b[f] != VK_NULL_HANDLE) d.vb = d.v2b[f];
 		if (d.vb == VK_NULL_HANDLE) return mal(MMalla);
 	} else if (modo_v == 0) {
-		const MallasPuras::Vista vv = MallasPuras::Buscar(vbase, vbytes); // (posicion estatica de la CMesh)
+		const MallasPuras::Vista vv = Reintenta([&] { return MallasPuras::Buscar(vbase, vbytes); }, g_esp_malla); // (posicion estatica de la CMesh)
 		if (!vv) {
+			if (t_era_nat) g_malla_era_nat[std::min<uint32_t>(MallaNativa::EstadoRango(vbase, vbytes), 4u)].fetch_add(1, std::memory_order_relaxed);
 			MallasPuras::Pedir(vbase, vbytes); // (12-09e) al Preparer ya, sin esperar al draw del emulador
 			k.malla_vb.fetch_add(1, std::memory_order_relaxed);
 			return mal(MMalla);
@@ -1868,7 +1906,9 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		// kPielVentana fotogramas cuando el dispatch de este fotograma no pasa por Alta, pero escribe el MISMO rango de la GPU:
 		// mientras Muere no lo saque, el VkBuffer de la tabla es el que lee el draw del juego (misma pose, 12-09j).
 		(void)piel_sel;
-		if (!PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por)) {
+		// (12-10za) era nativa y su salida murio (Muere -> re-pedida): espera corta a que el hilo de render la publique
+		// (ResolverPedidas, ahora con ObtainBuffer como el draw del juego), en vez de fijarla al juego para siempre.
+		if (!Reintenta([&] { return PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por); }, g_esp_skin)) {
 			const SkinMot sm = por == PielSombras::Por::Bytes ? SkBytes : por == PielSombras::Por::Vieja ? SkVieja : por == PielSombras::Por::Alinea ? SkAlinea : SkTabla;
 			g_skin_mot[sm].fetch_add(1, std::memory_order_relaxed);
 			t_asitio = AsSkin0 + static_cast<uint32_t>(sm);
@@ -2008,7 +2048,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 				return malps(PmUv);
 			}
 			const uint64_t           uvbytes = uint64_t {uvv[2] - 1u} * uvs + eb;
-			const MallasPuras::Vista vu      = MallasPuras::Buscar(uvb, uvbytes);
+			const MallasPuras::Vista vu      = Reintenta([&] { return MallasPuras::Buscar(uvb, uvbytes); }, g_esp_malla);
 			if (!vu) {
 				MallasPuras::Pedir(uvb, uvbytes);
 				k.malla_vb.fetch_add(1, std::memory_order_relaxed);
@@ -2046,7 +2086,9 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 struct Estab {
 	uint32_t fot = 0, juego_hasta = 0;
 	uint8_t  caidas = 0, cambios = 0; // (12-10z) cambios nativo <-> juego en fotogramas seguidos (vida de la clave)
+	uint8_t  listos = 0;              // (12-10za) fotogramas SEGUIDOS en que el nativo estaba listo sin ser aun nativo
 	bool     nat    = false;
+	bool     promo  = false; // (12-10za) ya paso juego -> nativo una vez (la promocion unica)
 };
 struct Estabs {
 	std::mutex                          mx;
@@ -2058,7 +2100,13 @@ struct Estabs {
 	std::atomic<uint64_t>               vueltas {0};
 	std::atomic<uint64_t>               estable {0}; // (12-10z) tercer cambio o mas de una misma clave (tiene que ser 0)              // (12-10z) vuelta a nativo de una clave que cayo (0)
 	std::atomic<uint64_t>               cascada_draws {0}, cascada_n {0}; // (12-10z) devueltas enteras al juego
+	std::atomic<uint64_t>               promos {0}, aplazados {0}; // (12-10za) promociones unicas juego -> nativo; draws listos aplazados
+	std::atomic<uint32_t>               muestras {0};               // (12-10za) muestras de ALTERNANCIA EN ESTADO ESTABLE
 };
+// (12-10za) PROMOCION UNICA: una clave que aun no fue nativa empieza en el juego y pasa a nativo solo tras kListos
+// fotogramas SEGUIDOS con el nativo listo (salida de skinning publicada, malla subida, textura...). Asi lo que esta a medio
+// llegar (primera vez de una malla, skinning aun sin publicar) no entra en nativo para caer al fotograma siguiente.
+constexpr uint8_t kListos = 2;
 Estabs             g_es;
 // (12-09j) RETENCION CORTA y solo donde el resultado puede ser distinto. Log 130829: 30..960 fotogramas doblando en cada
 // recaida dejaban 269.856 draws retenidos en el juego. El parpadeo venia de alternar con resultados DISTINTOS (pose de otro
@@ -2092,15 +2140,38 @@ bool Anotar(Cas& s, uint64_t e) {
 	}
 	t_mot          = MOtro;
 	t_asitio       = AsN;
-	t_era_nat      = ant.nat && ant.fot != 0 && ant.fot != fot && ant.fot + 1u >= fot;
-	const bool nat = AnotarDraw(s, e);
-	t_era_nat      = false;
+	t_era_nat          = ant.nat && ant.fot != 0 && ant.fot != fot && ant.fot + 1u >= fot;
+	t_fot              = fot;
+	const size_t n_dib = s.dib.size();
+	bool         nat   = AnotarDraw(s, e);
+	t_era_nat          = false;
 	const bool seguido = ant.fot != 0 && ant.fot != fot && ant.fot + 1u >= fot;
 	std::lock_guard lk(g_es.mx);
 	Estab&          st = g_es.m[clave];
+	if (ant.fot == fot) { // (la misma clave otra vez en este fotograma: lo que ya se decidio)
+		if (nat && !ant.nat && s.dib.size() > n_dib) s.dib.resize(n_dib), nat = false;
+		return nat;
+	}
+	if (!ant.nat && !ant.promo) { // (12-10za) aun sin promocionar: al juego hasta kListos fotogramas seguidos listos
+		st.listos = nat ? static_cast<uint8_t>(seguido && ant.listos != 0 ? std::min<uint32_t>(ant.listos + 1u, 255u) : 1u) : 0u;
+		if (nat && st.listos < kListos) {
+			if (s.dib.size() > n_dib) s.dib.resize(n_dib); // (lo fijado va a la lista y se suelta al reciclarla: sin coste)
+			g_es.aplazados.fetch_add(1, std::memory_order_relaxed);
+			nat = false;
+		} else if (nat) {
+			st.promo = true;
+			g_es.promos.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 	if (seguido && ant.nat != nat) {
 		st.cambios = static_cast<uint8_t>(st.cambios < 255 ? st.cambios + 1 : 255);
-		if (st.cambios > 2) g_es.estable.fetch_add(1, std::memory_order_relaxed); // (juego -> nativo al cargar, nativo -> juego fijo: 2)
+		if (st.cambios > 2) {
+			g_es.estable.fetch_add(1, std::memory_order_relaxed); // (juego -> nativo al cargar, nativo -> juego fijo: 2)
+			if (g_es.muestras.fetch_add(1, std::memory_order_relaxed) < 8u) // (12-10za) diagnostico de las que quedan
+				std::printf("[sombras-puras] (12-10za) ALTERNANCIA ESTABLE: clave %016llx cascada %d cambios %u a %s motivo %s | ant fot %u "
+				            "nat %d caidas %u promo %d | fot %u\n", static_cast<unsigned long long>(clave), s.c, st.cambios,
+				            nat ? "nativo" : "juego", nat ? "-" : kMotivo[t_mot], ant.fot, ant.nat ? 1 : 0, ant.caidas, ant.promo ? 1 : 0, fot);
+		}
 		g_es.alt[nat ? MotivosN : t_mot].fetch_add(1, std::memory_order_relaxed);
 		if (!nat && (t_mot == MAnimada || t_mot == MSkinGpu)) g_alt_sitio[t_asitio < AsN ? t_asitio : AsN].fetch_add(1, std::memory_order_relaxed);
 		if (!nat && t_mot == MPs) { // (12-09k) alternancias de PS por motivo y por hash
@@ -2584,6 +2655,16 @@ void Informe() {
 			            U(g_es.estable), U(g_es.vueltas), a3 == 0 ? " ninguna" : al, U(g_es.cascada_n), U(g_es.cascada_draws),
 			            U(SombrasPurasDestino::g_espera[0]), U(SombrasPurasDestino::g_espera[1]), U(g_tex_espera[0]), U(g_tex_espera[1]),
 			            U(g_anim_por_cache), U(PielSombras::g_repedidas));
+			// (12-10za) promocion unica y esperas cortas de los motivos pasajeros
+			std::printf("[sombras-puras] (12-10za) PROMOCIONES UNICAS juego -> nativo %llu (tras %u fotogramas seguidos listos; draws listos "
+			            "aplazados %llu) | espera corta de un draw nativo: skin_gpu conseguida %llu, no %llu | sin_malla conseguida %llu, no "
+			            "%llu | sin cupo %llu | sin_malla de un draw nativo por estado del bloque: fuera %llu, corto %llu, subiendose %llu, "
+			            "fallido %llu, liberado %llu, indices %llu | piel-sombras: re-pedidas resueltas con ObtainBuffer %llu, cascadas "
+			            "devueltas sin destino (ver arriba) %llu\n",
+			            U(g_es.promos), static_cast<unsigned>(kListos), U(g_es.aplazados), U(g_esp_skin[0]), U(g_esp_skin[1]),
+			            U(g_esp_malla[0]), U(g_esp_malla[1]), U(g_esp_sin_cupo), U(g_malla_era_nat[0]), U(g_malla_era_nat[1]),
+			            U(g_malla_era_nat[2]), U(g_malla_era_nat[3]), U(g_malla_era_nat[4]), U(g_malla_era_nat[5]),
+			            U(PielSombras::g_obtenidas), U(g_es.cascada_n));
 		}
 		std::printf("[sombras-puras] PS desconocidos (motivo PS, FNV hasta s_endpgm (dwords)=draws acumulados; buscar en E:\\dsdump):%s\n",
 		            at == 0 ? " ninguno" : vsl);

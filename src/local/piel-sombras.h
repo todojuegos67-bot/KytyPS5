@@ -118,6 +118,12 @@ inline void Alta(uint64_t base, uint64_t fot, VkBuffer buf, VkDeviceSize offset,
 // de la cola: con la rama de CPU de CopyLinear el bufer quedaria viejo frente a la RAM y el nativo no lo sube).
 inline constexpr uint64_t kSoloGpu = uint64_t {1} << 63u;
 inline std::atomic<uint64_t> g_repedidas {0}; // (12-10n) salidas re-pedidas al morir su VkBuffer
+// (12-10za) kObtener (bit 62): re-pedida al MORIR su VkBuffer (GC / retiro / paso a RAM de la cache). Si ningun bufer
+// registrado cubre ya el rango, ResolverPedidas hace ObtainBuffer(base, bytes) como el draw del juego (sube de la RAM lo que
+// la cache descargo al retirarlo: la misma pose que veria el juego) en vez de esperar a que alguien lo vuelva a crear
+// (hasta 8 fotogramas sin salida = la sombra caia al juego y quedaba fija: 166 claves en el log 20261210-092707-876).
+inline constexpr uint64_t    kObtener = uint64_t {1} << 62u;
+inline std::atomic<uint64_t> g_obtenidas {0};
 // (BufferCache::DeleteBuffer, hilo de render) el VkBuffer deja de ser el de su rango: nadie mas lo coge.
 inline void Muere(VkBuffer buf) {
 	Tabla&          g = G();
@@ -130,7 +136,7 @@ inline void Muere(VkBuffer buf) {
 			// dispatch del hilo de render, publica el bufer de la cache que lo cubre ahora = el que lee el draw del juego).
 			// Antes la sombra lo descubria al fallar ("sin salida en piel-sombras") y caia al juego 1-2 fotogramas: alternancia.
 			if (g.pedidas.size() < 4096) {
-				g.pedidas[it->first] = it->second.bytes | kSoloGpu; // (12-10z: solo escrito por la GPU)
+				g.pedidas[it->first] = it->second.bytes | kObtener; // (12-10za: como el draw del juego; antes kSoloGpu)
 				g.hay_pedidas.store(true, std::memory_order_release);
 				g_repedidas.fetch_add(1, std::memory_order_relaxed);
 			}

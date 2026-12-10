@@ -687,9 +687,16 @@ void ResolverPedidas(RenderContext& context) {
 		else reint.emplace(base, Reint {bf, fot});
 	}
 	for (auto ri = reint.begin(); ri != reint.end();) {
-		const uint64_t base = ri->first, bf = ri->second.bytes, bytes = bf & ~PielSombras::kSoloGpu;
+		const uint64_t base = ri->first, bf = ri->second.bytes, bytes = bf & ~(PielSombras::kSoloGpu | PielSombras::kObtener);
 		Buffer* b = nullptr;
 		if (base != 0 && bytes != 0) b = cache.GetBufferIfLive(cache.RegisteredBuffer(base, bytes));
+		if (b == nullptr && base != 0 && bytes != 0 && (bf & PielSombras::kObtener) != 0) {
+			// (12-10za) murio su VkBuffer y nadie lo ha vuelto a crear: lo que haria el draw del juego (ObtainBuffer sube de
+			// la RAM, que la cache dejo al dia al retirarlo); luego el registrado que lo cubre, como siempre.
+			(void)cache.ObtainBuffer(base, bytes, false, false);
+			b = cache.GetBufferIfLive(cache.RegisteredBuffer(base, bytes));
+			if (b != nullptr) PielSombras::g_obtenidas.fetch_add(1, std::memory_order_relaxed);
+		}
 		if (b == nullptr || base < b->CpuAddress() || base - b->CpuAddress() + bytes > b->Size() || cache.IsRegionCpuModified(base, bytes) ||
 		    ((bf & PielSombras::kSoloGpu) != 0 && !cache.IsRegionGpuModified(base, bytes))) {
 			if (ri->second.desde + kReintento <= fot) {
