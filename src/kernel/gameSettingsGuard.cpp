@@ -613,9 +613,13 @@ void Loop() {
 //  pair {FUN_0229fd10, this} at 0x0a1aa510 / 0x0a1aa518 and clears this+0xd. FUN_0229fd10 = the player's skip:
 //  `mov byte [rdi+0xd],1`. Update FUN_0229fea0: this+0xd set -> movie entity state (+0x170) = 2 -> stops the prompt
 //  (FUN_0383b580) and asks the next mode (_DAT_09d251b0 = 4). Current mode: _DAT_09d251a8.
+//  FIX (v2): FUN_0229f920 is NOT in the vtable of 0x09d251d8. That vtable (0x09105828) ends at 0x091058b0; the one at
+//  0x091058c8 (OnEnter +0x20 = FUN_0229f920, OnExit FUN_0229fd20, Update +0x38 = FUN_0229fea0) belongs to the mode object
+//  0x09d25608 (vtable stored at 0x00e23058). So `this` of the skip pair and the skip byte is 0x09d25608 (+0xd = 0x09d25615);
+//  the old check compared pair[1] with 0x09d251d8 and never matched. Update clears +0xd after handling it (0x0229ffb2).
 //  So the emulator does what the skip button does: while that callback pair is the live one, this+0xd = 1 (once per
 //  run, only before the first mode change; no game code touched).
-constexpr uint64_t kIntroMode = 0x09d251d8, kIntroSkipCb = 0x0229fd10, kIntroCbPair = 0x0a1aa510;
+constexpr uint64_t kIntroMode = 0x09d25608, kIntroSkipCb = 0x0229fd10, kIntroCbPair = 0x0a1aa510;
 constexpr uint64_t kModeCur = 0x09d251a8, kModeReq = 0x09d251b0;
 
 void IntroLoop() {
@@ -624,6 +628,7 @@ void IntroLoop() {
 	double     seen_at = -1;
 	int32_t    mode_at = -1, req_at = -1;
 	uint32_t   writes  = 0;
+	bool       warned  = false;
 	for (;;) {
 		const double t = secs();
 		if (seen_at < 0 && t > 600) {
@@ -635,6 +640,11 @@ void IntroLoop() {
 		const bool live = Read(g_base + kIntroCbPair, pair, sizeof(pair)) && pair[0] == g_base + kIntroSkipCb && pair[1] == g_base + kIntroMode;
 		Get(g_base + kModeCur, &mode);
 		Get(g_base + kModeReq, &req);
+		if (pair[0] == g_base + kIntroSkipCb && pair[1] != g_base + kIntroMode && !warned) {
+			warned = true;
+			std::fprintf(stderr, "[intro] aviso: salto del juego activo con otro objeto 0x%llx (esperado juego+0x%llx)\n", (unsigned long long)pair[1],
+			             (unsigned long long)kIntroMode);
+		}
 		if (live && seen_at < 0) {
 			seen_at = t;
 			mode_at = mode;
