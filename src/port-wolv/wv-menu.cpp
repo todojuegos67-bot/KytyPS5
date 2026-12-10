@@ -251,7 +251,7 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		t.rows.push_back(StrRow(T("Sincronización vertical"), T("Sí: sin cortes de imagen, algo más de retraso. Sin límite: el menor retraso, con cortes."),
 		                        Items(kPresentModes, kPresentModeCount), &s.present_mode));
 		t.rows.push_back(BoolRow(T("Ocultar el cursor"), T("Oculta el cursor del ratón tras 2 segundos quieto."), &s.hide_cursor));
-		t.rows.push_back(BoolRow(T("Modo PS5 Pro"), T("El juego usa su modo PS5 Pro (PSSR). Necesario para los reescaladores."), &s.pro_mode));
+		t.rows.push_back(BoolRow(T("Modo PS5 Pro"), T("Modo PS5 Pro del juego (PSSR), para los reescaladores. Aviso: puede cerrar el juego al arrancar."), &s.pro_mode));
 		t.rows.push_back(StrRow(T("Resolución de salida del juego"), T("La resolución de tele que se le dice al juego."), Items(kOutputRes, kOutputResCount), &s.output_res));
 		t.rows.push_back(StrRow(T("Frecuencia de la consola"), T("La frecuencia vblank de la PS5 virtual."), Items(kVblank, kVblankCount), &s.vblank));
 		tabs.push_back(std::move(t));

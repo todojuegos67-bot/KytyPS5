@@ -224,6 +224,20 @@ void TakeRt(std::vector<Target>* v) {
 			dropped++;
 			continue;
 		}
+		// RT reach below the game's value (RayTracingSettings defaults FUN_043f87e0: +0x4 HibernateRadiusScale 500,
+		// +0xc ModelRadiusScale 300, setters 0x43f88d0/0x43f88f0) takes scenery/objects out of the BVH: RT rays then
+		// miss geometry that the raster image shows -> dark/odd patches (user log rt-sombras: 200/300). Raised to the
+		// game's value; KYTY_WOLV_RT_RADIUS_MIN=0 keeps the lower value (A/B test).
+		if (!EnvOff("KYTY_WOLV_RT_RADIUS_MIN")) {
+			const double min = it->name == "RayTracingSettings.ModelRadiusScale" ? 300.0 : it->name == "RayTracingSettings.HibernateRadiusScale" ? 500.0 : 0.0;
+			if (min > 0.0 && std::atof(it->value.c_str()) < min) {
+				std::fprintf(stderr, "[rt] alcance %s=%s por debajo del valor del juego: subido a %.0f (KYTY_WOLV_RT_RADIUS_MIN=0 lo deja)\n",
+				             it->name.c_str(), it->value.c_str(), min);
+				char b[32];
+				std::snprintf(b, sizeof(b), "%.1f", min);
+				it->value = b;
+			}
+		}
 		if (it->name == "RT.ApagarTodo") {
 			g_rt_off = it->value == "2" ? 2 : BoolValue(it->value);
 			it       = v->erase(it);
@@ -502,6 +516,9 @@ void Loop() {
 				if (!x.resolved && !x.failed) {
 					x.resolved = g_crc_ok && Resolve(&x);
 					x.failed   = !x.resolved;
+					if (x.resolved && x.name.rfind("RayTracingSettings.", 0) == 0)
+						std::fprintf(stderr, "[rt] campo %s en 0x%llx (juego +0x%llx)\n", x.name.c_str(), (unsigned long long)x.addr,
+						             (unsigned long long)(x.addr - g_base));
 				}
 				if (x.failed) {
 					if (!x.logged_fail) std::fprintf(stderr, "[ajustes-juego] %s: NO encontrado en las tablas del juego\n", x.name.c_str());

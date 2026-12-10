@@ -112,10 +112,10 @@ const ImageRow    kImageRows[kImageRowCount] = {
      {"32", "16", "16", "12", "8"}, {"32", "16", "16", "12", "8"}},
     {"alcance_rt_objetos", "Alcance RT de objetos", "Hasta dónde entran los objetos en el ray tracing del juego. Más alto: más reflejos, más GPU.",
      {"RayTracingSettings.ModelRadiusScale", nullptr},
-     {"450.0", "300.0", "300.0", "250.0", "200.0"}, {"450", "300", "300", "250", "200"}},
+     {"450.0", "300.0", "300.0", "300.0", "300.0"}, {"450", "300", "300", "300", "300"}}, // min = game's 300: lower leaves objects out of the BVH (dark patches)
     {"alcance_rt_escenario", "Alcance RT del escenario", "Hasta dónde entra el escenario en el ray tracing del juego. Más alto: más detalle, más GPU.",
      {"RayTracingSettings.HibernateRadiusScale", nullptr},
-     {"750.0", "500.0", "500.0", "400.0", "300.0"}, {"750", "500", "500", "400", "300"}},
+     {"750.0", "500.0", "500.0", "500.0", "500.0"}, {"750", "500", "500", "500", "500"}}, // min = game's 500 (same reason)
     // ---- PerfSpec: the values the game itself changes between Fidelity and Performance ----
     // configs/system/system_PerfSpecs.config (asset 0x813f05645a095881, d/0/config +10238940, 628 bytes, DAT1 51bbb8a5):
     //  kPS5_30 (Fidelity) sets nothing (every field at its default), kPS5_60 (Performance) only GeometryLodScaleMultiplier=0.75.
