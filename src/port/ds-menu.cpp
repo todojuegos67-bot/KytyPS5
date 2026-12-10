@@ -508,7 +508,7 @@ bool PadCaptureFeed(const SDL_Event& e) {
 }
 
 // Window thread, before the game's handling: true when the event is the menu's.
-namespace MenuNativo { bool OnEvent(const SDL_Event& e); } // (menu-nativo) ds-menu-nativo.inc
+namespace MenuNativo { bool OnEvent(const SDL_Event& e); const Settings* LiveSettings(); } // (menu-nativo) ds-menu-nativo.inc; (overlay-vivo) lo aplicado en el menu del juego
 namespace Invocar { bool OnEvent(const SDL_Event& e); } // (invocar1) ds-invocar.inc, KYTY_INVOCAR=1
 // (cuenta-clave) The account's password after a change the server accepted while the game runs (Multiplayer::SetAccount):
 // the chat, the online level and the F3 list use it from their next call (they started with the old one).
@@ -8818,7 +8818,10 @@ void Sample(LogState& L,
 #endif
             uint64_t& idle0, uint64_t& total0) {
 	std::vector<Row> rows;
-	const Settings&  s = g_rt.launched;
+	// (overlay-vivo, 12-10) Log 20261210-020700-042: tras APLICAR (PS5 Rendimiento, 3D 960p) el overlay seguia con lo del
+	// lanzador ("1620p -> 2160p", Personalizado). Ahora lee lo aplicado en vivo en el menu del juego cuando lo hay.
+	const Settings*  live = MenuNativo::LiveSettings();
+	const Settings&  s    = live != nullptr ? *live : g_rt.launched;
 	// The launcher.ini values (StartMetricsWindow's): scalelabel, fglabel, antilagon, soulsmodo, dlsspreset.
 	const std::string souls  = s.souls_mode;
 	const std::string ps5lab = Ps5ModeLabel(s.ps5_mode); // (modo-grafico manda) el overlay con el nombre del modo
@@ -9037,7 +9040,12 @@ void Sample(LogState& L,
 		const std::string lk    = scale_label.substr(0, scale_label.find(' '));
 		std::string       kind  = L.kind;
 		if (kind.empty() && (lk == "DLSS" || lk == "XeSS" || lk == "FSR")) kind = lk;
-		const int out_h = L.out_h != 0 ? L.out_h : (g_rt.pc.screen_h > 0 ? g_rt.pc.screen_h : 1440);
+		int out_h = L.out_h != 0 ? L.out_h : (g_rt.pc.screen_h > 0 ? g_rt.pc.screen_h : 1440);
+		if (live != nullptr) { // (overlay-vivo) la salida del juego en uso
+			const uint32_t g = Loader::DemonsSoulsRenderSize::GameOutputHeight();
+			const uint32_t d = g != 0 ? g : Loader::DemonsSoulsRenderSize::g_lod_display_height;
+			if (d != 0) out_h = static_cast<int>(d);
+		}
 		std::string rk, mode, res, model;
 		const auto mode_name = [](const std::string& label) {
 			const size_t sp = label.find(' ');
@@ -9055,6 +9063,11 @@ void Sample(LogState& L,
 			int in_h = L.in_h;
 			if (in_h == 0 && lk == kind && !L.ratio.empty()) in_h = static_cast<int>(std::lround(out_h / Num(L.ratio)));
 			std::string ratio = !L.ratio.empty() ? " (x" + L.ratio + ")" : in_h != 0 ? Fmt(" (x%.3g)", out_h / static_cast<double>(in_h)) : std::string();
+			// (overlay-vivo) la 3D y la salida en uso ahora (cambios en vivo del menu), no las del arranque
+			if (const uint32_t now_in = Loader::DemonsSoulsRenderSize::RenderHeightNow(); now_in != 0 && live != nullptr) {
+				in_h  = static_cast<int>(now_in);
+				ratio = Fmt(" (x%.3g)", out_h / static_cast<double>(in_h));
+			}
 			res = in_h != 0 ? Fmt("%dp %s %dp%s", in_h, arrow, out_h, ratio.c_str()) : Fmt("%s %dp", arrow, out_h);
 			if (kind == "DLSS") {
 				std::string pk = L.preset;

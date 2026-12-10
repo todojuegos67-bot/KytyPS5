@@ -10241,7 +10241,8 @@ void TextureCache::ResVivoBarrido(uint64_t tick, void* estado) {
 	}
 	b.pool += ImagePoolTrim(uint64_t {32} << 20u, 2000);
 	// Cerrado: nada viejo en la cache (o 60 s desde el ultimo cambio): una linea por cambio con lo liberado.
-	if ((quedan == 0 && borrar.empty()) || tick >= b.t_ultimo + 3600) {
+	// (log 20261210-020700-042: cerrada al +60 dio "-448 MiB RAM", en mitad del cambio) tras el +420 de ResVivoPass
+	if ((quedan == 0 && borrar.empty() && tick >= b.t_ultimo + 480) || tick >= b.t_ultimo + 3600) {
 		if (b.abierto) {
 			const uint64_t vram = m_graphics.CanReportMemoryUsage() ? m_graphics.GetDeviceMemoryUsage() : m_total_used_memory;
 			const uint64_t ram  = FrameGen::ProcessPrivateBytes();

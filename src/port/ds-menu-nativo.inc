@@ -569,6 +569,10 @@ uint32_t SrDisplayHeight() {
 // upscale with a history reset (frame-gen.cpp SetUpscalerLive); "Sin reescalador" is the game's own TAA from its next
 // render job (demonsSoulsSuperResolution.cpp SetGameUpscaler). Also saved in settings.ini for the next start.
 const Choice kUpscalers[] = {{"dlss", "DLSS"}, {"fsr4", "FSR 4"}, {"fsr", "FSR 3.1"}, {"xess", "XeSS"}, {"nativo", "Sin reescalador"}};
+// (overlay-vivo) Lo aplicado en el menu del juego (g_edit, tras APLICAR) para el overlay de metricas; nullptr sin menu nativo
+// o antes del primer APLICAR (entonces manda lo del lanzador).
+bool g_live_applied = false;
+const Settings* LiveSettings() { return Native() && g_live_applied ? &g_edit : nullptr; }
 int UpscalerKindOf(const std::string& family) {
 	return family == "dlss" ? 1 : family == "xess" ? 2 : family == "fsr" ? 3 : family == "fsr4" ? 4 : 0;
 }
@@ -2149,7 +2153,8 @@ void NativeTick() {
 		std::printf("[menu-nativo] aviso en pantalla (%d s): %zu linea(s)\n", static_cast<int>(kNoticeSeconds), notes.size());
 		std::fflush(stdout);
 	}
-	Ps5TrackEdits(&g_edit, "menu del juego"); // (modo-grafico manda) solo una fila de calidad cambiada a mano lo saca del modo
+	Ps5TrackEdits(&g_edit, "menu del juego");
+	if (apply_now) g_live_applied = true; // (overlay-vivo) // (modo-grafico manda) solo una fila de calidad cambiada a mano lo saca del modo
 	CvApply(changed_any);
 	for (const auto& b: g_bools) // (a live switch the game resets at an area load is written again)
 		if (b.want >= 0) {
