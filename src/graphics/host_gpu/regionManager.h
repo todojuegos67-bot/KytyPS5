@@ -136,7 +136,7 @@ inline std::atomic<uint64_t> g_bda_resync_seq {0};
 inline bool HotPagesEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_HOT_PAGES");
-		return value == nullptr || value[0] != '0';
+		return value != nullptr && value[0] == '1'; // off by default: in Wolverine it uploaded 4.5-7.3 GB/s and syncwalk rose to 16 ms/f (fewer fps)
 	}();
 	return enabled;
 }
