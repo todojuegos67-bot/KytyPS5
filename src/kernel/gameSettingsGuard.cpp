@@ -656,6 +656,24 @@ void IntroLoop() {
 	uint16_t cut_ent = 0xffff;
 	int32_t  last_ps = -1;
 	uint8_t  last_state = 0;
+	// v6 (user log of 0624187: logos gone but the title "Pulsa X" background stays black, music only). Ghidra:
+	//  - FUN_03e0b650(sys 0x0b0b7bd8, path, ..., p4, p5, p6, p7, p8, p9) creates a Bink entity (BinkOpen 0x00dfa8b0, handle at
+	//    entity +0x58; +0x190 = frames - fps/2 "almost done", +0x194 = frames - 10) and stores flags +0x19c =
+	//    p7<<1 | (p4==0) | p8<<3 | p9<<4. The entity update at 0x03e0df82: FrameNum == Frames -> flag bit1 set ? state 4
+	//    (hold/loop) : state 2 (stopped). The fullscreen player opens BootSequence with p7 = 0 (0x04904c06 / 0x04904e59):
+	//    BootSequence never loops, so the title background is not its tail. Looping movies are created elsewhere with p7 = 1
+	//    (0x03b6dec6, UI/material movies) on the same system 0x0b0b7bd8 (slot bitmask sys+0x50).
+	//  - The 1 -> 8 pre-cut skips the whole first use of that movie system (file request state 1, buffer state 2, first
+	//    FUN_03e0b650 with its init FUN_03e0c740); the normal boot always goes through it before the title. Not provable
+	//    statically that the title background depends on it, so the default goes back to the cut the game's own skip uses
+	//    (entity +0x170 = 2, 0x0229ff4d) as soon as the entity exists (player state 5, before PLAYING 6: no frame shown);
+	//    the pre-cut stays optional (KYTY_WOLV_SKIP_INTRO_PRECUT=1). The log lists every live movie entity for 60 s (state,
+	//    flags, frame/frames, fps) to see which entity draws the title background.
+	const char* pce       = std::getenv("KYTY_WOLV_SKIP_INTRO_PRECUT");
+	const bool  precut_on = pce != nullptr && pce[0] == '1';
+	std::fprintf(stderr, "[intro] modo: %s\n", precut_on ? "precorte 1->8 (KYTY_WOLV_SKIP_INTRO_PRECUT=1)" : "corte de la entidad al crearse (estado 5)");
+	double next_ents = 0;
+	bool   done      = false; // after "saltado" keep listing the movie entities until t = 60 s (title background)
 	for (;;) {
 		const double t = secs();
 		uint64_t pair[2] {}, vt = 0, path = 0, table = 0;
@@ -677,6 +695,24 @@ void IntroLoop() {
 		char name[64] {};
 		if (path > 0x10000) Read(path, name, sizeof(name) - 1);
 		const bool boot_obj = vt == g_base + kBootVtbl;
+		if (t >= next_ents && t < 60 && table > 0x10000) {
+			next_ents = t + 1.0;
+			uint32_t mask = 0;
+			Get(g_base + kMovieEntTable - 0x48 + 0x50, &mask); // system 0x0b0b7bd8 +0x50 = slot bitmask
+			for (uint32_t i = 0; i < 8; i++) {
+				if ((mask & (1u << i)) == 0) continue;
+				const uint64_t e = table + uint64_t(i) * 0x1a0;
+				uint8_t        st = 0, fl = 0;
+				uint64_t       bink = 0;
+				uint32_t       bk[7] {};
+				Get(e + 0x170, &st);
+				Get(e + 0x19c, &fl);
+				Get(e + 0x58, &bink);
+				if (bink > 0x10000) Read(bink, bk, sizeof(bk));
+				std::fprintf(stderr, "[intro] t=%.1f entidad %u: estado %u flags 0x%02x (bucle %s) %ux%u fotograma %u/%u fps %u/%u\n", t, i,
+				             st, fl, (fl & 2) ? "si" : "no", bk[0], bk[1], bk[3], bk[2], bk[5], bk[6]);
+			}
+		}
 		const bool is_boot  = std::strstr(name, "BootSequence") != nullptr;
 		if (t >= next_dump && t < 60) {
 			next_dump = t + 1.0;
@@ -694,7 +730,7 @@ void IntroLoop() {
 		// with an empty ring goes 9 (0x04904dd0) -> 0 idle (0x04904bdd) without touching entity or buffer. So: atomically
 		// 1 -> 8 for BootSequence; if the game thread already ran state 1 the exchange fails (state is 2) and the v4 cut below
 		// (entity byte +0x170 = 2) remains as the fallback, now also in state 5 (entity created, before PLAYING 6).
-		if (ps == 1 && is_boot && !Common::GameStarted::Started() && precuts < 8) {
+		if (precut_on && ps == 1 && is_boot && !Common::GameStarted::Started() && precuts < 8) {
 #if defined(_WIN32)
 			const LONG prev =
 			    InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(g_base + kMoviePlayerState), 8, 1);
@@ -719,7 +755,8 @@ void IntroLoop() {
 			std::fprintf(stderr, "[intro] t=%.1f video de arranque en cola (%s): arranque estado %u, reproductor estado %d\n", t, name,
 			             state, ps);
 		}
-		if (movie_at >= 0) {
+		if (done && t >= 60) return;
+		if (movie_at >= 0 && !done) {
 			if (ps != last_ps || state != last_state) {
 				std::fprintf(stderr, "[intro] t=%.1f arranque estado %u, reproductor estado %d, entidad %u estado %u \"%s\"\n", t, state, ps,
 				             ent, ent_st, name);
@@ -745,7 +782,8 @@ void IntroLoop() {
 				             "[intro] saltado: reproductor libre y arranque en estado final %u (%.1f s tras el corte, %u precorte(s) sin "
 				             "fotogramas, %u corte(s) de respaldo)\n",
 				             state, t - cut_at, precuts, cuts);
-				return;
+				done = true;
+				continue;
 			}
 			if (all > 0 && t - cut_at > 15) {
 				std::fprintf(stderr, "[intro] tras el corte el reproductor no quedo libre en 15 s (reproductor %d, arranque %u): se deja seguir\n",
@@ -767,7 +805,7 @@ void IntroLoop() {
 		}
 		// State 1 lives one game frame: while the boot object is live and no game started, poll without sleeping (yield) so
 		// the 1 -> 8 exchange lands before the game thread runs state 1; bounded to the first 60 s.
-		if (boot_obj && !Common::GameStarted::Started() && t < 60)
+		if (!done && boot_obj && !Common::GameStarted::Started() && t < 60)
 			std::this_thread::yield();
 		else
 			std::this_thread::sleep_for(std::chrono::milliseconds(movie_at >= 0 ? 16 : 50));
