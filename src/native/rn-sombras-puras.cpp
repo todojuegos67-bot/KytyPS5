@@ -420,6 +420,75 @@ Clase ClaseDe(uint64_t shader, bool ps, uint64_t* hash_out = nullptr, uint32_t* 
 	return r;
 }
 
+// (12-10e) MAPEO DE INTERPOLANTES REAL de un par VS/PS (para attr1.x de e4c165dc + PS de instancia): las semanticas
+// (sce::Agc::Shader +0x30 entradas / +0x38 salidas, +0x50 / +0x56 cuantas; ShaderSemantic de 32 bits) leidas de la
+// cabecera "1234" que usa el juego, y por cada entrada del PS lo que hace AgcCreateInterpolantMapping2: la salida del VS
+// con la misma semantica (hardware_mapping = paramN) o, sin ella, DEFAULT_VAL (bits 28..29: 0 = (0,0,0,0), 1 =
+// (0,0,0,1), 2 = (1,1,1,0), 3 = (1,1,1,1)). Una vez por par, al log. Solo lecturas.
+uint64_t CabeceraAgc(uint64_t shader) {
+	uint32_t cab[2] {};
+	uint64_t sh = 0;
+	if (shader == 0) return 0;
+	if (!Lee(cab, shader) || cab[0] != 0x34333231u) {
+		if (!Lee(sh, shader)) return 0;
+		sh &= M48;
+	} else sh = shader;
+	return Lee(cab, sh) && cab[0] == 0x34333231u && cab[1] == 0x18u ? sh : 0;
+}
+std::atomic<uint64_t> g_sem_vistos[32] {};
+void NotaSemanticas(uint64_t vs, uint64_t ps, uint64_t vh, uint64_t ph) {
+	const uint64_t k = (vh ^ (ph * 0x9E3779B97F4A7C15ull)) | 1ull;
+	bool nuevo = false;
+	for (auto& v: g_sem_vistos) {
+		uint64_t cur = v.load(std::memory_order_acquire);
+		if (cur == k) return;
+		if (cur == 0) {
+			if (v.compare_exchange_strong(cur, k)) {
+				nuevo = true;
+				break;
+			}
+			if (cur == k) return;
+		}
+	}
+	if (!nuevo) return;
+	const uint64_t sv = CabeceraAgc(vs), sp = CabeceraAgc(ps);
+	uint64_t       pin = 0, vout = 0;
+	uint32_t       nin = 0;
+	uint16_t       nout = 0;
+	if (sv == 0 || sp == 0 || !Lee(pin, sp + 0x30) || !Lee(nin, sp + 0x50) || !Lee(vout, sv + 0x38) || !Lee(nout, sv + 0x56)) {
+		std::printf("[sombras-puras] (12-10e) semanticas VS %016llx PS %016llx: cabecera no legible\n", static_cast<unsigned long long>(vh),
+		            static_cast<unsigned long long>(ph));
+		return;
+	}
+	uint32_t pw[32] {}, vw[32] {};
+	nin = std::min<uint32_t>(nin, 32u), nout = static_cast<uint16_t>(std::min<uint32_t>(nout, 32u));
+	if ((nin != 0 && !LeeN(pw, pin & M48, nin * 4u)) || (nout != 0 && !LeeN(vw, vout & M48, nout * 4u))) return;
+	char     b[1536];
+	size_t   a = 0;
+	a += static_cast<size_t>(std::snprintf(b + a, sizeof(b) - a, "VS salidas %u:", nout));
+	for (uint32_t j = 0; j < nout && a < sizeof(b) - 64; ++j)
+		a += static_cast<size_t>(std::snprintf(b + a, sizeof(b) - a, " [%u sem %u param%u n%u w%08x]", j, vw[j] & 0xffu, (vw[j] >> 8u) & 0xffu,
+		                                       (vw[j] >> 16u) & 0xfu, vw[j]));
+	a += static_cast<size_t>(std::snprintf(b + a, sizeof(b) - a, " | PS entradas %u:", nin));
+	for (uint32_t i = 0; i < nin && a < sizeof(b) - 96; ++i) {
+		int m = -1;
+		for (uint32_t j = 0; j < nout; ++j)
+			if ((vw[j] & 0xffu) == (pw[i] & 0xffu)) {
+				m = static_cast<int>(j);
+				break;
+			}
+		if (m >= 0)
+			a += static_cast<size_t>(std::snprintf(b + a, sizeof(b) - a, " [attr%u sem %u n%u flat %u f16 %u w%08x <- VS param%u]", i, pw[i] & 0xffu,
+			                                       (pw[i] >> 16u) & 0xfu, (pw[i] >> 22u) & 1u, (pw[i] >> 20u) & 3u, pw[i], (vw[m] >> 8u) & 0xffu));
+		else
+			a += static_cast<size_t>(std::snprintf(b + a, sizeof(b) - a, " [attr%u sem %u n%u flat %u f16 %u w%08x <- SIN SALIDA: DEFAULT_VAL %u]", i,
+			                                       pw[i] & 0xffu, (pw[i] >> 16u) & 0xfu, (pw[i] >> 22u) & 1u, (pw[i] >> 20u) & 3u, pw[i],
+			                                       (pw[i] >> 28u) & 3u));
+	}
+	std::printf("[sombras-puras] (12-10e) mapeo de interpolantes real VS %016llx PS %016llx: %s\n", static_cast<unsigned long long>(vh),
+	            static_cast<unsigned long long>(ph), b);
+}
+
 float HalfAFloat(uint32_t w) {
 	const uint32_t hh = w & 0xffffu, sg = (hh & 0x8000u) << 16u, e = (hh >> 10u) & 0x1fu, m = hh & 0x3ffu;
 	uint32_t       b = 0;
@@ -1548,6 +1617,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			if (LayDe(vh) != LayDeTipo(kPsTex[tx].tipo)) { // (lo que el PS lee de param0 no es lo que exporta este VS)
 				g_tex_par.fetch_add(1, std::memory_order_relaxed);
 				NotaPar(vh, ph, 1);
+				NotaSemanticas(vs, ps, vh, ph);
 				return malps(PmPar);
 			}
 		}
@@ -1944,7 +2014,10 @@ bool Anotar(Cas& s, uint64_t e) {
 		// reintento fallido era un parpadeo (log 202452: 4237 alternancias skin_gpu, 256 animada). Ahora se dobla en cada
 		// recaida (8, 16, 32 ... 4096 fotogramas): la submalla que cae a menudo se queda en el juego, sin alternar; la que
 		// cayo una vez vuelve a nativo en 8. El PS sigue con 8 fijos.
-		const uint32_t sh = t_mot == MPs ? 0u : std::min<uint32_t>(st.caidas - 1u, 9u);
+		// (12-10e, log 20261210-044324: PS 1261 alternancias, antes 82-120) el PS tambien se dobla en cada recaida: al
+		// aceptar las texturas dispersas, draws que antes se quedaban SIEMPRE en el juego (no-casa) pasan las texturas y
+		// caen a ratos por el fundido / datos / textura ocupada; con 8 fijos reintentaban cada 9 fotogramas = parpadeo.
+		const uint32_t sh = std::min<uint32_t>(st.caidas - 1u, 9u);
 		st.juego_hasta    = fot + (kPegajoso << sh);
 		g_es.caidas.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -2367,6 +2440,17 @@ void Informe() {
 			            "por motivo:%s | caidas retenidas en el juego %llu (draws retenidos %llu) | textura ocupada reusada %llu\n",
 			            static_cast<unsigned long long>(g_es.alt[MotivosN].load()), al, static_cast<unsigned long long>(g_es.caidas.load()),
 			            static_cast<unsigned long long>(g_es.retenidos.load()), static_cast<unsigned long long>(g_tex_reusada.load()));
+			// (12-10e) las de PS por su motivo y por PS (antes se contaban y no salian al log)
+			a3 = 0, al[0] = 0;
+			for (uint32_t m = 0; m < PsMotN && a3 < sizeof(al) - 40; ++m)
+				a3 += static_cast<size_t>(std::snprintf(al + a3, sizeof(al) - a3, " %s %llu", kPsMot[m], static_cast<unsigned long long>(g_alt_ps[m].load())));
+			a3 += static_cast<size_t>(std::snprintf(al + a3, sizeof(al) - a3, " | por PS:"));
+			for (uint32_t q = 0; q < 16 && a3 < sizeof(al) - 40; ++q)
+				if (g_alt_psh[q].h.load() != 0)
+					a3 += static_cast<size_t>(std::snprintf(al + a3, sizeof(al) - a3, " %016llx=%llu", static_cast<unsigned long long>(g_alt_psh[q].h.load()),
+					                                        static_cast<unsigned long long>(g_alt_psh[q].n.load())));
+			std::printf("[sombras-puras] (12-10e) ALTERNANCIAS de PS por motivo:%s | dispersas con huecos (al juego) %llu\n", al,
+			            static_cast<unsigned long long>(SombrasTex::g_huecos.load(std::memory_order_relaxed)));
 		}
 		std::printf("[sombras-puras] PS desconocidos (motivo PS, FNV hasta s_endpgm (dwords)=draws acumulados; buscar en E:\\dsdump):%s\n",
 		            at == 0 ? " ninguno" : vsl);

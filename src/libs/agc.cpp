@@ -1488,6 +1488,13 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMapping2(ShaderRegister* regs, const Shade
 
 		flags = has_mask ? apply_interpolant_final_mask(flags, source, mask)
 		                 : (flags & 0xfffffbe0u);
+		if (!has_mask) { // (12-10e) la [interp] (12-10d) estaba solo en la version 1 y el juego llama a esta (no salia al log)
+			static std::atomic<uint32_t> n_def2 {0};
+			if (n_def2.fetch_add(1, std::memory_order_relaxed) < 64)
+				std::printf("[interp] (12-10e) Mapping2: PS code %016llx entrada %u (semantica %u, palabra %08x) sin salida en el VS code %016llx: "
+				            "SPI_PS_INPUT_CNTL_%u = %08x (DEFAULT_VAL %u)\n", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ps->code)), i,
+				            source & 0xffu, source, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(gs->code)), i, flags, (flags >> 8u) & 3u);
+		}
 		set_interpolant_register(regs, i, flags);
 	}
 

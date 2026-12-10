@@ -53,6 +53,7 @@ inline std::atomic<FnTransitar> g_transitar {nullptr};
 inline std::atomic<void*>       g_tc {nullptr};
 inline std::atomic<FnSampler>   g_sampler {nullptr};
 inline std::atomic<void*>       g_sc {nullptr};
+inline std::atomic<uint64_t>    g_huecos {0}; // (12-10e) texturas dispersas con huecos en la vista (al juego), para el log
 [[nodiscard]] inline bool Buscar(const uint32_t* t, Textura* out, uint32_t* fallo) {
 	const FnBuscar f  = g_buscar.load(std::memory_order_acquire);
 	void*          tc = g_tc.load(std::memory_order_acquire);

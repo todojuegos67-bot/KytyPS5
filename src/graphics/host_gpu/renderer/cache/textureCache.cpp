@@ -797,6 +797,12 @@ bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fa
 	if (!IsValidImageSwizzle(d.DstSelXYZW())) return no(::SombrasTex::FSwizzle);
 	const uint32_t width = static_cast<uint32_t>(d.Width5()) + 1u, height = static_cast<uint32_t>(d.Height5()) + 1u;
 	std::unique_lock lock {m_lock, std::try_to_lock};
+	// (12-10e, PARPADEO) m_lock ocupado: unos reintentos cortos (~decenas de us como mucho) antes de mandar el draw al
+	// juego un fotograma (1113 "ocupada" en el log 20261210-044324, alternancias de PS)
+	for (uint32_t r = 0; !lock.owns_lock() && r < 256u; ++r) {
+		for (uint32_t q = 0; q < 16u; ++q) _mm_pause();
+		lock.try_lock();
+	}
 	if (!lock.owns_lock()) return no(::SombrasTex::FOcupada);
 	if (!MayStartAt(address) || !m_image_starts.contains(address)) return no(::SombrasTex::FSinImagen);
 	// La imagen VIVA muestreada (GuestTexture: solo la lee la GPU), del mismo formato, tamano y con los niveles de la vista.
@@ -848,6 +854,7 @@ bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fa
 		SparseHuecosInfo h {};
 		if (ie != nullptr && ie->IsSparse() && SparseHuecos(ie->backing, base, last + 1u, 0, 1, &h)) {
 			nc_huecos.fetch_add(1, std::memory_order_relaxed);
+			::SombrasTex::g_huecos.fetch_add(1, std::memory_order_relaxed);
 			return no(::SombrasTex::FNoCasa);
 		}
 	}
