@@ -2386,10 +2386,16 @@ void GuestGpu::ThreadRun(void* data) {
 		LiveCounters::Add(LiveCounters::Submissions);
 		if (!complete) {
 			LiveCounters::Add(LiveCounters::SubmissionRequeues);
-			submission.blocked     = true;
+			// (orden-acb) Suspended at a barrier: not blocked by anything outside; the compute heads (handed, blocked
+			// when handed) are tried now, round robin from the next queue, and committed.
+			const bool barrera     = std::exchange(gpu->m_orden_suspendida, false);
+			submission.blocked     = !barrera;
 			submission.block_epoch = slice_epoch; // (par1)
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
 			gpu->m_submission_count++;
+			if (barrera)
+				for (uint32_t id = 0; id < QueueCount; ++id)
+					if (!gpu->m_queues[id].empty()) gpu->m_queues[id].front().blocked = false;
 		} else {
 			for (auto& queue: gpu->m_queues) {
 				if (!queue.empty()) {
@@ -2944,6 +2950,23 @@ bool GuestGpu::Process(Submission& submission) {
 							complete                     = false;
 							break;
 						}
+						// (orden-acb) Not translated yet: the graphics queue goes on (nothing it publishes passes this
+						// commit: OrdenAcbBarrera); waited for only when the graphics queue reaches such a packet (a
+						// barrier) or has nothing it can run.
+						if (Envio3::Mode() == 1 && Envio2::Mode() == 1 && !m_orden_barrera && !m_acb_spec->Ready(spec_serial)) {
+							bool graphics_runs = false;
+							{
+								Common::LockGuard lock(m_queue_mutex);
+								graphics_runs = !m_queues[0].empty() && !m_queues[0].front().blocked &&
+								                CanProcessSubmission(m_queues[0].front());
+							}
+							if (graphics_runs) {
+								Envio2::Add(Envio2::g_totals.saltos);
+								envio2_stop = true;
+								complete    = false;
+								break;
+							}
+						}
 						submission.envio2_handed = false;
 						uint64_t waited          = 0;
 						outcome   = m_acb_spec->CommitHanded(spec_serial, cp, submission.command_execution, waited);
@@ -2951,7 +2974,9 @@ bool GuestGpu::Process(Submission& submission) {
 						if (waited != 0) {
 							Envio2::Add(Envio2::g_totals.forced);
 							Envio2::Add(Envio2::g_totals.forced_ns, waited);
+							if (m_orden_barrera) Envio2::Add(Envio2::g_totals.forzado_barrera);
 						}
+						if (m_orden_barrera && !m_acb_spec->Uncommitted()) m_orden_barrera = false; // (orden-acb)
 						// (The order check: a queue's submissions committed in their order; its continuations after it.)
 						if (submission.serial < m_envio2_last[submission.queue_id] ||
 						    (submission.serial == m_envio2_last[submission.queue_id] && !submission.envio3_cont))
@@ -2960,6 +2985,7 @@ bool GuestGpu::Process(Submission& submission) {
 					} else if (m_acb_spec->BlockedHanded(spec_serial)) {
 						outcome   = m_acb_spec->ResumeHanded(spec_serial, cp, submission.command_execution);
 						committed = true;
+						if (m_orden_barrera && !m_acb_spec->Uncommitted()) m_orden_barrera = false; // (orden-acb)
 					}
 					if (committed) {
 						switch (outcome) {
@@ -3139,6 +3165,23 @@ void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands)
 	const auto stop_depth = execution.m_buffer_stack.size();
 	execution.m_buffer_stack.push_back({commands});
 	ProcessPm4(execution, stop_depth);
+}
+
+bool CommandProcessor::OrdenAcbBarrera() {
+	if (Envio3::Mode() != 1 || Envio2::Mode() != 1) return false;
+	if (!g_gpu_thread || g_gpu_state == nullptr || g_current_execution == nullptr || m_state_only) return false;
+	// (Not in a translation elsewhere, nor in the commit of a handed one: its holes' labels are its own, in its order.)
+	if (Spec::Current() != nullptr || Envio2::t_commit_acb || Envio2::t_acb2) return false;
+	auto* acb = g_gpu_state->m_acb_spec.get();
+	if (acb == nullptr || !acb->Uncommitted()) {
+		g_gpu_state->m_orden_barrera = false;
+		return false;
+	}
+	g_gpu_state->m_orden_barrera     = true;
+	g_gpu_state->m_orden_suspendida = true;
+	Envio2::Add(Envio2::g_totals.barreras);
+	SuspendPm4();
+	return true;
 }
 
 void CommandProcessor::SuspendPm4() {

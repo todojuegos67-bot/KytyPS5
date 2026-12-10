@@ -63,11 +63,18 @@ struct Totals {
 	std::atomic<uint64_t> acb2_waits_ok {0};      // cumplidas en Acb2: la espera queda como hueco y sigue traduciendo
 	std::atomic<uint64_t> acb2_waits_timeout {0}; // no cumplidas en el plazo: se para como antes (continuacion)
 	std::atomic<uint64_t> acb2_wait_ns {0};       // tiempo de Acb2 esperando
+	// (orden-acb) Orden de un solo hilo: lo que la CPU del juego puede ver (etiquetas EOP/EOS/RELEASE_MEM, WRITE_DATA,
+	// COPY/DMA_DATA, flip) de otra cola no se escribe mientras haya un envio de computo entregado a Acb2 sin confirmar.
+	std::atomic<uint64_t> barreras {0};      // paquetes de etiqueta retenidos hasta confirmar el ACB (el render espera alli)
+	std::atomic<uint64_t> saltos {0};        // confirmaciones no esperadas: el ACB aun traducia y la cola grafica siguio
+	std::atomic<uint64_t> forzado_barrera {0}; // esperas forzadas pedidas por una barrera (consumo real de un resultado)
 };
 inline Totals g_totals;
 
 // (traduccion-mt2) Hilo Kyty.Acb2: el que espera el mismo a las etiquetas de la CPU.
 inline thread_local bool t_acb2 = false;
+// (orden-acb) The GPU thread is committing a compute submission handed to Kyty.Acb2 (its holes run there).
+inline thread_local bool t_commit_acb = false;
 // El hilo de render esta esperando un resultado de Acb2 (CommitHanded): Acb2 deja de esperar etiquetas al momento y
 // para como antes, para que el render nunca espere por esa espera (sin picos).
 inline std::atomic<uint32_t> g_render_waiting {0};
@@ -137,6 +144,11 @@ inline double NoteFrame() {
 	            subs != 0 ? 100.0 * static_cast<double>(handed) / static_cast<double>(subs) : 0.0, per(subs),
 	            per(take(g_totals.acb2_waits_ok)), per(take(g_totals.acb2_waits_timeout)), ms(take(g_totals.acb2_wait_ns)),
 	            order == 0 ? "ok" : "MAL");
+	// (orden-acb) Validacion: "crash" 0 y estas cifras; espera forzada solo por barrera = el render espera solo cuando
+	// la cola grafica va a publicar algo que el juego lee despues del ACB.
+	std::printf("[orden-acb] barreras (etiqueta de otra cola retenida hasta confirmar el ACB) %.1f/f; confirmaciones no "
+	            "esperadas (la cola grafica siguio) %.1f/f; esperas forzadas por barrera %.1f/f de %.1f/f\n",
+	            per(take(g_totals.barreras)), per(take(g_totals.saltos)), per(take(g_totals.forzado_barrera)), per(forced));
 	std::fflush(stdout);
 	return f;
 }

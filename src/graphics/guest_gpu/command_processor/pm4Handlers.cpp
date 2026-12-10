@@ -1678,6 +1678,7 @@ static uint8_t CopyDataSrcToDma(uint32_t src) {
 }
 
 KYTY_CP_OP_PARSER(CpOpCopyData) {
+	if (cp.OrdenAcbBarrera()) return 0; // (orden-acb: se repite tras confirmar el ACB)
 	MedirLotes::Break(); // (medir-lotes, KYTY_MEDIR_LOTES: corta el lote de draws; una carga si apagado)
 	KYTY_PROFILER_FUNCTION();
 
@@ -1719,6 +1720,7 @@ KYTY_CP_OP_PARSER(CpOpCopyData) {
 }
 
 KYTY_CP_OP_PARSER(CpOpDmaData) {
+	if (cp.OrdenAcbBarrera()) return 0; // (orden-acb: se repite tras confirmar el ACB)
 	MedirLotes::Break(); // (medir-lotes, KYTY_MEDIR_LOTES: corta el lote de draws; una carga si apagado)
 	KYTY_PROFILER_FUNCTION();
 
@@ -1933,6 +1935,7 @@ KYTY_CP_OP_PARSER(CpOpEventWrite) {
 }
 
 KYTY_CP_OP_PARSER(CpOpEventWriteEop) {
+	if (cp.OrdenAcbBarrera()) return 0; // (orden-acb: se repite tras confirmar el ACB)
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xC0044700);
@@ -1955,6 +1958,7 @@ KYTY_CP_OP_PARSER(CpOpEventWriteEop) {
 }
 
 KYTY_CP_OP_PARSER(CpOpEventWriteEos) {
+	if (cp.OrdenAcbBarrera()) return 0; // (orden-acb: se repite tras confirmar el ACB)
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xC0034802);
@@ -1978,6 +1982,7 @@ KYTY_CP_OP_PARSER(CpOpEventWriteEos) {
 }
 
 KYTY_CP_OP_PARSER(CpOpFlip) {
+	if (cp.OrdenAcbBarrera()) return 0; // (orden-acb: se repite tras confirmar el ACB)
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc004105c);
@@ -2687,6 +2692,9 @@ KYTY_CP_OP_PARSER(CpOpNop) {
 		return KYTY_PM4_LEN(cmd_id) - 1;
 	}
 
+	// (orden-acb) Kyty's own RELEASE_MEM / WRITE_DATA / DMA_DATA / FLIP: as the PM4 ones.
+	if ((r == Pm4::R_RELEASE_MEM || r == Pm4::R_WRITE_DATA || r == Pm4::R_DMA_DATA || r == Pm4::R_FLIP) && cp.OrdenAcbBarrera())
+		return 0;
 	auto cp_op = g_cp_op_custom_func[r];
 
 	if (cp_op != nullptr) {
@@ -2737,6 +2745,7 @@ KYTY_CP_OP_PARSER(CpOpPushMarker) {
 }
 
 KYTY_CP_OP_PARSER(CpOpReleaseMem) {
+	if (cp.OrdenAcbBarrera()) return 0; // (orden-acb: se repite tras confirmar el ACB)
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0061060);
@@ -3120,6 +3129,7 @@ KYTY_CP_OP_PARSER(CpOpWriteConstRam) {
 }
 
 KYTY_CP_OP_PARSER(CpOpWriteData) {
+	if (cp.OrdenAcbBarrera()) return 0; // (orden-acb: se repite tras confirmar el ACB)
 	KYTY_PROFILER_FUNCTION();
 
 	auto op = (cmd_id >> 8u) & 0xffu;

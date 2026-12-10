@@ -134,6 +134,11 @@ public:
 	[[nodiscard]] bool    BlockedHanded(uint64_t serial) const noexcept;
 	[[nodiscard]] Outcome ResumeHanded(uint64_t serial, CommandProcessor& cp, Pm4Execution& execution);
 	void                  SetMaxInFlight(size_t count) noexcept { m_max_in_flight = std::max<size_t>(count, 1); }
+	// (orden-acb, KYTY_TRADUCCION_MT=1) Ready: the translation of the one with that serial is done (its commit would not
+	// wait). Uncommitted: one handed and not committed nor blocked at a wait of its own commit (where the single-thread
+	// order would have it done before anything the GPU thread translates now).
+	[[nodiscard]] bool    Ready(uint64_t serial);
+	[[nodiscard]] bool    Uncommitted() const noexcept;
 	static constexpr uint32_t ChunkWork = 128;
 	// (spec5) KYTY_SPECULATE_CHUNK=N (32-4096; default ChunkWork): draws/dispatches per chunk. Bigger chunks: fewer
 	// per-segment commits (prepare, submit, after) on the GPU thread, a longer wait for the first.

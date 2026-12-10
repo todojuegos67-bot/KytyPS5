@@ -99,6 +99,10 @@ public:
 	[[nodiscard]] static const uint32_t* SuspendedPacket(const Pm4Execution& execution, uint32_t& dwords);
 	// The execution stopped at a WAIT_REG_MEM.
 	[[nodiscard]] static bool AtWait(const Pm4Execution& execution);
+	// (orden-acb, KYTY_TRADUCCION_MT=1) At a packet whose write the game's CPU can see (labels, WRITE_DATA, COPY/DMA_DATA,
+	// flip): true = suspended there (nothing done) while a compute submission handed to Kyty.Acb2 is not committed, so
+	// that what the game sees comes in the single-thread order; the packet runs again after that commit.
+	bool OrdenAcbBarrera();
 	static void                          SkipSuspendedPacket(Pm4Execution& execution);
 
 	void            BufferInit();

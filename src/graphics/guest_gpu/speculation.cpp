@@ -258,13 +258,24 @@ Speculation::Outcome Speculation::CommitHanded(uint64_t serial, CommandProcessor
 		result           = std::move(*found);
 		m_detached_results.erase(found);
 	}
-	const auto outcome = Commit(std::move(result), cp, execution);
+	Envio2::t_commit_acb = true; // (orden-acb: its holes' labels are its own, never held)
+	const auto outcome   = Commit(std::move(result), cp, execution);
+	Envio2::t_commit_acb = false;
 	if (outcome == Outcome::Blocked) {
 		m_detached_blocked.push_back(std::move(m_blocked)); // (still in flight: its effects are kept)
 		return outcome;
 	}
 	Landed(serial);
 	return outcome;
+}
+
+bool Speculation::Ready(uint64_t serial) {
+	std::lock_guard lock(m_detached_mutex);
+	return std::ranges::any_of(m_detached_results, [&](const auto& r) { return r->serial == serial; });
+}
+
+bool Speculation::Uncommitted() const noexcept {
+	return std::ranges::any_of(m_in_flight, [&](const Flying& f) { return !BlockedHanded(f.serial); });
 }
 
 bool Speculation::BlockedHanded(uint64_t serial) const noexcept {
@@ -276,7 +287,9 @@ Speculation::Outcome Speculation::ResumeHanded(uint64_t serial, CommandProcessor
 	EXIT_IF(found == m_detached_blocked.end());
 	auto result = std::move(*found);
 	m_detached_blocked.erase(found);
-	const auto outcome = Continue(std::move(result), cp, execution);
+	Envio2::t_commit_acb = true; // (orden-acb)
+	const auto outcome   = Continue(std::move(result), cp, execution);
+	Envio2::t_commit_acb = false;
 	if (outcome == Outcome::Blocked) {
 		m_detached_blocked.push_back(std::move(m_blocked));
 		return outcome;

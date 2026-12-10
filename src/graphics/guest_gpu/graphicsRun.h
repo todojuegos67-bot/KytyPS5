@@ -157,6 +157,10 @@ private:
 	// last serial each compute queue committed (mode 2's order check).
 	std::unique_ptr<Speculation>                                     m_acb_spec;
 	std::array<uint64_t, QueueCount>                                 m_envio2_last {};
+	// (orden-acb) A slice suspended at OrdenAcbBarrera: requeued not blocked, the compute queues' heads tried now, and
+	// their commits waited for (no skip) until none is pending (GPU thread only).
+	bool                                                             m_orden_barrera = false;
+	bool                                                             m_orden_suspendida = false; // (this slice's)
 	std::array<std::unique_ptr<CommandProcessor>, ComputeQueueCount> m_compute_cp;
 
 	uint64_t        m_submit_id = 0;
