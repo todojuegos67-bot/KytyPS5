@@ -1797,6 +1797,14 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	if (demons) {
 		env.Set("KYTY_OUTPUT_HEIGHT", std::to_string(res_out_h));
 		env.Set("KYTY_SCREEN_HEIGHT", std::to_string(screen_h));
+		// (12-10 h) Un modo con tope (Optimizado 16/8, Souls ligero / sin-tirones / equilibrado, bajos recursos,
+		// Optimizado, Ultra, Rendimiento) en pantalla completa con el escritorio por encima del tope: la pantalla cambia a
+		// la resolucion del modo, asi el swapchain y el contexto de FSR 3 FG son de verdad 1080 / 1440 (antes salian al
+		// escritorio, p. ej. 2560x1440, y el presentador escalaba). KYTY_OUTPUT_SWITCH_DISPLAY=0 a mano lo apaga.
+		if (s.fullscreen && ModeMaxOutputHeight(s) > 0 && !env.Has("KYTY_OUTPUT_SWITCH_DISPLAY")) {
+			const char* sw = std::getenv("KYTY_OUTPUT_SWITCH_DISPLAY");
+			if (!(sw != nullptr && sw[0] == '0')) env.Set("KYTY_OUTPUT_SWITCH_DISPLAY", "1");
+		}
 		// (modo-grafico vivo, 10/12) Cambiar modo / calidad en el juego cambia la salida del reescalador al momento
 		// (SetOutputSizeLive): encendido por defecto (KYTY_PANTALLA_VIVO=0 a mano lo apaga); con modo, maximo 2160.
 		if (const char* pv = std::getenv("KYTY_PANTALLA_VIVO"); !(pv != nullptr && pv[0] == '0') && !env.Has("KYTY_PANTALLA_VIVO")) env.Set("KYTY_PANTALLA_VIVO", "1");
@@ -1823,10 +1831,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		const int r3d_log = fixed_3d > 0 ? (upscaler.empty() || ratio <= 0 ? fixed_3d : static_cast<int>(std::lround(res_out_h / ratio)))
 		                                 : (upscaler.empty() ? res_out_h : static_cast<int>(std::lround(res_out_h / std::max(1.0, ratio))));
 		if (SoulsOwnResolution(s.souls_mode))
-			std::printf("[modo-souls] arranque: modo Souls %s | salida (reescalador y pantalla/swapchain) %d | 3D %d (%s) | resolucion elegida %s\n",
+			std::printf("[modo-souls] arranque: modo Souls %s | salida (reescalador y pantalla pedida) %d; el swapchain real: linea [swapchain-real] | 3D %d (%s) | resolucion elegida %s\n",
 			            s.souls_mode.c_str(), res_out_h, r3d_log, upscaler.empty() ? "TAA del juego" : res->id, s.fullscreen ? s.resolution.c_str() : "ventana");
 		std::printf("[modo-arranque] modo %s | 3D %d | salida del reescalador %d (%s) | modo del juego: rendimiento (KYTY_DS_FORCE_MODE=performance, "
-		            "nunca display mode 4) | pantalla/swapchain %d\n",
+		            "nunca display mode 4) | pantalla pedida %d (el swapchain real: linea [swapchain-real])\n",
 		            s.ps5_mode.c_str(), r3d_log, res_out_h, upscaler.empty() ? "TAA del juego" : upscaler.c_str(), screen_h);
 		std::fflush(stdout);
 	}

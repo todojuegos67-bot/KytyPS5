@@ -1146,6 +1146,15 @@ void Swapchain::Create() {
 	}
 	std::printf("Swapchain: %ux%u, present mode %d, %u images%s\n", m_extent.width, m_extent.height,
 	            static_cast<int>(create_info.presentMode), image_count, m_fsr3 ? " (FSR 3 frame generation)" : "");
+	// (12-10 h) La linea de verdad: el swapchain REAL frente a la salida del modo (KYTY_SCREEN_HEIGHT del lanzador).
+	if (const char* sh = std::getenv("KYTY_SCREEN_HEIGHT"); sh != nullptr && std::atoi(sh) > 0) {
+		const int want = std::atoi(sh);
+		std::printf("[swapchain-real] %ux%u%s | salida del modo %d | %s\n", m_extent.width, m_extent.height,
+		            m_fsr3 ? " (con FG)" : " (sin FG)", want,
+		            static_cast<int>(m_extent.height) == want ? "coincide"
+		            : static_cast<int>(m_extent.height) > want ? "MAYOR que la del modo (pantalla completa al escritorio: el presentador escala)"
+		                                                       : "menor que la del modo (ventana)");
+	}
 	std::fflush(stdout);
 	Loader::DemonsSoulsRenderSize::g_swapchain_width.store(m_extent.width);
 	Loader::DemonsSoulsRenderSize::g_swapchain_height.store(m_extent.height);
