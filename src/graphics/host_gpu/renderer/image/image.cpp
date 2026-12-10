@@ -13,6 +13,7 @@
 #include "tex-nativa.h" // (N1, KYTY_TEX_NATIVA)
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "kernel/memory.h"
+#include "native/rn/rn-sombras.h" // (12-10j) VistasMuertas
 #include "live-trace.h"
 #include "speculation-state.h"
 #include "tej-pre.h" // (tej-cose B2: estado de antes del draw del trabajador)
@@ -1542,6 +1543,16 @@ uint64_t Image::HashGuestEdges() const {
 
 Image::~Image() {
 	KYTY_PROFILER_FUNCTION();
+	{ // (12-10j) las vistas que el G-buffer / sombras nativos tengan en g_tex dejan de usarse antes de destruirlas
+		uint64_t muertas[64];
+		size_t   nm = 0;
+		for (const auto& cached: views) {
+			if (cached.view == nullptr) continue;
+			muertas[nm++] = reinterpret_cast<uint64_t>(static_cast<VkImageView>(cached.view));
+			if (nm == 64) RnSombras::VistasMuertas(muertas, nm), nm = 0;
+		}
+		RnSombras::VistasMuertas(muertas, nm);
+	}
 	for (const auto& cached: views) {
 		if (cached.view != nullptr) {
 			m_graphics.device.destroyImageView(cached.view, nullptr);

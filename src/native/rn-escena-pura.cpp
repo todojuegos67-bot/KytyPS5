@@ -856,6 +856,7 @@ struct Dib {
 	uint8_t      nfl = 0, nflp = 0, ntx = 0;
 	Tex          tx[kMaxTex];
 	uint16_t     txi[kMaxTex]; // (su entrada en RnSombras::g_tex: el hilo de render la vuelve a resolver antes de ejecutar)
+	uint64_t     dec_k      = 0; // (12-10i) clave de la decision retenida (0: sin material leido)
 	uint64_t     anim_clave = 0; // (6) submalla animada seguida por la retencion (0: no)
 	uint32_t     anim_fot   = 0;
 };
@@ -1160,6 +1161,46 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 	return true;
 }
 
+// (12-10i) DECISION POR ENTRADA ESTABLE Y BARATA: (material, malla, submalla, pase) -> "al juego" recordado. Una entrada que
+// fue al juego no se vuelve a anotar entera hasta que vence su plazo (estructurales -par sin traducir, piel, teselado, CB,
+// lista negra...- 64 pases y se dobla hasta 4096; las pasajeras -textura pedida, malla, animada, pipeline- 2 y se dobla
+// hasta 256): coste ~3 lecturas en vez de ~1.5 us, y el reparto nativo/juego no alterna fotograma a fotograma (histeresis:
+// una que recae se queda en el juego el doble de tiempo). Un acierto nativo borra su retencion.
+struct DecE {
+	std::atomic<uint64_t> k {0};
+	std::atomic<uint64_t> hasta {0}; // (pase hasta el que va al juego sin anotar)
+	std::atomic<uint32_t> mot {0}, plazo {0};
+};
+constexpr uint32_t kDecN = 1u << 14u;
+DecE&               g_dec(uint32_t i) { static DecE* t = new DecE[kDecN]; return t[i]; }
+std::atomic<uint64_t> g_dec_saltos {0}, g_dec_pase {0};
+inline uint64_t DecClave(uint64_t mat, uint64_t mesh, int32_t sub_i, int32_t pase) {
+	uint64_t h = (mat * 0x9E3779B97F4A7C15ull) ^ (mesh + 0x632BE59BD9B4E019ull) * 0xC2B2AE3D27D4EB4Full;
+	h ^= (static_cast<uint64_t>(static_cast<uint32_t>(sub_i)) << 8u) ^ static_cast<uint64_t>(static_cast<uint32_t>(pase));
+	return (h ^ (h >> 29u)) | 1u;
+}
+inline bool DecPasajero(uint32_t m) {
+	return m == NTextura || m == NMalla || m == NAnimada || m == NPipeline || m == NCarga || m == NOtro || m == NIndices;
+}
+// (hilo del juego, tras Anotar) acierto: borra la retencion; fallo: al juego `plazo` pases (doblando en cada recaida).
+void DecNota(uint64_t k, bool ok, uint32_t m) {
+	if (k == 0) return;
+	DecE&          de  = g_dec(static_cast<uint32_t>(k >> 50u) & (kDecN - 1u));
+	const uint64_t now = g_dec_pase.load(std::memory_order_relaxed);
+	const bool     mio = de.k.load(std::memory_order_relaxed) == k;
+	if (ok) {
+		if (mio) de.hasta.store(0, std::memory_order_relaxed); // (el plazo se conserva: si recae, el doble)
+		return;
+	}
+	const bool     pas = DecPasajero(m);
+	const uint32_t lo = pas ? 2u : 64u, hi = pas ? 256u : 4096u;
+	uint32_t       pl = mio ? de.plazo.load(std::memory_order_relaxed) : 0u;
+	pl                = pl == 0 ? lo : std::min(hi, std::max(lo, pl * 2u));
+	de.k.store(k, std::memory_order_relaxed);
+	de.mot.store(m, std::memory_order_relaxed);
+	de.plazo.store(pl, std::memory_order_relaxed);
+	de.hasta.store(now + pl, std::memory_order_relaxed);
+}
 // Una entrada de la lista 5: true = descrita para el dibujo nativo. Solo lecturas de la RAM del juego.
 // Estado que 0xab57d0 arrastra entre entradas de la misma llamada [Ghidra]: rc[0x1a] solo lo escribe 0xa84ee0 si
 // mat+0x510 != 0 (*(u48)(mat+0x4e8)); rc[0x1f] solo 0xa2c160 si item[5] != 0 (*(u48)(item[5]+8)). Si no, el draw usa el
@@ -1194,6 +1235,15 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 	if (!Lee(mat, obj + 0x20) || !Lee(mflags, mesh + 0x198) || !Lee(subs, mesh + 0x130)) return false;
 	if ((mflags & 0x10u) != 0) return m = NPiel, false;
 	if ((flags & 8u) != 0) return m = NTeselado, false;
+	{ // (12-10i) retenida en el juego: salto inmediato
+		const uint64_t k  = DecClave(mat, mesh, sub_i, pase);
+		DecE&          de = g_dec(static_cast<uint32_t>(k >> 50u) & (kDecN - 1u));
+		if (de.k.load(std::memory_order_relaxed) == k && g_dec_pase.load(std::memory_order_relaxed) < de.hasta.load(std::memory_order_relaxed)) {
+			g_dec_saltos.fetch_add(1, std::memory_order_relaxed);
+			return m = static_cast<MotivoN>(de.mot.load(std::memory_order_relaxed)), false;
+		}
+		d.dec_k = k; // (anotada entera: su resultado decide la retencion)
+	}
 	if (sub_i < 0) return false;
 	const uint64_t sub = subs + static_cast<uint64_t>(sub_i) * 0x48;
 	uint64_t       anim = 0, part = 0, cmesh = 0;
@@ -1879,6 +1929,7 @@ void InformeN() {
 		const double nn = static_cast<double>(q.nativos.load());
 		{
 		const auto pe = [&q](int k) { const uint64_t n = q.an_n[k].load(); return n == 0 ? 0.0 : static_cast<double>(q.an_ns[k].load()) / 1e3 / static_cast<double>(n); };
+		std::printf("[escena-pura] (12-10i) RETENIDAS al juego sin anotar %.1f por pase\n", static_cast<double>(g_dec_saltos.load()) / L);
 		std::printf("[escena-pura] (12-10h) ANOTAR us por entrada: nativa %.2f, al juego %.2f (el 'por nativo' de DIBUJO reparte el gancho "
 		            "ENTERO -tambien las entradas que van al juego- entre los nativos)\n", pe(1), pe(0));
 	}
@@ -1918,6 +1969,7 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 	if (e <= b || (e - b) % 0x20 != 0 || (e - b) > (1ull << 22u) || !IniciarVk()) return g_original(renderer, cont, rc, lista, cascada);
 	const uint64_t n  = (e - b) / 0x20;
 	const uint64_t np = g_n.pases.fetch_add(1, std::memory_order_relaxed) + 1;
+	g_dec_pase.store(np, std::memory_order_relaxed); // (12-10i) reloj de las retenciones
 	g_n.entradas.fetch_add(n, std::memory_order_relaxed);
 	uint32_t ctxf = 0;
 	auto*    cmd  = reinterpret_cast<AgcCommandBuffer*>(*reinterpret_cast<uint64_t*>(rc[0]));
@@ -1936,6 +1988,13 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 	const int32_t pase = static_cast<int32_t>(rc[0x27]);
 	// (locales, no thread_local: un job del juego anidado en este hilo -espera de carga dentro de 0xab57d0- puede volver a
 	// entrar aqui, como en sombras-puras)
+	// (12-10j) desde que se leen vistas de g_tex hasta que se asocia: ~Image espera a que acabe (RnSombras::VistasMuertas)
+	struct Grabando {
+		uint64_t gen;
+		Grabando() : gen(RnSombras::g_tex_gen.load(std::memory_order_acquire)) { RnSombras::g_grabando.fetch_add(1, std::memory_order_acq_rel); }
+		~Grabando() { RnSombras::g_grabando.fetch_sub(1, std::memory_order_acq_rel); }
+		[[nodiscard]] bool Vale() const { return RnSombras::g_tex_gen.load(std::memory_order_acquire) == gen; }
+	} grabando;
 	std::vector<Dib>     dib(n);
 	std::vector<char>    si(n, 0);
 	std::vector<Fijadas> fj(n);
@@ -1951,6 +2010,8 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 		g_n.an_ns[ok ? 1 : 0].fetch_add(AhoraNs() - ta0, std::memory_order_relaxed);
 		g_n.an_n[ok ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 		if (dib[i].anim_clave != 0) NotaAnim(dib[i].anim_clave, dib[i].anim_fot, ok, m == NAnimada);
+		// (12-10i) solo lo anotado de verdad cambia la retencion (un salto por retencion no la alarga)
+		if (dib[i].dec_k != 0) DecNota(dib[i].dec_k, ok, m);
 		if (ok) {
 			si[i] = 1;
 			++nat;
@@ -2000,6 +2061,10 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 			}
 			const uint64_t tg = AhoraNs();
 			RnEnvio::Lista* l = Grabar(ps, dib.data() + i, j - i, todo, v);
+			if (l != nullptr && !grabando.Vale()) { // (12-10j: una vista de textura murio mientras se grababa)
+				RnEnvio::Descartar(l);
+				l = nullptr;
+			}
 			SoltarMallas(todo);
 			const uint64_t ta = AhoraNs();
 			t_grabar += ta - tg;
@@ -2046,6 +2111,10 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 			for (uint64_t k = c.i; k < c.j; ++k) todo.Mover(fj[k]);
 		const uint64_t  tg = AhoraNs();
 		RnEnvio::Lista* l  = GrabarVarios(ps, dib.data(), cor, todo);
+		if (l != nullptr && !grabando.Vale()) { // (12-10j: una vista de textura murio mientras se grababa)
+			RnEnvio::Descartar(l);
+			l = nullptr;
+		}
 		SoltarMallas(todo);
 		const uint64_t ta = AhoraNs();
 		t_grabar += ta - tg;

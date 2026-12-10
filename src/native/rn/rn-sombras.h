@@ -1,4 +1,6 @@
 #pragma once
+#include <chrono>
+#include <thread>
 #include "native/rn/rn-pre-dcb.h" // (sombras27)
 #include <atomic>
 #include <cstdint>
@@ -523,6 +525,41 @@ inline std::atomic<uint64_t> g_tex_rechazadas {0};
 	}
 	g_tex_llena.fetch_add(1, std::memory_order_relaxed);
 	return -1;
+}
+
+// ---- (12-10j) VIDA DE LAS VISTAS DE TEXTURA (crash del driver en vkCmdPushDescriptorSetKHR, logs 20261210-053926-396 y
+// 20261210-062234-521: GrabarDraws+0x660 lee obj->+0xf8 nulo y +0x1c8 = una VkImageView ya destruida). g_tex guarda la vista
+// que la cache del emulador dio al resolver; si el emulador destruye esa imagen (Image::~Image -> destroyImageView), la
+// entrada seguia "lista" y el hilo del juego grababa el descriptor empujado con la vista muerta (el driver la lee al GRABAR).
+// Ahora ~Image llama a VistasMuertas ANTES de destruir sus vistas: las entradas que la usan vuelven a pedirse, sube g_tex_gen
+// y espera (como mucho 20 ms) a que ningun hilo este grabando con vistas de g_tex. El hilo del juego marca g_grabando de la
+// lectura de la vista hasta el final de la grabacion y, si g_tex_gen cambio, descarta sus listas sin asociarlas.
+inline std::atomic<uint32_t> g_grabando {0};
+inline std::atomic<uint64_t> g_tex_gen {0}, g_vistas_muertas {0}, g_vistas_espera_agotada {0};
+inline void VistasMuertas(const uint64_t* v, size_t n) {
+	if (n == 0) return;
+	bool alguna = false;
+	for (auto& e: g_tex) {
+		if (e.estado.load(std::memory_order_acquire) != 2) continue;
+		const uint64_t x = e.vista.load(std::memory_order_relaxed);
+		for (size_t i = 0; i < n; ++i)
+			if (v[i] != 0 && v[i] == x) {
+				e.estado.store(1, std::memory_order_release);
+				alguna = true;
+				break;
+			}
+	}
+	if (!alguna) return;
+	g_vistas_muertas.fetch_add(1, std::memory_order_relaxed);
+	g_tex_gen.fetch_add(1, std::memory_order_acq_rel);
+	g_tex_pedidas.fetch_add(1, std::memory_order_release);
+	for (uint32_t k = 0; g_grabando.load(std::memory_order_acquire) != 0; ++k) {
+		if (k > 20000) {
+			g_vistas_espera_agotada.fetch_add(1, std::memory_order_relaxed);
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::microseconds(1));
+	}
 }
 
 // ---- MALLA-NATIVA: el VkBuffer de un bloque ya preparado (dsSombrasNativas.inc: Buffer::Handle) ----
