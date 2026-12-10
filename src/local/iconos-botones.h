@@ -77,7 +77,8 @@ inline bool KbmOn() {
 // (iconos-xbox4) Automatico = Xbox siempre (decision del usuario: "dejalo ya siempre asi"); no depende del mando
 // detectado ni del ultimo dispositivo tocado (antes: teclado si KYTY_KBM y se tocaba una tecla, PlayStation sin mando).
 // Solo "teclado" elegido a mano en el lanzador cambia el estilo; PlayStation ya no existe.
-inline int DeviceStyle() { return kXbox; }
+// (12-11, el usuario) Con teclado o raton, sus simbolos, en la misma partida (cambio en caliente); con mando, Xbox.
+inline int DeviceStyle() { return g_device.load(std::memory_order_relaxed) == kKbm ? kKbm : kXbox; }
 inline int TargetStyle() {
 	const int f = Forced();
 	return f != 0 ? f : DeviceStyle();
