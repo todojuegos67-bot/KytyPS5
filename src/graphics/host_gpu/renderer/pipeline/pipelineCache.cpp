@@ -1590,6 +1590,42 @@ static const bool g_dynamic_raster_state = [] {
 	return value == nullptr || value[0] != '0';
 }();
 
+// KYTY_NO_STALL (default 1, 0: as before): no pipeline compile blocks the GPU thread in play
+// for longer than KYTY_NO_STALL_MS (default 16 ms, under one frame at 60 fps). Draws that write
+// memory and compute dispatches keep compiling on a worker past that and are skipped meanwhile.
+bool NoStallEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_NO_STALL");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+std::chrono::milliseconds NoStallBudget() {
+	static const std::chrono::milliseconds budget = [] {
+		const char* value = std::getenv("KYTY_NO_STALL_MS");
+		return std::chrono::milliseconds(value != nullptr ? std::strtoul(value, nullptr, 10) : 16u);
+	}();
+	return budget;
+}
+
+// [no-stall] once per pipeline: what was not waited for, and a 5 s summary is not needed (the
+// count rides on the same line).
+void NoStallNote(char kind, uint64_t a, uint64_t b, const char* why) {
+	static std::mutex                   mutex;
+	static std::unordered_set<uint64_t> seen;
+	static uint64_t                     total = 0;
+	std::lock_guard                     lock(mutex);
+	total++;
+	if (seen.size() < 4096 && seen.insert(a * 31u ^ b ^ static_cast<uint64_t>(kind)).second) {
+		std::fprintf(stderr,
+		             "[no-stall] %c %016llx %016llx (%s): new to the driver, compiling in the background; skipped "
+		             "until ready instead of waiting (%llu so far, cap %lld ms)\n",
+		             kind, static_cast<unsigned long long>(a), static_cast<unsigned long long>(b), why,
+		             static_cast<unsigned long long>(total), static_cast<long long>(NoStallBudget().count()));
+	}
+}
+
 bool PipelineDynamicRasterStateEnabled() {
 	return g_dynamic_raster_state;
 }
@@ -6915,6 +6951,14 @@ void PipelineCache::StartPipelinePrecompile() {
 
 PipelineCache::~PipelineCache() {
 	{
+		std::lock_guard lock(m_cs_mutex);
+		m_cs_stop = true; // (the builds queued are finished first)
+	}
+	m_cs_wake.notify_all();
+	for (auto& builder: m_cs_builders) {
+		builder.join();
+	}
+	{
 		std::lock_guard lock(m_rt_mutex);
 		m_rt_stop = true;
 	}
@@ -8250,7 +8294,21 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 	}();
 	const bool background = may_defer && (defer_writing || !writes_memory) &&
 	                        spirv_words > g_pipeline_sync_words && !layer_draw;
-	const auto budget = background ? g_pipeline_wait : may_defer ? sync_wait : write_wait;
+	auto budget = background ? g_pipeline_wait : may_defer ? sync_wait : write_wait;
+	// KYTY_NO_STALL (default 1): in play (after the startup wait) the GPU thread never waits more
+	// than KYTY_NO_STALL_MS (default 16) for a draw that writes memory. The write wait above (10 s)
+	// froze Wolverine 10.2 s at t=185 of rt-on-1080-largo (VS 0xd1ea70c7117d4d3a PS
+	// 0x85892b3b3d0a61ba, a pre-rasterization library the driver had never seen: 10.4 s). A
+	// driver-cache hit finishes inside the cap; a real first compile goes on on the worker, the
+	// draw is skipped until it is ready (as a background compile's) and the library lands in the
+	// driver cache and the ledger, so the next start builds it before play (gpl-warm). Not during
+	// the startup wait: the title scene's GPU-driven draws stay waited for (v436 device loss).
+	const bool no_stall_cap = !background && !may_defer && NoStallEnabled() &&
+	                          GetShaderPrecompileProgress().startup_wait_done.load(std::memory_order_relaxed) &&
+	                          budget > NoStallBudget();
+	if (no_stall_cap) {
+		budget = NoStallBudget();
+	}
 	// A linked pipeline whose two stage libraries are already made (for an earlier pipeline, or by
 	// the prefetch) needs only the other two libraries (state, no shader: 0.01 ms each) and its
 	// fast link (0.02 ms, 0.13 ms at most in the 11-15 runs): made here instead of on a worker the
@@ -8314,6 +8372,9 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 		EXIT_IF(!inserted);
 		auto& pipeline = *iter->second;
 		if (!FinishPending(pipeline)) {
+			if (no_stall_cap) {
+				NoStallNote('G', job->vs_hash, job->ps_hash, "writes memory");
+			}
 			return defer();
 		}
 		LogPipelineTrace("CreatePipelineInternal done", vs_id, ps_id);
@@ -8435,6 +8496,70 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 		ShaderDbgDumpInputInfo(input_info);
 	}
 	const CpuCost::Phase cpu_phase_("ComputePipeline::Create");
+
+	// KYTY_NO_STALL: in play a compute pipeline is built on a worker; the GPU thread waits up to
+	// KYTY_NO_STALL_MS for it (a driver-cache hit, under 5 ms on NVIDIA, is drawn at once) and
+	// otherwise skips its dispatches until it is ready. rt-on-1080-largo: 8 compute misses of
+	// 0.5-0.9 s each stopped the GPU thread (c7b627d0cadfdfd1, an indirect dispatch: 909 ms).
+	if (compute_program.rt_callables == nullptr && NoStallEnabled() &&
+	    GetShaderPrecompileProgress().startup_wait_done.load(std::memory_order_relaxed)) {
+		const uint64_t hash   = input_info.stage.program != nullptr ? input_info.stage.program->shader_hash : 0;
+		auto           cached = std::make_unique<Pipeline>();
+		auto           ready  = std::make_shared<std::atomic<bool>>(false);
+		cached->build_ready   = ready;
+		auto* target          = cached.get();
+		auto [iter, inserted] = m_compute_pipelines.emplace(compute_program.id, std::move(cached));
+		EXIT_IF(!inserted);
+		const vk::PipelineCache shard = AuxCacheFor(AuxCache::Compute, ModuleShardHash(compute_program.module));
+		std::unique_lock lock(m_cs_mutex);
+		if (m_cs_builders.empty()) {
+			for (uint32_t i = 0; i < 2; i++) {
+				m_cs_builders.emplace_back([this] {
+					Common::LowerBackgroundThreadPriority();
+					for (;;) {
+						ComputeBuildJob job;
+						{
+							std::unique_lock wait_lock(m_cs_mutex);
+							m_cs_wake.wait(wait_lock, [this] { return m_cs_stop || !m_cs_jobs.empty(); });
+							if (m_cs_jobs.empty()) {
+								return;
+							}
+							job = std::move(m_cs_jobs.front());
+							m_cs_jobs.pop_front();
+						}
+						const auto begin = std::chrono::steady_clock::now();
+						CreatePipelineInternal(m_graphics, *job.target, job.input_info, job.module, job.cache);
+						ReportPipelineBuilt(Profiler::Counter::ComputePipelinesBuilt, "Compute", job.hash, 0, begin);
+						const bool   nohit = LastPipelineCacheHit() == 0;
+						const double ms =
+						    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+						if (ms > 5.0) {
+							ZeroCompileNote(nohit ? ZeroCompileEvent::ComputeMiss : ZeroCompileEvent::SlowCompute, job.hash, ms);
+						}
+						EXIT_NOT_IMPLEMENTED(job.target->pipeline == nullptr || job.target->pipeline_layout == nullptr);
+						{
+							std::lock_guard done_lock(m_cs_mutex);
+							job.ready->store(true, std::memory_order_release);
+						}
+						m_cs_done.notify_all();
+					}
+				});
+			}
+		}
+		m_cs_jobs.push_back({.target     = target,
+		                     .input_info = input_info,
+		                     .module     = compute_program.module,
+		                     .cache      = shard ? shard : m_driver_cache,
+		                     .hash       = hash,
+		                     .ready      = ready});
+		m_cs_wake.notify_one();
+		const ForegroundWaitScope foreground_(Libs::Graphics::GuestGpu::IsGpuThread());
+		if (!m_cs_done.wait_for(lock, NoStallBudget(), [&] { return ready->load(std::memory_order_acquire); })) {
+			lock.unlock();
+			NoStallNote('C', hash, 0, "compute");
+		}
+		return *iter->second;
+	}
 
 	auto cached = std::make_unique<Pipeline>();
 	{

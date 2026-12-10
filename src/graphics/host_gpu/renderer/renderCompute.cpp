@@ -1910,6 +1910,11 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 		g_delta_path.dispatches.fetch_add(1, std::memory_order_relaxed);
 		g_delta_path.based.fetch_add(delta != nullptr ? 1u : 0u, std::memory_order_relaxed);
 	}
+	if (pipeline.build_ready != nullptr && !pipeline.build_ready->load(std::memory_order_acquire)) {
+		// KYTY_NO_STALL: its compute pipeline compiles on a worker (new to the driver).
+		ResetBindings();
+		return;
+	}
 	if (pipeline.rt_ready != nullptr && !pipeline.rt_ready->load(std::memory_order_acquire)) {
 		// v440 M3: its ray-tracing pipeline is still being built (KYTY_RT_ASYNC).
 		static std::atomic<uint32_t> logged {0};
@@ -2851,6 +2856,11 @@ void RenderExecutor::DispatchIndirectRecord(uint64_t submit_id, CommandBuffer& b
 		std::fprintf(stderr, "[dispatch-delta-verify] %016llx: the base's pipeline is not the lookup's (indirect)\n",
 		             static_cast<unsigned long long>(input_info.stage.program->shader_hash));
 		delta = nullptr;
+	}
+	if (pipeline.build_ready != nullptr && !pipeline.build_ready->load(std::memory_order_acquire)) {
+		// KYTY_NO_STALL: its compute pipeline compiles on a worker (new to the driver).
+		ResetBindings();
+		return;
 	}
 	if (DispatchDeltaEnabled() && (QueueTimingEnabled() || DispatchDeltaVerify())) {
 		g_delta_path.dispatches.fetch_add(1, std::memory_order_relaxed);

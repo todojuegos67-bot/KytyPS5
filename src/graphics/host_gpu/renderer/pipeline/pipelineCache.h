@@ -342,6 +342,9 @@ public:
 		// v443: its queued build was dropped for a newer generation's; queued again if it is
 		// dispatched after all (GetComputePipeline).
 		std::shared_ptr<std::atomic<bool>> rt_dropped;
+		// KYTY_NO_STALL: set while a worker compiles this compute pipeline the driver did not have
+		// (not within KYTY_NO_STALL_MS); its dispatches are skipped until it is true.
+		std::shared_ptr<std::atomic<bool>> build_ready;
 		// Set while a worker compiles `pipeline`; draws skip it until the compile finishes.
 		std::shared_ptr<PendingGraphicsPipeline> pending;
 		// Step D6: a linked pipeline's optimized link, made in the background; bound instead of
@@ -507,6 +510,21 @@ private:
 	std::deque<RtBuildJob>             m_rt_jobs;
 	bool                               m_rt_stop = false;
 	std::thread                        m_rt_builder;
+	// KYTY_NO_STALL: compute pipelines new to the driver, compiled off the GPU thread.
+	struct ComputeBuildJob {
+		Pipeline*                          target = nullptr;
+		ShaderComputeInputInfo             input_info;
+		vk::ShaderModule                   module;
+		vk::PipelineCache                  cache;
+		uint64_t                           hash = 0;
+		std::shared_ptr<std::atomic<bool>> ready;
+	};
+	std::mutex                         m_cs_mutex;
+	std::condition_variable            m_cs_wake;
+	std::condition_variable            m_cs_done;
+	std::deque<ComputeBuildJob>        m_cs_jobs;
+	bool                               m_cs_stop = false;
+	std::vector<std::thread>           m_cs_builders;
 	std::unique_ptr<PipelineCompiler>                       m_compiler;
 	uint64_t                                                m_deferred_draws = 0;
 	struct DriverCacheSaver;
