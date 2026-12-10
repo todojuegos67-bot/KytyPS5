@@ -33,6 +33,8 @@ struct Counters {
 	std::atomic<uint64_t> sync_big {0};          // calls over 16 MB
 	std::atomic<uint64_t> sync_ns {0};           // time in them (with KYTY_SYNC_STATS)
 	std::atomic<uint64_t> sync_uploads {0};      // calls that uploaded
+	std::atomic<uint64_t> sync_memo_hits {0};    // syncs the repeat memo answered (no tracker walk)
+	std::atomic<uint64_t> sync_memo_region {0};  //   of them: keyed by the range's region versions (KYTY_SYNC_SKIP_REGION)
 	std::atomic<uint64_t> readback_game_ns {0};  // game threads waiting for GPU-written data
 	std::atomic<uint64_t> readback_game_n {0};
 	std::atomic<uint64_t> readback_gpu_ns {0};   // the GPU thread reading GPU-written data

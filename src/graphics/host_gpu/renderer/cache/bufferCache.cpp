@@ -499,6 +499,9 @@ uint64_t BufferCache::EnsureResident(Buffer& buffer, uint64_t vaddr, uint64_t si
 		}
 	}
 	g_cpu_dirty_epoch.fetch_add(1, std::memory_order_release);
+	// The per-region memo key (KYTY_SYNC_SKIP_REGION) does not see g_cpu_dirty_epoch: new resident
+	// runs change what a sync of this buffer must upload, so they end its memo entries too.
+	g_buffer_epoch.fetch_add(1, std::memory_order_release);
 	// A block a BDA access can now reach must hold the guest's bytes in full, not only the part
 	// the binding asked for: sync the newly resident runs whole (resident now, so the nested
 	// call finds nothing to make resident).
@@ -4007,11 +4010,14 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		const char* value = std::getenv("KYTY_SYNC_SKIP");
 		return value != nullptr && value[0] == '1';
 	}();
-	// KYTY_SYNC_SKIP_REGION=1: for ranges of at most 64 tracker regions (256 MB), the memo compares the
-	// range's own region versions instead of the global epochs, which any page anywhere moves.
+	// KYTY_SYNC_SKIP_REGION: for ranges of at most 64 tracker regions (256 MB), the memo compares the
+	// range's own region versions instead of the global epochs, which any page anywhere moves. On by
+	// default (Wolverine: ~245k tracker walks/s got past the global-epoch memo, because the game's
+	// CPU writes move g_cpu_dirty_epoch between almost every two binds; the repeats of one frame's
+	// small written ranges walk again for nothing). KYTY_SYNC_SKIP_REGION=0: the global epochs.
 	static const bool skip_region = [] {
 		const char* value = std::getenv("KYTY_SYNC_SKIP_REGION");
-		return value != nullptr && value[0] == '1';
+		return value == nullptr || value[0] != '0';
 	}();
 	struct SyncMemo {
 		const Buffer* buffer     = nullptr;
@@ -4049,6 +4055,11 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		    slot->written == is_written && slot->per_region == per_region &&
 		    slot->cpu_epoch == key_a && slot->gpu_epoch == key_b) {
 			memo_hits++;
+			{
+				auto& floor = Common::FloorStats::Get();
+				Common::FloorStats::Add(floor.sync_memo_hits, 1);
+				Common::FloorStats::Add(floor.sync_memo_region, per_region ? 1u : 0u);
+			}
 			if (site != nullptr) {
 				site->hits.fetch_add(1, std::memory_order_relaxed);
 			}
