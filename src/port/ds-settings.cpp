@@ -1801,7 +1801,9 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// Optimizado, Ultra, Rendimiento) en pantalla completa con el escritorio por encima del tope: la pantalla cambia a
 		// la resolucion del modo, asi el swapchain y el contexto de FSR 3 FG son de verdad 1080 / 1440 (antes salian al
 		// escritorio, p. ej. 2560x1440, y el presentador escalaba). KYTY_OUTPUT_SWITCH_DISPLAY=0 a mano lo apaga.
-		if (s.fullscreen && ModeMaxOutputHeight(s) > 0 && !env.Has("KYTY_OUTPUT_SWITCH_DISPLAY")) {
+		// (12-11, el usuario) Quitado: no se cambia la resolucion del escritorio. La 3D y la salida del reescalador ya son
+		// las del modo; el presentador escala al escritorio. KYTY_OUTPUT_SWITCH_DISPLAY=1 a mano lo vuelve a poner.
+		if (false && s.fullscreen && ModeMaxOutputHeight(s) > 0 && !env.Has("KYTY_OUTPUT_SWITCH_DISPLAY")) {
 			const char* sw = std::getenv("KYTY_OUTPUT_SWITCH_DISPLAY");
 			if (!(sw != nullptr && sw[0] == '0')) env.Set("KYTY_OUTPUT_SWITCH_DISPLAY", "1");
 		}
