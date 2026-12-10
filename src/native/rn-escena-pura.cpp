@@ -858,6 +858,7 @@ struct Dib {
 	uint8_t      nfl = 0, nflp = 0, ntx = 0;
 	Tex          tx[kMaxTex];
 	uint16_t     txi[kMaxTex]; // (su entrada en RnSombras::g_tex: el hilo de render la vuelve a resolver antes de ejecutar)
+	bool         tex_pend   = false; // (12-10l) fallo por textura recien pedida / sin resolver: sin retencion
 	uint64_t     dec_k      = 0; // (12-10i) clave de la decision retenida (0: sin material leido)
 	uint64_t     anim_clave = 0; // (6) submalla animada seguida por la retencion (0: no)
 	uint32_t     anim_fot   = 0;
@@ -1156,6 +1157,7 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		const int i   = RnSombras::BuscarTex(tw, sw, vista, mu, 2, &por);
 		if (i < 0 || vista == 0 || mu == 0) {
 			g_tex_por[i < 0 ? por : 4].fetch_add(1, std::memory_order_relaxed);
+			d.tex_pend = i < 0 && (por == 2 || por == 3);
 			EscenaPuraReg::g_servir.store(1, std::memory_order_release);
 			return m = NTextura, false;
 		}
@@ -1188,16 +1190,28 @@ inline bool DecPasajero(uint32_t m) {
 	return m == NTextura || m == NMalla || m == NAnimada || m == NPipeline || m == NCarga || m == NOtro || m == NIndices;
 }
 // (hilo del juego, tras Anotar) acierto: borra la retencion; fallo: al juego `plazo` pases (doblando en cada recaida).
-void DecNota(uint64_t k, bool ok, uint32_t m) {
+// (12-10l) Video del usuario (db388f4): parpadeo periodico de mallas estaticas = la entrada ALTERNA nativo/juego (la
+// retencion pasajera vence cada 2..256 pases). Y el 'textura' 62.4 era casi todo retencion: una textura recien pedida se
+// resuelve en el tramo siguiente, pero la entrada quedaba en el juego hasta 256 pases. Ahora:
+//  - nunca nativa + textura recien pedida / sin resolver: SIN retencion (se reintenta en el pase siguiente: ya resuelta);
+//  - ya fue nativa y cae por cualquier motivo: al juego con plazo estructural (64..4096 pases): como mucho UN cambio, nunca
+//    una alternancia periodica visible.
+std::atomic<uint64_t> g_dec_alterna {0};
+void DecNota(uint64_t k, bool ok, uint32_t m, bool tex_pend) {
 	if (k == 0) return;
 	DecE&          de  = g_dec(static_cast<uint32_t>(k >> 50u) & (kDecN - 1u));
 	const uint64_t now = g_dec_pase.load(std::memory_order_relaxed);
 	const bool     mio = de.k.load(std::memory_order_relaxed) == k;
 	if (ok) {
-		if (mio) de.hasta.store(0, std::memory_order_relaxed); // (el plazo se conserva: si recae, el doble)
+		if (!mio) de.k.store(k, std::memory_order_relaxed), de.plazo.store(0, std::memory_order_relaxed);
+		de.hasta.store(0, std::memory_order_relaxed);
+		de.mot.store(0xffffffffu, std::memory_order_relaxed); // (marca: fue nativa)
 		return;
 	}
-	const bool     pas = DecPasajero(m);
+	const bool fue_nativa = mio && de.mot.load(std::memory_order_relaxed) == 0xffffffffu;
+	if (!fue_nativa && tex_pend) return;
+	if (fue_nativa) g_dec_alterna.fetch_add(1, std::memory_order_relaxed);
+	const bool     pas = DecPasajero(m) && !fue_nativa;
 	const uint32_t lo = pas ? 2u : 64u, hi = pas ? 256u : 4096u;
 	uint32_t       pl = mio ? de.plazo.load(std::memory_order_relaxed) : 0u;
 	pl                = pl == 0 ? lo : std::min(hi, std::max(lo, pl * 2u));
@@ -1941,7 +1955,7 @@ void InformeN() {
 		            static_cast<unsigned long long>(g_tex_por[4].load()), static_cast<unsigned long long>(g_tex_por[5].load()),
 		            static_cast<unsigned long long>(g_tex_por[6].load()), static_cast<unsigned long long>(RnSombras::g_vistas_muertas.load()),
 		            static_cast<unsigned long long>(RnSombras::g_vistas_espera_agotada.load()));
-		std::printf("[escena-pura] (12-10i) RETENIDAS al juego sin anotar %.1f por pase\n", static_cast<double>(g_dec_saltos.load()) / L);
+		std::printf("[escena-pura] (12-10i) RETENIDAS al juego sin anotar %.1f por pase | (12-10l) nativas que cayeron al juego (cambio unico) %llu\n", static_cast<double>(g_dec_saltos.load()) / L, static_cast<unsigned long long>(g_dec_alterna.load()));
 		std::printf("[escena-pura] (12-10h) ANOTAR us por entrada: nativa %.2f, al juego %.2f (el 'por nativo' de DIBUJO reparte el gancho "
 		            "ENTERO -tambien las entradas que van al juego- entre los nativos)\n", pe(1), pe(0));
 	}
@@ -2023,7 +2037,7 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 		g_n.an_n[ok ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 		if (dib[i].anim_clave != 0) NotaAnim(dib[i].anim_clave, dib[i].anim_fot, ok, m == NAnimada);
 		// (12-10i) solo lo anotado de verdad cambia la retencion (un salto por retencion no la alarga)
-		if (dib[i].dec_k != 0) DecNota(dib[i].dec_k, ok, m);
+		if (dib[i].dec_k != 0) DecNota(dib[i].dec_k, ok, m, dib[i].tex_pend);
 		if (ok) {
 			si[i] = 1;
 			++nat;
