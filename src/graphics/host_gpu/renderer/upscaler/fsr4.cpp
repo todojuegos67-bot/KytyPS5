@@ -645,7 +645,7 @@ float Sharpness() {
 }
 
 bool Wanted() {
-	static const bool wanted = Config::Ps5ProEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::FSR4;
+	static const bool wanted = Config::UpscalersEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::FSR4;
 	return wanted;
 }
 

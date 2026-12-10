@@ -1,3 +1,4 @@
+#include "common/proConfig.h"
 #include "common/assert.h"
 #include <fmt/format.h>
 #include "common/common.h"
@@ -1832,6 +1833,10 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 				             static_cast<uint32_t>(r.Format()), thread_group_x, thread_group_y, thread_group_z);
 			}
 		}
+	}
+	// KYTY_WOLV_UPSCALE_TAA=1: the game's TAA (FUN_03ec6e00) replaced by the chosen upscaler (renderPssr.cpp).
+	if (Config::TaaUpscaleEnabled() && TryTaaUpscale(buffer, cs_regs, input_info)) {
+		return;
 	}
 	{
 		KYTY_PROFILER_BLOCK("Dispatch::TryConsumeClears");

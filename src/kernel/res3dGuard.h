@@ -42,6 +42,9 @@ int SetDisplaySize(uint32_t w, uint32_t h);
 // dos lectores de FUN_03ec4100: 0x3ec4125 y 0x3ec417c). El dispatch (FUN_03ec4720, 0x3ec4742) solo mira
 // 0xbdfa6e0 (contexto creado), no la marca.
 bool ProMinimal();
+// The eboot's load base (0 before it is loaded) and a fault-safe read of guest memory (taa-upscale, renderPssr.cpp).
+uint64_t EbootBase();
+bool     ReadGuest(uint64_t addr, void* out, size_t n);
 void SetProFlag(uint8_t v, const char* phase);
 // Agranda el presupuesto de RenderGpuWcLarge (tabla 0xaddf468) antes de que se cree el heap (0x3cc5929).
 // KYTY_WOLV_PRO_WC_EXTRA_MB (512 por defecto).

@@ -229,6 +229,9 @@ public:
 	// The CS address of the last queued dispatch (0: none queued).
 	[[nodiscard]] static uint64_t LastQueuedShader() noexcept;
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
+	// KYTY_WOLV_UPSCALE_TAA=1 (Wolverine base mode): the game's TAA dispatch replaced by the upscaler (renderPssr.cpp).
+	[[nodiscard]] bool TryTaaUpscale(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs_regs,
+	                                 const ShaderComputeInputInfo& input_info);
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
 	// Bindless heaps: register the draw's heaps, patch their regions, and once per frame resolve

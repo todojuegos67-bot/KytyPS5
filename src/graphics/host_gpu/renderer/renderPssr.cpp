@@ -20,6 +20,16 @@
 #include "graphics/host_gpu/renderer/upscaler/sharpen.h"
 #include "graphics/host_gpu/renderer/upscaler/xess.h"
 #include "graphics/shader/shaderBindings.h"
+#include "graphics/shader/shader.h"
+#include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "kernel/res3dGuard.h"
+#include <atomic>
+#include <chrono>
+#include <cstdarg>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 #include <algorithm>
 #include <array>
@@ -301,6 +311,132 @@ bool TargetResolvable(GraphicContext& graphics, vk::Format output_format) {
 	return ok;
 }
 
+// The output PSSR (Mfsr2, Pro) writes: 11:11:10 float, 256 B tiles. The game's TAA output (taa-upscale, base mode)
+// may also be RGBA16F and in 4 KB / 64 KB tiles: the upscalers write it through their own image and a blit.
+bool TaaOutputOk(const ShaderTextureResource& d) {
+	const auto f = d.Format();
+	const auto t = d.TileMode();
+	if (f == Prospero::BufferFormat::k11_11_10Float && t == Prospero::TileMode::kStandard256B) return true;
+	return Config::TaaUpscaleEnabled() && Pssr::IsColorFormat(f) &&
+	       (t == Prospero::TileMode::kStandard256B || t == Prospero::TileMode::kStandard4KB ||
+	        t == Prospero::TileMode::kStandard64KB);
+}
+
+// ---- taa-upscale (Wolverine, PS5 base mode, KYTY_WOLV_UPSCALE_TAA=1) ----
+// Ghidra (eboot PPSA03671 v01.001.005, base 0; runtime +0x900000000):
+//  - job "TemporalAa" FUN_03ec6e00 (job table 0x0be9ff80, right before Mfsr2 0x0be9ff88 / FUN_03ec4720).
+//    view = [0x0bea3050]; level set = [view+0x25a0] (the DRS render-target set, res3dGuard.h).
+//    Main dispatch: shader slot 0x168, or 0x169 when the output size [out+0x1cc] differs from the 3D size
+//    [set+0x479c] (the upscaling TAA), or 0x16e when [0x0bea2965] = 1; the shader handles are
+//    [0x0beb2258] + slot*0x28 (made lazily by FUN_03f85f40 from the table [0x0beb2280]).
+//    Groups ((w+7)/8, (h+7)/8, 1) of the output size. UAV 0 = output set+0x13990 (or +0x13f30 when [0x0beab14c]) +0x40;
+//    SRV 0 = colour set+0x4668 (target +0x45d0, +0x88+0x10), 1 = history (the previous output), 2 = motion vectors
+//    set+0x60b8+0x10 (only when [0x0bea33cf], else the null texture 0x09b8fac0), 3 = set+0xbdd0+0x98 (optional),
+//    4 = depth set+0x41c8, 5 = set+0xbbf0+0x98, 6 = set+0x4488.
+//    Constants (0xe0 bytes, ring FUN_03f0aac0): +0x00 reprojection matrix (view [0..3] x inverse [0x530..0x560],
+//    FUN_039f4730 / FUN_03a62610), +0x40 view [0x3b0], +0xb8/+0xbc jitter in render pixels =
+//    (w * 0.5 * jx, h * -0.5 * jy) with (jx, jy) the NDC jitter at [view+0x428] (0x077f0350 = {0.5, -0.5}) -
+//    the same formula FUN_03ec4720 hands Mfsr2 (its parameters +0x44), with motion scale (-1, -1) (+0x4c).
+//  - a second dispatch (slot 0x16a) then reads the TAA output (+0x98) and writes set+0x137b0/+0x13d50 (the frame's
+//    final colour, [0x0bea3170]): it is left to the game.
+// Here the main dispatch is replaced by a PSSR request on the same inputs (ProcessPssr: DLSS / FSR 3.1 / FSR 4 / XeSS),
+// written to the TAA's output; the history the game would read next frame is that output (unused: its TAA no longer runs).
+namespace Taa {
+constexpr uint64_t kView = 0x0bea3050, kHandles = 0x0beb2258, kMotionOn = 0x0bea33cf;
+constexpr uint32_t kSlots[] = {0x168, 0x169, 0x16e};
+
+struct Stats {
+	std::atomic<uint64_t> done {0}, fallback {0};
+	std::atomic<int64_t>  last_report {0};
+} g_stats;
+
+template <class T> bool Get(uint64_t eboot, T* out) {
+	const uint64_t base = Kernel::Res3dGuard::EbootBase();
+	return base != 0 && Kernel::Res3dGuard::ReadGuest(base + eboot, out, sizeof(T));
+}
+template <class T> bool At(uint64_t addr, T* out) {
+	return Kernel::Res3dGuard::ReadGuest(addr, out, sizeof(T));
+}
+
+// Whether a qword or (address >> 8) dword equal to the shader's code address is in the first 0x200 bytes of p.
+bool Holds(uint64_t p, uint64_t code) {
+	std::array<uint64_t, 64> q {};
+	if (p == 0 || p == ~0ull || !At(p, &q)) return false;
+	for (const auto v: q) {
+		if (v == code || (v & 0xFFFFFFFFFFull) == code) return true;
+		if (static_cast<uint32_t>(v) == static_cast<uint32_t>(code >> 8u) ||
+		    static_cast<uint32_t>(v >> 32u) == static_cast<uint32_t>(code >> 8u))
+			return true;
+	}
+	return false;
+}
+
+// The CS address -> TAA slot (0 = not the TAA). Looked up in the game's shader handles (and one pointer deeper).
+uint32_t SlotOf(uint64_t code) {
+	static std::mutex                             m;
+	static std::unordered_map<uint64_t, uint32_t> known; // code -> slot | (handles mask << 16)
+	uint64_t table = 0;
+	if (!Get(kHandles, &table) || table == 0) return 0;
+	uint32_t mask = 0;
+	std::array<uint64_t, 3> handles {};
+	for (size_t i = 0; i < handles.size(); ++i) {
+		if (At(table + kSlots[i] * 0x28ull, &handles[i]) && handles[i] != 0 && handles[i] != ~0ull) mask |= 1u << i;
+	}
+	std::lock_guard lock(m);
+	if (const auto it = known.find(code); it != known.end() && (it->second >> 16u) == mask) return it->second & 0xffffu;
+	uint32_t slot = 0;
+	for (size_t i = 0; i < handles.size() && slot == 0; ++i) {
+		if ((mask & (1u << i)) == 0) continue;
+		if (Holds(handles[i], code)) {
+			slot = kSlots[i];
+			break;
+		}
+		std::array<uint64_t, 16> inner {};
+		if (!At(handles[i], &inner)) continue;
+		for (const auto p: inner) {
+			if (p > 0x10000 && (p >> 47u) == 0 && Holds(p, code)) {
+				slot = kSlots[i];
+				break;
+			}
+		}
+	}
+	known[code] = slot | (mask << 16u);
+	return slot;
+}
+
+// KYTY_WOLV_TAA_HASH=hex[,hex]: shader hashes taken as the TAA without the handle lookup.
+bool HashListed(uint64_t hash) {
+	static const std::vector<uint64_t> list = [] {
+		std::vector<uint64_t> v;
+		if (const char* e = std::getenv("KYTY_WOLV_TAA_HASH"); e != nullptr) {
+			std::string s(e);
+			size_t      p = 0;
+			while (p < s.size()) {
+				const size_t c = s.find(',', p);
+				v.push_back(std::strtoull(s.substr(p, c == std::string::npos ? std::string::npos : c - p).c_str(), nullptr, 16));
+				if (c == std::string::npos) break;
+				p = c + 1;
+			}
+		}
+		return v;
+	}();
+	return std::find(list.begin(), list.end(), hash) != list.end();
+}
+
+float EnvFloat(const char* name, float def) {
+	const char* v = std::getenv(name);
+	return v != nullptr && v[0] != 0 ? static_cast<float>(std::atof(v)) : def;
+}
+
+void Log(const char* fmt, ...) {
+	va_list args;
+	va_start(args, fmt);
+	std::fputs("[taa-upscale] ", stderr);
+	std::vfprintf(stderr, fmt, args);
+	va_end(args);
+}
+} // namespace Taa
+
 } // namespace
 
 RenderExecutor::~RenderExecutor() {
@@ -436,8 +572,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	};
 	EXIT_IF(!is_2d(input_descriptor) || !is_2d(output_descriptor) ||
 	        !Pssr::IsColorFormat(input_descriptor.Format()) ||
-	        output_descriptor.Format() != Prospero::BufferFormat::k11_11_10Float ||
-	        output_descriptor.TileMode() != Prospero::TileMode::kStandard256B ||
+	        !TaaOutputOk(output_descriptor) ||
 	        output_descriptor.BaseLevel() != 0 || output_descriptor.LastLevel() != 0 ||
 	        output_descriptor.MaxMip() != 0 || output_descriptor.BaseArray5() != 0 ||
 	        output_descriptor.Depth() != 0 || request.width == 0 || request.height == 0);
@@ -829,6 +964,139 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	ShaderAccessBarrier(command, vk::PipelineStageFlagBits::eComputeShader);
 	prepare_framegen(); // DLSS-G also over linear PSSR
 	ResetBindings();
+}
+
+bool RenderExecutor::TryTaaUpscale(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs_regs,
+                                   const ShaderComputeInputInfo& input_info) {
+	if (!Config::TaaUpscaleEnabled() || GuestGpu::IsAsyncThread() || input_info.stage.program == nullptr ||
+	    input_info.stage.resources == nullptr) {
+		return false;
+	}
+	const auto& program   = *input_info.stage.program;
+	const auto& resources = *input_info.stage.resources;
+	const uint64_t code   = cs_regs.cs_regs.data_addr;
+	const uint32_t slot   = Taa::HashListed(program.shader_hash) ? 0x168u : Taa::SlotOf(code);
+	if (slot == 0) return false;
+	static std::atomic<uint32_t> logs {0};
+	const bool log = logs.load(std::memory_order_relaxed) < 24;
+	const auto fail = [&](const char* why) {
+		Taa::g_stats.fallback.fetch_add(1, std::memory_order_relaxed);
+		if (log && logs.fetch_add(1, std::memory_order_relaxed) < 24)
+			Taa::Log("shader %016llx (cs %llx, ranura 0x%x): %s -> TAA del juego este fotograma\n",
+			         static_cast<unsigned long long>(program.shader_hash), static_cast<unsigned long long>(code), slot, why);
+		return false;
+	};
+	// The game's level set and its inputs (guest memory, see Taa above).
+	uint64_t view = 0, set = 0;
+	if (!Taa::Get(Taa::kView, &view) || view == 0 || !Taa::At(view + 0x25a0, &set) || set == 0) return fail("sin vista/nivel");
+	uint8_t motion_on = 0;
+	Taa::Get(Taa::kMotionOn, &motion_on);
+	std::array<uint32_t, 8> color_w {}, depth_w {}, motion_w {};
+	int16_t                 wh[2] {};
+	if (!Taa::At(set + 0x4668, &color_w) || !Taa::At(set + 0x41c8, &depth_w) || !Taa::At(set + 0x479c, &wh))
+		return fail("lectura del nivel");
+	if (motion_on == 0 || !Taa::At(set + 0x60c8, &motion_w)) return fail("sin vectores de movimiento (0x0bea33cf = 0)");
+	const auto base_of = [](const std::array<uint32_t, 8>& w) {
+		ShaderTextureResource d {};
+		std::copy_n(w.data(), 8, d.fields);
+		return d.Base40();
+	};
+	// Each guest input must be one this dispatch reads (the same frame's), and the output its one written image.
+	const ShaderRecompiler::IR::DescriptorValue* color = nullptr, *depth = nullptr, *motion = nullptr, *output = nullptr;
+	uint32_t written = 0;
+	for (uint32_t k = 0; k < program.info.images.size() && k < resources.images.size(); ++k) {
+		const auto& v = resources.images[k];
+		if (v.dword_count < 8) continue;
+		const auto d = DecodeNativeDescriptor<ShaderTextureResource>(v);
+		if (program.info.images[k].written) {
+			written++;
+			output = &v;
+			continue;
+		}
+		if (d.Base40() == base_of(color_w)) color = &v;
+		else if (d.Base40() == base_of(depth_w)) depth = &v;
+		else if (d.Base40() == base_of(motion_w)) motion = &v;
+	}
+	if (written != 1 || output == nullptr) return fail("salida no unica");
+	if (color == nullptr || depth == nullptr || motion == nullptr) return fail("color/profundidad/movimiento no ligados (otro nivel DRS)");
+	ShaderTextureResource in_d {}, out_d {};
+	std::copy_n(color->dwords.data(), 8, in_d.fields);
+	std::copy_n(output->dwords.data(), 8, out_d.fields);
+	if (!Pssr::IsColorFormat(in_d.Format())) return fail("formato de color no soportado");
+	if (!TaaOutputOk(out_d) || out_d.BaseLevel() != 0 || out_d.LastLevel() != 0 || out_d.MaxMip() != 0 ||
+	    out_d.BaseArray5() != 0 || out_d.Depth() != 0)
+		return fail("salida no soportada (formato/teselado/mips)");
+	if (in_d.Base40() == out_d.Base40()) return fail("entrada = salida");
+	const uint32_t in_w = in_d.Width5() + 1u, in_h = in_d.Height5() + 1u;
+	uint32_t       w = wh[0] > 0 ? static_cast<uint32_t>(wh[0]) : in_w, h = wh[1] > 0 ? static_cast<uint32_t>(wh[1]) : in_h;
+	w = std::min(w, in_w);
+	h = std::min(h, in_h);
+	// Jitter: the constants' +0xb8 (render pixels, y down); else from the view's NDC jitter.
+	float jitter[2] {};
+	bool  from_cb = false;
+	for (const auto& b: resources.buffers) {
+		if (b.dword_count < 4) continue;
+		const auto d = DecodeNativeDescriptor<ShaderBufferResource>(b);
+		if (d.GetSize() == 0xe0 && Taa::At(d.Base48() + 0xb8, &jitter)) {
+			from_cb = true;
+			break;
+		}
+	}
+	if (!from_cb) {
+		float j[2] {};
+		Taa::At(view + 0x428, &j);
+		jitter[0] = static_cast<float>(w) * 0.5f * j[0];
+		jitter[1] = static_cast<float>(h) * -0.5f * j[1];
+	}
+	Pssr::Request request {};
+	std::copy_n(output->dwords.data(), 8, request.output);
+	std::copy_n(color->dwords.data(), 8, request.input);
+	std::copy_n(depth->dwords.data(), 8, request.depth);
+	std::copy_n(motion->dwords.data(), 8, request.motion);
+	request.width           = w;
+	request.height          = h;
+	request.context         = 0x7aa0'0000'0000ull | slot;
+	request.jitter[0]       = jitter[0] * Taa::EnvFloat("KYTY_WOLV_TAA_JITTER_X", 1.0f);
+	request.jitter[1]       = jitter[1] * Taa::EnvFloat("KYTY_WOLV_TAA_JITTER_Y", 1.0f);
+	// Mfsr2's motion scale (FUN_03ec4720, parameters +0x4c = {-1, -1}); KYTY_WOLV_TAA_MV_X / _Y override it.
+	request.motion_scale[0] = Taa::EnvFloat("KYTY_WOLV_TAA_MV_X", -1.0f);
+	request.motion_scale[1] = Taa::EnvFloat("KYTY_WOLV_TAA_MV_Y", -1.0f);
+	request.pre_exposure    = 1.0f;
+	static const uint32_t flags = [] {
+		const char* v = std::getenv("KYTY_WOLV_TAA_FLAGS");
+		return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0))
+		                    : static_cast<uint32_t>(Pssr::kReverseDepth | Pssr::kAutoExposure);
+	}();
+	static uint64_t last_size = 0;
+	const uint64_t  size_key  = (uint64_t {w} << 48u) | (uint64_t {h} << 32u) | out_d.Base40();
+	request.flags             = flags | (size_key != last_size ? Pssr::kReset : 0u);
+	last_size                 = size_key;
+	if (logs.load(std::memory_order_relaxed) < 24 && logs.fetch_add(1, std::memory_order_relaxed) < 24) {
+		Taa::Log("detectado shader %016llx (cs %llx, ranura 0x%x): color %llx %ux%u (3D %ux%u) fmt %u, prof %llx, mov %llx, "
+		         "salida %llx %ux%u fmt %u tesela %u, jitter %.3f,%.3f (%s), mv x%.2f,%.2f, flags %u, reescalador %d\n",
+		         static_cast<unsigned long long>(program.shader_hash), static_cast<unsigned long long>(code), slot,
+		         static_cast<unsigned long long>(in_d.Base40()), in_w, in_h, w, h, static_cast<uint32_t>(in_d.Format()),
+		         static_cast<unsigned long long>(base_of(depth_w)), static_cast<unsigned long long>(base_of(motion_w)),
+		         static_cast<unsigned long long>(out_d.Base40()), out_d.Width5() + 1u, out_d.Height5() + 1u,
+		         static_cast<uint32_t>(out_d.Format()), static_cast<uint32_t>(out_d.TileMode()), request.jitter[0],
+		         request.jitter[1], from_cb ? "constantes +0xb8" : "vista +0x428", request.motion_scale[0],
+		         request.motion_scale[1], request.flags, static_cast<int>(Config::GetPssrUpscaler()));
+	}
+	PortHooks::g_pssr_size.store((std::min(w, 0xffffu) << 16u) | std::min(h, 0xffffu), std::memory_order_relaxed);
+	PortHooks::g_pssr_count.fetch_add(1, std::memory_order_relaxed);
+	ProcessPssr(buffer, request);
+	Taa::g_stats.done.fetch_add(1, std::memory_order_relaxed);
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                    std::chrono::steady_clock::now().time_since_epoch()).count();
+	auto last = Taa::g_stats.last_report.load(std::memory_order_relaxed);
+	if (last == 0) {
+		Taa::g_stats.last_report.compare_exchange_strong(last, ms);
+	} else if (ms - last >= 10000 && Taa::g_stats.last_report.compare_exchange_strong(last, ms)) {
+		Taa::Log("ok: %llu reescalados, %llu al TAA del juego en %.0f s (3D %ux%u)\n",
+		         static_cast<unsigned long long>(Taa::g_stats.done.exchange(0)),
+		         static_cast<unsigned long long>(Taa::g_stats.fallback.exchange(0)), (ms - last) / 1000.0, w, h);
+	}
+	return true;
 }
 
 } // namespace Libs::Graphics

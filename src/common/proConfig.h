@@ -25,6 +25,10 @@ struct ProOptions {
 ProOptions& MutableProOptions();
 
 bool                         Ps5ProEnabled();
+// Wolverine base mode (KYTY_WOLV_UPSCALE_TAA=1, no --trinity): the chosen upscaler replaces the game's own TAA
+// dispatch (renderPssr.cpp, TryTaaUpscale). UpscalersEnabled(): Pro mode or this one.
+bool                         TaaUpscaleEnabled();
+bool                         UpscalersEnabled();
 PssrUpscaler                 GetPssrUpscaler();
 const std::filesystem::path& GetDlssFolder();
 uint32_t                     GetDlssPreset();

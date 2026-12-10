@@ -395,7 +395,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CountedPresent(VkQueue queue, const VkPresentInfo
 // real frames, the interpolation takes the optical flow's match instead (ffx_frameinterpolation.h,
 // computeInterpolatedColor: fGameMvBias).
 bool OpticalFlowOnly() {
-	static const bool only = !Config::Ps5ProEnabled();
+	static const bool only = !Config::UpscalersEnabled();
 	return only;
 }
 

@@ -137,7 +137,7 @@ void SetDispatch(ffxDispatchDescUpscale& desc, const Pssr::Request& request, con
 }
 
 void Load() {
-	if (!Config::Ps5ProEnabled() || Config::GetPssrUpscaler() != Config::PssrUpscaler::FSR) {
+	if (!Config::UpscalersEnabled() || Config::GetPssrUpscaler() != Config::PssrUpscaler::FSR) {
 		return;
 	}
 	const auto& folder = Config::GetFsrFolder();

@@ -175,7 +175,7 @@ void Init() {
 	// One Streamline for both: DLSS-G (KYTY_FRAMEGEN_BACKEND=dlssg) and DLSS super resolution (--trinity
 	// --pssr-upscaler DLSS, which no longer goes through Frank's direct NGX: see dlss.cpp).
 	g_fg_wanted = UpscaleOptions::Backend() == UpscaleOptions::FrameGenBackend::Dlssg;
-	g_sr_wanted = Config::Ps5ProEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::DLSS;
+	g_sr_wanted = Config::UpscalersEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::DLSS;
 	if (!g_fg_wanted && !g_sr_wanted) return;
 	g_generate = g_fg_wanted ? UpscaleOptions::Generated() : 0;
 	// NVIDIA's Streamline runtime, which no release ships (the user's own copy, the SDK's bin\x64): KYTY_STREAMLINE_DIR
@@ -699,7 +699,7 @@ void Init() {
 		std::printf("DLSS-G: this build has no Streamline support (KYTY_STREAMLINE_SDK): frame generation off\n");
 		std::fflush(stdout);
 	}
-	if (Config::Ps5ProEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::DLSS) {
+	if (Config::UpscalersEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::DLSS) {
 		std::printf("DLSS: this build has no Streamline support (KYTY_STREAMLINE_SDK): PSSR scales linearly\n");
 		std::fflush(stdout);
 	}

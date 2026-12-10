@@ -184,6 +184,9 @@ void LogAjuste(const std::string& line);
 // Available on this PC (the NVIDIA-only ones on NVIDIA).
 bool UpscalerAvailable(const Upscaler& u, const PcInfo& pc);
 // DLSS / FSR 3.1 / FSR 4 / XeSS: launched with --trinity --pssr-upscaler (the game's Mfsr2 call exists only in its Pro path).
+// KYTY_WOLV_UPSCALE_PRO=1: the upscalers take the game's Pro (Mfsr2) path with --trinity; otherwise (default) base mode,
+// replacing the game's TAA (KYTY_WOLV_UPSCALE_TAA=1).
+bool UpscalePro();
 bool UpscalerUsesPro(const char* id);
 inline bool UpscalerUsesPro(const std::string& id) { return UpscalerUsesPro(id.c_str()); }
 // 3D size cap with a real upscaler: in Pro the game's RenderGpuWcLarge heap runs out at 3840x2160 (2560x1440 proven safe).

@@ -24,7 +24,7 @@
 namespace Libs::Graphics::Xess {
 
 bool Wanted() {
-	static const bool wanted = Config::Ps5ProEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::XeSS;
+	static const bool wanted = Config::UpscalersEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::XeSS;
 	return wanted;
 }
 

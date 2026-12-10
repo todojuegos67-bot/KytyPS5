@@ -4,6 +4,7 @@
 #include "common/assert.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 
 namespace Config {
@@ -110,6 +111,18 @@ ProOptions& MutableProOptions() {
 
 bool Ps5ProEnabled() {
 	return MutableProOptions().pro_enabled;
+}
+
+bool TaaUpscaleEnabled() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_WOLV_UPSCALE_TAA");
+		return v != nullptr && v[0] == '1' && !MutableProOptions().pro_enabled;
+	}();
+	return enabled;
+}
+
+bool UpscalersEnabled() {
+	return Ps5ProEnabled() || TaaUpscaleEnabled();
 }
 
 PssrUpscaler GetPssrUpscaler() {

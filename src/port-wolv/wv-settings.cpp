@@ -405,7 +405,9 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		// Real upscalers need the game's Pro path (Ghidra: FUN_03ec4100 only makes the Mfsr2 context when 0xad13be5 = 1,
 		// set from sceKernelGetOperationMode == 3). In Pro the heap RenderGpuWcLarge (0xbeb0830) runs out with the 3D at
 		// 3840x2160 ("Coherent PPR Backend Large" NULL at 0x382e42c -> ud2 0x382e8fd); 2560x1440 is proven safe.
-		if (upscaling && (rw > kProMax3dW || rh > kProMax3dH)) {
+		// Base mode (default; the upscaler takes the game's TAA, KYTY_WOLV_UPSCALE_TAA) has no such limit: only the Pro
+		// route (KYTY_WOLV_UPSCALE_PRO=1) keeps it.
+		if (upscaling && UpscalePro() && (rw > kProMax3dW || rh > kProMax3dH)) {
 			const double k = std::min(kProMax3dW / static_cast<double>(rw), kProMax3dH / static_cast<double>(rh));
 			rw = static_cast<int>(rw * k + 0.5);
 			rh = static_cast<int>(rh * k + 0.5);
@@ -458,8 +460,17 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	}
 	// Only a real upscaler (DLSS / FSR 3.1 / FSR 4 / XeSS) runs the game in its Pro path; nativo / lineal: base mode.
 	if (UpscalerUsesPro(up->id)) {
-		p.notes.push_back(std::string("reescalador ") + up->id + ": ruta Mfsr2 del juego (--trinity --pssr-upscaler " + up->pssr_arg + ")");
-		arg("--trinity");
+		// User's decision (12-10): Pro mode gives the upscalers trouble and runs worse. The upscalers run with the game
+		// in PS5 base mode (no --trinity, GetOperationMode 2, 0xad13be5 = 0) and replace its own TAA dispatch
+		// (FUN_03ec6e00; renderPssr.cpp TryTaaUpscale, log [taa-upscale]). KYTY_WOLV_UPSCALE_PRO=1: the old Mfsr2 route.
+		if (UpscalePro()) {
+			p.notes.push_back(std::string("reescalador ") + up->id + ": ruta Mfsr2 del juego (--trinity --pssr-upscaler " + up->pssr_arg + ")");
+			arg("--trinity");
+		} else {
+			p.notes.push_back(std::string("reescalador ") + up->id + ": modo PS5 base, sustituye el TAA del juego (KYTY_WOLV_UPSCALE_TAA=1 --pssr-upscaler " +
+			                  up->pssr_arg + ")");
+			env("KYTY_WOLV_UPSCALE_TAA", "1");
+		}
 		arg("--pssr-upscaler");
 		arg(up->pssr_arg);
 		if (up->folder != nullptr) {
@@ -563,6 +574,10 @@ std::string ModeOf(const Settings& s) {
 		if (all && s.res3d == m.res3d) return m.id;
 	}
 	return "personalizado";
+}
+bool UpscalePro() {
+	const char* v = std::getenv("KYTY_WOLV_UPSCALE_PRO");
+	return v != nullptr && v[0] == '1';
 }
 bool UpscalerUsesPro(const char* id) {
 	return id != nullptr && (std::strcmp(id, "dlss") == 0 || std::strcmp(id, "fsr") == 0 || std::strcmp(id, "fsr4") == 0 ||

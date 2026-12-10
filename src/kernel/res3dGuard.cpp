@@ -225,6 +225,13 @@ int SetDisplaySize(uint32_t w, uint32_t h) {
 
 std::atomic<uint64_t> g_eboot_base_any {0};
 
+uint64_t EbootBase() {
+	return g_base;
+}
+bool ReadGuest(uint64_t addr, void* out, size_t n) {
+	return addr != 0 && Read(addr, out, n);
+}
+
 bool ProMinimal() {
 	static const bool on = [] {
 		const char* e = std::getenv("KYTY_WOLV_PRO_MINIMAL");
