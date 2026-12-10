@@ -121,10 +121,10 @@ inline std::atomic<uint64_t> g_bda_resync_seq {0};
 	return enabled;
 }
 
-// Hot pages (KYTY_HOT_PAGES=1). A page the CPU writes again and again (a ring of per-frame
+// Hot pages (KYTY_HOT_PAGES, on by default; =0 turns them off). A page the CPU writes again and again (a ring of per-frame
 // constants, say) used to cost a write fault on the game thread and two protection changes per
 // write: in the jungle ~120,000 faults a second over the same ~40,000 pages. A page that faults
-// KYTY_HOT_PAGE_FAULTS times (default 6) within 2 s turns hot: it stays CPU-dirty and writable,
+// KYTY_HOT_PAGE_FAULTS times (default 3) within 2 s turns hot: it stays CPU-dirty and writable,
 // so the CPU writes it without faults, and a sync uploads it like any CPU-dirty page, at most once
 // per hot generation. The GPU thread bumps the generation whenever the game may have written
 // since without the command stream noticing: when a submission starts (the game submitted after
@@ -136,23 +136,45 @@ inline std::atomic<uint64_t> g_bda_resync_seq {0};
 inline bool HotPagesEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_HOT_PAGES");
-		return value != nullptr && value[0] == '1';
+		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
 }
 inline uint32_t HotPageFaults() {
 	static const uint32_t faults = [] {
 		const char* value = std::getenv("KYTY_HOT_PAGE_FAULTS");
-		const auto  n     = value != nullptr ? std::strtoul(value, nullptr, 10) : 6ul;
+		const auto  n     = value != nullptr ? std::strtoul(value, nullptr, 10) : 3ul;
 		return static_cast<uint32_t>(n < 2 ? 2 : n > 200 ? 200 : n);
 	}();
 	return faults;
 }
+// KYTY_HOT_PAGES_MAX_MB (default 256): no page turns hot while this much is hot already (each
+// hot page is uploaded once per generation, so the cap bounds the extra upload per submission).
+inline uint64_t HotPagesMaxPages() {
+	static const uint64_t pages = [] {
+		const char* value = std::getenv("KYTY_HOT_PAGES_MAX_MB");
+		const auto  mb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 256ull;
+		return (mb << 20u) / TRACKER_PAGE_SIZE;
+	}();
+	return pages;
+}
+// KYTY_HOT_PAGES_EPOCH_S (default 30, min 5): every hot page goes back to faulting this often;
+// a page the game still writes turns hot again after KYTY_HOT_PAGE_FAULTS faults, one it no
+// longer writes stays protected (it stops being uploaded every generation).
+inline uint32_t HotPagesEpochSeconds() {
+	static const uint32_t seconds = [] {
+		const char* value = std::getenv("KYTY_HOT_PAGES_EPOCH_S");
+		const auto  n     = value != nullptr ? std::strtoul(value, nullptr, 10) : 30ul;
+		return static_cast<uint32_t>(n < 5 ? 5 : n);
+	}();
+	return seconds;
+}
+inline std::atomic<int64_t>  g_hot_pages {0};
 inline std::atomic<uint32_t> g_hot_generation {1};
 inline std::atomic<uint32_t> g_hot_epoch {1};
 struct HotPageStats {
 	std::atomic<uint64_t> promoted {0}, uploads {0}, repeats {0}, demoted_by_gpu {0},
-	    faults {0};
+	    faults {0}, capped {0};
 	// Label reads that started a generation, and the polls that did not because the label still
 	// held the value the previous read saw (KYTY_HOT_LABEL_DEDUPE).
 	std::atomic<uint64_t> label_bumps {0}, label_skips {0};
@@ -207,6 +229,15 @@ public:
 	}
 
 	KYTY_CLASS_NO_COPY(RegionManager);
+	~RegionManager() {
+		if (m_hot) {
+			int64_t count = 0;
+			for (const auto [first, last]: m_hot->hot) {
+				count += static_cast<int64_t>(last - first);
+			}
+			g_hot_pages.fetch_sub(count, std::memory_order_relaxed);
+		}
+	}
 
 	[[nodiscard]] uint64_t GetCpuAddr() const { return m_cpu_addr; }
 
@@ -252,6 +283,12 @@ public:
 				hot.faults[page]++;
 			}
 			if (hot.faults[page] >= threshold && !hot.hot.Get(page)) {
+				if (g_hot_pages.load(std::memory_order_relaxed) >=
+				    static_cast<int64_t>(HotPagesMaxPages())) {
+					g_hot_stats.capped.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				g_hot_pages.fetch_add(1, std::memory_order_relaxed);
 				hot.hot.Set(page);
 				hot.uploaded[page] = 0;
 				g_hot_stats.promoted.fetch_add(1, std::memory_order_relaxed);
@@ -274,6 +311,7 @@ public:
 		for (const auto [first, last]: in) {
 			for (size_t page = first; page < last; page++) {
 				m_hot->hot.Unset(page);
+				g_hot_pages.fetch_sub(1, std::memory_order_relaxed);
 				m_cpu_dirty.Unset(page);
 				g_hot_stats.demoted_by_gpu.fetch_add(1, std::memory_order_relaxed);
 			}
@@ -448,6 +486,11 @@ private:
 		const auto epoch = g_hot_epoch.load(std::memory_order_relaxed);
 		if (m_hot->epoch != epoch) {
 			m_hot->epoch = epoch;
+			int64_t count = 0;
+			for (const auto [first, last]: m_hot->hot) {
+				count += static_cast<int64_t>(last - first);
+			}
+			g_hot_pages.fetch_sub(count, std::memory_order_relaxed);
 			m_hot->hot.Clear();
 		}
 	}

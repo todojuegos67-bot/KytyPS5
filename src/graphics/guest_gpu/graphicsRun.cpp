@@ -2161,7 +2161,7 @@ static bool CoalesceSubmits() {
 }
 
 // KYTY_HOT_PAGES: a new generation when a submission starts (the game submits after writing);
-// every 60 s every hot page goes back to faulting once (KYTY_FPS_LOG prints [hot-pages]).
+// every KYTY_HOT_PAGES_EPOCH_S every hot page goes back to faulting once; [hot-pages] every 5 s.
 static void HotPagesSlice(bool first_slice) {
 	t_sync_gpu_thread = true;
 	if (first_slice) {
@@ -2179,28 +2179,31 @@ static void HotPagesSlice(bool first_slice) {
 		return;
 	}
 	last = now;
-	if (now - last_epoch > std::chrono::seconds(60)) {
+	if (now - last_epoch > std::chrono::seconds(HotPagesEpochSeconds())) {
 		last_epoch = now;
 		g_hot_epoch.fetch_add(1, std::memory_order_relaxed);
 	}
-	if (static const bool log = Common::FpsLogDiagnostics(); log) {
-		std::fprintf(stderr,
-		             "[hot-pages] faults %.0f/s, promoted %.0f/s, uploads %.0f/s, repeats skipped "
-		             "%.0f/s, demoted by GPU writes %.0f/s, generations %.0f/s | label bumps %.0f/s "
-		             "polls skipped %.0f/s\n",
-		             g_hot_stats.faults.exchange(0) / s, g_hot_stats.promoted.exchange(0) / s,
-		             g_hot_stats.uploads.exchange(0) / s, g_hot_stats.repeats.exchange(0) / s,
-		             g_hot_stats.demoted_by_gpu.exchange(0) / s,
-		             [&] {
-			             static uint32_t previous = 0;
-			             const auto      current  = g_hot_generation.load();
-			             const auto      delta    = current - previous;
-			             previous                 = current;
-			             return delta / s;
-		             }(),
-		             g_hot_stats.label_bumps.exchange(0) / s,
-		             g_hot_stats.label_skips.exchange(0) / s);
-	}
+	// Every 5 s while hot pages are on. "faults avoided" counts hot-page uploads: each would
+	// otherwise have been at least one write fault and two protection changes.
+	const double uploads  = static_cast<double>(g_hot_stats.uploads.exchange(0));
+	const double hot      = static_cast<double>(g_hot_pages.load(std::memory_order_relaxed));
+	const double page_mb  = static_cast<double>(TRACKER_PAGE_SIZE) / (1024.0 * 1024.0);
+	static uint32_t previous_generation = 0;
+	const auto      generation          = g_hot_generation.load();
+	const auto      generations         = generation - previous_generation;
+	previous_generation                 = generation;
+	std::fprintf(stderr,
+	             "[hot-pages] hot pages %.0f (%.1f MB, cap %llu MB) | uploaded %.1f MB/s | faults "
+	             "avoided ~%.0f/s | faults left %.0f/s | VirtualProtect %.0f/s | promoted %.0f/s, "
+	             "cap hits %.0f/s, repeats skipped %.0f/s, demoted by GPU %.0f/s | generations "
+	             "%.0f/s, label bumps %.0f/s, polls skipped %.0f/s\n",
+	             hot, hot * page_mb,
+	             static_cast<unsigned long long>(HotPagesMaxPages() * TRACKER_PAGE_SIZE >> 20u),
+	             uploads * page_mb / s, uploads / s, g_hot_stats.faults.exchange(0) / s,
+	             g_tracker_protect_calls.exchange(0) / s, g_hot_stats.promoted.exchange(0) / s,
+	             g_hot_stats.capped.exchange(0) / s, g_hot_stats.repeats.exchange(0) / s,
+	             g_hot_stats.demoted_by_gpu.exchange(0) / s, generations / s,
+	             g_hot_stats.label_bumps.exchange(0) / s, g_hot_stats.label_skips.exchange(0) / s);
 }
 
 bool GuestGpu::Process(Submission& submission) {

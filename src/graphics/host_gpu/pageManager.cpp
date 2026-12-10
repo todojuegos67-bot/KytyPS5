@@ -785,6 +785,7 @@ struct PageManager::Impl {
 		DrainProtectionHelper(ProtectDrainReason::SynchronousProtection);
 		const auto t0 = Stats() != nullptr ? std::chrono::steady_clock::now()
 		                                   : std::chrono::steady_clock::time_point {};
+		g_tracker_protect_calls.fetch_add(1, std::memory_order_relaxed);
 		const bool ok = Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size, mode);
 		if (Stats() != nullptr) {
 			Note(vaddr, size, mode,

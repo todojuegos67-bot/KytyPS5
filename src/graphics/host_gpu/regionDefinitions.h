@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "kernel/memory.h"
 
+#include <atomic>
 #include <compare>
 
 namespace Libs::Graphics {
@@ -34,6 +35,9 @@ struct GuestRange {
 
 enum class DirtySource { Cpu, Gpu };
 using RegionBits = Common::BitArray<TRACKER_REGION_PAGES>;
+
+// Page-protection calls of the tracker (VirtualProtect on Windows), for the [hot-pages] line.
+inline std::atomic<uint64_t> g_tracker_protect_calls {0};
 static_assert(sizeof(RegionBits) == TRACKER_REGION_PAGES / 8);
 
 } // namespace Libs::Graphics
