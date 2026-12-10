@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/staleHooks.h"
+#include "common/systemInfo.h"
 #include "common/fpsLog.h"
 #include "common/floorStats.h"
 
@@ -764,6 +765,14 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	if (allocation_result.pMappedData != nullptr) {
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),
 		            static_cast<size_t>(size)};
+		// [ram-owners]: tag the mapped memory, so the census names it.
+		Common::RamNoteRange(allocation_result.pMappedData, size,
+		                     usage == MemoryUsage::Upload     ? "vk-upload"
+		                     : usage == MemoryUsage::Download ? "vk-download"
+		                     : usage == MemoryUsage::Stream   ? "vk-stream"
+		                                                      : "vk-mapped",
+		                     true);
+		m_ram_noted = true;
 	}
 }
 
@@ -960,6 +969,9 @@ bool Buffer::MakeResident(uint64_t offset, uint64_t size) {
 }
 
 Buffer::~Buffer() {
+	if (m_ram_noted) {
+		Common::RamNoteRange(m_mapped.data(), 0, nullptr, false);
+	}
 	if (IsSparse()) {
 		if (m_game_sparse) {
 			g_game_sparse_buffers.fetch_sub(1, std::memory_order_relaxed);

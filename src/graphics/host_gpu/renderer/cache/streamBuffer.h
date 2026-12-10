@@ -142,6 +142,7 @@ private:
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
 	std::span<uint8_t>            m_mapped;
+	bool                          m_ram_noted = false; // [ram-owners] tag registered for m_mapped
 	uint64_t                      m_sparse_granularity = 0;
 	uint32_t                      m_sparse_type_bits   = 0;
 	uint64_t                      m_sparse_committed   = 0;

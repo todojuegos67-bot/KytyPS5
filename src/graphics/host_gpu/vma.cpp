@@ -17,6 +17,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/systemInfo.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/staleHooks.h"
@@ -100,6 +101,22 @@ bool GraphicContext::CreateAllocator() {
 			             static_cast<unsigned long long>(mb));
 		}
 	}
+
+	// [ram-owners]: every device memory object the allocator holds, so the census can tell the driver's
+	// system-memory echo of video memory from the emulator's own allocations.
+	static VkPhysicalDeviceMemoryProperties ram_owner_properties {};
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceMemoryProperties(physical_device, &ram_owner_properties);
+	static VmaDeviceMemoryCallbacks ram_owner_callbacks {};
+	ram_owner_callbacks.pfnAllocate = [](VmaAllocator, uint32_t type, VkDeviceMemory memory, VkDeviceSize size,
+	                                     void*) {
+		const auto heap  = ram_owner_properties.memoryTypes[type].heapIndex;
+		const bool local = (ram_owner_properties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+		Common::RamNoteDeviceMemory(reinterpret_cast<uint64_t>(memory), size, local, true);
+	};
+	ram_owner_callbacks.pfnFree = [](VmaAllocator, uint32_t, VkDeviceMemory memory, VkDeviceSize, void*) {
+		Common::RamNoteDeviceMemory(reinterpret_cast<uint64_t>(memory), 0, false, false);
+	};
+	info.pDeviceMemoryCallbacks = &ram_owner_callbacks;
 
 	const auto result = static_cast<vk::Result>(vmaCreateAllocator(&info, &allocator));
 	if (result != vk::Result::eSuccess) {
