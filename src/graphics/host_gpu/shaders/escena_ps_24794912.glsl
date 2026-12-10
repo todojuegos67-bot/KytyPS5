@@ -160,14 +160,14 @@ void esc_main() {
 	if (ex) { v36 = U((1.0 / flush(F(s106)))); }
 	s106 = 0x3e99999au; // 97: s_mov_b32 vcc_lo, 0x3e99999a
 	// 98: v_sub_f32_sdwa v31, s64, s66 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s64) - F(s66); v31 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s64), F(s66)); v31 = U(r0); }
 	// 99: image_sample v[14:15], [v14, v34], s[12:19], s[56:59] dmask:0x3 dim:SQ_RSRC_IMG_2D
 	{ vec4 r = texture(tx4, vec2(F(v14), F(v34))); if (ex) { v14 = U(r[0]); v15 = U(r[1]); } }
 	// 100: v_fma_mix_f32 v40, 1.0, v27, -v28 op_sel_hi:[0,1,1]
 	if (ex) { float r0 = fma(F(0x3f800000u), f16tof32(v27), (-f16tof32(v28))); v40 = U(r0); }
 	if (ex) v34 = imov(3, 1, 0); // 101: v_interp_mov_f32_e32 v34, p10, attr3.y
 	// 102: v_mul_f32_sdwa v39, vcc_lo, s0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s106) * F(s0); v39 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(s106), F(s0)); v39 = U(r0); }
 	m106 = ex && (F(s80) >= F(0x00000000u)); // 103: v_cmp_ge_f32_sdwa vcc, s80, 0 src0_sel:DWORD src1_sel:DWORD
 	// 104: v_fma_mix_f32 v29, 1.0, v27, -v28 op_sel:[0,1,1] op_sel_hi:[0,1,1]
 	if (ex) { float r0 = fma(F(0x3f800000u), f16tof32((v27 >> 16u)), (-f16tof32((v28 >> 16u)))); v29 = U(r0); }
@@ -176,7 +176,7 @@ void esc_main() {
 	// 106: v_fma_mix_f32 v19, 1.0, v19, -v28 op_sel:[0,1,1] op_sel_hi:[0,1,1]
 	if (ex) { float r0 = fma(F(0x3f800000u), f16tof32((v19 >> 16u)), (-f16tof32((v28 >> 16u)))); v19 = U(r0); }
 	// 107: v_sub_f32_sdwa v46, s65, s67 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s65) - F(s67); v46 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s65), F(s67)); v46 = U(r0); }
 	// 108: v_mad_f32 v31, 0x3f4ccccd, v31, s66
 	if (ex) { precise float r0 = F(0x3f4ccccdu) * F(v31); precise float r1 = r0 + F(s66); v31 = U(r1); }
 	// 109: v_fma_mix_f32 v38, v0, v29, v28 op_sel:[0,0,1] op_sel_hi:[0,0,1]
@@ -205,15 +205,15 @@ void esc_main() {
 	if (ex) { v39 = U((1.0 / flush(F(v34)))); }
 	if (ex) v40 = imov(1, 3, 2); // 121: v_interp_mov_f32_e32 v40, p0, attr1.w
 	// 122: v_sub_f32_e32 v42, s2, v53
-	if (ex) { float r0 = F(s2) - F(v53); v42 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s2), F(v53)); v42 = U(r0); }
 	// 123: v_sub_f32_e32 v45, s0, v53
-	if (ex) { float r0 = F(s0) - F(v53); v45 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s0), F(v53)); v45 = U(r0); }
 	// 124: v_mac_f32_e32 v20, v4, v1
 	if (ex) { precise float r0 = F(v4) * F(v1); precise float r1 = r0 + F(v20); v20 = U(r1); }
 	// 125: image_sample v[4:7], v[10:11], s[4:11], s[68:71] dmask:0xf dim:SQ_RSRC_IMG_2D
 	{ vec4 r = texture(tx5, vec2(F(v10), F(v11))); if (ex) { v4 = U(r[0]); v5 = U(r[1]); v6 = U(r[2]); v7 = U(r[3]); } }
 	// 126: v_sub_f32_e32 v44, s1, v53
-	if (ex) { float r0 = F(s1) - F(v53); v44 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s1), F(v53)); v44 = U(r0); }
 	// 128: v_mad_f32 v26, 2.0, v16, -1.0
 	if (ex) { precise float r0 = F(0x40000000u) * F(v16); precise float r1 = r0 + F(0xbf800000u); v26 = U(r1); }
 	// 129: v_mad_f32 v28, 2.0, v17, -1.0
@@ -225,19 +225,19 @@ void esc_main() {
 	// 132: v_mad_f32 v41, 2.0, v37, -1.0
 	if (ex) { precise float r0 = F(0x40000000u) * F(v37); precise float r1 = r0 + F(0xbf800000u); v41 = U(r1); }
 	// 133: v_mul_f32_e32 v55, v26, v26
-	if (ex) { float r0 = F(v26) * F(v26); v55 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v26), F(v26)); v55 = U(r0); }
 	// 134: v_mul_f32_e32 v38, s63, v26
-	if (ex) { float r0 = F(s63) * F(v26); v38 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(s63), F(v26)); v38 = U(r0); }
 	// 135: v_mul_f32_e32 v50, v17, v18
-	if (ex) { float r0 = F(v17) * F(v18); v50 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v17), F(v18)); v50 = U(r0); }
 	// 136: v_cvt_f32_i32_e32 v43, v40
 	if (ex) { v43 = U(float(int(v40))); }
 	// 137: v_sub_f32_sdwa v34, s60, s61 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s60) - F(s61); v34 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s60), F(s61)); v34 = U(r0); }
 	// 138: v_mac_f32_e32 v55, v28, v28
 	if (ex) { precise float r0 = F(v28) * F(v28); precise float r1 = r0 + F(v55); v55 = U(r1); }
 	// 139: v_mul_f32_sdwa v47, -v28, v38 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = (-F(v28)) * F(v38); v47 = U(r0); }
+	if (ex) { float r0 = esc_fmul((-F(v28)), F(v38)); v47 = U(r0); }
 	m0 = ex && !(F(s89) <= F(s88)); // 140: v_cmp_nle_f32_sdwa s[0:1], s89, s88 src0_sel:DWORD src1_sel:DWORD
 	// 141: v_mov_b32_e32 v61, 0
 	if (ex) { v61 = 0x00000000u; }
@@ -280,67 +280,67 @@ void esc_main() {
 	// 163: s_load_dword vcc_lo, s[72:73], 0x2ac
 	s106 = ubo(31);
 	// 164: v_add_f32_e32 v6, -1.0, v6
-	if (ex) { float r0 = F(0xbf800000u) + F(v6); v6 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(0xbf800000u), F(v6)); v6 = U(r0); }
 	// 166: v_rcp_f32_e32 v51, vcc_lo
 	if (ex) { v51 = U((1.0 / flush(F(s106)))); }
 	// 167: v_add_f32_e32 v37, -1.0, v37
-	if (ex) { float r0 = F(0xbf800000u) + F(v37); v37 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(0xbf800000u), F(v37)); v37 = U(r0); }
 	// 168: v_mad_f32 v7, v1, v49, v48
 	if (ex) { precise float r0 = F(v1) * F(v49); precise float r1 = r0 + F(v48); v7 = U(r1); }
 	// 169: v_add_f32_e32 v48, -1.0, v5
-	if (ex) { float r0 = F(0xbf800000u) + F(v5); v48 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(0xbf800000u), F(v5)); v48 = U(r0); }
 	// 170: v_mul_f32_sdwa v6, v32, v6 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(v32) * F(v6); float cl = clamp(r0, 0.0, 1.0); v6 = U(cl); }
+	if (ex) { float r0 = esc_fmul(F(v32), F(v6)); float cl = clamp(r0, 0.0, 1.0); v6 = U(cl); }
 	// 171: v_mul_f32_sdwa v51, s86, v51 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s86) * F(v51); float cl = clamp(r0, 0.0, 1.0); v51 = U(cl); }
+	if (ex) { float r0 = esc_fmul(F(s86), F(v51)); float cl = clamp(r0, 0.0, 1.0); v51 = U(cl); }
 	// 172: v_mul_f32_sdwa v32, v36, v37 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(v36) * F(v37); float cl = clamp(r0, 0.0, 1.0); v32 = U(cl); }
+	if (ex) { float r0 = esc_fmul(F(v36), F(v37)); float cl = clamp(r0, 0.0, 1.0); v32 = U(cl); }
 	// 173: v_add_f32_e32 v4, -1.0, v4
-	if (ex) { float r0 = F(0xbf800000u) + F(v4); v4 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(0xbf800000u), F(v4)); v4 = U(r0); }
 	// 174: v_mul_f32_sdwa v35, v35, v48 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(v35) * F(v48); float cl = clamp(r0, 0.0, 1.0); v35 = U(cl); }
+	if (ex) { float r0 = esc_fmul(F(v35), F(v48)); float cl = clamp(r0, 0.0, 1.0); v35 = U(cl); }
 	// 175: v_add_f32_e32 v37, s78, v6
-	if (ex) { float r0 = F(s78) + F(v6); v37 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(s78), F(v6)); v37 = U(r0); }
 	// 176: v_mul_f32_e32 v49, v20, v7
-	if (ex) { float r0 = F(v20) * F(v7); v49 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v20), F(v7)); v49 = U(r0); }
 	// 177: v_add_f32_e32 v48, s84, v32
-	if (ex) { float r0 = F(s84) + F(v32); v48 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(s84), F(v32)); v48 = U(r0); }
 	// 178: v_mul_f32_e32 v32, s87, v51
-	if (ex) { float r0 = F(s87) * F(v51); v32 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(s87), F(v51)); v32 = U(r0); }
 	// 179: v_add_f32_e32 v35, s82, v35
-	if (ex) { float r0 = F(s82) + F(v35); v35 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(s82), F(v35)); v35 = U(r0); }
 	// 180: v_add_f32_sdwa v37, -1.0, v37 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(0xbf800000u) + F(v37); float cl = clamp(r0, 0.0, 1.0); v37 = U(cl); }
+	if (ex) { float r0 = esc_fadd(F(0xbf800000u), F(v37)); float cl = clamp(r0, 0.0, 1.0); v37 = U(cl); }
 	// 181: v_mul_f32_sdwa v4, v24, v4 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(v24) * F(v4); float cl = clamp(r0, 0.0, 1.0); v4 = U(cl); }
+	if (ex) { float r0 = esc_fmul(F(v24), F(v4)); float cl = clamp(r0, 0.0, 1.0); v4 = U(cl); }
 	// 182: v_add_f32_sdwa v48, -1.0, v48 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(0xbf800000u) + F(v48); float cl = clamp(r0, 0.0, 1.0); v48 = U(cl); }
+	if (ex) { float r0 = esc_fadd(F(0xbf800000u), F(v48)); float cl = clamp(r0, 0.0, 1.0); v48 = U(cl); }
 	// 183: v_sub_f32_e32 v51, 1.0, v55
-	if (ex) { float r0 = F(0x3f800000u) - F(v55); v51 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(0x3f800000u), F(v55)); v51 = U(r0); }
 	// 184: v_add_f32_sdwa v6, -1.0, v35 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(0xbf800000u) + F(v35); float cl = clamp(r0, 0.0, 1.0); v6 = U(cl); }
+	if (ex) { float r0 = esc_fadd(F(0xbf800000u), F(v35)); float cl = clamp(r0, 0.0, 1.0); v6 = U(cl); }
 	// 185: v_mul_f32_e32 v37, v23, v37
-	if (ex) { float r0 = F(v23) * F(v37); v37 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v23), F(v37)); v37 = U(r0); }
 	// 186: v_mac_f32_e64 v49, -v17, v16
 	if (ex) { precise float r0 = (-F(v17)) * F(v16); precise float r1 = r0 + F(v49); v49 = U(r1); }
 	// 187: v_mul_f32_e32 v4, v15, v4
-	if (ex) { float r0 = F(v15) * F(v4); v4 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v15), F(v4)); v4 = U(r0); }
 	// 188: v_add_f32_e32 v5, s91, v41
-	if (ex) { float r0 = F(s91) + F(v41); v5 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(s91), F(v41)); v5 = U(r0); }
 	// 189: v_mul_f32_e32 v6, v33, v6
-	if (ex) { float r0 = F(v33) * F(v6); v6 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v33), F(v6)); v6 = U(r0); }
 	m106 = ex && !(F(v37) <= F(s88)); // 190: v_cmp_nle_f32_sdwa vcc, v37, s88 src0_sel:DWORD src1_sel:DWORD
 	// 191: v_mul_f32_e32 v33, v39, v48
-	if (ex) { float r0 = F(v39) * F(v48); v33 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v39), F(v48)); v33 = U(r0); }
 	// 192: v_mul_f32_e32 v48, 2.0, v13
-	if (ex) { float r0 = F(0x40000000u) * F(v13); v48 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x40000000u), F(v13)); v48 = U(r0); }
 	// 193: v_mul_f32_e32 v23, v19, v16
-	if (ex) { float r0 = F(v19) * F(v16); v23 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v19), F(v16)); v23 = U(r0); }
 	// 194: v_mac_f32_e64 v50, -v19, v7
 	if (ex) { precise float r0 = (-F(v19)) * F(v7); precise float r1 = r0 + F(v50); v50 = U(r1); }
 	m2 = ex && !(F(v4) <= F(s88)); // 195: v_cmp_nle_f32_sdwa s[2:3], v4, s88 src0_sel:DWORD src1_sel:DWORD
 	// 196: v_mul_f32_e32 v5, s62, v5
-	if (ex) { float r0 = F(s62) * F(v5); v5 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(s62), F(v5)); v5 = U(r0); }
 	// 197: v_cndmask_b32_e32 v36, 0, v37, vcc
 	if (ex) { v36 = (m106 ? v37 : 0x00000000u); }
 	m106 = ex && !(F(v6) <= F(s88)); // 198: v_cmp_nle_f32_sdwa vcc, v6, s88 src0_sel:DWORD src1_sel:DWORD
@@ -349,18 +349,18 @@ void esc_main() {
 	// 200: v_cndmask_b32_e64 v39, 0, v4, s[2:3]
 	if (ex) { v39 = (m2 ? v4 : 0x00000000u); }
 	// 201: v_mul_f32_e32 v15, v43, v50
-	if (ex) { float r0 = F(v43) * F(v50); v15 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v43), F(v50)); v15 = U(r0); }
 	// 202: v_mul_f32_e32 v50, v26, v38
-	if (ex) { float r0 = F(v26) * F(v38); v50 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v26), F(v38)); v50 = U(r0); }
 	// 203: v_cndmask_b32_e32 v13, 0, v6, vcc
 	if (ex) { v13 = (m106 ? v6 : 0x00000000u); }
 	m106 = ex && (F(s81) >= F(0x00000000u)); // 204: v_cmp_ge_f32_sdwa vcc, s81, 0 src0_sel:DWORD src1_sel:DWORD
 	// 205: v_mul_f32_e32 v23, v43, v23
-	if (ex) { float r0 = F(v43) * F(v23); v23 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v43), F(v23)); v23 = U(r0); }
 	// 206: v_mul_f32_e32 v24, v43, v49
-	if (ex) { float r0 = F(v43) * F(v49); v24 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v43), F(v49)); v24 = U(r0); }
 	// 207: v_mul_f32_e32 v49, 2.0, v12
-	if (ex) { float r0 = F(0x40000000u) * F(v12); v49 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x40000000u), F(v12)); v49 = U(r0); }
 	// 208: v_mad_f32 v43, v30, v34, s61
 	if (ex) { precise float r0 = F(v30) * F(v34); precise float r1 = r0 + F(s61); v43 = U(r1); }
 	// 209: v_cndmask_b32_sdwa v38, v14, s81, vcc dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
@@ -380,11 +380,11 @@ void esc_main() {
 	if (ex) { v14 = (m106 ? v32 : 0x00000000u); }
 	m106 = ex && !(F(v38) <= F(s88)); // 217: v_cmp_nle_f32_sdwa vcc, v38, s88 src0_sel:DWORD src1_sel:DWORD
 	// 218: v_mul_f32_e32 v52, v48, v45
-	if (ex) { float r0 = F(v48) * F(v45); v52 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v48), F(v45)); v52 = U(r0); }
 	// 219: v_mul_f32_e32 v51, v48, v44
-	if (ex) { float r0 = F(v48) * F(v44); v51 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v48), F(v44)); v51 = U(r0); }
 	// 220: v_mul_f32_e32 v53, v48, v53
-	if (ex) { float r0 = F(v48) * F(v53); v53 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v48), F(v53)); v53 = U(r0); }
 	// 221: v_sqrt_f32_e32 v48, v42
 	if (ex) { v48 = U(sqrt(flush(F(v42)))); }
 	// 222: v_cndmask_b32_e32 v12, 0, v38, vcc
@@ -405,7 +405,7 @@ void esc_main() {
 	// 230: v_mac_f32_e32 v50, v5, v28
 	if (ex) { precise float r0 = F(v5) * F(v28); precise float r1 = r0 + F(v50); v50 = U(r1); }
 	// 232: v_mul_f32_e32 v63, vcc_lo, v41
-	if (ex) { float r0 = F(s106) * F(v41); v63 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(s106), F(v41)); v63 = U(r0); }
 	// 233: v_mov_b32_e32 v5, 0
 	if (ex) { v5 = 0x00000000u; }
 	ex = ex && (F(s88) < F(v4)); // 234: v_cmpx_lt_f32_e32 s88, v4
@@ -429,9 +429,9 @@ void esc_main() {
 	// 243: image_sample v[4:5], v[8:9], s[0:7], s[68:71] dmask:0x3 dim:SQ_RSRC_IMG_2D
 	{ vec4 r = texture(tx6, vec2(F(v8), F(v9))); if (ex) { v4 = U(r[0]); v5 = U(r[1]); } }
 	// 244: v_sub_f32_sdwa v27, s13, s15 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s13) - F(s15); v27 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s13), F(s15)); v27 = U(r0); }
 	// 245: v_sub_f32_sdwa v29, s12, s14 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s12) - F(s14); v29 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s12), F(s14)); v29 = U(r0); }
 	// 246: v_mov_b32_e32 v61, s21
 	if (ex) { v61 = s21; }
 	// 247: v_mov_b32_e32 v62, vcc_hi
@@ -457,11 +457,11 @@ void esc_main() {
 	// 258: v_mad_f32 v5, 2.0, v5, -1.0
 	if (ex) { precise float r0 = F(0x40000000u) * F(v5); precise float r1 = r0 + F(0xbf800000u); v5 = U(r1); }
 	// 259: v_mul_f32_e32 v4, v60, v60
-	if (ex) { float r0 = F(v60) * F(v60); v4 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v60), F(v60)); v4 = U(r0); }
 	// 260: v_mac_f32_e32 v4, v5, v5
 	if (ex) { precise float r0 = F(v5) * F(v5); precise float r1 = r0 + F(v4); v4 = U(r1); }
 	// 261: v_sub_f32_e32 v4, 1.0, v4
-	if (ex) { float r0 = F(0x3f800000u) - F(v4); v4 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(0x3f800000u), F(v4)); v4 = U(r0); }
 	// 262: v_max_f32_e32 v4, 0, v4
 	if (ex) { v4 = U(fmax_e(F(0x00000000u), F(v4))); }
 	// 263: v_sqrt_f32_e32 v40, v4
@@ -471,17 +471,17 @@ void esc_main() {
 	s106 = ubo(45);
 	s107 = ubo(46);
 	// 266: v_sub_f32_e32 v60, v60, v47
-	if (ex) { float r0 = F(v60) - F(v47); v60 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v60), F(v47)); v60 = U(r0); }
 	// 267: v_sub_f32_e32 v5, v5, v50
-	if (ex) { float r0 = F(v5) - F(v50); v5 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v5), F(v50)); v5 = U(r0); }
 	// 268: v_sub_f32_e32 v40, v40, v45
-	if (ex) { float r0 = F(v40) - F(v45); v40 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v40), F(v45)); v40 = U(r0); }
 	// 269: v_add_f32_e32 v4, v42, v55
-	if (ex) { float r0 = F(v42) + F(v55); v4 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(v42), F(v55)); v4 = U(r0); }
 	// 270: v_add_f32_e32 v55, s94, v63
-	if (ex) { float r0 = F(s94) + F(v63); v55 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(s94), F(v63)); v55 = U(r0); }
 	// 271: v_sub_f32_e32 v27, v27, v51
-	if (ex) { float r0 = F(v27) - F(v51); v27 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v27), F(v51)); v27 = U(r0); }
 	// 272: v_mad_f32 v42, v39, v5, v50
 	if (ex) { precise float r0 = F(v39) * F(v5); precise float r1 = r0 + F(v50); v42 = U(r1); }
 	// 273: v_mad_f32 v50, v39, v60, v47
@@ -489,51 +489,51 @@ void esc_main() {
 	// 274: v_mac_f32_e32 v45, v40, v39
 	if (ex) { precise float r0 = F(v40) * F(v39); precise float r1 = r0 + F(v45); v45 = U(r1); }
 	// 275: v_sub_f32_e32 v47, v58, v55
-	if (ex) { float r0 = F(v58) - F(v55); v47 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v58), F(v55)); v47 = U(r0); }
 	// 276: v_sub_f32_e32 v5, v29, v52
-	if (ex) { float r0 = F(v29) - F(v52); v5 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v29), F(v52)); v5 = U(r0); }
 	// 277: v_sub_f32_e32 v29, v56, v31
-	if (ex) { float r0 = F(v56) - F(v31); v29 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v56), F(v31)); v29 = U(r0); }
 	// 278: v_sub_f32_e32 v40, v57, v53
-	if (ex) { float r0 = F(v57) - F(v53); v40 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v57), F(v53)); v40 = U(r0); }
 	// 279: v_rsq_f32_e32 v57, v4
 	if (ex) { v57 = U(inversesqrt(flush(F(v4)))); }
 	// 280: v_sub_f32_e32 v59, v59, v43
-	if (ex) { float r0 = F(v59) - F(v43); v59 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v59), F(v43)); v59 = U(r0); }
 	// 281: v_mad_f32 v46, v39, v47, v55
 	if (ex) { precise float r0 = F(v39) * F(v47); precise float r1 = r0 + F(v55); v46 = U(r1); }
 	// 282: v_mad_f32 v4, v39, v5, v52
 	if (ex) { precise float r0 = F(v39) * F(v5); precise float r1 = r0 + F(v52); v4 = U(r1); }
 	// 283: v_add_f32_e32 v52, s95, v63
-	if (ex) { float r0 = F(s95) + F(v63); v52 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(s95), F(v63)); v52 = U(r0); }
 	// 284: v_mad_f32 v5, v39, v40, v53
 	if (ex) { precise float r0 = F(v39) * F(v40); precise float r1 = r0 + F(v53); v5 = U(r1); }
 	// 286: v_subrev_f32_e32 v53, vcc_lo, v44
-	if (ex) { float r0 = F(v44) - F(s106); v53 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v44), F(s106)); v53 = U(r0); }
 	// 287: v_mad_f32 v40, v39, v27, v51
 	if (ex) { precise float r0 = F(v39) * F(v27); precise float r1 = r0 + F(v51); v40 = U(r1); }
 	// 288: v_sub_f32_e32 v51, v54, v30
-	if (ex) { float r0 = F(v54) - F(v30); v51 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v54), F(v30)); v51 = U(r0); }
 	// 289: v_sub_f32_e32 v49, v62, v52
-	if (ex) { float r0 = F(v62) - F(v52); v49 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v62), F(v52)); v49 = U(r0); }
 	// 290: v_subrev_f32_e32 v54, vcc_hi, v61
-	if (ex) { float r0 = F(v61) - F(s107); v54 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v61), F(s107)); v54 = U(r0); }
 	// 291: v_mad_f32 v61, v39, v53, vcc_lo
 	if (ex) { precise float r0 = F(v39) * F(v53); precise float r1 = r0 + F(s106); v61 = U(r1); }
 	// 292: v_mul_f32_e32 v27, v57, v26
-	if (ex) { float r0 = F(v57) * F(v26); v27 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v57), F(v26)); v27 = U(r0); }
 	// 293: v_mul_f32_e32 v28, v57, v28
-	if (ex) { float r0 = F(v57) * F(v28); v28 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v57), F(v28)); v28 = U(r0); }
 	// 294: v_mad_f32 v44, v39, v49, v52
 	if (ex) { precise float r0 = F(v39) * F(v49); precise float r1 = r0 + F(v52); v44 = U(r1); }
 	// 295: v_mad_f32 v62, v39, v54, vcc_hi
 	if (ex) { precise float r0 = F(v39) * F(v54); precise float r1 = r0 + F(s107); v62 = U(r1); }
 	// 296: v_mul_f32_e32 v26, v57, v48
-	if (ex) { float r0 = F(v57) * F(v48); v26 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v57), F(v48)); v26 = U(r0); }
 	// 297: v_mad_f32 v60, v39, v29, v31
 	if (ex) { precise float r0 = F(v39) * F(v29); precise float r1 = r0 + F(v31); v60 = U(r1); }
 	// 298: v_mul_f32_e32 v29, v50, v50
-	if (ex) { float r0 = F(v50) * F(v50); v29 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v50), F(v50)); v29 = U(r0); }
 	// 299: v_mad_f32 v51, v39, v51, v30
 	if (ex) { precise float r0 = F(v39) * F(v51); precise float r1 = r0 + F(v30); v51 = U(r1); }
 	// 300: v_mov_b32_e32 v52, 0
@@ -561,11 +561,11 @@ void esc_main() {
 	// 311: v_rsq_f32_e32 v30, v29
 	if (ex) { v30 = U(inversesqrt(flush(F(v29)))); }
 	// 312: v_mul_f32_e32 v31, v30, v50
-	if (ex) { float r0 = F(v30) * F(v50); v31 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v30), F(v50)); v31 = U(r0); }
 	// 313: v_mul_f32_e32 v29, v30, v45
-	if (ex) { float r0 = F(v30) * F(v45); v29 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v30), F(v45)); v29 = U(r0); }
 	// 314: v_mul_f32_e32 v30, v30, v42
-	if (ex) { float r0 = F(v30) * F(v42); v30 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v30), F(v42)); v30 = U(r0); }
 	// 315: v_mov_b32_e32 v42, 0
 	if (ex) { v42 = 0x00000000u; }
 	// 316: v_mov_b32_e32 v45, 0
@@ -589,11 +589,11 @@ void esc_main() {
 	s6 = ubo(55);
 	s7 = ubo(56);
 	// 325: v_add_f32_e32 v58, s9, v63
-	if (ex) { float r0 = F(s9) + F(v63); v58 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(s9), F(v63)); v58 = U(r0); }
 	// 327: v_sub_f32_sdwa v42, s5, s7 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s5) - F(s7); v42 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s5), F(s7)); v42 = U(r0); }
 	// 328: v_sub_f32_sdwa v41, s4, s6 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s4) - F(s6); v41 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s4), F(s6)); v41 = U(r0); }
 	// 329: v_madak_f32 v50, vcc_lo, v45, 0xbf4ccccd
 	if (ex) { precise float r0 = F(s106) * F(v45); precise float r1 = r0 + F(0xbf4ccccdu); v50 = U(r1); }
 	// 330: v_mad_f32 v53, s0, v4, -v4
@@ -613,7 +613,7 @@ void esc_main() {
 	// 337: v_mad_f32 v57, v38, v45, v5
 	if (ex) { precise float r0 = F(v38) * F(v45); precise float r1 = r0 + F(v5); v57 = U(r1); }
 	// 339: v_add_f32_e32 v45, vcc_lo, v63
-	if (ex) { float r0 = F(s106) + F(v63); v45 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(s106), F(v63)); v45 = U(r0); }
 	// 340: v_mad_f32 v42, v50, v42, s7
 	if (ex) { precise float r0 = F(v50) * F(v42); precise float r1 = r0 + F(s7); v42 = U(r1); }
 	// 341: v_mad_f32 v54, v50, v41, s6
@@ -626,25 +626,25 @@ void esc_main() {
 	if (ex) { v59 = s1; }
 	ex = m92; // 345: s_mov_b64 exec, s[92:93]
 	// 346: v_sub_f32_e32 v38, v55, v4
-	if (ex) { float r0 = F(v55) - F(v4); v38 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v55), F(v4)); v38 = U(r0); }
 	// 347: v_sub_f32_e32 v39, v56, v40
-	if (ex) { float r0 = F(v56) - F(v40); v39 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v56), F(v40)); v39 = U(r0); }
 	// 348: v_sub_f32_e32 v41, v57, v5
-	if (ex) { float r0 = F(v57) - F(v5); v41 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v57), F(v5)); v41 = U(r0); }
 	// 349: v_sub_f32_e32 v50, v59, v43
-	if (ex) { float r0 = F(v59) - F(v43); v50 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v59), F(v43)); v50 = U(r0); }
 	// 350: v_sub_f32_e32 v55, v58, v46
-	if (ex) { float r0 = F(v58) - F(v46); v55 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v58), F(v46)); v55 = U(r0); }
 	// 351: v_sub_f32_e32 v54, v54, v60
-	if (ex) { float r0 = F(v54) - F(v60); v54 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v54), F(v60)); v54 = U(r0); }
 	// 352: v_sub_f32_e32 v53, v53, v61
-	if (ex) { float r0 = F(v53) - F(v61); v53 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v53), F(v61)); v53 = U(r0); }
 	// 353: v_sub_f32_e32 v45, v45, v44
-	if (ex) { float r0 = F(v45) - F(v44); v45 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v45), F(v44)); v45 = U(r0); }
 	// 354: v_sub_f32_e32 v56, v42, v51
-	if (ex) { float r0 = F(v42) - F(v51); v56 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v42), F(v51)); v56 = U(r0); }
 	// 355: v_sub_f32_e32 v52, v52, v62
-	if (ex) { float r0 = F(v52) - F(v62); v52 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v52), F(v62)); v52 = U(r0); }
 	// 356: v_mad_f32 v59, v12, v50, v43
 	if (ex) { precise float r0 = F(v12) * F(v50); precise float r1 = r0 + F(v43); v59 = U(r1); }
 	// 357: v_mad_f32 v55, v12, v55, v46
@@ -704,9 +704,9 @@ void esc_main() {
 	s5 = ubo(68);
 	s6 = ubo(69);
 	// 384: v_sub_f32_sdwa v46, s1, s3 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s1) - F(s3); v46 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s1), F(s3)); v46 = U(r0); }
 	// 385: v_sub_f32_sdwa v37, s0, s2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s0) - F(s2); v37 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s0), F(s2)); v37 = U(r0); }
 	// 386: v_mov_b32_e32 v41, vcc_hi
 	if (ex) { v41 = s107; }
 	// 387: v_mov_b32_e32 v47, s9
@@ -730,25 +730,25 @@ void esc_main() {
 	ex = m92; // 396: s_mov_b64 exec, s[92:93]
 	m106 = m92; // 397: s_mov_b64 vcc, s[92:93]
 	// 398: v_sub_f32_e32 v37, v54, v4
-	if (ex) { float r0 = F(v54) - F(v4); v37 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v54), F(v4)); v37 = U(r0); }
 	// 399: v_sub_f32_e32 v49, v49, v40
-	if (ex) { float r0 = F(v49) - F(v40); v49 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v49), F(v40)); v49 = U(r0); }
 	// 400: v_sub_f32_e32 v50, v50, v5
-	if (ex) { float r0 = F(v50) - F(v5); v50 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v50), F(v5)); v50 = U(r0); }
 	// 401: v_sub_f32_e32 v51, v51, v59
-	if (ex) { float r0 = F(v51) - F(v59); v51 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v51), F(v59)); v51 = U(r0); }
 	// 402: v_sub_f32_e32 v52, v52, v55
-	if (ex) { float r0 = F(v52) - F(v55); v52 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v52), F(v55)); v52 = U(r0); }
 	// 403: v_sub_f32_e32 v53, v53, v60
-	if (ex) { float r0 = F(v53) - F(v60); v53 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v53), F(v60)); v53 = U(r0); }
 	// 404: v_sub_f32_e32 v48, v48, v61
-	if (ex) { float r0 = F(v48) - F(v61); v48 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v48), F(v61)); v48 = U(r0); }
 	// 405: v_sub_f32_e32 v47, v47, v57
-	if (ex) { float r0 = F(v47) - F(v57); v47 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v47), F(v57)); v47 = U(r0); }
 	// 406: v_sub_f32_e32 v46, v46, v58
-	if (ex) { float r0 = F(v46) - F(v58); v46 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v46), F(v58)); v46 = U(r0); }
 	// 407: v_sub_f32_e32 v54, v41, v62
-	if (ex) { float r0 = F(v41) - F(v62); v54 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v41), F(v62)); v54 = U(r0); }
 	// 408: v_mad_f32 v38, v36, v49, v40
 	if (ex) { precise float r0 = F(v36) * F(v49); precise float r1 = r0 + F(v40); v38 = U(r1); }
 	// 409: v_mad_f32 v53, v36, v53, v60
@@ -790,11 +790,11 @@ void esc_main() {
 	// 429: s_load_dword s17, s[74:75], 0x300
 	s17 = ubo(73);
 	// 430: v_sub_f32_e32 v6, v39, v4
-	if (ex) { float r0 = F(v39) - F(v4); v6 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v39), F(v4)); v6 = U(r0); }
 	// 431: v_sub_f32_e32 v39, v36, v38
-	if (ex) { float r0 = F(v36) - F(v38); v39 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v36), F(v38)); v39 = U(r0); }
 	// 432: v_sub_f32_e32 v40, v12, v5
-	if (ex) { float r0 = F(v12) - F(v5); v40 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v12), F(v5)); v40 = U(r0); }
 	m106 = ex && (F(s89) > F(s88)); // 433: v_cmp_gt_f32_sdwa vcc, s89, s88 src0_sel:DWORD src1_sel:DWORD
 	// 434: v_mov_b32_e32 v12, 0
 	if (ex) { v12 = 0x00000000u; }
@@ -824,26 +824,26 @@ void esc_main() {
 		// 448: image_sample v[4:6], v[10:11], s[0:7], s[68:71] dmask:0x7 dim:SQ_RSRC_IMG_2D
 		{ vec4 r = texture(tx7, vec2(F(v10), F(v11))); if (ex) { v4 = U(r[0]); v5 = U(r[1]); v6 = U(r[2]); } }
 		// 449: v_mul_f32_sdwa v10, s16, s18 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-		if (ex) { float r0 = F(s16) * F(s18); v10 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(s16), F(s18)); v10 = U(r0); }
 		// 450: image_sample v11, v[12:13], s[8:15], s[56:59] dmask:0x1 dim:SQ_RSRC_IMG_2D
 		{ vec4 r = texture(tx8, vec2(F(v12), F(v13))); if (ex) { v11 = U(r[0]); } }
 		// 452: v_mul_f32_e32 v4, v10, v4
-		if (ex) { float r0 = F(v10) * F(v4); v4 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v10), F(v4)); v4 = U(r0); }
 		// 454: v_mul_f32_e32 v10, v10, v11
-		if (ex) { float r0 = F(v10) * F(v11); v10 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v10), F(v11)); v10 = U(r0); }
 		// 455: v_mul_f32_e32 v12, v4, v11
-		if (ex) { float r0 = F(v4) * F(v11); v12 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v4), F(v11)); v12 = U(r0); }
 		// 456: v_mul_f32_e32 v4, v10, v5
-		if (ex) { float r0 = F(v10) * F(v5); v4 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v10), F(v5)); v4 = U(r0); }
 		// 457: v_mul_f32_e32 v5, v10, v6
-		if (ex) { float r0 = F(v10) * F(v6); v5 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v10), F(v6)); v5 = U(r0); }
 	}
 	// 458: v_mul_f32_e32 v39, v12, v35
-	if (ex) { float r0 = F(v12) * F(v35); v39 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v12), F(v35)); v39 = U(r0); }
 	// 459: v_mul_f32_e32 v40, v4, v35
-	if (ex) { float r0 = F(v4) * F(v35); v40 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v4), F(v35)); v40 = U(r0); }
 	// 460: v_mul_f32_e32 v38, v5, v35
-	if (ex) { float r0 = F(v5) * F(v35); v38 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v5), F(v35)); v38 = U(r0); }
 	// 461: v_mov_b32_e32 v4, 0
 	if (ex) { v4 = 0x00000000u; }
 	// 462: v_mov_b32_e32 v5, 0
@@ -884,9 +884,9 @@ void esc_main() {
 	s5 = ubo(88);
 	s6 = ubo(89);
 	// 480: v_sub_f32_sdwa v5, s1, s3 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s1) - F(s3); v5 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s1), F(s3)); v5 = U(r0); }
 	// 481: v_sub_f32_sdwa v11, s0, s2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s0) - F(s2); v11 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(s0), F(s2)); v11 = U(r0); }
 	// 482: v_mov_b32_e32 v4, vcc_hi
 	if (ex) { v4 = s107; }
 	// 483: v_mov_b32_e32 v6, s11
@@ -910,25 +910,25 @@ void esc_main() {
 	ex = m8; // 492: s_mov_b64 exec, s[8:9]
 	s14 = 0x3f800000u; // 493: s_mov_b32 s14, 1.0
 	// 494: v_sub_f32_e32 v11, v11, v52
-	if (ex) { float r0 = F(v11) - F(v52); v11 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v11), F(v52)); v11 = U(r0); }
 	// 495: v_sub_f32_e32 v12, v12, v47
-	if (ex) { float r0 = F(v12) - F(v47); v12 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v12), F(v47)); v12 = U(r0); }
 	// 496: v_sub_f32_e32 v33, v50, v48
-	if (ex) { float r0 = F(v50) - F(v48); v33 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v50), F(v48)); v33 = U(r0); }
 	// 497: v_sub_f32_e32 v35, v35, v59
-	if (ex) { float r0 = F(v35) - F(v59); v35 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v35), F(v59)); v35 = U(r0); }
 	// 498: v_sub_f32_e32 v49, v49, v55
-	if (ex) { float r0 = F(v49) - F(v55); v49 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v49), F(v55)); v49 = U(r0); }
 	// 499: v_sub_f32_e32 v50, v13, v53
-	if (ex) { float r0 = F(v13) - F(v53); v50 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v13), F(v53)); v50 = U(r0); }
 	// 500: v_sub_f32_e32 v51, v10, v56
-	if (ex) { float r0 = F(v10) - F(v56); v51 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v10), F(v56)); v51 = U(r0); }
 	// 501: v_sub_f32_e32 v6, v6, v57
-	if (ex) { float r0 = F(v6) - F(v57); v6 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v6), F(v57)); v6 = U(r0); }
 	// 502: v_sub_f32_e32 v5, v5, v58
-	if (ex) { float r0 = F(v5) - F(v58); v5 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v5), F(v58)); v5 = U(r0); }
 	// 503: v_sub_f32_e32 v4, v4, v54
-	if (ex) { float r0 = F(v4) - F(v54); v4 = U(r0); }
+	if (ex) { float r0 = esc_fsub(F(v4), F(v54)); v4 = U(r0); }
 	m106 = ex && (F(s88) < F(v32)); // 504: v_cmp_lt_f32_e32 vcc, s88, v32
 	// 505: v_mad_f32 v37, v34, v35, v59
 	if (ex) { precise float r0 = F(v34) * F(v35); precise float r1 = r0 + F(v59); v37 = U(r1); }
@@ -997,7 +997,7 @@ void esc_main() {
 		// 539: v_fma_mix_f32 v34, v0, v43, v34 op_sel:[0,0,1] op_sel_hi:[0,0,1]
 		if (ex) { float r0 = fma(F(v0), F(v43), f16tof32((v34 >> 16u))); v34 = U(r0); }
 		// 541: v_mul_f32_e32 v42, s10, v29
-		if (ex) { float r0 = F(s10) * F(v29); v42 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(s10), F(v29)); v42 = U(r0); }
 		// 542: v_mac_f32_e32 v8, v21, v1
 		if (ex) { precise float r0 = F(v21) * F(v1); precise float r1 = r0 + F(v8); v8 = U(r1); }
 		// 543: s_load_dwordx2 s[12:13], s[72:73], 0x280
@@ -1010,33 +1010,33 @@ void esc_main() {
 		// 546: s_load_dword vcc_lo, s[72:73], 0x288
 		s106 = ubo(99);
 		// 547: v_add_f32_e32 v22, vcc_hi, v8
-		if (ex) { float r0 = F(s107) + F(v8); v22 = U(r0); }
+		if (ex) { float r0 = esc_fadd(F(s107), F(v8)); v22 = U(r0); }
 		// 549: v_sub_f32_sdwa v8, vcc_lo, s13 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-		if (ex) { float r0 = F(s106) - F(s13); v8 = U(r0); }
+		if (ex) { float r0 = esc_fsub(F(s106), F(s13)); v8 = U(r0); }
 		// 550: v_add_f32_e32 v9, s8, v41
-		if (ex) { float r0 = F(s8) + F(v41); v9 = U(r0); }
+		if (ex) { float r0 = esc_fadd(F(s8), F(v41)); v9 = U(r0); }
 		// 551: v_add_f32_e32 v21, s9, v34
-		if (ex) { float r0 = F(s9) + F(v34); v21 = U(r0); }
+		if (ex) { float r0 = esc_fadd(F(s9), F(v34)); v21 = U(r0); }
 		// 552: s_load_dwordx4 s[20:23], s[72:73], 0x270
 		s20 = ubo(100);
 		s21 = ubo(101);
 		s22 = ubo(102);
 		// 553: v_sub_f32_e32 v43, vcc_hi, v22
-		if (ex) { float r0 = F(s107) - F(v22); v43 = U(r0); }
+		if (ex) { float r0 = esc_fsub(F(s107), F(v22)); v43 = U(r0); }
 		// 554: v_rcp_f32_e32 v22, v8
 		if (ex) { v22 = U((1.0 / flush(F(v8)))); }
 		// 555: v_sub_f32_e32 v25, s8, v9
-		if (ex) { float r0 = F(s8) - F(v9); v25 = U(r0); }
+		if (ex) { float r0 = esc_fsub(F(s8), F(v9)); v25 = U(r0); }
 		// 556: v_sub_f32_e32 v34, s9, v21
-		if (ex) { float r0 = F(s9) - F(v21); v34 = U(r0); }
+		if (ex) { float r0 = esc_fsub(F(s9), F(v21)); v34 = U(r0); }
 		// 558: v_mul_f32_sdwa v21, s16, s20 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-		if (ex) { float r0 = F(s16) * F(s20); v21 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(s16), F(s20)); v21 = U(r0); }
 		// 559: v_mul_f32_sdwa v9, s16, s21 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-		if (ex) { float r0 = F(s16) * F(s21); v9 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(s16), F(s21)); v9 = U(r0); }
 		// 560: v_mul_f32_sdwa v8, s16, s22 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-		if (ex) { float r0 = F(s16) * F(s22); v8 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(s16), F(s22)); v8 = U(r0); }
 		// 561: v_mul_f32_e32 v41, v25, v25
-		if (ex) { float r0 = F(v25) * F(v25); v41 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v25), F(v25)); v41 = U(r0); }
 		// 562: s_load_dword s14, s[72:73], 0x2a0
 		s14 = ubo(103);
 		// 563: v_mac_f32_e32 v41, v34, v34
@@ -1046,29 +1046,29 @@ void esc_main() {
 		// 565: v_rsq_f32_e32 v44, v41
 		if (ex) { v44 = U(inversesqrt(flush(F(v41)))); }
 		// 566: v_mul_f32_e32 v41, v44, v25
-		if (ex) { float r0 = F(v44) * F(v25); v41 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v44), F(v25)); v41 = U(r0); }
 		// 567: v_mul_f32_e32 v25, v44, v34
-		if (ex) { float r0 = F(v44) * F(v34); v25 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v44), F(v34)); v25 = U(r0); }
 		// 568: v_mul_f32_e32 v34, v44, v43
-		if (ex) { float r0 = F(v44) * F(v43); v34 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v44), F(v43)); v34 = U(r0); }
 		// 570: v_mad_f32 v43, 2.0, v4, -1.0
 		if (ex) { precise float r0 = F(0x40000000u) * F(v4); precise float r1 = r0 + F(0xbf800000u); v43 = U(r1); }
 		// 571: v_mad_f32 v5, 2.0, v5, -1.0
 		if (ex) { precise float r0 = F(0x40000000u) * F(v5); precise float r1 = r0 + F(0xbf800000u); v5 = U(r1); }
 		// 572: v_mul_f32_e32 v4, v43, v43
-		if (ex) { float r0 = F(v43) * F(v43); v4 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v43), F(v43)); v4 = U(r0); }
 		// 573: v_mac_f32_e32 v4, v5, v5
 		if (ex) { precise float r0 = F(v5) * F(v5); precise float r1 = r0 + F(v4); v4 = U(r1); }
 		// 574: v_sub_f32_e32 v4, 1.0, v4
-		if (ex) { float r0 = F(0x3f800000u) - F(v4); v4 = U(r0); }
+		if (ex) { float r0 = esc_fsub(F(0x3f800000u), F(v4)); v4 = U(r0); }
 		// 575: v_max_f32_e32 v4, 0, v4
 		if (ex) { v4 = U(fmax_e(F(0x00000000u), F(v4))); }
 		// 576: v_sqrt_f32_e32 v4, v4
 		if (ex) { v4 = U(sqrt(flush(F(v4)))); }
 		// 577: v_mul_f32_e32 v45, v4, v31
-		if (ex) { float r0 = F(v4) * F(v31); v45 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v4), F(v31)); v45 = U(r0); }
 		// 578: v_mul_f32_e32 v46, v4, v30
-		if (ex) { float r0 = F(v4) * F(v30); v46 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v4), F(v30)); v46 = U(r0); }
 		// 579: v_madak_f32 v4, v4, v29, 0x358637bd
 		if (ex) { precise float r0 = F(v4) * F(v29); precise float r1 = r0 + F(0x358637bdu); v4 = U(r1); }
 		// 580: v_mac_f32_e32 v45, v43, v42
@@ -1076,7 +1076,7 @@ void esc_main() {
 		// 581: v_mac_f32_e32 v46, v5, v42
 		if (ex) { precise float r0 = F(v5) * F(v42); precise float r1 = r0 + F(v46); v46 = U(r1); }
 		// 582: v_mul_f32_e32 v42, v45, v45
-		if (ex) { float r0 = F(v45) * F(v45); v42 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v45), F(v45)); v42 = U(r0); }
 		// 583: v_mac_f32_e32 v42, v46, v46
 		if (ex) { precise float r0 = F(v46) * F(v46); precise float r1 = r0 + F(v42); v42 = U(r1); }
 		// 584: v_mac_f32_e32 v42, v4, v4
@@ -1084,21 +1084,21 @@ void esc_main() {
 		// 585: v_rsq_f32_e32 v42, v42
 		if (ex) { v42 = U(inversesqrt(flush(F(v42)))); }
 		// 586: v_mul_f32_e32 v44, s11, v42
-		if (ex) { float r0 = F(s11) * F(v42); v44 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(s11), F(v42)); v44 = U(r0); }
 		// 587: v_mad_f32 v4, v4, v42, -1.0
 		if (ex) { precise float r0 = F(v4) * F(v42); precise float r1 = r0 + F(0xbf800000u); v4 = U(r1); }
 		// 588: v_mul_f32_e32 v42, v44, v45
-		if (ex) { float r0 = F(v44) * F(v45); v42 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v44), F(v45)); v42 = U(r0); }
 		// 589: v_mul_f32_e32 v5, v44, v46
-		if (ex) { float r0 = F(v44) * F(v46); v5 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v44), F(v46)); v5 = U(r0); }
 		// 590: v_mad_f32 v4, s11, v4, 1.0
 		if (ex) { precise float r0 = F(s11) * F(v4); precise float r1 = r0 + F(0x3f800000u); v4 = U(r1); }
 		// 591: v_mul_f32_e32 v44, v16, v42
-		if (ex) { float r0 = F(v16) * F(v42); v44 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v16), F(v42)); v44 = U(r0); }
 		// 592: v_mul_f32_e32 v43, v7, v42
-		if (ex) { float r0 = F(v7) * F(v42); v43 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v7), F(v42)); v43 = U(r0); }
 		// 593: v_mul_f32_e32 v45, v18, v42
-		if (ex) { float r0 = F(v18) * F(v42); v45 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v18), F(v42)); v45 = U(r0); }
 		// 594: v_mad_f32 v42, v15, v5, v44
 		if (ex) { precise float r0 = F(v15) * F(v5); precise float r1 = r0 + F(v44); v42 = U(r1); }
 		// 595: v_mad_f32 v44, v23, v5, v43
@@ -1112,9 +1112,9 @@ void esc_main() {
 		// 599: v_mac_f32_e32 v45, v4, v19
 		if (ex) { precise float r0 = F(v4) * F(v19); precise float r1 = r0 + F(v45); v45 = U(r1); }
 		// 600: v_mul_f32_e32 v4, v42, v42
-		if (ex) { float r0 = F(v42) * F(v42); v4 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v42), F(v42)); v4 = U(r0); }
 		// 601: v_mul_f32_e32 v5, v42, v41
-		if (ex) { float r0 = F(v42) * F(v41); v5 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v42), F(v41)); v5 = U(r0); }
 		// 602: v_mac_f32_e32 v4, v44, v44
 		if (ex) { precise float r0 = F(v44) * F(v44); precise float r1 = r0 + F(v4); v4 = U(r1); }
 		// 603: v_mac_f32_e32 v5, v25, v44
@@ -1126,40 +1126,40 @@ void esc_main() {
 		// 606: v_rsq_f32_e32 v5, v25
 		if (ex) { v5 = U(inversesqrt(flush(F(v25)))); }
 		// 607: v_mul_f32_e32 v4, v5, v4
-		if (ex) { float r0 = F(v5) * F(v4); v4 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v5), F(v4)); v4 = U(r0); }
 		// 608: v_med3_f32 v4, 1.0, |v4|, 0
 		if (ex) { v4 = U(fmed3_e(F(0x3f800000u), abs(F(v4)), F(0x00000000u))); }
 		// 609: v_log_f32_e32 v4, v4
 		if (ex) { v4 = U(log2(flush(F(v4)))); }
 		// 610: v_mul_f32_e32 v4, s12, v4
-		if (ex) { float r0 = F(s12) * F(v4); v4 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(s12), F(v4)); v4 = U(r0); }
 		// 611: v_exp_f32_e32 v4, v4
 		if (ex) { v4 = U(exp2(flush(F(v4)))); }
 		// 612: v_add_f32_sdwa v4, -s13, -v4 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-		if (ex) { float r0 = (-F(s13)) + (-F(v4)); v4 = U(r0); }
+		if (ex) { float r0 = esc_fadd((-F(s13)), (-F(v4))); v4 = U(r0); }
 		// 613: v_add_f32_e32 v4, 1.0, v4
-		if (ex) { float r0 = F(0x3f800000u) + F(v4); v4 = U(r0); }
+		if (ex) { float r0 = esc_fadd(F(0x3f800000u), F(v4)); v4 = U(r0); }
 		// 614: v_mul_f32_sdwa v5, v22, v4 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-		if (ex) { float r0 = F(v22) * F(v4); float cl = clamp(r0, 0.0, 1.0); v5 = U(cl); }
+		if (ex) { float r0 = esc_fmul(F(v22), F(v4)); float cl = clamp(r0, 0.0, 1.0); v5 = U(cl); }
 		// 615: v_madak_f32 v4, -2.0, v5, 0x40400000
 		if (ex) { precise float r0 = F(0xc0000000u) * F(v5); precise float r1 = r0 + F(0x40400000u); v4 = U(r1); }
 		// 616: v_mul_f32_e32 v5, v5, v5
-		if (ex) { float r0 = F(v5) * F(v5); v5 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v5), F(v5)); v5 = U(r0); }
 		// 617: v_mul_f32_e32 v5, v5, v4
-		if (ex) { float r0 = F(v5) * F(v4); v5 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v5), F(v4)); v5 = U(r0); }
 		// 618: v_mul_f32_e32 v4, v21, v5
-		if (ex) { float r0 = F(v21) * F(v5); v4 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v21), F(v5)); v4 = U(r0); }
 		// 619: v_mul_f32_e32 v41, v9, v5
-		if (ex) { float r0 = F(v9) * F(v5); v41 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v9), F(v5)); v41 = U(r0); }
 		// 620: v_mul_f32_e32 v34, v8, v5
-		if (ex) { float r0 = F(v8) * F(v5); v34 = U(r0); }
+		if (ex) { float r0 = esc_fmul(F(v8), F(v5)); v34 = U(r0); }
 	}
 	// 621: v_mul_f32_e32 v21, v16, v31
-	if (ex) { float r0 = F(v16) * F(v31); v21 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v16), F(v31)); v21 = U(r0); }
 	// 622: v_mul_f32_e32 v5, v7, v31
-	if (ex) { float r0 = F(v7) * F(v31); v5 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v7), F(v31)); v5 = U(r0); }
 	// 623: v_mul_f32_e32 v9, v18, v31
-	if (ex) { float r0 = F(v18) * F(v31); v9 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v18), F(v31)); v9 = U(r0); }
 	// 624: v_mac_f32_e32 v39, v14, v4
 	if (ex) { precise float r0 = F(v14) * F(v4); precise float r1 = r0 + F(v39); v39 = U(r1); }
 	// 625: v_mac_f32_e32 v40, v14, v41
@@ -1180,7 +1180,7 @@ void esc_main() {
 	// 633: v_mac_f32_e32 v8, v29, v19
 	if (ex) { precise float r0 = F(v29) * F(v19); precise float r1 = r0 + F(v8); v8 = U(r1); }
 	// 634: v_mul_f32_e32 v9, v4, v4
-	if (ex) { float r0 = F(v4) * F(v4); v9 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v4), F(v4)); v9 = U(r0); }
 	// 635: v_mac_f32_e32 v9, v5, v5
 	if (ex) { precise float r0 = F(v5) * F(v5); precise float r1 = r0 + F(v9); v9 = U(r1); }
 	// 636: v_mac_f32_e32 v9, v8, v8
@@ -1188,17 +1188,17 @@ void esc_main() {
 	// 637: v_rsq_f32_e32 v22, v9
 	if (ex) { v22 = U(inversesqrt(flush(F(v9)))); }
 	// 638: v_mul_f32_e32 v9, v22, v8
-	if (ex) { float r0 = F(v22) * F(v8); v9 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v22), F(v8)); v9 = U(r0); }
 	// 639: v_mul_f32_e32 v17, v22, v5
-	if (ex) { float r0 = F(v22) * F(v5); v17 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v22), F(v5)); v17 = U(r0); }
 	// 640: v_mul_f32_e32 v19, v22, v4
-	if (ex) { float r0 = F(v22) * F(v4); v19 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v22), F(v4)); v19 = U(r0); }
 	// 641: v_mul_f32_e32 v29, v23, v9
-	if (ex) { float r0 = F(v23) * F(v9); v29 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v23), F(v9)); v29 = U(r0); }
 	// 642: v_mul_f32_sdwa v30, -v15, v17 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = (-F(v15)) * F(v17); v30 = U(r0); }
+	if (ex) { float r0 = esc_fmul((-F(v15)), F(v17)); v30 = U(r0); }
 	// 643: v_mul_f32_e32 v25, v24, v19
-	if (ex) { float r0 = F(v24) * F(v19); v25 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v24), F(v19)); v25 = U(r0); }
 	// 644: v_mad_f32 v5, |v22|, |v5|, |v19|
 	if (ex) { precise float r0 = abs(F(v22)) * abs(F(v5)); precise float r1 = r0 + abs(F(v19)); v5 = U(r1); }
 	// 645: v_mac_f32_e64 v29, v17, -v24
@@ -1210,9 +1210,9 @@ void esc_main() {
 	// 648: v_mac_f32_e64 v5, |v8|, |v22|
 	if (ex) { precise float r0 = abs(F(v8)) * abs(F(v22)); precise float r1 = r0 + F(v5); v5 = U(r1); }
 	// 649: v_mul_f32_e32 v4, v16, v29
-	if (ex) { float r0 = F(v16) * F(v29); v4 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v16), F(v29)); v4 = U(r0); }
 	// 650: v_mul_f32_e32 v16, v18, v30
-	if (ex) { float r0 = F(v18) * F(v30); v16 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v18), F(v30)); v16 = U(r0); }
 	// 651: v_interp_p1_f32_e32 v18, v0, attr0.z  (v_interp_p1: nada, como el emulador)
 	// 652: v_mac_f32_e32 v4, v25, v7
 	if (ex) { precise float r0 = F(v25) * F(v7); precise float r1 = r0 + F(v4); v4 = U(r1); }
@@ -1240,13 +1240,13 @@ void esc_main() {
 	s106 = ubo(104);
 	s107 = ubo(105);
 	// 668: v_mul_f32_e32 v4, v17, v1
-	if (ex) { float r0 = F(v17) * F(v1); v4 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v17), F(v1)); v4 = U(r0); }
 	// 669: v_mul_f32_e32 v0, v23, v0
-	if (ex) { float r0 = F(v23) * F(v0); v0 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v23), F(v0)); v0 = U(r0); }
 	// 670: v_mul_f32_e32 v23, v23, v7
-	if (ex) { float r0 = F(v23) * F(v7); v23 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v23), F(v7)); v23 = U(r0); }
 	// 671: v_mul_f32_e32 v7, v19, v18
-	if (ex) { float r0 = F(v19) * F(v18); v7 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v19), F(v18)); v7 = U(r0); }
 	// 672: v_mac_f32_e64 v4, v19, -v16
 	if (ex) { precise float r0 = F(v19) * (-F(v16)); precise float r1 = r0 + F(v4); v4 = U(r1); }
 	// 673: v_mad_f32 v0, 0.5, v0, 0.5
@@ -1256,7 +1256,7 @@ void esc_main() {
 	// 675: v_mac_f32_e64 v7, v9, -v1
 	if (ex) { precise float r0 = F(v9) * (-F(v1)); precise float r1 = r0 + F(v7); v7 = U(r1); }
 	// 676: v_mul_f32_e32 v1, v9, v16
-	if (ex) { float r0 = F(v9) * F(v16); v1 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v9), F(v16)); v1 = U(r0); }
 	// 678: v_mad_f32 v0, vcc_lo, v2, -v0
 	if (ex) { precise float r0 = F(s106) * F(v2); precise float r1 = r0 + (-F(v0)); v0 = U(r1); }
 	// 679: s_load_dword vcc_lo, s[72:73], 0x20
@@ -1268,15 +1268,15 @@ void esc_main() {
 	// 682: v_rcp_f32_e32 v3, v5
 	if (ex) { v3 = U((1.0 / flush(F(v5)))); }
 	// 684: v_mul_f32_sdwa v16, 2.0, vcc_lo clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(0x40000000u) * F(s106); float cl = clamp(r0, 0.0, 1.0); v16 = U(cl); }
+	if (ex) { float r0 = esc_fmul(F(0x40000000u), F(s106)); float cl = clamp(r0, 0.0, 1.0); v16 = U(cl); }
 	// 685: v_mul_f32_e32 v2, v1, v1
-	if (ex) { float r0 = F(v1) * F(v1); v2 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v1), F(v1)); v2 = U(r0); }
 	// 686: v_mul_f32_e32 v21, v3, v9
-	if (ex) { float r0 = F(v3) * F(v9); v21 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v3), F(v9)); v21 = U(r0); }
 	// 687: v_mul_f32_e32 v20, v3, v19
-	if (ex) { float r0 = F(v3) * F(v19); v20 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v3), F(v19)); v20 = U(r0); }
 	// 688: v_mul_f32_e32 v18, v3, v17
-	if (ex) { float r0 = F(v3) * F(v17); v18 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v3), F(v17)); v18 = U(r0); }
 	// 689: v_mac_f32_e32 v2, v7, v7
 	if (ex) { precise float r0 = F(v7) * F(v7); precise float r1 = r0 + F(v2); v2 = U(r1); }
 	// 690: v_mov_b32_e32 v14, v20
@@ -1286,25 +1286,25 @@ void esc_main() {
 	// 692: v_rsq_f32_e32 v24, v2
 	if (ex) { v24 = U(inversesqrt(flush(F(v2)))); }
 	// 693: v_mul_f32_e32 v3, v24, v4
-	if (ex) { float r0 = F(v24) * F(v4); v3 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v24), F(v4)); v3 = U(r0); }
 	// 694: v_mul_f32_e32 v25, v24, v7
-	if (ex) { float r0 = F(v24) * F(v7); v25 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v24), F(v7)); v25 = U(r0); }
 	// 695: v_mul_f32_e32 v23, v24, v1
-	if (ex) { float r0 = F(v24) * F(v1); v23 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v24), F(v1)); v23 = U(r0); }
 	// 696: v_mul_f32_e32 v29, v17, v3
-	if (ex) { float r0 = F(v17) * F(v3); v29 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v17), F(v3)); v29 = U(r0); }
 	// 697: v_mul_f32_e32 v5, v27, v25
-	if (ex) { float r0 = F(v27) * F(v25); v5 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v27), F(v25)); v5 = U(r0); }
 	// 698: v_mul_f32_e32 v22, v27, v23
-	if (ex) { float r0 = F(v27) * F(v23); v22 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v27), F(v23)); v22 = U(r0); }
 	// 699: v_mul_f32_e32 v1, v9, v23
-	if (ex) { float r0 = F(v9) * F(v23); v1 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v9), F(v23)); v1 = U(r0); }
 	// 700: v_mul_f32_e32 v4, v19, v25
-	if (ex) { float r0 = F(v19) * F(v25); v4 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v19), F(v25)); v4 = U(r0); }
 	// 701: v_mac_f32_e64 v29, v25, -v9
 	if (ex) { precise float r0 = F(v25) * (-F(v9)); precise float r1 = r0 + F(v29); v29 = U(r1); }
 	// 702: v_mul_f32_e32 v7, v27, v3
-	if (ex) { float r0 = F(v27) * F(v3); v7 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v27), F(v3)); v7 = U(r0); }
 	// 703: v_mac_f32_e64 v1, v3, -v19
 	if (ex) { precise float r0 = F(v3) * (-F(v19)); precise float r1 = r0 + F(v1); v1 = U(r1); }
 	// 704: v_mac_f32_e64 v4, v23, -v17
@@ -1322,7 +1322,7 @@ void esc_main() {
 	// 710: v_mac_f32_e32 v7, v9, v26
 	if (ex) { precise float r0 = F(v9) * F(v26); precise float r1 = r0 + F(v7); v7 = U(r1); }
 	// 711: v_mul_f32_e32 v3, v2, v2
-	if (ex) { float r0 = F(v2) * F(v2); v3 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v2), F(v2)); v3 = U(r0); }
 	// 712: v_mac_f32_e32 v3, v5, v5
 	if (ex) { precise float r0 = F(v5) * F(v5); precise float r1 = r0 + F(v3); v3 = U(r1); }
 	// 713: v_mac_f32_e32 v3, v7, v7
@@ -1330,17 +1330,17 @@ void esc_main() {
 	// 714: v_rsq_f32_e32 v17, v3
 	if (ex) { v17 = U(inversesqrt(flush(F(v3)))); }
 	// 715: v_mul_f32_e32 v3, v17, v2
-	if (ex) { float r0 = F(v17) * F(v2); v3 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v17), F(v2)); v3 = U(r0); }
 	// 716: v_mul_f32_e32 v2, v17, v5
-	if (ex) { float r0 = F(v17) * F(v5); v2 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v17), F(v5)); v2 = U(r0); }
 	// 717: v_mul_f32_e32 v9, v17, v7
-	if (ex) { float r0 = F(v17) * F(v7); v9 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v17), F(v7)); v9 = U(r0); }
 	ex = ex && !(F(v21) >= F(0x00000000u)); // 718: v_cmpx_nge_f32_sdwa v21, 0 src0_sel:DWORD src1_sel:DWORD
 	m106 = ex && (F(0x00000000u) <= F(v20)); // 720: v_cmp_le_f32_e32 vcc, 0, v20
 	// 721: v_add_f32_sdwa v14, -1.0, |v18| dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(0xbf800000u) + abs(F(v18)); v14 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(0xbf800000u), abs(F(v18))); v14 = U(r0); }
 	// 722: v_add_f32_sdwa v15, -1.0, |v20| dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(0xbf800000u) + abs(F(v20)); v15 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(0xbf800000u), abs(F(v20))); v15 = U(r0); }
 	// 723: v_cndmask_b32_sdwa v14, v14, -v14, vcc dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
 	if (ex) { v14 = (m106 ? U((-F(v14))) : v14); }
 	m106 = ex && (F(0x00000000u) <= F(v18)); // 724: v_cmp_le_f32_e32 vcc, 0, v18
@@ -1364,7 +1364,7 @@ void esc_main() {
 	// 735: v_mad_f32 v19, 0x41700000, v19, 0.5
 	if (ex) { precise float r0 = F(0x41700000u) * F(v19); precise float r1 = r0 + F(0x3f000000u); v19 = U(r1); }
 	// 736: v_mul_f32_e32 v22, 0x3ee8ba2e, v15
-	if (ex) { float r0 = F(0x3ee8ba2eu) * F(v15); v22 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x3ee8ba2eu), F(v15)); v22 = U(r0); }
 	// 737: v_mad_f32 v20, 0x41700000, v20, 0.5
 	if (ex) { precise float r0 = F(0x41700000u) * F(v20); precise float r1 = r0 + F(0x3f000000u); v20 = U(r1); }
 	// 738: v_log_f32_sdwa v18, |v48| dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD
@@ -1391,13 +1391,13 @@ void esc_main() {
 	// 749: v_and_b32_e32 v24, 0xfffff0ff, v16
 	if (ex) { v24 = (0xfffff0ffu & v16); }
 	// 750: v_mul_f32_sdwa v23, vcc_lo, v56 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s106) * F(v56); float cl = clamp(r0, 0.0, 1.0); v23 = U(cl); }
+	if (ex) { float r0 = esc_fmul(F(s106), F(v56)); float cl = clamp(r0, 0.0, 1.0); v23 = U(cl); }
 	// 751: v_mul_f32_e32 v19, 0x3ee8ba2e, v18
-	if (ex) { float r0 = F(0x3ee8ba2eu) * F(v18); v19 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x3ee8ba2eu), F(v18)); v19 = U(r0); }
 	// 752: v_mul_f32_e32 v21, 0x3ee8ba2e, v21
-	if (ex) { float r0 = F(0x3ee8ba2eu) * F(v21); v21 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x3ee8ba2eu), F(v21)); v21 = U(r0); }
 	// 753: v_add_f32_sdwa v18, |v3|, |v2| dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = abs(F(v3)) + abs(F(v2)); v18 = U(r0); }
+	if (ex) { float r0 = esc_fadd(abs(F(v3)), abs(F(v2))); v18 = U(r0); }
 	// 754: v_lshl_or_b32 v17, v17, 8, v24
 	if (ex) { v17 = ((v17 << (0x00000008u & 31u)) | v24); }
 	// 755: v_cvt_u32_f32_e32 v13, v22
@@ -1407,13 +1407,13 @@ void esc_main() {
 	// 757: v_exp_f32_e32 v14, v19
 	if (ex) { v14 = U(exp2(flush(F(v19)))); }
 	// 758: v_mul_f32_e32 v19, 0x437f0000, v37
-	if (ex) { float r0 = F(0x437f0000u) * F(v37); v19 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x437f0000u), F(v37)); v19 = U(r0); }
 	// 759: v_and_b32_e32 v24, 0xff000ff8, v17
 	if (ex) { v24 = (0xff000ff8u & v17); }
 	// 760: v_and_b32_e32 v17, 0xfff, v20
 	if (ex) { v17 = (0x00000fffu & v20); }
 	// 761: v_add_f32_sdwa v11, v18, |v9| dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(v18) + abs(F(v9)); v11 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(v18), abs(F(v9))); v11 = U(r0); }
 	// 762: v_mad_f32 v16, 0x41700000, v23, 0.5
 	if (ex) { precise float r0 = F(0x41700000u) * F(v23); precise float r1 = r0 + F(0x3f000000u); v16 = U(r1); }
 	// 763: v_log_f32_sdwa v23, |v52| dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD
@@ -1423,13 +1423,13 @@ void esc_main() {
 	// 765: v_lshl_or_b32 v22, v15, 12, v24
 	if (ex) { v22 = ((v15 << (0x0000000cu & 31u)) | v24); }
 	// 766: v_mul_f32_e32 v15, 0x437f0000, v14
-	if (ex) { float r0 = F(0x437f0000u) * F(v14); v15 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x437f0000u), F(v14)); v15 = U(r0); }
 	// 767: v_cvt_pk_u8_f32 v19, v19, 3, 0
 	if (ex) { v19 = cvt_pk_u8(F(v19), 0x00000003u, 0x00000000u); }
 	// 768: v_exp_f32_e32 v20, v21
 	if (ex) { v20 = U(exp2(flush(F(v21)))); }
 	// 769: v_mul_f32_e32 v18, 0x3ee8ba2e, v23
-	if (ex) { float r0 = F(0x3ee8ba2eu) * F(v23); v18 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x3ee8ba2eu), F(v23)); v18 = U(r0); }
 	// 770: v_and_b32_e32 v21, 0xff00fff8, v22
 	if (ex) { v21 = (0xff00fff8u & v22); }
 	// 771: v_rcp_f32_e32 v11, v11
@@ -1437,7 +1437,7 @@ void esc_main() {
 	// 772: v_cvt_u32_f32_e32 v14, v16
 	if (ex) { v14 = cvt_u32(F(v16)); }
 	// 773: v_mul_f32_sdwa v12, vcc_lo, v54 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(s106) * F(v54); float cl = clamp(r0, 0.0, 1.0); v12 = U(cl); }
+	if (ex) { float r0 = esc_fmul(F(s106), F(v54)); float cl = clamp(r0, 0.0, 1.0); v12 = U(cl); }
 	// 774: v_lshlrev_b32_e32 v16, 12, v17
 	if (ex) { v16 = (v17 << (0x0000000cu & 31u)); }
 	// 775: v_lshl_or_b32 v17, v13, 16, v21
@@ -1449,33 +1449,33 @@ void esc_main() {
 	// 778: v_cvt_pk_u8_f32 v10, v15, 2, v19
 	if (ex) { v10 = cvt_pk_u8(F(v15), 0x00000002u, v19); }
 	// 779: v_mul_f32_e32 v15, 0x437f0000, v20
-	if (ex) { float r0 = F(0x437f0000u) * F(v20); v15 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x437f0000u), F(v20)); v15 = U(r0); }
 	// 780: v_and_b32_e32 v19, 0xff0ffff8, v17
 	if (ex) { v19 = (0xff0ffff8u & v17); }
 	// 781: v_exp_f32_e32 v17, v18
 	if (ex) { v17 = U(exp2(flush(F(v18)))); }
 	// 782: v_mul_f32_e32 v9, v11, v9
-	if (ex) { float r0 = F(v11) * F(v9); v9 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v11), F(v9)); v9 = U(r0); }
 	// 783: v_mul_f32_e32 v12, 0x437f0000, v12
-	if (ex) { float r0 = F(0x437f0000u) * F(v12); v12 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x437f0000u), F(v12)); v12 = U(r0); }
 	// 784: v_and_or_b32 v13, 0xfff, v13, v16
 	if (ex) { v13 = ((0x00000fffu & v13) | v16); }
 	// 785: v_lshl_or_b32 v14, v14, 20, v19
 	if (ex) { v14 = ((v14 << (0x00000014u & 31u)) | v19); }
 	// 786: v_mul_f32_e32 v7, 0x437f0000, v7
-	if (ex) { float r0 = F(0x437f0000u) * F(v7); v7 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x437f0000u), F(v7)); v7 = U(r0); }
 	// 787: v_cvt_pk_u8_f32 v15, v15, 1, v10
 	if (ex) { v15 = cvt_pk_u8(F(v15), 0x00000001u, v10); }
 	// 788: v_mul_f32_e32 v16, 0x437f0000, v17
-	if (ex) { float r0 = F(0x437f0000u) * F(v17); v16 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x437f0000u), F(v17)); v16 = U(r0); }
 	// 789: v_mul_f32_e32 v10, v11, v3
-	if (ex) { float r0 = F(v11) * F(v3); v10 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v11), F(v3)); v10 = U(r0); }
 	// 790: v_cvt_pk_u8_f32 v3, v12, 3, v14
 	if (ex) { v3 = cvt_pk_u8(F(v12), 0x00000003u, v14); }
 	// 791: v_cvt_pk_u8_f32 v7, v7, 3, v13
 	if (ex) { v7 = cvt_pk_u8(F(v7), 0x00000003u, v13); }
 	// 792: v_mul_f32_e32 v11, v11, v2
-	if (ex) { float r0 = F(v11) * F(v2); v11 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(v11), F(v2)); v11 = U(r0); }
 	// 793: v_cvt_pk_u8_f32 v2, v16, 0, v15
 	if (ex) { v2 = cvt_pk_u8(F(v16), 0x00000000u, v15); }
 	// 794: v_mov_b32_e32 v12, v10
@@ -1483,9 +1483,9 @@ void esc_main() {
 	ex = ex && !(F(v9) >= F(0x00000000u)); // 795: v_cmpx_nge_f32_sdwa v9, 0 src0_sel:DWORD src1_sel:DWORD
 	m106 = ex && (F(0x00000000u) <= F(v10)); // 797: v_cmp_le_f32_e32 vcc, 0, v10
 	// 798: v_add_f32_sdwa v9, -1.0, |v11| dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(0xbf800000u) + abs(F(v11)); v9 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(0xbf800000u), abs(F(v11))); v9 = U(r0); }
 	// 799: v_add_f32_sdwa v10, -1.0, |v10| dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
-	if (ex) { float r0 = F(0xbf800000u) + abs(F(v10)); v10 = U(r0); }
+	if (ex) { float r0 = esc_fadd(F(0xbf800000u), abs(F(v10))); v10 = U(r0); }
 	// 800: v_cndmask_b32_sdwa v12, v9, -v9, vcc dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
 	if (ex) { v12 = (m106 ? U((-F(v9))) : v9); }
 	m106 = ex && (F(0x00000000u) <= F(v11)); // 801: v_cmp_le_f32_e32 vcc, 0, v11
@@ -1502,7 +1502,7 @@ void esc_main() {
 	// 808: v_max_f32_sdwa v9, 0, vcc_lo clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
 	if (ex) { float cl = clamp(fmax_e(F(0x00000000u), F(s106)), 0.0, 1.0); v9 = U(cl); }
 	// 809: v_mul_f32_e32 v8, 0x3a83126f, v38
-	if (ex) { float r0 = F(0x3a83126fu) * F(v38); v8 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x3a83126fu), F(v38)); v8 = U(r0); }
 	// 810: v_max_f32_sdwa v12, 0, vcc_hi clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD
 	if (ex) { float cl = clamp(fmax_e(F(0x00000000u), F(s107)), 0.0, 1.0); v12 = U(cl); }
 	// 811: v_mad_f32 v10, 0x437f0000, v10, 0.5
@@ -1512,7 +1512,7 @@ void esc_main() {
 	// 813: v_mad_f32 v13, 0x41700000, v9, 0.5
 	if (ex) { precise float r0 = F(0x41700000u) * F(v9); precise float r1 = r0 + F(0x3f000000u); v13 = U(r1); }
 	// 814: v_mul_f32_e32 v9, 0x3a83126f, v39
-	if (ex) { float r0 = F(0x3a83126fu) * F(v39); v9 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x3a83126fu), F(v39)); v9 = U(r0); }
 	// 815: v_mad_f32 v12, 0x41700000, v12, 0.5
 	if (ex) { precise float r0 = F(0x41700000u) * F(v12); precise float r1 = r0 + F(0x3f000000u); v12 = U(r1); }
 	// 816: v_cvt_u32_f32_sdwa v14, v10 dst_sel:BYTE_2 dst_unused:UNUSED_PRESERVE src0_sel:DWORD
@@ -1528,11 +1528,11 @@ void esc_main() {
 	// 821: v_lshlrev_b32_sdwa v13, 8, v14 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:BYTE_2
 	if (ex) { v13 = (((v14 >> 16u) & 0xffu) << (0x00000008u & 31u)); }
 	// 822: v_mul_f32_e32 v12, 0x3a83126f, v40
-	if (ex) { float r0 = F(0x3a83126fu) * F(v40); v12 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x3a83126fu), F(v40)); v12 = U(r0); }
 	// 823: v_cvt_pkrtz_f16_f32_e32 v0, v0, v30
 	if (ex) { v0 = pkrtz(F(v0), F(v30)); }
 	// 824: v_mul_f32_e32 v4, 0x437f0000, v6
-	if (ex) { float r0 = F(0x437f0000u) * F(v6); v4 = U(r0); }
+	if (ex) { float r0 = esc_fmul(F(0x437f0000u), F(v6)); v4 = U(r0); }
 	// 825: v_cvt_pkrtz_f16_f32_e64 v6, v8, 0
 	if (ex) { v6 = pkrtz(F(v8), F(0x00000000u)); }
 	// 826: v_cvt_pkrtz_f16_f32_e32 v1, v9, v12

@@ -1,3 +1,8 @@
+// (12-10 pos, bit-exacto con el prepaso) OpFMul/OpFAdd/OpFSub SIN NoContraction, como v_mul/v_add/v_sub y omod en el
+// emulador (spirvEmitterAlu.cpp FPMul32/FPAdd32/FPSub32): glslang no propaga 'precise' a una spirv_instruction.
+spirv_instruction(id = 133) float esc_fmul(float a, float b);
+spirv_instruction(id = 129) float esc_fadd(float a, float b);
+spirv_instruction(id = 131) float esc_fsub(float a, float b);
 // (escena-pura =2) Funciones de los VS/PS del G-buffer traducidos (tools/rn/escena/tre.py) que no estan en
 // rn_vs2_comun.glsl, escritas como las hace el traductor del emulador (frontend/translate/Convert.cpp):
 //   v_cvt_u32_f32 / v_cvt_i32_f32: ConvertF32To{U,I}32Saturated (NaN y <= 0 -> 0, >= tope -> tope, si no trunc);

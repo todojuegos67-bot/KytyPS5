@@ -20,8 +20,11 @@ layout(std140, set = 0, binding = 0) uniform Dr {
 layout(std430, set = 0, binding = 2) readonly buffer M0 { uint w[]; } m0;
 layout(std430, set = 0, binding = 3) readonly buffer M1 { uint w[]; } m1;
 layout(std430, set = 0, binding = 4) readonly buffer M2 { uint w[]; } m2;
+// (12-10 pos) SIN 'invariant': el emulador declara gl_PerVertex solo con BuiltIn Position (spirvEmitterModule.cpp
+// PerVertexType, sin Invariant); el prepaso de profundidad (DepthPrePass, emulador) se compila asi y la prueba EQUAL
+// del G-buffer exige el mismo codigo de posicion.
 out gl_PerVertex {
-	invariant vec4 gl_Position;
+	vec4 gl_Position;
 };
 uint ubo(int i) { return dr.u[i >> 2][i & 3]; }
 uint g_ms = 0u;

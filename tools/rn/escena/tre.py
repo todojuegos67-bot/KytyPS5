@@ -478,7 +478,7 @@ class TrE:
         lines = list(pre)
         r = result
         if omod:
-            lines.append('precise float om = %s * %s;' % (r, {'2': '2.0', '4': '4.0', '0.5': '0.5'}[omod]))
+            lines.append('float om = esc_fmul(%s, %s);' % (r, {'2': '2.0', '4': '4.0', '0.5': '0.5'}[omod]))
             r = 'om'
         if clamp:
             lines.append('float cl = clamp(%s, 0.0, 1.0);' % r)
@@ -716,14 +716,18 @@ class TrE:
         # puede fusionarlos igual que alli); v_mac/v_mad (y v_fmac_f32, que su decodificador lee como V_MAC_F32:
         # VectorAluOps.cpp:68 {0x2b, V_MAC_F32}) producto y suma con NoContraction (FPMad32, spirvEmitterAlu.cpp:604-610);
         # v_fma_f32 / v_fma_mix fusionados (GlslFma).
+        # (12-10 pos) v_mul/v_add/v_sub y omod via esc_fmul/esc_fadd/esc_fsub (spirv_instruction OpFMul/OpFAdd/OpFSub):
+        # con '*'/'+' de GLSL el 'precise' de los v_mac/v_mad se propagaba (glslang propagateNoContraction, por los
+        # registros globales) y decoraba NoContraction 154 de 155 operaciones; el emulador solo decora las de FPMad32.
+        # omod: el emulador lo emite como FPMul32 sin decorar (Translate.cpp ApplyF32ResultModifiers), no 'precise'.
         if op.startswith('v_mul_f32'):
-            pre = ['float r0 = %s * %s;' % (F(o[1], s0), F(o[2], s1))]; e = 'r0'
+            pre = ['float r0 = esc_fmul(%s, %s);' % (F(o[1], s0), F(o[2], s1))]; e = 'r0'
         elif op.startswith('v_add_f32'):
-            pre = ['float r0 = %s + %s;' % (F(o[1], s0), F(o[2], s1))]; e = 'r0'
+            pre = ['float r0 = esc_fadd(%s, %s);' % (F(o[1], s0), F(o[2], s1))]; e = 'r0'
         elif op.startswith('v_sub_f32'):
-            pre = ['float r0 = %s - %s;' % (F(o[1], s0), F(o[2], s1))]; e = 'r0'
+            pre = ['float r0 = esc_fsub(%s, %s);' % (F(o[1], s0), F(o[2], s1))]; e = 'r0'
         elif op.startswith('v_subrev_f32'):
-            pre = ['float r0 = %s - %s;' % (F(o[2], s1), F(o[1], s0))]; e = 'r0'
+            pre = ['float r0 = esc_fsub(%s, %s);' % (F(o[2], s1), F(o[1], s0))]; e = 'r0'
         elif op.startswith('v_mac_f32'):
             pre = ['precise float r0 = %s * %s;' % (F(o[1]), F(o[2])), 'precise float r1 = r0 + F(v%d);' % D]; e = 'r1'
         elif op.startswith('v_fmac_f32'):
