@@ -90,6 +90,7 @@ constexpr uint64_t HashCull = 0xf133d4a008c3259dull; // 01.007.000 (E:\dsdump)
 	}();
 	return r;
 }
+inline bool g_solo_cascadas = false; // (12-10 cascadas) lo fija Defecto()
 [[nodiscard]] inline bool Defecto() noexcept {
 	static const bool r = [] {
 		if (AbLosNombra()) return false;
@@ -103,11 +104,33 @@ constexpr uint64_t HashCull = 0xf133d4a008c3259dull; // 01.007.000 (E:\dsdump)
 		// manejador generico de excepciones, no la causa. Sin PDB no se puede atar a una linea: sigue APAGADO.
 		// (04/12 08:38) APAGADO por defecto: se colgo tras volver de Boss Rush (log 20261204-082154-306) y otra vez
 		// con 1eafede75. Solo con KYTY_CULL_NATIVO=1 o en A/B.
-		const bool  on = v != nullptr && v[0] == '1'; // (estable) apagado por defecto hasta >=90 % validado; KYTY_CULL_NATIVO=1 lo enciende
-		std::printf(on ? "[cull-nativo] encendido (KYTY_CULL_NATIVO=1)\n"
-		               : "[cull-nativo] apagado por defecto (KYTY_CULL_NATIVO=1 lo enciende)\n");
+		// (12-10 cascadas) ENCENDIDO por defecto en modo SOLO CASCADAS (0xa20750, CS 8a7314e3c98ff22e: frustum por planos,
+		// sin imagenes, exacto en CPU): el cull de camara 0xa1f930 (HiZ) y el LOD 0xa1f600 siguen en la GPU. El AV 0x1c8 de
+		// 032537-732 era el de las sombras nativas (vista muerta en vkCmdPushDescriptorSetKHR, pc del driver; arreglado en
+		// b9acc5fb1) y el cuelgue tras el Boss Rush lo daba ReiniciarMundo (LOD de la cola borrados sin contar como hechos:
+		// cada cull nativo esperaba 20 ms y la etiqueta 100 ms para siempre). KYTY_CULL_NATIVO=0 lo apaga; =1 modo completo;
+		// KYTY_CULL_CPU=2 / KYTY_CULL_NATIVO_VERIFICAR=1 = diagnostico (todo a la GPU, CPU vs GPU bit a bit).
+		const char* ve = std::getenv("KYTY_CULL_NATIVO_VERIFICAR");
+		const char* cc = std::getenv("KYTY_CULL_CPU");
+		const bool  diag = (ve != nullptr && ve[0] == '1') || (cc != nullptr && cc[0] == '2');
+		const bool  on = v != nullptr ? v[0] == '1' : !diag;
+		g_solo_cascadas = on && v == nullptr;
+		std::printf(!on ? "[cull-nativo] apagado (KYTY_CULL_NATIVO=0 o diagnostico)\n"
+		            : g_solo_cascadas ? "[cull-nativo] encendido por defecto: SOLO CASCADAS de sombra (0xa20750) en la CPU; cull de camara "
+		                                "0xa1f930 y LOD en la GPU (KYTY_CULL_NATIVO=0 lo apaga, =1 modo completo)\n"
+		                              : "[cull-nativo] encendido (KYTY_CULL_NATIVO=1, modo completo)\n");
 		std::fflush(stdout);
 		return on;
+	}();
+	return r;
+}
+// (12-10 cascadas) Modo por defecto: solo las cascadas nativas (sin cull principal ni LOD unico de la CPU).
+[[nodiscard]] inline bool SoloCascadas() noexcept { return Defecto() && g_solo_cascadas; }
+// Cull principal 0xa1f930 nativo: no en SOLO CASCADAS; KYTY_CULL_NATIVO_PRINCIPAL=0/1 manda.
+[[nodiscard]] inline bool PrincipalNativo() noexcept {
+	static const bool r = [] {
+		const char* e = std::getenv("KYTY_CULL_NATIVO_PRINCIPAL");
+		return e != nullptr ? e[0] != '0' : !SoloCascadas();
 	}();
 	return r;
 }
@@ -1765,6 +1788,7 @@ struct Instantanea {
 	bool                                                       verif   = false;  // (paso 3j) DCB de verificacion: FALTA REAL apaga
 	uint64_t                                                   lod_seq = 0;      // (paso 2c) LOD enviados antes que el
 	uint64_t                                                   seq     = 0;      // (cull14) orden de encolado (barrera de la etiqueta)
+	uint64_t                                                   mundo   = 0;      // (12-10) g_reinicios al encolar: de otro mundo no se escribe
 	uint64_t                                                   s8_at = 0, s8_n = 0; // (cascadas) bufer del u16 +6, si es de la CPU
 	// (paso 2e) Tabla y CB del modo nativo en sitio (antes dos vectores por dispatch en el hilo de render).
 	uint64_t                 tab_at = 0, cb_at = 0;
@@ -1818,6 +1842,7 @@ inline std::atomic<uint64_t> g_tro_grande_leidos {0}, g_tro_grande_gpu {0};
 // (vigia) Hasta cuando (AhoraNs) el modo nativo queda en la GPU tras disparar el vigia (0 = libre).
 inline std::atomic<int64_t> g_vigia_gpu_hasta {0};
 inline std::atomic<uint64_t> g_reinicios {0}; // (12-08 recarga) cambios de mundo vistos (ReiniciarMundo)
+inline std::atomic<uint64_t> g_mundo_viejo {0}; // (12-10) culls nativos encolados en el mundo anterior: no se escriben
 inline std::atomic<uint64_t> g_vigia_disparos {0}, g_vigia_etiquetas {0}, g_vigia_antes {0};
 // (vigia) Por donde va cada hilo (para el volcado si el juego deja de enviar): fase y cuando entro.
 inline std::atomic<int>     g_fase_envio {0}, g_fase_render {0}, g_fase_verif {0};
@@ -2324,7 +2349,8 @@ inline void SubirBarrera(uint64_t s) noexcept {
 inline thread_local uint64_t t_ultimo_seq = 0; // (cull14) seq del ultimo cull encolado por este hilo
 // Bajo g_nat.m: asigna el seq y lo marca vivo.
 inline void Encolar(Instantanea&& ins) {
-	ins.seq = g_nat.seq_sig++;
+	ins.seq   = g_nat.seq_sig++;
+	ins.mundo = g_reinicios.load(std::memory_order_acquire); // (12-10)
 	g_nat.vivos.insert(ins.seq);
 	t_ultimo_seq = ins.seq;
 	g_nat.q.push_back(std::move(ins));
@@ -2667,6 +2693,12 @@ inline int CalcularConCache(bool casc, const Instantanea& ins, Resultado& r, Vs*
 }
 template <typename Escribir, typename LeerCrudo>
 inline void HacerNativo(Instantanea& ins, Escribir&& escribir, LeerCrudo&& leer_crudo) {
+	// (12-10) Encolado antes de un cambio de mundo: sus salidas son memoria que la carga libera/reutiliza. Ni se calcula ni
+	// se escribe (el dispatch ya no existe en la GPU: el mundo nuevo vuelve a pedir sus culls).
+	if (ins.mundo != g_reinicios.load(std::memory_order_acquire)) {
+		g_mundo_viejo.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
 	{
 		const int64_t e0 = AhoraNs();
 		while (g_lod_hechos.load(std::memory_order_acquire) < ins.lod_seq) {
@@ -3264,7 +3296,7 @@ struct EscrituraLod {
 inline std::mutex&                                        g_esclod_m = *new std::mutex;
 inline std::unordered_map<uint64_t, EscrituraLod>&        g_esclod   = *new std::unordered_map<uint64_t, EscrituraLod>;
 inline std::atomic<uint64_t>                              g_esclod_ok {0}, g_esclod_falta {0}, g_lodu_espera_ns {0}, g_lodu_espera_tarde {0};
-[[nodiscard]] inline bool LodUnicoOn() noexcept { return Interruptor(g_slot_lod_unico, "KYTY_CULL_NATIVO_LOD_AB"); }
+[[nodiscard]] inline bool LodUnicoOn() noexcept { return !SoloCascadas() && Interruptor(g_slot_lod_unico, "KYTY_CULL_NATIVO_LOD_AB"); } // (12-10: LOD en la GPU en solo cascadas)
 // (cull9) Como elige el LOD el shader (replica Lod(), eboot 0xa1f290 / 0xa23020; tabla s12-13: +0 CB, +16 constantes de 0x2d0 B):
 //   tam = forz (g[188]) > 0 ? forz : esc (g[187]) * radio (A+60) / dist(A+48..56, camara g[180..182]);
 //   LOD = primer k < n_lod-1 (A+4 & 0xffff) con tam >= umbral k (A+16+4k); g[191] >= 0 lo fuerza; tope n_lod-1.
@@ -3734,7 +3766,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 						// GPU como en c2ace87; las cascadas siguen nativas (mixto). KYTY_CULL_NATIVO_PRINCIPAL=1 lo devuelve a nativo.
 						// (cull14) Otra vez nativo por defecto: cola FIFO, barrera por etiqueta y prioridad normal para el principal.
 						// KYTY_CULL_NATIVO_PRINCIPAL=0 lo manda a la GPU.
-						static const bool principal_nat = [] { const char* e = std::getenv("KYTY_CULL_NATIVO_PRINCIPAL"); return e == nullptr || e[0] != '0'; }();
+						const bool principal_nat = PrincipalNativo(); // (12-10 cascadas)
 						if (!casc && !principal_nat) t_seco_motivo = NMuestra;
 						const bool puede = casc ? ConsumirCascada(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio)
 						                        : (principal_nat && ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio));
@@ -3901,7 +3933,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					if ((cull || casc) && mixto_dcb && mx_nat) {
 						const int64_t tc0 = AhoraNs();
 						const bool hecho = casc ? ConsumirCascada(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio)
-						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
+						                        : (PrincipalNativo() && ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio));
 						g_env.ns_cons.fetch_add(static_cast<uint64_t>(AhoraNs() - tc0), std::memory_order_relaxed);
 						if (hecho) {
 							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0, t_ultimo_seq);
@@ -3936,7 +3968,7 @@ inline void EnEnvio(const uint32_t* dcb, uint32_t dw, Crudo crudo, Vigilada vigi
 					} else if ((cull || casc) && hacer_nativo) {
 						const int64_t tc0 = AhoraNs();
 						const bool hecho = casc ? ConsumirCascada(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio)
-						                        : ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio);
+						                        : (PrincipalNativo() && ConsumirPrincipal(ud, 14, hilos, p[0], p[1], p[2], 0, leer, crudo, escribir, ocupada, limpio));
 						g_env.ns_cons.fetch_add(static_cast<uint64_t>(AhoraNs() - tc0), std::memory_order_relaxed);
 						if (hecho) {
 							Reclamar(ta, t_n_salidas > 0 ? t_salidas[0] : 0, t_ultimo_seq);
@@ -4110,7 +4142,7 @@ inline bool Consumir(uint64_t data_addr, const uint32_t* sgpr, uint32_t nsgpr, u
 	}
 	const bool hecho = VentanaNativa() && !g_pisado.load(std::memory_order_relaxed) &&
 	                   (casc ? ConsumirCascada(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio)
-	                         : ConsumirPrincipal(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio));
+	                         : (PrincipalNativo() && ConsumirPrincipal(sgpr, nsgpr, hilos_x, gx, gy, gz, indirecto, leer, crudo, escribir, ocupada, limpio)));
 	if (!hecho)
 		for (int k = 0; k < t_n_salidas; ++k) InvalidarPaginas(t_salidas[k], uint64_t {gx} * 4u);
 	else SubirBarrera(t_ultimo_seq); // (cull14) encolado por el propio render
@@ -4178,6 +4210,19 @@ inline void InformeAb(double fot_total) {
 	               esc = x(g_nat.escritos), escl = x(g_nat.escritos_lentos), fe = x(g_nat.fallo_escritura), tt = x(g_nat.tibios_tarde),
 	               apl = x(g_nat.aplazadas), fet = x(g_nat.fallo_etiqueta), ens2 = x(g_nat.etiq_ns), sal = x(g_nat.asent_nativo_saltado),
 	               vig = x(g_nat.asent_nativo_vigilado);
+	{ // (12-10 cascadas) La medida pedida: cascadas de sombra sin la GPU y lo que cuesta/ahorra (cada 5 s).
+		const double   f  = fot_total > 0 ? fot_total : 1.0;
+		const uint64_t cn = g_nat.casc_nativos.load(std::memory_order_relaxed), cg = g_nat.casc_gpu.load(std::memory_order_relaxed);
+		std::printf("[cull-cascadas] %s: cascadas 0xa20750 nativas %.1f/fot (dispatches que la GPU ya no hace), a la GPU %.1f/fot (%.1f %% "
+		            "nativo) | esperas del juego a la GPU evitadas (asentados sin lectura de vuelta) %.1f/fot, con pagina vigilada %.1f/fot | "
+		            "coste: espera del render en la etiqueta %.3f ms/fot (max %.2f ms), calculo en otros hilos %.3f ms/fot | mundo viejo "
+		            "descartados %llu, reinicios %llu\n",
+		            SoloCascadas() ? "SOLO CASCADAS (defecto)" : "modo completo", static_cast<double>(cn) / f, static_cast<double>(cg) / f,
+		            cn + cg ? 100.0 * static_cast<double>(cn) / static_cast<double>(cn + cg) : 0.0, static_cast<double>(sal) / f,
+		            static_cast<double>(vig) / f, static_cast<double>(ens) / 1e6 / f, static_cast<double>(emax) / 1e6,
+		            static_cast<double>(cns) / 1e6 / f, static_cast<unsigned long long>(g_mundo_viejo.load()),
+		            static_cast<unsigned long long>(g_reinicios.load()));
+	}
 	if (MixtoOn()) {
 		const uint64_t md = x(g_mixto.dcbs), mn = x(g_mixto.nativos), mg = x(g_mixto.gpu), mnp = x(g_mixto.gpu_no_puede),
 		               mpg = x(g_mixto.gpu_pagina), ml = x(g_mixto.gpu_lod), mde = x(g_mixto.desfase);
@@ -5124,7 +5169,18 @@ inline void ReiniciarMundo(const char* por) {
 	{ std::lock_guard l(g_lodf_m); g_lodf.clear(); g_lodf_n.store(0, std::memory_order_relaxed); }
 	{ std::lock_guard l(g_hizc.m); g_hizc.actual.store(nullptr, std::memory_order_release); } // (la HiZ del mundo anterior)
 	size_t n_cola = 0;
-	{ std::lock_guard l(g_cola.m); n_cola = g_cola.q.size(); g_cola.q.clear(); } // (muestras aun sin calcular: del mundo viejo)
+	{
+		// (12-10 CUELGUE tras el Boss Rush) Los LOD de esta cola ya contaban en g_lod_enviados: borrarlos sin sumarlos a
+		// g_lod_hechos dejaba hechos < enviados PARA SIEMPRE -> cada cull nativo esperaba 20 ms al LOD (HacerNativo), el
+		// ayudante no ayudaba nunca y cada etiqueta del render llegaba a su tope de 100 ms: el juego casi parado tras la
+		// primera carga de mundo. Ahora cuentan como hechos (su estado se vacia igual aqui abajo).
+		std::lock_guard l(g_cola.m);
+		n_cola = g_cola.q.size();
+		uint64_t lods = 0;
+		for (const auto& i: g_cola.q) lods += i.lod ? 1 : 0;
+		g_cola.q.clear();
+		if (lods != 0) g_lod_hechos.fetch_add(lods, std::memory_order_release);
+	} // (muestras aun sin calcular: del mundo viejo)
 	const uint64_t k = g_reinicios.fetch_add(1, std::memory_order_relaxed) + 1;
 	g_carga_ns.store(AhoraNs(), std::memory_order_relaxed); // (cull12)
 	std::printf("[cull-nativo] REINICIO por cambio de mundo (%s, n.o %llu): vaciado estado del LOD (%zu instancias, %zu objetos), "
