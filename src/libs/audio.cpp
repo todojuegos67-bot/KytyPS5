@@ -696,7 +696,10 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, b
 	// the first output: it played silence), grains left out and a main port's queue level.
 	static const uint64_t cushion_us = [] {
 		const char* value = std::getenv("KYTY_AUDIO_CUSHION_MS");
-		return static_cast<uint64_t>(value != nullptr ? std::clamp(std::atoi(value), 0, 500) : 0) * 1000u;
+		// (12-10, default 16 ms: 3 grains. The side ports 5-7 [FloatStereo/FloatMono] are not paced by the blocking wait,
+		// so their queue sat at 0-3 grains and a 100 ms game hitch emptied it: underruns, the cuts heard. The main port
+		// keeps 4+ grains on its own. 0 turns it off.)
+		return static_cast<uint64_t>(value != nullptr && *value != '\0' ? std::clamp(std::atoi(value), 0, 500) : 16) * 1000u;
 	}();
 	static const bool            log_queue = std::getenv("KYTY_AUDIO_LOG") != nullptr;
 	static std::atomic<uint32_t> empties {0}, clears {0}, trims {0};
@@ -750,7 +753,9 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, b
 	}
 	if (cushion_us != 0 && buffer_us != 0) {
 		const auto cushion_grains = (cushion_us + buffer_us - 1) / buffer_us;
-		if (port->last_output_time == 0) {
+		// (12-10: also after an underrun or a restart, whenever the queue is found empty: the cushion comes back, so the
+		// next hitch is absorbed too. The latency cap below and the trim keep it from growing.)
+		if (port->last_output_time == 0 || queued_bytes == 0) {
 			std::vector<uint8_t> silence(static_cast<size_t>(queue_size * cushion_grains), port->audio_spec.silence);
 			(void)SDL_QueueAudio(port->audio_device, silence.data(), static_cast<uint32_t>(silence.size()));
 		} else if (const auto limit_grains = cushion_grains + (100000u + buffer_us - 1) / buffer_us;
@@ -844,6 +849,30 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, b
 			}
 			Common::Thread::SleepMicro(1000);
 		}
+	}
+
+	// (12-10) After an underrun (the device played silence) the grain comes in with a 2 ms fade, not a step: no click.
+	thread_local std::vector<uint8_t> faded;
+	if (port->last_output_time != 0 && queued_bytes == 0 && queue_size > 0 &&
+	    (port->audio_spec.format == AUDIO_F32SYS || port->audio_spec.format == AUDIO_S16SYS)) {
+		const bool     f32    = port->audio_spec.format == AUDIO_F32SYS;
+		const uint32_t ch     = std::max<uint32_t>(port->audio_spec.channels, 1u);
+		const uint32_t ssize  = f32 ? 4u : 2u;
+		const uint32_t frames = queue_size / (ssize * ch);
+		const uint32_t ramp   = std::min<uint32_t>(frames, std::max(1, port->audio_spec.freq / 500));
+		faded.assign(static_cast<const uint8_t*>(queue_data), static_cast<const uint8_t*>(queue_data) + queue_size);
+		for (uint32_t f = 0; f < ramp; f++) {
+			const float g = static_cast<float>(f) / static_cast<float>(ramp);
+			for (uint32_t c = 0; c < ch; c++) {
+				if (f32) {
+					reinterpret_cast<float*>(faded.data())[f * ch + c] *= g;
+				} else {
+					auto& v = reinterpret_cast<int16_t*>(faded.data())[f * ch + c];
+					v       = static_cast<int16_t>(static_cast<float>(v) * g);
+				}
+			}
+		}
+		queue_data = faded.data();
 	}
 
 	// (11-10) KYTY_SKIP_INTRO: silence while the start-up movie and the opening cinematic are skipped.
