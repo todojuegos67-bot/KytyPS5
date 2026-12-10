@@ -479,6 +479,56 @@ void ImposeModes(double t, bool enforce, bool snapshot) {
 	}
 }
 
+// ---- Vigilante de opciones del jugador (KYTY_WOLV_OPTIONS_LOG, 1 por defecto) ----
+// Cada 200 ms compara TODAS las opciones de PlayerSettings (+0x20 valores de 12 bytes, +0x2c recuento; nombres en la
+// tabla de punteros 0x09a46580, 156 entradas con nombre y luego "NONE") con su valor anterior y escribe los cambios:
+// sirve para saber que id cambia el menu de opciones del juego.
+std::vector<float> g_opt_prev;
+std::vector<std::string> g_opt_names;
+int g_opt_log = -1;
+
+std::string OptName(int i) {
+	if (i < static_cast<int>(g_opt_names.size()) && !g_opt_names[i].empty()) return g_opt_names[i];
+	std::string n;
+	uint64_t    p = 0;
+	if (Get(g_base + 0x09a46580 + static_cast<uint64_t>(i) * 8u, &p) && p != 0) {
+		char b[96] {};
+		if (Read(p, b, sizeof(b) - 1)) n = b;
+	}
+	if (n.empty()) n = "?";
+	if (i >= static_cast<int>(g_opt_names.size())) g_opt_names.resize(i + 1);
+	g_opt_names[i] = n;
+	return n;
+}
+
+void WatchOptions(double t) {
+	if (g_opt_log < 0) g_opt_log = EnvOff("KYTY_WOLV_OPTIONS_LOG") ? 0 : 1;
+	if (g_opt_log == 0) return;
+	uint64_t vtbl = 0, values = 0;
+	int32_t  count = 0;
+	if (!Get(g_base + kPlayerSettings, &vtbl) || vtbl != g_base + kPlayerSettingsVtbl) return;
+	if (!Get(g_base + kPlayerSettings + 0x20, &values) || !Get(g_base + kPlayerSettings + 0x2c, &count) || values == 0 || count <= 0 ||
+	    count > 1024)
+		return;
+	std::vector<uint8_t> raw(static_cast<size_t>(count) * 12u);
+	if (!Read(values, raw.data(), raw.size())) return;
+	const bool first = g_opt_prev.empty();
+	if (first) g_opt_prev.assign(count, 0.0f);
+	if (static_cast<int>(g_opt_prev.size()) < count) g_opt_prev.resize(count, 0.0f);
+	for (int i = 0; i < count; i++) {
+		const uint8_t* o    = raw.data() + static_cast<size_t>(i) * 12u;
+		const uint8_t  slot = o[8] > 1 ? 0 : o[8];
+		float          v    = 0;
+		std::memcpy(&v, o + slot * 4u, 4);
+		if (first)
+			std::fprintf(stderr, "[opciones-juego] inicial %d %s=%g\n", i, OptName(i).c_str(), static_cast<double>(v));
+		else if (std::memcmp(&v, &g_opt_prev[i], 4) != 0)
+			std::fprintf(stderr, "[opciones-juego] t=%.1f opcion %d %s: %g -> %g\n", t, i, OptName(i).c_str(), static_cast<double>(g_opt_prev[i]),
+			             static_cast<double>(v));
+		g_opt_prev[i] = v;
+	}
+}
+
 void Loop() {
 	const bool enforce = []() {
 		const char* e = std::getenv("KYTY_GAME_SETTINGS_GUARD");
@@ -518,6 +568,7 @@ void Loop() {
 		{
 			std::lock_guard lock(g_mutex);
 			ImposeModes(t, enforce, snapshot);
+			WatchOptions(t);
 			ImposeRt(t, enforce, snapshot);
 			for (auto& x: g_targets) {
 				if (!x.resolved && !x.failed) {
