@@ -861,9 +861,24 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	if (Cola1::On()) { // (cola1: su pool de marcas, una vez; solo mide)
 		static const bool init = [this] {
 			const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+			// (cola1-sin-vaciar, 12-10) Lectura y reinicio de las marcas en el host con el dispatcher DIRECTO: por el
+			// envuelto, cada vkGetQueryPoolResults/vkResetQueryPool de GpuPoll vaciaba Kyty.Record (BeforeDirect -> Drain).
+			// Log 20261210-115638-570 (KYTY_COLA1=1): [esperas-render] grabador ~200 ms cada 5 s y [fps] record 0.75 ms/fot,
+			// frente a 0.1 ms / 0.00 sin COLA1 (log 20261210-105128-477, mismo sitio). Solo se leen/reinician consultas cuya
+			// marca ya esta en la GPU (disponibles) o perdidas 2 s: ningun paquete sin reproducir las nombra. La marca
+			// (vkCmdWriteTimestamp) sigue grabada en orden. KYTY_COLA1_VACIAR=1: como antes.
+			const char* v       = std::getenv("KYTY_COLA1_VACIAR");
+			const bool  vaciar  = v != nullptr && v[0] == '1';
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+			const auto& host    = vaciar ? d : LocalVulkanRecording::DirectDispatch();
+#else
+			const auto& host    = d;
+#endif
+			std::printf("[cola1] lectura de marcas %s\n", vaciar ? "vaciando el grabador (KYTY_COLA1_VACIAR=1, como antes)"
+			                                                     : "directa, sin vaciar el grabador (cola1-sin-vaciar)");
 			Cola1::InitGpu(static_cast<VkDevice>(m_graphics.device), static_cast<VkPhysicalDevice>(m_graphics.physical_device),
 			               m_graphics.queue_family, m_graphics.GetPhysicalDeviceProperties().limits.timestampPeriod,
-			               d.vkCmdWriteTimestamp, d.vkGetQueryPoolResults, d.vkResetQueryPool, d.vkCreateQueryPool,
+			               d.vkCmdWriteTimestamp, host.vkGetQueryPoolResults, host.vkResetQueryPool, d.vkCreateQueryPool,
 			               d.vkGetPhysicalDeviceQueueFamilyProperties);
 			return true;
 		}();
