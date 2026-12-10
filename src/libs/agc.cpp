@@ -1381,6 +1381,24 @@ int KYTY_SYSV_ABI AgcCreateInterpolantMapping(ShaderRegister* regs, const Shader
 		value = (gs_semantic == nullptr ? create_interpolant_default_value(value, ps_word)
 		                                : create_interpolant_mapping_value(
 		                                      value, ps_word, shader_semantic_word(*gs_semantic)));
+		if (gs_semantic == nullptr) { // (12-10d) entrada del PS sin salida del VS: DEFAULT_VAL (sombras-puras, par e4c165dc)
+			static std::atomic<uint32_t> n_def {0};
+			if (n_def.fetch_add(1, std::memory_order_relaxed) < 64) {
+				const auto fnv = [](const volatile void* c) {
+					uint64_t h = 0xcbf29ce484222325ull;
+					const auto* p = static_cast<const volatile uint8_t*>(c);
+					for (uint32_t i = 0; c != nullptr && i < 0x40000; i += 4) {
+						uint32_t w = 0;
+						for (uint32_t k = 0; k < 4; ++k) w |= uint32_t {p[i + k]} << (8u * k), h = (h ^ p[i + k]) * 0x100000001b3ull;
+						if (w == 0xbf810000u) break;
+					}
+					return h;
+				};
+				std::printf("[interp] (12-10d) PS %016llx entrada %u (semantica %u) sin salida en el VS %016llx: SPI_PS_INPUT_CNTL_%u = "
+				            "%08x (DEFAULT_VAL %u)\n", static_cast<unsigned long long>(fnv(ps->code)), ps_index, ps_semantic.semantic,
+				            static_cast<unsigned long long>(fnv(gs->code)), ps_index, value, (value >> 8u) & 3u);
+			}
+		}
 
 		set_interpolant_register(regs, ps_index, value);
 	}

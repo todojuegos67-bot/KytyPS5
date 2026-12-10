@@ -804,15 +804,15 @@ bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fa
 	int     prio = -1, empate = 0;
 	// (12-10c, diagnostico de "no-casa": 554.048 draws, log 20261210-020700; todas las clases de PS con recorte alfa a 0
 	// nativos) primera condicion que falla en cada candidata; muestra del T# y de la candidata cada 65536 no-casa
-	static constexpr const char* kNc[] = {"direccion", "sin registrar/depth/fallo", "sin backing/sparse", "no GuestTexture",
+	static constexpr const char* kNc[] = {"direccion", "sin registrar/depth/fallo", "sin backing", "no GuestTexture",
 	                                      "rebind/general", "volumen", "formato", "ancho/alto", "niveles", "tile"};
-	static std::atomic<uint64_t> nc[10] {}, nc_total {0};
+	static std::atomic<uint64_t> nc[10] {}, nc_total {0}, nc_huecos {0};
 	int nc_ult = -1;
 	const Image* nc_im = nullptr;
 	const auto nc_mot = [&](const Image* im) -> int {
 		if (im->info.data.address != address) return 0;
 		if (!im->registered || im->depth_id || im->CreateFailed()) return 1;
-		if (im->backing.image == nullptr || im->backing.sparse != nullptr) return 2;
+		if (im->backing.image == nullptr) return 2;
 		if (!GuestTexture(*im)) return 3;
 		if (im->binding.needs_rebind || im->binding.force_general) return 4;
 		if (im->info.IsVolume() != vol || (vol && im->info.extent.depth != prof)) return 5;
@@ -828,7 +828,7 @@ bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fa
 			if (m < 9 || im->info.tile_mode != tile) nc_ult = m, nc_im = im;
 		}
 		if (im == nullptr || im->info.data.address != address || !im->registered || im->depth_id || im->CreateFailed() ||
-		    im->backing.image == nullptr || im->backing.sparse != nullptr || !GuestTexture(*im) || im->binding.needs_rebind ||
+		    im->backing.image == nullptr || !GuestTexture(*im) || im->binding.needs_rebind ||
 		    im->binding.force_general || im->info.IsVolume() != vol || (vol && im->info.extent.depth != prof) ||
 		    im->info.guest_format != format ||
 		    im->info.extent.width != width || im->info.extent.height != height || im->info.resources.levels <= last ||
@@ -838,11 +838,24 @@ bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fa
 		if (p > prio) prio = p, elegida = id, empate = 0;
 		else if (p == prio) ++empate;
 	}
+	// (12-10d, log 20261210-025755: los 593.880 no-casa eran TODOS "sin backing/sparse" con todo lo demas igual: texturas
+	// nativas dispersas, KYTY_TEX_NATIVA) Dispersa: la misma VkImage que muestrea el draw del juego, solo si los niveles de
+	// la vista y la cola tienen memoria ligada (SparseHuecos sin faltas); con huecos, como antes (el emulador los rellena
+	// al ligarla, TEX-HUECOS-FIX; aqui no).
+	if (prio >= 0) {
+		const auto* ie = m_slot_images.try_get(elegida);
+		SparseHuecosInfo h {};
+		if (ie != nullptr && ie->IsSparse() && SparseHuecos(ie->backing, base, last + 1u, 0, 1, &h)) {
+			nc_huecos.fetch_add(1, std::memory_order_relaxed);
+			return no(::SombrasTex::FNoCasa);
+		}
+	}
 	if (prio < 0) {
 		if (nc_ult >= 0) nc[nc_ult].fetch_add(1, std::memory_order_relaxed);
 		if ((nc_total.fetch_add(1, std::memory_order_relaxed) & 0xffffu) == 0) {
 			std::printf("[sombras-tex] (12-10c) no-casa %llu, ultima condicion que falla:", static_cast<unsigned long long>(nc_total.load()));
 			for (int i = 0; i < 10; ++i) std::printf(" %s %llu", kNc[i], static_cast<unsigned long long>(nc[i].load()));
+			std::printf(" | (12-10d) dispersas con huecos %llu", static_cast<unsigned long long>(nc_huecos.load()));
 			std::printf(" | T# %ux%u fmt %u tile %u niveles %u..%u (max %u) addr %010llx", width, height, static_cast<uint32_t>(format),
 			            static_cast<uint32_t>(tile), base, last, max_mip, static_cast<unsigned long long>(address));
 			if (nc_im != nullptr)
