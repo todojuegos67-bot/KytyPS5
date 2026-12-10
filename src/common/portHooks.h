@@ -31,6 +31,9 @@ struct Hooks {
 // there were. Two relaxed stores per PSSR call; the port's metrics panel (F8) reads them once a second.
 inline std::atomic<uint32_t> g_pssr_size {0};
 inline std::atomic<uint64_t> g_pssr_count {0};
+// The upscaler's real output size (width << 16 | height): the graphics mode's target image when it is below the game's
+// output (renderPssr TargetImage), else the game's output. One relaxed store per upscale; F8 "Resol." middle size.
+inline std::atomic<uint32_t> g_upscaled_size {0};
 
 inline const Hooks* g_hooks = nullptr;
 

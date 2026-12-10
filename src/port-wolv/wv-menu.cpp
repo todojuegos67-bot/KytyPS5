@@ -1808,7 +1808,12 @@ void Sample(SamplerState& st, const Settings& s, const PcInfo& pc
 			if (q != nullptr) mode = q;
 		}
 		rows.push_back({"Escala", mode.empty() ? std::string(name != nullptr ? name : rk.c_str()) : std::string(name != nullptr ? name : rk.c_str()) + dot + mode, col});
-		if (pro && live && in_h > 0 && out_h > 0)
+		const uint32_t up    = PortHooks::g_upscaled_size.load(std::memory_order_relaxed);
+		const int      up_w = static_cast<int>(up >> 16u), up_h = static_cast<int>(up & 0xffffu);
+		if (pro && live && in_h > 0 && out_h > 0 && up_h > 0)
+			// dibuja -> reescalador -> pantalla (the graphics mode's target can sit between the two).
+			rows.push_back({"Resol.", Fmt("%dx%d %s %dx%d %s %dx%d", in_w, in_h, arrow, up_w, up_h, arrow, out_w, out_h), col});
+		else if (pro && live && in_h > 0 && out_h > 0)
 			rows.push_back({"Resol.", Fmt("%dx%d %s %dx%d (x%.3g)", in_w, in_h, arrow, out_w, out_h, out_h / static_cast<double>(in_h)), col});
 		else if (out_h > 0)
 			rows.push_back({"Resol.", Fmt("%s %dx%d", arrow, out_w, out_h), col});

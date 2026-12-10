@@ -160,22 +160,37 @@ uint8_t BoolValue(const std::string& v);
 // ScreenSpaceReflection (0x3d18650) only skips SSR when RT reflections run (+0x421 and TLAS ready), else it does SSR;
 // AO falls to the SSAO/XeGTAO jobs; shadows stay on shadow maps (RtShadow skips while +0x3ef != 0, the constructor
 // default). +0x0e5 is reset to 0 by the game on every PlayerSettings apply (FUN_02407440, 0x2407925): kept by the loop.
+// Ghidra, all readers (objdump of the eboot text, rip-relative refs; 10/12/2026 after the black-screen report):
+//  +0x0e5 (0x0beab50d): 21 refs. Written only by PlayerSettings apply (0x2407925, = 0). Read only as the first two terms
+//    of the "scene needs RT" test (0x251ba0b, 0x2541207, 0x3a41271/591/831, 0x3b2817c, 0x3cdda9f, 0x3ce5452,
+//    0x3d1b1bb/5ef, 0x3d2a622, 0x3ee37fe/3f99, 0x3effb8f, 0x3f0655f, 0x3fb094a, 0x4113f5f, 0x46b2831), plus 0x3cc4131/
+//    0x3cc416d (sky/probe pick 0x30/0x38 vs 0x2a40/0x2a48: same branch as with the four enables at 0). Render copy
+//    0x0bea2a25: 22 refs, the same test. +0x3f3 (0x0beab81b): 20 refs, always beside +0x0e5 in that test.
+//    -> both only force the test false, which the four enables at 0 already do: redundant, and +0x0e5 is fought by
+//    the game on every settings apply. NOT written any more (logged only).
+//  +0x3d0 (0xbeab7f8), +0x421 (0xbeab849), +0x44e (0xbeab876, 28 refs), +0x464 (0xbeab88c, 26 refs): the OR terms of
+//    that test -> at 0 the test is false everywhere: no BVH/TLAS, RT jobs return, SSR/SSAO/shadow maps. Kept.
+//  +0x501 (0xbeab929): NOT part of the test. Only reader 0x3cfec59 compares it with a cached copy [obj+0x599] and on a
+//    change re-marks a 1M-entry table (a full rebuild of some instance cache); writers 0x3efa3eb/0x3f4509d/0x3fb0493.
+//    Meaning not proven -> NOT written any more (logged only).
+//  +0x3ef (render copy 0xbea2d2f, one reader 0x3d23bcb RtShadow): constructor default already 1 -> not written.
 struct RtField {
 	uint16_t    off;
 	uint8_t     value;  // value when RT is off
 	bool        backup; // also in the saved copy 0x0bec3ac8
 	const char* name;
+	bool        write = true; // false: only logged (Ghidra: redundant or not proven safe)
 };
 constexpr uint64_t kViewSettings = 0x0beab428, kViewSettingsSaved = 0x0bec3ac8;
 constexpr RtField  kRtFields[] = {
-    {0x0e5, 1, false, "SinRayTracing (vista +0x0e5)"},
-    {0x3f3, 1, false, "SinRayTracing2 (vista +0x3f3)"},
+    {0x0e5, 1, false, "SinRayTracing (vista +0x0e5, solo lectura)", false},
+    {0x3f3, 1, false, "SinRayTracing2 (vista +0x3f3, solo lectura)", false},
     {0x3d0, 0, true, "RTAO (+0x3d0; GenerateRTAO 0x3cdda70)"},
     {0x421, 0, true, "ReflejosRT (+0x421; SSR 0x3d18650 en su lugar)"},
     {0x44e, 0, true, "EfectoRT +0x44e"},
     {0x464, 0, true, "EfectoRT +0x464"},
-    {0x501, 0, true, "EfectoRT +0x501"},
-    {0x3ef, 1, false, "SombrasRT apagadas (+0x3ef; RtShadow 0x3d23a20 salta)"},
+    {0x501, 0, true, "+0x501 (no es RT probado, solo lectura)", false},
+    {0x3ef, 1, false, "SombrasRT apagadas (+0x3ef, solo lectura)", false},
 };
 constexpr size_t kRtCount = sizeof(kRtFields) / sizeof(kRtFields[0]);
 int      g_rt_off = -1; // -1 not asked, 1 off, 0 back to the game's values
@@ -208,9 +223,9 @@ void ImposeRt(double t, bool enforce, bool snapshot) {
 	std::string changed, all;
 	for (size_t i = 0; i < kRtCount; i++) {
 		const auto&   f    = kRtFields[i];
-		const uint8_t want = g_rt_off == 1 ? f.value : g_rt_orig[i][0];
 		uint8_t       now  = 0;
 		if (!Get(g + f.off, &now)) continue;
+		const uint8_t want = !f.write ? now : g_rt_off == 1 ? f.value : g_rt_orig[i][0];
 		char item[128];
 		std::snprintf(item, sizeof(item), "%s%s=%u", all.empty() ? "" : "; ", f.name, want);
 		all += item;
@@ -219,11 +234,20 @@ void ImposeRt(double t, bool enforce, bool snapshot) {
 			std::snprintf(item, sizeof(item), "%s%s=%u (era %u)", changed.empty() ? "" : "; ", f.name, want, now);
 			changed += item;
 		}
-		if (f.backup && enforce) {
+		if (f.backup && f.write && enforce) {
 			const uint8_t wb  = g_rt_off == 1 ? f.value : g_rt_orig[i][1];
 			uint8_t       nb  = 0;
 			if (Get(b + f.off, &nb) && nb != wb) Write(b + f.off, &wb, 1);
 		}
+	}
+	if (snapshot) {
+		// The game's own test (0x3effb82...): !(+0x3f3) && !(+0x0e5) && (+0x421 | +0x464 | +0x44e | +0x3d0).
+		uint8_t v[6] {};
+		const uint16_t o[6] = {0x3f3, 0x0e5, 0x421, 0x464, 0x44e, 0x3d0};
+		for (int k = 0; k < 6; k++) Get(g + o[k], &v[k]);
+		const bool needs = !v[0] && !v[1] && (v[2] | v[3] | v[4] | v[5]);
+		std::fprintf(stderr, "[rt] prueba del juego \"la escena necesita RT\" = %s (+0x3f3=%u +0x0e5=%u +0x421=%u +0x464=%u +0x44e=%u +0x3d0=%u)\n",
+		             needs ? "si" : "no", v[0], v[1], v[2], v[3], v[4], v[5]);
 	}
 	if (snapshot)
 		std::fprintf(stderr, "[rt] %s: %s (t=%.0f)\n", g_rt_off == 1 ? "apagado (entero, KYTY_WOLV_RT_OFF_ALL=1)" : "encendido (valores del juego)", all.c_str(), t);

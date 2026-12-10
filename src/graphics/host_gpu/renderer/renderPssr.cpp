@@ -1,6 +1,7 @@
 #include "common/proConfig.h"
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/portHooks.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
 #include "graphics/guest_gpu/pssr.h"
@@ -23,7 +24,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <optional>
 #include <string>
 
@@ -149,11 +153,133 @@ Upscaler::OwnImage* TargetImage(RenderContext& m_context, vk::CommandBuffer comm
 	return &g_target.upscaled;
 }
 
+// Whether `format` takes a linear blit into it (BLIT_DST) and is not an integer format (a float source into an integer
+// image is not a valid blit: undefined contents, black at best).
+bool BlitDstOk(GraphicContext& graphics, vk::Format format) {
+	const auto props = graphics.physical_device.getFormatProperties(format);
+	const bool dst   = (props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eBlitDst) != vk::FormatFeatureFlags {};
+	const auto name  = vk::to_string(format);
+	const bool integer = name.find("int") != std::string::npos; // Uint / Sint (Unorm/Snorm/Sfloat/Ufloat have no "int")
+	return dst && !integer;
+}
+
+// Diagnosis of a black screen ([res3d] muestra): every ~3 s, one texel from the centre of the game's 3D input, the
+// upscaler's own image and the game's output is copied into a host-visible buffer and logged (read on the next sample,
+// long finished by then). input bright + upscaled black: the upscaler; upscaled bright + output black: the resolve;
+// input black: the game's 3D itself (e.g. its no-ray-tracing path), not the port's scaling.
+struct Probe {
+	VkBuffer      buffer = VK_NULL_HANDLE;
+	VmaAllocation memory = VK_NULL_HANDLE;
+	void*         mapped = nullptr;
+	vk::Format    formats[3] {};
+	bool          pending = false;
+	double        last    = -100.0;
+	uint32_t      count   = 0;
+};
+Probe g_probe;
+
+std::string TexelText(vk::Format format, const uint8_t* p) {
+	char b[96];
+	if (format == vk::Format::eR16G16B16A16Sfloat) {
+		uint16_t h[4];
+		std::memcpy(h, p, 8);
+		const auto half = [](uint16_t v) {
+			const int e = (v >> 10) & 31, m = v & 1023;
+			const float f = e == 0 ? m / 16777216.0f : e == 31 ? (m ? NAN : INFINITY) : std::ldexp(1.0f + m / 1024.0f, e - 15);
+			return (v & 0x8000) ? -f : f;
+		};
+		std::snprintf(b, sizeof(b), "rgba16f %.4g %.4g %.4g", half(h[0]), half(h[1]), half(h[2]));
+	} else if (format == vk::Format::eB10G11R11UfloatPack32) {
+		uint32_t v;
+		std::memcpy(&v, p, 4);
+		const auto uf = [](uint32_t x, int mb) {
+			const uint32_t e = x >> mb, m = x & ((1u << mb) - 1);
+			return e == 0 ? std::ldexp(static_cast<float>(m), -14 - mb) : e == 31 ? (m ? NAN : INFINITY)
+			                                                                  : std::ldexp(1.0f + m / static_cast<float>(1u << mb), static_cast<int>(e) - 15);
+		};
+		std::snprintf(b, sizeof(b), "r11g11b10 %.4g %.4g %.4g", uf(v & 0x7ff, 6), uf((v >> 11) & 0x7ff, 6), uf(v >> 22, 5));
+	} else {
+		uint32_t v[2];
+		std::memcpy(v, p, 8);
+		std::snprintf(b, sizeof(b), "%s raw %08x%08x", vk::to_string(format).c_str(), v[1], v[0]);
+	}
+	return b;
+}
+
+// `images`: {input, upscaled (may be null), output}, each with its layout and extent at this point of the command.
+void ProbeTexels(GraphicContext& graphics, vk::CommandBuffer command, const std::array<vk::Image, 3>& images,
+                 const std::array<vk::ImageLayout, 3>& layouts, const std::array<vk::Extent2D, 3>& extents,
+                 const std::array<vk::Format, 3>& formats) {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_RES3D_PROBE");
+		return v == nullptr || std::atoi(v) != 0;
+	}();
+	if (!on) return;
+	const double now = static_cast<double>(std::clock()) / CLOCKS_PER_SEC; // CPU time: only spacing
+	if (now - g_probe.last < 3.0) return;
+	g_probe.last = now;
+	if (g_probe.buffer == VK_NULL_HANDLE) {
+		VkBufferCreateInfo create {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		create.size  = 64;
+		create.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		VmaAllocationCreateInfo alloc {};
+		alloc.usage = VMA_MEMORY_USAGE_AUTO;
+		alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		VmaAllocationInfo info {};
+		if (vmaCreateBuffer(graphics.allocator, &create, &alloc, &g_probe.buffer, &g_probe.memory, &info) != VK_SUCCESS) {
+			g_probe.buffer = VK_NULL_HANDLE;
+			return;
+		}
+		g_probe.mapped = info.pMappedData;
+	}
+	const char* names[3] = {"entrada 3D", "reescalador", "salida del juego"};
+	if (g_probe.pending && g_probe.mapped != nullptr) {
+		vmaInvalidateAllocation(graphics.allocator, g_probe.memory, 0, 64);
+		std::string line;
+		for (int i = 0; i < 3; i++) {
+			if (g_probe.formats[i] == vk::Format::eUndefined) continue;
+			line += std::string(line.empty() ? "" : " | ") + names[i] + ": " +
+			        TexelText(g_probe.formats[i], static_cast<const uint8_t*>(g_probe.mapped) + 16 * i);
+		}
+		if (g_probe.count++ < 40 || (g_probe.count % 20) == 0)
+			std::fprintf(stderr, "[res3d] muestra centro (%u): %s\n", g_probe.count, line.c_str());
+	}
+	for (int i = 0; i < 3; i++) {
+		g_probe.formats[i] = vk::Format::eUndefined;
+		if (!images[i] || extents[i].width == 0) continue;
+		if (layouts[i] != vk::ImageLayout::eGeneral && layouts[i] != vk::ImageLayout::eTransferSrcOptimal) continue;
+		vk::BufferImageCopy copy {};
+		copy.bufferOffset     = 16 * i;
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		copy.imageOffset      = vk::Offset3D {static_cast<int32_t>(extents[i].width / 2), static_cast<int32_t>(extents[i].height / 2), 0};
+		copy.imageExtent      = vk::Extent3D {1, 1, 1};
+		command.copyImageToBuffer(images[i], layouts[i], vk::Buffer(g_probe.buffer), 1, &copy);
+		g_probe.formats[i] = formats[i];
+	}
+	Upscaler::FullBarrier(command);
+	g_probe.pending = true;
+}
+
 // After the upscaler: its own image (to the target first, if reduced) into the game's output, linearly.
-void ResolveTargetImage(vk::CommandBuffer command, vk::Image output, const VkImageSubresourceRange& range,
-                        vk::Extent2D extent) {
+// Returns false (nothing written) when the output's format does not take a linear blit.
+bool ResolveTargetImage(GraphicContext& graphics, vk::CommandBuffer command, vk::Image output, vk::Format output_format,
+                        const VkImageSubresourceRange& range, vk::Extent2D extent) {
+	static vk::Format checked = vk::Format::eUndefined;
+	static bool       ok      = true;
 	Upscaler::OwnImage* from = &g_target.upscaled;
-	if (g_target.reduced.image != nullptr && g_target.reduced.extent == TargetSize() && g_target.upscaled.extent != TargetSize()) {
+	const bool reduce = g_target.reduced.image != nullptr && g_target.reduced.extent == TargetSize() &&
+	                    g_target.upscaled.extent != TargetSize();
+	if (output_format != checked) {
+		checked = output_format;
+		ok      = BlitDstOk(graphics, output_format);
+		const auto& src = reduce ? g_target.reduced.extent : g_target.upscaled.extent;
+		std::fprintf(stderr, "[res3d] resolve: src %ux%u (%s) -> dst %ux%u (%s, capa %u, nivel %u) %s\n", src.width, src.height,
+		             vk::to_string(g_target.upscaled.format).c_str(), extent.width, extent.height,
+		             vk::to_string(output_format).c_str(), range.baseArrayLayer, range.baseMipLevel,
+		             ok ? "ok (blit lineal)" : "fallo (formato sin BLIT_DST o entero): el reescalador sale a la salida del juego");
+	}
+	if (!ok) return false;
+	if (reduce) {
 		Upscaler::TransitionOwnImage(command, g_target.reduced, vk::ImageLayout::eTransferDstOptimal);
 		BlitOwn(command, g_target.upscaled, g_target.reduced.image, vk::ImageLayout::eTransferDstOptimal,
 		        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, g_target.reduced.extent);
@@ -161,6 +287,18 @@ void ResolveTargetImage(vk::CommandBuffer command, vk::Image output, const VkIma
 	}
 	BlitOwn(command, *from, output, vk::ImageLayout::eGeneral, range, extent);
 	Upscaler::TransitionOwnImage(command, g_target.upscaled, vk::ImageLayout::eGeneral);
+	return true;
+}
+
+// Whether the target path can be used for this output (format checked once; false: the upscaler writes the output).
+bool TargetResolvable(GraphicContext& graphics, vk::Format output_format) {
+	static vk::Format f  = vk::Format::eUndefined;
+	static bool       ok = true;
+	if (output_format != f) {
+		f  = output_format;
+		ok = BlitDstOk(graphics, output_format);
+	}
+	return ok;
 }
 
 } // namespace
@@ -451,8 +589,16 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		NoteUnhookedCommands(command);
 		// The graphics mode's target below the game's output: the upscaler writes an image of the target size.
 		const Dlss::Resource game_output = shared_inputs.output;
-		Upscaler::OwnImage*  own         = TargetImage(m_context, command, {request.width, request.height},
-		                                               {game_output.width, game_output.height});
+		// The blit and the probe act on the backing image: its format, not the view's.
+		const vk::Format out_backing = cache.GetImage(output.image_id).backing.format;
+		const vk::Format in_backing  = cache.GetImage(input.image_id).backing.format;
+		Upscaler::OwnImage*  own         = TargetResolvable(m_context.GetGraphics(), out_backing)
+		                                       ? TargetImage(m_context, command, {request.width, request.height},
+		                                                     {game_output.width, game_output.height})
+		                                       : nullptr;
+		PortHooks::g_upscaled_size.store(own != nullptr ? (own->extent.width << 16u) | own->extent.height
+		                                                : (std::min(game_output.width, 0xffffu) << 16u) | std::min(game_output.height, 0xffffu),
+		                                 std::memory_order_relaxed);
 		Dlss::Inputs         inputs      = shared_inputs;
 		if (own != nullptr) {
 			inputs.output = {.view       = static_cast<VkImageView>(own->view),
@@ -476,10 +622,18 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 				NoteUnhookedCommands(command);
 			}
 			if (own != nullptr) {
-				ResolveTargetImage(command, vk::Image(game_output.image), game_output.range,
+				ResolveTargetImage(m_context.GetGraphics(), command, vk::Image(game_output.image),
+				                   out_backing, game_output.range,
 				                   {game_output.width, game_output.height});
 				NoteUnhookedCommands(command);
 			}
+			ProbeTexels(m_context.GetGraphics(), command,
+			            {vk::Image(shared_inputs.color.image), own != nullptr ? own->image : vk::Image {}, vk::Image(game_output.image)},
+			            {vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral},
+			            {vk::Extent2D {request.width, request.height}, own != nullptr ? own->extent : vk::Extent2D {},
+			             vk::Extent2D {game_output.width, game_output.height}},
+			            {in_backing, own != nullptr ? own->format : vk::Format::eUndefined, out_backing});
+			NoteUnhookedCommands(command);
 			prepare_framegen();
 			ResetBindings();
 			return;
@@ -589,8 +743,13 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 			destination.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite,
 			                    std::nullopt, command);
 			Fsr3::Image          target_image = *upscaled;
-			Upscaler::OwnImage*  own          = TargetImage(m_context, command, {request.width, request.height},
-			                                                {upscaled->width, upscaled->height});
+			Upscaler::OwnImage*  own          = TargetResolvable(m_context.GetGraphics(), cache.GetImage(output.image_id).backing.format)
+			                                        ? TargetImage(m_context, command, {request.width, request.height},
+			                                                      {upscaled->width, upscaled->height})
+			                                        : nullptr;
+			PortHooks::g_upscaled_size.store(own != nullptr ? (own->extent.width << 16u) | own->extent.height
+			                                                : (std::min(upscaled->width, 0xffffu) << 16u) | std::min(upscaled->height, 0xffffu),
+			                                 std::memory_order_relaxed);
 			if (own != nullptr) {
 				target_image = {.image   = static_cast<VkImage>(own->image),
 				                .format  = static_cast<VkFormat>(own->format),
@@ -603,7 +762,8 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 			                           target_image};
 			if (UpscaleFsr(command, request, inputs)) {
 				if (own != nullptr) {
-					ResolveTargetImage(command, vk::Image(upscaled->image), {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+					ResolveTargetImage(m_context.GetGraphics(), command, vk::Image(upscaled->image),
+					                   cache.GetImage(output.image_id).backing.format, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
 					                   {upscaled->width, upscaled->height});
 					NoteUnhookedCommands(command);
 				}
