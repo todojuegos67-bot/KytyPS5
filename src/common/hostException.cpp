@@ -158,6 +158,115 @@ static void ReportStackOverflow(const CONTEXT* context) noexcept {
 	          nullptr);
 }
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+// KYTY_FAULT_PCS=1 (off by default): which guest instructions cause the write faults.
+// Lock-free open-addressing table keyed by the faulting PC; [fault-pcs] top 20 every 5 s.
+namespace FaultPcs {
+constexpr uint32_t kSlots      = 4096;
+constexpr uint64_t kGuestBase  = 0x900000000ull;
+struct Slot {
+	std::atomic<uint64_t> pc {0};
+	std::atomic<uint64_t> count {0};
+	std::atomic<uint64_t> lo {~0ull};
+	std::atomic<uint64_t> hi {0};
+};
+static Slot                  g_slots[kSlots];
+static std::atomic<int>      g_enabled {-1};
+static std::atomic<uint64_t> g_next_report {0};
+static std::atomic<uint64_t> g_total {0};
+static std::atomic_flag      g_reporting = ATOMIC_FLAG_INIT;
+
+// Names found with Ghidra (guest offsets, base 0). Filled as functions are identified.
+struct Known { uint64_t begin, end; const char* name; };
+static const Known g_known[] = {
+#include "common/faultPcsNames.inc"
+    {0, 0, nullptr}};
+
+static const char* NameOf(uint64_t off) {
+	for (const auto& k: g_known) {
+		if (k.name != nullptr && off >= k.begin && off < k.end) return k.name;
+	}
+	return "?";
+}
+
+static bool Enabled() {
+	int e = g_enabled.load(std::memory_order_relaxed);
+	if (e < 0) {
+		char buf[8] {};
+		e = (GetEnvironmentVariableA("KYTY_FAULT_PCS", buf, sizeof(buf)) > 0 && buf[0] == '1') ? 1 : 0;
+		g_enabled.store(e, std::memory_order_relaxed);
+		g_next_report.store(GetTickCount64() + 5000);
+	}
+	return e == 1;
+}
+
+static void AtomicMin(std::atomic<uint64_t>& a, uint64_t v) {
+	uint64_t c = a.load(std::memory_order_relaxed);
+	while (v < c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
+}
+static void AtomicMax(std::atomic<uint64_t>& a, uint64_t v) {
+	uint64_t c = a.load(std::memory_order_relaxed);
+	while (v > c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
+}
+
+static void Report(uint64_t now) {
+	if (g_reporting.test_and_set(std::memory_order_acquire)) return;
+	struct Row { uint64_t pc, count, lo, hi; };
+	Row top[20] {};
+	uint32_t n = 0;
+	uint32_t used = 0;
+	for (auto& s: g_slots) {
+		const uint64_t pc = s.pc.load(std::memory_order_relaxed);
+		if (pc == 0) continue;
+		used++;
+		const uint64_t c = s.count.exchange(0, std::memory_order_relaxed);
+		const uint64_t lo = s.lo.exchange(~0ull, std::memory_order_relaxed);
+		const uint64_t hi = s.hi.exchange(0, std::memory_order_relaxed);
+		if (c == 0) continue;
+		uint32_t i = (n < 20 ? n++ : 20);
+		if (i == 20) {
+			if (c <= top[19].count) continue;
+			i = 19;
+		}
+		while (i > 0 && top[i - 1].count < c) { top[i] = top[i - 1]; i--; }
+		top[i] = {pc, c, lo, hi};
+	}
+	const double total = static_cast<double>(g_total.exchange(0)) / 5.0;
+	std::fprintf(stderr, "[fault-pcs] write faults %.0f/s, distinct PCs %u (top %u):\n", total, used, n);
+	for (uint32_t i = 0; i < n; i++) {
+		const auto& r   = top[i];
+		const bool guest = r.pc >= kGuestBase && r.pc < kGuestBase + 0x100000000ull;
+		const uint64_t off = guest ? r.pc - kGuestBase : r.pc;
+		std::fprintf(stderr, "[fault-pcs] %2u %s%09llx %8.0f/s  mem %012llx-%012llx (%.1f MB)  %s\n", i + 1,
+		             guest ? "game+" : "host ", static_cast<unsigned long long>(off),
+		             static_cast<double>(r.count) / 5.0, static_cast<unsigned long long>(r.lo),
+		             static_cast<unsigned long long>(r.hi),
+		             static_cast<double>(r.hi - r.lo) / (1024.0 * 1024.0), guest ? NameOf(off) : "-");
+	}
+	g_next_report.store(now + 5000, std::memory_order_relaxed);
+	g_reporting.clear(std::memory_order_release);
+}
+
+static void Record(uint64_t pc, uint64_t vaddr) {
+	if (!Enabled()) return;
+	g_total.fetch_add(1, std::memory_order_relaxed);
+	uint32_t h = static_cast<uint32_t>((pc * 0x9E3779B97F4A7C15ull) >> 52) & (kSlots - 1);
+	for (uint32_t probe = 0; probe < 32; probe++, h = (h + 1) & (kSlots - 1)) {
+		auto& s = g_slots[h];
+		uint64_t cur = s.pc.load(std::memory_order_relaxed);
+		if (cur == 0 && s.pc.compare_exchange_strong(cur, pc, std::memory_order_relaxed)) cur = pc;
+		if (cur != pc) continue;
+		s.count.fetch_add(1, std::memory_order_relaxed);
+		AtomicMin(s.lo, vaddr);
+		AtomicMax(s.hi, vaddr);
+		break;
+	}
+	const uint64_t now = GetTickCount64();
+	if (now >= g_next_report.load(std::memory_order_relaxed)) Report(now);
+}
+} // namespace FaultPcs
+#endif
+
 static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	auto* exception_record = exception->ExceptionRecord;
 
@@ -221,6 +330,9 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 
 	const auto handler = g_handler.load(std::memory_order_acquire);
 	if (handler != nullptr && handler(info)) {
+		if (info.access_violation_type == AccessViolationType::Write) {
+			FaultPcs::Record(info.exception_address, info.access_violation_vaddr);
+		}
 		return EXCEPTION_CONTINUE_EXECUTION;
 	}
 	return EXCEPTION_CONTINUE_SEARCH;
