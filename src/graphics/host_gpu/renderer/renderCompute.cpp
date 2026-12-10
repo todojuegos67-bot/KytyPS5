@@ -635,6 +635,97 @@ static bool ResolveComputePatternFill(const ShaderComputeInputInfo& input, uint3
 	return true;
 }
 
+// (clear-rapido) KYTY_CLEAR_RAPIDO: 1 (default) on, 0 off, 2 verify (the fast decision is only compared with the
+// normal path's, which still clears).
+namespace ClearRapido {
+inline int Mode() {
+	static const int mode = [] {
+		const char* v = std::getenv("KYTY_CLEAR_RAPIDO");
+		const int   m = v == nullptr ? 1 : std::atoi(v);
+		std::printf("[clear-rapido] modo=%d (KYTY_CLEAR_RAPIDO): %s\n", m,
+		            m == 0 ? "off: cada limpieza por patron prepara su programa (como antes)"
+		            : m == 2 ? "verificacion: decide desde los registros y lo compara con la ruta normal"
+		                     : "las limpiezas por patron ya vistas se hacen desde los registros, sin preparar el programa");
+		std::fflush(stdout);
+		return m;
+	}();
+	return mode;
+}
+inline std::atomic<uint64_t> g_hits {0}, g_miss {0}, g_learn {0}, g_ok {0}, g_diff {0};
+struct Decision {
+	bool     valid = false;
+	uint64_t address = 0, size = 0;
+	uint32_t clear = 0;
+};
+inline thread_local Decision t_pending;
+inline void Report() {
+	static std::atomic<int64_t> last {0};
+	const int64_t now  = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	int64_t       prev = last.load(std::memory_order_relaxed);
+	if (prev == 0) { last.store(now, std::memory_order_relaxed); return; }
+	if (now - prev < 5000 || !last.compare_exchange_strong(prev, now)) return;
+	const double secs = static_cast<double>(now - prev) / 1000.0;
+	std::printf("[clear-rapido] %.1f s: limpiezas desde registros %.0f/s (sin programa) | a la ruta normal %.0f/s | aprendidas %llu | "
+	            "verificacion: iguales %llu DISTINTAS %llu\n",
+	            secs, static_cast<double>(g_hits.exchange(0)) / secs, static_cast<double>(g_miss.exchange(0)) / secs,
+	            static_cast<unsigned long long>(g_learn.load()), static_cast<unsigned long long>(g_ok.load()),
+	            static_cast<unsigned long long>(g_diff.load()));
+	std::fflush(stdout);
+}
+inline uint64_t RegsKey(const HW::ComputeShaderInfo& cs) {
+	const auto& r = cs.cs_regs;
+	return uint64_t {r.num_thread_x} | uint64_t {r.num_thread_y} << 12u | uint64_t {r.num_thread_z} << 24u |
+	       uint64_t {r.wave_size} << 36u | uint64_t {r.user_sgpr} << 44u | uint64_t {r.tidig_comp_cnt} << 50u |
+	       uint64_t {r.tgid_x_en} << 53u | uint64_t {r.tgid_y_en} << 54u | uint64_t {r.tgid_z_en} << 55u |
+	       uint64_t {r.tg_size_en} << 56u | uint64_t {r.scratch_en} << 57u;
+}
+} // namespace ClearRapido
+
+// The pattern fill's checks on the user data alone (ResolveComputePatternFill's, its program's part learned).
+static bool PatternFillFromUserData(std::span<const uint32_t> user_data, uint32_t packed_stride, bool formatted,
+                                    uint32_t group_x, uint32_t group_y, uint32_t group_z, uint32_t mode,
+                                    ShaderBufferResource& descriptor, uint32_t& clear, uint64_t& size) {
+	if (mode != 0x41u || user_data.size() != 10 || group_x == 0 || group_y != 1 || group_z != 1) return false;
+	for (uint32_t i = 0; i < 4; ++i) descriptor.fields[i] = user_data[i];
+	if ((formatted && descriptor.Format() != Prospero::BufferFormat::k32UInt) ||
+	    (descriptor.Stride() != 4 && descriptor.Stride() != 0) || descriptor.SwizzleEnabled() ||
+	    descriptor.IndexStride() != 0 || descriptor.AddTid() || packed_stride != descriptor.PackedStride() ||
+	    descriptor.Base48() == 0)
+		return false;
+	clear                 = user_data[4];
+	const uint32_t period = user_data[9];
+	const uint32_t slots  = period == 0u ? 4u : std::min(period, 4u);
+	for (uint32_t slot = 1; slot < slots; slot++)
+		if (user_data[4 + slot] != clear) return false;
+	const uint64_t count = user_data[8];
+	size                 = BufferDescriptorSize(descriptor);
+	return count != 0 && size != 0 && size <= UINT32_MAX && count * sizeof(uint32_t) == size && group_x == (count + 63u) / 64u;
+}
+
+bool RenderExecutor::TryPatternClearFromRegs(CommandBuffer& buffer, uint32_t group_x, uint32_t group_y, uint32_t group_z,
+                                             uint32_t mode) {
+	const auto& cs = buffer.GetShaders().GetCs();
+	const auto& r  = cs.cs_regs;
+	ShaderBufferResource descriptor;
+	uint32_t             clear = 0;
+	uint64_t             size  = 0;
+	if (!PatternFillFromUserData(std::span<const uint32_t> {cs.cs_user_sgpr.value, r.user_sgpr}, m_pattern_clear.packed_stride,
+	                             m_pattern_clear.formatted, group_x, group_y, group_z, mode, descriptor, clear, size))
+		return ClearRapido::g_miss.fetch_add(1, std::memory_order_relaxed), false;
+	// (The normal path tries a metadata clear first: a metadata surface goes the normal way.)
+	if (buffer.GetContext().GetTextureCache().IsMeta(descriptor.Base48()))
+		return ClearRapido::g_miss.fetch_add(1, std::memory_order_relaxed), false;
+	if (ClearRapido::Mode() == 2) {
+		ClearRapido::t_pending = {.valid = true, .address = descriptor.Base48(), .size = size, .clear = clear};
+		return false;
+	}
+	// Only where the image clear itself takes it (no side effects otherwise): the rest goes the normal way, as before.
+	if (!buffer.GetContext().GetTextureCache().ClearImageFromBuffer(buffer, descriptor.Base48(), size, clear))
+		return ClearRapido::g_miss.fetch_add(1, std::memory_order_relaxed), false;
+	ClearRapido::g_hits.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
 bool RenderExecutor::TryConsumeComputeImageClear(const ShaderComputeInputInfo& input,
                                                 CommandBuffer& command, uint32_t group_x,
                                                 uint32_t group_y, uint32_t group_z, uint32_t mode,
@@ -1392,6 +1483,18 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 	}
 	if (spec) return Spec::Refuse("linear copy");
+	// (clear-rapido) A pattern-fill image clear already seen: cleared from its registers, without its program.
+	if (indirect_args == 0 && Role() == 0 && cs_regs.cs_regs.data_addr == m_pattern_clear.shader &&
+	    ShaderMapGeneration() == m_pattern_clear.generation && ClearRapido::RegsKey(cs_regs) == m_pattern_clear.regs &&
+	    ClearRapido::Mode() != 0 && !FrameCapture::Active() && ((++m_pattern_clear_uses & 63u) != 0 || ClearRapido::Mode() == 2)) {
+		ClearRapido::Report();
+		ClearRapido::t_pending.valid = false;
+		if (TryPatternClearFromRegs(buffer, thread_group_x, thread_group_y, thread_group_z, mode)) {
+			TableDispatchSeen(sh_ctx.GetCs(), "dispatch: image clear", thread_dimensions);
+			ResetBindings();
+			return;
+		}
+	}
 
 	NativePreparationScratch<ShaderComputeInputInfo> input_storage;
 	auto& input_info = input_storage.Get();
@@ -1523,10 +1626,37 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			m_meta_clears[MetaClearKey(sh_ctx.GetCs())] = dcc_cleared;
 		}
 		if (FrameCapture::Active()) FrameCapture::g_call.consumed = "image_clear";
+		// (clear-rapido) Learn a pattern fill's shader (its program's part of the checks), or verify the fast decision.
+		if (Role() == 0 && ClearRapido::Mode() != 0) {
+			ShaderBufferResource pattern;
+			uint32_t             pattern_clear = 0;
+			uint64_t             pattern_size  = 0;
+			const bool           is_pattern    = ResolveComputePatternFill(input_info, thread_group_x, thread_group_y,
+			                                                               thread_group_z, mode, pattern, pattern_clear, pattern_size);
+			auto& pending = ClearRapido::t_pending;
+			if (pending.valid) {
+				const bool same = is_pattern && pending.address == pattern.Base48() && pending.size == pattern_size &&
+				                  pending.clear == pattern_clear;
+				++(same ? ClearRapido::g_ok : ClearRapido::g_diff);
+				if (!same && ClearRapido::g_diff.load() < 16)
+					std::printf("[clear-rapido] DISTINTA shader=0x%016llx\n", static_cast<unsigned long long>(cs_regs.cs_regs.data_addr));
+			}
+			if (is_pattern && !program.info.buffers.empty()) {
+				const auto& resource = program.info.buffers.front();
+				m_pattern_clear      = {.shader        = cs_regs.cs_regs.data_addr,
+				                        .generation    = shader_generation,
+				                        .regs          = ClearRapido::RegsKey(cs_regs),
+				                        .packed_stride = resource.packed_stride,
+				                        .formatted     = resource.formatted};
+				ClearRapido::g_learn.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		ClearRapido::t_pending.valid = false;
 		TableDispatchSeen(sh_ctx.GetCs(), "dispatch: image clear", use_thread_dimensions);
 		ResetBindings();
 		return;
 	}
+	ClearRapido::t_pending.valid = false; // (clear-rapido: not an image clear here; the decision is dropped)
 	const bool                   has_sampler = !program.info.samplers.empty();
 	static std::atomic<uint32_t> dispatch_log_count {0};
 	// The limit is checked before counting: past it, no dispatch pays a locked increment.

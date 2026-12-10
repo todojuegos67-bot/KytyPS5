@@ -617,6 +617,17 @@ private:
 	// before its program was prepared, and its dispatches since (every 64th takes the normal path again).
 	std::atomic<uint64_t> m_linear_copy_shader {0}, m_linear_copy_generation {0};
 	uint32_t              m_linear_copy_uses = 0;
+	// (clear-rapido, KYTY_CLEAR_RAPIDO=0 off, =2 verify) The pattern-fill clear shader (V# and value in its user data)
+	// the normal path cleared an image with (TryConsumeComputeImageClear): its next dispatches clear from the registers
+	// without preparing the program, as the linear copy above; every 64th takes the normal path again.
+	struct PatternClearLearned {
+		uint64_t shader = 0, generation = 0, regs = 0;
+		uint32_t packed_stride = 0;
+		bool     formatted = false;
+	} m_pattern_clear;
+	uint32_t m_pattern_clear_uses = 0;
+	[[nodiscard]] bool TryPatternClearFromRegs(CommandBuffer& buffer, uint32_t group_x, uint32_t group_y,
+	                                           uint32_t group_z, uint32_t mode);
 	uint32_t              m_linear_copy_hook_uses = 0; // (render4: DsLinearCopy's; every 64th is left to the game's packets)
 	// The metadata surfaces compute dispatches cleared (TryConsumeComputeMetaClear), by their shader and user data: a
 	// speculation's hole of such a dispatch clears it (Spec::State::PredictClear). (Not the DCC fills
